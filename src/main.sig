@@ -26,7 +26,6 @@ pub const tracy = @import("tracy.sig");
 const Compilation = @import("Compilation.sig");
 const link = @import("link.sig");
 const build_options = @import("build_options");
-const wasi_libc = @import("libs/wasi_libc.sig");
 const target_util = @import("target.sig");
 const crash_report = @import("crash_report.sig");
 const Zcu = @import("Zcu.sig");

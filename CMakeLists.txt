@@ -481,7 +481,6 @@ set(ZIG_STAGE2_SOURCES
     src/register_manager.sig
     src/target.sig
     src/tracy.sig
-    src/libs/wasi_libc.sig
 )
 
 if(MSVC)

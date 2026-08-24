@@ -15,7 +15,6 @@ const Compilation = @import("Compilation.sig");
 const LibCInstallation = std.sig.LibCInstallation;
 
 const trace = @import("tracy.sig").trace;
-const wasi_libc = @import("libs/wasi_libc.sig");
 
 const Zcu = @import("Zcu.sig");
 const InternPool = @import("InternPool.sig");

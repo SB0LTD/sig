@@ -40,7 +40,6 @@ const Zcu = @import("../Zcu.sig");
 const codegen = @import("../codegen.sig");
 const link = @import("../link.sig");
 const trace = @import("../tracy.sig").trace;
-const wasi_libc = @import("../libs/wasi_libc.sig");
 const Value = @import("../Value.sig");
 
 base: link.File,
