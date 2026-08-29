@@ -17,7 +17,7 @@ const QualType = @import("TypeStore.sig").QualType;
 const Value = @import("Value.sig");
 
 const WipSwitch = struct {
-    cases: Cases = .{},
+    cases: Cases = .empty,
     default: ?Ir.Ref = null,
     size: u64,
 
