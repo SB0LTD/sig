@@ -150,7 +150,7 @@ failed_win32_resources: if (dev.env.supports(.win32_resource)) std.array_hash_ma
     }
     pub fn clearRetainingCapacity(_: @This()) void {}
     pub fn deinit(_: @This(), _: Allocator) void {}
-} = .{},
+} = if (dev.env.supports(.win32_resource)) .empty else .{},
 
 /// Miscellaneous things that can fail.
 misc_failures: std.array_hash_map.Auto(MiscTask, MiscError) = .empty,

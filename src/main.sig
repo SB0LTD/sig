@@ -5136,7 +5136,7 @@ fn compileSigBuildRunner(
         "sig_build",
     });
     const root_paths: Module.CreateOptions.Paths = .{
-        .root = try .fromUnresolved(arena, options.dirs, &.{sig_build_root_path}),
+        .root = try .fromUnresolved(arena, &options.dirs, &.{sig_build_root_path}),
         .root_src_path = "main.sig",
     };
     const config = try Compilation.Config.resolve(.{
