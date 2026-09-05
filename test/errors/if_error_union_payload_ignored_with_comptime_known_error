@@ -1,0 +1,17 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn foo() void {
+    if (@as(error{A}!usize, error.A)) {
+        unreachable;
+    } else |_| {}
+}
+#}
+#update
+#check errors {
+test.sig:2:5: error: error union payload is ignored
+test.sig:2:5: note: payload value can be explicitly ignored with '|_|'
+#}
