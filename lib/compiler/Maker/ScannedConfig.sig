@@ -402,7 +402,7 @@ const general_usage =
     \\  --build-file [file]          Override path to build.sig
     \\  --cache-dir [path]           Override path to local Sig cache directory
     \\  --Sig-lib=[arg]              Override path to Sig lib directory
-    \\  --seed [integer]             For shuffling dependency traversal order (default: random)
+    \\  --seed=[integer]             For shuffling dependency traversal order (default: random)
     \\  --cache-poison[=mode]        Override configuration caching behavior
     \\      pure                     (default) Avoid false positive cache hits
     \\      poisoned                 Don't cache the configuration
