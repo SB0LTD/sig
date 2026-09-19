@@ -378,7 +378,6 @@ test "array of non-abi-sized integer to vector of same type" {
     if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_spirv) return error.SkipZigTest;
 
     const S = struct {
         fn doTheTest() !void {

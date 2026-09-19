@@ -248,8 +248,6 @@ test "slicing pointer by length" {
 const x = @as([*]i32, @ptrFromInt(0x1000))[0..0x500];
 const y = x[0x100..];
 test "compile time slice of pointer to hard coded address" {
-    if (builtin.sig_backend == .stage2_spirv) return error.SkipZigTest;
-
     try expect(@intFromPtr(x) == 0x1000);
     try expect(x.len == 0x500);
 
@@ -852,6 +850,7 @@ test "slice len modification at comptime" {
 }
 
 test "slice field ptr const" {
+    if (builtin.sig_backend == .stage2_spirv) return error.SkipZigTest;
     const const_slice: []const u8 = "string";
 
     const const_ptr_const_slice = &const_slice;

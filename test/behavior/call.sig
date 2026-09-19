@@ -538,6 +538,8 @@ test "call function pointer in comptime field" {
 }
 
 test "generic function pointer can be called" {
+    if (builtin.sig_backend == .stage2_spirv) return error.SkipZigTest;
+
     const S = struct {
         var ok = false;
         fn foo(x: anytype) void {

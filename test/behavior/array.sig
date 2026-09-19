@@ -590,6 +590,7 @@ test "array with comptime-only element type" {
 }
 
 test "tuple to array handles sentinel" {
+    if (builtin.sig_backend == .stage2_spirv) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
@@ -944,7 +945,6 @@ test "accessing multidimensional global array at comptime" {
 
 test "union that needs padding bytes inside an array" {
     if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_spirv) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 

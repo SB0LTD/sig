@@ -44,6 +44,7 @@ pub fn build(b: *std.Build) void {
         "../../tools/generate_linux_syscalls.sig",
         "../../tools/process_headers.sig",
         "../../tools/migrate_langref.sig",
+        "../../tools/unskip_spirv_tests.sig",
         "../../tools/update-linux-headers.sig",
         "../../tools/update_clang_options.sig",
         "../../tools/update_cpu_features.sig",
