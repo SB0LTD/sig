@@ -1354,11 +1354,15 @@ fn configure(graph: *Graph, options: ConfigureOptions) !ScannedConfig {
                         f.cli_module = m;
                     }
 
-                    // Each build.sig module needs access to each of its
-                    // dependencies' build.sig modules by name.
+                    // Each build.sig module needs access to each of its dependencies' build.sig modules by
+                    // name. Also, ensure build.sig.zon files are added to the configuration cache manifest.
                     for (fetches) |f| {
-                        const mod = f.cli_module orelse continue;
                         if (!f.have_manifest) continue;
+                        if (config_man) |man| {
+                            const manifest_path = try f.package_root.join(arena, Package.Manifest.basename);
+                            _ = try man.addInputPath(manifest_path, .{});
+                        }
+                        const mod = f.cli_module orelse continue;
                         const man = &f.manifest;
                         const dep_names = man.dependencies.keys();
                         try mod.deps.ensureUnusedCapacity(arena, @intCast(dep_names.len));
