@@ -409,7 +409,7 @@ const BinaryElfOutput = struct {
             const shstrtab_shdr = (try section_headers.next()).?;
 
             try in.seekTo(shstrtab_shdr.offset);
-            break :blk try in.interface.readAlloc(allocator, shstrtab_shdr.size);
+            break :blk try in.interface.readAllocAll(allocator, shstrtab_shdr.size);
         };
 
         errdefer if (self.shstrtab) |shstrtab| allocator.free(shstrtab);
