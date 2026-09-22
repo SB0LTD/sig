@@ -1293,6 +1293,13 @@ pub const Verdaux = extern struct {
     name: Word,
     next: Word,
 };
+pub const Verneed = extern struct {
+    version: Half,
+    cnt: Half,
+    file: Word,
+    aux: Word,
+    next: Word,
+};
 pub const Vernaux = extern struct {
     hash: Word,
     flags: Half,
