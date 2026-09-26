@@ -84,6 +84,10 @@ pub const Message = struct {
         /// Body is a cwd relative path to the configuration file.
         /// This message only applies to the build system protocol.
         bsp_configuration,
+        /// build.sig itself failed to build from source.
+        /// Body is an `ErrorBundle`
+        /// This message only applies to the build system protocol.
+        bsp_configuration_failed,
         /// Does not have a body.
         /// This message only applies to the build system protocol.
         bsp_build_started,
@@ -308,7 +312,7 @@ pub fn serveTestResults(s: *Server, msg: OutMessage.TestResults) !void {
     try s.out.flush();
 }
 
-pub fn serveErrorBundle(s: *Server, error_bundle: std.sig.ErrorBundle) !void {
+pub fn serveErrorBundle(s: *Server, tag: Message.Tag, error_bundle: std.sig.ErrorBundle) !void {
     const eb_hdr: OutMessage.ErrorBundle = .{
         .extra_len = @intCast(error_bundle.extra.len),
         .string_bytes_len = @intCast(error_bundle.string_bytes.len),
@@ -316,7 +320,7 @@ pub fn serveErrorBundle(s: *Server, error_bundle: std.sig.ErrorBundle) !void {
     const bytes_len = @sizeOf(OutMessage.ErrorBundle) +
         4 * error_bundle.extra.len + error_bundle.string_bytes.len;
     try s.serveMessageHeader(.{
-        .tag = .error_bundle,
+        .tag = tag,
         .bytes_len = @intCast(bytes_len),
     });
     try s.out.writeStruct(eb_hdr, .little);
@@ -328,31 +332,13 @@ pub fn serveErrorBundle(s: *Server, error_bundle: std.sig.ErrorBundle) !void {
 pub fn allocErrorBundle(gpa: Allocator, body: []const u8) error{ OutOfMemory, EndOfStream }!std.sig.ErrorBundle {
     var r: Reader = .fixed(body);
     const hdr = r.takeStruct(OutMessage.ErrorBundle, .little) catch |err| switch (err) {
-        error.EndOfStream => |e| return e,
         error.ReadFailed => unreachable,
-    };
-
-    var eb: std.sig.ErrorBundle = .{
-        .string_bytes = &.{},
-        .extra = &.{},
-    };
-    errdefer eb.deinit(gpa);
-
-    const extra = try gpa.alloc(u32, hdr.extra_len);
-    eb.extra = extra;
-    const string_bytes = try gpa.alloc(u8, hdr.string_bytes_len);
-    eb.string_bytes = string_bytes;
-
-    r.readSliceEndian(u32, extra, .little) catch |err| switch (err) {
         error.EndOfStream => |e| return e,
-        error.ReadFailed => unreachable,
     };
-    r.readSliceAll(string_bytes) catch |err| switch (err) {
-        error.EndOfStream => |e| return e,
+    return std.sig.ErrorBundle.readAlloc(&r, gpa, hdr.extra_len, hdr.string_bytes_len) catch |err| switch (err) {
         error.ReadFailed => unreachable,
+        else => |e| return e,
     };
-
-    return eb;
 }
 
 pub const TestMetadata = struct {
