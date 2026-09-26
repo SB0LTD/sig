@@ -1910,19 +1910,8 @@ pub fn updateExports(
             }
         }
         const stb_bits: elf.STB = switch (exp.opts.linkage) {
-            .internal => .LOCAL,
             .strong => .GLOBAL,
             .weak => .WEAK,
-            .link_once => {
-                try zcu.failed_exports.ensureUnusedCapacity(gpa, 1);
-                zcu.failed_exports.putAssumeCapacityNoClobber(export_index, try Zcu.ErrorMsg.create(
-                    gpa,
-                    exp.src,
-                    "Unimplemented: GlobalLinkage.LinkOnce",
-                    .{},
-                ));
-                continue;
-            },
         };
         const stt_bits: elf.STT = esym.info.type;
         const exp_name = exp.opts.name.toSlice(&zcu.intern_pool);
