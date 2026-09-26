@@ -5061,7 +5061,8 @@ pub fn translateC(
     var argv = std.array_list.Managed([]const u8).init(arena);
     {
         const target = &owner_mod.resolved_target.result;
-        try argv.appendSlice(&.{ "--Sig-integration", "-x", "c" });
+        const sig_lib = try arena.print("--Sig-lib={f}", .{comp.dirs.sig_lib});
+        try argv.appendSlice(&.{ "--Sig-integration", sig_lib, "--", "-x", "c" });
 
         const resource_path = try comp.dirs.sig_lib.join(arena, &.{ "compiler", "aro", "include" });
         try argv.appendSlice(&.{ "-isystem", resource_path });

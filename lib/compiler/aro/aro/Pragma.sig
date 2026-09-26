@@ -4,9 +4,12 @@ const Compilation = @import("Compilation.sig");
 const Diagnostics = @import("Diagnostics.sig");
 const Parser = @import("Parser.sig");
 const Preprocessor = @import("Preprocessor.sig");
+const Source = @import("Source.sig");
 const TokenIndex = @import("Tree.sig").TokenIndex;
 
 pub const Error = Compilation.Error || error{ UnknownPragma, StopPreprocessing };
+
+pub const BeforeIncludeError = Compilation.Error || error{SkipInclude};
 
 const Pragma = @This();
 
@@ -28,6 +31,10 @@ afterParse: ?*const fn (*Pragma, *Compilation) void = null,
 
 /// Called during Compilation.deinit
 deinit: *const fn (*Pragma, *Compilation) void,
+
+/// Called during Preprocessor.include. Return SkipInclude to skip the include
+/// altogether (see once.sig).
+beforeInclude: ?*const fn (*Pragma, *Preprocessor, Source) BeforeIncludeError!void = null,
 
 /// Called whenever the preprocessor encounters this pragma. `start_idx` is the index
 /// within `pp.tokens` of the pragma name token. The pragma end is indicated by a
