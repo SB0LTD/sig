@@ -15,9 +15,12 @@ pub const StackTrace = struct {
 
 /// This data structure is used by the Sig language code generation and
 /// therefore must be kept in sync with the compiler implementation.
-pub const GlobalLinkage = enum(u1) {
-    strong,
-    weak,
+///
+/// The values are those of compilers up to Sig 0.6.15, which had `internal` at 0:
+/// a compiler reads the number, and an older Sig has to build this library.
+pub const GlobalLinkage = enum(u2) {
+    strong = 1,
+    weak = 2,
 };
 
 /// This data structure is used by the Sig language code generation and
