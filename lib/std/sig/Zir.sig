@@ -3499,18 +3499,20 @@ pub const Inst = struct {
     /// 0.  captures_len: u32 // if `has_captures_len`
     /// 1.  decls_len: u32, // if `has_decls_len`
     /// 2.  fields_len: u32, // if `has_fields_len`
-    /// 3.  backing_int_body_len: u32 // if `has_backing_int`
-    /// 4.  capture: Capture // for every `captures_len`
-    /// 5.  capture_name: NullTerminatedString // for every `captures_len`
-    /// 6.  decl: Index, // for every `decls_len`; points to a `declaration` instruction
-    /// 7.  field_name: NullTerminatedString // for every `fields_len`
-    /// 8.  field_type_body_len: u32 // for every `fields_len`
-    /// 9.  field_align_body_len: u32 // for every `fields_len` if `any_field_aligns`
-    /// 10. field_default_body_len: u32 // for every `fields_len` if `any_field_defaults`
-    /// 11. field_comptime_bits: u32 // one bit per `fields_len` if `any_comptime_fields`
+    /// 3.  arg_baseline_src_node: Ast.Node.Index // if `has_backing_int`
+    /// 4.  fields_baseline_src_node: Ast.Node.Index // if `has_fields_len`
+    /// 5.  backing_int_body_len: u32 // if `has_backing_int`
+    /// 6.  capture: Capture // for every `captures_len`
+    /// 7.  capture_name: NullTerminatedString // for every `captures_len`
+    /// 8.  decl: Index, // for every `decls_len`; points to a `declaration` instruction
+    /// 9.  field_name: NullTerminatedString // for every `fields_len`
+    /// 10. field_type_body_len: u32 // for every `fields_len`
+    /// 11. field_align_body_len: u32 // for every `fields_len` if `any_field_aligns`
+    /// 12. field_default_body_len: u32 // for every `fields_len` if `any_field_defaults`
+    /// 13. field_comptime_bits: u32 // one bit per `fields_len` if `any_comptime_fields`
     ///                              // LSB is first field, minimum number of `u32` needed
-    /// 12. backing_int_body_inst: Inst.Index // for each `backing_int_body_len`
-    /// 13. body_inst: Inst.Index // type body, then align body, then default body, for each field
+    /// 14. backing_int_body_inst: Inst.Index // for each `backing_int_body_len`
+    /// 15. body_inst: Inst.Index // type body, then align body, then default body, for each field
     pub const StructDecl = struct {
         // These fields should be concatenated and reinterpreted as a `std.sig.SrcHash`.
         // This hash contains the source of all fields, and any specified attributes (`extern`, backing type, etc).
@@ -5243,12 +5245,12 @@ pub fn assertTrackable(zir: Zir, inst_idx: Zir.Inst.Index) void {
         .struct_init_anon,
         => {}, // tracked in order, as the owner instructions of anonymous struct types
         .func, .func_inferred => {
-            // These are tracked provided they are actual function declarations, not just bodies.
+            // These are tracked if they are actual function declarations rather than prototypes.
             const extra = zir.extraData(Inst.Func, inst.data.pl_node.payload_index);
             assert(extra.data.body_len != 0);
         },
         .func_fancy => {
-            // These are tracked provided they are actual function declarations, not just bodies.
+            // These are tracked if they are actual function declarations rather than prototypes.
             const extra = zir.extraData(Inst.FuncFancy, inst.data.pl_node.payload_index);
             assert(extra.data.body_len != 0);
         },
@@ -5303,6 +5305,14 @@ pub fn getStructDecl(zir: *const Zir, struct_decl: Inst.Index) UnwrappedStructDe
         extra_index += 1;
         break :blk fields_len;
     } else 0;
+    const arg_baseline_src_node: Ast.Node.Index = if (small.has_backing_int_type) node: {
+        defer extra_index += 1;
+        break :node @fromBackingInt(zir.extra[extra_index]);
+    } else extra.data.src_node;
+    const fields_baseline_src_node: Ast.Node.Index = if (small.has_fields_len) node: {
+        defer extra_index += 1;
+        break :node @fromBackingInt(zir.extra[extra_index]);
+    } else extra.data.src_node;
     const backing_int_type_body_len: u32 = if (small.has_backing_int_type) len: {
         const body_len = zir.extra[extra_index];
         extra_index += 1;
@@ -5345,6 +5355,8 @@ pub fn getStructDecl(zir: *const Zir, struct_decl: Inst.Index) UnwrappedStructDe
         .src_column = extra.data.src_column,
         .src_node = extra.data.src_node,
         .name_strategy = small.name_strategy,
+        .arg_baseline_src_node = arg_baseline_src_node,
+        .fields_baseline_src_node = fields_baseline_src_node,
         .captures = captures,
         .capture_names = capture_names,
         .decls = decls,
@@ -5363,6 +5375,9 @@ pub const UnwrappedStructDecl = struct {
     src_column: u32,
     src_node: Ast.Node.Index,
     name_strategy: Inst.NameStrategy,
+
+    arg_baseline_src_node: Ast.Node.Index,
+    fields_baseline_src_node: Ast.Node.Index,
 
     captures: []const Inst.Capture,
     capture_names: []const NullTerminatedString,
@@ -5456,6 +5471,14 @@ pub fn getUnionDecl(zir: *const Zir, union_decl: Inst.Index) UnwrappedUnionDecl 
         extra_index += 1;
         break :blk fields_len;
     } else 0;
+    const arg_baseline_src_node: Ast.Node.Index = if (small.kind.hasArgType()) node: {
+        defer extra_index += 1;
+        break :node @fromBackingInt(zir.extra[extra_index]);
+    } else extra.data.src_node;
+    const fields_baseline_src_node: Ast.Node.Index = if (small.has_fields_len) node: {
+        defer extra_index += 1;
+        break :node @fromBackingInt(zir.extra[extra_index]);
+    } else extra.data.src_node;
     const arg_type_body_len: u32 = if (small.kind.hasArgType()) len: {
         const body_len = zir.extra[extra_index];
         extra_index += 1;
@@ -5492,6 +5515,8 @@ pub fn getUnionDecl(zir: *const Zir, union_decl: Inst.Index) UnwrappedUnionDecl 
         .src_column = extra.data.src_column,
         .src_node = extra.data.src_node,
         .name_strategy = small.name_strategy,
+        .arg_baseline_src_node = arg_baseline_src_node,
+        .fields_baseline_src_node = fields_baseline_src_node,
         .captures = captures,
         .capture_names = capture_names,
         .decls = decls,
@@ -5509,6 +5534,9 @@ pub const UnwrappedUnionDecl = struct {
     src_column: u32,
     src_node: Ast.Node.Index,
     name_strategy: Inst.NameStrategy,
+
+    arg_baseline_src_node: Ast.Node.Index,
+    fields_baseline_src_node: Ast.Node.Index,
 
     captures: []const Inst.Capture,
     capture_names: []const NullTerminatedString,
@@ -5592,6 +5620,14 @@ pub fn getEnumDecl(zir: *const Zir, enum_decl: Inst.Index) UnwrappedEnumDecl {
         extra_index += 1;
         break :blk fields_len;
     } else 0;
+    const arg_baseline_src_node: Ast.Node.Index = if (small.has_tag_type) node: {
+        defer extra_index += 1;
+        break :node @fromBackingInt(zir.extra[extra_index]);
+    } else extra.data.src_node;
+    const fields_baseline_src_node: Ast.Node.Index = if (small.has_fields_len) node: {
+        defer extra_index += 1;
+        break :node @fromBackingInt(zir.extra[extra_index]);
+    } else extra.data.src_node;
     const tag_type_body_len: u32 = if (small.has_tag_type) len: {
         const body_len = zir.extra[extra_index];
         extra_index += 1;
@@ -5621,6 +5657,8 @@ pub fn getEnumDecl(zir: *const Zir, enum_decl: Inst.Index) UnwrappedEnumDecl {
         .src_column = extra.data.src_column,
         .src_node = extra.data.src_node,
         .name_strategy = small.name_strategy,
+        .arg_baseline_src_node = arg_baseline_src_node,
+        .fields_baseline_src_node = fields_baseline_src_node,
         .captures = captures,
         .capture_names = capture_names,
         .decls = decls,
@@ -5636,6 +5674,9 @@ pub const UnwrappedEnumDecl = struct {
     src_column: u32,
     src_node: Ast.Node.Index,
     name_strategy: Inst.NameStrategy,
+
+    arg_baseline_src_node: Ast.Node.Index,
+    fields_baseline_src_node: Ast.Node.Index,
 
     captures: []const Inst.Capture,
     capture_names: []const NullTerminatedString,
