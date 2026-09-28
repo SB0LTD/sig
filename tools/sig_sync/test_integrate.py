@@ -117,6 +117,7 @@ class Case(unittest.TestCase):
         self.run_tool()
         self.assertEqual(sorted(self.git("ls-files").split("\n")), ["README.md", "lib/std/sig/Tree.sig", "src/a.sig", MANIFEST])
         self.assertEqual(self.read("README.md"), "Sig\n")
+        self.assertEqual(self.git("status", "--porcelain"), "")  # nothing deleted is left behind
 
     def test_delete_of_a_file_sig_changed_is_a_conflict(self):
         self.commit({"src/a.zig": None}, "delete")

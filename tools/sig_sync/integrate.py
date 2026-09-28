@@ -402,7 +402,7 @@ def main():
             meta, path = line.split("\t", 1)
             mode, _, blob = meta.split(" ")
             tree[path] = (mode, blob)
-    head = text(git("rev-parse", "HEAD")).strip()
+    head = start = text(git("rev-parse", "HEAD")).strip()
     blobs, everywhere = Blobs(), Names()
     done, last, stopped, conflicted, files = 0, cursor, [], 0, collections.Counter()
     with tempfile.TemporaryDirectory() as tmp:
@@ -437,6 +437,9 @@ def main():
             print("  %3d %s" % (count, path))
         print("resulting commit: " + head)
         return 0
+    # The index already lacks what upstream deleted. Reset from the first index, or
+    # those files stay in the checkout and the workflow's `git add -A` revives them.
+    git("read-tree", start)
     git("reset", "--hard", head)
     if last != cursor:
         record(last)
