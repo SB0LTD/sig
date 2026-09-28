@@ -1,15 +1,28 @@
-#update=initial version
-#file=main.sig
+#exe {
+-Mroot=main.sig
+#}
+
+#write main.sig {
 const std = @import("std");
 pub fn main() !void {}
-#expect_stdout=""
+#}
+#update
+#check stdout {
+#}
 
-#update=introduce parse error
-#file=main.sig
+#write main.sig {
 pub fn main() !void {
-#expect_error=main.sig:2:1: error: expected statement, found 'EOF'
+#}
+#update {
+introduce parse error#}
+#check errors {
+main.sig:2:1: error: expected statement, found 'EOF'
+#}
 
-#update=fix parse error
-#file=main.sig
+#write main.sig {
 pub fn main() !void {}
-#expect_stdout=""
+#}
+#update {
+fix parse error#}
+#check stdout {
+#}

@@ -1,35 +1,59 @@
-#update=initial version with error
-#file=main.sig
+#exe {
+-Mroot=main.sig
+#}
+
+#write main.sig {
 pub fn main() !void {
     try @import("foo.sig").hello();
 }
-#file=foo.sig
+#}
+#write foo.sig {
 pub fn hello() !void {
     try std.Io.File.stdout().writeStreamingAll(io, "Hello, World!\n");
 }
-#expect_error=foo.sig:2:9: error: use of undeclared identifier 'std'
-#update=fix the error
-#file=foo.sig
+#}
+#update {
+error#}
+#check errors {
+foo.sig:2:9: error: use of undeclared identifier 'std'
+#}
+
+#write foo.sig {
 const std = @import("std");
 pub fn hello() !void {
     try std.Io.File.stdout().writeStreamingAll(io, "Hello, World!\n");
 }
 const io = std.Io.Threaded.global_single_threaded.io();
-#expect_stdout="Hello, World!\n"
-#update=add new error
-#file=foo.sig
+#}
+#update {
+fix the error#}
+#check stdout {
+Hello, World!
+#}
+
+#write foo.sig {
 const std = @import("std");
 pub fn hello() !void {
     try std.Io.File.stdout().writeStreamingAll(io, hello_str);
 }
 const io = std.Io.Threaded.global_single_threaded.io();
-#expect_error=foo.sig:3:52: error: use of undeclared identifier 'hello_str'
-#update=fix the new error
-#file=foo.sig
+#}
+#update {
+add new error#}
+#check errors {
+foo.sig:3:52: error: use of undeclared identifier 'hello_str'
+#}
+
+#write foo.sig {
 const std = @import("std");
 const hello_str = "Hello, World! Again!\n";
 pub fn hello() !void {
     try std.Io.File.stdout().writeStreamingAll(io, hello_str);
 }
 const io = std.Io.Threaded.global_single_threaded.io();
-#expect_stdout="Hello, World! Again!\n"
+#}
+#update {
+fix the new error#}
+#check stdout {
+Hello, World! Again!
+#}

@@ -1,0 +1,43 @@
+#exe {
+-Mroot=main.sig
+#}
+
+#write main.sig 0/main.sig
+#update
+#check stdout {
+a
+#}
+
+#write main.sig 1/main.sig
+#update {
+too many enum fields#}
+#check errors {
+main.sig:7:5: error: enum tag value '4' too large for type 'u2'
+#}
+
+#write main.sig 2/main.sig
+#update {
+increase tag size#}
+#check stdout {
+a
+#}
+
+#write main.sig 3/main.sig
+#update {
+specify tag directly#}
+#check errors {
+main.sig:9:5: error: found compile log statement
+
+Compile Log Output:
+@as(type, u3)
+#}
+
+#write main.sig 4/main.sig
+#update {
+change directly-specified tag type#}
+#check errors {
+main.sig:9:5: error: found compile log statement
+
+Compile Log Output:
+@as(type, u8)
+#}
