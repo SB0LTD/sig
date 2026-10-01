@@ -1,7 +1,7 @@
 {
   "schema": "sb0.sig.sync-manifest.v1",
-  "last_integrated_commit": "4f07ceaf8e6ba13bbd062bc8d8f9a64a6ac50713",
-  "last_integration_timestamp": 1798376013,
+  "last_integrated_commit": "7f8f2b16a0a523a1473b172e9f8a585087e879fc",
+  "last_integration_timestamp": 1798376014,
   "bootstrap_tag": "bootstrap-sig-v58",
   "llvm_tag": "llvm-22.1.8-sig-0.3.1",
   "entries": []
