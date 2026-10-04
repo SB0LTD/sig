@@ -23,7 +23,6 @@ fn testReinterpretBytesAsInteger() !void {
 test "reinterpret an array over multiple elements, with no well-defined layout" {
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_spirv) return error.SkipZigTest;
 
     try testReinterpretWithOffsetAndNoWellDefinedLayout();
     try comptime testReinterpretWithOffsetAndNoWellDefinedLayout();
@@ -280,8 +279,6 @@ test "@ptrCast undefined value at comptime" {
 }
 
 test "comptime @ptrCast with packed struct leaves value unmodified" {
-    if (builtin.sig_backend == .stage2_spirv) return error.SkipZigTest;
-
     const S = packed struct { three: u3 };
     const st: S = .{ .three = 6 };
     try expect(st.three == 6);
@@ -291,8 +288,6 @@ test "comptime @ptrCast with packed struct leaves value unmodified" {
 }
 
 test "@ptrCast restructures comptime-only array" {
-    if (builtin.sig_backend == .stage2_spirv) return error.SkipZigTest;
-
     {
         const a3a2: [3][2]comptime_int = .{
             .{ 1, 2 },
@@ -559,8 +554,6 @@ test "@ptrCast single-item pointer to slice of bytes" {
 }
 
 test "@ptrCast array pointer removing sentinel" {
-    if (builtin.sig_backend == .stage2_spirv) return error.SkipZigTest;
-
     const in: *const [4:0]u8 = &.{ 1, 2, 3, 4 };
     const out: []const i8 = @ptrCast(in);
     comptime assert(out.len == 4);
@@ -571,8 +564,6 @@ test "@ptrCast array pointer removing sentinel" {
 }
 
 test "@ptrcast larger type to smaller one" {
-    if (builtin.sig_backend == .stage2_spirv) return error.SkipZigTest;
-
     const T = packed struct { x: u17 };
     const a: u32 = 0;
     const b: *const T = @ptrCast(&a);
