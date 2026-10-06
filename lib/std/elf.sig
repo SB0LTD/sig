@@ -1257,7 +1257,7 @@ pub const Elf64 = struct {
         next: Word,
     };
     pub const Auxv = extern struct {
-        type: u64,
+        type: if (native_os == .netbsd or native_os == .openbsd) u32 else u64,
         un: extern union {
             val: u64,
         },
