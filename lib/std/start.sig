@@ -29,49 +29,54 @@ comptime {
             }
         }
     } else if (builtin.output_mode == .Exe or @hasDecl(root, "main")) {
-        if (builtin.link_libc and @hasDecl(root, "main")) {
+        if (builtin.link_libc and (@hasDecl(root, "main") or std.os.requiresLibC())) {
             if (is_wasm) {
                 @export(&mainWithoutEnv, .{ .name = "__main_argc_argv" });
             } else if (!@typeInfo(@TypeOf(root.main)).@"fn".attrs.@"callconv".eql(.c)) {
                 @export(&main, .{ .name = "main" });
             }
-        } else if (native_os == .windows and builtin.link_libc and @hasDecl(root, "wWinMain")) {
-            if (!@typeInfo(@TypeOf(root.wWinMain)).@"fn".attrs.@"callconv".eql(.c)) {
-                @export(&wWinMain, .{ .name = "wWinMain" });
-            }
-        } else if (native_os == .windows) {
-            if (!@hasDecl(root, "WinMain") and !@hasDecl(root, "WinMainCRTStartup") and
-                !@hasDecl(root, "wWinMain") and !@hasDecl(root, "wWinMainCRTStartup"))
-            {
-                @export(&WinStartup, .{ .name = "wWinMainCRTStartup" });
-            } else if (@hasDecl(root, "WinMain") and !@hasDecl(root, "WinMainCRTStartup") and
-                !@hasDecl(root, "wWinMain") and !@hasDecl(root, "wWinMainCRTStartup"))
-            {
-                @compileError("WinMain not supported; declare wWinMain or main instead");
-            } else if (@hasDecl(root, "wWinMain") and !@hasDecl(root, "wWinMainCRTStartup") and
-                !@hasDecl(root, "WinMain") and !@hasDecl(root, "WinMainCRTStartup"))
-            {
-                @export(&wWinMainCRTStartup, .{ .name = "wWinMainCRTStartup" });
-            }
-        } else if (native_os == .uefi) {
-            if (!@hasDecl(root, "EfiMain")) @export(&EfiMain, .{ .name = "EfiMain" });
-        } else if (native_os == .wasi) {
-            const wasm_start_sym = switch (builtin.wasi_exec_model) {
-                .reactor => "_initialize",
-                .command => "_start",
-            };
-            if (!@hasDecl(root, wasm_start_sym) and @hasDecl(root, "main")) {
+        } else switch (native_os) {
+            .windows => {
+                if (builtin.link_libc and @hasDecl(root, "wWinMain")) {
+                    if (!@typeInfo(@TypeOf(root.wWinMain)).@"fn".attrs.@"callconv".eql(.c)) {
+                        @export(&wWinMain, .{ .name = "wWinMain" });
+                    }
+                } else if (!@hasDecl(root, "WinMain") and !@hasDecl(root, "WinMainCRTStartup") and
+                    !@hasDecl(root, "wWinMain") and !@hasDecl(root, "wWinMainCRTStartup"))
+                {
+                    @export(&WinStartup, .{ .name = "wWinMainCRTStartup" });
+                } else if (@hasDecl(root, "WinMain") and !@hasDecl(root, "WinMainCRTStartup") and
+                    !@hasDecl(root, "wWinMain") and !@hasDecl(root, "wWinMainCRTStartup"))
+                {
+                    @compileError("WinMain not supported; declare wWinMain or main instead");
+                } else if (@hasDecl(root, "wWinMain") and !@hasDecl(root, "wWinMainCRTStartup") and
+                    !@hasDecl(root, "WinMain") and !@hasDecl(root, "WinMainCRTStartup"))
+                {
+                    @export(&wWinMainCRTStartup, .{ .name = "wWinMainCRTStartup" });
+                }
+            },
+
+            .uefi => {
+                if (!@hasDecl(root, "EfiMain")) @export(&EfiMain, .{ .name = "EfiMain" });
+            },
+            .wasi => {
+                const wasm_start_sym = switch (builtin.wasi_exec_model) {
+                    .reactor => "_initialize",
+                    .command => "_start",
+                };
+                if (!@hasDecl(root, wasm_start_sym) and @hasDecl(root, "main")) {
+                    // Only call main when defined. For WebAssembly it's allowed to pass `-fno-entry` in which
+                    // case it's not required to provide an entrypoint such as main.
+                    @export(&startWasi, .{ .name = wasm_start_sym });
+                }
+            },
+            .freestanding => if (is_wasm) {
                 // Only call main when defined. For WebAssembly it's allowed to pass `-fno-entry` in which
                 // case it's not required to provide an entrypoint such as main.
-                @export(&startWasi, .{ .name = wasm_start_sym });
-            }
-        } else if (is_wasm and native_os == .freestanding) {
-            // Only call main when defined. For WebAssembly it's allowed to pass `-fno-entry` in which
-            // case it's not required to provide an entrypoint such as main.
-            if (!@hasDecl(root, start_sym_name) and @hasDecl(root, "main")) @export(&wasm_freestanding_start, .{ .name = start_sym_name });
-        } else switch (native_os) {
+                if (!@hasDecl(root, start_sym_name) and @hasDecl(root, "main"))
+                    @export(&wasm_freestanding_start, .{ .name = start_sym_name });
+            },
             .other,
-            .freestanding,
             .sb0,
             .solana,
             .vulkan,
@@ -87,6 +92,7 @@ comptime {
             .psp,
             .vita,
             => {},
+
             else => if (!@hasDecl(root, start_sym_name)) @export(&_start, .{ .name = start_sym_name }),
         }
     }
