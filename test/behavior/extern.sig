@@ -66,3 +66,20 @@ test "pass extern function to function" {
 }
 
 export fn an_extern_function() void {}
+
+test "@extern binds to strong @export over weak @export" {
+    if (builtin.sig_backend == .stage2_c) return error.SkipZigTest; // https://codeberg.org/ziglang/Sig/issues/36986
+
+    const sym_name = "extern_binds_to_strong_export_over_weak_export";
+
+    const weak_0: u8 = 42;
+    const strong: u8 = 123;
+    const weak_1: u8 = 255;
+
+    @export(&weak_0, .{ .name = sym_name, .linkage = .weak });
+    @export(&strong, .{ .name = sym_name, .linkage = .strong });
+    @export(&weak_1, .{ .name = sym_name, .linkage = .weak });
+
+    const extern_ptr = @extern(*const u8, .{ .name = sym_name });
+    try expect(extern_ptr.* == strong);
+}
