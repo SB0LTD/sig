@@ -9,7 +9,6 @@ pub const BuildOptions = struct {
     llvm_has_xtensa: bool,
 };
 
-pub fn addCases(cases: *Cases, build_options: BuildOptions, b: *std.Build) !void {
+pub fn addCases(cases: *Cases, b: *std.Build) !void {
     try @import("compile_errors.sig").addCases(cases, b);
-    try @import("llvm_targets.sig").addCases(cases, build_options, b);
 }

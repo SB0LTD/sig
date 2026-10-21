@@ -1,0 +1,109 @@
+#skip amdgcn-amdhsa-none-baseline-whole-llvm-lld-pic
+#skip amdgcn-amdpal-none-baseline-whole-llvm-lld-pic
+#skip amdgcn-mesa3d-none-baseline-whole-llvm-lld-pic
+
+#skip nvptx-cuda-none-baseline-whole-llvm-lld-pic
+#skip nvptx-nvcl-none-baseline-whole-llvm-lld-pic
+
+#skip nvptx64-cuda-none-baseline-whole-llvm-lld-pic
+#skip nvptx64-nvcl-none-baseline-whole-llvm-lld-pic
+
+#skip spirv32-opencl-none-baseline-whole-llvm-lld-pic
+#skip spirv32-opengl-none-baseline-whole-llvm-lld-pic
+#skip spirv32-vulkan-none-baseline-whole-llvm-lld-pic
+
+#skip spirv64-amdhsa-none-baseline-whole-llvm-lld-pic
+#skip spirv64-opencl-none-baseline-whole-llvm-lld-pic
+#skip spirv64-vulkan-none-baseline-whole-llvm-lld-pic
+
+#skip wasm32-emscripten-none-baseline-whole-llvm-lld-pic
+#skip wasm32-freestanding-none-baseline-whole-llvm-lld-pic
+#skip wasm32-wasi-none-baseline-whole-llvm-lld-pic
+
+#skip wasm64-emscripten-none-baseline-whole-llvm-lld-pic
+#skip wasm64-freestanding-none-baseline-whole-llvm-lld-pic
+#skip wasm64-wasi-none-baseline-whole-llvm-lld-pic
+
+#skip x86_64-linux-gnux32-baseline-whole-llvm-new-pic
+#skip x86_64-linux-muslx32-baseline-whole-llvm-new-pic
+#skip x86_64-linux-x32-baseline-whole-llvm-new-pic
+
+#obj {
+--name test -fno-lld -fno-new-linker -ofmt=llvmir
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry(ptr: *i16) void {
+    _ = @atomicLoad(i16, ptr, .acquire);
+}
+#}
+#update "atomic acquire"
+#check llvm {
+define #...@test.entry(ptr #...%0) #...{
+#...load atomic i16, ptr %0 acquire#...
+}
+
+#}
+
+#write test.sig {
+export fn entry(ptr: *volatile i16) void {
+    _ = @atomicLoad(i16, ptr, .unordered);
+}
+#}
+#update "atomic volatile unordered"
+#check llvm {
+define #...@test.entry(ptr #...%0) #...{
+#...load atomic volatile i16, ptr %0 unordered#...
+}
+
+#}
+
+#write test.sig {
+export fn entry(ptr: *volatile i16) void {
+    _ = ptr.*;
+}
+#}
+#update "volatile"
+#check llvm {
+define #...@test.entry(ptr #...%0) #...{
+#...load volatile i16, ptr %0#...
+}
+
+#}
+
+#write test.sig {
+export fn entry(ptr: *volatile i16) void {
+    entry2(ptr[0..1]);
+}
+fn entry2(slice: []volatile i16) void {
+    @setRuntimeSafety(false);
+    _ = slice[0];
+}
+#}
+#update "volatile slice"
+#check llvm {
+define #...@test.entry(#...) #...{
+#...
+}
+
+#...
+define #...@test.entry2(#...) #...{
+#...load volatile i16, ptr %#...
+}
+
+#}
+
+#write test.sig {
+const S = packed struct(u16) { a: u2, b: u8, c: u6 };
+export fn entry(ptr: *volatile S) void {
+    _ = ptr.b;
+}
+#}
+#update "volatile packed"
+#check llvm {
+define #...@test.entry(ptr #...%0) #...{
+#...load volatile i16, ptr %#...
+}
+
+#}

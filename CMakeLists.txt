@@ -355,7 +355,7 @@ set(ZIG_STAGE2_SOURCES
     src/Air/Legalize.sig
     src/Air/Liveness.sig
     src/Air/Liveness/Verify.sig
-    src/Air/print.sig
+    src/Air/Print.sig
     src/Builtin.sig
     src/Compilation.sig
     src/Compilation/Config.sig

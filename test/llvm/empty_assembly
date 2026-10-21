@@ -1,0 +1,55 @@
+#skip amdgcn-amdpal-none-baseline-whole-llvm-lld-pic
+#skip amdgcn-mesa3d-none-baseline-whole-llvm-lld-pic
+
+#skip arm-uefi-eabi-baseline-whole-llvm-lld-pic
+#skip arm-uefi-eabihf-baseline-whole-llvm-lld-pic
+
+#skip csky-freestanding-eabi-baseline-whole-llvm-lld-pic
+#skip csky-freestanding-eabihf-baseline-whole-llvm-lld-pic
+#skip csky-linux-eabi-baseline-whole-llvm-lld-pic
+#skip csky-linux-eabihf-baseline-whole-llvm-lld-pic
+#skip csky-linux-gnueabi-baseline-whole-llvm-lld-pic
+#skip csky-linux-gnueabihf-baseline-whole-llvm-lld-pic
+
+#skip loongarch32-linux-gnuf32-baseline-whole-llvm-lld-pic
+#skip loongarch32-linux-musl-baseline-whole-llvm-lld-pic
+#skip loongarch32-linux-muslf32-baseline-whole-llvm-lld-pic
+#skip loongarch32-linux-muslsf-baseline-whole-llvm-lld-pic
+#skip loongarch32-uefi-none-baseline-whole-llvm-lld-pic
+
+#skip loongarch64-linux-gnuf32-baseline-whole-llvm-lld-pic
+#skip loongarch64-linux-muslf32-baseline-whole-llvm-lld-pic
+#skip loongarch64-uefi-none-baseline-whole-llvm-lld-pic
+
+#skip mipsel-psx-eabi-baseline-whole-llvm-lld-pic
+
+#skip riscv32-uefi-none-baseline-whole-llvm-lld-pic
+
+#skip riscv32be-freestanding-none-baseline-whole-llvm-lld-pic
+
+#skip riscv64-uefi-none-baseline-whole-llvm-lld-pic
+
+#skip riscv64be-freestanding-none-baseline-whole-llvm-lld-pic
+
+#skip spirv32-opencl-none-baseline-whole-llvm-lld-pic
+#skip spirv32-opengl-none-baseline-whole-llvm-lld-pic
+#skip spirv32-vulkan-none-baseline-whole-llvm-lld-pic
+
+#skip spirv64-amdhsa-none-baseline-whole-llvm-lld-pic
+#skip spirv64-opencl-none-baseline-whole-llvm-lld-pic
+#skip spirv64-vulkan-none-baseline-whole-llvm-lld-pic
+
+#skip xtensa-freestanding-call0-baseline-whole-llvm-lld-pic
+#skip xtensa-freestanding-none-baseline-whole-llvm-lld-pic
+#skip xtensa-linux-call0-baseline-whole-llvm-lld-pic
+#skip xtensa-linux-none-baseline-whole-llvm-lld-pic
+
+#obj {
+--name test
+-Mroot=test.sig
+-femit-asm -fno-emit-bin
+#}
+
+#write test.sig
+#update
+#check errors
