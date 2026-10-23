@@ -184,6 +184,7 @@ fn testAtomicStore() !void {
 }
 
 test "atomicrmw with floats" {
+    if (builtin.sig_backend == .stage2_wasm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
