@@ -13,7 +13,7 @@ const posix = std.posix;
 /// Platform-specific functionality is available through the `inner` field.
 pub const DynLib = struct {
     const InnerType = switch (native_os) {
-        .linux => if (!builtin.link_libc or builtin.abi == .musl and builtin.link_mode == .static)
+        .linux => if (!builtin.link_libc or (builtin.abi == .musl and builtin.link_mode == .static))
             ElfDynLib
         else
             DlDynLib,
@@ -434,15 +434,15 @@ pub const ElfDynLib = struct {
     pub fn lookupAddress(self: *const ElfDynLib, vername: []const u8, name: []const u8) ?usize {
         const maybe_versym = if (self.verdef == null) null else self.versym;
 
-        const OK_TYPES = (1 << @intFromEnum(elf.STT.NOTYPE) | 1 << @intFromEnum(elf.STT.OBJECT) | 1 << @intFromEnum(elf.STT.FUNC) | 1 << @intFromEnum(elf.STT.COMMON));
-        const OK_BINDS = (1 << @intFromEnum(elf.STB.GLOBAL) | 1 << @intFromEnum(elf.STB.WEAK) | 1 << @intFromEnum(elf.STB.GNU_UNIQUE));
+        const OK_TYPES = (1 << @intFromEnum(elf.STT.NOTYPE)) | (1 << @intFromEnum(elf.STT.OBJECT)) | (1 << @intFromEnum(elf.STT.FUNC)) | (1 << @intFromEnum(elf.STT.COMMON));
+        const OK_BINDS = (1 << @intFromEnum(elf.STB.GLOBAL)) | (1 << @intFromEnum(elf.STB.WEAK)) | (1 << @intFromEnum(elf.STB.GNU_UNIQUE));
 
         switch (self.hash_table) {
             .dt_hash => |hashtab| {
                 var i: usize = 0;
                 while (i < hashtab[1]) : (i += 1) {
-                    if (0 == (@as(u32, 1) << @as(u5, @intCast(@intFromEnum(self.syms[i].info.type))) & OK_TYPES)) continue;
-                    if (0 == (@as(u32, 1) << @as(u5, @intCast(@intFromEnum(self.syms[i].info.bind))) & OK_BINDS)) continue;
+                    if (0 == (@as(u32, 1) << @as(u5, @intCast(@intFromEnum(self.syms[i].info.type)))) & OK_TYPES) continue;
+                    if (0 == (@as(u32, 1) << @as(u5, @intCast(@intFromEnum(self.syms[i].info.bind)))) & OK_BINDS) continue;
                     if (0 == self.syms[i].shndx) continue;
                     if (!mem.eql(u8, name, mem.sliceTo(self.strings + self.syms[i].name, 0))) continue;
                     if (maybe_versym) |versym| {
@@ -494,8 +494,8 @@ pub const ElfDynLib = struct {
                     const symbol_index = current_index + gnu_hash_header.symoffset;
                     const symbol = self.syms[symbol_index];
 
-                    if (0 == (@as(u32, 1) << @as(u5, @intCast(@intFromEnum(symbol.info.type))) & OK_TYPES)) continue;
-                    if (0 == (@as(u32, 1) << @as(u5, @intCast(@intFromEnum(symbol.info.bind))) & OK_BINDS)) continue;
+                    if (0 == (@as(u32, 1) << @as(u5, @intCast(@intFromEnum(symbol.info.type)))) & OK_TYPES) continue;
+                    if (0 == (@as(u32, 1) << @as(u5, @intCast(@intFromEnum(symbol.info.bind)))) & OK_BINDS) continue;
                     if (0 == symbol.shndx) continue;
 
                     const symbol_name = mem.sliceTo(self.strings + symbol.name, 0);
