@@ -5,7 +5,7 @@
 //! `std.process`.
 //!
 //! These APIs are generally lowered to libc function calls if and only if libc
-//! is linked. Most operating systems other than Windows, Linux, and WASI
+//! is linked. Most operating systems other than Linux and WASI
 //! require always linking libc because they use it as the stable syscall ABI.
 const builtin = @import("builtin");
 const native_os = builtin.os.tag;
@@ -19,21 +19,19 @@ const assert = std.debug.assert;
 const page_size_min = std.heap.page_size_min;
 
 test {
-    _ = @import("posix/test.sig");
+    if (native_os != .windows) _ = @import("posix/test.sig");
 }
 
 /// Whether to use libc for the POSIX API layer.
-const use_libc = builtin.link_libc or switch (native_os) {
-    .windows => true,
-    else => false,
-};
+const use_libc = builtin.link_libc;
 
 const linux = std.os.linux;
-const windows = std.os.windows;
 const wasi = std.os.wasi;
 
 /// A libc-compatible API layer.
-pub const system = if (use_libc)
+pub const system = if (native_os == .windows)
+    @compileError("Windows does not support POSIX")
+else if (use_libc)
     std.c
 else switch (native_os) {
     .linux => linux,
@@ -134,14 +132,11 @@ pub const STDIN_FILENO = system.STDIN_FILENO;
 pub const STDOUT_FILENO = system.STDOUT_FILENO;
 pub const SYS = system.SYS;
 pub const Sigaction = system.Sigaction;
-/// Windows has no concept of `stat`.
-///
 /// On Linux, the `stat` bits/wrappers are removed due to having to maintain
 /// the different varying stat structs per target and libc, leading to runtime
 /// errors. Users targeting Linux should add a comptime check and use statx,
 /// similar to how `Io.File.stat` does.
 pub const Stat = switch (native_os) {
-    .windows => void,
     .linux => void,
     else => system.Stat,
 };
@@ -406,7 +401,6 @@ pub const ReadError = std.Io.File.Reader.Error;
 /// The corresponding POSIX limit is `maxInt(isize)`.
 pub fn read(fd: fd_t, buf: []u8) ReadError!usize {
     if (buf.len == 0) return 0;
-    if (native_os == .windows) @compileError("unsupported OS");
     if (native_os == .wasi) @compileError("unsupported OS");
 
     // Prevents EINVAL.
@@ -441,14 +435,11 @@ pub const OpenError = std.Io.File.OpenError || error{WouldBlock};
 
 /// Open and possibly create a file. Keeps trying if it gets interrupted.
 /// `file_path` is relative to the open directory handle `dir_fd`.
-/// On Windows, `file_path` should be encoded as [WTF-8](https://wtf-8.codeberg.page/).
 /// On WASI, `file_path` should be encoded as valid UTF-8.
 /// On other platforms, `file_path` is an opaque sequence of bytes with no particular encoding.
 /// See also `openatZ`.
 pub fn openat(dir_fd: fd_t, file_path: []const u8, flags: O, mode: mode_t) OpenError!fd_t {
-    if (native_os == .windows) {
-        @compileError("Windows does not support POSIX; use Windows-specific API or cross-platform std.fs API");
-    } else if (native_os == .wasi) {
+    if (native_os == .wasi) {
         @compileError("use std.Io instead");
     }
     const file_path_c = try toPosixPath(file_path);
@@ -457,14 +448,11 @@ pub fn openat(dir_fd: fd_t, file_path: []const u8, flags: O, mode: mode_t) OpenE
 
 /// Open and possibly create a file. Keeps trying if it gets interrupted.
 /// `file_path` is relative to the open directory handle `dir_fd`.
-/// On Windows, `file_path` should be encoded as [WTF-8](https://wtf-8.codeberg.page/).
 /// On WASI, `file_path` should be encoded as valid UTF-8.
 /// On other platforms, `file_path` is an opaque sequence of bytes with no particular encoding.
 /// See also `openat`.
 pub fn openatZ(dir_fd: fd_t, file_path: [*:0]const u8, flags: O, mode: mode_t) OpenError!fd_t {
-    if (native_os == .windows) {
-        @compileError("Windows does not support POSIX; use Windows-specific API or cross-platform std.fs API");
-    } else if (native_os == .wasi) {
+    if (native_os == .wasi) {
         return openat(dir_fd, mem.sliceTo(file_path, 0), flags, mode);
     }
 
@@ -526,21 +514,17 @@ pub const GetSockNameError = error{
 } || UnexpectedError;
 
 pub fn getpeername(sock: socket_t, addr: *sockaddr, addrlen: *socklen_t) GetSockNameError!void {
-    if (native_os == .windows) {
-        @compileError("use std.Io instead");
-    } else {
-        const rc = system.getpeername(sock, addr, addrlen);
-        switch (errno(rc)) {
-            .SUCCESS => return,
-            else => |err| return unexpectedErrno(err),
+    const rc = system.getpeername(sock, addr, addrlen);
+    switch (errno(rc)) {
+        .SUCCESS => return,
+        else => |err| return unexpectedErrno(err),
 
-            .BADF => unreachable, // always a race condition
-            .FAULT => unreachable,
-            .INVAL => unreachable, // invalid parameters
-            .NOTSOCK => return error.FileDescriptorNotASocket,
-            .NOBUFS => return error.SystemResources,
-            .NOTCONN => return error.SocketUnconnected,
-        }
+        .BADF => unreachable, // always a race condition
+        .FAULT => unreachable,
+        .INVAL => unreachable, // invalid parameters
+        .NOTSOCK => return error.FileDescriptorNotASocket,
+        .NOBUFS => return error.SystemResources,
+        .NOTCONN => return error.SocketUnconnected,
     }
 }
 
@@ -1008,9 +992,6 @@ pub const PollError = error{
 } || UnexpectedError;
 
 pub fn poll(fds: []pollfd, timeout: i32) PollError!usize {
-    if (native_os == .windows) {
-        @compileError("use std.Io instead");
-    }
     while (true) {
         const fds_count = cast(nfds_t, fds.len) orelse return error.SystemResources;
         const rc = system.poll(fds.ptr, fds_count, timeout);
@@ -1078,25 +1059,21 @@ pub const SetSockOptError = error{
 
 /// Set a socket's options.
 pub fn setsockopt(fd: socket_t, level: i32, optname: u32, opt: []const u8) SetSockOptError!void {
-    if (native_os == .windows) {
-        @compileError("use std.Io instead");
-    } else {
-        switch (errno(system.setsockopt(fd, level, optname, opt.ptr, @intCast(opt.len)))) {
-            .SUCCESS => {},
-            .BADF => unreachable, // always a race condition
-            .NOTSOCK => unreachable, // always a race condition
-            .INVAL => unreachable,
-            .FAULT => unreachable,
-            .DOM => return error.TimeoutTooBig,
-            .ISCONN => return error.AlreadyConnected,
-            .NOPROTOOPT => return error.InvalidProtocolOption,
-            .NOMEM => return error.SystemResources,
-            .NOBUFS => return error.SystemResources,
-            .PERM => return error.PermissionDenied,
-            .NODEV => return error.NoDevice,
-            .OPNOTSUPP => return error.OperationUnsupported,
-            else => |err| return unexpectedErrno(err),
-        }
+    switch (errno(system.setsockopt(fd, level, optname, opt.ptr, @intCast(opt.len)))) {
+        .SUCCESS => {},
+        .BADF => unreachable, // always a race condition
+        .NOTSOCK => unreachable, // always a race condition
+        .INVAL => unreachable,
+        .FAULT => unreachable,
+        .DOM => return error.TimeoutTooBig,
+        .ISCONN => return error.AlreadyConnected,
+        .NOPROTOOPT => return error.InvalidProtocolOption,
+        .NOMEM => return error.SystemResources,
+        .NOBUFS => return error.SystemResources,
+        .PERM => return error.PermissionDenied,
+        .NODEV => return error.NoDevice,
+        .OPNOTSUPP => return error.OperationUnsupported,
+        else => |err| return unexpectedErrno(err),
     }
 }
 
@@ -1527,7 +1504,6 @@ pub const PtraceError = error{
 
 pub fn ptrace(request: u32, pid: pid_t, addr: usize, data: usize) PtraceError!void {
     return switch (native_os) {
-        .windows,
         .wasi,
         .emscripten,
         .haiku,
