@@ -33,9 +33,6 @@ export fn e() void {
 // target=spirv32-opengl,spirv32-vulkan
 // cpu_features=baseline+variable_pointers
 //
-// :3:16: error: cannot construct slice from address space 'generic'
-// :3:16: note: only 'shared' and 'storage_buffer' address spaces support slicing on SPIR-V
-// :12:13: error: cannot construct slice from address space 'generic'
-// :12:13: note: only 'shared' and 'storage_buffer' address spaces support slicing on SPIR-V
-// :28:13: error: cannot construct slice from address space 'generic'
-// :28:13: note: only 'shared' and 'storage_buffer' address spaces support slicing on SPIR-V
+// :3:16: error: cannot construct slice from logical address space 'generic'
+// :12:13: error: cannot construct slice from logical address space 'generic'
+// :28:13: error: cannot construct slice from logical address space 'generic'

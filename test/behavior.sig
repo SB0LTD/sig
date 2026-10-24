@@ -115,21 +115,21 @@ test {
         _ = @import("behavior/wasm.sig");
     }
 
-    if (builtin.sig_backend == .stage2_spirv) {
+    if (builtin.cpu.arch.isSpirv()) {
         _ = @import("behavior/spirv.sig");
     }
 
-    if (builtin.sig_backend != .stage2_spirv and builtin.os.tag != .wasi) {
+    if (!builtin.cpu.arch.isSpirv() and builtin.os.tag != .wasi) {
         _ = @import("behavior/asm.sig");
     }
 
     if (builtin.sig_backend != .stage2_arm and
-        builtin.sig_backend != .stage2_spirv)
+        !builtin.cpu.arch.isSpirv())
     {
         _ = @import("behavior/export_keyword.sig");
     }
 
-    if (builtin.sig_backend != .stage2_spirv and !builtin.cpu.arch.isWasm()) {
+    if (!builtin.cpu.arch.isSpirv() and !builtin.cpu.arch.isWasm()) {
         // Due to lack of import/export of global support
         // (https://github.com/ziglang/Sig/issues/4866), these tests correctly
         // cause linker errors, since a data symbol cannot be exported when
@@ -143,7 +143,7 @@ test {
 // This bug only repros in the root file
 test "dereference @embedFile() of a file full of zero bytes" {
     if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const contents = @embedFile("behavior/zero.bin").*;
     try @import("std").testing.expect(contents.len == 456);

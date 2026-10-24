@@ -23,7 +23,7 @@ test "basic invocations" {
     if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     if (builtin.sig_backend == .stage2_c and builtin.os.tag == .windows) return error.SkipZigTest; // MSVC doesn't support tail call modifiers
 
@@ -61,7 +61,7 @@ test "basic invocations" {
 test "tuple parameters" {
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const add = struct {
         fn add(a: i32, b: i32) i32 {
@@ -92,6 +92,7 @@ test "tuple parameters" {
 }
 
 test "result location of function call argument through runtime condition and struct init" {
+    if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
@@ -112,6 +113,7 @@ test "result location of function call argument through runtime condition and st
 }
 
 test "function call with 40 arguments" {
+    if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
@@ -273,7 +275,7 @@ test "forced tail call" {
     if (builtin.sig_backend == .stage2_wasm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_x86_64) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     if (builtin.sig_backend == .stage2_llvm or builtin.sig_backend == .stage2_c) {
@@ -308,7 +310,7 @@ test "inline call preserves tail call" {
     if (builtin.sig_backend == .stage2_wasm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_x86_64) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     if (builtin.sig_backend == .stage2_llvm or builtin.sig_backend == .stage2_c) {
@@ -341,7 +343,7 @@ test "inline call preserves tail call" {
 
 test "inline call doesn't re-evaluate non generic struct" {
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
         fn foo(f: struct { a: u8, b: u8 }) !void {
@@ -355,6 +357,8 @@ test "inline call doesn't re-evaluate non generic struct" {
 }
 
 test "Enum constructed by @Enum passed as generic argument" {
+    if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
+
     const S = struct {
         const E = std.meta.FieldEnum(struct {
             prev_pos: bool,
@@ -407,7 +411,7 @@ test "recursive inline call with comptime known argument" {
 
 test "inline while with @call" {
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
         fn inc(a: *u32) void {
@@ -423,6 +427,8 @@ test "inline while with @call" {
 }
 
 test "method call as parameter type" {
+    if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
+
     const S = struct {
         fn foo(x: anytype, y: @TypeOf(x).Inner()) @TypeOf(y) {
             return y;
@@ -436,6 +442,7 @@ test "method call as parameter type" {
 }
 
 test "non-anytype generic parameters provide result type" {
+    if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
@@ -464,6 +471,7 @@ test "non-anytype generic parameters provide result type" {
 }
 
 test "argument to generic function has correct result type" {
+    if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
@@ -491,7 +499,7 @@ test "argument to generic function has correct result type" {
 }
 
 test "call inline fn through pointer" {
-    if (builtin.sig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
         inline fn foo(x: u8) !void {
@@ -517,7 +525,7 @@ test "call function in comptime field" {
 test "call function pointer in comptime field" {
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const Auto = struct {
         auto: [max_len]u8 = undefined,
@@ -538,7 +546,7 @@ test "call function pointer in comptime field" {
 }
 
 test "generic function pointer can be called" {
-    if (builtin.sig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
         var ok = false;
@@ -615,7 +623,7 @@ test "call with union with zero sized field is not memorized incorrectly" {
 test "function call with cast to anyopaque pointer" {
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const Foo = struct {
         y: u8,
@@ -633,7 +641,7 @@ test "arguments pointed to on stack into tailcall" {
     if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_x86_64) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_c and builtin.os.tag == .windows) return error.SkipZigTest; // MSVC doesn't support always tail calls
 
     switch (builtin.cpu.arch) {
@@ -707,7 +715,7 @@ test "tail call function pointer" {
     if (builtin.sig_backend == .stage2_wasm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_x86_64) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     if (builtin.sig_backend == .stage2_llvm or builtin.sig_backend == .stage2_c) {
@@ -737,7 +745,7 @@ test "tail call function pointer" {
 test "tail call with potentially extended types" {
     if (builtin.sig_backend == .stage2_wasm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_x86_64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     if (builtin.sig_backend == .stage2_llvm or builtin.sig_backend == .stage2_c) {
         if (builtin.cpu.arch.isMIPS() or builtin.cpu.arch.isPowerPC() or builtin.cpu.arch.isWasm()) {

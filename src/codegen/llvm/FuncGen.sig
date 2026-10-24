@@ -1927,6 +1927,10 @@ fn airSwitchBr(self: *FuncGen, inst: Air.Inst.Index, is_dispatch_loop: bool) Tod
         // * https://github.com/llvm/llvm-project/blob/56905dab7da50bccfcceaeb496b206ff476127e1/llvm/test/MC/WebAssembly/blockaddress.ll
         if (zcu.comp.getTarget().cpu.arch.isWasm()) break :jmp_table null;
 
+        // Workaround for:
+        // * https://github.com/llvm/llvm-project/blob/0cd28174a1f64e5a8df194422ebf46e88cff33ad/llvm/lib/Target/SPIRV/SPIRVStructurizer.cpp#L279
+        if (zcu.comp.getTarget().cpu.arch.isSpirv()) break :jmp_table null;
+
         // On a 64-bit target, 1024 pointers in our jump table is about 8K of pointers. This seems just
         // about acceptable - it won't fill L1d cache on most CPUs.
         const max_table_len = 1024;

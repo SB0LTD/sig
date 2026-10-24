@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const expect = std.testing.expect;
 
 const Sampler = @SpirvType(.sampler);
@@ -54,11 +55,15 @@ const OuterStruct = extern struct { inner: InnerStruct, y: u32 };
 const outer_pc = @extern(*addrspace(.push_constant) const OuterStruct, .{ .name = "outer_pc" });
 
 test "@ptrCast to first field type" {
+    if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
+
     const pc_inner: *addrspace(.push_constant) const InnerStruct = @ptrCast(outer_pc);
     _ = pc_inner;
 }
 
 test "@SpirvType equality" {
+    if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
+
     try expect(@SpirvType(.sampler) == Sampler);
     try expect(@SpirvType(.{ .runtime_array = u32 }) == RuntimeArray);
     try expect(@SpirvType(.{ .sampled_image = Image }) == SampledImage);
