@@ -79,12 +79,16 @@ pub fn requiresPic(target: *const std.Target) bool {
     return (target.os.tag == .windows or target.os.tag == .uefi) and (target.cpu.arch == .aarch64 or target.cpu.arch == .x86_64);
 }
 
-pub fn requiresPicForDynamicLink(target: *const std.Target) bool {
+pub fn requiresPicForDynamicLink(target: *const std.Target, output_mode: std.lang.OutputMode) bool {
     assert(canDynamicLink(target));
 
-    return switch (target.os.tag) {
-        .windows => target.cpu.arch == .aarch64 or target.cpu.arch == .x86_64,
-        else => !target.cpu.arch.isWasm(),
+    return switch (output_mode) {
+        .Lib => switch (target.os.tag) {
+            .windows => target.cpu.arch == .aarch64 or target.cpu.arch == .x86_64,
+            else => !target.cpu.arch.isWasm(),
+        },
+        .Exe => target.cpu.arch.isMips(),
+        .Obj => false,
     };
 }
 
@@ -260,6 +264,7 @@ pub fn hasLlvmSupport(target: *const std.Target, ofmt: std.Target.ObjectFormat) 
 
         // Third-party LLVM backend exists.
         .ez80,
+        .z80,
         => false,
 
         // No LLVM backend exists.
@@ -267,7 +272,6 @@ pub fn hasLlvmSupport(target: *const std.Target, ofmt: std.Target.ObjectFormat) 
         .arceb,
         .hppa,
         .hppa64,
-        .kalimba,
         .kvx,
         .m88k,
         .microblaze,
@@ -544,6 +548,8 @@ pub fn clangSupportsTargetCpuArg(target: *const std.Target) bool {
     return switch (target.cpu.arch) {
         .arc,
         .msp430,
+        .spirv32,
+        .spirv64,
         .ve,
         .xcore,
         .xtensa,
@@ -661,8 +667,7 @@ pub fn addrSpaceIsLogical(target: *const std.Target, as: AddressSpace) bool {
             .push_constant,
             => true,
             .shared => !features.isEnabled(@backingInt(std.Target.spirv.Feature.variable_pointers)),
-            .storage_buffer => !features.isEnabled(@backingInt(std.Target.spirv.Feature.variable_pointers)) and
-                !features.isEnabled(@backingInt(std.Target.spirv.Feature.variable_pointers_storage_buffer)),
+            .storage_buffer => !features.isEnabled(@backingInt(std.Target.spirv.Feature.variable_pointers_storage_buffer)),
             .physical_storage_buffer => false,
             else => unreachable,
         },
@@ -670,56 +675,14 @@ pub fn addrSpaceIsLogical(target: *const std.Target, as: AddressSpace) bool {
     };
 }
 
-pub fn isDynamicAMDGCNFeature(target: *const std.Target, feature: std.Target.Cpu.Feature) bool {
-    if (target.cpu.arch != .amdgcn) return false;
-
-    const sramecc_only = &[_]*const std.Target.Cpu.Model{
-        &std.Target.amdgcn.cpu.gfx1010,
-        &std.Target.amdgcn.cpu.gfx1011,
-        &std.Target.amdgcn.cpu.gfx1012,
-        &std.Target.amdgcn.cpu.gfx1013,
-    };
-    const xnack_or_sramecc = &[_]*const std.Target.Cpu.Model{
-        &std.Target.amdgcn.cpu.gfx1030,
-        &std.Target.amdgcn.cpu.gfx1031,
-        &std.Target.amdgcn.cpu.gfx1032,
-        &std.Target.amdgcn.cpu.gfx1033,
-        &std.Target.amdgcn.cpu.gfx1034,
-        &std.Target.amdgcn.cpu.gfx1035,
-        &std.Target.amdgcn.cpu.gfx1036,
-        &std.Target.amdgcn.cpu.gfx1100,
-        &std.Target.amdgcn.cpu.gfx1101,
-        &std.Target.amdgcn.cpu.gfx1102,
-        &std.Target.amdgcn.cpu.gfx1103,
-        &std.Target.amdgcn.cpu.gfx1150,
-        &std.Target.amdgcn.cpu.gfx1151,
-        &std.Target.amdgcn.cpu.gfx1152,
-        &std.Target.amdgcn.cpu.gfx1153,
-        &std.Target.amdgcn.cpu.gfx1200,
-        &std.Target.amdgcn.cpu.gfx1201,
-    };
-    const feature_tag: std.Target.amdgcn.Feature = @fromBackingInt(@intCast(feature.index));
-
-    if (feature_tag == .sramecc) {
-        if (std.mem.findScalar(
-            *const std.Target.Cpu.Model,
-            sramecc_only ++ xnack_or_sramecc,
-            target.cpu.model,
-        )) |_| return true;
-    }
-    if (feature_tag == .xnack) {
-        if (std.mem.findScalar(
-            *const std.Target.Cpu.Model,
-            xnack_or_sramecc,
-            target.cpu.model,
-        )) |_| return true;
-    }
-
-    return false;
-}
-
 pub fn llvmMachineAbi(target: *const std.Target) ?[:0]const u8 {
     return switch (target.cpu.arch) {
+        .aarch64, .aarch64_be => if (target.abi.float() == .soft)
+            "aapcs-soft"
+        else if (target.os.tag.isDarwin())
+            "darwinpcs"
+        else
+            "aapcs",
         .arm, .armeb, .thumb, .thumbeb => "aapcs",
         .loongarch64 => switch (target.abi) {
             .gnusf, .muslsf => "lp64s",

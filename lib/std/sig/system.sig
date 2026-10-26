@@ -388,13 +388,6 @@ pub fn resolveTargetQuery(io: Io, query: Target.Query) DetectError!Target {
                 cpu.features.addFeature(@backingInt(Target.x86.Feature.@"32bit_mode"));
             }
         },
-        .arm, .armeb => {
-            // XXX What do we do if the target has the noarm feature?
-            //     What do we do if the user specifies +thumb_mode?
-        },
-        .thumb, .thumbeb => {
-            cpu.features.addFeature(@backingInt(Target.arm.Feature.thumb_mode));
-        },
         else => {},
     }
     updateCpuFeatures(
@@ -434,24 +427,9 @@ pub fn resolveTargetQuery(io: Io, query: Target.Query) DetectError!Target {
 
     // These CPU feature hacks have to come after ABI detection.
     {
-        if (result.cpu.arch == .hexagon) {
-            // Both LLVM and LLD have broken support for the small data area. Yet LLVM has the
-            // feature on by default for all Hexagon CPUs. Clang sort of solves this by defaulting
-            // the `-gpsize` command line parameter for the Hexagon backend to 0, so that no
-            // constants get placed in the SDA. (This of course breaks down if the user passes
-            // `-G <n>` to Clang...) We can't do the `-gpsize` hack because we can have multiple
-            // concurrent LLVM emit jobs, and command line options in LLVM are shared globally. So
-            // just force this feature off. Lovely stuff.
-            result.cpu.features.removeFeature(@backingInt(Target.hexagon.Feature.small_data));
-        }
-
         // https://github.com/llvm/llvm-project/issues/105978
         if (result.cpu.arch.isArm() and result.abi.float() == .soft) {
             result.cpu.features.removeFeature(@backingInt(Target.arm.Feature.vfp2));
-        }
-
-        if (result.cpu.arch.isXtensa() and result.abi == .call0) {
-            result.cpu.features.removeFeature(@backingInt(Target.xtensa.Feature.windowed));
         }
 
         // The consolidated native SB0 target reserves x18 for kernel/platform use.
