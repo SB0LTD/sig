@@ -124,6 +124,7 @@ pub const Feature = enum {
     rcpc3,
     rcpc_immo,
     rdm,
+    reserve_x18,
     rme,
     sb,
     sel2,
@@ -914,6 +915,11 @@ pub const all_features = blk: {
         .dependencies = featureSet(&[_]Feature{
             .neon,
         }),
+    };
+    result[@backingInt(Feature.reserve_x18)] = .{
+        .llvm_name = "reserve-x18",
+        .description = "Reserve X18, making it unavailable as a GPR",
+        .dependencies = featureSet(&[_]Feature{}),
     };
     result[@backingInt(Feature.rme)] = .{
         .llvm_name = "rme",

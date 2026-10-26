@@ -343,10 +343,7 @@ const targets = [_]ArchTarget{
                 .llvm_name = "reserve-x15",
                 .omit = true,
             },
-            .{
-                .llvm_name = "reserve-x18",
-                .omit = true,
-            },
+            // "reserve-x18" stays: the SB0 ABI makes it mandatory.
             .{
                 .llvm_name = "reserve-x20",
                 .omit = true,
