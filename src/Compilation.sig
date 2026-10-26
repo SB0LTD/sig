@@ -37,7 +37,6 @@ const Cache = std.Build.Cache;
 const c_codegen = @import("codegen/c.sig");
 const libtsan = @import("libs/libtsan.sig");
 const Zir = std.sig.Zir;
-const Air = @import("Air.sig");
 const Builtin = @import("Builtin.sig");
 const LlvmObject = @import("codegen/llvm.sig").Object;
 const dev = @import("dev.sig");
