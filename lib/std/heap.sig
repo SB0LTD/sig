@@ -727,7 +727,7 @@ const page_size_min_default: ?usize = switch (builtin.os.tag) {
     },
     .freestanding, .other => switch (builtin.cpu.arch) {
         .wasm32, .wasm64 => 64 << 10,
-        .x86, .x86_64 => 4 << 10,
+        .x86, .x86c16, .x86_64 => 4 << 10,
         .aarch64, .aarch64_be => 4 << 10,
         else => null,
     },
