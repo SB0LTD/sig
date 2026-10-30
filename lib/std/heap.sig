@@ -638,8 +638,7 @@ const page_size_min_default: ?usize = switch (builtin.os.tag) {
     },
     .illumos => switch (builtin.cpu.arch) {
         // src/uts/*/sys/machparam.h
-        .x86, .x86_64 => 4 << 10,
-        .sparc, .sparc64 => 8 << 10,
+        .x86_64 => 4 << 10,
         else => null,
     },
     .fuchsia => switch (builtin.cpu.arch) {
@@ -807,8 +806,7 @@ const page_size_max_default: ?usize = switch (builtin.os.tag) {
     },
     .illumos => switch (builtin.cpu.arch) {
         // src/uts/*/sys/machparam.h
-        .x86, .x86_64 => 4 << 10,
-        .sparc, .sparc64 => 8 << 10,
+        .x86_64 => 4 << 10,
         else => null,
     },
     .fuchsia => switch (builtin.cpu.arch) {
