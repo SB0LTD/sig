@@ -575,7 +575,7 @@ fn abiAndDynamicLinkerFromFile(
                 if (builtin.target.os.tag == .linux and result.isGnuLibC() and query.glibc_version == null) {
                     var dyn_it = header.iterateDynamicSection(file_reader, phdr.offset, phdr.filesz);
                     while (try dyn_it.next()) |dyn| {
-                        if (dyn.tag == elf.DT_RUNPATH) {
+                        if (dyn.tag.dt == elf.DT.RUNPATH) {
                             rpath_offset = dyn.val;
                             break;
                         }

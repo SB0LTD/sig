@@ -109,16 +109,16 @@ pub fn linkmap_iterator() error{InvalidExe}!LinkMap.Iterator {
 
     const link_map_ptr = init: {
         var i: usize = 0;
-        while (_DYNAMIC[i].tag != elf.DT_NULL) : (i += 1) {
-            switch (_DYNAMIC[i].tag) {
-                elf.DT_DEBUG => {
+        while (_DYNAMIC[i].tag.dt != elf.DT.NULL) : (i += 1) {
+            switch (_DYNAMIC[i].tag.dt) {
+                .DEBUG => {
                     const ptr = @as(?*RDebug, @ptrFromInt(_DYNAMIC[i].val));
                     if (ptr) |r_debug| {
                         if (r_debug.version != 1) return error.InvalidExe;
                         break :init r_debug.map;
                     }
                 },
-                elf.DT_PLTGOT => {
+                .PLTGOT => {
                     const ptr = @as(?[*]usize, @ptrFromInt(_DYNAMIC[i].val));
                     if (ptr) |got_table| {
                         // The address to the link_map structure is stored in

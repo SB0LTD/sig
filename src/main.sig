@@ -404,7 +404,7 @@ fn mainArgs(
         .objdump => {
             return jitCmd(gpa, arena, io, cmd_args, environ_map, .{
                 .cmd_name = "objdump",
-                .root_src_path = "objdump.sig",
+                .root_src_path = "Objdump.sig",
             });
         },
         .std => {

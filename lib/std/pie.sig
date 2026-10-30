@@ -343,8 +343,8 @@ pub fn relocate(phdrs: []const elf.ElfN.Phdr) void {
     {
         // `dynv` has no defined order. Fix that.
         var i: usize = 0;
-        while (dynv[i].tag != elf.DT_NULL) : (i += 1) {
-            if (dynv[i].tag < elf.DT_NUM) sorted_dynv[@bitCast(dynv[i].tag)] = dynv[i].val;
+        while (dynv[i].tag.dt != .NULL) : (i += 1) {
+            if (@backingInt(dynv[i].tag.dt) < elf.DT_NUM) sorted_dynv[@bitCast(@backingInt(dynv[i].tag))] = dynv[i].val;
         }
     }
 
@@ -353,8 +353,8 @@ pub fn relocate(phdrs: []const elf.ElfN.Phdr) void {
         const count: elf.Addr = blk: {
             // This is an architecture-specific tag, so not part of `sorted_dynv`.
             var i: usize = 0;
-            while (dynv[i].tag != elf.DT_NULL) : (i += 1) {
-                if (dynv[i].tag == elf.DT_MIPS_LOCAL_GOTNO) break :blk dynv[i].val;
+            while (dynv[i].tag.dt != .NULL) : (i += 1) {
+                if (@backingInt(dynv[i].tag.dt) == elf.DT_MIPS_LOCAL_GOTNO) break :blk dynv[i].val;
             }
 
             break :blk 0;
@@ -398,15 +398,15 @@ pub fn relocate(phdrs: []const elf.ElfN.Phdr) void {
         );
         var current: [*]usize = undefined;
         for (relrs) |r| {
-            if ((r & 1) == 0) {
-                current = @ptrFromInt(base_addr + r);
+            if ((@backingInt(r) & 1) == 0) {
+                current = @ptrFromInt(base_addr + @backingInt(r));
                 current[0] += base_addr;
                 current += 1;
             } else {
                 // Skip the first bit; there are 63 locations in the bitmap.
                 var i: if (@sizeOf(usize) == 8) u6 else u5 = 1;
                 while (i < @bitSizeOf(elf.ElfN.Relr)) : (i += 1) {
-                    if (((r >> i) & 1) != 0) current[i] += base_addr;
+                    if (((@backingInt(r) >> i) & 1) != 0) current[i] += base_addr;
                 }
 
                 current += @bitSizeOf(elf.ElfN.Relr) - 1;
