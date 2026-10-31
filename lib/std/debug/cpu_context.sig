@@ -473,21 +473,49 @@ const Arm = struct {
 
     pub inline fn current() Arm {
         var ctx: Arm = undefined;
+        // thumb1 only supports STM with writeback enabled, and in that case r0 shouldn't be
+        // included in the register list, as that creates an ambiguity between whether r0 is
+        // modified before or after r0 is written to memory.  So to avoid this we store it
+        // separately.
+        //
+        // Additionally R8-R15 cannot be stored directly by STM nor STR on thumb1, so we copy
+        // them to R1-R2 and STM those.  We could save a couple extra bytes/cycles by doing two
+        // groups of 4xMOV+STM instead of four groups of 2xMOV+STM, but that would require
+        // clobbering five registers instead of three, and that probably negates the advantage.
+        //
+        // r0 is both an input register and a clobber. musl and glibc achieve this with
+        // a "+" constraint, which isn't supported in Sig, so instead we separately list
+        // r0 as both an input and an output. Listing it as an input and a clobber would
+        // cause the C backend to emit invalid code that results in:
+        // "error: asm-specifier for input or output variable conflicts with asm clobber list"
+        var r0_out: usize = undefined;
         asm volatile (
-            \\ // For compatibility with Thumb, we can't write r13 (sp) or r15 (pc) with stm.
-            \\ stm r0, {r0-r12}
-            \\ str r13, [r0, #0x34]
-            \\ str r14, [r0, #0x38]
-            \\ mov r1, pc
-            \\ str r1, [r0, #0x3c]
-            :
-            : [r] "{r0}" (&ctx.r),
-            : .{ .r1 = true, .memory = true });
+            \\ str r0, [r0, #-4]
+            \\ stm r0!, {r1-r7}
+            \\ // r0 is now &ctx.r[8]
+            \\ mov r1, r8
+            \\ mov r2, r9
+            \\ stm r0!, {r1-r2}
+            \\ // r0 is now &ctx.r[10]
+            \\ mov r1, r10
+            \\ mov r2, r11
+            \\ stm r0!, {r1-r2}
+            \\ // r0 is now &ctx.r[12]
+            \\ mov r1, r12
+            \\ mov r2, r13
+            \\ stm r0!, {r1-r2}
+            \\ // r0 is now &ctx.r[14]
+            \\ mov r1, r14
+            \\ mov r2, r15
+            \\ stm r0!, {r1-r2}
+            : [r0_out] "={r0}" (r0_out),
+            : [r] "{r0}" (&ctx.r[1]),
+            : .{ .r1 = true, .r2 = true, .memory = true });
         return ctx;
     }
 
     pub fn getFp(ctx: *const Arm) usize {
-        return ctx.r[11];
+        return ctx.r[if (native_arch.isThumb()) 7 else 11];
     }
     pub fn getPc(ctx: *const Arm) usize {
         return ctx.r[15];
