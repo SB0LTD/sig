@@ -118,17 +118,17 @@ pub fn buildTsan(comp: *Compilation, prog_node: std.Progress.Node) BuildError!vo
         return error.AlreadyReported;
     };
 
-    var c_source_files = std.array_list.Managed(Compilation.CSourceFile).init(arena);
-    try c_source_files.ensureUnusedCapacity(tsan_sources.len);
+    var c_source_files: std.ArrayList(Compilation.CSourceFile) = .empty;
+    try c_source_files.ensureUnusedCapacity(arena, tsan_sources.len);
 
     const tsan_include_path = try comp.dirs.sig_lib.join(arena, &.{"libtsan"});
     for (tsan_sources) |tsan_src| {
-        var cflags = std.array_list.Managed([]const u8).init(arena);
+        var cflags: std.ArrayList([]const u8) = .empty;
 
-        try cflags.append("-I");
-        try cflags.append(tsan_include_path);
+        try cflags.append(arena, "-I");
+        try cflags.append(arena, tsan_include_path);
 
-        try addCcArgs(target, &cflags);
+        try addCcArgs(target, arena, &cflags);
 
         c_source_files.appendAssumeCapacity(.{
             .src_path = try comp.dirs.sig_lib.join(arena, &.{ "libtsan", tsan_src }),
@@ -142,14 +142,14 @@ pub fn buildTsan(comp: *Compilation, prog_node: std.Progress.Node) BuildError!vo
         .windows => &windows_tsan_sources,
         else => &unix_tsan_sources,
     };
-    try c_source_files.ensureUnusedCapacity(platform_tsan_sources.len);
+    try c_source_files.ensureUnusedCapacity(arena, platform_tsan_sources.len);
     for (platform_tsan_sources) |tsan_src| {
-        var cflags = std.array_list.Managed([]const u8).init(arena);
+        var cflags: std.ArrayList([]const u8) = .empty;
 
-        try cflags.append("-I");
-        try cflags.append(tsan_include_path);
+        try cflags.append(arena, "-I");
+        try cflags.append(arena, tsan_include_path);
 
-        try addCcArgs(target, &cflags);
+        try addCcArgs(target, arena, &cflags);
 
         c_source_files.appendAssumeCapacity(.{
             .src_path = try comp.dirs.sig_lib.join(arena, &.{ "libtsan", tsan_src }),
@@ -168,12 +168,12 @@ pub fn buildTsan(comp: *Compilation, prog_node: std.Progress.Node) BuildError!vo
             .x86_64 => "tsan_rtl_amd64.S",
             else => return error.TSANUnsupportedCPUArchitecture,
         };
-        var cflags = std.array_list.Managed([]const u8).init(arena);
+        var cflags: std.ArrayList([]const u8) = .empty;
 
-        try cflags.append("-I");
-        try cflags.append(tsan_include_path);
-
-        try cflags.append("-DNDEBUG");
+        try cflags.appendSlice(arena, &.{
+            "-I",       tsan_include_path,
+            "-DNDEBUG",
+        });
 
         c_source_files.appendAssumeCapacity(.{
             .src_path = try comp.dirs.sig_lib.join(arena, &.{ "libtsan", asm_source }),
@@ -182,19 +182,19 @@ pub fn buildTsan(comp: *Compilation, prog_node: std.Progress.Node) BuildError!vo
         });
     }
 
-    try c_source_files.ensureUnusedCapacity(sanitizer_common_sources.len);
+    try c_source_files.ensureUnusedCapacity(arena, sanitizer_common_sources.len);
     const sanitizer_common_include_path = try comp.dirs.sig_lib.join(arena, &.{
         "libtsan", "sanitizer_common",
     });
     for (sanitizer_common_sources) |common_src| {
-        var cflags = std.array_list.Managed([]const u8).init(arena);
+        var cflags: std.ArrayList([]const u8) = .empty;
 
-        try cflags.append("-I");
-        try cflags.append(sanitizer_common_include_path);
-        try cflags.append("-I");
-        try cflags.append(tsan_include_path);
+        try cflags.appendSlice(arena, &.{
+            "-I", sanitizer_common_include_path,
+            "-I", tsan_include_path,
+        });
 
-        try addCcArgs(target, &cflags);
+        try addCcArgs(target, arena, &cflags);
 
         c_source_files.appendAssumeCapacity(.{
             .src_path = try comp.dirs.sig_lib.join(arena, &.{
@@ -209,16 +209,16 @@ pub fn buildTsan(comp: *Compilation, prog_node: std.Progress.Node) BuildError!vo
         &sanitizer_libcdep_sources
     else
         &sanitizer_nolibc_sources;
-    try c_source_files.ensureUnusedCapacity(to_c_or_not_to_c_sources.len);
+    try c_source_files.ensureUnusedCapacity(arena, to_c_or_not_to_c_sources.len);
     for (to_c_or_not_to_c_sources) |c_src| {
-        var cflags = std.array_list.Managed([]const u8).init(arena);
+        var cflags: std.ArrayList([]const u8) = .empty;
 
-        try cflags.append("-I");
-        try cflags.append(sanitizer_common_include_path);
-        try cflags.append("-I");
-        try cflags.append(tsan_include_path);
+        try cflags.appendSlice(arena, &.{
+            "-I", sanitizer_common_include_path,
+            "-I", tsan_include_path,
+        });
 
-        try addCcArgs(target, &cflags);
+        try addCcArgs(target, arena, &cflags);
 
         c_source_files.appendAssumeCapacity(.{
             .src_path = try comp.dirs.sig_lib.join(arena, &.{
@@ -229,14 +229,15 @@ pub fn buildTsan(comp: *Compilation, prog_node: std.Progress.Node) BuildError!vo
         });
     }
 
-    try c_source_files.ensureUnusedCapacity(sanitizer_symbolizer_sources.len);
+    try c_source_files.ensureUnusedCapacity(arena, sanitizer_symbolizer_sources.len);
     for (sanitizer_symbolizer_sources) |c_src| {
-        var cflags = std.array_list.Managed([]const u8).init(arena);
+        var cflags: std.ArrayList([]const u8) = .empty;
 
-        try cflags.append("-I");
-        try cflags.append(tsan_include_path);
+        try cflags.appendSlice(arena, &.{
+            "-I", tsan_include_path,
+        });
 
-        try addCcArgs(target, &cflags);
+        try addCcArgs(target, arena, &cflags);
 
         c_source_files.appendAssumeCapacity(.{
             .src_path = try comp.dirs.sig_lib.join(arena, &.{
@@ -249,17 +250,16 @@ pub fn buildTsan(comp: *Compilation, prog_node: std.Progress.Node) BuildError!vo
 
     const interception_include_path = try comp.dirs.sig_lib.join(arena, &.{"interception"});
 
-    try c_source_files.ensureUnusedCapacity(interception_sources.len);
+    try c_source_files.ensureUnusedCapacity(arena, interception_sources.len);
     for (interception_sources) |c_src| {
-        var cflags = std.array_list.Managed([]const u8).init(arena);
+        var cflags: std.ArrayList([]const u8) = .empty;
 
-        try cflags.append("-I");
-        try cflags.append(interception_include_path);
+        try cflags.appendSlice(arena, &.{
+            "-I", interception_include_path,
+            "-I", tsan_include_path,
+        });
 
-        try cflags.append("-I");
-        try cflags.append(tsan_include_path);
-
-        try addCcArgs(target, &cflags);
+        try addCcArgs(target, arena, &cflags);
 
         c_source_files.appendAssumeCapacity(.{
             .src_path = try comp.dirs.sig_lib.join(arena, &.{
@@ -325,8 +325,12 @@ pub fn buildTsan(comp: *Compilation, prog_node: std.Progress.Node) BuildError!vo
     comp.tsan_lib = crt_file;
 }
 
-fn addCcArgs(target: *const std.Target, args: *std.array_list.Managed([]const u8)) error{OutOfMemory}!void {
-    try args.appendSlice(&[_][]const u8{
+fn addCcArgs(
+    target: *const std.Target,
+    allocator: std.mem.Allocator,
+    args: *std.ArrayList([]const u8),
+) error{OutOfMemory}!void {
+    try args.appendSlice(allocator, &.{
         "-nostdinc++",
         "-fvisibility=hidden",
         "-fvisibility-inlines-hidden",
@@ -337,11 +341,11 @@ fn addCcArgs(target: *const std.Target, args: *std.array_list.Managed([]const u8
     });
 
     if (target.abi.isAndroid() and target.os.version_range.linux.android >= 29) {
-        try args.append("-fno-emulated-tls");
+        try args.append(allocator, "-fno-emulated-tls");
     }
 
     if (target.isMinGW()) {
-        try args.append("-fms-extensions");
+        try args.append(allocator, "-fms-extensions");
     }
 }
 
