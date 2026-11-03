@@ -1,0 +1,18 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const stroo = extern struct {
+    moo: ?[*c]u8,
+};
+export fn testf(fluff: *stroo) void {
+    _ = fluff.*;
+}
+#}
+#update
+#check errors {
+test.sig:2:10: error: extern structs cannot contain fields of type '?[*c]u8'
+test.sig:2:10: note: non-pointer optionals have no guaranteed in-memory representation
+#}

@@ -1,8 +1,9 @@
-#exe {
--Mroot=main.sig
+#sig build-exe {
+--name test
+-Mroot=test.sig
 #}
 
-#write main.sig {
+#write test.sig {
 const std = @import("std");
 pub fn main() !void {
     try std.Io.File.stdout().writeStreamingAll(io, a);
@@ -15,7 +16,7 @@ const io = std.Io.Threaded.global_single_threaded.io();
 Hello, World!
 #}
 
-#write main.sig {
+#write test.sig {
 const std = @import("std");
 pub fn main() !void {
     try std.Io.File.stdout().writeStreamingAll(io, a);
@@ -25,10 +26,10 @@ const io = std.Io.Threaded.global_single_threaded.io();
 #}
 #update "introduce compile error"
 #check errors {
-main.sig:5:11: error: bad a
+test.sig:5:11: error: bad a
 #}
 
-#write main.sig {
+#write test.sig {
 const std = @import("std");
 pub fn main() !void {
     try std.Io.File.stdout().writeStreamingAll(io, b);
@@ -42,7 +43,7 @@ const io = std.Io.Threaded.global_single_threaded.io();
 Hi there!
 #}
 
-#write main.sig {
+#write test.sig {
 const std = @import("std");
 pub fn main() !void {
     try std.Io.File.stdout().writeStreamingAll(io, a);

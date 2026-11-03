@@ -1,0 +1,29 @@
+#sig build-exe {
+--name test
+-Mroot=test.sig
+#}
+
+#write test.sig {
+fn foo() !void { return error.FooError; }
+
+pub fn main() !void {
+    var i: usize = 0;
+    while (i < 2) {
+        const f = foo();
+        f catch {};
+
+        if (i == 1) return error.Stop;
+        i += 1;
+    }
+}
+#}
+#update
+#check error-trace {
+error: Stop
+test.sig:1:18: 0x? in foo (test*)
+fn foo() !void { return error.FooError; }
+                 ^
+test.sig:9:21: 0x? in main (test*)
+        if (i == 1) return error.Stop;
+                    ^
+#}

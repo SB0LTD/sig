@@ -1,0 +1,14 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+comptime {
+    comptime var x = undefined;
+}
+#}
+#update
+#check errors {
+test.sig:2:5: error: 'comptime var' is redundant in comptime scope
+#}

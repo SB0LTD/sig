@@ -1,36 +1,36 @@
-#skip amdgcn-amdhsa-none-baseline-whole-llvm-lld-pic
+#skip amdgcn-amdhsa-none-baseline-whole-llvm-debug-lld
 
-#skip bpfeb-freestanding-none-baseline-whole-llvm-lld-pic
+#skip bpfeb-freestanding-none-baseline-whole-llvm-debug-lld
 
-#skip bpfel-freestanding-none-baseline-whole-llvm-lld-pic
+#skip bpfel-freestanding-none-baseline-whole-llvm-debug-lld
 
-#skip csky-freestanding-eabi-baseline-whole-llvm-lld-pic
-#skip csky-freestanding-eabihf-baseline-whole-llvm-lld-pic
-#skip csky-linux-eabi-baseline-whole-llvm-lld-pic
-#skip csky-linux-eabihf-baseline-whole-llvm-lld-pic
-#skip csky-linux-gnueabi-baseline-whole-llvm-lld-pic
-#skip csky-linux-gnueabihf-baseline-whole-llvm-lld-pic
+#skip csky-freestanding-eabi-baseline-whole-llvm-debug-lld
+#skip csky-freestanding-eabihf-baseline-whole-llvm-debug-lld
+#skip csky-linux-eabi-baseline-whole-llvm-debug-lld
+#skip csky-linux-eabihf-baseline-whole-llvm-debug-lld
+#skip csky-linux-gnueabi-baseline-whole-llvm-debug-lld
+#skip csky-linux-gnueabihf-baseline-whole-llvm-debug-lld
 
-#skip nvptx-cuda-none-baseline-whole-llvm-lld-pic
-#skip nvptx-nvcl-none-baseline-whole-llvm-lld-pic
+#skip nvptx-cuda-none-baseline-whole-llvm-debug-lld
+#skip nvptx-nvcl-none-baseline-whole-llvm-debug-lld
 
-#skip nvptx64-cuda-none-baseline-whole-llvm-lld-pic
-#skip nvptx64-nvcl-none-baseline-whole-llvm-lld-pic
+#skip nvptx64-cuda-none-baseline-whole-llvm-debug-lld
+#skip nvptx64-nvcl-none-baseline-whole-llvm-debug-lld
 
-#skip spirv32-opencl-none-baseline-whole-llvm-lld-pic
-#skip spirv32-opengl-none-baseline-whole-llvm-lld-pic
-#skip spirv32-vulkan-none-baseline-whole-llvm-lld-pic
+#skip spirv32-opencl-none-baseline-whole-llvm-debug-lld
+#skip spirv32-opengl-none-baseline-whole-llvm-debug-lld
+#skip spirv32-vulkan-none-baseline-whole-llvm-debug-lld
 
-#skip spirv64-amdhsa-none-baseline-whole-llvm-lld-pic
-#skip spirv64-opencl-none-baseline-whole-llvm-lld-pic
-#skip spirv64-vulkan-none-baseline-whole-llvm-lld-pic
+#skip spirv64-amdhsa-none-baseline-whole-llvm-debug-lld
+#skip spirv64-opencl-none-baseline-whole-llvm-debug-lld
+#skip spirv64-vulkan-none-baseline-whole-llvm-debug-lld
 
-#skip x86_64-linux-gnux32-baseline-whole-llvm-new-pic
-#skip x86_64-linux-muslx32-baseline-whole-llvm-new-pic
-#skip x86_64-linux-x32-baseline-whole-llvm-new-pic
+#skip x86_64-linux-gnux32-baseline-whole-llvm-debug-new
+#skip x86_64-linux-muslx32-baseline-whole-llvm-debug-new
+#skip x86_64-linux-x32-baseline-whole-llvm-debug-new
 
-#obj {
---name test -fno-lld -fno-new-linker -ofmt=llvmir
+#sig build-obj {
+--name test -ofmt=llvmir -fno-lld -fno-new-linker
 -Mroot=test.sig
 #}
 
@@ -41,12 +41,16 @@ export fn entry(ptr: *allowzero i16) i16 {
 #}
 #update "load"
 #check llvm {
-define #...@test.entry(ptr #...%0) #...#0 #...{
-#...load i16, ptr %0#...
+...
+define ... @test.entry(ptr ... %ptr) ... #attrs ... {
+  ...
+  %ptr.load = load i16, ptr %ptr, align ?, !...
+  ...
 }
 
-#...
-attributes #0 = {#... null_pointer_is_valid #...}
+...
+attributes #attrs = { ... null_pointer_is_valid ... }
+...
 #}
 
 #write test.sig {
@@ -56,12 +60,16 @@ export fn entry(ptr: *allowzero i16) void {
 #}
 #update "store"
 #check llvm {
-define #...@test.entry(ptr #...%0) #...#0 #...{
-#...store i16 42, ptr %0#...
+...
+define ... @test.entry(ptr ... %ptr) ... #attrs ... {
+  ...
+  store i16 42, ptr %ptr, align ?, !...
+  ...
 }
 
-#...
-attributes #0 = {#... null_pointer_is_valid #...}
+...
+attributes #attrs = { ... null_pointer_is_valid ... }
+...
 #}
 
 #write test.sig {
@@ -75,12 +83,16 @@ fn entry2(slice: []allowzero i16) i16 {
 #}
 #update "slice load"
 #check llvm {
-define #...@test.entry2(#..., ptr #...%1, #...) #...#2 #...{
-#...load i16, ptr %#...
+...
+define ... @test.entry2(..., ptr ... %slice.ptr, isize ... %slice.len) ... #attrs ... {
+  ...
+  %slice.load = load i16, ptr %slice.ptr.0, align ?, !...
+  ...
 }
 
-#...
-attributes #2 = {#... null_pointer_is_valid #...}
+...
+attributes #attrs = { ... null_pointer_is_valid ... }
+...
 #}
 
 #write test.sig {
@@ -94,10 +106,14 @@ fn entry2(slice: []allowzero i16) void {
 #}
 #update "slice store"
 #check llvm {
-define #...@test.entry2(#..., ptr #...%1, #...) #...#2 #...{
-#...store i16 42, ptr %#...
+...
+define ... @test.entry2(..., ptr ... %slice.ptr, isize ... %slice.len) ... #attrs ... {
+  ...
+  store i16 42, ptr %slice.ptr.0, align ?, !...
+  ...
 }
 
-#...
-attributes #2 = {#... null_pointer_is_valid #...}
+...
+attributes #attrs = { ... null_pointer_is_valid ... }
+...
 #}

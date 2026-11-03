@@ -1,0 +1,15 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry() void {
+    const e = error.Foo;
+    @panic(e);
+}
+#}
+#update
+#check errors {
+test.sig:3:12: error: expected type '[]const u8', found 'error{Foo}'
+#}

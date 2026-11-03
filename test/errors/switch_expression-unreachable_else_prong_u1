@@ -1,0 +1,21 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+fn foo(x: u1) void {
+    switch (x) {
+        0 => {},
+        1 => {},
+        else => {},
+    }
+}
+export fn entry() usize {
+    return @sizeOf(@TypeOf(&foo));
+}
+#}
+#update
+#check errors {
+test.sig:5:14: error: unreachable else prong; all cases already handled
+#}

@@ -1,0 +1,15 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry() void {
+    const slice = @as([*]i32, undefined)[0..1];
+    _ = slice;
+}
+#}
+#update
+#check errors {
+test.sig:2:41: error: non-zero length slice of undefined pointer
+#}

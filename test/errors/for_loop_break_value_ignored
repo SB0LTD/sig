@@ -1,0 +1,21 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+fn returns() usize {
+    return 2;
+}
+
+export fn f1() void {
+    for ("hello") |_| {
+        break returns();
+    }
+}
+#}
+#update
+#check errors {
+test.sig:6:5: error: incompatible types: 'usize' and 'void'
+test.sig:7:22: note: type 'usize' here
+#}

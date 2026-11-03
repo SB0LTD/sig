@@ -1,0 +1,15 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+comptime {
+    const E = @Enum(u1, .exhaustive, &.{ "f0", "f1", "f2" }, &.{ 0, 1, 2 });
+    _ = E;
+}
+#}
+#update
+#check errors {
+test.sig:2:72: error: type 'u1' cannot represent integer value '2'
+#}

@@ -1,8 +1,9 @@
-#exe {
--Mroot=main.sig
+#sig build-exe {
+--name test
+-Mroot=test.sig
 #}
 
-#write main.sig {
+#write test.sig {
 const foo = @as(u8, 123);
 comptime {
     // depends on value of `foo`
@@ -17,7 +18,7 @@ pub fn main() void {}
 #update
 #check stdout
 
-#write main.sig {
+#write test.sig {
 const foo = @as(u16, 123);
 comptime {
     // depends on value of `foo`
@@ -31,5 +32,5 @@ pub fn main() void {}
 #}
 #update "change the type"
 #check errors {
-main.sig:8:37: error: reached unreachable code
+test.sig:8:37: error: reached unreachable code
 #}

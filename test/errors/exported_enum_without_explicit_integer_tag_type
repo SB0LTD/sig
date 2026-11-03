@@ -1,0 +1,23 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const E = enum { one, two };
+comptime {
+    @export(&E, .{ .name = "E" });
+}
+const e: E = .two;
+comptime {
+    @export(&e, .{ .name = "e" });
+}
+#}
+#update
+#check errors {
+test.sig:3:5: error: unable to export type 'type'
+test.sig:7:5: error: unable to export type 'test.E'
+test.sig:1:11: note: integer tag type of enum is inferred
+test.sig:1:11: note: consider explicitly specifying the integer tag type
+test.sig:1:11: note: enum declared here
+#}

@@ -1,0 +1,22 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const x = @extern(*const fn () callconv(.c) void, .{ .name = "foo" });
+
+export fn entry0() void {
+    comptime x();
+}
+
+export fn entry1() void {
+    @call(.always_inline, x, .{});
+}
+#}
+#update
+#check errors {
+test.sig:4:15: error: comptime call of extern function
+test.sig:4:5: note: 'comptime' keyword forces comptime evaluation
+test.sig:8:5: error: inline call of extern function
+#}

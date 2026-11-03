@@ -1,0 +1,45 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const S1 = extern struct { x: u32 };
+export fn entry1(x: S1) u32 {
+    return @backingInt(x);
+}
+
+const U1 = extern union { x: u32 };
+export fn entry2(x: U1) u32 {
+    return @backingInt(x);
+}
+
+export fn entry3(x: u32) u32 {
+    return @backingInt(x);
+}
+
+const S2 = packed struct { x: u32 };
+export fn entry4(x: u32) u32 {
+    return @backingInt(@as(S2, .{ .x = x }));
+}
+
+const U2 = packed union { x: u32 };
+export fn entry5(x: u32) u32 {
+    return @backingInt(@as(U2, .{ .x = x }));
+}
+#}
+#update
+#check errors {
+test.sig:3:24: error: non-packed struct 'test.S1' does not have a backing integer
+test.sig:1:19: note: struct declared here
+test.sig:8:24: error: non-packed union 'test.U1' does not have a backing integer
+test.sig:8:24: note: untagged union 'test.U1' does not have an enum tag with a backing integer
+test.sig:6:19: note: union declared here
+test.sig:12:24: error: expected enum, tagged union, packed union or packed struct, found 'u32'
+test.sig:17:24: error: @backingInt is ambiguous for type 'test.S2'
+test.sig:15:19: note: backing integer type of struct is inferred
+test.sig:15:19: note: consider explicitly specifying the backing integer type
+test.sig:22:24: error: @backingInt is ambiguous for type 'test.U2'
+test.sig:20:19: note: backing integer type of union is inferred
+test.sig:20:19: note: consider explicitly specifying the backing integer type
+#}

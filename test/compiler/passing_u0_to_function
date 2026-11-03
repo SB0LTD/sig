@@ -1,0 +1,15 @@
+#sig build-exe {
+--name test
+-Mroot=test.sig
+#}
+
+#write test.sig {
+pub fn main() void {
+    doNothing(0);
+}
+fn doNothing(arg: u0) void {
+    _ = arg;
+}
+#}
+#update
+#check stdout

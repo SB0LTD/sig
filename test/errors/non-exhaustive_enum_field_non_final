@@ -1,0 +1,16 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const B = enum(u1) {
+    a,
+    _,
+    b,
+};
+#}
+#update
+#check errors {
+test.sig:3:5: error: '_' field of non-exhaustive enum must be last
+#}

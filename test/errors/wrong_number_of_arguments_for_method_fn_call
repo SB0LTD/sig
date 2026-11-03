@@ -1,0 +1,24 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const Foo = struct {
+    fn method(self: *const Foo, a: i32) void {
+        _ = self;
+        _ = a;
+    }
+};
+fn f(foo: *const Foo) void {
+    foo.method(1, 2);
+}
+export fn entry() usize {
+    return @sizeOf(@TypeOf(&f));
+}
+#}
+#update
+#check errors {
+test.sig:8:8: error: member function expected 1 argument(s), found 2
+test.sig:2:5: note: function declared here
+#}

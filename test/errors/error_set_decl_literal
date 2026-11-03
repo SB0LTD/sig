@@ -1,0 +1,16 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry() void {
+    const E = error{Foo};
+    const e: E = .Foo;
+    _ = e;
+}
+#}
+#update
+#check errors {
+test.sig:3:19: error: expected type 'error{Foo}', found '@EnumLiteral()'
+#}

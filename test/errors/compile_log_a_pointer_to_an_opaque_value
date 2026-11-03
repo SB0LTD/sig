@@ -1,0 +1,17 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry() void {
+    @compileLog(@as(*const anyopaque, @ptrCast(&entry)));
+}
+#}
+#update
+#check errors {
+test.sig:2:5: error: found compile log statement
+
+Compile Log Output:
+@as(*const anyopaque, @as(*const anyopaque, @ptrCast(&test.entry)))
+#}

@@ -1,0 +1,15 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+var a: i32 = 1;
+var a: i32 = 2;
+#}
+#update
+#check errors {
+test.sig:1:5: error: duplicate struct member name 'a'
+test.sig:2:5: note: duplicate name here
+test.sig:1:1: note: struct declared here
+#}

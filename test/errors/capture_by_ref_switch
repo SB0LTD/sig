@@ -1,0 +1,16 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+test {
+    switch (undefined) {
+        .a => |*ident| {},
+    }
+}
+#}
+#update
+#check errors {
+test.sig:3:17: error: unused capture
+#}

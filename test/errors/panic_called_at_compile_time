@@ -1,0 +1,18 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry() void {
+    comptime {
+        @panic(
+            "aoeu",
+        );
+    }
+}
+#}
+#update
+#check errors {
+test.sig:3:9: error: encountered @panic at comptime: aoeu
+#}

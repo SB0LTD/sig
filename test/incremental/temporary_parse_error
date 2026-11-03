@@ -1,23 +1,24 @@
-#exe {
--Mroot=main.sig
+#sig build-exe {
+--name test
+-Mroot=test.sig
 #}
 
-#write main.sig {
+#write test.sig {
 const std = @import("std");
 pub fn main() !void {}
 #}
 #update
 #check stdout
 
-#write main.sig {
+#write test.sig {
 pub fn main() !void {
 #}
 #update "introduce parse error"
 #check errors {
-main.sig:2:1: error: expected statement, found 'EOF'
+test.sig:2:1: error: expected statement, found 'EOF'
 #}
 
-#write main.sig {
+#write test.sig {
 pub fn main() !void {}
 #}
 #update "fix parse error"

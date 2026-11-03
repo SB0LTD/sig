@@ -1,0 +1,16 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn a() void {
+    for (0..10, 10..20) |i| {
+        _ = i;
+    }
+}
+#}
+#update
+#check errors {
+test.sig:2:19: error: for input is not captured
+#}

@@ -1,0 +1,15 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+comptime {
+    const x = @divExact(10, 3);
+    _ = x;
+}
+#}
+#update
+#check errors {
+test.sig:2:15: error: exact division produced remainder
+#}

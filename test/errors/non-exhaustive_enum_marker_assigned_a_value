@@ -1,0 +1,16 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const A = enum {
+    a,
+    b,
+    _ = 1,
+};
+#}
+#update
+#check errors {
+test.sig:4:9: error: '_' is used to mark an enum as non-exhaustive and cannot be assigned a value
+#}

@@ -1,0 +1,24 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+fn inner() !void {
+    return error.SomethingBadHappened;
+}
+
+fn outer() !void {
+    return inner();
+}
+
+comptime {
+    outer() catch unreachable;
+}
+#}
+#update
+#check errors {
+test.sig:10:19: error: caught unexpected error 'SomethingBadHappened'
+test.sig:2:18: note: error returned here
+test.sig:6:5: note: error returned here
+#}

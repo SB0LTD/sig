@@ -1,0 +1,17 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry() void {
+    const x: i32 = 1234;
+    const y: *i32 = @ptrCast(&x);
+    _ = y;
+}
+#}
+#update
+#check errors {
+test.sig:3:21: error: @ptrCast discards const qualifier
+test.sig:3:21: note: use @constCast to discard const qualifier
+#}

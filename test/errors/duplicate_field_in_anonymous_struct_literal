@@ -1,0 +1,24 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry() void {
+    const anon = .{
+        .inner = .{
+            .a = .{
+                .something = "text",
+            },
+            .a = .{},
+        },
+    };
+    _ = anon;
+}
+#}
+#update
+#check errors {
+test.sig:4:14: error: duplicate struct field name
+test.sig:7:14: note: duplicate name here
+test.sig:3:19: note: struct declared here
+#}

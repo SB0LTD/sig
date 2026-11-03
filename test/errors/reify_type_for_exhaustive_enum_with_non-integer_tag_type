@@ -1,0 +1,15 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const Tag = @Enum(bool, .nonexhaustive, &.{}, &.{});
+export fn entry() void {
+    _ = @as(Tag, @enumFromInt(0));
+}
+#}
+#update
+#check errors {
+test.sig:1:19: error: expected integer tag type, found 'bool'
+#}

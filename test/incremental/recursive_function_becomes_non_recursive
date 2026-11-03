@@ -1,8 +1,9 @@
-#exe {
--Mroot=main.sig
+#sig build-exe {
+--name test
+-Mroot=test.sig
 #}
 
-#write main.sig {
+#write test.sig {
 pub fn main() !void {
     try foo(false);
 }
@@ -19,7 +20,7 @@ const io = std.Io.Threaded.global_single_threaded.io();
 non-recursive path
 #}
 
-#write main.sig {
+#write test.sig {
 pub fn main() !void {
     try foo(true);
 }

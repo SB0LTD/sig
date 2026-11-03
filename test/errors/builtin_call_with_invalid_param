@@ -1,0 +1,17 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn builtinCallBoolFunctionInlineWithVoid() void {
+    @call(.always_inline, boolFunction, .{{}});
+}
+
+fn boolFunction(_: bool) void {}
+#}
+#update
+#check errors {
+test.sig:2:43: error: expected type 'bool', found 'void'
+test.sig:5:20: note: parameter type declared here
+#}

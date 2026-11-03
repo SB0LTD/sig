@@ -1,0 +1,14 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry(x: i32) usize {
+    return @intFromPtr(x);
+}
+#}
+#update
+#check errors {
+test.sig:2:24: error: expected pointer, found 'i32'
+#}

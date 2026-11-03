@@ -1,0 +1,19 @@
+#sig build-obj {
+--name test
+-Mroot=test.sig
+#}
+
+#write test.sig {
+fn T() type {
+    return u64;
+}
+
+test {
+    struct {
+        var a: u64 = 0;
+    }.a, const b: T() = .{ 1, 2 };
+    _ = b;
+}
+#}
+#update
+#check errors

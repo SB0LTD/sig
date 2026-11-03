@@ -1,0 +1,17 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry() void {
+    const f: comptime_float = @import("inf.zon");
+    _ = f;
+}
+#}
+#write inf.zon "inf"
+#update
+#check errors {
+inf.zon:1:1: error: expected type 'comptime_float'
+test.sig:2:39: note: imported here
+#}

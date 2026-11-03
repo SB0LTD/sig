@@ -1,8 +1,9 @@
-#exe {
--Mroot=main.sig
+#sig build-exe {
+--name test
+-Mroot=test.sig
 #}
 
-#write main.sig {
+#write test.sig {
 pub fn main() void {
     _ = @as(S, undefined);
 }
@@ -16,7 +17,7 @@ const S = struct {
 #update
 #check stdout
 
-#write main.sig {
+#write test.sig {
 pub fn main() void {
     _ = @as(S, undefined);
 }

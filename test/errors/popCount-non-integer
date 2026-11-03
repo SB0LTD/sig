@@ -1,0 +1,14 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry(x: f32) u32 {
+    return @popCount(x);
+}
+#}
+#update
+#check errors {
+test.sig:2:22: error: expected integer or vector, found 'f32'
+#}

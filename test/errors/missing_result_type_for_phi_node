@@ -1,0 +1,19 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+fn foo() !void {
+    return anyerror.Foo;
+}
+export fn entry() void {
+    foo() catch 0;
+}
+#}
+#update
+#check errors {
+test.sig:5:11: error: incompatible types: 'void' and 'comptime_int'
+test.sig:5:11: note: type 'void' here
+test.sig:5:17: note: type 'comptime_int' here
+#}

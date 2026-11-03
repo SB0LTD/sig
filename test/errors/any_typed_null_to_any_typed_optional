@@ -1,0 +1,16 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry() void {
+    var a: ?*anyopaque = undefined;
+    a = @as(?usize, null);
+}
+#}
+#update
+#check errors {
+test.sig:3:9: error: expected type '?*anyopaque', found '?usize'
+test.sig:3:9: note: optional type child 'usize' cannot cast into optional type child '*anyopaque'
+#}

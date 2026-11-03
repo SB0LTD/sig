@@ -1,0 +1,21 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const T = union(enum) {
+    a,
+    pub fn f(self: T) void {
+        _ = self;
+    }
+};
+export fn entry() void {
+    T.a.f();
+}
+#}
+#update
+#check errors {
+test.sig:8:8: error: no field or member function named 'f' in '@typeInfo(test.T).@"union".tag_type.?'
+test.sig:1:11: note: enum declared here
+#}

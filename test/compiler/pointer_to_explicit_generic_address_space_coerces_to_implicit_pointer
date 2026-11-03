@@ -1,0 +1,12 @@
+#sig build-obj {
+--name test
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry(a: *addrspace(.generic) i32) *i32 {
+    return a;
+}
+#}
+#update
+#check errors

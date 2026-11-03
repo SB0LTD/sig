@@ -1,0 +1,13 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const bogus = @import("bogus-does-not-exist.sig");
+#}
+#update
+#check errors {
+bogus-does-not-exist.sig:1:1: error: unable to load "bogus-does-not-exist.sig": FileNotFound
+test.sig:1:23: note: file imported here
+#}

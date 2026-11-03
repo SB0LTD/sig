@@ -1,0 +1,131 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry1() void {
+    _ = @sizeOf(packed struct {
+        x: anyerror,
+    });
+}
+export fn entry2() void {
+    _ = @sizeOf(packed struct {
+        x: [2]u24,
+    });
+}
+export fn entry3() void {
+    _ = @sizeOf(packed struct {
+        x: anyerror!u32,
+    });
+}
+export fn entry4() void {
+    _ = @sizeOf(packed struct {
+        x: S,
+    });
+}
+export fn entry5() void {
+    _ = @sizeOf(packed struct {
+        x: U,
+    });
+}
+export fn entry6() void {
+    _ = @sizeOf(packed struct {
+        x: ?anyerror,
+    });
+}
+export fn entry7() void {
+    _ = @sizeOf(packed struct {
+        x: enum(u1) { A, B },
+    });
+}
+export fn entry8() void {
+    _ = @sizeOf(packed struct {
+        x: fn () void,
+    });
+}
+export fn entry9() void {
+    _ = @sizeOf(packed struct {
+        x: *const fn () void,
+    });
+}
+export fn entry10() void {
+    _ = @sizeOf(packed struct {
+        x: packed struct { x: i32 },
+    });
+}
+export fn entry11() void {
+    _ = @sizeOf(packed struct {
+        x: packed union { A: i32, B: u32 },
+    });
+}
+const S = struct {
+    x: i32,
+};
+const U = extern union {
+    A: i32,
+    B: u32,
+};
+export fn entry12() void {
+    _ = @sizeOf(packed struct {
+        x: packed struct { a: []u8 },
+    });
+}
+export fn entry13() void {
+    _ = @sizeOf(packed struct {
+        x: *type,
+    });
+}
+export fn entry14() void {
+    const E = enum { implicit, backing, type };
+    _ = @sizeOf(packed struct {
+        x: E,
+    });
+}
+export fn entry15() void {
+    _ = @sizeOf(packed struct {
+        x: *const u32,
+    });
+}
+export fn entry16() void {
+    const E = enum(noreturn) {};
+    _ = @sizeOf(packed struct {
+        x: E,
+    });
+}
+#}
+#update
+#check errors {
+test.sig:3:12: error: packed structs cannot contain fields of type 'anyerror'
+test.sig:3:12: note: type does not have a bit-packed representation
+test.sig:8:12: error: packed structs cannot contain fields of type '[2]u24'
+test.sig:8:12: note: type does not have a bit-packed representation
+test.sig:13:20: error: packed structs cannot contain fields of type 'anyerror!u32'
+test.sig:13:20: note: type does not have a bit-packed representation
+test.sig:18:12: error: packed structs cannot contain fields of type 'test.S'
+test.sig:18:12: note: non-packed structs do not have a bit-packed representation
+test.sig:56:11: note: struct declared here
+test.sig:23:12: error: packed structs cannot contain fields of type 'test.U'
+test.sig:23:12: note: non-packed unions do not have a bit-packed representation
+test.sig:59:18: note: union declared here
+test.sig:28:12: error: packed structs cannot contain fields of type '?anyerror'
+test.sig:28:12: note: type does not have a bit-packed representation
+test.sig:38:12: error: packed structs cannot contain fields of type 'fn () void'
+test.sig:38:12: note: type does not have a bit-packed representation
+test.sig:43:12: error: packed structs cannot contain fields of type '*const fn () void'
+test.sig:43:12: note: pointers cannot be directly bitpacked
+test.sig:43:12: note: consider using 'usize' and '@intFromPtr'
+test.sig:65:31: error: packed structs cannot contain fields of type '[]u8'
+test.sig:65:31: note: slices do not have a bit-packed representation
+test.sig:70:12: error: packed structs cannot contain fields of type '*type'
+test.sig:70:12: note: pointers cannot be directly bitpacked
+test.sig:70:12: note: consider using 'usize' and '@intFromPtr'
+test.sig:76:12: error: packed structs cannot contain fields of type 'test.entry14.E'
+test.sig:74:15: note: integer tag type of enum is inferred
+test.sig:74:15: note: consider explicitly specifying the integer tag type
+test.sig:81:12: error: packed structs cannot contain fields of type '*const u32'
+test.sig:81:12: note: pointers cannot be directly bitpacked
+test.sig:81:12: note: consider using 'usize' and '@intFromPtr'
+test.sig:87:12: error: packed structs cannot contain fields of type 'test.entry16.E'
+test.sig:87:12: note: type does not have a bit-packed representation
+#}

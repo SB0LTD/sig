@@ -1,0 +1,14 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry(a: *i32) usize {
+    return @ptrCast(a);
+}
+#}
+#update
+#check errors {
+test.sig:2:12: error: expected pointer type, found 'usize'
+#}

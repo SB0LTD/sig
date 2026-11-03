@@ -1,0 +1,29 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const Test = struct {
+    bar: i32,
+};
+const Test2 = Test;
+fn foo(comptime T: type, x: T) u8 {
+    _ = x;
+    return switch (T) {
+        Test => 0,
+        u64 => 1,
+        Test2 => 2,
+        else => 3,
+    };
+}
+export fn entry() usize {
+    return @sizeOf(@TypeOf(foo(u32, 0)));
+}
+#}
+#update
+#check errors {
+test.sig:10:9: error: duplicate switch value 'test.Test'
+test.sig:8:9: note: previous value here
+test.sig:1:14: note: struct declared here
+#}

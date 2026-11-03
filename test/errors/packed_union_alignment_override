@@ -1,0 +1,16 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const U = packed union {
+    x: f32,
+    y: u8 align(10),
+    z: u32,
+};
+#}
+#update
+#check errors {
+test.sig:3:17: error: unable to override alignment of packed union fields
+#}

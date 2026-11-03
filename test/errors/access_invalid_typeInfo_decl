@@ -1,0 +1,15 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+pub const A = B;
+export fn foo() void {
+    _ = @typeInfo(@This()).@"struct".decl_names[0];
+}
+#}
+#update
+#check errors {
+test.sig:1:15: error: use of undeclared identifier 'B'
+#}

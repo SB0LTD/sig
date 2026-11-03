@@ -1,0 +1,19 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const C = enum(u1) {
+    a,
+    b,
+    _,
+};
+export fn entry() void {
+    _ = C.a;
+}
+#}
+#update
+#check errors {
+test.sig:1:11: error: non-exhaustive enum specifies every value
+#}

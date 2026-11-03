@@ -1,8 +1,9 @@
-#exe {
--Mroot=main.sig
+#sig build-exe {
+--name test
+-Mroot=test.sig
 #}
 
-#write main.sig {
+#write test.sig {
 const std = @import("std");
 const string = @embedFile("string.txt");
 pub fn main() !void {
@@ -29,10 +30,10 @@ Hello again, World!
 #delete string.txt
 #update "delete file"
 #check errors {
-main.sig:2:27: error: failed opening "string.txt": FileNotFound
+test.sig:2:27: error: failed opening "string.txt": FileNotFound
 #}
 
-#write main.sig {
+#write test.sig {
 const std = @import("std");
 const string = @embedFile("string.txt");
 pub fn main() !void {
@@ -45,7 +46,7 @@ const io = std.Io.Threaded.global_single_threaded.io();
 a hardcoded string
 #}
 
-#write main.sig {
+#write test.sig {
 const std = @import("std");
 const string = @embedFile("string.txt");
 pub fn main() !void {
@@ -55,7 +56,7 @@ const io = std.Io.Threaded.global_single_threaded.io();
 #}
 #update "re-introduce reference to file"
 #check errors {
-main.sig:2:27: error: failed opening "string.txt": FileNotFound
+test.sig:2:27: error: failed opening "string.txt": FileNotFound
 #}
 
 #write string.txt {

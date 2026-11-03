@@ -1,0 +1,27 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry() void {
+    inner(1);
+    inner(2);
+}
+fn inner(comptime n: usize) void {
+    comptime var i = 0;
+    inline while (i < n) : (i += 1) {
+        @compileLog("!@#$");
+    }
+}
+#}
+#update
+#check errors {
+test.sig:8:9: error: found compile log statement
+test.sig:8:9: note: also here
+
+Compile Log Output:
+@as(*const [4:0]u8, "!@#$")
+@as(*const [4:0]u8, "!@#$")
+@as(*const [4:0]u8, "!@#$")
+#}

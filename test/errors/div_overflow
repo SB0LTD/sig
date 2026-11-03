@@ -1,0 +1,16 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+comptime {
+    const a = -128;
+    const b: i8 = -1;
+    _ = a / b;
+}
+#}
+#update
+#check errors {
+test.sig:4:11: error: overflow of integer type 'i8' with value '128'
+#}

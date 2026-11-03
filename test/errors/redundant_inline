@@ -1,0 +1,14 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+comptime {
+    inline for ("foo") |_| {}
+}
+#}
+#update
+#check errors {
+test.sig:2:5: error: redundant inline keyword in comptime scope
+#}

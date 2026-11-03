@@ -1,0 +1,16 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+comptime {
+    var a: []u8 = undefined;
+    var b = a[0..10];
+    _ = &b;
+}
+#}
+#update
+#check errors {
+test.sig:3:14: error: slice of undefined
+#}

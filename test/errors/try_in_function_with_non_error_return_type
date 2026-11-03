@@ -1,0 +1,16 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn f() void {
+    try something();
+}
+fn something() anyerror!void {}
+#}
+#update
+#check errors {
+test.sig:2:5: error: expected type 'void', found 'anyerror'
+test.sig:1:15: note: function cannot return an error
+#}

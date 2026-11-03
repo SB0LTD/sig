@@ -1,0 +1,16 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const U = union(enum(comptime_int)) { a: u32 };
+comptime {
+    const u: U = .{ .a = 123 };
+    _ = u;
+}
+#}
+#update
+#check errors {
+test.sig:1:22: error: expected integer tag type, found 'comptime_int'
+#}

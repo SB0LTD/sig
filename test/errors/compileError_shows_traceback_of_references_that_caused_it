@@ -1,0 +1,21 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const foo = @compileError(
+    "aoeu",
+);
+
+const bar = baz + foo;
+const baz = 1;
+
+export fn entry() i32 {
+    return bar;
+}
+#}
+#update
+#check errors {
+test.sig:1:13: error: aoeu
+#}

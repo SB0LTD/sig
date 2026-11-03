@@ -1,0 +1,19 @@
+#sig test {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+test "@unionInit on union w/ tag but no fields" {
+    const S = struct {
+        comptime {
+            try expect(false);
+        }
+    };
+    _ = S;
+}
+#}
+#update
+#check errors {
+test.sig:4:13: error: 'try' outside function scope
+#}

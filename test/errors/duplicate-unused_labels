@@ -1,0 +1,49 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+comptime {
+    blk: {
+        blk: while (false) {}
+    }
+}
+comptime {
+    blk: while (false) {
+        blk: for (@as([0]void, undefined)) |_| {}
+    }
+}
+comptime {
+    blk: for (@as([0]void, undefined)) |_| {
+        blk: {}
+    }
+}
+comptime {
+    blk: {}
+}
+comptime {
+    blk: while (false) {}
+}
+comptime {
+    blk: for (@as([0]void, undefined)) |_| {}
+}
+comptime {
+    blk: switch (true) {
+        else => {},
+    }
+}
+#}
+#update
+#check errors {
+test.sig:3:9: error: redefinition of label 'blk'
+test.sig:2:5: note: previous definition here
+test.sig:8:9: error: redefinition of label 'blk'
+test.sig:7:5: note: previous definition here
+test.sig:13:9: error: redefinition of label 'blk'
+test.sig:12:5: note: previous definition here
+test.sig:17:5: error: unused block label
+test.sig:20:5: error: unused while loop label
+test.sig:23:5: error: unused for loop label
+test.sig:26:5: error: unused switch label
+#}

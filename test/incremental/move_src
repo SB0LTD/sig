@@ -1,8 +1,9 @@
-#exe {
--Mroot=main.sig
+#sig build-exe {
+--name test
+-Mroot=test.sig
 #}
 
-#write main.sig {
+#write test.sig {
 const std = @import("std");
 pub fn main() !void {
     var stdout_writer = std.Io.File.stdout().writerStreaming(io, &.{});
@@ -21,7 +22,7 @@ const io = std.Io.Threaded.global_single_threaded.io();
 7 123
 #}
 
-#write main.sig {
+#write test.sig {
 const std = @import("std");
 pub fn main() !void {
     var stdout_writer = std.Io.File.stdout().writerStreaming(io, &.{});

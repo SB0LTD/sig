@@ -1,0 +1,18 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry() void {
+    foo(
+        "hello".*,
+    );
+}
+pub extern fn foo(format: *const u8, ...) void;
+#}
+#update
+#check errors {
+test.sig:3:16: error: expected type '*const u8', found '[5:0]u8'
+test.sig:6:27: note: parameter type declared here
+#}

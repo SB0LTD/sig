@@ -1,0 +1,15 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+extern var foo;
+export fn entry() void {
+    foo;
+}
+#}
+#update
+#check errors {
+test.sig:1:8: error: unable to infer variable type
+#}

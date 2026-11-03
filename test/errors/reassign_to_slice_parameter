@@ -1,0 +1,17 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+pub fn reassign(s: []const u8) void {
+    s = s[0..];
+}
+export fn entry() void {
+    reassign("foo");
+}
+#}
+#update
+#check errors {
+test.sig:2:5: error: cannot assign to constant
+#}

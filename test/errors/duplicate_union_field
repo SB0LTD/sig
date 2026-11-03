@@ -1,0 +1,21 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const Foo = union {
+    Bar: i32,
+    Bar: usize,
+};
+export fn entry() void {
+    const a: Foo = undefined;
+    _ = a;
+}
+#}
+#update
+#check errors {
+test.sig:2:5: error: duplicate union member name 'Bar'
+test.sig:3:5: note: duplicate name here
+test.sig:1:13: note: union declared here
+#}

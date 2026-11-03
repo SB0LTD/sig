@@ -1,0 +1,17 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+extern fn foo() i32;
+const x = foo();
+export fn entry() i32 {
+    return x;
+}
+#}
+#update
+#check errors {
+test.sig:2:14: error: comptime call of extern function
+test.sig:2:14: note: initializer of container-level variable must be comptime-known
+#}

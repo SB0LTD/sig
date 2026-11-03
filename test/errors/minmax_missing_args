@@ -1,0 +1,14 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+comptime { _ = @min(1); }
+comptime { _ = @max(1); }
+#}
+#update
+#check errors {
+test.sig:1:16: error: expected at least 2 arguments, found 1
+test.sig:2:16: error: expected at least 2 arguments, found 1
+#}

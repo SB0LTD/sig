@@ -1,0 +1,16 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+fn f(a: i32, a: i32) void {}
+export fn entry() void {
+    f(1, 2);
+}
+#}
+#update
+#check errors {
+test.sig:1:14: error: redeclaration of function parameter 'a'
+test.sig:1:6: note: previous declaration here
+#}

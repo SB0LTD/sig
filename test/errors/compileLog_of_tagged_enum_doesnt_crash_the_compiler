@@ -1,0 +1,28 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const Bar = union(enum(u32)) {
+    X: i32 = 1,
+};
+
+fn testCompileLog(x: Bar) void {
+    @compileLog(x);
+}
+
+export fn entry() void {
+    comptime testCompileLog(Bar{ .X = 123 });
+    _ = &testCompileLog;
+}
+#}
+#update
+#check errors {
+test.sig:6:5: error: found compile log statement
+test.sig:6:5: note: also here
+
+Compile Log Output:
+@as(test.Bar, .{ .X = 123 })
+@as(test.Bar, [runtime value])
+#}

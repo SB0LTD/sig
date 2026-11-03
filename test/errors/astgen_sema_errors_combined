@@ -1,0 +1,24 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const a = bogus; // astgen error (undeclared identifier)
+const b: u32 = "hi"; // sema error (type mismatch)
+
+comptime {
+    _ = b;
+    @compileError("not hit because 'b' failed");
+}
+
+comptime {
+    @compileError("this should be hit");
+}
+#}
+#update
+#check errors {
+test.sig:1:11: error: use of undeclared identifier 'bogus'
+test.sig:2:16: error: expected type 'u32', found '*const [2:0]u8'
+test.sig:10:5: error: this should be hit
+#}

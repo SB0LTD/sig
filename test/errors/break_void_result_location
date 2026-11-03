@@ -1,0 +1,38 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn f1() void {
+    const x: usize = for ("hello") |_| {};
+    _ = x;
+}
+export fn f2() void {
+    const x: usize = for ("hello") |_| {
+        break;
+    };
+    _ = x;
+}
+export fn f3() void {
+    var t: bool = true;
+    _ = &t;
+    const x: usize = while (t) {
+        break;
+    };
+    _ = x;
+}
+export fn f4() void {
+    const x: usize = blk: {
+        break :blk;
+    };
+    _ = x;
+}
+#}
+#update
+#check errors {
+test.sig:2:22: error: expected type 'usize', found 'void'
+test.sig:7:9: error: expected type 'usize', found 'void'
+test.sig:15:9: error: expected type 'usize', found 'void'
+test.sig:21:9: error: expected type 'usize', found 'void'
+#}

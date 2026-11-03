@@ -1,0 +1,20 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry() void {
+    var arr: [4]f32 = undefined;
+    arr = concat();
+}
+fn concat() [16]f32 {
+    return @splat(0.0);
+}
+#}
+#update
+#check errors {
+test.sig:3:17: error: expected type '[4]f32', found '[16]f32'
+test.sig:3:17: note: destination has length 4
+test.sig:3:17: note: source has length 16
+#}

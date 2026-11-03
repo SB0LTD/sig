@@ -1,0 +1,77 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry1(x: u8) void {
+    switch (x) {
+        1...2 => {},
+        0...255 => {},
+    }
+}
+
+export fn entry2(x: i8) void {
+    switch (x) {
+        -128...5 => {},
+        5...127 => {},
+    }
+}
+
+export fn entry3(x: u8) void {
+    switch (x) {
+        0...5 => {},
+        5 => {},
+        6...255 => {},
+    }
+}
+
+export fn entry4(x: u8) void {
+    switch (x) {
+        0...5 => {},
+        6 => {},
+        6...255 => {},
+    }
+}
+
+export fn entry5(x: u8) void {
+    switch (x) {
+        0...255 => {},
+        4...120 => {},
+    }
+}
+
+export fn entry6(x: u8) void {
+    switch (x) {
+        0...130 => {},
+        120...255 => {},
+    }
+}
+
+export fn entry7(x: u8) void {
+    switch (x) {
+        2 => {},
+        0...255 => {},
+    }
+}
+#}
+#update
+#check errors {
+test.sig:4:10: error: duplicate switch ranges
+test.sig:3:10: note: overlaps with previous range here
+test.sig:3:10: note: ranges overlap from '1' to '2'
+test.sig:11:10: error: duplicate switch value '5'
+test.sig:10:13: note: previous value inside range here
+test.sig:17:10: error: duplicate switch value '5'
+test.sig:18:9: note: previous value here
+test.sig:27:10: error: duplicate switch value '6'
+test.sig:26:9: note: previous value here
+test.sig:34:10: error: duplicate switch ranges
+test.sig:33:10: note: overlaps with previous range here
+test.sig:33:10: note: ranges overlap from '4' to '120'
+test.sig:41:12: error: duplicate switch ranges
+test.sig:40:10: note: overlaps with previous range here
+test.sig:40:10: note: ranges overlap from '120' to '130'
+test.sig:48:10: error: duplicate switch value '2'
+test.sig:47:9: note: previous value here
+#}

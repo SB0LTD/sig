@@ -1,0 +1,17 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry(y: u8) void {
+    const Thing = struct {
+        y: u8 = y,
+    };
+    _ = Thing{ .y = 1 };
+}
+#}
+#update
+#check errors {
+test.sig:3:17: error: 'y' not accessible outside function scope
+#}

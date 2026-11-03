@@ -1,0 +1,19 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn foo() void {
+    while (true) {
+        defer {
+            break;
+        }
+    }
+}
+#}
+#update
+#check errors {
+test.sig:4:13: error: cannot break out of defer expression
+test.sig:3:9: note: defer expression here
+#}

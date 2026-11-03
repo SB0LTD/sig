@@ -1,8 +1,9 @@
-#exe {
--Mroot=main.sig
+#sig build-exe {
+--name test
+-Mroot=test.sig
 #}
 
-#write main.sig {
+#write test.sig {
 pub const A = struct { b: B };
 pub const B = struct { a: A };
 pub fn main() void {
@@ -12,12 +13,12 @@ pub fn main() void {
 #update
 #check errors {
 error: dependency loop with length 2
-    main.sig:2:27: note: type 'main.B' depends on type 'main.A' for field declared here
-    main.sig:1:27: note: type 'main.A' depends on type 'main.B' for field declared here
+    test.sig:2:27: note: type 'test.B' depends on type 'test.A' for field declared here
+    test.sig:1:27: note: type 'test.A' depends on type 'test.B' for field declared here
     note: eliminate any one of these dependencies to break the loop
 #}
 
-#write main.sig {
+#write test.sig {
 pub const A = struct { b: B };
 pub const B = struct { a: A };
 pub fn main() void {
@@ -27,7 +28,7 @@ pub fn main() void {
 #update "remove reference to dependency loop"
 #check stdout
 
-#write main.sig {
+#write test.sig {
 pub const A = struct { b: B };
 pub const B = struct { a: *align(@alignOf(A)) A };
 pub fn main() void {
@@ -37,7 +38,7 @@ pub fn main() void {
 #update "change dependency loop without fixing it"
 #check stdout
 
-#write main.sig {
+#write test.sig {
 pub const A = struct { b: B };
 pub const B = struct { a: *align(@alignOf(A)) A };
 pub fn main() void {
@@ -47,12 +48,12 @@ pub fn main() void {
 #update "reference dependency loop again"
 #check errors {
 error: dependency loop with length 2
-    main.sig:2:43: note: type 'main.B' depends on type 'main.A' for alignment query here
-    main.sig:1:27: note: type 'main.A' depends on type 'main.B' for field declared here
+    test.sig:2:43: note: type 'test.B' depends on type 'test.A' for alignment query here
+    test.sig:1:27: note: type 'test.A' depends on type 'test.B' for field declared here
     note: eliminate any one of these dependencies to break the loop
 #}
 
-#write main.sig {
+#write test.sig {
 pub const A = struct { b: B };
 pub const B = struct { a: *A };
 pub fn main() void {

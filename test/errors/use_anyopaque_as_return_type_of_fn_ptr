@@ -1,0 +1,15 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry() void {
+    const a: fn () anyopaque = undefined;
+    _ = a;
+}
+#}
+#update
+#check errors {
+test.sig:2:20: error: opaque return type 'anyopaque' not allowed
+#}

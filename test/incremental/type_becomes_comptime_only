@@ -1,8 +1,9 @@
-#exe {
--Mroot=main.sig
+#sig build-exe {
+--name test
+-Mroot=test.sig
 #}
 
-#write main.sig {
+#write test.sig {
 const SomeType = u32;
 const S = struct {
     x: SomeType,
@@ -16,7 +17,7 @@ pub fn main() void {
 #update
 #check stdout
 
-#write main.sig {
+#write test.sig {
 const SomeType = comptime_int;
 const S = struct {
     x: SomeType,
@@ -30,7 +31,7 @@ pub fn main() void {
 #update "make S comptime-only"
 #check stdout
 
-#write main.sig {
+#write test.sig {
 const SomeType = u16;
 const S = struct {
     x: SomeType,

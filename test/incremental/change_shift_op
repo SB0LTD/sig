@@ -1,8 +1,9 @@
-#exe {
--Mroot=main.sig
+#sig build-exe {
+--name test
+-Mroot=test.sig
 #}
 
-#write main.sig {
+#write test.sig {
 pub fn main() !void {
     try foo(0x1300);
 }
@@ -18,7 +19,7 @@ const io = std.Io.Threaded.global_single_threaded.io();
 0x3000
 #}
 
-#write main.sig {
+#write test.sig {
 pub fn main() !void {
     try foo(0x1300);
 }

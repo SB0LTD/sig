@@ -1,0 +1,16 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry() void {
+    const E = enum(u3) { a, b, c, _ };
+    @compileLog(@as(E, @enumFromInt(100)));
+}
+#}
+#update
+#check errors {
+test.sig:3:24: error: int value '100' out of range of non-exhaustive enum 'test.entry.E'
+test.sig:2:15: note: enum declared here
+#}

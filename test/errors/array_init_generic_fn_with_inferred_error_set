@@ -1,0 +1,19 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry() void {
+    _ = my_func{u8} catch {};
+}
+export fn entry1() void {
+    _ = my_func{} catch {};
+}
+fn my_func(comptime T: type) !T {}
+#}
+#update
+#check errors {
+test.sig:2:9: error: expected type 'type', found 'fn (comptime type) @typeInfo(@typeInfo(@TypeOf(test.my_func)).@"fn".return_type.?).error_union.error_set!anytype'
+test.sig:5:9: error: expected type 'type', found 'fn (comptime type) @typeInfo(@typeInfo(@TypeOf(test.my_func)).@"fn".return_type.?).error_union.error_set!anytype'
+#}

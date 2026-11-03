@@ -1,8 +1,9 @@
-#exe {
--Mroot=main.sig
+#sig build-exe {
+--name test
+-Mroot=test.sig
 #}
 
-#write main.sig {
+#write test.sig {
 //! The original repro here depends on re-analysis order, which depends on
 //! declaration order, so this exact declaration order must be used.
 const Foo = struct { x: u8 };
@@ -20,7 +21,7 @@ const std = @import("std");
 Z
 #}
 
-#write main.sig {
+#write test.sig {
 //! The original repro here depends on re-analysis order, which depends on
 //! declaration order, so this exact declaration order must be used.
 const Foo = struct { x: u8 };
@@ -35,11 +36,11 @@ const std = @import("std");
 #}
 #update "change generic signature to use non-existent member"
 #check errors {
-main.sig:8:31: error: root source file struct 'main' has no member named 'FooAlias'
-main.sig:1:1: note: struct declared here
+test.sig:8:31: error: root source file struct 'test' has no member named 'FooAlias'
+test.sig:1:1: note: struct declared here
 #}
 
-#write main.sig {
+#write test.sig {
 //! The original repro here depends on re-analysis order, which depends on
 //! declaration order, so this exact declaration order must be used.
 const Foo = struct { x: u8 };

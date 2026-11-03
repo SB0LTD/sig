@@ -1,0 +1,18 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+fn f(a: i32) void {
+    const a = 0;
+}
+export fn entry() void {
+    f(1);
+}
+#}
+#update
+#check errors {
+test.sig:2:11: error: local constant 'a' shadows function parameter from outer scope
+test.sig:1:6: note: previous declaration here
+#}

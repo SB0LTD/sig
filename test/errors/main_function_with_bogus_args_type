@@ -1,0 +1,14 @@
+#sig build-exe {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+pub fn main(args: [][]bogus) !void {
+    _ = args;
+}
+#}
+#update
+#check errors {
+test.sig:1:23: error: use of undeclared identifier 'bogus'
+#}

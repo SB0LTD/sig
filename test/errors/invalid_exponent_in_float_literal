@@ -1,0 +1,26 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry() void {
+    var bad: f128 = 0x1.0p1ab1;
+    _ = bad;
+}
+#}
+#update
+#check errors {
+test.sig:2:28: error: invalid digit 'a' in exponent
+#}
+
+#write test.sig {
+export fn entry() void {
+    var bad: f128 = 0x1.0p50F;
+    _ = bad;
+}
+#}
+#update
+#check errors {
+test.sig:2:29: error: invalid digit 'F' in exponent
+#}

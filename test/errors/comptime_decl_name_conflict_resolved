@@ -1,0 +1,15 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+comptime {
+    @compileError("should be reached");
+}
+const comptime_0 = {};
+#}
+#update
+#check errors {
+test.sig:2:5: error: should be reached
+#}

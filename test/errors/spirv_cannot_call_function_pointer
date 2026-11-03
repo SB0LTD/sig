@@ -1,0 +1,19 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-target spirv32-vulkan -fno-llvm
+-Mroot=test.sig
+#}
+
+#write test.sig {
+fn foo() void {}
+
+export fn main() callconv(.kernel) void {
+    var fp = &foo;
+    fp = &foo;
+    fp();
+}
+#}
+#update
+#check errors {
+test.sig:6:5: error: SPIR-V does not support calling function pointers
+#}

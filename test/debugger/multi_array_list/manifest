@@ -1,4 +1,4 @@
-#exe {
+#sig build-exe {
 --name mal
 -Mroot=main.sig
 #}

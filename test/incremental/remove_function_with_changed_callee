@@ -1,8 +1,9 @@
-#exe {
--Mroot=main.sig
+#sig build-exe {
+--name test
+-Mroot=test.sig
 #}
 
-#write main.sig {
+#write test.sig {
 const std = @import("std");
 const io = std.Io.Threaded.global_single_threaded.io();
 
@@ -30,7 +31,7 @@ pub fn main() !void {
 #update
 #check stdout "0"
 
-#write main.sig {
+#write test.sig {
 //! This update must preserve `bar` `InternPool.Index` value, while changing its wasm function type.
 //! If `foo` code is preserved in the binary without any changes, wasm type checking will fail.
 const std = @import("std");

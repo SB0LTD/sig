@@ -1,0 +1,15 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn a() i32 {
+    return return 1;
+}
+#}
+#update
+#check errors {
+test.sig:2:5: error: unreachable code
+test.sig:2:12: note: control flow is diverted here
+#}

@@ -1,0 +1,17 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const Foo = struct {};
+fn f(Foo: i32) void {}
+export fn entry() void {
+    f(1234);
+}
+#}
+#update
+#check errors {
+test.sig:2:6: error: function parameter shadows declaration of 'Foo'
+test.sig:1:1: note: declared here
+#}

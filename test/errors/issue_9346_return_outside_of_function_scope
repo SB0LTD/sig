@@ -1,0 +1,12 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+pub const empty = return 1;
+#}
+#update
+#check errors {
+test.sig:1:19: error: 'return' outside function scope
+#}

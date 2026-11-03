@@ -1,0 +1,17 @@
+#sig build-exe {
+--name test
+-Mroot=test.sig
+#}
+
+#write test.sig {
+pub fn main() !void {
+    return error.TheSkyIsFalling;
+}
+#}
+#update
+#check error-trace {
+error: TheSkyIsFalling
+test.sig:2:5: 0x? in main (test*)
+    return error.TheSkyIsFalling;
+    ^
+#}

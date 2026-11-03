@@ -1,0 +1,21 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry() void {
+    const bitfield = struct {
+        e: u8,
+        e: u8,
+    };
+    var a = .{@sizeOf(bitfield)};
+    _ = &a;
+}
+#}
+#update
+#check errors {
+test.sig:3:9: error: duplicate struct member name 'e'
+test.sig:4:9: note: duplicate name here
+test.sig:2:22: note: struct declared here
+#}

@@ -1,0 +1,14 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+comptime {
+    _ = 1[0..];
+}
+#}
+#update
+#check errors {
+test.sig:2:10: error: slice of non-array type 'comptime_int'
+#}

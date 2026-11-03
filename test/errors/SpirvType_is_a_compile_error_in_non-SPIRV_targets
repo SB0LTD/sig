@@ -1,0 +1,15 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-target x86_64-native
+-Mroot=test.sig
+#}
+
+#write test.sig {
+comptime {
+    _ = @SpirvType(.{ .runtime_array = u32 });
+}
+#}
+#update
+#check errors {
+test.sig:2:9: error: builtin @SpirvType is only available when targeting SPIR-V; targeted CPU architecture is x86_64
+#}

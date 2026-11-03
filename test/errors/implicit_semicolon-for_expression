@@ -1,0 +1,20 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry() void {
+    _ = for(foo()) |_| {};
+    var good = {};
+    _ = for(foo()) |_| {}
+    var bad = {};
+    _ = good;
+    _ = bad;
+}
+fn foo() void {}
+#}
+#update
+#check errors {
+test.sig:4:26: error: expected ';' after statement
+#}

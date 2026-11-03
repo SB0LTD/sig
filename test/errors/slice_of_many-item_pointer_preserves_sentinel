@@ -1,0 +1,25 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+comptime {
+    var ptr: [*]const u8 = undefined;
+    _ = ptr[0.. :0];
+}
+
+comptime {
+    var ptrz: [*:0]const u8 = undefined;
+    _ = ptrz[0.. :1];
+}
+#}
+#update
+#check errors {
+test.sig:3:18: error: sentinel-terminated slicing of many-item pointer must match existing sentinel
+test.sig:3:9: note: type '[*]const u8' does not have a sentinel
+test.sig:3:12: note: use @ptrCast to cast pointer sentinel
+test.sig:8:19: error: sentinel-terminated slicing of many-item pointer must match existing sentinel
+test.sig:8:19: note: expected sentinel '0', found '1'
+test.sig:8:13: note: use @ptrCast to cast pointer sentinel
+#}

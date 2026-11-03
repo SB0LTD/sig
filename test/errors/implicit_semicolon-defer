@@ -1,0 +1,19 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry() void {
+    defer {}
+    var good = {};
+    defer ({})
+    var bad = {};
+    _ = good;
+    _ = bad;
+}
+#}
+#update
+#check errors {
+test.sig:4:15: error: expected ';' after statement
+#}

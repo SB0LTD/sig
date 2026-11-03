@@ -1,0 +1,25 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+foo: u32,
+bar: u32,
+qux: u32,
+
+const foo = 123;
+
+var bar: u8 = undefined;
+fn bar() void {}
+#}
+#update
+#check errors {
+test.sig:1:1: error: duplicate struct member name 'foo'
+test.sig:5:7: note: duplicate name here
+test.sig:1:1: note: struct declared here
+test.sig:2:1: error: duplicate struct member name 'bar'
+test.sig:7:5: note: duplicate name here
+test.sig:8:4: note: duplicate name here
+test.sig:1:1: note: struct declared here
+#}

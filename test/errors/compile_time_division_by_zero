@@ -1,0 +1,20 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const y = foo(0);
+fn foo(x: u32) u32 {
+    return 1 / x;
+}
+
+export fn entry() usize {
+    return @sizeOf(@TypeOf(y));
+}
+#}
+#update
+#check errors {
+test.sig:3:16: error: division by zero here causes illegal behavior
+test.sig:1:14: note: called at comptime here
+#}

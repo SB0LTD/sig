@@ -1,0 +1,19 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const S = struct {
+    a: u8,
+};
+
+export fn u() void {
+    _ = @unionInit(S, "a", 5);
+}
+#}
+#update
+#check errors {
+test.sig:6:20: error: expected union type, found 'test.S'
+test.sig:1:11: note: struct declared here
+#}

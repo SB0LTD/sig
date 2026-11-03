@@ -1,20 +1,21 @@
-#exe {
--Mroot=main.sig
+#sig build-exe {
+--name test
+-Mroot=test.sig
 #}
 
-#write main.sig @0/main.sig
+#write test.sig @0/test.sig
 #update
 #check stdout {
 panic message: integer overflow
 #}
 
-#write main.sig @1/main.sig
+#write test.sig @1/test.sig
 #update "change the panic handler body"
 #check stdout {
 new panic message: integer overflow
 #}
 
-#write main.sig @2/main.sig
+#write test.sig @2/test.sig
 #update "change the panic handler function value"
 #check stdout {
 third panic message: integer overflow

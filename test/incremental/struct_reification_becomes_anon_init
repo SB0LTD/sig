@@ -1,8 +1,9 @@
-#exe {
--Mroot=main.sig
+#sig build-exe {
+--name test
+-Mroot=test.sig
 #}
 
-#write main.sig {
+#write test.sig {
 const Foo = @Struct(.auto, null, &.{"reified_field"}, &.{void}, &.{.{}});
 pub fn main(init: std.process.Init) !void {
     const field_name = @typeInfo(Foo).@"struct".field_names[0];
@@ -15,7 +16,7 @@ const std = @import("std");
 reified_field
 #}
 
-#write main.sig {
+#write test.sig {
 const Foo = @TypeOf(.{ .anon_field = 123 });
 pub fn main(init: std.process.Init) !void {
     const field_name = @typeInfo(Foo).@"struct".field_names[0];

@@ -1,0 +1,21 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const Foo = struct {
+    derp: i32,
+};
+export fn foo() usize {
+    return @offsetOf(
+        Foo,
+        "a",
+    );
+}
+#}
+#update
+#check errors {
+test.sig:7:9: error: no field named 'a' in struct 'test.Foo'
+test.sig:1:13: note: struct declared here
+#}

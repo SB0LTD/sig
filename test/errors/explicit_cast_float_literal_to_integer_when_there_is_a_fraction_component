@@ -1,0 +1,14 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry() i32 {
+    return @as(i32, 12.34);
+}
+#}
+#update
+#check errors {
+test.sig:2:21: error: fractional component prevents float value '12.34' from coercion to type 'i32'
+#}

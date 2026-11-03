@@ -1,0 +1,15 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry() void {
+    var x: u32 = 0;
+    @atomicStore(u32, &x, 1, .acquire);
+}
+#}
+#update
+#check errors {
+test.sig:3:31: error: @atomicStore atomic ordering must not be acquire or acq_rel
+#}

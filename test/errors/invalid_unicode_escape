@@ -1,0 +1,14 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry() void {
+    const a = '\u{12z34}';
+}
+#}
+#update
+#check errors {
+test.sig:2:21: error: expected hex digit or '}', found 'z'
+#}

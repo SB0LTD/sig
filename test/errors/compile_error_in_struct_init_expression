@@ -1,0 +1,21 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const Foo = struct {
+    a: i32 = crap,
+    b: i32,
+};
+export fn entry() void {
+    const x: Foo = .{
+        .b = 5,
+    };
+    _ = x;
+}
+#}
+#update
+#check errors {
+test.sig:2:14: error: use of undeclared identifier 'crap'
+#}

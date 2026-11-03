@@ -1,0 +1,14 @@
+#sig test {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+test "example" {
+    return 1;
+}
+#}
+#update
+#check errors {
+test.sig:2:12: error: expected type 'anyerror!void', found 'comptime_int'
+#}

@@ -1,0 +1,19 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+fn foo() callconv(.naked) void {
+    return;
+}
+
+comptime {
+    _ = &foo;
+}
+#}
+#update
+#check errors {
+test.sig:2:5: error: cannot return from naked function
+test.sig:2:5: note: can only return using assembly
+#}

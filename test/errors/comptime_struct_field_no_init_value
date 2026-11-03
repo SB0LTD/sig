@@ -1,0 +1,18 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const Foo = struct {
+    comptime b: i32,
+};
+export fn entry() void {
+    var f: Foo = undefined;
+    _ = &f;
+}
+#}
+#update
+#check errors {
+test.sig:2:5: error: comptime field without default initialization value
+#}

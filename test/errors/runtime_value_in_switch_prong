@@ -1,0 +1,19 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry() void {
+    var byte: u8 = 1;
+    switch ((&byte).*) {
+        byte => {},
+        else => {},
+    }
+}
+#}
+#update
+#check errors {
+test.sig:4:9: error: unable to resolve comptime value
+test.sig:4:9: note: switch prong values must be comptime-known
+#}

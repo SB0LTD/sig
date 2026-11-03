@@ -1,0 +1,15 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+threadlocal const x: i32 = 1234;
+export fn entry() i32 {
+    return x;
+}
+#}
+#update
+#check errors {
+test.sig:1:1: error: threadlocal variable cannot be constant
+#}

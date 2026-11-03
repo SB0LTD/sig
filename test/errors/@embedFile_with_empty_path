@@ -1,0 +1,16 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const resource = @embedFile("");
+
+export fn entry() usize {
+    return @sizeOf(@TypeOf(resource));
+}
+#}
+#update
+#check errors {
+test.sig:1:29: error: file path name cannot be empty
+#}

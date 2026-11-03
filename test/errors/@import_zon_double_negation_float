@@ -1,0 +1,16 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry() void {
+    const f: f32 = @import("double_negation_float.zon");
+    _ = f;
+}
+#}
+#write double_negation_float.zon "--1.0"
+#update
+#check errors {
+double_negation_float.zon:1:1: error: expected number or 'inf' after '-'
+#}

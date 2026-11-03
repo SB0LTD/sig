@@ -1,0 +1,20 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn foo() void {
+    _ = @FieldType(u8, "a");
+}
+export fn bar() void {
+    const S = struct { a: u8 };
+    _ = @FieldType(S, "b");
+}
+#}
+#update
+#check errors {
+test.sig:2:20: error: expected struct or union; found 'u8'
+test.sig:6:23: error: no field named 'b' in struct 'test.bar.S'
+test.sig:5:15: note: struct declared here
+#}

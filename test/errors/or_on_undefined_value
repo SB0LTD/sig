@@ -1,0 +1,16 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+comptime {
+    var a: bool = undefined;
+    _ = &a;
+    _ = a or a;
+}
+#}
+#update
+#check errors {
+test.sig:4:9: error: use of undefined value here causes illegal behavior
+#}

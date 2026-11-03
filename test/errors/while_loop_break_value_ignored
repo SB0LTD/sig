@@ -1,0 +1,35 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+fn returns() usize {
+    return 2;
+}
+
+export fn f1() void {
+    var a: bool = true;
+    while (a) {
+        break returns();
+    }
+    _ = &a;
+}
+
+export fn f2() void {
+    var x: bool = true;
+    outer: while (x) {
+        while (x) {
+            break :outer returns();
+        }
+    }
+    _ = &x;
+}
+#}
+#update
+#check errors {
+test.sig:7:5: error: incompatible types: 'usize' and 'void'
+test.sig:8:22: note: type 'usize' here
+test.sig:15:12: error: incompatible types: 'usize' and 'void'
+test.sig:17:33: note: type 'usize' here
+#}

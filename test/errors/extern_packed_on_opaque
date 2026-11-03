@@ -1,0 +1,19 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const X = extern opaque {};
+const Y = packed opaque {};
+
+export fn foo(x: *X, y: *Y) void {
+    _ = x;
+    _ = y;
+}
+#}
+#update
+#check errors {
+test.sig:1:11: error: opaque types do not support 'packed' or 'extern'
+test.sig:2:11: error: opaque types do not support 'packed' or 'extern'
+#}

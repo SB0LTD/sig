@@ -1,0 +1,17 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn invalidBreak() u8 {
+    const result: u8 = label: {
+        break :label 256;
+    };
+    return result;
+}
+#}
+#update
+#check errors {
+test.sig:3:22: error: type 'u8' cannot represent integer value '256'
+#}

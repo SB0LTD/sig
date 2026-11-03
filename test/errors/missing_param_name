@@ -1,0 +1,15 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+fn f(i32) void {}
+export fn entry() usize {
+    return @sizeOf(@TypeOf(f));
+}
+#}
+#update
+#check errors {
+test.sig:1:6: error: missing parameter name
+#}

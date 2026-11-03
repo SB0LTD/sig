@@ -1,0 +1,16 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+noinline fn foo() callconv(.@"inline") void {}
+
+comptime {
+    _ = foo;
+}
+#}
+#update
+#check errors {
+test.sig:1:29: error: 'noinline' function cannot have calling convention 'inline'
+#}

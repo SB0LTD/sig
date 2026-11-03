@@ -1,0 +1,15 @@
+#sig test {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+test "thingy" {}
+test "thingy" {}
+#}
+#update
+#check errors {
+test.sig:1:6: error: duplicate test name 'thingy'
+test.sig:2:6: note: duplicate test here
+test.sig:1:1: note: struct declared here
+#}

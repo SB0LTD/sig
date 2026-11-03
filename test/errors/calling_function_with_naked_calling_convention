@@ -1,0 +1,16 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry() void {
+    foo();
+}
+fn foo() callconv(.naked) void {}
+#}
+#update
+#check errors {
+test.sig:2:5: error: unable to call function with calling convention 'naked'
+test.sig:4:1: note: function declared here
+#}

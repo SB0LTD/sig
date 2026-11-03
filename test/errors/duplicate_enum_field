@@ -1,0 +1,22 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const Foo = enum {
+    Bar,
+    Bar,
+};
+
+export fn entry() void {
+    const a: Foo = undefined;
+    _ = a;
+}
+#}
+#update
+#check errors {
+test.sig:2:5: error: duplicate enum member name 'Bar'
+test.sig:3:5: note: duplicate name here
+test.sig:1:13: note: enum declared here
+#}

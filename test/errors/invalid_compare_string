@@ -1,0 +1,40 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+comptime {
+    const a = "foo";
+    if (a != "foo") unreachable;
+}
+comptime {
+    const a = "foo";
+    if (a == "foo") {} else unreachable;
+}
+comptime {
+    const a = "foo";
+    if (a != ("foo")) {} // intentionally allow
+    if (a == ("foo")) {} // intentionally allow
+}
+comptime {
+    const a = "foo";
+    switch (a) {
+        "foo" => {},
+        else => unreachable,
+    }
+}
+comptime {
+    const a = "foo";
+    switch (a) {
+        ("foo") => {}, // intentionally allow
+        else => {},
+    }
+}
+#}
+#update
+#check errors {
+test.sig:3:11: error: cannot compare strings with !=
+test.sig:7:11: error: cannot compare strings with ==
+test.sig:17:9: error: cannot switch on strings
+#}

@@ -1,0 +1,21 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry1(x: *anyopaque) void {
+    _ = @as([]u8, @ptrCast(x));
+}
+
+const Opaque = opaque {};
+export fn entry2(x: *Opaque) void {
+    _ = @as([]u8, @ptrCast(x));
+}
+#}
+#update
+#check errors {
+test.sig:2:19: error: cannot infer length of slice of 'u8' from pointer to opaque type 'anyopaque' with unknown size
+test.sig:7:19: error: cannot infer length of slice of 'u8' from pointer to opaque type 'test.Opaque' with unknown size
+test.sig:5:16: note: opaque declared here
+#}

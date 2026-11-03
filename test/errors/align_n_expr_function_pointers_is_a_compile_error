@@ -1,0 +1,15 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-target wasm32-freestanding -fno-llvm
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn foo() align(2) void {
+    return;
+}
+#}
+#update
+#check errors {
+test.sig:1:23: error: target does not support function alignment greater than 1
+#}

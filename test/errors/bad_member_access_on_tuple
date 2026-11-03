@@ -1,0 +1,14 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+comptime {
+    _ = @TypeOf(.{}).is_optional;
+}
+#}
+#update
+#check errors {
+test.sig:2:21: error: struct '@TypeOf(.{})' has no member named 'is_optional'
+#}

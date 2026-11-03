@@ -1,0 +1,19 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const Foo = struct {
+    field: i32,
+};
+const x = Foo{ .field = 1 } + Foo{ .field = 2 };
+
+export fn entry() usize {
+    return @sizeOf(@TypeOf(x));
+}
+#}
+#update
+#check errors {
+test.sig:4:29: error: invalid operands to binary expression: 'struct' and 'struct'
+#}

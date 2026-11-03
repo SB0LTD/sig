@@ -1,0 +1,16 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+extern var foo: u3;
+export fn entry() void {
+    _ = foo;
+}
+#}
+#update
+#check errors {
+test.sig:1:17: error: extern variable cannot have type 'u3'
+test.sig:1:17: note: only integers with 0 or power of two bits are extern compatible
+#}

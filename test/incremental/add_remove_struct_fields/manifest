@@ -1,27 +1,28 @@
-#exe {
--Mroot=main.sig
+#sig build-exe {
+--name test
+-Mroot=test.sig
 #}
 
-#write main.sig @0/main.sig
+#write test.sig @0/test.sig
 #update
 #check stdout {
 1 100
 #}
 
-#write main.sig @1/main.sig
+#write test.sig @1/test.sig
 #update "add a field"
 #check stdout {
 2 100
 #}
 
-#write main.sig @2/main.sig
+#write test.sig @2/test.sig
 #update "remove all fields"
 #check errors {
-main.sig:15:24: error: no field named 'x' in struct 'main.S'
-main.sig:1:11: note: struct declared here
+test.sig:15:24: error: no field named 'x' in struct 'test.S'
+test.sig:1:11: note: struct declared here
 #}
 
-#write main.sig @3/main.sig
+#write test.sig @3/test.sig
 #update "remove reference to non-existent field"
 #check stdout {
 0 <no fields>

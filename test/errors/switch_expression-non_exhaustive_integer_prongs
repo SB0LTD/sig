@@ -1,0 +1,19 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+fn foo(x: u8) void {
+    switch (x) {
+        0 => {},
+    }
+}
+export fn entry() usize {
+    return @sizeOf(@TypeOf(&foo));
+}
+#}
+#update
+#check errors {
+test.sig:2:5: error: switch must handle all possibilities
+#}

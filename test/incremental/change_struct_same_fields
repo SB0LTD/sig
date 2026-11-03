@@ -1,8 +1,9 @@
-#exe {
--Mroot=main.sig
+#sig build-exe {
+--name test
+-Mroot=test.sig
 #}
 
-#write main.sig {
+#write test.sig {
 const S = extern struct { x: u8, y: u8 };
 pub fn main() !void {
     const val: S = .{ .x = 100, .y = 200 };
@@ -23,7 +24,7 @@ const io = std.Io.Threaded.global_single_threaded.io();
 100 200
 #}
 
-#write main.sig {
+#write test.sig {
 const S = extern struct { x: u32, y: u32 };
 pub fn main() !void {
     const val: S = .{ .x = 100, .y = 200 };
@@ -44,7 +45,7 @@ const io = std.Io.Threaded.global_single_threaded.io();
 100 200
 #}
 
-#write main.sig {
+#write test.sig {
 const S = extern struct { x: u32, y: u32 };
 pub fn main() !void {
     const val: S = .{ .x = 1234, .y = 5678 };

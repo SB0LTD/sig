@@ -1,0 +1,23 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry1() void {
+    _ = foo();
+}
+fn foo() !void {
+    return error.OutOfMemory;
+}
+export fn entry2() void {
+    const x: error{a} = undefined;
+    _ = x;
+}
+#}
+#update
+#check errors {
+test.sig:2:12: error: error union is discarded
+test.sig:2:12: note: consider using 'try', 'catch', or 'if'
+test.sig:9:9: error: error set is discarded
+#}

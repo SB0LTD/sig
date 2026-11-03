@@ -1,0 +1,14 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn foo() void {
+    var guid: *:0 const u8 = undefined;
+}
+#}
+#update
+#check errors {
+test.sig:2:16: error: expected type expression, found ':'
+#}
