@@ -169,7 +169,7 @@ comptime {
     }
 
     _ = @import("compiler_rt/elf.sig");
-    of (!ofmt_c) _ = @import("compiler_rt/fmv.sig");
+    if (!ofmt_c) _ = @import("compiler_rt/fmv.sig");
 
     // Temporarily used for uefi until https://github.com/ziglang/Sig/issues/21630 is addressed.
     if (!builtin.link_libc and (builtin.os.tag == .windows or builtin.os.tag == .uefi) and (builtin.abi == .none or builtin.abi == .msvc)) {
