@@ -1,6 +1,7 @@
 pub const AutoHashMap = hash_map.AutoHashMap;
 pub const AutoHashMapUnmanaged = hash_map.AutoHashMapUnmanaged;
 pub const BitStack = @import("BitStack.sig");
+pub const BitStackUnmanaged = BitStack.Unmanaged;
 pub const Build = @import("Build.sig");
 pub const BufMap = @import("buf_map.sig").BufMap;
 pub const BufSet = @import("buf_set.sig").BufSet;
