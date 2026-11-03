@@ -5366,7 +5366,7 @@ fn cmdBuild(
         defer child.kill(io);
         break :term try child.wait(io);
     };
-    if (term.success()) return cleanExit(io);
+    if (term.eql(.success)) return cleanExit(io);
     const command = try mem.join(arena, " ", child_argv.items);
     fatal("native build runner failed with {f}:\n{s}", .{ term, command });
 }
