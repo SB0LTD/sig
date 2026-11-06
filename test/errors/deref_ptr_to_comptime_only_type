@@ -12,5 +12,5 @@ export fn entry(ptr: *anyopaque) void {
 #update
 #check errors {
 test.sig:3:16: error: cannot load comptime-only type 'type'
-test.sig:3:9: note: pointer of type '*type' is runtime-known
+test.sig:3:9: note: pointer is runtime-known
 #}

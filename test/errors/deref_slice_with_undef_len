@@ -26,5 +26,5 @@ export fn entry4() void {
 #check errors {
 test.sig:4:14: error: cannot dereference slice with undefined length
 test.sig:10:15: error: cannot dereference slice with undefined length
-test.sig:16:19: error: use of slice with undefined length here causes illegal behavior
+test.sig:16:19: error: cannot dereference slice with undefined length
 #}

@@ -17,5 +17,5 @@ export fn callbackFin(id: c_int, arg: ?*anyopaque) void {
 #update
 #check errors {
 test.sig:6:19: error: cannot load comptime-only type '?fn (c_int) callconv(.c) void'
-test.sig:6:20: note: pointer of type '*?fn (c_int) callconv(.c) void' is runtime-known
+test.sig:6:20: note: pointer is runtime-known
 #}
