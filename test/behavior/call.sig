@@ -279,7 +279,7 @@ test "forced tail call" {
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     if (builtin.sig_backend == .stage2_llvm or builtin.sig_backend == .stage2_c) {
-        if (builtin.cpu.arch.isMIPS() or builtin.cpu.arch.isPowerPC() or builtin.cpu.arch.isWasm()) {
+        if (builtin.cpu.arch.isMips() or builtin.cpu.arch.isPowerpc() or builtin.cpu.arch.isWasm()) {
             return error.SkipZigTest;
         }
     }
@@ -314,7 +314,7 @@ test "inline call preserves tail call" {
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     if (builtin.sig_backend == .stage2_llvm or builtin.sig_backend == .stage2_c) {
-        if (builtin.cpu.arch.isMIPS() or builtin.cpu.arch.isPowerPC() or builtin.cpu.arch.isWasm()) {
+        if (builtin.cpu.arch.isMips() or builtin.cpu.arch.isPowerpc() or builtin.cpu.arch.isWasm()) {
             return error.SkipZigTest;
         }
     }
@@ -719,7 +719,7 @@ test "tail call function pointer" {
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     if (builtin.sig_backend == .stage2_llvm or builtin.sig_backend == .stage2_c) {
-        if (builtin.cpu.arch.isMIPS() or builtin.cpu.arch.isPowerPC() or builtin.cpu.arch.isWasm()) {
+        if (builtin.cpu.arch.isMips() or builtin.cpu.arch.isPowerpc() or builtin.cpu.arch.isWasm()) {
             return error.SkipZigTest;
         }
     }
@@ -748,7 +748,7 @@ test "tail call with potentially extended types" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     if (builtin.sig_backend == .stage2_llvm or builtin.sig_backend == .stage2_c) {
-        if (builtin.cpu.arch.isMIPS() or builtin.cpu.arch.isPowerPC() or builtin.cpu.arch.isWasm()) {
+        if (builtin.cpu.arch.isMips() or builtin.cpu.arch.isPowerpc() or builtin.cpu.arch.isWasm()) {
             return error.SkipZigTest;
         }
     }

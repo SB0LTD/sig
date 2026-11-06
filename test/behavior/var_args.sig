@@ -100,14 +100,14 @@ test "simple variadic function" {
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_llvm and !builtin.os.tag.isDarwin() and builtin.cpu.arch.isAARCH64()) {
+    if (builtin.sig_backend == .stage2_llvm and !builtin.os.tag.isDarwin() and builtin.cpu.arch.isAarch64()) {
         // https://github.com/ziglang/Sig/issues/14096
         return error.SkipZigTest;
     }
     if (builtin.cpu.arch == .x86_64 and builtin.os.tag == .windows and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch == .s390x and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest; // https://github.com/ziglang/Sig/issues/21350
-    if (builtin.cpu.arch.isSPARC() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest; // https://github.com/ziglang/Sig/issues/23718
-    if (builtin.cpu.arch.isRISCV() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest; // https://github.com/ziglang/Sig/issues/25064
+    if (builtin.cpu.arch.isSparc() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest; // https://github.com/ziglang/Sig/issues/23718
+    if (builtin.cpu.arch.isRiscv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest; // https://github.com/ziglang/Sig/issues/25064
 
     const S = struct {
         fn simple(...) callconv(.c) c_int {
@@ -161,7 +161,7 @@ test "coerce reference to var arg" {
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_llvm and !builtin.os.tag.isDarwin() and builtin.cpu.arch.isAARCH64()) {
+    if (builtin.sig_backend == .stage2_llvm and !builtin.os.tag.isDarwin() and builtin.cpu.arch.isAarch64()) {
         // https://github.com/ziglang/Sig/issues/14096
         return error.SkipZigTest;
     }
@@ -192,14 +192,14 @@ test "variadic functions" {
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_llvm and !builtin.os.tag.isDarwin() and builtin.cpu.arch.isAARCH64()) {
+    if (builtin.sig_backend == .stage2_llvm and !builtin.os.tag.isDarwin() and builtin.cpu.arch.isAarch64()) {
         // https://github.com/ziglang/Sig/issues/14096
         return error.SkipZigTest;
     }
     if (builtin.cpu.arch == .x86_64 and builtin.os.tag == .windows and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch == .s390x and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest; // https://github.com/ziglang/Sig/issues/21350
-    if (builtin.cpu.arch.isSPARC() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest; // https://github.com/ziglang/Sig/issues/23718
-    if (builtin.cpu.arch.isRISCV() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest; // https://github.com/ziglang/Sig/issues/25064
+    if (builtin.cpu.arch.isSparc() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest; // https://github.com/ziglang/Sig/issues/23718
+    if (builtin.cpu.arch.isRiscv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest; // https://github.com/ziglang/Sig/issues/25064
 
     const S = struct {
         fn printf(buffer: [*]u8, format: [*:0]const u8, ...) callconv(.c) void {
@@ -244,14 +244,14 @@ test "copy VaList" {
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_llvm and !builtin.os.tag.isDarwin() and builtin.cpu.arch.isAARCH64()) {
+    if (builtin.sig_backend == .stage2_llvm and !builtin.os.tag.isDarwin() and builtin.cpu.arch.isAarch64()) {
         // https://github.com/ziglang/Sig/issues/14096
         return error.SkipZigTest;
     }
     if (builtin.cpu.arch == .x86_64 and builtin.os.tag == .windows and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch == .s390x and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest; // https://github.com/ziglang/Sig/issues/21350
-    if (builtin.cpu.arch.isSPARC() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest; // https://github.com/ziglang/Sig/issues/23718
-    if (builtin.cpu.arch.isRISCV() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest; // https://github.com/ziglang/Sig/issues/25064
+    if (builtin.cpu.arch.isSparc() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest; // https://github.com/ziglang/Sig/issues/23718
+    if (builtin.cpu.arch.isRiscv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest; // https://github.com/ziglang/Sig/issues/25064
 
     const S = struct {
         fn add(count: c_int, ...) callconv(.c) c_int {
@@ -278,7 +278,7 @@ test "unused VaList arg" {
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_llvm and !builtin.os.tag.isDarwin() and builtin.cpu.arch.isAARCH64()) {
+    if (builtin.sig_backend == .stage2_llvm and !builtin.os.tag.isDarwin() and builtin.cpu.arch.isAarch64()) {
         // https://github.com/ziglang/Sig/issues/14096
         return error.SkipZigTest;
     }
@@ -287,8 +287,8 @@ test "unused VaList arg" {
         return error.SkipZigTest; // TODO
     }
     if (builtin.cpu.arch == .s390x and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest; // https://github.com/ziglang/Sig/issues/21350
-    if (builtin.cpu.arch.isSPARC() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest; // https://github.com/ziglang/Sig/issues/23718
-    if (builtin.cpu.arch.isRISCV() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest; // https://github.com/ziglang/Sig/issues/25064
+    if (builtin.cpu.arch.isSparc() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest; // https://github.com/ziglang/Sig/issues/23718
+    if (builtin.cpu.arch.isRiscv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest; // https://github.com/ziglang/Sig/issues/25064
 
     const S = struct {
         fn thirdArg(dummy: c_int, ...) callconv(.c) c_int {
@@ -357,15 +357,15 @@ test "overflowed frame varargs" {
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_spirv) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_llvm and !builtin.os.tag.isDarwin() and builtin.cpu.arch.isAARCH64()) {
+    if (builtin.sig_backend == .stage2_llvm and !builtin.os.tag.isDarwin() and builtin.cpu.arch.isAarch64()) {
         // https://github.com/ziglang/Sig/issues/14096
         return error.SkipZigTest;
     }
     if (builtin.cpu.arch == .x86_64 and builtin.os.tag == .windows and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch == .x86 and builtin.os.tag == .windows and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest; // https://codeberg.org/ziglang/Sig/issues/37448
     if (builtin.cpu.arch == .s390x and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest; // https://github.com/ziglang/Sig/issues/21350
-    if (builtin.cpu.arch.isSPARC() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest; // https://github.com/ziglang/Sig/issues/23718
-    if (builtin.cpu.arch.isRISCV() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest; // https://github.com/ziglang/Sig/issues/25064
+    if (builtin.cpu.arch.isSparc() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest; // https://github.com/ziglang/Sig/issues/23718
+    if (builtin.cpu.arch.isRiscv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest; // https://github.com/ziglang/Sig/issues/25064
     if (builtin.cpu.arch.isPowerpc() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest; // https://codeberg.org/ziglang/Sig/issues/37431
 
     const S = struct {

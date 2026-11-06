@@ -13854,7 +13854,7 @@ fn zirArrayMul(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ai
 
     if (sema.resolveValue(lhs)) |lhs_val| ct: {
         const lhs_sub_val = if (lhs_ty.isSinglePointer(zcu))
-            try sema.pointerDeref(block, lhs_src, lhs_val, lhs_ty) orelse break :ct
+            try sema.maybeDerefPtr(block, lhs_src, lhs_val) orelse break :ct
         else if (lhs_ty.isSlice(zcu))
             try sema.maybeDerefSliceAsArray(block, lhs_src, lhs_val) orelse break :ct
         else
