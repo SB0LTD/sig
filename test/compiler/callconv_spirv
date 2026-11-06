@@ -1,3 +1,4 @@
+#require no-matrix
 #sig build-obj {
 --name test
 -target spirv32-vulkan -mcpu vulkan_v1_2+mesh_shading_ext -fno-llvm

@@ -1,3 +1,4 @@
+#require no-matrix
 #sig build-exe {
 --name test
 -target spirv32-vulkan -fno-llvm
