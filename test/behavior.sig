@@ -10,6 +10,9 @@ test {
     _ = @import("behavior/basic.sig");
     _ = @import("behavior/bit_shifting.sig");
     _ = @import("behavior/bitcast.sig");
+    _ = @import("behavior/bitpack-struct.sig");
+    _ = @import("behavior/bitpack_struct_explicit_backing_int.sig");
+    _ = @import("behavior/bitpack-union.sig");
     _ = @import("behavior/bitreverse.sig");
     _ = @import("behavior/bool.sig");
     _ = @import("behavior/builtin_functions_returning_void_or_noreturn.sig");
@@ -62,9 +65,6 @@ test {
     _ = @import("behavior/null.sig");
     _ = @import("behavior/optional.sig");
     _ = @import("behavior/overlapping_assign.sig");
-    _ = @import("behavior/packed-struct.sig");
-    _ = @import("behavior/packed_struct_explicit_backing_int.sig");
-    _ = @import("behavior/packed-union.sig");
     _ = @import("behavior/pointers.sig");
     _ = @import("behavior/popcount.sig");
     _ = @import("behavior/prefetch.sig");

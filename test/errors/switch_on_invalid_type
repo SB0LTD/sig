@@ -92,9 +92,9 @@ test.sig:3:13: error: switch on union with no attached enum
 test.sig:1:19: note: consider 'union(enum)' here
 test.sig:10:13: error: switch on union with no attached enum
 test.sig:8:21: note: consider 'union(enum)' here
-test.sig:17:13: error: switch on non-packed struct
+test.sig:17:13: error: switch on non-bitpack struct
 test.sig:15:20: note: struct declared here
-test.sig:24:13: error: switch on non-packed struct
+test.sig:24:13: error: switch on non-bitpack struct
 test.sig:22:29: note: struct declared here
 test.sig:30:13: error: switch on type '[]const u16'
 test.sig:36:13: error: switch on type '[3]u16'

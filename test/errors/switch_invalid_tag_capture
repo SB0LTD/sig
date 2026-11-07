@@ -4,7 +4,7 @@
 #}
 
 #write test.sig {
-const P = packed union(u8) {
+const P = bitpack union(u8) {
     a: u8,
     b: i8,
 };
@@ -68,12 +68,12 @@ export fn entry8() void {
 #}
 #update
 #check errors {
-test.sig:7:30: error: cannot capture tag of packed union
-test.sig:1:18: note: union declared here
-test.sig:1:18: note: consider using a tagged union
-test.sig:13:30: error: cannot capture tag of packed union
-test.sig:1:18: note: union declared here
-test.sig:1:18: note: consider using a tagged union
+test.sig:7:30: error: cannot capture tag of bitpack union
+test.sig:1:19: note: union declared here
+test.sig:1:19: note: consider using a tagged union
+test.sig:13:30: error: cannot capture tag of bitpack union
+test.sig:1:19: note: union declared here
+test.sig:1:19: note: consider using a tagged union
 test.sig:21:19: error: cannot capture tag of non-union type 'test.E'
 test.sig:18:11: note: enum declared here
 test.sig:27:19: error: cannot capture tag of non-union type 'test.E'

@@ -5,11 +5,11 @@
 
 #write test.sig {
 export fn foo() void {
-    const U = packed union {};
+    const U = bitpack union {};
     _ = @as(U, undefined);
 }
 #}
 #update
 #check errors {
-test.sig:2:22: error: packed union has no fields
+test.sig:2:23: error: bitpack union has no fields
 #}

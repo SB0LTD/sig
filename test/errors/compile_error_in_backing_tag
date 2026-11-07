@@ -12,7 +12,7 @@ const U = union(enum(@compileError("union"))) {
     x = 0,
 };
 
-const S = packed struct(@compileError("struct")) {
+const S = bitpack struct(@compileError("struct")) {
     x: u8 = 0,
 };
 
@@ -32,5 +32,5 @@ comptime {
 #check errors {
 test.sig:1:16: error: enum
 test.sig:5:22: error: union
-test.sig:9:25: error: struct
+test.sig:9:26: error: struct
 #}

@@ -4,14 +4,14 @@
 #}
 
 #write test.sig {
-const S = packed struct {
+const S = bitpack struct {
     ptr: *u32,
 };
 export fn foo() void {
     _ = @as(S, undefined);
 }
 
-const U = packed union {
+const U = bitpack union {
     ptr: *u32,
 };
 export fn bar() void {
@@ -20,10 +20,10 @@ export fn bar() void {
 #}
 #update
 #check errors {
-test.sig:2:10: error: packed structs cannot contain fields of type '*u32'
-test.sig:2:10: note: pointers cannot be directly bitpacked
+test.sig:2:10: error: bitpack structs cannot contain fields of type '*u32'
+test.sig:2:10: note: pointers cannot be directly bit-packed
 test.sig:2:10: note: consider using 'usize' and '@intFromPtr'
-test.sig:9:10: error: packed unions cannot contain fields of type '*u32'
-test.sig:9:10: note: pointers cannot be directly bitpacked
+test.sig:9:10: error: bitpack unions cannot contain fields of type '*u32'
+test.sig:9:10: note: pointers cannot be directly bit-packed
 test.sig:9:10: note: consider using 'usize' and '@intFromPtr'
 #}

@@ -59,9 +59,9 @@ Compile Log Output:
 #}
 
 #write foo.sig {
-pub const T = packed struct {};
+pub const T = bitpack struct {};
 #}
-#update "T is packed struct"
+#update "T is bitpack struct"
 #check errors {
 test.sig:3:5: error: found compile log statement
 
@@ -71,9 +71,9 @@ Compile Log Output:
 #}
 
 #write foo.sig {
-pub const T = packed union { x: void }; // packed unions need at least 1 field
+pub const T = bitpack union { x: void }; // bitpack unions need at least 1 field
 #}
-#update "T is packed union"
+#update "T is bitpack union"
 #check errors {
 test.sig:3:5: error: found compile log statement
 

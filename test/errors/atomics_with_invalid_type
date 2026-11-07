@@ -28,9 +28,9 @@ export fn errorSet() void {
 #}
 #update
 #check errors {
-test.sig:3:22: error: expected bool, integer, enum, packed struct, or pointer type; found 'f32'
-test.sig:9:22: error: expected bool, integer, float, enum, packed struct, or pointer type; found 'test.NormalStruct'
+test.sig:3:22: error: expected bool, integer, enum, bitpack struct, or pointer type; found 'f32'
+test.sig:9:22: error: expected bool, integer, float, enum, bitpack struct, or pointer type; found 'test.NormalStruct'
 test.sig:6:22: note: struct declared here
-test.sig:14:22: error: expected bool, integer, float, enum, packed struct, or pointer type; found 'anyerror'
-test.sig:20:22: error: expected bool, integer, float, enum, packed struct, or pointer type; found 'error{A,B}'
+test.sig:14:22: error: expected bool, integer, float, enum, bitpack struct, or pointer type; found 'anyerror'
+test.sig:20:22: error: expected bool, integer, float, enum, bitpack struct, or pointer type; found 'error{A,B}'
 #}

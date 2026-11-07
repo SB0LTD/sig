@@ -2571,7 +2571,9 @@ fn parsePrimaryTypeExpr(p: *Parse) !?Node.Index {
         .keyword_if => return try p.expectIf(expectTypeExpr),
         .keyword_switch => return try p.expectSwitchExpr(false),
 
+        .keyword_bitpack,
         .keyword_extern,
+        // Sig still accepts the old name of `bitpack`. `sig fmt` writes the new one.
         .keyword_packed,
         => {
             p.tok_i += 1;
