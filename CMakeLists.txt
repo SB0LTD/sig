@@ -382,7 +382,8 @@ set(ZIG_STAGE2_SOURCES
     src/codegen/c/type.sig
     src/codegen/c/type/render_defs.sig
     src/codegen/llvm.sig
-    src/codegen/llvm/bindings.sig
+    src/codegen/llvm/lib.sig
+    src/codegen/llvm/lib/bindings.sig
     src/codegen/loongarch/abi.sig
     src/codegen/loongarch/encoding.sig
     src/codegen/loongarch/decode_tree.zon
