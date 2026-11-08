@@ -13892,7 +13892,7 @@ fn zirArrayMul(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ai
     const lhs_vals = try sema.arena.alloc(Air.Inst.Ref, lhs_len);
     for (lhs_vals, 0..) |*lhs_val, idx| {
         const idx_ref = try pt.intRef(.usize, idx);
-        lhs_val.* = try sema.elemVal(block, lhs_src, lhs, idx_ref, src, false);
+        lhs_val.* = try sema.elemVal(block, lhs_src, lhs, lhs_src, idx_ref, src, false);
     }
 
     if (ptr_addrspace) |ptr_as| {
