@@ -71,17 +71,17 @@ pub fn buildCrtFile(comp: *Compilation, crt_file: CrtFile, prog_node: std.Progre
             });
 
             // See `Compilation.addCommonCCArgs`.
-            try cflags.append(arena, try std.fmt.allocPrint(arena, "-D___OpenBSD={d}", .{
+            try cflags.append(arena, try arena.print("-D___OpenBSD={d}", .{
                 202510,
             }));
-            try cflags.append(arena, try std.fmt.allocPrint(arena, "-DOpenBSD{d}_{d}", .{
+            try cflags.append(arena, try arena.print("-DOpenBSD{d}_{d}", .{
                 target_version.major,
                 target_version.minor,
             }));
 
             try cflags.appendSlice(arena, &.{
                 "-I",
-                try includePath(comp, arena, try std.fmt.allocPrint(arena, "{s}-{s}-{s}", .{
+                try includePath(comp, arena, try arena.print("{s}-{s}-{s}", .{
                     std.sig.target.openbsdArchNameHeaders(target.cpu.arch),
                     @tagName(target.os.tag),
                     @tagName(target.abi),
@@ -601,7 +601,7 @@ fn queueSharedObjects(comp: *Compilation, so_files: BuiltSharedObjects) std.Io.C
         for (libs) |lib| {
             const so_path: Path = .{
                 .root_dir = so_files.dir_path.root_dir,
-                .sub_path = std.fmt.allocPrint(comp.arena, "{s}{c}lib{s}.so", .{
+                .sub_path = comp.arena.print("{s}{c}lib{s}.so", .{
                     so_files.dir_path.sub_path, path.sep, lib.name,
                 }) catch return comp.setAllocFailure(),
             };
@@ -625,7 +625,7 @@ fn buildSharedLib(
     defer tracy.end();
 
     const io = comp.io;
-    const basename = try std.fmt.allocPrint(arena, "lib{s}.so", .{lib.name});
+    const basename = try arena.print("lib{s}.so", .{lib.name});
     const ld_basename = path.basename(comp.getTarget().standardDynamicLinkerPath().get().?);
     const soname = if (mem.eql(u8, lib.name, "ld")) ld_basename else basename;
 

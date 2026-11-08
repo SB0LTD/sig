@@ -8738,13 +8738,13 @@ fn processOneTargetInner(io: Io, job: Job) !void {
         const child_args = [_][]const u8{
             job.llvm_tblgen_exe,
             "--dump-json",
-            try std.fmt.allocPrint(arena, "{s}/llvm/lib/Target/{s}/{s}.td", .{
+            try arena.print("{s}/llvm/lib/Target/{s}/{s}.td", .{
                 job.llvm_src_root,
                 llvm.name,
                 llvm.td_name,
             }),
-            try std.fmt.allocPrint(arena, "-I={s}/llvm/include", .{job.llvm_src_root}),
-            try std.fmt.allocPrint(arena, "-I={s}/llvm/lib/Target/{s}", .{
+            try arena.print("-I={s}/llvm/include", .{job.llvm_src_root}),
+            try arena.print("-I={s}/llvm/lib/Target/{s}", .{
                 job.llvm_src_root, llvm.name,
             }),
         };
@@ -9003,7 +9003,7 @@ fn processOneTargetInner(io: Io, job: Job) !void {
     var target_dir = try job.sig_src_dir.openDir(io, "lib/std/Target", .{});
     defer target_dir.close(io);
 
-    const zig_code_basename = try std.fmt.allocPrint(arena, "{s}.sig", .{target.sig_name});
+    const zig_code_basename = try arena.print("{s}.sig", .{target.sig_name});
     var zig_code_file = try target_dir.createFile(io, zig_code_basename, .{});
     defer zig_code_file.close(io);
 

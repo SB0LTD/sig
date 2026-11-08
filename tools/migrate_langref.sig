@@ -374,7 +374,7 @@ fn walk(arena: Allocator, io: Io, tokenizer: *Tokenizer, out_dir: Dir, w: anytyp
                         _ = try eatToken(tokenizer, .bracket_close);
                     };
 
-                    const basename = try std.fmt.allocPrint(arena, "{s}.sig", .{name});
+                    const basename = try arena.print("{s}.sig", .{name});
 
                     var file = out_dir.createFile(io, basename, .{ .exclusive = true }) catch |err| {
                         fatal("unable to create file '{s}': {s}", .{ name, @errorName(err) });

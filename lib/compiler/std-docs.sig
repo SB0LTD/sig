@@ -62,7 +62,7 @@ pub fn main(init: std.process.Init) !void {
         .reuse_address = true,
     });
     const port = http_server.socket.address.getPort();
-    const url_with_newline = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/\n", .{port});
+    const url_with_newline = try arena.print("http://127.0.0.1:{d}/\n", .{port});
     Io.File.stdout().writeStreamingAll(io, url_with_newline) catch {};
     if (should_open_browser) {
         openBrowserTab(io, url_with_newline[0 .. url_with_newline.len - 1 :'\n']) catch |err| {
@@ -321,13 +321,11 @@ fn buildWasmBinary(
         "--name", autodoc_root_name, //
         "-rdynamic", //
         "--dep", "Walk", //
-        try std.fmt.allocPrint(
-            arena,
+        try arena.print(
             "-Mroot={s}/docs/wasm/main.sig",
             .{context.zig_lib_directory},
         ),
-        try std.fmt.allocPrint(
-            arena,
+        try arena.print(
             "-MWalk={s}/docs/wasm/Walk.sig",
             .{context.zig_lib_directory},
         ),
@@ -422,24 +420,25 @@ fn buildWasmBinary(
 
     const term = try child.wait(io);
     if (!term.eql(.success)) {
-        std.log.err("the following command {f}:\n{s}", .{
-            term, try std.sig.allocPrintCmd(arena, argv.items, .{}),
-        });
+        std.log.err(
+            "the following command {f}:\n{f}",
+            .{ term, std.sig.SubprocessCommand{ .argv = argv.items } },
+        );
         return error.WasmCompilationFailed;
     }
 
     if (result_error_bundle.errorMessageCount() > 0) {
         try result_error_bundle.renderToStderr(io, .{}, .auto);
-        std.log.err("the following command failed with {d} compilation errors:\n{s}", .{
+        std.log.err("the following command failed with {d} compilation errors:\n{f}", .{
             result_error_bundle.errorMessageCount(),
-            try std.sig.allocPrintCmd(arena, argv.items, .{}),
+            std.sig.SubprocessCommand{ .argv = argv.items },
         });
         return error.WasmCompilationFailed;
     }
 
     return result orelse {
-        std.log.err("child process failed to report result\n{s}", .{
-            try std.sig.allocPrintCmd(arena, argv.items, .{}),
+        std.log.err("child process failed to report result\n{f}", .{
+            std.sig.SubprocessCommand{ .argv = argv.items },
         });
         return error.WasmCompilationFailed;
     };

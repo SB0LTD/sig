@@ -187,7 +187,7 @@ pub fn buildCrtFile(comp: *Compilation, in_crt_file: CrtFile, prog_node: std.Pro
             const time32 = for (time32_compat_arch_list) |time32_compat_arch| {
                 if (mem.eql(u8, arch_name, time32_compat_arch)) break true;
             } else false;
-            const arch_define = try std.fmt.allocPrint(arena, "-DARCH_{s}", .{arch_name});
+            const arch_define = try arena.print("-DARCH_{s}", .{arch_name});
             const family_define = switch (target.cpu.arch) {
                 .arm, .armeb, .thumb, .thumbeb => "-DFAMILY_arm",
                 .aarch64, .aarch64_be => "-DFAMILY_aarch64",
@@ -381,7 +381,7 @@ fn addCcArgs(
     const target = comp.getTarget();
     const arch_name = std.sig.target.muslArchName(target.cpu.arch, target.abi);
     const os_name = @tagName(target.os.tag);
-    const triple = try std.fmt.allocPrint(arena, "{s}-{s}-{s}", .{
+    const triple = try arena.print("{s}-{s}-{s}", .{
         std.sig.target.muslArchNameHeaders(target.cpu.arch),
         os_name,
         std.sig.target.muslAbiNameHeaders(target.abi),
