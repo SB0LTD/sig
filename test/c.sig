@@ -3,6 +3,7 @@ const std = @import("std");
 const c = std.c;
 
 test {
+    _ = @import("c/ctype.sig");
     _ = @import("c/inttypes.sig");
     _ = @import("c/math.sig");
     _ = @import("c/pthread.sig");
