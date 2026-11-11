@@ -112,8 +112,22 @@ const current_variant: Variant = switch (native_arch) {
     .m68k,
     .mips,
     .mipsel,
+    .mipsf32,
+    .mipsf32el,
+    .mipsf64,
+    .mipsf64el,
+    .mipsf64n8,
+    .mipsf64n8el,
+    .mipsn8,
+    .mipsn8el,
+    .mipsr6,
+    .mipsr6el,
     .mips64,
     .mips64el,
+    .mips64n8,
+    .mips64n8el,
+    .mips64r6,
+    .mips64r6el,
     .or1k,
     .powerpc,
     .powerpcle,
@@ -137,8 +151,22 @@ const current_tp_offset = switch (native_arch) {
     .m68k,
     .mips,
     .mipsel,
+    .mipsf32,
+    .mipsf32el,
+    .mipsf64,
+    .mipsf64el,
+    .mipsf64n8,
+    .mipsf64n8el,
+    .mipsn8,
+    .mipsn8el,
+    .mipsr6,
+    .mipsr6el,
     .mips64,
     .mips64el,
+    .mips64n8,
+    .mips64n8el,
+    .mips64r6,
+    .mips64r6el,
     .powerpc,
     .powerpcle,
     .powerpc64,
@@ -166,8 +194,22 @@ const current_dtv_offset = switch (native_arch) {
     .m68k,
     .mips,
     .mipsel,
+    .mipsf32,
+    .mipsf32el,
+    .mipsf64,
+    .mipsf64el,
+    .mipsf64n8,
+    .mipsf64n8el,
+    .mipsn8,
+    .mipsn8el,
+    .mipsr6,
+    .mipsr6el,
     .mips64,
     .mips64el,
+    .mips64n8,
+    .mips64n8el,
+    .mips64r6,
+    .mips64r6el,
     .powerpc,
     .powerpcle,
     .powerpc64,
@@ -213,8 +255,6 @@ const Dtv = extern struct {
 var __zig_elf_static_tls: extern struct {
     size: usize,
     alignment: usize,
-    /// Only used on the 32-bit x86 architecture (not x86_64, nor x32).
-    gdt_entry_number: usize,
 } = undefined;
 
 var area_info: struct {
@@ -245,8 +285,9 @@ fn setThreadPointer(addr: usize) void {
 
     switch (native_arch) {
         .x86 => {
+            const gdt_sel = asm volatile ("movw %%gs, %[sel]" : [sel] "=r" (-> u16));
             var user_desc: linux.user_desc = .{
-                .entry_number = __zig_elf_static_tls.gdt_entry_number,
+                .entry_number = if (gdt_sel == 0) @bitCast(@as(i32, -1)) else gdt_sel >> 3,
                 .base_addr = addr,
                 .limit = 0xfffff,
                 .flags = .{
@@ -258,17 +299,10 @@ fn setThreadPointer(addr: usize) void {
                     .useable = 1,
                 },
             };
-            const rc = @call(.always_inline, linux.syscall1, .{ .set_thread_area, @intFromPtr(&user_desc) });
-            assert(rc == 0);
+            assert(@call(.always_inline, linux.syscall1, .{ .set_thread_area, @intFromPtr(&user_desc) }) == 0);
 
-            const gdt_entry_number = user_desc.entry_number;
-            // We have to keep track of our slot as it's also needed for clone()
-            __zig_elf_static_tls.gdt_entry_number = gdt_entry_number;
             // Update the %gs selector
-            asm volatile ("movl %[gs_val], %%gs"
-                :
-                : [gs_val] "r" ((gdt_entry_number << 3) | 3),
-            );
+            asm volatile ("movl %[gs_val], %%gs" :: [gs_val] "r" ((user_desc.entry_number << 3) | 3));
         },
         .x86_64 => {
             const rc = @call(.always_inline, linux.syscall2, .{ .arch_prctl, linux.ARCH.SET_FS, addr });
@@ -302,10 +336,6 @@ fn setThreadPointer(addr: usize) void {
             const rc = @call(.always_inline, linux.syscall1, .{ .set_tls, addr });
             assert(rc == 0);
         },
-        .m68k => {
-            const rc = @call(.always_inline, linux.syscall1, .{ .set_thread_area, addr });
-            assert(rc == 0);
-        },
         .hexagon => {
             asm volatile (
                 \\ ugp = %[addr]
@@ -335,7 +365,27 @@ fn setThreadPointer(addr: usize) void {
                 : [addr] "r" (addr),
             );
         },
-        .csky, .mips, .mipsel, .mips64, .mips64el => {
+        .csky,
+        .m68k,
+        .mips,
+        .mipsel,
+        .mipsf32,
+        .mipsf32el,
+        .mipsf64,
+        .mipsf64el,
+        .mipsf64n8,
+        .mipsf64n8el,
+        .mipsn8,
+        .mipsn8el,
+        .mipsr6,
+        .mipsr6el,
+        .mips64,
+        .mips64el,
+        .mips64n8,
+        .mips64n8el,
+        .mips64r6,
+        .mips64r6el,
+        => {
             const rc = @call(.always_inline, linux.syscall1, .{ .set_thread_area, addr });
             assert(rc == 0);
         },
@@ -419,10 +469,7 @@ fn getThreadPointer() usize {
             \\ mov %[ret], r25
             : [ret] "=r" (-> usize),
         ),
-        .arm, .armeb, .thumb, .thumbeb => asm (
-            \\ mrc p15, 0, %[ret], c13, c0, 3
-            : [ret] "=r" (-> usize),
-        ),
+        .arm, .armeb, .thumb, .thumbeb => @as(*const fn () callconv(.c) usize, @ptrCast(&@import("../arm.sig").__aeabi_read_tp))(),
         .csky => asm (
             \\ mov %[ret], r31
             : [ret] "=r" (-> usize),
@@ -439,8 +486,26 @@ fn getThreadPointer() usize {
             \\ move %[ret], $tp
             : [ret] "=r" (-> usize),
         ),
-        .m68k => linux.syscall0(.get_thread_area),
-        .mips, .mipsel, .mips64, .mips64el => asm (
+        .m68k => @call(.always_inline, linux.syscall0, .{.get_thread_area}),
+        .mips,
+        .mipsel,
+        .mipsf32,
+        .mipsf32el,
+        .mipsf64,
+        .mipsf64el,
+        .mipsf64n8,
+        .mipsf64n8el,
+        .mipsn8,
+        .mipsn8el,
+        .mipsr6,
+        .mipsr6el,
+        .mips64,
+        .mips64el,
+        .mips64n8,
+        .mips64n8el,
+        .mips64r6,
+        .mips64r6el,
+        => asm (
             \\ rdhwr %[ret], $29
             : [ret] "=r" (-> usize),
         ),
@@ -601,7 +666,6 @@ fn computeAreaDesc(phdrs: []elf.ElfN.Phdr) void {
     __zig_elf_static_tls = .{
         .size = area_size,
         .alignment = align_factor,
-        .gdt_entry_number = @as(usize, @bitCast(@as(isize, -1))),
     };
 
     area_info = .{
@@ -775,7 +839,7 @@ fn __tls_get_addr(ti: *const TlsIndex) callconv(.c) *anyopaque {
     return @ptrFromInt(block +% current_dtv_offset +% @as(usize, @intCast(ti.offset)));
 }
 
-fn ___tls_get_addr() callconv(.naked) *anyopaque {
+fn ___tls_get_addr() callconv(.naked) noreturn {
     comptime assert(native_arch == .x86);
 
     // We receive the `TlsIndex` pointer in eax.

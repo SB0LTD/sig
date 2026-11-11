@@ -6793,27 +6793,37 @@ pub fn addCCArgs(
         try argv.append(arena, "-G0"); // Unsupported by LLD.
     }
 
-    // We might want to support -mfloat-abi=softfp for Arm and CSKY here in the future.
-    if (target_util.clangSupportsFloatAbiArg(target)) {
-        const fabi = target.abi.float();
+    if (target_util.clangSupportsFloatAbiArg(target)) |style| switch (style) {
+        .@"-mfloat-abi=" => {
+            // TODO: softfp for arm and csky
+            try argv.append(
+                arena,
+                try arena.print("-mfloat-abi={s}", .{if (target.abi.float() == .soft) "soft" else "hard"}),
+            );
 
-        try argv.append(arena, switch (target.cpu.arch) {
-            // For whatever reason, Clang doesn't support `-mfloat-abi` for s390x.
-            .s390x => try arena.print("-m{s}-float", .{@tagName(fabi)}),
-            else => try arena.print("-mfloat-abi={s}", .{@tagName(fabi)}),
-        });
-
-        if (target.cpu.arch.isMips() and fabi == .hard) {
-            try argv.appendSlice(arena, if (target.cpu.has(.mips, .fpu_s) and !target.cpu.has(.mips, .fpu_d))
-                &.{ "-msingle-float", "-mno-odd-spreg" }
-            else if (target.cpu.arch.isMips64() or target.cpu.hasAny(.mips, &.{ .mips32r6, .msa }))
-                &.{ "-mfp64", "-modd-spreg" }
-            else if (target.cpu.has(.mips, .mips2))
-                &.{ "-mfpxx", "-mno-odd-spreg" }
-            else
-                &.{ "-mfp32", "-mno-odd-spreg" });
-        }
-    }
+            if (target.cpu.arch.isMips()) {
+                switch (target.abi.float()) {
+                    .soft => {},
+                    .hard32 => {
+                        try argv.append(arena, "-msingle-float");
+                        if (target.cpu.arch.isMips32()) try argv.append(arena, "-mno-odd-spreg");
+                    },
+                    .hard64 => try argv.appendSlice(arena, if (target.cpu.arch.isMipsF64())
+                        &.{ "-mfp64", "-modd-spreg" }
+                    else if (target.cpu.arch.isMipsF32())
+                        &.{ "-mfp32", "-mno-odd-spreg" }
+                    else
+                        &.{ "-mfpxx", "-mno-odd-spreg" }),
+                }
+            }
+        },
+        .@"-msoft-float, -mhard-float" => {
+            try argv.append(
+                arena,
+                try arena.print("-m{s}-float", .{if (target.abi.float() == .soft) "soft" else "hard"}),
+            );
+        },
+    };
 
     if (target.cpu.arch.isX86() and target.abi.float() == .soft) {
         // This is necessary to get the effects of the `soft-float` backend
@@ -6920,20 +6930,42 @@ pub fn addCCArgs(
             // It would be really nice if there was a more compact way to communicate this info to Clang.
             const all_features_list = target.cpu.arch.allFeaturesList();
             try argv.ensureUnusedCapacity(arena, all_features_list.len * xclang_flags.len * 4);
-            for (all_features_list, 0..) |feature, index_usize| {
-                const index = @as(std.Target.Cpu.Feature.Set.Index, @intCast(index_usize));
-                const is_enabled = target.cpu.features.isEnabled(index);
-
+            // Append disabled features after enabled ones, so that their effects aren't overwritten.
+            var disabled_features: std.ArrayList([]const u8) = try .initCapacity(arena, all_features_list.len);
+            for (all_features_list) |feature| {
                 if (feature.llvm_name) |llvm_name| {
-                    // We communicate these to Clang through the dedicated options.
-                    if (std.mem.startsWith(u8, llvm_name, "soft-float") or std.mem.startsWith(u8, llvm_name, "hard-float"))
-                        continue;
-
-                    const plus_or_minus = "-+"[@intFromBool(is_enabled)];
-                    const arg = try arena.print("{c}{s}", .{ plus_or_minus, llvm_name });
-                    for (xclang_flags) |xclang| {
-                        argv.appendSliceAssumeCapacity(&.{ xclang, "-target-feature", xclang, arg });
+                    if (target.cpu.features.isEnabled(feature.index)) {
+                        const arg = try arena.print("+{s}", .{llvm_name});
+                        for (xclang_flags) |xclang| {
+                            argv.appendSliceAssumeCapacity(&.{ xclang, "-target-feature", xclang, arg });
+                        }
+                    } else {
+                        disabled_features.appendAssumeCapacity(llvm_name);
                     }
+                }
+            }
+            for (disabled_features.items) |llvm_name| {
+                const arg = try std.fmt.allocPrint(arena, "-{s}", .{llvm_name});
+                for (xclang_flags) |xclang| {
+                    argv.appendSliceAssumeCapacity(&.{ xclang, "-target-feature", xclang, arg });
+                }
+            }
+
+            if (target.cpu.arch.isMips()) {
+                for (xclang_flags) |xclang| {
+                    try argv.appendSlice(arena, &.{
+                        xclang,
+                        "-target-feature",
+                        xclang,
+                        if (target.cpu.arch.isMipsN8()) "+nan2008" else "-nan2008",
+                    });
+
+                    if (!target.cpu.arch.isMipsF64()) try argv.appendSlice(arena, &.{
+                        xclang,
+                        "-target-feature",
+                        xclang,
+                        "-msa",
+                    });
                 }
             }
 

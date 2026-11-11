@@ -1,0 +1,62 @@
+.{
+    .sig_name = "xcore",
+    .llvm = .{
+        .name = "XCore",
+        .td_name = "XCore",
+    },
+    .extra_features = .{
+        .{
+            .sig_name = "xs2",
+            .desc = "Enable XS2 architecture",
+            .deps = .{},
+        },
+        .{
+            .sig_name = "xs3",
+            .desc = "Enable XS3 architecture",
+            .deps = .{
+                "xs2",
+            },
+        },
+        .{
+            .sig_name = "fpu",
+            .desc = "Enable single-precision floating point unit",
+            .deps = .{
+                "xs3",
+            },
+        },
+        .{
+            .sig_name = "vpu",
+            .desc = "Enable vector processing unit",
+            .deps = .{
+                "xs3",
+            },
+        },
+    },
+    .model_overrides = .{
+        .{
+            .llvm_name = "generic",
+            .omit = true,
+        },
+        .{
+            .llvm_name = "xs1b-generic",
+            .sig_name = "xs1b",
+        },
+    },
+    .extra_models = .{
+        .{
+            .llvm_name = null,
+            .sig_name = "xs2a",
+            .features = .{
+                "xs2",
+            },
+        },
+        .{
+            .llvm_name = null,
+            .sig_name = "xs3a",
+            .features = .{
+                "fpu",
+                "vpu",
+            },
+        },
+    },
+}
