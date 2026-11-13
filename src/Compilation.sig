@@ -6993,11 +6993,11 @@ pub fn addCCArgs(
                 // LLVM does not currently support specifying windowed vs call0 ABI any other way than
                 // disabling all windowed instructions altogether. That's kind of silly because a
                 // windowed core can do call0 just fine.
-                if (target.abi == .call0) for (xclang_flags) |xclang| try argv.appendSlice(arena, &.{
+                for (xclang_flags) |xclang| try argv.appendSlice(arena, &.{
                     xclang,
                     "-target-feature",
                     xclang,
-                    "-windowed",
+                    if (target.abi == .call0) "-windowed" else "+windowed",
                 });
             }
         },
