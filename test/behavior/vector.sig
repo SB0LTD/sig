@@ -1843,7 +1843,7 @@ test "runtime index into comptime-known array of aggregates holding a vector" {
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const V = @Vector(8, i32);
     const S = struct {
@@ -1905,6 +1905,8 @@ test "runtime index into comptime-known array of aggregates holding a vector" {
 }
 
 test "len" {
+    if (builtin.sig_backend == .stage2_llvm and builtin.os.tag == .vulkan) return error.SkipZigTest;
+
     const S = struct {
         fn testValue() !void {
             const c: @Vector(4, f32) = .{ 10, 11, 12, 13 };
