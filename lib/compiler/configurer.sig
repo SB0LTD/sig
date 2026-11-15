@@ -49,7 +49,7 @@ pub fn main(init: process.Init.Minimal) !void {
         // TODO get this from parent process instead
         .host = .{
             .query = .{},
-            .result = try std.sig.system.resolveTargetQuery(io, .{}),
+            .result = std.sig.resolveTargetQueryOrFatal(io, arena, .{}),
         },
         .generated_files = .empty,
         .zig_exe = zig_exe,

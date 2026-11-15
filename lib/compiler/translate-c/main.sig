@@ -259,7 +259,7 @@ fn translate(
         },
     }
 
-    const target = std.sig.resolveTargetQueryOrFatal(io, target_query);
+    const target = std.sig.resolveTargetQueryOrFatal(io, arena, target_query);
 
     if (link_libc) {
         if (target.isGnuLibC()) {
