@@ -237,15 +237,17 @@ pub fn parse(args: ParseOptions) !Query {
     const arch_name = it.first();
     const arch_is_native = mem.eql(u8, arch_name, "native");
     if (!arch_is_native) {
-        // `sbf` is the Solana ecosystem spelling of the sBPF arch; it maps to the
-        // canonical little-endian BPF arch `.bpfel` (so `sbf-solana-solana` parses).
-        result.cpu_arch = if (mem.eql(u8, arch_name, "sbf"))
-            .bpfel
-        else
-            std.meta.stringToEnum(Target.Cpu.Arch, arch_name) orelse {
-                diags.unknown_architecture_name = arch_name;
-                return error.UnknownArchitecture;
-            };
+        result.cpu_arch = std.meta.stringToEnum(Target.Cpu.Arch, arch_name) orelse compat: {
+            // `sbf` is the Solana ecosystem spelling of the sBPF arch; it maps to the
+            // canonical little-endian BPF arch `.bpfel` (so `sbf-solana-solana` parses).
+            if (std.mem.eql(u8, arch_name, "sbf")) break :compat Target.Cpu.Arch.bpfel;
+
+            // Deprecated compatibility aliases; to be removed in 0.19.0.
+            if (std.mem.eql(u8, arch_name, "aarch64_be")) break :compat Target.Cpu.Arch.aarch64be;
+
+            diags.unknown_architecture_name = arch_name;
+            return error.UnknownArchitecture;
+        };
     }
     const arch = result.cpu_arch orelse builtin.cpu.arch;
     diags.arch = arch;

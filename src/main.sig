@@ -5321,7 +5321,7 @@ fn cmdBuild(
     );
     try setThreadLimit(arena, thread_limit);
     const resolved_target: Module.ResolvedTarget = .{
-        .result = std.sig.resolveTargetQueryOrFatal(io, .{}),
+        .result = std.sig.resolveTargetQueryOrFatal(io, arena, .{}),
         .is_native_os = true,
         .is_native_abi = true,
         .is_explicit_dynamic_linker = false,
