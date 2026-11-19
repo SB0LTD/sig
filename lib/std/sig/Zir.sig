@@ -250,9 +250,9 @@ pub const Inst = struct {
         /// Same as `param` except the parameter is marked both comptime and anytype.
         /// Uses the `str_tok` field. Token is the parameter name. String is the parameter name.
         param_anytype_comptime,
-        /// Array concatenation. `a ++ b`
+        /// Concatenation. `a ++ b`
         /// Uses the `pl_node` union field. Payload is `Bin`.
-        array_cat,
+        cat,
         /// Array multiplication `a ** b`
         /// Uses the `pl_node` union field. Payload is `ArrayMul`.
         array_mul,
@@ -1124,7 +1124,7 @@ pub const Inst = struct {
                 .alloc_inferred_comptime,
                 .alloc_inferred_comptime_mut,
                 .make_ptr_const,
-                .array_cat,
+                .cat,
                 .array_mul,
                 .array_type,
                 .array_type_sentinel,
@@ -1422,7 +1422,7 @@ pub const Inst = struct {
                 .alloc_inferred_comptime_mut,
                 .resolve_inferred_alloc,
                 .make_ptr_const,
-                .array_cat,
+                .cat,
                 .array_mul,
                 .array_type,
                 .array_type_sentinel,
@@ -1662,7 +1662,7 @@ pub const Inst = struct {
                 .param_comptime = .pl_tok,
                 .param_anytype = .str_tok,
                 .param_anytype_comptime = .str_tok,
-                .array_cat = .pl_node,
+                .cat = .pl_node,
                 .array_mul = .pl_node,
                 .array_type = .pl_node,
                 .array_type_sentinel = .pl_node,
@@ -4186,7 +4186,7 @@ fn findTrackableInner(
         .shr_exact,
         .param_anytype,
         .param_anytype_comptime,
-        .array_cat,
+        .cat,
         .array_mul,
         .array_type,
         .array_type_sentinel,

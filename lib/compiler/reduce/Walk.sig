@@ -248,7 +248,7 @@ fn walkExpression(w: *Walk, node: Ast.Node.Index) Error!void {
         .add,
         .add_wrap,
         .add_sat,
-        .array_cat,
+        .cat,
         .array_mult,
         .assign,
         .assign_bit_and,
