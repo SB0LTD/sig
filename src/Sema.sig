@@ -13905,6 +13905,66 @@ fn analyzeArrayCat(
     return block.addAggregateInit(result_ty, element_refs);
 }
 
+fn analyzeTupleMul(
+    sema: *Sema,
+    block: *Block,
+    src_node: std.sig.Ast.Node.Offset,
+    operand: Air.Inst.Ref,
+    factor: usize,
+) CompileError!Air.Inst.Ref {
+    const pt = sema.pt;
+    const zcu = pt.zcu;
+    const ip = &zcu.intern_pool;
+    const comp = zcu.comp;
+    const gpa = comp.gpa;
+    const io = comp.io;
+
+    const operand_ty = sema.typeOf(operand);
+    const src = block.nodeOffset(src_node);
+    const len_src = block.src(.{ .node_offset_bin_rhs = src_node });
+
+    const tuple_len = operand_ty.structFieldCount(zcu);
+    const final_len = std.math.mul(usize, tuple_len, factor) catch
+        return sema.fail(block, len_src, "operation results in overflow", .{});
+
+    if (final_len == 0) {
+        return .empty_tuple;
+    }
+
+    const tuple_ty: Type = t: {
+        const types = try sema.arena.alloc(InternPool.Index, final_len);
+        const default_values = try sema.arena.alloc(InternPool.Index, final_len);
+        const operand_tuple = ip.indexToKey(operand_ty.toIntern()).tuple_type;
+        for (0..factor) |i| {
+            @memcpy(types[tuple_len * i ..][0..tuple_len], operand_tuple.types.get(ip));
+            @memcpy(default_values[tuple_len * i ..][0..tuple_len], operand_tuple.values.get(ip));
+        }
+        break :t .fromInterned(try zcu.intern_pool.getTupleType(gpa, io, pt.tid, .{
+            .types = types,
+            .values = default_values,
+        }));
+    };
+
+    if (sema.resolveValue(operand)) |operand_val| {
+        const values = try sema.arena.alloc(InternPool.Index, final_len);
+        for (values, 0..) |*value, i| value.* = (try operand_val.elemValue(pt, i % tuple_len)).toIntern();
+        const tuple_val = try pt.aggregateValue(tuple_ty, values);
+        return Air.internedToRef(tuple_val.toIntern());
+    }
+
+    try sema.requireRuntimeBlock(block, src, block.src(.{ .node_offset_bin_lhs = src_node }));
+
+    const element_refs = try sema.arena.alloc(Air.Inst.Ref, final_len);
+    for (element_refs[0..tuple_len], 0..) |*ref, i| {
+        ref.* = try sema.tupleFieldValByIndex(block, operand, @intCast(i), operand_ty);
+    }
+    for (1..factor) |i| {
+        @memcpy(element_refs[tuple_len * i ..][0..tuple_len], element_refs[0..tuple_len]);
+    }
+
+    return block.addAggregateInit(tuple_ty, element_refs);
+}
+
 fn zirArrayMul(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;

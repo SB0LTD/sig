@@ -502,7 +502,7 @@ fn parseEhFrame(
                     // this can happen for object files built with -r flag by the linker.
                     continue;
                 }
-                if (self.relocs.items[@intCast(rel_start + rel_range.start)].r_sym() == 0) {
+                if (self.relocs.items[@intCast(rel_start + rel_range.start)].info.sym == 0) {
                     // LLD replaces relocations for discarded COMDAT sections with
                     // NONE relocations referencing the null symbol. These FDEs no
                     // longer have an associated atom either.
