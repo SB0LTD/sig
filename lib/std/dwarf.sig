@@ -11,7 +11,7 @@ pub const LANG = @import("dwarf/LANG.sig");
 pub const FORM = @import("dwarf/FORM.sig");
 pub const ATE = @import("dwarf/ATE.sig");
 pub const EH = @import("dwarf/EH.sig");
-pub const Format = enum { @"32", @"64" };
+pub const Format = enum(u1) { @"32", @"64" };
 
 pub const LLE = struct {
     pub const end_of_list = 0x00;
@@ -98,8 +98,10 @@ pub const LNE = struct {
     pub const hi_user = 0xff;
 
     // Sig extensions
-    pub const ZIG_set_decl = 0xec;
-    pub const ZIG_set_source_decl = 0xed;
+    pub const ZIG_set_decl_ref = 0xec;
+    pub const ZIG_set_source_decl_ref = 0xed;
+    pub const ZIG_set_decl = 0xee;
+    pub const ZIG_set_source_decl = 0xef;
 };
 
 pub const UT = struct {
