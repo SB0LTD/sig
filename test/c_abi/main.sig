@@ -18638,7 +18638,7 @@ const sysv_args = struct {
         expect(a1 == 2) catch @panic("test failure: uuuuiud a1");
         expect(a2 == 3) catch @panic("test failure: uuuuiud a2");
         expect(a3 == 4) catch @panic("test failure: uuuuiud a3");
-        expect(a4 == 5 << 64 | 105) catch @panic("test failure: uuuuiud a4");
+        expect(a4 == (5 << 64) | 105) catch @panic("test failure: uuuuiud a4");
         expect(a5 == 6) catch @panic("test failure: uuuuiud a5");
         expect(a6 == 7) catch @panic("test failure: uuuuiud a6");
     }
@@ -18649,7 +18649,7 @@ const sysv_args = struct {
         expect(a2 == 3) catch @panic("test failure: uuuuuiud a2");
         expect(a3 == 4) catch @panic("test failure: uuuuuiud a3");
         expect(a4 == 5) catch @panic("test failure: uuuuuiud a4");
-        expect(a5 == 6 << 64 | 106) catch @panic("test failure: uuuuuiud a5");
+        expect(a5 == (6 << 64) | 106) catch @panic("test failure: uuuuuiud a5");
         expect(a6 == 7) catch @panic("test failure: uuuuuiud a6");
         expect(a7 == 8) catch @panic("test failure: uuuuuiud a7");
     }
@@ -18661,7 +18661,7 @@ const sysv_args = struct {
         expect(a3 == 4) catch @panic("test failure: uuuuuuiud a3");
         expect(a4 == 5) catch @panic("test failure: uuuuuuiud a4");
         expect(a5 == 6) catch @panic("test failure: uuuuuuiud a5");
-        expect(a6 == 7 << 64 | 107) catch @panic("test failure: uuuuuuiud a6");
+        expect(a6 == (7 << 64) | 107) catch @panic("test failure: uuuuuuiud a6");
         expect(a7 == 8) catch @panic("test failure: uuuuuuiud a7");
         expect(a8 == 9) catch @panic("test failure: uuuuuuiud a8");
     }
@@ -18671,7 +18671,7 @@ const sysv_args = struct {
         expect(a1 == 2) catch @panic("test failure: uuuuqud a1");
         expect(a2 == 3) catch @panic("test failure: uuuuqud a2");
         expect(a3 == 4) catch @panic("test failure: uuuuqud a3");
-        expect(a4.value == 5 << 64 | 105) catch @panic("test failure: uuuuqud a4.value");
+        expect(a4.value == (5 << 64) | 105) catch @panic("test failure: uuuuqud a4.value");
         expect(a5 == 6) catch @panic("test failure: uuuuqud a5");
         expect(a6 == 7) catch @panic("test failure: uuuuqud a6");
     }
@@ -18682,7 +18682,7 @@ const sysv_args = struct {
         expect(a2 == 3) catch @panic("test failure: uuuuuqud a2");
         expect(a3 == 4) catch @panic("test failure: uuuuuqud a3");
         expect(a4 == 5) catch @panic("test failure: uuuuuqud a4");
-        expect(a5.value == 6 << 64 | 106) catch @panic("test failure: uuuuuqud a5.value");
+        expect(a5.value == (6 << 64) | 106) catch @panic("test failure: uuuuuqud a5.value");
         expect(a6 == 7) catch @panic("test failure: uuuuuqud a6");
         expect(a7 == 8) catch @panic("test failure: uuuuuqud a7");
     }
@@ -18695,7 +18695,7 @@ const sysv_args = struct {
         expect(a4 == 5) catch @panic("test failure: uuuuuuuqud a4");
         expect(a5 == 6) catch @panic("test failure: uuuuuuuqud a5");
         expect(a6 == 7) catch @panic("test failure: uuuuuuuqud a6");
-        expect(a7.value == 8 << 64 | 108) catch @panic("test failure: uuuuuuuqud a7.value");
+        expect(a7.value == (8 << 64) | 108) catch @panic("test failure: uuuuuuuqud a7.value");
         expect(a8 == 9) catch @panic("test failure: uuuuuuuqud a8");
         expect(a9 == 10) catch @panic("test failure: uuuuuuuqud a9");
     }
@@ -18708,7 +18708,7 @@ const sysv_args = struct {
         expect(a4 == 5) catch @panic("test failure: dduuuuuiud a4");
         expect(a5 == 6) catch @panic("test failure: dduuuuuiud a5");
         expect(a6 == 7) catch @panic("test failure: dduuuuuiud a6");
-        expect(a7 == 8 << 64 | 108) catch @panic("test failure: dduuuuuiud a7");
+        expect(a7 == (8 << 64) | 108) catch @panic("test failure: dduuuuuiud a7");
         expect(a8 == 9) catch @panic("test failure: dduuuuuiud a8");
         expect(a9 == 10) catch @panic("test failure: dduuuuuiud a9");
     }
@@ -18985,7 +18985,7 @@ const sysv_args = struct {
         expect(a0 == 1) catch @panic("test failure: sret_uuuiud a0");
         expect(a1 == 2) catch @panic("test failure: sret_uuuiud a1");
         expect(a2 == 3) catch @panic("test failure: sret_uuuiud a2");
-        expect(a3 == 4 << 64 | 104) catch @panic("test failure: sret_uuuiud a3");
+        expect(a3 == (4 << 64) | 104) catch @panic("test failure: sret_uuuiud a3");
         expect(a4 == 5) catch @panic("test failure: sret_uuuiud a4");
         expect(a5 == 6) catch @panic("test failure: sret_uuuiud a5");
         return .{ .a = 1, .b = 2, .c = 3 };
@@ -18996,7 +18996,7 @@ const sysv_args = struct {
         expect(a1 == 2) catch @panic("test failure: sret_uuuuiud a1");
         expect(a2 == 3) catch @panic("test failure: sret_uuuuiud a2");
         expect(a3 == 4) catch @panic("test failure: sret_uuuuiud a3");
-        expect(a4 == 5 << 64 | 105) catch @panic("test failure: sret_uuuuiud a4");
+        expect(a4 == (5 << 64) | 105) catch @panic("test failure: sret_uuuuiud a4");
         expect(a5 == 6) catch @panic("test failure: sret_uuuuiud a5");
         expect(a6 == 7) catch @panic("test failure: sret_uuuuiud a6");
         return .{ .a = 1, .b = 2, .c = 3 };
@@ -19008,7 +19008,7 @@ const sysv_args = struct {
         expect(a2 == 3) catch @panic("test failure: sret_uuuuuiud a2");
         expect(a3 == 4) catch @panic("test failure: sret_uuuuuiud a3");
         expect(a4 == 5) catch @panic("test failure: sret_uuuuuiud a4");
-        expect(a5 == 6 << 64 | 106) catch @panic("test failure: sret_uuuuuiud a5");
+        expect(a5 == (6 << 64) | 106) catch @panic("test failure: sret_uuuuuiud a5");
         expect(a6 == 7) catch @panic("test failure: sret_uuuuuiud a6");
         expect(a7 == 8) catch @panic("test failure: sret_uuuuuiud a7");
         return .{ .a = 1, .b = 2, .c = 3 };

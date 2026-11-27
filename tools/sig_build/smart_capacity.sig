@@ -166,7 +166,7 @@ pub fn predictFromSource(source: []const u8) Prediction {
     // Count lines containing key patterns
     var i: usize = 0;
     while (i < source.len) {
-        const line_end = sig_mem.indexOfScalar(u8, source[i..], '\n') orelse source.len - i;
+        const line_end = sig_mem.indexOfScalar(u8, source[i..], '\n') orelse (source.len - i);
         const line = source[i..][0..line_end];
 
         if (containsPattern(line, "addModule(")) module_count += 1;

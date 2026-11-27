@@ -1,0 +1,74 @@
+#require incremental
+#sig build-exe {
+--name test
+-Mroot=test.sig
+#}
+
+#write test.sig {
+pub fn main() void {
+    foo(true);
+}
+fn foo(comptime x: bool) void {
+    if (x) {
+        bar();
+    } else {
+        comptime unreachable;
+    }
+}
+fn bar() void {
+    std.debug.assert(false);
+}
+const std = @import("std");
+#}
+#update
+#check panic {
+thread ? panic: reached unreachable code
+lib/std/debug.sig:?:?: 0x? in assert (std*)
+    if (!ok) unreachable; // assertion failure
+             ^
+test.sig:12:21: 0x? in bar (test*)
+    std.debug.assert(false);
+                    ^
+test.sig:6:12: 0x? in foo[__func_?] (test*)
+        bar();
+           ^
+test.sig:2:8: 0x? in main (test*)
+    foo(true);
+       ^
+...
+#}
+
+#write test.sig {
+// update lines
+pub fn main() void {
+    foo(true);
+}
+fn foo(comptime x: bool) void {
+    if (x) {
+        bar();
+    } else {
+        comptime unreachable;
+    }
+}
+fn bar() void {
+    std.debug.assert(false);
+}
+const std = @import("std");
+#}
+#update "lines"
+#check panic {
+thread ? panic: reached unreachable code
+lib/std/debug.sig:?:?: 0x? in assert (std*)
+    if (!ok) unreachable; // assertion failure
+             ^
+test.sig:13:21: 0x? in bar (test*)
+    std.debug.assert(false);
+                    ^
+test.sig:7:12: 0x? in foo[__func_?] (test*)
+        bar();
+           ^
+test.sig:3:8: 0x? in main (test*)
+    foo(true);
+       ^
+...
+#}

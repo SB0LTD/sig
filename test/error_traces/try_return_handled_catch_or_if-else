@@ -26,3 +26,28 @@ test.sig:10:5: 0x? in main (test*)
     try foo();
     ^
 #}
+
+#write test.sig {
+// update lines
+fn foo() !void {
+    return error.TheSkyIsFalling;
+}
+
+pub fn main() !void {
+    foo() catch {}; // should not affect error trace
+    if (foo()) |_| {} else |_| {
+        // should also not affect error trace
+    }
+    try foo();
+}
+#}
+#update "lines"
+#check error-trace {
+error: TheSkyIsFalling
+test.sig:3:5: 0x? in foo (test*)
+    return error.TheSkyIsFalling;
+    ^
+test.sig:11:5: 0x? in main (test*)
+    try foo();
+    ^
+#}

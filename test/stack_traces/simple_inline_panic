@@ -1,3 +1,4 @@
+#require !incremental
 #require !windows
 #sig build-exe {
 --name test

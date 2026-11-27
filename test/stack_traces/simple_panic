@@ -1,3 +1,4 @@
+#require !incremental
 #sig build-exe {
 --name test
 -Mroot=test.sig

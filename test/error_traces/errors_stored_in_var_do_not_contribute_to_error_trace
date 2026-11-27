@@ -24,3 +24,26 @@ test.sig:11:5: 0x? in main (test*)
     return error.SomethingUnrelatedWentWrong;
     ^
 #}
+
+#write test.sig {
+// update lines
+fn foo() !void {
+    return error.TheSkyIsFalling;
+}
+
+pub fn main() !void {
+    // Once an error is stored in a variable, it is popped from the trace
+    var x = foo();
+    x = {};
+
+    // As a result, this error trace will still be clean
+    return error.SomethingUnrelatedWentWrong;
+}
+#}
+#update "lines"
+#check error-trace {
+error: SomethingUnrelatedWentWrong
+test.sig:12:5: 0x? in main (test*)
+    return error.SomethingUnrelatedWentWrong;
+    ^
+#}

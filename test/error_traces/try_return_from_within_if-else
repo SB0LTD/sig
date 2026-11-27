@@ -31,3 +31,33 @@ test.sig:11:9: 0x? in main (test*)
         try bar();
         ^
 #}
+
+#write test.sig {
+// update lines
+fn foo() !void {
+    return error.TheSkyIsFalling;
+}
+
+fn bar() !void {
+    return error.AndMyCarIsOutOfGas;
+}
+
+pub fn main() !void {
+    if (foo()) |_| {} else |_| { // error trace should include foo()
+        try bar();
+    }
+}
+#}
+#update "lines"
+#check error-trace {
+error: AndMyCarIsOutOfGas
+test.sig:3:5: 0x? in foo (test*)
+    return error.TheSkyIsFalling;
+    ^
+test.sig:7:5: 0x? in bar (test*)
+    return error.AndMyCarIsOutOfGas;
+    ^
+test.sig:12:9: 0x? in main (test*)
+        try bar();
+        ^
+#}

@@ -7287,7 +7287,7 @@ const Arg_Test = struct {
 
     /// `n` as four decimal digits (sig.fmt has no width).
     fn digits(n: usize) [4]u8 {
-        return .{ @intCast('0' + n / 1000 % 10), @intCast('0' + n / 100 % 10), @intCast('0' + n / 10 % 10), @intCast('0' + n % 10) };
+        return .{ @intCast('0' + (n / 1000) % 10), @intCast('0' + (n / 100) % 10), @intCast('0' + (n / 10) % 10), @intCast('0' + n % 10) };
     }
 
     fn parseRunner() Arg_Error!void {

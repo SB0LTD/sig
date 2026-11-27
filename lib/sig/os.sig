@@ -733,7 +733,7 @@ pub const posix = if (native_os != .windows) struct {
         return (status & 0x7f) == 0;
     }
     pub fn WEXITSTATUS(status: c_int) u8 {
-        return @intCast(@as(u32, @bitCast(status)) >> 8 & 0xff);
+        return @intCast((@as(u32, @bitCast(status)) >> 8) & 0xff);
     }
     pub fn WIFSIGNALED(status: c_int) bool {
         return ((status & 0x7f) + 1) >> 1 > 0;
@@ -745,7 +745,7 @@ pub const posix = if (native_os != .windows) struct {
         return (status & 0xff) == 0x7f;
     }
     pub fn WSTOPSIG(status: c_int) u8 {
-        return @intCast(@as(u32, @bitCast(status)) >> 8 & 0xff);
+        return @intCast((@as(u32, @bitCast(status)) >> 8) & 0xff);
     }
 
     // pthread_mutex_t and pthread_cond_t are opaque structures.
