@@ -49,11 +49,16 @@ pub const MAX_THREADS = 64;
 pub const MAX_WORK_QUEUE = 512;
 pub const MAX_ENV_VARS = 128;
 pub const PATH_BUF_SIZE = 4096;
-// Module and import paths are project-relative build-graph metadata. Keeping
-// them separate from absolute process paths avoids multiplying a 4 KiB buffer
-// through every registry slot: 128 modules now use less memory than the old
-// 32-module registry while allowing production-sized graphs.
+// Import_Entry (filled by build.sig) carries its path in a buffer of this size.
 pub const MODULE_PATH_BUF_SIZE = 512;
+// Step and module source paths can be absolute: a fetched dependency lives in
+// the global cache (`<global-cache>/p/<hash>/<name>-<rev>/...`), so its files can
+// sit hundreds of bytes deep. Each registry keeps them in one fixed pool instead
+// of a buffer per slot, so any path up to PATH_BUF_SIZE fits while the
+// registries (part of the stack-resident Build_Context) stay the same size: the
+// module pool replaces the 512-byte slot every module used to carry.
+pub const STEP_PATH_POOL_BYTES = 256 * 1024;
+pub const MODULE_PATH_POOL_BYTES = MAX_MODULES * MODULE_PATH_BUF_SIZE;
 pub const NAME_BUF_SIZE = 64;
 pub const DESC_BUF_SIZE = 256;
 pub const VALUE_BUF_SIZE = 256;
@@ -89,6 +94,44 @@ comptime {
     if (DEPENDENCY_TABLE_BYTES > 8 * 1024 * 1024) @compileError("dependency tables exceed the 8 MiB build-runner budget");
 }
 
+// ── Path pool ───────────────────────────────────────────────────────────────
+
+/// A path stored in a Path_Pool. The empty reference is the empty path.
+pub const Path_Ref = struct {
+    offset: u32 = 0,
+    len: u32 = 0,
+};
+
+/// Append-only fixed pool of paths. A path longer than PATH_BUF_SIZE is
+/// BufferTooSmall (no OS accepts it); a full pool is CapacityExceeded.
+pub fn Path_Pool(comptime capacity: usize) type {
+    if (capacity > 0xffff_ffff) @compileError("path pool offsets are 32-bit");
+    return struct {
+        bytes: [capacity]u8 = undefined,
+        len: usize = 0,
+
+        const Self = @This();
+
+        /// Whether `path` can be stored (the precondition of `put`).
+        pub fn check(self: *const Self, path: []const u8) SigError!void {
+            if (path.len > PATH_BUF_SIZE) return error.BufferTooSmall;
+            if (path.len > capacity - self.len) return error.CapacityExceeded;
+        }
+
+        pub fn put(self: *Self, path: []const u8) SigError!Path_Ref {
+            try self.check(path);
+            const offset = self.len;
+            @memcpy(self.bytes[offset..][0..path.len], path);
+            self.len += path.len;
+            return .{ .offset = @intCast(offset), .len = @intCast(path.len) };
+        }
+
+        pub fn get(self: *const Self, ref: Path_Ref) []const u8 {
+            return self.bytes[ref.offset..][0..ref.len];
+        }
+    };
+}
+
 // ── Step types ──────────────────────────────────────────────────────────────
 
 pub const Step_State = enum { pending, ready, running, succeeded, failed, skipped };
@@ -114,6 +157,10 @@ pub const Step_Entry = struct {
     name_len: usize = 0,
     desc: [DESC_BUF_SIZE]u8 = undefined,
     desc_len: usize = 0,
+    /// The source file or directory a compile, test, C++ or install step works
+    /// on (in Step_Registry.paths; read it with Step_Registry.pathOf). Empty for
+    /// plain steps.
+    path: Path_Ref = .{},
     make_fn: StepFn,
     deps: [MAX_DEPS_PER_STEP]Step_Handle = undefined,
     dep_count: usize = 0,
@@ -129,6 +176,7 @@ pub const Step_Entry = struct {
 pub const Step_Registry = struct {
     entries: [MAX_STEPS]Step_Entry = undefined,
     count: usize = 0,
+    paths: Path_Pool(STEP_PATH_POOL_BYTES) = .{},
 
     /// Register a named build step. Returns a handle (index) on success.
     /// Errors: BufferTooSmall if name/desc exceed buffer size,
@@ -151,6 +199,7 @@ pub const Step_Registry = struct {
         entry.name_len = name.len;
         @memcpy(entry.desc[0..desc.len], desc);
         entry.desc_len = desc.len;
+        entry.path = .{};
         entry.make_fn = make_fn;
         entry.dep_count = 0;
         entry.module_dep_count = 0;
@@ -159,6 +208,22 @@ pub const Step_Registry = struct {
         self.count += 1;
 
         return @intCast(idx);
+    }
+
+    /// Register a step that works on a file or directory. The whole path (up to
+    /// PATH_BUF_SIZE) is kept in the path pool; the description shows it, cut
+    /// to its last DESC_BUF_SIZE bytes when it is longer.
+    pub fn registerPath(self: *Step_Registry, name: []const u8, path: []const u8, make_fn: StepFn) SigError!Step_Handle {
+        try self.paths.check(path);
+        const shown = if (path.len <= DESC_BUF_SIZE) path else path[path.len - DESC_BUF_SIZE ..];
+        const handle = try self.register(name, shown, make_fn);
+        self.entries[handle].path = try self.paths.put(path);
+        return handle;
+    }
+
+    /// The source path a step registered with registerPath works on.
+    pub fn pathOf(self: *const Step_Registry, handle: usize) []const u8 {
+        return self.paths.get(self.entries[handle].path);
     }
 
     /// Add a dependency edge: `step` depends on `dep`.
@@ -210,10 +275,11 @@ pub const Import_Entry = struct {
 pub const Module_Entry = struct {
     name: [NAME_BUF_SIZE]u8 = undefined,
     name_len: usize = 0,
-    source_path: [MODULE_PATH_BUF_SIZE]u8 = undefined,
-    source_path_len: usize = 0,
+    /// The module's root source file (in Module_Registry.paths; read it with
+    /// Module_Registry.pathOf).
+    source: Path_Ref = .{},
     // Dependency metadata is canonical in the registry. Edges store compact
-    // handles rather than duplicating a 64-byte name and 512-byte path.
+    // handles rather than duplicating a 64-byte name and the path.
     imports: [MAX_IMPORTS_PER_MODULE]Module_Handle = undefined,
     import_count: usize = 0,
 };
@@ -221,13 +287,20 @@ pub const Module_Entry = struct {
 pub const Module_Registry = struct {
     entries: [MAX_MODULES]Module_Entry = undefined,
     count: usize = 0,
+    paths: Path_Pool(MODULE_PATH_POOL_BYTES) = .{},
+
+    /// The root source file of a registered module.
+    pub fn pathOf(self: *const Module_Registry, handle: usize) []const u8 {
+        return self.paths.get(self.entries[handle].source);
+    }
 
     /// Register a named module. Returns a handle (index) on success.
-    /// Errors: BufferTooSmall if name/source_path exceed buffer size,
-    ///         CapacityExceeded if registry is full or name is duplicate.
+    /// Errors: BufferTooSmall if the name exceeds NAME_BUF_SIZE or the path
+    ///         PATH_BUF_SIZE, CapacityExceeded if the registry or its path pool
+    ///         is full or the name is a duplicate.
     pub fn register(self: *Module_Registry, name: []const u8, source_path: []const u8) SigError!Module_Handle {
         if (name.len > NAME_BUF_SIZE) return error.BufferTooSmall;
-        if (source_path.len > MODULE_PATH_BUF_SIZE) return error.BufferTooSmall;
+        try self.paths.check(source_path);
         if (self.count >= MAX_MODULES) return error.CapacityExceeded;
 
         // Duplicate name check via linear scan.
@@ -241,8 +314,7 @@ pub const Module_Registry = struct {
         var entry = &self.entries[idx];
         @memcpy(entry.name[0..name.len], name);
         entry.name_len = name.len;
-        @memcpy(entry.source_path[0..source_path.len], source_path);
-        entry.source_path_len = source_path.len;
+        entry.source = try self.paths.put(source_path);
         entry.import_count = 0;
         self.count += 1;
 
@@ -251,20 +323,18 @@ pub const Module_Registry = struct {
 
     /// Wire an import (name → path) onto a module. The target module is
     /// interned once and the edge stores its compact registry handle.
-    /// Errors: BufferTooSmall if name/path exceed buffer size;
-    ///         CapacityExceeded on conflicts or exhausted fixed capacity.
+    /// Errors: BufferTooSmall if the name exceeds NAME_BUF_SIZE or the path
+    ///         PATH_BUF_SIZE; CapacityExceeded on conflicts or exhausted fixed
+    ///         capacity.
     pub fn addImport(self: *Module_Registry, module: Module_Handle, name: []const u8, path: []const u8) SigError!void {
         const mod_idx: usize = module;
         if (mod_idx >= self.count) return error.CapacityExceeded;
 
         if (name.len > NAME_BUF_SIZE) return error.BufferTooSmall;
-        if (path.len > MODULE_PATH_BUF_SIZE) return error.BufferTooSmall;
+        if (path.len > PATH_BUF_SIZE) return error.BufferTooSmall;
 
         const dependency = if (self.findByName(name)) |existing| validate: {
-            const existing_entry = &self.entries[existing];
-            if (existing_entry.source_path_len != path.len or
-                !sig_mem.eql(u8, existing_entry.source_path[0..existing_entry.source_path_len], path))
-            {
+            if (!sig_mem.eql(u8, self.pathOf(existing), path)) {
                 return error.CapacityExceeded;
             }
             break :validate existing;
@@ -3382,7 +3452,7 @@ pub const Build_Context = struct {
     /// Registers a step whose make_fn builds and runs the compile command.
     pub fn addCompileStep(self: *Build_Context, opts: Compile_Options) SigError!Step_Handle {
         // Register a step named after the output binary.
-        const handle = try self.steps.register(opts.output_name, opts.source_path, &externalCompileStepFn);
+        const handle = try self.steps.registerPath(opts.output_name, opts.source_path, &externalCompileStepFn);
 
         // Store the source path in the step's desc field as a secondary record
         // so the compile command can be reconstructed at execution time.
@@ -3422,7 +3492,7 @@ pub const Build_Context = struct {
     /// Create a test step that compiles and runs a test file.
     /// Similar to compile but the step function runs the test binary after compilation.
     pub fn addTestStep(self: *Build_Context, opts: Test_Options) SigError!Step_Handle {
-        const handle = try self.steps.register(opts.name, opts.source_path, &testStepFn);
+        const handle = try self.steps.registerPath(opts.name, opts.source_path, &testStepFn);
 
         // Wire imports for the test module.
         for (opts.imports) |imp| {
@@ -3454,7 +3524,7 @@ pub const Build_Context = struct {
         @memcpy(name_buf[prefix.len..][0..name_len], opts.dest_dir[0..name_len]);
         const full_name = name_buf[0 .. prefix.len + name_len];
 
-        return self.steps.register(full_name, opts.source_dir, &installStepFn);
+        return self.steps.registerPath(full_name, opts.source_dir, &installStepFn);
     }
 
     /// Resolve a relative path against the build root.
@@ -3502,7 +3572,6 @@ pub const Build_Context = struct {
     pub fn addCppCompileStep(self: *Build_Context, opts: Cpp_Compile_Options) SigError!Step_Handle {
         // ── 9.4: Input validation ───────────────────────────────────────
         if (opts.source_path.len > PATH_BUF_SIZE) return error.BufferTooSmall;
-        if (opts.source_path.len > DESC_BUF_SIZE) return error.BufferTooSmall;
         const prefix = "cpp:";
         if (opts.output_name.len + prefix.len > NAME_BUF_SIZE) return error.BufferTooSmall;
 
@@ -3513,7 +3582,7 @@ pub const Build_Context = struct {
         const step_name = name_buf[0 .. prefix.len + opts.output_name.len];
 
         // ── Register step with engineCppStepFn as the step function ──────
-        const handle = try self.steps.register(step_name, opts.source_path, &engineCppStepFn);
+        const handle = try self.steps.registerPath(step_name, opts.source_path, &engineCppStepFn);
 
         return handle;
     }
@@ -3589,7 +3658,7 @@ pub const Build_Context = struct {
         const build_ctx = ctx.build_ctx;
         const io = ctx.io;
         const entry = &build_ctx.steps.entries[ctx.step_handle];
-        const source_path = entry.desc[0..entry.desc_len];
+        const source_path = build_ctx.steps.pathOf(ctx.step_handle);
         const compiler = if (ctx.compiler_path.len > 0) ctx.compiler_path else "sig";
 
         var cmd: Command_Buffer = .{};
@@ -3712,7 +3781,7 @@ pub const Build_Context = struct {
                 try cmd.appendArg(dep.name[0..dep.name_len]);
             }
             const name = mod_entry.name[0..mod_entry.name_len];
-            const module_path = mod_entry.source_path[0..mod_entry.source_path_len];
+            const module_path = build_ctx.modules.paths.get(mod_entry.source);
             var module_flag: [PATH_BUF_SIZE]u8 = undefined;
             const prefix_len = 2 + name.len + 1;
             const total = prefix_len + module_path.len;
@@ -3816,7 +3885,7 @@ pub const Build_Context = struct {
         const handle: usize = ctx.step_handle;
         const entry = &build_ctx.steps.entries[handle];
 
-        const source_path = entry.desc[0..entry.desc_len];
+        const source_path = build_ctx.steps.pathOf(handle);
         const output_name = entry.name[0..entry.name_len];
 
         // ── Populate Compilation_Context ────────────────────────────────
@@ -3870,7 +3939,7 @@ pub const Build_Context = struct {
         for (build_ctx.modules.entries[0..build_ctx.modules.count]) |mod_entry| {
             var decl: compile.Module_Decl = .{};
             const mod_name = mod_entry.name[0..mod_entry.name_len];
-            const mod_path = mod_entry.source_path[0..mod_entry.source_path_len];
+            const mod_path = build_ctx.modules.paths.get(mod_entry.source);
 
             if (mod_name.len > compile.NAME_BUF_SIZE) return error.BufferTooSmall;
             if (mod_path.len > compile.PATH_BUF_SIZE) return error.BufferTooSmall;
@@ -4109,7 +4178,7 @@ pub const Build_Context = struct {
         const entry = &build_ctx.steps.entries[handle];
         printMsg(io, "testStepFn: entered for step handle {d}", .{handle});
 
-        const source_path = entry.desc[0..entry.desc_len];
+        const source_path = build_ctx.steps.pathOf(handle);
         const compiler = if (ctx.compiler_path.len > 0) ctx.compiler_path else "sig";
 
         var cmd: Command_Buffer = .{};
@@ -4172,7 +4241,7 @@ pub const Build_Context = struct {
                 try cmd.appendArg(dependency_entry.name[0..dependency_entry.name_len]);
             }
             const name_slice = mod_entry.name[0..mod_entry.name_len];
-            const path_slice = mod_entry.source_path[0..mod_entry.source_path_len];
+            const path_slice = build_ctx.modules.paths.get(mod_entry.source);
 
             var mod_buf: [PATH_BUF_SIZE]u8 = undefined;
             const prefix_len = 2 + name_slice.len + 1; // "-M" + name + "="
@@ -4224,8 +4293,7 @@ pub const Build_Context = struct {
         const handle: usize = ctx.step_handle;
         const entry = &build_ctx.steps.entries[handle];
 
-        // The desc field stores the source directory.
-        const source_dir = entry.desc[0..entry.desc_len];
+        const source_dir = build_ctx.steps.pathOf(handle);
 
         // The step name is "install-<dest_dir>", so extract dest_dir from the name.
         const name = entry.name[0..entry.name_len];
@@ -4919,6 +4987,67 @@ pub const Requested_Step_List = struct {
         return self.names[index][0..len];
     }
 };
+
+fn testPath(buffer: []u8, fill: u8) []const u8 {
+    @memset(buffer, fill);
+    buffer[0] = '/';
+    return buffer;
+}
+
+test "path pool keeps any OS path and rejects longer or overflowing ones" {
+    const S = struct {
+        var pool: Path_Pool(2 * PATH_BUF_SIZE + 16) = .{};
+        var path: [PATH_BUF_SIZE + 1]u8 = undefined;
+    };
+    const longest = testPath(S.path[0..PATH_BUF_SIZE], 'a');
+    const first = try S.pool.put(longest);
+    if (!sig_mem.eql(u8, S.pool.get(first), longest)) return error.TestUnexpectedResult;
+    try std.testing.expectError(error.BufferTooSmall, S.pool.put(testPath(&S.path, 'b')));
+    const second = try S.pool.put(testPath(S.path[0..PATH_BUF_SIZE], 'c'));
+    try std.testing.expectError(error.CapacityExceeded, S.pool.put(testPath(S.path[0..17], 'd')));
+    // Earlier paths are untouched by later and failed puts.
+    if (S.pool.get(first)[PATH_BUF_SIZE - 1] != 'a' or S.pool.get(second)[1] != 'c') return error.TestUnexpectedResult;
+    if (S.pool.get(.{}).len != 0) return error.TestUnexpectedResult;
+}
+
+test "compile and install steps keep source paths longer than a description" {
+    const S = struct {
+        var steps: Step_Registry = .{};
+        var path: [600]u8 = undefined;
+    };
+    // A dependency file deep in a long global cache: longer than DESC_BUF_SIZE.
+    const source = testPath(&S.path, 'p');
+    const plain = try S.steps.register("plain", "a plain step", undefined);
+    const compile_step = try S.steps.registerPath("contract-sql", source, undefined);
+    if (!sig_mem.eql(u8, S.steps.pathOf(compile_step), source)) return error.TestUnexpectedResult;
+    const entry = &S.steps.entries[compile_step];
+    if (!sig_mem.eql(u8, entry.desc[0..entry.desc_len], source[source.len - DESC_BUF_SIZE ..])) return error.TestUnexpectedResult;
+    if (S.steps.pathOf(plain).len != 0) return error.TestUnexpectedResult;
+    const short = try S.steps.registerPath("install-lib", "lib", undefined);
+    if (!sig_mem.eql(u8, S.steps.pathOf(short), "lib")) return error.TestUnexpectedResult;
+    const short_entry = &S.steps.entries[short];
+    if (!sig_mem.eql(u8, short_entry.desc[0..short_entry.desc_len], "lib")) return error.TestUnexpectedResult;
+}
+
+test "modules and imports keep long dependency paths and reject conflicting ones" {
+    const S = struct {
+        var modules: Module_Registry = .{};
+        var root_path: [700]u8 = undefined;
+        var import_path: [900]u8 = undefined;
+    };
+    const root_source = testPath(&S.root_path, 'r');
+    const import_source = testPath(&S.import_path, 'i');
+    const root_module = try S.modules.register("root", root_source);
+    try S.modules.addImport(root_module, "sql", import_source);
+    // The same name and path again is the same module, not a duplicate.
+    try S.modules.addImport(root_module, "sql", import_source);
+    const sql = S.modules.findByName("sql") orelse return error.TestUnexpectedResult;
+    if (!sig_mem.eql(u8, S.modules.pathOf(root_module), root_source)) return error.TestUnexpectedResult;
+    if (!sig_mem.eql(u8, S.modules.pathOf(sql), import_source)) return error.TestUnexpectedResult;
+    if (S.modules.entries[root_module].import_count != 1) return error.TestUnexpectedResult;
+    // One name cannot name two files.
+    try std.testing.expectError(error.CapacityExceeded, S.modules.addImport(root_module, "sql", root_source));
+}
 
 test "requested build steps own argument storage" {
     var requested: Requested_Step_List = .{};
