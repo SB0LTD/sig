@@ -694,10 +694,13 @@ pub fn analyze(isel: *Select, air_body: []const Air.Inst.Index) !void {
             try isel.analyzeUse(ty_op.operand);
             try isel.def_order.putNoClobber(gpa, air_inst_index, {});
 
-            const slice_vi = try isel.use(ty_op.operand);
-            var len_part_it = slice_vi.field(isel.air.typeOf(ty_op.operand, ip), 8, 8);
-            if (try len_part_it.only(isel)) |len_part_vi|
-                try isel.live_values.putNoClobber(gpa, air_inst_index, len_part_vi.ref(isel));
+            // The length shares the operand's part only when the operand is an instruction (see `.slice_ptr`).
+            if (ty_op.operand.toIndex() != null) {
+                const slice_vi = try isel.use(ty_op.operand);
+                var len_part_it = slice_vi.field(isel.air.typeOf(ty_op.operand, ip), 8, 8);
+                if (try len_part_it.only(isel)) |len_part_vi|
+                    try isel.live_values.putNoClobber(gpa, air_inst_index, len_part_vi.ref(isel));
+            }
 
             air_body_index += 1;
             air_inst_index = air_body[air_body_index];
@@ -709,10 +712,18 @@ pub fn analyze(isel: *Select, air_body: []const Air.Inst.Index) !void {
             try isel.analyzeUse(ty_op.operand);
             try isel.def_order.putNoClobber(gpa, air_inst_index, {});
 
-            const slice_vi = try isel.use(ty_op.operand);
-            var ptr_part_it = slice_vi.field(isel.air.typeOf(ty_op.operand, ip), 0, 8);
-            if (try ptr_part_it.only(isel)) |ptr_part_vi|
-                try isel.live_values.putNoClobber(gpa, air_inst_index, ptr_part_vi.ref(isel));
+            // The pointer becomes a part of the operand's value, so the copy that defines it in `body`
+            // copies the part onto itself. That holds only for an instruction operand, which has one live
+            // value. An interned slice (a comptime `[]const u8` that Sema left behind a runtime
+            // `slice_ptr`) gets a fresh constant value at every `use`: aliasing a part of this one would
+            // make `body` define a part of a constant, which `defReg` cannot do. Its pointer is an ordinary
+            // value that the copy loads from the constant.
+            if (ty_op.operand.toIndex() != null) {
+                const slice_vi = try isel.use(ty_op.operand);
+                var ptr_part_it = slice_vi.field(isel.air.typeOf(ty_op.operand, ip), 0, 8);
+                if (try ptr_part_it.only(isel)) |ptr_part_vi|
+                    try isel.live_values.putNoClobber(gpa, air_inst_index, ptr_part_vi.ref(isel));
+            }
 
             air_body_index += 1;
             air_inst_index = air_body[air_body_index];
@@ -11818,7 +11829,11 @@ pub const Value = struct {
                 }
                 offset += vi.get(isel).offset_from_parent;
                 switch (vi.parent(isel)) {
-                    else => unreachable,
+                    // Only a value that is computed here can be defined. `unreachable` is undefined behavior
+                    // in the release compiler: it read the constant's index as a stack slot and stored
+                    // through a garbage base register (panicking as "vector alias used as general register").
+                    .address => return isel.fail("cannot define a part of an indirect value", .{}),
+                    .constant => return isel.fail("cannot define a part of a constant", .{}),
                     .unallocated => return def_ra,
                     .stack_slot => |stack_slot| {
                         offset += stack_slot.offset;

@@ -225,9 +225,30 @@ noinline fn probeAtomics(seed: u64) !void {
     try check(@atomicLoad(u32, &narrow_counter, .monotonic) == 0);
 }
 
+// The SQL binder names its hidden columns with a comptime string. Sema keeps
+// the @memcpy source as a runtime `slice_ptr` of the interned slice, and the
+// native backend crashed defining that pointer as a part of the constant.
+const HiddenName = struct { bytes: [63]u8 = @splat(0), len: usize = 0 };
+noinline fn hiddenName(comptime text: []const u8) HiddenName {
+    var name: HiddenName = .{ .len = text.len };
+    @memcpy(name.bytes[0..text.len], text);
+    return name;
+}
+fn checkHiddenName(name: *const HiddenName, comptime text: []const u8) !void {
+    try check(name.len == text.len);
+    for (name.bytes, 0..) |byte, index|
+        try check(byte == if (index < text.len) text[index] else 0);
+}
+noinline fn probeComptimeNames() !void {
+    try checkHiddenName(&hiddenName("\x00parent"), "\x00parent");
+    try checkHiddenName(&hiddenName("\x00self"), "\x00self");
+    try checkHiddenName(&hiddenName("\x00pathkey"), "\x00pathkey");
+}
+
 noinline fn probe(seed: u64) !void {
     try probeAtomics(seed);
     try probeAggregateLayouts(seed);
+    try probeComptimeNames();
     reader_input[0] = if (seed & 1 == 0) 'S' else 'P';
     reader_input[1] = 0;
     try check(try readKind(&reader_input) == @as(u8, if (seed & 1 == 0) 1 else 2));
