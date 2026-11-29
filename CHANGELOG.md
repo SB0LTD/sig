@@ -4,6 +4,59 @@ All notable changes to Sig are documented here.
 
 Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both the Sig version and the upstream Zig language-base version: `sig-X.Y.Z-zigA.B.C.<sha>`.
 
+## [0.6.6] — Native aarch64-sb0 Backend: Atomics, Stack Arguments, Wrong-Code Fixes
+Bug-fix release for the native `aarch64-sb0` backend (SB0X and SB0K images).
+A newer RAMSQL/ZPM build crashed the compiler; behind the crash were fifteen
+codegen errors and three silent wrong-code bugs, all fixed here. Only the
+self-hosted AArch64 backend changed (`src/codegen/aarch64/`): no LLVM, linker,
+runtime, x86_64 or C-backend file changed, so LLVM-backed output is the same
+as 0.6.5.
+### Fixed
+- **Compiler crash "vector alias used as general register"** (#41). Taking
+  the pointer or length of a comptime string at run time (`@memcpy` from a
+  string literal) made a part of a constant the copy's destination;
+  `Value.defReg` then hit `unreachable`, which in the ReleaseFast compiler
+  read the constant's index as a stack slot. Only instruction operands are
+  aliased now, and `defReg` reports a constant or indirect root as a compile
+  error instead of reaching undefined behaviour.
+- **Silent wrong code: register parts left unwritten.** When a value was
+  copied through memory (`copyIntoField`'s memcpy and store paths), a later
+  use that took the destination's parts into registers read registers that
+  were never written. `return scan() catch |err| ...` on a 64-byte
+  `error{..}!T` returned garbage, and `writer.print("{s}", .{text})` passed
+  a garbage tuple. The parts are now loaded from the copied bytes.
+- **Silent wrong code: overlapping stack arguments** (AAPCS64 C.11/C.13). A
+  16-byte argument that met one free register was split between `x7` and the
+  stack, and the next stack argument overwrote its second half. It now goes
+  on the stack whole.
+- **Stack-passed arguments wider than a register** failed to split
+  (`store of []const u8 cannot decompose its 16-byte register part at byte
+  32`): the slot's displacement was used as a position inside the argument.
+- **Large aggregates.** A struct literal with more than 16 fields over 256
+  bytes, or an array of more than 16 one-byte elements, failed with
+  `FieldPartIterator.only`; such fields are copied through memory.
+- **9..16-byte ABI arguments and returns** split a field that crosses two
+  general-register lanes, and a null optional initialises its whole inactive
+  representation, so typed slice fills can use native zeroing.
+- Narrow aggregate fields returned through caller storage keep their sign.
+### Added
+- **Integer atomics on baseline Armv8-A** for naturally aligned 8-, 16-, 32-
+  and 64-bit integers: `@atomicLoad` and `@atomicStore` (acquire/release
+  instructions where the ordering needs them), `@cmpxchgWeak` and
+  `@cmpxchgStrong`, and `@atomicRmw` Add, Sub, Xchg, And, Or and Xor
+  (load/store-exclusive loops).
+- `@max` and `@min` of 65..128-bit integers.
+- `test/sb0_database_codegen_probe.sig` covers every case above under QEMU
+  (Cortex-A57) in ReleaseSafe and ReleaseSmall, and checks the emitted atomic
+  instruction encodings.
+### Known limits
+- `@atomicRmw` Nand, Max and Min, vectors, and `@splat` to arrays and vectors
+  are still unimplemented (diagnostic, not a crash).
+- A safety-checked `@intCast` from 64 bits to `i128` fails with `too big
+  int_cast_safe` in ReleaseSafe.
+- `-femit-asm` crashes while disassembling a large SB0 image.
+- The other limits listed under 0.6.4 still apply.
+
 ## [0.6.5] — No-libc Runtime I/O, Honest `-Dlink-libc=false` Cross Builds, Working `--self-test`
 Runtime and build-runner release. The compiler, code generation, linkers and
 every target's output are unchanged from 0.6.4.
