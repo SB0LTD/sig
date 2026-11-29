@@ -345,7 +345,7 @@ noinline fn seed(value: u8) u8 {
     return cell.*;
 }
 
-export fn mainNative() callconv(.c) noreturn {
+pub export fn mainNative() callconv(.c) noreturn {
     const bytes: [*]u8 = @ptrCast(&__bss_start);
     const count = @intFromPtr(&__bss_end) - @intFromPtr(&__bss_start);
     for (0..count) |i| bytes[i] = 0;
@@ -360,16 +360,7 @@ export fn mainNative() callconv(.c) noreturn {
     if (failures == 0) write("SB0-PARTSPLIT-PASS\n");
     park();
 }
-export fn _start() callconv(.naked) noreturn {
-    asm volatile (
-        \\ movz x0, #0x4100, lsl #16
-        \\ mov sp, x0
-        \\ movz x1, #0x30, lsl #16
-        \\ msr cpacr_el1, x1
-        \\ isb
-        \\ bl %[main]
-        \\ b .
-        :
-        : [main] "S" (&mainNative),
-        : .{ .memory = true });
+// `_start` (stack, FP access, exception vectors, MMU and caches) is shared by every probe.
+comptime {
+    _ = @import("sb0_probe_boot.sig");
 }

@@ -80,25 +80,12 @@ const platform = if (is_sb0) struct {
         write("SB0-SAT-PASS\n");
         park();
     }
-    export fn _start() callconv(.naked) noreturn {
-        asm volatile (
-            \\ movz x0, #0x4100, lsl #16
-            \\ mov sp, x0
-            \\ movz x1, #0x30, lsl #16
-            \\ msr cpacr_el1, x1
-            \\ isb
-            \\ bl %[main]
-            \\ b .
-            :
-            : [main] "S" (&mainNative),
-            : .{ .memory = true });
-    }
 } else struct {};
+// On aarch64-sb0, `_start` (stack, FP access, exception vectors, MMU and caches) comes from the
+// shared probe boot, which calls this `mainNative`.
+pub const mainNative = platform.mainNative;
 comptime {
-    if (is_sb0) {
-        _ = &platform.mainNative;
-        _ = &platform._start;
-    }
+    if (is_sb0) _ = @import("sb0_probe_boot.sig");
 }
 // ---- bookkeeping -------------------------------------------------------------------------------
 var checked_cases: u32 = 0;

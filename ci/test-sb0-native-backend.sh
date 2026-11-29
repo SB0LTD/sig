@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build and execute the aarch64-sb0 native backend runtime probes as SB0K images under QEMU.
 # Every probe is built in ReleaseSafe (-fno-compiler-rt) and ReleaseSmall (unless its entry lists other
-# modes), must print its PASS marker and must not print its FAIL marker. The compile step runs under `timeout` so a compiler
+# modes), must print its PASS marker and must not print its FAIL marker or the SB0-PROBE-FAULT line of the
+# shared boot (test/sb0_probe_boot.sig). The compile step runs under `timeout` so a compiler
 # hang (for example a non-terminating FieldPartIterator request) fails the test instead of the job.
 set -euo pipefail
 if [[ $# != 2 ]]; then
@@ -69,6 +70,10 @@ while time.monotonic() < deadline:
         output += chunk
         if (marker + '\n').encode() in output or b'mismatches=' in output:
             break
+        # test/sb0_probe_boot.sig reports any exception on one line and parks.
+        fault = output.find(b'SB0-PROBE-FAULT')
+        if fault >= 0 and b'\n' in output[fault:]:
+            break
     elif process.poll() is not None:
         break
 process.terminate()
@@ -81,6 +86,7 @@ output += rest
 pathlib.Path(log).write_bytes(output + errors)
 assert (marker + '\n').encode() in output, (output, errors)
 assert fail_marker.encode() not in output, output
+assert b'SB0-PROBE-FAULT' not in output, output
 print(f'native backend probe passed: {path}')
 PY
   done
