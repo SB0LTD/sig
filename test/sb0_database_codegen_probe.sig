@@ -5,12 +5,27 @@
 // of unrelated checked compiler-rt operations. ReleaseSmall executes the normal
 // compiler-rt routines as an additional register-clobber regression.
 const builtin = @import("builtin");
-pub const panic = @import("std").debug.no_panic;
+const std = @import("std");
+pub const panic = std.debug.no_panic;
 comptime {
     if (builtin.mode == .safe) {
         @export(&testMemcpy, .{ .name = "memcpy" });
         @export(&testMemset, .{ .name = "memset" });
+        @export(&testMemmove, .{ .name = "memmove" });
     }
+}
+// std.Io.Writer moves buffered bytes with memmove.
+fn testMemmove(destination: [*]u8, source: [*]const u8, count: usize) callconv(.c) [*]u8 {
+    const out: [*]volatile u8 = @ptrCast(destination);
+    const input: [*]const volatile u8 = @ptrCast(source);
+    if (@intFromPtr(destination) <= @intFromPtr(source)) {
+        var index: usize = 0;
+        while (index < count) : (index += 1) out[index] = input[index];
+    } else {
+        var index = count;
+        while (index > 0) : (index -= 1) out[index - 1] = input[index - 1];
+    }
+    return destination;
 }
 fn testMemcpy(destination: [*]u8, source: [*]const u8, count: usize) callconv(.c) [*]u8 {
     const out: [*]volatile u8 = @ptrCast(destination);
@@ -380,6 +395,26 @@ noinline fn probeForwardedTokens() !void {
     try check(last.kind == .end and last.start == scanner.source.len);
 }
 
+// A tuple literal whose one field fills it (`.{text}`) is built in memory,
+// while the callee takes its two parts in registers: the SQL error messages'
+// `writer.print("... \"{s}\"", .{input})` lost the input this way.
+noinline fn tupleBytes(args: struct { []const u8 }) usize {
+    return args[0].len * 1000 + args[0][args[0].len - 1];
+}
+noinline fn formatQuoted(buffer: []u8, text: []const u8) usize {
+    var writer: std.Io.Writer = .fixed(buffer);
+    writer.print("value \"{s}\"", .{text}) catch return 0;
+    return writer.end;
+}
+noinline fn probeTupleArguments(seed: u64) !void {
+    const text = "wire"[0..@intCast(2 + seed % 3)];
+    try check(tupleBytes(.{text}) == text.len * 1000 + text[text.len - 1]);
+    var buffer: [32]u8 = undefined;
+    const length = formatQuoted(&buffer, text);
+    try check(length == text.len + 8);
+    try check(std.mem.eql(u8, buffer[0..7], "value \"") and std.mem.eql(u8, buffer[7..][0..text.len], text) and buffer[length - 1] == '"');
+}
+
 noinline fn probeStackArguments(seed: u64) !void {
     const text = "wire"[0..@intCast(2 + seed % 3)];
     const name: ?[]const u8 = if (seed & 1 == 0) "abc" else null;
@@ -443,6 +478,7 @@ noinline fn probe(seed: u64) !void {
     try probeAggregateLayouts(seed);
     try probeComptimeNames();
     try probeForwardedTokens();
+    try probeTupleArguments(seed);
     try probeStackArguments(seed);
     try probeWideMinMax(seed);
     try probeAtomicRmw(seed);

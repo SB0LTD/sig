@@ -11084,6 +11084,10 @@ pub const Value = struct {
                 }
                 return;
             }
+            // The field could not be served part by part (it is one part wider than a register, such
+            // as a slice that fills a tuple `.{text}` whose two parts are `print`'s argument registers):
+            // define the register parts that cover it from the stored bytes, as the `memcpy` path does.
+            try dst_vi.reloadRegisterParts(isel, dst_vi, 0, field_offset, src_size);
             const addr_ra = try isel.allocIntReg();
             defer isel.freeReg(addr_ra);
             try src_vi.store(isel, src_ty, addr_ra, .{ .split = true });
