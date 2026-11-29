@@ -1,0 +1,79 @@
+# Boot the aarch64-sb0 native backend runtime probes (test/sb0_*_probe.sig) as SB0K images under the
+# runner's distro QEMU, built by the no-LLVM SB0 codegen compiler of this checkout. Downstream native
+# SB0 builds (RAMSQL) pin this compiler profile; until this job existed nothing in Sig ran the probes,
+# so a probe that faulted under a newer QEMU went unnoticed until RAMSQL's release CI.
+name: SB0 native probes
+on:
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'lib/**'
+      - 'test/sb0_*'
+      - 'ci/build-sb0-codegen.sh'
+      - 'ci/test-sb0-database-codegen.sh'
+      - 'ci/test-sb0-native-backend.sh'
+      - '.github/workflows/sb0-native-probes.yml'
+  push:
+    branches: [master]
+    paths:
+      - 'src/**'
+      - 'lib/**'
+      - 'test/sb0_*'
+      - 'ci/build-sb0-codegen.sh'
+      - 'ci/test-sb0-database-codegen.sh'
+      - 'ci/test-sb0-native-backend.sh'
+      - '.github/workflows/sb0-native-probes.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: sb0-native-probes-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  probes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      BOOTSTRAP_TAG: sig-0.6.6-zig0.17.0.a31d24c
+      BOOTSTRAP_ASSET: sig-0.6.6-zig0.17.0.a31d24c-x86_64-linux.tar.xz
+      BOOTSTRAP_SHA256: f5ca1e2517ecb07d6c6eb55a072730510a28e60224b2c9b20a50bbb5541868bc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install QEMU
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends qemu-system-arm ipxe-qemu
+          qemu-system-aarch64 --version
+          dpkg-query -W qemu-system-arm
+      - name: Install verified Sig bootstrap
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/$BOOTSTRAP_ASSET"
+          curl -fL --retry 3 "https://github.com/SB0LTD/sig/releases/download/$BOOTSTRAP_TAG/$BOOTSTRAP_ASSET" -o "$archive"
+          printf '%s  %s\n' "$BOOTSTRAP_SHA256" "$archive" | sha256sum --check --strict -
+          mkdir "$RUNNER_TEMP/bootstrap"
+          tar -xf "$archive" -C "$RUNNER_TEMP/bootstrap"
+          compiler="$(find "$RUNNER_TEMP/bootstrap" -type f -path '*/bin/sig' -print -quit)"
+          test -n "$compiler"
+          "$compiler" version
+          echo "BOOTSTRAP=$compiler" >> "$GITHUB_ENV"
+      - name: Build the no-LLVM SB0 codegen compiler
+        shell: bash
+        run: bash ci/build-sb0-codegen.sh "$BOOTSTRAP" "$RUNNER_TEMP/sb0-codegen/bin/sig" "$RUNNER_TEMP/sb0-codegen-cache"
+      - name: Database codegen probe
+        shell: bash
+        run: bash ci/test-sb0-database-codegen.sh "$RUNNER_TEMP/sb0-codegen/bin/sig" "$RUNNER_TEMP/sb0-database"
+      - name: Native backend probes
+        shell: bash
+        run: bash ci/test-sb0-native-backend.sh "$RUNNER_TEMP/sb0-codegen/bin/sig" "$RUNNER_TEMP/sb0-native"
+      - name: Upload serial logs
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: sb0-probe-serial-logs
+          path: |
+            ${{ runner.temp }}/sb0-database/*.serial.log
+            ${{ runner.temp }}/sb0-native/*.serial.log
+          if-no-files-found: ignore
