@@ -64,6 +64,7 @@ except subprocess.TimeoutExpired:
 pathlib.Path(log).write_bytes(output + errors)
 assert b'SB0-DATABASE-CODEGEN-PASS\n' in output, (output, errors)
 assert b'SB0-DATABASE-CODEGEN-FAIL' not in output, output
+assert b'SB0-PROBE-FAULT' not in output, output
 print(f'native database codegen passed: {path}')
 PY
 done
