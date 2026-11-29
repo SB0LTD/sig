@@ -21,6 +21,26 @@
 
 ---
 
+## 0.6.6 — Native `aarch64-sb0` Backend: Atomics, Stack Arguments, Wrong-Code Fixes
+
+Bug-fix release for the native `aarch64-sb0` backend (SB0X and SB0K images). It
+fixes a compiler crash ("vector alias used as general register") and the
+problems it was hiding: two silent wrong-code bugs (registers read before they
+were written after a copy through memory, and a 16-byte argument split between
+`x7` and the stack being overwritten), stack-passed arguments wider than a
+register, and large aggregates. The backend gains integer atomics on baseline
+Armv8-A and 128-bit `@max`/`@min`. Only the self-hosted AArch64 backend
+changed; LLVM-backed output is the same as 0.6.5.
+
+```
+$ sig version
+sig 0.6.6 (zig 0.17.0)
+```
+
+- RAMSQL on the current ZPM builds as SB0X and SB0K images again and passes
+  its QEMU loader tests, with SQL errors and messages matching a host build.
+- See the changelog for the remaining known limits on `aarch64-sb0`.
+
 ## 0.6.5 — No-libc Runtime I/O and Build-Runner Fixes
 
 Runtime and build-runner release; the compiler and every target's output are
