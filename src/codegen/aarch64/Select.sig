@@ -2640,13 +2640,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                 if (!ty.isRuntimeFloat()) {
                     if (!ty.isAbiInt(zcu)) return isel.fail("bad {t} {f}", .{ air_tag, isel.fmtType(ty) });
                     const int_info = ty.intInfo(zcu);
-                    if (int_info.bits > 64) return isel.fail("too big {t} {f}", .{ air_tag, isel.fmtType(ty) });
-
-                    const res_ra = try res_vi.value.defReg(isel) orelse break :unused;
-                    const lhs_vi = try isel.use(bin_op.lhs);
-                    const rhs_vi = try isel.use(bin_op.rhs);
-                    const lhs_mat = try lhs_vi.matReg(isel);
-                    const rhs_mat = try rhs_vi.matReg(isel);
+                    if (int_info.bits > 128) return isel.fail("too big {t} {f}", .{ air_tag, isel.fmtType(ty) });
                     const cond: codegen.aarch64.encoding.ConditionCode = switch (air_tag) {
                         else => unreachable,
                         .max => switch (int_info.signedness) {
@@ -2658,6 +2652,46 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             .unsigned => .lo,
                         },
                     };
+                    if (int_info.bits > 64) {
+                        // Compare the two limbs like `cmp` (subs low, sbcs high: the flags of the 128-bit
+                        // difference), then select each limb of the same operand:
+                        //   subs xzr, lhs_lo, rhs_lo ; sbcs xzr, lhs_hi, rhs_hi
+                        //   csel res_lo, lhs_lo, rhs_lo, cond ; csel res_hi, lhs_hi, rhs_hi, cond
+                        // Emitted backward, each result limb is defined right before its `csel` is emitted
+                        // (as `addOrSubtract` does), so a temporary register that `defReg` hands out for one
+                        // limb is not reused for the other. The high operand limbs stay materialized until
+                        // the compare, so `res_lo` cannot take their registers before `csel res_hi` reads
+                        // them.
+                        const lhs_vi = try isel.use(bin_op.lhs);
+                        const rhs_vi = try isel.use(bin_op.rhs);
+                        var res_hi_it = res_vi.value.field(ty, 8, 8);
+                        const res_hi_ra = try (try res_hi_it.only(isel)).?.defReg(isel);
+                        var lhs_hi_it = lhs_vi.field(ty, 8, 8);
+                        const lhs_hi_mat = try (try lhs_hi_it.only(isel)).?.matReg(isel);
+                        var rhs_hi_it = rhs_vi.field(ty, 8, 8);
+                        const rhs_hi_mat = try (try rhs_hi_it.only(isel)).?.matReg(isel);
+                        if (res_hi_ra) |ra| try isel.emit(.csel(ra.x(), lhs_hi_mat.ra.x(), rhs_hi_mat.ra.x(), cond));
+                        var res_lo_it = res_vi.value.field(ty, 0, 8);
+                        const res_lo_ra = try (try res_lo_it.only(isel)).?.defReg(isel);
+                        var lhs_lo_it = lhs_vi.field(ty, 0, 8);
+                        const lhs_lo_mat = try (try lhs_lo_it.only(isel)).?.matReg(isel);
+                        var rhs_lo_it = rhs_vi.field(ty, 0, 8);
+                        const rhs_lo_mat = try (try rhs_lo_it.only(isel)).?.matReg(isel);
+                        if (res_lo_ra) |ra| try isel.emit(.csel(ra.x(), lhs_lo_mat.ra.x(), rhs_lo_mat.ra.x(), cond));
+                        try isel.emit(.sbcs(.xzr, lhs_hi_mat.ra.x(), rhs_hi_mat.ra.x()));
+                        try isel.emit(.subs(.xzr, lhs_lo_mat.ra.x(), .{ .register = rhs_lo_mat.ra.x() }));
+                        try rhs_lo_mat.finish(isel);
+                        try lhs_lo_mat.finish(isel);
+                        try rhs_hi_mat.finish(isel);
+                        try lhs_hi_mat.finish(isel);
+                        break :unused;
+                    }
+
+                    const res_ra = try res_vi.value.defReg(isel) orelse break :unused;
+                    const lhs_vi = try isel.use(bin_op.lhs);
+                    const rhs_vi = try isel.use(bin_op.rhs);
+                    const lhs_mat = try lhs_vi.matReg(isel);
+                    const rhs_mat = try rhs_vi.matReg(isel);
                     switch (int_info.bits) {
                         else => unreachable,
                         1...32 => {
@@ -7874,8 +7908,11 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
         .atomic_rmw => {
             const pl_op = air.data(air.inst_index).pl_op;
             const rmw = isel.air.extraData(Air.AtomicRmw, pl_op.payload).data;
-            if (rmw.op() != .Add) return isel.fail("unimplemented integer atomic RMW operation {t}", .{rmw.op()});
-            try isel.atomicIntAdd(air.inst_index, pl_op.operand, rmw.operand, rmw.ordering());
+            switch (rmw.op()) {
+                .Xchg, .Add, .Sub, .And, .Or, .Xor => {},
+                .Nand, .Max, .Min => return isel.fail("unimplemented integer atomic RMW operation {t}", .{rmw.op()}),
+            }
+            try isel.atomicIntRmw(air.inst_index, rmw.op(), pl_op.operand, rmw.operand, rmw.ordering());
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
         .cmpxchg_strong, .cmpxchg_weak => |tag| {
@@ -9146,7 +9183,15 @@ fn atomicIntStore(isel: *Select, pointer: Air.Inst.Ref, value: Air.Inst.Ref, ord
     try address.finish(isel);
 }
 
-fn atomicIntAdd(isel: *Select, inst: Air.Inst.Index, pointer: Air.Inst.Ref, value: Air.Inst.Ref, order: std.lang.AtomicOrder) !void {
+/// An integer read-modify-write whose new value is one instruction of the loaded value and the operand.
+fn atomicIntRmw(
+    isel: *Select,
+    inst: Air.Inst.Index,
+    op: std.lang.AtomicRmwOp,
+    pointer: Air.Inst.Ref,
+    value: Air.Inst.Ref,
+    order: std.lang.AtomicOrder,
+) !void {
     const operand = try isel.atomicInteger(pointer);
     const result = isel.live_values.fetchRemove(inst);
     defer if (result) |old| old.value.deref(isel);
@@ -9163,10 +9208,19 @@ fn atomicIntAdd(isel: *Select, inst: Air.Inst.Index, pointer: Air.Inst.Ref, valu
     const loaded = operand.register(loaded_ra);
     const updated = operand.register(updated_ra);
     if (result_ra != null) try operand.extendSigned(isel, loaded_ra);
-    // Select emits backward. The failed store retries the load, add and store.
+    // Select emits backward. The failed store retries the load, update and store.
     try isel.emit(.cbnz(status_ra.w(), -12));
     try isel.emit(.storeAtomicSingle(operand.size, updated, address.ra.x(), atomicRelease(order), status_ra.w()));
-    try isel.emit(.add(updated, loaded, .{ .register = operand.register(increment.ra) }));
+    const increment_reg = operand.register(increment.ra);
+    try isel.emit(switch (op) {
+        .Xchg => .orr(updated, operand.register(.zr), .{ .register = increment_reg }),
+        .Add => .add(updated, loaded, .{ .register = increment_reg }),
+        .Sub => .sub(updated, loaded, .{ .register = increment_reg }),
+        .And => .@"and"(updated, loaded, .{ .register = increment_reg }),
+        .Or => .orr(updated, loaded, .{ .register = increment_reg }),
+        .Xor => .eor(updated, loaded, .{ .register = increment_reg }),
+        .Nand, .Max, .Min => unreachable,
+    });
     try isel.emit(.loadAtomicSingle(operand.size, loaded, address.ra.x(), atomicAcquire(order), true));
     try increment.finish(isel);
     try address.finish(isel);
@@ -10932,15 +10986,17 @@ pub const Value = struct {
             // via `memcpy` from the source's address, matching the union-init path.
             if (src_size <= 8) {
                 var dst_field_it = dst_vi.field(dst_ty, field_offset, src_size);
-                if (dst_field_it.tryOnly(isel)) |dst_field_vi| {
+                if (dst_field_it.onlyPart(isel)) |dst_field_vi| {
                     if (dst_field_vi) |field_vi| {
                         try field_vi.copy(isel, src_ty, src_vi);
                         return;
                     }
                 } else |err| switch (err) {
-                    // The field is not a part of the destination and cannot be made one: store the
-                    // source through the destination's address below.
-                    error.PartStraddle => {},
+                    // The field is not a part of the destination and cannot be made one (it straddles
+                    // parts, or the destination has more fields than parts can describe, as an
+                    // aggregate_init of a 17-field struct or a [28]u8 does): store the source through
+                    // the destination's address below.
+                    error.PartStraddle, error.PartBudgetExceeded => {},
                     error.OutOfMemory, error.AlreadyReported => |e| return e,
                     error.Canceled => |e| return e,
                 }
@@ -10953,6 +11009,11 @@ pub const Value = struct {
             if ((src_size > 16 and !CallAbiIterator.hasVectorAggregateAbi(isel.pt.zcu, src_ty)) or
                 (src_size > 8 and src_ty.zigTypeTag(isel.pt.zcu) == .@"union"))
             {
+                // A later use may have taken parts of the destination into registers (`return f() catch
+                // |err| ...` forwarding a 64-byte `error{..}!Token` moves the parts of the wrapped error
+                // union into the returned block result). The `memcpy` only writes memory: load them from
+                // the bytes it wrote. Emitted first, so this runs after the call.
+                try dst_vi.reloadRegisterParts(isel, dst_vi, 0, field_offset, src_size);
                 try call.prepareReturn(isel);
                 try call.finishReturn(isel);
                 try call.prepareCallee(isel);
@@ -11029,6 +11090,36 @@ pub const Value = struct {
             try dst_vi.address(isel, field_offset, addr_ra);
         }
 
+        /// Define the parts of `vi` (at `vi_offset` in `root_vi`) that live in registers and lie in
+        /// `[offset, offset + size)` of `root_vi` by loading them from its memory image, which a `memcpy`
+        /// has just written. A part with no register of its own is read from memory by its uses.
+        fn reloadRegisterParts(vi: Value.Index, isel: *Select, root_vi: Value.Index, vi_offset: u64, region_offset: u64, region_size: u64) !void {
+            const vi_size = vi.size(isel);
+            if (vi_offset >= region_offset + region_size or vi_offset + vi_size <= region_offset) return;
+            if (vi.register(isel) == null) {
+                var part_it = vi.parts(isel);
+                if (part_it.only() != null) return;
+                while (part_it.next()) |part_vi| try part_vi.reloadRegisterParts(
+                    isel,
+                    root_vi,
+                    vi_offset + part_vi.get(isel).offset_from_parent,
+                    region_offset,
+                    region_size,
+                );
+                return;
+            }
+            // Only part of this register would be written.
+            if (vi_offset < region_offset or vi_offset + vi_size > region_offset + region_size)
+                return isel.fail("copy of {d} bytes at {d} straddles a register part at {d}", .{ region_size, region_offset, vi_offset });
+            const ra = (try vi.defReg(isel)).?;
+            const lock = isel.lockReg(ra);
+            defer lock.unlock(isel);
+            const addr_ra = try isel.allocIntReg();
+            defer isel.freeReg(addr_ra);
+            try isel.loadReg(ra, vi_size, vi.signedness(isel), addr_ra, 0);
+            try root_vi.address(isel, vi_offset, addr_ra);
+        }
+
         /// Copy the `[field_offset, field_offset + dst size)` region of the aggregate
         /// `src_vi` (interpreted with layout `src_ty`) into `dst_vi` (a value of type
         /// `dst_ty`). Unlike `field(...).only()`, this handles regions larger than one
@@ -11050,7 +11141,7 @@ pub const Value = struct {
             // copy them wholesale via `memcpy` from the source field's address.
             if (dst_size <= 8) {
                 var field_it = src_vi.field(src_ty, field_offset, dst_size);
-                if (field_it.tryOnly(isel)) |src_field_vi| {
+                if (field_it.onlyPart(isel)) |src_field_vi| {
                     if (src_field_vi) |field_vi| {
                         // A narrow signed payload extracted from an aggregate must
                         // keep its sign when materialized from caller storage.
@@ -11060,9 +11151,10 @@ pub const Value = struct {
                         return;
                     }
                 } else |err| switch (err) {
-                    // The field is not a part of the source and cannot be made one: copy it
+                    // The field is not a part of the source and cannot be made one (it straddles
+                    // parts, or the source has more fields than parts can describe): copy it
                     // through memory below.
-                    error.PartStraddle => {},
+                    error.PartStraddle, error.PartBudgetExceeded => {},
                     error.OutOfMemory, error.AlreadyReported => |e| return e,
                     error.Canceled => |e| return e,
                 }
@@ -11505,6 +11597,12 @@ pub const Value = struct {
 
         const MemoryAccessOptions = struct {
             root_vi: Value.Index = .free,
+            /// The offset from the base register of the first byte of `root_vi`. Ignored when `root_vi` is
+            /// `.free`: the accessed value is then the root, at `offset`.
+            root_offset: u64 = 0,
+            /// The offset from the base register of the first byte of the accessed value. This is a memory
+            /// displacement, not a position in the root: an argument passed on the stack is stored at its
+            /// slot's offset, and splitting one of its parts must address the root at `offset - root_offset`.
             offset: u64 = 0,
             @"volatile": bool = false,
             split: bool = true,
@@ -11519,10 +11617,10 @@ pub const Value = struct {
             base_ra: Register.Alias,
             opts: MemoryAccessOptions,
         ) !bool {
-            const root_vi = switch (opts.root_vi) {
-                _ => |root_vi| root_vi,
+            const root_vi: Value.Index, const root_offset: u64 = switch (opts.root_vi) {
+                _ => |root_vi| .{ root_vi, opts.root_offset },
                 .allocating => unreachable,
-                .free => vi,
+                .free => .{ vi, opts.offset },
             };
             var part_it = vi.parts(isel);
             if (part_it.only()) |part_vi| only: {
@@ -11530,13 +11628,13 @@ pub const Value = struct {
                 const part_is_vector = part_vi.isVector(isel);
                 if (part_size > @as(@TypeOf(part_size), if (part_is_vector) 16 else 8)) {
                     if (!opts.split) return false;
-                    var subpart_it = root_vi.field(root_ty, opts.offset, part_size - 1);
+                    var subpart_it = root_vi.field(root_ty, opts.offset - root_offset, part_size - 1);
                     _ = subpart_it.next(isel) catch |err| switch (err) {
                         error.OutOfMemory, error.AlreadyReported => |e| return e,
                         error.Canceled => |e| return e,
                         error.PartBudgetExceeded, error.PartStraddle => |e| return isel.fail(
                             "load of {f} cannot decompose its {d}-byte register part at byte {d}: {s}",
-                            .{ isel.fmtType(root_ty), part_size, opts.offset, @errorName(e) },
+                            .{ isel.fmtType(root_ty), part_size, opts.offset - root_offset, @errorName(e) },
                         ),
                     };
                     part_it = vi.parts(isel);
@@ -11593,6 +11691,7 @@ pub const Value = struct {
             var used = false;
             while (part_it.next()) |part_vi| used |= try part_vi.load(isel, root_ty, base_ra, .{
                 .root_vi = root_vi,
+                .root_offset = root_offset,
                 .offset = opts.offset + part_vi.get(isel).offset_from_parent,
                 .@"volatile" = opts.@"volatile",
                 .split = opts.split,
@@ -11615,10 +11714,10 @@ pub const Value = struct {
             base_ra: Register.Alias,
             opts: MemoryAccessOptions,
         ) !void {
-            const root_vi = switch (opts.root_vi) {
-                _ => |root_vi| root_vi,
+            const root_vi: Value.Index, const root_offset: u64 = switch (opts.root_vi) {
+                _ => |root_vi| .{ root_vi, opts.root_offset },
                 .allocating => unreachable,
-                .free => vi,
+                .free => .{ vi, opts.offset },
             };
             var part_it = vi.parts(isel);
             if (part_it.only()) |part_vi| only: {
@@ -11626,13 +11725,13 @@ pub const Value = struct {
                 const part_is_vector = part_vi.isVector(isel);
                 if (part_size > @as(@TypeOf(part_size), if (part_is_vector) 16 else 8)) {
                     if (!opts.split) return;
-                    var subpart_it = root_vi.field(root_ty, opts.offset, part_size - 1);
+                    var subpart_it = root_vi.field(root_ty, opts.offset - root_offset, part_size - 1);
                     _ = subpart_it.next(isel) catch |err| switch (err) {
                         error.OutOfMemory, error.AlreadyReported => |e| return e,
                         error.Canceled => |e| return e,
                         error.PartBudgetExceeded, error.PartStraddle => |e| return isel.fail(
                             "store of {f} cannot decompose its {d}-byte register part at byte {d}: {s}",
-                            .{ isel.fmtType(root_ty), part_size, opts.offset, @errorName(e) },
+                            .{ isel.fmtType(root_ty), part_size, opts.offset - root_offset, @errorName(e) },
                         ),
                     };
                     part_it = vi.parts(isel);
@@ -11645,6 +11744,7 @@ pub const Value = struct {
             }
             while (part_it.next()) |part_vi| try part_vi.store(isel, root_ty, base_ra, .{
                 .root_vi = root_vi,
+                .root_offset = root_offset,
                 .offset = opts.offset + part_vi.get(isel).offset_from_parent,
                 .@"volatile" = opts.@"volatile",
                 .split = opts.split,
@@ -12756,19 +12856,22 @@ pub const Value = struct {
         /// Like `only`, but reports `error.PartStraddle` to the caller instead of a diagnostic so that it
         /// can serve the region from memory.
         fn tryOnly(it: *FieldPartIterator, isel: *Select) !?Value.Index {
-            const part = it.next(isel) catch |err| switch (err) {
+            return it.onlyPart(isel) catch |err| switch (err) {
                 error.OutOfMemory, error.AlreadyReported => |e| return e,
                 error.Canceled => |e| return e,
                 error.PartStraddle => |e| return e,
                 error.PartBudgetExceeded => return isel.fail("Value.FieldPartIterator.only({f})", .{isel.fmtType(it.ty)}),
             };
+        }
+
+        /// Like `tryOnly`, but also reports `error.PartBudgetExceeded` to the caller: the region belongs to
+        /// a value with more fields or elements than its parts can describe (a struct of more than 16
+        /// fields over 256 bytes, an array of more than 16 one-byte elements), which has no register part
+        /// there and lives in its memory image.
+        fn onlyPart(it: *FieldPartIterator, isel: *Select) !?Value.Index {
+            const part = try it.next(isel);
             assert(part.?.offset == 0);
-            const second = it.next(isel) catch |err| switch (err) {
-                error.OutOfMemory, error.AlreadyReported => |e| return e,
-                error.Canceled => |e| return e,
-                error.PartStraddle => |e| return e,
-                error.PartBudgetExceeded => return isel.fail("Value.FieldPartIterator.only({f})", .{isel.fmtType(it.ty)}),
-            };
+            const second = try it.next(isel);
             return if (second) |_| null else part.?.vi;
         }
     };
@@ -14864,7 +14967,14 @@ pub const CallAbiIterator = struct {
             @backingInt(it.ngrn),
             2,
         )));
-        if (it.ngrn == ngrn_end) return it.stack(isel, wip_vi);
+        // C.11, C.13: a value that needs more general registers than remain is passed on the stack whole and
+        // takes the remaining registers out of use. Giving its first part x7 sent the second part to `stack`,
+        // which placed the whole value at NSAA but advanced NSAA by only that part: the next stack argument
+        // overlapped the value's second half.
+        if (@backingInt(it.ngrn) + part_sizes.len > @backingInt(ngrn_end)) {
+            it.ngrn = ngrn_end;
+            return it.stack(isel, wip_vi);
+        }
         wip_vi.setParts(isel, part_sizes.len);
         for (0.., part_sizes) |part_index, part_size|
             it.integer(isel, wip_vi.addPart(isel, 8 * part_index, part_size));

@@ -245,10 +245,208 @@ noinline fn probeComptimeNames() !void {
     try checkHiddenName(&hiddenName("\x00pathkey"), "\x00pathkey");
 }
 
+// Seven integer arguments leave one general register, so the slice goes to the
+// stack whole (AAPCS64 C.11) and the optionals follow it in their own stack
+// slots (the SQL engine's grant and sub-statement helpers). Each is split into
+// register parts while it is stored at its slot's offset.
+noinline fn stackArguments(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, text: []const u8, name: ?[]const u8, limit: ?usize) u64 {
+    var sum = a + b + c + d + e + f + g + text.len + text[text.len - 1];
+    if (name) |known| sum += 100 * known.len + known[0];
+    if (limit) |known| sum += 1000 * known;
+    return sum;
+}
+
+// 128-bit @max/@min compare both limbs (the sequence engine's bounds).
+noinline fn wideMax(a: i128, b: i128) i128 {
+    return @max(a, b);
+}
+noinline fn wideMin(a: i128, b: i128) i128 {
+    return @min(a, b);
+}
+noinline fn wideUnsignedMax(a: u128, b: u128) u128 {
+    return @max(a, b);
+}
+noinline fn wideUnsignedMin(a: u128, b: u128) u128 {
+    return @min(a, b);
+}
+
+var rmw_word: u64 = 0;
+var rmw_byte: u8 = 0;
+noinline fn rmwOr(bit: u6) u64 {
+    return @atomicRmw(u64, &rmw_word, .Or, @as(u64, 1) << bit, .monotonic);
+}
+noinline fn markOr(bit: u6) void {
+    _ = @atomicRmw(u64, &rmw_word, .Or, @as(u64, 1) << bit, .monotonic);
+}
+
+// A struct of more than 16 fields and 256 bytes, and an array of more than 16
+// one-byte elements, have no register decomposition: their runtime-initialized
+// fields are stored into memory (the information_schema column rows and the
+// index catalog's probe list).
+const WideShape = struct {
+    name: []const u8,
+    position: usize,
+    kind: u8,
+    typmod: i32,
+    domain: ?u8 = null,
+    not_null: bool = false,
+    default: [128]u8 = @splat(0),
+    identity: u8 = 0,
+    sequence: ?*const u64 = null,
+    seq_index: ?usize = null,
+    generated: [128]u8 = @splat(0),
+    is_generated: bool = false,
+    updatable: bool = true,
+    catalog_collation: bool = false,
+    collation_oid: u32 = 0,
+    owner: u32 = 10,
+    user_defined: bool = false,
+};
+noinline fn shapeSum(shape: WideShape) u64 {
+    var sum: u64 = shape.name.len + shape.position + shape.kind + @as(u32, @bitCast(shape.typmod)) + shape.collation_oid + shape.owner;
+    if (shape.domain) |domain| sum += domain;
+    if (shape.seq_index) |index| sum += 3 * index;
+    sum += @as(u64, @intFromBool(shape.not_null)) + @intFromBool(shape.updatable) + @intFromBool(shape.catalog_collation) + shape.identity;
+    return sum + shape.default[127] + shape.generated[0];
+}
+noinline fn probeListSum(last: u8) u64 {
+    const list = [_]u8{ 8, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, last };
+    var sum: u64 = 0;
+    for (list, 1..) |item, weight| sum += item * weight;
+    return sum;
+}
+
+// `return scan() catch |err| ...` forwards a 64-byte `error{..}!Token` (the SQL
+// tokenizer's `next`). The payload is copied into an error union whose parts
+// were moved into the returned block result, so they must be defined from the
+// copied bytes, not only written to memory with memcpy.
+const WireToken = struct {
+    kind: enum(u8) { end, word, symbol } = .end,
+    symbol: u8 = 0,
+    keyword: u16 = 0,
+    start: usize = 0,
+    end: usize = 0,
+    len: usize = 0,
+    integer: u64 = 0,
+    form: u8 = 0,
+    escape: u8 = '\\',
+    prefix: usize = 0,
+    suffix: usize = 0,
+    truncated: bool = false,
+};
+const WireScanner = struct {
+    source: []const u8,
+    position: usize = 0,
+    failed: bool = false,
+
+    noinline fn scan(self: *WireScanner) error{Syntax}!WireToken {
+        while (self.position < self.source.len and self.source[self.position] == ' ') self.position += 1;
+        const start = self.position;
+        if (start == self.source.len) return .{ .start = start, .end = start };
+        const byte = self.source[start];
+        if (byte >= 'a' and byte <= 'z') {
+            while (self.position < self.source.len and self.source[self.position] >= 'a' and self.source[self.position] <= 'z') self.position += 1;
+            var token: WireToken = .{ .kind = .word, .keyword = byte, .start = start, .end = self.position, .len = self.position - start };
+            if (token.len > 63) token.truncated = true;
+            return token;
+        }
+        self.position += 1;
+        if (byte != '(' and byte != ')') return error.Syntax;
+        return .{ .kind = .symbol, .symbol = byte, .start = start, .end = start + 1, .len = 1, .integer = start };
+    }
+
+    noinline fn next(self: *WireScanner) error{Syntax}!WireToken {
+        return self.scan() catch |err| {
+            self.failed = true;
+            return err;
+        };
+    }
+};
+noinline fn probeForwardedTokens() !void {
+    var scanner: WireScanner = .{ .source = "create table probe(id) ?" };
+    const expected = [_]struct { u8, usize, usize }{ .{ 'c', 0, 6 }, .{ 't', 7, 12 }, .{ 'p', 13, 18 }, .{ '(', 18, 19 }, .{ 'i', 19, 21 }, .{ ')', 21, 22 } };
+    for (expected) |want| {
+        const token = try scanner.next();
+        try check(token.start == want[1] and token.end == want[2] and token.len == want[2] - want[1] and token.escape == '\\' and !token.truncated);
+        switch (token.kind) {
+            .word => try check(token.keyword == want[0] and token.symbol == 0),
+            .symbol => try check(token.symbol == want[0] and token.integer == want[1]),
+            .end => return error.WrongNativeValue,
+        }
+    }
+    try check(!scanner.failed);
+    if (scanner.next()) |_| return error.WrongNativeValue else |err| try check(err == error.Syntax and scanner.failed);
+    const last = try scanner.next();
+    try check(last.kind == .end and last.start == scanner.source.len);
+}
+
+noinline fn probeStackArguments(seed: u64) !void {
+    const text = "wire"[0..@intCast(2 + seed % 3)];
+    const name: ?[]const u8 = if (seed & 1 == 0) "abc" else null;
+    const limit: ?usize = if (seed & 2 == 0) seed else null;
+    var expected: u64 = 28 + text.len + text[text.len - 1];
+    if (name) |known| expected += 100 * known.len + known[0];
+    if (limit) |known| expected += 1000 * known;
+    try check(stackArguments(1, 2, 3, 4, 5, 6, 7, text, name, limit) == expected);
+}
+
+noinline fn probeWideMinMax(seed: u64) !void {
+    const low: i128 = -@as(i128, seed);
+    const high: i128 = @as(i128, seed) << 64;
+    try check(wideMax(low, high) == high and wideMax(high, low) == high);
+    try check(wideMin(low, high) == low and wideMin(high, low) == low);
+    // Equal high limbs: the low limbs decide.
+    try check(wideMax(high | 3, high | 7) == high | 7 and wideMin(high | 3, high | 7) == high | 3);
+    const ones: u128 = @bitCast(low);
+    try check(wideUnsignedMax(ones, @bitCast(high)) == ones and wideUnsignedMin(ones, @bitCast(high)) == @as(u128, @bitCast(high)));
+}
+
+noinline fn probeAtomicRmw(seed: u64) !void {
+    @atomicStore(u64, &rmw_word, seed << 8, .monotonic);
+    try check(rmwOr(1) == seed << 8);
+    markOr(3);
+    try check(@atomicRmw(u64, &rmw_word, .And, ~@as(u64, 2), .acq_rel) == (seed << 8) | 0b1010);
+    try check(@atomicRmw(u64, &rmw_word, .Xor, 0xff, .monotonic) == (seed << 8) | 0b1000);
+    try check(@atomicRmw(u64, &rmw_word, .Sub, 1, .monotonic) == (seed << 8) | 0xf7);
+    try check(@atomicRmw(u64, &rmw_word, .Xchg, seed, .seq_cst) == (seed << 8) | 0xf6);
+    try check(@atomicLoad(u64, &rmw_word, .monotonic) == seed);
+    @atomicStore(u8, &rmw_byte, 0x0f, .monotonic);
+    try check(@atomicRmw(u8, &rmw_byte, .Or, 0xf0, .monotonic) == 0x0f);
+    try check(@atomicRmw(u8, &rmw_byte, .Xor, 0x0f, .monotonic) == 0xff and rmw_byte == 0xf0);
+}
+
+noinline fn probeWideAggregates(seed: u64) !void {
+    const text = "wire"[0..@intCast(2 + seed % 3)];
+    const index: usize = @intCast(seed);
+    try check(shapeSum(.{ .name = text, .position = index, .kind = @truncate(seed), .typmod = -1 }) ==
+        text.len + 2 * seed + 0xffffffff + 10 + 1);
+    try check(shapeSum(.{
+        .name = text,
+        .position = index + 1,
+        .kind = 7,
+        .typmod = 4,
+        .domain = @truncate(seed),
+        .not_null = seed & 1 == 0,
+        .identity = 'a',
+        .seq_index = index,
+        .collation_oid = 100,
+        .updatable = false,
+        .catalog_collation = true,
+    }) == text.len + (seed + 1) + 7 + 4 + 100 + 10 + (seed & 0xff) + 3 * seed + @intFromBool(seed & 1 == 0) + 1 + 'a');
+    var list_expected: u64 = 0;
+    for ([_]u8{ 8, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28 }, 1..) |item, weight| list_expected += item * weight;
+    try check(probeListSum(@truncate(seed)) == list_expected + 28 * (seed & 0xff));
+}
+
 noinline fn probe(seed: u64) !void {
     try probeAtomics(seed);
     try probeAggregateLayouts(seed);
     try probeComptimeNames();
+    try probeForwardedTokens();
+    try probeStackArguments(seed);
+    try probeWideMinMax(seed);
+    try probeAtomicRmw(seed);
+    try probeWideAggregates(seed);
     reader_input[0] = if (seed & 1 == 0) 'S' else 'P';
     reader_input[1] = 0;
     try check(try readKind(&reader_input) == @as(u8, if (seed & 1 == 0) 1 else 2));
