@@ -4465,11 +4465,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             // that region, otherwise from the argument's memory image.
                             const param_part_offset, const param_part_size = param_part_vi.position(isel);
                             var arg_field_it = arg_vi.field(param_ty, param_part_offset, param_part_size);
-                            const arg_field_vi = arg_field_it.tryOnly(isel) catch |err| switch (err) {
-                                error.PartStraddle => null,
-                                error.OutOfMemory, error.AlreadyReported => |e| return e,
-                                error.Canceled => |e| return e,
-                            };
+                            const arg_field_vi = try arg_field_it.onlyOrNull(isel);
                             if (arg_field_vi) |field_vi| if (field_vi.coversRegion(isel, arg_vi, param_part_offset, param_part_size)) {
                                 try call.paramLiveOut(isel, field_vi, param_ra);
                                 continue;
@@ -5596,11 +5592,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                     codegen.errUnionPayloadOffset(payload_ty, zcu),
                     payload_vi.value.size(isel),
                 );
-                const payload_part_vi = payload_part_it.tryOnly(isel) catch |err| switch (err) {
-                    error.PartStraddle => null,
-                    error.OutOfMemory, error.AlreadyReported => |e| return e,
-                    error.Canceled => |e| return e,
-                };
+                const payload_part_vi = try payload_part_it.onlyOrNull(isel);
                 // A payload that covers more than one part of the error union (a 12-byte struct returned
                 // in x0 and x1) has no single part to copy: copy it through the union's memory image.
                 if (payload_part_vi) |part_vi|
@@ -5934,11 +5926,47 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             }
                             break :parts_match true;
                         };
-                        // Asserts are compiled out of the release compiler: report the mismatch instead.
-                        if (!parts_match) return isel.fail("return value parts do not match the ABI parts of {f}", .{isel.fmtType(isel.air.typeOf(un_op, ip))});
-                        while (ret_part_it.next()) |ret_part_vi| {
-                            const src_part_vi = src_part_it.next().?;
-                            try src_part_vi.liveOut(isel, ret_part_vi.hint(isel).?);
+                        if (parts_match) {
+                            while (ret_part_it.next()) |ret_part_vi| {
+                                const src_part_vi = src_part_it.next().?;
+                                try src_part_vi.liveOut(isel, ret_part_vi.hint(isel).?);
+                            }
+                        } else {
+                            // The operand was split before this `ret` was reached, and not into the return
+                            // registers: a use that follows an early `return value` in the source is selected
+                            // first and splits the value by its type (`error{..}!?S` into payload, flag and
+                            // error, where x1 returns the flag and the error together). Take each register's
+                            // bytes from the operand's part when one covers exactly that region, otherwise
+                            // from the operand's memory image, as a call does for its arguments.
+                            //
+                            // Loading a region needs a scratch register for its address, and the code of a
+                            // later return register runs before the code of an earlier one: keep every
+                            // return register reserved until all of them are defined.
+                            const ret_ty = isel.air.typeOf(un_op, ip);
+                            var reserve_it = ret_part_it;
+                            while (reserve_it.next()) |ret_part_vi| {
+                                const ret_ra = ret_part_vi.hint(isel).?;
+                                assert(try isel.fill(ret_ra));
+                                _ = isel.lockReg(ret_ra);
+                            }
+                            var region_it = ret_part_it;
+                            while (region_it.next()) |ret_part_vi| {
+                                const ret_ra = ret_part_vi.hint(isel).?;
+                                const ret_part_offset, const ret_part_size = ret_part_vi.position(isel);
+                                var src_field_it = src_vi.field(ret_ty, ret_part_offset, ret_part_size);
+                                const src_field_vi = try src_field_it.onlyOrNull(isel);
+                                isel.freeReg(ret_ra);
+                                if (src_field_vi != null and src_field_vi.?.coversRegion(isel, src_vi, ret_part_offset, ret_part_size))
+                                    try src_field_vi.?.liveOut(isel, ret_ra)
+                                else
+                                    try src_vi.liveOutRegion(isel, ret_part_offset, ret_part_size, ret_part_vi.signedness(isel), ret_ra);
+                                const ret_live_vi = isel.live_registers.getPtr(ret_ra);
+                                if (ret_live_vi.* == .free) ret_live_vi.* = .allocating;
+                            }
+                            while (ret_part_it.next()) |ret_part_vi| {
+                                const ret_live_vi = isel.live_registers.getPtr(ret_part_vi.hint(isel).?);
+                                if (ret_live_vi.* == .allocating) ret_live_vi.* = .free;
+                            }
                         }
                     },
                     .value, .constant => unreachable,
@@ -6696,11 +6724,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         // the aggregate address leaves future payload registers
                         // undefined when the error union is returned indirectly.
                         var payload_part_it = error_union_vi.value.field(error_union_ty, payload_offset, payload_size);
-                        const payload_part_vi = payload_part_it.tryOnly(isel) catch |err| switch (err) {
-                            error.PartStraddle => null,
-                            error.OutOfMemory, error.AlreadyReported => |e| return e,
-                            error.Canceled => |e| return e,
-                        };
+                        const payload_part_vi = try payload_part_it.onlyOrNull(isel);
                         // A payload that covers more than one part of the error union (a 12-byte struct
                         // returned in x0 and x1) has no single part to move into: define the parts that
                         // cover it from the payload's memory image instead.
@@ -10279,6 +10303,31 @@ fn cmp(
     }
 }
 
+/// Emit `ptr_ra = base_ra + offset`. `ptr_ra` may be `base_ra`. Instructions are emitted last to first,
+/// so the add of the high part is emitted first and runs last.
+fn addressFrom(isel: *Select, ptr_ra: Register.Alias, base_ra: Register.Alias, offset: i65) !void {
+    const lo12: u12 = @truncate(@abs(offset) >> 0);
+    const hi12: u12 = @intCast(@abs(offset) >> 12);
+    if (hi12 > 0) try isel.emit(if (offset >= 0) .add(
+        ptr_ra.x(),
+        if (lo12 > 0) ptr_ra.x() else base_ra.x(),
+        .{ .shifted_immediate = .{ .immediate = hi12, .lsl = .@"12" } },
+    ) else .sub(
+        ptr_ra.x(),
+        if (lo12 > 0) ptr_ra.x() else base_ra.x(),
+        .{ .shifted_immediate = .{ .immediate = hi12, .lsl = .@"12" } },
+    ));
+    if (lo12 > 0 or hi12 == 0) try isel.emit(if (offset >= 0) .add(
+        ptr_ra.x(),
+        base_ra.x(),
+        .{ .immediate = lo12 },
+    ) else .sub(
+        ptr_ra.x(),
+        base_ra.x(),
+        .{ .immediate = lo12 },
+    ));
+}
+
 fn loadReg(
     isel: *Select,
     ra: Register.Alias,
@@ -11304,11 +11353,7 @@ pub const Value = struct {
                 while (find_it.next()) |src_part_vi| {
                     const src_part_offset, const src_part_size = src_part_vi.position(isel);
                     var dst_field_it = root.dst_vi.field(root.ty, root.dst_offset + src_part_offset, src_part_size);
-                    const dst_field_vi = dst_field_it.tryOnly(isel) catch |err| switch (err) {
-                        error.PartStraddle => return dst_vi.copyThroughMemory(isel, src_vi, .{ .ty = root.ty, .dst_vi = root.dst_vi }),
-                        error.OutOfMemory, error.AlreadyReported => |e| return e,
-                        error.Canceled => |e| return e,
-                    };
+                    const dst_field_vi = try dst_field_it.onlyOrNull(isel);
                     if (dst_field_vi == null or !dst_field_vi.?.coversRegion(isel, root.dst_vi, root.dst_offset + src_part_offset, src_part_size))
                         return dst_vi.copyThroughMemory(isel, src_vi, .{ .ty = root.ty, .dst_vi = root.dst_vi });
                     dst_fields[fields_len] = dst_field_vi.?;
@@ -11327,17 +11372,42 @@ pub const Value = struct {
                     });
                 }
             } else {
+                // A source that is still whole and too wide for one register has to be split to be
+                // copied. Split it as the destination is, not by its type. The destination's parts can
+                // be the registers of a return value or of an argument, which need not follow the type:
+                // `error{..}!?S` with an 8-byte `S` is returned in x0 (the payload) and x1 (the has-value
+                // flag, padding and the error), while its type splits into payload, flag and error. A
+                // source split by type has no part for x1, so a `null` or an error merged into a returned
+                // block (`return if (full) null else err`) could not be copied part by part. Split like
+                // the destination, the source is defined exactly as an operand of `ret` is.
+                var src_whole_it = src_vi.parts(isel);
+                if (src_whole_it.only()) |_| mirror: {
+                    const src_size = src_vi.size(isel);
+                    if (src_size <= @as(@TypeOf(src_size), if (src_vi.isVector(isel)) 16 else 8)) break :mirror;
+                    if (src_size != dst_vi.size(isel)) break :mirror;
+                    try isel.values.ensureUnusedCapacity(isel.pt.zcu.gpa, dst_part_it.remaining);
+                    src_vi.setParts(isel, dst_part_it.remaining);
+                    var mirror_it = dst_part_it;
+                    while (mirror_it.next()) |dst_part_vi| {
+                        const src_part_vi = src_vi.addPart(
+                            isel,
+                            dst_part_vi.get(isel).offset_from_parent,
+                            dst_part_vi.size(isel),
+                        );
+                        switch (dst_part_vi.signedness(isel)) {
+                            .signed => src_part_vi.setSignedness(isel, .signed),
+                            .unsigned => {},
+                        }
+                        if (dst_part_vi.isVector(isel)) src_part_vi.setIsVector(isel);
+                    }
+                }
                 var src_fields: [Value.max_parts]Value.Index = undefined;
                 var fields_len: usize = 0;
                 var find_it = dst_part_it;
                 while (find_it.next()) |dst_part_vi| {
                     const dst_part_offset, const dst_part_size = dst_part_vi.position(isel);
                     var src_field_it = root.src_vi.field(root.ty, root.src_offset + dst_part_offset, dst_part_size);
-                    const src_part_vi = src_field_it.tryOnly(isel) catch |err| switch (err) {
-                        error.PartStraddle => return dst_vi.copyThroughMemory(isel, src_vi, .{ .ty = root.ty, .dst_vi = root.dst_vi }),
-                        error.OutOfMemory, error.AlreadyReported => |e| return e,
-                        error.Canceled => |e| return e,
-                    };
+                    const src_part_vi = try src_field_it.onlyOrNull(isel);
                     if (src_part_vi == null or !src_part_vi.?.coversRegion(isel, root.src_vi, root.src_offset + dst_part_offset, dst_part_size))
                         return dst_vi.copyThroughMemory(isel, src_vi, .{ .ty = root.ty, .dst_vi = root.dst_vi });
                     src_fields[fields_len] = src_part_vi.?;
@@ -11860,6 +11930,90 @@ pub const Value = struct {
         }
 
         fn defReg(def_vi: Value.Index, isel: *Select) !?Register.Alias {
+            // A value above `def_vi` can live in a register as a whole (a use took all of it: a `ret` or
+            // an argument in one register) while it is defined part by part. Its register is assembled
+            // from its parts before any of them is defined here.
+            //
+            // This used to happen only when no register had been met below that value. When the part
+            // being defined had a register of its own as well (another use read just that part: the
+            // error of an `error{..}!?u8` that an early `return value` also returns whole in x0), the
+            // whole value's register replaced the part's: the part was defined into the register of the
+            // whole value, its own register was never defined and no other part reached the whole.
+            distribute: while (true) {
+                var vi = def_vi;
+                const ra = while (true) switch (vi.parent(isel)) {
+                    .value => |parent_vi| {
+                        vi = parent_vi;
+                        if (vi.register(isel)) |ra| break ra;
+                    },
+                    .unallocated, .stack_slot, .address, .constant => break :distribute,
+                };
+                vi.get(isel).location_payload.small.register = .zr;
+                const live_vi = isel.live_registers.getPtr(ra);
+                assert(live_vi.* == vi);
+                var part_it = vi.parts(isel);
+                assert(part_it.only() == null);
+
+                // The first part takes over the register when it starts the value and has no
+                // register yet; the other parts are inserted into it. Otherwise every part is
+                // inserted, and the register is free before the first insert.
+                const first_part_vi = part_it.next().?;
+                if (first_part_vi.get(isel).offset_from_parent == 0 and first_part_vi.register(isel) == null) {
+                    first_part_vi.get(isel).location_payload.small.register = ra;
+                    live_vi.* = first_part_vi;
+                } else {
+                    live_vi.* = .allocating;
+                    part_it = vi.parts(isel);
+                }
+
+                const vi_size = vi.size(isel);
+                while (part_it.next()) |part_vi| {
+                    const part_offset, const part_size = part_vi.position(isel);
+                    const part_mat = try part_vi.matReg(isel);
+                    try isel.emit(if (part_vi.isVector(isel)) emit: {
+                        // A vector part that fully covers the value is a
+                        // whole-register move. A vector part that covers
+                        // only a sub-range (e.g. each 8-byte half of a
+                        // 16-byte f128 in a Q register) is inserted into
+                        // its lane with INS <Vd>.<T>[i], <Vn>.<T>[0].
+                        if (part_offset != 0 or part_size != vi_size) {
+                            assert(part_size == 2 or part_size == 4 or part_size == 8);
+                            assert(part_offset % part_size == 0);
+                            const lane = @divExact(part_offset, part_size);
+                            break :emit switch (part_size) {
+                                else => unreachable,
+                                2 => .ins(ra.@"h[]"(@intCast(lane)), part_mat.ra.@"h[]"(0)),
+                                4 => .ins(ra.@"s[]"(@intCast(lane)), part_mat.ra.@"s[]"(0)),
+                                8 => .ins(ra.@"d[]"(@intCast(lane)), part_mat.ra.@"d[]"(0)),
+                            };
+                        }
+                        break :emit switch (vi_size) {
+                            else => unreachable,
+                            2 => if (isel.target.cpu.has(.aarch64, .fullfp16))
+                                .fmov(ra.h(), .{ .register = part_mat.ra.h() })
+                            else
+                                .dup(ra.h(), part_mat.ra.@"h[]"(0)),
+                            4 => .fmov(ra.s(), .{ .register = part_mat.ra.s() }),
+                            8 => .fmov(ra.d(), .{ .register = part_mat.ra.d() }),
+                            16 => .orr(ra.@"16b"(), part_mat.ra.@"16b"(), .{ .register = part_mat.ra.@"16b"() }),
+                        };
+                    } else switch (vi_size) {
+                        else => unreachable,
+                        1...4 => .bfm(ra.w(), part_mat.ra.w(), .{
+                            .N = .word,
+                            .immr = @as(u5, @truncate(32 - 8 * part_offset)),
+                            .imms = @intCast(8 * part_size - 1),
+                        }),
+                        5...8 => .bfm(ra.x(), part_mat.ra.x(), .{
+                            .N = .doubleword,
+                            .immr = @as(u6, @truncate(64 - 8 * part_offset)),
+                            .imms = @intCast(8 * part_size - 1),
+                        }),
+                    });
+                    try part_mat.finish(isel);
+                }
+                if (live_vi.* == .allocating) live_vi.* = .free;
+            }
             var vi = def_vi;
             var offset: i65 = 0;
             var def_ra: ?Register.Alias = null;
@@ -11868,66 +12022,6 @@ pub const Value = struct {
                     vi.get(isel).location_payload.small.register = .zr;
                     const live_vi = isel.live_registers.getPtr(ra);
                     assert(live_vi.* == vi);
-                    if (def_ra == null and vi != def_vi) {
-                        var part_it = vi.parts(isel);
-                        assert(part_it.only() == null);
-
-                        const first_part_vi = part_it.next().?;
-                        const first_part_value = first_part_vi.get(isel);
-                        assert(first_part_value.offset_from_parent == 0);
-                        first_part_value.location_payload.small.register = ra;
-                        live_vi.* = first_part_vi;
-
-                        const vi_size = vi.size(isel);
-                        while (part_it.next()) |part_vi| {
-                            const part_offset, const part_size = part_vi.position(isel);
-                            const part_mat = try part_vi.matReg(isel);
-                            try isel.emit(if (part_vi.isVector(isel)) emit: {
-                                // A vector part that fully covers the value is a
-                                // whole-register move. A vector part that covers
-                                // only a sub-range (e.g. each 8-byte half of a
-                                // 16-byte f128 in a Q register) is inserted into
-                                // its lane with INS <Vd>.<T>[i], <Vn>.<T>[0].
-                                if (part_offset != 0 or part_size != vi_size) {
-                                    assert(part_size == 2 or part_size == 4 or part_size == 8);
-                                    assert(part_offset % part_size == 0);
-                                    const lane = @divExact(part_offset, part_size);
-                                    break :emit switch (part_size) {
-                                        else => unreachable,
-                                        2 => .ins(ra.@"h[]"(@intCast(lane)), part_mat.ra.@"h[]"(0)),
-                                        4 => .ins(ra.@"s[]"(@intCast(lane)), part_mat.ra.@"s[]"(0)),
-                                        8 => .ins(ra.@"d[]"(@intCast(lane)), part_mat.ra.@"d[]"(0)),
-                                    };
-                                }
-                                break :emit switch (vi_size) {
-                                    else => unreachable,
-                                    2 => if (isel.target.cpu.has(.aarch64, .fullfp16))
-                                        .fmov(ra.h(), .{ .register = part_mat.ra.h() })
-                                    else
-                                        .dup(ra.h(), part_mat.ra.@"h[]"(0)),
-                                    4 => .fmov(ra.s(), .{ .register = part_mat.ra.s() }),
-                                    8 => .fmov(ra.d(), .{ .register = part_mat.ra.d() }),
-                                    16 => .orr(ra.@"16b"(), part_mat.ra.@"16b"(), .{ .register = part_mat.ra.@"16b"() }),
-                                };
-                            } else switch (vi_size) {
-                                else => unreachable,
-                                1...4 => .bfm(ra.w(), part_mat.ra.w(), .{
-                                    .N = .word,
-                                    .immr = @as(u5, @truncate(32 - 8 * part_offset)),
-                                    .imms = @intCast(8 * part_size - 1),
-                                }),
-                                5...8 => .bfm(ra.x(), part_mat.ra.x(), .{
-                                    .N = .doubleword,
-                                    .immr = @as(u6, @truncate(64 - 8 * part_offset)),
-                                    .imms = @intCast(8 * part_size - 1),
-                                }),
-                            });
-                            try part_mat.finish(isel);
-                        }
-                        vi = def_vi;
-                        offset = 0;
-                        continue;
-                    }
                     live_vi.* = .free;
                     def_ra = ra;
                 }
@@ -12223,28 +12317,25 @@ pub const Value = struct {
                 },
                 .stack_slot => |stack_slot| {
                     offset += stack_slot.offset;
-                    const lo12: u12 = @truncate(@abs(offset) >> 0);
-                    const hi12: u12 = @intCast(@abs(offset) >> 12);
-                    if (hi12 > 0) try isel.emit(if (offset >= 0) .add(
-                        ptr_ra.x(),
-                        if (lo12 > 0) ptr_ra.x() else stack_slot.base.x(),
-                        .{ .shifted_immediate = .{ .immediate = hi12, .lsl = .@"12" } },
-                    ) else .sub(
-                        ptr_ra.x(),
-                        if (lo12 > 0) ptr_ra.x() else stack_slot.base.x(),
-                        .{ .shifted_immediate = .{ .immediate = hi12, .lsl = .@"12" } },
-                    ));
-                    if (lo12 > 0 or hi12 == 0) try isel.emit(if (offset >= 0) .add(
-                        ptr_ra.x(),
-                        stack_slot.base.x(),
-                        .{ .immediate = lo12 },
-                    ) else .sub(
-                        ptr_ra.x(),
-                        stack_slot.base.x(),
-                        .{ .immediate = lo12 },
-                    ));
+                    try isel.addressFrom(ptr_ra, stack_slot.base, offset);
                 },
-                .address => |address_vi| try address_vi.liveOut(isel, ptr_ra),
+                .address => |address_vi| {
+                    // The value is behind a pointer (an argument passed by reference): `ptr_ra` receives
+                    // that pointer plus the offset. `ptr_ra` belongs to the caller (a scratch register it
+                    // allocated and frees, or a parameter register it reserves afterwards), so the pointer
+                    // is used from a register of its own.
+                    //
+                    // This was `address_vi.liveOut(isel, ptr_ra)`, which makes the pointer live in
+                    // `ptr_ra` from here back to its definition and expects `ptr_ra` to be free. With a
+                    // scratch register the caller freed it right after: the pointer stayed assigned to a
+                    // register that the code before it was free to reuse, and the value was then read
+                    // through whatever that code left there (`start != null` on a `?Tuples` parameter read
+                    // the flag byte through a loop index: RAMSQL's joins returned one empty tuple). The
+                    // offset was also dropped, so only the first bytes of such a value were addressable.
+                    const address_mat = try address_vi.matReg(isel);
+                    if (offset != 0 or address_mat.ra != ptr_ra) try isel.addressFrom(ptr_ra, address_mat.ra, offset);
+                    try address_mat.finish(isel);
+                },
                 .value => |parent_vi| {
                     vi = parent_vi;
                     offset += vi.get(isel).offset_from_parent;
@@ -12331,7 +12422,8 @@ pub const Value = struct {
 
         /// `error.PartStraddle` means the request starts inside a leaf that cannot be split so that a part
         /// begins exactly at the request start (a strict sub-range of a register-sized integer or pointer
-        /// leaf). Callers either fall back to memory (`Value.copyAdvanced`) or report a diagnostic (`only`).
+        /// leaf), or in padding that no part covers (after the has-value flag of an optional, between
+        /// fields). Callers either fall back to memory (`Value.copyAdvanced`) or report a diagnostic (`only`).
         fn next(it: *FieldPartIterator, isel: *Select) !?struct { offset: u64, vi: Value.Index } {
             const next_offset = it.next_offset;
             const next_part_size = it.field_size - next_offset;
@@ -12362,9 +12454,17 @@ pub const Value = struct {
                 if (steps > 4096) return isel.fail("Value.FieldPartIterator.next({f}) made no progress", .{isel.fmtType(ty)});
                 const part_vi = vi.partAtOffset(isel, next_part_offset);
                 if (part_vi != vi) {
+                    const part_offset, const part_size = part_vi.position(isel);
+                    // Parts need not cover a value: the padding after the has-value flag of an optional
+                    // and the padding between fields have none, and `partAtOffset` then answers with the
+                    // part before the position. Descending into that part served the request from bytes
+                    // the part does not hold. An assert guarded this, but asserts are compiled out of the
+                    // release compiler: the position then lay outside the part, and what happened next
+                    // depended on the type the walk had last seen.
+                    if (next_part_offset < part_offset or next_part_offset - part_offset >= part_size)
+                        return error.PartStraddle;
                     vi = part_vi;
-                    const part_offset, size = part_vi.position(isel);
-                    assert(part_offset <= next_part_offset and part_offset + size > next_part_offset);
+                    size = part_size;
                     offset += part_offset;
                     next_part_offset -= part_offset;
                     continue;
@@ -12865,6 +12965,18 @@ pub const Value = struct {
                 error.Canceled => |e| return e,
                 error.PartStraddle => |e| return e,
                 error.PartBudgetExceeded => return isel.fail("Value.FieldPartIterator.only({f})", .{isel.fmtType(it.ty)}),
+            };
+        }
+
+        /// For callers that serve from memory any region that is not exactly one part: null when the
+        /// region is several parts, starts or continues where no part can begin (`error.PartStraddle`), or
+        /// has no register form at all (`error.PartBudgetExceeded`: the has-value flag of an optional
+        /// together with the bytes after it, a value with more fields than parts can describe).
+        fn onlyOrNull(it: *FieldPartIterator, isel: *Select) !?Value.Index {
+            return it.onlyPart(isel) catch |err| switch (err) {
+                error.PartStraddle, error.PartBudgetExceeded => null,
+                error.OutOfMemory, error.AlreadyReported => |e| return e,
+                error.Canceled => |e| return e,
             };
         }
 

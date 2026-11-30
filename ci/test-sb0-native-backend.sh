@@ -22,6 +22,7 @@ PROBES=(
   "database|test/sb0_database_codegen_probe.sig|SB0-DATABASE-CODEGEN-PASS"
   "partsplit|test/sb0_partsplit_probe.sig|SB0-PARTSPLIT-PASS"
   "float-eu|test/sb0_float_errunion_probe.sig|SB0-FLOAT-EU-PASS"
+  "eu-opt|test/sb0_errunion_optional_probe.sig|SB0-EU-OPT-PASS"
   "aggregate|test/sb0_aggregate_load_probe.sig|SB0-AGG-PASS"
   "overflow|test/sb0_overflow_probe.sig|SB0-OVF-PASS"
   "enum|test/sb0_enum_codegen_probe.sig|SB0-TAGNAME-PASS"
