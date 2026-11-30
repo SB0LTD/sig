@@ -1,0 +1,90 @@
+# The memory budget of parallel build steps (doc/build-memory-budget.md). The
+# verified Sig release compiles this checkout's build runner and lib/sig; the
+# fixture then proves on each host OS that a low budget runs two steps one
+# after the other that otherwise overlap, that a child's peak memory is
+# measured, kept and used as the next estimate, and that a step which outgrows
+# its estimate holds back the next one.
+name: Build memory budget
+on:
+  pull_request:
+    paths:
+      - 'tools/sig_build/**'
+      - 'lib/sig/io.sig'
+      - 'lib/sig/os.sig'
+      - 'lib/sig/process.sig'
+      - 'ci/fixtures/memory-budget/**'
+      - '.github/workflows/build-memory-budget.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: build-memory-budget-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  fixture:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            asset: sig-0.6.6-zig0.17.0.a31d24c-x86_64-linux.tar.xz
+            sha256: f5ca1e2517ecb07d6c6eb55a072730510a28e60224b2c9b20a50bbb5541868bc
+          - runner: macos-latest
+            asset: sig-0.6.6-zig0.17.0.a31d24c-aarch64-macos.tar.xz
+            sha256: 7a170b4d6823ba9560a2438f5da6b51a751ede228f1bab1478d8db374f626b66
+          - runner: windows-latest
+            asset: sig-0.6.6-zig0.17.0.a31d24c-x86_64-windows.zip
+            sha256: e86f7dd53fba4ecf51dae3aeb3dd69fc7408b869112792dba9587c7d89bba7ae
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install verified Sig release
+        shell: bash
+        env:
+          ASSET: ${{ matrix.asset }}
+          SHA256: ${{ matrix.sha256 }}
+        run: |
+          set -euo pipefail
+          tmp="$RUNNER_TEMP"
+          if command -v cygpath >/dev/null; then tmp="$(cygpath -m "$tmp")"; fi
+          archive="$tmp/$ASSET"
+          curl -fL --retry 3 "https://github.com/SB0LTD/sig/releases/download/sig-0.6.6-zig0.17.0.a31d24c/$ASSET" -o "$archive"
+          if command -v sha256sum >/dev/null; then sum=(sha256sum); else sum=(shasum -a 256); fi
+          actual="$("${sum[@]}" "$archive" | awk '{ print $1 }')"
+          test "$actual" = "$SHA256"
+          mkdir "$tmp/toolchain"
+          case "$ASSET" in
+            *.zip) 7z x -bd -o"$tmp/toolchain" "$archive" >/dev/null ;;
+            *) tar -xf "$archive" -C "$tmp/toolchain" ;;
+          esac
+          compiler="$(find "$tmp/toolchain" -type f \( -path '*/bin/sig' -o -name sig.exe \) -print -quit)"
+          test -n "$compiler"
+          "$compiler" version
+          echo "SIG=$compiler" >> "$GITHUB_ENV"
+      - name: Unit tests (memory accounting, admission, scheduler)
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$RUNNER_TEMP"
+          if command -v cygpath >/dev/null; then tmp="$(cygpath -m "$tmp")"; fi
+          caches=(--Sig-lib-dir lib --cache-dir "$tmp/unit-cache" --global-cache-dir "$tmp/unit-global-cache")
+          # The step functions and the process primitives use libc on Linux:
+          # without -lc there the tests that name them are skipped.
+          libc=
+          if [ "$RUNNER_OS" = Linux ]; then libc=-lc; fi
+          "$SIG" test $libc lib/sig/os.sig "${caches[@]}"
+          "$SIG" test $libc --dep sig --dep compile -Mroot=tools/sig_build/main.sig \
+            -Msig=lib/sig/sig.sig -Mcompile=lib/sig/compile/compile.sig "${caches[@]}" 2>&1 | tee "$tmp/unit.log"
+          grep -q '^All [0-9]* tests passed' "$tmp/unit.log"
+      - name: Budgets, measured peaks and live correction on a real build
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$RUNNER_TEMP"
+          workspace="$GITHUB_WORKSPACE"
+          if command -v cygpath >/dev/null; then
+            tmp="$(cygpath -m "$tmp")"
+            workspace="$(cygpath -m "$workspace")"
+          fi
+          bash ci/fixtures/memory-budget/run.sh "$SIG" "$workspace/lib" "$tmp/fixture"
