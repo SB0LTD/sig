@@ -283,6 +283,13 @@ pub const Condition = struct {
         self.impl.wait(&mutex.impl);
     }
 
+    /// Like waitUncancelable, but also returns once `timeout_ms` milliseconds
+    /// have passed. The caller re-checks its condition either way.
+    pub fn timedWaitUncancelable(self: *Condition, io: Io, mutex: *Mutex, timeout_ms: u32) void {
+        _ = io;
+        self.impl.timedWait(&mutex.impl, timeout_ms);
+    }
+
     /// Wake one waiting thread.
     pub fn signal(self: *Condition, io: Io) void {
         _ = io;
