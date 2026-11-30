@@ -146,6 +146,11 @@ pub fn main(init: std.process.Init) !void {
             } else {
                 sig_build.fatal(io, "--prefix requires a path argument", .{});
             }
+        } else if (sig_mem.eql(u8, arg, "--maxrss") or sig_mem.startsWith(u8, arg, "--maxrss=")) {
+            const value: []const u8 = sig_build.parseLongOptionValue(arg) orelse
+                ((args_it.next() catch null) orelse sig_build.fatal(io, "--maxrss requires a size, for example --maxrss 12G", .{}));
+            config.max_rss = sig_build.memory_budget.parseByteSize(value) orelse
+                sig_build.fatal(io, "invalid --maxrss '{s}': expected bytes with an optional K, M, G or T suffix (0 = no limit)", .{value});
         } else if (sig_mem.eql(u8, arg, "--search-prefix")) {
             if (args_it.next() catch sig_build.fatal(io, "argv decode error", .{})) |value| {
                 sig_build.parseOption(&config.options, "-Dsearch-prefix=") catch {};
@@ -328,6 +333,8 @@ pub fn main(init: std.process.Init) !void {
         sig_build.printMsg(io, "         test and object step that sets none; default: this machine's, or the baseline with -Dtarget)", .{});
         sig_build.printMsg(io, "Options: --build-file <file.sig>, --cache-dir <dir>, --global-cache-dir <dir>,", .{});
         sig_build.printMsg(io, "         --prefix <dir>, --verbose, --benchmark, --keep-going, --self-test", .{});
+        sig_build.printMsg(io, "         -j<N> (steps at once), --maxrss <bytes>[K|M|G] (memory budget of the steps running at once;", .{});
+        sig_build.printMsg(io, "         0 = none; default SIG_BUILD_MAXRSS, else 3/4 of the memory available at start)", .{});
         return;
     }
 
@@ -473,9 +480,49 @@ pub fn main(init: std.process.Init) !void {
         sig_build.printMsg(io, "scheduling {d} steps with {d} threads...", .{ ctx.steps.count, thread_count });
     }
 
+    // ── 8b. Memory budget of the steps that run at once ─────────────────
+    // --maxrss, else SIG_BUILD_MAXRSS, else 3/4 of the memory available now.
+    // Each step counts for its estimate: declared in build.sig, else the peak
+    // measured the last time it ran (step_rss.bin in the cache directory),
+    // else a default.
+    var environment_buf: [64]u8 = undefined;
+    var environment_budget: ?u64 = null;
+    if (sig_process.getenv("SIG_BUILD_MAXRSS", &environment_buf) catch
+        sig_build.fatal(io, "SIG_BUILD_MAXRSS is too long", .{})) |value|
+    {
+        if (value.len > 0) {
+            environment_budget = sig_build.memory_budget.parseByteSize(value) orelse
+                sig_build.fatal(io, "invalid SIG_BUILD_MAXRSS '{s}': expected bytes with an optional K, M, G or T suffix (0 = no limit)", .{value});
+        }
+    }
+    const budget = sig_build.memory_budget.resolveBudget(config.max_rss, environment_budget, sig.os.availableMemoryBytes());
+
+    var peaks_file_buf: [sig_build.PATH_BUF_SIZE]u8 = undefined;
+    const peaks_file_path = sig_fs.joinPath(&peaks_file_buf, &.{ cache_dir, sig_build.memory_budget.Peak_Store.FILE_NAME }) catch {
+        sig_build.fatal(io, "failed to construct the step peak file path", .{});
+    };
+    var peaks: sig_build.memory_budget.Peak_Store = .{};
+    peaks.load(io, peaks_file_path);
+    if (config.verbose) {
+        sig_build.printMsg(io, "step peaks loaded: {d} entries from {s}", .{ peaks.count, peaks_file_path });
+    }
+
+    var target_buf: [sig_build.PATH_BUF_SIZE]u8 = undefined;
+    const target_name: []const u8 = if (ctx.target.arch_len > 0) (ctx.target.format(&target_buf) catch "") else "";
+
     // ── 9. Run scheduler ────────────────────────────────────────────────
     const sig_start_ns = sig_io.Clock.awake.now(io).nanoseconds;
-    const summary = sig_build.runScheduler(&ctx.steps, &graph, &cache, &pool, io, config.verbose, config.keep_going);
+    const summary = sig_build.runSchedulerBudgeted(&ctx.steps, &graph, &cache, &pool, io, .{
+        .verbose = config.verbose,
+        .keep_going = config.keep_going,
+        .benchmark = config.benchmark,
+        .budget = budget,
+        .peaks = &peaks,
+        .project_default = ctx.default_step_max_rss,
+        .optimize = @tagName(ctx.optimize),
+        .target = target_name,
+        .cpu = sig_build.getOption([]const u8, &ctx.options, "cpu") orelse "",
+    });
     const sig_end_ns = sig_io.Clock.awake.now(io).nanoseconds;
     const sig_elapsed_ns: u64 = @intCast(sig_end_ns - sig_start_ns);
 
@@ -484,6 +531,11 @@ pub fn main(init: std.process.Init) !void {
         const stderr = sig_io.File.stderr();
         stderr.writeStreamingAll(io, "warning: failed to save cache\n") catch {};
     };
+    // The measured peaks are the next run's estimates, also when this run failed.
+    if (summary.measured_steps > 0 and !peaks.save(io, peaks_file_path)) {
+        const stderr = sig_io.File.stderr();
+        stderr.writeStreamingAll(io, "warning: failed to save step peaks\n") catch {};
+    }
 
     // ── 11. Print summary and exit ──────────────────────────────────────
     sig_build.printSummary(io, &summary, sig_elapsed_ns);

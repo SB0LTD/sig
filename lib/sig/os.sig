@@ -299,7 +299,43 @@ pub const kernel32 = if (native_os == .windows) struct {
         dwSize: SIZE_T,
         dwFreeType: DWORD,
     ) callconv(.winapi) BOOL;
+
+    // Memory accounting
+    pub extern "kernel32" fn GlobalMemoryStatusEx(
+        lpBuffer: *MEMORYSTATUSEX,
+    ) callconv(.winapi) BOOL;
+
+    pub extern "kernel32" fn K32GetProcessMemoryInfo(
+        Process: HANDLE,
+        ppsmemCounters: *PROCESS_MEMORY_COUNTERS,
+        cb: DWORD,
+    ) callconv(.winapi) BOOL;
 } else struct {};
+
+pub const MEMORYSTATUSEX = extern struct {
+    dwLength: DWORD = @sizeOf(MEMORYSTATUSEX),
+    dwMemoryLoad: DWORD = 0,
+    ullTotalPhys: u64 = 0,
+    ullAvailPhys: u64 = 0,
+    ullTotalPageFile: u64 = 0,
+    ullAvailPageFile: u64 = 0,
+    ullTotalVirtual: u64 = 0,
+    ullAvailVirtual: u64 = 0,
+    ullAvailExtendedVirtual: u64 = 0,
+};
+
+pub const PROCESS_MEMORY_COUNTERS = extern struct {
+    cb: DWORD = @sizeOf(PROCESS_MEMORY_COUNTERS),
+    PageFaultCount: DWORD = 0,
+    PeakWorkingSetSize: SIZE_T = 0,
+    WorkingSetSize: SIZE_T = 0,
+    QuotaPeakPagedPoolUsage: SIZE_T = 0,
+    QuotaPagedPoolUsage: SIZE_T = 0,
+    QuotaPeakNonPagedPoolUsage: SIZE_T = 0,
+    QuotaNonPagedPoolUsage: SIZE_T = 0,
+    PagefileUsage: SIZE_T = 0,
+    PeakPagefileUsage: SIZE_T = 0,
+};
 
 // STARTUPINFOW and PROCESS_INFORMATION — needed for CreateProcessW
 pub const STARTUPINFOW = extern struct {
@@ -464,6 +500,63 @@ pub const posix = if (native_os != .windows) struct {
     pub extern "c" fn pthread_cond_wait(cond: *PthreadCond, mutex: *PthreadMutex) callconv(.c) c_int;
     pub extern "c" fn pthread_cond_signal(cond: *PthreadCond) callconv(.c) c_int;
     pub extern "c" fn pthread_cond_broadcast(cond: *PthreadCond) callconv(.c) c_int;
+    /// `abstime` is on CLOCK_REALTIME, the clock of a default condition.
+    pub extern "c" fn pthread_cond_timedwait(cond: *PthreadCond, mutex: *PthreadMutex, abstime: *const timespec) callconv(.c) c_int;
+    pub const CLOCK_REALTIME: c_int = 0;
+
+    // ── Memory accounting ───────────────────────────────────────────────
+
+    /// struct rusage: two timevals (16 bytes each on Linux and macOS), then
+    /// 14 longs of which the first is ru_maxrss: kilobytes on Linux, bytes on
+    /// macOS.
+    pub const Rusage = extern struct {
+        ru_utime: [2]i64 = .{ 0, 0 },
+        ru_stime: [2]i64 = .{ 0, 0 },
+        ru_maxrss: c_long = 0,
+        ru_other: [13]c_long = @splat(0),
+    };
+    /// waitpid that also reports the resources the child (and the children it
+    /// waited for) used.
+    pub extern "c" fn wait4(pid: c_int, status: *c_int, options: c_int, usage: *Rusage) callconv(.c) c_int;
+
+    // macOS (libSystem): host-wide page counts and per-process usage.
+    pub const HOST_VM_INFO64: c_int = 4;
+    /// struct vm_statistics64. The kernel fills as many 32-bit words as
+    /// `count` says the buffer holds.
+    pub const VmStatistics64 = extern struct {
+        free_count: u32 = 0,
+        active_count: u32 = 0,
+        inactive_count: u32 = 0,
+        wire_count: u32 = 0,
+        counters: [9]u64 = @splat(0),
+        purgeable_count: u32 = 0,
+        speculative_count: u32 = 0,
+        more_counters: [4]u64 = @splat(0),
+        compressor_page_count: u32 = 0,
+        throttled_count: u32 = 0,
+        external_page_count: u32 = 0,
+        internal_page_count: u32 = 0,
+        total_uncompressed_pages_in_compressor: u64 = 0,
+    };
+    pub extern "c" fn mach_host_self() callconv(.c) u32;
+    pub extern "c" fn host_statistics64(host: u32, flavor: c_int, info: *VmStatistics64, count: *u32) callconv(.c) c_int;
+    pub extern "c" fn host_page_size(host: u32, out_page_size: *usize) callconv(.c) c_int;
+    /// struct rusage_info_v0: a 16-byte UUID, then 64-bit counters of which
+    /// the seventh is ri_resident_size (bytes).
+    pub const RusageInfoV0 = extern struct {
+        ri_uuid: [16]u8 = @splat(0),
+        ri_user_time: u64 = 0,
+        ri_system_time: u64 = 0,
+        ri_pkg_idle_wkups: u64 = 0,
+        ri_interrupt_wkups: u64 = 0,
+        ri_pageins: u64 = 0,
+        ri_wired_size: u64 = 0,
+        ri_resident_size: u64 = 0,
+        ri_phys_footprint: u64 = 0,
+        ri_proc_start_abstime: u64 = 0,
+        ri_proc_exit_abstime: u64 = 0,
+    };
+    pub extern "c" fn proc_pid_rusage(pid: c_int, flavor: c_int, buffer: *RusageInfoV0) callconv(.c) c_int;
 
     // ── Process control externs ─────────────────────────────────────────
 
@@ -1402,6 +1495,11 @@ pub const ConditionImpl = if (native_os == .windows) struct {
         );
     }
 
+    /// Wait until signaled or until `timeout_ms` passed, whichever is first.
+    pub fn timedWait(self: *ConditionImpl, mutex: *MutexImpl, timeout_ms: u32) void {
+        _ = kernel32.SleepConditionVariableSRW(&self.cond_var, &mutex.srwlock, timeout_ms, 0);
+    }
+
     pub fn signal(self: *ConditionImpl) void {
         kernel32.WakeConditionVariable(&self.cond_var);
     }
@@ -1421,6 +1519,19 @@ pub const ConditionImpl = if (native_os == .windows) struct {
 
     pub fn wait(self: *ConditionImpl, mutex: *MutexImpl) void {
         _ = posix.pthread_cond_wait(&self.pcond, &mutex.pmutex);
+    }
+
+    /// Wait until signaled or until `timeout_ms` passed, whichever is first.
+    pub fn timedWait(self: *ConditionImpl, mutex: *MutexImpl, timeout_ms: u32) void {
+        var deadline: posix.timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
+        _ = posix.clock_gettime(posix.CLOCK_REALTIME, &deadline);
+        deadline.tv_sec += timeout_ms / 1000;
+        deadline.tv_nsec += @as(i64, timeout_ms % 1000) * 1_000_000;
+        if (deadline.tv_nsec >= 1_000_000_000) {
+            deadline.tv_sec += 1;
+            deadline.tv_nsec -= 1_000_000_000;
+        }
+        _ = posix.pthread_cond_timedwait(&self.pcond, &mutex.pmutex, &deadline);
     }
 
     pub fn signal(self: *ConditionImpl) void {
@@ -1461,6 +1572,167 @@ pub fn clockMonotonicNs() i64 {
         _ = posix.clock_gettime(posix.CLOCK_MONOTONIC, &ts);
         return ts.tv_sec * 1_000_000_000 + ts.tv_nsec;
     }
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// Memory accounting
+// ══════════════════════════════════════════════════════════════════════════════
+
+/// The process handle these functions take: a HANDLE on Windows, a pid elsewhere.
+pub const process_t = if (native_os == .windows) HANDLE else i32;
+
+/// The value of a `Name:   <number> kB` line in a /proc text file, in bytes.
+fn procKilobytes(text: []const u8, name: []const u8) ?u64 {
+    var line_start: usize = 0;
+    while (line_start < text.len) {
+        var line_end = line_start;
+        while (line_end < text.len and text[line_end] != '\n') line_end += 1;
+        const line = text[line_start..line_end];
+        line_start = line_end + 1;
+        if (line.len <= name.len or line[name.len] != ':') continue;
+        var same = true;
+        for (name, line[0..name.len]) |a, b| {
+            if (a != b) same = false;
+        }
+        if (!same) continue;
+        var i = name.len + 1;
+        while (i < line.len and (line[i] == ' ' or line[i] == '\t')) i += 1;
+        if (i == line.len or line[i] < '0' or line[i] > '9') return null;
+        var value: u64 = 0;
+        while (i < line.len and line[i] >= '0' and line[i] <= '9') : (i += 1) {
+            value = value *| 10 +| (line[i] - '0');
+        }
+        return value *| 1024;
+    }
+    return null;
+}
+
+/// The unsigned decimal number a text starts with, or null ("max", empty).
+fn decimalAtStart(text: []const u8) ?u64 {
+    if (text.len == 0 or text[0] < '0' or text[0] > '9') return null;
+    var value: u64 = 0;
+    for (text) |c| {
+        if (c < '0' or c > '9') break;
+        value = value *| 10 +| (c - '0');
+    }
+    return value;
+}
+
+/// Read the start of a small text file into `buf`; the bytes read.
+fn readSmallFile(path: []const u8, buf: []u8) []const u8 {
+    const fd = openRead(path) catch return buf[0..0];
+    defer closeFd(fd);
+    var filled: usize = 0;
+    while (filled < buf.len) {
+        const n = readFd(fd, buf.ptr + filled, buf.len - filled);
+        if (n == 0) break;
+        filled += n;
+    }
+    return buf[0..filled];
+}
+
+/// Physical memory that new processes can use without pushing the machine
+/// into swap, in bytes; 0 when the system does not say.
+///
+/// Linux: `MemAvailable` of /proc/meminfo, and no more than the headroom of
+/// the cgroup v2 memory limit at /sys/fs/cgroup when there is one (a
+/// container). Windows: available physical memory. macOS: free plus inactive
+/// pages.
+pub fn availableMemoryBytes() u64 {
+    if (native_os == .windows) {
+        var status: MEMORYSTATUSEX = .{};
+        if (kernel32.GlobalMemoryStatusEx(&status) == FALSE) return 0;
+        return status.ullAvailPhys;
+    }
+    if (native_os == .linux) {
+        var buf: [4096]u8 = undefined;
+        var available = procKilobytes(readSmallFile("/proc/meminfo", &buf), "MemAvailable") orelse return 0;
+        var limit_buf: [64]u8 = undefined;
+        var usage_buf: [64]u8 = undefined;
+        if (decimalAtStart(readSmallFile("/sys/fs/cgroup/memory.max", &limit_buf))) |limit| {
+            const usage = decimalAtStart(readSmallFile("/sys/fs/cgroup/memory.current", &usage_buf)) orelse 0;
+            available = @min(available, limit -| usage);
+        }
+        return available;
+    }
+    if (native_os == .macos) {
+        const host = posix.mach_host_self();
+        var page_size: usize = 0;
+        if (posix.host_page_size(host, &page_size) != 0) return 0;
+        var statistics: posix.VmStatistics64 = .{};
+        var count: u32 = @sizeOf(posix.VmStatistics64) / @sizeOf(u32);
+        if (posix.host_statistics64(host, posix.HOST_VM_INFO64, &statistics, &count) != 0) return 0;
+        return (@as(u64, statistics.free_count) + statistics.inactive_count) * page_size;
+    }
+    return 0;
+}
+
+/// The resident memory of a running process, in bytes: its peak so far where
+/// the system keeps one (Linux `VmHWM`, Windows peak working set), its current
+/// resident size on macOS. 0 when the process has exited or the system does
+/// not say. The caller must still own the process (not yet waited for), or the
+/// pid may belong to another process.
+pub fn processResidentBytes(process: process_t) u64 {
+    if (native_os == .windows) {
+        var counters: PROCESS_MEMORY_COUNTERS = .{};
+        if (kernel32.K32GetProcessMemoryInfo(process, &counters, @sizeOf(PROCESS_MEMORY_COUNTERS)) == FALSE) return 0;
+        return counters.PeakWorkingSetSize;
+    }
+    if (native_os == .linux) {
+        if (process <= 0) return 0;
+        var path_buf: [32]u8 = undefined;
+        const prefix = "/proc/";
+        const suffix = "/status";
+        @memcpy(path_buf[0..prefix.len], prefix);
+        var len: usize = prefix.len;
+        var digits: [12]u8 = undefined;
+        var digit_count: usize = 0;
+        var pid: u32 = @intCast(process);
+        while (pid > 0) : (pid /= 10) {
+            digits[digit_count] = @intCast('0' + pid % 10);
+            digit_count += 1;
+        }
+        while (digit_count > 0) {
+            digit_count -= 1;
+            path_buf[len] = digits[digit_count];
+            len += 1;
+        }
+        @memcpy(path_buf[len..][0..suffix.len], suffix);
+        len += suffix.len;
+        var buf: [4096]u8 = undefined;
+        return procKilobytes(readSmallFile(path_buf[0..len], &buf), "VmHWM") orelse 0;
+    }
+    if (native_os == .macos) {
+        var info: posix.RusageInfoV0 = .{};
+        if (posix.proc_pid_rusage(process, 0, &info) != 0) return 0;
+        return info.ri_resident_size;
+    }
+    return 0;
+}
+
+test "proc text files: kilobyte lines and leading numbers" {
+    const std = @import("std");
+    const meminfo = "MemTotal:       16230620 kB\nMemFree:          812340 kB\nMemAvailable:   15322100 kB\nBuffers:           30200 kB\n";
+    try std.testing.expectEqual(@as(?u64, 15322100 * 1024), procKilobytes(meminfo, "MemAvailable"));
+    try std.testing.expectEqual(@as(?u64, 16230620 * 1024), procKilobytes(meminfo, "MemTotal"));
+    // A name that is only the start of a line's name does not match it.
+    try std.testing.expectEqual(@as(?u64, null), procKilobytes(meminfo, "Mem"));
+    try std.testing.expectEqual(@as(?u64, null), procKilobytes(meminfo, "SwapFree"));
+    const status = "Name:\tsig\nVmPeak:\t 9000000 kB\nVmHWM:\t  5300000 kB\nVmRSS:\t  120000 kB\n";
+    try std.testing.expectEqual(@as(?u64, 5300000 * 1024), procKilobytes(status, "VmHWM"));
+    // The status of a zombie has no Vm lines.
+    try std.testing.expectEqual(@as(?u64, null), procKilobytes("Name:\tsig\nState:\tZ (zombie)\n", "VmHWM"));
+    try std.testing.expectEqual(@as(?u64, 8589934592), decimalAtStart("8589934592\n"));
+    try std.testing.expectEqual(@as(?u64, null), decimalAtStart("max\n"));
+    try std.testing.expectEqual(@as(?u64, null), decimalAtStart(""));
+}
+
+test "memory accounting: this machine has available memory" {
+    const std = @import("std");
+    if (native_os != .windows and native_os != .linux and native_os != .macos) return;
+    const available = availableMemoryBytes();
+    try std.testing.expect(available > 16 * 1024 * 1024);
+    try std.testing.expect(available < 1 << 60);
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
