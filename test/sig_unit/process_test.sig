@@ -141,21 +141,24 @@ test "Command_Buffer: fill to MAX_CMD_ARGS" {
     try testing.expectError(error.CapacityExceeded, cmd.appendArg("overflow"));
 }
 
-test "Command_Buffer: arg at exact MAX_ARG_LEN boundary" {
-    var cmd: sig_process.Command_Buffer = .{};
-    var big_arg: [sig_process.MAX_ARG_LEN]u8 = undefined;
-    for (&big_arg) |*b| b.* = 'A';
+test "Command_Buffer: one argument can take the whole pool but its NUL" {
+    // The longest single argument is not public (sizing per-argument storage
+    // with it would take the whole pool per argument): MAX_CMD_BYTES - 1.
+    const longest = sig_process.MAX_CMD_BYTES - 1;
+    const S = struct {
+        var cmd: sig_process.Command_Buffer = .{};
+        var cmd2: sig_process.Command_Buffer = .{};
+        var big_arg: [longest + 1]u8 = undefined;
+    };
+    for (&S.big_arg) |*b| b.* = 'A';
 
-    // Exactly MAX_ARG_LEN should succeed
-    try cmd.appendArg(&big_arg);
-    try testing.expectEqual(@as(usize, 1), cmd.arg_count);
-    try testing.expectEqual(sig_process.MAX_ARG_LEN, cmd.getArg(0).len);
+    // Exactly the longest argument succeeds
+    try S.cmd.appendArg(S.big_arg[0..longest]);
+    try testing.expectEqual(@as(usize, 1), S.cmd.arg_count);
+    try testing.expectEqual(@as(usize, longest), S.cmd.getArg(0).len);
 
-    // One byte over should fail
-    var cmd2: sig_process.Command_Buffer = .{};
-    var too_big: [sig_process.MAX_ARG_LEN + 1]u8 = undefined;
-    for (&too_big) |*b| b.* = 'B';
-    try testing.expectError(error.BufferTooSmall, cmd2.appendArg(&too_big));
+    // One byte over fails
+    try testing.expectError(error.BufferTooSmall, S.cmd2.appendArg(&S.big_arg));
 }
 
 test "Command_Buffer: setCwd round-trip" {

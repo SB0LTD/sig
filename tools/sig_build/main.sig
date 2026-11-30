@@ -6571,24 +6571,44 @@ pub const Runner_Args = struct {
 
 // ── CLI configuration ────────────────────────────────────────────────────────
 
-/// Parsed CLI configuration from user arguments (argv[7+]).
-/// All fields are stack-allocated.
+/// The steps `sig build` was asked for, each distinct name once, in the order
+/// first given. A step name is at most NAME_BUF_SIZE bytes (the registry
+/// refuses longer ones) and a build has at most MAX_STEPS steps, so a request
+/// naming more distinct steps names one that cannot exist. Those two bounds
+/// size the name pool: any request that can succeed fits.
 pub const Requested_Step_List = struct {
-    names: [32][NAME_BUF_SIZE]u8 = undefined,
-    name_lens: [32]u8 = @splat(0),
+    pub const POOL_BYTES = MAX_STEPS * NAME_BUF_SIZE;
+
+    /// A name in the pool. Names are not empty, so one starts before POOL_BYTES.
+    pub const Name_Ref = struct {
+        offset: std.math.IntFittingRange(0, POOL_BYTES - 1) = 0,
+        len: std.math.IntFittingRange(0, NAME_BUF_SIZE) = 0,
+    };
+
+    bytes: [POOL_BYTES]u8 = undefined,
+    bytes_len: usize = 0,
+    refs: [MAX_STEPS]Name_Ref = undefined,
     count: usize = 0,
 
+    /// Add `name` unless it is already requested. Errors: BufferTooSmall for
+    /// an empty name or one longer than NAME_BUF_SIZE; CapacityExceeded for a
+    /// distinct name beyond MAX_STEPS.
     pub fn push(self: *Requested_Step_List, name: []const u8) SigError!void {
-        if (self.count >= self.names.len) return error.CapacityExceeded;
         if (name.len == 0 or name.len > NAME_BUF_SIZE) return error.BufferTooSmall;
-        @memcpy(self.names[self.count][0..name.len], name);
-        self.name_lens[self.count] = @intCast(name.len);
+        for (0..self.count) |index| {
+            if (sig_mem.eql(u8, self.get(index), name)) return;
+        }
+        if (self.count >= MAX_STEPS) return error.CapacityExceeded;
+        // Cannot fail: fewer than MAX_STEPS names of at most NAME_BUF_SIZE bytes.
+        @memcpy(self.bytes[self.bytes_len..][0..name.len], name);
+        self.refs[self.count] = .{ .offset = @intCast(self.bytes_len), .len = @intCast(name.len) };
+        self.bytes_len += name.len;
         self.count += 1;
     }
 
     pub fn get(self: *const Requested_Step_List, index: usize) []const u8 {
-        const len: usize = self.name_lens[index];
-        return self.names[index][0..len];
+        const ref = self.refs[index];
+        return self.bytes[ref.offset..][0..ref.len];
     }
 };
 
@@ -6695,6 +6715,608 @@ pub const Cli_Config = struct {
     max_rss: ?u64 = null,
 };
 
+// ── User arguments: parsed by the runner, forwarded to the build host ────────
+//
+// The runner and the build host parse the user's arguments with the same
+// function, and the runner forwards what it parsed with appendHostCommand.
+// Every argument fits or is refused with a message that names the limit it
+// exceeds; none is dropped.
+
+/// The longest user argument `sig build` takes: a PATH_BUF_SIZE path after
+/// the longest option name that carries one in the same argument. A step name
+/// is at most NAME_BUF_SIZE bytes and a -D option 2 + NAME_BUF_SIZE + 1 +
+/// VALUE_BUF_SIZE.
+pub const MAX_USER_ARG_LEN = "--self-test-runner=".len + PATH_BUF_SIZE;
+/// The argv decode buffer (Windows decodes each argument into it): the
+/// longest argument and its NUL.
+pub const ARGV_BUF_SIZE = MAX_USER_ARG_LEN + 1;
+
+comptime {
+    if (2 + NAME_BUF_SIZE + 1 + VALUE_BUF_SIZE > MAX_USER_ARG_LEN) @compileError("a -D option must fit the argv decode buffer");
+}
+
+/// Who parses: `--summary` is the runner's; `--self-test-runner=` is what the
+/// runner passes the build host.
+pub const Arg_Role = enum { runner, host };
+
+pub const Arg_Error = error{ArgumentRefused};
+
+/// Why the arguments were refused, naming the limit.
+pub const Arg_Problem = struct {
+    buf: [1024]u8 = undefined,
+    len: usize = 0,
+
+    pub fn text(self: *const Arg_Problem) []const u8 {
+        return self.buf[0..self.len];
+    }
+
+    /// Record the message and return the refusal.
+    pub fn refuse(self: *Arg_Problem, comptime fmt: []const u8, args: anytype) Arg_Error {
+        if (sig_fmt.bufPrint(&self.buf, fmt, args)) |msg| {
+            self.len = msg.len;
+        } else |_| {
+            // Values in messages are clipped, so this is not reached;
+            // the format still says what was refused.
+            const n = @min(fmt.len, self.buf.len);
+            @memcpy(self.buf[0..n], fmt[0..n]);
+            self.len = n;
+        }
+        return error.ArgumentRefused;
+    }
+};
+
+/// At most 128 bytes of a user value, for a message that also gives its length.
+fn clipped(value: []const u8) []const u8 {
+    return value[0..@min(value.len, 128)];
+}
+
+fn nextUserArg(args_it: anytype, problem: *Arg_Problem) Arg_Error!?[:0]const u8 {
+    // Only Windows decodes, into an ARGV_BUF_SIZE buffer.
+    return args_it.next() catch return problem.refuse(
+        "an argument is longer than {d} bytes, the longest sig build takes (a {d}-byte path after its option name, PATH_BUF_SIZE)",
+        .{ MAX_USER_ARG_LEN, PATH_BUF_SIZE },
+    );
+}
+
+fn optionValue(args_it: anytype, option: []const u8, problem: *Arg_Problem) Arg_Error![]const u8 {
+    return (try nextUserArg(args_it, problem)) orelse return problem.refuse("{s} needs a value", .{option});
+}
+
+/// Store a -D option, or --search-prefix / --Sig-lib-dir as one
+/// (`spelled` is how the user wrote the option: "-D" or "--").
+fn putOption(config: *Cli_Config, spelled: []const u8, name: []const u8, value: []const u8, problem: *Arg_Problem) Arg_Error!void {
+    if (name.len == 0) return problem.refuse("-D needs an option name: -D<name>=<value> or -D<name>", .{});
+    if (name.len > NAME_BUF_SIZE) {
+        return problem.refuse("option name '{s}' is {d} bytes: option names are at most {d} bytes (NAME_BUF_SIZE)", .{ clipped(name), name.len, NAME_BUF_SIZE });
+    }
+    if (value.len > VALUE_BUF_SIZE) {
+        return problem.refuse("the value of {s}{s} is {d} bytes: option values are at most {d} bytes (VALUE_BUF_SIZE)", .{ spelled, name, value.len, VALUE_BUF_SIZE });
+    }
+    config.options.put(name, value) catch
+        return problem.refuse("more than {d} different -D options: a build takes at most {d} (MAX_OPTIONS)", .{ MAX_OPTIONS, MAX_OPTIONS });
+}
+
+fn storePath(dest: *[PATH_BUF_SIZE]u8, dest_len: *usize, value: []const u8, option: []const u8, problem: *Arg_Problem) Arg_Error!void {
+    if (value.len == 0) return problem.refuse("{s} needs a path", .{option});
+    if (value.len > PATH_BUF_SIZE) {
+        return problem.refuse("the {s} path is {d} bytes: paths are at most {d} bytes (PATH_BUF_SIZE)", .{ option, value.len, PATH_BUF_SIZE });
+    }
+    @memcpy(dest[0..value.len], value);
+    dest_len.* = value.len;
+}
+
+/// Parse `sig build`'s user arguments (argv[7..]) into `config`: step names,
+/// -D options, -j and the long options of `role`. `args_it.next()` returns
+/// `SigError!?[:0]const u8`, as sig.process.Argv_Iterator does. A repeated
+/// step name counts once.
+pub fn parseUserArgs(role: Arg_Role, args_it: anytype, config: *Cli_Config, problem: *Arg_Problem) Arg_Error!void {
+    while (try nextUserArg(args_it, problem)) |arg| {
+        if (arg.len >= 2 and arg[0] == '-' and arg[1] == 'D') {
+            // -Dname=value, or -Dname for "true".
+            const rest = arg[2..];
+            if (sig_mem.indexOfScalar(u8, rest, '=')) |eq| {
+                try putOption(config, "-D", rest[0..eq], rest[eq + 1 ..], problem);
+            } else {
+                try putOption(config, "-D", rest, "true", problem);
+            }
+        } else if (arg.len >= 2 and arg[0] == '-' and arg[1] == 'j') {
+            // -jN or -j N
+            const count: []const u8 = if (arg.len > 2) arg[2..] else try optionValue(args_it, "-j", problem);
+            config.thread_count = sig_fmt.parseInt(usize, count, 10) catch
+                return problem.refuse("invalid thread count: '{s}'", .{clipped(count)});
+        } else if (sig_mem.eql(u8, arg, "--verbose")) {
+            config.verbose = true;
+        } else if (sig_mem.eql(u8, arg, "--help")) {
+            config.help = true;
+        } else if (sig_mem.eql(u8, arg, "--benchmark")) {
+            config.benchmark = true;
+        } else if (sig_mem.eql(u8, arg, "--keep-going")) {
+            config.keep_going = true;
+        } else if (sig_mem.eql(u8, arg, "--self-test") or sig_mem.startsWith(u8, arg, "--self-test=")) {
+            // --self-test=<compiler> rebuilds the runner with that compiler.
+            config.self_test = true;
+            if (parseLongOptionValue(arg)) |value| {
+                try storePath(&config.self_test_compiler, &config.self_test_compiler_len, value, "--self-test", problem);
+            }
+        } else if (role == .host and sig_mem.startsWith(u8, arg, "--self-test-runner=")) {
+            const value = arg["--self-test-runner=".len..];
+            try storePath(&config.self_test_runner, &config.self_test_runner_len, value, "--self-test-runner", problem);
+        } else if (sig_mem.eql(u8, arg, "--prefix")) {
+            const value = try optionValue(args_it, "--prefix", problem);
+            try storePath(&config.install_prefix, &config.install_prefix_len, value, "--prefix", problem);
+        } else if (sig_mem.eql(u8, arg, "--maxrss") or sig_mem.startsWith(u8, arg, "--maxrss=")) {
+            // The memory budget of parallel steps: --maxrss <n> or --maxrss=<n>.
+            const value = parseLongOptionValue(arg) orelse
+                try optionValue(args_it, "--maxrss", problem);
+            config.max_rss = memory_budget.parseByteSize(value) orelse
+                return problem.refuse("invalid --maxrss '{s}': expected bytes with an optional K, M, G or T suffix (0 = no limit)", .{clipped(value)});
+        } else if (sig_mem.eql(u8, arg, "--search-prefix")) {
+            // Stored as an option for LLVM discovery steps.
+            try putOption(config, "--", "search-prefix", try optionValue(args_it, "--search-prefix", problem), problem);
+        } else if (sig_mem.eql(u8, arg, "--Sig-lib-dir")) {
+            try putOption(config, "--", "Sig-lib-dir", try optionValue(args_it, "--Sig-lib-dir", problem), problem);
+        } else if (role == .runner and sig_mem.eql(u8, arg, "--summary")) {
+            // Accepted for compatibility: the native runner always prints its
+            // bounded summary.
+            _ = try optionValue(args_it, "--summary", problem);
+        } else if (arg.len >= 2 and arg[0] == '-' and arg[1] == '-') {
+            return problem.refuse("unknown option: '{s}'", .{clipped(arg)});
+        } else {
+            // Positional argument: a step name.
+            config.requested_steps.push(arg) catch |err| return switch (err) {
+                error.CapacityExceeded => problem.refuse("more than {d} different steps requested: a build has at most {d} steps (MAX_STEPS)", .{ MAX_STEPS, MAX_STEPS }),
+                else => if (arg.len == 0)
+                    problem.refuse("an empty step name", .{})
+                else
+                    problem.refuse("step name '{s}' is {d} bytes: step names are at most {d} bytes (NAME_BUF_SIZE), so no step has it", .{ clipped(arg), arg.len, NAME_BUF_SIZE }),
+            };
+        }
+    }
+}
+
+/// `value` in decimal, in `buf`.
+fn decimal(buf: *[20]u8, value: u64) []const u8 {
+    var rest = value;
+    var start: usize = buf.len;
+    while (true) {
+        start -= 1;
+        buf[start] = @intCast('0' + rest % 10);
+        rest /= 10;
+        if (rest == 0) break;
+    }
+    return buf[start..];
+}
+
+fn hostArg(cmd: *Command_Buffer, parts: []const []const u8, problem: *Arg_Problem) Arg_Error!void {
+    cmd.appendArgParts(parts) catch return problem.refuse(
+        "the build host command does not fit: it holds {d} arguments in {d} bytes, and a command holds at most {d} arguments in {d} bytes with a NUL after each (sig.process MAX_CMD_ARGS, MAX_CMD_BYTES); ask for fewer steps or options in one sig build",
+        .{ cmd.arg_count, cmd.bytes_len, sig_process.MAX_CMD_ARGS, sig_process.MAX_CMD_BYTES },
+    );
+}
+
+/// The build host's command: the seven fixed arguments of the runner
+/// protocol, the host binary first, then everything parseUserArgs put in
+/// `config`, written so that the host parses it back to the same
+/// configuration. A command that does not fit is refused, naming the limit.
+pub fn appendHostCommand(
+    cmd: *Command_Buffer,
+    host_binary: []const u8,
+    runner_args: *const Runner_Args,
+    config: *const Cli_Config,
+    problem: *Arg_Problem,
+) Arg_Error!void {
+    try hostArg(cmd, &.{host_binary}, problem);
+    try hostArg(cmd, &.{runner_args.compiler_path[0..runner_args.compiler_path_len]}, problem);
+    try hostArg(cmd, &.{runner_args.sig_lib_dir[0..runner_args.sig_lib_dir_len]}, problem);
+    try hostArg(cmd, &.{runner_args.build_root[0..runner_args.build_root_len]}, problem);
+    try hostArg(cmd, &.{runner_args.local_cache_dir[0..runner_args.local_cache_dir_len]}, problem);
+    try hostArg(cmd, &.{runner_args.global_cache_dir[0..runner_args.global_cache_dir_len]}, problem);
+    try hostArg(cmd, &.{runner_args.build_file[0..runner_args.build_file_len]}, problem);
+
+    for (0..config.requested_steps.count) |index| {
+        try hostArg(cmd, &.{config.requested_steps.get(index)}, problem);
+    }
+    for (&config.options.entries) |*entry| {
+        if (!entry.occupied) continue;
+        try hostArg(cmd, &.{ "-D", entry.key_buf[0..entry.key_len], "=", entry.val_buf[0..entry.val_len] }, problem);
+    }
+
+    var number: [20]u8 = undefined;
+    if (config.thread_count > 0) try hostArg(cmd, &.{ "-j", decimal(&number, config.thread_count) }, problem);
+    if (config.verbose) try hostArg(cmd, &.{"--verbose"}, problem);
+    if (config.benchmark) try hostArg(cmd, &.{"--benchmark"}, problem);
+    if (config.keep_going) try hostArg(cmd, &.{"--keep-going"}, problem);
+    if (config.help) try hostArg(cmd, &.{"--help"}, problem);
+    if (config.self_test) {
+        if (config.self_test_compiler_len > 0) {
+            try hostArg(cmd, &.{ "--self-test=", config.self_test_compiler[0..config.self_test_compiler_len] }, problem);
+        } else {
+            try hostArg(cmd, &.{"--self-test"}, problem);
+        }
+        // The host compares against the runner binary, not its own image.
+        if (runner_args.runner_binary_len > 0) {
+            try hostArg(cmd, &.{ "--self-test-runner=", runner_args.runner_binary[0..runner_args.runner_binary_len] }, problem);
+        }
+    }
+    if (config.install_prefix_len > 0) {
+        try hostArg(cmd, &.{"--prefix"}, problem);
+        try hostArg(cmd, &.{config.install_prefix[0..config.install_prefix_len]}, problem);
+    }
+    if (config.max_rss) |max_rss| try hostArg(cmd, &.{ "--maxrss=", decimal(&number, max_rss) }, problem);
+}
+
+/// Refuse a command the operating system would refuse, naming its limit.
+/// With `windows`, the limit is CreateProcessW's command line; elsewhere it is
+/// the Command_Buffer's own MAX_CMD_BYTES (Linux's ARG_MAX floor), already
+/// enforced while the command was built.
+pub fn checkCommandLine(cmd: *const Command_Buffer, windows: bool, problem: *Arg_Problem) Arg_Error!void {
+    if (!windows) return;
+    const units = sig_process.windowsCommandLineUnits(cmd);
+    if (units < sig_process.WINDOWS_MAX_COMMAND_LINE) return;
+    return problem.refuse(
+        "the build host command line is {d} UTF-16 units ({d} arguments): Windows CreateProcessW takes at most {d} including the terminating NUL; ask for fewer steps or options in one sig build",
+        .{ units, cmd.arg_count, sig_process.WINDOWS_MAX_COMMAND_LINE },
+    );
+}
+
+/// The argument-path tests: user arguments as the runner's argv gives them,
+/// the runner's and the host's configurations, and the host command between
+/// them. Static: together they are far larger than a test's stack.
+const Arg_Test = struct {
+    var runner: Cli_Config = .{};
+    var host: Cli_Config = .{};
+    var cmd: Command_Buffer = .{};
+    var runner_args: Runner_Args = .{};
+    var text: [256 * 1024]u8 = undefined;
+    var text_len: usize = 0;
+    var args: [4096][:0]const u8 = undefined;
+    var arg_count: usize = 0;
+    var problem: Arg_Problem = .{};
+
+    /// argv as an iterator: next() as sig.process.Argv_Iterator has it.
+    const Argv = struct {
+        args: []const [:0]const u8,
+        index: usize = 0,
+        /// Fails as Windows decoding does on an argument longer than its buffer.
+        fail_at: ?usize = null,
+
+        fn next(self: *Argv) SigError!?[:0]const u8 {
+            if (self.fail_at == self.index) return error.BufferTooSmall;
+            if (self.index >= self.args.len) return null;
+            defer self.index += 1;
+            return self.args[self.index];
+        }
+    };
+
+    /// The user arguments of the host command, as the host's argv gives them.
+    const Host_Argv = struct {
+        index: usize = 7,
+
+        fn next(self: *Host_Argv) SigError!?[:0]const u8 {
+            if (self.index >= cmd.arg_count) return null;
+            defer self.index += 1;
+            return cmd.getArgZ(self.index);
+        }
+    };
+
+    fn reset() void {
+        runner = .{};
+        host = .{};
+        cmd = .{};
+        text_len = 0;
+        arg_count = 0;
+        problem = .{};
+        runner_args = .{};
+        const fixed = [_]struct { []u8, *usize, []const u8 }{
+            .{ &runner_args.runner_binary, &runner_args.runner_binary_len, "/sig/lib/build_runner" },
+            .{ &runner_args.compiler_path, &runner_args.compiler_path_len, "/sig/bin/sig" },
+            .{ &runner_args.sig_lib_dir, &runner_args.sig_lib_dir_len, "/sig/lib" },
+            .{ &runner_args.build_root, &runner_args.build_root_len, "/project" },
+            .{ &runner_args.local_cache_dir, &runner_args.local_cache_dir_len, "/project/.sig-cache" },
+            .{ &runner_args.global_cache_dir, &runner_args.global_cache_dir_len, "/home/.cache/sig" },
+            .{ &runner_args.build_file, &runner_args.build_file_len, "/project/build.sig" },
+        };
+        for (fixed) |field| {
+            @memcpy(field[0][0..field[2].len], field[2]);
+            field[1].* = field[2].len;
+        }
+    }
+
+    /// Append one user argument.
+    fn add(comptime fmt: []const u8, values: anytype) !void {
+        const arg = try sig_fmt.bufPrint(text[text_len..], fmt, values);
+        text[text_len + arg.len] = 0;
+        args[arg_count] = text[text_len..][0..arg.len :0];
+        arg_count += 1;
+        text_len += arg.len + 1;
+    }
+
+    /// An argument of `len` copies of `fill` after `prefix`.
+    fn addFilled(prefix: []const u8, fill: u8, len: usize) !void {
+        const total = prefix.len + len;
+        @memcpy(text[text_len..][0..prefix.len], prefix);
+        @memset(text[text_len + prefix.len ..][0..len], fill);
+        text[text_len + total] = 0;
+        args[arg_count] = text[text_len..][0..total :0];
+        arg_count += 1;
+        text_len += total + 1;
+    }
+
+    /// `n` as four decimal digits (sig.fmt has no width).
+    fn digits(n: usize) [4]u8 {
+        return .{ @intCast('0' + n / 1000 % 10), @intCast('0' + n / 100 % 10), @intCast('0' + n / 10 % 10), @intCast('0' + n % 10) };
+    }
+
+    fn parseRunner() Arg_Error!void {
+        var argv: Argv = .{ .args = args[0..arg_count] };
+        return parseUserArgs(.runner, &argv, &runner, &problem);
+    }
+
+    /// Parse as the runner, build the host command, parse it as the host.
+    fn parseAndForward() !void {
+        parseRunner() catch return unexpected();
+        appendHostCommand(&cmd, "/project/.sig-cache/build_sig_host", &runner_args, &runner, &problem) catch return unexpected();
+        var argv: Host_Argv = .{};
+        parseUserArgs(.host, &argv, &host, &problem) catch return unexpected();
+    }
+
+    fn unexpected() error{TestUnexpectedResult} {
+        std.debug.print("refused: {s}\n", .{problem.text()});
+        return error.TestUnexpectedResult;
+    }
+
+    /// The runner refuses the arguments with a message that contains `needle`.
+    fn expectRefused(needle: []const u8) !void {
+        try std.testing.expectError(error.ArgumentRefused, parseRunner());
+        try expectProblem(needle);
+    }
+
+    fn expectProblem(needle: []const u8) !void {
+        if (std.mem.indexOf(u8, problem.text(), needle) == null) {
+            std.debug.print("message without '{s}': {s}\n", .{ needle, problem.text() });
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    /// The host's configuration is the runner's.
+    fn expectHostSeesRunner() !void {
+        const testing = std.testing;
+        try testing.expectEqual(runner.requested_steps.count, host.requested_steps.count);
+        for (0..runner.requested_steps.count) |index| {
+            try testing.expectEqualStrings(runner.requested_steps.get(index), host.requested_steps.get(index));
+        }
+        try testing.expectEqual(runner.options.len, host.options.len);
+        for (&runner.options.entries) |*entry| {
+            if (!entry.occupied) continue;
+            const value = host.options.getValue(entry.key_buf[0..entry.key_len]) orelse return error.TestUnexpectedResult;
+            try testing.expectEqualStrings(entry.val_buf[0..entry.val_len], value);
+        }
+        try testing.expectEqual(runner.thread_count, host.thread_count);
+        try testing.expectEqual(runner.verbose, host.verbose);
+        try testing.expectEqual(runner.benchmark, host.benchmark);
+        try testing.expectEqual(runner.keep_going, host.keep_going);
+        try testing.expectEqual(runner.help, host.help);
+        try testing.expectEqual(runner.self_test, host.self_test);
+        try testing.expectEqual(runner.max_rss, host.max_rss);
+        try testing.expectEqualStrings(runner.install_prefix[0..runner.install_prefix_len], host.install_prefix[0..host.install_prefix_len]);
+        try testing.expectEqualStrings(runner.self_test_compiler[0..runner.self_test_compiler_len], host.self_test_compiler[0..host.self_test_compiler_len]);
+        if (runner.self_test) {
+            try testing.expectEqualStrings(runner_args.runner_binary[0..runner_args.runner_binary_len], host.self_test_runner[0..host.self_test_runner_len]);
+        }
+    }
+};
+
+test "requested steps: 33 and MAX_STEPS names reach the build host intact; repeats count once" {
+    const testing = std.testing;
+    for ([_]usize{ 33, MAX_STEPS }) |count| {
+        Arg_Test.reset();
+        for (0..count) |index| try Arg_Test.add("step-{s}", .{&Arg_Test.digits(index)});
+        // Every name again, and the first a third time.
+        for (0..count) |index| try Arg_Test.add("step-{s}", .{&Arg_Test.digits(index)});
+        try Arg_Test.add("step-0000", .{});
+        try Arg_Test.parseAndForward();
+
+        try testing.expectEqual(count, Arg_Test.runner.requested_steps.count);
+        try testing.expectEqual(7 + count, Arg_Test.cmd.arg_count);
+        for (0..count) |index| {
+            var name_buf: [16]u8 = undefined;
+            const name = try sig_fmt.bufPrint(&name_buf, "step-{s}", .{&Arg_Test.digits(index)});
+            try testing.expectEqualStrings(name, Arg_Test.runner.requested_steps.get(index));
+            try testing.expectEqualStrings(name, Arg_Test.cmd.getArg(7 + index));
+        }
+        try testing.expectEqualStrings("/project/.sig-cache/build_sig_host", Arg_Test.cmd.getArg(0));
+        try testing.expectEqualStrings("/project/build.sig", Arg_Test.cmd.getArg(6));
+        try Arg_Test.expectHostSeesRunner();
+    }
+}
+
+test "requested steps: more distinct names than MAX_STEPS, empty and overlong names are refused, naming the limit" {
+    const testing = std.testing;
+    Arg_Test.reset();
+    for (0..MAX_STEPS + 1) |index| try Arg_Test.add("s{d}", .{index});
+    try Arg_Test.expectRefused("at most 1024 steps (MAX_STEPS)");
+
+    Arg_Test.reset();
+    try Arg_Test.addFilled("", 'n', NAME_BUF_SIZE + 1);
+    try Arg_Test.expectRefused("65 bytes: step names are at most 64 bytes (NAME_BUF_SIZE)");
+
+    Arg_Test.reset();
+    try Arg_Test.add("", .{});
+    try Arg_Test.expectRefused("empty step name");
+
+    // The pool holds MAX_STEPS names of NAME_BUF_SIZE bytes exactly.
+    const S = struct {
+        var list: Requested_Step_List = .{};
+        var name: [NAME_BUF_SIZE]u8 = undefined;
+    };
+    S.list = .{};
+    for (0..MAX_STEPS) |index| {
+        @memset(&S.name, 'x');
+        _ = try sig_fmt.bufPrint(&S.name, "{d}", .{index});
+        try S.list.push(&S.name);
+    }
+    try testing.expectEqual(Requested_Step_List.POOL_BYTES, S.list.bytes_len);
+    try S.list.push(&S.name); // a repeat still fits
+    try testing.expectEqual(@as(usize, MAX_STEPS), S.list.count);
+    @memset(&S.name, 'y');
+    try testing.expectError(error.CapacityExceeded, S.list.push(&S.name));
+    @memset(&S.name, 'x');
+    _ = try sig_fmt.bufPrint(&S.name, "{d}", .{MAX_STEPS - 1});
+    try testing.expectEqualSlices(u8, &S.name, S.list.get(MAX_STEPS - 1));
+}
+
+test "forwarding: steps, every -D option and every flag reach the build host together" {
+    const testing = std.testing;
+    Arg_Test.reset();
+    // With the old 256-argument command, 1024 steps left no room: options and
+    // flags were dropped without a word.
+    for (0..MAX_STEPS) |index| try Arg_Test.add("step-{d}", .{index});
+    for (0..MAX_OPTIONS - 2) |index| {
+        // A 200-byte value ending in its index.
+        var value: [200]u8 = undefined;
+        @memset(&value, 'v');
+        value[196..200].* = Arg_Test.digits(index);
+        try Arg_Test.add("-Dopt-{d}={s}", .{ index, &value });
+    }
+    try Arg_Test.add("-Dfeature", .{}); // "true"
+    try Arg_Test.add("--search-prefix", .{});
+    try Arg_Test.add("/opt/llvm", .{});
+    try Arg_Test.add("-j", .{});
+    try Arg_Test.add("12", .{});
+    try Arg_Test.add("--verbose", .{});
+    try Arg_Test.add("--keep-going", .{});
+    try Arg_Test.add("--benchmark", .{});
+    try Arg_Test.add("--help", .{});
+    try Arg_Test.add("--prefix", .{});
+    try Arg_Test.add("/install/prefix", .{});
+    try Arg_Test.add("--self-test=/other/sig", .{});
+    try Arg_Test.add("--maxrss", .{});
+    try Arg_Test.add("3G", .{});
+    try Arg_Test.add("--summary", .{}); // the runner's: accepted and not forwarded
+    try Arg_Test.add("all", .{});
+    try Arg_Test.parseAndForward();
+
+    try testing.expectEqual(@as(usize, MAX_OPTIONS), Arg_Test.runner.options.len);
+    try testing.expectEqualStrings("true", Arg_Test.host.options.getValue("feature").?);
+    try testing.expectEqualStrings("/opt/llvm", Arg_Test.host.options.getValue("search-prefix").?);
+    const last = Arg_Test.host.options.getValue("opt-253").?;
+    try testing.expectEqual(@as(usize, 200), last.len);
+    try testing.expectEqualStrings("0253", last[196..]);
+    try testing.expectEqual(@as(usize, 12), Arg_Test.host.thread_count);
+    try testing.expect(Arg_Test.host.verbose and Arg_Test.host.keep_going and Arg_Test.host.benchmark and Arg_Test.host.help);
+    try testing.expectEqual(@as(?u64, 3 * 1024 * 1024 * 1024), Arg_Test.host.max_rss);
+    try testing.expectEqualStrings("/install/prefix", Arg_Test.host.install_prefix[0..Arg_Test.host.install_prefix_len]);
+    try testing.expectEqualStrings("/other/sig", Arg_Test.host.self_test_compiler[0..Arg_Test.host.self_test_compiler_len]);
+    try Arg_Test.expectHostSeesRunner();
+
+    // About 65 KB of arguments: within the command, over Windows's command line.
+    try checkCommandLine(&Arg_Test.cmd, false, &Arg_Test.problem);
+    try testing.expectError(error.ArgumentRefused, checkCommandLine(&Arg_Test.cmd, true, &Arg_Test.problem));
+    try Arg_Test.expectProblem("Windows CreateProcessW takes at most 32767 including the terminating NUL");
+}
+
+test "forwarding: a host command beyond the Command_Buffer is refused, naming the limit" {
+    Arg_Test.reset();
+    // The longest names and options of all: about 150 KB in all.
+    for (0..MAX_STEPS) |index| {
+        var name: [NAME_BUF_SIZE]u8 = undefined;
+        @memset(&name, 's');
+        name[NAME_BUF_SIZE - 4 ..][0..4].* = Arg_Test.digits(index);
+        try Arg_Test.add("{s}", .{&name});
+    }
+    for (0..MAX_OPTIONS) |index| {
+        var key: [NAME_BUF_SIZE]u8 = undefined;
+        @memset(&key, 'k');
+        key[NAME_BUF_SIZE - 4 ..][0..4].* = Arg_Test.digits(index);
+        var value: [VALUE_BUF_SIZE]u8 = undefined;
+        @memset(&value, 'v');
+        try Arg_Test.add("-D{s}={s}", .{ &key, &value });
+    }
+    Arg_Test.parseRunner() catch return Arg_Test.unexpected();
+    try std.testing.expectEqual(@as(usize, MAX_STEPS), Arg_Test.runner.requested_steps.count);
+    try std.testing.expectError(error.ArgumentRefused, appendHostCommand(&Arg_Test.cmd, "host", &Arg_Test.runner_args, &Arg_Test.runner, &Arg_Test.problem));
+    try Arg_Test.expectProblem("the build host command does not fit");
+    try Arg_Test.expectProblem("(sig.process MAX_CMD_ARGS, MAX_CMD_BYTES)");
+}
+
+test "user arguments that were dropped or misreported are refused, naming the limit" {
+    const Case = struct { args: []const [:0]const u8, message: []const u8 };
+    const cases = [_]Case{
+        .{ .args = &.{"--prefix"}, .message = "--prefix needs a value" },
+        .{ .args = &.{ "--prefix", "" }, .message = "--prefix needs a path" },
+        .{ .args = &.{"--search-prefix"}, .message = "--search-prefix needs a value" },
+        .{ .args = &.{"--Sig-lib-dir"}, .message = "--Sig-lib-dir needs a value" },
+        .{ .args = &.{"--summary"}, .message = "--summary needs a value" },
+        .{ .args = &.{"-D"}, .message = "-D needs an option name" },
+        .{ .args = &.{"-D=value"}, .message = "-D needs an option name" },
+        .{ .args = &.{ "-jx", "install" }, .message = "invalid thread count: 'x'" },
+        .{ .args = &.{"-j"}, .message = "-j needs a value" },
+        .{ .args = &.{"--maxrss"}, .message = "--maxrss needs a value" },
+        .{ .args = &.{"--self-test-runner=/r"}, .message = "unknown option: '--self-test-runner=/r'" },
+    };
+    for (cases) |case| {
+        Arg_Test.reset();
+        for (case.args) |arg| try Arg_Test.add("{s}", .{arg});
+        try Arg_Test.expectRefused(case.message);
+    }
+
+    // Paths beyond PATH_BUF_SIZE (the runner ignored a long --prefix).
+    Arg_Test.reset();
+    try Arg_Test.add("--prefix", .{});
+    try Arg_Test.addFilled("/", 'p', PATH_BUF_SIZE);
+    try Arg_Test.expectRefused("the --prefix path is 4097 bytes: paths are at most 4096 bytes (PATH_BUF_SIZE)");
+    Arg_Test.reset();
+    try Arg_Test.addFilled("--self-test=/", 'p', PATH_BUF_SIZE);
+    try Arg_Test.expectRefused("paths are at most 4096 bytes (PATH_BUF_SIZE)");
+
+    // Option names and values beyond their buffers (reported as "too many -D
+    // options", or dropped for --search-prefix).
+    Arg_Test.reset();
+    try Arg_Test.addFilled("-D", 'k', NAME_BUF_SIZE + 1);
+    try Arg_Test.expectRefused("is 65 bytes: option names are at most 64 bytes (NAME_BUF_SIZE)");
+    Arg_Test.reset();
+    try Arg_Test.addFilled("-Dkey=", 'v', VALUE_BUF_SIZE + 1);
+    try Arg_Test.expectRefused("the value of -Dkey is 257 bytes: option values are at most 256 bytes (VALUE_BUF_SIZE)");
+    Arg_Test.reset();
+    try Arg_Test.add("--search-prefix", .{});
+    try Arg_Test.addFilled("/", 'v', VALUE_BUF_SIZE);
+    try Arg_Test.expectRefused("the value of --search-prefix is 257 bytes: option values are at most 256 bytes (VALUE_BUF_SIZE)");
+
+    // More different options than MAX_OPTIONS; setting one again is no new option.
+    Arg_Test.reset();
+    for (0..MAX_OPTIONS) |index| try Arg_Test.add("-Do{d}=1", .{index});
+    try Arg_Test.add("-Do0=2", .{});
+    Arg_Test.parseRunner() catch return Arg_Test.unexpected();
+    try std.testing.expectEqualStrings("2", Arg_Test.runner.options.getValue("o0").?);
+    try Arg_Test.add("-Dmore", .{});
+    Arg_Test.runner = .{};
+    try Arg_Test.expectRefused("more than 256 different -D options: a build takes at most 256 (MAX_OPTIONS)");
+
+    // An argument Windows cannot decode into the argv buffer.
+    Arg_Test.reset();
+    try Arg_Test.add("install", .{});
+    var argv: Arg_Test.Argv = .{ .args = Arg_Test.args[0..Arg_Test.arg_count], .fail_at = 1 };
+    try std.testing.expectError(error.ArgumentRefused, parseUserArgs(.runner, &argv, &Arg_Test.runner, &Arg_Test.problem));
+    try Arg_Test.expectProblem("an argument is longer than 4115 bytes, the longest sig build takes");
+
+    // The host takes what only the runner passes it.
+    Arg_Test.reset();
+    try Arg_Test.add("--self-test-runner=/r", .{});
+    var host_argv: Arg_Test.Argv = .{ .args = Arg_Test.args[0..Arg_Test.arg_count] };
+    parseUserArgs(.host, &host_argv, &Arg_Test.host, &Arg_Test.problem) catch return Arg_Test.unexpected();
+    try std.testing.expectEqualStrings("/r", Arg_Test.host.self_test_runner[0..Arg_Test.host.self_test_runner_len]);
+}
+
+test "argument storage sizes" {
+    std.debug.print("\n@sizeOf: Cli_Config {d}, Requested_Step_List {d}, Command_Buffer {d}\n", .{
+        @sizeOf(Cli_Config), @sizeOf(Requested_Step_List), @sizeOf(Command_Buffer),
+    });
+    // The step-name pool is the registry's own bound; a command is a fifth of
+    // the old 256 x 4096-byte argument table.
+    try std.testing.expect(@sizeOf(Requested_Step_List) <= MAX_STEPS * NAME_BUF_SIZE + MAX_STEPS * 4 + 32);
+    try std.testing.expect(@sizeOf(Command_Buffer) < 256 * 1024);
+}
+
 /// Default cache directory name.
 const DEFAULT_CACHE_DIR = ".sig-cache";
 /// Default cache file name within the cache directory.
@@ -6787,13 +7409,14 @@ pub fn reportCapacityError(io: sig_io.Io, registry_name: []const u8, current: us
 ///       -Mstd=<std.sig> \
 ///       --dep std -Mcompile=<compile.sig>
 ///
-/// Returns the path to the compiled host binary on success.
-/// On failure, prints diagnostics and calls fatal() (does not return).
+/// Returns the path to the compiled host binary, in `emit_path_buf`, on
+/// success. On failure, prints diagnostics and calls fatal() (does not return).
 fn compileBuildSig(
     io: sig_io.Io,
     build_file_path: []const u8,
     runner_args: *const Runner_Args,
     verbose: bool,
+    emit_path_buf: *[PATH_BUF_SIZE]u8,
 ) []const u8 {
     const compiler_path = runner_args.compiler_path[0..runner_args.compiler_path_len];
     const SIG_LIB_DIR = runner_args.sig_lib_dir[0..runner_args.sig_lib_dir_len];
@@ -6840,9 +7463,8 @@ fn compileBuildSig(
 
     // ── Construct emit path ─────────────────────────────────────────────
     const bin_name = if (builtin.os.tag == .windows) "build_sig_host.exe" else "build_sig_host";
-    var emit_path_buf: [PATH_BUF_SIZE]u8 = undefined;
     const emit_segs = [_][]const u8{ local_cache_dir, bin_name };
-    const emit_path = sig_fs.joinPath(&emit_path_buf, &emit_segs) catch {
+    const emit_path = sig_fs.joinPath(emit_path_buf, &emit_segs) catch {
         fatal(io, "failed to construct emit path", .{});
     };
 
@@ -7001,8 +7623,9 @@ pub fn main(init: std.process.Init) !void {
     var config: Cli_Config = .{};
 
     // Access raw argv via sig.process.Argv_Iterator — zero-allocator on all platforms.
-    // On POSIX this is zero-copy; on Windows it decodes WTF-16 into a stack buffer.
-    var argv_buf: [4096]u8 = undefined;
+    // On POSIX this is zero-copy; on Windows it decodes WTF-16 into a stack
+    // buffer that holds the longest argument sig build takes.
+    var argv_buf: [ARGV_BUF_SIZE]u8 = undefined;
     var args_it = sig_process.Argv_Iterator.init(init.minimal.args.vector, &argv_buf);
 
     // Count total args to validate we have the complete internal protocol.
@@ -7072,86 +7695,8 @@ pub fn main(init: std.process.Init) !void {
     }
 
     // argv[7..]: user arguments (step names, -D flags, -j, --verbose, etc.)
-    while (args_it.next() catch fatal(io, "argv decode error", .{})) |arg| {
-        if (arg.len >= 2 and arg[0] == '-' and arg[1] == 'D') {
-            // -Dname=value or -Dname (boolean shorthand)
-            parseOption(&config.options, arg) catch {
-                fatal(io, "too many -D options (max {d})", .{MAX_OPTIONS});
-            };
-        } else if (arg.len >= 2 and arg[0] == '-' and arg[1] == 'j') {
-            // -jN or -j N
-            if (parseThreadCount(arg)) |count| {
-                config.thread_count = count;
-            } else {
-                // -j N form: next arg is the count.
-                if (args_it.next() catch fatal(io, "argv decode error", .{})) |next_arg| {
-                    config.thread_count = sig_fmt.parseInt(usize, next_arg, 10) catch {
-                        fatal(io, "invalid thread count: '{s}'", .{next_arg});
-                    };
-                } else {
-                    fatal(io, "-j requires a thread count argument", .{});
-                }
-            }
-        } else if (arg.len >= 2 and arg[0] == '-' and arg[1] == '-') {
-            // Long options: --benchmark, --verbose, --keep-going, --self-test
-            if (sig_mem.eql(u8, arg, "--benchmark")) {
-                config.benchmark = true;
-            } else if (sig_mem.eql(u8, arg, "--help")) {
-                config.help = true;
-            } else if (sig_mem.eql(u8, arg, "--verbose")) {
-                config.verbose = true;
-            } else if (sig_mem.eql(u8, arg, "--keep-going")) {
-                config.keep_going = true;
-            } else if (sig_mem.eql(u8, arg, "--self-test") or sig_mem.startsWith(u8, arg, "--self-test=")) {
-                config.self_test = true;
-                // Optional: --self-test=<compiler-path> to specify the compiler binary.
-                if (parseLongOptionValue(arg)) |value| {
-                    if (value.len > PATH_BUF_SIZE) fatal(io, "--self-test compiler path too long", .{});
-                    @memcpy(config.self_test_compiler[0..value.len], value);
-                    config.self_test_compiler_len = value.len;
-                }
-            } else if (sig_mem.eql(u8, arg, "--maxrss") or sig_mem.startsWith(u8, arg, "--maxrss=")) {
-                // The memory budget of parallel steps: --maxrss <n> or --maxrss=<n>.
-                const value: []const u8 = parseLongOptionValue(arg) orelse
-                    ((args_it.next() catch null) orelse fatal(io, "--maxrss requires a size, for example --maxrss 12G", .{}));
-                config.max_rss = memory_budget.parseByteSize(value) orelse
-                    fatal(io, "invalid --maxrss '{s}': expected bytes with an optional K, M, G or T suffix (0 = no limit)", .{value});
-            } else if (sig_mem.eql(u8, arg, "--prefix") or
-                sig_mem.eql(u8, arg, "--summary"))
-            {
-                // Store --prefix for forwarding to build host.
-                if (sig_mem.eql(u8, arg, "--prefix")) {
-                    if (args_it.next() catch null) |value| {
-                        if (value.len <= PATH_BUF_SIZE) {
-                            @memcpy(config.install_prefix[0..value.len], value);
-                            config.install_prefix_len = value.len;
-                        }
-                    }
-                } else {
-                    // Compatibility/reporting controls are accepted by the
-                    // native runner, which always prints its bounded summary.
-                    _ = args_it.next() catch {};
-                }
-            } else if (sig_mem.eql(u8, arg, "--search-prefix")) {
-                // Store as option for LLVM discovery steps.
-                if (args_it.next() catch null) |value| {
-                    config.options.put("search-prefix", value) catch {};
-                }
-            } else if (sig_mem.eql(u8, arg, "--Sig-lib-dir")) {
-                // User-level override for Sig lib directory.
-                if (args_it.next() catch null) |value| {
-                    config.options.put("Sig-lib-dir", value) catch {};
-                }
-            } else {
-                fatal(io, "unknown option: '{s}'", .{arg});
-            }
-        } else {
-            // Positional argument: step name.
-            config.requested_steps.push(arg) catch {
-                fatal(io, "too many step names (max 32)", .{});
-            };
-        }
-    }
+    var problem: Arg_Problem = .{};
+    parseUserArgs(.runner, &args_it, &config, &problem) catch fatal(io, "{s}", .{problem.text()});
 
     // ── 2. Extract build root from Runner_Args ──────────────────────────
     const build_root = runner_args.build_root[0..runner_args.build_root_len];
@@ -7179,7 +7724,8 @@ pub fn main(init: std.process.Init) !void {
     // The build host is build_host.sig compiled with -Mbuild=<build.sig>.
     // It handles everything: creates Build_Context, calls build.sig's build(),
     // validates steps, runs the scheduler, and exits.
-    const build_host_binary = compileBuildSig(io, build_file_path, &runner_args, config.verbose);
+    var build_host_buf: [PATH_BUF_SIZE]u8 = undefined;
+    const build_host_binary = compileBuildSig(io, build_file_path, &runner_args, config.verbose, &build_host_buf);
 
     if (config.verbose) {
         printMsg(io, "build host compiled: {s}", .{build_host_binary});
@@ -7189,112 +7735,26 @@ pub fn main(init: std.process.Init) !void {
     // The host receives the same argument protocol as this runner:
     // [host_binary, compiler, SIG_LIB_DIR, build_root, local_cache,
     //  global_cache, build_file, user_args...]
-    // We reconstruct the argv from runner_args and config.
+    // rebuilt from runner_args and config. Everything fits or is refused.
     var host_cmd: Command_Buffer = .{};
-
-    host_cmd.appendArg(build_host_binary) catch fatal(io, "host binary path too long", .{});
-    host_cmd.appendArg(runner_args.compiler_path[0..runner_args.compiler_path_len]) catch fatal(io, "compiler path too long", .{});
-    host_cmd.appendArg(runner_args.sig_lib_dir[0..runner_args.sig_lib_dir_len]) catch fatal(io, "Sig lib dir too long", .{});
-    host_cmd.appendArg(build_root) catch fatal(io, "build root too long", .{});
-    host_cmd.appendArg(runner_args.local_cache_dir[0..runner_args.local_cache_dir_len]) catch fatal(io, "local cache dir too long", .{});
-    host_cmd.appendArg(runner_args.global_cache_dir[0..runner_args.global_cache_dir_len]) catch fatal(io, "global cache dir too long", .{});
-    host_cmd.appendArg(build_file_path) catch fatal(io, "build file path too long", .{});
-
-    // Forward user args: step names, -D flags, -j, --verbose, etc.
-    for (0..config.requested_steps.count) |requested_index| {
-        const step_name = config.requested_steps.get(requested_index);
-        host_cmd.appendArg(step_name) catch fatal(io, "step name too long for command buffer", .{});
-    }
-
-    // Forward -D options
-    for (config.options.entries[0..]) |entry| {
-        if (!entry.occupied) continue;
-        const key = entry.key_buf[0..entry.key_len];
-        const val = entry.val_buf[0..entry.val_len];
-        var opt_buf: [PATH_BUF_SIZE]u8 = undefined;
-        const d_prefix = "-D";
-        const eq = "=";
-        const total_len = d_prefix.len + key.len + eq.len + val.len;
-        if (total_len <= PATH_BUF_SIZE) {
-            @memcpy(opt_buf[0..d_prefix.len], d_prefix);
-            @memcpy(opt_buf[d_prefix.len..][0..key.len], key);
-            @memcpy(opt_buf[d_prefix.len + key.len ..][0..eq.len], eq);
-            @memcpy(opt_buf[d_prefix.len + key.len + eq.len ..][0..val.len], val);
-            host_cmd.appendArg(opt_buf[0..total_len]) catch {};
-        }
-    }
-
-    // Forward -j if specified
-    if (config.thread_count > 0) {
-        var j_buf: [32]u8 = undefined;
-        const j_str = sig_fmt.bufPrint(&j_buf, "-j{d}", .{config.thread_count}) catch "-j4";
-        host_cmd.appendArg(j_str) catch {};
-    }
-
-    // Forward flags
-    if (config.verbose) {
-        host_cmd.appendArg("--verbose") catch {};
-    }
-    if (config.benchmark) {
-        host_cmd.appendArg("--benchmark") catch {};
-    }
-    if (config.keep_going) {
-        host_cmd.appendArg("--keep-going") catch {};
-    }
-    if (config.help) {
-        host_cmd.appendArg("--help") catch {};
-    }
-    if (config.self_test) {
-        if (config.self_test_compiler_len > 0) {
-            var st_buf: [PATH_BUF_SIZE]u8 = undefined;
-            const st_prefix = "--self-test=";
-            const st_val = config.self_test_compiler[0..config.self_test_compiler_len];
-            if (st_prefix.len + st_val.len <= PATH_BUF_SIZE) {
-                @memcpy(st_buf[0..st_prefix.len], st_prefix);
-                @memcpy(st_buf[st_prefix.len..][0..st_val.len], st_val);
-                host_cmd.appendArg(st_buf[0 .. st_prefix.len + st_val.len]) catch {};
-            }
-        } else {
-            host_cmd.appendArg("--self-test") catch {};
-        }
-        const runner_path = runner_args.runner_binary[0..runner_args.runner_binary_len];
-        const runner_prefix = "--self-test-runner=";
-        if (runner_prefix.len + runner_path.len <= PATH_BUF_SIZE) {
-            var runner_buf: [PATH_BUF_SIZE]u8 = undefined;
-            @memcpy(runner_buf[0..runner_prefix.len], runner_prefix);
-            @memcpy(runner_buf[runner_prefix.len..][0..runner_path.len], runner_path);
-            host_cmd.appendArg(runner_buf[0 .. runner_prefix.len + runner_path.len]) catch {};
-        }
-    }
-
-    // Forward --prefix if specified
-    if (config.install_prefix_len > 0) {
-        host_cmd.appendArg("--prefix") catch {};
-        host_cmd.appendArg(config.install_prefix[0..config.install_prefix_len]) catch {};
-    }
-
-    // Forward the memory budget if specified
-    if (config.max_rss) |max_rss| {
-        var maxrss_buf: [48]u8 = undefined;
-        const maxrss_arg = sig_fmt.bufPrint(&maxrss_buf, "--maxrss={d}", .{max_rss}) catch fatal(io, "--maxrss value too long", .{});
-        host_cmd.appendArg(maxrss_arg) catch fatal(io, "--maxrss does not fit the build host command", .{});
-    }
+    appendHostCommand(&host_cmd, build_host_binary, &runner_args, &config, &problem) catch fatal(io, "{s}", .{problem.text()});
+    checkCommandLine(&host_cmd, builtin.os.tag == .windows, &problem) catch fatal(io, "{s}", .{problem.text()});
 
     if (config.verbose) {
         printMsg(io, "spawning build host: {s}", .{build_host_binary});
     }
 
-    var stderr_buf: [STDERR_CAPTURE_SIZE]u8 = undefined;
-    var stderr_len: usize = 0;
-    const host_exit = runCommand(&host_cmd, &stderr_buf, &stderr_len, io) catch {
-        fatal(io, "failed to spawn build host process", .{});
+    // The host writes to this process's stdout and stderr directly: relaying
+    // its stderr through a STDERR_CAPTURE_SIZE buffer cut its messages short.
+    var host = sig_process.spawn(io, &host_cmd, .{}) catch {
+        fatal(io, "failed to spawn the build host {s} ({d} arguments, {d} bytes)", .{ build_host_binary, host_cmd.arg_count, host_cmd.bytes_len });
     };
-
-    // Propagate stderr output from the host.
-    if (stderr_len > 0) {
-        const stderr_file = sig_io.File.stderr();
-        stderr_file.writeStreamingAll(io, stderr_buf[0..stderr_len]) catch {};
-    }
+    const host_exit: u8 = switch (host.wait(io) catch fatal(io, "failed to wait for the build host {s}", .{build_host_binary})) {
+        .exited => |code| code,
+        .signal => |signal| sig_process.signalToExitCode(signal),
+        .stopped => |signal| sig_process.signalToExitCode(signal),
+        .unknown => |status| sig_process.signalToExitCode(status),
+    };
 
     if (host_exit == 0) return;
 
