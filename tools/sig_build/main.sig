@@ -21,6 +21,7 @@ const sig_string = sig.string;
 pub const sig_io = sig.io;
 const sig_errors = sig.errors;
 const sig_process = sig.process;
+const object_symbols = @import("object_symbols.sig");
 
 // ── Error re-export ─────────────────────────────────────────────────────────
 pub const SigError = sig.SigError;
@@ -78,6 +79,12 @@ pub const MAX_COMPILER_FLAGS = 32;
 pub const MAX_PREPROCESSOR_DEFS = 16;
 pub const LLVM_OUTPUT_BUF_SIZE = 8192;
 pub const MAX_LIB_SEARCH_DIRS = 8;
+
+// Object steps (addObjectStep) and the object files compile and test steps link
+// (linkObject). Their CPU model and level strings live in the step path pool.
+pub const MAX_OBJECT_STEPS = 256;
+pub const MAX_OBJECT_LINKS = 1024;
+pub const LEVEL_NAME_MAX = 32;
 
 // ── Type aliases ────────────────────────────────────────────────────────────
 /// Index into the Step_Registry entries array.
@@ -1258,6 +1265,460 @@ pub const Compile_Options = struct {
     /// file is emitted as a positional attached to the root module. Empty = none.
     win32_resource: []const u8 = "",
 };
+
+// ── Object steps and CPU models ──────────────────────────────────────────────
+//
+// An object step compiles one module to a relocatable object file with its own
+// CPU model, so one source file can be built for several feature levels and
+// all of them linked into a single portable executable (doc/build-cpu-levels.md).
+
+/// Options for addObjectStep.
+pub const Object_Options = struct {
+    /// Step name. It also names the object file, `<cache>/obj/<name>.o` (`.obj`
+    /// for Windows targets): letters, digits, '_', '-' and '.' only.
+    name: []const u8,
+    source_path: []const u8,
+    /// Module imports of the root module, as for a compile step.
+    imports: []const Import_Entry = &.{},
+    /// CPU model and features for `-mcpu`, for example "x86_64_v3". Empty: the
+    /// whole-build `-Dcpu` when given, else the compiler's default (the build
+    /// machine's own CPU without `-Dtarget`, the target's baseline with it).
+    cpu: []const u8 = "",
+    /// Feature-level name, for example "v3". When set, the root module can
+    /// `@import("cpu_level")` (`name` and `cpu`, comptime strings) and the
+    /// object may define no global symbol that does not end in "_<level>".
+    level: []const u8 = "",
+    /// null: the build's optimize mode (`-Doptimize`).
+    optimize: ?Optimize_Mode = null,
+};
+
+/// The name of the module an object step with a level injects.
+pub const LEVEL_MODULE_NAME = "cpu_level";
+
+pub const Object_Entry = struct {
+    step: Step_Handle = 0,
+    /// In Step_Registry.paths, like the step's source path.
+    cpu: Path_Ref = .{},
+    level: Path_Ref = .{},
+    optimize: ?Optimize_Mode = null,
+};
+
+/// `step` (a compile or test step) links the object file `object` produces.
+pub const Object_Link = struct {
+    step: Step_Handle,
+    object: Step_Handle,
+};
+
+pub const Object_Registry = struct {
+    entries: [MAX_OBJECT_STEPS]Object_Entry = undefined,
+    count: usize = 0,
+    links: [MAX_OBJECT_LINKS]Object_Link = undefined,
+    link_count: usize = 0,
+
+    /// The object step registered for `step`, or null when it is another kind.
+    pub fn find(self: *const Object_Registry, step: Step_Handle) ?*const Object_Entry {
+        for (self.entries[0..self.count]) |*entry| {
+            if (entry.step == step) return entry;
+        }
+        return null;
+    }
+};
+
+/// What is wrong with a `-mcpu` value for a target architecture.
+pub const Cpu_Check = enum {
+    ok,
+    /// Empty model, empty feature, or a character `-mcpu` never contains.
+    malformed,
+    /// A CPU model of another architecture (an x86-64 level on aarch64).
+    wrong_architecture,
+    unknown_model,
+    unknown_feature,
+};
+
+const Cpu_Family = enum { x86, aarch64, other };
+
+fn cpuFamily(arch: []const u8) Cpu_Family {
+    if (sig_mem.eql(u8, arch, "x86_64") or sig_mem.eql(u8, arch, "x86")) return .x86;
+    if (sig_mem.eql(u8, arch, "aarch64") or sig_mem.eql(u8, arch, "aarch64_be")) return .aarch64;
+    return .other;
+}
+
+// The compiler's own tables (names only), so the check cannot drift from it.
+const x86_cpu_models = @typeInfo(std.Target.x86.cpu).@"struct".decl_names;
+const x86_cpu_features = @typeInfo(std.Target.x86.Feature).@"enum".field_names;
+const aarch64_cpu_models = @typeInfo(std.Target.aarch64.cpu).@"struct".decl_names;
+const aarch64_cpu_features = @typeInfo(std.Target.aarch64.Feature).@"enum".field_names;
+
+fn nameListed(names: []const [:0]const u8, name: []const u8) bool {
+    for (names) |candidate| {
+        if (sig_mem.eql(u8, candidate, name)) return true;
+    }
+    return false;
+}
+
+fn isCpuModelOf(family: Cpu_Family, model: []const u8) bool {
+    return switch (family) {
+        .x86 => nameListed(x86_cpu_models, model),
+        .aarch64 => nameListed(aarch64_cpu_models, model),
+        .other => false,
+    };
+}
+
+fn isCpuFeatureOf(family: Cpu_Family, feature: []const u8) bool {
+    return switch (family) {
+        .x86 => nameListed(x86_cpu_features, feature),
+        .aarch64 => nameListed(aarch64_cpu_features, feature),
+        .other => true,
+    };
+}
+
+/// Check a `-mcpu` value (`model`, then `+feature` / `-feature`) against the
+/// target architecture `arch` ("x86_64", "aarch64", ...). x86 and aarch64 are
+/// checked against the compiler's model and feature tables; for any other
+/// architecture only a model that belongs to one of those two is refused.
+pub fn checkCpu(arch: []const u8, cpu: []const u8) Cpu_Check {
+    if (cpu.len == 0) return .ok;
+    for (cpu) |c| {
+        const valid = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or
+            c == '_' or c == '.' or c == '+' or c == '-';
+        if (!valid) return .malformed;
+    }
+    var model_end: usize = 0;
+    while (model_end < cpu.len and cpu[model_end] != '+' and cpu[model_end] != '-') model_end += 1;
+    const model = cpu[0..model_end];
+    if (model.len == 0) return .malformed;
+
+    const family = cpuFamily(arch);
+    // "native" and "baseline" name a model on every architecture; "generic" is
+    // a model of most of them.
+    const any_architecture = sig_mem.eql(u8, model, "native") or sig_mem.eql(u8, model, "baseline");
+    if (!any_architecture and !isCpuModelOf(family, model)) {
+        const elsewhere = !sig_mem.eql(u8, model, "generic") and
+            (isCpuModelOf(.x86, model) or isCpuModelOf(.aarch64, model));
+        if (elsewhere) return .wrong_architecture;
+        if (family != .other) return .unknown_model;
+    }
+
+    var rest = cpu[model_end..];
+    while (rest.len > 0) {
+        var end: usize = 1;
+        while (end < rest.len and rest[end] != '+' and rest[end] != '-') end += 1;
+        const feature = rest[1..end];
+        if (feature.len == 0) return .malformed;
+        if (!isCpuFeatureOf(family, feature)) return .unknown_feature;
+        rest = rest[end..];
+    }
+    return .ok;
+}
+
+/// Print why `cpu` cannot be used for `arch`. `subject` names where the value
+/// came from ("object step 'kernel-v3'", "-Dcpu").
+pub fn reportCpuError(io: sig_io.Io, subject: []const u8, arch: []const u8, cpu: []const u8, check: Cpu_Check) void {
+    const reason: []const u8 = switch (check) {
+        .ok => return,
+        .malformed => "is not a CPU model followed by +feature or -feature",
+        .wrong_architecture => "is a CPU model of another architecture",
+        .unknown_model => "does not name a CPU model of the target architecture",
+        .unknown_feature => "has a feature the target architecture does not have",
+    };
+    printError(io, "{s}: cpu '{s}' {s} (target architecture: {s})", .{ subject, cpu, reason, arch });
+    if (check == .wrong_architecture) {
+        printError(io, "  give each architecture its own levels in build.sig: x86-64 levels are x86_64, x86_64_v2, x86_64_v3 and x86_64_v4", .{});
+    } else if (sig_mem.startsWith(u8, cpu, "x86-64")) {
+        printError(io, "  CPU models are spelled with underscores: x86_64_v3, not x86-64-v3", .{});
+    }
+}
+
+fn isObjectFileName(name: []const u8) bool {
+    if (name.len == 0 or name[0] == '.') return false;
+    for (name) |c| {
+        const valid = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or
+            c == '_' or c == '-' or c == '.';
+        if (!valid) return false;
+    }
+    return true;
+}
+
+fn isLevelName(name: []const u8) bool {
+    if (name.len > LEVEL_NAME_MAX) return false;
+    for (name) |c| {
+        const valid = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_';
+        if (!valid) return false;
+    }
+    return true;
+}
+
+/// Append `-mcpu=<cpu>` unless `cpu` is empty.
+fn appendCpuArg(cmd: *Command_Buffer, cpu: []const u8) SigError!void {
+    if (cpu.len == 0) return;
+    var flag: [VALUE_BUF_SIZE + 8]u8 = undefined;
+    const prefix = "-mcpu=";
+    if (prefix.len + cpu.len > flag.len) return error.BufferTooSmall;
+    @memcpy(flag[0..prefix.len], prefix);
+    @memcpy(flag[prefix.len..][0..cpu.len], cpu);
+    try cmd.appendArg(flag[0 .. prefix.len + cpu.len]);
+}
+
+/// Append `-M<name>=<path>` to a compiler command.
+fn appendModuleArg(cmd: *Command_Buffer, name: []const u8, module_path: []const u8) SigError!void {
+    var flag: [PATH_BUF_SIZE]u8 = undefined;
+    const prefix_len = 2 + name.len + 1;
+    const total = prefix_len + module_path.len;
+    if (total > flag.len) return error.BufferTooSmall;
+    flag[0] = '-';
+    flag[1] = 'M';
+    @memcpy(flag[2..][0..name.len], name);
+    flag[2 + name.len] = '=';
+    @memcpy(flag[prefix_len..][0..module_path.len], module_path);
+    try cmd.appendArg(flag[0..total]);
+}
+
+/// Append `<prefix><value>` (for example `-femit-bin=<path>`) to a command.
+fn appendPrefixedArg(cmd: *Command_Buffer, prefix: []const u8, value: []const u8) SigError!void {
+    var flag: [PATH_BUF_SIZE]u8 = undefined;
+    if (prefix.len + value.len > flag.len) return error.BufferTooSmall;
+    @memcpy(flag[0..prefix.len], prefix);
+    @memcpy(flag[prefix.len..][0..value.len], value);
+    try cmd.appendArg(flag[0 .. prefix.len + value.len]);
+}
+
+/// One Build_Context for the object-step tests: it is megabytes, so it is
+/// static and reset in place rather than built on a test's stack.
+const Object_Test = struct {
+    var ctx: Build_Context = .{};
+    var cmd: Command_Buffer = .{};
+
+    fn context(target: []const u8) *Build_Context {
+        ctx.steps.count = 0;
+        ctx.steps.paths.len = 0;
+        ctx.modules.count = 0;
+        ctx.modules.paths.len = 0;
+        ctx.objects.count = 0;
+        ctx.objects.link_count = 0;
+        ctx.options = .{};
+        ctx.optimize = .ReleaseFast;
+        ctx.target = if (target.len > 0) Target_Triple.parse(target) catch unreachable else .{};
+        const cache_dir = "cache";
+        @memcpy(ctx.cache_dir[0..cache_dir.len], cache_dir);
+        ctx.cache_dir_len = cache_dir.len;
+        ctx.global_cache_dir_len = 0;
+        ctx.sig_lib_dir_len = 0;
+        return &ctx;
+    }
+
+    fn import(name: []const u8, path: []const u8) Import_Entry {
+        var entry: Import_Entry = .{};
+        @memcpy(entry.name[0..name.len], name);
+        entry.name_len = name.len;
+        @memcpy(entry.path[0..path.len], path);
+        entry.path_len = path.len;
+        return entry;
+    }
+
+    /// The index of `arg` in the command, or null.
+    fn argIndex(arg: []const u8) ?usize {
+        for (0..cmd.arg_count) |i| {
+            if (sig_mem.eql(u8, cmd.getArg(i), arg)) return i;
+        }
+        return null;
+    }
+
+    fn expectArg(arg: []const u8) !usize {
+        return argIndex(arg) orelse {
+            std.debug.print("missing argument: {s}\n", .{arg});
+            return error.TestUnexpectedResult;
+        };
+    }
+};
+
+test "cpu models are checked against the target architecture" {
+    try std.testing.expectEqual(Cpu_Check.ok, checkCpu("x86_64", ""));
+    for ([_][]const u8{ "x86_64", "x86_64_v2", "x86_64_v3", "x86_64_v4", "baseline", "native", "znver4", "x86_64_v3+aes-avx512f" }) |cpu| {
+        try std.testing.expectEqual(Cpu_Check.ok, checkCpu("x86_64", cpu));
+    }
+    for ([_][]const u8{ "apple_m1", "cortex_a72", "baseline", "generic+sve2" }) |cpu| {
+        try std.testing.expectEqual(Cpu_Check.ok, checkCpu("aarch64", cpu));
+    }
+    // An x86-64 level on an aarch64 target (and the reverse) is the author's
+    // mistake, named as such.
+    try std.testing.expectEqual(Cpu_Check.wrong_architecture, checkCpu("aarch64", "x86_64_v3"));
+    try std.testing.expectEqual(Cpu_Check.wrong_architecture, checkCpu("x86_64", "apple_m1"));
+    try std.testing.expectEqual(Cpu_Check.wrong_architecture, checkCpu("riscv64", "x86_64_v2"));
+    try std.testing.expectEqual(Cpu_Check.unknown_model, checkCpu("x86_64", "x86_64_v9"));
+    // The LLVM spelling parses as model "x86" minus features "64" and "v3".
+    try std.testing.expectEqual(Cpu_Check.unknown_model, checkCpu("x86_64", "x86-64-v3"));
+    try std.testing.expectEqual(Cpu_Check.unknown_feature, checkCpu("x86_64", "x86_64_v3+sve2"));
+    try std.testing.expectEqual(Cpu_Check.unknown_feature, checkCpu("aarch64", "apple_m1+avx2"));
+    try std.testing.expectEqual(Cpu_Check.malformed, checkCpu("x86_64", "+avx2"));
+    try std.testing.expectEqual(Cpu_Check.malformed, checkCpu("x86_64", "x86_64_v3+"));
+    try std.testing.expectEqual(Cpu_Check.malformed, checkCpu("x86_64", "x86_64_v3 -O3"));
+    // Architectures without a table here are left to the compiler.
+    try std.testing.expectEqual(Cpu_Check.ok, checkCpu("riscv64", "sifive_u74+v"));
+    try std.testing.expectEqual(Cpu_Check.ok, checkCpu("wasm32", "generic"));
+}
+
+test "object step: one source, one object per level, built for the build's target" {
+    // The step functions spawn processes through libc on Linux, so naming one
+    // (addObjectStep and the like) links only with libc there: `sig test -lc`.
+    if (builtin.os.tag == .linux and !builtin.link_libc) return error.SkipZigTest;
+    const ctx = Object_Test.context("x86_64-linux");
+    const imports = [_]Import_Entry{Object_Test.import("columns", "src/columns.sig")};
+    const v3 = try ctx.addObjectStep(.{
+        .name = "kernel-v3",
+        .source_path = "src/kernel.sig",
+        .imports = &imports,
+        .cpu = "x86_64_v3",
+        .level = "v3",
+    });
+    const baseline = try ctx.addObjectStep(.{ .name = "kernel-baseline", .source_path = "src/kernel.sig", .cpu = "x86_64", .level = "baseline", .optimize = .ReleaseSafe });
+    try std.testing.expectEqual(@as(usize, 2), ctx.objects.count);
+    try std.testing.expectEqualStrings("src/kernel.sig", ctx.steps.pathOf(v3));
+
+    var path_buf: [PATH_BUF_SIZE]u8 = undefined;
+    const object_path = try ctx.objectPath(v3, &path_buf);
+    var expected_buf: [PATH_BUF_SIZE]u8 = undefined;
+    try std.testing.expectEqualStrings(try sig_fs.joinPath(&expected_buf, &.{ "cache", "obj", "kernel-v3.o" }), object_path);
+
+    Object_Test.cmd = .{};
+    try ctx.buildObjectCommand(v3, "sig", "cache/steps/step-0", "cache/obj/kernel-v3.cpu_level.sig", "cache/obj/kernel-v3.o", &Object_Test.cmd);
+    try std.testing.expectEqualStrings("sig", Object_Test.cmd.getArg(0));
+    try std.testing.expectEqualStrings("build-obj", Object_Test.cmd.getArg(1));
+    const root = try Object_Test.expectArg("-Mroot=src/kernel.sig");
+    // Per-module options come before the root module.
+    try std.testing.expect(try Object_Test.expectArg("-OReleaseFast") < root);
+    const target = try Object_Test.expectArg("-target");
+    try std.testing.expectEqualStrings("x86_64-linux", Object_Test.cmd.getArg(target + 1));
+    try std.testing.expect(try Object_Test.expectArg("-mcpu=x86_64_v3") < root);
+    try std.testing.expect(try Object_Test.expectArg("-fPIC") < root);
+    // Nothing but the module's own code goes into the object.
+    _ = try Object_Test.expectArg("-fno-compiler-rt");
+    _ = try Object_Test.expectArg("-fno-ubsan-rt");
+    try std.testing.expect(Object_Test.argIndex("-lc") == null);
+    // The root module imports its declared modules and the level module.
+    try std.testing.expectEqualStrings("--dep", Object_Test.cmd.getArg(root - 4));
+    try std.testing.expectEqualStrings("columns", Object_Test.cmd.getArg(root - 3));
+    try std.testing.expectEqualStrings("--dep", Object_Test.cmd.getArg(root - 2));
+    try std.testing.expectEqualStrings("cpu_level", Object_Test.cmd.getArg(root - 1));
+    try std.testing.expect(try Object_Test.expectArg("-Mcolumns=src/columns.sig") > root);
+    try std.testing.expect(try Object_Test.expectArg("-Mcpu_level=cache/obj/kernel-v3.cpu_level.sig") > root);
+    _ = try Object_Test.expectArg("-femit-bin=cache/obj/kernel-v3.o");
+
+    // The second step: same source, its own CPU model and optimize mode, and
+    // no imports of the first step's.
+    Object_Test.cmd = .{};
+    try ctx.buildObjectCommand(baseline, "sig", "cache/steps/step-1", "cache/obj/kernel-baseline.cpu_level.sig", "cache/obj/kernel-baseline.o", &Object_Test.cmd);
+    _ = try Object_Test.expectArg("-mcpu=x86_64");
+    _ = try Object_Test.expectArg("-OReleaseSafe");
+    _ = try Object_Test.expectArg("-Mroot=src/kernel.sig");
+    try std.testing.expect(Object_Test.argIndex("-Mcolumns=src/columns.sig") == null);
+    try std.testing.expect(Object_Test.argIndex("-mcpu=x86_64_v3") == null);
+}
+
+test "object step: -Dcpu is the default CPU model, and a step without a level injects nothing" {
+    if (builtin.os.tag == .linux and !builtin.link_libc) return error.SkipZigTest; // see above
+    const ctx = Object_Test.context("");
+    const plain = try ctx.addObjectStep(.{ .name = "tables", .source_path = "tables.sig" });
+    Object_Test.cmd = .{};
+    try ctx.buildObjectCommand(plain, "sig", "c", "", "tables.o", &Object_Test.cmd);
+    // No -Dtarget and no CPU model: the host's target and its baseline.
+    try std.testing.expect(Object_Test.argIndex("-target") == null);
+    for (0..Object_Test.cmd.arg_count) |i| {
+        try std.testing.expect(!sig_mem.startsWith(u8, Object_Test.cmd.getArg(i), "-mcpu"));
+        try std.testing.expect(!sig_mem.startsWith(u8, Object_Test.cmd.getArg(i), "-Mcpu_level"));
+    }
+
+    try ctx.options.put("cpu", "baseline+aes");
+    Object_Test.cmd = .{};
+    try ctx.buildObjectCommand(plain, "sig", "c", "", "tables.o", &Object_Test.cmd);
+    _ = try Object_Test.expectArg("-mcpu=baseline+aes");
+
+    // A step's own CPU model wins over -Dcpu.
+    const own = try ctx.addObjectStep(.{ .name = "own", .source_path = "tables.sig", .cpu = "baseline" });
+    Object_Test.cmd = .{};
+    try ctx.buildObjectCommand(own, "sig", "c", "", "own.o", &Object_Test.cmd);
+    _ = try Object_Test.expectArg("-mcpu=baseline");
+    try std.testing.expect(Object_Test.argIndex("-mcpu=baseline+aes") == null);
+}
+
+test "object step: unusable names, levels and CPU models are refused before anything is registered" {
+    if (builtin.os.tag == .linux and !builtin.link_libc) return error.SkipZigTest; // see above
+    const ctx = Object_Test.context("aarch64-macos");
+    // An x86-64 level on an aarch64 build.
+    try std.testing.expectError(error.BufferTooSmall, ctx.addObjectStep(.{ .name = "kernel-v3", .source_path = "kernel.sig", .cpu = "x86_64_v3", .level = "v3" }));
+    try std.testing.expectError(error.BufferTooSmall, ctx.addObjectStep(.{ .name = "kernel-x", .source_path = "kernel.sig", .cpu = "apple_m9" }));
+    // The name is a file name; the level is a symbol suffix.
+    try std.testing.expectError(error.BufferTooSmall, ctx.addObjectStep(.{ .name = "obj/kernel", .source_path = "kernel.sig" }));
+    try std.testing.expectError(error.BufferTooSmall, ctx.addObjectStep(.{ .name = "", .source_path = "kernel.sig" }));
+    try std.testing.expectError(error.BufferTooSmall, ctx.addObjectStep(.{ .name = "kernel", .source_path = "kernel.sig", .level = "v-3" }));
+    // The level module's name cannot also be an import.
+    const clash = [_]Import_Entry{Object_Test.import("cpu_level", "mine.sig")};
+    try std.testing.expectError(error.BufferTooSmall, ctx.addObjectStep(.{ .name = "kernel", .source_path = "kernel.sig", .imports = &clash, .level = "v1" }));
+    try std.testing.expectEqual(@as(usize, 0), ctx.steps.count);
+    try std.testing.expectEqual(@as(usize, 0), ctx.objects.count);
+    try std.testing.expectEqual(@as(usize, 0), ctx.steps.paths.len);
+
+    // The same step with a model of the target architecture is accepted, and
+    // Windows targets name their objects .obj.
+    _ = try ctx.addObjectStep(.{ .name = "kernel-m1", .source_path = "kernel.sig", .cpu = "apple_m1", .level = "m1" });
+    const windows = Object_Test.context("x86_64-windows-gnu");
+    const obj = try windows.addObjectStep(.{ .name = "kernel", .source_path = "kernel.sig", .cpu = "x86_64_v2", .level = "v2" });
+    var path_buf: [PATH_BUF_SIZE]u8 = undefined;
+    try std.testing.expect(sig_mem.endsWith(u8, try windows.objectPath(obj, &path_buf), "kernel.obj"));
+}
+
+test "linkObject: compile and test steps link object files and run after their steps" {
+    if (builtin.os.tag == .linux and !builtin.link_libc) return error.SkipZigTest; // see above
+    const ctx = Object_Test.context("x86_64-linux");
+    const v2 = try ctx.addObjectStep(.{ .name = "kernel-v2", .source_path = "kernel.sig", .cpu = "x86_64_v2", .level = "v2" });
+    const v3 = try ctx.addObjectStep(.{ .name = "kernel-v3", .source_path = "kernel.sig", .cpu = "x86_64_v3", .level = "v3" });
+    const exe = try ctx.addCompileStep(.{
+        .source_path = "main.sig",
+        .output_name = "engine",
+        .cache_dir = "cache",
+        .optimize = .ReleaseFast,
+        .target = null,
+        .imports = &.{},
+        .compiler_path = "",
+    });
+    const unit = try ctx.addTestStep(.{ .name = "engine-test", .source_path = "main.sig", .imports = &.{} });
+    const plain = try ctx.addStep("plain", "a plain step", undefined);
+
+    try ctx.linkObject(exe, v2);
+    try ctx.linkObject(exe, v3);
+    try ctx.linkObject(exe, v3); // again: the same link, not a second one
+    try ctx.linkObject(unit, v3);
+    try std.testing.expectEqual(@as(usize, 3), ctx.objects.link_count);
+
+    // The dependency edges: each step runs after the objects it links.
+    const exe_entry = &ctx.steps.entries[exe];
+    try std.testing.expectEqualSlices(Step_Handle, &.{ v2, v3 }, exe_entry.deps[0..exe_entry.dep_count]);
+    const unit_entry = &ctx.steps.entries[unit];
+    try std.testing.expectEqualSlices(Step_Handle, &.{v3}, unit_entry.deps[0..unit_entry.dep_count]);
+
+    // The link line: the step's own objects, in the order they were linked.
+    var v2_buf: [PATH_BUF_SIZE]u8 = undefined;
+    var v3_buf: [PATH_BUF_SIZE]u8 = undefined;
+    const v2_path = try ctx.objectPath(v2, &v2_buf);
+    const v3_path = try ctx.objectPath(v3, &v3_buf);
+    Object_Test.cmd = .{};
+    try ctx.appendLinkedObjects(&Object_Test.cmd, exe);
+    try std.testing.expectEqual(@as(usize, 2), Object_Test.cmd.arg_count);
+    try std.testing.expectEqualStrings(v2_path, Object_Test.cmd.getArg(0));
+    try std.testing.expectEqualStrings(v3_path, Object_Test.cmd.getArg(1));
+    Object_Test.cmd = .{};
+    try ctx.appendLinkedObjects(&Object_Test.cmd, unit);
+    try std.testing.expectEqual(@as(usize, 1), Object_Test.cmd.arg_count);
+    try std.testing.expectEqualStrings(v3_path, Object_Test.cmd.getArg(0));
+    Object_Test.cmd = .{};
+    try ctx.appendLinkedObjects(&Object_Test.cmd, plain);
+    try std.testing.expectEqual(@as(usize, 0), Object_Test.cmd.arg_count);
+
+    // Only object steps can be linked, and only into steps that link.
+    try std.testing.expectError(error.BufferTooSmall, ctx.linkObject(exe, unit));
+    try std.testing.expectError(error.BufferTooSmall, ctx.linkObject(plain, v3));
+    try std.testing.expectError(error.BufferTooSmall, ctx.linkObject(v2, v3));
+    try std.testing.expectEqual(@as(usize, 3), ctx.objects.link_count);
+}
 
 // ── Version string resolution ────────────────────────────────────────────────
 
@@ -3372,6 +3833,8 @@ pub const Build_Context = struct {
     /// verified, extracted) into the global cache by the build host before
     /// `build(ctx)` runs. Queried by build.sig via `ctx.dependency(name)`.
     dependencies: Dependency_Registry = .{},
+    /// Object steps (addObjectStep) and the steps that link them (linkObject).
+    objects: Object_Registry = .{},
     build_root: [PATH_BUF_SIZE]u8 = undefined,
     build_root_len: usize = 0,
     cache_dir: [PATH_BUF_SIZE]u8 = undefined,
@@ -3511,6 +3974,349 @@ pub const Build_Context = struct {
         }
 
         return handle;
+    }
+
+    /// The architecture this build compiles for: `-Dtarget`'s, else the host's.
+    pub fn targetArch(self: *const Build_Context) []const u8 {
+        if (self.target.arch_len > 0) return self.target.arch[0..self.target.arch_len];
+        return @tagName(builtin.cpu.arch);
+    }
+
+    /// The whole-build CPU model (`-Dcpu=<model>`), or "" when none was given.
+    pub fn wholeBuildCpu(self: *const Build_Context) []const u8 {
+        return getOption([]const u8, &self.options, "cpu") orelse "";
+    }
+
+    /// Create a step that compiles a module to a relocatable object file for
+    /// the build's target, with its own CPU model. Link the object into a
+    /// compile or test step with `linkObject`.
+    ///
+    /// With `opts.level` set, the step gives the root module an import named
+    /// "cpu_level" (`pub const name` = the level, `pub const cpu` = the CPU
+    /// model), so one source file compiled for several levels can export its
+    /// entry points under level-suffixed names, and it fails if the object
+    /// defines any global symbol that does not end in "_<level>".
+    ///
+    /// Errors: BufferTooSmall for a name, level or CPU value that cannot be
+    /// used (the reason is printed), CapacityExceeded when a registry is full.
+    pub fn addObjectStep(self: *Build_Context, opts: Object_Options) SigError!Step_Handle {
+        const io = self.io_ctx;
+        if (opts.name.len > NAME_BUF_SIZE or !isObjectFileName(opts.name)) {
+            printError(io, "object step '{s}': the name is also the object's file name; use letters, digits, '_', '-' and '.' (at most {d} bytes)", .{ opts.name, NAME_BUF_SIZE });
+            return error.BufferTooSmall;
+        }
+        if (!isLevelName(opts.level)) {
+            printError(io, "object step '{s}': level '{s}' must be letters, digits and '_' (at most {d} bytes): it becomes a symbol suffix", .{ opts.name, opts.level, LEVEL_NAME_MAX });
+            return error.BufferTooSmall;
+        }
+        if (opts.cpu.len > VALUE_BUF_SIZE) return error.BufferTooSmall;
+        const cpu_check = checkCpu(self.targetArch(), opts.cpu);
+        if (cpu_check != .ok) {
+            var subject_buf: [NAME_BUF_SIZE + 16]u8 = undefined;
+            const subject = sig_fmt.bufPrint(&subject_buf, "object step '{s}'", .{opts.name}) catch "object step";
+            reportCpuError(io, subject, self.targetArch(), opts.cpu, cpu_check);
+            return error.BufferTooSmall;
+        }
+        if (opts.level.len > 0) {
+            for (opts.imports) |imp| {
+                if (sig_mem.eql(u8, imp.name[0..imp.name_len], LEVEL_MODULE_NAME)) {
+                    printError(io, "object step '{s}': the import name '{s}' is taken by the module the step provides", .{ opts.name, LEVEL_MODULE_NAME });
+                    return error.BufferTooSmall;
+                }
+            }
+        }
+        if (self.objects.count >= MAX_OBJECT_STEPS) return error.CapacityExceeded;
+        if (opts.source_path.len + opts.cpu.len + opts.level.len > STEP_PATH_POOL_BYTES - self.steps.paths.len) return error.CapacityExceeded;
+
+        const handle = try self.steps.registerPath(opts.name, opts.source_path, &objectStepFn);
+        self.objects.entries[self.objects.count] = .{
+            .step = handle,
+            .cpu = try self.steps.paths.put(opts.cpu),
+            .level = try self.steps.paths.put(opts.level),
+            .optimize = opts.optimize,
+        };
+        self.objects.count += 1;
+
+        for (opts.imports) |imp| {
+            const imp_name = imp.name[0..imp.name_len];
+            const imp_path = imp.path[0..imp.path_len];
+            const module_handle = self.modules.register(imp_name, imp_path) catch |err| switch (err) {
+                error.CapacityExceeded => recover: {
+                    break :recover self.modules.findByName(imp_name) orelse return err;
+                },
+                else => return err,
+            };
+            var step = &self.steps.entries[handle];
+            if (step.module_dep_count >= MAX_IMPORTS_PER_MODULE) return error.CapacityExceeded;
+            step.module_deps[step.module_dep_count] = module_handle;
+            step.module_dep_count += 1;
+        }
+
+        return handle;
+    }
+
+    /// Link the object file an object step produces into `step`, a compile or
+    /// test step, and make `step` run after it.
+    ///
+    /// Errors: BufferTooSmall when `object` is not an object step or `step` is
+    /// not a compile or test step (the reason is printed), CapacityExceeded
+    /// when the link table or the step's dependency list is full.
+    pub fn linkObject(self: *Build_Context, step: Step_Handle, object: Step_Handle) SigError!void {
+        if (step >= self.steps.count or object >= self.steps.count) return error.CapacityExceeded;
+        const step_entry = &self.steps.entries[step];
+        const object_entry = &self.steps.entries[object];
+        if (self.objects.find(object) == null) {
+            printError(self.io_ctx, "linkObject: '{s}' is not an object step (addObjectStep)", .{object_entry.name[0..object_entry.name_len]});
+            return error.BufferTooSmall;
+        }
+        if (step_entry.make_fn != &externalCompileStepFn and step_entry.make_fn != &testStepFn) {
+            printError(self.io_ctx, "linkObject: '{s}' is not a compile or test step, so it has no link to add '{s}' to", .{
+                step_entry.name[0..step_entry.name_len],
+                object_entry.name[0..object_entry.name_len],
+            });
+            return error.BufferTooSmall;
+        }
+        for (self.objects.links[0..self.objects.link_count]) |link| {
+            if (link.step == step and link.object == object) return;
+        }
+        if (self.objects.link_count >= MAX_OBJECT_LINKS) return error.CapacityExceeded;
+        try self.steps.addDep(step, object);
+        self.objects.links[self.objects.link_count] = .{ .step = step, .object = object };
+        self.objects.link_count += 1;
+    }
+
+    /// The CPU model an object step compiles for: its own, else `-Dcpu`, else
+    /// "" (the compiler's default).
+    fn objectCpu(self: *const Build_Context, object: *const Object_Entry) []const u8 {
+        const own = self.steps.paths.get(object.cpu);
+        return if (own.len > 0) own else self.wholeBuildCpu();
+    }
+
+    /// The name of the CPU model the compiler uses for `cpu`: without one it
+    /// compiles for the build machine's own CPU, or for the target's baseline
+    /// when the build has a `-Dtarget`.
+    fn cpuModelName(self: *const Build_Context, cpu: []const u8) []const u8 {
+        if (cpu.len > 0) return cpu;
+        return if (self.target.arch_len > 0) "baseline" else "native";
+    }
+
+    fn targetsWindows(self: *const Build_Context) bool {
+        if (self.target.arch_len == 0) return builtin.os.tag == .windows;
+        return sig_mem.startsWith(u8, self.target.os[0..self.target.os_len], "windows");
+    }
+
+    /// Where an object step writes a file named after it: `<cache>/obj/<name><suffix>`.
+    fn objectStepFile(self: *const Build_Context, object: Step_Handle, suffix: []const u8, buf: *[PATH_BUF_SIZE]u8) SigError![]const u8 {
+        const entry = &self.steps.entries[object];
+        var file_buf: [NAME_BUF_SIZE + 32]u8 = undefined;
+        if (entry.name_len + suffix.len > file_buf.len) return error.BufferTooSmall;
+        @memcpy(file_buf[0..entry.name_len], entry.name[0..entry.name_len]);
+        @memcpy(file_buf[entry.name_len..][0..suffix.len], suffix);
+        return sig_fs.joinPath(buf, &.{ self.cache_dir[0..self.cache_dir_len], "obj", file_buf[0 .. entry.name_len + suffix.len] });
+    }
+
+    /// The object file an object step produces.
+    fn objectPath(self: *const Build_Context, object: Step_Handle, buf: *[PATH_BUF_SIZE]u8) SigError![]const u8 {
+        return self.objectStepFile(object, if (self.targetsWindows()) ".obj" else ".o", buf);
+    }
+
+    /// Append the object files linked into `step` to its compiler command.
+    fn appendLinkedObjects(self: *const Build_Context, cmd: *Command_Buffer, step: Step_Handle) SigError!void {
+        for (self.objects.links[0..self.objects.link_count]) |link| {
+            if (link.step != step) continue;
+            var path_buf: [PATH_BUF_SIZE]u8 = undefined;
+            try cmd.appendArg(try self.objectPath(link.object, &path_buf));
+        }
+    }
+
+    /// Append a step's root-module imports (`--dep name ...`).
+    fn appendRootDeps(self: *const Build_Context, cmd: *Command_Buffer, step: Step_Handle) SigError!void {
+        const entry = &self.steps.entries[step];
+        for (entry.module_deps[0..entry.module_dep_count]) |module_handle| {
+            const mod_entry = &self.modules.entries[module_handle];
+            try cmd.appendArg("--dep");
+            try cmd.appendArg(mod_entry.name[0..mod_entry.name_len]);
+        }
+    }
+
+    /// Append `-M` declarations for every module a step's imports reach, each
+    /// preceded by its own `--dep` list.
+    fn appendModuleClosure(self: *const Build_Context, cmd: *Command_Buffer, step: Step_Handle) SigError!void {
+        const entry = &self.steps.entries[step];
+        var selected: [MAX_MODULES]bool = @splat(false);
+        for (entry.module_deps[0..entry.module_dep_count]) |module_handle| selected[module_handle] = true;
+        var changed = true;
+        while (changed) {
+            changed = false;
+            for (self.modules.entries[0..self.modules.count], 0..) |mod_entry, module_index| {
+                if (!selected[module_index]) continue;
+                for (mod_entry.imports[0..mod_entry.import_count]) |dependency| {
+                    if (!selected[dependency]) {
+                        selected[dependency] = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        for (self.modules.entries[0..self.modules.count], 0..) |*mod_entry, module_index| {
+            if (!selected[module_index]) continue;
+            for (mod_entry.imports[0..mod_entry.import_count]) |dependency| {
+                const dep = &self.modules.entries[dependency];
+                try cmd.appendArg("--dep");
+                try cmd.appendArg(dep.name[0..dep.name_len]);
+            }
+            try appendModuleArg(cmd, mod_entry.name[0..mod_entry.name_len], self.modules.paths.get(mod_entry.source));
+        }
+    }
+
+    /// Build the `sig build-obj` command of an object step. `level_module` is
+    /// the generated "cpu_level" source ("" when the step has no level).
+    fn buildObjectCommand(
+        self: *const Build_Context,
+        step: Step_Handle,
+        compiler: []const u8,
+        step_cache_dir: []const u8,
+        level_module: []const u8,
+        output: []const u8,
+        cmd: *Command_Buffer,
+    ) SigError!void {
+        const object = self.objects.find(step) orelse return error.CapacityExceeded;
+        try cmd.appendArg(compiler);
+        try cmd.appendArg("build-obj");
+
+        // Per-module options: they must precede the root -M declaration.
+        try cmd.appendArg(switch (object.optimize orelse self.optimize) {
+            .Debug => "-ODebug",
+            .ReleaseSafe => "-OReleaseSafe",
+            .ReleaseFast => "-OReleaseFast",
+            .ReleaseSmall => "-OReleaseSmall",
+        });
+        if (self.target.arch_len > 0) {
+            var target_buf: [PATH_BUF_SIZE]u8 = undefined;
+            try cmd.appendArg("-target");
+            try cmd.appendArg(try self.target.format(&target_buf));
+        }
+        try appendCpuArg(cmd, self.objectCpu(object));
+        if (optBool(&self.options, "strip", false)) try cmd.appendArg("-fstrip");
+        // Position-independent code links into any executable or library.
+        try cmd.appendArg("-fPIC");
+        // The object must define its entry points and nothing else: no
+        // compiler-rt and no sanitizer runtime, whose helpers (memcpy, memset,
+        // ...) would be compiled for this step's CPU model and could be linked
+        // into code that runs on lesser processors. The executable provides
+        // them, built for its own CPU model. For the same reason the step does
+        // not link libc.
+        try cmd.appendArg("-fno-compiler-rt");
+        try cmd.appendArg("-fno-ubsan-rt");
+
+        try self.appendRootDeps(cmd, step);
+        if (level_module.len > 0) {
+            try cmd.appendArg("--dep");
+            try cmd.appendArg(LEVEL_MODULE_NAME);
+        }
+        try appendPrefixedArg(cmd, "-Mroot=", self.steps.pathOf(step));
+        try self.appendModuleClosure(cmd, step);
+        if (level_module.len > 0) try appendModuleArg(cmd, LEVEL_MODULE_NAME, level_module);
+
+        try cmd.appendArg("--cache-dir");
+        try cmd.appendArg(step_cache_dir);
+        if (self.global_cache_dir_len > 0) {
+            try cmd.appendArg("--global-cache-dir");
+            try cmd.appendArg(self.global_cache_dir[0..self.global_cache_dir_len]);
+        }
+        if (self.sig_lib_dir_len > 0) {
+            try cmd.appendArg("--Sig-lib-dir");
+            try cmd.appendArg(self.sig_lib_dir[0..self.sig_lib_dir_len]);
+        }
+        try appendPrefixedArg(cmd, "-femit-bin=", output);
+    }
+
+    /// Step function of object steps: write the level module, compile the
+    /// object with the compiler process, then check the symbols it defines.
+    fn objectStepFn(ctx: *Step_Context) SigError!void {
+        const build_ctx = ctx.build_ctx;
+        const io = ctx.io;
+        const object = build_ctx.objects.find(ctx.step_handle) orelse return error.CapacityExceeded;
+        const entry = &build_ctx.steps.entries[ctx.step_handle];
+        const name = entry.name[0..entry.name_len];
+        const level = build_ctx.steps.paths.get(object.level);
+        const cpu = build_ctx.objectCpu(object);
+        const compiler = if (ctx.compiler_path.len > 0) ctx.compiler_path else "sig";
+
+        var output_buf: [PATH_BUF_SIZE]u8 = undefined;
+        const output = try build_ctx.objectPath(ctx.step_handle, &output_buf);
+        var dir_buf: [PATH_BUF_SIZE]u8 = undefined;
+        const dir = sig_fs.joinPath(&dir_buf, &.{ build_ctx.cache_dir[0..build_ctx.cache_dir_len], "obj" }) catch return error.BufferTooSmall;
+        sig_io.Dir.cwd().createDirPath(io, dir) catch return error.BufferTooSmall;
+
+        var level_module_buf: [PATH_BUF_SIZE]u8 = undefined;
+        var level_module: []const u8 = "";
+        if (level.len > 0) {
+            level_module = try build_ctx.objectStepFile(ctx.step_handle, ".cpu_level.sig", &level_module_buf);
+            var source_buf: [512 + NAME_BUF_SIZE + LEVEL_NAME_MAX + VALUE_BUF_SIZE]u8 = undefined;
+            const source = sig_fmt.bufPrint(&source_buf,
+                \\//! Written by `sig build` for object step '{s}'; rewritten on every run.
+                \\
+                \\/// The feature level this object is compiled for.
+                \\pub const name = "{s}";
+                \\/// The CPU model the compiler was given (-mcpu).
+                \\pub const cpu = "{s}";
+                \\
+            , .{ name, level, build_ctx.cpuModelName(cpu) }) catch return error.BufferTooSmall;
+            sig_fs.writeFile(io, level_module, source) catch {
+                printMsg(io, "object step '{s}': cannot write {s}", .{ name, level_module });
+                return error.BufferTooSmall;
+            };
+        }
+
+        var step_cache_path_buf: [PATH_BUF_SIZE]u8 = undefined;
+        var step_cache_id_buf: [32]u8 = undefined;
+        const step_cache_dir = try isolatedStepCacheDir(build_ctx, ctx.step_handle, io, &step_cache_path_buf, &step_cache_id_buf);
+
+        var cmd: Command_Buffer = .{};
+        try build_ctx.buildObjectCommand(ctx.step_handle, compiler, step_cache_dir, level_module, output, &cmd);
+
+        printMsg(io, "object: {s} -> {s} (cpu: {s})", .{ build_ctx.steps.pathOf(ctx.step_handle), output, build_ctx.cpuModelName(cpu) });
+        var stderr_buf: [STDERR_CAPTURE_SIZE]u8 = undefined;
+        var stderr_len: usize = 0;
+        const exit_code = try runCommand(&cmd, &stderr_buf, &stderr_len, io);
+        if (exit_code != 0) {
+            if (stderr_len > 0) printMsg(io, "object step '{s}' failed:\n{s}", .{ name, stderr_buf[0..stderr_len] });
+            return error.BufferTooSmall;
+        }
+
+        if (level.len == 0) return;
+        var suffix_buf: [LEVEL_NAME_MAX + 1]u8 = undefined;
+        suffix_buf[0] = '_';
+        @memcpy(suffix_buf[1..][0..level.len], level);
+        const suffix = suffix_buf[0 .. 1 + level.len];
+        const check = object_symbols.checkFile(io, output, suffix) catch |err| switch (err) {
+            error.UnknownFormat => {
+                printMsg(io, "object step '{s}': warning: symbols not checked ({s} is not an ELF64, COFF or Mach-O 64 object)", .{ name, output });
+                return;
+            },
+            error.Unreadable, error.Malformed => {
+                printMsg(io, "object step '{s}': cannot read the symbol table of {s}", .{ name, output });
+                return error.BufferTooSmall;
+            },
+        };
+        if (check.foreign > 0) {
+            printMsg(io, "object step '{s}': {s} defines global symbol '{s}'{s}, which does not end in '{s}'", .{
+                name,
+                output,
+                check.firstForeign(),
+                if (check.foreign > 1) " (and others)" else "",
+                suffix,
+            });
+            printMsg(io, "  an object built for a CPU level may define only its level-suffixed entry points: any other global", .{});
+            printMsg(io, "  can be linked into code that runs on processors below that level (see doc/build-cpu-levels.md)", .{});
+            return error.BufferTooSmall;
+        }
+        if (check.defined == 0) {
+            printMsg(io, "object step '{s}': {s} defines no global symbol; export the entry points as \"<name>{s}\"", .{ name, output, suffix });
+            return error.BufferTooSmall;
+        }
+        printMsg(io, "object: {s} defines {d} global symbol(s), all ending in '{s}'", .{ output, check.defined, suffix });
     }
 
     /// Create an install step that copies artifacts to the output directory.
@@ -3680,6 +4486,10 @@ pub const Build_Context = struct {
             try cmd.appendArg("-target");
             try cmd.appendArg(target);
         }
+        // Whole-build CPU model (-Dcpu=<model>). Without it the compiler's
+        // default applies: this machine's CPU, or the target's baseline when
+        // the build has a -Dtarget.
+        try appendCpuArg(&cmd, build_ctx.wholeBuildCpu());
         if (optBool(&build_ctx.options, "strip", false)) try cmd.appendArg("-fstrip");
 
         // Root imports are exactly those declared on this compile step.
@@ -3793,6 +4603,9 @@ pub const Build_Context = struct {
             @memcpy(module_flag[prefix_len..][0..module_path.len], module_path);
             try cmd.appendArg(module_flag[0..total]);
         }
+
+        // Object files from object steps linked into this executable (linkObject).
+        try build_ctx.appendLinkedObjects(&cmd, ctx.step_handle);
 
         // An explicit false must also apply to cross targets. Otherwise a
         // portable baseline target silently re-enables libc/pthread allocation.
@@ -4188,6 +5001,9 @@ pub const Build_Context = struct {
         // the stack. Provision the repository's documented 32 MiB test bound.
         try cmd.appendArg("--stack");
         try cmd.appendArg("33554432");
+        // Tests are compiled for the host, so the whole-build CPU model
+        // (-Dcpu) applies to them only when the build has no -Dtarget.
+        if (build_ctx.target.arch_len == 0) try appendCpuArg(&cmd, build_ctx.wholeBuildCpu());
 
         // Emit only this test's declared imports as root dependencies. The
         // global module registry is shared by the graph and must not leak
@@ -4254,6 +5070,9 @@ pub const Build_Context = struct {
             @memcpy(mod_buf[prefix_len..][0..path_slice.len], path_slice);
             try cmd.appendArg(mod_buf[0..total]);
         }
+
+        // Object files from object steps linked into this test (linkObject).
+        try build_ctx.appendLinkedObjects(&cmd, ctx.step_handle);
 
         // Each nested compiler process owns a local cache namespace. The
         // global cache is explicitly shared and provides cross-step reuse.
@@ -5122,6 +5941,14 @@ pub fn fatal(io: sig_io.Io, comptime fmt: []const u8, args: anytype) noreturn {
         stderr.writeStreamingAll(io, "error: fatal\n") catch {};
     }
     sig_process.exit(1);
+}
+
+/// Write an error message to stderr and return (the caller reports failure).
+pub fn printError(io: sig_io.Io, comptime fmt: []const u8, args: anytype) void {
+    const stderr = sig_io.File.stderr();
+    var buf: [4096]u8 = undefined;
+    const msg = sig_fmt.bufPrint(&buf, "error: " ++ fmt ++ "\n", args) catch return;
+    stderr.writeStreamingAll(io, msg) catch {};
 }
 
 /// Write an informational message to stdout.

@@ -21,6 +21,7 @@ pub const uri = @import("uri.sig");
 pub const json = @import("json.sig");
 pub const process = @import("process.sig");
 pub const os = @import("os.sig");
+pub const cpu = @import("cpu.sig");
 pub const page_arena = @import("page_arena.sig");
 pub const hash = @import("hash.sig");
 pub const hash_index = @import("hash_index.sig");
