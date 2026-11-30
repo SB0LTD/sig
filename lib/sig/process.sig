@@ -13,35 +13,71 @@ const native_os = builtin.os.tag;
 
 // ── Capacity constants ──────────────────────────────────────────────────
 
-pub const MAX_CMD_ARGS = 256;
-pub const MAX_ARG_LEN = 4096;
+/// The longest command line Windows CreateProcessW takes: 32,767 UTF-16 code
+/// units, including the terminating NUL.
+pub const WINDOWS_MAX_COMMAND_LINE = 32767;
+/// Bytes a Command_Buffer holds: its arguments with a NUL after each. 128 KiB
+/// is Linux's ARG_MAX floor (the argument and environment bytes every Linux
+/// process may pass to exec, whatever its stack limit) and its MAX_ARG_STRLEN
+/// (the longest single argument). It holds every command line Windows takes:
+/// one UTF-16 unit is at most three UTF-8 bytes.
+pub const MAX_CMD_BYTES = 128 * 1024;
+/// Arguments a Command_Buffer holds. Every argument costs at least two UTF-16
+/// units of a Windows command line (a character and the space after it) and
+/// an 8-byte argv pointer of Linux's ARG_MAX, so neither system takes more.
+pub const MAX_CMD_ARGS = 16 * 1024;
+/// The longest single argument: the whole pool but its NUL.
+pub const MAX_ARG_LEN = MAX_CMD_BYTES - 1;
 pub const MAX_CWD_LEN = 4096;
 pub const MAX_ENV_PAIRS = 256;
 pub const MAX_ENV_KEY_LEN = 256;
 pub const MAX_ENV_VALUE_LEN = 4096;
 
-/// Maximum command-line length in UTF-16 code units for Windows CreateProcessW.
-const MAX_CMDLINE_WIDE = 32768;
+comptime {
+    if (3 * WINDOWS_MAX_COMMAND_LINE > MAX_CMD_BYTES) @compileError("a Windows command line must fit a Command_Buffer");
+    if (MAX_CMD_ARGS < (WINDOWS_MAX_COMMAND_LINE + 1) / 2) @compileError("a Command_Buffer must hold as many arguments as a Windows command line");
+    if (MAX_CMD_BYTES > 0xffff_ffff) @compileError("Command_Buffer offsets are 32-bit");
+}
 
 // ── Command_Buffer ──────────────────────────────────────────────────────
 
-/// Fixed-capacity buffer for constructing child process commands.
-/// Stores arguments and working directory entirely in stack memory —
-/// no heap allocation.
+/// Fixed-capacity buffer for constructing child process commands, with no
+/// heap allocation. The arguments share one byte pool, each followed by a
+/// NUL so that POSIX spawn points argv straight into it: one argument can be
+/// up to MAX_ARG_LEN bytes, and the limits are MAX_CMD_ARGS arguments and
+/// MAX_CMD_BYTES bytes in all.
 pub const Command_Buffer = struct {
-    args: [MAX_CMD_ARGS][MAX_ARG_LEN]u8 = undefined,
-    arg_lens: [MAX_CMD_ARGS]usize = @as([MAX_CMD_ARGS]usize, @splat(0)),
+    bytes: [MAX_CMD_BYTES]u8 = undefined,
+    /// The offset of the NUL after each argument.
+    ends: [MAX_CMD_ARGS]u32 = undefined,
+    bytes_len: usize = 0,
     arg_count: usize = 0,
     cwd: [MAX_CWD_LEN]u8 = undefined,
     cwd_len: usize = 0,
 
-    /// Append an argument. Returns `CapacityExceeded` if too many args,
-    /// `BufferTooSmall` if the argument is too long.
+    /// Append an argument. Returns `BufferTooSmall` if it is longer than
+    /// MAX_ARG_LEN, `CapacityExceeded` if the command already holds
+    /// MAX_CMD_ARGS arguments or the pool has no room for it.
     pub fn appendArg(self: *Command_Buffer, arg: []const u8) SigError!void {
+        return self.appendArgParts(&.{arg});
+    }
+
+    /// Append one argument made of `parts` back to back, for example
+    /// `-D`, a name, `=` and a value. Errors as for appendArg.
+    pub fn appendArgParts(self: *Command_Buffer, parts: []const []const u8) SigError!void {
+        var len: usize = 0;
+        for (parts) |part| len += part.len;
+        if (len > MAX_ARG_LEN) return error.BufferTooSmall;
         if (self.arg_count >= MAX_CMD_ARGS) return error.CapacityExceeded;
-        if (arg.len > MAX_ARG_LEN) return error.BufferTooSmall;
-        @memcpy(self.args[self.arg_count][0..arg.len], arg);
-        self.arg_lens[self.arg_count] = arg.len;
+        if (len + 1 > MAX_CMD_BYTES - self.bytes_len) return error.CapacityExceeded;
+        var at = self.bytes_len;
+        for (parts) |part| {
+            @memcpy(self.bytes[at..][0..part.len], part);
+            at += part.len;
+        }
+        self.bytes[at] = 0;
+        self.ends[self.arg_count] = @intCast(at);
+        self.bytes_len = at + 1;
         self.arg_count += 1;
     }
 
@@ -55,9 +91,83 @@ pub const Command_Buffer = struct {
 
     /// Get a slice view of argument `i` (read-only).
     pub fn getArg(self: *const Command_Buffer, i: usize) []const u8 {
-        return self.args[i][0..self.arg_lens[i]];
+        return self.getArgZ(i);
+    }
+
+    /// Argument `i` with the NUL that follows it in the pool.
+    pub fn getArgZ(self: *const Command_Buffer, i: usize) [:0]const u8 {
+        const start: usize = if (i == 0) 0 else self.ends[i - 1] + 1;
+        return self.bytes[start..self.ends[i] :0];
     }
 };
+
+/// The UTF-16 code units of the command line spawn builds for `cmd` on
+/// Windows (the arguments quoted for the C runtime's parser, spaces between
+/// them), without the terminating NUL. CreateProcessW takes the command when
+/// this is below WINDOWS_MAX_COMMAND_LINE. The count does not depend on the
+/// host, so any host can check a command meant for Windows.
+pub fn windowsCommandLineUnits(cmd: *const Command_Buffer) usize {
+    var counter: Windows_Unit_Counter = .{};
+    writeWindowsCommandLine(cmd, &counter) catch unreachable; // counting cannot fail
+    return counter.units;
+}
+
+/// Counts the UTF-16 units of UTF-8 text: one for each sequence of up to three
+/// bytes, two (a surrogate pair) for a four-byte sequence.
+const Windows_Unit_Counter = struct {
+    units: usize = 0,
+
+    fn byte(self: *Windows_Unit_Counter, c: u8) error{}!void {
+        if (c & 0xC0 != 0x80) self.units += 1; // a lead byte starts a code point
+        if (c >= 0xF0) self.units += 1; // a four-byte sequence is a surrogate pair
+    }
+};
+
+/// Writes UTF-8 into a fixed buffer.
+const Windows_Command_Line_Writer = struct {
+    buf: []u8,
+    len: usize = 0,
+
+    fn byte(self: *Windows_Command_Line_Writer, c: u8) SigError!void {
+        if (self.len >= self.buf.len) return error.BufferTooSmall;
+        self.buf[self.len] = c;
+        self.len += 1;
+    }
+};
+
+/// Quote `cmd`'s arguments for the C runtime's command-line parser and pass
+/// the command line to `sink`, one UTF-8 byte at a time.
+fn writeWindowsCommandLine(cmd: *const Command_Buffer, sink: anytype) !void {
+    for (0..cmd.arg_count) |i| {
+        if (i > 0) try sink.byte(' ');
+        const arg = cmd.getArg(i);
+        const needs_quoting = argNeedsQuoting(arg);
+        if (needs_quoting) try sink.byte('"');
+        // Backslashes are literal unless they precede a quote.
+        var backslashes: usize = 0;
+        for (arg) |c| {
+            if (c == '\\') {
+                backslashes += 1;
+            } else if (c == '"') {
+                // 2N+1 backslashes and the quote.
+                for (0..backslashes * 2 + 1) |_| try sink.byte('\\');
+                try sink.byte('"');
+                backslashes = 0;
+            } else {
+                for (0..backslashes) |_| try sink.byte('\\');
+                try sink.byte(c);
+                backslashes = 0;
+            }
+        }
+        if (needs_quoting) {
+            // Before the closing quote, trailing backslashes are doubled.
+            for (0..backslashes * 2) |_| try sink.byte('\\');
+            try sink.byte('"');
+        } else {
+            for (0..backslashes) |_| try sink.byte('\\');
+        }
+    }
+}
 
 // ── Env_Pairs ───────────────────────────────────────────────────────────
 
@@ -682,78 +792,18 @@ pub fn spawn(
 
 /// Windows implementation: CreateProcessW with optional pipe setup.
 fn spawnWindows(cmd: *const Command_Buffer, options: Spawn_Options) SigError!Child {
-    // Build the command line as a single UTF-8 string first, then convert to UTF-16.
-    var cmdline_buf: [MAX_CMDLINE_WIDE]u8 = undefined;
-    var cmdline_len: usize = 0;
+    // CreateProcessW refuses a longer command line; callers that want to say
+    // so check windowsCommandLineUnits first.
+    if (windowsCommandLineUnits(cmd) >= WINDOWS_MAX_COMMAND_LINE) return error.BufferTooSmall;
 
-    for (0..cmd.arg_count) |i| {
-        if (i > 0) {
-            if (cmdline_len >= cmdline_buf.len) return error.BufferTooSmall;
-            cmdline_buf[cmdline_len] = ' ';
-            cmdline_len += 1;
-        }
+    // Build the command line as UTF-8 (at most three bytes per UTF-16 unit),
+    // then convert it to UTF-16.
+    var cmdline_buf: [3 * WINDOWS_MAX_COMMAND_LINE]u8 = undefined;
+    var writer: Windows_Command_Line_Writer = .{ .buf = &cmdline_buf };
+    try writeWindowsCommandLine(cmd, &writer);
 
-        const arg = cmd.args[i][0..cmd.arg_lens[i]];
-        const needs_quoting = argNeedsQuoting(arg);
-
-        if (needs_quoting) {
-            if (cmdline_len >= cmdline_buf.len) return error.BufferTooSmall;
-            cmdline_buf[cmdline_len] = '"';
-            cmdline_len += 1;
-        }
-
-        // Copy arg bytes, escaping backslashes before quotes per Windows rules.
-        var backslashes: usize = 0;
-        for (arg) |c| {
-            if (c == '\\') {
-                backslashes += 1;
-            } else if (c == '"') {
-                // Emit 2N+1 backslashes + escaped quote
-                const emit_bs = backslashes * 2 + 1;
-                if (cmdline_len + emit_bs + 1 > cmdline_buf.len) return error.BufferTooSmall;
-                for (0..emit_bs) |_| {
-                    cmdline_buf[cmdline_len] = '\\';
-                    cmdline_len += 1;
-                }
-                cmdline_buf[cmdline_len] = '"';
-                cmdline_len += 1;
-                backslashes = 0;
-            } else {
-                // Emit pending backslashes as-is
-                if (cmdline_len + backslashes + 1 > cmdline_buf.len) return error.BufferTooSmall;
-                for (0..backslashes) |_| {
-                    cmdline_buf[cmdline_len] = '\\';
-                    cmdline_len += 1;
-                }
-                cmdline_buf[cmdline_len] = c;
-                cmdline_len += 1;
-                backslashes = 0;
-            }
-        }
-
-        // If closing quote, need to escape trailing backslashes (2N)
-        if (needs_quoting) {
-            const emit_bs = backslashes * 2;
-            if (cmdline_len + emit_bs + 1 > cmdline_buf.len) return error.BufferTooSmall;
-            for (0..emit_bs) |_| {
-                cmdline_buf[cmdline_len] = '\\';
-                cmdline_len += 1;
-            }
-            cmdline_buf[cmdline_len] = '"';
-            cmdline_len += 1;
-        } else {
-            // Emit any trailing backslashes as-is
-            if (cmdline_len + backslashes > cmdline_buf.len) return error.BufferTooSmall;
-            for (0..backslashes) |_| {
-                cmdline_buf[cmdline_len] = '\\';
-                cmdline_len += 1;
-            }
-        }
-    }
-
-    // Convert to UTF-16 for CreateProcessW.
-    var wide_cmdline: [MAX_CMDLINE_WIDE + 1]u16 = undefined;
-    const wide_len = os.utf8ToWideText(cmdline_buf[0..cmdline_len], &wide_cmdline) orelse
+    var wide_cmdline: [WINDOWS_MAX_COMMAND_LINE]u16 = undefined;
+    const wide_len = os.utf8ToWideText(cmdline_buf[0..writer.len], &wide_cmdline) orelse
         return error.BufferTooSmall;
     _ = wide_len;
 
@@ -862,16 +912,11 @@ fn argNeedsQuoting(arg: []const u8) bool {
 /// POSIX implementation: posix_spawn (fork+exec atomically inside libc) with
 /// optional pipe setup. Avoids fork-without-exec, which is unsafe on macOS.
 fn spawnPosix(cmd: *const Command_Buffer, options: Spawn_Options) SigError!Child {
-    // Build null-terminated argv array on the stack.
-    // Each arg needs a null-terminated copy.
-    var arg_bufs: [MAX_CMD_ARGS][MAX_ARG_LEN + 1]u8 = undefined;
+    // The argv array points straight into the command's pool, where every
+    // argument is followed by a NUL.
     var argv_ptrs: [MAX_CMD_ARGS + 1]?[*:0]const u8 = undefined;
-
     for (0..cmd.arg_count) |i| {
-        const arg = cmd.args[i][0..cmd.arg_lens[i]];
-        @memcpy(arg_bufs[i][0..arg.len], arg);
-        arg_bufs[i][arg.len] = 0;
-        argv_ptrs[i] = @ptrCast(&arg_bufs[i]);
+        argv_ptrs[i] = cmd.getArgZ(i).ptr;
     }
     argv_ptrs[cmd.arg_count] = null;
 
@@ -1110,4 +1155,107 @@ pub fn getCwd(buf: []u8) SigError![]u8 {
 /// This function does not return.
 pub fn exit(code: u8) noreturn {
     os.exitProcess(code);
+}
+
+// ── Tests ───────────────────────────────────────────────────────────────
+
+test "Command_Buffer: arguments share one pool and keep their bytes" {
+    const testing = @import("std").testing;
+    const S = struct {
+        var cmd: Command_Buffer = .{};
+    };
+    S.cmd = .{};
+    try S.cmd.appendArg("sig");
+    try S.cmd.appendArg("");
+    try S.cmd.appendArgParts(&.{ "-D", "name", "=", "value" });
+    try testing.expectEqual(@as(usize, 3), S.cmd.arg_count);
+    try testing.expectEqualStrings("sig", S.cmd.getArg(0));
+    try testing.expectEqualStrings("", S.cmd.getArg(1));
+    try testing.expectEqualStrings("-Dname=value", S.cmd.getArg(2));
+    // Each argument is followed by its NUL, so spawn can point argv at it.
+    try testing.expectEqual(@as(u8, 0), S.cmd.getArgZ(2).ptr[S.cmd.getArgZ(2).len]);
+    try testing.expectEqual(@as(usize, 4 + 1 + 13), S.cmd.bytes_len);
+}
+
+test "Command_Buffer: holds MAX_CMD_ARGS arguments, one MAX_ARG_LEN argument, and refuses more" {
+    const testing = @import("std").testing;
+    const S = struct {
+        var cmd: Command_Buffer = .{};
+        var long: [MAX_ARG_LEN + 1]u8 = undefined;
+    };
+    S.cmd = .{};
+    for (0..MAX_CMD_ARGS) |i| {
+        var digits: [8]u8 = undefined;
+        var n = i;
+        var len: usize = 0;
+        while (true) {
+            digits[digits.len - 1 - len] = @intCast('0' + n % 10);
+            len += 1;
+            n /= 10;
+            if (n == 0) break;
+        }
+        try S.cmd.appendArg(digits[digits.len - len ..]);
+    }
+    try testing.expectEqual(@as(usize, MAX_CMD_ARGS), S.cmd.arg_count);
+    try testing.expectEqualStrings("0", S.cmd.getArg(0));
+    try testing.expectEqualStrings("16383", S.cmd.getArg(MAX_CMD_ARGS - 1));
+    try testing.expectError(error.CapacityExceeded, S.cmd.appendArg("x"));
+
+    // One argument can take the whole pool but its NUL.
+    @memset(&S.long, 'a');
+    S.cmd = .{};
+    try S.cmd.appendArg(S.long[0..MAX_ARG_LEN]);
+    try testing.expectEqual(@as(usize, MAX_CMD_BYTES), S.cmd.bytes_len);
+    try testing.expectError(error.CapacityExceeded, S.cmd.appendArg(""));
+    S.cmd = .{};
+    try testing.expectError(error.BufferTooSmall, S.cmd.appendArg(&S.long));
+    try testing.expectError(error.BufferTooSmall, S.cmd.appendArgParts(&.{ S.long[0..MAX_ARG_LEN], "b" }));
+    // A refused argument leaves the command as it was.
+    try S.cmd.appendArg("kept");
+    try testing.expectError(error.CapacityExceeded, S.cmd.appendArg(S.long[0..MAX_ARG_LEN]));
+    try testing.expectEqual(@as(usize, 1), S.cmd.arg_count);
+    try testing.expectEqualStrings("kept", S.cmd.getArg(0));
+    try testing.expectEqual(@as(usize, 5), S.cmd.bytes_len);
+}
+
+test "Windows command line: quoting and UTF-16 length" {
+    const testing = @import("std").testing;
+    const S = struct {
+        var cmd: Command_Buffer = .{};
+        var out: [256]u8 = undefined;
+    };
+    S.cmd = .{};
+    try S.cmd.appendArg("C:\\sig\\sig.exe");
+    try S.cmd.appendArg("a b");
+    try S.cmd.appendArg("say \"hi\"");
+    try S.cmd.appendArg("dir\\ x\\");
+    try S.cmd.appendArg("");
+    try S.cmd.appendArg("\xe6\x97\xa5\xf0\x9f\x8c\x8d"); // one BMP character, one surrogate pair
+    var writer: Windows_Command_Line_Writer = .{ .buf = &S.out };
+    try writeWindowsCommandLine(&S.cmd, &writer);
+    const expected = "C:\\sig\\sig.exe \"a b\" \"say \\\"hi\\\"\" \"dir\\ x\\\\\" \"\" \xe6\x97\xa5\xf0\x9f\x8c\x8d";
+    try testing.expectEqualStrings(expected, S.out[0..writer.len]);
+    // Every byte is one unit but the multi-byte characters: 3 bytes -> 1, 4 bytes -> 2.
+    try testing.expectEqual(expected.len - 7 + 3, windowsCommandLineUnits(&S.cmd));
+}
+
+test "Windows command line: a command over CreateProcessW's limit is refused before spawning" {
+    const testing = @import("std").testing;
+    const S = struct {
+        var cmd: Command_Buffer = .{};
+        var arg: [WINDOWS_MAX_COMMAND_LINE]u8 = undefined;
+    };
+    @memset(&S.arg, 'a');
+    // "x" and a space, then the argument: the longest line Windows takes.
+    S.cmd = .{};
+    try S.cmd.appendArg("x");
+    try S.cmd.appendArg(S.arg[0 .. WINDOWS_MAX_COMMAND_LINE - 3]);
+    try testing.expectEqual(@as(usize, WINDOWS_MAX_COMMAND_LINE - 1), windowsCommandLineUnits(&S.cmd));
+    S.cmd = .{};
+    try S.cmd.appendArg("x");
+    try S.cmd.appendArg(S.arg[0 .. WINDOWS_MAX_COMMAND_LINE - 2]);
+    try testing.expectEqual(@as(usize, WINDOWS_MAX_COMMAND_LINE), windowsCommandLineUnits(&S.cmd));
+    if (native_os == .windows) {
+        try testing.expectError(error.BufferTooSmall, spawn(.{}, &S.cmd, .{}));
+    }
 }

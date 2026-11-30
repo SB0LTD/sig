@@ -3,7 +3,9 @@
 # fixture then proves on each host OS that a low budget runs two steps one
 # after the other that otherwise overlap, that a child's peak memory is
 # measured, kept and used as the next estimate, and that a step which outgrows
-# its estimate holds back the next one.
+# its estimate holds back the next one. The same job asks for many steps at
+# once (ci/fixtures/request-steps): every requested step runs and every option
+# reaches the build host, or the request is refused with the limit named.
 name: Build memory budget
 on:
   pull_request:
@@ -13,6 +15,7 @@ on:
       - 'lib/sig/os.sig'
       - 'lib/sig/process.sig'
       - 'ci/fixtures/memory-budget/**'
+      - 'ci/fixtures/request-steps/**'
       - '.github/workflows/build-memory-budget.yml'
   workflow_dispatch:
 permissions:
@@ -74,6 +77,7 @@ jobs:
           libc=
           if [ "$RUNNER_OS" = Linux ]; then libc=-lc; fi
           "$SIG" test $libc lib/sig/os.sig "${caches[@]}"
+          "$SIG" test $libc lib/sig/process.sig "${caches[@]}"
           "$SIG" test $libc --dep sig --dep compile -Mroot=tools/sig_build/main.sig \
             -Msig=lib/sig/sig.sig -Mcompile=lib/sig/compile/compile.sig "${caches[@]}" 2>&1 | tee "$tmp/unit.log"
           grep -q '^All [0-9]* tests passed' "$tmp/unit.log"
@@ -88,3 +92,14 @@ jobs:
             workspace="$(cygpath -m "$workspace")"
           fi
           bash ci/fixtures/memory-budget/run.sh "$SIG" "$workspace/lib" "$tmp/fixture"
+      - name: Many requested steps and the arguments forwarded with them
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$RUNNER_TEMP"
+          workspace="$GITHUB_WORKSPACE"
+          if command -v cygpath >/dev/null; then
+            tmp="$(cygpath -m "$tmp")"
+            workspace="$(cygpath -m "$workspace")"
+          fi
+          bash ci/fixtures/request-steps/run.sh "$SIG" "$workspace/lib" "$tmp/request-steps"

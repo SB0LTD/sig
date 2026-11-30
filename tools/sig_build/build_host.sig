@@ -35,7 +35,8 @@ pub fn main(init: std.process.Init) !void {
     var config: sig_build.Cli_Config = .{};
 
     // Access raw argv via sig.process.Argv_Iterator — zero-allocator on all platforms.
-    var argv_buf: [4096]u8 = undefined;
+    // Windows decodes each argument into this buffer: the longest one sig build takes.
+    var argv_buf: [sig_build.ARGV_BUF_SIZE]u8 = undefined;
     var args_it = sig_process.Argv_Iterator.init(init.minimal.args.vector, &argv_buf);
 
     var arg_count: usize = 0;
@@ -101,78 +102,10 @@ pub fn main(init: std.process.Init) !void {
         sig_build.fatal(io, "build host requires at least 7 arguments (got {d})", .{arg_count});
     }
 
-    // argv[7..]: user arguments (step names, -D flags, -j, --verbose, etc.)
-    while (args_it.next() catch sig_build.fatal(io, "argv decode error", .{})) |arg| {
-        if (arg.len >= 2 and arg[0] == '-' and arg[1] == 'D') {
-            sig_build.parseOption(&config.options, arg) catch {
-                sig_build.fatal(io, "too many -D options", .{});
-            };
-        } else if (arg.len >= 2 and arg[0] == '-' and arg[1] == 'j') {
-            if (sig_build.parseThreadCount(arg)) |count| {
-                config.thread_count = count;
-            } else if (args_it.next() catch sig_build.fatal(io, "argv decode error", .{})) |next_arg| {
-                config.thread_count = sig_fmt.parseInt(usize, next_arg, 10) catch {
-                    sig_build.fatal(io, "invalid thread count: '{s}'", .{next_arg});
-                };
-            } else {
-                sig_build.fatal(io, "-j requires a thread count argument", .{});
-            }
-        } else if (sig_mem.eql(u8, arg, "--verbose")) {
-            config.verbose = true;
-        } else if (sig_mem.eql(u8, arg, "--help")) {
-            config.help = true;
-        } else if (sig_mem.eql(u8, arg, "--benchmark")) {
-            config.benchmark = true;
-        } else if (sig_mem.eql(u8, arg, "--keep-going")) {
-            config.keep_going = true;
-        } else if (sig_mem.eql(u8, arg, "--self-test") or sig_mem.startsWith(u8, arg, "--self-test=")) {
-            config.self_test = true;
-            if (sig_build.parseLongOptionValue(arg)) |value| {
-                if (value.len > sig_build.PATH_BUF_SIZE) sig_build.fatal(io, "--self-test compiler path too long", .{});
-                @memcpy(config.self_test_compiler[0..value.len], value);
-                config.self_test_compiler_len = value.len;
-            }
-        } else if (sig_mem.startsWith(u8, arg, "--self-test-runner=")) {
-            const value = sig_build.parseLongOptionValue(arg) orelse
-                sig_build.fatal(io, "--self-test-runner requires a path", .{});
-            if (value.len > sig_build.PATH_BUF_SIZE) sig_build.fatal(io, "--self-test-runner path too long", .{});
-            @memcpy(config.self_test_runner[0..value.len], value);
-            config.self_test_runner_len = value.len;
-        } else if (sig_mem.eql(u8, arg, "--prefix")) {
-            if (args_it.next() catch sig_build.fatal(io, "argv decode error", .{})) |value| {
-                if (value.len > sig_build.PATH_BUF_SIZE) sig_build.fatal(io, "--prefix path too long", .{});
-                @memcpy(config.install_prefix[0..value.len], value);
-                config.install_prefix_len = value.len;
-            } else {
-                sig_build.fatal(io, "--prefix requires a path argument", .{});
-            }
-        } else if (sig_mem.eql(u8, arg, "--maxrss") or sig_mem.startsWith(u8, arg, "--maxrss=")) {
-            const value: []const u8 = sig_build.parseLongOptionValue(arg) orelse
-                ((args_it.next() catch null) orelse sig_build.fatal(io, "--maxrss requires a size, for example --maxrss 12G", .{}));
-            config.max_rss = sig_build.memory_budget.parseByteSize(value) orelse
-                sig_build.fatal(io, "invalid --maxrss '{s}': expected bytes with an optional K, M, G or T suffix (0 = no limit)", .{value});
-        } else if (sig_mem.eql(u8, arg, "--search-prefix")) {
-            if (args_it.next() catch sig_build.fatal(io, "argv decode error", .{})) |value| {
-                sig_build.parseOption(&config.options, "-Dsearch-prefix=") catch {};
-                // Store the actual value directly
-                config.options.put("search-prefix", value) catch {};
-            } else {
-                sig_build.fatal(io, "--search-prefix requires a path argument", .{});
-            }
-        } else if (sig_mem.eql(u8, arg, "--Sig-lib-dir")) {
-            if (args_it.next() catch sig_build.fatal(io, "argv decode error", .{})) |value| {
-                config.options.put("Sig-lib-dir", value) catch {};
-            } else {
-                sig_build.fatal(io, "--Sig-lib-dir requires a path argument", .{});
-            }
-        } else if (arg.len >= 2 and arg[0] == '-' and arg[1] == '-') {
-            sig_build.fatal(io, "unknown option: '{s}'", .{arg});
-        } else {
-            config.requested_steps.push(arg) catch {
-                sig_build.fatal(io, "too many step names (max 32)", .{});
-            };
-        }
-    }
+    // argv[7..]: user arguments (step names, -D flags, -j, --verbose, etc.),
+    // parsed as the runner parsed them before it forwarded them here.
+    var problem: sig_build.Arg_Problem = .{};
+    sig_build.parseUserArgs(.host, &args_it, &config, &problem) catch sig_build.fatal(io, "{s}", .{problem.text()});
 
     // ── 2. Set up Build_Context ─────────────────────────────────────────
     const build_root = runner_args.build_root[0..runner_args.build_root_len];
@@ -342,25 +275,19 @@ pub fn main(init: std.process.Init) !void {
     for (0..config.requested_steps.count) |requested_index| {
         const step_name = config.requested_steps.get(requested_index);
         if (ctx.steps.findByName(step_name) == null) {
-            var avail_buf: [4096]u8 = undefined;
-            var avail_offset: usize = 0;
-            for (ctx.steps.entries[0..ctx.steps.count], 0..) |entry, i| {
-                if (i > 0 and avail_offset + 2 <= avail_buf.len) {
-                    avail_buf[avail_offset] = ',';
-                    avail_buf[avail_offset + 1] = ' ';
-                    avail_offset += 2;
-                }
-                const name = entry.name[0..entry.name_len];
-                if (avail_offset + name.len <= avail_buf.len) {
-                    @memcpy(avail_buf[avail_offset..][0..name.len], name);
-                    avail_offset += name.len;
-                }
-            }
             if (ctx.steps.count == 0) {
                 sig_build.fatal(io, "unknown step '{s}' (no steps registered)", .{step_name});
-            } else {
-                sig_build.fatal(io, "unknown step '{s}'. Available: {s}", .{ step_name, avail_buf[0..avail_offset] });
             }
+            sig_build.printError(io, "unknown step '{s}'. Available steps:", .{step_name});
+            // One name per line: the list has no length limit (the joined list
+            // used to be cut at 4 KiB, or lost with the message to "error: fatal").
+            const stderr = sig_io.File.stderr();
+            for (ctx.steps.entries[0..ctx.steps.count]) |entry| {
+                stderr.writeStreamingAll(io, "  ") catch {};
+                stderr.writeStreamingAll(io, entry.name[0..entry.name_len]) catch {};
+                stderr.writeStreamingAll(io, "\n") catch {};
+            }
+            sig_process.exit(1);
         }
     }
 
@@ -381,7 +308,8 @@ pub fn main(init: std.process.Init) !void {
     // to running only the "install" step (and its transitive deps).
     {
         // Determine the root set: requested steps, or "install" by default.
-        var roots: [32]sig_build.Step_Handle = undefined;
+        // The requested names are distinct and every one was found above.
+        var roots: [sig_build.MAX_STEPS]sig_build.Step_Handle = undefined;
         var roots_len: usize = 0;
 
         if (config.requested_steps.count > 0) {
@@ -405,9 +333,11 @@ pub fn main(init: std.process.Init) !void {
             var reachable: containers.BoundedBitSet(sig_build.MAX_STEPS) = .{};
             var queue: containers.BoundedDeque(sig_build.Step_Handle, sig_build.MAX_STEPS) = .{};
 
+            // Each step enters the queue once, and there are at most MAX_STEPS.
             for (roots[0..roots_len]) |root| {
-                reachable.set(root) catch {};
-                queue.pushBack(root) catch {};
+                if (reachable.isSet(root)) continue;
+                reachable.set(root) catch sig_build.fatal(io, "step {d} is outside the step registry", .{root});
+                queue.pushBack(root) catch sig_build.fatal(io, "requested-step queue exceeded MAX_STEPS ({d})", .{sig_build.MAX_STEPS});
             }
 
             while (queue.popFront()) |node| {
@@ -415,8 +345,8 @@ pub fn main(init: std.process.Init) !void {
                 // Walk transitive dependencies (edges in the graph).
                 for (graph.adj[node_idx][0..graph.adj_counts[node_idx]]) |dep| {
                     if (!reachable.isSet(dep)) {
-                        reachable.set(dep) catch {};
-                        queue.pushBack(dep) catch {};
+                        reachable.set(dep) catch sig_build.fatal(io, "step {d} is outside the step registry", .{dep});
+                        queue.pushBack(dep) catch sig_build.fatal(io, "requested-step queue exceeded MAX_STEPS ({d})", .{sig_build.MAX_STEPS});
                     }
                 }
             }
