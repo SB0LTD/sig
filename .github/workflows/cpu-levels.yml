@@ -78,8 +78,13 @@ jobs:
           if command -v cygpath >/dev/null; then tmp="$(cygpath -m "$tmp")"; fi
           caches=(--Sig-lib-dir lib --cache-dir "$tmp/unit-cache" --global-cache-dir "$tmp/unit-global-cache")
           "$SIG" test lib/sig/cpu.sig "${caches[@]}"
-          "$SIG" test --dep sig --dep compile -Mroot=tools/sig_build/main.sig \
-            -Msig=lib/sig/sig.sig -Mcompile=lib/sig/compile/compile.sig "${caches[@]}"
+          # The step functions spawn processes through libc on Linux: without
+          # -lc there the tests that name them are skipped.
+          libc=
+          if [ "$RUNNER_OS" = Linux ]; then libc=-lc; fi
+          "$SIG" test $libc --dep sig --dep compile -Mroot=tools/sig_build/main.sig \
+            -Msig=lib/sig/sig.sig -Mcompile=lib/sig/compile/compile.sig "${caches[@]}" 2>&1 | tee "$tmp/unit.log"
+          grep -q '^All [0-9]* tests passed' "$tmp/unit.log"
       - name: Build every level into one executable and run it
         shell: bash
         env:

@@ -1558,6 +1558,9 @@ test "cpu models are checked against the target architecture" {
 }
 
 test "object step: one source, one object per level, built for the build's target" {
+    // The step functions spawn processes through libc on Linux, so naming one
+    // (addObjectStep and the like) links only with libc there: `sig test -lc`.
+    if (builtin.os.tag == .linux and !builtin.link_libc) return error.SkipZigTest;
     const ctx = Object_Test.context("x86_64-linux");
     const imports = [_]Import_Entry{Object_Test.import("columns", "src/columns.sig")};
     const v3 = try ctx.addObjectStep(.{
@@ -1612,6 +1615,7 @@ test "object step: one source, one object per level, built for the build's targe
 }
 
 test "object step: -Dcpu is the default CPU model, and a step without a level injects nothing" {
+    if (builtin.os.tag == .linux and !builtin.link_libc) return error.SkipZigTest; // see above
     const ctx = Object_Test.context("");
     const plain = try ctx.addObjectStep(.{ .name = "tables", .source_path = "tables.sig" });
     Object_Test.cmd = .{};
@@ -1637,6 +1641,7 @@ test "object step: -Dcpu is the default CPU model, and a step without a level in
 }
 
 test "object step: unusable names, levels and CPU models are refused before anything is registered" {
+    if (builtin.os.tag == .linux and !builtin.link_libc) return error.SkipZigTest; // see above
     const ctx = Object_Test.context("aarch64-macos");
     // An x86-64 level on an aarch64 build.
     try std.testing.expectError(error.BufferTooSmall, ctx.addObjectStep(.{ .name = "kernel-v3", .source_path = "kernel.sig", .cpu = "x86_64_v3", .level = "v3" }));
@@ -1662,6 +1667,7 @@ test "object step: unusable names, levels and CPU models are refused before anyt
 }
 
 test "linkObject: compile and test steps link object files and run after their steps" {
+    if (builtin.os.tag == .linux and !builtin.link_libc) return error.SkipZigTest; // see above
     const ctx = Object_Test.context("x86_64-linux");
     const v2 = try ctx.addObjectStep(.{ .name = "kernel-v2", .source_path = "kernel.sig", .cpu = "x86_64_v2", .level = "v2" });
     const v3 = try ctx.addObjectStep(.{ .name = "kernel-v3", .source_path = "kernel.sig", .cpu = "x86_64_v3", .level = "v3" });
