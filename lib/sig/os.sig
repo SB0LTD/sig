@@ -865,19 +865,19 @@ pub fn utf8ToWideText(utf8: []const u8, out: []u16) ?usize {
             seq_len = 1;
         } else if (byte & 0xE0 == 0xC0) {
             if (i + 1 >= utf8.len) return null;
-            codepoint = @as(u32, byte & 0x1F) << 6 | @as(u32, utf8[i + 1] & 0x3F);
+            codepoint = (@as(u32, byte & 0x1F) << 6) | @as(u32, utf8[i + 1] & 0x3F);
             seq_len = 2;
         } else if (byte & 0xF0 == 0xE0) {
             if (i + 2 >= utf8.len) return null;
-            codepoint = @as(u32, byte & 0x0F) << 12 |
-                @as(u32, utf8[i + 1] & 0x3F) << 6 |
+            codepoint = (@as(u32, byte & 0x0F) << 12) |
+                (@as(u32, utf8[i + 1] & 0x3F) << 6) |
                 @as(u32, utf8[i + 2] & 0x3F);
             seq_len = 3;
         } else if (byte & 0xF8 == 0xF0) {
             if (i + 3 >= utf8.len) return null;
-            codepoint = @as(u32, byte & 0x07) << 18 |
-                @as(u32, utf8[i + 1] & 0x3F) << 12 |
-                @as(u32, utf8[i + 2] & 0x3F) << 6 |
+            codepoint = (@as(u32, byte & 0x07) << 18) |
+                (@as(u32, utf8[i + 1] & 0x3F) << 12) |
+                (@as(u32, utf8[i + 2] & 0x3F) << 6) |
                 @as(u32, utf8[i + 3] & 0x3F);
             seq_len = 4;
         } else {

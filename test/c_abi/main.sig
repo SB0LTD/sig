@@ -19105,13 +19105,13 @@ test "x86_64 sysv register exhaustion, Sig calling C" {
     sysv_args.c_sysv_args_dddddddmuuuuuu(1, 2, 3, 4, 5, 6, 7, .{ .i = 8, .d = 9 }, 10, 11, 12, 13, 14, 15);
     sysv_args.c_sysv_args_mnmnmnmn(.{ .i = 1, .d = 2 }, .{ .d = 3, .i = 4 }, .{ .i = 5, .d = 6 }, .{ .d = 7, .i = 8 }, .{ .i = 9, .d = 10 }, .{ .d = 11, .i = 12 }, .{ .i = 13, .d = 14 }, .{ .d = 15, .i = 16 });
     sysv_args.c_sysv_args_mprmpr(.{ .i = 1, .d = 2 }, .{ .x = 3, .y = 4 }, .{ .x = 5, .y = 6 }, .{ .i = 7, .d = 8 }, .{ .x = 9, .y = 10 }, .{ .x = 11, .y = 12 });
-    sysv_args.c_sysv_args_uuuuiud(1, 2, 3, 4, 5 << 64 | 105, 6, 7);
-    sysv_args.c_sysv_args_uuuuuiud(1, 2, 3, 4, 5, 6 << 64 | 106, 7, 8);
-    sysv_args.c_sysv_args_uuuuuuiud(1, 2, 3, 4, 5, 6, 7 << 64 | 107, 8, 9);
-    sysv_args.c_sysv_args_uuuuqud(1, 2, 3, 4, .{ .value = 5 << 64 | 105 }, 6, 7);
-    sysv_args.c_sysv_args_uuuuuqud(1, 2, 3, 4, 5, .{ .value = 6 << 64 | 106 }, 7, 8);
-    sysv_args.c_sysv_args_uuuuuuuqud(1, 2, 3, 4, 5, 6, 7, .{ .value = 8 << 64 | 108 }, 9, 10);
-    sysv_args.c_sysv_args_dduuuuuiud(1, 2, 3, 4, 5, 6, 7, 8 << 64 | 108, 9, 10);
+    sysv_args.c_sysv_args_uuuuiud(1, 2, 3, 4, (5 << 64) | 105, 6, 7);
+    sysv_args.c_sysv_args_uuuuuiud(1, 2, 3, 4, 5, (6 << 64) | 106, 7, 8);
+    sysv_args.c_sysv_args_uuuuuuiud(1, 2, 3, 4, 5, 6, (7 << 64) | 107, 8, 9);
+    sysv_args.c_sysv_args_uuuuqud(1, 2, 3, 4, .{ .value = (5 << 64) | 105 }, 6, 7);
+    sysv_args.c_sysv_args_uuuuuqud(1, 2, 3, 4, 5, .{ .value = (6 << 64) | 106 }, 7, 8);
+    sysv_args.c_sysv_args_uuuuuuuqud(1, 2, 3, 4, 5, 6, 7, .{ .value = (8 << 64) | 108 }, 9, 10);
+    sysv_args.c_sysv_args_dduuuuuiud(1, 2, 3, 4, 5, 6, 7, (8 << 64) | 108, 9, 10);
     sysv_args.c_sysv_args_fffff(.{ .x = 1, .y = 2, .z = 3 }, .{ .x = 4, .y = 5, .z = 6 }, .{ .x = 7, .y = 8, .z = 9 }, .{ .x = 10, .y = 11, .z = 12 }, .{ .x = 13, .y = 14, .z = 15 });
     sysv_args.c_sysv_args_dddddddfd(1, 2, 3, 4, 5, 6, 7, .{ .x = 8, .y = 9, .z = 10 }, 11);
     sysv_args.c_sysv_args_uuuuuuod(1, 2, 3, 4, 5, 6, .{ .value = 7 }, 8);
@@ -19132,9 +19132,9 @@ test "x86_64 sysv register exhaustion, Sig calling C" {
     try expectEqual(SysvBig{ .a = 1, .b = 2, .c = 3 }, sysv_args.c_sysv_args_sret_uuuuru(1, 2, 3, 4, .{ .x = 5, .y = 6 }, 7));
     try expectEqual(SysvBig{ .a = 1, .b = 2, .c = 3 }, sysv_args.c_sysv_args_sret_uuuuuru(1, 2, 3, 4, 5, .{ .x = 6, .y = 7 }, 8));
     try expectEqual(SysvBig{ .a = 1, .b = 2, .c = 3 }, sysv_args.c_sysv_args_sret_uuuuumu(1, 2, 3, 4, 5, .{ .i = 6, .d = 7 }, 8));
-    try expectEqual(SysvBig{ .a = 1, .b = 2, .c = 3 }, sysv_args.c_sysv_args_sret_uuuiud(1, 2, 3, 4 << 64 | 104, 5, 6));
-    try expectEqual(SysvBig{ .a = 1, .b = 2, .c = 3 }, sysv_args.c_sysv_args_sret_uuuuiud(1, 2, 3, 4, 5 << 64 | 105, 6, 7));
-    try expectEqual(SysvBig{ .a = 1, .b = 2, .c = 3 }, sysv_args.c_sysv_args_sret_uuuuuiud(1, 2, 3, 4, 5, 6 << 64 | 106, 7, 8));
+    try expectEqual(SysvBig{ .a = 1, .b = 2, .c = 3 }, sysv_args.c_sysv_args_sret_uuuiud(1, 2, 3, (4 << 64) | 104, 5, 6));
+    try expectEqual(SysvBig{ .a = 1, .b = 2, .c = 3 }, sysv_args.c_sysv_args_sret_uuuuiud(1, 2, 3, 4, (5 << 64) | 105, 6, 7));
+    try expectEqual(SysvBig{ .a = 1, .b = 2, .c = 3 }, sysv_args.c_sysv_args_sret_uuuuuiud(1, 2, 3, 4, 5, (6 << 64) | 106, 7, 8));
     try expectEqual(SysvBig{ .a = 1, .b = 2, .c = 3 }, sysv_args.c_sysv_args_sret_mnmnmnmn(.{ .i = 1, .d = 2 }, .{ .d = 3, .i = 4 }, .{ .i = 5, .d = 6 }, .{ .d = 7, .i = 8 }, .{ .i = 9, .d = 10 }, .{ .d = 11, .i = 12 }, .{ .i = 13, .d = 14 }, .{ .d = 15, .i = 16 }));
     try expectEqual(SysvBig{ .a = 1, .b = 2, .c = 3 }, sysv_args.c_sysv_args_sret_uuuuuod(1, 2, 3, 4, 5, .{ .value = 6 }, 7));
 }
@@ -19154,8 +19154,8 @@ test "x86_64 sysv register exhaustion, variadic" {
     sysv_args.c_sysv_varargs_uuuuuurpp(1, @as(u64, 2), @as(u64, 3), @as(u64, 4), @as(u64, 5), @as(u64, 6), @as(SysvII, .{ .x = 7, .y = 8 }), @as(SysvDD, .{ .x = 9, .y = 10 }), @as(SysvDD, .{ .x = 11, .y = 12 }));
     sysv_args.c_sysv_varargs_ubpppp(1, @as(SysvBig, .{ .a = 2, .b = 3, .c = 4 }), @as(SysvDD, .{ .x = 5, .y = 6 }), @as(SysvDD, .{ .x = 7, .y = 8 }), @as(SysvDD, .{ .x = 9, .y = 10 }), @as(SysvDD, .{ .x = 11, .y = 12 }));
     sysv_args.c_sysv_varargs_ummmmmmu(1, @as(SysvID, .{ .i = 2, .d = 3 }), @as(SysvID, .{ .i = 4, .d = 5 }), @as(SysvID, .{ .i = 6, .d = 7 }), @as(SysvID, .{ .i = 8, .d = 9 }), @as(SysvID, .{ .i = 10, .d = 11 }), @as(SysvID, .{ .i = 12, .d = 13 }), @as(u64, 14));
-    sysv_args.c_sysv_varargs_uuuuiud(1, @as(u64, 2), @as(u64, 3), @as(u64, 4), @as(i128, 5 << 64 | 105), @as(u64, 6), @as(f64, 7));
-    sysv_args.c_sysv_varargs_uuuuuiud(1, @as(u64, 2), @as(u64, 3), @as(u64, 4), @as(u64, 5), @as(i128, 6 << 64 | 106), @as(u64, 7), @as(f64, 8));
+    sysv_args.c_sysv_varargs_uuuuiud(1, @as(u64, 2), @as(u64, 3), @as(u64, 4), @as(i128, (5 << 64) | 105), @as(u64, 6), @as(f64, 7));
+    sysv_args.c_sysv_varargs_uuuuuiud(1, @as(u64, 2), @as(u64, 3), @as(u64, 4), @as(u64, 5), @as(i128, (6 << 64) | 106), @as(u64, 7), @as(f64, 8));
     sysv_args.c_sysv_varargs_ppppmruu(.{ .x = 1, .y = 2 }, @as(SysvDD, .{ .x = 3, .y = 4 }), @as(SysvDD, .{ .x = 5, .y = 6 }), @as(SysvDD, .{ .x = 7, .y = 8 }), @as(SysvID, .{ .i = 9, .d = 10 }), @as(SysvII, .{ .x = 11, .y = 12 }), @as(u64, 13), @as(u64, 14));
     sysv_args.c_sysv_varargs_call_zig();
 }
