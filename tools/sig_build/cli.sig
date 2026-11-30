@@ -56,6 +56,10 @@ pub const Parse_Error = error{
     MissingSearchPrefix,
     /// --cache-dir missing its path argument.
     MissingCacheDir,
+    /// --maxrss missing its size argument.
+    MissingMaxRss,
+    /// --maxrss value is not a byte count with an optional K, M, G or T suffix.
+    InvalidMaxRss,
     /// An unknown long option was encountered.
     UnknownOption,
     /// Iterator returned a decode error.
@@ -148,6 +152,7 @@ pub fn parse(args_it: anytype) Parse_Error!Parse_Result {
 ///   - `--verbose`
 ///   - `--benchmark`
 ///   - `--self-test[=compiler]`
+///   - `--maxrss <bytes>` / `--maxrss=<bytes>` (K, M, G, T suffixes)
 ///   - Positional step names (anything not starting with `-`)
 pub fn parseUserArgs(args_it: anytype, config: *Cli_Config) Parse_Error!void {
     while (args_it.next() catch return error.DecodeError) |arg| {
@@ -233,9 +238,11 @@ fn parseLongOption(args_it: anytype, config: *Cli_Config, arg: []const u8) Parse
             @memcpy(config.self_test_compiler[0..value.len], value);
             config.self_test_compiler_len = value.len;
         }
-    } else if (sig_mem.eql(u8, arg, "--maxrss")) {
-        // --maxrss: skip the value (Sig compat, ignored).
-        _ = args_it.next() catch {};
+    } else if (sig_mem.eql(u8, arg, "--maxrss") or sig_mem.startsWith(u8, arg, "--maxrss=")) {
+        // The memory budget of the steps that run at once (0 = no limit).
+        const value: []const u8 = sig_build.parseLongOptionValue(arg) orelse
+            ((args_it.next() catch return error.DecodeError) orelse return error.MissingMaxRss);
+        config.max_rss = sig_build.memory_budget.parseByteSize(value) orelse return error.InvalidMaxRss;
     } else {
         return error.UnknownOption;
     }

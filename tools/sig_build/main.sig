@@ -171,6 +171,13 @@ pub const Step_Entry = struct {
     win32_resource: [MODULE_PATH_BUF_SIZE]u8 = undefined,
     win32_resource_len: usize = 0,
     state: Step_State = .pending,
+    /// Peak resident memory build.sig declared for the step (setStepMaxRss),
+    /// in MiB; 0 = not declared.
+    max_rss_mib: u32 = 0,
+    /// The step runs the compiler on its source path as a child process, so
+    /// it gets a default peak-memory estimate when none is declared or
+    /// measured. Set by registerPath; install and inline C++ steps clear it.
+    runs_compiler: bool = false,
 };
 
 pub const Step_Registry = struct {
@@ -205,6 +212,8 @@ pub const Step_Registry = struct {
         entry.module_dep_count = 0;
         entry.win32_resource_len = 0;
         entry.state = .pending;
+        entry.max_rss_mib = 0;
+        entry.runs_compiler = false;
         self.count += 1;
 
         return @intCast(idx);
@@ -218,6 +227,7 @@ pub const Step_Registry = struct {
         const shown = if (path.len <= DESC_BUF_SIZE) path else path[path.len - DESC_BUF_SIZE ..];
         const handle = try self.register(name, shown, make_fn);
         self.entries[handle].path = try self.paths.put(path);
+        self.entries[handle].runs_compiler = true;
         return handle;
     }
 
@@ -1213,13 +1223,24 @@ pub const Command_Buffer = sig_process.Command_Buffer;
 ///
 /// Delegates to `sig.process.runCommand` which handles process spawning,
 /// stderr capture, and exit code extraction — all zero-allocator.
+///
+/// Called from a step function, the child also counts toward that step's
+/// measured peak memory, and the scheduler can sample it while it runs.
 pub fn runCommand(
     cmd: *const Command_Buffer,
     stderr_buf: *[STDERR_CAPTURE_SIZE]u8,
     stderr_len: *usize,
     io_ctx: sig_io.Io,
 ) SigError!u8 {
-    return sig_process.runCommand(io_ctx, cmd, stderr_buf, stderr_len, .{});
+    const live = current_live_step orelse return sig_process.runCommand(io_ctx, cmd, stderr_buf, stderr_len, .{});
+    var usage: sig_process.Resource_Usage = .{};
+    const exit_code = try sig_process.runCommandObserved(io_ctx, cmd, stderr_buf, stderr_len, .{}, .{
+        .context = live,
+        .spawned = &Live_Step.childSpawned,
+        .reaping = &Live_Step.childReaping,
+    }, &usage);
+    live.childExited(usage.peak_rss_bytes);
+    return exit_code;
 }
 
 /// Derive a deterministic local cache namespace for one scheduled compiler
@@ -1692,12 +1713,59 @@ pub fn installFiles(
 
 // ── Thread pool and parallel scheduler ────────────────────────────────────────
 
+/// The memory budget of parallel steps: sizes, estimates, the admission rule
+/// and the peaks measured by earlier runs (doc/build-memory-budget.md).
+pub const memory_budget = @import("memory_budget.sig");
+
 /// A unit of work dispatched to a worker thread: a step handle and its
 /// associated make function.
 pub const Work_Item = struct {
     step_handle: Step_Handle,
     step_fn: StepFn,
 };
+
+/// The step a worker thread is executing and, while it has one, the step's
+/// child process, so the scheduler can sample the child's memory as it runs.
+/// Guarded by the pool's mutex.
+pub const Live_Step = struct {
+    busy: bool = false,
+    step_handle: Step_Handle = 0,
+    /// The running child; null between children and once it is being waited
+    /// for (its pid or handle must not be used after that).
+    child: ?sig.os.process_t = null,
+    /// Largest resident memory seen for the step's children: live samples and
+    /// what each child reported when it exited.
+    peak_bytes: u64 = 0,
+    pool: ?*Thread_Pool = null,
+
+    fn childSpawned(context: ?*anyopaque, child: *const sig_process.Child) void {
+        const self: *Live_Step = @ptrCast(@alignCast(context.?));
+        const pool = self.pool.?;
+        pool.mutex.lockUncancelable(pool.io);
+        self.child = child.handle;
+        pool.mutex.unlock(pool.io);
+    }
+
+    fn childReaping(context: ?*anyopaque) void {
+        const self: *Live_Step = @ptrCast(@alignCast(context.?));
+        const pool = self.pool.?;
+        pool.mutex.lockUncancelable(pool.io);
+        self.child = null;
+        pool.mutex.unlock(pool.io);
+    }
+
+    fn childExited(self: *Live_Step, peak_bytes: u64) void {
+        const pool = self.pool.?;
+        pool.mutex.lockUncancelable(pool.io);
+        self.peak_bytes = @max(self.peak_bytes, peak_bytes);
+        pool.mutex.unlock(pool.io);
+    }
+};
+
+/// The step the calling worker thread is executing; null on any other thread.
+/// `runCommand` uses it to attribute a child process to its step, so every
+/// step function that runs its commands through `runCommand` is measured.
+threadlocal var current_live_step: ?*Live_Step = null;
 
 /// Bounded thread pool for parallel step execution.
 /// Workers pull from a shared BoundedDeque work queue. Each worker buffers
@@ -1724,6 +1792,9 @@ pub const Thread_Pool = struct {
     completed_steps: [MAX_WORK_QUEUE]Completion_Result = undefined,
     completed_count: usize = 0,
 
+    /// What each worker is executing, for memory samples (one slot a worker).
+    live_steps: [MAX_THREADS]Live_Step = undefined,
+
     /// Result of a single step execution, written by the worker thread.
     pub const Completion_Result = struct {
         step_handle: Step_Handle,
@@ -1733,6 +1804,16 @@ pub const Thread_Pool = struct {
         stderr_len: usize = 0,
         output_buf: [OUTPUT_BUF_SIZE]u8 = undefined,
         output_len: usize = 0,
+        /// Peak resident memory of the step's child processes, in bytes; 0
+        /// when it ran none or the system did not report it. Set for failed
+        /// steps too.
+        peak_rss_bytes: u64 = 0,
+    };
+
+    /// A running step's memory as last sampled.
+    pub const Live_Sample = struct {
+        step_handle: Step_Handle,
+        bytes: u64,
     };
 
     /// Initialize the pool and spawn `num_threads` worker threads.
@@ -1750,6 +1831,7 @@ pub const Thread_Pool = struct {
         self.active_count = 0;
         self.completed_count = 0;
         self.work_queue = .{};
+        for (&self.live_steps) |*slot| slot.* = .{};
 
         const count = @min(@max(num_threads, 1), MAX_THREADS);
         self.thread_count = count;
@@ -1762,6 +1844,11 @@ pub const Thread_Pool = struct {
                 return;
             };
         }
+    }
+
+    /// How many steps the pool executes at once (`-j`).
+    pub fn jobs(self: *const Thread_Pool) usize {
+        return self.thread_count;
     }
 
     /// Submit a work item to the pool. Returns CapacityExceeded if the
@@ -1783,6 +1870,36 @@ pub const Thread_Pool = struct {
         while (self.work_queue.count > 0 or self.active_count > 0) {
             self.done_cond.waitUncancelable(self.io, &self.mutex);
         }
+    }
+
+    /// Block until a step has completed, nothing is left to wait for, or
+    /// `timeout_ms` passed (so the caller can sample memory in between).
+    pub fn waitForCompletion(self: *Thread_Pool, timeout_ms: u32) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        if (self.completed_count > 0) return;
+        if (self.work_queue.count == 0 and self.active_count == 0) return;
+        self.done_cond.timedWaitUncancelable(self.io, &self.mutex, timeout_ms);
+    }
+
+    /// Sample the memory of every step that is executing: the largest
+    /// resident size seen for its children so far. Returns how many samples
+    /// were written to `out`.
+    pub fn sampleLive(self: *Thread_Pool, out: []Live_Sample) usize {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        var count: usize = 0;
+        for (&self.live_steps) |*slot| {
+            if (!slot.busy or count == out.len) continue;
+            // The child cannot be waited for while the mutex is held, so its
+            // pid or handle still names it.
+            if (slot.child) |child| slot.peak_bytes = @max(slot.peak_bytes, sig.os.processResidentBytes(child));
+            out[count] = .{ .step_handle = slot.step_handle, .bytes = slot.peak_bytes };
+            count += 1;
+        }
+        return count;
     }
 
     /// Signal all workers to shut down and join their threads.
@@ -1812,6 +1929,7 @@ pub const Thread_Pool = struct {
             out[i].step_handle = self.completed_steps[i].step_handle;
             out[i].succeeded = self.completed_steps[i].succeeded;
             out[i].exit_code = self.completed_steps[i].exit_code;
+            out[i].peak_rss_bytes = self.completed_steps[i].peak_rss_bytes;
             out[i].stderr_len = self.completed_steps[i].stderr_len;
             if (out[i].stderr_len > 0) {
                 @memcpy(out[i].stderr_buf[0..out[i].stderr_len], self.completed_steps[i].stderr_buf[0..out[i].stderr_len]);
@@ -1852,6 +1970,16 @@ pub const Thread_Pool = struct {
                 continue;
             };
 
+            // Claim a slot that tells the scheduler what this worker runs.
+            // There is one per thread, so one is always free.
+            var live: ?*Live_Step = null;
+            for (&pool.live_steps) |*slot| {
+                if (slot.busy) continue;
+                slot.* = .{ .busy = true, .step_handle = item.step_handle, .pool = pool };
+                live = slot;
+                break;
+            }
+
             pool.active_count += 1;
             pool.mutex.unlock(pool.io);
 
@@ -1871,10 +1999,12 @@ pub const Thread_Pool = struct {
             if (pool.build_ctx) |bctx| {
                 ctx.build_ctx = bctx;
             }
+            current_live_step = live;
             const succeeded = if (item.step_fn(&ctx)) |_| true else |_| blk: {
                 exit_code = 1; // Default non-zero exit code for failed steps.
                 break :blk false;
             };
+            current_live_step = null;
 
             // Output and stderr capture is handled by the step functions
             // themselves via the Step_Context's I/O context.
@@ -1886,11 +2016,19 @@ pub const Thread_Pool = struct {
             // Lock → record completion → signal → unlock.
             pool.mutex.lockUncancelable(pool.io);
 
+            var peak_rss_bytes: u64 = 0;
+            if (live) |slot| {
+                peak_rss_bytes = slot.peak_bytes;
+                slot.busy = false;
+                slot.child = null;
+            }
+
             if (pool.completed_count < MAX_WORK_QUEUE) {
                 var result = &pool.completed_steps[pool.completed_count];
                 result.step_handle = item.step_handle;
                 result.succeeded = succeeded;
                 result.exit_code = exit_code;
+                result.peak_rss_bytes = peak_rss_bytes;
                 result.stderr_len = stderr_len;
                 if (stderr_len > 0) {
                     @memcpy(result.stderr_buf[0..stderr_len], stderr_buf[0..stderr_len]);
@@ -1917,21 +2055,86 @@ pub const Schedule_Summary = struct {
     failed: usize = 0,
     skipped: usize = 0,
     cached: usize = 0,
+    /// Most steps that ran at once.
+    peak_running: usize = 0,
+    /// Largest sum of the running steps' estimates (raised by live samples), in bytes.
+    peak_in_use: u64 = 0,
+    /// Largest peak resident memory measured for one step, in bytes, and how
+    /// many steps were measured.
+    largest_step_peak: u64 = 0,
+    measured_steps: usize = 0,
+    /// Steps the memory budget held back at least once.
+    held_by_memory: usize = 0,
 };
 
-/// Run the parallel scheduler loop.
-///
-/// 1. Compute the ready set (steps with all deps met, not yet completed/failed/skipped)
-/// 2. For each ready step, check the cache — if hit, mark succeeded and skip execution
-/// 3. For cache misses, submit to the thread pool
-/// 4. Wait for completions, update state, propagate failures
-/// 5. Repeat until all steps are done or failed/skipped
-///
-/// When `keep_going` is false, the scheduler aborts on the first failure
-/// (marking remaining steps as skipped). When true, independent steps continue.
-///
-/// `registry` is mutated (step states updated). `graph` and `cache` are read.
-/// `pool` must already be initialized.
+/// What the scheduler needs besides the graph: reporting, and the memory
+/// budget with the inputs of the per-step estimates.
+pub const Schedule_Options = struct {
+    verbose: bool = false,
+    /// Continue with independent steps after a failure.
+    keep_going: bool = false,
+    /// Print each step's measured peak and the budget when the build ends.
+    benchmark: bool = false,
+    /// The budget in force. The default is "no limit".
+    budget: memory_budget.Budget = .{ .limit = 0, .source = .flag, .available = 0 },
+    /// Peaks measured by earlier runs; this run's are recorded into it.
+    peaks: ?*memory_budget.Peak_Store = null,
+    /// `ctx.setDefaultStepMaxRss`: the estimate of a step that runs the
+    /// compiler and has nothing declared or measured. 0 = the built-in one.
+    project_default: u64 = 0,
+    /// What, with the step name, identifies a step in `peaks`.
+    optimize: []const u8 = "",
+    target: []const u8 = "",
+    cpu: []const u8 = "",
+    /// How often running children are sampled, in milliseconds.
+    sample_interval_ms: u32 = 250,
+};
+
+fn stepPeakKey(entry: *const Step_Entry, options: *const Schedule_Options) u64 {
+    return memory_budget.stepKey(entry.name[0..entry.name_len], options.optimize, options.target, options.cpu);
+}
+
+/// A step's peak-memory estimate: declared, else measured last time, else the
+/// project default, else the built-in default. The defaults apply to steps
+/// that run the compiler (compile, test and object steps: Step_Entry.runs_compiler).
+pub fn stepEstimate(entry: *const Step_Entry, options: *const Schedule_Options) memory_budget.Estimate {
+    const measured: ?u64 = if (options.peaks) |peaks| peaks.lookup(stepPeakKey(entry, options)) else null;
+    return memory_budget.estimate(@as(u64, entry.max_rss_mib) * memory_budget.MIB, measured, options.project_default, entry.runs_compiler);
+}
+
+fn estimateSourceName(source: memory_budget.Estimate_Source) []const u8 {
+    return switch (source) {
+        .declared => "declared",
+        .measured => "measured last run",
+        .project_default => "project default",
+        .builtin_default => "default",
+        .none => "none",
+    };
+}
+
+/// Print the budget in force and where it came from.
+pub fn printBudget(io: sig_io.Io, budget: memory_budget.Budget, job_count: usize) void {
+    const origin: []const u8 = switch (budget.source) {
+        .flag => "--maxrss",
+        .environment => "SIG_BUILD_MAXRSS",
+        .available_memory => "3/4 of available memory",
+        .unknown_memory => "available memory unknown",
+    };
+    if (budget.limit == 0) {
+        printMsg(io, "memory budget: none ({s}), {d} jobs", .{ origin, job_count });
+    } else if (budget.source == .available_memory) {
+        printMsg(io, "memory budget: {d} MiB (3/4 of {d} MiB available), {d} jobs", .{
+            memory_budget.toMib(budget.limit),
+            memory_budget.toMib(budget.available),
+            job_count,
+        });
+    } else {
+        printMsg(io, "memory budget: {d} MiB ({s}), {d} jobs", .{ memory_budget.toMib(budget.limit), origin, job_count });
+    }
+}
+
+/// Run the parallel scheduler loop with no memory budget (`-j` alone limits
+/// what runs at once). See runSchedulerBudgeted.
 pub fn runScheduler(
     registry: *Step_Registry,
     graph: *const Dependency_Graph,
@@ -1941,6 +2144,39 @@ pub fn runScheduler(
     verbose: bool,
     keep_going: bool,
 ) Schedule_Summary {
+    return runSchedulerBudgeted(registry, graph, cache, pool, io, .{ .verbose = verbose, .keep_going = keep_going });
+}
+
+/// Run the parallel scheduler loop.
+///
+/// 1. Compute the ready set (steps with all deps met, not yet completed/failed/skipped)
+/// 2. For each ready step, in order, check the cache — if hit, mark succeeded
+///    and skip execution
+/// 3. Otherwise start it if a job slot is free and its peak-memory estimate
+///    fits the budget next to the running steps; a step always starts when
+///    nothing is running. A step that does not fit stays ready, and later,
+///    smaller ready steps may start before it.
+/// 4. Wait for a completion (sampling the running children's memory while
+///    waiting: a step that uses more than its estimate counts for what it
+///    uses), update state, propagate failures
+/// 5. Repeat until all steps are done or failed/skipped
+///
+/// When `keep_going` is false, no step starts after the first failure: the
+/// running ones finish and the rest are marked skipped. When true,
+/// independent steps continue.
+///
+/// `registry` is mutated (step states updated). `graph` and `cache` are read.
+/// `pool` must already be initialized: a Thread_Pool, or anything with its
+/// `jobs`, `submit`, `waitForCompletion`, `sampleLive` and `drainCompleted`.
+pub fn runSchedulerBudgeted(
+    registry: *Step_Registry,
+    graph: *const Dependency_Graph,
+    cache: *Cache_Map,
+    pool: anytype,
+    io: sig_io.Io,
+    options: Schedule_Options,
+) Schedule_Summary {
+    const verbose = options.verbose;
     var summary: Schedule_Summary = .{};
     summary.total = registry.count;
 
@@ -1962,74 +2198,248 @@ pub fn runScheduler(
         }
     }
 
-    while (true) {
-        // 1. Compute the ready set: steps not done and with all deps in done_bits.
-        var ready_buf: [MAX_STEPS]Step_Handle = undefined;
-        const ready = graph.readySet(&done_bits, &ready_buf);
+    var admission: memory_budget.Admission = .{ .limit = options.budget.limit, .jobs = @max(pool.jobs(), 1) };
+    // Per step: its estimate when it started, what it counts for now (the
+    // estimate, raised by live samples), the last value reported as growth,
+    // why it last had to wait, and its measured peak.
+    const Step_Memory = struct {
+        estimate: u64 = 0,
+        counted: u64 = 0,
+        reported: u64 = 0,
+        peak: u64 = 0,
+        waited: memory_budget.Decision = .start,
+        held_by_memory: bool = false,
+    };
+    var memory: [MAX_STEPS]Step_Memory = @splat(.{});
+    var stop_starting = false;
 
-        if (ready.len == 0) {
-            // No more ready steps. If there's still active work, wait for completions.
-            if (pool.active_count > 0 or pool.work_queue.count > 0) {
-                pool.waitAll();
-                // Process completions and loop again.
-                processCompletions(pool, registry, graph, &completed_bits, &failed_bits, &skipped_bits, &done_bits, &dispatched_bits, &summary, io, verbose);
-                // Abort early if not --keep-going and a failure occurred.
-                if (!keep_going and summary.failed > 0) break;
-                continue;
+    if (verbose or options.benchmark) printBudget(io, options.budget, admission.jobs);
+
+    while (true) {
+        var rescan = false;
+
+        // 1-3. For each ready step, in order: cache hit, start, or wait.
+        if (!stop_starting) {
+            var ready_buf: [MAX_STEPS]Step_Handle = undefined;
+            const ready = graph.readySet(&done_bits, &ready_buf);
+            for (ready) |handle| {
+                const idx: usize = handle;
+                if (dispatched_bits.isSet(idx)) continue; // already dispatched
+                if (done_bits.isSet(idx)) continue; // already done
+
+                const entry = &registry.entries[idx];
+                const step_name = entry.name[0..entry.name_len];
+
+                // Check cache: if the step's content hash matches, skip execution.
+                if (cache.lookup(step_name)) |_| {
+                    // Cache hit — mark as succeeded without executing.
+                    entry.state = .succeeded;
+                    completed_bits.set(idx) catch {};
+                    done_bits.set(idx) catch {};
+                    summary.cached += 1;
+                    summary.succeeded += 1;
+                    if (verbose) {
+                        printMsg(io, "  CACHE: {s}", .{step_name});
+                    }
+                    // Its dependents may be ready now.
+                    rescan = true;
+                    continue;
+                }
+
+                // Cache miss — start it if a job slot is free and it fits.
+                const step_estimate = stepEstimate(entry, &options);
+                const decision = admission.decide(step_estimate.bytes);
+                if (decision != .start) {
+                    if (decision == .wait_memory and !memory[idx].held_by_memory) {
+                        memory[idx].held_by_memory = true;
+                        summary.held_by_memory += 1;
+                    }
+                    if (verbose and memory[idx].waited != decision) {
+                        if (decision == .wait_memory) {
+                            printMsg(io, "  WAIT:  {s} (memory: needs {d} MiB, {d} of {d} MiB in use by {d} running)", .{
+                                step_name,
+                                memory_budget.toMib(step_estimate.bytes),
+                                memory_budget.toMib(admission.in_use),
+                                memory_budget.toMib(admission.limit),
+                                admission.running,
+                            });
+                        } else {
+                            printMsg(io, "  WAIT:  {s} (jobs: {d} of {d} running)", .{ step_name, admission.running, admission.jobs });
+                        }
+                    }
+                    memory[idx].waited = decision;
+                    continue;
+                }
+
+                entry.state = .running;
+                dispatched_bits.set(idx) catch {};
+                pool.submit(.{
+                    .step_handle = handle,
+                    .step_fn = entry.make_fn,
+                }) catch {
+                    // Queue full — mark as failed.
+                    entry.state = .failed;
+                    failed_bits.set(idx) catch {};
+                    done_bits.set(idx) catch {};
+                    summary.failed += 1;
+                    // Propagate failure to transitive dependents.
+                    propagateSkips(graph, handle, registry, &skipped_bits, &done_bits, &summary);
+                    rescan = true;
+                    continue;
+                };
+                memory[idx].estimate = step_estimate.bytes;
+                memory[idx].counted = step_estimate.bytes;
+                memory[idx].reported = step_estimate.bytes;
+                admission.started(step_estimate.bytes);
+                if (verbose) {
+                    printMsg(io, "  START: {s} (estimate {d} MiB, {s}; {d} of {d} MiB in use by {d} running)", .{
+                        step_name,
+                        memory_budget.toMib(step_estimate.bytes),
+                        estimateSourceName(step_estimate.source),
+                        memory_budget.toMib(admission.in_use),
+                        memory_budget.toMib(admission.limit),
+                        admission.running,
+                    });
+                }
             }
-            // Truly done — no ready steps and no active work.
+        }
+        if (!options.keep_going and summary.failed > 0) stop_starting = true;
+
+        // Nothing is running and nothing could start: all done (a step always
+        // starts when nothing is running, so no ready step is left behind).
+        if (admission.running == 0) {
+            if (rescan and !stop_starting) continue;
             break;
         }
 
-        // 2 & 3. For each ready step: check cache or dispatch.
-        for (ready) |handle| {
-            const idx: usize = handle;
-            if (dispatched_bits.isSet(idx)) continue; // already dispatched
-            if (done_bits.isSet(idx)) continue; // already done
+        // 4. Wait for a completion, or for the next memory sample.
+        pool.waitForCompletion(options.sample_interval_ms);
 
+        // A running step that uses more than it is counted for counts for
+        // what it uses: one low estimate then stops further admissions
+        // instead of compounding.
+        var samples: [MAX_THREADS]Thread_Pool.Live_Sample = undefined;
+        for (samples[0..pool.sampleLive(&samples)]) |sample| {
+            const idx: usize = sample.step_handle;
+            const step_memory = &memory[idx];
+            step_memory.peak = @max(step_memory.peak, sample.bytes);
+            if (sample.bytes <= step_memory.counted) continue;
+            admission.grew(step_memory.counted, sample.bytes);
+            step_memory.counted = sample.bytes;
+            // Report growth in steps of a quarter, not every sample.
+            if (verbose and sample.bytes >= step_memory.reported + step_memory.reported / 4 + 64 * memory_budget.MIB) {
+                const entry = &registry.entries[idx];
+                printMsg(io, "  GROW:  {s} uses {d} MiB, above its estimate of {d} MiB; {d} of {d} MiB in use", .{
+                    entry.name[0..entry.name_len],
+                    memory_budget.toMib(sample.bytes),
+                    memory_budget.toMib(step_memory.estimate),
+                    memory_budget.toMib(admission.in_use),
+                    memory_budget.toMib(admission.limit),
+                });
+                step_memory.reported = sample.bytes;
+            }
+        }
+
+        // Process completions: update state, record peaks, propagate failures.
+        var results: [MAX_THREADS]Thread_Pool.Completion_Result = undefined;
+        const completed = pool.drainCompleted(&results);
+        for (results[0..completed]) |*result| {
+            const handle = result.step_handle;
+            const idx: usize = handle;
             const entry = &registry.entries[idx];
             const step_name = entry.name[0..entry.name_len];
+            const step_memory = &memory[idx];
 
-            // Check cache: if the step's content hash matches, skip execution.
-            if (cache.lookup(step_name)) |_| {
-                // Cache hit — mark as succeeded without executing.
+            admission.finished(step_memory.counted);
+            // The measured peak is kept for failed steps too: a compile the
+            // system killed for its memory is the estimate the next run needs.
+            step_memory.peak = @max(step_memory.peak, result.peak_rss_bytes);
+            if (step_memory.peak > 0) {
+                summary.measured_steps += 1;
+                summary.largest_step_peak = @max(summary.largest_step_peak, step_memory.peak);
+                if (options.peaks) |peaks| peaks.record(stepPeakKey(entry, &options), step_memory.peak);
+            }
+
+            if (result.succeeded) {
                 entry.state = .succeeded;
                 completed_bits.set(idx) catch {};
                 done_bits.set(idx) catch {};
-                summary.cached += 1;
                 summary.succeeded += 1;
-                if (verbose) {
-                    printMsg(io, "  CACHE: {s}", .{step_name});
-                }
-                continue;
-            }
 
-            // Cache miss — dispatch to thread pool.
-            entry.state = .running;
-            dispatched_bits.set(idx) catch {};
-            if (verbose) {
-                printMsg(io, "  START: {s}", .{step_name});
-            }
-            pool.submit(.{
-                .step_handle = handle,
-                .step_fn = entry.make_fn,
-            }) catch {
-                // Queue full — mark as failed.
+                if (verbose) {
+                    if (step_memory.peak > 0) {
+                        printMsg(io, "  DONE:  {s} (peak {d} MiB, estimate {d} MiB)", .{
+                            step_name,
+                            memory_budget.toMib(step_memory.peak),
+                            memory_budget.toMib(step_memory.estimate),
+                        });
+                    } else {
+                        printMsg(io, "  DONE:  {s}", .{step_name});
+                    }
+                }
+
+                // Flush buffered output atomically.
+                if (result.output_len > 0) {
+                    // Write the step's buffered output to stdout in one shot.
+                    const output = result.output_buf[0..result.output_len];
+                    const stdout = sig_io.File.stdout();
+                    stdout.writeStreamingAll(io, output) catch {};
+                }
+            } else {
                 entry.state = .failed;
                 failed_bits.set(idx) catch {};
                 done_bits.set(idx) catch {};
                 summary.failed += 1;
-                // Propagate failure to transitive dependents.
+
+                // Report step failure with details.
+                printMsg(io, "FAIL: step '{s}' exited with code {d}", .{ step_name, result.exit_code });
+                if (result.stderr_len > 0) {
+                    printMsg(io, "  stderr: {s}", .{result.stderr_buf[0..result.stderr_len]});
+                }
+                if (verbose and step_memory.peak > 0) {
+                    printMsg(io, "  PEAK:  {s} reached {d} MiB before it failed (estimate {d} MiB)", .{
+                        step_name,
+                        memory_budget.toMib(step_memory.peak),
+                        memory_budget.toMib(step_memory.estimate),
+                    });
+                }
+
+                // Propagate failure: mark all transitive dependents as skipped.
                 propagateSkips(graph, handle, registry, &skipped_bits, &done_bits, &summary);
-            };
+            }
         }
 
-        // 4. Wait for at least one completion before looping.
-        pool.waitAll();
-        processCompletions(pool, registry, graph, &completed_bits, &failed_bits, &skipped_bits, &done_bits, &dispatched_bits, &summary, io, verbose);
+        // No step starts after a failure unless --keep-going.
+        if (!options.keep_going and summary.failed > 0) stop_starting = true;
+    }
 
-        // Abort early if not --keep-going and a failure occurred.
-        if (!keep_going and summary.failed > 0) break;
+    summary.peak_running = admission.peak_running;
+    summary.peak_in_use = admission.peak_in_use;
+
+    if (options.benchmark) {
+        printMsg(io, "\n── benchmark: step memory ──", .{});
+        printMsg(io, "", .{});
+        printMsg(io, "| Step | Peak RSS | Estimate |", .{});
+        printMsg(io, "|---|--:|--:|", .{});
+        for (0..registry.count) |i| {
+            if (!dispatched_bits.isSet(i)) continue;
+            const entry = &registry.entries[i];
+            if (memory[i].peak > 0) {
+                printMsg(io, "| {s} | {d} MiB | {d} MiB |", .{
+                    entry.name[0..entry.name_len],
+                    memory_budget.toMib(memory[i].peak),
+                    memory_budget.toMib(memory[i].estimate),
+                });
+            } else {
+                printMsg(io, "| {s} | not measured | {d} MiB |", .{ entry.name[0..entry.name_len], memory_budget.toMib(memory[i].estimate) });
+            }
+        }
+        printMsg(io, "", .{});
+        printMsg(io, "most steps at once: {d}; largest sum of estimates in use: {d} MiB; steps held back by memory: {d}", .{
+            summary.peak_running,
+            memory_budget.toMib(summary.peak_in_use),
+            summary.held_by_memory,
+        });
     }
 
     // Mark any remaining pending steps that were never reached as skipped.
@@ -2041,67 +2451,6 @@ pub fn runScheduler(
     }
 
     return summary;
-}
-
-/// Process completed work items from the thread pool, updating step states
-/// and propagating failures.
-fn processCompletions(
-    pool: *Thread_Pool,
-    registry: *Step_Registry,
-    graph: *const Dependency_Graph,
-    completed_bits: *containers.BoundedBitSet(MAX_STEPS),
-    failed_bits: *containers.BoundedBitSet(MAX_STEPS),
-    skipped_bits: *containers.BoundedBitSet(MAX_STEPS),
-    done_bits: *containers.BoundedBitSet(MAX_STEPS),
-    dispatched_bits: *containers.BoundedBitSet(MAX_STEPS),
-    summary: *Schedule_Summary,
-    io: sig_io.Io,
-    verbose: bool,
-) void {
-    var results: [MAX_WORK_QUEUE]Thread_Pool.Completion_Result = undefined;
-    const count = pool.drainCompleted(&results);
-
-    _ = dispatched_bits;
-
-    for (0..count) |i| {
-        const handle = results[i].step_handle;
-        const idx: usize = handle;
-        const entry = &registry.entries[idx];
-        const step_name = entry.name[0..entry.name_len];
-
-        if (results[i].succeeded) {
-            entry.state = .succeeded;
-            completed_bits.set(idx) catch {};
-            done_bits.set(idx) catch {};
-            summary.succeeded += 1;
-
-            if (verbose) {
-                printMsg(io, "  DONE:  {s}", .{step_name});
-            }
-
-            // Flush buffered output atomically.
-            if (results[i].output_len > 0) {
-                // Write the step's buffered output to stdout in one shot.
-                const output = results[i].output_buf[0..results[i].output_len];
-                const stdout = sig_io.File.stdout();
-                stdout.writeStreamingAll(io, output) catch {};
-            }
-        } else {
-            entry.state = .failed;
-            failed_bits.set(idx) catch {};
-            done_bits.set(idx) catch {};
-            summary.failed += 1;
-
-            // Report step failure with details.
-            printMsg(io, "FAIL: step '{s}' exited with code {d}", .{ step_name, results[i].exit_code });
-            if (results[i].stderr_len > 0) {
-                printMsg(io, "  stderr: {s}", .{results[i].stderr_buf[0..results[i].stderr_len]});
-            }
-
-            // Propagate failure: mark all transitive dependents as skipped.
-            propagateSkips(graph, handle, registry, skipped_bits, done_bits, summary);
-        }
-    }
 }
 
 /// Walk the dependency graph from a failed step and mark all transitive
@@ -2137,6 +2486,402 @@ fn propagateSkips(
             }
         }
     }
+}
+
+// ── Scheduler tests ──────────────────────────────────────────────────────────
+//
+// The real scheduler loop, run against a pool that only keeps books: a step
+// "runs" for a planned number of waits, then completes. No threads and no
+// processes, so every interleaving below is exact.
+
+const Scheduler_Test = struct {
+    const GIB = memory_budget.GIB;
+    const MIB = memory_budget.MIB;
+
+    const Plan = struct {
+        /// waitForCompletion calls the step runs for.
+        waits: u32 = 1,
+        fails: bool = false,
+        /// What the step's children report when it ends.
+        peak: u64 = 0,
+        /// What sampling sees while it runs.
+        live: u64 = 0,
+    };
+
+    const Pool = struct {
+        job_count: usize,
+        plan: []const Plan,
+        running: [MAX_THREADS]Step_Handle = undefined,
+        waits_left: [MAX_THREADS]u32 = undefined,
+        running_count: usize = 0,
+        finished: [MAX_THREADS]Step_Handle = undefined,
+        finished_count: usize = 0,
+        max_running: usize = 0,
+        /// Steps in the order they started, and for each step a bit per step
+        /// that was running when it started.
+        start_order: [32]Step_Handle = undefined,
+        started: usize = 0,
+        running_at_start: [32]u32 = @splat(0),
+
+        pub fn jobs(self: *const Pool) usize {
+            return self.job_count;
+        }
+
+        pub fn submit(self: *Pool, item: Work_Item) SigError!void {
+            if (self.running_count >= self.job_count) return error.CapacityExceeded;
+            for (self.running[0..self.running_count]) |other| self.running_at_start[item.step_handle] |= @as(u32, 1) << @intCast(other);
+            self.running[self.running_count] = item.step_handle;
+            self.waits_left[self.running_count] = self.plan[item.step_handle].waits;
+            self.running_count += 1;
+            self.max_running = @max(self.max_running, self.running_count);
+            self.start_order[self.started] = item.step_handle;
+            self.started += 1;
+        }
+
+        pub fn waitForCompletion(self: *Pool, timeout_ms: u32) void {
+            _ = timeout_ms;
+            var kept: usize = 0;
+            for (0..self.running_count) |i| {
+                self.waits_left[i] -= 1;
+                if (self.waits_left[i] == 0) {
+                    self.finished[self.finished_count] = self.running[i];
+                    self.finished_count += 1;
+                } else {
+                    self.running[kept] = self.running[i];
+                    self.waits_left[kept] = self.waits_left[i];
+                    kept += 1;
+                }
+            }
+            self.running_count = kept;
+        }
+
+        pub fn sampleLive(self: *Pool, out: []Thread_Pool.Live_Sample) usize {
+            for (self.running[0..self.running_count], 0..) |handle, i| {
+                out[i] = .{ .step_handle = handle, .bytes = self.plan[handle].live };
+            }
+            return self.running_count;
+        }
+
+        pub fn drainCompleted(self: *Pool, out: []Thread_Pool.Completion_Result) usize {
+            for (self.finished[0..self.finished_count], 0..) |handle, i| {
+                out[i].step_handle = handle;
+                out[i].succeeded = !self.plan[handle].fails;
+                out[i].exit_code = @intFromBool(self.plan[handle].fails);
+                out[i].peak_rss_bytes = self.plan[handle].peak;
+                out[i].stderr_len = 0;
+                out[i].output_len = 0;
+            }
+            const count = self.finished_count;
+            self.finished_count = 0;
+            return count;
+        }
+
+        fn wasRunningAtStartOf(self: *const Pool, running_step: Step_Handle, started_step: Step_Handle) bool {
+            return self.running_at_start[started_step] & (@as(u32, 1) << @intCast(running_step)) != 0;
+        }
+    };
+
+    // The registries are megabytes: static, and reset for each test.
+    var registry: Step_Registry = .{};
+    var graph: Dependency_Graph = .{};
+    var cache: Cache_Map = .{};
+    var peaks: memory_budget.Peak_Store = .{};
+
+    fn noop(ctx: *Step_Context) SigError!void {
+        _ = ctx;
+    }
+
+    fn reset() void {
+        registry.count = 0;
+        registry.paths.len = 0;
+        graph.node_count = 0;
+        graph.adj_counts = @splat(0);
+        cache.count = 0;
+        peaks.count = 0;
+    }
+
+    /// A step that runs the compiler (it has a source path) with a declared
+    /// peak; 0 leaves it undeclared.
+    fn compileStep(name: []const u8, declared: u64) !Step_Handle {
+        const handle = try registry.registerPath(name, "source.sig", &noop);
+        registry.entries[handle].max_rss_mib = @intCast(declared / MIB);
+        graph.node_count = registry.count;
+        return handle;
+    }
+
+    fn run(pool: *Pool, limit: u64, options: Schedule_Options) Schedule_Summary {
+        var with_budget = options;
+        with_budget.budget = .{ .limit = limit, .source = .flag, .available = 0 };
+        return runSchedulerBudgeted(&registry, &graph, &cache, pool, .{}, with_budget);
+    }
+};
+
+test "scheduler: a low budget runs two steps one after the other that otherwise overlap" {
+    const T = Scheduler_Test;
+    const plan = [_]T.Plan{ .{ .waits = 2 }, .{ .waits = 2 } };
+
+    T.reset();
+    const a = try T.compileStep("contract-a", 600 * T.MIB);
+    const b = try T.compileStep("contract-b", 600 * T.MIB);
+    var roomy: T.Pool = .{ .job_count = 4, .plan = &plan };
+    const roomy_summary = T.run(&roomy, 4 * T.GIB, .{});
+    try std.testing.expectEqual(@as(usize, 2), roomy.max_running);
+    try std.testing.expect(roomy.wasRunningAtStartOf(a, b));
+    try std.testing.expectEqual(@as(usize, 2), roomy_summary.succeeded);
+    try std.testing.expectEqual(@as(usize, 0), roomy_summary.held_by_memory);
+    try std.testing.expectEqual(@as(u64, 1200 * T.MIB), roomy_summary.peak_in_use);
+
+    T.reset();
+    _ = try T.compileStep("contract-a", 600 * T.MIB);
+    _ = try T.compileStep("contract-b", 600 * T.MIB);
+    var tight: T.Pool = .{ .job_count = 4, .plan = &plan };
+    const tight_summary = T.run(&tight, 1 * T.GIB, .{});
+    try std.testing.expectEqual(@as(usize, 1), tight.max_running);
+    try std.testing.expect(!tight.wasRunningAtStartOf(a, b));
+    try std.testing.expectEqualSlices(Step_Handle, &.{ a, b }, tight.start_order[0..tight.started]);
+    try std.testing.expectEqual(@as(usize, 2), tight_summary.succeeded);
+    try std.testing.expectEqual(@as(usize, 1), tight_summary.held_by_memory);
+    try std.testing.expectEqual(@as(usize, 1), tight_summary.peak_running);
+}
+
+test "scheduler: a step larger than the whole budget runs alone and the build finishes" {
+    const T = Scheduler_Test;
+    T.reset();
+    const engine = try T.compileStep("engine", 8 * T.GIB);
+    const small_a = try T.compileStep("small-a", 100 * T.MIB);
+    const small_b = try T.compileStep("small-b", 100 * T.MIB);
+    const plan = [_]T.Plan{ .{ .waits = 3 }, .{}, .{} };
+    var pool: T.Pool = .{ .job_count = 4, .plan = &plan };
+    const summary = T.run(&pool, 4 * T.GIB, .{});
+    // The oversized step starts although it exceeds the budget, nothing joins
+    // it, and the small steps then run together.
+    try std.testing.expectEqualSlices(Step_Handle, &.{ engine, small_a, small_b }, pool.start_order[0..pool.started]);
+    try std.testing.expect(!pool.wasRunningAtStartOf(engine, small_a));
+    try std.testing.expect(!pool.wasRunningAtStartOf(engine, small_b));
+    try std.testing.expect(pool.wasRunningAtStartOf(small_a, small_b));
+    try std.testing.expectEqual(@as(usize, 3), summary.succeeded);
+    try std.testing.expectEqual(@as(usize, 2), summary.held_by_memory);
+
+    // Several oversized steps: one at a time, in order, never stuck.
+    T.reset();
+    for ([_][]const u8{ "engine-1", "engine-2", "engine-3" }) |name| _ = try T.compileStep(name, 8 * T.GIB);
+    var serial: T.Pool = .{ .job_count = 4, .plan = &plan };
+    const serial_summary = T.run(&serial, 4 * T.GIB, .{});
+    try std.testing.expectEqual(@as(usize, 1), serial.max_running);
+    try std.testing.expectEqualSlices(Step_Handle, &.{ 0, 1, 2 }, serial.start_order[0..serial.started]);
+    try std.testing.expectEqual(@as(usize, 3), serial_summary.succeeded);
+}
+
+test "scheduler: many small steps fill the budget, and -j still applies" {
+    const T = Scheduler_Test;
+    const plan: [12]T.Plan = @splat(.{ .waits = 2 });
+    const names = [_][]const u8{ "t00", "t01", "t02", "t03", "t04", "t05", "t06", "t07", "t08", "t09", "t10", "t11" };
+
+    // 2 GiB hold six 300 MiB steps; eight job slots are not the limit.
+    T.reset();
+    for (names) |name| _ = try T.compileStep(name, 300 * T.MIB);
+    var by_memory: T.Pool = .{ .job_count = 8, .plan = &plan };
+    const by_memory_summary = T.run(&by_memory, 2 * T.GIB, .{});
+    try std.testing.expectEqual(@as(usize, 6), by_memory.max_running);
+    try std.testing.expectEqual(@as(usize, 12), by_memory_summary.succeeded);
+    try std.testing.expectEqual(@as(u64, 1800 * T.MIB), by_memory_summary.peak_in_use);
+    // The existing order is kept: steps start in registration order.
+    for (by_memory.start_order[0..by_memory.started], 0..) |handle, position| try std.testing.expectEqual(position, @as(usize, handle));
+
+    // With memory to spare, four job slots are.
+    T.reset();
+    for (names) |name| _ = try T.compileStep(name, 300 * T.MIB);
+    var by_jobs: T.Pool = .{ .job_count = 4, .plan = &plan };
+    const by_jobs_summary = T.run(&by_jobs, 64 * T.GIB, .{});
+    try std.testing.expectEqual(@as(usize, 4), by_jobs.max_running);
+    try std.testing.expectEqual(@as(usize, 0), by_jobs_summary.held_by_memory);
+    try std.testing.expectEqual(@as(usize, 12), by_jobs_summary.succeeded);
+
+    // No budget at all: the behaviour of -j alone.
+    T.reset();
+    for (names) |name| _ = try T.compileStep(name, 300 * T.MIB);
+    var unlimited: T.Pool = .{ .job_count = 4, .plan = &plan };
+    _ = T.run(&unlimited, 0, .{});
+    try std.testing.expectEqual(@as(usize, 4), unlimited.max_running);
+}
+
+test "scheduler: a step that does not fit waits while later, smaller steps start" {
+    const T = Scheduler_Test;
+    T.reset();
+    const first = try T.compileStep("engine-a", 3 * T.GIB);
+    const second = try T.compileStep("engine-b", 3 * T.GIB);
+    const third = try T.compileStep("unit", 1 * T.GIB);
+    const plan = [_]T.Plan{ .{ .waits = 2 }, .{ .waits = 2 }, .{ .waits = 1 } };
+    var pool: T.Pool = .{ .job_count = 4, .plan = &plan };
+    const summary = T.run(&pool, 4 * T.GIB, .{});
+    // engine-b (3 GiB) does not fit next to engine-a; unit (1 GiB) does.
+    try std.testing.expectEqualSlices(Step_Handle, &.{ first, third, second }, pool.start_order[0..pool.started]);
+    try std.testing.expect(pool.wasRunningAtStartOf(first, third));
+    try std.testing.expect(!pool.wasRunningAtStartOf(first, second));
+    try std.testing.expectEqual(@as(usize, 3), summary.succeeded);
+    try std.testing.expect(summary.peak_in_use <= 4 * T.GIB);
+}
+
+test "scheduler: a step seen above its estimate holds back further steps" {
+    const T = Scheduler_Test;
+    // engine is estimated at 1 GiB but uses 7; quick runs next to it, and
+    // late (2 GiB) becomes ready when quick ends, while engine still runs.
+    const grows = [_]T.Plan{ .{ .waits = 3, .live = 7 * T.GIB, .peak = 7 * T.GIB }, .{ .waits = 1 }, .{ .waits = 1 } };
+    const honest = [_]T.Plan{ .{ .waits = 3, .live = 900 * T.MIB, .peak = 900 * T.MIB }, .{ .waits = 1 }, .{ .waits = 1 } };
+
+    for ([_][]const T.Plan{ &grows, &honest }, 0..) |plan, case| {
+        T.reset();
+        const engine = try T.compileStep("engine", 1 * T.GIB);
+        const quick = try T.compileStep("quick", 1 * T.GIB);
+        const late = try T.compileStep("late", 2 * T.GIB);
+        try T.graph.addEdge(late, quick);
+        var pool: T.Pool = .{ .job_count = 4, .plan = plan };
+        const summary = T.run(&pool, 8 * T.GIB, .{ .peaks = &T.peaks });
+        try std.testing.expectEqual(@as(usize, 3), summary.succeeded);
+        try std.testing.expect(pool.wasRunningAtStartOf(engine, quick));
+        if (case == 0) {
+            // 7 GiB live + 2 GiB > 8 GiB: late waits for engine to finish.
+            try std.testing.expect(!pool.wasRunningAtStartOf(engine, late));
+            try std.testing.expectEqual(@as(usize, 1), summary.held_by_memory);
+            try std.testing.expectEqual(@as(u64, 8 * T.GIB), summary.peak_in_use);
+            try std.testing.expectEqual(@as(u64, 7 * T.GIB), summary.largest_step_peak);
+        } else {
+            // Within its estimate: late starts next to it.
+            try std.testing.expect(pool.wasRunningAtStartOf(engine, late));
+            try std.testing.expectEqual(@as(usize, 0), summary.held_by_memory);
+        }
+    }
+}
+
+test "scheduler: measured peaks become the next run's estimates, for failed steps too" {
+    const T = Scheduler_Test;
+    T.reset();
+    const options: Schedule_Options = .{ .peaks = &T.peaks, .optimize = "ReleaseSafe", .project_default = 3 * T.GIB };
+    const engine = try T.compileStep("engine", 0);
+    const killed = try T.compileStep("killed", 0);
+    const plain = try T.registry.register("plain", "a step that runs no compiler", &T.noop);
+    T.graph.node_count = T.registry.count;
+    // A cold cache: the project default for compiler steps, nothing for others.
+    try std.testing.expectEqual(memory_budget.Estimate{ .bytes = 3 * T.GIB, .source = .project_default }, stepEstimate(&T.registry.entries[engine], &options));
+    try std.testing.expectEqual(memory_budget.Estimate{ .bytes = 0, .source = .none }, stepEstimate(&T.registry.entries[plain], &options));
+    var without_default = options;
+    without_default.project_default = 0;
+    try std.testing.expectEqual(memory_budget.Estimate{ .bytes = 2 * T.GIB, .source = .builtin_default }, stepEstimate(&T.registry.entries[engine], &without_default));
+
+    const plan = [_]T.Plan{ .{ .peak = 5 * T.GIB }, .{ .fails = true, .peak = 6 * T.GIB }, .{} };
+    var pool: T.Pool = .{ .job_count = 4, .plan = &plan };
+    const summary = T.run(&pool, 0, .{ .peaks = &T.peaks, .optimize = "ReleaseSafe", .project_default = 3 * T.GIB, .keep_going = true });
+    try std.testing.expectEqual(@as(usize, 2), summary.succeeded);
+    try std.testing.expectEqual(@as(usize, 1), summary.failed);
+    try std.testing.expectEqual(@as(usize, 2), summary.measured_steps);
+    try std.testing.expectEqual(@as(u64, 6 * T.GIB), summary.largest_step_peak);
+
+    // The next run: measured peak plus one eighth, also for the step that failed.
+    try std.testing.expectEqual(memory_budget.Estimate{ .bytes = 5 * T.GIB + 640 * T.MIB, .source = .measured }, stepEstimate(&T.registry.entries[engine], &options));
+    try std.testing.expectEqual(memory_budget.Estimate{ .bytes = 6 * T.GIB + 768 * T.MIB, .source = .measured }, stepEstimate(&T.registry.entries[killed], &options));
+    try std.testing.expectEqual(memory_budget.Estimate{ .bytes = 0, .source = .none }, stepEstimate(&T.registry.entries[plain], &options));
+    // Another optimize mode is another build: nothing measured yet.
+    var debug = options;
+    debug.optimize = "Debug";
+    try std.testing.expectEqual(memory_budget.Estimate_Source.project_default, stepEstimate(&T.registry.entries[engine], &debug).source);
+    // A declaration wins over the measurement.
+    T.registry.entries[engine].max_rss_mib = 9 * 1024;
+    try std.testing.expectEqual(memory_budget.Estimate{ .bytes = 9 * T.GIB, .source = .declared }, stepEstimate(&T.registry.entries[engine], &options));
+}
+
+test "scheduler: dependencies, failure and --keep-going behave as before" {
+    const T = Scheduler_Test;
+    const plan = [_]T.Plan{ .{ .fails = true }, .{}, .{}, .{} };
+
+    // fails <- dependent; independent-1, independent-2. One job slot.
+    for ([_]bool{ false, true }) |keep_going| {
+        T.reset();
+        const fails = try T.compileStep("fails", 0);
+        const dependent = try T.compileStep("dependent", 0);
+        const independent_1 = try T.compileStep("independent-1", 0);
+        const independent_2 = try T.compileStep("independent-2", 0);
+        try T.graph.addEdge(dependent, fails);
+        var pool: T.Pool = .{ .job_count = 1, .plan = &plan };
+        const summary = T.run(&pool, 0, .{ .keep_going = keep_going });
+        try std.testing.expectEqual(@as(usize, 1), summary.failed);
+        try std.testing.expectEqual(Step_State.failed, T.registry.entries[fails].state);
+        try std.testing.expectEqual(Step_State.skipped, T.registry.entries[dependent].state);
+        if (keep_going) {
+            // Independent steps continue.
+            try std.testing.expectEqualSlices(Step_Handle, &.{ fails, independent_1, independent_2 }, pool.start_order[0..pool.started]);
+            try std.testing.expectEqual(@as(usize, 2), summary.succeeded);
+            try std.testing.expectEqual(@as(usize, 1), summary.skipped);
+        } else {
+            // Nothing starts after the failure.
+            try std.testing.expectEqualSlices(Step_Handle, &.{fails}, pool.start_order[0..pool.started]);
+            try std.testing.expectEqual(@as(usize, 0), summary.succeeded);
+            try std.testing.expectEqual(@as(usize, 3), summary.skipped);
+            try std.testing.expectEqual(Step_State.skipped, T.registry.entries[independent_2].state);
+        }
+    }
+
+    // A chain runs in dependency order whatever the registration order, and
+    // steps skipped before scheduling (not requested) never start.
+    T.reset();
+    const last = try T.compileStep("last", 0);
+    const middle = try T.compileStep("middle", 0);
+    const first = try T.compileStep("first", 0);
+    const unrequested = try T.compileStep("unrequested", 0);
+    try T.graph.addEdge(last, middle);
+    try T.graph.addEdge(middle, first);
+    T.registry.entries[unrequested].state = .skipped;
+    const ok = [_]T.Plan{ .{}, .{}, .{}, .{} };
+    var pool: T.Pool = .{ .job_count = 4, .plan = &ok };
+    const summary = T.run(&pool, 0, .{});
+    try std.testing.expectEqualSlices(Step_Handle, &.{ first, middle, last }, pool.start_order[0..pool.started]);
+    try std.testing.expectEqual(@as(usize, 3), summary.succeeded);
+    try std.testing.expectEqual(@as(usize, 1), summary.skipped);
+    try std.testing.expectEqual(@as(usize, 1), pool.max_running);
+}
+
+test "build.sig declares step peaks and the project default" {
+    const S = struct {
+        var ctx: Build_Context = .{};
+    };
+    S.ctx.steps.count = 0;
+    S.ctx.steps.paths.len = 0;
+    const step = try S.ctx.addStep("engine", "compile the engine", &Scheduler_Test.noop);
+    try S.ctx.setStepMaxRss(step, 6 * memory_budget.GIB);
+    try std.testing.expectEqual(@as(u32, 6 * 1024), S.ctx.steps.entries[step].max_rss_mib);
+    // Rounded up to whole MiB, so a small declaration is not lost.
+    try S.ctx.setStepMaxRss(step, 1);
+    try std.testing.expectEqual(@as(u32, 1), S.ctx.steps.entries[step].max_rss_mib);
+    try S.ctx.setStepMaxRss(step, 0);
+    try std.testing.expectEqual(@as(u32, 0), S.ctx.steps.entries[step].max_rss_mib);
+    try std.testing.expectError(error.CapacityExceeded, S.ctx.setStepMaxRss(step + 1, memory_budget.GIB));
+    S.ctx.setDefaultStepMaxRss(8 * memory_budget.GIB);
+    try std.testing.expectEqual(@as(u64, 8 * memory_budget.GIB), S.ctx.default_step_max_rss);
+    // A new step starts undeclared.
+    const other = try S.ctx.addStep("other", "", &Scheduler_Test.noop);
+    try std.testing.expectEqual(@as(u32, 0), S.ctx.steps.entries[other].max_rss_mib);
+    try std.testing.expect(!S.ctx.steps.entries[other].runs_compiler);
+    // A step registered with a source path runs the compiler on it.
+    const compiled = try S.ctx.steps.registerPath("compiled", "main.sig", &Scheduler_Test.noop);
+    try std.testing.expect(S.ctx.steps.entries[compiled].runs_compiler);
+}
+
+test "install and inline C++ steps get no default estimate; test steps do" {
+    // The step functions spawn processes through libc on Linux, so naming them
+    // (addTestStep and the like) links only with libc there: `sig test -lc`.
+    if (builtin.os.tag == .linux and !builtin.link_libc) return error.SkipZigTest;
+    const S = struct {
+        var ctx: Build_Context = .{};
+    };
+    S.ctx.steps.count = 0;
+    S.ctx.steps.paths.len = 0;
+    S.ctx.modules.count = 0;
+    S.ctx.modules.paths.len = 0;
+    const unit = try S.ctx.addTestStep(.{ .name = "unit", .source_path = "unit.sig", .imports = &.{} });
+    const install = try S.ctx.addInstallStep(.{ .source_dir = "lib", .dest_dir = "lib" });
+    const cpp = try S.ctx.addCppCompileStep(.{ .source_path = "src/wrapper.cpp", .output_name = "wrapper", .include_dirs = &.{}, .extra_flags = &.{}, .extra_defs = &.{} });
+    try std.testing.expect(S.ctx.steps.entries[unit].runs_compiler);
+    try std.testing.expect(!S.ctx.steps.entries[install].runs_compiler);
+    try std.testing.expect(!S.ctx.steps.entries[cpp].runs_compiler);
 }
 
 // ── Build_Context option types ───────────────────────────────────────────────
@@ -3417,6 +4162,11 @@ pub const Build_Context = struct {
     /// to set thread_limit for parallel C++ compilation. 0 = auto-detect.
     thread_count: usize = 0,
 
+    /// Peak-memory estimate, in bytes, of steps that run the compiler and
+    /// have nothing declared or measured (setDefaultStepMaxRss); 0 = the
+    /// built-in default.
+    default_step_max_rss: u64 = 0,
+
     /// Opaque pointer to the process environment map (*const std.process.Environ.Map).
     /// Set by the build host from its init parameters. Passed through to
     /// Compilation_Context for in-process compilation.
@@ -3446,6 +4196,26 @@ pub const Build_Context = struct {
     /// Delegates to Step_Registry.addDep().
     pub fn addDependency(self: *Build_Context, dependent: Step_Handle, dependency: Step_Handle) SigError!void {
         return self.steps.addDep(dependent, dependency);
+    }
+
+    /// Declare the peak resident memory of a step, in bytes: what it counts
+    /// for in the memory budget of parallel steps (`--maxrss`). Use it when
+    /// the author knows the figure; a step without one is estimated from its
+    /// previous run, then from the defaults. 0 removes the declaration.
+    /// Errors: CapacityExceeded for a handle that is not a step.
+    pub fn setStepMaxRss(self: *Build_Context, step: Step_Handle, bytes: u64) SigError!void {
+        if (step >= self.steps.count) return error.CapacityExceeded;
+        const mib = memory_budget.toMib(bytes);
+        self.steps.entries[step].max_rss_mib = if (mib > 0xffff_ffff) 0xffff_ffff else @intCast(mib);
+    }
+
+    /// Set the project's default peak-memory estimate, in bytes, for steps
+    /// that run the compiler (compile, test and object steps) and have neither
+    /// a declared nor a measured peak: every such step of a first build, with
+    /// an empty cache. 0 restores the built-in default
+    /// (memory_budget.DEFAULT_COMPILER_STEP_BYTES).
+    pub fn setDefaultStepMaxRss(self: *Build_Context, bytes: u64) void {
+        self.default_step_max_rss = bytes;
     }
 
     /// Create a compile step that invokes the upstream compiler.
@@ -3524,7 +4294,10 @@ pub const Build_Context = struct {
         @memcpy(name_buf[prefix.len..][0..name_len], opts.dest_dir[0..name_len]);
         const full_name = name_buf[0 .. prefix.len + name_len];
 
-        return self.steps.registerPath(full_name, opts.source_dir, &installStepFn);
+        const handle = try self.steps.registerPath(full_name, opts.source_dir, &installStepFn);
+        // Copies files in this process: no compiler, no default estimate.
+        self.steps.entries[handle].runs_compiler = false;
+        return handle;
     }
 
     /// Resolve a relative path against the build root.
@@ -3583,6 +4356,8 @@ pub const Build_Context = struct {
 
         // ── Register step with engineCppStepFn as the step function ──────
         const handle = try self.steps.registerPath(step_name, opts.source_path, &engineCppStepFn);
+        // C++ sources compile inline with the main binary: this step is a no-op.
+        self.steps.entries[handle].runs_compiler = false;
 
         return handle;
     }
@@ -4719,6 +5494,12 @@ pub fn runBenchmark(
 ) void {
     printMsg(io, "\n── benchmark: sig build ──", .{});
 
+    var peak_buf: [48]u8 = undefined;
+    const peak: []const u8 = if (summary.measured_steps > 0)
+        sig_fmt.bufPrint(&peak_buf, "{d} MiB (largest step)", .{memory_budget.toMib(summary.largest_step_peak)}) catch "?"
+    else
+        "N/A";
+
     // ── Format sig build metrics ────────────────────────────────────────
     var sig_ms_buf: [32]u8 = undefined;
     const sig_ms = formatMs(&sig_ms_buf, sig_elapsed_ns);
@@ -4732,7 +5513,7 @@ pub fn runBenchmark(
     printMsg(io, "|---|--:|", .{});
     printMsg(io, "| Wall-clock time | {s} ms |", .{sig_ms});
     printMsg(io, "| Cache hit rate | {s} |", .{sig_cache});
-    printMsg(io, "| Peak RSS | N/A |", .{});
+    printMsg(io, "| Peak RSS | {s} |", .{peak});
     printMsg(io, "", .{});
 
     // ── Performance target validation ───────────────────────────────────
@@ -4758,8 +5539,12 @@ pub fn runBenchmark(
         printMsg(io, "  [SKIP] Incremental: not a fully cached build ({d}/{d} cached)", .{ summary.cached, summary.total });
     }
 
-    // Target 3: Peak RSS (not measurable without OS APIs)
-    printMsg(io, "  [SKIP] Peak RSS: measurement requires OS-specific APIs", .{});
+    // Target 3: Peak RSS of the steps' child processes (no target set).
+    if (summary.measured_steps > 0) {
+        printMsg(io, "  [INFO] Peak RSS: {s}, {d} step(s) measured", .{ peak, summary.measured_steps });
+    } else {
+        printMsg(io, "  [SKIP] Peak RSS: no step ran a child process", .{});
+    }
 
     // Target 4: Configure phase ≤10ms (measured separately, not available here)
     printMsg(io, "  [SKIP] Configure phase: requires separate measurement", .{});
@@ -5086,6 +5871,9 @@ pub const Cli_Config = struct {
     /// --prefix override for install directory.
     install_prefix: [PATH_BUF_SIZE]u8 = undefined,
     install_prefix_len: usize = 0,
+    /// --maxrss <bytes>: the memory budget of parallel steps; 0 = no limit,
+    /// null = not given (SIG_BUILD_MAXRSS, else 3/4 of available memory).
+    max_rss: ?u64 = null,
 };
 
 /// Default cache directory name.
@@ -5495,8 +6283,13 @@ pub fn main(init: std.process.Init) !void {
                     @memcpy(config.self_test_compiler[0..value.len], value);
                     config.self_test_compiler_len = value.len;
                 }
+            } else if (sig_mem.eql(u8, arg, "--maxrss") or sig_mem.startsWith(u8, arg, "--maxrss=")) {
+                // The memory budget of parallel steps: --maxrss <n> or --maxrss=<n>.
+                const value: []const u8 = parseLongOptionValue(arg) orelse
+                    ((args_it.next() catch null) orelse fatal(io, "--maxrss requires a size, for example --maxrss 12G", .{}));
+                config.max_rss = memory_budget.parseByteSize(value) orelse
+                    fatal(io, "invalid --maxrss '{s}': expected bytes with an optional K, M, G or T suffix (0 = no limit)", .{value});
             } else if (sig_mem.eql(u8, arg, "--prefix") or
-                sig_mem.eql(u8, arg, "--maxrss") or
                 sig_mem.eql(u8, arg, "--summary"))
             {
                 // Store --prefix for forwarding to build host.
@@ -5651,6 +6444,13 @@ pub fn main(init: std.process.Init) !void {
     if (config.install_prefix_len > 0) {
         host_cmd.appendArg("--prefix") catch {};
         host_cmd.appendArg(config.install_prefix[0..config.install_prefix_len]) catch {};
+    }
+
+    // Forward the memory budget if specified
+    if (config.max_rss) |max_rss| {
+        var maxrss_buf: [48]u8 = undefined;
+        const maxrss_arg = sig_fmt.bufPrint(&maxrss_buf, "--maxrss={d}", .{max_rss}) catch fatal(io, "--maxrss value too long", .{});
+        host_cmd.appendArg(maxrss_arg) catch fatal(io, "--maxrss does not fit the build host command", .{});
     }
 
     if (config.verbose) {
