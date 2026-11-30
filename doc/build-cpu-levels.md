@@ -247,3 +247,10 @@ qemu-x86_64 -cpu core2duo ./app     # baseline
 qemu-x86_64 -cpu Nehalem  ./app     # v2
 qemu-x86_64 -cpu Haswell  ./app     # v3
 ```
+
+The emulated processor runs every instruction of the process, including the
+C library the executable loads. A distribution may build its libc for a level
+above the baseline (GitHub's Linux runners use `x86-64-v3` packages), and then
+a dynamically linked program dies inside libc under `-cpu core2duo` whatever
+its own code does. Test a static executable: the fixture builds its emulation
+variant with `-Dcpu=baseline -Dlink-libc=false`.

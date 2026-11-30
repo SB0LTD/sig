@@ -126,12 +126,20 @@ done
 if [ "$os" = linux ] && [ "$arch" = x86_64 ]; then
   echo "== emulated older processors: no level above the machine is ever executed"
   if command -v qemu-x86_64 >/dev/null; then
+    # The emulated machine runs every instruction of the process, so the
+    # executable must not load the host's C library: a distribution may build
+    # it for a level above the emulated processor. Without libc the executable
+    # is static and all of it is compiled here, at the baseline.
+    build cpu-levels -Dcpu=baseline -Dlink-libc=false -Doptimize=ReleaseFast --prefix "$work/cpu-levels-static" >static.log 2>&1 ||
+      { cat static.log; fail "static build for emulation"; }
+    static_exe="$work/cpu-levels-static/bin/cpu-levels"
+    "$static_exe" --expect-detected="$detected" >/dev/null || fail "the static executable does not pass natively"
     # An instruction of a level the emulated processor lacks would end the
     # run with SIGILL; the expected level proves the dispatcher chose by CPUID.
     for pair in core2duo:baseline Nehalem:v2 Haswell:v3; do
       model="${pair%%:*}"
       level="${pair##*:}"
-      qemu-x86_64 -cpu "$model" "$exe" --expect-detected="$level" --expect="$level" >qemu.log 2>qemu.err ||
+      qemu-x86_64 -cpu "$model" "$static_exe" --expect-detected="$level" --expect="$level" >qemu.log 2>qemu.err ||
         { cat qemu.log qemu.err; fail "emulated $model: expected level $level"; }
       grep -q '^RESULT: PASS' qemu.log || fail "emulated $model did not pass"
       echo "qemu -cpu $model: detected and selected $level, $(grep -c ': ok,' qemu.log) level(s) executed"
