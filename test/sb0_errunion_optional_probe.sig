@@ -621,7 +621,8 @@ const Color = struct {
 // pointer after calls and again inside its loop over the join's stages. The flag was loaded through
 // a scratch register that the pointer was left assigned to after the scratch was freed, so the loop
 // read it through the stage's `*Source` instead: a null `start` looked present, every stage was
-// skipped and each join returned one empty tuple.
+// skipped and each join returned one empty tuple. The address also lost its offset, so a field or
+// payload that does not start the value was read from the value's first bytes (`payloadOr`).
 const Tuples = struct { start: u32, count: u32, width: u32 };
 /// Every byte is nonzero, so a flag read through a pointer to it reads "present".
 const Source = struct { a: u64 = 0x1111_1111_1111_1111, b: u32 = 0x2222_2222, weight: u32 = 0xffff_ff01, c: u64 = 0x3333_3333_3333_3333, d: u64 = 0x4444_4444_4444_4444 };
@@ -662,6 +663,21 @@ noinline fn maybeCount(wide: Wide, sources: []const Source) u32 {
     }
     return total;
 }
+/// 22 bytes, passed by reference, with the payload at byte 2 (a byte array has alignment 1, so the
+/// error comes first). The address of the payload dropped its offset: the copy began at the error.
+noinline fn payloadOr(value: Error![20]u8, fallback: u8) [20]u8 {
+    return value catch @splat(fallback);
+}
+noinline fn hasTuples(value: ?Tuples) bool {
+    return value != null;
+}
+noinline fn wrapTuples(value: ?Tuples, fail_with: ?Error) Error!?Tuples {
+    if (fail_with) |err| return err;
+    return value;
+}
+noinline fn elementOf(index: usize, array: [24]u8) u8 {
+    return array[index];
+}
 fn checkByReference(base: u32) void {
     const sources = [_]Source{ .{}, .{ .weight = 5 }, .{ .weight = 7 }, .{ .weight = 11 } };
     var expected: Tuples = .{ .start = base, .count = 1, .width = 0 };
@@ -689,6 +705,27 @@ fn checkByReference(base: u32) void {
         counted +%= source.weight +% @as(u32, @intCast(stage * 3 + 1));
     }
     if (maybeCount(wide, &sources) != counted) fail("by reference optional flag in a loop");
+
+    var bytes: [24]u8 = undefined;
+    for (&bytes, 0..) |*byte, index| byte.* = @truncate(mix(base, 60 + index) >> 9);
+    const payload: Error![20]u8 = if (base & 4 != 0) error.B else bytes[2..22].*;
+    const unwrapped = payloadOr(payload, 0x5a);
+    for (unwrapped, 0..) |byte, index| {
+        if (byte != if (base & 4 != 0) 0x5a else bytes[2 + index]) {
+            fail("by reference error union payload");
+            break;
+        }
+    }
+    if (hasTuples(wide.maybe) != (base & 16 != 0) or !hasTuples(given) or hasTuples(null)) fail("by reference optional flag");
+    if (wrapTuples(wide.maybe, null)) |wrapped| {
+        if (wrapped) |tuples| {
+            if (base & 16 == 0 or tuples.start != given.start or tuples.count != 40 or tuples.width != 2) fail("by reference optional wrapped");
+        } else if (base & 16 != 0) fail("by reference optional wrapped null");
+    } else |_| fail("by reference optional wrapped error");
+    if (wrapTuples(given, error.A)) |_| fail("by reference optional wrapped missing error") else |err| {
+        if (err != error.A) fail("by reference optional wrapped wrong error");
+    }
+    if (elementOf(base & 15, bytes) != bytes[base & 15] or elementOf(23, bytes) != bytes[23]) fail("by reference array element");
 }
 
 var seed_cell: u32 = 0;
