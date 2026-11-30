@@ -328,18 +328,18 @@ test "Property 4: Command_Buffer round-trip" {
 // Validates: Requirements 2.4
 
 test "Property 5: BufferTooSmall on Command_Buffer overflow" {
-    // Sub-property A: arg exceeding MAX_ARG_LEN → BufferTooSmall
+    // Sub-property A: an arg longer than the pool but its NUL → BufferTooSmall
     const SA = struct {
         fn run(random: std.Random) anyerror!void {
             var cmd: sig_process.Command_Buffer = .{};
 
-            // Generate an arg whose length exceeds MAX_ARG_LEN
+            // Generate an arg longer than MAX_CMD_BYTES - 1, the longest one
             const excess = random.uintLessThan(usize, 128) + 1;
-            const arg_len = sig_process.MAX_ARG_LEN + excess;
+            const arg_len = sig_process.MAX_CMD_BYTES - 1 + excess;
 
             // We don't need to actually fill a buffer — just create a slice
             // of the right length. Use a stack buffer up to a reasonable size.
-            var big_buf: [sig_process.MAX_ARG_LEN + 128]u8 = undefined;
+            var big_buf: [sig_process.MAX_CMD_BYTES - 1 + 128]u8 = undefined;
             for (big_buf[0..arg_len]) |*b| {
                 b.* = 'x';
             }

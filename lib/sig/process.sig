@@ -25,9 +25,17 @@ pub const MAX_CMD_BYTES = 128 * 1024;
 /// Arguments a Command_Buffer holds. Every argument costs at least two UTF-16
 /// units of a Windows command line (a character and the space after it) and
 /// an 8-byte argv pointer of Linux's ARG_MAX, so neither system takes more.
+/// This bounds the count only, not storage: do not size per-argument tables
+/// with it (`[MAX_CMD_ARGS][n]u8` is n x 16,384 bytes); keep arguments in a
+/// Command_Buffer and read them back with getArg.
 pub const MAX_CMD_ARGS = 16 * 1024;
-/// The longest single argument: the whole pool but its NUL.
-pub const MAX_ARG_LEN = MAX_CMD_BYTES - 1;
+/// The longest single argument: the whole pool but its NUL. Do not size
+/// per-argument storage with it: `[MAX_CMD_ARGS][MAX_CMD_SINGLE_ARG_BYTES]u8`
+/// would be 2 GiB. It is not public, and the public MAX_ARG_LEN it replaces
+/// (4096 until Sig 0.6.6, a per-argument buffer) is gone, so code that sized
+/// per-argument tables with it stops compiling instead of growing 32-fold.
+/// Arguments belong in a Command_Buffer.
+const MAX_CMD_SINGLE_ARG_BYTES = MAX_CMD_BYTES - 1;
 pub const MAX_CWD_LEN = 4096;
 pub const MAX_ENV_PAIRS = 256;
 pub const MAX_ENV_KEY_LEN = 256;
@@ -43,8 +51,8 @@ comptime {
 
 /// Fixed-capacity buffer for constructing child process commands, with no
 /// heap allocation. The arguments share one byte pool, each followed by a
-/// NUL so that POSIX spawn points argv straight into it: one argument can be
-/// up to MAX_ARG_LEN bytes, and the limits are MAX_CMD_ARGS arguments and
+/// NUL so that POSIX spawn points argv straight into it: one argument can take
+/// the whole pool but its NUL, and the limits are MAX_CMD_ARGS arguments and
 /// MAX_CMD_BYTES bytes in all.
 pub const Command_Buffer = struct {
     bytes: [MAX_CMD_BYTES]u8 = undefined,
@@ -56,7 +64,7 @@ pub const Command_Buffer = struct {
     cwd_len: usize = 0,
 
     /// Append an argument. Returns `BufferTooSmall` if it is longer than
-    /// MAX_ARG_LEN, `CapacityExceeded` if the command already holds
+    /// MAX_CMD_BYTES - 1, `CapacityExceeded` if the command already holds
     /// MAX_CMD_ARGS arguments or the pool has no room for it.
     pub fn appendArg(self: *Command_Buffer, arg: []const u8) SigError!void {
         return self.appendArgParts(&.{arg});
@@ -67,7 +75,7 @@ pub const Command_Buffer = struct {
     pub fn appendArgParts(self: *Command_Buffer, parts: []const []const u8) SigError!void {
         var len: usize = 0;
         for (parts) |part| len += part.len;
-        if (len > MAX_ARG_LEN) return error.BufferTooSmall;
+        if (len > MAX_CMD_SINGLE_ARG_BYTES) return error.BufferTooSmall;
         if (self.arg_count >= MAX_CMD_ARGS) return error.CapacityExceeded;
         if (len + 1 > MAX_CMD_BYTES - self.bytes_len) return error.CapacityExceeded;
         var at = self.bytes_len;
@@ -1177,11 +1185,11 @@ test "Command_Buffer: arguments share one pool and keep their bytes" {
     try testing.expectEqual(@as(usize, 4 + 1 + 13), S.cmd.bytes_len);
 }
 
-test "Command_Buffer: holds MAX_CMD_ARGS arguments, one MAX_ARG_LEN argument, and refuses more" {
+test "Command_Buffer: holds MAX_CMD_ARGS arguments, one MAX_CMD_SINGLE_ARG_BYTES argument, and refuses more" {
     const testing = @import("std").testing;
     const S = struct {
         var cmd: Command_Buffer = .{};
-        var long: [MAX_ARG_LEN + 1]u8 = undefined;
+        var long: [MAX_CMD_SINGLE_ARG_BYTES + 1]u8 = undefined;
     };
     S.cmd = .{};
     for (0..MAX_CMD_ARGS) |i| {
@@ -1204,15 +1212,15 @@ test "Command_Buffer: holds MAX_CMD_ARGS arguments, one MAX_ARG_LEN argument, an
     // One argument can take the whole pool but its NUL.
     @memset(&S.long, 'a');
     S.cmd = .{};
-    try S.cmd.appendArg(S.long[0..MAX_ARG_LEN]);
+    try S.cmd.appendArg(S.long[0..MAX_CMD_SINGLE_ARG_BYTES]);
     try testing.expectEqual(@as(usize, MAX_CMD_BYTES), S.cmd.bytes_len);
     try testing.expectError(error.CapacityExceeded, S.cmd.appendArg(""));
     S.cmd = .{};
     try testing.expectError(error.BufferTooSmall, S.cmd.appendArg(&S.long));
-    try testing.expectError(error.BufferTooSmall, S.cmd.appendArgParts(&.{ S.long[0..MAX_ARG_LEN], "b" }));
+    try testing.expectError(error.BufferTooSmall, S.cmd.appendArgParts(&.{ S.long[0..MAX_CMD_SINGLE_ARG_BYTES], "b" }));
     // A refused argument leaves the command as it was.
     try S.cmd.appendArg("kept");
-    try testing.expectError(error.CapacityExceeded, S.cmd.appendArg(S.long[0..MAX_ARG_LEN]));
+    try testing.expectError(error.CapacityExceeded, S.cmd.appendArg(S.long[0..MAX_CMD_SINGLE_ARG_BYTES]));
     try testing.expectEqual(@as(usize, 1), S.cmd.arg_count);
     try testing.expectEqualStrings("kept", S.cmd.getArg(0));
     try testing.expectEqual(@as(usize, 5), S.cmd.bytes_len);
