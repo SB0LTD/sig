@@ -4,6 +4,88 @@ All notable changes to Sig are documented here.
 
 Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both the Sig version and the upstream Zig language-base version: `sig-X.Y.Z-zigA.B.C.<sha>`.
 
+## [0.6.7] — Build Runner: CPU Feature Levels in One Binary, a Memory Budget for Parallel Steps
+Build-runner and runtime release. The compiler, code generation, linkers and
+every target's output are unchanged from 0.6.6: no file under `src/`,
+`lib/std/` or `lib/compiler/` changed. Existing `build.sig` files build as
+before.
+### Added
+- **One kernel compiled for several CPU feature levels, selected at startup**
+  (#45). A portable x86-64 binary targets the baseline (SSE2), and `sig build`
+  had no CPU option at all; a hand-vectorized top-K kernel measured 0.70 ms at
+  the baseline, 0.50 ms at `x86_64_v3` and 0.067 ms at `x86_64_v4`.
+  `ctx.addObjectStep` compiles a module to an object file for the build's
+  target with its own `-mcpu`, imports and optimize mode, and
+  `ctx.linkObject(step, object)` links it into a compile or test step. With a
+  `level` the step gives the module an import `cpu_level` (`name`, `cpu`), so
+  one source file compiled N times exports `<entry>_<level>` symbols and all
+  of them link into one executable. Level objects are built without
+  compiler-rt, the sanitizer runtime and libc, and the step fails if an object
+  defines any global symbol that does not end in `_<level>` (ELF64, COFF and
+  Mach-O symbol tables are read), so a helper compiled for a high level can
+  never be linked into baseline code. See `doc/build-cpu-levels.md`.
+- **`-Dcpu=<model>`** (#45) sets the CPU model of every compile, test and
+  object step that has none. CPU values are checked against the target
+  architecture with the compiler's own model and feature names before any
+  step runs: an x86-64 level on an aarch64 build is reported as such.
+- **`sig.cpu`** (#45, `lib/sig/cpu.sig`, no libc, no allocator).
+  `sig.cpu.detect()` returns the x86-64 level this process may execute
+  (`baseline`, `v2`, `v3`, `v4`): CPUID for the processor's features and
+  XGETBV for the register state the operating system saves, so AVX and
+  AVX-512 are reported only when their state is saved. Other architectures
+  report their baseline.
+- **A memory budget for the steps that run at once** (#46). `--maxrss` was
+  accepted and ignored, and four database compiles of 2 to 8 GB each ran
+  together and exhausted 16 GB machines. A ready step now starts only when a
+  job slot is free and its peak-memory estimate fits the budget next to the
+  running steps; a step always starts when nothing is running. The budget is
+  `--maxrss <n>[K|M|G|T]`, else `SIG_BUILD_MAXRSS`, else 3/4 of the memory
+  available when the build starts; `0` means no limit. A step's estimate is
+  what `build.sig` declared (`ctx.setStepMaxRss`), else the peak measured the
+  last time it ran plus 1/8, else the project default
+  (`ctx.setDefaultStepMaxRss`), else 2 GiB for steps that run the compiler.
+  See `doc/build-memory-budget.md`.
+- **Measured step memory** (#46). Each child's peak resident memory is read
+  when it exits and kept in `<cache>/step_rss.bin`, for failed steps too;
+  running children are sampled four times a second, and a step seen above its
+  estimate counts for what it uses. `--verbose` prints the budget, why a step
+  waited (`memory` or `jobs`) and every measured peak; `--benchmark` adds a
+  per-step table.
+- Runtime additions these features use (`lib/sig`): `File.seekTo`,
+  `Condition.timedWaitUncancelable`, `os.availableMemoryBytes`,
+  `os.processResidentBytes`, and `process.runCommandObserved` with the
+  child's peak memory.
+- CI runs both features' fixtures and the build runner's unit tests on Linux,
+  macOS and Windows; the CPU-level fixture also runs under emulated Core 2,
+  Nehalem and Haswell processors.
+### Changed
+- The build scheduler starts a ready step as soon as a job slot is free,
+  instead of waiting for every step of the current wave to finish. Step
+  order, the step cache, failure handling and `--keep-going` are unchanged.
+- `--verbose` `START` and `DONE` lines carry the step's estimate and measured
+  peak.
+### Fixed
+- **Step and module paths up to 4096 bytes in the build runner** (#44). A
+  compile, test, C++ or install step kept its source path in a 256-byte
+  description and a module in a 512-byte slot, so `sig build` failed with
+  `build.sig build() failed: BufferTooSmall` when a project compiled a file
+  from a fetched dependency under a long global cache path. Paths now live in
+  fixed pools; the stack-resident `Build_Context` keeps its size.
+- **The `aarch64-sb0` probes boot with the MMU on and report faults** (#43).
+  With the MMU off every unaligned access faults on real hardware and under
+  QEMU 10.2, and seven of the 17 probe runs printed nothing. The probes share
+  one boot (`test/sb0_probe_boot.sig`) that builds an identity map, enables
+  the MMU and installs vectors that print `SB0-PROBE-FAULT` with ESR, FAR and
+  ELR. A new workflow runs the probes on every pull request and push to
+  master.
+### Known limits
+- Test steps are compiled for the host, so a test step that links level
+  objects links only when the build has no `-Dtarget` for another machine.
+- An estimate cannot take back a start: steps admitted in the same instant on
+  low estimates run together. Declare heavy steps, or keep `step_rss.bin`
+  between CI runs.
+- The measured figure is a per-process peak, not a sum over a process tree.
+
 ## [0.6.6] — Native aarch64-sb0 Backend: Atomics, Stack Arguments, Wrong-Code Fixes
 Bug-fix release for the native `aarch64-sb0` backend (SB0X and SB0K images).
 A newer RAMSQL/ZPM build crashed the compiler; behind the crash were fifteen
