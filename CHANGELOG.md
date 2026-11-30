@@ -5,9 +5,11 @@ All notable changes to Sig are documented here.
 Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both the Sig version and the upstream Zig language-base version: `sig-X.Y.Z-zigA.B.C.<sha>`.
 
 ## [0.6.7] — Build Runner: CPU Feature Levels in One Binary, a Memory Budget for Parallel Steps
-Build-runner and runtime release. The compiler, code generation, linkers and
-every target's output are unchanged from 0.6.6: no file under `src/`,
-`lib/std/` or `lib/compiler/` changed. Existing `build.sig` files build as
+Build-runner and runtime release, with one compiler fix in the native
+(non-LLVM) AArch64 backend, which the `aarch64-sb0` targets use. For every
+other target the compiler, code generation, linkers and output are unchanged
+from 0.6.6: the only file changed under `src/`, `lib/std/` or `lib/compiler/`
+is `src/codegen/aarch64/Select.sig`. Existing `build.sig` files build as
 before.
 ### Added
 - **One kernel compiled for several CPU feature levels, selected at startup**
@@ -65,6 +67,24 @@ before.
 - `--verbose` `START` and `DONE` lines carry the step's estimate and measured
   peak.
 ### Fixed
+- **Native AArch64 backend: error unions of optionals, and values passed by
+  reference** (#48). A function returning `error{..}!?S` with an 8-byte `S`
+  did not compile (`Value.FieldPartIterator.only`), which stopped RAMSQL's
+  `aarch64-sb0` images from building. Two more faults produced wrong code
+  without an error: an `error{..}!?u8` returned early came back as null, and
+  a value behind a pointer (an optional over 8 bytes or a struct over 16,
+  passed as an argument) was read through a freed scratch register with its
+  offset dropped, so a database join skipped every stage and returned one
+  empty row. In `src/codegen/aarch64/Select.sig` a source that is still whole
+  is split the way its destination is, a part iterator that would step into
+  padding reports it instead of asserting, `ret` gives each return register a
+  matching part or the bytes of the value's memory image, a value held whole
+  in one register is assembled from all of its parts, and a by-reference
+  value's pointer gets a register of its own with the offset applied. The new
+  probe `test/sb0_errunion_optional_probe.sig` runs 32 shapes for 23 payload
+  types from 1 to 24 bytes and every outcome (payload, each error, null),
+  with the other SB0 native probes in CI. The LLVM backends were not
+  affected.
 - **Step and module paths up to 4096 bytes in the build runner** (#44). A
   compile, test, C++ or install step kept its source path in a 256-byte
   description and a module in a 512-byte slot, so `sig build` failed with
@@ -85,6 +105,9 @@ before.
   low estimates run together. Declare heavy steps, or keep `step_rss.bin`
   between CI runs.
 - The measured figure is a per-process peak, not a sum over a process tree.
+- The native AArch64 backend still cannot build the whole RAMSQL engine in
+  ReleaseSafe or Debug: safety-checked casts (`int_cast_safe`) of enums and
+  of integers over 64 bits are not implemented there.
 
 ## [0.6.6] — Native aarch64-sb0 Backend: Atomics, Stack Arguments, Wrong-Code Fixes
 Bug-fix release for the native `aarch64-sb0` backend (SB0X and SB0K images).

@@ -122,6 +122,14 @@ pub const TermResult = union(enum) {
     unknown: u32,
 };
 
+/// What a child process used, read when it is waited for.
+pub const Resource_Usage = struct {
+    /// Peak resident memory in bytes; 0 when the system did not report it.
+    /// Windows: the process's peak working set. Linux and macOS: the largest
+    /// resident set of the child and of the descendants it waited for.
+    peak_rss_bytes: u64 = 0,
+};
+
 /// Child process handle. Wraps the OS process handle (HANDLE on Windows, pid on POSIX)
 /// and optional piped file descriptors for stdout/stderr capture.
 pub const Child = struct {
@@ -154,6 +162,41 @@ pub const Child = struct {
                 return .{ .unknown = @as(u32, @bitCast(status)) };
             }
         }
+    }
+
+    /// Like `wait`, and report what the child used.
+    pub fn waitUsage(self: *Child, io: sig_io.Io, usage: *Resource_Usage) SigError!TermResult {
+        if (native_os == .windows) {
+            const result = try self.wait(io);
+            // The handle stays valid, and the counters readable, until kill().
+            var counters: os.PROCESS_MEMORY_COUNTERS = .{};
+            if (os.kernel32.K32GetProcessMemoryInfo(self.handle, &counters, @sizeOf(os.PROCESS_MEMORY_COUNTERS)) != os.FALSE) {
+                usage.peak_rss_bytes = counters.PeakWorkingSetSize;
+            }
+            return result;
+        } else {
+            var status: c_int = 0;
+            var rusage: os.posix.Rusage = .{};
+            const ret = os.posix.wait4(self.handle, &status, 0, &rusage);
+            if (ret < 0) return error.BufferTooSmall;
+            const max_rss: u64 = if (rusage.ru_maxrss > 0) @intCast(rusage.ru_maxrss) else 0;
+            usage.peak_rss_bytes = if (native_os == .macos) max_rss else max_rss * 1024;
+            if (os.posix.WIFEXITED(status)) {
+                return .{ .exited = os.posix.WEXITSTATUS(status) };
+            } else if (os.posix.WIFSIGNALED(status)) {
+                return .{ .signal = @as(u32, os.posix.WTERMSIG(status)) };
+            } else if (os.posix.WIFSTOPPED(status)) {
+                return .{ .stopped = @as(u32, os.posix.WSTOPSIG(status)) };
+            } else {
+                return .{ .unknown = @as(u32, @bitCast(status)) };
+            }
+        }
+    }
+
+    /// The resident memory of the child while it has not been waited for: see
+    /// os.processResidentBytes. 0 when unknown.
+    pub fn residentBytes(self: *const Child) u64 {
+        return os.processResidentBytes(self.handle);
     }
 
     /// Terminate the child process and close all handles.
@@ -932,6 +975,19 @@ fn spawnPosix(cmd: *const Command_Buffer, options: Spawn_Options) SigError!Child
     };
 }
 
+/// Callbacks around the life of a child that `runCommandObserved` runs, for a
+/// caller that wants to look at the child from another thread while it runs
+/// (for example to sample its memory).
+pub const Run_Observer = struct {
+    context: ?*anyopaque = null,
+    /// The child exists. `child` stays valid, and its process not waited for,
+    /// until `reaping` returns.
+    spawned: ?*const fn (context: ?*anyopaque, child: *const Child) void = null,
+    /// The child's output is drained and it is about to be waited for: after
+    /// this returns its handle or pid must not be used again.
+    reaping: ?*const fn (context: ?*anyopaque) void = null,
+};
+
 /// Convenience: spawn, capture stderr, wait, return exit code as `u8`.
 /// Maps POSIX signal termination to `min(128 + signal, 255)`.
 /// Maps all OS errors to `SigError` for simplified error handling.
@@ -942,12 +998,28 @@ pub fn runCommand(
     stderr_len: *usize,
     options: Spawn_Options,
 ) SigError!u8 {
+    var usage: Resource_Usage = .{};
+    return runCommandObserved(io, cmd, stderr_buf, stderr_len, options, .{}, &usage);
+}
+
+/// `runCommand` that reports what the child used in `usage` and calls
+/// `observer` when the child starts and before it is waited for.
+pub fn runCommandObserved(
+    io: sig_io.Io,
+    cmd: *const Command_Buffer,
+    stderr_buf: []u8,
+    stderr_len: *usize,
+    options: Spawn_Options,
+    observer: Run_Observer,
+    usage: *Resource_Usage,
+) SigError!u8 {
     // Force stderr to pipe for capture, inherit the rest from options.
     var spawn_opts = options;
     spawn_opts.stderr = .pipe;
 
     var child = try spawn(io, cmd, spawn_opts);
     defer child.kill(io);
+    if (observer.spawned) |spawned| spawned(observer.context, &child);
 
     // Read stderr from the child into the caller-provided buffer.
     stderr_len.* = 0;
@@ -970,7 +1042,8 @@ pub fn runCommand(
     }
 
     // Wait for the child to exit and extract the exit code.
-    const term = try child.wait(io);
+    if (observer.reaping) |reaping| reaping(observer.context);
+    const term = try child.waitUsage(io, usage);
     return switch (term) {
         .exited => |code| code,
         .signal => |sig| signalToExitCode(sig),

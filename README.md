@@ -23,12 +23,13 @@
 
 ## 0.6.7 — Build Runner: CPU Feature Levels in One Binary, a Memory Budget
 
-Build-runner and runtime release; the compiler and every target's output are
-unchanged from 0.6.6. `sig build` can compile one kernel for several CPU
-feature levels (baseline, `x86_64_v2`, `v3`, `v4`), link all of them into one
-portable executable and let it pick a level at startup, and it keeps the
-memory of the steps running at once within a budget instead of starting `-j`
-compiles whatever they need.
+Build-runner and runtime release with one compiler fix: outside the native
+AArch64 backend (the `aarch64-sb0` targets) the compiler and every target's
+output are unchanged from 0.6.6. `sig build` can compile one kernel for
+several CPU feature levels (baseline, `x86_64_v2`, `v3`, `v4`), link all of
+them into one portable executable and let it pick a level at startup, and it
+keeps the memory of the steps running at once within a budget instead of
+starting `-j` compiles whatever they need.
 
 ```
 $ sig version
@@ -43,6 +44,9 @@ sig 0.6.7 (zig 0.17.0)
   `ctx.setDefaultStepMaxRss`, measured peaks in `--verbose`.
 - Step and module paths up to 4096 bytes; the `aarch64-sb0` probes run with
   the MMU on and in CI.
+- Native AArch64 backend: functions returning an error union of an optional
+  compile, and two silent wrong-code faults are fixed (an early return of
+  `error{..}!?u8`, values passed by reference).
 
 ## 0.6.6 — Native `aarch64-sb0` Backend: Atomics, Stack Arguments, Wrong-Code Fixes
 

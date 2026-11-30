@@ -1,0 +1,100 @@
+# One kernel source compiled for every CPU feature level of the runner's
+# architecture, linked into one executable that picks a level at startup
+# (doc/build-cpu-levels.md). The verified Sig release compiles this checkout's
+# build runner and lib/sig; the fixture then proves on each host OS that every
+# usable level gives identical results, that the level objects define only
+# their own entry points, and (Linux, under emulated older processors) that no
+# level above the machine is ever executed.
+name: CPU feature levels
+on:
+  pull_request:
+    paths:
+      - 'tools/sig_build/**'
+      - 'lib/sig/cpu.sig'
+      - 'lib/sig/io.sig'
+      - 'lib/sig/os.sig'
+      - 'lib/sig/sig.sig'
+      - 'ci/fixtures/cpu-levels/**'
+      - '.github/workflows/cpu-levels.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: cpu-levels-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  fixture:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            asset: sig-0.6.6-zig0.17.0.a31d24c-x86_64-linux.tar.xz
+            sha256: f5ca1e2517ecb07d6c6eb55a072730510a28e60224b2c9b20a50bbb5541868bc
+          - runner: macos-latest
+            asset: sig-0.6.6-zig0.17.0.a31d24c-aarch64-macos.tar.xz
+            sha256: 7a170b4d6823ba9560a2438f5da6b51a751ede228f1bab1478d8db374f626b66
+          - runner: windows-latest
+            asset: sig-0.6.6-zig0.17.0.a31d24c-x86_64-windows.zip
+            sha256: e86f7dd53fba4ecf51dae3aeb3dd69fc7408b869112792dba9587c7d89bba7ae
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install verified Sig release
+        shell: bash
+        env:
+          ASSET: ${{ matrix.asset }}
+          SHA256: ${{ matrix.sha256 }}
+        run: |
+          set -euo pipefail
+          tmp="$RUNNER_TEMP"
+          if command -v cygpath >/dev/null; then tmp="$(cygpath -m "$tmp")"; fi
+          archive="$tmp/$ASSET"
+          curl -fL --retry 3 "https://github.com/SB0LTD/sig/releases/download/sig-0.6.6-zig0.17.0.a31d24c/$ASSET" -o "$archive"
+          if command -v sha256sum >/dev/null; then sum=(sha256sum); else sum=(shasum -a 256); fi
+          actual="$("${sum[@]}" "$archive" | awk '{ print $1 }')"
+          test "$actual" = "$SHA256"
+          mkdir "$tmp/toolchain"
+          case "$ASSET" in
+            *.zip) 7z x -bd -o"$tmp/toolchain" "$archive" >/dev/null ;;
+            *) tar -xf "$archive" -C "$tmp/toolchain" ;;
+          esac
+          compiler="$(find "$tmp/toolchain" -type f \( -path '*/bin/sig' -o -name sig.exe \) -print -quit)"
+          test -n "$compiler"
+          "$compiler" version
+          echo "SIG=$compiler" >> "$GITHUB_ENV"
+      - name: Install QEMU user-mode emulation
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-user
+          qemu-x86_64 --version | head -1
+      - name: Unit tests (level detection, object symbols, build runner)
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$RUNNER_TEMP"
+          if command -v cygpath >/dev/null; then tmp="$(cygpath -m "$tmp")"; fi
+          caches=(--Sig-lib-dir lib --cache-dir "$tmp/unit-cache" --global-cache-dir "$tmp/unit-global-cache")
+          "$SIG" test lib/sig/cpu.sig "${caches[@]}"
+          # The step functions spawn processes through libc on Linux: without
+          # -lc there the tests that name them are skipped.
+          libc=
+          if [ "$RUNNER_OS" = Linux ]; then libc=-lc; fi
+          "$SIG" test $libc --dep sig --dep compile -Mroot=tools/sig_build/main.sig \
+            -Msig=lib/sig/sig.sig -Mcompile=lib/sig/compile/compile.sig "${caches[@]}" 2>&1 | tee "$tmp/unit.log"
+          grep -q '^All [0-9]* tests passed' "$tmp/unit.log"
+      - name: Build every level into one executable and run it
+        shell: bash
+        env:
+          REQUIRE_QEMU: '1'
+        run: |
+          set -euo pipefail
+          tmp="$RUNNER_TEMP"
+          workspace="$GITHUB_WORKSPACE"
+          if command -v cygpath >/dev/null; then
+            tmp="$(cygpath -m "$tmp")"
+            workspace="$(cygpath -m "$workspace")"
+          fi
+          bash ci/fixtures/cpu-levels/run.sh "$SIG" "$workspace/lib" "$tmp/fixture"
