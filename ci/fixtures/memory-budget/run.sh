@@ -65,8 +65,16 @@ SIG_BUILD_MAXRSS=1G build flag.log "$cache" overlap-check --maxrss=4G -Dexpect=o
 expect flag.log '^memory budget: 4096 MiB \(--maxrss\)' "the flag wins over the variable"
 
 echo "== no flag, no variable: three quarters of the available memory"
-build default.log "$cache" overlap-check -Dexpect=overlap || { cat default.log; fail "default budget build (needs 1.6 GiB of available memory)"; }
+# Whether the two steps overlap here depends on the machine, so only the
+# budget line is checked: the figure and what it was derived from.
+build default.log "$cache" overlap-check || { cat default.log; fail "default budget build"; }
 expect default.log '^memory budget: [0-9]+ MiB \(3/4 of [0-9]+ MiB available\)' "the default budget and its basis are printed"
+available_mib="$(sed -n 's/^memory budget: [0-9]* MiB (3\/4 of \([0-9]*\) MiB available).*/\1/p' default.log)"
+budget_mib="$(sed -n 's/^memory budget: \([0-9]*\) MiB (3\/4 of .*/\1/p' default.log)"
+test "$available_mib" -ge 256 || fail "implausible available memory: $available_mib MiB"
+# 3/4, within the rounding of whole mebibytes.
+test "$budget_mib" -ge $((available_mib * 3 / 4 - 2)) && test "$budget_mib" -le $((available_mib * 3 / 4 + 2)) ||
+  fail "budget $budget_mib MiB is not 3/4 of $available_mib MiB"
 
 echo "== -j applies next to the budget"
 build jobs.log "$cache" overlap-check -j1 --maxrss 4G -Dexpect=serial || { cat jobs.log; fail "-j1 build"; }
