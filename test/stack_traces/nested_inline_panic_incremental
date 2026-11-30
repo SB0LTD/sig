@@ -25,6 +25,15 @@ thread ? panic: oh no
 test.sig:11:5: 0x? in baz (test*)
     @panic("oh no");
     ^
+test.sig:8:8: 0x? in bar (test*)
+    baz();
+       ^
+test.sig:5:8: 0x? in foo (test*)
+    bar();
+       ^
+test.sig:2:8: 0x? in main (test*)
+    foo();
+       ^
 ...
 #}
 
@@ -49,5 +58,14 @@ thread ? panic: oh no
 test.sig:12:5: 0x? in baz (test*)
     @panic("oh no");
     ^
+test.sig:9:8: 0x? in bar (test*)
+    baz();
+       ^
+test.sig:6:8: 0x? in foo (test*)
+    bar();
+       ^
+test.sig:3:8: 0x? in main (test*)
+    foo();
+       ^
 ...
 #}
