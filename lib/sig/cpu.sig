@@ -34,7 +34,7 @@ pub const Level = enum(u8) {
 
     /// Whether code compiled for `required` may run at this level.
     pub fn includes(self: Level, required: Level) bool {
-        return @intFromEnum(self) >= @intFromEnum(required);
+        return @backingInt(self) >= @backingInt(required);
     }
 
     /// The level with this name, or null.
