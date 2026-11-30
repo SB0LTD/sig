@@ -142,6 +142,13 @@ pub const File = struct {
         if (!os.writeAll(self.handle, data)) return error.WriteFailed;
     }
 
+    /// Move the read/write position to `offset` bytes from the start of the
+    /// file, so the next read or write happens there.
+    pub fn seekTo(self: File, io: Io, offset: u64) !void {
+        _ = io;
+        if (!os.seekFd(self.handle, offset)) return error.SeekFailed;
+    }
+
     /// Close this file handle.
     /// Usage: `file.close(io)`
     pub fn close(self: File, io: Io) void {

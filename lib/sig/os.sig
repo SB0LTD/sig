@@ -1002,6 +1002,19 @@ pub fn readFd(fd: fd_t, buf: [*]u8, count: usize) usize {
     }
 }
 
+/// Move a file descriptor's read/write position to `offset` bytes from the
+/// start of the file. Returns false when the descriptor cannot seek there.
+pub fn seekFd(fd: fd_t, offset: u64) bool {
+    if (offset > 0x7fff_ffff_ffff_ffff) return false;
+    const signed: i64 = @intCast(offset);
+    if (direct_linux) return linux.errno(linux.lseek(fd, signed, linux.SEEK.SET)) == .SUCCESS;
+    if (native_os == .windows) {
+        return kernel32.SetFilePointerEx(fd, signed, null, FILE_BEGIN) != FALSE;
+    } else {
+        return posix.lseek(fd, signed, 0) == signed;
+    }
+}
+
 /// Write to a file descriptor. Returns number of bytes written, or 0 on error.
 pub fn writeFd(fd: fd_t, buf: [*]const u8, count: usize) usize {
     if (direct_linux) {

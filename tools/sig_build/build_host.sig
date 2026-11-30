@@ -226,6 +226,16 @@ pub fn main(init: std.process.Init) !void {
             sig_build.fatal(io, "invalid target triple: '{s}'", .{triple_str});
         };
     }
+    // -Dcpu=<model> applies to every compile, test and object step: refuse a
+    // model the target architecture does not have before any step runs.
+    {
+        const cpu = ctx.wholeBuildCpu();
+        const cpu_check = sig_build.checkCpu(ctx.targetArch(), cpu);
+        if (cpu_check != .ok) {
+            sig_build.reportCpuError(io, "-Dcpu", ctx.targetArch(), cpu, cpu_check);
+            sig_process.exit(1);
+        }
+    }
 
     if (config.verbose) {
         sig_build.printMsg(io, "compiler:   {s}", .{runner_args.compiler_path[0..runner_args.compiler_path_len]});
@@ -319,6 +329,8 @@ pub fn main(init: std.process.Init) !void {
             });
         }
         sig_build.printMsg(io, "", .{});
+        sig_build.printMsg(io, "Build options: -Dtarget=<triple>, -Doptimize=<mode>, -Dcpu=<model> (CPU model of every compile,", .{});
+        sig_build.printMsg(io, "         test and object step that sets none; default: this machine's, or the baseline with -Dtarget)", .{});
         sig_build.printMsg(io, "Options: --build-file <file.sig>, --cache-dir <dir>, --global-cache-dir <dir>,", .{});
         sig_build.printMsg(io, "         --prefix <dir>, --verbose, --benchmark, --keep-going, --self-test", .{});
         sig_build.printMsg(io, "         -j<N> (steps at once), --maxrss <bytes>[K|M|G] (memory budget of the steps running at once;", .{});
