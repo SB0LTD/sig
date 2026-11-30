@@ -283,14 +283,20 @@ test "Property 3: BufferTooSmall on undersized argv decode buffer" {
 test "Property 4: Command_Buffer round-trip" {
     const S = struct {
         fn run(random: std.Random) anyerror!void {
-            // Generate 1..MAX_CMD_ARGS random args, each within MAX_ARG_LEN
-            const num_args = random.uintLessThan(usize, sig_process.MAX_CMD_ARGS) + 1;
+            // Generate random args of up to 127 bytes, as many as the pool
+            // holds with their NULs.
+            const max_args = @min(sig_process.MAX_CMD_ARGS, sig_process.MAX_CMD_BYTES / 128);
+            const num_args = random.uintLessThan(usize, max_args) + 1;
 
-            var cmd: sig_process.Command_Buffer = .{};
-
-            // Store original args for comparison
-            var originals: [sig_process.MAX_CMD_ARGS][128]u8 = undefined;
-            var original_lens: [sig_process.MAX_CMD_ARGS]usize = undefined;
+            const Static = struct {
+                var cmd: sig_process.Command_Buffer = .{};
+                var originals: [max_args][128]u8 = undefined;
+                var original_lens: [max_args]usize = undefined;
+            };
+            Static.cmd = .{};
+            const cmd = &Static.cmd;
+            const originals = &Static.originals;
+            const original_lens = &Static.original_lens;
 
             for (0..num_args) |i| {
                 // Generate a random arg of length 0..127
@@ -322,18 +328,18 @@ test "Property 4: Command_Buffer round-trip" {
 // Validates: Requirements 2.4
 
 test "Property 5: BufferTooSmall on Command_Buffer overflow" {
-    // Sub-property A: arg exceeding MAX_ARG_LEN → BufferTooSmall
+    // Sub-property A: an arg longer than the pool but its NUL → BufferTooSmall
     const SA = struct {
         fn run(random: std.Random) anyerror!void {
             var cmd: sig_process.Command_Buffer = .{};
 
-            // Generate an arg whose length exceeds MAX_ARG_LEN
+            // Generate an arg longer than MAX_CMD_BYTES - 1, the longest one
             const excess = random.uintLessThan(usize, 128) + 1;
-            const arg_len = sig_process.MAX_ARG_LEN + excess;
+            const arg_len = sig_process.MAX_CMD_BYTES - 1 + excess;
 
             // We don't need to actually fill a buffer — just create a slice
             // of the right length. Use a stack buffer up to a reasonable size.
-            var big_buf: [sig_process.MAX_ARG_LEN + 128]u8 = undefined;
+            var big_buf: [sig_process.MAX_CMD_BYTES - 1 + 128]u8 = undefined;
             for (big_buf[0..arg_len]) |*b| {
                 b.* = 'x';
             }

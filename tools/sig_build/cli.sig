@@ -40,9 +40,11 @@ pub const Parse_Error = error{
     PathTooLong,
     /// Fewer than 6 positional arguments were provided.
     InsufficientArgs,
-    /// The -D option map is full (MAX_OPTIONS exceeded).
+    /// The -D option map is full (MAX_OPTIONS exceeded), or an option name or
+    /// value is longer than NAME_BUF_SIZE or VALUE_BUF_SIZE.
     TooManyOptions,
-    /// Too many step names (max 32).
+    /// A step name is empty or longer than NAME_BUF_SIZE, or more than
+    /// MAX_STEPS distinct steps were named.
     TooManySteps,
     /// -j flag missing its numeric argument.
     MissingThreadCount,
@@ -206,7 +208,7 @@ fn parseLongOption(args_it: anytype, config: *Cli_Config, arg: []const u8) Parse
         // it and overrides the positional value when present.
         if (args_it.next() catch return error.DecodeError) |value| {
             if (value.len > PATH_BUF_SIZE) return error.PathTooLong;
-            config.options.put("Sig-lib-dir", value) catch {};
+            config.options.put("Sig-lib-dir", value) catch return error.TooManyOptions;
         } else {
             return error.MissingZigLibDir;
         }
@@ -215,7 +217,7 @@ fn parseLongOption(args_it: anytype, config: *Cli_Config, arg: []const u8) Parse
         if (args_it.next() catch return error.DecodeError) |value| {
             if (value.len > PATH_BUF_SIZE) return error.PathTooLong;
             // Store as a known -D option so discovery steps can read it.
-            config.options.put("search-prefix", value) catch {};
+            config.options.put("search-prefix", value) catch return error.TooManyOptions;
         } else {
             return error.MissingSearchPrefix;
         }
@@ -223,7 +225,7 @@ fn parseLongOption(args_it: anytype, config: *Cli_Config, arg: []const u8) Parse
         // Override local cache directory.
         if (args_it.next() catch return error.DecodeError) |value| {
             if (value.len > PATH_BUF_SIZE) return error.PathTooLong;
-            config.options.put("cache-dir", value) catch {};
+            config.options.put("cache-dir", value) catch return error.TooManyOptions;
         } else {
             return error.MissingCacheDir;
         }
