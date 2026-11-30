@@ -67,6 +67,16 @@ before.
 - `--verbose` `START` and `DONE` lines carry the step's estimate and measured
   peak.
 ### Fixed
+- **Build requests and argument forwarding** (#49). A request may name all
+  1,024 registered steps; repeated names run once. Every `-D` option and build
+  flag reaches the host or produces a capacity error. The host executable path
+  remains in caller-owned storage, and host diagnostics are inherited without
+  a 4 KiB capture limit. `Command_Buffer` now uses one 128 KiB byte pool with
+  16,384 argument slots; Windows command lines are checked against the real
+  32,767 UTF-16-unit bound before spawning. Direct users of `.args` and the
+  removed `MAX_ARG_LEN` constant must migrate to `getArg`/`getArgZ` and the
+  append methods. Tests cover forwarding, refusal boundaries, Unicode and
+  quoting on Linux, macOS and Windows.
 - **Native AArch64 backend: error unions of optionals, and values passed by
   reference** (#48). A function returning `error{..}!?S` with an 8-byte `S`
   did not compile (`Value.FieldPartIterator.only`), which stopped RAMSQL's

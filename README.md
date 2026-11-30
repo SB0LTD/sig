@@ -44,6 +44,10 @@ sig 0.6.7 (zig 0.17.0)
   `ctx.setDefaultStepMaxRss`, measured peaks in `--verbose`.
 - Step and module paths up to 4096 bytes; the `aarch64-sb0` probes run with
   the MMU on and in CI.
+- Build requests can name all 1,024 registered steps. Arguments use a pooled
+  command buffer and are forwarded completely or refused with a capacity
+  error. Direct `Command_Buffer.args` users migrate to `getArg`/`getArgZ` and
+  the append methods; `MAX_ARG_LEN` is removed.
 - Native AArch64 backend: functions returning an error union of an optional
   compile, and two silent wrong-code faults are fixed (an early return of
   `error{..}!?u8`, values passed by reference).
