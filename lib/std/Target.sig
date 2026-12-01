@@ -486,26 +486,26 @@ pub const Os = struct {
                                 else => .{ .major = 2, .minor = 31, .patch = 0 },
                             };
 
-                            for (std.sig.target.available_libcs) |libc| {
+                            if (abi.isGnu()) for (std.sig.target.available_libcs) |libc| {
                                 if (libc.os != tag or libc.arch != arch or libc.abi != abi) continue;
 
                                 if (libc.libc_min) |min| {
                                     if (min.order(default_min) == .gt) break :blk min;
                                 }
-                            }
+                            };
 
                             break :blk default_min;
                         },
                         .musl = blk: {
                             const default_min: std.SemanticVersion = .{ .major = 1, .minor = 2, .patch = 3 };
 
-                            for (std.sig.target.available_libcs) |libc| {
+                            if (abi.isMusl()) for (std.sig.target.available_libcs) |libc| {
                                 if (libc.os != tag or libc.arch != arch or libc.abi != abi) continue;
 
                                 if (libc.libc_min) |min| {
                                     if (min.order(default_min) == .gt) break :blk min;
                                 }
-                            }
+                            };
 
                             break :blk default_min;
                         },
