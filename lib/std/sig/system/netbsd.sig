@@ -65,7 +65,7 @@ const aarch64 = struct {
             value.aa64mmfr2,
         };
 
-        return @import("arm.sig").aarch64.detectCpuAndFeatures(arch, registers);
+        return std.sig.system.arm.aarch64.detectCpuAndFeatures(arch, registers);
     }
 };
 

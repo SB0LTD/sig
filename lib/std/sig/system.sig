@@ -12,6 +12,7 @@ const Io = std.Io;
 pub const NativePaths = @import("system/NativePaths.sig");
 
 pub const android = @import("system/android.sig");
+pub const arm = @import("system/arm.sig");
 pub const darwin = @import("system/darwin.sig");
 pub const freebsd = @import("system/freebsd.sig");
 pub const glibc = @import("system/glibc.sig");
@@ -1556,6 +1557,7 @@ test {
     _ = NativePaths;
 
     _ = android;
+    _ = arm;
     _ = darwin;
     _ = freebsd;
     _ = glibc;
