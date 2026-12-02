@@ -401,7 +401,7 @@ fn parseCNumLit(mt: *MacroTranslator) ParseError!ZigNode {
     }
 }
 
-fn zigifyEscapeSequences(mt: *MacroTranslator, slice: []const u8) ![]const u8 {
+fn sigifyEscapeSequences(mt: *MacroTranslator, slice: []const u8) ![]const u8 {
     var source = slice;
     for (source, 0..) |c, i| {
         if (c == '\"' or c == '\'') {

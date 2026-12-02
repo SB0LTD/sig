@@ -398,28 +398,88 @@ pub const posix = if (native_os != .windows) struct {
     pub const DT_REG: u8 = 8;
     pub const DT_LNK: u8 = 10;
 
-    // Stat structure (using the libc-compatible layout)
-    pub const Stat = extern struct {
-        st_dev: u64,
-        st_ino: u64,
-        st_nlink: u64,
-        st_mode: u32,
-        st_uid: u32,
-        st_gid: u32,
-        __pad0: u32,
-        st_rdev: u64,
-        st_size: i64,
-        st_blksize: i64,
-        st_blocks: i64,
-        st_atim: timespec,
-        st_mtim: timespec,
-        st_ctim: timespec,
-        __unused: [3]i64,
+    // Linux `struct stat` as filled by `fstat` / `fstat64` below. The layout
+    // is per architecture (three different ones). Only fields up to
+    // `st_size` are read (fileSize), but every layout is complete so the libc
+    // never writes past the buffer.
+    pub const Stat = if (native_os != .linux)
+        // Darwin and the BSDs: fileSize uses std.c.Stat / std.c.fstat, which
+        // know each system's layout and symbol (fstat$INODE64 on x86_64 macOS).
+        void
+    else switch (native_arch) {
+        // x86_64 (glibc, musl, Bionic): <asm/stat.h> x86_64 layout.
+        .x86_64 => extern struct {
+            st_dev: u64,
+            st_ino: u64,
+            st_nlink: u64,
+            st_mode: u32,
+            st_uid: u32,
+            st_gid: u32,
+            __pad0: u32,
+            st_rdev: u64,
+            st_size: i64,
+            st_blksize: i64,
+            st_blocks: i64,
+            st_atim: timespec,
+            st_mtim: timespec,
+            st_ctim: timespec,
+            __unused: [3]i64,
+        },
+        // aarch64, riscv64, loongarch64: the asm-generic layout (glibc, musl,
+        // Bionic). `st_mode`/`st_nlink` are 32-bit and swapped relative to
+        // x86_64, and `st_size` follows a padding word.
+        .aarch64, .aarch64_be, .riscv64, .loongarch64 => extern struct {
+            st_dev: u64,
+            st_ino: u64,
+            st_mode: u32,
+            st_nlink: u32,
+            st_uid: u32,
+            st_gid: u32,
+            st_rdev: u64,
+            __pad1: u64,
+            st_size: i64,
+            st_blksize: i32,
+            __pad2: i32,
+            st_blocks: i64,
+            st_atim: timespec,
+            st_mtim: timespec,
+            st_ctim: timespec,
+            __unused: [2]u32,
+        },
+        // 32-bit arm and x86 (glibc, Bionic): `struct stat64`, filled by
+        // `fstat64` (plain `fstat` has a 32-bit size on glibc). Field
+        // alignment is the target's C ABI: `st_size` is at 48 on arm, 44 on x86.
+        // Not musl: its 32-bit `struct stat` has 64-bit times (152 / 144
+        // bytes) behind the `__fstat_time64` symbol; this layout would
+        // overflow it.
+        .arm, .armeb, .thumb, .thumbeb, .x86 => if (builtin.abi.isMusl())
+            @compileError("lib/sig/os.sig: struct stat for 32-bit musl (time64) is not defined")
+        else extern struct {
+            st_dev: u64,
+            __pad0: [4]u8,
+            __st_ino: u32,
+            st_mode: u32,
+            st_nlink: u32,
+            st_uid: u32,
+            st_gid: u32,
+            st_rdev: u64,
+            __pad3: [4]u8,
+            st_size: i64,
+            st_blksize: u32,
+            st_blocks: u64,
+            st_atim: timespec,
+            st_mtim: timespec,
+            st_ctim: timespec,
+            st_ino: u64,
+        },
+        else => @compileError("lib/sig/os.sig: struct stat layout not defined for " ++ @tagName(native_arch) ++ "-linux"),
     };
 
+    /// C `struct timespec` with `long` fields (32-bit on 32-bit Linux, 64-bit
+    /// elsewhere). Used by `clock_gettime` and the Linux `Stat` above.
     pub const timespec = extern struct {
-        tv_sec: i64,
-        tv_nsec: i64,
+        tv_sec: c_long,
+        tv_nsec: c_long,
     };
 
     // ── C library extern declarations ───────────────────────────────────
@@ -428,7 +488,10 @@ pub const posix = if (native_os != .windows) struct {
     pub extern "c" fn read(fd: c_int, buf: [*]u8, count: usize) callconv(.c) isize;
     pub extern "c" fn write(fd: c_int, buf: [*]const u8, count: usize) callconv(.c) isize;
     pub extern "c" fn close(fd: c_int) callconv(.c) c_int;
+    /// Linux 64-bit. Darwin and other libcs go through std.c.fstat.
     pub extern "c" fn fstat(fd: c_int, statbuf: *Stat) callconv(.c) c_int;
+    /// Linux 32-bit (glibc, Bionic): fills the 64-bit-size `Stat` above.
+    pub extern "c" fn fstat64(fd: c_int, statbuf: *Stat) callconv(.c) c_int;
     pub extern "c" fn lseek(fd: c_int, offset: i64, whence: c_int) callconv(.c) i64;
     pub extern "c" fn mkdir(path: [*:0]const u8, mode: mode_t) callconv(.c) c_int;
     pub extern "c" fn getcwd(buf: [*]u8, size: usize) callconv(.c) ?[*]u8;
@@ -964,11 +1027,31 @@ pub fn fileSize(fd: fd_t) u64 {
         const low = kernel32.GetFileSize(fd, &high);
         if (low == INVALID_FILE_SIZE and kernel32.GetLastError() != 0) return 0;
         return @as(u64, high) << 32 | @as(u64, low);
-    } else {
+    } else if (native_os == .linux) {
+        // Pinned against the C headers (glibc, musl 64-bit, Bionic r28):
+        // offset of st_size and sizeof(struct stat / stat64).
+        comptime {
+            const expect: [2]usize = switch (native_arch) {
+                .x86_64 => .{ 48, 144 },
+                .aarch64, .aarch64_be, .riscv64, .loongarch64 => .{ 48, 128 },
+                .arm, .armeb, .thumb, .thumbeb => .{ 48, 104 },
+                .x86 => .{ 44, 96 },
+                else => .{ @offsetOf(posix.Stat, "st_size"), @sizeOf(posix.Stat) },
+            };
+            if (@offsetOf(posix.Stat, "st_size") != expect[0] or @sizeOf(posix.Stat) != expect[1])
+                @compileError("lib/sig/os.sig: posix.Stat layout changed for " ++ @tagName(native_arch));
+        }
         var st: posix.Stat = undefined;
-        const ret = posix.fstat(fd, &st);
+        const ret = if (@sizeOf(usize) == 4) posix.fstat64(fd, &st) else posix.fstat(fd, &st);
         if (ret != 0) return 0;
         return @intCast(@max(st.st_size, 0));
+    } else {
+        // Darwin and other libcs: std.c knows the layout and the symbol
+        // (fstat$INODE64 on x86_64 macOS).
+        const c = @import("std").c;
+        var st: c.Stat = undefined;
+        if (c.fstat(fd, &st) != 0) return 0;
+        return @intCast(@max(st.size, 0));
     }
 }
 
@@ -1446,7 +1529,7 @@ pub fn clockMonotonicNs() i64 {
     } else {
         var ts: posix.timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
         _ = posix.clock_gettime(posix.CLOCK_MONOTONIC, &ts);
-        return ts.tv_sec * 1_000_000_000 + ts.tv_nsec;
+        return @as(i64, ts.tv_sec) * 1_000_000_000 + @as(i64, ts.tv_nsec);
     }
 }
 
