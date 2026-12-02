@@ -281,7 +281,10 @@ set(ZIG_STAGE2_SOURCES
     lib/std/dwarf/TAG.sig
     lib/std/elf.sig
     lib/std/fmt.sig
-    lib/std/fmt/parse_float.sig
+    lib/std/fmt/fp.sig
+    lib/std/fmt/fp_bigint.sig
+    lib/std/fmt/pow10_f64.sig
+    lib/std/fmt/pow10_f128.sig
     lib/std/fs.sig
     lib/std/fs/path.sig
     lib/std/hash.sig
