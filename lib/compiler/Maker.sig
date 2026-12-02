@@ -650,7 +650,11 @@ pub fn main(init: process.Init.Minimal) !void {
         .gpa = gpa,
         .manifest_dir = try graph.local_cache_root.handle.createDirPathOpen(io, "h", .{}),
         .cwd = cwd_path,
+        // Minimize redundant hashing of large input files, e.g. the `Sig`
+        // binary for many test `Run` steps.
+        .memoize_digests = true,
     };
+    defer graph.cache.deinit();
 
     graph.cache.addPrefix(.{ .path = null, .handle = cwd });
     graph.cache.addPrefix(sig_lib_directory);

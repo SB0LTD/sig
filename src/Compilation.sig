@@ -1929,6 +1929,9 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
                 return diag.fail(.{ .create_cache_path = .{ .which = .local, .sub = "h", .err = err } });
             },
             .cwd = options.dirs.cwd,
+            // This is mainly expected to benefit C/C++ compilations where the
+            // same headers may be included many times across objects.
+            .memoize_digests = true,
         };
         comptime assert(0 == @backingInt(std.sig.Server.Message.PathPrefix.cwd));
         comptime assert(1 == @backingInt(std.sig.Server.Message.PathPrefix.sig_lib));
@@ -2637,6 +2640,7 @@ pub fn destroy(comp: *Compilation) void {
 
     comp.clearMiscFailures();
 
+    comp.cache_parent.deinit();
     comp.cache_parent.manifest_dir.close(io);
 }
 
