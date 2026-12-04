@@ -256,7 +256,7 @@ const Cmd = enum {
     fmt,
     objcopy,
     objdump,
-    std,
+    doc,
     targets,
     version,
     env,
@@ -407,10 +407,10 @@ fn mainArgs(
                 .root_src_path = "Objdump.sig",
             });
         },
-        .std => {
+        .doc => {
             return jitCmd(gpa, arena, io, cmd_args, environ_map, .{
                 .cmd_name = "std",
-                .root_src_path = "std-docs.sig",
+                .root_src_path = "doc.sig",
                 .prepend_SIG_LIB_DIR_path = true,
                 .prepend_Sig_exe_path = true,
                 .prepend_global_cache_path = true,
@@ -5337,6 +5337,7 @@ fn cmdBuild(
         .result = std.sig.resolveTargetQueryOrFatal(io, arena, .{}),
         .is_native_os = true,
         .is_native_abi = true,
+        .is_explicit_musl_version = false,
         .is_explicit_dynamic_linker = false,
     };
     const runner_exe = try compileSigBuildRunner(gpa, arena, io, .{

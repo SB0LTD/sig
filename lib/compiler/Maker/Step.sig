@@ -18,6 +18,7 @@ const assert = std.debug.assert;
 const WebServer = @import("WebServer.sig");
 const Maker = @import("../Maker.sig");
 
+pub const Archive = @import("Step/Archive.sig");
 pub const CheckFile = @import("Step/CheckFile.sig");
 pub const Compile = @import("Step/Compile.sig");
 pub const ConfigHeader = @import("Step/ConfigHeader.sig");
@@ -91,6 +92,7 @@ const ResultCacheStatus = union(enum) {
 };
 
 pub const Extended = union(enum) {
+    archive: Archive,
     check_file: CheckFile,
     compile: Compile,
     config_header: ConfigHeader,
@@ -110,6 +112,7 @@ pub const Extended = union(enum) {
 
     pub fn init(tag: Configuration.Step.Tag) Extended {
         return switch (tag) {
+            .archive => .{ .archive = .{} },
             .check_file => .{ .check_file = .{} },
             .compile => .{ .compile = .{} },
             .config_header => .{ .config_header = .{} },
@@ -330,6 +333,7 @@ pub fn deinit(step: *Step, gpa: Allocator, io: Io) void {
     step.clearErrorBundle(gpa);
     step.inputs.deinit(gpa);
     switch (step.extended) {
+        .archive,
         .check_file,
         .config_header,
         .fail,

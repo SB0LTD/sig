@@ -1267,7 +1267,7 @@ pub fn fileSize(fd: fd_t) u64 {
         var high: DWORD = 0;
         const low = kernel32.GetFileSize(fd, &high);
         if (low == INVALID_FILE_SIZE and kernel32.GetLastError() != 0) return 0;
-        return @as(u64, high) << 32 | @as(u64, low);
+        return (@as(u64, high) << 32) | @as(u64, low);
     } else if (native_os == .linux) {
         // Pinned against the C headers (glibc, musl 64-bit, Bionic r28):
         // offset of st_size and sizeof(struct stat / stat64).

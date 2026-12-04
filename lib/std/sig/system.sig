@@ -435,7 +435,7 @@ pub fn resolveTargetQuery(
 
     const os = try resolveOsVersion(io, arena, arch, os_tag, &resolved, query, diags);
     const abi = resolved.abi;
-    const cpu = try resolveCpuAndFeatures(io, arch, os, abi, query, diags);
+    var cpu = try resolveCpuAndFeatures(io, arch, os, abi, query, diags);
     const ofmt: Target.ObjectFormat = query.ofmt orelse .default(os_tag, arch);
     const dynamic_linker = resolved.dynamic_linker;
 
@@ -443,7 +443,7 @@ pub fn resolveTargetQuery(
     // This reservation is part of the SB0 ABI contract and is mandatory: it is
     // force-enabled here even if the caller attempted to subtract the backend
     // feature (e.g. via `-mcpu=baseline-reserve_x18`).
-    if (detected.os.tag == .sb0 and arch == .aarch64) {
+    if (os_tag == .sb0 and arch == .aarch64) {
         cpu.features.addFeature(@backingInt(Target.aarch64.Feature.reserve_x18));
     }
 

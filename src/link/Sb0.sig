@@ -270,8 +270,9 @@ fn create(
     });
     errdefer file.close(io);
 
-    var mf: MappedFile = try .init(file, gpa, io);
+    var mf: MappedFile = .init;
     errdefer mf.deinit(gpa);
+    try mf.map(gpa, io, file);
 
     // A single RX text region under the root. All symbol nodes are floating
     // children so the allocator packs them and reports moves for relocation.

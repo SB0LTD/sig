@@ -5434,7 +5434,8 @@ pub const Tag = enum(u8) {
             relocation: std.lang.ExternOptions.Relocation,
             source: Source,
             decoration_type: DecorationType,
-            _: u23 = 0,
+            // One bit less than upstream: Sig keeps the old numbers of `GlobalLinkage`.
+            _: u22 = 0,
 
             pub const Source = enum(u2) { builtin, coercion, syntax };
             pub const DecorationType = enum(u2) { none, location, descriptor, flat };
