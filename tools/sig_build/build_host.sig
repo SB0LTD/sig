@@ -362,7 +362,7 @@ pub fn main(init: std.process.Init) !void {
 
     // ── 6. Topological sort ─────────────────────────────────────────────
     var topo_buf: [sig_build.MAX_STEPS]sig_build.Step_Handle = undefined;
-    _ = graph.topologicalSort(&topo_buf) catch {
+    const topo = graph.topologicalSort(&topo_buf) catch {
         var cycle_buf: [sig_build.PATH_BUF_SIZE]u8 = undefined;
         const cycle_path = graph.findCyclePath(&ctx.steps, &cycle_buf);
         sig_build.fatal(io, "dependency cycle detected: {s}", .{cycle_path});
@@ -392,10 +392,14 @@ pub fn main(init: std.process.Init) !void {
     }
 
     // ── 8. Thread pool ──────────────────────────────────────────────────
-    const thread_count: usize = if (config.thread_count > 0)
+    var selected_steps: usize = 0;
+    for (ctx.steps.entries[0..ctx.steps.count]) |*step| {
+        selected_steps += @intFromBool(step.state != .skipped);
+    }
+    const thread_count = if (config.thread_count > 0)
         @min(config.thread_count, sig_build.MAX_THREADS)
     else
-        4;
+        @min(sig_build.MAX_THREADS, @max(1, @min(std.Thread.getCpuCount() catch 4, selected_steps)));
 
     // Store thread count on Build_Context so engine step functions can access it.
     ctx.thread_count = thread_count;
@@ -452,6 +456,7 @@ pub fn main(init: std.process.Init) !void {
         .optimize = @tagName(ctx.optimize),
         .target = target_name,
         .cpu = sig_build.getOption([]const u8, &ctx.options, "cpu") orelse "",
+        .topological_order = topo,
     });
     const sig_end_ns = sig_io.Clock.awake.now(io).nanoseconds;
     const sig_elapsed_ns: u64 = @intCast(sig_end_ns - sig_start_ns);
