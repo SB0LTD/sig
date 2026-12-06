@@ -467,7 +467,6 @@ set(ZIG_STAGE2_SOURCES
     src/link/Wasm/Object.sig
     src/link/aarch64.sig
     src/link/riscv.sig
-    src/link/table_section.sig
     src/link/tapi.sig
     src/link/tapi/Tokenizer.sig
     src/link/tapi/parse.sig

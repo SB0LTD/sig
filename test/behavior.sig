@@ -1,6 +1,7 @@
 const builtin = @import("builtin");
 
 test {
+    _ = @import("behavior/abs.sig");
     _ = @import("behavior/addrspace_and_linksection.sig");
     _ = @import("behavior/align.sig");
     _ = @import("behavior/alignof.sig");
@@ -25,13 +26,14 @@ test {
     _ = @import("behavior/const_slice_child.sig");
     _ = @import("behavior/decl_literals.sig");
     _ = @import("behavior/decltest.sig");
-    _ = @import("behavior/duplicated_test_names.sig");
     _ = @import("behavior/defer.sig");
     _ = @import("behavior/destructure.sig");
+    _ = @import("behavior/duplicated_test_names.sig");
     _ = @import("behavior/enum.sig");
     _ = @import("behavior/error.sig");
     _ = @import("behavior/eval.sig");
     _ = @import("behavior/export_builtin.sig");
+    _ = @import("behavior/extern_struct_zero_size_fields.sig");
     _ = @import("behavior/field_parent_ptr.sig");
     _ = @import("behavior/floatop.sig");
     _ = @import("behavior/fn.sig");
@@ -48,15 +50,14 @@ test {
     _ = @import("behavior/inline_switch.sig");
     _ = @import("behavior/int128.sig");
     _ = @import("behavior/int_comparison_elision.sig");
-    _ = @import("behavior/ptrfromint.sig");
     _ = @import("behavior/ir_block_deps.sig");
     _ = @import("behavior/lower_strlit_to_vector.sig");
     _ = @import("behavior/math.sig");
     _ = @import("behavior/maximum_minimum.sig");
     _ = @import("behavior/member_func.sig");
     _ = @import("behavior/memcpy.sig");
-    _ = @import("behavior/memset.sig");
     _ = @import("behavior/memmove.sig");
+    _ = @import("behavior/memset.sig");
     _ = @import("behavior/merge_error_sets.sig");
     _ = @import("behavior/muladd.sig");
     _ = @import("behavior/multiple_externs_with_conflicting_types.sig");
@@ -69,6 +70,7 @@ test {
     _ = @import("behavior/popcount.sig");
     _ = @import("behavior/prefetch.sig");
     _ = @import("behavior/ptrcast.sig");
+    _ = @import("behavior/ptrfromint.sig");
     _ = @import("behavior/pub_enum.sig");
     _ = @import("behavior/ref_var_in_if_after_if_2nd_switch_prong.sig");
     _ = @import("behavior/reflection.sig");
@@ -87,9 +89,9 @@ test {
     _ = @import("behavior/struct_contains_slice_of_itself.sig");
     _ = @import("behavior/switch.sig");
     _ = @import("behavior/switch_loop.sig");
+    _ = @import("behavior/switch_on_captured_error.sig");
     _ = @import("behavior/switch_prong_err_enum.sig");
     _ = @import("behavior/switch_prong_implicit_cast.sig");
-    _ = @import("behavior/switch_on_captured_error.sig");
     _ = @import("behavior/this.sig");
     _ = @import("behavior/threadlocal.sig");
     _ = @import("behavior/truncate.sig");
@@ -107,7 +109,8 @@ test {
     _ = @import("behavior/void.sig");
     _ = @import("behavior/while.sig");
     _ = @import("behavior/widening.sig");
-    _ = @import("behavior/abs.sig");
+    _ = @import("behavior/wrapping_arithmetic.sig");
+    _ = @import("behavior/zon.sig");
 
     _ = @import("behavior/x86_64.sig");
 
