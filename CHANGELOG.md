@@ -4,6 +4,14 @@ All notable changes to Sig are documented here.
 
 Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both the Sig version and the upstream Zig language-base version: `sig-X.Y.Z-zigA.B.C.<sha>`.
 
+## [0.6.8] — Adaptive Build Scheduling
+
+- Size the default worker pool to the logical CPUs available to the process
+  and the number of selected steps. Explicit `-j` settings still control
+  worker count.
+- Start ready steps on longer dependency chains first in parallel builds.
+  Continue to admit work within the build's memory budget.
+
 ## [0.6.7] — Build Runner: CPU Feature Levels in One Binary, a Memory Budget for Parallel Steps
 Build-runner and runtime release, with one compiler fix in the native
 (non-LLVM) AArch64 backend, which the `aarch64-sb0` targets use. For every
