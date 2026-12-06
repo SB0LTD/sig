@@ -3144,17 +3144,17 @@ test "scheduler: parallel workers start the dependency chain before independent 
     T.reset();
     _ = try T.compileStep("independent-a", T.MIB);
     _ = try T.compileStep("independent-b", T.MIB);
-    const compile = try T.compileStep("compile-library", T.MIB);
+    const compile_library = try T.compileStep("compile-library", T.MIB);
     const link = try T.compileStep("link-library", T.MIB);
     const verify = try T.compileStep("verify-library", T.MIB);
-    try T.graph.addEdge(link, compile);
+    try T.graph.addEdge(link, compile_library);
     try T.graph.addEdge(verify, link);
     var topo_buf: [MAX_STEPS]Step_Handle = undefined;
     const topo = try T.graph.topologicalSort(&topo_buf);
     var pool: T.Pool = .{ .job_count = 2, .plan = &plan };
     const result = T.run(&pool, 2 * T.MIB, .{ .topological_order = topo });
     try std.testing.expectEqual(@as(usize, 5), result.succeeded);
-    try std.testing.expectEqual(compile, pool.start_order[0]);
+    try std.testing.expectEqual(compile_library, pool.start_order[0]);
     try std.testing.expectEqual(@as(usize, 8), pool.elapsed_ticks);
 }
 
