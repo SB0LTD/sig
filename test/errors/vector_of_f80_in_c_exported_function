@@ -1,0 +1,21 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-target aarch64-linux-none
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn parameter(vector: @Vector(4, f80)) void {
+    _ = vector;
+}
+export fn return_type() @Vector(4, f80) {
+    return @splat(0);
+}
+#}
+#update
+#check errors {
+test.sig:1:21: error: parameter of type '@Vector(4, f80)' not allowed in function with calling convention 'aarch64_aapcs'
+test.sig:1:21: note: 'f80' is not extern compatible on this target
+test.sig:4:25: error: return type '@Vector(4, f80)' not allowed in function with calling convention 'aarch64_aapcs'
+test.sig:4:25: note: 'f80' is not extern compatible on this target
+#}
