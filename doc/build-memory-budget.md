@@ -1,6 +1,8 @@
 # A memory budget for parallel steps
 
-`sig build` runs up to `-j` steps at once (4 unless told otherwise). One
+`sig build` runs up to `-j` steps at once. By default it uses the logical
+CPU count available to the process, capped by the selected step count and
+the 64-worker pool. One
 compile of a large module can peak at several gigabytes: database contract
 compiles were measured at 2 to 8 GB each, and four of them at once exhausted
 16 GB CI runners and a 15 GB virtual machine. `-j` alone cannot prevent that,
@@ -27,8 +29,8 @@ Both limits apply. Two guarantees hold whatever the numbers are:
 - **The build never waits forever.** Every wait ends when a running step
   finishes, and when nothing is running the first ready step starts.
 
-Steps are considered in the order the scheduler already used (ready steps in
-registration order). A step that does not fit stays ready, and a later, smaller
+Parallel builds consider ready steps in order of longest dependent chain, with
+registration order as the tie breaker. A step that does not fit stays ready, and a later, smaller
 ready step may start before it. Dependencies, the step cache, failure handling
 and `--keep-going` are unchanged.
 

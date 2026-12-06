@@ -131,9 +131,9 @@ expect warm-b.log '^  START: unit-a \(estimate [0-9]+ MiB, measured last run' "t
 expect warm-b.log '^  START: unit-b \(estimate [0-9]+ MiB, measured last run; [0-9]+ of 5120 MiB in use by 2 running\)' "and runs them together again"
 
 echo "== four 300 MiB steps: all at once without a budget, two at a time within 800 MiB"
-"$sig" build hogs --benchmark --maxrss 0 --Sig-lib-dir "$lib" --cache-dir "$cache" --global-cache-dir "$global_cache" >hogs-before.log 2>&1 || { cat hogs-before.log; fail "unbudgeted hogs build"; }
+"$sig" build hogs --benchmark -j4 --maxrss 0 --Sig-lib-dir "$lib" --cache-dir "$cache" --global-cache-dir "$global_cache" >hogs-before.log 2>&1 || { cat hogs-before.log; fail "unbudgeted hogs build"; }
 expect hogs-before.log '^most steps at once: 4; largest sum of estimates in use: [0-9]+ MiB' "without a budget the four run together"
-"$sig" build hogs --benchmark --maxrss 800M --Sig-lib-dir "$lib" --cache-dir "$cache" --global-cache-dir "$global_cache" >hogs-after.log 2>&1 || { cat hogs-after.log; fail "budgeted hogs build"; }
+"$sig" build hogs --benchmark -j4 --maxrss 800M --Sig-lib-dir "$lib" --cache-dir "$cache" --global-cache-dir "$global_cache" >hogs-after.log 2>&1 || { cat hogs-after.log; fail "budgeted hogs build"; }
 expect hogs-after.log '^most steps at once: 2; largest sum of estimates in use: [0-9]+ MiB; steps held back by memory: 2' "with their measured peaks, two fit 800 MiB"
 echo "without a budget: $(sed -n 's/^Build summary: .* in \([0-9]* ms\)$/\1/p' hogs-before.log); within 800 MiB: $(sed -n 's/^Build summary: .* in \([0-9]* ms\)$/\1/p' hogs-after.log)"
 

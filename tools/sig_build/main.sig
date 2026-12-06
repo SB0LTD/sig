@@ -2531,6 +2531,8 @@ pub const Schedule_Summary = struct {
 /// What the scheduler needs besides the graph: reporting, and the memory
 /// budget with the inputs of the per-step estimates.
 pub const Schedule_Options = struct {
+    /// Dependencies before their users, as validated by the build host.
+    topological_order: []const Step_Handle = &.{},
     verbose: bool = false,
     /// Continue with independent steps after a failure.
     keep_going: bool = false,
@@ -2611,7 +2613,8 @@ pub fn runScheduler(
 /// Run the parallel scheduler loop.
 ///
 /// 1. Compute the ready set (steps with all deps met, not yet completed/failed/skipped)
-/// 2. For each ready step, in order, check the cache — if hit, mark succeeded
+/// 2. Start with steps on the longest remaining dependency chains when
+///    building in parallel. For each ready step check the cache — if hit, mark succeeded
 ///    and skip execution
 /// 3. Otherwise start it if a job slot is free and its peak-memory estimate
 ///    fits the budget next to the running steps; a step always starts when
@@ -2660,6 +2663,31 @@ pub fn runSchedulerBudgeted(
     }
 
     var admission: memory_budget.Admission = .{ .limit = options.budget.limit, .jobs = @max(pool.jobs(), 1) };
+    var ordered_steps: [MAX_STEPS]Step_Handle = undefined;
+    const order = ordered_steps[0..graph.node_count];
+    for (order, 0..) |*handle, index| handle.* = @intCast(index);
+    if (admission.jobs > 1 and options.topological_order.len != 0) {
+        // Process users before their prerequisites. A prerequisite inherits
+        // the longest chain it can unblock, restricted to the requested graph.
+        var depth: [MAX_STEPS]u16 = @splat(0);
+        var remaining = options.topological_order.len;
+        while (remaining != 0) {
+            remaining -= 1;
+            const node = options.topological_order[remaining];
+            if (done_bits.isSet(node)) continue;
+            const next = depth[node] + 1;
+            for (graph.adj[node][0..graph.adj_counts[node]]) |dependency| {
+                depth[dependency] = @max(depth[dependency], next);
+            }
+        }
+        const lessThan = struct {
+            fn compare(depths: *const [MAX_STEPS]u16, a: Step_Handle, b: Step_Handle) bool {
+                if (depths[a] == depths[b]) return a < b;
+                return depths[a] > depths[b];
+            }
+        }.compare;
+        std.mem.sortUnstable(Step_Handle, order, @as(*const [MAX_STEPS]u16, &depth), lessThan);
+    }
     // Per step: its estimate when it started, what it counts for now (the
     // estimate, raised by live samples), the last value reported as growth,
     // why it last had to wait, and its measured peak.
@@ -2679,14 +2707,15 @@ pub fn runSchedulerBudgeted(
     while (true) {
         var rescan = false;
 
-        // 1-3. For each ready step, in order: cache hit, start, or wait.
+        // 1-3. Check dependencies in priority order: cache hit, start, or wait.
         if (!stop_starting) {
-            var ready_buf: [MAX_STEPS]Step_Handle = undefined;
-            const ready = graph.readySet(&done_bits, &ready_buf);
-            for (ready) |handle| {
+            ready: for (order) |handle| {
                 const idx: usize = handle;
                 if (dispatched_bits.isSet(idx)) continue; // already dispatched
                 if (done_bits.isSet(idx)) continue; // already done
+                for (graph.adj[idx][0..graph.adj_counts[idx]]) |dependency| {
+                    if (!done_bits.isSet(dependency)) continue :ready;
+                }
 
                 const entry = &registry.entries[idx];
                 const step_name = entry.name[0..entry.name_len];
@@ -2978,6 +3007,7 @@ const Scheduler_Test = struct {
         finished: [MAX_THREADS]Step_Handle = undefined,
         finished_count: usize = 0,
         max_running: usize = 0,
+        elapsed_ticks: usize = 0,
         /// Steps in the order they started, and for each step a bit per step
         /// that was running when it started.
         start_order: [32]Step_Handle = undefined,
@@ -3001,6 +3031,7 @@ const Scheduler_Test = struct {
 
         pub fn waitForCompletion(self: *Pool, timeout_ms: u32) void {
             _ = timeout_ms;
+            self.elapsed_ticks += 1;
             var kept: usize = 0;
             for (0..self.running_count) |i| {
                 self.waits_left[i] -= 1;
@@ -3103,6 +3134,28 @@ test "scheduler: a low budget runs two steps one after the other that otherwise 
     try std.testing.expectEqual(@as(usize, 2), tight_summary.succeeded);
     try std.testing.expectEqual(@as(usize, 1), tight_summary.held_by_memory);
     try std.testing.expectEqual(@as(usize, 1), tight_summary.peak_running);
+}
+
+test "scheduler: parallel workers start the dependency chain before independent leaves" {
+    const T = Scheduler_Test;
+    const plan = [_]T.Plan{
+        .{ .waits = 4 }, .{ .waits = 4 }, .{ .waits = 2 }, .{ .waits = 2 }, .{ .waits = 2 },
+    };
+    T.reset();
+    _ = try T.compileStep("independent-a", T.MIB);
+    _ = try T.compileStep("independent-b", T.MIB);
+    const compile_library = try T.compileStep("compile-library", T.MIB);
+    const link = try T.compileStep("link-library", T.MIB);
+    const verify = try T.compileStep("verify-library", T.MIB);
+    try T.graph.addEdge(link, compile_library);
+    try T.graph.addEdge(verify, link);
+    var topo_buf: [MAX_STEPS]Step_Handle = undefined;
+    const topo = try T.graph.topologicalSort(&topo_buf);
+    var pool: T.Pool = .{ .job_count = 2, .plan = &plan };
+    const result = T.run(&pool, 2 * T.MIB, .{ .topological_order = topo });
+    try std.testing.expectEqual(@as(usize, 5), result.succeeded);
+    try std.testing.expectEqual(compile_library, pool.start_order[0]);
+    try std.testing.expectEqual(@as(usize, 8), pool.elapsed_ticks);
 }
 
 test "scheduler: a step larger than the whole budget runs alone and the build finishes" {
