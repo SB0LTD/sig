@@ -9155,8 +9155,14 @@ fn atomicInteger(isel: *Select, pointer: Air.Inst.Ref) !AtomicInteger {
     const ptr_ty = isel.air.typeOf(pointer, &zcu.intern_pool);
     const ptr_info = ptr_ty.ptrInfo(zcu);
     const ty = ZigType.fromInterned(ptr_info.child);
-    if (!ty.isAbiInt(zcu)) return isel.fail("unsupported atomic integer type {f}", .{isel.fmtType(ty)});
-    const info = ty.intInfo(zcu);
+    // Pointers, pointer-like optionals and bools live in one integer register
+    // and move through memory as the unsigned integer of their ABI size.
+    const info: std.lang.Type.Int = if (ty.isAbiInt(zcu))
+        ty.intInfo(zcu)
+    else if (ty.zigTypeTag(zcu) == .bool or ty.isPtrAtRuntime(zcu))
+        .{ .signedness = .unsigned, .bits = @intCast(ty.abiSize(zcu) * 8) }
+    else
+        return isel.fail("unsupported atomic integer type {f}", .{isel.fmtType(ty)});
     const operand: AtomicInteger = .{
         .size = switch (info.bits) {
             8 => .byte,
@@ -9252,16 +9258,20 @@ fn atomicIntRmw(
 
 fn atomicIntCmpxchg(isel: *Select, inst: Air.Inst.Index, optional_ty: ZigType, cmpxchg: Air.Cmpxchg, strong: bool) !void {
     const operand = try isel.atomicInteger(cmpxchg.ptr);
+    // `?*T` and friends hold null as zero: no presence byte, the result is
+    // the observed value on failure and zero on success.
+    const payload_repr = optional_ty.optionalReprIsPayload(isel.pt.zcu);
     const result = isel.live_values.fetchRemove(inst);
     defer if (result) |observed| observed.value.deref(isel);
     const result_ra = if (result) |observed| payload: {
+        if (payload_repr) break :payload try observed.value.defReg(isel);
         var part = observed.value.field(optional_ty, 0, operand.bytes());
         break :payload try (try part.only(isel)).?.defReg(isel);
     } else null;
     const loaded_ra = result_ra orelse try isel.allocIntReg();
     const loaded_lock: RegLock = if (result_ra != null) isel.tryLockReg(loaded_ra) else .{ .ra = loaded_ra };
     defer loaded_lock.unlock(isel);
-    const present_ra = if (result) |observed| present: {
+    const present_ra = if (payload_repr) null else if (result) |observed| present: {
         var part = observed.value.field(optional_ty, operand.bytes(), 1);
         break :present try (try part.only(isel)).?.defReg(isel);
     } else null;
@@ -9284,6 +9294,7 @@ fn atomicIntCmpxchg(isel: *Select, inst: Air.Inst.Index, optional_ty: ZigType, c
     const mismatch = isel.instructions.items.len;
     try isel.emit(.b(@intCast((isel.instructions.items.len + 1 - done) * 4)));
     if (present_ra) |ra| try isel.emit(.movz(ra.w(), 0, .{ .lsl = .@"0" }));
+    if (payload_repr) if (result_ra) |ra| try isel.emit(.movz(operand.register(ra), 0, .{ .lsl = .@"0" }));
     const branch_on_status = isel.instructions.items.len;
     try isel.emit(.cbnz(status_ra.w(), if (strong) 0 else @intCast((branch_on_status + 1 - failure) * 4)));
     try isel.emit(.storeAtomicSingle(operand.size, operand.register(replacement.ra), address.ra.x(),
