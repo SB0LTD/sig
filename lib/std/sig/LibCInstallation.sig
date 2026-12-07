@@ -115,6 +115,14 @@ pub fn parse(allocator: Allocator, io: Io, libc_file: []const u8, target: *const
         return error.ParseError;
     }
 
+    // The Android NDK ships crtbegin_*.o / crtend_*.o next to the API-level
+    // libc stubs (sysroot/usr/lib/<triple>/<api>), not in a separate GCC
+    // directory. Default gcc_dir to crt_dir so a minimal NDK libc file links.
+    // Duplicated (not aliased) because `deinit` frees every field.
+    if (self.gcc_dir == null and os_tag == .linux and target.abi.isAndroid()) {
+        self.gcc_dir = try allocator.dupe(u8, self.crt_dir.?);
+    }
+
     if (self.gcc_dir == null and (os_tag == .haiku or os_tag == .serenity)) {
         log.err("gcc_dir may not be empty for {s}", .{@tagName(os_tag)});
         return error.ParseError;
@@ -1002,7 +1010,7 @@ pub fn resolveCrtPaths(
     arena: Allocator,
     crt_basenames: CrtBasenames,
     target: *const std.Target,
-) error{ OutOfMemory, LibCInstallationMissingCrtDir }!CrtPaths {
+) error{ OutOfMemory, LibCInstallationMissingCrtDir, LibCInstallationMissingGccDir }!CrtPaths {
     const crt_dir_path: Path = .{
         .root_dir = Cache.Directory.cwd(),
         .sub_path = lci.crt_dir orelse return error.LibCInstallationMissingCrtDir,
@@ -1032,7 +1040,7 @@ pub fn resolveCrtPaths(
         .haiku, .serenity, .linux => {
             const gcc_dir_path: Path = .{
                 .root_dir = Cache.Directory.cwd(),
-                .sub_path = lci.gcc_dir orelse return error.LibCInstallationMissingCrtDir,
+                .sub_path = lci.gcc_dir orelse return error.LibCInstallationMissingGccDir,
             };
             return .{
                 .crt0 = if (crt_basenames.crt0) |basename| try crt_dir_path.join(arena, basename) else null,
@@ -1065,4 +1073,60 @@ pub fn addToHash(opt_lci: ?*const LibCInstallation, hh: *Cache.HashHelper, abi: 
         },
         else => {},
     }
+}
+
+fn testParseLibCFile(io: Io, triple: []const u8, contents: []const u8) !LibCInstallation {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "libc.txt", .data = contents });
+    const path = try fs.path.join(gpa, &.{ ".sig-cache", "tmp", tmp.sub_path[0..], "libc.txt" });
+    defer gpa.free(path);
+    const target = try std.sig.system.resolveTargetQuery(io, try std.Target.Query.parse(.{ .arch_os_abi = triple }));
+    return parse(gpa, io, path, &target);
+}
+
+test "parse: Android libc file defaults gcc_dir to crt_dir" {
+    const io = std.testing.io;
+    var lci = try testParseLibCFile(io, "aarch64-linux-android",
+        \\include_dir=/ndk/sysroot/usr/include
+        \\sys_include_dir=/ndk/sysroot/usr/include/aarch64-linux-android
+        \\crt_dir=/ndk/sysroot/usr/lib/aarch64-linux-android/29
+        \\msvc_lib_dir=
+        \\kernel32_lib_dir=
+        \\gcc_dir=
+        \\
+    );
+    defer lci.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("/ndk/sysroot/usr/lib/aarch64-linux-android/29", lci.gcc_dir.?);
+}
+
+test "parse: explicit gcc_dir is kept for Android" {
+    const io = std.testing.io;
+    var lci = try testParseLibCFile(io, "aarch64-linux-android",
+        \\include_dir=/i
+        \\sys_include_dir=/s
+        \\crt_dir=/crt
+        \\msvc_lib_dir=
+        \\kernel32_lib_dir=
+        \\gcc_dir=/gcc
+        \\
+    );
+    defer lci.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("/gcc", lci.gcc_dir.?);
+}
+
+test "parse: non-Android linux libc file does not get a default gcc_dir" {
+    const io = std.testing.io;
+    var lci = try testParseLibCFile(io, "aarch64-linux-gnu",
+        \\include_dir=/i
+        \\sys_include_dir=/s
+        \\crt_dir=/crt
+        \\msvc_lib_dir=
+        \\kernel32_lib_dir=
+        \\gcc_dir=
+        \\
+    );
+    defer lci.deinit(std.testing.allocator);
+    try std.testing.expect(lci.gcc_dir == null);
 }

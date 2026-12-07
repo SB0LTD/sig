@@ -1702,6 +1702,7 @@ pub const CreateDiagnostic = union(enum) {
     cross_libc_unavailable,
     find_native_libc: std.sig.LibCInstallation.FindError,
     libc_installation_missing_crt_dir,
+    libc_installation_missing_gcc_dir,
     create_cache_path: CreateCachePath,
     open_output_bin: link.File.OpenError,
     pub const CreateCachePath = struct {
@@ -1717,6 +1718,7 @@ pub const CreateDiagnostic = union(enum) {
             .cross_libc_unavailable => try w.writeAll("unable to provide libc for this target"),
             .find_native_libc => |err| try w.print("failed to find libc installation: {t}", .{err}),
             .libc_installation_missing_crt_dir => try w.writeAll("libc installation is missing crt directory"),
+            .libc_installation_missing_gcc_dir => try w.writeAll("libc installation is missing gcc_dir (the directory containing crtbegin/crtend objects)"),
             .create_cache_path => |cache| try w.print("failed to create path '{s}' in {t} cache directory: {t}", .{
                 cache.sub,
                 cache.which,
@@ -2475,6 +2477,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
                     const paths = lci.resolveCrtPaths(arena, basenames, target) catch |err| switch (err) {
                         error.OutOfMemory => |e| return e,
                         error.LibCInstallationMissingCrtDir => return diag.fail(.libc_installation_missing_crt_dir),
+                        error.LibCInstallationMissingGccDir => return diag.fail(.libc_installation_missing_gcc_dir),
                     };
 
                     const field_names = @typeInfo(@TypeOf(paths)).@"struct".field_names;
@@ -7653,7 +7656,7 @@ pub fn toCrtFile(comp: *Compilation) Allocator.Error!CrtFile {
 pub fn getCrtPaths(
     comp: *Compilation,
     arena: Allocator,
-) error{ OutOfMemory, LibCInstallationMissingCrtDir }!LibCInstallation.CrtPaths {
+) error{ OutOfMemory, LibCInstallationMissingCrtDir, LibCInstallationMissingGccDir }!LibCInstallation.CrtPaths {
     const target = &comp.root_mod.resolved_target.result;
     return getCrtPathsInner(arena, target, comp.config, comp.libc_installation, &comp.crt_files);
 }
@@ -7664,7 +7667,7 @@ fn getCrtPathsInner(
     config: Config,
     libc_installation: ?*const LibCInstallation,
     crt_files: *std.StringHashMapUnmanaged(CrtFile),
-) error{ OutOfMemory, LibCInstallationMissingCrtDir }!LibCInstallation.CrtPaths {
+) error{ OutOfMemory, LibCInstallationMissingCrtDir, LibCInstallationMissingGccDir }!LibCInstallation.CrtPaths {
     const basenames = LibCInstallation.CrtBasenames.get(.{
         .target = target,
         .link_libc = config.link_libc,
