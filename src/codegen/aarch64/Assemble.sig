@@ -1339,30 +1339,30 @@ const SymbolSpec = union(enum) {
                         break :max_len max_len;
                     } + 1
                 ]u8 = undefined;
-                const arrangement = std.meta.stringToEnum(Result, std.ascii.lowerString(
-                    &buf,
-                    token[0..@min(token.len, buf.len)],
-                )) orelse {
-                    log.debug("invalid arrangement: \"{f}\"", .{std.sig.fmtString(token)});
+                const token_truncated = token[0..@min(token.len, buf.len)];
+                const token_lowered = buf[0..token_truncated.len];
+                std.ascii.lowerString(token_lowered, token_truncated);
+                const arrangement = std.meta.stringToEnum(Result, token_lowered) orelse {
+                    log.debug("invalid arrangement: {q}", .{token});
                     return null;
                 };
                 if (arrangement_spec.elem_size) |elem_size| if (arrangement.elemSize() != elem_size) {
-                    log.debug("invalid arrangement: \"{f}\"", .{std.sig.fmtString(token)});
+                    log.debug("invalid arrangement: {q}", .{token});
                     return null;
                 };
                 if (!arrangement_spec.allow_double and arrangement.elemSize() == .double) {
-                    log.debug("invalid arrangement: \"{f}\"", .{std.sig.fmtString(token)});
+                    log.debug("invalid arrangement: {q}", .{token});
                     return null;
                 }
                 if (arrangement.len() < arrangement_spec.min_valid_len) {
-                    log.debug("invalid arrangement: \"{f}\"", .{std.sig.fmtString(token)});
+                    log.debug("invalid arrangement: {q}", .{token});
                     return null;
                 }
                 return arrangement;
             },
             .systemreg => {
                 const systemreg = Result.parse(token) orelse {
-                    log.debug("invalid system register: \"{f}\"", .{std.sig.fmtString(token)});
+                    log.debug("invalid system register: {q}", .{token});
                     return null;
                 };
                 assert(systemreg.op0 >= 2);
@@ -1452,15 +1452,15 @@ const SymbolSpec = union(enum) {
                         break :max_len max_len;
                     } + 1
                 ]u8 = undefined;
-                const extend = std.meta.stringToEnum(Result, std.ascii.lowerString(
-                    &buf,
-                    token[0..@min(token.len, buf.len)],
-                )) orelse {
-                    log.debug("invalid extend: \"{f}\"", .{std.sig.fmtString(token)});
+                const token_truncated = token[0..@min(token.len, buf.len)];
+                const token_lowered = buf[0..token_truncated.len];
+                std.ascii.lowerString(token_lowered, token_truncated);
+                const extend = std.meta.stringToEnum(Result, token_lowered) orelse {
+                    log.debug("invalid extend: {q}", .{token});
                     return null;
                 };
                 if (extend_spec.size) |size| if (extend.sf() != size) {
-                    log.debug("invalid extend: \"{f}\"", .{std.sig.fmtString(token)});
+                    log.debug("invalid extend: {q}", .{token});
                     return null;
                 };
                 return extend;
@@ -1502,15 +1502,15 @@ const SymbolSpec = union(enum) {
                         break :max_len max_len;
                     } + 1
                 ]u8 = undefined;
-                const shift = std.meta.stringToEnum(Result, std.ascii.lowerString(
-                    &buf,
-                    token[0..@min(token.len, buf.len)],
-                )) orelse {
-                    log.debug("invalid shift: \"{f}\"", .{std.sig.fmtString(token)});
+                const token_truncated = token[0..@min(token.len, buf.len)];
+                const token_lowered = buf[0..token_truncated.len];
+                std.ascii.lowerString(token_lowered, token_truncated);
+                const shift = std.meta.stringToEnum(Result, token_lowered) orelse {
+                    log.debug("invalid shift: {q}", .{token});
                     return null;
                 };
                 if (!shift_spec.allow_ror and shift == .ror) {
-                    log.debug("invalid shift usage: \"{f}\"", .{std.sig.fmtString(token)});
+                    log.debug("invalid shift usage: {q}", .{token});
                     return null;
                 }
                 return shift;
@@ -1523,15 +1523,15 @@ const SymbolSpec = union(enum) {
                         break :max_len max_len;
                     } + 1
                 ]u8 = undefined;
-                const barrier = std.meta.stringToEnum(Result, std.ascii.lowerString(
-                    &buf,
-                    token[0..@min(token.len, buf.len)],
-                )) orelse {
-                    log.debug("invalid barrier: \"{f}\"", .{std.sig.fmtString(token)});
+                const token_truncated = token[0..@min(token.len, buf.len)];
+                const token_lowered = buf[0..token_truncated.len];
+                std.ascii.lowerString(token_lowered, token_truncated);
+                const barrier = std.meta.stringToEnum(Result, token_lowered) orelse {
+                    log.debug("invalid barrier: {q}", .{token});
                     return null;
                 };
                 if (barrier_spec.only_sy and barrier != .sy) {
-                    log.debug("invalid barrier: \"{f}\"", .{std.sig.fmtString(token)});
+                    log.debug("invalid barrier: {q}", .{token});
                     return null;
                 }
                 return barrier;
