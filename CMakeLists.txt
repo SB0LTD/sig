@@ -301,14 +301,6 @@ set(ZIG_STAGE2_SOURCES
     lib/std/math/big.sig
     lib/std/math/big/int.sig
     lib/std/math/float.sig
-    lib/std/math/frexp.sig
-    lib/std/math/isinf.sig
-    lib/std/math/isnan.sig
-    lib/std/math/log.sig
-    lib/std/math/log10.sig
-    lib/std/math/log2.sig
-    lib/std/math/signbit.sig
-    lib/std/math/sqrt.sig
     lib/std/mem.sig
     lib/std/mem/Allocator.sig
     lib/std/meta.sig
