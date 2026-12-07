@@ -450,6 +450,68 @@ noinline fn probeAtomicRmw(seed: u64) !void {
     try check(@atomicRmw(u8, &rmw_byte, .Xor, 0x0f, .monotonic) == 0xff and rmw_byte == 0xf0);
 }
 
+// A registered observer is published as an optional function pointer, the way
+// the SQL store installs its fact-summary writer. The native backend accepted
+// only integer atomics and refused `?*const fn`, `?*T`, `*T`, bool and enums.
+const Observer = *const fn (u64) u64;
+var observer: ?Observer = null;
+var observed_cell: ?*u64 = null;
+var required_cell: *u64 = &rmw_word;
+var observer_ready: bool = false;
+const Phase = enum(u8) { idle, running, done };
+var observer_phase: Phase = .idle;
+
+fn observeTwice(value: u64) u64 {
+    return value * 2;
+}
+
+fn observeThrice(value: u64) u64 {
+    return value * 3;
+}
+
+noinline fn installObserver(candidate: Observer) ??Observer {
+    return @cmpxchgStrong(?Observer, &observer, null, candidate, .acq_rel, .acquire);
+}
+
+noinline fn swapRequired(expected: *u64, replacement: *u64) ?*u64 {
+    return @cmpxchgStrong(*u64, &required_cell, expected, replacement, .acq_rel, .acquire);
+}
+
+noinline fn probePointerAtomics(seed: u64) !void {
+    @atomicStore(?Observer, &observer, null, .release);
+    try check(@atomicLoad(?Observer, &observer, .acquire) == null);
+    try check(installObserver(&observeTwice) == null);
+    // The second install fails and reports the observer already there.
+    const present = installObserver(&observeThrice) orelse return error.WrongNativeValue;
+    try check(present.? == &observeTwice);
+    const loaded = @atomicLoad(?Observer, &observer, .acquire) orelse return error.WrongNativeValue;
+    try check(loaded(seed) == seed * 2);
+    try check(@atomicRmw(?Observer, &observer, .Xchg, &observeThrice, .acq_rel).? == &observeTwice);
+    try check(@atomicLoad(?Observer, &observer, .monotonic).?(seed) == seed * 3);
+    try check(@cmpxchgWeak(?Observer, &observer, &observeTwice, null, .monotonic, .monotonic).?.? == &observeThrice);
+
+    @atomicStore(?*u64, &observed_cell, &rmw_word, .seq_cst);
+    try check(@atomicLoad(?*u64, &observed_cell, .seq_cst) == &rmw_word);
+    try check(@cmpxchgStrong(?*u64, &observed_cell, &rmw_word, null, .seq_cst, .seq_cst) == null);
+    try check(@atomicLoad(?*u64, &observed_cell, .acquire) == null);
+
+    @atomicStore(*u64, &required_cell, &rmw_word, .release);
+    try check(swapRequired(&rmw_word, &cache_count) == null);
+    try check(swapRequired(&rmw_word, &cache_count).? == &cache_count);
+    try check(@atomicLoad(*u64, &required_cell, .acquire) == &cache_count);
+
+    @atomicStore(bool, &observer_ready, seed != 0, .release);
+    try check(@atomicLoad(bool, &observer_ready, .acquire) == (seed != 0));
+    try check(@atomicRmw(bool, &observer_ready, .Xchg, false, .acq_rel) == (seed != 0));
+    try check(@cmpxchgStrong(bool, &observer_ready, false, true, .acq_rel, .acquire) == null);
+    try check(@cmpxchgStrong(bool, &observer_ready, false, true, .acq_rel, .acquire).? == true);
+
+    @atomicStore(Phase, &observer_phase, .running, .release);
+    try check(@cmpxchgStrong(Phase, &observer_phase, .idle, .done, .acq_rel, .acquire).? == .running);
+    try check(@cmpxchgStrong(Phase, &observer_phase, .running, .done, .acq_rel, .acquire) == null);
+    try check(@atomicLoad(Phase, &observer_phase, .acquire) == .done);
+}
+
 noinline fn probeWideAggregates(seed: u64) !void {
     const text = "wire"[0..@intCast(2 + seed % 3)];
     const index: usize = @intCast(seed);
@@ -482,6 +544,7 @@ noinline fn probe(seed: u64) !void {
     try probeStackArguments(seed);
     try probeWideMinMax(seed);
     try probeAtomicRmw(seed);
+    try probePointerAtomics(seed);
     try probeWideAggregates(seed);
     reader_input[0] = if (seed & 1 == 0) 'S' else 'P';
     reader_input[1] = 0;
