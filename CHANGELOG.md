@@ -4,6 +4,42 @@ All notable changes to Sig are documented here.
 
 Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both the Sig version and the upstream Zig language-base version: `sig-X.Y.Z-zigA.B.C.<sha>`.
 
+## [0.6.9] — Android Targets, Atomics on Pointer Types in the Native AArch64 Backend
+
+Patch release. Two compiler fixes and Android build support; existing
+`build.sig` files build as before.
+
+### Fixed
+- **Atomics on pointers, optional pointers, bools and enums in the native
+  (non-LLVM) AArch64 backend**, which the `aarch64-sb0` targets use.
+  `@atomicLoad`, `@atomicStore`, `@atomicRmw(.Xchg)` and `@cmpxchgStrong`/
+  `@cmpxchgWeak` accepted only integer operands and failed with
+  "unsupported atomic integer type" for `?*const fn (...)`, `?*T`, `*T` and
+  `bool`. They now move through memory as the unsigned integer of their ABI
+  size. A compare-exchange on a pointer returns its `?*T` result as one
+  register, zero on success. The SB0 database codegen probe runs these on
+  QEMU in ReleaseSafe and ReleaseSmall.
+- **Linux `struct stat` per architecture** (#50). `lib/sig/os.sig` used the
+  x86-64 layout on every target, which is wrong for 32-bit arm and x86
+  (Android armeabi-v7a and x86) and for Darwin. It now has the asm-generic
+  layout for aarch64, riscv64 and loongarch64, the 32-bit `stat64` layout read
+  through `fstat64`, and a comptime check of the `st_size` offset and struct
+  size against the C headers. Darwin and the BSDs go through `std.c.fstat`.
+
+### Added
+- **Android NDK libc files** (#50). A libc file for an Android target with an
+  empty `gcc_dir` uses `crt_dir`, where the NDK keeps `crtbegin`/`crtend`
+  objects. A missing `gcc_dir` on other targets now reports
+  "libc installation is missing gcc_dir" instead of a missing crt directory.
+- **`tools/build-android.sh` and `tools/build-android.ps1`** (#50) build an
+  Android `.so` for arm64-v8a, x86_64, x86 and armeabi-v7a from Sig source,
+  using the NDK only as a sysroot.
+- `REPO_GUIDE.md` (#50), a walkthrough of the repository.
+
+### Removed
+- Build cache files committed by mistake under `.zig-cache/`; the directory is
+  now ignored.
+
 ## [0.6.8] — Adaptive Build Scheduling
 
 - Size the default worker pool to the logical CPUs available to the process

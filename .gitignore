@@ -10,6 +10,7 @@
 # -andrewrk
 
 .sig-cache/
+.zig-cache/
 .kiro/
 sig-out/
 /release/
