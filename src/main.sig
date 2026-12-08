@@ -100,7 +100,7 @@ const normal_usage =
     \\  env              Print lib path, std path, cache directory, and version
     \\  help             Print this help and exit
     \\  cache-cat        Print a sig-cache manifest file as zon
-    \\  std              View standard library documentation in a browser
+    \\  doc              View documentation in a web browser
     \\  libc             Print native libc paths file or validate one
     \\  targets          List available compilation targets
     \\  version          Print version number and exit
@@ -409,7 +409,7 @@ fn mainArgs(
         },
         .doc => {
             return jitCmd(gpa, arena, io, cmd_args, environ_map, .{
-                .cmd_name = "std",
+                .cmd_name = "doc",
                 .root_src_path = "doc.sig",
                 .prepend_SIG_LIB_DIR_path = true,
                 .prepend_Sig_exe_path = true,
