@@ -13,7 +13,15 @@ mkdir -p "$(dirname "$2")" "$3"
 OUTPUT="$(realpath -m "$2")"
 CACHE="$(realpath "$3")"
 OPTIONS="$CACHE/build_options.sig"
-cat > "$OPTIONS" <<'EOF'
+# Report the source's own release version (build.sig), so the compiler's
+# `version` output names the revision it was built from.
+SIG_VERSION="$(sed -n 's/^const sig_version_string = "\([^"]*\)";.*/\1/p' "$ROOT/build.sig")"
+if [[ -z "$SIG_VERSION" ]]; then
+  echo "sig_version_string not found in build.sig" >&2
+  exit 1
+fi
+REVISION="$(git -C "$ROOT" rev-parse --short=7 HEAD 2>/dev/null || echo unknown)"
+cat > "$OPTIONS" <<EOF
 pub const have_llvm: bool = false;
 pub const llvm_has_m68k: bool = false;
 pub const llvm_has_csky: bool = false;
@@ -32,7 +40,7 @@ pub const mem_leak_frames: u32 = 0;
 pub const io_mode: enum { threaded, evented } = .threaded;
 pub const value_interpret_mode: enum { direct, by_name } = .direct;
 pub const version: [:0]const u8 = "0.17.0";
-pub const sig_version: [:0]const u8 = "0.6.3-ramsql-native";
+pub const sig_version: [:0]const u8 = "$SIG_VERSION-sb0-native.$REVISION";
 pub const semver: @import("std").SemanticVersion = .{ .major = 0, .minor = 17, .patch = 0 };
 pub const dev: enum { full, bootstrap, ast_gen, sema, cbe, @"aarch64-linux", @"powerpc-linux", @"riscv64-linux", spirv, wasm, @"x86_64-linux" } = .@"aarch64-linux";
 EOF
