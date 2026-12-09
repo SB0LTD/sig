@@ -4,6 +4,18 @@ All notable changes to Sig are documented here.
 
 Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both the Sig version and the upstream Zig language-base version: `sig-X.Y.Z-zigA.B.C.<sha>`.
 
+## [0.6.10] — SB0 Native Compiler Reports Its Version
+
+Patch release. No compiler or library changes.
+
+### Fixed
+- **The SB0 native code-generation compiler named itself 0.6.3.**
+  `ci/build-sb0-codegen.sh` wrote a fixed `sig_version` of
+  `0.6.3-ramsql-native`, so a compiler built from 0.6.7 or 0.6.9 source
+  reported 0.6.3 (RamSQL's release logs showed it). It now reads
+  `sig_version_string` from `build.sig` and adds the short source revision:
+  `sig 0.6.10-sb0-native.<rev> (zig 0.17.0)`.
+
 ## [0.6.9] — Android Targets, Atomics on Pointer Types in the Native AArch64 Backend
 
 Patch release. Two compiler fixes and Android build support; existing
