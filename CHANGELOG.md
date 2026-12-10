@@ -21,6 +21,14 @@ unchanged.
   constant. RamSQL's SB0X server now builds to the same image every time.
 - QEMU regression probe `test/sb0_const_byte_run_probe.sig`.
 
+### Release
+- The macOS compiler (`aarch64-macos`) is cross-built on Linux, like the
+  Windows one, so a release no longer waits hours for a macOS runner. A Mac
+  runs the published compiler afterwards (`verify-macos`: version, the
+  compiler's tests, an AArch64 object) without blocking publication. The
+  archive no longer carries a `bin/Sig` alias (macOS volumes are
+  case-insensitive; `sig` answers to `Sig`).
+
 ### Known
 - With `-j1` or `-j2`, code generation runs on the main thread and can
   overflow its default 8 MiB stack on deeply nested functions; use a larger
