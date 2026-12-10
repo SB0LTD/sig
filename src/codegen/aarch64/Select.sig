@@ -3136,14 +3136,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                 const slot_align = ty.ptrAlignment(zcu);
                 const slot_offset = slot_align.forward(isel.stack_size);
                 isel.stack_size = @intCast(slot_offset + slot_size);
-                const lo12: u12 = @truncate(slot_offset >> 0);
-                const hi12: u12 = @intCast(slot_offset >> 12);
-                if (hi12 > 0) try isel.emit(.add(
-                    ptr_ra.x(),
-                    if (lo12 > 0) ptr_ra.x() else .sp,
-                    .{ .shifted_immediate = .{ .immediate = hi12, .lsl = .@"12" } },
-                ));
-                if (lo12 > 0 or hi12 == 0) try isel.emit(.add(ptr_ra.x(), .sp, .{ .immediate = lo12 }));
+                try isel.addOffset(.add, ptr_ra, .sp, slot_offset);
             }
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
@@ -5845,14 +5838,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                     0 => try payload_ptr_vi.value.move(isel, unwrapped_try.error_union_ptr),
                     else => |payload_offset| {
                         const payload_ptr_ra = try payload_ptr_vi.value.defReg(isel) orelse break :unused;
-                        const lo12: u12 = @truncate(payload_offset >> 0);
-                        const hi12: u12 = @intCast(payload_offset >> 12);
-                        if (hi12 > 0) try isel.emit(.add(
-                            payload_ptr_ra.x(),
-                            if (lo12 > 0) payload_ptr_ra.x() else error_union_ptr_mat.ra.x(),
-                            .{ .shifted_immediate = .{ .immediate = hi12, .lsl = .@"12" } },
-                        ));
-                        if (lo12 > 0) try isel.emit(.add(payload_ptr_ra.x(), error_union_ptr_mat.ra.x(), .{ .immediate = lo12 }));
+                        try isel.addOffset(.add, payload_ptr_ra, error_union_ptr_mat.ra, payload_offset);
                     },
                 }
             }
@@ -6870,14 +6856,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         const payload_ptr_ra = try payload_ptr_vi.value.defReg(isel) orelse break :unused;
                         const error_union_ptr_vi = try isel.use(ty_op.operand);
                         const error_union_ptr_mat = try error_union_ptr_vi.matReg(isel);
-                        const lo12: u12 = @truncate(payload_offset >> 0);
-                        const hi12: u12 = @intCast(payload_offset >> 12);
-                        if (hi12 > 0) try isel.emit(.add(
-                            payload_ptr_ra.x(),
-                            if (lo12 > 0) payload_ptr_ra.x() else error_union_ptr_mat.ra.x(),
-                            .{ .shifted_immediate = .{ .immediate = hi12, .lsl = .@"12" } },
-                        ));
-                        if (lo12 > 0) try isel.emit(.add(payload_ptr_ra.x(), error_union_ptr_mat.ra.x(), .{ .immediate = lo12 }));
+                        try isel.addOffset(.add, payload_ptr_ra, error_union_ptr_mat.ra, payload_offset);
                         try error_union_ptr_mat.finish(isel);
                     },
                 }
@@ -6925,14 +6904,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                     },
                     else => |payload_offset| {
                         const payload_ptr_ra = try payload_ptr_vi.value.defReg(isel) orelse break :unused;
-                        const lo12: u12 = @truncate(payload_offset >> 0);
-                        const hi12: u12 = @intCast(payload_offset >> 12);
-                        if (hi12 > 0) try isel.emit(.add(
-                            payload_ptr_ra.x(),
-                            if (lo12 > 0) payload_ptr_ra.x() else error_union_ptr_mat.ra.x(),
-                            .{ .shifted_immediate = .{ .immediate = hi12, .lsl = .@"12" } },
-                        ));
-                        if (lo12 > 0) try isel.emit(.add(payload_ptr_ra.x(), error_union_ptr_mat.ra.x(), .{ .immediate = lo12 }));
+                        try isel.addOffset(.add, payload_ptr_ra, error_union_ptr_mat.ra, payload_offset);
                         try error_union_ptr_mat.finish(isel);
                     },
                 }
@@ -7032,14 +7004,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         const dst_ra = try dst_vi.value.defReg(isel) orelse break :unused;
                         const src_vi = try isel.use(extra.struct_operand);
                         const src_mat = try src_vi.matReg(isel);
-                        const lo12: u12 = @truncate(field_offset >> 0);
-                        const hi12: u12 = @intCast(field_offset >> 12);
-                        if (hi12 > 0) try isel.emit(.add(
-                            dst_ra.x(),
-                            if (lo12 > 0) dst_ra.x() else src_mat.ra.x(),
-                            .{ .shifted_immediate = .{ .immediate = hi12, .lsl = .@"12" } },
-                        ));
-                        if (lo12 > 0) try isel.emit(.add(dst_ra.x(), src_mat.ra.x(), .{ .immediate = lo12 }));
+                        try isel.addOffset(.add, dst_ra, src_mat.ra, field_offset);
                         try src_mat.finish(isel);
                     },
                 }
@@ -7071,14 +7036,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         const dst_ra = try dst_vi.value.defReg(isel) orelse break :unused;
                         const src_vi = try isel.use(ty_op.operand);
                         const src_mat = try src_vi.matReg(isel);
-                        const lo12: u12 = @truncate(field_offset >> 0);
-                        const hi12: u12 = @intCast(field_offset >> 12);
-                        if (hi12 > 0) try isel.emit(.add(
-                            dst_ra.x(),
-                            if (lo12 > 0) dst_ra.x() else src_mat.ra.x(),
-                            .{ .shifted_immediate = .{ .immediate = hi12, .lsl = .@"12" } },
-                        ));
-                        if (lo12 > 0) try isel.emit(.add(dst_ra.x(), src_mat.ra.x(), .{ .immediate = lo12 }));
+                        try isel.addOffset(.add, dst_ra, src_mat.ra, field_offset);
                         try src_mat.finish(isel);
                     },
                 }
@@ -7315,7 +7273,11 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                     try elem_vi.value.copy(isel, elem_ty, elem_part_vi.?);
                     break :unused;
                 };
-                switch (elem_size) {
+                // One load into one register only when the element is one value: an element its
+                // uses split into parts (the payload and flag of a `?u16`) is defined part by part
+                // through memory, or `defReg` defines nothing and every part reads a stale slot.
+                const elem_whole = elem_vi.value.parts(isel).only() != null;
+                switch (if (elem_whole) elem_size else elem_size | 3) {
                     0 => unreachable,
                     1, 2, 4, 8 => {
                         const elem_ra = try elem_vi.value.defReg(isel) orelse break :unused;
@@ -7408,7 +7370,8 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                 const ptr_info = slice_ty.ptrInfo(zcu);
                 const elem_size = elem_vi.value.size(isel);
                 const elem_is_vector = elem_vi.value.isVector(isel);
-                if (switch (elem_size) {
+                // A split element (see `array_elem_val`) is loaded part by part.
+                if (elem_vi.value.parts(isel).only() != null and switch (elem_size) {
                     0 => unreachable,
                     1, 2, 4, 8 => true,
                     16 => elem_is_vector,
@@ -7530,7 +7493,8 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                 const ptr_info = ptr_ty.ptrInfo(zcu);
                 const elem_size = elem_vi.value.size(isel);
                 const elem_is_vector = elem_vi.value.isVector(isel);
-                if (switch (elem_size) {
+                // A split element (see `array_elem_val`) is loaded part by part.
+                if (elem_vi.value.parts(isel).only() != null and switch (elem_size) {
                     0 => unreachable,
                     1, 2, 4, 8 => true,
                     16 => elem_is_vector,
@@ -8628,14 +8592,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         const dst_ra = try dst_vi.value.defReg(isel) orelse break :unused;
                         const src_vi = try isel.use(extra.field_ptr);
                         const src_mat = try src_vi.matReg(isel);
-                        const lo12: u12 = @truncate(field_offset >> 0);
-                        const hi12: u12 = @intCast(field_offset >> 12);
-                        if (hi12 > 0) try isel.emit(.sub(
-                            dst_ra.x(),
-                            if (lo12 > 0) dst_ra.x() else src_mat.ra.x(),
-                            .{ .shifted_immediate = .{ .immediate = hi12, .lsl = .@"12" } },
-                        ));
-                        if (lo12 > 0) try isel.emit(.sub(dst_ra.x(), src_mat.ra.x(), .{ .immediate = lo12 }));
+                        try isel.addOffset(.sub, dst_ra, src_mat.ra, field_offset);
                         try src_mat.finish(isel);
                     },
                 }
@@ -11112,26 +11069,40 @@ fn cmp(
 /// Emit `ptr_ra = base_ra + offset`. `ptr_ra` may be `base_ra`. Instructions are emitted last to first,
 /// so the add of the high part is emitted first and runs last.
 fn addressFrom(isel: *Select, ptr_ra: Register.Alias, base_ra: Register.Alias, offset: i65) !void {
-    const lo12: u12 = @truncate(@abs(offset) >> 0);
-    const hi12: u12 = @intCast(@abs(offset) >> 12);
-    if (hi12 > 0) try isel.emit(if (offset >= 0) .add(
-        ptr_ra.x(),
-        if (lo12 > 0) ptr_ra.x() else base_ra.x(),
-        .{ .shifted_immediate = .{ .immediate = hi12, .lsl = .@"12" } },
-    ) else .sub(
-        ptr_ra.x(),
-        if (lo12 > 0) ptr_ra.x() else base_ra.x(),
-        .{ .shifted_immediate = .{ .immediate = hi12, .lsl = .@"12" } },
-    ));
-    if (lo12 > 0 or hi12 == 0) try isel.emit(if (offset >= 0) .add(
-        ptr_ra.x(),
-        base_ra.x(),
-        .{ .immediate = lo12 },
-    ) else .sub(
-        ptr_ra.x(),
-        base_ra.x(),
-        .{ .immediate = lo12 },
-    ));
+    try isel.addOffset(if (offset >= 0) .add else .sub, ptr_ra, base_ra, @intCast(@abs(offset)));
+}
+
+/// `dst = base + offset` (`sub`: `base - offset`) for a constant offset. An offset below 16 MiB
+/// takes one or two immediate adds (`#lo12` and `#hi12, lsl #12`); a larger one (a field deep
+/// in a large struct, an element of a large array) is materialized in a register first, `dst`
+/// itself when it is not the base. `base` may be `sp`.
+fn addOffset(isel: *Select, op: enum { add, sub }, dst_ra: Register.Alias, base_ra: Register.Alias, offset: u64) !void {
+    if (std.math.cast(u24, offset)) |small| {
+        const lo12: u12 = @truncate(small >> 0);
+        const hi12: u12 = @intCast(small >> 12);
+        const hi_base: Register = if (lo12 > 0) dst_ra.x() else base_ra.x();
+        if (hi12 > 0) try isel.emit(switch (op) {
+            .add => .add(dst_ra.x(), hi_base, .{ .shifted_immediate = .{ .immediate = hi12, .lsl = .@"12" } }),
+            .sub => .sub(dst_ra.x(), hi_base, .{ .shifted_immediate = .{ .immediate = hi12, .lsl = .@"12" } }),
+        });
+        if (lo12 > 0 or hi12 == 0) try isel.emit(switch (op) {
+            .add => .add(dst_ra.x(), base_ra.x(), .{ .immediate = lo12 }),
+            .sub => .sub(dst_ra.x(), base_ra.x(), .{ .immediate = lo12 }),
+        });
+        return;
+    }
+    // Emission is prepend-order: the instruction emitted last runs first. A shifted-register add
+    // cannot name sp, so an sp base is copied into dst first (`add dst, sp, #0`).
+    const own_temp = dst_ra == base_ra or base_ra == .sp;
+    const temp_ra = if (own_temp) try isel.allocIntReg() else dst_ra;
+    defer if (own_temp) isel.freeReg(temp_ra);
+    const sum_base: Register = if (base_ra == .sp) dst_ra.x() else base_ra.x();
+    try isel.emit(switch (op) {
+        .add => .add(dst_ra.x(), sum_base, .{ .register = temp_ra.x() }),
+        .sub => .sub(dst_ra.x(), sum_base, .{ .register = temp_ra.x() }),
+    });
+    try isel.movImmediate(temp_ra.x(), offset);
+    if (base_ra == .sp) try isel.emit(.add(dst_ra.x(), .sp, .{ .immediate = 0 }));
 }
 
 fn loadReg(
@@ -11280,23 +11251,9 @@ fn loadReg(
     defer isel.freeReg(ptr_ra);
     try isel.loadReg(ra, size, signedness, ptr_ra, 0);
     if (std.math.cast(u24, offset)) |pos_offset| {
-        const lo12: u12 = @truncate(pos_offset >> 0);
-        const hi12: u12 = @intCast(pos_offset >> 12);
-        if (hi12 > 0) try isel.emit(.add(
-            ptr_ra.x(),
-            if (lo12 > 0) ptr_ra.x() else base_ra.x(),
-            .{ .shifted_immediate = .{ .immediate = hi12, .lsl = .@"12" } },
-        ));
-        if (lo12 > 0 or hi12 == 0) try isel.emit(.add(ptr_ra.x(), base_ra.x(), .{ .immediate = lo12 }));
+        try isel.addOffset(.add, ptr_ra, base_ra, pos_offset);
     } else if (std.math.cast(u24, -offset)) |neg_offset| {
-        const lo12: u12 = @truncate(neg_offset >> 0);
-        const hi12: u12 = @intCast(neg_offset >> 12);
-        if (hi12 > 0) try isel.emit(.sub(
-            ptr_ra.x(),
-            if (lo12 > 0) ptr_ra.x() else base_ra.x(),
-            .{ .shifted_immediate = .{ .immediate = hi12, .lsl = .@"12" } },
-        ));
-        if (lo12 > 0 or hi12 == 0) try isel.emit(.sub(ptr_ra.x(), base_ra.x(), .{ .immediate = lo12 }));
+        try isel.addOffset(.sub, ptr_ra, base_ra, neg_offset);
     } else {
         try isel.emit(.add(ptr_ra.x(), base_ra.x(), .{ .register = ptr_ra.x() }));
         try isel.movImmediate(ptr_ra.x(), @truncate(@as(u65, @bitCast(offset))));
@@ -11447,23 +11404,9 @@ fn storeReg(
     defer isel.freeReg(ptr_ra);
     try isel.storeReg(ra, size, ptr_ra, 0);
     if (std.math.cast(u24, offset)) |pos_offset| {
-        const lo12: u12 = @truncate(pos_offset >> 0);
-        const hi12: u12 = @intCast(pos_offset >> 12);
-        if (hi12 > 0) try isel.emit(.add(
-            ptr_ra.x(),
-            if (lo12 > 0) ptr_ra.x() else base_ra.x(),
-            .{ .shifted_immediate = .{ .immediate = hi12, .lsl = .@"12" } },
-        ));
-        if (lo12 > 0 or hi12 == 0) try isel.emit(.add(ptr_ra.x(), base_ra.x(), .{ .immediate = lo12 }));
+        try isel.addOffset(.add, ptr_ra, base_ra, pos_offset);
     } else if (std.math.cast(u24, -offset)) |neg_offset| {
-        const lo12: u12 = @truncate(neg_offset >> 0);
-        const hi12: u12 = @intCast(neg_offset >> 12);
-        if (hi12 > 0) try isel.emit(.sub(
-            ptr_ra.x(),
-            if (lo12 > 0) ptr_ra.x() else base_ra.x(),
-            .{ .shifted_immediate = .{ .immediate = hi12, .lsl = .@"12" } },
-        ));
-        if (lo12 > 0 or hi12 == 0) try isel.emit(.sub(ptr_ra.x(), base_ra.x(), .{ .immediate = lo12 }));
+        try isel.addOffset(.sub, ptr_ra, base_ra, neg_offset);
     } else {
         try isel.emit(.add(ptr_ra.x(), base_ra.x(), .{ .register = ptr_ra.x() }));
         try isel.movImmediate(ptr_ra.x(), @truncate(@as(u65, @bitCast(offset))));
@@ -14263,10 +14206,23 @@ pub const Value = struct {
                                         .field => |field| {
                                             var base_ptr = ip.indexToKey(field.base).ptr;
                                             const agg_ty: ZigType = .fromInterned(ip.indexToKey(base_ptr.ty).ptr_type.child);
-                                            base_ptr.byte_offset += agg_ty.structFieldOffset(@intCast(field.index), zcu) + ptr.byte_offset;
+                                            // A slice's fields are its pointer and its length (`&global_slice.len`):
+                                            // a slice type has no struct layout (as in `codegen.lowerPtr`).
+                                            const field_offset: u64 = if (agg_ty.isSlice(zcu)) switch (field.index) {
+                                                Constant.slice_ptr_index => 0,
+                                                Constant.slice_len_index => @divExact(isel.target.ptrBitWidth(), 8),
+                                                else => unreachable,
+                                            } else agg_ty.structFieldOffset(@intCast(field.index), zcu);
+                                            base_ptr.byte_offset += field_offset + ptr.byte_offset;
                                             continue :constant_key .{ .ptr = base_ptr };
                                         },
-                                        .comptime_alloc, .comptime_field, .arr_elem => unreachable,
+                                        .arr_elem => |arr_elem| {
+                                            var base_ptr = ip.indexToKey(arr_elem.base).ptr;
+                                            const elem_ty: ZigType = .fromInterned(ip.indexToKey(base_ptr.ty).ptr_type.child);
+                                            base_ptr.byte_offset += elem_ty.abiSize(zcu) * arr_elem.index + ptr.byte_offset;
+                                            continue :constant_key .{ .ptr = base_ptr };
+                                        },
+                                        .comptime_alloc, .comptime_field => unreachable,
                                     };
                                 },
                                 .slice => |slice| switch (offset) {
@@ -15495,18 +15451,7 @@ const call = struct {
         if (offset == 0) {
             try isel.emit(.orr(ra.x(), .xzr, .{ .register = base_ra.x() }));
         } else {
-            const lo12: u12 = @truncate(offset);
-            const hi12: u12 = @intCast(offset >> 12);
-            if (hi12 > 0) try isel.emit(.add(
-                ra.x(),
-                if (lo12 > 0) ra.x() else base_ra.x(),
-                .{ .shifted_immediate = .{ .immediate = hi12, .lsl = .@"12" } },
-            ));
-            if (lo12 > 0 or hi12 == 0) try isel.emit(.add(
-                ra.x(),
-                base_ra.x(),
-                .{ .immediate = lo12 },
-            ));
+            try isel.addOffset(.add, ra, base_ra, offset);
         }
         const live_vi = isel.live_registers.getPtr(ra);
         if (live_vi.* == .free) live_vi.* = .allocating;
