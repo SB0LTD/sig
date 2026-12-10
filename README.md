@@ -21,6 +21,19 @@
 
 ---
 
+## 0.6.11 — Native `aarch64-sb0` Backend: Four Silent Wrong-Code Fixes
+
+Bug-fix release for the native `aarch64-sb0` backend; every other target is
+unchanged. Fixes found running RamSQL's full server on Galaxy: global slice
+`.len`, struct fields past 16 MiB, arrays of optionals, and a stack spill more
+than 4 KiB down that could be overwritten by its own address. CI now runs on
+the latest runner images.
+
+```
+$ sig version
+sig 0.6.11 (zig 0.17.0)
+```
+
 ## 0.6.10 — Full Programs on `aarch64-sb0`: Vectors, Wide Integers, Threads and TLS
 
 Compiler and runtime release for the native (non-LLVM) AArch64 backend that
