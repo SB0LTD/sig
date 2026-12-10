@@ -4,6 +4,28 @@ All notable changes to Sig are documented here.
 
 Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both the Sig version and the upstream Zig language-base version: `sig-X.Y.Z-zigA.B.C.<sha>`.
 
+## [0.6.12] — Native `aarch64-sb0` Backend: Constant Byte Runs
+
+Bug-fix release for the native (non-LLVM) AArch64 backend that the
+`aarch64-sb0` targets use. Code generation for every other target is
+unchanged.
+
+### Fixed
+- A register-sized load from a byte-sized array constant (`[N]u8`, `[N]i8`,
+  `[N]enum(u8)`, `[N]bool`) read every element as an unsigned integer. An
+  `undefined` element, a negative `i8` or an enum value read another field of
+  the interned value and embedded a byte that depended on the compiler's
+  thread scheduling: wrong values, and builds of one source that differed
+  from run to run (RamSQL's SB0X server came out in many variants). Elements
+  are now read by kind; undefined bytes read 0xaa like every other undefined
+  constant. RamSQL's SB0X server now builds to the same image every time.
+- QEMU regression probe `test/sb0_const_byte_run_probe.sig`.
+
+### Known
+- With `-j1` or `-j2`, code generation runs on the main thread and can
+  overflow its default 8 MiB stack on deeply nested functions; use a larger
+  stack (`ulimit -s 65536`) or more jobs.
+
 ## [0.6.11] — Native `aarch64-sb0` Backend: Four Silent Wrong-Code Fixes
 
 Bug-fix release for the native (non-LLVM) AArch64 backend that the

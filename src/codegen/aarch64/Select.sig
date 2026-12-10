@@ -14298,7 +14298,7 @@ pub const Value = struct {
                                         // without this the multi-element load falls through and
                                         // the constant reads as zero. Handles all three array
                                         // storage encodings.
-                                        if (elem_size == 1 and size >= 1 and size <= 8) {
+                                        if (elem_size == 1 and size >= 1 and size <= 8) packed_run: {
                                             const arr_len = array_type.lenIncludingSentinel();
                                             var packed_value: u64 = 0;
                                             var byte_index: u64 = 0;
@@ -14307,10 +14307,16 @@ pub const Value = struct {
                                                 // Bytes beyond the array length are trailing
                                                 // padding and read as zero.
                                                 if (elem_index >= arr_len) continue;
+                                                // Each element is an interned key: an `undefined`
+                                                // byte reads as 0xaa like every other undefined
+                                                // constant here, an `i8` is stored as `.i64`. Reading
+                                                // `.int.storage.u64` off any other key read another
+                                                // union field and embedded a byte that changed with
+                                                // the InternPool's (thread-dependent) state.
                                                 const elem_byte: u8 = switch (aggregate.storage) {
                                                     .bytes => |bytes| bytes.toSlice(arr_len, ip)[@intCast(elem_index)],
-                                                    .elems => |elems| @intCast(ip.indexToKey(elems[@intCast(elem_index)]).int.storage.u64),
-                                                    .repeated_elem => |repeated_elem| @intCast(ip.indexToKey(repeated_elem).int.storage.u64),
+                                                    .elems => |elems| constByte(ip, elems[@intCast(elem_index)]) orelse break :packed_run,
+                                                    .repeated_elem => |repeated_elem| constByte(ip, repeated_elem) orelse break :packed_run,
                                                 };
                                                 packed_value |= @as(u64, elem_byte) << @intCast(8 * byte_index);
                                             }
@@ -15990,3 +15996,18 @@ const tracking_log = std.log.scoped(.tracking);
 const wip_mir_log = std.log.scoped(.@"wip-mir");
 const Zcu = @import("../../Zcu.sig");
 const ZigType = @import("../../Type.sig");
+
+/// One byte of a byte-sized aggregate element: its integer value (either
+/// signedness), 0xaa when undefined, or null for any other key (the caller
+/// then takes the general path).
+fn constByte(ip: *const InternPool, index: InternPool.Index) ?u8 {
+    return switch (ip.indexToKey(index)) {
+        .undef => 0xaa,
+        .int => |int| switch (int.storage) {
+            .u64 => |value| @truncate(value),
+            .i64 => |value| @truncate(@as(u64, @bitCast(value))),
+            else => null,
+        },
+        else => null,
+    };
+}

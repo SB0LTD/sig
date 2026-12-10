@@ -21,6 +21,18 @@
 
 ---
 
+## 0.6.12 — Native `aarch64-sb0` Backend: Constant Byte Runs
+
+Bug-fix release for the native `aarch64-sb0` backend; every other target is
+unchanged. Loads from byte-sized array constants (`[N]u8` with undefined
+elements, `[N]i8`, `[N]enum(u8)`) embedded wrong bytes that changed from build
+to build. They now read correctly, and builds are reproducible.
+
+```
+$ sig version
+sig 0.6.12 (zig 0.17.0)
+```
+
 ## 0.6.11 — Native `aarch64-sb0` Backend: Four Silent Wrong-Code Fixes
 
 Bug-fix release for the native `aarch64-sb0` backend; every other target is
