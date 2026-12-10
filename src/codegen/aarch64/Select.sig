@@ -15997,7 +15997,6 @@ const wip_mir_log = std.log.scoped(.@"wip-mir");
 const Zcu = @import("../../Zcu.sig");
 const ZigType = @import("../../Type.sig");
 
-
 /// One byte of a byte-sized aggregate element: its integer value (either
 /// signedness), 0xaa when undefined, or null for any other key (the caller
 /// then takes the general path).
