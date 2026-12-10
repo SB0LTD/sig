@@ -30,6 +30,7 @@ PROBES=(
   "global-field|test/sb0_global_field_ptr_probe.sig|SB0-GFIELD-PASS"
   "optional-array|test/sb0_optional_array_probe.sig|SB0-OPTARR-PASS"
   "log-header|test/sb0_log_header_probe.sig|SB0-LOGHDR-PASS"
+  "const-byte|test/sb0_const_byte_run_probe.sig|SB0-CONSTBYTE-PASS"
   "overflow|test/sb0_overflow_probe.sig|SB0-OVF-PASS"
   "enum|test/sb0_enum_codegen_probe.sig|SB0-TAGNAME-PASS"
   "sat|test/sb0_saturating_probe.sig|SB0-SAT-PASS"
