@@ -57,7 +57,7 @@ jobs:
           df -h /
 
       - name: Install build deps
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq cmake ninja-build python3 zlib1g-dev libzstd-dev
+        run: for attempt in 1 2 3 4 5; do sudo apt-get update -qq && sudo apt-get install -y -qq cmake ninja-build python3 zlib1g-dev libzstd-dev && break; if [ "$attempt" = 5 ]; then exit 1; fi; echo "apt attempt $attempt failed; retrying"; sleep 30; done
 
       - name: Setup Sig
         uses: mlugg/setup-Sig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
@@ -172,7 +172,7 @@ jobs:
   # Preservation: macOS native LLVM build pipeline is unaffected by Windows changes
   # ─────────────────────────────────────────────────────────────────────────────
   llvm-macos:
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -235,7 +235,7 @@ jobs:
           sudo apt-get clean
 
       - name: Install deps
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq cmake ninja-build zlib1g-dev libzstd-dev
+        run: for attempt in 1 2 3 4 5; do sudo apt-get update -qq && sudo apt-get install -y -qq cmake ninja-build zlib1g-dev libzstd-dev && break; if [ "$attempt" = 5 ]; then exit 1; fi; echo "apt attempt $attempt failed; retrying"; sleep 30; done
 
       - name: Setup Sig
         uses: mlugg/setup-Sig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
@@ -285,7 +285,7 @@ jobs:
   # Preservation: macOS native bootstrap (Apple Clang + LLVM 22) is unaffected
   # ─────────────────────────────────────────────────────────────────────────────
   bootstrap-macos:
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -362,7 +362,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq libc++1 libc++abi1 zstd
+          for attempt in 1 2 3 4 5; do sudo apt-get update -qq && sudo apt-get install -y -qq libc++1 libc++abi1 zstd && break; if [ "$attempt" = 5 ]; then exit 1; fi; echo "apt attempt $attempt failed; retrying"; sleep 30; done
           gh release download "${BOOTSTRAP_TAG}" \
             --pattern "bootstrap-sig-x86_64-linux.tar.zst" \
             --pattern "bootstrap-sig-x86_64-linux.tar.zst.sha256" \
@@ -435,10 +435,10 @@ jobs:
   # ─────────────────────────────────────────────────────────────────────────────
   # Observation 3 (supplementary): Windows cmake BUILD succeeds (compilation + linking)
   # Preservation: The cmake build process itself works — only RUNTIME fails
-  # This is tested on windows-2022 to confirm the build infrastructure is intact.
+  # This is tested on windows-latest to confirm the build infrastructure is intact.
   # ─────────────────────────────────────────────────────────────────────────────
   windows-cmake-builds:
-    runs-on: windows-2022
+    runs-on: windows-latest
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -470,7 +470,8 @@ jobs:
       - name: Build with cmake + MSVC (compilation and linking)
         shell: cmd
         run: |
-          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALL=%%i"
+          call "%VSINSTALL%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
           set PATH=%CD%\llvm-22\bin;%PATH%
           mkdir build
           cd build
@@ -490,7 +491,8 @@ jobs:
       - name: "VERIFY: zig2.exe is a valid PE (dumpbin)"
         shell: cmd
         run: |
-          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALL=%%i"
+          call "%VSINSTALL%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
           dumpbin /headers build\zig2.exe | findstr "machine" && echo ✓ Valid PE headers || echo ⚠ Could not verify PE headers
 
       - name: "RESULT: Windows cmake build preservation — PASS"

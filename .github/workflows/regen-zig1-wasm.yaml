@@ -31,7 +31,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          sudo apt-get update -qq && sudo apt-get install -y -qq zstd
+          for attempt in 1 2 3 4 5; do sudo apt-get update -qq && sudo apt-get install -y -qq zstd && break; if [ "$attempt" = 5 ]; then exit 1; fi; echo "apt attempt $attempt failed; retrying"; sleep 30; done
 
           release_json=$(gh release view "$BOOTSTRAP_TAG" --json isDraft,assets)
           jq -e '.isDraft == false' <<<"$release_json" >/dev/null

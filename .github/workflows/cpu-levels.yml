@@ -67,8 +67,7 @@ jobs:
       - name: Install QEMU user-mode emulation
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq qemu-user
+          for attempt in 1 2 3 4 5; do sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user && break; if [ "$attempt" = 5 ]; then exit 1; fi; echo "apt attempt $attempt failed; retrying"; sleep 30; done
           qemu-x86_64 --version | head -1
       - name: Unit tests (level detection, object symbols, build runner)
         shell: bash
