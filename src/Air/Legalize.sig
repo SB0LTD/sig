@@ -155,6 +155,9 @@ pub const Feature = enum {
     reduce_one_elem_to_bit_cast,
     /// Legalize splat to a one element vector to a bitcast.
     splat_one_elem_to_bit_cast,
+    /// Replace `splat` to a vector of more than one element with an `aggregate_init` of copies of the
+    /// operand (as `expand_array_splat` does for arrays).
+    expand_vector_splat,
 
     /// Replace `bit_cast_safe` with an explicit safety check which `call`s the panic function on failure.
     /// `scalarize_*` variants for `bit_cast_safe` do not exist since the safety check is only desired if the result
@@ -670,7 +673,8 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
             .int_cast_safe => if (l.features.has(.expand_int_cast_safe) or
                 (l.features.has(.expand_wide_int_cast_safe) and l.intCastSafeIsWide(inst)))
             {
-                assert(!l.features.has(.scalarize_int_cast_safe)); // it doesn't make sense to do both
+                // It doesn't make sense to do both; `expand_wide_int_cast_safe` never takes vectors.
+                assert(!l.features.has(.expand_int_cast_safe) or !l.features.has(.scalarize_int_cast_safe));
                 if (try l.safeIntcastBlockPayload(inst)) |payload| {
                     continue :inst l.replaceInst(inst, .block, payload);
                 }
@@ -950,7 +954,14 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
                             .ty = ty_op.ty,
                             .operand = ty_op.operand,
                         } }),
-                        else => {},
+                        else => |len| if (l.features.has(.expand_vector_splat)) {
+                            const elems_start: u32 = @intCast(l.air_extra.items.len);
+                            try l.air_extra.appendNTimes(l.pt.zcu.gpa, @backingInt(ty_op.operand), @intCast(len));
+                            continue :inst l.replaceInst(inst, .aggregate_init, .{ .ty_pl = .{
+                                .ty = ty_op.ty,
+                                .payload = elems_start,
+                            } });
+                        },
                     },
                     .array => if (l.features.has(.expand_array_splat)) {
                         const len: usize = @intCast(ty_op.ty.arrayLen(zcu));

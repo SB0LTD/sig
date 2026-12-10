@@ -419,6 +419,9 @@ fn emitReloc(
                     .quad => 4,
                 },
             };
+            // A GOT load (`ldr xT, [xN, #:got_lo12:sym]`) of an extern symbol's address: SB0 images
+            // have no GOT, so the linker relaxes it to an `add` of the address.
+            if (kind == .got_load) return sb0.addReloc(atom_index, offset, sym_index, @bitCast(addend), .got_ldr_lo12);
             try sb0.addLdstReloc(atom_index, offset, sym_index, @bitCast(addend), size_log2);
         },
     }

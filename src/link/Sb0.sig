@@ -200,6 +200,10 @@ pub const RelocKind = enum {
     tprel_hi12,
     /// `add xR, xR, #imm`: bits 0..11 of that offset.
     tprel_lo12,
+    /// `ldr xT, [xN, #:got_lo12:sym]`, the second half of a GOT load (how code reaches an `extern`
+    /// symbol). SB0 images have no GOT: the load is relaxed to `add xT, xN, #:lo12:sym`, so xT gets
+    /// the symbol's address instead of the 8 bytes stored at it.
+    got_ldr_lo12,
 };
 
 const Reloc = struct {
@@ -1859,6 +1863,18 @@ fn applyReloc(sb0: *Sb0, image: []u8, reloc: Reloc, site_vaddr: u64, diags: anyt
         },
         .add_abs_lo12 => {
             aarch64.writeAddImmInst(@truncate(@as(u64, @bitCast(target_vaddr))), image[site_off..][0..4]);
+        },
+        .got_ldr_lo12 => {
+            const lo12: u32 = @as(u12, @truncate(@as(u64, @bitCast(target_vaddr))));
+            const ldr = std.mem.readInt(u32, image[site_off..][0..4], .little);
+            // LDR (unsigned offset, 64-bit) is 0xf9400000 | imm12 << 10 | Rn << 5 | Rt.
+            if (ldr & 0xffc00000 != 0xf9400000) {
+                sb0.overflow(diags, reloc, site_vaddr, target_vaddr);
+                return;
+            }
+            // ADD (immediate, 64-bit) is 0x91000000 | imm12 << 10 | Rn << 5 | Rd.
+            const add: u32 = 0x91000000 | (lo12 << 10) | (ldr & 0x3ff);
+            std.mem.writeInt(u32, image[site_off..][0..4], add, .little);
         },
         .ldst_abs_lo12 => {
             const lo12: u12 = @truncate(@as(u64, @bitCast(target_vaddr)));
