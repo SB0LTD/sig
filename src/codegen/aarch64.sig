@@ -32,6 +32,8 @@ pub fn legalizeFeatures(_: *const std.Target) *const Air.Legalize.Features {
         .expand_shl_with_overflow,
         // There is no lazy table of enum names for this target: `@tagName` is a compare chain.
         .expand_tag_name,
+        // `@memset` of elements that are not 1, 2, 4 or 8 bytes is a loop of element stores.
+        .expand_memset_elem,
     });
 }
 

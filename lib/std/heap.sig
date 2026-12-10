@@ -565,6 +565,11 @@ pub fn testAllocatorAlignedShrink(base_allocator: mem.Allocator) !void {
 }
 
 const page_size_min_default: ?usize = switch (builtin.os.tag) {
+    // SB0 maps 4 KiB granules (TCR_EL1.TG0 = 4 KiB) on every AArch64 core it runs on.
+    .sb0 => switch (builtin.cpu.arch) {
+        .aarch64 => 4 << 10,
+        else => null,
+    },
     .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => switch (builtin.cpu.arch) {
         .x86_64 => 4 << 10,
         .aarch64 => 16 << 10,
@@ -730,6 +735,11 @@ const page_size_min_default: ?usize = switch (builtin.os.tag) {
 };
 
 const page_size_max_default: ?usize = switch (builtin.os.tag) {
+    // SB0 maps 4 KiB granules (TCR_EL1.TG0 = 4 KiB) on every AArch64 core it runs on.
+    .sb0 => switch (builtin.cpu.arch) {
+        .aarch64 => 4 << 10,
+        else => null,
+    },
     .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => switch (builtin.cpu.arch) {
         .x86_64 => 4 << 10,
         .aarch64 => 16 << 10,

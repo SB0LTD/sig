@@ -169,6 +169,9 @@ const Symbol = struct {
     /// For an extern/global symbol, its name (borrowed from `globals` key);
     /// `null` for local/nav/uav/lazy symbols.
     extern_name: ?[]const u8 = null,
+    /// A zero-initialized (`.bss`) symbol that has no node: its `size` bytes are
+    /// never materialised, in the mapped file or the link buffer. SB0X only.
+    zero_fill: bool = false,
 };
 
 /// AArch64 relocation kinds this backend resolves in-place. These map 1:1 to
@@ -490,6 +493,18 @@ fn updateNavInner(
     const si = try sb0.navSymbol(nav_index);
     const align_ip = nav.resolved.?.@"align";
     const alignment: Alignment = if (align_ip == .none) .@"8" else .fromIp(align_ip);
+    // A userspace global whose initial value is all zero bytes (or undefined)
+    // is zero-fill: record its size and leave the bytes unmaterialised, so a
+    // large zeroed buffer costs neither link memory nor link time.
+    if (!sb0.kernel and si.ptr(sb0).node == .none and isZeroFill(zcu, nav.resolved.?.value)) {
+        const sym = si.ptr(sb0);
+        sym.alignment = alignment;
+        sym.size = Type.fromInterned(nav.resolved.?.type).abiSize(zcu);
+        sym.defined = true;
+        sym.kind = .bss;
+        sym.zero_fill = true;
+        return;
+    }
     const ni = try sb0.ensureSymbolNode(si, alignment);
     sb0.resetNodeRelocs(ni);
     try ni.moved(sb0.base.comp.gpa, &sb0.mf);
@@ -531,6 +546,33 @@ fn updateNavInner(
         }
         si.ptr(sb0).kind = if (n != 0 and all_zero) .bss else .data;
     }
+}
+
+/// Whether every byte of the interned value `val` is zero, decided without
+/// lowering it: undefined, zero integers and floats, null optionals of
+/// pointer-like payloads, and aggregates of such values. Conservative: any
+/// other value (pointers in particular, which need relocations) is not.
+fn isZeroFill(zcu: *Zcu, val: InternPool.Index) bool {
+    const ip = &zcu.intern_pool;
+    if (ip.isUndef(val)) return true;
+    return switch (ip.indexToKey(val)) {
+        .int => |int| switch (int.storage) {
+            .u64 => |x| x == 0,
+            .i64 => |x| x == 0,
+            .big_int => |x| x.eqlZero(),
+        },
+        .float => |float| switch (float.storage) {
+            inline else => |x| x == 0 and !std.math.signbit(x),
+        },
+        .aggregate => |aggregate| switch (aggregate.storage) {
+            .bytes => |bytes| std.mem.allEqual(u8, bytes.toSlice(Type.fromInterned(aggregate.ty).arrayLenIncludingSentinel(zcu), ip), 0),
+            .repeated_elem => |elem| isZeroFill(zcu, elem),
+            .elems => |elems| for (elems) |elem| {
+                if (!isZeroFill(zcu, elem)) break false;
+            } else true,
+        },
+        else => false,
+    };
 }
 
 pub fn updateExports(
@@ -983,6 +1025,7 @@ fn defineLinkerScriptSymbols(
     arena: Allocator,
     script_path: std.Build.Cache.Path,
     content_end: u64,
+    tid: Zcu.PerThread.Id,
 ) !void {
     const comp = sb0.base.comp;
     const io = comp.io;
@@ -1015,6 +1058,23 @@ fn defineLinkerScriptSymbols(
             const gsym = gsi.ptr(sb0);
             gsym.value = value;
             gsym.defined = true;
+        }
+    }
+    // And to any `extern var` (a Nav) of the same name, such as a freestanding
+    // entry's `extern var __bss_start: u8`.
+    if (defined.count() != 0 and sb0.navs.count() != 0) {
+        const zcu = comp.zcu.?;
+        const active = zcu.activate(tid);
+        defer active.deactivate();
+        const ip = &active.pt.zcu.intern_pool;
+        var it = sb0.navs.iterator();
+        while (it.next()) |entry| {
+            const nsym = entry.value_ptr.ptr(sb0);
+            if (nsym.node != .none or nsym.defined) continue;
+            if (defined.get(ip.getNav(entry.key_ptr.*).name.toSlice(ip))) |value| {
+                nsym.value = value;
+                nsym.defined = true;
+            }
         }
     }
 }
@@ -1375,6 +1435,20 @@ fn flushInner(sb0: *Sb0, arena: Allocator, tid: Zcu.PerThread.Id) Error!void {
     //    images stay a single flat blob, so everything goes in one region.
     const split = !sb0.kernel;
     var cursor: u64 = sb0.base_vaddr;
+
+    // A body that is all zero before relocation but holds a relocation site
+    // (a pointer, for example) is not zero after it: keep it file-backed.
+    {
+        const gpa = comp.gpa;
+        var reloc_nodes: std.AutoHashMapUnmanaged(MappedFile.Node.Index, void) = .empty;
+        defer reloc_nodes.deinit(gpa);
+        for (sb0.relocs.items) |reloc| try reloc_nodes.put(gpa, reloc.node, {});
+        for (sb0.syms.items) |*sym| {
+            if (sym.kind != .bss) continue;
+            const ni = sym.node.unwrap() orelse continue;
+            if (reloc_nodes.contains(ni)) sym.kind = .data;
+        }
+    }
     const entry_si = sb0.entry_sym.unwrap();
 
     // Pass A — RX region: entry first, then code/rodata (all syms when !split).
@@ -1417,7 +1491,7 @@ fn flushInner(sb0: *Sb0, arena: Allocator, tid: Zcu.PerThread.Id) Error!void {
         }
         rw_data_end = cursor;
         for (sb0.syms.items, 0..) |*sym, i| {
-            if (i == 0 or sym.node == .none or sym.kind != .bss) continue;
+            if (i == 0 or (sym.node == .none and !sym.zero_fill) or sym.kind != .bss) continue;
             cursor = sym.alignment.forward(cursor);
             sym.value = cursor;
             sym.defined = true;
@@ -1446,7 +1520,7 @@ fn flushInner(sb0: *Sb0, arena: Allocator, tid: Zcu.PerThread.Id) Error!void {
     //      entry references (for the boot stack and BSS bounds) become concrete
     //      addresses here, so their adrp/add_abs_lo12/abs64 relocations resolve.
     if (sb0.options.linker_script) |script_path| {
-        try sb0.defineLinkerScriptSymbols(arena, script_path, cursor);
+        try sb0.defineLinkerScriptSymbols(arena, script_path, cursor, tid);
     }
 
     // 0c. Now that definitions have final addresses, bind each referenced
@@ -1502,8 +1576,10 @@ fn flushInner(sb0: *Sb0, arena: Allocator, tid: Zcu.PerThread.Id) Error!void {
                 if (def.node != .none or def.defined) {
                     nsym.value = def.value;
                     nsym.defined = true;
+                    continue;
                 }
             }
+
         }
     }
 
@@ -1512,11 +1588,55 @@ fn flushInner(sb0: *Sb0, arena: Allocator, tid: Zcu.PerThread.Id) Error!void {
         return sb0.writeImage(arena, &.{}, 0, .{});
     }
 
-    // 2. Gather the linearised code image from the body-bearing nodes.
-    const image = try arena.alloc(u8, total_code);
+    // 0e. Every referenced symbol must be defined: a reference left unbound
+    //     would otherwise be relocated against address 0 (`bl 0`).
+    {
+        var undefined_count: usize = 0;
+        var reported: std.AutoHashMapUnmanaged(SymIndex, void) = .empty;
+        defer reported.deinit(comp.gpa);
+        for (sb0.relocs.items) |reloc| {
+            const target = reloc.target.ptrConst(sb0);
+            if (target.defined or target.node != .none) continue;
+            if ((try reported.getOrPut(comp.gpa, reloc.target)).found_existing) continue;
+            undefined_count += 1;
+            if (target.extern_name) |_| {
+                // A named global: step 0c reported it.
+            } else if (sb0.navOfSymbol(reloc.target)) |nav_index| {
+                const zcu = comp.zcu.?;
+                const active = zcu.activate(tid);
+                defer active.deactivate();
+                const ip = &active.pt.zcu.intern_pool;
+                diags.addError("undefined SB0 symbol: {s}", .{ip.getNav(nav_index).name.toSlice(ip)});
+            } else {
+                diags.addError("undefined SB0 symbol #{d}", .{@intFromEnum(reloc.target)});
+            }
+        }
+        if (undefined_count != 0) return error.AlreadyReported;
+    }
+
+    // 0f. An SB0X executable starts at an exported `_start` (or `sb0_entry`),
+    //     which may also be a global-assembly label. Without one the header's
+    //     entry offset would point at whichever function happened to be first.
+    const explicit_entry: ?SymIndex = sb0.export_defs.get("_start") orelse sb0.export_defs.get("sb0_entry");
+    if (!sb0.kernel and comp.config.output_mode == .Exe) {
+        const esi = explicit_entry orelse
+            return diags.fail("SB0X executable has no entry point: export `_start` (or `sb0_entry`)", .{});
+        if (!esi.ptrConst(sb0).defined)
+            return diags.fail("SB0X entry point `_start` is not defined", .{});
+    }
+
+    // 2. Gather the linearised code image from the body-bearing nodes. Only the
+    //    file-backed span is materialised: an SB0X image's zero-fill (`.bss`)
+    //    tail is memory size only, so it needs no bytes here.
+    const file_span: usize = if (split)
+        @intCast(@max(rw_data_end, rw_vaddr, sb0.base_vaddr + rx_size) - sb0.base_vaddr)
+    else
+        total_code;
+    const image = try arena.alloc(u8, @min(file_span, total_code));
     @memset(image, 0);
     for (sb0.syms.items, 0..) |*sym, i| {
         if (i == 0 or sym.node == .none) continue;
+        if (split and sym.kind == .bss) continue; // zero, and beyond the file-backed span
         const ni = sym.node.unwrap().?;
         const bytes = ni.sliceConst(&sb0.mf);
         const off: usize = @intCast(sym.value - sb0.base_vaddr);
@@ -1525,12 +1645,23 @@ fn flushInner(sb0: *Sb0, arena: Allocator, tid: Zcu.PerThread.Id) Error!void {
     }
 
     // 3. Apply relocations in-place against the linearised image.
+    var node_vaddrs: std.AutoHashMapUnmanaged(MappedFile.Node.Index, u64) = .empty;
+    defer node_vaddrs.deinit(comp.gpa);
+    for (sb0.syms.items, 0..) |*sym, i| {
+        if (i == 0 or !sym.defined) continue;
+        const ni = sym.node.unwrap() orelse continue;
+        const gop = try node_vaddrs.getOrPut(comp.gpa, ni);
+        if (!gop.found_existing) gop.value_ptr.* = sym.value;
+    }
     for (sb0.relocs.items) |reloc| {
-        try sb0.applyReloc(image, reloc, diags);
+        const site_vaddr = node_vaddrs.get(reloc.node) orelse sb0.nodeVAddr(reloc.node);
+        try sb0.applyReloc(image, reloc, site_vaddr + reloc.offset, diags);
     }
 
     // 4. Resolve the entry offset within the segment.
-    const entry_offset: u64 = if (sb0.entry_sym.unwrap()) |esi|
+    const entry_offset: u64 = if (explicit_entry) |esi|
+        esi.ptr(sb0).value - sb0.base_vaddr
+    else if (sb0.entry_sym.unwrap()) |esi|
         esi.ptr(sb0).value - sb0.base_vaddr
     else
         0;
@@ -1538,7 +1669,7 @@ fn flushInner(sb0: *Sb0, arena: Allocator, tid: Zcu.PerThread.Id) Error!void {
     try sb0.writeImage(arena, image, entry_offset, .{
         .split = split,
         .rx_size = rx_size,
-        .rw_vaddr = rw_vaddr - sb0.base_vaddr,
+        .rw_vaddr = if (split) rw_vaddr - sb0.base_vaddr else 0,
         .rw_file_size = rw_data_size,
         .rw_mem_size = rw_mem_size,
     });
@@ -1621,6 +1752,10 @@ fn emitAsmListing(
         var p: usize = 0;
         while (p + 4 <= n) : (p += 4) {
             const chunk = image[off + p ..][0..4];
+            if (sym.kind != .code) {
+                try w.print("    0x{x:0>8}:  .word 0x{x:0>8}\n", .{ sym.value + p, std.mem.readInt(u32, chunk, .little) });
+                continue;
+            }
             const inst = aarch64.encoding.Instruction.read(chunk);
             const word = std.mem.readInt(u32, chunk, .little);
             try w.print("    0x{x:0>8}:  {x:0>8}  {f}\n", .{ sym.value + p, word, inst });
@@ -1634,12 +1769,8 @@ fn emitAsmListing(
     try file.writePositionalAll(io, text, 0);
 }
 
-fn applyReloc(sb0: *Sb0, image: []u8, reloc: Reloc, diags: anytype) Error!void {
+fn applyReloc(sb0: *Sb0, image: []u8, reloc: Reloc, site_vaddr: u64, diags: anytype) Error!void {
     const target_sym = reloc.target.ptrConst(sb0);
-    // Site vaddr: the node's assigned value plus the in-node offset. We locate
-    // the node's owning symbol by scanning (flat images are small); this keeps
-    // the reloc record independent of symbol identity for the site.
-    const site_vaddr = sb0.nodeVAddr(reloc.node) + reloc.offset;
     const site_off: usize = @intCast(site_vaddr - sb0.base_vaddr);
     if (site_off + 4 > image.len and reloc.kind != .abs64) return;
     const target_vaddr: i64 = @as(i64, @intCast(target_sym.value)) + reloc.addend;
@@ -1686,6 +1817,12 @@ fn overflow(sb0: *Sb0, diags: anytype, reloc: Reloc, site_vaddr: u64, target_vad
 /// Virtual address of a node = base_vaddr + node file offset within the text
 /// region. During flush every defined symbol node has an assigned value, so we
 /// prefer that; nodes without a symbol fall back to their mapped offset.
+fn navOfSymbol(sb0: *Sb0, si: SymIndex) ?InternPool.Nav.Index {
+    var it = sb0.navs.iterator();
+    while (it.next()) |entry| if (entry.value_ptr.* == si) return entry.key_ptr.*;
+    return null;
+}
+
 fn nodeVAddr(sb0: *Sb0, ni: MappedFile.Node.Index) u64 {
     for (sb0.syms.items, 0..) |*sym, i| {
         if (i == 0 or !sym.defined) continue;
