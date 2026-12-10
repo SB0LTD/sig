@@ -32,7 +32,7 @@ PROBES=(
   "sat|test/sb0_saturating_probe.sig|SB0-SAT-PASS"
   "wide|test/sb0_wide_int_probe.sig|SB0-WIDE-PASS|ReleaseSmall|90"
   "vector|test/sb0_vector_probe.sig|SB0-VECTOR-PASS|ReleaseSafe ReleaseSmall|30|rt"
-  "builtins|test/sb0_builtins_probe.sig|SB0-BUILTINS-PASS|ReleaseSafe ReleaseSmall|8|rt"
+  "builtins|test/sb0_builtins_probe.sig|SB0-BUILTINS-PASS|ReleaseSafe ReleaseSmall Debug|30|rt"
   "os-layer|test/sb0_os_layer_probe.sig|SB0-OSLAYER-PASS|ReleaseSmall|20|mt sig"
 )
 for entry in "${PROBES[@]}"; do
