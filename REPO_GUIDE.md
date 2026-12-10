@@ -14,7 +14,7 @@ compile-time error. You bring fixed buffers and bounded containers; the compiler
 guarantees you never silently allocate.
 
 ```
-sig 0.6.11 (zig 0.17.0)
+sig 0.6.12 (zig 0.17.0)
 ```
 
 The repo is sovereign: it owns its bootstrap, its own build system, its standard
@@ -424,7 +424,7 @@ The `.forgejo/` directory mirrors CI for a Forgejo instance, and
 | `build-llvm-local.ps1` | Local LLVM build helper |
 | `CMakeLists.txt` | CMake config for stage1 (host OS detection, C backend flags) |
 | `cmake/` | CMake modules |
-| `CHANGELOG.md` | Release history (0.2.0 → 0.6.11) |
+| `CHANGELOG.md` | Release history (0.2.0 → 0.6.12) |
 | `README.md` | Project readme (release notes, getting started) |
 | `REPO_GUIDE.md` | This file |
 | `LICENSE` | MIT license |
