@@ -23,6 +23,9 @@ pub fn suggestVectorLengthForCpu(comptime T: type, comptime cpu: std.Target.Cpu)
         } else if (cpu.arch.isArm()) {
             if (cpu.has(.arm, .neon)) break :blk 128;
         } else if (cpu.arch.isAARCH64()) {
+            // The self-hosted AArch64 backend (the only one for aarch64-sb0) scalarizes vector
+            // operations through memory, which is slower than the scalar fallbacks callers have.
+            if (builtin.zig_backend == .stage2_aarch64) return null;
             // NVIDIA Grace supports 128-bit SVE
             // AWS Graviton3 supports 256-bit SVE
             // Fujitsu A64FX supports 512-bit SVE

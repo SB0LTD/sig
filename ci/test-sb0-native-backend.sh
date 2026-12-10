@@ -16,8 +16,11 @@ WORK="$(realpath "$2")"
 QEMU="${SB0_QEMU:-qemu-system-aarch64}"
 COMPILE_TIMEOUT="${SB0_COMPILE_TIMEOUT:-120}"
 cd "$ROOT"
-# name|probe source|PASS marker (the FAIL marker is the PASS marker with PASS replaced by FAIL)[|modes|seconds]
-# The wide integer probe needs the compiler_rt big-integer helpers, so it only runs in ReleaseSmall.
+# name|probe source|PASS marker (the FAIL marker is the PASS marker with PASS replaced by FAIL)[|modes|seconds|flags]
+# flags: `mt` builds with -fno-single-threaded (threadlocal variables), `sig` gives the probe the `sig`
+# module (lib/sig/sig.sig), `rt` links compiler_rt in ReleaseSafe too (memcpy for large vectors; this
+# also builds compiler_rt itself in ReleaseSafe, which needs the wide int_cast_safe expansion). The wide integer and OS layer probes need compiler_rt helpers, so they only
+# run in ReleaseSmall.
 PROBES=(
   "database|test/sb0_database_codegen_probe.sig|SB0-DATABASE-CODEGEN-PASS"
   "partsplit|test/sb0_partsplit_probe.sig|SB0-PARTSPLIT-PASS"
@@ -28,20 +31,35 @@ PROBES=(
   "enum|test/sb0_enum_codegen_probe.sig|SB0-TAGNAME-PASS"
   "sat|test/sb0_saturating_probe.sig|SB0-SAT-PASS"
   "wide|test/sb0_wide_int_probe.sig|SB0-WIDE-PASS|ReleaseSmall|90"
+  "vector|test/sb0_vector_probe.sig|SB0-VECTOR-PASS|ReleaseSafe ReleaseSmall|30|rt"
+  "builtins|test/sb0_builtins_probe.sig|SB0-BUILTINS-PASS|ReleaseSafe ReleaseSmall Debug|30|rt"
+  "os-layer|test/sb0_os_layer_probe.sig|SB0-OSLAYER-PASS|ReleaseSmall|20|mt sig"
 )
 for entry in "${PROBES[@]}"; do
-  IFS='|' read -r name source marker modes limit <<<"$entry"
+  IFS='|' read -r name source marker modes limit flags <<<"$entry"
+  # SB0_PROBES="name name ..." runs only those probes (and skips the negative test).
+  if [[ -n "${SB0_PROBES:-}" && " $SB0_PROBES " != *" $name "* ]]; then continue; fi
   modes="${modes:-ReleaseSafe ReleaseSmall}"
   limit="${limit:-8}"
   for mode in $modes; do
     image="$WORK/$name-$mode.sb0k"
     runtime=()
     if [[ "$mode" == ReleaseSafe ]]; then runtime=(-fno-compiler-rt); fi
-    timeout "$COMPILE_TIMEOUT" "$SIG" build-exe "$source" \
+    module=()
+    roots=("$source")
+    for flag in ${flags:-}; do
+      case "$flag" in
+        mt) module+=(-fno-single-threaded) ;;
+        rt) runtime=() ;;
+        sig) roots=(--dep sig "-Mroot=$source" "-Msig=$ROOT/lib/sig/sig.sig") ;;
+        *) echo "unknown probe flag $flag" >&2; exit 2 ;;
+      esac
+    done
+    timeout "$COMPILE_TIMEOUT" "$SIG" build-exe \
       -target aarch64-sb0 -mcpu=baseline "-O$mode" \
       --Sig-lib-dir "$ROOT/lib" --script test/sb0_runner.ld \
-      -fno-stack-check -fno-stack-protector -fno-unwind-tables -fstrip "${runtime[@]}" \
-      --cache-dir "$WORK/cache-$name-$mode" "-femit-bin=$image"
+      -fno-stack-check -fno-stack-protector -fno-unwind-tables -fstrip "${runtime[@]}" "${module[@]}" \
+      --cache-dir "$WORK/cache-$name-$mode" "${roots[@]}" "-femit-bin=$image"
     python3 - "$QEMU" "$image" "$WORK/$name-$mode.serial.log" "$marker" "$limit" <<'PY'
 import os, pathlib, select, struct, subprocess, sys, time
 qemu, path, log, marker, limit = sys.argv[1:]
@@ -93,30 +111,72 @@ PY
   done
 done
 
-# Vectors are not supported by the aarch64-sb0 backend: `@mulWithOverflow` of vectors has to be rejected
-# with a diagnostic (compiler exit status 1 and an error line naming the vector type), not crash the compiler.
-cat >"$WORK/vector_mulo.sig" <<'SIG'
+# With SB0_PROBES set the negative tests run only when SB0_NEGATIVE=1 (SB0_PROBES=none runs just them).
+if [[ -n "${SB0_PROBES:-}" && "${SB0_NEGATIVE:-0}" != 1 ]]; then exit 0; fi
+
+# Vectors of elements that are neither whole bytes nor 1, 2 or 4 bits (`u12`) have no element access in
+# the aarch64-sb0 backend: they must be rejected with a diagnostic naming the vector type (compiler exit
+# status 1), not crash the compiler.
+cat >"$WORK/vector_u12.sig" <<'SIG'
 const std = @import("std");
 pub const panic = std.debug.no_panic;
 export fn _start() callconv(.c) noreturn {
-    var a: @Vector(4, u32) = .{ 1, 2, 3, 4 };
+    var a: @Vector(4, u12) = .{ 1, 2, 3, 4 };
     _ = &a;
-    const r = @mulWithOverflow(a, a);
-    const flag: [4]u1 = r[1];
-    while (flag[0] == 0) {}
+    const r: [4]u12 = a +% a;
+    while (r[0] == 0) {}
     while (true) {}
 }
 SIG
 set +e
-negative_output="$(timeout "$COMPILE_TIMEOUT" "$SIG" build-exe "$WORK/vector_mulo.sig" \
+negative_output="$(timeout "$COMPILE_TIMEOUT" "$SIG" build-exe "$WORK/vector_u12.sig" \
   -target aarch64-sb0 -mcpu=baseline -OReleaseSmall --Sig-lib-dir "$ROOT/lib" --script test/sb0_runner.ld \
   -fno-stack-check -fno-stack-protector -fno-unwind-tables -fstrip \
-  --cache-dir "$WORK/cache-vector-mulo" "-femit-bin=$WORK/vector_mulo.sb0k" 2>&1)"
+  --cache-dir "$WORK/cache-vector-u12" "-femit-bin=$WORK/vector_u12.sb0k" 2>&1)"
 negative_status=$?
 set -e
-if [[ "$negative_status" != 1 ]] || ! grep -Eq 'error:.*Vector' <<<"$negative_output"; then
-  echo "vector @mulWithOverflow must fail with a diagnostic (status $negative_status):" >&2
+if [[ "$negative_status" != 1 ]] || ! grep -Eq 'error:.*Vector\(4, u12\)' <<<"$negative_output"; then
+  echo "a vector of u12 must fail with a diagnostic (status $negative_status):" >&2
   echo "$negative_output" >&2
   exit 1
 fi
-echo "native backend negative test passed: vector @mulWithOverflow is rejected"
+echo "native backend negative test passed: a vector of u12 is rejected"
+
+# The SB0 linker refuses images that cannot run: a call to an extern that nothing defines, and an SB0X
+# executable with no entry point. Each must fail with its diagnostic and leave no image (an empty file).
+expect_link_error() {
+  local name="$1" pattern="$2"
+  set +e
+  link_output="$(timeout "$COMPILE_TIMEOUT" "$SIG" build-exe "$WORK/$name.sig" \
+    -target aarch64-sb0 -mcpu=baseline -OReleaseSmall --Sig-lib-dir "$ROOT/lib" \
+    -fno-stack-check -fno-stack-protector -fno-unwind-tables -fstrip \
+    --cache-dir "$WORK/cache-$name" "-femit-bin=$WORK/$name.sbx" 2>&1)"
+  link_status=$?
+  set -e
+  if [[ "$link_status" == 0 ]] || ! grep -Eq "$pattern" <<<"$link_output" || [[ -s "$WORK/$name.sbx" ]]; then
+    echo "$name must fail to link with /$pattern/ (status $link_status):" >&2
+    echo "$link_output" >&2
+    exit 1
+  fi
+  echo "native backend negative test passed: $name"
+}
+cat >"$WORK/link_undefined.sig" <<'SIG'
+const std = @import("std");
+pub const panic = std.debug.no_panic;
+extern fn sb0NothingDefinesThis(x: u64) u64;
+export fn _start() callconv(.c) noreturn {
+    var x: u64 = 1;
+    _ = &x;
+    while (sb0NothingDefinesThis(x) != 0) {}
+    while (true) {}
+}
+SIG
+expect_link_error link_undefined 'undefined SB0 symbol: sb0NothingDefinesThis'
+cat >"$WORK/link_no_entry.sig" <<'SIG'
+const std = @import("std");
+pub const panic = std.debug.no_panic;
+export fn notTheEntry() callconv(.c) u64 {
+    return 7;
+}
+SIG
+expect_link_error link_no_entry 'SB0X executable has no entry point'

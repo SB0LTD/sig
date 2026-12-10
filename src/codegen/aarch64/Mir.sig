@@ -107,7 +107,9 @@ pub fn emit(
         mir.body[nav_reloc.reloc.label],
         body_end - Instruction.size * (1 + nav_reloc.reloc.label),
         nav_reloc.reloc.addend,
-        if (ip.getNav(nav_reloc.nav).getExtern(ip)) |_| .got_load else .direct,
+        if (ip.getNav(nav_reloc.nav).resolved.?.@"threadlocal" and zcu.comp.config.any_non_single_threaded)
+            .tprel
+        else if (ip.getNav(nav_reloc.nav).getExtern(ip)) |_| .got_load else .direct,
     );
     for (mir.uav_relocs) |uav_reloc| try emitReloc(
         lf,
@@ -192,7 +194,9 @@ fn emitReloc(
     instruction: Instruction,
     offset: u32,
     addend: u64,
-    kind: enum { direct, got_load },
+    /// `tprel`: the offset of a thread-local variable from the thread pointer
+    /// (SB0 local-exec TLS: `add #hi12, lsl #12` then `add #lo12`).
+    kind: enum { direct, got_load, tprel },
 ) !void {
     const gpa = zcu.gpa;
     switch (instruction.decode()) {
@@ -205,17 +209,18 @@ fn emitReloc(
                 .pc_relative_addressing => |pc_relative_addressing| switch (pc_relative_addressing.group.op) {
                     .adr => switch (kind) {
                         .direct => .ADR_PREL_LO21,
-                        .got_load => unreachable,
+                        .got_load, .tprel => unreachable,
                     },
                     .adrp => switch (kind) {
                         .direct => .ADR_PREL_PG_HI21,
                         .got_load => .ADR_GOT_PAGE,
+                        .tprel => unreachable,
                     },
                 },
                 .add_subtract_immediate => |add_subtract_immediate| switch (add_subtract_immediate.group.op) {
                     .add => switch (kind) {
                         .direct => .ADD_ABS_LO12_NC,
-                        .got_load => unreachable,
+                        .got_load, .tprel => unreachable,
                     },
                     .sub => unreachable,
                 },
@@ -240,6 +245,7 @@ fn emitReloc(
                         .type = switch (kind) {
                             .direct => .page,
                             .got_load => .got_load_page,
+                            .tprel => unreachable,
                         },
                         .meta = .{
                             .pcrel = true,
@@ -258,6 +264,7 @@ fn emitReloc(
                         .type = switch (kind) {
                             .direct => .pageoff,
                             .got_load => .got_load_pageoff,
+                            .tprel => unreachable,
                         },
                         .meta = .{
                             .pcrel = false,
@@ -277,7 +284,14 @@ fn emitReloc(
                 .pc_relative_addressing => |pc| switch (pc.group.op) {
                     .adr, .adrp => .adr_prel_pg_hi21,
                 },
-                .add_subtract_immediate => .add_abs_lo12,
+                .add_subtract_immediate => |add_subtract_immediate| switch (kind) {
+                    .direct, .got_load => .add_abs_lo12,
+                    // `add xR, xR, #hi12, lsl #12` then `add xR, xR, #lo12`.
+                    .tprel => switch (add_subtract_immediate.group.sh) {
+                        .@"0" => .tprel_lo12,
+                        .@"12" => .tprel_hi12,
+                    },
+                },
             };
             try sb0.addReloc(atom_index, offset, sym_index, @bitCast(addend), kind_sb0);
         },
@@ -320,15 +334,15 @@ fn emitReloc(
                     .unallocated, .prfm => unreachable,
                     .strb, .ldrb, .ldrsb => switch (kind) {
                         .direct => .LDST8_ABS_LO12_NC,
-                        .got_load => unreachable,
+                        .got_load, .tprel => unreachable,
                     },
                     .strh, .ldrh, .ldrsh => switch (kind) {
                         .direct => .LDST16_ABS_LO12_NC,
-                        .got_load => unreachable,
+                        .got_load, .tprel => unreachable,
                     },
                     .ldrsw => switch (kind) {
                         .direct => .LDST32_ABS_LO12_NC,
-                        .got_load => unreachable,
+                        .got_load, .tprel => unreachable,
                     },
                     inline .str, .ldr => |encoded, mnemonic| switch (encoded.sf) {
                         .word => .LDST32_ABS_LO12_NC,
@@ -339,6 +353,7 @@ fn emitReloc(
                                 .str => unreachable,
                                 .ldr => .LD64_GOT_LO12_NC,
                             },
+                            .tprel => unreachable,
                         },
                     },
                 },
@@ -350,7 +365,7 @@ fn emitReloc(
                         .double => .LDST64_ABS_LO12_NC,
                         .quad => .LDST128_ABS_LO12_NC,
                     },
-                    .got_load => unreachable,
+                    .got_load, .tprel => unreachable,
                 },
             };
             try atom.addReloc(gpa, .{
@@ -369,6 +384,7 @@ fn emitReloc(
                 .type = switch (kind) {
                     .direct => .pageoff,
                     .got_load => .got_load_pageoff,
+                    .tprel => unreachable,
                 },
                 .meta = .{
                     .pcrel = false,
@@ -403,6 +419,9 @@ fn emitReloc(
                     .quad => 4,
                 },
             };
+            // A GOT load (`ldr xT, [xN, #:got_lo12:sym]`) of an extern symbol's address: SB0 images
+            // have no GOT, so the linker relaxes it to an `add` of the address.
+            if (kind == .got_load) return sb0.addReloc(atom_index, offset, sym_index, @bitCast(addend), .got_ldr_lo12);
             try sb0.addLdstReloc(atom_index, offset, sym_index, @bitCast(addend), size_log2);
         },
     }

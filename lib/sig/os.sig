@@ -14,6 +14,12 @@ const native_os = builtin.os.tag;
 const native_arch = builtin.cpu.arch;
 const linux = @import("std").os.linux;
 const direct_linux = native_os == .linux and !builtin.link_libc;
+/// SB0 native processes (`aarch64-sb0`) have no libc and no POSIX layer: the
+/// functions below reach the SB0 ABI trap gate (`svc #0`, opcode in x8) for
+/// what it offers, read the generic timer for the clock, and report anything
+/// else as unsupported at run time (an error, 0 or null, as each function's
+/// contract allows) instead of referencing libc symbols that do not exist.
+const sb0_native = native_os == .sb0;
 
 // ══════════════════════════════════════════════════════════════════════════════
 // Common Types
@@ -943,10 +949,92 @@ pub fn wideToUtf8(wide: []const u16, out: []u8) ?usize {
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
+// SB0 native ABI (aarch64-sb0)
+// ══════════════════════════════════════════════════════════════════════════════
+
+/// The parts of the SB0 v0 trap ABI that this layer uses. `svc #0` with the
+/// opcode in x8 and arguments in x0-x5; the trap returns a value in x0 and an
+/// `SB0Error` status in x1 (0 is success) and clobbers x0-x8, x16 and x17.
+pub const sb0 = struct {
+    pub const Op = enum(u16) {
+        process_exit = 0x0000,
+        thread_create = 0x0400,
+        thread_exit = 0x0401,
+        thread_join = 0x0402,
+        thread_yield = 0x0403,
+        time_now = 0x0800,
+        debug_print = 0x0f00,
+    };
+
+    /// The most bytes one `debug_print` trap accepts.
+    pub const debug_print_max = 4096;
+
+    pub const Result = struct { value: u64, status: u64 };
+
+    /// `SB0 ThreadParams`, 40 bytes: entry, argument (x0 at entry), stack bytes
+    /// (0 = the system default), TLS bytes (0 = the image's template + zero
+    /// fill), priority, then reserved bytes that must be zero.
+    pub const ThreadParams = extern struct {
+        entry: u64,
+        arg: u64,
+        stack_size: u64 = 0,
+        tls_size: u64 = 0,
+        priority: u8 = 0,
+        _reserved: [7]u8 = @splat(0),
+    };
+
+    pub fn trap(op: Op, a0: u64, a1: u64, a2: u64) Result {
+        var x0: u64 = a0;
+        var x1: u64 = a1;
+        var x2: u64 = a2;
+        asm volatile ("svc #0"
+            : [x0] "={x0}" (x0),
+              [x1] "={x1}" (x1),
+              [x2] "={x2}" (x2),
+            : [a0] "{x0}" (x0),
+              [a1] "{x1}" (x1),
+              [a2] "{x2}" (x2),
+              [op] "{x8}" (@as(u64, @intFromEnum(op))),
+            : .{ .x3 = true, .x4 = true, .x5 = true, .x6 = true, .x7 = true, .x16 = true, .x17 = true, .memory = true });
+        return .{ .value = x0, .status = x1 };
+    }
+
+    /// Write bytes to the process's debug console (what stdout and stderr are
+    /// on SB0). Returns false when the system refuses a chunk.
+    pub fn debugPrint(bytes: []const u8) bool {
+        var done: usize = 0;
+        while (done < bytes.len) {
+            const chunk = @min(bytes.len - done, debug_print_max);
+            if (trap(.debug_print, @intFromPtr(bytes.ptr + done), chunk, 0).status != 0) return false;
+            done += chunk;
+        }
+        return true;
+    }
+
+    /// The generic timer: CNTVCT_EL0 ticks at CNTFRQ_EL0 Hz, monotonic and
+    /// readable from EL0 without a trap.
+    pub fn monotonicNs() i64 {
+        const ticks = asm volatile ("isb" ++ NEWLINE ++ "mrs %[ticks], cntvct_el0"
+            : [ticks] "=r" (-> u64),
+        );
+        const frequency = asm volatile ("mrs %[frequency], cntfrq_el0"
+            : [frequency] "=r" (-> u64),
+        );
+        if (frequency == 0) return 0;
+        const ns = @as(u128, ticks) * 1_000_000_000 / frequency;
+        return @intCast(@min(ns, @as(u128, std_maxInt_i64)));
+    }
+
+    const NEWLINE = "\n";
+    const std_maxInt_i64: u64 = 0x7fff_ffff_ffff_ffff;
+};
+
+// ══════════════════════════════════════════════════════════════════════════════
 // High-level File Operations (platform-dispatching)
 // ══════════════════════════════════════════════════════════════════════════════
 
-pub const OpenError = error{ FileNotFound, AccessDenied, SystemError };
+/// `Unsupported`: the system has no such facility (SB0 processes have no file system).
+pub const OpenError = error{ FileNotFound, AccessDenied, SystemError, Unsupported };
 
 fn linuxOpen(path: []const u8, flags: linux.O, mode: linux.mode_t) OpenError!fd_t {
     var path_buf: [4096]u8 = undefined;
@@ -968,6 +1056,7 @@ fn linuxOpen(path: []const u8, flags: linux.O, mode: linux.mode_t) OpenError!fd_
 
 /// Open a file for reading. Path must be UTF-8 (converted to UTF-16 on Windows).
 pub fn openRead(path: []const u8) OpenError!fd_t {
+    if (sb0_native) return error.Unsupported;
     if (direct_linux) return linuxOpen(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
     if (native_os == .windows) {
         var wide_buf: [MAX_PATH_WIDE + 1]u16 = undefined;
@@ -1007,6 +1096,7 @@ pub fn openRead(path: []const u8) OpenError!fd_t {
 
 /// Create or truncate a file for writing.
 pub fn openWrite(path: []const u8) OpenError!fd_t {
+    if (sb0_native) return error.Unsupported;
     if (direct_linux) return linuxOpen(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o777);
     if (native_os == .windows) {
         var wide_buf: [MAX_PATH_WIDE + 1]u16 = undefined;
@@ -1047,6 +1137,7 @@ pub fn openWrite(path: []const u8) OpenError!fd_t {
 
 /// Read from a file descriptor. Returns number of bytes read, or 0 on EOF/error.
 pub fn readFd(fd: fd_t, buf: [*]u8, count: usize) usize {
+    if (sb0_native) return 0; // SB0: no readable descriptors (stdin unsupported).
     if (direct_linux) {
         while (true) {
             const result = linux.read(fd, buf, count);
@@ -1069,6 +1160,7 @@ pub fn readFd(fd: fd_t, buf: [*]u8, count: usize) usize {
 /// start of the file. Returns false when the descriptor cannot seek there.
 pub fn seekFd(fd: fd_t, offset: u64) bool {
     if (offset > 0x7fff_ffff_ffff_ffff) return false;
+    if (sb0_native) return false;
     const signed: i64 = @intCast(offset);
     if (direct_linux) return linux.errno(linux.lseek(fd, signed, linux.SEEK.SET)) == .SUCCESS;
     if (native_os == .windows) {
@@ -1080,6 +1172,11 @@ pub fn seekFd(fd: fd_t, offset: u64) bool {
 
 /// Write to a file descriptor. Returns number of bytes written, or 0 on error.
 pub fn writeFd(fd: fd_t, buf: [*]const u8, count: usize) usize {
+    if (sb0_native) {
+        // SB0: stdout (1) and stderr (2) are the debug console; nothing else is writable.
+        if (fd != 1 and fd != 2) return 0;
+        return if (sb0.debugPrint(buf[0..count])) count else 0;
+    }
     if (direct_linux) {
         while (true) {
             const result = linux.write(fd, buf, count);
@@ -1112,6 +1209,7 @@ pub fn writeAll(fd: fd_t, data: []const u8) bool {
 
 /// Close a file descriptor.
 pub fn closeFd(fd: fd_t) void {
+    if (sb0_native) return;
     if (direct_linux) { _ = linux.close(fd); return; }
     if (native_os == .windows) {
         _ = kernel32.CloseHandle(fd);
@@ -1122,6 +1220,7 @@ pub fn closeFd(fd: fd_t) void {
 
 /// Get file size. Returns the size in bytes, or 0 on error.
 pub fn fileSize(fd: fd_t) u64 {
+    if (sb0_native) return 0;
     if (direct_linux) {
         var stat: linux.Statx = undefined;
         const result = linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .SIZE = true }, &stat);
@@ -1208,6 +1307,7 @@ pub const DirEntry = struct {
 /// List one directory into caller-owned storage. Returns null on an OS error,
 /// an overlong entry name, or insufficient output capacity.
 pub fn listDir(path: []const u8, entries: []DirEntry) ?usize {
+    if (sb0_native) return null;
     if (native_os == .windows) {
         var pattern_utf8: [4096]u8 = undefined;
         if (path.len + 2 > pattern_utf8.len) return null;
@@ -1288,6 +1388,7 @@ pub fn listDir(path: []const u8, entries: []DirEntry) ?usize {
 
 /// Create a single directory. Returns true on success or if already exists.
 pub fn mkdir(path: []const u8) bool {
+    if (sb0_native) return false; // SB0: unsupported.
     if (native_os == .windows) {
         var wide_buf: [MAX_PATH_WIDE + 1]u16 = undefined;
         const len = utf8ToWide(path, &wide_buf) orelse return false;
@@ -1319,6 +1420,7 @@ pub fn mkdir(path: []const u8) bool {
 /// Create a directory path recursively (mkdir -p equivalent).
 /// Walks the path and creates each component.
 pub fn mkdirRecursive(path: []const u8) bool {
+    if (sb0_native) return false; // SB0: unsupported.
     if (path.len == 0) return false;
 
     // Try the fast path first — maybe the directory already exists
@@ -1367,6 +1469,7 @@ pub fn mkdirRecursive(path: []const u8) bool {
 
 /// Check if a path exists (file or directory).
 pub fn pathExists(path: []const u8) bool {
+    if (sb0_native) return false; // SB0: unsupported.
     if (native_os == .windows) {
         var wide_buf: [MAX_PATH_WIDE + 1]u16 = undefined;
         const len = utf8ToWide(path, &wide_buf) orelse return false;
@@ -1392,6 +1495,7 @@ pub fn pathExists(path: []const u8) bool {
 /// Get the current working directory into a caller-provided buffer.
 /// Returns the slice of the buffer containing the path, or null on failure.
 pub fn getCwd(buf: []u8) ?[]u8 {
+    if (sb0_native) return null; // SB0: unsupported.
     if (native_os == .windows) {
         var wide_buf: [MAX_PATH_WIDE]u16 = undefined;
         const n = kernel32.GetCurrentDirectoryW(@intCast(wide_buf.len), @ptrCast(&wide_buf));
@@ -1423,6 +1527,32 @@ pub const ThreadFn = *const fn (?*anyopaque) void;
 /// Spawn a new OS thread that executes `func(arg)`.
 /// Returns the thread handle on success, or null on failure.
 pub fn threadSpawn(func: ThreadFn, arg: ?*anyopaque) ?ThreadHandle {
+    if (sb0_native) {
+        const Wrapper = struct {
+            // Entered with x0 = the context and no return address: the thread
+            // ends with `thread_exit`, never by returning.
+            fn threadEntry(param: u64) callconv(.c) noreturn {
+                const ctx: *ThreadCtx = @ptrFromInt(param);
+                const func_ = ctx.func;
+                const arg_ = ctx.arg;
+                @atomicStore(bool, &ctx.in_use, false, .release);
+                func_(arg_);
+                while (true) _ = sb0.trap(.thread_exit, 0, 0, 0);
+            }
+        };
+        const ctx = allocThreadCtx(func, arg) orelse return null;
+        const params: sb0.ThreadParams = .{
+            .entry = @intFromPtr(&Wrapper.threadEntry),
+            .arg = @intFromPtr(ctx),
+            .stack_size = 1024 * 1024,
+        };
+        const result = sb0.trap(.thread_create, @intFromPtr(&params), 0, 0);
+        if (result.status != 0) {
+            @atomicStore(bool, &ctx.in_use, false, .release);
+            return null;
+        }
+        return result.value;
+    }
     if (native_os == .windows) {
         const Wrapper = struct {
             fn threadProc(param: ?LPVOID) callconv(.winapi) DWORD {
@@ -1481,6 +1611,11 @@ pub fn threadSpawn(func: ThreadFn, arg: ?*anyopaque) ?ThreadHandle {
 
 /// Wait for a thread to finish.
 pub fn threadJoin(handle: ThreadHandle) void {
+    if (sb0_native) {
+        // Timeout 0 waits without a deadline.
+        _ = sb0.trap(.thread_join, handle, 0, 0);
+        return;
+    }
     if (native_os == .windows) {
         _ = kernel32.WaitForSingleObject(handle, INFINITE);
         _ = kernel32.CloseHandle(handle);
@@ -1508,6 +1643,13 @@ var thread_ctx_pool: [MAX_THREAD_CONTEXTS]ThreadCtx = @as([MAX_THREAD_CONTEXTS]T
 
 fn allocThreadCtx(func: ThreadFn, arg: ?*anyopaque) ?*ThreadCtx {
     for (&thread_ctx_pool) |*ctx| {
+        if (sb0_native) {
+            // SB0 threads hand their context back as they start, so claim it atomically.
+            if (@cmpxchgStrong(bool, &ctx.in_use, false, true, .acquire, .monotonic) != null) continue;
+            ctx.func = func;
+            ctx.arg = arg;
+            return ctx;
+        }
         if (!ctx.in_use) {
             ctx.func = func;
             ctx.arg = arg;
@@ -1522,7 +1664,23 @@ fn allocThreadCtx(func: ThreadFn, arg: ?*anyopaque) ?*ThreadCtx {
 // Synchronization — Mutex
 // ══════════════════════════════════════════════════════════════════════════════
 
-pub const MutexImpl = if (native_os == .windows) struct {
+pub const MutexImpl = if (sb0_native) struct {
+    // SB0: a test-and-set lock that yields the CPU while another thread holds it.
+    state: u32 = 0,
+
+    pub fn initInPlace(self: *MutexImpl) void {
+        self.state = 0;
+    }
+
+    pub fn lock(self: *MutexImpl) void {
+        while (@cmpxchgWeak(u32, &self.state, 0, 1, .acquire, .monotonic) != null)
+            _ = sb0.trap(.thread_yield, 0, 0, 0);
+    }
+
+    pub fn unlock(self: *MutexImpl) void {
+        @atomicStore(u32, &self.state, 0, .release);
+    }
+} else if (native_os == .windows) struct {
     srwlock: SRWLOCK = SRWLOCK_INIT,
 
     /// No-op on Windows: SRWLOCK_INIT is a valid zero-initialized lock.
@@ -1561,7 +1719,41 @@ pub const MutexImpl = if (native_os == .windows) struct {
 // Synchronization — Condition Variable
 // ══════════════════════════════════════════════════════════════════════════════
 
-pub const ConditionImpl = if (native_os == .windows) struct {
+pub const ConditionImpl = if (sb0_native) struct {
+    // SB0: a sequence number; waiters release the mutex, yield until it moves,
+    // then take the mutex back. Spurious wake-ups are allowed, as with pthreads.
+    sequence: u32 = 0,
+
+    pub fn initInPlace(self: *ConditionImpl) void {
+        self.sequence = 0;
+    }
+
+    pub fn wait(self: *ConditionImpl, mutex: *MutexImpl) void {
+        const seen = @atomicLoad(u32, &self.sequence, .acquire);
+        mutex.unlock();
+        while (@atomicLoad(u32, &self.sequence, .acquire) == seen)
+            _ = sb0.trap(.thread_yield, 0, 0, 0);
+        mutex.lock();
+    }
+
+    /// Wait until signaled or until `timeout_ms` passed, whichever is first.
+    pub fn timedWait(self: *ConditionImpl, mutex: *MutexImpl, timeout_ms: u32) void {
+        const seen = @atomicLoad(u32, &self.sequence, .acquire);
+        const deadline = sb0.monotonicNs() +| @as(i64, timeout_ms) * 1_000_000;
+        mutex.unlock();
+        while (@atomicLoad(u32, &self.sequence, .acquire) == seen and sb0.monotonicNs() < deadline)
+            _ = sb0.trap(.thread_yield, 0, 0, 0);
+        mutex.lock();
+    }
+
+    pub fn signal(self: *ConditionImpl) void {
+        _ = @atomicRmw(u32, &self.sequence, .Add, 1, .release);
+    }
+
+    pub fn broadcast(self: *ConditionImpl) void {
+        _ = @atomicRmw(u32, &self.sequence, .Add, 1, .release);
+    }
+} else if (native_os == .windows) struct {
     cond_var: CONDITION_VARIABLE = CONDITION_VARIABLE_INIT,
 
     /// No-op on Windows: CONDITION_VARIABLE_INIT is a valid zero-init value.
@@ -1632,6 +1824,7 @@ pub const ConditionImpl = if (native_os == .windows) struct {
 
 /// Returns the current monotonic time in nanoseconds.
 pub fn clockMonotonicNs() i64 {
+    if (sb0_native) return sb0.monotonicNs();
     if (direct_linux) {
         var ts: linux.timespec = undefined;
         if (linux.errno(linux.clock_gettime(.MONOTONIC, &ts)) != .SUCCESS) return 0;
@@ -1722,6 +1915,7 @@ fn readSmallFile(path: []const u8, buf: []u8) []const u8 {
 /// container). Windows: available physical memory. macOS: free plus inactive
 /// pages.
 pub fn availableMemoryBytes() u64 {
+    if (sb0_native) return 0; // SB0: unsupported.
     if (native_os == .windows) {
         var status: MEMORYSTATUSEX = .{};
         if (kernel32.GlobalMemoryStatusEx(&status) == FALSE) return 0;
@@ -1756,6 +1950,7 @@ pub fn availableMemoryBytes() u64 {
 /// not say. The caller must still own the process (not yet waited for), or the
 /// pid may belong to another process.
 pub fn processResidentBytes(process: process_t) u64 {
+    if (sb0_native) return 0; // SB0: unsupported.
     if (native_os == .windows) {
         var counters: PROCESS_MEMORY_COUNTERS = .{};
         if (kernel32.K32GetProcessMemoryInfo(process, &counters, @sizeOf(PROCESS_MEMORY_COUNTERS)) == FALSE) return 0;
@@ -1824,6 +2019,10 @@ test "memory accounting: this machine has available memory" {
 
 /// Terminate the current process with the given exit code. Does not return.
 pub fn exitProcess(code: u8) noreturn {
+    if (sb0_native) {
+        _ = sb0.trap(.process_exit, code, 0, 0);
+        while (true) _ = sb0.trap(.thread_yield, 0, 0, 0);
+    }
     if (direct_linux) linux.exit_group(code);
     if (native_os == .windows) {
         kernel32.ExitProcess(code);
@@ -1968,6 +2167,7 @@ pub const posix_sock = if (native_os != .windows) struct {
 var wsa_initialized: bool = false;
 
 pub fn netInit() bool {
+    if (sb0_native) return false; // SB0: no BSD sockets; networking goes through the system's own channels.
     if (native_os == .windows) {
         if (wsa_initialized) return true;
         var wsa_data: [winsock.WSADATA_SIZE]u8 = @as([winsock.WSADATA_SIZE]u8, @splat(0));
@@ -1982,6 +2182,7 @@ pub fn netInit() bool {
 
 /// Create a TCP socket. Returns INVALID_SOCKET on failure.
 pub fn socketCreate() socket_t {
+    if (sb0_native) return INVALID_SOCKET; // SB0: unsupported.
     if (!netInit()) return INVALID_SOCKET;
     if (native_os == .windows) {
         const s = winsock.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -1996,6 +2197,7 @@ pub fn socketCreate() socket_t {
 
 /// Bind a socket to an address. Returns true on success.
 pub fn socketBind(sock: socket_t, addr: *const sockaddr_in) bool {
+    if (sb0_native) return false; // SB0: unsupported.
     if (native_os == .windows) {
         return winsock.bind(sock, @ptrCast(addr), @sizeOf(sockaddr_in)) == 0;
     } else {
@@ -2005,6 +2207,7 @@ pub fn socketBind(sock: socket_t, addr: *const sockaddr_in) bool {
 
 /// Listen on a bound socket. Returns true on success.
 pub fn socketListen(sock: socket_t, backlog: i32) bool {
+    if (sb0_native) return false; // SB0: unsupported.
     if (native_os == .windows) {
         return winsock.listen(sock, backlog) == 0;
     } else {
@@ -2014,6 +2217,7 @@ pub fn socketListen(sock: socket_t, backlog: i32) bool {
 
 /// Accept a connection on a listening socket. Returns INVALID_SOCKET on failure.
 pub fn socketAccept(sock: socket_t) socket_t {
+    if (sb0_native) return INVALID_SOCKET; // SB0: unsupported.
     if (native_os == .windows) {
         const client = winsock.accept(sock, null, null);
         if (client == ~@as(usize, 0)) return INVALID_SOCKET;
@@ -2027,6 +2231,7 @@ pub fn socketAccept(sock: socket_t) socket_t {
 
 /// Connect a socket to an address. Returns true on success.
 pub fn socketConnect(sock: socket_t, addr: *const sockaddr_in) bool {
+    if (sb0_native) return false; // SB0: unsupported.
     if (native_os == .windows) {
         return winsock.connect(sock, @ptrCast(addr), @sizeOf(sockaddr_in)) == 0;
     } else {
@@ -2036,6 +2241,7 @@ pub fn socketConnect(sock: socket_t, addr: *const sockaddr_in) bool {
 
 /// Send data on a connected socket. Returns bytes sent, or 0 on error.
 pub fn socketSend(sock: socket_t, data: []const u8) usize {
+    if (sb0_native) return 0; // SB0: unsupported.
     if (native_os == .windows) {
         const len: i32 = @intCast(@min(data.len, 0x7FFFFFFF));
         const ret = winsock.send(sock, data.ptr, len, 0);
@@ -2061,6 +2267,7 @@ pub fn socketSendAll(sock: socket_t, data: []const u8) bool {
 
 /// Receive data from a connected socket. Returns bytes received, or 0 on error/EOF.
 pub fn socketRecv(sock: socket_t, buf: []u8) usize {
+    if (sb0_native) return 0; // SB0: unsupported.
     if (native_os == .windows) {
         const len: i32 = @intCast(@min(buf.len, 0x7FFFFFFF));
         const ret = winsock.recv(sock, buf.ptr, len, 0);
@@ -2075,6 +2282,7 @@ pub fn socketRecv(sock: socket_t, buf: []u8) usize {
 
 /// Set SO_REUSEADDR on a socket. Returns true on success.
 pub fn socketSetReuseAddr(sock: socket_t, enabled: bool) bool {
+    if (sb0_native) return false; // SB0: unsupported.
     const val: i32 = if (enabled) 1 else 0;
     if (native_os == .windows) {
         return winsock.setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, @ptrCast(&val), @sizeOf(i32)) == 0;
@@ -2085,6 +2293,7 @@ pub fn socketSetReuseAddr(sock: socket_t, enabled: bool) bool {
 
 /// Close a socket.
 pub fn socketClose(sock: socket_t) void {
+    if (sb0_native) return; // SB0: unsupported.
     if (native_os == .windows) {
         _ = winsock.shutdown(sock, SHUT_RDWR);
         _ = winsock.closesocket(sock);

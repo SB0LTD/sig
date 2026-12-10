@@ -4,6 +4,83 @@ All notable changes to Sig are documented here.
 
 Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both the Sig version and the upstream Zig language-base version: `sig-X.Y.Z-zigA.B.C.<sha>`.
 
+## [0.6.10] — Full Programs on aarch64-sb0: Vectors, Wide Integers, Threads and TLS
+
+Compiler and runtime release for the native (non-LLVM) AArch64 backend that
+the `aarch64-sb0` target uses, and for the SB0 native linker. It closes the
+gaps that stopped RamSQL's full server from building for SB0. Code generation
+for every other target is unchanged. Existing `build.sig` files build as
+before.
+
+### Added
+- **`@Vector` in the native AArch64 backend.** Vectors are passed to and
+  returned from functions (8 and 16 byte vectors in SIMD registers, AAPCS64;
+  others in general registers or by reference), loaded from and stored to
+  arrays, and support every arithmetic, bitwise, shift and comparison
+  operator, `@splat`, `@reduce`, `@select`, `@shuffle`, element reads and
+  writes with run-time indices, and bit casts between bool vectors and integer
+  masks (`@as(u16, @bitCast(chunk == @as(@Vector(16, u8), @splat(k))))`).
+  Operations are lowered element by element; vectors of elements that are
+  neither whole bytes nor 1, 2 or 4 bits (`@Vector(4, u12)`) are rejected with
+  a diagnostic.
+- **Integers wider than 1024 bits** (up to 4096) on aarch64-sb0. They live in
+  memory and every operation calls new big-integer helpers in compiler_rt
+  (`lib/compiler_rt/bigint.sig`). The helpers also give `*|` on `u128`,
+  `@popCount` on `u128`, and `@clz`/`@ctz` above 128 bits.
+- **Threads and thread-local storage on SB0.** `-fno-single-threaded` is
+  accepted for aarch64-sb0 (single threaded stays the default). `threadlocal`
+  variables use local-exec TLS through TPIDR_EL0; the SB0X header carries the
+  TLS template and the linker defines `__sb0_tls_start`,
+  `__sb0_tls_template_size` and `__sb0_tls_bss_size`.
+- **An SB0 layer in `lib/sig/os.sig`**: stdout and stderr through the
+  `debug_print` trap, the generic timer as the monotonic clock, native
+  threads, a yielding mutex and condition variable, and process exit. File,
+  directory and socket calls report `Unsupported`.
+- **128-bit atomics** (`@atomicLoad`, `@atomicStore`, every `@atomicRmw`
+  operation, `@cmpxchgStrong`/`@cmpxchgWeak` on `u128`/`i128`) call
+  compiler_rt's `__atomic_*_16` functions, which compiler_rt now builds for
+  SB0.
+- `@floatFromInt` and `@intFromFloat` with integers wider than 128 bits, through
+  compiler_rt's `__floateidf`/`__fixdfei` family.
+- `@memset` with elements of any size; `@atomicRmw` with `.Nand`, `.Max` and
+  `.Min`; `@call(.never_inline, ...)`; inline assembly with register-pinned
+  outputs and inputs (`={x5}`, `{x8}`); the generic timer system registers.
+- QEMU regression probes `test/sb0_vector_probe.sig`,
+  `test/sb0_builtins_probe.sig` and `test/sb0_os_layer_probe.sig`, and wider
+  `test/sb0_wide_int_probe.sig`. `ci/test-sb0-native-backend.sh` takes
+  `SB0_PROBES="name ..."` to run a subset.
+
+### Fixed
+- **The SB0 linker accepted broken programs.** An unresolved external symbol
+  is now an `undefined symbol` error, and an SB0X executable without `_start`
+  (or `sb0_entry`) is refused. Zero-filled data is no longer written into the
+  image: it only adds to the segment's memory size, so large static tables no
+  longer inflate the file.
+- **The address of an `extern` variable was read from the variable.** Code
+  reaches an extern symbol through a GOT load, and SB0 images have no GOT: the
+  load returned the 8 bytes stored at the symbol, so `&__bss_start` and every
+  linker-defined symbol gave garbage. The linker now relaxes the load to an
+  address computation.
+- **Inline assembly could clobber a live value.** An output pinned to a
+  register (`={x2}`) did not keep that register from values live across the
+  asm, such as a pointer parameter arriving in x2.
+- A failed SB0 link leaves an empty output file instead of the incremental
+  node bytes.
+- `*%` on 65 to 127 bit integers and `@ctz` on 65 to 128 bit integers
+  returned wrong results.
+- A compiler crash (infinite recursion, stack overflow) reloading 3, 5, 6 or 7
+  byte values under register pressure, and a leaked scratch register for
+  element sizes such as 28 bytes (`[2][7]u32` copies).
+- ReleaseSafe builds of compiler_rt's `f128` casts (`int_cast_safe` above
+  64 bits is expanded).
+- `std.heap` uses 4 KiB pages on aarch64-sb0; libubsan is not built for SB0
+  (`-ODebug` no longer needs it).
+- **The SB0 native code-generation compiler named itself 0.6.3.**
+  `ci/build-sb0-codegen.sh` wrote a fixed `sig_version` of
+  `0.6.3-ramsql-native`. It now reads `sig_version_string` from `build.sig`
+  and adds the short source revision:
+  `sig 0.6.10-sb0-native.<rev> (zig 0.17.0)`.
+
 ## [0.6.9] — Android Targets, Atomics on Pointer Types in the Native AArch64 Backend
 
 Patch release. Two compiler fixes and Android build support; existing

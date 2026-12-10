@@ -155,6 +155,9 @@ pub const Feature = enum {
     reduce_one_elem_to_bit_cast,
     /// Legalize splat to a one element vector to a bitcast.
     splat_one_elem_to_bit_cast,
+    /// Replace `splat` to a vector of more than one element with an `aggregate_init` of copies of the
+    /// operand (as `expand_array_splat` does for arrays).
+    expand_vector_splat,
 
     /// Replace `bit_cast_safe` with an explicit safety check which `call`s the panic function on failure.
     /// `scalarize_*` variants for `bit_cast_safe` do not exist since the safety check is only desired if the result
@@ -163,6 +166,9 @@ pub const Feature = enum {
     /// Replace `int_cast_safe` with an explicit safety check which `call`s the panic function on failure.
     /// Not compatible with `scalarize_int_cast_safe`.
     expand_int_cast_safe,
+    /// Like `expand_int_cast_safe`, but only where the source or destination integer is wider than
+    /// 64 bits (a backend that selects the narrow checks itself).
+    expand_wide_int_cast_safe,
     /// Replace `int_from_float_safe` with an explicit safety check which `call`s the panic function on failure.
     /// Not compatible with `scalarize_int_from_float_safe`.
     expand_int_from_float_safe,
@@ -219,6 +225,11 @@ pub const Feature = enum {
     /// name table enable this. The last field is selected without a comparison: an operand that does not
     /// name any field is illegal behavior, as for the lazy table. Code size is linear in the field count.
     expand_tag_name,
+    /// Replace `memset` and `memset_safe` whose element ABI size is not 1, 2, 4 or 8 bytes, and whose
+    /// value is not a comptime-known repetition of one byte, with a loop that stores the element
+    /// through `ptr_elem_ptr` once per index. Backends that fill memory only with a byte-wise
+    /// `memset` call or word-sized stores enable this so `@memset` works for any element type.
+    expand_memset_elem,
     /// Replace a scalar `shl_with_overflow` with `shl`, a `shr` by the same amount and a `cmp_neq` against the
     /// original operand; the result tuple is assembled in memory. Vectors are not handled by this feature
     /// (see `scalarize_shl_with_overflow`).
@@ -659,8 +670,11 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
                     continue :inst l.replaceInst(inst, .block, payload);
                 }
             },
-            .int_cast_safe => if (l.features.has(.expand_int_cast_safe)) {
-                assert(!l.features.has(.scalarize_int_cast_safe)); // it doesn't make sense to do both
+            .int_cast_safe => if (l.features.has(.expand_int_cast_safe) or
+                (l.features.has(.expand_wide_int_cast_safe) and l.intCastSafeIsWide(inst)))
+            {
+                // It doesn't make sense to do both; `expand_wide_int_cast_safe` never takes vectors.
+                assert(!l.features.has(.expand_int_cast_safe) or !l.features.has(.scalarize_int_cast_safe));
                 if (try l.safeIntcastBlockPayload(inst)) |payload| {
                     continue :inst l.replaceInst(inst, .block, payload);
                 }
@@ -940,7 +954,14 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
                             .ty = ty_op.ty,
                             .operand = ty_op.operand,
                         } }),
-                        else => {},
+                        else => |len| if (l.features.has(.expand_vector_splat)) {
+                            const elems_start: u32 = @intCast(l.air_extra.items.len);
+                            try l.air_extra.appendNTimes(l.pt.zcu.gpa, @backingInt(ty_op.operand), @intCast(len));
+                            continue :inst l.replaceInst(inst, .aggregate_init, .{ .ty_pl = .{
+                                .ty = ty_op.ty,
+                                .payload = elems_start,
+                            } });
+                        },
                     },
                     .array => if (l.features.has(.expand_array_splat)) {
                         const len: usize = @intCast(ty_op.ty.arrayLen(zcu));
@@ -979,8 +1000,11 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
                     .soft_float => unreachable, // the operand is not a scalar
                 }
             },
-            .memset,
-            .memset_safe,
+            .memset, .memset_safe => if (l.features.has(.expand_memset_elem)) {
+                if (try l.memsetNeedsElemLoop(inst)) {
+                    continue :inst l.replaceInst(inst, .block, try l.memsetElemBlockPayload(inst));
+                }
+            },
             .memcpy,
             .memmove,
             .cmpxchg_weak,
@@ -3204,6 +3228,123 @@ fn packedAggregateInitBlockPayload(l: *Legalize, orig_inst: Air.Inst.Index) Erro
     } };
 }
 
+fn memsetNeedsElemLoop(l: *Legalize, orig_inst: Air.Inst.Index) Error!bool {
+    const zcu = l.pt.zcu;
+    const bin_op = l.air_instructions.items(.data)[@backingInt(orig_inst)].bin_op;
+    const dst_ty = l.typeOf(bin_op.lhs);
+    const elem_ty = dst_ty.indexableElem(zcu);
+    switch (elem_ty.abiSize(zcu)) {
+        0, 1, 2, 4, 8 => return false,
+        else => {},
+    }
+    switch (dst_ty.ptrSize(zcu)) {
+        .slice, .one => {},
+        .many, .c => return false,
+    }
+    const fill_val = bin_op.rhs.toInterned() orelse return true;
+    if (zcu.intern_pool.isUndef(fill_val)) return false;
+    // A comptime-known value whose bytes are all equal stays a byte-wise `memset`.
+    const size = std.math.cast(usize, elem_ty.abiSize(zcu)) orelse return true;
+    const buffer = try zcu.gpa.alloc(u8, size);
+    defer zcu.gpa.free(buffer);
+    Value.fromInterned(fill_val).writeToMemory(zcu, buffer) catch |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+        error.ReinterpretDeclRef, error.IllDefinedMemoryLayout => return true,
+    };
+    return !std.mem.allEqual(u8, buffer[1..], buffer[0]);
+}
+
+fn memsetElemBlockPayload(l: *Legalize, orig_inst: Air.Inst.Index) Error!Air.Inst.Data {
+    const pt = l.pt;
+    const zcu = pt.zcu;
+
+    const bin_op = l.air_instructions.items(.data)[@backingInt(orig_inst)].bin_op;
+    const dst_ty = l.typeOf(bin_op.lhs);
+
+    // %1 = block(void, {
+    //   %2 = alloc(*usize)
+    //   %3 = store(%2, @zero_usize)
+    //   %4 = slice_ptr(dst)                // pointer to array: dst itself
+    //   %5 = slice_len(dst)                // pointer to array: <usize, N>
+    //   %6 = cmp_eq(%5, @zero_usize)
+    //   %7 = cond_br(%6, { br(%1, @void_value) }, {
+    //     %8 = loop({
+    //       %9 = load(%2)
+    //       %10 = ptr_elem_ptr(%4, %9)
+    //       %11 = store(%10, value)
+    //       %12 = add(%9, @one_usize)
+    //       %13 = cmp_eq(%12, %5)
+    //       %14 = cond_br(%13, { br(%1, @void_value) }, {
+    //         %15 = store(%2, %12)
+    //         %16 = repeat(%8)
+    //       })
+    //     })
+    //   })
+    // })
+
+    // Every block's buffer is filled exactly: 17 instructions for a slice, two fewer for a
+    // pointer to an array (no `slice_ptr`/`slice_len`).
+    var inst_buf: [17]Air.Inst.Index = undefined;
+    const inst_count: usize = if (dst_ty.ptrSize(zcu) == .slice) 17 else 15;
+    var main_block: Block = .init(inst_buf[0..inst_count]);
+    try l.air_instructions.ensureUnusedCapacity(zcu.gpa, inst_count);
+
+    const index_ptr = main_block.addTy(l, .alloc, .ptr_usize).toRef();
+    _ = main_block.addBinOp(l, .store, index_ptr, .zero_usize);
+    const base_ptr: Air.Inst.Ref, const len: Air.Inst.Ref = switch (dst_ty.ptrSize(zcu)) {
+        .slice => .{
+            main_block.addTyOp(l, .slice_ptr, dst_ty.slicePtrFieldType(zcu), bin_op.lhs).toRef(),
+            main_block.addTyOp(l, .slice_len, .usize, bin_op.lhs).toRef(),
+        },
+        .one => .{
+            bin_op.lhs,
+            .fromValue(try pt.intValue(.usize, dst_ty.childType(zcu).arrayLen(zcu))),
+        },
+        .many, .c => unreachable,
+    };
+    const elem_ptr_ty = try l.typeOf(base_ptr).elemPtrType(null, pt);
+    const is_empty = main_block.addBinOp(l, .cmp_eq, len, .zero_usize).toRef();
+
+    var empty_br: CondBr = .init(l, is_empty, &main_block, .{ .true = .unlikely });
+    empty_br.then_block = .init(main_block.stealRemainingCapacity());
+    empty_br.then_block.addBr(l, orig_inst, .void_value);
+    empty_br.else_block = .init(empty_br.then_block.stealRemainingCapacity());
+
+    var loop: Loop = .init(l, &empty_br.else_block);
+    loop.block = .init(empty_br.else_block.stealRemainingCapacity());
+
+    const index_val = loop.block.addTyOp(l, .load, .usize, index_ptr).toRef();
+    const elem_ptr = loop.block.add(l, .{
+        .tag = .ptr_elem_ptr,
+        .data = .{ .ty_pl = .{
+            .ty = elem_ptr_ty,
+            .payload = try l.addExtra(Air.Bin, .{ .lhs = base_ptr, .rhs = index_val }),
+        } },
+    }).toRef();
+    _ = loop.block.addBinOp(l, .store, elem_ptr, bin_op.rhs);
+    const next_index = loop.block.addBinOp(l, .add, index_val, .one_usize).toRef();
+    const is_end = loop.block.addBinOp(l, .cmp_eq, next_index, len).toRef();
+
+    var end_br: CondBr = .init(l, is_end, &loop.block, .{});
+    end_br.then_block = .init(loop.block.stealRemainingCapacity());
+    end_br.then_block.addBr(l, orig_inst, .void_value);
+    end_br.else_block = .init(end_br.then_block.stealRemainingCapacity());
+    _ = end_br.else_block.addBinOp(l, .store, index_ptr, next_index);
+    _ = end_br.else_block.add(l, .{
+        .tag = .repeat,
+        .data = .{ .repeat = .{ .loop_inst = loop.inst } },
+    });
+
+    try end_br.finish(l);
+    try loop.finish(l);
+    try empty_br.finish(l);
+
+    return .{ .ty_pl = .{
+        .ty = .void,
+        .payload = try l.addBlockBody(main_block.body()),
+    } };
+}
+
 fn ptrElemValBlockPayload(l: *Legalize, orig_inst: Air.Inst.Index) Error!Air.Inst.Data {
     const pt = l.pt;
     const zcu = pt.zcu;
@@ -3696,6 +3837,25 @@ fn addExtra(l: *Legalize, comptime Extra: type, extra: Extra) Error!u32 {
         else => @compileError(@typeName(field_type)),
     });
     return @intCast(l.air_extra.items.len);
+}
+
+fn intCastSafeIsWide(l: *Legalize, inst: Air.Inst.Index) bool {
+    const zcu = l.pt.zcu;
+    const ty_op = l.air_instructions.items(.data)[@backingInt(inst)].ty_op;
+    const dst_ty = ty_op.ty;
+    const src_ty = l.typeOf(ty_op.operand);
+    if (dst_ty.isVector(zcu)) return false;
+    const dst_bits = switch (dst_ty.zigTypeTag(zcu)) {
+        .int => dst_ty.intInfo(zcu).bits,
+        .@"enum" => dst_ty.intInfo(zcu).bits,
+        else => return false,
+    };
+    const src_bits = switch (src_ty.zigTypeTag(zcu)) {
+        .int => src_ty.intInfo(zcu).bits,
+        .@"enum" => src_ty.intInfo(zcu).bits,
+        else => return false,
+    };
+    return dst_bits > 64 or src_bits > 64;
 }
 
 fn addBlockBody(l: *Legalize, body: []const Air.Inst.Index) Error!u32 {
