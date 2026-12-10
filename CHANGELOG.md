@@ -81,6 +81,14 @@ before.
   and adds the short source revision:
   `sig 0.6.10-sb0-native.<rev> (zig 0.17.0)`.
 
+### Known limits
+- `-fllvm` is refused for `aarch64-sb0`: SB0 targets are built by the native
+  backend only.
+- Vectors whose elements are wider than 8 bits but not whole bytes
+  (`@Vector(4, u12)`) are rejected with a diagnostic.
+- Zero-filled data no longer takes file bytes but still counts toward an SB0X
+  image's `image_size`, which the loader limits.
+
 ## [0.6.9] — Android Targets, Atomics on Pointer Types in the Native AArch64 Backend
 
 Patch release. Two compiler fixes and Android build support; existing
