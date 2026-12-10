@@ -429,6 +429,15 @@ fn symbolForAtom(atom: link.File.AtomId) MappedFile.Node.Index {
     return @enumFromInt(@intFromEnum(atom));
 }
 
+/// True for the symbol that starts the program: the `-fentry=` name when
+/// given, else `_start` or `sb0_entry`.
+fn isEntryName(sb0: *const Sb0, name: []const u8) bool {
+    return switch (sb0.options.entry) {
+        .named => |entry| std.mem.eql(u8, name, entry),
+        else => std.mem.eql(u8, name, "_start") or std.mem.eql(u8, name, "sb0_entry"),
+    };
+}
+
 // ── ZCU update entry points ──
 
 pub fn updateFunc(
@@ -643,7 +652,7 @@ pub fn updateExports(
 
         // If the program exports a conventional entry symbol, use it as the
         // image entry point.
-        if (std.mem.eql(u8, name, "_start") or std.mem.eql(u8, name, "sb0_entry")) {
+        if (sb0.isEntryName(name)) {
             sb0.entry_sym = SymIndex.Optional.wrap(target_si);
         }
     }
@@ -1692,15 +1701,25 @@ fn flushInner(sb0: *Sb0, arena: Allocator, tid: Zcu.PerThread.Id) Error!void {
         if (undefined_count != 0) return error.AlreadyReported;
     }
 
-    // 0f. An SB0X executable starts at an exported `_start` (or `sb0_entry`),
-    //     which may also be a global-assembly label. Without one the header's
-    //     entry offset would point at whichever function happened to be first.
-    const explicit_entry: ?SymIndex = sb0.export_defs.get("_start") orelse sb0.export_defs.get("sb0_entry");
-    if (!sb0.kernel and comp.config.output_mode == .Exe) {
-        const esi = explicit_entry orelse
+    // 0f. An SB0X executable starts at the symbol `-fentry=` names, else an
+    //     exported `_start` (or `sb0_entry`); any may be a global-assembly
+    //     label. Without one the header's entry offset would point at
+    //     whichever function happened to be first.
+    const entry_name: ?[]const u8 = switch (sb0.options.entry) {
+        .named => |name| name,
+        else => null,
+    };
+    const explicit_entry: ?SymIndex = if (entry_name) |name|
+        sb0.export_defs.get(name)
+    else
+        sb0.export_defs.get("_start") orelse sb0.export_defs.get("sb0_entry");
+    if (!sb0.kernel and comp.config.output_mode == .Exe and sb0.options.entry != .disabled) {
+        const esi = explicit_entry orelse if (entry_name) |name|
+            return diags.fail("SB0X entry point `{s}` (-fentry) is not exported", .{name})
+        else
             return diags.fail("SB0X executable has no entry point: export `_start` (or `sb0_entry`)", .{});
         if (!esi.ptrConst(sb0).defined)
-            return diags.fail("SB0X entry point `_start` is not defined", .{});
+            return diags.fail("SB0X entry point `{s}` is not defined", .{entry_name orelse "_start"});
     }
 
     // 2. Gather the linearised code image from the body-bearing nodes. Only the
