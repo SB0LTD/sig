@@ -191,7 +191,7 @@
 //!
 //! * `thread ? panic: ` matches a panic message for any thread id.
 //! * `test.sig:` matches a path ending with `test.sig` as the final component followed by a `:`.
-//! * `lib/std/debug.sig:?:?:` matches a path ending with `lib/std/debug.sig` as the final three
+//! * `lib/std/lang.sig:?:?:` matches a path ending with `lib/std/lang.sig` as the final three
 //!   components, followed by any line or column number.
 //! * `0x?` matches any hex address.
 //! * `[__func_?]` matches either ``, or `__func_12345` for some decimal integer `12345`.
@@ -3053,7 +3053,7 @@ const Compiler = struct {
                         } },
                         .{ .literal = "test.sig:" },
                     } },
-                    .{ "lib/std/debug.sig:?:?:", .anon, &.{
+                    .{ "lib/std/lang.sig:?:?:", .anon, &.{
                         .{ .none = &.{
                             .{ '\n', '\n' },
                             .{ '\r', '\r' },
@@ -3084,7 +3084,7 @@ const Compiler = struct {
                             .{ '/', '/' },
                             .{ '\\', '\\' },
                         } },
-                        .{ .literal = "debug.sig:" },
+                        .{ .literal = "lang.sig:" },
                         .{ .@"+" = &.{
                             .{ .any = &.{
                                 .{ '0', '9' },
