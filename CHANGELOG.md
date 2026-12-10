@@ -4,6 +4,27 @@ All notable changes to Sig are documented here.
 
 Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both the Sig version and the upstream Zig language-base version: `sig-X.Y.Z-zigA.B.C.<sha>`.
 
+## [0.6.11] — Native `aarch64-sb0` Backend: Four Silent Wrong-Code Fixes
+
+Bug-fix release for the native (non-LLVM) AArch64 backend that the
+`aarch64-sb0` targets use. Found by running RamSQL's full PostgreSQL server
+as an SB0X app on Galaxy; each produced wrong code without a diagnostic.
+Code generation for every other target is unchanged.
+
+### Fixed
+- `&s.len` of a global slice read the slice's pointer instead of its length.
+- Struct fields 16 MiB or more into a struct were addressed modulo 16 MiB.
+- Arrays of optionals: `for (ports) |p| p orelse continue` saw only nulls.
+- A value spilled to a stack slot more than 4 KiB below the frame could be
+  overwritten by its own address register during the store.
+- QEMU regression probes `test/sb0_global_field_ptr_probe.sig`,
+  `test/sb0_optional_array_probe.sig` and `test/sb0_log_header_probe.sig`.
+
+### CI
+- Every workflow runs on the latest runner images (`macos-latest`,
+  `windows-latest`, `ubuntu-latest`); Visual Studio is located with
+  `vswhere`; apt installs retry up to five times.
+
 ## [0.6.10] — Full Programs on aarch64-sb0: Vectors, Wide Integers, Threads and TLS
 
 Compiler and runtime release for the native (non-LLVM) AArch64 backend that
