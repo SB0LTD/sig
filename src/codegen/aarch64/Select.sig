@@ -1158,6 +1158,14 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                 const ty = isel.air.typeOf(bin_op.lhs, ip);
                 if (!ty.isAbiInt(zcu)) return isel.fail("bad {t} {f}", .{ air_tag, isel.fmtType(ty) });
                 const int_info = ty.intInfo(zcu);
+                if (try isel.helperIntBits(air_tag, ty, 64)) |_| {
+                    try isel.wideBinary(res_vi.value, ty, switch (air_tag) {
+                        else => unreachable,
+                        .add_sat => "__addsatei4",
+                        .sub_sat => "__subsatei4",
+                    }, bin_op.lhs, bin_op.rhs);
+                    break :unused;
+                }
                 switch (int_info.bits) {
                     0 => unreachable,
                     32, 64 => |bits| switch (int_info.signedness) {
@@ -1286,6 +1294,13 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                 const ty = isel.air.typeOf(bin_op.lhs, ip);
                 if (!ty.isAbiInt(zcu)) return isel.fail("bad {t} {f}", .{ air_tag, isel.fmtType(ty) });
                 const int_info = ty.intInfo(zcu);
+                if (try isel.helperIntBits(air_tag, ty, 64)) |_| {
+                    const amount_ty = isel.air.typeOf(bin_op.rhs, ip);
+                    if (!amount_ty.isAbiInt(zcu) or amount_ty.intInfo(zcu).bits > 64)
+                        return isel.fail("bad {t} amount {f}", .{ air_tag, isel.fmtType(amount_ty) });
+                    try isel.wideShift(res_vi.value, ty, "__shlsatei4", bin_op.lhs, bin_op.rhs);
+                    break :unused;
+                }
                 switch (int_info.bits) {
                     0 => unreachable,
                     // The shift amount of a 1 bit integer has no bits.
@@ -1411,16 +1426,17 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                                 .mul => {},
                                 .mul_wrap => switch (bits) {
                                     else => unreachable,
+                                    // The high part holds bits 64 and up: extend from bit `bits - 64 - 1` of it.
                                     65...127 => try isel.emit(switch (int_info.signedness) {
                                         .signed => .sbfm(res_ra.x(), res_ra.x(), .{
                                             .N = .doubleword,
                                             .immr = 0,
-                                            .imms = @intCast(bits - 1),
+                                            .imms = @intCast(bits - 64 - 1),
                                         }),
                                         .unsigned => .ubfm(res_ra.x(), res_ra.x(), .{
                                             .N = .doubleword,
                                             .immr = 0,
-                                            .imms = @intCast(bits - 1),
+                                            .imms = @intCast(bits - 64 - 1),
                                         }),
                                     }),
                                     128 => {},
@@ -1456,7 +1472,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             try rhs_lo64_mat.finish(isel);
                             try lhs_lo64_mat.finish(isel);
                         },
-                        129...wide_int_max_bits => try isel.wideBinary(res_vi.value, ty, "__mulei4", bin_op.lhs, bin_op.rhs),
+                        129...wide_int_helper_max_bits => try isel.wideBinary(res_vi.value, ty, "__mulei4", bin_op.lhs, bin_op.rhs),
                         else => return isel.fail("too big {t} {f}", .{ air_tag, isel.fmtType(ty) }),
                     }
                 } else switch (ty.floatBits(isel.target)) {
@@ -1699,6 +1715,10 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                 const ty = isel.air.typeOf(bin_op.lhs, ip);
                 if (!ty.isAbiInt(zcu)) return isel.fail("bad {t} {f}", .{ air_tag, isel.fmtType(ty) });
                 const int_info = ty.intInfo(zcu);
+                if (try isel.helperIntBits(air_tag, ty, 64)) |_| {
+                    try isel.wideBinary(res_vi.value, ty, "__mulsatei4", bin_op.lhs, bin_op.rhs);
+                    break :unused;
+                }
                 switch (int_info.bits) {
                     0 => unreachable,
                     1 => {
@@ -2154,7 +2174,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             try call.paramLiveOut(isel, lhs_lo64_vi.?, .r0);
                             try call.finishParams(isel);
                         },
-                        129...wide_int_max_bits => try isel.wideBinary(res_vi.value, ty, switch (air_tag) {
+                        129...wide_int_helper_max_bits => try isel.wideBinary(res_vi.value, ty, switch (air_tag) {
                             else => unreachable,
                             .div_trunc, .div_exact => "__divtruncei4",
                             .div_floor => "__divfloorei4",
@@ -2319,7 +2339,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                     if (!ty.isAbiInt(zcu)) return isel.fail("bad {t} {f}", .{ air_tag, isel.fmtType(ty) });
                     const int_info = ty.intInfo(zcu);
                     if (int_info.bits > 64) {
-                        if (int_info.bits > wide_int_max_bits) return isel.fail("too big {t} {f}", .{ air_tag, isel.fmtType(ty) });
+                        if (int_info.bits > wide_int_helper_max_bits) return isel.fail("too big {t} {f}", .{ air_tag, isel.fmtType(ty) });
                         try isel.wideBinary(res_vi.value, ty, switch (air_tag) {
                             else => unreachable,
                             .rem => "__remei4",
@@ -2651,7 +2671,14 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                 if (!ty.isRuntimeFloat()) {
                     if (!ty.isAbiInt(zcu)) return isel.fail("bad {t} {f}", .{ air_tag, isel.fmtType(ty) });
                     const int_info = ty.intInfo(zcu);
-                    if (int_info.bits > 128) return isel.fail("too big {t} {f}", .{ air_tag, isel.fmtType(ty) });
+                    if (try isel.wideIntBits(air_tag, ty)) |_| {
+                        try isel.wideBinary(res_vi.value, ty, switch (air_tag) {
+                            else => unreachable,
+                            .max => "__maxei4",
+                            .min => "__minei4",
+                        }, bin_op.lhs, bin_op.rhs);
+                        break :unused;
+                    }
                     const cond: codegen.aarch64.encoding.ConditionCode = switch (air_tag) {
                         else => unreachable,
                         .max => switch (int_info.signedness) {
@@ -3060,7 +3087,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         try call.paramLiveOut(isel, lhs_lo64_vi.?, .r0);
                         try call.finishParams(isel);
                     },
-                    129...wide_int_max_bits => try isel.wideOverflow(res_vi.value, air_tag, ty_pl.ty, ty, bin_op.lhs, bin_op.rhs),
+                    129...wide_int_helper_max_bits => try isel.wideOverflow(res_vi.value, air_tag, ty_pl.ty, ty, bin_op.lhs, bin_op.rhs),
                     else => return isel.fail("too big {t} {f}", .{ air_tag, isel.fmtType(ty) }),
                 }
             }
@@ -3951,7 +3978,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         try lhs_hi64_mat.finish(isel);
                         break :unused;
                     },
-                    129...wide_int_max_bits => {
+                    129...wide_int_helper_max_bits => {
                         try isel.wideShift(res_vi.value, ty, switch (air_tag) {
                             else => unreachable,
                             .shl, .shl_exact => "__shlei4",
@@ -4117,7 +4144,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         },
                         128 => try dst_vi.value.move(isel, ty_op.operand),
                         // Same bits, other signedness: the top limb is extended differently.
-                        129...wide_int_max_bits => try isel.wideResize(dst_vi.value, dst_ty, ty_op.operand, src_ty),
+                        129...wide_int_helper_max_bits => try isel.wideResize(dst_vi.value, dst_ty, ty_op.operand, src_ty),
                         else => return isel.fail("bad {t} {f} {f}", .{ air_tag, isel.fmtType(dst_ty), isel.fmtType(src_ty) }),
                     }
                 } else if (dst_tag == .bool and src_ty.isAbiInt(zcu) and src_ty.intInfo(zcu).bits == 1) {
@@ -4601,6 +4628,10 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                 const ty = isel.air.typeOf(ty_op.operand, ip);
                 if (!ty.isAbiInt(zcu)) return isel.fail("bad {t} {f}", .{ air_tag, isel.fmtType(ty) });
                 const int_info = ty.intInfo(zcu);
+                if (try isel.wideIntBits(air_tag, ty)) |_| {
+                    try isel.wideCount(res_vi.value, ty, "__clzei4", ty_op.operand);
+                    break :unused;
+                }
                 switch (int_info.bits) {
                     0 => unreachable,
                     1...64 => {
@@ -4644,6 +4675,10 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                 const ty = isel.air.typeOf(ty_op.operand, ip);
                 if (!ty.isAbiInt(zcu)) return isel.fail("bad {t} {f}", .{ air_tag, isel.fmtType(ty) });
                 const int_info = ty.intInfo(zcu);
+                if (try isel.wideIntBits(air_tag, ty)) |_| {
+                    try isel.wideCount(res_vi.value, ty, "__ctzei4", ty_op.operand);
+                    break :unused;
+                }
                 switch (int_info.bits) {
                     0 => unreachable,
                     1...64 => {
@@ -4669,8 +4704,10 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         try isel.emit(.csel(res_ra.w(), lo64_ra.w(), hi64_ra.w(), .ne));
                         try isel.emit(.add(hi64_ra.w(), hi64_ra.w(), .{ .immediate = 64 }));
                         try isel.emit(.subs(.xzr, src_lo64_mat.ra.x(), .{ .immediate = 0 }));
-                        try isel.ctzLimb(hi64_ra, .{ .signedness = .unsigned, .bits = 64 }, src_hi64_mat.ra);
-                        try isel.ctzLimb(lo64_ra, .{ .signedness = int_info.signedness, .bits = bits - 64 }, src_lo64_mat.ra);
+                        // The low limb is a full 64 bits; the high limb holds the top `bits - 64` bits, so
+                        // its count stops there (zero counts as `bits`, not 128).
+                        try isel.ctzLimb(hi64_ra, .{ .signedness = int_info.signedness, .bits = bits - 64 }, src_hi64_mat.ra);
+                        try isel.ctzLimb(lo64_ra, .{ .signedness = .unsigned, .bits = 64 }, src_lo64_mat.ra);
                         try src_hi64_mat.finish(isel);
                         try src_lo64_mat.finish(isel);
                     },
@@ -4687,7 +4724,10 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                 const ty = isel.air.typeOf(ty_op.operand, ip);
                 if (!ty.isAbiInt(zcu)) return isel.fail("bad {t} {f}", .{ air_tag, isel.fmtType(ty) });
                 const int_info = ty.intInfo(zcu);
-                if (int_info.bits > 64) return isel.fail("too big {t} {f}", .{ air_tag, isel.fmtType(ty) });
+                if (try isel.helperIntBits(air_tag, ty, 64)) |_| {
+                    try isel.wideCount(res_vi.value, ty, "__popcountei4", ty_op.operand);
+                    break :unused;
+                }
 
                 const res_ra = try res_vi.value.defReg(isel) orelse break :unused;
                 const src_vi = try isel.use(ty_op.operand);
@@ -4805,7 +4845,10 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                 const ty = ty_op.ty;
                 if (!ty.isAbiInt(zcu)) return isel.fail("bad {t} {f}", .{ air_tag, isel.fmtType(ty) });
                 const int_info = ty.intInfo(zcu);
-                if (int_info.bits > 64) return isel.fail("too big {t} {f}", .{ air_tag, isel.fmtType(ty) });
+                if (try isel.helperIntBits(air_tag, ty, 64)) |_| {
+                    try isel.wideUnary(res_vi.value, ty, "__bitreverseei4", ty_op.operand);
+                    break :unused;
+                }
 
                 const res_ra = try res_vi.value.defReg(isel) orelse break :unused;
                 const src_vi = try isel.use(ty_op.operand);
@@ -5107,6 +5150,18 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                 const ty = ty_op.ty;
                 if (!ty.isRuntimeFloat()) {
                     if (!ty.isAbiInt(zcu)) return isel.fail("bad {t} {f}", .{ air_tag, isel.fmtType(ty) });
+                    if (try isel.wideIntBits(air_tag, ty)) |_| {
+                        const src_ty = isel.air.typeOf(ty_op.operand, ip);
+                        try res_vi.value.defAddr(isel, ty, .{}) orelse break :unused;
+                        try isel.beginWideCall("__absei4", null);
+                        try isel.wideArgs(res_vi.value, &.{
+                            .result,
+                            .{ .address = ty_op.operand },
+                            .{ .imm = ty.intInfo(zcu).bits },
+                            .{ .imm = isel.wideSigned(src_ty) },
+                        });
+                        break :unused;
+                    }
                     switch (ty.intInfo(zcu).bits) {
                         0 => unreachable,
                         1...32 => {
@@ -6308,6 +6363,13 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                 const src_int_info = src_ty.intInfo(zcu);
                 const can_be_negative = dst_int_info.signedness == .signed and
                     src_int_info.signedness == .signed;
+                if (dst_int_info.bits > wide_int_max_bits or src_int_info.bits > wide_int_max_bits) {
+                    // No part model on one side: the value is resized in memory.
+                    if (@max(dst_int_info.bits, src_int_info.bits) > wide_int_helper_max_bits)
+                        return isel.fail("too big {t} {f} {f}", .{ air_tag, isel.fmtType(dst_ty), isel.fmtType(src_ty) });
+                    try isel.wideResize(dst_vi.value, dst_ty, ty_op.operand, src_ty);
+                    break :unused;
+                }
                 if ((dst_int_info.bits <= 8 and src_int_info.bits <= 8) or
                     (dst_int_info.bits > 8 and dst_int_info.bits <= 16 and
                         src_int_info.bits > 8 and src_int_info.bits <= 16) or
@@ -6522,6 +6584,13 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                 const src_ty = isel.air.typeOf(ty_op.operand, ip);
                 if (!dst_ty.isAbiInt(zcu) or !src_ty.isAbiInt(zcu)) return isel.fail("bad {t} {f} {f}", .{ air_tag, isel.fmtType(dst_ty), isel.fmtType(src_ty) });
                 const dst_int_info = dst_ty.intInfo(zcu);
+                if (src_ty.intInfo(zcu).bits > wide_int_max_bits) {
+                    // No part model for the source: it is cut in memory.
+                    if (src_ty.intInfo(zcu).bits > wide_int_helper_max_bits)
+                        return isel.fail("too big {t} {f} {f}", .{ air_tag, isel.fmtType(dst_ty), isel.fmtType(src_ty) });
+                    try isel.wideResize(dst_vi.value, dst_ty, ty_op.operand, src_ty);
+                    break :unused;
+                }
                 switch (dst_int_info.bits) {
                     0 => unreachable,
                     1...64 => |dst_bits| {
@@ -6595,7 +6664,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         },
                         else => return isel.fail("too big {t} {f} {f}", .{ air_tag, isel.fmtType(dst_ty), isel.fmtType(src_ty) }),
                     },
-                    129...wide_int_max_bits => try isel.wideResize(dst_vi.value, dst_ty, ty_op.operand, src_ty),
+                    129...wide_int_helper_max_bits => try isel.wideResize(dst_vi.value, dst_ty, ty_op.operand, src_ty),
                     else => return isel.fail("too big {t} {f} {f}", .{ air_tag, isel.fmtType(dst_ty), isel.fmtType(src_ty) }),
                 }
             }
@@ -8462,7 +8531,27 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                 const ptr_ra = try ptr_vi.value.defReg(isel) orelse break :unused;
 
                 const ty_nav = air.data(air.inst_index).ty_nav;
-                if (ZigType.fromInterned(ip.getNav(ty_nav.nav).resolved.?.type).isRuntimeFnOrHasRuntimeBits(zcu)) switch (true) {
+                const nav = ip.getNav(ty_nav.nav);
+                if (nav.resolved.?.@"threadlocal" and zcu.comp.config.any_non_single_threaded and
+                    ZigType.fromInterned(nav.resolved.?.type).hasRuntimeBits(zcu))
+                {
+                    // Local-exec TLS: the thread pointer (TPIDR_EL0) holds the start of this
+                    // thread's TLS block, and the variable lies at a link-time constant offset
+                    // inside it. Emitted backward: mrs, add #hi12, lsl #12, add #lo12.
+                    if (isel.target.os.tag != .sb0)
+                        return isel.fail("threadlocal variables are only supported on aarch64-sb0 by this backend", .{});
+                    try isel.nav_relocs.append(gpa, .{
+                        .nav = ty_nav.nav,
+                        .reloc = .{ .label = @intCast(isel.instructions.items.len) },
+                    });
+                    try isel.emit(.add(ptr_ra.x(), ptr_ra.x(), .{ .immediate = 0 }));
+                    try isel.nav_relocs.append(gpa, .{
+                        .nav = ty_nav.nav,
+                        .reloc = .{ .label = @intCast(isel.instructions.items.len) },
+                    });
+                    try isel.emit(.add(ptr_ra.x(), ptr_ra.x(), .{ .shifted_immediate = .{ .immediate = 0, .lsl = .@"12" } }));
+                    try isel.emit(.mrs(ptr_ra.x(), .tpidr_el0));
+                } else if (ZigType.fromInterned(nav.resolved.?.type).isRuntimeFnOrHasRuntimeBits(zcu)) switch (true) {
                     false => {
                         try isel.nav_relocs.append(gpa, .{
                             .nav = ty_nav.nav,
@@ -9648,18 +9737,37 @@ fn narrowShlSat(
 }
 /// The largest integer width with a register part model (`Value.max_parts` 64 bit parts).
 const wide_int_max_bits = 1024;
+/// The largest integer width the big-integer helpers of `lib/compiler_rt/bigint.sig` take. Integers of
+/// 1025..4096 bits have no part model: they live in memory and every operation is a helper call.
+const wide_int_helper_max_bits = 4096;
 
 /// Integers of more than 128 bits have no inline lowering. Their operations call the big-integer helpers of
 /// `lib/compiler_rt/bigint.sig`, which take operands and results as little-endian 64 bit limbs in memory.
-/// Returns the width of `ty` if it is such an integer type of at most 1024 bits, null for any other type,
+/// Returns the width of `ty` if it is such an integer type of at most 4096 bits, null for any other type,
 /// and fails for wider integers.
 fn wideIntBits(isel: *Select, air_tag: Air.Inst.Tag, ty: ZigType) !?u16 {
+    return isel.helperIntBits(air_tag, ty, 128);
+}
+
+/// Like `wideIntBits`, for an operation whose inline lowering stops at `inline_max_bits`.
+fn helperIntBits(isel: *Select, air_tag: Air.Inst.Tag, ty: ZigType, inline_max_bits: u16) !?u16 {
     const zcu = isel.pt.zcu;
     if (!ty.isAbiInt(zcu)) return null;
     const bits = ty.intInfo(zcu).bits;
-    if (bits <= 128) return null;
-    if (bits > wide_int_max_bits) return isel.fail("too big {t} {f}", .{ air_tag, isel.fmtType(ty) });
+    if (bits <= inline_max_bits) return null;
+    if (bits > wide_int_helper_max_bits)
+        return isel.fail("too big {t} {f}: integers wider than {d} bits are not supported by this backend", .{ air_tag, isel.fmtType(ty), wide_int_helper_max_bits });
     return bits;
+}
+
+/// `res = helper(&operand, bits)` of the bit counting helpers: the count comes back in x0.
+fn wideCount(isel: *Select, res_vi: Value.Index, ty: ZigType, name: [*:0]const u8, operand: Air.Inst.Ref) !void {
+    if (!res_vi.isUsed(isel)) return;
+    try isel.beginWideCall(name, res_vi);
+    try isel.wideArgs(res_vi, &.{
+        .{ .address = operand },
+        .{ .imm = ty.intInfo(isel.pt.zcu).bits },
+    });
 }
 
 fn wideSigned(isel: *Select, ty: ZigType) u64 {
@@ -10104,7 +10212,7 @@ fn elemPtr(
             const elem_size_lsb1 = (elem_size - 1) | elem_size;
             if ((elem_size_lsb1 +% 1) & elem_size_lsb1 == 0) {
                 const shift: u6 = @intCast(@ctz(elem_size));
-                const temp_ra = temp_ra: switch (op) {
+                const temp_ra, const free_temp_ra = temp_ra: switch (op) {
                     .add => {
                         const temp_ra = try isel.allocIntReg();
                         errdefer isel.freeReg(temp_ra);
@@ -10112,7 +10220,7 @@ fn elemPtr(
                             .register = temp_ra.x(),
                             .shift = .{ .lsl = shift },
                         } }));
-                        break :temp_ra temp_ra;
+                        break :temp_ra .{ temp_ra, true };
                     },
                     .sub => switch (base_ra) {
                         else => {
@@ -10122,7 +10230,7 @@ fn elemPtr(
                                 .register = temp_ra.x(),
                                 .shift = .{ .lsl = shift },
                             } }));
-                            break :temp_ra temp_ra;
+                            break :temp_ra .{ temp_ra, true };
                         },
                         .zr => {
                             if (shift > 0) try isel.emit(.ubfm(elem_ptr_ra.x(), elem_ptr_ra.x(), .{
@@ -10130,11 +10238,13 @@ fn elemPtr(
                                 .immr = -%shift,
                                 .imms = ~shift,
                             }));
-                            break :temp_ra elem_ptr_ra;
+                            break :temp_ra .{ elem_ptr_ra, false };
                         },
                     },
                 };
-                defer if (temp_ra != elem_ptr_ra) isel.freeReg(temp_ra);
+                // `allocIntReg` may hand out `elem_ptr_ra` itself (its definition just released it): the
+                // flag, not a comparison with `elem_ptr_ra`, says whether the temporary is ours to free.
+                defer if (free_temp_ra) isel.freeReg(temp_ra);
                 try isel.emit(.sub(temp_ra.x(), index_mat.ra.x(), .{ .shifted_register = .{
                     .register = index_mat.ra.x(),
                     .shift = .{ .lsl = @intCast(64 - @clz(elem_size) - shift) },
@@ -12633,7 +12743,9 @@ pub const Value = struct {
                             vi.setParts(isel, @intCast(parts_len));
                             for (0..parts_len) |part_index| _ = vi.addPart(isel, 8 * part_index, 8);
                         } else return error.PartStraddle,
-                        else => return isel.fail("Value.FieldPartIterator.next({f})", .{isel.fmtType(ty)}),
+                        // Wider integers have no register parts: like a large array they stay in
+                        // memory, and their operations are big-integer helper calls on addresses.
+                        else => return error.PartBudgetExceeded,
                     },
                     .ptr_type => |ptr_type| switch (ptr_type.flags.size) {
                         .one, .many, .c => return error.PartStraddle,

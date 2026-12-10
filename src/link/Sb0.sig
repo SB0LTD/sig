@@ -86,6 +86,9 @@ global_asm_labels: std.ArrayList(GlobalAsmLabel),
 /// Base virtual address of the text region. SB0X images are position-relative,
 /// but codegen requires a concrete base for absolute references.
 base_vaddr: u64,
+/// Address of the TLS template (the first thread-local variable) after layout.
+/// A thread-local variable's thread-pointer offset is its address minus this.
+tls_vaddr: u64 = 0,
 /// When true, emit a privileged SB0K kernel image (fixed 64-byte header
 /// immediately followed by the reset/entry code at offset 64) instead of an
 /// SB0X userspace image (header + segment descriptor + payload). The SB0
@@ -172,6 +175,11 @@ const Symbol = struct {
     /// A zero-initialized (`.bss`) symbol that has no node: its `size` bytes are
     /// never materialised, in the mapped file or the link buffer. SB0X only.
     zero_fill: bool = false,
+    /// A `threadlocal` variable (in a multi-threaded build): it lives in each
+    /// thread's TLS block. `.data` TLS symbols form the TLS template; `.bss` TLS
+    /// symbols follow it in the block and have no image bytes at all. Its
+    /// `value` is `tls_vaddr` plus its offset in the block.
+    tls: bool = false,
 };
 
 /// AArch64 relocation kinds this backend resolves in-place. These map 1:1 to
@@ -187,6 +195,11 @@ pub const RelocKind = enum {
     ldst_abs_lo12,
     /// 64-bit absolute address.
     abs64,
+    /// `add xR, xR, #imm, lsl #12`: bits 12..23 of a thread-local variable's
+    /// offset from the thread pointer (local-exec TLS).
+    tprel_hi12,
+    /// `add xR, xR, #imm`: bits 0..11 of that offset.
+    tprel_lo12,
 };
 
 const Reloc = struct {
@@ -493,6 +506,7 @@ fn updateNavInner(
     const si = try sb0.navSymbol(nav_index);
     const align_ip = nav.resolved.?.@"align";
     const alignment: Alignment = if (align_ip == .none) .@"8" else .fromIp(align_ip);
+    si.ptr(sb0).tls = nav.resolved.?.@"threadlocal" and sb0.base.comp.config.any_non_single_threaded;
     // A userspace global whose initial value is all zero bytes (or undefined)
     // is zero-fill: record its size and leave the bytes unmaterialised, so a
     // large zeroed buffer costs neither link memory nor link time.
@@ -1466,6 +1480,7 @@ fn flushInner(sb0: *Sb0, arena: Allocator, tid: Zcu.PerThread.Id) Error!void {
         if (sym.node == .none) continue; // extern/unresolved: no body to place
         if (entry_si) |esi| if (@intFromEnum(esi) == i) continue; // placed first
         if (split and !sym.kind.isRx()) continue; // RW syms placed in pass B
+        if (sym.tls) continue; // the TLS block is laid out below
         cursor = sym.alignment.forward(cursor);
         sym.value = cursor;
         sym.defined = true;
@@ -1482,8 +1497,45 @@ fn flushInner(sb0: *Sb0, arena: Allocator, tid: Zcu.PerThread.Id) Error!void {
     if (split) {
         cursor = Sb0Format.alignForward(sb0.base_vaddr + rx_size, Sb0Format.SB0X_PAGE_SIZE);
         rw_vaddr = cursor;
+    }
+    // The TLS template: initialized thread-local variables, contiguous, at the
+    // start of the RW region (SB0X) or after the code (SB0K). The system copies
+    // it to the start of every thread's TLS block, and zero-fills the
+    // thread-local `.bss` after it, which takes no image bytes at all. The
+    // thread pointer (TPIDR_EL0) holds the block's start; the block's alignment
+    // is 16, the most a thread-local variable may ask for.
+    var tls_template_size: u64 = 0;
+    var tls_bss_size: u64 = 0;
+    {
+        cursor = Alignment.@"16".forward(cursor);
+        sb0.tls_vaddr = cursor;
         for (sb0.syms.items, 0..) |*sym, i| {
-            if (i == 0 or sym.node == .none or sym.kind != .data) continue;
+            if (i == 0 or !sym.tls or sym.node == .none or sym.kind != .data) continue;
+            if (sym.alignment.compare(.gt, .@"16"))
+                return diags.fail("threadlocal variable aligned above 16 bytes is not supported on SB0", .{});
+            cursor = sym.alignment.forward(cursor);
+            sym.value = cursor;
+            sym.defined = true;
+            cursor += sym.size;
+        }
+        tls_template_size = cursor - sb0.tls_vaddr;
+        var tls_end = cursor;
+        for (sb0.syms.items, 0..) |*sym, i| {
+            if (i == 0 or !sym.tls or sym.kind != .bss or (sym.node == .none and !sym.zero_fill)) continue;
+            if (sym.alignment.compare(.gt, .@"16"))
+                return diags.fail("threadlocal variable aligned above 16 bytes is not supported on SB0", .{});
+            tls_end = sym.alignment.forward(tls_end);
+            sym.value = tls_end;
+            sym.defined = true;
+            tls_end += sym.size;
+        }
+        tls_bss_size = tls_end - cursor;
+        if (tls_template_size + tls_bss_size >= 1 << 24)
+            return diags.fail("SB0 TLS block of {d} bytes exceeds the 16 MiB local-exec range", .{tls_template_size + tls_bss_size});
+    }
+    if (split) {
+        for (sb0.syms.items, 0..) |*sym, i| {
+            if (i == 0 or sym.node == .none or sym.kind != .data or sym.tls) continue;
             cursor = sym.alignment.forward(cursor);
             sym.value = cursor;
             sym.defined = true;
@@ -1491,7 +1543,7 @@ fn flushInner(sb0: *Sb0, arena: Allocator, tid: Zcu.PerThread.Id) Error!void {
         }
         rw_data_end = cursor;
         for (sb0.syms.items, 0..) |*sym, i| {
-            if (i == 0 or (sym.node == .none and !sym.zero_fill) or sym.kind != .bss) continue;
+            if (i == 0 or (sym.node == .none and !sym.zero_fill) or sym.kind != .bss or sym.tls) continue;
             cursor = sym.alignment.forward(cursor);
             sym.value = cursor;
             sym.defined = true;
@@ -1522,6 +1574,16 @@ fn flushInner(sb0: *Sb0, arena: Allocator, tid: Zcu.PerThread.Id) Error!void {
     if (sb0.options.linker_script) |script_path| {
         try sb0.defineLinkerScriptSymbols(arena, script_path, cursor, tid);
     }
+
+    // 0b3. TLS layout symbols, for a freestanding image that sets up its own
+    //      thread pointer (an SB0K kernel; SB0X images get the header fields):
+    //      `__sb0_tls_start` is the template's address, and the addresses of
+    //      `__sb0_tls_template_size` and `__sb0_tls_bss_size` are those sizes.
+    try sb0.defineSyntheticSymbols(tid, &.{
+        .{ "__sb0_tls_start", sb0.tls_vaddr },
+        .{ "__sb0_tls_template_size", tls_template_size },
+        .{ "__sb0_tls_bss_size", tls_bss_size },
+    });
 
     // 0c. Now that definitions have final addresses, bind each referenced
     //     global/extern symbol (which has no body node of its own) to an
@@ -1637,6 +1699,7 @@ fn flushInner(sb0: *Sb0, arena: Allocator, tid: Zcu.PerThread.Id) Error!void {
     for (sb0.syms.items, 0..) |*sym, i| {
         if (i == 0 or sym.node == .none) continue;
         if (split and sym.kind == .bss) continue; // zero, and beyond the file-backed span
+        if (sym.tls and sym.kind == .bss) continue; // in each thread's TLS block only
         const ni = sym.node.unwrap().?;
         const bytes = ni.sliceConst(&sb0.mf);
         const off: usize = @intCast(sym.value - sb0.base_vaddr);
@@ -1672,6 +1735,9 @@ fn flushInner(sb0: *Sb0, arena: Allocator, tid: Zcu.PerThread.Id) Error!void {
         .rw_vaddr = if (split) rw_vaddr - sb0.base_vaddr else 0,
         .rw_file_size = rw_data_size,
         .rw_mem_size = rw_mem_size,
+        .tls_offset = sb0.tls_vaddr - sb0.base_vaddr,
+        .tls_template_size = tls_template_size,
+        .tls_bss_size = tls_bss_size,
     });
 
     // Optional: emit a textual assembly listing (`-femit-asm`). The listing is
@@ -1803,6 +1869,46 @@ fn applyReloc(sb0: *Sb0, image: []u8, reloc: Reloc, site_vaddr: u64, diags: anyt
             if (site_off + 8 > image.len) return;
             Sb0Format.writeU64LE(image[site_off..][0..8], @bitCast(target_vaddr));
         },
+        .tprel_hi12, .tprel_lo12 => {
+            if (!target_sym.tls) {
+                sb0.overflow(diags, reloc, site_vaddr, target_vaddr);
+                return;
+            }
+            const offset: u64 = @bitCast(target_vaddr - @as(i64, @intCast(sb0.tls_vaddr)));
+            if (offset >= 1 << 24) {
+                sb0.overflow(diags, reloc, site_vaddr, target_vaddr);
+                return;
+            }
+            aarch64.writeAddImmInst(@truncate(if (reloc.kind == .tprel_hi12) offset >> 12 else offset), image[site_off..][0..4]);
+        },
+    }
+}
+
+/// Define link-time constants by name, for referenced globals and `extern var`s
+/// that nothing else defines (as linker-script symbols are).
+fn defineSyntheticSymbols(sb0: *Sb0, tid: Zcu.PerThread.Id, symbols: []const struct { []const u8, u64 }) !void {
+    for (sb0.globals.keys(), sb0.globals.values()) |name, gsi| {
+        const gsym = gsi.ptr(sb0);
+        if (gsym.node != .none or gsym.defined) continue;
+        for (symbols) |symbol| if (std.mem.eql(u8, name, symbol[0])) {
+            gsym.value = symbol[1];
+            gsym.defined = true;
+        };
+    }
+    if (sb0.navs.count() == 0) return;
+    const zcu = sb0.base.comp.zcu orelse return;
+    const active = zcu.activate(tid);
+    defer active.deactivate();
+    const ip = &active.pt.zcu.intern_pool;
+    var it = sb0.navs.iterator();
+    while (it.next()) |entry| {
+        const nsym = entry.value_ptr.ptr(sb0);
+        if (nsym.node != .none or nsym.defined) continue;
+        const name = ip.getNav(entry.key_ptr.*).name.toSlice(ip);
+        for (symbols) |symbol| if (std.mem.eql(u8, name, symbol[0])) {
+            nsym.value = symbol[1];
+            nsym.defined = true;
+        };
     }
 }
 
@@ -1860,6 +1966,10 @@ const SplitLayout = struct {
     rw_file_size: u64 = 0,
     /// Total RW memory size (data + bss), unpadded.
     rw_mem_size: u64 = 0,
+    /// Offset of the TLS template within `code`, and the TLS block's parts.
+    tls_offset: u64 = 0,
+    tls_template_size: u64 = 0,
+    tls_bss_size: u64 = 0,
 };
 
 fn writeImage(sb0: *Sb0, arena: Allocator, code: []const u8, entry_offset: u64, layout: SplitLayout) Error!void {
@@ -1902,6 +2012,13 @@ fn writeImage(sb0: *Sb0, arena: Allocator, code: []const u8, entry_offset: u64, 
             .segment_count = 2,
             .image_size = layout.rw_vaddr + rw_mem,
             .stack_size = sb0.base.stack_size,
+            // A file offset: the template lies in the RW segment's file bytes.
+            .tls_template_offset = if (layout.tls_template_size == 0)
+                0
+            else
+                @intCast(rw_file_off + (layout.tls_offset - layout.rw_vaddr)),
+            .tls_template_size = @intCast(layout.tls_template_size),
+            .tls_bss_size = @intCast(layout.tls_bss_size),
         });
         _ = Sb0Format.encodeSegment(out[Sb0Format.SB0X_HEADER_SIZE..], .{
             .file_offset = @intCast(rx_file_off),
@@ -1936,6 +2053,8 @@ fn writeImage(sb0: *Sb0, arena: Allocator, code: []const u8, entry_offset: u64, 
             .segment_count = 1,
             .image_size = Sb0Format.alignForward(@intCast(total), Sb0Format.SB0X_PAGE_SIZE),
             .stack_size = sb0.base.stack_size,
+            // Only thread-local `.bss` can be here: initialized data makes an RW segment.
+            .tls_bss_size = @intCast(layout.tls_bss_size),
         });
         const meta = Sb0Format.payloadOffset(1);
         _ = Sb0Format.encodeSegment(out[Sb0Format.SB0X_HEADER_SIZE..], .{

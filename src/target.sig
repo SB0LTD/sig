@@ -122,6 +122,9 @@ pub fn defaultSingleThreaded(target: *const std.Target) bool {
         .wasm32, .wasm64 => return true,
         else => {},
     }
+    // SB0 programs opt in to threads (and so to a TLS block at TPIDR_EL0) with
+    // `-fno-single-threaded`; freestanding SB0K images run without a thread pointer.
+    if (target.os.tag == .sb0) return true;
     return false;
 }
 
@@ -460,6 +463,10 @@ pub fn canBuildLibUbsanRt(target: *const std.Target) enum { no, yes, llvm_only, 
         .nvptx, .nvptx64 => return .no,
         else => {},
     }
+    // SB0 images link only self-hosted code (no LLVM backend, no libc): a separately built
+    // libubsan would come from LLVM and need memcpy/memset/__udivti3 from a libc. SB0 programs are
+    // Sig, so `-fsanitize-c` checks of C code there trap instead of calling the runtime.
+    if (target.os.tag == .sb0) return .no;
     return switch (zigBackend(target, false)) {
         .stage2_wasm => .yes,
         .stage2_x86_64 => .yes,
@@ -869,9 +876,10 @@ pub fn supportsTailCall(target: *const std.Target, backend: std.lang.CompilerBac
 }
 
 pub fn supportsThreads(target: *const std.Target, backend: std.lang.CompilerBackend) bool {
-    _ = target;
     return switch (backend) {
-        .stage2_aarch64 => false,
+        // SB0 threads keep thread-local variables in a TLS block at TPIDR_EL0
+        // (local-exec, laid out by the SB0 linker). Other targets have no TLS model here.
+        .stage2_aarch64 => target.os.tag == .sb0,
         .stage2_loongarch => false,
         else => true,
     };

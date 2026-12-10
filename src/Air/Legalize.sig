@@ -163,6 +163,9 @@ pub const Feature = enum {
     /// Replace `int_cast_safe` with an explicit safety check which `call`s the panic function on failure.
     /// Not compatible with `scalarize_int_cast_safe`.
     expand_int_cast_safe,
+    /// Like `expand_int_cast_safe`, but only where the source or destination integer is wider than
+    /// 64 bits (a backend that selects the narrow checks itself).
+    expand_wide_int_cast_safe,
     /// Replace `int_from_float_safe` with an explicit safety check which `call`s the panic function on failure.
     /// Not compatible with `scalarize_int_from_float_safe`.
     expand_int_from_float_safe,
@@ -664,7 +667,9 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
                     continue :inst l.replaceInst(inst, .block, payload);
                 }
             },
-            .int_cast_safe => if (l.features.has(.expand_int_cast_safe)) {
+            .int_cast_safe => if (l.features.has(.expand_int_cast_safe) or
+                (l.features.has(.expand_wide_int_cast_safe) and l.intCastSafeIsWide(inst)))
+            {
                 assert(!l.features.has(.scalarize_int_cast_safe)); // it doesn't make sense to do both
                 if (try l.safeIntcastBlockPayload(inst)) |payload| {
                     continue :inst l.replaceInst(inst, .block, payload);
@@ -3821,6 +3826,25 @@ fn addExtra(l: *Legalize, comptime Extra: type, extra: Extra) Error!u32 {
         else => @compileError(@typeName(field_type)),
     });
     return @intCast(l.air_extra.items.len);
+}
+
+fn intCastSafeIsWide(l: *Legalize, inst: Air.Inst.Index) bool {
+    const zcu = l.pt.zcu;
+    const ty_op = l.air_instructions.items(.data)[@backingInt(inst)].ty_op;
+    const dst_ty = ty_op.ty;
+    const src_ty = l.typeOf(ty_op.operand);
+    if (dst_ty.isVector(zcu)) return false;
+    const dst_bits = switch (dst_ty.zigTypeTag(zcu)) {
+        .int => dst_ty.intInfo(zcu).bits,
+        .@"enum" => dst_ty.intInfo(zcu).bits,
+        else => return false,
+    };
+    const src_bits = switch (src_ty.zigTypeTag(zcu)) {
+        .int => src_ty.intInfo(zcu).bits,
+        .@"enum" => src_ty.intInfo(zcu).bits,
+        else => return false,
+    };
+    return dst_bits > 64 or src_bits > 64;
 }
 
 fn addBlockBody(l: *Legalize, body: []const Air.Inst.Index) Error!u32 {

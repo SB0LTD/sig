@@ -34,6 +34,9 @@ pub fn legalizeFeatures(_: *const std.Target) *const Air.Legalize.Features {
         .expand_tag_name,
         // `@memset` of elements that are not 1, 2, 4 or 8 bytes is a loop of element stores.
         .expand_memset_elem,
+        // `@intCast` with a safety check between integers wider than 64 bits (compiler_rt's
+        // f80/f128 helpers in safe modes) is a range comparison, a panic and a plain `int_cast`.
+        .expand_wide_int_cast_safe,
     });
 }
 

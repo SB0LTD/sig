@@ -31,6 +31,8 @@ PROBES=(
 )
 for entry in "${PROBES[@]}"; do
   IFS='|' read -r name source marker modes limit <<<"$entry"
+  # SB0_PROBES="name name ..." runs only those probes (and skips the negative test).
+  if [[ -n "${SB0_PROBES:-}" && " $SB0_PROBES " != *" $name "* ]]; then continue; fi
   modes="${modes:-ReleaseSafe ReleaseSmall}"
   limit="${limit:-8}"
   for mode in $modes; do
@@ -92,6 +94,8 @@ print(f'native backend probe passed: {path}')
 PY
   done
 done
+
+if [[ -n "${SB0_PROBES:-}" ]]; then exit 0; fi
 
 # Vectors are not supported by the aarch64-sb0 backend: `@mulWithOverflow` of vectors has to be rejected
 # with a diagnostic (compiler exit status 1 and an error line naming the vector type), not crash the compiler.

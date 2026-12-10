@@ -1,13 +1,15 @@
 //! Width-generic big-integer helpers for backends without inline lowerings of integers wider than 128
 //! bits (the aarch64 backend lowers `add`, `sub`, `mul`, bitwise operations, shifts, division, comparison,
-//! integer casts and the `*_with_overflow` operations of 129..1024 bit integers to calls of these functions).
+//! integer casts, the `*_with_overflow` operations, saturating arithmetic, `@min`/`@max`, `@abs`, `@clz`,
+//! `@ctz`, `@popCount` and `@bitReverse` of 129..4096 bit integers to calls of these functions, and the
+//! saturating operations and `@popCount` of 65..128 bit integers too).
 //!
 //! Operands and results are `bits`-bit integers stored as `(bits + 63) / 64` little-endian `u64` limbs in
 //! caller-owned memory (the stack slots of the compiler's values). Only those limbs are read and written;
 //! the padding that the ABI size of such a type may add is never touched. The bits of the top limb above
 //! `bits` are ignored on input and written as the sign extension (`signed != 0`) or zero extension of the
-//! value on output. There is no allocator and no recursion; scratch space is a fixed `[16]u64` on the stack,
-//! which bounds `bits` to 1024.
+//! value on output. There is no allocator and no recursion; scratch space is a fixed `[64]u64` on the stack,
+//! which bounds `bits` to 4096 (the backend refuses wider integers with a diagnostic).
 //!
 //! Division reuses the Knuth algorithm D of `udivmodei4.sig` (through a 32 bit limb view of these buffers).
 const std = @import("std");
@@ -40,14 +42,26 @@ comptime {
     symbol(&__suboei4, "__suboei4");
     symbol(&__umuloei4, "__umuloei4");
     symbol(&__muloei4, "__muloei4");
+    symbol(&__addsatei4, "__addsatei4");
+    symbol(&__subsatei4, "__subsatei4");
+    symbol(&__mulsatei4, "__mulsatei4");
+    symbol(&__shlsatei4, "__shlsatei4");
+    symbol(&__maxei4, "__maxei4");
+    symbol(&__minei4, "__minei4");
+    symbol(&__absei4, "__absei4");
+    symbol(&__clzei4, "__clzei4");
+    symbol(&__ctzei4, "__ctzei4");
+    symbol(&__popcountei4, "__popcountei4");
+    symbol(&__bitreverseei4, "__bitreverseei4");
 }
 
 comptime {
     if (builtin.cpu.arch.endian() != .little) @compileError("bigint.sig: the 32 bit limb view of the division requires little endian");
 }
 
-/// The largest supported integer is 1024 bits.
-const max_limbs = 16;
+/// The largest supported integer is 4096 bits.
+pub const max_bits = 64 * max_limbs;
+const max_limbs = 64;
 const Limbs = [max_limbs]u64;
 
 inline fn limbCount(bits: u32) usize {
@@ -617,6 +631,174 @@ pub fn __muloei4(res: [*]u64, a: [*]const u64, b: [*]const u64, bits: u32, flag:
     if (order > 0 or (order == 0 and !negative_result)) overflowed = true;
     flag.* = @intFromBool(overflowed);
     write(res, &wrapped, bits, true);
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Saturating arithmetic: `(res, a, b, bits, signed)`. A result that does not fit `bits` bits becomes the
+// bound of the type on the side it left the range.
+
+/// `x` = the largest (`negative` false) or smallest value of the `bits`-bit integer type.
+fn bound(x: *Limbs, bits: u32, signed: bool, negative: bool) void {
+    const n = limbCount(bits);
+    for (0..n) |i| x[i] = if (negative) 0 else ~@as(u64, 0);
+    if (signed) {
+        // The sign bit is set for the minimum and clear for the maximum.
+        const top: u6 = @intCast(topBits(bits) - 1);
+        const sign = @as(u64, 1) << top;
+        if (negative) x[n - 1] |= sign else x[n - 1] &= ~sign;
+    }
+    // Bits above `bits` are rewritten by `write`.
+}
+
+fn readSign(p: [*]const u64, bits: u32) bool {
+    const shift: u6 = @intCast(topBits(bits) - 1);
+    return ((p[limbCount(bits) - 1] >> shift) & 1) != 0;
+}
+
+pub fn __addsatei4(res: [*]u64, a: [*]const u64, b: [*]const u64, bits: u32, signed: u32) callconv(.c) void {
+    @setRuntimeSafety(compiler_rt.test_safety);
+    const a_negative = signed != 0 and readSign(a, bits);
+    var flag: c_int = 0;
+    if (signed != 0) __addoei4(res, a, b, bits, &flag) else __uaddoei4(res, a, b, bits, &flag);
+    if (flag == 0) return;
+    var r: Limbs = undefined;
+    bound(&r, bits, signed != 0, a_negative);
+    write(res, &r, bits, signed != 0);
+}
+
+pub fn __subsatei4(res: [*]u64, a: [*]const u64, b: [*]const u64, bits: u32, signed: u32) callconv(.c) void {
+    @setRuntimeSafety(compiler_rt.test_safety);
+    const a_negative = signed != 0 and readSign(a, bits);
+    var flag: c_int = 0;
+    if (signed != 0) __suboei4(res, a, b, bits, &flag) else __usuboei4(res, a, b, bits, &flag);
+    if (flag == 0) return;
+    var r: Limbs = undefined;
+    // Unsigned: below zero. Signed: away from the sign of `a`.
+    bound(&r, bits, signed != 0, signed == 0 or a_negative);
+    write(res, &r, bits, signed != 0);
+}
+
+pub fn __mulsatei4(res: [*]u64, a: [*]const u64, b: [*]const u64, bits: u32, signed: u32) callconv(.c) void {
+    @setRuntimeSafety(compiler_rt.test_safety);
+    const negative = signed != 0 and readSign(a, bits) != readSign(b, bits);
+    var flag: c_int = 0;
+    if (signed != 0) __muloei4(res, a, b, bits, &flag) else __umuloei4(res, a, b, bits, &flag);
+    if (flag == 0) return;
+    var r: Limbs = undefined;
+    bound(&r, bits, signed != 0, negative);
+    write(res, &r, bits, signed != 0);
+}
+
+/// `(res, a, amount, bits, signed)`: `a <<| amount` for any amount.
+pub fn __shlsatei4(res: [*]u64, a: [*]const u64, amount: u64, bits: u32, signed: u32) callconv(.c) void {
+    @setRuntimeSafety(compiler_rt.test_safety);
+    var x: Limbs = undefined;
+    read(&x, a, bits, signed != 0);
+    const n = limbCount(bits);
+    if (isZero(&x, n)) return write(res, &x, bits, signed != 0);
+    const negative = signed != 0 and isNegative(&x, n);
+    var overflowed = amount >= bits;
+    if (!overflowed) {
+        const shift: u32 = @intCast(amount);
+        var shifted: Limbs = undefined;
+        __shlei4(&shifted, &x, shift, bits, signed);
+        // The shift kept the value iff shifting back gives the operand.
+        var back: Limbs = undefined;
+        shiftRight(&back, &shifted, shift, bits, signed != 0);
+        for (0..n) |i| if (back[i] != x[i]) {
+            overflowed = true;
+        };
+        if (!overflowed) return write(res, &shifted, bits, signed != 0);
+    }
+    var r: Limbs = undefined;
+    bound(&r, bits, signed != 0, negative);
+    write(res, &r, bits, signed != 0);
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// `@max`, `@min` and `@abs`.
+
+pub fn __maxei4(res: [*]u64, a: [*]const u64, b: [*]const u64, bits: u32, signed: u32) callconv(.c) void {
+    @setRuntimeSafety(compiler_rt.test_safety);
+    const pick = if (__cmpei4(a, b, bits, signed, 3) != 0) a else b;
+    var r: Limbs = undefined;
+    read(&r, pick, bits, signed != 0);
+    write(res, &r, bits, signed != 0);
+}
+
+pub fn __minei4(res: [*]u64, a: [*]const u64, b: [*]const u64, bits: u32, signed: u32) callconv(.c) void {
+    @setRuntimeSafety(compiler_rt.test_safety);
+    const pick = if (__cmpei4(a, b, bits, signed, 1) != 0) a else b;
+    var r: Limbs = undefined;
+    read(&r, pick, bits, signed != 0);
+    write(res, &r, bits, signed != 0);
+}
+
+/// `(res, a, bits, signed)`: the magnitude of `a` as an unsigned `bits`-bit integer.
+pub fn __absei4(res: [*]u64, a: [*]const u64, bits: u32, signed: u32) callconv(.c) void {
+    @setRuntimeSafety(compiler_rt.test_safety);
+    var x: Limbs = undefined;
+    read(&x, a, bits, signed != 0);
+    const n = limbCount(bits);
+    if (signed != 0 and isNegative(&x, n)) negate(&x, n);
+    write(res, &x, bits, false);
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Bit counts: `(a, bits) -> count`, of the `bits`-bit pattern of `a`.
+
+pub fn __clzei4(a: [*]const u64, bits: u32) callconv(.c) u32 {
+    @setRuntimeSafety(compiler_rt.test_safety);
+    var x: Limbs = undefined;
+    read(&x, a, bits, false);
+    const n = limbCount(bits);
+    // `read` zero-extends the top limb, so its count includes the bits above `bits`.
+    const extension = 64 * @as(u32, @intCast(n)) - bits;
+    var above: u32 = 0;
+    var i = n;
+    while (i > 0) {
+        i -= 1;
+        if (x[i] != 0) return above + @clz(x[i]) - extension;
+        above += 64;
+    }
+    return bits;
+}
+
+pub fn __ctzei4(a: [*]const u64, bits: u32) callconv(.c) u32 {
+    @setRuntimeSafety(compiler_rt.test_safety);
+    var x: Limbs = undefined;
+    read(&x, a, bits, false);
+    for (0..limbCount(bits)) |i| {
+        if (x[i] != 0) return 64 * @as(u32, @intCast(i)) + @ctz(x[i]);
+    }
+    return bits;
+}
+
+pub fn __popcountei4(a: [*]const u64, bits: u32) callconv(.c) u32 {
+    @setRuntimeSafety(compiler_rt.test_safety);
+    var x: Limbs = undefined;
+    read(&x, a, bits, false);
+    var count: u32 = 0;
+    for (0..limbCount(bits)) |i| count += @popCount(x[i]);
+    return count;
+}
+
+/// `(res, a, bits, signed)`: the `bits`-bit pattern of `a` in reverse order.
+pub fn __bitreverseei4(res: [*]u64, a: [*]const u64, bits: u32, signed: u32) callconv(.c) void {
+    @setRuntimeSafety(compiler_rt.test_safety);
+    var x: Limbs = undefined;
+    read(&x, a, bits, false);
+    const n = limbCount(bits);
+    var r: Limbs = undefined;
+    for (0..n) |i| r[i] = 0;
+    var bit: u32 = 0;
+    while (bit < bits) : (bit += 1) {
+        if ((x[bit / 64] >> @intCast(bit % 64)) & 1 != 0) {
+            const to = bits - 1 - bit;
+            r[to / 64] |= @as(u64, 1) << @intCast(to % 64);
+        }
+    }
+    write(res, &r, bits, signed != 0);
 }
 
 test {

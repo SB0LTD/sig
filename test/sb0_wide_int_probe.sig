@@ -14,6 +14,12 @@
 //! compare images, so the code under test never judges itself. The same file runs as a host `test`
 //! (published Sig 0.6.3, LLVM arithmetic on the same operations), which validates the reference.
 //!
+//! Integers of 1025...4096 bits (u1600, i1664: ZPM's `ColumnMask` of 1600 columns) have no register
+//! part model and live in memory; they run the same checks. `runMore` covers the operations that had
+//! no wide selection at all: `+|`, `-|`, `*|`, `<<|`, `@max`, `@min`, `@abs`, `@clz`, `@ctz`, `@popCount`
+//! and `@bitReverse` of 65...1664 bit integers (`*|` of u128 was `too big mul_sat u128`, `@popCount` of
+//! u128 and `@clz`/`@ctz` of u256/u512 were `too big`).
+//!
 //! Also covered: operands that are constants or the same value on both sides, every consumer of the
 //! overflow tuples (whole tuple through a `noinline` return, value only, flag only), a decimal digit
 //! extraction loop on a u512 (10^k for k <= 150, `% 10`, `/ 10`) and a `[N]u1024` table read with by-value
@@ -825,10 +831,124 @@ fn runTable() void {
 }
 
 // ---- driver --------------------------------------------------------------------------------------
-const types = .{ u129, u192, i192, u256, i256, u320, u512, i512, u1024, i1024 };
+const types = .{ u129, u192, i192, u256, i256, u320, u512, i512, u1024, i1024, u1600, i1664 };
+const more_types = .{ u65, i100, u128, i128, u129, i192, u256, u512, i512, u1024, u1600, i1664 };
+
+fn MoreOps(comptime T: type) type {
+    const bits = @typeInfo(T).int.bits;
+    return struct {
+        const U = @Int(.unsigned, bits);
+        const Shift = std.math.Log2Int(U);
+        noinline fn addSat(a: T, b: T) T {
+            return a +| b;
+        }
+        noinline fn subSat(a: T, b: T) T {
+            return a -| b;
+        }
+        noinline fn mulSat(a: T, b: T) T {
+            return a *| b;
+        }
+        noinline fn shlSat(a: T, k: Shift) T {
+            return a <<| k;
+        }
+        noinline fn max(a: T, b: T) T {
+            return @max(a, b);
+        }
+        noinline fn min(a: T, b: T) T {
+            return @min(a, b);
+        }
+        noinline fn abs(a: T) U {
+            return @abs(a);
+        }
+        noinline fn clz(a: T) usize {
+            return @clz(a);
+        }
+        noinline fn ctz(a: T) usize {
+            return @ctz(a);
+        }
+        noinline fn popCount(a: T) usize {
+            return @popCount(a);
+        }
+        noinline fn bitReverse(a: T) T {
+            return @bitReverse(a);
+        }
+    };
+}
+
+/// The saturating result of the exact (unwrapped) value `x`.
+fn clamp(comptime R: type, x: R.Limbs) R.Limbs {
+    if (R.fits(x)) return x;
+    const negative = (x[R.n - 1] >> 31) != 0;
+    const signed = R.isNegative(edgeOperand(R, 4));
+    if (negative) return if (signed) edgeOperand(R, 4) else @splat(0);
+    return if (signed) edgeOperand(R, 3) else edgeOperand(R, 2);
+}
+
+/// `a << amount` over all the limbs, without cutting it to the type.
+fn exactShiftLeft(comptime R: type, a: R.Limbs, amount: usize) R.Limbs {
+    var r: R.Limbs = @splat(0);
+    const limbs = amount / 32;
+    const shift: u5 = @intCast(amount % 32);
+    var i: usize = limbs;
+    while (i < R.n) : (i += 1) {
+        const src = i - limbs;
+        var v: u32 = a[src] << shift;
+        if (shift != 0 and src > 0) v |= a[src - 1] >> @intCast(32 - @as(u6, shift));
+        r[i] = v;
+    }
+    return r;
+}
+
+fn patternBit(x: []const u32, index: usize) bool {
+    return (x[index / 32] >> @intCast(index % 32)) & 1 != 0;
+}
+
+/// Saturating arithmetic, `@max`, `@min`, `@abs` and the bit counts of `T`.
+fn runMore(comptime T: type) void {
+    const info = @typeInfo(T).int;
+    const bits = info.bits;
+    const signed = info.signedness == .signed;
+    const R = Ref(bits, signed);
+    const UR = Ref(bits, false);
+    const O = MoreOps(T);
+    const name = @typeName(T);
+    var op_failed = [_]bool{false} ** 48;
+    var pair: usize = 0;
+    while (pair < total_pairs) : (pair += 1) {
+        const pair_operands = operands(R, pair);
+        const xa = pair_operands[0];
+        const xb = pair_operands[1];
+        const a = valueOf(R, T, xa);
+        const b = valueOf(R, T, xb);
+        const amount: usize = if (pair < edge_pairs) (pair * 7) % bits else nextRandom() % bits;
+        var index: usize = 0;
+        check(R, T, name, "add_sat", &op_failed, &index, sameImage(R, T, O.addSat(a, b), clamp(R, R.add(xa, xb))));
+        check(R, T, name, "sub_sat", &op_failed, &index, sameImage(R, T, O.subSat(a, b), clamp(R, R.sub(xa, xb))));
+        check(R, T, name, "mul_sat", &op_failed, &index, sameImage(R, T, O.mulSat(a, b), clamp(R, R.mul(xa, xb))));
+        check(R, T, name, "shl_sat", &op_failed, &index, sameImage(R, T, O.shlSat(a, @intCast(amount)), clamp(R, exactShiftLeft(R, xa, amount))));
+        const ord = R.order(xa, xb);
+        check(R, T, name, "max", &op_failed, &index, sameImage(R, T, O.max(a, b), if (ord >= 0) xa else xb));
+        check(R, T, name, "min", &op_failed, &index, sameImage(R, T, O.min(a, b), if (ord <= 0) xa else xb));
+        const magnitude = if (R.isNegative(xa)) R.negate(xa) else xa;
+        check(R, T, name, "abs", &op_failed, &index, sameImage(UR, O.U, O.abs(a), magnitude));
+        var leading: usize = 0;
+        while (leading < bits and !patternBit(&xa, bits - 1 - leading)) leading += 1;
+        var trailing: usize = 0;
+        while (trailing < bits and !patternBit(&xa, trailing)) trailing += 1;
+        var ones: usize = 0;
+        for (0..bits) |i| ones += @intFromBool(patternBit(&xa, i));
+        check(R, T, name, "clz", &op_failed, &index, O.clz(a) == leading);
+        check(R, T, name, "ctz", &op_failed, &index, O.ctz(a) == trailing);
+        check(R, T, name, "popcount", &op_failed, &index, O.popCount(a) == ones);
+        var reversed: R.Limbs = @splat(0);
+        for (0..bits) |i| if (patternBit(&xa, i)) setBit(R, &reversed, bits - 1 - i);
+        check(R, T, name, "bit_reverse", &op_failed, &index, sameImage(R, T, O.bitReverse(a), reversed));
+    }
+}
 
 fn runAll() void {
     inline for (types) |T| runType(T);
+    inline for (more_types) |T| runMore(T);
     run128(u128);
     run128(i128);
     // widening from and narrowing to small types
@@ -853,6 +973,15 @@ fn runAll() void {
     castWide(i192, i512);
     castWide(i129, i256);
     castWide(i320, i1024);
+    // to and from the integers without a register part model
+    castFrom(u1600, u64);
+    castFrom(u1600, u128);
+    castFrom(u1600, u512);
+    castFrom(i1664, i64);
+    castFrom(i1664, i1024);
+    castWide(u64, u1600);
+    castWide(u1024, u1600);
+    castWide(i129, i1664);
     runDecimal();
     runTable();
 }
