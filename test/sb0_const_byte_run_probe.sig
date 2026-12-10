@@ -1,9 +1,10 @@
 //! Native executable regression for aarch64-sb0: byte-sized aggregate constants (`[N]u8` with
-//! undefined elements, `[N]i8` with negative elements, a repeated element) materialized as one
-//! multi-byte word. The byte-run fast path read `.int.storage.u64` off every element key: an
+//! undefined elements, `[N]i8` with negative elements, `[N]enum(u8)`, `[N]bool`, repeated
+//! elements) materialized as one multi-byte word. The byte-run fast path read `.int.storage.u64` off every element key: an
 //! undefined element embedded a byte of unrelated InternPool state (RAMSQL's SB0X image changed
 //! with the compiler's thread count), and `.i64` storage was read through the wrong field.
-//! Undefined bytes now read as 0xaa (or are not stored at all), never another byte.
+//! Undefined bytes now read as 0xaa (or are not stored at all), never another byte: each case
+//! scrubs the stack first, so a byte of compiler state shows up as a nonzero, non-0xaa value.
 //!
 //! Build with -target aarch64-sb0 --script test/sb0_runner.ld and boot on QEMU virt.
 //! Success is the runtime marker SB0-CONSTBYTE-PASS; every mismatch prints SB0-CONSTBYTE-FAIL <case>.
@@ -45,9 +46,7 @@ fn park() noreturn {
 }
 
 var failures: usize = 0;
-var sink6: [6]u8 = @splat(0);
-var sink8: [8]u8 = @splat(0);
-var sinki: [4]i8 = @splat(0);
+var sink: [16]u8 = @splat(0);
 
 fn check(ok: bool, name: []const u8) void {
     if (ok) return;
@@ -56,8 +55,8 @@ fn check(ok: bool, name: []const u8) void {
     write(name);
     write("\n");
 }
-/// An undefined byte is either left untouched (the sink starts zeroed) or filled with 0xaa; any
-/// other value is a byte of compiler state.
+/// An undefined byte is either not stored (the stack was scrubbed to zero) or filled with 0xaa;
+/// any other value is a byte of compiler state.
 fn undefOk(byte: u8) bool {
     return byte == 0 or byte == 0xaa;
 }
@@ -65,35 +64,70 @@ fn hex(byte: u8) void {
     const digits = "0123456789abcdef";
     write(&.{ digits[byte >> 4], digits[byte & 15], ' ' });
 }
-fn read(bytes: []const u8, index: usize) u8 {
-    const volatile_bytes: [*]const volatile u8 = @ptrCast(bytes.ptr);
-    return volatile_bytes[index];
+/// Zero the stack the next probe function's frame will occupy.
+noinline fn scrub() void {
+    var area: [1024]u8 = undefined;
+    const out: [*]volatile u8 = @ptrCast(&area);
+    for (0..area.len) |i| out[i] = 0;
+}
+noinline fn take(bytes: [*]const u8, len: usize) void {
+    const input: [*]const volatile u8 = @ptrCast(bytes);
+    for (0..len) |i| sink[i] = input[i];
 }
 
-const Header = struct {
+const Header = extern struct {
     tag: u16 = 0x0102,
     mac: [6]u8 = .{ 0x11, undefined, 0x33, undefined, 0x55, 0x66 },
+    pad: [8]u8 = .{ undefined, 0x22, undefined, undefined, undefined, undefined, 0x77, undefined },
 };
 
-noinline fn storeUndef6() void {
-    sink6 = .{ 0x11, undefined, 0x33, undefined, 0x55, 0x66 };
+// Each initializes a stack local from a constant; the backend materializes the bytes as words.
+noinline fn local6() void {
+    var bytes: [6]u8 = .{ 0x11, undefined, 0x33, undefined, 0x55, 0x66 };
+    take(&bytes, bytes.len);
 }
-noinline fn storeUndef8() void {
-    sink8 = .{ undefined, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, undefined };
+noinline fn local8() void {
+    var bytes: [8]u8 = .{ undefined, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, undefined };
+    take(&bytes, bytes.len);
 }
-noinline fn storeNegative() void {
-    sinki = .{ -1, -2, 3, -128 };
+noinline fn localHeader() void {
+    var header: Header = .{};
+    take(@ptrCast(&header), @sizeOf(Header));
 }
-noinline fn storeRepeated() void {
-    sink6 = @as([6]u8, @splat(0x7e));
+noinline fn localNegative() void {
+    var values: [4]i8 = .{ -1, -2, 3, -128 };
+    take(@ptrCast(&values), values.len);
 }
-noinline fn headerMac() [6]u8 {
-    const header: Header = .{};
-    return header.mac;
+noinline fn localRepeated() void {
+    var bytes: [6]u8 = @splat(0x7e);
+    take(&bytes, bytes.len);
+}
+const Kind = enum(u8) { none = 0, alpha = 3, beta = 0x41, gamma = 0xc8 };
+noinline fn localEnums() void {
+    var kinds: [6]Kind = .{ .alpha, .beta, .none, .gamma, .beta, .alpha };
+    take(@ptrCast(&kinds), kinds.len);
+}
+noinline fn localEnumSplat() void {
+    var kinds: [6]Kind = @splat(.beta);
+    take(@ptrCast(&kinds), kinds.len);
+}
+noinline fn localBools() void {
+    var flags: [6]bool = .{ true, false, true, true, false, true };
+    take(@ptrCast(&flags), flags.len);
 }
 noinline fn negativeWord() u32 {
     const values = [4]i8{ -1, -2, 3, -128 };
     return @bitCast(values);
+}
+
+fn expect(name: []const u8, expected: []const ?u8) void {
+    var ok = true;
+    for (expected, 0..) |want, i| {
+        const got = sink[i];
+        ok = ok and if (want) |byte| got == byte else undefOk(got);
+    }
+    if (!ok) for (expected, 0..) |_, i| hex(sink[i]);
+    check(ok, name);
 }
 
 pub export fn mainNative() callconv(.c) noreturn {
@@ -101,31 +135,32 @@ pub export fn mainNative() callconv(.c) noreturn {
     const n = @intFromPtr(&__bss_end) - @intFromPtr(&__bss_start);
     for (0..n) |i| bytes[i] = 0;
 
-    storeUndef6();
-    check(read(&sink6, 0) == 0x11 and read(&sink6, 2) == 0x33 and read(&sink6, 4) == 0x55 and
-        read(&sink6, 5) == 0x66, "[6]u8 with undefined elements: defined bytes");
-    if (!undefOk(read(&sink6, 1)) or !undefOk(read(&sink6, 3))) {
-        hex(read(&sink6, 1));
-        hex(read(&sink6, 3));
-    }
-    check(undefOk(read(&sink6, 1)) and undefOk(read(&sink6, 3)), "[6]u8 undefined elements are 0 or 0xaa");
-    storeUndef8();
-    check(read(&sink8, 1) == 0x22 and read(&sink8, 4) == 0x55 and read(&sink8, 6) == 0x77,
-        "[8]u8 with undefined ends: defined bytes");
-    if (!undefOk(read(&sink8, 0)) or !undefOk(read(&sink8, 7))) {
-        hex(read(&sink8, 0));
-        hex(read(&sink8, 7));
-    }
-    check(undefOk(read(&sink8, 0)) and undefOk(read(&sink8, 7)), "[8]u8 undefined ends are 0 or 0xaa");
-    storeNegative();
-    const negative: [*]const volatile u8 = @ptrCast(&sinki);
-    check(negative[0] == 0xff and negative[1] == 0xfe and negative[2] == 0x03 and negative[3] == 0x80,
-        "[4]i8 negative elements");
+    scrub();
+    local6();
+    expect("[6]u8 local with undefined elements", &.{ 0x11, null, 0x33, null, 0x55, 0x66 });
+    scrub();
+    local8();
+    expect("[8]u8 local with undefined ends", &.{ null, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, null });
+    scrub();
+    localHeader();
+    expect("struct with undefined byte-array elements", &.{ 0x02, 0x01, 0x11, null, 0x33, null, 0x55, 0x66, null, 0x22, null, null, null, null, 0x77, null });
+    scrub();
+    localNegative();
+    expect("[4]i8 negative elements", &.{ 0xff, 0xfe, 0x03, 0x80 });
     check(negativeWord() == 0x8003feff, "[4]i8 constant as one u32");
-    storeRepeated();
-    check(read(&sink6, 0) == 0x7e and read(&sink6, 5) == 0x7e, "repeated element");
-    const mac = headerMac();
-    check(read(&mac, 0) == 0x11 and read(&mac, 2) == 0x33 and read(&mac, 5) == 0x66, "struct field [6]u8 constant");
+    scrub();
+    localRepeated();
+    expect("repeated element", &.{ 0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e });
+
+    scrub();
+    localEnums();
+    expect("[6]enum(u8) elements", &.{ 3, 0x41, 0, 0xc8, 0x41, 3 });
+    scrub();
+    localEnumSplat();
+    expect("[6]enum(u8) repeated element", &.{ 0x41, 0x41, 0x41, 0x41, 0x41, 0x41 });
+    scrub();
+    localBools();
+    expect("[6]bool elements", &.{ 1, 0, 1, 1, 0, 1 });
 
     if (failures != 0) park();
     write("SB0-CONSTBYTE-PASS\n");
