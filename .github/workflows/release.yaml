@@ -419,7 +419,7 @@ jobs:
 
   build-macos:
     needs: prepare
-    runs-on: macos-26
+    runs-on: macos-latest
     timeout-minutes: 240
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
@@ -674,7 +674,7 @@ jobs:
 
   verify-windows:
     needs: [prepare, build-windows]
-    runs-on: windows-2022
+    runs-on: windows-latest
     timeout-minutes: 45
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
