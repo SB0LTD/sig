@@ -36,6 +36,12 @@ before.
   `debug_print` trap, the generic timer as the monotonic clock, native
   threads, a yielding mutex and condition variable, and process exit. File,
   directory and socket calls report `Unsupported`.
+- **128-bit atomics** (`@atomicLoad`, `@atomicStore`, every `@atomicRmw`
+  operation, `@cmpxchgStrong`/`@cmpxchgWeak` on `u128`/`i128`) call
+  compiler_rt's `__atomic_*_16` functions, which compiler_rt now builds for
+  SB0.
+- `@floatFromInt` and `@intFromFloat` with integers wider than 128 bits, through
+  compiler_rt's `__floateidf`/`__fixdfei` family.
 - `@memset` with elements of any size; `@atomicRmw` with `.Nand`, `.Max` and
   `.Min`; `@call(.never_inline, ...)`; inline assembly with register-pinned
   outputs and inputs (`={x5}`, `{x8}`); the generic timer system registers.
@@ -50,6 +56,16 @@ before.
   (or `sb0_entry`) is refused. Zero-filled data is no longer written into the
   image: it only adds to the segment's memory size, so large static tables no
   longer inflate the file.
+- **The address of an `extern` variable was read from the variable.** Code
+  reaches an extern symbol through a GOT load, and SB0 images have no GOT: the
+  load returned the 8 bytes stored at the symbol, so `&__bss_start` and every
+  linker-defined symbol gave garbage. The linker now relaxes the load to an
+  address computation.
+- **Inline assembly could clobber a live value.** An output pinned to a
+  register (`={x2}`) did not keep that register from values live across the
+  asm, such as a pointer parameter arriving in x2.
+- A failed SB0 link leaves an empty output file instead of the incremental
+  node bytes.
 - `*%` on 65 to 127 bit integers and `@ctz` on 65 to 128 bit integers
   returned wrong results.
 - A compiler crash (infinite recursion, stack overflow) reloading 3, 5, 6 or 7

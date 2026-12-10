@@ -1,6 +1,8 @@
 //! Native executable regression for builtins the aarch64-sb0 backend did not select before Sig 0.6.10:
 //! `@memset` with elements of any size (it took only 1, 2, 4 and 8 byte elements), `@atomicRmw` with
-//! `.Nand`, `.Max` and `.Min` (every width, signed and unsigned), `@call(.never_inline, ...)`, inline
+//! `.Nand`, `.Max` and `.Min` (every width, signed and unsigned), 128-bit atomics (load, store, every
+//! rmw operation and compare-exchange, through compiler_rt), float conversions of integers wider than
+//! 128 bits, `@call(.never_inline, ...)`, inline
 //! assembly with register-pinned outputs and inputs (`={x5}`, `{x3}`, outputs written to variables),
 //! the generic timer registers, and the 4 KiB page size of `std.heap`.
 //!
@@ -166,6 +168,96 @@ fn runAtomics() void {
     runAtomicType(i64, "i64");
 }
 
+// ---- 128-bit atomics (compiler_rt `__atomic_*_16`) ---------------------------------------------------
+fn Atomics128(comptime T: type) type {
+    return struct {
+        noinline fn rmw(comptime op: std.builtin.AtomicRmwOp, p: *T, v: T) T {
+            return @atomicRmw(T, p, op, v, .seq_cst);
+        }
+        noinline fn load(p: *const T) T {
+            return @atomicLoad(T, p, .acquire);
+        }
+        noinline fn store(p: *T, v: T) void {
+            @atomicStore(T, p, v, .release);
+        }
+        noinline fn cas(p: *T, expected: T, new: T) ?T {
+            return @cmpxchgStrong(T, p, expected, new, .seq_cst, .seq_cst);
+        }
+    };
+}
+
+fn wide(comptime T: type) T {
+    const U = @Int(.unsigned, @bitSizeOf(T));
+    return @bitCast(@as(U, nextRandom()) << 64 | nextRandom());
+}
+
+fn runAtomic128Type(comptime T: type, comptime name: []const u8) void {
+    const A = Atomics128(T);
+    const ops = [_]std.builtin.AtomicRmwOp{ .Add, .Sub, .Xor, .And, .Or, .Nand, .Max, .Min, .Xchg };
+    var ok = [_]bool{true} ** (ops.len + 3);
+    for (0..32) |round| {
+        const a = wide(T);
+        const b = if (round % 4 == 0) a else wide(T);
+        var cell: T align(16) = a;
+        inline for (ops, 0..) |op, i| {
+            cell = a;
+            const want: T = switch (op) {
+                .Add => a +% b,
+                .Sub => a -% b,
+                .Xor => a ^ b,
+                .And => a & b,
+                .Or => a | b,
+                .Nand => ~(a & b),
+                .Max => @max(a, b),
+                .Min => @min(a, b),
+                .Xchg => b,
+            };
+            ok[i] = ok[i] and A.rmw(op, &cell, b) == a and cell == want;
+        }
+        A.store(&cell, a);
+        ok[ops.len] = ok[ops.len] and A.load(&cell) == a and cell == a;
+        // a failing compare-exchange returns the value found and leaves it; a matching one swaps
+        const miss = A.cas(&cell, a +% 1, b);
+        ok[ops.len + 1] = ok[ops.len + 1] and miss != null and miss.? == a and cell == a;
+        ok[ops.len + 2] = ok[ops.len + 2] and A.cas(&cell, a, b) == null and cell == b;
+    }
+    inline for (ops, 0..) |op, i| check(name ++ " atomic " ++ @tagName(op), ok[i]);
+    check(name ++ " atomic load/store", ok[ops.len]);
+    check(name ++ " cmpxchg miss", ok[ops.len + 1]);
+    check(name ++ " cmpxchg hit", ok[ops.len + 2]);
+}
+
+// ---- float conversions of integers wider than 128 bits (compiler_rt `__floateidf`, `__fixdfei`) -------
+noinline fn u256ToF64(x: *const u256) f64 {
+    return @floatFromInt(x.*);
+}
+noinline fn i300ToF32(x: *const i300) f32 {
+    return @floatFromInt(x.*);
+}
+noinline fn f64ToU256(x: f64, out: *u256) void {
+    out.* = @intFromFloat(x);
+}
+noinline fn f128ToI300(x: f128, out: *i300) void {
+    out.* = @intFromFloat(x);
+}
+
+fn runWideFloat() void {
+    const big: u256 = 1 << 200;
+    check("u256 to f64", u256ToF64(&big) == 0x1p200);
+    const three: u256 = 3;
+    check("small u256 to f64", u256ToF64(&three) == 3.0);
+    const neg: i300 = -(1 << 280) - (1 << 250);
+    check("i300 to f32", i300ToF32(&neg) == -0x1p280);
+    var r: u256 = 0;
+    f64ToU256(0x1.8p200, &r);
+    check("f64 to u256", r == 3 << 199);
+    var s: i300 = 0;
+    f128ToI300(-0x1p290, &s);
+    check("f128 to i300", s == -(1 << 290));
+    f128ToI300(-12345.0, &s);
+    check("small f128 to i300", s == -12345);
+}
+
 // ---- @call(.never_inline) ----------------------------------------------------------------------------
 inline fn scaled(x: u32, k: u32) u32 {
     return x * k + 1;
@@ -244,6 +336,9 @@ fn runAll() void {
     if (is_sb0) check("page size", std.heap.page_size_min == 4096 and std.heap.page_size_max == 4096);
     runMemset();
     runAtomics();
+    runAtomic128Type(u128, "u128");
+    runAtomic128Type(i128, "i128");
+    runWideFloat();
     runCalls();
     runAsm();
 }

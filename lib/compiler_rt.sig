@@ -159,7 +159,8 @@ comptime {
     _ = @import("compiler_rt/hexagon.sig");
 
     if (builtin.object_format != .c) {
-        if (sig_backend != .stage2_aarch64) _ = @import("compiler_rt/atomics.sig");
+        // The native aarch64-sb0 backend calls the `_16` functions for 128-bit atomics.
+        if (sig_backend != .stage2_aarch64 or builtin.os.tag == .sb0) _ = @import("compiler_rt/atomics.sig");
         _ = @import("compiler_rt/stack_probe.sig");
 
         // macOS has these functions inside libSystem.

@@ -7796,7 +7796,40 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         }
                         try call.finishParams(isel);
                     },
-                    else => return isel.fail("too big {t} {f} {f}", .{ air_tag, isel.fmtType(dst_ty), isel.fmtType(src_ty) }),
+                    // Wider integers: `__fixdfei(r: [*]u8, bits, a)` writes the result to memory.
+                    else => {
+                        if (src_bits == 80) return isel.fail("too big {t} {f} {f}", .{ air_tag, isel.fmtType(dst_ty), isel.fmtType(src_ty) });
+                        try dst_vi.value.defAddr(isel, dst_ty, .{}) orelse break :unused;
+                        try call.prepareReturn(isel);
+                        try call.finishReturn(isel);
+                        try call.prepareCallee(isel);
+                        try isel.global_relocs.append(gpa, .{
+                            .name = switch (dst_int_info.signedness) {
+                                .signed => switch (src_bits) {
+                                    else => unreachable,
+                                    16 => "__fixhfei",
+                                    32 => "__fixsfei",
+                                    64 => "__fixdfei",
+                                    128 => "__fixtfei",
+                                },
+                                .unsigned => switch (src_bits) {
+                                    else => unreachable,
+                                    16 => "__fixunshfei",
+                                    32 => "__fixunssfei",
+                                    64 => "__fixunsdfei",
+                                    128 => "__fixunstfei",
+                                },
+                            },
+                            .reloc = .{ .label = @intCast(isel.instructions.items.len) },
+                        });
+                        try isel.emit(.bl(0));
+                        try call.finishCallee(isel);
+                        try call.prepareParams(isel);
+                        try call.paramLiveOut(isel, try isel.use(ty_op.operand), .v0);
+                        try isel.movImmediate(.x1, dst_int_info.bits);
+                        try call.paramAddress(isel, dst_vi.value, .r0);
+                        try call.finishParams(isel);
+                    },
                 }
             }
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
@@ -7936,7 +7969,40 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         }
                         try call.finishParams(isel);
                     },
-                    else => return isel.fail("too big {t} {f} {f}", .{ air_tag, isel.fmtType(dst_ty), isel.fmtType(src_ty) }),
+                    // Wider integers (up to the 4096 bits of this backend) are passed by address to
+                    // compiler_rt's arbitrary-width conversions: `__floateidf(a: [*]const u8, bits)`.
+                    else => {
+                        if (dst_bits == 80) return isel.fail("too big {t} {f} {f}", .{ air_tag, isel.fmtType(dst_ty), isel.fmtType(src_ty) });
+                        try call.prepareReturn(isel);
+                        try call.returnLiveIn(isel, dst_vi.value, .v0);
+                        try call.finishReturn(isel);
+                        try call.prepareCallee(isel);
+                        try isel.global_relocs.append(gpa, .{
+                            .name = switch (src_int_info.signedness) {
+                                .signed => switch (dst_bits) {
+                                    else => unreachable,
+                                    16 => "__floateihf",
+                                    32 => "__floateisf",
+                                    64 => "__floateidf",
+                                    128 => "__floateitf",
+                                },
+                                .unsigned => switch (dst_bits) {
+                                    else => unreachable,
+                                    16 => "__floatuneihf",
+                                    32 => "__floatuneisf",
+                                    64 => "__floatuneidf",
+                                    128 => "__floatuneitf",
+                                },
+                            },
+                            .reloc = .{ .label = @intCast(isel.instructions.items.len) },
+                        });
+                        try isel.emit(.bl(0));
+                        try call.finishCallee(isel);
+                        try call.prepareParams(isel);
+                        try isel.movImmediate(.x1, src_int_info.bits);
+                        try call.paramAddress(isel, try isel.use(ty_op.operand), .r0);
+                        try call.finishParams(isel);
+                    },
                 }
             }
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
@@ -8107,6 +8173,17 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
             const atomic_load = air.data(air.inst_index).atomic_load;
             const ptr_ty = isel.air.typeOf(atomic_load.ptr, ip);
             const ptr_info = ptr_ty.ptrInfo(zcu);
+            if (atomic_load.order != .unordered and isel.isAtomic128(atomic_load.ptr)) {
+                // An unused result still takes the lock, which orders memory like the load would.
+                const dst = isel.live_values.fetchRemove(air.inst_index);
+                defer if (dst) |dst_vi| dst_vi.value.deref(isel);
+                try isel.atomic128Call("__atomic_load_16", if (dst) |dst_vi| dst_vi.value else null, .fromInterned(ptr_info.child), &.{
+                    .{ .value = .{ .ref = atomic_load.ptr, .ra = .r0 } },
+                    .{ .imm = .{ .value = 5, .ra = .r1 } },
+                });
+                if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
+                break :air_tag;
+            }
             if (atomic_load.order == .acquire or atomic_load.order == .seq_cst) {
                 try isel.orderedAtomicLoad(air.inst_index, atomic_load.ptr);
                 if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
@@ -9413,6 +9490,70 @@ const AtomicInteger = struct {
     }
 };
 
+/// Whether `pointer` points at a 16-byte integer: such atomics call compiler_rt (`__atomic_*_16`).
+fn isAtomic128(isel: *Select, pointer: Air.Inst.Ref) bool {
+    const zcu = isel.pt.zcu;
+    const ptr_info = isel.air.typeOf(pointer, &zcu.intern_pool).ptrInfo(zcu);
+    const ty = ZigType.fromInterned(ptr_info.child);
+    return ty.isAbiInt(zcu) and ty.abiSize(zcu) == 16 and ptr_info.packed_offset.host_size == 0;
+}
+
+const Atomic128Arg = union(enum) {
+    /// A 64-bit value (the pointer) in a register.
+    value: struct { ref: Air.Inst.Ref, ra: Register.Alias },
+    /// A 128-bit integer in the register pair `lo`, `lo + 1`.
+    pair: struct { ref: Air.Inst.Ref, lo: Register.Alias },
+    /// The address of a result's memory, or 0 when there is no result.
+    result: struct { vi: ?Value.Index, ra: Register.Alias },
+    imm: struct { value: u64, ra: Register.Alias },
+};
+
+/// `ret = name(args...)` for the 16-byte atomic helpers of compiler_rt; `ret_vi` (a 128-bit integer)
+/// comes back in x0 and x1.
+fn atomic128Call(isel: *Select, name: [*:0]const u8, ret_vi: ?Value.Index, ret_ty: ZigType, args: []const Atomic128Arg) !void {
+    const zcu = isel.pt.zcu;
+    const gpa = zcu.gpa;
+    const ip = &zcu.intern_pool;
+    try call.prepareReturn(isel);
+    if (ret_vi) |vi| {
+        var hi_it = vi.field(ret_ty, 8, 8);
+        try call.returnLiveIn(isel, (try hi_it.only(isel)).?, .r1);
+        var lo_it = vi.field(ret_ty, 0, 8);
+        try call.returnLiveIn(isel, (try lo_it.only(isel)).?, .r0);
+    }
+    try call.finishReturn(isel);
+    try call.prepareCallee(isel);
+    try isel.global_relocs.append(gpa, .{
+        .name = name,
+        .reloc = .{ .label = @intCast(isel.instructions.items.len) },
+    });
+    try isel.emit(.bl(0));
+    try call.finishCallee(isel);
+    try call.prepareParams(isel);
+    var index = args.len;
+    while (index > 0) {
+        index -= 1;
+        switch (args[index]) {
+            .value => |arg| try call.paramLiveOut(isel, try isel.use(arg.ref), arg.ra),
+            .pair => |arg| {
+                const vi = try isel.use(arg.ref);
+                const ty = isel.air.typeOf(arg.ref, ip);
+                const hi_ra: Register.Alias = @enumFromInt(@intFromEnum(arg.lo) + 1);
+                var hi_it = vi.field(ty, 8, 8);
+                try call.paramLiveOut(isel, (try hi_it.only(isel)).?, hi_ra);
+                var lo_it = vi.field(ty, 0, 8);
+                try call.paramLiveOut(isel, (try lo_it.only(isel)).?, arg.lo);
+            },
+            .result => |arg| if (arg.vi) |vi|
+                try call.paramAddress(isel, vi, arg.ra)
+            else
+                try isel.movImmediate(arg.ra.x(), 0),
+            .imm => |arg| try isel.movImmediate(arg.ra.x(), arg.value),
+        }
+    }
+    try call.finishParams(isel);
+}
+
 fn atomicInteger(isel: *Select, pointer: Air.Inst.Ref) !AtomicInteger {
     const zcu = isel.pt.zcu;
     const ptr_ty = isel.air.typeOf(pointer, &zcu.intern_pool);
@@ -9465,6 +9606,11 @@ fn orderedAtomicLoad(isel: *Select, inst: Air.Inst.Index, pointer: Air.Inst.Ref)
 }
 
 fn atomicIntStore(isel: *Select, pointer: Air.Inst.Ref, value: Air.Inst.Ref, ordered: bool) !void {
+    if (isel.isAtomic128(pointer)) return isel.atomic128Call("__atomic_store_16", null, .void, &.{
+        .{ .value = .{ .ref = pointer, .ra = .r0 } },
+        .{ .pair = .{ .ref = value, .lo = .r2 } },
+        .{ .imm = .{ .value = 5, .ra = .r4 } },
+    });
     const operand = try isel.atomicInteger(pointer);
     const address = try (try isel.use(pointer)).matReg(isel);
     const source = try (try isel.use(value)).matReg(isel);
@@ -9485,6 +9631,28 @@ fn atomicIntRmw(
     value: Air.Inst.Ref,
     order: std.lang.AtomicOrder,
 ) !void {
+    if (isel.isAtomic128(pointer)) {
+        const zcu = isel.pt.zcu;
+        const ty = isel.air.typeOf(value, &zcu.intern_pool);
+        const signed = ty.intInfo(zcu).signedness == .signed;
+        const result = isel.live_values.fetchRemove(inst);
+        defer if (result) |old| old.value.deref(isel);
+        return isel.atomic128Call(switch (op) {
+            .Xchg => "__atomic_exchange_16",
+            .Add => "__atomic_fetch_add_16",
+            .Sub => "__atomic_fetch_sub_16",
+            .And => "__atomic_fetch_and_16",
+            .Nand => "__atomic_fetch_nand_16",
+            .Or => "__atomic_fetch_or_16",
+            .Xor => "__atomic_fetch_xor_16",
+            .Max => if (signed) "__sb0_atomic_fetch_max_16" else "__atomic_fetch_umax_16",
+            .Min => if (signed) "__sb0_atomic_fetch_min_16" else "__atomic_fetch_umin_16",
+        }, if (result) |old| old.value else null, ty, &.{
+            .{ .value = .{ .ref = pointer, .ra = .r0 } },
+            .{ .pair = .{ .ref = value, .lo = .r2 } },
+            .{ .imm = .{ .value = 5, .ra = .r4 } },
+        });
+    }
     const operand = try isel.atomicInteger(pointer);
     const result = isel.live_values.fetchRemove(inst);
     defer if (result) |old| old.value.deref(isel);
@@ -9554,6 +9722,21 @@ fn atomicIntRmw(
 }
 
 fn atomicIntCmpxchg(isel: *Select, inst: Air.Inst.Index, optional_ty: ZigType, cmpxchg: Air.Cmpxchg, strong: bool) !void {
+    if (isel.isAtomic128(cmpxchg.ptr)) {
+        // `__sb0_atomic_cmpxchg_16(ptr, ?*?u128 result, expected, desired)` writes the optional result.
+        const result = isel.live_values.fetchRemove(inst);
+        defer if (result) |observed| observed.value.deref(isel);
+        const result_vi: ?Value.Index = if (result) |observed| result_vi: {
+            try observed.value.defAddr(isel, optional_ty, .{}) orelse break :result_vi null;
+            break :result_vi observed.value;
+        } else null;
+        return isel.atomic128Call("__sb0_atomic_cmpxchg_16", null, .void, &.{
+            .{ .value = .{ .ref = cmpxchg.ptr, .ra = .r0 } },
+            .{ .result = .{ .vi = result_vi, .ra = .r1 } },
+            .{ .pair = .{ .ref = cmpxchg.expected_value, .lo = .r2 } },
+            .{ .pair = .{ .ref = cmpxchg.new_value, .lo = .r4 } },
+        });
+    }
     const operand = try isel.atomicInteger(cmpxchg.ptr);
     // `?*T` and friends hold null as zero: no presence byte, the result is
     // the observed value on failure and zero on success.
