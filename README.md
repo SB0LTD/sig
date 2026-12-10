@@ -21,6 +21,54 @@
 
 ---
 
+## 0.6.10 — Full Programs on `aarch64-sb0`: Vectors, Wide Integers, Threads and TLS
+
+Compiler and runtime release for the native (non-LLVM) AArch64 backend that
+the `aarch64-sb0` targets use, and for the SB0 native linker. Code generation
+for every other target is unchanged, and existing `build.sig` files build as
+before. RAMSQL's full PostgreSQL server now builds for SB0 with no
+workarounds.
+
+```
+$ sig version
+sig 0.6.10 (zig 0.17.0)
+```
+
+- `@Vector` in the native backend: parameters and results, every operator,
+  `@splat`, `@reduce`, `@select`, `@shuffle`, element access and bool-vector
+  masks.
+- Integers up to 4096 bits, `*|`/`@popCount` on `u128`, `@clz`/`@ctz` above
+  128 bits, 128-bit atomics and float conversions of wide integers, through
+  compiler_rt.
+- Threads and `threadlocal` variables on SB0 (`-fno-single-threaded`), and an
+  SB0 layer in `lib/sig/os.sig` (console, clock, threads, mutex, exit).
+- `-ODebug` builds for SB0; `@memset` of any element size; `.Nand`/`.Max`/
+  `.Min` atomics; register-pinned inline assembly.
+- The SB0 linker refuses undefined symbols and images without `_start`, no
+  longer writes zero-fill into the file, and fixes the addresses of
+  linker-defined symbols.
+- Fixed silent wrong code: inline assembly clobbering a live value, `*%` and
+  `@ctz` on 65 to 128 bit integers.
+- `-fllvm` is not available for `aarch64-sb0`: SB0 is served by the native
+  backend only. See the changelog for the full list.
+
+## 0.6.9 — Android Targets, Atomics on Pointer Types in the Native AArch64 Backend
+
+Patch release; existing `build.sig` files build as before.
+
+- Atomics on pointers, optional pointers, bools and enums in the native
+  AArch64 backend (`aarch64-sb0`).
+- Linux `struct stat` per architecture (32-bit arm and x86, Darwin).
+- Android NDK libc files, and `tools/build-android.sh`/`.ps1` to build an
+  Android `.so` for arm64-v8a, x86_64, x86 and armeabi-v7a from Sig source.
+
+## 0.6.8 — Adaptive Build Scheduling
+
+- The default worker pool follows the logical CPUs available to the process
+  and the number of selected steps; explicit `-j` still wins.
+- Parallel builds start steps on longer dependency chains first, within the
+  build's memory budget.
+
 ## 0.6.7 — Build Runner: CPU Feature Levels in One Binary, a Memory Budget
 
 Build-runner and runtime release with one compiler fix: outside the native

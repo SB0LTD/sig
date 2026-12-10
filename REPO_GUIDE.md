@@ -14,7 +14,7 @@ compile-time error. You bring fixed buffers and bounded containers; the compiler
 guarantees you never silently allocate.
 
 ```
-sig 0.6.4 (zig 0.17.0)
+sig 0.6.10 (zig 0.17.0)
 ```
 
 The repo is sovereign: it owns its bootstrap, its own build system, its standard
@@ -304,7 +304,11 @@ SB0-specific probes (exercising the zero-alloc AArch64 backend):
 | `test/sb0_overflow_probe.sig` | Checked arithmetic |
 | `test/sb0_partsplit_probe.sig` | Part-straddling aggregates |
 | `test/sb0_saturating_probe.sig` | Saturating arithmetic |
-| `test/sb0_wide_int_probe.sig` | 129-1024 bit integers |
+| `test/sb0_wide_int_probe.sig` | 129-4096 bit integers, wide saturating and count ops |
+| `test/sb0_vector_probe.sig` | `@Vector` operators, masks, scan kernels |
+| `test/sb0_builtins_probe.sig` | `@memset`, atomics, inline asm, page size (also `-ODebug`) |
+| `test/sb0_os_layer_probe.sig` | SB0 `os.sig` layer: console, clock, threads, mutex, TLS |
+| `test/sb0_errunion_optional_probe.sig` | Error unions of optionals |
 | `test/sb0_database_codegen_probe.sig` | Real database engine |
 | `test/sb0_custom_entry_probe.sig` | Custom entry points |
 | `test/sb0_runner_probe.sig` | Native runner end-to-end |
@@ -420,7 +424,7 @@ The `.forgejo/` directory mirrors CI for a Forgejo instance, and
 | `build-llvm-local.ps1` | Local LLVM build helper |
 | `CMakeLists.txt` | CMake config for stage1 (host OS detection, C backend flags) |
 | `cmake/` | CMake modules |
-| `CHANGELOG.md` | Release history (0.2.0 → 0.6.4) |
+| `CHANGELOG.md` | Release history (0.2.0 → 0.6.10) |
 | `README.md` | Project readme (release notes, getting started) |
 | `REPO_GUIDE.md` | This file |
 | `LICENSE` | MIT license |
