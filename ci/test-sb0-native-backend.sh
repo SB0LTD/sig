@@ -111,7 +111,8 @@ PY
   done
 done
 
-if [[ -n "${SB0_PROBES:-}" ]]; then exit 0; fi
+# With SB0_PROBES set the negative tests run only when SB0_NEGATIVE=1 (SB0_PROBES=none runs just them).
+if [[ -n "${SB0_PROBES:-}" && "${SB0_NEGATIVE:-0}" != 1 ]]; then exit 0; fi
 
 # Vectors of elements that are neither whole bytes nor 1, 2 or 4 bits (`u12`) have no element access in
 # the aarch64-sb0 backend: they must be rejected with a diagnostic naming the vector type (compiler exit
@@ -142,7 +143,7 @@ fi
 echo "native backend negative test passed: a vector of u12 is rejected"
 
 # The SB0 linker refuses images that cannot run: a call to an extern that nothing defines, and an SB0X
-# executable with no entry point. Each must fail with its diagnostic, not write an image.
+# executable with no entry point. Each must fail with its diagnostic and leave no image (an empty file).
 expect_link_error() {
   local name="$1" pattern="$2"
   set +e
@@ -152,7 +153,7 @@ expect_link_error() {
     --cache-dir "$WORK/cache-$name" "-femit-bin=$WORK/$name.sbx" 2>&1)"
   link_status=$?
   set -e
-  if [[ "$link_status" == 0 ]] || ! grep -Eq "$pattern" <<<"$link_output" || [[ -e "$WORK/$name.sbx" ]]; then
+  if [[ "$link_status" == 0 ]] || ! grep -Eq "$pattern" <<<"$link_output" || [[ -s "$WORK/$name.sbx" ]]; then
     echo "$name must fail to link with /$pattern/ (status $link_status):" >&2
     echo "$link_output" >&2
     exit 1

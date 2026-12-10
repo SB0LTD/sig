@@ -802,13 +802,25 @@ pub fn flush(
 ) link.Error!void {
     const sub = prog_node.start("SB0 Flush", 0);
     defer sub.end();
-    sb0.flushInner(arena, tid) catch |err| switch (err) {
-        error.MappedFileIo => return sb0.base.comp.link_diags.fail(
-            "failed to write output file: {t}",
-            .{sb0.mf.io_err.?},
-        ),
-        else => |e| return e,
+    sb0.flushInner(arena, tid) catch |err| {
+        sb0.discardImage();
+        switch (err) {
+            error.MappedFileIo => return sb0.base.comp.link_diags.fail(
+                "failed to write output file: {t}",
+                .{sb0.mf.io_err.?},
+            ),
+            else => |e| return e,
+        }
     };
+    if (sb0.base.comp.link_diags.hasErrors()) sb0.discardImage();
+}
+
+/// A failed link leaves no image behind: the output holds the incremental node bytes, which are not a
+/// loadable SB0 image, so it is emptied rather than left looking like an executable.
+fn discardImage(sb0: *Sb0) void {
+    sb0.mf.unmap();
+    const file = sb0.base.file orelse return;
+    file.setLength(sb0.base.comp.io, 0) catch {};
 }
 
 /// Generate the bodies of any lazy symbols queued during codegen. Lazy symbols
