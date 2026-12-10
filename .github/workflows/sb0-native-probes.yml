@@ -42,8 +42,7 @@ jobs:
       - name: Install QEMU
         run: |
           set -euo pipefail
-          sudo apt-get update -qq
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends qemu-system-arm ipxe-qemu
+          for attempt in 1 2 3 4 5; do sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends qemu-system-arm ipxe-qemu && break; if [ "$attempt" = 5 ]; then exit 1; fi; echo "apt attempt $attempt failed; retrying"; sleep 30; done
           qemu-system-aarch64 --version
           dpkg-query -W qemu-system-arm
       - name: Install verified Sig bootstrap

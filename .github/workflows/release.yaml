@@ -199,7 +199,7 @@ jobs:
           fetch-depth: 0
 
       - name: Install verification tools
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user qemu-system-arm xz-utils zstd
+        run: for attempt in 1 2 3 4 5; do sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user qemu-system-arm xz-utils zstd && break; if [ "$attempt" = 5 ]; then exit 1; fi; echo "apt attempt $attempt failed; retrying"; sleep 30; done
 
       - name: Download and verify Linux bootstrap
         env:
@@ -576,7 +576,7 @@ jobs:
           fetch-depth: 0
 
       - name: Install packaging tools
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq p7zip-full zstd xz-utils
+        run: for attempt in 1 2 3 4 5; do sudo apt-get update -qq && sudo apt-get install -y -qq p7zip-full zstd xz-utils && break; if [ "$attempt" = 5 ]; then exit 1; fi; echo "apt attempt $attempt failed; retrying"; sleep 30; done
 
       - name: Download and verify Linux bootstrap
         env:
