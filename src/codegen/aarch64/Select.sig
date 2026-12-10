@@ -12787,6 +12787,14 @@ pub const Value = struct {
                         const def_is_vector = def_vi.isVector(isel);
                         const ra = def_ra orelse if (def_is_vector) try isel.allocVecReg() else try isel.allocIntReg();
                         defer if (def_ra == null) isel.freeReg(ra);
+                        // The value's register was freed above, but the store still reads it: a slot
+                        // past the store's immediate range takes a scratch address register, which
+                        // must not be this one (`add x9, sp, #off; strb w9, [x9]` stored the
+                        // address's low byte instead of the value).
+                        if (def_ra) |held| isel.live_registers.getPtr(held).* = .allocating;
+                        defer if (def_ra) |held| {
+                            isel.live_registers.getPtr(held).* = .free;
+                        };
                         try isel.storeReg(ra, def_vi.size(isel), stack_slot.base, offset);
                         return ra;
                     },
