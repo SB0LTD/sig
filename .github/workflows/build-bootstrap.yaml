@@ -121,7 +121,7 @@ jobs:
           fetch-depth: 0
 
       - name: Install build dependencies
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq cmake ninja-build qemu-user qemu-system-arm zlib1g-dev libzstd-dev xz-utils zstd libc++-dev libc++abi-dev
+        run: for attempt in 1 2 3 4 5; do sudo apt-get update -qq && sudo apt-get install -y -qq cmake ninja-build qemu-user qemu-system-arm zlib1g-dev libzstd-dev xz-utils zstd libc++-dev libc++abi-dev && break; if [ "$attempt" = 5 ]; then exit 1; fi; echo "apt attempt $attempt failed; retrying"; sleep 30; done
 
       - name: Prove llvm-config system-library relocation
         shell: bash
@@ -533,7 +533,7 @@ jobs:
           fetch-depth: 0
 
       - name: Install packaging tools
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq xz-utils zstd
+        run: for attempt in 1 2 3 4 5; do sudo apt-get update -qq && sudo apt-get install -y -qq xz-utils zstd && break; if [ "$attempt" = 5 ]; then exit 1; fi; echo "apt attempt $attempt failed; retrying"; sleep 30; done
 
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
