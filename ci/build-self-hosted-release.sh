@@ -198,7 +198,11 @@ case "$TARGET" in
     file "$OUTPUT" | grep -q 'ELF 64-bit.*ARM aarch64'
     ;;
   aarch64-macos-none)
-    file "$OUTPUT" | grep -q 'Mach-O 64-bit executable arm64'
+    # macOS's file(1) prints "Mach-O 64-bit executable arm64", Linux's
+    # "Mach-O 64-bit arm64 executable" (the macOS compiler is cross-built on
+    # Linux); accept both and show what was found.
+    file "$OUTPUT" | tee /dev/stderr | grep -q 'Mach-O 64-bit.*executable'
+    file "$OUTPUT" | grep -q 'arm64'
     ;;
 esac
 
