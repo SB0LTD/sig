@@ -387,7 +387,7 @@ jobs:
 
   build-macos:
     needs: prepare-release
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 180
     env:
       SIG_VERSION: ${{ needs.prepare-release.outputs.sig_version }}
@@ -625,7 +625,7 @@ jobs:
 
   verify-windows:
     needs: [prepare-release, build-windows]
-    runs-on: windows-2022
+    runs-on: windows-latest
     timeout-minutes: 45
     env:
       SIG_VERSION: ${{ needs.prepare-release.outputs.sig_version }}
