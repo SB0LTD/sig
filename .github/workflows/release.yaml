@@ -909,8 +909,9 @@ jobs:
           set -euo pipefail
           root="sig-${VERSION}-aarch64-macos"
           archive="${root}.tar.xz"
-          gh release download "sig-${VERSION}" --pattern "$archive" --pattern "$archive.sha256" --dir /tmp/macos-release
-          (cd /tmp/macos-release && shasum -a 256 -c "$archive.sha256")
+          # Publish folds the per-archive checksums into SHA256SUMS.txt.
+          gh release download "sig-${VERSION}" --pattern "$archive" --pattern SHA256SUMS.txt --dir /tmp/macos-release
+          (cd /tmp/macos-release && grep "  $archive\$" SHA256SUMS.txt > "$archive.sha256" && shasum -a 256 -c "$archive.sha256")
           mkdir /tmp/macos-package
           tar -xJf "/tmp/macos-release/$archive" -C /tmp/macos-package
           sig="/tmp/macos-package/$root/bin/sig"
