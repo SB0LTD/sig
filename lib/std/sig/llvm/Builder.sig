@@ -5537,6 +5537,7 @@ pub const Function = struct {
             fptosi,
             fptoui,
             fptrunc,
+            freeze,
             frem,
             @"frem fast",
             fsub,
@@ -5955,6 +5956,7 @@ pub const Function = struct {
                         .changeScalarAssumeCapacity(.i1, wip.builder),
                     .fneg,
                     .@"fneg fast",
+                    .freeze,
                     => @as(Value, @fromBackingInt(instruction.data)).typeOfWip(wip),
                     .getelementptr,
                     .@"getelementptr inbounds",
@@ -6147,6 +6149,7 @@ pub const Function = struct {
                         .changeScalarAssumeCapacity(.i1, builder),
                     .fneg,
                     .@"fneg fast",
+                    .freeze,
                     => @as(Value, @fromBackingInt(instruction.data)).typeOf(function_index, builder),
                     .getelementptr,
                     .@"getelementptr inbounds",
@@ -6756,6 +6759,7 @@ pub const WipFunction = struct {
             .fneg,
             .@"fneg fast",
             => assert(val.typeOfWip(self).scalarType(self.builder).isFloatingPoint()),
+            .freeze => {},
             else => unreachable,
         }
         try self.ensureUnusedExtraCapacity(1, NoExtra, 0);
@@ -7980,6 +7984,7 @@ pub const WipFunction = struct {
                     .fneg,
                     .@"fneg fast",
                     .ret,
+                    .freeze,
                     => instruction.data = @backingInt(instructions.map(@fromBackingInt(instruction.data))),
                     .getelementptr,
                     .@"getelementptr inbounds",
@@ -11547,11 +11552,12 @@ pub fn print(self: *Builder, w: *Writer) (Writer.Error || Allocator.Error)!void 
                     },
                     .fneg,
                     .@"fneg fast",
+                    .freeze,
                     => |tag| {
                         const val: Value = @fromBackingInt(instruction.data);
-                        try w.print("  %{f} = {s} {f}", .{
+                        try w.print("  %{f} = {t} {f}", .{
                             instruction_index.name(&function).fmt(self),
-                            @tagName(tag),
+                            tag,
                             val.fmt(function_index, self, .{ .percent = true }),
                         });
                     },
@@ -16470,6 +16476,9 @@ pub fn toBitcode(self: *Builder, allocator: Allocator, producer: Producer) bitco
                         .@"fneg fast" => try function_block.writeAbbrev(FunctionBlock.FNegFast{
                             .val = adapter.getOffsetValueIndex(@fromBackingInt(data)),
                             .fast_math = FastMath.fast,
+                        }),
+                        .freeze => try function_block.writeAbbrev(FunctionBlock.Freeze{
+                            .val = adapter.getOffsetValueIndex(@fromBackingInt(data)),
                         }),
                         .extractvalue => {
                             var extra = func.extraDataTrail(Function.Instruction.ExtractValue, data);

@@ -40,6 +40,7 @@ test {
     _ = @import("behavior/fn_delegation.sig");
     _ = @import("behavior/fn_in_struct_in_comptime.sig");
     _ = @import("behavior/for.sig");
+    _ = @import("behavior/freeze.sig");
     _ = @import("behavior/generics.sig");
     _ = @import("behavior/globals.sig");
     _ = @import("behavior/hasdecl.sig");

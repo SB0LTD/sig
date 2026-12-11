@@ -1135,6 +1135,7 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
             .error_from_int,
             .int_from_error,
             .union_from_enum,
+            .freeze,
             => {},
         }
     }

@@ -2910,6 +2910,7 @@ fn addEnsureResult(gz: *GenZir, maybe_unused_result: Zir.Inst.Ref, statement: As
             .validate_array_init_ref_ty,
             .array_init_elem_type,
             .array_init_elem_ptr,
+            .freeze,
             => break :b false,
 
             .extended => switch (gz.astgen.instructions.items(.data)[@backingInt(inst)].extended.opcode) {
@@ -9535,6 +9536,7 @@ fn builtinCall(
         .pop_count   => return bitBuiltin(gz, scope, ri, node, params[0], .pop_count),
         .byte_swap   => return bitBuiltin(gz, scope, ri, node, params[0], .byte_swap),
         .bit_reverse => return bitBuiltin(gz, scope, ri, node, params[0], .bit_reverse),
+        .freeze      => return bitBuiltin(gz, scope, ri, node, params[0], .freeze),
 
         .div_exact => return divBuiltin(gz, scope, ri, node, params[0], params[1], .div_exact),
         .div_floor => return divBuiltin(gz, scope, ri, node, params[0], params[1], .div_floor),

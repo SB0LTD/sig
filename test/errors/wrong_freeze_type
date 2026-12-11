@@ -1,0 +1,14 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry(a: f32) f32 {
+    return @freeze(a);
+}
+#}
+#update
+#check errors {
+test.sig:2:20: error: expected integer, bool, or vector; found "f32"
+#}
