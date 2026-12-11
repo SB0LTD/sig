@@ -646,7 +646,7 @@ fn printOutput(
                 const escaped_stderr = try escapeHtml(arena, result.stderr);
                 const colored_stderr = try termColor(arena, escaped_stderr);
                 try shell_out.print("\n{s} ", .{colored_stderr});
-            } else {
+            } else if (!code.no_fmt) {
                 _ = run(arena, io, environ_map, tmp_dir_path, build_args.items) catch fatal("example failed to compile", .{});
             }
             try shell_out.writeAll("\n");
@@ -1043,6 +1043,7 @@ const Code = struct {
     hide_source: bool,
     link_mode: ?std.lang.LinkMode,
     disable_cache: bool,
+    no_fmt: bool,
     just_check_syntax: bool,
     additional_options: []const []const u8,
     use_llvm: ?bool,
@@ -1117,6 +1118,7 @@ fn parseManifest(arena: Allocator, input_path: []const u8, source_bytes: []const
     var hide_source = false;
     var disable_cache = false;
     var use_llvm: ?bool = null;
+    var no_fmt = false;
 
     while (it.next()) |prefixed_line| {
         const line = skipPrefix(prefixed_line);
@@ -1142,6 +1144,8 @@ fn parseManifest(arena: Allocator, input_path: []const u8, source_bytes: []const
             hide_source = true;
         } else if (mem.eql(u8, line, "disable_cache")) {
             disable_cache = true;
+        } else if (mem.eql(u8, line, "no_fmt")) {
+            no_fmt = true;
         } else {
             fatal("unrecognized manifest line: {s}", .{line});
         }
@@ -1157,6 +1161,7 @@ fn parseManifest(arena: Allocator, input_path: []const u8, source_bytes: []const
         .hide_source = hide_source,
         .link_mode = link_mode,
         .disable_cache = disable_cache,
+        .no_fmt = no_fmt,
         .just_check_syntax = just_check_syntax,
         .use_llvm = use_llvm,
     };

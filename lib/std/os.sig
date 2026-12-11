@@ -9,7 +9,7 @@ pub const wasi = @import("os/wasi.sig");
 pub const emscripten = @import("os/emscripten.sig");
 pub const windows = @import("os/windows.sig");
 
-/// Returns whether the Sig standard library requires libc in order to interface
+/// Returns whether the Sig Standard Module requires libc in order to interface
 /// with the operating system on the given target.
 pub fn targetRequiresLibC(target: *const std.Target) bool {
     if (target.requiresLibC()) return true;
@@ -28,7 +28,7 @@ pub fn targetRequiresLibC(target: *const std.Target) bool {
     };
 }
 
-/// Returns whether the Sig standard library requires libc in order to interface
+/// Returns whether the Sig Standard Module requires libc in order to interface
 /// with the operating system on the current target.
 pub fn requiresLibC() bool {
     return targetRequiresLibC(&builtin.target);
