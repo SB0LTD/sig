@@ -4904,6 +4904,8 @@ pub const RunnerOptions = struct {
     test_filters: []const []const u8,
     test_target_filters: []const []const u8,
     test_extra_targets: bool,
+    no_batch: bool,
+    no_matrix: bool,
     skip_non_native: bool,
     skip_wasm: bool,
     skip_freebsd: bool,
@@ -4920,8 +4922,6 @@ pub const RunnerOptions = struct {
     llvm_has_xtensa: bool,
     gdb: ?[]const u8,
     lldb: ?[]const u8,
-
-    no_batch: bool,
 };
 pub fn addRunnerTests(
     b: *std.Build,
@@ -4974,6 +4974,7 @@ pub fn addRunnerTests(
             run.addDirectoryArg2(b.path("lib"), .{ .prefix = "--lib=" });
             run.addDirectoryArg2(b.tmpPath(), .{ .prefix = "--src=" });
 
+            if (options.no_matrix) run.addArg("--no-matrix");
             run.addArg(b.fmt("--batch={d}/{d}", .{ batch_index, batch_len }));
             for (matrix) |test_target| {
                 const target_str = b.fmt("{f}", .{test_target});
