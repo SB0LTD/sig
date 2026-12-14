@@ -149,32 +149,39 @@ expect benchmark.log '^memory budget: 5120 MiB \(--maxrss\)' "the budget is in t
 expect benchmark.log '^\| unit-a \| [0-9]+ MiB \| [0-9]+ MiB \|' "each step's measured peak is in the report"
 expect benchmark.log '^\| Peak RSS \| [0-9]+ MiB \(largest step\) \|' "the summary has the largest step"
 
-# side_by_side <name> <expect>: build A runs shared-hold (600 MiB, 6 s) with
-# room to spare; once it has started, build B runs shared-late (600 MiB)
-# within 1 GiB. Each build has its own cache directory, as separate checkouts
-# or agents would.
-side_by_side() {
-  local name="$1" expect_shared="$2" marker="$project/$1.done"
-  rm -f "$marker"
-  build "$name-a.log" "$cache-a" shared-hold --maxrss 4G -Dhold-ms=6000 -Dmarker="$marker" &
-  local first=$!
+# wait_for <log> <pattern> <what>: until the log, written by a build still
+# running, has a matching line (at most 120 s).
+wait_for() {
   local waited=0
-  until grep -q '^  START: shared-hold' "$name-a.log" 2>/dev/null; do
+  until grep -qE -- "$2" "$1" 2>/dev/null; do
     sleep 0.2
     waited=$((waited + 1))
-    if [ "$waited" -ge 600 ]; then cat "$name-a.log"; fail "$name: the first build did not start shared-hold"; fi
+    if [ "$waited" -ge 600 ]; then cat "$1"; fail "$3 (no line matching: $2)"; fi
   done
-  build "$name-b.log" "$cache-b" shared-late --maxrss 1G -Dmarker="$marker" -Dexpect-shared="$expect_shared" || {
-    cat "$name-a.log" "$name-b.log"
-    fail "$name: second build"
-  }
+}
+
+# side_by_side <name> <expect>: build A runs shared-hold (600 MiB) with room
+# to spare and keeps it running; build B then runs shared-late (600 MiB)
+# within 1 GiB. Once B has either waited or run its step, the script releases
+# A's step. Each build has its own cache directory, as separate checkouts or
+# agents would. No timing is assumed: B may take any time to start.
+side_by_side() {
+  local name="$1" expect_shared="$2" marker="$project/$1.done" release="$project/$1.release"
+  rm -f "$marker" "$release" "$name-a.log" "$name-b.log"
+  build "$name-a.log" "$cache-a" shared-hold --maxrss 4G -Drelease="$release" -Dmarker="$marker" &
+  local first=$!
+  wait_for "$name-a.log" '^  START: shared-hold' "$name: the first build starts shared-hold"
+  build "$name-b.log" "$cache-b" shared-late --maxrss 1G -Dmarker="$marker" -Dexpect-shared="$expect_shared" &
+  local second=$!
+  wait_for "$name-b.log" '^  WAIT:  shared-late|^shared-late: started' "$name: the second build waits or runs"
+  : >"$release"
+  wait "$second" || { cat "$name-a.log" "$name-b.log"; fail "$name: second build"; }
   wait "$first" || { cat "$name-a.log"; fail "$name: first build"; }
 }
 
 echo "== two builds side by side share one budget"
-# Compile each build's host first, so that the second build is scheduling
-# while the first one's step still runs.
-build warm-a.log "$cache-a" shared-hold -Dhold-ms=0 || { cat warm-a.log; fail "warm-up of the first build"; }
+# Compile each build's host first: the runs below then start quickly.
+build warm-a.log "$cache-a" shared-hold || { cat warm-a.log; fail "warm-up of the first build"; }
 build warm-b.log "$cache-b" shared-late || { cat warm-b.log; fail "warm-up of the second build"; }
 side_by_side shared held
 expect shared-b.log '^memory budget shared through .*memory-budget-ledger\.bin: 1 other builds, 600 MiB in use by 1 running steps' "the second build sees the first"
