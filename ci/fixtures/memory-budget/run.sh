@@ -8,7 +8,9 @@
 #   - a step that uses more than its estimate holds back further steps;
 #   - a project default replaces the built-in guess on a cold cache;
 #   - four equal memory-heavy steps run all at once without a budget and two
-#     at a time with one, once their peaks have been measured.
+#     at a time with one, once their peaks have been measured;
+#   - two builds started side by side share one budget: the second build's
+#     step waits for the first build's, and does not with sharing turned off.
 #
 #   run.sh <sig compiler> <lib directory of the checkout> <work directory>
 set -euo pipefail
@@ -21,11 +23,15 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 project="$work/memory-budget"
 cache="$work/memory-budget-cache"
 global_cache="$work/memory-budget-global-cache"
-rm -rf "$project" "$cache"
+rm -rf "$project" "$cache" "$cache-a" "$cache-b"
 mkdir -p "$project"
 cp "$here"/*.sig "$project/"
 cd "$project"
 unset SIG_BUILD_MAXRSS
+# A ledger of the fixture's own: builds elsewhere on this machine must not
+# change what these builds decide.
+export SIG_BUILD_SHARED_BUDGET="$work/memory-budget-ledger.bin"
+rm -f "$SIG_BUILD_SHARED_BUDGET"
 
 fail() {
   echo "FAIL: $*" >&2
@@ -142,5 +148,49 @@ echo "== --benchmark: the measured peaks and the budget"
 expect benchmark.log '^memory budget: 5120 MiB \(--maxrss\)' "the budget is in the benchmark report"
 expect benchmark.log '^\| unit-a \| [0-9]+ MiB \| [0-9]+ MiB \|' "each step's measured peak is in the report"
 expect benchmark.log '^\| Peak RSS \| [0-9]+ MiB \(largest step\) \|' "the summary has the largest step"
+
+# wait_for <log> <pattern> <what>: until the log, written by a build still
+# running, has a matching line (at most 120 s).
+wait_for() {
+  local waited=0
+  until grep -qE -- "$2" "$1" 2>/dev/null; do
+    sleep 0.2
+    waited=$((waited + 1))
+    if [ "$waited" -ge 600 ]; then cat "$1"; fail "$3 (no line matching: $2)"; fi
+  done
+}
+
+# side_by_side <name> <expect>: build A runs shared-hold (600 MiB) with room
+# to spare and keeps it running; build B then runs shared-late (600 MiB)
+# within 1 GiB. Once B has either waited or run its step, the script releases
+# A's step. Each build has its own cache directory, as separate checkouts or
+# agents would. No timing is assumed: B may take any time to start.
+side_by_side() {
+  local name="$1" expect_shared="$2" marker="$project/$1.done" release="$project/$1.release"
+  rm -f "$marker" "$release" "$name-a.log" "$name-b.log"
+  build "$name-a.log" "$cache-a" shared-hold --maxrss 4G -Drelease="$release" -Dmarker="$marker" &
+  local first=$!
+  wait_for "$name-a.log" '^  START: shared-hold' "$name: the first build starts shared-hold"
+  build "$name-b.log" "$cache-b" shared-late --maxrss 1G -Dmarker="$marker" -Dexpect-shared="$expect_shared" &
+  local second=$!
+  wait_for "$name-b.log" '^  WAIT:  shared-late|^shared-late: started' "$name: the second build waits or runs"
+  : >"$release"
+  wait "$second" || { cat "$name-a.log" "$name-b.log"; fail "$name: second build"; }
+  wait "$first" || { cat "$name-a.log"; fail "$name: first build"; }
+}
+
+echo "== two builds side by side share one budget"
+# Compile each build's host first: the runs below then start quickly.
+build warm-a.log "$cache-a" shared-hold || { cat warm-a.log; fail "warm-up of the first build"; }
+build warm-b.log "$cache-b" shared-late || { cat warm-b.log; fail "warm-up of the second build"; }
+side_by_side shared held
+expect shared-b.log '^memory budget shared through .*memory-budget-ledger\.bin: 1 other builds, 600 MiB in use by 1 running steps' "the second build sees the first"
+expect shared-b.log '^  WAIT:  shared-late \(memory: needs 600 MiB, 600 of 1024 MiB in use by 0 running here and 600 MiB by 1 running in 1 other builds\)' "the step held back by the other build says why"
+expect shared-b.log "^shared-late: started after the other build's step finished" "the second build waited for the first"
+
+echo "== sharing turned off: each build has the machine to itself"
+SIG_BUILD_SHARED_BUDGET=0 side_by_side unshared free
+expect unshared-b.log "^shared-late: started while the other build's step was running" "without sharing the builds overlap"
+if grep -q '^memory budget shared through' unshared-b.log; then cat unshared-b.log; fail "SIG_BUILD_SHARED_BUDGET=0 still shared"; fi
 
 echo "RESULT: PASS"

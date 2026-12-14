@@ -21,6 +21,23 @@
 
 ---
 
+## 0.6.13 — Build Runner: One Memory Budget for Builds Side by Side
+
+`sig build` processes running at once on one machine (several terminals,
+agents or CI jobs) now share one memory budget instead of each claiming 3/4 of
+the free memory as its own. They meet in a small ledger file in the temp
+directory, updated under an operating-system file lock; a step still starts
+whenever nothing runs on the machine, and no build waits forever. The compiler
+and its output are unchanged from 0.6.12.
+
+```
+$ sig version
+sig 0.6.13 (zig 0.17.0)
+```
+
+- [Builds side by side](doc/build-memory-budget.md#builds-side-by-side):
+  `SIG_BUILD_SHARED_BUDGET=<file>` moves the ledger, `0` turns sharing off.
+
 ## 0.6.12 — Native `aarch64-sb0` Backend: Constant Byte Runs
 
 Bug-fix release for the native `aarch64-sb0` backend; every other target is

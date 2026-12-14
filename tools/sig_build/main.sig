@@ -2177,6 +2177,7 @@ pub fn installFiles(
 /// The memory budget of parallel steps: sizes, estimates, the admission rule
 /// and the peaks measured by earlier runs (doc/build-memory-budget.md).
 pub const memory_budget = @import("memory_budget.sig");
+pub const shared_budget = @import("shared_budget.sig");
 
 /// A unit of work dispatched to a worker thread: a step handle and its
 /// associated make function.
@@ -2549,8 +2550,13 @@ pub const Schedule_Options = struct {
     optimize: []const u8 = "",
     target: []const u8 = "",
     cpu: []const u8 = "",
-    /// How often running children are sampled, in milliseconds.
+    /// How often running children are sampled, in milliseconds. A build held
+    /// back only by other builds checks again this often.
     sample_interval_ms: u32 = 250,
+    /// The ledger of the other builds on this machine (shared_budget.sig):
+    /// their running steps count against the budget too. Null = this build
+    /// is alone with its budget.
+    shared: ?*shared_budget.Shared_Budget = null,
 };
 
 fn stepPeakKey(entry: *const Step_Entry, options: *const Schedule_Options) u64 {
@@ -2585,6 +2591,13 @@ pub fn printBudget(io: sig_io.Io, budget: memory_budget.Budget, job_count: usize
     };
     if (budget.limit == 0) {
         printMsg(io, "memory budget: none ({s}), {d} jobs", .{ origin, job_count });
+    } else if (budget.source == .available_memory and budget.others_at_start > 0) {
+        printMsg(io, "memory budget: {d} MiB (3/4 of {d} MiB available and {d} MiB held by other builds), {d} jobs", .{
+            memory_budget.toMib(budget.limit),
+            memory_budget.toMib(budget.available),
+            memory_budget.toMib(budget.others_at_start),
+            job_count,
+        });
     } else if (budget.source == .available_memory) {
         printMsg(io, "memory budget: {d} MiB (3/4 of {d} MiB available), {d} jobs", .{
             memory_budget.toMib(budget.limit),
@@ -2706,6 +2719,14 @@ pub fn runSchedulerBudgeted(
 
     while (true) {
         var rescan = false;
+        // A ready step had to wait for memory on this pass.
+        var held_this_pass = false;
+        // What the other builds on the machine hold, read under the ledger's
+        // lock; the lock is kept until this pass has published what it
+        // started, so two builds never both take the same free memory.
+        const now_ns = sig.os.clockMonotonicNs();
+        const others: memory_budget.Others = if (options.shared) |shared| shared.begin(now_ns) else .{};
+        const waiting_since_ns: i64 = if (options.shared) |shared| shared.waiting_since_ns else 0;
 
         // 1-3. Check dependencies in priority order: cache hit, start, or wait.
         if (!stop_starting) {
@@ -2738,14 +2759,26 @@ pub fn runSchedulerBudgeted(
 
                 // Cache miss — start it if a job slot is free and it fits.
                 const step_estimate = stepEstimate(entry, &options);
-                const decision = admission.decide(step_estimate.bytes);
+                const decision = admission.decideShared(step_estimate.bytes, others, waiting_since_ns, now_ns);
                 if (decision != .start) {
+                    if (decision == .wait_memory) held_this_pass = true;
                     if (decision == .wait_memory and !memory[idx].held_by_memory) {
                         memory[idx].held_by_memory = true;
                         summary.held_by_memory += 1;
                     }
                     if (verbose and memory[idx].waited != decision) {
-                        if (decision == .wait_memory) {
+                        if (decision == .wait_memory and others.builds > 0) {
+                            printMsg(io, "  WAIT:  {s} (memory: needs {d} MiB, {d} of {d} MiB in use by {d} running here and {d} MiB by {d} running in {d} other builds)", .{
+                                step_name,
+                                memory_budget.toMib(step_estimate.bytes),
+                                memory_budget.toMib(admission.in_use +| others.in_use),
+                                memory_budget.toMib(admission.limit),
+                                admission.running,
+                                memory_budget.toMib(others.in_use),
+                                others.running,
+                                others.builds,
+                            });
+                        } else if (decision == .wait_memory) {
                             printMsg(io, "  WAIT:  {s} (memory: needs {d} MiB, {d} of {d} MiB in use by {d} running)", .{
                                 step_name,
                                 memory_budget.toMib(step_estimate.bytes),
@@ -2795,10 +2828,23 @@ pub fn runSchedulerBudgeted(
         }
         if (!options.keep_going and summary.failed > 0) stop_starting = true;
 
-        // Nothing is running and nothing could start: all done (a step always
-        // starts when nothing is running, so no ready step is left behind).
+        // Publish what this build holds now and release the ledger.
+        const held_by_others = held_this_pass and admission.running == 0 and !stop_starting;
+        if (options.shared) |shared| {
+            shared.setWaiting(held_by_others, now_ns);
+            shared.commit(now_ns, admission.in_use, admission.running);
+        }
+
+        // Nothing is running here and nothing could start. Alone, that means
+        // all done (a step always starts when nothing is running, so no ready
+        // step is left behind). With other builds, a step may be held back by
+        // what they run: check again after a sample interval.
         if (admission.running == 0) {
             if (rescan and !stop_starting) continue;
+            if (held_by_others) {
+                sig.os.sleepMs(options.sample_interval_ms);
+                continue;
+            }
             break;
         }
 

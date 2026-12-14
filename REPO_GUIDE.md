@@ -14,7 +14,7 @@ compile-time error. You bring fixed buffers and bounded containers; the compiler
 guarantees you never silently allocate.
 
 ```
-sig 0.6.12 (zig 0.17.0)
+sig 0.6.13 (zig 0.17.0)
 ```
 
 The repo is sovereign: it owns its bootstrap, its own build system, its standard
@@ -161,6 +161,8 @@ custom **zero-allocator build system** called `sig_build`:
 | `tools/sig_build/benchmark_capacity.sig` | Capacity benchmarking |
 | `tools/sig_build/smart_capacity.sig` | Adaptive capacity sizing |
 | `tools/sig_build/model_predictor.sig` | Predicts resource needs for the build graph |
+| `tools/sig_build/memory_budget.sig` | Memory budget of the steps running at once: estimates, admission, measured peaks |
+| `tools/sig_build/shared_budget.sig` | The budget shared by builds side by side on one machine (ledger file and its lock) |
 
 The build graph is defined in `build.sig` at the repo root. It:
 
@@ -424,7 +426,7 @@ The `.forgejo/` directory mirrors CI for a Forgejo instance, and
 | `build-llvm-local.ps1` | Local LLVM build helper |
 | `CMakeLists.txt` | CMake config for stage1 (host OS detection, C backend flags) |
 | `cmake/` | CMake modules |
-| `CHANGELOG.md` | Release history (0.2.0 → 0.6.12) |
+| `CHANGELOG.md` | Release history (0.2.0 → 0.6.13) |
 | `README.md` | Project readme (release notes, getting started) |
 | `REPO_GUIDE.md` | This file |
 | `LICENSE` | MIT license |

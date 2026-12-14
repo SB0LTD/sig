@@ -429,7 +429,37 @@ pub fn main(init: std.process.Init) !void {
                 sig_build.fatal(io, "invalid SIG_BUILD_MAXRSS '{s}': expected bytes with an optional K, M, G or T suffix (0 = no limit)", .{value});
         }
     }
-    const budget = sig_build.memory_budget.resolveBudget(config.max_rss, environment_budget, sig.os.availableMemoryBytes());
+    var budget = sig_build.memory_budget.resolveBudget(config.max_rss, environment_budget, sig.os.availableMemoryBytes());
+
+    // Builds running side by side on this machine share the budget through a
+    // ledger file (SIG_BUILD_SHARED_BUDGET: a path, or 0 for off). A build
+    // with no limit does not take part; a ledger that cannot be used leaves
+    // this build on its own budget.
+    var shared: sig_build.shared_budget.Shared_Budget = undefined;
+    var shared_active = false;
+    var ledger_path_buf: [sig_build.shared_budget.PATH_MAX]u8 = undefined;
+    if (budget.limit != 0) {
+        if (sig_build.shared_budget.ledgerPath(&ledger_path_buf)) |ledger_path| {
+            if (shared.open(ledger_path)) {
+                shared_active = true;
+                const now_ns = sig.os.clockMonotonicNs();
+                const others = shared.begin(now_ns);
+                // Memory the others' steps hold is part of what all share.
+                budget = sig_build.memory_budget.resolveSharedBudget(budget, others.in_use);
+                shared.commit(now_ns, 0, 0);
+                if (config.verbose) {
+                    sig_build.printMsg(io, "memory budget shared through {s}: {d} other builds, {d} MiB in use by {d} running steps", .{
+                        shared.path(),
+                        others.builds,
+                        sig_build.memory_budget.toMib(others.in_use),
+                        others.running,
+                    });
+                }
+            } else if (config.verbose) {
+                sig_build.printMsg(io, "memory budget not shared: cannot use {s}", .{ledger_path});
+            }
+        }
+    }
 
     var peaks_file_buf: [sig_build.PATH_BUF_SIZE]u8 = undefined;
     const peaks_file_path = sig_fs.joinPath(&peaks_file_buf, &.{ cache_dir, sig_build.memory_budget.Peak_Store.FILE_NAME }) catch {
@@ -457,8 +487,11 @@ pub fn main(init: std.process.Init) !void {
         .target = target_name,
         .cpu = sig_build.getOption([]const u8, &ctx.options, "cpu") orelse "",
         .topological_order = topo,
+        .shared = if (shared_active) &shared else null,
     });
     const sig_end_ns = sig_io.Clock.awake.now(io).nanoseconds;
+    // Leave the ledger now: the exit paths below may end the process.
+    if (shared_active) shared.close();
     const sig_elapsed_ns: u64 = @intCast(sig_end_ns - sig_start_ns);
 
     // ── 10. Save cache ──────────────────────────────────────────────────

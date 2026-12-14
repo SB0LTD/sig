@@ -4,6 +4,25 @@ All notable changes to Sig are documented here.
 
 Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both the Sig version and the upstream Zig language-base version: `sig-X.Y.Z-zigA.B.C.<sha>`.
 
+## [0.6.13] — Build Runner: One Memory Budget for Builds Side by Side
+
+Build-runner and runtime-library release: the compiler and every target's
+output are unchanged from 0.6.12.
+
+### Added
+- `sig build`: builds running side by side on one machine share one memory
+  budget ([doc](doc/build-memory-budget.md#builds-side-by-side)). Each build's
+  running steps count against every build's budget, through a ledger file in
+  the temp directory that every scheduler pass reads and updates under an
+  operating-system file lock. A step still always starts when nothing runs on
+  the machine; a build that has waited 10 seconds with nothing running gets
+  priority; a crashed build's share lapses after 10 seconds. The default
+  budget adds back what the other builds hold. `SIG_BUILD_SHARED_BUDGET`
+  moves the ledger or (`0`) turns sharing off. Before, two builds started
+  together each took 3/4 of the free memory as their own.
+- `lib/sig/os.sig`: `openReadWriteCreate`, `lockFileExclusive`, `unlockFile`
+  (`flock` / `LockFileEx`) and `sleepMs`.
+
 ## [0.6.12] — Native `aarch64-sb0` Backend: Constant Byte Runs
 
 Bug-fix release for the native (non-LLVM) AArch64 backend that the
