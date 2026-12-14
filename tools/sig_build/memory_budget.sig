@@ -91,12 +91,31 @@ pub const Budget_Source = enum {
 };
 
 pub const Budget = struct {
-    /// Bytes the running steps' estimates may add up to; 0 = no limit.
+    /// Bytes the running steps' estimates may add up to; 0 = no limit. With a
+    /// shared budget, the steps of every build on the machine count against it.
     limit: u64,
     source: Budget_Source,
     /// Memory available when the build started; 0 when unknown.
     available: u64,
+    /// What the other builds on the machine held when this one started (a
+    /// shared budget only).
+    others_at_start: u64 = 0,
 };
+
+/// The default budget of a build that shares the machine: memory the other
+/// builds' steps already hold is not available now but is part of what all of
+/// them share, so it is added back before taking 3/4. A budget given by flag
+/// or environment is used as given.
+pub fn resolveSharedBudget(budget: Budget, others_in_use: u64) Budget {
+    if (budget.source != .available_memory or budget.available == 0) return budget;
+    const shared = budget.available +| others_in_use;
+    return .{
+        .limit = shared / DEFAULT_BUDGET_DENOMINATOR * DEFAULT_BUDGET_NUMERATOR,
+        .source = .available_memory,
+        .available = budget.available,
+        .others_at_start = others_in_use,
+    };
+}
 
 /// The budget in force: the flag wins over the environment variable, which
 /// wins over the default. A given value of 0 means "no limit".
@@ -169,12 +188,26 @@ pub const Admission = struct {
     peak_running: usize = 0,
 
     pub fn decide(self: *const Admission, step_bytes: u64) Decision {
+        return self.decideShared(step_bytes, .{}, 0, 0);
+    }
+
+    /// The decision when other builds on the machine share the budget:
+    /// `others` is what they hold, `waiting_since_ns` when this build began
+    /// waiting with nothing running (0 = it is not), `now_ns` the shared
+    /// monotonic clock. With no others this is `decide`.
+    pub fn decideShared(self: *const Admission, step_bytes: u64, others: Others, waiting_since_ns: i64, now_ns: i64) Decision {
         if (self.running >= @max(self.jobs, 1)) return .wait_jobs;
-        // A step always starts when nothing is running: an estimate above the
-        // whole budget must not stop the build.
-        if (self.running == 0) return .start;
+        // Another build has waited with nothing running for too long: admit
+        // nothing new until it has had its turn, unless this build has waited
+        // longer. Its wait then ends when the running steps finish.
+        if (others.oldest_waiting_since_ns != 0 and now_ns - others.oldest_waiting_since_ns >= STARVATION_NS and
+            (waiting_since_ns == 0 or others.oldest_waiting_since_ns < waiting_since_ns)) return .wait_memory;
+        // A step always starts when nothing is running anywhere: an estimate
+        // above the whole budget must not stop the build.
+        if (self.running == 0 and others.running == 0) return .start;
         if (self.limit == 0) return .start;
-        if (self.in_use > self.limit or step_bytes > self.limit - self.in_use) return .wait_memory;
+        const in_use = self.in_use +| others.in_use;
+        if (in_use > self.limit or step_bytes > self.limit - in_use) return .wait_memory;
         return .start;
     }
 
@@ -334,6 +367,142 @@ pub const Peak_Store = struct {
         defer file.close(io);
         file.writeStreamingAll(io, bytes) catch return false;
         return true;
+    }
+};
+
+// ── Builds that share one machine ───────────────────────────────────────────
+//
+// Separate `sig build` processes on one machine share its memory, so each
+// build's running steps count against every build's budget. They meet in a
+// ledger: a small file with one slot per running build (shared_budget.sig
+// does the file and its lock; this is the pure part). A build holds its slot
+// by writing a heartbeat on every scheduler pass; a slot whose heartbeat is
+// older than STALE_NS belongs to a build that crashed or was killed and counts
+// as free. Timestamps come from the system-wide monotonic clock.
+
+pub const NS_PER_S: i64 = 1_000_000_000;
+
+/// A slot not refreshed for this long is free again.
+pub const STALE_NS: i64 = 10 * NS_PER_S;
+
+/// A build that has waited this long with nothing running gets priority: the
+/// others start nothing new until it has started.
+pub const STARVATION_NS: i64 = 10 * NS_PER_S;
+
+pub const LEDGER_SLOTS = 64;
+
+/// What the other builds on the machine hold, as one build reads the ledger.
+pub const Others = struct {
+    /// Sum of their running steps' counted bytes.
+    in_use: u64 = 0,
+    /// Their running steps.
+    running: u32 = 0,
+    /// Builds with a live slot.
+    builds: u32 = 0,
+    /// The earliest time one of them began waiting with nothing running;
+    /// 0 when none is waiting.
+    oldest_waiting_since_ns: i64 = 0,
+};
+
+pub const Ledger = struct {
+    slots: [LEDGER_SLOTS]Slot = @splat(.{}),
+
+    pub const Slot = struct {
+        /// The build that holds the slot; 0 = free.
+        token: u64 = 0,
+        heartbeat_ns: i64 = 0,
+        in_use: u64 = 0,
+        running: u32 = 0,
+        waiting_since_ns: i64 = 0,
+    };
+
+    const magic = [4]u8{ 'S', 'B', 'L', 'G' };
+    const version: u32 = 1;
+    const header_size = 12;
+    const slot_size = 36;
+    pub const FILE_SIZE = header_size + LEDGER_SLOTS * slot_size;
+
+    /// Held by a build that is still alive. A heartbeat far in the future is
+    /// from before a reboot (the monotonic clock restarted): stale too.
+    pub fn live(slot: *const Slot, now_ns: i64) bool {
+        if (slot.token == 0) return false;
+        return now_ns - slot.heartbeat_ns <= STALE_NS and slot.heartbeat_ns - now_ns <= STALE_NS;
+    }
+
+    /// What every live build except `token` holds.
+    pub fn others(self: *const Ledger, token: u64, now_ns: i64) Others {
+        var result: Others = .{};
+        for (&self.slots) |*slot| {
+            if (slot.token == token or !live(slot, now_ns)) continue;
+            result.builds += 1;
+            result.in_use +|= slot.in_use;
+            result.running +|= slot.running;
+            if (slot.waiting_since_ns != 0 and (result.oldest_waiting_since_ns == 0 or slot.waiting_since_ns < result.oldest_waiting_since_ns))
+                result.oldest_waiting_since_ns = slot.waiting_since_ns;
+        }
+        return result;
+    }
+
+    /// The slot of `token`, else a free or stale one claimed for it; null when
+    /// all are held by live builds (the build then runs on its own budget).
+    pub fn slotFor(self: *Ledger, token: u64, now_ns: i64) ?*Slot {
+        for (&self.slots) |*slot| {
+            if (slot.token == token) return slot;
+        }
+        for (&self.slots) |*slot| {
+            if (live(slot, now_ns)) continue;
+            slot.* = .{ .token = token, .heartbeat_ns = now_ns };
+            return slot;
+        }
+        return null;
+    }
+
+    pub fn release(self: *Ledger, token: u64) void {
+        for (&self.slots) |*slot| {
+            if (slot.token == token) slot.* = .{};
+        }
+    }
+
+    fn put(bytes: []u8, value: u64, comptime width: usize) void {
+        for (0..width) |i| bytes[i] = @truncate(value >> @intCast(8 * i));
+    }
+
+    fn get(bytes: []const u8, comptime width: usize) u64 {
+        var value: u64 = 0;
+        for (0..width) |i| value |= @as(u64, bytes[i]) << @intCast(8 * i);
+        return value;
+    }
+
+    pub fn encode(self: *const Ledger, out: *[FILE_SIZE]u8) void {
+        @memcpy(out[0..4], &magic);
+        put(out[4..8], version, 4);
+        put(out[8..12], LEDGER_SLOTS, 4);
+        for (&self.slots, 0..) |*slot, i| {
+            const at = out[header_size + i * slot_size ..][0..slot_size];
+            put(at[0..8], slot.token, 8);
+            put(at[8..16], @bitCast(slot.heartbeat_ns), 8);
+            put(at[16..24], slot.in_use, 8);
+            put(at[24..28], slot.running, 4);
+            put(at[28..36], @bitCast(slot.waiting_since_ns), 8);
+        }
+    }
+
+    /// Replace the contents with what `bytes` holds. Anything that is not a
+    /// complete ledger of this version (a new or damaged file) is empty.
+    pub fn decode(self: *Ledger, bytes: []const u8) void {
+        self.* = .{};
+        if (bytes.len < FILE_SIZE or !sig_mem.eql(u8, bytes[0..4], &magic)) return;
+        if (get(bytes[4..8], 4) != version or get(bytes[8..12], 4) != LEDGER_SLOTS) return;
+        for (&self.slots, 0..) |*slot, i| {
+            const at = bytes[header_size + i * slot_size ..][0..slot_size];
+            slot.* = .{
+                .token = get(at[0..8], 8),
+                .heartbeat_ns = @bitCast(get(at[8..16], 8)),
+                .in_use = get(at[16..24], 8),
+                .running = @intCast(get(at[24..28], 4)),
+                .waiting_since_ns = @bitCast(get(at[28..36], 8)),
+            };
+        }
     }
 };
 
@@ -598,4 +767,220 @@ test "peak store: round trip, replacement, and files that are not ours" {
     try testing.expectEqual(@as(usize, MAX_PEAK_RECORDS), S.store.count);
     try testing.expectEqual(@as(?u64, null), S.store.lookup(0x1000));
     try testing.expectEqual(@as(?u64, (MAX_PEAK_RECORDS + 3) * MIB), S.store.lookup(0x1000 + MAX_PEAK_RECORDS + 2));
+}
+
+test "shared budget: the default adds back what other builds hold" {
+    const alone = resolveBudget(null, null, 8 * GIB);
+    const shared = resolveSharedBudget(alone, 4 * GIB);
+    // 8 GiB free now plus the 4 GiB other builds' steps hold: 3/4 of 12 GiB.
+    try testing.expectEqual(@as(u64, 9 * GIB), shared.limit);
+    try testing.expectEqual(@as(u64, 4 * GIB), shared.others_at_start);
+    // A budget given by flag or environment is used as given.
+    try testing.expectEqual(@as(u64, 5 * GIB), resolveSharedBudget(resolveBudget(5 * GIB, null, 8 * GIB), 4 * GIB).limit);
+    try testing.expectEqual(@as(u64, 6 * GIB), resolveSharedBudget(resolveBudget(null, 6 * GIB, 8 * GIB), 4 * GIB).limit);
+    try testing.expectEqual(@as(u64, 0), resolveSharedBudget(resolveBudget(null, null, 0), 4 * GIB).limit);
+}
+
+test "shared budget: other builds' steps count, and an oversized step waits for an idle machine" {
+    const now: i64 = 100 * NS_PER_S;
+    var admission: Admission = .{ .limit = 12 * GIB, .jobs = 4 };
+    const busy: Others = .{ .in_use = 10 * GIB, .running = 2, .builds = 1 };
+    // Nothing runs here, but 10 GiB run elsewhere: a 4 GiB step waits, 2 GiB fits.
+    try testing.expectEqual(Decision.wait_memory, admission.decideShared(4 * GIB, busy, 0, now));
+    try testing.expectEqual(Decision.start, admission.decideShared(2 * GIB, busy, 0, now));
+    // A step above the whole budget runs only when nothing runs anywhere.
+    try testing.expectEqual(Decision.wait_memory, admission.decideShared(20 * GIB, busy, 0, now));
+    try testing.expectEqual(Decision.start, admission.decideShared(20 * GIB, .{ .builds = 1 }, 0, now));
+    // The job limit is still this build's own.
+    admission.started(MIB);
+    admission.jobs = 1;
+    try testing.expectEqual(Decision.wait_jobs, admission.decideShared(0, .{}, 0, now));
+}
+
+test "shared budget: a build that waited too long gets priority" {
+    var admission: Admission = .{ .limit = 64 * GIB, .jobs = 8 };
+    admission.started(GIB);
+    const waited_since: i64 = 50 * NS_PER_S;
+    const waiting: Others = .{ .in_use = 0, .running = 0, .builds = 1, .oldest_waiting_since_ns = waited_since };
+    // Under the threshold nothing changes.
+    try testing.expectEqual(Decision.start, admission.decideShared(GIB, waiting, 0, waited_since + STARVATION_NS - 1));
+    // Past it, this build admits nothing new, however much memory is free.
+    try testing.expectEqual(Decision.wait_memory, admission.decideShared(GIB, waiting, 0, waited_since + STARVATION_NS));
+    // Unless this build has itself waited longer: the older waiter goes first.
+    try testing.expectEqual(Decision.start, admission.decideShared(GIB, waiting, waited_since - NS_PER_S, waited_since + STARVATION_NS));
+    try testing.expectEqual(Decision.wait_memory, admission.decideShared(GIB, waiting, waited_since + NS_PER_S, waited_since + STARVATION_NS));
+}
+
+test "ledger: slots, staleness, round trip" {
+    const S = struct {
+        var ledger: Ledger = .{};
+        var loaded: Ledger = .{};
+        var bytes: [Ledger.FILE_SIZE]u8 = undefined;
+    };
+    S.ledger = .{};
+    const now: i64 = 1000 * NS_PER_S;
+    const a = S.ledger.slotFor(0xa, now).?;
+    a.* = .{ .token = 0xa, .heartbeat_ns = now, .in_use = 6 * GIB, .running = 2 };
+    const b = S.ledger.slotFor(0xb, now).?;
+    b.* = .{ .token = 0xb, .heartbeat_ns = now - NS_PER_S, .in_use = 3 * GIB, .running = 1, .waiting_since_ns = now - 2 * NS_PER_S };
+    // The same token finds its own slot again.
+    try testing.expectEqual(a, S.ledger.slotFor(0xa, now).?);
+
+    const seen_by_c = S.ledger.others(0xc, now);
+    try testing.expectEqual(@as(u32, 2), seen_by_c.builds);
+    try testing.expectEqual(@as(u64, 9 * GIB), seen_by_c.in_use);
+    try testing.expectEqual(@as(u32, 3), seen_by_c.running);
+    try testing.expectEqual(now - 2 * NS_PER_S, seen_by_c.oldest_waiting_since_ns);
+    // A build does not count itself.
+    try testing.expectEqual(@as(u64, 3 * GIB), S.ledger.others(0xa, now).in_use);
+
+    S.ledger.encode(&S.bytes);
+    S.loaded.decode(&S.bytes);
+    try testing.expectEqual(seen_by_c, S.loaded.others(0xc, now));
+
+    // A build that stopped refreshing its slot is gone after STALE_NS, and so
+    // is a heartbeat from before a reboot (far in the future).
+    const later = now + STALE_NS + 1;
+    try testing.expectEqual(@as(u32, 0), S.loaded.others(0xc, later).builds);
+    try testing.expectEqual(@as(u32, 0), S.loaded.others(0xc, now - 2 * STALE_NS).builds);
+    // Its slot can be claimed again.
+    const reused = S.loaded.slotFor(0xd, later).?;
+    try testing.expectEqual(@as(u64, 0xd), reused.token);
+    S.loaded.release(0xd);
+    try testing.expectEqual(@as(u32, 0), S.loaded.others(0xc, later).builds);
+
+    // A table of live builds is full: the next one gets no slot.
+    S.ledger = .{};
+    for (0..LEDGER_SLOTS) |i| _ = S.ledger.slotFor(0x100 + i, now).?;
+    try testing.expectEqual(@as(?*Ledger.Slot, null), S.ledger.slotFor(0xfff, now));
+
+    // A new (all zero), short or foreign file is an empty ledger.
+    S.loaded.decode(S.bytes[0 .. S.bytes.len - 1]);
+    try testing.expectEqual(@as(u32, 0), S.loaded.others(0xc, now).builds);
+    S.loaded.decode("not a ledger");
+    try testing.expectEqual(@as(u32, 0), S.loaded.others(0xc, now).builds);
+    const zeros: [Ledger.FILE_SIZE]u8 = @splat(0);
+    S.loaded.decode(&zeros);
+    try testing.expectEqual(@as(u32, 0), S.loaded.others(0xc, now).builds);
+}
+
+/// Two builds on one machine, simulated in ticks of one second: each tick
+/// every build reads what the other holds, admits first-fit, and publishes.
+const Shared_Simulation = struct {
+    const Step = Simulation.Step;
+    const Build = struct {
+        steps: []const Step,
+        admission: Admission,
+        state: [32]enum { waiting, running, done } = @splat(.waiting),
+        remaining: [32]u32 = @splat(0),
+        finished: usize = 0,
+        waiting_since_ns: i64 = 0,
+    };
+
+    max_in_use_shared: u64 = 0,
+    max_running: usize = 0,
+    ticks: u32 = 0,
+
+    fn othersOf(builds: []const Build, self_index: usize) Others {
+        var result: Others = .{};
+        for (builds, 0..) |*build, i| {
+            if (i == self_index) continue;
+            result.builds += 1;
+            result.in_use +|= build.admission.in_use;
+            result.running +|= @intCast(build.admission.running);
+            if (build.waiting_since_ns != 0 and (result.oldest_waiting_since_ns == 0 or build.waiting_since_ns < result.oldest_waiting_since_ns))
+                result.oldest_waiting_since_ns = build.waiting_since_ns;
+        }
+        return result;
+    }
+
+    fn run(builds: []Build) !Shared_Simulation {
+        var result: Shared_Simulation = .{};
+        while (true) {
+            var all_done = true;
+            for (builds) |*build| all_done = all_done and build.finished == build.steps.len;
+            if (all_done) break;
+            const now: i64 = @as(i64, result.ticks + 1) * NS_PER_S;
+            for (builds, 0..) |*build, b| {
+                var blocked = false;
+                for (build.steps, 0..) |step, i| {
+                    if (build.state[i] != .waiting) continue;
+                    const decision = build.admission.decideShared(step.bytes, othersOf(builds, b), build.waiting_since_ns, now);
+                    if (decision != .start) {
+                        blocked = true;
+                        continue;
+                    }
+                    build.admission.started(step.bytes);
+                    build.state[i] = .running;
+                    build.remaining[i] = step.ticks;
+                }
+                if (build.admission.running == 0 and blocked) {
+                    if (build.waiting_since_ns == 0) build.waiting_since_ns = now;
+                } else build.waiting_since_ns = 0;
+            }
+            var running: usize = 0;
+            var in_use: u64 = 0;
+            for (builds) |*build| {
+                running += build.admission.running;
+                in_use +|= build.admission.in_use;
+            }
+            // Never a deadlock: something runs somewhere whenever steps remain.
+            try testing.expect(running > 0);
+            result.max_running = @max(result.max_running, running);
+            if (running > 1) result.max_in_use_shared = @max(result.max_in_use_shared, in_use);
+            result.ticks += 1;
+            try testing.expect(result.ticks < 10_000);
+            for (builds) |*build| {
+                for (build.steps, 0..) |step, i| {
+                    if (build.state[i] != .running) continue;
+                    build.remaining[i] -= 1;
+                    if (build.remaining[i] != 0) continue;
+                    build.state[i] = .done;
+                    build.admission.finished(step.bytes);
+                    build.finished += 1;
+                }
+            }
+        }
+        return result;
+    }
+};
+
+test "simulated machine: two builds never share more than the budget, and both finish" {
+    // Two contract builds of 4-8 GiB compiles on a 12 GiB budget: alone each
+    // fits, together they would put 8 + 7 + 6 GiB side by side.
+    const contracts = [_]Simulation.Step{
+        .{ .bytes = 8 * GIB, .ticks = 5 }, .{ .bytes = 6 * GIB, .ticks = 4 },
+        .{ .bytes = 300 * MIB, .ticks = 1 }, .{ .bytes = 4 * GIB, .ticks = 3 },
+    };
+    const others = [_]Simulation.Step{
+        .{ .bytes = 7 * GIB, .ticks = 4 }, .{ .bytes = 300 * MIB, .ticks = 2 },
+        .{ .bytes = 5 * GIB, .ticks = 2 }, .{ .bytes = 300 * MIB, .ticks = 1 },
+    };
+    var builds = [_]Shared_Simulation.Build{
+        .{ .steps = &contracts, .admission = .{ .limit = 12 * GIB, .jobs = 4 } },
+        .{ .steps = &others, .admission = .{ .limit = 12 * GIB, .jobs = 4 } },
+    };
+    const shared = try Shared_Simulation.run(&builds);
+    try testing.expect(shared.max_in_use_shared <= 12 * GIB);
+    try testing.expect(shared.max_running > 1);
+    try testing.expectEqual(contracts.len, builds[0].finished);
+    try testing.expectEqual(others.len, builds[1].finished);
+}
+
+test "simulated machine: an oversized step is not starved by a stream of small ones" {
+    // One build needs 20 GiB (over the budget: it must run alone); the other
+    // keeps 3 GiB steps going for a long time. Without priority for the
+    // waiter, the small steps would always overlap and the big one never start.
+    const big = [_]Simulation.Step{.{ .bytes = 20 * GIB, .ticks = 2 }};
+    var stream: [30]Simulation.Step = undefined;
+    for (&stream, 0..) |*step, i| step.* = .{ .bytes = 3 * GIB, .ticks = @intCast(2 + i % 3) };
+    var builds = [_]Shared_Simulation.Build{
+        .{ .steps = &stream, .admission = .{ .limit = 12 * GIB, .jobs = 3 } },
+        .{ .steps = &big, .admission = .{ .limit = 12 * GIB, .jobs = 4 } },
+    };
+    const shared = try Shared_Simulation.run(&builds);
+    try testing.expectEqual(big.len, builds[1].finished);
+    try testing.expectEqual(stream.len, builds[0].finished);
+    // With only small steps overlapping, the budget held.
+    try testing.expect(shared.max_in_use_shared <= 12 * GIB);
 }

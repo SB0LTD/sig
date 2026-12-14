@@ -53,6 +53,63 @@ memory on Windows, free plus inactive pages on macOS. The remaining quarter is
 headroom for the build runner, the file cache and estimates that turn out low.
 If the system does not report the figure there is no limit.
 
+## Builds side by side
+
+Separate `sig build` processes on one machine (several terminals, agents or CI
+jobs in one virtual machine) share the machine's memory, so they share one
+budget. Without this, each build would claim 3/4 of the memory that was free
+when it started, and two contract builds started together could each admit an
+8 GiB compile.
+
+The builds meet in a small ledger file, one slot per running build:
+
+| | |
+|---|---|
+| where | `SIG_BUILD_SHARED_BUDGET=<file>`, else `sig-build-budget.bin` in the temp directory (`$TMPDIR` or `/tmp`; `%TEMP%` on Windows) |
+| off | `SIG_BUILD_SHARED_BUDGET=0`; also a build with no limit (`--maxrss 0`) does not take part |
+| size | 2.3 KB, 64 slots; a 65th build at once runs on its own budget |
+
+On every scheduler pass (four times a second while steps run) a build takes an
+exclusive lock on the file, reads what the other builds' running steps count
+for, decides what to start, writes its own figure and releases the lock. Two
+builds therefore never both see the same free memory. The lock is the
+operating system's (`flock` on Linux and macOS, `LockFileEx` on Windows): it
+is released when a process ends, so a crashed build never leaves the file
+locked.
+
+With other builds, the rule becomes:
+
+1. their running steps count against the budget beside this build's own;
+2. **a step always starts when nothing is running on the machine**, so an
+   estimate larger than the whole budget still runs, alone;
+3. a build held back only by the others checks again every 250 ms;
+4. **no build starves.** A build that has waited 10 seconds with nothing
+   running gets priority: the others start nothing new until it has started.
+   Its wait then ends when their running steps finish.
+
+The default budget counts what the other builds' steps hold as available: it
+is part of what all of them share. A build started next to one that holds
+6 GiB on a machine with 9 GiB free takes 3/4 of 15 GiB, not 3/4 of 9 GiB.
+`--maxrss` and `SIG_BUILD_MAXRSS` are used as given. Each build keeps its own
+`-j`.
+
+A build that stops refreshing its slot for 10 seconds (it crashed or was
+killed) no longer counts. Slots hold a random token, counts and timestamps,
+no paths or names. A file that cannot be created, opened or locked leaves the
+build on its own budget, as before; so does a damaged file or one from another
+version, which is treated as empty.
+
+`--verbose` shows the ledger in use, and names the other builds when they hold
+a step back:
+
+```
+memory budget shared through /tmp/sig-build-budget.bin: 1 other builds, 6912 MiB in use by 1 running steps
+  WAIT:  contract-index (memory: needs 5120 MiB, 6912 of 11264 MiB in use by 0 running here and 6912 MiB by 1 running in 1 other builds)
+```
+
+To give a group of builds a budget of their own (one per container, say),
+point them at a ledger of their own with `SIG_BUILD_SHARED_BUDGET`.
+
 ## The estimate of a step
 
 In this order:
@@ -182,3 +239,4 @@ sum of estimates in use and how many steps the budget held back.
 | `--maxrss <n>`, `SIG_BUILD_MAXRSS` | the budget; `0` = no limit |
 | `-j<N>` | job slots; applies together with the budget |
 | `<cache>/step_rss.bin` | measured peaks; safe to cache, restore stale, or delete |
+| `SIG_BUILD_SHARED_BUDGET` | the ledger shared by builds on one machine; `0` = do not share |

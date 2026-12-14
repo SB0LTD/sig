@@ -56,6 +56,7 @@ pub const FILE_SHARE_WRITE: DWORD = 0x00000002;
 pub const FILE_SHARE_DELETE: DWORD = 0x00000004;
 pub const CREATE_ALWAYS: DWORD = 2;
 pub const OPEN_EXISTING: DWORD = 3;
+pub const OPEN_ALWAYS: DWORD = 4;
 pub const FILE_ATTRIBUTE_NORMAL: DWORD = 0x80;
 pub const FILE_ATTRIBUTE_DIRECTORY: DWORD = 0x10;
 pub const FILE_ATTRIBUTE_REPARSE_POINT: DWORD = 0x400;
@@ -101,6 +102,17 @@ pub const SECURITY_ATTRIBUTES = extern struct {
     lpSecurityDescriptor: ?LPVOID,
     bInheritHandle: BOOL,
 };
+
+// Byte-range locks (LockFileEx/UnlockFileEx): only Offset/OffsetHigh are
+// used, the rest stays zero.
+pub const OVERLAPPED = extern struct {
+    Internal: ULONG_PTR = 0,
+    InternalHigh: ULONG_PTR = 0,
+    Offset: DWORD = 0,
+    OffsetHigh: DWORD = 0,
+    hEvent: ?HANDLE = null,
+};
+pub const LOCKFILE_EXCLUSIVE_LOCK: DWORD = 0x00000002;
 
 // ── Windows Kernel32 Externs ────────────────────────────────────────────────
 
@@ -150,6 +162,25 @@ pub const kernel32 = if (native_os == .windows) struct {
         lpNewFilePointer: ?*LARGE_INTEGER,
         dwMoveMethod: DWORD,
     ) callconv(.winapi) BOOL;
+
+    pub extern "kernel32" fn LockFileEx(
+        hFile: HANDLE,
+        dwFlags: DWORD,
+        dwReserved: DWORD,
+        nNumberOfBytesToLockLow: DWORD,
+        nNumberOfBytesToLockHigh: DWORD,
+        lpOverlapped: *OVERLAPPED,
+    ) callconv(.winapi) BOOL;
+
+    pub extern "kernel32" fn UnlockFileEx(
+        hFile: HANDLE,
+        dwReserved: DWORD,
+        nNumberOfBytesToUnlockLow: DWORD,
+        nNumberOfBytesToUnlockHigh: DWORD,
+        lpOverlapped: *OVERLAPPED,
+    ) callconv(.winapi) BOOL;
+
+    pub extern "kernel32" fn Sleep(dwMilliseconds: DWORD) callconv(.winapi) void;
 
     pub extern "kernel32" fn CreateDirectoryW(
         lpPathName: LPCWSTR,
@@ -541,6 +572,11 @@ pub const posix = if (native_os != .windows) struct {
     pub extern "c" fn readdir(dirp: *DIR) callconv(.c) ?*Dirent;
     pub extern "c" fn closedir(dirp: *DIR) callconv(.c) c_int;
     pub extern "c" fn clock_gettime(clk_id: c_int, tp: *timespec) callconv(.c) c_int;
+    pub extern "c" fn nanosleep(req: *const timespec, rem: ?*timespec) callconv(.c) c_int;
+    /// BSD advisory lock on a whole file (glibc, musl, Bionic, Darwin).
+    pub extern "c" fn flock(fd: c_int, operation: c_int) callconv(.c) c_int;
+    pub const LOCK_EX: c_int = 2;
+    pub const LOCK_UN: c_int = 8;
     pub extern "c" fn _exit(status: c_int) callconv(.c) noreturn;
     pub extern "c" fn pthread_create(
         thread: *u64,
@@ -1848,6 +1884,149 @@ pub fn clockMonotonicNs() i64 {
         _ = posix.clock_gettime(posix.CLOCK_MONOTONIC, &ts);
         return @as(i64, ts.tv_sec) * 1_000_000_000 + @as(i64, ts.tv_nsec);
     }
+}
+
+/// Sleep the calling thread for `ms` milliseconds.
+pub fn sleepMs(ms: u32) void {
+    if (sb0_native) {
+        const until = sb0.monotonicNs() + @as(i64, ms) * 1_000_000;
+        while (sb0.monotonicNs() < until) _ = sb0.trap(.thread_yield, 0, 0, 0);
+        return;
+    }
+    if (native_os == .windows) {
+        kernel32.Sleep(ms);
+        return;
+    }
+    if (direct_linux) {
+        var request: linux.timespec = .{ .sec = @intCast(ms / 1000), .nsec = @intCast(@as(u64, ms % 1000) * 1_000_000) };
+        var remaining: linux.timespec = undefined;
+        while (linux.errno(linux.nanosleep(&request, &remaining)) == .INTR) request = remaining;
+        return;
+    }
+    var request: posix.timespec = .{ .tv_sec = @intCast(ms / 1000), .tv_nsec = @intCast(@as(u64, ms % 1000) * 1_000_000) };
+    var remaining: posix.timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
+    while (posix.nanosleep(&request, &remaining) != 0) request = remaining;
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// Files shared between processes
+// ══════════════════════════════════════════════════════════════════════════════
+
+/// Open a file for reading and writing, creating it when it does not exist
+/// (mode 0666 less the umask, so other users on the machine can share it when
+/// the umask allows). Existing contents are kept.
+pub fn openReadWriteCreate(path: []const u8) OpenError!fd_t {
+    if (sb0_native) return error.Unsupported;
+    if (direct_linux) return linuxOpen(path, .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true }, 0o666);
+    if (native_os == .windows) {
+        var wide_buf: [MAX_PATH_WIDE + 1]u16 = undefined;
+        _ = utf8ToWide(path, &wide_buf) orelse return error.SystemError;
+        const wide_path: LPCWSTR = @ptrCast(&wide_buf);
+        const handle = kernel32.CreateFileW(
+            wide_path,
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null,
+            OPEN_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            null,
+        );
+        if (@intFromPtr(handle) == @as(usize, @bitCast(@as(isize, -1)))) {
+            const err = kernel32.GetLastError();
+            if (err == ERROR_PATH_NOT_FOUND) return error.FileNotFound;
+            return error.AccessDenied;
+        }
+        return handle;
+    } else {
+        var path_buf: [4096]u8 = undefined;
+        if (path.len >= path_buf.len) return error.SystemError;
+        @memcpy(path_buf[0..path.len], path);
+        path_buf[path.len] = 0;
+        const path_z: [*:0]const u8 = path_buf[0..path.len :0];
+        const mode: posix.mode_t = 0o666;
+        const fd = posix.open(path_z, posix.O_RDWR | posix.O_CREAT | posix.O_CLOEXEC, mode);
+        if (fd < 0) return error.AccessDenied;
+        return fd;
+    }
+}
+
+/// Wait until this process holds an exclusive lock on the whole file. Locks
+/// are advisory (only processes that also lock are held back) and belong to
+/// the open file: the system releases them when the descriptor is closed or
+/// the process ends, so a crashed holder never leaves a file locked.
+/// False when the system refused the lock.
+pub fn lockFileExclusive(fd: fd_t) bool {
+    if (sb0_native) return false;
+    if (direct_linux) {
+        while (true) {
+            switch (linux.errno(linux.flock(fd, 2))) { // LOCK_EX
+                .SUCCESS => return true,
+                .INTR => continue,
+                else => return false,
+            }
+        }
+    }
+    if (native_os == .windows) {
+        var overlapped: OVERLAPPED = .{};
+        return kernel32.LockFileEx(fd, LOCKFILE_EXCLUSIVE_LOCK, 0, 0xffff_ffff, 0xffff_ffff, &overlapped) != FALSE;
+    }
+    var attempts: u32 = 0;
+    while (posix.flock(fd, posix.LOCK_EX) != 0) : (attempts += 1) {
+        // EINTR is the only failure worth retrying, and libc does not say
+        // which one it was without errno: retry a few times, then give up.
+        if (attempts == 16) return false;
+    }
+    return true;
+}
+
+/// Release a lock taken with lockFileExclusive.
+pub fn unlockFile(fd: fd_t) void {
+    if (sb0_native) return;
+    if (direct_linux) {
+        _ = linux.flock(fd, 8); // LOCK_UN
+        return;
+    }
+    if (native_os == .windows) {
+        var overlapped: OVERLAPPED = .{};
+        _ = kernel32.UnlockFileEx(fd, 0, 0xffff_ffff, 0xffff_ffff, &overlapped);
+        return;
+    }
+    _ = posix.flock(fd, posix.LOCK_UN);
+}
+
+test "shared files: a locked file can be read, rewritten and unlocked" {
+    const std = @import("std");
+    if (native_os != .windows and native_os != .linux and native_os != .macos) return;
+    // One fixed name in the temp directory, reused by every run (there is no
+    // delete here).
+    var path_buf: [600]u8 = undefined;
+    const path = if (native_os == .windows) blk: {
+        const name = [_:0]u16{ 'T', 'E', 'M', 'P' };
+        var wide: [260]u16 = undefined;
+        const n = kernel32.GetEnvironmentVariableW(&name, &wide, wide.len);
+        if (n == 0 or n >= wide.len) return error.SkipZigTest;
+        const len = wideToUtf8(wide[0..n], &path_buf) orelse return error.SkipZigTest;
+        const suffix = "\\sig-os-lock-test.bin";
+        @memcpy(path_buf[len..][0..suffix.len], suffix);
+        break :blk path_buf[0 .. len + suffix.len];
+    } else "/tmp/sig-os-lock-test.bin";
+    const fd = try openReadWriteCreate(path);
+    defer closeFd(fd);
+    try std.testing.expect(lockFileExclusive(fd));
+    try std.testing.expect(writeAll(fd, "ledger"));
+    try std.testing.expect(seekFd(fd, 0));
+    var buf: [6]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 6), readFd(fd, &buf, buf.len));
+    try std.testing.expectEqualStrings("ledger", &buf);
+    unlockFile(fd);
+    // A second descriptor of the same file takes the lock once it is free.
+    const again = try openReadWriteCreate(path);
+    defer closeFd(again);
+    try std.testing.expect(lockFileExclusive(again));
+    unlockFile(again);
+    const before = clockMonotonicNs();
+    sleepMs(20);
+    try std.testing.expect(clockMonotonicNs() - before >= 15 * std.time.ns_per_ms);
 }
 
 // ══════════════════════════════════════════════════════════════════════════════

@@ -13,6 +13,11 @@
 //!                   its peak is measured and kept all the same.
 //!   hogs            four steps whose children hold 300 MiB for 3 seconds, with
 //!                   nothing declared: a build to time with and without a budget.
+//!   shared-hold     declares 600 MiB and runs for -Dhold-ms (4 s), then writes
+//!                   the file -Dmarker. run.sh starts it in one build ...
+//!   shared-late     ... and this, declaring 600 MiB, in a second build beside
+//!                   it: -Dexpect-shared=held|free says whether it must wait
+//!                   for the first build's step (the marker exists at its start).
 const std = @import("std");
 const builtin = @import("builtin");
 const sig_build = @import("sig_build");
@@ -128,6 +133,32 @@ fn liveCheck(ctx: *sig_build.Step_Context) sig_build.SigError!void {
     }
 }
 
+/// Spin for -Dhold-ms milliseconds, then create the -Dmarker file.
+fn sharedHold(ctx: *sig_build.Step_Context) sig_build.SigError!void {
+    const hold_ms = ctx.build_ctx.option(u64, "hold-ms", "how long shared-hold runs") orelse 4000;
+    const start = sig_build.sig_io.Clock.awake.now(ctx.io).nanoseconds;
+    while (elapsedMs(ctx, start) < @as(i64, @intCast(hold_ms))) std.atomic.spinLoopHint();
+    const marker = ctx.build_ctx.option([]const u8, "marker", "file shared-hold creates when done") orelse return;
+    const file = sig_build.sig_io.Dir.cwd().createFile(ctx.io, marker, .{}) catch return error.QuotaExceeded;
+    file.close(ctx.io);
+}
+
+fn sharedLate(ctx: *sig_build.Step_Context) sig_build.SigError!void {
+    const marker = ctx.build_ctx.option([]const u8, "marker", "file shared-hold creates when done") orelse return;
+    var after = false;
+    if (sig_build.sig_io.Dir.cwd().openFile(ctx.io, marker, .{})) |file| {
+        file.close(ctx.io);
+        after = true;
+    } else |_| {}
+    sig_build.printMsg(ctx.io, "shared-late: started {s}", .{if (after) "after the other build's step finished" else "while the other build's step was running"});
+    const expected = ctx.build_ctx.option([]const u8, "expect-shared", "held or free") orelse return;
+    const ok = (same(expected, "held") and after) or (same(expected, "free") and !after);
+    if (!ok) {
+        sig_build.printMsg(ctx.io, "shared-late: expected {s}", .{expected});
+        return error.QuotaExceeded;
+    }
+}
+
 fn nothing(ctx: *sig_build.Step_Context) sig_build.SigError!void {
     _ = ctx;
 }
@@ -185,6 +216,12 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
         try ctx.addDependency(step, hog);
         try ctx.addDependency(hogs, step);
     }
+
+    // One step for each of two builds that run side by side.
+    const shared_hold = try ctx.addStep("shared-hold", "declares 600 MiB, runs 4 seconds", &sharedHold);
+    const shared_late = try ctx.addStep("shared-late", "declares 600 MiB, started in a second build", &sharedLate);
+    try ctx.setStepMaxRss(shared_hold, 600 * MIB);
+    try ctx.setStepMaxRss(shared_late, 600 * MIB);
 
     // A step that fails after its child used memory.
     const hog_fail = try ctx.addStep("hog-fail", "holds 300 MiB, then fails", &hogFail);
