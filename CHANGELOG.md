@@ -4,7 +4,10 @@ All notable changes to Sig are documented here.
 
 Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both the Sig version and the upstream Zig language-base version: `sig-X.Y.Z-zigA.B.C.<sha>`.
 
-## [Unreleased]
+## [0.6.13] — Build Runner: One Memory Budget for Builds Side by Side
+
+Build-runner and runtime-library release: the compiler and every target's
+output are unchanged from 0.6.12.
 
 ### Added
 - `sig build`: builds running side by side on one machine share one memory
