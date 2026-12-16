@@ -3077,9 +3077,6 @@ fn makeSteps(
     var pending_count: usize = 0;
     var total_compile_errors: usize = 0;
 
-    var cleanup_task = io.async(cleanTmpFiles, .{ maker, step_stack.keys() });
-    defer cleanup_task.await(io);
-
     for (step_stack.keys()) |step_index| {
         const make_step = maker.stepByIndex(step_index);
         test_pass_count += make_step.test_results.passCount();
@@ -3106,6 +3103,10 @@ fn makeSteps(
             },
         }
     }
+
+    // This can re-arm steps so it must not be moved above the loop that inspects Step state.
+    var cleanup_task = io.async(cleanTmpFiles, .{ maker, step_stack.keys() });
+    defer cleanup_task.await(io);
 
     if (fuzz) |mode| blk: {
         switch (native_os) {
