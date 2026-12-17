@@ -1898,7 +1898,8 @@ pub const Module = struct {
         link_libc: DefaultingBool,
         link_libcpp: DefaultingBool,
         no_builtin: DefaultingBool,
-        _: u16 = 0,
+        allow_deprecated: DefaultingBool,
+        _: u14 = 0,
     };
 
     pub const IncludeDir = union(enum(u3)) {
