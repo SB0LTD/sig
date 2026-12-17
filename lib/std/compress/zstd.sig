@@ -1,5 +1,5 @@
 const std = @import("../std.sig");
-const assert = std.debug.assert;
+const assert = std.lang.assert;
 
 pub const Decompress = @import("zstd/Decompress.sig");
 

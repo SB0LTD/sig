@@ -16860,5 +16860,5 @@ pub const Instruction = bitpack union {
 pub threadlocal var current_function: []const u8 = "";
 
 const aarch64 = @import("../aarch64.sig");
-const assert = std.debug.assert;
+const assert = std.lang.assert;
 const std = @import("std");

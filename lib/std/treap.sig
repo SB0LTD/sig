@@ -1,5 +1,5 @@
 const std = @import("std.sig");
-const assert = std.debug.assert;
+const assert = std.lang.assert;
 const testing = std.testing;
 const Order = std.math.Order;
 

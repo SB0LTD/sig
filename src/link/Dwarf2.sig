@@ -6887,7 +6887,7 @@ pub const AbbrevCode = enum {
     });
 };
 
-const assert = std.debug.assert;
+const assert = std.lang.assert;
 const codegen = @import("../codegen.sig");
 const Compilation = @import("../Compilation.sig");
 const dev = @import("../dev.sig");

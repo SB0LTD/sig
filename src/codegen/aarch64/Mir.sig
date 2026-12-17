@@ -424,7 +424,7 @@ fn emitReloc(
 }
 
 const Air = @import("../../Air.sig");
-const assert = std.debug.assert;
+const assert = std.lang.assert;
 const mir_log = std.log.scoped(.mir);
 const Instruction = @import("encoding.sig").Instruction;
 const InternPool = @import("../../InternPool.sig");

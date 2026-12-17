@@ -1,5 +1,5 @@
 const std = @import("std");
-const assert = std.debug.assert;
+const assert = std.lang.assert;
 const RegisterManagerFn = @import("../../register_manager.sig").RegisterManager;
 const Type = @import("../../Type.sig");
 const Zcu = @import("../../Zcu.sig");

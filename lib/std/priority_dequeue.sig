@@ -1,6 +1,6 @@
 const std = @import("std.sig");
 const Allocator = std.mem.Allocator;
-const assert = std.debug.assert;
+const assert = std.lang.assert;
 const Order = std.math.Order;
 const testing = std.testing;
 const expect = testing.expect;

@@ -13,7 +13,7 @@ const LazyPath = std.Build.Configuration.LazyPath;
 const Package = std.Build.Configuration.Package;
 const Path = std.Build.Cache.Path;
 const Configuration = std.Build.Configuration;
-const assert = std.debug.assert;
+const assert = std.lang.assert;
 
 const WebServer = @import("WebServer.sig");
 const Maker = @import("../Maker.sig");
@@ -391,7 +391,7 @@ pub fn captureChildProcess(
     const graph = maker.graph;
     const io = graph.io;
 
-    s.setFailedCommand(gpa, options.argv, .{});
+    s.setFailedCommand(gpa, .{ .argv = options.argv });
 
     try handleChildProcUnsupported(s, maker);
     try graph.handleVerbose(null, null, options.argv);
@@ -429,16 +429,10 @@ pub fn clearFailedCommand(s: *Step, gpa: Allocator) void {
 pub fn setFailedCommand(
     s: *Step,
     gpa: Allocator,
-    argv: []const []const u8,
-    options: std.sig.AllocPrintCmdOptions,
+    command: std.sig.SubprocessCommand,
 ) void {
     s.clearFailedCommand(gpa);
-    s.result_failed_command = gpa.print("{f}", .{std.sig.SubprocessCommand{
-        .argv = argv,
-        .cwd = options.cwd,
-        .child_env = options.child_env,
-        .parent_env = options.parent_env,
-    }}) catch |err| switch (err) {
+    s.result_failed_command = gpa.print("{f}", .{command}) catch |err| switch (err) {
         error.OutOfMemory => {
             s.result_oom = true;
             return;
@@ -510,7 +504,7 @@ pub fn evalZigProcess(
     const io = graph.io;
 
     // If an error occurs, it's happened in this command:
-    errdefer s.setFailedCommand(gpa, argv, .{});
+    errdefer s.setFailedCommand(gpa, .{ .argv = argv });
 
     if (s.getZigProcess()) |zp| update: {
         assert(watch);

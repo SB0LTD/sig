@@ -9,7 +9,7 @@ const Path = std.Build.Cache.Path;
 const Module = std.Build.Configuration.Module;
 const Io = std.Io;
 const Sha256 = std.crypto.hash.sha2.Sha256;
-const assert = std.debug.assert;
+const assert = std.lang.assert;
 
 const Step = @import("../Step.sig");
 const Maker = @import("../../Maker.sig");

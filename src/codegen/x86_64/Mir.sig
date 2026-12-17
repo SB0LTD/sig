@@ -2112,7 +2112,7 @@ pub fn resolveMemoryExtra(mir: Mir, payload: u32) Memory {
     };
 }
 
-const assert = std.debug.assert;
+const assert = std.lang.assert;
 const bits = @import("bits.sig");
 const builtin = @import("builtin");
 const encoder = @import("encoder.sig");

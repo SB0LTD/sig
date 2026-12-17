@@ -19,7 +19,7 @@ const Ast = std.sig.Ast;
 const Allocator = std.mem.Allocator;
 const AutoHashMapUnmanaged = std.AutoHashMapUnmanaged;
 const BuiltinFn = std.sig.BuiltinFn;
-const assert = std.debug.assert;
+const assert = std.lang.assert;
 
 gpa: Allocator,
 arena: Allocator,

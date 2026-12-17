@@ -2447,7 +2447,7 @@ fn parseCurlySuffixExpr(p: *Parse) !?Node.Index {
         }
         const comma = (p.tokenTag(p.tok_i - 2)) == .comma;
         const inits = p.scratch.items[scratch_top..];
-        std.debug.assert(inits.len != 0);
+        std.lang.assert(inits.len != 0);
         if (inits.len <= 1) {
             return try p.addNode(.{
                 .tag = if (comma) .struct_init_one_comma else .struct_init_one,
@@ -2691,7 +2691,7 @@ fn parsePrimaryTypeExpr(p: *Parse) !?Node.Index {
                     }
                     const comma = (p.tokenTag(p.tok_i - 2)) == .comma;
                     const inits = p.scratch.items[scratch_top..];
-                    std.debug.assert(inits.len != 0);
+                    std.lang.assert(inits.len != 0);
                     if (inits.len <= 2) {
                         return try p.addNode(.{
                             .tag = if (comma) .struct_init_dot_two_comma else .struct_init_dot_two,
@@ -3753,7 +3753,7 @@ fn nextToken(p: *Parse) TokenIndex {
 
 const Parse = @This();
 const std = @import("../std.sig");
-const assert = std.debug.assert;
+const assert = std.lang.assert;
 const Allocator = std.mem.Allocator;
 const Ast = std.sig.Ast;
 const Node = Ast.Node;

@@ -225,7 +225,7 @@ const builtin = @import("builtin");
 const Type = @import("../../Type.sig");
 const bits = @import("bits.sig");
 
-const assert = std.debug.assert;
+const assert = std.lang.assert;
 
 const Register = bits.Register;
 const CSR = bits.CSR;

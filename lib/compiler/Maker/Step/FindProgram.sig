@@ -4,7 +4,7 @@ const builtin = @import("builtin");
 const std = @import("std");
 const Io = std.Io;
 const Configuration = std.Build.Configuration;
-const assert = std.debug.assert;
+const assert = std.lang.assert;
 
 const Step = @import("../Step.sig");
 const Maker = @import("../../Maker.sig");

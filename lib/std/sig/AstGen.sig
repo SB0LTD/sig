@@ -5,7 +5,7 @@ const std = @import("std");
 const Ast = std.sig.Ast;
 const mem = std.mem;
 const Allocator = std.mem.Allocator;
-const assert = std.debug.assert;
+const assert = std.lang.assert;
 const ArrayList = std.ArrayList;
 const StringIndexAdapter = std.hash_map.StringIndexAdapter;
 const StringIndexContext = std.hash_map.StringIndexContext;
@@ -8884,7 +8884,7 @@ fn ptrCast(
 
         var buf: [2]Ast.Node.Index = undefined;
         const args = tree.builtinCallParams(&buf, node).?;
-        std.debug.assert(args.len <= 2);
+        std.lang.assert(args.len <= 2);
 
         if (args.len == 0) break; // 0 args
 
@@ -8911,7 +8911,7 @@ fn ptrCast(
 
             node = args[0];
         } else {
-            std.debug.assert(args.len == 2);
+            std.lang.assert(args.len == 2);
             if (info.param_count != 2) break;
 
             switch (info.tag) {
