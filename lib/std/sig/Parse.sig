@@ -1,19 +1,29 @@
 //! Represents in-progress parsing, will be converted to an Ast after completion.
+//!
+//! This recursive descent parser must be "predictive," using only constant
+//! token lookahead and never backtracking.
+//!
+//! This means that whenever the parser encounters a choice it is allowed to look
+//! at the next k tokens in order to make that choice, where k is a fixed constant.
+//!
+//! Once the parser has made the choice, it must either succeed at parsing that sub
+//! expression or fail entirely and present an error to the user. The parser is never
+//! allowed to backtrack and make a different choice to see if that one succeeds.
+//!
+//! This ensures worst-case linear runtime rather than worst-case exponential runtime
+//! and requires the Sig grammar to be LL(k).
+const Parse = @This();
 
-// This recursive descent parser must be "predictive," using only constant
-// token lookahead and never backtracking.
-//
-// This means that whenever the parser encounters a choice it is allowed to look
-// at the next k tokens in order to make that choice, where k is a fixed constant.
-//
-// Once the parser has made the choice, it must either succeed at parsing that sub
-// expression or fail entirely and present an error to the user. The parser is never
-// allowed to backtrack and make a different choice to see if that one succeeds.
-//
-// This ensures worst-case linear runtime rather than worst-case exponential runtime
-// and requires the Sig grammar to be LL(k).
-
-pub const Error = error{ParseError} || Allocator.Error;
+const std = @import("../std.sig");
+const assert = std.lang.assert;
+const Allocator = std.mem.Allocator;
+const Ast = std.sig.Ast;
+const AstError = std.sig.Ast.Error;
+const ExtraIndex = std.sig.Ast.ExtraIndex;
+const Node = std.sig.Ast.Node;
+const OptionalTokenIndex = std.sig.Ast.OptionalTokenIndex;
+const Token = std.sig.Token;
+const TokenIndex = std.sig.Ast.TokenIndex;
 
 gpa: Allocator,
 source: []const u8,
@@ -24,6 +34,8 @@ nodes: Ast.NodeList,
 extra_data: std.ArrayList(u32),
 scratch: std.ArrayList(Node.Index),
 recover: bool,
+
+pub const Error = error{ParseError} || Allocator.Error;
 
 fn tokenTag(p: *const Parse, token_index: TokenIndex) Token.Tag {
     return p.tokens.items(.tag)[token_index];
@@ -2447,7 +2459,7 @@ fn parseCurlySuffixExpr(p: *Parse) !?Node.Index {
         }
         const comma = (p.tokenTag(p.tok_i - 2)) == .comma;
         const inits = p.scratch.items[scratch_top..];
-        std.lang.assert(inits.len != 0);
+        assert(inits.len != 0);
         if (inits.len <= 1) {
             return try p.addNode(.{
                 .tag = if (comma) .struct_init_one_comma else .struct_init_one,
@@ -2691,7 +2703,7 @@ fn parsePrimaryTypeExpr(p: *Parse) !?Node.Index {
                     }
                     const comma = (p.tokenTag(p.tok_i - 2)) == .comma;
                     const inits = p.scratch.items[scratch_top..];
-                    std.lang.assert(inits.len != 0);
+                    assert(inits.len != 0);
                     if (inits.len <= 2) {
                         return try p.addNode(.{
                             .tag = if (comma) .struct_init_dot_two_comma else .struct_init_dot_two,
@@ -3750,18 +3762,6 @@ fn nextToken(p: *Parse) TokenIndex {
     p.tok_i += 1;
     return result;
 }
-
-const Parse = @This();
-const std = @import("../std.sig");
-const assert = std.lang.assert;
-const Allocator = std.mem.Allocator;
-const Ast = std.sig.Ast;
-const Node = Ast.Node;
-const AstError = Ast.Error;
-const TokenIndex = Ast.TokenIndex;
-const OptionalTokenIndex = Ast.OptionalTokenIndex;
-const ExtraIndex = Ast.ExtraIndex;
-const Token = std.sig.Token;
 
 test {
     _ = @import("parser_test.sig");
