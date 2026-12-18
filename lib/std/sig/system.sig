@@ -893,7 +893,7 @@ fn detectAbiAndDynamicLinkerFromFile(
                 else => break :glibc_ver,
             };
 
-            // There is no `DT_RUNPATH` so we try to find `libc.so.6` inside the same directory as
+            // There is no `DT.RUNPATH` so we try to find `libc.so.6` inside the same directory as
             // the dynamic linker.
             if (fs.path.dirname(real_dl_path)) |rpath| {
                 if (glibc.verFromRPath(io, rpath)) |ver| {
