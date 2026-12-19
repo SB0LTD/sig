@@ -11,6 +11,9 @@ pub const big = @import("math/big.sig");
 pub const complex = @import("math/complex.sig");
 pub const Complex = complex.Complex;
 
+pub const egcd = @import("math/egcd.sig").egcd;
+pub const Egcd = @import("math/egcd.sig").Egcd;
+
 pub const frexp = @import("math/frexp.sig").frexp;
 pub const Frexp = @import("math/frexp.sig").Frexp;
 
@@ -2491,6 +2494,7 @@ test {
     _ = atanh;
     _ = cbrt;
     _ = cosh;
+    _ = egcd;
     _ = expm1;
     _ = frexp;
     _ = gamma;
