@@ -466,10 +466,16 @@ fn printOutput(
                 "--color",  "on",
                 input_path,
             });
+            try shell_out.print("$ Sig test {s}.sig ", .{code_name});
+
             if (opt_SIG_LIB_DIR) |SIG_LIB_DIR| {
                 try test_args.appendSlice(arena, &.{ "--Sig-lib-dir", SIG_LIB_DIR });
             }
-            try shell_out.print("$ Sig test {s}.sig ", .{code_name});
+
+            if (code.target_str) |triple| {
+                try test_args.appendSlice(arena, &[_][]const u8{ "-target", triple });
+                try shell_out.print("-target {s} ", .{triple});
+            }
 
             switch (code.mode) {
                 .debug => {},
