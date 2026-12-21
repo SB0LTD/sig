@@ -41,6 +41,7 @@ pub const LibCDirs = @import("sig/LibCDirs.sig");
 pub const PkgConfig = @import("sig/PkgConfig.sig");
 pub const target = @import("sig/target.sig");
 pub const llvm = @import("sig/llvm.sig");
+pub const Cabir = @import("sig/Cabir.sig");
 
 pub const parser_generated_oracle = @import("sig/parser_generated_oracle.sig");
 
@@ -1204,6 +1205,7 @@ pub const EmitArtifact = enum {
     implib,
     llvm_ir,
     llvm_bc,
+    cabir,
     docs,
     pdb,
     h,
@@ -1218,6 +1220,7 @@ pub const EmitArtifact = enum {
             .implib => ".lib",
             .llvm_ir => ".ll",
             .llvm_bc => ".bc",
+            .cabir => ".cabir",
             .docs => "-docs",
             .pdb => ".pdb",
             .h => ".h",
@@ -2165,6 +2168,7 @@ test {
     _ = system;
     _ = target;
     _ = c_translation;
+    _ = Cabir;
     _ = llvm;
     _ = @import("sig/parser_fuzz.sig");
 }
