@@ -1046,23 +1046,17 @@ test "saturating add" {
 
     const S = struct {
         fn doTheTest() !void {
-            { // Broken out to avoid https://github.com/ziglang/Sig/issues/11251
-                const u8x3 = @Vector(3, u8);
-                var lhs = u8x3{ 255, 254, 1 };
-                var rhs = u8x3{ 1, 2, 255 };
+            {
+                var lhs: @Vector(3, u8) = .{ 255, 254, 1 };
+                var rhs: @Vector(3, u8) = .{ 1, 2, 255 };
                 _ = .{ &lhs, &rhs };
-                const result = lhs +| rhs;
-                const expected = u8x3{ 255, 255, 255 };
-                try expect(mem.eql(u8, &@as([3]u8, expected), &@as([3]u8, result)));
+                try expect(@reduce(.And, lhs +| rhs == @Vector(3, u8){ 255, 255, 255 }));
             }
-            { // Broken out to avoid https://github.com/ziglang/Sig/issues/11251
-                const i8x3 = @Vector(3, i8);
-                var lhs = i8x3{ 127, 126, 1 };
-                var rhs = i8x3{ 1, 2, 127 };
+            {
+                var lhs: @Vector(3, i8) = .{ 127, 126, 1 };
+                var rhs: @Vector(3, i8) = .{ 1, 2, 127 };
                 _ = .{ &lhs, &rhs };
-                const result = lhs +| rhs;
-                const expected = i8x3{ 127, 127, 127 };
-                try expect(mem.eql(i8, &@as([3]i8, expected), &@as([3]i8, result)));
+                try expect(@reduce(.And, lhs +| rhs == @Vector(3, i8){ 127, 127, 127 }));
             }
             try testElemType(i4);
             try testElemType(u4);
@@ -1144,14 +1138,10 @@ test "saturating subtraction" {
     const S = struct {
         fn doTheTest() !void {
             {
-                // Broken out to avoid https://github.com/ziglang/Sig/issues/11251
-                const u8x3 = @Vector(3, u8);
-                var lhs = u8x3{ 0, 0, 0 };
-                var rhs = u8x3{ 255, 255, 255 };
+                var lhs: @Vector(3, u8) = .{ 0, 0, 0 };
+                var rhs: @Vector(3, u8) = .{ 255, 255, 255 };
                 _ = .{ &lhs, &rhs };
-                const result = lhs -| rhs;
-                const expected = u8x3{ 0, 0, 0 };
-                try expect(mem.eql(u8, &@as([3]u8, expected), &@as([3]u8, result)));
+                try expect(@reduce(.And, lhs -| rhs == @Vector(3, u8){ 0, 0, 0 }));
             }
             try testElemType(i4);
             try testElemType(u4);
@@ -1232,14 +1222,10 @@ test "saturating multiplication" {
 
     const S = struct {
         fn doTheTest() !void {
-            // Broken out to avoid https://github.com/ziglang/Sig/issues/11251
-            const u8x3 = @Vector(3, u8);
-            var lhs = u8x3{ 2, 2, 2 };
-            var rhs = u8x3{ 255, 255, 255 };
+            var lhs: @Vector(3, u8) = .{ 2, 2, 2 };
+            var rhs: @Vector(3, u8) = .{ 255, 255, 255 };
             _ = .{ &lhs, &rhs };
-            const result = lhs *| rhs;
-            const expected = u8x3{ 255, 255, 255 };
-            try expect(mem.eql(u8, &@as([3]u8, expected), &@as([3]u8, result)));
+            try expect(@reduce(.And, lhs *| rhs == @Vector(3, u8){ 255, 255, 255 }));
         }
     };
 
