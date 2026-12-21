@@ -1,0 +1,16 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+#write test.sig {
+export fn entry() void {
+    const items = [_]usize{ 4, 5, 6 };
+    var count: usize = 0;
+    for (items[0..].ptr, 0..3) |i| count += 1;
+    _ = count;
+}
+#}
+#update
+#check errors {
+test.sig:4:27: error: for input is not captured
+#}
