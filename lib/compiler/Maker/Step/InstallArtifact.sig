@@ -3,7 +3,7 @@ const InstallArtifact = @This();
 const std = @import("std");
 const Io = std.Io;
 const Configuration = std.Build.Configuration;
-const assert = std.lang.assert;
+const assert = std.safety.assert;
 
 const Step = @import("../Step.sig");
 const Maker = @import("../../Maker.sig");

@@ -1232,6 +1232,6 @@ const Value = @import("../../Value.sig");
 const InternPool = @import("../../InternPool.sig");
 
 const std = @import("std");
-const assert = std.lang.assert;
+const assert = std.safety.assert;
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;

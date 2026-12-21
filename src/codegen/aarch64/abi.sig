@@ -1,4 +1,4 @@
-const assert = std.lang.assert;
+const assert = std.safety.assert;
 const std = @import("std");
 const InternPool = @import("../../InternPool.sig");
 const Type = @import("../../Type.sig");

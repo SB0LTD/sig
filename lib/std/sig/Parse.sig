@@ -15,7 +15,7 @@
 const Parse = @This();
 
 const std = @import("../std.sig");
-const assert = std.lang.assert;
+const assert = std.safety.assert;
 const Allocator = std.mem.Allocator;
 const Ast = std.sig.Ast;
 const AstError = std.sig.Ast.Error;

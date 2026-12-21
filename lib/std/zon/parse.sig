@@ -16,7 +16,7 @@ const TokenIndex = std.sig.Ast.TokenIndex;
 const Base = std.sig.number_literal.Base;
 const StrLitErr = std.sig.string_literal.Error;
 const NumberLiteralError = std.sig.number_literal.Error;
-const assert = std.lang.assert;
+const assert = std.safety.assert;
 const ArrayList = std.ArrayList;
 const ArenaAllocator = std.heap.ArenaAllocator;
 

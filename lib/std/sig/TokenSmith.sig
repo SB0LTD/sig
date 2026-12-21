@@ -3,7 +3,7 @@
 const TokenSmith = @This();
 
 const std = @import("../std.sig");
-const assert = std.lang.assert;
+const assert = std.safety.assert;
 const Smith = std.testing.Smith;
 const Token = std.sig.Token;
 const TokenList = std.sig.Ast.TokenList;

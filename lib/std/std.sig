@@ -90,6 +90,7 @@ pub const pdb = @import("pdb.sig");
 pub const pie = @import("pie.sig");
 pub const posix = @import("posix.sig");
 pub const process = @import("process.sig");
+pub const safety = @import("safety.sig");
 pub const sort = @import("sort.sig");
 pub const simd = @import("simd.sig");
 pub const ascii = @import("ascii.sig");
@@ -237,5 +238,5 @@ test {
 }
 
 comptime {
-    lang.assert(@import("std") == @This()); // std lib tests require --Sig-lib-dir
+    safety.assert(@import("std") == @This()); // std lib tests require --Sig-lib-dir
 }

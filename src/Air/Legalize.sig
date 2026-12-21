@@ -4711,7 +4711,7 @@ inline fn wantSoftFloatScalar(l: *const Legalize, ty: Type) bool {
 }
 
 const Air = @import("../Air.sig");
-const assert = std.lang.assert;
+const assert = std.safety.assert;
 const dev = @import("../dev.sig");
 const InternPool = @import("../InternPool.sig");
 const Legalize = @This();

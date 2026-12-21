@@ -7982,7 +7982,7 @@ fn wipeLocationDfs(isel: *Select, vi: Value.Index) void {
 }
 
 const Air = @import("../../Air.sig");
-const assert = std.lang.assert;
+const assert = std.safety.assert;
 const codegen = @import("../../codegen.sig");
 const Constant = @import("../../Value.sig");
 const InternPool = @import("../../InternPool.sig");

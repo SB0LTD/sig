@@ -4336,7 +4336,7 @@ const Target = @This();
 const std = @import("std.sig");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
-const assert = std.lang.assert;
+const assert = std.safety.assert;
 
 test {
     // Reference Cpu.Arch decls but skip decls that are currently compile errors.

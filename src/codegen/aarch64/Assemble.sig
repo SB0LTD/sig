@@ -4728,7 +4728,7 @@ test "nextLine handles the wfe/b self-loop probe shape" {
 
 const aarch64 = @import("../aarch64.sig");
 const Assemble = @This();
-const assert = std.lang.assert;
+const assert = std.safety.assert;
 const Instruction = aarch64.encoding.Instruction;
 const std = @import("std");
 const log = std.log.scoped(.@"asm");

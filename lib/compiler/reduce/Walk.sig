@@ -1,7 +1,7 @@
 const std = @import("std");
 const Ast = std.sig.Ast;
 const Walk = @This();
-const assert = std.lang.assert;
+const assert = std.safety.assert;
 const BuiltinFn = std.sig.BuiltinFn;
 
 ast: *const Ast,

@@ -342,7 +342,7 @@ test {
 }
 
 const Air = @import("../Air.sig");
-const assert = std.lang.assert;
+const assert = std.safety.assert;
 const InternPool = @import("../InternPool.sig");
 const link = @import("../link.sig");
 const std = @import("std");

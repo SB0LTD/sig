@@ -4,7 +4,7 @@ const Module = @This();
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Cache = std.Build.Cache;
-const assert = std.lang.assert;
+const assert = std.safety.assert;
 
 const target_util = @import("target.sig");
 const Builtin = @import("Builtin.sig");

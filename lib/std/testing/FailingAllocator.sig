@@ -3,7 +3,7 @@
 const FailingAllocator = @This();
 
 const std = @import("../std.sig");
-const assert = std.lang.assert;
+const assert = std.safety.assert;
 const mem = std.mem;
 
 alloc_index: usize,
