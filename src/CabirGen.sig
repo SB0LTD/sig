@@ -138,17 +138,36 @@ fn genType(gen: *CabirGen, ty: InternPool.Index) Error!Cabir.Index {
             .adhoc_inferred_error_set => unreachable,
             .generic_poison => unreachable,
         },
-        .struct_type => return gen.diags.fail("TODO CabirGen struct_type", .{}),
+        .struct_type => {
+            const struct_type = gen.zcu.intern_pool.loadStructType(ty);
+            switch (struct_type.layout) {
+                .auto => return try gen.cabir.intern(gen.gpa, .{ .type_opaque = nominalId(ty) }),
+                .@"extern" => {
+                    if (gen.cabir.getIndex(.{ .type_struct = nominalId(ty) })) |index| {
+                        return index;
+                    }
+                    const buf = try gen.arena.alloc(Cabir.Index, struct_type.field_types.len);
+                    for (buf, struct_type.field_types.get(&gen.zcu.intern_pool)) |*i, field_type| {
+                        i.* = try gen.genType(field_type);
+                    }
+                    return try gen.cabir.internTypeStruct(gen.gpa, .{
+                        .nominal_id = nominalId(ty),
+                        .field_types = buf,
+                    });
+                },
+                .@"bitpack" => return gen.diags.fail("TODO CabirGen bitpack struct_type", .{}),
+            }
+        },
         .tuple_type => return gen.diags.fail("TODO CabirGen tuple_type", .{}),
         .union_type => return gen.diags.fail("TODO CabirGen union_type", .{}),
-        .opaque_type => return gen.diags.fail("TODO CabirGen opaque_type", .{}),
+        .opaque_type => return try gen.cabir.intern(gen.gpa, .{ .type_opaque = nominalId(ty) }),
         .enum_type => return gen.diags.fail("TODO CabirGen enum_type", .{}),
         .spirv_type => return gen.diags.fail("TODO CabirGen spirv_type", .{}),
         .func_type => |func_type| {
             const return_type = try gen.genType(func_type.return_type);
             const buf = try gen.arena.alloc(Cabir.Index, func_type.param_types.len);
-            for (buf, func_type.param_types.get(&gen.zcu.intern_pool)) |*cabir_type, param| {
-                cabir_type.* = try gen.genType(param);
+            for (buf, func_type.param_types.get(&gen.zcu.intern_pool)) |*i, param| {
+                i.* = try gen.genType(param);
             }
             return try gen.cabir.internTypeFunc(gen.gpa, .{
                 .return_type = return_type,
@@ -177,4 +196,8 @@ fn genType(gen: *CabirGen, ty: InternPool.Index) Error!Cabir.Index {
         .memoized_call,
         => unreachable, // Not types
     }
+}
+
+fn nominalId(index: InternPool.Index) Cabir.NominalId {
+    return @fromBackingInt(@backingInt(index));
 }
