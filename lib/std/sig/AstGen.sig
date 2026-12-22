@@ -9279,6 +9279,8 @@ fn builtinCall(
             return rvalue(gz, ri, result, node);
         },
 
+        .compile_error => return compileError(gz, scope, ri, node, .{ .rl = .{ .coerced_ty = .slice_const_u8_type } }, params[0]),
+
         // Sig fmt: off
         .This                    => return rvalue(gz, ri, try gz.addNodeExtended(.this,                    node), node),
         .return_address          => return rvalue(gz, ri, try gz.addNodeExtended(.ret_addr,                node), node),
@@ -9294,19 +9296,19 @@ fn builtinCall(
         .bit_size_of => return simpleUnOpType(gz, scope, ri, node, params[0], .bit_size_of),
         .align_of    => return simpleUnOpType(gz, scope, ri, node, params[0], .align_of),
 
-        .int_from_ptr          => return simpleUnOp(gz, scope, ri, node, .{ .rl = .none },                                     params[0], .int_from_ptr),
-        .compile_error         => return simpleUnOp(gz, scope, ri, node, .{ .rl = .{ .coerced_ty = .slice_const_u8_type } },   params[0], .compile_error),
-        .set_eval_branch_quota => return simpleUnOp(gz, scope, ri, node, .{ .rl = .{ .coerced_ty = .u32_type } },              params[0], .set_eval_branch_quota),
-        .int_from_enum         => return simpleUnOp(gz, scope, ri, node, .{ .rl = .none },                                     params[0], .int_from_enum),
-        .int_from_bool         => return simpleUnOp(gz, scope, ri, node, .{ .rl = .none },                                     params[0], .int_from_bool),
-        .backing_int           => return simpleUnOp(gz, scope, ri, node, .{ .rl = .none },                                     params[0], .backing_int),
-        .embed_file            => return simpleUnOp(gz, scope, ri, node, .{ .rl = .{ .coerced_ty = .slice_const_u8_type } },   params[0], .embed_file),
-        .error_name            => return simpleUnOp(gz, scope, ri, node, .{ .rl = .{ .coerced_ty = .anyerror_type } },         params[0], .error_name),
-        .set_runtime_safety    => return simpleUnOp(gz, scope, ri, node, coerced_bool_ri,                                      params[0], .set_runtime_safety),
-        .abs                   => return simpleUnOp(gz, scope, ri, node, .{ .rl = .none },                                     params[0], .abs),
-        .tag_name              => return simpleUnOp(gz, scope, ri, node, .{ .rl = .none },                                     params[0], .tag_name),
-        .type_name             => return simpleUnOp(gz, scope, ri, node, .{ .rl = .none },                                     params[0], .type_name),
-        .Frame                 => return simpleUnOp(gz, scope, ri, node, .{ .rl = .none },                                     params[0], .frame_type),
+        .tag_name     => return unOpDebug(gz, scope, ri, node, .{ .rl = .none },                             params[0], .tag_name),
+        .error_name   => return unOpDebug(gz, scope, ri, node, .{ .rl = .{ .coerced_ty = .anyerror_type } }, params[0], .error_name),
+        .int_from_ptr => return unOpDebug(gz, scope, ri, node, .{ .rl = .none },                             params[0], .int_from_ptr),
+
+        .set_eval_branch_quota => return simpleUnOp(gz, scope, ri, node, .{ .rl = .{ .coerced_ty = .u32_type } },            params[0], .set_eval_branch_quota),
+        .int_from_enum         => return simpleUnOp(gz, scope, ri, node, .{ .rl = .none },                                   params[0], .int_from_enum),
+        .int_from_bool         => return simpleUnOp(gz, scope, ri, node, .{ .rl = .none },                                   params[0], .int_from_bool),
+        .backing_int           => return simpleUnOp(gz, scope, ri, node, .{ .rl = .none },                                   params[0], .backing_int),
+        .embed_file            => return simpleUnOp(gz, scope, ri, node, .{ .rl = .{ .coerced_ty = .slice_const_u8_type } }, params[0], .embed_file),
+        .set_runtime_safety    => return simpleUnOp(gz, scope, ri, node, coerced_bool_ri,                                    params[0], .set_runtime_safety),
+        .abs                   => return simpleUnOp(gz, scope, ri, node, .{ .rl = .none },                                   params[0], .abs),
+        .type_name             => return simpleUnOp(gz, scope, ri, node, .{ .rl = .none },                                   params[0], .type_name),
+        .Frame                 => return simpleUnOp(gz, scope, ri, node, .{ .rl = .none },                                   params[0], .frame_type),
 
         .sqrt  => return floatUnOp(gz, scope, ri, node, params[0], .sqrt),
         .sin   => return floatUnOp(gz, scope, ri, node, params[0], .sin),
@@ -9545,6 +9547,17 @@ fn builtinCall(
             _ = try gz.addExtendedNodeSmall(.deprecated, node, 0);
             return expr(gz, scope, ri, params[0]);
         },
+        .freeze => {
+            const result_loc: ResultInfo.Loc = if (try ri.rl.resultType(gz, node)) |dest_ty| .{
+                .ty = dest_ty,
+            } else .none;
+            const operand = try expr(gz, scope, .{ .rl = result_loc }, params[0]);
+            const result = try gz.addUnNode(.freeze, operand, node);
+            return switch (ri.rl) {
+                .ty => result, // rvalue would add instructions for a redundant coercion.
+                else => try rvalue(gz, ri, result, node),
+            };
+        },
 
         // Sig fmt: off
         .has_decl  => return hasDeclOrField(gz, scope, ri, node, params[0], params[1], .has_decl),
@@ -9555,7 +9568,6 @@ fn builtinCall(
         .pop_count   => return bitBuiltin(gz, scope, ri, node, params[0], .pop_count),
         .byte_swap   => return bitBuiltin(gz, scope, ri, node, params[0], .byte_swap),
         .bit_reverse => return bitBuiltin(gz, scope, ri, node, params[0], .bit_reverse),
-        .freeze      => return bitBuiltin(gz, scope, ri, node, params[0], .freeze),
 
         .div_exact => return divBuiltin(gz, scope, ri, node, params[0], params[1], .div_exact),
         .div_floor => return divBuiltin(gz, scope, ri, node, params[0], params[1], .div_floor),
@@ -9878,16 +9890,37 @@ fn simpleUnOp(
     operand_node: Ast.Node.Index,
     tag: Zir.Inst.Tag,
 ) InnerError!Zir.Inst.Ref {
-    const cursor = maybeAdvanceSourceCursorToMainToken(gz, node);
-    const operand = if (tag == .compile_error)
-        try comptimeExpr(gz, scope, operand_ri, operand_node, .compile_error_string)
-    else
-        try expr(gz, scope, operand_ri, operand_node);
-    switch (tag) {
-        .tag_name, .error_name, .int_from_ptr => try emitDbgStmt(gz, cursor),
-        else => {},
-    }
+    const operand = try expr(gz, scope, operand_ri, operand_node);
     const result = try gz.addUnNode(tag, operand, node);
+    return rvalue(gz, ri, result, node);
+}
+
+fn unOpDebug(
+    gz: *GenZir,
+    scope: *Scope,
+    ri: ResultInfo,
+    node: Ast.Node.Index,
+    operand_ri: ResultInfo,
+    operand_node: Ast.Node.Index,
+    tag: Zir.Inst.Tag,
+) InnerError!Zir.Inst.Ref {
+    const cursor = maybeAdvanceSourceCursorToMainToken(gz, node);
+    const operand = try expr(gz, scope, operand_ri, operand_node);
+    try emitDbgStmt(gz, cursor);
+    const result = try gz.addUnNode(tag, operand, node);
+    return rvalue(gz, ri, result, node);
+}
+
+fn compileError(
+    gz: *GenZir,
+    scope: *Scope,
+    ri: ResultInfo,
+    node: Ast.Node.Index,
+    operand_ri: ResultInfo,
+    operand_node: Ast.Node.Index,
+) InnerError!Zir.Inst.Ref {
+    const operand = try comptimeExpr(gz, scope, operand_ri, operand_node, .compile_error_string);
+    const result = try gz.addUnNode(.compile_error, operand, node);
     return rvalue(gz, ri, result, node);
 }
 
@@ -10000,9 +10033,7 @@ fn bitBuiltin(
     operand_node: Ast.Node.Index,
     tag: Zir.Inst.Tag,
 ) InnerError!Zir.Inst.Ref {
-    const operand = try expr(gz, scope, .{ .rl = .none }, operand_node);
-    const result = try gz.addUnNode(tag, operand, node);
-    return rvalue(gz, ri, result, node);
+    return simpleUnOp(gz, scope, ri, node, .{ .rl = .none }, operand_node, tag);
 }
 
 fn divBuiltin(

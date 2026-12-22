@@ -154,6 +154,13 @@ test "freeze integer comparison" {
     }
 }
 
+test "freeze forwards its result location" {
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    var x: i32 = 1;
+    x = @freeze(if (x > 0) 2 else 3);
+    try expect(x == 2);
+}
+
 fn undef(comptime T: type) T {
     return undefined;
 }
