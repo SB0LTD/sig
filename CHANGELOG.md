@@ -4,7 +4,10 @@ All notable changes to Sig are documented here.
 
 Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both the Sig version and the upstream Zig language-base version: `sig-X.Y.Z-zigA.B.C.<sha>`.
 
-## [Unreleased]
+## [0.6.14] — LLVM Backend: Signed to Unsigned Integer Casts
+
+Bug-fix release for silent wrong results. Rebuild anything compiled with the
+LLVM backend of an earlier 0.6 release.
 
 ### Fixed
 - LLVM backend: `@intCast` from a signed integer to a narrower unsigned one
