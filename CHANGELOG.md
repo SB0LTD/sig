@@ -4,6 +4,18 @@ All notable changes to Sig are documented here.
 
 Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both the Sig version and the upstream Zig language-base version: `sig-X.Y.Z-zigA.B.C.<sha>`.
 
+## [Unreleased]
+
+### Fixed
+- LLVM backend: `@intCast` from a signed integer to a narrower unsigned one
+  silently gave wrong results for values in the upper half of the destination's
+  range. The truncation carried `nsw`, which makes those values poison. Vector
+  casts saturated (`i32` 200 to `u8` 127). For scalars the narrowed value itself
+  was right, but the optimizer could take its top bit as clear, so
+  `b & 0x80 != 0`, `b >= 128` or a sign test after `@bitCast` came out wrong;
+  a comparison could be wrong in Debug as well. Code built with 0.6.13 or an
+  earlier affected release should be rebuilt. Port of upstream Zig `efa5bfa9bf2d`.
+
 ## [0.6.13] — Build Runner: One Memory Budget for Builds Side by Side
 
 Build-runner and runtime-library release: the compiler and every target's

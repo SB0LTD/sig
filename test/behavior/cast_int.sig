@@ -212,3 +212,108 @@ test "@intCast > 128 bits" {
     try testIntCast(u64, maxInt(u64), i255, maxInt(u64));
     try testIntCast(u128, maxInt(u128), i255, maxInt(u128));
 }
+
+/// Casts every value of `values` from `Src` to `Dest` at run time, one lane at a time and as a
+/// whole vector, in both cases out of line so that the optimizer sees nothing but the cast.
+fn expectIntCast(comptime Src: type, comptime Dest: type, comptime values: anytype) !void {
+    const len = values.len;
+    const S = struct {
+        noinline fn scalar(x: Src) Dest {
+            return @intCast(x);
+        }
+        noinline fn vector(src: *const [len]Src, dest: *[len]Dest) void {
+            const v: @Vector(len, Src) = src.*;
+            const result: @Vector(len, Dest) = @intCast(v);
+            dest.* = result;
+        }
+    };
+
+    var src: [len]Src = undefined;
+    var expected: [len]Dest = undefined;
+    inline for (values, &src, &expected) |value, *s, *e| {
+        s.* = value;
+        e.* = value;
+    }
+
+    for (src, expected) |s, e| try expectEqual(e, S.scalar(s));
+
+    var dest: [len]Dest = @splat(0);
+    S.vector(&src, &dest);
+    for (dest, expected) |d, e| try expectEqual(e, d);
+}
+
+/// Boundary values of `Dest` which `Src` can represent as well, filling 8 lanes.
+fn intCastValues(comptime Src: type, comptime Dest: type) [8]comptime_int {
+    const lo = @max(minInt(Src), minInt(Dest));
+    const hi = @min(maxInt(Src), maxInt(Dest));
+    return .{ lo, hi, 0, 1, hi / 2, hi / 2 + 1, hi - 1, @divTrunc(lo, 2) };
+}
+
+test "@intCast between signednesses and widths, scalars and vectors" {
+    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
+    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.sig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.sig_backend == .stage2_llvm and builtin.cpu.arch == .hexagon) return error.SkipZigTest;
+
+    // Signed to unsigned: the upper half of the destination's range is negative when the
+    // truncated bits are read as signed.
+    try expectIntCast(i32, u8, [8]comptime_int{ 0, 1, 127, 128, 200, 254, 255, 129 });
+
+    @setEvalBranchQuota(10_000);
+    const widths = .{ 8, 16, 32, 64 };
+    inline for (widths) |src_bits| {
+        inline for (widths) |dest_bits| {
+            inline for (.{ .signed, .unsigned }) |src_sign| {
+                inline for (.{ .signed, .unsigned }) |dest_sign| {
+                    const Src = @Int(src_sign, src_bits);
+                    const Dest = @Int(dest_sign, dest_bits);
+                    try expectIntCast(Src, Dest, intCastValues(Src, Dest));
+                }
+            }
+        }
+    }
+}
+
+test "upper half of the unsigned range after @intCast from signed" {
+    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
+
+    // Each use of the narrowed value is a place where the optimizer or instruction selection can
+    // exploit a wrong claim that the top bit is clear.
+    const S = struct {
+        noinline fn maskTopBit(x: i32) bool {
+            const narrowed: u8 = @intCast(x);
+            return narrowed & 0x80 != 0;
+        }
+        noinline fn compare(x: i32) bool {
+            const narrowed: u8 = @intCast(x);
+            return narrowed >= 128;
+        }
+        noinline fn compareBits(x: i64) bool {
+            const narrowed: u32 = @intCast(x);
+            return @as(i32, @bitCast(narrowed)) < 0;
+        }
+        noinline fn floatFromBits(x: i64) f64 {
+            const narrowed: u32 = @intCast(x);
+            return @floatFromInt(@as(i32, @bitCast(narrowed)));
+        }
+    };
+
+    var small: i32 = 200;
+    var big: i64 = 0x9000_0000;
+    _ = .{ &small, &big };
+    try expect(S.maskTopBit(small));
+    try expect(S.compare(small));
+    try expect(S.compareBits(big));
+    try expect(S.floatFromBits(big) == -0x7000_0000);
+
+    small = 127;
+    big = 0x7fff_ffff;
+    try expect(!S.maskTopBit(small));
+    try expect(!S.compare(small));
+    try expect(!S.compareBits(big));
+    try expect(S.floatFromBits(big) == 0x7fff_ffff);
+}
