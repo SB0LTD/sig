@@ -115,9 +115,9 @@ pub const Base64Encoder = struct {
     }
 
     pub fn encodeWriter(encoder: *const Base64Encoder, dest: *std.Io.Writer, source: []const u8) !void {
-        var chunker = window(u8, source, 3, 3);
+        var chunker = window(u8, source, 3 * 8, 3 * 8);
         while (chunker.next()) |chunk| {
-            var temp: [5]u8 = undefined;
+            var temp: [5 * 8]u8 = undefined;
             const s = encoder.encode(&temp, chunk);
             try dest.writeAll(s);
         }
