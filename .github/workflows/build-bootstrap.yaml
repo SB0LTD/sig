@@ -21,7 +21,7 @@ on:
       stage0_tag:
         description: 'Immutable published Sig bootstrap used as stage0'
         required: true
-        default: 'bootstrap-sig-v55'
+        default: 'bootstrap-sig-v81'
         type: string
 
 concurrency:
