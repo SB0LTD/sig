@@ -297,6 +297,14 @@ jobs:
               --cache-dir /tmp/sig-behavior-local \
               --global-cache-dir /tmp/sig-behavior-global \
               --stack 33554432
+            # The suite above runs in Debug only. Integer casts carry LLVM flags
+            # that mostly matter to the optimizer, so run them optimized too.
+            for mode in ReleaseSafe ReleaseFast ReleaseSmall; do
+              "$compiler" test test/behavior/cast_int.sig "-O$mode" \
+                --Sig-lib-dir lib \
+                --cache-dir /tmp/sig-behavior-local \
+                --global-cache-dir /tmp/sig-behavior-global
+            done
             bash ci/test-sb0-target.sh "$compiler" "$PWD"
             sb0_runner="sig-${VERSION}-aarch64-sb0-runner.sb0k"
             SB0_RUNNER_OUTPUT="$PWD/$sb0_runner" \

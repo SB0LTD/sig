@@ -21,6 +21,19 @@
 
 ---
 
+## 0.6.14 — LLVM Backend: Signed to Unsigned Integer Casts
+
+`@intCast` from a signed integer to a narrower unsigned one could silently give
+wrong results for values in the upper half of the destination's range: vector
+casts saturated (`i32` 200 became `u8` 127), and for scalars a later test of the
+top bit or a comparison such as `b >= 128` could come out wrong. Rebuild
+anything compiled with the LLVM backend of an earlier 0.6 release.
+
+```
+$ sig version
+sig 0.6.14 (zig 0.17.0)
+```
+
 ## 0.6.13 — Build Runner: One Memory Budget for Builds Side by Side
 
 `sig build` processes running at once on one machine (several terminals,
