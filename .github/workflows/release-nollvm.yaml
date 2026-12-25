@@ -11,14 +11,14 @@ on:
       bootstrap_tag:
         description: 'Bootstrap release tag'
         required: false
-        default: 'bootstrap-sig-v49'
+        default: 'bootstrap-sig-v81'
         type: string
 
 permissions:
   contents: write
 
 env:
-  BOOTSTRAP_TAG: ${{ inputs.bootstrap_tag || 'bootstrap-sig-v49' }}
+  BOOTSTRAP_TAG: ${{ inputs.bootstrap_tag || 'bootstrap-sig-v81' }}
 
 jobs:
   build:

@@ -34,7 +34,7 @@ env:
   LLVM_TAG: "llvmorg-22.1.8"
   LLVM_SOURCE_COMMIT: "ca7933e47d3a3451d81e72ac174dcb5aa28b59d1"
   LLVM_ARTIFACT_TAG: "llvm-22.1.8-sig-0.3.1"
-  BOOTSTRAP_TAG: "bootstrap-sig-v49"
+  BOOTSTRAP_TAG: "bootstrap-sig-v81"
   ZIG_VERSION: "0.17.0-dev.389+f5a1968f6"
 
 jobs:

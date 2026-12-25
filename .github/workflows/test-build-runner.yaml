@@ -10,7 +10,7 @@ on:
       bootstrap_tag:
         description: 'Published bootstrap release to verify'
         required: true
-        default: 'bootstrap-sig-v49'
+        default: 'bootstrap-sig-v81'
 
 permissions:
   contents: read
