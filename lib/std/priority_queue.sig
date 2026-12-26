@@ -48,10 +48,13 @@ pub fn PriorityQueue(comptime T: type, comptime Context: type, comptime compareF
         /// Insert a new element, maintaining priority.
         pub fn push(self: *Self, allocator: Allocator, elem: T) !void {
             try self.ensureUnusedCapacity(allocator, 1);
-            pushUnchecked(self, elem);
+            pushAssumeCapacity(self, elem);
         }
 
-        fn pushUnchecked(self: *Self, elem: T) void {
+        /// Insert a new element, maintaining priority.
+        /// Asserts that the queue can hold one additional item.
+        pub fn pushAssumeCapacity(self: *Self, elem: T) void {
+            assert(self.items.len < self.cap);
             self.items.len += 1;
             self.items[self.items.len - 1] = elem;
             siftUp(self, self.items.len - 1);
@@ -73,9 +76,7 @@ pub fn PriorityQueue(comptime T: type, comptime Context: type, comptime compareF
         /// Add each element in `items` to the queue.
         pub fn pushSlice(self: *Self, allocator: Allocator, items: []const T) !void {
             try self.ensureUnusedCapacity(allocator, items.len);
-            for (items) |e| {
-                self.pushUnchecked(e);
-            }
+            for (items) |e| self.pushAssumeCapacity(e);
         }
 
         /// Look at the highest priority element in the queue. Returns

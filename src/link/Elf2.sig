@@ -1318,11 +1318,21 @@ const Section = struct {
         node: MappedFile.Node.Index,
         vaddr: u64,
         entry_map: std.array_hash_map.Custom(u32, void, void, true),
-        free_list: std.ArrayList(u32),
+        free_list: std.PriorityQueue(FreeRange, void, FreeRange.order),
+        free_offset: u32,
         /// The head of a linked list of symbols in this merge section.
         first_symbol: Symbol.Id,
         /// The head of a linked list of relocations targeting this merge section.
         first_target_reloc: Reloc.Index,
+
+        const FreeRange = struct {
+            offset: u32,
+            size: u32,
+
+            fn order(_: void, lhs: FreeRange, rhs: FreeRange) std.math.Order {
+                return std.math.order(lhs.size, rhs.size);
+            }
+        };
 
         const Adapter = struct {
             elf: *const Elf,
@@ -1481,11 +1491,14 @@ const Section = struct {
                 const merge = msi.ptr(elf);
                 try merge.entry_map.ensureUnusedCapacity(gpa, 1);
                 try merge.free_list.ensureUnusedCapacity(gpa, 1);
-                try merge.node.ensureMinimumSize(gpa, &elf.mf, merge.free_list.items[0] +
-                    need_align.toByteUnits() - 1 + entry_len + switch (merge_key.kind) {
-                    .cst => 0,
-                    .str => merge_key.entrySize(),
-                });
+                try merge.node.ensureMinimumSize(
+                    gpa,
+                    &elf.mf,
+                    need_align.forward(merge.free_offset) + entry_len + switch (merge_key.kind) {
+                        .cst => 0,
+                        .str => merge_key.entrySize(),
+                    },
+                );
                 try elf.mf.updates.ensureUnusedCapacity(gpa, 1);
             }
 
@@ -1518,50 +1531,58 @@ const Section = struct {
                 );
                 if (entry_gop.found_existing and need_align.check(entry_gop.key_ptr.*))
                     return @fromBackingInt(entry_gop.key_ptr.*);
-                errdefer _ = merge.entry_map.pop().?;
 
-                const old_end = merge.free_list.items[0];
-                var free_index = merge.free_list.items.len;
-                while (true) {
-                    free_index -= 1;
-                    const free_offset = merge.free_list.items[free_index];
-                    const offset: u32 = @intCast(need_align.forward(free_offset));
-                    const free_offset_is_free = offset - free_offset > 0;
-                    const next_offset: u32 = @intCast(offset + entry.len + switch (merge_key.kind) {
+                const slice = merge.node.slice(&elf.mf);
+                const offset = offset: {
+                    if (merge.free_list.peek()) |free_range| free_list: {
+                        const offset: u32 = @intCast(need_align.forward(free_range.offset));
+                        const end_offset: u32 = @intCast(offset + entry.len + switch (merge_key.kind) {
+                            .cst => 0,
+                            .str => entry_size,
+                        });
+
+                        const new_free_ranges: [2]FreeRange = .{
+                            .{ .offset = free_range.offset, .size = offset - free_range.offset },
+                            .{ .offset = end_offset, .size = std.math.sub(
+                                u32,
+                                free_range.size,
+                                end_offset - free_range.offset,
+                            ) catch |err| switch (err) {
+                                error.Overflow => break :free_list,
+                            } },
+                        };
+                        _ = merge.free_list.pop().?;
+                        for (new_free_ranges) |new_free_range| if (new_free_range.size > 0)
+                            merge.free_list.pushAssumeCapacity(new_free_range);
+                        break :offset offset;
+                    }
+
+                    const offset: u32 = @intCast(need_align.forward(merge.free_offset));
+                    const end_offset: u32 = @intCast(offset + entry.len + switch (merge_key.kind) {
                         .cst => 0,
                         .str => entry_size,
                     });
-                    const slice = merge.node.slice(&elf.mf);
-                    switch (free_index) {
-                        0 => {
-                            merge.node.resizedAssumeCapacity(&elf.mf);
-                            @memset(slice[free_offset..offset], 0);
-                        },
-                        else => if (offset >= old_end or !std.mem.allEqual(u8, switch (merge_key.kind) {
-                            .cst => slice[offset..][0..entry_size],
-                            .str => slice[offset - entry_size ..][0 .. entry.len + entry_size * 2],
-                        }, 0)) {
-                            if (!free_offset_is_free) _ = merge.free_list.swapRemove(free_index);
-                            continue;
-                        },
-                    }
 
-                    entry_gop.key_ptr.* = offset;
-                    @memcpy(slice[offset..][0..entry.len], entry);
-                    switch (merge_key.kind) {
-                        .cst => {},
-                        .str => @memset(slice[offset + entry.len ..][0..entry_size], 0),
-                    }
+                    @memset(slice[merge.free_offset..offset], 0);
+                    const new_free_range: FreeRange = .{
+                        .offset = merge.free_offset,
+                        .size = offset - merge.free_offset,
+                    };
+                    if (new_free_range.size > 0) merge.free_list.pushAssumeCapacity(new_free_range);
 
-                    const next_offset_is_free = next_offset >= old_end or
-                        std.mem.allEqual(u8, slice[next_offset..][0..entry_size], 0);
-                    if (next_offset_is_free) {
-                        merge.free_list.items[free_index] = next_offset;
-                        if (free_offset_is_free) merge.free_list.appendAssumeCapacity(free_offset);
-                    } else if (!free_offset_is_free) _ = merge.free_list.swapRemove(free_index);
+                    merge.free_offset = end_offset;
+                    merge.node.resizedAssumeCapacity(&elf.mf);
+                    break :offset offset;
+                };
 
-                    return @fromBackingInt(offset);
+                @memcpy(slice[offset..][0..entry.len], entry);
+                switch (merge_key.kind) {
+                    .cst => {},
+                    .str => @memset(slice[offset + entry.len ..][0..entry_size], 0),
                 }
+
+                entry_gop.key_ptr.* = offset;
+                return @fromBackingInt(offset);
             }
         };
 
@@ -1602,12 +1623,12 @@ const Section = struct {
                 .vaddr = 0,
                 .entry_map = .empty,
                 .free_list = .empty,
+                .free_offset = entry_size,
                 .first_symbol = .null,
                 .first_target_reloc = .none,
             };
             errdefer merge_gop.value_ptr.deinit(gpa);
             try merge_gop.value_ptr.entry_map.ensureUnusedCapacity(gpa, 1);
-            try merge_gop.value_ptr.free_list.ensureUnusedCapacity(gpa, 1);
 
             merge_gop.value_ptr.node = elf.addNodeAssumeCapacity(
                 try shndx.node(elf).addFloatingChild(gpa, &elf.mf, .{
@@ -1630,7 +1651,6 @@ const Section = struct {
             );
             assert(!entry_gop.found_existing);
             entry_gop.key_ptr.* = 0;
-            merge_gop.value_ptr.free_list.appendAssumeCapacity(entry_size);
             return msi;
         }
     };
@@ -16657,7 +16677,7 @@ fn flushResized(elf: *Elf, ni: MappedFile.Node.Index) std.mem.Allocator.Error!vo
             .well_known_section => {},
             .custom_section => |shndx| switch (ni.next(&elf.mf)) {
                 _ => {},
-                .none => shndx.setSize(elf, offset + msi.ptr(elf).free_list.items[0]),
+                .none => shndx.setSize(elf, offset + msi.ptr(elf).free_offset),
             },
         },
         .compile_unit_range, .zav_range_end => {},
