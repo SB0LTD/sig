@@ -42,18 +42,18 @@ pub const ResourceUsageStatistics = struct {
 
     /// Returns the peak resident set size of the child process, in bytes,
     /// if available.
-    pub inline fn getMaxRss(rus: ResourceUsageStatistics) ?usize {
+    pub inline fn getMaxRss(rus: ResourceUsageStatistics) ?u64 {
         switch (native_os) {
             .dragonfly, .freebsd, .netbsd, .openbsd, .illumos, .linux, .serenity => {
                 if (rus.rusage) |ru| {
-                    return @as(usize, @intCast(ru.maxrss)) * 1024;
+                    return @as(u64, @intCast(ru.maxrss)) * 1024;
                 } else {
                     return null;
                 }
             },
             .windows => {
                 if (rus.rusage) |ru| {
-                    return ru.PeakWorkingSetSize;
+                    return @as(u64, ru.PeakWorkingSetSize);
                 } else {
                     return null;
                 }
@@ -61,7 +61,7 @@ pub const ResourceUsageStatistics = struct {
             .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => {
                 if (rus.rusage) |ru| {
                     // Darwin oddly reports in bytes instead of kilobytes.
-                    return @as(usize, @intCast(ru.maxrss));
+                    return @as(u64, @intCast(ru.maxrss));
                 } else {
                     return null;
                 }

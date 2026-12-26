@@ -4817,7 +4817,7 @@ const LinkTestOptions = struct {
     skip_linux: bool,
     skip_llvm: bool,
     skip_libc: bool,
-    max_rss: usize,
+    max_rss: u64,
 };
 
 pub fn addLinkTests(b: *std.Build, options: LinkTestOptions) *Step {

@@ -66,7 +66,7 @@ result_cache_status: ResultCacheStatus = .incomplete_manifest,
 result_oom: bool = false,
 result_duration_ns: ?u64 = null,
 /// 0 means unavailable or not reported.
-result_peak_rss: usize = 0,
+result_peak_rss: u64 = 0,
 /// If the step is failed and this field is populated, this is the command which failed.
 /// This field may be populated even if the step succeeded.
 /// Memory owned by `Maker.gpa`.
