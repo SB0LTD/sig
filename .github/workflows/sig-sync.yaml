@@ -1,5 +1,12 @@
 name: sig-sync
 
+# Brings upstream Zig's commits into Sig, on the review branch
+# `sig-sync/upstream`. Nothing here writes to master or starts a release: a
+# person opens the pull request, its checks run, and they merge it.
+#
+# A commit that conflicts with Sig's own code stops the sync with every earlier
+# commit on the branch, and this workflow stays red until someone settles it
+# (tools/sig_sync/README.md).
 on:
   repository_dispatch:
     types: [upstream-push]
@@ -11,642 +18,108 @@ concurrency:
 
 permissions:
   contents: write
-  actions: write
+
+env:
+  BRANCH: sig-sync/upstream
 
 jobs:
   sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # repository_dispatch records the SHA at dispatch time. A serialized
-          # run may start much later, so resolve the branch tip when it starts
-          # instead of replaying commits already integrated by the prior run.
+          # repository_dispatch records the SHA at dispatch time, and a run can
+          # start much later: take the branch tip. The fork's 1.35 GiB history
+          # is not needed.
           ref: master
-          # The upstream cursor in tools/sig_sync/manifest.json is the source
-          # of truth. Fetching the fork's 1.35 GiB history here is unnecessary;
-          # the upstream range is deepened independently below when required.
           fetch-depth: 1
+
+      - name: Continue the review branch, or start it from master
+        run: |
+          set -euo pipefail
+          git config user.name  "sig-sync[bot]"
+          git config user.email "sig-sync@users.noreply.github.com"
+          manifest=tools/sig_sync/manifest.json
+          # The tools of master run, also on an older review branch.
+          cp -r tools/sig_sync "$RUNNER_TEMP/tools"
+          cp ci/normalize-sovereign.sh "$RUNNER_TEMP/tools/"
+          on_master="$(jq -er .last_integrated_commit "$manifest")"
+          if git fetch --quiet --depth=1 origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"; then
+            on_branch="$(git show "origin/$BRANCH:$manifest" | jq -er .last_integrated_commit)"
+            if [ "$on_branch" = "$on_master" ]; then
+              echo "The review branch was merged: starting again from master"
+            else
+              echo "Continuing the review branch at upstream $on_branch"
+              git switch --quiet --detach "origin/$BRANCH"
+            fi
+          fi
+          echo "START=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
 
       - name: Fetch upstream
         run: |
-          # [sig] Codeberg frequently returns HTTP 504 from GitHub Actions runners
-          # (large repo + cloud IP rate limiting). Use aggressive retry with shallow
-          # fetch to reduce payload, then deepen only if needed.
-          # Upstream is Zig's canonical repository, which migrated from GitHub
-          # to Codeberg (Nov 2025). The repo is `zig` (the previous
-          # `ziglang/Sig.git` path does not exist and makes git prompt for
-          # credentials, which fails non-interactively in CI).
-          git remote add upstream https://codeberg.org/ziglang/zig.git 2>/dev/null || true
-          # If a prior run added the wrong URL, correct it in place.
-          git remote set-url upstream https://codeberg.org/ziglang/zig.git
+          set -euo pipefail
+          manifest=tools/sig_sync/manifest.json
+          bash "$RUNNER_TEMP/tools/fetch_upstream.sh" \
+            "$(jq -er '.last_integrated_commit | select(test("^[0-9a-f]{40}$"))' "$manifest")" \
+            "$(jq -er .last_integration_timestamp "$manifest")"
 
-          # Configure git for better network resilience
-          git config --global http.postBuffer 524288000
-          git config --global http.lowSpeedLimit 1000
-          git config --global http.lowSpeedTime 60
+      - name: Integrate the waiting commits
+        id: integrate
+        run: |
+          set -uo pipefail
+          python3 "$RUNNER_TEMP/tools/integrate.py" --report "$RUNNER_TEMP/report" 2>&1 | tee "$RUNNER_TEMP/integrate.log"
+          result="${PIPESTATUS[0]}"
+          if [ "$result" != 0 ] && [ "$result" != 4 ]; then exit "$result"; fi
+          cat "$RUNNER_TEMP/report" >> "$GITHUB_OUTPUT"
+          echo "result=$result" >> "$GITHUB_OUTPUT"
 
-          fetch_upstream() {
-            local max_attempts=5
-            local delay=15
-
-            for attempt in $(seq 1 $max_attempts); do
-              echo "Fetching upstream (attempt $attempt/$max_attempts)..."
-              if git fetch upstream master --depth=1 2>&1; then
-                # Deepen enough to find merge-base with our HEAD
-                echo "Shallow fetch OK, deepening for merge-base..."
-                git fetch upstream master --deepen=500 2>/dev/null || true
-                return 0
-              fi
-              echo "::warning::Fetch attempt $attempt failed"
-              [ $attempt -lt $max_attempts ] && sleep $delay && delay=$((delay * 2))
-            done
-            return 1
-          }
-
-          if ! fetch_upstream; then
-            echo "::error::Failed to fetch from codeberg after 5 attempts"
-            exit 1
-          fi
-
-      - name: Enumerate new commits
-        id: check
+      - name: Normalize names and push the review branch
+        id: push
+        if: steps.integrate.outputs.integrated != '0'
         run: |
           set -euo pipefail
-          UPSTREAM=$(git rev-parse upstream/master)
-          MANIFEST=tools/sig_sync/manifest.json
-          jq -e '
-            .schema == "sb0.sig.sync-manifest.v1" and
-            (.last_integrated_commit | test("^[0-9a-f]{40}$")) and
-            (.bootstrap_tag | test("^bootstrap-sig-v[0-9]+$")) and
-            (.llvm_tag | test("^llvm-[0-9]+\\.[0-9]+\\.[0-9]+-sig-[0-9]+\\.[0-9]+\\.[0-9]+$"))
-          ' "$MANIFEST" >/dev/null
-          LAST_INTEGRATED=$(jq -r .last_integrated_commit "$MANIFEST")
+          # Rewrites what is left of upstream's names, and reports what it
+          # cannot map (exit 3). The branch is pushed all the same: it is where
+          # a person fixes that, and the job fails below.
+          normalized=0
+          cp "$RUNNER_TEMP/tools/normalize-sovereign.sh" ci/normalize-sovereign.sh
+          bash ci/normalize-sovereign.sh || normalized=$?
+          git checkout --quiet HEAD -- ci/normalize-sovereign.sh
+          echo "normalized=$normalized" >> "$GITHUB_OUTPUT"
+          git add -A
+          git diff --cached --quiet || git commit --quiet -m "sig-sync: normalize upstream names"
+          # The lease refuses to overwrite a commit someone pushed meanwhile.
+          remote="$(git rev-parse -q --verify "refs/remotes/origin/$BRANCH" || true)"
+          git push --force-with-lease="refs/heads/$BRANCH:$remote" origin "HEAD:refs/heads/$BRANCH"
 
-          if [ "$UPSTREAM" = "$LAST_INTEGRATED" ]; then
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-            echo "Already up to date with upstream ($UPSTREAM)"
-            exit 0
-          fi
-
-          # The fork deliberately cherry-picks upstream, so upstream commits
-          # are not ancestors of HEAD. Use the durable upstream cursor rather
-          # than HEAD ancestry, deepening only the upstream history as needed.
-          if ! git cat-file -e "${LAST_INTEGRATED}^{commit}" 2>/dev/null; then
-            echo "Upstream cursor not present in shallow fetch; deepening..."
-            git fetch upstream master --deepen=5000
-          fi
-          if ! git cat-file -e "${LAST_INTEGRATED}^{commit}" 2>/dev/null; then
-            echo "Cursor still unavailable; fetching complete upstream history..."
-            git fetch upstream master --unshallow 2>/dev/null || git fetch upstream master
-          fi
-          if ! git merge-base --is-ancestor "$LAST_INTEGRATED" "$UPSTREAM"; then
-            echo "::error::Recorded upstream cursor $LAST_INTEGRATED is not an ancestor of $UPSTREAM; refusing a rewritten or corrupt range"
-            exit 1
-          fi
-
-          # First-parent commits describe the exact evolution of upstream
-          # master. Merge commits are applied relative to parent 1 below so a
-          # PR is integrated once, including any merge-resolution changes.
-          git rev-list --first-parent --reverse "$LAST_INTEGRATED..$UPSTREAM" > /tmp/new_commits.txt
-          COUNT=$(wc -l < /tmp/new_commits.txt)
-          test "$COUNT" -gt 0
-          echo "skip=false" >> "$GITHUB_OUTPUT"
-          echo "$COUNT new upstream mainline commits to integrate"
-
-      - name: Integrate commits one-by-one
-        if: steps.check.outputs.skip != 'true'
+      - name: Report
+        if: always() && steps.integrate.outputs.result != ''
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RESULT: ${{ steps.integrate.outputs.result }}
+          INTEGRATED: ${{ steps.integrate.outputs.integrated }}
+          WAITING: ${{ steps.integrate.outputs.waiting }}
+          NORMALIZED: ${{ steps.push.outputs.normalized }}
         run: |
-          set -euo pipefail
-
-          git config user.name  "sig-sync[bot]"
-          git config user.email "sig-sync@users.noreply.github.com"
-
-          # - Resolve the immutable toolchain pair from one manifest -
-          BOOTSTRAP_TAG=$(jq -er .bootstrap_tag tools/sig_sync/manifest.json)
-          LLVM_ARTIFACT_TAG=$(jq -er .llvm_tag tools/sig_sync/manifest.json)
-          [[ "$BOOTSTRAP_TAG" =~ ^bootstrap-sig-v[0-9]+$ ]]
-          [[ "$LLVM_ARTIFACT_TAG" =~ ^llvm-[0-9]+\.[0-9]+\.[0-9]+-sig-[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          echo "Current toolchain: bootstrap=$BOOTSTRAP_TAG llvm=$LLVM_ARTIFACT_TAG"
-
-          # Files we own - on conflict, keep ours
-          SIG_OWNED=(
-            README.md CHANGELOG.md build.sig build.sig build_wasm.sig build_wasm.sig
-            stage1/config.sig.in
-            .gitignore bootstrap.ps1 CMakeLists.txt
-          )
-          # Directories we own - on conflict, keep ours
-          SIG_OWNED_DIRS=(
-            lib/sig/ tools/sig_sync/ tools/sig_sync_watcher/
-            tools/setup-sig/ tools/upstream-watcher/ .github/workflows/
-          )
-
-          resolve_conflicts() {
-            local CONFLICTS
-            CONFLICTS=$(git diff --name-only --diff-filter=U 2>/dev/null || true)
-            [ -z "$CONFLICTS" ] && return 0
-
-            echo "Resolving $(echo "$CONFLICTS" | wc -l) conflicted files..."
-
-            while IFS= read -r f; do
-              local keep_ours=false
-
-              # Check if file is sig-owned
-              for owned in "${SIG_OWNED[@]}"; do
-                [ "$f" = "$owned" ] && keep_ours=true && break
-              done
-              if [ "$keep_ours" = "false" ]; then
-                for dir in "${SIG_OWNED_DIRS[@]}"; do
-                  [[ "$f" == ${dir}* ]] && keep_ours=true && break
-                done
-              fi
-
-              if [ "$keep_ours" = "true" ]; then
-                echo "  keep ours: $f"
-                git checkout --ours -- "$f" && git add "$f"
-              else
-                echo "  take theirs: $f"
-                git checkout --theirs -- "$f" && git add "$f"
-              fi
-            done <<< "$CONFLICTS"
-
-            # Verify all resolved
-            REMAINING=$(git diff --name-only --diff-filter=U 2>/dev/null || true)
-            [ -z "$REMAINING" ] && return 0
-            echo "::error::Still unresolved: $REMAINING"
-            return 1
-          }
-
-          # - Bootstrap validation helper -
-          # Downloads the bootstrap compiler and tries a minimal build
-          # to detect lib incompatibilities (e.g. deleted musl sources).
-          # Returns 0 if bootstrap is good, 1 if rebuild needed.
-          validate_bootstrap() {
-            local TAG="$1"
-            echo "Validating bootstrap $TAG..."
-
-            # Download bootstrap
-            local TMPBOOT=$(mktemp -d)
-            if ! gh release download "$TAG" \
-                --pattern "bootstrap-sig-x86_64-linux.tar.zst" \
-                --pattern "bootstrap-sig-x86_64-linux.tar.zst.sha256" \
-                --dir "$TMPBOOT" 2>/dev/null; then
-              echo "::warning::Bootstrap $TAG not found"
-              return 1
+          {
+            echo "## Upstream sync"
+            echo
+            echo "$INTEGRATED commits integrated in this run, $WAITING still waiting."
+            echo
+            echo "Review: https://github.com/$GITHUB_REPOSITORY/compare/master...$BRANCH"
+            if [ "$RESULT" = 4 ]; then
+              echo
+              echo "Stopped at a conflict with Sig's own code (how to settle it: tools/sig_sync/README.md):"
+              echo '```'
+              sed -n '/^stopped before /,$p' "$RUNNER_TEMP/integrate.log"
+              echo '```'
             fi
-            (cd "$TMPBOOT" && sha256sum --check --strict bootstrap-sig-x86_64-linux.tar.zst.sha256) || {
-              echo "::warning::Bootstrap $TAG digest mismatch"
-              rm -rf "$TMPBOOT"
-              return 1
-            }
-            mkdir -p "$TMPBOOT/boot"
-            zstd -d "$TMPBOOT/bootstrap-sig-x86_64-linux.tar.zst" --stdout | tar -x -C "$TMPBOOT/boot"
-
-            local SIG_BIN=$(find "$TMPBOOT/boot" -type f \( -name "sig" -o -name "sig" \) | head -1)
-            [ -z "$SIG_BIN" ] && echo "::warning::No binary in bootstrap" && rm -rf "$TMPBOOT" && return 1
-            chmod +x "$SIG_BIN"
-            local SIG_PREFIX=$(dirname "$(dirname "$SIG_BIN")")
-            local SIG_LIB="$SIG_PREFIX/lib"
-            test -f "$SIG_LIB/std/std.sig" || {
-              echo "::warning::Bootstrap $TAG has no matching standard library"
-              rm -rf "$TMPBOOT"
-              return 1
-            }
-
-            # Try a minimal musl libc compilation probe - this catches stale
-            # musl sources (e.g. deleted .c files the compiler recipe still references).
-            # We use build-obj with a trivial Sig file that links libc, which forces
-            # the compiler to build musl from source. No @cImport (needs LLVM).
-            cat > "$TMPBOOT/probe.sig" << 'PROBE'
-          extern "c" fn getenv(name: [*:0]const u8) ?[*:0]u8;
-          pub fn main() void { _ = getenv("HOME"); }
-          PROBE
-
-            local RESULT=0
-            if ! "$SIG_BIN" build-exe "$TMPBOOT/probe.sig" \
-                --Sig-lib-dir "$SIG_LIB" \
-                -target x86_64-linux-musl -lc \
-                --name probe \
-                -fno-emit-bin 2>"$TMPBOOT/probe.log"; then
-              echo "Bootstrap probe (build-exe) failed:"
-              cat "$TMPBOOT/probe.log"
-              if grep -q "FileNotFound\|file_hash\|sub-compilation.*failed" "$TMPBOOT/probe.log"; then
-                echo "::warning::Bootstrap $TAG has stale lib references - rebuild needed"
-                RESULT=1
-              else
-                echo "::warning::Bootstrap probe failed - rebuild required"
-                cat "$TMPBOOT/probe.log"
-                RESULT=1
-              fi
-            else
-              echo "Bootstrap $TAG build-exe probe OK"
-            fi
-
-            # Prove native build.sig discovery, graph loading, execution, and
-            # custom build-file selection against the package's own lib/tools.
-            if [ "$RESULT" = "0" ]; then
-              if ! bash ci/prove-native-build.sh "$SIG_BIN" "$SIG_LIB" \
-                  >"$TMPBOOT/build_probe.log" 2>&1; then
-                echo "Bootstrap native build.sig proof failed:"
-                cat "$TMPBOOT/build_probe.log"
-                echo "::warning::Bootstrap $TAG can't execute native build.sig - rebuild needed"
-                RESULT=1
-              else
-                echo "Bootstrap $TAG native build.sig proof OK"
-              fi
-            fi
-
-            rm -rf "$TMPBOOT"
-            return $RESULT
-          }
-
-          # - Pre-flight: validate current bootstrap -
-          NEED_REBUILD=false
-
-          TOTAL=$(wc -l < /tmp/new_commits.txt)
-          IDX=0
-
-          while IFS= read -r COMMIT; do
-            IDX=$((IDX + 1))
-            SHORT=$(git rev-parse --short=7 "$COMMIT")
-            SUBJECT=$(git log -1 --format='%s' "$COMMIT")
-            echo "::group::[$IDX/$TOTAL] $SHORT - $SUBJECT"
-
-            INTEGRATED=false
-
-            # - Try cherry-pick first -
-            PARENT_COUNT=$(($(git rev-list --parents -n 1 "$COMMIT" | awk '{print NF}') - 1))
-            CHERRY_PICK_ARGS=("$COMMIT" --no-edit)
-            if [ "$PARENT_COUNT" -gt 1 ]; then
-              CHERRY_PICK_ARGS=(-m 1 "$COMMIT" --no-edit)
-            fi
-            if git cherry-pick "${CHERRY_PICK_ARGS[@]}" 2>/dev/null; then
-              echo "Clean cherry-pick"
-              INTEGRATED=true
-            else
-              CONFLICTS=$(git diff --name-only --diff-filter=U 2>/dev/null || true)
-              if [ -n "$CONFLICTS" ]; then
-                if resolve_conflicts; then
-                  # Check if resolution resulted in an empty commit (all changes were in owned files)
-                  if git diff --cached --quiet 2>/dev/null; then
-                    echo "Cherry-pick empty after conflict resolution - skipping"
-                    git cherry-pick --skip 2>/dev/null || true
-                    INTEGRATED=true
-                  else
-                    git -c core.editor=true cherry-pick --continue
-                    echo "Cherry-pick with auto-resolved conflicts"
-                    INTEGRATED=true
-                  fi
-                else
-                  git cherry-pick --abort 2>/dev/null || true
-                fi
-              else
-                git cherry-pick --abort 2>/dev/null || true
-              fi
-            fi
-
-            # - Fallback: merge -
-            if [ "$INTEGRATED" = "false" ]; then
-              if git merge "$COMMIT" --no-edit -m "sig-sync: merge upstream $SHORT - $SUBJECT" 2>/dev/null; then
-                echo "Clean merge (fallback)"
-                INTEGRATED=true
-              else
-                if resolve_conflicts; then
-                  # Check if resolution resulted in an empty commit
-                  if git diff --cached --quiet 2>/dev/null; then
-                    echo "Merge empty after conflict resolution - skipping"
-                    git merge --abort 2>/dev/null || true
-                    INTEGRATED=true
-                  else
-                    git commit --no-edit -m "sig-sync: merge upstream $SHORT (auto-resolved)"
-                    echo "Merge with auto-resolved conflicts"
-                    INTEGRATED=true
-                  fi
-                else
-                  git merge --abort 2>/dev/null || true
-                  echo "::error::Cannot integrate $SHORT - manual resolution needed"
-                  break
-                fi
-              fi
-            fi
-
-            # - Post-integration: version sync, manifest, README, push
-            if [ "$INTEGRATED" = "true" ]; then
-              # - Sovereign normalization -
-              # Upstream is Zig, so a cherry-pick can (re)introduce tracked
-              # *.zig source files, @import("*.zig") references, AND reverted
-              # sovereign identifiers (std.sig -> std.zig, Ast.Mode.Sig -> .zig,
-              # the native cmdBuild path, the .sb0 linker backend, EnvVar.SIG_*,
-              # Sig_test, DW.LANG.Sig, ...). A Sovereign release forbids all of
-              # these (ci/prove-sovereign-source.sh) and the compiler won't even
-              # build without the sovereign-only symbols.
-              #
-              # ci/normalize-sovereign.sh performs the mechanical, definition-
-              # driven conversion (file renames, @import rewrites, and the
-              # curated identifier NAME MAP scoped to the strict compiler tree)
-              # and then ALERTS - exits 3 - on any residual upstream `zig`
-              # identifier it cannot safely map, so a human converts the deeper
-              # reversions by hand instead of the bot silently shipping broken
-              # or non-sovereign source.
-              chmod +x ci/normalize-sovereign.sh
-              set +e
-              bash ci/normalize-sovereign.sh
-              NORM_RC=$?
-              set -e
-              git add -A
-              if ! git diff --cached --quiet 2>/dev/null; then
-                git commit -m "sig-sync: normalize upstream .zig source to sovereign .sig"
-              fi
-              if [ "$NORM_RC" -eq 3 ]; then
-                # Deeper reversion the mechanical map can't resolve. Do NOT push a
-                # half-converted tree; surface it loudly for manual fix-forward.
-                echo "::error title=Sovereign reversion needs manual conversion::sig-sync auto-converted what it safely could, but residual upstream 'zig' identifiers remain. Convert them by hand - never revert the sync." >&2
-                # normalize-sovereign.sh writes the report to $RUNNER_TEMP (never
-                # inside the repo, so `git add -A` above cannot commit it).
-                residual_report="${RUNNER_TEMP:-/tmp}/sovereign-residual.txt"
-                if [ -f "$residual_report" ]; then
-                  echo "----- residual sovereign identifiers ($residual_report) -----"
-                  cat "$residual_report"
-                fi
-                exit 3
-              elif [ "$NORM_RC" -ne 0 ]; then
-                echo "::error title=Sovereign normalizer failed::ci/normalize-sovereign.sh exited $NORM_RC" >&2
-                exit "$NORM_RC"
-              fi
-
-              # Sync Sig compatibility version from CMakeLists.txt into both
-              # Sig build frontends. build.sig remains the release authority,
-              # and release preflight rejects any divergence between the two.
-              ZIG_MAJOR=$(sed -n 's/^set(ZIG_VERSION_MAJOR \([0-9]*\))/\1/p' CMakeLists.txt)
-              ZIG_MINOR=$(sed -n 's/^set(ZIG_VERSION_MINOR \([0-9]*\))/\1/p' CMakeLists.txt)
-              ZIG_PATCH=$(sed -n 's/^set(ZIG_VERSION_PATCH \([0-9]*\))/\1/p' CMakeLists.txt)
-
-              if [ -n "$ZIG_MAJOR" ] && [ -n "$ZIG_MINOR" ] && [ -n "$ZIG_PATCH" ]; then
-                for build_file in build.sig build.sig; do
-                  sed -i "s/const zig_version: std.SemanticVersion = .{ .major = [0-9]*, .minor = [0-9]*, .patch = [0-9]* };/const zig_version: std.SemanticVersion = .{ .major = $ZIG_MAJOR, .minor = $ZIG_MINOR, .patch = $ZIG_PATCH };/" "$build_file"
-                done
-                git add build.sig build.sig
-                git diff --cached --quiet || git commit -m "sig-sync: bump zig_version to $ZIG_MAJOR.$ZIG_MINOR.$ZIG_PATCH"
-              fi
-
-              # - Check if this commit touches lib/ in ways that break bootstrap -
-              CHANGED_FILES=$(git diff --name-only HEAD~1 HEAD 2>/dev/null || true)
-              TOUCHES_LIB=false
-              if echo "$CHANGED_FILES" | grep -qE '^lib/(libc|std|compiler_rt|compiler)/'; then
-                TOUCHES_LIB=true
-              fi
-
-              # Check if this commit touches stage1/ or compiler internals that
-              # could require zig1.wasm regeneration (stage1 compiler snapshot).
-              # Signals: stage1/ changes, Zir/AstGen/Parse changes, struct layout changes.
-              NEEDS_ZIG1_REGEN=false
-              if echo "$CHANGED_FILES" | grep -qE '^stage1/'; then
-                NEEDS_ZIG1_REGEN=true
-                echo "::warning::Commit touches stage1/ - zig1.wasm needs regeneration"
-              elif echo "$CHANGED_FILES" | grep -qE '^(lib/std/sig/(Zir|AstGen|Parse|tokenizer)\.sig|src/(Air|Sema|Zcu|InternPool|codegen|Type|Value)\.sig)'; then
-                NEEDS_ZIG1_REGEN=true
-                echo "::warning::Commit touches compiler internals - zig1.wasm needs regeneration"
-              fi
-
-              # If this commit touches lib/ and we haven't validated yet, do it now
-              if [ "$TOUCHES_LIB" = "true" ] && [ "$NEED_REBUILD" = "false" ]; then
-                echo "Commit touches lib/ - validating bootstrap..."
-                if ! validate_bootstrap "$BOOTSTRAP_TAG"; then
-                  NEED_REBUILD=true
-                  echo "::warning::Bootstrap stale after $SHORT - will regen + rebuild after sync"
-                fi
-              fi
-
-              # If stage1 files changed, trigger zig1.wasm regeneration after all
-              # commits are integrated (it needs the latest source to compile against)
-              if [ "$NEEDS_ZIG1_REGEN" = "true" ]; then
-                echo "ZIG1_REGEN_NEEDED=true" >> /tmp/sync_state.env
-              fi
-
-              # Update manifest (now includes bootstrap_tag)
-              TIMESTAMP=$(date +%s)
-              python3 -c "
-          import json, os
-          m = {
-            'schema': 'sb0.sig.sync-manifest.v1',
-            'last_integrated_commit': '$COMMIT',
-            'last_integration_timestamp': $TIMESTAMP,
-            'bootstrap_tag': '$BOOTSTRAP_TAG',
-            'llvm_tag': '$LLVM_ARTIFACT_TAG',
-            'entries': []
-          }
-          os.makedirs('tools/sig_sync', exist_ok=True)
-          with open('tools/sig_sync/manifest.json', 'w') as f:
-              json.dump(m, f, indent=2)
-              f.write('\n')
-          "
-              git add tools/sig_sync/manifest.json
-              git diff --cached --quiet || git commit -m "sig-sync: update manifest to $SHORT"
-
-              # Update README sync status
-              SYNC_DATE=$(date -u +%Y-%m-%d)
-              ZIG_VER="${ZIG_MAJOR:-0}.${ZIG_MINOR:-17}.${ZIG_PATCH:-0}"
-              python3 << PYEOF
-          import re
-          commit = "$COMMIT"
-          short = commit[:8]
-          date = "$SYNC_DATE"
-          Sig = "$ZIG_VER"
-          with open('README.md', 'r') as f: content = f.read()
-          content = re.sub(r'\| \*\*Latest upstream commit\*\* \|[^|]*\|', f'| **Latest upstream commit** | [\`{short}\`](https://codeberg.org/ziglang/zig/commit/{commit}) |', content)
-          content = re.sub(r'\| \*\*Last sync\*\* \|[^|]*\|', f'| **Last sync** | {date} |', content)
-          content = re.sub(r'\| \*\*Base version\*\* \|[^|]*\|', f'| **Base version** | Sig {Sig}-dev - LLVM 22.1.8 |', content)
-          with open('README.md', 'w') as f: f.write(content)
-          PYEOF
-              git add README.md
-              git diff --cached --quiet || git commit -m "sig-sync: update README sync status"
-
-              # Push this commit
-              git push origin HEAD:master
-
-              sleep 2
-            fi
-
-            echo "::endgroup::"
-          done < /tmp/new_commits.txt
-
-          # - Regenerate zig1.wasm if compiler internals changed -
-          REGEN_NEEDED=false
-          if grep -q "ZIG1_REGEN_NEEDED=true" /tmp/sync_state.env 2>/dev/null; then
-            REGEN_NEEDED=true
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "${NORMALIZED:-0}" != 0 ]; then
+            echo "::error title=Upstream names left::ci/normalize-sovereign.sh exited $NORMALIZED; see the push step"
+            exit 1
           fi
-
-          # Also check if bootstrap validation failed (NEED_REBUILD was set in the loop)
-          if [ "$NEED_REBUILD" = "true" ]; then
-            REGEN_NEEDED=true
+          if [ "$RESULT" = 4 ]; then
+            echo "::error title=Upstream commit needs a person::$(sed -n 's/^stopped before //p' "$RUNNER_TEMP/integrate.log")"
+            exit 1
           fi
-
-          if [ "$REGEN_NEEDED" = "true" ]; then
-            echo "::notice::Triggering zig1.wasm regeneration + bootstrap rebuild chain..."
-            PREVIOUS_REGEN_ID=$(gh run list \
-              --workflow="regen-zig1-wasm.yaml" \
-              --event workflow_dispatch \
-              --branch master \
-              --limit 1 \
-              --json databaseId \
-              --jq '.[0].databaseId // 0' 2>/dev/null || echo 0)
-            gh workflow run regen-zig1-wasm.yaml -f bootstrap_tag="$BOOTSTRAP_TAG"
-
-            # Wait for zig1.wasm regen to complete (max 2h)
-            echo "Waiting for zig1.wasm regeneration..."
-            MAX_WAIT=7200
-            WAITED=0
-            POLL=60
-            REGEN_OK=false
-            REGEN_RUN_ID=""
-            while [ $WAITED -lt $MAX_WAIT ]; do
-              sleep $POLL
-              WAITED=$((WAITED + POLL))
-              if [ -z "$REGEN_RUN_ID" ]; then
-                CANDIDATE_ID=$(gh run list \
-                  --workflow="regen-zig1-wasm.yaml" \
-                  --event workflow_dispatch \
-                  --branch master \
-                  --limit 1 \
-                  --json databaseId \
-                  --jq '.[0].databaseId // 0' 2>/dev/null || echo 0)
-                if [ "$CANDIDATE_ID" != 0 ] && [ "$CANDIDATE_ID" != "$PREVIOUS_REGEN_ID" ]; then
-                  REGEN_RUN_ID="$CANDIDATE_ID"
-                  echo "Tracking zig1.wasm workflow run $REGEN_RUN_ID"
-                fi
-              fi
-              if [ -n "$REGEN_RUN_ID" ]; then
-                REGEN_JSON=$(gh run view "$REGEN_RUN_ID" --json status,conclusion 2>/dev/null || true)
-                REGEN_STATUS=$(jq -r '.status // ""' <<<"$REGEN_JSON" 2>/dev/null || true)
-                REGEN_CONCLUSION=$(jq -r '.conclusion // ""' <<<"$REGEN_JSON" 2>/dev/null || true)
-              else
-                REGEN_STATUS=""
-                REGEN_CONCLUSION=""
-              fi
-              if [ "$REGEN_STATUS" = "completed" ] && [ "$REGEN_CONCLUSION" = "success" ]; then
-                echo "zig1.wasm regeneration complete (waited ${WAITED}s)"
-                REGEN_OK=true
-                break
-              elif [ "$REGEN_STATUS" = "completed" ]; then
-                echo "::error::zig1.wasm regeneration ended with ${REGEN_CONCLUSION:-unknown}"
-                break
-              fi
-              echo "  Still waiting for zig1.wasm regen... (${WAITED}s)"
-            done
-
-            if [ "$REGEN_OK" != "true" ]; then
-              echo "::error::zig1.wasm regeneration did not complete successfully"
-              exit 1
-            fi
-
-            # Pull the exact regenerated zig1.wasm commit before bootstrapping.
-            git pull --rebase origin master
-
-            # Select a genuinely unused immutable identity. Failed bootstrap
-            # attempts deliberately leave drafts behind, and published tags can
-            # outlive a deleted release; neither may ever be reused.
-            VER_NUM="${BOOTSTRAP_TAG##*v}"
-            while :; do
-              VER_NUM=$((VER_NUM + 1))
-              NEW_TAG="bootstrap-sig-v${VER_NUM}"
-              if ! gh release view "$NEW_TAG" >/dev/null 2>&1 &&
-                 ! git ls-remote --exit-code --tags origin "refs/tags/$NEW_TAG" >/dev/null 2>&1; then
-                break
-              fi
-              echo "Skipping existing immutable bootstrap identity $NEW_TAG"
-            done
-            echo "::notice::Rebuilding bootstrap: $BOOTSTRAP_TAG - $NEW_TAG"
-
-            PREVIOUS_BUILD_ID=$(gh run list \
-              --workflow="build-bootstrap.yaml" \
-              --event workflow_dispatch \
-              --branch master \
-              --limit 1 \
-              --json databaseId \
-              --jq '.[0].databaseId // 0' 2>/dev/null || echo 0)
-            gh workflow run build-bootstrap.yaml \
-              -f version="$NEW_TAG" \
-              -f llvm_tag="$LLVM_ARTIFACT_TAG"
-
-            # Track the exact new workflow and fail as soon as any terminal
-            # conclusion is non-success. The release is accepted only after the
-            # workflow and its atomic four-platform manifest both succeed.
-            echo "Waiting for verified bootstrap workflow $NEW_TAG..."
-            MAX_WAIT=10800
-            WAITED=0
-            BOOT_OK=false
-            BUILD_RUN_ID=""
-            while [ $WAITED -lt $MAX_WAIT ]; do
-              sleep $POLL
-              WAITED=$((WAITED + POLL))
-              if [ -z "$BUILD_RUN_ID" ]; then
-                CANDIDATE_ID=$(gh run list \
-                  --workflow="build-bootstrap.yaml" \
-                  --event workflow_dispatch \
-                  --branch master \
-                  --limit 1 \
-                  --json databaseId \
-                  --jq '.[0].databaseId // 0' 2>/dev/null || echo 0)
-                if [ "$CANDIDATE_ID" != 0 ] && [ "$CANDIDATE_ID" != "$PREVIOUS_BUILD_ID" ]; then
-                  BUILD_RUN_ID="$CANDIDATE_ID"
-                  echo "Tracking bootstrap workflow run $BUILD_RUN_ID"
-                fi
-              fi
-
-              if [ -n "$BUILD_RUN_ID" ]; then
-                BUILD_JSON=$(gh run view "$BUILD_RUN_ID" --json status,conclusion 2>/dev/null || true)
-                BUILD_STATUS=$(jq -r '.status // ""' <<<"$BUILD_JSON" 2>/dev/null || true)
-                BUILD_CONCLUSION=$(jq -r '.conclusion // ""' <<<"$BUILD_JSON" 2>/dev/null || true)
-                if [ "$BUILD_STATUS" = "completed" ] && [ "$BUILD_CONCLUSION" != "success" ]; then
-                  echo "::error::Bootstrap workflow $BUILD_RUN_ID ended with ${BUILD_CONCLUSION:-unknown}"
-                  exit 1
-                fi
-                if [ "$BUILD_STATUS" = "completed" ] && [ "$BUILD_CONCLUSION" = "success" ]; then
-                  RELEASE_JSON=$(gh release view "$NEW_TAG" --json isDraft,assets 2>/dev/null || true)
-                  if ! jq -e \
-                      '.isDraft == false and ([.assets[].name] | index("bootstrap-build-manifest.json") != null)' \
-                      <<<"$RELEASE_JSON" >/dev/null; then
-                    echo "::error::Successful bootstrap workflow did not publish the exact manifest"
-                    exit 1
-                  fi
-                  if ! validate_bootstrap "$NEW_TAG"; then
-                    echo "::error::Published bootstrap $NEW_TAG failed its consumer probe"
-                    exit 1
-                  fi
-                  echo "Bootstrap $NEW_TAG fully published and validated by run $BUILD_RUN_ID (waited ${WAITED}s)"
-                  BOOT_OK=true
-                  break
-                fi
-              fi
-              echo "  Still waiting for bootstrap workflow... (${WAITED}s)"
-            done
-
-            if [ "$BOOT_OK" != "true" ]; then
-              echo "::error::Bootstrap build timed out or failed; refusing stale release"
-              exit 1
-            fi
-
-            BOOTSTRAP_TAG="$NEW_TAG"
-            # Update manifest only after the immutable set is fully published.
-            python3 -c "
-          import json
-          with open('tools/sig_sync/manifest.json') as f: m = json.load(f)
-          m['bootstrap_tag'] = '$NEW_TAG'
-          with open('tools/sig_sync/manifest.json', 'w') as f:
-              json.dump(m, f, indent=2)
-              f.write('\n')
-          "
-            git add tools/sig_sync/manifest.json
-            git diff --cached --quiet || git commit -m "sig-sync: bump bootstrap to $NEW_TAG"
-            git push origin HEAD:master
-          fi
-
-          # - Dispatch release -
-          echo "Dispatching sig-release with bootstrap=$BOOTSTRAP_TAG..."
-          gh api repos/${{ github.repository }}/dispatches \
-            -f event_type=sig-release \
-            -f "client_payload[bootstrap_tag]=$BOOTSTRAP_TAG" \
-            -f "client_payload[llvm_tag]=$LLVM_ARTIFACT_TAG"

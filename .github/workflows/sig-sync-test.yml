@@ -1,0 +1,33 @@
+# Tests of the upstream sync that write nothing: the merge tool on made-up
+# histories, the real fetch of upstream from a CI runner, and the first waiting
+# commits merged without keeping the result.
+name: sig-sync tests
+on:
+  pull_request:
+    paths:
+      - 'tools/sig_sync/**'
+      - 'ci/normalize-sovereign.sh'
+      - '.github/workflows/sig-sync.yaml'
+      - '.github/workflows/sig-sync-test.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: sig-sync-test-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Merge tool and fetch script
+        run: python3 tools/sig_sync/test_integrate.py
+      - name: Fetch upstream
+        run: |
+          set -euo pipefail
+          manifest=tools/sig_sync/manifest.json
+          bash tools/sig_sync/fetch_upstream.sh \
+            "$(jq -er .last_integrated_commit "$manifest")" "$(jq -er .last_integration_timestamp "$manifest")"
+      - name: Merge the first waiting commits, without keeping them
+        run: python3 tools/sig_sync/integrate.py --survey --limit 100

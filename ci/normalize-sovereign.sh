@@ -120,6 +120,11 @@ if [ -n "$NEW_ZIG" ]; then
       # build.sig is the sovereign build authority; drop the upstream file.
       log "rm build.zig (superseded by build.sig)"
       git rm -q "$zf"
+    elif git ls-files --error-unmatch "${zf%.zig}.sig" >/dev/null 2>&1; then
+      # Both exist: which one is right is not a mechanical question. The .zig
+      # file stays, so the tree-wide check below reports it (exit 3).
+      warn "cannot rename $zf: ${zf%.zig}.sig exists"
+      continue
     else
       log "rename $zf -> ${zf%.zig}.sig"
       git mv "$zf" "${zf%.zig}.sig"
