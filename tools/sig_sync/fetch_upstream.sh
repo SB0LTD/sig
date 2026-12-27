@@ -43,8 +43,19 @@ complete() {
   [ -n "$first" ] && [ "$(git rev-parse -q --verify "$first^1" || true)" = "$cursor" ]
 }
 
+# git cannot always deepen a history cut by date ("error in object: unshallow"),
+# so a wider window starts again from the state before the first one.
+shallow="$(git rev-parse --git-path shallow)"
+first_shallow="$(mktemp)"
+trap 'rm -f "$first_shallow"' EXIT
+if [ -f "$shallow" ]; then cp "$shallow" "$first_shallow"; fi
+restart() {
+  git update-ref -d "$ref"
+  if [ -s "$first_shallow" ]; then cp "$first_shallow" "$shallow"; else rm -f "$shallow"; fi
+}
+
 have=false
-for days in 90 365 0; do
+for days in 365 0; do
   if [ "$days" = 0 ]; then
     echo "mirror: complete history"
     window=()
@@ -53,11 +64,12 @@ for days in 90 365 0; do
     echo "mirror: from $days days before the last integrated commit"
     window=(--shallow-since="$((cursor_time - days * day))")
   fi
-  retry git "${net[@]}" fetch --quiet --no-tags "${window[@]}" "$mirror" "+master:$ref" || break
-  if complete "$ref"; then
+  retry git "${net[@]}" fetch --quiet --no-tags "${window[@]}" "$mirror" "+master:$ref" || true
+  if git rev-parse -q --verify "$ref" >/dev/null && complete "$ref"; then
     have=true
     break
   fi
+  [ "$days" = 0 ] || restart
 done
 if [ "$have" != true ]; then
   echo "::error::The mirror $mirror did not provide upstream's main line from $cursor on" >&2
