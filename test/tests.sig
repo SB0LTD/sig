@@ -4970,7 +4970,7 @@ pub fn addRunnerTests(
                 .file => run.addFileArg2(test_path, .{}),
                 .directory => run.addDirectoryArg2(test_path, .{}),
             }
-            run.addFileArg2(.zig_exe, .{ .prefix = "--zig=" });
+            run.addFileArg2(.zig_exe, .{ .prefix = "--Sig=" });
             run.addDirectoryArg2(b.path("lib"), .{ .prefix = "--lib=" });
             run.addDirectoryArg2(b.tmpPath(), .{ .prefix = "--src=" });
 

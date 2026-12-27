@@ -1,4 +1,4 @@
-#zig build-exe {
+#sig build-exe {
 --name test
 --dep foo -Mroot=test.sig
 -Mfoo=foo.sig

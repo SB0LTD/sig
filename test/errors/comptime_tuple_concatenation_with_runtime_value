@@ -1,4 +1,4 @@
-#zig build-obj {
+#sig build-obj {
 --name test -fno-emit-bin
 -Mroot=test.sig
 #}

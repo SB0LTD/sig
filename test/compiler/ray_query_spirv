@@ -1,5 +1,5 @@
 #require no-matrix
-#zig build-obj {
+#sig build-obj {
 --name test
 -target spirv64-vulkan -mcpu vulkan_v1_2+ray_query_khr -fno-llvm
 -Mroot=test.sig
