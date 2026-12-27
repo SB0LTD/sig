@@ -22,7 +22,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  BOOTSTRAP_TAG: bootstrap-sig-v81
+  BOOTSTRAP_TAG: bootstrap-sig-v84
   LLVM_ARTIFACT_TAG: llvm-23.1.8-sig-0.7.0
 
 jobs:
