@@ -264,9 +264,23 @@ pub fn resolve(
 }
 
 pub const Value = union(Objdump.Table.PropertyType) {
-    bool: bool,
-    int: u64,
-    string: []const u8,
+    bool: Objdump.Table.PropertyType.bool.ZigType(),
+    int: Objdump.Table.PropertyType.int.ZigType(),
+    string: Objdump.Table.PropertyType.string.ZigType(),
+
+    /// Asserts both values have the same tag.
+    pub fn order(lhs: Value, rhs: Value) std.math.Order {
+        switch (lhs) {
+            .bool => |lhs_bool| return std.math.order(@intFromBool(lhs_bool), @intFromBool(rhs.bool)),
+            .int => |lhs_int| return std.math.order(lhs_int, rhs.int),
+            .string => |lhs_string| {
+                const Buffer = Objdump.Table.PropertyType.string.ZigType().Buffer;
+                var lhs_buffer: Buffer = undefined;
+                var rhs_buffer: Buffer = undefined;
+                return std.mem.order(u8, lhs_string.slice(&lhs_buffer), rhs.string.slice(&rhs_buffer));
+            },
+        }
+    }
 };
 
 pub fn eval(
@@ -286,7 +300,7 @@ pub fn eval(
 
         .int_lit => |x| stack.appendAssumeCapacity(.{ .int = x }),
         .bool_lit => |x| stack.appendAssumeCapacity(.{ .bool = x }),
-        .string_lit => |x| stack.appendAssumeCapacity(.{ .string = x }),
+        .string_lit => |x| stack.appendAssumeCapacity(.{ .string = .{ .@"{s}" = .{x} } }),
 
         .property_resolved => |property_index| {
             stack.appendAssumeCapacity(getProperty(
@@ -348,28 +362,23 @@ pub fn eval(
         .cmp_neq => {
             const rhs = stack.pop().?;
             const lhs = stack.pop().?;
-            const result: bool = switch (lhs) {
-                .bool => |lhs_bool| lhs_bool != rhs.bool,
-                .int => |lhs_int| lhs_int != rhs.int,
-                .string => |lhs_string| !std.mem.eql(u8, lhs_string, rhs.string),
-            };
-            stack.appendAssumeCapacity(.{ .bool = result });
+            stack.appendAssumeCapacity(.{ .bool = lhs.order(rhs).compare(.neq) });
         },
         .cmp_eq => {
             const rhs = stack.pop().?;
             const lhs = stack.pop().?;
-            const result: bool = switch (lhs) {
-                .bool => |lhs_bool| lhs_bool == rhs.bool,
-                .int => |lhs_int| lhs_int == rhs.int,
-                .string => |lhs_string| std.mem.eql(u8, lhs_string, rhs.string),
-            };
-            stack.appendAssumeCapacity(.{ .bool = result });
+            stack.appendAssumeCapacity(.{ .bool = lhs.order(rhs).compare(.eq) });
         },
 
         .cmp_string_contains => {
             const rhs = stack.pop().?.string;
             const lhs = stack.pop().?.string;
-            stack.appendAssumeCapacity(.{ .bool = std.mem.find(u8, lhs, rhs) != null });
+            const Buffer = Objdump.Table.PropertyType.string.ZigType().Buffer;
+            var lhs_buffer: Buffer = undefined;
+            var rhs_buffer: Buffer = undefined;
+            stack.appendAssumeCapacity(.{
+                .bool = std.mem.find(u8, lhs.slice(&lhs_buffer), rhs.slice(&rhs_buffer)) != null,
+            });
         },
 
         .cmp_lte => {

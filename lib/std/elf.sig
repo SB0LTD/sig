@@ -273,8 +273,8 @@ pub const DT = enum(u32) {
     RELR = 36,
     RELRENT = 37,
 
-    // In theory the following tags are OS-specific and their interpretation could vary, but in
-    // practice I don't think there are any conflicts.
+    // In theory the following tags are OS-specific and their interpretation could vary, but there
+    // are not currently any conflicts.
     GNU_PRELINKED = 0x6fff_fdf5,
     GNU_CONFLICTSZ = 0x6fff_fdf6,
     GNU_LIBLISTSZ = 0x6fff_fdf7,
@@ -849,39 +849,43 @@ pub const PT = enum(Word) {
     PHDR = 6,
     /// Thread-local storage segment
     TLS = 7,
+
+    // In theory the following tags are OS-specific and their interpretation could vary, but there
+    // are not currently any conflicts.
+
+    /// GCC .eh_frame_hdr segment
+    GNU_EH_FRAME = 0x6474e550,
+    /// Indicates stack executability
+    GNU_STACK = 0x6474e551,
+    /// Read-only after relocation
+    GNU_RELRO = 0x6474e552,
+    /// Contains the `.note.gnu.property` section
+    GNU_PROPERTY = 0x6474e553,
+    /// GNU SFrame stack tracing information
+    GNU_SFRAME = 0x6474e554,
+
+    /// Sun specific segment
+    SUNWBSS = 0x6ffffffa,
+    /// Stack segment
+    SUNWSTACK = 0x6ffffffb,
+
     _,
 
     /// Number of defined types
-    pub const NUM = @typeInfo(PT).@"enum".field_names.len;
+    pub const NUM = @backingInt(PT.TLS) + 1;
 
     /// Start of OS-specific
-    pub const LOOS: PT = @fromBackingInt(@intCast(0x60000000));
+    pub const LOOS: PT = @fromBackingInt(0x60000000);
     /// End of OS-specific
-    pub const HIOS: PT = @fromBackingInt(@intCast(0x6fffffff));
+    pub const HIOS: PT = @fromBackingInt(0x6fffffff);
 
-    /// GCC .eh_frame_hdr segment
-    pub const GNU_EH_FRAME: PT = @fromBackingInt(@intCast(0x6474e550));
-    /// Indicates stack executability
-    pub const GNU_STACK: PT = @fromBackingInt(@intCast(0x6474e551));
-    /// Read-only after relocation
-    pub const GNU_RELRO: PT = @fromBackingInt(@intCast(0x6474e552));
-    /// Contains the `.note.gnu.property` section
-    pub const GNU_PROPERTY: PT = @fromBackingInt(@intCast(0x6474e553));
-    /// GNU SFrame stack tracing information
-    pub const GNU_SFRAME: PT = @fromBackingInt(0x6474e554);
-
-    pub const LOSUNW: PT = @fromBackingInt(@intCast(0x6ffffffa));
-    pub const HISUNW: PT = @fromBackingInt(@intCast(0x6fffffff));
-
-    /// Sun specific segment
-    pub const SUNWBSS: PT = @fromBackingInt(@intCast(0x6ffffffa));
-    /// Stack segment
-    pub const SUNWSTACK: PT = @fromBackingInt(@intCast(0x6ffffffb));
+    pub const LOSUNW: PT = @fromBackingInt(0x6ffffffa);
+    pub const HISUNW: PT = @fromBackingInt(0x6fffffff);
 
     /// Start of processor-specific
-    pub const LOPROC: PT = @fromBackingInt(@intCast(0x70000000));
+    pub const LOPROC: PT = @fromBackingInt(0x70000000);
     /// End of processor-specific
-    pub const HIPROC: PT = @fromBackingInt(@intCast(0x7fffffff));
+    pub const HIPROC: PT = @fromBackingInt(0x7fffffff);
 };
 
 pub const SHT = enum(Word) {
@@ -921,78 +925,82 @@ pub const SHT = enum(Word) {
     SYMTAB_SHNDX = 18,
     /// RELR relative relocations
     RELR = 19,
+
+    // In theory the following tags are OS-specific and their interpretation could vary, but there
+    // are not currently any conflicts.
+
+    /// LLVM ODR table.
+    LLVM_ODRTAB = 0x6fff_4c00,
+    /// LLVM Linker Options.
+    LLVM_LINKER_OPTIONS = 0x6fff_4c01,
+    /// List of address-significant symbols for safe ICF.
+    LLVM_ADDRSIG = 0x6fff_4c03,
+    /// LLVM Dependent Library Specifiers.
+    LLVM_DEPENDENT_LIBRARIES = 0x6fff_4c04,
+    /// Symbol partition specification.
+    LLVM_SYMPART = 0x6fff_4c05,
+    /// ELF header for loadable partition.
+    LLVM_PART_EHDR = 0x6fff_4c06,
+    /// Phdrs for loadable partition.
+    LLVM_PART_PHDR = 0x6fff_4c07,
+    /// LLVM Call Graph Profile.
+    LLVM_CALL_GRAPH_PROFILE = 0x6fff_4c09,
+    /// LLVM Basic Block Address Map.
+    LLVM_BB_ADDR_MAP = 0x6fff_4c0a,
+    /// LLVM device offloading data.
+    LLVM_OFFLOADING = 0x6fff_4c0b,
+    /// .llvm.lto for fat LTO.
+    LLVM_LTO = 0x6fff_4c0c,
+    /// LLVM jump tables sizes.
+    LLVM_JT_SIZES = 0x6fff_4c0d,
+    /// LLVM CFI jump table.
+    LLVM_CFI_JUMP_TABLE = 0x6fff_4c0e,
+    /// LLVM Call Graph Section.
+    LLVM_CALL_GRAPH = 0x6fff_4c0f,
+    /// LLVM Dynamic Debugging ELF.
+    LLVM_DYNDBG_ELF = 0x6fff_4c10,
+
+    /// GNU SFrame stack tracing information
+    GNU_SFRAME = 0x6fff_fff4,
+    /// GNU hash table
+    GNU_HASH = 0x6fff_fff6,
+    /// GNU version definition table
+    GNU_VERDEF = 0x6fff_fffd,
+    /// GNU needed versions table
+    GNU_VERNEED = 0x6fff_fffe,
+    /// GNU symbol version table
+    GNU_VERSYM = 0x6fff_ffff,
+
     _,
 
     /// Number of defined types
-    pub const NUM = @typeInfo(SHT).@"enum".field_names.len;
+    pub const NUM = @backingInt(SHT.RELR) + 1;
 
     /// Start of OS-specific
-    pub const LOOS: SHT = @fromBackingInt(@intCast(0x60000000));
+    pub const LOOS: SHT = @fromBackingInt(0x6000_0000);
     /// End of OS-specific
-    pub const HIOS: SHT = @fromBackingInt(@intCast(0x6fffffff));
-
-    /// LLVM ODR table.
-    pub const LLVM_ODRTAB: SHT = @fromBackingInt(@intCast(0x6fff4c00));
-    /// LLVM Linker Options.
-    pub const LLVM_LINKER_OPTIONS: SHT = @fromBackingInt(@intCast(0x6fff4c01));
-    /// List of address-significant symbols for safe ICF.
-    pub const LLVM_ADDRSIG: SHT = @fromBackingInt(@intCast(0x6fff4c03));
-    /// LLVM Dependent Library Specifiers.
-    pub const LLVM_DEPENDENT_LIBRARIES: SHT = @fromBackingInt(@intCast(0x6fff4c04));
-    /// Symbol partition specification.
-    pub const LLVM_SYMPART: SHT = @fromBackingInt(@intCast(0x6fff4c05));
-    /// ELF header for loadable partition.
-    pub const LLVM_PART_EHDR: SHT = @fromBackingInt(@intCast(0x6fff4c06));
-    /// Phdrs for loadable partition.
-    pub const LLVM_PART_PHDR: SHT = @fromBackingInt(@intCast(0x6fff4c07));
-    /// LLVM Call Graph Profile.
-    pub const LLVM_CALL_GRAPH_PROFILE: SHT = @fromBackingInt(@intCast(0x6fff4c09));
-    /// LLVM Basic Block Address Map.
-    pub const LLVM_BB_ADDR_MAP: SHT = @fromBackingInt(@intCast(0x6fff4c0a));
-    /// LLVM device offloading data.
-    pub const LLVM_OFFLOADING: SHT = @fromBackingInt(@intCast(0x6fff4c0b));
-    /// .llvm.lto for fat LTO.
-    pub const LLVM_LTO: SHT = @fromBackingInt(@intCast(0x6fff4c0c));
-    /// LLVM jump tables sizes.
-    pub const LLVM_JT_SIZES: SHT = @fromBackingInt(@intCast(0x6fff4c0d));
-    /// LLVM CFI jump table.
-    pub const LLVM_CFI_JUMP_TABLE: SHT = @fromBackingInt(@intCast(0x6fff4c0e));
-    /// LLVM Call Graph Section.
-    pub const LLVM_CALL_GRAPH: SHT = @fromBackingInt(@intCast(0x6fff4c0f));
-    /// LLVM Dynamic Debugging ELF.
-    pub const LLVM_DYNDBG_ELF: SHT = @fromBackingInt(@intCast(0x6fff4c10));
-
-    /// GNU SFrame stack tracing information
-    pub const GNU_SFRAME: SHT = @fromBackingInt(0x6ffffff4);
-    /// GNU hash table
-    pub const GNU_HASH: SHT = @fromBackingInt(@intCast(0x6ffffff6));
-    /// GNU version definition table
-    pub const GNU_VERDEF: SHT = @fromBackingInt(@intCast(0x6ffffffd));
-    /// GNU needed versions table
-    pub const GNU_VERNEED: SHT = @fromBackingInt(@intCast(0x6ffffffe));
-    /// GNU symbol version table
-    pub const GNU_VERSYM: SHT = @fromBackingInt(@intCast(0x6fffffff));
+    pub const HIOS: SHT = @fromBackingInt(0x6fff_ffff);
 
     /// Start of processor-specific
-    pub const LOPROC: SHT = @fromBackingInt(@intCast(0x70000000));
+    pub const LOPROC: SHT = @fromBackingInt(0x7000_0000);
     /// End of processor-specific
-    pub const HIPROC: SHT = @fromBackingInt(@intCast(0x7fffffff));
+    pub const HIPROC: SHT = @fromBackingInt(0x7fff_ffff);
 
     /// Unwind information
-    pub const X86_64_UNWIND: SHT = @fromBackingInt(@intCast(0x70000001));
-    pub const ARM_EXIDX: SHT = @fromBackingInt(@intCast(0x70000001));
-    pub const ARM_ATTRIBUTES: SHT = @fromBackingInt(@intCast(0x70000003));
+    pub const X86_64_UNWIND: SHT = @fromBackingInt(0x7000_0001);
+    pub const ARM_EXIDX: SHT = @fromBackingInt(0x7000_0001);
+    pub const ARM_ATTRIBUTES: SHT = @fromBackingInt(0x7000_0003);
     /// The registers that the code uses
-    pub const MIPS_REGINFO: SHT = @fromBackingInt(@intCast(0x70000006));
-    pub const MIPS_OPTIONS: SHT = @fromBackingInt(@intCast(0x7000000d));
+    pub const MIPS_REGINFO: SHT = @fromBackingInt(0x7000_0006);
+    pub const MIPS_OPTIONS: SHT = @fromBackingInt(0x7000_000d);
     /// Debug information
-    pub const MIPS_DWARF: SHT = @fromBackingInt(@intCast(0x7000001e));
-    pub const MIPS_ABIFLAGS: SHT = @fromBackingInt(@intCast(0x7000002a));
+    pub const MIPS_DWARF: SHT = @fromBackingInt(0x7000_001e);
+    pub const MIPS_ABIFLAGS: SHT = @fromBackingInt(0x7000_002a);
 
     /// Start of application-specific
-    pub const LOUSER: SHT = @fromBackingInt(@intCast(0x80000000));
+    pub const LOUSER: SHT = @fromBackingInt(0x8000_0000);
     /// End of application-specific
-    pub const HIUSER: SHT = @fromBackingInt(@intCast(0xffffffff));
+    pub const HIUSER: SHT = @fromBackingInt(0xffff_ffff);
 };
 
 pub const STB = enum(u4) {
@@ -1008,19 +1016,19 @@ pub const STB = enum(u4) {
     pub const NUM = @typeInfo(STB).@"enum".field_names.len;
 
     /// Start of OS-specific
-    pub const LOOS: STB = @fromBackingInt(@intCast(10));
+    pub const LOOS: STB = @fromBackingInt(10);
     /// End of OS-specific
-    pub const HIOS: STB = @fromBackingInt(@intCast(12));
+    pub const HIOS: STB = @fromBackingInt(12);
 
     /// Unique symbol
-    pub const GNU_UNIQUE: STB = @fromBackingInt(@intCast(@backingInt(LOOS) + 0));
+    pub const GNU_UNIQUE: STB = @fromBackingInt(@backingInt(LOOS) + 0);
 
     /// Start of processor-specific
-    pub const LOPROC: STB = @fromBackingInt(@intCast(13));
+    pub const LOPROC: STB = @fromBackingInt(13);
     /// End of processor-specific
-    pub const HIPROC: STB = @fromBackingInt(@intCast(15));
+    pub const HIPROC: STB = @fromBackingInt(15);
 
-    pub const MIPS_SPLIT_COMMON: STB = @fromBackingInt(@intCast(@backingInt(LOPROC) + 0));
+    pub const MIPS_SPLIT_COMMON: STB = @fromBackingInt(@backingInt(LOPROC) + 0);
 };
 
 pub const STT = enum(u4) {
@@ -1044,27 +1052,27 @@ pub const STT = enum(u4) {
     pub const NUM = @typeInfo(STT).@"enum".field_names.len;
 
     /// Start of OS-specific
-    pub const LOOS: STT = @fromBackingInt(@intCast(10));
+    pub const LOOS: STT = @fromBackingInt(10);
     /// End of OS-specific
-    pub const HIOS: STT = @fromBackingInt(@intCast(12));
+    pub const HIOS: STT = @fromBackingInt(12);
 
     /// Symbol is indirect code object
-    pub const GNU_IFUNC: STT = @fromBackingInt(@intCast(@backingInt(LOOS) + 0));
+    pub const GNU_IFUNC: STT = @fromBackingInt(@backingInt(LOOS) + 0);
 
-    pub const HP_OPAQUE: STT = @fromBackingInt(@intCast(@backingInt(LOOS) + 1));
-    pub const HP_STUB: STT = @fromBackingInt(@intCast(@backingInt(LOOS) + 2));
+    pub const HP_OPAQUE: STT = @fromBackingInt(@backingInt(LOOS) + 1);
+    pub const HP_STUB: STT = @fromBackingInt(@backingInt(LOOS) + 2);
 
     /// Start of processor-specific
-    pub const LOPROC: STT = @fromBackingInt(@intCast(13));
+    pub const LOPROC: STT = @fromBackingInt(13);
     /// End of processor-specific
-    pub const HIPROC: STT = @fromBackingInt(@intCast(15));
+    pub const HIPROC: STT = @fromBackingInt(15);
 
-    pub const SPARC_REGISTER: STT = @fromBackingInt(@intCast(@backingInt(LOPROC) + 0));
+    pub const SPARC_REGISTER: STT = @fromBackingInt(@backingInt(LOPROC) + 0);
 
-    pub const PARISC_MILLICODE: STT = @fromBackingInt(@intCast(@backingInt(LOPROC) + 0));
+    pub const PARISC_MILLICODE: STT = @fromBackingInt(@backingInt(LOPROC) + 0);
 
-    pub const ARM_TFUNC: STT = @fromBackingInt(@intCast(@backingInt(LOPROC) + 0));
-    pub const ARM_16BIT: STT = @fromBackingInt(@intCast(@backingInt(HIPROC) + 2));
+    pub const ARM_TFUNC: STT = @fromBackingInt(@backingInt(LOPROC) + 0);
+    pub const ARM_16BIT: STT = @fromBackingInt(@backingInt(HIPROC) + 2);
 };
 
 pub const STV = enum(u3) {

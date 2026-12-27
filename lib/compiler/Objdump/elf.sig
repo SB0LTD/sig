@@ -152,6 +152,7 @@ pub const Table = enum {
                 reloc_section_name,
                 index,
                 offset,
+                type,
                 target_symbol_index,
                 target_symbol_name,
                 addend,
@@ -159,6 +160,7 @@ pub const Table = enum {
                     .reloc_section_name = .string,
                     .index = .int,
                     .offset = .int,
+                    .type = .string,
                     .target_symbol_index = .int,
                     .target_symbol_name = .string,
                     .addend = .int,
@@ -238,8 +240,8 @@ pub fn dump(d: *Objdump) Objdump.Error!void {
 
             if (d.opts.file_headers) try w.print(
                 \\ELF header
-                \\       type: {s}
-                \\    machine: {s}
+                \\       type: {f}
+                \\    machine: {f}
                 \\      entry: {x}
                 \\      phoff: {x}
                 \\      shoff: {x}
@@ -253,8 +255,8 @@ pub fn dump(d: *Objdump) Objdump.Error!void {
                 \\
                 \\
             , .{
-                std.enums.tagName(std.elf.ET, ehdr.type) orelse "(unknown)",
-                std.enums.tagName(std.elf.EM, ehdr.machine) orelse "(unknown)",
+                d.fmtStringField(tagNameString(std.elf.ET, ehdr.type), .{}),
+                d.fmtStringField(tagNameString(std.elf.EM, ehdr.machine), .{}),
                 d.fmtIntField(ehdr.entry, .address),
                 d.fmtIntField(ehdr.phoff, .address),
                 d.fmtIntField(ehdr.shoff, .address),
@@ -300,7 +302,7 @@ pub fn dump(d: *Objdump) Objdump.Error!void {
             try validateSymbolVersions(d, sections, versions);
 
             if (d.opts.tables.elf.get(.sections)) |conf| {
-                try dumpSections(d, conf, sections);
+                try dumpSections(d, conf, ehdr.machine, sections);
             }
             if (d.opts.tables.elf.get(.phdrs)) |conf| {
                 try dumpPhdrs(d, conf, sections, phdrs);
@@ -405,7 +407,7 @@ const Section = struct {
                     return switch (shndx) {
                         .section => |section| switch (section) {
                             std.elf.SHN_UNDEF, std.elf.SHN_LORESERVE...std.elf.SHN_HIRESERVE => null,
-                            else => section,
+                            std.elf.SHN_UNDEF + 1...std.elf.SHN_LORESERVE - 1 => section,
                         },
                         .xindex => |xindex| xindex,
                     };
@@ -519,7 +521,7 @@ fn scanSections(
 
     // Now populate section names (or warn if we can't).
     const shstrndx: Section.Contents.Symbol.Shndx = switch (ehdr.shstrndx) {
-        else => |section| .{ .section = section },
+        std.elf.SHN_UNDEF...std.elf.SHN_XINDEX - 1 => |section| .{ .section = section },
         std.elf.SHN_XINDEX => .{ .xindex = sections[0].link },
     };
     if (shstrndx.sectionIndex()) |shstr_index| {
@@ -668,59 +670,56 @@ fn scanSections(
             .GROUP => {},
             .SHLIB => {},
 
-            _ => switch (section.type) {
-                .GNU_VERSYM => scanVersymSection(
-                    d,
-                    arena,
-                    ehdr.type,
-                    endian,
-                    sections,
-                    section,
-                ) catch |err| switch (err) {
-                    error.EndOfStream => try d.warn("unexpected eof reading {t} section {q}", .{
-                        section.type, section.name,
-                    }),
-                    else => |e| return e,
-                },
-                .GNU_VERDEF => scanVerdefSection(
-                    d,
-                    arena,
-                    ehdr.type,
-                    endian,
-                    sections,
-                    section,
-                ) catch |err| switch (err) {
-                    error.EndOfStream => try d.warn("unexpected eof reading {t} section {q}", .{
-                        section.type, section.name,
-                    }),
-                    else => |e| return e,
-                },
-                .GNU_VERNEED => scanVerneedSection(
-                    d,
-                    arena,
-                    ehdr.type,
-                    endian,
-                    sections,
-                    section,
-                ) catch |err| switch (err) {
-                    error.EndOfStream => try d.warn("unexpected eof reading {t} section {q}", .{
-                        section.type, section.name,
-                    }),
-                    else => |e| return e,
-                },
-
-                // TODO: validate/parse dynamic symbol hash table
-                .GNU_HASH => {},
-
-                // TODO: do we need to validate or parse anything from these?
-                .LLVM_ADDRSIG => {},
-                .X86_64_UNWIND => {},
-                .GNU_SFRAME => {},
-
-                else => {
-                    try d.warn("section {q} has unknown type '{d}'", .{ section.name, section.type });
-                },
+            .GNU_VERSYM => scanVersymSection(
+                d,
+                arena,
+                ehdr.type,
+                endian,
+                sections,
+                section,
+            ) catch |err| switch (err) {
+                error.EndOfStream => try d.warn("unexpected eof reading {t} section {q}", .{
+                    section.type, section.name,
+                }),
+                else => |e| return e,
             },
+            .GNU_VERDEF => scanVerdefSection(
+                d,
+                arena,
+                ehdr.type,
+                endian,
+                sections,
+                section,
+            ) catch |err| switch (err) {
+                error.EndOfStream => try d.warn("unexpected eof reading {t} section {q}", .{
+                    section.type, section.name,
+                }),
+                else => |e| return e,
+            },
+            .GNU_VERNEED => scanVerneedSection(
+                d,
+                arena,
+                ehdr.type,
+                endian,
+                sections,
+                section,
+            ) catch |err| switch (err) {
+                error.EndOfStream => try d.warn("unexpected eof reading {t} section {q}", .{
+                    section.type, section.name,
+                }),
+                else => |e| return e,
+            },
+
+            // TODO: validate/parse dynamic symbol hash table
+            .GNU_HASH => {},
+
+            // TODO: do we need to validate or parse anything from these?
+            .LLVM_ADDRSIG => {},
+            .LLVM_DEPENDENT_LIBRARIES => {},
+            .X86_64_UNWIND => {},
+            .GNU_SFRAME => {},
+
+            else => try d.warn("section {q} has unknown type '0x{x}'", .{ section.name, section.type }),
         }
     }
 
@@ -747,7 +746,7 @@ fn scanSections(
                     });
                 } else for (xindices, symtab, 0..) |xindex, *symbol, symbol_index| switch (symbol.shndx) {
                     .section => |shndx| switch (shndx) {
-                        else => if (xindex != 0) {
+                        std.elf.SHN_UNDEF...std.elf.SHN_XINDEX - 1 => if (xindex != 0) {
                             try d.warn("symbol table {q} symbol '{d}' references conflicting sections '{d}' and '{d}'", .{
                                 sections[section.link].name, symbol_index, fmtShndx(d, symbol.shndx), fmtShndx(d, .{ .xindex = xindex }),
                             });
@@ -1595,7 +1594,7 @@ fn validateSymbolVersions(
             switch (symbol.bind) {
                 .LOCAL => {
                     if (ver_ndx != .LOCAL) {
-                        try d.warn("{s} symbol at index '{d}' in {q} has version index '{d}' in {q}", .{
+                        try d.warn("{f} symbol at index '{d}' in {q} has version index '{d}' in {q}", .{
                             symbolBindString(symbol.bind),
                             symbol_index,
                             sections[versym_section.link].name,
@@ -1664,6 +1663,7 @@ fn validateSymbolVersions(
 fn dumpSections(
     d: *const Objdump,
     conf: Objdump.Table.Config,
+    machine: std.elf.EM,
     sections: []const Section,
 ) Objdump.Error!void {
     const w = d.w;
@@ -1671,6 +1671,7 @@ fn dumpSections(
     if (sections.len == 0) return;
 
     var row_it = try conf.iterateRows(d, .{ .elf = .sections }, sections.len, struct {
+        machine: std.elf.EM,
         sections: []const Section,
         pub fn property(
             ctx: @This(),
@@ -1680,8 +1681,8 @@ fn dumpSections(
             const section = &ctx.sections[index];
             return switch (prop) {
                 .index => index,
-                .name => section.name,
-                .type => sectionTypeString(section.type),
+                .name => .{ .@"{s}" = .{section.name} },
+                .type => sectionTypeString(ctx.machine, section.type),
                 .offset => section.offset,
                 .addr => section.addr,
                 .size => section.size,
@@ -1702,11 +1703,11 @@ fn dumpSections(
                 .@"flags.O" => section.flags.OS_NONCONFORMING,
             };
         }
-    }, &.{ .sections = sections });
+    }, &.{ .machine = machine, .sections = sections });
     defer row_it.deinit(d);
 
     try w.print("{d} section headers\n", .{d.fmtIntField(sections.len, .size)});
-    try w.print("  {[index]s: >10}  {[type]s: <13}  {[flags]s: ^12}  {[offset]s: ^10}  {[address]s: ^18}  {[size]s: ^18}  {[entsize]s: ^10}  {[addralign]s: ^10}  {[link]s: >10}  {[info]s: >10}  {[name]s}\n", .{
+    try w.print("  {[index]s: >10}  {[type]s: <24}  {[flags]s: ^12}  {[offset]s: ^10}  {[address]s: ^18}  {[size]s: ^18}  {[entsize]s: ^10}  {[addralign]s: ^10}  {[link]s: >10}  {[info]s: >10}  {[name]s}\n", .{
         .index = "index",
         .type = "type",
         .flags = "flags",
@@ -1721,9 +1722,13 @@ fn dumpSections(
     });
     while (row_it.next()) |shndx| {
         const section = &sections[shndx];
-        try w.print("  {d: >10}  {s: <13}  {f}  {x:0>8}  {x:0>16}  {x:0>16}  {x:0>8}  {x:0>8}  {d: >10}  {d: >10}  {s}\n", .{
+        try w.print("  {d: >10}  {f}  {f}  {x:0>8}  {x:0>16}  {x:0>16}  {x:0>8}  {x:0>8}  {d: >10}  {d: >10}  {s}\n", .{
             d.fmtIntField(shndx, .index),
-            sectionTypeString(section.type),
+            d.fmtStringField(sectionTypeString(machine, section.type), .{
+                .alignment = .left,
+                .width = 24,
+                .precision = 8,
+            }),
             fmtSectionFlags(d, section.flags),
             d.fmtIntField(section.offset, .offset),
             d.fmtIntField(section.addr, .address),
@@ -1765,7 +1770,7 @@ fn dumpPhdrs(
             const phdr = &ctx.phdrs[index];
             return switch (prop) {
                 .index => index,
-                .type => phdrTypeString(phdr.type),
+                .type => tagNameString(std.elf.PT, phdr.type),
                 .offset => phdr.offset,
                 .filesz => phdr.filesz,
                 .paddr => phdr.paddr,
@@ -1796,9 +1801,13 @@ fn dumpPhdrs(
     while (row_it.next()) |phndx| {
         const phdr = &phdrs[phndx];
 
-        try w.print("  {d: >5}  {s: <13}  {f}   {x:0>8}  {x:0>16}  {x:0>16}  {x:0>16}  {x:0>16}  {x:0>8} ", .{
+        try w.print("  {d: >5}  {f}  {f}   {x:0>8}  {x:0>16}  {x:0>16}  {x:0>16}  {x:0>16}  {x:0>8} ", .{
             d.fmtIntField(phndx, .index),
-            phdrTypeString(phdr.type),
+            d.fmtStringField(tagNameString(std.elf.PT, phdr.type), .{
+                .alignment = .left,
+                .width = 13,
+                .precision = 8,
+            }),
             fmtPhdrFlags(d, phdr.flags),
             d.fmtIntField(phdr.offset, .offset),
             d.fmtIntField(phdr.filesz, .size),
@@ -1870,10 +1879,12 @@ fn dumpSymbols(
                 return switch (prop) {
                     .is_dynsym => ctx.is_dynsym,
                     .index => index,
-                    .name => std.mem.sliceTo(ctx.strtab[@min(symbol.name, ctx.strtab.len)..], 0),
+                    .name => .{ .@"{s}" = .{
+                        std.mem.sliceTo(ctx.strtab[@min(symbol.name, ctx.strtab.len)..], 0),
+                    } },
                     .type => symbolTypeString(symbol.type),
                     .bind => symbolBindString(symbol.bind),
-                    .visibility => @tagName(symbol.visibility),
+                    .visibility => tagNameString(std.elf.STV, symbol.visibility),
                     .shndx => symbol.shndx.sectionIndex() orelse 0,
                     .is_undef => symbol.shndx.is(.UNDEF),
                     .is_abs => symbol.shndx.is(.ABS),
@@ -1915,15 +1926,27 @@ fn dumpSymbols(
         });
         while (row_it.next()) |symbol_index| {
             const symbol = &symbols[symbol_index];
-            try w.print("  {d: >5}  {s: <10}  {s: <10}  {t: <10}  {d: >10}  {s: <14}  {x:0>16}  {x:0>16}  {s}\n", .{
+            try w.print("  {d: >5}  {f}  {f}  {f}  {d: >10}  {s: <14}  {x:0>16}  {x:0>16}  {s}\n", .{
                 d.fmtIntField(symbol_index, .index),
-                symbolTypeString(symbol.type),
-                symbolBindString(symbol.bind),
-                symbol.visibility,
+                d.fmtStringField(symbolTypeString(symbol.type), .{
+                    .alignment = .left,
+                    .width = 10,
+                    .precision = 1,
+                }),
+                d.fmtStringField(symbolBindString(symbol.bind), .{
+                    .alignment = .left,
+                    .width = 10,
+                    .precision = 1,
+                }),
+                d.fmtStringField(tagNameString(std.elf.STV, symbol.visibility), .{
+                    .alignment = .left,
+                    .width = 10,
+                    .precision = 1,
+                }),
                 fmtShndx(d, symbol.shndx),
-                if (symbol.shndx.sectionIndex()) |shndx| if (shndx < sections.len) name: {
+                if (symbol.shndx.sectionIndex()) |shndx| if (shndx < sections.len) sec_name: {
                     const name = sections[shndx].name;
-                    break :name name[0..@min(name.len, 14)];
+                    break :sec_name name[0..@min(name.len, 14)];
                 } else "" else "",
                 // For SHN_UNDEF symbols in a dynamic symbol table, the address is usually 0, but it
                 // is significant for it to be non-zero because this causes the dynamic linker to
@@ -1990,17 +2013,20 @@ fn dumpSymbolVersions(
                 const ver_ndx: std.elf.VER_NDX = @fromBackingInt(version.VERSION);
                 return switch (prop) {
                     .sym_index => index,
-                    .sym_name => std.mem.sliceTo(ctx.strtab[@min(symbol.name, ctx.strtab.len)..], 0),
+                    .sym_name => .{ .@"{s}" = .{
+                        std.mem.sliceTo(ctx.strtab[@min(symbol.name, ctx.strtab.len)..], 0),
+                    } },
                     .ver_ndx => @backingInt(ver_ndx),
-                    .ver_name => switch (ver_ndx) {
+                    .ver_name => .{ .@"{s}" = .{switch (ver_ndx) {
                         .LOCAL => "LOCAL",
                         .GLOBAL => "GLOBAL",
-                        else => name: {
-                            if (@backingInt(ver_ndx) >= ctx.available_versions.len) break :name "";
-                            const v = ctx.available_versions[@backingInt(ver_ndx)] orelse break :name "";
-                            break :name v.name;
+                        else => ver_name: {
+                            if (@backingInt(ver_ndx) >= ctx.available_versions.len) break :ver_name "";
+                            const v = ctx.available_versions[@backingInt(ver_ndx)] orelse
+                                break :ver_name "";
+                            break :ver_name v.name;
                         },
-                    },
+                    }} },
                 };
             }
         }, &.{
@@ -2030,22 +2056,22 @@ fn dumpSymbolVersions(
             const ver_ndx: std.elf.VER_NDX = @fromBackingInt(version.VERSION);
             const ver_name: []const u8 = switch (ver_ndx) {
                 .LOCAL, .GLOBAL => "",
-                else => name: {
-                    if (@backingInt(ver_ndx) >= available_versions.len) break :name "";
+                else => ver_name: {
+                    if (@backingInt(ver_ndx) >= available_versions.len) break :ver_name "";
                     if (available_versions[@backingInt(ver_ndx)]) |version_info| {
-                        break :name version_info.name;
+                        break :ver_name version_info.name;
                     } else {
-                        break :name "";
+                        break :ver_name "";
                     }
                 },
             };
-            const sym_name: []const u8 = name: {
+            const sym_name: []const u8 = sym_name: {
                 const strtab = sections[versym_section.link].linkedContents(
                     .strtab,
                     sections,
-                ) orelse break :name "";
-                if (symbol.name >= strtab.len) break :name "";
-                break :name std.mem.sliceTo(strtab[symbol.name..], 0);
+                ) orelse break :sym_name "";
+                if (symbol.name >= strtab.len) break :sym_name "";
+                break :sym_name std.mem.sliceTo(strtab[symbol.name..], 0);
             };
             try w.print("  {d: >7}  {d: >7}  {s: ^6}  {s: <24}  {s}\n", .{
                 d.fmtIntField(symbol_index, .index),
@@ -2080,11 +2106,11 @@ fn dumpVersionDefinitions(
                     const version = ctx.versions[slice_index];
                     return switch (prop) {
                         .ver_ndx => @backingInt(version.ver_ndx),
-                        .name => if (version.name) |offset| std.mem.sliceTo(
+                        .name => .{ .@"{s}" = .{if (version.name) |offset| std.mem.sliceTo(
                             ctx.strtab[@min(offset, ctx.strtab.len)..],
                             0,
-                        ) else "",
-                        .file => "",
+                        ) else ""} },
+                        .file => .{ .@"{s}" = .{""} },
                     };
                 }
             }, &.{
@@ -2107,11 +2133,12 @@ fn dumpVersionDefinitions(
                 try w.print("  {d: >7}  {d: >7}  {s}\n", .{
                     fmtVerNdx(d, version.ver_ndx),
                     version.aux_cnt,
-                    name: {
-                        const name_off = version.name orelse break :name "";
-                        const strtab = section.linkedContents(.strtab, sections) orelse break :name "";
-                        if (name_off >= strtab.len) break :name "";
-                        break :name std.mem.sliceTo(strtab[name_off..], 0);
+                    ver_name: {
+                        const name_off = version.name orelse break :ver_name "";
+                        const strtab = section.linkedContents(.strtab, sections) orelse
+                            break :ver_name "";
+                        if (name_off >= strtab.len) break :ver_name "";
+                        break :ver_name std.mem.sliceTo(strtab[name_off..], 0);
                     },
                 });
             }
@@ -2130,8 +2157,12 @@ fn dumpVersionDefinitions(
                     const version = ctx.versions[slice_index];
                     return switch (prop) {
                         .ver_ndx => @backingInt(version.ver_ndx),
-                        .name => std.mem.sliceTo(ctx.strtab[@min(version.name, ctx.strtab.len)..], 0),
-                        .file => std.mem.sliceTo(ctx.strtab[@min(version.file, ctx.strtab.len)..], 0),
+                        .name => .{ .@"{s}" = .{
+                            std.mem.sliceTo(ctx.strtab[@min(version.name, ctx.strtab.len)..], 0),
+                        } },
+                        .file => .{ .@"{s}" = .{
+                            std.mem.sliceTo(ctx.strtab[@min(version.file, ctx.strtab.len)..], 0),
+                        } },
                     };
                 }
             }, &.{
@@ -2185,11 +2216,12 @@ fn dumpRelocations(
                         comptime prop: Table.relocs.Property(),
                     ) Table.relocs.Property().types.get(prop).ZigType() {
                         return switch (prop) {
-                            .reloc_section_name => ctx.reloc_section_name,
+                            .reloc_section_name => .{ .@"{s}" = .{ctx.reloc_section_name} },
                             .index => index,
                             .offset => ctx.reloc_addrs[index],
+                            .type => .{ .@"{s}" = .{"RELATIVE"} },
                             .target_symbol_index => 0,
-                            .target_symbol_name => "",
+                            .target_symbol_name => .{ .@"{s}" = .{""} },
                             .addend => 0,
                         };
                     }
@@ -2230,6 +2262,7 @@ fn dumpRelocations(
         };
 
         var row_it = try conf.iterateRows(d, .{ .elf = .relocs }, relocs.len, struct {
+            machine: std.elf.EM,
             reloc_section_name: []const u8,
             sections: []const Section,
             relocs: []const std.elf.Elf64.Rela,
@@ -2242,27 +2275,32 @@ fn dumpRelocations(
             ) Table.relocs.Property().types.get(prop).ZigType() {
                 const reloc = ctx.relocs[index];
                 return switch (prop) {
-                    .reloc_section_name => ctx.reloc_section_name,
+                    .reloc_section_name => .{ .@"{s}" = .{ctx.reloc_section_name} },
                     .index => index,
                     .offset => reloc.offset,
+                    .type => relocTypeString(ctx.machine, reloc.info.type),
                     .target_symbol_index => reloc.info.sym,
-                    .target_symbol_name => {
-                        if (reloc.info.sym == 0) return "";
-                        if (reloc.info.sym >= ctx.symtab.len) return "";
+                    .target_symbol_name => .{ .@"{s}" = .{target_sym_name: {
+                        if (reloc.info.sym == 0) break :target_sym_name "";
+                        if (reloc.info.sym >= ctx.symtab.len) break :target_sym_name "";
                         const sym = &ctx.symtab[reloc.info.sym];
                         if (sym.type == .SECTION) {
                             if (sym.shndx.sectionIndex()) |shndx| {
                                 if (shndx < ctx.sections.len) {
-                                    return ctx.sections[shndx].name;
+                                    break :target_sym_name ctx.sections[shndx].name;
                                 }
                             }
                         }
-                        return std.mem.sliceTo(ctx.strtab[@min(sym.name, ctx.strtab.len)..], 0);
-                    },
+                        break :target_sym_name std.mem.sliceTo(
+                            ctx.strtab[@min(sym.name, ctx.strtab.len)..],
+                            0,
+                        );
+                    }} },
                     .addend => @bitCast(reloc.addend),
                 };
             }
         }, &.{
+            .machine = machine,
             .reloc_section_name = relocs_section.name,
             .sections = sections,
             .relocs = relocs,
@@ -2275,7 +2313,7 @@ fn dumpRelocations(
         var type_col_width: usize = 4;
         while (row_it.next()) |reloc_index| {
             const reloc_type_str = relocTypeString(machine, relocs[reloc_index].info.type);
-            type_col_width = @max(type_col_width, reloc_type_str.len);
+            type_col_width = @max(type_col_width, reloc_type_str.len());
         }
 
         row_it.reset();
@@ -2303,11 +2341,14 @@ fn dumpRelocations(
 
         while (row_it.next()) |reloc_index| {
             const reloc = relocs[reloc_index];
-            try w.print("  {[index]d: >5}  {[offset]x:0>16}  {[type]s: <[type_col_width]}  {[sym]d: >6}  ", .{
+            try w.print("  {[index]d: >5}  {[offset]x:0>16}  {[type]f}  {[sym]d: >6}  ", .{
                 .index = d.fmtIntField(reloc_index, .index),
                 .offset = d.fmtIntField(reloc.offset, .offset),
-                .type = relocTypeString(machine, reloc.info.type),
-                .type_col_width = type_col_width,
+                .type = d.fmtStringField(relocTypeString(machine, reloc.info.type), .{
+                    .alignment = .left,
+                    .width = type_col_width,
+                    .precision = 8,
+                }),
                 .sym = d.fmtIntField(reloc.info.sym, .index),
             });
             if (reloc.info.sym == 0) {
@@ -2363,7 +2404,7 @@ fn dumpDynamic(
                 const dyn = ctx.dynamic[index];
                 return switch (prop) {
                     .index => index,
-                    .type => std.enums.tagName(std.elf.DT, dyn.tag.dt) orelse "",
+                    .type => tagNameString(std.elf.DT, dyn.tag.dt),
                 };
             }
         }, &.{ .dynamic = dynamic });
@@ -2392,9 +2433,13 @@ fn dumpDynamic(
                 .string => .offset,
                 .size => .size,
             };
-            try w.print("  {d: >5}  {s: <16}  {x:0>16}", .{
+            try w.print("  {d: >5}  {f}  {x:0>16}", .{
                 d.fmtIntField(entry_index, .index),
-                std.enums.tagName(std.elf.DT, entry.tag.dt) orelse "(unknown)",
+                d.fmtStringField(tagNameString(std.elf.DT, entry.tag.dt), .{
+                    .alignment = .left,
+                    .width = 16,
+                    .precision = 8,
+                }),
                 d.fmtIntField(entry.val, field_kind),
             });
             switch (entry.tag.dt.valueType()) {
@@ -2470,17 +2515,25 @@ fn dumpDynamic(
     }
 }
 
-fn sectionTypeString(sht: std.elf.SHT) []const u8 {
-    return switch (sht) {
-        .LLVM_ADDRSIG => "LLVM_ADDRSIG",
-        .GNU_SFRAME => "GNU_SFRAME",
-        .GNU_HASH => "GNU_HASH",
-        .GNU_VERDEF => "GNU_VERDEF",
-        .GNU_VERNEED => "GNU_VERNEED",
-        .GNU_VERSYM => "GNU_VERSYM",
-        .X86_64_UNWIND => "X86_64_UNWIND",
-        else => std.enums.tagName(std.elf.SHT, sht) orelse "(unknown)",
-    };
+fn tagNameString(Enum: type, tag: Enum) Objdump.Table.PropertyType.string.ZigType() {
+    return if (std.enums.tagName(Enum, tag)) |tag_name|
+        .{ .@"{s}" = .{tag_name} }
+    else
+        .{ .@"0x{x}" = .{@backingInt(tag)} };
+}
+
+fn sectionTypeString(
+    machine: std.elf.EM,
+    sht: std.elf.SHT,
+) Objdump.Table.PropertyType.string.ZigType() {
+    switch (machine) {
+        else => {},
+        .X86_64 => switch (sht) {
+            else => {},
+            .X86_64_UNWIND => return .{ .@"{s}" = .{"X86_64_UNWIND"} },
+        },
+    }
+    return tagNameString(std.elf.SHT, sht);
 }
 fn fmtSectionFlags(d: *const Objdump, shf: std.elf.SHF) FormatSectionFlags {
     return .{ .d = d, .shf = shf };
@@ -2563,18 +2616,6 @@ const FormatVerNdx = struct {
     }
 };
 
-fn phdrTypeString(pt: std.elf.PT) []const u8 {
-    return switch (pt) {
-        .GNU_EH_FRAME => "GNU_EH_FRAME",
-        .GNU_PROPERTY => "GNU_PROPERTY",
-        .GNU_STACK => "GNU_STACK",
-        .GNU_RELRO => "GNU_RELRO",
-        .GNU_SFRAME => "GNU_SFRAME",
-        .SUNWBSS => "SUNWBSS",
-        .SUNWSTACK => "SUNWSTACK",
-        else => std.enums.tagName(std.elf.PT, pt) orelse "(unknown)",
-    };
-}
 fn fmtPhdrFlags(d: *const Objdump, pf: std.elf.PF) FormatPhdrFlags {
     return .{ .d = d, .pf = pf };
 }
@@ -2605,31 +2646,30 @@ const FormatPhdrFlags = struct {
     }
 };
 
-fn symbolTypeString(stt: std.elf.STT) []const u8 {
+fn symbolTypeString(stt: std.elf.STT) Objdump.Table.PropertyType.string.ZigType() {
     return switch (stt) {
-        .GNU_IFUNC => "GNU_IFUNC",
-        else => std.enums.tagName(std.elf.STT, stt) orelse "(unknown)",
+        else => tagNameString(std.elf.STT, stt),
+        .GNU_IFUNC => .{ .@"{s}" = .{"GNU_IFUNC"} },
+        .HP_OPAQUE => .{ .@"{s}" = .{"HP_OPAQUE"} },
+        .HP_STUB => .{ .@"{s}" = .{"HP_STUB"} },
     };
 }
-fn symbolBindString(stb: std.elf.STB) []const u8 {
+fn symbolBindString(stb: std.elf.STB) Objdump.Table.PropertyType.string.ZigType() {
     return switch (stb) {
-        .GNU_UNIQUE => "GNU_UNIQUE",
-        else => std.enums.tagName(std.elf.STB, stb) orelse "(unknown)",
+        else => tagNameString(std.elf.STB, stb),
+        .GNU_UNIQUE => .{ .@"{s}" = .{"GNU_UNIQUE"} },
     };
 }
 
-fn relocTypeString(machine: std.elf.EM, reloc_type: u32) []const u8 {
+fn relocTypeString(machine: std.elf.EM, reloc_type: u32) Objdump.Table.PropertyType.string.ZigType() {
     return switch (machine) {
-        else => switch (reloc_type) {
-            0 => "NONE",
-            else => "(unknown)",
-        },
-        .X86_64 => std.enums.tagName(std.elf.R_X86_64, @fromBackingInt(reloc_type)) orelse "(unknown)",
-        .AARCH64 => std.enums.tagName(std.elf.R_AARCH64, @fromBackingInt(reloc_type)) orelse "(unknown)",
-        .RISCV => std.enums.tagName(std.elf.R_RISCV, @fromBackingInt(reloc_type)) orelse "(unknown)",
-        .PPC64 => std.enums.tagName(std.elf.R_PPC64, @fromBackingInt(reloc_type)) orelse "(unknown)",
-        .SPARCV9 => std.enums.tagName(std.elf.R_SPARC, @fromBackingInt(reloc_type)) orelse "(unknown)",
-        .LOONGARCH => std.enums.tagName(std.elf.R_LARCH, @fromBackingInt(reloc_type)) orelse "(unknown)",
+        else => tagNameString(enum(u32) { NONE = 0, _ }, @fromBackingInt(reloc_type)),
+        .X86_64 => tagNameString(std.elf.R_X86_64, @fromBackingInt(reloc_type)),
+        .AARCH64 => tagNameString(std.elf.R_AARCH64, @fromBackingInt(reloc_type)),
+        .RISCV => tagNameString(std.elf.R_RISCV, @fromBackingInt(reloc_type)),
+        .PPC64 => tagNameString(std.elf.R_PPC64, @fromBackingInt(reloc_type)),
+        .SPARCV9 => tagNameString(std.elf.R_SPARC, @fromBackingInt(reloc_type)),
+        .LOONGARCH => tagNameString(std.elf.R_LARCH, @fromBackingInt(reloc_type)),
     };
 }
 fn relocTypeLen(
@@ -3162,42 +3202,25 @@ const FormatShndx = struct {
             .d = ctx.d,
             .val = shndx,
             .kind = .index,
-        }, w, number) else switch (ctx.shndx.section) {
-            std.elf.SHN_UNDEF => try w.alignBuffer(
-                "UNDEF",
-                number.width orelse 0,
-                number.alignment,
-                number.fill,
-            ),
-            std.elf.SHN_UNDEF + 1...std.elf.SHN_LORESERVE - 1 => unreachable,
-            std.elf.SHN_ABS => try w.alignBuffer(
-                "ABS",
-                number.width orelse 0,
-                number.alignment,
-                number.fill,
-            ),
-            std.elf.SHN_COMMON => try w.alignBuffer(
-                "COMMON",
-                number.width orelse 0,
-                number.alignment,
-                number.fill,
-            ),
-            std.elf.SHN_XINDEX => try w.alignBuffer(
-                "XINDEX",
-                number.width orelse 0,
-                number.alignment,
-                number.fill,
-            ),
-            else => |section| {
-                var hex_number = number;
-                hex_number.mode = .hex;
-                try Objdump.FormatIntField.formatNumber(.{
-                    .d = ctx.d,
-                    .val = section,
-                    .kind = null,
-                }, w, hex_number);
+        }, w, number) else try Objdump.FormatStringField.format(.{
+            .d = ctx.d,
+            .val = switch (ctx.shndx.section) {
+                std.elf.SHN_UNDEF => .{ .@"{s}" = .{"UNDEF"} },
+                std.elf.SHN_UNDEF + 1...std.elf.SHN_LORESERVE - 1 => unreachable,
+                std.elf.SHN_LORESERVE...std.elf.SHN_ABS - 1,
+                std.elf.SHN_COMMON + 1...std.elf.SHN_XINDEX - 1,
+                => |section| .{ .@"0x{x}" = .{section} },
+                std.elf.SHN_ABS => .{ .@"{s}" = .{"ABS"} },
+                std.elf.SHN_COMMON => .{ .@"{s}" = .{"COMMON"} },
+                std.elf.SHN_XINDEX => .{ .@"{s}" = .{"XINDEX"} },
             },
-        }
+            .options = .{
+                .fill = number.fill,
+                .alignment = number.alignment,
+                .width = number.width,
+                .precision = 4,
+            },
+        }, w);
     }
 };
 
@@ -3205,7 +3228,7 @@ fn hexDumpSection(
     d: *Objdump,
     et: std.elf.ET,
     class: std.elf.CLASS,
-    em: std.elf.EM,
+    machine: std.elf.EM,
     sections: []const Section,
     section_index: u32,
     opts: struct {
@@ -3261,7 +3284,7 @@ fn hexDumpSection(
             if (addr >= end_addr) continue;
             try sorted_relocs.append(gpa, .{
                 .offset = addr,
-                .info = .{ .type = relocRelativeType(em), .sym = 0 },
+                .info = .{ .type = relocRelativeType(machine), .sym = 0 },
                 .addend = 0,
             });
         },
@@ -3442,7 +3465,7 @@ fn hexDumpSection(
             const rel = &sorted_relocs.items[reloc_index];
             assert(rel.offset >= line_addr);
             if (rel.info.type == 0) continue; // R_*_NONE
-            const reloc_len = relocTypeLen(class, em, rel.info.type);
+            const reloc_len = relocTypeLen(class, machine, rel.info.type);
             reloc_end_addr = @max(reloc_end_addr, rel.offset + reloc_len);
             for (@intCast(rel.offset - line_addr)..n) |byte_index| {
                 if (line_addr + byte_index >= rel.offset + reloc_len) break;
@@ -3538,8 +3561,8 @@ fn hexDumpSection(
             }
         }
         for (relocs_in_line_buf[0..n_relocs_in_line]) |*rel| {
-            const rel_type_str = relocTypeString(em, rel.type);
-            const rel_len = relocTypeLen(class, em, rel.type);
+            const rel_type_str = relocTypeString(machine, rel.type);
+            const rel_len = relocTypeLen(class, machine, rel.type);
 
             const start_hex_byte_index: u8 = n_skip + rel.start;
 
@@ -3551,7 +3574,7 @@ fn hexDumpSection(
             try w.writeAll(if (ascii) "|" else "┗");
             cur_col += 1;
 
-            const type_start_col: u32 = @intCast((45 + hex_cols * 3) -| rel_type_str.len);
+            const type_start_col: u32 = @intCast((45 + hex_cols * 3) -| rel_type_str.len());
             if (rel_len > 0) {
                 if (start_hex_byte_index + rel_len <= hex_cols) {
                     const bytes_end_col = 24 + 3 * (start_hex_byte_index + rel_len) - 2;
@@ -3571,8 +3594,8 @@ fn hexDumpSection(
             try w.splatBytesAll(if (ascii) "-" else "╴", type_start_col -| cur_col);
             cur_col += type_start_col -| cur_col;
             try term.updateStyle(.{ .weight = .bold });
-            try w.writeAll(rel_type_str);
-            if (rel.type != relocRelativeType(em)) {
+            try w.print("{f}", .{rel_type_str});
+            if (rel.type != relocRelativeType(machine)) {
                 try w.writeAll(" [");
                 if (rel.target_sym_name.len == 0) {
                     if (rel.addend < 0) try w.writeByte('-');

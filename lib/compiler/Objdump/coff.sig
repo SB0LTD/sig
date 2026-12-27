@@ -397,7 +397,7 @@ fn dump(d: *Objdump, is_image: bool) !void {
                 ) Table.sections.Property().types.get(prop).ZigType() {
                     return switch (prop) {
                         .index => index,
-                        .name => ctx.sections[index].name,
+                        .name => .{ .@"{s}" = .{ctx.sections[index].name} },
                     };
                 }
             }, &.{ .sections = sections.items });
@@ -516,7 +516,7 @@ fn dump(d: *Objdump, is_image: bool) !void {
                     ) Table.symbols.Property().types.get(prop).ZigType() {
                         return switch (prop) {
                             .index => index,
-                            .name => ctx.symbols[index].name,
+                            .name => .{ .@"{s}" = .{ctx.symbols[index].name} },
                         };
                     }
                 }, &.{ .symbols = symbols.items });
@@ -716,8 +716,9 @@ fn dump(d: *Objdump, is_image: bool) !void {
                         .index => index,
                         .symbol_name => {
                             const sym_index = ctx.relocs[index].symbol_table_index;
-                            if (sym_index >= ctx.symbols.len) return "";
-                            return ctx.symbols[sym_index].name;
+                            return .{ .@"{s}" = .{
+                                if (sym_index < ctx.symbols.len) ctx.symbols[sym_index].name else "",
+                            } };
                         },
                     };
                 }
@@ -868,8 +869,14 @@ fn dump(d: *Objdump, is_image: bool) !void {
                     return switch (prop) {
                         .index => index,
                         .name => {
-                            const name_rva = std.mem.readInt(u32, ctx.name_pointers[index * @sizeOf(u32) ..][0..@sizeOf(u32)], .little);
-                            return std.mem.sliceTo(ctx.dir_slice[name_rva - ctx.name_rva_to_offset ..], 0);
+                            const name_rva = std.mem.readInt(
+                                u32,
+                                ctx.name_pointers[index * @sizeOf(u32) ..][0..@sizeOf(u32)],
+                                .little,
+                            );
+                            return .{ .@"{s}" = .{
+                                std.mem.sliceTo(ctx.dir_slice[name_rva - ctx.name_rva_to_offset ..], 0),
+                            } };
                         },
                     };
                 }

@@ -144,12 +144,16 @@ fn reportOfmtErrors(d: *Objdump, ofmt: std.meta.Tag(Table)) Objdump.Error!void {
 ///
 /// * If the value is formatted with a width specifier, then insignificant zeroes (and the base
 ///   prefix described above) are rendered to the output in grey (if color is enabled).
-pub fn fmtIntField(d: *const Objdump, val: u64, kind: ?FieldKind) FormatIntField {
+pub fn fmtIntField(
+    d: *const Objdump,
+    val: Objdump.Table.PropertyType.int.ZigType(),
+    kind: ?FieldKind,
+) FormatIntField {
     return .{ .d = d, .val = val, .kind = kind };
 }
 pub const FormatIntField = struct {
     d: *const Objdump,
-    val: u64,
+    val: Objdump.Table.PropertyType.int.ZigType(),
     kind: ?FieldKind,
     pub fn formatNumber(ctx: FormatIntField, w: *Io.Writer, number: std.fmt.Number) Io.Writer.Error!void {
         assert(w == ctx.d.w);
@@ -209,6 +213,48 @@ pub const FormatIntField = struct {
             assert(significant_digits.len > 0);
             try w.writeAll(prefix);
             try w.writeAll(significant_digits);
+        }
+    }
+};
+
+pub fn fmtStringField(
+    d: *const Objdump,
+    val: Objdump.Table.PropertyType.string.ZigType(),
+    options: std.fmt.Options,
+) FormatStringField {
+    return .{ .d = d, .val = val, .options = options };
+}
+pub const FormatStringField = struct {
+    d: *const Objdump,
+    val: Objdump.Table.PropertyType.string.ZigType(),
+    options: std.fmt.Options,
+    pub fn format(ctx: FormatStringField, w: *Io.Writer) Io.Writer.Error!void {
+        switch (ctx.val) {
+            .@"{s}" => |args| try w.alignBufferOptions(args.@"0", ctx.options),
+            .@"0x{x}" => |args| {
+                const padding = ctx.options.width.? -| ("0x".len + ctx.options.precision.?);
+                try w.splatByteAll(ctx.options.fill, switch (ctx.options.alignment) {
+                    .left => 0,
+                    .center => padding / 2,
+                    .right => padding,
+                });
+                try FormatIntField.formatNumber(.{
+                    .d = ctx.d,
+                    .val = args.@"0",
+                    .kind = null,
+                }, w, .{
+                    .mode = .hex,
+                    .case = .lower,
+                    .width = ctx.options.precision,
+                    .alignment = .right,
+                    .fill = '0',
+                });
+                try w.splatByteAll(ctx.options.fill, switch (ctx.options.alignment) {
+                    .left => padding,
+                    .center => (padding + 1) / 2,
+                    .right => 0,
+                });
+            },
         }
     }
 };
@@ -731,7 +777,36 @@ pub const Table = union(enum) {
             return switch (t) {
                 .bool => bool,
                 .int => u64,
-                .string => []const u8,
+                .string => union(enum) {
+                    @"{s}": struct { []const u8 },
+                    @"0x{x}": struct { u64 },
+
+                    pub fn len(string: @This()) usize {
+                        return switch (string) {
+                            inline else => |args, fmt| std.fmt.count(@tagName(fmt), args),
+                        };
+                    }
+
+                    pub const Buffer = [std.fmt.count("0x{x}", .{std.math.maxInt(u64)})]u8;
+                    pub fn slice(string: @This(), buffer: *Buffer) []const u8 {
+                        return switch (string) {
+                            .@"{s}" => |args| args.@"0",
+                            inline else => |args, fmt| std.mem.print(
+                                buffer,
+                                @tagName(fmt),
+                                args,
+                            ) catch |err| switch (err) {
+                                error.NoSpaceLeft => unreachable,
+                            },
+                        };
+                    }
+
+                    pub fn format(string: @This(), w: *Io.Writer) Io.Writer.Error!void {
+                        switch (string) {
+                            inline else => |args, fmt| try w.print(@tagName(fmt), args),
+                        }
+                    }
+                },
             };
         }
     };
@@ -766,7 +841,7 @@ pub const Table = union(enum) {
             context: *const Context,
         ) Allocator.Error!RowIterator {
             const static = struct {
-                pub fn getPropertyTypeErased(
+                fn getPropertyTypeErased(
                     type_erased_ctx: *const anyopaque,
                     entry_index: u64,
                     property_index: PropertyIndex,
@@ -838,11 +913,7 @@ pub const Table = union(enum) {
                         sort_ctx.get_property_context,
                         rhs,
                     );
-                    return switch (lhs_result) {
-                        .bool => |lhs_bool| @intFromBool(lhs_bool) < @intFromBool(rhs_result.bool),
-                        .int => |lhs_int| lhs_int < rhs_result.int,
-                        .string => |lhs_string| std.mem.order(u8, lhs_string, rhs_result.string).compare(.lt),
-                    };
+                    return lhs_result.order(rhs_result).compare(.lt);
                 }
             };
             std.mem.sort(u64, entry_indices, @as(SortContext, .{
