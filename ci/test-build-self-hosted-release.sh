@@ -19,7 +19,7 @@ touch "$TMP/llvm/lib/libLLVMCore.a"
 touch "$TMP/source/src/main.sig" "$TMP/source/lib/std/std.sig"
 
 cat > "$TMP/source/build.sig" <<'EOF'
-const zig_version: std.SemanticVersion = .{ .major = 0, .minor = 17, .patch = 0 };
+const zig_version: std.SemanticVersion = .{ .major = 0, .minor = 18, .patch = 0 };
 const sig_version_string = "0.3.1";
 EOF
 
