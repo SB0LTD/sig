@@ -60,6 +60,9 @@ programs need edits. What to change is listed first.
 - Native COFF linker: libraries it wrote could not be read back. A weak symbol
   with a definition in the same file carried an address where the format
   requires 0.
+- Two Sig releases built from the same Zig version shared cache entries, and the
+  second one could crash on files the first had cached. The key now holds the
+  Sig version.
 
 ### Building Sig
 - 0.6.15 cannot build this source directly, because the language changed in
