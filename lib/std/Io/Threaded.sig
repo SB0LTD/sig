@@ -17224,7 +17224,7 @@ test argvToCommandLineWindows {
 
     try t(
         &.{ "sig", "aa aa", "bb\tbb", "cc\ncc", "dd\r\ndd", "ee\x7Fee" },
-        "Sig \"aa aa\" \"bb\tbb\" \"cc\ncc\" \"dd\r\ndd\" ee\x7Fee",
+        "sig \"aa aa\" \"bb\tbb\" \"cc\ncc\" \"dd\r\ndd\" ee\x7Fee",
     );
 
     try t(

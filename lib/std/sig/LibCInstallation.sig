@@ -84,7 +84,9 @@ pub fn parse(allocator: Allocator, io: Io, libc_file: []const u8, target: *const
         }
     }
     inline for (field_names, 0..) |field_name, i| {
-        if (!found_keys[i].found) {
+        // Files from before `darwin_sdk_dir` existed stay valid; the check below
+        // requires it for Darwin.
+        if (!found_keys[i].found and !std.mem.eql(u8, field_name, "darwin_sdk_dir")) {
             log.err("missing field: {s}", .{field_name});
             return error.ParseError;
         }
