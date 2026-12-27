@@ -3231,6 +3231,13 @@ fn hasDocComment(tree: Ast, start_token: Ast.TokenIndex, end_token: Ast.TokenInd
     ) != null;
 }
 
+/// Whether a comment turns formatting on or off. Files that come from Zig say
+/// `zig fmt`; both names work, in any case, and each file keeps its own.
+fn isFmtComment(content: []const u8, comptime state: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(content, "sig fmt: " ++ state) or
+        std.ascii.eqlIgnoreCase(content, "zig fmt: " ++ state);
+}
+
 /// Assumes that start is the first byte past the previous token and
 /// that end is the last byte before the next token.
 fn renderComments(r: *Render, start: usize, end: usize) Error!bool {
@@ -3268,18 +3275,18 @@ fn renderComments(r: *Render, start: usize, end: usize) Error!bool {
         index = 1 + (newline orelse (end - 1));
 
         const comment_content = mem.trimStart(u8, trimmed_comment["//".len..], &std.ascii.whitespace);
-        if (ais.disabled_offset != null and mem.eql(u8, comment_content, "Sig fmt: on")) {
+        if (ais.disabled_offset != null and isFmtComment(comment_content, "on")) {
             // Write the source for which formatting was disabled directly
             // to the underlying writer, fixing up invalid whitespace.
             const disabled_source = tree.source[ais.disabled_offset.?..comment_start];
             try writeFixingWhitespace(ais.underlying_writer, disabled_source);
             // Write with the canonical single space.
-            try ais.underlying_writer.writeAll("// Sig fmt: on\n");
+            try ais.underlying_writer.print("// {s}\n", .{comment_content});
             ais.disabled_offset = null;
             ais.resetLine();
-        } else if (ais.disabled_offset == null and mem.eql(u8, comment_content, "Sig fmt: off")) {
+        } else if (ais.disabled_offset == null and isFmtComment(comment_content, "off")) {
             // Write with the canonical single space.
-            try ais.writeAll("// Sig fmt: off\n");
+            try ais.print("// {s}\n", .{comment_content});
             ais.disabled_offset = index;
         } else {
             // Write the comment minus trailing whitespace.

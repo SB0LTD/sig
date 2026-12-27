@@ -433,7 +433,7 @@ test "decompress compressed DNS name" {
         // ----------------------------------------------------------
         // QNAME: "www.siglang.org"
         0x03, 'w', 'w', 'w', // label
-        0x07, 'z', 'i', 'g', 'l', 'a', 'n', 'g', // label
+        0x07, 's', 'i', 'g', 'l', 'a', 'n', 'g', // label
         0x03, 'o', 'r', 'g', // label
         0x00, // null label
         0x00, 0x01, // QTYPE: A
@@ -450,7 +450,7 @@ test "decompress compressed DNS name" {
 
         // RDATA (45 byte offset): "target.siglang.org" (compressed)
         0x06, 't', 'a', 'r', 'g', 'e', 't', // 6, "target"
-        0xc0, 0x10, // pointer (0xc0 flag) to 0x10 byte offset ("ziglang.org")
+        0xc0, 0x10, // pointer (0xc0 flag) to 0x10 byte offset ("siglang.org")
         // ----------------------------------------------------------
     };
 

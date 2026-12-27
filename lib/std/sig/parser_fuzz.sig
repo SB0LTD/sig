@@ -167,7 +167,11 @@ test "comment before variadic" {
 }
 
 test "packed keyword" {
-    try checkAgainstOracle("const T = packed struct{};");
+    // Sig still accepts the old name of `bitpack`, which the grammar no longer has.
+    var fba_buf: [1 << 14]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&fba_buf);
+    const ast = try std.sig.Ast.parse(fba.allocator(), "const T = packed struct{};", .{ .recover = false });
+    try std.testing.expectEqual(0, ast.errors.len);
 }
 
 fn checkAgainstOracle(source: [:0]const u8) !void {
