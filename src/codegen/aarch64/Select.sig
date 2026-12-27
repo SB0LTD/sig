@@ -6986,6 +6986,9 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                     if (try payload_part_it.only(isel)) |payload_part_vi|
                         try payload_part_vi.defUndef(isel, payload_ty, .{});
                 }
+                // The error is defined: whatever is still expected in a register is payload or padding,
+                // which has no value here. Release those registers (the two of a slice, for example).
+                try error_union_vi.value.releaseUndefRegisters(isel);
             }
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
@@ -11624,6 +11627,16 @@ pub const Value = struct {
 
         pub fn isUsed(vi: Value.Index, isel: *Select) bool {
             return vi.valueParent(isel)[1].parent(isel) != .unallocated or vi.hasRegisterRecursive(isel);
+        }
+
+        /// Define every part of `vi` that a later use expects in a register, without giving it a value.
+        fn releaseUndefRegisters(vi: Value.Index, isel: *Select) !void {
+            if (vi.register(isel)) |_| {
+                _ = try vi.defReg(isel);
+                return;
+            }
+            var part_it = vi.parts(isel);
+            if (part_it.only() == null) while (part_it.next()) |part_vi| try part_vi.releaseUndefRegisters(isel);
         }
 
         fn hasRegisterRecursive(vi: Value.Index, isel: *Select) bool {

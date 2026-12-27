@@ -1182,3 +1182,24 @@ test "error union with vector type" {
     x = error.Expected;
     try expect(x == error.Expected);
 }
+
+test "error of an inlined function that returns a slice" {
+    const S = struct {
+        fn many(n: usize, buf: [*]u8) error{A}![*]u8 {
+            if (n == 3) return error.A;
+            return buf;
+        }
+        inline fn slice(n: usize, buf: [*]u8) error{A}![]u8 {
+            const p: [*]u8 = @ptrCast(try many(n, buf));
+            return p[0..n];
+        }
+        noinline fn forward(n: usize, buf: [*]u8) error{A}![]u8 {
+            return slice(n, buf);
+        }
+    };
+    var buf: [8]u8 = undefined;
+    const ok = try S.forward(5, &buf);
+    try expect(ok.len == 5);
+    try expect(ok.ptr == &buf);
+    try expectError(error.A, S.forward(3, &buf));
+}
