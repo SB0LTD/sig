@@ -370,7 +370,7 @@ SB0-specific probes (exercising the zero-alloc AArch64 backend):
 | `tools/setup-sig/` | Sig installation/setup tool |
 | `tools/sig_build/` | The zero-alloc build system (see §3) |
 | `tools/sig_coverage/` | Code coverage tool |
-| `tools/sig_readme/` | README content generator |
+| `tools/sig_readme/` | Generator of the README before 0.6.15. Not used: README.md is edited by hand, and `tools/sig_sync/` writes its sync status |
 | `tools/sig_sync/` | Upstream Zig sync automation |
 | `tools/sig_sync_watcher/` | Watches for sync triggers |
 | `tools/sig_conflict_resolver/` | Merge conflict resolver for sync |

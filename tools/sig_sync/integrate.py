@@ -39,6 +39,7 @@ import tempfile
 import time
 
 MANIFEST = "tools/sig_sync/manifest.json"
+README = "README.md"
 
 # Never merged: build.sig replaces upstream's build file, and the README is Sig's.
 SKIP = {"build.zig", "README.md"}
@@ -326,8 +327,35 @@ def commit_tree(changes, commit, head):
     return text(run.stdout).strip()
 
 
+def update_readme(manifest):
+    """Writes the README's sync badge and the table between its markers."""
+    try:
+        with open(README, encoding="utf-8", newline="") as f:
+            before = f.read()
+    except FileNotFoundError:
+        return
+    commit = manifest["last_integrated_commit"]
+    link = "https://codeberg.org/ziglang/zig/commit/" + commit
+    day = lambda seconds: time.strftime("%Y-%m-%d", time.gmtime(seconds))
+    synced = day(manifest["last_integration_timestamp"])
+    rows = [
+        ("Latest upstream commit", "[`%s`](%s) of %s" % (commit[:8], link, day(int(git("show", "-s", "--format=%ct", commit))))),
+        ("Last sync", synced),
+    ]
+    llvm = re.match(r"llvm-(\d+\.\d+\.\d+)", manifest.get("llvm_tag", ""))
+    if llvm:
+        rows.append(("LLVM", llvm.group(1)))
+    table = "| | |\n|---|---|\n" + "".join("| **%s** | %s |\n" % row for row in rows)
+    after = re.sub(r"(<!-- sig-sync:begin[^\n]*-->\n).*?(<!-- sig-sync:end -->)", lambda m: m.group(1) + "\n" + table + "\n" + m.group(2), before, flags=re.S)
+    after = re.sub(r"(img\.shields\.io/badge/synced%20with%20Zig-)[0-9-]+?(-[a-z0-9]+\?)", lambda m: m.group(1) + synced.replace("-", "--") + m.group(2), after)
+    if after != before:
+        with open(README, "w", encoding="utf-8", newline="") as f:
+            f.write(after)
+        git("add", README)
+
+
 def record(commit):
-    """Moves the position in the manifest to `commit`, and stages it."""
+    """Moves the position in the manifest and the README to `commit`, and stages both."""
     with open(MANIFEST, encoding="utf-8") as f:
         manifest = json.load(f)
     manifest["last_integrated_commit"] = commit
@@ -336,6 +364,7 @@ def record(commit):
         json.dump(manifest, f, indent=2)
         f.write("\n")
     git("add", MANIFEST)
+    update_readme(manifest)
 
 
 def main():

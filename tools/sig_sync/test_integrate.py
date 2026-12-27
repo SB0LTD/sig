@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -121,6 +122,25 @@ class Case(unittest.TestCase):
         self.commit({"src/a.zig": None}, "delete")
         self.assertIn("deleted upstream, changed in Sig", self.run_tool(code=4))
         self.assertEqual(self.read("src/a.sig"), SIG)
+
+    def test_readme_shows_the_position(self):
+        self.git("checkout", "-q", "sig")
+        readme = ("![s](https://img.shields.io/badge/synced%20with%20Zig-2020--01--01-2ea44f?style=flat)\nkeep\n"
+                  "<!-- sig-sync:begin (written by the tool) -->\nold\n<!-- sig-sync:end -->\nafter\n")
+        self.commit({"README.md": readme}, "readme")
+        self.git("checkout", "-q", "upstream")
+        self.commit({"src/other.zig": "// zig 2\n", "README.md": "Zig 2\n"}, "change")
+        new = self.git("rev-parse", "HEAD")
+        self.run_tool()
+        got = self.read("README.md")
+        today = json.loads(self.read(MANIFEST))["last_integration_timestamp"]
+        day = time.strftime("%Y-%m-%d", time.gmtime(today))
+        self.assertIn("zig/commit/" + new, got)
+        self.assertIn("| **Last sync** | %s |" % day, got)
+        self.assertIn("Zig-%s-2ea44f?" % day.replace("-", "--"), got)
+        self.assertNotIn("old", got)
+        self.assertTrue(got.endswith("<!-- sig-sync:end -->\nafter\n") and "\nkeep\n" in got, got)
+        self.assertEqual(self.git("status", "--porcelain"), "")
 
     def test_survey_changes_nothing(self):
         self.commit({"src/a.zig": BASE.replace("fn middle() void {}", "fn middle() void { upstream(); }")}, "bad")

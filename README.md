@@ -14,6 +14,7 @@
   <a href="https://github.com/SB0LTD/sig/releases/latest"><img src="https://img.shields.io/github/v/release/SB0LTD/sig?label=latest&color=f7a41d&style=flat-square" alt="Latest release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="MIT license"></a>
   <a href="https://codeberg.org/ziglang/zig"><img src="https://img.shields.io/badge/language-Zig%200.17.0--dev-blue?style=flat-square" alt="Language base: Zig 0.17.0-dev"></a>
+  <a href="#the-spoon"><img src="https://img.shields.io/badge/synced%20with%20Zig-2026--09--17-2ea44f?style=flat-square" alt="Last sync with upstream Zig"></a>
 </p>
 
 <p align="center">
@@ -22,6 +23,7 @@
   <a href="#the-sig-library">Library</a> ·
   <a href="#one-toolchain-many-targets">Targets</a> ·
   <a href="#builds-that-respect-your-machine">Builds</a> ·
+  <a href="#the-spoon">The Spoon</a> ·
   <a href="#coming-from-zig">Coming from Zig</a> ·
   <a href="CHANGELOG.md">Changelog</a>
 </p>
@@ -48,9 +50,19 @@ pub fn main() !void {
 }
 ```
 
+```console
+$ sig build
+$ ./sig-out/bin/orders
+2 orders, 6249 cents
+```
+
 There is no allocator to pass around, nothing to free and no hidden growth. The
 capacity is in the type, the buffer is on the stack, and running out of either
-is an ordinary error you handle with `try` or `catch`.
+is an ordinary error that you handle where it happens:
+
+```zig
+orders.push(order) catch return error.TryAgainLater;
+```
 
 ## Why Sig
 
@@ -218,6 +230,44 @@ top-K kernel went from 0.70 ms at the baseline to 0.067 ms with AVX-512.
 
 Then use it from `build.sig` with `ctx.getDependency("zpm")`.
 
+## The Spoon
+
+**Zig has forks. Sig is a spoon.**
+
+A fork takes a copy and walks away. A year later it misses a thousand fixes and
+nobody dares to merge. Sig keeps eating from the same bowl: Zig's compiler and
+standard library keep flowing in, and Sig adds its own on top.
+
+| From Zig, kept in sync | Sig's own |
+|---|---|
+| The language and `std` | The allocation-free `sig` library |
+| The compiler front end and LLVM backend | The SB0 and Solana native targets |
+| C and C++ compilation, libc for every target | `build.sig`, its memory budget and CPU levels |
+
+How a change in Zig reaches Sig:
+
+1. **Collect.** A workflow takes each new Zig commit in order, translates it to
+   Sig's names and merges it line by line with Sig's own changes. The original
+   author and message stay on every commit.
+2. **Stop at doubt.** When Zig and Sig changed the same lines, nothing is guessed
+   or overwritten. The sync stops there and a person settles it.
+3. **Review.** The result waits on a branch until its tests pass and a person
+   merges it. Nothing reaches a release by itself.
+
+Where Sig stands right now, written by the sync itself:
+
+<!-- sig-sync:begin (written by tools/sig_sync/integrate.py, do not edit) -->
+
+| | |
+|---|---|
+| **Latest upstream commit** | [`b7104c95`](https://codeberg.org/ziglang/zig/commit/b7104c95f249e42d0068bc2a94f7f426c0c740f3) |
+| **Last sync** | 2026-09-17 |
+
+<!-- sig-sync:end -->
+
+[See the sync run](https://github.com/SB0LTD/sig/actions/workflows/sig-sync.yaml) ·
+[How it works](tools/sig_sync/README.md)
+
 ## Built with Sig
 
 - [**RamSQL**](https://github.com/SB0LTD/ramsql): an in-memory SQL database without
@@ -230,24 +280,13 @@ Then use it from `build.sig` with `ctx.getDependency("zpm")`.
 
 ## Coming from Zig
 
-Sig is a fork of Zig 0.17.0-dev, and the language and `std` are the same. Two
+The language and `std` are Zig 0.17.0-dev, so what you know carries over. Two
 things are different in practice:
 
 - **Files end in `.sig`.** The compiler does not accept `.zig` files. Rename them,
   and update each `@import("name.zig")` to `@import("name.sig")`.
 - **`build.sig` has its own API**, built for fixed capacities. A `build.zig` needs
   rewriting; `sig init` gives you a working starting point.
-
-An automated workflow collects changes from upstream Zig on a review branch, and a
-person merges them. The last one merged:
-
-<!-- Updated automatically by the sig-sync workflow: keep the first cell of each row. -->
-
-| | |
-|---|---|
-| **Latest upstream commit** | [`b7104c95`](https://codeberg.org/ziglang/zig/commit/b7104c95f249e42d0068bc2a94f7f426c0c740f3) |
-| **Last sync** | 2026-09-17 |
-| **Base version** | Sig 0.17.0-dev - LLVM 22.1.8 |
 
 ## Contributing
 

@@ -11,6 +11,9 @@ never writes to master and never starts a release.
 | `manifest.json` | The last upstream commit that is in this tree |
 | `test_integrate.py` | Tests of both, on made-up histories |
 
+With the manifest, `integrate.py` updates the sync badge and status table in the
+repository's README. They reach master when the review branch is merged.
+
 ## Reviewing
 
 Open a pull request from `sig-sync/upstream` to master yourself: checks do not
