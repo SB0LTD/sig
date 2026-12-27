@@ -1,18 +1,18 @@
-//! By convention, root.sig is the root source file when making a package.
 const std = @import("std");
-const Io = std.Io;
+const sig = @import("sig");
 
-/// This is a documentation comment to explain the `printAnotherMessage` function below.
-///
-/// Accepting an `Io.Writer` instance is a handy way to write reusable code.
-pub fn printAnotherMessage(writer: *Io.Writer) Io.Writer.Error!void {
-    try writer.print("Run `Sig build test` to run the tests.\n", .{});
+/// Writes a greeting into `buf`. A buffer that is too small is an error, not a
+/// reason to allocate.
+pub fn greeting(buf: []u8, name: []const u8) sig.SigError![]u8 {
+    return sig.fmt.formatInto(buf, "Hello, {s}!", .{name});
 }
 
-pub fn add(a: i32, b: i32) i32 {
-    return a + b;
+test "the greeting fits its buffer" {
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("Hello, Sig!", try greeting(&buf, "Sig"));
 }
 
-test "basic add functionality" {
-    try std.testing.expect(add(3, 7) == 10);
+test "a buffer that is too small is an error" {
+    var buf: [8]u8 = undefined;
+    try std.testing.expectError(error.BufferTooSmall, greeting(&buf, "Sig"));
 }

@@ -1999,7 +1999,7 @@ fn cmdInit(gpa: Allocator, graph: *Graph, args: []const []const u8) !void {
             }
 
             if (ok_count == template_paths.len) {
-                log.info("see `Sig build --help` for a menu of options", .{});
+                log.info("see `sig build --help` for a menu of options", .{});
             }
             return process.cleanExit(io);
         },
@@ -2022,10 +2022,10 @@ fn cmdInit(gpa: Allocator, graph: *Graph, args: []const []const u8) !void {
                 error.PathAlreadyExists => fatal("refusing to overwrite {q}", .{Package.Manifest.basename}),
             };
             Templates.writeSimpleFile(io, Io.Dir.cwd(), default_build_zig_basename,
-                \\const std = @import("std");
+                \\const sig_build = @import("sig_build");
                 \\
-                \\pub fn build(b: *std.Build) void {{
-                \\    _ = b; // stub
+                \\pub fn build(ctx: *sig_build.Build_Context) !void {{
+                \\    _ = ctx; // stub
                 \\}}
                 \\
             , .{}) catch |err| switch (err) {
