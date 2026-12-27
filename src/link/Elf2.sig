@@ -12868,14 +12868,14 @@ fn finalizeBpfSolanaObject(elf: *Elf, entry_vaddr: u64) !void {
             // Only `.sbf_lddw` (R_SBF_64_64) relocations carry an rodata pointer in
             // an lddw pair. Everything else (ABS64 data, 64_32 call targets) is
             // either not in `.text` or not an address slot.
-            const node = reloc.node.unwrap() orelse continue; // deleted
+            if (reloc.bits.deleted) continue;
             if (reloc.bits.type.target != .special) continue;
             if (reloc.bits.type.action.special != .sbf_lddw) continue;
 
             // Map the reloc's destination vaddr to an offset within the copied
             // `.text` bytes. A `.sbf_lddw` reloc that resolved against `.rodata`
             // points at an lddw in `.text`; skip any that fall outside it.
-            const dest_vaddr = elf.getNodeVAddr(node) + reloc.offset;
+            const dest_vaddr = elf.getNodeVAddr(reloc.node) + reloc.offset;
             if (dest_vaddr < text_vaddr) continue;
             const off = dest_vaddr - text_vaddr;
             if (off + 16 > text_copy.len) continue;

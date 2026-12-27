@@ -5181,7 +5181,7 @@ fn compileSigBuildRunner(
     });
     const sig_mod = try Module.create(arena, .{
         .paths = .{
-            .root = try .fromRoot(arena, options.dirs, .sig_lib, "sig"),
+            .root = try .fromRoot(arena, &options.dirs, .sig_lib, "sig"),
             .root_src_path = "sig.sig",
         },
         .fully_qualified_name = "root.sig",
@@ -5192,7 +5192,7 @@ fn compileSigBuildRunner(
     });
     const compile_mod = try Module.create(arena, .{
         .paths = .{
-            .root = try .fromRoot(arena, options.dirs, .sig_lib, "sig/compile"),
+            .root = try .fromRoot(arena, &options.dirs, .sig_lib, "sig/compile"),
             .root_src_path = "compile.sig",
         },
         .fully_qualified_name = "root.compile",
