@@ -3310,8 +3310,9 @@ fn flushSymbolTableEntry(coff: *Coff, index: u32) !void {
         break :entry entry;
     };
 
-    coff.targetStore(&entry.value, switch (sym.section_number) {
-        .UNDEFINED => if (entry.storage_class == .WEAK_EXTERNAL) 0 else sym.size(coff),
+    // A weak external is always an undefined symbol of value 0, also when its alias is defined here.
+    coff.targetStore(&entry.value, if (entry.storage_class == .WEAK_EXTERNAL) 0 else switch (sym.section_number) {
+        .UNDEFINED => sym.size(coff),
         .ABSOLUTE,
         .DEBUG,
         => unreachable,
