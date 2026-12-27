@@ -416,113 +416,73 @@ jobs:
             bootstrap-sig-aarch64-linux.tar.zst.sha256 \
             bootstrap-sig-aarch64-linux.tar.zst.provenance.txt
 
+  # Cross-built on Linux, like the Windows one and like the release's macOS compiler: GitHub's arm64 macOS
+  # runners are often unavailable for hours. verify-macos runs it on a Mac and does not block the others.
   build-macos:
-    needs: prepare-release
-    runs-on: macos-latest
+    needs: [prepare-release, build-linux]
+    runs-on: ubuntu-latest
     timeout-minutes: 180
     env:
       SIG_VERSION: ${{ needs.prepare-release.outputs.sig_version }}
       ZIG_VERSION: ${{ needs.prepare-release.outputs.zig_version }}
     steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost
+          sudo rm -rf /usr/local/graalvm /usr/local/.ghcup /usr/local/share/powershell
+          sudo rm -rf /opt/hostedtoolcache/CodeQL /opt/hostedtoolcache/go
+          sudo apt-get clean
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
-      - name: Install build dependencies
-        run: brew install cmake ninja zstd
+      - name: Install packaging tools
+        run: for attempt in 1 2 3 4 5; do sudo apt-get update -qq && sudo apt-get install -y -qq xz-utils zstd && break; if [ "$attempt" = 5 ]; then exit 1; fi; echo "apt attempt $attempt failed; retrying"; sleep 30; done
 
-      - name: Download and verify native macOS LLVM closure
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: bootstrap-sig-x86_64-linux
+          path: .bootstrap-linux
+
+      - name: Extract proven Linux bootstrap
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd .bootstrap-linux && sha256sum --check --strict bootstrap-sig-x86_64-linux.tar.zst.sha256)
+          mkdir .bootstrap
+          zstd -d .bootstrap-linux/bootstrap-sig-x86_64-linux.tar.zst --stdout | tar -x -C .bootstrap
+          SIG="$PWD/.bootstrap/bootstrap-sig-x86_64-linux/bin/sig"
+          "$SIG" version | grep -q "sig ${SIG_VERSION}"
+          echo "SIG=$SIG" >> "$GITHUB_ENV"
+
+      - name: Download and verify macOS LLVM closure
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
-          archive=llvm-23-aarch64-macos-native.tar.zst
+          archive=llvm-23-aarch64-macos.tar.xz
           gh release download "${LLVM_ARTIFACT_TAG}" --pattern "$archive" --pattern "$archive.sha256" --dir /tmp/llvm-download
-          (cd /tmp/llvm-download && shasum -a 256 -c "$archive.sha256")
-          mkdir llvm-23
-          zstd -d "/tmp/llvm-download/$archive" --stdout | tar -x -C llvm-23 --strip-components=1
-          llvm-23/bin/llvm-config --version | grep -qx '23.1.8'
-          echo "LLVM_PREFIX=$PWD/llvm-23" >> "$GITHUB_ENV"
+          (cd /tmp/llvm-download && sha256sum --check --strict "$archive.sha256")
+          mkdir llvm-23-macos
+          tar -xJf "/tmp/llvm-download/$archive" -C llvm-23-macos --strip-components=1
+          test -f llvm-23-macos/include/llvm/Config/llvm-config.h
+          test -f llvm-23-macos/lib/libLLVMCore.a
+          echo "LLVM_MACOS_PREFIX=$PWD/llvm-23-macos" >> "$GITHUB_ENV"
 
-      - name: Download previous bootstrap for macOS compilation
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          # Use an immutable published Sig compiler as stage0.
-          mkdir .prev-bootstrap
-          case "$STAGE0_TAG" in
-            bootstrap-sig-*)
-              archive=bootstrap-sig-aarch64-macos.tar.zst
-              gh release download "${STAGE0_TAG}" --pattern "$archive" --pattern "$archive.sha256" --dir /tmp/prev-bootstrap
-              (cd /tmp/prev-bootstrap && shasum -a 256 -c "$archive.sha256")
-              zstd -d "/tmp/prev-bootstrap/$archive" --stdout | tar -x -C .prev-bootstrap --strip-components=1
-              ;;
-            sig-*)
-              archive=sig-aarch64-macos.tar.xz
-              gh release download "${STAGE0_TAG}" --pattern "$archive" --pattern SHA256SUMS.txt --dir /tmp/prev-bootstrap
-              (cd /tmp/prev-bootstrap && grep "  $archive\$" SHA256SUMS.txt > "$archive.sha256" && shasum -a 256 -c "$archive.sha256")
-              tar -xJf "/tmp/prev-bootstrap/$archive" -C .prev-bootstrap --strip-components=1
-              ;;
-            *) echo "unsupported stage0: $STAGE0_TAG" >&2; exit 2 ;;
-          esac
-          PREV_SIG="$PWD/.prev-bootstrap/bin/sig"
-          chmod +x "$PREV_SIG"
-          "$PREV_SIG" version
-          echo "PREV_SIG=$PREV_SIG" >> "$GITHUB_ENV"
-
-      - name: Build the bridge compiler
-        if: inputs.bridge
-        shell: bash
-        run: |
-          set -euo pipefail
-          bash ci/build-bridge.sh \
-            "$PREV_SIG" \
-            "$PWD/.prev-bootstrap/lib" \
-            "$LLVM_PREFIX" \
-            aarch64-macos-none \
-            build/bridge \
-            .sig-cache/bridge
-          echo "PREV_SIG=$PWD/build/bridge/bin/sig" >> "$GITHUB_ENV"
-          echo "BRIDGE_LIB=$PWD/build/bridge/lib" >> "$GITHUB_ENV"
-
-      - name: Build native macOS bootstrap
+      - name: Build macOS bootstrap with Sig
         shell: bash
         run: |
           set -euo pipefail
           chmod +x ci/build-self-hosted-release.sh
-          SIG_RELEASE_LIB_DIR="${BRIDGE_LIB:-}" ci/build-self-hosted-release.sh \
-            "$PREV_SIG" \
-            "$LLVM_PREFIX" \
+          ci/build-self-hosted-release.sh \
+            "$SIG" \
+            "$LLVM_MACOS_PREFIX" \
             aarch64-macos-none \
-            build/zig2 \
+            build/sig-macos \
             .sig-cache/bootstrap-macos
-          file build/zig2 | grep -q 'Mach-O 64-bit executable arm64'
-
-      - name: Prove macOS bootstrap compiler
-        shell: bash
-        run: |
-          set -euo pipefail
-          build/zig2 version | tee /tmp/version.txt
-          grep -q "sig ${SIG_VERSION}" /tmp/version.txt
-          build/zig2 ast-check compiler/core/target.sig
-          build/zig2 test compiler/test_all.sig \
-            --Sig-lib-dir lib \
-            --cache-dir /tmp/sig-bootstrap-tests-local \
-            --global-cache-dir /tmp/sig-bootstrap-tests-global \
-            --stack 33554432
-          build/zig2 build-obj compiler/core/target.sig \
-            -target aarch64-freestanding-none \
-            -mcpu=baseline \
-            -OReleaseFast \
-            -fno-stack-check \
-            --Sig-lib-dir lib \
-            --cache-dir /tmp/sig-bootstrap-local \
-            --global-cache-dir /tmp/sig-bootstrap-global \
-            -femit-bin=/tmp/bootstrap-aarch64.o
-          file /tmp/bootstrap-aarch64.o | grep -q 'ARM aarch64'
+          file build/sig-macos | grep -q 'Mach-O 64-bit executable arm64'
 
       - name: Package macOS bootstrap
         shell: bash
@@ -531,45 +491,36 @@ jobs:
           root=bootstrap-sig-aarch64-macos
           archive=${root}.tar.zst
           mkdir -p "$root/bin" "$root/tools"
-          cp build/zig2 "$root/bin/sig"
-          # macOS default APFS is case-insensitive: `sig` and `Sig` are the same
-          # file, so a separate `Sig` hardlink cannot exist. Invoking `bin/Sig`
-          # still opens this file while passing argv[0]="Sig", which selects the
-          # zig-compatible alias mode. Only create the link on a case-sensitive FS.
-          if ln "$root/bin/sig" "$root/bin/Sig" 2>/dev/null; then
-            :
-          else
-            echo "case-insensitive FS: Sig alias served by case-preserving lookup of sig"
-          fi
+          cp build/sig-macos "$root/bin/sig"
+          # No bin/Sig alias: macOS volumes are case-insensitive, so a second case-variant entry collides
+          # with bin/sig on extraction. The case-preserving lookup of `sig` already serves `Sig`.
           cp -R lib "$root/lib"
           cp -R tools/sig_build "$root/tools/sig_build"
           tar -cf - "$root" | zstd -19 -T0 -o "$archive"
-          shasum -a 256 "$archive" > "$archive.sha256"
+          sha256sum "$archive" > "$archive.sha256"
           cat > "$archive.provenance.txt" <<EOF
           schema=sb0.sig.bootstrap.v1
           artifact=$archive
           target=aarch64-macos
-          producer=sig-native-stage0
-          stage0_tag=${STAGE0_TAG}
+          producer=sig-x86_64-linux-cross
           llvm_artifact_tag=${LLVM_ARTIFACT_TAG}
           sig_source_commit=${GITHUB_SHA}
           workflow_run=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
           EOF
-          shasum -a 256 -c "$archive.sha256"
-          mkdir /tmp/bootstrap-package-check
-          zstd -d "$archive" --stdout | tar -x -C /tmp/bootstrap-package-check
-          /tmp/bootstrap-package-check/$root/bin/sig version | grep -q "sig ${SIG_VERSION}"
-          zig_output="$(/tmp/bootstrap-package-check/$root/bin/Sig version)"
-          [[ "$zig_output" = "$ZIG_VERSION" || "$zig_output" = "$ZIG_VERSION"-* || "$zig_output" = "$ZIG_VERSION"+* ]]
-          [[ "$zig_output" != *sig* ]]
-          bash ci/prove-native-build.sh \
-            "/tmp/bootstrap-package-check/$root/bin/sig" \
-            "/tmp/bootstrap-package-check/$root/lib"
+          sha256sum --check --strict "$archive.sha256"
 
       - name: Upload macOS bootstrap to draft release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh release upload "${BOOTSTRAP_TAG}" bootstrap-sig-aarch64-macos.tar.zst bootstrap-sig-aarch64-macos.tar.zst.sha256 bootstrap-sig-aarch64-macos.tar.zst.provenance.txt
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: bootstrap-sig-aarch64-macos
+          path: |
+            bootstrap-sig-aarch64-macos.tar.zst
+            bootstrap-sig-aarch64-macos.tar.zst.sha256
+          compression-level: 0
 
   build-windows:
     needs: [prepare-release, build-linux]
@@ -786,6 +737,56 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Windows bootstrap AArch64 compilation failed' }
           $magic = [IO.File]::ReadAllBytes("$env:RUNNER_TEMP\bootstrap-aarch64.o")[0..3]
           if ([BitConverter]::ToString($magic) -ne '7F-45-4C-46') { throw 'AArch64 output is not ELF' }
+
+  verify-macos:
+    needs: [prepare-release, build-macos]
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      SIG_VERSION: ${{ needs.prepare-release.outputs.sig_version }}
+      ZIG_VERSION: ${{ needs.prepare-release.outputs.zig_version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install extraction tools
+        run: brew install zstd
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: bootstrap-sig-aarch64-macos
+          path: .bootstrap-macos
+
+      - name: Execute packaged macOS compiler and compile AArch64
+        shell: bash
+        run: |
+          set -euo pipefail
+          root=bootstrap-sig-aarch64-macos
+          (cd .bootstrap-macos && shasum -a 256 -c "$root.tar.zst.sha256")
+          mkdir /tmp/bootstrap-package-check
+          zstd -d ".bootstrap-macos/$root.tar.zst" --stdout | tar -x -C /tmp/bootstrap-package-check
+          sig="/tmp/bootstrap-package-check/$root/bin/sig"
+          "$sig" version | tee /tmp/version.txt
+          grep -q "sig ${SIG_VERSION}" /tmp/version.txt
+          "$sig" ast-check compiler/core/target.sig
+          "$sig" test compiler/test_all.sig \
+            --Sig-lib-dir lib \
+            --cache-dir /tmp/sig-bootstrap-tests-local \
+            --global-cache-dir /tmp/sig-bootstrap-tests-global \
+            --stack 33554432
+          "$sig" build-obj compiler/core/target.sig \
+            -target aarch64-freestanding-none \
+            -mcpu=baseline \
+            -OReleaseFast \
+            -fno-stack-check \
+            --Sig-lib-dir lib \
+            --cache-dir /tmp/sig-bootstrap-local \
+            --global-cache-dir /tmp/sig-bootstrap-global \
+            -femit-bin=/tmp/bootstrap-aarch64.o
+          file /tmp/bootstrap-aarch64.o | grep -q 'ARM aarch64'
+          zig_output="$(/tmp/bootstrap-package-check/$root/bin/Sig version)"
+          [[ "$zig_output" = "$ZIG_VERSION" || "$zig_output" = "$ZIG_VERSION"-* || "$zig_output" = "$ZIG_VERSION"+* ]]
+          [[ "$zig_output" != *sig* ]]
+          bash ci/prove-native-build.sh "$sig" "/tmp/bootstrap-package-check/$root/lib"
 
   finalize-release:
     needs: [prepare-release, build-linux, build-macos, build-windows, verify-windows]

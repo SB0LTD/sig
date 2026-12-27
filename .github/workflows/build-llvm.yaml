@@ -5,7 +5,8 @@
 #   - native bootstrap closures: x86_64-linux, aarch64-macos, x86_64-windows
 #
 # Every job uploads into a draft release. The draft is published only after the
-# finalizer proves that the exact seven-archive manifest and every SHA-256 match.
+# finalizer proves that the exact manifest and every SHA-256 match. The native macOS
+# archive is optional, because GitHub's macOS runners are often unavailable.
 name: build-llvm
 
 on:
@@ -766,12 +767,17 @@ jobs:
             llvm-23-aarch64-linux.tar.xz
             llvm-23-aarch64-macos.tar.xz
             llvm-23-x86_64-windows.tar.xz
-            llvm-23-aarch64-macos-native.tar.zst
             llvm-23-x86_64-windows-native.tar.zst
           )
+          # The archive that a Mac builds is optional: no release or bootstrap uses it, and GitHub's macOS
+          # runners are often unavailable for hours.
+          optional=llvm-23-aarch64-macos-native.tar.zst
+          if gh release view "${ARTIFACT_TAG}" --json assets | jq -e --arg name "$optional" '.assets[] | select(.name == $name)' >/dev/null; then
+            expected+=("$optional")
+          fi
           gh release download "${ARTIFACT_TAG}" --pattern '*.sha256' --dir checksums
           assets_json="$(gh release view "${ARTIFACT_TAG}" --json assets)"
-          test "$(jq '.assets | length' <<<"$assets_json")" -eq 21
+          test "$(jq '.assets | length' <<<"$assets_json")" -eq "$((3 * ${#expected[@]}))"
           : > LLVM-SHA256SUMS.txt
           for archive in "${expected[@]}"; do
             sidecar="checksums/${archive}.sha256"
@@ -798,7 +804,7 @@ jobs:
           gh release upload "${ARTIFACT_TAG}" LLVM-SHA256SUMS.txt llvm-build-manifest.json
           final_assets="$(gh release view "${ARTIFACT_TAG}" --json assets,isDraft)"
           test "$(jq -r .isDraft <<<"$final_assets")" = true
-          test "$(jq '.assets | length' <<<"$final_assets")" -eq 23
+          test "$(jq '.assets | length' <<<"$final_assets")" -eq "$((3 * ${#expected[@]} + 2))"
           for aggregate in LLVM-SHA256SUMS.txt llvm-build-manifest.json; do
             local_hash="$(sha256sum "$aggregate" | awk '{print $1}')"
             remote_digest="$(jq -r --arg name "$aggregate" '.assets[] | select(.name == $name) | .digest' <<<"$final_assets")"
