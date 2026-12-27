@@ -15,7 +15,7 @@ bld/
 build/
 crashdumps/
 graphify-out/
-llvm-22/
+llvm-23/
 sig-release-win/
 sig-out/
 sig-out-040/

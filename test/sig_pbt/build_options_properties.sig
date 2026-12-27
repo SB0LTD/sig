@@ -81,6 +81,15 @@ const Compile_Options = struct {
 // ── Helper functions (replicated from tools/sig_build/main.sig) ─────────
 
 /// Return "true" or "false" as a string slice for bool formatting.
+fn logLevel(value: ?[]const u8) []const u8 {
+    const v = value orelse return "err";
+    for ([_][]const u8{ "err", "warn", "info", "debug" }) |name| {
+        if (std.mem.eql(u8, v, name)) return name;
+    }
+    if (v.len == 0 or std.mem.eql(u8, v, "true")) return "debug";
+    return "err";
+}
+
 fn boolStr(val: bool) []const u8 {
     return if (val) "true" else "false";
 }
@@ -157,7 +166,7 @@ fn generateBuildOptionsToBuffer(
     const llvm_has_xtensa = if (have_llvm) optBool(&build_ctx.options, "llvm-has-xtensa", false) else false;
     const debug_gpa = optBool(&build_ctx.options, "debug-allocator", false);
     const enable_debug_extensions = optBool(&build_ctx.options, "debug-extensions", false);
-    const enable_logging = optBool(&build_ctx.options, "log", false);
+    const log_level = logLevel(build_ctx.options.getValue("log"));
     const enable_link_snapshots = optBool(&build_ctx.options, "link-snapshot", false);
     const enable_tracy = optBool(&build_ctx.options, "tracy", false);
     const enable_tracy_callstack = optBool(&build_ctx.options, "tracy-callstack", false);
@@ -216,7 +225,7 @@ fn generateBuildOptionsToBuffer(
         \\    .build = "{s}",
         \\}};
         \\pub const enable_debug_extensions: bool = {s};
-        \\pub const enable_logging: bool = {s};
+        \\pub const log_level: @import("std").log.Level = .{s};
         \\pub const enable_link_snapshots: bool = {s};
         \\pub const enable_tracy: bool = {s};
         \\pub const enable_tracy_callstack: bool = {s};
@@ -267,7 +276,7 @@ fn generateBuildOptionsToBuffer(
         semver_pre,
         semver_build,
         boolStr(enable_debug_extensions),
-        boolStr(enable_logging),
+        log_level,
         boolStr(enable_link_snapshots),
         boolStr(enable_tracy),
         boolStr(enable_tracy_callstack),
@@ -509,7 +518,7 @@ test "property: generated file contains all required constants with correct type
                 "pub const sig_version: [:0]const u8",
                 "pub const semver: @import(\"std\").SemanticVersion",
                 "pub const enable_debug_extensions: bool",
-                "pub const enable_logging: bool",
+                "pub const log_level: @import(\"std\").log.Level",
                 "pub const enable_link_snapshots: bool",
                 "pub const enable_tracy: bool",
                 "pub const enable_tracy_callstack: bool",
@@ -587,7 +596,6 @@ test "property: flag values are correctly forwarded with defaults" {
                 .{ .key = "skip-non-native", .name = "skip_non_native", .default = false },
                 .{ .key = "debug-allocator", .name = "debug_gpa", .default = false },
                 .{ .key = "debug-extensions", .name = "enable_debug_extensions", .default = false },
-                .{ .key = "log", .name = "enable_logging", .default = false },
                 .{ .key = "link-snapshot", .name = "enable_link_snapshots", .default = false },
                 .{ .key = "tracy", .name = "enable_tracy", .default = false },
                 .{ .key = "tracy-callstack", .name = "enable_tracy_callstack", .default = false },

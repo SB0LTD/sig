@@ -23,7 +23,7 @@ concurrency:
 
 env:
   BOOTSTRAP_TAG: bootstrap-sig-v81
-  LLVM_ARTIFACT_TAG: llvm-22.1.8-sig-0.3.1
+  LLVM_ARTIFACT_TAG: llvm-23.1.8-sig-0.7.0
 
 jobs:
   build:
@@ -46,7 +46,7 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/dl" .bootstrap llvm-target
           bootstrap=bootstrap-sig-x86_64-linux.tar.zst
-          llvm=llvm-22-x86_64-linux.tar.xz
+          llvm=llvm-23-x86_64-linux.tar.xz
           gh release download "$BOOTSTRAP_TAG" --pattern "$bootstrap" --pattern "$bootstrap.sha256" --dir "$RUNNER_TEMP/dl"
           gh release download "$LLVM_ARTIFACT_TAG" --pattern "$llvm" --pattern "$llvm.sha256" --dir "$RUNNER_TEMP/dl"
           (cd "$RUNNER_TEMP/dl" && sha256sum --check --strict "$bootstrap.sha256" "$llvm.sha256")

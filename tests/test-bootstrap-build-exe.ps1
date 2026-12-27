@@ -4,13 +4,13 @@
     Reproduction test for Windows bootstrap heap corruption (STATUS_HEAP_CORRUPTION 0xC0000374).
 
 .DESCRIPTION
-    This script builds zig2.exe locally using cmake + clang-cl + LLVM 22, then
+    This script builds zig2.exe locally using cmake + clang-cl + LLVM 23, then
     runs it to compile a real program (sig itself). This is the exact reproduction
     of the bug: zig2.exe works for `version` but crashes during `build-exe`.
 
     PREREQUISITES:
     - Visual Studio 2022 with C++ workload (provides clang-cl, lld-link)
-    - LLVM 22 native Windows package downloaded to .\llvm-22\ (or specify -LlvmPrefix)
+    - LLVM 23 native Windows package downloaded to .\llvm-23\ (or specify -LlvmPrefix)
     - Run from the sig repo root
 
     EXPECTED BEHAVIOR:
@@ -18,7 +18,7 @@
     - AFTER FIX:  zig2.exe version works, zig2.exe build-exe succeeds
 
 .PARAMETER LlvmPrefix
-    Path to the LLVM 22 installation directory. Default: .\llvm-22
+    Path to the LLVM 23 installation directory. Default: .\llvm-23
 
 .PARAMETER SkipBuild
     Skip the cmake build step (use existing build\zig2.exe)
@@ -28,7 +28,7 @@
 #>
 
 param(
-    [string]$LlvmPrefix = ".\llvm-22",
+    [string]$LlvmPrefix = ".\llvm-23",
     [switch]$SkipBuild,
     [switch]$BuildOnly
 )
@@ -48,8 +48,8 @@ try {
     Write-Host "[1/5] Checking prerequisites..."
 
     if (-not (Test-Path $LlvmPrefix)) {
-        Write-Host "ERROR: LLVM 22 not found at $LlvmPrefix"
-        Write-Host "Download from: gh release download llvm-22 --pattern llvm-22-x86_64-windows-native.tar.zst"
+        Write-Host "ERROR: LLVM 23 not found at $LlvmPrefix"
+        Write-Host "Download from: gh release download llvm-23 --pattern llvm-23-x86_64-windows-native.tar.zst"
         exit 1
     }
 
@@ -75,7 +75,7 @@ try {
 
         $buildScript = @"
 call "$vcvars"
-set PATH=$($SigRoot)\llvm-22\bin;%PATH%
+set PATH=$($SigRoot)\llvm-23\bin;%PATH%
 cd build
 cmake .. -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DCMAKE_LINKER=lld-link -DCMAKE_PREFIX_PATH=$LlvmPrefix -DCMAKE_BUILD_TYPE=Release -DZIG_USE_LLVM_CONFIG=ON -DZIG_NO_LIB=ON -DZIG_TARGET_MCPU=baseline -GNinja
 ninja zig2 -j%NUMBER_OF_PROCESSORS%
@@ -136,7 +136,7 @@ pub const llvm_has_m68k: bool = false;
 pub const llvm_has_csky: bool = false;
 pub const llvm_has_arc: bool = false;
 pub const llvm_has_xtensa: bool = false;
-pub const enable_logging: bool = false;
+pub const log_level: @import("std").log.Level = .err;
 pub const enable_debug_extensions: bool = false;
 pub const enable_link_snapshots: bool = false;
 pub const debug_gpa: bool = false;
@@ -150,7 +150,7 @@ pub const io_mode: enum { threaded, evented } = .threaded;
 pub const value_interpret_mode: enum { direct, by_name } = .direct;
 pub const version: [:0]const u8 = "0.17.0";
 pub const sig_version: [:0]const u8 = "test";
-pub const semver: @import("std").SemanticVersion = .{ .major = 0, .minor = 17, .patch = 0 };
+pub const semver: @import("std").SemanticVersion = .{ .major = 0, .minor = 18, .patch = 0 };
 pub const dev: enum { full, bootstrap, ast_gen, sema, cbe, @"aarch64-linux", @"powerpc-linux", @"riscv64-linux", spirv, wasm, @"x86_64-linux" } = .full;
 "@ | Set-Content "$buildGen\build_options.sig" -Encoding UTF8
 

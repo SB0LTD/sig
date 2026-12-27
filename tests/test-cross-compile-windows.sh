@@ -26,7 +26,7 @@ pub const llvm_has_m68k: bool = false;
 pub const llvm_has_csky: bool = false;
 pub const llvm_has_arc: bool = false;
 pub const llvm_has_xtensa: bool = false;
-pub const enable_logging: bool = false;
+pub const log_level: @import("std").log.Level = .err;
 pub const enable_debug_extensions: bool = false;
 pub const enable_link_snapshots: bool = false;
 pub const debug_gpa: bool = false;
@@ -40,7 +40,7 @@ pub const io_mode: enum { threaded, evented } = .threaded;
 pub const value_interpret_mode: enum { direct, by_name } = .direct;
 pub const version: [:0]const u8 = "0.17.0";
 pub const sig_version: [:0]const u8 = "test";
-pub const semver: @import("std").SemanticVersion = .{ .major = 0, .minor = 17, .patch = 0 };
+pub const semver: @import("std").SemanticVersion = .{ .major = 0, .minor = 18, .patch = 0 };
 pub const dev: enum { full, bootstrap, ast_gen, sema, cbe, @"aarch64-linux", @"powerpc-linux", @"riscv64-linux", spirv, wasm, @"x86_64-linux" } = .full;
 EOF
 
