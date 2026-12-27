@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Build a full LLVM-backed Sig release binary using an existing Sig compiler.
 # Usage: build-self-hosted-release.sh BOOTSTRAP LLVM_PREFIX TARGET OUTPUT CACHE
+# SIG_RELEASE_FLAGS: more arguments for the build, separated by spaces.
 set -euo pipefail
 
 if [ "$#" -ne 5 ]; then
@@ -147,7 +148,8 @@ esac
 cd "$ROOT"
 # The bootstrap's own library is older than this source: its C library must not be
 # compiled against this checkout's std.
-"$BOOTSTRAP" build-exe \
+# shellcheck disable=SC2086 # SIG_RELEASE_FLAGS is a list
+"$BOOTSTRAP" build-exe ${SIG_RELEASE_FLAGS:-} \
   --Sig-lib-dir "$ROOT/lib" \
   -target "$TARGET" \
   -mcpu=baseline \

@@ -12,6 +12,7 @@ const elf = @import("Objdump/elf.sig");
 const macho = @import("Objdump/macho.sig");
 const wasm = @import("Objdump/wasm.sig");
 const coff = @import("Objdump/coff.sig");
+const inventory = @import("Objdump/inventory.sig");
 
 const Expr = @import("Objdump/Expr.sig");
 
@@ -252,6 +253,12 @@ pub fn main(init: std.process.Init) (Io.UnexpectedError || Io.Cancelable || Allo
     const arena = init.arena.allocator();
 
     const args = try init.minimal.args.toSlice(arena);
+
+    // Sig's own: disassembly of sBPF programs, file summaries, Mach-O and WebAssembly.
+    if (inventory.wants(io, args[1..])) {
+        inventory.main(init, args) catch |err| fatal("{t}", .{err});
+        return 0;
+    }
 
     var input_paths: std.ArrayList([]const u8) = .empty;
 
@@ -657,6 +664,15 @@ const usage =
     \\Per-Table Options:
     \\  --filter=<expr>                   Filter the table to rows where <expr> evaluates to 'true'
     \\  --sort=<expr>                     Sort the table by the result of evaluating <expr>
+    \\
+    \\Sig Options (sBPF programs, Mach-O and WebAssembly files):
+    \\  -d, --disassemble                 Disassemble the executable sections or segments (sBPF only)
+    \\  --disassemble=<symbol>            Disassemble one symbol (sBPF only)
+    \\  --summary                         Print a one-line, machine-parseable summary (ELF)
+    \\  --all-headers                     Display every header and table
+    \\  --section-headers, --program-headers, --dynamic-symbols, --dynamic-relocs
+    \\                                    Display one of them. These also select the layout of
+    \\                                    '--file-headers', '--symbols', '--relocs' and '--dynamic'
     \\
     \\Expression Syntax:
     \\  Comparison Operators: ==, !=, >=, <=, >, <
