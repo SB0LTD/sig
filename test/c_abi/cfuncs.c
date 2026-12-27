@@ -1,6 +1,7 @@
 #include <complex.h>
 #include <inttypes.h>
 #include <stdalign.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16106,6 +16107,40 @@ void c_i64(int64_t x) {
 void c_struct_i128(struct i128 x) {
     assert_or_panic(x.value == -6);
 }
+
+union aligned_int_union {
+    __int128 value;
+    uint64_t words[2];
+};
+
+static const __int128 aligned_int_value =
+    ((__int128)0x123456789abcdef0 << 64) | (__int128)0xfedcba9876543210ULL;
+
+struct i128 c_aligned_int_struct(int64_t a, int64_t b, int64_t c, int64_t d,
+                                 int64_t e, struct i128 s, int64_t tail) {
+    assert_or_panic(a == 1 && b == 2 && c == 3 && d == 4 && e == 5 && tail == 6);
+    assert_or_panic(s.value == aligned_int_value);
+    return s;
+}
+
+union aligned_int_union c_aligned_int_union(int64_t a, int64_t b, int64_t c, int64_t d,
+                                            int64_t e, union aligned_int_union u, int64_t tail) {
+    assert_or_panic(a == 1 && b == 2 && c == 3 && d == 4 && e == 5 && tail == 6);
+    assert_or_panic(u.value == aligned_int_value);
+    return u;
+}
+
+struct i128 zig_aligned_int_struct(int64_t, int64_t, int64_t, int64_t, int64_t, struct i128, int64_t);
+union aligned_int_union zig_aligned_int_union(int64_t, int64_t, int64_t, int64_t, int64_t, union aligned_int_union, int64_t);
+
+void c_check_aligned_int_arguments(void) {
+    struct i128 s = {aligned_int_value};
+    s = zig_aligned_int_struct(1, 2, 3, 4, 5, s, 6);
+    assert_or_panic(s.value == aligned_int_value);
+    union aligned_int_union u = {aligned_int_value};
+    u = zig_aligned_int_union(1, 2, 3, 4, 5, u, 6);
+    assert_or_panic(u.value == aligned_int_value);
+}
 #endif
 
 void c_ptr(void *x) {
@@ -16787,3 +16822,1134 @@ void c_win64_varargs_f64_u64_f64_u64(double a, uint64_t b, double c, uint64_t d)
     assert_or_panic(c == 7.0);
     assert_or_panic(d == UINT64_C(0x4020000000000000));
 }
+
+#if defined(__x86_64__) && !defined(_WIN32)
+// Each letter of a function name is the type of one parameter:
+//   u: uint64_t, d: double, i: __int128, x: vector of two doubles, and structs of
+//   p: two doubles, m: integer and double, n: double and integer, r: two integers,
+//   f: three floats, q: __int128, o: overaligned integer, b: too big for registers.
+// Every scalar is numbered in order, so that a misplaced one is noticed.
+struct SysvDD {
+    double x, y;
+};
+struct SysvID {
+    uint64_t i;
+    double d;
+};
+struct SysvDI {
+    double d;
+    uint64_t i;
+};
+struct SysvII {
+    uint64_t x, y;
+};
+struct SysvFFF {
+    float x, y, z;
+};
+struct SysvI128 {
+    __int128 value;
+};
+struct SysvAligned {
+    alignas(16) uint64_t value;
+};
+struct SysvBig {
+    uint64_t a, b, c;
+};
+typedef double SysvVec __attribute__((vector_size(16)));
+
+static void assert_sysv_big(struct SysvBig big) {
+    assert_or_panic(big.a == 1);
+    assert_or_panic(big.b == 2);
+    assert_or_panic(big.c == 3);
+}
+
+void zig_sysv_args_ppp(struct SysvDD a0, struct SysvDD a1, struct SysvDD a2);
+void c_sysv_args_ppp(struct SysvDD a0, struct SysvDD a1, struct SysvDD a2) {
+    assert_or_panic(a0.x == 1);
+    assert_or_panic(a0.y == 2);
+    assert_or_panic(a1.x == 3);
+    assert_or_panic(a1.y == 4);
+    assert_or_panic(a2.x == 5);
+    assert_or_panic(a2.y == 6);
+}
+void zig_sysv_args_ppppdu(struct SysvDD a0, struct SysvDD a1, struct SysvDD a2, struct SysvDD a3, double a4, uint64_t a5);
+void c_sysv_args_ppppdu(struct SysvDD a0, struct SysvDD a1, struct SysvDD a2, struct SysvDD a3, double a4, uint64_t a5) {
+    assert_or_panic(a0.x == 1);
+    assert_or_panic(a0.y == 2);
+    assert_or_panic(a1.x == 3);
+    assert_or_panic(a1.y == 4);
+    assert_or_panic(a2.x == 5);
+    assert_or_panic(a2.y == 6);
+    assert_or_panic(a3.x == 7);
+    assert_or_panic(a3.y == 8);
+    assert_or_panic(a4 == 9);
+    assert_or_panic(a5 == 10);
+}
+void zig_sysv_args_uppp(uint64_t a0, struct SysvDD a1, struct SysvDD a2, struct SysvDD a3);
+void c_sysv_args_uppp(uint64_t a0, struct SysvDD a1, struct SysvDD a2, struct SysvDD a3) {
+    assert_or_panic(a0 == 1);
+    assert_or_panic(a1.x == 2);
+    assert_or_panic(a1.y == 3);
+    assert_or_panic(a2.x == 4);
+    assert_or_panic(a2.y == 5);
+    assert_or_panic(a3.x == 6);
+    assert_or_panic(a3.y == 7);
+}
+void zig_sysv_args_uppppdu(uint64_t a0, struct SysvDD a1, struct SysvDD a2, struct SysvDD a3, struct SysvDD a4, double a5, uint64_t a6);
+void c_sysv_args_uppppdu(uint64_t a0, struct SysvDD a1, struct SysvDD a2, struct SysvDD a3, struct SysvDD a4, double a5, uint64_t a6) {
+    assert_or_panic(a0 == 1);
+    assert_or_panic(a1.x == 2);
+    assert_or_panic(a1.y == 3);
+    assert_or_panic(a2.x == 4);
+    assert_or_panic(a2.y == 5);
+    assert_or_panic(a3.x == 6);
+    assert_or_panic(a3.y == 7);
+    assert_or_panic(a4.x == 8);
+    assert_or_panic(a4.y == 9);
+    assert_or_panic(a5 == 10);
+    assert_or_panic(a6 == 11);
+}
+void zig_sysv_args_uuppp(uint64_t a0, uint64_t a1, struct SysvDD a2, struct SysvDD a3, struct SysvDD a4);
+void c_sysv_args_uuppp(uint64_t a0, uint64_t a1, struct SysvDD a2, struct SysvDD a3, struct SysvDD a4) {
+    assert_or_panic(a0 == 1);
+    assert_or_panic(a1 == 2);
+    assert_or_panic(a2.x == 3);
+    assert_or_panic(a2.y == 4);
+    assert_or_panic(a3.x == 5);
+    assert_or_panic(a3.y == 6);
+    assert_or_panic(a4.x == 7);
+    assert_or_panic(a4.y == 8);
+}
+void zig_sysv_args_uuppppdu(uint64_t a0, uint64_t a1, struct SysvDD a2, struct SysvDD a3, struct SysvDD a4, struct SysvDD a5, double a6, uint64_t a7);
+void c_sysv_args_uuppppdu(uint64_t a0, uint64_t a1, struct SysvDD a2, struct SysvDD a3, struct SysvDD a4, struct SysvDD a5, double a6, uint64_t a7) {
+    assert_or_panic(a0 == 1);
+    assert_or_panic(a1 == 2);
+    assert_or_panic(a2.x == 3);
+    assert_or_panic(a2.y == 4);
+    assert_or_panic(a3.x == 5);
+    assert_or_panic(a3.y == 6);
+    assert_or_panic(a4.x == 7);
+    assert_or_panic(a4.y == 8);
+    assert_or_panic(a5.x == 9);
+    assert_or_panic(a5.y == 10);
+    assert_or_panic(a6 == 11);
+    assert_or_panic(a7 == 12);
+}
+void zig_sysv_args_uuuppp(uint64_t a0, uint64_t a1, uint64_t a2, struct SysvDD a3, struct SysvDD a4, struct SysvDD a5);
+void c_sysv_args_uuuppp(uint64_t a0, uint64_t a1, uint64_t a2, struct SysvDD a3, struct SysvDD a4, struct SysvDD a5) {
+    assert_or_panic(a0 == 1);
+    assert_or_panic(a1 == 2);
+    assert_or_panic(a2 == 3);
+    assert_or_panic(a3.x == 4);
+    assert_or_panic(a3.y == 5);
+    assert_or_panic(a4.x == 6);
+    assert_or_panic(a4.y == 7);
+    assert_or_panic(a5.x == 8);
+    assert_or_panic(a5.y == 9);
+}
+void zig_sysv_args_uuuppppdu(uint64_t a0, uint64_t a1, uint64_t a2, struct SysvDD a3, struct SysvDD a4, struct SysvDD a5, struct SysvDD a6, double a7, uint64_t a8);
+void c_sysv_args_uuuppppdu(uint64_t a0, uint64_t a1, uint64_t a2, struct SysvDD a3, struct SysvDD a4, struct SysvDD a5, struct SysvDD a6, double a7, uint64_t a8) {
+    assert_or_panic(a0 == 1);
+    assert_or_panic(a1 == 2);
+    assert_or_panic(a2 == 3);
+    assert_or_panic(a3.x == 4);
+    assert_or_panic(a3.y == 5);
+    assert_or_panic(a4.x == 6);
+    assert_or_panic(a4.y == 7);
+    assert_or_panic(a5.x == 8);
+    assert_or_panic(a5.y == 9);
+    assert_or_panic(a6.x == 10);
+    assert_or_panic(a6.y == 11);
+    assert_or_panic(a7 == 12);
+    assert_or_panic(a8 == 13);
+}
+void zig_sysv_args_uuuuppp(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, struct SysvDD a4, struct SysvDD a5, struct SysvDD a6);
+void c_sysv_args_uuuuppp(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, struct SysvDD a4, struct SysvDD a5, struct SysvDD a6) {
+    assert_or_panic(a0 == 1);
+    assert_or_panic(a1 == 2);
+    assert_or_panic(a2 == 3);
+    assert_or_panic(a3 == 4);
+    assert_or_panic(a4.x == 5);
+    assert_or_panic(a4.y == 6);
+    assert_or_panic(a5.x == 7);
+    assert_or_panic(a5.y == 8);
+    assert_or_panic(a6.x == 9);
+    assert_or_panic(a6.y == 10);
+}
+void zig_sysv_args_uuuuppppdu(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, struct SysvDD a4, struct SysvDD a5, struct SysvDD a6, struct SysvDD a7, double a8, uint64_t a9);
+void c_sysv_args_uuuuppppdu(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, struct SysvDD a4, struct SysvDD a5, struct SysvDD a6, struct SysvDD a7, double a8, uint64_t a9) {
+    assert_or_panic(a0 == 1);
+    assert_or_panic(a1 == 2);
+    assert_or_panic(a2 == 3);
+    assert_or_panic(a3 == 4);
+    assert_or_panic(a4.x == 5);
+    assert_or_panic(a4.y == 6);
+    assert_or_panic(a5.x == 7);
+    assert_or_panic(a5.y == 8);
+    assert_or_panic(a6.x == 9);
+    assert_or_panic(a6.y == 10);
+    assert_or_panic(a7.x == 11);
+    assert_or_panic(a7.y == 12);
+    assert_or_panic(a8 == 13);
+    assert_or_panic(a9 == 14);
+}
+void zig_sysv_args_uuuuuppp(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, struct SysvDD a5, struct SysvDD a6, struct SysvDD a7);
+void c_sysv_args_uuuuuppp(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, struct SysvDD a5, struct SysvDD a6, struct SysvDD a7) {
+    assert_or_panic(a0 == 1);
+    assert_or_panic(a1 == 2);
+    assert_or_panic(a2 == 3);
+    assert_or_panic(a3 == 4);
+    assert_or_panic(a4 == 5);
+    assert_or_panic(a5.x == 6);
+    assert_or_panic(a5.y == 7);
+    assert_or_panic(a6.x == 8);
+    assert_or_panic(a6.y == 9);
+    assert_or_panic(a7.x == 10);
+    assert_or_panic(a7.y == 11);
+}
+void zig_sysv_args_uuuuuppppdu(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, struct SysvDD a5, struct SysvDD a6, struct SysvDD a7, struct SysvDD a8, double a9, uint64_t a10);
+void c_sysv_args_uuuuuppppdu(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, struct SysvDD a5, struct SysvDD a6, struct SysvDD a7, struct SysvDD a8, double a9, uint64_t a10) {
+    assert_or_panic(a0 == 1);
+    assert_or_panic(a1 == 2);
+    assert_or_panic(a2 == 3);
+    assert_or_panic(a3 == 4);
+    assert_or_panic(a4 == 5);
+    assert_or_panic(a5.x == 6);
+    assert_or_panic(a5.y == 7);
+    assert_or_panic(a6.x == 8);
+    assert_or_panic(a6.y == 9);
+    assert_or_panic(a7.x == 10);
+    assert_or_panic(a7.y == 11);
+    assert_or_panic(a8.x == 12);
+    assert_or_panic(a8.y == 13);
+    assert_or_panic(a9 == 14);
+    assert_or_panic(a10 == 15);
+}
+void zig_sysv_args_uuuuuuppp(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, struct SysvDD a6, struct SysvDD a7, struct SysvDD a8);
+void c_sysv_args_uuuuuuppp(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, struct SysvDD a6, struct SysvDD a7, struct SysvDD a8) {
+    assert_or_panic(a0 == 1);
+    assert_or_panic(a1 == 2);
+    assert_or_panic(a2 == 3);
+    assert_or_panic(a3 == 4);
+    assert_or_panic(a4 == 5);
+    assert_or_panic(a5 == 6);
+    assert_or_panic(a6.x == 7);
+    assert_or_panic(a6.y == 8);
+    assert_or_panic(a7.x == 9);
+    assert_or_panic(a7.y == 10);
+    assert_or_panic(a8.x == 11);
+    assert_or_panic(a8.y == 12);
+}
+void zig_sysv_args_uuuuuuppppdu(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, struct SysvDD a6, struct SysvDD a7, struct SysvDD a8, struct SysvDD a9, double a10, uint64_t a11);
+void c_sysv_args_uuuuuuppppdu(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, struct SysvDD a6, struct SysvDD a7, struct SysvDD a8, struct SysvDD a9, double a10, uint64_t a11) {
+    assert_or_panic(a0 == 1);
+    assert_or_panic(a1 == 2);
+    assert_or_panic(a2 == 3);
+    assert_or_panic(a3 == 4);
+    assert_or_panic(a4 == 5);
+    assert_or_panic(a5 == 6);
+    assert_or_panic(a6.x == 7);
+    assert_or_panic(a6.y == 8);
+    assert_or_panic(a7.x == 9);
+    assert_or_panic(a7.y == 10);
+    assert_or_panic(a8.x == 11);
+    assert_or_panic(a8.y == 12);
+    assert_or_panic(a9.x == 13);
+    assert_or_panic(a9.y == 14);
+    assert_or_panic(a10 == 15);
+    assert_or_panic(a11 == 16);
+}
+void zig_sysv_args_pdpp(struct SysvDD a0, double a1, struct SysvDD a2, struct SysvDD a3);
+void c_sysv_args_pdpp(struct SysvDD a0, double a1, struct SysvDD a2, struct SysvDD a3) {
+    assert_or_panic(a0.x == 1);
+    assert_or_panic(a0.y == 2);
+    assert_or_panic(a1 == 3);
+    assert_or_panic(a2.x == 4);
+    assert_or_panic(a2.y == 5);
+    assert_or_panic(a3.x == 6);
+    assert_or_panic(a3.y == 7);
+}
+void zig_sysv_args_ppppp(struct SysvDD a0, struct SysvDD a1, struct SysvDD a2, struct SysvDD a3, struct SysvDD a4);
+void c_sysv_args_ppppp(struct SysvDD a0, struct SysvDD a1, struct SysvDD a2, struct SysvDD a3, struct SysvDD a4) {
+    assert_or_panic(a0.x == 1);
+    assert_or_panic(a0.y == 2);
+    assert_or_panic(a1.x == 3);
+    assert_or_panic(a1.y == 4);
+    assert_or_panic(a2.x == 5);
+    assert_or_panic(a2.y == 6);
+    assert_or_panic(a3.x == 7);
+    assert_or_panic(a3.y == 8);
+    assert_or_panic(a4.x == 9);
+    assert_or_panic(a4.y == 10);
+}
+void zig_sysv_args_ddddddpd(double a0, double a1, double a2, double a3, double a4, double a5, struct SysvDD a6, double a7);
+void c_sysv_args_ddddddpd(double a0, double a1, double a2, double a3, double a4, double a5, struct SysvDD a6, double a7) {
+    assert_or_panic(a0 == 1);
+    assert_or_panic(a1 == 2);
+    assert_or_panic(a2 == 3);
+    assert_or_panic(a3 == 4);
+    assert_or_panic(a4 == 5);
+    assert_or_panic(a5 == 6);
+    assert_or_panic(a6.x == 7);
+    assert_or_panic(a6.y == 8);
+    assert_or_panic(a7 == 9);
+}
+void zig_sysv_args_dddddddpdu(double a0, double a1, double a2, double a3, double a4, double a5, double a6, struct SysvDD a7, double a8, uint64_t a9);
+void c_sysv_args_dddddddpdu(double a0, double a1, double a2, double a3, double a4, double a5, double a6, struct SysvDD a7, double a8, uint64_t a9) {
+    assert_or_panic(a0 == 1);
+    assert_or_panic(a1 == 2);
+    assert_or_panic(a2 == 3);
+    assert_or_panic(a3 == 4);
+    assert_or_panic(a4 == 5);
+    assert_or_panic(a5 == 6);
+    assert_or_panic(a6 == 7);
+    assert_or_panic(a7.x == 8);
+    assert_or_panic(a7.y == 9);
+    assert_or_panic(a8 == 10);
+    assert_or_panic(a9 == 11);
+}
+void zig_sysv_args_ddddddddpu(double a0, double a1, double a2, double a3, double a4, double a5, double a6, double a7, struct SysvDD a8, uint64_t a9);
+void c_sysv_args_ddddddddpu(double a0, double a1, double a2, double a3, double a4, double a5, double a6, double a7, struct SysvDD a8, uint64_t a9) {
+    assert_or_panic(a0 == 1);
+    assert_or_panic(a1 == 2);
+    assert_or_panic(a2 == 3);
+    assert_or_panic(a3 == 4);
+    assert_or_panic(a4 == 5);
+    assert_or_panic(a5 == 6);
+    assert_or_panic(a6 == 7);
+    assert_or_panic(a7 == 8);
+    assert_or_panic(a8.x == 9);
+    assert_or_panic(a8.y == 10);
+    assert_or_panic(a9 == 11);
+}
+void zig_sysv_args_uuuurup(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, struct SysvII a4, uint64_t a5, struct SysvDD a6);
+void c_sysv_args_uuuurup(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, struct SysvII a4, uint64_t a5, struct SysvDD a6) {
+    assert_or_panic(a0 == 1);
+    assert_or_panic(a1 == 2);
+    assert_or_panic(a2 == 3);
+    assert_or_panic(a3 == 4);
+    assert_or_panic(a4.x == 5);
+    assert_or_panic(a4.y == 6);
+    assert_or_panic(a5 == 7);
+    assert_or_panic(a6.x == 8);
+    assert_or_panic(a6.y == 9);
+}
+void zig_sysv_args_uuuuurup(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, struct SysvII a5, uint64_t a6, struct SysvDD a7);
+void c_sysv_args_uuuuurup(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, struct SysvII a5, uint64_t a6, struct SysvDD a7) {
+    assert_or_panic(a0 == 1);
+    assert_or_panic(a1 == 2);
+    assert_or_panic(a2 == 3);
+    assert_or_panic(a3 == 4);
+    assert_or_panic(a4 == 5);
+    assert_or_panic(a5.x == 6);
+    assert_or_panic(a5.y == 7);
+    assert_or_panic(a6 == 8);
+    assert_or_panic(a7.x == 9);
+    assert_or_panic(a7.y == 10);
+}
+void zig_sysv_args_uuuuuurpp(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, struct SysvII a6, struct SysvDD a7, struct SysvDD a8);
+void c_sysv_args_uuuuuurpp(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, struct SysvII a6, struct SysvDD a7, struct SysvDD a8) {
+    assert_or_panic(a0 == 1);
+    assert_or_panic(a1 == 2);
+    assert_or_panic(a2 == 3);
+    assert_or_panic(a3 == 4);
+    assert_or_panic(a4 == 5);
+    assert_or_panic(a5 == 6);
+    assert_or_panic(a6.x == 7);
+    assert_or_panic(a6.y == 8);
+    assert_or_panic(a7.x == 9);
+    assert_or_panic(a7.y == 10);
+    assert_or_panic(a8.x == 11);
+    assert_or_panic(a8.y == 12);
+}
+void zig_sysv_args_uuuuuumpd(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, struct SysvID a6, struct SysvDD a7, double a8);
+void c_sysv_args_uuuuuumpd(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, struct SysvID a6, struct SysvDD a7, double a8) {
+    assert_or_panic(a0 == 1);
+    assert_or_panic(a1 == 2);
+    assert_or_panic(a2 == 3);
+    assert_or_panic(a3 == 4);
+    assert_or_panic(a4 == 5);
+    assert_or_panic(a5 == 6);
+    assert_or_panic(a6.i == 7);
+    assert_or_panic(a6.d == 8);
+    assert_or_panic(a7.x == 9);
+    assert_or_panic(a7.y == 10);
+    assert_or_panic(a8 == 11);
+}
+void zig_sysv_args_uuuuuunpd(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, struct SysvDI a6, struct SysvDD a7, double a8);
+void c_sysv_args_uuuuuunpd(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, struct SysvDI a6, struct SysvDD a7, double a8) {
+    assert_or_panic(a0 == 1);
+    assert_or_panic(a1 == 2);
+    assert_or_panic(a2 == 3);
+    assert_or_panic(a3 == 4);
+    assert_or_panic(a4 == 5);
+    assert_or_panic(a5 == 6);
+    assert_or_panic(a6.d == 7);
+    assert_or_panic(a6.i == 8);
+    assert_or_panic(a7.x == 9);
+    assert_or_panic(a7.y == 10);
+    assert_or_panic(a8 == 11);
+}
+void zig_sysv_args_ppppmruu(struct SysvDD a0, struct SysvDD a1, struct SysvDD a2, struct SysvDD a3, struct SysvID a4, struct SysvII a5, uint64_t a6, uint64_t a7);
+void c_sysv_args_ppppmruu(struct SysvDD a0, struct SysvDD a1, struct SysvDD a2, struct SysvDD a3, struct SysvID a4, struct SysvII a5, uint64_t a6, uint64_t a7) {
+    assert_or_panic(a0.x == 1);
+    assert_or_panic(a0.y == 2);
+    assert_or_panic(a1.x == 3);
+    assert_or_panic(a1.y == 4);
+    assert_or_panic(a2.x == 5);
+    assert_or_panic(a2.y == 6);
+    assert_or_panic(a3.x == 7);
+    assert_or_panic(a3.y == 8);
+    assert_or_panic(a4.i == 9);
+    assert_or_panic(a4.d == 10);
+    assert_or_panic(a5.x == 11);
+    assert_or_panic(a5.y == 12);
+    assert_or_panic(a6 == 13);
+    assert_or_panic(a7 == 14);
+}
+void zig_sysv_args_ppppnuuuuuu(struct SysvDD a0, struct SysvDD a1, struct SysvDD a2, struct SysvDD a3, struct SysvDI a4, uint64_t a5, uint64_t a6, uint64_t a7, uint64_t a8, uint64_t a9, uint64_t a10);
+void c_sysv_args_ppppnuuuuuu(struct SysvDD a0, struct SysvDD a1, struct SysvDD a2, struct SysvDD a3, struct SysvDI a4, uint64_t a5, uint64_t a6, uint64_t a7, uint64_t a8, uint64_t a9, uint64_t a10) {
+    assert_or_panic(a0.x == 1);
+    assert_or_panic(a0.y == 2);
+    assert_or_panic(a1.x == 3);
+    assert_or_panic(a1.y == 4);
+    assert_or_panic(a2.x == 5);
+    assert_or_panic(a2.y == 6);
+    assert_or_panic(a3.x == 7);
+    assert_or_panic(a3.y == 8);
+    assert_or_panic(a4.d == 9);
+    assert_or_panic(a4.i == 10);
+    assert_or_panic(a5 == 11);
+    assert_or_panic(a6 == 12);
+    assert_or_panic(a7 == 13);
+    assert_or_panic(a8 == 14);
+    assert_or_panic(a9 == 15);
+    assert_or_panic(a10 == 16);
+}
+void zig_sysv_args_dddddddmuuuuuu(double a0, double a1, double a2, double a3, double a4, double a5, double a6, struct SysvID a7, uint64_t a8, uint64_t a9, uint64_t a10, uint64_t a11, uint64_t a12, uint64_t a13);
+void c_sysv_args_dddddddmuuuuuu(double a0, double a1, double a2, double a3, double a4, double a5, double a6, struct SysvID a7, uint64_t a8, uint64_t a9, uint64_t a10, uint64_t a11, uint64_t a12, uint64_t a13) {
+    assert_or_panic(a0 == 1);
+    assert_or_panic(a1 == 2);
+    assert_or_panic(a2 == 3);
+    assert_or_panic(a3 == 4);
+    assert_or_panic(a4 == 5);
+    assert_or_panic(a5 == 6);
+    assert_or_panic(a6 == 7);
+    assert_or_panic(a7.i == 8);
+    assert_or_panic(a7.d == 9);
+    assert_or_panic(a8 == 10);
+    assert_or_panic(a9 == 11);
+    assert_or_panic(a10 == 12);
+    assert_or_panic(a11 == 13);
+    assert_or_panic(a12 == 14);
+    assert_or_panic(a13 == 15);
+}
+void zig_sysv_args_mnmnmnmn(struct SysvID a0, struct SysvDI a1, struct SysvID a2, struct SysvDI a3, struct SysvID a4, struct SysvDI a5, struct SysvID a6, struct SysvDI a7);
+void c_sysv_args_mnmnmnmn(struct SysvID a0, struct SysvDI a1, struct SysvID a2, struct SysvDI a3, struct SysvID a4, struct SysvDI a5, struct SysvID a6, struct SysvDI a7) {
+    assert_or_panic(a0.i == 1);
+    assert_or_panic(a0.d == 2);
+    assert_or_panic(a1.d == 3);
+    assert_or_panic(a1.i == 4);
+    assert_or_panic(a2.i == 5);
+    assert_or_panic(a2.d == 6);
+    assert_or_panic(a3.d == 7);
+    assert_or_panic(a3.i == 8);
+    assert_or_panic(a4.i == 9);
+    assert_or_panic(a4.d == 10);
+    assert_or_panic(a5.d == 11);
+    assert_or_panic(a5.i == 12);
+    assert_or_panic(a6.i == 13);
+    assert_or_panic(a6.d == 14);
+    assert_or_panic(a7.d == 15);
+    assert_or_panic(a7.i == 16);
+}
+void zig_sysv_args_mprmpr(struct SysvID a0, struct SysvDD a1, struct SysvII a2, struct SysvID a3, struct SysvDD a4, struct SysvII a5);
+void c_sysv_args_mprmpr(struct SysvID a0, struct SysvDD a1, struct SysvII a2, struct SysvID a3, struct SysvDD a4, struct SysvII a5) {
+    assert_or_panic(a0.i == 1);
+    assert_or_panic(a0.d == 2);
+    assert_or_panic(a1.x == 3);
+    assert_or_panic(a1.y == 4);
+    assert_or_panic(a2.x == 5);
+    assert_or_panic(a2.y == 6);
+    assert_or_panic(a3.i == 7);
+    assert_or_panic(a3.d == 8);
+    assert_or_panic(a4.x == 9);
+    assert_or_panic(a4.y == 10);
+    assert_or_panic(a5.x == 11);
+    assert_or_panic(a5.y == 12);
+}
+void zig_sysv_args_uuuuiud(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, __int128 a4, uint64_t a5, double a6);
+void c_sysv_args_uuuuiud(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, __int128 a4, uint64_t a5, double a6) {
+    assert_or_panic(a0 == 1);
+    assert_or_panic(a1 == 2);
+    assert_or_panic(a2 == 3);
+    assert_or_panic(a3 == 4);
+    assert_or_panic(a4 == ((__int128)5 << 64 | 105));
+    assert_or_panic(a5 == 6);
+    assert_or_panic(a6 == 7);
+}
+void zig_sysv_args_uuuuuiud(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, __int128 a5, uint64_t a6, double a7);
+void c_sysv_args_uuuuuiud(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, __int128 a5, uint64_t a6, double a7) {
+    assert_or_panic(a0 == 1);
+    assert_or_panic(a1 == 2);
+    assert_or_panic(a2 == 3);
+    assert_or_panic(a3 == 4);
+    assert_or_panic(a4 == 5);
+    assert_or_panic(a5 == ((__int128)6 << 64 | 106));
+    assert_or_panic(a6 == 7);
+    assert_or_panic(a7 == 8);
+}
+void zig_sysv_args_uuuuuuiud(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, __int128 a6, uint64_t a7, double a8);
+void c_sysv_args_uuuuuuiud(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, __int128 a6, uint64_t a7, double a8) {
+    assert_or_panic(a0 == 1);
+    assert_or_panic(a1 == 2);
+    assert_or_panic(a2 == 3);
+    assert_or_panic(a3 == 4);
+    assert_or_panic(a4 == 5);
+    assert_or_panic(a5 == 6);
+    assert_or_panic(a6 == ((__int128)7 << 64 | 107));
+    assert_or_panic(a7 == 8);
+    assert_or_panic(a8 == 9);
+}
+void zig_sysv_args_uuuuqud(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, struct SysvI128 a4, uint64_t a5, double a6);
+void c_sysv_args_uuuuqud(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, struct SysvI128 a4, uint64_t a5, double a6) {
+    assert_or_panic(a0 == 1);
+    assert_or_panic(a1 == 2);
+    assert_or_panic(a2 == 3);
+    assert_or_panic(a3 == 4);
+    assert_or_panic(a4.value == ((__int128)5 << 64 | 105));
+    assert_or_panic(a5 == 6);
+    assert_or_panic(a6 == 7);
+}
+void zig_sysv_args_uuuuuqud(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, struct SysvI128 a5, uint64_t a6, double a7);
+void c_sysv_args_uuuuuqud(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, struct SysvI128 a5, uint64_t a6, double a7) {
+    assert_or_panic(a0 == 1);
+    assert_or_panic(a1 == 2);
+    assert_or_panic(a2 == 3);
+    assert_or_panic(a3 == 4);
+    assert_or_panic(a4 == 5);
+    assert_or_panic(a5.value == ((__int128)6 << 64 | 106));
+    assert_or_panic(a6 == 7);
+    assert_or_panic(a7 == 8);
+}
+void zig_sysv_args_uuuuuuuqud(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, struct SysvI128 a7, uint64_t a8, double a9);
+void c_sysv_args_uuuuuuuqud(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, struct SysvI128 a7, uint64_t a8, double a9) {
+    assert_or_panic(a0 == 1);
+    assert_or_panic(a1 == 2);
+    assert_or_panic(a2 == 3);
+    assert_or_panic(a3 == 4);
+    assert_or_panic(a4 == 5);
+    assert_or_panic(a5 == 6);
+    assert_or_panic(a6 == 7);
+    assert_or_panic(a7.value == ((__int128)8 << 64 | 108));
+    assert_or_panic(a8 == 9);
+    assert_or_panic(a9 == 10);
+}
+void zig_sysv_args_dduuuuuiud(double a0, double a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, __int128 a7, uint64_t a8, double a9);
+void c_sysv_args_dduuuuuiud(double a0, double a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, __int128 a7, uint64_t a8, double a9) {
+    assert_or_panic(a0 == 1);
+    assert_or_panic(a1 == 2);
+    assert_or_panic(a2 == 3);
+    assert_or_panic(a3 == 4);
+    assert_or_panic(a4 == 5);
+    assert_or_panic(a5 == 6);
+    assert_or_panic(a6 == 7);
+    assert_or_panic(a7 == ((__int128)8 << 64 | 108));
+    assert_or_panic(a8 == 9);
+    assert_or_panic(a9 == 10);
+}
+void zig_sysv_args_fffff(struct SysvFFF a0, struct SysvFFF a1, struct SysvFFF a2, struct SysvFFF a3, struct SysvFFF a4);
+void c_sysv_args_fffff(struct SysvFFF a0, struct SysvFFF a1, struct SysvFFF a2, struct SysvFFF a3, struct SysvFFF a4) {
+    assert_or_panic(a0.x == 1);
+    assert_or_panic(a0.y == 2);
+    assert_or_panic(a0.z == 3);
+    assert_or_panic(a1.x == 4);
+    assert_or_panic(a1.y == 5);
+    assert_or_panic(a1.z == 6);
+    assert_or_panic(a2.x == 7);
+    assert_or_panic(a2.y == 8);
+    assert_or_panic(a2.z == 9);
+    assert_or_panic(a3.x == 10);
+    assert_or_panic(a3.y == 11);
+    assert_or_panic(a3.z == 12);
+    assert_or_panic(a4.x == 13);
+    assert_or_panic(a4.y == 14);
+    assert_or_panic(a4.z == 15);
+}
+void zig_sysv_args_dddddddfd(double a0, double a1, double a2, double a3, double a4, double a5, double a6, struct SysvFFF a7, double a8);
+void c_sysv_args_dddddddfd(double a0, double a1, double a2, double a3, double a4, double a5, double a6, struct SysvFFF a7, double a8) {
+    assert_or_panic(a0 == 1);
+    assert_or_panic(a1 == 2);
+    assert_or_panic(a2 == 3);
+    assert_or_panic(a3 == 4);
+    assert_or_panic(a4 == 5);
+    assert_or_panic(a5 == 6);
+    assert_or_panic(a6 == 7);
+    assert_or_panic(a7.x == 8);
+    assert_or_panic(a7.y == 9);
+    assert_or_panic(a7.z == 10);
+    assert_or_panic(a8 == 11);
+}
+void zig_sysv_args_uuuuuuod(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, struct SysvAligned a6, double a7);
+void c_sysv_args_uuuuuuod(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, struct SysvAligned a6, double a7) {
+    assert_or_panic(a0 == 1);
+    assert_or_panic(a1 == 2);
+    assert_or_panic(a2 == 3);
+    assert_or_panic(a3 == 4);
+    assert_or_panic(a4 == 5);
+    assert_or_panic(a5 == 6);
+    assert_or_panic(a6.value == 7);
+    assert_or_panic(a7 == 8);
+}
+void zig_sysv_args_uuuuuuuod(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, struct SysvAligned a7, double a8);
+void c_sysv_args_uuuuuuuod(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, struct SysvAligned a7, double a8) {
+    assert_or_panic(a0 == 1);
+    assert_or_panic(a1 == 2);
+    assert_or_panic(a2 == 3);
+    assert_or_panic(a3 == 4);
+    assert_or_panic(a4 == 5);
+    assert_or_panic(a5 == 6);
+    assert_or_panic(a6 == 7);
+    assert_or_panic(a7.value == 8);
+    assert_or_panic(a8 == 9);
+}
+void zig_sysv_args_xppppd(SysvVec a0, struct SysvDD a1, struct SysvDD a2, struct SysvDD a3, struct SysvDD a4, double a5);
+void c_sysv_args_xppppd(SysvVec a0, struct SysvDD a1, struct SysvDD a2, struct SysvDD a3, struct SysvDD a4, double a5) {
+    assert_or_panic(a0[0] == 1);
+    assert_or_panic(a0[1] == 2);
+    assert_or_panic(a1.x == 3);
+    assert_or_panic(a1.y == 4);
+    assert_or_panic(a2.x == 5);
+    assert_or_panic(a2.y == 6);
+    assert_or_panic(a3.x == 7);
+    assert_or_panic(a3.y == 8);
+    assert_or_panic(a4.x == 9);
+    assert_or_panic(a4.y == 10);
+    assert_or_panic(a5 == 11);
+}
+void zig_sysv_args_uuxpppx(uint64_t a0, uint64_t a1, SysvVec a2, struct SysvDD a3, struct SysvDD a4, struct SysvDD a5, SysvVec a6);
+void c_sysv_args_uuxpppx(uint64_t a0, uint64_t a1, SysvVec a2, struct SysvDD a3, struct SysvDD a4, struct SysvDD a5, SysvVec a6) {
+    assert_or_panic(a0 == 1);
+    assert_or_panic(a1 == 2);
+    assert_or_panic(a2[0] == 3);
+    assert_or_panic(a2[1] == 4);
+    assert_or_panic(a3.x == 5);
+    assert_or_panic(a3.y == 6);
+    assert_or_panic(a4.x == 7);
+    assert_or_panic(a4.y == 8);
+    assert_or_panic(a5.x == 9);
+    assert_or_panic(a5.y == 10);
+    assert_or_panic(a6[0] == 11);
+    assert_or_panic(a6[1] == 12);
+}
+void zig_sysv_args_xxxxxxxpx(SysvVec a0, SysvVec a1, SysvVec a2, SysvVec a3, SysvVec a4, SysvVec a5, SysvVec a6, struct SysvDD a7, SysvVec a8);
+void c_sysv_args_xxxxxxxpx(SysvVec a0, SysvVec a1, SysvVec a2, SysvVec a3, SysvVec a4, SysvVec a5, SysvVec a6, struct SysvDD a7, SysvVec a8) {
+    assert_or_panic(a0[0] == 1);
+    assert_or_panic(a0[1] == 2);
+    assert_or_panic(a1[0] == 3);
+    assert_or_panic(a1[1] == 4);
+    assert_or_panic(a2[0] == 5);
+    assert_or_panic(a2[1] == 6);
+    assert_or_panic(a3[0] == 7);
+    assert_or_panic(a3[1] == 8);
+    assert_or_panic(a4[0] == 9);
+    assert_or_panic(a4[1] == 10);
+    assert_or_panic(a5[0] == 11);
+    assert_or_panic(a5[1] == 12);
+    assert_or_panic(a6[0] == 13);
+    assert_or_panic(a6[1] == 14);
+    assert_or_panic(a7.x == 15);
+    assert_or_panic(a7.y == 16);
+    assert_or_panic(a8[0] == 17);
+    assert_or_panic(a8[1] == 18);
+}
+void zig_sysv_args_ubpppp(uint64_t a0, struct SysvBig a1, struct SysvDD a2, struct SysvDD a3, struct SysvDD a4, struct SysvDD a5);
+void c_sysv_args_ubpppp(uint64_t a0, struct SysvBig a1, struct SysvDD a2, struct SysvDD a3, struct SysvDD a4, struct SysvDD a5) {
+    assert_or_panic(a0 == 1);
+    assert_or_panic(a1.a == 2);
+    assert_or_panic(a1.b == 3);
+    assert_or_panic(a1.c == 4);
+    assert_or_panic(a2.x == 5);
+    assert_or_panic(a2.y == 6);
+    assert_or_panic(a3.x == 7);
+    assert_or_panic(a3.y == 8);
+    assert_or_panic(a4.x == 9);
+    assert_or_panic(a4.y == 10);
+    assert_or_panic(a5.x == 11);
+    assert_or_panic(a5.y == 12);
+}
+struct SysvBig zig_sysv_args_sret_ppp(struct SysvDD a0, struct SysvDD a1, struct SysvDD a2);
+struct SysvBig c_sysv_args_sret_ppp(struct SysvDD a0, struct SysvDD a1, struct SysvDD a2) {
+    assert_or_panic(a0.x == 1);
+    assert_or_panic(a0.y == 2);
+    assert_or_panic(a1.x == 3);
+    assert_or_panic(a1.y == 4);
+    assert_or_panic(a2.x == 5);
+    assert_or_panic(a2.y == 6);
+    return (struct SysvBig){1, 2, 3};
+}
+struct SysvBig zig_sysv_args_sret_uppp(uint64_t a0, struct SysvDD a1, struct SysvDD a2, struct SysvDD a3);
+struct SysvBig c_sysv_args_sret_uppp(uint64_t a0, struct SysvDD a1, struct SysvDD a2, struct SysvDD a3) {
+    assert_or_panic(a0 == 1);
+    assert_or_panic(a1.x == 2);
+    assert_or_panic(a1.y == 3);
+    assert_or_panic(a2.x == 4);
+    assert_or_panic(a2.y == 5);
+    assert_or_panic(a3.x == 6);
+    assert_or_panic(a3.y == 7);
+    return (struct SysvBig){1, 2, 3};
+}
+struct SysvBig zig_sysv_args_sret_uuppp(uint64_t a0, uint64_t a1, struct SysvDD a2, struct SysvDD a3, struct SysvDD a4);
+struct SysvBig c_sysv_args_sret_uuppp(uint64_t a0, uint64_t a1, struct SysvDD a2, struct SysvDD a3, struct SysvDD a4) {
+    assert_or_panic(a0 == 1);
+    assert_or_panic(a1 == 2);
+    assert_or_panic(a2.x == 3);
+    assert_or_panic(a2.y == 4);
+    assert_or_panic(a3.x == 5);
+    assert_or_panic(a3.y == 6);
+    assert_or_panic(a4.x == 7);
+    assert_or_panic(a4.y == 8);
+    return (struct SysvBig){1, 2, 3};
+}
+struct SysvBig zig_sysv_args_sret_uuuppp(uint64_t a0, uint64_t a1, uint64_t a2, struct SysvDD a3, struct SysvDD a4, struct SysvDD a5);
+struct SysvBig c_sysv_args_sret_uuuppp(uint64_t a0, uint64_t a1, uint64_t a2, struct SysvDD a3, struct SysvDD a4, struct SysvDD a5) {
+    assert_or_panic(a0 == 1);
+    assert_or_panic(a1 == 2);
+    assert_or_panic(a2 == 3);
+    assert_or_panic(a3.x == 4);
+    assert_or_panic(a3.y == 5);
+    assert_or_panic(a4.x == 6);
+    assert_or_panic(a4.y == 7);
+    assert_or_panic(a5.x == 8);
+    assert_or_panic(a5.y == 9);
+    return (struct SysvBig){1, 2, 3};
+}
+struct SysvBig zig_sysv_args_sret_uuuuppp(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, struct SysvDD a4, struct SysvDD a5, struct SysvDD a6);
+struct SysvBig c_sysv_args_sret_uuuuppp(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, struct SysvDD a4, struct SysvDD a5, struct SysvDD a6) {
+    assert_or_panic(a0 == 1);
+    assert_or_panic(a1 == 2);
+    assert_or_panic(a2 == 3);
+    assert_or_panic(a3 == 4);
+    assert_or_panic(a4.x == 5);
+    assert_or_panic(a4.y == 6);
+    assert_or_panic(a5.x == 7);
+    assert_or_panic(a5.y == 8);
+    assert_or_panic(a6.x == 9);
+    assert_or_panic(a6.y == 10);
+    return (struct SysvBig){1, 2, 3};
+}
+struct SysvBig zig_sysv_args_sret_uuuuuppp(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, struct SysvDD a5, struct SysvDD a6, struct SysvDD a7);
+struct SysvBig c_sysv_args_sret_uuuuuppp(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, struct SysvDD a5, struct SysvDD a6, struct SysvDD a7) {
+    assert_or_panic(a0 == 1);
+    assert_or_panic(a1 == 2);
+    assert_or_panic(a2 == 3);
+    assert_or_panic(a3 == 4);
+    assert_or_panic(a4 == 5);
+    assert_or_panic(a5.x == 6);
+    assert_or_panic(a5.y == 7);
+    assert_or_panic(a6.x == 8);
+    assert_or_panic(a6.y == 9);
+    assert_or_panic(a7.x == 10);
+    assert_or_panic(a7.y == 11);
+    return (struct SysvBig){1, 2, 3};
+}
+struct SysvBig zig_sysv_args_sret_uuuuuuppp(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, struct SysvDD a6, struct SysvDD a7, struct SysvDD a8);
+struct SysvBig c_sysv_args_sret_uuuuuuppp(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, struct SysvDD a6, struct SysvDD a7, struct SysvDD a8) {
+    assert_or_panic(a0 == 1);
+    assert_or_panic(a1 == 2);
+    assert_or_panic(a2 == 3);
+    assert_or_panic(a3 == 4);
+    assert_or_panic(a4 == 5);
+    assert_or_panic(a5 == 6);
+    assert_or_panic(a6.x == 7);
+    assert_or_panic(a6.y == 8);
+    assert_or_panic(a7.x == 9);
+    assert_or_panic(a7.y == 10);
+    assert_or_panic(a8.x == 11);
+    assert_or_panic(a8.y == 12);
+    return (struct SysvBig){1, 2, 3};
+}
+struct SysvBig zig_sysv_args_sret_pppp(struct SysvDD a0, struct SysvDD a1, struct SysvDD a2, struct SysvDD a3);
+struct SysvBig c_sysv_args_sret_pppp(struct SysvDD a0, struct SysvDD a1, struct SysvDD a2, struct SysvDD a3) {
+    assert_or_panic(a0.x == 1);
+    assert_or_panic(a0.y == 2);
+    assert_or_panic(a1.x == 3);
+    assert_or_panic(a1.y == 4);
+    assert_or_panic(a2.x == 5);
+    assert_or_panic(a2.y == 6);
+    assert_or_panic(a3.x == 7);
+    assert_or_panic(a3.y == 8);
+    return (struct SysvBig){1, 2, 3};
+}
+struct SysvBig zig_sysv_args_sret_uuuru(uint64_t a0, uint64_t a1, uint64_t a2, struct SysvII a3, uint64_t a4);
+struct SysvBig c_sysv_args_sret_uuuru(uint64_t a0, uint64_t a1, uint64_t a2, struct SysvII a3, uint64_t a4) {
+    assert_or_panic(a0 == 1);
+    assert_or_panic(a1 == 2);
+    assert_or_panic(a2 == 3);
+    assert_or_panic(a3.x == 4);
+    assert_or_panic(a3.y == 5);
+    assert_or_panic(a4 == 6);
+    return (struct SysvBig){1, 2, 3};
+}
+struct SysvBig zig_sysv_args_sret_uuuuru(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, struct SysvII a4, uint64_t a5);
+struct SysvBig c_sysv_args_sret_uuuuru(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, struct SysvII a4, uint64_t a5) {
+    assert_or_panic(a0 == 1);
+    assert_or_panic(a1 == 2);
+    assert_or_panic(a2 == 3);
+    assert_or_panic(a3 == 4);
+    assert_or_panic(a4.x == 5);
+    assert_or_panic(a4.y == 6);
+    assert_or_panic(a5 == 7);
+    return (struct SysvBig){1, 2, 3};
+}
+struct SysvBig zig_sysv_args_sret_uuuuuru(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, struct SysvII a5, uint64_t a6);
+struct SysvBig c_sysv_args_sret_uuuuuru(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, struct SysvII a5, uint64_t a6) {
+    assert_or_panic(a0 == 1);
+    assert_or_panic(a1 == 2);
+    assert_or_panic(a2 == 3);
+    assert_or_panic(a3 == 4);
+    assert_or_panic(a4 == 5);
+    assert_or_panic(a5.x == 6);
+    assert_or_panic(a5.y == 7);
+    assert_or_panic(a6 == 8);
+    return (struct SysvBig){1, 2, 3};
+}
+struct SysvBig zig_sysv_args_sret_uuuuumu(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, struct SysvID a5, uint64_t a6);
+struct SysvBig c_sysv_args_sret_uuuuumu(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, struct SysvID a5, uint64_t a6) {
+    assert_or_panic(a0 == 1);
+    assert_or_panic(a1 == 2);
+    assert_or_panic(a2 == 3);
+    assert_or_panic(a3 == 4);
+    assert_or_panic(a4 == 5);
+    assert_or_panic(a5.i == 6);
+    assert_or_panic(a5.d == 7);
+    assert_or_panic(a6 == 8);
+    return (struct SysvBig){1, 2, 3};
+}
+struct SysvBig zig_sysv_args_sret_uuuiud(uint64_t a0, uint64_t a1, uint64_t a2, __int128 a3, uint64_t a4, double a5);
+struct SysvBig c_sysv_args_sret_uuuiud(uint64_t a0, uint64_t a1, uint64_t a2, __int128 a3, uint64_t a4, double a5) {
+    assert_or_panic(a0 == 1);
+    assert_or_panic(a1 == 2);
+    assert_or_panic(a2 == 3);
+    assert_or_panic(a3 == ((__int128)4 << 64 | 104));
+    assert_or_panic(a4 == 5);
+    assert_or_panic(a5 == 6);
+    return (struct SysvBig){1, 2, 3};
+}
+struct SysvBig zig_sysv_args_sret_uuuuiud(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, __int128 a4, uint64_t a5, double a6);
+struct SysvBig c_sysv_args_sret_uuuuiud(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, __int128 a4, uint64_t a5, double a6) {
+    assert_or_panic(a0 == 1);
+    assert_or_panic(a1 == 2);
+    assert_or_panic(a2 == 3);
+    assert_or_panic(a3 == 4);
+    assert_or_panic(a4 == ((__int128)5 << 64 | 105));
+    assert_or_panic(a5 == 6);
+    assert_or_panic(a6 == 7);
+    return (struct SysvBig){1, 2, 3};
+}
+struct SysvBig zig_sysv_args_sret_uuuuuiud(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, __int128 a5, uint64_t a6, double a7);
+struct SysvBig c_sysv_args_sret_uuuuuiud(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, __int128 a5, uint64_t a6, double a7) {
+    assert_or_panic(a0 == 1);
+    assert_or_panic(a1 == 2);
+    assert_or_panic(a2 == 3);
+    assert_or_panic(a3 == 4);
+    assert_or_panic(a4 == 5);
+    assert_or_panic(a5 == ((__int128)6 << 64 | 106));
+    assert_or_panic(a6 == 7);
+    assert_or_panic(a7 == 8);
+    return (struct SysvBig){1, 2, 3};
+}
+struct SysvBig zig_sysv_args_sret_mnmnmnmn(struct SysvID a0, struct SysvDI a1, struct SysvID a2, struct SysvDI a3, struct SysvID a4, struct SysvDI a5, struct SysvID a6, struct SysvDI a7);
+struct SysvBig c_sysv_args_sret_mnmnmnmn(struct SysvID a0, struct SysvDI a1, struct SysvID a2, struct SysvDI a3, struct SysvID a4, struct SysvDI a5, struct SysvID a6, struct SysvDI a7) {
+    assert_or_panic(a0.i == 1);
+    assert_or_panic(a0.d == 2);
+    assert_or_panic(a1.d == 3);
+    assert_or_panic(a1.i == 4);
+    assert_or_panic(a2.i == 5);
+    assert_or_panic(a2.d == 6);
+    assert_or_panic(a3.d == 7);
+    assert_or_panic(a3.i == 8);
+    assert_or_panic(a4.i == 9);
+    assert_or_panic(a4.d == 10);
+    assert_or_panic(a5.d == 11);
+    assert_or_panic(a5.i == 12);
+    assert_or_panic(a6.i == 13);
+    assert_or_panic(a6.d == 14);
+    assert_or_panic(a7.d == 15);
+    assert_or_panic(a7.i == 16);
+    return (struct SysvBig){1, 2, 3};
+}
+struct SysvBig zig_sysv_args_sret_uuuuuod(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, struct SysvAligned a5, double a6);
+struct SysvBig c_sysv_args_sret_uuuuuod(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, struct SysvAligned a5, double a6) {
+    assert_or_panic(a0 == 1);
+    assert_or_panic(a1 == 2);
+    assert_or_panic(a2 == 3);
+    assert_or_panic(a3 == 4);
+    assert_or_panic(a4 == 5);
+    assert_or_panic(a5.value == 6);
+    assert_or_panic(a6 == 7);
+    return (struct SysvBig){1, 2, 3};
+}
+void c_sysv_varargs_upp(uint64_t a0, ...) {
+    va_list args;
+    va_start(args, a0);
+    assert_or_panic(a0 == 1);
+    struct SysvDD a1 = va_arg(args, struct SysvDD);
+    assert_or_panic(a1.x == 2);
+    assert_or_panic(a1.y == 3);
+    struct SysvDD a2 = va_arg(args, struct SysvDD);
+    assert_or_panic(a2.x == 4);
+    assert_or_panic(a2.y == 5);
+    va_end(args);
+}
+void c_sysv_varargs_uppppdu(uint64_t a0, ...) {
+    va_list args;
+    va_start(args, a0);
+    assert_or_panic(a0 == 1);
+    struct SysvDD a1 = va_arg(args, struct SysvDD);
+    assert_or_panic(a1.x == 2);
+    assert_or_panic(a1.y == 3);
+    struct SysvDD a2 = va_arg(args, struct SysvDD);
+    assert_or_panic(a2.x == 4);
+    assert_or_panic(a2.y == 5);
+    struct SysvDD a3 = va_arg(args, struct SysvDD);
+    assert_or_panic(a3.x == 6);
+    assert_or_panic(a3.y == 7);
+    struct SysvDD a4 = va_arg(args, struct SysvDD);
+    assert_or_panic(a4.x == 8);
+    assert_or_panic(a4.y == 9);
+    double a5 = va_arg(args, double);
+    assert_or_panic(a5 == 10);
+    uint64_t a6 = va_arg(args, uint64_t);
+    assert_or_panic(a6 == 11);
+    va_end(args);
+}
+void c_sysv_varargs_uuupppp(uint64_t a0, ...) {
+    va_list args;
+    va_start(args, a0);
+    assert_or_panic(a0 == 1);
+    uint64_t a1 = va_arg(args, uint64_t);
+    assert_or_panic(a1 == 2);
+    uint64_t a2 = va_arg(args, uint64_t);
+    assert_or_panic(a2 == 3);
+    struct SysvDD a3 = va_arg(args, struct SysvDD);
+    assert_or_panic(a3.x == 4);
+    assert_or_panic(a3.y == 5);
+    struct SysvDD a4 = va_arg(args, struct SysvDD);
+    assert_or_panic(a4.x == 6);
+    assert_or_panic(a4.y == 7);
+    struct SysvDD a5 = va_arg(args, struct SysvDD);
+    assert_or_panic(a5.x == 8);
+    assert_or_panic(a5.y == 9);
+    struct SysvDD a6 = va_arg(args, struct SysvDD);
+    assert_or_panic(a6.x == 10);
+    assert_or_panic(a6.y == 11);
+    va_end(args);
+}
+void c_sysv_varargs_uuuuuurpp(uint64_t a0, ...) {
+    va_list args;
+    va_start(args, a0);
+    assert_or_panic(a0 == 1);
+    uint64_t a1 = va_arg(args, uint64_t);
+    assert_or_panic(a1 == 2);
+    uint64_t a2 = va_arg(args, uint64_t);
+    assert_or_panic(a2 == 3);
+    uint64_t a3 = va_arg(args, uint64_t);
+    assert_or_panic(a3 == 4);
+    uint64_t a4 = va_arg(args, uint64_t);
+    assert_or_panic(a4 == 5);
+    uint64_t a5 = va_arg(args, uint64_t);
+    assert_or_panic(a5 == 6);
+    struct SysvII a6 = va_arg(args, struct SysvII);
+    assert_or_panic(a6.x == 7);
+    assert_or_panic(a6.y == 8);
+    struct SysvDD a7 = va_arg(args, struct SysvDD);
+    assert_or_panic(a7.x == 9);
+    assert_or_panic(a7.y == 10);
+    struct SysvDD a8 = va_arg(args, struct SysvDD);
+    assert_or_panic(a8.x == 11);
+    assert_or_panic(a8.y == 12);
+    va_end(args);
+}
+void c_sysv_varargs_ubpppp(uint64_t a0, ...) {
+    va_list args;
+    va_start(args, a0);
+    assert_or_panic(a0 == 1);
+    struct SysvBig a1 = va_arg(args, struct SysvBig);
+    assert_or_panic(a1.a == 2);
+    assert_or_panic(a1.b == 3);
+    assert_or_panic(a1.c == 4);
+    struct SysvDD a2 = va_arg(args, struct SysvDD);
+    assert_or_panic(a2.x == 5);
+    assert_or_panic(a2.y == 6);
+    struct SysvDD a3 = va_arg(args, struct SysvDD);
+    assert_or_panic(a3.x == 7);
+    assert_or_panic(a3.y == 8);
+    struct SysvDD a4 = va_arg(args, struct SysvDD);
+    assert_or_panic(a4.x == 9);
+    assert_or_panic(a4.y == 10);
+    struct SysvDD a5 = va_arg(args, struct SysvDD);
+    assert_or_panic(a5.x == 11);
+    assert_or_panic(a5.y == 12);
+    va_end(args);
+}
+void c_sysv_varargs_ummmmmmu(uint64_t a0, ...) {
+    va_list args;
+    va_start(args, a0);
+    assert_or_panic(a0 == 1);
+    struct SysvID a1 = va_arg(args, struct SysvID);
+    assert_or_panic(a1.i == 2);
+    assert_or_panic(a1.d == 3);
+    struct SysvID a2 = va_arg(args, struct SysvID);
+    assert_or_panic(a2.i == 4);
+    assert_or_panic(a2.d == 5);
+    struct SysvID a3 = va_arg(args, struct SysvID);
+    assert_or_panic(a3.i == 6);
+    assert_or_panic(a3.d == 7);
+    struct SysvID a4 = va_arg(args, struct SysvID);
+    assert_or_panic(a4.i == 8);
+    assert_or_panic(a4.d == 9);
+    struct SysvID a5 = va_arg(args, struct SysvID);
+    assert_or_panic(a5.i == 10);
+    assert_or_panic(a5.d == 11);
+    struct SysvID a6 = va_arg(args, struct SysvID);
+    assert_or_panic(a6.i == 12);
+    assert_or_panic(a6.d == 13);
+    uint64_t a7 = va_arg(args, uint64_t);
+    assert_or_panic(a7 == 14);
+    va_end(args);
+}
+void c_sysv_varargs_uuuuiud(uint64_t a0, ...) {
+    va_list args;
+    va_start(args, a0);
+    assert_or_panic(a0 == 1);
+    uint64_t a1 = va_arg(args, uint64_t);
+    assert_or_panic(a1 == 2);
+    uint64_t a2 = va_arg(args, uint64_t);
+    assert_or_panic(a2 == 3);
+    uint64_t a3 = va_arg(args, uint64_t);
+    assert_or_panic(a3 == 4);
+    __int128 a4 = va_arg(args, __int128);
+    assert_or_panic(a4 == ((__int128)5 << 64 | 105));
+    uint64_t a5 = va_arg(args, uint64_t);
+    assert_or_panic(a5 == 6);
+    double a6 = va_arg(args, double);
+    assert_or_panic(a6 == 7);
+    va_end(args);
+}
+void c_sysv_varargs_uuuuuiud(uint64_t a0, ...) {
+    va_list args;
+    va_start(args, a0);
+    assert_or_panic(a0 == 1);
+    uint64_t a1 = va_arg(args, uint64_t);
+    assert_or_panic(a1 == 2);
+    uint64_t a2 = va_arg(args, uint64_t);
+    assert_or_panic(a2 == 3);
+    uint64_t a3 = va_arg(args, uint64_t);
+    assert_or_panic(a3 == 4);
+    uint64_t a4 = va_arg(args, uint64_t);
+    assert_or_panic(a4 == 5);
+    __int128 a5 = va_arg(args, __int128);
+    assert_or_panic(a5 == ((__int128)6 << 64 | 106));
+    uint64_t a6 = va_arg(args, uint64_t);
+    assert_or_panic(a6 == 7);
+    double a7 = va_arg(args, double);
+    assert_or_panic(a7 == 8);
+    va_end(args);
+}
+void c_sysv_varargs_ppppmruu(struct SysvDD a0, ...) {
+    va_list args;
+    va_start(args, a0);
+    assert_or_panic(a0.x == 1);
+    assert_or_panic(a0.y == 2);
+    struct SysvDD a1 = va_arg(args, struct SysvDD);
+    assert_or_panic(a1.x == 3);
+    assert_or_panic(a1.y == 4);
+    struct SysvDD a2 = va_arg(args, struct SysvDD);
+    assert_or_panic(a2.x == 5);
+    assert_or_panic(a2.y == 6);
+    struct SysvDD a3 = va_arg(args, struct SysvDD);
+    assert_or_panic(a3.x == 7);
+    assert_or_panic(a3.y == 8);
+    struct SysvID a4 = va_arg(args, struct SysvID);
+    assert_or_panic(a4.i == 9);
+    assert_or_panic(a4.d == 10);
+    struct SysvII a5 = va_arg(args, struct SysvII);
+    assert_or_panic(a5.x == 11);
+    assert_or_panic(a5.y == 12);
+    uint64_t a6 = va_arg(args, uint64_t);
+    assert_or_panic(a6 == 13);
+    uint64_t a7 = va_arg(args, uint64_t);
+    assert_or_panic(a7 == 14);
+    va_end(args);
+}
+
+void c_sysv_args_call_zig(void) {
+    zig_sysv_args_ppp((struct SysvDD){1, 2}, (struct SysvDD){3, 4}, (struct SysvDD){5, 6});
+    zig_sysv_args_ppppdu((struct SysvDD){1, 2}, (struct SysvDD){3, 4}, (struct SysvDD){5, 6}, (struct SysvDD){7, 8}, 9, 10);
+    zig_sysv_args_uppp(1, (struct SysvDD){2, 3}, (struct SysvDD){4, 5}, (struct SysvDD){6, 7});
+    zig_sysv_args_uppppdu(1, (struct SysvDD){2, 3}, (struct SysvDD){4, 5}, (struct SysvDD){6, 7}, (struct SysvDD){8, 9}, 10, 11);
+    zig_sysv_args_uuppp(1, 2, (struct SysvDD){3, 4}, (struct SysvDD){5, 6}, (struct SysvDD){7, 8});
+    zig_sysv_args_uuppppdu(1, 2, (struct SysvDD){3, 4}, (struct SysvDD){5, 6}, (struct SysvDD){7, 8}, (struct SysvDD){9, 10}, 11, 12);
+    zig_sysv_args_uuuppp(1, 2, 3, (struct SysvDD){4, 5}, (struct SysvDD){6, 7}, (struct SysvDD){8, 9});
+    zig_sysv_args_uuuppppdu(1, 2, 3, (struct SysvDD){4, 5}, (struct SysvDD){6, 7}, (struct SysvDD){8, 9}, (struct SysvDD){10, 11}, 12, 13);
+    zig_sysv_args_uuuuppp(1, 2, 3, 4, (struct SysvDD){5, 6}, (struct SysvDD){7, 8}, (struct SysvDD){9, 10});
+    zig_sysv_args_uuuuppppdu(1, 2, 3, 4, (struct SysvDD){5, 6}, (struct SysvDD){7, 8}, (struct SysvDD){9, 10}, (struct SysvDD){11, 12}, 13, 14);
+    zig_sysv_args_uuuuuppp(1, 2, 3, 4, 5, (struct SysvDD){6, 7}, (struct SysvDD){8, 9}, (struct SysvDD){10, 11});
+    zig_sysv_args_uuuuuppppdu(1, 2, 3, 4, 5, (struct SysvDD){6, 7}, (struct SysvDD){8, 9}, (struct SysvDD){10, 11}, (struct SysvDD){12, 13}, 14, 15);
+    zig_sysv_args_uuuuuuppp(1, 2, 3, 4, 5, 6, (struct SysvDD){7, 8}, (struct SysvDD){9, 10}, (struct SysvDD){11, 12});
+    zig_sysv_args_uuuuuuppppdu(1, 2, 3, 4, 5, 6, (struct SysvDD){7, 8}, (struct SysvDD){9, 10}, (struct SysvDD){11, 12}, (struct SysvDD){13, 14}, 15, 16);
+    zig_sysv_args_pdpp((struct SysvDD){1, 2}, 3, (struct SysvDD){4, 5}, (struct SysvDD){6, 7});
+    zig_sysv_args_ppppp((struct SysvDD){1, 2}, (struct SysvDD){3, 4}, (struct SysvDD){5, 6}, (struct SysvDD){7, 8}, (struct SysvDD){9, 10});
+    zig_sysv_args_ddddddpd(1, 2, 3, 4, 5, 6, (struct SysvDD){7, 8}, 9);
+    zig_sysv_args_dddddddpdu(1, 2, 3, 4, 5, 6, 7, (struct SysvDD){8, 9}, 10, 11);
+    zig_sysv_args_ddddddddpu(1, 2, 3, 4, 5, 6, 7, 8, (struct SysvDD){9, 10}, 11);
+    zig_sysv_args_uuuurup(1, 2, 3, 4, (struct SysvII){5, 6}, 7, (struct SysvDD){8, 9});
+    zig_sysv_args_uuuuurup(1, 2, 3, 4, 5, (struct SysvII){6, 7}, 8, (struct SysvDD){9, 10});
+    zig_sysv_args_uuuuuurpp(1, 2, 3, 4, 5, 6, (struct SysvII){7, 8}, (struct SysvDD){9, 10}, (struct SysvDD){11, 12});
+    zig_sysv_args_uuuuuumpd(1, 2, 3, 4, 5, 6, (struct SysvID){7, 8}, (struct SysvDD){9, 10}, 11);
+    zig_sysv_args_uuuuuunpd(1, 2, 3, 4, 5, 6, (struct SysvDI){7, 8}, (struct SysvDD){9, 10}, 11);
+    zig_sysv_args_ppppmruu((struct SysvDD){1, 2}, (struct SysvDD){3, 4}, (struct SysvDD){5, 6}, (struct SysvDD){7, 8}, (struct SysvID){9, 10}, (struct SysvII){11, 12}, 13, 14);
+    zig_sysv_args_ppppnuuuuuu((struct SysvDD){1, 2}, (struct SysvDD){3, 4}, (struct SysvDD){5, 6}, (struct SysvDD){7, 8}, (struct SysvDI){9, 10}, 11, 12, 13, 14, 15, 16);
+    zig_sysv_args_dddddddmuuuuuu(1, 2, 3, 4, 5, 6, 7, (struct SysvID){8, 9}, 10, 11, 12, 13, 14, 15);
+    zig_sysv_args_mnmnmnmn((struct SysvID){1, 2}, (struct SysvDI){3, 4}, (struct SysvID){5, 6}, (struct SysvDI){7, 8}, (struct SysvID){9, 10}, (struct SysvDI){11, 12}, (struct SysvID){13, 14}, (struct SysvDI){15, 16});
+    zig_sysv_args_mprmpr((struct SysvID){1, 2}, (struct SysvDD){3, 4}, (struct SysvII){5, 6}, (struct SysvID){7, 8}, (struct SysvDD){9, 10}, (struct SysvII){11, 12});
+    zig_sysv_args_uuuuiud(1, 2, 3, 4, ((__int128)5 << 64 | 105), 6, 7);
+    zig_sysv_args_uuuuuiud(1, 2, 3, 4, 5, ((__int128)6 << 64 | 106), 7, 8);
+    zig_sysv_args_uuuuuuiud(1, 2, 3, 4, 5, 6, ((__int128)7 << 64 | 107), 8, 9);
+    zig_sysv_args_uuuuqud(1, 2, 3, 4, (struct SysvI128){((__int128)5 << 64 | 105)}, 6, 7);
+    zig_sysv_args_uuuuuqud(1, 2, 3, 4, 5, (struct SysvI128){((__int128)6 << 64 | 106)}, 7, 8);
+    zig_sysv_args_uuuuuuuqud(1, 2, 3, 4, 5, 6, 7, (struct SysvI128){((__int128)8 << 64 | 108)}, 9, 10);
+    zig_sysv_args_dduuuuuiud(1, 2, 3, 4, 5, 6, 7, ((__int128)8 << 64 | 108), 9, 10);
+    zig_sysv_args_fffff((struct SysvFFF){1, 2, 3}, (struct SysvFFF){4, 5, 6}, (struct SysvFFF){7, 8, 9}, (struct SysvFFF){10, 11, 12}, (struct SysvFFF){13, 14, 15});
+    zig_sysv_args_dddddddfd(1, 2, 3, 4, 5, 6, 7, (struct SysvFFF){8, 9, 10}, 11);
+    zig_sysv_args_uuuuuuod(1, 2, 3, 4, 5, 6, (struct SysvAligned){7}, 8);
+    zig_sysv_args_uuuuuuuod(1, 2, 3, 4, 5, 6, 7, (struct SysvAligned){8}, 9);
+    zig_sysv_args_xppppd((SysvVec){1, 2}, (struct SysvDD){3, 4}, (struct SysvDD){5, 6}, (struct SysvDD){7, 8}, (struct SysvDD){9, 10}, 11);
+    zig_sysv_args_uuxpppx(1, 2, (SysvVec){3, 4}, (struct SysvDD){5, 6}, (struct SysvDD){7, 8}, (struct SysvDD){9, 10}, (SysvVec){11, 12});
+    zig_sysv_args_xxxxxxxpx((SysvVec){1, 2}, (SysvVec){3, 4}, (SysvVec){5, 6}, (SysvVec){7, 8}, (SysvVec){9, 10}, (SysvVec){11, 12}, (SysvVec){13, 14}, (struct SysvDD){15, 16}, (SysvVec){17, 18});
+    zig_sysv_args_ubpppp(1, (struct SysvBig){2, 3, 4}, (struct SysvDD){5, 6}, (struct SysvDD){7, 8}, (struct SysvDD){9, 10}, (struct SysvDD){11, 12});
+    assert_sysv_big(zig_sysv_args_sret_ppp((struct SysvDD){1, 2}, (struct SysvDD){3, 4}, (struct SysvDD){5, 6}));
+    assert_sysv_big(zig_sysv_args_sret_uppp(1, (struct SysvDD){2, 3}, (struct SysvDD){4, 5}, (struct SysvDD){6, 7}));
+    assert_sysv_big(zig_sysv_args_sret_uuppp(1, 2, (struct SysvDD){3, 4}, (struct SysvDD){5, 6}, (struct SysvDD){7, 8}));
+    assert_sysv_big(zig_sysv_args_sret_uuuppp(1, 2, 3, (struct SysvDD){4, 5}, (struct SysvDD){6, 7}, (struct SysvDD){8, 9}));
+    assert_sysv_big(zig_sysv_args_sret_uuuuppp(1, 2, 3, 4, (struct SysvDD){5, 6}, (struct SysvDD){7, 8}, (struct SysvDD){9, 10}));
+    assert_sysv_big(zig_sysv_args_sret_uuuuuppp(1, 2, 3, 4, 5, (struct SysvDD){6, 7}, (struct SysvDD){8, 9}, (struct SysvDD){10, 11}));
+    assert_sysv_big(zig_sysv_args_sret_uuuuuuppp(1, 2, 3, 4, 5, 6, (struct SysvDD){7, 8}, (struct SysvDD){9, 10}, (struct SysvDD){11, 12}));
+    assert_sysv_big(zig_sysv_args_sret_pppp((struct SysvDD){1, 2}, (struct SysvDD){3, 4}, (struct SysvDD){5, 6}, (struct SysvDD){7, 8}));
+    assert_sysv_big(zig_sysv_args_sret_uuuru(1, 2, 3, (struct SysvII){4, 5}, 6));
+    assert_sysv_big(zig_sysv_args_sret_uuuuru(1, 2, 3, 4, (struct SysvII){5, 6}, 7));
+    assert_sysv_big(zig_sysv_args_sret_uuuuuru(1, 2, 3, 4, 5, (struct SysvII){6, 7}, 8));
+    assert_sysv_big(zig_sysv_args_sret_uuuuumu(1, 2, 3, 4, 5, (struct SysvID){6, 7}, 8));
+    assert_sysv_big(zig_sysv_args_sret_uuuiud(1, 2, 3, ((__int128)4 << 64 | 104), 5, 6));
+    assert_sysv_big(zig_sysv_args_sret_uuuuiud(1, 2, 3, 4, ((__int128)5 << 64 | 105), 6, 7));
+    assert_sysv_big(zig_sysv_args_sret_uuuuuiud(1, 2, 3, 4, 5, ((__int128)6 << 64 | 106), 7, 8));
+    assert_sysv_big(zig_sysv_args_sret_mnmnmnmn((struct SysvID){1, 2}, (struct SysvDI){3, 4}, (struct SysvID){5, 6}, (struct SysvDI){7, 8}, (struct SysvID){9, 10}, (struct SysvDI){11, 12}, (struct SysvID){13, 14}, (struct SysvDI){15, 16}));
+    assert_sysv_big(zig_sysv_args_sret_uuuuuod(1, 2, 3, 4, 5, (struct SysvAligned){6}, 7));
+}
+
+void zig_sysv_varargs(uint64_t a0, struct SysvDD a1, struct SysvDD a2, struct SysvDD a3, ...);
+void c_sysv_varargs_call_zig(void) {
+    zig_sysv_varargs(1, (struct SysvDD){2, 3}, (struct SysvDD){4, 5}, (struct SysvDD){6, 7}, 8.0, UINT64_C(9), 10.0, 11.0, UINT64_C(12));
+}
+#endif

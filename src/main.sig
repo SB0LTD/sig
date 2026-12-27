@@ -75,13 +75,13 @@ var stdout_buffer: [4096]u8 align(std.heap.page_size_min) = undefined;
 pub const @"bad O(N)" = void;
 
 const normal_usage =
-    \\Usage: zig [command] [options]
+    \\Usage: sig [command] [options]
     \\
     \\Commands:
     \\
-    \\  build            Build project from build.zig
+    \\  build            Build project from build.sig
     \\  fetch            Copy a package into global cache and print its hash
-    \\  init             Initialize a Zig package in the current directory
+    \\  init             Initialize a Sig package in the current directory
     \\
     \\  build-exe        Create executable from source or object files
     \\  build-lib        Create library from source or object files
@@ -91,19 +91,19 @@ const normal_usage =
     \\  run              Create executable and run immediately
     \\
     \\  ast-check        Look for simple compile errors in any set of files
-    \\  fmt              Reformat Zig source into canonical form
+    \\  fmt              Reformat Sig source into canonical form
     \\  reduce           Minimize a bug report
-    \\  translate-c      Convert C code to Zig code
+    \\  translate-c      Convert C code to Sig code
     \\
     \\  ar               Combine object files into static archive
-    \\  cc               Use Zig as a drop-in C compiler
-    \\  c++              Use Zig as a drop-in C++ compiler
-    \\  dlltool          Use Zig as a drop-in dlltool.exe
-    \\  lib              Use Zig as a drop-in lib.exe
+    \\  cc               Use Sig as a drop-in C compiler
+    \\  c++              Use Sig as a drop-in C++ compiler
+    \\  dlltool          Use Sig as a drop-in dlltool.exe
+    \\  lib              Use Sig as a drop-in lib.exe
     \\  objcopy          Manipulate executables and relocatables
     \\  objdump          Print information about executables and relocatables
-    \\  ranlib           Use Zig as a drop-in ranlib
-    \\  rc               Use Zig as a drop-in rc.exe
+    \\  ranlib           Use Sig as a drop-in ranlib
+    \\  rc               Use Sig as a drop-in rc.exe
     \\
     \\  env              Print lib path, std path, cache directory, and version
     \\  help             Print this help and exit
@@ -535,12 +535,12 @@ fn mainArgs(
 }
 
 const compile_usage =
-    \\Usage: zig build-exe   [options] [files]
-    \\       zig build-lib   [options] [files]
-    \\       zig build-obj   [options] [files]
-    \\       zig test        [options] [files]
-    \\       zig run         [options] [files] [-- [args]]
-    \\       zig translate-c [options] [file]
+    \\Usage: sig build-exe   [options] [files]
+    \\       sig build-lib   [options] [files]
+    \\       sig build-obj   [options] [files]
+    \\       sig test        [options] [files]
+    \\       sig run         [options] [files] [-- [args]]
+    \\       sig translate-c [options] [file]
     \\
     \\Supported file types:
     \\                         .zig    Zig source code
@@ -5920,7 +5920,7 @@ fn parseCodeModel(arg: []const u8) std.lang.CodeModel {
 }
 
 const usage_ast_check =
-    \\Usage: zig ast-check [file]
+    \\Usage: sig ast-check [file]
     \\
     \\    Given a .zig source file or .zon file, reports any compile errors
     \\    that can be ascertained on the basis of the source code alone,

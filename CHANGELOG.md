@@ -4,6 +4,70 @@ All notable changes to Sig are documented here.
 
 Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both the Sig version and the upstream Zig language-base version: `sig-X.Y.Z-zigA.B.C.<sha>`.
 
+## [0.6.15] — Structs by Value on x86-64, Optimize Mode per Step
+
+Bug-fix release for silent wrong results, with build-runner additions. Rebuild
+anything compiled with the LLVM backend that passes structs by value to or from
+C on x86-64 Linux, macOS or BSD, that passes 16-byte aligned structs to or from
+C on ARM64, or that uses float `@mod` with a negative divisor.
+
+### Added
+- `sig build`: a compile step's own `optimize` and `target` count. Both fields
+  existed and were ignored; every program took the build's `-Doptimize` and
+  `-Dtarget`. A step that sets neither still follows the build, and test steps
+  still compile in Debug.
+- CI runs the C ABI and behavior tests through the LLVM backend in every
+  optimize mode, and builds the projects that `sig init` creates.
+
+### Changed
+- `sig build`: one step or module can have 256 imports (was 64), and a build
+  over the limit names the step, its count and the limit. Before, it stopped
+  with a bare `CapacityExceeded`.
+- README rewritten: what Sig is, how to install it and a first program. The
+  release notes it carried are all in this file. It no longer says that
+  allocator use in a `.sig` file is a compile error, or that `.zig` files
+  compile unchanged: neither is true of the compiler.
+
+### Fixed
+- `sig init` works again. The template asked for a build API that no longer
+  exists and a file it did not ship. It now creates a program, a module with
+  tests and a `build.sig` that connects the Sig library; `--minimal` creates a
+  `build.sig` that builds.
+- LLVM backend, x86-64 Linux/macOS/BSD: structs passed by value to or from C
+  could arrive with garbage. The six integer registers' limit was applied to
+  integer and floating point arguments added together, so for example the third
+  `struct { double x, y; }` after two integers was looked for on the stack while
+  C had put it in registers. Both directions were affected, in every optimize
+  mode that uses LLVM. Registers of the two kinds are now counted separately,
+  and the hidden return pointer counts as an integer one.
+- LLVM backend: a struct that has to be passed in memory to a variadic C
+  function was passed as a pointer instead.
+- LLVM backend, ARM64: a 16-byte struct aligned to 16 bytes could arrive with
+  garbage when passed to or from C after an odd number of integers. C skips a
+  register to start it at an even one; Sig did not. PowerPC64 had the same
+  fault. Port of upstream Zig `a6e5656401`.
+- Float `@mod` with a negative divisor gave the remainder instead: `@mod(5.5,
+  -3.0)` was 2.5, not -0.5. At run time this affected the LLVM backend; at
+  compile time, every backend. Port of upstream Zig `961d5c8c5b`, plus a fix of
+  Sig's own for compile time.
+- LLVM backend: copying a constant with a nested struct or union whose field has
+  a lowered alignment (`u16 align(1)`), or an array of unions with trailing
+  padding, gave wrong bytes. Port of upstream Zig `bca1cc3eef`.
+- `@mulAdd` on processors without the hardware instruction returned NaN for some
+  valid inputs and rounded others twice. Port of upstream Zig `ea7667f5a5`.
+- `slice[start..][0..len]`: when `start + len` wrapped around, the bounds check
+  of the safe modes passed. It is now an integer overflow panic. Port of
+  upstream Zig `60f9649756`.
+- `std.crypto.ff`: stricter overflow checks when converting to and from integers
+  and bytes. Port of upstream Zig `20af0e10a1`.
+- `std.Io.Reader`: a very large length no longer overflows in `discardAll`,
+  `fill` and `streamExactPreserve`. Port of upstream Zig `79aba0d08a`.
+- `sig --help` names `sig` and `build.sig`, not `zig` and `build.zig`.
+- The upstream sync works again, after failing since 17 September. It collects
+  Zig's commits on the branch `sig-sync/upstream` for review and stops at a real
+  conflict. Before, a conflict replaced Sig's file with Zig's on master.
+- `sig build test-c-abi` pointed at a file that no longer exists.
+
 ## [0.6.14] — LLVM Backend: Signed to Unsigned Integer Casts
 
 Bug-fix release for silent wrong results. Rebuild anything compiled with the

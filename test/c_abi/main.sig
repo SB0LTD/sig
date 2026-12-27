@@ -104,6 +104,38 @@ export fn zig_struct_u128(a: U128) void {
     expect(a.value == 0xfffffffffffffffc) catch @panic("test failure: zig_struct_u128");
 }
 
+const AlignedIntUnion = extern union {
+    value: i128,
+    words: [2]u64,
+};
+const aligned_int_value: i128 = 0x123456789abcdef0_fedcba9876543210;
+
+extern fn c_aligned_int_struct(i64, i64, i64, i64, i64, I128, i64) I128;
+extern fn c_aligned_int_union(i64, i64, i64, i64, i64, AlignedIntUnion, i64) AlignedIntUnion;
+extern fn c_check_aligned_int_arguments() void;
+
+test "16-aligned integer aggregates after an odd number of registers" {
+    if (!have_i128) return error.SkipZigTest;
+
+    const s = c_aligned_int_struct(1, 2, 3, 4, 5, .{ .value = aligned_int_value }, 6);
+    try expectEqual(aligned_int_value, s.value);
+    const u = c_aligned_int_union(1, 2, 3, 4, 5, .{ .value = aligned_int_value }, 6);
+    try expectEqual(aligned_int_value, u.value);
+    c_check_aligned_int_arguments();
+}
+
+export fn zig_aligned_int_struct(a: i64, b: i64, c: i64, d: i64, e: i64, s: I128, tail: i64) I128 {
+    expect(a == 1 and b == 2 and c == 3 and d == 4 and e == 5 and tail == 6) catch @panic("bad integer arguments");
+    expectEqual(aligned_int_value, s.value) catch @panic("bad aligned struct argument");
+    return s;
+}
+
+export fn zig_aligned_int_union(a: i64, b: i64, c: i64, d: i64, e: i64, u: AlignedIntUnion, tail: i64) AlignedIntUnion {
+    expect(a == 1 and b == 2 and c == 3 and d == 4 and e == 5 and tail == 6) catch @panic("bad integer arguments");
+    expectEqual(aligned_int_value, u.value) catch @panic("bad aligned union argument");
+    return u;
+}
+
 // On windows x64, the first 4 are passed via registers, others on the stack.
 extern fn c_five_floats(f32, f32, f32, f32, f32) void;
 
@@ -18060,4 +18092,964 @@ test "preserve_none calling convention" {
     };
     try expect(static.c_preserve_none(41) == 42);
     static.c_preserve_none_check();
+}
+
+const SysvDD = extern struct { x: f64, y: f64 };
+const SysvID = extern struct { i: u64, d: f64 };
+const SysvDI = extern struct { d: f64, i: u64 };
+const SysvII = extern struct { x: u64, y: u64 };
+const SysvFFF = extern struct { x: f32, y: f32, z: f32 };
+const SysvI128 = extern struct { value: i128 };
+const SysvAligned = extern struct { value: u64 align(16) };
+const SysvBig = extern struct { a: u64, b: u64, c: u64 };
+const SysvVec = @Vector(2, f64);
+
+/// Each letter of a function name is the type of one parameter:
+///   u: `u64`, d: `f64`, i: `i128`, x: `SysvVec`, p: `SysvDD`, m: `SysvID`, n: `SysvDI`,
+///   r: `SysvII`, f: `SysvFFF`, q: `SysvI128`, o: `SysvAligned`, b: `SysvBig`.
+/// Every scalar is numbered in order, so that a misplaced one is noticed.
+const sysv_args = struct {
+    extern fn c_sysv_args_call_zig() void;
+    extern fn c_sysv_varargs_call_zig() void;
+    extern fn c_sysv_args_ppp(a0: SysvDD, a1: SysvDD, a2: SysvDD) void;
+    export fn zig_sysv_args_ppp(a0: SysvDD, a1: SysvDD, a2: SysvDD) void {
+        expect(a0.x == 1) catch @panic("test failure: ppp a0.x");
+        expect(a0.y == 2) catch @panic("test failure: ppp a0.y");
+        expect(a1.x == 3) catch @panic("test failure: ppp a1.x");
+        expect(a1.y == 4) catch @panic("test failure: ppp a1.y");
+        expect(a2.x == 5) catch @panic("test failure: ppp a2.x");
+        expect(a2.y == 6) catch @panic("test failure: ppp a2.y");
+    }
+    extern fn c_sysv_args_ppppdu(a0: SysvDD, a1: SysvDD, a2: SysvDD, a3: SysvDD, a4: f64, a5: u64) void;
+    export fn zig_sysv_args_ppppdu(a0: SysvDD, a1: SysvDD, a2: SysvDD, a3: SysvDD, a4: f64, a5: u64) void {
+        expect(a0.x == 1) catch @panic("test failure: ppppdu a0.x");
+        expect(a0.y == 2) catch @panic("test failure: ppppdu a0.y");
+        expect(a1.x == 3) catch @panic("test failure: ppppdu a1.x");
+        expect(a1.y == 4) catch @panic("test failure: ppppdu a1.y");
+        expect(a2.x == 5) catch @panic("test failure: ppppdu a2.x");
+        expect(a2.y == 6) catch @panic("test failure: ppppdu a2.y");
+        expect(a3.x == 7) catch @panic("test failure: ppppdu a3.x");
+        expect(a3.y == 8) catch @panic("test failure: ppppdu a3.y");
+        expect(a4 == 9) catch @panic("test failure: ppppdu a4");
+        expect(a5 == 10) catch @panic("test failure: ppppdu a5");
+    }
+    extern fn c_sysv_args_uppp(a0: u64, a1: SysvDD, a2: SysvDD, a3: SysvDD) void;
+    export fn zig_sysv_args_uppp(a0: u64, a1: SysvDD, a2: SysvDD, a3: SysvDD) void {
+        expect(a0 == 1) catch @panic("test failure: uppp a0");
+        expect(a1.x == 2) catch @panic("test failure: uppp a1.x");
+        expect(a1.y == 3) catch @panic("test failure: uppp a1.y");
+        expect(a2.x == 4) catch @panic("test failure: uppp a2.x");
+        expect(a2.y == 5) catch @panic("test failure: uppp a2.y");
+        expect(a3.x == 6) catch @panic("test failure: uppp a3.x");
+        expect(a3.y == 7) catch @panic("test failure: uppp a3.y");
+    }
+    extern fn c_sysv_args_uppppdu(a0: u64, a1: SysvDD, a2: SysvDD, a3: SysvDD, a4: SysvDD, a5: f64, a6: u64) void;
+    export fn zig_sysv_args_uppppdu(a0: u64, a1: SysvDD, a2: SysvDD, a3: SysvDD, a4: SysvDD, a5: f64, a6: u64) void {
+        expect(a0 == 1) catch @panic("test failure: uppppdu a0");
+        expect(a1.x == 2) catch @panic("test failure: uppppdu a1.x");
+        expect(a1.y == 3) catch @panic("test failure: uppppdu a1.y");
+        expect(a2.x == 4) catch @panic("test failure: uppppdu a2.x");
+        expect(a2.y == 5) catch @panic("test failure: uppppdu a2.y");
+        expect(a3.x == 6) catch @panic("test failure: uppppdu a3.x");
+        expect(a3.y == 7) catch @panic("test failure: uppppdu a3.y");
+        expect(a4.x == 8) catch @panic("test failure: uppppdu a4.x");
+        expect(a4.y == 9) catch @panic("test failure: uppppdu a4.y");
+        expect(a5 == 10) catch @panic("test failure: uppppdu a5");
+        expect(a6 == 11) catch @panic("test failure: uppppdu a6");
+    }
+    extern fn c_sysv_args_uuppp(a0: u64, a1: u64, a2: SysvDD, a3: SysvDD, a4: SysvDD) void;
+    export fn zig_sysv_args_uuppp(a0: u64, a1: u64, a2: SysvDD, a3: SysvDD, a4: SysvDD) void {
+        expect(a0 == 1) catch @panic("test failure: uuppp a0");
+        expect(a1 == 2) catch @panic("test failure: uuppp a1");
+        expect(a2.x == 3) catch @panic("test failure: uuppp a2.x");
+        expect(a2.y == 4) catch @panic("test failure: uuppp a2.y");
+        expect(a3.x == 5) catch @panic("test failure: uuppp a3.x");
+        expect(a3.y == 6) catch @panic("test failure: uuppp a3.y");
+        expect(a4.x == 7) catch @panic("test failure: uuppp a4.x");
+        expect(a4.y == 8) catch @panic("test failure: uuppp a4.y");
+    }
+    extern fn c_sysv_args_uuppppdu(a0: u64, a1: u64, a2: SysvDD, a3: SysvDD, a4: SysvDD, a5: SysvDD, a6: f64, a7: u64) void;
+    export fn zig_sysv_args_uuppppdu(a0: u64, a1: u64, a2: SysvDD, a3: SysvDD, a4: SysvDD, a5: SysvDD, a6: f64, a7: u64) void {
+        expect(a0 == 1) catch @panic("test failure: uuppppdu a0");
+        expect(a1 == 2) catch @panic("test failure: uuppppdu a1");
+        expect(a2.x == 3) catch @panic("test failure: uuppppdu a2.x");
+        expect(a2.y == 4) catch @panic("test failure: uuppppdu a2.y");
+        expect(a3.x == 5) catch @panic("test failure: uuppppdu a3.x");
+        expect(a3.y == 6) catch @panic("test failure: uuppppdu a3.y");
+        expect(a4.x == 7) catch @panic("test failure: uuppppdu a4.x");
+        expect(a4.y == 8) catch @panic("test failure: uuppppdu a4.y");
+        expect(a5.x == 9) catch @panic("test failure: uuppppdu a5.x");
+        expect(a5.y == 10) catch @panic("test failure: uuppppdu a5.y");
+        expect(a6 == 11) catch @panic("test failure: uuppppdu a6");
+        expect(a7 == 12) catch @panic("test failure: uuppppdu a7");
+    }
+    extern fn c_sysv_args_uuuppp(a0: u64, a1: u64, a2: u64, a3: SysvDD, a4: SysvDD, a5: SysvDD) void;
+    export fn zig_sysv_args_uuuppp(a0: u64, a1: u64, a2: u64, a3: SysvDD, a4: SysvDD, a5: SysvDD) void {
+        expect(a0 == 1) catch @panic("test failure: uuuppp a0");
+        expect(a1 == 2) catch @panic("test failure: uuuppp a1");
+        expect(a2 == 3) catch @panic("test failure: uuuppp a2");
+        expect(a3.x == 4) catch @panic("test failure: uuuppp a3.x");
+        expect(a3.y == 5) catch @panic("test failure: uuuppp a3.y");
+        expect(a4.x == 6) catch @panic("test failure: uuuppp a4.x");
+        expect(a4.y == 7) catch @panic("test failure: uuuppp a4.y");
+        expect(a5.x == 8) catch @panic("test failure: uuuppp a5.x");
+        expect(a5.y == 9) catch @panic("test failure: uuuppp a5.y");
+    }
+    extern fn c_sysv_args_uuuppppdu(a0: u64, a1: u64, a2: u64, a3: SysvDD, a4: SysvDD, a5: SysvDD, a6: SysvDD, a7: f64, a8: u64) void;
+    export fn zig_sysv_args_uuuppppdu(a0: u64, a1: u64, a2: u64, a3: SysvDD, a4: SysvDD, a5: SysvDD, a6: SysvDD, a7: f64, a8: u64) void {
+        expect(a0 == 1) catch @panic("test failure: uuuppppdu a0");
+        expect(a1 == 2) catch @panic("test failure: uuuppppdu a1");
+        expect(a2 == 3) catch @panic("test failure: uuuppppdu a2");
+        expect(a3.x == 4) catch @panic("test failure: uuuppppdu a3.x");
+        expect(a3.y == 5) catch @panic("test failure: uuuppppdu a3.y");
+        expect(a4.x == 6) catch @panic("test failure: uuuppppdu a4.x");
+        expect(a4.y == 7) catch @panic("test failure: uuuppppdu a4.y");
+        expect(a5.x == 8) catch @panic("test failure: uuuppppdu a5.x");
+        expect(a5.y == 9) catch @panic("test failure: uuuppppdu a5.y");
+        expect(a6.x == 10) catch @panic("test failure: uuuppppdu a6.x");
+        expect(a6.y == 11) catch @panic("test failure: uuuppppdu a6.y");
+        expect(a7 == 12) catch @panic("test failure: uuuppppdu a7");
+        expect(a8 == 13) catch @panic("test failure: uuuppppdu a8");
+    }
+    extern fn c_sysv_args_uuuuppp(a0: u64, a1: u64, a2: u64, a3: u64, a4: SysvDD, a5: SysvDD, a6: SysvDD) void;
+    export fn zig_sysv_args_uuuuppp(a0: u64, a1: u64, a2: u64, a3: u64, a4: SysvDD, a5: SysvDD, a6: SysvDD) void {
+        expect(a0 == 1) catch @panic("test failure: uuuuppp a0");
+        expect(a1 == 2) catch @panic("test failure: uuuuppp a1");
+        expect(a2 == 3) catch @panic("test failure: uuuuppp a2");
+        expect(a3 == 4) catch @panic("test failure: uuuuppp a3");
+        expect(a4.x == 5) catch @panic("test failure: uuuuppp a4.x");
+        expect(a4.y == 6) catch @panic("test failure: uuuuppp a4.y");
+        expect(a5.x == 7) catch @panic("test failure: uuuuppp a5.x");
+        expect(a5.y == 8) catch @panic("test failure: uuuuppp a5.y");
+        expect(a6.x == 9) catch @panic("test failure: uuuuppp a6.x");
+        expect(a6.y == 10) catch @panic("test failure: uuuuppp a6.y");
+    }
+    extern fn c_sysv_args_uuuuppppdu(a0: u64, a1: u64, a2: u64, a3: u64, a4: SysvDD, a5: SysvDD, a6: SysvDD, a7: SysvDD, a8: f64, a9: u64) void;
+    export fn zig_sysv_args_uuuuppppdu(a0: u64, a1: u64, a2: u64, a3: u64, a4: SysvDD, a5: SysvDD, a6: SysvDD, a7: SysvDD, a8: f64, a9: u64) void {
+        expect(a0 == 1) catch @panic("test failure: uuuuppppdu a0");
+        expect(a1 == 2) catch @panic("test failure: uuuuppppdu a1");
+        expect(a2 == 3) catch @panic("test failure: uuuuppppdu a2");
+        expect(a3 == 4) catch @panic("test failure: uuuuppppdu a3");
+        expect(a4.x == 5) catch @panic("test failure: uuuuppppdu a4.x");
+        expect(a4.y == 6) catch @panic("test failure: uuuuppppdu a4.y");
+        expect(a5.x == 7) catch @panic("test failure: uuuuppppdu a5.x");
+        expect(a5.y == 8) catch @panic("test failure: uuuuppppdu a5.y");
+        expect(a6.x == 9) catch @panic("test failure: uuuuppppdu a6.x");
+        expect(a6.y == 10) catch @panic("test failure: uuuuppppdu a6.y");
+        expect(a7.x == 11) catch @panic("test failure: uuuuppppdu a7.x");
+        expect(a7.y == 12) catch @panic("test failure: uuuuppppdu a7.y");
+        expect(a8 == 13) catch @panic("test failure: uuuuppppdu a8");
+        expect(a9 == 14) catch @panic("test failure: uuuuppppdu a9");
+    }
+    extern fn c_sysv_args_uuuuuppp(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: SysvDD, a6: SysvDD, a7: SysvDD) void;
+    export fn zig_sysv_args_uuuuuppp(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: SysvDD, a6: SysvDD, a7: SysvDD) void {
+        expect(a0 == 1) catch @panic("test failure: uuuuuppp a0");
+        expect(a1 == 2) catch @panic("test failure: uuuuuppp a1");
+        expect(a2 == 3) catch @panic("test failure: uuuuuppp a2");
+        expect(a3 == 4) catch @panic("test failure: uuuuuppp a3");
+        expect(a4 == 5) catch @panic("test failure: uuuuuppp a4");
+        expect(a5.x == 6) catch @panic("test failure: uuuuuppp a5.x");
+        expect(a5.y == 7) catch @panic("test failure: uuuuuppp a5.y");
+        expect(a6.x == 8) catch @panic("test failure: uuuuuppp a6.x");
+        expect(a6.y == 9) catch @panic("test failure: uuuuuppp a6.y");
+        expect(a7.x == 10) catch @panic("test failure: uuuuuppp a7.x");
+        expect(a7.y == 11) catch @panic("test failure: uuuuuppp a7.y");
+    }
+    extern fn c_sysv_args_uuuuuppppdu(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: SysvDD, a6: SysvDD, a7: SysvDD, a8: SysvDD, a9: f64, a10: u64) void;
+    export fn zig_sysv_args_uuuuuppppdu(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: SysvDD, a6: SysvDD, a7: SysvDD, a8: SysvDD, a9: f64, a10: u64) void {
+        expect(a0 == 1) catch @panic("test failure: uuuuuppppdu a0");
+        expect(a1 == 2) catch @panic("test failure: uuuuuppppdu a1");
+        expect(a2 == 3) catch @panic("test failure: uuuuuppppdu a2");
+        expect(a3 == 4) catch @panic("test failure: uuuuuppppdu a3");
+        expect(a4 == 5) catch @panic("test failure: uuuuuppppdu a4");
+        expect(a5.x == 6) catch @panic("test failure: uuuuuppppdu a5.x");
+        expect(a5.y == 7) catch @panic("test failure: uuuuuppppdu a5.y");
+        expect(a6.x == 8) catch @panic("test failure: uuuuuppppdu a6.x");
+        expect(a6.y == 9) catch @panic("test failure: uuuuuppppdu a6.y");
+        expect(a7.x == 10) catch @panic("test failure: uuuuuppppdu a7.x");
+        expect(a7.y == 11) catch @panic("test failure: uuuuuppppdu a7.y");
+        expect(a8.x == 12) catch @panic("test failure: uuuuuppppdu a8.x");
+        expect(a8.y == 13) catch @panic("test failure: uuuuuppppdu a8.y");
+        expect(a9 == 14) catch @panic("test failure: uuuuuppppdu a9");
+        expect(a10 == 15) catch @panic("test failure: uuuuuppppdu a10");
+    }
+    extern fn c_sysv_args_uuuuuuppp(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: SysvDD, a7: SysvDD, a8: SysvDD) void;
+    export fn zig_sysv_args_uuuuuuppp(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: SysvDD, a7: SysvDD, a8: SysvDD) void {
+        expect(a0 == 1) catch @panic("test failure: uuuuuuppp a0");
+        expect(a1 == 2) catch @panic("test failure: uuuuuuppp a1");
+        expect(a2 == 3) catch @panic("test failure: uuuuuuppp a2");
+        expect(a3 == 4) catch @panic("test failure: uuuuuuppp a3");
+        expect(a4 == 5) catch @panic("test failure: uuuuuuppp a4");
+        expect(a5 == 6) catch @panic("test failure: uuuuuuppp a5");
+        expect(a6.x == 7) catch @panic("test failure: uuuuuuppp a6.x");
+        expect(a6.y == 8) catch @panic("test failure: uuuuuuppp a6.y");
+        expect(a7.x == 9) catch @panic("test failure: uuuuuuppp a7.x");
+        expect(a7.y == 10) catch @panic("test failure: uuuuuuppp a7.y");
+        expect(a8.x == 11) catch @panic("test failure: uuuuuuppp a8.x");
+        expect(a8.y == 12) catch @panic("test failure: uuuuuuppp a8.y");
+    }
+    extern fn c_sysv_args_uuuuuuppppdu(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: SysvDD, a7: SysvDD, a8: SysvDD, a9: SysvDD, a10: f64, a11: u64) void;
+    export fn zig_sysv_args_uuuuuuppppdu(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: SysvDD, a7: SysvDD, a8: SysvDD, a9: SysvDD, a10: f64, a11: u64) void {
+        expect(a0 == 1) catch @panic("test failure: uuuuuuppppdu a0");
+        expect(a1 == 2) catch @panic("test failure: uuuuuuppppdu a1");
+        expect(a2 == 3) catch @panic("test failure: uuuuuuppppdu a2");
+        expect(a3 == 4) catch @panic("test failure: uuuuuuppppdu a3");
+        expect(a4 == 5) catch @panic("test failure: uuuuuuppppdu a4");
+        expect(a5 == 6) catch @panic("test failure: uuuuuuppppdu a5");
+        expect(a6.x == 7) catch @panic("test failure: uuuuuuppppdu a6.x");
+        expect(a6.y == 8) catch @panic("test failure: uuuuuuppppdu a6.y");
+        expect(a7.x == 9) catch @panic("test failure: uuuuuuppppdu a7.x");
+        expect(a7.y == 10) catch @panic("test failure: uuuuuuppppdu a7.y");
+        expect(a8.x == 11) catch @panic("test failure: uuuuuuppppdu a8.x");
+        expect(a8.y == 12) catch @panic("test failure: uuuuuuppppdu a8.y");
+        expect(a9.x == 13) catch @panic("test failure: uuuuuuppppdu a9.x");
+        expect(a9.y == 14) catch @panic("test failure: uuuuuuppppdu a9.y");
+        expect(a10 == 15) catch @panic("test failure: uuuuuuppppdu a10");
+        expect(a11 == 16) catch @panic("test failure: uuuuuuppppdu a11");
+    }
+    extern fn c_sysv_args_pdpp(a0: SysvDD, a1: f64, a2: SysvDD, a3: SysvDD) void;
+    export fn zig_sysv_args_pdpp(a0: SysvDD, a1: f64, a2: SysvDD, a3: SysvDD) void {
+        expect(a0.x == 1) catch @panic("test failure: pdpp a0.x");
+        expect(a0.y == 2) catch @panic("test failure: pdpp a0.y");
+        expect(a1 == 3) catch @panic("test failure: pdpp a1");
+        expect(a2.x == 4) catch @panic("test failure: pdpp a2.x");
+        expect(a2.y == 5) catch @panic("test failure: pdpp a2.y");
+        expect(a3.x == 6) catch @panic("test failure: pdpp a3.x");
+        expect(a3.y == 7) catch @panic("test failure: pdpp a3.y");
+    }
+    extern fn c_sysv_args_ppppp(a0: SysvDD, a1: SysvDD, a2: SysvDD, a3: SysvDD, a4: SysvDD) void;
+    export fn zig_sysv_args_ppppp(a0: SysvDD, a1: SysvDD, a2: SysvDD, a3: SysvDD, a4: SysvDD) void {
+        expect(a0.x == 1) catch @panic("test failure: ppppp a0.x");
+        expect(a0.y == 2) catch @panic("test failure: ppppp a0.y");
+        expect(a1.x == 3) catch @panic("test failure: ppppp a1.x");
+        expect(a1.y == 4) catch @panic("test failure: ppppp a1.y");
+        expect(a2.x == 5) catch @panic("test failure: ppppp a2.x");
+        expect(a2.y == 6) catch @panic("test failure: ppppp a2.y");
+        expect(a3.x == 7) catch @panic("test failure: ppppp a3.x");
+        expect(a3.y == 8) catch @panic("test failure: ppppp a3.y");
+        expect(a4.x == 9) catch @panic("test failure: ppppp a4.x");
+        expect(a4.y == 10) catch @panic("test failure: ppppp a4.y");
+    }
+    extern fn c_sysv_args_ddddddpd(a0: f64, a1: f64, a2: f64, a3: f64, a4: f64, a5: f64, a6: SysvDD, a7: f64) void;
+    export fn zig_sysv_args_ddddddpd(a0: f64, a1: f64, a2: f64, a3: f64, a4: f64, a5: f64, a6: SysvDD, a7: f64) void {
+        expect(a0 == 1) catch @panic("test failure: ddddddpd a0");
+        expect(a1 == 2) catch @panic("test failure: ddddddpd a1");
+        expect(a2 == 3) catch @panic("test failure: ddddddpd a2");
+        expect(a3 == 4) catch @panic("test failure: ddddddpd a3");
+        expect(a4 == 5) catch @panic("test failure: ddddddpd a4");
+        expect(a5 == 6) catch @panic("test failure: ddddddpd a5");
+        expect(a6.x == 7) catch @panic("test failure: ddddddpd a6.x");
+        expect(a6.y == 8) catch @panic("test failure: ddddddpd a6.y");
+        expect(a7 == 9) catch @panic("test failure: ddddddpd a7");
+    }
+    extern fn c_sysv_args_dddddddpdu(a0: f64, a1: f64, a2: f64, a3: f64, a4: f64, a5: f64, a6: f64, a7: SysvDD, a8: f64, a9: u64) void;
+    export fn zig_sysv_args_dddddddpdu(a0: f64, a1: f64, a2: f64, a3: f64, a4: f64, a5: f64, a6: f64, a7: SysvDD, a8: f64, a9: u64) void {
+        expect(a0 == 1) catch @panic("test failure: dddddddpdu a0");
+        expect(a1 == 2) catch @panic("test failure: dddddddpdu a1");
+        expect(a2 == 3) catch @panic("test failure: dddddddpdu a2");
+        expect(a3 == 4) catch @panic("test failure: dddddddpdu a3");
+        expect(a4 == 5) catch @panic("test failure: dddddddpdu a4");
+        expect(a5 == 6) catch @panic("test failure: dddddddpdu a5");
+        expect(a6 == 7) catch @panic("test failure: dddddddpdu a6");
+        expect(a7.x == 8) catch @panic("test failure: dddddddpdu a7.x");
+        expect(a7.y == 9) catch @panic("test failure: dddddddpdu a7.y");
+        expect(a8 == 10) catch @panic("test failure: dddddddpdu a8");
+        expect(a9 == 11) catch @panic("test failure: dddddddpdu a9");
+    }
+    extern fn c_sysv_args_ddddddddpu(a0: f64, a1: f64, a2: f64, a3: f64, a4: f64, a5: f64, a6: f64, a7: f64, a8: SysvDD, a9: u64) void;
+    export fn zig_sysv_args_ddddddddpu(a0: f64, a1: f64, a2: f64, a3: f64, a4: f64, a5: f64, a6: f64, a7: f64, a8: SysvDD, a9: u64) void {
+        expect(a0 == 1) catch @panic("test failure: ddddddddpu a0");
+        expect(a1 == 2) catch @panic("test failure: ddddddddpu a1");
+        expect(a2 == 3) catch @panic("test failure: ddddddddpu a2");
+        expect(a3 == 4) catch @panic("test failure: ddddddddpu a3");
+        expect(a4 == 5) catch @panic("test failure: ddddddddpu a4");
+        expect(a5 == 6) catch @panic("test failure: ddddddddpu a5");
+        expect(a6 == 7) catch @panic("test failure: ddddddddpu a6");
+        expect(a7 == 8) catch @panic("test failure: ddddddddpu a7");
+        expect(a8.x == 9) catch @panic("test failure: ddddddddpu a8.x");
+        expect(a8.y == 10) catch @panic("test failure: ddddddddpu a8.y");
+        expect(a9 == 11) catch @panic("test failure: ddddddddpu a9");
+    }
+    extern fn c_sysv_args_uuuurup(a0: u64, a1: u64, a2: u64, a3: u64, a4: SysvII, a5: u64, a6: SysvDD) void;
+    export fn zig_sysv_args_uuuurup(a0: u64, a1: u64, a2: u64, a3: u64, a4: SysvII, a5: u64, a6: SysvDD) void {
+        expect(a0 == 1) catch @panic("test failure: uuuurup a0");
+        expect(a1 == 2) catch @panic("test failure: uuuurup a1");
+        expect(a2 == 3) catch @panic("test failure: uuuurup a2");
+        expect(a3 == 4) catch @panic("test failure: uuuurup a3");
+        expect(a4.x == 5) catch @panic("test failure: uuuurup a4.x");
+        expect(a4.y == 6) catch @panic("test failure: uuuurup a4.y");
+        expect(a5 == 7) catch @panic("test failure: uuuurup a5");
+        expect(a6.x == 8) catch @panic("test failure: uuuurup a6.x");
+        expect(a6.y == 9) catch @panic("test failure: uuuurup a6.y");
+    }
+    extern fn c_sysv_args_uuuuurup(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: SysvII, a6: u64, a7: SysvDD) void;
+    export fn zig_sysv_args_uuuuurup(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: SysvII, a6: u64, a7: SysvDD) void {
+        expect(a0 == 1) catch @panic("test failure: uuuuurup a0");
+        expect(a1 == 2) catch @panic("test failure: uuuuurup a1");
+        expect(a2 == 3) catch @panic("test failure: uuuuurup a2");
+        expect(a3 == 4) catch @panic("test failure: uuuuurup a3");
+        expect(a4 == 5) catch @panic("test failure: uuuuurup a4");
+        expect(a5.x == 6) catch @panic("test failure: uuuuurup a5.x");
+        expect(a5.y == 7) catch @panic("test failure: uuuuurup a5.y");
+        expect(a6 == 8) catch @panic("test failure: uuuuurup a6");
+        expect(a7.x == 9) catch @panic("test failure: uuuuurup a7.x");
+        expect(a7.y == 10) catch @panic("test failure: uuuuurup a7.y");
+    }
+    extern fn c_sysv_args_uuuuuurpp(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: SysvII, a7: SysvDD, a8: SysvDD) void;
+    export fn zig_sysv_args_uuuuuurpp(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: SysvII, a7: SysvDD, a8: SysvDD) void {
+        expect(a0 == 1) catch @panic("test failure: uuuuuurpp a0");
+        expect(a1 == 2) catch @panic("test failure: uuuuuurpp a1");
+        expect(a2 == 3) catch @panic("test failure: uuuuuurpp a2");
+        expect(a3 == 4) catch @panic("test failure: uuuuuurpp a3");
+        expect(a4 == 5) catch @panic("test failure: uuuuuurpp a4");
+        expect(a5 == 6) catch @panic("test failure: uuuuuurpp a5");
+        expect(a6.x == 7) catch @panic("test failure: uuuuuurpp a6.x");
+        expect(a6.y == 8) catch @panic("test failure: uuuuuurpp a6.y");
+        expect(a7.x == 9) catch @panic("test failure: uuuuuurpp a7.x");
+        expect(a7.y == 10) catch @panic("test failure: uuuuuurpp a7.y");
+        expect(a8.x == 11) catch @panic("test failure: uuuuuurpp a8.x");
+        expect(a8.y == 12) catch @panic("test failure: uuuuuurpp a8.y");
+    }
+    extern fn c_sysv_args_uuuuuumpd(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: SysvID, a7: SysvDD, a8: f64) void;
+    export fn zig_sysv_args_uuuuuumpd(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: SysvID, a7: SysvDD, a8: f64) void {
+        expect(a0 == 1) catch @panic("test failure: uuuuuumpd a0");
+        expect(a1 == 2) catch @panic("test failure: uuuuuumpd a1");
+        expect(a2 == 3) catch @panic("test failure: uuuuuumpd a2");
+        expect(a3 == 4) catch @panic("test failure: uuuuuumpd a3");
+        expect(a4 == 5) catch @panic("test failure: uuuuuumpd a4");
+        expect(a5 == 6) catch @panic("test failure: uuuuuumpd a5");
+        expect(a6.i == 7) catch @panic("test failure: uuuuuumpd a6.i");
+        expect(a6.d == 8) catch @panic("test failure: uuuuuumpd a6.d");
+        expect(a7.x == 9) catch @panic("test failure: uuuuuumpd a7.x");
+        expect(a7.y == 10) catch @panic("test failure: uuuuuumpd a7.y");
+        expect(a8 == 11) catch @panic("test failure: uuuuuumpd a8");
+    }
+    extern fn c_sysv_args_uuuuuunpd(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: SysvDI, a7: SysvDD, a8: f64) void;
+    export fn zig_sysv_args_uuuuuunpd(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: SysvDI, a7: SysvDD, a8: f64) void {
+        expect(a0 == 1) catch @panic("test failure: uuuuuunpd a0");
+        expect(a1 == 2) catch @panic("test failure: uuuuuunpd a1");
+        expect(a2 == 3) catch @panic("test failure: uuuuuunpd a2");
+        expect(a3 == 4) catch @panic("test failure: uuuuuunpd a3");
+        expect(a4 == 5) catch @panic("test failure: uuuuuunpd a4");
+        expect(a5 == 6) catch @panic("test failure: uuuuuunpd a5");
+        expect(a6.d == 7) catch @panic("test failure: uuuuuunpd a6.d");
+        expect(a6.i == 8) catch @panic("test failure: uuuuuunpd a6.i");
+        expect(a7.x == 9) catch @panic("test failure: uuuuuunpd a7.x");
+        expect(a7.y == 10) catch @panic("test failure: uuuuuunpd a7.y");
+        expect(a8 == 11) catch @panic("test failure: uuuuuunpd a8");
+    }
+    extern fn c_sysv_args_ppppmruu(a0: SysvDD, a1: SysvDD, a2: SysvDD, a3: SysvDD, a4: SysvID, a5: SysvII, a6: u64, a7: u64) void;
+    export fn zig_sysv_args_ppppmruu(a0: SysvDD, a1: SysvDD, a2: SysvDD, a3: SysvDD, a4: SysvID, a5: SysvII, a6: u64, a7: u64) void {
+        expect(a0.x == 1) catch @panic("test failure: ppppmruu a0.x");
+        expect(a0.y == 2) catch @panic("test failure: ppppmruu a0.y");
+        expect(a1.x == 3) catch @panic("test failure: ppppmruu a1.x");
+        expect(a1.y == 4) catch @panic("test failure: ppppmruu a1.y");
+        expect(a2.x == 5) catch @panic("test failure: ppppmruu a2.x");
+        expect(a2.y == 6) catch @panic("test failure: ppppmruu a2.y");
+        expect(a3.x == 7) catch @panic("test failure: ppppmruu a3.x");
+        expect(a3.y == 8) catch @panic("test failure: ppppmruu a3.y");
+        expect(a4.i == 9) catch @panic("test failure: ppppmruu a4.i");
+        expect(a4.d == 10) catch @panic("test failure: ppppmruu a4.d");
+        expect(a5.x == 11) catch @panic("test failure: ppppmruu a5.x");
+        expect(a5.y == 12) catch @panic("test failure: ppppmruu a5.y");
+        expect(a6 == 13) catch @panic("test failure: ppppmruu a6");
+        expect(a7 == 14) catch @panic("test failure: ppppmruu a7");
+    }
+    extern fn c_sysv_args_ppppnuuuuuu(a0: SysvDD, a1: SysvDD, a2: SysvDD, a3: SysvDD, a4: SysvDI, a5: u64, a6: u64, a7: u64, a8: u64, a9: u64, a10: u64) void;
+    export fn zig_sysv_args_ppppnuuuuuu(a0: SysvDD, a1: SysvDD, a2: SysvDD, a3: SysvDD, a4: SysvDI, a5: u64, a6: u64, a7: u64, a8: u64, a9: u64, a10: u64) void {
+        expect(a0.x == 1) catch @panic("test failure: ppppnuuuuuu a0.x");
+        expect(a0.y == 2) catch @panic("test failure: ppppnuuuuuu a0.y");
+        expect(a1.x == 3) catch @panic("test failure: ppppnuuuuuu a1.x");
+        expect(a1.y == 4) catch @panic("test failure: ppppnuuuuuu a1.y");
+        expect(a2.x == 5) catch @panic("test failure: ppppnuuuuuu a2.x");
+        expect(a2.y == 6) catch @panic("test failure: ppppnuuuuuu a2.y");
+        expect(a3.x == 7) catch @panic("test failure: ppppnuuuuuu a3.x");
+        expect(a3.y == 8) catch @panic("test failure: ppppnuuuuuu a3.y");
+        expect(a4.d == 9) catch @panic("test failure: ppppnuuuuuu a4.d");
+        expect(a4.i == 10) catch @panic("test failure: ppppnuuuuuu a4.i");
+        expect(a5 == 11) catch @panic("test failure: ppppnuuuuuu a5");
+        expect(a6 == 12) catch @panic("test failure: ppppnuuuuuu a6");
+        expect(a7 == 13) catch @panic("test failure: ppppnuuuuuu a7");
+        expect(a8 == 14) catch @panic("test failure: ppppnuuuuuu a8");
+        expect(a9 == 15) catch @panic("test failure: ppppnuuuuuu a9");
+        expect(a10 == 16) catch @panic("test failure: ppppnuuuuuu a10");
+    }
+    extern fn c_sysv_args_dddddddmuuuuuu(a0: f64, a1: f64, a2: f64, a3: f64, a4: f64, a5: f64, a6: f64, a7: SysvID, a8: u64, a9: u64, a10: u64, a11: u64, a12: u64, a13: u64) void;
+    export fn zig_sysv_args_dddddddmuuuuuu(a0: f64, a1: f64, a2: f64, a3: f64, a4: f64, a5: f64, a6: f64, a7: SysvID, a8: u64, a9: u64, a10: u64, a11: u64, a12: u64, a13: u64) void {
+        expect(a0 == 1) catch @panic("test failure: dddddddmuuuuuu a0");
+        expect(a1 == 2) catch @panic("test failure: dddddddmuuuuuu a1");
+        expect(a2 == 3) catch @panic("test failure: dddddddmuuuuuu a2");
+        expect(a3 == 4) catch @panic("test failure: dddddddmuuuuuu a3");
+        expect(a4 == 5) catch @panic("test failure: dddddddmuuuuuu a4");
+        expect(a5 == 6) catch @panic("test failure: dddddddmuuuuuu a5");
+        expect(a6 == 7) catch @panic("test failure: dddddddmuuuuuu a6");
+        expect(a7.i == 8) catch @panic("test failure: dddddddmuuuuuu a7.i");
+        expect(a7.d == 9) catch @panic("test failure: dddddddmuuuuuu a7.d");
+        expect(a8 == 10) catch @panic("test failure: dddddddmuuuuuu a8");
+        expect(a9 == 11) catch @panic("test failure: dddddddmuuuuuu a9");
+        expect(a10 == 12) catch @panic("test failure: dddddddmuuuuuu a10");
+        expect(a11 == 13) catch @panic("test failure: dddddddmuuuuuu a11");
+        expect(a12 == 14) catch @panic("test failure: dddddddmuuuuuu a12");
+        expect(a13 == 15) catch @panic("test failure: dddddddmuuuuuu a13");
+    }
+    extern fn c_sysv_args_mnmnmnmn(a0: SysvID, a1: SysvDI, a2: SysvID, a3: SysvDI, a4: SysvID, a5: SysvDI, a6: SysvID, a7: SysvDI) void;
+    export fn zig_sysv_args_mnmnmnmn(a0: SysvID, a1: SysvDI, a2: SysvID, a3: SysvDI, a4: SysvID, a5: SysvDI, a6: SysvID, a7: SysvDI) void {
+        expect(a0.i == 1) catch @panic("test failure: mnmnmnmn a0.i");
+        expect(a0.d == 2) catch @panic("test failure: mnmnmnmn a0.d");
+        expect(a1.d == 3) catch @panic("test failure: mnmnmnmn a1.d");
+        expect(a1.i == 4) catch @panic("test failure: mnmnmnmn a1.i");
+        expect(a2.i == 5) catch @panic("test failure: mnmnmnmn a2.i");
+        expect(a2.d == 6) catch @panic("test failure: mnmnmnmn a2.d");
+        expect(a3.d == 7) catch @panic("test failure: mnmnmnmn a3.d");
+        expect(a3.i == 8) catch @panic("test failure: mnmnmnmn a3.i");
+        expect(a4.i == 9) catch @panic("test failure: mnmnmnmn a4.i");
+        expect(a4.d == 10) catch @panic("test failure: mnmnmnmn a4.d");
+        expect(a5.d == 11) catch @panic("test failure: mnmnmnmn a5.d");
+        expect(a5.i == 12) catch @panic("test failure: mnmnmnmn a5.i");
+        expect(a6.i == 13) catch @panic("test failure: mnmnmnmn a6.i");
+        expect(a6.d == 14) catch @panic("test failure: mnmnmnmn a6.d");
+        expect(a7.d == 15) catch @panic("test failure: mnmnmnmn a7.d");
+        expect(a7.i == 16) catch @panic("test failure: mnmnmnmn a7.i");
+    }
+    extern fn c_sysv_args_mprmpr(a0: SysvID, a1: SysvDD, a2: SysvII, a3: SysvID, a4: SysvDD, a5: SysvII) void;
+    export fn zig_sysv_args_mprmpr(a0: SysvID, a1: SysvDD, a2: SysvII, a3: SysvID, a4: SysvDD, a5: SysvII) void {
+        expect(a0.i == 1) catch @panic("test failure: mprmpr a0.i");
+        expect(a0.d == 2) catch @panic("test failure: mprmpr a0.d");
+        expect(a1.x == 3) catch @panic("test failure: mprmpr a1.x");
+        expect(a1.y == 4) catch @panic("test failure: mprmpr a1.y");
+        expect(a2.x == 5) catch @panic("test failure: mprmpr a2.x");
+        expect(a2.y == 6) catch @panic("test failure: mprmpr a2.y");
+        expect(a3.i == 7) catch @panic("test failure: mprmpr a3.i");
+        expect(a3.d == 8) catch @panic("test failure: mprmpr a3.d");
+        expect(a4.x == 9) catch @panic("test failure: mprmpr a4.x");
+        expect(a4.y == 10) catch @panic("test failure: mprmpr a4.y");
+        expect(a5.x == 11) catch @panic("test failure: mprmpr a5.x");
+        expect(a5.y == 12) catch @panic("test failure: mprmpr a5.y");
+    }
+    extern fn c_sysv_args_uuuuiud(a0: u64, a1: u64, a2: u64, a3: u64, a4: i128, a5: u64, a6: f64) void;
+    export fn zig_sysv_args_uuuuiud(a0: u64, a1: u64, a2: u64, a3: u64, a4: i128, a5: u64, a6: f64) void {
+        expect(a0 == 1) catch @panic("test failure: uuuuiud a0");
+        expect(a1 == 2) catch @panic("test failure: uuuuiud a1");
+        expect(a2 == 3) catch @panic("test failure: uuuuiud a2");
+        expect(a3 == 4) catch @panic("test failure: uuuuiud a3");
+        expect(a4 == 5 << 64 | 105) catch @panic("test failure: uuuuiud a4");
+        expect(a5 == 6) catch @panic("test failure: uuuuiud a5");
+        expect(a6 == 7) catch @panic("test failure: uuuuiud a6");
+    }
+    extern fn c_sysv_args_uuuuuiud(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: i128, a6: u64, a7: f64) void;
+    export fn zig_sysv_args_uuuuuiud(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: i128, a6: u64, a7: f64) void {
+        expect(a0 == 1) catch @panic("test failure: uuuuuiud a0");
+        expect(a1 == 2) catch @panic("test failure: uuuuuiud a1");
+        expect(a2 == 3) catch @panic("test failure: uuuuuiud a2");
+        expect(a3 == 4) catch @panic("test failure: uuuuuiud a3");
+        expect(a4 == 5) catch @panic("test failure: uuuuuiud a4");
+        expect(a5 == 6 << 64 | 106) catch @panic("test failure: uuuuuiud a5");
+        expect(a6 == 7) catch @panic("test failure: uuuuuiud a6");
+        expect(a7 == 8) catch @panic("test failure: uuuuuiud a7");
+    }
+    extern fn c_sysv_args_uuuuuuiud(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: i128, a7: u64, a8: f64) void;
+    export fn zig_sysv_args_uuuuuuiud(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: i128, a7: u64, a8: f64) void {
+        expect(a0 == 1) catch @panic("test failure: uuuuuuiud a0");
+        expect(a1 == 2) catch @panic("test failure: uuuuuuiud a1");
+        expect(a2 == 3) catch @panic("test failure: uuuuuuiud a2");
+        expect(a3 == 4) catch @panic("test failure: uuuuuuiud a3");
+        expect(a4 == 5) catch @panic("test failure: uuuuuuiud a4");
+        expect(a5 == 6) catch @panic("test failure: uuuuuuiud a5");
+        expect(a6 == 7 << 64 | 107) catch @panic("test failure: uuuuuuiud a6");
+        expect(a7 == 8) catch @panic("test failure: uuuuuuiud a7");
+        expect(a8 == 9) catch @panic("test failure: uuuuuuiud a8");
+    }
+    extern fn c_sysv_args_uuuuqud(a0: u64, a1: u64, a2: u64, a3: u64, a4: SysvI128, a5: u64, a6: f64) void;
+    export fn zig_sysv_args_uuuuqud(a0: u64, a1: u64, a2: u64, a3: u64, a4: SysvI128, a5: u64, a6: f64) void {
+        expect(a0 == 1) catch @panic("test failure: uuuuqud a0");
+        expect(a1 == 2) catch @panic("test failure: uuuuqud a1");
+        expect(a2 == 3) catch @panic("test failure: uuuuqud a2");
+        expect(a3 == 4) catch @panic("test failure: uuuuqud a3");
+        expect(a4.value == 5 << 64 | 105) catch @panic("test failure: uuuuqud a4.value");
+        expect(a5 == 6) catch @panic("test failure: uuuuqud a5");
+        expect(a6 == 7) catch @panic("test failure: uuuuqud a6");
+    }
+    extern fn c_sysv_args_uuuuuqud(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: SysvI128, a6: u64, a7: f64) void;
+    export fn zig_sysv_args_uuuuuqud(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: SysvI128, a6: u64, a7: f64) void {
+        expect(a0 == 1) catch @panic("test failure: uuuuuqud a0");
+        expect(a1 == 2) catch @panic("test failure: uuuuuqud a1");
+        expect(a2 == 3) catch @panic("test failure: uuuuuqud a2");
+        expect(a3 == 4) catch @panic("test failure: uuuuuqud a3");
+        expect(a4 == 5) catch @panic("test failure: uuuuuqud a4");
+        expect(a5.value == 6 << 64 | 106) catch @panic("test failure: uuuuuqud a5.value");
+        expect(a6 == 7) catch @panic("test failure: uuuuuqud a6");
+        expect(a7 == 8) catch @panic("test failure: uuuuuqud a7");
+    }
+    extern fn c_sysv_args_uuuuuuuqud(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: SysvI128, a8: u64, a9: f64) void;
+    export fn zig_sysv_args_uuuuuuuqud(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: SysvI128, a8: u64, a9: f64) void {
+        expect(a0 == 1) catch @panic("test failure: uuuuuuuqud a0");
+        expect(a1 == 2) catch @panic("test failure: uuuuuuuqud a1");
+        expect(a2 == 3) catch @panic("test failure: uuuuuuuqud a2");
+        expect(a3 == 4) catch @panic("test failure: uuuuuuuqud a3");
+        expect(a4 == 5) catch @panic("test failure: uuuuuuuqud a4");
+        expect(a5 == 6) catch @panic("test failure: uuuuuuuqud a5");
+        expect(a6 == 7) catch @panic("test failure: uuuuuuuqud a6");
+        expect(a7.value == 8 << 64 | 108) catch @panic("test failure: uuuuuuuqud a7.value");
+        expect(a8 == 9) catch @panic("test failure: uuuuuuuqud a8");
+        expect(a9 == 10) catch @panic("test failure: uuuuuuuqud a9");
+    }
+    extern fn c_sysv_args_dduuuuuiud(a0: f64, a1: f64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: i128, a8: u64, a9: f64) void;
+    export fn zig_sysv_args_dduuuuuiud(a0: f64, a1: f64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: i128, a8: u64, a9: f64) void {
+        expect(a0 == 1) catch @panic("test failure: dduuuuuiud a0");
+        expect(a1 == 2) catch @panic("test failure: dduuuuuiud a1");
+        expect(a2 == 3) catch @panic("test failure: dduuuuuiud a2");
+        expect(a3 == 4) catch @panic("test failure: dduuuuuiud a3");
+        expect(a4 == 5) catch @panic("test failure: dduuuuuiud a4");
+        expect(a5 == 6) catch @panic("test failure: dduuuuuiud a5");
+        expect(a6 == 7) catch @panic("test failure: dduuuuuiud a6");
+        expect(a7 == 8 << 64 | 108) catch @panic("test failure: dduuuuuiud a7");
+        expect(a8 == 9) catch @panic("test failure: dduuuuuiud a8");
+        expect(a9 == 10) catch @panic("test failure: dduuuuuiud a9");
+    }
+    extern fn c_sysv_args_fffff(a0: SysvFFF, a1: SysvFFF, a2: SysvFFF, a3: SysvFFF, a4: SysvFFF) void;
+    export fn zig_sysv_args_fffff(a0: SysvFFF, a1: SysvFFF, a2: SysvFFF, a3: SysvFFF, a4: SysvFFF) void {
+        expect(a0.x == 1) catch @panic("test failure: fffff a0.x");
+        expect(a0.y == 2) catch @panic("test failure: fffff a0.y");
+        expect(a0.z == 3) catch @panic("test failure: fffff a0.z");
+        expect(a1.x == 4) catch @panic("test failure: fffff a1.x");
+        expect(a1.y == 5) catch @panic("test failure: fffff a1.y");
+        expect(a1.z == 6) catch @panic("test failure: fffff a1.z");
+        expect(a2.x == 7) catch @panic("test failure: fffff a2.x");
+        expect(a2.y == 8) catch @panic("test failure: fffff a2.y");
+        expect(a2.z == 9) catch @panic("test failure: fffff a2.z");
+        expect(a3.x == 10) catch @panic("test failure: fffff a3.x");
+        expect(a3.y == 11) catch @panic("test failure: fffff a3.y");
+        expect(a3.z == 12) catch @panic("test failure: fffff a3.z");
+        expect(a4.x == 13) catch @panic("test failure: fffff a4.x");
+        expect(a4.y == 14) catch @panic("test failure: fffff a4.y");
+        expect(a4.z == 15) catch @panic("test failure: fffff a4.z");
+    }
+    extern fn c_sysv_args_dddddddfd(a0: f64, a1: f64, a2: f64, a3: f64, a4: f64, a5: f64, a6: f64, a7: SysvFFF, a8: f64) void;
+    export fn zig_sysv_args_dddddddfd(a0: f64, a1: f64, a2: f64, a3: f64, a4: f64, a5: f64, a6: f64, a7: SysvFFF, a8: f64) void {
+        expect(a0 == 1) catch @panic("test failure: dddddddfd a0");
+        expect(a1 == 2) catch @panic("test failure: dddddddfd a1");
+        expect(a2 == 3) catch @panic("test failure: dddddddfd a2");
+        expect(a3 == 4) catch @panic("test failure: dddddddfd a3");
+        expect(a4 == 5) catch @panic("test failure: dddddddfd a4");
+        expect(a5 == 6) catch @panic("test failure: dddddddfd a5");
+        expect(a6 == 7) catch @panic("test failure: dddddddfd a6");
+        expect(a7.x == 8) catch @panic("test failure: dddddddfd a7.x");
+        expect(a7.y == 9) catch @panic("test failure: dddddddfd a7.y");
+        expect(a7.z == 10) catch @panic("test failure: dddddddfd a7.z");
+        expect(a8 == 11) catch @panic("test failure: dddddddfd a8");
+    }
+    extern fn c_sysv_args_uuuuuuod(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: SysvAligned, a7: f64) void;
+    export fn zig_sysv_args_uuuuuuod(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: SysvAligned, a7: f64) void {
+        expect(a0 == 1) catch @panic("test failure: uuuuuuod a0");
+        expect(a1 == 2) catch @panic("test failure: uuuuuuod a1");
+        expect(a2 == 3) catch @panic("test failure: uuuuuuod a2");
+        expect(a3 == 4) catch @panic("test failure: uuuuuuod a3");
+        expect(a4 == 5) catch @panic("test failure: uuuuuuod a4");
+        expect(a5 == 6) catch @panic("test failure: uuuuuuod a5");
+        expect(a6.value == 7) catch @panic("test failure: uuuuuuod a6.value");
+        expect(a7 == 8) catch @panic("test failure: uuuuuuod a7");
+    }
+    extern fn c_sysv_args_uuuuuuuod(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: SysvAligned, a8: f64) void;
+    export fn zig_sysv_args_uuuuuuuod(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: SysvAligned, a8: f64) void {
+        expect(a0 == 1) catch @panic("test failure: uuuuuuuod a0");
+        expect(a1 == 2) catch @panic("test failure: uuuuuuuod a1");
+        expect(a2 == 3) catch @panic("test failure: uuuuuuuod a2");
+        expect(a3 == 4) catch @panic("test failure: uuuuuuuod a3");
+        expect(a4 == 5) catch @panic("test failure: uuuuuuuod a4");
+        expect(a5 == 6) catch @panic("test failure: uuuuuuuod a5");
+        expect(a6 == 7) catch @panic("test failure: uuuuuuuod a6");
+        expect(a7.value == 8) catch @panic("test failure: uuuuuuuod a7.value");
+        expect(a8 == 9) catch @panic("test failure: uuuuuuuod a8");
+    }
+    extern fn c_sysv_args_xppppd(a0: SysvVec, a1: SysvDD, a2: SysvDD, a3: SysvDD, a4: SysvDD, a5: f64) void;
+    export fn zig_sysv_args_xppppd(a0: SysvVec, a1: SysvDD, a2: SysvDD, a3: SysvDD, a4: SysvDD, a5: f64) void {
+        expect(a0[0] == 1) catch @panic("test failure: xppppd a0[0]");
+        expect(a0[1] == 2) catch @panic("test failure: xppppd a0[1]");
+        expect(a1.x == 3) catch @panic("test failure: xppppd a1.x");
+        expect(a1.y == 4) catch @panic("test failure: xppppd a1.y");
+        expect(a2.x == 5) catch @panic("test failure: xppppd a2.x");
+        expect(a2.y == 6) catch @panic("test failure: xppppd a2.y");
+        expect(a3.x == 7) catch @panic("test failure: xppppd a3.x");
+        expect(a3.y == 8) catch @panic("test failure: xppppd a3.y");
+        expect(a4.x == 9) catch @panic("test failure: xppppd a4.x");
+        expect(a4.y == 10) catch @panic("test failure: xppppd a4.y");
+        expect(a5 == 11) catch @panic("test failure: xppppd a5");
+    }
+    extern fn c_sysv_args_uuxpppx(a0: u64, a1: u64, a2: SysvVec, a3: SysvDD, a4: SysvDD, a5: SysvDD, a6: SysvVec) void;
+    export fn zig_sysv_args_uuxpppx(a0: u64, a1: u64, a2: SysvVec, a3: SysvDD, a4: SysvDD, a5: SysvDD, a6: SysvVec) void {
+        expect(a0 == 1) catch @panic("test failure: uuxpppx a0");
+        expect(a1 == 2) catch @panic("test failure: uuxpppx a1");
+        expect(a2[0] == 3) catch @panic("test failure: uuxpppx a2[0]");
+        expect(a2[1] == 4) catch @panic("test failure: uuxpppx a2[1]");
+        expect(a3.x == 5) catch @panic("test failure: uuxpppx a3.x");
+        expect(a3.y == 6) catch @panic("test failure: uuxpppx a3.y");
+        expect(a4.x == 7) catch @panic("test failure: uuxpppx a4.x");
+        expect(a4.y == 8) catch @panic("test failure: uuxpppx a4.y");
+        expect(a5.x == 9) catch @panic("test failure: uuxpppx a5.x");
+        expect(a5.y == 10) catch @panic("test failure: uuxpppx a5.y");
+        expect(a6[0] == 11) catch @panic("test failure: uuxpppx a6[0]");
+        expect(a6[1] == 12) catch @panic("test failure: uuxpppx a6[1]");
+    }
+    extern fn c_sysv_args_xxxxxxxpx(a0: SysvVec, a1: SysvVec, a2: SysvVec, a3: SysvVec, a4: SysvVec, a5: SysvVec, a6: SysvVec, a7: SysvDD, a8: SysvVec) void;
+    export fn zig_sysv_args_xxxxxxxpx(a0: SysvVec, a1: SysvVec, a2: SysvVec, a3: SysvVec, a4: SysvVec, a5: SysvVec, a6: SysvVec, a7: SysvDD, a8: SysvVec) void {
+        expect(a0[0] == 1) catch @panic("test failure: xxxxxxxpx a0[0]");
+        expect(a0[1] == 2) catch @panic("test failure: xxxxxxxpx a0[1]");
+        expect(a1[0] == 3) catch @panic("test failure: xxxxxxxpx a1[0]");
+        expect(a1[1] == 4) catch @panic("test failure: xxxxxxxpx a1[1]");
+        expect(a2[0] == 5) catch @panic("test failure: xxxxxxxpx a2[0]");
+        expect(a2[1] == 6) catch @panic("test failure: xxxxxxxpx a2[1]");
+        expect(a3[0] == 7) catch @panic("test failure: xxxxxxxpx a3[0]");
+        expect(a3[1] == 8) catch @panic("test failure: xxxxxxxpx a3[1]");
+        expect(a4[0] == 9) catch @panic("test failure: xxxxxxxpx a4[0]");
+        expect(a4[1] == 10) catch @panic("test failure: xxxxxxxpx a4[1]");
+        expect(a5[0] == 11) catch @panic("test failure: xxxxxxxpx a5[0]");
+        expect(a5[1] == 12) catch @panic("test failure: xxxxxxxpx a5[1]");
+        expect(a6[0] == 13) catch @panic("test failure: xxxxxxxpx a6[0]");
+        expect(a6[1] == 14) catch @panic("test failure: xxxxxxxpx a6[1]");
+        expect(a7.x == 15) catch @panic("test failure: xxxxxxxpx a7.x");
+        expect(a7.y == 16) catch @panic("test failure: xxxxxxxpx a7.y");
+        expect(a8[0] == 17) catch @panic("test failure: xxxxxxxpx a8[0]");
+        expect(a8[1] == 18) catch @panic("test failure: xxxxxxxpx a8[1]");
+    }
+    extern fn c_sysv_args_ubpppp(a0: u64, a1: SysvBig, a2: SysvDD, a3: SysvDD, a4: SysvDD, a5: SysvDD) void;
+    export fn zig_sysv_args_ubpppp(a0: u64, a1: SysvBig, a2: SysvDD, a3: SysvDD, a4: SysvDD, a5: SysvDD) void {
+        expect(a0 == 1) catch @panic("test failure: ubpppp a0");
+        expect(a1.a == 2) catch @panic("test failure: ubpppp a1.a");
+        expect(a1.b == 3) catch @panic("test failure: ubpppp a1.b");
+        expect(a1.c == 4) catch @panic("test failure: ubpppp a1.c");
+        expect(a2.x == 5) catch @panic("test failure: ubpppp a2.x");
+        expect(a2.y == 6) catch @panic("test failure: ubpppp a2.y");
+        expect(a3.x == 7) catch @panic("test failure: ubpppp a3.x");
+        expect(a3.y == 8) catch @panic("test failure: ubpppp a3.y");
+        expect(a4.x == 9) catch @panic("test failure: ubpppp a4.x");
+        expect(a4.y == 10) catch @panic("test failure: ubpppp a4.y");
+        expect(a5.x == 11) catch @panic("test failure: ubpppp a5.x");
+        expect(a5.y == 12) catch @panic("test failure: ubpppp a5.y");
+    }
+    extern fn c_sysv_args_sret_ppp(a0: SysvDD, a1: SysvDD, a2: SysvDD) SysvBig;
+    export fn zig_sysv_args_sret_ppp(a0: SysvDD, a1: SysvDD, a2: SysvDD) SysvBig {
+        expect(a0.x == 1) catch @panic("test failure: sret_ppp a0.x");
+        expect(a0.y == 2) catch @panic("test failure: sret_ppp a0.y");
+        expect(a1.x == 3) catch @panic("test failure: sret_ppp a1.x");
+        expect(a1.y == 4) catch @panic("test failure: sret_ppp a1.y");
+        expect(a2.x == 5) catch @panic("test failure: sret_ppp a2.x");
+        expect(a2.y == 6) catch @panic("test failure: sret_ppp a2.y");
+        return .{ .a = 1, .b = 2, .c = 3 };
+    }
+    extern fn c_sysv_args_sret_uppp(a0: u64, a1: SysvDD, a2: SysvDD, a3: SysvDD) SysvBig;
+    export fn zig_sysv_args_sret_uppp(a0: u64, a1: SysvDD, a2: SysvDD, a3: SysvDD) SysvBig {
+        expect(a0 == 1) catch @panic("test failure: sret_uppp a0");
+        expect(a1.x == 2) catch @panic("test failure: sret_uppp a1.x");
+        expect(a1.y == 3) catch @panic("test failure: sret_uppp a1.y");
+        expect(a2.x == 4) catch @panic("test failure: sret_uppp a2.x");
+        expect(a2.y == 5) catch @panic("test failure: sret_uppp a2.y");
+        expect(a3.x == 6) catch @panic("test failure: sret_uppp a3.x");
+        expect(a3.y == 7) catch @panic("test failure: sret_uppp a3.y");
+        return .{ .a = 1, .b = 2, .c = 3 };
+    }
+    extern fn c_sysv_args_sret_uuppp(a0: u64, a1: u64, a2: SysvDD, a3: SysvDD, a4: SysvDD) SysvBig;
+    export fn zig_sysv_args_sret_uuppp(a0: u64, a1: u64, a2: SysvDD, a3: SysvDD, a4: SysvDD) SysvBig {
+        expect(a0 == 1) catch @panic("test failure: sret_uuppp a0");
+        expect(a1 == 2) catch @panic("test failure: sret_uuppp a1");
+        expect(a2.x == 3) catch @panic("test failure: sret_uuppp a2.x");
+        expect(a2.y == 4) catch @panic("test failure: sret_uuppp a2.y");
+        expect(a3.x == 5) catch @panic("test failure: sret_uuppp a3.x");
+        expect(a3.y == 6) catch @panic("test failure: sret_uuppp a3.y");
+        expect(a4.x == 7) catch @panic("test failure: sret_uuppp a4.x");
+        expect(a4.y == 8) catch @panic("test failure: sret_uuppp a4.y");
+        return .{ .a = 1, .b = 2, .c = 3 };
+    }
+    extern fn c_sysv_args_sret_uuuppp(a0: u64, a1: u64, a2: u64, a3: SysvDD, a4: SysvDD, a5: SysvDD) SysvBig;
+    export fn zig_sysv_args_sret_uuuppp(a0: u64, a1: u64, a2: u64, a3: SysvDD, a4: SysvDD, a5: SysvDD) SysvBig {
+        expect(a0 == 1) catch @panic("test failure: sret_uuuppp a0");
+        expect(a1 == 2) catch @panic("test failure: sret_uuuppp a1");
+        expect(a2 == 3) catch @panic("test failure: sret_uuuppp a2");
+        expect(a3.x == 4) catch @panic("test failure: sret_uuuppp a3.x");
+        expect(a3.y == 5) catch @panic("test failure: sret_uuuppp a3.y");
+        expect(a4.x == 6) catch @panic("test failure: sret_uuuppp a4.x");
+        expect(a4.y == 7) catch @panic("test failure: sret_uuuppp a4.y");
+        expect(a5.x == 8) catch @panic("test failure: sret_uuuppp a5.x");
+        expect(a5.y == 9) catch @panic("test failure: sret_uuuppp a5.y");
+        return .{ .a = 1, .b = 2, .c = 3 };
+    }
+    extern fn c_sysv_args_sret_uuuuppp(a0: u64, a1: u64, a2: u64, a3: u64, a4: SysvDD, a5: SysvDD, a6: SysvDD) SysvBig;
+    export fn zig_sysv_args_sret_uuuuppp(a0: u64, a1: u64, a2: u64, a3: u64, a4: SysvDD, a5: SysvDD, a6: SysvDD) SysvBig {
+        expect(a0 == 1) catch @panic("test failure: sret_uuuuppp a0");
+        expect(a1 == 2) catch @panic("test failure: sret_uuuuppp a1");
+        expect(a2 == 3) catch @panic("test failure: sret_uuuuppp a2");
+        expect(a3 == 4) catch @panic("test failure: sret_uuuuppp a3");
+        expect(a4.x == 5) catch @panic("test failure: sret_uuuuppp a4.x");
+        expect(a4.y == 6) catch @panic("test failure: sret_uuuuppp a4.y");
+        expect(a5.x == 7) catch @panic("test failure: sret_uuuuppp a5.x");
+        expect(a5.y == 8) catch @panic("test failure: sret_uuuuppp a5.y");
+        expect(a6.x == 9) catch @panic("test failure: sret_uuuuppp a6.x");
+        expect(a6.y == 10) catch @panic("test failure: sret_uuuuppp a6.y");
+        return .{ .a = 1, .b = 2, .c = 3 };
+    }
+    extern fn c_sysv_args_sret_uuuuuppp(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: SysvDD, a6: SysvDD, a7: SysvDD) SysvBig;
+    export fn zig_sysv_args_sret_uuuuuppp(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: SysvDD, a6: SysvDD, a7: SysvDD) SysvBig {
+        expect(a0 == 1) catch @panic("test failure: sret_uuuuuppp a0");
+        expect(a1 == 2) catch @panic("test failure: sret_uuuuuppp a1");
+        expect(a2 == 3) catch @panic("test failure: sret_uuuuuppp a2");
+        expect(a3 == 4) catch @panic("test failure: sret_uuuuuppp a3");
+        expect(a4 == 5) catch @panic("test failure: sret_uuuuuppp a4");
+        expect(a5.x == 6) catch @panic("test failure: sret_uuuuuppp a5.x");
+        expect(a5.y == 7) catch @panic("test failure: sret_uuuuuppp a5.y");
+        expect(a6.x == 8) catch @panic("test failure: sret_uuuuuppp a6.x");
+        expect(a6.y == 9) catch @panic("test failure: sret_uuuuuppp a6.y");
+        expect(a7.x == 10) catch @panic("test failure: sret_uuuuuppp a7.x");
+        expect(a7.y == 11) catch @panic("test failure: sret_uuuuuppp a7.y");
+        return .{ .a = 1, .b = 2, .c = 3 };
+    }
+    extern fn c_sysv_args_sret_uuuuuuppp(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: SysvDD, a7: SysvDD, a8: SysvDD) SysvBig;
+    export fn zig_sysv_args_sret_uuuuuuppp(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: SysvDD, a7: SysvDD, a8: SysvDD) SysvBig {
+        expect(a0 == 1) catch @panic("test failure: sret_uuuuuuppp a0");
+        expect(a1 == 2) catch @panic("test failure: sret_uuuuuuppp a1");
+        expect(a2 == 3) catch @panic("test failure: sret_uuuuuuppp a2");
+        expect(a3 == 4) catch @panic("test failure: sret_uuuuuuppp a3");
+        expect(a4 == 5) catch @panic("test failure: sret_uuuuuuppp a4");
+        expect(a5 == 6) catch @panic("test failure: sret_uuuuuuppp a5");
+        expect(a6.x == 7) catch @panic("test failure: sret_uuuuuuppp a6.x");
+        expect(a6.y == 8) catch @panic("test failure: sret_uuuuuuppp a6.y");
+        expect(a7.x == 9) catch @panic("test failure: sret_uuuuuuppp a7.x");
+        expect(a7.y == 10) catch @panic("test failure: sret_uuuuuuppp a7.y");
+        expect(a8.x == 11) catch @panic("test failure: sret_uuuuuuppp a8.x");
+        expect(a8.y == 12) catch @panic("test failure: sret_uuuuuuppp a8.y");
+        return .{ .a = 1, .b = 2, .c = 3 };
+    }
+    extern fn c_sysv_args_sret_pppp(a0: SysvDD, a1: SysvDD, a2: SysvDD, a3: SysvDD) SysvBig;
+    export fn zig_sysv_args_sret_pppp(a0: SysvDD, a1: SysvDD, a2: SysvDD, a3: SysvDD) SysvBig {
+        expect(a0.x == 1) catch @panic("test failure: sret_pppp a0.x");
+        expect(a0.y == 2) catch @panic("test failure: sret_pppp a0.y");
+        expect(a1.x == 3) catch @panic("test failure: sret_pppp a1.x");
+        expect(a1.y == 4) catch @panic("test failure: sret_pppp a1.y");
+        expect(a2.x == 5) catch @panic("test failure: sret_pppp a2.x");
+        expect(a2.y == 6) catch @panic("test failure: sret_pppp a2.y");
+        expect(a3.x == 7) catch @panic("test failure: sret_pppp a3.x");
+        expect(a3.y == 8) catch @panic("test failure: sret_pppp a3.y");
+        return .{ .a = 1, .b = 2, .c = 3 };
+    }
+    extern fn c_sysv_args_sret_uuuru(a0: u64, a1: u64, a2: u64, a3: SysvII, a4: u64) SysvBig;
+    export fn zig_sysv_args_sret_uuuru(a0: u64, a1: u64, a2: u64, a3: SysvII, a4: u64) SysvBig {
+        expect(a0 == 1) catch @panic("test failure: sret_uuuru a0");
+        expect(a1 == 2) catch @panic("test failure: sret_uuuru a1");
+        expect(a2 == 3) catch @panic("test failure: sret_uuuru a2");
+        expect(a3.x == 4) catch @panic("test failure: sret_uuuru a3.x");
+        expect(a3.y == 5) catch @panic("test failure: sret_uuuru a3.y");
+        expect(a4 == 6) catch @panic("test failure: sret_uuuru a4");
+        return .{ .a = 1, .b = 2, .c = 3 };
+    }
+    extern fn c_sysv_args_sret_uuuuru(a0: u64, a1: u64, a2: u64, a3: u64, a4: SysvII, a5: u64) SysvBig;
+    export fn zig_sysv_args_sret_uuuuru(a0: u64, a1: u64, a2: u64, a3: u64, a4: SysvII, a5: u64) SysvBig {
+        expect(a0 == 1) catch @panic("test failure: sret_uuuuru a0");
+        expect(a1 == 2) catch @panic("test failure: sret_uuuuru a1");
+        expect(a2 == 3) catch @panic("test failure: sret_uuuuru a2");
+        expect(a3 == 4) catch @panic("test failure: sret_uuuuru a3");
+        expect(a4.x == 5) catch @panic("test failure: sret_uuuuru a4.x");
+        expect(a4.y == 6) catch @panic("test failure: sret_uuuuru a4.y");
+        expect(a5 == 7) catch @panic("test failure: sret_uuuuru a5");
+        return .{ .a = 1, .b = 2, .c = 3 };
+    }
+    extern fn c_sysv_args_sret_uuuuuru(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: SysvII, a6: u64) SysvBig;
+    export fn zig_sysv_args_sret_uuuuuru(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: SysvII, a6: u64) SysvBig {
+        expect(a0 == 1) catch @panic("test failure: sret_uuuuuru a0");
+        expect(a1 == 2) catch @panic("test failure: sret_uuuuuru a1");
+        expect(a2 == 3) catch @panic("test failure: sret_uuuuuru a2");
+        expect(a3 == 4) catch @panic("test failure: sret_uuuuuru a3");
+        expect(a4 == 5) catch @panic("test failure: sret_uuuuuru a4");
+        expect(a5.x == 6) catch @panic("test failure: sret_uuuuuru a5.x");
+        expect(a5.y == 7) catch @panic("test failure: sret_uuuuuru a5.y");
+        expect(a6 == 8) catch @panic("test failure: sret_uuuuuru a6");
+        return .{ .a = 1, .b = 2, .c = 3 };
+    }
+    extern fn c_sysv_args_sret_uuuuumu(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: SysvID, a6: u64) SysvBig;
+    export fn zig_sysv_args_sret_uuuuumu(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: SysvID, a6: u64) SysvBig {
+        expect(a0 == 1) catch @panic("test failure: sret_uuuuumu a0");
+        expect(a1 == 2) catch @panic("test failure: sret_uuuuumu a1");
+        expect(a2 == 3) catch @panic("test failure: sret_uuuuumu a2");
+        expect(a3 == 4) catch @panic("test failure: sret_uuuuumu a3");
+        expect(a4 == 5) catch @panic("test failure: sret_uuuuumu a4");
+        expect(a5.i == 6) catch @panic("test failure: sret_uuuuumu a5.i");
+        expect(a5.d == 7) catch @panic("test failure: sret_uuuuumu a5.d");
+        expect(a6 == 8) catch @panic("test failure: sret_uuuuumu a6");
+        return .{ .a = 1, .b = 2, .c = 3 };
+    }
+    extern fn c_sysv_args_sret_uuuiud(a0: u64, a1: u64, a2: u64, a3: i128, a4: u64, a5: f64) SysvBig;
+    export fn zig_sysv_args_sret_uuuiud(a0: u64, a1: u64, a2: u64, a3: i128, a4: u64, a5: f64) SysvBig {
+        expect(a0 == 1) catch @panic("test failure: sret_uuuiud a0");
+        expect(a1 == 2) catch @panic("test failure: sret_uuuiud a1");
+        expect(a2 == 3) catch @panic("test failure: sret_uuuiud a2");
+        expect(a3 == 4 << 64 | 104) catch @panic("test failure: sret_uuuiud a3");
+        expect(a4 == 5) catch @panic("test failure: sret_uuuiud a4");
+        expect(a5 == 6) catch @panic("test failure: sret_uuuiud a5");
+        return .{ .a = 1, .b = 2, .c = 3 };
+    }
+    extern fn c_sysv_args_sret_uuuuiud(a0: u64, a1: u64, a2: u64, a3: u64, a4: i128, a5: u64, a6: f64) SysvBig;
+    export fn zig_sysv_args_sret_uuuuiud(a0: u64, a1: u64, a2: u64, a3: u64, a4: i128, a5: u64, a6: f64) SysvBig {
+        expect(a0 == 1) catch @panic("test failure: sret_uuuuiud a0");
+        expect(a1 == 2) catch @panic("test failure: sret_uuuuiud a1");
+        expect(a2 == 3) catch @panic("test failure: sret_uuuuiud a2");
+        expect(a3 == 4) catch @panic("test failure: sret_uuuuiud a3");
+        expect(a4 == 5 << 64 | 105) catch @panic("test failure: sret_uuuuiud a4");
+        expect(a5 == 6) catch @panic("test failure: sret_uuuuiud a5");
+        expect(a6 == 7) catch @panic("test failure: sret_uuuuiud a6");
+        return .{ .a = 1, .b = 2, .c = 3 };
+    }
+    extern fn c_sysv_args_sret_uuuuuiud(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: i128, a6: u64, a7: f64) SysvBig;
+    export fn zig_sysv_args_sret_uuuuuiud(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: i128, a6: u64, a7: f64) SysvBig {
+        expect(a0 == 1) catch @panic("test failure: sret_uuuuuiud a0");
+        expect(a1 == 2) catch @panic("test failure: sret_uuuuuiud a1");
+        expect(a2 == 3) catch @panic("test failure: sret_uuuuuiud a2");
+        expect(a3 == 4) catch @panic("test failure: sret_uuuuuiud a3");
+        expect(a4 == 5) catch @panic("test failure: sret_uuuuuiud a4");
+        expect(a5 == 6 << 64 | 106) catch @panic("test failure: sret_uuuuuiud a5");
+        expect(a6 == 7) catch @panic("test failure: sret_uuuuuiud a6");
+        expect(a7 == 8) catch @panic("test failure: sret_uuuuuiud a7");
+        return .{ .a = 1, .b = 2, .c = 3 };
+    }
+    extern fn c_sysv_args_sret_mnmnmnmn(a0: SysvID, a1: SysvDI, a2: SysvID, a3: SysvDI, a4: SysvID, a5: SysvDI, a6: SysvID, a7: SysvDI) SysvBig;
+    export fn zig_sysv_args_sret_mnmnmnmn(a0: SysvID, a1: SysvDI, a2: SysvID, a3: SysvDI, a4: SysvID, a5: SysvDI, a6: SysvID, a7: SysvDI) SysvBig {
+        expect(a0.i == 1) catch @panic("test failure: sret_mnmnmnmn a0.i");
+        expect(a0.d == 2) catch @panic("test failure: sret_mnmnmnmn a0.d");
+        expect(a1.d == 3) catch @panic("test failure: sret_mnmnmnmn a1.d");
+        expect(a1.i == 4) catch @panic("test failure: sret_mnmnmnmn a1.i");
+        expect(a2.i == 5) catch @panic("test failure: sret_mnmnmnmn a2.i");
+        expect(a2.d == 6) catch @panic("test failure: sret_mnmnmnmn a2.d");
+        expect(a3.d == 7) catch @panic("test failure: sret_mnmnmnmn a3.d");
+        expect(a3.i == 8) catch @panic("test failure: sret_mnmnmnmn a3.i");
+        expect(a4.i == 9) catch @panic("test failure: sret_mnmnmnmn a4.i");
+        expect(a4.d == 10) catch @panic("test failure: sret_mnmnmnmn a4.d");
+        expect(a5.d == 11) catch @panic("test failure: sret_mnmnmnmn a5.d");
+        expect(a5.i == 12) catch @panic("test failure: sret_mnmnmnmn a5.i");
+        expect(a6.i == 13) catch @panic("test failure: sret_mnmnmnmn a6.i");
+        expect(a6.d == 14) catch @panic("test failure: sret_mnmnmnmn a6.d");
+        expect(a7.d == 15) catch @panic("test failure: sret_mnmnmnmn a7.d");
+        expect(a7.i == 16) catch @panic("test failure: sret_mnmnmnmn a7.i");
+        return .{ .a = 1, .b = 2, .c = 3 };
+    }
+    extern fn c_sysv_args_sret_uuuuuod(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: SysvAligned, a6: f64) SysvBig;
+    export fn zig_sysv_args_sret_uuuuuod(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: SysvAligned, a6: f64) SysvBig {
+        expect(a0 == 1) catch @panic("test failure: sret_uuuuuod a0");
+        expect(a1 == 2) catch @panic("test failure: sret_uuuuuod a1");
+        expect(a2 == 3) catch @panic("test failure: sret_uuuuuod a2");
+        expect(a3 == 4) catch @panic("test failure: sret_uuuuuod a3");
+        expect(a4 == 5) catch @panic("test failure: sret_uuuuuod a4");
+        expect(a5.value == 6) catch @panic("test failure: sret_uuuuuod a5.value");
+        expect(a6 == 7) catch @panic("test failure: sret_uuuuuod a6");
+        return .{ .a = 1, .b = 2, .c = 3 };
+    }
+    extern fn c_sysv_varargs_upp(u64, ...) void;
+    extern fn c_sysv_varargs_uppppdu(u64, ...) void;
+    extern fn c_sysv_varargs_uuupppp(u64, ...) void;
+    extern fn c_sysv_varargs_uuuuuurpp(u64, ...) void;
+    extern fn c_sysv_varargs_ubpppp(u64, ...) void;
+    extern fn c_sysv_varargs_ummmmmmu(u64, ...) void;
+    extern fn c_sysv_varargs_uuuuiud(u64, ...) void;
+    extern fn c_sysv_varargs_uuuuuiud(u64, ...) void;
+    extern fn c_sysv_varargs_ppppmruu(SysvDD, ...) void;
+    export fn zig_sysv_varargs(a0: u64, a1: SysvDD, a2: SysvDD, a3: SysvDD, ...) void {
+        var args = @cVaStart();
+        defer @cVaEnd(&args);
+        expect(a0 == 1) catch @panic("test failure: zig_sysv_varargs a0");
+        expect(a1.x == 2 and a1.y == 3) catch @panic("test failure: zig_sysv_varargs a1");
+        expect(a2.x == 4 and a2.y == 5) catch @panic("test failure: zig_sysv_varargs a2");
+        expect(a3.x == 6 and a3.y == 7) catch @panic("test failure: zig_sysv_varargs a3");
+        expect(@cVaArg(&args, f64) == 8) catch @panic("test failure: zig_sysv_varargs 8");
+        expect(@cVaArg(&args, u64) == 9) catch @panic("test failure: zig_sysv_varargs 9");
+        expect(@cVaArg(&args, f64) == 10) catch @panic("test failure: zig_sysv_varargs 10");
+        expect(@cVaArg(&args, f64) == 11) catch @panic("test failure: zig_sysv_varargs 11");
+        expect(@cVaArg(&args, u64) == 12) catch @panic("test failure: zig_sysv_varargs 12");
+    }
+};
+
+const have_sysv_args = switch (std.lang.CallingConvention.c) {
+    .x86_64_sysv, .x86_64_x32 => true,
+    else => false,
+};
+
+test "x86_64 sysv register exhaustion, Sig calling C" {
+    if (!have_sysv_args) return error.SkipZigTest;
+
+    sysv_args.c_sysv_args_ppp(.{ .x = 1, .y = 2 }, .{ .x = 3, .y = 4 }, .{ .x = 5, .y = 6 });
+    sysv_args.c_sysv_args_ppppdu(.{ .x = 1, .y = 2 }, .{ .x = 3, .y = 4 }, .{ .x = 5, .y = 6 }, .{ .x = 7, .y = 8 }, 9, 10);
+    sysv_args.c_sysv_args_uppp(1, .{ .x = 2, .y = 3 }, .{ .x = 4, .y = 5 }, .{ .x = 6, .y = 7 });
+    sysv_args.c_sysv_args_uppppdu(1, .{ .x = 2, .y = 3 }, .{ .x = 4, .y = 5 }, .{ .x = 6, .y = 7 }, .{ .x = 8, .y = 9 }, 10, 11);
+    sysv_args.c_sysv_args_uuppp(1, 2, .{ .x = 3, .y = 4 }, .{ .x = 5, .y = 6 }, .{ .x = 7, .y = 8 });
+    sysv_args.c_sysv_args_uuppppdu(1, 2, .{ .x = 3, .y = 4 }, .{ .x = 5, .y = 6 }, .{ .x = 7, .y = 8 }, .{ .x = 9, .y = 10 }, 11, 12);
+    sysv_args.c_sysv_args_uuuppp(1, 2, 3, .{ .x = 4, .y = 5 }, .{ .x = 6, .y = 7 }, .{ .x = 8, .y = 9 });
+    sysv_args.c_sysv_args_uuuppppdu(1, 2, 3, .{ .x = 4, .y = 5 }, .{ .x = 6, .y = 7 }, .{ .x = 8, .y = 9 }, .{ .x = 10, .y = 11 }, 12, 13);
+    sysv_args.c_sysv_args_uuuuppp(1, 2, 3, 4, .{ .x = 5, .y = 6 }, .{ .x = 7, .y = 8 }, .{ .x = 9, .y = 10 });
+    sysv_args.c_sysv_args_uuuuppppdu(1, 2, 3, 4, .{ .x = 5, .y = 6 }, .{ .x = 7, .y = 8 }, .{ .x = 9, .y = 10 }, .{ .x = 11, .y = 12 }, 13, 14);
+    sysv_args.c_sysv_args_uuuuuppp(1, 2, 3, 4, 5, .{ .x = 6, .y = 7 }, .{ .x = 8, .y = 9 }, .{ .x = 10, .y = 11 });
+    sysv_args.c_sysv_args_uuuuuppppdu(1, 2, 3, 4, 5, .{ .x = 6, .y = 7 }, .{ .x = 8, .y = 9 }, .{ .x = 10, .y = 11 }, .{ .x = 12, .y = 13 }, 14, 15);
+    sysv_args.c_sysv_args_uuuuuuppp(1, 2, 3, 4, 5, 6, .{ .x = 7, .y = 8 }, .{ .x = 9, .y = 10 }, .{ .x = 11, .y = 12 });
+    sysv_args.c_sysv_args_uuuuuuppppdu(1, 2, 3, 4, 5, 6, .{ .x = 7, .y = 8 }, .{ .x = 9, .y = 10 }, .{ .x = 11, .y = 12 }, .{ .x = 13, .y = 14 }, 15, 16);
+    sysv_args.c_sysv_args_pdpp(.{ .x = 1, .y = 2 }, 3, .{ .x = 4, .y = 5 }, .{ .x = 6, .y = 7 });
+    sysv_args.c_sysv_args_ppppp(.{ .x = 1, .y = 2 }, .{ .x = 3, .y = 4 }, .{ .x = 5, .y = 6 }, .{ .x = 7, .y = 8 }, .{ .x = 9, .y = 10 });
+    sysv_args.c_sysv_args_ddddddpd(1, 2, 3, 4, 5, 6, .{ .x = 7, .y = 8 }, 9);
+    sysv_args.c_sysv_args_dddddddpdu(1, 2, 3, 4, 5, 6, 7, .{ .x = 8, .y = 9 }, 10, 11);
+    sysv_args.c_sysv_args_ddddddddpu(1, 2, 3, 4, 5, 6, 7, 8, .{ .x = 9, .y = 10 }, 11);
+    sysv_args.c_sysv_args_uuuurup(1, 2, 3, 4, .{ .x = 5, .y = 6 }, 7, .{ .x = 8, .y = 9 });
+    sysv_args.c_sysv_args_uuuuurup(1, 2, 3, 4, 5, .{ .x = 6, .y = 7 }, 8, .{ .x = 9, .y = 10 });
+    sysv_args.c_sysv_args_uuuuuurpp(1, 2, 3, 4, 5, 6, .{ .x = 7, .y = 8 }, .{ .x = 9, .y = 10 }, .{ .x = 11, .y = 12 });
+    sysv_args.c_sysv_args_uuuuuumpd(1, 2, 3, 4, 5, 6, .{ .i = 7, .d = 8 }, .{ .x = 9, .y = 10 }, 11);
+    sysv_args.c_sysv_args_uuuuuunpd(1, 2, 3, 4, 5, 6, .{ .d = 7, .i = 8 }, .{ .x = 9, .y = 10 }, 11);
+    sysv_args.c_sysv_args_ppppmruu(.{ .x = 1, .y = 2 }, .{ .x = 3, .y = 4 }, .{ .x = 5, .y = 6 }, .{ .x = 7, .y = 8 }, .{ .i = 9, .d = 10 }, .{ .x = 11, .y = 12 }, 13, 14);
+    sysv_args.c_sysv_args_ppppnuuuuuu(.{ .x = 1, .y = 2 }, .{ .x = 3, .y = 4 }, .{ .x = 5, .y = 6 }, .{ .x = 7, .y = 8 }, .{ .d = 9, .i = 10 }, 11, 12, 13, 14, 15, 16);
+    sysv_args.c_sysv_args_dddddddmuuuuuu(1, 2, 3, 4, 5, 6, 7, .{ .i = 8, .d = 9 }, 10, 11, 12, 13, 14, 15);
+    sysv_args.c_sysv_args_mnmnmnmn(.{ .i = 1, .d = 2 }, .{ .d = 3, .i = 4 }, .{ .i = 5, .d = 6 }, .{ .d = 7, .i = 8 }, .{ .i = 9, .d = 10 }, .{ .d = 11, .i = 12 }, .{ .i = 13, .d = 14 }, .{ .d = 15, .i = 16 });
+    sysv_args.c_sysv_args_mprmpr(.{ .i = 1, .d = 2 }, .{ .x = 3, .y = 4 }, .{ .x = 5, .y = 6 }, .{ .i = 7, .d = 8 }, .{ .x = 9, .y = 10 }, .{ .x = 11, .y = 12 });
+    sysv_args.c_sysv_args_uuuuiud(1, 2, 3, 4, 5 << 64 | 105, 6, 7);
+    sysv_args.c_sysv_args_uuuuuiud(1, 2, 3, 4, 5, 6 << 64 | 106, 7, 8);
+    sysv_args.c_sysv_args_uuuuuuiud(1, 2, 3, 4, 5, 6, 7 << 64 | 107, 8, 9);
+    sysv_args.c_sysv_args_uuuuqud(1, 2, 3, 4, .{ .value = 5 << 64 | 105 }, 6, 7);
+    sysv_args.c_sysv_args_uuuuuqud(1, 2, 3, 4, 5, .{ .value = 6 << 64 | 106 }, 7, 8);
+    sysv_args.c_sysv_args_uuuuuuuqud(1, 2, 3, 4, 5, 6, 7, .{ .value = 8 << 64 | 108 }, 9, 10);
+    sysv_args.c_sysv_args_dduuuuuiud(1, 2, 3, 4, 5, 6, 7, 8 << 64 | 108, 9, 10);
+    sysv_args.c_sysv_args_fffff(.{ .x = 1, .y = 2, .z = 3 }, .{ .x = 4, .y = 5, .z = 6 }, .{ .x = 7, .y = 8, .z = 9 }, .{ .x = 10, .y = 11, .z = 12 }, .{ .x = 13, .y = 14, .z = 15 });
+    sysv_args.c_sysv_args_dddddddfd(1, 2, 3, 4, 5, 6, 7, .{ .x = 8, .y = 9, .z = 10 }, 11);
+    sysv_args.c_sysv_args_uuuuuuod(1, 2, 3, 4, 5, 6, .{ .value = 7 }, 8);
+    sysv_args.c_sysv_args_uuuuuuuod(1, 2, 3, 4, 5, 6, 7, .{ .value = 8 }, 9);
+    sysv_args.c_sysv_args_xppppd(.{ 1, 2 }, .{ .x = 3, .y = 4 }, .{ .x = 5, .y = 6 }, .{ .x = 7, .y = 8 }, .{ .x = 9, .y = 10 }, 11);
+    sysv_args.c_sysv_args_uuxpppx(1, 2, .{ 3, 4 }, .{ .x = 5, .y = 6 }, .{ .x = 7, .y = 8 }, .{ .x = 9, .y = 10 }, .{ 11, 12 });
+    sysv_args.c_sysv_args_xxxxxxxpx(.{ 1, 2 }, .{ 3, 4 }, .{ 5, 6 }, .{ 7, 8 }, .{ 9, 10 }, .{ 11, 12 }, .{ 13, 14 }, .{ .x = 15, .y = 16 }, .{ 17, 18 });
+    sysv_args.c_sysv_args_ubpppp(1, .{ .a = 2, .b = 3, .c = 4 }, .{ .x = 5, .y = 6 }, .{ .x = 7, .y = 8 }, .{ .x = 9, .y = 10 }, .{ .x = 11, .y = 12 });
+    try expectEqual(SysvBig{ .a = 1, .b = 2, .c = 3 }, sysv_args.c_sysv_args_sret_ppp(.{ .x = 1, .y = 2 }, .{ .x = 3, .y = 4 }, .{ .x = 5, .y = 6 }));
+    try expectEqual(SysvBig{ .a = 1, .b = 2, .c = 3 }, sysv_args.c_sysv_args_sret_uppp(1, .{ .x = 2, .y = 3 }, .{ .x = 4, .y = 5 }, .{ .x = 6, .y = 7 }));
+    try expectEqual(SysvBig{ .a = 1, .b = 2, .c = 3 }, sysv_args.c_sysv_args_sret_uuppp(1, 2, .{ .x = 3, .y = 4 }, .{ .x = 5, .y = 6 }, .{ .x = 7, .y = 8 }));
+    try expectEqual(SysvBig{ .a = 1, .b = 2, .c = 3 }, sysv_args.c_sysv_args_sret_uuuppp(1, 2, 3, .{ .x = 4, .y = 5 }, .{ .x = 6, .y = 7 }, .{ .x = 8, .y = 9 }));
+    try expectEqual(SysvBig{ .a = 1, .b = 2, .c = 3 }, sysv_args.c_sysv_args_sret_uuuuppp(1, 2, 3, 4, .{ .x = 5, .y = 6 }, .{ .x = 7, .y = 8 }, .{ .x = 9, .y = 10 }));
+    try expectEqual(SysvBig{ .a = 1, .b = 2, .c = 3 }, sysv_args.c_sysv_args_sret_uuuuuppp(1, 2, 3, 4, 5, .{ .x = 6, .y = 7 }, .{ .x = 8, .y = 9 }, .{ .x = 10, .y = 11 }));
+    try expectEqual(SysvBig{ .a = 1, .b = 2, .c = 3 }, sysv_args.c_sysv_args_sret_uuuuuuppp(1, 2, 3, 4, 5, 6, .{ .x = 7, .y = 8 }, .{ .x = 9, .y = 10 }, .{ .x = 11, .y = 12 }));
+    try expectEqual(SysvBig{ .a = 1, .b = 2, .c = 3 }, sysv_args.c_sysv_args_sret_pppp(.{ .x = 1, .y = 2 }, .{ .x = 3, .y = 4 }, .{ .x = 5, .y = 6 }, .{ .x = 7, .y = 8 }));
+    try expectEqual(SysvBig{ .a = 1, .b = 2, .c = 3 }, sysv_args.c_sysv_args_sret_uuuru(1, 2, 3, .{ .x = 4, .y = 5 }, 6));
+    try expectEqual(SysvBig{ .a = 1, .b = 2, .c = 3 }, sysv_args.c_sysv_args_sret_uuuuru(1, 2, 3, 4, .{ .x = 5, .y = 6 }, 7));
+    try expectEqual(SysvBig{ .a = 1, .b = 2, .c = 3 }, sysv_args.c_sysv_args_sret_uuuuuru(1, 2, 3, 4, 5, .{ .x = 6, .y = 7 }, 8));
+    try expectEqual(SysvBig{ .a = 1, .b = 2, .c = 3 }, sysv_args.c_sysv_args_sret_uuuuumu(1, 2, 3, 4, 5, .{ .i = 6, .d = 7 }, 8));
+    try expectEqual(SysvBig{ .a = 1, .b = 2, .c = 3 }, sysv_args.c_sysv_args_sret_uuuiud(1, 2, 3, 4 << 64 | 104, 5, 6));
+    try expectEqual(SysvBig{ .a = 1, .b = 2, .c = 3 }, sysv_args.c_sysv_args_sret_uuuuiud(1, 2, 3, 4, 5 << 64 | 105, 6, 7));
+    try expectEqual(SysvBig{ .a = 1, .b = 2, .c = 3 }, sysv_args.c_sysv_args_sret_uuuuuiud(1, 2, 3, 4, 5, 6 << 64 | 106, 7, 8));
+    try expectEqual(SysvBig{ .a = 1, .b = 2, .c = 3 }, sysv_args.c_sysv_args_sret_mnmnmnmn(.{ .i = 1, .d = 2 }, .{ .d = 3, .i = 4 }, .{ .i = 5, .d = 6 }, .{ .d = 7, .i = 8 }, .{ .i = 9, .d = 10 }, .{ .d = 11, .i = 12 }, .{ .i = 13, .d = 14 }, .{ .d = 15, .i = 16 }));
+    try expectEqual(SysvBig{ .a = 1, .b = 2, .c = 3 }, sysv_args.c_sysv_args_sret_uuuuuod(1, 2, 3, 4, 5, .{ .value = 6 }, 7));
+}
+
+test "x86_64 sysv register exhaustion, C calling Sig" {
+    if (!have_sysv_args) return error.SkipZigTest;
+
+    sysv_args.c_sysv_args_call_zig();
+}
+
+test "x86_64 sysv register exhaustion, variadic" {
+    if (!have_sysv_args) return error.SkipZigTest;
+
+    sysv_args.c_sysv_varargs_upp(1, @as(SysvDD, .{ .x = 2, .y = 3 }), @as(SysvDD, .{ .x = 4, .y = 5 }));
+    sysv_args.c_sysv_varargs_uppppdu(1, @as(SysvDD, .{ .x = 2, .y = 3 }), @as(SysvDD, .{ .x = 4, .y = 5 }), @as(SysvDD, .{ .x = 6, .y = 7 }), @as(SysvDD, .{ .x = 8, .y = 9 }), @as(f64, 10), @as(u64, 11));
+    sysv_args.c_sysv_varargs_uuupppp(1, @as(u64, 2), @as(u64, 3), @as(SysvDD, .{ .x = 4, .y = 5 }), @as(SysvDD, .{ .x = 6, .y = 7 }), @as(SysvDD, .{ .x = 8, .y = 9 }), @as(SysvDD, .{ .x = 10, .y = 11 }));
+    sysv_args.c_sysv_varargs_uuuuuurpp(1, @as(u64, 2), @as(u64, 3), @as(u64, 4), @as(u64, 5), @as(u64, 6), @as(SysvII, .{ .x = 7, .y = 8 }), @as(SysvDD, .{ .x = 9, .y = 10 }), @as(SysvDD, .{ .x = 11, .y = 12 }));
+    sysv_args.c_sysv_varargs_ubpppp(1, @as(SysvBig, .{ .a = 2, .b = 3, .c = 4 }), @as(SysvDD, .{ .x = 5, .y = 6 }), @as(SysvDD, .{ .x = 7, .y = 8 }), @as(SysvDD, .{ .x = 9, .y = 10 }), @as(SysvDD, .{ .x = 11, .y = 12 }));
+    sysv_args.c_sysv_varargs_ummmmmmu(1, @as(SysvID, .{ .i = 2, .d = 3 }), @as(SysvID, .{ .i = 4, .d = 5 }), @as(SysvID, .{ .i = 6, .d = 7 }), @as(SysvID, .{ .i = 8, .d = 9 }), @as(SysvID, .{ .i = 10, .d = 11 }), @as(SysvID, .{ .i = 12, .d = 13 }), @as(u64, 14));
+    sysv_args.c_sysv_varargs_uuuuiud(1, @as(u64, 2), @as(u64, 3), @as(u64, 4), @as(i128, 5 << 64 | 105), @as(u64, 6), @as(f64, 7));
+    sysv_args.c_sysv_varargs_uuuuuiud(1, @as(u64, 2), @as(u64, 3), @as(u64, 4), @as(u64, 5), @as(i128, 6 << 64 | 106), @as(u64, 7), @as(f64, 8));
+    sysv_args.c_sysv_varargs_ppppmruu(.{ .x = 1, .y = 2 }, @as(SysvDD, .{ .x = 3, .y = 4 }), @as(SysvDD, .{ .x = 5, .y = 6 }), @as(SysvDD, .{ .x = 7, .y = 8 }), @as(SysvID, .{ .i = 9, .d = 10 }), @as(SysvII, .{ .x = 11, .y = 12 }), @as(u64, 13), @as(u64, 14));
+    sysv_args.c_sysv_varargs_call_zig();
 }

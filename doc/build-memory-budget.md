@@ -129,6 +129,7 @@ In this order:
    largest peak in the cache directory. The next run uses that peak plus one
    eighth. "The same step" means the same step name, optimize mode, target and
    `-Dcpu`: a Debug build does not inherit the estimates of a ReleaseSafe one.
+   A step's own `optimize` or `target` counts here instead of the build's.
    The peak is kept for a step that failed too: a compile the system killed for
    its memory is exactly the estimate the next run needs.
 

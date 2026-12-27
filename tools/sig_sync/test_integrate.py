@@ -9,9 +9,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import integrate
 MANIFEST = "tools/sig_sync/manifest.json"
 
 BASE = """const std = @import("std");
@@ -85,6 +88,13 @@ class Case(unittest.TestCase):
         self.assertEqual(self.at(), self.git("rev-parse", "upstream"))
         self.assertEqual(json.loads(self.read(MANIFEST))["bootstrap_tag"], "keep")
 
+    def test_prose_does_not_name_the_namespace(self):
+        # "Zig" is "Sig" in most text, and that habit must not reach `std.zig`.
+        names = integrate.Names()
+        names.learn("the zig way", "the Sig way")
+        self.assertEqual(names.rewrite("    std.zig.fmtChar(c), // zig", integrate.Names()), "    std.sig.fmtChar(c), // Sig")
+        self.assertEqual(names.rewrite("const z = std.zig;", integrate.Names()), "const z = std.sig;")
+
     def test_real_conflict_stops_before_the_commit_and_keeps_the_earlier_one(self):
         self.commit({"src/new.zig": 'const a = @import("a.zig");\n'}, "good")
         good = self.git("rev-parse", "HEAD")
@@ -116,11 +126,34 @@ class Case(unittest.TestCase):
         self.run_tool()
         self.assertEqual(sorted(self.git("ls-files").split("\n")), ["README.md", "lib/std/sig/Tree.sig", "src/a.sig", MANIFEST])
         self.assertEqual(self.read("README.md"), "Sig\n")
+        self.assertEqual(self.git("status", "--porcelain"), "")  # nothing deleted is left behind
 
     def test_delete_of_a_file_sig_changed_is_a_conflict(self):
         self.commit({"src/a.zig": None}, "delete")
         self.assertIn("deleted upstream, changed in Sig", self.run_tool(code=4))
         self.assertEqual(self.read("src/a.sig"), SIG)
+
+    def test_readme_shows_the_position(self):
+        self.git("checkout", "-q", "sig")
+        readme = ("![s](https://img.shields.io/badge/synced%20with%20Zig-2020--01--01-2ea44f?style=flat)\nkeep\n"
+                  "<!-- sig-sync:begin (written by the tool) -->\nold\n<!-- sig-sync:end -->\nafter\n")
+        version = "const zig_version: std.SemanticVersion = .{ .major = 0, .minor = %d, .patch = 0 };\n"
+        self.commit({"README.md": readme + "badge/language-Zig%200.17.0--dev-blue\n", "build.sig": "// Sig's\n" + version % 17}, "readme")
+        self.git("checkout", "-q", "upstream")
+        self.commit({"src/other.zig": "// zig 2\n", "README.md": "Zig 2\n", "build.zig": version % 18}, "change")
+        new = self.git("rev-parse", "HEAD")
+        self.run_tool()
+        got = self.read("README.md")
+        today = json.loads(self.read(MANIFEST))["last_integration_timestamp"]
+        day = time.strftime("%Y-%m-%d", time.gmtime(today))
+        self.assertIn("zig/commit/" + new, got)
+        self.assertIn("| **Last sync** | %s |" % day, got)
+        self.assertIn("Zig-%s-2ea44f?" % day.replace("-", "--"), got)
+        self.assertNotIn("old", got)
+        self.assertIn("badge/language-Zig%200.18.0--dev-blue", got)
+        self.assertEqual(self.read("build.sig"), "// Sig's\n" + version % 18)
+        self.assertTrue(got.endswith("<!-- sig-sync:end -->\nafter\nbadge/language-Zig%200.18.0--dev-blue\n") and "\nkeep\n" in got, got)
+        self.assertEqual(self.git("status", "--porcelain"), "")
 
     def test_survey_changes_nothing(self):
         self.commit({"src/a.zig": BASE.replace("fn middle() void {}", "fn middle() void { upstream(); }")}, "bad")
