@@ -482,7 +482,7 @@ jobs:
             aarch64-macos-none \
             build/sig-macos \
             .sig-cache/bootstrap-macos
-          file build/sig-macos | grep -q 'Mach-O 64-bit executable arm64'
+          file build/sig-macos | grep -Eq 'Mach-O 64-bit (executable arm64|arm64 executable)'
 
       - name: Package macOS bootstrap
         shell: bash
