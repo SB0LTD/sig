@@ -190,14 +190,12 @@ pub fn genMainBody(fg: *FuncGen) TodoError!void {
     const fn_info = zcu.typeToFunc(fn_ty).?;
     const param_types = fn_info.param_types.get(ip);
 
-    var it = iterateParamTypes(o, fn_info.cc, fn_info.param_types.get(ip));
+    const ret_strat = try fnReturnStrat(o, fn_info.cc, .fromInterned(fn_info.return_type));
+    var it = iterateParamTypes(o, fn_info.cc, fn_info.param_types.get(ip), ret_strat);
 
     // Populate `fg.ret_ptr`...
-    fg.ret_ptr = switch (try fnReturnStrat(o, fn_info.cc, .fromInterned(fn_info.return_type))) {
-        .sret => rp: {
-            defer it.llvm_index += 1;
-            break :rp fg.wip.arg(it.llvm_index);
-        },
+    fg.ret_ptr = switch (ret_strat) {
+        .sret => fg.wip.arg(0),
         else => .none,
     };
     // ...and `fg.err_ret_trace`...
@@ -839,7 +837,7 @@ fn buildCall(
         try llvm_args.append(fg.gpa, fg.err_ret_trace);
     }
 
-    var it = iterateParamTypes(o, fn_info.cc, fn_info.param_types);
+    var it = iterateParamTypes(o, fn_info.cc, fn_info.param_types, ret_strat);
     while (try it.nextCall(arg_types)) |lowering| {
         const arg_ty: Type = .fromInterned(arg_types[it.zig_index - 1]);
         const arg_val = arg_values[it.zig_index - 1];
@@ -939,12 +937,20 @@ fn buildCall(
 
     {
         // Add argument attributes.
-        it = iterateParamTypes(o, fn_info.cc, fn_info.param_types);
-        it.llvm_index += @intFromBool(ret_strat == .sret);
+        it = iterateParamTypes(o, fn_info.cc, fn_info.param_types, ret_strat);
         it.llvm_index += @intFromBool(err_return_tracing);
         var remaining_inreg_int = cc_info.inreg_int_params;
         var remaining_inreg_float = cc_info.inreg_float_params;
-        while (try it.next()) |lowering| switch (lowering) {
+        while (try it.nextCall(arg_types)) |lowering| if (it.zig_index > fn_info.param_types.len) {
+            // A variadic argument passed in memory still needs its `byval` attribute, otherwise
+            // the callee would find a pointer where it expects the argument itself.
+            if (lowering == .byref) try o.addByRefParamAttrs(
+                &attributes,
+                it.llvm_index - 1,
+                it.byval_attr,
+                .fromInterned(arg_types[it.zig_index - 1]),
+            );
+        } else switch (lowering) {
             .byval => {
                 const param_index = it.zig_index - 1;
                 const param_ty = Type.fromInterned(fn_info.param_types[param_index]);
@@ -7158,6 +7164,27 @@ const ParamTypeIterator = struct {
     types_buffer: [8]Builder.Type,
     offsets_buffer: [9]u64,
     byval_attr: ?Object.Byval,
+    /// The registers not yet used by previous parameters. Only tracked for calling conventions
+    /// handled by `next_x86_64_sysv`.
+    sysv_free: SysvRegs,
+
+    /// The System V x86-64 ABI assigns integer and SSE registers independently of each other.
+    const SysvRegs = struct {
+        integer: u32,
+        sse: u32,
+
+        const none: SysvRegs = .{ .integer = 0, .sse = 0 };
+
+        fn fits(needed: SysvRegs, free: SysvRegs) bool {
+            return needed.integer <= free.integer and needed.sse <= free.sse;
+        }
+        /// Saturates because the parts of an argument that LLVM assigns individually go to the
+        /// stack once there are no registers left.
+        fn take(free: *SysvRegs, needed: SysvRegs) void {
+            free.integer -|= needed.integer;
+            free.sse -|= needed.sse;
+        }
+    };
 
     const Lowering = union(enum) {
         no_bits,
@@ -7181,6 +7208,7 @@ const ParamTypeIterator = struct {
 
     /// `airCall` uses this instead of `next` so that it can take into account variadic functions.
     fn nextCall(it: *ParamTypeIterator, arg_types: []const InternPool.Index) Allocator.Error!?Lowering {
+        it.byval_attr = null;
         if (it.zig_index >= it.param_types.len) {
             if (it.zig_index >= arg_types.len) {
                 return null;
@@ -7529,20 +7557,25 @@ const ParamTypeIterator = struct {
         const target = zcu.getTarget();
         const classes = x86_64_abi.classifySystemV(ty, zcu, target, .arg);
         var types_len: u32 = 0;
+        var needed: SysvRegs = .none;
         const classes_len = for (classes, 0..) |class, class_index| switch (class) {
             .integer => {
                 it.types_buffer[types_len] = try o.builder.intType(@min(8 * ty.abiSize(zcu) - 64 * class_index, 64));
                 it.offsets_buffer[types_len] = 8 * class_index;
                 types_len += 1;
+                needed.integer += 1;
             },
             .sse => {
                 it.types_buffer[types_len] = .double;
                 it.offsets_buffer[types_len] = 8 * class_index;
                 types_len += 1;
+                needed.sse += 1;
             },
             .sseup => {
                 if (it.types_buffer[types_len - 1] == .double) {
                     if (ty.isVector(zcu)) {
+                        // The whole vector is in the register already counted for `.sse`.
+                        it.sysv_free.take(needed);
                         it.zig_index += 1;
                         it.llvm_index += 1;
                         return .byval;
@@ -7552,17 +7585,20 @@ const ParamTypeIterator = struct {
                     it.types_buffer[types_len] = .double;
                     it.offsets_buffer[types_len] = 8 * class_index;
                     types_len += 1;
+                    needed.sse += 1;
                 }
             },
             .float => {
                 it.types_buffer[types_len] = .float;
                 it.offsets_buffer[types_len] = 8 * class_index;
                 types_len += 1;
+                needed.sse += 1;
             },
             .float_combine => {
                 it.types_buffer[types_len] = try it.object.builder.vectorType(.normal, 2, .float);
                 it.offsets_buffer[types_len] = 8 * class_index;
                 types_len += 1;
+                needed.sse += 1;
             },
             .x87 => {
                 it.zig_index += 1;
@@ -7579,8 +7615,14 @@ const ParamTypeIterator = struct {
                 return .byref;
             },
             .win_i128 => unreachable, // windows only
+            .integer_per_element => {
+                it.sysv_free.take(.{ .integer = ty.vectorLen(zcu), .sse = 0 });
+                it.zig_index += 1;
+                it.llvm_index += 1;
+                return .byval;
+            },
+            // these are never the class of a System V parameter
             .bool_vector_mask,
-            .integer_per_element,
             .sse_per_element,
             .sse_sse_x87_per_qword,
             .sse_per_xword,
@@ -7592,14 +7634,21 @@ const ParamTypeIterator = struct {
                 return .byval;
             },
         } else classes.len;
-        if (types_len > 1) {
-            if (it.llvm_index + classes_len > 6) {
-                it.zig_index += 1;
-                it.llvm_index += 1;
-                it.byval_attr = .{};
-                return .byref;
-            }
-        } else if (!isByRef(ty, zcu)) {
+        // "If there are no registers available for any eightbyte of an argument, the whole argument is
+        // passed on the stack. If registers have already been assigned for some eightbytes of such an
+        // argument, the assignments get reverted."
+        // LLVM already does this for an argument lowered to a single value, unless that value takes up
+        // less stack space than the argument does, which happens due to overaligned fields.
+        if (!needed.fits(it.sysv_free) and (types_len > 1 or
+            ty.abiSize(zcu) > @as(u64, if (it.types_buffer[0] == .fp128) 16 else 8)))
+        {
+            it.zig_index += 1;
+            it.llvm_index += 1;
+            it.byval_attr = .{};
+            return .byref;
+        }
+        it.sysv_free.take(needed);
+        if (types_len == 1 and !isByRef(ty, zcu)) {
             const llvm_ty = try o.lowerType(ty, .as_value);
             if (it.types_buffer[0] == llvm_ty or
                 (it.types_buffer[0] == .i64 and llvm_ty.isPointer(&o.builder)))
@@ -7616,21 +7665,29 @@ const ParamTypeIterator = struct {
         return .multiple_llvm_types;
     }
 };
+/// `ret_strat` must be the result of `fnReturnStrat` for the same function type.
 pub fn iterateParamTypes(
     object: *Object,
     cc: std.lang.CallingConvention,
     param_types: []const InternPool.Index,
+    ret_strat: FnReturnStrat,
 ) ParamTypeIterator {
+    // The hidden return pointer is the first LLVM parameter, and is passed like any other pointer.
+    const sret_params: u32 = @intFromBool(ret_strat == .sret);
     return .{
         .object = object,
         .cc = cc,
         .param_types = param_types,
         .zig_index = 0,
-        .llvm_index = 0,
+        .llvm_index = sret_params,
         .types_len = undefined,
         .types_buffer = undefined,
         .offsets_buffer = undefined,
         .byval_attr = null,
+        .sysv_free = .{
+            .integer = @as(u32, x86_64_abi.SysV.c_abi_int_param_regs.len) - sret_params,
+            .sse = x86_64_abi.SysV.c_abi_sse_param_regs.len,
+        },
     };
 }
 

@@ -3183,7 +3183,7 @@ pub fn addCAbiTests(b: *std.Build, options: CAbiTestOptions) *Step {
             if (options.skip_llvm and would_use_llvm) continue;
 
             const test_mod = b.createModule(.{
-                .root_source_file = b.path("test/c_abi/main.zig"),
+                .root_source_file = b.path("test/c_abi/main.sig"),
                 .target = resolved_target,
                 .optimize = optimize_mode,
                 .link_libc = true,
