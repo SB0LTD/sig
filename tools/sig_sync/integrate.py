@@ -46,6 +46,7 @@ SKIP = {"build.zig", "README.md"}
 OWNED = {
     "CHANGELOG.md", "build.sig", "build_wasm.sig", ".gitignore",
     "bootstrap.ps1", "CMakeLists.txt", "stage1/config.sig.in",
+    "stage1/zig1.wasm",  # generated from Sig's own source (regen-zig1-wasm.yaml)
 }
 OWNED_DIRS = (
     "lib/sig/", "lib/init/", "tools/sig_sync/", "tools/sig_sync_watcher/",
