@@ -239,7 +239,7 @@ The release train produces four LLVM-backed toolchains plus an SB0 native runner
 | `release-nollvm.yaml` | No-LLVM release (for SB0/native targets) |
 | `finalize-bootstrap-release.yaml` | Finalizes and publishes bootstrap artifacts |
 | `regen-zig1-wasm.yaml` | Regenerates the `zig1.wasm` bootstrap seed |
-| `sig-sync.yaml` | Syncs upstream Zig commits (cherry-pick, conflict-resolve, validate) |
+| `sig-sync.yaml` | Merges upstream Zig commits onto the review branch `sig-sync/upstream` |
 | `test-build-runner.yaml` | Tests the `sig_build` runner |
 | `test-preservation.yaml` | Ensures the test suite is preserved across syncs |
 | `self-test-runner.yml` | Self-test runner |
@@ -400,13 +400,13 @@ contract document:
 
 ## 9. Sync & Sovereignty
 
-Sig stays synced to upstream Zig without drift:
+Sig takes upstream Zig's commits in through a review branch:
 
 - The `sig-sync.yaml` workflow fires on every upstream Zig commit.
-- It cherry-picks the commit, resolves conflicts (keeping Sig-owned files),
-  validates the bootstrap, and pushes.
-- `tools/sig_sync/` and `tools/sig_sync_watcher/` automate the process.
-- `tools/sig_conflict_resolver/` handles merge conflicts.
+- It merges each waiting commit in Sig's names onto `sig-sync/upstream` and stops
+  at a real conflict with Sig's code. A person settles that, opens the pull
+  request and merges it. See `tools/sig_sync/README.md`.
+- `tools/sig_sync/` holds the tools; `tools/sig_sync_watcher/` starts the workflow.
 - `ci/normalize-sovereign.sh` ensures the repo stays sovereign (no `.zig` source
   files tracked; bootstrap and release use Sig, not upstream Zig).
 
