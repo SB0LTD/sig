@@ -18,8 +18,9 @@ programs need edits. What to change is listed first.
   works for now, and `sig fmt` rewrites it.
 - Mixing operators whose order is easy to misread needs parentheses: `<<` and
   `>>` with arithmetic or with `|` and `&`; `|`, `&` and `^` with each other;
-  `%` with `*` and `/`; `orelse` and `catch` with arithmetic after them or with
-  each other. The error names the two operators.
+  `%` with `*` and `/`; `and` with `or`; `orelse` and `catch` with arithmetic
+  after them or with each other. The error names the two operators. The order
+  itself did not change.
 - `std.debug.assert` is `std.safety.assert`.
 - Containers start as `.empty`, not `.{}`. The managed hash maps and lists are
   gone: pass the allocator to each call. `std.StringArrayHashMapUnmanaged` and
@@ -63,6 +64,8 @@ programs need edits. What to change is listed first.
 - Two Sig releases built from the same Zig version shared cache entries, and the
   second one could crash on files the first had cached. The key now holds the
   Sig version.
+- `sig fmt` leaves code between `// zig fmt: off` and `// zig fmt: on` alone, as
+  it does for `// Sig fmt:`. It used to reformat such code in files from Zig.
 
 ### Building Sig
 - 0.6.15 cannot build this source directly, because the language changed in
