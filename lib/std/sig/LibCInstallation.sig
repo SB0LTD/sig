@@ -1087,7 +1087,8 @@ fn testParseLibCFile(io: Io, triple: []const u8, contents: []const u8) !LibCInst
     try tmp.dir.writeFile(io, .{ .sub_path = "libc.txt", .data = contents });
     const path = try fs.path.join(gpa, &.{ ".sig-cache", "tmp", tmp.sub_path[0..], "libc.txt" });
     defer gpa.free(path);
-    const target = try std.sig.system.resolveTargetQuery(io, try std.Target.Query.parse(.{ .arch_os_abi = triple }));
+    var diags: std.sig.system.ResolveTargetDiagnostics = .none;
+    const target = try std.sig.system.resolveTargetQuery(io, gpa, try std.Target.Query.parse(.{ .arch_os_abi = triple }), &diags);
     return parse(gpa, io, path, &target);
 }
 

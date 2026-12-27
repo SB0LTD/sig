@@ -674,7 +674,8 @@ test parse {
             // subtract the corresponding backend feature.
             .cpu_features = "baseline-reserve_x18",
         });
-        const target = try std.sig.system.resolveTargetQuery(io, query);
+        var diags: std.sig.system.ResolveTargetDiagnostics = .none;
+        const target = try std.sig.system.resolveTargetQuery(io, std.testing.allocator, query, &diags);
 
         try std.testing.expectEqual(Target.Cpu.Arch.aarch64, target.cpu.arch);
         try std.testing.expectEqual(Target.Os.Tag.sb0, target.os.tag);
@@ -690,7 +691,8 @@ test parse {
     }
     {
         const query = try Query.parse(.{ .arch_os_abi = "aarch64-sb0-sb0" });
-        const target = try std.sig.system.resolveTargetQuery(io, query);
+        var diags: std.sig.system.ResolveTargetDiagnostics = .none;
+        const target = try std.sig.system.resolveTargetQuery(io, std.testing.allocator, query, &diags);
         try std.testing.expect(target.isSb0());
     }
     {
@@ -698,7 +700,8 @@ test parse {
         // on-chain target. `sbf` aliases to `.bpfel`; os and abi are `.solana`;
         // the default CPU is `sbpfv3`; and the object format stays ELF (not raw).
         const query = try Query.parse(.{ .arch_os_abi = "sbf-solana-solana" });
-        const target = try std.sig.system.resolveTargetQuery(io, query);
+        var diags: std.sig.system.ResolveTargetDiagnostics = .none;
+        const target = try std.sig.system.resolveTargetQuery(io, std.testing.allocator, query, &diags);
 
         try std.testing.expectEqual(Target.Cpu.Arch.bpfel, target.cpu.arch);
         try std.testing.expectEqual(Target.Os.Tag.solana, target.os.tag);
@@ -713,7 +716,8 @@ test parse {
         // A bare `bpfel-solana` triple defaults its ABI to `.solana` and still
         // resolves to the Solana sBPF target with the sBPFv3 default CPU.
         const query = try Query.parse(.{ .arch_os_abi = "bpfel-solana" });
-        const target = try std.sig.system.resolveTargetQuery(io, query);
+        var diags: std.sig.system.ResolveTargetDiagnostics = .none;
+        const target = try std.sig.system.resolveTargetQuery(io, std.testing.allocator, query, &diags);
         try std.testing.expectEqual(Target.Abi.solana, target.abi);
         try std.testing.expect(target.isSolana());
         try std.testing.expectEqualSlices(u8, "sbpfv3", target.cpu.model.name);
