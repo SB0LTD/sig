@@ -6,9 +6,10 @@ Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both
 
 ## [0.6.15] — Structs by Value on x86-64, Optimize Mode per Step
 
-Bug-fix release for silent wrong results, with build-runner additions. On
-x86-64 Linux, macOS and BSD, rebuild anything compiled with the LLVM backend
-that passes structs by value to or from C.
+Bug-fix release for silent wrong results, with build-runner additions. Rebuild
+anything compiled with the LLVM backend that passes structs by value to or from
+C on x86-64 Linux, macOS or BSD, that passes 16-byte aligned structs to or from
+C on ARM64, or that uses float `@mod` with a negative divisor.
 
 ### Added
 - `sig build`: a compile step's own `optimize` and `target` count. Both fields
@@ -41,6 +42,30 @@ that passes structs by value to or from C.
   and the hidden return pointer counts as an integer one.
 - LLVM backend: a struct that has to be passed in memory to a variadic C
   function was passed as a pointer instead.
+- LLVM backend, ARM64: a 16-byte struct aligned to 16 bytes could arrive with
+  garbage when passed to or from C after an odd number of integers. C skips a
+  register to start it at an even one; Sig did not. PowerPC64 had the same
+  fault. Port of upstream Zig `a6e5656401`.
+- Float `@mod` with a negative divisor gave the remainder instead: `@mod(5.5,
+  -3.0)` was 2.5, not -0.5. At run time this affected the LLVM backend; at
+  compile time, every backend. Port of upstream Zig `961d5c8c5b`, plus a fix of
+  Sig's own for compile time.
+- LLVM backend: copying a constant with a nested struct or union whose field has
+  a lowered alignment (`u16 align(1)`), or an array of unions with trailing
+  padding, gave wrong bytes. Port of upstream Zig `bca1cc3eef`.
+- `@mulAdd` on processors without the hardware instruction returned NaN for some
+  valid inputs and rounded others twice. Port of upstream Zig `ea7667f5a5`.
+- `slice[start..][0..len]`: when `start + len` wrapped around, the bounds check
+  of the safe modes passed. It is now an integer overflow panic. Port of
+  upstream Zig `60f9649756`.
+- `std.crypto.ff`: stricter overflow checks when converting to and from integers
+  and bytes. Port of upstream Zig `20af0e10a1`.
+- `std.Io.Reader`: a very large length no longer overflows in `discardAll`,
+  `fill` and `streamExactPreserve`. Port of upstream Zig `79aba0d08a`.
+- `sig --help` names `sig` and `build.sig`, not `zig` and `build.zig`.
+- The upstream sync works again, after failing since 17 September. It collects
+  Zig's commits on the branch `sig-sync/upstream` for review and stops at a real
+  conflict. Before, a conflict replaced Sig's file with Zig's on master.
 - `sig build test-c-abi` pointed at a file that no longer exists.
 
 ## [0.6.14] — LLVM Backend: Signed to Unsigned Integer Casts

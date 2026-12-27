@@ -17,9 +17,9 @@ sig 0.6.15 (zig 0.17.0)
 ```
 
 The repo is sovereign: it owns its bootstrap, its own build system, its standard
-library, its release pipeline, and two independent compilers. It stays synced to
-upstream Zig via an automated cherry-pick workflow so bug fixes and features flow
-in without drift.
+library, its release pipeline, and two independent compilers. An automated
+workflow collects upstream Zig changes on a review branch, and a person merges
+them.
 
 ### Capacity errors in one table
 

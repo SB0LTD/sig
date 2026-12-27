@@ -2271,17 +2271,24 @@ fn floatMod(sema: *Sema, lhs: Value, rhs: Value, ty: Type) !Value {
     const zcu = pt.zcu;
     const target = zcu.getTarget();
     const storage: InternPool.Key.Float.Storage = switch (ty.floatBits(target)) {
-        16 => .{ .f16 = @mod(lhs.toFloat(f16, zcu), rhs.toFloat(f16, zcu)) },
-        32 => .{ .f32 = @mod(lhs.toFloat(f32, zcu), rhs.toFloat(f32, zcu)) },
-        64 => .{ .f64 = @mod(lhs.toFloat(f64, zcu), rhs.toFloat(f64, zcu)) },
-        80 => .{ .f80 = @mod(lhs.toFloat(f80, zcu), rhs.toFloat(f80, zcu)) },
-        128 => .{ .f128 = @mod(lhs.toFloat(f128, zcu), rhs.toFloat(f128, zcu)) },
+        16 => .{ .f16 = floatModScalar(f16, lhs.toFloat(f16, zcu), rhs.toFloat(f16, zcu)) },
+        32 => .{ .f32 = floatModScalar(f32, lhs.toFloat(f32, zcu), rhs.toFloat(f32, zcu)) },
+        64 => .{ .f64 = floatModScalar(f64, lhs.toFloat(f64, zcu), rhs.toFloat(f64, zcu)) },
+        80 => .{ .f80 = floatModScalar(f80, lhs.toFloat(f80, zcu), rhs.toFloat(f80, zcu)) },
+        128 => .{ .f128 = floatModScalar(f128, lhs.toFloat(f128, zcu), rhs.toFloat(f128, zcu)) },
         else => unreachable,
     };
     return .fromInterned(try pt.intern(.{ .float = .{
         .ty = ty.toIntern(),
         .storage = storage,
     } }));
+}
+/// Computed from `@rem` rather than `@mod` so that the result does not depend on
+/// how the compiler which built this one lowers `@mod`: before 0.6.15 it was
+/// wrong for negative divisors.
+fn floatModScalar(comptime T: type, lhs: T, rhs: T) T {
+    const rem = @rem(lhs, rhs);
+    return if (rem != 0 and (rem < 0) != (rhs < 0)) rem + rhs else rem;
 }
 fn floatRem(sema: *Sema, lhs: Value, rhs: Value, ty: Type) !Value {
     const pt = sema.pt;

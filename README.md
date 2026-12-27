@@ -238,7 +238,8 @@ things are different in practice:
 - **`build.sig` has its own API**, built for fixed capacities. A `build.zig` needs
   rewriting; `sig init` gives you a working starting point.
 
-Changes from upstream Zig are merged by an automated workflow. The last one merged:
+An automated workflow collects changes from upstream Zig on a review branch, and a
+person merges them. The last one merged:
 
 <!-- Updated automatically by the sig-sync workflow: keep the first cell of each row. -->
 
