@@ -135,7 +135,7 @@ class Case(unittest.TestCase):
 
     def test_readme_shows_the_position(self):
         self.git("checkout", "-q", "sig")
-        readme = ("![s](https://img.shields.io/badge/synced%20with%20Zig-2020--01--01-2ea44f?style=flat)\nkeep\n"
+        readme = ("![s](https://img.shields.io/badge/last%20Zig%20sync-2020--01--01-2ea44f?style=flat)\nkeep\n"
                   "<!-- sig-sync:begin (written by the tool) -->\nold\n<!-- sig-sync:end -->\nafter\n")
         version = "const zig_version: std.SemanticVersion = .{ .major = 0, .minor = %d, .patch = 0 };\n"
         self.commit({"README.md": readme + "badge/language-Zig%200.17.0--dev-blue\n", "build.sig": "// Sig's\n" + version % 17}, "readme")
@@ -148,7 +148,7 @@ class Case(unittest.TestCase):
         day = time.strftime("%Y-%m-%d", time.gmtime(today))
         self.assertIn("zig/commit/" + new, got)
         self.assertIn("| **Last sync** | %s |" % day, got)
-        self.assertIn("Zig-%s-2ea44f?" % day.replace("-", "--"), got)
+        self.assertIn("sync-%s-2ea44f?" % day.replace("-", "--"), got)
         self.assertNotIn("old", got)
         self.assertIn("badge/language-Zig%200.18.0--dev-blue", got)
         self.assertEqual(self.read("build.sig"), "// Sig's\n" + version % 18)

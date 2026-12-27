@@ -377,7 +377,7 @@ def update_readme(manifest, language):
         if language:
             text = re.sub(r"(badge/language-Zig%20)\d+\.\d+\.\d+", lambda m: m.group(1) + language, text)
             text = re.sub(r"(Language base: Zig )\d+\.\d+\.\d+", lambda m: m.group(1) + language, text)
-        return re.sub(r"(img\.shields\.io/badge/synced%20with%20Zig-)[0-9-]+?(-[a-z0-9]+\?)", lambda m: m.group(1) + synced.replace("-", "--") + m.group(2), text)
+        return re.sub(r"(img\.shields\.io/badge/last%20Zig%20sync-)[0-9-]+?(-[a-z0-9]+\?)", lambda m: m.group(1) + synced.replace("-", "--") + m.group(2), text)
 
     rewrite(README, change)
 
