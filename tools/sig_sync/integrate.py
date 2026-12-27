@@ -55,7 +55,7 @@ OWNED_DIRS = (
 )
 
 WORD = re.compile(r"\w+|\W")
-GENERIC = ((re.compile(r'\.zig"'), '.sig"'), (re.compile(r"\bstd\.zig\."), "std.sig."))
+GENERIC = ((re.compile(r'\.zig"'), '.sig"'), (re.compile(r"\bstd\.(?:zig|Sig)\b"), "std.sig"))
 
 
 def git(*args, data=None, ok=(0,)):

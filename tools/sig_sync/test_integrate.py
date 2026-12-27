@@ -13,6 +13,8 @@ import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import integrate
 MANIFEST = "tools/sig_sync/manifest.json"
 
 BASE = """const std = @import("std");
@@ -85,6 +87,13 @@ class Case(unittest.TestCase):
         self.assertEqual(self.read("src/a.sig"), SIG.replace("Sig first", "Sig is first").replace("return 1", "return std.sig.two"))
         self.assertEqual(self.at(), self.git("rev-parse", "upstream"))
         self.assertEqual(json.loads(self.read(MANIFEST))["bootstrap_tag"], "keep")
+
+    def test_prose_does_not_name_the_namespace(self):
+        # "Zig" is "Sig" in most text, and that habit must not reach `std.zig`.
+        names = integrate.Names()
+        names.learn("the zig way", "the Sig way")
+        self.assertEqual(names.rewrite("    std.zig.fmtChar(c), // zig", integrate.Names()), "    std.sig.fmtChar(c), // Sig")
+        self.assertEqual(names.rewrite("const z = std.zig;", integrate.Names()), "const z = std.sig;")
 
     def test_real_conflict_stops_before_the_commit_and_keeps_the_earlier_one(self):
         self.commit({"src/new.zig": 'const a = @import("a.zig");\n'}, "good")
