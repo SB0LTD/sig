@@ -9244,6 +9244,7 @@ fn loadObject(
                         .NOTE,
                         .GROUP,
                         .LLVM_ADDRSIG,
+                        .LLVM_DEPENDENT_LIBRARIES,
                         .GNU_SFRAME,
                         => continue, // TODO
 

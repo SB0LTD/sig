@@ -931,8 +931,36 @@ pub const SHT = enum(Word) {
     /// End of OS-specific
     pub const HIOS: SHT = @fromBackingInt(@intCast(0x6fffffff));
 
-    /// LLVM address-significance table
+    /// LLVM ODR table.
+    pub const LLVM_ODRTAB: SHT = @fromBackingInt(@intCast(0x6fff4c00));
+    /// LLVM Linker Options.
+    pub const LLVM_LINKER_OPTIONS: SHT = @fromBackingInt(@intCast(0x6fff4c01));
+    /// List of address-significant symbols for safe ICF.
     pub const LLVM_ADDRSIG: SHT = @fromBackingInt(@intCast(0x6fff4c03));
+    /// LLVM Dependent Library Specifiers.
+    pub const LLVM_DEPENDENT_LIBRARIES: SHT = @fromBackingInt(@intCast(0x6fff4c04));
+    /// Symbol partition specification.
+    pub const LLVM_SYMPART: SHT = @fromBackingInt(@intCast(0x6fff4c05));
+    /// ELF header for loadable partition.
+    pub const LLVM_PART_EHDR: SHT = @fromBackingInt(@intCast(0x6fff4c06));
+    /// Phdrs for loadable partition.
+    pub const LLVM_PART_PHDR: SHT = @fromBackingInt(@intCast(0x6fff4c07));
+    /// LLVM Call Graph Profile.
+    pub const LLVM_CALL_GRAPH_PROFILE: SHT = @fromBackingInt(@intCast(0x6fff4c09));
+    /// LLVM Basic Block Address Map.
+    pub const LLVM_BB_ADDR_MAP: SHT = @fromBackingInt(@intCast(0x6fff4c0a));
+    /// LLVM device offloading data.
+    pub const LLVM_OFFLOADING: SHT = @fromBackingInt(@intCast(0x6fff4c0b));
+    /// .llvm.lto for fat LTO.
+    pub const LLVM_LTO: SHT = @fromBackingInt(@intCast(0x6fff4c0c));
+    /// LLVM jump tables sizes.
+    pub const LLVM_JT_SIZES: SHT = @fromBackingInt(@intCast(0x6fff4c0d));
+    /// LLVM CFI jump table.
+    pub const LLVM_CFI_JUMP_TABLE: SHT = @fromBackingInt(@intCast(0x6fff4c0e));
+    /// LLVM Call Graph Section.
+    pub const LLVM_CALL_GRAPH: SHT = @fromBackingInt(@intCast(0x6fff4c0f));
+    /// LLVM Dynamic Debugging ELF.
+    pub const LLVM_DYNDBG_ELF: SHT = @fromBackingInt(@intCast(0x6fff4c10));
 
     /// GNU SFrame stack tracing information
     pub const GNU_SFRAME: SHT = @fromBackingInt(0x6ffffff4);
