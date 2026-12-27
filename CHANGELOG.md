@@ -4,6 +4,20 @@ All notable changes to Sig are documented here.
 
 Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both the Sig version and the upstream Zig language-base version: `sig-X.Y.Z-zigA.B.C.<sha>`.
 
+## [Unreleased]
+
+### Fixed
+- LLVM backend, x86-64 Linux/macOS/BSD: structs passed by value to or from C
+  could arrive with garbage. The six integer registers' limit was applied to
+  integer and floating point arguments added together, so for example the third
+  `struct { double x, y; }` after two integers was looked for on the stack while
+  C had put it in registers. Both directions were affected, in every optimize
+  mode that uses LLVM. Registers of the two kinds are now counted separately,
+  and the hidden return pointer counts as an integer one.
+- LLVM backend: a struct that has to be passed in memory to a variadic C
+  function was passed as a pointer instead.
+- `sig build test-c-abi` pointed at a file that no longer exists.
+
 ## [0.6.14] — LLVM Backend: Signed to Unsigned Integer Casts
 
 Bug-fix release for silent wrong results. Rebuild anything compiled with the
