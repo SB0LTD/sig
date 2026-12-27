@@ -41,9 +41,10 @@ pub const MAX_STEPS = 1024;
 pub const MAX_DEPS_PER_STEP = 512;
 pub const MAX_MODULES = 1024;
 // Complex modules in large codebases (protocol stacks, OS service layers)
-// commonly compose 20+ leaf capabilities. 64 eliminates the need for
-// artificial umbrella modules while keeping memory bounded.
-pub const MAX_IMPORTS_PER_MODULE = 64;
+// commonly compose 20+ leaf capabilities, and an application that declares its
+// whole module graph on one step has well over a hundred. 256 eliminates the
+// need for artificial umbrella modules: 1 MiB of handles in the registries.
+pub const MAX_IMPORTS_PER_MODULE = 256;
 pub const MAX_OPTIONS = 256;
 pub const MAX_CACHE_ENTRIES = 4096;
 pub const MAX_THREADS = 64;
@@ -1679,6 +1680,33 @@ test "object step: -Dcpu is the default CPU model, and a step without a level in
     try ctx.buildObjectCommand(own, "sig", "c", "", "own.o", &Object_Test.cmd);
     _ = try Object_Test.expectArg("-mcpu=baseline");
     try std.testing.expect(Object_Test.argIndex("-mcpu=baseline+aes") == null);
+}
+
+test "a step takes as many imports as a module can have, and no more" {
+    const S = struct {
+        var ctx: Build_Context = .{};
+        var imports: [MAX_IMPORTS_PER_MODULE + 1]Import_Entry = @splat(.{});
+        var cmd: Command_Buffer = .{};
+    };
+    for (&S.imports, 0..) |*entry, i| {
+        entry.name_len = (try std.fmt.bufPrint(&entry.name, "module_{d}", .{i})).len;
+        entry.path_len = (try std.fmt.bufPrint(&entry.path, "src/module_{d}.sig", .{i})).len;
+    }
+    const app = try S.ctx.addCompileStep(.{
+        .source_path = "src/main.sig",
+        .output_name = "app",
+        .cache_dir = "",
+        .imports = S.imports[0..MAX_IMPORTS_PER_MODULE],
+        .compiler_path = "",
+    });
+    try S.ctx.appendRootDeps(&S.cmd, app);
+    try S.ctx.appendModuleClosure(&S.cmd, app);
+    try std.testing.expectEqual(3 * MAX_IMPORTS_PER_MODULE, S.cmd.arg_count);
+    try std.testing.expectError(error.CapacityExceeded, S.ctx.addTestStep(.{
+        .name = "test",
+        .source_path = "src/main.sig",
+        .imports = &S.imports,
+    }));
 }
 
 test "object step: unusable names, levels and CPU models are refused before anything is registered" {
@@ -4877,6 +4905,31 @@ pub const Build_Context = struct {
         self.default_step_max_rss = bytes;
     }
 
+    /// Register each import as a module, unless it is one already, and give it
+    /// to a step's root module.
+    /// Errors: CapacityExceeded for more than MAX_IMPORTS_PER_MODULE imports
+    /// (the reason is printed) or a full module registry.
+    fn wireImports(self: *Build_Context, handle: Step_Handle, imports: []const Import_Entry) SigError!void {
+        const step = &self.steps.entries[handle];
+        if (imports.len > MAX_IMPORTS_PER_MODULE) {
+            printError(self.io_ctx, "step '{s}' has {d} imports: a module can have at most {d} (MAX_IMPORTS_PER_MODULE)", .{
+                step.name[0..step.name_len], imports.len, MAX_IMPORTS_PER_MODULE,
+            });
+            return error.CapacityExceeded;
+        }
+        for (imports) |imp| {
+            const imp_name = imp.name[0..imp.name_len];
+            const imp_path = imp.path[0..imp.path_len];
+            // A module another step registered already is used again.
+            const module_handle = self.modules.register(imp_name, imp_path) catch |err| switch (err) {
+                error.CapacityExceeded => self.modules.findByName(imp_name) orelse return err,
+                else => return err,
+            };
+            step.module_deps[step.module_dep_count] = module_handle;
+            step.module_dep_count += 1;
+        }
+    }
+
     /// Create a compile step that invokes the upstream compiler.
     /// Registers a step whose make_fn builds and runs the compile command.
     pub fn addCompileStep(self: *Build_Context, opts: Compile_Options) SigError!Step_Handle {
@@ -4897,25 +4950,7 @@ pub const Build_Context = struct {
             step_rc.win32_resource_len = opts.win32_resource.len;
         }
 
-        // Wire module imports: register each import as a module and add to registry
-        // so the scheduler can reconstruct the command at execution time.
-        for (opts.imports) |imp| {
-            const imp_name = imp.name[0..imp.name_len];
-            const imp_path = imp.path[0..imp.path_len];
-            // Register the module if not already present.
-            const module_handle = self.modules.register(imp_name, imp_path) catch |err| switch (err) {
-                error.CapacityExceeded => recover: {
-                    // May already exist (duplicate name) — that's fine for compile steps.
-                    // Only a real capacity issue if the registry is truly full.
-                    break :recover self.modules.findByName(imp_name) orelse return err;
-                },
-                else => return err,
-            };
-            var step = &self.steps.entries[handle];
-            if (step.module_dep_count >= MAX_IMPORTS_PER_MODULE) return error.CapacityExceeded;
-            step.module_deps[step.module_dep_count] = module_handle;
-            step.module_dep_count += 1;
-        }
+        try self.wireImports(handle, opts.imports);
 
         return handle;
     }
@@ -4925,21 +4960,7 @@ pub const Build_Context = struct {
     pub fn addTestStep(self: *Build_Context, opts: Test_Options) SigError!Step_Handle {
         const handle = try self.steps.registerPath(opts.name, opts.source_path, &testStepFn);
 
-        // Wire imports for the test module.
-        for (opts.imports) |imp| {
-            const imp_name = imp.name[0..imp.name_len];
-            const imp_path = imp.path[0..imp.path_len];
-            const module_handle = self.modules.register(imp_name, imp_path) catch |err| switch (err) {
-                error.CapacityExceeded => recover: {
-                    break :recover self.modules.findByName(imp_name) orelse return err;
-                },
-                else => return err,
-            };
-            var step = &self.steps.entries[handle];
-            if (step.module_dep_count >= MAX_IMPORTS_PER_MODULE) return error.CapacityExceeded;
-            step.module_deps[step.module_dep_count] = module_handle;
-            step.module_dep_count += 1;
-        }
+        try self.wireImports(handle, opts.imports);
 
         return handle;
     }
@@ -5018,20 +5039,7 @@ pub const Build_Context = struct {
         self.steps.entries[handle].optimize = opts.optimize;
         self.objects.count += 1;
 
-        for (opts.imports) |imp| {
-            const imp_name = imp.name[0..imp.name_len];
-            const imp_path = imp.path[0..imp.path_len];
-            const module_handle = self.modules.register(imp_name, imp_path) catch |err| switch (err) {
-                error.CapacityExceeded => recover: {
-                    break :recover self.modules.findByName(imp_name) orelse return err;
-                },
-                else => return err,
-            };
-            var step = &self.steps.entries[handle];
-            if (step.module_dep_count >= MAX_IMPORTS_PER_MODULE) return error.CapacityExceeded;
-            step.module_deps[step.module_dep_count] = module_handle;
-            step.module_dep_count += 1;
-        }
+        try self.wireImports(handle, opts.imports);
 
         return handle;
     }
@@ -5522,13 +5530,13 @@ pub const Build_Context = struct {
             // -cflags <shared flags> -I<include dirs> -D<defs> -- <cpp sources>
             try cmd.appendArg("-cflags");
             const shared_flags = [_][]const u8{
-                "-std=c++17",         "-fno-exceptions",
-                "-fno-rtti",          "-fno-stack-protector",
+                "-std=c++17",                  "-fno-exceptions",
+                "-fno-rtti",                   "-fno-stack-protector",
                 "-fvisibility-inlines-hidden", "-Wno-type-limits",
-                "-Wno-missing-braces", "-Wno-comment",
-                "-D__STDC_CONSTANT_MACROS", "-D__STDC_FORMAT_MACROS",
-                "-D__STDC_LIMIT_MACROS", "-D_GNU_SOURCE",
-                "-DLLVM_BUILD_STATIC", "-DNDEBUG=1",
+                "-Wno-missing-braces",         "-Wno-comment",
+                "-D__STDC_CONSTANT_MACROS",    "-D__STDC_FORMAT_MACROS",
+                "-D__STDC_LIMIT_MACROS",       "-D_GNU_SOURCE",
+                "-DLLVM_BUILD_STATIC",         "-DNDEBUG=1",
             };
             for (shared_flags) |flag| try cmd.appendArg(flag);
 
