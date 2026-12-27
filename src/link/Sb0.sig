@@ -1062,8 +1062,8 @@ fn defineLinkerScriptSymbols(
         .limited(1 * 1024 * 1024),
     ) catch return; // best-effort: a missing/unreadable script defines nothing
 
-    var defined = std.StringHashMap(u64).init(gpa);
-    defer defined.deinit();
+    var defined: std.hash_map.String(u64) = .empty;
+    defer defined.deinit(gpa);
 
     var ev: ScriptEval = .{
         .text = text,
@@ -1072,6 +1072,7 @@ fn defineLinkerScriptSymbols(
         .base_vaddr = sb0.base_vaddr,
         .content_end = content_end,
         .content_consumed = false,
+        .gpa = gpa,
         .defined = &defined,
     };
     try ev.run();
@@ -1113,7 +1114,8 @@ const ScriptEval = struct {
     /// Whether the pooled emitted content has been placed by a loadable
     /// input-section directive yet.
     content_consumed: bool,
-    defined: *std.StringHashMap(u64),
+    gpa: std.mem.Allocator,
+    defined: *std.hash_map.String(u64),
 
     fn run(ev: *ScriptEval) !void {
         while (ev.peekToken()) |tok| {
@@ -1255,7 +1257,7 @@ const ScriptEval = struct {
     }
 
     fn define(ev: *ScriptEval, name: []const u8, value: u64) !void {
-        try ev.defined.put(name, value);
+        try ev.defined.put(ev.gpa, name, value);
     }
 
     // ── Expression parsing: EXPR := TERM (('+'|'-') TERM)* ──
@@ -1791,12 +1793,12 @@ fn emitAsmListing(
     const ip = &active.pt.zcu.intern_pool;
 
     // Reverse map: symbol index -> NAV.
-    var sym_nav = std.AutoHashMap(u32, InternPool.Nav.Index).init(gpa);
-    defer sym_nav.deinit();
+    var sym_nav: std.hash_map.Auto(u32, InternPool.Nav.Index) = .empty;
+    defer sym_nav.deinit(gpa);
     {
         var it = sb0.navs.iterator();
         while (it.next()) |entry| {
-            try sym_nav.put(@intFromEnum(entry.value_ptr.*), entry.key_ptr.*);
+            try sym_nav.put(gpa, @intFromEnum(entry.value_ptr.*), entry.key_ptr.*);
         }
     }
 

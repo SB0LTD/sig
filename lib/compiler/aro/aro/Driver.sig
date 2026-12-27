@@ -1510,6 +1510,7 @@ fn processSource(
         var stdout = std.Io.File.stdout().writer(io, &writer_buf);
         tree.dump(.{
             .mode = try d.detectMode(stdout.file),
+            .style = .reset,
             .writer = &stdout.interface,
         }) catch {};
     }
@@ -1577,6 +1578,7 @@ fn processSource(
             var stdout = std.Io.File.stdout().writer(io, &writer_buf);
             ir.dump(gpa, .{
                 .mode = try d.detectMode(stdout.file),
+                .style = .reset,
                 .writer = &stdout.interface,
             }) catch {};
         }

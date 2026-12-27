@@ -1473,10 +1473,10 @@ const SymbolSpec = union(enum) {
                         break :max_len max_len;
                     } + 1
                 ]u8 = undefined;
-                const extend = std.meta.stringToEnum(Result, std.ascii.lowerString(
-                    &buf,
-                    token[0..@min(token.len, buf.len)],
-                )) orelse {
+                const token_truncated = token[0..@min(token.len, buf.len)];
+                const token_lowered = buf[0..token_truncated.len];
+                std.ascii.lowerString(token_lowered, token_truncated);
+                const extend = std.meta.stringToEnum(Result, token_lowered) orelse {
                     log.debug("invalid ls-extend: \"{f}\"", .{std.sig.fmtString(token)});
                     return null;
                 };

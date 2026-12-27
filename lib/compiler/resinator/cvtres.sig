@@ -1073,7 +1073,8 @@ pub const supported_targets = struct {
         pub fn fromStringIgnoreCase(str: []const u8) ?Arch {
             if (str.len > longest_name) return null;
             var lower_buf: [longest_name]u8 = undefined;
-            const lower = std.ascii.lowerString(&lower_buf, str);
+            const lower = lower_buf[0..str.len];
+            std.ascii.lowerString(lower, str);
             return std.meta.stringToEnum(Arch, lower);
         }
 

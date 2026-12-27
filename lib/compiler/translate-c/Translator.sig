@@ -107,9 +107,9 @@ global_scope: *Scope.Root,
 mangle_count: u32 = 0,
 
 /// Typedef decl to translated decl identifier.
-typedef_decls: std.AutoArrayHashMapUnmanaged(Node.Index, []const u8) = .empty,
+typedef_decls: std.array_hash_map.Auto(Node.Index, []const u8) = .empty,
 /// Enum, struct and union type to translated decl identifier.
-container_types: std.AutoArrayHashMapUnmanaged(QualType, []const u8) = .empty,
+container_types: std.array_hash_map.Auto(QualType, []const u8) = .empty,
 /// Table of record decls that have been demoted to opaques.
 opaque_demotes: std.HashMapUnmanaged(QualType, void, QualTypeHashContext, std.hash_map.default_max_load_percentage) = .empty,
 /// Table of unnamed enums and records that are child types of typedefs.
@@ -126,7 +126,7 @@ anonymous_record_field_names: std.HashMapUnmanaged(
 /// a list of names that we found by visiting all the top level decls without
 /// translating them. The other maps are updated as we translate; this one is updated
 /// up front in a pre-processing step.
-global_names: std.StringArrayHashMapUnmanaged(void) = .empty,
+global_names: std.array_hash_map.String(void) = .empty,
 
 /// This is similar to `global_names`, but contains names which we would
 /// *like* to use, but do not strictly *have* to if they are unavailable.
@@ -135,11 +135,11 @@ global_names: std.StringArrayHashMapUnmanaged(void) = .empty,
 /// may be mangled.
 /// This is distinct from `global_names` so we can detect at a type
 /// declaration whether or not the name is available.
-weak_global_names: std.StringArrayHashMapUnmanaged(void) = .empty,
+weak_global_names: std.array_hash_map.String(void) = .empty,
 
 /// Set of identifiers known to refer to typedef declarations.
 /// Used when parsing macros.
-typedefs: std.StringArrayHashMapUnmanaged(void) = .empty,
+typedefs: std.array_hash_map.String(void) = .empty,
 
 /// The lhs lval of a compound assignment expression.
 compound_assign_dummy: ?ZigNode = null,

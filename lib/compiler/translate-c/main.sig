@@ -32,6 +32,7 @@ pub fn main(init: process.Init) !void {
     var diagnostics: aro.Diagnostics = switch (zig_integration) {
         false => .{ .output = .{ .to_writer = .{
             .mode = Io.Terminal.Mode.detect(io, stderr.file, NO_COLOR, CLICOLOR_FORCE) catch .no_color,
+            .style = .reset,
             .writer = &stderr.interface,
         } } },
         true => .{ .output = .{ .to_list = .{ .arena = .init(gpa) } } },
