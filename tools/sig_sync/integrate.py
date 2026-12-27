@@ -370,7 +370,7 @@ def update_readme(manifest, language):
     llvm = re.match(r"llvm-(\d+\.\d+\.\d+)", manifest.get("llvm_tag", ""))
     if llvm:
         rows.append(("LLVM", llvm.group(1)))
-    table = "| | |\n|---|---|\n" + "".join("| **%s** | %s |\n" % row for row in rows)
+    table = "| Upstream Zig | In Sig now |\n|---|---|\n" + "".join("| **%s** | %s |\n" % row for row in rows)
 
     def change(text):
         text = re.sub(r"(<!-- sig-sync:begin[^\n]*-->\n).*?(<!-- sig-sync:end -->)", lambda m: m.group(1) + "\n" + table + "\n" + m.group(2), text, flags=re.S)

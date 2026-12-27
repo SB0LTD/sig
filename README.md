@@ -258,7 +258,7 @@ Where Sig stands right now, written by the sync itself:
 
 <!-- sig-sync:begin (written by tools/sig_sync/integrate.py, do not edit) -->
 
-| | |
+| Upstream Zig | In Sig now |
 |---|---|
 | **Latest upstream commit** | [`6c78e925`](https://codeberg.org/ziglang/zig/commit/6c78e9250de36f2e21e710940e6f8d0e8516556f) of 2026-10-06 |
 | **Last sync** | 2026-12-27 |
