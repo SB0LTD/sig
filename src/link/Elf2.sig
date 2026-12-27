@@ -1293,7 +1293,9 @@ const Section = struct {
         fn hasRuntimeLoadAddress(shndx: Index, elf: *const Elf) bool {
             return switch (elf.ehdrType()) {
                 .REL => unreachable,
-                .DYN => shndx != .UNDEF and
+                // An sBPF program is ET_DYN, but the Solana loader maps it at fixed addresses.
+                .DYN => elf.ehdrMachine() != .BPF and
+                    shndx != .UNDEF and
                     shndx != .ABS and
                     shndx != .COMMON and
                     shndx.flags(elf).ALLOC and

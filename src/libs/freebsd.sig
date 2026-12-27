@@ -426,6 +426,7 @@ pub fn buildSharedObjects(comp: *Compilation, prog_node: std.Progress.Node) anye
     var man = cache.obtain();
     defer man.deinit();
     man.hash.addBytes(build_options.version);
+    man.hash.addBytes(build_options.sig_version);
     man.hash.add(target.cpu.arch);
     man.hash.add(target.abi);
     man.hash.add(target_os_version);

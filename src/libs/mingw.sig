@@ -244,6 +244,7 @@ pub fn buildImportLib(comp: *Compilation, lib_name: []const u8, prog_node: std.P
     defer cache.manifest_dir.close(io);
 
     cache.hash.addBytes(build_options.version);
+    cache.hash.addBytes(build_options.sig_version);
     cache.hash.addOptionalBytes(comp.dirs.sig_lib.path);
     cache.hash.add(target.cpu.arch);
     cache.hash.addBytes(lib_name);

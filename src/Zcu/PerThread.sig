@@ -498,8 +498,10 @@ pub fn updateFile(
     const hex_digest: Cache.HexDigest = d: {
         var h: Cache.HashHelper = .{};
         // As well as the file path, we also include the compiler version in case of backwards-incompatible ZIR changes.
+        // Two Sig releases can share a Zig version, so that one alone is not enough.
         file.path.addToHasher(&h.hasher);
         h.addBytes(build_options.version);
+        h.addBytes(build_options.sig_version);
         h.add(builtin.zig_backend);
         break :d h.final();
     };

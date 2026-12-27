@@ -1958,6 +1958,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
 
         // This is shared hasher state common to Sig source and all C source files.
         cache.hash.addBytes(build_options.version);
+        cache.hash.addBytes(build_options.sig_version);
         cache.hash.add(builtin.zig_backend);
         cache.hash.add(options.config.pic);
         cache.hash.add(options.config.pie);
