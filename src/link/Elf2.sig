@@ -1887,7 +1887,7 @@ const SymbolReloc = struct {
                         });
                     },
                     .sbf_lddw => {
-                        const val = target.value(elf) +% addend;
+                        const val = target.value(elf) +% normal_addend;
                         bpfLddwSplit(val, dest_slice, elf.targetEndian());
                     },
                     .sparc_wdisp16, .sparc_wdisp10 => {
@@ -2226,6 +2226,7 @@ const SymbolReloc = struct {
                     .larch_b21,
                     .larch_b26,
                     .larch_call36,
+                    .sbf_lddw, // no runtime relocations on sBPF
                     .sparc_wdisp10,
                     .sparc_wdisp16,
                     .sparc_le_hix22,
@@ -2273,6 +2274,7 @@ const SymbolReloc = struct {
                     .larch_b21,
                     .larch_b26,
                     .larch_call36,
+                    .sbf_lddw, // no runtime relocations on sBPF
                     .sparc_wdisp10,
                     .sparc_wdisp16,
                     => return,
@@ -7822,11 +7824,11 @@ fn loadArchive(elf: *Elf, path: std.Build.Cache.Path, fr: *Io.File.Reader) (Load
             {
                 break :load_object;
             }
-            const member = header.name() orelse member: {
-                const strtab_offset = header.nameOffset() catch |err| switch (err) {
+            const member = header.name() orelse (member: {
+                const strtab_offset = (header.nameOffset() catch |err| switch (err) {
                     error.Overflow => break :member error.Overflow,
                     error.InvalidCharacter => break :load_object,
-                } orelse break :load_object;
+                }) orelse break :load_object;
                 const strtab_written = strtab.written();
                 if (strtab_offset > strtab_written.len) break :member error.Overflow;
                 const member = std.mem.sliceTo(strtab_written[strtab_offset..], '\n');
@@ -7836,7 +7838,7 @@ fn loadArchive(elf: *Elf, path: std.Build.Cache.Path, fr: *Io.File.Reader) (Load
                     member;
             } catch |err| switch (err) {
                 error.Overflow => return diags.failParse(path, "bad member name offset", .{}),
-            };
+            });
             try elf.loadObject(path, member, fr, .{ .offset = offset, .size = size });
         }
         try fr.seekTo(std.mem.alignForward(u64, offset + size, 2));
