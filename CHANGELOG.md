@@ -4,6 +4,66 @@ All notable changes to Sig are documented here.
 
 Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both the Sig version and the upstream Zig language-base version: `sig-X.Y.Z-zigA.B.C.<sha>`.
 
+## [0.7.0] — All of Zig, LLVM 23
+
+Every change of upstream Zig up to `f914f9f602` of 26 December 2026 is in: 577
+since 0.6.15, 37 of them settled by hand where Zig and Sig had changed the same
+lines. The compiler is built on LLVM 23.1.8 (was 22.1.8).
+
+Zig changed the language and the standard library in this stretch, so most
+programs need edits. What to change is listed first.
+
+### What to change in your code
+- `packed struct` and `packed union` are spelled `bitpack`. The old word still
+  works for now, and `sig fmt` rewrites it.
+- Mixing operators whose order is easy to misread needs parentheses: `<<` and
+  `>>` with arithmetic or with `|` and `&`; `|`, `&` and `^` with each other;
+  `%` with `*` and `/`; `orelse` and `catch` with arithmetic after them or with
+  each other. The error names the two operators.
+- `std.debug.assert` is `std.safety.assert`.
+- Containers start as `.empty`, not `.{}`. The managed hash maps and lists are
+  gone: pass the allocator to each call. `std.StringArrayHashMapUnmanaged` and
+  its relatives are `std.array_hash_map.String`, `.Auto` and `.Custom`.
+- `std.ascii.lowerString` and `upperString` return nothing.
+- `std.elf` constants are typed enums: `std.elf.DT_NEEDED` is `.NEEDED`.
+- `std.Target` names follow one spelling: `isAARCH64` is `isAarch64`,
+  `isPowerPC` is `isPowerpc`, `aarch64_be` is `aarch64be`. Some CPU features
+  were renamed or removed.
+- **ABI names changed.** `gnueabihf` is `gnu`, `musleabihf` is `musl`, `eabi` is
+  `sf`. Targets without an operating system now pass floats in integer registers
+  (`sf`) unless the target names an ABI: name one if your kernel or firmware uses
+  floating point registers across calls.
+- AVR and AMD GPU targets need an explicit CPU model.
+- `sig objdump` has new options and tables; see `sig objdump --help`.
+
+### Added
+- From Zig: `@freeze`, `@deprecated`, `.len` on vectors and `++` of vectors,
+  SPIR-V acceleration structures and ray queries, and more of the C library
+  written in the language itself instead of C.
+- `sig build`: `-Dlog=<err|warn|info|debug>` selects which compiler log messages
+  are built in. A plain `-Dlog` still means all of them.
+
+### Kept, although Zig removed it
+- `.rc` files and icons in Windows programs, `sig rc` and `sig translate-c`. Zig moved
+  these out to packages; Sig programs use them.
+- `sig objdump` still disassembles sBPF programs (`-d`, `--disassemble=`), prints
+  one-line summaries (`--summary`) and lists Mach-O and WebAssembly files.
+- The `sbf` spelling of the Solana architecture and its default CPU.
+
+### Fixed
+- ARM64 native backend: returning the error of an error union whose value is 9
+  to 16 bytes, such as a slice, through an inlined function left two registers
+  reserved for the rest of the function.
+- ARM64 native backend: initialising a `bitpack` struct crashed the compiler.
+- Native COFF linker: libraries it wrote could not be read back. A weak symbol
+  with a definition in the same file carried an address where the format
+  requires 0.
+
+### Building Sig
+- 0.6.15 cannot build this source directly, because the language changed in
+  between. `ci/build-bridge.sh` makes the compiler that can. The published
+  bootstrap already contains that step.
+
 ## [0.6.15] — In Sync with Zig Again, Structs by Value on x86-64
 
 129 changes from upstream Zig, fixes for silent wrong results, and build-runner

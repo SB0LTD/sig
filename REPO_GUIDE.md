@@ -13,7 +13,7 @@ buffers and bounded containers which the caller provides. Source files end in
 `.sig`; the compiler does not accept `.zig` files.
 
 ```
-sig 0.6.15 (zig 0.17.0)
+sig 0.7.0 (zig 0.18.0)
 ```
 
 The repo is sovereign: it owns its bootstrap, its own build system, its standard
@@ -430,7 +430,7 @@ The `.forgejo/` directory mirrors CI for a Forgejo instance, and
 | `build-llvm-local.ps1` | Local LLVM build helper |
 | `CMakeLists.txt` | CMake config for stage1 (host OS detection, C backend flags) |
 | `cmake/` | CMake modules |
-| `CHANGELOG.md` | Release history (0.2.0 → 0.6.15) |
+| `CHANGELOG.md` | Release history (0.2.0 → 0.7.0) |
 | `README.md` | Project readme (what Sig is, install, first program) |
 | `REPO_GUIDE.md` | This file |
 | `LICENSE` | MIT license |

@@ -19,10 +19,15 @@ on:
         default: 'llvm-23.1.8-sig-0.7.0'
         type: string
       stage0_tag:
-        description: 'Immutable published Sig bootstrap used as stage0'
+        description: 'Immutable published Sig release or bootstrap used as stage0'
         required: true
-        default: 'bootstrap-sig-v81'
+        default: 'sig-0.6.15-zig0.18.0.31a9c70'
         type: string
+      bridge:
+        description: 'stage0 is older than the language of this source: build the bridge compiler first (ci/build-bridge.sh)'
+        required: true
+        default: true
+        type: boolean
 
 concurrency:
   group: build-bootstrap-${{ inputs.version }}
@@ -167,15 +172,40 @@ jobs:
         run: |
           set -euo pipefail
           # Use an immutable published Sig compiler as stage0.
-          archive=bootstrap-sig-x86_64-linux.tar.zst
-          gh release download "${STAGE0_TAG}" --pattern "$archive" --pattern "$archive.sha256" --dir /tmp/prev-bootstrap
-          (cd /tmp/prev-bootstrap && sha256sum --check --strict "$archive.sha256")
           mkdir .prev-bootstrap
-          zstd -d "/tmp/prev-bootstrap/$archive" --stdout | tar -x -C .prev-bootstrap
-          PREV_SIG="$PWD/.prev-bootstrap/bootstrap-sig-x86_64-linux/bin/sig"
+          case "$STAGE0_TAG" in
+            bootstrap-sig-*)
+              archive=bootstrap-sig-x86_64-linux.tar.zst
+              gh release download "${STAGE0_TAG}" --pattern "$archive" --pattern "$archive.sha256" --dir /tmp/prev-bootstrap
+              (cd /tmp/prev-bootstrap && sha256sum --check --strict "$archive.sha256")
+              zstd -d "/tmp/prev-bootstrap/$archive" --stdout | tar -x -C .prev-bootstrap --strip-components=1
+              ;;
+            sig-*)
+              archive=sig-x86_64-linux.tar.xz
+              gh release download "${STAGE0_TAG}" --pattern "$archive" --pattern SHA256SUMS.txt --dir /tmp/prev-bootstrap
+              (cd /tmp/prev-bootstrap && grep "  $archive\$" SHA256SUMS.txt > "$archive.sha256" && sha256sum --check --strict "$archive.sha256")
+              tar -xJf "/tmp/prev-bootstrap/$archive" -C .prev-bootstrap --strip-components=1
+              ;;
+            *) echo "unsupported stage0: $STAGE0_TAG" >&2; exit 2 ;;
+          esac
+          PREV_SIG="$PWD/.prev-bootstrap/bin/sig"
           chmod +x "$PREV_SIG"
           "$PREV_SIG" version
           echo "PREV_SIG=$PREV_SIG" >> "$GITHUB_ENV"
+
+      - name: Build the bridge compiler
+        if: inputs.bridge
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash ci/build-bridge.sh \
+            "$PREV_SIG" \
+            "$PWD/.prev-bootstrap/lib" \
+            "$LLVM_PREFIX" \
+            x86_64-linux-musl \
+            build/bridge/sig \
+            .sig-cache/bridge
+          echo "PREV_SIG=$PWD/build/bridge/sig" >> "$GITHUB_ENV"
 
       - name: Build portable x86_64 Linux bootstrap
         shell: bash
@@ -420,15 +450,41 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          archive=bootstrap-sig-aarch64-macos.tar.zst
-          gh release download "${STAGE0_TAG}" --pattern "$archive" --pattern "$archive.sha256" --dir /tmp/prev-bootstrap
-          (cd /tmp/prev-bootstrap && shasum -a 256 -c "$archive.sha256")
+          # Use an immutable published Sig compiler as stage0.
           mkdir .prev-bootstrap
-          zstd -d "/tmp/prev-bootstrap/$archive" --stdout | tar -x -C .prev-bootstrap
-          PREV_SIG="$PWD/.prev-bootstrap/bootstrap-sig-aarch64-macos/bin/sig"
+          case "$STAGE0_TAG" in
+            bootstrap-sig-*)
+              archive=bootstrap-sig-aarch64-macos.tar.zst
+              gh release download "${STAGE0_TAG}" --pattern "$archive" --pattern "$archive.sha256" --dir /tmp/prev-bootstrap
+              (cd /tmp/prev-bootstrap && shasum -a 256 -c "$archive.sha256")
+              zstd -d "/tmp/prev-bootstrap/$archive" --stdout | tar -x -C .prev-bootstrap --strip-components=1
+              ;;
+            sig-*)
+              archive=sig-aarch64-macos.tar.xz
+              gh release download "${STAGE0_TAG}" --pattern "$archive" --pattern SHA256SUMS.txt --dir /tmp/prev-bootstrap
+              (cd /tmp/prev-bootstrap && grep "  $archive\$" SHA256SUMS.txt > "$archive.sha256" && shasum -a 256 -c "$archive.sha256")
+              tar -xJf "/tmp/prev-bootstrap/$archive" -C .prev-bootstrap --strip-components=1
+              ;;
+            *) echo "unsupported stage0: $STAGE0_TAG" >&2; exit 2 ;;
+          esac
+          PREV_SIG="$PWD/.prev-bootstrap/bin/sig"
           chmod +x "$PREV_SIG"
           "$PREV_SIG" version
           echo "PREV_SIG=$PREV_SIG" >> "$GITHUB_ENV"
+
+      - name: Build the bridge compiler
+        if: inputs.bridge
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash ci/build-bridge.sh \
+            "$PREV_SIG" \
+            "$PWD/.prev-bootstrap/lib" \
+            "$LLVM_PREFIX" \
+            aarch64-macos-none \
+            build/bridge/sig \
+            .sig-cache/bridge
+          echo "PREV_SIG=$PWD/build/bridge/sig" >> "$GITHUB_ENV"
 
       - name: Build native macOS bootstrap
         shell: bash

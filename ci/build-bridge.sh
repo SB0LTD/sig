@@ -26,7 +26,7 @@ CACHE="$(cd "$6" && pwd)"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 test -x "$STAGE0"
-test -f "$STAGE0_LIB/compiler_rt.sig"
+test -f "$STAGE0_LIB/std/std.sig"
 git -C "$ROOT" cat-file -e "$BRIDGE_REVISION^{commit}" || {
   echo "bridge revision $BRIDGE_REVISION is missing: check out the full history" >&2
   exit 1
@@ -37,22 +37,9 @@ mkdir -p "$CACHE/tree"
 git -C "$ROOT" archive "$BRIDGE_REVISION" | tar -x -C "$CACHE/tree"
 "${PYTHON:-python3}" "$ROOT/ci/bridge_tree.py" "$CACHE/tree" "$STAGE0_LIB"
 
-# Clang's built-in headers belong to the Clang inside the previous compiler.
-rm -rf "$CACHE/tree/lib/include"
-cp -r "$STAGE0_LIB/include" "$CACHE/tree/lib/include"
-
-# 128-bit integers and floats changed how they are passed to the runtime library, so the calls that
-# the previous compiler emits need the previous compiler's own library.
-# -fno-builtin: otherwise LLVM turns the copy loop inside memcpy into a call to memcpy.
-"$STAGE0" build-obj "$STAGE0_LIB/compiler_rt.sig" \
-  -target "$TARGET" \
-  -mcpu=baseline \
-  -OReleaseFast \
-  -fno-builtin \
-  -fstrip \
-  --cache-dir "$CACHE/compiler_rt" \
-  "-femit-bin=$CACHE/compiler_rt.o"
-
+# The C and C++ libraries, Clang's built-in headers and the runtime library stay those of the previous
+# compiler, which knows how to build them. Only the compiler's own code uses the new standard library.
 SB0_SIG_ROOT="$CACHE/tree" \
-SIG_RELEASE_FLAGS="$CACHE/compiler_rt.o -fno-compiler-rt --stack 67108864" \
+SIG_RELEASE_LIB_DIR="$(cd "$STAGE0_LIB" && pwd)" \
+SIG_RELEASE_FLAGS="--stack 67108864" \
   bash "$ROOT/ci/build-self-hosted-release.sh" "$STAGE0" "$LLVM_PREFIX" "$TARGET" "$OUTPUT" "$CACHE/build"
