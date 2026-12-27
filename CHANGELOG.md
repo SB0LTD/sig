@@ -30,7 +30,8 @@ C on ARM64, or that uses float `@mod` with a negative divisor.
   a miscompiled `switch` in the native x86-64 backend.
 - Faster `std.crypto`: AES and AEGIS without hardware AES, ECDSA and secp256k1
   verification, vectorized Argon2, parallel BLAKE3 and KangarooTwelve.
-- **Removed by Zig:** WASI with libc (`-lc` for `wasm32-wasi`), and the linkages
+- **Removed by Zig:** WASI with libc (`-lc` for `wasm32-wasi`; `sig build`
+  no longer asks for it there), and the linkages
   `.internal` and `.link_once` of `@export` and `@extern`.
 - **Moved by Zig:** start-up of thread-local storage is part of compiler-rt.
   `std.os.linux.getauxval` is for programs without libc; with libc, use

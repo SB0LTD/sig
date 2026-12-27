@@ -672,6 +672,12 @@ pub const Target_Triple = struct {
     abi: [32]u8 = undefined,
     abi_len: usize = 0,
 
+    /// Whether programs link libc unless the build says otherwise. There is none
+    /// for WASI since upstream Zig 0.18; `std` works there without it.
+    pub fn hasLibc(self: *const Target_Triple) bool {
+        return !sig_mem.startsWith(u8, self.os[0..self.os_len], "wasi");
+    }
+
     /// Whether both name the same target, written the same way.
     pub fn eql(self: *const Target_Triple, other: *const Target_Triple) bool {
         return sig_mem.eql(u8, self.arch[0..self.arch_len], other.arch[0..other.arch_len]) and
@@ -1830,12 +1836,14 @@ test "compile step: its own target counts, without -Dcpu and without the build's
     try ctx.buildCompileCommand(same, "sig", "c", "out", &Object_Test.cmd);
     try std.testing.expectEqualStrings("x86_64-linux", Object_Test.cmd.getArg(try Object_Test.expectArg("-target") + 1));
     _ = try Object_Test.expectArg("-mcpu=x86_64_v3");
+    _ = try Object_Test.expectArg("-lc");
     try ctx.linkObject(same, object);
 
     Object_Test.cmd = .{};
     try ctx.buildCompileCommand(other, "sig", "c", "out", &Object_Test.cmd);
     try std.testing.expectEqualStrings("wasm32-wasi", Object_Test.cmd.getArg(try Object_Test.expectArg("-target") + 1));
     try std.testing.expect(Object_Test.argIndex("-mcpu=x86_64_v3") == null);
+    try std.testing.expect(Object_Test.argIndex("-lc") == null); // WASI has no libc
     try std.testing.expectError(error.BufferTooSmall, ctx.linkObject(other, object));
 }
 
@@ -5610,7 +5618,7 @@ pub const Build_Context = struct {
 
         // An explicit false must also apply to cross targets. Otherwise a
         // portable baseline target silently re-enables libc/pthread allocation.
-        if (optBool(&self.options, "link-libc", true)) try cmd.appendArg("-lc");
+        if (optBool(&self.options, "link-libc", self.stepTarget(step).hasLibc())) try cmd.appendArg("-lc");
         if (optBool(&self.options, "link-libcpp", false)) try cmd.appendArg("-lc++");
 
         try cmd.appendArg("--cache-dir");
