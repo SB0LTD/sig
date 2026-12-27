@@ -128,9 +128,10 @@ class Case(unittest.TestCase):
         self.git("checkout", "-q", "sig")
         readme = ("![s](https://img.shields.io/badge/synced%20with%20Zig-2020--01--01-2ea44f?style=flat)\nkeep\n"
                   "<!-- sig-sync:begin (written by the tool) -->\nold\n<!-- sig-sync:end -->\nafter\n")
-        self.commit({"README.md": readme}, "readme")
+        version = "const zig_version: std.SemanticVersion = .{ .major = 0, .minor = %d, .patch = 0 };\n"
+        self.commit({"README.md": readme + "badge/language-Zig%200.17.0--dev-blue\n", "build.sig": "// Sig's\n" + version % 17}, "readme")
         self.git("checkout", "-q", "upstream")
-        self.commit({"src/other.zig": "// zig 2\n", "README.md": "Zig 2\n"}, "change")
+        self.commit({"src/other.zig": "// zig 2\n", "README.md": "Zig 2\n", "build.zig": version % 18}, "change")
         new = self.git("rev-parse", "HEAD")
         self.run_tool()
         got = self.read("README.md")
@@ -140,7 +141,9 @@ class Case(unittest.TestCase):
         self.assertIn("| **Last sync** | %s |" % day, got)
         self.assertIn("Zig-%s-2ea44f?" % day.replace("-", "--"), got)
         self.assertNotIn("old", got)
-        self.assertTrue(got.endswith("<!-- sig-sync:end -->\nafter\n") and "\nkeep\n" in got, got)
+        self.assertIn("badge/language-Zig%200.18.0--dev-blue", got)
+        self.assertEqual(self.read("build.sig"), "// Sig's\n" + version % 18)
+        self.assertTrue(got.endswith("<!-- sig-sync:end -->\nafter\nbadge/language-Zig%200.18.0--dev-blue\n") and "\nkeep\n" in got, got)
         self.assertEqual(self.git("status", "--porcelain"), "")
 
     def test_survey_changes_nothing(self):

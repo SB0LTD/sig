@@ -280,7 +280,7 @@ Where Sig stands right now, written by the sync itself:
 
 ## Coming from Zig
 
-The language and `std` are Zig 0.17.0-dev, so what you know carries over. Two
+The language and `std` are Zig's, so what you know carries over. Two
 things are different in practice:
 
 - **Files end in `.sig`.** The compiler does not accept `.zig` files. Rename them,
