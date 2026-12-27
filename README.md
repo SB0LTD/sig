@@ -260,7 +260,7 @@ Where Sig stands right now, written by the sync itself:
 
 | Upstream Zig | In Sig now |
 |---|---|
-| **Latest upstream commit** | [`048b3ec3`](https://codeberg.org/ziglang/zig/commit/048b3ec32e0bfd4419e0fca4c44fa840b1d04030) of 2026-11-28 |
+| **Latest upstream commit** | [`5283aff7`](https://codeberg.org/ziglang/zig/commit/5283aff72643a9ebd4124944127892e5abfc6afb) of 2026-12-02 |
 | **Last sync** | 2026-12-27 |
 | **Language and `std`** | Zig 0.18.0-dev |
 | **LLVM** | 22.1.8 |
