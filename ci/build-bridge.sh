@@ -5,11 +5,14 @@
 # between. It can build BRIDGE_REVISION once ci/bridge_tree.py has put the old spelling back, and
 # that compiler builds today's source.
 #
-# Usage: build-bridge.sh STAGE0 STAGE0_LIB LLVM_PREFIX TARGET OUTPUT CACHE
+# Usage: build-bridge.sh STAGE0 STAGE0_LIB LLVM_PREFIX TARGET OUTPUT_DIR CACHE
+#
+# Writes OUTPUT_DIR/bin/sig[.exe] and OUTPUT_DIR/lib. Give that library to
+# build-self-hosted-release.sh as SIG_RELEASE_LIB_DIR: the C libraries in today's source have other files.
 set -euo pipefail
 
 if [ "$#" -ne 6 ]; then
-  echo "usage: $0 STAGE0 STAGE0_LIB LLVM_PREFIX TARGET OUTPUT CACHE" >&2
+  echo "usage: $0 STAGE0 STAGE0_LIB LLVM_PREFIX TARGET OUTPUT_DIR CACHE" >&2
   exit 2
 fi
 
@@ -20,7 +23,8 @@ STAGE0="$1"
 STAGE0_LIB="$2"
 LLVM_PREFIX="$3"
 TARGET="$4"
-OUTPUT="$5"
+mkdir -p "$5"
+OUTPUT="$(cd "$5" && pwd)"
 mkdir -p "$6"
 CACHE="$(cd "$6" && pwd)"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -32,9 +36,15 @@ git -C "$ROOT" cat-file -e "$BRIDGE_REVISION^{commit}" || {
   exit 1
 }
 
-rm -rf "$CACHE/tree"
+case "$TARGET" in
+  *-windows-*) BINARY=sig.exe ;;
+  *) BINARY=sig ;;
+esac
+
+rm -rf "$CACHE/tree" "$OUTPUT/lib"
 mkdir -p "$CACHE/tree"
 git -C "$ROOT" archive "$BRIDGE_REVISION" | tar -x -C "$CACHE/tree"
+cp -r "$CACHE/tree/lib" "$OUTPUT/lib"
 "${PYTHON:-python3}" "$ROOT/ci/bridge_tree.py" "$CACHE/tree" "$STAGE0_LIB"
 
 # The C and C++ libraries, Clang's built-in headers and the runtime library stay those of the previous
@@ -42,4 +52,4 @@ git -C "$ROOT" archive "$BRIDGE_REVISION" | tar -x -C "$CACHE/tree"
 SB0_SIG_ROOT="$CACHE/tree" \
 SIG_RELEASE_LIB_DIR="$(cd "$STAGE0_LIB" && pwd)" \
 SIG_RELEASE_FLAGS="--stack 67108864" \
-  bash "$ROOT/ci/build-self-hosted-release.sh" "$STAGE0" "$LLVM_PREFIX" "$TARGET" "$OUTPUT" "$CACHE/build"
+  bash "$ROOT/ci/build-self-hosted-release.sh" "$STAGE0" "$LLVM_PREFIX" "$TARGET" "$OUTPUT/bin/$BINARY" "$CACHE/build"

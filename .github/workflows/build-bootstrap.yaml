@@ -203,16 +203,17 @@ jobs:
             "$PWD/.prev-bootstrap/lib" \
             "$LLVM_PREFIX" \
             x86_64-linux-musl \
-            build/bridge/sig \
+            build/bridge \
             .sig-cache/bridge
-          echo "PREV_SIG=$PWD/build/bridge/sig" >> "$GITHUB_ENV"
+          echo "PREV_SIG=$PWD/build/bridge/bin/sig" >> "$GITHUB_ENV"
+          echo "BRIDGE_LIB=$PWD/build/bridge/lib" >> "$GITHUB_ENV"
 
       - name: Build portable x86_64 Linux bootstrap
         shell: bash
         run: |
           set -euo pipefail
           chmod +x ci/build-self-hosted-release.sh
-          ci/build-self-hosted-release.sh \
+          SIG_RELEASE_LIB_DIR="${BRIDGE_LIB:-}" ci/build-self-hosted-release.sh \
             "$PREV_SIG" \
             "$LLVM_PREFIX" \
             x86_64-linux-musl \
@@ -482,16 +483,17 @@ jobs:
             "$PWD/.prev-bootstrap/lib" \
             "$LLVM_PREFIX" \
             aarch64-macos-none \
-            build/bridge/sig \
+            build/bridge \
             .sig-cache/bridge
-          echo "PREV_SIG=$PWD/build/bridge/sig" >> "$GITHUB_ENV"
+          echo "PREV_SIG=$PWD/build/bridge/bin/sig" >> "$GITHUB_ENV"
+          echo "BRIDGE_LIB=$PWD/build/bridge/lib" >> "$GITHUB_ENV"
 
       - name: Build native macOS bootstrap
         shell: bash
         run: |
           set -euo pipefail
           chmod +x ci/build-self-hosted-release.sh
-          ci/build-self-hosted-release.sh \
+          SIG_RELEASE_LIB_DIR="${BRIDGE_LIB:-}" ci/build-self-hosted-release.sh \
             "$PREV_SIG" \
             "$LLVM_PREFIX" \
             aarch64-macos-none \
