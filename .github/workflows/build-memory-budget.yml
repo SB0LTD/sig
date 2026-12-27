@@ -5,7 +5,9 @@
 # measured, kept and used as the next estimate, and that a step which outgrows
 # its estimate holds back the next one. The same job asks for many steps at
 # once (ci/fixtures/request-steps): every requested step runs and every option
-# reaches the build host, or the request is refused with the limit named.
+# reaches the build host, or the request is refused with the limit named. It
+# also builds programs with an optimize mode or a target of their own
+# (ci/fixtures/step-optimize) and checks what each was compiled as.
 name: Build memory budget
 on:
   pull_request:
@@ -16,6 +18,7 @@ on:
       - 'lib/sig/process.sig'
       - 'ci/fixtures/memory-budget/**'
       - 'ci/fixtures/request-steps/**'
+      - 'ci/fixtures/step-optimize/**'
       - '.github/workflows/build-memory-budget.yml'
   workflow_dispatch:
 permissions:
@@ -103,3 +106,14 @@ jobs:
             workspace="$(cygpath -m "$workspace")"
           fi
           bash ci/fixtures/request-steps/run.sh "$SIG" "$workspace/lib" "$tmp/request-steps"
+      - name: Programs with an optimize mode or a target of their own
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$RUNNER_TEMP"
+          workspace="$GITHUB_WORKSPACE"
+          if command -v cygpath >/dev/null; then
+            tmp="$(cygpath -m "$tmp")"
+            workspace="$(cygpath -m "$workspace")"
+          fi
+          bash ci/fixtures/step-optimize/run.sh "$SIG" "$workspace/lib" "$tmp/step-optimize"

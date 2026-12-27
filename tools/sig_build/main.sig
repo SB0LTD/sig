@@ -185,6 +185,12 @@ pub const Step_Entry = struct {
     /// it gets a default peak-memory estimate when none is declared or
     /// measured. Set by registerPath; install and inline C++ steps clear it.
     runs_compiler: bool = false,
+    /// The optimize mode of a compile or object step, when it has its own;
+    /// null = the build's (Build_Context.stepOptimize).
+    optimize: ?Optimize_Mode = null,
+    /// The target of a compile step, when it has its own; an empty arch = the
+    /// build's (Build_Context.stepTarget).
+    target: Target_Triple = .{},
 };
 
 pub const Step_Registry = struct {
@@ -221,6 +227,8 @@ pub const Step_Registry = struct {
         entry.state = .pending;
         entry.max_rss_mib = 0;
         entry.runs_compiler = false;
+        entry.optimize = null;
+        entry.target = .{};
         self.count += 1;
 
         return @intCast(idx);
@@ -662,6 +670,13 @@ pub const Target_Triple = struct {
     os_len: usize = 0,
     abi: [32]u8 = undefined,
     abi_len: usize = 0,
+
+    /// Whether both name the same target, written the same way.
+    pub fn eql(self: *const Target_Triple, other: *const Target_Triple) bool {
+        return sig_mem.eql(u8, self.arch[0..self.arch_len], other.arch[0..other.arch_len]) and
+            sig_mem.eql(u8, self.os[0..self.os_len], other.os[0..other.os_len]) and
+            sig_mem.eql(u8, self.abi[0..self.abi_len], other.abi[0..other.abi_len]);
+    }
 
     /// Format as "arch-os-abi" into a caller buffer.
     pub fn format(self: *const Target_Triple, buf: *[PATH_BUF_SIZE]u8) SigError![]const u8 {
@@ -1274,12 +1289,18 @@ fn isolatedStepCacheDir(
 pub const Compile_Options = struct {
     source_path: []const u8,
     output_name: []const u8,
+    /// Not used: the compiler runs with a directory of its own for each step,
+    /// under the build's cache directory.
     cache_dir: []const u8,
-    optimize: Optimize_Mode,
-    target: ?*const Target_Triple,
+    /// null: the build's optimize mode (`-Doptimize`).
+    optimize: ?Optimize_Mode = null,
+    /// null: the build's target (`-Dtarget`). Copied by addCompileStep. A step
+    /// with another target than the build's does not get `-Dcpu`, a CPU model
+    /// of the build's target, and cannot link object steps.
+    target: ?*const Target_Triple = null,
     /// Module imports: each entry is a name→path pair to pass as -Mname=path flags.
     imports: []const Import_Entry,
-    /// Path to the sig/Sig compiler binary. If empty, uses "sig" (found via PATH).
+    /// Not used: every step runs the compiler that runs the build.
     compiler_path: []const u8,
     /// Optional Win32 resource script (.rc) to compile and link into the exe
     /// (icons, version info, manifest). The compiler compiles .rc natively; the
@@ -1321,7 +1342,6 @@ pub const Object_Entry = struct {
     /// In Step_Registry.paths, like the step's source path.
     cpu: Path_Ref = .{},
     level: Path_Ref = .{},
-    optimize: ?Optimize_Mode = null,
 };
 
 /// `step` (a compile or test step) links the object file `object` produces.
@@ -1739,6 +1759,79 @@ test "linkObject: compile and test steps link object files and run after their s
     try std.testing.expectError(error.BufferTooSmall, ctx.linkObject(plain, v3));
     try std.testing.expectError(error.BufferTooSmall, ctx.linkObject(v2, v3));
     try std.testing.expectEqual(@as(usize, 3), ctx.objects.link_count);
+}
+
+test "compile step: its own optimize mode counts, and without one the build's" {
+    if (builtin.os.tag == .linux and !builtin.link_libc) return error.SkipZigTest; // see above
+    const ctx = Object_Test.context("");
+    ctx.optimize = .Debug;
+    const app = try ctx.addCompileStep(.{ .source_path = "app.sig", .output_name = "app", .cache_dir = "", .imports = &.{}, .compiler_path = "" });
+    const engine = try ctx.addCompileStep(.{ .source_path = "engine.sig", .output_name = "engine", .cache_dir = "", .optimize = .ReleaseFast, .imports = &.{}, .compiler_path = "" });
+    const tool = try ctx.addCompileStep(.{ .source_path = "tool.sig", .output_name = "tool", .cache_dir = "", .optimize = .Debug, .imports = &.{}, .compiler_path = "" });
+
+    const flags = [_][]const u8{ "-ODebug", "-OReleaseSafe", "-OReleaseFast", "-OReleaseSmall" };
+    for ([_]Optimize_Mode{ .Debug, .ReleaseSafe, .ReleaseFast, .ReleaseSmall }, flags) |mode, flag| {
+        ctx.optimize = mode;
+        for ([_]Step_Handle{ app, engine, tool }, [_][]const u8{ flag, "-OReleaseFast", "-ODebug" }) |step, expected| {
+            Object_Test.cmd = .{};
+            try ctx.buildCompileCommand(step, "sig", "c", "out", &Object_Test.cmd);
+            for (flags) |candidate| {
+                try std.testing.expectEqual(sig_mem.eql(u8, candidate, expected), Object_Test.argIndex(candidate) != null);
+            }
+        }
+    }
+    // A mode does not stay behind in the registry's reused entries.
+    ctx.steps.count = 0;
+    ctx.steps.paths.len = 0;
+    _ = try ctx.addStep("first", "", undefined);
+    const reused = try ctx.addTestStep(.{ .name = "reused", .source_path = "reused.sig", .imports = &.{} });
+    try std.testing.expect(ctx.steps.entries[reused].optimize == null);
+}
+
+test "compile step: its own target counts, without -Dcpu and without the build's objects" {
+    if (builtin.os.tag == .linux and !builtin.link_libc) return error.SkipZigTest; // see above
+    const ctx = Object_Test.context("x86_64-linux");
+    try ctx.options.put("cpu", "x86_64_v3");
+    const object = try ctx.addObjectStep(.{ .name = "kernel", .source_path = "kernel.sig" });
+    const same = try ctx.addCompileStep(.{ .source_path = "app.sig", .output_name = "app", .cache_dir = "", .target = &ctx.target, .imports = &.{}, .compiler_path = "" });
+    var wasm = try Target_Triple.parse("wasm32-wasi");
+    const other = try ctx.addCompileStep(.{ .source_path = "app.sig", .output_name = "app-web", .cache_dir = "", .target = &wasm, .imports = &.{}, .compiler_path = "" });
+    wasm = .{}; // the step has its own copy
+
+    Object_Test.cmd = .{};
+    try ctx.buildCompileCommand(same, "sig", "c", "out", &Object_Test.cmd);
+    try std.testing.expectEqualStrings("x86_64-linux", Object_Test.cmd.getArg(try Object_Test.expectArg("-target") + 1));
+    _ = try Object_Test.expectArg("-mcpu=x86_64_v3");
+    try ctx.linkObject(same, object);
+
+    Object_Test.cmd = .{};
+    try ctx.buildCompileCommand(other, "sig", "c", "out", &Object_Test.cmd);
+    try std.testing.expectEqualStrings("wasm32-wasi", Object_Test.cmd.getArg(try Object_Test.expectArg("-target") + 1));
+    try std.testing.expect(Object_Test.argIndex("-mcpu=x86_64_v3") == null);
+    try std.testing.expectError(error.BufferTooSmall, ctx.linkObject(other, object));
+}
+
+test "a step's measured memory is kept for its own optimize mode and target" {
+    if (builtin.os.tag == .linux and !builtin.link_libc) return error.SkipZigTest; // see above
+    const ctx = Object_Test.context("");
+    const step = try ctx.addCompileStep(.{ .source_path = "engine.sig", .output_name = "engine", .cache_dir = "", .imports = &.{}, .compiler_path = "" });
+    const entry = &ctx.steps.entries[step];
+    const debug: Schedule_Options = .{ .optimize = "Debug" };
+    const fast: Schedule_Options = .{ .optimize = "ReleaseFast" };
+    const follows_debug = stepPeakKey(entry, &debug);
+    const follows_fast = stepPeakKey(entry, &fast);
+    try std.testing.expect(follows_debug != follows_fast);
+    // Its own mode decides, whatever the build's is; the same mode is the same
+    // entry, whether the step or the build names it.
+    entry.optimize = .ReleaseFast;
+    try std.testing.expectEqual(follows_fast, stepPeakKey(entry, &debug));
+    try std.testing.expectEqual(follows_fast, stepPeakKey(entry, &fast));
+    entry.target = try Target_Triple.parse("aarch64-linux");
+    try std.testing.expect(stepPeakKey(entry, &fast) != follows_fast);
+    try std.testing.expectEqual(stepPeakKey(entry, &fast), stepPeakKey(entry, &.{ .optimize = "ReleaseFast", .target = "aarch64-linux" }));
+    // An object step's own mode counts the same way.
+    const object = try ctx.addObjectStep(.{ .name = "kernel", .source_path = "kernel.sig", .optimize = .ReleaseSmall });
+    try std.testing.expectEqual(stepPeakKey(&ctx.steps.entries[object], &debug), stepPeakKey(&ctx.steps.entries[object], &fast));
 }
 
 // ── Version string resolution ────────────────────────────────────────────────
@@ -2546,7 +2639,8 @@ pub const Schedule_Options = struct {
     /// `ctx.setDefaultStepMaxRss`: the estimate of a step that runs the
     /// compiler and has nothing declared or measured. 0 = the built-in one.
     project_default: u64 = 0,
-    /// What, with the step name, identifies a step in `peaks`.
+    /// The build's mode, target and CPU model: with the step name, they
+    /// identify a step in `peaks`. A step's own mode or target goes first.
     optimize: []const u8 = "",
     target: []const u8 = "",
     cpu: []const u8 = "",
@@ -2560,7 +2654,10 @@ pub const Schedule_Options = struct {
 };
 
 fn stepPeakKey(entry: *const Step_Entry, options: *const Schedule_Options) u64 {
-    return memory_budget.stepKey(entry.name[0..entry.name_len], options.optimize, options.target, options.cpu);
+    const optimize: []const u8 = if (entry.optimize) |own| @tagName(own) else options.optimize;
+    var target_buf: [PATH_BUF_SIZE]u8 = undefined;
+    const target: []const u8 = if (entry.target.arch_len > 0) entry.target.format(&target_buf) catch options.target else options.target;
+    return memory_budget.stepKey(entry.name[0..entry.name_len], optimize, target, options.cpu);
 }
 
 /// A step's peak-memory estimate: declared, else measured last time, else the
@@ -4785,6 +4882,8 @@ pub const Build_Context = struct {
     pub fn addCompileStep(self: *Build_Context, opts: Compile_Options) SigError!Step_Handle {
         // Register a step named after the output binary.
         const handle = try self.steps.registerPath(opts.output_name, opts.source_path, &externalCompileStepFn);
+        self.steps.entries[handle].optimize = opts.optimize;
+        if (opts.target) |target| self.steps.entries[handle].target = target.*;
 
         // Store the source path in the step's desc field as a secondary record
         // so the compile command can be reconstructed at execution time.
@@ -4845,6 +4944,19 @@ pub const Build_Context = struct {
         return handle;
     }
 
+    /// The optimize mode a step compiles in: its own, else the build's
+    /// (`-Doptimize`).
+    pub fn stepOptimize(self: *const Build_Context, step: Step_Handle) Optimize_Mode {
+        return self.steps.entries[step].optimize orelse self.optimize;
+    }
+
+    /// The target a step compiles for: its own, else the build's (`-Dtarget`;
+    /// an empty arch when the build has none and compiles for the host).
+    pub fn stepTarget(self: *const Build_Context, step: Step_Handle) *const Target_Triple {
+        const own = &self.steps.entries[step].target;
+        return if (own.arch_len > 0) own else &self.target;
+    }
+
     /// The architecture this build compiles for: `-Dtarget`'s, else the host's.
     pub fn targetArch(self: *const Build_Context) []const u8 {
         if (self.target.arch_len > 0) return self.target.arch[0..self.target.arch_len];
@@ -4902,8 +5014,8 @@ pub const Build_Context = struct {
             .step = handle,
             .cpu = try self.steps.paths.put(opts.cpu),
             .level = try self.steps.paths.put(opts.level),
-            .optimize = opts.optimize,
         };
+        self.steps.entries[handle].optimize = opts.optimize;
         self.objects.count += 1;
 
         for (opts.imports) |imp| {
@@ -4927,9 +5039,10 @@ pub const Build_Context = struct {
     /// Link the object file an object step produces into `step`, a compile or
     /// test step, and make `step` run after it.
     ///
-    /// Errors: BufferTooSmall when `object` is not an object step or `step` is
-    /// not a compile or test step (the reason is printed), CapacityExceeded
-    /// when the link table or the step's dependency list is full.
+    /// Errors: BufferTooSmall when `object` is not an object step, or `step` is
+    /// not a compile or test step or has another target than the build's (the
+    /// reason is printed), CapacityExceeded when the link table or the step's
+    /// dependency list is full.
     pub fn linkObject(self: *Build_Context, step: Step_Handle, object: Step_Handle) SigError!void {
         if (step >= self.steps.count or object >= self.steps.count) return error.CapacityExceeded;
         const step_entry = &self.steps.entries[step];
@@ -4940,6 +5053,13 @@ pub const Build_Context = struct {
         }
         if (step_entry.make_fn != &externalCompileStepFn and step_entry.make_fn != &testStepFn) {
             printError(self.io_ctx, "linkObject: '{s}' is not a compile or test step, so it has no link to add '{s}' to", .{
+                step_entry.name[0..step_entry.name_len],
+                object_entry.name[0..object_entry.name_len],
+            });
+            return error.BufferTooSmall;
+        }
+        if (!self.stepTarget(step).eql(&self.target)) {
+            printError(self.io_ctx, "linkObject: '{s}' has a target of its own, and object steps such as '{s}' are compiled for the build's (-Dtarget)", .{
                 step_entry.name[0..step_entry.name_len],
                 object_entry.name[0..object_entry.name_len],
             });
@@ -5054,7 +5174,7 @@ pub const Build_Context = struct {
         try cmd.appendArg("build-obj");
 
         // Per-module options: they must precede the root -M declaration.
-        try cmd.appendArg(switch (object.optimize orelse self.optimize) {
+        try cmd.appendArg(switch (self.stepOptimize(step)) {
             .Debug => "-ODebug",
             .ReleaseSafe => "-OReleaseSafe",
             .ReleaseFast => "-OReleaseFast",
@@ -5329,46 +5449,45 @@ pub const Build_Context = struct {
 
     // --- Internal step functions ---
 
-    /// Compile an executable with the real Sig compiler process. The former
-    /// experimental in-process backend emitted a serialized request buffer;
-    /// that receipt is not an executable and must never satisfy a compile
-    /// step. This path preserves the bounded build graph while delegating
-    /// code generation/linking to the canonical compiler binary.
-    fn externalCompileStepFn(ctx: *Step_Context) SigError!void {
-        const build_ctx = ctx.build_ctx;
-        const io = ctx.io;
-        const entry = &build_ctx.steps.entries[ctx.step_handle];
-        const source_path = build_ctx.steps.pathOf(ctx.step_handle);
-        const compiler = if (ctx.compiler_path.len > 0) ctx.compiler_path else "sig";
-
-        var cmd: Command_Buffer = .{};
+    /// Build the `sig build-exe` command of a compile step.
+    fn buildCompileCommand(
+        self: *const Build_Context,
+        step: Step_Handle,
+        compiler: []const u8,
+        step_cache_dir: []const u8,
+        output: []const u8,
+        cmd: *Command_Buffer,
+    ) SigError!void {
+        const entry = &self.steps.entries[step];
+        const source_path = self.steps.pathOf(step);
         try cmd.appendArg(compiler);
         try cmd.appendArg("build-exe");
 
         // These are per-module options in the compiler CLI and therefore
         // must precede the root -M declaration. Appending them after all
         // modules silently compiled the host target/configuration instead.
-        try cmd.appendArg(switch (build_ctx.optimize) {
+        try cmd.appendArg(switch (self.stepOptimize(step)) {
             .Debug => "-ODebug",
             .ReleaseSafe => "-OReleaseSafe",
             .ReleaseFast => "-OReleaseFast",
             .ReleaseSmall => "-OReleaseSmall",
         });
-        if (build_ctx.target.arch_len > 0) {
+        const target = self.stepTarget(step);
+        if (target.arch_len > 0) {
             var target_buf: [PATH_BUF_SIZE]u8 = undefined;
-            const target = try build_ctx.target.format(&target_buf);
             try cmd.appendArg("-target");
-            try cmd.appendArg(target);
+            try cmd.appendArg(try target.format(&target_buf));
         }
         // Whole-build CPU model (-Dcpu=<model>). Without it the compiler's
         // default applies: this machine's CPU, or the target's baseline when
-        // the build has a -Dtarget.
-        try appendCpuArg(&cmd, build_ctx.wholeBuildCpu());
-        if (optBool(&build_ctx.options, "strip", false)) try cmd.appendArg("-fstrip");
+        // the build has a -Dtarget. It is a model of the build's target, so a
+        // step with another target compiles for that target's baseline.
+        if (target.eql(&self.target)) try appendCpuArg(cmd, self.wholeBuildCpu());
+        if (optBool(&self.options, "strip", false)) try cmd.appendArg("-fstrip");
 
         // Root imports are exactly those declared on this compile step.
         for (entry.module_deps[0..entry.module_dep_count]) |module_handle| {
-            const mod_entry = &build_ctx.modules.entries[module_handle];
+            const mod_entry = &self.modules.entries[module_handle];
             try cmd.appendArg("--dep");
             try cmd.appendArg(mod_entry.name[0..mod_entry.name_len]);
         }
@@ -5397,8 +5516,8 @@ pub const Build_Context = struct {
         // so a `-Denable-llvm` build linked sig.exe with no LLVM symbols
         // (undefined ZigLLVM*/LLVMInitialize*). The library -L/-l args are
         // appended later via appendLlvmLinkerArgs.
-        if (build_ctx.llvm_config.discovered) {
-            const llvm_cfg = &build_ctx.llvm_config;
+        if (self.llvm_config.discovered) {
+            const llvm_cfg = &self.llvm_config;
 
             // -cflags <shared flags> -I<include dirs> -D<defs> -- <cpp sources>
             try cmd.appendArg("-cflags");
@@ -5447,7 +5566,7 @@ pub const Build_Context = struct {
         var changed = true;
         while (changed) {
             changed = false;
-            for (build_ctx.modules.entries[0..build_ctx.modules.count], 0..) |mod_entry, module_index| {
+            for (self.modules.entries[0..self.modules.count], 0..) |mod_entry, module_index| {
                 if (!selected[module_index]) continue;
                 for (mod_entry.imports[0..mod_entry.import_count]) |dependency| {
                     if (!selected[dependency]) {
@@ -5457,15 +5576,15 @@ pub const Build_Context = struct {
                 }
             }
         }
-        for (build_ctx.modules.entries[0..build_ctx.modules.count], 0..) |*mod_entry, module_index| {
+        for (self.modules.entries[0..self.modules.count], 0..) |*mod_entry, module_index| {
             if (!selected[module_index]) continue;
             for (mod_entry.imports[0..mod_entry.import_count]) |dependency| {
-                const dep = &build_ctx.modules.entries[dependency];
+                const dep = &self.modules.entries[dependency];
                 try cmd.appendArg("--dep");
                 try cmd.appendArg(dep.name[0..dep.name_len]);
             }
             const name = mod_entry.name[0..mod_entry.name_len];
-            const module_path = build_ctx.modules.paths.get(mod_entry.source);
+            const module_path = self.modules.paths.get(mod_entry.source);
             var module_flag: [PATH_BUF_SIZE]u8 = undefined;
             const prefix_len = 2 + name.len + 1;
             const total = prefix_len + module_path.len;
@@ -5479,34 +5598,24 @@ pub const Build_Context = struct {
         }
 
         // Object files from object steps linked into this executable (linkObject).
-        try build_ctx.appendLinkedObjects(&cmd, ctx.step_handle);
+        try self.appendLinkedObjects(cmd, step);
 
         // An explicit false must also apply to cross targets. Otherwise a
         // portable baseline target silently re-enables libc/pthread allocation.
-        if (optBool(&build_ctx.options, "link-libc", true)) try cmd.appendArg("-lc");
-        if (optBool(&build_ctx.options, "link-libcpp", false)) try cmd.appendArg("-lc++");
+        if (optBool(&self.options, "link-libc", true)) try cmd.appendArg("-lc");
+        if (optBool(&self.options, "link-libcpp", false)) try cmd.appendArg("-lc++");
 
-        var step_cache_path_buf: [PATH_BUF_SIZE]u8 = undefined;
-        var step_cache_id_buf: [32]u8 = undefined;
-        const step_cache_dir = try isolatedStepCacheDir(build_ctx, ctx.step_handle, io, &step_cache_path_buf, &step_cache_id_buf);
         try cmd.appendArg("--cache-dir");
         try cmd.appendArg(step_cache_dir);
-        if (build_ctx.global_cache_dir_len > 0) {
+        if (self.global_cache_dir_len > 0) {
             try cmd.appendArg("--global-cache-dir");
-            try cmd.appendArg(build_ctx.global_cache_dir[0..build_ctx.global_cache_dir_len]);
+            try cmd.appendArg(self.global_cache_dir[0..self.global_cache_dir_len]);
         }
-        if (build_ctx.sig_lib_dir_len > 0) {
+        if (self.sig_lib_dir_len > 0) {
             try cmd.appendArg("--Sig-lib-dir");
-            try cmd.appendArg(build_ctx.sig_lib_dir[0..build_ctx.sig_lib_dir_len]);
+            try cmd.appendArg(self.sig_lib_dir[0..self.sig_lib_dir_len]);
         }
 
-        var bin_dir_buf: [PATH_BUF_SIZE]u8 = undefined;
-        const bin_dir = sig_fs.joinPath(&bin_dir_buf, &.{ build_ctx.install_prefix[0..build_ctx.install_prefix_len], "bin" }) catch return error.BufferTooSmall;
-        sig_io.Dir.cwd().createDirPath(io, bin_dir) catch return error.BufferTooSmall;
-        var bin_name_buf: [NAME_BUF_SIZE]u8 = undefined;
-        const bin_name = resolveOutputBinName(&bin_name_buf, entry.name[0..entry.name_len], if (build_ctx.target.arch_len > 0) &build_ctx.target else null);
-        var output_buf: [PATH_BUF_SIZE]u8 = undefined;
-        const output = sig_fs.joinPath(&output_buf, &.{ bin_dir, bin_name }) catch return error.BufferTooSmall;
         var emit_flag: [PATH_BUF_SIZE]u8 = undefined;
         const emit_prefix = "-femit-bin=";
         if (emit_prefix.len + output.len > emit_flag.len) return error.BufferTooSmall;
@@ -5519,10 +5628,38 @@ pub const Build_Context = struct {
         // the root module block above (see the LLVM C++ block after -Mroot).
         // Here we append the global linker args: -L<lib dir> and -l<lib> for
         // every discovered LLVM/Clang/LLD/system library + libc++.
-        if (build_ctx.llvm_config.discovered) {
-            try appendLlvmLinkerArgs(&cmd, build_ctx);
+        if (self.llvm_config.discovered) {
+            try appendLlvmLinkerArgs(cmd, self);
         }
+    }
 
+    /// Compile an executable with the real Sig compiler process. The former
+    /// experimental in-process backend emitted a serialized request buffer;
+    /// that receipt is not an executable and must never satisfy a compile
+    /// step. This path preserves the bounded build graph while delegating
+    /// code generation/linking to the canonical compiler binary.
+    fn externalCompileStepFn(ctx: *Step_Context) SigError!void {
+        const build_ctx = ctx.build_ctx;
+        const io = ctx.io;
+        const entry = &build_ctx.steps.entries[ctx.step_handle];
+        const source_path = build_ctx.steps.pathOf(ctx.step_handle);
+        const compiler = if (ctx.compiler_path.len > 0) ctx.compiler_path else "sig";
+
+        var step_cache_path_buf: [PATH_BUF_SIZE]u8 = undefined;
+        var step_cache_id_buf: [32]u8 = undefined;
+        const step_cache_dir = try isolatedStepCacheDir(build_ctx, ctx.step_handle, io, &step_cache_path_buf, &step_cache_id_buf);
+
+        var bin_dir_buf: [PATH_BUF_SIZE]u8 = undefined;
+        const bin_dir = sig_fs.joinPath(&bin_dir_buf, &.{ build_ctx.install_prefix[0..build_ctx.install_prefix_len], "bin" }) catch return error.BufferTooSmall;
+        sig_io.Dir.cwd().createDirPath(io, bin_dir) catch return error.BufferTooSmall;
+        const target = build_ctx.stepTarget(ctx.step_handle);
+        var bin_name_buf: [NAME_BUF_SIZE]u8 = undefined;
+        const bin_name = resolveOutputBinName(&bin_name_buf, entry.name[0..entry.name_len], if (target.arch_len > 0) target else null);
+        var output_buf: [PATH_BUF_SIZE]u8 = undefined;
+        const output = sig_fs.joinPath(&output_buf, &.{ bin_dir, bin_name }) catch return error.BufferTooSmall;
+
+        var cmd: Command_Buffer = .{};
+        try build_ctx.buildCompileCommand(ctx.step_handle, compiler, step_cache_dir, output, &cmd);
         printMsg(io, "compile: {s} -> {s} ({d} modules)", .{ source_path, output, build_ctx.modules.count });
         var stderr_buf: [STDERR_CAPTURE_SIZE]u8 = undefined;
         var stderr_len: usize = 0;
@@ -5584,7 +5721,8 @@ pub const Build_Context = struct {
         comp_ctx.setOutputName(output_name) catch return error.BufferTooSmall;
 
         // Optimization mode: map from Build_Context's enum to compile module's enum.
-        comp_ctx.optimize = switch (build_ctx.optimize) {
+        const optimize = build_ctx.stepOptimize(ctx.step_handle);
+        comp_ctx.optimize = switch (optimize) {
             .Debug => .Debug,
             .ReleaseSafe => .ReleaseSafe,
             .ReleaseFast => .ReleaseFast,
@@ -5592,10 +5730,11 @@ pub const Build_Context = struct {
         };
 
         // Target triple: map from Build_Context's string-based triple to typed enums.
-        if (build_ctx.target.arch_len > 0) {
-            const arch_str = build_ctx.target.arch[0..build_ctx.target.arch_len];
-            const os_str = build_ctx.target.os[0..build_ctx.target.os_len];
-            const abi_str = build_ctx.target.abi[0..build_ctx.target.abi_len];
+        const target = build_ctx.stepTarget(ctx.step_handle);
+        if (target.arch_len > 0) {
+            const arch_str = target.arch[0..target.arch_len];
+            const os_str = target.os[0..target.os_len];
+            const abi_str = target.abi[0..target.abi_len];
 
             comp_ctx.target.arch = mapArch(arch_str);
             comp_ctx.target.os = mapOs(os_str);
@@ -5617,7 +5756,7 @@ pub const Build_Context = struct {
         comp_ctx.thread_limit = build_ctx.thread_count;
 
         // Linking flags from build options.
-        const link_libc = optBool(&build_ctx.options, "link-libc", build_ctx.target.arch_len > 0);
+        const link_libc = optBool(&build_ctx.options, "link-libc", target.arch_len > 0);
         const link_libcpp = optBool(&build_ctx.options, "link-libcpp", false);
         comp_ctx.link_libc = link_libc;
         comp_ctx.link_libcpp = link_libcpp;
@@ -5674,12 +5813,7 @@ pub const Build_Context = struct {
 
         printMsg(io, "engineStepFn: compiling {s} (optimize={s}, modules={d})", .{
             source_path,
-            switch (build_ctx.optimize) {
-                .Debug => "Debug",
-                .ReleaseSafe => "ReleaseSafe",
-                .ReleaseFast => "ReleaseFast",
-                .ReleaseSmall => "ReleaseSmall",
-            },
+            @tagName(optimize),
             build_ctx.modules.count,
         });
 
@@ -5689,15 +5823,9 @@ pub const Build_Context = struct {
         // TODO: incorporate full flags concatenation and source content hash for
         // complete content-change detection. For now, path+optimize+target suffices
         // to detect flag/target changes across rebuilds.
-        const opt_str: []const u8 = switch (build_ctx.optimize) {
-            .Debug => "Debug",
-            .ReleaseSafe => "ReleaseSafe",
-            .ReleaseFast => "ReleaseFast",
-            .ReleaseSmall => "ReleaseSmall",
-        };
         const cache_key = compile.Content_Hash_Cache.computeKey(
             source_path,
-            opt_str,
+            @tagName(optimize),
             comp_ctx.target,
         );
 
