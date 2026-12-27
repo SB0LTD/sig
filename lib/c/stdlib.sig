@@ -12,8 +12,8 @@ comptime {
     _ = @import("stdlib/rand.sig");
     _ = @import("stdlib/drand48.sig");
 
-    if (builtin.target.isMuslLibC() or builtin.target.isWasiLibC()) {
-        // Functions specific to musl and wasi-libc.
+    if (builtin.target.isMuslLibC()) {
+        // Functions specific to musl.
         symbol(&abs, "abs");
         symbol(&labs, "labs");
         symbol(&llabs, "llabs");

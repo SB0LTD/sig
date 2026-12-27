@@ -291,10 +291,21 @@ pub fn hasLldSupport(ofmt: std.Target.ObjectFormat) bool {
     };
 }
 
+pub fn preferNewLinkerOverLld(target: *const std.Target) bool {
+    return switch (target.ofmt) {
+        .elf => switch (target.cpu.arch) {
+            // Elf2 is more complete than LLD on these targets.
+            .sparc64 => true,
+            else => false,
+        },
+        else => false,
+    };
+}
+
 /// Returns `true` if `ofmt` has two linker implementations, so `-fnew-linker` is meaningful.
 pub fn hasNewLinker(ofmt: std.Target.ObjectFormat) bool {
     return switch (ofmt) {
-        .elf => true,
+        .elf, .macho => true,
         else => false,
     };
 }
@@ -358,10 +369,6 @@ pub fn clangSupportsStackProtector(target: *const std.Target) bool {
         .spirv32, .spirv64 => return false,
         else => true,
     };
-}
-
-pub fn libcProvidesStackProtector(target: *const std.Target) bool {
-    return !target.isMinGW() and target.os.tag != .wasi and !target.cpu.arch.isSpirV();
 }
 
 /// Returns true if `@returnAddress()` is supported by the target and has a
@@ -477,7 +484,7 @@ pub fn canBuildLibUbsanRt(target: *const std.Target) enum { no, yes, llvm_only, 
 /// Whether libzigc can fill-in the gaps of an existing libc
 /// or *is* the libc of the target.
 pub fn wantsZigC(target: *const std.Target, link_mode: std.lang.LinkMode) bool {
-    return (target.isMuslLibC() and link_mode == .static) or target.isWasiLibC() or target.isMinGW();
+    return (target.isMuslLibC() and link_mode == .static) or target.isMinGW();
 }
 
 pub fn hasRedZone(target: *const std.Target) bool {
@@ -509,7 +516,7 @@ pub fn libcFullLinkFlags(target: *const std.Target) []const []const u8 {
         },
         // On SerenityOS libc includes libm, libpthread, libdl, and libssp.
         .serenity => &.{"-lc"},
-        else => &.{},
+        else => if (target.os.tag.isDarwin()) &.{"-lSystem"} else &.{},
     };
     return result;
 }
@@ -614,6 +621,7 @@ pub fn defaultAddressSpace(
     // The default address space for functions on AVR is .flash to produce
     // correct fixups into progmem.
     if (context == .function and target.cpu.arch == .avr) return .flash;
+    if (context == .global_mutable and target.os.tag == .vulkan) return .private;
     return .generic;
 }
 
@@ -659,6 +667,7 @@ pub fn shouldBlockPointerOps(target: *const std.Target, as: AddressSpace) bool {
         // Logical pointers that never support operations
         .constant,
         .local,
+        .private,
         .input,
         .output,
         .uniform,

@@ -347,7 +347,7 @@ fn newSymbol(sb0: *Sb0) Allocator.Error!SymIndex {
     return idx;
 }
 
-fn navSymbol(sb0: *Sb0, nav_index: InternPool.Nav.Index) Allocator.Error!SymIndex {
+fn navSymbolIndex(sb0: *Sb0, nav_index: InternPool.Nav.Index) Allocator.Error!SymIndex {
     const gpa = sb0.base.comp.gpa;
     const gop = try sb0.navs.getOrPut(gpa, nav_index);
     if (!gop.found_existing) gop.value_ptr.* = try sb0.newSymbol();
@@ -357,8 +357,8 @@ fn navSymbol(sb0: *Sb0, nav_index: InternPool.Nav.Index) Allocator.Error!SymInde
 /// Codegen-facing NAV reference resolver (parity with `Elf2.navSymbol`).
 /// Returns a stable, type-erased symbol id for the given NAV, allocating one on
 /// first reference.
-pub fn navSymbolId(sb0: *Sb0, nav_index: InternPool.Nav.Index) link.Error!link.File.SymbolId {
-    const si = try sb0.navSymbol(nav_index);
+pub fn navSymbol(sb0: *Sb0, nav_index: InternPool.Nav.Index) link.Error!link.File.SymbolId {
+    const si = try sb0.navSymbolIndex(nav_index);
     return si.toTypeErased();
 }
 
@@ -462,7 +462,7 @@ fn updateFuncInner(
     const zcu = pt.zcu;
     const func = zcu.funcInfo(func_index);
 
-    const si = try sb0.navSymbol(func.owner_nav);
+    const si = try sb0.navSymbolIndex(func.owner_nav);
     const ni = try sb0.ensureSymbolNode(si, .@"16");
     sb0.resetNodeRelocs(ni);
     try ni.moved(sb0.base.comp.gpa, &sb0.mf);
@@ -516,7 +516,7 @@ fn updateNavInner(
     if (ip.indexToKey(nav.resolved.?.value) == .@"extern") return;
     if (!Type.fromInterned(nav.resolved.?.type).hasRuntimeBits(zcu)) return;
 
-    const si = try sb0.navSymbol(nav_index);
+    const si = try sb0.navSymbolIndex(nav_index);
     const align_ip = nav.resolved.?.@"align";
     const alignment: Alignment = if (align_ip == .none) .@"8" else .fromIp(align_ip);
     si.ptr(sb0).tls = nav.resolved.?.@"threadlocal" and sb0.base.comp.config.any_non_single_threaded;
@@ -618,7 +618,7 @@ pub fn updateExports(
     for (export_indices) |export_index| {
         const exp = export_index.ptr(zcu);
         const target_si: SymIndex = switch (exp.exported) {
-            .nav => |nav| try sb0.navSymbol(nav),
+            .nav => |nav| try sb0.navSymbolIndex(nav),
             .uav => |uav| try sb0.uavSymbolIndex(uav),
         };
         const name = exp.opts.name.toSlice(ip);
@@ -660,29 +660,13 @@ pub fn updateExports(
 
 // ── Relocations (called back from codegen via link.File) ──
 
-pub fn getNavVAddr(
-    sb0: *Sb0,
-    pt: Zcu.PerThread,
-    nav_index: InternPool.Nav.Index,
-    reloc_info: link.File.RelocInfo,
-) link.Error!u64 {
-    _ = pt;
-    const si = try sb0.navSymbol(nav_index);
-    try sb0.recordReloc(reloc_info, si);
-    return si.ptr(sb0).value;
+/// Records that the pointer at `reloc_info.offset` is patched with the address of
+/// `reloc_info.target` during `flush`.
+pub fn relocSymAddr(sb0: *Sb0, reloc_info: link.File.RelocInfo) link.Error!void {
+    return sb0.recordReloc(reloc_info, SymIndex.fromTypeErased(reloc_info.target));
 }
 
-pub fn getUavVAddr(
-    sb0: *Sb0,
-    uav_val: InternPool.Index,
-    reloc_info: link.File.RelocInfo,
-) link.Error!u64 {
-    const si = try sb0.uavSymbolIndex(uav_val);
-    try sb0.recordReloc(reloc_info, si);
-    return si.ptr(sb0).value;
-}
-
-pub fn lowerUav(
+pub fn uavSymbol(
     sb0: *Sb0,
     pt: Zcu.PerThread,
     uav_val: InternPool.Index,
@@ -2142,7 +2126,7 @@ pub fn updateLineNumber(sb0: *Sb0, pt: Zcu.PerThread, ti_id: InternPool.TrackedI
     _ = line;
 }
 
-pub fn loadInput(sb0: *Sb0, input: link.File.Input) anyerror!void {
+pub fn loadInput(sb0: *Sb0, input: link.Input) anyerror!void {
     _ = sb0;
     _ = input;
 }

@@ -1,0 +1,8 @@
+#exe {
+--name mal
+-Mroot=main.sig
+#}
+
+#write main.sig main.sig
+#update
+#check lldb lldb

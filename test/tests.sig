@@ -13,7 +13,6 @@ const link = @import("link.sig");
 // Implementations
 pub const ErrorTracesContext = @import("src/ErrorTrace.sig");
 pub const StackTracesContext = @import("src/StackTrace.sig");
-pub const DebuggerContext = @import("src/Debugger.sig");
 pub const LlvmIrContext = @import("src/LlvmIr.sig");
 pub const LibcContext = @import("src/Libc.sig");
 pub const LinkContext = @import("src/Link.sig");
@@ -1068,15 +1067,14 @@ const module_test_targets = blk: {
                 .abi = .none,
             },
         },
-        // SPARC linking support is currently incomplete.
-        // .{
-        //     .target = .{
-        //         .cpu_arch = .sparc64,
-        //         .os_tag = .linux,
-        //         .abi = .gnu,
-        //     },
-        //     .link_libc = true,
-        // },
+        .{
+            .target = .{
+                .cpu_arch = .sparc64,
+                .os_tag = .linux,
+                .abi = .gnu,
+            },
+            .link_libc = true,
+        },
 
         // Calls are normally lowered to branch instructions that only support +/- 16 MB range when
         // targeting Thumb. This easily becomes insufficient for our test binaries, so use long
@@ -1295,7 +1293,6 @@ const module_test_targets = blk: {
                 .os_tag = .linux,
             },
             .new_linker = true,
-            .skip_modules = &.{ "compiler-rt", "behavior" }, // '@export' with '.internal' linkage
         },
         .{
             .target = .{
@@ -1305,7 +1302,6 @@ const module_test_targets = blk: {
             },
             .link_libc = true,
             .new_linker = true,
-            .skip_modules = &.{ "compiler-rt", "behavior" }, // '@export' with '.internal' linkage
         },
         .{
             .target = .{
@@ -1315,7 +1311,6 @@ const module_test_targets = blk: {
             },
             .link_libc = true,
             .new_linker = true,
-            .skip_modules = &.{ "compiler-rt", "behavior" }, // '@export' with '.internal' linkage
         },
 
         // Darwin Targets
@@ -1621,14 +1616,6 @@ const module_test_targets = blk: {
                 .abi = .none,
             },
         },
-        .{
-            .target = .{
-                .cpu_arch = .wasm32,
-                .os_tag = .wasi,
-                .abi = .musl,
-            },
-            .link_libc = true,
-        },
 
         // Windows Targets
 
@@ -1661,45 +1648,6 @@ const module_test_targets = blk: {
                 .abi = .gnu,
             },
             .link_libc = true,
-        },
-
-        .{
-            .target = std.Target.Query.parse(.{
-                .arch_os_abi = "thumb-windows-msvc",
-                .cpu_features = "baseline+long_calls",
-            }) catch unreachable,
-            .pic = false, // Long calls don't work with PIC.
-            .function_sections = true,
-            .data_sections = true,
-        },
-        .{
-            .target = std.Target.Query.parse(.{
-                .arch_os_abi = "thumb-windows-msvc",
-                .cpu_features = "baseline+long_calls",
-            }) catch unreachable,
-            .link_libc = true,
-            .pic = false, // Long calls don't work with PIC.
-            .function_sections = true,
-            .data_sections = true,
-        },
-        .{
-            .target = std.Target.Query.parse(.{
-                .arch_os_abi = "thumb-windows-gnu",
-                .cpu_features = "baseline+long_calls",
-            }) catch unreachable,
-            .pic = false, // Long calls don't work with PIC.
-            .function_sections = true,
-            .data_sections = true,
-        },
-        .{
-            .target = std.Target.Query.parse(.{
-                .arch_os_abi = "thumb-windows-gnu",
-                .cpu_features = "baseline+long_calls",
-            }) catch unreachable,
-            .link_libc = true,
-            .pic = false, // Long calls don't work with PIC.
-            .function_sections = true,
-            .data_sections = true,
         },
 
         .{
@@ -2094,25 +2042,6 @@ const c_abi_targets = blk: {
             },
         },
 
-        // WASI Targets
-
-        .{
-            .target = .{
-                .cpu_arch = .wasm32,
-                .os_tag = .wasi,
-                .abi = .musl,
-            },
-        },
-        .{
-            .target = .{
-                .cpu_arch = .wasm32,
-                .os_tag = .wasi,
-                .abi = .musl,
-            },
-            .use_llvm = false,
-            .use_lld = false,
-        },
-
         // Windows Targets
 
         .{
@@ -2250,17 +2179,20 @@ const link_targets = blk: {
     };
 };
 
-const IncrementalTarget = struct {
+/// These are passed to `src/Runner.zig` as `<target>-<cache_mode>-<backend>-<linker>-<pic>` strings.
+///
+/// If only one specific test is failing on a target, instead of entirely disabling the target here, you
+/// can skip the target for that specific test only by adding a line like this to top of the manifest:
+///   #skip x86_64-linux-selfhosted
+const RunnerTarget = struct {
     target: std.Target.Query,
+    cache_mode: enum { whole, incremental },
     backend: enum { selfhosted, llvm, cbe },
+    linker: enum { lld, old, new },
+    pic: enum { nopic, pic, pie },
 };
 
-/// These are passed to `incr-check` as `<target>-<backend>` strings.
-///
-/// If only one specific test is failing on a target, instead of entirely disabling the target here,
-/// you can skip the target for that specific test only by adding a line like this to the manifest:
-///   #skip_target=x86_64-linux-selfhosted
-const incremental_targets = &[_]IncrementalTarget{
+pub const incremental_matrix: []const RunnerTarget = &.{
     // Avoid adding more CBE or LLVM targets without good reason: they're a lot slower than others
     // to run due to the output (C source code or LLVM IR) being built non-incrementally (by Clang
     // or LLVM). We just have a couple here to make sure that it works.
@@ -2268,49 +2200,71 @@ const incremental_targets = &[_]IncrementalTarget{
         .target = .{
             .cpu_arch = .x86_64,
             .os_tag = .linux,
+            .abi = .musl,
         },
+        .cache_mode = .incremental,
         .backend = .cbe,
+        .linker = .old,
+        .pic = .nopic,
     },
     .{
         .target = .{
             .cpu_arch = .x86_64,
             .os_tag = .linux,
+            .abi = .none,
         },
+        .cache_mode = .incremental,
         .backend = .llvm,
+        .linker = .lld,
+        .pic = .nopic,
     },
 
     .{
         .target = .{
             .cpu_arch = .x86_64,
             .os_tag = .linux,
+            .abi = .none,
         },
+        .cache_mode = .incremental,
         .backend = .selfhosted,
+        .linker = .new,
+        .pic = .nopic,
     },
     .{
         .target = .{
             .cpu_arch = .x86_64,
             .os_tag = .windows,
+            .abi = .none,
         },
+        .cache_mode = .incremental,
         .backend = .selfhosted,
+        .linker = .old,
+        .pic = .pic,
     },
     .{
         .target = .{
             .cpu_arch = .wasm32,
             .os_tag = .wasi,
+            .abi = .none,
         },
+        .cache_mode = .incremental,
         .backend = .selfhosted,
+        .linker = .old,
+        .pic = .nopic,
     },
 };
 
-const debugger_matrix: []const DebuggerContext.TestTarget = &.{
+pub const debugger_matrix: []const RunnerTarget = &.{
     .{
         .target = .{
             .cpu_arch = .x86_64,
             .os_tag = .linux,
             .abi = .none,
         },
-        .pic = false,
+        .cache_mode = .whole,
+        .backend = .selfhosted,
         .linker = .old,
+        .pic = .nopic,
     },
     .{
         .target = .{
@@ -2318,8 +2272,10 @@ const debugger_matrix: []const DebuggerContext.TestTarget = &.{
             .os_tag = .linux,
             .abi = .none,
         },
-        .pic = true,
+        .cache_mode = .whole,
+        .backend = .selfhosted,
         .linker = .old,
+        .pic = .pic,
     },
     .{
         .target = .{
@@ -2327,8 +2283,10 @@ const debugger_matrix: []const DebuggerContext.TestTarget = &.{
             .os_tag = .linux,
             .abi = .none,
         },
-        .pic = false,
+        .cache_mode = .whole,
+        .backend = .selfhosted,
         .linker = .new,
+        .pic = .nopic,
     },
     .{
         .target = .{
@@ -2336,8 +2294,32 @@ const debugger_matrix: []const DebuggerContext.TestTarget = &.{
             .os_tag = .linux,
             .abi = .none,
         },
-        .pic = true,
+        .cache_mode = .whole,
+        .backend = .selfhosted,
         .linker = .new,
+        .pic = .pic,
+    },
+    .{
+        .target = .{
+            .cpu_arch = .x86_64,
+            .os_tag = .linux,
+            .abi = .none,
+        },
+        .cache_mode = .incremental,
+        .backend = .selfhosted,
+        .linker = .new,
+        .pic = .nopic,
+    },
+    .{
+        .target = .{
+            .cpu_arch = .x86_64,
+            .os_tag = .linux,
+            .abi = .none,
+        },
+        .cache_mode = .incremental,
+        .backend = .selfhosted,
+        .linker = .new,
+        .pic = .pic,
     },
 };
 
@@ -2545,7 +2527,7 @@ pub fn addStandaloneTests(
         .simple_skip_release_small = mem.findScalar(OptimizeMode, optimize_modes, .small) == null,
     });
     const test_cases_dep_step = test_cases_dep.builder.default_step;
-    test_cases_dep_step.name = b.graph.dupeString(test_cases_dep_name);
+    test_cases_dep_step.name = test_cases_dep_name;
     step.dependOn(test_cases_dep.builder.default_step);
     return step;
 }
@@ -3339,7 +3321,7 @@ pub fn addCases(
 
     var cases = @import("src/Cases.sig").init(gpa, arena, io);
 
-    b.dependOnDirectory(b.path("test/cases"));
+    b.dependOnDirectoryContents(b.path("test/cases"));
 
     var dir = try b.root.openDir(io, "test/cases", .{ .iterate = true });
     defer dir.close(io);
@@ -3354,24 +3336,7 @@ pub fn addCases(
     );
 }
 
-pub fn addDebuggerTests(b: *std.Build, options: DebuggerContext.Options) ?*Step {
-    const step = b.step("test-debugger", "Run the debugger tests");
-    if (options.gdb == null and options.lldb == null) {
-        step.dependOn(&b.addFail("test-debugger requires -Dgdb and/or -Dlldb").step);
-        return null;
-    }
-
-    var context: DebuggerContext = .{
-        .b = b,
-        .options = options,
-        .root_step = step,
-        .test_matrix = debugger_matrix,
-    };
-    context.addTests();
-    return step;
-}
-
-const IncrementalTestOptions = struct {
+pub const RunnerOptions = struct {
     test_filters: []const []const u8,
     test_target_filters: []const []const u8,
     skip_non_native: bool,
@@ -3383,47 +3348,50 @@ const IncrementalTestOptions = struct {
     skip_darwin: bool,
     skip_linux: bool,
     skip_llvm: bool,
+    gdb: ?[]const u8,
+    lldb: ?[]const u8,
 };
 
-pub fn addIncrementalTests(
+pub fn addRunnerTests(
     b: *std.Build,
-    test_step: *Step,
-    options: IncrementalTestOptions,
+    runner: *std.Build.Step.Compile,
+    tests_step: *Step,
+    tests: []const u8,
+    matrix: []const RunnerTarget,
+    options: RunnerOptions,
 ) !void {
-    const io = b.graph.io;
+    const tests_path = b.path(tests);
+    b.dependOnDirectoryContents(tests_path);
 
-    const incr_check = b.addExecutable(.{
-        .name = "incr-check",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/incr-check.zig"),
-            .target = b.graph.host,
-            .optimize = .debug,
-        }),
-    });
-
-    b.dependOnDirectory(b.path("test/incremental"));
-
-    var dir = try b.root.openDir(io, "test/incremental", .{ .iterate = true });
-    defer dir.close(io);
-
-    var it = try dir.walk(b.graph.arena);
-    while (try it.next(io)) |entry| {
-        if (std.mem.endsWith(u8, entry.basename, ".swp")) continue;
-
-        for (options.test_filters) |test_filter| {
-            if (std.mem.find(u8, entry.path, test_filter)) |_| break;
+    var tests_dir = try b.root.openDir(b.graph.io, tests, .{ .iterate = true });
+    defer tests_dir.close(b.graph.io);
+    var test_it = tests_dir.iterate();
+    while (try test_it.next(b.graph.io)) |@"test"| {
+        for (options.test_filters) |filter| {
+            if (std.mem.find(u8, @"test".name, filter) != null) break;
         } else if (options.test_filters.len > 0) continue;
 
-        switch (entry.kind) {
-            .file => {},
-            .directory => {
-                b.dependOnDirectory(b.path(b.pathJoin(&.{ "test", "incremental", entry.path })));
-            },
+        const test_path = tests_path.path(b, @"test".name);
+        switch (@"test".kind) {
             else => continue,
+            .file => if (isEditorFileName(@"test".name)) continue,
+            .directory => {},
         }
-        b.dependOnFileContents(b.path(b.pathJoin(&.{ "test", "incremental", entry.path })));
 
-        for (incremental_targets) |test_target| {
+        const run = b.addRunArtifact(runner);
+        run.setName(@"test".name);
+        run.enableProtocolMode();
+
+        switch (@"test".kind) {
+            else => continue,
+            .file => run.addFileArg(test_path),
+            .directory => run.addDirectoryArg(test_path),
+        }
+        run.addPrefixedFileArg("--zig=", .zig_exe);
+        run.addPrefixedDirectoryArg("--lib=", .zig_lib);
+        _ = run.addPrefixedOutputDirectoryArg("--src=", "src");
+
+        for (matrix) |test_target| {
             const resolved_target = b.resolveTargetQuery(test_target.target);
 
             if (options.skip_non_native and !isNative(&resolved_target, &b.graph.host.result))
@@ -3442,40 +3410,40 @@ pub fn addIncrementalTests(
 
             if (options.skip_llvm and test_target.backend == .llvm) continue;
 
-            const target_str = b.fmt("{s}-{t}", .{
+            const target_str = b.fmt("{s}-{t}-{t}-{t}-{t}", .{
                 resolved_target.query.zigTriple(b.allocator) catch @panic("OOM"),
+                test_target.cache_mode,
                 test_target.backend,
+                test_target.linker,
+                test_target.pic,
             });
 
-            if (options.test_target_filters.len > 0) {
-                for (options.test_target_filters) |filter| {
-                    if (std.mem.find(u8, target_str, filter) != null) break;
-                } else continue;
-            }
-
-            const run = b.addRunArtifact(incr_check);
-            run.setName(b.fmt("incr-check {s} '{s}'", .{ target_str, entry.basename }));
-
-            run.addArg(b.graph.zig_exe);
-            run.addFileArg(b.path("test/incremental/").path(b, entry.path));
-
-            run.addArg("--zig-lib-dir");
-            run.addDirectoryArg(.zig_lib);
+            for (options.test_target_filters) |filter| {
+                if (std.mem.find(u8, target_str, filter) != null) break;
+            } else if (options.test_target_filters.len > 0) continue;
 
             run.addArgs(&.{ "--target", target_str });
-
-            run.addArg("--quiet"); // don't fill stderr telling us about skipped tests etc
-
-            run.addThirdPartyEnabledArgDarling(.{ .enabled = "-fdarling" });
-            run.addThirdPartyEnabledArgQemu(.{ .enabled = "-fqemu" });
-            run.addThirdPartyEnabledArgRosetta(.{ .enabled = "-frosetta" });
-            run.addThirdPartyEnabledArgWasmtime(.{ .enabled = "-fwasmtime" });
-            run.addThirdPartyEnabledArgWine(.{ .enabled = "-fwine" });
-
-            run.addCheck(.{ .expect_term = .{ .exited = 0 } });
-            test_step.dependOn(&run.step);
         }
+
+        run.addPrefixedDirectoryArg("--libc-runtimes=", .{ .relative = .{ .base = .libc_runtimes } });
+        run.addThirdPartyEnabledArgDarling(.{ .enabled = "-fdarling" });
+        run.addThirdPartyEnabledArgQemu(.{ .enabled = "-fqemu" });
+        run.addThirdPartyEnabledArgRosetta(.{ .enabled = "-frosetta" });
+        run.addThirdPartyEnabledArgWasmtime(.{ .enabled = "-fwasmtime" });
+        run.addThirdPartyEnabledArgWine(.{ .enabled = "-fwine" });
+
+        if (options.gdb) |gdb| run.addPrefixedFileArg("--gdb=", b.graph.cwdRelativePath(gdb));
+        if (options.lldb) |lldb| run.addPrefixedFileArg("--lldb=", b.graph.cwdRelativePath(lldb));
+
+        run.addArg("--quiet"); // don't fill stderr telling us about skipped tests etc
+
+        tests_step.dependOn(&run.step);
     }
+}
+
+fn isEditorFileName(name: []const u8) bool {
+    return (std.mem.startsWith(u8, name, "#") and std.mem.endsWith(u8, name, "#")) or
+        std.mem.endsWith(u8, name, "~") or std.mem.endsWith(u8, name, ".swp");
 }
 
 pub fn addLlvmIrTests(b: *std.Build, options: LlvmIrContext.Options) ?*Step {
@@ -3636,11 +3604,6 @@ const libc_test_nsz_targets: []const std.Target.Query = &.{
     .{
         .cpu_arch = .s390x,
         .os_tag = .linux,
-        .abi = .musl,
-    },
-    .{
-        .cpu_arch = .wasm32,
-        .os_tag = .wasi,
         .abi = .musl,
     },
     .{

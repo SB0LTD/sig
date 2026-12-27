@@ -545,15 +545,18 @@ pub const MCValue = union(enum) {
             .lea_lazy_sym,
             .lea_extern_func,
             => unreachable,
-            .memory => |addr| if (std.math.cast(i32, @as(i64, @bitCast(addr)))) |small_addr| .{
-                .base = .{ .reg = .ds },
-                .mod = .{ .rm = .{
-                    .size = mod_rm.size,
-                    .index = mod_rm.index,
-                    .scale = mod_rm.scale,
-                    .disp = small_addr + mod_rm.disp,
-                } },
-            } else .{ .base = .{ .reg = .ds }, .mod = .{ .off = addr } },
+            .memory => |base_addr| {
+                const addr = @as(i64, @bitCast(base_addr)) +% mod_rm.disp;
+                return .{
+                    .base = .{ .reg = .ds },
+                    .mod = if (std.math.cast(i32, addr)) |small_addr| .{ .rm = .{
+                        .size = mod_rm.size,
+                        .index = mod_rm.index,
+                        .scale = mod_rm.scale,
+                        .disp = small_addr,
+                    } } else .{ .off = @bitCast(addr) },
+                };
+            },
             .indirect => |reg_off| .{
                 .base = .{ .reg = reg_off.reg.toSize(.ptr, function.target) },
                 .mod = .{ .rm = .{
@@ -1174,7 +1177,7 @@ const FormatAirData = struct {
     inst: Air.Inst.Index,
 };
 fn formatAir(data: FormatAirData, w: *Writer) Writer.Error!void {
-    data.self.air.writeInst(w, data.inst, data.self.pt, data.self.liveness);
+    data.self.air.writeInst(w, data.inst, data.self.pt.zcu, data.self.liveness);
 }
 fn fmtAir(self: *CodeGen, inst: Air.Inst.Index) std.fmt.Alt(FormatAirData, formatAir) {
     return .{ .data = .{ .self = self, .inst = inst } };
@@ -1185,14 +1188,15 @@ const FormatWipMirData = struct {
     inst: Mir.Inst.Index,
 };
 fn formatWipMir(data: FormatWipMirData, w: *Writer) Writer.Error!void {
+    const zcu = data.self.pt.zcu;
     var lower: Lower = .{
         .target = data.self.target,
         .allocator = data.self.gpa,
         .mir = data.self.getTmpMir(),
         .cc = .auto,
         .src_loc = switch (data.self.owner) {
-            .nav_index => |nav| data.self.pt.zcu.navSrcLoc(nav),
-            .lazy_sym => |lazy_sym| Type.fromInterned(lazy_sym.ty).srcLocOrNull(data.self.pt.zcu) orelse .unneeded,
+            .nav_index => |nav| zcu.navSrcLoc(nav),
+            .lazy_sym => |lazy_sym| Type.fromInterned(lazy_sym.ty).srcLocOrNull(zcu) orelse .unneeded,
         },
     };
     var first = true;
@@ -1215,7 +1219,7 @@ fn formatWipMir(data: FormatWipMirData, w: *Writer) Writer.Error!void {
         first = false;
     }
     if (first) {
-        const ip = &data.self.pt.zcu.intern_pool;
+        const ip = &zcu.intern_pool;
         const mir_inst = lower.mir.instructions.get(data.inst);
         try w.print("  | .{s}", .{@tagName(mir_inst.ops)});
         switch (mir_inst.ops) {
@@ -1224,9 +1228,7 @@ fn formatWipMir(data: FormatWipMirData, w: *Writer) Writer.Error!void {
             .pseudo_dbg_enter_block_none,
             .pseudo_dbg_leave_block_none,
             .pseudo_dbg_end_none,
-            .pseudo_dbg_arg_none,
             .pseudo_dbg_var_args_none,
-            .pseudo_dbg_var_none,
             .pseudo_dead_none,
             => {},
             .pseudo_dbg_line_stmt_line_column,
@@ -1266,7 +1268,7 @@ fn formatWipMir(data: FormatWipMirData, w: *Writer) Writer.Error!void {
                 try w.print(" {f}", .{mem_op.fmt(.m)});
             },
             .pseudo_dbg_arg_val, .pseudo_dbg_var_val => try w.print(" {f}", .{
-                Value.fromInterned(mir_inst.data.ip_index).fmtValue(data.self.pt),
+                Value.fromInterned(mir_inst.data.ip_index).fmtValue(zcu),
             }),
         }
     }
@@ -2318,39 +2320,32 @@ fn genMainBody(
             };
             defer zir_param_index += 1;
 
-            if (comptime_args.len > 0) switch (comptime_args.get(ip)[zir_param_index]) {
-                .none => {},
-                else => |comptime_arg| {
-                    try cg.mir_locals.append(cg.gpa, .{ .name = name, .type = ip.typeOf(comptime_arg) });
-                    _ = try cg.addInst(.{
-                        .tag = .pseudo,
-                        .ops = .pseudo_dbg_arg_val,
-                        .data = .{ .ip_index = comptime_arg },
-                    });
-                    continue;
+            const arg_ty: Type, const arg_val: ?Value = arg: switch (if (comptime_args.len > 0)
+                comptime_args.get(ip)[zir_param_index]
+            else
+                .none) {
+                else => |arg_val| .{ .fromInterned(ip.typeOf(arg_val)), .fromInterned(arg_val) },
+                .none => {
+                    const arg_ty: Type = .fromInterned(fn_info.param_types.get(ip)[fn_param_index]);
+                    fn_param_index += 1;
+                    break :arg .{ arg_ty, try arg_ty.onePossibleValue(pt) };
                 },
             };
-
-            const arg_ty = fn_info.param_types.get(ip)[fn_param_index];
-            try cg.mir_locals.append(cg.gpa, .{ .name = name, .type = arg_ty });
-            fn_param_index += 1;
-
-            if (air_arg_index == air_args_body.len) {
-                try cg.asmPseudo(.pseudo_dbg_arg_none);
+            try cg.mir_locals.append(cg.gpa, .{ .name = name, .type = arg_ty.toIntern() });
+            if (arg_val) |val| {
+                _ = try cg.addInst(.{
+                    .tag = .pseudo,
+                    .ops = .pseudo_dbg_arg_val,
+                    .data = .{ .ip_index = val.toIntern() },
+                });
                 continue;
             }
+
             const air_arg_inst = air_args_body[air_arg_index];
             const air_arg_data = cg.air.instructions.items(.data)[air_arg_index].arg;
-            if (air_arg_data.zir_param_index != zir_param_index) {
-                try cg.asmPseudo(.pseudo_dbg_arg_none);
-                continue;
-            }
             air_arg_index += 1;
-            try cg.genLocalDebugInfo(
-                .arg,
-                .fromInterned(arg_ty),
-                cg.getResolvedInstValue(air_arg_inst).short,
-            );
+            assert(air_arg_data.zir_param_index == zir_param_index);
+            try cg.genLocalDebugInfo(.arg, arg_ty, cg.getResolvedInstValue(air_arg_inst).short);
         }
         if (fn_info.is_var_args) try cg.asmPseudo(.pseudo_dbg_var_args_none);
     }
@@ -4541,7 +4536,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 } }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f} {f}", .{
                         @tagName(air_tag),
-                        cg.typeOf(bin_op.lhs).fmt(pt),
+                        cg.typeOf(bin_op.lhs).fmt(zcu),
                         ops[0].tracking(cg),
                         ops[1].tracking(cg),
                     }),
@@ -4553,7 +4548,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .add_wrap => res[0].wrapInt(cg) catch |err| switch (err) {
                         error.SelectFailed => return cg.fail("failed to select {s} wrap {f} {f}", .{
                             @tagName(air_tag),
-                            cg.typeOf(bin_op.lhs).fmt(pt),
+                            cg.typeOf(bin_op.lhs).fmt(zcu),
                             res[0].tracking(cg),
                         }),
                         else => |e| return e,
@@ -13118,7 +13113,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 } }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f} {f}", .{
                         @tagName(air_tag),
-                        cg.typeOf(bin_op.lhs).fmt(pt),
+                        cg.typeOf(bin_op.lhs).fmt(zcu),
                         ops[0].tracking(cg),
                         ops[1].tracking(cg),
                     }),
@@ -15292,7 +15287,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 } }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f} {f}", .{
                         @tagName(air_tag),
-                        cg.typeOf(bin_op.lhs).fmt(pt),
+                        cg.typeOf(bin_op.lhs).fmt(zcu),
                         ops[0].tracking(cg),
                         ops[1].tracking(cg),
                     }),
@@ -15304,7 +15299,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .sub_wrap => res[0].wrapInt(cg) catch |err| switch (err) {
                         error.SelectFailed => return cg.fail("failed to select {s} wrap {f} {f}", .{
                             @tagName(air_tag),
-                            cg.typeOf(bin_op.lhs).fmt(pt),
+                            cg.typeOf(bin_op.lhs).fmt(zcu),
                             res[0].tracking(cg),
                         }),
                         else => |e| return e,
@@ -22139,7 +22134,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 } }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f} {f}", .{
                         @tagName(air_tag),
-                        cg.typeOf(bin_op.lhs).fmt(pt),
+                        cg.typeOf(bin_op.lhs).fmt(zcu),
                         ops[0].tracking(cg),
                         ops[1].tracking(cg),
                     }),
@@ -25076,7 +25071,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 } }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f} {f}", .{
                         @tagName(air_tag),
-                        ty.fmt(pt),
+                        ty.fmt(zcu),
                         ops[0].tracking(cg),
                         ops[1].tracking(cg),
                     }),
@@ -26874,7 +26869,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 } }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f} {f}", .{
                         @tagName(air_tag),
-                        ty.fmt(pt),
+                        ty.fmt(zcu),
                         ops[0].tracking(cg),
                         ops[1].tracking(cg),
                     }),
@@ -26883,7 +26878,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 res[0].wrapInt(cg) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} wrap {f} {f}", .{
                         @tagName(air_tag),
-                        cg.typeOf(bin_op.lhs).fmt(pt),
+                        cg.typeOf(bin_op.lhs).fmt(zcu),
                         res[0].tracking(cg),
                     }),
                     else => |e| return e,
@@ -32099,7 +32094,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 } }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f} {f}", .{
                         @tagName(air_tag),
-                        cg.typeOf(bin_op.lhs).fmt(pt),
+                        cg.typeOf(bin_op.lhs).fmt(zcu),
                         ops[0].tracking(cg),
                         ops[1].tracking(cg),
                     }),
@@ -33337,7 +33332,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f} {f}", .{
                         @tagName(air_tag),
-                        ty.fmt(pt),
+                        ty.fmt(zcu),
                         ops[0].tracking(cg),
                         ops[1].tracking(cg),
                     }),
@@ -34794,7 +34789,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f} {f}", .{
                         @tagName(air_tag),
-                        ty.fmt(pt),
+                        ty.fmt(zcu),
                         ops[0].tracking(cg),
                         ops[1].tracking(cg),
                     }),
@@ -36355,7 +36350,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f} {f}", .{
                         @tagName(air_tag),
-                        cg.typeOf(bin_op.lhs).fmt(pt),
+                        cg.typeOf(bin_op.lhs).fmt(zcu),
                         ops[0].tracking(cg),
                         ops[1].tracking(cg),
                     }),
@@ -38047,7 +38042,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 } })) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f} {f}", .{
                         @tagName(air_tag),
-                        ty.fmt(pt),
+                        ty.fmt(zcu),
                         ops[0].tracking(cg),
                         ops[1].tracking(cg),
                     }),
@@ -39829,7 +39824,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 } }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f} {f}", .{
                         @tagName(air_tag),
-                        cg.typeOf(bin_op.lhs).fmt(pt),
+                        cg.typeOf(bin_op.lhs).fmt(zcu),
                         ops[0].tracking(cg),
                         ops[1].tracking(cg),
                     }),
@@ -43342,7 +43337,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 } }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f} {f}", .{
                         @tagName(air_tag),
-                        cg.typeOf(bin_op.lhs).fmt(pt),
+                        cg.typeOf(bin_op.lhs).fmt(zcu),
                         ops[0].tracking(cg),
                         ops[1].tracking(cg),
                     }),
@@ -43456,7 +43451,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 } }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f} {f}", .{
                         @tagName(air_tag),
-                        cg.typeOf(bin_op.lhs).fmt(pt),
+                        cg.typeOf(bin_op.lhs).fmt(zcu),
                         ops[0].tracking(cg),
                         ops[1].tracking(cg),
                     }),
@@ -43585,7 +43580,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 } }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f} {f}", .{
                         @tagName(air_tag),
-                        cg.typeOf(bin_op.lhs).fmt(pt),
+                        cg.typeOf(bin_op.lhs).fmt(zcu),
                         ops[0].tracking(cg),
                         ops[1].tracking(cg),
                     }),
@@ -47894,7 +47889,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 } }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f} {f}", .{
                         @tagName(air_tag),
-                        cg.typeOf(bin_op.lhs).fmt(pt),
+                        cg.typeOf(bin_op.lhs).fmt(zcu),
                         ops[0].tracking(cg),
                         ops[1].tracking(cg),
                     }),
@@ -52197,7 +52192,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 } }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f} {f}", .{
                         @tagName(air_tag),
-                        cg.typeOf(bin_op.lhs).fmt(pt),
+                        cg.typeOf(bin_op.lhs).fmt(zcu),
                         ops[0].tracking(cg),
                         ops[1].tracking(cg),
                     }),
@@ -53046,7 +53041,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 } }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f} {f}", .{
                         @tagName(air_tag),
-                        ty_pl.ty.fmt(pt),
+                        ty_pl.ty.fmt(zcu),
                         ops[0].tracking(cg),
                         ops[1].tracking(cg),
                     }),
@@ -53951,7 +53946,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 } }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f} {f}", .{
                         @tagName(air_tag),
-                        ty_pl.ty.fmt(pt),
+                        ty_pl.ty.fmt(zcu),
                         ops[0].tracking(cg),
                         ops[1].tracking(cg),
                     }),
@@ -57548,7 +57543,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 } }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f} {f}", .{
                         @tagName(air_tag),
-                        ty_pl.ty.fmt(pt),
+                        ty_pl.ty.fmt(zcu),
                         ops[0].tracking(cg),
                         ops[1].tracking(cg),
                     }),
@@ -60893,7 +60888,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 } }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f} {f}", .{
                         @tagName(air_tag),
-                        ty_pl.ty.fmt(pt),
+                        ty_pl.ty.fmt(zcu),
                         ops[0].tracking(cg),
                         ops[1].tracking(cg),
                     }),
@@ -61288,7 +61283,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f} {f}", .{
                         @tagName(air_tag),
-                        cg.typeOf(bin_op.lhs).fmt(pt),
+                        cg.typeOf(bin_op.lhs).fmt(zcu),
                         ops[0].tracking(cg),
                         ops[1].tracking(cg),
                     }),
@@ -61851,8 +61846,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 } }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f} {f} {f}", .{
                         @tagName(air_tag),
-                        cg.typeOf(bin_op.lhs).fmt(pt),
-                        cg.typeOf(bin_op.rhs).fmt(pt),
+                        cg.typeOf(bin_op.lhs).fmt(zcu),
+                        cg.typeOf(bin_op.rhs).fmt(zcu),
                         ops[0].tracking(cg),
                         ops[1].tracking(cg),
                     }),
@@ -62213,8 +62208,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 } }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f} {f} {f}", .{
                         @tagName(air_tag),
-                        cg.typeOf(bin_op.lhs).fmt(pt),
-                        cg.typeOf(bin_op.rhs).fmt(pt),
+                        cg.typeOf(bin_op.lhs).fmt(zcu),
+                        cg.typeOf(bin_op.rhs).fmt(zcu),
                         ops[0].tracking(cg),
                         ops[1].tracking(cg),
                     }),
@@ -62225,7 +62220,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .shl => res[0].wrapInt(cg) catch |err| switch (err) {
                         error.SelectFailed => return cg.fail("failed to select {s} wrap {f} {f}", .{
                             @tagName(air_tag),
-                            cg.typeOf(bin_op.lhs).fmt(pt),
+                            cg.typeOf(bin_op.lhs).fmt(zcu),
                             res[0].tracking(cg),
                         }),
                         else => |e| return e,
@@ -62392,7 +62387,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     } }) catch |err| switch (err) {
                         error.SelectFailed => return cg.fail("failed to select {s} {f} {f}", .{
                             @tagName(air_tag),
-                            cg.typeOf(bin_op.rhs).fmt(pt),
+                            cg.typeOf(bin_op.rhs).fmt(zcu),
                             ops[1].tracking(cg),
                         }),
                         else => |e| return e,
@@ -65649,7 +65644,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 } }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f} {f}", .{
                         @tagName(air_tag),
-                        lhs_ty.fmt(pt),
+                        lhs_ty.fmt(zcu),
                         ops[0].tracking(cg),
                         ops[1].tracking(cg),
                     }),
@@ -67434,7 +67429,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 } }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f}", .{
                         @tagName(air_tag),
-                        ty_op.ty.fmt(pt),
+                        ty_op.ty.fmt(zcu),
                         ops[0].tracking(cg),
                     }),
                     else => |e| return e,
@@ -70595,7 +70590,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 } }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f}", .{
                         @tagName(air_tag),
-                        cg.typeOf(ty_op.operand).fmt(pt),
+                        cg.typeOf(ty_op.operand).fmt(zcu),
                         ops[0].tracking(cg),
                     }),
                     else => |e| return e,
@@ -70992,7 +70987,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 } }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f}", .{
                         @tagName(air_tag),
-                        cg.typeOf(ty_op.operand).fmt(pt),
+                        cg.typeOf(ty_op.operand).fmt(zcu),
                         ops[0].tracking(cg),
                     }),
                     else => |e| return e,
@@ -71880,7 +71875,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 } }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f}", .{
                         @tagName(air_tag),
-                        cg.typeOf(ty_op.operand).fmt(pt),
+                        cg.typeOf(ty_op.operand).fmt(zcu),
                         ops[0].tracking(cg),
                     }),
                     else => |e| return e,
@@ -72529,7 +72524,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 } }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f}", .{
                         @tagName(air_tag),
-                        ty_op.ty.fmt(pt),
+                        ty_op.ty.fmt(zcu),
                         ops[0].tracking(cg),
                     }),
                     else => |e| return e,
@@ -75631,7 +75626,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 } }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f}", .{
                         @tagName(air_tag),
-                        ty_op.ty.fmt(pt),
+                        ty_op.ty.fmt(zcu),
                         ops[0].tracking(cg),
                     }),
                     else => |e| return e,
@@ -76693,7 +76688,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 } }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f}", .{
                         @tagName(air_tag),
-                        cg.typeOf(un_op).fmt(pt),
+                        cg.typeOf(un_op).fmt(zcu),
                         ops[0].tracking(cg),
                     }),
                     else => |e| return e,
@@ -77543,7 +77538,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f}", .{
                         @tagName(air_tag),
-                        cg.typeOf(un_op).fmt(pt),
+                        cg.typeOf(un_op).fmt(zcu),
                         ops[0].tracking(cg),
                     }),
                     else => |e| return e,
@@ -79094,7 +79089,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 } }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f}", .{
                         @tagName(air_tag),
-                        cg.typeOf(ty_op.operand).fmt(pt),
+                        cg.typeOf(ty_op.operand).fmt(zcu),
                         ops[0].tracking(cg),
                     }),
                     else => |e| return e,
@@ -80430,7 +80425,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f}", .{
                         @tagName(air_tag),
-                        cg.typeOf(un_op).fmt(pt),
+                        cg.typeOf(un_op).fmt(zcu),
                         ops[0].tracking(cg),
                     }),
                     else => |e| return e,
@@ -80970,7 +80965,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 } }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f}", .{
                         @tagName(air_tag),
-                        cg.typeOf(un_op).fmt(pt),
+                        cg.typeOf(un_op).fmt(zcu),
                         ops[0].tracking(cg),
                     }),
                     else => |e| return e,
@@ -81450,7 +81445,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f} {f}", .{
                         @tagName(air_tag),
-                        cg.typeOf(bin_op.lhs).fmt(pt),
+                        cg.typeOf(bin_op.lhs).fmt(zcu),
                         ops[0].tracking(cg),
                         ops[1].tracking(cg),
                     }),
@@ -82025,7 +82020,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                                 for (&ops) |*op| op.wrapInt(cg) catch |err| switch (err) {
                                     error.SelectFailed => return cg.fail("failed to select {s} wrap {f} {f}", .{
                                         @tagName(air_tag),
-                                        ty.fmt(pt),
+                                        ty.fmt(zcu),
                                         op.tracking(cg),
                                     }),
                                     else => |e| return e,
@@ -82037,7 +82032,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f} {f}", .{
                         @tagName(air_tag),
-                        ty.fmt(pt),
+                        ty.fmt(zcu),
                         ops[0].tracking(cg),
                         ops[1].tracking(cg),
                     }),
@@ -89116,7 +89111,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     error.SelectFailed => return cg.fail("failed to select {s} {s} {f} {f} {f}", .{
                         @tagName(air_tag),
                         @tagName(vector_cmp.compareOperator()),
-                        cg.typeOf(vector_cmp.lhs).fmt(pt),
+                        cg.typeOf(vector_cmp.lhs).fmt(zcu),
                         ops[0].tracking(cg),
                         ops[1].tracking(cg),
                     }),
@@ -89213,19 +89208,25 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 try cg.spillEflagsIfOccupied();
                 var ops = try cg.tempsFromOperands(inst, .{un_op});
                 while (try ops[0].toBase(false, cg)) {}
-                try cg.asmMemoryImmediate(
-                    .{ ._, .cmp },
-                    try ops[0].tracking(cg).short.mem(cg, .{
-                        .size = if (!opt_repr_is_pl)
-                            .byte
-                        else if (opt_child_ty.isSlice(zcu))
-                            .ptr
-                        else
-                            .fromSize(opt_child_abi_size),
-                        .disp = if (opt_repr_is_pl) 0 else opt_child_abi_size,
-                    }),
-                    .u(0),
-                );
+                const mem_size: Memory.Size = if (!opt_repr_is_pl)
+                    .byte
+                else if (opt_child_ty.isSlice(zcu))
+                    .ptr
+                else
+                    .fromSize(opt_child_abi_size);
+                const dst_mem = try ops[0].tracking(cg).short.mem(cg, .{
+                    .size = mem_size,
+                    .disp = if (opt_repr_is_pl) 0 else opt_child_abi_size,
+                });
+                switch (dst_mem.mod) {
+                    .rm => try cg.asmMemoryImmediate(.{ ._, .cmp }, dst_mem, .u(0)),
+                    .off => {
+                        try cg.register_manager.getKnownReg(.rax, inst);
+                        const tmp_reg = Register.rax.toSize(mem_size, cg.target);
+                        try cg.asmRegisterMemory(.{ ._, .mov }, tmp_reg, dst_mem);
+                        try cg.asmRegisterRegister(.{ ._, .@"test" }, tmp_reg, tmp_reg);
+                    },
+                }
                 const is_null = try cg.tempInit(.bool, .{ .eflags = .e });
                 try is_null.finish(inst, &.{un_op}, &ops, cg);
             },
@@ -89238,19 +89239,25 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 try cg.spillEflagsIfOccupied();
                 var ops = try cg.tempsFromOperands(inst, .{un_op});
                 while (try ops[0].toBase(false, cg)) {}
-                try cg.asmMemoryImmediate(
-                    .{ ._, .cmp },
-                    try ops[0].tracking(cg).short.mem(cg, .{
-                        .size = if (!opt_repr_is_pl)
-                            .byte
-                        else if (opt_child_ty.isSlice(zcu))
-                            .ptr
-                        else
-                            .fromSize(opt_child_abi_size),
-                        .disp = if (opt_repr_is_pl) 0 else opt_child_abi_size,
-                    }),
-                    .u(0),
-                );
+                const mem_size: Memory.Size = if (!opt_repr_is_pl)
+                    .byte
+                else if (opt_child_ty.isSlice(zcu))
+                    .ptr
+                else
+                    .fromSize(opt_child_abi_size);
+                const dst_mem = try ops[0].tracking(cg).short.mem(cg, .{
+                    .size = mem_size,
+                    .disp = if (opt_repr_is_pl) 0 else opt_child_abi_size,
+                });
+                switch (dst_mem.mod) {
+                    .rm => try cg.asmMemoryImmediate(.{ ._, .cmp }, dst_mem, .u(0)),
+                    .off => {
+                        try cg.register_manager.getKnownReg(.rax, inst);
+                        const tmp_reg = Register.rax.toSize(mem_size, cg.target);
+                        try cg.asmRegisterMemory(.{ ._, .mov }, tmp_reg, dst_mem);
+                        try cg.asmRegisterRegister(.{ ._, .@"test" }, tmp_reg, tmp_reg);
+                    },
+                }
                 const is_non_null = try cg.tempInit(.bool, .{ .eflags = .ne });
                 try is_non_null.finish(inst, &.{un_op}, &ops, cg);
             },
@@ -89264,16 +89271,22 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 var ops = try cg.tempsFromOperands(inst, .{un_op});
                 if (!opt_repr_is_pl) try ops[0].toOffset(opt_child_abi_size, cg);
                 while (try ops[0].toLea(cg)) {}
-                try cg.asmMemoryImmediate(
-                    .{ ._, .cmp },
-                    try ops[0].tracking(cg).short.deref().mem(cg, .{ .size = if (!opt_repr_is_pl)
-                        .byte
-                    else if (opt_child_ty.isSlice(zcu))
-                        .ptr
-                    else
-                        .fromSize(opt_child_abi_size) }),
-                    .u(0),
-                );
+                const mem_size: Memory.Size = if (!opt_repr_is_pl)
+                    .byte
+                else if (opt_child_ty.isSlice(zcu))
+                    .ptr
+                else
+                    .fromSize(opt_child_abi_size);
+                const dst_mem = try ops[0].tracking(cg).short.deref().mem(cg, .{ .size = mem_size });
+                switch (dst_mem.mod) {
+                    .rm => try cg.asmMemoryImmediate(.{ ._, .cmp }, dst_mem, .u(0)),
+                    .off => {
+                        try cg.register_manager.getKnownReg(.rax, inst);
+                        const tmp_reg = Register.rax.toSize(mem_size, cg.target);
+                        try cg.asmRegisterMemory(.{ ._, .mov }, tmp_reg, dst_mem);
+                        try cg.asmRegisterRegister(.{ ._, .@"test" }, tmp_reg, tmp_reg);
+                    },
+                }
                 const is_null = try cg.tempInit(.bool, .{ .eflags = .e });
                 try is_null.finish(inst, &.{un_op}, &ops, cg);
             },
@@ -89287,16 +89300,22 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 var ops = try cg.tempsFromOperands(inst, .{un_op});
                 if (!opt_repr_is_pl) try ops[0].toOffset(opt_child_abi_size, cg);
                 while (try ops[0].toLea(cg)) {}
-                try cg.asmMemoryImmediate(
-                    .{ ._, .cmp },
-                    try ops[0].tracking(cg).short.deref().mem(cg, .{ .size = if (!opt_repr_is_pl)
-                        .byte
-                    else if (opt_child_ty.isSlice(zcu))
-                        .ptr
-                    else
-                        .fromSize(opt_child_abi_size) }),
-                    .u(0),
-                );
+                const mem_size: Memory.Size = if (!opt_repr_is_pl)
+                    .byte
+                else if (opt_child_ty.isSlice(zcu))
+                    .ptr
+                else
+                    .fromSize(opt_child_abi_size);
+                const dst_mem = try ops[0].tracking(cg).short.deref().mem(cg, .{ .size = mem_size });
+                switch (dst_mem.mod) {
+                    .rm => try cg.asmMemoryImmediate(.{ ._, .cmp }, dst_mem, .u(0)),
+                    .off => {
+                        try cg.register_manager.getKnownReg(.rax, inst);
+                        const tmp_reg = Register.rax.toSize(mem_size, cg.target);
+                        try cg.asmRegisterMemory(.{ ._, .mov }, tmp_reg, dst_mem);
+                        try cg.asmRegisterRegister(.{ ._, .@"test" }, tmp_reg, tmp_reg);
+                    },
+                }
                 const is_non_null = try cg.tempInit(.bool, .{ .eflags = .ne });
                 try is_non_null.finish(inst, &.{un_op}, &ops, cg);
             },
@@ -89309,10 +89328,20 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 try cg.spillEflagsIfOccupied();
                 var ops = try cg.tempsFromOperands(inst, .{un_op});
                 while (try ops[0].toBase(false, cg)) {}
-                try cg.asmMemoryImmediate(.{ ._, .cmp }, try ops[0].tracking(cg).short.mem(cg, .{
-                    .size = cg.memSize(eu_err_ty, .general_purpose),
+                const mem_size: Memory.Size = cg.memSize(eu_err_ty, .general_purpose);
+                const dst_mem = try ops[0].tracking(cg).short.mem(cg, .{
+                    .size = mem_size,
                     .disp = eu_err_off,
-                }), .u(0));
+                });
+                switch (dst_mem.mod) {
+                    .rm => try cg.asmMemoryImmediate(.{ ._, .cmp }, dst_mem, .u(0)),
+                    .off => {
+                        try cg.register_manager.getKnownReg(.rax, inst);
+                        const tmp_reg = Register.rax.toSize(mem_size, cg.target);
+                        try cg.asmRegisterMemory(.{ ._, .mov }, tmp_reg, dst_mem);
+                        try cg.asmRegisterRegister(.{ ._, .@"test" }, tmp_reg, tmp_reg);
+                    },
+                }
                 const is_err = try cg.tempInit(.bool, .{ .eflags = .ne });
                 try is_err.finish(inst, &.{un_op}, &ops, cg);
             },
@@ -89325,10 +89354,20 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 try cg.spillEflagsIfOccupied();
                 var ops = try cg.tempsFromOperands(inst, .{un_op});
                 while (try ops[0].toBase(false, cg)) {}
-                try cg.asmMemoryImmediate(.{ ._, .cmp }, try ops[0].tracking(cg).short.mem(cg, .{
-                    .size = cg.memSize(eu_err_ty, .general_purpose),
+                const mem_size = cg.memSize(eu_err_ty, .general_purpose);
+                const dst_mem = try ops[0].tracking(cg).short.mem(cg, .{
+                    .size = mem_size,
                     .disp = eu_err_off,
-                }), .u(0));
+                });
+                switch (dst_mem.mod) {
+                    .rm => try cg.asmMemoryImmediate(.{ ._, .cmp }, dst_mem, .u(0)),
+                    .off => {
+                        try cg.register_manager.getKnownReg(.rax, inst);
+                        const tmp_reg = Register.rax.toSize(mem_size, cg.target);
+                        try cg.asmRegisterMemory(.{ ._, .mov }, tmp_reg, dst_mem);
+                        try cg.asmRegisterRegister(.{ ._, .@"test" }, tmp_reg, tmp_reg);
+                    },
+                }
                 const is_non_err = try cg.tempInit(.bool, .{ .eflags = .e });
                 try is_non_err.finish(inst, &.{un_op}, &ops, cg);
             },
@@ -89342,9 +89381,17 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 var ops = try cg.tempsFromOperands(inst, .{un_op});
                 try ops[0].toOffset(eu_err_off, cg);
                 while (try ops[0].toLea(cg)) {}
-                try cg.asmMemoryImmediate(.{ ._, .cmp }, try ops[0].tracking(cg).short.deref().mem(cg, .{
-                    .size = cg.memSize(eu_err_ty, .general_purpose),
-                }), .u(0));
+                const mem_size = cg.memSize(eu_err_ty, .general_purpose);
+                const dst_mem = try ops[0].tracking(cg).short.deref().mem(cg, .{ .size = mem_size });
+                switch (dst_mem.mod) {
+                    .rm => try cg.asmMemoryImmediate(.{ ._, .cmp }, dst_mem, .u(0)),
+                    .off => {
+                        try cg.register_manager.getKnownReg(.rax, inst);
+                        const tmp_reg = Register.rax.toSize(mem_size, cg.target);
+                        try cg.asmRegisterMemory(.{ ._, .mov }, tmp_reg, dst_mem);
+                        try cg.asmRegisterRegister(.{ ._, .@"test" }, tmp_reg, tmp_reg);
+                    },
+                }
                 const is_err = try cg.tempInit(.bool, .{ .eflags = .ne });
                 try is_err.finish(inst, &.{un_op}, &ops, cg);
             },
@@ -89358,9 +89405,17 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 var ops = try cg.tempsFromOperands(inst, .{un_op});
                 try ops[0].toOffset(eu_err_off, cg);
                 while (try ops[0].toLea(cg)) {}
-                try cg.asmMemoryImmediate(.{ ._, .cmp }, try ops[0].tracking(cg).short.deref().mem(cg, .{
-                    .size = cg.memSize(eu_err_ty, .general_purpose),
-                }), .u(0));
+                const mem_size = cg.memSize(eu_err_ty, .general_purpose);
+                const dst_mem = try ops[0].tracking(cg).short.deref().mem(cg, .{ .size = mem_size });
+                switch (dst_mem.mod) {
+                    .rm => try cg.asmMemoryImmediate(.{ ._, .cmp }, dst_mem, .u(0)),
+                    .off => {
+                        try cg.register_manager.getKnownReg(.rax, inst);
+                        const tmp_reg = Register.rax.toSize(mem_size, cg.target);
+                        try cg.asmRegisterMemory(.{ ._, .mov }, tmp_reg, dst_mem);
+                        try cg.asmRegisterRegister(.{ ._, .@"test" }, tmp_reg, tmp_reg);
+                    },
+                }
                 const is_non_err = try cg.tempInit(.bool, .{ .eflags = .e });
                 try is_non_err.finish(inst, &.{un_op}, &ops, cg);
             },
@@ -91708,8 +91763,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 } }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f} {f}", .{
                         @tagName(air_tag),
-                        ty_op.ty.fmt(pt),
-                        cg.typeOf(ty_op.operand).fmt(pt),
+                        ty_op.ty.fmt(zcu),
+                        cg.typeOf(ty_op.operand).fmt(zcu),
                         ops[0].tracking(cg),
                     }),
                     else => |e| return e,
@@ -93383,8 +93438,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 } }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f} {f}", .{
                         @tagName(air_tag),
-                        ty_op.ty.fmt(pt),
-                        cg.typeOf(ty_op.operand).fmt(pt),
+                        ty_op.ty.fmt(zcu),
+                        cg.typeOf(ty_op.operand).fmt(zcu),
                         ops[0].tracking(cg),
                     }),
                     else => |e| return e,
@@ -98141,8 +98196,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 } }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f} {f}", .{
                         @tagName(air_tag),
-                        dst_ty.fmt(pt),
-                        src_ty.fmt(pt),
+                        dst_ty.fmt(zcu),
+                        src_ty.fmt(zcu),
                         ops[0].tracking(cg),
                     }),
                     else => |e| return e,
@@ -103807,8 +103862,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 } }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f} {f}", .{
                         @tagName(air_tag),
-                        ty_op.ty.fmt(pt),
-                        cg.typeOf(ty_op.operand).fmt(pt),
+                        ty_op.ty.fmt(zcu),
+                        cg.typeOf(ty_op.operand).fmt(zcu),
                         ops[0].tracking(cg),
                     }),
                     else => |e| return e,
@@ -104202,11 +104257,14 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                                 rhs_reg,
                                 .u(elem_size),
                             );
-                            try cg.asmRegisterMemory(
-                                .{ ._, .lea },
-                                base_reg,
-                                try ops[0].tracking(cg).short.mem(cg, .{ .index = rhs_reg }),
-                            );
+                            const src_mem = try ops[0].tracking(cg).short.mem(cg, .{ .index = rhs_reg });
+                            switch (src_mem.mod) {
+                                .rm => try cg.asmRegisterMemory(.{ ._, .lea }, base_reg, src_mem),
+                                .off => |src_addr| {
+                                    try cg.asmRegisterImmediate(.{ ._, .mov }, base_reg, .u(src_addr));
+                                    try cg.asmRegisterRegister(.{ ._, .add }, base_reg, rhs_reg);
+                                },
+                            }
                         } else if (elem_size > 8) {
                             try cg.spillEflagsIfOccupied();
                             try cg.asmRegisterImmediate(
@@ -104214,19 +104272,33 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                                 rhs_reg,
                                 .u(std.math.log2_int(u64, elem_size)),
                             );
-                            try cg.asmRegisterMemory(
-                                .{ ._, .lea },
-                                base_reg,
-                                try ops[0].tracking(cg).short.mem(cg, .{ .index = rhs_reg }),
-                            );
-                        } else try cg.asmRegisterMemory(
-                            .{ ._, .lea },
-                            base_reg,
-                            try ops[0].tracking(cg).short.mem(cg, .{
+                            const src_mem = try ops[0].tracking(cg).short.mem(cg, .{ .index = rhs_reg });
+                            switch (src_mem.mod) {
+                                .rm => try cg.asmRegisterMemory(.{ ._, .lea }, base_reg, src_mem),
+                                .off => |src_addr| {
+                                    try cg.asmRegisterImmediate(.{ ._, .mov }, base_reg, .u(src_addr));
+                                    try cg.asmRegisterRegister(.{ ._, .add }, base_reg, rhs_reg);
+                                },
+                            }
+                        } else {
+                            const src_mem = try ops[0].tracking(cg).short.mem(cg, .{
                                 .index = rhs_reg,
                                 .scale = .fromFactor(@intCast(elem_size)),
-                            }),
-                        );
+                            });
+                            switch (src_mem.mod) {
+                                .rm => try cg.asmRegisterMemory(.{ ._, .lea }, base_reg, src_mem),
+                                .off => |src_addr| {
+                                    try cg.spillEflagsIfOccupied();
+                                    try cg.asmRegisterImmediate(
+                                        .{ ._l, .sh },
+                                        rhs_reg,
+                                        .u(std.math.log2_int(u64, elem_size)),
+                                    );
+                                    try cg.asmRegisterImmediate(.{ ._, .mov }, base_reg, .u(src_addr));
+                                    try cg.asmRegisterRegister(.{ ._, .add }, base_reg, rhs_reg);
+                                },
+                            }
+                        }
                         // Hack around Sema insanity: lhs could be an arbitrarily large comptime-known array
                         // which could easily get spilled by the upcoming `load`, which would infinite recurse
                         // since spilling an array requires the same operation that triggered the spill.
@@ -115177,8 +115249,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 } }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f} {f}", .{
                         @tagName(air_tag),
-                        ty_op.ty.fmt(pt),
-                        cg.typeOf(ty_op.operand).fmt(pt),
+                        ty_op.ty.fmt(zcu),
+                        cg.typeOf(ty_op.operand).fmt(zcu),
                         ops[0].tracking(cg),
                     }),
                     else => |e| return e,
@@ -127068,8 +127140,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 } }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f} {f}", .{
                         @tagName(air_tag),
-                        ty_op.ty.fmt(pt),
-                        cg.typeOf(ty_op.operand).fmt(pt),
+                        ty_op.ty.fmt(zcu),
+                        cg.typeOf(ty_op.operand).fmt(zcu),
                         ops[0].tracking(cg),
                     }),
                     else => |e| return e,
@@ -161259,7 +161331,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     error.SelectFailed => return cg.fail("failed to select {s}.{s} {f} {f}", .{
                         @tagName(air_tag),
                         @tagName(reduce.operation),
-                        cg.typeOf(reduce.operand).fmt(pt),
+                        cg.typeOf(reduce.operand).fmt(zcu),
                         ops[0].tracking(cg),
                     }),
                     else => |e| return e,
@@ -161270,7 +161342,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         error.SelectFailed => return cg.fail("failed to select {s}.{s} wrap {f} {f}", .{
                             @tagName(air_tag),
                             @tagName(reduce.operation),
-                            res_ty.fmt(pt),
+                            res_ty.fmt(zcu),
                             res[0].tracking(cg),
                         }),
                         else => |e| return e,
@@ -168973,7 +169045,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     error.SelectFailed => return cg.fail("failed to select {s}.{s} {f} {f}", .{
                         @tagName(air_tag),
                         @tagName(reduce.operation),
-                        cg.typeOf(reduce.operand).fmt(pt),
+                        cg.typeOf(reduce.operand).fmt(zcu),
                         ops[0].tracking(cg),
                     }),
                     else => |e| return e,
@@ -170813,7 +170885,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 } }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f}", .{
                         @tagName(air_tag),
-                        ty_op.ty.fmt(pt),
+                        ty_op.ty.fmt(zcu),
                         ops[0].tracking(cg),
                     }),
                     else => |e| return e,
@@ -170829,8 +170901,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 ops[2] = ops[0].getByteLen(cg) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f} {f} {f}", .{
                         @tagName(air_tag),
-                        cg.typeOf(bin_op.lhs).fmt(pt),
-                        cg.typeOf(bin_op.rhs).fmt(pt),
+                        cg.typeOf(bin_op.lhs).fmt(zcu),
+                        cg.typeOf(bin_op.rhs).fmt(zcu),
                         ops[0].tracking(cg),
                         ops[1].tracking(cg),
                     }),
@@ -170870,8 +170942,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f} {f} {f} {f}", .{
                         @tagName(air_tag),
-                        cg.typeOf(bin_op.lhs).fmt(pt),
-                        cg.typeOf(bin_op.rhs).fmt(pt),
+                        cg.typeOf(bin_op.lhs).fmt(zcu),
+                        cg.typeOf(bin_op.rhs).fmt(zcu),
                         ops[0].tracking(cg),
                         ops[1].tracking(cg),
                         ops[2].tracking(cg),
@@ -171051,7 +171123,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 } }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f}", .{
                         @tagName(air_tag),
-                        cg.typeOf(un_op).fmt(pt),
+                        cg.typeOf(un_op).fmt(zcu),
                         ops[0].tracking(cg),
                     }),
                     else => |e| return e,
@@ -171217,7 +171289,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 } }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f}", .{
                         @tagName(air_tag),
-                        cg.typeOf(un_op).fmt(pt),
+                        cg.typeOf(un_op).fmt(zcu),
                         ops[0].tracking(cg),
                     }),
                     else => |e| return e,
@@ -171319,7 +171391,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 } }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f}", .{
                         @tagName(air_tag),
-                        cg.typeOf(un_op).fmt(pt),
+                        cg.typeOf(un_op).fmt(zcu),
                         ops[0].tracking(cg),
                     }),
                     else => |e| return e,
@@ -171417,7 +171489,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 } }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f}", .{
                         @tagName(air_tag),
-                        ty_op.ty.fmt(pt),
+                        ty_op.ty.fmt(zcu),
                         ops[0].tracking(cg),
                     }),
                     else => |e| return e,
@@ -171490,7 +171562,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     },
                     else => return cg.fail("failed to select {s} {f}", .{
                         @tagName(air_tag),
-                        agg_ty.fmt(pt),
+                        agg_ty.fmt(zcu),
                     }),
                 }
                 try res.finish(inst, &.{}, &.{}, cg);
@@ -171525,19 +171597,37 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .data => if (prefetch.rw == .write and prefetch.locality <= 2 and cg.hasFeature(.prefetchwt1)) {
                         try ops[0].toSlicePtr(cg);
                         while (try ops[0].toLea(cg)) {}
-                        try cg.asmMemory(.{ ._wt1, .prefetch }, try ops[0].tracking(cg).short.deref().mem(cg, .{ .size = .byte }));
+                        while (true) {
+                            const dst_mem = try ops[0].tracking(cg).short.deref().mem(cg, .{ .size = .byte });
+                            switch (dst_mem.mod) {
+                                .rm => break try cg.asmMemory(.{ ._wt1, .prefetch }, dst_mem),
+                                .off => while (try ops[0].toRegClass(true, .general_purpose, cg)) {},
+                            }
+                        }
                     } else if (prefetch.rw == .write and cg.hasFeature(.prfchw)) {
                         try ops[0].toSlicePtr(cg);
                         while (try ops[0].toLea(cg)) {}
-                        try cg.asmMemory(.{ ._w, .prefetch }, try ops[0].tracking(cg).short.deref().mem(cg, .{ .size = .byte }));
+                        while (true) {
+                            const dst_mem = try ops[0].tracking(cg).short.deref().mem(cg, .{ .size = .byte });
+                            switch (dst_mem.mod) {
+                                .rm => break try cg.asmMemory(.{ ._w, .prefetch }, dst_mem),
+                                .off => while (try ops[0].toRegClass(true, .general_purpose, cg)) {},
+                            }
+                        }
                     } else if (cg.hasFeature(.sse) or cg.hasFeature(.prfchw) or cg.hasFeature(.prefetchi) or cg.hasFeature(.prefetchwt1)) {
                         try ops[0].toSlicePtr(cg);
                         while (try ops[0].toLea(cg)) {}
-                        switch (prefetch.locality) {
-                            0 => try cg.asmMemory(.{ ._nta, .prefetch }, try ops[0].tracking(cg).short.deref().mem(cg, .{ .size = .byte })),
-                            1 => try cg.asmMemory(.{ ._t2, .prefetch }, try ops[0].tracking(cg).short.deref().mem(cg, .{ .size = .byte })),
-                            2 => try cg.asmMemory(.{ ._t1, .prefetch }, try ops[0].tracking(cg).short.deref().mem(cg, .{ .size = .byte })),
-                            3 => try cg.asmMemory(.{ ._t0, .prefetch }, try ops[0].tracking(cg).short.deref().mem(cg, .{ .size = .byte })),
+                        while (true) {
+                            const dst_mem = try ops[0].tracking(cg).short.deref().mem(cg, .{ .size = .byte });
+                            switch (dst_mem.mod) {
+                                .rm => break try cg.asmMemory(.{ switch (prefetch.locality) {
+                                    0 => ._nta,
+                                    1 => ._t2,
+                                    2 => ._t1,
+                                    3 => ._t0,
+                                }, .prefetch }, dst_mem),
+                                .off => while (try ops[0].toRegClass(true, .general_purpose, cg)) {},
+                            }
                         }
                     },
                 }
@@ -172936,7 +173026,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 } }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f} {f} {f}", .{
                         @tagName(air_tag),
-                        cg.typeOf(bin_op.lhs).fmt(pt),
+                        cg.typeOf(bin_op.lhs).fmt(zcu),
                         ops[0].tracking(cg),
                         ops[1].tracking(cg),
                         ops[2].tracking(cg),
@@ -173774,7 +173864,7 @@ fn genLazy(cg: *CodeGen, lazy_sym: link.File.LazySymbol) InnerError!void {
     switch (ip.indexToKey(lazy_sym.ty)) {
         .enum_type => {
             const enum_ty: Type = .fromInterned(lazy_sym.ty);
-            wip_mir_log.debug("{f}.@tagName:", .{enum_ty.fmt(pt)});
+            wip_mir_log.debug("{f}.@tagName:", .{enum_ty.fmt(zcu)});
 
             const ret_regs = abi.getCAbiIntReturnRegs(.auto)[0..2].*;
             const ret_locks = cg.register_manager.lockRegsAssumeUnused(2, ret_regs);
@@ -173835,7 +173925,7 @@ fn genLazy(cg: *CodeGen, lazy_sym: link.File.LazySymbol) InnerError!void {
         },
         .error_set_type => |error_set_type| {
             const err_ty: Type = .fromInterned(lazy_sym.ty);
-            wip_mir_log.debug("{f}.@errorCast:", .{err_ty.fmt(pt)});
+            wip_mir_log.debug("{f}.@errorCast:", .{err_ty.fmt(zcu)});
 
             const ret_reg = abi.getCAbiIntReturnRegs(.auto)[0];
             const ret_lock = cg.register_manager.lockRegAssumeUnused(ret_reg);
@@ -173880,7 +173970,7 @@ fn genLazy(cg: *CodeGen, lazy_sym: link.File.LazySymbol) InnerError!void {
         },
         else => return cg.fail(
             "TODO implement {s} for {f}",
-            .{ @tagName(lazy_sym.kind), Type.fromInterned(lazy_sym.ty).fmt(pt) },
+            .{ @tagName(lazy_sym.kind), Type.fromInterned(lazy_sym.ty).fmt(zcu) },
         ),
     }
     try cg.resetTemps(@fromBackingInt(@intCast(0)));
@@ -174089,7 +174179,7 @@ fn allocMemPtr(self: *CodeGen, inst: Air.Inst.Index) !FrameIndex {
     const val_ty = ptr_ty.childType(zcu);
     return self.allocFrameIndex(.init(.{
         .size = std.math.cast(u32, val_ty.abiSize(zcu)) orelse {
-            return self.fail("type '{f}' too big to fit into stack frame", .{val_ty.fmt(pt)});
+            return self.fail("type '{f}' too big to fit into stack frame", .{val_ty.fmt(zcu)});
         },
         .alignment = ptr_ty.ptrAlignment(zcu).max(.@"1"),
     }));
@@ -174107,7 +174197,7 @@ fn allocRegOrMemAdvanced(self: *CodeGen, ty: Type, inst: ?Air.Inst.Index, reg_ok
     const pt = self.pt;
     const zcu = pt.zcu;
     const abi_size = std.math.cast(u32, ty.abiSize(zcu)) orelse {
-        return self.fail("type '{f}' too big to fit into stack frame", .{ty.fmt(pt)});
+        return self.fail("type '{f}' too big to fit into stack frame", .{ty.fmt(zcu)});
     };
 
     if (reg_ok) need_mem: {
@@ -174601,9 +174691,9 @@ fn store(
 }
 
 fn genUnOpMir(self: *CodeGen, mir_tag: Mir.Inst.FixedTag, dst_ty: Type, dst_mcv: MCValue) !void {
-    const pt = self.pt;
-    const abi_size: u32 = @intCast(dst_ty.abiSize(pt.zcu));
-    if (abi_size > 8) return self.fail("TODO implement {} for {f}", .{ mir_tag, dst_ty.fmt(pt) });
+    const zcu = self.pt.zcu;
+    const abi_size: u32 = @intCast(dst_ty.abiSize(zcu));
+    if (abi_size > 8) return self.fail("TODO implement {} for {f}", .{ mir_tag, dst_ty.fmt(zcu) });
     switch (dst_mcv) {
         .none,
         .unreach,
@@ -176303,7 +176393,7 @@ fn genCall(cg: *CodeGen, info: union(enum) {
             } });
             dst.copyToMask(&src, cg) catch |err| switch (err) {
                 error.SelectFailed => return cg.fail("failed to select arg {f} {f} {f}", .{
-                    arg_ty.fmt(pt),
+                    arg_ty.fmt(zcu),
                     dst.tracking(cg),
                     src.tracking(cg),
                 }),
@@ -176524,7 +176614,7 @@ fn genCall(cg: *CodeGen, info: union(enum) {
             var dst = try cg.tempInit(arg_ty, dst_arg);
             dst.copyToMask(&src, cg) catch |err| switch (err) {
                 error.SelectFailed => return cg.fail("failed to select arg {f} {f} {f}", .{
-                    arg_ty.fmt(pt),
+                    arg_ty.fmt(zcu),
                     dst.tracking(cg),
                     src.tracking(cg),
                 }),
@@ -176649,9 +176739,10 @@ fn genCall(cg: *CodeGen, info: union(enum) {
 }
 
 fn airRet(cg: *CodeGen, inst: Air.Inst.Index, safety: bool) !void {
+    const zcu = cg.pt.zcu;
     const un_op = cg.air.instructions.items(.data)[@backingInt(inst)].un_op;
 
-    const ret_ty = cg.fn_type.fnReturnType(cg.pt.zcu);
+    const ret_ty = cg.fn_type.fnReturnType(zcu);
     switch (cg.ret_mcv.short) {
         .none => {},
         .register => |reg| {
@@ -176669,7 +176760,7 @@ fn airRet(cg: *CodeGen, inst: Air.Inst.Index, safety: bool) !void {
             var dst = try cg.tempInit(ret_ty, cg.ret_mcv.short);
             dst.copyToMask(&src, cg) catch |err| switch (err) {
                 error.SelectFailed => return cg.fail("failed to select ret {f} {f} {f}", .{
-                    ret_ty.fmt(cg.pt),
+                    ret_ty.fmt(zcu),
                     dst.tracking(cg),
                     src.tracking(cg),
                 }),
@@ -176715,6 +176806,7 @@ fn airRet(cg: *CodeGen, inst: Air.Inst.Index, safety: bool) !void {
 }
 
 fn airRetLoad(cg: *CodeGen, inst: Air.Inst.Index) !void {
+    const zcu = cg.pt.zcu;
     const un_op = cg.air.instructions.items(.data)[@backingInt(inst)].un_op;
     switch (cg.ret_mcv.short) {
         .none => {},
@@ -176725,13 +176817,13 @@ fn airRetLoad(cg: *CodeGen, inst: Air.Inst.Index) !void {
         => try cg.load(cg.ret_mcv.short, cg.typeOf(un_op), try cg.resolveInst(un_op)),
         .register_mask => {
             var ptr = try cg.tempFromOperand(un_op, true);
-            const ret_ty = ptr.typeOf(cg).childType(cg.pt.zcu);
+            const ret_ty = ptr.typeOf(cg).childType(zcu);
             var src = try ptr.load(ret_ty, .{}, cg);
             try ptr.die(cg);
             var dst = try cg.tempInit(ret_ty, cg.ret_mcv.short);
             dst.copyToMask(&src, cg) catch |err| switch (err) {
                 error.SelectFailed => return cg.fail("failed to select ret_load {f} {f} {f}", .{
-                    ret_ty.fmt(cg.pt),
+                    ret_ty.fmt(zcu),
                     dst.tracking(cg),
                     src.tracking(cg),
                 }),
@@ -176848,7 +176940,7 @@ fn genCondBrMir(self: *CodeGen, ty: Type, mcv: MCValue) !?Mir.Inst.Index {
             return try self.asmJccReloc(.z, undefined);
         },
         else => return self.fail("TODO implement condbr when condition is {f} {s}", .{
-            ty.fmt(self.pt), @tagName(mcv),
+            ty.fmt(self.pt.zcu), @tagName(mcv),
         }),
     }
 }
@@ -177028,8 +177120,6 @@ fn lowerSwitchBr(
     var bfa: std.heap.BufferFirstAllocator = .init(@ptrCast(&bfa_buf), cg.gpa);
     const allocator = bfa.allocator();
 
-    const state = try cg.saveState();
-
     const liveness = try cg.liveness.getSwitchBr(allocator, inst, switch_br.cases_len + 1);
     defer allocator.free(liveness.deaths);
 
@@ -177140,6 +177230,7 @@ fn lowerSwitchBr(
             }
         };
         var cases_it = switch_br.iterateCases();
+        const state = try cg.saveState();
         while (cases_it.next()) |case| {
             {
                 const table = cg.mir_table.items[table_start..][0..table_len];
@@ -177296,6 +177387,7 @@ fn lowerSwitchBr(
 
         // The jump to skip this case if the conditions all failed.
         const skip_case_reloc = try cg.asmJmpReloc(undefined);
+        const state = try cg.saveState();
 
         for (liveness.deaths[case.idx]) |operand| try cg.processDeath(operand, .{});
 
@@ -177314,6 +177406,7 @@ fn lowerSwitchBr(
     }
     if (switch_br.else_body_len > 0) {
         const else_body = cases_it.elseBody();
+        const state = try cg.saveState();
 
         const else_deaths = liveness.deaths.len - 1;
         for (liveness.deaths[else_deaths]) |operand| try cg.processDeath(operand, .{});
@@ -178730,7 +178823,7 @@ fn moveStrategy(cg: *CodeGen, ty: Type, class: Register.Class, aligned: bool) !M
         },
         .ip, .cr, .dr => {},
     }
-    return cg.fail("TODO moveStrategy for {f}", .{ty.fmt(pt)});
+    return cg.fail("TODO moveStrategy for {f}", .{ty.fmt(zcu)});
 }
 
 const CopyOptions = struct {
@@ -178738,7 +178831,7 @@ const CopyOptions = struct {
 };
 
 fn genCopy(self: *CodeGen, ty: Type, dst_mcv: MCValue, src_mcv: MCValue, opts: CopyOptions) InnerError!void {
-    const pt = self.pt;
+    const zcu = self.pt.zcu;
 
     const src_lock = if (src_mcv.getReg()) |reg| self.register_manager.lockReg(reg) else null;
     defer if (src_lock) |lock| self.register_manager.unlockReg(lock);
@@ -178799,7 +178892,7 @@ fn genCopy(self: *CodeGen, ty: Type, dst_mcv: MCValue, src_mcv: MCValue, opts: C
                 .register => |src_reg| switch (dst_regs[0].class()) {
                     .general_purpose => switch (src_reg.class()) {
                         else => unreachable,
-                        .sse => if (ty.abiSize(pt.zcu) <= 16) {
+                        .sse => if (ty.abiSize(zcu) <= 16) {
                             if (self.hasFeature(.avx)) {
                                 try self.asmRegisterRegister(.{ .v_q, .mov }, dst_regs[0].to64(), src_reg.to128());
                                 try self.asmRegisterRegisterImmediate(.{ .vp_q, .extr }, dst_regs[1].to64(), src_reg.to128(), .u(1));
@@ -178874,7 +178967,7 @@ fn genCopy(self: *CodeGen, ty: Type, dst_mcv: MCValue, src_mcv: MCValue, opts: C
                 },
                 .air_ref => |src_ref| return self.genCopy(ty, dst_mcv, try self.resolveInst(src_ref), opts),
                 else => return self.fail("TODO implement genCopy for {s} of {f}", .{
-                    @tagName(src_mcv), ty.fmt(pt),
+                    @tagName(src_mcv), ty.fmt(zcu),
                 }),
             };
             defer if (src_info) |info| self.register_manager.unlockReg(info.addr_lock);
@@ -179258,7 +179351,7 @@ fn genSetReg(
                             80 => null,
                             else => unreachable,
                         },
-                    }) orelse return cg.fail("TODO implement genSetReg for {f}", .{ty.fmt(pt)}),
+                    }) orelse return cg.fail("TODO implement genSetReg for {f}", .{ty.fmt(zcu)}),
                     dst_alias,
                     registerAlias(src_reg, @intCast(cg.unalignedSize(ty))),
                 ),
@@ -179369,7 +179462,7 @@ fn genSetReg(
                     assert(!ty.optionalReprIsPayload(zcu));
                     break :first_ty opt_child;
                 },
-                else => std.debug.panic("{s}: {f}\n", .{ @src().fn_name, ty.fmt(pt) }),
+                else => std.debug.panic("{s}: {f}\n", .{ @src().fn_name, ty.fmt(zcu) }),
             });
             const first_size: u31 = @intCast(first_ty.abiSize(zcu));
             const frame_size = std.math.ceilPowerOfTwoAssert(u32, abi_size);
@@ -179778,7 +179871,7 @@ fn genSetMem(
                 );
             },
             else => return cg.fail("TODO implement genSetMem for {s} of {f}", .{
-                @tagName(src_mcv), ty.fmt(pt),
+                @tagName(src_mcv), ty.fmt(zcu),
             }),
         },
         .register_offset => |reg_off| {
@@ -179877,18 +179970,35 @@ fn genConstMemcpy(
     orig_src_ptr: MCValue,
     len: u64,
 ) !bool {
+    assert(len > 0 and std.math.cast(u32, len) != null); // ensured by `useConstMemcpyForSize`, needed by immediate bounds checks below
+
+    switch (dst_ptr) {
+        else => return false,
+        .immediate => |dst_addr| if (std.math.cast(i32, @as(i64, @bitCast(dst_addr))) == null or
+            std.math.cast(i32, @as(i64, @bitCast(dst_addr + (len - 1)))) == null) return false,
+        .register, .register_offset, .lea_frame => {},
+    }
     if (!dst_ptr.isAddress()) return false;
 
-    const src_reg: ?Register = r: {
-        if (orig_src_ptr.isAddress()) break :r null;
-        if (orig_src_ptr == .lea_uav or orig_src_ptr == .lea_nav) {
-            // To "hack around linker relocation bugs", a `lea_uav` isn't considered an address, but
-            // we want to avoid pessimising that case because it's common (e.g. returning constant
-            // values over 8 bytes). So if there's a register free, load the source address into it.
-            if (cg.register_manager.tryAllocReg(null, abi.RegisterClass.gp)) |src_reg| {
-                // We'll actually do the load a little later, in case another register alloc fails.
-                break :r src_reg;
-            }
+    const sse_reg = if (len >= 16 and cg.hasFeature(.sse))
+        cg.register_manager.tryAllocReg(null, abi.RegisterClass.sse)
+    else
+        null;
+
+    const src_reg = src_reg: {
+        switch (orig_src_ptr) {
+            else => return false,
+            .immediate => |src_addr| if (std.math.cast(i32, @as(i64, @bitCast(src_addr))) != null and
+                std.math.cast(i32, @as(i64, @bitCast(src_addr + (len - 1)))) != null) break :src_reg null,
+            .register, .register_offset, .lea_frame => break :src_reg null,
+            .lea_uav, .lea_nav => if (sse_reg == null) break :src_reg null,
+        }
+        // To "hack around linker relocation bugs", a `lea_uav` isn't considered an address, but
+        // we want to avoid pessimising that case because it's common (e.g. returning constant
+        // values over 8 bytes). So if there's a register free, load the source address into it.
+        if (cg.register_manager.tryAllocReg(null, abi.RegisterClass.gp)) |src_reg| {
+            // We'll actually do the load a little later, in case another register alloc fails.
+            break :src_reg src_reg;
         }
         return false;
     };
@@ -179897,44 +180007,40 @@ fn genConstMemcpy(
     const src_lock: ?RegisterLock = if (src_reg) |r| cg.register_manager.lockReg(r) else null;
     defer if (src_lock) |l| cg.register_manager.unlockReg(l);
 
-    const want_sse_reg = len >= 16 and cg.hasFeature(.sse);
-    const sse_reg: ?Register = if (want_sse_reg) r: {
-        break :r cg.register_manager.tryAllocReg(null, abi.RegisterClass.sse);
-    } else null;
-
-    const need_gp_reg = len % 16 != 0 or sse_reg == null;
-    const gp_reg: Register = if (need_gp_reg) r: {
-        break :r cg.register_manager.tryAllocReg(null, abi.RegisterClass.gp) orelse return false;
-    } else undefined;
+    const gp_reg = if (len % 16 != 0 or sse_reg == null)
+        cg.register_manager.tryAllocReg(null, abi.RegisterClass.gp) orelse return false
+    else
+        null;
 
     const src_ptr: MCValue = src_ptr: {
         const reg = src_reg orelse break :src_ptr orig_src_ptr;
-        try cg.asmRegisterMemory(.{ ._, .lea }, reg.to64(), switch (orig_src_ptr) {
-            .lea_uav => |uav| .{ .base = .{ .uav = uav } },
-            .lea_nav => |nav| .{ .base = .{ .nav = nav } },
+        switch (orig_src_ptr) {
+            .immediate => |imm| try cg.asmRegisterImmediate(.{ ._, .mov }, reg.to64(), .u(imm)),
+            .lea_uav => |uav| try cg.asmRegisterMemory(.{ ._, .lea }, reg.to64(), .{ .base = .{ .uav = uav } }),
+            .lea_nav => |nav| try cg.asmRegisterMemory(.{ ._, .lea }, reg.to64(), .{ .base = .{ .nav = nav } }),
             else => unreachable,
-        });
+        }
         break :src_ptr .{ .register = reg.to64() };
     };
 
     var offset: u64 = 0;
 
-    if (sse_reg) |r| {
+    if (sse_reg) |temp_reg| {
         if (cg.hasFeature(.avx)) {
-            try cg.memcpyPart(dst_ptr, src_ptr, len, &offset, .{ .v_dqu, .mov }, r, .yword);
-            try cg.memcpyPart(dst_ptr, src_ptr, len, &offset, .{ .v_dqu, .mov }, r, .xword);
+            try cg.memcpyPart(dst_ptr, src_ptr, len, &offset, .{ .v_dqu, .mov }, temp_reg, .yword);
+            try cg.memcpyPart(dst_ptr, src_ptr, len, &offset, .{ .v_dqu, .mov }, temp_reg, .xword);
         } else if (cg.hasFeature(.sse2)) {
-            try cg.memcpyPart(dst_ptr, src_ptr, len, &offset, .{ ._dqu, .mov }, r, .xword);
+            try cg.memcpyPart(dst_ptr, src_ptr, len, &offset, .{ ._dqu, .mov }, temp_reg, .xword);
         } else if (cg.hasFeature(.sse)) {
-            try cg.memcpyPart(dst_ptr, src_ptr, len, &offset, .{ ._ps, .movu }, r, .xword);
+            try cg.memcpyPart(dst_ptr, src_ptr, len, &offset, .{ ._ps, .movu }, temp_reg, .xword);
         }
     }
 
-    if (need_gp_reg) {
-        try cg.memcpyPart(dst_ptr, src_ptr, len, &offset, .{ ._, .mov }, gp_reg, .qword);
-        try cg.memcpyPart(dst_ptr, src_ptr, len, &offset, .{ ._, .mov }, gp_reg, .dword);
-        try cg.memcpyPart(dst_ptr, src_ptr, len, &offset, .{ ._, .mov }, gp_reg, .word);
-        try cg.memcpyPart(dst_ptr, src_ptr, len, &offset, .{ ._, .mov }, gp_reg, .byte);
+    if (gp_reg) |temp_reg| {
+        try cg.memcpyPart(dst_ptr, src_ptr, len, &offset, .{ ._, .mov }, temp_reg, .qword);
+        try cg.memcpyPart(dst_ptr, src_ptr, len, &offset, .{ ._, .mov }, temp_reg, .dword);
+        try cg.memcpyPart(dst_ptr, src_ptr, len, &offset, .{ ._, .mov }, temp_reg, .word);
+        try cg.memcpyPart(dst_ptr, src_ptr, len, &offset, .{ ._, .mov }, temp_reg, .byte);
     }
 
     assert(offset == len);
@@ -180338,7 +180444,7 @@ fn atomicOp(
                     },
                     else => unreachable,
                 }) orelse return self.fail("TODO implement atomicOp of {s} for {f}", .{
-                    @tagName(op), val_ty.fmt(pt),
+                    @tagName(op), val_ty.fmt(zcu),
                 });
                 try self.genSetReg(sse_reg, val_ty, .{ .register = .rax }, .{});
                 switch (mir_tag[0]) {
@@ -180623,6 +180729,7 @@ fn airAtomicStore(self: *CodeGen, inst: Air.Inst.Index, order: std.lang.AtomicOr
 fn airMemset(self: *CodeGen, inst: Air.Inst.Index, safety: bool) !void {
     const pt = self.pt;
     const zcu = pt.zcu;
+    const ip = &zcu.intern_pool;
     const bin_op = self.air.instructions.items(.data)[@backingInt(inst)].bin_op;
 
     result: {
@@ -180654,29 +180761,32 @@ fn airMemset(self: *CodeGen, inst: Air.Inst.Index, safety: bool) !void {
 
         const elem_abi_size: u31 = @intCast(elem_ty.abiSize(zcu));
 
-        if (elem_abi_size == 1) {
-            const dst_ptr: MCValue = switch (dst_ty.ptrSize(zcu)) {
-                .slice => switch (dst) {
-                    .register_pair => |dst_regs| .{ .register = dst_regs[0] },
-                    else => dst,
+        const dst_ptr: MCValue, const len: MCValue = switch (dst_ty.ptrSize(zcu)) {
+            .slice => switch (dst) {
+                else => .{ dst, dst.address().offset(8).deref() },
+                .register_pair => |dst_regs| .{
+                    .{ .register = dst_regs[0] },
+                    .{ .register = dst_regs[1] },
                 },
-                .one => dst,
-                .c, .many => unreachable,
-            };
-            const len: MCValue = switch (dst_ty.ptrSize(zcu)) {
-                .slice => switch (dst) {
-                    .register_pair => |dst_regs| .{ .register = dst_regs[1] },
-                    else => dst.address().offset(8).deref(),
+                .load_uav => |uav| switch (ip.indexToKey(uav.val)) {
+                    else => unreachable,
+                    .undef => .{ .undef, .undef },
+                    .slice => |slice| .{
+                        try self.lowerValue(.fromInterned(slice.ptr)),
+                        try self.lowerValue(.fromInterned(slice.len)),
+                    },
                 },
-                .one => .{ .immediate = dst_ty.childType(zcu).arrayLen(zcu) },
-                .c, .many => unreachable,
-            };
-            const len_lock: ?RegisterLock = switch (len) {
-                .register => |reg| self.register_manager.lockRegAssumeUnused(reg),
-                else => null,
-            };
-            defer if (len_lock) |lock| self.register_manager.unlockReg(lock);
+            },
+            .one => .{ dst, .{ .immediate = dst_ty.childType(zcu).arrayLen(zcu) } },
+            .c, .many => unreachable,
+        };
+        const len_lock: ?RegisterLock = switch (len) {
+            .register => |reg| self.register_manager.lockRegAssumeUnused(reg),
+            else => null,
+        };
+        defer if (len_lock) |lock| self.register_manager.unlockReg(lock);
 
+        if (elem_abi_size == 1) {
             try self.genInlineMemset(dst_ptr, src_val, len, .{ .safety = safety });
             break :result;
         }
@@ -180684,26 +180794,18 @@ fn airMemset(self: *CodeGen, inst: Air.Inst.Index, safety: bool) !void {
         // Store the first element, and then rely on memcpy copying forwards.
         // Length zero requires a runtime check - so we handle arrays specially
         // here to elide it.
-        switch (dst_ty.ptrSize(zcu)) {
-            .slice => {
+        switch (len) {
+            else => {
                 const slice_ptr_ty = dst_ty.slicePtrFieldType(zcu);
-
-                const dst_ptr: MCValue = switch (dst) {
-                    .register_pair => |dst_regs| .{ .register = dst_regs[0] },
-                    else => dst,
-                };
-                const len: MCValue = switch (dst) {
-                    .register_pair => |dst_regs| .{ .register = dst_regs[1] },
-                    else => dst.address().offset(8).deref(),
-                };
 
                 // Used to store the number of elements for comparison.
                 // After comparison, updated to store number of bytes needed to copy.
                 const len_reg = try self.register_manager.allocReg(null, abi.RegisterClass.gp);
                 const len_mcv: MCValue = .{ .register = len_reg };
-                const len_lock = self.register_manager.lockRegAssumeUnused(len_reg);
-                defer self.register_manager.unlockReg(len_lock);
+                const len_reg_lock = self.register_manager.lockRegAssumeUnused(len_reg);
+                defer self.register_manager.unlockReg(len_reg_lock);
 
+                try self.spillEflagsIfOccupied();
                 try self.genSetReg(len_reg, .usize, len, .{});
                 try self.asmRegisterRegister(.{ ._, .@"test" }, len_reg, len_reg);
 
@@ -180733,12 +180835,10 @@ fn airMemset(self: *CodeGen, inst: Air.Inst.Index, safety: bool) !void {
 
                 self.performReloc(skip_reloc);
             },
-            .one => {
+            .immediate => |len_imm| {
                 const elem_ptr_ty = try pt.singleMutPtrType(elem_ty);
 
-                const len = dst_ty.childType(zcu).arrayLen(zcu);
-
-                assert(len != 0); // prevented by Sema
+                assert(len_imm != 0); // prevented by Sema
                 try self.store(elem_ptr_ty, dst, src_val, .{ .safety = safety });
 
                 const second_elem_ptr_reg =
@@ -180753,10 +180853,9 @@ fn airMemset(self: *CodeGen, inst: Air.Inst.Index, safety: bool) !void {
                     .off = elem_abi_size,
                 } }, .{});
 
-                const bytes_to_copy: MCValue = .{ .immediate = elem_abi_size * (len - 1) };
+                const bytes_to_copy: MCValue = .{ .immediate = elem_abi_size * (len_imm - 1) };
                 try self.genInlineMemcpy(second_elem_ptr_mcv, dst, bytes_to_copy, .{ .no_alias = false });
             },
-            .c, .many => unreachable,
         }
     }
     return self.finishAir(inst, .unreach, .{ bin_op.lhs, bin_op.rhs, .none });
@@ -180794,12 +180893,12 @@ fn airSelect(self: *CodeGen, inst: Air.Inst.Index) !void {
                         else
                             try self.copyToTmpRegister(pred_ty, pred_mcv)
                     else
-                        return self.fail("TODO implement airSelect for {f}", .{ty.fmt(pt)}),
+                        return self.fail("TODO implement airSelect for {f}", .{ty.fmt(zcu)}),
                     else => unreachable,
                 },
                 .register_mask => |pred_reg_mask| {
                     if (pred_reg_mask.info.scalar.bitSize(self.target) != 8 * elem_abi_size)
-                        return self.fail("TODO implement airSelect for {f}", .{ty.fmt(pt)});
+                        return self.fail("TODO implement airSelect for {f}", .{ty.fmt(zcu)});
 
                     const mask_reg: Register = if (need_xmm0 and pred_reg_mask.reg.id() != comptime Register.xmm0.id()) mask_reg: {
                         try self.register_manager.getKnownReg(.xmm0, null);
@@ -180873,7 +180972,7 @@ fn airSelect(self: *CodeGen, inst: Air.Inst.Index) !void {
                         else
                             null
                     else
-                        null) orelse return self.fail("TODO implement airSelect for {f}", .{ty.fmt(pt)});
+                        null) orelse return self.fail("TODO implement airSelect for {f}", .{ty.fmt(zcu)});
                     if (has_avx) {
                         const rhs_alias = if (reuse_mcv.isRegister())
                             registerAlias(reuse_mcv.getReg().?, abi_size)
@@ -181026,7 +181125,7 @@ fn airSelect(self: *CodeGen, inst: Air.Inst.Index) !void {
                         else => unreachable,
                     }),
                 );
-            } else return self.fail("TODO implement airSelect for {f}", .{ty.fmt(pt)});
+            } else return self.fail("TODO implement airSelect for {f}", .{ty.fmt(zcu)});
             const elem_bits: u16 = @intCast(elem_abi_size * 8);
             if (!pred_fits_in_elem) if (self.hasFeature(.ssse3)) {
                 const mask_len = elem_abi_size * vec_len;
@@ -181055,7 +181154,7 @@ fn airSelect(self: *CodeGen, inst: Air.Inst.Index) !void {
                     mask_alias,
                     mask_mem,
                 );
-            } else return self.fail("TODO implement airSelect for {f}", .{ty.fmt(pt)});
+            } else return self.fail("TODO implement airSelect for {f}", .{ty.fmt(zcu)});
             {
                 const mask_elem_ty = try pt.intType(.unsigned, elem_bits);
                 const mask_ty = try pt.vectorType(.{ .len = vec_len, .child = mask_elem_ty.toIntern() });
@@ -181175,7 +181274,7 @@ fn airSelect(self: *CodeGen, inst: Air.Inst.Index) !void {
                     else => null,
                 },
             },
-        }) orelse return self.fail("TODO implement airSelect for {f}", .{ty.fmt(pt)});
+        }) orelse return self.fail("TODO implement airSelect for {f}", .{ty.fmt(zcu)});
         if (has_avx) {
             const rhs_alias = if (rhs_mcv.isRegister())
                 registerAlias(rhs_mcv.getReg().?, abi_size)
@@ -181482,7 +181581,7 @@ fn airVaArg(self: *CodeGen, inst: Air.Inst.Index) !void {
                     assert(classes.len == 1);
                     unreachable;
                 },
-                else => return self.fail("TODO implement c_va_arg for {f} on SysV", .{promote_ty.fmt(pt)}),
+                else => return self.fail("TODO implement c_va_arg for {f} on SysV", .{promote_ty.fmt(zcu)}),
             }
 
             if (unused) break :result .unreach;
@@ -181528,7 +181627,7 @@ fn airVaArg(self: *CodeGen, inst: Air.Inst.Index) !void {
                     try self.genCopy(.usize, next_arg_ptr, .{ .register = next_arg_ptr_reg }, .{});
                 },
                 .memory => unreachable,
-                else => return self.fail("TODO implement c_va_arg for {f} on Win64", .{promote_ty.fmt(pt)}),
+                else => return self.fail("TODO implement c_va_arg for {f} on Win64", .{promote_ty.fmt(zcu)}),
             }
 
             if (unused) break :result .unreach;
@@ -182315,7 +182414,7 @@ fn splitType(self: *CodeGen, comptime parts_len: usize, ty: Type) ![parts_len]Ty
         if (abi_size == parts_size) return parts;
         if (classes[classes.len - 1] == .float and abi_size > parts_size and abi_size <= parts_size + 4) return parts;
     };
-    return self.fail("TODO implement splitType({d}, {f})", .{ parts_len, ty.fmt(pt) });
+    return self.fail("TODO implement splitType({d}, {f})", .{ parts_len, ty.fmt(zcu) });
 }
 
 /// Truncates the value in the register in place.
@@ -182779,17 +182878,27 @@ const Temp = struct {
                 assert(limb_index == 0);
                 new_temp_index.tracking(cg).* = .init(.{ .lea_nav = nav });
             },
-            .load_uav => |uav| {
-                const new_reg =
-                    try cg.register_manager.allocReg(new_temp_index.toIndex(), abi.RegisterClass.gp);
-                new_temp_index.tracking(cg).* = .init(.{ .register = new_reg });
-                try cg.asmRegisterMemory(.{ ._, .mov }, new_reg.to64(), .{
-                    .base = .{ .uav = uav },
-                    .mod = .{ .rm = .{
-                        .size = .qword,
-                        .disp = @as(u31, limb_index) * 8,
-                    } },
-                });
+            .load_uav => |uav| switch (cg.pt.zcu.intern_pool.indexToKey(uav.val)) {
+                else => {
+                    const new_reg = try cg.register_manager.allocReg(
+                        new_temp_index.toIndex(),
+                        abi.RegisterClass.gp,
+                    );
+                    new_temp_index.tracking(cg).* = .init(.{ .register = new_reg });
+                    try cg.asmRegisterMemory(.{ ._, .mov }, new_reg.to64(), .{
+                        .base = .{ .uav = uav },
+                        .mod = .{ .rm = .{
+                            .size = .qword,
+                            .disp = @as(u31, limb_index) * 8,
+                        } },
+                    });
+                },
+                .slice => |slice| new_temp_index.tracking(cg).* =
+                    .init(try cg.lowerValue(.fromInterned(switch (limb_index) {
+                        else => unreachable,
+                        0 => slice.ptr,
+                        1 => slice.len,
+                    }))),
             },
             .lea_uav => |uav| {
                 assert(limb_index == 0);
@@ -182878,15 +182987,11 @@ const Temp = struct {
     fn toLimb(temp: *Temp, limb_ty: Type, limb_index: u28, cg: *CodeGen) InnerError!void {
         switch (temp.unwrap(cg)) {
             .ref => {},
-            .temp => |temp_index| {
+            .temp => |temp_index| inplace: {
                 const temp_tracking = temp_index.tracking(cg);
                 switch (temp_tracking.short) {
-                    else => {},
-                    .register, .lea_frame, .lea_nav, .lea_uav, .lea_lazy_sym => {
-                        assert(limb_index == 0);
-                        cg.temp_type[@backingInt(temp_index)] = limb_ty;
-                        return;
-                    },
+                    else => break :inplace,
+                    .register, .lea_frame, .lea_nav, .lea_uav, .lea_lazy_sym => assert(limb_index == 0),
                     .register_pair => |regs| {
                         switch (temp_tracking.long) {
                             .none, .reserved_frame => {},
@@ -182896,8 +183001,6 @@ const Temp = struct {
                         for (regs, 0..) |reg, reg_index| if (reg_index != limb_index)
                             cg.register_manager.freeReg(reg);
                         temp_tracking.* = .init(.{ .register = regs[limb_index] });
-                        cg.temp_type[@backingInt(temp_index)] = limb_ty;
-                        return;
                     },
                     .load_frame => |frame_addr| if (!frame_addr.index.isNamed()) {
                         assert(std.meta.eql(temp_tracking.long.load_frame, frame_addr));
@@ -182905,10 +183008,19 @@ const Temp = struct {
                             .index = frame_addr.index,
                             .off = frame_addr.off + @as(u31, limb_index) * 8,
                         } });
-                        cg.temp_type[@backingInt(temp_index)] = limb_ty;
-                        return;
+                    },
+                    .load_uav => |uav| switch (cg.pt.zcu.intern_pool.indexToKey(uav.val)) {
+                        else => break :inplace,
+                        .slice => |slice| temp_tracking.* =
+                            .init(try cg.lowerValue(.fromInterned(switch (limb_index) {
+                                else => unreachable,
+                                0 => slice.ptr,
+                                1 => slice.len,
+                            }))),
                     },
                 }
+                cg.temp_type[@backingInt(temp_index)] = limb_ty;
+                return;
             },
             .err_ret_trace => unreachable,
         }
@@ -183186,6 +183298,7 @@ const Temp = struct {
     }
 
     fn store(ptr: *Temp, val: *Temp, opts: AccessOptions, cg: *CodeGen) InnerError!void {
+        const zcu = cg.pt.zcu;
         const val_ty = val.typeOf(cg);
         try ptr.toOffset(opts.disp, cg);
         while (try ptr.toLea(cg)) {}
@@ -183197,7 +183310,7 @@ const Temp = struct {
                 else => |mcv| std.debug.panic("{s}: {f}\n", .{ @src().fn_name, mcv }),
                 .undef => if (opts.safe) {
                     var pat = try cg.tempInit(.u8, .{ .immediate = 0xaa });
-                    var len = try cg.tempInit(.usize, .{ .immediate = val_ty.abiSize(cg.pt.zcu) });
+                    var len = try cg.tempInit(.usize, .{ .immediate = val_ty.abiSize(zcu) });
                     try ptr.memset(&pat, &len, cg);
                     try pat.die(cg);
                     try len.die(cg);
@@ -183218,13 +183331,20 @@ const Temp = struct {
                         .lea_extern_func,
                         => while (try ptr.toRegClass(false, .general_purpose, cg)) {},
                     }
-                    try cg.asmMemoryImmediate(
-                        .{ ._, .mov },
-                        try ptr.tracking(cg).short.deref().mem(cg, .{
-                            .size = cg.memSize(val_ty, .general_purpose),
-                        }),
-                        val_op,
-                    );
+                    const dst_mem = try ptr.tracking(cg).short.deref().mem(cg, .{
+                        .size = cg.memSize(val_ty, .general_purpose),
+                    });
+                    switch (dst_mem.mod) {
+                        .rm => try cg.asmMemoryImmediate(.{ ._, .mov }, dst_mem, val_op),
+                        .off => {
+                            while (try val.toReg(.rax, cg)) {}
+                            try cg.asmMemoryRegister(
+                                .{ ._, .mov },
+                                dst_mem,
+                                registerAlias(.rax, @intCast(val_ty.abiSize(zcu))),
+                            );
+                        },
+                    }
                 },
                 .eflags => |cc| {
                     // hack around linker relocation bugs
@@ -183251,12 +183371,12 @@ const Temp = struct {
                 .register_offset => |val_reg_off| switch (val_reg_off.off) {
                     0 => try ptr.storeRegs(val_ty, &.{registerAlias(
                         val_reg_off.reg,
-                        @intCast(val_ty.abiSize(cg.pt.zcu)),
+                        @intCast(val_ty.abiSize(zcu)),
                     )}, cg),
                     else => continue :val_to_gpr,
                 },
                 .register_overflow => |val_reg_ov| {
-                    const ip = &cg.pt.zcu.intern_pool;
+                    const ip = &zcu.intern_pool;
                     const first_ty: Type = .fromInterned(first_ty: switch (ip.indexToKey(val_ty.toIntern())) {
                         .tuple_type => |tuple_type| {
                             const tuple_field_types = tuple_type.types.get(ip);
@@ -183264,12 +183384,12 @@ const Temp = struct {
                             break :first_ty tuple_field_types[0];
                         },
                         .opt_type => |opt_child| {
-                            assert(!val_ty.optionalReprIsPayload(cg.pt.zcu));
+                            assert(!val_ty.optionalReprIsPayload(zcu));
                             break :first_ty opt_child;
                         },
-                        else => std.debug.panic("{s}: {f}\n", .{ @src().fn_name, val_ty.fmt(cg.pt) }),
+                        else => std.debug.panic("{s}: {f}\n", .{ @src().fn_name, val_ty.fmt(zcu) }),
                     });
-                    const first_size: u31 = @intCast(first_ty.abiSize(cg.pt.zcu));
+                    const first_size: u31 = @intCast(first_ty.abiSize(zcu));
                     try ptr.storeRegs(first_ty, &.{registerAlias(val_reg_ov.reg, first_size)}, cg);
                     try ptr.toOffset(first_size, cg);
                     try cg.asmSetccMemory(
@@ -183280,7 +183400,7 @@ const Temp = struct {
                 .lea_frame, .lea_nav, .lea_uav, .lea_lazy_sym => continue :val_to_gpr,
                 .memory, .indirect, .load_frame, .load_nav, .load_uav, .load_lazy_sym => {
                     var val_ptr = try cg.tempInit(.usize, val_mcv.address());
-                    try ptr.memcpy(&val_ptr, val_ty.abiSize(cg.pt.zcu), cg);
+                    try ptr.memcpy(&val_ptr, val_ty.abiSize(zcu), cg);
                     try val_ptr.die(cg);
                 },
             }
@@ -183328,6 +183448,7 @@ const Temp = struct {
     }
 
     fn write(dst: *Temp, val: *Temp, opts: AccessOptions, cg: *CodeGen) InnerError!void {
+        const zcu = cg.pt.zcu;
         const val_ty = val.typeOf(cg);
         while (try dst.toBase(false, cg)) {}
         val_to_gpr: while (true) : (while (try dst.toBase(false, cg) or
@@ -183340,7 +183461,7 @@ const Temp = struct {
                 .undef => if (opts.safe) {
                     var dst_ptr = try cg.tempInit(.usize, dst.tracking(cg).short.address().offset(opts.disp));
                     var pat = try cg.tempInit(.u8, .{ .immediate = 0xaa });
-                    var len = try cg.tempInit(.usize, .{ .immediate = val_ty.abiSize(cg.pt.zcu) });
+                    var len = try cg.tempInit(.usize, .{ .immediate = val_ty.abiSize(zcu) });
                     try dst_ptr.memset(&pat, &len, cg);
                     try dst_ptr.die(cg);
                     try pat.die(cg);
@@ -183367,7 +183488,7 @@ const Temp = struct {
                 ),
                 .register => |val_reg| try dst.writeReg(opts.disp, val_ty, registerAlias(
                     val_reg,
-                    @intCast(val_ty.abiSize(cg.pt.zcu)),
+                    @intCast(val_ty.abiSize(zcu)),
                 ), cg),
                 inline .register_pair,
                 .register_triple,
@@ -183376,12 +183497,12 @@ const Temp = struct {
                 .register_offset => |val_reg_off| switch (val_reg_off.off) {
                     0 => try dst.writeReg(opts.disp, val_ty, registerAlias(
                         val_reg_off.reg,
-                        @intCast(val_ty.abiSize(cg.pt.zcu)),
+                        @intCast(val_ty.abiSize(zcu)),
                     ), cg),
                     else => continue :val_to_gpr,
                 },
                 .register_overflow => |val_reg_ov| {
-                    const ip = &cg.pt.zcu.intern_pool;
+                    const ip = &zcu.intern_pool;
                     const first_ty: Type = .fromInterned(first_ty: switch (ip.indexToKey(val_ty.toIntern())) {
                         .tuple_type => |tuple_type| {
                             const tuple_field_types = tuple_type.types.get(ip);
@@ -183389,12 +183510,12 @@ const Temp = struct {
                             break :first_ty tuple_field_types[0];
                         },
                         .opt_type => |opt_child| {
-                            assert(!val_ty.optionalReprIsPayload(cg.pt.zcu));
+                            assert(!val_ty.optionalReprIsPayload(zcu));
                             break :first_ty opt_child;
                         },
-                        else => std.debug.panic("{s}: {f}\n", .{ @src().fn_name, val_ty.fmt(cg.pt) }),
+                        else => std.debug.panic("{s}: {f}\n", .{ @src().fn_name, val_ty.fmt(zcu) }),
                     });
-                    const first_size: u31 = @intCast(first_ty.abiSize(cg.pt.zcu));
+                    const first_size: u31 = @intCast(first_ty.abiSize(zcu));
                     try dst.writeReg(opts.disp, first_ty, registerAlias(val_reg_ov.reg, first_size), cg);
                     try cg.asmSetccMemory(
                         val_reg_ov.eflags,
@@ -183409,7 +183530,7 @@ const Temp = struct {
                     var dst_ptr =
                         try cg.tempInit(.usize, dst.tracking(cg).short.address().offset(opts.disp));
                     var val_ptr = try cg.tempInit(.usize, val_mcv.address());
-                    try dst_ptr.memcpy(&val_ptr, val_ty.abiSize(cg.pt.zcu), cg);
+                    try dst_ptr.memcpy(&val_ptr, val_ty.abiSize(zcu), cg);
                     try dst_ptr.die(cg);
                     try val_ptr.die(cg);
                 },
@@ -183427,9 +183548,15 @@ const Temp = struct {
             .lea_nav, .lea_uav, .lea_lazy_sym => if (dst_rc != .general_purpose)
                 while (try ptr.toRegClass(false, .general_purpose, cg)) {},
         }
-        try strat.read(cg, dst_reg, try ptr.tracking(cg).short.deref().mem(cg, .{
+        const src_mem = try ptr.tracking(cg).short.deref().mem(cg, .{
             .size = cg.memSize(dst_ty, dst_rc),
-        }));
+        });
+        if (src_mem.mod == .off and dst_reg.id() != comptime Register.rax.id()) {
+            const tmp_reg = Register.rax.toSize(dst_reg.size(), cg.target);
+            try cg.register_manager.getKnownReg(.rax, null);
+            try strat.read(cg, tmp_reg, src_mem);
+            try cg.asmRegisterRegister(.{ ._, .mov }, dst_reg, tmp_reg);
+        } else try strat.read(cg, dst_reg, src_mem);
     }
 
     fn storeRegs(ptr: *Temp, src_ty: Type, src_regs: []const Register, cg: *CodeGen) InnerError!void {
@@ -183447,7 +183574,7 @@ const Temp = struct {
                 assert(src_regs.len == @divCeil(int_info.bits, 64));
                 break :part_ty .u64;
             } else part_ty: switch (ip.indexToKey(src_ty.toIntern())) {
-                else => std.debug.panic("{s}: {f}\n", .{ @src().fn_name, src_ty.fmt(cg.pt) }),
+                else => std.debug.panic("{s}: {f}\n", .{ @src().fn_name, src_ty.fmt(zcu) }),
                 .ptr_type => |ptr_info| {
                     assert(ptr_info.flags.size == .slice);
                     assert(src_regs.len == 2);
@@ -183466,7 +183593,7 @@ const Temp = struct {
                     }),
                 },
                 .opt_type => |opt_child| switch (ip.indexToKey(opt_child)) {
-                    else => std.debug.panic("{s}: {f}\n", .{ @src().fn_name, src_ty.fmt(cg.pt) }),
+                    else => std.debug.panic("{s}: {f}\n", .{ @src().fn_name, src_ty.fmt(zcu) }),
                     .ptr_type => |ptr_info| {
                         assert(ptr_info.flags.size == .slice);
                         assert(src_regs.len == 2);
@@ -183498,7 +183625,7 @@ const Temp = struct {
                     .lea_nav, .lea_uav, .lea_lazy_sym => while (try ptr.toRegClass(false, .general_purpose, cg)) {},
                 }
                 const strat = try cg.moveStrategy(part_ty, src_rc, false);
-                try strat.write(cg, try ptr.tracking(cg).short.deref().mem(cg, .{
+                const dst_mem = try ptr.tracking(cg).short.deref().mem(cg, .{
                     .size = switch (src_rc) {
                         else => .fromBitSize(8 * part_size),
                         .x87 => switch (abi.classifySystemV(src_ty, zcu, cg.target, .other)[part_index]) {
@@ -183510,7 +183637,13 @@ const Temp = struct {
                         },
                     },
                     .disp = part_disp,
-                }), registerAlias(src_reg, part_size));
+                });
+                if (dst_mem.mod == .off and src_reg.id() != comptime Register.rax.id()) {
+                    const tmp_reg = registerAlias(.rax, part_size);
+                    try cg.register_manager.getKnownReg(.rax, null);
+                    try cg.asmRegisterRegister(.{ ._, .mov }, tmp_reg, registerAlias(src_reg, part_size));
+                    try strat.write(cg, dst_mem, tmp_reg);
+                } else try strat.write(cg, dst_mem, registerAlias(src_reg, part_size));
             } else {
                 const frame_size = std.math.ceilPowerOfTwoAssert(u32, part_size);
                 const frame_index = try cg.allocFrameIndex(.init(.{
@@ -189640,7 +189773,7 @@ fn resetTemps(cg: *CodeGen, from_index: Temp.Index) InnerError!void {
             any_valid = true;
             tracking_log.err("failed to kill {f}: {f}", .{
                 temp.toIndex(),
-                cg.temp_type[temp_index].fmt(cg.pt),
+                cg.temp_type[temp_index].fmt(cg.pt.zcu),
             });
         }
         cg.temp_type[temp_index] = undefined;

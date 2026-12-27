@@ -234,9 +234,9 @@ fn cmdObjCopy(arena: Allocator, io: Io, args: []const []const u8) !void {
                     // The build system already knows what the output is at this point, we
                     // only need to communicate that the process has finished.
                     // Use the empty error bundle to indicate that the update is done.
-                    try server.serveErrorBundle(std.sig.ErrorBundle.empty);
+                    try server.serveErrorBundle(.error_bundle, std.sig.ErrorBundle.empty);
                 },
-                else => fatal("unsupported message: {s}", .{@tagName(hdr.tag)}),
+                else => fatal("unsupported message: {t}", .{hdr.tag}),
             }
         }
     }
@@ -409,7 +409,7 @@ const BinaryElfOutput = struct {
             const shstrtab_shdr = (try section_headers.next()).?;
 
             try in.seekTo(shstrtab_shdr.offset);
-            break :blk try in.interface.readAlloc(allocator, shstrtab_shdr.size);
+            break :blk try in.interface.readAllocAll(allocator, shstrtab_shdr.size);
         };
 
         errdefer if (self.shstrtab) |shstrtab| allocator.free(shstrtab);

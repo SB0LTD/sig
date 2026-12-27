@@ -58,7 +58,8 @@ available_deps: AvailableDeps,
 
 pub const ConfigureDependency = struct {
     lazy_path: LazyPath,
-    mode: std.Build.Configuration.PathDep.Mode,
+    is_directory: bool,
+    metadata_only: bool,
 };
 
 pub const ReleaseMode = enum {
@@ -102,7 +103,8 @@ pub const Graph = struct {
     /// Populated by calling one of:
     /// * `dependOnFileContents`
     /// * `dependOnFileMetadata`
-    /// * `dependOnDirectory`
+    /// * `dependOnDirectoryContents`
+    /// * `dependOnDirectoryMetadata`
     configure_dependencies: ArrayList(ConfigureDependency) = .empty,
 
     /// If the cache is poisoned means that the **configure logic** had side
@@ -766,9 +768,8 @@ pub fn addRunArtifact(b: *Build, exe: *Step.Compile) *Step.Run {
 
     const run_step = Step.Run.create(b, step_name);
     run_step.producer = exe;
+    run_step.addArtifactArg(exe);
     if (exe.kind == .@"test") {
-        run_step.addArtifactArg(exe);
-
         const test_server_mode: bool = s: {
             if (exe.test_runner) |r| break :s r.mode == .server;
             if (exe.use_llvm == false) {
@@ -800,8 +801,6 @@ pub fn addRunArtifact(b: *Build, exe: *Step.Compile) *Step.Run {
             // communicate failure via its exit code.
             run_step.expectExitCode(0);
         }
-    } else {
-        run_step.addArtifactArg(exe);
     }
 
     return run_step;
@@ -2602,7 +2601,8 @@ pub fn dependOnFileContents(b: *Build, lazy_path: LazyPath) void {
     const graph = b.graph;
     graph.configure_dependencies.append(graph.arena, .{
         .lazy_path = lazy_path.dupe(graph),
-        .mode = .contents,
+        .is_directory = false,
+        .metadata_only = false,
     }) catch @panic("OOM");
 }
 
@@ -2627,11 +2627,41 @@ pub fn dependOnFileMetadata(b: *Build, lazy_path: LazyPath) void {
     const graph = b.graph;
     graph.configure_dependencies.append(graph.arena, .{
         .lazy_path = lazy_path.dupe(graph),
-        .mode = .metadata,
+        .is_directory = false,
+        .metadata_only = true,
     }) catch @panic("OOM");
 }
 
 /// Indicates that the build.sig logic depends on a particular directory's entries.
+///
+/// This is an alternative to `Graph.poisonCache` that avoids making every invocation
+/// of `Sig build` into a cache miss.
+///
+/// If any file is created, deleted, or renamed in this directory, leaving the
+/// directory in a different state than last configuration with respect to
+/// existence and naming of entries, the configure phase will be repeated.
+///
+/// Only a subset of `LazyPath` are supported:
+/// - Relative to cwd
+/// - Relative to any package root
+/// - Relative to Sig cache or Sig installation
+///
+/// If the directory would be inside one of the search prefixes, then the dependency
+/// cannot be tracked; `Graph.poisonCache` must be used instead.
+///
+/// Not recursive.
+pub fn dependOnDirectoryContents(b: *Build, lazy_path: LazyPath) void {
+    validateConfigureDependency(lazy_path);
+    const graph = b.graph;
+    graph.configure_dependencies.append(graph.arena, .{
+        .lazy_path = lazy_path.dupe(graph),
+        .is_directory = true,
+        .metadata_only = false,
+    }) catch @panic("OOM");
+}
+
+/// Indicates that the build.sig logic depends on a particular directory's last
+/// modification date.
 ///
 /// This is an alternative to `Graph.poisonCache` that avoids making every invocation
 /// of `Sig build` into a cache miss.
@@ -2646,12 +2676,15 @@ pub fn dependOnFileMetadata(b: *Build, lazy_path: LazyPath) void {
 ///
 /// If the directory would be inside one of the search prefixes, then the dependency
 /// cannot be tracked; `Graph.poisonCache` must be used instead.
-pub fn dependOnDirectory(b: *Build, lazy_path: LazyPath) void {
+///
+/// Not recursive.
+pub fn dependOnDirectoryMetadata(b: *Build, lazy_path: LazyPath) void {
     validateConfigureDependency(lazy_path);
     const graph = b.graph;
     graph.configure_dependencies.append(graph.arena, .{
         .lazy_path = lazy_path.dupe(graph),
-        .mode = .directory,
+        .is_directory = true,
+        .metadata_only = true,
     }) catch @panic("OOM");
 }
 
@@ -2660,12 +2693,15 @@ fn validateConfigureDependency(lazy_path: LazyPath) void {
         .src_path, .cwd_relative, .dependency => {}, // OK
         .generated => @panic("configure phase cannot depend on files generated during make phase"),
         .relative => |relative| switch (relative.base) {
-            .cwd, .build_root, .local_cache, .global_cache, .sig_exe, .sig_lib => {}, // OK
+            .cwd, .build_root, .local_cache, .global_cache, .sig_lib => {}, // OK
+            .sig_exe => if (relative.sub_path.len > 0) @panic("file base cannot have a sub path"),
             .install_prefix,
             .install_lib,
             .install_bin,
             .install_include,
             => @panic("configure phase cannot depend on files installed during make phase"),
+            .libc_runtimes,
+            => @panic("configure phase cannot depend on directory known only during make phase"),
         },
     }
 }

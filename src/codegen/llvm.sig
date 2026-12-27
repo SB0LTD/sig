@@ -557,7 +557,7 @@ pub const Object = struct {
             }
 
             // The frontend should eventually offer options to control these.
-            if (target.cpu.arch.isAarch64() and target.os.tag == .openbsd) {
+            if (target.cpu.arch.isAarch64() and (target.os.tag == .openbsd or target.abi.isAndroid())) {
                 module_flags.appendAssumeCapacity(try o.builder.metadataTuple(&.{
                     behavior_min,
                     (try o.builder.metadataString("branch-target-enforcement")).toMetadata(),
@@ -1141,10 +1141,8 @@ pub const Object = struct {
                 false => .default,
             };
             llvm_global.ptr(&o.builder).linkage = switch (@"extern".linkage) {
-                .internal => if (o.builder.strip and !workaroundPrivateSymbolBugs(zcu.getTarget(), &resolved)) .private else .internal,
                 .strong => .external,
                 .weak => .extern_weak,
-                .link_once => unreachable,
             };
             llvm_global.ptr(&o.builder).visibility = .fromSymbolVisibility(@"extern".visibility);
         } else {
@@ -1368,10 +1366,8 @@ pub const Object = struct {
         if (comp.config.dll_export_fns and exp.opts.visibility != .hidden)
             alias_global.setDllStorageClass(.dllexport, &o.builder);
         alias_global.setLinkage(switch (exp.opts.linkage) {
-            .internal => if (o.builder.strip) .private else .internal, // we still did useful work in replacing an existing symbol if there was one
             .strong => .external,
             .weak => .weak_odr,
-            .link_once => .linkonce_odr,
         }, &o.builder);
         alias_global.setVisibility(switch (exp.opts.visibility) {
             .default => .default,
@@ -1422,6 +1418,7 @@ pub const Object = struct {
     ///
     /// `val` is always a type because `o.type_pool` only contains types.
     pub fn updateConstIncomplete(o: *Object, pt: Zcu.PerThread, index: link.ConstPool.Index, val: InternPool.Index) Allocator.Error!void {
+        _ = pt;
         const zcu = o.zcu;
         assert(zcu.intern_pool.typeOf(val) == .type_type);
 
@@ -1435,7 +1432,7 @@ pub const Object = struct {
         if (!o.builder.strip) {
             assert(val != .anyerror_type);
             const fwd_ref = o.debug_types.items[@backingInt(index)];
-            const name_str = try o.builder.metadataStringFmt("{f}", .{ty.fmt(pt)});
+            const name_str = try o.builder.metadataStringFmt("{f}", .{ty.fmt(zcu)});
             // If `ty` is a function, use a dummy *function* type to prevent existing debug
             // subprograms from becoming ill-formed.
             const debug_incomplete_type = switch (ty.zigTypeTag(zcu)) {
@@ -1526,7 +1523,7 @@ pub const Object = struct {
         const target = zcu.getTarget();
         const ip = &zcu.intern_pool;
 
-        const name = try o.builder.metadataStringFmt("{f}", .{ty.fmt(pt)});
+        const name = try o.builder.metadataStringFmt("{f}", .{ty.fmt(zcu)});
 
         // lldb cannot handle non-byte-sized types, so in the logic below, bit sizes are padded up.
         // For instance, `bool` is considered to be 8 bits, and `u60` is considered to be 64 bits.
@@ -2035,7 +2032,7 @@ pub const Object = struct {
                 const debug_payload_type = try o.builder.debugUnionType(
                     payload_name: {
                         if (layout.tag_size == 0) break :payload_name name;
-                        break :payload_name try o.builder.metadataStringFmt("{f}:Payload", .{ty.fmt(pt)});
+                        break :payload_name try o.builder.metadataStringFmt("{f}:Payload", .{ty.fmt(zcu)});
                     },
                     file,
                     scope,
@@ -2317,7 +2314,7 @@ pub const Object = struct {
         }
 
         // The frontend should eventually offer options to control these.
-        if (target.cpu.arch.isAarch64() and target.os.tag == .openbsd) {
+        if (target.cpu.arch.isAarch64() and (target.os.tag == .openbsd or target.abi.isAndroid())) {
             try attributes.addFnAttr(.{ .string = .{
                 .kind = try o.builder.string("branch-target-enforcement"),
                 .value = try o.builder.string(""),

@@ -1257,7 +1257,7 @@ pub const Elf64 = struct {
         next: Word,
     };
     pub const Auxv = extern struct {
-        type: u64,
+        type: if (native_os == .netbsd or native_os == .openbsd) u32 else u64,
         un: extern union {
             val: u64,
         },
@@ -1291,6 +1291,13 @@ pub const Verdef = extern struct {
 };
 pub const Verdaux = extern struct {
     name: Word,
+    next: Word,
+};
+pub const Verneed = extern struct {
+    version: Half,
+    cnt: Half,
+    file: Word,
+    aux: Word,
     next: Word,
 };
 pub const Vernaux = extern struct {

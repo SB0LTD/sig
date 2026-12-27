@@ -370,14 +370,14 @@ def update_readme(manifest, language):
     llvm = re.match(r"llvm-(\d+\.\d+\.\d+)", manifest.get("llvm_tag", ""))
     if llvm:
         rows.append(("LLVM", llvm.group(1)))
-    table = "| | |\n|---|---|\n" + "".join("| **%s** | %s |\n" % row for row in rows)
+    table = "| Upstream Zig | In Sig now |\n|---|---|\n" + "".join("| **%s** | %s |\n" % row for row in rows)
 
     def change(text):
         text = re.sub(r"(<!-- sig-sync:begin[^\n]*-->\n).*?(<!-- sig-sync:end -->)", lambda m: m.group(1) + "\n" + table + "\n" + m.group(2), text, flags=re.S)
         if language:
             text = re.sub(r"(badge/language-Zig%20)\d+\.\d+\.\d+", lambda m: m.group(1) + language, text)
             text = re.sub(r"(Language base: Zig )\d+\.\d+\.\d+", lambda m: m.group(1) + language, text)
-        return re.sub(r"(img\.shields\.io/badge/synced%20with%20Zig-)[0-9-]+?(-[a-z0-9]+\?)", lambda m: m.group(1) + synced.replace("-", "--") + m.group(2), text)
+        return re.sub(r"(img\.shields\.io/badge/last%20Zig%20sync-)[0-9-]+?(-[a-z0-9]+\?)", lambda m: m.group(1) + synced.replace("-", "--") + m.group(2), text)
 
     rewrite(README, change)
 

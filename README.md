@@ -13,8 +13,8 @@
 <p align="center">
   <a href="https://github.com/SB0LTD/sig/releases/latest"><img src="https://img.shields.io/github/v/release/SB0LTD/sig?label=latest&color=f7a41d&style=flat-square" alt="Latest release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="MIT license"></a>
-  <a href="https://codeberg.org/ziglang/zig"><img src="https://img.shields.io/badge/language-Zig%200.17.0--dev-blue?style=flat-square" alt="Language base: Zig 0.17.0-dev"></a>
-  <a href="#the-spoon"><img src="https://img.shields.io/badge/synced%20with%20Zig-2026--09--17-2ea44f?style=flat-square" alt="Last sync with upstream Zig"></a>
+  <a href="https://codeberg.org/ziglang/zig"><img src="https://img.shields.io/badge/language-Zig%200.18.0--dev-blue?style=flat-square" alt="Language base: Zig 0.18.0-dev"></a>
+  <a href="#the-spoon"><img src="https://img.shields.io/badge/last%20Zig%20sync-2026--12--27-2ea44f?style=flat-square" alt="Last sync with upstream Zig"></a>
 </p>
 
 <p align="center">
@@ -258,10 +258,12 @@ Where Sig stands right now, written by the sync itself:
 
 <!-- sig-sync:begin (written by tools/sig_sync/integrate.py, do not edit) -->
 
-| | |
+| Upstream Zig | In Sig now |
 |---|---|
-| **Latest upstream commit** | [`b7104c95`](https://codeberg.org/ziglang/zig/commit/b7104c95f249e42d0068bc2a94f7f426c0c740f3) |
-| **Last sync** | 2026-09-17 |
+| **Latest upstream commit** | [`6c78e925`](https://codeberg.org/ziglang/zig/commit/6c78e9250de36f2e21e710940e6f8d0e8516556f) of 2026-10-06 |
+| **Last sync** | 2026-12-27 |
+| **Language and `std`** | Zig 0.18.0-dev |
+| **LLVM** | 22.1.8 |
 
 <!-- sig-sync:end -->
 

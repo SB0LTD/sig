@@ -15,11 +15,12 @@ pub const StackTrace = struct {
 
 /// This data structure is used by the Sig language code generation and
 /// therefore must be kept in sync with the compiler implementation.
+///
+/// The values are those of compilers up to Sig 0.6.15, which had `internal` at 0:
+/// a compiler reads the number, and an older Sig has to build this library.
 pub const GlobalLinkage = enum(u2) {
-    internal,
-    strong,
-    weak,
-    link_once,
+    strong = 1,
+    weak = 2,
 };
 
 /// This data structure is used by the Sig language code generation and
@@ -591,6 +592,7 @@ pub const AddressSpace = enum(u5) {
     param,
     shared,
     local,
+    private,
     input,
     output,
     uniform,
@@ -972,7 +974,7 @@ pub const Signedness = enum(u1) {
 
 /// This data structure is used by the Sig language code generation and
 /// therefore must be kept in sync with the compiler implementation.
-pub const OutputMode = enum {
+pub const OutputMode = enum(u2) {
     Exe,
     Lib,
     Obj,

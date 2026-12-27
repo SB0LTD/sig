@@ -43,7 +43,7 @@ project(Sig
 )
 
 set(ZIG_VERSION_MAJOR 0)
-set(ZIG_VERSION_MINOR 17)
+set(ZIG_VERSION_MINOR 18)
 set(ZIG_VERSION_PATCH 0)
 set(ZIG_VERSION "" CACHE STRING "Override Sig version string. Default is to find out with git.")
 
@@ -481,7 +481,6 @@ set(ZIG_STAGE2_SOURCES
     src/register_manager.sig
     src/target.sig
     src/tracy.sig
-    src/libs/wasi_libc.sig
 )
 
 if(MSVC)
@@ -751,7 +750,7 @@ add_custom_command(
 
 set(BUILD_COMPILER_RT_ARGS
   "${PROJECT_SOURCE_DIR}/lib"
-  build-obj -ofmt=c -OReleaseSmall
+  build-obj -ofmt=c -lc -OReleaseSmall
   --name compiler_rt
   -femit-bin="${ZIG_COMPILER_RT_C_SOURCE}"
   -target "${ZIG_HOST_TARGET_TRIPLE}"

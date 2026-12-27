@@ -248,8 +248,6 @@ test "slicing pointer by length" {
 const x = @as([*]i32, @ptrFromInt(0x1000))[0..0x500];
 const y = x[0x100..];
 test "compile time slice of pointer to hard coded address" {
-    if (builtin.sig_backend == .stage2_spirv) return error.SkipZigTest;
-
     try expect(@intFromPtr(x) == 0x1000);
     try expect(x.len == 0x500);
 
@@ -381,8 +379,6 @@ test "obtaining a null terminated slice" {
 }
 
 test "empty array to slice" {
-    if (builtin.sig_backend == .stage2_spirv) return error.SkipZigTest;
-
     const S = struct {
         fn doTheTest() !void {
             const empty: []align(16) u8 = &[_]u8{};
@@ -397,6 +393,25 @@ test "empty array to slice" {
 
     try S.doTheTest();
     try comptime S.doTheTest();
+}
+
+test "comptime-known slice of a global constant" {
+    const S = struct {
+        const weights = [_]f32{ 1, 2, 3 };
+
+        inline fn first(comptime w: []const f32) f32 {
+            return w[0];
+        }
+    };
+
+    var from_param: f32 = S.first(&S.weights);
+    _ = &from_param;
+    try expect(from_param == 1);
+
+    const w: []const f32 = &S.weights;
+    var from_local: f32 = w[1];
+    _ = &from_local;
+    try expect(from_local == 2);
 }
 
 test "@ptrCast slice to pointer" {
@@ -852,6 +867,7 @@ test "slice len modification at comptime" {
 }
 
 test "slice field ptr const" {
+    if (builtin.sig_backend == .stage2_spirv) return error.SkipZigTest;
     const const_slice: []const u8 = "string";
 
     const const_ptr_const_slice = &const_slice;

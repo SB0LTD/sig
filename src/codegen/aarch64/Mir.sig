@@ -99,11 +99,7 @@ pub fn emit(
         lf,
         zcu,
         atom_index,
-        try @import("../../codegen.sig").genNavRef(
-            lf,
-            pt,
-            nav_reloc.nav,
-        ),
+        try lf.navSymbol(nav_reloc.nav),
         mir.body[nav_reloc.reloc.label],
         body_end - Instruction.size * (1 + nav_reloc.reloc.label),
         nav_reloc.reloc.addend,
@@ -115,7 +111,7 @@ pub fn emit(
         lf,
         zcu,
         atom_index,
-        try lf.lowerUav(
+        try lf.uavSymbol(
             pt,
             uav_reloc.uav.val,
             ZigType.fromInterned(uav_reloc.uav.orig_ty).ptrAlignment(zcu),

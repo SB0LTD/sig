@@ -85,7 +85,7 @@ pub const io_mode: enum { threaded, evented } = .threaded;
 pub const value_interpret_mode: enum { direct, by_name } = .direct;
 pub const version: [:0]const u8 = "$ZIG_VERSION";
 pub const sig_version: [:0]const u8 = "$SIG_VERSION";
-pub const semver: @import("std").SemanticVersion = .{ .major = 0, .minor = 17, .patch = 0 };
+pub const semver: @import("std").SemanticVersion = .{ .major = ${ZIG_VERSION%%.*}, .minor = $(cut -d. -f2 <<<"$ZIG_VERSION"), .patch = ${ZIG_VERSION##*.} };
 pub const dev: enum { full, bootstrap, ast_gen, sema, cbe, @"aarch64-linux", @"powerpc-linux", @"riscv64-linux", spirv, wasm, @"x86_64-linux" } = .full;
 EOF
 
@@ -145,7 +145,10 @@ case "$TARGET" in
 esac
 
 cd "$ROOT"
+# The bootstrap's own library is older than this source: its C library must not be
+# compiled against this checkout's std.
 "$BOOTSTRAP" build-exe \
+  --Sig-lib-dir "$ROOT/lib" \
   -target "$TARGET" \
   -mcpu=baseline \
   "-O$OPTIMIZE" \

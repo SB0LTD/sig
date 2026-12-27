@@ -138,6 +138,15 @@ pub fn update(
     const gpa = comp.gpa;
     const io = comp.io;
 
+    if (!zcu.backendSupportsFeature(.separate_thread)) {
+        // We may still be running the linker on a separate thread at the moment, but once prelink
+        // completes, we need that thread to exit so that we can process all ZCU link tasks on the
+        // main thread. We signal this condition by immediately closing the ZCU task queue. It's
+        // important that we do this before enqueueing *any* ZCU link tasks: otherwise those tasks
+        // will run on the linker thread which is meant to be for prelink only!
+        comp.link_queue.finishZcuQueue(comp);
+    }
+
     {
         const tracy_trace = traceNamed(@src(), "astgen");
         defer tracy_trace.end();
@@ -224,11 +233,12 @@ pub fn update(
                 const result = res: {
                     try whole.cache_manifest_mutex.lock(io);
                     defer whole.cache_manifest_mutex.unlock(io);
-                    if (file.source) |source| {
-                        break :res file.path.addToCacheManifestPostHitContents(man, &comp.dirs, source, file.stat);
-                    } else {
-                        break :res file.path.addToCacheManifestPostHit(man, &comp.dirs);
-                    }
+                    break :res file.path.addToCacheManifestAsDiscovered(
+                        man,
+                        &comp.dirs,
+                        file.source,
+                        if (file.source != null) file.stat else null,
+                    );
                 };
                 result catch |err| switch (err) {
                     error.OutOfMemory => |e| return e,
@@ -267,14 +277,6 @@ pub fn update(
     }
 
     try zcu.flushRetryableFailures();
-
-    if (!zcu.backendSupportsFeature(.separate_thread)) {
-        // Close the ZCU task queue. Prelink may still be running, but the closed
-        // queue will cause the linker task to exit once prelink finishes. The
-        // closed queue also communicates to `enqueueZcu` that it should wait for
-        // the linker task to finish and then run ZCU tasks serially.
-        comp.link_queue.finishZcuQueue(comp);
-    }
 
     zcu.sema_prog_node = main_progress_node.start("Semantic Analysis", 0);
     if (comp.bin_file != null) {
@@ -348,11 +350,8 @@ pub fn update(
     }
 }
 fn workerUpdateBuiltinFile(comp: *Compilation, file: *Zcu.File) void {
-    Builtin.updateFileOnDisk(file, comp) catch |err| comp.lockAndSetMiscFailure(
-        .write_builtin_zig,
-        "unable to write '{f}': {s}",
-        .{ file.path.fmt(comp), @errorName(err) },
-    );
+    Builtin.updateFileOnDisk(file, comp) catch |err|
+        comp.lockAndSetMiscFailure(.write_builtin_zig, "unable to write {qf}: {t}", .{ file.path.fmt(comp), err });
 }
 fn workerUpdateFile(
     comp: *Compilation,
@@ -371,7 +370,9 @@ fn workerUpdateFile(
     const active = comp.zcu.?.activate(tid);
     defer active.deactivate();
     active.pt.updateFile(file_index, file) catch |err| {
-        active.pt.reportRetryableFileError(file_index, "unable to load '{s}': {s}", .{ std.fs.path.basename(file.path.sub_path), @errorName(err) }) catch |oom| switch (oom) {
+        active.pt.reportRetryableFileError(file_index, "unable to load {q}: {t}", .{
+            std.fs.path.basename(file.path.sub_path), err,
+        }) catch |oom| switch (oom) {
             error.OutOfMemory => {
                 comp.mutex.lockUncancelable(io);
                 defer comp.mutex.unlock(io);
@@ -1317,12 +1318,15 @@ fn analyzeComptimeUnit(pt: Zcu.PerThread, cu_id: InternPool.ComptimeUnit.Id) Zcu
         .inlining = null,
         .comptime_reason = .{ .reason = .{
             .src = .{
-                .base_node_inst = comptime_unit.zir_index,
+                .baseline = .{ .inst = comptime_unit.zir_index, .node = .main },
                 .offset = .{ .token_offset = .zero },
             },
             .r = .{ .simple = .comptime_keyword },
         } },
-        .src_base_inst = comptime_unit.zir_index,
+        .src_baseline = .{
+            .inst = comptime_unit.zir_index,
+            .node = .main,
+        },
         .type_name_ctx = try ip.getOrPutStringFmt(gpa, io, pt.tid, "{f}.comptime", .{
             parent_ns.name.fmt(ip),
         }, .no_embedded_nulls),
@@ -1723,7 +1727,10 @@ fn analyzeNavVal(
         .instructions = .empty,
         .inlining = null,
         .comptime_reason = undefined, // set below
-        .src_base_inst = old_nav.analysis.?.zir_index,
+        .src_baseline = .{
+            .inst = old_nav.analysis.?.zir_index,
+            .node = .main,
+        },
         .type_name_ctx = old_nav.name,
         .type_fqn_ctx = old_nav.fqn,
     };
@@ -2093,7 +2100,10 @@ fn analyzeNavType(
         .instructions = .empty,
         .inlining = null,
         .comptime_reason = undefined, // set below
-        .src_base_inst = old_nav.analysis.?.zir_index,
+        .src_baseline = .{
+            .inst = old_nav.analysis.?.zir_index,
+            .node = .main,
+        },
         .type_name_ctx = old_nav.name,
         .type_fqn_ctx = old_nav.fqn,
     };
@@ -2834,26 +2844,21 @@ fn updateBuiltinModule(pt: Zcu.PerThread, opts: Builtin) Allocator.Error!struct 
         assert(mem.eql(u8, import_path, "std")); // the single import is of 'std'
     }
 
-    Builtin.updateFileOnDisk(file, comp) catch |err| comp.setMiscFailure(
-        .write_builtin_zig,
-        "unable to write '{f}': {s}",
-        .{ file.path.fmt(comp), @errorName(err) },
-    );
+    Builtin.updateFileOnDisk(file, comp) catch |err|
+        comp.setMiscFailure(.write_builtin_zig, "unable to write {qf}: {t}", .{ file.path.fmt(comp), err });
     return .{
         .file = file_index,
         .module_root = mod,
     };
 }
 
+pub const EmbedFileError = error{ImportOutsideModulePath} || Allocator.Error || Io.Cancelable;
+
 pub fn embedFile(
     pt: Zcu.PerThread,
     cur_file: *Zcu.File,
     import_string: []const u8,
-) error{
-    OutOfMemory,
-    Canceled,
-    ImportOutsideModulePath,
-}!Zcu.EmbedFile.Index {
+) EmbedFileError!Zcu.EmbedFile.Index {
     const zcu = pt.zcu;
     const gpa = zcu.gpa;
 
@@ -2936,7 +2941,7 @@ fn updateEmbedFileInner(
     };
     defer file.close(io);
 
-    const stat: Cache.File.Stat = .fromFs(try file.stat(io));
+    const stat: Cache.Manifest.Stat = .init(try file.stat(io));
 
     if (ef.val != .none) {
         const old_stat = ef.stat;
@@ -2993,10 +2998,7 @@ fn updateEmbedFileInner(
 }
 
 /// Assumes that `path` is allocated into `gpa`. Takes ownership of `path` on success.
-fn newEmbedFile(
-    pt: Zcu.PerThread,
-    path: Compilation.Path,
-) !*Zcu.EmbedFile {
+fn newEmbedFile(pt: Zcu.PerThread, path: Compilation.Path) EmbedFileError!*Zcu.EmbedFile {
     const zcu = pt.zcu;
     const comp = zcu.comp;
     const io = comp.io;
@@ -3033,7 +3035,10 @@ fn newEmbedFile(
         try whole.cache_manifest_mutex.lock(io);
         defer whole.cache_manifest_mutex.unlock(io);
 
-        try path.addToCacheManifestPostHitContents(man, &comp.dirs, contents, new_file.stat);
+        path.addToCacheManifestAsDiscovered(man, &comp.dirs, contents, new_file.stat) catch |err| switch (err) {
+            error.FileSystemFailure => unreachable, // contents and stat are both provided
+            else => |e| return e,
+        };
     }
 
     return new_file;
@@ -3376,7 +3381,10 @@ fn analyzeFuncBodyInner(
         .instructions = .empty,
         .inlining = null,
         .comptime_reason = null,
-        .src_base_inst = decl_analysis.zir_index,
+        .src_baseline = .{
+            .inst = decl_analysis.zir_index,
+            .node = .main,
+        },
         .type_name_ctx = func_nav.name,
         .type_fqn_ctx = func_nav.fqn,
     };
@@ -3462,7 +3470,7 @@ fn analyzeFuncBodyInner(
             &inner_block,
             inner_block.nodeOffset(.zero),
             "cannot resolve inferred error set of {s} function type '{f}'",
-            .{ description, fn_ty.fmt(pt) },
+            .{ description, fn_ty.fmt(zcu) },
         );
     }
 
@@ -3514,7 +3522,7 @@ fn analyzeFuncBodyInner(
     // can be emitted here.
     if (sema.fn_ret_ty_ies) |ies| {
         sema.resolveInferredErrorSetPtr(&inner_block, .{
-            .base_node_inst = inner_block.src_base_inst,
+            .baseline = inner_block.src_baseline,
             .offset = Zcu.LazySrcLoc.Offset.nodeOffset(.zero),
         }, ies) catch |err| switch (err) {
             error.ComptimeReturn => unreachable,
@@ -3658,6 +3666,10 @@ pub fn processExports(pt: Zcu.PerThread) (Allocator.Error || Io.Cancelable)!void
 
         for (alive_exports.items) |export_index| {
             const exp = export_index.ptr(zcu);
+            switch (exp.opts.linkage) {
+                .strong => {},
+                .weak => continue,
+            }
             const gop = exports_by_name.getOrPutAssumeCapacity(exp.opts.name);
             if (gop.found_existing) {
                 const existing_exp = gop.value_ptr.*.ptr(zcu);
@@ -4574,6 +4586,6 @@ fn printVerboseAir(
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
     try w.print("# Begin Function AIR: {f}:\n", .{fqn.fmt(ip)});
-    try air.write(w, pt, liveness);
+    try air.write(w, zcu, liveness);
     try w.print("# End Function AIR: {f}\n\n", .{fqn.fmt(ip)});
 }

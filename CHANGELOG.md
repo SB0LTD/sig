@@ -4,9 +4,10 @@ All notable changes to Sig are documented here.
 
 Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both the Sig version and the upstream Zig language-base version: `sig-X.Y.Z-zigA.B.C.<sha>`.
 
-## [0.6.15] — Structs by Value on x86-64, Optimize Mode per Step
+## [0.6.15] — In Sync with Zig Again, Structs by Value on x86-64
 
-Bug-fix release for silent wrong results, with build-runner additions. Rebuild
+129 changes from upstream Zig, fixes for silent wrong results, and build-runner
+additions. The language is Zig 0.18.0-dev now (was 0.17.0-dev). Rebuild
 anything compiled with the LLVM backend that passes structs by value to or from
 C on x86-64 Linux, macOS or BSD, that passes 16-byte aligned structs to or from
 C on ARM64, or that uses float `@mod` with a negative divisor.
@@ -19,12 +20,30 @@ C on ARM64, or that uses float `@mod` with a negative divisor.
 - CI runs the C ABI and behavior tests through the LLVM backend in every
   optimize mode, and builds the projects that `sig init` creates.
 
+### Upstream Zig
+- Sig contains Zig up to `6c78e9250d` of 6 October 2026: 129 changes, 13 of them
+  settled by hand where Zig and Sig had changed the same lines. Zig's next
+  change moves to LLVM 23, which Sig has not done yet; the sync continues there.
+- Among the fixes: RSA-PSS signature verification, strict Ed25519 decoding,
+  constant-time selection in `std.crypto.ff`, AES-SIV with empty input, a
+  double free in the build system's web server, `@shrExact` in safe modes, and
+  a miscompiled `switch` in the native x86-64 backend.
+- Faster `std.crypto`: AES and AEGIS without hardware AES, ECDSA and secp256k1
+  verification, vectorized Argon2, parallel BLAKE3 and KangarooTwelve.
+- **Removed by Zig:** WASI with libc (`-lc` for `wasm32-wasi`), and the linkages
+  `.internal` and `.link_once` of `@export` and `@extern`.
+- **Moved by Zig:** start-up of thread-local storage is part of compiler-rt.
+  `std.os.linux.getauxval` is for programs without libc; with libc, use
+  `std.c.getauxval`. `gcc_dir` in a libc file is `cc_dir`; the old name still
+  works.
+
 ### Changed
 - `sig build`: one step or module can have 256 imports (was 64), and a build
   over the limit names the step, its count and the limit. Before, it stopped
   with a bare `CapacityExceeded`.
 - README rewritten: what Sig is, how to install it and a first program. The
-  release notes it carried are all in this file. It no longer says that
+  release notes it carried are all in this file. The Spoon is back, with a
+  status that the upstream sync writes itself. It no longer says that
   allocator use in a `.sig` file is a compile error, or that `.zig` files
   compile unchanged: neither is true of the compiler.
 

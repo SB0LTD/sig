@@ -1,7 +1,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const endian = builtin.cpu.arch.endian();
-const testing = @import("std").testing;
+const testing = std.testing;
+const assert = std.debug.assert;
 const ptr_size = @sizeOf(usize);
 
 test "type pun signed and unsigned as single pointer" {
@@ -406,8 +407,6 @@ test "mutate entire slice at comptime" {
 }
 
 test "dereference undefined pointer to zero-bit type" {
-    if (builtin.sig_backend == .stage2_spirv) return error.SkipZigTest;
-
     const p0: *void = undefined;
     try testing.expectEqual({}, p0.*);
 
@@ -423,8 +422,6 @@ test "type pun extern struct" {
 }
 
 test "type pun @ptrFromInt" {
-    if (builtin.sig_backend == .stage2_spirv) return error.SkipZigTest;
-
     const p: *u8 = @ptrFromInt(42);
     // note that expectEqual hides the bug
     try testing.expect(@as(*const [*]u8, @ptrCast(&p)).* == @as([*]u8, @ptrFromInt(42)));
@@ -552,8 +549,6 @@ test "comptime store of packed struct with void field into array" {
 }
 
 test "comptime store of reinterpreted zero-bit type" {
-    if (builtin.sig_backend == .stage2_spirv) return error.SkipZigTest;
-
     const S = struct {
         fn doTheTest(comptime T: type) void {
             comptime var buf: T = undefined;
@@ -585,8 +580,6 @@ test "comptime store to extern struct reinterpreted as byte array" {
 }
 
 test "reinterpret sentinel-terminated array as packed struct" {
-    if (builtin.sig_backend == .stage2_spirv) return error.SkipZigTest;
-
     const S = packed struct(u16) { lo: u8, hi: u8 };
     const data: [2:0]u8 = .{ 0x12, 0x34 };
     const ptr: *align(1) const S = @ptrCast(&data);
@@ -600,4 +593,14 @@ test "reinterpret sentinel-terminated array as packed struct" {
             try testing.expect(ptr.hi == 0x12);
         },
     }
+}
+
+test "reinterpret pointer as optional pointer via double-pointer coercion" {
+    const p0: *const *anyopaque = &@ptrFromInt(0x1000);
+    const p1: *const ?*anyopaque = p0;
+
+    const loaded = p1.*;
+
+    comptime assert(@TypeOf(loaded) == ?*anyopaque);
+    comptime assert(@intFromPtr(loaded) == 0x1000);
 }
