@@ -75,11 +75,18 @@ def restore_cpu_features(tree, old_lib, arch):
     print(f"{arch}: {len(renamed)} renamed and {len(removed)} removed CPU features restored")
 
 
+def fix_glibc_detection(tree):
+    """std.elf had new field names here already; this file, compiled only on Linux, still had the old ones."""
+    path = os.path.join(tree, "lib/std/sig/system/glibc.sig")
+    write(path, re.sub(r"\b(shstr|shdr)\.sh_(\w+)", r"\1.\2", read(path)))
+
+
 def main():
     if len(sys.argv) != 3:
         sys.exit(__doc__)
     tree, old_lib = sys.argv[1:]
     respell_bitpack(tree)
+    fix_glibc_detection(tree)
     for arch in ("x86", "aarch64"):
         restore_cpu_features(tree, old_lib, arch)
 
