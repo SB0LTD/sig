@@ -67,7 +67,7 @@ jobs:
       - name: Integrate the waiting commits
         id: integrate
         run: |
-          set -uo pipefail
+          set +e -uo pipefail  # exit code 4 is a conflict, reported below
           python3 "$RUNNER_TEMP/tools/integrate.py" --report "$RUNNER_TEMP/report" 2>&1 | tee "$RUNNER_TEMP/integrate.log"
           result="${PIPESTATUS[0]}"
           if [ "$result" != 0 ] && [ "$result" != 4 ]; then exit "$result"; fi
