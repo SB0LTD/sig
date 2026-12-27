@@ -8,13 +8,12 @@ the pieces fit together, and where to look when you need to change something.
 ## 1. What Sig Is
 
 Sig is a **Zig 0.17.0-dev compiler fork** built by [SB0LTD](https://github.com/SB0LTD).
-It retains full Zig language compatibility, and adds one defining trait: the
-`.sig` file extension activates **strict mode**, where allocator usage becomes a
-compile-time error. You bring fixed buffers and bounded containers; the compiler
-guarantees you never silently allocate.
+It keeps the Zig language and adds `lib/sig`, a library that works in fixed
+buffers and bounded containers which the caller provides. Source files end in
+`.sig`; the compiler does not accept `.zig` files.
 
 ```
-sig 0.6.14 (zig 0.17.0)
+sig 0.6.15 (zig 0.17.0)
 ```
 
 The repo is sovereign: it owns its bootstrap, its own build system, its standard
@@ -22,7 +21,7 @@ library, its release pipeline, and two independent compilers. It stays synced to
 upstream Zig via an automated cherry-pick workflow so bug fixes and features flow
 in without drift.
 
-### Strict mode in one table
+### Capacity errors in one table
 
 | Error | When it fires |
 |---|---|
@@ -31,8 +30,13 @@ in without drift.
 | `DepthExceeded` | Recursion hit its limit |
 | `QuotaExceeded` | A resource cap was reached |
 
-These are ordinary Sig error unions. Same `try`/`catch`/`orelse` syntax, same
-parser, same compiler. Rename a `.zig` file to `.sig` when you want the guard on.
+These are ordinary Sig error unions. Same `try`/`catch` syntax, same
+parser, same compiler.
+
+The compiler does not reject allocators: a `.sig` file that uses `std` and its
+allocators compiles. `src/sig_diagnostics*.sig` holds diagnostics for allocator
+use, but nothing in the compiler calls them yet, so staying allocator-free is a
+convention of each project and not a guarantee of the compiler.
 
 ---
 
@@ -44,8 +48,8 @@ which is the single most important thing when navigating the codebase.
 ### 2.1 Main Compiler (the Zig fork) — `src/` + `lib/`
 
 This is the production compiler. It is a fork of the Zig compiler where every
-`.zig` source file has been renamed to `.sig` and the strict-mode diagnostics were
-added. It uses **LLVM 22.1.8** as its primary backend and supports the full Zig
+`.zig` source file has been renamed to `.sig`. It uses **LLVM 22.1.8** as its
+primary backend and supports the full Zig
 target matrix.
 
 | Subsystem | Location | What it does |
@@ -426,8 +430,8 @@ The `.forgejo/` directory mirrors CI for a Forgejo instance, and
 | `build-llvm-local.ps1` | Local LLVM build helper |
 | `CMakeLists.txt` | CMake config for stage1 (host OS detection, C backend flags) |
 | `cmake/` | CMake modules |
-| `CHANGELOG.md` | Release history (0.2.0 → 0.6.14) |
-| `README.md` | Project readme (release notes, getting started) |
+| `CHANGELOG.md` | Release history (0.2.0 → 0.6.15) |
+| `README.md` | Project readme (what Sig is, install, first program) |
 | `REPO_GUIDE.md` | This file |
 | `LICENSE` | MIT license |
 | `AGENTS.md` | Agent guide (bootstrap rules, Windows strategy, CI/CD rules, specs to preserve, SB0 target) |
@@ -455,5 +459,5 @@ The `.forgejo/` directory mirrors CI for a Forgejo instance, and
 | Understand the Android roadmap | `compiler/ANDROID_SDK_ROADMAP.md` |
 | Run the test suite | `test/` (see `test/tests.sig`, `test/behavior.sig`), `compiler/test_all.sig` |
 | Sync from upstream Zig | `.github/workflows/sig-sync.yaml`, `tools/sig_sync/` |
-| Understand strict mode | `README.md` (§"What makes it strict") |
+| Understand allocator-free Sig | `README.md` (§"The Sig library"), §1 of this guide |
 | Check the development rules | `AGENTS.md` |

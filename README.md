@@ -1,570 +1,262 @@
 <p align="center">
-  <img src="sig.png" alt="Sig" width="420" />
+  <img src="sig.png" alt="Sig" width="360" />
 </p>
 
 <h1 align="center">Sig</h1>
 
 <p align="center">
-  <strong>The Sig compiler that knows how much memory it has.</strong>
+  <strong>Memory is not a guess.</strong><br />
+  A systems language and toolchain for programs that know what they use:<br />
+  Zig's language, a library that never allocates, and one download that builds for everything.
 </p>
 
 <p align="center">
-  <a href="https://github.com/SB0LTD/sig/releases"><img src="https://img.shields.io/github/v/release/SB0LTD/sig?label=latest&color=f7a41d&style=flat-square" alt="Release"></a>
-  <a href="https://codeberg.org/ziglang/zig"><img src="https://img.shields.io/badge/language-base-Zig%200.17.0--dev-blue?style=flat-square" alt="Language base"></a>
-  <a href="https://github.com/SB0LTD/sig/actions/workflows/sig-sync.yaml"><img src="https://img.shields.io/github/actions/workflow/status/SB0LTD/sig/sig-sync.yaml?label=sync&style=flat-square" alt="Sync Status"></a>
-  <a href="https://github.com/SB0LTD/sig/actions/workflows/release.yaml"><img src="https://img.shields.io/github/actions/workflow/status/SB0LTD/sig/release.yaml?label=release&style=flat-square" alt="Release Status"></a>
+  <a href="https://github.com/SB0LTD/sig/releases/latest"><img src="https://img.shields.io/github/v/release/SB0LTD/sig?label=latest&color=f7a41d&style=flat-square" alt="Latest release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="MIT license"></a>
+  <a href="https://codeberg.org/ziglang/zig"><img src="https://img.shields.io/badge/language-Zig%200.17.0--dev-blue?style=flat-square" alt="Language base: Zig 0.17.0-dev"></a>
 </p>
 
 <p align="center">
-  <code>sig</code> retains Zig language compatibility. Rename a file to <code>.sig</code> and the compiler starts caring about where your bytes come from.
+  <a href="#install">Install</a> ·
+  <a href="#your-first-program">First program</a> ·
+  <a href="#the-sig-library">Library</a> ·
+  <a href="#one-toolchain-many-targets">Targets</a> ·
+  <a href="#builds-that-respect-your-machine">Builds</a> ·
+  <a href="#coming-from-zig">Coming from Zig</a> ·
+  <a href="CHANGELOG.md">Changelog</a>
 </p>
 
 ---
 
-## 0.6.14 — LLVM Backend: Signed to Unsigned Integer Casts
+```zig
+const std = @import("std");
+const sig = @import("sig");
 
-`@intCast` from a signed integer to a narrower unsigned one could silently give
-wrong results for values in the upper half of the destination's range: vector
-casts saturated (`i32` 200 became `u8` 127), and for scalars a later test of the
-top bit or a comparison such as `b >= 128` could come out wrong. Rebuild
-anything compiled with the LLVM backend of an earlier 0.6 release.
+const Order = struct { id: u32, cents: u64 };
 
-```
-$ sig version
-sig 0.6.14 (zig 0.17.0)
-```
+pub fn main() !void {
+    var orders: sig.containers.BoundedVec(Order, 256) = .{};
+    try orders.push(.{ .id = 1, .cents = 1999 });
+    try orders.push(.{ .id = 2, .cents = 4250 });
 
-## 0.6.13 — Build Runner: One Memory Budget for Builds Side by Side
+    var total: u64 = 0;
+    for (orders.slice()) |order| total += order.cents;
 
-`sig build` processes running at once on one machine (several terminals,
-agents or CI jobs) now share one memory budget instead of each claiming 3/4 of
-the free memory as its own. They meet in a small ledger file in the temp
-directory, updated under an operating-system file lock; a step still starts
-whenever nothing runs on the machine, and no build waits forever. The compiler
-and its output are unchanged from 0.6.12.
-
-```
-$ sig version
-sig 0.6.13 (zig 0.17.0)
+    var buf: [64]u8 = undefined;
+    const line = try sig.fmt.formatInto(&buf, "{d} orders, {d} cents", .{ orders.length(), total });
+    std.debug.print("{s}\n", .{line});
+}
 ```
 
-- [Builds side by side](doc/build-memory-budget.md#builds-side-by-side):
-  `SIG_BUILD_SHARED_BUDGET=<file>` moves the ledger, `0` turns sharing off.
+There is no allocator to pass around, nothing to free and no hidden growth. The
+capacity is in the type, the buffer is on the stack, and running out of either
+is an ordinary error you handle with `try` or `catch`.
 
-## 0.6.12 — Native `aarch64-sb0` Backend: Constant Byte Runs
+## Why Sig
 
-Bug-fix release for the native `aarch64-sb0` backend; every other target is
-unchanged. Loads from byte-sized array constants (`[N]u8` with undefined
-elements, `[N]i8`, `[N]enum(u8)`) embedded wrong bytes that changed from build
-to build. They now read correctly, and builds are reproducible.
+- **Memory you can read in the source.** The Sig library works in buffers and
+  capacities that you provide. What a function can use is written where you call it.
+- **Full is an error, not a surprise.** A full container returns
+  `CapacityExceeded` and a short buffer returns `BufferTooSmall`.
+- **One download, no dependencies.** The compiler, linker, standard library, C
+  and C++ compiler and build system come in one archive.
+- **Cross-compiling is a flag.** Build for ARM Linux from Windows, for Solana
+  from your laptop, or for bare metal, with the same command.
+- **Builds that fit in memory.** `sig build` measures what each step needs and
+  schedules within a budget, even across several builds at once.
+- **Zig's language.** Comptime, error unions, slices, `defer` and `@Vector` all
+  work the way you know them.
 
-```
-$ sig version
-sig 0.6.12 (zig 0.17.0)
-```
+## Install
 
-## 0.6.11 — Native `aarch64-sb0` Backend: Four Silent Wrong-Code Fixes
+| Platform | Download |
+|---|---|
+| Linux x86-64 | [sig-x86_64-linux.tar.xz](https://github.com/SB0LTD/sig/releases/latest/download/sig-x86_64-linux.tar.xz) |
+| Linux ARM64 | [sig-aarch64-linux.tar.xz](https://github.com/SB0LTD/sig/releases/latest/download/sig-aarch64-linux.tar.xz) |
+| macOS Apple silicon | [sig-aarch64-macos.tar.xz](https://github.com/SB0LTD/sig/releases/latest/download/sig-aarch64-macos.tar.xz) |
+| Windows x86-64 | [sig-x86_64-windows.zip](https://github.com/SB0LTD/sig/releases/latest/download/sig-x86_64-windows.zip) |
 
-Bug-fix release for the native `aarch64-sb0` backend; every other target is
-unchanged. Fixes found running RamSQL's full server on Galaxy: global slice
-`.len`, struct fields past 16 MiB, arrays of optionals, and a stack spill more
-than 4 KiB down that could be overwritten by its own address. CI now runs on
-the latest runner images.
+**Linux and macOS** (pick your archive from the table):
 
-```
-$ sig version
-sig 0.6.11 (zig 0.17.0)
-```
-
-## 0.6.10 — Full Programs on `aarch64-sb0`: Vectors, Wide Integers, Threads and TLS
-
-Compiler and runtime release for the native (non-LLVM) AArch64 backend that
-the `aarch64-sb0` targets use, and for the SB0 native linker. Code generation
-for every other target is unchanged, and existing `build.sig` files build as
-before. RAMSQL's full PostgreSQL server now builds for SB0 with no
-workarounds.
-
-```
-$ sig version
-sig 0.6.10 (zig 0.17.0)
+```bash
+mkdir -p ~/.local/sig
+curl -fL https://github.com/SB0LTD/sig/releases/latest/download/sig-x86_64-linux.tar.xz \
+  | tar -xJ -C ~/.local/sig --strip-components=1
+export PATH="$HOME/.local/sig/bin:$PATH"
+sig version
 ```
 
-- `@Vector` in the native backend: parameters and results, every operator,
-  `@splat`, `@reduce`, `@select`, `@shuffle`, element access and bool-vector
-  masks.
-- Integers up to 4096 bits, `*|`/`@popCount` on `u128`, `@clz`/`@ctz` above
-  128 bits, 128-bit atomics and float conversions of wide integers, through
-  compiler_rt.
-- Threads and `threadlocal` variables on SB0 (`-fno-single-threaded`), and an
-  SB0 layer in `lib/sig/os.sig` (console, clock, threads, mutex, exit).
-- `-ODebug` builds for SB0; `@memset` of any element size; `.Nand`/`.Max`/
-  `.Min` atomics; register-pinned inline assembly.
-- The SB0 linker refuses undefined symbols and images without `_start`, no
-  longer writes zero-fill into the file, and fixes the addresses of
-  linker-defined symbols.
-- Fixed silent wrong code: inline assembly clobbering a live value, `*%` and
-  `@ctz` on 65 to 128 bit integers.
-- `-fllvm` is not available for `aarch64-sb0`: SB0 is served by the native
-  backend only. See the changelog for the full list.
+**Windows** (PowerShell):
 
-## 0.6.9 — Android Targets, Atomics on Pointer Types in the Native AArch64 Backend
-
-Patch release; existing `build.sig` files build as before.
-
-- Atomics on pointers, optional pointers, bools and enums in the native
-  AArch64 backend (`aarch64-sb0`).
-- Linux `struct stat` per architecture (32-bit arm and x86, Darwin).
-- Android NDK libc files, and `tools/build-android.sh`/`.ps1` to build an
-  Android `.so` for arm64-v8a, x86_64, x86 and armeabi-v7a from Sig source.
-
-## 0.6.8 — Adaptive Build Scheduling
-
-- The default worker pool follows the logical CPUs available to the process
-  and the number of selected steps; explicit `-j` still wins.
-- Parallel builds start steps on longer dependency chains first, within the
-  build's memory budget.
-
-## 0.6.7 — Build Runner: CPU Feature Levels in One Binary, a Memory Budget
-
-Build-runner and runtime release with one compiler fix: outside the native
-AArch64 backend (the `aarch64-sb0` targets) the compiler and every target's
-output are unchanged from 0.6.6. `sig build` can compile one kernel for
-several CPU feature levels (baseline, `x86_64_v2`, `v3`, `v4`), link all of
-them into one portable executable and let it pick a level at startup, and it
-keeps the memory of the steps running at once within a budget instead of
-starting `-j` compiles whatever they need.
-
-```
-$ sig version
-sig 0.6.7 (zig 0.17.0)
+```powershell
+Invoke-WebRequest https://github.com/SB0LTD/sig/releases/latest/download/sig-x86_64-windows.zip -OutFile sig.zip
+Expand-Archive sig.zip -DestinationPath .
+$env:PATH = "$((Get-Item sig-*-x86_64-windows).FullName)\bin;$env:PATH"
+sig version
 ```
 
-- [CPU feature levels in one portable binary](doc/build-cpu-levels.md):
-  `ctx.addObjectStep`, `ctx.linkObject`, `@import("cpu_level")`,
-  `sig.cpu.detect()`, `-Dcpu=<model>`.
-- [A memory budget for parallel steps](doc/build-memory-budget.md):
-  `--maxrss`, `SIG_BUILD_MAXRSS`, `ctx.setStepMaxRss`,
-  `ctx.setDefaultStepMaxRss`, measured peaks in `--verbose`.
-- Step and module paths up to 4096 bytes; the `aarch64-sb0` probes run with
-  the MMU on and in CI.
-- Build requests can name all 1,024 registered steps. Arguments use a pooled
-  command buffer and are forwarded completely or refused with a capacity
-  error. Direct `Command_Buffer.args` users migrate to `getArg`/`getArgZ` and
-  the append methods; `MAX_ARG_LEN` is removed.
-- Native AArch64 backend: functions returning an error union of an optional
-  compile, and two silent wrong-code faults are fixed (an early return of
-  `error{..}!?u8`, values passed by reference).
+Keep `bin/` and `lib/` together: they are one matched unit. If you have
+`SIG_LIB_DIR` set from an older version, unset it. Checksums for every file are
+on the [release page](https://github.com/SB0LTD/sig/releases/latest).
 
-## 0.6.6 — Native `aarch64-sb0` Backend: Atomics, Stack Arguments, Wrong-Code Fixes
+## Your first program
 
-Bug-fix release for the native `aarch64-sb0` backend (SB0X and SB0K images). It
-fixes a compiler crash ("vector alias used as general register") and the
-problems it was hiding: two silent wrong-code bugs (registers read before they
-were written after a copy through memory, and a 16-byte argument split between
-`x7` and the stack being overwritten), stack-passed arguments wider than a
-register, and large aggregates. The backend gains integer atomics on baseline
-Armv8-A and 128-bit `@max`/`@min`. Only the self-hosted AArch64 backend
-changed; LLVM-backed output is the same as 0.6.5.
-
-```
-$ sig version
-sig 0.6.6 (zig 0.17.0)
+```bash
+mkdir hello && cd hello
+sig init
+sig build
+./sig-out/bin/hello
 ```
 
-- RAMSQL on the current ZPM builds as SB0X and SB0K images again and passes
-  its QEMU loader tests, with SQL errors and messages matching a host build.
-- See the changelog for the remaining known limits on `aarch64-sb0`.
+`sig init` writes a small project: a program, a module with tests, and a
+`build.sig` that wires in the Sig library.
 
-## 0.6.5 — No-libc Runtime I/O and Build-Runner Fixes
-
-Runtime and build-runner release; the compiler and every target's output are
-unchanged from 0.6.4. Programs that link no libc on Linux now get file I/O,
-the monotonic clock and exit from the Sig runtime itself (raw system calls and
-the vDSO), `-Dlink-libc=false` is honoured for cross targets, and
-`sig build <step> --self-test` works in any project.
-
-```
-$ sig version
-sig 0.6.5 (zig 0.17.0)
+```bash
+sig build test                                  # run the tests
+sig build hello -Doptimize=ReleaseFast          # an optimized build
+sig build hello -Dtarget=aarch64-linux-musl     # the same program for ARM Linux
+sig build --help                                # every step and option
 ```
 
-## 0.6.4 — Native `aarch64-sb0` Backend: Checked Arithmetic, `@tagName`, Wide Integers
+The build file is Sig too. Add a program with `addCompileStep`, tests with
+`addTestStep`, and share code between them with modules.
 
-Bug-fix release for the native `aarch64-sb0` backend (SB0X and SB0K images). The
-backend now implements `@mulWithOverflow`, `@shlWithOverflow`, checked
-multiplication, `@tagName`, saturating `+|`/`-|`/`<<|`, and integers of
-129..1024 bits, copies oversized by-value element loads through memory, and no
-longer overflows its stack or hangs on part-straddling aggregates. It also fixes
-two silent wrong-code bugs in multi-limb overflow arithmetic and 128-bit
-multiply. Every other target is byte-identical to 0.6.3.
+## The Sig library
 
-```
-$ sig version
-sig 0.6.4 (zig 0.17.0)
-```
+`@import("sig")` ships with the compiler, next to the full `std`. The build
+file from `sig init` already connects it.
 
-- A database engine of this size (RAMSQL on ZPM) now builds as both SB0X and
-  SB0K images and passes its QEMU loader tests.
-- Atomics, vectors and some 128-bit builtins are still unimplemented on
-  `aarch64-sb0`; see the changelog for the full list of known limits.
-## 0.6.3 — `sig objdump -d` Disassembles Section-less sBPF Programs
+| Module | What it gives you |
+|---|---|
+| `sig.containers` | `BoundedVec`, `RingBuffer`, `FixedPool`, `SlotMap`, `BoundedDeque`, `BoundedPriorityQueue`, `BoundedStringMap` and more |
+| `sig.fmt`, `sig.string`, `sig.parse` | Formatting, text and parsing into your buffers |
+| `sig.json`, `sig.zon`, `sig.uri` | Data formats |
+| `sig.fs`, `sig.io`, `sig.process`, `sig.os` | Files, I/O, processes and the operating system |
+| `sig.http` | HTTP |
+| `sig.tar`, `sig.zip`, `sig.compress` | Archives and compression |
+| `sig.hash`, `sig.hash_index`, `sig.math`, `sig.mem` | Hashing, indexes and numerics |
+| `sig.cpu` | Which CPU features this machine has |
 
-Bug-fix release. `sig objdump -d` now disassembles Solana sBPF shared objects,
-which are deliberately emitted without a section table (`shnum=0`) per
-SIMD-0189. The disassembler is now section-aware-or-segment-fallback: when no
-executable section is present it walks the `PT_LOAD` program segments carrying
-the execute flag and decodes from there, so the entrypoint, instruction stream,
-and SIMD-0178 static syscalls are shown for programs the loader reads via
-program headers.
+Four errors cover running out of room:
 
-```
-$ sig version
-sig 0.6.3 (zig 0.17.0)
+| Error | Meaning |
+|---|---|
+| `BufferTooSmall` | The output does not fit the buffer you gave |
+| `CapacityExceeded` | The container is full |
+| `DepthExceeded` | Nesting or recursion reached its limit |
+| `QuotaExceeded` | A resource cap was reached |
 
-$ sig objdump -d log.so
-log.so: ELF 64 shared object
+Sig gives you the tools to write without allocating; it does not forbid it. The
+compiler accepts code that uses `std` and its allocators, so staying
+allocator-free is a choice your project makes.
 
-Disassembly (sbpfv3):
-            ; entrypoint
-100000000:  ...
-            call 0x207559bd  <sol_log_>
-            exit
-```
+## One toolchain, many targets
 
-- `objdump` disassembly falls back to executable `PT_LOAD` segments (base
-  `pc` = segment `vaddr`) when sections are absent; the section path is
-  unchanged when sections are present.
-- The sBPF emitter is unchanged — section stripping is intentional per
-  SIMD-0189 and the loadable artifact stays byte-identical.
-- `call <imm>` static syscalls show the raw immediate alongside the resolved
-  name (e.g. `sol_log_`) via the SIMD-0178 murmur3 hash reverse-map.
+**C and C++, included.** `sig cc` is a C compiler that cross-compiles, with the
+libc it needs in the box:
 
-## 0.6.2 — Typed ELF Model: Unified `Elf32`/`Elf64` Structs + Constants
-
-Internal cleanup release. `lib/std/elf.sig` drops every deprecated declaration —
-the flat `Elf32_*`/`Elf64_*` structs, the `switch(@sizeOf)` aliases, the scalar
-aliases, and the deprecated integer-constant aliases (`SHT_*`, `SHF_*`, `STB_*`,
-`STT_*`, `STV_*`, `ELFCLASS*`, `ELFDATA*`, `EI_*`) — in favor of the typed
-`Elf32`/`Elf64` namespaces with enum section/symbol types and packed-struct flag
-fields. The compiler's linker, codegen reloc paths, aro backend, and the runtime
-startup/`dlopen` paths were all migrated to the typed model. No user-facing
-behavior change; ELF output is byte-for-byte identical.
-
-```
-$ sig version
-sig 0.6.2 (zig 0.17.0)
+```bash
+sig cc hello.c -o hello
+sig cc -target aarch64-linux-musl hello.c -o hello-arm
 ```
 
-- `SHN_*`, `PF_X/W/R`, `DT_*`, `NT_*`, `VER_FLG_*`, `PN_XNUM`, and `Auxv` are kept
-  (not deprecated); the deprecated families are gone.
-- Relocation records use a packed `Rel.Info` (`type` low 32, `sym` high 32),
-  bit-identical to the old `(sym << 32) | type` layout.
-- Foreign-endian serialization and Linux process-startup `Auxv` reads verified
-  against the typed layout.
+**Solana programs.** Sig compiles and links on-chain programs on its own, with no
+other toolchain:
 
-## 0.6.1 — Native sBPF (Solana) Backend + Link/Deploy Path
+```zig
+extern fn sol_log_(message: [*]const u8, len: u64) callconv(.c) void;
 
-Sig can now build and link a loadable Solana on-chain program end-to-end with no
-external toolchain beyond `sig`. A trivial entrypoint deploys and executes on a
-current `solana-test-validator`, and Solana syscalls resolve at runtime via the
-SIMD-0178 static-syscall encoding.
-
-```
-$ sig version
-sig 0.6.1 (zig 0.17.0)
-
-$ sig build-lib -dynamic -target sbf-solana-solana -mcpu sbpfv3 \
-      -O ReleaseSmall -femit-bin=program.so entry.sig
+export fn entrypoint(input: [*]u8) callconv(.c) u64 {
+    _ = input;
+    const message = "hello, Solana";
+    sol_log_(message, message.len);
+    return 0;
+}
 ```
 
-- First-class `sbf-solana-solana` target (OS+ABI+CPU over the reused `.bpfel`
-  codegen path, not a new arch), with `sbpfv1`/`sbpfv2`/`sbpfv3` CPU models and a
-  default `-mcpu sbpfv3`. Listed in `sig targets`.
-- The self-hosted ELF linker accepts `EM_BPF` (the vendored LLD is bypassed for
-  Solana), applies the `R_SBF_*` relocation family, and emits a relocation-free
-  `ET_DYN` conforming to the SIMD-0189 stricter-ELF-header contract.
-- SIMD-0178 static syscalls: a no-library `extern fn … callconv(.c)` lowers to a
-  `call imm` of `murmur3_32(name)` with no relocation.
-- No-`compiler_rt`, float-free on-chain profile by default for the Solana
-  target, and `-dynamic` support so a `.so` is produced.
-- Build driver `tools/build-sbpf.ps1` and the full contract/recipe in
-  `compiler/SBPF_SOLANA_TARGET.md`.
-
-Scope is compiler/toolchain only; the on-chain library lives in `SB0LTD/zpm`.
-
-## 0.5.9 — Native SB0X Userspace: Correct Absolute Data Pointers
-
-A pointer embedded in an SB0X userspace image's initialized data — such as the
-`.ptr` of a `[]const u8` global that references a string literal — now resolves
-to the correct run-time address, so a real userspace program (e.g. a native LSP
-server) runs without faulting.
-
-```
-$ sig version
-sig 0.5.9 (zig 0.17.0)
+```bash
+sig build-lib -dynamic -target sbf-solana-solana -mcpu sbpfv3 \
+  -O ReleaseSmall -femit-bin=program.so entry.sig
 ```
 
-- SB0X userspace images are anchored at the fixed virtual load base
-  (`SB0X_IMAGE_BASE` = `0x0040_0000`, matching the SB0/Nexus loader) instead of
-  being linked base-relative to 0. An `abs64` relocation (a 64-bit pointer
-  stored in data that points at another symbol) is therefore written with the
-  correct absolute address; previously it was a base-0 offset that dereferenced
-  a bogus low address at run time.
-- PC-relative code relocations (`adrp`/`add`/`branch`) are unaffected — they
-  cancel the base — and the container layout is unchanged (segment offsets and
-  the entry offset stay image-relative). Kernel (SB0K) images are unaffected.
+**Bare metal.** `aarch64-sb0` is Sig's own operating-system target. It has a
+native code generator and linker, with no LLVM, and
+[a build of the compiler that boots by itself](https://github.com/SB0LTD/sig/releases/latest/download/sig-aarch64-sb0-runner.sb0k).
 
-Builds on 0.5.8's full inline-assembler coverage and 0.5.7's two-segment SB0X
-userspace images. Found via the SB0/Nexus userspace apps
-([`sls`](https://github.com/SB0LTD/sls), [`stools`](https://github.com/SB0LTD/stools)):
-each ships a native `*.sb0x` loaded at runtime by the generic Nexus kernel. See
-the [changelog](CHANGELOG.md) for 0.5.9 and 0.5.8 details.
+**Android.** [`tools/build-android.sh`](tools/build-android.sh) and
+[`.ps1`](tools/build-android.ps1) turn Sig source into native libraries for
+arm64-v8a, x86_64, x86 and armeabi-v7a, using the NDK's headers and libraries.
 
-## 0.5.5 — AArch64 Runtime-Indexed Element Address Fix
+Run `sig targets` for the full list. Read more:
+[Solana](compiler/SBPF_SOLANA_TARGET.md) ·
+[SB0](compiler/SB0_ABI_TARGET.md) ·
+[the bootable compiler](compiler/SB0_NATIVE_RUNNER.md)
 
-A self-hosted AArch64 back-end miscompile corrupted the address of a
-**runtime-indexed** array element whose element type is large and **not a power
-of two** in size. Const-indexed accesses were fine, so the bug only appeared with
-a runtime index into an array of big records.
+## Builds that respect your machine
 
-```
-$ sig version
-sig 0.5.5 (zig 0.17.0)
-```
+**A memory budget.** `-j` counts jobs, not gigabytes. `sig build` also measures
+each step's peak memory and starts only what fits. Builds in other terminals or
+agents share the same budget, and it needs no setup.
+[How it works](doc/build-memory-budget.md)
 
-- `elemPtr` now materializes the element size into its **own** register for the
-  general multiply. The result register could alias the index register, and since
-  instructions emit in reverse the size overwrote the index before the multiply
-  ran — computing `index * index + base` instead of `index * elem_size + base`.
+**One binary, every CPU.** Compile a hot kernel once per x86-64 feature level,
+link every version into one program and choose at startup. In our measurements a
+top-K kernel went from 0.70 ms at the baseline to 0.067 ms with AVX-512.
+[How to do it](doc/build-cpu-levels.md)
 
-Found via [`sls`](https://github.com/SB0LTD/sls): its fixed-slot document store
-(`[N]Document`, ~128 KiB per slot) silently dropped writes, so the `aarch64-sb0`
-image returned an empty `documentSymbol` under QEMU. With the fix the same image
-returns the expected symbols. See the [changelog](CHANGELOG.md) for details.
-
-## 0.5.4 — Freestanding AArch64 Emits and Links a Complete SB0 Image
-
-The self-hosted AArch64 back end and SB0 flat-image linker now take a real
-bare-metal `aarch64-sb0` program **all the way to a bootable image** — including
-the soft-float (`f80`/`f128`) `compiler_rt` routines and the compiler-synthesized
-memory intrinsics that any non-trivial program pulls in. 0.5.3 could compile
-those routines, but the linker failed to resolve them (`undefined SB0 symbol`
-plus cascading relocation overflows); 0.5.4 closes that gap end to end.
-
-```
-$ sig version
-sig 0.5.4 (zig 0.17.0)
-```
-
-What this unlocked, all with no LLVM/LLD:
-
-- The back end legalizes sub-range **vector-part copies** (e.g. the two 8-byte
-  halves of a 16-byte `f128` in a `Q` register) and materializes wide (>64-bit)
-  integer constants into vector registers — the last codegen gaps the soft-float
-  `compiler_rt` hit.
-- The SB0 linker resolves a definition **exported under several names**
-  (`compiler_rt`'s comparisons export one body as `__cmptf2`/`__eqtf2`/`__lttf2`/…)
-  and binds compiler-synthesized runtime libcalls (`memcpy`/`memset`/`memmove`)
-  to their `compiler_rt` bodies.
-- The SB0 linker evaluates the **linker script's location counter** to define
-  boundary symbols (`__stack_top`, `__bss_start`/`__bss_end`, …), so a
-  freestanding reset entry can reference them from inline asm.
-- The inline assembler accepts `//` line comments and encodes `b .` as a
-  self-branch.
-
-The result: the [`sls`](https://github.com/SB0LTD/sls) language server links to a
-valid `SB0K` image and boots under QEMU, serving LSP over the PL011 UART. See the
-[changelog](CHANGELOG.md) for the full 0.5.4 fix list.
-
-## 0.5.0 — Self-Hosted AArch64 Compiles the Whole Compiler for SB0
-
-The self-hosted AArch64 back end is now complete enough to compile the **entire
-compiler** for the native `aarch64-sb0` target — with no LLVM, no LLD, and no
-foreign object container. The self-hosted SB0 linker also emits a bootable
-`SB0K` kernel image (selected by the presence of a linker script) alongside the
-`SB0X` userspace image.
-
-```
-$ sig version
-sig 0.5.0 (zig 0.17.0)
-```
-
-Under the hood this required full code generation for aggregate optionals
-(e.g. `?Token`), tagged-union field extraction, and correct sret/aggregate
-field stores in the AArch64 code generator — enough that
-`compiler/sb0_native_runner.sig`, which imports all of `main.sig`, compiles
-cleanly for `aarch64-sb0` and boots in QEMU as the compiler service itself.
-
-**Dependency resolution in `sig build`.** A project's `build.sig.zon` can now
-declare dependencies as fetched tarballs:
+**Dependencies by hash.** Name a URL and its SHA-256 in `build.sig.zon`.
+`sig build` downloads, verifies and caches it:
 
 ```zig
 .dependencies = .{
     .zpm = .{
-        .url = "https://github.com/SB0LTD/zpm/archive/<ref>.tar.gz",
+        .url = "https://github.com/SB0LTD/zpm/archive/<commit>.tar.gz",
         .hash = "<sha256>",
     },
 },
 ```
 
-`sig build` fetches each dependency into the global cache, verifies its SHA-256,
-extracts it, and exposes its modules to `build.sig` via
-`ctx.getDependency("zpm").modulePath("src/...")` — no vendored source, no
-hardcoded paths. See the
-[changelog](CHANGELOG.md) for the full 0.5.0 capability set and limitations.
+Then use it from `build.sig` with `ctx.getDependency("zpm")`.
 
-## 0.4.1 — Self-Hosted SB0 Linking
+## Built with Sig
 
-Sig gains a pure-Sig, self-hosted linker for the native SB0 target. Compiling
-`aarch64-sb0` with `-ofmt=raw -fno-llvm` emits a complete SB0X image directly —
-no LLD, no ELF/PE intermediate. The linker resolves external, global, and lazy
-symbols, so ordinary programs (slices, loops, optionals, error unions, and the
-`memset`/`memcpy` runtime they reference) compile end to end through the
-self-hosted AArch64 code generator with no LLVM.
+- [**RamSQL**](https://github.com/SB0LTD/ramsql): an in-memory SQL database without
+  an allocator, speaking the PostgreSQL, MySQL and SQL Server protocols.
+- [**zpm**](https://github.com/SB0LTD/zpm): the package collection behind these projects.
+- [**sls**](https://github.com/SB0LTD/sls): the Sig language server for your editor.
+- [**stools**](https://github.com/SB0LTD/stools): command-line tools with no dependencies.
+- **Sig itself**: the compiler, standard library and build system are Sig source,
+  and each release is built by an earlier Sig.
 
-```
-$ sig version
-sig 0.4.1 (zig 0.17.0)
-```
+## Coming from Zig
 
-The SB0X/SB0K native image format is now a canonical, dependency-free
-[zpm](https://github.com/SB0LTD/zpm) module (`platform/sb0x`), mirrored
-byte-for-byte inside the compiler. The self-hosted backend is not yet the
-default for the LLVM platforms; LLVM remains the release backend there. See the
-[changelog](CHANGELOG.md#041--2026-08-29--self-hosted-sb0-linking) for the
-verified capability and current limitations.
+Sig is a fork of Zig 0.17.0-dev, and the language and `std` are the same. Two
+things are different in practice:
 
-## 0.4.0 — Sovereign
+- **Files end in `.sig`.** The compiler does not accept `.zig` files. Rename them,
+  and update each `@import("name.zig")` to `@import("name.sig")`.
+- **`build.sig` has its own API**, built for fixed capacities. A `build.zig` needs
+  rewriting; `sig init` gives you a working starting point.
 
-The compiler, standard library, native build runner, and canonical test suite are
-Sig source. The repository tracks no `.zig` source files, and the bootstrap and
-release stages invoke Sig—not an upstream Zig executable.
+Changes from upstream Zig are merged by an automated workflow. The last one merged:
 
-```
-$ sig version
-sig 0.4.0 (zig 0.17.0)
-```
-
-`sig build` executes `build.sig` through the fixed-capacity native runner. The
-production graph compiles Sig, installs the library, and runs the real 224-test
-compiler suite. `-target aarch64-sb0` remains a first-class native target with
-no libc or dynamic-linker fallback.
-
-The packaged `Sig` alias preserves the upstream-compatible machine-readable
-version-only output, while `sig version` identifies both the Sig and Zig-base
-versions.
-
-| Platform | Backend | Download |
-|---|---|---|
-| x86_64-linux | Full LLVM 22.1.8 | [tar.xz](https://github.com/SB0LTD/sig/releases/latest/download/sig-x86_64-linux.tar.xz) |
-| aarch64-linux | Full LLVM 22.1.8 | [tar.xz](https://github.com/SB0LTD/sig/releases/latest/download/sig-aarch64-linux.tar.xz) |
-| aarch64-macos | Full LLVM 22.1.8 | [tar.xz](https://github.com/SB0LTD/sig/releases/latest/download/sig-aarch64-macos.tar.xz) |
-| x86_64-windows | Full LLVM 22.1.8 | [zip](https://github.com/SB0LTD/sig/releases/latest/download/sig-x86_64-windows.zip) |
-| aarch64-sb0 | Native allocator-free SB0K runner | [sb0k](https://github.com/SB0LTD/sig/releases/latest/download/sig-aarch64-sb0-runner.sb0k) |
-
-Every package contains the same full LLVM target set and the same Sig standard
-library. Linux and macOS execute on their build hosts, Windows executes on a
-Windows runner, and aarch64 Linux executes under QEMU user-mode before the
-release can be published.
-
-The SB0K release asset boots as the compiler service itself: it accepts one
-bounded SB0C request, compiles through the SB0-only fixed-capacity pipeline,
-and returns an SB0X image. Its request encoder and response extractor are also
-strict `.sig` programs using fixed storage and raw syscalls—Python is not part
-of the runner or its release gate. See
-[compiler/SB0_NATIVE_RUNNER.md](compiler/SB0_NATIVE_RUNNER.md) for the wire
-contract and reproducible QEMU invocation.
-
-The final release is produced by Sig itself. CMake and upstream Zig are absent
-from the bootstrap and release stages: an immutable native Sig stage0 creates
-the four verified bootstraps, and those bootstraps compile the final LLVM-backed
-Sig executables with immutable LLVM closures.
-
----
-
-## What makes it strict
-
-The `.sig` extension activates strict mode. Same syntax. Same parser. Same compiler. But allocator usage becomes a compile error.
-
-```Sig
-// foo.sig — business as usual
-var list = std.ArrayList(u8).init(allocator);
-try list.appendSlice(data);
-
-// foo.sig — you bring the buffer, you know the cost
-var buf: [4096]u8 = undefined;
-const result = try sig.fmt.formatInto(&buf, "{s}: {d}", .{ name, count });
-```
-
-Four errors replace silent reallocation:
-
-| Error | When |
-|---|---|
-| `BufferTooSmall` | Output exceeds the caller-provided buffer |
-| `CapacityExceeded` | Bounded container is full |
-| `DepthExceeded` | Recursion hit its limit |
-| `QuotaExceeded` | Resource cap reached |
-
-Standard Sig error unions. `try`, `catch`, `orelse`. Nothing new to learn.
-
----
-
-## The Spoon
-
-Sig stays synchronized with upstream Zig while maintaining its sovereign compiler,
-strict-mode, build-runner, and release layers.
-
-When a new commit lands in `ziglang/zig`, it fires a GitHub dispatch. The sig-sync workflow cherry-picks the commit, resolves conflicts (keeping Sig-owned files), validates the bootstrap, and pushes. If the standard library changed in a way that breaks the bootstrap, it triggers a rebuild chain automatically.
-
-The result: sig never drifts. You get upstream bug fixes, optimizations, and new features without waiting.
-
-<!-- Updated automatically by sig-sync workflow -->
+<!-- Updated automatically by the sig-sync workflow: keep the first cell of each row. -->
 
 | | |
 |---|---|
 | **Latest upstream commit** | [`b7104c95`](https://codeberg.org/ziglang/zig/commit/b7104c95f249e42d0068bc2a94f7f426c0c740f3) |
 | **Last sync** | 2026-09-17 |
-| **Upstream** | [codeberg.org/ziglang/zig](https://codeberg.org/ziglang/zig) |
 | **Base version** | Sig 0.17.0-dev - LLVM 22.1.8 |
-| **Sync frequency** | Every commit (< 1 min latency) |
 
----
+## Contributing
 
-## Getting started
+Bug reports and pull requests are welcome. A small program that shows the
+problem is the best bug report.
 
-```bash
-# Download the latest release
-mkdir -p sig-toolchain
-curl -sL https://github.com/SB0LTD/sig/releases/latest/download/sig-x86_64-linux.tar.xz \
-  | tar -xJ -C sig-toolchain --strip-components=1
-export PATH="$PWD/sig-toolchain/bin:$PATH"
-
-# Or build from source (requires an existing Sig compiler)
-git clone https://github.com/SB0LTD/sig.git && cd sig
-sig build -OReleaseFast
-```
-
-The executable and `lib/` directory are a matched toolchain unit. Normally Sig
-finds the adjacent library automatically. If `SIG_LIB_DIR` is set globally,
-unset it or point it at the extracted `sig-toolchain/lib`; mixing compiler and
-library versions can make the build runner fail before your build begins.
-
-It's language-compatible by design. Existing `.zig` files compile unchanged;
-rename a source file to `.sig` when you're ready to enable strict mode.
-
-## How it's built
-
-```
-build-llvm                 →  build-bootstrap              →  release
-7 immutable LLVM closures    4 verified host bootstraps      4 LLVM-backed toolchains
-```
-
-Each stage publishes an exact manifest, SHA-256 set, source commit, producer,
-and workflow run. Drafts become visible only after every required artifact and
-target-specific execution probe succeeds. Bootstrap and final compilers also
-run the canonical 224-test native compiler graph with an explicit fixed stack
-budget, then cross-compile and validate an AArch64 object.
+- [Open an issue](https://github.com/SB0LTD/sig/issues)
+- [Repository guide](REPO_GUIDE.md): where everything lives and how it fits together
+- [Changelog](CHANGELOG.md): what changed in every version
 
 ## License
 
-Same as upstream Zig — MIT. See [LICENSE](LICENSE).
+MIT, the same as Zig. See [LICENSE](LICENSE).

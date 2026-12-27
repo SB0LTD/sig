@@ -4,9 +4,34 @@ All notable changes to Sig are documented here.
 
 Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both the Sig version and the upstream Zig language-base version: `sig-X.Y.Z-zigA.B.C.<sha>`.
 
-## [Unreleased]
+## [0.6.15] — Structs by Value on x86-64, Optimize Mode per Step
+
+Bug-fix release for silent wrong results, with build-runner additions. On
+x86-64 Linux, macOS and BSD, rebuild anything compiled with the LLVM backend
+that passes structs by value to or from C.
+
+### Added
+- `sig build`: a compile step's own `optimize` and `target` count. Both fields
+  existed and were ignored; every program took the build's `-Doptimize` and
+  `-Dtarget`. A step that sets neither still follows the build, and test steps
+  still compile in Debug.
+- CI runs the C ABI and behavior tests through the LLVM backend in every
+  optimize mode, and builds the projects that `sig init` creates.
+
+### Changed
+- `sig build`: one step or module can have 256 imports (was 64), and a build
+  over the limit names the step, its count and the limit. Before, it stopped
+  with a bare `CapacityExceeded`.
+- README rewritten: what Sig is, how to install it and a first program. The
+  release notes it carried are all in this file. It no longer says that
+  allocator use in a `.sig` file is a compile error, or that `.zig` files
+  compile unchanged: neither is true of the compiler.
 
 ### Fixed
+- `sig init` works again. The template asked for a build API that no longer
+  exists and a file it did not ship. It now creates a program, a module with
+  tests and a `build.sig` that connects the Sig library; `--minimal` creates a
+  `build.sig` that builds.
 - LLVM backend, x86-64 Linux/macOS/BSD: structs passed by value to or from C
   could arrive with garbage. The six integer registers' limit was applied to
   integer and floating point arguments added together, so for example the third
