@@ -20,6 +20,11 @@ if [[ -z "$SIG_VERSION" ]]; then
   echo "sig_version_string not found in build.sig" >&2
   exit 1
 fi
+ZIG_VERSION="$(sed -n 's/^const zig_version:.*major = \([0-9]*\), \.minor = \([0-9]*\), \.patch = \([0-9]*\).*/\1.\2.\3/p' "$ROOT/build.sig")"
+if [[ -z "$ZIG_VERSION" ]]; then
+  echo "zig_version not found in build.sig" >&2
+  exit 1
+fi
 REVISION="$(git -C "$ROOT" rev-parse --short=7 HEAD 2>/dev/null || echo unknown)"
 cat > "$OPTIONS" <<EOF
 pub const have_llvm: bool = false;
@@ -39,9 +44,9 @@ pub const value_tracing: bool = false;
 pub const mem_leak_frames: u32 = 0;
 pub const io_mode: enum { threaded, evented } = .threaded;
 pub const value_interpret_mode: enum { direct, by_name } = .direct;
-pub const version: [:0]const u8 = "0.17.0";
+pub const version: [:0]const u8 = "$ZIG_VERSION";
 pub const sig_version: [:0]const u8 = "$SIG_VERSION-sb0-native.$REVISION";
-pub const semver: @import("std").SemanticVersion = .{ .major = 0, .minor = 17, .patch = 0 };
+pub const semver: @import("std").SemanticVersion = .{ .major = ${ZIG_VERSION%%.*}, .minor = $(cut -d. -f2 <<<"$ZIG_VERSION"), .patch = ${ZIG_VERSION##*.} };
 pub const dev: enum { full, bootstrap, ast_gen, sema, cbe, @"aarch64-linux", @"powerpc-linux", @"riscv64-linux", spirv, wasm, @"x86_64-linux" } = .@"aarch64-linux";
 EOF
 cd "$ROOT"

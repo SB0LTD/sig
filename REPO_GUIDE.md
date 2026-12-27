@@ -7,7 +7,7 @@ the pieces fit together, and where to look when you need to change something.
 
 ## 1. What Sig Is
 
-Sig is a **Zig 0.17.0-dev compiler fork** built by [SB0LTD](https://github.com/SB0LTD).
+Sig is a **Zig compiler fork** built by [SB0LTD](https://github.com/SB0LTD).
 It keeps the Zig language and adds `lib/sig`, a library that works in fixed
 buffers and bounded containers which the caller provides. Source files end in
 `.sig`; the compiler does not accept `.zig` files.

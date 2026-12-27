@@ -55,7 +55,7 @@ OWNED_DIRS = (
 )
 
 WORD = re.compile(r"\w+|\W")
-GENERIC = ((re.compile(r'\.zig"'), '.sig"'), (re.compile(r"\bstd\.zig\."), "std.sig."))
+GENERIC = ((re.compile(r'\.zig"'), '.sig"'), (re.compile(r"\bstd\.(?:zig|Sig)\b"), "std.sig"))
 
 
 def git(*args, data=None, ok=(0,)):
@@ -327,13 +327,36 @@ def commit_tree(changes, commit, head):
     return text(run.stdout).strip()
 
 
-def update_readme(manifest):
-    """Writes the README's sync badge and the table between its markers."""
+def rewrite(path, change):
+    """Stages `path` with `change(text)` as its text. A missing file is left alone."""
     try:
-        with open(README, encoding="utf-8", newline="") as f:
+        with open(path, encoding="utf-8", newline="") as f:
             before = f.read()
     except FileNotFoundError:
         return
+    after = change(before)
+    if after != before:
+        with open(path, "w", encoding="utf-8", newline="") as f:
+            f.write(after)
+        git("add", path)
+
+
+VERSION_LINE = re.compile(r"^const zig_version: std\.SemanticVersion = \.\{ \.major = (\d+), \.minor = (\d+), \.patch = (\d+) \};", re.M)
+
+
+def update_language_version(commit):
+    """Copies the version of the Zig language from upstream's build file to Sig's,
+    which is its own file and not merged. Returns it, or None."""
+    shown = subprocess.run(["git", "show", commit + ":build.zig"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    line = VERSION_LINE.search(shown.stdout.decode("utf-8", "replace"))
+    if not line:
+        return None
+    rewrite("build.sig", lambda text: VERSION_LINE.sub(lambda _: line.group(0), text, count=1))
+    return ".".join(line.groups())
+
+
+def update_readme(manifest, language):
+    """Writes the README's badges and the table between its markers."""
     commit = manifest["last_integrated_commit"]
     link = "https://codeberg.org/ziglang/zig/commit/" + commit
     day = lambda seconds: time.strftime("%Y-%m-%d", time.gmtime(seconds))
@@ -342,20 +365,26 @@ def update_readme(manifest):
         ("Latest upstream commit", "[`%s`](%s) of %s" % (commit[:8], link, day(int(git("show", "-s", "--format=%ct", commit))))),
         ("Last sync", synced),
     ]
+    if language:
+        rows.append(("Language and `std`", "Zig %s-dev" % language))
     llvm = re.match(r"llvm-(\d+\.\d+\.\d+)", manifest.get("llvm_tag", ""))
     if llvm:
         rows.append(("LLVM", llvm.group(1)))
     table = "| | |\n|---|---|\n" + "".join("| **%s** | %s |\n" % row for row in rows)
-    after = re.sub(r"(<!-- sig-sync:begin[^\n]*-->\n).*?(<!-- sig-sync:end -->)", lambda m: m.group(1) + "\n" + table + "\n" + m.group(2), before, flags=re.S)
-    after = re.sub(r"(img\.shields\.io/badge/synced%20with%20Zig-)[0-9-]+?(-[a-z0-9]+\?)", lambda m: m.group(1) + synced.replace("-", "--") + m.group(2), after)
-    if after != before:
-        with open(README, "w", encoding="utf-8", newline="") as f:
-            f.write(after)
-        git("add", README)
+
+    def change(text):
+        text = re.sub(r"(<!-- sig-sync:begin[^\n]*-->\n).*?(<!-- sig-sync:end -->)", lambda m: m.group(1) + "\n" + table + "\n" + m.group(2), text, flags=re.S)
+        if language:
+            text = re.sub(r"(badge/language-Zig%20)\d+\.\d+\.\d+", lambda m: m.group(1) + language, text)
+            text = re.sub(r"(Language base: Zig )\d+\.\d+\.\d+", lambda m: m.group(1) + language, text)
+        return re.sub(r"(img\.shields\.io/badge/synced%20with%20Zig-)[0-9-]+?(-[a-z0-9]+\?)", lambda m: m.group(1) + synced.replace("-", "--") + m.group(2), text)
+
+    rewrite(README, change)
 
 
 def record(commit):
-    """Moves the position in the manifest and the README to `commit`, and stages both."""
+    """Moves the position in the manifest, the README and the language version to
+    `commit`, and stages them."""
     with open(MANIFEST, encoding="utf-8") as f:
         manifest = json.load(f)
     manifest["last_integrated_commit"] = commit
@@ -364,7 +393,7 @@ def record(commit):
         json.dump(manifest, f, indent=2)
         f.write("\n")
     git("add", MANIFEST)
-    update_readme(manifest)
+    update_readme(manifest, update_language_version(commit))
 
 
 def main():
