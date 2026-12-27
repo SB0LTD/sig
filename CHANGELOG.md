@@ -34,6 +34,8 @@ programs need edits. What to change is listed first.
   (`sf`) unless the target names an ABI: name one if your kernel or firmware uses
   floating point registers across calls.
 - AVR and AMD GPU targets need an explicit CPU model.
+- The CPU model `generic` is gone from most architectures: name the
+  architecture instead, such as `armv8a` for ARM64, or use `baseline`.
 - `sig objdump` has new options and tables; see `sig objdump --help`.
 
 ### Added

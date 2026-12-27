@@ -1437,8 +1437,8 @@ pub fn checkCpu(arch: []const u8, cpu: []const u8) Cpu_Check {
     if (model.len == 0) return .malformed;
 
     const family = cpuFamily(arch);
-    // "native" and "baseline" name a model on every architecture; "generic" is
-    // a model of most of them.
+    // "native" and "baseline" name a model on every architecture; "generic" was
+    // a model of most of them until 0.7.0, and still is of a few.
     const any_architecture = sig_mem.eql(u8, model, "native") or sig_mem.eql(u8, model, "baseline");
     if (!any_architecture and !isCpuModelOf(family, model)) {
         const elsewhere = !sig_mem.eql(u8, model, "generic") and
@@ -1584,7 +1584,7 @@ test "cpu models are checked against the target architecture" {
     for ([_][]const u8{ "x86_64", "x86_64_v2", "x86_64_v3", "x86_64_v4", "baseline", "native", "znver4", "x86_64_v3+aes-avx512f" }) |cpu| {
         try std.testing.expectEqual(Cpu_Check.ok, checkCpu("x86_64", cpu));
     }
-    for ([_][]const u8{ "apple_m1", "cortex_a72", "baseline", "generic+sve2" }) |cpu| {
+    for ([_][]const u8{ "apple_m1", "cortex_a72", "baseline", "armv8a+sve2" }) |cpu| {
         try std.testing.expectEqual(Cpu_Check.ok, checkCpu("aarch64", cpu));
     }
     // An x86-64 level on an aarch64 target (and the reverse) is the author's
