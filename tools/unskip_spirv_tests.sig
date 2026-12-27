@@ -124,7 +124,7 @@ pub fn main(init: std.process.Init) !void {
             const signature: []const u8 = signature: {
                 const result = std.process.run(arena, io, .{
                     .argv = &.{
-                        Sig,              "test",          variant_path,
+                        sig,              "test",          variant_path,
                         "--test-runner",  test_runner,     "-target",
                         "spirv64-vulkan", "-mcpu",         "vulkan_v1_2+variable_pointers+int64",
                         "-fno-llvm",      "--Sig-lib-dir", "lib",
