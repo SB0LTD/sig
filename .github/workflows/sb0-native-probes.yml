@@ -61,6 +61,11 @@ jobs:
       - name: Native backend probes
         shell: bash
         run: bash ci/test-sb0-native-backend.sh "$RUNNER_TEMP/sb0-codegen/bin/sig" "$RUNNER_TEMP/sb0-native"
+      - name: Native backend probes without the optimizer
+        shell: bash
+        env:
+          SIG_OPTIMIZER: 'off'
+        run: bash ci/test-sb0-native-backend.sh "$RUNNER_TEMP/sb0-codegen/bin/sig" "$RUNNER_TEMP/sb0-native-off"
       - name: Upload serial logs
         if: failure()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -69,4 +74,5 @@ jobs:
           path: |
             ${{ runner.temp }}/sb0-database/*.serial.log
             ${{ runner.temp }}/sb0-native/*.serial.log
+            ${{ runner.temp }}/sb0-native-off/*.serial.log
           if-no-files-found: ignore

@@ -11,18 +11,20 @@ mkdir -p "$2"
 WORK="$(realpath "$2")"
 QEMU="${SB0_QEMU:-qemu-system-aarch64}"
 cd "$ROOT"
-for mode in ReleaseSafe ReleaseSmall; do
-  image="$WORK/database-$mode.sb0k"
+for variant in ReleaseSafe:off ReleaseSmall:off ReleaseSafe:on ReleaseSmall:on; do
+  mode="${variant%:*}"
+  export SIG_OPTIMIZER="${variant#*:}"
+  image="$WORK/database-$mode-$SIG_OPTIMIZER.sb0k"
   runtime=()
   if [[ "$mode" == ReleaseSafe ]]; then runtime=(-fno-compiler-rt); fi
   "$SIG" build-exe test/sb0_database_codegen_probe.sig \
     -target aarch64-sb0 -mcpu=baseline "-O$mode" \
     --Sig-lib-dir "$ROOT/lib" --script test/sb0_runner.ld \
     -fno-stack-check -fno-stack-protector -fno-unwind-tables -fstrip "${runtime[@]}" \
-    --cache-dir "$WORK/cache-$mode" "-femit-bin=$image"
-  python3 - "$QEMU" "$image" "$WORK/$mode.serial.log" <<'PY'
+    --cache-dir "$WORK/cache-$mode-$SIG_OPTIMIZER" "-femit-bin=$image"
+  python3 - "$QEMU" "$image" "$WORK/$mode-$SIG_OPTIMIZER.serial.log" "$SIG_OPTIMIZER" <<'PY'
 import pathlib, struct, subprocess, sys
-qemu, path, log = sys.argv[1:]
+qemu, path, log, optimizer = sys.argv[1:]
 data = pathlib.Path(path).read_bytes()
 assert data[:4] == b'SB0K' and len(data) >= 64
 assert struct.unpack_from('<HHH', data, 4) == (1, 64, 1)
@@ -44,6 +46,9 @@ encodings = {
     'CLREX': (0xffffffff, 0xd5033f5f),
     'CBNZ -12': (0xffffffe0, 0x35ffffa0),
 }
+if optimizer == 'on':
+    # Every exclusive store follows its own exclusive load, which claims the monitor anew.
+    del encodings['CLREX']
 for name, (mask, encoding) in encodings.items():
     assert any(word & mask == encoding for word in words), f'missing {name}: {path}'
 command = [qemu, '-machine', 'virt', '-cpu', 'cortex-a57', '-m', '128M',
