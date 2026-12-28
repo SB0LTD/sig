@@ -4,6 +4,15 @@ All notable changes to Sig are documented here.
 
 Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both the Sig version and the upstream Zig language-base version: `sig-X.Y.Z-zigA.B.C.<sha>`.
 
+## [Unreleased]
+
+### Added
+- An optimizer of our own for x86-64, written in Sig and free of allocators. It
+  lives in zpm (`src/opt`), and release builds take it from the commit in
+  `ci/zpm.commit`. Release programs built with `-fno-llvm` use it: inlining,
+  values in registers, repeated work removed, loops over arrays on vectors. LLVM
+  stays the default. `SIG_OPTIMIZER=off` in the environment turns it off.
+
 ## [0.7.1] — No more crash on machines with few processors
 
 A fix for 0.7.0. If you come from 0.6, your code needs edits first: they are

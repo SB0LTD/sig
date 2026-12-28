@@ -12,11 +12,12 @@ mkdir -p \
   "$TMP/llvm/include/llvm/Config" \
   "$TMP/llvm/lib" \
   "$TMP/source/src" \
-  "$TMP/source/lib/std"
+  "$TMP/source/lib/std" \
+  "$TMP/zpm/src/opt"
 
 touch "$TMP/llvm/include/llvm/Config/llvm-config.h"
 touch "$TMP/llvm/lib/libLLVMCore.a"
-touch "$TMP/source/src/main.sig" "$TMP/source/lib/std/std.sig"
+touch "$TMP/zpm/src/opt/opt.sig" "$TMP/source/src/main.sig" "$TMP/source/lib/std/std.sig"
 
 cat > "$TMP/source/build.sig" <<'EOF'
 const zig_version: std.SemanticVersion = .{ .major = 0, .minor = 18, .patch = 0 };
@@ -58,6 +59,7 @@ run_probe() {
     FAKE_ARGS_OUT="$args" \
     FAKE_TARGET="$target" \
     SB0_SIG_ROOT="$TMP/source" \
+    SIG_ZPM_DIR="$TMP/zpm" \
     "$ROOT/ci/build-self-hosted-release.sh" \
       "$TMP/bin/recording-sig" \
       "$TMP/llvm" \
@@ -84,6 +86,10 @@ fi
 windows_args="$(run_probe x86_64-windows-gnu | tail -1)"
 grep -qFx -- '-flld' "$windows_args" || {
   echo "Windows release did not select LLD" >&2
+  exit 1
+}
+grep -qFx -- "-Msig_opt=$TMP/zpm/src/opt/opt.sig" "$windows_args" || {
+  echo "Windows release has no optimizer" >&2
   exit 1
 }
 for flag in -lole32 -luuid -lversion -ladvapi32 -lshell32 -luser32 -lws2_32; do
