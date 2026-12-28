@@ -1367,7 +1367,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                 const int_info = ty.intInfo(zcu);
                 if (try isel.helperIntBits(air_tag, ty, 64)) |_| {
                     const amount_ty = isel.air.typeOf(bin_op.rhs, ip);
-                    if (!amount_ty.isAbiInt(zcu) or amount_ty.intInfo(zcu).bits > 64)
+                    if (!amount_ty.isAbiInt(zcu) or amount_ty.intInfo(zcu).bits > wide_int_max_bits)
                         return isel.fail("bad {t} amount {f}", .{ air_tag, isel.fmtType(amount_ty) });
                     try isel.wideShift(res_vi.value, ty, "__shlsatei4", bin_op.lhs, bin_op.rhs);
                     break :unused;
@@ -1377,13 +1377,24 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                     // The shift amount of a 1 bit integer has no bits.
                     1 => return isel.fail("unimplemented {t} {f}", .{ air_tag, isel.fmtType(ty) }),
                     2...64 => {
+                        const amount_ty = isel.air.typeOf(bin_op.rhs, ip);
+                        const amount_bits = if (amount_ty.isAbiInt(zcu)) amount_ty.intInfo(zcu).bits else std.math.maxInt(u16);
+                        if (amount_bits > wide_int_max_bits)
+                            return isel.fail("bad {t} amount {f}", .{ air_tag, isel.fmtType(amount_ty) });
                         const res_ra = try res_vi.value.defReg(isel) orelse break :unused;
                         const lhs_vi = try isel.use(bin_op.lhs);
-                        const rhs_vi = try isel.use(bin_op.rhs);
                         const lhs_mat = try lhs_vi.matReg(isel);
-                        const rhs_mat = try rhs_vi.matReg(isel);
-                        try isel.narrowShlSat(int_info, res_ra, lhs_mat.ra, rhs_mat.ra);
-                        try rhs_mat.finish(isel);
+                        if (amount_bits > 64) {
+                            const amount_ra = try isel.allocIntReg();
+                            defer isel.freeReg(amount_ra);
+                            try isel.narrowShlSat(int_info, res_ra, lhs_mat.ra, amount_ra, 64);
+                            try isel.clampedAmount(amount_ra, bin_op.rhs);
+                        } else {
+                            const rhs_vi = try isel.use(bin_op.rhs);
+                            const rhs_mat = try rhs_vi.matReg(isel);
+                            try isel.narrowShlSat(int_info, res_ra, lhs_mat.ra, rhs_mat.ra, @intCast(amount_bits));
+                            try rhs_mat.finish(isel);
+                        }
                         try lhs_mat.finish(isel);
                     },
                     else => return isel.fail("too big {t} {f}", .{ air_tag, isel.fmtType(ty) }),
@@ -2511,6 +2522,9 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             16, 32, 64 => {
                                 const res_ra = try res_vi.value.defReg(isel) orelse break :unused;
                                 try call.prepareReturn(isel);
+                                // Values that live across the call come back after what follows here, which
+                                // uses registers of its own.
+                                try call.finishReturn(isel);
                                 const rem_ra: Register.Alias = .v0;
                                 const temp1_ra: Register.Alias = .v1;
                                 const temp2_ra: Register.Alias = switch (res_ra) {
@@ -2530,37 +2544,39 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                                 });
                                 const rhs_vi = try isel.use(bin_op.rhs);
                                 const rhs_mat = try rhs_vi.matReg(isel);
-                                try isel.emit(bits: switch (bits) {
+                                // Without `fullfp16` all of it is done in `f32`.
+                                const rhs_ra: Register.Alias = if (!need_fcvt)
+                                    rhs_mat.ra
+                                else if (temp2_ra == Register.Alias.v3) .v2 else .v3;
+                                const op_bits = if (need_fcvt) 32 else bits;
+                                try isel.emit(switch (op_bits) {
                                     else => unreachable,
-                                    16 => if (need_fcvt)
-                                        continue :bits 32
-                                    else
-                                        .fadd(temp2_ra.h(), rem_ra.h(), rhs_mat.ra.h()),
-                                    32 => .fadd(temp2_ra.s(), rem_ra.s(), rhs_mat.ra.s()),
-                                    64 => .fadd(temp2_ra.d(), rem_ra.d(), rhs_mat.ra.d()),
+                                    16 => .fadd(temp2_ra.h(), rem_ra.h(), rhs_ra.h()),
+                                    32 => .fadd(temp2_ra.s(), rem_ra.s(), rhs_ra.s()),
+                                    64 => .fadd(temp2_ra.d(), rem_ra.d(), rhs_ra.d()),
                                 });
-                                if (need_fcvt) {
-                                    try isel.emit(.fcvt(rhs_mat.ra.s(), rhs_mat.ra.h()));
-                                    try isel.emit(.fcvt(rem_ra.s(), rem_ra.h()));
-                                }
                                 try isel.emit(.orr(temp1_ra.@"8b"(), temp1_ra.@"8b"(), .{
                                     .register = temp2_ra.@"8b"(),
                                 }));
-                                try isel.emit(switch (bits) {
+                                try isel.emit(switch (op_bits) {
                                     else => unreachable,
                                     16 => .cmge(temp1_ra.@"4h"(), temp1_ra.@"4h"(), .zero),
                                     32 => .cmge(temp1_ra.@"2s"(), temp1_ra.@"2s"(), .zero),
                                     64 => .cmge(temp1_ra.d(), temp1_ra.d(), .zero),
                                 });
-                                try isel.emit(switch (bits) {
+                                try isel.emit(switch (op_bits) {
                                     else => unreachable,
                                     16 => .fcmeq(temp2_ra.h(), rem_ra.h(), .zero),
                                     32 => .fcmeq(temp2_ra.s(), rem_ra.s(), .zero),
                                     64 => .fcmeq(temp2_ra.d(), rem_ra.d(), .zero),
                                 });
                                 try isel.emit(.eor(temp1_ra.@"8b"(), rem_ra.@"8b"(), .{
-                                    .register = rhs_mat.ra.@"8b"(),
+                                    .register = rhs_ra.@"8b"(),
                                 }));
+                                if (need_fcvt) {
+                                    try isel.emit(.fcvt(rhs_ra.s(), rhs_mat.ra.h()));
+                                    try isel.emit(.fcvt(rem_ra.s(), rem_ra.h()));
+                                }
                                 try rhs_mat.finish(isel);
                                 try call.finishReturn(isel);
                             },
@@ -2579,6 +2595,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                                         try call.returnLiveIn(isel, res_lo64_vi.?, .r0);
                                     },
                                 }
+                                try call.finishReturn(isel);
                                 const skip_label = isel.instructions.items.len;
                                 try isel.global_relocs.append(gpa, .{
                                     .name = switch (bits) {
@@ -8842,8 +8859,10 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
             defer if (maybe_arg_vi) |arg_vi| arg_vi.value.deref(isel);
             const ty_op = air.data(air.inst_index).ty_op;
             const ty = ty_op.ty;
+            // As in C, a smaller float is passed as an `f64`.
+            const narrow_float = ty.isRuntimeFloat() and ty.floatBits(isel.target) < 64;
             var param_it: CallAbiIterator = .init;
-            const param_vi = try param_it.param(isel, ty);
+            const param_vi = try param_it.param(isel, if (narrow_float) .f64 else ty);
             defer param_vi.?.deref(isel);
             const passed_vi = switch (param_vi.?.parent(isel)) {
                 .unallocated => param_vi.?,
@@ -8871,6 +8890,12 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                 while (part_it.next()) |part_vi| : (parts_len += 1) {
                     part_vis[parts_len] = part_vi;
                     const arg_vi = maybe_arg_vi orelse continue;
+                    if (narrow_float) {
+                        const arg_ra = try arg_vi.value.defReg(isel) orelse continue;
+                        try isel.emit(.fcvt(if (ty.floatBits(isel.target) == 16) arg_ra.h() else arg_ra.s(), arg_ra.d()));
+                        arg_part_ras[parts_len] = arg_ra;
+                        continue;
+                    }
                     const part_offset, const part_size = part_vi.position(isel);
                     var arg_part_it = arg_vi.value.field(ty, part_offset, part_size);
                     const arg_part_vi = try arg_part_it.only(isel);
@@ -10039,6 +10064,7 @@ fn narrowShlSat(
     res_ra: Register.Alias,
     lhs_ra: Register.Alias,
     rhs_ra: Register.Alias,
+    rhs_bits: u7,
 ) !void {
     const gs: Register.GeneralSize = if (int_info.bits > 32) .doubleword else .word;
     const reg_bits: u7 = if (int_info.bits > 32) 64 else 32;
@@ -10095,12 +10121,40 @@ fn narrowShlSat(
         .unsigned => .lsrv(check_ra.general(gs), shifted_ra.general(gs), rhs_ra.general(gs)),
         .signed => .asrv(check_ra.general(gs), shifted_ra.general(gs), rhs_ra.general(gs)),
     });
+    // The instruction takes the amount modulo the size of the register: from there on nothing is left.
+    if (rhs_bits > std.math.log2_int(u7, reg_bits)) {
+        const rhs_gs: Register.GeneralSize = if (rhs_bits > 32) .doubleword else .word;
+        try isel.emit(.csel(shifted_ra.general(gs), shifted_ra.general(gs), Register.Alias.zr.general(gs), .lo));
+        try isel.emit(.subs(Register.Alias.zr.general(rhs_gs), rhs_ra.general(rhs_gs), .{ .immediate = reg_bits }));
+    }
     try isel.emit(.lslv(shifted_ra.general(gs), top_ra.general(gs), rhs_ra.general(gs)));
     if (k != 0) try isel.emit(.ubfm(top_ra.general(gs), lhs_ra.general(gs), .{
         .N = gs,
         .immr = @intCast(reg_bits - k),
         .imms = @intCast(bits - 1),
     }));
+}
+/// `amount_ra` = a shift amount of more than 64 bits, or all ones when it does not fit in 64.
+fn clampedAmount(isel: *Select, amount_ra: Register.Alias, amount: Air.Inst.Ref) !void {
+    const ty = isel.air.typeOf(amount, &isel.pt.zcu.intern_pool);
+    const amount_vi = try isel.use(amount);
+    const rest_ra = try isel.allocIntReg();
+    defer isel.freeReg(rest_ra);
+    try isel.emit(.csinv(amount_ra.x(), amount_ra.x(), .xzr, .eq));
+    try isel.emit(.subs(.xzr, rest_ra.x(), .{ .immediate = 0 }));
+    var offset = ty.abiSize(isel.pt.zcu);
+    while (offset > 0) {
+        offset -= 8;
+        var part_it = amount_vi.field(ty, offset, 8);
+        const part_vi = try part_it.only(isel);
+        const part_mat = try part_vi.?.matReg(isel);
+        try isel.emit(switch (offset) {
+            0 => .orr(amount_ra.x(), .xzr, .{ .register = part_mat.ra.x() }),
+            8 => .orr(rest_ra.x(), .xzr, .{ .register = part_mat.ra.x() }),
+            else => .orr(rest_ra.x(), rest_ra.x(), .{ .register = part_mat.ra.x() }),
+        });
+        try part_mat.finish(isel);
+    }
 }
 /// The largest integer width with a register part model (`Value.max_parts` 64 bit parts).
 const wide_int_max_bits = 1024;
@@ -10149,6 +10203,8 @@ const WideArg = union(enum) {
     address: Air.Inst.Ref,
     /// The integer `ref` of at most 64 bits, in a register.
     value: Air.Inst.Ref,
+    /// The shift amount `ref` of more than 64 bits, or all ones when it needs them.
+    clamped: Air.Inst.Ref,
     /// The 64 bit part at `offset` of the integer `ref` of 65...128 bits, in a register.
     part: struct { ref: Air.Inst.Ref, offset: u64 },
     imm: u64,
@@ -10187,6 +10243,7 @@ fn wideArgs(isel: *Select, res_vi: Value.Index, args: []const WideArg) !void {
             .result => try call.paramAddress(isel, res_vi, ra),
             .address => |ref| try call.paramAddress(isel, try isel.use(ref), ra),
             .value => |ref| try call.paramLiveOut(isel, try isel.use(ref), ra),
+            .clamped => |ref| try isel.clampedAmount(ra, ref),
             .part => |part| {
                 const vi = try isel.use(part.ref);
                 var part_it = vi.field(isel.air.typeOf(part.ref, ip), part.offset, 8);
@@ -10239,7 +10296,7 @@ fn wideShift(isel: *Select, res_vi: Value.Index, ty: ZigType, name: [*:0]const u
     try isel.wideArgs(res_vi, &.{
         .result,
         .{ .address = lhs },
-        .{ .value = amount },
+        if (isel.air.typeOf(amount, &isel.pt.zcu.intern_pool).intInfo(isel.pt.zcu).bits > 64) .{ .clamped = amount } else .{ .value = amount },
         .{ .imm = ty.intInfo(isel.pt.zcu).bits },
         .{ .imm = isel.wideSigned(ty) },
     });
@@ -13632,7 +13689,8 @@ pub const Value = struct {
                         }
                     },
                     .simple_type => |simple_type| switch (simple_type) {
-                        .f16, .f32, .f64, .f128, .c_longdouble => return isel.fail("Value.FieldPartIterator.next({f})", .{isel.fmtType(ty)}),
+                        // Like an integer: no part of a vector register is a value of its own.
+                        .f16, .f32, .f64, .f128, .c_longdouble => return error.PartStraddle,
                         .f80 => continue :type_key .{ .int_type = .{ .signedness = .unsigned, .bits = 80 } },
                         .usize,
                         .isize,
@@ -15910,7 +15968,7 @@ pub const CallAbiIterator = struct {
                     9...16 => {
                         const union_layout = ZigType.getUnionLayout(loaded_union, zcu);
                         var sizes: [2]u64 = @splat(0);
-                        {
+                        if (union_layout.tag_size != 0) {
                             const offset = union_layout.tagOffset();
                             const end = offset % 8 + union_layout.tag_size;
                             const part_index: usize = @intCast(offset / 8);

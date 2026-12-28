@@ -33,6 +33,8 @@ Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both
 - Without LLVM, converting an `f16` to an `f128` on x86-64 Windows gave 0. The
   compiler itself did this at compile time in such a build, so constants could be
   wrong as well.
+- ARM64 without LLVM: float `@mod` could overwrite values that live across it, and gave wrong results for `f16`; `<<|` by 32 or 64 bits and more did not saturate, and shift amounts of more than 64 bits did not compile; `@cVaArg` of `f16` and `f32` read the wrong bits; a 16-byte union without a tag and a one-element vector of `f128` crashed the compiler.
+- Windows without LLVM: `@mod` of `f128`, and of vectors of `f80`, passed wrong arguments.
 - Without LLVM, a function on x86-64 that ends in `unreachable` could crash the compiler.
 - Windows: several exports with one name crashed the linker. The strong one now
   wins over the weak ones, as elsewhere.

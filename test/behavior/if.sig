@@ -192,7 +192,6 @@ fn returnTrue() bool {
 
 test "if value shouldn't be load-elided if used later (structs)" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
 
     const Foo = struct { x: i32 };
 
@@ -212,7 +211,6 @@ test "if value shouldn't be load-elided if used later (structs)" {
 
 test "if value shouldn't be load-elided if used later (optionals)" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
 
     var a: ?i32 = 1;
     var b: ?i32 = 1;

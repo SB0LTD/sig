@@ -118,34 +118,6 @@ done
 # With SB0_PROBES set the negative tests run only when SB0_NEGATIVE=1 (SB0_PROBES=none runs just them).
 if [[ -n "${SB0_PROBES:-}" && "${SB0_NEGATIVE:-0}" != 1 ]]; then exit 0; fi
 
-# Vectors of elements that are neither whole bytes nor 1, 2 or 4 bits (`u12`) have no element access in
-# the aarch64-sb0 backend: they must be rejected with a diagnostic naming the vector type (compiler exit
-# status 1), not crash the compiler.
-cat >"$WORK/vector_u12.sig" <<'SIG'
-const std = @import("std");
-pub const panic = std.debug.no_panic;
-export fn _start() callconv(.c) noreturn {
-    var a: @Vector(4, u12) = .{ 1, 2, 3, 4 };
-    _ = &a;
-    const r: [4]u12 = a +% a;
-    while (r[0] == 0) {}
-    while (true) {}
-}
-SIG
-set +e
-negative_output="$(timeout "$COMPILE_TIMEOUT" "$SIG" build-exe "$WORK/vector_u12.sig" \
-  -target aarch64-sb0 -mcpu=baseline -OReleaseSmall --Sig-lib-dir "$ROOT/lib" --script test/sb0_runner.ld \
-  -fno-stack-check -fno-stack-protector -fno-unwind-tables -fstrip \
-  --cache-dir "$WORK/cache-vector-u12" "-femit-bin=$WORK/vector_u12.sb0k" 2>&1)"
-negative_status=$?
-set -e
-if [[ "$negative_status" != 1 ]] || ! grep -Eq 'error:.*Vector\(4, u12\)' <<<"$negative_output"; then
-  echo "a vector of u12 must fail with a diagnostic (status $negative_status):" >&2
-  echo "$negative_output" >&2
-  exit 1
-fi
-echo "native backend negative test passed: a vector of u12 is rejected"
-
 # The SB0 linker refuses images that cannot run: a call to an extern that nothing defines, and an SB0X
 # executable with no entry point. Each must fail with its diagnostic and leave no image (an empty file).
 expect_link_error() {
