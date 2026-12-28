@@ -13,6 +13,11 @@ Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both
   values in registers, repeated work removed, loops over arrays on vectors. LLVM
   stays the default. `SIG_OPTIMIZER=off` in the environment turns it off.
 
+### Fixed
+- Without LLVM, x86-64 multiplication of integers wider than 64 bits could miss
+  an overflow: `@mulWithOverflow` answered 0, `*|` did not saturate, and the
+  safety check of `*` stayed silent. The product itself was right.
+
 ## [0.7.1] — No more crash on machines with few processors
 
 A fix for 0.7.0. If you come from 0.6, your code needs edits first: they are
