@@ -8656,11 +8656,9 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         else => return isel.fail("too big {t} {f}", .{ air_tag, isel.fmtType(union_ty) }),
                     }
                 }
-                // The payload is copied in bulk, so we only need its address. Materialize
-                // the union's own address (extern/auto unions place the payload at
-                // offset 0, so the union address is the payload address) without
-                // decomposing the opaque payload into register parts.
-                assert(union_layout.payloadOffset() == 0);
+                // The payload is copied in bulk, so we only need its address, without
+                // decomposing the opaque payload into register parts. It lies after the tag
+                // when no payload needs a greater alignment than the tag.
                 try union_vi.value.defAddr(isel, union_ty, .{}) orelse break :unused;
 
                 try call.prepareReturn(isel);
@@ -8678,7 +8676,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                 const init_vi = try isel.use(extra.init);
                 try isel.movImmediate(.x2, init_vi.size(isel));
                 try call.paramAddress(isel, init_vi, .r1);
-                try call.paramAddress(isel, union_vi.value, .r0);
+                try call.paramFieldAddress(isel, union_vi.value, union_ty, union_layout.payloadOffset(), .r0);
                 try call.finishParams(isel);
             }
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;

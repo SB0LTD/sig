@@ -2370,3 +2370,31 @@ test "union with function body field" {
     try std.testing.expect(y.f == U.foo);
     y.f();
 }
+
+test "@unionInit of payloads that lie after the tag" {
+    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest; // TODO
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
+
+    const S = struct {
+        const Small = union(enum) { flag: bool, byte: u8, bytes: [5]u8 };
+        const Wide = union(enum(u32)) { a: u16 = 7, b: u32 = 9, c: [2]u32 = 11 };
+
+        fn doTheTest() !void {
+            var byte: u8 = 69;
+            var wide: u32 = 0x12345678;
+            _ = .{ &byte, &wide };
+            const small: Small = @unionInit(Small, "byte", byte);
+            try expect(small == .byte and small.byte == 69);
+            const bytes: Small = @unionInit(Small, "bytes", .{ byte, 1, 2, 3, byte });
+            try expect(bytes == .bytes and bytes.bytes[0] == 69 and bytes.bytes[3] == 3 and bytes.bytes[4] == 69);
+            const word: Wide = @unionInit(Wide, "b", wide);
+            try expect(@backingInt(@as(std.meta.Tag(Wide), word)) == 9 and word.b == 0x12345678);
+            const words: Wide = @unionInit(Wide, "c", .{ 1, wide });
+            try expect(@backingInt(@as(std.meta.Tag(Wide), words)) == 11 and words.c[0] == 1 and words.c[1] == 0x12345678);
+        }
+    };
+    try S.doTheTest();
+    try comptime S.doTheTest();
+}
