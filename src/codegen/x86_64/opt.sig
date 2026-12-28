@@ -373,6 +373,8 @@ const Sym = union(enum) {
     name: []const u8,
     /// Data the compiler makes from a type.
     lazy: InternPool.Index,
+    /// Code the compiler makes from a type.
+    lazy_code: InternPool.Index,
     /// This thread's own copy of a variable. "Called": finding it takes registers.
     tls: InternPool.Nav.Index,
 };
@@ -521,6 +523,7 @@ const Build = struct {
                 .uav => |u| u.val == y.uav.val and u.orig_ty == y.uav.orig_ty,
                 .name => |n| std.mem.eql(u8, n, y.name),
                 .lazy => |n| n == y.lazy,
+                .lazy_code => |n| n == y.lazy_code,
                 .tls => |n| n == y.tls,
             }) return @intCast(i);
         }
@@ -1072,6 +1075,21 @@ const Build = struct {
             b.f.call(r[0]).sse_clobber = 0;
         }
         return r[0];
+    }
+    fn tagName(b: *Build, i: Air.Inst.Index, ref: Air.Inst.Ref) Error!void {
+        const ty = b.cg.typeOf(ref);
+        const t = try b.one(ty);
+        const x = try b.resize(try b.get1(ref), t, b.num(ty).signed, .i64);
+        const s = try b.symbol(.{ .lazy_code = ty.toIntern() }, 0);
+        const id = b.f.insts[s].aux;
+        b.f.remove(s);
+        b.call_align = @max(b.call_align, 16);
+        const out = abi.getCAbiIntReturnRegs(.auto);
+        const r = try b.emitCall(.auto, id, none, &.{x}, &.{ir.Loc.gp(abi.getCAbiIntParamRegs(.auto)[0].enc())}, 0, &.{
+            .{ .loc = ir.Loc.gp(out[0].enc()), .off = 0, .ty = .i64 },
+            .{ .loc = ir.Loc.gp(out[1].enc()), .off = 8, .ty = .i64 },
+        });
+        try b.set(i, &r);
     }
     /// Whether an enum's value is one of those with a name.
     fn named(b: *Build, ref: Air.Inst.Ref) Error!V {
@@ -1719,6 +1737,28 @@ const Build = struct {
         try b.set(i, &.{try b.sel(t, r.o, lim, r.r)});
     }
 
+    fn shiftSaturate(b: *Build, i: Air.Inst.Index) Error!void {
+        const d = b.cg.air.instructions.items(.data)[@backingInt(i)].bin_op;
+        const ty = b.cg.typeOf(d.lhs);
+        const t = try b.one(ty);
+        const st = try b.one(b.cg.typeOf(d.rhs));
+        if (t.isVec()) return no("vector saturation");
+        const n = b.num(ty);
+        if (b.num(b.cg.typeOf(d.rhs)).signed) return no("signed shift");
+        const x = try b.get1(d.lhs);
+        const full = try b.get1(d.rhs);
+        // The amount may be anything here: from the width on, only zero stays.
+        const far = try b.cmp(.uge, st, full, try b.con(st, n.bits));
+        const y = try b.imm(.@"and", t, try b.resize(full, st, false, t), t.bits() - 1);
+        const w = try b.wrap(try b.bin(.shl, t, x, y), t, n);
+        const zero = try b.con(t, 0);
+        const lost = try b.cmp(.ne, t, try b.bin(if (n.signed) .sar else .shr, t, w, y), x);
+        const over = try b.bin(.@"or", .i8, lost, try b.bin(.@"and", .i8, far, try b.cmp(.ne, t, x, zero)));
+        const top = try b.con(t, if (n.signed) @bitCast((@as(u64, 1) << @intCast(n.bits - 1)) - 1) else ones(n.bits));
+        const lim = if (n.signed) try b.bin(.xor, t, try b.imm(.sar, t, x, t.bits() - 1), top) else top;
+        try b.set(i, &.{try b.sel(t, over, lim, w)});
+    }
+
     /// Leading zeros of a 64-bit value that is not zero, or of any with the instruction.
     fn countBits(b: *Build, i: Air.Inst.Index, op: ir.Op) Error!void {
         const d = b.cg.air.instructions.items(.data)[@backingInt(i)].ty_op;
@@ -2128,6 +2168,7 @@ const Build = struct {
             .add_sat => try b.saturate(i, .add),
             .sub_sat => try b.saturate(i, .sub),
             .mul_sat => try b.saturate(i, .mul),
+            .shl_sat => try b.shiftSaturate(i),
             .shl, .shl_exact => try b.shift(i, true),
             .shr, .shr_exact => try b.shift(i, false),
             .add_with_overflow, .sub_with_overflow, .mul_with_overflow, .shl_with_overflow => {
@@ -2305,6 +2346,7 @@ const Build = struct {
                 const w = try b.reverse(try b.resize(try b.get1(data.ty_op.operand), t, false, .i64));
                 try b.set(i, &.{try b.resize(try b.imm(down, .i64, w, 64 - @as(i64, n.bits)), .i64, false, t)});
             },
+            .tag_name => try b.tagName(i, data.un_op),
             .is_named_enum_value => try b.set(i, &.{try b.named(data.un_op)}),
             .legalize_vec_elem_val => {
                 const ty = cg.typeOf(data.bin_op.lhs);
@@ -2958,7 +3000,7 @@ const Sink = struct {
                     .nav => |x| .{ .nav = x },
                     .uav => |x| .{ .uav = x },
                     .lazy => |x| .{ .lazy_sym = .{ .kind = .const_data, .ty = x } },
-                    .name, .tls => return error.Unsupported,
+                    .name, .tls, .lazy_code => return error.Unsupported,
                 },
                 .mod = .{ .rm = .{ .size = .qword } },
             }),
@@ -3017,6 +3059,7 @@ const Sink = struct {
                 .nav => |x| try cg.asmImmediate(.{ ._, .call }, .{ .nav = .{ .index = x } }),
                 .name => |x| try cg.asmImmediate(.{ ._, .call }, .{ .extern_func = try cg.addString(x) }),
                 .tls => |x| try cg.asmRegisterMemory(.{ ._, .lea }, .rax, .{ .base = .{ .nav = x }, .mod = .{ .rm = .{ .size = .qword } } }),
+                .lazy_code => |x| try cg.asmImmediate(.{ ._, .call }, .{ .lazy_sym = .{ .kind = .code, .ty = x } }),
                 .uav, .lazy => return error.Unsupported,
             },
             .call_reg => try cg.asmRegister(.{ ._, .call }, r(m.a, .i64)),
