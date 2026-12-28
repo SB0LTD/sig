@@ -8,12 +8,12 @@ commit="$(tr -d ' \r\n' < "$(dirname "${BASH_SOURCE[0]}")/zpm.commit")"
 if [ "$(git -C "$dest" rev-parse HEAD 2>/dev/null || true)" != "$commit" ] || [ ! -f "$dest/src/opt/opt.sig" ]; then
   mkdir -p "$dest"
   git -C "$dest" init -q
-  # Only the optimizer's files; a commit's name also proves their content.
+  # Little more than the optimizer; a commit's name also proves its content.
   git -C "$dest" fetch -q --depth 1 --filter=blob:none https://github.com/SB0LTD/zpm.git "$commit"
   git -C "$dest" config remote.origin.url https://github.com/SB0LTD/zpm.git
   git -C "$dest" config remote.origin.promisor true
   git -C "$dest" config remote.origin.partialclonefilter blob:none
-  git -C "$dest" sparse-checkout set --no-cone /src/opt/
+  git -C "$dest" sparse-checkout set --cone src/opt
   git -C "$dest" -c advice.detachedHead=false checkout -q "$commit"
 fi
 test -f "$dest/src/opt/opt.sig"
