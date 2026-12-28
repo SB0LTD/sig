@@ -1,0 +1,18 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const Tag = @Enum(noreturn, .exhaustive, &.{}, &.{});
+const Tagged = @Union(.auto, Tag, &.{ "signed", "unsigned" }, &.{ i32, u32 }, &@splat(.{}));
+export fn entry() void {
+    const tagged: Tagged = undefined;
+    _ = tagged;
+}
+#}
+#update
+#check errors {
+test.sig:2:35: error: no field named 'signed' in enum 'test.Tag'
+test.sig:1:13: note: enum declared here
+#}

@@ -1,8 +1,9 @@
-#exe {
--Mroot=main.sig
+#sig build-exe {
+--name test
+-Mroot=test.sig
 #}
 
-#write main.sig {
+#write test.sig {
 const MyEnum = enum(u8) {
     foo = 1,
     bar = 2,
@@ -19,7 +20,7 @@ const io = std.Io.Threaded.global_single_threaded.io();
 1
 #}
 
-#write main.sig {
+#write test.sig {
 const MyEnum = enum(u8) {
     //foo = 1,
     bar = 2,
@@ -31,9 +32,8 @@ pub fn main() !void {
 const std = @import("std");
 const io = std.Io.Threaded.global_single_threaded.io();
 #}
-#update {
-remove enum field#}
+#update "remove enum field"
 #check errors {
-main.sig:7:68: error: enum 'main.MyEnum' has no member named 'foo'
-main.sig:1:16: note: enum declared here
+test.sig:7:68: error: enum 'test.MyEnum' has no member named 'foo'
+test.sig:1:16: note: enum declared here
 #}

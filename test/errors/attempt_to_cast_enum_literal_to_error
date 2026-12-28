@@ -1,0 +1,16 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry() void {
+    switch (error.Hi) {
+        .Hi => {},
+    }
+}
+#}
+#update
+#check errors {
+test.sig:3:10: error: expected type 'error{Hi}', found '@EnumLiteral()'
+#}

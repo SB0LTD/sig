@@ -1,0 +1,27 @@
+#require !incremental
+#require !windows
+#sig build-exe {
+--name test
+-Mroot=test.sig
+#}
+
+#write test.sig {
+pub fn main() void {
+    foo(false);
+    foo(true);
+}
+inline fn foo(b: bool) void {
+    if (b) @panic("oh no");
+}
+#}
+#update
+#check panic {
+thread ? panic: oh no
+test.sig:6:12: 0x? in foo (test*)
+    if (b) @panic("oh no");
+           ^
+test.sig:3:8: 0x? in main (test*)
+    foo(true);
+       ^
+...
+#}

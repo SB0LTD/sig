@@ -1,0 +1,29 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+comptime {
+    const c: [][]const u8 = &.{ "hello", "world" };
+    _ = c;
+}
+comptime {
+    const c: *[2][]const u8 = &.{ "hello", "world" };
+    _ = c;
+}
+const S = struct { a: u8 = 1, b: u32 = 2 };
+comptime {
+    const c: *S = &.{ .a = 2 };
+    _ = c;
+}
+#}
+#update
+#check errors {
+test.sig:2:29: error: expected type '[][]const u8', found '*const [2][]const u8'
+test.sig:2:29: note: cast discards const qualifier
+test.sig:6:31: error: expected type '*[2][]const u8', found '*const [2][]const u8'
+test.sig:6:31: note: cast discards const qualifier
+test.sig:11:19: error: expected type '*test.S', found '*const test.S'
+test.sig:11:19: note: cast discards const qualifier
+#}

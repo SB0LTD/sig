@@ -1,0 +1,21 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry() void {
+    const llamas1 = makeLlamas(5);
+    const llamas2 = makeLlamas(5);
+    _ = llamas1;
+    _ = llamas2;
+}
+
+fn makeLlamas(count: usize) [count]u8 {}
+#}
+#update
+#check errors {
+test.sig:8:30: error: unable to resolve comptime value
+test.sig:8:30: note: array length must be comptime-known
+test.sig:2:31: note: generic function instantiated here
+#}

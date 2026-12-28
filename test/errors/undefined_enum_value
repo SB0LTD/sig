@@ -1,0 +1,26 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const E = enum(u8) {
+    a = undefined,
+    b,
+};
+const U = union(enum(u8)) {
+    a: u32 = undefined,
+    b,
+};
+comptime {
+    _ = E.a;
+}
+comptime {
+    _ = U.a;
+}
+#}
+#update
+#check errors {
+test.sig:2:9: error: use of undefined value here causes illegal behavior
+test.sig:6:14: error: use of undefined value here causes illegal behavior
+#}

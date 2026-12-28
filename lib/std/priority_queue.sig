@@ -1,13 +1,14 @@
 const std = @import("std.sig");
 const Allocator = std.mem.Allocator;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const Order = std.math.Order;
 const testing = std.testing;
 const expect = testing.expect;
 const expectEqual = testing.expectEqual;
 const expectError = testing.expectError;
 
-/// Priority queue for storing generic data. Initialize with `init`.
+/// Priority queue for storing generic data. Initialize with `empty`.
+/// Use `initContext` when a context is needed for comparison.
 /// Provide `compareFn` that returns `Order.lt` when its second
 /// argument should get popped before its third argument,
 /// `Order.eq` if the arguments are of equal priority, or `Order.gt`
@@ -486,16 +487,16 @@ test "iterator" {
     const gpa = testing.allocator;
 
     var queue: MinHeap = .empty;
-    var map = std.AutoHashMap(u32, void).init(testing.allocator);
+    var map: std.AutoHashMap(u32, void) = .empty;
     defer {
         queue.deinit(gpa);
-        map.deinit();
+        map.deinit(gpa);
     }
 
     const items = [_]u32{ 54, 12, 7, 23, 25, 13 };
     for (items) |e| {
         _ = try queue.push(gpa, e);
-        try map.put(e, {});
+        try map.put(gpa, e, {});
     }
 
     var it = queue.iterator();

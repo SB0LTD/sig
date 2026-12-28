@@ -1,0 +1,24 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const std = @import("std");
+
+pub const DwarfSection = enum {
+    eh_frame,
+    eh_frame_hdr,
+};
+
+export fn entry() void {
+    const section = inline for (@typeInfo(DwarfSection).@"enum".field_names) |section_name| {
+        if (std.mem.eql(u8, section_name, "eh_frame")) break section_name;
+    };
+    _ = section;
+}
+#}
+#update
+#check errors {
+test.sig:9:28: error: incompatible types: '[:0]const u8' and 'void'
+#}

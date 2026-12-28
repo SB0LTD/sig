@@ -1,14 +1,20 @@
 const std = @import("std");
 
+pub const supports_skip_non_native = true;
+
 pub fn build(b: *std.Build) void {
+    const skip_non_native = b.option(bool, "skip_non_native", "Skip non-native targets") orelse false;
+
     const test_step = b.step("test", "Test it");
-    b.default_step = test_step;
+    b.setDefaultStep(test_step);
 
     const target = b.resolveTargetQuery(.{
         .cpu_arch = .x86_64,
         .os_tag = .windows,
         .abi = .gnu,
     });
+
+    if (skip_non_native and !std.sig.target.isNative(&target.query, &target.result, &b.graph.host.result)) return;
 
     const generated_h_step = b.addWriteFile("generated.h", "#define GENERATED_DEFINE \"foo\"");
 

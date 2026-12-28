@@ -1,0 +1,12 @@
+#sig build-exe {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+pub fn (main) void {}
+#}
+#update
+#check errors {
+test.sig:1:5: error: missing function name
+#}

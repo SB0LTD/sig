@@ -37,6 +37,15 @@ const Build_Context = struct {
 
 // ── Helper functions (replicated from tools/sig_build/main.sig) ─────────
 
+fn logLevel(value: ?[]const u8) []const u8 {
+    const v = value orelse return "err";
+    for ([_][]const u8{ "err", "warn", "info", "debug" }) |name| {
+        if (std.mem.eql(u8, v, name)) return name;
+    }
+    if (v.len == 0 or std.mem.eql(u8, v, "true")) return "debug";
+    return "err";
+}
+
 fn boolStr(val: bool) []const u8 {
     return if (val) "true" else "false";
 }
@@ -101,7 +110,7 @@ fn generateBuildOptionsToBuffer(
     const llvm_has_xtensa = if (have_llvm) optBool(&build_ctx.options, "llvm-has-xtensa", false) else false;
     const debug_gpa = optBool(&build_ctx.options, "debug-allocator", false);
     const enable_debug_extensions = optBool(&build_ctx.options, "debug-extensions", false);
-    const enable_logging = optBool(&build_ctx.options, "log", false);
+    const log_level = logLevel(build_ctx.options.getValue("log"));
     const enable_link_snapshots = optBool(&build_ctx.options, "link-snapshot", false);
     const enable_tracy = optBool(&build_ctx.options, "tracy", false);
     const enable_tracy_callstack = optBool(&build_ctx.options, "tracy-callstack", false);
@@ -153,7 +162,7 @@ fn generateBuildOptionsToBuffer(
         \\    .build = "{s}",
         \\}};
         \\pub const enable_debug_extensions: bool = {s};
-        \\pub const enable_logging: bool = {s};
+        \\pub const log_level: @import("std").log.Level = .{s};
         \\pub const enable_link_snapshots: bool = {s};
         \\pub const enable_tracy: bool = {s};
         \\pub const enable_tracy_callstack: bool = {s};
@@ -204,7 +213,7 @@ fn generateBuildOptionsToBuffer(
         semver_pre,
         semver_build,
         boolStr(enable_debug_extensions),
-        boolStr(enable_logging),
+        log_level,
         boolStr(enable_link_snapshots),
         boolStr(enable_tracy),
         boolStr(enable_tracy_callstack),
@@ -300,7 +309,7 @@ test "generateBuildOptions: default release config" {
     try testing.expect(std.mem.indexOf(u8, output, "pub const skip_non_native: bool = false;") != null);
     try testing.expect(std.mem.indexOf(u8, output, "pub const debug_gpa: bool = false;") != null);
     try testing.expect(std.mem.indexOf(u8, output, "pub const enable_tracy: bool = false;") != null);
-    try testing.expect(std.mem.indexOf(u8, output, "pub const enable_logging: bool = false;") != null);
+    try testing.expect(std.mem.indexOf(u8, output, "pub const log_level: @import(\"std\").log.Level = .err;") != null);
     try testing.expect(std.mem.indexOf(u8, output, "pub const value_tracing: bool = false;") != null);
 
     // mem_leak_frames should be 0 for release
@@ -346,7 +355,7 @@ test "generateBuildOptions: debug config with all flags enabled" {
     try testing.expect(std.mem.indexOf(u8, output, "pub const skip_non_native: bool = true;") != null);
     try testing.expect(std.mem.indexOf(u8, output, "pub const debug_gpa: bool = true;") != null);
     try testing.expect(std.mem.indexOf(u8, output, "pub const enable_debug_extensions: bool = true;") != null);
-    try testing.expect(std.mem.indexOf(u8, output, "pub const enable_logging: bool = true;") != null);
+    try testing.expect(std.mem.indexOf(u8, output, "pub const log_level: @import(\"std\").log.Level = .debug;") != null);
     try testing.expect(std.mem.indexOf(u8, output, "pub const enable_link_snapshots: bool = true;") != null);
     try testing.expect(std.mem.indexOf(u8, output, "pub const enable_tracy: bool = true;") != null);
     try testing.expect(std.mem.indexOf(u8, output, "pub const enable_tracy_callstack: bool = true;") != null);
@@ -422,7 +431,7 @@ test "generateBuildOptions: output matches real options.sig format" {
     try testing.expect(std.mem.indexOf(u8, output, "pub const version: [:0]const u8 = \"0.16.0-dev.3083+e4e2b7da1\";") != null);
     try testing.expect(std.mem.indexOf(u8, output, "pub const sig_version: [:0]const u8 = \"0.0.3-dev\";") != null);
     try testing.expect(std.mem.indexOf(u8, output, "pub const enable_debug_extensions: bool = true;") != null);
-    try testing.expect(std.mem.indexOf(u8, output, "pub const enable_logging: bool = true;") != null);
+    try testing.expect(std.mem.indexOf(u8, output, "pub const log_level: @import(\"std\").log.Level = .debug;") != null);
     try testing.expect(std.mem.indexOf(u8, output, "pub const enable_link_snapshots: bool = false;") != null);
     try testing.expect(std.mem.indexOf(u8, output, "pub const tracy_callstack_depth: u32 = 10;") != null);
     try testing.expect(std.mem.indexOf(u8, output, "pub const dev: @\"src.dev.Env\" = .full;") != null);

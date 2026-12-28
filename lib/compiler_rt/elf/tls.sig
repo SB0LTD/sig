@@ -12,7 +12,7 @@
 const builtin = @import("builtin");
 const std = @import("std");
 const elf = std.elf;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const native_arch = builtin.cpu.arch;
 const linux = std.os.linux;
 const page_size_min = std.heap.page_size_min;
@@ -29,16 +29,24 @@ comptime {
     // function for the GD and LD models. This function is unlikely to actually be used, since the
     // linker should be able to relax every TLS access to the LE model and therefore eliminate all
     // calls to this function, but that isn't guaranteed.
-    if (native_arch == .s390x)
-        symbol(&__tls_get_offset, "__tls_get_offset")
-    else
+    if (native_arch == .s390x) {
+        symbol(&__tls_get_offset, "__tls_get_offset");
+    } else {
         symbol(&__tls_get_addr, "__tls_get_addr");
+        if (native_arch == .m68k) {
+            symbol(&__m68k_read_tp, "__m68k_read_tp");
+        }
+        if (native_arch == .x86) {
+            symbol(&___tls_get_addr, "___tls_get_addr");
+        }
+    }
 }
 
 /// Represents an ELF TLS variant.
 ///
-/// In all variants, the TP and the TLS blocks must be aligned to the `p_align` value in the
-/// `PT.TLS` ELF program header. Everything else has natural alignment.
+/// In all variants, TLS blocks must be aligned to the `p_align` value in the `PT.TLS` ELF program
+/// header. The TP is usually similarly aligned, with one particular exception for the modified
+/// Variant I noted below. Everything else has natural alignment.
 ///
 /// The location of the DTV does not actually matter. For simplicity, we put it in the TLS area, but
 /// there is no actual ABI requirement that it reside there.
@@ -64,7 +72,8 @@ const Variant = enum {
     ///                               `-- The TP register points here (*inside* the TLS blocks).
     ///
     /// The offset from the start of the TLS blocks to the TP register is `current_tp_offset`. It
-    /// may be zero, in which case the TP register points to the start of the TLS blocks.
+    /// may be zero, in which case the TP register points to the end of the ABI TCB, which is
+    /// usually the start of the TLS blocks, but see `blocksGap`.
     ///
     /// The first (and only) word in the ABI TCB points to the DTV.
     I_modified,
@@ -81,7 +90,7 @@ const Variant = enum {
 
 const current_variant: Variant = switch (native_arch) {
     .aarch64,
-    .aarch64_be,
+    .aarch64be,
     .alpha,
     .arc,
     .arceb,
@@ -103,8 +112,22 @@ const current_variant: Variant = switch (native_arch) {
     .m68k,
     .mips,
     .mipsel,
+    .mipsf32,
+    .mipsf32el,
+    .mipsf64,
+    .mipsf64el,
+    .mipsf64n8,
+    .mipsf64n8el,
+    .mipsn8,
+    .mipsn8el,
+    .mipsr6,
+    .mipsr6el,
     .mips64,
     .mips64el,
+    .mips64n8,
+    .mips64n8el,
+    .mips64r6,
+    .mips64r6el,
     .or1k,
     .powerpc,
     .powerpcle,
@@ -128,8 +151,22 @@ const current_tp_offset = switch (native_arch) {
     .m68k,
     .mips,
     .mipsel,
+    .mipsf32,
+    .mipsf32el,
+    .mipsf64,
+    .mipsf64el,
+    .mipsf64n8,
+    .mipsf64n8el,
+    .mipsn8,
+    .mipsn8el,
+    .mipsr6,
+    .mipsr6el,
     .mips64,
     .mips64el,
+    .mips64n8,
+    .mips64n8el,
+    .mips64r6,
+    .mips64r6el,
     .powerpc,
     .powerpcle,
     .powerpc64,
@@ -138,13 +175,41 @@ const current_tp_offset = switch (native_arch) {
     else => 0,
 };
 
+/// Only used by the modified Variant I. Calculates the number of padding bytes between the end of
+/// the ABI TCB and the start of the TLS blocks.
+///
+/// Inline because TLS is not set up yet.
+inline fn blocksGap(alignment: usize) usize {
+    return switch (native_arch) {
+        // https://git.musl-libc.org/cgit/musl/commit/?id=de5536d827114ebc6b6db7800216610385663ad2
+        //
+        // This is arguably a binutils bug, but I guess we all just have to live with it now.
+        .or1k => alignForward(16, alignment) - 16,
+        else => 0,
+    };
+}
+
 /// Usually only used by the modified Variant I.
 const current_dtv_offset = switch (native_arch) {
     .m68k,
     .mips,
     .mipsel,
+    .mipsf32,
+    .mipsf32el,
+    .mipsf64,
+    .mipsf64el,
+    .mipsf64n8,
+    .mipsf64n8el,
+    .mipsn8,
+    .mipsn8el,
+    .mipsr6,
+    .mipsr6el,
     .mips64,
     .mips64el,
+    .mips64n8,
+    .mips64n8el,
+    .mips64r6,
+    .mips64r6el,
     .powerpc,
     .powerpcle,
     .powerpc64,
@@ -158,30 +223,12 @@ const current_dtv_offset = switch (native_arch) {
 
 /// Per-thread storage for the ELF TLS ABI.
 const AbiTcb = switch (current_variant) {
-    .I_original, .I_modified => switch (native_arch) {
-        .aarch64,
-        .aarch64_be,
-        .alpha,
-        .arm,
-        .armeb,
-        .hppa,
-        .microblaze,
-        .microblazeel,
-        .sh,
-        .sheb,
-        .thumb,
-        .thumbeb,
-        .xtensa,
-        .xtensaeb,
-        => extern struct {
-            /// This is offset by `current_dtv_offset`.
-            dtv: usize,
-            _reserved: ?*anyopaque,
-        },
-        else => extern struct {
-            /// This is offset by `current_dtv_offset`.
-            dtv: usize,
-        },
+    .I_original => extern struct {
+        dtv: usize,
+        _reserved: ?*anyopaque,
+    },
+    .I_modified => extern struct {
+        dtv: usize,
     },
     .II => extern struct {
         /// This is self-referential.
@@ -208,8 +255,6 @@ const Dtv = extern struct {
 var __zig_elf_static_tls: extern struct {
     size: usize,
     alignment: usize,
-    /// Only used on the 32-bit x86 architecture (not x86_64, nor x32).
-    gdt_entry_number: usize,
 } = undefined;
 
 var area_info: struct {
@@ -240,8 +285,11 @@ fn setThreadPointer(addr: usize) void {
 
     switch (native_arch) {
         .x86 => {
+            const gdt_sel = asm volatile ("movw %%gs, %[sel]"
+                : [sel] "=r" (-> u16),
+            );
             var user_desc: linux.user_desc = .{
-                .entry_number = __zig_elf_static_tls.gdt_entry_number,
+                .entry_number = if (gdt_sel == 0) @bitCast(@as(i32, -1)) else gdt_sel >> 3,
                 .base_addr = addr,
                 .limit = 0xfffff,
                 .flags = .{
@@ -253,23 +301,19 @@ fn setThreadPointer(addr: usize) void {
                     .useable = 1,
                 },
             };
-            const rc = @call(.always_inline, linux.syscall1, .{ .set_thread_area, @intFromPtr(&user_desc) });
-            assert(rc == 0);
+            assert(@call(.always_inline, linux.syscall1, .{ .set_thread_area, @intFromPtr(&user_desc) }) == 0);
 
-            const gdt_entry_number = user_desc.entry_number;
-            // We have to keep track of our slot as it's also needed for clone()
-            __zig_elf_static_tls.gdt_entry_number = gdt_entry_number;
             // Update the %gs selector
             asm volatile ("movl %[gs_val], %%gs"
                 :
-                : [gs_val] "r" (gdt_entry_number << 3 | 3),
+                : [gs_val] "r" ((user_desc.entry_number << 3) | 3),
             );
         },
         .x86_64 => {
             const rc = @call(.always_inline, linux.syscall2, .{ .arch_prctl, linux.ARCH.SET_FS, addr });
             assert(rc == 0);
         },
-        .aarch64, .aarch64_be => {
+        .aarch64, .aarch64be => {
             asm volatile (
                 \\ msr tpidr_el0, %[addr]
                 :
@@ -295,10 +339,6 @@ fn setThreadPointer(addr: usize) void {
         },
         .arm, .armeb, .thumb, .thumbeb => {
             const rc = @call(.always_inline, linux.syscall1, .{ .set_tls, addr });
-            assert(rc == 0);
-        },
-        .m68k => {
-            const rc = @call(.always_inline, linux.syscall1, .{ .set_thread_area, addr });
             assert(rc == 0);
         },
         .hexagon => {
@@ -330,7 +370,27 @@ fn setThreadPointer(addr: usize) void {
                 : [addr] "r" (addr),
             );
         },
-        .csky, .mips, .mipsel, .mips64, .mips64el => {
+        .csky,
+        .m68k,
+        .mips,
+        .mipsel,
+        .mipsf32,
+        .mipsf32el,
+        .mipsf64,
+        .mipsf64el,
+        .mipsf64n8,
+        .mipsf64n8el,
+        .mipsn8,
+        .mipsn8el,
+        .mipsr6,
+        .mipsr6el,
+        .mips64,
+        .mips64el,
+        .mips64n8,
+        .mips64n8el,
+        .mips64r6,
+        .mips64r6el,
+        => {
             const rc = @call(.always_inline, linux.syscall1, .{ .set_thread_area, addr });
             assert(rc == 0);
         },
@@ -402,7 +462,7 @@ fn getThreadPointer() usize {
     @disableInstrumentation();
 
     return switch (native_arch) {
-        .aarch64, .aarch64_be => asm (
+        .aarch64, .aarch64be => asm (
             \\ mrs %[ret], tpidr_el0
             : [ret] "=r" (-> usize),
         ),
@@ -414,10 +474,7 @@ fn getThreadPointer() usize {
             \\ mov %[ret], r25
             : [ret] "=r" (-> usize),
         ),
-        .arm, .armeb, .thumb, .thumbeb => asm (
-            \\ mrc p15, 0, %[ret], c13, c0, 3
-            : [ret] "=r" (-> usize),
-        ),
+        .arm, .armeb, .thumb, .thumbeb => @as(*const fn () callconv(.c) usize, @ptrCast(&@import("../arm.sig").__aeabi_read_tp))(),
         .csky => asm (
             \\ mov %[ret], r31
             : [ret] "=r" (-> usize),
@@ -434,8 +491,26 @@ fn getThreadPointer() usize {
             \\ move %[ret], $tp
             : [ret] "=r" (-> usize),
         ),
-        .m68k => linux.syscall0(.get_thread_area),
-        .mips, .mipsel, .mips64, .mips64el => asm (
+        .m68k => @call(.always_inline, linux.syscall0, .{.get_thread_area}),
+        .mips,
+        .mipsel,
+        .mipsf32,
+        .mipsf32el,
+        .mipsf64,
+        .mipsf64el,
+        .mipsf64n8,
+        .mipsf64n8el,
+        .mipsn8,
+        .mipsn8el,
+        .mipsr6,
+        .mipsr6el,
+        .mips64,
+        .mips64el,
+        .mips64n8,
+        .mips64n8el,
+        .mips64r6,
+        .mips64r6el,
+        => asm (
             \\ rdhwr %[ret], $29
             : [ret] "=r" (-> usize),
         ),
@@ -517,7 +592,7 @@ fn computeAreaDesc(phdrs: []elf.ElfN.Phdr) void {
     var block_size: usize = undefined;
 
     if (tls_phdr) |phdr| {
-        align_factor = phdr.@"align";
+        align_factor = @max(phdr.@"align", 1);
 
         // The effective size in memory is represented by `memsz`; the length of the data stored
         // in the `PT.TLS` segment is `filesz` and may be less than the former.
@@ -559,16 +634,18 @@ fn computeAreaDesc(phdrs: []elf.ElfN.Phdr) void {
             var l: usize = 0;
             dtv_offset = l;
             l += @sizeOf(Dtv);
-            // In this variant, the TLS blocks must begin immediately after the end of the ABI TCB,
-            // with the TP pointing to the beginning of the TLS blocks. Add padding so that the TP
-            // (`abi_tcb_offset`) is aligned to `align_factor` and the `ZigTcb` structure can be
-            // found by subtracting `@sizeOf(AbiTcb) + @sizeOf(ZigTcb)` from the TP.
-            const delta = (l + @sizeOf(ZigTcb) + @sizeOf(AbiTcb)) & (align_factor - 1);
+            // In this variant, the TLS blocks begin `blocksGap()` bytes (usually zero) after the
+            // end of the ABI TCB. Add padding so that the TLS blocks are aligned to `align_factor`
+            // and the `ZigTcb` structure can be found by subtracting
+            // `@sizeOf(AbiTcb) + @sizeOf(ZigTcb)` from the end of the ABI TCB.
+            const gap = blocksGap(align_factor);
+            const delta = (l + @sizeOf(ZigTcb) + @sizeOf(AbiTcb) + gap) & (align_factor - 1);
             if (delta > 0)
                 l += align_factor - delta;
             l += @sizeOf(ZigTcb);
             abi_tcb_offset = l;
             l += @sizeOf(AbiTcb);
+            l += gap;
             block_offset = l;
             l += block_size;
             break :blk l;
@@ -594,7 +671,6 @@ fn computeAreaDesc(phdrs: []elf.ElfN.Phdr) void {
     __zig_elf_static_tls = .{
         .size = area_size,
         .alignment = align_factor,
-        .gdt_entry_number = @as(usize, @bitCast(@as(isize, -1))),
     };
 
     area_info = .{
@@ -659,7 +735,8 @@ fn __zig_elf_static_tls_fill(area: [*]u8) callconv(.c) usize {
     // the pointer arithmetic involving the TP is done with wrapping semantics.
     return @intFromPtr(area) +% switch (current_variant) {
         .I_original, .II => area_info.abi_tcb.offset,
-        .I_modified => area_info.block.offset +% current_tp_offset,
+        // This expression must account for the `blocksGap() != 0` possibility.
+        .I_modified => area_info.abi_tcb.offset +% @sizeOf(AbiTcb) +% current_tp_offset,
     };
 }
 
@@ -738,6 +815,12 @@ inline fn mmap(length: usize) usize {
     }
 }
 
+fn __m68k_read_tp() callconv(.c) ?*anyopaque {
+    comptime assert(native_arch == .m68k);
+
+    return @ptrFromInt(getThreadPointer());
+}
+
 const TlsIndex = switch (native_arch) {
     .x86_64 => extern struct { module: u64, offset: u64 }, // Even for x32...
     else => extern struct { module: usize, offset: usize }, // ...but not MIPS N32!
@@ -748,14 +831,29 @@ fn __tls_get_addr(ti: *const TlsIndex) callconv(.c) *anyopaque {
 
     assert(ti.module == 1); // The executable's module ID is always 1
     const tp = getThreadPointer();
-    const block: [*]u8 = switch (current_variant) {
-        .I_original => @ptrFromInt(tp -% area_info.abi_tcb.offset +% area_info.block.offset),
-        .I_modified => @ptrFromInt(tp -% current_tp_offset),
+    const block = switch (current_variant) {
+        .I_original => tp -% area_info.abi_tcb.offset +% area_info.block.offset,
+        // For `blocksGap() != 0`, this intentionally computes the end of the ABI TCB rather than
+        // the beginning of the TLS blocks. The linker will include the `blocksGap()` in the offset
+        // written into `ti.offset`.
+        .I_modified => tp -% current_tp_offset,
         // The `.I_original` approach would also work for `.II`, but there is an
         // alternative strategy which is one less operation:
-        .II => @ptrFromInt(tp -% area_info.block.size),
+        .II => tp -% area_info.abi_tcb.offset,
     };
-    return block[@intCast(ti.offset)..];
+    return @ptrFromInt(block +% current_dtv_offset +% @as(usize, @intCast(ti.offset)));
+}
+
+fn ___tls_get_addr() callconv(.naked) noreturn {
+    comptime assert(native_arch == .x86);
+
+    // We receive the `TlsIndex` pointer in eax.
+    comptime assert(@sizeOf(AbiTcb) + @sizeOf(ZigTcb) + @offsetOf(Dtv, "tls_block") == 12);
+    asm volatile (
+        \\ mov 4(%%eax), %%eax
+        \\ add %%gs:12, %%eax
+        \\ ret
+    );
 }
 
 fn __tls_get_offset() callconv(.naked) noreturn {
@@ -765,10 +863,10 @@ fn __tls_get_offset() callconv(.naked) noreturn {
     asm volatile (
         \\ la %%r1, 0(%%r12, %%r2)
         \\ lg %%r2, 8(%%r1)
-        \\ lgrl %%r0, %[block_size]
+        \\ lgrl %%r0, %[abi_tcb_offset]
         \\ sgr %%r2, %%r0
         \\ br %%r14
         :
-        : [block_size] "s" (&area_info.block.size),
+        : [abi_tcb_offset] "s" (&area_info.abi_tcb.offset),
     );
 }

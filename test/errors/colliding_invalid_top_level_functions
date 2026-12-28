@@ -1,0 +1,15 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+fn func() void {}
+fn func() void {}
+#}
+#update
+#check errors {
+test.sig:1:4: error: duplicate struct member name 'func'
+test.sig:2:4: note: duplicate name here
+test.sig:1:1: note: struct declared here
+#}

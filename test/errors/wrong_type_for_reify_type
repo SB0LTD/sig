@@ -1,0 +1,32 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entryI() void {
+    _ = @Int(0, 0);
+}
+
+export fn entryE() void {
+    _ = @Enum(0, 0, 0, 0);
+}
+
+export fn entryS() void {
+    _ = @Struct(0, 0, &.{}, &.{}, &.{});
+}
+
+export fn entryU() void {
+    _ = @Union(0, 0, &.{}, &.{}, &.{});
+}
+#}
+#update
+#check errors {
+test.sig:2:14: error: expected type 'lang.Signedness', found 'comptime_int'
+lib/std/**.sig:?:?: note: enum declared here
+test.sig:6:15: error: expected type 'type', found 'comptime_int'
+test.sig:10:17: error: expected type 'lang.Type.ContainerLayout', found 'comptime_int'
+lib/std/**.sig:?:?: note: enum declared here
+test.sig:14:16: error: expected type 'lang.Type.ContainerLayout', found 'comptime_int'
+lib/std/**.sig:?:?: note: enum declared here
+#}

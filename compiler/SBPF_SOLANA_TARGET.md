@@ -328,8 +328,8 @@ noted here for separate review:
    (`ole32`, `uuid`, `advapi32`, `shell32`, `oleaut32`, `psapi`) alongside
    `ntdll`/`ws2_32`/`version`.
 
-On this host the vendored LLVM 22 closure is selected with
-`-Dllvm-prefix=…\.build\llvm-22-windows` (no `llvm-config` needed).
+On this host the vendored LLVM 23 closure is selected with
+`-Dllvm-prefix=…\.build\llvm-23-windows` (no `llvm-config` needed).
 
 ## Version bump
 

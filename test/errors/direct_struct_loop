@@ -1,0 +1,17 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const A = struct {
+    a: A,
+};
+export fn entry() usize {
+    return @sizeOf(A);
+}
+#}
+#update
+#check errors {
+test.sig:2:8: error: type 'test.A' depends on itself for field declared here
+#}

@@ -1,6 +1,6 @@
 $TARGET = "x86_64-windows-gnu"
 $MCPU = "baseline"
-$PREFIX_PATH = "$($Env:USERPROFILE)\deps\zig+llvm+lld+clang-$TARGET-0.17.0-dev.203+073889523"
+$PREFIX_PATH = "$($Env:USERPROFILE)\deps\zig+llvm+lld+clang-$TARGET-0.18.0-dev.92+1e1964473"
 $ZIG = "$PREFIX_PATH\bin\zig.exe"
 $ZSF_MAX_RSS = if ($Env:ZSF_MAX_RSS) { $Env:ZSF_MAX_RSS } else { 0 }
 
@@ -52,6 +52,7 @@ stage3-debug\bin\zig.exe build install test docs `
   --prefix stage4-debug `
   --search-prefix "$PREFIX_PATH" `
   --test-timeout 30m `
+  -Dtest-runner-no-batch `
   -Dversion-string="$(stage3-debug\bin\zig.exe version)" `
   -Dtarget="$TARGET" `
   -Dcpu="$MCPU" `
@@ -68,7 +69,7 @@ CheckLastExitCode
 Write-Output "Build x86_64-windows-msvc behavior tests using the C backend..."
 stage3-debug\bin\zig.exe build-obj `
   -ofmt=c `
-  -OReleaseSmall `
+  -Osmall `
   --name compiler_rt `
   -femit-bin="compiler_rt-x86_64-windows-msvc.c" `
   -target x86_64-windows-msvc `

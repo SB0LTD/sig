@@ -1,0 +1,10 @@
+#sig build-obj {
+--name test
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn foo() align(1) void {}
+#}
+#update
+#check errors

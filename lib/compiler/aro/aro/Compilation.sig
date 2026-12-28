@@ -82,7 +82,8 @@ pub const Environment = struct {
             std.debug.assert(@field(env, field_name) == null);
 
             var env_var_buf: [field_name.len]u8 = undefined;
-            const env_var_name = std.ascii.upperString(&env_var_buf, field_name);
+            const env_var_name = env_var_buf[0..field_name.len];
+            std.ascii.upperString(env_var_name, field_name);
             @field(env, field_name) = environ_map.get(env_var_name);
         }
         return env;
@@ -140,7 +141,7 @@ io: Io,
 cwd: std.Io.Dir,
 diagnostics: *Diagnostics,
 
-sources: std.StringArrayHashMapUnmanaged(Source) = .empty,
+sources: std.array_hash_map.String(Source) = .empty,
 source_aliases: std.ArrayList(Source) = .empty,
 /// Allocated into `gpa`, but keys are externally managed.
 search_path: std.ArrayList(Include) = .empty,
@@ -159,7 +160,7 @@ builtins: Builtins = .{},
 string_interner: StringInterner = .{},
 interner: Interner = .{},
 type_store: TypeStore = .{},
-pragma_handlers: std.StringArrayHashMapUnmanaged(*Pragma) = .empty,
+pragma_handlers: std.array_hash_map.String(*Pragma) = .empty,
 /// If this is not null, the directory containing the specified Source will be searched for includes
 /// Used by MS extensions which allow searching for includes relative to the directory of the main source file.
 ms_cwd_source_id: ?Source.Id = null,
@@ -287,7 +288,7 @@ fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
     const gnuc_version = comp.langopts.gnuc_version orelse comp.langopts.emulate.defaultGccVersion();
     if (gnuc_version > 0) {
         try w.print("#define __GNUC__ {d}\n", .{gnuc_version / 10_000});
-        try w.print("#define __GNUC_MINOR__ {d}\n", .{gnuc_version / 100 % 100});
+        try w.print("#define __GNUC_MINOR__ {d}\n", .{(gnuc_version / 100) % 100});
         try w.print("#define __GNUC_PATCHLEVEL__ {d}\n", .{gnuc_version % 100});
     }
 
@@ -675,7 +676,6 @@ fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
                 .{ .amx_fp8, "__AMX_FP8__" },
                 .{ .amx_movrs, "__AMX_MOVRS__" },
                 .{ .amx_avx512, "__AMX_AVX512__" },
-                .{ .amx_tf32, "__AMX_TF32__" },
                 .{ .cmpccxadd, "__CMPCCXADD__" },
                 .{ .raoint, "__RAOINT__" },
                 .{ .avxifma, "__AVXIFMA__" },
@@ -728,10 +728,6 @@ fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
 
             if (target.cpu.hasAll(.x86, &.{ .egpr, .push2pop2, .ppx, .ndd, .ccmp, .nf, .cf, .zu })) {
                 try define(w, "__APX_F__");
-            }
-
-            if (target.cpu.hasAll(.x86, &.{ .egpr, .inline_asm_use_gpr32 })) {
-                try define(w, "__APX_INLINE_ASM_USE_GPR32__");
             }
 
             if (target.cpu.has(.x86, .cx8)) {
@@ -797,23 +793,12 @@ fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
             if (target.cpu.model.llvm_name) |name| {
                 try w.print("#define _MIPS_ARCH \"{s}\"\n", .{name});
                 var buf: [16]u8 = undefined;
-                const upper = std.ascii.upperString(&buf, name);
+                const upper = buf[0..name.len];
+                std.ascii.upperString(upper, name);
                 try w.print("#define _MIPS_ARCH_{s} 1\n", .{upper});
             }
 
-            if (!target.cpu.has(.mips, .noabicalls)) {
-                try define(w, "__mips_abicalls");
-                if (target.os.tag.isBSD()) {
-                    try define(w, "__ABICALLS__");
-                }
-            }
-
-            if (target.cpu.has(.mips, .soft_float)) {
-                try define(w, "__mips_soft_float");
-            } else {
-                try define(w, "__mips_hard_float");
-            }
-            if (target.cpu.has(.mips, .single_float)) {
+            if (target.cpu.has(.mips, .fpu_s) and !target.cpu.has(.mips, .fpu_d)) {
                 try define(w, "__mips_single_float");
             }
             {
@@ -824,14 +809,11 @@ fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
                 };
                 try w.print("#define __mips_fpr {d}\n", .{fpr});
                 const fpset: u8 = if (target.defaultMipsFpMode() == .fp64 or
-                    target.cpu.has(.mips, .single_float)) 32 else 16;
+                    (target.cpu.has(.mips, .fpu_s) and !target.cpu.has(.mips, .fpu_d))) 32 else 16;
                 try w.print("#define _MIPS_FPSET {d}\n", .{fpset});
-                const spfpset: u8 = if (target.cpu.has(.mips, .nooddspreg) or
-                    target.defaultMipsFpMode() == .fpxx) 16 else 32;
+                const spfpset: u8 = if (target.defaultMipsFpMode() == .fpxx) 16 else 32;
                 try w.print("#define _MIPS_SPFPSET {d}\n", .{spfpset});
             }
-            if (target.cpu.has(.mips, .mips16)) try define(w, "__mips16");
-            if (target.cpu.has(.mips, .micromips)) try define(w, "__mips_micromips");
             if (target.cpu.has(.mips, .nan2008)) try define(w, "__mips_nan2008");
             if (target.cpu.has(.mips, .abs2008)) try define(w, "__mips_abs2008");
             if (target.cpu.has(.mips, .dspr3)) {
@@ -919,7 +901,7 @@ fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
                 }
             }
 
-            if (target.cpu.has(.arm, .thumb2) or target.cpu.has(.arm, .thumb_mode)) {
+            if (target.cpu.has(.arm, .thumb2) or target.cpu.arch.isThumb()) {
                 try define(w, "__thumb__");
             }
             // ARM ISA means we are not M profile
@@ -963,7 +945,7 @@ fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
                 try define(w, "__ARM_ARCH_EXT_IDIV__");
             }
             var sat = false;
-            if (arm_version == 6 and !target.cpu.has(.arm, .mclass) or arm_version > 6) {
+            if ((arm_version == 6 and !target.cpu.has(.arm, .mclass)) or arm_version > 6) {
                 try define(w, "__ARM_FEATURE_SAT");
                 sat = true;
             }
@@ -1018,7 +1000,7 @@ fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
                 try w.print("#define __ARM_FEATURE_LDREX 0x{x}\n", .{@as(u4, @bitCast(ldrex))});
             }
 
-            if (!target.cpu.has(.arm, .strict_align)) {
+            if (!target.cpu.has(.arm, .no_unaligned_access)) {
                 try define(w, "__ARM_FEATURE_UNALIGNED");
             }
 
@@ -1042,7 +1024,7 @@ fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
             try w.print("#define __ARM_SIZEOF_MINIMAL_ENUM {d}\n", .{min_enum_size});
             try w.print("#define __ARM_SIZEOF_WCHAR_T {d}\n", .{comp.type_store.wchar.sizeof(comp)});
         },
-        .aarch64, .aarch64_be => |arch| {
+        .aarch64, .aarch64be => |arch| {
             try define(w, "__aarch64__");
             try define(w, "__ARM_64BIT_STATE");
             try define(w, "__ARM_ARCH_ISA_A64");
@@ -1064,7 +1046,7 @@ fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
             try w.print("#define __ARM_ACLE {d}\n", .{acle_version});
 
             const arm_version: u8 = if (target.cpu.has(.aarch64, .v9a)) 9 else 8;
-            const arm_profile: u8 = if (target.cpu.has(.aarch64, .v8r)) 'R' else 'A';
+            const arm_profile: u8 = if (target.cpu.has(.aarch64, .rclass)) 'R' else 'A';
             try w.print("#define __ARM_ARCH {d}\n", .{arm_version});
             try w.print("#define __ARM_ARCH_PROFILE '{c}'\n", .{arm_profile});
 
@@ -1077,7 +1059,7 @@ fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
                 .aarch64 => {
                     try define(w, "__AARCH64EL__");
                 },
-                .aarch64_be => {
+                .aarch64be => {
                     try define(w, "__AARCH64EB__");
                     try define(w, "__AARCH_BIG_ENDIAN");
                     try define(w, "__ARM_BIG_ENDIAN");
@@ -1137,9 +1119,6 @@ fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
                 try define(w, "__ARM_FEATURE_SME");
                 try define(w, "__ARM_FEATURE_LOCALLY_STREAMING");
             }
-            if (target.cpu.has(.aarch64, .fmv)) {
-                try define(w, "__HAVE_FUNCTION_MULTI_VERSIONING");
-            }
             if (target.cpu.has(.aarch64, .sha3)) {
                 try define(w, "__ARM_FEATURE_SHA3");
                 try define(w, "__ARM_FEATURE_SHA512");
@@ -1148,7 +1127,7 @@ fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
                 try define(w, "__ARM_FEATURE_SM3");
                 try define(w, "__ARM_FEATURE_SM4");
             }
-            if (!target.cpu.has(.aarch64, .strict_align)) {
+            if (!target.cpu.has(.aarch64, .no_unaligned_access)) {
                 try define(w, "__ARM_FEATURE_UNALIGNED");
             }
             if (target.cpu.hasAll(.aarch64, &.{ .neon, .fullfp16 })) {
@@ -1229,10 +1208,10 @@ fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
             try define(w, "__s390x__");
             try define(w, "__zarch__");
 
-            if (target.cpu.has(.s390x, .transactional_execution)) {
+            if (target.cpu.has(.s390x, .te)) {
                 try define(w, "__HTM__");
             }
-            if (target.cpu.has(.s390x, .vector)) {
+            if (target.cpu.has(.s390x, .vx)) {
                 try define(w, "__VX__");
             }
         },
@@ -2857,7 +2836,7 @@ test "addSourceFromBuffer - exhaustive check for carriage return elimination" {
             if (buf[j] == alphabet[0]) buf[j - 1] = alphabet[(idx + 1) % alen] else break;
         }
     }
-    try std.testing.expect(source_count == std.math.powi(usize, alen, alen) catch unreachable);
+    try std.testing.expect(source_count == (std.math.powi(usize, alen, alen) catch unreachable));
 }
 
 test "ignore BOM at beginning of file" {

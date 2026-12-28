@@ -1,0 +1,14 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry() void {
+    comptime unreachable;
+}
+#}
+#update
+#check errors {
+test.sig:2:14: error: reached unreachable code
+#}

@@ -1,0 +1,51 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry0() void {
+    var a = undefined;
+    _ = &a;
+}
+export fn entry1() void {
+    var b = 1;
+    _ = &b;
+}
+export fn entry2() void {
+    var c = 1.0;
+    _ = &c;
+}
+export fn entry3() void {
+    var d = null;
+    _ = &d;
+}
+export fn entry4(opaque_: *Opaque) void {
+    var e = opaque_.*;
+    _ = &e;
+}
+export fn entry5() void {
+    var f = i32;
+    _ = &f;
+}
+const Opaque = opaque {};
+export fn entry6() void {
+    var e: Opaque = undefined;
+    _ = &e;
+}
+#}
+#update
+#check errors {
+test.sig:2:9: error: variable of type '@TypeOf(undefined)' must be const or comptime
+test.sig:6:9: error: variable of type 'comptime_int' must be const or comptime
+test.sig:6:9: note: to modify this variable at runtime, it must be given an explicit fixed-size number type
+test.sig:10:9: error: variable of type 'comptime_float' must be const or comptime
+test.sig:10:9: note: to modify this variable at runtime, it must be given an explicit fixed-size number type
+test.sig:14:9: error: variable of type '@TypeOf(null)' must be const or comptime
+test.sig:18:20: error: cannot load opaque type 'test.Opaque'
+test.sig:25:16: note: opaque declared here
+test.sig:22:9: error: variable of type 'type' must be const or comptime
+test.sig:22:9: note: types are not available at runtime
+test.sig:27:12: error: non-extern variable with opaque type 'test.Opaque'
+test.sig:25:16: note: opaque declared here
+#}

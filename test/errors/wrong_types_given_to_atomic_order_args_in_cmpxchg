@@ -1,0 +1,16 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry() void {
+    var x: i32 = 1234;
+    while (!@cmpxchgWeak(i32, &x, 1234, 5678, @as(u32, 1234), @as(u32, 1234))) {}
+}
+#}
+#update
+#check errors {
+test.sig:3:47: error: expected type 'lang.AtomicOrder', found 'u32'
+lib/std/**.sig:?:?: note: enum declared here
+#}

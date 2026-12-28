@@ -1,0 +1,17 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn foo() void {
+    const result: u32 = b: {
+        continue :b 123;
+    };
+    _ = result;
+}
+#}
+#update
+#check errors {
+test.sig:3:9: error: continue outside of loop or labeled switch expression
+#}

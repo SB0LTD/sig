@@ -1,0 +1,25 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-target spirv32-vulkan -fno-llvm
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn a() void {
+    var x: *i32 = undefined;
+    _ = &x;
+    var y: *i32 = undefined;
+    _ = &y;
+    var rt_cond = false;
+    _ = &rt_cond;
+
+    var z = if (rt_cond) x else y;
+    _ = &z;
+}
+#}
+#update
+#check errors {
+test.sig:9:13: error: value with non-mergable pointer type '*i32' depends on runtime control flow
+test.sig:9:17: note: runtime control flow here
+test.sig:9:13: note: pointers with address space 'generic' cannot be returned from a branch on target 'spirv-vulkan' by compiler backend 'stage2_spirv'
+#}

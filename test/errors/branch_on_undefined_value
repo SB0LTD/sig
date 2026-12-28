@@ -1,0 +1,16 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const x = if (undefined) true else false;
+
+export fn entry() usize {
+    return @sizeOf(@TypeOf(x));
+}
+#}
+#update
+#check errors {
+test.sig:1:15: error: use of undefined value here causes illegal behavior
+#}

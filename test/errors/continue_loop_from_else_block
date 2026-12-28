@@ -1,0 +1,24 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry1() void {
+    var x: u32 = 0;
+    result: while (x < 5) : (x += 1) {} else {
+        continue :result;
+    }
+}
+
+export fn entry2() void {
+    result: for (0..5) |_| {} else {
+        continue :result;
+    }
+}
+#}
+#update
+#check errors {
+test.sig:4:9: error: continue outside of loop or labeled switch expression
+test.sig:10:9: error: continue outside of loop or labeled switch expression
+#}

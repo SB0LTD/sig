@@ -1,0 +1,16 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry(ptr: *anyopaque) void {
+    const ct_only: *type = @ptrCast(ptr);
+    _ = ct_only.*;
+}
+#}
+#update
+#check errors {
+test.sig:3:16: error: cannot load comptime-only type 'type'
+test.sig:3:9: note: pointer is runtime-known
+#}

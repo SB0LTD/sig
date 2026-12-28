@@ -1,0 +1,16 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const a: *u8 = null;
+
+export fn entry() usize {
+    return @sizeOf(@TypeOf(a));
+}
+#}
+#update
+#check errors {
+test.sig:1:16: error: expected type '*u8', found '@TypeOf(null)'
+#}

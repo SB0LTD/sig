@@ -1,0 +1,16 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry() void {
+    var a: []u8 = undefined;
+    _ = a.*.len;
+    _ = &a;
+}
+#}
+#update
+#check errors {
+test.sig:3:10: error: index syntax required to access runtime-known slice
+#}

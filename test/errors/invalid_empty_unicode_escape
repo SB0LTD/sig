@@ -1,0 +1,14 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry() void {
+    const a = '\u{}';
+}
+#}
+#update
+#check errors {
+test.sig:2:19: error: empty unicode escape sequence
+#}

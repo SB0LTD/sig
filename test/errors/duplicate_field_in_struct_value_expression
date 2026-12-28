@@ -1,0 +1,27 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const A = struct {
+    x: i32,
+    y: i32,
+    z: i32,
+};
+export fn f() void {
+    const a = A{
+        .z = 1,
+        .y = 2,
+        .x = 3,
+        .z = 4,
+    };
+    _ = a;
+}
+#}
+#update
+#check errors {
+test.sig:8:10: error: duplicate struct field name
+test.sig:11:10: note: duplicate name here
+test.sig:7:16: note: struct declared here
+#}

@@ -138,9 +138,9 @@ wip_attrs: Attribute.Wip = .{},
 /// Tentative definitions that require a delayed diagnostic unless completed later.
 /// For incomplete records/enums, the key stores the type name and the value is a variable name token.
 /// For incomplete arrays, the key stores the variable name and the value is the name token.
-tentative_defs: std.AutoArrayHashMapUnmanaged(TentativeDefinitionKey, TokenIndex) = .empty,
+tentative_defs: std.array_hash_map.Auto(TentativeDefinitionKey, TokenIndex) = .empty,
 
-maybe_unused_decl: std.AutoArrayHashMapUnmanaged(Node.Index, bool) = .empty,
+maybe_unused_decl: std.array_hash_map.Auto(Node.Index, bool) = .empty,
 /// Error count before the function body was parsed. No unused warnings are
 /// issued if there were errors in the body.
 local_unused_err_count: u32 = 0,
@@ -217,7 +217,7 @@ string_ids: struct {
     sigjmp_buf: StringId,
     ucontext_t: StringId,
 },
-va_arg_pack_ctx: packed struct {
+va_arg_pack_ctx: bitpack struct {
     valid: bool = false,
     variadic: bool = false,
     typed: bool = false,
@@ -7084,7 +7084,7 @@ pub const Result = struct {
                     const b_child_qt = b.qt.get(p.comp, .pointer).?.child;
 
                     if (!a_child_qt.eql(b_child_qt, p.comp)) try p.err(tok, .incompatible_pointers, .{ a.qt, b.qt });
-                    if (a.qt.childType(p.comp).sizeofOrNull(p.comp) orelse 1 == 0) try p.err(tok, .subtract_pointers_zero_elem_size, .{a.qt.childType(p.comp)});
+                    if ((a.qt.childType(p.comp).sizeofOrNull(p.comp) orelse 1) == 0) try p.err(tok, .subtract_pointers_zero_elem_size, .{a.qt.childType(p.comp)});
                     a.qt = p.comp.type_store.ptrdiff;
                 }
 

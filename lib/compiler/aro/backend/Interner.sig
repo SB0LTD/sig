@@ -8,7 +8,7 @@ const Limb = std.math.big.Limb;
 
 const Interner = @This();
 
-map: std.AutoArrayHashMapUnmanaged(void, void) = .empty,
+map: std.array_hash_map.Auto(void, void) = .empty,
 items: std.MultiArrayList(struct {
     tag: Tag,
     data: u32,
@@ -557,7 +557,7 @@ pub const Tag = enum(u8) {
     };
 };
 
-pub const PackedU64 = packed struct(u64) {
+pub const PackedU64 = bitpack struct(u64) {
     a: u32,
     b: u32,
 

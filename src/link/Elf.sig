@@ -22,7 +22,7 @@ ptr_width: PtrWidth,
 
 /// A list of all input files.
 /// First index is a special "null file". Order is otherwise not observed.
-files: std.MultiArrayList(File.Entry) = .{},
+files: std.MultiArrayList(File.Entry) = .empty,
 /// Long-lived list of all file descriptors.
 /// We store them globally rather than per actual File so that we can re-use
 /// one file handle per every object file within an archive.
@@ -33,7 +33,7 @@ objects: std.ArrayList(File.Index) = .empty,
 shared_objects: std.array_hash_map.String(File.Index) = .empty,
 
 /// List of all output sections and their associated metadata.
-sections: std.MultiArrayList(Section) = .{},
+sections: std.MultiArrayList(Section) = .empty,
 /// File offset into the shdr table.
 shdr_table_offset: ?u64 = null,
 
@@ -220,13 +220,27 @@ pub fn createEmpty(
         .sparc64,
         => 0x100000,
         .aarch64,
-        .aarch64_be,
+        .aarch64be,
         .amdgcn,
         .hexagon,
         .mips,
         .mipsel,
+        .mipsf32,
+        .mipsf32el,
+        .mipsf64,
+        .mipsf64el,
+        .mipsf64n8,
+        .mipsf64n8el,
+        .mipsn8,
+        .mipsn8el,
+        .mipsr6,
+        .mipsr6el,
         .mips64,
         .mips64el,
+        .mips64n8,
+        .mips64n8el,
+        .mips64r6,
+        .mips64r6el,
         .powerpc,
         .powerpcle,
         .powerpc64,
@@ -378,7 +392,7 @@ pub fn createEmpty(
             self.zig_object = zig_object;
             zig_object.* = .{
                 .index = index,
-                .basename = try std.fmt.allocPrint(arena, "{s}.o", .{
+                .basename = try arena.print("{s}.o", .{
                     fs.path.stem(zcu.main_mod.root_src_path),
                 }),
             };
@@ -860,9 +874,7 @@ fn flushInner(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id) !void {
 
     // Dump the state for easy debugging.
     // State can be dumped via `--debug-log link_state`.
-    if (build_options.enable_logging) {
-        state_log.debug("{f}", .{self.dumpState()});
-    }
+    state_log.debug("{f}", .{self.dumpState()});
 
     // Beyond this point, everything has been allocated a virtual address and we can resolve
     // the relocations, and commit objects to file.
@@ -874,9 +886,9 @@ fn flushInner(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id) !void {
     self.rela_plt.clearRetainingCapacity();
 
     if (self.zigObjectPtr()) |zo| {
-        var undefs: std.array_hash_map.Auto(SymbolResolver.Index, std.array_list.Managed(Ref)) = .empty;
+        var undefs: std.array_hash_map.Auto(SymbolResolver.Index, std.ArrayList(Ref)) = .empty;
         defer {
-            for (undefs.values()) |*refs| refs.deinit();
+            for (undefs.values()) |*refs| refs.deinit(gpa);
             undefs.deinit(gpa);
         }
 
@@ -982,10 +994,10 @@ fn dumpArgvInit(self: *Elf, arena: Allocator) !void {
 
         try argv.appendSlice(gpa, &.{
             "-z",
-            try std.fmt.allocPrint(arena, "stack-size={d}", .{self.base.stack_size}),
+            try arena.print("stack-size={d}", .{self.base.stack_size}),
         });
 
-        try argv.append(gpa, try std.fmt.allocPrint(arena, "--image-base={d}", .{self.image_base}));
+        try argv.append(gpa, try arena.print("--image-base={d}", .{self.image_base}));
 
         if (self.base.gc_sections) {
             try argv.append(gpa, "--gc-sections");
@@ -1231,8 +1243,9 @@ pub fn resolveSymbols(self: *Elf) !void {
 
     {
         // Dedup groups.
-        var table = std.StringHashMap(Ref).init(self.base.comp.gpa);
-        defer table.deinit();
+        const gpa = self.base.comp.gpa;
+        var table: std.hash_map.String(Ref) = .empty;
+        defer table.deinit(gpa);
 
         for (self.objects.items) |index| {
             try self.file(index).?.object.resolveGroups(self, &table);
@@ -1307,9 +1320,9 @@ fn scanRelocs(self: *Elf) !void {
     const gpa = self.base.comp.gpa;
     const shared_objects = self.shared_objects.values();
 
-    var undefs: std.array_hash_map.Auto(SymbolResolver.Index, std.array_list.Managed(Ref)) = .empty;
+    var undefs: std.array_hash_map.Auto(SymbolResolver.Index, std.ArrayList(Ref)) = .empty;
     defer {
-        for (undefs.values()) |*refs| refs.deinit();
+        for (undefs.values()) |*refs| refs.deinit(gpa);
         undefs.deinit(gpa);
     }
 
@@ -1454,7 +1467,7 @@ pub fn writeShdrTable(self: *Elf) !void {
                 assert(self.sections.items(.shdr)[i].offset != math.maxInt(u64));
                 shdr.* = shdrTo32(self.sections.items(.shdr)[i]);
                 if (foreign_endian) {
-                    mem.byteSwapAllFields(elf.Elf32.Shdr, shdr);
+                    mem.byteSwap(elf.Elf32.Shdr, shdr);
                 }
             }
             try self.pwriteAll(@ptrCast(buf), self.shdr_table_offset.?);
@@ -1467,7 +1480,7 @@ pub fn writeShdrTable(self: *Elf) !void {
                 assert(self.sections.items(.shdr)[i].offset != math.maxInt(u64));
                 shdr.* = self.sections.items(.shdr)[i];
                 if (foreign_endian) {
-                    mem.byteSwapAllFields(elf.Elf64.Shdr, shdr);
+                    mem.byteSwap(elf.Elf64.Shdr, shdr);
                 }
             }
             try self.pwriteAll(@ptrCast(buf), self.shdr_table_offset.?);
@@ -1494,7 +1507,7 @@ fn writePhdrTable(self: *Elf) !void {
             for (buf, 0..) |*phdr, i| {
                 phdr.* = phdrTo32(self.phdrs.items[i]);
                 if (foreign_endian) {
-                    mem.byteSwapAllFields(elf.Elf32.Phdr, phdr);
+                    mem.byteSwap(elf.Elf32.Phdr, phdr);
                 }
             }
             try self.pwriteAll(@ptrCast(buf), phdr_table.offset);
@@ -1506,7 +1519,7 @@ fn writePhdrTable(self: *Elf) !void {
             for (buf, 0..) |*phdr, i| {
                 phdr.* = self.phdrs.items[i];
                 if (foreign_endian) {
-                    mem.byteSwapAllFields(elf.Elf64.Phdr, phdr);
+                    mem.byteSwap(elf.Elf64.Phdr, phdr);
                 }
             }
             try self.pwriteAll(@ptrCast(buf), phdr_table.offset);
@@ -1545,14 +1558,11 @@ pub fn writeElfHeader(self: *Elf) !void {
     hdr_buf[index] = @backingInt(@as(elf.OSABI, switch (target.cpu.arch) {
         .amdgcn => switch (target.os.tag) {
             .amdhsa => .AMDGPU_HSA,
-            .amdpal => .AMDGPU_PAL,
-            .mesa3d => .AMDGPU_MESA3D,
             else => .NONE,
         },
         .msp430 => .STANDALONE,
         else => switch (target.os.tag) {
             .freebsd, .ps4 => .FREEBSD,
-            .hermit => .STANDALONE,
             .illumos => .SOLARIS,
             .openbsd => .OPENBSD,
             else => .NONE,
@@ -1808,14 +1818,14 @@ pub fn updateMergeSectionSizes(self: *Elf) !void {
 
 pub fn writeMergeSections(self: *Elf) !void {
     const gpa = self.base.comp.gpa;
-    var buffer = std.array_list.Managed(u8).init(gpa);
-    defer buffer.deinit();
+    var buffer: std.ArrayList(u8) = .empty;
+    defer buffer.deinit(gpa);
 
     for (self.merge_sections.items) |*msec| {
         const shdr = self.sections.items(.shdr)[msec.output_section_index];
         const fileoff = try self.cast(usize, msec.value + shdr.offset);
         const size = try self.cast(usize, msec.size);
-        try buffer.ensureTotalCapacity(size);
+        try buffer.ensureTotalCapacity(gpa, size);
         buffer.appendNTimesAssumeCapacity(0, size);
 
         for (msec.finalized_subsections.items) |msub_index| {
@@ -2182,9 +2192,8 @@ fn sortInitFini(self: *Elf) !void {
         }
         if (!is_init_fini and !is_ctor_dtor) continue;
 
-        var entries = std.array_list.Managed(Entry).init(gpa);
-        try entries.ensureTotalCapacityPrecise(atom_list.atoms.keys().len);
-        defer entries.deinit();
+        var entries: std.ArrayList(Entry) = try .initCapacity(gpa, atom_list.atoms.keys().len);
+        defer entries.deinit(gpa);
 
         for (atom_list.atoms.keys()) |ref| {
             const atom_ptr = self.atom(ref).?;
@@ -2738,21 +2747,21 @@ pub fn allocateAllocSections(self: *Elf) !void {
     // virtual and file offsets. However, the simple one will do for one
     // as we are more interested in quick turnaround and compatibility
     // with `findFreeSpace` mechanics than anything else.
-    const Cover = std.array_list.Managed(u32);
+    const Cover = std.ArrayList(u32);
     const gpa = self.base.comp.gpa;
     var covers: [max_number_of_object_segments]Cover = undefined;
     for (&covers) |*cover| {
-        cover.* = Cover.init(gpa);
+        cover.* = .empty;
     }
     defer for (&covers) |*cover| {
-        cover.deinit();
+        cover.deinit(gpa);
     };
 
     for (slice.items(.shdr), 0..) |shdr, shndx| {
         if (shdr.type == .NULL) continue;
         if (!shdr.flags.shf.ALLOC) continue;
         const flags = shdrToPhdrFlags(shdr.flags.shf);
-        try covers[@as(elf.Word, @bitCast(flags)) - 1].append(@intCast(shndx));
+        try covers[@as(elf.Word, @bitCast(flags)) - 1].append(gpa, @intCast(shndx));
     }
 
     // Now we can proceed with allocating the sections in virtual memory.
@@ -2954,9 +2963,9 @@ fn allocateSpecialPhdrs(self: *Elf) void {
 fn writeAtoms(self: *Elf) !void {
     const gpa = self.base.comp.gpa;
 
-    var undefs: std.array_hash_map.Auto(SymbolResolver.Index, std.array_list.Managed(Ref)) = .empty;
+    var undefs: std.array_hash_map.Auto(SymbolResolver.Index, std.ArrayList(Ref)) = .empty;
     defer {
-        for (undefs.values()) |*refs| refs.deinit();
+        for (undefs.values()) |*refs| refs.deinit(gpa);
         undefs.deinit(gpa);
     }
 
@@ -3003,9 +3012,8 @@ pub fn updateSymtabSize(self: *Elf) !void {
     const gpa = self.base.comp.gpa;
     const shared_objects = self.shared_objects.values();
 
-    var files = std.array_list.Managed(File.Index).init(gpa);
-    defer files.deinit();
-    try files.ensureTotalCapacityPrecise(self.objects.items.len + shared_objects.len + 2);
+    var files: std.ArrayList(File.Index) = try .initCapacity(gpa, self.objects.items.len + shared_objects.len + 2);
+    defer files.deinit(gpa);
 
     if (self.zig_object_index) |index| files.appendAssumeCapacity(index);
     for (self.objects.items) |index| files.appendAssumeCapacity(index);
@@ -3321,13 +3329,13 @@ pub fn writeSymtab(self: *Elf) !void {
                     .value = @intCast(sym.value),
                     .size = @intCast(sym.size),
                 };
-                if (foreign_endian) mem.byteSwapAllFields(elf.Elf32.Sym, out);
+                if (foreign_endian) mem.byteSwap(elf.Elf32.Sym, out);
             }
             try self.pwriteAll(@ptrCast(buf), symtab_shdr.offset);
         },
         .p64 => {
             if (foreign_endian) {
-                for (self.symtab.items) |*sym| mem.byteSwapAllFields(elf.Elf64.Sym, sym);
+                for (self.symtab.items) |*sym| mem.byteSwap(elf.Elf64.Sym, sym);
             }
             try self.pwriteAll(@ptrCast(self.symtab.items), symtab_shdr.offset);
         },
@@ -3694,7 +3702,7 @@ pub fn tpAddress(self: *Elf) i64 {
     const phdr = self.phdrs.items[index];
     const addr = switch (self.getTarget().cpu.arch) {
         .x86_64 => mem.alignForward(u64, phdr.vaddr + phdr.memsz, phdr.@"align"),
-        .aarch64, .aarch64_be => mem.alignBackward(u64, phdr.vaddr - 16, phdr.@"align"),
+        .aarch64, .aarch64be => mem.alignBackward(u64, phdr.vaddr - 16, phdr.@"align"),
         .riscv64, .riscv64be => phdr.vaddr,
         else => |arch| std.debug.panic("TODO implement getTpAddress for {s}", .{@tagName(arch)}),
     };
@@ -4071,7 +4079,7 @@ pub fn getTarget(self: *const Elf) *const std.Target {
 
 fn requiresThunks(self: Elf) bool {
     return switch (self.getTarget().cpu.arch) {
-        .aarch64, .aarch64_be => true,
+        .aarch64, .aarch64be => true,
         .x86_64, .riscv64, .riscv64be => false,
         else => @panic("TODO unimplemented architecture"),
     };
@@ -4304,10 +4312,7 @@ pub fn sectionSize(self: *Elf, shndx: u32) u64 {
 }
 
 fn defaultEntrySymbolName(cpu_arch: std.Target.Cpu.Arch) []const u8 {
-    return switch (cpu_arch) {
-        .mips, .mipsel, .mips64, .mips64el => "__start",
-        else => "_start",
-    };
+    return if (cpu_arch.isMips()) "__start" else "_start";
 }
 
 fn createThunks(elf_file: *Elf, atom_list: *AtomList) !void {
@@ -4317,7 +4322,7 @@ fn createThunks(elf_file: *Elf, atom_list: *AtomList) !void {
     // A branch will need an extender if its target is larger than
     // `2^(jump_bits - 1) - margin` where margin is some arbitrary number.
     const max_distance = switch (cpu_arch) {
-        .aarch64, .aarch64_be => 0x500_000,
+        .aarch64, .aarch64be => 0x500_000,
         .x86_64, .riscv64, .riscv64be => unreachable,
         else => @panic("unhandled arch"),
     };
@@ -4364,7 +4369,7 @@ fn createThunks(elf_file: *Elf, atom_list: *AtomList) !void {
             log.debug("atom({f}) {s}", .{ ref, atom_ptr.name(elf_file) });
             for (atom_ptr.relocs(elf_file)) |rel| {
                 const is_reachable = switch (cpu_arch) {
-                    .aarch64, .aarch64_be => r: {
+                    .aarch64, .aarch64be => r: {
                         const r_type: elf.R_AARCH64 = @fromBackingInt(@intCast(rel.info.type));
                         if (r_type != .CALL26 and r_type != .JUMP26) break :r true;
                         const target_ref = file_ptr.resolveSymbol(rel.info.sym, elf_file);
@@ -4428,7 +4433,7 @@ const std = @import("std");
 const Io = std.Io;
 const build_options = @import("build_options");
 const builtin = @import("builtin");
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const elf = std.elf;
 const fs = std.fs;
 const log = std.log.scoped(.link);

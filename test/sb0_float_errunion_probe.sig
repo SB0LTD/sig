@@ -148,7 +148,7 @@ noinline fn caseValues(x: u8) void {
     const r64 = euF64(x) catch fail("eu64 catch");
     expect(r64 == want64, "eu64 value");
     expect(bits64(r64) == bits64(want64), "eu64 bits");
-    expect(euF64(x) catch fail("eu64 reg catch") == want64, "eu64 register resident");
+    expect((euF64(x) catch fail("eu64 reg catch")) == want64, "eu64 register resident");
     expect((euF64(x) catch fail("eu64 try compare")) < want64 + 1.0, "eu64 less");
     expect((euF64(x) catch fail("eu64 try compare2")) > want64 - 1.0, "eu64 greater");
     expect(@as(u32, @intFromFloat(r64)) == x, "eu64 intFromFloat");

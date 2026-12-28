@@ -1,0 +1,15 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry() void {
+    const x = @Vector(3, f32){ 25, 75, 5, 0 };
+    _ = x;
+}
+#}
+#update
+#check errors {
+test.sig:2:30: error: expected 3 vector elements; found 4
+#}

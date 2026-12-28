@@ -1,0 +1,17 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const zero: i32 = 0;
+const a = zero{1};
+
+export fn entry() usize {
+    return @sizeOf(@TypeOf(a));
+}
+#}
+#update
+#check errors {
+test.sig:2:11: error: expected type 'type', found 'i32'
+#}

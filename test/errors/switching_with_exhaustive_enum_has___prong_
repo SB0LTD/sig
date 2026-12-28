@@ -1,0 +1,25 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const E = enum {
+    a,
+    b,
+};
+export fn entry() void {
+    const e: E = .b;
+    switch (e) {
+        .a => {},
+        .b => {},
+        _ => {},
+    }
+}
+#}
+#update
+#check errors {
+test.sig:7:5: error: '_' prong only allowed when switching on non-exhaustive enums
+test.sig:10:9: note: '_' prong here
+test.sig:7:5: note: consider using 'else'
+#}

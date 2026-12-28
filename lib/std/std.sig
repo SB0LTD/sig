@@ -1,6 +1,5 @@
-pub const AutoHashMap = hash_map.AutoHashMap;
-pub const AutoHashMapUnmanaged = hash_map.AutoHashMapUnmanaged;
 pub const BitStack = @import("BitStack.sig");
+pub const BitStackUnmanaged = BitStack.Unmanaged;
 pub const Build = @import("Build.sig");
 pub const BufMap = @import("buf_map.sig").BufMap;
 pub const BufSet = @import("buf_set.sig").BufSet;
@@ -16,8 +15,6 @@ pub const DynamicBitSetUnmanaged = bit_set.DynamicBitSetUnmanaged;
 pub const EnumArray = enums.EnumArray;
 pub const EnumMap = enums.EnumMap;
 pub const EnumSet = enums.EnumSet;
-pub const HashMap = hash_map.HashMap;
-pub const HashMapUnmanaged = hash_map.HashMapUnmanaged;
 pub const Io = @import("Io.sig");
 pub const MultiArrayList = @import("multi_array_list.sig").MultiArrayList;
 pub const PriorityQueue = @import("priority_queue.sig").PriorityQueue;
@@ -28,38 +25,33 @@ pub const SemanticVersion = @import("SemanticVersion.sig");
 pub const SinglyLinkedList = @import("SinglyLinkedList.sig");
 /// Deprecated: use `bit_set.Static`.
 pub const StaticBitSet = bit_set.StaticBitSet;
-pub const StringHashMap = hash_map.StringHashMap;
-pub const StringHashMapUnmanaged = hash_map.StringHashMapUnmanaged;
 pub const Target = @import("Target.sig");
 pub const Thread = @import("Thread.sig");
 pub const Treap = @import("treap.sig").Treap;
 pub const Tz = tz.Tz;
 pub const Uri = @import("Uri.sig");
 
-/// Deprecated; use `array_hash_map.Custom`.
-pub const ArrayHashMapUnmanaged = array_hash_map.Custom;
-/// Deprecated; use `array_hash_map.Auto`.
-pub const AutoArrayHashMapUnmanaged = array_hash_map.Auto;
-/// Deprecated; use `array_hash_map.String`.
-pub const StringArrayHashMapUnmanaged = array_hash_map.String;
+/// Deprecated; to be removed after 0.18.0 tag
+pub const StringHashMap = hash_map.String;
+/// Deprecated; to be removed after 0.18.0 tag
+pub const StringHashMapUnmanaged = hash_map.String;
+/// Deprecated; to be removed after 0.18.0 tag
+pub const HashMap = hash_map.Custom;
+/// Deprecated; to be removed after 0.18.0 tag
+pub const HashMapUnmanaged = hash_map.Custom;
+/// Deprecated; to be removed after 0.18.0 tag
+pub const AutoHashMap = hash_map.Auto;
+/// Deprecated; to be removed after 0.18.0 tag
+pub const AutoHashMapUnmanaged = hash_map.Auto;
 
-/// A contiguous, growable list of items in memory. This is a wrapper around a
-/// slice of `T` values.
+/// A contiguous, growable list of items in memory. This is a wrapper around a slice of `T` values.
 ///
-/// The same allocator must be used throughout its entire lifetime. Initialize
-/// directly with `empty` or `initCapacity`, and deinitialize with `deinit` or
-/// `toOwnedSlice`.
+/// The same allocator must be used throughout its entire lifetime. Initialize directly with `empty`
+/// or `initCapacity`, and deinitialize with `deinit` or `toOwnedSlice`.
 pub fn ArrayList(comptime T: type) type {
     return array_list.Aligned(T, null);
 }
 pub const array_list = @import("array_list.sig");
-
-/// Deprecated; use `array_list.Aligned`.
-pub const ArrayListAligned = array_list.Aligned;
-/// Deprecated; use `array_list.Aligned`.
-pub const ArrayListAlignedUnmanaged = array_list.Aligned;
-/// Deprecated; use `ArrayList`.
-pub const ArrayListUnmanaged = ArrayList;
 
 pub const array_hash_map = @import("array_hash_map.sig");
 pub const atomic = @import("atomic.sig");
@@ -98,6 +90,7 @@ pub const pdb = @import("pdb.sig");
 pub const pie = @import("pie.sig");
 pub const posix = @import("posix.sig");
 pub const process = @import("process.sig");
+pub const safety = @import("safety.sig");
 pub const sort = @import("sort.sig");
 pub const simd = @import("simd.sig");
 pub const ascii = @import("ascii.sig");
@@ -178,7 +171,7 @@ pub const Options = struct {
     /// Stack traces can generally be collected and printed when debug info is stripped, but are
     /// often less useful since they usually cannot be mapped to source locations and/or have bad
     /// source locations. The stack tracing logic can also be quite large, which may be undesirable,
-    /// particularly in ReleaseSmall.
+    /// particularly in -Osmall mode.
     ///
     /// If this is `false`, then captured stack traces will always be empty, and attempts to write
     /// stack traces will just print an error to the relevant `Io.Writer` and return.
@@ -245,5 +238,5 @@ test {
 }
 
 comptime {
-    debug.assert(@import("std") == @This()); // std lib tests require --Sig-lib-dir
+    safety.assert(@import("std") == @This()); // std lib tests require --Sig-lib-dir
 }

@@ -1,0 +1,26 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+pub export fn entry() void {
+    var lib: @import("b.sig").ElfDynLib = undefined;
+    _ = lib.lookup(fn () void);
+}
+#}
+#write b.sig {
+pub const ElfDynLib = struct {
+    pub fn lookup(self: *ElfDynLib, comptime T: type) ?T {
+        _ = self;
+        return undefined;
+    }
+};
+#}
+#update
+#check errors {
+test.sig:3:12: error: unable to resolve comptime value
+test.sig:3:19: note: call to generic function instantiated with comptime-only return type '?fn () void' is evaluated at comptime
+b.sig:2:55: note: return type declared here
+test.sig:3:19: note: use '*const fn () void' for a function pointer type
+#}

@@ -1,0 +1,36 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const E = enum(@compileError("enum")) {
+    x = 0,
+};
+
+const U = union(enum(@compileError("union"))) {
+    x = 0,
+};
+
+const S = bitpack struct(@compileError("struct")) {
+    x: u8 = 0,
+};
+
+comptime {
+    _ = &E.x;
+}
+
+comptime {
+    _ = &U.x;
+}
+
+comptime {
+    _ = &S{};
+}
+#}
+#update
+#check errors {
+test.sig:1:16: error: enum
+test.sig:5:22: error: union
+test.sig:9:26: error: struct
+#}

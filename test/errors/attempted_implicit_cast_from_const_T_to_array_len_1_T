@@ -1,0 +1,19 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry() void {
+    const w: i32 = 1234;
+    var x: *const i32 = &w;
+    var y: *[1]i32 = x;
+    y[0] += 1;
+    _ = &x;
+}
+#}
+#update
+#check errors {
+test.sig:4:22: error: expected type '*[1]i32', found '*const i32'
+test.sig:4:22: note: cast discards const qualifier
+#}

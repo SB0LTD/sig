@@ -1,0 +1,23 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+comptime {
+    const tile = Tile.Empty;
+    switch (tile.*) {
+        Tile.Empty => {},
+        Tile.Filled => {},
+    }
+}
+const Tile = enum {
+    Empty,
+    Filled,
+};
+#}
+#update
+#check errors {
+test.sig:3:17: error: cannot dereference non-pointer type 'test.Tile'
+test.sig:8:14: note: enum declared here
+#}

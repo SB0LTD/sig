@@ -1,0 +1,15 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+comptime {
+    const array = [2]u8{ 1, 2, 3 };
+    _ = array;
+}
+#}
+#update
+#check errors {
+test.sig:2:24: error: expected 2 array elements; found 3
+#}

@@ -1,0 +1,17 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const Letter = enum {
+    A: void,
+    B,
+    C,
+};
+#}
+#update
+#check errors {
+test.sig:2:8: error: enum fields do not have types
+test.sig:1:16: note: consider 'union(enum)' here to make it a tagged union
+#}

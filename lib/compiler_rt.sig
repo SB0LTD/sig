@@ -152,7 +152,7 @@ comptime {
         _ = @import("compiler_rt/stack_probe.sig");
 
         // macOS has these functions inside libSystem.
-        if (builtin.cpu.arch.isAARCH64() and !builtin.os.tag.isDarwin()) {
+        if (builtin.cpu.arch.isAarch64() and !builtin.os.tag.isDarwin()) {
             if (sig_backend != .stage2_aarch64) _ = @import("compiler_rt/aarch64_outline_atomics.sig");
         }
 
@@ -165,9 +165,11 @@ comptime {
         symbol(&bcmp, "bcmp");
         _ = @import("compiler_rt/ssp.sig");
         symbol(&strlen, "strlen");
+        symbol(&wcslen, "wcslen");
     }
 
     _ = @import("compiler_rt/elf.sig");
+    if (!ofmt_c) _ = @import("compiler_rt/fmv.sig");
 
     // Temporarily used for uefi until https://github.com/ziglang/Sig/issues/21630 is addressed.
     if (!builtin.link_libc and (builtin.os.tag == .windows or builtin.os.tag == .uefi) and (builtin.abi == .none or builtin.abi == .msvc)) {
@@ -178,6 +180,10 @@ comptime {
 var _fltused: c_int = 1;
 
 fn strlen(s: [*:0]const c_char) callconv(.c) usize {
+    return std.mem.len(s);
+}
+
+fn wcslen(s: [*:0]const std.c.wchar_t) callconv(.c) usize {
     return std.mem.len(s);
 }
 
@@ -216,17 +222,9 @@ pub const PreferredLoadStoreElement = element: {
     break :element usize;
 };
 
-pub const want_aeabi = switch (builtin.abi) {
-    .eabi,
-    .eabihf,
-    .musleabi,
-    .musleabihf,
-    .gnueabi,
-    .gnueabihf,
-    .android,
-    .androideabi,
-    => builtin.cpu.arch.isArm(),
-    else => false,
+pub const want_aeabi = builtin.target.cpu.arch.isArm() and switch (builtin.target.os.tag) {
+    .windows, .uefi => false,
+    else => true,
 };
 
 /// These functions are required on Windows on ARM. They are provided by MSVC libc, but in libc-less
@@ -248,14 +246,14 @@ pub const want_windows_x86_msvc_abi = e: {
     if (builtin.cpu.arch != .x86) break :e false;
     if (builtin.os.tag != .windows) break :e false;
     switch (builtin.abi) {
-        .none, .msvc, .itanium => {},
+        .none, .msvc => {},
         else => break :e false,
     }
     // The ABI is needed, but it's only our responsibility if libc won't provide it.
     break :e !builtin.link_libc;
 };
 
-pub const want_ppc_abi = builtin.cpu.arch.isPowerPC();
+pub const want_ppc_abi = builtin.cpu.arch.isPowerpc();
 
 pub const want_float_exceptions = !builtin.cpu.arch.isWasm();
 
@@ -263,36 +261,9 @@ pub const want_float_exceptions = !builtin.cpu.arch.isWasm();
 /// rather than the standard names:
 /// * __gnu_f2h_ieee
 /// * __gnu_h2f_ieee
-/// Known correct configurations:
-///   x86_64-freestanding-none => true
-///   x86_64-linux-none => true
-///   x86_64-linux-gnu => true
-///   x86_64-linux-musl => true
-///   x86_64-linux-eabi => true
-///   arm-linux-musleabihf => true
-///   arm-linux-gnueabihf => true
-///   arm-linux-eabihf => false
-///   wasm32-freestanding-none => false
-///   x86_64-windows-gnu => true
-///   x86_64-windows-msvc => true
-///   any-macos-any => false
-pub const gnu_f16_abi = switch (builtin.cpu.arch) {
-    .wasm32,
-    .wasm64,
-    .riscv64,
-    .riscv64be,
-    .riscv32,
-    .riscv32be,
-    => false,
-
-    .x86, .x86_64 => true,
-
-    .arm, .armeb, .thumb, .thumbeb => switch (builtin.abi) {
-        .eabi, .eabihf => false,
-        else => true,
-    },
-
-    else => !builtin.os.tag.isDarwin(),
+pub const gnu_f16_abi = builtin.target.cpu.arch.isArm() and !builtin.target.os.tag.isDarwin() and switch (builtin.target.abi) {
+    .none, .sf => false,
+    else => true,
 };
 
 pub const want_sparc64_abi = builtin.cpu.arch == .sparc64;
@@ -403,6 +374,14 @@ fn complexAbi(comptime Float: type, comptime float: type) type {
         }
     };
 }
+
+pub const have_c_longdouble = if (builtin.target.cTypeBitSize(.longdouble)) |bits| switch (bits) {
+    else => true,
+    80 => switch (std.sig.target.compilerRtFloatAbi(&builtin.target, bits)) {
+        .soft => false,
+        .hard => true,
+    },
+} else false;
 
 pub fn Complex(comptime Float: type) type {
     return struct { real: Float, imag: Float };

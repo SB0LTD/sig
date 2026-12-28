@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Build a full LLVM-backed Sig release binary using an existing Sig compiler.
 # Usage: build-self-hosted-release.sh BOOTSTRAP LLVM_PREFIX TARGET OUTPUT CACHE
+# SIG_RELEASE_FLAGS: more arguments for the build, separated by spaces.
+# SIG_RELEASE_LIB_DIR: the library directory for everything but the compiler's own code (default: lib).
 set -euo pipefail
 
 if [ "$#" -ne 5 ]; then
@@ -33,6 +35,7 @@ TARGET="$3"
 OUTPUT="$(absolute_output "$4")"
 CACHE="$(absolute_output "$5")"
 ROOT="$(absolute_existing "${SB0_SIG_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}")"
+LIB_DIR="${SIG_RELEASE_LIB_DIR:-$ROOT/lib}"
 OPTIMIZE="${SIG_RELEASE_OPTIMIZE:-ReleaseFast}"
 STRIP="${SIG_RELEASE_STRIP:-true}"
 
@@ -71,7 +74,7 @@ pub const llvm_has_m68k: bool = true;
 pub const llvm_has_csky: bool = true;
 pub const llvm_has_arc: bool = true;
 pub const llvm_has_xtensa: bool = true;
-pub const enable_logging: bool = false;
+pub const log_level: @import("std").log.Level = .err;
 pub const enable_debug_extensions: bool = false;
 pub const enable_link_snapshots: bool = false;
 pub const debug_gpa: bool = false;
@@ -116,7 +119,7 @@ case "$TARGET" in
     # Sig's bundled LLD does not implement Mach-O linking. A native macOS
     # release must use Apple's system linker from the runner toolchain.
     lld_flag=-fno-lld
-    cxx_stdlib_flags=(-stdlib=libc++ -isystem lib/libcxx/include -isystem lib/libcxxabi/include)
+    cxx_stdlib_flags=(-stdlib=libc++ -isystem "$LIB_DIR/libcxx/include" -isystem "$LIB_DIR/libcxxabi/include")
     set -- -lc++
     ;;
   native)
@@ -133,12 +136,12 @@ case "$TARGET" in
     # Use the compiler's bundled ELF LLD. A host system linker cannot reliably
     # link the musl/aarch64 closures and previously mixed the host C++ ABI in.
     lld_flag=-flld
-    cxx_stdlib_flags=(-stdlib=libc++ -isystem lib/libcxx/include -isystem lib/libcxxabi/include)
+    cxx_stdlib_flags=(-stdlib=libc++ -isystem "$LIB_DIR/libcxx/include" -isystem "$LIB_DIR/libcxxabi/include")
     set -- \
       -lc++ -lc++abi -lm -lz -lzstd -lpthread -ldl -lrt
     ;;
   x86_64-windows-gnu)
-    cxx_stdlib_flags=(-stdlib=libc++ -isystem lib/libcxx/include -isystem lib/libcxxabi/include)
+    cxx_stdlib_flags=(-stdlib=libc++ -isystem "$LIB_DIR/libcxx/include" -isystem "$LIB_DIR/libcxxabi/include")
     set -- \
       -lc++ -lole32 -luuid -lversion -ladvapi32 -lshell32 -luser32 -lws2_32
     ;;
@@ -147,8 +150,9 @@ esac
 cd "$ROOT"
 # The bootstrap's own library is older than this source: its C library must not be
 # compiled against this checkout's std.
-"$BOOTSTRAP" build-exe \
-  --Sig-lib-dir "$ROOT/lib" \
+# shellcheck disable=SC2086 # SIG_RELEASE_FLAGS is a list
+"$BOOTSTRAP" build-exe ${SIG_RELEASE_FLAGS:-} \
+  --Sig-lib-dir "$LIB_DIR" \
   -target "$TARGET" \
   -mcpu=baseline \
   "-O$OPTIMIZE" \

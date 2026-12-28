@@ -1,8 +1,9 @@
-#exe {
--Mroot=main.sig
+#sig build-exe {
+--name test
+-Mroot=test.sig
 #}
 
-#write main.sig {
+#write test.sig {
 pub fn main() !void {
     _ = @import("foo.sig");
     try std.Io.File.stdout().writeStreamingAll(io, "success\n");
@@ -26,14 +27,13 @@ comptime {
     _ = @import("this_is/not_real.sig");
 }
 #}
-#update {
-change bad import#}
+#update "change bad import"
 #check errors {
 this_is/not_real.sig:1:1: error: unable to load "not_real.sig": FileNotFound
 foo.sig:2:17: note: file imported here
 #}
 
-#write main.sig {
+#write test.sig {
 pub fn main() !void {
     //_ = @import("foo.sig");
     try std.Io.File.stdout().writeStreamingAll(io, "success\n");
@@ -41,8 +41,7 @@ pub fn main() !void {
 const std = @import("std");
 const io = std.Io.Threaded.global_single_threaded.io();
 #}
-#update {
-remove import of 'foo.sig'#}
+#update "remove import of 'foo.sig'"
 #check stdout {
 success
 #}

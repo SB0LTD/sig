@@ -1,0 +1,19 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+fn SimpleList(comptime L: usize) type {
+    var T = u8;
+    return struct {
+        array: [L]T,
+    };
+}
+#}
+#update
+#check errors {
+test.sig:4:19: error: mutable 'T' not accessible from here
+test.sig:2:9: note: declared mutable here
+test.sig:3:12: note: crosses namespace boundary here
+#}

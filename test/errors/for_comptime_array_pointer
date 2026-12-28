@@ -1,0 +1,19 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn foo() void {
+    comptime var elems: [3]u32 = undefined;
+    for (&elems) |*elem| {
+        _ = elem;
+    }
+}
+#}
+#update
+#check errors {
+test.sig:3:10: error: runtime value contains reference to comptime var
+test.sig:3:10: note: comptime var pointers are not available at runtime
+test.sig:2:14: note: 'runtime_value' points to comptime var declared here
+#}

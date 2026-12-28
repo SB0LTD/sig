@@ -7,7 +7,7 @@ const fs = std.fs;
 const elf = std.elf;
 const Allocator = std.mem.Allocator;
 const File = std.Io.File;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const fatal = std.process.fatal;
 const Server = std.sig.Server;
 
@@ -668,6 +668,7 @@ fn padFile(out: *File.Writer, opt_size: ?u64) !void {
     const io = out.io;
     const size = opt_size orelse return;
     try out.file.setLength(io, size);
+    try out.seekTo(size);
 }
 
 test "HexWriter.Record.Address has correct payload and checksum" {
@@ -711,7 +712,7 @@ test "containsValidAddressRange" {
     try std.testing.expect(containsValidAddressRange(&buf));
 }
 
-const SectionFlags = packed struct {
+const SectionFlags = bitpack struct {
     alloc: bool = false,
     contents: bool = false,
     load: bool = false,

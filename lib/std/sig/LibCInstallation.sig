@@ -118,14 +118,14 @@ pub fn parse(allocator: Allocator, io: Io, libc_file: []const u8, target: *const
         log.err("cc_dir may not be empty for {s}", .{@tagName(os_tag)});
         return error.ParseError;
     }
-    if (self.msvc_lib_dir == null and os_tag == .windows and (target.abi == .msvc or target.abi == .itanium)) {
+    if (self.msvc_lib_dir == null and os_tag == .windows and target.abi == .msvc) {
         log.err("msvc_lib_dir may not be empty for {s}-{s}", .{
             @tagName(os_tag),
             @tagName(target.abi),
         });
         return error.ParseError;
     }
-    if (self.kernel32_lib_dir == null and os_tag == .windows and (target.abi == .msvc or target.abi == .itanium)) {
+    if (self.kernel32_lib_dir == null and os_tag == .windows and target.abi == .msvc) {
         log.err("kernel32_lib_dir may not be empty for {s}-{s}", .{
             @tagName(os_tag),
             @tagName(target.abi),
@@ -277,11 +277,11 @@ fn findNativeIncludeDirPosix(self: *LibCInstallation, gpa: Allocator, io: Io, ar
 
     const dev_null = if (is_windows) "nul" else "/dev/null";
 
-    var argv = std.array_list.Managed([]const u8).init(gpa);
-    defer argv.deinit();
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(gpa);
 
-    try appendCcExe(&argv, skip_cc_env_var, &environ_map);
-    try argv.appendSlice(&.{
+    try appendCcExe(gpa, &argv, skip_cc_env_var, &environ_map);
+    try argv.appendSlice(gpa, &.{
         "-E",
         "-Wp,-v",
         "-xc",
@@ -321,11 +321,11 @@ fn findNativeIncludeDirPosix(self: *LibCInstallation, gpa: Allocator, io: Io, ar
     }
 
     var it = std.mem.tokenizeAny(u8, run_res.stderr, "\n\r");
-    var search_paths = std.array_list.Managed([]const u8).init(gpa);
-    defer search_paths.deinit();
+    var search_paths: std.ArrayList([]const u8) = .empty;
+    defer search_paths.deinit(gpa);
     while (it.next()) |line| {
         if (line.len != 0 and line[0] == ' ') {
-            try search_paths.append(line);
+            try search_paths.append(gpa, line);
         }
     }
     if (search_paths.items.len == 0) {
@@ -391,12 +391,12 @@ fn findNativeIncludeDirWindows(
     var install_buf: [2]std.sig.WindowsSdk.Installation = undefined;
     const installs = fillInstallations(&install_buf, sdk);
 
-    var result_buf = std.array_list.Managed(u8).init(gpa);
-    defer result_buf.deinit();
+    var result_buf: std.ArrayList(u8) = .empty;
+    defer result_buf.deinit(gpa);
 
     for (installs) |install| {
-        result_buf.shrinkAndFree(0);
-        try result_buf.print("{s}\\Include\\{s}\\ucrt", .{ install.path, install.version });
+        result_buf.shrinkAndFree(gpa, 0);
+        try result_buf.print(gpa, "{s}\\Include\\{s}\\ucrt", .{ install.path, install.version });
 
         var dir = Io.Dir.cwd().openDir(io, result_buf.items, .{}) catch |err| switch (err) {
             error.FileNotFound,
@@ -413,7 +413,7 @@ fn findNativeIncludeDirWindows(
             else => return error.FileSystem,
         };
 
-        self.include_dir = try result_buf.toOwnedSlice();
+        self.include_dir = try result_buf.toOwnedSlice(gpa);
         return;
     }
 
@@ -430,8 +430,8 @@ fn findNativeCrtDirWindows(
     var install_buf: [2]std.sig.WindowsSdk.Installation = undefined;
     const installs = fillInstallations(&install_buf, sdk);
 
-    var result_buf = std.array_list.Managed(u8).init(gpa);
-    defer result_buf.deinit();
+    var result_buf: std.ArrayList(u8) = .empty;
+    defer result_buf.deinit(gpa);
 
     const arch_sub_dir = switch (target.cpu.arch) {
         .x86 => "x86",
@@ -442,8 +442,8 @@ fn findNativeCrtDirWindows(
     };
 
     for (installs) |install| {
-        result_buf.shrinkAndFree(0);
-        try result_buf.print("{s}\\Lib\\{s}\\ucrt\\{s}", .{ install.path, install.version, arch_sub_dir });
+        result_buf.shrinkAndFree(gpa, 0);
+        try result_buf.print(gpa, "{s}\\Lib\\{s}\\ucrt\\{s}", .{ install.path, install.version, arch_sub_dir });
 
         var dir = Io.Dir.cwd().openDir(io, result_buf.items, .{}) catch |err| switch (err) {
             error.FileNotFound,
@@ -460,7 +460,7 @@ fn findNativeCrtDirWindows(
             else => return error.FileSystem,
         };
 
-        self.crt_dir = try result_buf.toOwnedSlice();
+        self.crt_dir = try result_buf.toOwnedSlice(gpa);
         return;
     }
     return error.LibCRuntimeNotFound;
@@ -497,8 +497,8 @@ fn findNativeKernel32LibDir(
     var install_buf: [2]std.sig.WindowsSdk.Installation = undefined;
     const installs = fillInstallations(&install_buf, sdk);
 
-    var result_buf = std.array_list.Managed(u8).init(gpa);
-    defer result_buf.deinit();
+    var result_buf: std.ArrayList(u8) = .empty;
+    defer result_buf.deinit(gpa);
 
     const arch_sub_dir = switch (args.target.cpu.arch) {
         .x86 => "x86",
@@ -509,8 +509,8 @@ fn findNativeKernel32LibDir(
     };
 
     for (installs) |install| {
-        result_buf.shrinkAndFree(0);
-        try result_buf.print("{s}\\Lib\\{s}\\um\\{s}", .{ install.path, install.version, arch_sub_dir });
+        result_buf.shrinkAndFree(gpa, 0);
+        try result_buf.print(gpa, "{s}\\Lib\\{s}\\um\\{s}", .{ install.path, install.version, arch_sub_dir });
 
         var dir = Io.Dir.cwd().openDir(io, result_buf.items, .{}) catch |err| switch (err) {
             error.FileNotFound,
@@ -527,7 +527,7 @@ fn findNativeKernel32LibDir(
             else => return error.FileSystem,
         };
 
-        self.kernel32_lib_dir = try result_buf.toOwnedSlice();
+        self.kernel32_lib_dir = try result_buf.toOwnedSlice(gpa);
         return;
     }
     return error.LibCKernel32LibNotFound;
@@ -597,14 +597,14 @@ fn ccPrintFileName(gpa: Allocator, io: Io, args: CCPrintFileNameOptions) ![]u8 {
         break :blk false;
     };
 
-    var argv = std.array_list.Managed([]const u8).init(gpa);
-    defer argv.deinit();
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(gpa);
 
-    const arg1 = try std.fmt.allocPrint(gpa, "-print-file-name={s}", .{args.search_basename});
+    const arg1 = try gpa.print("-print-file-name={s}", .{args.search_basename});
     defer gpa.free(arg1);
 
-    try appendCcExe(&argv, skip_cc_env_var, &environ_map);
-    try argv.append(arg1);
+    try appendCcExe(gpa, &argv, skip_cc_env_var, &environ_map);
+    try argv.append(gpa, arg1);
 
     const run_res = std.process.run(gpa, io, .{
         .stdout_limit = .limited(1024 * 1024),
@@ -691,12 +691,13 @@ fn fillInstallations(
 const inf_loop_env_key = "ZIG_IS_DETECTING_LIBC_PATHS";
 
 fn appendCcExe(
-    args: *std.array_list.Managed([]const u8),
+    gpa: Allocator,
+    args: *std.ArrayList([]const u8),
     skip_cc_env_var: bool,
     environ_map: *const Environ.Map,
 ) !void {
     const default_cc_exe = if (is_windows) "cc.exe" else "cc";
-    try args.ensureUnusedCapacity(1);
+    try args.ensureUnusedCapacity(gpa, 1);
     if (skip_cc_env_var) {
         args.appendAssumeCapacity(default_cc_exe);
         return;
@@ -708,7 +709,7 @@ fn appendCcExe(
     // Respect space-separated flags to the C compiler.
     var it = std.mem.tokenizeScalar(u8, cc_env_var, ' ');
     while (it.next()) |arg| {
-        try args.append(arg);
+        try args.append(gpa, arg);
     }
 }
 
@@ -1071,7 +1072,7 @@ pub fn addToHash(opt_lci: ?*const LibCInstallation, hh: *Cache.HashHelper, abi: 
     hh.add(true);
     hh.addOptionalBytes(lci.crt_dir);
     switch (abi) {
-        .msvc, .itanium => {
+        .msvc => {
             hh.addOptionalBytes(lci.msvc_lib_dir);
             hh.addOptionalBytes(lci.kernel32_lib_dir);
         },
@@ -1086,7 +1087,8 @@ fn testParseLibCFile(io: Io, triple: []const u8, contents: []const u8) !LibCInst
     try tmp.dir.writeFile(io, .{ .sub_path = "libc.txt", .data = contents });
     const path = try fs.path.join(gpa, &.{ ".sig-cache", "tmp", tmp.sub_path[0..], "libc.txt" });
     defer gpa.free(path);
-    const target = try std.sig.system.resolveTargetQuery(io, try std.Target.Query.parse(.{ .arch_os_abi = triple }));
+    var diags: std.sig.system.ResolveTargetDiagnostics = .none;
+    const target = try std.sig.system.resolveTargetQuery(io, gpa, try std.Target.Query.parse(.{ .arch_os_abi = triple }), &diags);
     return parse(gpa, io, path, &target);
 }
 

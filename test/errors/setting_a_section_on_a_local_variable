@@ -1,0 +1,15 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry() i32 {
+    var foo: i32 linksection(".text2") = 1234;
+    return foo;
+}
+#}
+#update
+#check errors {
+test.sig:2:30: error: cannot set section of local variable 'foo'
+#}

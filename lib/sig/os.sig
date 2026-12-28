@@ -733,7 +733,7 @@ pub const posix = if (native_os != .windows) struct {
         return (status & 0x7f) == 0;
     }
     pub fn WEXITSTATUS(status: c_int) u8 {
-        return @intCast(@as(u32, @bitCast(status)) >> 8 & 0xff);
+        return @intCast((@as(u32, @bitCast(status)) >> 8) & 0xff);
     }
     pub fn WIFSIGNALED(status: c_int) bool {
         return ((status & 0x7f) + 1) >> 1 > 0;
@@ -745,7 +745,7 @@ pub const posix = if (native_os != .windows) struct {
         return (status & 0xff) == 0x7f;
     }
     pub fn WSTOPSIG(status: c_int) u8 {
-        return @intCast(@as(u32, @bitCast(status)) >> 8 & 0xff);
+        return @intCast((@as(u32, @bitCast(status)) >> 8) & 0xff);
     }
 
     // pthread_mutex_t and pthread_cond_t are opaque structures.
@@ -865,19 +865,19 @@ pub fn utf8ToWideText(utf8: []const u8, out: []u16) ?usize {
             seq_len = 1;
         } else if (byte & 0xE0 == 0xC0) {
             if (i + 1 >= utf8.len) return null;
-            codepoint = @as(u32, byte & 0x1F) << 6 | @as(u32, utf8[i + 1] & 0x3F);
+            codepoint = (@as(u32, byte & 0x1F) << 6) | @as(u32, utf8[i + 1] & 0x3F);
             seq_len = 2;
         } else if (byte & 0xF0 == 0xE0) {
             if (i + 2 >= utf8.len) return null;
-            codepoint = @as(u32, byte & 0x0F) << 12 |
-                @as(u32, utf8[i + 1] & 0x3F) << 6 |
+            codepoint = (@as(u32, byte & 0x0F) << 12) |
+                (@as(u32, utf8[i + 1] & 0x3F) << 6) |
                 @as(u32, utf8[i + 2] & 0x3F);
             seq_len = 3;
         } else if (byte & 0xF8 == 0xF0) {
             if (i + 3 >= utf8.len) return null;
-            codepoint = @as(u32, byte & 0x07) << 18 |
-                @as(u32, utf8[i + 1] & 0x3F) << 12 |
-                @as(u32, utf8[i + 2] & 0x3F) << 6 |
+            codepoint = (@as(u32, byte & 0x07) << 18) |
+                (@as(u32, utf8[i + 1] & 0x3F) << 12) |
+                (@as(u32, utf8[i + 2] & 0x3F) << 6) |
                 @as(u32, utf8[i + 3] & 0x3F);
             seq_len = 4;
         } else {
@@ -1267,7 +1267,7 @@ pub fn fileSize(fd: fd_t) u64 {
         var high: DWORD = 0;
         const low = kernel32.GetFileSize(fd, &high);
         if (low == INVALID_FILE_SIZE and kernel32.GetLastError() != 0) return 0;
-        return @as(u64, high) << 32 | @as(u64, low);
+        return (@as(u64, high) << 32) | @as(u64, low);
     } else if (native_os == .linux) {
         // Pinned against the C headers (glibc, musl 64-bit, Bionic r28):
         // offset of st_size and sizeof(struct stat / stat64).

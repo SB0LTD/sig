@@ -1,0 +1,24 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const Letter = enum {
+    A,
+    B,
+    C,
+};
+const Payload = union(Letter) {
+    A: i32,
+    B: f64,
+};
+export fn entry() usize {
+    return @sizeOf(Payload);
+}
+#}
+#update
+#check errors {
+test.sig:6:17: error: enum field 'C' missing from union
+test.sig:4:5: note: enum field here
+#}

@@ -2,6 +2,7 @@ const builtin = @import("builtin");
 
 const std = @import("std");
 const c = std.c;
+const assert = std.safety.assert;
 
 const symbol = @import("../c.sig").symbol;
 
@@ -52,6 +53,6 @@ fn pthread_spin_unlock(s: *c.pthread_spinlock_t) callconv(.c) c_int {
     const spin: *SpinLock = @ptrCast(s);
 
     // "The results are undefined if the lock is not held by the calling thread"
-    std.debug.assert(@atomicRmw(SpinLock, spin, .Xchg, .unlocked, .release) == .locked);
+    assert(@atomicRmw(SpinLock, spin, .Xchg, .unlocked, .release) == .locked);
     return 0;
 }

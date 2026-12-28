@@ -1,0 +1,18 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+fn a() noreturn {
+    return;
+}
+export fn entry() void {
+    a();
+}
+#}
+#update
+#check errors {
+test.sig:2:5: error: function declared 'noreturn' returns
+test.sig:1:8: note: 'noreturn' declared here
+#}

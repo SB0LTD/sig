@@ -552,6 +552,7 @@ pub fn analyze(isel: *Select, air_body: []const Air.Inst.Index) !void {
         .tag_name,
         .error_name,
         .cmp_lte_errors_len,
+        .freeze,
         => {
             const un_op = air_data[@backingInt(air_inst_index)].un_op;
 
@@ -6985,6 +6986,9 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                     if (try payload_part_it.only(isel)) |payload_part_vi|
                         try payload_part_vi.defUndef(isel, payload_ty, .{});
                 }
+                // The error is defined: whatever is still expected in a register is payload or padding,
+                // which has no value here. Release those registers (the two of a slice, for example).
+                try error_union_vi.value.releaseUndefRegisters(isel);
             }
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
@@ -7057,8 +7061,8 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         8 * field_ty.abiSize(zcu),
                         false,
                     },
-                    .@"packed" => .{
-                        if (zcu.typeToPackedStruct(agg_ty)) |loaded_struct|
+                    .@"bitpack" => .{
+                        if (zcu.typeToBitpackStruct(agg_ty)) |loaded_struct|
                             zcu.structPackedFieldBitOffset(loaded_struct, extra.field_index)
                         else
                             0,
@@ -10311,7 +10315,7 @@ fn movImmediate(isel: *Select, dst_reg: Register, src_imm: u64) !void {
                     .{ .immediate = .{
                         .N = @fromBackingInt(@intCast(elem_width >> 6)),
                         .immr = hi + mid_masked,
-                        .imms = ((((lo + hi) & smask) | mid_masked) - 1) | -%@as(u6, @truncate(elem_width)) << 1,
+                        .imms = ((((lo + hi) & smask) | mid_masked) - 1) | (-%@as(u6, @truncate(elem_width)) << 1),
                     } },
                 ));
             }
@@ -11432,7 +11436,7 @@ pub const Value = struct {
         if (!std.debug.runtime_safety) assert(@sizeOf(Value) == 32);
     }
 
-    pub const Flags = packed struct(u32) {
+    pub const Flags = bitpack struct(u32) {
         alignment: InternPool.Alignment,
         parent_tag: Parent.Tag,
         location_tag: Location.Tag,
@@ -11473,7 +11477,7 @@ pub const Value = struct {
         };
     };
 
-    pub const Indirect = packed struct(u32) {
+    pub const Indirect = bitpack struct(u32) {
         base: Register.Alias,
         offset: i25,
 
@@ -11623,6 +11627,16 @@ pub const Value = struct {
 
         pub fn isUsed(vi: Value.Index, isel: *Select) bool {
             return vi.valueParent(isel)[1].parent(isel) != .unallocated or vi.hasRegisterRecursive(isel);
+        }
+
+        /// Define every part of `vi` that a later use expects in a register, without giving it a value.
+        fn releaseUndefRegisters(vi: Value.Index, isel: *Select) !void {
+            if (vi.register(isel)) |_| {
+                _ = try vi.defReg(isel);
+                return;
+            }
+            var part_it = vi.parts(isel);
+            if (part_it.only() == null) while (part_it.next()) |part_vi| try part_vi.releaseUndefRegisters(isel);
         }
 
         fn hasRegisterRecursive(vi: Value.Index, isel: *Select) bool {
@@ -13482,8 +13496,8 @@ pub const Value = struct {
                         const loaded_struct = ip.loadStructType(ty.toIntern());
                         switch (loaded_struct.layout) {
                             .auto, .@"extern" => {},
-                            .@"packed" => continue :type_key .{
-                                .int_type = ip.indexToKey(loaded_struct.packed_backing_int_type).int_type,
+                            .@"bitpack" => continue :type_key .{
+                                .int_type = ip.indexToKey(loaded_struct.bitpack_backing_int_type).int_type,
                             },
                         }
                         const min_part_log2_stride: u5 = if (size > 16) 4 else if (size > 8) 3 else 0;
@@ -13618,7 +13632,7 @@ pub const Value = struct {
                         const loaded_union = ip.loadUnionType(ty.toIntern());
                         switch (loaded_union.layout) {
                             .auto, .@"extern" => {},
-                            .@"packed" => continue :type_key .{ .int_type = .{
+                            .@"bitpack" => continue :type_key .{ .int_type = .{
                                 .signedness = .unsigned,
                                 .bits = @intCast(ty.bitSize(zcu)),
                             } },
@@ -14030,7 +14044,7 @@ pub const Value = struct {
                                         if (feat_fp16) {
                                             const Repr = std.math.FloatRepr(f16);
                                             const repr: Repr = @bitCast(imm);
-                                            if (repr.mantissa & std.math.maxInt(Repr.Mantissa) >> 5 == 0 and switch (repr.exponent) {
+                                            if (repr.mantissa & (std.math.maxInt(Repr.Mantissa) >> 5) == 0 and switch (repr.exponent) {
                                                 .denormal, .infinite => false,
                                                 else => std.math.cast(i3, repr.exponent.unbias() - 1) != null,
                                             }) break :free try isel.emit(.fmov(mat.ra.h(), .{ .immediate = imm }));
@@ -14054,7 +14068,7 @@ pub const Value = struct {
                                         } };
                                         const Repr = std.math.FloatRepr(f32);
                                         const repr: Repr = @bitCast(imm);
-                                        if (repr.mantissa & std.math.maxInt(Repr.Mantissa) >> 5 == 0 and switch (repr.exponent) {
+                                        if (repr.mantissa & (std.math.maxInt(Repr.Mantissa) >> 5) == 0 and switch (repr.exponent) {
                                             .denormal, .infinite => false,
                                             else => std.math.cast(i3, repr.exponent.unbias() - 1) != null,
                                         }) break :free try isel.emit(.fmov(mat.ra.s(), .{ .immediate = @floatCast(imm) }));
@@ -14077,7 +14091,7 @@ pub const Value = struct {
                                         } };
                                         const Repr = std.math.FloatRepr(f64);
                                         const repr: Repr = @bitCast(imm);
-                                        if (repr.mantissa & std.math.maxInt(Repr.Mantissa) >> 5 == 0 and switch (repr.exponent) {
+                                        if (repr.mantissa & (std.math.maxInt(Repr.Mantissa) >> 5) == 0 and switch (repr.exponent) {
                                             .denormal, .infinite => false,
                                             else => std.math.cast(i3, repr.exponent.unbias() - 1) != null,
                                         }) break :free try isel.emit(.fmov(mat.ra.d(), .{ .immediate = @floatCast(imm) }));
@@ -14357,7 +14371,7 @@ pub const Value = struct {
                                                     field_offset += field_size;
                                                 }
                                             },
-                                            .@"extern", .@"packed" => {},
+                                            .@"extern", .@"bitpack" => {},
                                         }
                                     },
                                     .tuple_type => |tuple_type| {
@@ -14796,7 +14810,7 @@ fn writeKeyToMemory(isel: *Select, constant_key: InternPool.Key, buffer: []u8) e
                             field_offset += field_size;
                         }
                     },
-                    .@"extern", .@"packed" => return false,
+                    .@"extern", .@"bitpack" => return false,
                 }
             },
             .tuple_type => |tuple_type| {
@@ -15631,7 +15645,7 @@ pub const CallAbiIterator = struct {
                 const loaded_struct = ip.loadStructType(ty.toIntern());
                 switch (loaded_struct.layout) {
                     .auto, .@"extern" => {},
-                    .@"packed" => continue :type_key ip.indexToKey(loaded_struct.packed_backing_int_type),
+                    .@"bitpack" => continue :type_key ip.indexToKey(loaded_struct.bitpack_backing_int_type),
                 }
                 const size = wip_vi.size(isel);
                 if (size <= 16 * 4) homogeneous_aggregate: {
@@ -15725,7 +15739,7 @@ pub const CallAbiIterator = struct {
                 const loaded_union = ip.loadUnionType(ty.toIntern());
                 switch (loaded_union.layout) {
                     .auto, .@"extern" => {},
-                    .@"packed" => continue :type_key .{ .int_type = .{
+                    .@"bitpack" => continue :type_key .{ .int_type = .{
                         .signedness = .unsigned,
                         .bits = @intCast(ty.bitSize(zcu)),
                     } },
@@ -15984,7 +15998,7 @@ pub const CallAbiIterator = struct {
 };
 
 const Air = @import("../../Air.sig");
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const codegen = @import("../../codegen.sig");
 const Constant = @import("../../Value.sig");
 const InternPool = @import("../../InternPool.sig");

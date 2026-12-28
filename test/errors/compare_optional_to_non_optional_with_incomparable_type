@@ -1,0 +1,16 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry() void {
+    const x: ?[3]i32 = undefined;
+    const y: [3]i32 = undefined;
+    _ = (x == y);
+}
+#}
+#update
+#check errors {
+test.sig:4:12: error: operator == not allowed for type '?[3]i32'
+#}

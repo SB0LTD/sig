@@ -6,7 +6,7 @@ const native_endian = builtin.target.cpu.arch.endian();
 const std = @import("../std.sig");
 const Writer = std.Io.Writer;
 const Limit = std.Io.Limit;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
 const ArrayList = std.ArrayList;
@@ -743,9 +743,6 @@ pub inline fn readSliceEndianAlloc(
     return dest;
 }
 
-/// Deprecated; use readAllocAll. to be removed after 0.17.
-pub const readAlloc = readAllocAll;
-
 /// Shortcut for calling `readSliceAll` with a buffer provided by `allocator`.
 pub fn readAllocAll(r: *Reader, allocator: Allocator, len: usize) ReadAllocError![]u8 {
     const dest = try allocator.alloc(u8, len);
@@ -956,8 +953,8 @@ pub fn peekDelimiterExclusive(r: *Reader, delimiter: u8) DelimiterError![]u8 {
     return result[0 .. result.len - 1];
 }
 
-/// Appends to `w` contents by reading from the stream until `delimiter` is
-/// found. Does not write the delimiter itself.
+/// Appends to `w` contents by reading from the stream until `delimiter` is found.
+/// Does not write the delimiter itself.
 ///
 /// Does not discard the delimiter from the `Reader`.
 ///
@@ -981,6 +978,8 @@ pub fn streamDelimiter(r: *Reader, w: *Writer, delimiter: u8) StreamError!usize 
 
 /// Appends to `w` contents by reading from the stream until `delimiter` is found.
 /// Does not write the delimiter itself.
+///
+/// Does not discard the delimiter from the `Reader`.
 ///
 /// Returns number of bytes streamed, which may be zero. If the stream reaches
 /// the end, the reader buffer will be empty when this function returns.
@@ -1213,7 +1212,7 @@ pub fn takeVarInt(r: *Reader, comptime Int: type, endian: std.builtin.Endian, n:
 /// * `peekStructPointer`
 /// * `takeStruct`
 pub fn takeStructPointer(r: *Reader, comptime T: type) Error!*align(1) T {
-    // Only extern and packed structs have defined in-memory layout.
+    // Only extern and bitpack structs have defined in-memory layout.
     comptime assert(@typeInfo(T).@"struct".layout != .auto);
     return @ptrCast(try r.takeArray(@sizeOf(T)));
 }
@@ -1227,12 +1226,12 @@ pub fn takeStructPointer(r: *Reader, comptime T: type) Error!*align(1) T {
 /// * `takeStructPointer`
 /// * `peekStruct`
 pub fn peekStructPointer(r: *Reader, comptime T: type) Error!*align(1) T {
-    // Only extern and packed structs have defined in-memory layout.
+    // Only extern and bitpack structs have defined in-memory layout.
     comptime assert(@typeInfo(T).@"struct".layout != .auto);
     return @ptrCast(try r.peekArray(@sizeOf(T)));
 }
 
-/// This function is inline to avoid referencing `std.mem.byteSwapAllFields`
+/// This function is inline to avoid referencing `std.mem.byteSwap`
 /// when `endian` is comptime-known and matches the host endianness.
 ///
 /// See also:
@@ -1247,7 +1246,7 @@ pub inline fn takeStruct(r: *Reader, comptime T: type, endian: std.builtin.Endia
                 try r.readSliceEndian(T, (&res)[0..1], endian);
                 return res;
             },
-            .@"packed" => {
+            .@"bitpack" => {
                 return @bitCast(try takeInt(r, info.backing_integer.?, endian));
             },
         },
@@ -1257,7 +1256,7 @@ pub inline fn takeStruct(r: *Reader, comptime T: type, endian: std.builtin.Endia
 
 /// Asserts the buffer was initialized with a capacity at least `@sizeOf(T)`.
 ///
-/// This function is inline to avoid referencing `std.mem.byteSwapAllFields`
+/// This function is inline to avoid referencing `std.mem.byteSwap`
 /// when `endian` is comptime-known and matches the host endianness.
 ///
 /// See also:
@@ -1269,10 +1268,10 @@ pub inline fn peekStruct(r: *Reader, comptime T: type, endian: std.builtin.Endia
             .auto => @compileError("ill-defined memory layout"),
             .@"extern" => {
                 var res = (try r.peekStructPointer(T)).*;
-                if (native_endian != endian) std.mem.byteSwapAllFields(T, &res);
+                if (native_endian != endian) std.mem.byteSwap(T, &res);
                 return res;
             },
-            .@"packed" => {
+            .@"bitpack" => {
                 return @bitCast(try peekInt(r, info.backing_integer.?, endian));
             },
         },
@@ -1314,7 +1313,7 @@ pub fn takeLeb128(r: *Reader, comptime T: type) TakeLeb128Error!T {
         .int => |info| info,
         else => @compileError(@typeName(T) ++ " not supported"),
     };
-    const Byte = packed struct { bits: u7, more: bool };
+    const Byte = bitpack struct { bits: u7, more: bool };
 
     if (info.bits <= 7) {
         var byte: Byte = undefined;
@@ -1944,9 +1943,9 @@ test "takeDelimiterInclusive on an indirect reader when it rebases" {
     }
 }
 
-test "takeStruct and peekStruct packed" {
+test "takeStruct and peekStruct bitpack" {
     var r: Reader = .fixed(&.{ 0b11110000, 0b00110011 });
-    const S = packed struct(u16) { a: u2, b: u6, c: u7, d: u1 };
+    const S = bitpack struct(u16) { a: u2, b: u6, c: u7, d: u1 };
 
     try testing.expectEqual(@as(S, .{
         .a = 0b11,

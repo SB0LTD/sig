@@ -1,0 +1,217 @@
+.{
+    .sig_name = "alpha",
+    .llvm = null,
+    .extra_features = .{
+        .{
+            .sig_name = "bwx",
+            .desc = "Enable byte/word extensions",
+            .deps = .{},
+        },
+        .{
+            .sig_name = "cix",
+            .desc = "Enable counting extensions",
+            .deps = .{},
+        },
+        .{
+            .sig_name = "fix",
+            .desc = "Enable FPR-to-GPR move and square root extensions",
+            .deps = .{
+                "fpu",
+            },
+        },
+        .{
+            .sig_name = "fpu",
+            .desc = "Enable floating point registers and common floating point instructions",
+            .deps = .{},
+        },
+        .{
+            .sig_name = "fpu_ieee",
+            .desc = "Enable IEEE floating point instructions",
+            .deps = .{
+                "fpu",
+            },
+        },
+        .{
+            .sig_name = "fpu_ieee_infr",
+            .desc = "Enable IEEE rounding towards plus and minus infinity",
+            .deps = .{
+                "fpu_ieee",
+            },
+        },
+        .{
+            .sig_name = "fpu_vax",
+            .desc = "Enable VAX floating point instructions",
+            .deps = .{
+                "fpu",
+            },
+        },
+        .{
+            .sig_name = "lock_prefetch",
+            .desc = "Prefetch with modify intent speeds up lock acquisition",
+            .deps = .{},
+        },
+        .{
+            .sig_name = "mvi",
+            .desc = "Enable motion video extensions",
+            .deps = .{},
+        },
+        .{
+            .sig_name = "precise_traps",
+            .desc = "Enable precise arithmetic trap reporting",
+            .deps = .{},
+        },
+    },
+    .extra_models = .{
+        .{
+            .llvm_name = null,
+            .sig_name = "ev4",
+            .features = .{
+                "fpu_ieee_infr",
+                "fpu_vax",
+            },
+        },
+        .{
+            .llvm_name = null,
+            .sig_name = "ev45",
+            .features = .{
+                "fpu_ieee_infr",
+                "fpu_vax",
+            },
+        },
+        .{
+            .llvm_name = null,
+            .sig_name = "ev5",
+            .features = .{
+                "fpu_ieee_infr",
+                "fpu_vax",
+            },
+        },
+        .{
+            .llvm_name = null,
+            .sig_name = "ev56",
+            .features = .{
+                "bwx",
+                "fpu_ieee_infr",
+                "fpu_vax",
+            },
+        },
+        .{
+            .llvm_name = null,
+            .sig_name = "ev6",
+            .features = .{
+                "bwx",
+                "fix",
+                "fpu_ieee_infr",
+                "fpu_vax",
+                "mvi",
+                "precise_traps",
+            },
+        },
+        .{
+            .llvm_name = null,
+            .sig_name = "ev67",
+            .features = .{
+                "bwx",
+                "cix",
+                "fix",
+                "fpu_ieee_infr",
+                "fpu_vax",
+                "lock_prefetch",
+                "mvi",
+                "precise_traps",
+            },
+        },
+        .{
+            .llvm_name = null,
+            .sig_name = "ev68",
+            .features = .{
+                "bwx",
+                "cix",
+                "fix",
+                "fpu_ieee_infr",
+                "fpu_vax",
+                "lock_prefetch",
+                "mvi",
+                "precise_traps",
+            },
+        },
+        .{
+            .llvm_name = null,
+            .sig_name = "ev69",
+            .features = .{
+                "bwx",
+                "cix",
+                "fix",
+                "fpu_ieee_infr",
+                "fpu_vax",
+                "lock_prefetch",
+                "mvi",
+                "precise_traps",
+            },
+        },
+        .{
+            .llvm_name = null,
+            .sig_name = "ev7",
+            .features = .{
+                "bwx",
+                "cix",
+                "fix",
+                "fpu_ieee_infr",
+                "fpu_vax",
+                "lock_prefetch",
+                "mvi",
+                "precise_traps",
+            },
+        },
+        .{
+            .llvm_name = null,
+            .sig_name = "ev79",
+            .features = .{
+                "bwx",
+                "cix",
+                "fix",
+                "fpu_ieee_infr",
+                "fpu_vax",
+                "lock_prefetch",
+                "mvi",
+                "precise_traps",
+            },
+        },
+        .{
+            .llvm_name = null,
+            .sig_name = "lca4",
+            .features = .{
+                "fpu_ieee_infr",
+                "fpu_vax",
+            },
+        },
+        .{
+            .llvm_name = null,
+            .sig_name = "lca45",
+            .features = .{
+                "fpu_ieee_infr",
+                "fpu_vax",
+            },
+        },
+        .{
+            .llvm_name = null,
+            .sig_name = "pca56",
+            .features = .{
+                "bwx",
+                "fpu_ieee_infr",
+                "fpu_vax",
+                "mvi",
+            },
+        },
+        .{
+            .llvm_name = null,
+            .sig_name = "pca57",
+            .features = .{
+                "bwx",
+                "fpu_ieee_infr",
+                "fpu_vax",
+                "mvi",
+            },
+        },
+    },
+}

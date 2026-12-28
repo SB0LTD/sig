@@ -1,0 +1,13 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+u32,
+comptime u8 = 123,
+#}
+#update
+#check errors {
+test.sig:1:1: error: file cannot be a tuple
+#}

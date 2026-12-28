@@ -1,0 +1,20 @@
+#sig build-obj {
+--name test -fno-emit-bin
+--dep foo -Mroot=test.sig
+-Mfoo=foo.sig
+#}
+
+#write test.sig {
+comptime {
+    _ = @import("foo");
+    _ = @import("foo.sig");
+}
+#}
+#write foo.sig "const dummy = 0;"
+#update
+#check errors {
+foo.sig:1:1: error: file exists in modules 'foo' and 'root'
+foo.sig:1:1: note: files must belong to only one module
+foo.sig:1:1: note: file is the root of module 'foo'
+test.sig:3:17: note: file is imported here by the root of module 'root'
+#}

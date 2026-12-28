@@ -130,10 +130,10 @@ fn writeReleaseHighlights(w: *std.Io.Writer) std.Io.Writer.Error!void {
         \\
         \\| Platform | Backend | Download |
         \\|---|---|---|
-        \\| x86_64-linux | Full LLVM 22.1.8 | [tar.xz](https://github.com/SB0LTD/sig/releases/latest/download/sig-x86_64-linux.tar.xz) |
-        \\| aarch64-linux | Full LLVM 22.1.8 | [tar.xz](https://github.com/SB0LTD/sig/releases/latest/download/sig-aarch64-linux.tar.xz) |
-        \\| aarch64-macos | Full LLVM 22.1.8 | [tar.xz](https://github.com/SB0LTD/sig/releases/latest/download/sig-aarch64-macos.tar.xz) |
-        \\| x86_64-windows | Full LLVM 22.1.8 | [zip](https://github.com/SB0LTD/sig/releases/latest/download/sig-x86_64-windows.zip) |
+        \\| x86_64-linux | Full LLVM 23.1.8 | [tar.xz](https://github.com/SB0LTD/sig/releases/latest/download/sig-x86_64-linux.tar.xz) |
+        \\| aarch64-linux | Full LLVM 23.1.8 | [tar.xz](https://github.com/SB0LTD/sig/releases/latest/download/sig-aarch64-linux.tar.xz) |
+        \\| aarch64-macos | Full LLVM 23.1.8 | [tar.xz](https://github.com/SB0LTD/sig/releases/latest/download/sig-aarch64-macos.tar.xz) |
+        \\| x86_64-windows | Full LLVM 23.1.8 | [zip](https://github.com/SB0LTD/sig/releases/latest/download/sig-x86_64-windows.zip) |
         \\| aarch64-sb0 | Native allocator-free SB0K runner | [sb0k](https://github.com/SB0LTD/sig/releases/latest/download/sig-aarch64-sb0-runner.sb0k) |
         \\
         \\The final release is produced by Sig itself. CMake and upstream Zig are absent
@@ -225,7 +225,7 @@ fn writeSyncStatus(w: *std.Io.Writer, manifest: SyncManifest) std.Io.Writer.Erro
         }
         try w.writeAll(" |\n");
         try w.writeAll("| **Upstream** | [codeberg.org/ziglang/zig](https://codeberg.org/ziglang/zig) |\n");
-        try w.writeAll("| **Base version** | Sig 0.17.0-dev · LLVM 22.1.8 |\n");
+        try w.writeAll("| **Base version** | Sig 0.17.0-dev · LLVM 23.1.8 |\n");
         try w.writeAll("| **Sync frequency** | Every commit (< 1 min latency) |\n\n");
     } else {
         try w.writeAll("No sync data available.\n\n");

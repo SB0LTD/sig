@@ -13,7 +13,7 @@ buffers and bounded containers which the caller provides. Source files end in
 `.sig`; the compiler does not accept `.zig` files.
 
 ```
-sig 0.6.15 (zig 0.17.0)
+sig 0.7.0 (zig 0.18.0)
 ```
 
 The repo is sovereign: it owns its bootstrap, its own build system, its standard
@@ -48,7 +48,7 @@ which is the single most important thing when navigating the codebase.
 ### 2.1 Main Compiler (the Zig fork) — `src/` + `lib/`
 
 This is the production compiler. It is a fork of the Zig compiler where every
-`.zig` source file has been renamed to `.sig`. It uses **LLVM 22.1.8** as its
+`.zig` source file has been renamed to `.sig`. It uses **LLVM 23.1.8** as its
 primary backend and supports the full Zig
 target matrix.
 
@@ -93,7 +93,7 @@ another IR:
 | Spork8 | `src/codegen/spork8/` | Custom 8-bit target |
 | WebAssembly | `src/codegen/wasm/` | wasm32/wasm64 |
 | C backend | `src/codegen/c/`, `src/codegen/c.sig` | Emits C source (used in bootstrap) |
-| LLVM backend | `src/codegen/llvm/`, `src/codegen/llvm.sig` | The primary release backend — LLVM 22.1.8 |
+| LLVM backend | `src/codegen/llvm/`, `src/codegen/llvm.sig` | The primary release backend — LLVM 23.1.8 |
 
 #### 2.1.2 Linkers (`src/link/`)
 
@@ -227,17 +227,17 @@ The release train produces four LLVM-backed toolchains plus an SB0 native runner
 
 | Target | Backend | Artifact |
 |---|---|---|
-| `x86_64-linux-musl` | Full LLVM 22.1.8 | `sig-x86_64-linux.tar.xz` |
-| `aarch64-linux-musl` | Full LLVM 22.1.8 | `sig-aarch64-linux.tar.xz` |
-| `aarch64-macos-none` | Full LLVM 22.1.8 | `sig-aarch64-macos.tar.xz` |
-| `x86_64-windows-gnu` | Full LLVM 22.1.8 | `sig-x86_64-windows.zip` |
+| `x86_64-linux-musl` | Full LLVM 23.1.8 | `sig-x86_64-linux.tar.xz` |
+| `aarch64-linux-musl` | Full LLVM 23.1.8 | `sig-aarch64-linux.tar.xz` |
+| `aarch64-macos-none` | Full LLVM 23.1.8 | `sig-aarch64-macos.tar.xz` |
+| `x86_64-windows-gnu` | Full LLVM 23.1.8 | `sig-x86_64-windows.zip` |
 | `aarch64-sb0` | Native allocator-free | `sig-aarch64-sb0-runner.sb0k` |
 
 ### 5.1 Workflows
 
 | Workflow | Purpose |
 |---|---|
-| `build-llvm.yaml` | Builds the 7 immutable LLVM 22.1.8 closures |
+| `build-llvm.yaml` | Builds the 7 immutable LLVM 23.1.8 closures |
 | `build-bootstrap.yaml` | Builds the 4 verified host bootstraps |
 | `release.yaml` | Full release train — compiles, verifies, packages, publishes |
 | `release-nollvm.yaml` | No-LLVM release (for SB0/native targets) |
@@ -430,7 +430,7 @@ The `.forgejo/` directory mirrors CI for a Forgejo instance, and
 | `build-llvm-local.ps1` | Local LLVM build helper |
 | `CMakeLists.txt` | CMake config for stage1 (host OS detection, C backend flags) |
 | `cmake/` | CMake modules |
-| `CHANGELOG.md` | Release history (0.2.0 → 0.6.15) |
+| `CHANGELOG.md` | Release history (0.2.0 → 0.7.0) |
 | `README.md` | Project readme (what Sig is, install, first program) |
 | `REPO_GUIDE.md` | This file |
 | `LICENSE` | MIT license |

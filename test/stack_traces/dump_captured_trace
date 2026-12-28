@@ -1,0 +1,36 @@
+#require safe-unwind
+#require !incremental
+#sig build-exe {
+--name test
+-Mroot=test.sig
+#}
+
+#write test.sig {
+pub fn main() void {
+    var stack_trace_buf: [8]usize = undefined;
+    dumpIt(&captureIt(&stack_trace_buf));
+}
+fn captureIt(buf: []usize) std.debug.StackTrace {
+    return captureItInner(buf);
+}
+fn dumpIt(st: *const std.debug.StackTrace) void {
+    std.debug.dumpStackTrace(st);
+}
+fn captureItInner(buf: []usize) std.debug.StackTrace {
+    return std.debug.captureCurrentStackTrace(.{}, buf);
+}
+const std = @import("std");
+#}
+#update
+#check stack-trace {
+test.sig:12:46: 0x? in captureItInner (test*)
+    return std.debug.captureCurrentStackTrace(.{}, buf);
+                                             ^
+test.sig:6:26: 0x? in captureIt (test*)
+    return captureItInner(buf);
+                         ^
+test.sig:3:22: 0x? in main (test*)
+    dumpIt(&captureIt(&stack_trace_buf));
+                     ^
+...
+#}

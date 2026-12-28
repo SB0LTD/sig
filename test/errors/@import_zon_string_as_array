@@ -1,0 +1,19 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry() void {
+    const f: [5]u8 = @import("hello.zon");
+    _ = f;
+}
+#}
+#write hello.zon {
+"hello"
+#}
+#update
+#check errors {
+hello.zon:1:1: error: expected type '[5]u8'
+test.sig:2:30: note: imported here
+#}

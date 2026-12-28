@@ -1,8 +1,9 @@
-#exe {
--Mroot=main.sig
+#sig build-exe {
+--name test
+-Mroot=test.sig
 #}
 
-#write main.sig {
+#write test.sig {
 const std = @import("std");
 pub fn main() !void {
     const str = getStr();
@@ -18,7 +19,7 @@ const io = std.Io.Threaded.global_single_threaded.io();
 foo
 #}
 
-#write main.sig {
+#write test.sig {
 const std = @import("std");
 pub fn main() !void {
     const str = getStr();
@@ -29,8 +30,7 @@ inline fn getStr() []const u8 {
 }
 const io = std.Io.Threaded.global_single_threaded.io();
 #}
-#update {
-change the string#}
+#update "change the string"
 #check stdout {
 bar
 #}

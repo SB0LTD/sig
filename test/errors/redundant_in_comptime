@@ -1,0 +1,14 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+comptime {
+    _ = @inComptime();
+}
+#}
+#update
+#check errors {
+test.sig:2:9: error: redundant '@inComptime' in comptime scope
+#}

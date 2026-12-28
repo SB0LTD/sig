@@ -1,0 +1,15 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+fn f() @bogus(foo) {}
+export fn entry() void {
+    _ = f();
+}
+#}
+#update
+#check errors {
+test.sig:1:8: error: invalid builtin function: '@bogus'
+#}

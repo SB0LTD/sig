@@ -1,6 +1,6 @@
 $TARGET = "x86_64-windows-gnu"
 $MCPU = "baseline"
-$PREFIX_PATH = "$($Env:USERPROFILE)\deps\zig+llvm+lld+clang-$TARGET-0.17.0-dev.203+073889523"
+$PREFIX_PATH = "$($Env:USERPROFILE)\deps\zig+llvm+lld+clang-$TARGET-0.18.0-dev.92+1e1964473"
 $ZIG = "$PREFIX_PATH\bin\zig.exe"
 $ZSF_MAX_RSS = if ($Env:ZSF_MAX_RSS) { $Env:ZSF_MAX_RSS } else { 0 }
 
@@ -52,10 +52,11 @@ stage3-release\bin\zig.exe build install test docs `
   --prefix stage4-release `
   --search-prefix "$PREFIX_PATH" `
   --test-timeout 30m `
+  -Dtest-runner-no-batch `
   -Dversion-string="$(stage3-release\bin\zig.exe version)" `
   -Dtarget="$TARGET" `
   -Dcpu="$MCPU" `
-  -Doptimize=ReleaseFast `
+  -Doptimize=fast `
   -Dstrip `
   -Duse-zig-libcxx `
   -Denable-llvm `
@@ -66,21 +67,22 @@ CheckLastExitCode
 
 # Ensure that the fuzzer at least compiles.
 # https://codeberg.org/ziglang/zig/issues/31893
-# stage3-release\bin\zig.exe build test-std --fuzz=1K -Dno-lib -Dfuzz-only -Doptimize=ReleaseSafe
+# stage3-release\bin\zig.exe build test-std --fuzz=1K -Dno-lib -Dfuzz-only -Doptimize=safe
 # CheckLastExitCode
-# stage3-release\bin\zig.exe build test-std --fuzz=1K -Dno-lib -Dfuzz-only -Doptimize=Debug
+# stage3-release\bin\zig.exe build test-std --fuzz=1K -Dno-lib -Dfuzz-only -Doptimize=debug
 # CheckLastExitCode
 
 # Ensure that stage3 and stage4 are byte-for-byte identical.
 Write-Output "If the following command fails, it means nondeterminism has been"
 Write-Output "introduced, making stage3 and stage4 no longer byte-for-byte identical."
-Compare-Object (Get-Content stage3-release\bin\zig.exe) (Get-Content stage4-release\bin\zig.exe)
-CheckLastExitCode
+if ((Get-FileHash stage3-release\bin\zig.exe).Hash -ne (Get-FileHash stage4-release\bin\zig.exe).Hash) {
+    exit 1
+}
 
 Write-Output "Build x86_64-windows-msvc behavior tests using the C backend..."
 stage3-release\bin\zig.exe build-obj `
   -ofmt=c `
-  -OReleaseSmall `
+  -Osmall `
   --name compiler_rt `
   -femit-bin="compiler_rt-x86_64-windows-msvc.c" `
   -target x86_64-windows-msvc `

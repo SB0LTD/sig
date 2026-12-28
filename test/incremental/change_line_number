@@ -1,8 +1,9 @@
-#exe {
--Mroot=main.sig
+#sig build-exe {
+--name test
+-Mroot=test.sig
 #}
 
-#write main.sig {
+#write test.sig {
 const std = @import("std");
 pub fn main() !void {
     try std.Io.File.stdout().writeStreamingAll(io, "foo\n");
@@ -14,7 +15,7 @@ const io = std.Io.Threaded.global_single_threaded.io();
 foo
 #}
 
-#write main.sig {
+#write test.sig {
 const std = @import("std");
 
 pub fn main() !void {
@@ -22,8 +23,7 @@ pub fn main() !void {
 }
 const io = std.Io.Threaded.global_single_threaded.io();
 #}
-#update {
-change line number#}
+#update "change line number"
 #check stdout {
 foo
 #}

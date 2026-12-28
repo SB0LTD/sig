@@ -1,0 +1,17 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+var a: u32 = 2;
+const b = a;
+export fn entry() void {
+    _ = b;
+}
+#}
+#update
+#check errors {
+test.sig:2:11: error: unable to resolve comptime value
+test.sig:2:11: note: initializer of container-level variable must be comptime-known
+#}

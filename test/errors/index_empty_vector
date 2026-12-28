@@ -1,0 +1,20 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn pointer() void {
+    const v0: @Vector(0, f32) = .{};
+    _ = (&v0)[0];
+}
+export fn value() void {
+    const v0: @Vector(0, f32) = .{};
+    _ = v0[0];
+}
+#}
+#update
+#check errors {
+test.sig:3:14: error: index into empty vector
+test.sig:7:11: error: index into empty vector
+#}

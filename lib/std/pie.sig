@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const elf = std.elf;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 
 const R_ALPHA_RELATIVE = 27;
 const R_AMD64_RELATIVE = 8;
@@ -29,7 +29,7 @@ const R_RELATIVE = switch (builtin.cpu.arch) {
     .x86_64 => R_AMD64_RELATIVE,
     .arc, .arceb => R_ARC_RELATIVE,
     .arm, .armeb, .thumb, .thumbeb => R_ARM_RELATIVE,
-    .aarch64, .aarch64_be => R_AARCH64_RELATIVE,
+    .aarch64, .aarch64be => R_AARCH64_RELATIVE,
     .alpha => R_ALPHA_RELATIVE,
     .csky => R_CSKY_RELATIVE,
     .hexagon => R_HEXAGON_RELATIVE,
@@ -37,7 +37,25 @@ const R_RELATIVE = switch (builtin.cpu.arch) {
     .loongarch32, .loongarch64 => R_LARCH_RELATIVE,
     .m68k => R_68K_RELATIVE,
     .microblaze, .microblazeel => R_MICROBLAZE_REL,
-    .mips, .mipsel, .mips64, .mips64el => R_MIPS_RELATIVE,
+    .mips,
+    .mipsel,
+    .mipsf32,
+    .mipsf32el,
+    .mipsf64,
+    .mipsf64el,
+    .mipsf64n8,
+    .mipsf64n8el,
+    .mipsn8,
+    .mipsn8el,
+    .mipsr6,
+    .mipsr6el,
+    .mips64,
+    .mips64el,
+    .mips64n8,
+    .mips64n8el,
+    .mips64r6,
+    .mips64r6el,
+    => R_MIPS_RELATIVE,
     .or1k => R_OR1K_RELATIVE,
     .powerpc, .powerpcle, .powerpc64, .powerpc64le => R_PPC_RELATIVE,
     .riscv32, .riscv32be, .riscv64, .riscv64be => R_RISCV_RELATIVE,
@@ -88,7 +106,7 @@ inline fn getDynamicSymbol() [*]const elf.ElfN.Dyn {
                 : [ret] "=r" (-> [*]const elf.ElfN.Dyn),
             ),
             // A simple `adr` is not enough as it has a limited offset range
-            .aarch64, .aarch64_be => asm volatile (
+            .aarch64, .aarch64be => asm volatile (
                 \\ .weak _DYNAMIC
                 \\ .hidden _DYNAMIC
                 \\ adrp %[ret], _DYNAMIC
@@ -166,7 +184,19 @@ inline fn getDynamicSymbol() [*]const elf.ElfN.Dyn {
                 : [ret] "=r" (-> [*]const elf.ElfN.Dyn),
                 :
                 : .{ .r18 = true }),
-            .mips, .mipsel => asm volatile (
+            .mips,
+            .mipsel,
+            .mipsf32,
+            .mipsf32el,
+            .mipsf64,
+            .mipsf64el,
+            .mipsf64n8,
+            .mipsf64n8el,
+            .mipsn8,
+            .mipsn8el,
+            .mipsr6,
+            .mipsr6el,
+            => asm volatile (
                 \\ .weak _DYNAMIC
                 \\ .hidden _DYNAMIC
                 \\ bal 1f
@@ -178,31 +208,34 @@ inline fn getDynamicSymbol() [*]const elf.ElfN.Dyn {
                 : [ret] "=r" (-> [*]const elf.ElfN.Dyn),
                 :
                 : .{ .lr = true }),
-            .mips64, .mips64el => switch (builtin.abi) {
-                .gnuabin32, .muslabin32, .abin32 => asm volatile (
-                    \\ .weak _DYNAMIC
-                    \\ .hidden _DYNAMIC
-                    \\ bal 1f
-                    \\ .gpword _DYNAMIC
-                    \\1:
-                    \\ lw %[ret], 0($ra)
-                    \\ addu %[ret], %[ret], $gp
-                    : [ret] "=r" (-> [*]const elf.ElfN.Dyn),
-                    :
-                    : .{ .lr = true }),
-                else => asm volatile (
-                    \\ .weak _DYNAMIC
-                    \\ .hidden _DYNAMIC
-                    \\ .balign 8
-                    \\ bal 1f
-                    \\ .gpdword _DYNAMIC
-                    \\1:
-                    \\ ld %[ret], 0($ra)
-                    \\ daddu %[ret], %[ret], $gp
-                    : [ret] "=r" (-> [*]const elf.ElfN.Dyn),
-                    :
-                    : .{ .lr = true }),
-            },
+            .mips64,
+            .mips64el,
+            .mips64n8,
+            .mips64n8el,
+            .mips64r6,
+            .mips64r6el,
+            => if (builtin.target.abi.isN32()) asm volatile (
+                \\ .weak _DYNAMIC
+                \\ .hidden _DYNAMIC
+                \\ bal 1f
+                \\ .gpword _DYNAMIC
+                \\1:
+                \\ lw %[ret], 0($ra)
+                \\ addu %[ret], %[ret], $gp
+                : [ret] "=r" (-> [*]const elf.ElfN.Dyn),
+                :
+                : .{ .lr = true }) else asm volatile (
+                \\ .weak _DYNAMIC
+                \\ .hidden _DYNAMIC
+                \\ .balign 8
+                \\ bal 1f
+                \\ .gpdword _DYNAMIC
+                \\1:
+                \\ ld %[ret], 0($ra)
+                \\ daddu %[ret], %[ret], $gp
+                : [ret] "=r" (-> [*]const elf.ElfN.Dyn),
+                :
+                : .{ .lr = true }),
             .or1k => asm volatile (
                 \\ .weak _DYNAMIC
                 \\ .hidden _DYNAMIC
@@ -343,18 +376,18 @@ pub fn relocate(phdrs: []const elf.ElfN.Phdr) void {
     {
         // `dynv` has no defined order. Fix that.
         var i: usize = 0;
-        while (dynv[i].tag != elf.DT_NULL) : (i += 1) {
-            if (dynv[i].tag < elf.DT_NUM) sorted_dynv[@bitCast(dynv[i].tag)] = dynv[i].val;
+        while (dynv[i].tag.dt != .NULL) : (i += 1) {
+            if (@backingInt(dynv[i].tag.dt) < elf.DT_NUM) sorted_dynv[@bitCast(@backingInt(dynv[i].tag))] = dynv[i].val;
         }
     }
 
     // Deal with the GOT relocations that MIPS uses first.
-    if (builtin.cpu.arch.isMIPS()) {
+    if (builtin.cpu.arch.isMips()) {
         const count: elf.Addr = blk: {
             // This is an architecture-specific tag, so not part of `sorted_dynv`.
             var i: usize = 0;
-            while (dynv[i].tag != elf.DT_NULL) : (i += 1) {
-                if (dynv[i].tag == elf.DT_MIPS_LOCAL_GOTNO) break :blk dynv[i].val;
+            while (dynv[i].tag.dt != .NULL) : (i += 1) {
+                if (@backingInt(dynv[i].tag.dt) == elf.DT_MIPS_LOCAL_GOTNO) break :blk dynv[i].val;
             }
 
             break :blk 0;
@@ -398,15 +431,15 @@ pub fn relocate(phdrs: []const elf.ElfN.Phdr) void {
         );
         var current: [*]usize = undefined;
         for (relrs) |r| {
-            if ((r & 1) == 0) {
-                current = @ptrFromInt(base_addr + r);
+            if ((@backingInt(r) & 1) == 0) {
+                current = @ptrFromInt(base_addr + @backingInt(r));
                 current[0] += base_addr;
                 current += 1;
             } else {
                 // Skip the first bit; there are 63 locations in the bitmap.
                 var i: if (@sizeOf(usize) == 8) u6 else u5 = 1;
                 while (i < @bitSizeOf(elf.ElfN.Relr)) : (i += 1) {
-                    if (((r >> i) & 1) != 0) current[i] += base_addr;
+                    if (((@backingInt(r) >> i) & 1) != 0) current[i] += base_addr;
                 }
 
                 current += @bitSizeOf(elf.ElfN.Relr) - 1;

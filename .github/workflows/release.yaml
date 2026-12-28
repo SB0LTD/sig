@@ -28,12 +28,12 @@ on:
       bootstrap_tag:
         description: 'Verified bootstrap release tag'
         required: true
-        default: 'bootstrap-sig-v81'
+        default: 'bootstrap-sig-v84'
         type: string
       llvm_tag:
         description: 'Verified LLVM closure release tag'
         required: true
-        default: 'llvm-22.1.8-sig-0.3.1'
+        default: 'llvm-23.1.8-sig-0.7.0'
         type: string
 
 concurrency:
@@ -47,8 +47,8 @@ permissions:
   contents: write
 
 env:
-  BOOTSTRAP_TAG: ${{ github.event.client_payload.bootstrap_tag || inputs.bootstrap_tag || 'bootstrap-sig-v81' }}
-  LLVM_ARTIFACT_TAG: ${{ github.event.client_payload.llvm_tag || inputs.llvm_tag || 'llvm-22.1.8-sig-0.3.1' }}
+  BOOTSTRAP_TAG: ${{ github.event.client_payload.bootstrap_tag || inputs.bootstrap_tag || 'bootstrap-sig-v84' }}
+  LLVM_ARTIFACT_TAG: ${{ github.event.client_payload.llvm_tag || inputs.llvm_tag || 'llvm-23.1.8-sig-0.7.0' }}
 
 jobs:
   prepare:
@@ -137,9 +137,9 @@ jobs:
           jq -e \
             --arg tag "${LLVM_ARTIFACT_TAG}" \
             '.schema == "sb0.sig.llvm-release.v1" and
-             .tag == $tag and .llvm_version == "22.1.8" and
-             .llvm_source_commit == "ca7933e47d3a3451d81e72ac174dcb5aa28b59d1" and
-             (.assets | length) == 21' \
+             .tag == $tag and .llvm_version == "23.1.8" and
+             .llvm_source_commit == "8bd1f7f0e77138b8a5a310dd1d74e74510aa32a3" and
+             ((.assets | length) == 18 or (.assets | length) == 21)' \
             "$llvm_manifest" >/dev/null
           for name in \
             bootstrap-sig-x86_64-linux.tar.zst \
@@ -153,10 +153,10 @@ jobs:
               "$bootstrap_manifest" >/dev/null
           done
           for name in \
-            llvm-22-x86_64-linux.tar.xz \
-            llvm-22-aarch64-linux.tar.xz \
-            llvm-22-aarch64-macos-native.tar.zst \
-            llvm-22-x86_64-windows.tar.xz; do
+            llvm-23-x86_64-linux.tar.xz \
+            llvm-23-aarch64-linux.tar.xz \
+            llvm-23-aarch64-macos.tar.xz \
+            llvm-23-x86_64-windows.tar.xz; do
             digest="$(jq -r --arg name "$name" '.assets[] | select(.name == $name) | .digest' <<<"$llvm_assets")"
             [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
             jq -e --arg name "$name" --arg digest "$digest" \
@@ -174,12 +174,12 @@ jobs:
         include:
           - platform: x86_64-linux
             target: x86_64-linux-musl
-            llvm_archive: llvm-22-x86_64-linux.tar.xz
+            llvm_archive: llvm-23-x86_64-linux.tar.xz
             binary: sig
             qemu: ''
           - platform: aarch64-linux
             target: aarch64-linux-musl
-            llvm_archive: llvm-22-aarch64-linux.tar.xz
+            llvm_archive: llvm-23-aarch64-linux.tar.xz
             binary: sig
             qemu: qemu-aarch64
     env:
@@ -472,7 +472,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          archive=llvm-22-aarch64-macos.tar.xz
+          archive=llvm-23-aarch64-macos.tar.xz
           gh release download "${LLVM_ARTIFACT_TAG}" --pattern "$archive" --pattern "$archive.sha256" --dir /tmp/llvm-download
           (cd /tmp/llvm-download && sha256sum --check --strict "$archive.sha256")
           mkdir llvm-target
@@ -583,7 +583,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          archive=llvm-22-x86_64-windows.tar.xz
+          archive=llvm-23-x86_64-windows.tar.xz
           gh release download "${LLVM_ARTIFACT_TAG}" --pattern "$archive" --pattern "$archive.sha256" --dir /tmp/llvm-download
           (cd /tmp/llvm-download && sha256sum --check --strict "$archive.sha256")
           mkdir llvm-target

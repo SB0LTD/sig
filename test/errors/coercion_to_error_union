@@ -1,0 +1,16 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn b() void {
+    const x: anyerror!u8 = 256;
+    _ = x;
+}
+#}
+#update
+#check errors {
+test.sig:2:28: error: expected type 'anyerror!u8', found 'comptime_int'
+test.sig:2:28: note: type 'u8' cannot represent value '256'
+#}

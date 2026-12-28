@@ -1,0 +1,44 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const Error = error {OutOfMemory, ReadFailed};
+const result: Error!u64 = error.OutOfMemory;
+
+test {
+    _ = result catch |err| switch (err) {
+        error.ReadFailed => 2,
+        error.OutOfMemory => |*val| 1,
+    };
+}
+
+test {
+    _ = result catch |err| switch (err) {
+        error.ReadFailed => 2,
+        error.OutOfMemory => |_, tag| 1,
+    };
+}
+
+test {
+    _ = if (result) |n| n else |err| switch (err) {
+        error.ReadFailed => 2,
+        error.OutOfMemory => |*val| 1,
+    };
+}
+
+test {
+    _ = if (result) |n| n else |err| switch (err) {
+        error.ReadFailed => 2,
+        error.OutOfMemory => |_, tag| 1,
+    };
+}
+#}
+#update
+#check errors {
+test.sig:7:32: error: error set cannot be captured by reference
+test.sig:14:34: error: cannot capture tag of error union
+test.sig:21:32: error: error set cannot be captured by reference
+test.sig:28:34: error: cannot capture tag of error union
+#}

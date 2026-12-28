@@ -12,7 +12,8 @@ if git ls-files '*.zig' | grep -q .; then
 fi
 
 sig_sources="$(git ls-files '*.sig' | wc -l | tr -d ' ')"
-test "$sig_sources" -ge 3000
+# About 1,200 compile-error tests in test/errors, test/compiler and test/safety have no extension.
+test "$sig_sources" -ge 1900
 test -f build.sig
 test -f src/main.sig
 test -f lib/std/std.sig

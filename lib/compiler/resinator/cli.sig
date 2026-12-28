@@ -138,7 +138,7 @@ pub const Diagnostics = struct {
     }
 
     pub fn renderToWriter(self: *Diagnostics, writer: *Io.Writer, args: []const []const u8) !void {
-        return self.renderToTerminal(.{ .writer = writer, .mode = .no_color }, args);
+        return self.renderToTerminal(.{ .writer = writer, .style = .reset, .mode = .no_color }, args);
     }
 
     pub fn hasError(self: *const Diagnostics) bool {

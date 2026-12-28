@@ -1,0 +1,18 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn a() void {
+    const S = struct { x: i32, y: i32 };
+    var s: S = undefined;
+    s[0] = 10;
+}
+#}
+#update
+#check errors {
+test.sig:4:6: error: type 'test.a.S' does not support indexing
+test.sig:4:6: note: operand must be an array, slice, tuple, or vector
+test.sig:2:15: note: struct declared here
+#}

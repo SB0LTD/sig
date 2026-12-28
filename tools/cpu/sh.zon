@@ -1,0 +1,205 @@
+.{
+    .sig_name = "sh",
+    .llvm = null,
+    .extra_features = .{
+        .{
+            .sig_name = "cas",
+            .desc = "Enable cas.l instruction",
+            .deps = .{},
+        },
+        .{
+            .sig_name = "dsp",
+            .desc = "Enable DSP extension",
+            .deps = .{},
+        },
+        .{
+            .sig_name = "dynshift",
+            .desc = "Enable dynamic shift instructions",
+            .deps = .{},
+        },
+        .{
+            .sig_name = "fpu",
+            .desc = "Enable floating point unit",
+            .deps = .{},
+        },
+        .{
+            .sig_name = "fsca",
+            .desc = "Enable fsca instruction",
+            .deps = .{
+                "fpu",
+            },
+        },
+        .{
+            .sig_name = "fsrra",
+            .desc = "Enable fsrra instruction",
+            .deps = .{
+                "fpu",
+            },
+        },
+        .{
+            .sig_name = "mmu",
+            .desc = "Enable memory management unit",
+            .deps = .{},
+        },
+        .{
+            .sig_name = "sh2",
+            .desc = "Enable SH-2 instructions",
+            .deps = .{},
+        },
+        .{
+            .sig_name = "sh2a",
+            .desc = "Enable SH-2A instructions",
+            .deps = .{
+                "dynshift",
+                "sh2",
+            },
+        },
+        .{
+            .sig_name = "sh3",
+            .desc = "Enable SH-3 instructions",
+            .deps = .{
+                "dynshift",
+                "sh2",
+            },
+        },
+        .{
+            .sig_name = "sh4",
+            .desc = "Enable SH-4 instructions",
+            .deps = .{
+                "sh3",
+            },
+        },
+        .{
+            .sig_name = "sh4a",
+            .desc = "Enable SH-4A instructions",
+            .deps = .{
+                "sh4",
+            },
+        },
+    },
+    .extra_models = .{
+        .{
+            .llvm_name = null,
+            .sig_name = "j2",
+            .features = .{
+                "cas",
+                "dynshift",
+                "sh2",
+            },
+        },
+        .{
+            .llvm_name = null,
+            .sig_name = "sh1",
+            .features = .{},
+        },
+        .{
+            .llvm_name = null,
+            .sig_name = "sh2",
+            .features = .{
+                "sh2",
+            },
+        },
+        .{
+            .llvm_name = null,
+            .sig_name = "sh2_dsp",
+            .features = .{
+                "dsp",
+                "sh2",
+            },
+        },
+        .{
+            .llvm_name = null,
+            .sig_name = "sh2a",
+            .features = .{
+                "fpu",
+                "sh2a",
+            },
+        },
+        .{
+            .llvm_name = null,
+            .sig_name = "sh2a_nofpu",
+            .features = .{
+                "sh2a",
+            },
+        },
+        .{
+            .llvm_name = null,
+            .sig_name = "sh2e",
+            .features = .{
+                "fpu",
+                "sh2",
+            },
+        },
+        .{
+            .llvm_name = null,
+            .sig_name = "sh3",
+            .features = .{
+                "mmu",
+                "sh3",
+            },
+        },
+        .{
+            .llvm_name = null,
+            .sig_name = "sh3_dsp",
+            .features = .{
+                "dsp",
+                "mmu",
+                "sh3",
+            },
+        },
+        .{
+            .llvm_name = null,
+            .sig_name = "sh3e",
+            .features = .{
+                "fpu",
+                "mmu",
+                "sh3",
+            },
+        },
+        .{
+            .llvm_name = null,
+            .sig_name = "sh4",
+            .features = .{
+                "fpu",
+                "mmu",
+                "sh4",
+            },
+        },
+        .{
+            .llvm_name = null,
+            .sig_name = "sh4_nofpu",
+            .features = .{
+                "mmu",
+                "sh4",
+            },
+        },
+        .{
+            .llvm_name = null,
+            .sig_name = "sh4a",
+            .features = .{
+                "fpu",
+                "fsca",
+                "fsrra",
+                "mmu",
+                "sh4a",
+            },
+        },
+        .{
+            .llvm_name = null,
+            .sig_name = "sh4a_nofpu",
+            .features = .{
+                "mmu",
+                "sh4a",
+            },
+        },
+        .{
+            .llvm_name = null,
+            .sig_name = "sh4al_dsp",
+            .features = .{
+                "dsp",
+                "mmu",
+                "sh4a",
+            },
+        },
+    },
+}

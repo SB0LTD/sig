@@ -31,10 +31,10 @@ permissions:
   contents: read
 
 env:
-  LLVM_TAG: "llvmorg-22.1.8"
-  LLVM_SOURCE_COMMIT: "ca7933e47d3a3451d81e72ac174dcb5aa28b59d1"
-  LLVM_ARTIFACT_TAG: "llvm-22.1.8-sig-0.3.1"
-  BOOTSTRAP_TAG: "bootstrap-sig-v81"
+  LLVM_TAG: "llvmorg-23.1.8"
+  LLVM_SOURCE_COMMIT: "8bd1f7f0e77138b8a5a310dd1d74e74510aa32a3"
+  LLVM_ARTIFACT_TAG: "llvm-23.1.8-sig-0.7.0"
+  BOOTSTRAP_TAG: "bootstrap-sig-v84"
   ZIG_VERSION: "0.17.0-dev.389+f5a1968f6"
 
 jobs:
@@ -217,7 +217,7 @@ jobs:
 
   # ─────────────────────────────────────────────────────────────────────────────
   # Observation 3: Linux bootstrap builds and produces a working binary
-  # Preservation: Linux native bootstrap (GCC + LLVM 22) is unaffected
+  # Preservation: Linux native bootstrap (GCC + LLVM 23) is unaffected
   # ─────────────────────────────────────────────────────────────────────────────
   bootstrap-linux:
     runs-on: ubuntu-latest
@@ -242,21 +242,21 @@ jobs:
         with:
           version: "0.14.1"
 
-      - name: Download LLVM 22
+      - name: Download LLVM 23
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          archive=llvm-22-x86_64-linux-native.tar.xz
+          archive=llvm-23-x86_64-linux-native.tar.xz
           gh release download "${LLVM_ARTIFACT_TAG}" \
             --pattern "${archive}" --pattern "${archive}.sha256" --dir /tmp
           (cd /tmp && sha256sum --check --strict "${archive}.sha256")
-          mkdir -p llvm-22
-          tar -xJf "/tmp/${archive}" -C llvm-22 --strip-components=1
-          echo "LLVM_PREFIX=$PWD/llvm-22" >> "$GITHUB_ENV"
+          mkdir -p llvm-23
+          tar -xJf "/tmp/${archive}" -C llvm-23 --strip-components=1
+          echo "LLVM_PREFIX=$PWD/llvm-23" >> "$GITHUB_ENV"
 
       - name: Build bootstrap with cmake
         run: |
-          export PATH="$PWD/llvm-22/bin:$PATH"
+          export PATH="$PWD/llvm-23/bin:$PATH"
           mkdir build && cd build
           cmake .. \
             -DCMAKE_PREFIX_PATH="${LLVM_PREFIX}" \
@@ -282,7 +282,7 @@ jobs:
 
   # ─────────────────────────────────────────────────────────────────────────────
   # Observation 4: macOS bootstrap builds and produces a working binary
-  # Preservation: macOS native bootstrap (Apple Clang + LLVM 22) is unaffected
+  # Preservation: macOS native bootstrap (Apple Clang + LLVM 23) is unaffected
   # ─────────────────────────────────────────────────────────────────────────────
   bootstrap-macos:
     runs-on: macos-latest
@@ -300,21 +300,21 @@ jobs:
         with:
           version: "0.14.1"
 
-      - name: Download LLVM 22
+      - name: Download LLVM 23
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          archive=llvm-22-aarch64-macos-native.tar.zst
+          archive=llvm-23-aarch64-macos-native.tar.zst
           gh release download "${LLVM_ARTIFACT_TAG}" \
             --pattern "${archive}" --pattern "${archive}.sha256" --dir /tmp
           (cd /tmp && shasum -a 256 -c "${archive}.sha256")
-          mkdir -p llvm-22
-          zstd -d "/tmp/${archive}" --stdout | tar -x -C llvm-22 --strip-components=1
-          echo "LLVM_PREFIX=$PWD/llvm-22" >> "$GITHUB_ENV"
+          mkdir -p llvm-23
+          zstd -d "/tmp/${archive}" --stdout | tar -x -C llvm-23 --strip-components=1
+          echo "LLVM_PREFIX=$PWD/llvm-23" >> "$GITHUB_ENV"
 
       - name: Build bootstrap with cmake
         run: |
-          export PATH="$PWD/llvm-22/bin:$PATH"
+          export PATH="$PWD/llvm-23/bin:$PATH"
           mkdir build && cd build
           cmake .. \
             -DCMAKE_PREFIX_PATH="${LLVM_PREFIX}" \
@@ -390,7 +390,7 @@ jobs:
           pub const llvm_has_csky: bool = false;
           pub const llvm_has_arc: bool = false;
           pub const llvm_has_xtensa: bool = false;
-          pub const enable_logging: bool = false;
+          pub const log_level: @import("std").log.Level = .err;
           pub const enable_debug_extensions: bool = false;
           pub const enable_link_snapshots: bool = false;
           pub const debug_gpa: bool = false;
@@ -404,7 +404,7 @@ jobs:
           pub const value_interpret_mode: enum { direct, by_name } = .direct;
           pub const version: [:0]const u8 = "${SIG_VER}";
           pub const sig_version: [:0]const u8 = "${SIG_VER}";
-          pub const semver: @import("std").SemanticVersion = .{ .major = 0, .minor = 17, .patch = 0 };
+          pub const semver: @import("std").SemanticVersion = .{ .major = 0, .minor = 18, .patch = 0 };
           pub const dev: enum { full, bootstrap, ast_gen, sema, cbe, @"aarch64-linux", @"powerpc-linux", @"riscv64-linux", spirv, wasm, @"x86_64-linux" } = .full;
           EOF
 
@@ -450,12 +450,12 @@ jobs:
         with:
           version: "0.14.1"
 
-      - name: Download LLVM 22
+      - name: Download LLVM 23
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $zst = "llvm-22-x86_64-windows-native.tar.zst"
+          $zst = "llvm-23-x86_64-windows-native.tar.zst"
           $sidecar = "${zst}.sha256"
           gh release download $env:LLVM_ARTIFACT_TAG --pattern $zst --pattern $sidecar --dir $env:TEMP
           $expected = ((Get-Content "$env:TEMP\$sidecar") -split '\s+')[0].ToLowerInvariant()
@@ -463,16 +463,16 @@ jobs:
           if ($expected -ne $actual) {
             throw "LLVM archive checksum mismatch: expected $expected, got $actual"
           }
-          mkdir llvm-22
-          zstd -d "$env:TEMP\$zst" --stdout | tar -x -C llvm-22 --strip-components=1
-          echo "LLVM_PREFIX=$PWD\llvm-22" >> $env:GITHUB_ENV
+          mkdir llvm-23
+          zstd -d "$env:TEMP\$zst" --stdout | tar -x -C llvm-23 --strip-components=1
+          echo "LLVM_PREFIX=$PWD\llvm-23" >> $env:GITHUB_ENV
 
       - name: Build with cmake + MSVC (compilation and linking)
         shell: cmd
         run: |
           for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALL=%%i"
           call "%VSINSTALL%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
-          set PATH=%CD%\llvm-22\bin;%PATH%
+          set PATH=%CD%\llvm-23\bin;%PATH%
           mkdir build
           cd build
           cmake .. -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DCMAKE_LINKER=lld-link -DCMAKE_PREFIX_PATH=%LLVM_PREFIX% -DCMAKE_BUILD_TYPE=Release -DZIG_USE_LLVM_CONFIG=ON -DZIG_NO_LIB=ON -DZIG_TARGET_MCPU=baseline -GNinja

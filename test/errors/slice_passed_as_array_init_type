@@ -1,0 +1,16 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry() void {
+    const x = []u8{};
+    _ = x;
+}
+#}
+#update
+#check errors {
+test.sig:2:19: error: type '[]u8' does not support array initialization syntax
+test.sig:2:19: note: inferred array length is specified with an underscore: '[_]u8'
+#}

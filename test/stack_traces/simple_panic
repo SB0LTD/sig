@@ -1,0 +1,25 @@
+#require !incremental
+#sig build-exe {
+--name test
+-Mroot=test.sig
+#}
+
+#write test.sig {
+pub fn main() void {
+    foo();
+}
+fn foo() void {
+    @panic("oh no");
+}
+#}
+#update
+#check panic {
+thread ? panic: oh no
+test.sig:5:5: 0x? in foo (test*)
+    @panic("oh no");
+    ^
+test.sig:2:8: 0x? in main (test*)
+    foo();
+       ^
+...
+#}

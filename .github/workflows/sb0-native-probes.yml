@@ -12,6 +12,8 @@ on:
       - 'ci/build-sb0-codegen.sh'
       - 'ci/test-sb0-database-codegen.sh'
       - 'ci/test-sb0-native-backend.sh'
+      - 'ci/bootstrap.env'
+      - 'ci/install-bootstrap.sh'
       - '.github/workflows/sb0-native-probes.yml'
   push:
     branches: [master]
@@ -22,6 +24,8 @@ on:
       - 'ci/build-sb0-codegen.sh'
       - 'ci/test-sb0-database-codegen.sh'
       - 'ci/test-sb0-native-backend.sh'
+      - 'ci/bootstrap.env'
+      - 'ci/install-bootstrap.sh'
       - '.github/workflows/sb0-native-probes.yml'
   workflow_dispatch:
 permissions:
@@ -33,10 +37,6 @@ jobs:
   probes:
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    env:
-      BOOTSTRAP_TAG: sig-0.6.6-zig0.17.0.a31d24c
-      BOOTSTRAP_ASSET: sig-0.6.6-zig0.17.0.a31d24c-x86_64-linux.tar.xz
-      BOOTSTRAP_SHA256: f5ca1e2517ecb07d6c6eb55a072730510a28e60224b2c9b20a50bbb5541868bc
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install QEMU
@@ -45,22 +45,12 @@ jobs:
           for attempt in 1 2 3 4 5; do sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends qemu-system-arm ipxe-qemu && break; if [ "$attempt" = 5 ]; then exit 1; fi; echo "apt attempt $attempt failed; retrying"; sleep 30; done
           qemu-system-aarch64 --version
           dpkg-query -W qemu-system-arm
-      - name: Install verified Sig bootstrap
+      - name: Install the Sig bootstrap
         shell: bash
-        run: |
-          set -euo pipefail
-          archive="$RUNNER_TEMP/$BOOTSTRAP_ASSET"
-          curl -fL --retry 3 "https://github.com/SB0LTD/sig/releases/download/$BOOTSTRAP_TAG/$BOOTSTRAP_ASSET" -o "$archive"
-          printf '%s  %s\n' "$BOOTSTRAP_SHA256" "$archive" | sha256sum --check --strict -
-          mkdir "$RUNNER_TEMP/bootstrap"
-          tar -xf "$archive" -C "$RUNNER_TEMP/bootstrap"
-          compiler="$(find "$RUNNER_TEMP/bootstrap" -type f -path '*/bin/sig' -print -quit)"
-          test -n "$compiler"
-          "$compiler" version
-          echo "BOOTSTRAP=$compiler" >> "$GITHUB_ENV"
+        run: bash ci/install-bootstrap.sh "$RUNNER_TEMP/toolchain"
       - name: Build the no-LLVM SB0 codegen compiler
         shell: bash
-        run: bash ci/build-sb0-codegen.sh "$BOOTSTRAP" "$RUNNER_TEMP/sb0-codegen/bin/sig" "$RUNNER_TEMP/sb0-codegen-cache"
+        run: bash ci/build-sb0-codegen.sh "$SIG" "$RUNNER_TEMP/sb0-codegen/bin/sig" "$RUNNER_TEMP/sb0-codegen-cache"
       - name: Database codegen probe
         shell: bash
         run: bash ci/test-sb0-database-codegen.sh "$RUNNER_TEMP/sb0-codegen/bin/sig" "$RUNNER_TEMP/sb0-database"

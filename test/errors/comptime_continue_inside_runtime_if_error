@@ -1,0 +1,21 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry() void {
+    var p: anyerror!i32 = undefined;
+    _ = &p;
+    comptime var q = true;
+    inline while (q) {
+        if (p) |_| continue else |_| {}
+        q = false;
+    }
+}
+#}
+#update
+#check errors {
+test.sig:6:20: error: comptime control flow inside runtime block
+test.sig:6:13: note: runtime control flow here
+#}

@@ -1,0 +1,73 @@
+#sig build-exe {
+--name test
+-Mroot=test.sig
+#}
+
+#write test.sig {
+fn foo() !void {
+    try bar();
+}
+
+fn bar() !void {
+    return make_error();
+}
+
+fn make_error() !void {
+    return error.TheSkyIsFalling;
+}
+
+pub fn main() !void {
+    try foo();
+}
+#}
+#update
+#check error-trace {
+error: TheSkyIsFalling
+test.sig:10:5: 0x? in make_error (test*)
+    return error.TheSkyIsFalling;
+    ^
+test.sig:6:5: 0x? in bar (test*)
+    return make_error();
+    ^
+test.sig:2:5: 0x? in foo (test*)
+    try bar();
+    ^
+test.sig:14:5: 0x? in main (test*)
+    try foo();
+    ^
+#}
+
+#write test.sig {
+// update lines
+fn foo() !void {
+    try bar();
+}
+
+fn bar() !void {
+    return make_error();
+}
+
+fn make_error() !void {
+    return error.TheSkyIsFalling;
+}
+
+pub fn main() !void {
+    try foo();
+}
+#}
+#update "lines"
+#check error-trace {
+error: TheSkyIsFalling
+test.sig:11:5: 0x? in make_error (test*)
+    return error.TheSkyIsFalling;
+    ^
+test.sig:7:5: 0x? in bar (test*)
+    return make_error();
+    ^
+test.sig:3:5: 0x? in foo (test*)
+    try bar();
+    ^
+test.sig:15:5: 0x? in main (test*)
+    try foo();
+    ^
+#}

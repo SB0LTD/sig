@@ -1,0 +1,22 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+fn f1(x: bool) u32 {
+    if (x) return 1;
+}
+fn f2() noreturn {}
+export fn entry() void {
+    _ = f1(true);
+    _ = f2();
+}
+#}
+#update
+#check errors {
+test.sig:1:16: error: function with non-void return type 'u32' implicitly returns
+test.sig:3:1: note: control flow reaches end of body here
+test.sig:4:9: error: function declared 'noreturn' implicitly returns
+test.sig:4:19: note: control flow reaches end of body here
+#}

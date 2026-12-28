@@ -1,10 +1,10 @@
 #Requires -Version 7.3
-# Build LLVM 22 locally on Windows with MSVC
+# Build LLVM 23 locally on Windows with MSVC
 $ErrorActionPreference = "Stop"
 $PSNativeCommandUseErrorActionPreference = $true
-$llvmCommit = "ca7933e47d3a3451d81e72ac174dcb5aa28b59d1"
-$artifactTag = "llvm-22.1.8-sig-0.3.0"
-$archive = "C:\llvm-22-x86_64-windows-native.tar.zst"
+$llvmCommit = "8bd1f7f0e77138b8a5a310dd1d74e74510aa32a3"
+$artifactTag = "llvm-23.1.8-sig-0.7.0"
+$archive = "C:\llvm-23-x86_64-windows-native.tar.zst"
 
 # Activate MSVC
 $vsPath = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
@@ -15,7 +15,7 @@ Write-Host "MSVC activated: $(cl 2>&1 | Select-Object -First 1)"
 # Clone if needed
 if (-not (Test-Path "C:\llvm-build-src")) {
     Write-Host "Cloning LLVM..."
-    git clone --depth 1 --branch llvmorg-22.1.8 https://github.com/llvm/llvm-project.git C:\llvm-build-src
+    git clone --depth 1 --branch llvmorg-23.1.8 https://github.com/llvm/llvm-project.git C:\llvm-build-src
     if ($LASTEXITCODE -ne 0) { throw "LLVM clone failed" }
 }
 $actualCommit = (git -C C:\llvm-build-src rev-parse HEAD).Trim()
@@ -29,7 +29,7 @@ Write-Host "Configuring..."
 cmake -S C:\llvm-build-src\llvm -B C:\llvm-build -G Ninja `
     -DCMAKE_BUILD_TYPE=Release `
     -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded `
-    -DCMAKE_INSTALL_PREFIX="C:\llvm-22-built" `
+    -DCMAKE_INSTALL_PREFIX="C:\llvm-23-built" `
     -DLLVM_ENABLE_PROJECTS="clang;lld" `
     -DLLVM_TARGETS_TO_BUILD="AArch64;AMDGPU;ARM;AVR;BPF;Hexagon;Lanai;LoongArch;Mips;MSP430;NVPTX;PowerPC;RISCV;Sparc;SPIRV;SystemZ;VE;WebAssembly;X86;XCore" `
     -DLLVM_EXPERIMENTAL_TARGETS_TO_BUILD="ARC;CSKY;M68k;Xtensa" `
@@ -54,14 +54,14 @@ if ($LASTEXITCODE -ne 0) { throw "LLVM configuration failed" }
 Write-Host "Building..."
 ninja -C C:\llvm-build install
 if ($LASTEXITCODE -ne 0) { throw "LLVM build or install failed" }
-$builtVersion = (& C:\llvm-22-built\bin\llvm-config.exe --version).Trim()
-if ($LASTEXITCODE -ne 0 -or $builtVersion -ne "22.1.8") {
+$builtVersion = (& C:\llvm-23-built\bin\llvm-config.exe --version).Trim()
+if ($LASTEXITCODE -ne 0 -or $builtVersion -ne "23.1.8") {
     throw "LLVM version probe failed: $builtVersion"
 }
 
 # Package
 Write-Host "Packaging..."
-tar -cf - -C C:\ llvm-22-built/ | zstd --force -19 -T0 -o $archive
+tar -cf - -C C:\ llvm-23-built/ | zstd --force -19 -T0 -o $archive
 if ($LASTEXITCODE -ne 0) { throw "LLVM archive creation failed" }
 $hash = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
 "$hash  $([IO.Path]::GetFileName($archive))" | Set-Content -Encoding ascii "$archive.sha256"

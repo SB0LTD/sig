@@ -1,0 +1,35 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+fn runtimeSafetyDefault() callconv(.naked) void {
+    unreachable;
+}
+
+fn runtimeSafetyOn() callconv(.naked) void {
+    @setRuntimeSafety(true);
+    unreachable;
+}
+
+fn runtimeSafetyOff() callconv(.naked) void {
+    @setRuntimeSafety(false);
+    unreachable;
+}
+
+comptime {
+    _ = &runtimeSafetyDefault;
+    _ = &runtimeSafetyOn;
+    _ = &runtimeSafetyOff;
+}
+#}
+#update
+#check errors {
+test.sig:2:5: error: runtime safety check not allowed in naked function
+test.sig:2:5: note: use @setRuntimeSafety to disable runtime safety
+test.sig:2:5: note: the end of a naked function is implicitly unreachable
+test.sig:7:5: error: runtime safety check not allowed in naked function
+test.sig:7:5: note: use @setRuntimeSafety to disable runtime safety
+test.sig:7:5: note: the end of a naked function is implicitly unreachable
+#}

@@ -83,4 +83,5 @@ comptime {
 
     _ = @import("c/unistd.sig");
     _ = @import("c/wchar.sig");
+    _ = @import("c/wctype.sig");
 }

@@ -1,0 +1,20 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn a() void {
+    c(1);
+}
+fn c(d: i32, e: i32, f: i32) void {
+    _ = d;
+    _ = e;
+    _ = f;
+}
+#}
+#update
+#check errors {
+test.sig:2:5: error: expected 3 argument(s), found 1
+test.sig:4:1: note: function declared here
+#}

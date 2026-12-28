@@ -1,0 +1,40 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const pre = {};
+
+thing: @This().does_not_exist,
+
+const post = {};
+
+export fn entry() void {
+    _ = @as(@This(), undefined);
+}
+#}
+#update
+#check errors {
+test.sig:3:15: error: root source file struct 'test' has no member named 'does_not_exist'
+test.sig:1:1: note: struct declared here
+#}
+
+#write test.sig {
+const pre = {};
+const pre_1 = {};
+
+thing: @This().does_not_exist,
+
+const post = {};
+const post_1 = {};
+
+export fn entry() void {
+    _ = @as(@This(), undefined);
+}
+#}
+#update "add more decls around error"
+#check errors {
+test.sig:4:15: error: root source file struct 'test' has no member named 'does_not_exist'
+test.sig:1:1: note: struct declared here
+#}

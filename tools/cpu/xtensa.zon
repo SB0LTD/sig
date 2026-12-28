@@ -1,0 +1,19 @@
+.{
+    .sig_name = "xtensa",
+    .llvm = .{
+        .name = "Xtensa",
+        .td_name = "Xtensa",
+    },
+    .feature_overrides = .{
+        .{
+            .llvm_name = "forced-atomics",
+            .omit = true,
+        },
+    },
+    .model_overrides = .{
+        .{
+            .llvm_name = "generic",
+            .sig_name = "xtensa",
+        },
+    },
+}

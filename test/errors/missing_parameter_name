@@ -1,0 +1,24 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+fn f2(u64) u64 {
+    return x;
+}
+fn f3(*x) u64 {
+    return x;
+}
+fn f1(x) u64 {
+    return x;
+}
+#}
+#update
+#check errors {
+test.sig:1:7: error: missing parameter name
+test.sig:4:7: error: missing parameter name
+test.sig:7:7: error: missing parameter name or type
+test.sig:7:7: note: if this is a name, annotate its type: 'x: T'
+test.sig:7:7: note: if this is a type, give it a name: 'name: x'
+#}

@@ -1,0 +1,16 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry() void {
+    const foo: u32 = @This(){};
+    _ = foo;
+}
+#}
+#update
+#check errors {
+test.sig:2:29: error: expected type 'u32', found 'test'
+test.sig:1:1: note: struct declared here
+#}

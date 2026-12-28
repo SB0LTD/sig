@@ -1,0 +1,20 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const A = struct { b: *B };
+const B = @Struct(.auto, null, &.{"x"}, &.{A}, &.{.{ .@"align" = @alignOf(A) }});
+comptime {
+    _ = @as(A, undefined);
+    _ = @as(B, undefined);
+}
+#}
+#update
+#check errors {
+error: dependency loop with length 2
+    test.sig:1:24: note: type 'test.A' uses value of declaration 'test.B' here
+    test.sig:2:75: note: value of declaration 'test.B' depends on type 'test.A' for alignment query here
+    note: eliminate any one of these dependencies to break the loop
+#}

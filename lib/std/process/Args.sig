@@ -5,7 +5,7 @@ const native_os = builtin.os.tag;
 
 const std = @import("../std.sig");
 const Allocator = std.mem.Allocator;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const testing = std.testing;
 
 vector: Vector,
@@ -372,7 +372,7 @@ pub const Iterator = struct {
         index: usize,
         args: [][:0]u8,
 
-        pub const InitError = error{OutOfMemory} || std.posix.UnexpectedError;
+        pub const InitError = error{OutOfMemory} || std.Io.UnexpectedError;
 
         /// You must call deinit to free the internal buffer of the
         /// iterator after you are done.

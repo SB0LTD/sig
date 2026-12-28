@@ -1,0 +1,16 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+comptime {
+    const z = i32!i32;
+    const x: z = undefined;
+    _ = x;
+}
+#}
+#update
+#check errors {
+test.sig:2:15: error: expected error set type, found 'i32'
+#}

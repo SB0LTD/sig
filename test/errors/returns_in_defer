@@ -1,0 +1,25 @@
+#sig build-exe {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+pub fn main() !void {
+    try a();
+    try b();
+}
+
+fn a() !void {
+    defer try b();
+}
+fn b() !void {
+    defer return a();
+}
+#}
+#update
+#check errors {
+test.sig:7:11: error: 'try' not allowed inside defer expression
+test.sig:7:5: note: defer expression here
+test.sig:10:11: error: cannot return from defer expression
+test.sig:10:5: note: defer expression here
+#}

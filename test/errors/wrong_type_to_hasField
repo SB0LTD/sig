@@ -1,0 +1,14 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry() bool {
+    return @hasField(i32, "hi");
+}
+#}
+#update
+#check errors {
+test.sig:2:22: error: type 'i32' does not support '@hasField'
+#}

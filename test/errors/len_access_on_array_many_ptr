@@ -1,0 +1,15 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn foo() void {
+    const x: [*][5]u8 = undefined;
+    _ = x.len;
+}
+#}
+#update
+#check errors {
+test.sig:3:10: error: type '[*][5]u8' does not support field access
+#}

@@ -1,0 +1,18 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry() void {
+    var a = &b;
+    a = a;
+    a();
+}
+inline fn b() void {}
+#}
+#update
+#check errors {
+test.sig:4:5: error: unable to resolve comptime value
+test.sig:4:5: note: function being called inline must be comptime-known
+#}

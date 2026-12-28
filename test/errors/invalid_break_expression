@@ -1,0 +1,14 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn f() void {
+    break;
+}
+#}
+#update
+#check errors {
+test.sig:2:5: error: break expression outside loop
+#}

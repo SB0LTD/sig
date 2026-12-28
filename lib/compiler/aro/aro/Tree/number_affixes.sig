@@ -192,7 +192,8 @@ pub const Suffix = enum {
             if (len != buf.len) continue;
 
             for (parts) |part| {
-                const lower = std.ascii.lowerString(&scratch, part);
+                const lower = scratch[0..part.len];
+                std.ascii.lowerString(lower, part);
                 if (mem.indexOf(u8, buf, part) == null and mem.indexOf(u8, buf, lower) == null) continue :top;
             }
             return tag;

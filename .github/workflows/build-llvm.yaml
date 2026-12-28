@@ -5,7 +5,8 @@
 #   - native bootstrap closures: x86_64-linux, aarch64-macos, x86_64-windows
 #
 # Every job uploads into a draft release. The draft is published only after the
-# finalizer proves that the exact seven-archive manifest and every SHA-256 match.
+# finalizer proves that the exact manifest and every SHA-256 match. The native macOS
+# archive is optional, because GitHub's macOS runners are often unavailable.
 name: build-llvm
 
 on:
@@ -14,7 +15,7 @@ on:
       artifact_tag:
         description: 'Immutable LLVM artifact tag'
         required: true
-        default: 'llvm-22.1.8-sig-0.3.1'
+        default: 'llvm-23.1.8-sig-0.7.0'
         type: string
       build_scope:
         description: 'Closure subset (non-all scopes resume an existing verified draft)'
@@ -40,13 +41,15 @@ permissions:
   contents: write
 
 env:
-  LLVM_TAG: llvmorg-22.1.8
-  LLVM_VERSION: 22.1.8
-  LLVM_SOURCE_COMMIT: ca7933e47d3a3451d81e72ac174dcb5aa28b59d1
+  LLVM_TAG: llvmorg-23.1.8
+  LLVM_VERSION: 23.1.8
+  LLVM_SOURCE_COMMIT: 8bd1f7f0e77138b8a5a310dd1d74e74510aa32a3
   ZLIB_SOURCE_COMMIT: 51b7f2abdade71cd9bb0e7a373ef2610ec6f9daf
   ZSTD_SOURCE_COMMIT: 794ea1b0afca0f020f4e57b6732332231fb23c70
   ARTIFACT_TAG: ${{ inputs.artifact_tag }}
-  ZIG_VERSION: 0.17.0-dev.389+f5a1968f6
+  # The compiler that builds the cross closures: a Sig release.
+  SIG_TOOLCHAIN_TAG: sig-0.6.15-zig0.18.0.31a9c70
+  SIG_TOOLCHAIN_SHA256: 2e1126c941a043592657d15e62887ceb29ebb646ae3cd899e309732a6d5f8f01
 
 jobs:
   prepare-release:
@@ -79,43 +82,43 @@ jobs:
           selected_archive=
           case "$build_scope" in
             all)
-              linux_matrix='{"include":[{"target":"native","artifact":"llvm-22-x86_64-linux-native.tar.xz"},{"target":"x86_64-linux-musl","artifact":"llvm-22-x86_64-linux.tar.xz"},{"target":"aarch64-linux-musl","artifact":"llvm-22-aarch64-linux.tar.xz"},{"target":"aarch64-macos-none","artifact":"llvm-22-aarch64-macos.tar.xz"},{"target":"x86_64-windows-gnu","artifact":"llvm-22-x86_64-windows.tar.xz"}]}'
-              native_matrix='{"include":[{"os":"windows-latest","target":"x86_64-windows-native","artifact":"llvm-22-x86_64-windows-native.tar.zst"},{"os":"macos-latest","target":"aarch64-macos-native","artifact":"llvm-22-aarch64-macos-native.tar.zst"}]}'
+              linux_matrix='{"include":[{"target":"native","artifact":"llvm-23-x86_64-linux-native.tar.xz"},{"target":"x86_64-linux-musl","artifact":"llvm-23-x86_64-linux.tar.xz"},{"target":"aarch64-linux-musl","artifact":"llvm-23-aarch64-linux.tar.xz"},{"target":"aarch64-macos-none","artifact":"llvm-23-aarch64-macos.tar.xz"},{"target":"x86_64-windows-gnu","artifact":"llvm-23-x86_64-windows.tar.xz"}]}'
+              native_matrix='{"include":[{"os":"windows-latest","target":"x86_64-windows-native","artifact":"llvm-23-x86_64-windows-native.tar.zst"},{"os":"macos-latest","target":"aarch64-macos-native","artifact":"llvm-23-aarch64-macos-native.tar.zst"}]}'
               ;;
             linux-native)
-              selected_archive=llvm-22-x86_64-linux-native.tar.xz
-              linux_matrix='{"include":[{"target":"native","artifact":"llvm-22-x86_64-linux-native.tar.xz"}]}'
+              selected_archive=llvm-23-x86_64-linux-native.tar.xz
+              linux_matrix='{"include":[{"target":"native","artifact":"llvm-23-x86_64-linux-native.tar.xz"}]}'
               native_matrix='{"include":[]}'
               ;;
             linux-x86_64)
-              selected_archive=llvm-22-x86_64-linux.tar.xz
-              linux_matrix='{"include":[{"target":"x86_64-linux-musl","artifact":"llvm-22-x86_64-linux.tar.xz"}]}'
+              selected_archive=llvm-23-x86_64-linux.tar.xz
+              linux_matrix='{"include":[{"target":"x86_64-linux-musl","artifact":"llvm-23-x86_64-linux.tar.xz"}]}'
               native_matrix='{"include":[]}'
               ;;
             linux-aarch64)
-              selected_archive=llvm-22-aarch64-linux.tar.xz
-              linux_matrix='{"include":[{"target":"aarch64-linux-musl","artifact":"llvm-22-aarch64-linux.tar.xz"}]}'
+              selected_archive=llvm-23-aarch64-linux.tar.xz
+              linux_matrix='{"include":[{"target":"aarch64-linux-musl","artifact":"llvm-23-aarch64-linux.tar.xz"}]}'
               native_matrix='{"include":[]}'
               ;;
             cross-macos)
-              selected_archive=llvm-22-aarch64-macos.tar.xz
-              linux_matrix='{"include":[{"target":"aarch64-macos-none","artifact":"llvm-22-aarch64-macos.tar.xz"}]}'
+              selected_archive=llvm-23-aarch64-macos.tar.xz
+              linux_matrix='{"include":[{"target":"aarch64-macos-none","artifact":"llvm-23-aarch64-macos.tar.xz"}]}'
               native_matrix='{"include":[]}'
               ;;
             cross-windows)
-              selected_archive=llvm-22-x86_64-windows.tar.xz
-              linux_matrix='{"include":[{"target":"x86_64-windows-gnu","artifact":"llvm-22-x86_64-windows.tar.xz"}]}'
+              selected_archive=llvm-23-x86_64-windows.tar.xz
+              linux_matrix='{"include":[{"target":"x86_64-windows-gnu","artifact":"llvm-23-x86_64-windows.tar.xz"}]}'
               native_matrix='{"include":[]}'
               ;;
             native-macos)
-              selected_archive=llvm-22-aarch64-macos-native.tar.zst
+              selected_archive=llvm-23-aarch64-macos-native.tar.zst
               linux_matrix='{"include":[]}'
-              native_matrix='{"include":[{"os":"macos-latest","target":"aarch64-macos-native","artifact":"llvm-22-aarch64-macos-native.tar.zst"}]}'
+              native_matrix='{"include":[{"os":"macos-latest","target":"aarch64-macos-native","artifact":"llvm-23-aarch64-macos-native.tar.zst"}]}'
               ;;
             native-windows)
-              selected_archive=llvm-22-x86_64-windows-native.tar.zst
+              selected_archive=llvm-23-x86_64-windows-native.tar.zst
               linux_matrix='{"include":[]}'
-              native_matrix='{"include":[{"os":"windows-latest","target":"x86_64-windows-native","artifact":"llvm-22-x86_64-windows-native.tar.zst"}]}'
+              native_matrix='{"include":[{"os":"windows-latest","target":"x86_64-windows-native","artifact":"llvm-23-x86_64-windows-native.tar.zst"}]}'
               ;;
             finalize-only)
               linux_matrix='{"include":[]}'
@@ -138,13 +141,13 @@ jobs:
             [[ "$release_source_commit" =~ ^[0-9a-f]{40}$ ]]
 
             expected=(
-              llvm-22-x86_64-linux-native.tar.xz
-              llvm-22-x86_64-linux.tar.xz
-              llvm-22-aarch64-linux.tar.xz
-              llvm-22-aarch64-macos.tar.xz
-              llvm-22-x86_64-windows.tar.xz
-              llvm-22-aarch64-macos-native.tar.zst
-              llvm-22-x86_64-windows-native.tar.zst
+              llvm-23-x86_64-linux-native.tar.xz
+              llvm-23-x86_64-linux.tar.xz
+              llvm-23-aarch64-linux.tar.xz
+              llvm-23-aarch64-macos.tar.xz
+              llvm-23-x86_64-windows.tar.xz
+              llvm-23-aarch64-macos-native.tar.zst
+              llvm-23-x86_64-windows-native.tar.zst
             )
             declare -A allowed=()
             for archive in "${expected[@]}"; do
@@ -299,11 +302,20 @@ jobs:
           chmod +x native-tablegen/llvm-tblgen native-tablegen/clang-tblgen
           native-tablegen/llvm-tblgen --version | grep -q "LLVM version ${LLVM_VERSION}"
 
-      - name: Install pinned Sig for toolchain construction
+      - name: Install the pinned Sig release that builds this closure
         if: matrix.target != 'native'
-        uses: mlugg/setup-Sig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
-        with:
-          version: ${{ env.ZIG_VERSION }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive=sig-x86_64-linux.tar.xz
+          gh release download "${SIG_TOOLCHAIN_TAG}" --repo "${GITHUB_REPOSITORY}" --pattern "$archive" --dir /tmp/sig-download
+          echo "${SIG_TOOLCHAIN_SHA256}  /tmp/sig-download/$archive" | sha256sum --check --strict
+          mkdir /tmp/sig-toolchain
+          tar -xJf "/tmp/sig-download/$archive" -C /tmp/sig-toolchain --strip-components=1
+          echo /tmp/sig-toolchain/bin >> "$GITHUB_PATH"
+          /tmp/sig-toolchain/bin/sig version
 
       - name: Clone exact LLVM source
         run: |
@@ -359,24 +371,26 @@ jobs:
         if: matrix.target != 'native'
         shell: bash
         run: |
-          cat > /tmp/Sig-cc <<'EOF'
+          # -g0: the compiler adds debug information unless told not to. With it the
+          # macOS closure is larger than the 2 GiB that a release asset may have.
+          cat > /tmp/sig-cc <<'EOF'
           #!/usr/bin/env bash
-          exec Sig cc -target __TARGET__ "$@"
+          exec sig cc -g0 -target __TARGET__ "$@"
           EOF
-          cat > /tmp/Sig-cxx <<'EOF'
+          cat > /tmp/sig-cxx <<'EOF'
           #!/usr/bin/env bash
-          exec Sig c++ -target __TARGET__ "$@"
+          exec sig c++ -g0 -target __TARGET__ "$@"
           EOF
-          sed -i 's/__TARGET__/${{ matrix.target }}/g' /tmp/Sig-cc /tmp/Sig-cxx
-          cat > /tmp/Sig-ar <<'EOF'
+          sed -i 's/__TARGET__/${{ matrix.target }}/g' /tmp/sig-cc /tmp/sig-cxx
+          cat > /tmp/sig-ar <<'EOF'
           #!/usr/bin/env bash
-          exec Sig ar "$@"
+          exec sig ar "$@"
           EOF
-          cat > /tmp/Sig-ranlib <<'EOF'
+          cat > /tmp/sig-ranlib <<'EOF'
           #!/usr/bin/env bash
-          exec Sig ranlib "$@"
+          exec sig ranlib "$@"
           EOF
-          chmod +x /tmp/Sig-cc /tmp/Sig-cxx /tmp/Sig-ar /tmp/Sig-ranlib
+          chmod +x /tmp/sig-cc /tmp/sig-cxx /tmp/sig-ar /tmp/sig-ranlib
 
       - name: Cross-compile zlib
         if: matrix.target != 'native'
@@ -391,9 +405,9 @@ jobs:
             ../zlib-src/deflate.c ../zlib-src/infback.c ../zlib-src/inffast.c \
             ../zlib-src/inflate.c ../zlib-src/inftrees.c ../zlib-src/trees.c \
             ../zlib-src/uncompr.c ../zlib-src/zutil.c; do
-            Sig cc -target "${{ matrix.target }}" -O2 -fPIC -c "$source"
+            sig cc -g0 -target "${{ matrix.target }}" -O2 -fPIC -c "$source"
           done
-          Sig ar rcs libz.a ./*.o ./*.obj 2>/dev/null || Sig ar rcs libz.a ./*.o || Sig ar rcs libz.a ./*.obj
+          sig ar rcs libz.a ./*.o ./*.obj 2>/dev/null || sig ar rcs libz.a ./*.o || sig ar rcs libz.a ./*.obj
           cd ..
           mkdir -p zlib-out/lib zlib-out/include
           cp zlib-build/libz.a zlib-out/lib/
@@ -410,10 +424,10 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX="$PWD/zstd-out" \
             -DCMAKE_SYSTEM_NAME=${{ steps.cmake-system.outputs.name }} \
-            -DCMAKE_C_COMPILER=/tmp/Sig-cc \
-            -DCMAKE_CXX_COMPILER=/tmp/Sig-cxx \
-            -DCMAKE_AR=/tmp/Sig-ar \
-            -DCMAKE_RANLIB=/tmp/Sig-ranlib \
+            -DCMAKE_C_COMPILER=/tmp/sig-cc \
+            -DCMAKE_CXX_COMPILER=/tmp/sig-cxx \
+            -DCMAKE_AR=/tmp/sig-ar \
+            -DCMAKE_RANLIB=/tmp/sig-ranlib \
             -DLLVM_TABLEGEN="$PWD/native-tablegen/llvm-tblgen" \
             -DCLANG_TABLEGEN="$PWD/native-tablegen/clang-tblgen" \
             -DZSTD_BUILD_PROGRAMS=OFF \
@@ -431,10 +445,10 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX="$PWD/llvm-install" \
             -DCMAKE_SYSTEM_NAME=${{ steps.cmake-system.outputs.name }} \
-            -DCMAKE_C_COMPILER=/tmp/Sig-cc \
-            -DCMAKE_CXX_COMPILER=/tmp/Sig-cxx \
-            -DCMAKE_AR=/tmp/Sig-ar \
-            -DCMAKE_RANLIB=/tmp/Sig-ranlib \
+            -DCMAKE_C_COMPILER=/tmp/sig-cc \
+            -DCMAKE_CXX_COMPILER=/tmp/sig-cxx \
+            -DCMAKE_AR=/tmp/sig-ar \
+            -DCMAKE_RANLIB=/tmp/sig-ranlib \
             -DCMAKE_FIND_ROOT_PATH_MODE_PROGRAM=NEVER \
             -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=ONLY \
             -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=ONLY \
@@ -492,7 +506,7 @@ jobs:
         if: matrix.target == 'native'
         shell: bash
         run: |
-          git -C llvm-src apply "$GITHUB_WORKSPACE/ci/patches/llvm-22-portable-static-zstd.patch"
+          git -C llvm-src apply "$GITHUB_WORKSPACE/ci/patches/llvm-portable-static-zstd.patch"
           cmake -S llvm-src/llvm -B llvm-build -G Ninja \
             -DCMAKE_C_COMPILER=gcc \
             -DCMAKE_CXX_COMPILER=g++ \
@@ -542,7 +556,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          tar -cJf '${{ matrix.artifact }}' llvm-install/
+          XZ_OPT=-T0 tar -cJf '${{ matrix.artifact }}' llvm-install/
+          size="$(stat -c %s '${{ matrix.artifact }}')"
+          echo "archive size: $size"
+          test "$size" -lt 2147483648 || { echo 'ERROR: larger than a release asset may be (2 GiB)' >&2; exit 1; }
           sha256sum '${{ matrix.artifact }}' > '${{ matrix.artifact }}.sha256'
           cat > '${{ matrix.artifact }}.provenance.txt' <<EOF
           schema=sb0.sig.llvm-closure.v1
@@ -553,7 +570,7 @@ jobs:
           llvm_version=${LLVM_VERSION}
           zlib_source_commit=${ZLIB_SOURCE_COMMIT}
           zstd_source_commit=${ZSTD_SOURCE_COMMIT}
-          toolchain_zig=${ZIG_VERSION}
+          toolchain_sig=${SIG_TOOLCHAIN_TAG}
           sig_source_commit=${{ needs.prepare-release.outputs.release_source_commit }}
           workflow_source_commit=${GITHUB_SHA}
           workflow_run=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
@@ -745,17 +762,22 @@ jobs:
         run: |
           set -euo pipefail
           expected=(
-            llvm-22-x86_64-linux-native.tar.xz
-            llvm-22-x86_64-linux.tar.xz
-            llvm-22-aarch64-linux.tar.xz
-            llvm-22-aarch64-macos.tar.xz
-            llvm-22-x86_64-windows.tar.xz
-            llvm-22-aarch64-macos-native.tar.zst
-            llvm-22-x86_64-windows-native.tar.zst
+            llvm-23-x86_64-linux-native.tar.xz
+            llvm-23-x86_64-linux.tar.xz
+            llvm-23-aarch64-linux.tar.xz
+            llvm-23-aarch64-macos.tar.xz
+            llvm-23-x86_64-windows.tar.xz
+            llvm-23-x86_64-windows-native.tar.zst
           )
+          # The archive that a Mac builds is optional: no release or bootstrap uses it, and GitHub's macOS
+          # runners are often unavailable for hours.
+          optional=llvm-23-aarch64-macos-native.tar.zst
+          if gh release view "${ARTIFACT_TAG}" --json assets | jq -e --arg name "$optional" '.assets[] | select(.name == $name)' >/dev/null; then
+            expected+=("$optional")
+          fi
           gh release download "${ARTIFACT_TAG}" --pattern '*.sha256' --dir checksums
           assets_json="$(gh release view "${ARTIFACT_TAG}" --json assets)"
-          test "$(jq '.assets | length' <<<"$assets_json")" -eq 21
+          test "$(jq '.assets | length' <<<"$assets_json")" -eq "$((3 * ${#expected[@]}))"
           : > LLVM-SHA256SUMS.txt
           for archive in "${expected[@]}"; do
             sidecar="checksums/${archive}.sha256"
@@ -782,7 +804,7 @@ jobs:
           gh release upload "${ARTIFACT_TAG}" LLVM-SHA256SUMS.txt llvm-build-manifest.json
           final_assets="$(gh release view "${ARTIFACT_TAG}" --json assets,isDraft)"
           test "$(jq -r .isDraft <<<"$final_assets")" = true
-          test "$(jq '.assets | length' <<<"$final_assets")" -eq 23
+          test "$(jq '.assets | length' <<<"$final_assets")" -eq "$((3 * ${#expected[@]} + 2))"
           for aggregate in LLVM-SHA256SUMS.txt llvm-build-manifest.json; do
             local_hash="$(sha256sum "$aggregate" | awk '{print $1}')"
             remote_digest="$(jq -r --arg name "$aggregate" '.assets[] | select(.name == $name) | .digest' <<<"$final_assets")"

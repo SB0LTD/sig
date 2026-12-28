@@ -62,14 +62,14 @@ navs: std.array_hash_map.Auto(InternPool.Nav.Index, SymIndex),
 uavs: std.array_hash_map.Auto(InternPool.Index, SymIndex),
 /// Maps a global/extern symbol name (owned) to its symbol index. Used for
 /// references to named runtime symbols (`memcpy`, compiler-rt, panic handlers).
-globals: std.StringArrayHashMapUnmanaged(SymIndex),
+globals: std.array_hash_map.String(SymIndex),
 /// Maps every exported name (owned) to the *defining* symbol that carries the
 /// body. Unlike a symbol's single `extern_name`, this records ALL aliases of a
 /// definition — several `@export`s can target one function (e.g. compiler-rt's
 /// `__cmptf2`/`__eqtf2`/`__lttf2`/`__letf2` all alias one comparison routine).
 /// `flush` uses it to resolve name references that a single `extern_name`
 /// (which only remembers the last alias) would miss.
-export_defs: std.StringArrayHashMapUnmanaged(SymIndex),
+export_defs: std.array_hash_map.String(SymIndex),
 /// Maps a lazy symbol (compiler-generated code/data for a type) to its symbol
 /// index. Lazy bodies are generated during `flush` via `genPending`.
 lazy: std.array_hash_map.Auto(LazyKey, SymIndex),
@@ -270,8 +270,9 @@ fn create(
     });
     errdefer file.close(io);
 
-    var mf: MappedFile = try .init(file, gpa, io);
+    var mf: MappedFile = .init;
     errdefer mf.deinit(gpa);
+    try mf.map(gpa, io, file);
 
     // A single RX text region under the root. All symbol nodes are floating
     // children so the allocator packs them and reports moves for relocation.
@@ -888,7 +889,7 @@ fn assembleGlobalAsm(sb0: *Sb0, tid: Zcu.PerThread.Id) Error!void {
         const Label = struct { name: []const u8, offset: u64, global: bool };
         var labels: std.ArrayList(Label) = .empty;
         defer labels.deinit(gpa);
-        var globals_set: std.StringArrayHashMapUnmanaged(void) = .empty;
+        var globals_set: std.array_hash_map.String(void) = .empty;
         defer globals_set.deinit(gpa);
 
         var as: Assemble = .{ .source = source.ptr, .operands = .empty };
@@ -1061,8 +1062,8 @@ fn defineLinkerScriptSymbols(
         .limited(1 * 1024 * 1024),
     ) catch return; // best-effort: a missing/unreadable script defines nothing
 
-    var defined = std.StringHashMap(u64).init(gpa);
-    defer defined.deinit();
+    var defined: std.hash_map.String(u64) = .empty;
+    defer defined.deinit(gpa);
 
     var ev: ScriptEval = .{
         .text = text,
@@ -1071,6 +1072,7 @@ fn defineLinkerScriptSymbols(
         .base_vaddr = sb0.base_vaddr,
         .content_end = content_end,
         .content_consumed = false,
+        .gpa = gpa,
         .defined = &defined,
     };
     try ev.run();
@@ -1112,7 +1114,8 @@ const ScriptEval = struct {
     /// Whether the pooled emitted content has been placed by a loadable
     /// input-section directive yet.
     content_consumed: bool,
-    defined: *std.StringHashMap(u64),
+    gpa: std.mem.Allocator,
+    defined: *std.hash_map.String(u64),
 
     fn run(ev: *ScriptEval) !void {
         while (ev.peekToken()) |tok| {
@@ -1254,7 +1257,7 @@ const ScriptEval = struct {
     }
 
     fn define(ev: *ScriptEval, name: []const u8, value: u64) !void {
-        try ev.defined.put(name, value);
+        try ev.defined.put(ev.gpa, name, value);
     }
 
     // ── Expression parsing: EXPR := TERM (('+'|'-') TERM)* ──
@@ -1463,7 +1466,7 @@ fn flushInner(sb0: *Sb0, arena: Allocator, tid: Zcu.PerThread.Id) Error!void {
     // (a pointer, for example) is not zero after it: keep it file-backed.
     {
         const gpa = comp.gpa;
-        var reloc_nodes: std.AutoHashMapUnmanaged(MappedFile.Node.Index, void) = .empty;
+        var reloc_nodes: std.hash_map.Auto(MappedFile.Node.Index, void) = .empty;
         defer reloc_nodes.deinit(gpa);
         for (sb0.relocs.items) |reloc| try reloc_nodes.put(gpa, reloc.node, {});
         for (sb0.syms.items) |*sym| {
@@ -1663,7 +1666,7 @@ fn flushInner(sb0: *Sb0, arena: Allocator, tid: Zcu.PerThread.Id) Error!void {
     //     would otherwise be relocated against address 0 (`bl 0`).
     {
         var undefined_count: usize = 0;
-        var reported: std.AutoHashMapUnmanaged(SymIndex, void) = .empty;
+        var reported: std.hash_map.Auto(SymIndex, void) = .empty;
         defer reported.deinit(comp.gpa);
         for (sb0.relocs.items) |reloc| {
             const target = reloc.target.ptrConst(sb0);
@@ -1727,7 +1730,7 @@ fn flushInner(sb0: *Sb0, arena: Allocator, tid: Zcu.PerThread.Id) Error!void {
     }
 
     // 3. Apply relocations in-place against the linearised image.
-    var node_vaddrs: std.AutoHashMapUnmanaged(MappedFile.Node.Index, u64) = .empty;
+    var node_vaddrs: std.hash_map.Auto(MappedFile.Node.Index, u64) = .empty;
     defer node_vaddrs.deinit(comp.gpa);
     for (sb0.syms.items, 0..) |*sym, i| {
         if (i == 0 or !sym.defined) continue;
@@ -1790,12 +1793,12 @@ fn emitAsmListing(
     const ip = &active.pt.zcu.intern_pool;
 
     // Reverse map: symbol index -> NAV.
-    var sym_nav = std.AutoHashMap(u32, InternPool.Nav.Index).init(gpa);
-    defer sym_nav.deinit();
+    var sym_nav: std.hash_map.Auto(u32, InternPool.Nav.Index) = .empty;
+    defer sym_nav.deinit(gpa);
     {
         var it = sb0.navs.iterator();
         while (it.next()) |entry| {
-            try sym_nav.put(@intFromEnum(entry.value_ptr.*), entry.key_ptr.*);
+            try sym_nav.put(gpa, @intFromEnum(entry.value_ptr.*), entry.key_ptr.*);
         }
     }
 

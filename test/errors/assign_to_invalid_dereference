@@ -1,0 +1,14 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry() void {
+    'a'.* = 1;
+}
+#}
+#update
+#check errors {
+test.sig:2:8: error: cannot dereference non-pointer type 'comptime_int'
+#}

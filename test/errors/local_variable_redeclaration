@@ -1,0 +1,16 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn f() void {
+    const a: i32 = 0;
+    var a = 0;
+}
+#}
+#update
+#check errors {
+test.sig:3:9: error: redeclaration of local constant 'a'
+test.sig:2:11: note: previous declaration here
+#}

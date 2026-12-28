@@ -1,0 +1,14 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const std = @import("std");
+
+u8,
+#}
+#update
+#check errors {
+test.sig:3:1: error: file cannot be a tuple
+#}

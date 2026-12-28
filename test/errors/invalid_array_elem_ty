@@ -1,0 +1,17 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+pub fn S() type {
+    return struct {};
+}
+export fn entry() void {
+    _ = [0]S;
+}
+#}
+#update
+#check errors {
+test.sig:5:12: error: expected type 'type', found 'fn () type'
+#}

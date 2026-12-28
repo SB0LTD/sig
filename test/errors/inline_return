@@ -1,0 +1,23 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+inline fn select(cond: bool, a: anytype, b: anytype) @TypeOf(a, b) {
+    if (cond) {
+        return a;
+    } else {
+        return b;
+    }
+}
+export fn f(x: u32) u32 {
+    return select(x > 0, 2, 1);
+}
+#}
+#update
+#check errors {
+test.sig:9:18: error: value with comptime-only type 'comptime_int' depends on runtime control flow
+test.sig:2:9: note: runtime control flow here
+test.sig:9:18: note: called inline here
+#}

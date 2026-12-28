@@ -1,0 +1,14 @@
+#sig build-exe {
+--name test
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const Err = error{Foo};
+
+pub fn main() !u8 {
+    return Err.Foo;
+}
+#}
+#update
+#check errors

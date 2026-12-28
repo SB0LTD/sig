@@ -1,0 +1,21 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+fn foo(comptime x: i32) i32 {
+    comptime {
+        if (x >= 0) return -x;
+        unreachable;
+    }
+}
+export fn entry() void {
+    _ = comptime foo(-42);
+}
+#}
+#update
+#check errors {
+test.sig:4:9: error: reached unreachable code
+test.sig:8:21: note: called at comptime here
+#}

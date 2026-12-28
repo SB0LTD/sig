@@ -1,8 +1,8 @@
-#exe {
+#sig build-exe {
 --name mal
 -Mroot=main.sig
 #}
 
-#write main.sig main.sig
+#write main.sig @main.sig
 #update
-#check lldb lldb
+#check lldb @lldb

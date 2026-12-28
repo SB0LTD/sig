@@ -1,0 +1,16 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const Foo = error{A};
+comptime {
+    const z = Foo.Bar;
+    _ = z;
+}
+#}
+#update
+#check errors {
+test.sig:3:18: error: no error named 'Bar' in 'error{A}'
+#}

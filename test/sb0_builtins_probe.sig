@@ -188,7 +188,7 @@ fn Atomics128(comptime T: type) type {
 
 fn wide(comptime T: type) T {
     const U = @Int(.unsigned, @bitSizeOf(T));
-    return @bitCast(@as(U, nextRandom()) << 64 | nextRandom());
+    return @bitCast((@as(U, nextRandom()) << 64) | nextRandom());
 }
 
 fn runAtomic128Type(comptime T: type, comptime name: []const u8) void {

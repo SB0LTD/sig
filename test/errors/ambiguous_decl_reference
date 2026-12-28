@@ -1,0 +1,26 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+fn foo() void {}
+fn bar() void {
+    const S = struct {
+        fn baz() void {
+            foo();
+        }
+        fn foo() void {}
+    };
+    S.baz();
+}
+export fn entry() void {
+    bar();
+}
+#}
+#update
+#check errors {
+test.sig:5:13: error: ambiguous reference
+test.sig:7:9: note: declared here
+test.sig:1:1: note: also declared here
+#}

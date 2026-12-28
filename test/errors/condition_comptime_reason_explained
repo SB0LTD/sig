@@ -1,0 +1,55 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const S = struct {
+    fnPtr: fn () void,
+};
+fn bar() void {}
+fn baz() void {}
+var runtime: bool = true;
+fn ifExpr() S {
+    if (runtime) {
+        return .{
+            .fnPtr = bar,
+        };
+    } else {
+        return .{
+            .fnPtr = baz,
+        };
+    }
+}
+export fn entry1() void {
+    _ = ifExpr();
+}
+fn switchExpr() S {
+    switch (runtime) {
+        true => return .{
+            .fnPtr = bar,
+        },
+        false => return .{
+            .fnPtr = baz,
+        },
+    }
+}
+export fn entry2() void {
+    _ = switchExpr();
+}
+#}
+#update
+#check errors {
+test.sig:8:9: error: unable to resolve comptime value
+test.sig:19:15: note: called at comptime from here
+test.sig:19:15: note: call to function with comptime-only return type 'test.S' is evaluated at comptime
+test.sig:7:13: note: return type declared here
+test.sig:2:12: note: struct requires comptime because of this field
+test.sig:2:12: note: use '*const fn () void' for a function pointer type
+test.sig:22:13: error: unable to resolve comptime value
+test.sig:32:19: note: called at comptime from here
+test.sig:32:19: note: call to function with comptime-only return type 'test.S' is evaluated at comptime
+test.sig:21:17: note: return type declared here
+test.sig:2:12: note: struct requires comptime because of this field
+test.sig:2:12: note: use '*const fn () void' for a function pointer type
+#}

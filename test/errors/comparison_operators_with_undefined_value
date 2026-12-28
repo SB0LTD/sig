@@ -1,0 +1,52 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+// operator ==
+comptime {
+    const a: i64 = undefined;
+    var x: i32 = 0;
+    if (a == a) x += 1;
+}
+// operator !=
+comptime {
+    const a: i64 = undefined;
+    var x: i32 = 0;
+    if (a != a) x += 1;
+}
+// operator >
+comptime {
+    const a: i64 = undefined;
+    var x: i32 = 0;
+    if (a > a) x += 1;
+}
+// operator <
+comptime {
+    const a: i64 = undefined;
+    var x: i32 = 0;
+    if (a < a) x += 1;
+}
+// operator >=
+comptime {
+    const a: i64 = undefined;
+    var x: i32 = 0;
+    if (a >= a) x += 1;
+}
+// operator <=
+comptime {
+    const a: i64 = undefined;
+    var x: i32 = 0;
+    if (a <= a) x += 1;
+}
+#}
+#update
+#check errors {
+test.sig:5:11: error: use of undefined value here causes illegal behavior
+test.sig:11:11: error: use of undefined value here causes illegal behavior
+test.sig:17:11: error: use of undefined value here causes illegal behavior
+test.sig:23:11: error: use of undefined value here causes illegal behavior
+test.sig:29:11: error: use of undefined value here causes illegal behavior
+test.sig:35:11: error: use of undefined value here causes illegal behavior
+#}

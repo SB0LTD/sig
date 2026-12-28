@@ -8,12 +8,12 @@ pub const Section = struct {
     flags: u64 = 0,
     output_section_index: u32 = 0,
     bytes: std.ArrayList(u8) = .empty,
-    table: std.HashMapUnmanaged(
+    table: std.hash_map.Custom(
         String,
         Subsection.Index,
         IndexContext,
         std.hash_map.default_max_load_percentage,
-    ) = .{},
+    ) = .empty,
     subsections: std.ArrayList(Subsection) = .empty,
     finalized_subsections: std.ArrayList(Subsection.Index) = .empty,
 
@@ -291,7 +291,7 @@ pub const InputSection = struct {
 
 const String = struct { pos: u32, len: u32 };
 
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const mem = std.mem;
 const std = @import("std");
 

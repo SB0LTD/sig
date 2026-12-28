@@ -1,0 +1,15 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+fn foo() void;
+export fn entry() void {
+    foo();
+}
+#}
+#update
+#check errors {
+test.sig:1:1: error: non-extern function has no body
+#}

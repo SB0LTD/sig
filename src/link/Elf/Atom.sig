@@ -221,7 +221,7 @@ pub fn relocs(self: Atom, elf_file: *Elf) []const elf.Elf64.Rela {
     }
 }
 
-pub fn writeRelocs(self: Atom, elf_file: *Elf, out_relocs: *std.array_list.Managed(elf.Elf64.Rela)) !void {
+pub fn writeRelocs(self: Atom, elf_file: *Elf, out_relocs: *std.ArrayList(elf.Elf64.Rela)) !void {
     relocs_log.debug("0x{x}: {s}", .{ self.address(elf_file), self.name(elf_file) });
 
     const cpu_arch = elf_file.getTarget().cpu.arch;
@@ -346,7 +346,7 @@ pub fn scanRelocs(self: Atom, elf_file: *Elf, code: ?[]const u8, undefs: anytype
                 error.RelocFailure => has_reloc_errors = true,
                 else => |e| return e,
             },
-            .aarch64, .aarch64_be => aarch64.scanReloc(self, elf_file, rel, symbol, code, &it) catch |err| switch (err) {
+            .aarch64, .aarch64be => aarch64.scanReloc(self, elf_file, rel, symbol, code, &it) catch |err| switch (err) {
                 error.RelocFailure => has_reloc_errors = true,
                 else => |e| return e,
             },
@@ -607,9 +607,9 @@ fn reportUndefined(
         };
         const gop = try undefs.getOrPut(gpa, idx);
         if (!gop.found_existing) {
-            gop.value_ptr.* = std.array_list.Managed(Elf.Ref).init(gpa);
+            gop.value_ptr.* = .empty;
         }
-        try gop.value_ptr.append(.{ .index = self.atom_index, .file = self.file_index });
+        try gop.value_ptr.append(gpa, .{ .index = self.atom_index, .file = self.file_index });
         return true;
     }
 
@@ -669,7 +669,7 @@ pub fn resolveRelocsAlloc(self: Atom, elf_file: *Elf, code: []u8) RelocError!voi
                 => has_reloc_errors = true,
                 else => |e| return e,
             },
-            .aarch64, .aarch64_be => aarch64.resolveRelocAlloc(self, elf_file, rel, target, args, &it, code) catch |err| switch (err) {
+            .aarch64, .aarch64be => aarch64.resolveRelocAlloc(self, elf_file, rel, target, args, &it, code) catch |err| switch (err) {
                 error.RelocFailure,
                 error.RelaxFailure,
                 error.UnexpectedRemainder,
@@ -860,7 +860,7 @@ pub fn resolveRelocsNonAlloc(self: Atom, elf_file: *Elf, code: []u8, undefs: any
                 error.RelocFailure => has_reloc_errors = true,
                 else => |e| return e,
             },
-            .aarch64, .aarch64_be => aarch64.resolveRelocNonAlloc(self, elf_file, rel, target, args, code[r_offset..]) catch |err| switch (err) {
+            .aarch64, .aarch64be => aarch64.resolveRelocNonAlloc(self, elf_file, rel, target, args, code[r_offset..]) catch |err| switch (err) {
                 error.RelocFailure => has_reloc_errors = true,
                 else => |e| return e,
             },
@@ -1385,7 +1385,7 @@ const x86_64 = struct {
 
     fn relaxGotTpOff(code: []u8, t: *const std.Target) void {
         dev.checkAny(&.{ .llvm_backend, .x86_64_backend });
-        const old_inst = disassemble(code) orelse unreachable;
+        const old_inst = disassemble(code).?;
         switch (old_inst.encoding.mnemonic) {
             .mov => {
                 const inst = Instruction.new(old_inst.prefix, .mov, &.{
@@ -2057,7 +2057,7 @@ pub const Extra = struct {
 };
 
 const std = @import("std");
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const elf = std.elf;
 const log = std.log.scoped(.link);
 const math = std.math;

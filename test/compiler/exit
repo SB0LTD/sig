@@ -1,0 +1,10 @@
+#sig build-exe {
+--name test
+-Mroot=test.sig
+#}
+
+#write test.sig {
+pub fn main() void {}
+#}
+#update
+#check stdout

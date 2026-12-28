@@ -1,0 +1,22 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const Parser = @This();
+fn Chunk() type {
+    return struct {
+        const Self = @This();
+    };
+}
+parser_chunk: Chunk,
+
+comptime {
+    _ = @sizeOf(@This()) + 1;
+}
+#}
+#update
+#check errors {
+test.sig:7:15: error: expected type 'type', found 'fn () type'
+#}

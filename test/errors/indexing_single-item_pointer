@@ -1,0 +1,15 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry(ptr: *i32) i32 {
+    return ptr[1];
+}
+#}
+#update
+#check errors {
+test.sig:2:15: error: type '*i32' does not support indexing
+test.sig:2:15: note: operand must be an array, slice, tuple, or vector
+#}

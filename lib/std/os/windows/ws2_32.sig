@@ -1,5 +1,5 @@
 const std = @import("../../std.sig");
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const windows = std.os.windows;
 
 const USHORT = windows.USHORT;

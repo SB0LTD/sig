@@ -1,0 +1,15 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn foo() void {
+    const U = bitpack union {};
+    _ = @as(U, undefined);
+}
+#}
+#update
+#check errors {
+test.sig:2:23: error: bitpack union has no fields
+#}

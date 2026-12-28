@@ -1,0 +1,15 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry() void {
+    const x: i32 = @intFromFloat(@as(i32, 54));
+    _ = x;
+}
+#}
+#update
+#check errors {
+test.sig:2:34: error: expected float type, found 'i32'
+#}

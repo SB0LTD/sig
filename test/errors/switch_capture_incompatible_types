@@ -1,0 +1,34 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn f() void {
+    const U = union(enum) { a: u32, b: *u8 };
+    var u: U = undefined;
+    switch ((&u).*) {
+        .a, .b => |val| _ = val,
+    }
+}
+
+export fn g() void {
+    const U = union(enum) { a: u64, b: u32 };
+    var u: U = undefined;
+    switch ((&u).*) {
+        .a, .b => |*ptr| _ = ptr,
+    }
+}
+#}
+#update
+#check errors {
+test.sig:5:20: error: capture group with incompatible types
+test.sig:5:20: note: incompatible types: 'u32' and '*u8'
+test.sig:5:10: note: type 'u32' here
+test.sig:5:14: note: type '*u8' here
+test.sig:13:20: error: capture group with incompatible types
+test.sig:13:20: note: incompatible types: '*u64' and '*u32'
+test.sig:13:10: note: type '*u64' here
+test.sig:13:14: note: type '*u32' here
+test.sig:13:20: note: this coercion is only possible when capturing by value
+#}

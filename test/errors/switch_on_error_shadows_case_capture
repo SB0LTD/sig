@@ -1,0 +1,31 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry1() void {
+    const e: error{Foo}!u32 = error.Foo;
+    e catch |err| switch (err) {
+        error.Foo => |err| {
+            _ = err catch {};
+        },
+    };
+}
+
+export fn entry2() void {
+    const e: error{Foo}!u32 = error.Foo;
+    if (e) {} else |err| switch (err) {
+        error.Foo => |err| {
+            _ = err catch {};
+        },
+    }
+}
+#}
+#update
+#check errors {
+test.sig:4:23: error: redeclaration of capture 'err'
+test.sig:3:14: note: previous declaration here
+test.sig:13:23: error: redeclaration of capture 'err'
+test.sig:12:21: note: previous declaration here
+#}

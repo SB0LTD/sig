@@ -1,0 +1,23 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+pub fn f() void {
+    var bar: bool = true;
+    _ = &bar;
+    const S = struct {
+        fn baz() bool {
+            return bar;
+        }
+    };
+    _ = S;
+}
+#}
+#update
+#check errors {
+test.sig:6:20: error: mutable 'bar' not accessible from here
+test.sig:2:9: note: declared mutable here
+test.sig:4:15: note: crosses namespace boundary here
+#}

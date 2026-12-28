@@ -7,7 +7,7 @@ const sig_build = @import("sig_build");
 const std = @import("std");
 
 const zig_version: std.SemanticVersion = .{ .major = 0, .minor = 18, .patch = 0 };
-const sig_version_string = "0.6.15";
+const sig_version_string = "0.7.0";
 
 fn importEntry(name: []const u8, path: []const u8) sig_build.Import_Entry {
     var entry: sig_build.Import_Entry = .{};
@@ -78,7 +78,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     // LLVM pipeline (conditional)
     if (enable_llvm) {
         const discover_cpp = try ctx.addStep("discover:cpp-compiler", "Find C++ compiler", &sig_build.discoverCppCompiler);
-        const discover_llvm = try ctx.addStep("discover:llvm", "Find LLVM 22.x", &sig_build.discoverLlvm);
+        const discover_llvm = try ctx.addStep("discover:llvm", "Find LLVM 23.x", &sig_build.discoverLlvm);
         try ctx.addDependency(discover_llvm, discover_cpp);
 
         const cpp_sources = [_]struct { path: []const u8, name: []const u8 }{

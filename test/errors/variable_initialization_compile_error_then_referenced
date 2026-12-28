@@ -1,0 +1,24 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+fn Undeclared() type {
+    return T;
+}
+fn Gen() type {
+    const X = Undeclared();
+    return struct {
+        x: X,
+    };
+}
+export fn entry() void {
+    const S = Gen();
+    _ = S;
+}
+#}
+#update
+#check errors {
+test.sig:2:12: error: use of undeclared identifier 'T'
+#}

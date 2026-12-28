@@ -7,7 +7,7 @@ set -e
 
 TARGET="aarch64-macos-none"
 MCPU="baseline"
-CACHE_BASENAME="zig+llvm+lld+clang-$TARGET-0.17.0-dev.203+073889523"
+CACHE_BASENAME="zig+llvm+lld+clang-$TARGET-0.18.0-dev.92+1e1964473"
 PREFIX="$HOME/$CACHE_BASENAME"
 ZIG="$PREFIX/bin/zig"
 
@@ -52,6 +52,7 @@ stage3-debug/bin/zig build install test docs \
   --prefix stage4-debug \
   --search-prefix "$PREFIX" \
   --test-timeout 2m \
+  -Dtest-runner-no-batch \
   -Dversion-string="$(stage3-debug/bin/zig version)" \
   -Dtarget=$TARGET \
   -Dcpu=$MCPU \
@@ -59,12 +60,6 @@ stage3-debug/bin/zig build install test docs \
   -Denable-llvm \
   -Dno-lib \
   -Denable-macos-sdk \
-  -Dskip-spirv \
-  -Dskip-wasm \
-  -Dskip-freebsd \
-  -Dskip-netbsd \
-  -Dskip-openbsd \
-  -Dskip-windows \
-  -Dskip-linux
+  -Dskip-non-native
 
 stage4-debug/bin/zig test ../test/behavior.zig

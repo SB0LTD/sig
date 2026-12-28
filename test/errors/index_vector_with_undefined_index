@@ -1,0 +1,22 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn pointer() void {
+    const v0: @Vector(3, u8) = .{ 1, 2, 3 };
+    const i: usize = undefined;
+    _ = (&v0)[i];
+}
+export fn value() void {
+    const v0: @Vector(3, u8) = .{ 1, 2, 3 };
+    const i: usize = undefined;
+    _ = v0[i];
+}
+#}
+#update
+#check errors {
+test.sig:4:15: error: use of undefined value here causes illegal behavior
+test.sig:9:12: error: use of undefined value here causes illegal behavior
+#}

@@ -1,0 +1,20 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const Foo = enum {
+    a,
+    b,
+};
+export fn entry() void {
+    const x: Foo = .c;
+    _ = x;
+}
+#}
+#update
+#check errors {
+test.sig:6:21: error: enum 'test.Foo' has no member named 'c'
+test.sig:1:13: note: enum declared here
+#}

@@ -1,0 +1,14 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn a() void {
+    while(true);
+}
+#}
+#update
+#check errors {
+test.sig:2:16: error: expected block or assignment, found ';'
+#}

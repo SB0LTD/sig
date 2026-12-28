@@ -1,0 +1,13 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+/// Some doc		comment
+export fn entry() void {}
+#}
+#update
+#check errors {
+test.sig:1:13: error: comment contains invalid byte: '\t'
+#}

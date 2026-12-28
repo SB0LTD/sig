@@ -1,0 +1,21 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn returns() void {
+    while (optionalReturn()) |_| {
+        while (optionalReturn()) |_| {
+            return _;
+        }
+    }
+}
+fn optionalReturn() ?u32 {
+    return 1;
+}
+#}
+#update
+#check errors {
+test.sig:4:20: error: '_' used as an identifier without @"_" syntax
+#}

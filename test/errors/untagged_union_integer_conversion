@@ -1,0 +1,16 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const UntaggedUnion = union { a: void };
+comptime {
+    @intFromEnum(@as(UntaggedUnion, undefined));
+}
+#}
+#update
+#check errors {
+test.sig:3:18: error: untagged union 'test.UntaggedUnion' cannot be converted to integer
+test.sig:1:23: note: union declared here
+#}

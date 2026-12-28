@@ -2,7 +2,7 @@ const SharedObject = @This();
 
 const std = @import("std");
 const Io = std.Io;
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const elf = std.elf;
 const log = std.log.scoped(.elf);
 const mem = std.mem;
@@ -184,12 +184,12 @@ pub fn parseHeader(
 
     var soname_index: ?u32 = null;
     var verdefnum: ?u32 = null;
-    for (dynamic_table) |entry| switch (entry.tag) {
-        elf.DT_SONAME => {
+    for (dynamic_table) |entry| switch (entry.tag.dt) {
+        .SONAME => {
             if (entry.val >= strtab.items.len) return error.BadSonameIndex;
             soname_index = @intCast(entry.val);
         },
-        elf.DT_VERDEFNUM => {
+        .VERDEFNUM => {
             verdefnum = @intCast(entry.val);
         },
         else => continue,
@@ -448,9 +448,8 @@ pub fn initSymbolAliases(self: *SharedObject, elf_file: *Elf) !void {
 
     const comp = elf_file.base.comp;
     const gpa = comp.gpa;
-    var aliases = std.array_list.Managed(Symbol.Index).init(gpa);
-    defer aliases.deinit();
-    try aliases.ensureTotalCapacityPrecise(self.symbols.items.len);
+    var aliases: std.ArrayList(Symbol.Index) = try .initCapacity(gpa, self.symbols.items.len);
+    errdefer aliases.deinit(gpa);
 
     for (self.symbols_resolver.items, 0..) |resolv, index| {
         const ref = elf_file.resolver.get(resolv).?;
@@ -461,7 +460,7 @@ pub fn initSymbolAliases(self: *SharedObject, elf_file: *Elf) !void {
 
     mem.sort(u32, aliases.items, SortAlias{ .so = self, .ef = elf_file }, SortAlias.lessThan);
 
-    self.aliases = aliases.moveToUnmanaged();
+    self.aliases = aliases;
 }
 
 pub fn symbolAliases(self: *SharedObject, index: u32, elf_file: *Elf) []const u32 {

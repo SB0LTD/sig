@@ -1,0 +1,15 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry() void {
+    const x: *align(8) u32 = @alignCast(@as(u32, 3));
+    _ = x;
+}
+#}
+#update
+#check errors {
+test.sig:2:41: error: expected pointer type, found 'u32'
+#}

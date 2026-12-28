@@ -1,0 +1,37 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+comptime {
+    const eu: anyerror!u8 = 10;
+    const i: comptime_int = eu;
+    _ = i;
+}
+
+comptime {
+    const op: ?u8 = 10;
+    const i: comptime_int = op;
+    _ = i;
+}
+
+comptime {
+    const op: anyerror!comptime_int = 10;
+    const i: u8 = op;
+    _ = i;
+}
+
+comptime {
+    const op: ?comptime_int = 10;
+    const i: u8 = op;
+    _ = i;
+}
+#}
+#update
+#check errors {
+test.sig:3:29: error: expected type 'comptime_int', found 'anyerror!u8'
+test.sig:9:29: error: expected type 'comptime_int', found '?u8'
+test.sig:15:19: error: expected type 'u8', found 'anyerror!comptime_int'
+test.sig:21:19: error: expected type 'u8', found '?comptime_int'
+#}

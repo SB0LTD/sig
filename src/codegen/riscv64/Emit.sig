@@ -1,4 +1,19 @@
 //! This file contains the functionality for emitting RISC-V MIR as machine code
+const Emit = @This();
+
+const std = @import("std");
+const assert = std.safety.assert;
+const mem = std.mem;
+const log = std.log.scoped(.emit);
+
+const codegen = @import("../../codegen.sig");
+const link = @import("../../link.sig");
+
+const Lower = @import("Lower.sig");
+const Mir = @import("Mir.sig");
+const riscv_util = @import("../../link/riscv.sig");
+const Elf = @import("../../link/Elf.sig");
+const encoding = @import("encoding.sig");
 
 bin_file: *link.File,
 lower: Lower,
@@ -18,7 +33,8 @@ pub const Error = Lower.Error || link.EmitError || error{
 };
 
 pub fn emitMir(emit: *Emit) Error!void {
-    const gpa = emit.bin_file.comp.gpa;
+    const comp = emit.bin_file.comp;
+    const gpa = comp.gpa;
     log.debug("mir instruction len: {}", .{emit.lower.mir.instructions.len});
     for (0..emit.lower.mir.instructions.len) |mir_i| {
         const mir_index: Mir.Inst.Index = @intCast(mir_i);
@@ -50,7 +66,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                     const atom_ptr = zo.symbol(@backingInt(symbol.atom_index)).atom(elf_file).?;
                     const sym = zo.symbol(@backingInt(symbol.sym_index));
 
-                    if (emit.lower.pic) {
+                    if (comp.config.pic) {
                         return emit.fail("know when to emit GOT relocation for symbol '{s}'", .{sym.name(elf_file)});
                     }
 
@@ -110,7 +126,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                 },
             };
         }
-        std.debug.assert(lowered_relocs.len == 0);
+        assert(lowered_relocs.len == 0);
 
         if (lowered.insts.len == 0) {
             const mir_inst = emit.lower.mir.instructions.get(mir_index);
@@ -207,16 +223,3 @@ fn fail(emit: *Emit, comptime format: []const u8, args: anytype) Error {
         else => |e| e,
     };
 }
-
-const codegen = @import("../../codegen.sig");
-const link = @import("../../link.sig");
-const log = std.log.scoped(.emit);
-const mem = std.mem;
-const std = @import("std");
-
-const Emit = @This();
-const Lower = @import("Lower.sig");
-const Mir = @import("Mir.sig");
-const riscv_util = @import("../../link/riscv.sig");
-const Elf = @import("../../link/Elf.sig");
-const encoding = @import("encoding.sig");

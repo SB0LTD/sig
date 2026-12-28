@@ -1,0 +1,17 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const S = struct {
+    a: *[@sizeOf(S)]u8,
+};
+comptime {
+    _ = @as(S, undefined);
+}
+#}
+#update
+#check errors {
+test.sig:2:18: error: type 'test.S' depends on itself for size query here
+#}

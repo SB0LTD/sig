@@ -1,0 +1,17 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn b() void {
+    for (0..10) |i, j| {
+        _ = i;
+        _ = j;
+    }
+}
+#}
+#update
+#check errors {
+test.sig:2:21: error: extra capture in for loop
+#}

@@ -1,0 +1,21 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const std = @import("std");
+
+export fn entry1() void {
+    const order: std.math.Order = .lt;
+    switch (order) {}
+}
+#}
+#update
+#check errors {
+test.sig:5:5: error: switch must handle all possibilities
+lib/std/**.sig:?:?: note: unhandled enumeration value: 'gt'
+lib/std/**.sig:?:?: note: unhandled enumeration value: 'lt'
+lib/std/**.sig:?:?: note: unhandled enumeration value: 'eq'
+lib/std/**.sig:?:?: note: enum 'math.Order' declared here
+#}

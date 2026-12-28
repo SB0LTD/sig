@@ -149,9 +149,9 @@ else()
     set(ZIG_SYSTEM_LIBCXX "stdc++" CACHE STRING "system libcxx name for build.sig")
 endif()
 
-find_package(llvm 22)
-find_package(clang 22)
-find_package(lld 22)
+find_package(llvm 23)
+find_package(clang 23)
+find_package(lld 23)
 
 if(ZIG_STATIC_ZLIB)
     if (MSVC)
@@ -177,7 +177,7 @@ endif()
 
 if (MSVC OR (WIN32 AND CMAKE_C_COMPILER_ID STREQUAL "Clang"))
     if(NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
-        # Use static CRT (/MT) to match the LLVM 22 libs rebuilt with /MT.
+        # Use static CRT (/MT) to match the LLVM 23 libs rebuilt with /MT.
         set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreaded)
     endif()
 endif ()
@@ -281,7 +281,10 @@ set(ZIG_STAGE2_SOURCES
     lib/std/dwarf/TAG.sig
     lib/std/elf.sig
     lib/std/fmt.sig
-    lib/std/fmt/parse_float.sig
+    lib/std/fmt/fp.sig
+    lib/std/fmt/fp_bigint.sig
+    lib/std/fmt/pow10_f64.sig
+    lib/std/fmt/pow10_f128.sig
     lib/std/fs.sig
     lib/std/fs/path.sig
     lib/std/hash.sig
@@ -298,14 +301,6 @@ set(ZIG_STAGE2_SOURCES
     lib/std/math/big.sig
     lib/std/math/big/int.sig
     lib/std/math/float.sig
-    lib/std/math/frexp.sig
-    lib/std/math/isinf.sig
-    lib/std/math/isnan.sig
-    lib/std/math/log.sig
-    lib/std/math/log10.sig
-    lib/std/math/log2.sig
-    lib/std/math/signbit.sig
-    lib/std/math/sqrt.sig
     lib/std/mem.sig
     lib/std/mem/Allocator.sig
     lib/std/meta.sig
@@ -355,7 +350,7 @@ set(ZIG_STAGE2_SOURCES
     src/Air/Legalize.sig
     src/Air/Liveness.sig
     src/Air/Liveness/Verify.sig
-    src/Air/print.sig
+    src/Air/Print.sig
     src/Builtin.sig
     src/Compilation.sig
     src/Compilation/Config.sig
@@ -382,7 +377,8 @@ set(ZIG_STAGE2_SOURCES
     src/codegen/c/type.sig
     src/codegen/c/type/render_defs.sig
     src/codegen/llvm.sig
-    src/codegen/llvm/bindings.sig
+    src/codegen/llvm/lib.sig
+    src/codegen/llvm/lib/bindings.sig
     src/codegen/loongarch/abi.sig
     src/codegen/loongarch/encoding.sig
     src/codegen/loongarch/decode_tree.zon
@@ -463,7 +459,6 @@ set(ZIG_STAGE2_SOURCES
     src/link/Wasm/Object.sig
     src/link/aarch64.sig
     src/link/riscv.sig
-    src/link/table_section.sig
     src/link/tapi.sig
     src/link/tapi/Tokenizer.sig
     src/link/tapi/parse.sig
@@ -625,10 +620,15 @@ if(MSVC OR (WIN32 AND CMAKE_C_SIMULATE_ID STREQUAL "MSVC"))
 elseif(MINGW)
   set(ZIG_HOST_TARGET_ABI "-gnu")
 elseif(ZIG_HOST_TARGET_IS_ANDROID)
-  if(ZIG_HOST_TARGET_ARCH STREQUAL "arm")
-    set(ZIG_HOST_TARGET_ABI "-androideabi")
-  else()
-    set(ZIG_HOST_TARGET_ABI "-android")
+  set(ZIG_HOST_TARGET_ABI "-android")
+else()
+  check_symbol_exists(__GLIBC__ "features.h" ZIG_HOST_TARGET_IS_GLIBC)
+  if(ZIG_HOST_TARGET_IS_GLIBC)
+    if(ZIG_HOST_TARGET_ARCH MATCHES "^mips(el)?$")
+      set(ZIG_HOST_TARGET_ABI "-gnusf")
+    else()
+      set(ZIG_HOST_TARGET_ABI "-gnu")
+    endif()
   endif()
 endif()
 
@@ -664,8 +664,8 @@ else()
   set(ZIG2_COMPILE_FLAGS "-std=c99 -O0 -fno-sanitize=undefined -fno-stack-protector -fno-strict-aliasing")
   # Must match the condition in build.sig.
   if(ZIG_HOST_TARGET_ARCH MATCHES "^(arm|thumb)(eb)?$" OR ZIG_HOST_TARGET_ARCH EQUAL "hexagon" OR ZIG_HOST_TARGET_ARCH MATCHES "^powerpc(64)?(le)?$")
-    set(ZIG1_COMPILE_FLAGS "${ZIG1_COMPILE_FLAGS} -ffunction-sections -fdata-sections")
-    set(ZIG2_COMPILE_FLAGS "${ZIG2_COMPILE_FLAGS} -ffunction-sections -fdata-sections")
+    set(ZIG1_COMPILE_FLAGS "${ZIG1_COMPILE_FLAGS} -ffunction-sections")
+    set(ZIG2_COMPILE_FLAGS "${ZIG2_COMPILE_FLAGS} -ffunction-sections")
   endif()
   if(APPLE)
     set(ZIG2_LINK_FLAGS "-Wl,-stack_size,0x10000000")
@@ -731,7 +731,7 @@ endif()
 
 set(BUILD_ZIG2_ARGS
   "${PROJECT_SOURCE_DIR}/lib"
-  build-exe -ofmt=c -lc -OReleaseSmall
+  build-exe -ofmt=c -lc -Osmall
   --name zig2
   -femit-bin="${ZIG2_C_SOURCE}"
   -target "${ZIG_HOST_TARGET_TRIPLE}"
@@ -750,7 +750,7 @@ add_custom_command(
 
 set(BUILD_COMPILER_RT_ARGS
   "${PROJECT_SOURCE_DIR}/lib"
-  build-obj -ofmt=c -lc -OReleaseSmall
+  build-obj -ofmt=c -lc -Osmall
   --name compiler_rt
   -femit-bin="${ZIG_COMPILER_RT_C_SOURCE}"
   -target "${ZIG_HOST_TARGET_TRIPLE}"
@@ -825,19 +825,19 @@ if(ZIG_EXTRA_BUILD_ARGS)
   list(APPEND ZIG_BUILD_ARGS ${ZIG_EXTRA_BUILD_ARGS})
 endif()
 
-set(ZIG_RELEASE_SAFE OFF CACHE BOOL "Build Sig as ReleaseSafe (with debug assertions on)")
+set(ZIG_RELEASE_SAFE OFF CACHE BOOL "Build Sig as -Osafe (with debug assertions on)")
 
 if("${CMAKE_BUILD_TYPE}" STREQUAL "Debug")
-  list(APPEND ZIG_BUILD_ARGS -Doptimize=Debug)
+  list(APPEND ZIG_BUILD_ARGS -Doptimize=debug)
 else()
   if("${CMAKE_BUILD_TYPE}" STREQUAL "MinSizeRel")
-    list(APPEND ZIG_BUILD_ARGS -Doptimize=ReleaseSmall)
+    list(APPEND ZIG_BUILD_ARGS -Doptimize=small)
   else()
     # Release and RelWithDebInfo
     if(ZIG_RELEASE_SAFE)
-      list(APPEND ZIG_BUILD_ARGS -Doptimize=ReleaseSafe)
+      list(APPEND ZIG_BUILD_ARGS -Doptimize=safe)
     else()
-      list(APPEND ZIG_BUILD_ARGS -Doptimize=ReleaseFast)
+      list(APPEND ZIG_BUILD_ARGS -Doptimize=fast)
     endif()
     if(NOT "${CMAKE_BUILD_TYPE}" STREQUAL "RelWithDebInfo")
       list(APPEND ZIG_BUILD_ARGS -Dstrip)

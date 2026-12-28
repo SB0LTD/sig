@@ -1,0 +1,30 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+comptime {
+    _ = fn name() void;
+}
+comptime {
+    _ = fn () align(128) void;
+}
+comptime {
+    _ = fn () addrspace(.generic) void;
+}
+comptime {
+    _ = fn () linksection("section") void;
+}
+comptime {
+    _ = fn () !void;
+}
+#}
+#update
+#check errors {
+test.sig:2:12: error: function type cannot have a name
+test.sig:5:21: error: function type cannot have an alignment
+test.sig:8:26: error: function type cannot have an addrspace
+test.sig:11:27: error: function type cannot have a linksection
+test.sig:14:15: error: function type cannot have an inferred error set
+#}

@@ -1,6 +1,7 @@
 const builtin = @import("builtin");
 
 const std = @import("std");
+const assert = std.safety.assert;
 const fmt = std.fmt;
 const mem = std.mem;
 const Io = std.Io;
@@ -44,7 +45,7 @@ const msg_schedule: [7][16]u8 = .{
     .{ 11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13 },
 };
 
-const Flags = packed struct(u8) {
+const Flags = bitpack struct(u8) {
     chunk_start: bool = false,
     chunk_end: bool = false,
     parent: bool = false,
@@ -1194,7 +1195,7 @@ pub const Blake3 = struct {
                     if (run_start == null) {
                         run_start = subtree_start;
                     } else {
-                        std.debug.assert(run_end == subtree_start);
+                        assert(run_end == subtree_start);
                     }
                     run_end = subtree_start + subtree_chunks;
                 } else if (chunks_per_cv > 1) {
@@ -1515,6 +1516,9 @@ test "BLAKE3 reference test cases" {
 }
 
 test "BLAKE3 parallel vs sequential" {
+    if (builtin.zig_backend == .stage2_c) return error.SkipZigTest;
+    if (builtin.target.os.tag == .netbsd) return error.SkipZigTest; // https://codeberg.org/ziglang/zig/issues/37567
+
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -1560,6 +1564,8 @@ test "BLAKE3 parallel vs sequential" {
 }
 
 test "BLAKE3 parallel with partial trailing chunk" {
+    if (builtin.zig_backend == .stage2_c) return error.SkipZigTest;
+
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -1591,6 +1597,8 @@ test "BLAKE3 parallel with partial trailing chunk" {
 }
 
 test "BLAKE3 incremental parallel update" {
+    if (builtin.zig_backend == .stage2_c) return error.SkipZigTest;
+
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 

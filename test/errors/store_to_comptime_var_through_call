@@ -1,0 +1,22 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry(b: bool) void {
+    comptime var int = 0;
+    if (b) {
+        comptime incr(&int);
+    }
+}
+fn incr(x: *comptime_int) void {
+    x.* += 1;
+}
+#}
+#update
+#check errors {
+test.sig:8:9: error: store to comptime variable depends on runtime condition
+test.sig:3:9: note: runtime condition here
+test.sig:4:22: note: called at comptime here
+#}

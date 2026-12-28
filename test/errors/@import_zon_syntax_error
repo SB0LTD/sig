@@ -1,0 +1,21 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry() void {
+    const f: bool = @import("syntax_error.zon");
+    _ = f;
+}
+#}
+#write syntax_error.zon {
+.{
+    .boolean = true
+    .number = 123,
+}
+#}
+#update
+#check errors {
+syntax_error.zon:3:13: error: expected ',' after initializer
+#}

@@ -1,0 +1,21 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const MyType = opaque {};
+
+export fn entry() bool {
+    var x: i32 = 1;
+    return bar(@ptrCast(&x));
+}
+
+fn bar(x: *MyType) bool {
+    return x.blah;
+}
+#}
+#update
+#check errors {
+test.sig:9:13: error: type '*test.MyType' does not support field access
+#}

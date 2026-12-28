@@ -18,11 +18,11 @@ pub const DynamicSection = struct {
         if (rpath_list.len == 0) return;
         const comp = elf_file.base.comp;
         const gpa = comp.gpa;
-        var rpath = std.array_list.Managed(u8).init(gpa);
-        defer rpath.deinit();
+        var rpath: std.ArrayList(u8) = .empty;
+        defer rpath.deinit(gpa);
         for (rpath_list, 0..) |path, i| {
-            if (i > 0) try rpath.append(':');
-            try rpath.appendSlice(path);
+            if (i > 0) try rpath.append(gpa, ':');
+            try rpath.appendSlice(gpa, path);
         }
         dt.rpath = try elf_file.insertDynString(rpath.items);
     }
@@ -100,136 +100,136 @@ pub const DynamicSection = struct {
 
         // NEEDED
         for (dt.needed.items) |off| {
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = elf.DT_NEEDED, .val = off }), .little);
+            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .NEEDED }, .val = off }), .little);
         }
 
         if (dt.soname) |off| {
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = elf.DT_SONAME, .val = off }), .little);
+            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .SONAME }, .val = off }), .little);
         }
 
         // RUNPATH
         // TODO add option in Options to revert to old RPATH tag
         if (dt.rpath > 0) {
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = elf.DT_RUNPATH, .val = dt.rpath }), .little);
+            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .RUNPATH }, .val = dt.rpath }), .little);
         }
 
         // INIT
         if (elf_file.sectionByName(".init")) |shndx| {
             const addr = shdrs[shndx].addr;
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = elf.DT_INIT, .val = addr }), .little);
+            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .INIT }, .val = addr }), .little);
         }
 
         // FINI
         if (elf_file.sectionByName(".fini")) |shndx| {
             const addr = shdrs[shndx].addr;
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = elf.DT_FINI, .val = addr }), .little);
+            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .FINI }, .val = addr }), .little);
         }
 
         // PREINIT_ARRAY
         if (elf_file.sectionByName(".preinit_array")) |shndx| {
             const shdr = shdrs[shndx];
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = elf.DT_PREINIT_ARRAY, .val = shdr.addr }), .little);
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = elf.DT_PREINIT_ARRAYSZ, .val = shdr.size }), .little);
+            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .PREINIT_ARRAY }, .val = shdr.addr }), .little);
+            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .PREINIT_ARRAYSZ }, .val = shdr.size }), .little);
         }
 
         // INIT_ARRAY
         if (elf_file.sectionByName(".init_array")) |shndx| {
             const shdr = shdrs[shndx];
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = elf.DT_INIT_ARRAY, .val = shdr.addr }), .little);
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = elf.DT_INIT_ARRAYSZ, .val = shdr.size }), .little);
+            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .INIT_ARRAY }, .val = shdr.addr }), .little);
+            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .INIT_ARRAYSZ }, .val = shdr.size }), .little);
         }
 
         // FINI_ARRAY
         if (elf_file.sectionByName(".fini_array")) |shndx| {
             const shdr = shdrs[shndx];
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = elf.DT_FINI_ARRAY, .val = shdr.addr }), .little);
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = elf.DT_FINI_ARRAYSZ, .val = shdr.size }), .little);
+            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .FINI_ARRAY }, .val = shdr.addr }), .little);
+            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .FINI_ARRAYSZ }, .val = shdr.size }), .little);
         }
 
         // RELA
         if (elf_file.section_indexes.rela_dyn) |shndx| {
             const shdr = shdrs[shndx];
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = elf.DT_RELA, .val = shdr.addr }), .little);
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = elf.DT_RELASZ, .val = shdr.size }), .little);
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = elf.DT_RELAENT, .val = shdr.entsize }), .little);
+            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .RELA }, .val = shdr.addr }), .little);
+            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .RELASZ }, .val = shdr.size }), .little);
+            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .RELAENT }, .val = shdr.entsize }), .little);
         }
 
         // JMPREL
         if (elf_file.section_indexes.rela_plt) |shndx| {
             const shdr = shdrs[shndx];
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = elf.DT_JMPREL, .val = shdr.addr }), .little);
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = elf.DT_PLTRELSZ, .val = shdr.size }), .little);
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = elf.DT_PLTREL, .val = elf.DT_RELA }), .little);
+            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .JMPREL }, .val = shdr.addr }), .little);
+            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .PLTRELSZ }, .val = shdr.size }), .little);
+            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .PLTREL }, .val = elf.DT_RELA }), .little);
         }
 
         // PLTGOT
         if (elf_file.section_indexes.got_plt) |shndx| {
             const addr = shdrs[shndx].addr;
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = elf.DT_PLTGOT, .val = addr }), .little);
+            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .PLTGOT }, .val = addr }), .little);
         }
 
         {
             assert(elf_file.section_indexes.hash != null);
             const addr = shdrs[elf_file.section_indexes.hash.?].addr;
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = elf.DT_HASH, .val = addr }), .little);
+            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .HASH }, .val = addr }), .little);
         }
 
         if (elf_file.section_indexes.gnu_hash) |shndx| {
             const addr = shdrs[shndx].addr;
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = elf.DT_GNU_HASH, .val = addr }), .little);
+            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .GNU_HASH }, .val = addr }), .little);
         }
 
         // TEXTREL
         if (elf_file.has_text_reloc) {
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = elf.DT_TEXTREL, .val = 0 }), .little);
+            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .TEXTREL }, .val = 0 }), .little);
         }
 
         // SYMTAB + SYMENT
         {
             assert(elf_file.section_indexes.dynsymtab != null);
             const shdr = shdrs[elf_file.section_indexes.dynsymtab.?];
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = elf.DT_SYMTAB, .val = shdr.addr }), .little);
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = elf.DT_SYMENT, .val = shdr.entsize }), .little);
+            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .SYMTAB }, .val = shdr.addr }), .little);
+            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .SYMENT }, .val = shdr.entsize }), .little);
         }
 
         // STRTAB + STRSZ
         {
             assert(elf_file.section_indexes.dynstrtab != null);
             const shdr = shdrs[elf_file.section_indexes.dynstrtab.?];
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = elf.DT_STRTAB, .val = shdr.addr }), .little);
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = elf.DT_STRSZ, .val = shdr.size }), .little);
+            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .STRTAB }, .val = shdr.addr }), .little);
+            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .STRSZ }, .val = shdr.size }), .little);
         }
 
         // VERSYM
         if (elf_file.section_indexes.versym) |shndx| {
             const addr = shdrs[shndx].addr;
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = elf.DT_VERSYM, .val = addr }), .little);
+            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .VERSYM }, .val = addr }), .little);
         }
 
         // VERNEED + VERNEEDNUM
         if (elf_file.section_indexes.verneed) |shndx| {
             const addr = shdrs[shndx].addr;
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = elf.DT_VERNEED, .val = addr }), .little);
+            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .VERNEED }, .val = addr }), .little);
             try writer.writeStruct(@as(elf.Elf64.Dyn, .{
-                .tag = elf.DT_VERNEEDNUM,
+                .tag = .{ .dt = .VERNEEDNUM },
                 .val = elf_file.verneed.verneed.items.len,
             }), .little);
         }
 
         // FLAGS
         if (dt.getFlags(elf_file)) |flags| {
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = elf.DT_FLAGS, .val = flags }), .little);
+            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .FLAGS }, .val = flags }), .little);
         }
         // FLAGS_1
         if (dt.getFlags1(elf_file)) |flags_1| {
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = elf.DT_FLAGS_1, .val = flags_1 }), .little);
+            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .FLAGS_1 }, .val = flags_1 }), .little);
         }
 
         // DEBUG
-        if (!elf_file.isEffectivelyDynLib()) try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = elf.DT_DEBUG, .val = 0 }), .little);
+        if (!elf_file.isEffectivelyDynLib()) try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .DEBUG }, .val = 0 }), .little);
 
         // NULL
-        try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = elf.DT_NULL, .val = 0 }), .little);
+        try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .NULL }, .val = 0 }), .little);
     }
 };
 
@@ -241,7 +241,7 @@ pub const GotSection = struct {
 
     pub const Index = u32;
 
-    const Flags = packed struct {
+    const Flags = bitpack struct {
         needs_rela: bool = false,
         needs_tlsld: bool = false,
     };
@@ -1359,9 +1359,9 @@ pub const VerneedSection = struct {
 
         const comp = elf_file.base.comp;
         const gpa = comp.gpa;
-        var verneed = std.array_list.Managed(VersionedSymbol).init(gpa);
-        defer verneed.deinit();
-        try verneed.ensureTotalCapacity(dynsyms.len);
+        var verneed: std.ArrayList(VersionedSymbol) = .empty;
+        defer verneed.deinit(gpa);
+        try verneed.ensureTotalCapacity(gpa, dynsyms.len);
 
         for (dynsyms, 1..) |entry, i| {
             const symbol = elf_file.symbol(entry.ref).?;
@@ -1520,7 +1520,7 @@ fn writeInt(value: anytype, elf_file: *Elf, writer: *std.Io.Writer) !void {
     }
 }
 
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const builtin = @import("builtin");
 const dev = @import("../../dev.sig");
 const elf = std.elf;

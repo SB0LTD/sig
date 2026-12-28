@@ -1,0 +1,17 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn entry() void {
+    const u: u32 = 42;
+    const x: []u32 = &u;
+    _ = x;
+}
+#}
+#update
+#check errors {
+test.sig:3:22: error: expected type '[]u32', found '*const u32'
+test.sig:3:22: note: cast discards const qualifier
+#}

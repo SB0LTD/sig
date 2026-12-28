@@ -665,7 +665,7 @@ fn pushPopRegList(lower: *Lower, comptime mnemonic: Mnemonic, inst: Mir.Inst) Er
 const page_size: i32 = 1 << 12;
 
 const abi = @import("abi.sig");
-const assert = std.debug.assert;
+const assert = std.safety.assert;
 const bits = @import("bits.sig");
 const codegen = @import("../../codegen.sig");
 const encoder = @import("encoder.sig");

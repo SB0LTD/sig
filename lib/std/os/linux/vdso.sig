@@ -62,13 +62,13 @@ pub fn lookup(vername: []const u8, name: []const u8) usize {
     const hashtab = maybe_hashtab orelse return 0;
     if (maybe_verdef == null) maybe_versym = null;
 
-    const OK_TYPES = (1 << @intFromEnum(elf.STT.NOTYPE) | 1 << @intFromEnum(elf.STT.OBJECT) | 1 << @intFromEnum(elf.STT.FUNC) | 1 << @intFromEnum(elf.STT.COMMON));
-    const OK_BINDS = (1 << @intFromEnum(elf.STB.GLOBAL) | 1 << @intFromEnum(elf.STB.WEAK) | 1 << @intFromEnum(elf.STB.GNU_UNIQUE));
+    const OK_TYPES = (1 << @intFromEnum(elf.STT.NOTYPE)) | (1 << @intFromEnum(elf.STT.OBJECT)) | (1 << @intFromEnum(elf.STT.FUNC)) | (1 << @intFromEnum(elf.STT.COMMON));
+    const OK_BINDS = (1 << @intFromEnum(elf.STB.GLOBAL)) | (1 << @intFromEnum(elf.STB.WEAK)) | (1 << @intFromEnum(elf.STB.GNU_UNIQUE));
 
     var i: usize = 0;
     while (i < hashtab[1]) : (i += 1) {
-        if (0 == (@as(u32, 1) << @as(u5, @intCast(@intFromEnum(syms[i].info.type))) & OK_TYPES)) continue;
-        if (0 == (@as(u32, 1) << @as(u5, @intCast(@intFromEnum(syms[i].info.bind))) & OK_BINDS)) continue;
+        if (0 == (@as(u32, 1) << @as(u5, @intCast(@intFromEnum(syms[i].info.type)))) & OK_TYPES) continue;
+        if (0 == (@as(u32, 1) << @as(u5, @intCast(@intFromEnum(syms[i].info.bind)))) & OK_BINDS) continue;
         if (0 == syms[i].shndx) continue;
         const sym_name = @as([*:0]u8, @ptrCast(strings + syms[i].name));
         if (!mem.eql(u8, name, mem.sliceTo(sym_name, 0))) continue;

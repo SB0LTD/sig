@@ -1,0 +1,16 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn b() void {
+    for () |i| {
+        _ = i;
+    }
+}
+#}
+#update
+#check errors {
+test.sig:2:10: error: expected expression, found ')'
+#}

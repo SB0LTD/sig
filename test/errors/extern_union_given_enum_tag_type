@@ -1,0 +1,25 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+const Letter = enum {
+    A,
+    B,
+    C,
+};
+const Payload = extern union(Letter) {
+    A: i32,
+    B: f64,
+    C: bool,
+};
+export fn entry() void {
+    const a: Payload = .{ .A = 1234 };
+    _ = a;
+}
+#}
+#update
+#check errors {
+test.sig:6:30: error: extern union does not support enum tag type
+#}

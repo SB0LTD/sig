@@ -1437,8 +1437,8 @@ pub fn checkCpu(arch: []const u8, cpu: []const u8) Cpu_Check {
     if (model.len == 0) return .malformed;
 
     const family = cpuFamily(arch);
-    // "native" and "baseline" name a model on every architecture; "generic" is
-    // a model of most of them.
+    // "native" and "baseline" name a model on every architecture; "generic" was
+    // a model of most of them until 0.7.0, and still is of a few.
     const any_architecture = sig_mem.eql(u8, model, "native") or sig_mem.eql(u8, model, "baseline");
     if (!any_architecture and !isCpuModelOf(family, model)) {
         const elsewhere = !sig_mem.eql(u8, model, "generic") and
@@ -1584,7 +1584,7 @@ test "cpu models are checked against the target architecture" {
     for ([_][]const u8{ "x86_64", "x86_64_v2", "x86_64_v3", "x86_64_v4", "baseline", "native", "znver4", "x86_64_v3+aes-avx512f" }) |cpu| {
         try std.testing.expectEqual(Cpu_Check.ok, checkCpu("x86_64", cpu));
     }
-    for ([_][]const u8{ "apple_m1", "cortex_a72", "baseline", "generic+sve2" }) |cpu| {
+    for ([_][]const u8{ "apple_m1", "cortex_a72", "baseline", "armv8a+sve2" }) |cpu| {
         try std.testing.expectEqual(Cpu_Check.ok, checkCpu("aarch64", cpu));
     }
     // An x86-64 level on an aarch64 target (and the reverse) is the author's
@@ -2008,6 +2008,16 @@ fn runGitCommand(cmd: *const Command_Buffer, stdout_buf: *[GIT_OUTPUT_BUF_SIZE]u
 
 // ── Build options generation ─────────────────────────────────────────────────
 
+/// The value of `-Dlog` as a `std.log.Level` name.
+fn logLevel(value: ?[]const u8) []const u8 {
+    const v = value orelse return "err";
+    for ([_][]const u8{ "err", "warn", "info", "debug" }) |name| {
+        if (sig_mem.eql(u8, v, name)) return name;
+    }
+    if (v.len == 0 or sig_mem.eql(u8, v, "true")) return "debug";
+    return "err";
+}
+
 /// Generate build_options.sig in the cache directory.
 /// Takes build context for option values and a resolved version string.
 /// Uses a stack buffer — zero allocators.
@@ -2035,7 +2045,8 @@ pub fn generateBuildOptions(
     const llvm_has_xtensa = if (have_llvm) optBool(&build_ctx.options, "llvm-has-xtensa", false) else false;
     const debug_gpa = optBool(&build_ctx.options, "debug-allocator", false);
     const enable_debug_extensions = optBool(&build_ctx.options, "debug-extensions", false);
-    const enable_logging = optBool(&build_ctx.options, "log", false);
+    // -Dlog=<err|warn|info|debug>: the lowest severity that is compiled in. A bare -Dlog means debug.
+    const log_level = logLevel(build_ctx.options.getValue("log"));
     const enable_link_snapshots = optBool(&build_ctx.options, "link-snapshot", false);
     const enable_tracy = optBool(&build_ctx.options, "tracy", false);
     const enable_tracy_callstack = optBool(&build_ctx.options, "tracy-callstack", false);
@@ -2096,7 +2107,7 @@ pub fn generateBuildOptions(
         \\    .build = "{s}",
         \\}};
         \\pub const enable_debug_extensions: bool = {s};
-        \\pub const enable_logging: bool = {s};
+        \\pub const log_level: @import("std").log.Level = .{s};
         \\pub const enable_link_snapshots: bool = {s};
         \\pub const enable_tracy: bool = {s};
         \\pub const enable_tracy_callstack: bool = {s};
@@ -2147,7 +2158,7 @@ pub fn generateBuildOptions(
         semver_pre,
         semver_build,
         boolStr(enable_debug_extensions),
-        boolStr(enable_logging),
+        log_level,
         boolStr(enable_link_snapshots),
         boolStr(enable_tracy),
         boolStr(enable_tracy_callstack),
@@ -3910,10 +3921,10 @@ const lld_static_libs = [_][]const u8{
 
 /// llvm-config candidate names to probe on PATH, in priority order.
 const llvm_config_candidates = [_][]const u8{
-    "llvm-config-22",
-    "llvm-config-22.0",
-    "llvm-config220",
-    "llvm-config22",
+    "llvm-config-23",
+    "llvm-config-23.0",
+    "llvm-config230",
+    "llvm-config23",
     "llvm-config",
 };
 
@@ -3958,20 +3969,20 @@ fn runLlvmConfigCommand(cmd: *const Command_Buffer, stdout_buf: *[LLVM_OUTPUT_BU
     return trimmed;
 }
 
-/// Validate that an llvm-config --version output is in the 22.x range.
-/// Accepts versions >= 22.0.0 and < 23.0.0.
+/// Validate that an llvm-config --version output is in the 23.x range.
+/// Accepts versions >= 23.0.0 and < 24.0.0.
 /// Returns true if valid, false otherwise.
 fn validateLlvmVersion(version_str: []const u8) bool {
-    // Expected format: "22.x.y" or "22.x.y-suffix"
-    // We need the major version to be exactly 22.
+    // Expected format: "23.x.y" or "23.x.y-suffix"
+    // We need the major version to be exactly 23.
     const dot_pos = sig_mem.indexOfScalar(u8, version_str, '.') orelse return false;
     if (dot_pos == 0) return false;
     const major_str = version_str[0..dot_pos];
     const major = sig_fmt.parseInt(u32, major_str, 10) catch return false;
-    return major == 22;
+    return major == 23;
 }
 
-/// Try a single llvm-config candidate: run --version, validate 22.x.
+/// Try a single llvm-config candidate: run --version, validate 23.x.
 /// Returns true if this candidate is valid.
 fn tryLlvmConfigCandidate(candidate: []const u8, io: sig_io.Io) bool {
     var cmd = Command_Buffer{};
@@ -4088,14 +4099,14 @@ fn storeLibList(
     dest_count.* = count;
 }
 
-/// Discover LLVM 22.x libraries on the host system.
+/// Discover LLVM 23.x libraries on the host system.
 ///
 /// Priority order (R11, R17):
 ///   1. `--search-prefix` flag (stored as option "search-prefix")
 ///   2. `-Dllvm-prefix=<path>` option
 ///   3. `$LLVM_PREFIX` environment variable
-///   4. `llvm-config` probe on PATH (validates 22.x via --version)
-///   5. Platform-specific fallback prefixes (Linux /usr/lib/llvm-22, macOS Homebrew)
+///   4. `llvm-config` probe on PATH (validates 23.x via --version)
+///   5. Platform-specific fallback prefixes (Linux /usr/lib/llvm-23, macOS Homebrew)
 ///
 /// When a prefix is found (strategies 1-3, 5), verifies LLVM headers exist at
 /// `<prefix>/include/llvm/IR/IRBuilder.h` and sets include/lib dirs.
@@ -4170,7 +4181,7 @@ pub fn discoverLlvm(ctx: *Step_Context) SigError!void {
                     printMsg(io, "llvm: discovery complete (via $LLVM_PREFIX: {s})", .{env_prefix});
                     return;
                 }
-                printMsg(io, "llvm: $LLVM_PREFIX={s} does not contain valid LLVM 22.x, continuing", .{env_prefix});
+                printMsg(io, "llvm: $LLVM_PREFIX={s} does not contain valid LLVM 23.x, continuing", .{env_prefix});
             }
         }
     }
@@ -4196,9 +4207,9 @@ pub fn discoverLlvm(ctx: *Step_Context) SigError!void {
     }
 
     // ── Strategy 5: platform-specific fallback prefixes ──────────────────
-    // Linux: try /usr/lib/llvm-22 as fallback prefix.
+    // Linux: try /usr/lib/llvm-23 as fallback prefix.
     if (builtin.os.tag == .linux) {
-        const linux_prefix = "/usr/lib/llvm-22";
+        const linux_prefix = "/usr/lib/llvm-23";
         appendTried(&tried_buf, &tried_len, linux_prefix);
 
         if (discoverViaPrefix(build_ctx, linux_prefix, io)) {
@@ -4211,9 +4222,9 @@ pub fn discoverLlvm(ctx: *Step_Context) SigError!void {
         }
     }
 
-    // macOS: try /opt/homebrew/opt/llvm@22 as fallback prefix.
+    // macOS: try /opt/homebrew/opt/llvm@23 as fallback prefix.
     if (builtin.os.tag == .macos) {
-        const brew_prefix = "/opt/homebrew/opt/llvm@22";
+        const brew_prefix = "/opt/homebrew/opt/llvm@23";
         appendTried(&tried_buf, &tried_len, brew_prefix);
 
         if (discoverViaPrefix(build_ctx, brew_prefix, io)) {
@@ -4227,8 +4238,8 @@ pub fn discoverLlvm(ctx: *Step_Context) SigError!void {
     }
 
     // ── Error reporting ──────────────────────────────────────────────────
-    printMsg(io, "llvm: no valid LLVM 22.x installation found. Searched: {s}", .{tried_buf[0..tried_len]});
-    printMsg(io, "llvm: install LLVM 22.x or pass --search-prefix <path> / -Dllvm-prefix=<path> / set $LLVM_PREFIX", .{});
+    printMsg(io, "llvm: no valid LLVM 23.x installation found. Searched: {s}", .{tried_buf[0..tried_len]});
+    printMsg(io, "llvm: install LLVM 23.x or pass --search-prefix <path> / -Dllvm-prefix=<path> / set $LLVM_PREFIX", .{});
     return error.BufferTooSmall;
 }
 
@@ -4391,15 +4402,15 @@ fn discoverViaPrefix(
 }
 
 /// Discover Clang libraries (shared or static).
-/// In shared mode, looks for libclang-cpp.so.22 / clang-cpp.
+/// In shared mode, looks for libclang-cpp.so.23 / clang-cpp.
 /// In static mode, uses the static library list.
 fn discoverClangLibs(build_ctx: *Build_Context, io: sig_io.Io) void {
     const lib_dir = build_ctx.llvm_config.llvm_lib_dir[0..build_ctx.llvm_config.llvm_lib_dir_len];
 
     if (build_ctx.llvm_config.link_mode == .shared) {
-        // Try shared Clang library: libclang-cpp.so.22 or clang-cpp.
+        // Try shared Clang library: libclang-cpp.so.23 or clang-cpp.
         var shared_path_buf: [PATH_BUF_SIZE]u8 = undefined;
-        const shared_segs = [_][]const u8{ lib_dir, "libclang-cpp.so.22" };
+        const shared_segs = [_][]const u8{ lib_dir, "libclang-cpp.so.23" };
         if (sig_fs.joinPath(&shared_path_buf, &shared_segs)) |shared_path| {
             if (fileExists(io, shared_path)) {
                 // Store "clang-cpp" as the single shared library.
@@ -4424,14 +4435,14 @@ fn discoverClangLibs(build_ctx: *Build_Context, io: sig_io.Io) void {
 }
 
 /// Discover LLD libraries (shared or static).
-/// In shared mode, looks for liblld-22.0, lld220, lld.
+/// In shared mode, looks for liblld-23.0, lld230, lld.
 /// In static mode, uses the static library list.
 fn discoverLldLibs(build_ctx: *Build_Context, io: sig_io.Io) void {
     const lib_dir = build_ctx.llvm_config.llvm_lib_dir[0..build_ctx.llvm_config.llvm_lib_dir_len];
 
     if (build_ctx.llvm_config.link_mode == .shared) {
         // Try shared LLD library variants.
-        const shared_names = [_][]const u8{ "liblld-22.0.so", "liblld220.so", "liblld.so" };
+        const shared_names = [_][]const u8{ "liblld-23.0.so", "liblld230.so", "liblld.so" };
         for (shared_names) |shared_name| {
             var shared_path_buf: [PATH_BUF_SIZE]u8 = undefined;
             const shared_segs = [_][]const u8{ lib_dir, shared_name };
@@ -7287,7 +7298,7 @@ const Arg_Test = struct {
 
     /// `n` as four decimal digits (sig.fmt has no width).
     fn digits(n: usize) [4]u8 {
-        return .{ @intCast('0' + n / 1000 % 10), @intCast('0' + n / 100 % 10), @intCast('0' + n / 10 % 10), @intCast('0' + n % 10) };
+        return .{ @intCast('0' + (n / 1000) % 10), @intCast('0' + (n / 100) % 10), @intCast('0' + (n / 10) % 10), @intCast('0' + n % 10) };
     }
 
     fn parseRunner() Arg_Error!void {

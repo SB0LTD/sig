@@ -192,8 +192,8 @@ test "Option_Map: 128 entries fills to capacity" {
     var i: usize = 0;
     while (i < MAX_OPTIONS) : (i += 1) {
         // Generate unique 4-char keys: "0000", "0001", ..., "0127"
-        name_buf[0] = '0' + @as(u8, @intCast(i / 100 % 10));
-        name_buf[1] = '0' + @as(u8, @intCast(i / 10 % 10));
+        name_buf[0] = '0' + @as(u8, @intCast((i / 100) % 10));
+        name_buf[1] = '0' + @as(u8, @intCast((i / 10) % 10));
         name_buf[2] = '0' + @as(u8, @intCast(i % 10));
         name_buf[3] = 'x';
         try map.put(&name_buf, "v");

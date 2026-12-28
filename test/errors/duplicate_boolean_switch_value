@@ -1,0 +1,30 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+comptime {
+    const x = switch (true) {
+        true => false,
+        false => true,
+        true => false,
+    };
+    _ = x;
+}
+comptime {
+    const x = switch (true) {
+        false => true,
+        true => false,
+        false => true,
+    };
+    _ = x;
+}
+#}
+#update
+#check errors {
+test.sig:5:9: error: duplicate switch value 'true'
+test.sig:3:9: note: previous value here
+test.sig:13:9: error: duplicate switch value 'false'
+test.sig:11:9: note: previous value here
+#}

@@ -1,0 +1,14 @@
+#sig build-obj {
+--name test -fno-emit-bin
+-Mroot=test.sig
+#}
+
+#write test.sig {
+export fn a() void {
+    return b + c;
+}
+#}
+#update
+#check errors {
+test.sig:2:12: error: use of undeclared identifier 'b'
+#}
