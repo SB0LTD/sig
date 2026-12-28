@@ -11,6 +11,7 @@ const opt = @import("sig_opt");
 const codegen = @import("../../codegen.sig");
 const Air = @import("../../Air.sig");
 const Zcu = @import("../../Zcu.sig");
+const Module = @import("../../Module.sig");
 const InternPool = @import("../../InternPool.sig");
 const Type = @import("../../Type.sig");
 const Value = @import("../../Value.sig");
@@ -44,15 +45,16 @@ pub fn generate(cg: *CodeGen, func: *const InternPool.Key.Func, call_info: *cons
 
     const names = zcu.intern_pool.getNav(func.owner_nav).fqn.toSlice(&zcu.intern_pool);
     var insts: u32 = @intCast(n * 6 + 1000);
+    if (zcu.inliner != null) insts += Inliner.max_growth;
     for (0..3) |_| {
         const size = @as(usize, insts) * 260 + (1 << 16);
         const mem = try cg.gpa.alignedAlloc(u8, .@"16", size);
         defer cg.gpa.free(mem);
-        const start = cg.mir_instructions.len;
+        const before = cg.mir_instructions.len;
         const extra = cg.mir_extra.items.len;
         const strings = cg.mir_string_bytes.items.len;
         attempt(cg, func, call_info, mem, insts) catch |e| {
-            cg.mir_instructions.shrinkRetainingCapacity(start);
+            cg.mir_instructions.shrinkRetainingCapacity(before);
             cg.mir_extra.shrinkRetainingCapacity(extra);
             cg.mir_string_bytes.shrinkRetainingCapacity(strings);
             cg.mir_strings.clearRetainingCapacity();
@@ -92,23 +94,23 @@ fn no(reason: []const u8) error{Unsupported} {
     return error.Unsupported;
 }
 
-fn attempt(cg: *CodeGen, func: *const InternPool.Key.Func, call_info: *const CodeGen.CallMCValues, mem: []align(16) u8, insts: u32) Error!void {
+/// The function as the optimizer sees it first, with memory for its passes left in `s`.
+fn start(cg: *CodeGen, call_info: *const CodeGen.CallMCValues, s: *ir.Scratch, f: *ir.Func, insts: u32) Error!Build {
     const cc = cg.fn_type.fnCallingConvention(cg.pt.zcu);
     switch (cc) {
         .auto, .x86_64_sysv, .x86_64_win => {},
         else => return no("calling convention"),
     }
     if (cg.pt.zcu.typeToFunc(cg.fn_type).?.is_var_args) return no("variable arguments");
-    var s: ir.Scratch = .{ .mem = mem };
     const airs = cg.air.instructions.len;
-    var f: ir.Func = try .init(&s, .{ .insts = insts, .blocks = insts / 4, .extra = insts, .slots = insts / 4 });
+    f.* = try .init(s, .{ .insts = insts, .blocks = insts / 4, .extra = insts, .slots = insts / 4 });
     var b: Build = .{
         .cg = cg,
-        .f = &f,
+        .f = f,
         .val = try s.fill(u32, airs, none),
         .target = try s.fill(Build.Target, airs, .{ .block = none, .slot = none }),
         .leaves = try s.take(V, insts),
-        .syms = try s.take(Sym, airs + 64),
+        .syms = try s.take(Sym, airs + 1024),
         .switches = try s.take(Build.Case, insts / 8),
         .args = call_info.args,
         .ret = &call_info.return_value,
@@ -117,6 +119,15 @@ fn attempt(cg: *CodeGen, func: *const InternPool.Key.Func, call_info: *const Cod
     };
     why = "?";
     try b.run();
+    return b;
+}
+
+fn attempt(cg: *CodeGen, func: *const InternPool.Key.Func, call_info: *const CodeGen.CallMCValues, mem: []align(16) u8, insts: u32) Error!void {
+    var s: ir.Scratch = .{ .mem = mem };
+    var f: ir.Func = undefined;
+    var b = try start(cg, call_info, &s, &f, insts);
+    const cc = b.cc;
+    if (cg.pt.zcu.inliner) |*in| try in.run(&b, func.owner_nav, &s);
     try opt.optimize(&f, &s);
     var saved: u32 = 0;
     for (abi.getCalleePreservedRegs(cc)) |r| if (r.isClass(.general_purpose) and r.enc() != opt.regalloc.rbp) {
@@ -160,6 +171,196 @@ fn attempt(cg: *CodeGen, func: *const InternPool.Key.Func, call_info: *const Cod
     _ = try emit.run(&f, &s, conf, &r, &sink);
     try sink.patch();
 }
+
+/// Small functions, kept to be copied into their callers. The compiler collects every function
+/// first (`defer_`), then looks at all of them (`summarize`, on many threads) and only then
+/// generates code: what is inlined does not depend on which thread was faster.
+pub const Inliner = struct {
+    waiting: std.ArrayList(Waiting) = .empty,
+    bodies: std.AutoHashMapUnmanaged(InternPool.Nav.Index, *const Kept) = .empty,
+    lock: std.Io.Mutex = .init,
+
+    pub const Waiting = struct { func: InternPool.Index, air: Air };
+    const Kept = struct {
+        body: opt.inliner.Body,
+        syms: []const Sym,
+        /// Instructions left after optimization.
+        cost: u32,
+        call_align: u32,
+        mod: *const Module,
+    };
+    /// Instructions one function may gain.
+    const max_growth = 6000;
+
+    pub fn deinit(in: *Inliner, gpa: std.mem.Allocator) void {
+        for (in.waiting.items) |*w| w.air.deinit(gpa);
+        in.waiting.deinit(gpa);
+        var it = in.bodies.valueIterator();
+        while (it.next()) |k| {
+            gpa.free(k.*.body.insts);
+            gpa.free(k.*.body.blocks);
+            gpa.free(k.*.body.extra);
+            gpa.free(k.*.body.slots);
+            gpa.free(k.*.syms);
+            gpa.destroy(k.*);
+        }
+        in.bodies.deinit(gpa);
+    }
+
+    /// Keeps the function when it is one that callers may want. Runs on any thread.
+    pub fn summarize(in: *Inliner, pt: Zcu.PerThread, func_index: InternPool.Index, whole: *const Air) std.mem.Allocator.Error!void {
+        const zcu = pt.zcu;
+        const gpa = zcu.gpa;
+        const ip = &zcu.intern_pool;
+        const func = zcu.funcInfo(func_index);
+        const mod = zcu.navFileScope(func.owner_nav).mod.?;
+        if (whole.instructions.len > 600 or !usable(mod)) return;
+        const fn_type: Type = .fromInterned(func.ty);
+        const info = zcu.typeToFunc(fn_type).?;
+        if (info.is_noinline or info.cc != .auto or Type.fromInterned(info.return_type).isNoReturn(zcu)) return;
+        // Legalizing changes the instructions, and code generation will do it again.
+        var air: Air = .{ .instructions = (try whole.instructions.toMultiArrayList().clone(gpa)).slice(), .extra = try whole.extra.clone(gpa) };
+        defer air.deinit(gpa);
+        if (codegen.legalizeFeatures(pt, func.owner_nav)) |features| try air.legalize(pt, features);
+        var liveness: Air.Liveness = try .analyze(zcu, air, ip);
+        defer liveness.deinit(gpa);
+        var cg: CodeGen = .{
+            .gpa = gpa,
+            .pt = pt,
+            .air = air,
+            .liveness = liveness,
+            .target = &mod.resolved_target.result,
+            .mod = mod,
+            .owner = .{ .nav_index = func.owner_nav },
+            .inline_func = func_index,
+            .args = undefined,
+            .va_info = undefined,
+            .ret_mcv = undefined,
+            .err_ret_trace_reg = undefined,
+            .fn_type = fn_type,
+        };
+        var ci = cg.resolveCallingConventionValues(info, &.{}, .args_frame) catch |e| switch (e) {
+            error.OutOfMemory => |x| return x,
+            else => return,
+        };
+        defer ci.deinit(&cg);
+        const insts: u32 = @intCast(air.instructions.len * 6 + 1000);
+        const mem = try gpa.alignedAlloc(u8, .@"16", @as(usize, insts) * 260 + (1 << 16));
+        defer gpa.free(mem);
+        in.keep(&cg, &ci, func.owner_nav, mem, insts) catch |e| switch (e) {
+            error.OutOfMemory => |x| return x,
+            error.NoSpace, error.Unsupported => {},
+        };
+    }
+    fn keep(in: *Inliner, cg: *CodeGen, ci: *const CodeGen.CallMCValues, nav: InternPool.Nav.Index, mem: []align(16) u8, insts: u32) Error!void {
+        const gpa = cg.gpa;
+        var s: ir.Scratch = .{ .mem = mem };
+        var f: ir.Func = undefined;
+        const b = try start(cg, ci, &s, &f, insts);
+        if (f.n > 1200) return;
+        const k = try gpa.create(Kept);
+        errdefer gpa.destroy(k);
+        const i = try gpa.dupe(ir.Inst, f.insts[0..f.n]);
+        errdefer gpa.free(i);
+        const bl = try gpa.dupe(ir.Block, f.blocks[0..f.nb]);
+        errdefer gpa.free(bl);
+        const x = try gpa.dupe(u32, f.extra[0..f.ne]);
+        errdefer gpa.free(x);
+        const sl = try gpa.dupe(ir.Slot, f.slots[0..f.ns]);
+        errdefer gpa.free(sl);
+        const sy = try gpa.dupe(Sym, b.syms[0..b.nsym]);
+        errdefer gpa.free(sy);
+        try opt.optimize(&f, &s);
+        var cost: u32 = 0;
+        for (f.rpo[0..f.nr]) |bb| {
+            var v = f.blocks[bb].first;
+            while (v != none) : (v = f.insts[v].next) switch (f.insts[v].op) {
+                .param, .slot, .iconst, .copy, .phi, .br, .ret, .callres => {},
+                .call => cost += 3 + f.call(v).nargs,
+                else => cost += 1,
+            };
+        }
+        if (cost > 120) return no("large");
+        k.* = .{ .body = .{ .insts = i, .blocks = bl, .extra = x, .slots = sl }, .syms = sy, .cost = cost, .call_align = b.call_align, .mod = cg.mod };
+        const io = cg.pt.zcu.comp.io;
+        in.lock.lockUncancelable(io);
+        defer in.lock.unlock(io);
+        try in.bodies.putNoClobber(gpa, nav, k);
+    }
+
+    const Call = struct { v: V, depth: u8, again: u8 };
+
+    fn run(in: *const Inliner, b: *Build, self: InternPool.Nav.Index, s: *ir.Scratch) Error!void {
+        if (!b.f.has_call) return;
+        const f = b.f;
+        const mark = s.pos;
+        defer s.pos = mark;
+        // Places the front end says are rare.
+        const rare = try s.fill(bool, f.blocks.len, false);
+        for (f.blocks[0..f.nb]) |*x| {
+            if (x.hint == 1) rare[x.succ[0]] = true;
+            if (x.hint == 2 and x.succ[1] != none) rare[x.succ[1]] = true;
+        }
+        const list = try s.take(Call, 1024);
+        const symbols = try s.take(u32, 2048);
+        var n: usize = 0;
+        for (0..f.n) |v| if (f.insts[v].op == .call and n < list.len) {
+            list[n] = .{ .v = @intCast(v), .depth = 0, .again = 0 };
+            n += 1;
+        };
+        const small = b.cg.mod.optimize_mode == .small;
+        const limit = f.n + max_growth - 200;
+        var at: usize = 0;
+        while (at < n) : (at += 1) {
+            const c = list[at];
+            const i = &f.insts[c.v];
+            if (i.aux == none or b.syms[i.aux] != .nav) continue;
+            const nav = b.syms[i.aux].nav;
+            const k = in.bodies.get(nav) orelse continue;
+            if (k.mod != b.cg.mod and !alike(k.mod, b.cg.mod)) continue;
+            var most: u32 = if (small) 8 else if (rare[i.block]) 6 else 45;
+            if (!small and !rare[i.block]) {
+                // Known arguments make the copy smaller than the original.
+                const ar = f.args(c.v);
+                var j: usize = 0;
+                while (j < ar.len) : (j += 2) switch (f.insts[ar[j]].op) {
+                    .iconst => most += 6,
+                    .sym => most += 10,
+                    .slot => most += 6,
+                    else => {},
+                };
+                most = @min(most, 110);
+            }
+            const again = c.again + @intFromBool(nav == self);
+            if (again > 2 or c.depth > 8) continue;
+            if (nav == self and k.cost > 25) continue;
+            if (k.cost > most or f.n + k.body.insts.len > limit or k.syms.len > symbols.len) continue;
+            if (!opt.inliner.possible(f, c.v, k.body)) continue;
+            for (k.syms, symbols[0..k.syms.len]) |x, *y| y.* = try b.number(x);
+            const first = f.n;
+            const was_rare = rare[i.block];
+            const blocks = f.nb;
+            try opt.inliner.expand(f, c.v, k.body, symbols[0..k.syms.len]);
+            @memset(rare[blocks..f.nb], was_rare);
+            for (f.blocks[blocks..f.nb]) |*x| {
+                if (x.hint == 1) rare[x.succ[0]] = true;
+                if (x.hint == 2 and x.succ[1] != none) rare[x.succ[1]] = true;
+            }
+            b.call_align = @max(b.call_align, k.call_align);
+            for (first..first + k.body.insts.len) |v| if (f.insts[v].op == .call and n < list.len) {
+                list[n] = .{ .v = @intCast(v), .depth = c.depth + 1, .again = again };
+                n += 1;
+            };
+        }
+    }
+
+    pub fn usable(mod: *const Module) bool {
+        return mod.optimize_mode != .debug and !mod.fuzz and !mod.valgrind and mod.patchable_function_entry == 0;
+    }
+    fn alike(x: *const Module, y: *const Module) bool {
+        return x.optimize_mode == y.optimize_mode and x.resolved_target.result.cpu.features.eql(y.resolved_target.result.cpu.features);
+    }
+};
 
 const Sym = union(enum) {
     nav: InternPool.Nav.Index,
@@ -267,7 +468,7 @@ const Build = struct {
     fn slotFor(b: *Build, size: u64, al: InternPool.Alignment) Error!u32 {
         if (size > 1 << 24) return no("large variable");
         const lg = @max(@as(u32, al.toLog2Units()), if (size >= 16) @as(u32, 4) else if (size >= 8) @as(u32, 3) else 0);
-        if (lg > 6) return no("alignment");
+        if (lg > 7) return no("alignment");
         return b.f.newSlot(@intCast(@max(size, 1)), @intCast(lg));
     }
     fn slotAddr(b: *Build, s: u32) Error!V {
@@ -302,20 +503,21 @@ const Build = struct {
         _ = try b.add(.{ .op = .store, .ty = ty, .a = p, .imm = off, .c = x });
     }
     fn symbol(b: *Build, x: Sym, off: i64) Error!V {
-        const id = for (b.syms[0..b.nsym], 0..) |y, i| {
+        return b.add(.{ .op = .sym, .ty = .i64, .aux = try b.number(x), .imm = off });
+    }
+    fn number(b: *Build, x: Sym) Error!u32 {
+        for (b.syms[0..b.nsym], 0..) |y, i| {
             if (std.meta.activeTag(x) != std.meta.activeTag(y)) continue;
             if (switch (x) {
                 .nav => |n| n == y.nav,
                 .uav => |u| u.val == y.uav.val and u.orig_ty == y.uav.orig_ty,
                 .name => |n| std.mem.eql(u8, n, y.name),
-            }) break i;
-        } else blk: {
-            if (b.nsym == b.syms.len) return error.NoSpace;
-            b.syms[b.nsym] = x;
-            b.nsym += 1;
-            break :blk b.nsym - 1;
-        };
-        return b.add(.{ .op = .sym, .ty = .i64, .aux = @intCast(id), .imm = off });
+            }) return @intCast(i);
+        }
+        if (b.nsym == b.syms.len) return error.NoSpace;
+        b.syms[b.nsym] = x;
+        b.nsym += 1;
+        return b.nsym - 1;
     }
 
     // Types.
@@ -531,6 +733,17 @@ const Build = struct {
                 try b.parts(.fromInterned(ip.indexToKey(val.toIntern()).un.tag), ty.unionTagTypeRuntime(zcu).?);
             } else try b.simple(val, x.ty[0]),
             .vector => {
+                var bytes: [32]u8 = undefined;
+                const n = x.ty[0].size();
+                const each = x.ty[0].elem().size();
+                for (0..n / each) |k| {
+                    const e = try val.elemValue(pt, k);
+                    e.writeToMemory(zcu, bytes[k * each ..][0..each]) catch return no("vector constant");
+                }
+                if (std.mem.allEqual(u8, bytes[0..n], 0)) {
+                    _ = try b.keep(&.{try b.con(x.ty[0], 0)});
+                    return;
+                }
                 const p = try b.symbol(.{ .uav = try b.uavOf(val, ty) }, 0);
                 _ = try b.keep(&.{try b.add(.{ .op = .load, .ty = x.ty[0], .a = p, .flags = .{ .constant = true } })});
             },
@@ -803,7 +1016,7 @@ const Build = struct {
         return r[0];
     }
 
-    fn call(b: *Build, at: Air.Inst.Index) Error!void {
+    fn call(b: *Build, at: Air.Inst.Index, alone: bool) Error!void {
         const cg = b.cg;
         const zcu = cg.pt.zcu;
         const ip = &zcu.intern_pool;
@@ -871,6 +1084,8 @@ const Build = struct {
         const rp = if (ret_mem != none) Pieces{} else try b.pieces(ret_ty, ci.return_value.short);
         if (rp.n > 2) return no("return place");
         const r = try b.emitCall(info.cc, sym, target, vals[0..n], locs[0..n], ci.stack_byte_count, rp.p[0..rp.n]);
+        // Tells the inliner to leave it.
+        if (alone or ret_ty.isNoReturn(zcu)) b.f.call(r[0]).noreturn_ = 1;
         if (ret_ty.isNoReturn(zcu)) {
             _ = try b.add(.{ .op = .unreach });
             b.done = true;
@@ -1617,7 +1832,8 @@ const Build = struct {
                 _ = try b.add(.{ .op = .unreach });
                 b.done = true;
             },
-            .call, .call_never_tail, .call_never_inline => try b.call(i),
+            .call, .call_never_tail => try b.call(i, false),
+            .call_never_inline => try b.call(i, true),
             .clz => try b.countBits(i, .clz),
             .ctz => try b.countBits(i, .ctz),
             .popcount => try b.countBits(i, .popcnt),

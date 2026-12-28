@@ -357,6 +357,54 @@ pub fn update(
             error.AnalysisFail => {},
         };
     }
+    try pt.generateWaiting();
+}
+
+/// Whether functions of this file go through `Zcu.inliner`.
+fn inlines(pt: Zcu.PerThread, nav: InternPool.Nav.Index) bool {
+    const zcu = pt.zcu;
+    const comp = zcu.comp;
+    if (comp.bin_file == null or comp.config.use_llvm or comp.config.incremental or comp.config.any_error_tracing) return false;
+    if (comp.time_report != null) return false;
+    const mod = zcu.navFileScope(nav).mod.?;
+    if (std.sig.compilerBackend(&mod.resolved_target.result, false) != .stage2_x86_64) return false;
+    if (comp.environ_map.get("SIG_OPTIMIZER")) |x| if (std.mem.eql(u8, x, "off") or std.mem.eql(u8, x, "alone")) return false;
+    return @import("../codegen/x86_64/opt.sig").Inliner.usable(mod);
+}
+
+/// Analysis is over: looks at all functions that waited, then generates their code.
+fn generateWaiting(pt: Zcu.PerThread) (Allocator.Error || Io.Cancelable)!void {
+    const zcu = pt.zcu;
+    const comp = zcu.comp;
+    const io = comp.io;
+    const in = if (zcu.inliner) |*x| x else return;
+    if (zcu.failed_analysis.count() == 0 and zcu.transitive_failed_analysis.count() == 0) {
+        var next: std.atomic.Value(usize) = .init(0);
+        var group: Io.Group = .init;
+        defer group.cancel(io);
+        for (0..@min(32, in.waiting.items.len / 16 + 1)) |_| group.async(io, workerSummarize, .{ zcu, &next });
+        try group.await(io);
+    }
+    for (in.waiting.items) |*w| {
+        const codegen_task = try zcu.codegen_task_pool.start(zcu, w.func, &w.air, true);
+        w.air = .{ .instructions = .empty, .extra = .empty };
+        try comp.link_queue.enqueueZcu(comp, pt.tid, .{ .link_func = codegen_task });
+    }
+    in.waiting.clearRetainingCapacity();
+}
+fn workerSummarize(zcu: *Zcu, next: *std.atomic.Value(usize)) void {
+    const io = zcu.comp.io;
+    const tid: Zcu.PerThread.Id = .acquire(io);
+    defer tid.release(io);
+    const active = zcu.activate(tid);
+    defer active.deactivate();
+    const in = &zcu.inliner.?;
+    while (true) {
+        const i = next.fetchAdd(1, .monotonic);
+        if (i >= in.waiting.items.len) return;
+        const w = &in.waiting.items[i];
+        in.summarize(active.pt, w.func, &w.air) catch return zcu.comp.setAllocFailure();
+    }
 }
 fn workerUpdateBuiltinFile(comp: *Compilation, file: *Zcu.File) void {
     Builtin.updateFileOnDisk(file, comp) catch |err|
@@ -2346,6 +2394,14 @@ fn analyzeFuncBody(
         // concurrently, so we'll just keep ownership of the AIR for ourselves instead of
         // letting the codegen job destroy it.
         const disown_air = zcu.backendSupportsFeature(.separate_thread);
+
+        // The optimizer wants to see every function before it generates code for the first.
+        if (disown_air and pt.inlines(func.owner_nav)) {
+            if (zcu.inliner == null) zcu.inliner = .{};
+            try zcu.inliner.?.waiting.append(gpa, .{ .func = func_index, .air = air });
+            air_owned = false;
+            return .{ .ies_outdated = ies_outdated };
+        }
 
         // Begin the codegen task. If the codegen/link queue is backed up, this might
         // block until the linker is able to process some tasks.

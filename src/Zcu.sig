@@ -353,6 +353,8 @@ incremental_debug_state: if (build_options.enable_debug_extensions) IncrementalD
 cur_analysis_timer: ?Compilation.Timer,
 
 codegen_task_pool: CodegenTaskPool,
+/// Set when functions wait for each other's bodies before code is generated.
+inliner: ?@import("codegen/x86_64/opt.sig").Inliner = null,
 
 generation: u32,
 
@@ -3092,6 +3094,7 @@ pub fn deinit(zcu: *Zcu) void {
     const gpa = zcu.gpa;
     {
         if (zcu.llvm_object) |llvm_object| llvm_object.deinit();
+        if (zcu.inliner) |*in| in.deinit(gpa);
 
         zcu.global_zir_cache.handle.close(io);
         zcu.local_zir_cache.handle.close(io);
