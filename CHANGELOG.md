@@ -42,7 +42,8 @@ Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both
   payload made from their tag, constant extern structs with function pointers, and
   atomics on `f16`, `f32`, `f64` and integers of odd widths.
 - ARM64 without LLVM, wrong results: `@unionInit` with a value known only at run time put
-  it where the tag belongs when no payload of the union needs a greater alignment than the tag.
+  it where the tag belongs when no payload of the union needs a greater alignment than the tag,
+  and setting the tag of a union with a single field wrote past the end of the union.
 - ARM64 without LLVM: `undefined` is written as 0xaa bytes in the safe modes, `@freeze`
   of a `bool` gives a `bool`, a success stored in an error union whose payload has no bits
   is stored, and `bitpack` values that started out undefined compare by their own bits.

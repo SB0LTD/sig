@@ -7411,6 +7411,9 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
             const bin_op = air.data(air.inst_index).bin_op;
             const union_ty = isel.air.typeOf(bin_op.lhs, ip).childType(zcu);
             const union_layout = union_ty.unionGetLayout(zcu);
+            // A tag with a single possible value is not stored: its place would be past the union.
+            if (union_layout.tag_size == 0)
+                break :air_tag if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
             const tag_vi = try isel.use(bin_op.rhs);
             const union_ptr_vi = try isel.use(bin_op.lhs);
             const union_ptr_mat = try union_ptr_vi.matReg(isel);
