@@ -13,6 +13,14 @@ Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both
   values in registers, repeated work removed, loops over arrays on vectors. LLVM
   stays the default. `SIG_OPTIMIZER=off` in the environment turns it off.
 
+### Fixed
+- The aarch64 backend (SB0) accepts asm inputs that share an output's register
+  (`"0"`). std.crypto uses them since 0.7.0 and did not compile without them.
+- The aarch64 backend keeps a value alive in a loop when only an asm input in
+  the loop uses it.
+- The compiler read one element too many for `"ab" ** 3` and other repeated
+  arrays with a sentinel.
+
 ## [0.7.1] — No more crash on machines with few processors
 
 A fix for 0.7.0. If you come from 0.6, your code needs edits first: they are

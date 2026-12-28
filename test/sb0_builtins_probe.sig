@@ -3,7 +3,8 @@
 //! `.Nand`, `.Max` and `.Min` (every width, signed and unsigned), 128-bit atomics (load, store, every
 //! rmw operation and compare-exchange, through compiler_rt), float conversions of integers wider than
 //! 128 bits, `@call(.never_inline, ...)`, inline
-//! assembly with register-pinned outputs and inputs (`={x5}`, `{x3}`, outputs written to variables),
+//! assembly with register-pinned outputs and inputs (`={x5}`, `{x3}`, outputs written to variables)
+//! and inputs tied to an output (`0`), as std.crypto uses them,
 //! the generic timer registers, and the 4 KiB page size of `std.heap`.
 //!
 //! Expected values come from plain loops in this file. Build with -target aarch64-sb0 --script
@@ -308,6 +309,94 @@ noinline fn pinnedX8(v: u64) Big {
     return .{ .a = r, .b = r + 1, .c = r + 2, .d = r + 3 };
 }
 
+/// `"0"`: the input starts out in the register of output 0.
+noinline fn tied(comptime T: type, v: T) T {
+    return asm (""
+        : [r] "=r" (-> T),
+        : [v] "0" (v),
+    );
+}
+noinline fn tiedKeepsInput(v: u64, w: u64) u64 {
+    const r = asm ("add %[r], %[r], %[w]"
+        : [r] "=r" (-> u64),
+        : [_] "0" (v),
+          [w] "r" (w),
+    );
+    return r ^ v ^ (w << 32); // both inputs are still needed after the asm
+}
+noinline fn tiedSameValue(v: u64) u64 {
+    return asm ("add %[r], %[r], %[w]"
+        : [r] "=r" (-> u64),
+        : [_] "0" (v),
+          [w] "r" (v),
+    );
+}
+noinline fn tiedPinned(v: u64) u64 {
+    return asm ("add x7, x7, #5"
+        : [r] "={x7}" (-> u64),
+        : [_] "0" (v),
+    );
+}
+noinline fn tiedVariables(a: *u64, b: *u64) void {
+    var x: u64 = undefined;
+    var y: u64 = undefined;
+    // Swapped on purpose: input 0 goes to output 1.
+    asm volatile (
+        \\ add %[x], %[x], #1
+        \\ add %[y], %[y], #2
+        : [x] "=r" (x),
+          [y] "=r" (y),
+        : [_] "1" (a.*),
+          [_] "0" (b.*),
+    );
+    a.* = x;
+    b.* = y;
+}
+/// Values from before the loop that only the asm in the loop uses.
+noinline fn asmInLoop(n: u64, a: u64, b: u64) u64 {
+    const step = a *% 3;
+    const mask = b +% 7;
+    var total: u64 = 0;
+    for (0..n) |i| {
+        const x = asm ("eor %[r], %[r], %[m]"
+            : [r] "=r" (-> u64),
+            : [_] "0" (step),
+              [m] "r" (mask),
+        );
+        total +%= x *% (i +% 1);
+    }
+    return total;
+}
+
+fn runTiedAsm() void {
+    check("tied u64", tied(u64, 0x1122_3344_5566_7788) == 0x1122_3344_5566_7788);
+    check("tied u32", tied(u32, 0xfedc_ba98) == 0xfedc_ba98);
+    check("tied u16", tied(u16, 0xfedc) == 0xfedc);
+    check("tied u8", tied(u8, 0xfe) == 0xfe);
+    check("tied i8", tied(i8, -3) == -3);
+    check("tied i64", tied(i64, -3) == -3);
+    check("tied keeps input", tiedKeepsInput(100, 23) == 123 ^ 100 ^ (23 << 32));
+    check("tied same value", tiedSameValue(21) == 42);
+    check("tied pinned", tiedPinned(37) == 42);
+    var a: u64 = 10;
+    var b: u64 = 20;
+    tiedVariables(&a, &b);
+    check("tied variables", a == 21 and b == 12);
+    check("asm in loop", asmInLoop(4, 5, 9) == (15 ^ 16) * 10);
+
+    // std.crypto uses such constraints to hide values from the optimizer.
+    var left = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+    var right = left;
+    _ = &left;
+    check("timing safe equal", std.crypto.timing_safe.eql([9]u8, left, right));
+    right[8] ^= 1;
+    check("timing safe different", !std.crypto.timing_safe.eql([9]u8, left, right));
+    check("timing safe order", std.crypto.timing_safe.compare(u8, &left, &right, .big) == .gt);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("abc", &digest, .{});
+    check("sha256", std.mem.readInt(u64, digest[0..8], .big) == 0xba7816bf8f01cfea);
+}
+
 fn runAsm() void {
     check("pinned add", pinnedAdd(40, 2) == 42);
     var lo: u64 = 0;
@@ -341,6 +430,7 @@ fn runAll() void {
     runWideFloat();
     runCalls();
     runAsm();
+    if (is_sb0) runTiedAsm();
 }
 
 test "the builtins agree with the reference" {
