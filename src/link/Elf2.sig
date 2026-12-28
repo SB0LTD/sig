@@ -2103,6 +2103,24 @@ const MachineRelocType = union {
             .BPF, .AVR => unreachable,
         };
     }
+    fn tlsDesc(elf: *const Elf) MachineRelocType {
+        return switch (elf.ehdrMachine()) {
+            .AARCH64 => .{ .AARCH64 = switch (elf.identClass()) {
+                .NONE, _ => unreachable,
+                .@"32" => .P32_TLSDESC,
+                .@"64" => .TLSDESC,
+            } },
+            .LOONGARCH => .{ .LARCH = switch (elf.identClass()) {
+                .NONE, _ => unreachable,
+                .@"32" => .TLS_DESC32,
+                .@"64" => .TLS_DESC64,
+            } },
+            .PPC64 => unreachable,
+            .RISCV => .{ .RISCV = .TLSDESC },
+            .SPARCV9 => unreachable,
+            .X86_64 => .{ .X86_64 = .TLSDESC },
+        };
+    }
     pub fn absAddr(elf: *const Elf) MachineRelocType {
         return switch (elf.identClass()) {
             .NONE, _ => unreachable,
@@ -2517,6 +2535,13 @@ const Reloc = struct {
             /// Offset from the GOT base to the GOT entry with key `.{ .tlsgd0 = target_symbol }`.
             gotoff_tlsgd,
 
+            /// Address of the GOT entry with key `.{ .tlsdesc0 = target_symbol }`.
+            gotabs_tlsdesc,
+            /// Offset from the relocation to the GOT entry with key `.{ .tlsdesc0 = target_symbol }`.
+            gotrel_tlsdesc,
+            /// Offset from the GOT base to the GOT entry with key `.{ .tlsdesc0 = target_symbol }`.
+            gotoff_tlsdesc,
+
             /// PowerPC: what is computed is in the `action.ppc` field too.
             ppc,
 
@@ -2827,6 +2852,9 @@ const Reloc = struct {
             sparc_got_op_lox10,
             sparc_got_op_hix22,
 
+            x86_64_gotpc32_tlsdesc,
+            x86_64_tlsdesc_call,
+
             /// sBPF `R_SBF_64_64`: the 64-bit value `S + A` is split across the two
             /// 8-byte instruction slots of an `lddw` pair. The low 32 bits go into the
             /// first slot's imm field (bytes [4..8)) and the high 32 bits into the
@@ -2926,6 +2954,7 @@ const Reloc = struct {
                 };
             }
 
+            /// May return a further simple relocation to be applied.
             fn applyInner(
                 s: Reloc.Type.Special,
                 elf: *Elf,
@@ -2933,7 +2962,7 @@ const Reloc = struct {
                 reloc_addend: Reloc.Addend,
                 dest_vaddr: u64,
                 dest_slice: []u8,
-            ) error{ RelocationMisaligned, RelocationOverflow }!void {
+            ) error{ RelocationMisaligned, RelocationOverflow }!?struct { Reloc.Type, Reloc.Addend } {
                 if (s.toArm()) |kind| {
                     const plt_entry = if (kind.calls()) reloc_target.pltEntry(elf) else null;
                     const address = if (plt_entry) |x| address: {
@@ -2946,7 +2975,8 @@ const Reloc = struct {
                         };
                         break :address if (jumps) (code - arm_plt_way_in) | 1 else code;
                     } else reloc_target.value(elf);
-                    return link.arm.apply(kind, dest_slice, address +% reloc_addend.unsigned, dest_vaddr, address == 0);
+                    try link.arm.apply(kind, dest_slice, address +% reloc_addend.unsigned, dest_vaddr, address == 0);
+                    return null;
                 }
                 if (s.toMips()) |kind| {
                     const a = reloc_addend.unsigned;
@@ -2956,7 +2986,7 @@ const Reloc = struct {
                         .address, .from_gp, .to_gp, .tprel, .dtprel => reloc_target.value(elf),
                         .gp, .got, .got_sum, .got_tprel, .got_gd, .addend => 0, // not needed
                     };
-                    return link.mips.apply(kind, dest_slice, switch (kind.base()) {
+                    try link.mips.apply(kind, dest_slice, switch (kind.base()) {
                         .address, .call => address +% a,
                         .from_gp => address +% a -% gp,
                         .to_gp => gp -% (address +% a),
@@ -2974,6 +3004,7 @@ const Reloc = struct {
                         .tprel => elf.tpOffset(address) +% a,
                         .dtprel => address +% a -% link.mips.dtp_offset,
                     }, dest_vaddr, address == 0, elf.identClass() == .@"64", elf.targetEndian());
+                    return null;
                 }
                 switch (s) {
                     else => unreachable, // above
@@ -3255,7 +3286,78 @@ const Reloc = struct {
                             .b22_31 = elf.targetLoad(dest_ptr).b22_31,
                         });
                     },
+
+                    .x86_64_gotpc32_tlsdesc => {
+                        const Rex = bitpack struct(u8) {
+                            b: u1,
+                            x: u1,
+                            r: u1,
+                            w: u1,
+                            encoded: u4 = 0b0100,
+                        };
+                        const ModRm = bitpack struct(u8) { rm: u3, r: u3, mod: u2 };
+                        const inst = (dest_slice.ptr - 3)[0..3];
+                        const rex: Rex = @fromBackingInt(inst[0]);
+                        const mod_rm: ModRm = @fromBackingInt(inst[2]);
+                        // TODO error reporting instead of assert/unreachable
+                        assert(rex.x == 0 and rex.w == 1 and rex.encoded == 0b0100);
+                        const reg_ext, const reg = switch (inst[1]) { // opcode
+                            else => unreachable,
+                            0xc7 => reg: { // movq $???, %rax
+                                assert(mod_rm.mod == 0b11); // register
+                                assert(mod_rm.r == 0b000); // group opcode
+                                break :reg .{ rex.b, mod_rm.rm };
+                            },
+                            0x8d => reg: { // leaq ???(%rip), %rax
+                                assert(mod_rm.mod == 0b00 and mod_rm.rm == 0b101); // rip-relative
+                                break :reg .{ rex.r, mod_rm.r };
+                            },
+                        };
+                        switch (reloc_target.classifyValue(elf)) {
+                            .static => {
+                                inst.* = .{ // movq $???, %reg
+                                    @backingInt(Rex{ .b = reg_ext, .x = 0, .r = 0, .w = 1 }),
+                                    0xc7,
+                                    @backingInt(ModRm{
+                                        .rm = reg,
+                                        .r = 0b000, // group opcode
+                                        .mod = 0b11, // register
+                                    }),
+                                };
+                                return .{ .simple(
+                                    .tpoff,
+                                    .{ .dest = .@"32", .cast = .signed, .shift = .@"0" },
+                                ), .{ .unsigned = 0 } };
+                            },
+                            .static_relative => unreachable,
+                            .dynamic => {
+                                inst.* = .{ // leaq ???(%rip), %reg
+                                    @backingInt(Rex{ .b = 0, .x = 0, .r = reg_ext, .w = 1 }),
+                                    0x8d,
+                                    @backingInt(ModRm{
+                                        .rm = 0b101, // rip-relative
+                                        .r = reg,
+                                        .mod = 0b00, // rip-relative
+                                    }),
+                                };
+                                return .{ .simple(
+                                    .gotrel_tlsdesc,
+                                    .{ .dest = .@"32", .cast = .signed, .shift = .@"0" },
+                                ), reloc_addend };
+                            },
+                        }
+                    },
+                    .x86_64_tlsdesc_call => switch (reloc_target.classifyValue(elf)) {
+                        .static => dest_slice[0..2].* = .{
+                            0x66, 0x90, // nopw
+                        },
+                        .static_relative => unreachable,
+                        .dynamic => dest_slice[0..2].* = .{
+                            0xff, 0x10, // callq *(%rax)
+                        },
+                    },
                 }
+                return null;
             }
         };
 
@@ -3266,7 +3368,7 @@ const Reloc = struct {
             return elf.ehdrMachine() == .LOONGARCH and action.dest == .@"32[21:10]" and action.shift == .@"0";
         }
 
-        fn needsGotEntry(t: Reloc.Type) ?enum { symbol, sum, tpoff, tlsgd } {
+        fn needsGotEntry(t: Reloc.Type) ?enum { symbol, sum, tpoff, tlsgd, tlsdesc } {
             return switch (t.target) {
                 .abs,
                 .rel,
@@ -3280,6 +3382,7 @@ const Reloc = struct {
                 .gotabs_symbol, .gotrel_symbol, .gotoff_symbol => .symbol,
                 .gotabs_tpoff, .gotrel_tpoff, .gotoff_tpoff => .tpoff,
                 .gotabs_tlsgd, .gotrel_tlsgd, .gotoff_tlsgd => .tlsgd,
+                .gotabs_tlsdesc, .gotrel_tlsdesc, .gotoff_tlsdesc => .tlsdesc,
 
                 .avr => null,
                 .ppc => switch (t.action.ppc.of) {
@@ -3326,6 +3429,7 @@ const Reloc = struct {
                     .sparc_le_hix22,
                     .sparc_wdisp10,
                     .sparc_wdisp16,
+                    .x86_64_tlsdesc_call,
                     => null,
 
                     .larch_got_pcala_hi20,
@@ -3344,11 +3448,13 @@ const Reloc = struct {
                     .mips_got_gd => .tlsgd,
 
                     .larch_got_tpoff_pcala_hi20, .s390_gotie20, .mips_got_tprel => .tpoff,
+
+                    .x86_64_gotpc32_tlsdesc => .tlsdesc,
                 },
             };
         }
 
-        fn dependsOnGotAddress(t: Reloc.Type) bool {
+        fn dependsOnGotAddress(t: Reloc.Type, reloc_target: Reloc.Target, elf: *const Elf) bool {
             return switch (t.target) {
                 .abs,
                 .rel,
@@ -3365,11 +3471,14 @@ const Reloc = struct {
                 .gotrel_tpoff,
                 .gotabs_tlsgd,
                 .gotrel_tlsgd,
+                .gotabs_tlsdesc,
+                .gotrel_tlsdesc,
                 => true,
 
                 .gotoff_symbol,
                 .gotoff_tpoff,
                 .gotoff_tlsgd,
+                .gotoff_tlsdesc,
                 => false,
 
                 .ppc => t.action.ppc.of == .toc,
@@ -3410,6 +3519,7 @@ const Reloc = struct {
                     .sparc_le_hix22,
                     .sparc_wdisp10,
                     .sparc_wdisp16,
+                    .x86_64_tlsdesc_call,
                     => false,
 
                     .larch_got_pcala_hi20,
@@ -3426,11 +3536,17 @@ const Reloc = struct {
                     => true,
 
                     .s390_got20, .s390_gotie20 => false,
+
+                    .x86_64_gotpc32_tlsdesc => switch (reloc_target.classifyValue(elf)) {
+                        .static => false,
+                        .static_relative => unreachable,
+                        .dynamic => true,
+                    },
                 },
             };
         }
 
-        fn dependsOnTlsSize(t: Reloc.Type, elf: *const Elf) bool {
+        fn dependsOnTlsSize(t: Reloc.Type, reloc_target: Reloc.Target, elf: *const Elf) bool {
             // sBPF has no TLS at all (single-threaded on-chain code), so no
             // relocation can depend on a TLS block size. Return false before
             // consulting targetTlsVariant (which is `unreachable` for BPF).
@@ -3461,6 +3577,9 @@ const Reloc = struct {
                     .gotabs_tlsgd,
                     .gotrel_tlsgd,
                     .gotoff_tlsgd,
+                    .gotabs_tlsdesc,
+                    .gotrel_tlsdesc,
+                    .gotoff_tlsdesc,
                     => false,
 
                     .tpoff => true,
@@ -3516,7 +3635,15 @@ const Reloc = struct {
                         .sparc_wdisp16,
                         .sparc_got_op_lox10,
                         .sparc_got_op_hix22,
+
+                        .x86_64_tlsdesc_call,
                         => false,
+
+                        .x86_64_gotpc32_tlsdesc => switch (reloc_target.classifyValue(elf)) {
+                            .static => true,
+                            .static_relative => unreachable,
+                            .dynamic => false,
+                        },
                     },
                 },
             };
@@ -3548,18 +3675,19 @@ const Reloc = struct {
             const reloc = ri.ptr(elf);
             assert(!reloc.bits.deleted);
             reloc.deleteOutputRel(elf);
+            const reloc_target = reloc.target();
             if (elf.ehdrType() != .REL) {
-                if (reloc.bits.type.dependsOnTlsSize(elf)) {
+                if (reloc.bits.type.dependsOnTlsSize(reloc_target, elf)) {
                     assert(elf.tls_size_relocs.swapRemove(ri));
                 }
-                if (reloc.bits.type.dependsOnGotAddress()) {
+                if (reloc.bits.type.dependsOnGotAddress(reloc_target, elf)) {
                     assert(elf.got_relocs.swapRemove(ri));
                 }
             }
 
             switch (reloc.prev) {
                 .none => {
-                    const first_target_reloc = reloc.target().firstReloc(elf);
+                    const first_target_reloc = reloc_target.firstReloc(elf);
                     assert(first_target_reloc.* == ri);
                     first_target_reloc.* = reloc.next;
                 },
@@ -3606,16 +3734,17 @@ const Reloc = struct {
                 },
             }
 
+            const reloc_target = reloc.target();
             {
                 const gpa = elf.base.comp.gpa;
 
-                const old_depends_on_got_address = reloc.bits.type.dependsOnGotAddress();
-                const old_depends_on_tls_size = reloc.bits.type.dependsOnTlsSize(elf);
+                const old_depends_on_got_address = reloc.bits.type.dependsOnGotAddress(reloc_target, elf);
+                const old_depends_on_tls_size = reloc.bits.type.dependsOnTlsSize(reloc_target, elf);
 
                 reloc.processRelaxation(elf);
 
-                const new_depends_on_got_address = reloc.bits.type.dependsOnGotAddress();
-                const new_depends_on_tls_size = reloc.bits.type.dependsOnTlsSize(elf);
+                const new_depends_on_got_address = reloc.bits.type.dependsOnGotAddress(reloc_target, elf);
+                const new_depends_on_tls_size = reloc.bits.type.dependsOnTlsSize(reloc_target, elf);
 
                 if (old_depends_on_got_address and !new_depends_on_got_address) {
                     assert(elf.got_relocs.swapRemove(ri));
@@ -3632,7 +3761,6 @@ const Reloc = struct {
 
             assert(reloc.rela_index == .none);
 
-            const reloc_target = reloc.target();
             const value_class = reloc_target.classifyValue(elf);
             switch (reloc_target) {
                 .symbol => |target_sym_id| switch (target_sym_id.unwrap()) {
@@ -3674,6 +3802,8 @@ const Reloc = struct {
                     .gotoff_tpoff,
                     .gotrel_tlsgd,
                     .gotoff_tlsgd,
+                    .gotrel_tlsdesc,
+                    .gotoff_tlsdesc,
                     .rel,
                     .size,
                     .dtpoff,
@@ -3688,6 +3818,7 @@ const Reloc = struct {
                     .gotabs_symbol,
                     .gotabs_tpoff,
                     .gotabs_tlsgd,
+                    .gotabs_tlsdesc,
                     => switch (reloc.bits.type.action.simple.dest.isAddr(elf)) {
                         true => .relative,
                         false => if (reloc.bits.type.isPageOffset(elf)) return else .illegal,
@@ -3733,6 +3864,8 @@ const Reloc = struct {
                         .mips_gpneg_lo, .mips_gpdisp_hi, .mips_gpdisp_lo, .mips_got, .mips_got_hi,
                         .mips_got_lo, .mips_got_sum, .mips_got_tprel, .mips_got_gd, .mips_ofst,
                         .mips_tprel_hi, .mips_tprel_lo, .mips_dtprel_hi, .mips_dtprel_lo,
+                        .x86_64_gotpc32_tlsdesc,
+                        .x86_64_tlsdesc_call,
                         => return,
 
                         .sparc_olo10,
@@ -3753,6 +3886,7 @@ const Reloc = struct {
                     .gotabs_symbol,
                     .gotabs_tpoff,
                     .gotabs_tlsgd,
+                    .gotabs_tlsdesc,
                     => switch (reloc.bits.type.action.simple.dest.isAddr(elf)) {
                         true => .relative,
                         false => if (reloc.bits.type.isPageOffset(elf)) return else .illegal,
@@ -3765,6 +3899,8 @@ const Reloc = struct {
                     .gotoff_tpoff,
                     .gotrel_tlsgd,
                     .gotoff_tlsgd,
+                    .gotrel_tlsdesc,
+                    .gotoff_tlsdesc,
                     => return,
                     // PC-relative relocations are not valid dynamic relocations.
                     .rel => .illegal,
@@ -3822,6 +3958,8 @@ const Reloc = struct {
                         .sparc_got_op_hix22,
                         .mips_got, .mips_got_hi, .mips_got_lo, .mips_got_sum, .mips_got_tprel,
                         .mips_got_gd, .mips_gpdisp_hi, .mips_gpdisp_lo, .mips_ofst,
+                        .x86_64_gotpc32_tlsdesc,
+                        .x86_64_tlsdesc_call,
                         => return,
 
                         .larch_pcala_hi20,
@@ -3997,103 +4135,123 @@ const Reloc = struct {
         const dest_slice = reloc.node.slice(&elf.mf)[@intCast(reloc.offset)..];
 
         const reloc_target = reloc.target();
-        const target_value: u64 = type: switch (reloc.bits.type.target) {
-            .abs => reloc_target.value(elf) +% reloc.addend.unsigned,
-            .rel => reloc_target.value(elf) +% reloc.addend.unsigned -% dest_vaddr,
+        var reloc_type = reloc.bits.type;
+        var reloc_addend = reloc.addend;
+        const target_value: u64 = target: switch (reloc_type.target) {
+            .abs => reloc_target.value(elf) +% reloc_addend.unsigned,
+            .rel => reloc_target.value(elf) +% reloc_addend.unsigned -% dest_vaddr,
             .pltabs => {
-                const plt_entry = reloc_target.pltEntry(elf) orelse continue :type .abs;
-                break :type plt_entry.targetAddr(elf) +% reloc.addend.unsigned;
+                const plt_entry = reloc_target.pltEntry(elf) orelse continue :target .abs;
+                break :target plt_entry.targetAddr(elf) +% reloc_addend.unsigned;
             },
             .pltrel => {
-                const plt_entry = reloc_target.pltEntry(elf) orelse continue :type .rel;
-                break :type plt_entry.targetAddr(elf) +% reloc.addend.unsigned -% dest_vaddr;
+                const plt_entry = reloc_target.pltEntry(elf) orelse continue :target .rel;
+                break :target plt_entry.targetAddr(elf) +% reloc_addend.unsigned -% dest_vaddr;
             },
-            .dtpoff => reloc_target.value(elf) -% elf.dtpBias() +% reloc.addend.unsigned,
-            .tpoff => elf.tpOffset(reloc_target.value(elf)) +% reloc.addend.unsigned,
+            .dtpoff => reloc_target.value(elf) -% elf.dtpBias() +% reloc_addend.unsigned,
+            .tpoff => elf.tpOffset(reloc_target.value(elf)) +% reloc_addend.unsigned,
             .size => switch (reloc.target()) {
                 .symbol => |target_sym_id| target_sym_id.size(elf),
                 .section, .node => 0, // uses a section symbol which always have a size of 0
-            } +% reloc.addend.unsigned,
+            } +% reloc_addend.unsigned,
 
             .gotabs_symbol => {
                 const got_vaddr = elf.shndx.got.vaddr(elf);
                 const got_offset = elf.got.getIndex(.{ .symbol = reloc.target_payload.symbol }).? * elf.targetPtrSize();
-                break :type (got_vaddr + got_offset) +% reloc.addend.unsigned;
+                break :target (got_vaddr + got_offset) +% reloc_addend.unsigned;
             },
             .gotrel_symbol => {
                 const got_vaddr = elf.shndx.got.vaddr(elf);
                 const got_offset = elf.got.getIndex(.{ .symbol = reloc.target_payload.symbol }).? * elf.targetPtrSize();
-                break :type (got_vaddr + got_offset) +% reloc.addend.unsigned -% dest_vaddr;
+                break :target (got_vaddr + got_offset) +% reloc_addend.unsigned -% dest_vaddr;
             },
             .gotoff_symbol => {
                 const got_offset = elf.got.getIndex(.{ .symbol = reloc.target_payload.symbol }).? * elf.targetPtrSize();
-                break :type got_offset +% reloc.addend.unsigned;
+                break :target got_offset +% reloc_addend.unsigned;
             },
             .gotabs_tpoff => {
                 const got_vaddr = elf.shndx.got.vaddr(elf);
                 const got_offset = elf.got.getIndex(.{ .tpoff = reloc.target_payload.symbol }).? * elf.targetPtrSize();
-                break :type (got_vaddr + got_offset) +% reloc.addend.unsigned;
+                break :target (got_vaddr + got_offset) +% reloc_addend.unsigned;
             },
             .gotrel_tpoff => {
                 const got_vaddr = elf.shndx.got.vaddr(elf);
                 const got_offset = elf.got.getIndex(.{ .tpoff = reloc.target_payload.symbol }).? * elf.targetPtrSize();
-                break :type (got_vaddr + got_offset) +% reloc.addend.unsigned -% dest_vaddr;
+                break :target (got_vaddr + got_offset) +% reloc_addend.unsigned -% dest_vaddr;
             },
             .gotoff_tpoff => {
                 const got_offset = elf.got.getIndex(.{ .tpoff = reloc.target_payload.symbol }).? * elf.targetPtrSize();
-                break :type got_offset +% reloc.addend.unsigned;
+                break :target got_offset +% reloc_addend.unsigned;
             },
             .gotabs_tlsgd => {
                 const got_vaddr = elf.shndx.got.vaddr(elf);
                 const got_offset = elf.got.getIndex(.{ .tlsgd0 = reloc.target_payload.symbol }).? * elf.targetPtrSize();
-                break :type (got_vaddr + got_offset) +% reloc.addend.unsigned;
+                break :target (got_vaddr + got_offset) +% reloc_addend.unsigned;
             },
             .gotrel_tlsgd => {
                 const got_vaddr = elf.shndx.got.vaddr(elf);
                 const got_offset = elf.got.getIndex(.{ .tlsgd0 = reloc.target_payload.symbol }).? * elf.targetPtrSize();
-                break :type (got_vaddr + got_offset) +% reloc.addend.unsigned -% dest_vaddr;
+                break :target (got_vaddr + got_offset) +% reloc_addend.unsigned -% dest_vaddr;
             },
             .gotoff_tlsgd => {
                 const got_offset = elf.got.getIndex(.{ .tlsgd0 = reloc.target_payload.symbol }).? * elf.targetPtrSize();
-                break :type got_offset +% reloc.addend.unsigned;
+                break :target got_offset +% reloc_addend.unsigned;
+            },
+            .gotabs_tlsdesc => {
+                const got_vaddr = elf.shndx.got.vaddr(elf);
+                const got_offset = elf.got.getIndex(.{ .tlsdesc0 = reloc.target_payload.symbol }).? * elf.targetPtrSize();
+                break :target (got_vaddr + got_offset) +% reloc_addend.unsigned;
+            },
+            .gotrel_tlsdesc => {
+                const got_vaddr = elf.shndx.got.vaddr(elf);
+                const got_offset = elf.got.getIndex(.{ .tlsdesc0 = reloc.target_payload.symbol }).? * elf.targetPtrSize();
+                break :target (got_vaddr + got_offset) +% reloc_addend.unsigned -% dest_vaddr;
+            },
+            .gotoff_tlsdesc => {
+                const got_offset = elf.got.getIndex(.{ .tlsdesc0 = reloc.target_payload.symbol }).? * elf.targetPtrSize();
+                break :target got_offset +% reloc_addend.unsigned;
             },
 
             .avr => {
                 // What a section for the debugger says about another one of them is final already.
-                if (reloc.bits.type.action.avr.kind == @backingInt(std.elf.R_AVR.@"32"))
-                    std.mem.writeInt(u32, dest_slice[0..4], @truncate(reloc_target.value(elf) +% reloc.addend.unsigned), .little);
+                if (reloc_type.action.avr.kind == @backingInt(std.elf.R_AVR.@"32"))
+                    std.mem.writeInt(u32, dest_slice[0..4], @truncate(reloc_target.value(elf) +% reloc_addend.unsigned), .little);
                 return;
             },
             .ppc => {
-                const how = reloc.bits.type.action.ppc;
+                const how = reloc_type.action.ppc;
                 if (how.of == .branch and how.field == .b24 and elf.ehdrMachine() == .PPC64)
                     try elf.ppcRestoreToc(dest_slice, reloc_target.pltEntry(elf) != null);
-                return how.write(how.value(elf, reloc_target, reloc.addend.unsigned, dest_vaddr), elf.identClass() == .@"64", dest_slice, elf.targetEndian());
+                return how.write(how.value(elf, reloc_target, reloc_addend.unsigned, dest_vaddr), elf.identClass() == .@"64", dest_slice, elf.targetEndian());
             },
 
-            .special => if (reloc.bits.type.action.special == .i386_got32) {
-                const got_vaddr = elf.shndx.got.vaddr(elf);
-                const got_offset = elf.got.getIndex(.{ .symbol = reloc.target_payload.symbol }).? * elf.targetPtrSize();
-                const val = got_offset +% reloc.addend.unsigned;
-                // Mode 0 with register 5 is an address without a base register. Such code is not
-                // position-independent, so there is nothing right to write in a PIE or a DSO.
-                const absolute = reloc.offset > 0 and
-                    reloc.node.slice(&elf.mf)[@intCast(reloc.offset - 1)] & 0xc7 == 0x05;
-                if (absolute and elf.ehdrType() != .EXEC) return error.RelocationOverflow;
-                std.mem.writeInt(
-                    u32,
-                    dest_slice[0..4],
-                    @truncate(if (absolute) got_vaddr +% val else val),
-                    .little,
-                );
-                return;
-            } else return reloc.bits.type.action.special.applyInner(
-                elf,
-                reloc_target,
-                reloc.addend,
-                dest_vaddr,
-                dest_slice,
-            ),
+            .special => {
+                if (reloc_type.action.special == .i386_got32) {
+                    const got_vaddr = elf.shndx.got.vaddr(elf);
+                    const got_offset = elf.got.getIndex(.{ .symbol = reloc.target_payload.symbol }).? * elf.targetPtrSize();
+                    const val = got_offset +% reloc_addend.unsigned;
+                    // Mode 0 with register 5 is an address without a base register. Such code is not
+                    // position-independent, so there is nothing right to write in a PIE or a DSO.
+                    const absolute = reloc.offset > 0 and
+                        reloc.node.slice(&elf.mf)[@intCast(reloc.offset - 1)] & 0xc7 == 0x05;
+                    if (absolute and elf.ehdrType() != .EXEC) return error.RelocationOverflow;
+                    std.mem.writeInt(
+                        u32,
+                        dest_slice[0..4],
+                        @truncate(if (absolute) got_vaddr +% val else val),
+                        .little,
+                    );
+                    return;
+                }
+                reloc_type, reloc_addend = try reloc_type.action.special.applyInner(
+                    elf,
+                    reloc_target,
+                    reloc_addend,
+                    dest_vaddr,
+                    dest_slice,
+                ) orelse return;
+                continue :target reloc_type.target;
+            },
         };
 
         // Check for the `R_*_RELATIVE` case now, because it is possible only when no shift or cast
@@ -4111,12 +4269,12 @@ const Reloc = struct {
                 // destination slice, we actually want to write it to the runtime relocation entry.
                 switch (elf.identClass()) {
                     .NONE, _ => unreachable,
-                    .@"32" => assert(reloc.bits.type.action.simple.dest == .@"32"),
-                    .@"64" => assert(reloc.bits.type.action.simple.dest == .@"64"),
+                    .@"32" => assert(reloc_type.action.simple.dest == .@"32"),
+                    .@"64" => assert(reloc_type.action.simple.dest == .@"64"),
                 }
-                assert(reloc.bits.type.action.simple.shift == .@"0");
+                assert(reloc_type.action.simple.shift == .@"0");
                 elf.shndx.rela_dyn.relaSetOffset(elf, rela_index, dest_vaddr);
-                elf.shndx.rela_dyn.relaSetAddend(elf, rela_index, switch (reloc.bits.type.action.simple.cast) {
+                elf.shndx.rela_dyn.relaSetAddend(elf, rela_index, switch (reloc_type.action.simple.cast) {
                     .unsigned => target_value,
                     // Addresses are taken modulo 2^32 for 32-bit x86.
                     .trunc => switch (elf.identClass()) {
@@ -4130,7 +4288,7 @@ const Reloc = struct {
             },
         };
 
-        try reloc.bits.type.action.simple.write(target_value, dest_slice, elf.targetEndian());
+        try reloc_type.action.simple.write(target_value, dest_slice, elf.targetEndian());
     }
 
     /// Determines the section in which this relocation will be placed if it is outstanding.
@@ -4192,8 +4350,6 @@ const GotKey = union(enum) {
     /// Value is the TLS module ID for the given STT.TLS symbol. Alternatively, it may be set to
     /// `Symbol.Id.null` to resolve to the TLS module ID of this module (for TLSLD relocations).
     ///
-    /// Alternative
-    ///
     /// Used for the first of the two GOT entries generated by a TLSGD relocation.
     tlsgd0: Symbol.Id,
     /// Value is the offset of the given STT.TLS symbol from the base of the per-module TLS area.
@@ -4201,6 +4357,15 @@ const GotKey = union(enum) {
     ///
     /// Used for the second of the two GOT entries generated by a TLSGD relocation.
     tlsgd1: Symbol.Id,
+
+    /// Value of the function pointer for the given STT.TLS symbol.
+    ///
+    /// Used for the first of the two GOT entries generated by a TLSDESC relocation.
+    tlsdesc0: Symbol.Id,
+    /// Value of the function argument for the given STT.TLS symbol.
+    ///
+    /// Used for the first of the two GOT entries generated by a TLSDESC relocation.
+    tlsdesc1: Symbol.Id,
 };
 
 /// Records all global symbols defined in any DSO we depend on. For each symbol, its name, version,
@@ -6295,8 +6460,14 @@ const Symbol = struct {
                 elf.updateGotEntry(got_index);
             }
             if (elf.got.getIndex(.{ .tlsgd0 = sym_id })) |got_index| {
+                assert(elf.got.keys()[got_index + 1].tlsgd1 == sym_id);
                 elf.updateGotEntry(got_index);
-                elf.updateGotEntry(got_index + 1); // tlsgd1
+                elf.updateGotEntry(got_index + 1);
+            }
+            if (elf.got.getIndex(.{ .tlsdesc0 = sym_id })) |got_index| {
+                assert(elf.got.keys()[got_index + 1].tlsdesc1 == sym_id);
+                elf.updateGotEntry(got_index);
+                elf.updateGotEntry(got_index + 1);
             }
         }
 
@@ -7717,6 +7888,20 @@ fn initHeaders(
         });
         @memcpy(attributes_shndx.node(elf).slice(&elf.mf)[0..contents.len], contents);
     }
+    if (elf.ni.tls.unwrap()) |tls_segment_ni| {
+        elf.shndx.tdata = try elf.addSection(tls_segment_ni, .{
+            .name = ".tdata",
+            .flags = .{ .WRITE = true, .ALLOC = true, .TLS = true },
+            .node_align = node_block_align,
+            .node_tag = .well_known,
+        });
+        elf.shndx.tbss = try elf.addSection(tls_segment_ni, .{
+            .name = ".tbss",
+            .type = .NOBITS,
+            .flags = .{ .WRITE = true, .ALLOC = true, .TLS = true },
+            .node_tag = null,
+        });
+    }
     if (@"type" != .REL) {
         // sBPF (Solana) emits a static, relocation-free ET_DYN with no GOT/PLT
         // and no dynamic sections (design §4.4 / FEAT-001 PC3: the artifact has
@@ -8317,10 +8502,10 @@ fn initHeaders(
             .visibility = .HIDDEN,
             .shndx = .text,
         }) catch |err| switch (err) {
+            else => |e| return e,
             error.MultipleDefinitions => unreachable, // no inputs are processed yet
             error.MultipleDefaultVersions => unreachable, // not a versioned symbol
             error.UndefinedDefaultVersion => unreachable, // not a versioned symbol
-            else => |e| return e,
         };
         // The _PROCEDURE_LINKAGE_TABLE_ / _GLOBAL_OFFSET_TABLE_ linker-defined
         // symbols reference the .plt / .got sections, which do not exist for
@@ -8412,10 +8597,10 @@ fn initHeaders(
             .visibility = .HIDDEN,
             .shndx = elf.shndx.got,
         }) catch |err| switch (err) {
+            else => |e| return e,
             error.MultipleDefinitions => unreachable, // no inputs are processed yet
             error.MultipleDefaultVersions => unreachable, // not a versioned symbol
             error.UndefinedDefaultVersion => unreachable, // not a versioned symbol
-            else => |e| return e,
         };
         _ = elf.addGlobalSymbol(.{
             .node = .none,
@@ -8427,10 +8612,10 @@ fn initHeaders(
             .visibility = .HIDDEN,
             .shndx = .ABS,
         }) catch |err| switch (err) {
+            else => |e| return e,
             error.MultipleDefinitions => unreachable, // no inputs are processed yet
             error.MultipleDefaultVersions => unreachable, // not a versioned symbol
             error.UndefinedDefaultVersion => unreachable, // not a versioned symbol
-            else => |e| return e,
         };
         _ = elf.addGlobalSymbol(.{
             .node = .none,
@@ -8442,10 +8627,10 @@ fn initHeaders(
             .visibility = .HIDDEN,
             .shndx = .ABS,
         }) catch |err| switch (err) {
+            else => |e| return e,
             error.MultipleDefinitions => unreachable, // no inputs are processed yet
             error.MultipleDefaultVersions => unreachable, // not a versioned symbol
             error.UndefinedDefaultVersion => unreachable, // not a versioned symbol
-            else => |e| return e,
         };
         _ = elf.addGlobalSymbol(.{
             .node = .none,
@@ -8457,10 +8642,10 @@ fn initHeaders(
             .visibility = .HIDDEN,
             .shndx = .ABS,
         }) catch |err| switch (err) {
+            else => |e| return e,
             error.MultipleDefinitions => unreachable, // no inputs are processed yet
             error.MultipleDefaultVersions => unreachable, // not a versioned symbol
             error.UndefinedDefaultVersion => unreachable, // not a versioned symbol
-            else => |e| return e,
         };
         _ = elf.addGlobalSymbol(.{
             .node = .none,
@@ -8472,10 +8657,10 @@ fn initHeaders(
             .visibility = .HIDDEN,
             .shndx = .ABS,
         }) catch |err| switch (err) {
+            else => |e| return e,
             error.MultipleDefinitions => unreachable, // no inputs are processed yet
             error.MultipleDefaultVersions => unreachable, // not a versioned symbol
             error.UndefinedDefaultVersion => unreachable, // not a versioned symbol
-            else => |e| return e,
         };
         _ = elf.addGlobalSymbol(.{
             .node = .none,
@@ -8487,10 +8672,10 @@ fn initHeaders(
             .visibility = .HIDDEN,
             .shndx = .ABS,
         }) catch |err| switch (err) {
+            else => |e| return e,
             error.MultipleDefinitions => unreachable, // no inputs are processed yet
             error.MultipleDefaultVersions => unreachable, // not a versioned symbol
             error.UndefinedDefaultVersion => unreachable, // not a versioned symbol
-            else => |e| return e,
         };
         _ = elf.addGlobalSymbol(.{
             .node = .none,
@@ -8502,27 +8687,43 @@ fn initHeaders(
             .visibility = .HIDDEN,
             .shndx = .ABS,
         }) catch |err| switch (err) {
+            else => |e| return e,
             error.MultipleDefinitions => unreachable, // no inputs are processed yet
             error.MultipleDefaultVersions => unreachable, // not a versioned symbol
             error.UndefinedDefaultVersion => unreachable, // not a versioned symbol
-            else => |e| return e,
         };
-        if (have_dynamic) {
-            _ = elf.addGlobalSymbol(.{
-                .node = .wrap(elf.shndx.dynamic.node(elf)),
-                .name = "_DYNAMIC",
-                .value = elf.shndx.dynamic.vaddr(elf),
+        if (have_dynamic) _ = elf.addGlobalSymbol(.{
+            .node = .wrap(elf.shndx.dynamic.node(elf)),
+            .name = "_DYNAMIC",
+            .value = elf.shndx.dynamic.vaddr(elf),
+            .size = 0,
+            .type = .NOTYPE,
+            .bind = .strong,
+            .visibility = .HIDDEN,
+            .shndx = elf.shndx.dynamic,
+        }) catch |err| switch (err) {
+            else => |e| return e,
+            error.MultipleDefinitions => unreachable, // no inputs are processed yet
+            error.MultipleDefaultVersions => unreachable, // not a versioned symbol
+            error.UndefinedDefaultVersion => unreachable, // not a versioned symbol
+        };
+        switch (elf.shndx.tdata) {
+            .UNDEF => {},
+            else => |tdata_shndx| _ = elf.addGlobalSymbol(.{
+                .node = .none,
+                .name = "_TLS_MODULE_BASE_",
+                .value = 0,
                 .size = 0,
-                .type = .NOTYPE,
+                .type = .TLS,
                 .bind = .strong,
                 .visibility = .HIDDEN,
-                .shndx = elf.shndx.dynamic,
+                .shndx = tdata_shndx,
             }) catch |err| switch (err) {
+                else => |e| return e,
                 error.MultipleDefinitions => unreachable, // no inputs are processed yet
                 error.MultipleDefaultVersions => unreachable, // not a versioned symbol
                 error.UndefinedDefaultVersion => unreachable, // not a versioned symbol
-                else => |e| return e,
-            };
+            },
         }
     } else {
         assert(maybe_interp == null);
@@ -8534,20 +8735,6 @@ fn initHeaders(
             .addralign = addr_align,
             .node_align = elf.mf.flags.block_size,
             .node_tag = .custom,
-        });
-    }
-    if (elf.ni.tls.unwrap()) |tls_segment_ni| {
-        elf.shndx.tdata = try elf.addSection(tls_segment_ni, .{
-            .name = ".tdata",
-            .flags = .{ .WRITE = true, .ALLOC = true, .TLS = true },
-            .node_align = node_block_align,
-            .node_tag = .well_known,
-        });
-        elf.shndx.tbss = try elf.addSection(tls_segment_ni, .{
-            .name = ".tbss",
-            .type = .NOBITS,
-            .flags = .{ .WRITE = true, .ALLOC = true, .TLS = true },
-            .node_tag = null,
         });
     }
     if (have_self_hosted_debug_info) {
@@ -13165,12 +13352,8 @@ fn addRelocAssumeCapacity(
                 .RELATIVE,
                 .IRELATIVE,
                 .DTPMOD64,
+                .TLSDESC,
                 => return error.NonStaticRelocation,
-
-                // TODO: the psABI links to https://www.fsfla.org/~lxoliva/writeups/TLS/RFC-TLSDESC-x86.txt
-                .GOTPC32_TLSDESC => return error.UnimplementedRelocation,
-                .TLSDESC_CALL => return error.UnimplementedRelocation,
-                .TLSDESC => return error.UnimplementedRelocation,
 
                 // TODO: these are the address of an arbitrary symbol (or PLT entry) relative to the
                 // base of the GOT, which is quite annoying. Luckily, they seem to be rare, so I'm
@@ -13222,10 +13405,13 @@ fn addRelocAssumeCapacity(
                 .TLSGD      => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotrel_tlsgd,  .{ .dest = .@"32", .cast = .signed,   .shift = .@"0" })),
                 .TLSLD      => try elf.addRelocAssumeCapacityInner(node, offset, .null,  .{ .signed = addend }, .simple(.gotrel_tlsgd,  .{ .dest = .@"32", .cast = .signed,   .shift = .@"0" })),
                 .GOTTPOFF   => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotrel_tpoff,  .{ .dest = .@"32", .cast = .signed,   .shift = .@"0" })),
-                // zig fmt: on
 
                 .GOTPC64 => try elf.addRelocAssumeCapacityInner(node, offset, .{ .section = elf.shndx.got }, .{ .signed = addend }, .simple(.rel, .{ .dest = .@"64", .cast = .signed, .shift = .@"0" })),
                 .GOTPC32 => try elf.addRelocAssumeCapacityInner(node, offset, .{ .section = elf.shndx.got }, .{ .signed = addend }, .simple(.rel, .{ .dest = .@"32", .cast = .signed, .shift = .@"0" })),
+
+                .GOTPC32_TLSDESC => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed   = addend }, .special(.x86_64_gotpc32_tlsdesc)),
+                .TLSDESC_CALL    => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .unsigned = 0      }, .special(.x86_64_tlsdesc_call   )),
+                // zig fmt: on
             },
             // Addresses are taken modulo 2^32, as the processor does.
             .@"386" => switch (@"type".@"386") {
@@ -13514,6 +13700,9 @@ fn addRelocAssumeCapacityInner(
             .gotabs_tlsgd,
             .gotrel_tlsgd,
             .gotoff_tlsgd,
+            .gotabs_tlsdesc,
+            .gotrel_tlsdesc,
+            .gotoff_tlsdesc,
             => false,
 
             .special => switch (@"type".action.special) {
@@ -13568,6 +13757,9 @@ fn addRelocAssumeCapacityInner(
                 .mips_got, .mips_got_hi, .mips_got_lo, .mips_got_sum, .mips_got_tprel,
                 .mips_got_gd, .mips_ofst, .mips_tprel_hi, .mips_tprel_lo, .mips_dtprel_hi,
                 .mips_dtprel_lo,
+
+                .x86_64_gotpc32_tlsdesc,
+                .x86_64_tlsdesc_call,
                 => false,
             },
         };
@@ -13607,6 +13799,14 @@ fn addRelocAssumeCapacityInner(
                 if (gop.found_existing) break :new .{ 0, 0 };
                 gop.value_ptr.* = .none;
                 elf.got.putAssumeCapacityNoClobber(.{ .tlsgd1 = target.symbol }, .none);
+                break :new .{ gop.index, 2 };
+            },
+            .tlsdesc => new: {
+                try elf.got.ensureUnusedCapacity(gpa, 2);
+                const gop = elf.got.getOrPutAssumeCapacity(.{ .tlsdesc0 = target.symbol });
+                if (gop.found_existing) break :new .{ 0, 0 };
+                gop.value_ptr.* = .none;
+                elf.got.putAssumeCapacityNoClobber(.{ .tlsdesc1 = target.symbol }, .none);
                 break :new .{ gop.index, 2 };
             },
         };
@@ -13650,10 +13850,10 @@ fn addRelocAssumeCapacityInner(
         .prev = .none,
         .rela_index = .none,
     });
-    if (@"type".dependsOnTlsSize(elf)) {
+    if (@"type".dependsOnTlsSize(target, elf)) {
         try elf.tls_size_relocs.putNoClobber(gpa, ri, {});
     }
-    if (@"type".dependsOnGotAddress()) {
+    if (@"type".dependsOnGotAddress(target, elf)) {
         try elf.got_relocs.put(gpa, ri, {});
     }
     try ri.updateDynamicReloc(elf);
@@ -13762,6 +13962,16 @@ fn updateGotEntry(elf: *Elf, got_index: usize) void {
                 } },
             },
         },
+        .tlsdesc0 => |sym| switch (sym.classifyValue(elf)) {
+            .static => .{ .unsigned = 0 },
+            .static_relative => unreachable,
+            .dynamic => .{ .reloc = .{
+                .type = .tlsDesc(elf),
+                .dynsym_index = sym.unwrap().global.dynsymIndex(elf).?,
+                .addend = 0,
+            } },
+        },
+        .tlsdesc1 => .{ .unsigned = 0 },
     };
 
     // First, write to the GOT itself. If we're planning to use a relocation, we'll just write zeroes.
@@ -15665,8 +15875,14 @@ pub fn idle(elf: *Elf) link.Error!bool {
                             elf.updateGotEntry(got_index);
                         }
                         if (elf.got.getIndex(.{ .tlsgd0 = sym_id })) |got_index| {
+                            assert(elf.got.keys()[got_index + 1].tlsgd1 == sym_id);
                             elf.updateGotEntry(got_index);
-                            elf.updateGotEntry(got_index + 1); // tlsgd1
+                            elf.updateGotEntry(got_index + 1);
+                        }
+                        if (elf.got.getIndex(.{ .tlsdesc0 = sym_id })) |got_index| {
+                            assert(elf.got.keys()[got_index + 1].tlsdesc1 == sym_id);
+                            elf.updateGotEntry(got_index);
+                            elf.updateGotEntry(got_index + 1);
                         }
                     },
                 },
@@ -16097,6 +16313,16 @@ fn flushMoved(elf: *Elf, ni: MappedFile.Node.Index) std.mem.Allocator.Error!void
                             const new_vaddr = elf.computeNodeVAddr(ni);
                             elf.targetStore(&ph.vaddr, @intCast(new_vaddr));
                             elf.targetStore(&ph.paddr, @intCast(new_vaddr));
+
+                            // Update the address of the `.tdata` section at the start of this segment:
+                            switch (elf.shdrPtr(elf.shndx.tdata)) {
+                                inline else => |shdr| elf.targetStore(&shdr.addr, @intCast(new_vaddr)),
+                            }
+                            const maybe_tdata_symbol = elf.shndx.tdata.ptr(elf).first_symbol;
+                            switch (maybe_tdata_symbol.index(elf).type(elf)) {
+                                else => {}, // no tdata section symbol
+                                .SECTION => maybe_tdata_symbol.flushMoved(elf, new_vaddr),
+                            }
 
                             // Update the address of the `.tbss` section at the end of this segment:
                             const tbss_addr = new_vaddr + elf.tbssOffset();
@@ -16649,13 +16875,12 @@ fn flushResized(elf: *Elf, ni: MappedFile.Node.Index) std.mem.Allocator.Error!vo
                             reloc.ptr(elf).apply(elf);
                         }
                         for (elf.got.keys(), 0..) |got_key, got_index| switch (got_key) {
-                            .reserved, .symbol, .section, .sum, .tlsgd0, .tlsgd1 => {
+                            .reserved, .symbol, .section, .sum, .tlsgd0, .tlsgd1, .tlsdesc0, .tlsdesc1 => {
                                 @branchHint(.likely);
                                 continue;
                             },
                             .tpoff => elf.updateGotEntry(got_index),
                         };
-                        try ni.childrenMoved(elf.base.comp.gpa, &elf.mf);
                     },
                 }
             },
