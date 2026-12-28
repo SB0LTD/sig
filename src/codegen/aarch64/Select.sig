@@ -297,6 +297,7 @@ pub fn analyze(isel: *Select, air_body: []const Air.Inst.Index) !void {
             const unwrapped_asm = isel.air.unwrapAsm(air_inst_index);
 
             for (unwrapped_asm.outputs) |operand| if (operand != .none) try isel.analyzeUse(operand);
+            for (unwrapped_asm.inputs) |operand| try isel.analyzeUse(operand);
             if (ty_pl.ty.ip_index != .void_type) try isel.def_order.putNoClobber(gpa, air_inst_index, {});
 
             air_body_index += 1;
@@ -3168,8 +3169,16 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
             // value that lives across the asm may be given it while the inputs and clobbers are placed.
             var reserved_outputs: [32]Register.Alias = undefined;
             var reserved_outputs_len: usize = 0;
+            // The register of every output in source order, for the inputs that name an output by its
+            // number (`"0"`), and whether an input already does.
+            const output_ras = try gpa.alloc(Register.Alias, unwrapped_asm.outputs.len);
+            defer gpa.free(output_ras);
+            const output_tied = try gpa.alloc(bool, unwrapped_asm.outputs.len);
+            defer gpa.free(output_tied);
+            @memset(output_tied, false);
+            var output_index: usize = 0;
             var it = unwrapped_asm.iterateOutputs();
-            while (it.next()) |output| {
+            while (it.next()) |output| : (output_index += 1) {
                 const constraint = output.constraint;
                 const name = output.name;
 
@@ -3187,6 +3196,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         else
                             return isel.fail("invalid constraint: '{s}'", .{constraint});
                         if (output_ra.isVector()) return isel.fail("invalid constraint: '{s}'", .{constraint});
+                        output_ras[output_index] = output_ra;
                         const live_vi = isel.live_registers.getPtr(output_ra);
                         switch (live_vi.*) {
                             _ => {
@@ -3220,6 +3230,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         const output_reg = Register.parse(constraint["={".len .. constraint.len - "}".len]) orelse
                             return isel.fail("invalid constraint: '{s}'", .{constraint});
                         const output_ra = output_reg.alias;
+                        output_ras[output_index] = output_ra;
                         if (isel.live_values.fetchRemove(air.inst_index)) |output_vi| {
                             defer output_vi.value.deref(isel);
                             try output_vi.value.defLiveIn(isel, output_reg.alias, comptime &.initFill(.free));
@@ -3241,6 +3252,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             defer output_vi.value.deref(isel);
                             break :output_ra try output_vi.value.defReg(isel) orelse try isel.allocIntReg();
                         } else try isel.allocIntReg();
+                        output_ras[output_index] = output_ra;
                         if (isel.live_registers.get(output_ra) == .allocating) isel.freeReg(output_ra);
                         try isel.reserveAsmOutput(output_ra, &reserved_outputs, &reserved_outputs_len);
                         if (!std.mem.eql(u8, name, "_")) {
@@ -3296,6 +3308,27 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                                 isel.fmtType(isel.air.typeOf(input.operand, ip)),
                             }),
                         } };
+                    }
+                } else if (tiedOutput(constraint)) |tied_index| {
+                    // The input starts out in the register of the output with this number, which stays
+                    // reserved until the input is moved into it.
+                    if (tied_index >= output_ras.len)
+                        return isel.fail("constraint out of bounds: '{s}'", .{constraint});
+                    if (output_tied[tied_index])
+                        return isel.fail("two asm inputs share the register of output '{s}'", .{constraint});
+                    output_tied[tied_index] = true;
+                    const input_ra = output_ras[tied_index];
+                    const input_vi = try isel.use(input.operand);
+                    const input_size = input_vi.size(isel);
+                    if (input_size == 0 or input_size > 8 or input_ra.isVector())
+                        return isel.fail("invalid input type for constraint '{s}': '{f}'", .{
+                            constraint, isel.fmtType(isel.air.typeOf(input.operand, ip)),
+                        });
+                    input_mats[index] = .{ .vi = input_vi, .ra = input_ra };
+                    if (!std.mem.eql(u8, name, "_")) {
+                        const operand_gop = try as.operands.getOrPut(gpa, name);
+                        if (operand_gop.found_existing) return isel.fail("duplicate input name: '{s}'", .{name});
+                        operand_gop.value_ptr.* = .{ .register = if (input_size > 4) input_ra.x() else input_ra.w() };
                     }
                 } else if (std.mem.eql(u8, constraint, "S")) {
                     // "S" is an absolute symbolic-address constraint: the operand
@@ -3710,7 +3743,12 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                 });
             }
 
-            for (reserved_outputs[0..reserved_outputs_len]) |output_ra| isel.freeReg(output_ra);
+            for (reserved_outputs[0..reserved_outputs_len]) |output_ra| {
+                const tied = for (output_ras, output_tied) |tied_ra, is_tied| {
+                    if (is_tied and tied_ra == output_ra) break true;
+                } else false;
+                if (!tied) isel.freeReg(output_ra);
+            }
             for (pinned_inputs[0..pinned_inputs_len]) |input_ra| isel.freeReg(input_ra);
             it = unwrapped_asm.iterateInputs();
             index = 0;
@@ -3722,7 +3760,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                     if (isel.live_registers.get(input_mats[index].ra) == .allocating)
                         return isel.fail("asm input register '{s}' is also clobbered or used by another input; make it an output instead", .{constraint});
                     try input_mats[index].vi.liveOut(isel, input_mats[index].ra);
-                } else if (std.mem.eql(u8, constraint, "r")) {
+                } else if (std.mem.eql(u8, constraint, "r") or tiedOutput(constraint) != null) {
                     try input_mats[index].finish(isel);
                 } else if (std.mem.eql(u8, constraint, "S")) {
                     // Symbolic-address operand: no register was materialized;
@@ -10346,6 +10384,13 @@ fn movImmediate(isel: *Select, dst_reg: Register, src_imm: u64) !void {
         });
     }
     assert(remaining_parts == 0);
+}
+
+/// The number of the output whose register an asm input shares (`"0"`), or null for other constraints.
+fn tiedOutput(constraint: []const u8) ?usize {
+    if (constraint.len == 0) return null;
+    for (constraint) |char| if (!std.ascii.isDigit(char)) return null;
+    return std.fmt.parseInt(usize, constraint, 10) catch std.math.maxInt(usize);
 }
 
 /// elem_ptr = base +- elem_size * index
