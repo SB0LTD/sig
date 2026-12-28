@@ -150,7 +150,6 @@ fn testIntCast(comptime S: type, a: S, comptime D: type, expected: D) !void {
 }
 
 test "@intCast <= 64 bits" {
-    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testIntCast(i32, minInt(i32), i64, minInt(i32));
     try testIntCast(i32, maxInt(i32), i64, maxInt(i32));
@@ -175,7 +174,6 @@ test "@intCast <= 64 bits" {
 }
 
 test "@intCast > 128 bits" {
-    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testIntCast(u8, 123, u140, 123);
     try testIntCast(u64, 1 << 63, u140, 1 << 63);

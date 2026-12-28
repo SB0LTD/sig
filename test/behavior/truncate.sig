@@ -50,7 +50,6 @@ fn testTruncate(comptime S: type, a: S, comptime D: type, expected: D) !void {
 }
 
 test "@truncate > 128 bits" {
-    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testTruncate(u140, 0, u128, 0);
     try testTruncate(u140, maxInt(u140), u128, maxInt(u128));

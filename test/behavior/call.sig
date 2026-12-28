@@ -57,7 +57,6 @@ test "basic invocations" {
 
 test "tuple parameters" {
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const add = struct {
         fn add(a: i32, b: i32) i32 {

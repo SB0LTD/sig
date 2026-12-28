@@ -1,6 +1,6 @@
 #sig build-obj {
 --name test -fno-emit-bin
--target spirv32-vulkan -fno-llvm
+-target spirv32-vulkan -mcpu vulkan_v1_1 -fno-llvm
 -Mroot=test.sig
 #}
 

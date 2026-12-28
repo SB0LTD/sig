@@ -5017,6 +5017,7 @@ pub const RunnerOptions = struct {
     llvm_has_xtensa: bool,
     gdb: ?[]const u8,
     lldb: ?[]const u8,
+    spirv_val: ?[]const u8,
 };
 pub fn addRunnerTests(
     b: *std.Build,
@@ -5133,6 +5134,7 @@ pub fn addRunnerTests(
 
             if (options.gdb) |gdb| run.addFileArg2(b.graph.cwdRelativePath(gdb), .{ .prefix = "--gdb=" });
             if (options.lldb) |lldb| run.addFileArg2(b.graph.cwdRelativePath(lldb), .{ .prefix = "--lldb=" });
+            if (options.spirv_val) |spirv_val| run.addFileArg2(b.graph.cwdRelativePath(spirv_val), .{ .prefix = "--spirv-val=" });
 
             tests_step.dependOn(&run.step);
         }

@@ -98,7 +98,6 @@ fn testFlagsInBitpackUnionAtOffset() !void {
 
 // Originally reported at https://github.com/ziglang/Sig/issues/16581
 test "bitpack union in bitpack struct" {
-    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testBitpackUnionInBitpackStruct();
     try comptime testBitpackUnionInBitpackStruct();

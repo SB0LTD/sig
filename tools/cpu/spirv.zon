@@ -81,9 +81,7 @@
         .{
             .llvm_name = null,
             .sig_name = "opengl_v4_6",
-            .features = .{
-                "v1_4",
-            },
+            .features = .{},
         },
         .{
             .llvm_name = null,

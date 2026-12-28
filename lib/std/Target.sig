@@ -2813,11 +2813,9 @@ pub fn supportsAddressSpace(
     context: ?AddressSpaceContext,
 ) bool {
     const arch = target.cpu.arch;
-
     const is_nvptx = arch.isNvptx();
     const is_spirv = arch.isSpirv();
     const is_gpu = is_nvptx or is_spirv or arch == .amdgcn;
-
     return switch (address_space) {
         .generic => true,
         .fs, .gs, .ss => (arch.isX86()) and (context == null or context == .pointer),
@@ -2833,7 +2831,11 @@ pub fn supportsAddressSpace(
         .constant => (is_gpu and (context == null or context == .constant)) or
             (is_spirv and (context == null or context == .constant or context == .pointer)),
         .param => is_nvptx,
-        .input, .output, .uniform, .push_constant, .storage_buffer => is_spirv,
+        .input, .output, .uniform, .push_constant => is_spirv,
+        .storage_buffer => is_spirv and switch (target.os.tag) {
+            .vulkan, .opengl => target.cpu.has(.spirv, .SPV_KHR_storage_buffer_storage_class),
+            else => false,
+        },
         .physical_storage_buffer => arch == .spirv64,
     };
 }

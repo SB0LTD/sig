@@ -384,7 +384,6 @@ const ABitpackStruct = bitpack struct {
 };
 
 test "bitpack struct" {
-    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     var foo = ABitpackStruct{
@@ -502,7 +501,6 @@ test "bitpack struct fields are ordered from LSB to MSB" {
 }
 
 test "implicit cast bitpack struct field to const ptr" {
-    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const LevelUpMove = bitpack struct {
@@ -560,7 +558,6 @@ const bit_field_1 = BitField1{
 };
 
 test "bit field access" {
-    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     var data = bit_field_1;
@@ -679,7 +676,6 @@ const FooArrayOfAligned = bitpack struct {
 };
 
 test "pointer to bitpack struct member in a stack variable" {
-    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = bitpack struct {
@@ -802,7 +798,6 @@ test "non-bitpack struct with u128 entry in union" {
 }
 
 test "bitpack struct field passed to generic function" {
-    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
@@ -975,7 +970,6 @@ test "struct with 0-length union array field" {
 }
 
 test "bitpack struct with undefined initializers" {
-    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
@@ -1181,7 +1175,6 @@ test "bitpack struct aggregate init" {
 }
 
 test "bitpack struct field access via pointer" {
-    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
@@ -1895,7 +1888,6 @@ test "runtime value in nested initializer passed as pointer to function" {
 }
 
 test "struct field default value is a call" {
-    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const Z = bitpack struct {

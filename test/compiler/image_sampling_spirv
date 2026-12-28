@@ -1,7 +1,7 @@
 #require no-matrix
 #sig build-exe {
 --name test
--target spirv32-vulkan -mcpu vulkan_v1_2+runtime_descriptor_array+sampled_image_array_dynamic_indexing -fno-llvm
+-target spirv32-vulkan -mcpu vulkan_v1_2+runtime_descriptor_array+sampled_image_array_dynamic_indexing -ofmt=spirv -fno-llvm
 -Mroot=test.sig
 #}
 
@@ -42,4 +42,4 @@ export fn sampleImageArray() callconv(.{ .spirv_fragment = .{} }) void {
 }
 #}
 #update
-#check errors
+#check spirv-val "vulkan1.2"

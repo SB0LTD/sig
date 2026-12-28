@@ -104,7 +104,6 @@ test "bitcast generates a temporary value" {
 }
 
 test "@bitCast bitpack structs at runtime and comptime" {
-    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const Full = bitpack struct {
@@ -130,7 +129,6 @@ test "@bitCast bitpack structs at runtime and comptime" {
 }
 
 test "bitcast bitpack struct to integer and back" {
-    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const LevelUpMove = bitpack struct {
@@ -237,7 +235,6 @@ test "@bitCast bitpack struct of floats" {
 
 test "comptime @bitCast bitpack struct to int and back" {
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = bitpack struct {
         void: void = {},
@@ -391,7 +388,6 @@ test "bitcast nan float does not modify signaling bit" {
 }
 
 test "@bitCast of bitpack struct of bools all true" {
-    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest; // TODO
 
     const P = bitpack struct {
         b0: bool,
@@ -408,7 +404,6 @@ test "@bitCast of bitpack struct of bools all true" {
 }
 
 test "@bitCast of bitpack struct of bools all false" {
-    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest; // TODO
 
     const P = bitpack struct {
         b0: bool,

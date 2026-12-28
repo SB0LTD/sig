@@ -69,9 +69,9 @@ const spirv_omitted_capabilities = [_][]const u8{
     "physical_storage_buffer_addresses", // implied by spirv64-vulkan
     "linkage", // automatically emitted when externs need linkage decorations
 };
-const spirv_omitted_extensions = [_][]const u8{
-    "SPV_KHR_physical_storage_buffer", // paired with physical_storage_buffer_addresses
-    "SPV_EXT_physical_storage_buffer",
+const spirv_omitted_extensions = [_]spirv_spec.Extension{
+    .SPV_KHR_physical_storage_buffer,
+    .SPV_EXT_physical_storage_buffer,
 };
 const spirv_no_deps_capabilities = [_][]const u8{
     "ray_traversal_primitive_culling_khr",
@@ -79,19 +79,21 @@ const spirv_no_deps_capabilities = [_][]const u8{
 
 fn spirvOmitCapability(name: []const u8) bool {
     for (spirv_omitted_capabilities) |omitted| {
-        if (std.mem.eql(u8, omitted, name)) return true;
+        if (mem.eql(u8, omitted, name)) return true;
     }
     return false;
+}
+
+fn spirvOmitExtension(extension: spirv_spec.Extension) bool {
+    return mem.findScalar(spirv_spec.Extension, &spirv_omitted_extensions, extension) != null;
 }
 
 const spirv_extra_features: []const Feature = blk: {
     @setEvalBranchQuota(15_000);
     var features: []const Feature = &.{};
 
-    for (
-        @typeInfo(spirv_spec.Capability).@"enum".field_names,
-        @typeInfo(spirv_spec.Capability).@"enum".field_values,
-    ) |name, value| {
+    const cap_info = @typeInfo(spirv_spec.Capability).@"enum";
+    for (cap_info.field_names, cap_info.field_values) |name, value| {
         if (spirvOmitCapability(name)) continue;
 
         features = features ++ &[_]Feature{.{
@@ -100,12 +102,13 @@ const spirv_extra_features: []const Feature = blk: {
             .deps = struct {
                 const cap: spirv_spec.Capability = @fromBackingInt(@intCast(value));
                 const deps: []const spirv_spec.Capability = for (spirv_no_deps_capabilities) |no_deps| {
-                    if (std.mem.eql(u8, no_deps, name)) break &.{};
+                    if (mem.eql(u8, no_deps, name)) break &.{};
                 } else cap.dependencyCapabilities();
                 const result: []const []const u8 = inner: {
                     var out: []const []const u8 = &.{};
-                    for (cap.dependencyExtensions()) |ext| {
-                        out = out ++ &[_][]const u8{@tagName(ext)};
+                    const providers = cap.dependencyExtensions();
+                    if (providers.len != 0 and !spirvOmitExtension(providers[0])) {
+                        out = out ++ &[_][]const u8{@tagName(providers[0])};
                     }
                     for (deps) |dep| {
                         if (spirvOmitCapability(@tagName(dep))) continue;
@@ -118,25 +121,31 @@ const spirv_extra_features: []const Feature = blk: {
         }};
     }
 
-    ext: for (@typeInfo(spirv_spec.Extension).@"enum".field_names) |name| {
-        for (spirv_omitted_extensions) |omitted| {
-            if (std.mem.eql(u8, omitted, name)) continue :ext;
-        }
+    var prev_version: ?spirv_spec.Extension = null;
+    for (std.enums.values(spirv_spec.Extension)) |extension| {
+        if (spirvOmitExtension(extension)) continue;
+        const name = @tagName(extension);
         features = features ++ &[_]Feature{.{
             .sig_name = name,
             .desc = "Enable " ++ name ++ " extension",
-            .deps = if (std.mem.eql(u8, name, "v1_6"))
-                &.{"v1_5"}
-            else if (std.mem.eql(u8, name, "v1_5"))
-                &.{"v1_4"}
-            else if (std.mem.eql(u8, name, "v1_4"))
-                &.{"v1_3"}
-            else if (std.mem.eql(u8, name, "v1_3"))
-                &.{"v1_2"}
-            else if (std.mem.eql(u8, name, "v1_2"))
-                &.{"v1_1"}
-            else
-                &.{},
+            .deps = deps: {
+                var out: []const []const u8 = &.{};
+                for (extension.dependencies()) |dep| {
+                    if (spirvOmitExtension(dep)) continue;
+                    out = out ++ &[_][]const u8{@tagName(dep)};
+                }
+                if (extension.version() != null) {
+                    if (prev_version) |prev| out = out ++ &[_][]const u8{@tagName(prev)};
+                    prev_version = extension;
+                    for (std.enums.values(spirv_spec.Extension)) |ext| {
+                        if (spirvOmitExtension(ext)) continue;
+                        if (ext.promotedIn() == extension) {
+                            out = out ++ &[_][]const u8{@tagName(ext)};
+                        }
+                    }
+                }
+                break :deps out;
+            },
         }};
     }
 
@@ -193,24 +202,24 @@ pub fn main(init: std.process.Init) !void {
     const llvm_tblgen_exe = args.next() orelse
         usageAndExit(args0, 1);
 
-    if (std.mem.eql(u8, llvm_tblgen_exe, "--help")) {
+    if (mem.eql(u8, llvm_tblgen_exe, "--help")) {
         usageAndExit(args0, 0);
     }
-    if (std.mem.startsWith(u8, llvm_tblgen_exe, "-")) {
+    if (mem.startsWith(u8, llvm_tblgen_exe, "-")) {
         usageAndExit(args0, 1);
     }
 
     const llvm_src_root = args.next() orelse
         usageAndExit(args0, 1);
 
-    if (std.mem.startsWith(u8, llvm_src_root, "-")) {
+    if (mem.startsWith(u8, llvm_src_root, "-")) {
         usageAndExit(args0, 1);
     }
 
     const zig_src_root = args.next() orelse
         usageAndExit(args0, 1);
 
-    if (std.mem.startsWith(u8, zig_src_root, "-")) {
+    if (mem.startsWith(u8, zig_src_root, "-")) {
         usageAndExit(args0, 1);
     }
 
@@ -231,7 +240,7 @@ pub fn main(init: std.process.Init) !void {
 
     for (targets) |target| {
         if (filter) |sig_name| {
-            if (!std.mem.eql(u8, target.sig_name, sig_name)) continue;
+            if (!mem.eql(u8, target.sig_name, sig_name)) continue;
         }
         group.async(io, processOneTarget, .{ io, .{
             .llvm_tblgen_exe = llvm_tblgen_exe,
@@ -523,7 +532,13 @@ fn processOneTargetInner(io: Io, job: Job) !void {
         for (feature.deps) |dep| {
             try putDep(arena, &deps_set, features_table, dep);
         }
-        try pruneFeatures(arena, features_table, &deps_set);
+        const spirv_ext = if (mem.eql(u8, target.sig_name, "spirv"))
+            std.meta.stringToEnum(spirv_spec.Extension, feature.sig_name)
+        else
+            null;
+        if (spirv_ext == null or spirv_ext.?.version() == null) {
+            try pruneFeatures(arena, features_table, &deps_set);
+        }
         var dependencies: std.ArrayList([]const u8) = .empty;
         {
             var it = deps_set.keyIterator();
@@ -743,7 +758,7 @@ fn hasSuperclass(obj: *const json.ObjectMap, class_name: []const u8) bool {
     const superclasses_json = obj.get("!superclasses") orelse return false;
     for (superclasses_json.array.items) |superclass_json| {
         const superclass = superclass_json.string;
-        if (std.mem.eql(u8, superclass, class_name)) {
+        if (mem.eql(u8, superclass, class_name)) {
             return true;
         }
     }

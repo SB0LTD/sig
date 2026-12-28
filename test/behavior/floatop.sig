@@ -204,7 +204,6 @@ fn testCmp(comptime T: type) !void {
 }
 
 test "float equality result used later" {
-    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     var x: f32 = 1.0;
@@ -350,7 +349,7 @@ test "negative f128 intFromFloat at compile-time" {
 
 test "@sqrt f16" {
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest; // Fails on nvidia
 
     try testSqrt(f16);
     try comptime testSqrt(f16);
@@ -465,7 +464,6 @@ fn testSqrtWithVectors() !void {
 
 test "@sin f16" {
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testSin(f16);
     try comptime testSin(f16);
@@ -524,7 +522,6 @@ fn testSinWithVectors() !void {
 
 test "@cos f16" {
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testCos(f16);
     try comptime testCos(f16);
@@ -583,7 +580,7 @@ fn testCosWithVectors() !void {
 
 test "@tan f16" {
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest; // Fails on lavapipe
 
     try testTan(f16);
     try comptime testTan(f16);
@@ -705,7 +702,6 @@ fn testExpWithVectors() !void {
 
 test "@exp2 f16" {
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testExp2(f16);
     try comptime testExp2(f16);
@@ -763,7 +759,6 @@ fn testExp2WithVectors() !void {
 
 test "@log f16" {
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testLog(f16);
     try comptime testLog(f16);
@@ -819,7 +814,6 @@ test "@log with @vectors" {
 
 test "@log2 f16" {
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testLog2(f16);
     try comptime testLog2(f16);

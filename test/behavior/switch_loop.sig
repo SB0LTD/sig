@@ -327,8 +327,6 @@ test "switch loop with single catch-all prong" {
 }
 
 test "switch loop on type with opv" {
-    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-
     const S = struct {
         const E = enum { opv };
         const U = union(E) { opv: u0 };
@@ -375,8 +373,6 @@ test "switch loop on type with opv" {
 }
 
 test "switch loop with tag capture" {
-    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-
     const U = union(enum) {
         a,
         b: i32,

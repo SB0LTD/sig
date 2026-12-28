@@ -185,15 +185,10 @@ pub fn emitModule(flush: *Flush, out: *Section) link.Error!void {
     if (failed) return error.AlreadyReported;
 
     var version: spec.Version = .{ .major = 1, .minor = 0 };
-    for ([_]std.Target.spirv.Feature{
-        .v1_1,
-        .v1_2,
-        .v1_3,
-        .v1_4,
-        .v1_5,
-        .v1_6,
-    }) |feature| {
-        if (target.cpu.has(.spirv, feature)) version.minor += 1;
+    for (std.enums.values(spec.Extension)) |extension| {
+        const candidate = extension.version() orelse continue;
+        const feature = stringToEnum(std.Target.spirv.Feature, @tagName(extension)).?;
+        if (target.cpu.has(.spirv, feature)) version = candidate;
     }
     const zig_packed_version = (zig_version.major << 12) | (zig_version.minor << 7) | zig_version.patch;
     const header: spec.Header = .{
@@ -514,19 +509,26 @@ fn emitCapabilities(flush: *Flush, out: *Section) link.Error!void {
         try out.emit(gpa, .OpCapability, .{ .capability = capability });
     }
 
-    if (target.cpu.arch == .spirv64 and target.os.tag == .vulkan) {
-        try out.emit(gpa, .OpExtension, .{ .name = "SPV_KHR_physical_storage_buffer" });
-    }
-
-    for (std.enums.values(spec.Extension)) |extension| {
-        const name = @tagName(extension);
-        if (std.mem.startsWith(u8, name, "v1_")) continue;
+    var emit_psb = target.cpu.arch == .spirv64 and target.os.tag == .vulkan;
+    for (std.enums.values(spec.Extension)) |ext| {
+        const name = @tagName(ext);
+        if (ext.version() != null) continue;
         const feature = stringToEnum(std.Target.spirv.Feature, name) orelse continue;
         if (!target.cpu.has(.spirv, feature)) continue;
+        if (ext.promotedIn()) |version| {
+            const core_feature = stringToEnum(std.Target.spirv.Feature, @tagName(version)).?;
+            if (target.cpu.has(.spirv, core_feature)) continue;
+        }
+        for (ext.dependencies()) |dependency| switch (dependency) {
+            .SPV_KHR_physical_storage_buffer, .SPV_EXT_physical_storage_buffer => emit_psb = true,
+            else => {},
+        };
         try out.emit(gpa, .OpExtension, .{ .name = name });
     }
-
-    if (flush.nonsemantic_info) {
+    if (emit_psb and !target.cpu.has(.spirv, .v1_5)) {
+        try out.emit(gpa, .OpExtension, .{ .name = "SPV_KHR_physical_storage_buffer" });
+    }
+    if (flush.nonsemantic_info and !target.cpu.has(.spirv, .SPV_KHR_non_semantic_info)) {
         try out.emit(gpa, .OpExtension, .{ .name = "SPV_KHR_non_semantic_info" });
     }
 }
