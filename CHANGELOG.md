@@ -11,7 +11,8 @@ Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both
   lives in zpm (`src/opt`), and release builds take it from the commit in
   `ci/zpm.commit`. Release programs built with `-fno-llvm` use it: inlining,
   values in registers, repeated work removed, loops over arrays on vectors. LLVM
-  stays the default. `SIG_OPTIMIZER=off` in the environment turns it off.
+  stays the default. `SIG_OPTIMIZER=off` in the environment turns it off. It also
+  covers atomics, integers up to 128 bits and thread-local variables.
 
 ## [0.7.1] — No more crash on machines with few processors
 
