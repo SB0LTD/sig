@@ -6684,6 +6684,8 @@ fn flushGlobal(coff: *Coff, gmi: Node.GlobalMapIndex) !bool {
                 alignment,
                 .{ .execute = true, .read = true },
             )).symbol(coff);
+            // The tables of a new library and new sections may have used up what was reserved above.
+            try coff.nodes.ensureUnusedCapacity(gpa, 1);
 
             const parent_sym = parent_si.get(coff);
             sym.section_number = parent_sym.section_number;

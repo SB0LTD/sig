@@ -41,6 +41,8 @@ Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both
   errors and `?void`, `switch` on a pointer or on the smallest `i64`, unions without
   payload made from their tag, constant extern structs with function pointers, and
   atomics on `f16`, `f32`, `f64` and integers of odd widths.
+- Windows programs linked without LLD: the linker could write past the end of its list of
+  nodes when it added the jump to an imported function.
 - ARM64 without LLVM, wrong results: `@unionInit` with a value known only at run time put
   it where the tag belongs when no payload of the union needs a greater alignment than the tag,
   and setting the tag of a union with a single field wrote past the end of the union.
