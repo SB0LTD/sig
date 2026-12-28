@@ -371,6 +371,10 @@ const Sym = union(enum) {
     uav: InternPool.Key.Ptr.BaseAddr.Uav,
     /// A function by name.
     name: []const u8,
+    /// Data the compiler makes from a type.
+    lazy: InternPool.Index,
+    /// This thread's own copy of a variable. "Called": finding it takes registers.
+    tls: InternPool.Nav.Index,
 };
 
 /// The parts of a value: each a piece of at most a register, at its place in memory.
@@ -516,6 +520,8 @@ const Build = struct {
                 .nav => |n| n == y.nav,
                 .uav => |u| u.val == y.uav.val and u.orig_ty == y.uav.orig_ty,
                 .name => |n| std.mem.eql(u8, n, y.name),
+                .lazy => |n| n == y.lazy,
+                .tls => |n| n == y.tls,
             }) return @intCast(i);
         }
         if (b.nsym == b.syms.len) return error.NoSpace;
@@ -546,15 +552,29 @@ const Build = struct {
         var x: Flat = .{};
         return if (b.flatten(ty, 0, &x)) x else null;
     }
+    /// An integer, or a type that is one in memory. Above 64 bits it has two parts.
+    fn wholeInt(b: *Build, ty: Type, off: u64, out: *Flat) bool {
+        const size = ty.abiSize(b.cg.pt.zcu);
+        if (size == 16) return out.add(off, .i64) and out.add(off + 8, .i64);
+        const t = Ty.int(if (size > 8) 3 else @intCast(size));
+        return t != .void and out.add(off, t);
+    }
+    fn wide(b: *Build, ty: Type) bool {
+        const zcu = b.cg.pt.zcu;
+        if (!ty.hasRuntimeBits(zcu)) return false;
+        return ty.abiSize(zcu) == 16 and switch (ty.zigTypeTag(zcu)) {
+            .int, .@"enum" => true,
+            .@"struct", .@"union" => ty.containerLayout(zcu) == .@"bitpack",
+            else => false,
+        };
+    }
     fn flatten(b: *Build, ty: Type, off: u64, out: *Flat) bool {
         const zcu = b.cg.pt.zcu;
         const ip = &zcu.intern_pool;
         if (!ty.hasRuntimeBits(zcu)) return true;
-        const size = ty.abiSize(zcu);
         switch (ty.zigTypeTag(zcu)) {
             .bool, .int, .@"enum", .error_set => {
-                const t = Ty.int(if (size > 8) 3 else @intCast(size));
-                return t != .void and out.add(off, t);
+                return b.wholeInt(ty, off, out);
             },
             .float => return switch (ty.floatBits(b.cg.target)) {
                 32 => out.add(off, .f32),
@@ -581,8 +601,7 @@ const Build = struct {
             },
             .@"struct" => {
                 if (ty.containerLayout(zcu) == .@"bitpack") {
-                    const t = Ty.int(if (size > 8) 3 else @intCast(size));
-                    return t != .void and out.add(off, t);
+                    return b.wholeInt(ty, off, out);
                 }
                 for (0..ty.structFieldCount(zcu)) |i| {
                     if (ty.structFieldIsComptime(i, zcu)) continue;
@@ -592,8 +611,7 @@ const Build = struct {
             },
             .@"union" => {
                 if (ty.containerLayout(zcu) == .@"bitpack") {
-                    const t = Ty.int(if (size > 8) 3 else @intCast(size));
-                    return t != .void and out.add(off, t);
+                    return b.wholeInt(ty, off, out);
                 }
                 const l = ty.unionGetLayout(zcu);
                 if (l.payload_size != 0 or l.tag_size == 0) return false;
@@ -604,6 +622,17 @@ const Build = struct {
                 return false;
             },
         }
+    }
+    /// A vector whose elements lie in memory as an array's do.
+    fn likeArray(b: *Build, ty: Type) bool {
+        const zcu = b.cg.pt.zcu;
+        const child = ty.childType(zcu);
+        return switch (child.zigTypeTag(zcu)) {
+            .int => child.intInfo(zcu).bits == child.abiSize(zcu) * 8,
+            .float => child.floatBits(b.cg.target) != 80,
+            .pointer => true,
+            else => false,
+        };
     }
     fn vecTy(b: *Build, ty: Type) ?Ty {
         const zcu = b.cg.pt.zcu;
@@ -689,6 +718,7 @@ const Build = struct {
             for (x.ty[0..x.n]) |t| _ = try b.keep(&.{try b.con(t, 0)});
             return;
         }
+        if (b.wide(ty)) return b.wideConst(val);
         switch (ty.zigTypeTag(zcu)) {
             .float => {
                 const r: i64 = if (x.ty[0] == .f32) @as(u32, @bitCast(val.toFloat(f32, zcu))) else @bitCast(val.toFloat(f64, zcu));
@@ -706,7 +736,7 @@ const Build = struct {
                 const p = val.optionalValue(zcu);
                 if (ty.optionalReprIsPayload(zcu)) {
                     if (p) |y| return b.parts(y, child);
-                    _ = try b.keep(&.{try b.con(x.ty[0], 0)});
+                    for (x.ty[0..x.n]) |t| _ = try b.keep(&.{try b.con(t, 0)});
                     return;
                 }
                 if (p) |y| try b.parts(y, child) else for (x.ty[0 .. x.n - 1]) |t| {
@@ -753,6 +783,12 @@ const Build = struct {
             },
             else => try b.simple(val, x.ty[0]),
         }
+    }
+    fn wideConst(b: *Build, val: Value) Error!void {
+        var space: Value.BigIntSpace = undefined;
+        const x = val.toBigInt(&space, b.cg.pt.zcu);
+        const w: u128 = if (x.positive) x.toInt(u128) catch return no("constant") else @bitCast(x.toInt(i128) catch return no("constant"));
+        _ = try b.keep(&.{ try b.con(.i64, @bitCast(@as(u64, @truncate(w)))), try b.con(.i64, @bitCast(@as(u64, @truncate(w >> 64)))) });
     }
     fn simple(b: *Build, val: Value, t: Ty) Error!void {
         switch (try codegen.lowerValue(b.cg.pt, val, b.cg.target)) {
@@ -1009,6 +1045,9 @@ const Build = struct {
         return .{ v, second };
     }
     fn libcall(b: *Build, name: []const u8, vals: []const V) Error!V {
+        return (try b.libcall2(name, vals, false))[0];
+    }
+    fn libcall2(b: *Build, name: []const u8, vals: []const V, two: bool) Error![2]V {
         const cc: std.lang.CallingConvention.Tag = if (b.cg.target.os.tag == .windows) .x86_64_win else .x86_64_sysv;
         var locs: [4]u32 = undefined;
         for (locs[0..vals.len], abi.getCAbiIntParamRegs(cc)[0..vals.len]) |*l, r| l.* = ir.Loc.gp(r.enc());
@@ -1016,8 +1055,45 @@ const Build = struct {
         const id = b.f.insts[s].aux;
         b.f.remove(s);
         b.call_align = @max(b.call_align, 16);
-        const r = try b.emitCall(cc, id, none, vals, locs[0..vals.len], if (cc == .x86_64_win) 32 else 0, &.{.{ .loc = ir.Loc.gp(0), .off = 0, .ty = .i64 }});
+        const ret = [2]Piece{ .{ .loc = ir.Loc.gp(0), .off = 0, .ty = .i64 }, .{ .loc = ir.Loc.gp(2), .off = 8, .ty = .i64 } };
+        return b.emitCall(cc, id, none, vals, locs[0..vals.len], if (cc == .x86_64_win) 32 else 0, ret[0..if (two) 2 else 1]);
+    }
+
+    /// The linker finds the variable with rax and rdi, or by a call of the system's convention.
+    fn threadLocal(b: *Build, nav: InternPool.Nav.Index) Error!V {
+        const s = try b.symbol(.{ .tls = nav }, 0);
+        const id = b.f.insts[s].aux;
+        b.f.remove(s);
+        const real = b.cg.target.ofmt == .elf and b.cg.pt.zcu.comp.config.pic;
+        if (real or b.cg.target.ofmt == .macho) b.call_align = @max(b.call_align, 16);
+        const r = try b.emitCall(.x86_64_sysv, id, none, &.{}, &.{}, 0, &.{.{ .loc = ir.Loc.gp(0), .off = 0, .ty = .i64 }});
+        if (!real) {
+            b.f.call(r[0]).gp_clobber = (1 << 0) | (1 << 7);
+            b.f.call(r[0]).sse_clobber = 0;
+        }
         return r[0];
+    }
+    /// Whether an enum's value is one of those with a name.
+    fn named(b: *Build, ref: Air.Inst.Ref) Error!V {
+        const zcu = b.cg.pt.zcu;
+        const ty = b.cg.typeOf(ref);
+        const t = try b.one(ty);
+        const n = ty.enumFieldCount(zcu);
+        if (n == 0 or n > 256) return no("large enum");
+        var xs: [256]i64 = undefined;
+        for (xs[0..n], 0..) |*x, k| x.* = switch (try codegen.lowerValue(b.cg.pt, try b.cg.pt.enumValueFieldIndex(ty, @intCast(k)), b.cg.target)) {
+            .immediate => |y| @bitCast(y),
+            else => return no("enum value"),
+        };
+        std.mem.sortUnstable(i64, xs[0..n], {}, std.sort.asc(i64));
+        const span = @as(u64, @bitCast(xs[n - 1] -% xs[0]));
+        if (span >= 64 and span != n - 1) return no("enum with gaps");
+        const x = try b.imm(.sub, .i64, try b.resize(try b.get1(ref), t, b.num(ty).signed, .i64), xs[0]);
+        if (span == n - 1) return b.cmp(.ule, .i64, x, try b.con(.i64, @bitCast(span)));
+        var mask: u64 = 0;
+        for (xs[0..n]) |y| mask |= @as(u64, 1) << @intCast(y -% xs[0]);
+        const bit = try b.imm(.@"and", .i64, try b.bin(.shr, .i64, try b.con(.i64, @bitCast(mask)), try b.imm(.@"and", .i64, x, 63)), 1);
+        return b.bin(.@"and", .i8, try b.cmp(.ule, .i64, x, try b.con(.i64, @bitCast(span))), try b.resize(bit, .i64, false, .i8));
     }
 
     fn call(b: *Build, at: Air.Inst.Index, alone: bool) Error!void {
@@ -1256,6 +1332,10 @@ const Build = struct {
     fn arith(b: *Build, i: Air.Inst.Index, op: ir.Op, fop: ir.Op, fast: bool, may_wrap: bool) Error!void {
         const d = b.cg.air.instructions.items(.data)[@backingInt(i)].bin_op;
         const ty = b.cg.typeOf(d.lhs);
+        if (b.wide(ty)) {
+            const r = try b.wideOp(op, try b.pair(d.lhs), try b.pair(d.rhs));
+            return b.set(i, &if (may_wrap) try b.wrapWide(r, b.num(ty)) else r);
+        }
         const t = try b.one(ty);
         const x = try b.get1(d.lhs);
         const y = try b.get1(d.rhs);
@@ -1270,6 +1350,11 @@ const Build = struct {
     fn shift(b: *Build, i: Air.Inst.Index, left: bool) Error!void {
         const d = b.cg.air.instructions.items(.data)[@backingInt(i)].bin_op;
         const ty = b.cg.typeOf(d.lhs);
+        if (b.wide(ty)) {
+            const n = b.num(ty);
+            const r = try b.wideShift(if (left) .shl else if (n.signed) .sar else .shr, try b.pair(d.lhs), try b.amount(d.rhs));
+            return b.set(i, &if (left) try b.wrapWide(r, n) else r);
+        }
         const t = try b.one(ty);
         const st = try b.one(b.cg.typeOf(d.rhs));
         if (t.isVec() or st.isVec()) return no("vector shift");
@@ -1284,6 +1369,44 @@ const Build = struct {
         const ty = b.cg.typeOf(d.lhs);
         const fl = b.flat(ty) orelse return no("comparison");
         if (fl.n == 0) return b.set(i, &.{try b.con(.i8, @intFromBool(op == .eq or op == .gte or op == .lte))});
+        if (b.wide(ty)) {
+            const n = b.num(ty);
+            var p = try b.pair(d.lhs);
+            var q = try b.pair(d.rhs);
+            if (b.loose(ty)) {
+                p = try b.wrapWide(p, n);
+                q = try b.wrapWide(q, n);
+            }
+            return b.set(i, &.{switch (op) {
+                .eq => try b.wideEq(.eq, p, q),
+                .neq => try b.wideEq(.ne, p, q),
+                .lt => try b.wideLess(n.signed, p, q),
+                .gt => try b.wideLess(n.signed, q, p),
+                .lte => try b.imm(.xor, .i8, try b.wideLess(n.signed, q, p), 1),
+                .gte => try b.imm(.xor, .i8, try b.wideLess(n.signed, p, q), 1),
+            }});
+        }
+        const zcu = b.cg.pt.zcu;
+        if (ty.zigTypeTag(zcu) == .optional and !ty.optionalReprIsPayload(zcu)) {
+            // Equal: both empty, or both full with equal contents.
+            const c = ty.optionalChild(zcu);
+            const p = try b.get(d.lhs);
+            const q = try b.get(d.rhs);
+            const last = fl.n - 1;
+            const same = try b.cmp(.eq, .i8, p[last], q[last]);
+            const inside = if (last == 0) none else if (b.wide(c)) blk: {
+                const n = b.num(c);
+                break :blk try b.wideEq(.eq, try b.wrapWide(p[0..2].*, n), try b.wrapWide(q[0..2].*, n));
+            } else blk: {
+                const t = fl.ty[0];
+                if (last != 1 or !t.isInt()) return no("comparison");
+                const n = b.num(c);
+                break :blk try b.cmp(.eq, t, try b.wrap(p[0], t, n), try b.wrap(q[0], t, n));
+            };
+            var r = same;
+            if (inside != none) r = try b.bin(.@"and", .i8, same, try b.bin(.@"or", .i8, try b.cmp(.eq, .i8, p[last], try b.con(.i8, 0)), inside));
+            return b.set(i, &.{if (op == .eq) r else try b.imm(.xor, .i8, r, 1)});
+        }
         if (fl.n != 1 or fl.ty[0].isVec()) return no("comparison");
         const t = fl.ty[0];
         var x = try b.get1(d.lhs);
@@ -1304,9 +1427,214 @@ const Build = struct {
         try b.set(i, &.{try b.add(.{ .op = if (t.isFloat()) .fcmp else .icmp, .ty = t, .cc = cc, .a = x, .b = y })});
     }
 
+    // Integers of two registers, the low one first.
+
+    fn pair(b: *Build, ref: Air.Inst.Ref) Error![2]V {
+        return (try b.get(ref))[0..2].*;
+    }
+    fn wrapWide(b: *Build, x: [2]V, n: Num) Error![2]V {
+        return .{ x[0], try b.wrap(x[1], .i64, .{ .bits = n.bits - 64, .signed = n.signed }) };
+    }
+    fn selWide(b: *Build, c: V, x: [2]V, y: [2]V) Error![2]V {
+        return .{ try b.sel(.i64, c, x[0], y[0]), try b.sel(.i64, c, x[1], y[1]) };
+    }
+    fn wideOp(b: *Build, op: ir.Op, x: [2]V, y: [2]V) Error![2]V {
+        const lo = try b.bin(op, .i64, x[0], y[0]);
+        const c = switch (op) {
+            .@"and", .@"or", .xor => return .{ lo, try b.bin(op, .i64, x[1], y[1]) },
+            .add => try b.cmp(.ult, .i64, lo, x[0]),
+            .sub => try b.cmp(.ult, .i64, x[0], y[0]),
+            .mul => {
+                const cross = try b.bin(.add, .i64, try b.bin(.mul, .i64, x[0], y[1]), try b.bin(.mul, .i64, x[1], y[0]));
+                return .{ lo, try b.bin(.add, .i64, try b.bin(.mulhu, .i64, x[0], y[0]), cross) };
+            },
+            else => return no("wide operation"),
+        };
+        return .{ lo, try b.bin(op, .i64, try b.bin(op, .i64, x[1], y[1]), try b.resize(c, .i8, false, .i64)) };
+    }
+    fn negWide(b: *Build, x: [2]V) Error![2]V {
+        return b.wideOp(.sub, .{ try b.con(.i64, 0), try b.con(.i64, 0) }, x);
+    }
+    fn negative(b: *Build, x: [2]V) Error!V {
+        return b.cmp(.slt, .i64, x[1], try b.con(.i64, 0));
+    }
+    fn wideEq(b: *Build, cc: ir.Cc, x: [2]V, y: [2]V) Error!V {
+        const d = try b.bin(.@"or", .i64, try b.bin(.xor, .i64, x[0], y[0]), try b.bin(.xor, .i64, x[1], y[1]));
+        return b.cmp(cc, .i64, d, try b.con(.i64, 0));
+    }
+    fn wideLess(b: *Build, signed: bool, x: [2]V, y: [2]V) Error!V {
+        const same = try b.cmp(.eq, .i64, x[1], y[1]);
+        return b.sel(.i8, same, try b.cmp(.ult, .i64, x[0], y[0]), try b.cmp(if (signed) .slt else .ult, .i64, x[1], y[1]));
+    }
+    /// How far to shift a wide integer, as 64 bits.
+    fn amount(b: *Build, ref: Air.Inst.Ref) Error!V {
+        return b.resize(try b.get1(ref), try b.one(b.cg.typeOf(ref)), false, .i64);
+    }
+    fn wideShift(b: *Build, op: ir.Op, x: [2]V, n: V) Error![2]V {
+        const left = op == .shl;
+        const near = x[if (left) 0 else 1]; // gives bits to the other
+        const far = x[if (left) 1 else 0];
+        const k = try b.imm(.@"and", .i64, n, 63);
+        const back = try b.imm(.xor, .i64, k, 63);
+        const other: ir.Op = if (left) .shr else .shl;
+        const carried = try b.bin(other, .i64, try b.imm(other, .i64, near, 1), back);
+        const moved = try b.bin(.@"or", .i64, try b.bin(if (left) .shl else .shr, .i64, far, k), carried);
+        const stay = try b.bin(op, .i64, near, k);
+        const fill = if (op == .sar) try b.imm(.sar, .i64, near, 63) else try b.con(.i64, 0);
+        const long = try b.cmp(.ne, .i64, try b.imm(.@"and", .i64, n, 64), try b.con(.i64, 0));
+        const f = try b.sel(.i64, long, stay, moved);
+        const e = try b.sel(.i64, long, fill, stay);
+        return if (left) .{ e, f } else .{ f, e };
+    }
+    const WideOver = struct { r: [2]V, o: V };
+    fn wideOverflow(b: *Build, op: ir.Op, ty: Type, x: [2]V, y: [2]V) Error!WideOver {
+        const n = b.num(ty);
+        const zero = try b.con(.i64, 0);
+        if (op == .mul) {
+            const nx = try b.negative(x);
+            const ny = try b.negative(y);
+            const p = if (n.signed) try b.selWide(nx, try b.negWide(x), x) else x;
+            const q = if (n.signed) try b.selWide(ny, try b.negWide(y), y) else y;
+            const lo = try b.bin(.mul, .i64, p[0], q[0]);
+            const cross = try b.bin(.add, .i64, try b.bin(.mul, .i64, p[0], q[1]), try b.bin(.mul, .i64, p[1], q[0]));
+            const hi = try b.bin(.add, .i64, try b.bin(.mulhu, .i64, p[0], q[0]), cross);
+            // Something above bit 127: both high halves, either cross product's top, or a carry.
+            var o = try b.bin(.@"and", .i8, try b.cmp(.ne, .i64, p[1], zero), try b.cmp(.ne, .i64, q[1], zero));
+            o = try b.bin(.@"or", .i8, o, try b.cmp(.ne, .i64, try b.bin(.@"or", .i64, try b.bin(.mulhu, .i64, p[0], q[1]), try b.bin(.mulhu, .i64, p[1], q[0])), zero));
+            o = try b.bin(.@"or", .i8, o, try b.cmp(.ult, .i64, hi, cross));
+            var r: [2]V = .{ lo, hi };
+            if (n.signed) {
+                const neg = try b.bin(.xor, .i8, nx, ny);
+                r = try b.selWide(neg, try b.negWide(r), r);
+                const wrong = try b.bin(.xor, .i8, neg, try b.negative(r));
+                o = try b.bin(.@"or", .i8, o, try b.bin(.@"and", .i8, wrong, try b.wideEq(.ne, r, .{ zero, zero })));
+            }
+            if (n.bits == 128) return .{ .r = r, .o = o };
+            const w = try b.wrapWide(r, n);
+            return .{ .r = w, .o = try b.bin(.@"or", .i8, o, try b.wideEq(.ne, w, r)) };
+        }
+        const r = try b.wideOp(op, x, y);
+        if (n.bits != 128) {
+            const w = try b.wrapWide(r, n);
+            return .{ .r = w, .o = try b.wideEq(.ne, w, r) };
+        }
+        if (!n.signed) return .{ .r = r, .o = if (op == .add) try b.wideLess(false, r, x) else try b.wideLess(false, x, y) };
+        const p = try b.bin(.xor, .i64, x[1], if (op == .add) r[1] else y[1]);
+        const q = try b.bin(.xor, .i64, if (op == .add) y[1] else x[1], r[1]);
+        return .{ .r = r, .o = try b.cmp(.slt, .i64, try b.bin(.@"and", .i64, p, q), zero) };
+    }
+    fn wideDivide(b: *Build, name: []const u8, x: [2]V, y: [2]V) Error![2]V {
+        if (b.cg.target.os.tag == .windows) return no("wide division");
+        return b.libcall2(name, &.{ x[0], x[1], y[0], y[1] }, true);
+    }
+
+    // What other threads see.
+
+    fn fence(b: *Build, hard: bool) Error!void {
+        _ = try b.add(.{ .op = .fence, .imm = @intFromBool(hard) });
+    }
+    /// The integer that stands for `ty` in one step of memory.
+    fn atom(b: *Build, ty: Type) Error!Ty {
+        const t = try b.one(ty);
+        if (t.isVec()) return no("wide atomic");
+        return Ty.int(t.size());
+    }
+    fn rebit(b: *Build, x: V, from: Ty, to: Ty) Error!V {
+        return if (from == to) x else b.conv(.bitcast, to, from, x);
+    }
+    fn atomicStore(b: *Build, i: Air.Inst.Index, order: std.lang.AtomicOrder) Error!void {
+        const d = b.cg.air.instructions.items(.data)[@backingInt(i)].bin_op;
+        const zcu = b.cg.pt.zcu;
+        try b.set(i, &.{});
+        const ty = b.cg.typeOf(d.rhs);
+        try b.plainPointer(b.cg.typeOf(d.lhs));
+        if (!ty.hasRuntimeBits(zcu)) return;
+        const t = try b.atom(ty);
+        const p = try b.get1(d.lhs);
+        const x = try b.rebit(try b.get1(d.rhs), try b.one(ty), t);
+        if (order == .seq_cst) {
+            _ = try b.add(.{ .op = .swap, .ty = t, .a = p, .c = x });
+            return;
+        }
+        if (order == .release) try b.fence(false);
+        _ = try b.add(.{ .op = .store, .ty = t, .a = p, .c = x, .flags = .{ .@"volatile" = true } });
+    }
+    fn atomicRmw(b: *Build, i: Air.Inst.Index) Error!void {
+        const d = b.cg.air.instructions.items(.data)[@backingInt(i)].pl_op;
+        const e = b.cg.air.extraData(Air.AtomicRmw, d.payload).data;
+        const ty = b.cg.typeOf(e.operand);
+        try b.plainPointer(b.cg.typeOf(d.operand));
+        if (!ty.hasRuntimeBits(b.cg.pt.zcu)) return b.set(i, &.{});
+        const vt = try b.one(ty);
+        const t = try b.atom(ty);
+        const p = try b.get1(d.operand);
+        const x = try b.get1(e.operand);
+        const op = e.op();
+        if (op == .Xchg) return b.set(i, &.{try b.rebit(try b.add(.{ .op = .swap, .ty = t, .a = p, .c = try b.rebit(x, vt, t) }), t, vt)});
+        const n = b.num(ty);
+        if (!vt.isFloat() and (op == .Add or op == .Sub)) {
+            if (n.bits != t.bits()) return no("odd atomic");
+            const y = if (op == .Add) x else try b.un(.neg, t, x);
+            return b.set(i, &.{try b.add(.{ .op = .fetchadd, .ty = t, .a = p, .c = y })});
+        }
+        // Again until nobody was in between.
+        const s = try b.slotFor(t.size(), .@"8");
+        try b.store(t, try b.slotAddr(s), 0, try b.add(.{ .op = .load, .ty = t, .a = p, .flags = .{ .@"volatile" = true } }));
+        const head = try b.newBlock();
+        const end = try b.newBlock();
+        try b.goto(head);
+        b.enter(head);
+        const old = try b.load(t, try b.slotAddr(s), 0);
+        const o = try b.rebit(old, t, vt);
+        const new = switch (op) {
+            .And => try b.bin(.@"and", t, o, x),
+            .Or => try b.bin(.@"or", t, o, x),
+            .Xor => try b.bin(.xor, t, o, x),
+            .Nand => try b.wrap(try b.un(.not, t, try b.bin(.@"and", t, o, x)), t, n),
+            .Add => try b.bin(.fadd, vt, o, x),
+            .Sub => try b.bin(.fsub, vt, o, x),
+            .Max => try b.larger(true, vt, n.signed, o, x),
+            .Min => try b.larger(false, vt, n.signed, o, x),
+            .Xchg => unreachable,
+        };
+        const was = try b.add(.{ .op = .cas, .ty = t, .a = p, .b = try b.rebit(new, vt, t), .c = old });
+        try b.store(t, try b.slotAddr(s), 0, was);
+        try b.branch(try b.cmp(.eq, t, was, old), end, head, 2);
+        b.enter(end);
+        try b.set(i, &.{try b.rebit(try b.load(t, try b.slotAddr(s), 0), t, vt)});
+    }
+    fn compareSwap(b: *Build, i: Air.Inst.Index) Error!void {
+        const d = b.cg.air.instructions.items(.data)[@backingInt(i)].ty_pl;
+        const e = b.cg.air.extraData(Air.Cmpxchg, d.payload).data;
+        const ty = b.cg.typeOf(e.expected_value);
+        try b.plainPointer(b.cg.typeOf(e.ptr));
+        if (!ty.hasRuntimeBits(b.cg.pt.zcu)) return no("empty atomic");
+        const vt = try b.one(ty);
+        const t = try b.atom(ty);
+        const want = try b.rebit(try b.get1(e.expected_value), vt, t);
+        const new = try b.rebit(try b.get1(e.new_value), vt, t);
+        const was = try b.add(.{ .op = .cas, .ty = t, .a = try b.get1(e.ptr), .b = new, .c = want });
+        const failed = try b.cmp(.ne, t, was, want);
+        if (d.ty.optionalReprIsPayload(b.cg.pt.zcu)) return b.set(i, &.{try b.sel(t, failed, was, try b.con(t, 0))});
+        try b.set(i, &.{ try b.rebit(was, t, vt), failed });
+    }
+
     fn divide(b: *Build, i: Air.Inst.Index, kind: enum { div, floor, rem, mod }) Error!void {
         const d = b.cg.air.instructions.items(.data)[@backingInt(i)].bin_op;
         const ty = b.cg.typeOf(d.lhs);
+        if (b.wide(ty)) {
+            const p = try b.pair(d.lhs);
+            const q = try b.pair(d.rhs);
+            if (!b.num(ty).signed) return b.set(i, &try b.wideDivide(if (kind == .div or kind == .floor) "__udivti3" else "__umodti3", p, q));
+            if (kind == .div) return b.set(i, &try b.wideDivide("__divti3", p, q));
+            const r = try b.wideDivide("__modti3", p, q);
+            if (kind == .rem) return b.set(i, &r);
+            const none2: [2]V = .{ try b.con(.i64, 0), try b.con(.i64, 0) };
+            const adjust = try b.bin(.@"and", .i8, try b.wideEq(.ne, r, none2), try b.cmp(.slt, .i64, try b.bin(.xor, .i64, r[1], q[1]), none2[0]));
+            if (kind == .mod) return b.set(i, &try b.wideOp(.add, r, try b.selWide(adjust, q, none2)));
+            const w = try b.wideDivide("__divti3", p, q);
+            return b.set(i, &try b.wideOp(.sub, w, .{ try b.resize(adjust, .i8, false, .i64), none2[0] }));
+        }
         const t = try b.one(ty);
         const x = try b.get1(d.lhs);
         const y = try b.get1(d.rhs);
@@ -1335,27 +1663,49 @@ const Build = struct {
     fn minMax(b: *Build, i: Air.Inst.Index, max: bool) Error!void {
         const d = b.cg.air.instructions.items(.data)[@backingInt(i)].bin_op;
         const ty = b.cg.typeOf(d.lhs);
+        if (b.wide(ty)) {
+            const p = try b.pair(d.lhs);
+            const q = try b.pair(d.rhs);
+            const less = try b.wideLess(b.num(ty).signed, p, q);
+            return b.set(i, &if (max) try b.selWide(less, q, p) else try b.selWide(less, p, q));
+        }
         const t = try b.one(ty);
-        const x = try b.get1(d.lhs);
-        const y = try b.get1(d.rhs);
         if (t.isVec()) return no("vector minimum");
+        try b.set(i, &.{try b.larger(max, t, b.num(ty).signed, try b.get1(d.lhs), try b.get1(d.rhs))});
+    }
+    /// The larger of two numbers, or the smaller.
+    fn larger(b: *Build, max: bool, t: Ty, s: bool, x: V, y: V) Error!V {
         if (t.isFloat()) {
             // The machine's gives y when either is NaN; the other operand is wanted.
             const r = try b.bin(if (max) .fmax else .fmin, t, x, y);
             const nan = try b.add(.{ .op = .fcmp, .ty = t, .cc = .ne, .a = y, .b = y });
-            return b.set(i, &.{try b.sel(t, nan, x, r)});
+            return b.sel(t, nan, x, r);
         }
-        const s = b.num(ty).signed;
         const cc: ir.Cc = if (max) (if (s) .sgt else .ugt) else if (s) .slt else .ult;
-        try b.set(i, &.{try b.sel(t, try b.cmp(cc, t, x, y), x, y)});
+        return b.sel(t, try b.cmp(cc, t, x, y), x, y);
     }
 
     fn saturate(b: *Build, i: Air.Inst.Index, op: ir.Op) Error!void {
         const d = b.cg.air.instructions.items(.data)[@backingInt(i)].bin_op;
         const ty = b.cg.typeOf(d.lhs);
+        if (b.wide(ty)) {
+            const p = try b.pair(d.lhs);
+            const q = try b.pair(d.rhs);
+            const r = try b.wideOverflow(op, ty, p, q);
+            const n = b.num(ty);
+            const lim: [2]V = if (!n.signed) blk: {
+                const all: i64 = if (op == .sub) 0 else -1;
+                break :blk .{ try b.con(.i64, all), try b.con(.i64, if (op == .sub) 0 else ones(n.bits - 64)) };
+            } else blk: {
+                const sign = try b.imm(.sar, .i64, if (op == .mul) try b.bin(.xor, .i64, p[1], q[1]) else p[1], 63);
+                break :blk .{ try b.imm(.xor, .i64, sign, -1), try b.imm(.xor, .i64, sign, ones(n.bits - 65)) };
+            };
+            return b.set(i, &try b.selWide(r.o, lim, r.r));
+        }
         const t = try b.one(ty);
         const x = try b.get1(d.lhs);
         const y = try b.get1(d.rhs);
+        if (t.isVec()) return no("vector saturation");
         const r = try b.overflow(op, ty, x, y);
         const n = b.num(ty);
         const lim = if (!n.signed)
@@ -1373,6 +1723,7 @@ const Build = struct {
     fn countBits(b: *Build, i: Air.Inst.Index, op: ir.Op) Error!void {
         const d = b.cg.air.instructions.items(.data)[@backingInt(i)].ty_op;
         const ty = b.cg.typeOf(d.operand);
+        if (b.wide(ty)) return b.countWide(i, op);
         const t = try b.one(ty);
         if (t.isVec()) return no("vector bit count");
         const rt = try b.one(d.ty);
@@ -1396,26 +1747,78 @@ const Build = struct {
         try b.set(i, &.{try b.resize(r, .i64, false, rt)});
     }
 
+    fn countWide(b: *Build, i: Air.Inst.Index, op: ir.Op) Error!void {
+        const d = b.cg.air.instructions.items(.data)[@backingInt(i)].ty_op;
+        const n = b.num(b.cg.typeOf(d.operand));
+        const x = try b.pair(d.operand);
+        const zero = try b.con(.i64, 0);
+        const hi = if (n.signed) try b.wrap(x[1], .i64, .{ .bits = n.bits - 64, .signed = false }) else x[1];
+        const r = switch (op) {
+            .clz => blk: {
+                if (!b.cg.hasFeature(.lzcnt)) return no("leading zeros");
+                const low = try b.imm(.add, .i64, try b.un(.clz, .i64, x[0]), 64);
+                const all = try b.sel(.i64, try b.cmp(.eq, .i64, hi, zero), low, try b.un(.clz, .i64, hi));
+                break :blk try b.imm(.sub, .i64, all, 128 - @as(i64, n.bits));
+            },
+            .ctz => blk: {
+                if (!b.cg.hasFeature(.bmi)) return no("trailing zeros");
+                const top = if (n.bits < 128) try b.imm(.@"or", .i64, hi, @bitCast(@as(u64, 1) << @intCast(n.bits - 64))) else hi;
+                const high = try b.imm(.add, .i64, try b.un(.ctz, .i64, top), 64);
+                break :blk try b.sel(.i64, try b.cmp(.eq, .i64, x[0], zero), high, try b.un(.ctz, .i64, x[0]));
+            },
+            else => blk: {
+                if (!b.cg.hasFeature(.popcnt)) return no("bit count");
+                break :blk try b.bin(.add, .i64, try b.un(.popcnt, .i64, x[0]), try b.un(.popcnt, .i64, hi));
+            },
+        };
+        try b.set(i, &.{try b.resize(r, .i64, false, try b.one(d.ty))});
+    }
+    /// The bits of a 64-bit value from the other end.
+    fn reverse(b: *Build, x0: V) Error!V {
+        var x = try b.un(.bswap, .i64, x0);
+        for ([_]u6{ 4, 2, 1 }, [_]u64{ 0x0f0f0f0f0f0f0f0f, 0x3333333333333333, 0x5555555555555555 }) |k, m| {
+            const hi = try b.imm(.@"and", .i64, try b.imm(.shr, .i64, x, k), @bitCast(m));
+            const lo = try b.imm(.shl, .i64, try b.imm(.@"and", .i64, x, @bitCast(m)), k);
+            x = try b.bin(.@"or", .i64, hi, lo);
+        }
+        return x;
+    }
+
     fn intCast(b: *Build, i: Air.Inst.Index, narrow: bool) Error!void {
         const d = b.cg.air.instructions.items(.data)[@backingInt(i)].ty_op;
         const from = b.cg.typeOf(d.operand);
         if (!d.ty.hasRuntimeBits(b.cg.pt.zcu)) return b.set(i, &.{});
+        if (b.wide(d.ty)) {
+            const zero = try b.con(.i64, 0);
+            if (!from.hasRuntimeBits(b.cg.pt.zcu)) return b.set(i, &.{ zero, zero });
+            if (b.wide(from)) {
+                const x = try b.pair(d.operand);
+                return b.set(i, &if (narrow) try b.wrapWide(x, b.num(d.ty)) else x);
+            }
+            const ft = try b.one(from);
+            if (ft.isVec()) return no("vector cast");
+            const signed = b.num(from).signed;
+            const lo = try b.resize(try b.get1(d.operand), ft, signed, .i64);
+            return b.set(i, &.{ lo, if (signed) try b.imm(.sar, .i64, lo, 63) else zero });
+        }
         const t = try b.one(d.ty);
         if (!from.hasRuntimeBits(b.cg.pt.zcu)) return b.set(i, &.{try b.con(t, 0)});
-        const ft = try b.oneOrWide(from, d.operand, narrow, i, d.ty) orelse return;
+        if (b.wide(from)) {
+            const r = try b.resize((try b.pair(d.operand))[0], .i64, false, t);
+            return b.set(i, &.{if (narrow) try b.wrap(r, t, b.num(d.ty)) else r});
+        }
+        if (b.flat(from) == null) return b.lowPart(i, from, d.operand, narrow, d.ty);
+        const ft = try b.one(from);
         if (t.isVec() or ft.isVec()) return no("vector cast");
         const r = try b.resize(try b.get1(d.operand), ft, b.num(from).signed, t);
         try b.set(i, &.{if (narrow) try b.wrap(r, t, b.num(d.ty)) else r});
     }
-    /// A 128-bit integer lives in memory; taking its low part is all that is known about it.
-    fn oneOrWide(b: *Build, from: Type, ref: Air.Inst.Ref, narrow: bool, i: Air.Inst.Index, to: Type) Error!?Ty {
-        if (b.flat(from) != null) return try b.one(from);
-        const zcu = b.cg.pt.zcu;
-        if (from.zigTypeTag(zcu) != .int or from.abiSize(zcu) != 16) return no("wide integer");
+    /// An integer above 128 bits lives in memory; taking its low part is all that is known about it.
+    fn lowPart(b: *Build, i: Air.Inst.Index, from: Type, ref: Air.Inst.Ref, narrow: bool, to: Type) Error!void {
+        if (from.zigTypeTag(b.cg.pt.zcu) != .int) return no("wide integer");
         const t = try b.one(to);
         const r = try b.load(t, (try b.get(ref))[0], 0);
         try b.set(i, &.{if (narrow) try b.wrap(r, t, b.num(to)) else r});
-        return null;
     }
 
     /// The same bits as another type.
@@ -1437,8 +1840,14 @@ const Build = struct {
                 const n = b.num(from);
                 if (m.bits != c.?.ty[0].bits() and (m.signed != n.signed or m.bits != n.bits or b.loose(from))) r[0] = try b.wrap(r[0], c.?.ty[0], m);
             }
+            if (b.wide(to)) {
+                const m = b.num(to);
+                const n = b.num(from);
+                if (m.bits != 128 and (!b.wide(from) or m.signed != n.signed or m.bits != n.bits or b.loose(from))) r[0..2].* = try b.wrapWide(r[0..2].*, m);
+            }
             return b.set(i, r[0..x.len]);
         }
+        if (from.zigTypeTag(zcu) == .error_union and to.zigTypeTag(zcu) == .error_union) return b.set(i, x);
         if (from.abiSize(zcu) != to.abiSize(zcu)) return no("bit cast");
         for ([_]Type{ from, to }) |t| switch (t.zigTypeTag(zcu)) {
             .int, .@"enum" => if (t.intInfo(zcu).bits != t.abiSize(zcu) * 8) return no("bit cast"),
@@ -1724,6 +2133,21 @@ const Build = struct {
             .add_with_overflow, .sub_with_overflow, .mul_with_overflow, .shl_with_overflow => {
                 const e = cg.air.extraData(Air.Bin, data.ty_pl.payload).data;
                 const ty = cg.typeOf(e.lhs);
+                if (b.wide(ty)) {
+                    const p = try b.pair(e.lhs);
+                    if (tag == .shl_with_overflow) {
+                        const n = b.num(ty);
+                        const k = try b.amount(e.rhs);
+                        const r = try b.wrapWide(try b.wideShift(.shl, p, k), n);
+                        return b.set(i, &.{ r[0], r[1], try b.wideEq(.ne, try b.wideShift(if (n.signed) .sar else .shr, r, k), p) });
+                    }
+                    const r = try b.wideOverflow(switch (tag) {
+                        .add_with_overflow => .add,
+                        .sub_with_overflow => .sub,
+                        else => .mul,
+                    }, ty, p, try b.pair(e.rhs));
+                    return b.set(i, &.{ r.r[0], r.r[1], r.o });
+                }
                 const x = try b.get1(e.lhs);
                 var r: Over = undefined;
                 if (tag == .shl_with_overflow) {
@@ -1762,6 +2186,10 @@ const Build = struct {
             },
             .not => {
                 const ty = cg.typeOf(data.ty_op.operand);
+                if (b.wide(ty)) {
+                    const x = try b.pair(data.ty_op.operand);
+                    return b.set(i, &try b.wrapWide(.{ try b.un(.not, .i64, x[0]), try b.un(.not, .i64, x[1]) }, b.num(ty)));
+                }
                 const t = try b.one(ty);
                 if (t.isVec()) return no("vector not");
                 const x = try b.get1(data.ty_op.operand);
@@ -1774,6 +2202,7 @@ const Build = struct {
                 const ty = cg.typeOf(data.un_op);
                 const x = try b.get(data.un_op);
                 const fl = b.flat(ty) orelse return b.set(i, x);
+                if (b.wide(ty)) return b.set(i, &try b.wrapWide(x[0..2].*, b.num(ty)));
                 if (fl.n == 1 and fl.ty[0].isInt()) return b.set(i, &.{try b.wrap(x[0], fl.ty[0], b.num(ty))});
                 try b.set(i, x);
             },
@@ -1843,14 +2272,86 @@ const Build = struct {
             .popcount => try b.countBits(i, .popcnt),
             .byte_swap => {
                 const ty = cg.typeOf(data.ty_op.operand);
+                const n = b.num(ty);
+                if (b.wide(ty)) {
+                    const x = try b.pair(data.ty_op.operand);
+                    const w: [2]V = .{ try b.un(.bswap, .i64, x[1]), try b.un(.bswap, .i64, x[0]) };
+                    if (n.bits == 128) return b.set(i, &w);
+                    return b.set(i, &try b.wideShift(if (n.signed) .sar else .shr, w, try b.con(.i64, 128 - @as(i64, n.bits))));
+                }
                 const t = try b.one(ty);
-                if (t.isVec() or b.num(ty).bits != t.bits()) return no("byte swap");
+                if (t.isVec()) return no("byte swap");
                 const x = try b.get1(data.ty_op.operand);
+                if (n.bits != t.bits()) {
+                    const w = try b.un(.bswap, .i64, try b.resize(x, t, false, .i64));
+                    return b.set(i, &.{try b.resize(try b.imm(if (n.signed) .sar else .shr, .i64, w, 64 - @as(i64, n.bits)), .i64, false, t)});
+                }
                 if (t == .i8) return b.set(i, &.{x});
                 if (t != .i16) return b.set(i, &.{try b.un(.bswap, t, x)});
                 const w = try b.un(.bswap, .i32, try b.resize(x, .i16, false, .i32));
                 try b.set(i, &.{try b.resize(try b.imm(.shr, .i32, w, 16), .i32, false, .i16)});
             },
+            .bit_reverse => {
+                const ty = cg.typeOf(data.ty_op.operand);
+                const n = b.num(ty);
+                const down: ir.Op = if (n.signed) .sar else .shr;
+                if (b.wide(ty)) {
+                    const x = try b.pair(data.ty_op.operand);
+                    const w: [2]V = .{ try b.reverse(x[1]), try b.reverse(x[0]) };
+                    return b.set(i, &try b.wideShift(down, w, try b.con(.i64, 128 - @as(i64, n.bits))));
+                }
+                const t = try b.one(ty);
+                if (t.isVec()) return no("bit reversal");
+                const w = try b.reverse(try b.resize(try b.get1(data.ty_op.operand), t, false, .i64));
+                try b.set(i, &.{try b.resize(try b.imm(down, .i64, w, 64 - @as(i64, n.bits)), .i64, false, t)});
+            },
+            .is_named_enum_value => try b.set(i, &.{try b.named(data.un_op)}),
+            .legalize_vec_elem_val => {
+                const ty = cg.typeOf(data.bin_op.lhs);
+                if (!b.likeArray(ty)) return no("vector element");
+                const ety = ty.childType(zcu);
+                try b.readElement(i, ety, try b.element(try b.inMemory(ty, try b.get(data.bin_op.lhs)), data.bin_op.rhs, ety.abiSize(zcu)), false);
+            },
+            .legalize_vec_store_elem => {
+                try b.set(i, &.{});
+                const pty = cg.typeOf(data.pl_op.operand);
+                const ty = pty.childType(zcu);
+                if (!b.likeArray(ty) or pty.isVolatilePtr(zcu)) return no("vector element");
+                const e = cg.air.extraData(Air.Bin, data.pl_op.payload).data;
+                const ety = ty.childType(zcu);
+                const p = try b.addrOf(try b.element(try b.get1(data.pl_op.operand), e.lhs, ety.abiSize(zcu)));
+                try b.write(ety, p, 0, try b.get(e.rhs), false);
+            },
+            .ret_addr => try b.set(i, &.{try b.add(.{ .op = .frame, .ty = .i64, .imm = 0 })}),
+            .frame_addr => try b.set(i, &.{try b.add(.{ .op = .frame, .ty = .i64, .imm = 1 })}),
+            .error_name => {
+                // Where each name begins, by number; each ends with a zero byte.
+                const t = try b.one(cg.typeOf(data.un_op));
+                const p = try b.symbol(.{ .lazy = .anyerror_type }, 0);
+                const at = try b.resize(try b.get1(data.un_op), t, false, .i64);
+                const from = try b.resize(try b.add(.{ .op = .load, .ty = .i32, .a = p, .b = at, .scale = 2, .imm = 0 }), .i32, false, .i64);
+                const to = try b.resize(try b.add(.{ .op = .load, .ty = .i32, .a = p, .b = at, .scale = 2, .imm = 4 }), .i32, false, .i64);
+                try b.set(i, &.{ try b.bin(.add, .i64, p, from), try b.imm(.sub, .i64, try b.bin(.sub, .i64, to, from), 1) });
+            },
+            .atomic_load => {
+                const pty = cg.typeOf(data.atomic_load.ptr);
+                try b.plainPointer(pty);
+                const ty = pty.childType(zcu);
+                if (!ty.hasRuntimeBits(zcu)) return b.set(i, &.{});
+                const t = try b.atom(ty);
+                const x = try b.add(.{ .op = .load, .ty = t, .a = try b.get1(data.atomic_load.ptr), .flags = .{ .@"volatile" = true } });
+                switch (data.atomic_load.order) {
+                    .unordered, .monotonic => {},
+                    else => try b.fence(false),
+                }
+                try b.set(i, &.{try b.rebit(x, t, try b.one(ty))});
+            },
+            .atomic_store_unordered => try b.atomicStore(i, .unordered),
+            .atomic_store_monotonic => try b.atomicStore(i, .monotonic),
+            .atomic_store_release => try b.atomicStore(i, .release),
+            .atomic_store_seq_cst => try b.atomicStore(i, .seq_cst),
+            .atomic_rmw => try b.atomicRmw(i),
+            .cmpxchg_weak, .cmpxchg_strong => try b.compareSwap(i),
             .sqrt => {
                 const t = try b.one(cg.typeOf(data.un_op));
                 try b.set(i, &.{try b.un(.fsqrt, t, try b.get1(data.un_op))});
@@ -1866,6 +2367,10 @@ const Build = struct {
             },
             .abs => {
                 const ty = cg.typeOf(data.ty_op.operand);
+                if (b.wide(ty)) {
+                    const x = try b.pair(data.ty_op.operand);
+                    return b.set(i, &try b.selWide(try b.negative(x), try b.negWide(x), x));
+                }
                 const t = try b.one(ty);
                 if (t.isVec()) return no("vector absolute value");
                 const x = try b.get1(data.ty_op.operand);
@@ -2108,9 +2613,8 @@ const Build = struct {
                 if (!ety.hasRuntimeBits(zcu)) return b.set(i, &.{});
                 const x = try b.get(data.bin_op.lhs);
                 if (ty.zigTypeTag(zcu) == .vector) {
-                    const t = b.vecTy(ty) orelse return no("vector element");
-                    const k = b.f.constOf(try b.get1(data.bin_op.rhs)) orelse return no("vector element");
-                    if (t.elem().size() >= 4) return b.set(i, &.{try b.add(.{ .op = .extract, .ty = t.elem(), .from = t, .a = x[0], .imm = k })});
+                    if (!b.likeArray(ty)) return no("vector element");
+                    if (b.vecTy(ty)) |t| if (t.elem().size() >= 4) if (b.f.constOf(try b.get1(data.bin_op.rhs))) |k| return b.set(i, &.{try b.add(.{ .op = .extract, .ty = t.elem(), .from = t, .a = x[0], .imm = k })});
                 }
                 try b.readElement(i, ety, try b.element(try b.inMemory(ty, x), data.bin_op.rhs, ety.abiSize(zcu)), false);
             },
@@ -2229,7 +2733,7 @@ const Build = struct {
                 }
                 switch (ty.zigTypeTag(zcu)) {
                     .array => {},
-                    .vector => if (b.vecTy(ty) == null) return no("vector"),
+                    .vector => if (!b.likeArray(ty)) return no("vector"),
                     else => return no("packed value"),
                 }
                 const ety = ty.childType(zcu);
@@ -2267,7 +2771,7 @@ const Build = struct {
             },
             .runtime_nav_ptr => {
                 const nav = zcu.intern_pool.getNav(data.ty_nav.nav);
-                if (nav.resolved.?.@"threadlocal" and zcu.comp.config.any_non_single_threaded) return no("thread local");
+                if (nav.resolved.?.@"threadlocal" and zcu.comp.config.any_non_single_threaded) return b.set(i, &.{try b.threadLocal(data.ty_nav.nav)});
                 try b.set(i, &.{try b.symbol(.{ .nav = data.ty_nav.nav }, 0)});
             },
             else => return no(@tagName(tag)),
@@ -2453,7 +2957,8 @@ const Sink = struct {
                 .base = switch (s.syms[m.aux]) {
                     .nav => |x| .{ .nav = x },
                     .uav => |x| .{ .uav = x },
-                    .name => return error.Unsupported,
+                    .lazy => |x| .{ .lazy_sym = .{ .kind = .const_data, .ty = x } },
+                    .name, .tls => return error.Unsupported,
                 },
                 .mod = .{ .rm = .{ .size = .qword } },
             }),
@@ -2501,13 +3006,18 @@ const Sink = struct {
                 }
                 try cg.asmCmovccRegisterRegister(cc, r(m.d, ty), x);
             },
+            .xchg_mem => try cg.asmMemoryRegister(.{ ._g, .xch }, mem(m.b.mem, ty), r(m.d, ty)),
+            .xadd_mem => try cg.asmMemoryRegister(.{ .@"lock _", .xadd }, mem(m.b.mem, ty), r(m.d, ty)),
+            .cas_mem => try cg.asmMemoryRegister(.{ .@"lock _", .cmpxchg }, mem(m.b.mem, ty), r(m.a, ty)),
+            .mfence => try cg.asmOpOnly(.{ .m_, .fence }),
             .xchg => try cg.asmRegisterRegister(.{ ._g, .xch }, r(m.d, .i64), r(m.a, .i64)),
             .jmp => try s.jump(try cg.asmJmpReloc(0), m.aux),
             .jcc => try s.jump(try cg.asmJccReloc(cond(m.cc, m.float), 0), m.aux),
             .call_sym => switch (s.syms[m.aux]) {
                 .nav => |x| try cg.asmImmediate(.{ ._, .call }, .{ .nav = .{ .index = x } }),
                 .name => |x| try cg.asmImmediate(.{ ._, .call }, .{ .extern_func = try cg.addString(x) }),
-                .uav => return error.Unsupported,
+                .tls => |x| try cg.asmRegisterMemory(.{ ._, .lea }, .rax, .{ .base = .{ .nav = x }, .mod = .{ .rm = .{ .size = .qword } } }),
+                .uav, .lazy => return error.Unsupported,
             },
             .call_reg => try cg.asmRegister(.{ ._, .call }, r(m.a, .i64)),
             .ret => {
