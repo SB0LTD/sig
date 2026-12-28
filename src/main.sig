@@ -38,6 +38,9 @@ test {
     _ = link.MappedFile;
 }
 
+/// The main thread runs the same tasks when there are no more workers to give them
+/// to, so the compiler is linked with this size too: see `--stack` in ci/ and
+/// `stack_size` in build.sig.
 const thread_stack_size = 60 << 20;
 
 pub const std_options: std.Options = .{

@@ -57,5 +57,4 @@ done
 # compiler, which knows how to build them. Only the compiler's own code uses the new standard library.
 SB0_SIG_ROOT="$CACHE/tree" \
 SIG_RELEASE_LIB_DIR="$(cd "$STAGE0_LIB" && pwd)" \
-SIG_RELEASE_FLAGS="--stack 67108864" \
   bash "$ROOT/ci/build-self-hosted-release.sh" "$STAGE0" "$LLVM_PREFIX" "$TARGET" "$OUTPUT/bin/$BINARY" "$CACHE/build"

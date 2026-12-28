@@ -4,6 +4,17 @@ All notable changes to Sig are documented here.
 
 Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both the Sig version and the upstream Zig language-base version: `sig-X.Y.Z-zigA.B.C.<sha>`.
 
+## [Unreleased]
+
+### Fixed
+- The compiler could crash without a message on very large functions when it ran
+  on few processors. Its main thread, which then generates code too, had a 16 MiB
+  stack; it now has 60 MiB, like the other threads.
+
+### Added
+- `sig build`: a compile step can set the stack of its program's main thread,
+  `.stack_size = 64 << 20`.
+
 ## [0.7.0] — All of Zig, LLVM 23
 
 Every change of upstream Zig up to `f914f9f602` of 26 December 2026 is in: 577

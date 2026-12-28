@@ -150,8 +150,11 @@ esac
 cd "$ROOT"
 # The bootstrap's own library is older than this source: its C library must not be
 # compiled against this checkout's std.
+# The main thread generates code too when the machine has few processors, so it
+# gets the stack of a worker thread (thread_stack_size in src/main.sig). The
+# linker's default is 16 MiB, which large functions overflow.
 # shellcheck disable=SC2086 # SIG_RELEASE_FLAGS is a list
-"$BOOTSTRAP" build-exe ${SIG_RELEASE_FLAGS:-} \
+"$BOOTSTRAP" build-exe --stack 62914560 ${SIG_RELEASE_FLAGS:-} \
   --Sig-lib-dir "$LIB_DIR" \
   -target "$TARGET" \
   -mcpu=baseline \
