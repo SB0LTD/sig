@@ -1099,7 +1099,7 @@ pub fn generate(
         );
     }
 
-    if (!try @import("opt.sig").generate(&function, &func, &call_info)) function.gen(&file.zir.?, func_zir.inst, &func, call_info.air_arg_count) catch |err| switch (err) {
+    if (!(Zcu.have_optimizer and try @import("opt.sig").generate(&function, &func, &call_info))) function.gen(&file.zir.?, func_zir.inst, &func, call_info.air_arg_count) catch |err| switch (err) {
         error.OutOfRegisters => return function.fail("ran out of registers (Zig compiler bug)", .{}),
         else => |e| return e,
     };

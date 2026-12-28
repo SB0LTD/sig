@@ -357,7 +357,7 @@ pub fn update(
             error.AnalysisFail => {},
         };
     }
-    try pt.generateWaiting();
+    if (Zcu.have_optimizer) try pt.generateWaiting();
 }
 
 /// Whether functions of this file go through `Zcu.inliner`.
@@ -2396,12 +2396,12 @@ fn analyzeFuncBody(
         const disown_air = zcu.backendSupportsFeature(.separate_thread);
 
         // The optimizer wants to see every function before it generates code for the first.
-        if (disown_air and pt.inlines(func.owner_nav)) {
+        if (Zcu.have_optimizer) if (disown_air and pt.inlines(func.owner_nav)) {
             if (zcu.inliner == null) zcu.inliner = .{};
             try zcu.inliner.?.waiting.append(gpa, .{ .func = func_index, .air = air });
             air_owned = false;
             return .{ .ies_outdated = ies_outdated };
-        }
+        };
 
         // Begin the codegen task. If the codegen/link queue is backed up, this might
         // block until the linker is able to process some tasks.

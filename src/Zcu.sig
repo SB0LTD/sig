@@ -28,6 +28,9 @@ const Cache = std.Build.Cache;
 pub const Value = @import("Value.sig");
 pub const Type = @import("Type.sig");
 const Module = @import("Module.sig");
+/// Whether this compiler was built with zpm's optimizer (module `sig_opt`). Without it, release
+/// code from the self-hosted x86-64 backend is correct but slow.
+pub const have_optimizer = @hasDecl(build_options, "have_optimizer") and build_options.have_optimizer;
 const link = @import("link.sig");
 const Air = @import("Air.sig");
 const Zir = std.sig.Zir;
@@ -354,7 +357,7 @@ cur_analysis_timer: ?Compilation.Timer,
 
 codegen_task_pool: CodegenTaskPool,
 /// Set when functions wait for each other's bodies before code is generated.
-inliner: ?@import("codegen/x86_64/opt.sig").Inliner = null,
+inliner: if (have_optimizer) ?@import("codegen/x86_64/opt.sig").Inliner else ?noreturn = null,
 
 generation: u32,
 
@@ -3094,7 +3097,7 @@ pub fn deinit(zcu: *Zcu) void {
     const gpa = zcu.gpa;
     {
         if (zcu.llvm_object) |llvm_object| llvm_object.deinit();
-        if (zcu.inliner) |*in| in.deinit(gpa);
+        if (have_optimizer) if (zcu.inliner) |*in| in.deinit(gpa);
 
         zcu.global_zir_cache.handle.close(io);
         zcu.local_zir_cache.handle.close(io);
