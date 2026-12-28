@@ -5328,7 +5328,7 @@ pub const Build_Context = struct {
         var stderr_len: usize = 0;
         const exit_code = try runCommand(&cmd, &stderr_buf, &stderr_len, io);
         if (exit_code != 0) {
-            if (stderr_len > 0) printMsg(io, "object step '{s}' failed:\n{s}", .{ name, stderr_buf[0..stderr_len] });
+            printStepErrors(io, "object", name, stderr_buf[0..stderr_len]);
             return error.BufferTooSmall;
         }
 
@@ -5728,7 +5728,7 @@ pub const Build_Context = struct {
         var stderr_len: usize = 0;
         const exit_code = try runCommand(&cmd, &stderr_buf, &stderr_len, io);
         if (exit_code != 0) {
-            if (stderr_len > 0) printMsg(io, "compile step '{s}' failed:\n{s}", .{ entry.name[0..entry.name_len], stderr_buf[0..stderr_len] });
+            printStepErrors(io, "compile", entry.name[0..entry.name_len], stderr_buf[0..stderr_len]);
             return error.BufferTooSmall;
         }
 
@@ -6161,7 +6161,7 @@ pub const Build_Context = struct {
         const exit_code = try runCommand(&cmd, &stderr_buf, &stderr_len, io);
         printMsg(io, "testStepFn: nested 'sig test' returned exit={d} stderr_len={d}", .{ exit_code, stderr_len });
         if (exit_code != 0) {
-            if (stderr_len > 0) printMsg(io, "test step '{s}' failed:\n{s}", .{ entry.name[0..entry.name_len], stderr_buf[0..stderr_len] });
+            printStepErrors(io, "test", entry.name[0..entry.name_len], stderr_buf[0..stderr_len]);
             return error.BufferTooSmall;
         }
     }
@@ -7651,12 +7651,43 @@ pub fn printError(io: sig_io.Io, comptime fmt: []const u8, args: anytype) void {
     stderr.writeStreamingAll(io, msg) catch {};
 }
 
+/// Room for a message that carries everything a step's stderr capture holds. A
+/// message that does not fit is not printed at all.
+const MESSAGE_BUF_SIZE = STDERR_CAPTURE_SIZE + 1024;
+
 /// Write an informational message to stdout.
 pub fn printMsg(io: sig_io.Io, comptime fmt: []const u8, args: anytype) void {
     const stdout = sig_io.File.stdout();
-    var buf: [4096]u8 = undefined;
+    var buf: [MESSAGE_BUF_SIZE]u8 = undefined;
     const msg = sig_fmt.bufPrint(&buf, fmt ++ "\n", args) catch return;
     stdout.writeStreamingAll(io, msg) catch {};
+}
+
+/// Report a failed step with the errors its compiler printed, in one write.
+fn printStepErrors(io: sig_io.Io, kind: []const u8, name: []const u8, captured: []const u8) void {
+    if (captured.len == 0) return;
+    var buf: [MESSAGE_BUF_SIZE]u8 = undefined;
+    const msg = stepErrorsMessage(&buf, kind, name, captured) catch return;
+    sig_io.File.stdout().writeStreamingAll(io, msg) catch {};
+}
+
+fn stepErrorsMessage(buf: *[MESSAGE_BUF_SIZE]u8, kind: []const u8, name: []const u8, captured: []const u8) ![]const u8 {
+    const cut = if (captured.len < STDERR_CAPTURE_SIZE) "" else "\n(there may be more errors: only the first part is shown)";
+    return sig_fmt.bufPrint(buf, "{s} step '{s}' failed:\n{s}{s}\n", .{ kind, name, captured, cut });
+}
+
+test "a step's errors are reported even when they fill the capture" {
+    const S = struct {
+        var buf: [MESSAGE_BUF_SIZE]u8 = undefined;
+        const name: [NAME_BUF_SIZE]u8 = @splat('n');
+        const full: [STDERR_CAPTURE_SIZE]u8 = @splat('e');
+    };
+    const all = try stepErrorsMessage(&S.buf, "compile", &S.name, &S.full);
+    try std.testing.expect(sig_mem.indexOf(u8, all, &S.full) != null);
+    try std.testing.expect(sig_mem.indexOf(u8, all, "only the first part") != null);
+
+    const short = try stepErrorsMessage(&S.buf, "test", "app", "a.sig:1:1: error: x");
+    try std.testing.expectEqualStrings("test step 'app' failed:\na.sig:1:1: error: x\n", short);
 }
 
 /// Print the schedule summary to stdout, including wall-clock time.

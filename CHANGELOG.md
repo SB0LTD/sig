@@ -14,6 +14,9 @@ listed under 0.7.0.
   on a machine with few processors, such as a small CI runner. Its main thread,
   which then generates code too, had a 16 MiB stack. It now has 60 MiB, like the
   other threads. Older versions have the same problem.
+- `sig build` shows a step's errors again when there are very many of them. It
+  printed only that the step had failed. It shows the first 4 KiB and says when
+  there may be more.
 
 ### Added
 - `sig build`: a program can set the stack size of its main thread, with
