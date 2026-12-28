@@ -183,6 +183,7 @@ pub fn generate(
         .returns = false,
         .va_list = undefined,
         .stack_size = 0,
+        .returned_slot = null,
         .stack_align = .@"16",
 
         .live_registers = comptime .initFill(.free),

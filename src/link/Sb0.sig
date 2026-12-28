@@ -997,7 +997,10 @@ fn assembleGlobalAsm(sb0: *Sb0, tid: Zcu.PerThread.Id) Error!void {
             // The label's vaddr = owner.value + offset, fixed up after layout.
             try sb0.global_asm_labels.append(gpa, .{ .si = label_si, .owner = owner, .offset = lbl.offset });
             // Record the alias mapping for export-based nav resolution (0d).
-            try sb0.export_defs.put(gpa, gop.key_ptr.*, label_si);
+            // `export_defs` owns its names, so it gets a copy of its own.
+            const edg = try sb0.export_defs.getOrPut(gpa, lbl.name);
+            if (!edg.found_existing) edg.key_ptr.* = try gpa.dupe(u8, lbl.name);
+            edg.value_ptr.* = label_si;
         }
     }
 }
