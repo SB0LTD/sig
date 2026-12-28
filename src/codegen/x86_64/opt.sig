@@ -128,7 +128,11 @@ fn attempt(cg: *CodeGen, func: *const InternPool.Key.Func, call_info: *const Cod
     var b = try start(cg, call_info, &s, &f, insts);
     const cc = b.cc;
     if (cg.pt.zcu.inliner) |*in| try in.run(&b, func.owner_nav, &s);
-    try opt.optimize(&f, &s);
+    try opt.optimize(&f, &s, .{
+        .bytes = if (cg.mod.optimize_mode == .small) 0 else if (cg.hasFeature(.avx2)) 32 else 16,
+        .mul32 = cg.hasFeature(.sse4_1),
+        .small = cg.hasFeature(.avx2),
+    });
     var saved: u32 = 0;
     for (abi.getCalleePreservedRegs(cc)) |r| if (r.isClass(.general_purpose) and r.enc() != opt.regalloc.rbp) {
         saved |= @as(u32, 1) << @intCast(r.enc());
@@ -270,7 +274,7 @@ pub const Inliner = struct {
         errdefer gpa.free(sl);
         const sy = try gpa.dupe(Sym, b.syms[0..b.nsym]);
         errdefer gpa.free(sy);
-        try opt.optimize(&f, &s);
+        try opt.optimize(&f, &s, .{});
         var cost: u32 = 0;
         for (f.rpo[0..f.nr]) |bb| {
             var v = f.blocks[bb].first;
