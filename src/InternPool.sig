@@ -7903,8 +7903,11 @@ pub fn get(ip: *InternPool, gpa: Allocator, io: Io, tid: Zcu.PerThread.Id, key: 
                 switch (aggregate.storage) {
                     .bytes => |bytes| for (bytes.toSlice(len_including_sentinel, ip)[1..]) |byte|
                         if (byte != bytes.at(0, ip)) break :repeated,
-                    .elems => |elems| for (elems[1..@intCast(len_including_sentinel)]) |elem|
-                        if (elem != elems[0]) break :repeated,
+                    // The elements may come without the sentinel (`"ab" ** 3`), so it is compared by itself.
+                    .elems => |elems| {
+                        for (elems[@min(1, elems.len)..]) |elem| if (elem != elems[0]) break :repeated;
+                        if (sentinel != .none and (elems.len == 0 or sentinel != elems[0])) break :repeated;
+                    },
                     .repeated_elem => {},
                 }
                 const elem = switch (aggregate.storage) {
