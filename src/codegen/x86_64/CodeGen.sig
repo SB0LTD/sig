@@ -667,7 +667,7 @@ pub const MCValue = union(enum) {
 
 const InstTrackingMap = std.array_hash_map.Auto(Air.Inst.Index, InstTracking);
 const ConstTrackingMap = std.array_hash_map.Auto(InternPool.Index, InstTracking);
-const InstTracking = struct {
+pub const InstTracking = struct {
     long: MCValue,
     short: MCValue,
 
@@ -1099,7 +1099,7 @@ pub fn generate(
         );
     }
 
-    function.gen(&file.zir.?, func_zir.inst, &func, call_info.air_arg_count) catch |err| switch (err) {
+    if (!try @import("opt.sig").generate(&function, &func, &call_info)) function.gen(&file.zir.?, func_zir.inst, &func, call_info.air_arg_count) catch |err| switch (err) {
         error.OutOfRegisters => return function.fail("ran out of registers (Zig compiler bug)", .{}),
         else => |e| return e,
     };
@@ -1311,7 +1311,7 @@ fn fmtTracking(self: *CodeGen) std.fmt.Alt(FormatTrackingData, formatTracking) {
     return .{ .data = .{ .self = self } };
 }
 
-fn addInst(self: *CodeGen, inst: Mir.Inst) error{OutOfMemory}!Mir.Inst.Index {
+pub fn addInst(self: *CodeGen, inst: Mir.Inst) error{OutOfMemory}!Mir.Inst.Index {
     const gpa = self.gpa;
     try self.mir_instructions.ensureUnusedCapacity(gpa, 1);
     const result_index: Mir.Inst.Index = @intCast(self.mir_instructions.len);
@@ -1340,7 +1340,7 @@ fn addExtraAssumeCapacity(self: *CodeGen, extra: anytype) u32 {
     return result;
 }
 
-fn addString(cg: *CodeGen, string: []const u8) Allocator.Error!Mir.NullTerminatedString {
+pub fn addString(cg: *CodeGen, string: []const u8) Allocator.Error!Mir.NullTerminatedString {
     try cg.mir_string_bytes.ensureUnusedCapacity(cg.gpa, string.len + 1);
     try cg.mir_strings.ensureUnusedCapacityContext(cg.gpa, 1, .{ .bytes = &cg.mir_string_bytes });
 
@@ -1439,7 +1439,7 @@ fn asmOps(self: *CodeGen, tag: Mir.Inst.FixedTag, ops: [4]Operand) !void {
 }
 
 /// A `cc` of `.z_and_np` clobbers `reg2`!
-fn asmCmovccRegisterRegister(self: *CodeGen, cc: Condition, reg1: Register, reg2: Register) !void {
+pub fn asmCmovccRegisterRegister(self: *CodeGen, cc: Condition, reg1: Register, reg2: Register) !void {
     if (self.hasFeature(.cmov)) _ = try self.addInst(.{
         .tag = switch (cc) {
             else => .cmov,
@@ -1495,7 +1495,7 @@ fn asmCmovccRegisterMemory(self: *CodeGen, cc: Condition, reg: Register, m: Memo
 }
 
 /// A `cc` of `.z_and_np` or `.nz_or_p` clobbers `tmp_reg` and leaves the result in eflags as `.nz`!
-fn asmSetccRegister(self: *CodeGen, cc: Condition, reg: Register, tmp_reg: Register) !void {
+pub fn asmSetccRegister(self: *CodeGen, cc: Condition, reg: Register, tmp_reg: Register) !void {
     _ = try self.addInst(.{
         .tag = switch (cc) {
             else => .set,
@@ -1567,7 +1567,7 @@ fn asmSetccMemory(self: *CodeGen, cc: Condition, m: Memory, tmp_reg: Register) !
     }
 }
 
-fn asmJmpReloc(self: *CodeGen, target: Mir.Inst.Index) !Mir.Inst.Index {
+pub fn asmJmpReloc(self: *CodeGen, target: Mir.Inst.Index) !Mir.Inst.Index {
     return self.addInst(.{
         .tag = .j,
         .ops = .inst,
@@ -1578,7 +1578,7 @@ fn asmJmpReloc(self: *CodeGen, target: Mir.Inst.Index) !Mir.Inst.Index {
     });
 }
 
-fn asmJccReloc(self: *CodeGen, cc: Condition, target: Mir.Inst.Index) !Mir.Inst.Index {
+pub fn asmJccReloc(self: *CodeGen, cc: Condition, target: Mir.Inst.Index) !Mir.Inst.Index {
     return self.addInst(.{
         .tag = switch (cc) {
             else => .j,
@@ -1618,7 +1618,7 @@ fn asmPlaceholder(self: *CodeGen) !Mir.Inst.Index {
     });
 }
 
-fn asmOpOnly(self: *CodeGen, tag: Mir.Inst.FixedTag) !void {
+pub fn asmOpOnly(self: *CodeGen, tag: Mir.Inst.FixedTag) !void {
     _ = try self.addInst(.{
         .tag = tag[1],
         .ops = .none,
@@ -1628,7 +1628,7 @@ fn asmOpOnly(self: *CodeGen, tag: Mir.Inst.FixedTag) !void {
     });
 }
 
-fn asmPseudo(self: *CodeGen, ops: Mir.Inst.Ops) !void {
+pub fn asmPseudo(self: *CodeGen, ops: Mir.Inst.Ops) !void {
     assert(std.mem.startsWith(u8, @tagName(ops), "pseudo_") and
         std.mem.endsWith(u8, @tagName(ops), "_none"));
     _ = try self.addInst(.{
@@ -1638,7 +1638,7 @@ fn asmPseudo(self: *CodeGen, ops: Mir.Inst.Ops) !void {
     });
 }
 
-fn asmPseudoRegister(self: *CodeGen, ops: Mir.Inst.Ops, reg: Register) !void {
+pub fn asmPseudoRegister(self: *CodeGen, ops: Mir.Inst.Ops, reg: Register) !void {
     assert(std.mem.startsWith(u8, @tagName(ops), "pseudo_") and
         std.mem.endsWith(u8, @tagName(ops), "_r"));
     _ = try self.addInst(.{
@@ -1648,7 +1648,7 @@ fn asmPseudoRegister(self: *CodeGen, ops: Mir.Inst.Ops, reg: Register) !void {
     });
 }
 
-fn asmPseudoImmediate(self: *CodeGen, ops: Mir.Inst.Ops, imm: Immediate) !void {
+pub fn asmPseudoImmediate(self: *CodeGen, ops: Mir.Inst.Ops, imm: Immediate) !void {
     assert(std.mem.startsWith(u8, @tagName(ops), "pseudo_") and
         std.mem.endsWith(u8, @tagName(ops), "_i_s"));
     _ = try self.addInst(.{
@@ -1668,7 +1668,7 @@ fn asmPseudoRegisterRegister(self: *CodeGen, ops: Mir.Inst.Ops, reg1: Register, 
     });
 }
 
-fn asmPseudoRegisterImmediate(self: *CodeGen, ops: Mir.Inst.Ops, reg: Register, imm: Immediate) !void {
+pub fn asmPseudoRegisterImmediate(self: *CodeGen, ops: Mir.Inst.Ops, reg: Register, imm: Immediate) !void {
     assert(std.mem.startsWith(u8, @tagName(ops), "pseudo_") and
         std.mem.endsWith(u8, @tagName(ops), "_ri_s"));
     _ = try self.addInst(.{
@@ -1678,7 +1678,7 @@ fn asmPseudoRegisterImmediate(self: *CodeGen, ops: Mir.Inst.Ops, reg: Register, 
     });
 }
 
-fn asmRegister(self: *CodeGen, tag: Mir.Inst.FixedTag, reg: Register) !void {
+pub fn asmRegister(self: *CodeGen, tag: Mir.Inst.FixedTag, reg: Register) !void {
     _ = try self.addInst(.{
         .tag = tag[1],
         .ops = .r,
@@ -1689,7 +1689,7 @@ fn asmRegister(self: *CodeGen, tag: Mir.Inst.FixedTag, reg: Register) !void {
     });
 }
 
-fn asmImmediate(self: *CodeGen, tag: Mir.Inst.FixedTag, imm: Immediate) !void {
+pub fn asmImmediate(self: *CodeGen, tag: Mir.Inst.FixedTag, imm: Immediate) !void {
     _ = try self.addInst(.{
         .tag = tag[1],
         .ops = switch (imm) {
@@ -1765,7 +1765,7 @@ fn asmImmediateImmediate(self: *CodeGen, tag: Mir.Inst.FixedTag, imm1: Immediate
     });
 }
 
-fn asmRegisterRegister(self: *CodeGen, tag: Mir.Inst.FixedTag, reg1: Register, reg2: Register) !void {
+pub fn asmRegisterRegister(self: *CodeGen, tag: Mir.Inst.FixedTag, reg1: Register, reg2: Register) !void {
     _ = try self.addInst(.{
         .tag = tag[1],
         .ops = .rr,
@@ -1777,7 +1777,7 @@ fn asmRegisterRegister(self: *CodeGen, tag: Mir.Inst.FixedTag, reg1: Register, r
     });
 }
 
-fn asmRegisterImmediate(self: *CodeGen, tag: Mir.Inst.FixedTag, reg: Register, imm: Immediate) !void {
+pub fn asmRegisterImmediate(self: *CodeGen, tag: Mir.Inst.FixedTag, reg: Register, imm: Immediate) !void {
     const ops: Mir.Inst.Ops, const i: u32 = switch (imm) {
         .signed => |s| .{ .ri_s, @bitCast(s) },
         .unsigned => |u| if (std.math.cast(u32, u)) |small|
@@ -1797,7 +1797,7 @@ fn asmRegisterImmediate(self: *CodeGen, tag: Mir.Inst.FixedTag, reg: Register, i
     });
 }
 
-fn asmRegisterRegisterRegister(
+pub fn asmRegisterRegisterRegister(
     self: *CodeGen,
     tag: Mir.Inst.FixedTag,
     reg1: Register,
@@ -1837,7 +1837,7 @@ fn asmRegisterRegisterRegisterRegister(
     });
 }
 
-fn asmRegisterRegisterRegisterImmediate(
+pub fn asmRegisterRegisterRegisterImmediate(
     self: *CodeGen,
     tag: Mir.Inst.FixedTag,
     reg1: Register,
@@ -1862,7 +1862,7 @@ fn asmRegisterRegisterRegisterImmediate(
     });
 }
 
-fn asmRegisterRegisterImmediate(
+pub fn asmRegisterRegisterImmediate(
     self: *CodeGen,
     tag: Mir.Inst.FixedTag,
     reg1: Register,
@@ -1889,7 +1889,7 @@ fn asmRegisterRegisterImmediate(
     });
 }
 
-fn asmRegisterRegisterMemory(
+pub fn asmRegisterRegisterMemory(
     self: *CodeGen,
     tag: Mir.Inst.FixedTag,
     reg1: Register,
@@ -1940,7 +1940,7 @@ fn asmMemory(self: *CodeGen, tag: Mir.Inst.FixedTag, m: Memory) !void {
     });
 }
 
-fn asmRegisterMemory(self: *CodeGen, tag: Mir.Inst.FixedTag, reg: Register, m: Memory) !void {
+pub fn asmRegisterMemory(self: *CodeGen, tag: Mir.Inst.FixedTag, reg: Register, m: Memory) !void {
     _ = try self.addInst(.{
         .tag = tag[1],
         .ops = .rm,
@@ -2036,7 +2036,7 @@ fn asmRegisterRegisterMemoryImmediate(
     });
 }
 
-fn asmMemoryRegister(self: *CodeGen, tag: Mir.Inst.FixedTag, m: Memory, reg: Register) !void {
+pub fn asmMemoryRegister(self: *CodeGen, tag: Mir.Inst.FixedTag, m: Memory, reg: Register) !void {
     _ = try self.addInst(.{
         .tag = tag[1],
         .ops = .mr,
@@ -2048,7 +2048,7 @@ fn asmMemoryRegister(self: *CodeGen, tag: Mir.Inst.FixedTag, m: Memory, reg: Reg
     });
 }
 
-fn asmMemoryImmediate(self: *CodeGen, tag: Mir.Inst.FixedTag, m: Memory, imm: Immediate) !void {
+pub fn asmMemoryImmediate(self: *CodeGen, tag: Mir.Inst.FixedTag, m: Memory, imm: Immediate) !void {
     const payload = try self.addExtra(Mir.Imm32{ .imm = switch (imm) {
         .signed => |s| @bitCast(s),
         .unsigned => |u| @intCast(u),
@@ -182688,7 +182688,7 @@ fn lowerValue(cg: *CodeGen, val: Value) Allocator.Error!MCValue {
     };
 }
 
-const CallMCValues = struct {
+pub const CallMCValues = struct {
     args: []MCValue,
     air_arg_count: u32,
     return_value: InstTracking,
@@ -182698,7 +182698,7 @@ const CallMCValues = struct {
     fp_count: u32,
     err_ret_trace_reg: Register,
 
-    fn deinit(self: *CallMCValues, func: *CodeGen) void {
+    pub fn deinit(self: *CallMCValues, func: *CodeGen) void {
         func.gpa.free(self.args);
         self.* = undefined;
     }
@@ -182707,7 +182707,7 @@ const CallMCValues = struct {
 const win64_shadow_space = 8 * 4;
 
 /// Caller must call `CallMCValues.deinit`.
-fn resolveCallingConventionValues(
+pub fn resolveCallingConventionValues(
     cg: *CodeGen,
     fn_info: InternPool.Key.FuncType,
     var_args: []const Type,
@@ -183409,7 +183409,7 @@ fn regBitSize(self: *CodeGen, ty: Type) u64 {
     };
 }
 
-fn hasFeature(cg: *CodeGen, feature: std.Target.x86.Feature) bool {
+pub fn hasFeature(cg: *CodeGen, feature: std.Target.x86.Feature) bool {
     return switch (feature) {
         .@"64bit" => switch (cg.target.cpu.arch) {
             else => unreachable,
@@ -183468,13 +183468,13 @@ fn hasFeature(cg: *CodeGen, feature: std.Target.x86.Feature) bool {
     } orelse cg.target.cpu.has(.x86, feature);
 }
 
-fn typeOf(self: *CodeGen, inst: Air.Inst.Ref) Type {
+pub fn typeOf(self: *CodeGen, inst: Air.Inst.Ref) Type {
     const pt = self.pt;
     const zcu = pt.zcu;
     return self.air.typeOf(inst, &zcu.intern_pool);
 }
 
-fn typeOfIndex(self: *CodeGen, inst: Air.Inst.Index) Type {
+pub fn typeOfIndex(self: *CodeGen, inst: Air.Inst.Index) Type {
     return Temp.typeOf(.{ .index = inst }, self);
 }
 
