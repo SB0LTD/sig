@@ -7,7 +7,7 @@ const sig_build = @import("sig_build");
 const std = @import("std");
 
 const zig_version: std.SemanticVersion = .{ .major = 0, .minor = 18, .patch = 0 };
-const sig_version_string = "0.7.0";
+const sig_version_string = "0.7.1";
 
 fn importEntry(name: []const u8, path: []const u8) sig_build.Import_Entry {
     var entry: sig_build.Import_Entry = .{};
@@ -63,7 +63,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
             importEntry("aro", "lib/compiler/aro/aro.sig"),
             importEntry("std", "lib/std/std.sig"),
         };
-        const compiler = try ctx.addCompileStep(.{
+        var compiler_options: sig_build.Compile_Options = .{
             .source_path = "src/main.sig",
             .output_name = "sig",
             .cache_dir = ctx.cache_dir[0..ctx.cache_dir_len],
@@ -71,7 +71,12 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
             .target = if (has_target) &ctx.target else null,
             .imports = &compiler_imports,
             .compiler_path = "",
-        });
+        };
+        // With few processors the main thread generates code too, so it needs the
+        // stack of a worker thread (thread_stack_size in src/main.sig). The Sig
+        // that runs this build may be one without the option (0.7.0 and older).
+        if (@hasField(sig_build.Compile_Options, "stack_size")) compiler_options.stack_size = 60 << 20;
+        const compiler = try ctx.addCompileStep(compiler_options);
         try ctx.addDependency(compiler, config);
     }
 

@@ -410,6 +410,7 @@ jobs:
 
           # Cross-compile sig for Windows from Linux
           "${SIG}" build-exe \
+            --stack 62914560 \
             --dep build_options --dep aro \
             -Mroot=src/main.sig \
             -Mbuild_options=.build-gen/build_options.sig \

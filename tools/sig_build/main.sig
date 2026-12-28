@@ -192,6 +192,9 @@ pub const Step_Entry = struct {
     /// The target of a compile step, when it has its own; an empty arch = the
     /// build's (Build_Context.stepTarget).
     target: Target_Triple = .{},
+    /// The main thread's stack of a compile step's executable, in bytes; 0 =
+    /// the compiler's default.
+    stack_size: u64 = 0,
 };
 
 pub const Step_Registry = struct {
@@ -230,6 +233,7 @@ pub const Step_Registry = struct {
         entry.runs_compiler = false;
         entry.optimize = null;
         entry.target = .{};
+        entry.stack_size = 0;
         self.count += 1;
 
         return @intCast(idx);
@@ -1305,6 +1309,10 @@ pub const Compile_Options = struct {
     /// with another target than the build's does not get `-Dcpu`, a CPU model
     /// of the build's target, and cannot link object steps.
     target: ?*const Target_Triple = null,
+    /// The stack of the executable's main thread, in bytes, for a program that
+    /// needs more than the compiler's default (16 MiB). Other threads get the
+    /// size they are started with. 0: the default.
+    stack_size: u64 = 0,
     /// Module imports: each entry is a name→path pair to pass as -Mname=path flags.
     imports: []const Import_Entry,
     /// Not used: every step runs the compiler that runs the build.
@@ -1845,6 +1853,28 @@ test "compile step: its own target counts, without -Dcpu and without the build's
     try std.testing.expect(Object_Test.argIndex("-mcpu=x86_64_v3") == null);
     try std.testing.expect(Object_Test.argIndex("-lc") == null); // WASI has no libc
     try std.testing.expectError(error.BufferTooSmall, ctx.linkObject(other, object));
+}
+
+test "compile step: its own stack size is passed on, and without one the default stays" {
+    if (builtin.os.tag == .linux and !builtin.link_libc) return error.SkipZigTest; // see above
+    const ctx = Object_Test.context("");
+    const plain = try ctx.addCompileStep(.{ .source_path = "app.sig", .output_name = "app", .cache_dir = "", .imports = &.{}, .compiler_path = "" });
+    const deep = try ctx.addCompileStep(.{ .source_path = "deep.sig", .output_name = "deep", .cache_dir = "", .stack_size = 60 << 20, .imports = &.{}, .compiler_path = "" });
+
+    Object_Test.cmd = .{};
+    try ctx.buildCompileCommand(plain, "sig", "c", "out", &Object_Test.cmd);
+    try std.testing.expect(Object_Test.argIndex("--stack") == null);
+
+    Object_Test.cmd = .{};
+    try ctx.buildCompileCommand(deep, "sig", "c", "out", &Object_Test.cmd);
+    try std.testing.expectEqualStrings("62914560", Object_Test.cmd.getArg(try Object_Test.expectArg("--stack") + 1));
+
+    // A size does not stay behind in the registry's reused entries.
+    ctx.steps.count = 0;
+    ctx.steps.paths.len = 0;
+    _ = try ctx.addStep("first", "", undefined);
+    const reused = try ctx.addTestStep(.{ .name = "reused", .source_path = "reused.sig", .imports = &.{} });
+    try std.testing.expectEqual(@as(u64, 0), ctx.steps.entries[reused].stack_size);
 }
 
 test "a step's measured memory is kept for its own optimize mode and target" {
@@ -4955,6 +4985,7 @@ pub const Build_Context = struct {
         // Register a step named after the output binary.
         const handle = try self.steps.registerPath(opts.output_name, opts.source_path, &externalCompileStepFn);
         self.steps.entries[handle].optimize = opts.optimize;
+        self.steps.entries[handle].stack_size = opts.stack_size;
         if (opts.target) |target| self.steps.entries[handle].target = target.*;
 
         // Store the source path in the step's desc field as a secondary record
@@ -5297,7 +5328,7 @@ pub const Build_Context = struct {
         var stderr_len: usize = 0;
         const exit_code = try runCommand(&cmd, &stderr_buf, &stderr_len, io);
         if (exit_code != 0) {
-            if (stderr_len > 0) printMsg(io, "object step '{s}' failed:\n{s}", .{ name, stderr_buf[0..stderr_len] });
+            printStepErrors(io, "object", name, stderr_buf[0..stderr_len]);
             return error.BufferTooSmall;
         }
 
@@ -5511,6 +5542,11 @@ pub const Build_Context = struct {
         // step with another target compiles for that target's baseline.
         if (target.eql(&self.target)) try appendCpuArg(cmd, self.wholeBuildCpu());
         if (optBool(&self.options, "strip", false)) try cmd.appendArg("-fstrip");
+        if (entry.stack_size > 0) {
+            var stack_buf: [20]u8 = undefined;
+            try cmd.appendArg("--stack");
+            try cmd.appendArg(std.fmt.bufPrint(&stack_buf, "{d}", .{entry.stack_size}) catch return error.BufferTooSmall);
+        }
 
         // Root imports are exactly those declared on this compile step.
         for (entry.module_deps[0..entry.module_dep_count]) |module_handle| {
@@ -5692,7 +5728,7 @@ pub const Build_Context = struct {
         var stderr_len: usize = 0;
         const exit_code = try runCommand(&cmd, &stderr_buf, &stderr_len, io);
         if (exit_code != 0) {
-            if (stderr_len > 0) printMsg(io, "compile step '{s}' failed:\n{s}", .{ entry.name[0..entry.name_len], stderr_buf[0..stderr_len] });
+            printStepErrors(io, "compile", entry.name[0..entry.name_len], stderr_buf[0..stderr_len]);
             return error.BufferTooSmall;
         }
 
@@ -6125,7 +6161,7 @@ pub const Build_Context = struct {
         const exit_code = try runCommand(&cmd, &stderr_buf, &stderr_len, io);
         printMsg(io, "testStepFn: nested 'sig test' returned exit={d} stderr_len={d}", .{ exit_code, stderr_len });
         if (exit_code != 0) {
-            if (stderr_len > 0) printMsg(io, "test step '{s}' failed:\n{s}", .{ entry.name[0..entry.name_len], stderr_buf[0..stderr_len] });
+            printStepErrors(io, "test", entry.name[0..entry.name_len], stderr_buf[0..stderr_len]);
             return error.BufferTooSmall;
         }
     }
@@ -7615,12 +7651,43 @@ pub fn printError(io: sig_io.Io, comptime fmt: []const u8, args: anytype) void {
     stderr.writeStreamingAll(io, msg) catch {};
 }
 
+/// Room for a message that carries everything a step's stderr capture holds. A
+/// message that does not fit is not printed at all.
+const MESSAGE_BUF_SIZE = STDERR_CAPTURE_SIZE + 1024;
+
 /// Write an informational message to stdout.
 pub fn printMsg(io: sig_io.Io, comptime fmt: []const u8, args: anytype) void {
     const stdout = sig_io.File.stdout();
-    var buf: [4096]u8 = undefined;
+    var buf: [MESSAGE_BUF_SIZE]u8 = undefined;
     const msg = sig_fmt.bufPrint(&buf, fmt ++ "\n", args) catch return;
     stdout.writeStreamingAll(io, msg) catch {};
+}
+
+/// Report a failed step with the errors its compiler printed, in one write.
+fn printStepErrors(io: sig_io.Io, kind: []const u8, name: []const u8, captured: []const u8) void {
+    if (captured.len == 0) return;
+    var buf: [MESSAGE_BUF_SIZE]u8 = undefined;
+    const msg = stepErrorsMessage(&buf, kind, name, captured) catch return;
+    sig_io.File.stdout().writeStreamingAll(io, msg) catch {};
+}
+
+fn stepErrorsMessage(buf: *[MESSAGE_BUF_SIZE]u8, kind: []const u8, name: []const u8, captured: []const u8) ![]const u8 {
+    const cut = if (captured.len < STDERR_CAPTURE_SIZE) "" else "\n(there may be more errors: only the first part is shown)";
+    return sig_fmt.bufPrint(buf, "{s} step '{s}' failed:\n{s}{s}\n", .{ kind, name, captured, cut });
+}
+
+test "a step's errors are reported even when they fill the capture" {
+    const S = struct {
+        var buf: [MESSAGE_BUF_SIZE]u8 = undefined;
+        const name: [NAME_BUF_SIZE]u8 = @splat('n');
+        const full: [STDERR_CAPTURE_SIZE]u8 = @splat('e');
+    };
+    const all = try stepErrorsMessage(&S.buf, "compile", &S.name, &S.full);
+    try std.testing.expect(sig_mem.indexOf(u8, all, &S.full) != null);
+    try std.testing.expect(sig_mem.indexOf(u8, all, "only the first part") != null);
+
+    const short = try stepErrorsMessage(&S.buf, "test", "app", "a.sig:1:1: error: x");
+    try std.testing.expectEqualStrings("test step 'app' failed:\na.sig:1:1: error: x\n", short);
 }
 
 /// Print the schedule summary to stdout, including wall-clock time.
