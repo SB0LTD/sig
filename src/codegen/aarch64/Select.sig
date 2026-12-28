@@ -6122,7 +6122,13 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
             if (isel.live_values.fetchRemove(air.inst_index)) |dst_vi| unused: {
                 defer dst_vi.value.deref(isel);
                 const ty = isel.air.typeOf(un_op, ip);
-                const bits = if (ty.isAbiInt(zcu)) ty.intInfo(zcu).bits else 0;
+                const info: std.lang.Type.Int = if (ty.toIntern() == .bool_type)
+                    .{ .signedness = .unsigned, .bits = 1 }
+                else if (ty.isAbiInt(zcu))
+                    ty.intInfo(zcu)
+                else
+                    .{ .signedness = .unsigned, .bits = 0 };
+                const bits = info.bits;
                 if (bits == 0 or bits > 64 or bits == 8 * ty.abiSize(zcu)) {
                     try dst_vi.value.move(isel, un_op);
                     break :unused;
@@ -6138,7 +6144,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                 };
                 const dst_reg = if (bits <= 32) dst_ra.w() else dst_ra.x();
                 const src_reg = if (bits <= 32) src_mat.ra.w() else src_mat.ra.x();
-                try isel.emit(switch (ty.intInfo(zcu).signedness) {
+                try isel.emit(switch (info.signedness) {
                     .signed => .sbfm(dst_reg, src_reg, mask),
                     .unsigned => .ubfm(dst_reg, src_reg, mask),
                 });
@@ -6249,6 +6255,12 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                     const ptr_mat = try ptr_vi.matReg(isel);
                     _ = try dst_vi.value.load(isel, ty_op.ty, ptr_mat.ra, .{
                         .@"volatile" = ptr_info.flags.is_volatile,
+                        // A store to one field of a bitpack container keeps the bits above the container
+                        // as they were, and those are stray when it started out undefined.
+                        .wrap = switch (loaded_ty.zigTypeTag(zcu)) {
+                            .@"struct", .@"union" => if (loaded_ty.isAbiInt(zcu)) loaded_ty.intInfo(zcu) else null,
+                            else => null,
+                        },
                     });
                     try ptr_mat.finish(isel);
                 } else {
@@ -6420,7 +6432,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
             };
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
-        .store, .store_safe, .atomic_store_unordered => {
+        .store, .store_safe, .atomic_store_unordered => |air_tag| {
             const bin_op = air.data(air.inst_index).bin_op;
             const ptr_ty = isel.air.typeOf(bin_op.lhs, ip);
             const ptr_info = ptr_ty.ptrInfo(zcu);
@@ -6431,8 +6443,30 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                 break :air_tag if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
             }
             if (ptr_info.packed_offset.host_size > 0) return isel.fail("packed store", .{});
-            if (bin_op.rhs.toInterned()) |rhs_val| if (ip.isUndef(rhs_val))
+            if (bin_op.rhs.toInterned()) |rhs_val| if (ip.isUndef(rhs_val)) {
+                const undef_size = isel.air.typeOf(bin_op.rhs, ip).abiSize(zcu);
+                if (air_tag == .store_safe and undef_size != 0) {
+                    // Undefined memory reads as 0xaa in the safe modes.
+                    try call.prepareReturn(isel);
+                    try call.finishReturn(isel);
+
+                    try call.prepareCallee(isel);
+                    try isel.global_relocs.append(gpa, .{
+                        .name = "memset",
+                        .reloc = .{ .label = @intCast(isel.instructions.items.len) },
+                    });
+                    try isel.emit(.bl(0));
+                    try call.finishCallee(isel);
+
+                    try call.prepareParams(isel);
+                    const undef_ptr_vi = try isel.use(bin_op.lhs);
+                    try isel.movImmediate(.x2, undef_size);
+                    try isel.movImmediate(.w1, 0xaa);
+                    try call.paramLiveOut(isel, undef_ptr_vi, .r0);
+                    try call.finishParams(isel);
+                }
                 break :air_tag if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
+            };
 
             const src_vi = try isel.use(bin_op.rhs);
             const size = src_vi.size(isel);
@@ -6933,26 +6967,26 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
         .optional_payload_ptr_set => {
-            if (isel.live_values.fetchRemove(air.inst_index)) |payload_ptr_vi| {
-                defer payload_ptr_vi.value.deref(isel);
-                const ty_op = air.data(air.inst_index).ty_op;
-                const opt_ty = isel.air.typeOf(ty_op.operand, ip).childType(zcu);
-                if (!opt_ty.optionalReprIsPayload(zcu)) {
-                    const opt_ptr_vi = try isel.use(ty_op.operand);
-                    const opt_ptr_mat = try opt_ptr_vi.matReg(isel);
-                    const has_value_ra = try isel.allocIntReg();
-                    defer isel.freeReg(has_value_ra);
-                    try isel.storeReg(
-                        has_value_ra,
-                        1,
-                        opt_ptr_mat.ra,
-                        opt_ty.optionalChild(zcu).abiSize(zcu),
-                    );
-                    try opt_ptr_mat.finish(isel);
-                    try isel.emit(.movz(has_value_ra.w(), 1, .{ .lsl = .@"0" }));
-                }
-                try payload_ptr_vi.value.move(isel, ty_op.operand);
+            // The flag is set even when nobody uses the pointer (a payload without bits).
+            const payload_ptr_vi = isel.live_values.fetchRemove(air.inst_index);
+            defer if (payload_ptr_vi) |vi| vi.value.deref(isel);
+            const ty_op = air.data(air.inst_index).ty_op;
+            const opt_ty = isel.air.typeOf(ty_op.operand, ip).childType(zcu);
+            if (!opt_ty.optionalReprIsPayload(zcu)) {
+                const opt_ptr_vi = try isel.use(ty_op.operand);
+                const opt_ptr_mat = try opt_ptr_vi.matReg(isel);
+                const has_value_ra = try isel.allocIntReg();
+                defer isel.freeReg(has_value_ra);
+                try isel.storeReg(
+                    has_value_ra,
+                    1,
+                    opt_ptr_mat.ra,
+                    opt_ty.optionalChild(zcu).abiSize(zcu),
+                );
+                try opt_ptr_mat.finish(isel);
+                try isel.emit(.movz(has_value_ra.w(), 1, .{ .lsl = .@"0" }));
             }
+            if (payload_ptr_vi) |vi| try vi.value.move(isel, ty_op.operand);
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
         .wrap_optional => {
@@ -7074,32 +7108,26 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
         .errunion_payload_ptr_set => {
-            if (isel.live_values.fetchRemove(air.inst_index)) |payload_ptr_vi| unused: {
-                defer payload_ptr_vi.value.deref(isel);
-                const ty_op = air.data(air.inst_index).ty_op;
-                const payload_ty = ty_op.ty.childType(zcu);
-                const error_union_ty = isel.air.typeOf(ty_op.operand, ip).childType(zcu);
-                const error_set_size = error_union_ty.errorUnionSet(zcu).abiSize(zcu);
-                const error_union_ptr_vi = try isel.use(ty_op.operand);
-                const error_union_ptr_mat = try error_union_ptr_vi.matReg(isel);
-                if (error_set_size > 0) try isel.storeReg(
-                    .zr,
-                    error_set_size,
-                    error_union_ptr_mat.ra,
-                    codegen.errUnionErrorOffset(payload_ty, zcu),
-                );
-                switch (codegen.errUnionPayloadOffset(payload_ty, zcu)) {
-                    0 => {
-                        try error_union_ptr_mat.finish(isel);
-                        try payload_ptr_vi.value.move(isel, ty_op.operand);
-                    },
-                    else => |payload_offset| {
-                        const payload_ptr_ra = try payload_ptr_vi.value.defReg(isel) orelse break :unused;
-                        try isel.addOffset(.add, payload_ptr_ra, error_union_ptr_mat.ra, payload_offset);
-                        try error_union_ptr_mat.finish(isel);
-                    },
-                }
-            }
+            // The error is cleared even when nobody uses the pointer (a payload without bits).
+            const payload_ptr_vi = isel.live_values.fetchRemove(air.inst_index);
+            defer if (payload_ptr_vi) |vi| vi.value.deref(isel);
+            const ty_op = air.data(air.inst_index).ty_op;
+            const error_union_ty = isel.air.typeOf(ty_op.operand, ip).childType(zcu);
+            const payload_ty = error_union_ty.errorUnionPayload(zcu);
+            const payload_offset = codegen.errUnionPayloadOffset(payload_ty, zcu);
+            const error_set_size = error_union_ty.errorUnionSet(zcu).abiSize(zcu);
+            const error_union_ptr_vi = try isel.use(ty_op.operand);
+            const error_union_ptr_mat = try error_union_ptr_vi.matReg(isel);
+            if (error_set_size > 0) try isel.storeReg(
+                .zr,
+                error_set_size,
+                error_union_ptr_mat.ra,
+                codegen.errUnionErrorOffset(payload_ty, zcu),
+            );
+            if (payload_offset != 0) if (payload_ptr_vi) |vi| if (try vi.value.defReg(isel)) |payload_ptr_ra|
+                try isel.addOffset(.add, payload_ptr_ra, error_union_ptr_mat.ra, payload_offset);
+            try error_union_ptr_mat.finish(isel);
+            if (payload_offset == 0) if (payload_ptr_vi) |vi| try vi.value.move(isel, ty_op.operand);
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
         .wrap_errunion_payload => {

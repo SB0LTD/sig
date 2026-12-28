@@ -41,6 +41,9 @@ Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both
   errors and `?void`, `switch` on a pointer or on the smallest `i64`, unions without
   payload made from their tag, constant extern structs with function pointers, and
   atomics on `f16`, `f32`, `f64` and integers of odd widths.
+- ARM64 without LLVM: `undefined` is written as 0xaa bytes in the safe modes, `@freeze`
+  of a `bool` gives a `bool`, a success stored in an error union whose payload has no bits
+  is stored, and `bitpack` values that started out undefined compare by their own bits.
 - ARM64 without LLVM: float `@mod` could overwrite values that live across it, and gave wrong results for `f16`; `<<|` by 32 or 64 bits and more did not saturate, and shift amounts of more than 64 bits did not compile; `@cVaArg` of `f16` and `f32` read the wrong bits; a 16-byte union without a tag and a one-element vector of `f128` crashed the compiler.
 - Windows without LLVM: `@mod` of `f128`, and of vectors of `f80`, passed wrong arguments.
 - Without LLVM, a function on x86-64 that ends in `unreachable` could crash the compiler.
