@@ -7,7 +7,7 @@ Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both
 ## [Unreleased]
 
 ### Added
-- An optimizer of our own for x86-64, written in Sig and free of allocators. It
+- An optimizer of our own for x86-64 and ARM64 (SB0), written in Sig and free of allocators. It
   lives in zpm (`src/opt`), and release builds take it from the commit in
   `ci/zpm.commit`. Release programs built with `-fno-llvm` use it: inlining,
   values in registers, repeated work removed, loops over arrays on vectors. LLVM
@@ -15,6 +15,8 @@ Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both
   covers atomics, integers up to 128 bits and thread-local variables.
 
 ### Fixed
+- Byte swaps of odd-sized integers used a shift amount of the wrong type inside the
+  compiler, which a compiler built with checks rejected.
 - The aarch64 backend (SB0) accepts asm inputs that share an output's register
   (`"0"`). std.crypto uses them since 0.7.0 and did not compile without them.
 - The aarch64 backend keeps a value alive in a loop when only an asm input in

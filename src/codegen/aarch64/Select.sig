@@ -107,6 +107,48 @@ pub const Loop = struct {
     }
 };
 
+/// Nothing selected yet; what types say about arguments can be asked.
+pub fn forTypes(pt: Zcu.PerThread, air: *const Air, nav: InternPool.Nav.Index, target: *const std.Target) Select {
+    return .{
+        .pt = pt,
+        .target = target,
+        .air = air.*,
+        .nav_index = nav,
+
+        .def_order = .empty,
+        .blocks = .empty,
+        .loops = .empty,
+        .active_loops = .empty,
+        .loop_live = .{
+            .set = .empty,
+            .list = .empty,
+        },
+        .dom_start = 0,
+        .dom_len = 0,
+        .dom = .empty,
+
+        .saved_registers = .empty,
+        .instructions = .empty,
+        .literals = .empty,
+        .nav_relocs = .empty,
+        .uav_relocs = .empty,
+        .lazy_relocs = .empty,
+        .global_relocs = .empty,
+        .literal_relocs = .empty,
+        .owned_reloc_names = .empty,
+
+        .returns = false,
+        .va_list = undefined,
+        .stack_size = 0,
+        .returned_slot = null,
+        .stack_align = .@"16",
+
+        .live_registers = comptime .initFill(.free),
+        .live_values = .empty,
+        .values = .empty,
+    };
+}
+
 pub fn deinit(isel: *Select) void {
     const gpa = isel.pt.zcu.gpa;
 
@@ -9540,7 +9582,7 @@ fn atomic128Call(isel: *Select, name: [*:0]const u8, ret_vi: ?Value.Index, ret_t
             .pair => |arg| {
                 const vi = try isel.use(arg.ref);
                 const ty = isel.air.typeOf(arg.ref, ip);
-                const hi_ra: Register.Alias = @enumFromInt(@intFromEnum(arg.lo) + 1);
+                const hi_ra: Register.Alias = @fromBackingInt(@intCast(@backingInt(arg.lo) + 1));
                 var hi_it = vi.field(ty, 8, 8);
                 try call.paramLiveOut(isel, (try hi_it.only(isel)).?, hi_ra);
                 var lo_it = vi.field(ty, 0, 8);
@@ -9779,18 +9821,15 @@ fn atomicIntCmpxchg(isel: *Select, inst: Air.Inst.Index, optional_ty: ZigType, c
     if (payload_repr) if (result_ra) |ra| try isel.emit(.movz(operand.register(ra), 0, .{ .lsl = .@"0" }));
     const branch_on_status = isel.instructions.items.len;
     try isel.emit(.cbnz(status_ra.w(), if (strong) 0 else @intCast((branch_on_status + 1 - failure) * 4)));
-    try isel.emit(.storeAtomicSingle(operand.size, operand.register(replacement.ra), address.ra.x(),
-        atomicRelease(cmpxchg.successOrder()), status_ra.w()));
+    try isel.emit(.storeAtomicSingle(operand.size, operand.register(replacement.ra), address.ra.x(), atomicRelease(cmpxchg.successOrder()), status_ra.w()));
     try isel.emit(.@"b."(.ne, @intCast((isel.instructions.items.len + 1 - mismatch) * 4)));
     try isel.emit(.subs(operand.register(.zr), loaded, switch (operand.size) {
         .byte => .{ .extended_register = .{ .register = expected_reg, .extend = .{ .uxtb = 0 } } },
         .halfword => .{ .extended_register = .{ .register = expected_reg, .extend = .{ .uxth = 0 } } },
         .word, .doubleword => .{ .register = expected_reg },
     }));
-    try isel.emit(.loadAtomicSingle(operand.size, loaded, address.ra.x(),
-        atomicAcquire(cmpxchg.successOrder()) or atomicAcquire(cmpxchg.failureOrder()), true));
-    if (strong) isel.instructions.items[branch_on_status] = .cbnz(status_ra.w(),
-        -@as(i21, @intCast((isel.instructions.items.len - branch_on_status - 1) * 4)));
+    try isel.emit(.loadAtomicSingle(operand.size, loaded, address.ra.x(), atomicAcquire(cmpxchg.successOrder()) or atomicAcquire(cmpxchg.failureOrder()), true));
+    if (strong) isel.instructions.items[branch_on_status] = .cbnz(status_ra.w(), -@as(i21, @intCast((isel.instructions.items.len - branch_on_status - 1) * 4)));
     try replacement.finish(isel);
     try expected.finish(isel);
     try address.finish(isel);
@@ -10146,7 +10185,7 @@ fn wideCompare(
         .{ .address = rhs },
         .{ .imm = ty.intInfo(isel.pt.zcu).bits },
         .{ .imm = isel.wideSigned(ty) },
-        .{ .imm = @intFromEnum(op) },
+        .{ .imm = @backingInt(op) },
     });
 }
 

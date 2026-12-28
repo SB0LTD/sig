@@ -357,7 +357,7 @@ cur_analysis_timer: ?Compilation.Timer,
 
 codegen_task_pool: CodegenTaskPool,
 /// Set when functions wait for each other's bodies before code is generated.
-inliner: if (have_optimizer) ?@import("codegen/x86_64/opt.sig").Inliner else ?noreturn = null,
+inliner: if (have_optimizer) ?@import("codegen/opt.sig").Inliner else ?noreturn = null,
 
 generation: u32,
 

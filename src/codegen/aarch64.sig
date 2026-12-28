@@ -6,138 +6,181 @@ pub const Mir = @import("aarch64/Mir.sig");
 pub const Select = @import("aarch64/Select.sig");
 
 pub fn legalizeFeatures(_: *const std.Target) *const Air.Legalize.Features {
-    return comptime &.initMany(&.{
-        .expand_bit_cast_safe,
-        .expand_array_splat,
-        .expand_array_to_vector,
-        // Integer div_ceil is not selected directly; expand it to trunc-div +
-        // remainder adjustment, which the backend does lower.
-        .expand_div_ceil,
-        .expand_div_ceil_optimized,
-        // Expand packed loads/stores to plain load/shr/truncate (and
-        // load/mask/or/shl for stores). AArch64 is little-endian, matching this
-        // expansion's assumption. This keeps the backend off the >64-bit packed
-        // path (which otherwise pulls in unsupported non-power-of-two byte_swap
-        // via std readPackedInt for f80/f128).
-        .expand_packed_load,
-        .expand_packed_store,
-        // Bitpack initialisers become shifts and ors on the backing integer.
-        .expand_packed_aggregate_init,
-        // Instruction selection only reverses byte order for integers up to 64
-        // bits. Expand wider scalar byte_swap (e.g. u72/u120 reached via std
-        // readPackedInt for f80/f128) into byte-wise shr/trunc/int_cast/shl/or.
-        .expand_byte_swap,
-        // Checked multiplication is selected as `mul_with_overflow` plus a panic call:
-        // the backend has no fused signed or wide `mul_safe`.
-        .expand_mul_safe,
-        // `@shlWithOverflow` of scalars is `shl`, `shr` and a comparison.
-        .expand_shl_with_overflow,
-        // There is no lazy table of enum names for this target: `@tagName` is a compare chain.
-        .expand_tag_name,
-        // `@memset` of elements that are not 1, 2, 4 or 8 bytes is a loop of element stores.
-        .expand_memset_elem,
-        // `@intCast` with a safety check between integers wider than 64 bits (compiler_rt's
-        // f80/f128 helpers in safe modes) is a range comparison, a panic and a plain `int_cast`.
-        .expand_wide_int_cast_safe,
+    return &all_features;
+}
 
-        // Vectors: every operation is a loop over the elements, which this backend reads and writes
-        // with `legalize_vec_elem_val` and `legalize_vec_store_elem`. Vector values themselves move,
-        // load, store and pass in registers (8 and 16 byte vectors in SIMD registers, as AAPCS64
-        // short vectors) or memory; `@splat` is an `aggregate_init`.
-        .expand_vector_splat,
-        .reduce_one_elem_to_bit_cast,
-        .splat_one_elem_to_bit_cast,
+/// The optimizer takes vectors whole; `generate` splits them where it does not.
+pub fn keepsVectors(zcu: *Zcu, nav: InternPool.Nav.Index) bool {
+    if (!Zcu.have_optimizer) return false;
+    if (zcu.comp.environ_map.get("SIG_OPTIMIZER")) |x| if (std.mem.eql(u8, x, "off")) return false;
+    return @import("opt.sig").Inliner.usable(zcu.navFileScope(nav).mod.?);
+}
+pub const vector_features: *const Air.Legalize.Features = features: {
+    var set = all_features;
+    for ([_]Air.Legalize.Feature{
         .scalarize_add,
-        .scalarize_add_safe,
         .scalarize_add_optimized,
         .scalarize_add_wrap,
-        .scalarize_add_sat,
         .scalarize_sub,
-        .scalarize_sub_safe,
         .scalarize_sub_optimized,
         .scalarize_sub_wrap,
-        .scalarize_sub_sat,
         .scalarize_mul,
         .scalarize_mul_optimized,
         .scalarize_mul_wrap,
-        .scalarize_mul_sat,
         .scalarize_div_float,
         .scalarize_div_float_optimized,
-        .scalarize_div_trunc,
-        .scalarize_div_trunc_optimized,
-        .scalarize_div_floor,
-        .scalarize_div_floor_optimized,
-        .scalarize_div_exact,
-        .scalarize_div_exact_optimized,
-        .scalarize_rem,
-        .scalarize_rem_optimized,
-        .scalarize_mod,
-        .scalarize_mod_optimized,
         .scalarize_max,
         .scalarize_min,
-        .scalarize_add_with_overflow,
-        .scalarize_sub_with_overflow,
-        .scalarize_mul_with_overflow,
-        .scalarize_shl_with_overflow,
         .scalarize_bit_and,
         .scalarize_bit_or,
-        .scalarize_shr,
-        .scalarize_shr_exact,
-        .scalarize_shl,
-        .scalarize_shl_exact,
-        .scalarize_shl_sat,
         .scalarize_xor,
         .scalarize_not,
-        .scalarize_ptr_cast,
-        .scalarize_ptr_from_int,
-        .scalarize_int_from_ptr,
-        .scalarize_clz,
-        .scalarize_ctz,
-        .scalarize_popcount,
-        .scalarize_byte_swap,
-        .scalarize_bit_reverse,
         .scalarize_sqrt,
-        .scalarize_sin,
-        .scalarize_cos,
-        .scalarize_tan,
-        .scalarize_exp,
-        .scalarize_exp2,
-        .scalarize_log,
-        .scalarize_log2,
-        .scalarize_log10,
         .scalarize_abs,
         .scalarize_floor,
         .scalarize_ceil,
-        .scalarize_round,
         .scalarize_trunc_float,
         .scalarize_neg,
         .scalarize_neg_optimized,
-        .scalarize_cmp_vector,
-        .scalarize_cmp_vector_optimized,
-        .scalarize_fptrunc,
-        .scalarize_fpext,
-        .scalarize_int_cast,
-        .scalarize_int_cast_safe,
-        .scalarize_trunc,
-        .scalarize_int_from_float,
-        .scalarize_int_from_float_optimized,
-        .scalarize_int_from_float_safe,
-        .scalarize_int_from_float_optimized_safe,
-        .scalarize_float_from_int,
         .scalarize_reduce,
         .scalarize_reduce_optimized,
-        .scalarize_shuffle_one,
-        .scalarize_shuffle_two,
-        .scalarize_select,
         .scalarize_mul_add,
-    });
-}
+    }) |x| set.remove(x);
+    const final = set;
+    break :features &final;
+};
+
+const all_features: Air.Legalize.Features = .initMany(&.{
+    .expand_bit_cast_safe,
+    .expand_array_splat,
+    .expand_array_to_vector,
+    // Integer div_ceil is not selected directly; expand it to trunc-div +
+    // remainder adjustment, which the backend does lower.
+    .expand_div_ceil,
+    .expand_div_ceil_optimized,
+    // Expand packed loads/stores to plain load/shr/truncate (and
+    // load/mask/or/shl for stores). AArch64 is little-endian, matching this
+    // expansion's assumption. This keeps the backend off the >64-bit packed
+    // path (which otherwise pulls in unsupported non-power-of-two byte_swap
+    // via std readPackedInt for f80/f128).
+    .expand_packed_load,
+    .expand_packed_store,
+    // Bitpack initialisers become shifts and ors on the backing integer.
+    .expand_packed_aggregate_init,
+    // Instruction selection only reverses byte order for integers up to 64
+    // bits. Expand wider scalar byte_swap (e.g. u72/u120 reached via std
+    // readPackedInt for f80/f128) into byte-wise shr/trunc/int_cast/shl/or.
+    .expand_byte_swap,
+    // Checked multiplication is selected as `mul_with_overflow` plus a panic call:
+    // the backend has no fused signed or wide `mul_safe`.
+    .expand_mul_safe,
+    // `@shlWithOverflow` of scalars is `shl`, `shr` and a comparison.
+    .expand_shl_with_overflow,
+    // There is no lazy table of enum names for this target: `@tagName` is a compare chain.
+    .expand_tag_name,
+    // `@memset` of elements that are not 1, 2, 4 or 8 bytes is a loop of element stores.
+    .expand_memset_elem,
+    // `@intCast` with a safety check between integers wider than 64 bits (compiler_rt's
+    // f80/f128 helpers in safe modes) is a range comparison, a panic and a plain `int_cast`.
+    .expand_wide_int_cast_safe,
+
+    // Vectors: every operation is a loop over the elements, which this backend reads and writes
+    // with `legalize_vec_elem_val` and `legalize_vec_store_elem`. Vector values themselves move,
+    // load, store and pass in registers (8 and 16 byte vectors in SIMD registers, as AAPCS64
+    // short vectors) or memory; `@splat` is an `aggregate_init`.
+    .expand_vector_splat,
+    .reduce_one_elem_to_bit_cast,
+    .splat_one_elem_to_bit_cast,
+    .scalarize_add,
+    .scalarize_add_safe,
+    .scalarize_add_optimized,
+    .scalarize_add_wrap,
+    .scalarize_add_sat,
+    .scalarize_sub,
+    .scalarize_sub_safe,
+    .scalarize_sub_optimized,
+    .scalarize_sub_wrap,
+    .scalarize_sub_sat,
+    .scalarize_mul,
+    .scalarize_mul_optimized,
+    .scalarize_mul_wrap,
+    .scalarize_mul_sat,
+    .scalarize_div_float,
+    .scalarize_div_float_optimized,
+    .scalarize_div_trunc,
+    .scalarize_div_trunc_optimized,
+    .scalarize_div_floor,
+    .scalarize_div_floor_optimized,
+    .scalarize_div_exact,
+    .scalarize_div_exact_optimized,
+    .scalarize_rem,
+    .scalarize_rem_optimized,
+    .scalarize_mod,
+    .scalarize_mod_optimized,
+    .scalarize_max,
+    .scalarize_min,
+    .scalarize_add_with_overflow,
+    .scalarize_sub_with_overflow,
+    .scalarize_mul_with_overflow,
+    .scalarize_shl_with_overflow,
+    .scalarize_bit_and,
+    .scalarize_bit_or,
+    .scalarize_shr,
+    .scalarize_shr_exact,
+    .scalarize_shl,
+    .scalarize_shl_exact,
+    .scalarize_shl_sat,
+    .scalarize_xor,
+    .scalarize_not,
+    .scalarize_ptr_cast,
+    .scalarize_ptr_from_int,
+    .scalarize_int_from_ptr,
+    .scalarize_clz,
+    .scalarize_ctz,
+    .scalarize_popcount,
+    .scalarize_byte_swap,
+    .scalarize_bit_reverse,
+    .scalarize_sqrt,
+    .scalarize_sin,
+    .scalarize_cos,
+    .scalarize_tan,
+    .scalarize_exp,
+    .scalarize_exp2,
+    .scalarize_log,
+    .scalarize_log2,
+    .scalarize_log10,
+    .scalarize_abs,
+    .scalarize_floor,
+    .scalarize_ceil,
+    .scalarize_round,
+    .scalarize_trunc_float,
+    .scalarize_neg,
+    .scalarize_neg_optimized,
+    .scalarize_cmp_vector,
+    .scalarize_cmp_vector_optimized,
+    .scalarize_fptrunc,
+    .scalarize_fpext,
+    .scalarize_int_cast,
+    .scalarize_int_cast_safe,
+    .scalarize_trunc,
+    .scalarize_int_from_float,
+    .scalarize_int_from_float_optimized,
+    .scalarize_int_from_float_safe,
+    .scalarize_int_from_float_optimized_safe,
+    .scalarize_float_from_int,
+    .scalarize_reduce,
+    .scalarize_reduce_optimized,
+    .scalarize_shuffle_one,
+    .scalarize_shuffle_two,
+    .scalarize_select,
+    .scalarize_mul_add,
+});
 
 pub fn generate(
     _: *link.File,
     pt: Zcu.PerThread,
     func_index: InternPool.Index,
-    air: *const Air,
+    whole: *const Air,
     liveness: *const ?Air.Liveness,
 ) !Mir {
     const zcu = pt.zcu;
@@ -149,47 +192,22 @@ pub fn generate(
     const named_params_len = file.zir.?.getParamBody(func_zir.inst).len;
     const func_type = ip.indexToKey(func.ty).func_type;
     assert(liveness.* == null);
+    var split: ?Air = null;
+    defer if (split) |*x| x.deinit(gpa);
+    const air = air: {
+        if (!keepsVectors(zcu, func.owner_nav)) break :air whole;
+        const opt = @import("aarch64/opt.sig");
+        if (try opt.generate(pt, func_index, whole)) |mir| return mir;
+        split = .{ .instructions = (try whole.instructions.toMultiArrayList().clone(gpa)).slice(), .extra = try whole.extra.clone(gpa) };
+        try split.?.legalize(pt, &all_features);
+        // Nothing was a vector: it would be refused again.
+        if (split.?.instructions.len != whole.instructions.len) if (try opt.generate(pt, func_index, &split.?)) |mir| return mir;
+        break :air &split.?;
+    };
 
     const mod = zcu.navFileScope(func.owner_nav).mod.?;
     encoding.current_function = ip.getNav(func.owner_nav).fqn.toSlice(ip);
-    var isel: Select = .{
-        .pt = pt,
-        .target = &mod.resolved_target.result,
-        .air = air.*,
-        .nav_index = zcu.funcInfo(func_index).owner_nav,
-
-        .def_order = .empty,
-        .blocks = .empty,
-        .loops = .empty,
-        .active_loops = .empty,
-        .loop_live = .{
-            .set = .empty,
-            .list = .empty,
-        },
-        .dom_start = 0,
-        .dom_len = 0,
-        .dom = .empty,
-
-        .saved_registers = .empty,
-        .instructions = .empty,
-        .literals = .empty,
-        .nav_relocs = .empty,
-        .uav_relocs = .empty,
-        .lazy_relocs = .empty,
-        .global_relocs = .empty,
-        .literal_relocs = .empty,
-        .owned_reloc_names = .empty,
-
-        .returns = false,
-        .va_list = undefined,
-        .stack_size = 0,
-        .returned_slot = null,
-        .stack_align = .@"16",
-
-        .live_registers = comptime .initFill(.free),
-        .live_values = .empty,
-        .values = .empty,
-    };
+    var isel: Select = .forTypes(pt, air, func.owner_nav, &mod.resolved_target.result);
     defer isel.deinit();
     const is_sysv = !isel.target.os.tag.isDarwin() and isel.target.os.tag != .windows;
     const is_sysv_var_args = is_sysv and func_type.is_var_args;

@@ -3013,9 +3013,8 @@ fn byteSwapBlockPayload(l: *Legalize, orig_inst: Air.Inst.Index) Error!Air.Inst.
     // preserves the type), so no leading bit_cast is required.
 
     const u8_ty: Type = .u8;
-    // Shift amounts must be an unsigned integer wide enough to hold values up to
-    // bits-1; an unsigned integer of the same bit width as the operand always is.
-    const shift_ty = try pt.intType(.unsigned, int_info.bits);
+    // The type of shift amounts of an integer this wide.
+    const shift_ty = try pt.intType(.unsigned, std.math.log2_int_ceil(u16, int_info.bits));
 
     // Per byte: shr, trunc, int_cast, shl_exact = 4 instructions. Plus (nbytes - 1)
     // bit_or reductions and one terminating br.

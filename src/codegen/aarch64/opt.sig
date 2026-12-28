@@ -1,0 +1,278 @@
+//! Release builds without LLVM: the machine code of zpm's optimizer (`sig_opt`) becomes `Mir`, so
+//! linking and relocations work as they do for all code. The translation to the optimizer's form
+//! is ../opt.sig.
+
+const std = @import("std");
+const opt = @import("sig_opt");
+const front = @import("../opt.sig");
+const Air = @import("../../Air.sig");
+const Zcu = @import("../../Zcu.sig");
+const InternPool = @import("../../InternPool.sig");
+const Module = @import("../../Module.sig");
+const Type = @import("../../Type.sig");
+const link = @import("../../link.sig");
+const Mir = @import("Mir.sig");
+const Select = @import("Select.sig");
+const Instruction = @import("encoding.sig").Instruction;
+
+const ir = opt.ir;
+const arm64 = opt.arm64;
+const Ty = ir.Ty;
+const none = ir.none;
+const no = front.no;
+const Error = front.Error;
+
+fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air: Air, liveness: Air.Liveness, abi: *Abi) front.Ctx {
+    return .{
+        .gpa = pt.zcu.gpa,
+        .pt = pt,
+        .air = air,
+        .liveness = liveness,
+        .mod = mod,
+        .target = &mod.resolved_target.result,
+        .fn_type = .fromInterned(func_ty),
+        .can = .{ .mul32 = true, .small = true, .round = true, .fma = true, .clz = true, .ctz = true, .popcnt = true },
+        .arch = .{ .aarch64 = abi },
+    };
+}
+
+/// The function's code, or null when it has to go the usual way.
+pub fn generate(pt: Zcu.PerThread, func_index: InternPool.Index, air: *const Air) std.mem.Allocator.Error!?Mir {
+    const zcu = pt.zcu;
+    const func = zcu.funcInfo(func_index);
+    const mod = zcu.navFileScope(func.owner_nav).mod.?;
+    if (mod.resolved_target.result.cpu.arch != .aarch64 or !front.wants(pt, mod, &func, air.instructions.len)) return null;
+    var liveness: Air.Liveness = try .analyze(zcu, air.*, &zcu.intern_pool);
+    defer liveness.deinit(zcu.gpa);
+    var abi: Abi = .{ .isel = .forTypes(pt, air, func.owner_nav, &mod.resolved_target.result) };
+    defer abi.isel.deinit();
+    const cx = context(pt, mod, func.ty, air.*, liveness, &abi);
+    var out: ?Mir = null;
+    return if (try front.drive(&cx, &func, Job{ .cx = &cx, .func = &func, .out = &out })) out.? else null;
+}
+
+/// For `front.Inliner`: a function that is not being generated yet.
+pub fn summarize(pt: Zcu.PerThread, func_index: InternPool.Index, air: Air, liveness: Air.Liveness, job: front.Inliner.Kept.Job) Error!void {
+    const zcu = pt.zcu;
+    const func = zcu.funcInfo(func_index);
+    const mod = zcu.navFileScope(func.owner_nav).mod.?;
+    var abi: Abi = .{ .isel = .forTypes(pt, &air, func.owner_nav, &mod.resolved_target.result) };
+    defer abi.isel.deinit();
+    const cx = context(pt, mod, func.ty, air, liveness, &abi);
+    return job.run(&cx);
+}
+
+pub const Abi = struct {
+    /// Only for its rules about types: both ways of generating code must agree on every place.
+    isel: Select,
+
+    pub fn convention(x: *Abi, b: *front.Build, info: InternPool.Key.FuncType, out: *front.Conv) Error!void {
+        const zcu = b.cg.pt.zcu;
+        const isel = &x.isel;
+        if (info.is_var_args) return no("variable arguments");
+        isel.values.clearRetainingCapacity();
+        var it: Select.CallAbiIterator = .init;
+        for (info.param_types.get(&zcu.intern_pool), out.args[0..info.param_types.len]) |t, *o| {
+            const ty: Type = .fromInterned(t);
+            o.* = try place(isel, b, ty, (param(&it, isel, ty, false) catch |e| return failed(e)) orelse continue);
+        }
+        out.stack = std.mem.alignForward(u32, it.nsaa, 16);
+        out.stack_align = 16;
+        var ret_it: Select.CallAbiIterator = .init;
+        const ty: Type = .fromInterned(info.return_type);
+        const r = (param(&ret_it, isel, ty, true) catch |e| return failed(e)) orelse return;
+        out.ret = switch (r.parent(isel)) {
+            .address => |a| .{ .memory = .{ .in = ir.Loc.gp(number(a.hint(isel).?)) } },
+            else => .{ .value = try place(isel, b, ty, r) },
+        };
+    }
+    fn param(it: *Select.CallAbiIterator, isel: *Select, ty: Type, ret: bool) !?Select.Value.Index {
+        return if (ret) it.ret(isel, ty) else it.param(isel, ty);
+    }
+    fn failed(e: anyerror) Error {
+        return if (e == error.OutOfMemory) error.OutOfMemory else no("calling convention");
+    }
+    fn number(r: anytype) u8 {
+        return @intCast(@backingInt(r) - @backingInt(@as(@TypeOf(r), if (r.isVector()) .v0 else .r0)));
+    }
+    fn place(isel: *Select, b: *front.Build, ty: Type, vi: Select.Value.Index) Error!front.Passed {
+        var r: front.Passed = .{ .extend = true };
+        switch (vi.parent(isel)) {
+            .address => |a| {
+                r.by_ref = true;
+                try r.pieces.add(if (a.hint(isel)) |x| ir.Loc.gp(number(x)) else ir.Loc.stack(@intCast(a.parent(isel).stack_slot.offset)), 0, .i64);
+            },
+            .stack_slot => |s| r.pieces = try b.onStack(ty, @intCast(s.offset)),
+            .unallocated => {
+                var it = vi.parts(isel);
+                while (it.next()) |p| {
+                    const x = p.hint(isel) orelse return no("argument place");
+                    const off, const size = if (p == vi) .{ 0, b.tySize(ty) } else p.position(isel);
+                    if (!x.isVector()) {
+                        try r.pieces.add(ir.Loc.gp(number(x)), off, .i64);
+                        continue;
+                    }
+                    try r.pieces.add(ir.Loc.sse(number(x)), off, switch (size) {
+                        4 => .f32,
+                        8 => .f64,
+                        16 => if (p == vi and ty.zigTypeTag(b.cg.pt.zcu) == .vector) try b.one(ty) else return no("argument in a vector register"),
+                        else => return no("argument in a vector register"),
+                    });
+                }
+            },
+            .value, .constant => return no("argument place"),
+        }
+        return r;
+    }
+};
+
+pub fn library(locs: []u32) front.Library {
+    for (locs, 0..) |*l, i| l.* = ir.Loc.gp(@intCast(i));
+    return .{ .cc = .aarch64_aapcs, .second = 1, .stack = 0 };
+}
+
+pub fn clobbers() front.Clobbers {
+    return .{ .gp = 0x4007_ffff, .sse = 0xffff_00ff };
+}
+
+const Job = struct {
+    cx: *const front.Ctx,
+    func: *const InternPool.Key.Func,
+    out: *?Mir,
+
+    pub fn attempt(j: Job, mem: []align(16) u8, insts: u32) Error!void {
+        const cx = j.cx;
+        const zcu = cx.pt.zcu;
+        const gpa = cx.gpa;
+        var s: ir.Scratch = .{ .mem = mem };
+        var f: ir.Func = undefined;
+        var b = try front.start(cx, &s, &f, insts);
+        if (zcu.inliner) |*in| try in.run(&b, j.func.owner_nav, &s);
+        try opt.optimize(&f, &s, .{
+            .bytes = if (cx.mod.optimize_mode == .small) 0 else 16,
+            .mul32 = true,
+            .small = true,
+        });
+        // Its instructions and the constants and copies between them.
+        const room = @as(usize, insts) * 4 + 1000;
+        const words = try gpa.alloc(u32, room);
+        defer gpa.free(words);
+        const jumps = try gpa.alloc(arm64.Words.Jump, room);
+        defer gpa.free(jumps);
+        const refs = try gpa.alloc(arm64.Words.Ref, room);
+        defer gpa.free(refs);
+        const each = try gpa.alloc(u8, b.nsym);
+        defer gpa.free(each);
+        for (each, b.syms[0..b.nsym]) |*n, x| n.* = switch (x) {
+            .tls => 3,
+            .nav => |nav| if (external(zcu, nav)) 3 else 2,
+            else => 2,
+        };
+        front.why = "ARM64";
+        // Blocks may be added on the way: labels last.
+        const labels = try gpa.alloc(u32, @as(usize, f.nb) * 3 + 1000);
+        defer gpa.free(labels);
+        @memset(labels, none);
+        var sink: arm64.Words = .{ .w = words, .labels = labels, .jumps = jumps, .refs = refs, .sym_words = 2, .each = each };
+        try arm64.generate(&f, &s, .{
+            .lse = cx.target.cpu.has(.aarch64, .lse),
+            .frame = !cx.mod.strip or !cx.mod.omit_frame_pointer,
+        }, &sink);
+        front.why = "a far jump";
+        try sink.finish();
+        j.out.* = try finish(cx, &sink, b.syms[0..b.nsym]);
+    }
+};
+
+fn external(zcu: *Zcu, nav: InternPool.Nav.Index) bool {
+    return zcu.intern_pool.getNav(nav).getExtern(&zcu.intern_pool) != null;
+}
+
+/// `Mir` keeps the instructions of the body from the last to the first.
+fn finish(cx: *const front.Ctx, p: *arm64.Words, syms: []const front.Sym) Error!Mir {
+    const gpa = cx.gpa;
+    var navs: std.ArrayList(Mir.Reloc.Nav) = .empty;
+    defer navs.deinit(gpa);
+    var uavs: std.ArrayList(Mir.Reloc.Uav) = .empty;
+    defer uavs.deinit(gpa);
+    var lazies: std.ArrayList(Mir.Reloc.Lazy) = .empty;
+    defer lazies.deinit(gpa);
+    var globals: std.ArrayList(Mir.Reloc.Global) = .empty;
+    defer globals.deinit(gpa);
+    var names: std.ArrayList([*:0]const u8) = .empty;
+    defer {
+        for (names.items) |x| gpa.free(std.mem.span(x));
+        names.deinit(gpa);
+    }
+    for (p.refs[0..p.nr]) |r| {
+        const sym = syms[r.m.aux];
+        const last = p.n - 1 - r.at;
+        if (r.m.op == .bl) {
+            p.w[r.at] = 0x9400_0000;
+            const reloc: Mir.Reloc = .{ .label = last };
+            switch (sym) {
+                .nav => |x| try navs.append(gpa, .{ .nav = x, .reloc = reloc }),
+                .lazy_code => |x| try lazies.append(gpa, .{ .symbol = .{ .kind = .code, .ty = x }, .reloc = reloc }),
+                .name => |x| {
+                    try names.ensureUnusedCapacity(gpa, 1);
+                    const name = try gpa.dupeSentinel(u8, x, 0);
+                    names.appendAssumeCapacity(name.ptr);
+                    try globals.append(gpa, .{ .name = name.ptr, .reloc = reloc });
+                },
+                .uav, .lazy, .tls => return no("call of data"),
+            }
+            continue;
+        }
+        const d: u32 = r.m.d;
+        const w = p.w[r.at..];
+        var at: u32 = 0;
+        var off = r.m.imm;
+        if (sym == .tls) {
+            w[0] = 0xd53b_d040 | d; // mrs d, tpidr_el0
+            w[1] = 0x9140_0000 | (d << 5) | d; // add d, d, #0, lsl #12
+            w[2] = 0x9100_0000 | (d << 5) | d;
+            at = 1;
+        } else {
+            w[0] = 0x9000_0000 | d; // adrp
+            w[1] = 0x9100_0000 | (d << 5) | d;
+            if (sym == .nav and external(cx.pt.zcu, sym.nav)) {
+                w[1] = 0xf940_0000 | (d << 5) | d; // ldr d, [d]
+                if (off < 0 or off > 4095) return no("offset from a symbol");
+                if (off != 0) w[2] = arm64.as.encode(.{ .op = .add_imm, .d = r.m.d, .a = r.m.d, .imm = off }, 0) catch return no("offset from a symbol");
+                off = 0;
+            }
+        }
+        for (at..at + 2) |k| {
+            const reloc: Mir.Reloc = .{ .label = last - @as(u32, @intCast(k)), .addend = @bitCast(off) };
+            switch (sym) {
+                .nav, .tls => |x| try navs.append(gpa, .{ .nav = x, .reloc = reloc }),
+                .uav => |x| try uavs.append(gpa, .{ .uav = x, .reloc = reloc }),
+                .lazy => |x| try lazies.append(gpa, .{ .symbol = .{ .kind = .const_data, .ty = x }, .reloc = reloc }),
+                .lazy_code, .name => return no("address of a library function"),
+            }
+        }
+    }
+    const code = try gpa.alloc(Instruction, p.n);
+    errdefer gpa.free(code);
+    for (code, 0..) |*x, i| x.* = @bitCast(p.w[p.n - 1 - i]);
+    const nav_relocs = try navs.toOwnedSlice(gpa);
+    errdefer gpa.free(nav_relocs);
+    const uav_relocs = try uavs.toOwnedSlice(gpa);
+    errdefer gpa.free(uav_relocs);
+    const lazy_relocs = try lazies.toOwnedSlice(gpa);
+    errdefer gpa.free(lazy_relocs);
+    const global_relocs = try globals.toOwnedSlice(gpa);
+    errdefer gpa.free(global_relocs);
+    return .{
+        .body = code,
+        .prologue = code[p.n..],
+        .epilogue = code[p.n..],
+        .literals = &.{},
+        .nav_relocs = nav_relocs,
+        .uav_relocs = uav_relocs,
+        .lazy_relocs = lazy_relocs,
+        .global_relocs = global_relocs,
+        .literal_relocs = &.{},
+        .owned_reloc_names = try names.toOwnedSlice(gpa),
+    };
+}
