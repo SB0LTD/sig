@@ -8883,7 +8883,8 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                     });
                     try isel.emit(.add(ptr_ra.x(), ptr_ra.x(), .{ .shifted_immediate = .{ .immediate = 0, .lsl = .@"12" } }));
                     try isel.emit(.mrs(ptr_ra.x(), .tpidr_el0));
-                } else if (ZigType.fromInterned(nav.resolved.?.type).isRuntimeFnOrHasRuntimeBits(zcu)) switch (true) {
+                } else if (nav.getExtern(ip) != null or // also of an opaque type, which has no size
+                    ZigType.fromInterned(nav.resolved.?.type).isRuntimeFnOrHasRuntimeBits(zcu)) switch (true) {
                     false => {
                         try isel.nav_relocs.append(gpa, .{
                             .nav = ty_nav.nav,
@@ -14548,7 +14549,8 @@ pub const Value = struct {
                                 .ptr => |ptr| {
                                     assert(offset == 0 and size == 8);
                                     break :free switch (ptr.base_addr) {
-                                        .nav => |nav| if (ZigType.fromInterned(ip.getNav(nav).resolved.?.type).isRuntimeFnOrHasRuntimeBits(zcu)) switch (true) {
+                                        .nav => |nav| if (ip.getNav(nav).getExtern(ip) != null or
+                                            ZigType.fromInterned(ip.getNav(nav).resolved.?.type).isRuntimeFnOrHasRuntimeBits(zcu)) switch (true) {
                                             false => {
                                                 try isel.nav_relocs.append(zcu.gpa, .{
                                                     .nav = nav,

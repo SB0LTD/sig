@@ -35,34 +35,56 @@ import pathlib, re, struct, subprocess, sys, time
 qemu, image, log, name = sys.argv[1:]
 entry = struct.unpack_from('<Q', pathlib.Path(image).read_bytes(), 16)[0]
 log = pathlib.Path(log)
-log.unlink(missing_ok=True)
+part = log.with_suffix('.part')
 base = 0x40200000
-process = subprocess.Popen([
-    qemu, '-machine', 'virt', '-cpu', 'cortex-a57', '-m', '128M', '-display', 'none', '-monitor', 'none',
-    '-serial', f'file:{log}', '-no-reboot', '-device', f'loader,file={image},addr={base:#x},force-raw=on',
-    '-device', f'loader,addr={base + entry:#x},cpu-num=0',
-])
-deadline = time.monotonic() + 240
-text = ''
-while time.monotonic() < deadline and process.poll() is None:
-    time.sleep(0.2)
-    text = log.read_text(errors='replace') if log.exists() else ''
-    if '\nEND\n' in text or 'SB0-PROBE-FAULT' in text:
+
+
+def boot(first):
+    """Runs the image from test number `first` until it ends, stops or takes too long."""
+    part.unlink(missing_ok=True)
+    process = subprocess.Popen([
+        qemu, '-machine', 'virt', '-cpu', 'cortex-a57', '-m', '128M', '-display', 'none', '-monitor', 'none',
+        '-serial', f'file:{part}', '-no-reboot', '-device', f'loader,file={image},addr={base:#x},force-raw=on',
+        '-device', f'loader,addr=0x47000000,data={first},data-len=4',
+        '-device', f'loader,addr={base + entry:#x},cpu-num=0',
+    ])
+    size, changed, text = 0, time.monotonic(), ''
+    while time.monotonic() < changed + 60 and process.poll() is None:
         time.sleep(0.2)
-        text = log.read_text(errors='replace')
+        text = part.read_text(errors='replace') if part.exists() else ''
+        if len(text) != size:
+            size, changed = len(text), time.monotonic()
+        if '\nEND\n' in text or 'SB0-PROBE-FAULT' in text:
+            time.sleep(0.2)
+            text = part.read_text(errors='replace')
+            break
+    process.kill()
+    process.wait()
+    return text
+
+
+first, stops, texts = 0, 0, []
+while True:
+    text = boot(first)
+    texts.append(text)
+    if re.search(r'^DONE ', text, re.M):
         break
-process.kill()
-process.wait()
-lines = text.split('\n')
+    lines = text.split('\n')
+    ran = sum(line.startswith('T ') for line in lines)
+    stops += 1
+    print(f'{name}: stopped: ' + ' | '.join(line for line in lines[-6:] if line and line != 'END')[-400:])
+    # Go on after the test that stopped the image, so that one run shows every failure.
+    if ran == 0 or stops == 40:
+        break
+    first += ran
+log.write_text(''.join(texts))
+lines = ''.join(texts).split('\n')
 failed = [lines[i - 1][2:] for i, line in enumerate(lines) if line == 'FAILED']
-done = re.search(r'^DONE ok (\d+) skip (\d+) bad (\d+)$', text, re.M)
 for test in failed:
     print(f'{name}: failed: {test}')
-if not done:
-    print(f'{name}: stopped: ' + ' | '.join(line for line in lines[-6:] if line))
-    sys.exit(1)
-print(f'{name}: {done[1]} passed, {done[2]} skipped, {done[3]} failed')
-sys.exit(done[3] != '0' or int(done[1]) < 1500)
+count = sum(line.startswith('T ') for line in lines)
+print(f'{name}: {count} tests run, {len(failed)} failed, {stops} stopped')
+sys.exit(bool(failed) or stops != 0 or count < 1500)
 PY
 }
 declare -a jobs=()

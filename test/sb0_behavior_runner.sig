@@ -8,6 +8,9 @@ comptime {
 }
 const uart_data: *volatile u32 = @ptrFromInt(0x0900_0000);
 const uart_flags: *volatile u32 = @ptrFromInt(0x0900_0018);
+/// The number of tests to pass over. The script sets it through QEMU's loader to go on after a test that
+/// stopped the image.
+const first_test: *volatile u32 = @ptrFromInt(0x4700_0000);
 fn put(s: []const u8) void {
     for (s) |c| {
         while (uart_flags.* & 32 != 0) {}
@@ -43,7 +46,7 @@ pub export fn mainNative() callconv(.c) noreturn {
     var ok: usize = 0;
     var skip: usize = 0;
     var bad: usize = 0;
-    for (builtin.test_functions) |t| {
+    for (builtin.test_functions[first_test.*..]) |t| {
         put("T ");
         put(t.name);
         put("\n");
