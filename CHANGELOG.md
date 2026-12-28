@@ -11,17 +11,18 @@ Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both
   lives in zpm (`src/opt`), and release builds take it from the commit in
   `ci/zpm.commit`. Release programs built with `-fno-llvm` use it: inlining,
   values in registers, repeated work removed, loops over arrays on vectors. LLVM
-  stays the default. `SIG_OPTIMIZER=off` in the environment turns it off.
+  stays the default. `SIG_OPTIMIZER=off` in the environment turns it off. It also
+  covers atomics, integers up to 128 bits and thread-local variables.
 
 ### Fixed
 - The aarch64 backend (SB0) accepts asm inputs that share an output's register
   (`"0"`). std.crypto uses them since 0.7.0 and did not compile without them.
 - The aarch64 backend keeps a value alive in a loop when only an asm input in
   the loop uses it.
-- The aarch64 backend (SB0) could crash, or read a value from the wrong place, in a
-  large function that calls another one returning a struct, when the values in use
-  filled all registers.
-- The SB0 linker freed the name of a `.global` label in global asm twice.
+- The compiler could crash in the aarch64 backend (SB0) on a large function that
+  calls another one returning a struct, when the values in use filled all registers.
+- The SB0 linker freed the name of a `.global` label in global asm twice, which could
+  abort the compiler.
 - The compiler read one element too many for `"ab" ** 3` and other repeated
   arrays with a sentinel.
 - Without LLVM, x86-64 multiplication of integers wider than 64 bits could miss
