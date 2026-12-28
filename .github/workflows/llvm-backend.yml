@@ -11,6 +11,7 @@ on:
       - 'src/codegen/llvm/**'
       - 'src/codegen/x86_64/abi.sig'
       - 'test/c_abi/**'
+      - 'ci/build-self-hosted-release.sh'
       - '.github/workflows/llvm-backend.yml'
   workflow_dispatch:
 
@@ -61,6 +62,15 @@ jobs:
             x86_64-linux-musl \
             stage3-out/bin/sig \
             .sig-cache/llvm-backend
+
+      - name: The main thread has the stack of a worker thread
+        run: |
+          set -euo pipefail
+          # thread_stack_size in src/main.sig, 60 MiB: with few processors the
+          # main thread generates code too.
+          stack="$(readelf -lW stage3-out/bin/sig | awk '$1 == "GNU_STACK" { print $6 }')"
+          echo "main stack: $stack"
+          [ "$((stack))" -eq "$((60 << 20))" ]
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
