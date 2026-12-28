@@ -2622,12 +2622,6 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                                         const rhs_lo64_ra: Register.Alias = .r2;
                                         const rhs_hi16_ra: Register.Alias = .r3;
                                         const temp_ra: Register.Alias = .r4;
-                                        var rhs_hi16_it = rhs_vi.field(ty, 8, 8);
-                                        const rhs_hi16_vi = try rhs_hi16_it.only(isel);
-                                        try call.paramLiveOut(isel, rhs_hi16_vi.?, rhs_hi16_ra);
-                                        var rhs_lo64_it = rhs_vi.field(ty, 0, 8);
-                                        const rhs_lo64_vi = try rhs_lo64_it.only(isel);
-                                        try call.paramLiveOut(isel, rhs_lo64_vi.?, rhs_lo64_ra);
                                         try isel.emit(.cbz(
                                             temp_ra.x(),
                                             @intCast((isel.instructions.items.len + 1 - skip_label) << 2),
@@ -2644,34 +2638,39 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                                         try isel.emit(.eor(temp_ra.w(), lhs_hi16_ra.w(), .{
                                             .register = rhs_hi16_ra.w(),
                                         }));
+                                        // Executes first: the code above reads the divisor.
+                                        var rhs_hi16_it = rhs_vi.field(ty, 8, 8);
+                                        const rhs_hi16_vi = try rhs_hi16_it.only(isel);
+                                        try call.paramLiveOut(isel, rhs_hi16_vi.?, rhs_hi16_ra);
+                                        var rhs_lo64_it = rhs_vi.field(ty, 0, 8);
+                                        const rhs_lo64_vi = try rhs_lo64_it.only(isel);
+                                        try call.paramLiveOut(isel, rhs_lo64_vi.?, rhs_lo64_ra);
                                     },
                                     128 => {
                                         const lhs_ra: Register.Alias = .v0;
                                         const rhs_ra: Register.Alias = .v1;
                                         const temp1_ra: Register.Alias = .r0;
                                         const temp2_ra: Register.Alias = .r1;
-                                        try call.paramLiveOut(isel, rhs_vi, rhs_ra);
-                                        try isel.emit(.@"b."(
-                                            .pl,
-                                            @intCast((isel.instructions.items.len + 1 - skip_label) << 2),
-                                        ));
+                                        // The divisor is added when the remainder is not zero and has the
+                                        // other sign:
+                                        //   fmov temp1, rem.d[1] ; fmov temp2, rhs.d[1] ; eor temp2, temp1, temp2
+                                        //   tbz temp2, #63, skip ; fmov temp2, rem.d[0]
+                                        //   orr temp1, temp2, temp1, lsl #1 ; cbz temp1, skip
                                         try isel.emit(.cbz(
                                             temp1_ra.x(),
                                             @intCast((isel.instructions.items.len + 1 - skip_label) << 2),
                                         ));
-                                        try isel.emit(.orr(temp1_ra.x(), temp1_ra.x(), .{ .shifted_register = .{
-                                            .register = temp2_ra.x(),
+                                        try isel.emit(.orr(temp1_ra.x(), temp2_ra.x(), .{ .shifted_register = .{
+                                            .register = temp1_ra.x(),
                                             .shift = .{ .lsl = 1 },
                                         } }));
-                                        try isel.emit(.fmov(temp1_ra.x(), .{
-                                            .register = rhs_ra.d(),
-                                        }));
+                                        try isel.emit(.fmov(temp2_ra.x(), .{ .register = lhs_ra.d() }));
                                         try isel.emit(.tbz(
-                                            temp1_ra.x(),
+                                            temp2_ra.x(),
                                             63,
                                             @intCast((isel.instructions.items.len + 1 - skip_label) << 2),
                                         ));
-                                        try isel.emit(.eor(temp1_ra.x(), temp1_ra.x(), .{
+                                        try isel.emit(.eor(temp2_ra.x(), temp1_ra.x(), .{
                                             .register = temp2_ra.x(),
                                         }));
                                         try isel.emit(.fmov(temp2_ra.x(), .{
@@ -2680,6 +2679,8 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                                         try isel.emit(.fmov(temp1_ra.x(), .{
                                             .register = lhs_ra.@"d[]"(1),
                                         }));
+                                        // Executes first: the code above reads the divisor.
+                                        try call.paramLiveOut(isel, rhs_vi, rhs_ra);
                                     },
                                 }
                                 try call.finishReturn(isel);
@@ -4291,6 +4292,9 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         129...wide_int_helper_max_bits => try isel.wideResize(dst_vi.value, dst_ty, ty_op.operand, src_ty),
                         else => return isel.fail("bad {t} {f} {f}", .{ air_tag, isel.fmtType(dst_ty), isel.fmtType(src_ty) }),
                     }
+                } else if (dst_tag == .@"union" and dst_ty.abiSize(zcu) == src_ty.abiSize(zcu)) {
+                    // A union whose fields have no bits is its tag.
+                    try dst_vi.value.move(isel, ty_op.operand);
                 } else if (dst_tag == .bool and src_ty.isAbiInt(zcu) and src_ty.intInfo(zcu).bits == 1) {
                     // Canonicalize the single bit, including sign-extended i1.
                     // Bool is intentionally not isAbiInt.
@@ -5544,6 +5548,21 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             const lhs_vi = try isel.use(bin_op.lhs);
                             const rhs_vi = try isel.use(bin_op.rhs);
                             const payload_size = ZigType.abiSize(.fromInterned(payload_ty), zcu);
+                            if (payload_size == 0) {
+                                // Only the has-value flags exist.
+                                var lhs_flag_it = lhs_vi.field(ty, 0, 1);
+                                const lhs_flag_vi = try lhs_flag_it.only(isel);
+                                var rhs_flag_it = rhs_vi.field(ty, 0, 1);
+                                const rhs_flag_vi = try rhs_flag_it.only(isel);
+                                _ = try isel.cmp(
+                                    try res_vi.value.defReg(isel) orelse break :unused,
+                                    .bool,
+                                    lhs_flag_vi.?,
+                                    air_tag.toCmpOp().?,
+                                    rhs_flag_vi.?,
+                                );
+                                break :unused;
+                            }
                             var lhs_payload_part_it = lhs_vi.field(ty, 0, payload_size);
                             const lhs_payload_part_vi = try lhs_payload_part_it.only(isel);
                             var rhs_payload_part_it = rhs_vi.field(ty, 0, payload_size);
@@ -5623,6 +5642,8 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                 .{ .signedness = .unsigned, .bits = 1 }
             else if (cond_ty.isAbiInt(zcu))
                 cond_ty.intInfo(zcu)
+            else if (cond_ty.isPtrAtRuntime(zcu))
+                .{ .signedness = .unsigned, .bits = 64 }
             else
                 return isel.fail("bad switch cond {f}", .{isel.fmtType(cond_ty)});
 
@@ -5715,7 +5736,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             .{ .immediate = pos_imm },
                             .{ .n = false, .z = true, .c = false, .v = false },
                             if (case_range_index > 0) .hi else .ne,
-                        )) else if (std.math.cast(u5, -delta_int)) |neg_imm| try isel.emit(.ccmn(
+                        )) else if (std.math.cast(u5, -%delta_int)) |neg_imm| try isel.emit(.ccmn(
                             adjusted_reg,
                             .{ .immediate = neg_imm },
                             .{ .n = false, .z = true, .c = false, .v = false },
@@ -5741,7 +5762,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             zero_reg,
                             adjusted_reg,
                             .{ .immediate = pos_imm },
-                        )) else if (std.math.cast(u12, -delta_int)) |neg_imm| try isel.emit(.adds(
+                        )) else if (std.math.cast(u12, -%delta_int)) |neg_imm| try isel.emit(.adds(
                             zero_reg,
                             adjusted_reg,
                             .{ .immediate = neg_imm },
@@ -5752,8 +5773,8 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             zero_reg,
                             adjusted_reg,
                             .{ .shifted_immediate = .{ .immediate = pos_imm_lsr_12, .lsl = .@"12" } },
-                        )) else if (if (@as(i12, @truncate(-delta_int)) == 0)
-                            std.math.cast(u12, -delta_int >> 12)
+                        )) else if (if (@as(i12, @truncate(-%delta_int)) == 0)
+                            std.math.cast(u12, -%delta_int >> 12)
                         else
                             null) |neg_imm_lsr_12| try isel.emit(.adds(
                             zero_reg,
@@ -5779,7 +5800,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                                 adjusted_reg,
                                 cond_reg,
                                 .{ .immediate = pos_imm },
-                            )) else if (std.math.cast(u12, -low_int)) |neg_imm| try isel.emit(.add(
+                            )) else if (std.math.cast(u12, -%low_int)) |neg_imm| try isel.emit(.add(
                                 adjusted_reg,
                                 cond_reg,
                                 .{ .immediate = neg_imm },
@@ -5790,8 +5811,8 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                                 adjusted_reg,
                                 cond_reg,
                                 .{ .shifted_immediate = .{ .immediate = pos_imm_lsr_12, .lsl = .@"12" } },
-                            )) else if (if (@as(i12, @truncate(-low_int)) == 0)
-                                std.math.cast(u12, -low_int >> 12)
+                            )) else if (if (@as(i12, @truncate(-%low_int)) == 0)
+                                std.math.cast(u12, -%low_int >> 12)
                             else
                                 null) |neg_imm_lsr_12| try isel.emit(.add(
                                 adjusted_reg,
@@ -5830,7 +5851,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             .{ .immediate = pos_imm },
                             .{ .n = false, .z = true, .c = false, .v = false },
                             .ne,
-                        )) else if (std.math.cast(u5, -item_int)) |neg_imm| try isel.emit(.ccmn(
+                        )) else if (std.math.cast(u5, -%item_int)) |neg_imm| try isel.emit(.ccmn(
                             cond_reg,
                             .{ .immediate = neg_imm },
                             .{ .n = false, .z = true, .c = false, .v = false },
@@ -5856,7 +5877,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             zero_reg,
                             cond_reg,
                             .{ .immediate = pos_imm },
-                        )) else if (std.math.cast(u12, -item_int)) |neg_imm| try isel.emit(.adds(
+                        )) else if (std.math.cast(u12, -%item_int)) |neg_imm| try isel.emit(.adds(
                             zero_reg,
                             cond_reg,
                             .{ .immediate = neg_imm },
@@ -5867,8 +5888,8 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             zero_reg,
                             cond_reg,
                             .{ .shifted_immediate = .{ .immediate = pos_imm_lsr_12, .lsl = .@"12" } },
-                        )) else if (if (@as(i12, @truncate(-item_int)) == 0)
-                            std.math.cast(u12, -item_int >> 12)
+                        )) else if (if (@as(i12, @truncate(-%item_int)) == 0)
+                            std.math.cast(u12, -%item_int >> 12)
                         else
                             null) |neg_imm_lsr_12| try isel.emit(.adds(
                             zero_reg,
@@ -9651,6 +9672,8 @@ fn block(
 const AtomicInteger = struct {
     size: codegen.aarch64.encoding.Instruction.LoadStore.Size,
     signedness: std.lang.Signedness,
+    /// The width of the type. It can be less than that of `size`: memory then holds the value extended.
+    bits: u16,
 
     fn bytes(operand: AtomicInteger) u64 {
         return @as(u64, 1) << @as(u2, @intCast(@backingInt(operand.size)));
@@ -9748,14 +9771,15 @@ fn atomicInteger(isel: *Select, pointer: Air.Inst.Ref) !AtomicInteger {
     else
         return isel.fail("unsupported atomic integer type {f}", .{isel.fmtType(ty)});
     const operand: AtomicInteger = .{
-        .size = switch (info.bits) {
-            8 => .byte,
-            16 => .halfword,
-            32 => .word,
-            64 => .doubleword,
+        .size = switch (ty.abiSize(zcu)) {
+            1 => .byte,
+            2 => .halfword,
+            4 => .word,
+            8 => .doubleword,
             else => return isel.fail("unsupported atomic integer width {d}", .{info.bits}),
         },
         .signedness = info.signedness,
+        .bits = info.bits,
     };
     if (ptr_info.packed_offset.host_size != 0 or (ptr_ty.ptrAlignment(zcu).toByteUnits() orelse 0) < operand.bytes())
         return isel.fail("atomic integer access requires natural alignment", .{});
@@ -9833,6 +9857,8 @@ fn atomicIntRmw(
             .{ .imm = .{ .value = 5, .ra = .r4 } },
         });
     }
+    if (isel.air.typeOf(value, &isel.pt.zcu.intern_pool).isRuntimeFloat())
+        return isel.atomicFloatRmw(inst, op, pointer, value, order);
     const operand = try isel.atomicInteger(pointer);
     const result = isel.live_values.fetchRemove(inst);
     defer if (result) |old| old.value.deref(isel);
@@ -9854,6 +9880,18 @@ fn atomicIntRmw(
     try isel.emit(.cbnz(status_ra.w(), 0));
     try isel.emit(.storeAtomicSingle(operand.size, updated, address.ra.x(), atomicRelease(order), status_ra.w()));
     const increment_reg = operand.register(increment.ra);
+    // An arithmetic result of an odd width is extended before it is stored.
+    if (operand.bits < 8 * operand.bytes()) switch (op) {
+        .Add, .Sub, .Nand => {
+            const imms: u6 = @intCast(operand.bits - 1);
+            const wide = operand.size == .doubleword;
+            try isel.emit(switch (operand.signedness) {
+                .signed => .sbfm(updated, updated, .{ .N = if (wide) .doubleword else .word, .immr = 0, .imms = imms }),
+                .unsigned => .ubfm(updated, updated, .{ .N = if (wide) .doubleword else .word, .immr = 0, .imms = imms }),
+            });
+        },
+        else => {},
+    };
     switch (op) {
         .Xchg => try isel.emit(.orr(updated, operand.register(.zr), .{ .register = increment_reg })),
         .Add => try isel.emit(.add(updated, loaded, .{ .register = increment_reg })),
@@ -9896,6 +9934,94 @@ fn atomicIntRmw(
         },
     }
     try isel.emit(.loadAtomicSingle(operand.size, loaded, address.ra.x(), atomicAcquire(order), true));
+    isel.instructions.items[retry] = .cbnz(status_ra.w(), -@as(i21, @intCast((isel.instructions.items.len - 1 - retry) * 4)));
+    try increment.finish(isel);
+    try address.finish(isel);
+}
+
+/// A read-modify-write of a float: the same loop, with the operation done in vector registers.
+fn atomicFloatRmw(
+    isel: *Select,
+    inst: Air.Inst.Index,
+    op: std.lang.AtomicRmwOp,
+    pointer: Air.Inst.Ref,
+    value: Air.Inst.Ref,
+    order: std.lang.AtomicOrder,
+) !void {
+    const zcu = isel.pt.zcu;
+    const ty = isel.air.typeOf(value, &zcu.intern_pool);
+    const bits = ty.floatBits(isel.target);
+    const size: codegen.aarch64.encoding.Instruction.LoadStore.Size = switch (bits) {
+        16 => .halfword,
+        32 => .word,
+        64 => .doubleword,
+        else => return isel.fail("unsupported atomic type {f}", .{isel.fmtType(ty)}),
+    };
+    const ptr_ty = isel.air.typeOf(pointer, &zcu.intern_pool);
+    if ((ptr_ty.ptrAlignment(zcu).toByteUnits() orelse 0) < @divExact(bits, 8))
+        return isel.fail("atomic access requires natural alignment", .{});
+    const result = isel.live_values.fetchRemove(inst);
+    defer if (result) |old| old.value.deref(isel);
+    const result_ra = if (result) |old| try old.value.defReg(isel) else null;
+    // Without `fullfp16` the operation is done in `f32`.
+    const need_fcvt = bits == 16 and !isel.target.cpu.has(.aarch64, .fullfp16);
+    const loaded_ra = try isel.allocIntReg();
+    defer isel.freeReg(loaded_ra);
+    const S = struct {
+        fn general(ra: Register.Alias, float_bits: u16) Register {
+            return if (float_bits == 64) ra.x() else ra.w();
+        }
+        fn scalar(ra: Register.Alias, float_bits: u16) Register {
+            return switch (float_bits) {
+                16 => ra.h(),
+                32 => ra.s(),
+                else => ra.d(),
+            };
+        }
+    };
+    const loaded = S.general(loaded_ra, bits);
+    // The bits move through `s` for `f16`: `fmov` between `h` and `w` needs `fullfp16`.
+    const move_bits = @max(bits, 32);
+    if (result_ra) |ra| try isel.emit(.fmov(S.scalar(ra, move_bits), .{ .register = loaded }));
+
+    const address = try (try isel.use(pointer)).matReg(isel);
+    const increment = try (try isel.use(value)).matReg(isel);
+    const updated_ra = try isel.allocIntReg();
+    defer isel.freeReg(updated_ra);
+    const status_ra = try isel.allocIntReg();
+    defer isel.freeReg(status_ra);
+    const temp_ra = try isel.allocVecReg();
+    defer isel.freeReg(temp_ra);
+    const rhs_ra = if (need_fcvt) try isel.allocVecReg() else increment.ra;
+    defer if (need_fcvt) isel.freeReg(rhs_ra);
+    const updated = S.general(updated_ra, bits);
+
+    // Select emits backward. The failed store retries the load, update and store.
+    const retry = isel.instructions.items.len;
+    try isel.emit(.cbnz(status_ra.w(), 0));
+    try isel.emit(.storeAtomicSingle(size, updated, address.ra.x(), atomicRelease(order), status_ra.w()));
+    if (op == .Xchg) {
+        try isel.emit(.fmov(updated, .{ .register = S.scalar(increment.ra, move_bits) }));
+    } else {
+        try isel.emit(.fmov(updated, .{ .register = S.scalar(temp_ra, move_bits) }));
+        if (need_fcvt) try isel.emit(.fcvt(temp_ra.h(), temp_ra.s()));
+        const op_bits = if (need_fcvt) 32 else bits;
+        const lhs = S.scalar(temp_ra, op_bits);
+        const rhs = S.scalar(rhs_ra, op_bits);
+        try isel.emit(switch (op) {
+            .Add => .fadd(lhs, lhs, rhs),
+            .Sub => .fsub(lhs, lhs, rhs),
+            .Max => .fmaxnm(lhs, lhs, rhs),
+            .Min => .fminnm(lhs, lhs, rhs),
+            else => return isel.fail("bad atomic {t} {f}", .{ op, isel.fmtType(ty) }),
+        });
+        if (need_fcvt) {
+            try isel.emit(.fcvt(rhs_ra.s(), increment.ra.h()));
+            try isel.emit(.fcvt(temp_ra.s(), temp_ra.h()));
+        }
+        try isel.emit(.fmov(S.scalar(temp_ra, move_bits), .{ .register = loaded }));
+    }
+    try isel.emit(.loadAtomicSingle(size, loaded, address.ra.x(), atomicAcquire(order), true));
     isel.instructions.items[retry] = .cbnz(status_ra.w(), -@as(i21, @intCast((isel.instructions.items.len - 1 - retry) * 4)));
     try increment.finish(isel);
     try address.finish(isel);
@@ -11132,6 +11258,9 @@ fn cmp(
             ty.intInfo(isel.pt.zcu)
         else if (ty.isPtrAtRuntime(isel.pt.zcu))
             .{ .signedness = .unsigned, .bits = 64 }
+        else if (ty.optionalReprIsPayload(isel.pt.zcu) and ty.abiSize(isel.pt.zcu) <= 8)
+            // An optional error: null is 0.
+            .{ .signedness = .unsigned, .bits = @intCast(8 * ty.abiSize(isel.pt.zcu)) }
         else
             return isel.fail("bad cmp_{t} {f}", .{ op, isel.fmtType(ty) });
         if (int_info.bits > 256) return isel.fail("too big cmp_{t} {f}", .{ op, isel.fmtType(ty) });
@@ -14629,7 +14758,7 @@ pub const Value = struct {
                                     .struct_type => {
                                         const loaded_struct = ip.loadStructType(aggregate.ty);
                                         switch (loaded_struct.layout) {
-                                            .auto => {
+                                            .auto, .@"extern" => {
                                                 var field_offset: u64 = 0;
                                                 var field_it = loaded_struct.iterateRuntimeOrder(ip);
                                                 while (field_it.next()) |field_index| {
@@ -14650,7 +14779,7 @@ pub const Value = struct {
                                                     field_offset += field_size;
                                                 }
                                             },
-                                            .@"extern", .@"bitpack" => {},
+                                            .@"bitpack" => {},
                                         }
                                     },
                                     .tuple_type => |tuple_type| {
