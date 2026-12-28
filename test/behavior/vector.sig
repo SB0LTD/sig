@@ -1494,6 +1494,7 @@ test "alignment of vectors" {
     });
     try expect(@alignOf(@Vector(2, u1)) == switch (builtin.sig_backend) {
         else => 1,
+        .stage2_aarch64 => 2,
         .stage2_c, .stage2_wasm => @alignOf(u1),
         .stage2_x86_64 => 16,
     });

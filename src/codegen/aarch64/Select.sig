@@ -6039,6 +6039,59 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
             }
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
+        .is_err_ptr, .is_non_err_ptr => |air_tag| {
+            if (isel.live_values.fetchRemove(air.inst_index)) |is_vi| unused: {
+                defer is_vi.value.deref(isel);
+                const is_ra = try is_vi.value.defReg(isel) orelse break :unused;
+                const operand = air.data(air.inst_index).un_op;
+                const error_union_ty = isel.air.typeOf(operand, ip).childType(zcu);
+                const ptr_vi = try isel.use(operand);
+                const ptr_mat = try ptr_vi.matReg(isel);
+                const error_ra = try isel.allocIntReg();
+                defer isel.freeReg(error_ra);
+                try isel.emit(.csinc(is_ra.w(), .wzr, .wzr, .invert(if (air_tag == .is_err_ptr) .ne else .eq)));
+                try isel.emit(.subs(.wzr, error_ra.w(), .{ .immediate = 0 }));
+                try isel.loadReg(
+                    error_ra,
+                    error_union_ty.errorUnionSet(zcu).abiSize(zcu),
+                    .unsigned,
+                    ptr_mat.ra,
+                    @intCast(codegen.errUnionErrorOffset(error_union_ty.errorUnionPayload(zcu), zcu)),
+                );
+                try ptr_mat.finish(isel);
+            }
+            if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
+        },
+        .freeze => {
+            // The bits as they are now; what matters is that every reader gets the same.
+            const un_op = air.data(air.inst_index).un_op;
+            if (isel.live_values.fetchRemove(air.inst_index)) |dst_vi| unused: {
+                defer dst_vi.value.deref(isel);
+                const ty = isel.air.typeOf(un_op, ip);
+                const bits = if (ty.isAbiInt(zcu)) ty.intInfo(zcu).bits else 0;
+                if (bits == 0 or bits > 64 or bits == 8 * ty.abiSize(zcu)) {
+                    try dst_vi.value.move(isel, un_op);
+                    break :unused;
+                }
+                // One of the type's values: nothing stray above its bits.
+                const dst_ra = try dst_vi.value.defReg(isel) orelse break :unused;
+                const src_vi = try isel.use(un_op);
+                const src_mat = try src_vi.matReg(isel);
+                const mask: codegen.aarch64.encoding.Instruction.DataProcessingImmediate.Bitmask = .{
+                    .N = if (bits <= 32) .word else .doubleword,
+                    .immr = 0,
+                    .imms = @intCast(bits - 1),
+                };
+                const dst_reg = if (bits <= 32) dst_ra.w() else dst_ra.x();
+                const src_reg = if (bits <= 32) src_mat.ra.w() else src_mat.ra.x();
+                try isel.emit(switch (ty.intInfo(zcu).signedness) {
+                    .signed => .sbfm(dst_reg, src_reg, mask),
+                    .unsigned => .ubfm(dst_reg, src_reg, mask),
+                });
+                try src_mat.finish(isel);
+            }
+            if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
+        },
         .is_err, .is_non_err => |air_tag| {
             if (isel.live_values.fetchRemove(air.inst_index)) |is_vi| unused: {
                 defer is_vi.value.deref(isel);
@@ -7849,7 +7902,6 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                     },
                     // Wider integers: `__fixdfei(r: [*]u8, bits, a)` writes the result to memory.
                     else => {
-                        if (src_bits == 80) return isel.fail("too big {t} {f} {f}", .{ air_tag, isel.fmtType(dst_ty), isel.fmtType(src_ty) });
                         try dst_vi.value.defAddr(isel, dst_ty, .{}) orelse break :unused;
                         try call.prepareReturn(isel);
                         try call.finishReturn(isel);
@@ -7861,6 +7913,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                                     16 => "__fixhfei",
                                     32 => "__fixsfei",
                                     64 => "__fixdfei",
+                                    80 => "__fixxfei",
                                     128 => "__fixtfei",
                                 },
                                 .unsigned => switch (src_bits) {
@@ -7868,6 +7921,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                                     16 => "__fixunshfei",
                                     32 => "__fixunssfei",
                                     64 => "__fixunsdfei",
+                                    80 => "__fixunsxfei",
                                     128 => "__fixunstfei",
                                 },
                             },
@@ -7876,7 +7930,16 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         try isel.emit(.bl(0));
                         try call.finishCallee(isel);
                         try call.prepareParams(isel);
-                        try call.paramLiveOut(isel, try isel.use(ty_op.operand), .v0);
+                        const src_vi = try isel.use(ty_op.operand);
+                        if (src_bits == 80) {
+                            // Passed like a 16 byte integer, in an even and an odd register.
+                            var src_hi16_it = src_vi.field(src_ty, 8, 8);
+                            const src_hi16_vi = try src_hi16_it.only(isel);
+                            try call.paramLiveOut(isel, src_hi16_vi.?, .r3);
+                            var src_lo64_it = src_vi.field(src_ty, 0, 8);
+                            const src_lo64_vi = try src_lo64_it.only(isel);
+                            try call.paramLiveOut(isel, src_lo64_vi.?, .r2);
+                        } else try call.paramLiveOut(isel, src_vi, .v0);
                         try isel.movImmediate(.x1, dst_int_info.bits);
                         try call.paramAddress(isel, dst_vi.value, .r0);
                         try call.finishParams(isel);
@@ -8023,9 +8086,15 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                     // Wider integers (up to the 4096 bits of this backend) are passed by address to
                     // compiler_rt's arbitrary-width conversions: `__floateidf(a: [*]const u8, bits)`.
                     else => {
-                        if (dst_bits == 80) return isel.fail("too big {t} {f} {f}", .{ air_tag, isel.fmtType(dst_ty), isel.fmtType(src_ty) });
                         try call.prepareReturn(isel);
-                        try call.returnLiveIn(isel, dst_vi.value, .v0);
+                        if (dst_bits == 80) {
+                            var dst_hi16_it = dst_vi.value.field(dst_ty, 8, 8);
+                            const dst_hi16_vi = try dst_hi16_it.only(isel);
+                            try call.returnLiveIn(isel, dst_hi16_vi.?, .r1);
+                            var dst_lo64_it = dst_vi.value.field(dst_ty, 0, 8);
+                            const dst_lo64_vi = try dst_lo64_it.only(isel);
+                            try call.returnLiveIn(isel, dst_lo64_vi.?, .r0);
+                        } else try call.returnLiveIn(isel, dst_vi.value, .v0);
                         try call.finishReturn(isel);
                         try call.prepareCallee(isel);
                         try isel.global_relocs.append(gpa, .{
@@ -8035,6 +8104,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                                     16 => "__floateihf",
                                     32 => "__floateisf",
                                     64 => "__floateidf",
+                                    80 => "__floateixf",
                                     128 => "__floateitf",
                                 },
                                 .unsigned => switch (dst_bits) {
@@ -8042,6 +8112,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                                     16 => "__floatuneihf",
                                     32 => "__floatuneisf",
                                     64 => "__floatuneidf",
+                                    80 => "__floatuneixf",
                                     128 => "__floatuneitf",
                                 },
                             },
@@ -8779,8 +8850,11 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                 .stack_slot, .value, .constant => unreachable,
                 .address => |address_vi| address_vi,
             };
-            const passed_size: u5 = @intCast(passed_vi.alignment(isel).forward(passed_vi.size(isel)));
             const passed_is_vector = passed_vi.isVector(isel);
+            // Arguments on the stack take whole 8 byte slots.
+            const passed_size: u5 = @intCast(@max(8, passed_vi.alignment(isel).forward(passed_vi.size(isel))));
+            // The save area has 8 bytes for a general register and 16 for a vector register.
+            const saved_size: u5 = if (passed_is_vector) 16 else @intCast(std.mem.alignForward(u64, passed_size, 8));
 
             const va_list_ptr_vi = try isel.use(ty_op.operand);
             const va_list_ptr_mat = try va_list_ptr_vi.matReg(isel);
@@ -8804,6 +8878,8 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                 }
                 break :parts_len parts_len;
             };
+            if (parts_len == 2 and part_vis[0].isVector(isel))
+                return isel.fail("{f} as a variable argument is not supported by this backend", .{isel.fmtType(ty)});
 
             const done_label = isel.instructions.items.len;
             try isel.emit(.str(stack_ra.x(), .{ .unsigned_offset = .{
@@ -8949,7 +9025,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         .base = va_list_ptr_mat.ra.x(),
                         .offset = if (passed_is_vector) 28 else 24,
                     } }));
-                    try isel.emit(.adds(stack_ra.w(), offs_ra.w(), .{ .immediate = passed_size }));
+                    try isel.emit(.adds(stack_ra.w(), offs_ra.w(), .{ .immediate = saved_size }));
                     try isel.emit(.tbz(
                         offs_ra.w(),
                         31,
@@ -10459,9 +10535,9 @@ fn reserveAsmOutput(isel: *Select, output_ra: Register.Alias, reserved: *[32]Reg
 }
 
 const VectorLayout = union(enum) {
-    /// Whole-byte elements of this many bytes.
+    /// Elements of this many bytes, one after another like in an array.
     bytes: u64,
-    /// Bit-packed elements of this many bits (1 to 7): element `i` is bits `i * b ..< (i + 1) * b` of the
+    /// Bit-packed elements of this many bits (1, for `bool`): element `i` is bits `i * b ..< (i + 1) * b` of the
     /// vector's memory, little endian.
     bits: u6,
 };
@@ -10469,15 +10545,13 @@ const VectorLayout = union(enum) {
 fn vectorLayout(isel: *Select, air_tag: Air.Inst.Tag, vec_ty: ZigType) !VectorLayout {
     const zcu = isel.pt.zcu;
     const elem_ty = vec_ty.childType(zcu);
-    const elem_bits = elem_ty.bitSize(zcu);
-    const elem_size = elem_ty.abiSize(zcu);
-    if (elem_bits == 8 * elem_size) {
+    if (elem_ty.toIntern() != .bool_type) {
+        const elem_size = elem_ty.abiSize(zcu);
         if (elem_size > 16) return isel.fail("{t} {f}: vector elements of more than 16 bytes are not supported by this backend", .{ air_tag, isel.fmtType(vec_ty) });
         return .{ .bytes = elem_size };
     }
-    if (elem_bits >= 8) return isel.fail("{t} {f}: vectors of {d} bit elements are not supported by this backend", .{ air_tag, isel.fmtType(vec_ty), elem_bits });
     if (vec_ty.abiSize(zcu) > 4097) return isel.fail("{t} {f}: bit-packed vectors of more than 4097 bytes are not supported by this backend", .{ air_tag, isel.fmtType(vec_ty) });
-    return .{ .bits = @intCast(elem_bits) };
+    return .{ .bits = 1 };
 }
 
 /// Emits (backwards, like everything in `Select`) the address of the 1 or 2 bytes that hold element
@@ -10696,8 +10770,8 @@ fn vecBitCast(isel: *Select, air_tag: Air.Inst.Tag, dst_vi: Value.Index, dst_ty:
     // integer result clears below.
     if (src_ty.abiSize(zcu) != size)
         return isel.fail("{t} {f} {f}: bit casts between different sizes are not supported by this backend", .{ air_tag, isel.fmtType(dst_ty), isel.fmtType(src_ty) });
-    const dst_simd = size <= 16 and CallAbiIterator.homogeneousAggregateBaseType(zcu, dst_ty.toIntern()) != null;
-    const src_simd = size <= 16 and CallAbiIterator.homogeneousAggregateBaseType(zcu, src_ty.toIntern()) != null;
+    const dst_simd = size <= 16 and CallAbiIterator.fitsVectorRegister(zcu, dst_ty);
+    const src_simd = size <= 16 and CallAbiIterator.fitsVectorRegister(zcu, src_ty);
     if (size <= 8 and !dst_simd and !src_simd) {
         // One general register on both sides.
         if (dst_ty.isAbiInt(zcu) and dst_ty.intInfo(zcu).bits < 64) {
@@ -13311,7 +13385,9 @@ pub const Value = struct {
             // at all). Parts of such aggregates must therefore be general-register parts: giving an
             // `error{..}!f32` a vector payload part conflicts with the general register that holds the
             // whole value. Float values move in and out of those parts with fmov.
-            const parts_may_be_vector = ty_size > 16 or CallAbiIterator.homogeneousAggregateBaseType(zcu, ty.toIntern()) != null;
+            const parts_may_be_vector = ty_size > 16 or
+                ((ty_size > 8 or std.math.isPowerOfTwo(ty_size)) and
+                    CallAbiIterator.homogeneousAggregateBaseType(zcu, ty.toIntern()) != null);
             // Every iteration either descends into a smaller part or splits the current leaf, so the
             // loop is bounded by the nesting depth. Asserts are compiled out of the release compiler,
             // so a no-progress cycle must be reported here rather than assumed away.
@@ -13434,7 +13510,7 @@ pub const Value = struct {
                             break :elem_signedness if (elem_int_info.bits <= 16) elem_int_info.signedness else null;
                         } else null;
                         const elem_is_vector = parts_may_be_vector and elem_size <= 16 and
-                            CallAbiIterator.homogeneousAggregateBaseType(zcu, elem_ty.toIntern()) != null;
+                            CallAbiIterator.fitsVectorRegister(zcu, elem_ty);
                         var elem_end: u64 = 0;
                         for (0..@intCast(array_len)) |_| {
                             const elem_begin = elem_end;
@@ -13524,7 +13600,7 @@ pub const Value = struct {
                                 break :field_signedness if (field_int_info.bits <= 16) field_int_info.signedness else null;
                             } else null;
                             const field_is_vector = parts_may_be_vector and !field_clipped and field_size <= 16 and
-                                CallAbiIterator.homogeneousAggregateBaseType(zcu, field_ty.toIntern()) != null;
+                                CallAbiIterator.fitsVectorRegister(zcu, field_ty);
                             if (parts_len > 0) combine: {
                                 const prev_part = &parts[parts_len - 1];
                                 const combined_size = part_end - prev_part.offset;
@@ -13633,7 +13709,7 @@ pub const Value = struct {
                                 break :field_signedness if (field_int_info.bits <= 16) field_int_info.signedness else null;
                             } else null;
                             const field_is_vector = parts_may_be_vector and !field_clipped and field_size <= 16 and
-                                CallAbiIterator.homogeneousAggregateBaseType(zcu, field_ty.toIntern()) != null;
+                                CallAbiIterator.fitsVectorRegister(zcu, field_ty);
                             if (parts_len > 0) combine: {
                                 const prev_part = &parts[parts_len - 1];
                                 const combined_size = part_end - prev_part.offset;
@@ -13698,7 +13774,7 @@ pub const Value = struct {
                             const part_end = @min(field_end, offset + size);
                             const field_clipped = part_begin != field_begin or part_end != field_end;
                             const field_is_vector = parts_may_be_vector and !field_clipped and field_size <= 16 and
-                                CallAbiIterator.homogeneousAggregateBaseType(zcu, field_ty.toIntern()) != null;
+                                CallAbiIterator.fitsVectorRegister(zcu, field_ty);
                             if (parts_len > 0) combine: {
                                 const prev_part = &parts[parts_len - 1];
                                 const combined_size = part_end - prev_part.offset;
@@ -14758,10 +14834,9 @@ fn writeToMemory(isel: *Select, constant: Constant, buffer: []u8) error{OutOfMem
     if (try isel.writeKeyToMemory(ip.indexToKey(constant.toIntern()), buffer)) return true;
     const ty = constant.typeOf(zcu);
     if (ty.zigTypeTag(zcu) == .vector and !constant.isUndef(zcu)) {
-        // The layout of `vectorLayout`: whole-byte elements one after another, others bit-packed.
+        // The layout of `vectorLayout`: elements one after another, bools bit-packed.
         const elem_ty = ty.childType(zcu);
-        const elem_bits = elem_ty.bitSize(zcu);
-        const elem_size = elem_ty.abiSize(zcu);
+        const elem_size: usize = @intCast(elem_ty.abiSize(zcu));
         const len: usize = @intCast(ty.vectorLen(zcu));
         const size: usize = @intCast(ty.abiSize(zcu));
         if (buffer.len < size) return false;
@@ -14777,21 +14852,9 @@ fn writeToMemory(isel: *Select, constant: Constant, buffer: []u8) error{OutOfMem
                 .repeated_elem => |elem| elem,
             });
             if (elem.isUndef(zcu)) continue;
-            if (elem_bits == 8 * elem_size) {
+            if (elem_ty.toIntern() != .bool_type) {
                 if (!try isel.writeToMemory(elem, buffer[index * elem_size ..][0..@intCast(elem_size)])) return false;
-                continue;
-            }
-            if (elem_bits > 64) return false;
-            const bits: u64 = switch (elem_ty.zigTypeTag(zcu)) {
-                .bool => @intFromBool(elem.toBool()),
-                .int => if (elem_ty.isSignedInt(zcu)) @bitCast(elem.toSignedInt(zcu)) else elem.toUnsignedInt(zcu),
-                else => return false,
-            };
-            for (0..@intCast(elem_bits)) |bit| {
-                if ((bits >> @intCast(bit)) & 1 == 0) continue;
-                const bit_index = index * @as(usize, @intCast(elem_bits)) + bit;
-                buffer[bit_index / 8] |= @as(u8, 1) << @intCast(bit_index % 8);
-            }
+            } else if (elem.toBool()) buffer[index / 8] |= @as(u8, 1) << @intCast(index % 8);
         }
         return true;
     }
@@ -15118,7 +15181,7 @@ fn use(isel: *Select, air_ref: Air.Inst.Ref) !Value.Index {
         const int_info = ty.intInfo(zcu);
         if (int_info.bits <= 16) vi.setSignedness(isel, int_info.signedness);
     } else if (vi.size(isel) <= 16 and
-        CallAbiIterator.homogeneousAggregateBaseType(zcu, ty.toIntern()) != null) vi.setIsVector(isel);
+        CallAbiIterator.fitsVectorRegister(zcu, ty)) vi.setIsVector(isel);
     return vi;
 }
 
@@ -15964,6 +16027,12 @@ pub const CallAbiIterator = struct {
             .struct_type => homogeneousStructBaseType(zcu, &ip.loadStructType(ty)),
             .tuple_type => |tuple_type| homogeneousTupleBaseType(zcu, tuple_type),
         };
+    }
+    /// Whether one vector register holds a whole `ty` of at most 16 bytes. `[3]f32` is made of floats, but
+    /// there is no 12 byte load or store: it is split into parts, and `[3]f16` stays in a general register.
+    fn fitsVectorRegister(zcu: *Zcu, ty: ZigType) bool {
+        const size = ty.abiSize(zcu);
+        return size > 0 and std.math.isPowerOfTwo(size) and homogeneousAggregateBaseType(zcu, ty.toIntern()) != null;
     }
     fn hasVectorAggregateAbi(zcu: *Zcu, ty: ZigType) bool {
         switch (ty.zigTypeTag(zcu)) {

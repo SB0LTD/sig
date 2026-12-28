@@ -22,7 +22,8 @@ pub const Error = Lower.Error || codegen.Error || std.Io.Writer.Error || error{
 pub fn emitMir(emit: *Emit) Error!void {
     const comp = emit.bin_file.comp;
     const gpa = comp.gpa;
-    try emit.code_offset_mapping.resize(gpa, emit.lower.mir.instructions.len);
+    // One more for the end: a jump to code that is never reached can go there.
+    try emit.code_offset_mapping.resize(gpa, emit.lower.mir.instructions.len + 1);
     emit.relocs.clearRetainingCapacity();
     emit.table_relocs.clearRetainingCapacity();
     var local_index: usize = 0;
@@ -675,6 +676,7 @@ pub fn emitMir(emit: *Emit) Error!void {
             }
         }
     }
+    emit.code_offset_mapping.items[emit.lower.mir.instructions.len] = @intCast(emit.w.end);
     for (emit.relocs.items) |reloc| {
         const target = emit.code_offset_mapping.items[reloc.target];
         const disp = @as(i64, @intCast(target)) - @as(i64, @intCast(reloc.inst_offset + reloc.inst_length)) + reloc.target_offset;

@@ -696,6 +696,8 @@ pub const ExportTable = struct {
         name_index: u32,
         name_len: u32,
         export_address_table_ri: Reloc.Index,
+        /// The symbol before `si` in the list of aliases that `si` is in.
+        prev_alias_si: Symbol.Index,
     };
 
     const Adapter = struct {
@@ -7472,6 +7474,32 @@ fn updateExportInner(
     const @"export" = export_index.ptr(zcu);
     const name = @"export".opts.name.toSlice(ip);
 
+    // Of several exports with one name, a strong one wins, otherwise the first.
+    const existing: ?*ExportTable.Entry = if (coff.isImage()) coff.export_table.entries.getPtrAdapted(
+        name,
+        ExportTable.Adapter{ .coff = coff },
+    ) else null;
+    if (existing) |entry| {
+        const same = same: {
+            var alias_si = exported_si;
+            while (alias_si != entry.si) switch (alias_si.get(coff).flags.extra_tag) {
+                .next_alias_si => alias_si = alias_si.get(coff).extra.next_alias_si,
+                else => break :same false,
+            };
+            break :same true;
+        };
+        if (!same) {
+            if (@"export".opts.linkage == .weak) return;
+            // Take the name out of the other symbol's aliases.
+            const old_sym = entry.si.get(coff);
+            entry.prev_alias_si.get(coff).setExtra(switch (old_sym.flags.extra_tag) {
+                .size => .{ .size = old_sym.extra.size },
+                .next_alias_si => .{ .next_alias_si = old_sym.extra.next_alias_si },
+                .isli => unreachable,
+            });
+        }
+    }
+
     // TODO: add an errMsg if this conflicts with an existing symbol
     const export_si = try coff.globalSymbol(.{ .name = name });
     const export_sym = export_si.get(coff);
@@ -7581,6 +7609,7 @@ fn updateExportInner(
             .name_index = @intCast(name_index),
             .name_len = @intCast(name.len),
             .export_address_table_ri = @fromBackingInt(@intCast(coff.relocs.items.len)),
+            .prev_alias_si = prev_alias_si,
         };
 
         try coff.addReloc(
@@ -7596,6 +7625,7 @@ fn updateExportInner(
         );
     } else {
         gop.value_ptr.si = export_si;
+        gop.value_ptr.prev_alias_si = prev_alias_si;
         const reloc = gop.value_ptr.*.export_address_table_ri.get(coff);
         reloc.target = export_si;
     }

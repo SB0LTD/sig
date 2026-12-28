@@ -41,6 +41,7 @@ const aarch64 = @import("aarch64.sig");
 const Assemble = @import("../codegen/aarch64/Assemble.sig");
 const target_util = @import("../target.sig");
 const Type = @import("../Type.sig");
+const Value = @import("../Value.sig");
 const Zcu = @import("../Zcu.sig");
 const Sb0Format = @import("Sb0Format.sig");
 const Alignment = MappedFile.Alignment;
@@ -464,7 +465,7 @@ fn updateFuncInner(
     const func = zcu.funcInfo(func_index);
 
     const si = try sb0.navSymbolIndex(func.owner_nav);
-    const ni = try sb0.ensureSymbolNode(si, .@"16");
+    const ni = try sb0.ensureSymbolNode(si, .fromIp(zcu.navAlignment(func.owner_nav).maxStrict(.@"16")));
     sb0.resetNodeRelocs(ni);
     try ni.moved(sb0.base.comp.gpa, &sb0.mf);
 
@@ -518,8 +519,7 @@ fn updateNavInner(
     if (!Type.fromInterned(nav.resolved.?.type).hasRuntimeBits(zcu)) return;
 
     const si = try sb0.navSymbolIndex(nav_index);
-    const align_ip = nav.resolved.?.@"align";
-    const alignment: Alignment = if (align_ip == .none) .@"8" else .fromIp(align_ip);
+    const alignment: Alignment = .fromIp(zcu.navAlignment(nav_index).maxStrict(.@"8"));
     si.ptr(sb0).tls = nav.resolved.?.@"threadlocal" and sb0.base.comp.config.any_non_single_threaded;
     // A userspace global whose initial value is all zero bytes (or undefined)
     // is zero-fill: record its size and leave the bytes unmaterialised, so a
@@ -620,7 +620,8 @@ pub fn updateExports(
         const exp = export_index.ptr(zcu);
         const target_si: SymIndex = switch (exp.exported) {
             .nav => |nav| try sb0.navSymbolIndex(nav),
-            .uav => |uav| try sb0.uavSymbolIndex(uav),
+            // Its bytes too: nothing but the export may name it.
+            .uav => |uav| .fromTypeErased(try sb0.uavSymbol(pt, uav, .none)),
         };
         const name = exp.opts.name.toSlice(ip);
 
@@ -629,8 +630,14 @@ pub fn updateExports(
         // alias, so a definition exported under several names (e.g. compiler-rt
         // comparison routines) would otherwise be unresolvable by all but one.
         {
+            const strong = exp.opts.linkage != .weak;
             const edg = try sb0.export_defs.getOrPut(gpa, name);
-            if (!edg.found_existing) edg.key_ptr.* = try gpa.dupe(u8, name);
+            if (!edg.found_existing) {
+                edg.key_ptr.* = try gpa.dupe(u8, name);
+            } else if (!strong and edg.value_ptr.* != target_si) {
+                // Another definition has the name already, and a weak one gives way.
+                continue;
+            }
             edg.value_ptr.* = target_si;
         }
 
@@ -674,10 +681,9 @@ pub fn uavSymbol(
     uav_align: InternPool.Alignment,
 ) link.Error!link.File.SymbolId {
     const si = try sb0.uavSymbolIndex(uav_val);
-    if (uav_align != .none) {
-        const a: Alignment = .fromIp(uav_align);
-        if (a.compare(.gt, si.ptr(sb0).alignment)) si.ptr(sb0).alignment = a;
-    }
+    const natural = Value.fromInterned(uav_val).typeOf(pt.zcu).abiAlignment(pt.zcu);
+    const wanted: Alignment = .fromIp(if (uav_align == .none) natural else uav_align.maxStrict(natural));
+    if (wanted.compare(.gt, si.ptr(sb0).alignment)) si.ptr(sb0).alignment = wanted;
 
     // Emit the UAV's constant bytes into the image (parity with `updateNav`).
     // Without a body the referenced rodata (string/array literals, other

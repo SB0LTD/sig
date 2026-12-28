@@ -30,6 +30,22 @@ Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both
 - Without LLVM, x86-64 multiplication of integers wider than 64 bits could miss
   an overflow: `@mulWithOverflow` answered 0, `*|` did not saturate, and the
   safety check of `*` stayed silent. The product itself was right.
+- Without LLVM, converting an `f16` to an `f128` on x86-64 Windows gave 0. The
+  compiler itself did this at compile time in such a build, so constants could be
+  wrong as well.
+- Without LLVM, a function on x86-64 that ends in `unreachable` could crash the compiler.
+- Windows: several exports with one name crashed the linker. The strong one now
+  wins over the weak ones, as elsewhere.
+- The SB0 linker respects the alignment of globals, constants and functions, exports
+  constants, and prefers a strong export to a weak one.
+- The aarch64 backend (SB0) has the operations it lacked: `@freeze`, labeled
+  `switch` with `continue`, `switch` on integers wider than 64 bits, error checks
+  through a pointer, bit casts of arrays and of vectors with odd elements, vectors
+  of `f80`, conversions between `f80` and very wide integers, and values made of
+  three floats.
+- `@cVaArg` on aarch64 read the wrong place after the first float.
+- Vectors of odd-sized integers have the same layout on aarch64 (SB0) as on x86-64:
+  every element takes whole bytes. Only vectors of `bool` are packed.
 
 ## [0.7.1] — No more crash on machines with few processors
 

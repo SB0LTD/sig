@@ -18,6 +18,9 @@ pub fn keepsVectors(zcu: *Zcu, nav: InternPool.Nav.Index) bool {
 pub const vector_features: *const Air.Legalize.Features = features: {
     var set = all_features;
     for ([_]Air.Legalize.Feature{
+        .expand_loop_switch_br,
+        .scalarize_bit_cast_array,
+        .scalarize_bit_cast_padded_elems,
         .scalarize_add,
         .scalarize_add_optimized,
         .scalarize_add_wrap,
@@ -51,6 +54,12 @@ pub const vector_features: *const Air.Legalize.Features = features: {
 };
 
 const all_features: Air.Legalize.Features = .initMany(&.{
+    .expand_loop_switch_br,
+    .expand_wide_switch_br,
+    // Bit casts of arrays, and of vectors whose elements have padding, go through an integer.
+    .scalarize_bit_cast_array,
+    .scalarize_bit_cast_padded_elems,
+    .scalarize_freeze_padded_elems,
     .expand_bit_cast_safe,
     .expand_array_splat,
     .expand_array_to_vector,
@@ -195,6 +204,7 @@ pub fn generate(
     var split: ?Air = null;
     defer if (split) |*x| x.deinit(gpa);
     const air = air: {
+        if (!Zcu.have_optimizer) break :air whole;
         if (!keepsVectors(zcu, func.owner_nav)) break :air whole;
         const opt = @import("aarch64/opt.sig");
         if (try opt.generate(pt, func_index, whole)) |mir| return mir;

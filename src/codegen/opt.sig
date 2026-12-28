@@ -1571,12 +1571,15 @@ pub const Build = struct {
         const p = try b.get1(d.lhs);
         const x = try b.rebit(try b.get1(d.rhs), try b.one(ty), t);
         if (order == .seq_cst and b.cg.arch == .x86_64) {
-            _ = try b.add(.{ .op = .swap, .ty = t, .a = p, .c = x });
+            _ = try b.add(.{ .op = .swap, .ty = t, .a = p, .c = x, .flags = .{ .ordered = true } });
             return;
         }
         const ordered = order == .release or order == .seq_cst;
         if (ordered) try b.fence(false);
         _ = try b.add(.{ .op = .store, .ty = t, .a = p, .c = x, .flags = .{ .@"volatile" = true, .ordered = ordered } });
+    }
+    fn strict(order: std.lang.AtomicOrder) bool {
+        return order != .unordered and order != .monotonic;
     }
     fn atomicRmw(b: *Build, i: Air.Inst.Index) Error!void {
         const d = b.cg.air.instructions.items(.data)[@backingInt(i)].pl_op;
@@ -1589,12 +1592,13 @@ pub const Build = struct {
         const p = try b.get1(d.operand);
         const x = try b.get1(e.operand);
         const op = e.op();
-        if (op == .Xchg) return b.set(i, &.{try b.rebit(try b.add(.{ .op = .swap, .ty = t, .a = p, .c = try b.rebit(x, vt, t) }), t, vt)});
+        const flags: ir.Flags = .{ .ordered = strict(e.ordering()) };
+        if (op == .Xchg) return b.set(i, &.{try b.rebit(try b.add(.{ .op = .swap, .ty = t, .a = p, .c = try b.rebit(x, vt, t), .flags = flags }), t, vt)});
         const n = b.num(ty);
         if (!vt.isFloat() and (op == .Add or op == .Sub)) {
             if (n.bits != t.bits()) return no("odd atomic");
             const y = if (op == .Add) x else try b.un(.neg, t, x);
-            return b.set(i, &.{try b.add(.{ .op = .fetchadd, .ty = t, .a = p, .c = y })});
+            return b.set(i, &.{try b.add(.{ .op = .fetchadd, .ty = t, .a = p, .c = y, .flags = flags })});
         }
         // Again until nobody was in between.
         const s = try b.slotFor(t.size(), .@"8");
@@ -1616,7 +1620,7 @@ pub const Build = struct {
             .Min => try b.larger(false, vt, n.signed, o, x),
             .Xchg => unreachable,
         };
-        const was = try b.add(.{ .op = .cas, .ty = t, .a = p, .b = try b.rebit(new, vt, t), .c = old });
+        const was = try b.add(.{ .op = .cas, .ty = t, .a = p, .b = try b.rebit(new, vt, t), .c = old, .flags = flags });
         try b.store(t, try b.slotAddr(s), 0, was);
         try b.branch(try b.cmp(.eq, t, was, old), end, head, 2);
         b.enter(end);
@@ -1632,7 +1636,7 @@ pub const Build = struct {
         const t = try b.atom(ty);
         const want = try b.rebit(try b.get1(e.expected_value), vt, t);
         const new = try b.rebit(try b.get1(e.new_value), vt, t);
-        const was = try b.add(.{ .op = .cas, .ty = t, .a = try b.get1(e.ptr), .b = new, .c = want });
+        const was = try b.add(.{ .op = .cas, .ty = t, .a = try b.get1(e.ptr), .b = new, .c = want, .flags = .{ .ordered = strict(e.successOrder()) or strict(e.failureOrder()) } });
         const failed = try b.cmp(.ne, t, was, want);
         if (d.ty.optionalReprIsPayload(b.cg.pt.zcu)) return b.set(i, &.{try b.sel(t, failed, was, try b.con(t, 0))});
         try b.set(i, &.{ try b.rebit(was, t, vt), failed });
