@@ -4,16 +4,21 @@ All notable changes to Sig are documented here.
 
 Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both the Sig version and the upstream Zig language-base version: `sig-X.Y.Z-zigA.B.C.<sha>`.
 
-## [0.7.1] — Stack size on machines with few processors
+## [0.7.1] — No more crash on machines with few processors
+
+A fix for 0.7.0. If you come from 0.6, your code needs edits first: they are
+listed under 0.7.0.
 
 ### Fixed
-- The compiler could crash without a message on very large functions when it ran
-  on few processors. Its main thread, which then generates code too, had a 16 MiB
-  stack; it now has 60 MiB, like the other threads.
+- The compiler could crash without a message when it compiled very large functions
+  on a machine with few processors, such as a small CI runner. Its main thread,
+  which then generates code too, had a 16 MiB stack. It now has 60 MiB, like the
+  other threads. Older versions have the same problem.
 
 ### Added
-- `sig build`: a compile step can set the stack of its program's main thread,
-  `.stack_size = 64 << 20`.
+- `sig build`: a program can set the stack size of its main thread, with
+  `.stack_size = 64 << 20` in `addCompileStep`. Without it the default stays
+  16 MiB.
 
 ## [0.7.0] — All of Zig, LLVM 23
 

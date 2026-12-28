@@ -216,6 +216,11 @@ link every version into one program and choose at startup. In our measurements a
 top-K kernel went from 0.70 ms at the baseline to 0.067 ms with AVX-512.
 [How to do it](doc/build-cpu-levels.md)
 
+**Settings for each program.** One build can hold a server tuned for speed, a tool
+for another platform and a program that needs a deep stack. Give a step its own
+`optimize`, `target` or `stack_size` in `addCompileStep`; the others keep the
+build's settings.
+
 **Dependencies by hash.** Name a URL and its SHA-256 in `build.sig.zon`.
 `sig build` downloads, verifies and caches it:
 
@@ -289,6 +294,10 @@ things are different in practice:
   and update each `@import("name.zig")` to `@import("name.sig")`.
 - **`build.sig` has its own API**, built for fixed capacities. A `build.zig` needs
   rewriting; `sig init` gives you a working starting point.
+
+**Updating from Sig 0.6?** Zig's language changed in between, and most programs need
+small edits, such as parentheses around mixed operators. The
+[changelog](CHANGELOG.md) lists what to change under 0.7.0.
 
 ## Contributing
 
