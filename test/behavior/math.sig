@@ -2737,3 +2737,62 @@ test "zero returned from @mod matches zero in switch" {
         else => false,
     });
 }
+
+test "u80 shifts and products under register pressure" {
+    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
+    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
+    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.sig_backend == .stage2_wasm) return error.SkipZigTest;
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
+
+    const S = struct {
+        inline fn mul(a: u80, b: u80) u80 {
+            const ahi = a >> 40;
+            const alo = a & 0xFF_FFFF_FFFF;
+            const bhi = b >> 40;
+            const blo = b & 0xFF_FFFF_FFFF;
+            return ahi * bhi + ((ahi * blo) >> 40) + ((alo * bhi) >> 40);
+        }
+        noinline fn doTheTest(x: u80, y: u64) !void {
+            @setRuntimeSafety(true);
+            var top = x >> 64;
+            const odd = (top & 1) != 0;
+            const m = if (odd) (x << 15) & 0x7FFF_FFFF_FFFF_FFFF_FFFF else x << 16;
+            top = (top +% 0x3FFF) >> 1;
+            var r: u80 = y;
+            r <<= 16;
+            var s = mul(m, r);
+            try expect(s == 0x3FFF_FFFF_FFFF_FFFC_0000);
+            const d = mul(s, r);
+            try expect(d == 0x3FFF_FFFF_FFFF_FFF7_FFFF);
+            const u = 0xC000_0000_0000_0000_0000 - d;
+            s = mul(u, s);
+            try expect(s == 0x2000_0000_0000_0000_0000);
+            s = (s - 4) >> 14;
+            s |= top << 64;
+            try expect(s == 0x4000_7FFF_FFFF_FFFF_FFFF);
+        }
+    };
+    try S.doTheTest(0x4001_8000_0000_0000_0000, 0xFFFF_FFFF_FFFF_FFF0);
+}
+
+test "checked u256 addition and subtraction" {
+    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
+    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
+    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.sig_backend == .stage2_wasm) return error.SkipZigTest;
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn add(a: u256, b: u256) u256 {
+            @setRuntimeSafety(true);
+            return a + b;
+        }
+        noinline fn sub(a: i256, b: i256) i256 {
+            @setRuntimeSafety(true);
+            return a - b;
+        }
+    };
+    try expect(S.add(math.maxInt(u128), 1) == 1 << 128);
+    try expect(S.sub(3, 1 << 200) == 3 - (1 << 200));
+}

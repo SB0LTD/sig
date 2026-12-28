@@ -2522,6 +2522,10 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             16, 32, 64 => {
                                 const res_ra = try res_vi.value.defReg(isel) orelse break :unused;
                                 try call.prepareReturn(isel);
+                                // The code below writes the result register before its last use of `rhs`
+                                // and before values that live across the call come back.
+                                const res_lock = isel.lockRegIfFree(res_ra);
+                                defer res_lock.unlock(isel);
                                 // Values that live across the call come back after what follows here, which
                                 // uses registers of its own.
                                 try call.finishReturn(isel);
@@ -3987,7 +3991,13 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         const res_hi64_ra = try res_hi64_vi.?.defReg(isel);
                         var res_lo64_it = res_vi.value.field(ty, 0, 8);
                         const res_lo64_vi = try res_lo64_it.only(isel);
-                        const res_lo64_ra = try res_lo64_vi.?.defReg(isel);
+                        const res_lo64_ra = res_lo64_ra: {
+                            // A half that only has a stack slot gets a register that is free again already:
+                            // the other half must not get the same one.
+                            const res_hi64_lock: RegLock = if (res_hi64_ra) |ra| isel.tryLockReg(ra) else .empty;
+                            defer res_hi64_lock.unlock(isel);
+                            break :res_lo64_ra try res_lo64_vi.?.defReg(isel);
+                        };
                         if (res_hi64_ra == null and res_lo64_ra == null) break :unused;
                         if (res_hi64_ra) |res_ra| switch (air_tag) {
                             else => unreachable,
@@ -5320,7 +5330,13 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             const res_hi64_ra = try res_hi64_vi.?.defReg(isel);
                             var res_lo64_it = res_vi.value.field(ty, 0, 8);
                             const res_lo64_vi = try res_lo64_it.only(isel);
-                            const res_lo64_ra = try res_lo64_vi.?.defReg(isel);
+                            const res_lo64_ra = res_lo64_ra: {
+                                // A half that only has a stack slot gets a register that is free again already:
+                                // the other half must not get the same one.
+                                const res_hi64_lock: RegLock = if (res_hi64_ra) |ra| isel.tryLockReg(ra) else .empty;
+                                defer res_hi64_lock.unlock(isel);
+                                break :res_lo64_ra try res_lo64_vi.?.defReg(isel);
+                            };
                             if (res_hi64_ra == null and res_lo64_ra == null) break :unused;
                             const src_ty = isel.air.typeOf(ty_op.operand, ip);
                             const src_vi = try isel.use(ty_op.operand);
@@ -7276,6 +7292,20 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             try field_vi.value.copyFromField(isel, field_ty, agg_vi, agg_ty, @divExact(field_bit_offset, 8));
                             break :unused;
                         }
+                        // A field of two registers is defined register by register. When it is all of the
+                        // aggregate (a tuple whose other fields are comptime), nothing else splits it.
+                        const field_size = field_ty.abiSize(zcu);
+                        if (field_size > 8 and agg_ty.abiSize(zcu) <= 16 and !CallAbiIterator.fitsVectorRegister(zcu, field_ty)) {
+                            var split_it = field_vi.value.field(field_ty, 0, field_size - 1);
+                            _ = split_it.next(isel) catch |err| switch (err) {
+                                error.OutOfMemory, error.AlreadyReported => |e| return e,
+                                error.Canceled => |e| return e,
+                                error.PartBudgetExceeded, error.PartStraddle => {
+                                    try field_vi.value.copyFromField(isel, field_ty, agg_vi, agg_ty, @divExact(field_bit_offset, 8));
+                                    break :unused;
+                                },
+                            };
+                        }
                         var agg_part_it = agg_vi.field(agg_ty, @divExact(field_bit_offset, 8), @divExact(field_bit_size, 8));
                         while (agg_part_it.next(isel) catch |err| switch (err) {
                             error.OutOfMemory, error.AlreadyReported => |e| return e,
@@ -8407,7 +8437,12 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                 const ptr_part_ra = try ptr_part_vi.?.defReg(isel);
                 var len_part_it = name_vi.value.field(.slice_const_u8_sentinel_0, 8, 8);
                 const len_part_vi = try len_part_it.only(isel);
-                const len_part_ra = try len_part_vi.?.defReg(isel);
+                const len_part_ra = len_part_ra: {
+                    // As for the halves of a wide shift: not the register of the pointer.
+                    const ptr_part_lock: RegLock = if (ptr_part_ra) |ra| isel.tryLockReg(ra) else .empty;
+                    defer ptr_part_lock.unlock(isel);
+                    break :len_part_ra try len_part_vi.?.defReg(isel);
+                };
                 if (ptr_part_ra == null and len_part_ra == null) break :unused;
 
                 const un_op = air.data(air.inst_index).un_op;
@@ -10373,14 +10408,17 @@ fn wideAddOrSub(
             const flag_offset = InternPool.Alignment.@"4".forward(isel.stack_size);
             isel.stack_size = @intCast(flag_offset + 4);
             try res_vi.defAddr(isel, ty, .{}) orelse return;
-            const flag_ra = try isel.allocIntReg();
-            defer isel.freeReg(flag_ra);
-            // Panic unless the flag read back from the stack is zero.
-            const skip_label = isel.instructions.items.len;
-            try isel.emitPanic(.integer_overflow);
-            try isel.emit(.@"b."(.eq, @intCast((isel.instructions.items.len + 1 - skip_label) << 2)));
-            try isel.emit(.subs(.wzr, flag_ra.w(), .{ .immediate = 0 }));
-            try isel.loadReg(flag_ra, 4, .unsigned, .sp, flag_offset);
+            {
+                // The register is free again before the call: `prepareReturn` expects no reserved one.
+                const flag_ra = try isel.allocIntReg();
+                defer isel.freeReg(flag_ra);
+                // Panic unless the flag read back from the stack is zero.
+                const skip_label = isel.instructions.items.len;
+                try isel.emitPanic(.integer_overflow);
+                try isel.emit(.@"b."(.eq, @intCast((isel.instructions.items.len + 1 - skip_label) << 2)));
+                try isel.emit(.subs(.wzr, flag_ra.w(), .{ .immediate = 0 }));
+                try isel.loadReg(flag_ra, 4, .unsigned, .sp, flag_offset);
+            }
             try isel.beginWideCall(if (is_add)
                 (if (signed) "__addoei4" else "__uaddoei4")
             else
@@ -13896,9 +13934,15 @@ pub const Value = struct {
                                 .bits = @intCast(size * 8),
                             } };
                         }
-                        // A request that spans more than one register has no direct
-                        // register form; address it in memory instead.
-                        if (next_part_size > 8) return error.PartBudgetExceeded;
+                        // A request that spans more than one register: split a union of two
+                        // registers into them, address a larger one in memory instead.
+                        if (next_part_size > 8) {
+                            if (size <= 8 or size > 16) return error.PartBudgetExceeded;
+                            vi.setParts(isel, 2);
+                            _ = vi.addPart(isel, 0, 8);
+                            _ = vi.addPart(isel, 8, size - 8);
+                            continue;
+                        }
                         // Carve up to three parts around the requested region:
                         // `[0, npo)`, `[npo, npo+nps)`, `[npo+nps, size)`, skipping empties.
                         // Each part is at most one register wide except the carved head/tail
