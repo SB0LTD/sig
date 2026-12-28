@@ -20,6 +20,9 @@ Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both
   the loop uses it.
 - The compiler read one element too many for `"ab" ** 3` and other repeated
   arrays with a sentinel.
+- Without LLVM, x86-64 multiplication of integers wider than 64 bits could miss
+  an overflow: `@mulWithOverflow` answered 0, `*|` did not saturate, and the
+  safety check of `*` stayed silent. The product itself was right.
 
 ## [0.7.1] — No more crash on machines with few processors
 

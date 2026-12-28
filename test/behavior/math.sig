@@ -1180,6 +1180,47 @@ test "@mulWithOverflow bitsize 128 bits" {
     try testMulWithOverflow(i128, -1 << 63, -1 << 64, -1 << 127, 1);
 }
 
+fn testWideMulOverflow(comptime T: type) !void {
+    // Words that make carries run through the whole product.
+    const words = [_]u64{ 0, 1, 2, 3, (1 << 63) - 1, 1 << 63, (1 << 64) - 2, (1 << 64) - 1, 0x5e4b06c2a19e18cb };
+    const max = std.math.maxInt(T);
+    for (words) |a_lo| for (words) |a_hi| for (words) |b_lo| for (words[0..4]) |b_hi| {
+        const a: T = @truncate((@as(u256, a_hi) << 64) | a_lo);
+        const b: T = @truncate((@as(u256, b_hi) << 64) | b_lo);
+        const overflows = a != 0 and b > max / a;
+        try expect(@mulWithOverflow(a, b)[1] == @intFromBool(overflows));
+        try expect(@mulWithOverflow(b, a)[1] == @intFromBool(overflows));
+        try expect(a *| b == if (overflows) max else a * b);
+
+        // The same operands as the magnitudes of signed numbers.
+        const S = @Int(.signed, @bitSizeOf(T));
+        const s_max = std.math.maxInt(S);
+        const sa: S = @intCast(a >> 1);
+        const sb: S = @intCast(b >> 1);
+        const s_overflows = sa != 0 and sb > @divTrunc(s_max, sa);
+        try expect(@mulWithOverflow(sa, sb)[1] == @intFromBool(s_overflows));
+        try expect(sa *| sb == if (s_overflows) s_max else sa * sb);
+        const n_overflows = sa != 0 and sb > @as(T, 1 << (@bitSizeOf(T) - 1)) / @as(T, @intCast(sa));
+        try expect(@mulWithOverflow(-sa, sb)[1] == @intFromBool(n_overflows));
+        try expect(-sa *| sb == if (n_overflows) std.math.minInt(S) else -sa *% sb);
+    };
+}
+
+test "wide multiplication notices every overflow" {
+    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
+    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest; // TODO
+
+    try testWideMulOverflow(u128);
+    try testWideMulOverflow(u127);
+    try testWideMulOverflow(u100);
+    try testWideMulOverflow(u96);
+    try testWideMulOverflow(u77);
+    try testWideMulOverflow(u66);
+}
+
 test "@mulWithOverflow > 128 bits" {
     if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
