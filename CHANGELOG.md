@@ -4,7 +4,7 @@ All notable changes to Sig are documented here.
 
 Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both the Sig version and the upstream Zig language-base version: `sig-X.Y.Z-zigA.B.C.<sha>`.
 
-## [Unreleased]
+## [0.7.1] — Stack size on machines with few processors
 
 ### Fixed
 - The compiler could crash without a message on very large functions when it ran
