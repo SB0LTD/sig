@@ -15,6 +15,12 @@ Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both
   covers atomics, integers up to 128 bits and thread-local variables.
 
 ### Fixed
+- The aarch64 backend (SB0) accepts asm inputs that share an output's register
+  (`"0"`). std.crypto uses them since 0.7.0 and did not compile without them.
+- The aarch64 backend keeps a value alive in a loop when only an asm input in
+  the loop uses it.
+- The compiler read one element too many for `"ab" ** 3` and other repeated
+  arrays with a sentinel.
 - Without LLVM, x86-64 multiplication of integers wider than 64 bits could miss
   an overflow: `@mulWithOverflow` answered 0, `*|` did not saturate, and the
   safety check of `*` stayed silent. The product itself was right.
