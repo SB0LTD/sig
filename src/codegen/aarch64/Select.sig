@@ -44,6 +44,9 @@ va_list: union(enum) {
     },
 },
 stack_size: u24,
+/// The stack slot of the value that `defAddr` is loading from memory right now. If a part of it must
+/// leave its register meanwhile, that part is read again from this slot and not from a new one.
+returned_slot: ?struct { vi: Value.Index, slot: Value.Indirect },
 stack_align: InternPool.Alignment,
 
 // Value Tracking
@@ -12727,6 +12730,9 @@ pub const Value = struct {
                 .stack_slot => |stack_slot| .{ stack_slot, false },
                 else => unreachable,
             };
+            const outer_returned_slot = isel.returned_slot;
+            if (allocated) isel.returned_slot = .{ .vi = parent_vi, .slot = stack_slot };
+            defer isel.returned_slot = outer_returned_slot;
             _ = try def_vi.load(isel, root_ty, stack_slot.base, .{
                 .root_vi = opts.root_vi,
                 .offset = @intCast(stack_slot.offset + offset_from_parent),
@@ -12734,7 +12740,12 @@ pub const Value = struct {
                 .wrap = opts.wrap,
                 .expected_live_registers = opts.expected_live_registers,
             });
-            if (allocated) parent_vi.setParent(isel, .{ .stack_slot = stack_slot });
+            if (allocated) switch (parent_vi.parent(isel)) {
+                .unallocated => parent_vi.setParent(isel, .{ .stack_slot = stack_slot }),
+                // A part that had to leave its register during the load has already set it.
+                .stack_slot => |set_slot| assert(std.meta.eql(set_slot, stack_slot)),
+                else => unreachable,
+            };
         }
 
         fn defReg(def_vi: Value.Index, isel: *Select) !?Register.Alias {
@@ -13113,6 +13124,7 @@ pub const Value = struct {
         }
 
         fn allocStackSlot(vi: Value.Index, isel: *Select) Value.Indirect {
+            if (isel.returned_slot) |returned| if (returned.vi == vi) return returned.slot;
             const offset = vi.alignment(isel).forward(isel.stack_size);
             isel.stack_size = @intCast(offset + vi.size(isel));
             tracking_log.debug("${d} -> [sp, #0x{x}]", .{ @backingInt(vi), @abs(offset) });
@@ -15474,7 +15486,8 @@ const call = struct {
                         live_reg_entry.value.* = .allocating;
                     },
                     .allocating => {},
-                    .free => unreachable,
+                    // A scratch register of the code that stores the result took it from a value.
+                    .free => live_reg_entry.value.* = .allocating,
                 },
                 .free => {},
             }
