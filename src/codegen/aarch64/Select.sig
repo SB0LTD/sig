@@ -14343,6 +14343,11 @@ pub const Value = struct {
                                         64 => continue :storage .{ .f64 = @floatCast(imm) },
                                         128 => {
                                             const bits: u128 = @bitCast(imm);
+                                            // A half of it in a general register, as in an argument `[1]f128`.
+                                            if (!mat.ra.isVector()) break :free try isel.movImmediate(
+                                                mat.ra.x(),
+                                                @truncate(std.math.shr(u128, bits, 8 * offset)),
+                                            );
                                             const hi64: u64 = @intCast(bits >> 64);
                                             const lo64: u64 = @truncate(bits >> 0);
                                             const temp_ra = try isel.allocIntReg();
