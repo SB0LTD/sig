@@ -1238,7 +1238,11 @@ pub const Reloc = extern struct {
             assert(!reloc.flags.recover_addend);
             switch (target_machine) {
                 else => |machine| @panic(@tagName(machine)),
-                .ARM64 => try reloc.storeArm64(coff, loc_slice, reloc.addend),
+                // The linker adds the symbol, and of the sum takes the part that is asked for.
+                .ARM64 => try reloc.storeArm64(coff, loc_slice, switch (reloc.type.ARM64) {
+                    .PAGEOFFSET_12A, .PAGEOFFSET_12L => reloc.addend & 0xfff,
+                    else => reloc.addend,
+                }),
                 .AMD64 => switch (reloc.type.AMD64) {
                     else => |kind| @panic(@tagName(kind)),
                     .ABSOLUTE => {},
@@ -1617,7 +1621,7 @@ pub const Reloc = extern struct {
         const low: i64 = if (field.signed) -(@as(i64, 1) << (len - 1)) else 0;
         if (stored << field.scale != value or stored < low or stored >= low + (@as(i64, 1) << len))
             return coff.base.comp.link_diags.fail("relocation {t} of '{s}' out of range: 0x{x}", .{
-                kind, reloc.target.get(coff).gmi.name(coff).toSlice(coff), value,
+                kind, if (reloc.target.get(coff).gmi == .none) "a local symbol" else reloc.target.get(coff).gmi.name(coff).toSlice(coff), value,
             });
         const bits: u32 = @truncate(@as(u64, @bitCast(stored)));
         std.mem.writeInt(u32, loc[0..4], (instruction & ~field.mask) | (field.mask & switch (kind) {
@@ -7698,8 +7702,7 @@ fn flushMoved(coff: *Coff, ni: MappedFile.Node.Index) !void {
             if (member.kind == .coff)
                 try coff.pending_members.put(coff.base.comp.gpa, mi, {});
         },
-        .archive_member,
-        => {},
+        .archive_member => |mi| coff.storeMemberSize(mi),
         .image_section => |si| {
             const sym = si.get(coff);
             const flags = coff.targetLoad(&sym.section_number.header(coff).flags);
@@ -7844,6 +7847,24 @@ fn flushMoved(coff: *Coff, ni: MappedFile.Node.Index) !void {
     try ni.childrenMoved(coff.base.comp.gpa, &coff.mf);
 }
 
+/// The header of a member says how much there is up to the next one.
+fn storeMemberSize(coff: *Coff, mi: Member.Index) void {
+    const content_ni = mi.get(coff).content_ni;
+    const content_offset, _ = content_ni.location(&coff.mf).resolve(&coff.mf);
+    const next_offset = if (content_ni.next(&coff.mf).unwrap()) |next_ni| offset: {
+        assert(coff.getNode(next_ni) == .archive_member_header);
+        break :offset next_ni.location(&coff.mf).resolve(&coff.mf)[0];
+    } else offset: {
+        assert(content_ni.parent(&coff.mf) == Node.known.file.toOptional());
+        // This must take into account the final file size. If there are trailing
+        // bytes, they will be expected to contain another valid member header
+        break :offset coff.mf.memory_map.memory.len;
+    };
+
+    // Not inserting IMAGE_ARCHIVE_PAD `\n` byte here, because we are expanding to full size
+    Member.storeHeaderDecimalStr(&mi.get(coff).headerPtr(coff).size, next_offset - content_offset);
+}
+
 fn flushResized(coff: *Coff, ni: MappedFile.Node.Index) !void {
     const offset, const size = ni.location(&coff.mf).resolve(&coff.mf);
     log.debug("flushResized({s}, n{d}, 0x{x})", .{ @tagName(coff.getNode(ni)), ni, size });
@@ -7879,22 +7900,7 @@ fn flushResized(coff: *Coff, ni: MappedFile.Node.Index) !void {
         .signature,
         .archive_member_header,
         => unreachable,
-        .archive_member => |mi| {
-            const content_ni = mi.get(coff).content_ni;
-            const content_offset, _ = content_ni.location(&coff.mf).resolve(&coff.mf);
-            const next_offset = if (content_ni.next(&coff.mf).unwrap()) |next_ni| offset: {
-                assert(coff.getNode(next_ni) == .archive_member_header);
-                break :offset next_ni.location(&coff.mf).resolve(&coff.mf)[0];
-            } else offset: {
-                assert(content_ni.parent(&coff.mf) == Node.known.file.toOptional());
-                // This must take into account the final file size. If there are trailing
-                // bytes, they will be expected to contain another valid member header
-                break :offset coff.mf.memory_map.memory.len;
-            };
-
-            // Not inserting IMAGE_ARCHIVE_PAD `\n` byte here, because we are expanding to full size
-            Member.storeHeaderDecimalStr(&mi.get(coff).headerPtr(coff).size, next_offset - content_offset);
-        },
+        .archive_member => |mi| coff.storeMemberSize(mi),
         .coff_header,
         .optional_header,
         .data_directories,
