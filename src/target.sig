@@ -393,6 +393,8 @@ pub fn supportsStackProtector(target: *const std.Target, backend: std.lang.Compi
     }
     return switch (backend) {
         .stage2_llvm => true,
+        // The guard value is in the thread control block, at an address all C libraries share.
+        .stage2_x86_64 => target.os.tag == .linux and target.cpu.arch == .x86_64 and target.ptrBitWidth() == 64,
         else => false,
     };
 }

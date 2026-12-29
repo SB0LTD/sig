@@ -5,7 +5,6 @@ const Allocator = std.mem.Allocator;
 
 const target_util = @import("../target.sig");
 const Compilation = @import("../Compilation.sig");
-const build_options = @import("build_options");
 const trace = @import("../tracy.sig").trace;
 const Module = @import("../Module.sig");
 
@@ -106,12 +105,12 @@ const libcxx_thread_files = [_][]const u8{
 
 pub const BuildError = error{
     AlreadyReported,
-    ZigCompilerNotBuiltWithLLVMExtensions,
+    NoCCompilerForTarget,
 } || std.Io.Cancelable || Allocator.Error;
 
 pub fn buildLibCxx(comp: *Compilation, prog_node: std.Progress.Node) BuildError!void {
-    if (!build_options.have_llvm) {
-        return error.ZigCompilerNotBuiltWithLLVMExtensions;
+    if (!Compilation.canCompileC(comp.getTarget())) {
+        return error.NoCCompilerForTarget;
     }
 
     const tracy = trace(@src());
@@ -280,8 +279,8 @@ pub fn buildLibCxx(comp: *Compilation, prog_node: std.Progress.Node) BuildError!
 }
 
 pub fn buildLibCxxAbi(comp: *Compilation, prog_node: std.Progress.Node) BuildError!void {
-    if (!build_options.have_llvm) {
-        return error.ZigCompilerNotBuiltWithLLVMExtensions;
+    if (!Compilation.canCompileC(comp.getTarget())) {
+        return error.NoCCompilerForTarget;
     }
 
     const tracy = trace(@src());

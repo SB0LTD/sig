@@ -42,6 +42,7 @@ const dev = @import("dev.sig");
 const Module = @import("Module.sig");
 const libllvm = @import("codegen/llvm/lib.sig");
 const CabirGen = @import("CabirGen.sig");
+const listing = @import("listing.sig");
 const debugLogScopeEnabled = @import("main.sig").debugLogScopeEnabled;
 
 pub const Config = @import("Compilation/Config.sig");
@@ -2529,11 +2530,11 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             if (comp.wantBuildLibUnwindFromSource()) {
                 comp.oneshot_queued_jobs.libunwind = true;
             }
-            if (build_options.have_llvm and is_exe_or_dyn_lib and comp.config.link_libcpp) {
+            if (canCompileC(target) and is_exe_or_dyn_lib and comp.config.link_libcpp) {
                 comp.oneshot_queued_jobs.libcxx = true;
                 comp.oneshot_queued_jobs.libcxxabi = true;
             }
-            if (build_options.have_llvm and is_exe_or_dyn_lib and comp.config.any_sanitize_thread) {
+            if (canCompileC(target) and is_exe_or_dyn_lib and comp.config.any_sanitize_thread) {
                 comp.oneshot_queued_jobs.libtsan = true;
             }
 
@@ -2674,6 +2675,14 @@ pub fn clearMiscFailures(comp: *Compilation) void {
 
 pub fn getTarget(comp: *const Compilation) *const Target {
     return &comp.root_mod.resolved_target.result;
+}
+
+/// Whether this compiler can turn C, C++ and assembly sources into objects for `target`. The C
+/// libraries and runtimes that are built from source ask this; it is the one place to change when
+/// that no longer takes clang.
+pub fn canCompileC(target: *const Target) bool {
+    _ = target;
+    return build_options.have_llvm;
 }
 
 /// Only legal to call when cache mode is incremental and a link file is present.
@@ -3390,6 +3399,33 @@ fn flush(comp: *Compilation, arena: Allocator) (Io.Cancelable || Allocator.Error
             error.AlreadyReported => return,
         };
     }
+    if (comp.emit_asm) |raw| if (comp.zcu != null and !comp.config.use_llvm) {
+        comp.emitListing(arena, try comp.resolveEmitPathFlush(arena, .artifact, raw)) catch |err| switch (err) {
+            error.Canceled, error.OutOfMemory => |e| return e,
+            else => |e| comp.link_diags.addError("unable to write the assembly listing: {t}", .{e}),
+        };
+    };
+}
+
+/// `-femit-asm` of the self-hosted backends, from the file that has just been linked.
+fn emitListing(comp: *Compilation, arena: Allocator, path: Cache.Path) !void {
+    const io = comp.io;
+    const arch = comp.getTarget().cpu.arch;
+    const lf = comp.bin_file orelse
+        return comp.link_diags.addError("-femit-asm lists the emitted binary with this backend: do not disable it", .{});
+    if (lf.tag == .sb0) return; // That linker has written it.
+    if (!listing.supports(arch))
+        return comp.link_diags.addError("-femit-asm is not implemented for {t} by this backend", .{arch});
+    const object = try lf.emit.root_dir.handle.readFileAlloc(io, lf.emit.sub_path, arena, .unlimited);
+    const file = try path.root_dir.handle.createFile(io, path.sub_path, .{});
+    defer file.close(io);
+    var buffer: [4096]u8 = undefined;
+    var file_writer = file.writer(io, &buffer);
+    listing.write(arena, arch, object, &file_writer.interface) catch |err| switch (err) {
+        error.WriteFailed => return file_writer.err.?,
+        else => |e| return e,
+    };
+    file_writer.interface.flush() catch return file_writer.err.?;
 }
 
 /// This function is called by the frontend before flush(). It communicates that
@@ -7514,6 +7550,46 @@ fn buildOutputFromZig(
     out.* = crt_file;
 
     try comp.queuePrelinkTaskMode(crt_file.full_object_path, false, &config);
+}
+
+/// Like `build_crt_file`, from a file of the library directory written in Sig.
+pub fn buildCrtFileFromSig(
+    comp: *Compilation,
+    src_basename: []const u8,
+    root_name: []const u8,
+    /// `.Obj`, or `.Lib` for a static library.
+    output_mode: std.lang.OutputMode,
+    misc_task_tag: MiscTask,
+    prog_node: std.Progress.Node,
+) SubUpdateError!void {
+    const gpa = comp.gpa;
+    const io = comp.io;
+    const target = comp.getTarget();
+    const basename = try std.sig.binNameAlloc(gpa, .{
+        .root_name = root_name,
+        .cpu_arch = target.cpu.arch,
+        .os_tag = target.os.tag,
+        .ofmt = target.ofmt,
+        .abi = target.abi,
+        .output_mode = output_mode,
+    });
+
+    var out: ?CrtFile = null;
+    try comp.buildOutputFromZig(
+        src_basename,
+        root_name,
+        output_mode,
+        .static,
+        misc_task_tag,
+        prog_node,
+        .{ .allow_lto = false },
+        &out,
+    );
+
+    comp.mutex.lockUncancelable(io);
+    defer comp.mutex.unlock(io);
+    try comp.crt_files.ensureUnusedCapacity(gpa, 1);
+    comp.crt_files.putAssumeCapacityNoClobber(basename, out.?);
 }
 
 pub const CrtFileOptions = struct {

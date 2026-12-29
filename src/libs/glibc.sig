@@ -14,6 +14,7 @@ const trace = @import("../tracy.sig").trace;
 const Cache = std.Build.Cache;
 const Module = @import("../Module.sig");
 const link = @import("../link.sig");
+const stub = @import("stub.sig");
 
 pub const Lib = struct {
     name: []const u8,
@@ -164,9 +165,8 @@ pub const CrtFile = enum {
 /// TODO replace anyerror with explicit error set, recording user-friendly errors with
 /// lockAndSetMiscFailure and returning error.AlreadyReported. see libcxx.sig for example.
 pub fn buildCrtFile(comp: *Compilation, crt_file: CrtFile, prog_node: std.Progress.Node) anyerror!void {
-    if (!build_options.have_llvm) {
-        return error.ZigCompilerNotBuiltWithLLVMExtensions;
-    }
+    if (!Compilation.canCompileC(comp.getTarget())) return buildCrtFileFromSig(comp, crt_file, prog_node);
+
     const gpa = comp.gpa;
     var arena_allocator = std.heap.ArenaAllocator.init(gpa);
     defer arena_allocator.deinit();
@@ -361,6 +361,35 @@ pub fn buildCrtFile(comp: *Compilation, crt_file: CrtFile, prog_node: std.Progre
                 .pic = true,
             });
         },
+    }
+}
+
+/// The architectures `lib/libc/glibc/crt.sig` and `nonshared.sig` have start code and constants for.
+fn haveSigCrt(target: *const std.Target) bool {
+    return switch (target.cpu.arch) {
+        .aarch64, .aarch64be, .arm, .armeb, .riscv32, .riscv64, .thumb, .thumbeb, .x86, .x86_64 => true,
+        else => false,
+    };
+}
+
+/// Without a C compiler: the same symbols, written in Sig.
+fn buildCrtFileFromSig(comp: *Compilation, crt_file: CrtFile, prog_node: std.Progress.Node) !void {
+    if (!haveSigCrt(comp.getTarget())) return error.NoCCompilerForTarget;
+    switch (crt_file) {
+        .scrt1_o => try comp.buildCrtFileFromSig(
+            "libc" ++ path.sep_str ++ "glibc" ++ path.sep_str ++ "crt.sig",
+            if (comp.config.output_mode == .Exe and !comp.config.pie) "crt1" else "Scrt1",
+            .Obj,
+            .@"glibc Scrt1.o",
+            prog_node,
+        ),
+        .libc_nonshared_a => try comp.buildCrtFileFromSig(
+            "libc" ++ path.sep_str ++ "glibc" ++ path.sep_str ++ "nonshared.sig",
+            "c_nonshared",
+            .Lib,
+            .@"glibc libc_nonshared.a",
+            prog_node,
+        ),
     }
 }
 
@@ -675,9 +704,7 @@ pub fn buildSharedObjects(comp: *Compilation, prog_node: std.Progress.Node) anye
     const tracy = trace(@src());
     defer tracy.end();
 
-    if (!build_options.have_llvm) {
-        return error.ZigCompilerNotBuiltWithLLVMExtensions;
-    }
+    if (!stub.available(comp)) return error.NoCCompilerForTarget;
 
     const gpa = comp.gpa;
     const io = comp.io;
@@ -705,6 +732,7 @@ pub fn buildSharedObjects(comp: *Compilation, prog_node: std.Progress.Node) anye
     defer man.deinit();
     man.hash.addBytes(build_options.version);
     man.hash.addBytes(build_options.sig_version);
+    if (stub.direct(comp)) man.hash.addBytes("direct stubs");
     man.hash.add(target.cpu.arch);
     man.hash.add(target.abi);
     man.hash.add(target_version);
@@ -1209,6 +1237,17 @@ fn buildSharedLib(
     const version: Version = .{ .major = lib.sover, .minor = 0, .patch = 0 };
     const ld_basename = path.basename(comp.getTarget().standardDynamicLinkerPath().get().?);
     const soname = if (mem.eql(u8, lib.name, "ld")) ld_basename else basename;
+
+    if (stub.direct(comp)) return stub.build(
+        comp,
+        arena,
+        bin_directory,
+        asm_file_basename,
+        all_map_basename,
+        basename,
+        soname,
+        .@"glibc shared object",
+    );
 
     const optimize_mode = comp.compilerRtOptMode();
     const strip = comp.compilerRtStrip();

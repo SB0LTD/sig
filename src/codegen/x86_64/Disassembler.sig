@@ -41,6 +41,7 @@ pub fn next(dis: *Disassembler) Error!?Instruction {
     };
 
     const enc = try dis.parseEncoding(prefixes) orelse return error.UnknownOpcode;
+    try checkOperands(enc);
     switch (enc.data.op_en) {
         .z => return inst(enc, .{}),
         .o => {
@@ -105,6 +106,8 @@ pub fn next(dis: *Disassembler) Error!?Instruction {
                 .legacy = prefixes.legacy,
                 .rex = prefixes.rex,
             }, modrm.op1) orelse return error.UnknownOpcode;
+            try checkOperands(act_enc);
+            if (!(if (modrm.direct()) act_enc.data.ops[0].isRegister() else isSizedMemory(act_enc.data.ops[0]))) return error.Todo;
             const sib = if (modrm.sib()) try dis.parseSibByte() else null;
 
             if (modrm.direct()) {
@@ -173,11 +176,20 @@ pub fn next(dis: *Disassembler) Error!?Instruction {
             const src_bit_size = enc.data.ops[1].regBitSize();
 
             if (modrm.direct()) {
+                if (!enc.data.ops[0].isRegister()) return error.Todo;
+                const op3: Instruction.Operand = switch (enc.data.op_en) {
+                    .mri => .{ .imm = try dis.parseImm(enc.data.ops[2]) },
+                    .mrc => .{ .reg = .cl },
+                    .mr => .none,
+                    else => unreachable,
+                };
                 return inst(enc, .{
                     .op1 = .{ .reg = parseGpRegister(modrm.op2, prefixes.rex.b, prefixes.rex, enc.data.ops[0].regBitSize()) },
-                    .op2 = .{ .reg = parseGpRegister(modrm.op1, prefixes.rex.x, prefixes.rex, src_bit_size) },
+                    .op2 = .{ .reg = parseGpRegister(modrm.op1, prefixes.rex.r, prefixes.rex, src_bit_size) },
+                    .op3 = op3,
                 });
             }
+            if (!isSizedMemory(enc.data.ops[0])) return error.Todo;
 
             const dst_bit_size = enc.data.ops[0].memBitSize();
             const disp = try dis.parseDisplacement(modrm, sib);
@@ -217,18 +229,20 @@ pub fn next(dis: *Disassembler) Error!?Instruction {
             const dst_bit_size = enc.data.ops[0].regBitSize();
 
             if (modrm.direct()) {
+                if (!enc.data.ops[1].isRegister()) return error.Todo;
                 const op3: Instruction.Operand = switch (enc.data.op_en) {
                     .rm => .none,
                     .rmi => .{ .imm = try dis.parseImm(enc.data.ops[2]) },
                     else => unreachable,
                 };
                 return inst(enc, .{
-                    .op1 = .{ .reg = parseGpRegister(modrm.op1, prefixes.rex.x, prefixes.rex, dst_bit_size) },
+                    .op1 = .{ .reg = parseGpRegister(modrm.op1, prefixes.rex.r, prefixes.rex, dst_bit_size) },
                     .op2 = .{ .reg = parseGpRegister(modrm.op2, prefixes.rex.b, prefixes.rex, enc.data.ops[1].regBitSize()) },
                     .op3 = op3,
                 });
             }
 
+            if (enc.data.ops[1] != .m and !isSizedMemory(enc.data.ops[1])) return error.Todo;
             const src_bit_size = if (enc.data.ops[1] == .m) dst_bit_size else enc.data.ops[1].memBitSize();
             const disp = try dis.parseDisplacement(modrm, sib);
             const op3: Instruction.Operand = switch (enc.data.op_en) {
@@ -260,8 +274,22 @@ pub fn next(dis: *Disassembler) Error!?Instruction {
                 .op3 = op3,
             });
         },
-        .rm0, .vm, .vmi, .rvm, .rvmr, .rvmi, .mvr, .rmv => unreachable, // TODO
+        .rm0, .vm, .vmi, .rvm, .rvmr, .rvmi, .mvr, .rmv => return error.Todo,
     }
+}
+
+/// Only general purpose registers and memory are decoded.
+fn checkOperands(enc: Encoding) error{Todo}!void {
+    if (enc.data.mode.isVex()) return error.Todo;
+    for (enc.data.ops) |op| switch (op) {
+        .mrip8, .sreg, .st0, .st, .mm, .mm_m64, .cr, .dr => return error.Todo,
+        .xmm0, .xmm, .xmm_m8, .xmm_m16, .xmm_m32, .xmm_m64, .xmm_m128, .ymm, .ymm_m256 => return error.Todo,
+        else => {},
+    };
+}
+
+fn isSizedMemory(op: Encoding.Op) bool {
+    return op != .m and op != .moffs and op.isMemory();
 }
 
 fn inst(encoding: Encoding, args: struct {
@@ -402,7 +430,7 @@ fn parseImm(dis: *Disassembler, kind: Encoding.Op) !Immediate {
         .imm16 => Immediate.u(try reader.takeInt(u16, .little)),
         .imm32 => Immediate.u(try reader.takeInt(u32, .little)),
         .imm64 => Immediate.u(try reader.takeInt(u64, .little)),
-        else => unreachable,
+        else => return error.Todo,
     };
     return imm;
 }

@@ -22,6 +22,7 @@ const Value = @import("../../Value.sig");
 const abi = @import("abi.sig");
 const bits = @import("bits.sig");
 const encoder = @import("encoder.sig");
+const stack_protector = @import("../stack_protector.sig");
 
 const Condition = bits.Condition;
 const Immediate = bits.Immediate;
@@ -134,6 +135,8 @@ mir_table: std.ArrayList(Mir.Inst.Index) = .empty,
 /// To perform the reloc, write 32-bit signed little-endian integer
 /// which is a relative jump, based on the address following the reloc.
 epilogue_relocs: std.ArrayList(Mir.Inst.Index) = .empty,
+/// Where the stack protector keeps its value, above everything else in the frame.
+stack_guard: ?FrameIndex = null,
 
 reused_operands: std.bit_set.Static(Air.Liveness.bpi - 1) = undefined,
 inst_tracking: InstTrackingMap = .empty,
@@ -2134,6 +2137,19 @@ fn gen(
         const backpatch_stack_alloc = try self.asmPlaceholder();
         const backpatch_stack_alloc_extra = try self.asmPlaceholder();
 
+        if (stack_protector.needed(zcu, self.mod, self.air)) {
+            // The register is no argument and no result in any convention. In `auto` it belongs to
+            // the caller, so it counts as used and is saved.
+            if (fn_info.cc == .auto) self.register_manager.getRegAssumeFree(.r11, null);
+            const slot = try self.allocFrameIndex(.init(.{ .size = 8, .alignment = .@"8" }));
+            self.stack_guard = slot;
+            try self.asmRegisterMemory(.{ ._, .mov }, .r11, stack_guard_value);
+            try self.asmMemoryRegister(.{ ._, .mov }, .{
+                .base = .{ .frame = slot },
+                .mod = .{ .rm = .{ .size = .qword } },
+            }, .r11);
+        }
+
         switch (self.ret_mcv.long) {
             .none, .unreach => {},
             .indirect => {
@@ -2220,6 +2236,18 @@ fn gen(
                     .column = func.rbrace_column,
                 } },
             });
+            if (self.stack_guard) |slot| {
+                try self.asmRegisterMemory(.{ ._, .mov }, .r11, .{
+                    .base = .{ .frame = slot },
+                    .mod = .{ .rm = .{ .size = .qword } },
+                });
+                try self.asmRegisterMemory(.{ ._, .sub }, .r11, stack_guard_value);
+                const intact = try self.asmJccReloc(.z, undefined);
+                const call_frame_align = &self.frame_allocs.items(.abi_align)[@backingInt(FrameIndex.call_frame)];
+                call_frame_align.* = call_frame_align.max(.@"16");
+                try self.asmImmediate(.{ ._, .call }, .{ .extern_func = try self.addString("__stack_chk_fail") });
+                self.performReloc(intact);
+            }
             const backpatch_stack_dealloc = try self.asmPlaceholder();
             const backpatch_pop_callee_preserved_regs = try self.asmPlaceholder();
             try self.asmRegister(.{ ._, .pop }, .rbp);
@@ -2339,6 +2367,12 @@ fn gen(
         }
     } else try self.genMainBody(zir, func_zir_inst, func.comptime_args, air_arg_count);
 }
+
+/// What the C library puts there for each thread (`target_util.supportsStackProtector`).
+const stack_guard_value: Memory = .{
+    .base = .{ .reg = .fs },
+    .mod = .{ .rm = .{ .size = .qword, .disp = 0x28 } },
+};
 
 fn genMainBody(
     cg: *CodeGen,
@@ -175448,11 +175482,17 @@ fn computeFrameLayout(self: *CodeGen, cc: std.lang.CallingConvention.Tag) !Frame
     {
         const SortContext = struct {
             frame_align: @TypeOf(frame_align),
+            stack_guard: ?FrameIndex,
             pub fn lessThan(context: @This(), lhs: FrameIndex, rhs: FrameIndex) bool {
+                // The last one is the highest: what runs over the end of any other finds it.
+                if (context.stack_guard) |guard| {
+                    if (lhs == guard) return false;
+                    if (rhs == guard) return true;
+                }
                 return context.frame_align[@backingInt(lhs)].compare(.gt, context.frame_align[@backingInt(rhs)]);
             }
         };
-        const sort_context = SortContext{ .frame_align = frame_align };
+        const sort_context = SortContext{ .frame_align = frame_align, .stack_guard = self.stack_guard };
         std.mem.sort(FrameIndex, stack_frame_order, sort_context, SortContext.lessThan);
     }
 
