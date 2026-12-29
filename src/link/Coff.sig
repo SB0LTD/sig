@@ -7447,9 +7447,12 @@ fn flushResized(coff: *Coff, ni: MappedFile.Node.Index) !void {
             const section = &coff.sectionTableSlice()[section_index];
             coff.targetStore(&section.size_of_raw_data, @intCast(size));
             if (coff.isImage() and size > coff.targetLoad(&section.virtual_size)) {
+                // Room to grow saves moving the sections after this one, but Windows does not start
+                // images near 2 GB: a large section gets a fixed amount of it.
+                const spare = @min(size * 3, 64 * 1024 * 1024);
                 const virtual_size = std.mem.alignForward(
                     u32,
-                    @intCast(size * 4),
+                    @intCast(size + spare),
                     coff.optionalHeaderField(.section_alignment),
                 );
                 coff.targetStore(&section.virtual_size, virtual_size);

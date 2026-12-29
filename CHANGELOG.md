@@ -15,6 +15,7 @@ Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both
   covers atomics, integers up to 128 bits and thread-local variables.
 - Programs for ARM64 Linux, Windows and macOS build without LLVM and LLD (`-fno-llvm -fno-lld`),
   with threads and thread-local variables. Before, this backend made programs only for SB0.
+- ARM64 programs built without LLVM copy and compare memory in blocks, no longer byte by byte.
 
 ### Fixed
 - On Windows the compiler could stop with `INVALID_PARAMETER`, about once in 1000
@@ -23,6 +24,8 @@ Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both
 - Windows programs could crash on processors without AVX when built with `-fno-lld`: object files did not
   say how their constants must be aligned, and the linker took 1 byte.
 - With `-fno-lld`, `-femit-bin=DIR/program.exe` failed for Windows: the import library's path had `DIR` twice.
+- With `-fno-lld`, large Windows programs could reserve so much address space that Windows refused to
+  start them.
 - With `-fno-lld`, thread local variables of Windows programs could miss their alignment, and every
   thread got a block of 64 KB for them. The block has the size and alignment they need now.
 - The aarch64 backend read a field of an extern variable from the wrong address.
