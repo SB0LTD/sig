@@ -242,13 +242,15 @@ fn __sig_smulh64() callconv(.naked) void {
 
 /// n / d: the bits of n, the highest first, move into the rest; those of the quotient follow.
 fn divide(comptime n: Regs, comptime d: Regs, comptime rest: Regs) []const u8 {
-    @setEvalBranchQuota(200_000);
-    return each("clr", "clr", rest) ++ comptime print(" ldi r{d}, {d}\n mov r0, r{d}\n", .{ rest[0], 8 * n.len, rest[0] }) ++
-        comptime print(" clr r{d}\n1:\n", .{rest[0]}) ++
-        each("lsl", "rol", n) ++ each("rol", "rol", rest) ++
-        // A bit more than the registers have: certainly not less.
-        " brcs 2f\n" ++ both("cp", "cpc", rest, d) ++ " brcs 3f\n2:\n" ++
-        both("sub", "sbc", rest, d) ++ comptime print(" inc r{d}\n3:\n dec r0\n brne 1b\n", .{n[0]});
+    comptime {
+        @setEvalBranchQuota(200_000);
+        return each("clr", "clr", rest) ++ print(" ldi r{d}, {d}\n mov r0, r{d}\n", .{ rest[0], 8 * n.len, rest[0] }) ++
+            print(" clr r{d}\n1:\n", .{rest[0]}) ++
+            each("lsl", "rol", n) ++ each("rol", "rol", rest) ++
+            // A bit more than the registers have: certainly not less.
+            " brcs 2f\n" ++ both("cp", "cpc", rest, d) ++ " brcs 3f\n2:\n" ++
+            both("sub", "sbc", rest, d) ++ print(" inc r{d}\n3:\n dec r0\n brne 1b\n", .{n[0]});
+    }
 }
 /// The same for signed numbers with the function `name`: the quotient is negative if the signs
 /// differ, and the rest has the sign of n. Those are on the stack during the call.
