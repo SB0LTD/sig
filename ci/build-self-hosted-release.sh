@@ -2,7 +2,7 @@
 # Build a full LLVM-backed Sig release binary using an existing Sig compiler.
 # Usage: build-self-hosted-release.sh BOOTSTRAP LLVM_PREFIX TARGET OUTPUT CACHE
 # SIG_RELEASE_FLAGS: more arguments for the build, separated by spaces.
-# SIG_ZPM_DIR: a zpm checkout to take the optimizer from (default: the commit in ci/zpm.commit).
+# SIG_ZPM_DIR: a zpm checkout to take the optimizer and the PDB writer from (default: the commit in ci/zpm.commit).
 # SIG_RELEASE_LIB_DIR: the library directory for everything but the compiler's own code (default: lib).
 set -euo pipefail
 
@@ -69,6 +69,7 @@ if [ -z "$ZPM_DIR" ]; then
 fi
 ZPM_DIR="$(absolute_existing "$ZPM_DIR")"
 test -f "$ZPM_DIR/src/opt/opt.sig"
+test -f "$ZPM_DIR/src/pdb/pdb.sig"
 
 ZIG_VERSION="$(sed -n 's/^const zig_version:.*major = \([0-9]*\), \.minor = \([0-9]*\), \.patch = \([0-9]*\).*/\1.\2.\3/p' "$ROOT/build.sig" | head -1)"
 SIG_VERSION="$(sed -n 's/^const sig_version_string = "\([^"]*\)".*/\1/p' "$ROOT/build.sig" | head -1)"
@@ -79,6 +80,7 @@ BUILD_OPTIONS="$CACHE/release_build_options.sig"
 cat > "$BUILD_OPTIONS" <<EOF
 pub const have_llvm: bool = true;
 pub const have_optimizer: bool = true;
+pub const have_pdb: bool = true;
 pub const llvm_has_m68k: bool = true;
 pub const llvm_has_csky: bool = true;
 pub const llvm_has_arc: bool = true;
@@ -192,10 +194,12 @@ cd "$ROOT"
   --dep aro \
   --dep std \
   --dep sig_opt \
+  --dep sig_pdb \
   -Mroot=src/main.sig \
   "-Mbuild_options=$BUILD_OPTIONS" \
   -Maro=lib/compiler/aro/aro.sig \
   "-Msig_opt=$ZPM_DIR/src/opt/opt.sig" \
+  "-Msig_pdb=$ZPM_DIR/src/pdb/pdb.sig" \
   "-Mstd=$ROOT/lib/std/std.sig" \
   --name sig \
   --cache-dir "$CACHE/compiler" \

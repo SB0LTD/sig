@@ -26,7 +26,7 @@ if [[ -z "$ZIG_VERSION" ]]; then
   exit 1
 fi
 REVISION="$(git -C "$ROOT" rev-parse --short=7 HEAD 2>/dev/null || echo unknown)"
-# The optimizer comes from zpm, as in release builds.
+# The optimizer and the PDB writer come from zpm, as in release builds.
 ZPM_DIR="${SIG_ZPM_DIR:-}"
 if [[ -z "$ZPM_DIR" ]]; then
   ZPM_DIR="$CACHE/zpm"
@@ -35,6 +35,7 @@ fi
 ZPM_DIR="$(realpath "$ZPM_DIR")"
 cat > "$OPTIONS" <<EOF
 pub const have_optimizer: bool = true;
+pub const have_pdb: bool = true;
 pub const have_llvm: bool = false;
 pub const llvm_has_m68k: bool = false;
 pub const llvm_has_csky: bool = false;
@@ -59,7 +60,7 @@ pub const dev: enum { full, bootstrap, ast_gen, sema, cbe, @"aarch64-linux", @"p
 EOF
 cd "$ROOT"
 "$BOOTSTRAP" build-exe --stack 62914560 --Sig-lib-dir "$ROOT/lib" -mcpu=baseline -OReleaseFast -fllvm -flld \
-  --dep build_options --dep aro --dep std --dep sig_opt -Mroot=src/main.sig \
+  --dep build_options --dep aro --dep std --dep sig_opt --dep sig_pdb -Mroot=src/main.sig \
   "-Mbuild_options=$OPTIONS" -Maro=lib/compiler/aro/aro.sig \
-  "-Msig_opt=$ZPM_DIR/src/opt/opt.sig" "-Mstd=$ROOT/lib/std/std.sig" --cache-dir "$CACHE/objects" -lc "-femit-bin=$OUTPUT"
+  "-Msig_opt=$ZPM_DIR/src/opt/opt.sig" "-Msig_pdb=$ZPM_DIR/src/pdb/pdb.sig" "-Mstd=$ROOT/lib/std/std.sig" --cache-dir "$CACHE/objects" -lc "-femit-bin=$OUTPUT"
 "$OUTPUT" version
