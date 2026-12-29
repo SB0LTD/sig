@@ -47,6 +47,16 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
         },
         .arch = .x86,
         .registers = &registers,
+        // C aligns nothing but vectors and `f128` to more than 4 bytes there, and the latter only
+        // on some systems, see `convention`.
+        .va_list = .{ .kind = .pointer, .max_align = if (wideArgs(&mod.resolved_target.result)) 16 else 4 },
+    };
+}
+/// Whether variable arguments may be vectors and `f128`, which lie at multiples of 16 then.
+fn wideArgs(target: *const std.Target) bool {
+    return switch (target.os.tag) {
+        .windows, .uefi => false,
+        else => true,
     };
 }
 
@@ -202,7 +212,12 @@ pub fn convention(b: *front.Build, info: InternPool.Key.FuncType, more: []const 
         out.stack = o.at + room;
         return;
     }
-    const r: Rules = try .of(b, info.cc);
+    var r: Rules = try .of(b, info.cc);
+    if (info.is_var_args) {
+        // All of them are on the stack then.
+        r.ints = &.{};
+        r.more = false;
+    }
     var ni: usize = 0;
     var nv: u32 = 0;
     var at: u32 = 0;
@@ -226,6 +241,13 @@ pub fn convention(b: *front.Build, info: InternPool.Key.FuncType, more: []const 
         const ps = &out.args[k].?.pieces;
         const size = b.tySize(ty);
         const kind = ty.zigTypeTag(zcu);
+        if (info.is_var_args and k >= named.len) {
+            // `va_arg` goes by the type's own alignment: where that is not what C does, neither
+            // side knows what the other means.
+            const wide = kind == .vector or (kind == .float and ty.floatBits(b.cg.target) == 128);
+            if (wide != (b.tyAlign(ty).toByteUnits().? > 4) and wideArgs(b.cg.target)) return no("alignment of a variable argument");
+            if (wide and !wideArgs(b.cg.target)) return no("variable argument of 16 bytes");
+        }
         if (kind == .vector) {
             const t = b.one(ty) catch return no("vector in a C call");
             if (nv < 3 and !info.is_var_args) {
@@ -249,6 +271,8 @@ pub fn convention(b: *front.Build, info: InternPool.Key.FuncType, more: []const 
         at += @intCast(std.mem.alignForward(u64, size, 4));
     }
     out.stack = at + room;
+    // Behind the caller's ebp and the return address.
+    if (info.is_var_args) out.va = .{ .stack = 8, .named = at };
     if (r.pops and !info.is_var_args) out.pop = at else if (hidden and r.pops_hidden) out.pop = 4;
 }
 
@@ -357,7 +381,9 @@ const registers: front.AsmRegisters = .{
     .gp = &.{ as.eax, as.ecx, as.edx, as.ebx, as.esi, as.edi },
     .sse = &.{ 0, 1, 2, 3, 4, 5 },
     .bytes = 0b1111,
+    .stack = true,
     .memory = true,
+    .saves = true,
 };
 
 // Machine code.
@@ -502,9 +528,12 @@ const Sink = struct {
     pub fn inst(s: *Sink, m: as.M) ir.Error!void {
         if (m.op == .call_sym) switch (s.syms[m.aux]) {
             .breakpoint => return s.code.bytes(&.{0xcc}), // int3
-            .assembly => |a| return s.assembly(a) catch |e| switch (e) {
-                error.OutOfMemory => s.refuse("memory for inline assembly"),
-                else => |x| x,
+            .assembly => |a| {
+                s.assembly(a) catch |e| return switch (e) {
+                    error.OutOfMemory => s.refuse("memory for inline assembly"),
+                    else => |x| x,
+                };
+                return s.saves(a);
             },
             else => {},
         };
@@ -539,6 +568,11 @@ const Sink = struct {
                 switch (a.places[first + o.index]) {
                     .reg => |r| {
                         const loc: Loc = @bitCast(r.loc);
+                        if (r.mem) {
+                            if (loc.kind != .gp) return s.refuse("memory operand of inline assembly");
+                            op.value = .{ .mem = .{ .base = gp_names[loc.n][0] } };
+                            continue;
+                        }
                         op.size = @intCast(r.ty.size());
                         op.value = switch (loc.kind) {
                             .gp => .{ .reg = gp_names[loc.n][0] },
@@ -607,6 +641,23 @@ const Sink = struct {
         }
         try s.code.bytes(out.sections[0].bytes);
     }
+    /// Outputs beyond the second go to memory.
+    fn saves(s: *Sink, a: *const front.Assembly) ir.Error!void {
+        for (a.places) |place| switch (place) {
+            .reg => |r| if (r.save) |off| {
+                const loc: Loc = @bitCast(r.loc);
+                const at: Loc = @bitCast(a.save_at);
+                const float = loc.kind == .sse;
+                try s.code.inst(.{
+                    .op = if (float) .fstore else .store,
+                    .ty = r.ty,
+                    .a = @intCast(if (float) as.vec + loc.n else loc.n),
+                    .b = .{ .mem = .{ .base = @intCast(at.n), .disp = @intCast(off) } },
+                });
+            },
+            else => {},
+        };
+    }
     fn offsetIn(all: []const u8, part: []const u8) usize {
         return @intFromPtr(part.ptr) - @intFromPtr(all.ptr);
     }
@@ -653,7 +704,7 @@ fn finish(cx: *const front.Ctx, owner: InternPool.Nav.Index, s: *Sink) Error!Mir
             .name => |name| x.target = .{ .name = try gpa.dupe(u8, name) },
             .lazy => |ty| x.target = .{ .lazy = .{ .kind = .const_data, .ty = ty } },
             .lazy_code => |ty| x.target = .{ .lazy = .{ .kind = .code, .ty = ty } },
-            .breakpoint, .assembly => return no("address of an instruction"),
+            .breakpoint, .assembly, .cas16 => return no("address of an instruction"),
         } else switch (s.more.items[r.sym - s.syms.len]) {
             .raw => |name| x.target = .{ .raw = try gpa.dupe(u8, name) },
             .own => |o| {
