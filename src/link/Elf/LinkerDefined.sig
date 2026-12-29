@@ -30,6 +30,8 @@ start_stop_indexes: std.ArrayList(u32) = .empty,
 optional_indexes: [optional_names.len]Symbol.Index = undefined,
 /// Symbols that must be found (`-u`): they pull archive members in and are never collected.
 forced_indexes: std.ArrayList(Symbol.Index) = .empty,
+/// Index of the first symbol of the linker script, which are in the order of `ScriptLayout.symbols`.
+script_symbols_start: Symbol.Index = 0,
 
 output_symtab_ctx: Elf.SymtabCtx = .{},
 
@@ -169,6 +171,29 @@ pub fn initSymbols(self: *LinkerDefined, elf_file: *Elf) !void {
     }
 }
 
+/// Adds the symbols that the linker script defines, and the ones that it refers to.
+pub fn addScriptSymbols(self: *LinkerDefined, layout: *ScriptLayout, elf_file: *Elf) !void {
+    const gpa = elf_file.base.comp.gpa;
+    const nsyms = layout.symbols.count() + layout.references.count();
+    try self.symtab.ensureUnusedCapacity(gpa, nsyms);
+    try self.symbols.ensureUnusedCapacity(gpa, nsyms);
+    try self.symbols_extra.ensureUnusedCapacity(gpa, nsyms * @sizeOf(Symbol.Extra));
+    try self.symbols_resolver.ensureUnusedCapacity(gpa, nsyms);
+    try self.forced_indexes.ensureUnusedCapacity(gpa, layout.references.count());
+
+    self.script_symbols_start = @intCast(self.symbols.items.len);
+    for (layout.symbols.keys(), layout.symbols.values()) |name, *entry| {
+        entry.index = self.newUndefinedAssumeCapacity(try self.addString(gpa, name), elf_file);
+        self.symbols_resolver.appendAssumeCapacity(0);
+        self.symbols.items[entry.index].flags.is_absolute = entry.absolute;
+    }
+    for (layout.references.keys(), layout.references.values()) |name, *entry| {
+        entry.index = self.newUndefinedAssumeCapacity(try self.addString(gpa, name), elf_file);
+        self.symbols_resolver.appendAssumeCapacity(0);
+        if (!entry.weak) self.forced_indexes.appendAssumeCapacity(entry.index);
+    }
+}
+
 pub fn initStartStopSymbols(self: *LinkerDefined, elf_file: *Elf) !void {
     const gpa = elf_file.base.comp.gpa;
     const slice = elf_file.sections.slice();
@@ -223,6 +248,20 @@ pub fn resolveSymbols(self: *LinkerDefined, elf_file: *Elf) !void {
             gop.ref.* = .{ .index = 0, .file = 0 };
         }
         resolv.* = gop.index;
+
+        if (elf_file.script) |layout| {
+            if (i >= self.script_symbols_start and i - self.script_symbols_start < layout.symbols.count()) {
+                // An assignment replaces other definitions, `PROVIDE` only defines what is missing. The
+                // usual symbols of the linker come first in this file and give way to both.
+                if (layout.symbols.values()[i - self.script_symbols_start].provide) {
+                    if (!gop.found_existing) continue;
+                    if (elf_file.symbol(gop.ref.*) != null and gop.ref.file != self.index) continue;
+                }
+                self.symtab.items[i].shndx = elf.SHN_ABS;
+                gop.ref.* = .{ .index = @intCast(i), .file = self.index };
+                continue;
+            }
+        }
 
         if (esym.shndx == elf.SHN_UNDEF) {
             // Input files were resolved before: an entry that exists without a definition is a
@@ -557,4 +596,5 @@ const Atom = @import("Atom.sig");
 const Elf = @import("../Elf.sig");
 const File = @import("file.sig").File;
 const LinkerDefined = @This();
+const ScriptLayout = @import("ScriptLayout.sig");
 const Symbol = @import("Symbol.sig");

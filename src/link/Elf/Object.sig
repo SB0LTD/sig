@@ -1140,16 +1140,20 @@ pub fn initOutputSections(self: *Object, elf_file: *Elf) !void {
     for (self.atoms_indexes.items) |atom_index| {
         const atom_ptr = self.atom(atom_index) orelse continue;
         if (!atom_ptr.alive) continue;
-        const shdr = atom_ptr.inputShdr(elf_file);
-        const osec = try elf_file.initOutputSection(.{
-            .name = self.getString(shdr.name),
-            .flags = @as(u64, @bitCast(shdr.flags)),
-            .type = @intFromEnum(shdr.type),
-        });
-        const atom_list = &elf_file.sections.items(.atom_list_2)[osec];
-        atom_list.output_section_index = osec;
-        _ = try atom_list.atoms.getOrPut(elf_file.base.comp.gpa, atom_ptr.ref());
+        try self.addToOutputSection(atom_ptr, elf_file);
     }
+}
+
+pub fn addToOutputSection(self: *Object, atom_ptr: *Atom, elf_file: *Elf) !void {
+    const shdr = atom_ptr.inputShdr(elf_file);
+    const osec = try elf_file.initOutputSection(.{
+        .name = self.getString(shdr.name),
+        .flags = @as(u64, @bitCast(shdr.flags)),
+        .type = @intFromEnum(shdr.type),
+    });
+    const atom_list = &elf_file.sections.items(.atom_list_2)[osec];
+    atom_list.output_section_index = osec;
+    _ = try atom_list.atoms.getOrPut(elf_file.base.comp.gpa, atom_ptr.ref());
 }
 
 pub fn initRelaSections(self: *Object, elf_file: *Elf) !void {
