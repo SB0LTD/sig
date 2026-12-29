@@ -654,6 +654,11 @@ fn addExtraAssumeCapacity(cg: *CodeGen, extra: anytype) error{OutOfMemory}!u32 {
     return result;
 }
 
+/// The type of a memory address, and of everything that is passed as one.
+pub fn addressValtype(target: *const std.Target) std.wasm.Valtype {
+    return if (target.ptrBitWidth() == 64) .i64 else .i32;
+}
+
 /// For `std.lang.CallingConvention.auto`.
 pub fn typeToValtype(ty: Type, zcu: *const Zcu, target: *const std.Target) std.wasm.Valtype {
     return switch (ty.zigTypeTag(zcu)) {
@@ -661,23 +666,27 @@ pub fn typeToValtype(ty: Type, zcu: *const Zcu, target: *const std.Target) std.w
             16 => .i32, // stored/loaded as u16
             32 => .f32,
             64 => .f64,
-            80, 128 => .i32,
+            80, 128 => addressValtype(target),
             else => unreachable,
         },
         .int, .@"enum" => switch (ty.intInfo(zcu).bits) {
             0...32 => .i32,
             33...64 => .i64,
-            else => .i32,
+            else => addressValtype(target),
         },
         .vector => switch (CodeGen.determineSimdStoreStrategy(ty, zcu, target)) {
             .direct => .v128,
-            .unrolled => .i32,
+            .unrolled => addressValtype(target),
         },
         .@"union", .@"struct" => switch (ty.containerLayout(zcu)) {
             .@"bitpack" => typeToValtype(ty.backingIntType(zcu), zcu, target),
-            .auto, .@"extern" => .i32,
+            .auto, .@"extern" => addressValtype(target),
         },
-        else => .i32, // all represented as reference/immediate
+        .array, .pointer, .@"fn", .@"anyframe", .frame => addressValtype(target),
+        // The address of the value, or a pointer that may be null, or the number of an error.
+        .optional => if (ty.isPtrLikeOptional(zcu) or isByRef(ty, zcu, target)) addressValtype(target) else .i32,
+        .error_union => if (isByRef(ty, zcu, target)) addressValtype(target) else .i32,
+        else => .i32, // immediate
     };
 }
 
@@ -1226,7 +1235,7 @@ fn emitMemoryCopy(cg: *CodeGen, dst: WValue, src: WValue, len: WValue) !void {
         //
         // So explicitly avoid using `memory.copy` in the `len == 0` case. Lovely design.
         try cg.emitWValue(len);
-        try cg.addTag(.i32_eqz);
+        try cg.addTag(if (cg.ptr_size == .wasm64) .i64_eqz else .i32_eqz);
         try cg.addLabel(.br_if, 0);
     }
 
@@ -1272,7 +1281,7 @@ fn ptrSize(cg: *const CodeGen) u16 {
 
 /// For a given `Type`, will return true when the type will be passed
 /// by reference, rather than by value
-fn isByRef(ty: Type, zcu: *const Zcu, target: *const std.Target) bool {
+pub fn isByRef(ty: Type, zcu: *const Zcu, target: *const std.Target) bool {
     switch (ty.zigTypeTag(zcu)) {
         .type,
         .comptime_int,
@@ -7388,7 +7397,11 @@ fn airErrorName(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
     // Lowers to a i32.const or i64.const with the error table memory address.
     cg.error_name_table_ref_count += 1;
     try cg.addTag(.error_name_table_ref);
-    try cg.emitScaledPointerOffset(operand, abi_size, .add);
+    if (cg.ptr_size == .wasm64) {
+        try cg.emitWValue(operand);
+        try cg.addTag(.i64_extend_i32_u);
+        try cg.emitScaledPointerOffset(.stack, abi_size, .add);
+    } else try cg.emitScaledPointerOffset(operand, abi_size, .add);
 
     return cg.finishAir(inst, .stack, &.{un_op});
 }
@@ -7566,7 +7579,8 @@ fn airTagName(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
     try cg.addInst(.{ .tag = .enum_tag_name_table_ref, .data = .{ .ip_index = enum_ty.toIntern() } });
     try cg.emitWValue(operand);
     try cg.addInst(.{ .tag = .call_tag_index, .data = .{ .ip_index = enum_ty.toIntern() } });
-    try cg.emitScaledPointerOffset(.stack, 8, .add);
+    if (cg.ptr_size == .wasm64) try cg.addTag(.i64_extend_i32_u);
+    try cg.emitScaledPointerOffset(.stack, Type.slice_const_u8_sentinel_0.abiSize(cg.zcu), .add);
 
     return cg.finishAir(inst, .stack, &.{un_op});
 }

@@ -469,7 +469,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         // Detect any intrinsics that were called; they need to have dependencies on the symbols marked.
         // Likewise detect `@tagName` calls so those functions can be included in the output and synthesized.
         for (wasm.mir_instructions.items(.tag), wasm.mir_instructions.items(.data)) |tag, *data| switch (tag) {
-            .call_intrinsic => {
+            .call_intrinsic, .return_call_intrinsic => {
                 const symbol_name = try wasm.internString(@tagName(data.intrinsic));
                 if (Wasm.FunctionIndex.fromSymbolName(wasm, symbol_name) == null and
                     !f.function_imports.contains(symbol_name))
@@ -494,7 +494,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                 const gop = try f.global_imports.getOrPut(gpa, wasm.preloaded_strings.__tls_base);
                 if (!gop.found_existing) gop.value_ptr.* = .__tls_base;
             },
-            .call_indirect => {
+            .call_indirect, .return_call_indirect => {
                 const fn_info = zcu.typeToFunc(.fromInterned(data.ip_index)).?;
                 const type_index = wasm.getExistingFunctionType(
                     fn_info.cc,
@@ -3881,8 +3881,11 @@ fn emitTagIndexFunction(
         // Auto-numbered
 
         const len = enum_type.field_names.len;
+        // Of the parameter: the type of the numbers may be given even if they are not.
+        const tag_bits = Zcu.Type.intInfo(.fromInterned(enum_type.int_tag_type), zcu).bits;
+        const is_i64 = tag_bits > 32 and tag_bits <= 64;
 
-        try code.ensureUnusedCapacity(gpa, 13 + 5 * 2);
+        try code.ensureUnusedCapacity(gpa, 19 + 5 * 2);
 
         appendReservedUleb32(code, 0); // no locals
 
@@ -3892,10 +3895,10 @@ fn emitTagIndexFunction(
         code.appendAssumeCapacity(@backingInt(std.wasm.Opcode.local_get));
         appendReservedUleb32(code, 0);
 
-        appendReservedI32Const(code, len);
+        appendAddressConst(code, len, is_i64);
 
         // if < len -> break out of block
-        code.appendAssumeCapacity(@backingInt(std.wasm.Opcode.i32_lt_u));
+        code.appendAssumeCapacity(@backingInt(@as(std.wasm.Opcode, if (is_i64) .i64_lt_u else .i32_lt_u)));
 
         code.appendAssumeCapacity(@backingInt(std.wasm.Opcode.br_if));
         appendReservedUleb32(code, 0);
@@ -3909,6 +3912,7 @@ fn emitTagIndexFunction(
         // valid -> return input
         code.appendAssumeCapacity(@backingInt(std.wasm.Opcode.local_get));
         appendReservedUleb32(code, 0);
+        if (is_i64) code.appendAssumeCapacity(@backingInt(std.wasm.Opcode.i32_wrap_i64));
 
         code.appendAssumeCapacity(@backingInt(std.wasm.Opcode.end));
 

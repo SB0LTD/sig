@@ -21,6 +21,9 @@ pub const Error = error{
     OutOfMemory,
 };
 
+const return_call: u8 = 0x12;
+const return_call_indirect: u8 = 0x13;
+
 pub fn lower(emit: *Emit) Error!void {
     const mir = &emit.mir;
     const code = emit.code;
@@ -31,14 +34,20 @@ pub fn lower(emit: *Emit) Error!void {
     const target = &comp.root_mod.resolved_target.result;
     const is_wasm32 = target.cpu.arch == .wasm32;
 
-    // Write the locals in the prologue of the function body.
+    // Write the locals in the prologue of the function body: equal types in a row are one entry.
     try code.ensureUnusedCapacity(gpa, 5 + mir.locals.len * 6 + 38);
 
-    writeUleb128(code, @as(u32, @intCast(mir.locals.len)));
+    var runs: u32 = 0;
+    for (mir.locals, 0..) |local, i| runs += @intFromBool(i == 0 or mir.locals[i - 1] != local);
+    writeUleb128(code, runs);
 
-    for (mir.locals) |local| {
-        writeUleb128(code, @as(u32, 1));
-        code.appendAssumeCapacity(@backingInt(local));
+    var first: usize = 0;
+    while (first < mir.locals.len) {
+        var last = first + 1;
+        while (last < mir.locals.len and mir.locals[last] == mir.locals[first]) last += 1;
+        writeUleb128(code, @as(u32, @intCast(last - first)));
+        code.appendAssumeCapacity(@backingInt(mir.locals[first]));
+        first = last;
     }
 
     // Stack management section of function prologue.
@@ -239,9 +248,9 @@ pub fn lower(emit: *Emit) Error!void {
             continue :loop tags[inst];
         },
 
-        .call_nav => {
+        .call_nav, .return_call_nav => {
             try code.ensureUnusedCapacity(gpa, 6);
-            code.appendAssumeCapacity(@backingInt(std.wasm.Opcode.call));
+            code.appendAssumeCapacity(if (tags[inst] == .call_nav) @backingInt(std.wasm.Opcode.call) else return_call);
             if (is_obj) {
                 try wasm.zcu_relocations.append(gpa, .{
                     .offset = @intCast(code.items.len),
@@ -258,8 +267,9 @@ pub fn lower(emit: *Emit) Error!void {
             continue :loop tags[inst];
         },
 
-        .call_indirect => {
+        .call_indirect, .return_call_indirect => {
             try code.ensureUnusedCapacity(gpa, 11);
+            const opcode = if (tags[inst] == .call_indirect) @backingInt(std.wasm.Opcode.call_indirect) else return_call_indirect;
             const fn_info = comp.zcu.?.typeToFunc(.fromInterned(datas[inst].ip_index)).?;
             const func_ty_index = wasm.getExistingFunctionType(
                 fn_info.cc,
@@ -269,7 +279,7 @@ pub fn lower(emit: *Emit) Error!void {
                 target,
             ).?;
             if (is_obj) {
-                code.appendAssumeCapacity(@backingInt(std.wasm.Opcode.call_indirect));
+                code.appendAssumeCapacity(opcode);
                 try wasm.zcu_relocations.append(gpa, .{
                     .offset = @intCast(code.items.len),
                     .pointee = .{ .type_index = func_ty_index },
@@ -290,7 +300,7 @@ pub fn lower(emit: *Emit) Error!void {
                     inst += 1;
                     continue :loop tags[inst];
                 }));
-                code.appendAssumeCapacity(@backingInt(std.wasm.Opcode.call_indirect));
+                code.appendAssumeCapacity(opcode);
                 writeUleb128(code, @backingInt(index));
             }
             writeUleb128(code, @as(u32, 0)); // table index
@@ -339,14 +349,14 @@ pub fn lower(emit: *Emit) Error!void {
             continue :loop tags[inst];
         },
 
-        .call_intrinsic => {
+        .call_intrinsic, .return_call_intrinsic => {
             // Although this currently uses `wasm.internString`, note that it
             // *could* be changed to directly index into a preloaded strings
             // table initialized based on the `Mir.Intrinsic` enum.
             const symbol_name = try wasm.internString(@tagName(datas[inst].intrinsic));
 
             try code.ensureUnusedCapacity(gpa, 6);
-            code.appendAssumeCapacity(@backingInt(std.wasm.Opcode.call));
+            code.appendAssumeCapacity(if (tags[inst] == .call_intrinsic) @backingInt(std.wasm.Opcode.call) else return_call);
             if (is_obj) {
                 try wasm.zcu_relocations.append(gpa, .{
                     .offset = @intCast(code.items.len),
@@ -358,6 +368,28 @@ pub fn lower(emit: *Emit) Error!void {
             } else {
                 appendOutputFunctionIndex(code, .fromSymbolName(wasm, symbol_name));
             }
+
+            inst += 1;
+            continue :loop tags[inst];
+        },
+
+        .raw => {
+            const at = datas[inst].payload;
+            const n = mir.extra[at];
+            const words = mir.extra[at + 1 ..][0..@divCeil(n, 4)];
+            try code.ensureUnusedCapacity(gpa, 4 * words.len);
+            for (words) |word| std.mem.writeInt(u32, code.addManyAsArrayAssumeCapacity(4), word, .little);
+            // The last one may be filled up.
+            code.items.len -= 4 * words.len - n;
+
+            inst += 1;
+            continue :loop tags[inst];
+        },
+
+        .global_get_sp => {
+            try code.ensureUnusedCapacity(gpa, 6);
+            code.appendAssumeCapacity(@backingInt(std.wasm.Opcode.global_get));
+            try appendStackPointerGlobalIndex(wasm, code, is_obj);
 
             inst += 1;
             continue :loop tags[inst];
@@ -993,6 +1025,10 @@ pub fn lower(emit: *Emit) Error!void {
                 .i64_atomic_rmw8_cmpxchg_u,
                 .i64_atomic_rmw16_cmpxchg_u,
                 .i64_atomic_rmw32_cmpxchg_u,
+
+                .memory_atomic_notify,
+                .memory_atomic_wait32,
+                .memory_atomic_wait64,
                 => {
                     const mem_arg = mir.extraData(Mir.MemArg, extra_index + 1).data;
                     encodeMemArg(code, mem_arg);
@@ -1007,9 +1043,6 @@ pub fn lower(emit: *Emit) Error!void {
                     inst += 1;
                     continue :loop tags[inst];
                 },
-                .memory_atomic_notify => @panic("TODO"),
-                .memory_atomic_wait32 => @panic("TODO"),
-                .memory_atomic_wait64 => @panic("TODO"),
             }
             comptime unreachable;
         },

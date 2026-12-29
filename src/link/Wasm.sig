@@ -5333,6 +5333,49 @@ pub fn intrinsicFunctionType(wasm: *Wasm, intrinsic: Mir.Intrinsic) Allocator.Er
         .tanf => internIntrinsicType(wasm, &.{.f32_type}, .f32),
         .tanf128 => internIntrinsicType(wasm, &.{.f128_type}, .f128),
         .truncf128 => internIntrinsicType(wasm, &.{.f128_type}, .f128),
+        .memcmp => internIntrinsicType(wasm, &.{ .usize_type, .usize_type, .usize_type }, .i32),
+        .__addei4,
+        .__andei4,
+        .__divfloorei4,
+        .__divtruncei4,
+        .__floormodei4,
+        .__maxei4,
+        .__minei4,
+        .__mulei4,
+        .__orei4,
+        .__remei4,
+        .__subei4,
+        .__xorei4,
+        .__addsatei4,
+        .__mulsatei4,
+        .__subsatei4,
+        => internIntrinsicType(wasm, &.{ .usize_type, .usize_type, .usize_type, .u32_type, .u32_type }, .void),
+        .__ashrei4,
+        .__lshrei4,
+        .__shlei4,
+        => internIntrinsicType(wasm, &.{ .usize_type, .usize_type, .u32_type, .u32_type, .u32_type }, .void),
+        .__absei4,
+        .__bitreverseei4,
+        .__notei4,
+        => internIntrinsicType(wasm, &.{ .usize_type, .usize_type, .u32_type, .u32_type }, .void),
+        .__shlsatei4 => internIntrinsicType(wasm, &.{ .usize_type, .usize_type, .u64_type, .u32_type, .u32_type }, .void),
+        .__addoei4,
+        .__muloei4,
+        .__suboei4,
+        .__uaddoei4,
+        .__umuloei4,
+        .__usuboei4,
+        => internIntrinsicType(wasm, &.{ .usize_type, .usize_type, .usize_type, .u32_type, .usize_type }, .void),
+        .__clzei4,
+        .__ctzei4,
+        .__popcountei4,
+        => internIntrinsicType(wasm, &.{ .usize_type, .u32_type }, .u32),
+        .__cmpei4 => internIntrinsicType(wasm, &.{ .usize_type, .usize_type, .u32_type, .u32_type, .u32_type }, .u32),
+        .__resizeei4 => internIntrinsicType(wasm, &.{ .usize_type, .u32_type, .u32_type, .usize_type, .u32_type, .u32_type }, .void),
+        .__resize128ei4 => internIntrinsicType(wasm, &.{ .usize_type, .u32_type, .u32_type, .u64_type, .u64_type, .u32_type, .u32_type }, .void),
+        .__atomic_load_16 => internIntrinsicType(wasm, &.{ .usize_type, .i32_type }, .u128),
+        .__atomic_store_16 => internIntrinsicType(wasm, &.{ .usize_type, .u128_type, .i32_type }, .void),
+        .__atomic_compare_exchange_16 => internIntrinsicType(wasm, &.{ .usize_type, .usize_type, .u128_type, .i32_type, .i32_type }, .i32),
         .memcpy => internIntrinsicType(wasm, &.{ .usize_type, .usize_type, .usize_type }, .usize),
         .memmove => internIntrinsicType(wasm, &.{ .usize_type, .usize_type, .usize_type }, .usize),
         .memset => internIntrinsicType(wasm, &.{ .usize_type, .i32_type, .usize_type }, .usize),
@@ -5664,7 +5707,7 @@ fn convertZcuFnType(
     const zcu = comp.zcu.?;
 
     if (CodeGen.firstParamSRet(cc, return_type, zcu, target)) {
-        try params_buffer.append(gpa, .i32); // memory address is always a 32-bit handle
+        try params_buffer.append(gpa, CodeGen.addressValtype(target));
     } else if (return_type.hasRuntimeBits(zcu)) {
         if (cc == .wasm_mvp) {
             switch (abi.classifyType(return_type, zcu, target)) {
@@ -5713,8 +5756,9 @@ fn convertZcuFnType(
         }
     }
 
+    // The address of the memory that the variable arguments are in.
     if (is_var_args) {
-        try params_buffer.append(gpa, .i32);
+        try params_buffer.append(gpa, CodeGen.addressValtype(target));
     }
 }
 

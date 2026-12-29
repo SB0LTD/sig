@@ -19,9 +19,9 @@ pub fn assemble(
         if (mem.eql(u8, inst, "unreachable")) {
             try cg.addTag(.@"unreachable");
         } else if (mem.eql(u8, inst, "block")) {
-            try cg.addTag(.block);
+            try cg.addInst(.{ .tag = .block, .data = .{ .block_type = .empty } });
         } else if (mem.eql(u8, inst, "loop")) {
-            try cg.addTag(.loop);
+            try cg.addInst(.{ .tag = .loop, .data = .{ .block_type = .empty } });
         } else if (mem.eql(u8, inst, "end")) {
             try cg.addTag(.end);
         } else if (mem.eql(u8, inst, "br")) {
@@ -634,8 +634,8 @@ pub fn assemble(
         }
 
         const remaining = word_it.next() orelse continue :next_line;
-        if (mem.startsWith(u8, inst, "#")) continue :next_line;
-        if (mem.startsWith(u8, inst, "//")) continue :next_line;
+        if (mem.startsWith(u8, remaining, "#")) continue :next_line;
+        if (mem.startsWith(u8, remaining, "//")) continue :next_line;
         return cg.fail("Malformed assembly, unknown string after instruction \"{s}\"", .{remaining});
     }
 }
@@ -692,8 +692,34 @@ fn parseMemArg(cg: *CodeGen, inst: []const u8, word_it: *mem.TokenIterator(u8, .
         const offset = std.fmt.parseInt(i64, offset_str, 0) catch {
             return cg.fail("Malformed assembly, malformed offset \"{s}\"", .{offset_str});
         };
-        return .{ .offset = @bitCast(offset), .alignment = .@"1" };
+        return .{ .offset = @bitCast(offset), .alignment = .fromByteUnits(accessSize(inst)) };
     }
+}
+
+/// How many bytes a load, a store or an atomic operation takes. It is also the alignment that is
+/// meant when none is given, and the only one that atomic operations may have.
+fn accessSize(inst: []const u8) u32 {
+    for ([_][]const u8{ "load", "store", "rmw", "wait" }) |kind| {
+        const at = (mem.find(u8, inst, kind) orelse continue) + kind.len;
+        const digits = inst[at..];
+        const n = mem.findNone(u8, digits, "0123456789") orelse digits.len;
+        if (n != 0) return @divExact(std.fmt.parseInt(u32, digits[0..n], 10) catch return 1, 8);
+        return if (mem.startsWith(u8, inst, "i64") or mem.startsWith(u8, inst, "f64")) 8 else 4;
+    }
+    // memory.atomic.notify
+    return 4;
+}
+
+test accessSize {
+    try std.testing.expectEqual(4, accessSize("i32.load"));
+    try std.testing.expectEqual(1, accessSize("i64.load8_s"));
+    try std.testing.expectEqual(8, accessSize("f64.store"));
+    try std.testing.expectEqual(4, accessSize("i64.store32"));
+    try std.testing.expectEqual(8, accessSize("i64.atomic.rmw.cmpxchg"));
+    try std.testing.expectEqual(2, accessSize("i32.atomic.rmw16.add_u"));
+    try std.testing.expectEqual(4, accessSize("memory.atomic.notify"));
+    try std.testing.expectEqual(4, accessSize("memory.atomic.wait32"));
+    try std.testing.expectEqual(8, accessSize("memory.atomic.wait64"));
 }
 
 fn parseInt(comptime T: type, cg: *CodeGen, inst: []const u8, word_it: *mem.TokenIterator(u8, .any)) !T {

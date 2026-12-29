@@ -420,6 +420,8 @@ fn generate(job: *Job, x: *cfront.Flags, s: *const Setup, in: Input, a: *cxx.bas
     c.o.visibility = if (s.hidden) .hidden else .default;
     // Positions are not kept as Aro has them.
     c.o.debug_lines = false;
+    // Without the tables an exception goes nowhere.
+    if (s.o.exceptions) c.o.unwind_tables = true;
     const mem = try job.gpa.alignedAlloc(u8, .@"16", 64 << 20);
     defer job.gpa.free(mem);
     var m: cxx.module.Module = cxx.module.Module.init(a, p, .{
@@ -431,7 +433,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *const Setup, in: Input, a: *cxx.bas
             .function_sections = o.function_sections,
             .data_sections = o.data_sections,
             .omit_frame_pointer = o.omit_frame_pointer,
-            .unwind_tables = o.unwind_tables,
+            .unwind_tables = c.o.unwind_tables,
             .trap_undefined = o.trap_undefined,
             .wrapv = o.wrapv,
             .strict_align = o.strict_align,
@@ -523,6 +525,14 @@ const Backend = struct {
         };
         const w = &c.out.writer;
         const start = w.end;
+        var table: Table = .{ .l = l };
+        var pads: Lower.Pads = .{ .head = "", .ctx = &table, .table = Table.write };
+        defer pads.calls.deinit(c.gpa);
+        if (cxx.landing.isNeeded(l)) {
+            table.label = try cxx.landing.labelFor(l);
+            pads.head = try cxx.landing.head(l, table.label);
+            to.pads = &pads;
+        }
         if (c.arch == .x86_64) try x86_64.write(&to, s) else try aarch64.write(&to, s);
         if (!from.selectany or c.format != .elf or from.section != null) return;
         // C has no functions that every file may have: on ELF they go to a group of sections, of
@@ -534,6 +544,20 @@ const Backend = struct {
         w.end = start;
         try l.m.section("", .text, l.m.o.function_sections, from.link);
         w.writeAll(old[line + 1 ..]) catch return error.OutOfMemory;
+    }
+};
+
+/// What the unwinder reads about a function.
+const Table = struct {
+    l: *cxx.lower.Lower,
+    label: []const u8 = "",
+
+    fn write(ctx: *anyopaque, x: *const Lower.Pads) Module.Error!void {
+        const t: *Table = @ptrCast(@alignCast(ctx));
+        cxx.landing.write(t.l, t.label, x.calls.items, x.number, x.first, x.last) catch |e| return switch (e) {
+            error.NoSpace => error.NoSpace,
+            error.Unsupported, error.Invalid => error.Unsupported,
+        };
     }
 };
 
@@ -618,4 +642,39 @@ test "C++ as objects" {
         const bytes = try testText(arena.allocator(), test_source, k[0], &.{ level, "-DNUMBER=3" });
         try std.testing.expect(starts(u8, bytes, k[1]));
     };
+}
+
+const test_exceptions =
+    \\struct E { int n; };
+    \\struct G { ~G(); };
+    \\void may(int);
+    \\int run(int n) { G g; try { may(n); if (n == 3) throw E{n}; } catch (const E &e) { return e.n; } catch (...) { throw; } return 0; }
+    \\void never(int n) noexcept { may(n); }
+    \\inline int once(int n) { try { may(n); } catch (int k) { return k; } return 0; }
+    \\int twice(int n) { return once(n) + once(n + 1); }
+;
+
+test "exceptions as text" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const Want = struct { []const u8, []const []const u8 };
+    for ([_]Want{
+        .{ "x86_64-linux-gnu", &.{ "\t.cfi_personality 155, .LW", "\t.cfi_lsda 27, .Lexception", "\t.section .gcc_except_table,\"a\",@progbits\n", "\t.section .gcc_except_table._Z4oncei,\"aG\",@progbits,_Z4oncei,comdat\n", "\t.long .LW" } },
+        .{ "aarch64-macos", &.{ "\t.cfi_personality 155, ___gxx_personality_v0\n", "\t.cfi_lsda 16, Lexception", "\t.section __TEXT,__gcc_except_tab\n", "\t.long __ZTI1E@GOT-Lexception" } },
+        .{ "x86_64-windows-gnu", &.{ "\t.seh_handler __gxx_personality_seh0, @unwind, @except\n", "\t.seh_handlerdata\n", "\t.quad _ZTI1E\n" } },
+    }) |x| for ([_][]const u8{ "-O0", "-O2" }) |level| {
+        const text = try testText(arena.allocator(), test_exceptions, x[0], &.{ "-S", level });
+        for (x[1]) |part| if (std.mem.find(u8, text, part) == null) {
+            std.debug.print("no '{s}' in:\n{s}\n", .{ part, text });
+            return error.TestUnexpectedResult;
+        };
+    };
+}
+
+test "exceptions as objects" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{ "x86_64-linux-musl", "aarch64-linux-gnu", "aarch64-macos", "x86_64-macos", "x86_64-windows-gnu", "aarch64-windows-gnu" }) |triple| {
+        for ([_][]const u8{ "-O0", "-O2" }) |level| _ = try testText(arena.allocator(), test_exceptions, triple, &.{level});
+    }
 }

@@ -860,8 +860,9 @@ pub fn minFunctionAlignment(target: *const std.Target) Alignment {
         .riscv64,
         .riscv64be,
         => if (target.cpu.hasAny(.riscv, &.{ .c, .zca })) .@"2" else .@"4",
-        .thumb,
-        .thumbeb,
+        // Without the long instructions constants stand behind the code, where 4 bytes are read
+        // from a multiple of 4.
+        .thumb, .thumbeb => if (target.cpu.hasAny(.arm, &.{ .v7, .thumb2 })) .@"2" else .@"4",
         .csky,
         .m68k,
         .msp430,

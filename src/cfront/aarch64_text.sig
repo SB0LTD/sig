@@ -42,6 +42,16 @@ const Text = struct {
         try t.p("\t.inst 0x{x:0>8}\n", .{as.encode(m, m.imm) catch return error.Unsupported});
     }
 
+    pub fn guardBegin(t: *Text) Error!void {
+        const x = t.l.pads orelse return error.Unsupported;
+        return x.mark(t.m, t.number, false);
+    }
+    pub fn guardEnd(t: *Text, action: u32, pad: ir.B) Error!void {
+        const x = t.l.pads orelse return error.Unsupported;
+        try x.mark(t.m, t.number, true);
+        return x.calls.append(t.m.gpa, .{ action, pad });
+    }
+
     fn block(t: *Text, b: u32) Error!void {
         try t.p("{s}BB{d}_{d}", .{ if (t.m.format == .macho) "L" else ".L", t.number, b });
     }
