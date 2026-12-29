@@ -837,6 +837,63 @@ pub fn nextLine(as: *Assemble) !Line {
         as.source = line_start;
     }
 
+    // `lsl`/`lsr`/`asr` by a constant are aliases of `ubfm`/`sbfm`, and `add`/`sub` of a multiple
+    // of 4096 shifts its constant, as GNU as does. Other operands are left to the patterns.
+    const operands = as.source;
+    const Wide = enum { lsl, lsr, asr, add, adds, sub, subs };
+    if (wide: {
+        var lower: [4]u8 = undefined;
+        if (mnemonic.len > lower.len) break :wide null;
+        for (lower[0..mnemonic.len], mnemonic) |*to, from| to.* = std.ascii.toLower(from);
+        break :wide std.meta.stringToEnum(Wide, lower[0..mnemonic.len]);
+    }) |op| wide: {
+        const skip = struct {
+            fn separators(x: *Assemble) void {
+                while (true) switch (x.source[0]) {
+                    ' ', '\t', '\r', ',' => x.source = x.source[1..],
+                    else => return,
+                };
+            }
+        }.separators;
+        var dbuf: [16]u8 = undefined;
+        const d = aarch64.encoding.Register.parse(as.rawToken(&dbuf)) orelse break :wide;
+        skip(as);
+        var nbuf: [16]u8 = undefined;
+        const n = aarch64.encoding.Register.parse(as.rawToken(&nbuf)) orelse break :wide;
+        if (d.format != .general or n.format != .general or d.format.general != n.format.general) break :wide;
+        skip(as);
+        if (as.source[0] == '#') as.source = as.source[1..] else if (!std.ascii.isDigit(as.source[0])) break :wide;
+        const imm = parseImmExpr(as) orelse break :wide;
+        switch (op) {
+            .lsl, .lsr, .asr => {
+                const last: u6 = switch (d.format.general) {
+                    .word => 31,
+                    .doubleword => 63,
+                };
+                if (imm > last) break :wide;
+                const amount: u6 = @intCast(imm);
+                const bitmask: aarch64.encoding.Instruction.DataProcessingImmediate.Bitmask = .{
+                    .N = d.format.general,
+                    .immr = if (op == .lsl) (0 -% amount) & last else amount,
+                    .imms = if (op == .lsl) last - amount else last,
+                };
+                return .{ .instruction = if (op == .asr) .sbfm(d, n, bitmask) else .ubfm(d, n, bitmask) };
+            },
+            .add, .adds, .sub, .subs => {
+                if (imm <= 0xfff or imm & 0xfff != 0 or imm >> 12 > 0xfff) break :wide;
+                const high: u12 = @intCast(imm >> 12);
+                return .{ .instruction = switch (op) {
+                    .add => .add(d, n, .{ .shifted_immediate = .{ .immediate = high, .lsl = .@"12" } }),
+                    .adds => .adds(d, n, .{ .shifted_immediate = .{ .immediate = high, .lsl = .@"12" } }),
+                    .sub => .sub(d, n, .{ .shifted_immediate = .{ .immediate = high, .lsl = .@"12" } }),
+                    .subs => .subs(d, n, .{ .shifted_immediate = .{ .immediate = high, .lsl = .@"12" } }),
+                    .lsl, .lsr, .asr => unreachable,
+                } };
+            },
+        }
+    }
+    as.source = operands;
+
     const BranchShape = enum { none, b, bl, b_cond, reg_label, reg_bit_label };
     var shape: BranchShape = .none;
     var kind: LabelBranch.Kind = .b;

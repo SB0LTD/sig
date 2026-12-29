@@ -180,7 +180,7 @@ fn speaks(cg: *const Ctx, cc: std.lang.CallingConvention.Tag) bool {
     return switch (cc) {
         .auto => true,
         .x86_64_sysv, .x86_64_win => cg.arch == .x86_64,
-        .aarch64_aapcs, .aarch64_aapcs_darwin => cg.arch == .aarch64,
+        .aarch64_aapcs, .aarch64_aapcs_darwin, .aarch64_aapcs_win => cg.arch == .aarch64,
         else => false,
     };
 }

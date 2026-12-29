@@ -18,6 +18,21 @@ pub fn hasLocalExecTls(target: *const std.Target) bool {
     };
 }
 
+/// Thread-local variables of the program itself work.
+pub fn hasThreadLocal(target: *const std.Target) bool {
+    return switch (target.ofmt) {
+        .coff => target.os.tag == .windows,
+        .macho => true,
+        else => hasLocalExecTls(target),
+    };
+}
+
+/// The address of this declaration is loaded from a table that the linker or the loader fills in.
+pub fn isIndirect(target: *const std.Target, ip: *const InternPool, nav: InternPool.Nav.Index) bool {
+    const @"extern" = ip.getNav(nav).getExtern(ip) orelse return false;
+    return target.ofmt != .coff or @"extern".is_dll_import;
+}
+
 /// The optimizer takes vectors whole; `generate` splits them where it does not.
 pub fn keepsVectors(zcu: *Zcu, nav: InternPool.Nav.Index) bool {
     if (!Zcu.have_optimizer) return false;
@@ -230,6 +245,8 @@ pub fn generate(
     defer isel.deinit();
     const is_sysv = !isel.target.os.tag.isDarwin() and isel.target.os.tag != .windows;
     const is_sysv_var_args = is_sysv and func_type.is_var_args;
+    if (func_type.is_var_args and isel.target.os.tag == .windows)
+        return isel.fail("TODO: variadic functions of Windows without LLVM", .{});
 
     const air_main_body = air.getMainBody();
     var param_it: Select.CallAbiIterator = .init;

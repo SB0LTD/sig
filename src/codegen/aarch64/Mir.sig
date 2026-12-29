@@ -99,13 +99,13 @@ pub fn emit(
         lf,
         zcu,
         atom_index,
-        try lf.navSymbol(nav_reloc.nav),
+        try navSymbol(lf, ip, nav_reloc.nav, mir.body[nav_reloc.reloc.label]),
         mir.body[nav_reloc.reloc.label],
         body_end - Instruction.size * (1 + nav_reloc.reloc.label),
         nav_reloc.reloc.addend,
         if (ip.getNav(nav_reloc.nav).resolved.?.@"threadlocal" and zcu.comp.config.any_non_single_threaded)
             .tprel
-        else if (ip.getNav(nav_reloc.nav).getExtern(ip)) |_| .got_load else .direct,
+        else if (@import("../aarch64.sig").isIndirect(target, ip, nav_reloc.nav)) .got_load else .direct,
     );
     for (mir.uav_relocs) |uav_reloc| try emitReloc(
         lf,
@@ -133,6 +133,8 @@ pub fn emit(
                 return zcu.codegenFail(func.owner_nav, "{s} creating lazy symbol", .{@errorName(err)})))
         else if (lf.cast(.sb0)) |sb0|
             try sb0.getOrCreateLazySymbol(lazy_reloc.symbol)
+        else if (lf.cast(.coff)) |coff|
+            @bitCast(try coff.lazySymbol(lazy_reloc.symbol))
         else
             return zcu.codegenFail(func.owner_nav, "external symbols unimplemented for {t}", .{lf.tag}),
         mir.body[lazy_reloc.reloc.label],
@@ -150,6 +152,8 @@ pub fn emit(
             @fromBackingInt(@intCast(try mf.getGlobalSymbol(std.mem.span(global_reloc.name), null)))
         else if (lf.cast(.sb0)) |sb0|
             try sb0.getGlobalSymbol(std.mem.span(global_reloc.name), null)
+        else if (lf.cast(.coff)) |coff|
+            @bitCast(try coff.globalSymbol(.{ .name = std.mem.span(global_reloc.name) }))
         else
             return zcu.codegenFail(func.owner_nav, "external symbols unimplemented for {t}", .{lf.tag}),
         mir.body[global_reloc.reloc.label],
@@ -165,6 +169,19 @@ pub fn emit(
             w.buffered()[body_end - Instruction.size * (1 + literal_reloc.label) ..][0..Instruction.size],
         );
     }
+}
+
+fn navSymbol(lf: *link.File, ip: *const InternPool, nav: InternPool.Nav.Index, instruction: Instruction) !link.File.SymbolId {
+    if (lf.cast(.coff)) |coff| if (ip.getNav(nav).getExtern(ip)) |@"extern"| if (@"extern".is_dll_import) switch (instruction.decode()) {
+        // A direct branch goes to the import thunk, not to the slot with the address.
+        .branch_exception_generating_system => return @bitCast(try coff.globalSymbol(.{
+            .name = @"extern".name.toSlice(ip),
+            .lib_name = @"extern".lib_name.toSlice(ip),
+            .type = .code,
+        })),
+        else => {},
+    };
+    return lf.navSymbol(nav);
 }
 
 fn emitInstructionsForward(w: *std.Io.Writer, instructions: []const Instruction) !void {
@@ -191,10 +208,36 @@ fn emitReloc(
     offset: u32,
     addend: u64,
     /// `tprel`: the offset of a thread-local variable from the thread pointer
-    /// (local-exec TLS: `add #hi12, lsl #12` then `add #lo12`).
+    /// (local-exec TLS: `add #hi12, lsl #12` then `add #lo12`); in Mach-O files, its descriptor.
     kind: enum { direct, got_load, tprel },
 ) !void {
     const gpa = zcu.gpa;
+    if (lf.cast(.coff)) |coff| return coff.addReloc(
+        @bitCast(atom_index),
+        offset,
+        @bitCast(sym_index),
+        .{ .known = @bitCast(addend) },
+        .{ .ARM64 = switch (instruction.decode()) {
+            else => unreachable,
+            .branch_exception_generating_system => .BRANCH26,
+            .load_store => .PAGEOFFSET_12L,
+            .data_processing_immediate => |decoded| switch (decoded.decode()) {
+                else => unreachable,
+                .pc_relative_addressing => |pc_relative_addressing| switch (pc_relative_addressing.group.op) {
+                    .adr => .REL21,
+                    .adrp => .PAGEBASE_REL21,
+                },
+                .add_subtract_immediate => |add_subtract_immediate| switch (kind) {
+                    .direct => .PAGEOFFSET_12A,
+                    .got_load => unreachable,
+                    .tprel => switch (add_subtract_immediate.group.sh) {
+                        .@"0" => .SECREL_LOW12A,
+                        .@"12" => .SECREL_HIGH12A,
+                    },
+                },
+            },
+        } },
+    );
     switch (instruction.decode()) {
         else => unreachable,
         .data_processing_immediate => |decoded| if (lf.cast(.elf)) |ef| {
@@ -245,7 +288,7 @@ fn emitReloc(
                         .type = switch (kind) {
                             .direct => .page,
                             .got_load => .got_load_page,
-                            .tprel => unreachable,
+                            .tprel => .tlvp_page,
                         },
                         .meta = .{
                             .pcrel = true,
@@ -384,7 +427,7 @@ fn emitReloc(
                 .type = switch (kind) {
                     .direct => .pageoff,
                     .got_load => .got_load_pageoff,
-                    .tprel => unreachable,
+                    .tprel => .tlvp_pageoff,
                 },
                 .meta = .{
                     .pcrel = false,

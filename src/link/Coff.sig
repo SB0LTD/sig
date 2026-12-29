@@ -1223,6 +1223,7 @@ pub const Reloc = extern struct {
             assert(!reloc.flags.recover_addend);
             switch (target_machine) {
                 else => |machine| @panic(@tagName(machine)),
+                .ARM64 => try reloc.storeArm64(coff, loc_slice, reloc.addend),
                 .AMD64 => switch (reloc.type.AMD64) {
                     else => |kind| @panic(@tagName(kind)),
                     .ABSOLUTE => {},
@@ -1295,6 +1296,7 @@ pub const Reloc = extern struct {
             reloc.flags.recover_addend = false;
             reloc.addend = switch (target_machine) {
                 else => |machine| @panic(@tagName(machine)),
+                .ARM64 => loadArm64(reloc.type.ARM64, loc_slice),
                 .AMD64 => switch (reloc.type.AMD64) {
                     else => |kind| @panic(@tagName(kind)),
                     .ABSOLUTE => 0,
@@ -1354,6 +1356,14 @@ pub const Reloc = extern struct {
         if (is_abs) {
             switch (target_machine) {
                 else => |machine| @panic(@tagName(machine)),
+                .ARM64 => switch (reloc.type.ARM64) {
+                    else => |kind| return coff.base.comp.link_diags.fail(
+                        "absolute symbol '{s}' targeted by invalid relocation type: {t}",
+                        .{ target_sym.gmi.name(coff).toSlice(coff), kind },
+                    ),
+                    .ABSOLUTE => {},
+                    .ADDR64, .ADDR32 => try reloc.storeArm64(coff, loc_slice, @bitCast(target_rva)),
+                },
                 .AMD64 => switch (reloc.type.AMD64) {
                     // TODO: Could wait to report these later, in reportUndefs -> reportRelocErrs,
                     //       so that this function doesn't return an err
@@ -1398,6 +1408,33 @@ pub const Reloc = extern struct {
         } else {
             switch (target_machine) {
                 else => |machine| @panic(@tagName(machine)),
+                .ARM64 => {
+                    const place: i64 = @intCast(loc_sym.rva + reloc.offset);
+                    const rva: i64 = @bitCast(target_rva);
+                    try reloc.storeArm64(coff, loc_slice, switch (reloc.type.ARM64) {
+                        else => |kind| @panic(@tagName(kind)),
+                        .ABSOLUTE => 0,
+                        .ADDR64, .ADDR32 => rva + @as(i64, @intCast(coff.optionalHeaderField(.image_base))),
+                        .ADDR32NB => rva,
+                        .REL32 => rva - (place + 4),
+                        .BRANCH26, .BRANCH19, .BRANCH14, .REL21 => rva - place,
+                        // The image base is a multiple of the page size.
+                        .PAGEBASE_REL21 => (rva >> 12) - (place >> 12),
+                        .PAGEOFFSET_12A, .PAGEOFFSET_12L => rva & 0xfff,
+                        .SECREL,
+                        .SECREL_LOW12A,
+                        .SECREL_HIGH12A,
+                        .SECREL_LOW12L,
+                        => offset: {
+                            const offset = @as(i64, @intCast(coff.computeSymbolSectionOffset(target_sym, .pseudo))) + reloc.addend;
+                            break :offset switch (reloc.type.ARM64) {
+                                .SECREL => offset,
+                                .SECREL_HIGH12A => offset >> 12,
+                                else => offset & 0xfff,
+                            };
+                        },
+                    });
+                },
                 .AMD64 => switch (reloc.type.AMD64) {
                     else => |kind| @panic(@tagName(kind)),
                     .ABSOLUTE => {},
@@ -1506,6 +1543,74 @@ pub const Reloc = extern struct {
         }
     }
 
+    /// The bits of the instruction at an ARM64 relocation that hold its value.
+    const Arm64Field = struct {
+        mask: u32,
+        /// How many low bits of the value are not stored, and have to be zero.
+        scale: u4 = 0,
+        signed: bool = false,
+
+        fn of(kind: std.coff.IMAGE.REL.ARM64, instruction: u32) ?Arm64Field {
+            return switch (kind) {
+                else => null,
+                .BRANCH26 => .{ .mask = 0x03ff_ffff, .scale = 2, .signed = true },
+                .BRANCH19 => .{ .mask = 0x00ff_ffe0, .scale = 2, .signed = true },
+                .BRANCH14 => .{ .mask = 0x0007_ffe0, .scale = 2, .signed = true },
+                .PAGEBASE_REL21, .REL21 => .{ .mask = 0x60ff_ffe0, .signed = true },
+                .PAGEOFFSET_12A, .SECREL_LOW12A, .SECREL_HIGH12A => .{ .mask = 0x003f_fc00 },
+                .PAGEOFFSET_12L, .SECREL_LOW12L => .{
+                    .mask = 0x003f_fc00,
+                    // The access size; with the V bit and the high opc bit it is 16 bytes.
+                    .scale = @intCast((instruction >> 30) + @as(u32, if (instruction & 0x0480_0000 == 0x0480_0000) 4 else 0)),
+                },
+            };
+        }
+    };
+
+    /// The addend that an input file keeps in the place of the relocation.
+    fn loadArm64(kind: std.coff.IMAGE.REL.ARM64, loc: []const u8) i64 {
+        switch (kind) {
+            .ABSOLUTE => return 0,
+            .ADDR64 => return std.mem.readInt(i64, loc[0..8], .little),
+            .ADDR32, .ADDR32NB, .REL32, .SECREL => return std.mem.readInt(i32, loc[0..4], .little),
+            else => {},
+        }
+        const instruction = std.mem.readInt(u32, loc[0..4], .little);
+        const field = Arm64Field.of(kind, instruction) orelse @panic(@tagName(kind));
+        const bits: u32 = switch (kind) {
+            .PAGEBASE_REL21, .REL21 => ((instruction >> 3) & 0x1f_fffc) | ((instruction >> 29) & 3),
+            else => (instruction & field.mask) >> @intCast(@ctz(field.mask)),
+        };
+        const len: u5 = @intCast(@popCount(field.mask));
+        const value: i64 = if (field.signed) @as(i32, @bitCast(bits << @intCast(32 - @as(u6, len)))) >> @intCast(32 - @as(u6, len)) else bits;
+        return value << field.scale;
+    }
+
+    fn storeArm64(reloc: *const Reloc, coff: *Coff, loc: []u8, value: i64) !void {
+        const kind = reloc.type.ARM64;
+        switch (kind) {
+            .ABSOLUTE => return,
+            .ADDR64 => return std.mem.writeInt(i64, loc[0..8], value, .little),
+            .ADDR32, .ADDR32NB, .SECREL => return std.mem.writeInt(u32, loc[0..4], @intCast(value), .little),
+            .REL32 => return std.mem.writeInt(i32, loc[0..4], @intCast(value), .little),
+            else => {},
+        }
+        const instruction = std.mem.readInt(u32, loc[0..4], .little);
+        const field = Arm64Field.of(kind, instruction) orelse @panic(@tagName(kind));
+        const len: u6 = @popCount(field.mask);
+        const stored = value >> field.scale;
+        const low: i64 = if (field.signed) -(@as(i64, 1) << (len - 1)) else 0;
+        if (stored << field.scale != value or stored < low or stored >= low + (@as(i64, 1) << len))
+            return coff.base.comp.link_diags.fail("relocation {t} of '{s}' out of range: 0x{x}", .{
+                kind, reloc.target.get(coff).gmi.name(coff).toSlice(coff), value,
+            });
+        const bits: u32 = @truncate(@as(u64, @bitCast(stored)));
+        std.mem.writeInt(u32, loc[0..4], (instruction & ~field.mask) | (field.mask & switch (kind) {
+            .PAGEBASE_REL21, .REL21 => ((bits & 3) << 29) | (((bits >> 2) & 0x7_ffff) << 5),
+            else => bits << @intCast(@ctz(field.mask)),
+        }), .little);
+    }
+
     pub fn delete(reloc: *Reloc, coff: *Coff) void {
         log.debug("deleteReloc({d})", .{reloc - coff.relocs.items.ptr});
         if (reloc.sri != .none) {
@@ -1589,7 +1694,7 @@ fn create(
         else => return error.UnsupportedCOFFArchitecture,
     };
     const section_align: Alignment = switch (machine) {
-        .AMD64, .I386 => @fromBackingInt(@intCast(12)),
+        .AMD64, .I386, .ARM64 => @fromBackingInt(@intCast(12)),
         .SH3, .SH3DSP, .SH4, .SH5 => @fromBackingInt(@intCast(12)),
         .MIPS16, .MIPSFPU, .MIPSFPU16, .WCEMIPSV2 => @fromBackingInt(@intCast(12)),
         .POWERPC, .POWERPCFP => @fromBackingInt(@intCast(12)),
@@ -2989,6 +3094,7 @@ pub fn relocSymAddr(coff: *Coff, reloc_info: link.File.RelocInfo) link.Error!voi
         switch (coff.targetLoad(&coff.headerPtr().machine)) {
             else => unreachable,
             .AMD64 => .{ .AMD64 = .ADDR64 },
+            .ARM64 => .{ .ARM64 = .ADDR64 },
             .I386 => .{ .I386 = .DIR32 },
         },
     );
@@ -6709,6 +6815,27 @@ fn flushGlobal(coff: *Coff, gmi: Node.GlobalMapIndex) !bool {
                         .{ .AMD64 = .REL32 },
                     );
                 },
+                .ARM64 => {
+                    const init = [_]u32{
+                        std.mem.nativeToLittle(u32, 0x9000_0010), // adrp x16, 0
+                        std.mem.nativeToLittle(u32, 0xf940_0210), // ldr x16, [x16]
+                        std.mem.nativeToLittle(u32, 0xd61f_0200), // br x16
+                    };
+                    const ni = try parent_sym.ni.unwrap().?.addFloatingChild(gpa, &coff.mf, .{
+                        .alignment = alignment,
+                        .size = alignment.forward(@sizeOf(@TypeOf(init))),
+                    });
+                    @memcpy(ni.slice(&coff.mf)[0..@sizeOf(@TypeOf(init))], std.mem.sliceAsBytes(&init));
+                    sym.ni = .wrap(ni);
+                    sym.extra.size = @sizeOf(@TypeOf(init));
+                    for ([_]std.coff.IMAGE.REL.ARM64{ .PAGEBASE_REL21, .PAGEOFFSET_12L }, 0..) |kind, index| try coff.addReloc(
+                        si,
+                        4 * index,
+                        gop.value_ptr.import_address_table_si,
+                        .{ .known = iat_offset },
+                        .{ .ARM64 = kind },
+                    );
+                },
             }
             coff.nodes.appendAssumeCapacity(.{ .import_thunk = gmi });
         },
@@ -6781,6 +6908,7 @@ fn flushSpecialSymbol(coff: *Coff, pending: SpecialSymbol) !SpecialSymbol {
                     switch (machine) {
                         else => |tag| @panic(@tagName(tag)),
                         .AMD64 => .{ .AMD64 = .ADDR32NB },
+                        .ARM64 => .{ .ARM64 = .ADDR32NB },
                         .I386 => .{ .I386 = .DIR32NB },
                     },
                 );
@@ -6821,6 +6949,7 @@ fn flushSpecialSymbol(coff: *Coff, pending: SpecialSymbol) !SpecialSymbol {
                     switch (machine) {
                         else => |tag| @panic(@tagName(tag)),
                         .AMD64 => .{ .AMD64 = .ADDR32NB },
+                        .ARM64 => .{ .ARM64 = .ADDR32NB },
                         .I386 => .{ .I386 = .DIR32NB },
                     },
                 );
@@ -7622,6 +7751,7 @@ fn updateExportInner(
             switch (machine) {
                 else => |tag| @panic(@tagName(tag)),
                 .AMD64 => .{ .AMD64 = .ADDR32NB },
+                .ARM64 => .{ .ARM64 = .ADDR32NB },
                 .I386 => .{ .I386 = .DIR32NB },
             },
         );

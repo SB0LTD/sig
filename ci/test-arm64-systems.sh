@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# The language tests and test/arm64_systems.sig for ARM64 Linux, Windows and macOS, built without LLVM
+# and LLD, with the optimizer and without it.
+#   test-arm64-systems.sh build SIG DEST   on any machine; tests of SYSTEM go to DEST/SYSTEM
+#   test-arm64-systems.sh run DIR          on an ARM64 machine of that system
+set -euo pipefail
+if [[ "${1:-}" == run && $# == 2 ]]; then
+  cd "$2"
+  status=0 count=0
+  for file in *.test*; do
+    chmod +x "$file"
+    code=0
+    "./$file" >"$file.log" 2>&1 || code=$?
+    echo "== $file: exit $code, $(grep -aE '^(All )?[0-9]+ .*passed' "$file.log" | tail -1)"
+    if [[ $code != 0 ]]; then
+      grep -a 'FAIL' "$file.log" | cut -c1-200 | head -60 || true
+      tail -c 1500 "$file.log"
+      status=1
+    fi
+    count=$((count + 1))
+  done
+  [[ $count == 8 ]] || { echo "$count test programs instead of 8" >&2; exit 1; }
+  exit "$status"
+fi
+if [[ "${1:-}" != build || $# != 3 ]]; then
+  sed -n '2,5p' "$0" >&2
+  exit 2
+fi
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SIG="$(realpath "$2")"
+mkdir -p "$3"
+DEST="$(realpath "$3")"
+cd "$ROOT"
+one() {
+  local system="$1" test="$2" mode="$3" optimizer="$4"
+  local name="$test-$mode-$optimizer" suffix=""
+  [[ $system != windows ]] || suffix=.exe
+  local file="$DEST/$system/$name.test$suffix" cache="$DEST/cache-$system-$name"
+  mkdir -p "$DEST/$system"
+  SIG_OPTIMIZER="$optimizer" "$SIG" test "test/$test.sig" --test-no-exec -target "aarch64-$system" "-O$mode" \
+    -fno-llvm -fno-lld -fstrip --Sig-lib-dir lib --cache-dir "$cache" "-femit-bin=$file" >"$cache.log" 2>&1 || {
+    echo "$system $name does not compile:" >&2
+    grep -aE 'error|panic|note:' "$cache.log" | cut -c1-300 | head -30 >&2 || tail -20 "$cache.log" >&2
+    return 1
+  }
+  rm -rf "$cache"
+}
+declare -a jobs=()
+status=0
+for system in linux windows macos; do
+  for variant in ReleaseFast:on ReleaseFast:off ReleaseSafe:on ReleaseSafe:off; do
+    for test in behavior arm64_systems; do
+      if ((${#jobs[@]} >= ${JOBS:-3})); then
+        wait "${jobs[0]}" || status=1
+        jobs=("${jobs[@]:1}")
+      fi
+      one "$system" "$test" "${variant%:*}" "${variant#*:}" &
+      jobs+=($!)
+    done
+  done
+done
+for job in "${jobs[@]}"; do wait "$job" || status=1; done
+exit "$status"

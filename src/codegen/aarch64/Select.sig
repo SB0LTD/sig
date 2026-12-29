@@ -8933,10 +8933,15 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                 if (nav.resolved.?.@"threadlocal" and zcu.comp.config.any_non_single_threaded and
                     ZigType.fromInterned(nav.resolved.?.type).hasRuntimeBits(zcu))
                 {
-                    // Local-exec TLS: the variable lies at a link-time constant offset from the thread
-                    // pointer (TPIDR_EL0). Emitted backward: mrs, add #hi12, lsl #12, add #lo12.
-                    if (!codegen.aarch64.hasLocalExecTls(isel.target) or nav.getExtern(ip) != null)
+                    if (!codegen.aarch64.hasThreadLocal(isel.target) or nav.getExtern(ip) != null)
                         return isel.fail("TODO: this thread-local variable without LLVM", .{});
+                    if (isel.target.os.tag.isDarwin()) {
+                        try isel.threadLocalDescriptor(ty_nav.nav, ptr_ra);
+                        break :unused;
+                    }
+                    // The variable lies at a link-time constant offset from the thread pointer (TPIDR_EL0),
+                    // or on Windows from the block of this module. Emitted backward: that base,
+                    // add #hi12, lsl #12, add #lo12.
                     try isel.nav_relocs.append(gpa, .{
                         .nav = ty_nav.nav,
                         .reloc = .{ .label = @intCast(isel.instructions.items.len) },
@@ -8947,7 +8952,30 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         .reloc = .{ .label = @intCast(isel.instructions.items.len) },
                     });
                     try isel.emit(.add(ptr_ra.x(), ptr_ra.x(), .{ .shifted_immediate = .{ .immediate = 0, .lsl = .@"12" } }));
-                    try isel.emit(.mrs(ptr_ra.x(), .tpidr_el0));
+                    if (isel.target.os.tag != .windows) try isel.emit(.mrs(ptr_ra.x(), .tpidr_el0)) else {
+                        // The block of this module, from the array in the thread environment block:
+                        // ldr ptr, [x18, #0x58]; adrp/ldr index, _tls_index; ldr ptr, [ptr, index, uxtw #3].
+                        const ptr_lock = isel.lockRegIfFree(ptr_ra);
+                        defer ptr_lock.unlock(isel);
+                        const index_ra = try isel.allocIntReg();
+                        defer isel.freeReg(index_ra);
+                        try isel.emit(.ldr(ptr_ra.x(), .{ .extended_register = .{
+                            .base = ptr_ra.x(),
+                            .index = index_ra.w(),
+                            .extend = .{ .uxtw = 3 },
+                        } }));
+                        try isel.global_relocs.append(gpa, .{
+                            .name = "_tls_index",
+                            .reloc = .{ .label = @intCast(isel.instructions.items.len) },
+                        });
+                        try isel.emit(.ldr(index_ra.w(), .{ .unsigned_offset = .{ .base = index_ra.x(), .offset = 0 } }));
+                        try isel.global_relocs.append(gpa, .{
+                            .name = "_tls_index",
+                            .reloc = .{ .label = @intCast(isel.instructions.items.len) },
+                        });
+                        try isel.emit(.adrp(index_ra.x(), 0));
+                        try isel.emit(.ldr(ptr_ra.x(), .{ .unsigned_offset = .{ .base = .x18, .offset = 0x58 } }));
+                    }
                 } else if (nav.getExtern(ip) != null or // also of an opaque type, which has no size
                     ZigType.fromInterned(nav.resolved.?.type).isRuntimeFnOrHasRuntimeBits(zcu)) switch (true) {
                     false => {
@@ -8962,7 +8990,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             .nav = ty_nav.nav,
                             .reloc = .{ .label = @intCast(isel.instructions.items.len) },
                         });
-                        if (ip.getNav(ty_nav.nav).getExtern(ip)) |_|
+                        if (codegen.aarch64.isIndirect(isel.target, ip, ty_nav.nav))
                             try isel.emit(.ldr(ptr_ra.x(), .{ .unsigned_offset = .{ .base = ptr_ra.x(), .offset = 0 } }))
                         else
                             try isel.emit(.add(ptr_ra.x(), ptr_ra.x(), .{ .immediate = 0 }));
@@ -9543,7 +9571,8 @@ pub fn layout(
             .ip0;
         const stack_size_lo: u12 = @truncate(stack_size >> 0);
         const stack_size_hi: u12 = @truncate(stack_size >> 12);
-        if (mod.stack_check) {
+        // Windows grows the stack only by touching one page after the other.
+        if (mod.stack_check or isel.target.os.tag == .windows) {
             if (stack_size_hi > 2) {
                 try isel.movImmediate(.ip1, stack_size_hi);
                 const loop_label = isel.instructions.items.len;
@@ -10191,7 +10220,7 @@ fn emitLiteral(isel: *Select, bytes: []const u8) !void {
     }
 }
 
-fn fail(isel: *Select, comptime format: []const u8, args: anytype) codegen.Error {
+pub fn fail(isel: *Select, comptime format: []const u8, args: anytype) codegen.Error {
     @branchHint(.cold);
     return isel.pt.zcu.codegenFail(isel.nav_index, format, args);
 }
@@ -11544,6 +11573,38 @@ fn addressFrom(isel: *Select, ptr_ra: Register.Alias, base_ra: Register.Alias, o
 /// takes one or two immediate adds (`#lo12` and `#hi12, lsl #12`); a larger one (a field deep
 /// in a large struct, an element of a large array) is materialized in a register first, `dst`
 /// itself when it is not the base. `base` may be `sp`.
+/// Darwin finds a thread-local variable with a function: its address is in the descriptor of the
+/// variable, which it takes and answers in x0. It keeps the other registers, except for these.
+fn threadLocalDescriptor(isel: *Select, nav: InternPool.Nav.Index, ptr_ra: Register.Alias) !void {
+    const gpa = isel.pt.zcu.gpa;
+    const saved = [_]Register{ .x0, .lr, .x9, .x15, .x16, .x17 };
+    const area: comptime_int = 8 * @as(comptime_int, saved.len);
+    // Emitted backward.
+    try isel.emit(.ldp(saved[0], saved[1], .{ .post_index = .{ .base = .sp, .index = area } }));
+    try isel.emit(.ldp(saved[2], saved[3], .{ .signed_offset = .{ .base = .sp, .offset = 16 } }));
+    try isel.emit(.ldp(saved[4], saved[5], .{ .signed_offset = .{ .base = .sp, .offset = 32 } }));
+    for (saved, 0..) |reg, index| {
+        if (reg.alias != ptr_ra) continue;
+        try isel.emit(.str(.x0, .{ .unsigned_offset = .{ .base = .sp, .offset = @intCast(8 * index) } }));
+        break;
+    } else try isel.emit(.orr(ptr_ra.x(), .xzr, .{ .register = .x0 }));
+    try isel.emit(.blr(.x16));
+    try isel.emit(.ldr(.x16, .{ .base = .x0 }));
+    try isel.nav_relocs.append(gpa, .{
+        .nav = nav,
+        .reloc = .{ .label = @intCast(isel.instructions.items.len) },
+    });
+    try isel.emit(.ldr(.x0, .{ .unsigned_offset = .{ .base = .x0, .offset = 0 } }));
+    try isel.nav_relocs.append(gpa, .{
+        .nav = nav,
+        .reloc = .{ .label = @intCast(isel.instructions.items.len) },
+    });
+    try isel.emit(.adrp(.x0, 0));
+    try isel.emit(.stp(saved[4], saved[5], .{ .signed_offset = .{ .base = .sp, .offset = 32 } }));
+    try isel.emit(.stp(saved[2], saved[3], .{ .signed_offset = .{ .base = .sp, .offset = 16 } }));
+    try isel.emit(.stp(saved[0], saved[1], .{ .pre_index = .{ .base = .sp, .index = -area } }));
+}
+
 fn addOffset(isel: *Select, op: enum { add, sub }, dst_ra: Register.Alias, base_ra: Register.Alias, offset: u64) !void {
     if (std.math.cast(u24, offset)) |small| {
         const lo12: u12 = @truncate(small >> 0);
@@ -14643,7 +14704,7 @@ pub const Value = struct {
                                             true => {
                                                 // The address of an extern symbol is loaded from the GOT, so an
                                                 // offset from it is added afterwards. Emitted backward.
-                                                const indirect = ip.getNav(nav).getExtern(ip) != null;
+                                                const indirect = codegen.aarch64.isIndirect(isel.target, ip, nav);
                                                 if (indirect and ptr.byte_offset != 0)
                                                     try isel.addOffset(.add, mat.ra, mat.ra, ptr.byte_offset);
                                                 const addend = if (indirect) 0 else ptr.byte_offset;
@@ -14930,7 +14991,8 @@ pub const Value = struct {
                             // indirectly and never reach per-chunk materialization here.
                             var buffer: [Value.max_parts * 8]u8 = @splat(0);
                             if (ZigType.fromInterned(constant_key.typeOf()).abiSize(zcu) <= buffer.len and
-                                try isel.writeToMemory(.fromInterned(constant), &buffer))
+                                (try isel.writeToMemory(.fromInterned(constant), &buffer) or
+                                    try isel.writeFields(constant_key, &buffer, offset, size)))
                             {
                                 constant_key = if (mat.ra.isVector()) .{ .float = switch (size) {
                                     else => unreachable,
@@ -15149,6 +15211,37 @@ fn hasRepeatedByteRepr(isel: *Select, constant: Constant) error{OutOfMemory}!?u8
     defer zcu.gpa.free(byte_buffer);
     return if (try isel.writeToMemory(constant, byte_buffer) and
         std.mem.allEqual(u8, byte_buffer[1..], byte_buffer[0])) byte_buffer[0] else null;
+}
+
+/// Writes the fields of a constant struct that `size` bytes at `offset` touch, when another one has
+/// no bytes yet, such as a pointer.
+fn writeFields(isel: *Select, key: InternPool.Key, buffer: []u8, offset: u64, size: u64) !bool {
+    const zcu = isel.pt.zcu;
+    const ip = &zcu.intern_pool;
+    const aggregate = switch (key) {
+        .aggregate => |aggregate| aggregate,
+        else => return false,
+    };
+    const loaded_struct = switch (ip.indexToKey(aggregate.ty)) {
+        .struct_type => ip.loadStructType(aggregate.ty),
+        else => return false,
+    };
+    if (loaded_struct.layout == .@"bitpack") return false;
+    @memset(buffer, 0);
+    var field_it = loaded_struct.iterateRuntimeOrder(ip);
+    while (field_it.next()) |field_index| {
+        if (loaded_struct.field_is_comptime_bits.get(ip, field_index)) continue;
+        const field_offset = loaded_struct.field_offsets.get(ip)[field_index];
+        const field_size = ZigType.fromInterned(loaded_struct.field_types.get(ip)[field_index]).abiSize(zcu);
+        if (field_size == 0 or field_offset >= offset + size or field_offset + field_size <= offset) continue;
+        const field = switch (aggregate.storage) {
+            .bytes => unreachable,
+            .elems => |elems| elems[field_index],
+            .repeated_elem => |repeated_elem| repeated_elem,
+        };
+        if (!try isel.writeToMemory(.fromInterned(field), buffer[@intCast(field_offset)..][0..@intCast(field_size)])) return false;
+    }
+    return true;
 }
 
 fn writeToMemory(isel: *Select, constant: Constant, buffer: []u8) error{OutOfMemory}!bool {
@@ -16279,6 +16372,8 @@ pub const CallAbiIterator = struct {
     }
 
     pub fn nonSysvVarArg(it: *CallAbiIterator, isel: *Select, ty: ZigType) !?Value.Index {
+        // There, all arguments of such a function go in general registers first, floats too.
+        if (isel.target.os.tag == .windows) return isel.fail("TODO: variadic functions of Windows without LLVM", .{});
         const ngrn = it.ngrn;
         defer it.ngrn = ngrn;
         it.ngrn = ngrn_end;

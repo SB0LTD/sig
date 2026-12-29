@@ -915,7 +915,7 @@ pub fn supportsThreads(target: *const std.Target, backend: std.lang.CompilerBack
     return switch (backend) {
         // Thread-local variables are at fixed offsets from TPIDR_EL0 (local-exec).
         // Other targets have no TLS model here.
-        .stage2_aarch64 => @import("codegen/aarch64.sig").hasLocalExecTls(target),
+        .stage2_aarch64 => @import("codegen/aarch64.sig").hasThreadLocal(target),
         .stage2_loongarch => false,
         else => true,
     };

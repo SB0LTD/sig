@@ -4976,7 +4976,7 @@ pub fn callconvSupported(zcu: *Zcu, cc: std.lang.CallingConvention) union(enum) 
         .stage2_aarch64 => {
             dev.check(.aarch64_backend);
             break :ok switch (cc) {
-                .aarch64_aapcs, .aarch64_aapcs_darwin, .naked => true,
+                .aarch64_aapcs, .aarch64_aapcs_darwin, .aarch64_aapcs_win, .naked => true,
                 else => false,
             };
         },

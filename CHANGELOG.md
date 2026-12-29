@@ -13,11 +13,15 @@ Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both
   values in registers, repeated work removed, loops over arrays on vectors. LLVM
   stays the default. `SIG_OPTIMIZER=off` in the environment turns it off. It also
   covers atomics, integers up to 128 bits and thread-local variables.
+- Programs for ARM64 Linux, Windows and macOS build without LLVM and LLD (`-fno-llvm -fno-lld`),
+  with threads and thread-local variables. Before, this backend made programs only for SB0.
+  Still missing on Windows: variadic C functions.
 
 ### Fixed
 - On Windows the compiler could stop with `INVALID_PARAMETER`, about once in 1000
   compilations, when several ran at once. Windows returns it for a valid call that opens
   a cache file. `std.Io` now repeats the call.
+- The aarch64 backend read a field of an extern variable from the wrong address.
 - Byte swaps of odd-sized integers used a shift amount of the wrong type inside the
   compiler, which a compiler built with checks rejected.
 - The aarch64 backend (SB0) accepts asm inputs that share an output's register
