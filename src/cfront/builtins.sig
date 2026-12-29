@@ -526,7 +526,7 @@ fn floatConstant(l: *Lower, rep: Rep, x: f128) Error!Value {
         .flt => |t| return .{ .v = try l.floatCon(t, @truncate(Module.quietNan(t.bits()))) },
         .quad => {
             std.mem.writeInt(u128, &b, Module.quietNan(128), .little);
-            return .{ .at = .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.number(&b, 16) }) } };
+            return .{ .at = .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.pooled(&b, 16) }) } };
         },
         else => {},
     };
@@ -536,7 +536,7 @@ fn floatConstant(l: *Lower, rep: Rep, x: f128) Error!Value {
         .quad => std.mem.writeInt(u128, &b, @bitCast(x), .little),
         else => return error.Unsupported,
     }
-    return .{ .at = .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.number(&b, 16) }) } };
+    return .{ .at = .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.pooled(&b, 16) }) } };
 }
 /// The smallest number that is not subnormal.
 fn smallest(rep: Rep) f128 {
@@ -586,13 +586,13 @@ fn floats(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Er
         // Signaling: the bit below the exponent is 0 and another one is 1.
         if (l.m.oldNan()) switch (r) {
             .flt => |t| return .{ .v = try l.floatCon(t, if (t == .f32) 0x7fc0_0000 else 0x7ff8_0000_0000_0000) },
-            .quad => return .{ .at = .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.number(&.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x80, 0xff, 0x7f }, 16) }) } },
+            .quad => return .{ .at = .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.pooled(&.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x80, 0xff, 0x7f }, 16) }) } },
             else => {},
         };
         switch (r) {
             .flt => |t| return .{ .v = try l.floatCon(t, if (t == .f32) 0x7fa0_0000 else 0x7ff4_0000_0000_0000) },
             .x87 => return .{ .at = .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.constant(&.{ 0, 0, 0, 0, 0, 0, 0, 0xa0, 0xff, 0x7f, 0, 0, 0, 0, 0, 0 }, 16) }) } },
-            .quad => return .{ .at = .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.number(&.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0xff, 0x7f }, 16) }) } },
+            .quad => return .{ .at = .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.pooled(&.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0xff, 0x7f }, 16) }) } },
             else => return l.no(node, name),
         }
     }
