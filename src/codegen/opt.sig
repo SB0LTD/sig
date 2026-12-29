@@ -1541,9 +1541,9 @@ pub const Build = struct {
     pub fn onStack(b: *Build, ty: Type, at: u32) Error!Pieces {
         const size = b.tySize(ty);
         var r: Pieces = .{};
-        const parts = b.flat(ty);
-        if (parts != null and parts.?.plain()) {
-            const fl = &parts.?;
+        const flat_ = b.flat(ty);
+        if (flat_ != null and flat_.?.plain()) {
+            const fl = &flat_.?;
             for (fl.off[0..fl.n], 0..) |o, k| try r.add(ir.Loc.stack(at + o), o, fl.stored(k));
         } else {
             var o: u32 = 0;
