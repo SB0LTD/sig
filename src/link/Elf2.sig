@@ -2573,6 +2573,8 @@ const Reloc = struct {
             /// following slot's imm field (bytes [12..16)); the opcode/registers in
             /// bytes [0..4) and [8..12) are left untouched (FEAT-001 PC2).
             sbf_lddw,
+            /// sBPF: the imm field of a call of a function of this program, see `sbf_call`.
+            sbf_call,
 
             fn applyInner(
                 s: Reloc.Type.Special,
@@ -2753,6 +2755,10 @@ const Reloc = struct {
                         const val = reloc_target.value(elf) +% reloc_addend.unsigned;
                         bpfLddwSplit(val, dest_slice, elf.targetEndian());
                     },
+                    .sbf_call => {
+                        const val = reloc_target.value(elf) +% reloc_addend.unsigned;
+                        std.mem.writeInt(i32, dest_slice[4..8], try bpfCallImm(val, dest_vaddr), elf.targetEndian());
+                    },
                     .sparc_wdisp16, .sparc_wdisp10 => {
                         const target_vaddr = if (reloc_target.pltEntry(elf)) |plt_entry|
                             plt_entry.targetAddr(elf)
@@ -2859,6 +2865,7 @@ const Reloc = struct {
                     .larch_b26,
                     .larch_call36,
                     .sbf_lddw,
+                    .sbf_call,
                     .sparc_olo10,
                     .sparc_hix22,
                     .sparc_le_hix22,
@@ -2910,6 +2917,7 @@ const Reloc = struct {
                     .larch_b26,
                     .larch_call36,
                     .sbf_lddw,
+                    .sbf_call,
                     .sparc_olo10,
                     .sparc_hix22,
                     .sparc_le_hix22,
@@ -2972,6 +2980,7 @@ const Reloc = struct {
                         .larch_b26,
                         .larch_call36,
                         .sbf_lddw,
+                        .sbf_call,
                         .larch_got_pcala_hi20,
                         .larch_got_pcala64_lo20,
                         .larch_got_pcala64_hi12,
@@ -3166,6 +3175,7 @@ const Reloc = struct {
                         .larch_b26,
                         .larch_call36,
                         .sbf_lddw,
+                        .sbf_call,
                         .sparc_wdisp10,
                         .sparc_wdisp16,
                         .sparc_le_hix22,
@@ -3232,6 +3242,7 @@ const Reloc = struct {
                         .larch_b26,
                         .larch_call36,
                         .sbf_lddw,
+                        .sbf_call,
                         .sparc_wdisp10,
                         .sparc_wdisp16,
                         .larch_got_pcala_hi20,
@@ -11966,7 +11977,10 @@ fn addRelocAssumeCapacity(
                 .@"64_ABS64" => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.abs, .{ .dest = .@"64", .cast = .unsigned, .shift = .@"0" })),
                 // 32-bit value written into a single instruction's imm field.
                 .@"64_32" => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.abs, .{ .dest = .@"32", .cast = .unsigned, .shift = .@"0" })),
-                _ => return error.UnknownRelocation,
+                _ => {
+                    if (@"type".BPF != sbf_call) return error.UnknownRelocation;
+                    try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .special(.sbf_call));
+                },
             },
         },
     }
@@ -12042,6 +12056,7 @@ fn addRelocAssumeCapacityInner(
 
                 .sparc_le_hix22,
                 .sbf_lddw,
+                .sbf_call,
                 .sparc_wdisp10,
                 .sparc_wdisp16,
                 .sparc_got_op_lox10,
@@ -12794,7 +12809,9 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
     const flush_prog_node = prog_node.start("ELF Flush", 0);
     defer flush_prog_node.end();
 
-    if (comp.config.output_mode == .Exe and elf.unknown_globals.count() > 0) {
+    // Of a Solana program only what it uses is kept: `bpfImage` says what is missing there.
+    const bpf_image = elf.ehdrMachine() == .BPF and !comp.config.use_llvm;
+    if (comp.config.output_mode == .Exe and elf.unknown_globals.count() > 0 and !bpf_image) {
         for (elf.unknown_globals.keys()) |gsi| {
             diags.addError("undefined global symbol {q}", .{gsi.rawName(elf).slice(elf)});
         }
@@ -12892,9 +12909,11 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
     // flushed is relocation-free and correct in content, but its multi-segment,
     // page-aligned layout is rejected by the loader's strict header parser. Rewrite
     // the output into the SIMD-0189 shape (BPF only; no other target is touched).
-    if (bpf_solana) {
-        elf.finalizeBpfSolanaObject(bpf_entry_vaddr) catch |err|
-            return diags.fail("sBPF SIMD-0189 program-header finalization failed: {t}", .{err});
+    if (bpf_solana and (comp.config.use_llvm or elf.ehdrType() != .REL)) {
+        elf.finalizeBpfSolanaObject(bpf_entry_vaddr) catch |err| switch (err) {
+            error.AlreadyReported => |e| return e,
+            else => |e| return diags.fail("sBPF SIMD-0189 program-header finalization failed: {t}", .{e}),
+        };
     }
 
     if (elf.options.enable_link_snapshots) {
@@ -12946,18 +12965,24 @@ fn finalizeBpfSolanaObject(elf: *Elf, entry_vaddr: u64) !void {
         }
     }.f;
 
+    // Without LLVM both segments are made function by function, already at their addresses.
+    const own: ?BpfImage = if (comp.config.use_llvm) null else try elf.bpfImage();
+
     // Read the generic layout's section geometry while still mapped.
     const rodata_vaddr = Section.Index.rodata.vaddr(elf);
-    const rodata_size = Section.Index.rodata.size(elf);
+    const rodata_size: u64 = if (own) |x| x.rodata.len else Section.Index.rodata.size(elf);
     const text_vaddr = Section.Index.text.vaddr(elf);
-    const text_size = Section.Index.text.size(elf);
 
     // Copy the section bytes out before we rebuild the file.
-    const rodata_src = Section.Index.rodata.node(elf).slice(&elf.mf)[0..@intCast(rodata_size)];
-    const text_src = Section.Index.text.node(elf).slice(&elf.mf)[0..@intCast(text_size)];
-    const rodata_copy = try gpa.dupe(u8, rodata_src);
+    const rodata_copy = if (own) |x| x.rodata else try gpa.dupe(
+        u8,
+        Section.Index.rodata.node(elf).slice(&elf.mf)[0..@intCast(rodata_size)],
+    );
     defer gpa.free(rodata_copy);
-    const text_copy = try gpa.dupe(u8, text_src);
+    const text_copy = if (own) |x| x.text else try gpa.dupe(
+        u8,
+        Section.Index.text.node(elf).slice(&elf.mf)[0..@intCast(Section.Index.text.size(elf))],
+    );
     defer gpa.free(text_copy);
 
     // Rebase absolute rodata pointers to the loader's rodata VA (0).
@@ -12981,7 +13006,7 @@ fn finalizeBpfSolanaObject(elf: *Elf, entry_vaddr: u64) !void {
     // this shape before it is rewritten, so a reloc offset that does not land on a
     // real `lddw` pair is a hard linker-internal error rather than silent
     // corruption.
-    if (rodata_size > 0) {
+    if (own == null and rodata_size > 0) {
         for (elf.relocs.items) |*reloc| {
             // Only `.sbf_lddw` (R_SBF_64_64) relocations carry an rodata pointer in
             // an lddw pair. Everything else (ABS64 data, 64_32 call targets) is
@@ -13056,7 +13081,7 @@ fn finalizeBpfSolanaObject(elf: *Elf, entry_vaddr: u64) !void {
         // e_entry must fall within the bytecode segment: the generic layout put
         // `entrypoint` at `entry_vaddr` within `.text` (base `text_vaddr`);
         // relocate it onto the SIMD-0189 code VA base.
-        .entry = text_vaddr_base + (entry_vaddr - text_vaddr),
+        .entry = text_vaddr_base + (if (own) |x| x.entry else entry_vaddr - text_vaddr),
         .phoff = phoff,
         .shoff = 0,
         .flags = .{ .int = 0x3 }, // sBPFv3 (FEAT-001 PC3)
@@ -13110,6 +13135,216 @@ fn finalizeBpfSolanaObject(elf: *Elf, entry_vaddr: u64) !void {
     const out_file = elf.base.file.?;
     try out_file.writePositionalAll(io, buf, 0);
     try out_file.setLength(io, total_len);
+}
+
+/// The two segments of a Solana program, with every address in them final.
+const BpfImage = struct {
+    rodata: []u8,
+    text: []u8,
+    /// In `text`.
+    entry: u64,
+
+    const text_base = 1 << 32;
+    /// Address 0 stays unused: a pointer to a constant there would be null.
+    const rodata_start = 8;
+
+    /// A function or a constant.
+    const Piece = struct {
+        bytes: []const u8,
+        /// In the file as the linker laid it out.
+        vaddr: u64,
+        code: bool,
+        /// In its segment.
+        at: u64,
+
+        fn address(p: Piece) u64 {
+            return p.at + @as(u64, if (p.code) text_base else 0);
+        }
+    };
+};
+
+/// Collects what the entry point needs (without one: what every exported function needs) and puts
+/// it together. The code of functions nobody calls stays out, and with it their errors: a function
+/// that has no translation is a call of one that does not exist (`codegen/bpf.sig`).
+fn bpfImage(elf: *Elf) !BpfImage {
+    const comp = elf.base.comp;
+    const gpa = comp.gpa;
+    const diags = &comp.link_diags;
+
+    // The relocations of a node.
+    var first: std.AutoHashMapUnmanaged(MappedFile.Node.Index, usize) = .empty;
+    defer first.deinit(gpa);
+    const next = try gpa.alloc(usize, elf.relocs.items.len);
+    defer gpa.free(next);
+    const end = std.math.maxInt(usize);
+    for (elf.relocs.items, next, 0..) |*reloc, *n, i| {
+        n.* = end;
+        if (reloc.bits.deleted) continue;
+        const gop = try first.getOrPut(gpa, reloc.node);
+        if (gop.found_existing) n.* = gop.value_ptr.*;
+        gop.value_ptr.* = i;
+    }
+
+    var pieces: std.array_hash_map.Auto(MappedFile.Node.Index, BpfImage.Piece) = .empty;
+    defer pieces.deinit(gpa);
+    var missing: std.array_hash_map.Auto(Symbol.Id, void) = .empty;
+    defer missing.deinit(gpa);
+    var failed = false;
+
+    const entry_ni: ?MappedFile.Node.Index = entry: {
+        const gsi = (elf.entry_gsi.unwrap() orelse break :entry null).resolveAlias(elf);
+        if (!gsi.defined(elf)) break :entry null;
+        const ni = gsi.ptr(elf).symtab_index.ptr(elf).node.unwrap() orelse break :entry null;
+        try pieces.put(gpa, ni, elf.bpfPiece(ni) orelse
+            return diags.fail("entry point symbol {q} is not a function", .{gsi.name(elf)}));
+        break :entry ni;
+    };
+    if (entry_ni == null) for (0..elf.globals.items.len) |i| {
+        const gsi: Symbol.Global.Index = @fromBackingInt(@intCast(i));
+        // The library's own functions are weak.
+        if (gsi.ptr(elf).status.bind == .weak or !gsi.defined(elf)) continue;
+        const ni = gsi.ptr(elf).symtab_index.ptr(elf).node.unwrap() orelse continue;
+        if (elf.bpfPiece(ni)) |p| try pieces.put(gpa, ni, p);
+    };
+
+    // `pieces` grows on the way.
+    var k: usize = 0;
+    while (k < pieces.count()) : (k += 1) {
+        var i = first.get(pieces.keys()[k]) orelse end;
+        while (i != end) : (i = next[i]) {
+            const reloc_target = elf.relocs.items[i].target();
+            const ni = elf.bpfTargetNode(reloc_target) orelse {
+                failed = true;
+                const id = switch (reloc_target) {
+                    .symbol => |x| x,
+                    .section, .node => {
+                        diags.addError("unsupported reference to a section, in {q}", .{elf.bpfName(pieces.keys()[k])});
+                        continue;
+                    },
+                };
+                if ((try missing.getOrPut(gpa, id)).found_existing) continue;
+                diags.addError("{s} {q}, used by {q}", .{
+                    if (id.resolveAlias(elf).index(elf).shndx(elf) == .UNDEF)
+                        "undefined symbol"
+                    else
+                        "a Solana program has no writable data:",
+                    elf.bpfSymbolName(id),
+                    elf.bpfName(pieces.keys()[k]),
+                });
+                continue;
+            };
+            if (pieces.contains(ni)) continue;
+            const piece = elf.bpfPiece(ni) orelse {
+                failed = true;
+                if (reloc_target == .symbol and (try missing.getOrPut(gpa, reloc_target.symbol)).found_existing) continue;
+                diags.addError("a Solana program has no writable data: {q}, used by {q}", .{
+                    if (reloc_target == .symbol) elf.bpfSymbolName(reloc_target.symbol) else elf.bpfName(ni),
+                    elf.bpfName(pieces.keys()[k]),
+                });
+                continue;
+            };
+            try pieces.put(gpa, ni, piece);
+        }
+    }
+    if (failed) return error.AlreadyReported;
+
+    var text_size: u64 = 0;
+    var rodata_size: u64 = BpfImage.rodata_start;
+    for (pieces.keys(), pieces.values()) |ni, *p| {
+        if (p.code) {
+            if (p.bytes.len % 8 != 0) return error.SbpfCodeNotInstructions;
+            p.at = text_size;
+            text_size += p.bytes.len;
+        } else {
+            p.at = std.mem.alignForward(u64, rodata_size, ni.alignment(&elf.mf).toByteUnits());
+            rodata_size = p.at + p.bytes.len;
+        }
+    }
+    if (rodata_size == BpfImage.rodata_start) rodata_size = 0;
+
+    const text = try gpa.alloc(u8, @intCast(text_size));
+    errdefer gpa.free(text);
+    const rodata = try gpa.alloc(u8, @intCast(rodata_size));
+    errdefer gpa.free(rodata);
+    @memset(rodata, 0);
+
+    for (pieces.keys(), pieces.values()) |piece_ni, p| {
+        const out = (if (p.code) text else rodata)[@intCast(p.at)..][0..p.bytes.len];
+        @memcpy(out, p.bytes);
+        var i = first.get(piece_ni) orelse end;
+        while (i != end) : (i = next[i]) {
+            const reloc = &elf.relocs.items[i];
+            const reloc_target = reloc.target();
+            const to = pieces.get(elf.bpfTargetNode(reloc_target).?).?;
+            const val = (reloc_target.value(elf) -% to.vaddr) +% to.address() +% reloc.addend.unsigned;
+            const need: u64, const kind: enum { lddw, call, address } = switch (reloc.bits.type.target) {
+                .special => switch (reloc.bits.type.action.special) {
+                    .sbf_lddw => .{ 16, .lddw },
+                    .sbf_call => .{ 8, .call },
+                    else => return error.UnsupportedSbpfRelocation,
+                },
+                .abs => switch (reloc.bits.type.action.simple.dest) {
+                    .@"64" => .{ 8, .address },
+                    else => return error.UnsupportedSbpfRelocation,
+                },
+                else => return error.UnsupportedSbpfRelocation,
+            };
+            if (reloc.offset > out.len or out.len - reloc.offset < need) return error.SbpfRelocationOutOfBounds;
+            const dest = out[@intCast(reloc.offset)..];
+            switch (kind) {
+                .lddw => {
+                    if (dest[0] != 0x18 or dest[8] != 0) return error.SbpfRodataRelocNotLddw;
+                    bpfLddwSplit(val, dest, .little);
+                },
+                .call => {
+                    if (!to.code or dest[0] != 0x85) return error.SbpfCallNotOfFunction;
+                    std.mem.writeInt(i32, dest[4..8], try bpfCallImm(val, p.address() + reloc.offset), .little);
+                },
+                .address => std.mem.writeInt(u64, dest[0..8], val, .little),
+            }
+        }
+    }
+    return .{ .rodata = rodata, .text = text, .entry = if (entry_ni) |ni| pieces.get(ni).?.at else 0 };
+}
+/// The code or constant at this node, or null if it is something else.
+fn bpfPiece(elf: *Elf, ni: MappedFile.Node.Index) ?BpfImage.Piece {
+    const bytes = ni.slice(&elf.mf);
+    const size: u64 = switch (elf.getNode(ni)) {
+        .input_section => |isi| isi.ptr(elf).size,
+        .merge_section => bytes.len,
+        inline .nav, .uav, .lazy_code, .lazy_const_data => |mi| mi.zav(elf).symbol().id().size(elf),
+        else => return null,
+    };
+    const shndx = elf.getNodeShndx(ni);
+    const flags = shndx.flags(elf);
+    if (!flags.ALLOC) return null;
+    if (flags.WRITE and !flags.EXECINSTR and
+        !std.mem.startsWith(u8, shndx.name(elf).slice(elf), ".data.rel.ro")) return null;
+    return .{
+        .bytes = bytes[0..@intCast(size)],
+        .vaddr = elf.getNodeVAddr(ni),
+        .code = flags.EXECINSTR,
+        .at = 0,
+    };
+}
+fn bpfTargetNode(elf: *const Elf, reloc_target: Reloc.Target) ?MappedFile.Node.Index {
+    return switch (reloc_target) {
+        .symbol => |id| id.resolveAlias(elf).index(elf).ptr(elf).node.unwrap(),
+        .section => null,
+        .node => |ni| ni,
+    };
+}
+fn bpfSymbolName(elf: *const Elf, id: Symbol.Id) []const u8 {
+    const name: Section.Merge.Entry.Ref(.strtab) = @fromBackingInt(switch (elf.symPtr(id.index(elf))) {
+        inline else => |sym| elf.targetLoad(&sym.name),
+    });
+    return name.slice(elf);
+}
+fn bpfName(elf: *const Elf, ni: MappedFile.Node.Index) []const u8 {
+    return switch (elf.getNode(ni)) {
+        inline .nav, .uav, .lazy_code, .lazy_const_data => |mi| elf.bpfSymbolName(mi.zav(elf).symbol().id()),
+        else => "an input file",
+    };
 }
 
 pub fn idle(elf: *Elf) link.Error!bool {
@@ -15110,6 +15345,28 @@ fn bpfRebaseRodataLddwAt(text: []u8, i: usize, rodata_vaddr: u64, rodata_size: u
     const rebased = imm - rodata_vaddr; // rodata base is 0 for the loader
     std.mem.writeInt(u32, text[i + 4 ..][0..4], @truncate(rebased), .little);
     std.mem.writeInt(u32, text[i + 12 ..][0..4], @truncate(rebased >> 32), .little);
+}
+
+/// How the compiler's own code asks for a call of a function of this program: the imm field
+/// counts instructions from the one after the call. The numbers of `R_BPF` are for files; this one
+/// is in none.
+pub const sbf_call: std.elf.R_BPF = @fromBackingInt(0xffff_ff01);
+
+fn bpfCallImm(function: u64, at: u64) error{ RelocationMisaligned, RelocationOverflow }!i32 {
+    const bytes: i64 = @bitCast(function -% (at +% 8));
+    if (@mod(bytes, 8) != 0) return error.RelocationMisaligned;
+    return std.math.cast(i32, @divExact(bytes, 8)) orelse error.RelocationOverflow;
+}
+
+test "sBPF calls count instructions from the next one" {
+    const testing = std.testing;
+    const base: u64 = 1 << 32;
+    try testing.expectEqual(@as(i32, 0), try bpfCallImm(base + 8, base));
+    try testing.expectEqual(@as(i32, -1), try bpfCallImm(base + 64, base + 64));
+    try testing.expectEqual(@as(i32, -9), try bpfCallImm(base, base + 64));
+    try testing.expectEqual(@as(i32, 99), try bpfCallImm(base + 800, base));
+    try testing.expectError(error.RelocationMisaligned, bpfCallImm(base + 4, base));
+    try testing.expectError(error.RelocationOverflow, bpfCallImm(base + (1 << 36), base));
 }
 
 test "sBPF rodata lddw rebase only touches real lddw pairs in the rodata window" {

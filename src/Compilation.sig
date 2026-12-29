@@ -1765,8 +1765,9 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             // On-chain Solana sBPF programs must not pull in compiler_rt: the
             // soft-float helpers (e.g. `__negxf2`) fail to lower for BPF, and the
             // runtime provides no such symbols. Default compiler_rt off for solana.
+            // Without LLVM it is part of the program instead, which keeps only what it calls.
             const want = options.want_compiler_rt orelse
-                (is_exe_or_dyn_lib and target.os.tag != .solana);
+                (is_exe_or_dyn_lib and (target.os.tag != .solana or !use_llvm));
             if (!want) break :s .none;
             const need_llvm = switch (target_util.canBuildLibCompilerRt(target)) {
                 .no => break :s .none, // impossible to build
@@ -1781,7 +1782,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
                 // every output mode, not just objects, or else soft-float
                 // libcalls (e.g. `__cmptf2`/`__cmpxf2` for f80/f128) would be
                 // reported as undefined symbols with no object to satisfy them.
-                if (output_mode == .Obj or target.os.tag == .sb0) break :s .zcu;
+                if (output_mode == .Obj or target.os.tag == .sb0 or (target.os.tag == .solana and !use_llvm)) break :s .zcu;
             }
             if (need_llvm and !build_options.have_llvm) break :s .none; // impossible to build without llvm
             if (is_exe_or_dyn_lib) break :s .lib;

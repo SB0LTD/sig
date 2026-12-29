@@ -305,6 +305,7 @@ pub fn create(arena: Allocator, options: CreateOptions) !*Module {
                 => {},
 
                 // Does not apply to this architecture.
+                .stage2_bpf,
                 .stage2_spirv,
                 .zsf_spork8,
                 .stage2_wasm,

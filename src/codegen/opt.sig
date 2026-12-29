@@ -19,6 +19,7 @@ const X86 = @import("x86_64/opt.sig");
 const Arm = @import("aarch64/opt.sig");
 const Riscv = @import("riscv64/opt.sig");
 const X86_32 = @import("x86/opt.sig");
+const Bpf = @import("bpf/opt.sig");
 const log = std.log.scoped(.opt);
 
 const ir = opt.ir;
@@ -50,7 +51,7 @@ pub const Ctx = struct {
 
     /// What takes one or two instructions.
     pub const Can = bitpack struct {
-        /// Vectors of 16 bytes.
+        /// Vectors of 16 bytes in registers at all.
         vec: bool = true,
         /// Vectors of 32 bytes.
         wide: bool = false,
@@ -75,7 +76,7 @@ pub const Ctx = struct {
         /// functions are left to it.
         half: bool = false,
     };
-    pub const Arch = union(enum) { x86_64: X86.Abi, aarch64: *Arm.Abi, riscv64: Riscv.Abi, x86 };
+    pub const Arch = union(enum) { x86_64: X86.Abi, aarch64: *Arm.Abi, riscv64: Riscv.Abi, x86, bpf: Bpf.Abi };
 
     fn typeOf(cx: *const Ctx, ref: Air.Inst.Ref) Type {
         return cx.air.typeOf(ref, &cx.pt.zcu.intern_pool);
@@ -261,6 +262,7 @@ pub fn drive(cx: *const Ctx, func: *const InternPool.Key.Func, job: anytype) std
         log.debug("optimized: {s}", .{names});
         return true;
     }
+    why = "too large";
     log.debug("not optimized: {s} (too large)", .{names});
     return false;
 }
@@ -321,6 +323,7 @@ fn speaks(cg: *const Ctx, cc: std.lang.CallingConvention.Tag) bool {
         .aarch64_aapcs, .aarch64_aapcs_darwin, .aarch64_aapcs_win => cg.arch == .aarch64,
         .riscv64_lp64 => cg.arch == .riscv64,
         .x86_sysv, .x86_win, .x86_mingw, .x86_stdcall, .x86_fastcall, .x86_thiscall, .x86_thiscall_mingw => cg.arch == .x86,
+        .bpf_std => cg.arch == .bpf,
         else => false,
     };
 }
@@ -398,6 +401,7 @@ pub const Inliner = struct {
             .aarch64 => Arm.summarize(pt, func_index, air, liveness, x),
             .riscv64 => Riscv.summarize(pt, func_index, air, liveness, x),
             .x86 => X86_32.summarize(pt, func_index, air, liveness, x),
+            .bpfel => Bpf.summarize(pt, func_index, air, liveness, x),
             else => return,
         }) catch |e| switch (e) {
             error.OutOfMemory => |y| return y,
@@ -856,7 +860,7 @@ pub const Build = struct {
             },
             else => .void,
         };
-        if (e == .void) return null;
+        if (e == .void or !b.cg.can.vec) return null;
         const size = @as(u64, e.size()) * ty.vectorLen(zcu);
         if (size != ty.abiSize(zcu)) return null;
         if (size == 32 and !b.cg.can.wide) return null;
@@ -1156,6 +1160,7 @@ pub const Build = struct {
             .aarch64 => |x| try x.convention(b, info, more, out),
             .riscv64 => |x| try x.convention(b, info, more, out),
             .x86 => try X86_32.convention(b, info, more, call_, out),
+            .bpf => |x| if (more.len != 0) return no("variable arguments") else try x.convention(b, info, out),
         }
         if (info.cc == .auto and b.cg.pt.zcu.comp.config.any_error_tracing) {
             out.trace = b.cg.trace orelse return no("error return trace");
@@ -1197,6 +1202,8 @@ pub const Build = struct {
                 for (x, out, fl.ty[0..fl.n]) |v, *o, t| {
                     o.* = v;
                     if (extend and fl.n == 1 and (t == .i8 or t == .i16)) o.* = try b.resize(v, t, b.num(ty).signed, .i32);
+                    // Whole registers there.
+                    if (extend and fl.n == 1 and b.cg.arch == .bpf and t.size() < 8 and !t.isSse()) o.* = try b.resize(v, t, b.num(ty).signed, .i64);
                 }
                 return;
             }
@@ -1270,6 +1277,7 @@ pub const Build = struct {
             .aarch64 => Arm.clobbers(),
             .riscv64 => |x| x.clobbers(),
             .x86 => X86_32.clobbers(),
+            .bpf => Bpf.clobbers(),
         };
         const rty: Ty = if (ret.len == 0) .void else ret[0].ty;
         const v = try b.add(.{ .op = .call, .ty = rty, .a = reg, .aux = sym, .info = at });
@@ -1303,6 +1311,7 @@ pub const Build = struct {
             .aarch64 => Arm.library(locs[0..vals.len]),
             .riscv64 => Riscv.library(locs[0..vals.len]),
             .x86 => X86_32.library(b.cg.target, locs[0..vals.len]),
+            .bpf => Bpf.library(locs[0..vals.len]),
         };
         const ret = [2]Piece{ .{ .loc = ir.Loc.gp(c.first), .off = 0, .ty = b.ptr }, .{ .loc = ir.Loc.gp(c.second), .off = 8, .ty = b.ptr } };
         return b.emitCall(c.cc, id, none, vals, locs[0..vals.len], c.stack, ret[0..if (two) 2 else 1]);
@@ -1318,6 +1327,7 @@ pub const Build = struct {
             if (b.cg.arch == .x86 and !X86_32.hasThreadLocal(b, nav)) return no("thread-local variable");
             return s;
         }
+        if (b.cg.arch == .bpf) return no("thread-local variable");
         // The linker finds the variable with rax and rdi, or by a call of the system's convention.
         const id = b.f.insts[s].aux;
         b.f.remove(s);
@@ -1445,6 +1455,7 @@ pub const Build = struct {
                     .@"extern" => |x| x.owner_nav,
                     else => break :known,
                 };
+                if (cg.arch == .bpf) try Bpf.check(cg, nav, &cv);
                 const s = try b.symbol(.{ .nav = nav }, 0);
                 sym = b.f.insts[s].aux;
                 b.f.remove(s);

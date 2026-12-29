@@ -1,0 +1,83 @@
+//! A function's instructions, 8 bytes each, and where the linker has to complete them.
+
+const Mir = @This();
+
+const std = @import("std");
+const InternPool = @import("../../InternPool.sig");
+const Type = @import("../../Type.sig");
+const Zcu = @import("../../Zcu.sig");
+const link = @import("../../link.sig");
+
+code: []const u64,
+relocs: []const Reloc,
+
+pub const Reloc = struct {
+    /// The instruction.
+    at: u32,
+    kind: Kind,
+    target: Target,
+    addend: i64 = 0,
+
+    pub const Kind = enum {
+        /// Two words that load an address.
+        lddw,
+        /// A call of a function of this program.
+        call,
+    };
+    pub const Target = union(enum) {
+        nav: InternPool.Nav.Index,
+        uav: InternPool.Key.Ptr.BaseAddr.Uav,
+        lazy: link.File.LazySymbol,
+        /// Owned.
+        name: [:0]const u8,
+    };
+};
+
+const call_word: u64 = 0x85 | (1 << 12);
+const exit_word: u64 = 0x95;
+
+pub fn deinit(mir: *Mir, gpa: std.mem.Allocator) void {
+    for (mir.relocs) |r| if (r.target == .name) gpa.free(r.target.name);
+    gpa.free(mir.relocs);
+    gpa.free(mir.code);
+    mir.* = undefined;
+}
+
+/// Instead of a function that cannot be translated: a call of one that is nowhere.
+pub fn refused(gpa: std.mem.Allocator, fqn: []const u8, why: []const u8) std.mem.Allocator.Error!Mir {
+    const code = try gpa.dupe(u64, &.{ call_word, exit_word });
+    errdefer gpa.free(code);
+    const name = try std.fmt.allocPrintSentinel(gpa, "{s} (not supported for BPF without LLVM: {s})", .{ fqn, why }, 0);
+    errdefer gpa.free(name);
+    // Behind an '@' the linker looks for a version.
+    std.mem.replaceScalar(u8, name, '@', '_');
+    return .{ .code = code, .relocs = try gpa.dupe(Reloc, &.{.{ .at = 0, .kind = .call, .target = .{ .name = name } }}) };
+}
+
+pub fn emit(
+    mir: Mir,
+    lf: *link.File,
+    pt: Zcu.PerThread,
+    func_index: InternPool.Index,
+    atom: link.File.AtomId,
+    w: *std.Io.Writer,
+    _: link.File.DebugInfoOutput,
+) link.EmitError!void {
+    const zcu = pt.zcu;
+    const elf = lf.cast(.elf2) orelse
+        return zcu.codegenFail(zcu.funcInfo(func_index).owner_nav, "BPF without LLVM needs the new ELF linker", .{});
+    const start = w.end;
+    for (mir.code) |x| try w.writeInt(u64, x, .little);
+    for (mir.relocs) |r| {
+        const sym = switch (r.target) {
+            .nav => |x| try lf.navSymbol(x),
+            .uav => |x| try lf.uavSymbol(pt, x.val, Type.fromInterned(x.orig_ty).ptrAlignment(zcu)),
+            .lazy => |x| try elf.lazySymbol(x),
+            .name => |x| try elf.externSymbol(.{ .name = x, .lib_name = null, .type = .FUNC }),
+        };
+        try elf.addAtomReloc(atom, start + 8 * @as(u64, r.at), sym, r.addend, .{ .BPF = switch (r.kind) {
+            .lddw => .@"64_64",
+            .call => link.File.Elf2.sbf_call,
+        } });
+    }
+}

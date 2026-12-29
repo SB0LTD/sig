@@ -35,6 +35,10 @@ pub const Env = enum {
     cbe,
 
     /// - sema
+    /// - `zig build-* -fno-llvm -target sbf-solana-solana`
+    @"bpf-solana",
+
+    /// - sema
     /// - `zig build-* -fincremental -fllvm -flld --listen=-`
     llvm,
 
@@ -113,6 +117,7 @@ pub const Env = enum {
                 .sparc64_backend,
                 .spirv_backend,
                 .loongarch_backend,
+                .bpf_backend,
                 .spork8_backend,
                 .lld_linker,
                 .llvm_linker,
@@ -207,6 +212,15 @@ pub const Env = enum {
                 .legalize,
                 .llvm_backend,
                 .lld_linker,
+                => true,
+                else => Env.sema.supports(feature),
+            },
+            .@"bpf-solana" => switch (feature) {
+                .stdio_listen,
+                .incremental,
+                .legalize,
+                .bpf_backend,
+                .elf2_linker,
                 => true,
                 else => Env.sema.supports(feature),
             },
@@ -341,6 +355,7 @@ pub const Feature = enum {
     sparc64_backend,
     spirv_backend,
     loongarch_backend,
+    bpf_backend,
     spork8_backend,
 
     lld_linker,
