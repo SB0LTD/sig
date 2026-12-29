@@ -263,13 +263,18 @@ pub const InputSection = struct {
     };
 
     pub fn findSubsection(imsec: InputSection, offset: u32) ?FindSubsectionResult {
-        // TODO: binary search
-        for (imsec.offsets.items, 0..) |off, index| {
-            if (offset < off) return .{
-                .msub_index = imsec.subsections.items[index - 1],
-                .offset = offset - imsec.offsets.items[index - 1],
-            };
+        // `offsets` starts at zero and is sorted.
+        var min: usize = 0;
+        var max: usize = imsec.offsets.items.len;
+        while (min < max) {
+            const mid = min + (max - min) / 2;
+            if (imsec.offsets.items[mid] <= offset) min = mid + 1 else max = mid;
         }
+        if (min == 0) return null;
+        if (min < imsec.offsets.items.len) return .{
+            .msub_index = imsec.subsections.items[min - 1],
+            .offset = offset - imsec.offsets.items[min - 1],
+        };
         const last = imsec.offsets.items.len - 1;
         const last_off = imsec.offsets.items[last];
         const last_len = imsec.strings.items[last].len;
@@ -290,6 +295,23 @@ pub const InputSection = struct {
 };
 
 const String = struct { pos: u32, len: u32 };
+
+test "InputSection.findSubsection" {
+    const gpa = std.testing.allocator;
+    var imsec: InputSection = .{};
+    defer imsec.deinit(gpa);
+    try imsec.offsets.appendSlice(gpa, &.{ 0, 4, 10 });
+    try imsec.subsections.appendSlice(gpa, &.{ 7, 8, 9 });
+    try imsec.strings.appendSlice(gpa, &.{ .{ .pos = 0, .len = 4 }, .{ .pos = 4, .len = 6 }, .{ .pos = 10, .len = 3 } });
+    for ([_]struct { u32, u32, u32 }{
+        .{ 0, 7, 0 }, .{ 3, 7, 3 }, .{ 4, 8, 0 }, .{ 9, 8, 5 }, .{ 10, 9, 0 }, .{ 12, 9, 2 },
+    }) |case| {
+        const res = imsec.findSubsection(case[0]).?;
+        try std.testing.expectEqual(case[1], res.msub_index);
+        try std.testing.expectEqual(case[2], res.offset);
+    }
+    try std.testing.expect(imsec.findSubsection(13) == null);
+}
 
 const assert = std.safety.assert;
 const mem = std.mem;

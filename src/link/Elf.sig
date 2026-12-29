@@ -39,6 +39,14 @@ shared_objects: std.array_hash_map.String(File.Index) = .empty,
 sections: std.MultiArrayList(Section) = .empty,
 /// File offset into the shdr table.
 shdr_table_offset: ?u64 = null,
+/// Finds an output section by name until `sortShdrs` renumbers the sections. Keyed by the offset of the
+/// name in `shstrtab`.
+section_table: std.hash_map.Custom(
+    u32,
+    u32,
+    std.hash_map.StringIndexContext,
+    std.hash_map.default_max_load_percentage,
+) = .empty,
 
 /// Stored in native-endian format, depending on target endianness needs to be bswapped on read/write.
 /// Same order as in the file.
@@ -451,6 +459,7 @@ pub fn deinit(self: *Elf) void {
     }
     self.sections.deinit(gpa);
     self.phdrs.deinit(gpa);
+    self.section_table.deinit(gpa);
     self.shstrtab.deinit(gpa);
     self.symtab.deinit(gpa);
     self.strtab.deinit(gpa);
@@ -1444,7 +1453,10 @@ pub fn initOutputSection(self: *Elf, args: struct {
         }
         break :blk flags;
     };
-    const out_shndx = self.sectionByName(name) orelse try self.addSection(.{
+    const out_shndx = self.section_table.getAdapted(
+        @as([]const u8, name),
+        std.hash_map.StringIndexAdapter{ .bytes = &self.shstrtab },
+    ) orelse try self.addSection(.{
         .type = @intFromEnum(@"type"),
         .flags = @as(elf.Word, @bitCast(flags)),
         .name = try self.insertShString(name),
@@ -1679,6 +1691,11 @@ pub fn writeElfHeader(self: *Elf) !void {
     mem.writeInt(u16, hdr_buf[index..][0..2], e_shentsize, endian);
     index += 2;
 
+    if (self.sections.items(.shdr).len >= elf.SHN_LORESERVE) {
+        return diags.fail("the output has {d} sections; ELF allows {d} without extended numbering", .{
+            self.sections.items(.shdr).len, elf.SHN_LORESERVE,
+        });
+    }
     const e_shnum: u16 = @intCast(self.sections.items(.shdr).len);
     mem.writeInt(u16, hdr_buf[index..][0..2], e_shnum, endian);
     index += 2;
@@ -3539,6 +3556,18 @@ pub fn addSection(self: *Elf, opts: AddSectionOpts) !u32 {
             .entsize = opts.entsize,
         },
     });
+    if (opts.name != 0) {
+        const gop = try self.section_table.getOrPutContextAdapted(
+            gpa,
+            @as([]const u8, self.getShString(opts.name)),
+            std.hash_map.StringIndexAdapter{ .bytes = &self.shstrtab },
+            std.hash_map.StringIndexContext{ .bytes = &self.shstrtab },
+        );
+        if (!gop.found_existing) {
+            gop.key_ptr.* = opts.name;
+            gop.value_ptr.* = index;
+        }
+    }
     return index;
 }
 
