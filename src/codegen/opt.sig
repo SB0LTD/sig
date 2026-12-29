@@ -2803,6 +2803,25 @@ pub const Build = struct {
         try b.store(.i8, w.p, 0, try b.resize(new, .i32, false, .i8));
     }
 
+    /// Which bit a pointer to an element of a vector of `bool` means; the pointer itself is
+    /// the vector's.
+    fn bitOf(b: *Build, pty: Type) Error!?u32 {
+        const info = pty.ptrInfo(b.cg.pt.zcu);
+        if (info.flags.vector_index == .none or info.child != .bool_type) return null;
+        if (b.cg.target.cpu.arch.endian() != .little or !b.isPlain(info.flags.address_space)) return no("packed pointer");
+        return @backingInt(info.flags.vector_index);
+    }
+    fn loadBit(b: *Build, p: V, k: u32, vol: bool) Error!V {
+        const x = try b.add(.{ .op = .load, .ty = .i8, .a = p, .imm = k / 8, .flags = .{ .@"volatile" = vol } });
+        return b.resize(try b.imm(.@"and", .i32, try b.imm(.shr, .i32, try b.resize(x, .i8, false, .i32), k % 8), 1), .i32, false, .i8);
+    }
+    fn storeBit(b: *Build, p: V, k: u32, x: V, vol: bool) Error!void {
+        const old = try b.add(.{ .op = .load, .ty = .i8, .a = p, .imm = k / 8, .flags = .{ .@"volatile" = vol } });
+        const others = try b.imm(.@"and", .i32, try b.resize(old, .i8, false, .i32), 0xff & ~(@as(i64, 1) << @intCast(k % 8)));
+        const new = try b.bin(.@"or", .i32, others, try b.imm(.shl, .i32, try b.resize(x, .i8, false, .i32), k % 8));
+        _ = try b.add(.{ .op = .store, .ty = .i8, .a = p, .imm = k / 8, .c = try b.resize(new, .i32, false, .i8), .flags = .{ .@"volatile" = vol } });
+    }
+
     // Inline assembly.
 
     fn assembly(b: *Build, i: Air.Inst.Index) Error!void {
@@ -4378,6 +4397,7 @@ pub const Build = struct {
             },
             .load => {
                 const pty = cg.typeOf(data.ty_op.operand);
+                if (try b.bitOf(pty)) |k| return b.set(i, &.{try b.loadBit(try b.get1(data.ty_op.operand), k, pty.isVolatilePtr(zcu))});
                 const off = try b.within(pty);
                 if (!data.ty_op.ty.hasRuntimeBits(zcu)) return b.set(i, &.{});
                 b.rough = b.isRough(pty);
@@ -4387,6 +4407,10 @@ pub const Build = struct {
             .store, .store_safe => {
                 try b.set(i, &.{});
                 const pty = cg.typeOf(data.bin_op.lhs);
+                if (try b.bitOf(pty)) |k| {
+                    if (!b.isUndef(data.bin_op.rhs)) try b.storeBit(try b.get1(data.bin_op.lhs), k, try b.get1(data.bin_op.rhs), pty.isVolatilePtr(zcu));
+                    return;
+                }
                 const off = try b.within(pty);
                 const ty = cg.typeOf(data.bin_op.rhs);
                 if (!ty.hasRuntimeBits(zcu)) return;
@@ -4545,7 +4569,8 @@ pub const Build = struct {
             .slice_elem_ptr, .ptr_elem_ptr => {
                 const e = cg.air.extraData(Air.Bin, data.ty_pl.payload).data;
                 const pty = cg.typeOf(e.lhs);
-                if (data.ty_pl.ty.ptrInfo(zcu).flags.vector_index != .none) return no("packed pointer");
+                // Its type says which element: the pointer stays the vector's.
+                if (data.ty_pl.ty.ptrInfo(zcu).flags.vector_index != .none) return b.set(i, &.{try b.slicePtr(e.lhs)});
                 const ety = pty.indexableElem(zcu);
                 try b.set(i, &.{try b.addrOf(try b.element(try b.slicePtr(e.lhs), e.rhs, ety.abiSize(zcu)))});
             },

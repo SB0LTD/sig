@@ -19,7 +19,6 @@ fn testDerefPtr() !void {
 
 test "pointer-integer arithmetic" {
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     var ptr: [*]const u8 = "abcd";
@@ -276,9 +275,7 @@ test "peer type resolution with C pointer and const pointer" {
 }
 
 test "implicit casting between C pointer and optional non-C pointer" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     var slice: []const u8 = "aoeu";
@@ -292,10 +289,8 @@ test "implicit casting between C pointer and optional non-C pointer" {
 }
 
 test "implicit cast error unions with non-optional to optional pointer" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     const S = struct {
         fn doTheTest() !void {
@@ -321,7 +316,6 @@ test "compare equality of optional and non-optional pointer" {
 
 test "allowzero pointer and slice" {
     if (builtin.sig_backend == .stage2_c) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
@@ -340,7 +334,6 @@ test "allowzero pointer and slice" {
 }
 
 test "assign null directly to C pointer and test null equality" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
@@ -400,7 +393,6 @@ test "assign null directly to C pointer and test null equality" {
 }
 
 test "cast pointer-to-zero to optional pointer and test null equality" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
@@ -466,7 +458,6 @@ test "null terminated pointer" {
 
 test "allow any sentinel" {
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -482,7 +473,6 @@ test "allow any sentinel" {
 
 test "pointer sentinel with enums" {
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -503,9 +493,7 @@ test "pointer sentinel with enums" {
 }
 
 test "pointer sentinel with optional element" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -520,9 +508,7 @@ test "pointer sentinel with optional element" {
 }
 
 test "pointer sentinel with +inf" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -592,7 +578,6 @@ test "@intFromPtr on null optional at comptime" {
 }
 
 test "indexing array with sentinel returns correct type" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
@@ -677,7 +662,6 @@ test "pointer to constant decl preserves alignment" {
 }
 
 test "ptrCast comptime known slice to C pointer" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 

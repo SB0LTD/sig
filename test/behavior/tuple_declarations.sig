@@ -5,7 +5,6 @@ const expect = testing.expect;
 const expectEqualStrings = testing.expectEqualStrings;
 
 test "tuple declaration type info" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     {
@@ -33,7 +32,6 @@ test "tuple declaration type info" {
 }
 
 test "tuple declaration usage" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const T = struct { u32, []const u8 };

@@ -19,7 +19,6 @@ fn getErrInt() anyerror!i32 {
 
 test "ir block deps" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     try expect((foo(1) catch unreachable) == 0);

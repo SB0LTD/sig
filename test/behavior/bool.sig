@@ -9,7 +9,6 @@ test "bool literals" {
 
 test "cast bool to int" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     const t = true;
     const f = false;
