@@ -58,6 +58,10 @@ pub fn targetOf(target: *const std.Target) ?lib.Target {
             => .mips64el,
             .arm => .arm,
             .thumb => .thumb,
+            .powerpc64le => .powerpc64le,
+            .powerpc64 => .powerpc64,
+            .powerpc => .powerpc,
+            .powerpcle => .powerpcle,
             else => return null,
         },
         .format = switch (target.ofmt) {

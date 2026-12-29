@@ -565,11 +565,6 @@ pub fn addRunArtifact(b: *Build, exe: *Step.Compile) *Step.Run {
                     // stage2_aarch64
                     .aarch64,
                     .aarch64be,
-                    // stage2_powerpc
-                    .powerpc,
-                    .powerpcle,
-                    .powerpc64,
-                    .powerpc64le,
                     // stage2_loongarch
                     .loongarch32,
                     => break :s false,

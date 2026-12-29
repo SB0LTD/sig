@@ -26,6 +26,7 @@ const stack_protector = @import("stack_protector.sig");
 const Loong = @import("loongarch/opt.sig");
 const Z = @import("s390x/opt.sig");
 const Mips = @import("mips/opt.sig");
+const Ppc = @import("powerpc/opt.sig");
 const log = std.log.scoped(.opt);
 
 const ir = opt.ir;
@@ -100,7 +101,7 @@ pub const Ctx = struct {
         /// functions are left to it.
         half: bool = false,
     };
-    pub const Arch = union(enum) { x86_64: X86.Abi, aarch64: *Arm.Abi, riscv64: Riscv.Abi, x86, bpf: Bpf.Abi, arm: Arm32.Abi, loongarch64: Loong.Abi, s390x: Z.Abi, mips: Mips.Abi };
+    pub const Arch = union(enum) { x86_64: X86.Abi, aarch64: *Arm.Abi, riscv64: Riscv.Abi, x86, bpf: Bpf.Abi, arm: Arm32.Abi, loongarch64: Loong.Abi, s390x: Z.Abi, mips: Mips.Abi, ppc: Ppc.Abi };
 
     fn typeOf(cx: *const Ctx, ref: Air.Inst.Ref) Type {
         return cx.air.typeOf(ref, &cx.pt.zcu.intern_pool);
@@ -419,6 +420,8 @@ fn speaks(cg: *const Ctx, cc: std.lang.CallingConvention.Tag) bool {
         .s390x_sysv => cg.arch == .s390x,
         .mips_o32 => cg.arch == .mips and cg.target.cpu.arch.isMips32(),
         .mips64_n64 => cg.arch == .mips and cg.target.cpu.arch.isMips64(),
+        .powerpc64_elf_v2 => cg.arch == .ppc and cg.arch.ppc.long,
+        .powerpc_sysv => cg.arch == .ppc and !cg.arch.ppc.long,
         else => false,
     };
 }
@@ -502,6 +505,7 @@ pub const Inliner = struct {
             .bpfel => Bpf.summarize(pt, func_index, air, liveness, x),
             .loongarch64 => Loong.summarize(pt, func_index, air, liveness, x),
             .s390x => Z.summarize(pt, func_index, air, liveness, x),
+            .powerpc, .powerpcle, .powerpc64, .powerpc64le => Ppc.summarize(pt, func_index, air, liveness, x),
             else => |arch| if (arch.isMips()) Mips.summarize(pt, func_index, air, liveness, x) else return,
         }) catch |e| switch (e) {
             error.OutOfMemory => |y| return y,
@@ -1478,7 +1482,7 @@ pub const Build = struct {
         switch (b.cg.arch) {
             .x86_64 => |x| try x.convention(b, info, more, call_, out),
             .aarch64 => |x| try x.convention(b, info, more, out),
-            inline .riscv64, .loongarch64, .s390x, .mips => |x| try x.convention(b, info, more, out),
+            inline .riscv64, .loongarch64, .s390x, .mips, .ppc => |x| try x.convention(b, info, more, out),
             .arm => |x| try x.convention(b, info, more, out),
             .x86 => try X86_32.convention(b, info, more, call_, out),
             .bpf => |x| if (more.len != 0) return no("variable arguments") else try x.convention(b, info, out),
@@ -1529,7 +1533,7 @@ pub const Build = struct {
                     }
                     if (extend and fl.n == 1 and (t == .i8 or t == .i16)) o.* = try b.resize(v, t, b.num(ty).signed, .i32);
                     // Whole registers there.
-                    if (extend and fl.n == 1 and (b.cg.arch == .bpf or b.cg.arch == .s390x) and t.size() < 8 and !t.isSse()) o.* = try b.resize(v, t, b.num(ty).signed, .i64);
+                    if (extend and fl.n == 1 and (b.cg.arch == .bpf or b.cg.arch == .s390x or (b.cg.arch == .ppc and b.ptr == .i64)) and t.size() < 8 and !t.isSse()) o.* = try b.resize(v, t, b.num(ty).signed, .i64);
                 }
                 return;
             }
@@ -1641,13 +1645,14 @@ pub const Build = struct {
             .loongarch64 => Loong.library(locs),
             .s390x => Z.library(locs),
             .mips => |x| x.library(locs),
+            .ppc => Ppc.library(b.cg.target, locs),
         };
     }
     fn clobbersOf(b: *Build, cc: std.lang.CallingConvention.Tag) Clobbers {
         return switch (b.cg.arch) {
             .x86_64 => X86.clobbers(cc),
             .aarch64 => Arm.clobbers(),
-            inline .riscv64, .loongarch64, .s390x, .mips => |x| x.clobbers(),
+            inline .riscv64, .loongarch64, .s390x, .mips, .ppc => |x| x.clobbers(),
             .arm => Arm32.clobbers(),
             .x86 => X86_32.clobbers(),
             .bpf => Bpf.clobbers(),
@@ -1734,6 +1739,7 @@ pub const Build = struct {
             .loongarch64 => Loong.nameRegs(&locs),
             .s390x => Z.nameRegs(&locs),
             .mips => Mips.nameRegs(&locs),
+            .ppc => Ppc.nameRegs(&locs),
             else => return no("tag name"),
         };
         const r = try b.emitCall(.auto, id, none, &.{x}, &locs, 0, &.{
