@@ -3320,8 +3320,10 @@ pub const Build = struct {
     fn bitOf(b: *Build, pty: Type) Error!?u32 {
         const info = pty.ptrInfo(b.cg.pt.zcu);
         if (info.flags.vector_index == .none or info.child != .bool_type) return null;
-        if (b.cg.target.cpu.arch.endian() != .little or !b.isPlain(info.flags.address_space)) return no("packed pointer");
-        return @backingInt(info.flags.vector_index);
+        if (!b.isPlain(info.flags.address_space)) return no("packed pointer");
+        const k = @backingInt(info.flags.vector_index);
+        // As in `bitAt`.
+        return if (b.f.big) info.packed_offset.host_size - 1 - k else k;
     }
     fn loadBit(b: *Build, p: V, k: u32, vol: bool) Error!V {
         const x = try b.add(.{ .op = .load, .ty = .i8, .a = p, .imm = k / 8, .flags = .{ .@"volatile" = vol } });
