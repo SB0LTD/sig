@@ -24,6 +24,8 @@ Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both
 - Windows programs could crash on processors without AVX when built with `-fno-lld`: object files did not
   say how their constants must be aligned, and the linker took 1 byte.
 - With `-fno-lld`, `-femit-bin=DIR/program.exe` failed for Windows: the import library's path had `DIR` twice.
+- Current macOS versions did not start programs built without LLVM ("vm address out of order"): the
+  linker listed the segments in another order than their addresses.
 - With `-fno-lld`, large Windows programs could reserve so much address space that Windows refused to
   start them.
 - With `-fno-lld`, thread local variables of Windows programs could miss their alignment, and every

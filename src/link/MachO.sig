@@ -1650,6 +1650,11 @@ fn getSegmentProt(segname: []const u8) macho.vm_prot_t {
 fn getSegmentRank(segname: []const u8) u8 {
     if (mem.eql(u8, segname, "__PAGEZERO")) return 0x0;
     if (mem.eql(u8, segname, "__LINKEDIT")) return 0xf;
+    // By address, see `initMetadata`: dyld wants the load commands in this order.
+    if (mem.eql(u8, segname, "__TEXT_ZIG")) return 0xa;
+    if (mem.eql(u8, segname, "__CONST_ZIG")) return 0xb;
+    if (mem.eql(u8, segname, "__DATA_ZIG")) return 0xc;
+    if (mem.eql(u8, segname, "__BSS_ZIG")) return 0xd;
     if (mem.find(u8, segname, "ZIG")) |_| return 0xe;
     if (mem.startsWith(u8, segname, "__TEXT")) return 0x1;
     if (mem.startsWith(u8, segname, "__DATA_CONST")) return 0x2;
@@ -2131,15 +2136,22 @@ fn allocateSections(self: *MachO) !void {
         prev_seg_id = curr_seg_id;
     }
 
+    // dyld wants the segments in the same order in the file as in memory. The ones of the
+    // `ZigObject` grew wherever there was space: move those that come too early to the end.
     fileoff = mem.alignForward(u32, fileoff, page_size);
     for (slice.items(.header)[last_index..], slice.items(.segment_id)[last_index..]) |*header, seg_id| {
         if (header.isZerofill()) continue;
         if (header.offset < fileoff) {
             const existing_size = header.size;
-            header.size = 0;
 
             // Must move the entire section.
-            const new_offset = try self.findFreeSpace(existing_size, page_size);
+            var end: u64 = fileoff;
+            for (slice.items(.header)) |other| {
+                if (!other.isZerofill()) end = @max(end, other.offset + other.size);
+            }
+            for (self.segments.items) |seg| end = @max(end, seg.fileoff + seg.filesize);
+            const new_offset = try self.cast(u32, mem.alignForward(u64, end, page_size));
+            try self.base.file.?.setLength(self.base.comp.io, new_offset + existing_size);
 
             log.debug("moving '{s},{s}' from 0x{x} to 0x{x}", .{
                 header.segName(),
@@ -2150,10 +2162,10 @@ fn allocateSections(self: *MachO) !void {
 
             try self.copyRangeAllZeroOut(header.offset, new_offset, existing_size);
 
-            header.offset = @intCast(new_offset);
-            header.size = existing_size;
+            header.offset = new_offset;
             self.segments.items[seg_id].fileoff = new_offset;
         }
+        fileoff = try self.cast(u32, mem.alignForward(u64, header.offset + header.size, page_size));
     }
 }
 
