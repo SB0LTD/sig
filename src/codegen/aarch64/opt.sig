@@ -34,6 +34,7 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
         .fn_type = .fromInterned(func_ty),
         .can = .{ .mul32 = true, .small = true, .round = true, .fma = true, .clz = true, .ctz = true, .popcnt = true, .half = true },
         .arch = .{ .aarch64 = abi },
+        .va_list = .{ .kind = if (mod.resolved_target.result.os.tag == .windows or mod.resolved_target.result.os.tag.isDarwin()) .pointer else .aapcs64 },
     };
 }
 
@@ -78,7 +79,15 @@ pub const Abi = struct {
             o.* = try place(isel, b, ty, (param(&it, isel, ty, false) catch |e| return failed(e)) orelse continue);
         }
         // Where the callee looks for them depends on the system.
-        const apart = b.cg.target.os.tag == .windows or b.cg.target.os.tag.isDarwin();
+        const darwin = b.cg.target.os.tag.isDarwin();
+        const windows = b.cg.target.os.tag == .windows;
+        const apart = windows or darwin;
+        if (info.is_var_args) {
+            const all: []const u8 = &.{ 0, 1, 2, 3, 4, 5, 6, 7 };
+            out.va = .{ .stack = 16, .named = std.mem.alignForward(u32, it.nsaa, 8), .home = if (windows) .prologue else .none };
+            if (!darwin) out.va.?.gp = .{ .regs = all, .used = @intCast(@backingInt(it.ngrn) - @backingInt(Select.CallAbiIterator.ngrn_start)) };
+            if (!apart) out.va.?.sse = .{ .regs = all, .used = @intCast(@backingInt(it.nsrn) - @backingInt(Select.CallAbiIterator.nsrn_start)) };
+        }
         for (more, out.args[info.param_types.len..][0..more.len]) |ty, *o| {
             const vi = (if (apart) it.nonSysvVarArg(isel, ty) else it.param(isel, ty)) catch |e| return failed(e);
             o.* = try place(isel, b, ty, vi orelse continue);
@@ -185,6 +194,7 @@ const Job = struct {
             .lse = cx.target.cpu.has(.aarch64, .lse),
             .frame = !cx.mod.strip or !cx.mod.omit_frame_pointer,
             .probe = cx.target.os.tag == .windows,
+            .varargs = cx.target.os.tag == .windows and zcu.typeToFunc(cx.fn_type).?.is_var_args,
         }, &sink);
         front.why = "a far jump";
         try sink.finish();

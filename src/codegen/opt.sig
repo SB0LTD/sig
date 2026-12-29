@@ -40,6 +40,9 @@ pub const Ctx = struct {
     arch: Arch,
     /// For inline assembly and naked functions; null: they are refused.
     registers: ?*const AsmRegisters = null,
+    /// How `VaList` finds arguments that a function's type does not name; null: `@cVaArg` and the
+    /// others are refused. For functions that take such arguments see `Conv.va`.
+    va_list: ?VaList = null,
 
     /// What takes one or two instructions.
     pub const Can = bitpack struct {
@@ -85,6 +88,8 @@ pub const Conv = struct {
     stack_align: u32 = 1,
     /// Variable arguments: this register tells the callee how many vector registers hold some.
     told: ?struct { loc: u32, n: u32 } = null,
+    /// Of a function with variable arguments: where they are when it begins.
+    va: ?VarArgs = null,
 
     pub const Ret = union(enum) {
         value: Passed,
@@ -98,6 +103,50 @@ pub const Passed = struct {
     by_ref: bool = false,
     /// Small integers fill 32 bits.
     extend: bool = false,
+};
+/// The parts of `std.lang.VaList`, and what `@cVaArg` does with them.
+pub const VaList = struct {
+    kind: Kind,
+    /// An argument begins at a multiple of its alignment, or of this where that is less.
+    max_align: u8 = 16,
+
+    pub const Kind = enum {
+        /// The address of the next argument. Each takes whole registers' worth of memory.
+        pointer,
+        /// Offsets of the next general and vector register in an area that the function has
+        /// stored them in, the next argument on the stack, the area.
+        x86_64_sysv,
+        /// The next argument on the stack, the ends of the areas of general and of vector
+        /// registers, and how far before each the next one is.
+        aapcs64,
+    };
+};
+/// What a function with variable arguments finds, filled in by the processor's `convention`.
+pub const VarArgs = struct {
+    /// From the frame's address (`frame`, imm 1) to the first argument on the stack.
+    stack: u32,
+    /// How many bytes of the arguments on the stack belong to those with a name.
+    named: u32,
+    gp: Bank = .{},
+    sse: Bank = .{},
+    home: Home = .none,
+
+    pub const Bank = struct {
+        /// The registers that arguments come in, in their order; those from `used` on have no name.
+        regs: []const u8 = &.{},
+        used: u32 = 0,
+    };
+    /// Where registers with variable arguments go, for `VaList.Kind.pointer`. The front end
+    /// stores them for the other kinds.
+    pub const Home = enum {
+        /// None comes in a register.
+        none,
+        /// The caller left them room: they are the first of the arguments on the stack.
+        stack,
+        /// The processor's prologue stores all of `gp` right below the arguments on the stack:
+        /// `frame` with imm 2 is where they begin (`Config.varargs` of the processor).
+        prologue,
+    };
 };
 /// How a function of the library is called; `second`: where the upper half of its result is.
 pub const Library = struct { cc: std.lang.CallingConvention.Tag, second: u8, stack: u32 };
@@ -209,7 +258,11 @@ pub fn no(reason: []const u8) error{Unsupported} {
 pub fn start(cg: *const Ctx, s: *ir.Scratch, f: *ir.Func, insts: u32) Error!Build {
     const cc = cg.fn_type.fnCallingConvention(cg.pt.zcu);
     if (!speaks(cg, cc)) return no("calling convention");
-    if (cg.pt.zcu.typeToFunc(cg.fn_type).?.is_var_args) return no("variable arguments");
+    if (cg.pt.zcu.typeToFunc(cg.fn_type).?.is_var_args) {
+        // The list is of the kind that C has here.
+        const c = cg.target.cCallingConvention() orelse return no("variable arguments");
+        if (cg.va_list == null or std.meta.activeTag(c) != std.meta.activeTag(cc)) return no("variable arguments");
+    }
     const airs = cg.air.instructions.len;
     f.* = try .init(s, .{ .insts = insts, .blocks = insts / 4, .extra = insts, .slots = insts / 4 });
     var b: Build = .{
@@ -488,6 +541,9 @@ pub const Build = struct {
     ret_ptr: V = none,
     cc: std.lang.CallingConvention,
     call_align: u32,
+    /// Of a function with variable arguments, and the slot where their registers are.
+    va: ?VarArgs = null,
+    va_area: u32 = none,
     /// The type of an address, and of `usize`.
     ptr: Ty,
 
@@ -1476,6 +1532,7 @@ pub const Build = struct {
             for (ps.p[0..ps.n], params[n..][0..ps.n]) |p, *v| v.* = try b.add(.{ .op = .param, .ty = p.ty, .aux = p.loc });
             n += ps.n;
         };
+        if (info.is_var_args) try b.keepVarArgs(cv.va orelse return no("variable arguments"));
         n = 0;
         for (cv.args[0..types.len], types) |*m, pty| if (m.*) |*x| {
             const ty: Type = .fromInterned(pty);
@@ -1495,6 +1552,198 @@ pub const Build = struct {
             b.cur = @intCast(i);
             _ = try b.add(.{ .op = .unreach });
         }
+    }
+
+    // Variable arguments.
+
+    /// Stores the registers that may hold some, before anything else needs them.
+    fn keepVarArgs(b: *Build, va: VarArgs) Error!void {
+        b.va = va;
+        const kind = b.cg.va_list.?.kind;
+        if (kind == .pointer and va.home != .stack) return;
+        const w: i64 = b.ptr.size();
+        // Parameters stand together at the start.
+        var gp: [8]V = undefined;
+        var sse: [8]V = undefined;
+        if (va.gp.regs.len > gp.len or va.sse.regs.len > sse.len) return no("variable arguments");
+        for (va.gp.regs[va.gp.used..], gp[va.gp.used..va.gp.regs.len]) |g, *v| v.* = try b.add(.{ .op = .param, .ty = b.ptr, .aux = ir.Loc.gp(g) });
+        if (kind == .pointer) {
+            const at = try b.frame(1);
+            for (gp[va.gp.used..va.gp.regs.len], va.gp.used..) |v, k| try b.store(b.ptr, at, va.stack + w * @as(i64, @intCast(k)), v);
+            return;
+        }
+        for (va.sse.regs[va.sse.used..], sse[va.sse.used..va.sse.regs.len]) |g, *v| v.* = try b.add(.{ .op = .param, .ty = .v2i64, .aux = ir.Loc.sse(g) });
+        // x86-64: the caller says how many vector registers it used at most.
+        const told = if (kind == .x86_64_sysv and va.sse.used < va.sse.regs.len) try b.add(.{ .op = .param, .ty = .i8, .aux = ir.Loc.gp(0) }) else none;
+        const first: i64 = @intCast(8 * va.gp.regs.len);
+        b.va_area = try b.f.newSlot(@intCast(first + 16 * @as(i64, @intCast(va.sse.regs.len))), 4);
+        const at = try b.slotAddr(b.va_area);
+        for (gp[va.gp.used..va.gp.regs.len], va.gp.used..) |v, k| try b.store(b.ptr, at, @intCast(8 * k), v);
+        var end: B = none;
+        if (told != none) {
+            const some = try b.newBlock();
+            end = try b.newBlock();
+            try b.branch(try b.cmp(.ne, .i8, told, try b.con(.i8, 0)), some, end, 0);
+            b.enter(some);
+        }
+        for (sse[va.sse.used..va.sse.regs.len], va.sse.used..) |v, k| try b.store(.v2i64, at, first + @as(i64, @intCast(16 * k)), v);
+        if (end != none) {
+            try b.goto(end);
+            b.enter(end);
+        }
+    }
+    fn frame(b: *Build, what: i64) Error!V {
+        return b.add(.{ .op = .frame, .ty = b.ptr, .imm = what });
+    }
+    fn vaStart(b: *Build, i: Air.Inst.Index, ty: Type) Error!void {
+        const va = b.va orelse return no("variable arguments");
+        const kind = b.cg.va_list.?.kind;
+        const fl = b.flat(ty) orelse return no("list of variable arguments");
+        if (fl.n != @as(usize, switch (kind) {
+            .pointer => 1,
+            .x86_64_sysv => 4,
+            .aapcs64 => 5,
+        })) return no("list of variable arguments");
+        const w = b.ptr.size();
+        if (kind == .pointer and va.home == .prologue) {
+            const from = if (va.gp.used < va.gp.regs.len) w * va.gp.used else w * @as(u32, @intCast(va.gp.regs.len)) + va.named;
+            return b.set(i, &.{try b.plus(try b.frame(2), from)});
+        }
+        const stack = try b.plus(try b.frame(1), va.stack + va.named);
+        if (kind == .pointer) return b.set(i, &.{stack});
+        const gp: i64 = @intCast(8 * va.gp.regs.len);
+        const sse: i64 = @intCast(16 * va.sse.regs.len);
+        const at = try b.slotAddr(b.va_area);
+        if (kind == .x86_64_sysv) return b.set(i, &.{
+            try b.con(.i32, 8 * va.gp.used),
+            try b.con(.i32, gp + 16 * va.sse.used),
+            stack,
+            at,
+        });
+        try b.set(i, &.{
+            stack,
+            try b.plus(at, gp),
+            try b.plus(at, gp + sse),
+            try b.con(.i32, 8 * @as(i64, va.gp.used) - gp),
+            try b.con(.i32, 16 * @as(i64, va.sse.used) - sse),
+        });
+    }
+    /// The next `size` bytes of the arguments on the stack; their address is in memory at `off`.
+    fn nextOnStack(b: *Build, list: V, off: i64, size: u64, al: u64) Error!V {
+        const w = b.ptr.size();
+        const n: i64 = @intCast(@min(al, b.cg.va_list.?.max_align));
+        var p = try b.load(b.ptr, list, off);
+        if (n > w) p = try b.imm(.@"and", b.ptr, try b.imm(.add, b.ptr, p, n - 1), -n);
+        try b.store(b.ptr, list, off, try b.plus(p, @intCast(std.mem.alignForward(u64, size, w))));
+        return p;
+    }
+    /// The next argument of a list, which is `at` in memory.
+    fn vaArg(b: *Build, i: Air.Inst.Index, at: V, ty: Type) Error!void {
+        const pt = b.cg.pt;
+        const zcu = pt.zcu;
+        const kind = (b.cg.va_list orelse return no("variable arguments")).kind;
+        if (!ty.hasRuntimeBits(zcu)) return b.set(i, &.{});
+        // C passes a smaller float as a `double`.
+        const narrow = ty.isRuntimeFloat() and ty.floatBits(b.cg.target) < 64;
+        const pty: Type = if (narrow) .f64 else ty;
+        const cc = b.cg.target.cCallingConvention() orelse return no("variable arguments");
+        if (!speaks(b.cg, cc)) return no("calling convention");
+        // Where it would be if it were the only one.
+        const alone = try pt.funcType(.{ .param_types = &.{}, .return_type = .void_type, .cc = cc, .is_var_args = true });
+        var cv: Conv = undefined;
+        try b.convention(zcu.typeToFunc(alone).?, &.{pty}, true, &cv);
+        const m = &(cv.args[0] orelse return no("argument place"));
+        const w = b.ptr.size();
+        const size = if (m.by_ref) w else b.tySize(pty);
+        const al = if (m.by_ref) w else b.tyAlign(pty).toByteUnits().?;
+        const ps = m.pieces.p[0..m.pieces.n];
+        var gp: u32 = 0;
+        var sse: u32 = 0;
+        var stack = false;
+        for (ps) |p| switch (@as(ir.Loc, @bitCast(p.loc)).kind) {
+            .gp => gp += 1,
+            .sse => {
+                sse += 1;
+                if (p.ty.size() > 16) return no("variable argument in a wide register");
+            },
+            .stack => stack = true,
+        };
+        var p: V = undefined;
+        if (kind == .pointer) {
+            p = try b.nextOnStack(at, 0, size, al);
+        } else if (stack) {
+            p = try b.nextOnStack(at, if (kind == .aapcs64) 0 else 8, size, al);
+        } else {
+            const s = try b.f.newSlot(8, 3);
+            const in = try b.newBlock();
+            const over = try b.newBlock();
+            const end = try b.newBlock();
+            // Where the registers of either kind are.
+            var g: V = none;
+            var h: V = none;
+            if (kind == .x86_64_sysv) {
+                const go = if (gp != 0) try b.load(.i32, at, 0) else none;
+                const ho = if (sse != 0) try b.load(.i32, at, 4) else none;
+                var fits: V = none;
+                if (gp != 0) fits = try b.cmp(.ule, .i32, go, try b.con(.i32, 6 * 8 - 8 * @as(i64, gp)));
+                if (sse != 0) {
+                    const too = try b.cmp(.ule, .i32, ho, try b.con(.i32, 6 * 8 + 8 * 16 - 16 * @as(i64, sse)));
+                    fits = if (fits == none) too else try b.bin(.@"and", .i8, fits, too);
+                }
+                try b.branch(fits, in, over, 2);
+                b.enter(in);
+                const area = try b.load(b.ptr, at, 16);
+                if (gp != 0) {
+                    g = try b.bin(.add, b.ptr, area, try b.resize(go, .i32, false, b.ptr));
+                    try b.store(.i32, at, 0, try b.imm(.add, .i32, go, 8 * gp));
+                }
+                if (sse != 0) {
+                    h = try b.bin(.add, b.ptr, area, try b.resize(ho, .i32, false, b.ptr));
+                    try b.store(.i32, at, 4, try b.imm(.add, .i32, ho, 16 * sse));
+                }
+            } else {
+                if (gp != 0 and sse != 0) return no("variable argument");
+                const off: i64 = if (sse != 0) 28 else 24;
+                var o = try b.load(.i32, at, off);
+                const try_ = try b.newBlock();
+                const zero = try b.con(.i32, 0);
+                try b.branch(try b.cmp(.slt, .i32, o, zero), try_, over, 2);
+                b.enter(try_);
+                if (gp != 0 and !m.by_ref and al == 16) o = try b.imm(.@"and", .i32, try b.imm(.add, .i32, o, 15), -16);
+                // Once none is left, none ever is: the list says so from here on.
+                const next = try b.imm(.add, .i32, o, if (sse != 0) 16 * sse else 8 * gp);
+                try b.store(.i32, at, off, next);
+                try b.branch(try b.cmp(.sle, .i32, next, zero), in, over, 2);
+                b.enter(in);
+                const q = try b.bin(.add, b.ptr, try b.load(b.ptr, at, if (sse != 0) 16 else 8), try b.resize(o, .i32, true, b.ptr));
+                if (sse != 0) h = q else g = q;
+            }
+            const whole = if (sse == 0) g else if (gp == 0 and sse == 1) h else blk: {
+                // Its pieces are not next to each other there.
+                const t = try b.fresh(std.mem.alignForward(u64, size, 8), b.tyAlign(pty).max(.@"8"));
+                var gn: i64 = 0;
+                var hn: i64 = 0;
+                for (ps) |x| {
+                    const reg = @as(ir.Loc, @bitCast(x.loc)).kind == .gp;
+                    const v = if (reg) try b.load(x.ty, g, gn) else try b.load(x.ty, h, hn);
+                    if (reg) gn += 8 else hn += 16;
+                    try b.store(x.ty, t, x.off, v);
+                }
+                break :blk t;
+            };
+            try b.store(b.ptr, try b.slotAddr(s), 0, whole);
+            try b.goto(end);
+            b.enter(over);
+            try b.store(b.ptr, try b.slotAddr(s), 0, try b.nextOnStack(at, if (kind == .aapcs64) 0 else 8, size, al));
+            try b.goto(end);
+            b.enter(end);
+            p = try b.load(b.ptr, try b.slotAddr(s), 0);
+        }
+        if (m.by_ref) p = try b.load(b.ptr, p, 0);
+        const x = try b.read(pty, p, 0, false);
+        if (!narrow) return b.set(i, x);
+        if (b.oddFloat(ty)) return b.set(i, try b.floatResize(ty, pty, x));
+        try b.set(i, &.{try b.conv(.fptrunc, try b.one(ty), .f64, x[0])});
     }
 
     fn body(b: *Build, insts: []const Air.Inst.Index) Error!void {
@@ -3758,6 +4007,10 @@ pub const Build = struct {
                 if (nav.resolved.?.@"threadlocal" and zcu.comp.config.any_non_single_threaded) return b.set(i, &.{try b.threadLocal(data.ty_nav.nav)});
                 try b.set(i, &.{try b.symbol(.{ .nav = data.ty_nav.nav }, 0)});
             },
+            .c_va_start => try b.vaStart(i, data.ty),
+            .c_va_arg => try b.vaArg(i, try b.get1(data.ty_op.operand), data.ty_op.ty),
+            .c_va_copy => try b.set(i, try b.read(data.ty_op.ty, try b.get1(data.ty_op.operand), 0, false)),
+            .c_va_end => try b.set(i, &.{}),
             // The compiler guarantees that no stack is used, which takes more than a call and a return.
             .call_always_tail => return no("a call that must be a tail call"),
             else => return no(@tagName(tag)),
