@@ -7299,8 +7299,8 @@ test "classifyFileExt" {
     try std.testing.expectEqual(FileExt.shared_library, classifyFileExt("foo.so.1.2.3.4"));
     try std.testing.expectEqual(FileExt.shared_library, classifyFileExt("foo.so.1.2.3.dev4"));
     try std.testing.expectEqual(FileExt.static_library, classifyFileExt("foo.so.1.a"));
-    try std.testing.expectEqual(FileExt.sig, classifyFileExt("foo.sig"));
-    try std.testing.expectEqual(FileExt.sig, classifyFileExt("foo.sig"));
+    try std.testing.expectEqual(FileExt.Sig, classifyFileExt("foo.sig"));
+    try std.testing.expectEqual(FileExt.Sig, classifyFileExt("foo.sig"));
 }
 
 fn get_libc_crt_file(comp: *Compilation, arena: Allocator, basename: []const u8) !Cache.Path {

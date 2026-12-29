@@ -120,6 +120,7 @@ pub fn create(arena: Allocator, gpa: Allocator) Allocator.Error!?*CodeView {
 
 pub fn deinit(codeview: *CodeView) void {
     const gpa = codeview.gpa;
+    if (have_pdb) codeview.dropTypes();
     for (codeview.funcs.values()) |func| func.deinit(gpa);
     codeview.funcs.deinit(gpa);
     codeview.complete.deinit(gpa);
@@ -133,7 +134,6 @@ pub fn deinit(codeview: *CodeView) void {
     codeview.inputs.deinit(gpa);
     codeview.wip.deinit();
     codeview.checksums.deinit(gpa);
-    if (have_pdb) codeview.dropTypes();
 }
 
 pub fn updateContainerType(codeview: *CodeView, ty: InternPool.Index, success: bool) Allocator.Error!void {

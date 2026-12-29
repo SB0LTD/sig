@@ -1676,6 +1676,7 @@ test "cmp cmn aliases" {
         \\ cmn x2, x3
         \\ cmn x4, #16
         ,
+        .operands = .empty,
     };
     var count: usize = 0;
     while (try as.nextInstruction()) |_| : (count += 1) {}

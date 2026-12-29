@@ -3386,6 +3386,17 @@ fn flushSymbolTableEntry(coff: *Coff, index: u32) !void {
     assert(sym.ni != .none or sym.gmi != .none);
 
     const entry = coff.symbolTableEntryPtr(sti.*) orelse entry: {
+        // What a weak export stands for has to be external itself. Its name then has to be the only
+        // one in the program, and that of a function with several instances is not.
+        const weak_default = sym.gmi == .none and weak: {
+            var alias_sym = sym;
+            while (alias_sym.flags.extra_tag == .next_alias_si) {
+                alias_sym = alias_sym.extra.next_alias_si.get(coff);
+                assert(alias_sym.ni == sym.ni);
+                if (alias_sym.flags.weak_external_strat != .none) break :weak true;
+            }
+            break :weak false;
+        };
         const symbol_name, const num_aux_symbols: u8, const complex_type: std.coff.ComplexType =
             if (sym.gmi != .none) blk: {
                 break :blk .{
@@ -3406,8 +3417,12 @@ fn flushSymbolTableEntry(coff: *Coff, index: u32) !void {
                     const zcu = coff.base.comp.zcu.?;
                     const ip = &zcu.intern_pool;
                     const nav = ip.getNav(nmi.navIndex(coff));
+                    const name = if (weak_default) try gpa.print("{s}.{s}.{d}", .{
+                        nav.fqn.toSlice(ip), coff.base.comp.root_name, si,
+                    }) else null;
+                    defer if (name) |x| gpa.free(x);
                     break :blk .{
-                        try coff.getOrPutSymbolName(.{ .slice = nav.fqn.toSlice(ip) }),
+                        try coff.getOrPutSymbolName(.{ .slice = name orelse nav.fqn.toSlice(ip) }),
                         0,
                         if (ip.isFunctionType(nav.resolved.?.type)) .FUNCTION else .NULL,
                     };
@@ -3415,8 +3430,10 @@ fn flushSymbolTableEntry(coff: *Coff, index: u32) !void {
                 .uav => |umi| {
                     var name_buf: [std.fmt.count("__anon_{d}", .{std.math.maxInt(u32)})]u8 = undefined;
                     const name = std.mem.print(&name_buf, "__anon_{d}", .{umi}) catch unreachable;
+                    const long = if (weak_default) try gpa.print("{s}.{s}", .{ name, coff.base.comp.root_name }) else null;
+                    defer if (long) |x| gpa.free(x);
                     break :blk .{
-                        try coff.getOrPutSymbolName(.{ .slice = name }),
+                        try coff.getOrPutSymbolName(.{ .slice = long orelse name }),
                         0,
                         .NULL,
                     };
@@ -3460,19 +3477,7 @@ fn flushSymbolTableEntry(coff: *Coff, index: u32) !void {
             .base_type = .NULL,
         };
 
-        entry.storage_class = if (sym.gmi != .none)
-            .EXTERNAL
-        else if (sym.flags.extra_tag == .next_alias_si) storage: {
-            var alias_sym = sym;
-            const weak_external = while (alias_sym.flags.extra_tag == .next_alias_si) {
-                const alias_si = alias_sym.extra.next_alias_si;
-                alias_sym = alias_si.get(coff);
-                assert(alias_sym.ni == sym.ni);
-                if (alias_sym.flags.weak_external_strat != .none)
-                    break true;
-            } else false;
-            break :storage if (weak_external) .EXTERNAL else .STATIC;
-        } else .STATIC;
+        entry.storage_class = if (sym.gmi != .none or weak_default) .EXTERNAL else .STATIC;
 
         entry.number_of_aux_symbols = num_aux_symbols;
         if (coff.targetEndian() != native_endian)

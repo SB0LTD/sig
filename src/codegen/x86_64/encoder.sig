@@ -1186,6 +1186,16 @@ fn expectEqualHexStrings(expected: []const u8, given: []const u8, assembly: []co
     return error.TestFailed;
 }
 
+const test_target: std.Target = target: {
+    const os: std.Target.Os = .{ .tag = .linux, .version_range = .default(.x86_64, .linux, .musl) };
+    break :target .{
+        .cpu = std.Target.Cpu.baseline(.x86_64, os, .musl).?,
+        .os = os,
+        .abi = .musl,
+        .ofmt = .elf,
+    };
+};
+
 const TestEncode = struct {
     buffer: [32]u8 = undefined,
     index: usize = 0,
@@ -1196,9 +1206,9 @@ const TestEncode = struct {
         ops: []const Instruction.Operand,
     ) !void {
         var writer: std.Io.Writer = .fixed(&enc.buffer);
-        const inst: Instruction = try .new(.none, mnemonic, ops);
+        const inst: Instruction = try .new(.none, mnemonic, ops, &test_target);
         try inst.encode(&writer, .{});
-        enc.index = writer.bufferedLen();
+        enc.index = writer.end;
     }
 
     fn code(enc: TestEncode) []const u8 {
@@ -1213,7 +1223,7 @@ test "encode" {
     const inst: Instruction = try .new(.none, .mov, &.{
         .{ .reg = .rbx },
         .{ .imm = .u(4) },
-    });
+    }, &test_target);
     try inst.encode(&buf.writer, .{});
     try testing.expectEqualSlices(u8, &.{ 0x48, 0xc7, 0xc3, 0x4, 0x0, 0x0, 0x0 }, buf.written());
 }
@@ -1945,7 +1955,7 @@ test "lower NP encoding" {
 }
 
 fn invalidInstruction(mnemonic: Instruction.Mnemonic, ops: []const Instruction.Operand) !void {
-    const err: Instruction = .new(.none, mnemonic, ops);
+    const err = Instruction.new(.none, mnemonic, ops, &test_target);
     try testing.expectError(error.InvalidInstruction, err);
 }
 
@@ -1998,7 +2008,7 @@ test "invalid instruction" {
 }
 
 fn cannotEncode(mnemonic: Instruction.Mnemonic, ops: []const Instruction.Operand) !void {
-    try testing.expectError(error.CannotEncode, .new(.none, mnemonic, ops));
+    try testing.expectError(error.CannotEncode, Instruction.new(.none, mnemonic, ops, &test_target));
 }
 
 test "cannot encode" {
@@ -2182,7 +2192,7 @@ const Assembler = struct {
 
     pub fn assemble(as: *Assembler, w: *Writer) !void {
         while (try as.next()) |parsed_inst| {
-            const inst: Instruction = try .new(.none, parsed_inst.mnemonic, &parsed_inst.ops);
+            const inst: Instruction = try .new(.none, parsed_inst.mnemonic, &parsed_inst.ops, &test_target);
             try inst.encode(w, .{});
         }
     }
@@ -2685,7 +2695,7 @@ test "assemble - Jcc" {
         var output: std.Io.Writer.Allocating = .init(testing.allocator);
         defer output.deinit();
         try as.assemble(&output.writer);
-        try expectEqualHexStrings(&expected, output.items, input);
+        try expectEqualHexStrings(&expected, output.written(), input);
     }
 }
 
@@ -2730,7 +2740,7 @@ test "assemble - SETcc" {
         var output: std.Io.Writer.Allocating = .init(testing.allocator);
         defer output.deinit();
         try as.assemble(&output.writer);
-        try expectEqualHexStrings(&expected, output.items, input);
+        try expectEqualHexStrings(&expected, output.written(), input);
     }
 }
 
@@ -2775,6 +2785,6 @@ test "assemble - CMOVcc" {
         var output: std.Io.Writer.Allocating = .init(testing.allocator);
         defer output.deinit();
         try as.assemble(&output.writer);
-        try expectEqualHexStrings(&expected, output.items, input);
+        try expectEqualHexStrings(&expected, output.written(), input);
     }
 }
