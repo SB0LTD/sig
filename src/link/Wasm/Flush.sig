@@ -928,7 +928,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         if (memory_ptr > max_memory) {
             diags.addError("maximum memory value {d} insufficient; minimum {d}", .{ max_memory, memory_ptr });
         }
-        if (max_memory > std.math.maxInt(u32)) {
+        if (!is64 and max_memory > std.math.maxInt(u32)) {
             diags.addError("maximum memory value {d} exceeds 32-bit address space", .{max_memory});
         }
         if (diags.hasErrors()) return error.AlreadyReported;
@@ -941,6 +941,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         wasm.memories.limits.flags.has_max = true;
     }
     if (shared_memory) wasm.memories.limits.flags.is_shared = true;
+    wasm.memories.limits.flags.is_64 = is64;
     f.memory_layout_finished = true;
 
     var any_tls_got = false;
@@ -953,7 +954,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     // perform runtime relocations or else we don't create the function.
     if (!is_obj and shared_memory and virtual_addrs.tls_base != null) {
         if (any_tls_got) try wasm.addFunction(.__wasm_apply_global_tls_relocs, &.{}, &.{});
-        try wasm.addFunction(.__wasm_init_tls, &.{.i32}, &.{});
+        try wasm.addFunction(.__wasm_init_tls, &.{wasm.pointerValtype()}, &.{});
         try wasm.globals.ensureUnusedCapacity(gpa, 3);
         wasm.globals.putAssumeCapacity(.__tls_base, {});
         wasm.globals.putAssumeCapacity(.__tls_size, {});
@@ -1060,7 +1061,9 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
 
             try binary_bytes.append(gpa, @backingInt(std.wasm.ExternalKind.table));
             try appendLeb128(gpa, binary_bytes, @backingInt(@as(std.wasm.RefType, table_import.flags.ref_type.to())));
-            try emitLimits(gpa, binary_bytes, table_import.limits());
+            var limits = table_import.limits();
+            limits.flags.is_64 = is64 and table_import.name == wasm.preloaded_strings.__indirect_function_table;
+            try emitLimits(gpa, binary_bytes, limits);
         }
         total_imports += wasm.table_imports.entries.len;
 
@@ -1074,7 +1077,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                 .limits_has_max = wasm.memories.limits.flags.has_max,
                 .limits_is_shared = wasm.memories.limits.flags.is_shared,
                 .source_location = .none,
-            });
+            }, is64);
             total_imports += 1;
         }
 
@@ -1285,7 +1288,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         {
             var aw: std.Io.Writer.Allocating = .fromArrayList(gpa, binary_bytes);
             defer binary_bytes.* = aw.toArrayList();
-            try emitInit(&aw.writer, .{ .i32_const = 1 });
+            try emitInit(&aw.writer, addressInit(1, is64));
         }
         if (flags == 0x02) {
             try appendLeb128(gpa, binary_bytes, @as(u8, 0)); // represents funcref
@@ -1485,7 +1488,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                 if (flags != .passive) {
                     var aw: std.Io.Writer.Allocating = .fromArrayList(gpa, binary_bytes);
                     defer binary_bytes.* = aw.toArrayList();
-                    try emitInit(&aw.writer, .{ .i32_const = @as(i32, @bitCast(group_start_addr)) });
+                    try emitInit(&aw.writer, addressInit(group_start_addr, is64));
                 }
                 try appendLeb128(gpa, binary_bytes, group_size);
             }
@@ -2373,7 +2376,10 @@ fn emitFeaturesSection(
     binary_bytes: *ArrayList(u8),
     target: *const std.Target,
 ) Allocator.Error!void {
-    const feature_count = target.cpu.features.count();
+    const cpu_feature_count = target.cpu.features.count();
+    const is64 = target.cpu.arch == .wasm64;
+    // 64-bit memory is what the target is, not one of its features.
+    const feature_count = cpu_feature_count + @intFromBool(is64);
     if (feature_count == 0) return;
 
     const header_offset = try reserveCustomSectionHeader(gpa, binary_bytes);
@@ -2385,7 +2391,12 @@ fn emitFeaturesSection(
 
     try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(feature_count)));
 
-    var safety_count = feature_count;
+    if (is64) {
+        try appendLeb128(gpa, binary_bytes, @as(u32, '+'));
+        try appendString(gpa, binary_bytes, @tagName(Wasm.Feature.Tag.memory64));
+    }
+
+    var safety_count = cpu_feature_count;
     for (target.cpu.arch.allFeaturesList(), 0..) |*feature, i| {
         if (!target.cpu.has(.wasm, @as(std.Target.wasm.Feature, @fromBackingInt(@intCast(i))))) continue;
         safety_count -= 1;
@@ -2553,6 +2564,7 @@ fn emitMemoryImport(
     binary_bytes: *ArrayList(u8),
     name_index: String,
     memory_import: *const Wasm.MemoryImport,
+    is64: bool,
 ) Allocator.Error!void {
     const gpa = wasm.base.comp.gpa;
     const module_name = memory_import.module_name.slice(wasm);
@@ -2564,7 +2576,13 @@ fn emitMemoryImport(
     try binary_bytes.appendSlice(gpa, name);
 
     try binary_bytes.append(gpa, @backingInt(std.wasm.ExternalKind.memory));
-    try emitLimits(gpa, binary_bytes, memory_import.limits());
+    var limits = memory_import.limits();
+    limits.flags.is_64 = is64;
+    try emitLimits(gpa, binary_bytes, limits);
+}
+
+fn addressInit(addr: u32, is64: bool) std.wasm.InitExpression {
+    return if (is64) .{ .i64_const = addr } else .{ .i32_const = @bitCast(addr) };
 }
 
 fn emitInit(writer: *std.Io.Writer, init_expr: std.wasm.InitExpression) !void {
@@ -3298,6 +3316,7 @@ fn emitInitMemoryFunction(wasm: *const Wasm, binary_bytes: *ArrayList(u8)) Alloc
     const gpa = comp.gpa;
     const shared_memory = comp.config.shared_memory;
     const virtual_addrs = &wasm.flush_buffer.virtual_addrs;
+    const is64 = wasm.pointerValtype() == .i64;
 
     // Passive segments are used to avoid memory being reinitialized on each
     // thread's instantiation. These passive segments are initialized and
@@ -3324,7 +3343,7 @@ fn emitInitMemoryFunction(wasm: *const Wasm, binary_bytes: *ArrayList(u8)) Alloc
         binary_bytes.appendAssumeCapacity(@backingInt(std.wasm.BlockType.empty));
 
         // atomically check
-        appendReservedI32Const(binary_bytes, flag_address);
+        appendAddressConst(binary_bytes, flag_address, is64);
         appendReservedI32Const(binary_bytes, 0);
         appendReservedI32Const(binary_bytes, 1);
         binary_bytes.appendAssumeCapacity(@backingInt(std.wasm.Opcode.atomics_prefix));
@@ -3354,19 +3373,20 @@ fn emitInitMemoryFunction(wasm: *const Wasm, binary_bytes: *ArrayList(u8)) Alloc
         // For passive BSS segments we can simply issue a memory.fill(0). For
         // non-BSS segments we do a memory.init. Both instructions take as
         // their first argument the destination address.
-        appendReservedI32Const(binary_bytes, start_addr);
+        appendAddressConst(binary_bytes, start_addr, is64);
 
         if (shared_memory and segment.isTls(wasm)) {
             // When we initialize the TLS segment we also set the `__tls_base`
             // global.  This allows the runtime to use this static copy of the
             // TLS data for the first/main thread.
-            appendReservedI32Const(binary_bytes, start_addr);
+            appendAddressConst(binary_bytes, start_addr, is64);
             binary_bytes.appendAssumeCapacity(@backingInt(std.wasm.Opcode.global_set));
             appendReservedUleb32(binary_bytes, @intCast(wasm.globals.getIndex(.__tls_base).?));
         }
 
         appendReservedI32Const(binary_bytes, 0);
-        appendReservedI32Const(binary_bytes, segment_size);
+        // How much of a segment there is has 32 bits, unlike a size of memory.
+        appendAddressConst(binary_bytes, segment_size, is64 and segment.isBss(wasm) and !segment.isTls(wasm));
         binary_bytes.appendAssumeCapacity(@backingInt(std.wasm.Opcode.misc_prefix));
         if (segment.isBss(wasm) and !segment.isTls(wasm)) {
             // fill bss segment with zeroes
@@ -3381,9 +3401,9 @@ fn emitInitMemoryFunction(wasm: *const Wasm, binary_bytes: *ArrayList(u8)) Alloc
 
     if (virtual_addrs.bss) |bss| {
         try binary_bytes.ensureUnusedCapacity(gpa, 6 * 3 + 1 + 5 + 1);
-        appendReservedI32Const(binary_bytes, bss.start);
+        appendAddressConst(binary_bytes, bss.start, is64);
         appendReservedI32Const(binary_bytes, 0);
-        appendReservedI32Const(binary_bytes, bss.end - bss.start);
+        appendAddressConst(binary_bytes, bss.end - bss.start, is64); // the size is one of memory
         binary_bytes.appendAssumeCapacity(@backingInt(std.wasm.Opcode.misc_prefix));
         appendReservedUleb32(binary_bytes, @backingInt(std.wasm.MiscOpcode.memory_fill));
         binary_bytes.appendAssumeCapacity(0); // memory index immediate
@@ -3393,7 +3413,7 @@ fn emitInitMemoryFunction(wasm: *const Wasm, binary_bytes: *ArrayList(u8)) Alloc
         assert(shared_memory);
         try binary_bytes.ensureUnusedCapacity(gpa, 6 + 6 + 1 + 3 * 5 + 6 + 1 + 5 + 1 + 3 * 5 + 1 + 1 + 5 + 1 + 6 * 2 + 1 + 5 + 1 + 3 * 5 + 1 + 1 + 1);
         // we set the init memory flag to value '2'
-        appendReservedI32Const(binary_bytes, flag_address);
+        appendAddressConst(binary_bytes, flag_address, is64);
         appendReservedI32Const(binary_bytes, 2);
         binary_bytes.appendAssumeCapacity(@backingInt(std.wasm.Opcode.atomics_prefix));
         appendReservedUleb32(binary_bytes, @backingInt(std.wasm.AtomicsOpcode.i32_atomic_store));
@@ -3401,7 +3421,7 @@ fn emitInitMemoryFunction(wasm: *const Wasm, binary_bytes: *ArrayList(u8)) Alloc
         appendReservedUleb32(binary_bytes, @as(u32, 0)); // offset
 
         // notify any waiters for segment initialization completion
-        appendReservedI32Const(binary_bytes, flag_address);
+        appendAddressConst(binary_bytes, flag_address, is64);
         binary_bytes.appendAssumeCapacity(@backingInt(std.wasm.Opcode.i32_const));
         appendReservedLeb128(binary_bytes, @as(i32, -1)); // number of waiters
         binary_bytes.appendAssumeCapacity(@backingInt(std.wasm.Opcode.atomics_prefix));
@@ -3416,7 +3436,7 @@ fn emitInitMemoryFunction(wasm: *const Wasm, binary_bytes: *ArrayList(u8)) Alloc
 
         // wait for thread to initialize memory segments
         binary_bytes.appendAssumeCapacity(@backingInt(std.wasm.Opcode.end)); // end $wait
-        appendReservedI32Const(binary_bytes, flag_address);
+        appendAddressConst(binary_bytes, flag_address, is64);
         appendReservedI32Const(binary_bytes, 1); // expected flag value
         binary_bytes.appendAssumeCapacity(@backingInt(std.wasm.Opcode.i64_const));
         appendReservedLeb128(binary_bytes, @as(i64, -1)); // timeout
@@ -3528,11 +3548,10 @@ fn emitApplyGlobalTlsRelocsFunction(wasm: *const Wasm, bytes: *ArrayList(u8), is
             bytes.appendAssumeCapacity(@backingInt(std.wasm.Opcode.global_get));
             appendReservedUleb32(bytes, @backingInt(tls_base));
             const offset = gotValue(wasm, i) - tls_start;
+            appendAddressConst(bytes, offset, is64);
             if (is64) {
-                appendReservedI64Const(bytes, offset);
                 bytes.appendAssumeCapacity(@backingInt(std.wasm.Opcode.i64_add));
             } else {
-                appendReservedI32Const(bytes, offset);
                 bytes.appendAssumeCapacity(@backingInt(std.wasm.Opcode.i32_add));
             }
             bytes.appendAssumeCapacity(@backingInt(std.wasm.Opcode.global_set));
@@ -3690,6 +3709,10 @@ fn appendReservedI32Const(bytes: *ArrayList(u8), val: u32) void {
     return w.writeSleb128(@as(i32, @bitCast(val))) catch |err| switch (err) {
         error.WriteFailed => unreachable,
     };
+}
+
+fn appendAddressConst(bytes: *ArrayList(u8), addr: u32, is64: bool) void {
+    if (is64) appendReservedI64Const(bytes, addr) else appendReservedI32Const(bytes, addr);
 }
 
 /// Writes an unsigned 64-bit integer as a LEB128-encoded 'i64.const' value.

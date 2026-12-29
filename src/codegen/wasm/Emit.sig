@@ -52,18 +52,18 @@ pub fn lower(emit: *Emit) Error!void {
         writeUleb128(code, mir.prologue.sp_local);
         // get the total stack size
         const aligned_stack: i32 = @intCast(stack_alignment.forward(mir.prologue.stack_size));
-        code.appendAssumeCapacity(@backingInt(std.wasm.Opcode.i32_const));
+        code.appendAssumeCapacity(@backingInt(@as(std.wasm.Opcode, if (is_wasm32) .i32_const else .i64_const)));
         writeSleb128(code, aligned_stack);
         // subtract it from the current stack pointer
-        code.appendAssumeCapacity(@backingInt(std.wasm.Opcode.i32_sub));
+        code.appendAssumeCapacity(@backingInt(@as(std.wasm.Opcode, if (is_wasm32) .i32_sub else .i64_sub)));
         if (align_bytes != 16) {
             // Get negative stack alignment
             const neg_stack_align = @as(i32, @intCast(align_bytes)) * -1;
-            code.appendAssumeCapacity(@backingInt(std.wasm.Opcode.i32_const));
+            code.appendAssumeCapacity(@backingInt(@as(std.wasm.Opcode, if (is_wasm32) .i32_const else .i64_const)));
             writeSleb128(code, neg_stack_align);
             // Bitwise-and the value to get the new stack pointer to ensure the
             // pointers are aligned with the abi alignment.
-            code.appendAssumeCapacity(@backingInt(std.wasm.Opcode.i32_and));
+            code.appendAssumeCapacity(@backingInt(@as(std.wasm.Opcode, if (is_wasm32) .i32_and else .i64_and)));
         }
         // The bottom will be used to calculate all stack pointer offsets.
         code.appendAssumeCapacity(@backingInt(std.wasm.Opcode.local_tee));

@@ -1213,7 +1213,7 @@ pub const FunctionImport = extern struct {
                 .__wasm_call_ctors,
                 .__wasm_init_memory,
                 => getExistingFuncType2(wasm, &.{}, &.{}),
-                .__wasm_init_tls => getExistingFuncType2(wasm, &.{.i32}, &.{}),
+                .__wasm_init_tls => getExistingFuncType2(wasm, &.{wasm.pointerValtype()}, &.{}),
                 .object_function => |i| i.ptr(wasm).type_index,
                 .zcu_func => |i| i.typeIndex(wasm),
                 .undefined_weak => |i| i.value(wasm).type,
@@ -1681,7 +1681,12 @@ pub const TableImport = extern struct {
             return switch (unpack(r)) {
                 .unresolved => unreachable,
                 .__indirect_function_table => .{
-                    .flags = .{ .has_max = !wasm.growable_table, .is_shared = false },
+                    .flags = .{
+                        .has_max = !wasm.growable_table,
+                        .is_shared = false,
+                        // A pointer to a function is an index, and has the size of a pointer.
+                        .is_64 = wasm.pointerSize() == 8,
+                    },
                     .min = @intCast(wasm.flush_buffer.indirect_function_table.entries.len + 1),
                     .max = @intCast(wasm.flush_buffer.indirect_function_table.entries.len + 1),
                 },
@@ -4376,7 +4381,7 @@ pub fn markFunctionImport(
             } else if (name == wasm.preloaded_strings.__wasm_call_ctors) {
                 try wasm.resolveFunctionSynthetic(import, .__wasm_call_ctors, &.{}, &.{});
             } else if (name == wasm.preloaded_strings.__wasm_init_tls) {
-                try wasm.resolveFunctionSynthetic(import, .__wasm_init_tls, &.{.i32}, &.{});
+                try wasm.resolveFunctionSynthetic(import, .__wasm_init_tls, &.{wasm.pointerValtype()}, &.{});
             } else {
                 try wasm.function_imports.put(gpa, name, .fromObject(func_index, wasm));
             }
@@ -5585,6 +5590,14 @@ fn pointerAlignment(wasm: *const Wasm) Alignment {
     return switch (target.cpu.arch) {
         .wasm32 => .@"4",
         .wasm64 => .@"8",
+        else => unreachable,
+    };
+}
+
+pub fn pointerValtype(wasm: *const Wasm) std.wasm.Valtype {
+    return switch (wasm.pointerSize()) {
+        4 => .i32,
+        8 => .i64,
         else => unreachable,
     };
 }

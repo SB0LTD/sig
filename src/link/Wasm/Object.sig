@@ -295,6 +295,7 @@ pub fn parse(
     const gpa = comp.gpa;
     const diags = &comp.link_diags;
     const is_relocatable = wasm.base.isRelocatable();
+    const is64 = comp.root_mod.resolved_target.result.cpu.arch == .wasm64;
 
     var pos: usize = 0;
 
@@ -840,6 +841,8 @@ pub fn parse(
                         },
                         .memory => {
                             const limits, pos = readLimits(bytes, pos);
+                            if (limits.flags.is_64 != is64)
+                                return diags.failParse(path, "object is for {s}-bit WebAssembly", .{if (is64) "32" else "64"});
                             const gop = try wasm.object_memory_imports.getOrPut(gpa, interned_name);
                             if (gop.found_existing) {
                                 if (gop.value_ptr.module_name != interned_module_name) {
@@ -878,6 +881,13 @@ pub fn parse(
                         .table => {
                             const ref_type, pos = readEnum(std.wasm.RefType, bytes, pos);
                             const limits, pos = readLimits(bytes, pos);
+                            // The table of function pointers is the one with indexes of that size.
+                            const table_is64 = is64 and interned_name == wasm.preloaded_strings.__indirect_function_table;
+                            if (limits.flags.is_64 != table_is64) return diags.failParse(
+                                path,
+                                "table '{s}' with {s}-bit indexes",
+                                .{ name, if (limits.flags.is_64) "64" else "32" },
+                            );
                             try ss.table_imports.append(gpa, .{
                                 .name = interned_name,
                                 .module_name = interned_module_name,
@@ -913,6 +923,7 @@ pub fn parse(
                 for (try wasm.object_tables.addManyAsSlice(gpa, tables_len)) |*table| {
                     const ref_type, pos = readEnum(std.wasm.RefType, bytes, pos);
                     const limits, pos = readLimits(bytes, pos);
+                    if (limits.flags.is_64) return diags.failParse(path, "definition of a table with 64-bit indexes", .{});
                     table.* = .{
                         .name = .none,
                         .module_name = .none,
@@ -1090,6 +1101,7 @@ pub fn parse(
                 .@"shared-mem" => if (comp.config.shared_memory) {
                     return diags.failParse(path, "object forbids shared-mem but compilation enables it", .{});
                 },
+                .memory64 => if (is64) return diags.failParse(path, "object forbids memory64", .{}),
                 else => {
                     const f = feat.tag.toCpuFeature().?;
                     if (cpu.has(.wasm, f)) {
@@ -1105,6 +1117,7 @@ pub fn parse(
                 .@"shared-mem" => if (!comp.config.shared_memory) {
                     return diags.failParse(path, "object requires shared-mem but compilation disables it", .{});
                 },
+                .memory64 => if (!is64) return diags.failParse(path, "object is for 64-bit WebAssembly", .{}),
                 else => {
                     const f = feat.tag.toCpuFeature().?;
                     if (!cpu.has(.wasm, f)) {
@@ -1747,12 +1760,13 @@ fn readEnum(comptime T: type, bytes: []const u8, pos: usize) struct { T, usize }
 
 fn readLimits(bytes: []const u8, start_pos: usize) struct { std.wasm.Limits, usize } {
     const flags: std.wasm.Limits.Flags = @bitCast(bytes[start_pos]);
-    const min, const max_pos = readLeb(u32, bytes, start_pos + 1);
-    const max, const end_pos = if (flags.has_max) readLeb(u32, bytes, max_pos) else .{ 0, max_pos };
+    // With 64-bit addresses the numbers have 64 bits as well. No memory has that many pages.
+    const min, const max_pos = readLeb(u64, bytes, start_pos + 1);
+    const max, const end_pos = if (flags.has_max) readLeb(u64, bytes, max_pos) else .{ @as(u64, 0), max_pos };
     return .{ .{
         .flags = flags,
-        .min = min,
-        .max = max,
+        .min = std.math.lossyCast(u32, min),
+        .max = std.math.lossyCast(u32, max),
     }, end_pos };
 }
 

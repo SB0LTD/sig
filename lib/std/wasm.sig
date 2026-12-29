@@ -583,7 +583,9 @@ pub const Limits = struct {
     pub const Flags = bitpack struct(u8) {
         has_max: bool,
         is_shared: bool,
-        reserved: u6 = 0,
+        /// Addresses, or indexes of a table, have 64 bits.
+        is_64: bool = false,
+        reserved: u5 = 0,
     };
 };
 
