@@ -668,7 +668,7 @@ fn floats(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Er
         if (args.len != 6) return l.no(node, name);
         var k: [5]V = undefined;
         for (&k, args[0..5]) |*to, n| to.* = (try l.expr(n)).v;
-        const small = try l.sel(c_int, zero, k[4], k[3]);
+        const small = try l.sel(int_, zero, k[4], k[3]);
         const some = try l.sel(c_int, normal, k[2], small);
         const known = try l.sel(c_int, infinite, k[1], some);
         return .{ .v = try l.sel(c_int, try l.compare(.not_equal_expr, r, v, v), k[0], known) };
