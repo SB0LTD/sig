@@ -516,8 +516,17 @@ const Sink = struct {
     }
     fn assembly(s: *Sink, a: *const front.Assembly) (ir.Error || std.mem.Allocator.Error)!void {
         const text = s.cx.air.unwrapAsm(a.inst);
+        // There are no unwind tables: what is said about them goes nowhere.
+        const source = try s.arena.dupe(u8, text.source);
+        var lines = std.mem.splitScalar(u8, source, '\n');
+        while (lines.next()) |x| {
+            const line = source[offsetIn(source, x)..][0..x.len];
+            const begin = line.len - std.mem.trimStart(u8, line, " \t").len;
+            if (!std.mem.startsWith(u8, line[begin..], ".cfi_")) continue;
+            @memset(line[0 .. std.mem.indexOfScalar(u8, line, ';') orelse line.len], ' ');
+        }
         // A barrier for the compiler.
-        if (std.mem.trim(u8, text.source, " \t\r\n").len == 0) return;
+        if (std.mem.trim(u8, source, " \t\r\n;").len == 0) return;
         if (comptime !have_assembler) return s.refuse("inline assembly (this compiler was built without zpm's assembler)");
         const zasm = @import("sig_asm");
         const inline_asm = zasm.inline_asm;
@@ -542,11 +551,11 @@ const Sink = struct {
                 }
             }
         }
-        var size: usize = (1 << 16) + 64 * text.source.len;
+        var size: usize = (1 << 16) + 64 * source.len;
         const out = while (true) : (size *= 2) {
             const mem = try s.arena.alignedAlloc(u8, .@"16", size);
             var diag: zasm.Diag = .{};
-            break inline_asm.assembleInline(text.source, ops, .{
+            break inline_asm.assembleInline(source, ops, .{
                 .target = .{ .arch = .x86, .format = if (s.cx.target.ofmt == .coff) .coff else .elf },
                 .style = .sig,
                 .intel = false,
@@ -597,6 +606,9 @@ const Sink = struct {
             s.code.nr += 1;
         }
         try s.code.bytes(out.sections[0].bytes);
+    }
+    fn offsetIn(all: []const u8, part: []const u8) usize {
+        return @intFromPtr(part.ptr) - @intFromPtr(all.ptr);
     }
     /// Outlives the sink: `front.why` ends up there.
     threadlocal var message: [256]u8 = undefined;
