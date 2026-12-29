@@ -55,6 +55,7 @@ pub fn framePointer(a: Arch) u8 {
         .thumb => 7,
         .riscv64, .riscv32 => 8,
         .loongarch64 => 22,
+        else => unreachable, // `missing` in cfront.sig refused it
     };
 }
 /// A register every function gives back. In functions that move the stack pointer it keeps the
@@ -66,6 +67,7 @@ pub fn base(a: Arch) ?u8 {
         .arm, .thumb => 8,
         .riscv64, .riscv32 => 9,
         .loongarch64 => 23,
+        else => unreachable, // `missing` in cfront.sig refused it
     };
 }
 
@@ -79,6 +81,7 @@ pub fn clobbers(a: Arch, abi: cabi.Abi) Clobbers {
         .arm, .thumb => .{ .gp = 0x500f, .sse = 0x00ff },
         .riscv64, .riscv32 => .{ .gp = 0xf003_fce2, .sse = 0xf003_fcff },
         .loongarch64 => .{ .gp = 0x001f_fff2, .sse = 0x00ff_ffff },
+        else => unreachable, // `missing` in cfront.sig refused it
     };
 }
 /// The registers a function must give back.
@@ -90,6 +93,7 @@ pub fn saved(a: Arch) Clobbers {
         .arm, .thumb => .{ .gp = 0x0ff0, .sse = 0xff00 },
         .riscv64, .riscv32 => .{ .gp = 0x0ffc_0200, .sse = 0x0ffc_0300 },
         .loongarch64 => .{ .gp = 0xff80_0000, .sse = 0xff00_0000 },
+        else => unreachable, // `missing` in cfront.sig refused it
     };
 }
 
@@ -102,6 +106,7 @@ pub fn setStack(a: Arch) []const u8 {
         .arm, .thumb => "\tmov sp, r0\n",
         .riscv64, .riscv32 => "\tmv sp, a0\n",
         .loongarch64 => "\tmove $sp, $a0\n",
+        else => unreachable, // `missing` in cfront.sig refused it
     };
 }
 pub fn getStack(a: Arch) []const u8 {
@@ -112,6 +117,7 @@ pub fn getStack(a: Arch) []const u8 {
         .arm, .thumb => "\tmov r0, sp\n",
         .riscv64, .riscv32 => "\tmv a0, sp\n",
         .loongarch64 => "\tmove $a0, $sp\n",
+        else => unreachable, // `missing` in cfront.sig refused it
     };
 }
 /// The stack pointer as the function had it at its beginning, from `base`. The printers look for
@@ -123,6 +129,7 @@ pub fn endStack(a: Arch) []const u8 {
         .arm, .thumb => "\tmov sp, r8\n",
         .riscv64, .riscv32 => "\tmv sp, s1\n",
         .loongarch64 => "\tmove $sp, $s0\n",
+        else => unreachable, // `missing` in cfront.sig refused it
     };
 }
 /// As many bytes as the first register says, a multiple of 16. The arguments of later calls lie
@@ -140,6 +147,7 @@ pub fn allocate(a: Arch, windows: bool) []const u8 {
         .arm, .thumb => "\tsub sp, sp, r0\n\tadd r0, sp, #@OUT@\n",
         .riscv64, .riscv32 => "\tsub sp, sp, a0\n\taddi a0, sp, @OUT@\n",
         .loongarch64 => "\tsub.d $sp, $sp, $a0\n\taddi.d $a0, $sp, @OUT@\n",
+        else => unreachable, // `missing` in cfront.sig refused it
     };
 }
 pub fn breakpoint(a: Arch) []const u8 {
@@ -149,6 +157,7 @@ pub fn breakpoint(a: Arch) []const u8 {
         .arm, .thumb => "\tbkpt #0\n",
         .riscv64, .riscv32 => "\tebreak\n",
         .loongarch64 => "\tbreak 0\n",
+        else => unreachable, // `missing` in cfront.sig refused it
     };
 }
 
@@ -223,6 +232,7 @@ pub fn threadLocal(m: *Module, name: []const u8, model: Model) Error!Tls {
                 .text = try m.fmtText("{s}\tldr r1, 1f\n3:\tadd r1, r1, pc\n\tldr r1, [r1]\n\tadd r0, r0, r1\n\tb 2f\n\t.p2align 2\n1:\t.word {s}(GOTTPOFF)+(.-3b-{d})\n2:\n", .{ thread, name, ahead }),
             };
         },
+        else => unreachable, // `missing` in cfront.sig refused it
     }
 }
 

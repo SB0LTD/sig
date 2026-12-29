@@ -18,6 +18,8 @@ comptime {
         symbol(&__addtf3, "__addkf3");
     } else if (compiler_rt.want_sparc64_abi) {
         symbol(&_Qp_add, "_Qp_add");
+        // What the compiler itself calls.
+        symbol(&__addtf3, "__addtf3");
     } else if (compiler_rt.want_sparc32_abi) {
         symbol(&__addtf3, "_Q_add");
     } else {
@@ -83,6 +85,8 @@ comptime {
         symbol(&__subtf3, "__subkf3");
     } else if (compiler_rt.want_sparc64_abi) {
         symbol(&_Qp_sub, "_Qp_sub");
+        // What the compiler itself calls.
+        symbol(&__subtf3, "__subtf3");
     } else if (compiler_rt.want_sparc32_abi) {
         symbol(&__subtf3, "_Q_sub");
     } else {

@@ -76,6 +76,7 @@ fn regName(l: *Lower, loc: u32) Error![]const u8 {
         .arm, .thumb => l.m.fmtText("{c}{d}", .{ @as(u8, if (gp) 'r' else 'd'), x.n }),
         .riscv64, .riscv32 => l.m.fmtText("{c}{d}", .{ @as(u8, if (gp) 'x' else 'f'), x.n }),
         .loongarch64 => l.m.fmtText("${c}{d}", .{ @as(u8, if (gp) 'r' else 'f'), x.n }),
+        else => unreachable, // `missing` in cfront.sig refused it
     };
 }
 
@@ -92,6 +93,7 @@ fn storeText(l: *Lower, loc: u32, size: u32, at: u32, off: u32) Error![]const u8
         .arm, .thumb => m.fmtText("\t{s} {s}, [{s}, #{d}]\n", .{ if (vec) "vstr" else "str", from, to, off }),
         .riscv64, .riscv32 => m.fmtText("\t{s} {s}, {d}({s})\n", .{ if (vec) (if (size == 4) "fsw" else "fsd") else if (m.arch == .riscv64) "sd" else "sw", from, off, to }),
         .loongarch64 => m.fmtText("\t{s} {s}, {s}, {d}\n", .{ if (vec) (if (size == 4) "fst.s" else "fst.d") else "st.d", from, to, off }),
+        else => unreachable, // `missing` in cfront.sig refused it
     };
 }
 fn moveText(l: *Lower, to: u32, from: u32) Error![]const u8 {
@@ -106,6 +108,7 @@ fn moveText(l: *Lower, to: u32, from: u32) Error![]const u8 {
         .arm, .thumb => m.fmtText("\t{s} {s}, {s}\n", .{ if (vec) "vmov.f64" else "mov", a, b }),
         .riscv64, .riscv32 => m.fmtText("\t{s} {s}, {s}\n", .{ if (vec) "fmv.d" else "mv", a, b }),
         .loongarch64 => m.fmtText("\t{s} {s}, {s}\n", .{ if (vec) "fmov.d" else "move", a, b }),
+        else => unreachable, // `missing` in cfront.sig refused it
     };
 }
 /// Registers the code generator changes between instructions: a value gets there, and from there,
@@ -117,6 +120,7 @@ fn passing(l: *const Lower, loc: u32) bool {
         .arm, .thumb => n == 12 or n == 14,
         .riscv64, .riscv32 => n == 1 or (n >= 5 and n <= 7),
         .loongarch64 => n == 1 or (n >= 18 and n <= 20),
+        else => unreachable, // `missing` in cfront.sig refused it
     };
     return switch (l.m.arch) {
         .x86 => n >= 6,
@@ -199,6 +203,7 @@ fn general(l: *const Lower) u32 {
         .arm, .thumb => 0x067f,
         .riscv64, .riscv32 => 0xffff_fc00,
         .loongarch64 => 0xff03_fff0,
+        else => unreachable, // `missing` in cfront.sig refused it
     };
 }
 fn vectors(l: *const Lower) u32 {
@@ -209,6 +214,7 @@ fn vectors(l: *const Lower) u32 {
         .arm, .thumb => 0xffff,
         .riscv64, .riscv32 => 0x3fff_ffff,
         .loongarch64 => 0xff3f_ffff,
+        else => unreachable, // `missing` in cfront.sig refused it
     };
 }
 
@@ -423,6 +429,7 @@ pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
                     .arm, .thumb => 13,
                     .riscv64, .riscv32 => 2,
                     .loongarch64 => @as(u32, 3),
+                    else => unreachable, // `missing` in cfront.sig refused it
                 }) continue;
                 s.clobber[State.index(loc)] |= State.bit(loc);
             },

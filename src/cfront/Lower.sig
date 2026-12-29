@@ -269,6 +269,7 @@ fn attempt(m: *Module, g: *Module.Global, insts: u32, full: bool) Error!void {
         .x86 => try x86.write(&l, &s),
         .riscv64, .riscv32, .loongarch64 => try risc.write(&l, &s),
         .arm, .thumb => try arm.write(&l, &s),
+        else => unreachable, // `missing` in cfront.sig refused it
     }
     try m.constructors(g);
     // Blobs are of one function only.
@@ -805,6 +806,7 @@ pub fn stackArguments(l: *const Lower, variadic: bool) i64 {
         .arm, .thumb => if (variadic) 8 + 16 else 8,
         .riscv64, .loongarch64 => if (variadic) 64 else 0,
         .riscv32 => if (variadic) 32 else 0,
+        else => unreachable, // `missing` in cfront.sig refused it
     };
 }
 
@@ -923,6 +925,7 @@ fn saveRegisters(l: *Lower, s: *const cabi.State) Error!void {
             l.va.stack = -@as(i64, (4 - s.gp) * 4);
         },
         .x86 => {},
+        else => unreachable, // `missing` in cfront.sig refused it
     }
 }
 /// The address of the first unnamed argument on the stack.

@@ -63,7 +63,7 @@ fn importBackend(comptime backend: std.lang.CompilerBackend) type {
         .stage2_riscv64 => @import("codegen/riscv64/CodeGen.sig"),
         .stage2_s390x => @import("codegen/s390x.sig"),
         .stage2_mips => @import("codegen/mips.sig"),
-        .stage2_sparc64 => @import("codegen/sparc64/CodeGen.sig"),
+        .stage2_sparc64 => @import("codegen/sparc64.sig"),
         .stage2_spirv => @import("codegen/spirv/CodeGen.sig"),
         .zsf_spork8 => @import("codegen/spork8/CodeGen.sig"),
         .stage2_wasm => @import("codegen/wasm/CodeGen.sig"),
@@ -284,7 +284,7 @@ pub fn generateLazyFunction(
         zcu.getTarget();
     switch (std.sig.compilerBackend(target, zcu.comp.config.use_llvm)) {
         else => unreachable,
-        inline .stage2_arm, .stage2_loongarch, .stage2_mips, .stage2_powerpc, .stage2_riscv64, .stage2_s390x, .stage2_x86, .stage2_x86_64 => |backend| {
+        inline .stage2_arm, .stage2_loongarch, .stage2_mips, .stage2_powerpc, .stage2_sparc64, .stage2_riscv64, .stage2_s390x, .stage2_x86, .stage2_x86_64 => |backend| {
             dev.check(devFeatureForBackend(backend));
             return importBackend(backend).generateLazy(lf, pt, lazy_sym, atom_id, w, debug_output);
         },

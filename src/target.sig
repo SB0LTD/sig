@@ -535,6 +535,7 @@ pub fn canBuildLibCompilerRt(target: *const std.Target) enum { no, yes, llvm_onl
         .stage2_s390x => if (@import("codegen/s390x.sig").optimizes(target)) .yes else .llvm_only,
         .stage2_mips => if (@import("codegen/mips.sig").optimizes(target)) .yes else .llvm_only,
         .stage2_powerpc => if (@import("codegen/powerpc.sig").optimizes(target)) .yes else .llvm_only,
+        .stage2_sparc64 => if (@import("codegen/sparc64.sig").optimizes(target)) .yes else .llvm_only,
         else => .llvm_only,
     };
 }
@@ -559,6 +560,7 @@ pub fn canBuildLibUbsanRt(target: *const std.Target) enum { no, yes, llvm_only, 
         .stage2_s390x => if (@import("codegen/s390x.sig").optimizes(target)) .yes else .llvm_only,
         .stage2_mips => if (@import("codegen/mips.sig").optimizes(target)) .yes else .llvm_only,
         .stage2_powerpc => if (@import("codegen/powerpc.sig").optimizes(target)) .yes else .llvm_only,
+        .stage2_sparc64 => if (@import("codegen/sparc64.sig").optimizes(target)) .yes else .llvm_only,
         else => .llvm_only,
     };
 }
@@ -957,6 +959,7 @@ pub fn supportsTailCall(target: *const std.Target, backend: std.lang.CompilerBac
         .stage2_s390x => return @import("codegen/s390x.sig").optimizes(target),
         .stage2_mips => return @import("codegen/mips.sig").optimizes(target),
         .stage2_powerpc => return @import("codegen/powerpc.sig").optimizes(target),
+        .stage2_sparc64 => return @import("codegen/sparc64.sig").optimizes(target),
         else => return false,
     }
 }
@@ -1057,6 +1060,7 @@ pub inline fn backendSupportsFeature(backend: std.lang.CompilerBackend, comptime
             .stage2_s390x,
             .stage2_mips,
             .stage2_powerpc,
+            .stage2_sparc64,
             .stage2_wasm,
             => true,
             else => false,
@@ -1064,19 +1068,19 @@ pub inline fn backendSupportsFeature(backend: std.lang.CompilerBackend, comptime
         .error_return_trace => switch (backend) {
             // A processor that only has the optimizer (codegen/opt.sig) belongs here once it fills
             // in `Ctx.trace`.
-            .stage2_llvm, .stage2_x86_64, .stage2_aarch64, .stage2_arm, .stage2_riscv64, .stage2_loongarch, .stage2_x86, .stage2_s390x, .stage2_mips, .stage2_powerpc => true,
+            .stage2_llvm, .stage2_x86_64, .stage2_aarch64, .stage2_arm, .stage2_riscv64, .stage2_loongarch, .stage2_x86, .stage2_s390x, .stage2_mips, .stage2_powerpc, .stage2_sparc64 => true,
             else => false,
         },
         .is_named_enum_value => switch (backend) {
-            .stage2_llvm, .stage2_arm, .stage2_x86_64, .stage2_wasm, .stage2_riscv64, .stage2_x86, .stage2_loongarch, .stage2_s390x, .stage2_mips, .stage2_powerpc => true,
+            .stage2_llvm, .stage2_arm, .stage2_x86_64, .stage2_wasm, .stage2_riscv64, .stage2_x86, .stage2_loongarch, .stage2_s390x, .stage2_mips, .stage2_powerpc, .stage2_sparc64 => true,
             else => false,
         },
         .error_set_has_value => switch (backend) {
-            .stage2_llvm, .stage2_arm, .stage2_wasm, .stage2_x86_64, .stage2_riscv64, .stage2_x86, .stage2_loongarch, .stage2_s390x, .stage2_mips, .stage2_powerpc => true,
+            .stage2_llvm, .stage2_arm, .stage2_wasm, .stage2_x86_64, .stage2_riscv64, .stage2_x86, .stage2_loongarch, .stage2_s390x, .stage2_mips, .stage2_powerpc, .stage2_sparc64 => true,
             else => false,
         },
         .field_reordering => switch (backend) {
-            .stage2_aarch64, .stage2_arm, .stage2_c, .stage2_llvm, .stage2_loongarch, .stage2_x86_64, .stage2_wasm, .stage2_riscv64, .stage2_x86, .stage2_bpf, .stage2_s390x, .stage2_mips, .stage2_powerpc => true,
+            .stage2_aarch64, .stage2_arm, .stage2_c, .stage2_llvm, .stage2_loongarch, .stage2_x86_64, .stage2_wasm, .stage2_riscv64, .stage2_x86, .stage2_bpf, .stage2_s390x, .stage2_mips, .stage2_powerpc, .stage2_sparc64 => true,
             else => false,
         },
         .separate_thread => switch (backend) {

@@ -27,6 +27,7 @@ const Loong = @import("loongarch/opt.sig");
 const Z = @import("s390x/opt.sig");
 const Mips = @import("mips/opt.sig");
 const Ppc = @import("powerpc/opt.sig");
+const Sparc = @import("sparc64/opt.sig");
 const log = std.log.scoped(.opt);
 
 const ir = opt.ir;
@@ -101,7 +102,7 @@ pub const Ctx = struct {
         /// functions are left to it.
         half: bool = false,
     };
-    pub const Arch = union(enum) { x86_64: X86.Abi, aarch64: *Arm.Abi, riscv64: Riscv.Abi, x86, bpf: Bpf.Abi, arm: Arm32.Abi, loongarch64: Loong.Abi, s390x: Z.Abi, mips: Mips.Abi, ppc: Ppc.Abi };
+    pub const Arch = union(enum) { x86_64: X86.Abi, aarch64: *Arm.Abi, riscv64: Riscv.Abi, x86, bpf: Bpf.Abi, arm: Arm32.Abi, loongarch64: Loong.Abi, s390x: Z.Abi, mips: Mips.Abi, ppc: Ppc.Abi, sparc64: Sparc.Abi };
 
     fn typeOf(cx: *const Ctx, ref: Air.Inst.Ref) Type {
         return cx.air.typeOf(ref, &cx.pt.zcu.intern_pool);
@@ -422,6 +423,7 @@ fn speaks(cg: *const Ctx, cc: std.lang.CallingConvention.Tag) bool {
         .mips64_n64 => cg.arch == .mips and cg.target.cpu.arch.isMips64(),
         .powerpc64_elf_v2 => cg.arch == .ppc and cg.arch.ppc.long,
         .powerpc_sysv => cg.arch == .ppc and !cg.arch.ppc.long,
+        .sparc64_sysv => cg.arch == .sparc64,
         else => false,
     };
 }
@@ -505,6 +507,7 @@ pub const Inliner = struct {
             .bpfel => Bpf.summarize(pt, func_index, air, liveness, x),
             .loongarch64 => Loong.summarize(pt, func_index, air, liveness, x),
             .s390x => Z.summarize(pt, func_index, air, liveness, x),
+            .sparc64 => Sparc.summarize(pt, func_index, air, liveness, x),
             .powerpc, .powerpcle, .powerpc64, .powerpc64le => Ppc.summarize(pt, func_index, air, liveness, x),
             else => |arch| if (arch.isMips()) Mips.summarize(pt, func_index, air, liveness, x) else return,
         }) catch |e| switch (e) {
@@ -1482,7 +1485,7 @@ pub const Build = struct {
         switch (b.cg.arch) {
             .x86_64 => |x| try x.convention(b, info, more, call_, out),
             .aarch64 => |x| try x.convention(b, info, more, out),
-            inline .riscv64, .loongarch64, .s390x, .mips, .ppc => |x| try x.convention(b, info, more, out),
+            inline .riscv64, .loongarch64, .s390x, .mips, .ppc, .sparc64 => |x| try x.convention(b, info, more, out),
             .arm => |x| try x.convention(b, info, more, out),
             .x86 => try X86_32.convention(b, info, more, call_, out),
             .bpf => |x| if (more.len != 0) return no("variable arguments") else try x.convention(b, info, out),
@@ -1526,14 +1529,14 @@ pub const Build = struct {
             if (direct) {
                 for (x, out, fl.ty[0..fl.n], 0..) |v, *o, t, k| {
                     o.* = if (fl.isHalf(k)) try b.resize(v, .i64, false, ps.p[k].ty) else v;
-                    if (ps.left and fl.n == 1 and !t.isSse() and t.size() < ps.p[0].ty.size()) {
-                        const w = ps.p[0].ty;
+                    if (ps.left and !t.isSse() and t.size() < ps.p[k].ty.size()) {
+                        const w = ps.p[k].ty;
                         o.* = try b.imm(.shl, w, try b.resize(v, t, false, w), w.bits() - t.bits());
                         continue;
                     }
                     if (extend and fl.n == 1 and (t == .i8 or t == .i16)) o.* = try b.resize(v, t, b.num(ty).signed, .i32);
                     // Whole registers there.
-                    if (extend and fl.n == 1 and (b.cg.arch == .bpf or b.cg.arch == .s390x or (b.cg.arch == .ppc and b.ptr == .i64)) and t.size() < 8 and !t.isSse()) o.* = try b.resize(v, t, b.num(ty).signed, .i64);
+                    if (extend and fl.n == 1 and (b.cg.arch == .bpf or b.cg.arch == .s390x or b.cg.arch == .sparc64 or (b.cg.arch == .ppc and b.ptr == .i64)) and t.size() < 8 and !t.isSse()) o.* = try b.resize(v, t, b.num(ty).signed, .i64);
                 }
                 return;
             }
@@ -1582,12 +1585,10 @@ pub const Build = struct {
             } else true;
             var r: [Flat.max]V = undefined;
             if (direct) {
-                if (ps.left and g.n == 1 and !g.ty[0].isSse() and g.ty[0].size() < ps.p[0].ty.size()) {
-                    const w = ps.p[0].ty;
-                    return b.keep(&.{try b.conv(.trunc, g.ty[0], w, try b.imm(.shr, w, vs[0], w.bits() - g.ty[0].bits()))});
-                }
                 for (vs, ps.p[0..ps.n], g.ty[0..g.n], r[0..g.n], 0..) |v, p, t, *o, k| o.* = if (p.ty == t)
                     v
+                else if (ps.left)
+                    try b.conv(.trunc, t, p.ty, try b.imm(.shr, p.ty, v, p.ty.bits() - t.bits()))
                 else if (g.isHalf(k))
                     try b.resize(v, p.ty, g.isSigned(k), t)
                 else
@@ -1646,13 +1647,14 @@ pub const Build = struct {
             .s390x => Z.library(locs),
             .mips => |x| x.library(locs),
             .ppc => Ppc.library(b.cg.target, locs),
+            .sparc64 => Sparc.library(locs),
         };
     }
     fn clobbersOf(b: *Build, cc: std.lang.CallingConvention.Tag) Clobbers {
         return switch (b.cg.arch) {
             .x86_64 => X86.clobbers(cc),
             .aarch64 => Arm.clobbers(),
-            inline .riscv64, .loongarch64, .s390x, .mips, .ppc => |x| x.clobbers(),
+            inline .riscv64, .loongarch64, .s390x, .mips, .ppc, .sparc64 => |x| x.clobbers(),
             .arm => Arm32.clobbers(),
             .x86 => X86_32.clobbers(),
             .bpf => Bpf.clobbers(),
@@ -1740,6 +1742,7 @@ pub const Build = struct {
             .s390x => Z.nameRegs(&locs),
             .mips => Mips.nameRegs(&locs),
             .ppc => Ppc.nameRegs(&locs),
+            .sparc64 => Sparc.nameRegs(&locs),
             else => return no("tag name"),
         };
         const r = try b.emitCall(.auto, id, none, &.{x}, &locs, 0, &.{
@@ -2970,7 +2973,10 @@ pub const Build = struct {
             return b.cmp(if (op == .eq) .eq else .ne, .i64, d, try b.con(.i64, 0));
         }
         if (n.bits > 4096) {
-            const r = try b.limbs("memcmp", .i32, &.{ .{ .p = x }, .{ .p = y }, .{ .size = try b.con(b.ptr, (n.bits + 7) / 8) } });
+            const size = (n.bits + 7) / 8;
+            // Big-endian: the integer is at the end of its place.
+            const at: i64 = if (b.f.big) @as(i64, std.sig.target.intByteSize(b.cg.target, @intCast(n.bits))) - size else 0;
+            const r = try b.limbs("memcmp", .i32, &.{ .{ .p = try b.plus(x, at) }, .{ .p = try b.plus(y, at) }, .{ .size = try b.con(b.ptr, size) } });
             return b.cmp(if (op == .eq) .eq else .ne, .i32, r[0], try b.con(.i32, 0));
         }
         const r = try b.limbs("__cmpei4", .u32, &.{ .{ .p = x }, .{ .p = y }, .{ .n = n.bits }, .{ .n = @intFromBool(n.signed) }, .{ .n = @backingInt(op) } });

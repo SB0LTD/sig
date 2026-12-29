@@ -33,6 +33,8 @@ comptime {
         symbol(&__trunctfsf2, "__trunckfsf2");
     } else if (compiler_rt.want_sparc64_abi) {
         symbol(&_Qp_qtos, "_Qp_qtos");
+        // What the compiler itself calls.
+        symbol(&__trunctfsf2, "__trunctfsf2");
     } else if (compiler_rt.want_sparc32_abi) {
         symbol(&__trunctfsf2, "_Q_qtos");
     } else {
@@ -45,6 +47,8 @@ comptime {
         symbol(&__trunctfdf2, "__trunckfdf2");
     } else if (compiler_rt.want_sparc64_abi) {
         symbol(&_Qp_qtod, "_Qp_qtod");
+        // What the compiler itself calls.
+        symbol(&__trunctfdf2, "__trunctfdf2");
     } else if (compiler_rt.want_sparc32_abi) {
         symbol(&__trunctfdf2, "_Q_qtod");
     } else {

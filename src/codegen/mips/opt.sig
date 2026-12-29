@@ -347,7 +347,7 @@ pub const Abi = struct {
             try r.pieces.add(ir.Loc.gp(v0), 0, if (size > w) .i64 else if (size > 4) .i64 else .i32);
             return r;
         }
-        r.pieces.left = x.big and aggregate and size < w;
+        r.pieces.left = x.big and aggregate;
         var off: u32 = 0;
         while (off < size) : (off += w) try r.pieces.add(ir.Loc.gp(@intCast(v0 + (off / w))), off, x.wordTy());
         return r;
@@ -380,7 +380,7 @@ pub const Abi = struct {
             try r.pieces.add(if (at >= 16) ir.Loc.stack(at) else general(at / 4), 0, t);
             return r;
         }
-        r.pieces.left = x.big and aggregate and size < 4;
+        r.pieces.left = x.big and aggregate;
         var off: u32 = 0;
         while (off < size) : (off += 4) {
             const k = at + off;
@@ -410,7 +410,7 @@ pub const Abi = struct {
             } else try r.pieces.add(general(at / 8), 0, if (size > 4) .i64 else .i32);
             return r;
         }
-        r.pieces.left = x.big and aggregate and size < 8;
+        r.pieces.left = x.big and aggregate;
         var off: u32 = 0;
         while (off < size) : (off += 8) {
             const k = at + off;

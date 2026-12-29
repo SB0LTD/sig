@@ -318,6 +318,8 @@ pub const Abi = struct {
             },
             else => if (b.f.big) return no("a struct of 3, 5, 6 or 7 bytes in a function of the C convention"),
         };
+        // The last word of a larger one as in memory; a small one is the lower end of its word.
+        r.pieces.left = b.f.big and size > 8 and isAggregate(b, ty);
         var off: u32 = 0;
         while (off < size) : (off += 8) try r.pieces.add(x.slot(s), off, .i64);
         return r;
