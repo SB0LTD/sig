@@ -336,7 +336,7 @@ pub fn nameRegs(in: *[1]u32) [2]u32 {
 }
 
 const registers: front.AsmRegisters = .{
-    .find = find,
+    .find = &find,
     .gp = &.{ 28, 29, 30, 31, 17, 16, 15, 14, 13, 12, 11, 10 },
     .sse = &.{ 0, 1, 2, 3, 4, 5, 6, 7, 28, 29, 17, 16, 15, 14, 13, 12, 11, 10 },
 };

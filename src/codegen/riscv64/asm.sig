@@ -288,8 +288,7 @@ const Text = struct {
         try p.items.append(p.gpa, x);
     }
     fn inst(p: *Text, m: M) Error!void {
-        const code = as.encode(m) catch return no("operands of", @tagName(m.op));
-        _ = code;
+        _ = as.encode(m) catch return no("operands of", @tagName(m.op));
         try p.add(.{ .m = m, .size = if (p.short and as.compress(m) != null) 2 else 4 });
     }
     /// An instruction with half an address in it.
