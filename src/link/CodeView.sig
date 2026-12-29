@@ -13,7 +13,7 @@
 //!
 //! What is there for x86-64: lines with columns, inlined calls with their own lines, blocks,
 //! arguments and variables in memory, constants, global variables, all types. ARM64: the same
-//! without local variables. Functions from the optimizer have lines, without inlined calls.
+//! without local variables. Functions from the optimizer have lines and inlined calls.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;

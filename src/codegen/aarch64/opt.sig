@@ -175,11 +175,9 @@ const Job = struct {
         defer gpa.free(labels);
         @memset(labels, none);
         var sink: arm64.Words = .{ .w = words, .labels = labels, .jumps = jumps, .refs = refs, .sym_words = 2, .each = each };
-        // A zpm from before it could do this makes code without lines.
-        const has_lines = @hasField(arm64.Words, "lines");
-        const lines = if (has_lines) try gpa.alloc(arm64.Words.Line, if (cx.mod.strip or cx.target.ofmt != .coff) 0 else room) else {};
-        defer if (has_lines) gpa.free(lines);
-        if (has_lines) sink.lines = lines;
+        const lines = try gpa.alloc(arm64.Words.Line, if (cx.mod.strip) 0 else room);
+        defer gpa.free(lines);
+        sink.lines = lines;
         try arm64.generate(&f, &s, .{
             .lse = cx.target.cpu.has(.aarch64, .lse),
             .frame = !cx.mod.strip or !cx.mod.omit_frame_pointer,
@@ -187,12 +185,44 @@ const Job = struct {
         }, &sink);
         front.why = "a far jump";
         try sink.finish();
-        j.out.* = try finish(cx, &sink, b.syms[0..b.nsym]);
+        j.out.* = try finish(cx, &f, &sink, b.syms[0..b.nsym]);
     }
 };
 
+/// Where lines change and inlined functions start and end, from the last to the first.
+fn marksOf(cx: *const front.Ctx, f: *const ir.Func, p: *const arm64.Words) Error![]Mir.Mark {
+    const gpa = cx.gpa;
+    var out: std.ArrayList(Mir.Mark) = .empty;
+    defer out.deinit(gpa);
+    var scope: u32 = 0;
+    for (0..p.nl + 1) |i| {
+        // After the last one, out of everything.
+        const loc = if (i < p.nl) p.lines[i].loc else 0;
+        const label = if (i < p.nl) p.n - p.lines[i].at else 0;
+        const to = if (loc != 0) f.places[loc - 1].scope else 0;
+        // A function may be entered again and again: the optimizer mixes its code with other code.
+        while (scope != to) {
+            const next = f.nextScope(scope, to);
+            if (next > scope) {
+                const x = f.scopes[next - 1];
+                // The place of the call is the last line of the caller.
+                try out.append(gpa, .{ .label = label, .what = stmt(f, x.loc) });
+                try out.append(gpa, .{ .label = label, .what = .{ .enter_inline = @fromBackingInt(@intCast(x.func)) } });
+            } else try out.append(gpa, .{ .label = label, .what = .leave_inline });
+            scope = next;
+        }
+        if (loc != 0) try out.append(gpa, .{ .label = label, .what = stmt(f, loc) });
+    }
+    std.mem.reverse(Mir.Mark, out.items);
+    return out.toOwnedSlice(gpa);
+}
+fn stmt(f: *const ir.Func, loc: u32) @FieldType(Mir.Mark, "what") {
+    const x = f.places[loc - 1];
+    return .{ .stmt = .{ .line = x.line, .column = x.column } };
+}
+
 /// `Mir` keeps the instructions of the body from the last to the first.
-fn finish(cx: *const front.Ctx, p: *arm64.Words, syms: []const front.Sym) Error!Mir {
+fn finish(cx: *const front.Ctx, f: *const ir.Func, p: *arm64.Words, syms: []const front.Sym) Error!Mir {
     const gpa = cx.gpa;
     var navs: std.ArrayList(Mir.Reloc.Nav) = .empty;
     defer navs.deinit(gpa);
@@ -255,12 +285,8 @@ fn finish(cx: *const front.Ctx, p: *arm64.Words, syms: []const front.Sym) Error!
             }
         }
     }
-    const marks = try gpa.alloc(Mir.Mark, if (@hasField(arm64.Words, "lines")) p.nl else 0);
+    const marks = try marksOf(cx, f, p);
     errdefer gpa.free(marks);
-    if (@hasField(arm64.Words, "lines")) for (marks, 0..) |*x, i| {
-        const line = p.lines[p.nl - 1 - i];
-        x.* = .{ .label = p.n - line.at, .what = .{ .stmt = .{ .line = (line.loc >> 12) - 1, .column = line.loc & 4095 } } };
-    };
     const code = try gpa.alloc(Instruction, p.n);
     errdefer gpa.free(code);
     for (code, 0..) |*x, i| x.* = @bitCast(p.w[p.n - 1 - i]);

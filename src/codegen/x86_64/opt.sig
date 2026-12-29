@@ -217,6 +217,7 @@ fn write(cg: *CodeGen, cx: *const front.Ctx, func: *const InternPool.Key.Func, c
     front.why = "emission";
     var sink: Sink = .{
         .cg = cg,
+        .f = &f,
         .syms = b.syms[0..b.nsym],
         .labels = try s.fill(u32, f.nb, none),
         .fix = try s.take(Sink.Fix, 2 * @as(usize, f.nb) + 8),
@@ -231,6 +232,7 @@ fn write(cg: *CodeGen, cx: *const front.Ctx, func: *const InternPool.Key.Func, c
 /// Machine instructions to Mir.
 const Sink = struct {
     cg: *CodeGen,
+    f: *const ir.Func,
     syms: []const Sym,
     labels: []u32,
     fix: []Fix,
@@ -239,7 +241,9 @@ const Sink = struct {
     avx2: bool,
     line: struct { line: u32, column: u32 },
     frame: emit.Frame = undefined,
+    /// The last place told, and the inlined function that is open: `ir.Func.places`, `scopes`.
     loc: u32 = 0,
+    scope: u32 = 0,
 
     const Fix = struct { inst: Mir.Inst.Index, to: B };
     const Tag = Mir.Inst.FixedTag;
@@ -377,13 +381,36 @@ const Sink = struct {
         };
         const data = s.cg.mir_instructions.items(.data);
         for (s.fix[0..s.nfix]) |x| data[x.inst].inst.inst = s.labels[x.to];
+        try s.goScope(0);
+    }
+
+    fn tell(s: *Sink, loc: u32) !void {
+        const x = &s.f.places[loc - 1];
+        _ = try s.cg.addInst(.{ .tag = .pseudo, .ops = .pseudo_dbg_line_stmt_line_column, .data = .{ .line_column = .{ .line = x.line, .column = x.column } } });
+    }
+    /// Leaves and enters inlined functions until the code is in this one. A function may be
+    /// entered again and again: the optimizer mixes its instructions with others.
+    fn goScope(s: *Sink, to: u32) !void {
+        while (s.scope != to) {
+            const next = s.f.nextScope(s.scope, to);
+            const enters = next > s.scope;
+            // The place of the call is the last line of the caller.
+            if (enters) try s.tell(s.f.scopes[next - 1].loc);
+            _ = try s.cg.addInst(.{
+                .tag = .pseudo,
+                .ops = if (enters) .pseudo_dbg_enter_inline_func else .pseudo_dbg_leave_inline_func,
+                .data = .{ .ip_index = if (next == 0) s.cg.inline_func else @fromBackingInt(@intCast(s.f.scopes[next - 1].func)) },
+            });
+            s.scope = next;
+        }
     }
 
     pub fn inst(s: *Sink, m: emit.M) !void {
         const cg = s.cg;
         if (m.loc != s.loc and m.loc != 0 and !cg.mod.strip) {
             s.loc = m.loc;
-            _ = try cg.addInst(.{ .tag = .pseudo, .ops = .pseudo_dbg_line_stmt_line_column, .data = .{ .line_column = .{ .line = (m.loc >> 12) - 1, .column = m.loc & 4095 } } });
+            try s.goScope(s.f.places[m.loc - 1].scope);
+            try s.tell(m.loc);
         }
         const ty = m.ty;
         switch (m.op) {
@@ -471,6 +498,7 @@ const Sink = struct {
             },
             .call_reg => try cg.asmRegister(.{ ._, .call }, r(m.a, .i64)),
             .ret => {
+                try s.goScope(0);
                 if (!cg.mod.strip) _ = try cg.addInst(.{ .tag = .pseudo, .ops = .pseudo_dbg_epilogue_begin_line_column, .data = .{ .line_column = .{ .line = s.line.line, .column = s.line.column } } });
                 s.loc = 0;
                 const n: i32 = @popCount(s.frame.saved_gp);

@@ -108,6 +108,9 @@ pub fn wants(pt: Zcu.PerThread, mod: *const Module, func: *const InternPool.Key.
     return true;
 }
 
+/// Bytes of memory for each instruction there may be.
+const per_inst = 276;
+
 /// Runs `job.attempt(mem, insts)` with more memory until it is enough. Whether it worked.
 pub fn drive(cx: *const Ctx, func: *const InternPool.Key.Func, job: anytype) std.mem.Allocator.Error!bool {
     const zcu = cx.pt.zcu;
@@ -115,7 +118,7 @@ pub fn drive(cx: *const Ctx, func: *const InternPool.Key.Func, job: anytype) std
     var insts: u32 = @intCast(cx.air.instructions.len * 6 + 1000);
     if (zcu.inliner != null) insts += Inliner.max_growth;
     for (0..3) |_| {
-        const size = @as(usize, insts) * 260 + (1 << 16);
+        const size = @as(usize, insts) * per_inst + (1 << 16);
         const mem = try cx.gpa.alignedAlloc(u8, .@"16", size);
         defer cx.gpa.free(mem);
         job.attempt(mem, insts) catch |e| switch (e) {
@@ -160,6 +163,9 @@ pub fn start(cg: *const Ctx, s: *ir.Scratch, f: *ir.Func, insts: u32) Error!Buil
     if (cg.pt.zcu.typeToFunc(cg.fn_type).?.is_var_args) return no("variable arguments");
     const airs = cg.air.instructions.len;
     f.* = try .init(s, .{ .insts = insts, .blocks = insts / 4, .extra = insts, .slots = insts / 4 });
+    // With and without debug information alike: it must not decide what fits.
+    f.places = try s.take(ir.Place, insts);
+    f.scopes = try s.take(ir.Scope, insts / 4);
     var b: Build = .{
         .cg = cg,
         .f = f,
@@ -205,11 +211,11 @@ pub const Inliner = struct {
         /// For the backend: `run` with what it knows.
         pub const Job = struct {
             in: *Inliner,
-            nav: InternPool.Nav.Index,
+            func: InternPool.Index,
             mem: []align(16) u8,
             insts: u32,
             pub fn run(x: Job, cx: *const Ctx) Error!void {
-                return x.in.keep(cx, x.nav, x.mem, x.insts);
+                return x.in.keep(cx, x.func, x.mem, x.insts);
             }
         };
     };
@@ -225,6 +231,8 @@ pub const Inliner = struct {
             gpa.free(k.*.body.blocks);
             gpa.free(k.*.body.extra);
             gpa.free(k.*.body.slots);
+            gpa.free(k.*.body.places);
+            gpa.free(k.*.body.scopes);
             gpa.free(k.*.syms);
             gpa.destroy(k.*);
         }
@@ -250,9 +258,9 @@ pub const Inliner = struct {
         defer liveness.deinit(gpa);
         const target = &mod.resolved_target.result;
         const insts: u32 = @intCast(air.instructions.len * 6 + 1000);
-        const mem = try gpa.alignedAlloc(u8, .@"16", @as(usize, insts) * 260 + (1 << 16));
+        const mem = try gpa.alignedAlloc(u8, .@"16", @as(usize, insts) * per_inst + (1 << 16));
         defer gpa.free(mem);
-        const x: Kept.Job = .{ .in = in, .nav = func.owner_nav, .mem = mem, .insts = insts };
+        const x: Kept.Job = .{ .in = in, .func = func_index, .mem = mem, .insts = insts };
         (switch (target.cpu.arch) {
             .x86_64 => X86.summarize(pt, func_index, air, liveness, x),
             .aarch64 => Arm.summarize(pt, func_index, air, liveness, x),
@@ -262,7 +270,7 @@ pub const Inliner = struct {
             error.NoSpace, error.Unsupported => {},
         };
     }
-    pub fn keep(in: *Inliner, cg: *const Ctx, nav: InternPool.Nav.Index, mem: []align(16) u8, insts: u32) Error!void {
+    pub fn keep(in: *Inliner, cg: *const Ctx, func: InternPool.Index, mem: []align(16) u8, insts: u32) Error!void {
         const gpa = cg.gpa;
         var s: ir.Scratch = .{ .mem = mem };
         var f: ir.Func = undefined;
@@ -278,6 +286,10 @@ pub const Inliner = struct {
         errdefer gpa.free(x);
         const sl = try gpa.dupe(ir.Slot, f.slots[0..f.ns]);
         errdefer gpa.free(sl);
+        const pl = try gpa.dupe(ir.Place, f.places[0..f.np]);
+        errdefer gpa.free(pl);
+        const sc = try gpa.dupe(ir.Scope, f.scopes[0..f.nsc]);
+        errdefer gpa.free(sc);
         const sy = try gpa.dupe(Sym, b.syms[0..b.nsym]);
         errdefer gpa.free(sy);
         try opt.optimize(&f, &s, .{});
@@ -291,11 +303,19 @@ pub const Inliner = struct {
             };
         }
         if (cost > 120) return no("large");
-        k.* = .{ .body = .{ .insts = i, .blocks = bl, .extra = x, .slots = sl }, .syms = sy, .cost = cost, .call_align = b.call_align, .mod = cg.mod };
+        k.* = .{ .body = .{
+            .insts = i,
+            .blocks = bl,
+            .extra = x,
+            .slots = sl,
+            .func = if (cg.mod.strip) none else @backingInt(func),
+            .places = pl,
+            .scopes = sc,
+        }, .syms = sy, .cost = cost, .call_align = b.call_align, .mod = cg.mod };
         const io = cg.pt.zcu.comp.io;
         in.lock.lockUncancelable(io);
         defer in.lock.unlock(io);
-        try in.bodies.putNoClobber(gpa, nav, k);
+        try in.bodies.putNoClobber(gpa, cg.pt.zcu.funcInfo(func).owner_nav, k);
     }
 
     const Call = struct { v: V, depth: u8, again: u8 };
@@ -406,7 +426,11 @@ pub const Build = struct {
     f: *ir.Func,
     cur: B = 0,
     done: bool = false,
+    /// Where the source is now: `ir.Func.places`.
     loc: u32 = 0,
+    /// The function inlined by the front end that it is in: `ir.Func.scopes`.
+    scope: u32 = 0,
+    /// Those around it without a scope: they stand where they are called.
     inlined: u32 = 0,
     val: []u32,
     target: []Target,
@@ -2273,8 +2297,15 @@ pub const Build = struct {
             },
             .dbg_inline_block => {
                 const x = cg.air.unwrapDbgBlock(i);
-                b.inlined += 1;
-                defer b.inlined -= 1;
+                const loc = b.loc;
+                const scope = b.scope;
+                const inner = if (cg.mod.strip or b.inlined > 0) null else b.f.newScope(.{ .parent = scope, .loc = loc, .func = @backingInt(x.func) });
+                if (inner) |to| b.scope = to else b.inlined += 1;
+                defer {
+                    if (inner == null) b.inlined -= 1;
+                    b.scope = scope;
+                    b.loc = loc;
+                }
                 try b.block(i, x.ty, x.body);
             },
             .loop => {
@@ -2485,7 +2516,8 @@ pub const Build = struct {
                 try b.set(i, &.{try b.plus(at, @intCast(codegen.errUnionPayloadOffset(p, zcu)))});
             },
             .dbg_stmt => if (b.inlined == 0) {
-                b.loc = ((@as(u32, @min(data.dbg_stmt.line, (1 << 20) - 2)) + 1) << 12) | @min(data.dbg_stmt.column, 4095);
+                const at: ir.Place = .{ .line = data.dbg_stmt.line, .column = data.dbg_stmt.column, .scope = b.scope };
+                if (b.loc == 0 or !std.meta.eql(b.f.places[b.loc - 1], at)) b.loc = b.f.newPlace(at) orelse b.loc;
             },
             .dbg_empty_stmt, .dbg_var_ptr, .dbg_var_val, .dbg_arg_inline, .prefetch => {},
             .is_null => try b.isNull(i, data.un_op, false, .eq),
