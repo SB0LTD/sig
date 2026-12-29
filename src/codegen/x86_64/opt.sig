@@ -237,6 +237,8 @@ fn write(cg: *CodeGen, cx: *const front.Ctx, func: *const InternPool.Key.Func, c
         .mul32 = cg.hasFeature(.sse4_1),
         .small = cg.hasFeature(.avx2),
         .tables = true,
+        .masks = true,
+        .cmp64 = cg.hasFeature(.sse4_2),
     });
     var saved: u32 = 0;
     for (abi.getCalleePreservedRegs(cc)) |r| if (r.isClass(.general_purpose) and r.enc() != opt.regalloc.rbp) {
@@ -644,6 +646,21 @@ const Sink = struct {
             .vand => try s.three(if (s.avx) .{ .vp_, .@"and" } else .{ .p_, .@"and" }, &m),
             .vor => try s.three(if (s.avx) .{ .vp_, .@"or" } else .{ .p_, .@"or" }, &m),
             .vxor => try s.three(if (s.avx) .{ .vp_, .xor } else .{ .p_, .xor }, &m),
+            .vmins => try s.three(s.ints(.mins, ty), &m),
+            .vmaxs => try s.three(s.ints(.maxs, ty), &m),
+            .vminu => try s.three(s.ints(.minu, ty), &m),
+            .vmaxu => try s.three(s.ints(.maxu, ty), &m),
+            .vcmpeq => try s.three(s.ints(.cmpeq, ty), &m),
+            .vcmpgt => try s.three(s.ints(.cmpgt, ty), &m),
+            .vandn => try s.three(if (s.avx) .{ .vp_, .andn } else .{ .p_, .andn }, &m),
+            .vcmp => {
+                const by: bits.Immediate = .u(@intCast(m.imm));
+                if (s.avx)
+                    try cg.asmRegisterRegisterRegisterImmediate(s.fl(.cmp, ty), r(m.d, ty), r(m.a, ty), r(m.b.reg, ty), by)
+                else
+                    try cg.asmRegisterRegisterImmediate(s.fl(.cmp, ty), r(m.d, ty), r(m.b.reg, ty), by);
+            },
+            .vblend => try cg.asmRegisterRegisterRegisterRegister(.{ .vp_b, .blendv }, r(m.d, ty), r(m.a, ty), r(m.b.reg, ty), r(@intCast(m.imm), ty)),
             .splat => {
                 const x = r(m.b.reg, .v4f32);
                 const d = r(m.d, ty);
