@@ -753,6 +753,9 @@ const compile_usage =
     \\      none                     (default) No build ID
     \\  --eh-frame-hdr                 Enable C++ exception handling by passing --eh-frame-hdr to linker
     \\  --no-eh-frame-hdr              Disable C++ exception handling by passing --no-eh-frame-hdr to linker
+    \\  --wrap=[symbol]                Call __wrap_[symbol] instead, which reaches it as __real_[symbol] (ELF)
+    \\  --defsym=[symbol]=[expression] Define a symbol with an expression of linker scripts (ELF)
+    \\  --icf=[none|safe|all]          Let functions with identical code share one copy
     \\  --emit-relocs                  Enable output of relocation sections for post build tools
     \\  -z [arg]                       Set linker extension flags
     \\    nodelete                     Indicate that the object cannot be deleted from a process
@@ -1767,6 +1770,14 @@ fn buildOutputType(
                         linker_dynamicbase = true;
                     } else if (mem.eql(u8, arg, "--no-dynamicbase")) {
                         linker_dynamicbase = false;
+                    } else if (mem.cutPrefix(u8, arg, "--wrap=")) |symbol| {
+                        try symbol_wrap_set.put(arena, symbol, {});
+                    } else if (mem.cutPrefix(u8, arg, "--defsym=")) |definition| {
+                        if ((mem.findScalar(u8, definition, '=') orelse 0) == 0)
+                            fatal("expected --defsym=[symbol]=[expression], found {q}", .{arg});
+                        try linker_defsyms.append(arena, definition);
+                    } else if (mem.cutPrefix(u8, arg, "--icf=")) |rest| {
+                        icf = parseIcf(rest);
                     } else if (mem.eql(u8, arg, "--emit-relocs")) {
                         link_emit_relocs = true;
                     } else if (mem.eql(u8, arg, "-fallow-shlib-undefined")) {
