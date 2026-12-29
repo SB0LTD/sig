@@ -7,6 +7,9 @@ const is_x86_64_linux = builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux
 
 comptime {
     if (builtin.sig_backend != .stage2_arm and
+        // The assembly is an object file of its own there, and cannot give another name to a
+        // function of this one. The test below is skipped too.
+        builtin.sig_backend != .stage2_x86_64 and
         !(builtin.sig_backend == .stage2_c and builtin.os.tag == .windows) and // MSVC doesn't support inline assembly
         is_x86_64_linux)
     {

@@ -715,6 +715,21 @@ pub fn emitMir(emit: *Emit) Error!void {
                     inline .dwarf, .dwarf2 => |dwarf| try dwarf.genVarArgsDebugInfo(),
                     .code_view, .eh_frame, .none => {},
                 },
+                .pseudo_raw_bytes => try emit.w.writeAll(mir_inst.data.bytes.get(emit.lower.mir)),
+                .pseudo_jmp_extern_func => {
+                    // A call with another opcode.
+                    const start = emit.w.end;
+                    try emit.encodeInst(try .new(.none, .call, &.{
+                        .{ .imm = .s(0) },
+                    }, emit.lower.target), &.{.{
+                        .op_index = 0,
+                        .target = .{ .branch = .{
+                            .symbol = try emit.functionSymbol(mir_inst.data.extern_func.toSlice(&emit.lower.mir).?),
+                            .is_extern = true,
+                        } },
+                    }});
+                    emit.w.buffered()[start] = 0xe9;
+                },
                 .pseudo_dead_none => {},
             }
         }
@@ -814,6 +829,19 @@ const RelocInfo = struct {
         };
     };
 };
+
+/// A function of another object file.
+fn functionSymbol(emit: *Emit, name: []const u8) Error!link.File.SymbolId {
+    if (emit.bin_file.cast(.elf)) |elf_file| {
+        return @fromBackingInt(@intCast(try elf_file.getGlobalSymbol(name, null)));
+    } else if (emit.bin_file.cast(.elf2)) |elf| {
+        return elf.externSymbol(.{ .name = name, .lib_name = null, .type = .FUNC });
+    } else if (emit.bin_file.cast(.macho)) |macho_file| {
+        return @fromBackingInt(@intCast(try macho_file.getGlobalSymbol(name, null)));
+    } else if (emit.bin_file.cast(.coff)) |coff| {
+        return @fromBackingInt(@intCast(@backingInt(try coff.globalSymbol(.{ .name = name }))));
+    } else return emit.fail("external symbol unimplemented for {s}", .{@tagName(emit.bin_file.tag)});
+}
 
 fn encodeInst(emit: *Emit, lowered_inst: Instruction, reloc_info: []const RelocInfo) Error!void {
     const comp = emit.bin_file.comp;

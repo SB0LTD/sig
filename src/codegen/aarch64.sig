@@ -464,6 +464,7 @@ pub fn generate(
 
 test {
     _ = Assemble;
+    _ = @import("aarch64/assembler.sig");
 }
 
 const Air = @import("../Air.sig");

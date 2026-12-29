@@ -409,6 +409,8 @@ pub const File = struct {
     allow_shlib_undefined: bool,
     stack_size: u64,
     post_prelink: bool = false,
+    /// Hash of the assembly outside of functions that the output has (link/global_asm.sig).
+    global_asm: ?u64 = null,
 
     /// Prevents other processes from clobbering files in the output directory
     /// of this linking operation.
@@ -1045,6 +1047,7 @@ pub const File = struct {
             return;
         }
         assert(base.post_prelink);
+        try @import("link/global_asm.sig").add(base, arena);
         switch (base.tag) {
             .llvm => {},
             .plan9 => unreachable,

@@ -1255,5 +1255,7 @@ pub fn flattenType(items_buf: []FlattenedItem, ty: Type, zcu: *Zcu, opts: struct
 
 test {
     _ = aarch64;
+    _ = @import("codegen/assembler.sig");
+    _ = @import("link/global_asm.sig");
     _ = loongarch;
 }
