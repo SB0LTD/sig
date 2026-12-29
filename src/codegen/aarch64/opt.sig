@@ -34,6 +34,7 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
         .fn_type = .fromInterned(func_ty),
         .can = .{ .mul32 = true, .small = true, .round = true, .fma = true, .clz = true, .ctz = true, .popcnt = true, .half = true },
         .arch = .{ .aarch64 = abi },
+        .trace = .{ .loc = ir.Loc.gp(number(Select.trace_ra)) },
         .va_list = .{ .kind = if (mod.resolved_target.result.os.tag == .windows or mod.resolved_target.result.os.tag.isDarwin()) .pointer else .aapcs64 },
     };
 }
@@ -62,6 +63,10 @@ pub fn summarize(pt: Zcu.PerThread, func_index: InternPool.Index, air: Air, live
     defer abi.isel.deinit();
     const cx = context(pt, mod, func.ty, air, liveness, &abi);
     return job.run(&cx);
+}
+
+fn number(r: anytype) u8 {
+    return @intCast(@backingInt(r) - @backingInt(@as(@TypeOf(r), if (r.isVector()) .v0 else .r0)));
 }
 
 pub const Abi = struct {
@@ -107,9 +112,6 @@ pub const Abi = struct {
     }
     fn failed(e: anyerror) Error {
         return if (e == error.OutOfMemory) error.OutOfMemory else no("calling convention");
-    }
-    fn number(r: anytype) u8 {
-        return @intCast(@backingInt(r) - @backingInt(@as(@TypeOf(r), if (r.isVector()) .v0 else .r0)));
     }
     fn place(isel: *Select, b: *front.Build, ty: Type, vi: Select.Value.Index) Error!front.Passed {
         var r: front.Passed = .{ .extend = true };

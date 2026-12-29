@@ -43,6 +43,8 @@ pub const Ctx = struct {
     /// How `VaList` finds arguments that a function's type does not name; null: `@cVaArg` and the
     /// others are refused. For functions that take such arguments see `Conv.va`.
     va_list: ?VaList = null,
+    /// Where the address of the error return trace travels; null: programs with traces are refused.
+    trace: ?Trace = null,
 
     /// What takes one or two instructions.
     pub const Can = bitpack struct {
@@ -90,6 +92,7 @@ pub const Conv = struct {
     told: ?struct { loc: u32, n: u32 } = null,
     /// Of a function with variable arguments: where they are when it begins.
     va: ?VarArgs = null,
+    trace: ?Trace = null,
 
     pub const Ret = union(enum) {
         value: Passed,
@@ -103,6 +106,15 @@ pub const Passed = struct {
     by_ref: bool = false,
     /// Small integers fill 32 bits.
     extend: bool = false,
+};
+/// A function with the compiler's own convention gets the address of the error return trace in
+/// a register that none of its arguments uses.
+pub const Trace = struct {
+    /// `ir.Loc.gp`.
+    loc: u32,
+    /// The function that is called gives it back there. Not needed for a register that calls keep:
+    /// that one stays as it is anyway.
+    back: bool = false,
 };
 /// The parts of `std.lang.VaList`, and what `@cVaArg` does with them.
 pub const VaList = struct {
@@ -204,7 +216,7 @@ pub const legalize: Air.Legalize.Features = blk: {
 /// Whether functions of this module are optimized at all.
 pub fn wants(pt: Zcu.PerThread, mod: *const Module, func: *const InternPool.Key.Func, airs: usize) bool {
     const comp = pt.zcu.comp;
-    if (comp.config.any_error_tracing or !Inliner.usable(mod) or airs > 40_000) return false;
+    if (!Inliner.usable(mod) or airs > 40_000) return false;
     if (comp.environ_map.get("SIG_OPTIMIZER")) |x| if (!wanted(x, pt, func)) return false;
     return true;
 }
@@ -544,6 +556,10 @@ pub const Build = struct {
     /// Of a function with variable arguments, and the slot where their registers are.
     va: ?VarArgs = null,
     va_area: u32 = none,
+    /// The address of the error return trace, when this function has one.
+    trace: V = none,
+    /// The register it goes back in.
+    trace_back: u32 = none,
     /// The type of an address, and of `usize`.
     ptr: Ty,
 
@@ -1116,6 +1132,9 @@ pub const Build = struct {
             .x86_64 => |x| try x.convention(b, info, more, call_, out),
             .aarch64 => |x| try x.convention(b, info, more, out),
         }
+        if (info.cc == .auto and b.cg.pt.zcu.comp.config.any_error_tracing) {
+            out.trace = b.cg.trace orelse return no("error return trace");
+        }
     }
     /// The one piece is a general register that holds the whole value.
     fn oneWord(b: *Build, ty: Type, ps: *const Pieces) bool {
@@ -1405,10 +1424,18 @@ pub const Build = struct {
             locs[n] = x.loc;
             n += 1;
         }
+        const trace: ?Trace = if (b.trace != none) cv.trace else null;
+        if (trace) |x| {
+            if (n == vals.len) return no("many arguments");
+            vals[n] = b.trace;
+            locs[n] = x.loc;
+            n += 1;
+        }
         b.call_align = @max(b.call_align, cv.stack_align);
         const rp: Pieces = if (ret_mem != none) .{} else cv.ret.value.pieces;
         if (rp.n > 2) return no("return place");
         const r = try b.emitCall(info.cc, sym, target, vals[0..n], locs[0..n], cv.stack, rp.p[0..rp.n]);
+        if (trace) |x| b.f.call(r[0]).gp_clobber |= @as(u32, 1) << @intCast(@as(ir.Loc, @bitCast(x.loc)).n);
         // Tells the inliner to leave it.
         if (alone or ret_ty.isNoReturn(zcu)) b.f.call(r[0]).noreturn_ = 1;
         if (ret_ty.isNoReturn(zcu)) return null;
@@ -1503,6 +1530,11 @@ pub const Build = struct {
                 try b.split(ty, y, &ps, &out, m.extend);
             },
         };
+        if (b.trace_back != none and b.trace != none) {
+            if (ps.n == out.len) return no("return place");
+            out[ps.n] = b.trace;
+            try ps.add(b.trace_back, 0, b.ptr);
+        }
         const at = try b.f.newExtra(@intCast(1 + 2 * ps.n));
         b.f.extra[at] = @intCast(ps.n);
         for (out[0..ps.n], ps.p[0..ps.n], 0..) |v, p, i| {
@@ -1522,6 +1554,10 @@ pub const Build = struct {
         try b.convention(info, &.{}, false, &cv);
         b.ret = cv.ret;
         if (cv.ret == .memory) b.ret_ptr = try b.add(.{ .op = .param, .ty = b.ptr, .aux = cv.ret.memory.in });
+        if (cv.trace) |x| {
+            b.trace = try b.add(.{ .op = .param, .ty = b.ptr, .aux = x.loc });
+            if (x.back) b.trace_back = x.loc;
+        }
         // All parameters now, as they arrive: their registers are free afterwards.
         const types = info.param_types.get(&zcu.intern_pool);
         var params: [64]V = undefined;
@@ -4007,6 +4043,19 @@ pub const Build = struct {
                 if (nav.resolved.?.@"threadlocal" and zcu.comp.config.any_non_single_threaded) return b.set(i, &.{try b.threadLocal(data.ty_nav.nav)});
                 try b.set(i, &.{try b.symbol(.{ .nav = data.ty_nav.nav }, 0)});
             },
+            .err_return_trace => {
+                if (b.trace == none) return no("error return trace");
+                try b.set(i, &.{b.trace});
+            },
+            .set_err_return_trace => {
+                // At the start of a function that gets none.
+                try b.set(i, &.{});
+                b.trace = try b.get1(data.un_op);
+            },
+            .save_err_return_trace_index => try b.set(i, &.{if (b.trace == none)
+                try b.con(b.ptr, 0)
+            else
+                try b.load(b.ptr, b.trace, @intCast(data.ty_pl.ty.structFieldOffset(data.ty_pl.payload, zcu)))}),
             .c_va_start => try b.vaStart(i, data.ty),
             .c_va_arg => try b.vaArg(i, try b.get1(data.ty_op.operand), data.ty_op.ty),
             .c_va_copy => try b.set(i, try b.read(data.ty_op.ty, try b.get1(data.ty_op.operand), 0, false)),

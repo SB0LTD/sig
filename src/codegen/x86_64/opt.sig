@@ -46,8 +46,15 @@ fn context(cg: *CodeGen, call_info: *const CodeGen.CallMCValues) front.Ctx {
             .half = true,
         },
         .arch = .{ .x86_64 = .{ .cg = cg, .own = call_info } },
+        .trace = .{ .loc = ir.Loc.gp(traceReg().enc()), .back = true },
         .va_list = .{ .kind = if (cg.target.os.tag == .windows or cg.target.os.tag == .uefi) .pointer else .x86_64_sysv },
     };
+}
+
+/// `resolveCallingConventionValues` keeps it free.
+fn traceReg() Register {
+    const all = abi.getCAbiIntParamRegs(.auto);
+    return all[all.len - 1];
 }
 
 /// Whether `cg`'s function has been generated.
