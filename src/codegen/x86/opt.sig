@@ -346,11 +346,16 @@ pub const name_places = struct {
     pub const len = edx;
 };
 
-/// Thread-local variables: at a fixed distance from the thread pointer, or in the DLL's block.
-pub fn hasThreadLocal(b: *front.Build, nav: InternPool.Nav.Index) bool {
-    const zcu = b.cg.pt.zcu;
-    if (b.cg.target.ofmt == .coff) return true;
-    return b.cg.target.os.tag == .linux and !zcu.comp.config.pic and zcu.intern_pool.getNav(nav).getExtern(&zcu.intern_pool) == null;
+/// How the address of a thread-local variable is found; null: not known for this system.
+pub fn threadLocal(target: *const std.Target, zcu: *const Zcu, nav: InternPool.Nav.Index) ?as.How {
+    if (target.ofmt == .coff) return .tls_fs;
+    if (target.os.tag != .linux) return null;
+    const config = &zcu.comp.config;
+    // Only the program itself has its variables at a distance from the thread pointer that is known
+    // when it starts. An object file that is not position-independent can only become part of one.
+    if (config.output_mode != .Exe and config.pic) return .tls_gd;
+    if (zcu.intern_pool.getNav(nav).getExtern(&zcu.intern_pool) == null) return .tls_gs;
+    return if (config.pic) .tls_ie_pic else .tls_ie;
 }
 
 // Inline assembly.
@@ -495,11 +500,13 @@ fn reach(cx: *const front.Ctx, x: front.Sym) as.How {
     const coff = cx.target.ofmt == .coff;
     const pic = zcu.comp.config.pic and !coff;
     switch (x) {
-        .tls => return if (coff) .tls_fs else .tls_gs,
+        .tls => |nav| return threadLocal(cx.target, zcu, nav).?, // the front end has asked
         .nav => |nav| if (ip.getNav(nav).getExtern(ip)) |e| {
             if (coff and e.is_dll_import) return .import;
             if (pic and e.visibility == .default and e.relocation == .any) return .got;
         },
+        // The function may be in a shared library.
+        .name => if (pic) return .got,
         else => {},
     }
     return if (pic) .relative else .absolute;
@@ -618,6 +625,9 @@ const Sink = struct {
                     .GOT32, .GOT32X => .got,
                     .GOTPC => .gotpc,
                     .TLS_LE => .tls_gs,
+                    .TLS_IE => .tls_ie,
+                    .TLS_GOTIE => .tls_got,
+                    .TLS_GD => .tls_gd,
                     else => return s.refuse("relocation of inline assembly"),
                 },
                 .secrel32 => .secrel,
@@ -690,12 +700,18 @@ fn finish(cx: *const front.Ctx, owner: InternPool.Nav.Index, s: *Sink) Error!Mir
                 .got => .got,
                 .gotpc => .gotpc,
                 .tls_gs => .tls,
+                .tls_ie => .tls_ie,
+                .tls_got => .tls_got,
+                .tls_gd => .tls_gd,
+                .tls_call => .got_call,
                 .secrel => .secrel,
             },
             .target = .none,
         };
         if (r.kind == .tls_index) {
             x.target = .{ .name = try gpa.dupe(u8, "_tls_index") };
+        } else if (r.kind == .tls_call) {
+            x.target = .{ .name = try gpa.dupe(u8, "___tls_get_addr") };
         } else if (r.sym == none) {
             // Only the global offset table has no symbol.
         } else if (r.sym < s.syms.len) switch (s.syms[r.sym]) {

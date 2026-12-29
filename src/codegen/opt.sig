@@ -1291,7 +1291,16 @@ pub const Build = struct {
             if (b.cg.arch == .aarch64 and (!@import("aarch64.sig").hasLocalExecTls(b.cg.target) or
                 b.cg.pt.zcu.intern_pool.getNav(nav).getExtern(&b.cg.pt.zcu.intern_pool) != null))
                 return no("thread-local variable");
-            if (b.cg.arch == .x86 and !X86_32.hasThreadLocal(b, nav)) return no("thread-local variable");
+            if (b.cg.arch == .x86) {
+                const how = X86_32.threadLocal(b.cg.target, b.cg.pt.zcu, nav) orelse return no("thread-local variable");
+                if (how == .tls_gd) {
+                    // A call of C's function, with its own registers.
+                    const id = b.f.insts[s].aux;
+                    b.f.remove(s);
+                    b.call_align = @max(b.call_align, 16);
+                    return (try b.emitCall(.x86_sysv, id, none, &.{}, &.{}, 0, &.{.{ .loc = ir.Loc.gp(0), .off = 0, .ty = b.ptr }}))[0];
+                }
+            }
             return s;
         }
         // The linker finds the variable with rax and rdi, or by a call of the system's convention.
