@@ -333,6 +333,40 @@ pub fn generate(
         }
     }
 
+    var arg_marks: std.ArrayList(@FieldType(Mir.Mark, "what")) = .empty;
+    defer arg_marks.deinit(gpa);
+    if (isel.wants_marks) {
+        const zir = &file.zir.?;
+        const comptime_args = func.comptime_args;
+        var air_arg_index: usize = 0;
+        var type_index: usize = 0;
+        for (zir.getParamBody(func_zir.inst), 0..) |zir_param_inst, zir_param_index| {
+            const zir_name = zir.getParamName(zir_param_inst) orelse break;
+            const known: InternPool.Index = if (comptime_args.len > 0) comptime_args.get(ip)[zir_param_index] else .none;
+            const ty: Type, const value: InternPool.Index = if (known != .none)
+                .{ .fromInterned(ip.typeOf(known)), known }
+            else runtime: {
+                const ty: Type = .fromInterned(func_type.param_types.get(ip)[type_index]);
+                type_index += 1;
+                break :runtime .{ ty, if (try ty.onePossibleValue(pt)) |only| only.toIntern() else .none };
+            };
+            const place: Mir.Mark.Place = if (value != .none) .{ .value = value } else place: {
+                assert(air.instructions.items(.data)[@backingInt(air_args[air_arg_index])].arg.zir_param_index == zir_param_index);
+                const arg_vi = isel.live_values.get(air_args[air_arg_index]).?;
+                air_arg_index += 1;
+                // The prologue has stored it, if there is one.
+                break :place if (func_type.cc == .naked) .unknown else isel.placeOf(arg_vi, false);
+            };
+            try arg_marks.append(gpa, .{ .variable = .{
+                .arg = true,
+                .name = if (zir_name == .empty) .none else try isel.markName(zir.nullTerminatedString(zir_name)),
+                .type = ty.toIntern(),
+                .place = place,
+            } });
+        }
+        if (func_type.is_var_args) try arg_marks.append(gpa, .var_args);
+    }
+
     ret: {
         var ret_it: Select.CallAbiIterator = .init;
         const ret_vi = try ret_it.ret(&isel, .fromInterned(func_type.return_type)) orelse break :ret;
@@ -373,6 +407,11 @@ pub fn generate(
         ret_vi.value.deref(&isel);
     }
     isel.verify(true);
+    isel.finishMarks();
+    while (arg_marks.pop()) |what| try isel.marks.append(gpa, .{
+        .label = @intCast(isel.instructions.items.len),
+        .what = what,
+    });
 
     const prologue = isel.instructions.items.len;
     // A `callconv(.naked)` function has no compiler-managed frame: it emits only
@@ -395,6 +434,7 @@ pub fn generate(
     try isel.literal_relocs.shrinkToLen(gpa);
     try isel.owned_reloc_names.shrinkToLen(gpa);
     try isel.marks.shrinkToLen(gpa);
+    try isel.mark_names.shrinkToLen(gpa);
 
     const instructions = isel.instructions.toOwnedSliceAssert();
 
@@ -410,6 +450,7 @@ pub fn generate(
         .literal_relocs = isel.literal_relocs.toOwnedSliceAssert(),
         .owned_reloc_names = isel.owned_reloc_names.toOwnedSliceAssert(),
         .marks = isel.marks.toOwnedSliceAssert(),
+        .mark_names = isel.mark_names.toOwnedSliceAssert(),
     };
 }
 
@@ -423,4 +464,5 @@ const InternPool = @import("../InternPool.sig");
 const link = @import("../link.sig");
 const std = @import("std");
 const tracking_log = std.log.scoped(.tracking);
+const Type = @import("../Type.sig");
 const Zcu = @import("../Zcu.sig");

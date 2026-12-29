@@ -12,8 +12,9 @@
 //! compiler that is built without it (`have_pdb`) makes no debug information here.
 //!
 //! What is there for x86-64: lines with columns, inlined calls with their own lines, blocks,
-//! arguments and variables in memory, constants, global variables, all types. ARM64: the same
-//! without local variables. Functions from the optimizer have lines and inlined calls.
+//! arguments and variables in memory, constants, global variables, all types. ARM64 has the same.
+//! Unoptimized code keeps every variable in memory, so no register ranges are needed. Functions from
+//! the optimizer have lines and inlined calls, and no variables.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -68,7 +69,7 @@ const Item = union(enum) {
     leave_block: u32,
     enter_inline: struct { pc: u32, func: InternPool.Index },
     leave_inline: u32,
-    variable: struct { name: Name, type: InternPool.Index, reg: u32, offset: i32 },
+    variable: struct { name: Name, type: InternPool.Index, reg: u32, offset: i32, by_address: bool = false },
     number: struct { name: Name, type: InternPool.Index, value: Number },
     constant: struct { name: Name, value: InternPool.Index },
 
@@ -80,6 +81,8 @@ pub const Number = union(enum) { u: u64, i: i64 };
 pub const Loc = union(enum) {
     /// In memory, `offset` bytes after what the register with this DWARF number holds.
     memory: struct { reg: u32, offset: i32 },
+    /// Its address is in memory there.
+    pointer: struct { reg: u32, offset: i32 },
     number: Number,
     /// In a place that is not described.
     unknown,
@@ -171,6 +174,7 @@ pub const WipFunc = struct {
         const name = try w.addName(opt_name orelse return);
         try w.items.append(w.gpa, switch (loc) {
             .memory => |m| .{ .variable = .{ .name = name, .type = ty, .reg = m.reg, .offset = m.offset } },
+            .pointer => |m| .{ .variable = .{ .name = name, .type = ty, .reg = m.reg, .offset = m.offset, .by_address = true } },
             .number => |x| .{ .number = .{ .name = name, .type = ty, .value = x } },
             .unknown => return,
         });
@@ -1051,7 +1055,9 @@ const Builder = struct {
                 const reg = b.cpu.register(x.reg) orelse return;
                 const ty: Type = .fromInterned(x.type);
                 if (!b.hasBits(ty)) return;
-                try b.symbol(&b.symbols, cv.regrel32, .{ x.offset, try b.useWhole(ty), reg, nameIn(func, x.name) });
+                var index = try b.useWhole(ty);
+                if (x.by_address) index = try b.addType(cv.reference, .{ index, @as(u8, @intCast(Type.ptrAbiSize(zcu.getTarget()))) });
+                try b.symbol(&b.symbols, cv.regrel32, .{ x.offset, index, reg, nameIn(func, x.name) });
             },
             .number => |x| {
                 const ty: Type = .fromInterned(x.type);

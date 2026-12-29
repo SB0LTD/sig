@@ -13,6 +13,8 @@ literal_relocs: []const Reloc.Literal,
 owned_reloc_names: []const [*:0]const u8 = &.{},
 /// Where source positions change, from the last to the first, like `body`.
 marks: []const Mark = &.{},
+/// The names of variables in `marks`.
+mark_names: []const u8 = &.{},
 
 pub const Mark = struct {
     /// How many instructions of the body follow.
@@ -22,7 +24,49 @@ pub const Mark = struct {
         stmt: struct { line: u32, column: u32 },
         enter_inline: InternPool.Index,
         leave_inline,
+        enter_block,
+        leave_block,
+        /// An argument or variable that is there from here to the end of its block.
+        variable: struct { arg: bool, name: Name, type: InternPool.Index, place: Place },
+        /// More arguments without names.
+        var_args,
     },
+
+    pub const Name = struct {
+        start: u32,
+        len: u32,
+
+        pub const none: Name = .{ .start = std.math.maxInt(u32), .len = 0 };
+    };
+    pub const Place = union(enum) {
+        memory: Memory,
+        /// Memory holds its address.
+        pointer: Memory,
+        value: InternPool.Index,
+        /// Where this instruction put it. Only while instructions are selected.
+        alloc: @import("../../Air.sig").Inst.Index,
+        /// It has no place, or none that is sure.
+        unknown,
+
+        /// After the prologue neither register changes.
+        pub const Memory = struct {
+            base: enum { fp, sp },
+            offset: i32,
+
+            /// As DWARF counts registers.
+            fn register(m: Memory) u32 {
+                return switch (m.base) {
+                    .fp => 29,
+                    .sp => 31,
+                };
+            }
+        };
+    };
+
+    fn nameOf(mir: *const Mir, name: Name) ?[]const u8 {
+        if (name.start == Name.none.start) return null;
+        return mir.mark_names[name.start..][0..name.len];
+    }
 };
 
 pub const Reloc = struct {
@@ -67,6 +111,7 @@ pub fn deinit(mir: *Mir, gpa: std.mem.Allocator) void {
     for (mir.owned_reloc_names) |name| gpa.free(std.mem.span(name));
     gpa.free(mir.owned_reloc_names);
     gpa.free(mir.marks);
+    gpa.free(mir.mark_names);
     mir.* = undefined;
 }
 
@@ -114,11 +159,27 @@ pub fn emit(
                     .stmt => |x| try wip.setLine(pc, x.line, x.column, true),
                     .enter_inline => |callee| try wip.enterInlineFunc(pc, callee),
                     .leave_inline => try wip.leaveInlineFunc(pc),
+                    .enter_block => try wip.enterBlock(pc),
+                    .leave_block => try wip.leaveBlock(pc),
+                    .variable => |x| switch (x.place) {
+                        .value => |value| try wip.addConstant(Mark.nameOf(&mir, x.name), value),
+                        else => try wip.addVariable(Mark.nameOf(&mir, x.name), x.type, switch (x.place) {
+                            .memory => |m| .{ .memory = .{ .reg = m.register(), .offset = m.offset } },
+                            .pointer => |m| .{ .pointer = .{ .reg = m.register(), .offset = m.offset } },
+                            .value, .alloc, .unknown => .unknown,
+                        }),
+                    },
+                    .var_args => {},
                 }
             }
             if (mir.epilogue.len > 0) try wip.setLine(body_end, func.rbrace_line, func.rbrace_column, true);
         },
-        inline .dwarf, .dwarf2 => |dwarf| {
+        inline .dwarf, .dwarf2 => |dwarf, tag| {
+            const Loc = switch (tag) {
+                .dwarf => link.File.Dwarf.Loc,
+                .dwarf2 => link.File.Dwarf2.Loc,
+                .code_view, .eh_frame, .none => comptime unreachable,
+            };
             var line = func.lbrace_line;
             var column = func.lbrace_column;
             var last: usize = 0;
@@ -146,6 +207,50 @@ pub fn emit(
                     .leave_inline => moved: {
                         current = callers.pop().?;
                         break :moved try dwarf.leaveInlineFunc(current, pc);
+                    },
+                    .enter_block => {
+                        try dwarf.enterBlock(pc);
+                        continue;
+                    },
+                    .leave_block => {
+                        try dwarf.leaveBlock(pc);
+                        continue;
+                    },
+                    .variable => |x| {
+                        const name = Mark.nameOf(&mir, x.name);
+                        var base: Loc = undefined;
+                        var offset: Loc = undefined;
+                        var address: Loc = undefined;
+                        switch (x.place) {
+                            .memory, .pointer => |m| {
+                                base = .{ .breg = m.register() };
+                                offset = .{ .consts = m.offset };
+                                address = .{ .plus = .{ &base, &offset } };
+                            },
+                            .value, .alloc, .unknown => {},
+                        }
+                        switch (x.place) {
+                            .value => |value| try dwarf.genLocalConstDebugInfo(
+                                if (x.arg) .comptime_arg else .local_const,
+                                name,
+                                .fromInterned(value),
+                            ),
+                            else => try dwarf.genLocalVarDebugInfo(
+                                if (x.arg) .arg else .local_var,
+                                name,
+                                .fromInterned(x.type),
+                                switch (x.place) {
+                                    .memory => address,
+                                    .pointer => .{ .deref = &address },
+                                    .value, .alloc, .unknown => .empty,
+                                },
+                            ),
+                        }
+                        continue;
+                    },
+                    .var_args => {
+                        try dwarf.genVarArgsDebugInfo();
+                        continue;
                     },
                 };
                 // Lines count from the declaration; an incremental line table starts again there.
