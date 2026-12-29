@@ -127,9 +127,7 @@ test {
         _ = @import("behavior/asm.sig");
     }
 
-    if (builtin.sig_backend != .stage2_arm and
-        !builtin.cpu.arch.isSpirv())
-    {
+    if (!builtin.cpu.arch.isSpirv()) {
         _ = @import("behavior/export_keyword.sig");
     }
 
