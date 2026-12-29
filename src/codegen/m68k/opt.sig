@@ -217,7 +217,7 @@ pub const Abi = struct {
                 o.na += 1;
                 return;
             }
-            try ps.add(ir.Loc.stack(o.at), off, ty);
+            try ps.add(ir.Loc.stack(o.at), off, if (ty.size() < 4) .i32 else ty);
             o.at += std.mem.alignForward(u32, ty.size(), 4);
         }
         /// null: in memory whose address the caller passes in a0.
