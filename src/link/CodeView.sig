@@ -8,6 +8,9 @@
 //!   the entry in the image's debug directory that names it;
 //! - for an object file: its `.debug$S` and `.debug$T` sections.
 //!
+//! The first is for images that change in place. The others are linked from an object file with these
+//! sections by `Coff/Linker.sig`, and `Coff/Pdb.sig` writes their PDB.
+//!
 //! The records and the PDB's streams are written by zpm (`src/pdb`, `docs/PDB.md` there). A
 //! compiler that is built without it (`have_pdb`) makes no debug information here.
 //!
@@ -164,7 +167,7 @@ fn keptTypes(codeview: *CodeView, zcu: ?*Zcu) Allocator.Error!*Types {
 }
 
 /// The records about types, and which type each is about.
-const Types = struct {
+pub const Types = struct {
     gpa: Allocator,
     /// For names and the maps of object files.
     arena: std.heap.ArenaAllocator,
@@ -217,7 +220,7 @@ const Types = struct {
         kept.inferred.deinit(gpa);
         kept.arena.deinit();
     }
-    fn newTable(gpa: Allocator, size: usize, count: usize) Allocator.Error!pdb.Table {
+    pub fn newTable(gpa: Allocator, size: usize, count: usize) Allocator.Error!pdb.Table {
         const bytes = try gpa.alloc(u8, size);
         errdefer gpa.free(bytes);
         const starts = try gpa.alloc(u32, count);
@@ -226,7 +229,7 @@ const Types = struct {
         errdefer gpa.free(hashes);
         return .init(bytes, starts, hashes, try gpa.alloc(u32, 2 * count));
     }
-    fn freeTable(gpa: Allocator, table: pdb.Table) void {
+    pub fn freeTable(gpa: Allocator, table: pdb.Table) void {
         gpa.free(table.bytes);
         gpa.free(table.starts);
         gpa.free(table.hashes);
@@ -465,7 +468,7 @@ pub fn finish(codeview: *CodeView, coff: *Coff, arena: Allocator) link.Error!voi
     if (access.isImage(coff)) codeview.finishImage(coff, arena) catch |err| return fail(coff, err);
 }
 
-const WriteError = link.Error || error{
+pub const WriteError = link.Error || error{
     MappedFileIo,
     /// The program has more debug information than the format can hold.
     TooLarge,
@@ -482,7 +485,7 @@ fn fail(coff: *Coff, err: WriteError) link.Error {
 }
 
 /// The errors of zpm's writers, given that there is always room and records have the right form.
-fn narrow(err: anyerror) WriteError {
+pub fn narrow(err: anyerror) WriteError {
     return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.TooLong, error.TooLarge => error.TooLarge,
@@ -493,19 +496,23 @@ fn narrow(err: anyerror) WriteError {
 const image_section = ".buildid";
 const debug_directory_size = @sizeOf(std.coff.DebugDirectoryEntry);
 
-fn pdbPath(coff: *Coff, arena: Allocator) Allocator.Error!struct { Io.Dir, []const u8 } {
-    if (coff.options.pdb_out_path) |path| return .{ Io.Dir.cwd(), path };
-    const sub_path = coff.base.emit.sub_path;
+pub fn pdbPath(
+    base: *const link.File,
+    options: *const link.File.OpenOptions,
+    arena: Allocator,
+) Allocator.Error!struct { Io.Dir, []const u8 } {
+    if (options.pdb_out_path) |path| return .{ Io.Dir.cwd(), path };
+    const sub_path = base.emit.sub_path;
     const extension = std.fs.path.extension(sub_path);
     return .{
-        coff.base.emit.root_dir.handle,
+        base.emit.root_dir.handle,
         try arena.print("{s}.pdb", .{sub_path[0 .. sub_path.len - extension.len]}),
     };
 }
 
 fn prepareImage(coff: *Coff, arena: Allocator) WriteError!void {
     const gpa = coff.base.comp.gpa;
-    _, const path = try pdbPath(coff, arena);
+    _, const path = try pdbPath(&coff.base, &coff.options, arena);
     const size = debug_directory_size + 24 + std.fs.path.basename(path).len + 1;
     const ni = (try section(coff, image_section, .{
         .CNT_INITIALIZED_DATA = true,
@@ -528,29 +535,14 @@ fn settle(coff: *Coff) WriteError!void {
 }
 
 fn finishImage(codeview: *CodeView, coff: *Coff, arena: Allocator) WriteError!void {
-    const comp = coff.base.comp;
     var b: Builder = try .init(codeview, coff, arena, .image);
     defer b.deinit();
     try b.ownProgram();
     try b.mergeInputs();
     const guid = try b.identity();
 
-    const dir, const path = try pdbPath(coff, arena);
-    {
-        const file = dir.createFile(comp.io, path, .{}) catch |err| switch (err) {
-            error.Canceled => |e| return e,
-            else => |e| return comp.link_diags.fail("failed to write '{s}': {t}", .{ path, e }),
-        };
-        defer file.close(comp.io);
-        var file_writer = file.writer(comp.io, try arena.alloc(u8, 1 << 16));
-        b.writePdb(guid, &file_writer.interface) catch |err| switch (err) {
-            error.WriteFailed => switch (file_writer.err.?) {
-                error.Canceled => |e| return e,
-                else => |e| return comp.link_diags.fail("failed to write '{s}': {t}", .{ path, e }),
-            },
-            else => |e| return e,
-        };
-    }
+    const dir, const path = try pdbPath(&coff.base, &coff.options, arena);
+    try b.writePdb(guid, dir, path);
     b.kept.done(b.zcu);
 
     // The entry of the debug directory, then what it points to.
@@ -617,6 +609,7 @@ fn writeObjectSection(coff: *Coff, name: []const u8, bytes: []const u8, fixes: [
     // The header has 16 bits for the number of relocations. When they are not enough, the first
     // relocation says how many there are.
     const count = 2 * fixes.len;
+    number.section(coff).relocation_count = @intCast(count);
     const overflow = count >= 0xffff;
     const table_len = count + @intFromBool(overflow);
     const table = &number.section(coff).relocation_table_ni;
@@ -670,6 +663,113 @@ fn writeObjectSection(coff: *Coff, name: []const u8, bytes: []const u8, fixes: [
     if (coff.symbolTableSectionAuxEntryPtr(si.sti(coff))) |aux| {
         access.targetStore(coff, &aux.length, @intCast(bytes.len));
         access.targetStore(coff, &aux.number_of_relocations, @intCast(@min(table_len, 0xffff)));
+    }
+}
+
+// ── What every PDB needs, whichever linker made the image (see `Coff/Pdb.sig`) ──
+
+pub fn enlarge(gpa: Allocator, table: *pdb.Table) WriteError!void {
+    const old = table.*;
+    const new = try Types.newTable(gpa, 2 * old.bytes.len, 2 * old.starts.len);
+    errdefer Types.freeTable(gpa, new);
+    table.grow(new.bytes, new.starts, new.hashes, new.slots) catch |err| return narrow(err);
+    Types.freeTable(gpa, old);
+}
+pub fn newNames(arena: Allocator) WriteError!pdb.Names {
+    return pdb.Names.init(try arena.alloc(u8, 1 << 16), try arena.alloc(u32, 1 << 11)) catch |err| return narrow(err);
+}
+/// Room for `count` names that have `len` bytes with their zeros.
+pub fn enlargeNames(arena: Allocator, names: *pdb.Names, count: usize, len: usize) WriteError!void {
+    while (!names.fitsAll(count, len)) names.grow(
+        try arena.alloc(u8, 2 * names.bytes.len),
+        try arena.alloc(u32, 2 * names.slots.len),
+    ) catch |err| return narrow(err);
+}
+
+pub const MergeError = WriteError || error{ Invalid, Unsupported };
+pub fn mergeError(err: anyerror) MergeError {
+    return switch (err) {
+        error.Invalid => error.Invalid,
+        // Its records are longer or deeper than any compiler's.
+        error.Unsupported, error.NoSpace, error.TooLong => error.Unsupported,
+        else => narrow(err),
+    };
+}
+/// Adds the types of a `.debug$T` section. The result, in `arena`, has their new indices.
+pub fn mergeTypes(
+    gpa: Allocator,
+    arena: Allocator,
+    table: *pdb.Table,
+    ids: *pdb.Table,
+    data: []const u8,
+    scratch: []u8,
+) MergeError![]const u32 {
+    const room = pdb.merge.countTypes(data) catch |err| return mergeError(err);
+    const map = try arena.alloc(u32, room);
+    while (true) {
+        const count = pdb.merge.addTypes(table, ids, data, map, scratch) catch |err| switch (err) {
+            error.NoSpace => {
+                try enlarge(gpa, table);
+                try enlarge(gpa, ids);
+                continue;
+            },
+            else => return mergeError(err),
+        };
+        return map[0..count];
+    }
+}
+pub fn warnLeftOut(name: []const u8, err: error{ Invalid, Unsupported }) void {
+    // The program is right without it: the file's functions just have no source.
+    log.warn("debug information of {s} is left out: {s}", .{ name, switch (err) {
+        error.Unsupported => "it is in another file or of an unknown kind",
+        error.Invalid => "it is damaged",
+    } });
+}
+
+/// Writes the PDB. The first `globals_end` bytes of the symbols are globals, the others publics;
+/// their indexes are made here.
+pub fn writeFile(
+    comp: *Compilation,
+    dir: Io.Dir,
+    path: []const u8,
+    arena: Allocator,
+    globals_end: usize,
+    parts: pdb.Program,
+) WriteError!void {
+    var whole = parts;
+    const symbols = whole.symbols;
+    const count = pdb.gsi.count(symbols) catch |err| return narrow(err);
+    const entries = try arena.alloc(pdb.gsi.Entry, count);
+    whole.globals = pdb.gsi.Index.init(symbols, 0, globals_end, entries) catch |err| return narrow(err);
+    whole.publics = pdb.gsi.Index.init(
+        symbols,
+        globals_end,
+        symbols.len,
+        entries[whole.globals.entries.len..],
+    ) catch |err| return narrow(err);
+    const layout = whole.layout(
+        try arena.alloc(u32, whole.streams()),
+        try arena.alloc(u32, whole.streams()),
+    ) catch |err| return narrow(err);
+    const scratch = try arena.alloc(u32, @max(whole.publics.entries.len, whole.modules.len));
+
+    const file = dir.createFile(comp.io, path, .{}) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        else => |e| return comp.link_diags.fail("failed to write '{s}': {t}", .{ path, e }),
+    };
+    defer file.close(comp.io);
+    var file_writer = file.writer(comp.io, try arena.alloc(u8, 1 << 16));
+    writing: {
+        whole.write(&layout, &file_writer.interface, scratch) catch |err| switch (err) {
+            error.WriteFailed => break :writing,
+            else => return narrow(err),
+        };
+        file_writer.interface.flush() catch break :writing;
+        return;
+    }
+    switch (file_writer.err.?) {
+        error.Canceled => |e| return e,
+        else => |e| return comp.link_diags.fail("failed to write '{s}': {t}", .{ path, e }),
     }
 }
 
@@ -734,10 +834,7 @@ const Builder = struct {
                 else => return error.Internal,
             },
             .kept = kept,
-            .names = pdb.Names.init(
-                try arena.alloc(u8, 1 << 16),
-                try arena.alloc(u32, 1 << 11),
-            ) catch |err| return narrow(err),
+            .names = try newNames(arena),
             .scratch = try arena.alloc(u8, pdb.merge.scratch_size),
         };
     }
@@ -810,27 +907,13 @@ const Builder = struct {
         return b.put(table, o.written());
     }
     fn put(b: *Builder, table: *pdb.Table, record: []const u8) WriteError!u32 {
-        if (!table.fits(record.len)) try b.growTable(table);
+        if (!table.fits(record.len)) try enlarge(b.gpa, table);
         return table.add(record) catch |err| return narrow(err);
     }
-    fn growTable(b: *Builder, table: *pdb.Table) WriteError!void {
-        const old = table.*;
-        const new = try Types.newTable(b.gpa, 2 * old.bytes.len, 2 * old.starts.len);
-        errdefer Types.freeTable(b.gpa, new);
-        table.grow(new.bytes, new.starts, new.hashes, new.slots) catch |err| return narrow(err);
-        Types.freeTable(b.gpa, old);
-    }
     fn addName(b: *Builder, name: []const u8) WriteError!u32 {
-        try b.roomForNames(1, name.len + 1);
+        try enlargeNames(b.arena, &b.names, 1, name.len + 1);
         return b.names.add(name) catch |err| return narrow(err);
     }
-    fn roomForNames(b: *Builder, count: usize, len: usize) WriteError!void {
-        while (!b.names.fitsAll(count, len)) b.names.grow(
-            try b.arena.alloc(u8, 2 * b.names.bytes.len),
-            try b.arena.alloc(u32, 2 * b.names.slots.len),
-        ) catch |err| return narrow(err);
-    }
-
     // ── Our own code ──
 
     const Place = struct { offset: u32, section: u16, characteristics: u32 };
@@ -1663,16 +1746,7 @@ const Builder = struct {
     fn mergeInputs(b: *Builder) WriteError!void {
         for (b.codeview.inputs.items) |*input| {
             b.mergeInput(input) catch |err| switch (err) {
-                error.Invalid, error.Unsupported => {
-                    // The program is right without it: the file's functions just have no source.
-                    log.warn("debug information of {f} is left out: {s}", .{
-                        input.object.path(b.coff).fmtEscapeString(),
-                        switch (err) {
-                            error.Unsupported => "it is in another file or of an unknown kind",
-                            else => "it is damaged",
-                        },
-                    });
-                },
+                error.Invalid, error.Unsupported => |e| warnLeftOut(try input.object.path(b.coff).toString(b.arena), e),
                 else => |e| return e,
             };
         }
@@ -1689,32 +1763,6 @@ const Builder = struct {
             });
         }
     }
-    const MergeError = WriteError || error{ Invalid, Unsupported };
-    fn mergeError(err: anyerror) MergeError {
-        return switch (err) {
-            error.Invalid => error.Invalid,
-            // Its records are longer or deeper than any compiler's.
-            error.Unsupported, error.NoSpace, error.TooLong => error.Unsupported,
-            else => narrow(err),
-        };
-    }
-
-    fn mergeTypes(b: *Builder, data: []const u8) MergeError![]const u32 {
-        const room = pdb.merge.countTypes(data) catch |err| return mergeError(err);
-        const map = try b.kept.arena.allocator().alloc(u32, room);
-        while (true) {
-            const count = pdb.merge.addTypes(&b.kept.table, &b.kept.ids, data, map, b.scratch) catch |err| switch (err) {
-                error.NoSpace => {
-                    try b.growTable(&b.kept.table);
-                    try b.growTable(&b.kept.ids);
-                    continue;
-                },
-                else => return mergeError(err),
-            };
-            return map[0..count];
-        }
-    }
-
     fn mergeInput(b: *Builder, input: *Input) MergeError!void {
         const coff = b.coff;
         const arena = b.arena;
@@ -1729,7 +1777,14 @@ const Builder = struct {
             // A file has one such section; a second one's indices would mean other types.
             if (has_types) return error.Unsupported;
             has_types = true;
-            map = input.map orelse try b.mergeTypes(part.data);
+            map = input.map orelse try mergeTypes(
+                b.gpa,
+                b.kept.arena.allocator(),
+                &b.kept.table,
+                &b.kept.ids,
+                part.data,
+                b.scratch,
+            );
             input.map = map;
         }
 
@@ -1759,7 +1814,7 @@ const Builder = struct {
                 }
             }
             object.scan(data) catch |err| return mergeError(err);
-            try b.roomForNames(size / 8 + 1, object.strings.len + 1);
+            try enlargeNames(arena, &b.names, size / 8 + 1, object.strings.len + 1);
             object.add(data) catch |err| return mergeError(err);
         };
         cv.linkScopes(object.symbols.written(), pdb.module_symbols_at, try arena.alloc(u32, 1 << 12)) catch |err|
@@ -1802,7 +1857,7 @@ const Builder = struct {
         return guid;
     }
 
-    fn writePdb(b: *Builder, guid: [16]u8, w: *Io.Writer) (WriteError || Io.Writer.Error)!void {
+    fn writePdb(b: *Builder, guid: [16]u8, dir: Io.Dir, path: []const u8) WriteError!void {
         const coff = b.coff;
         const globals_end = b.globals.items.len;
         if (b.zcu) |zcu| for (b.codeview.funcs.keys()) |nav| {
@@ -1816,17 +1871,7 @@ const Builder = struct {
             try b.symbol(&b.globals, cv.pub32, .{ code, where.offset, where.section, name.toSlice(coff) });
         }
 
-        const symbols = b.globals.items;
-        const count = pdb.gsi.count(symbols) catch |err| return narrow(err);
-        const entries = try b.arena.alloc(pdb.gsi.Entry, count);
-        const globals: pdb.gsi.Index = pdb.gsi.Index.init(symbols, 0, globals_end, entries) catch |err| return narrow(err);
-        const publics: pdb.gsi.Index = pdb.gsi.Index.init(
-            symbols,
-            globals_end,
-            symbols.len,
-            entries[globals.entries.len..],
-        ) catch |err| return narrow(err);
-        const pdb_program: pdb.Program = .{
+        try writeFile(coff.base.comp, dir, path, b.arena, globals_end, .{
             .cpu = b.cpu,
             .guid = guid,
             .signature = cv.get(u32, &guid, 0),
@@ -1836,20 +1881,10 @@ const Builder = struct {
             .modules = b.modules.items,
             .contributions = b.contributions.items,
             .section_headers = @ptrCast(coff.sectionTableSlice()),
-            .symbols = symbols,
-            .globals = globals,
-            .publics = publics,
-        };
-        const layout = pdb_program.layout(
-            try b.arena.alloc(u32, pdb_program.streams()),
-            try b.arena.alloc(u32, pdb_program.streams()),
-        ) catch |err| return narrow(err);
-        const scratch = try b.arena.alloc(u32, @max(publics.entries.len, b.modules.items.len));
-        pdb_program.write(&layout, w, scratch) catch |err| return switch (err) {
-            error.WriteFailed => |e| e,
-            else => narrow(err),
-        };
-        try w.flush();
+            .symbols = b.globals.items,
+            .globals = undefined,
+            .publics = undefined,
+        });
     }
 
     /// The contents of `.debug$S`, and `fixes` for it.
