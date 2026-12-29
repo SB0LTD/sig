@@ -1,0 +1,910 @@
+//! `__builtin_*`, `__atomic_*`, `__sync_*`, and the functions of the C library that a compiler
+//! does itself where that is cheaper.
+
+const std = @import("std");
+const aro = @import("aro");
+const opt = @import("sig_opt");
+const ir = opt.ir;
+const cabi = opt.cabi;
+const V = ir.V;
+const Ty = ir.Ty;
+const Loc = ir.Loc;
+const Node = aro.Tree.Node;
+const QualType = aro.QualType;
+const Lower = @import("Lower.sig");
+const Error = Lower.Error;
+const Value = Lower.Value;
+const Rep = Lower.Rep;
+const Ref = Lower.Ref;
+
+const eql = std.mem.eql;
+const starts = std.mem.startsWith;
+const ends = std.mem.endsWith;
+
+pub fn call(l: *Lower, node: Node.Index, x: Node.BuiltinCall) Error!Value {
+    const name = l.tree.tokSlice(x.builtin_tok);
+    if (starts(u8, name, "__atomic_") or starts(u8, name, "__sync_") or starts(u8, name, "__c11_atomic_")) return atomic(l, node, x, name);
+    if (std.mem.cutPrefix(u8, name, "__builtin_")) |base| {
+        if (starts(u8, base, "__") and ends(u8, base, "_chk")) return checked(l, node, x, name, base);
+        if (try own(l, node, x, base)) |v| return v;
+        if (@TypeOf(l.comp.builtins).fromName(l.comp, base) != null) return external(l, name, base, x, x.args.len);
+        return l.no(node, name);
+    }
+    if (eql(u8, name, "__debugbreak")) return breakpoint(l);
+    if (eql(u8, name, "alloca") or eql(u8, name, "_alloca")) return (try own(l, node, x, "alloca")).?;
+    if (starts(u8, name, "__") or starts(u8, name, "_Interlocked")) return l.no(node, name);
+    // A function of the library that the program did not declare.
+    if (try simple(l, name, x.args)) |v| return v;
+    return external(l, name, name, x, x.args.len);
+}
+
+/// A declared function of the C library, or null to call it.
+pub fn library(l: *Lower, name: []const u8, node: Node.Index, c: Node.Call) Error!?Value {
+    if ((eql(u8, name, "alloca") or eql(u8, name, "_alloca")) and c.args.len == 1) {
+        const n = try l.toInt(try l.expr(c.args[0]), l.repOf(c.args[0].qt(l.tree)), Lower.ptr_int);
+        return .{ .v = try l.allocate(n, 16) };
+    }
+    if (starts(u8, name, "__builtin_")) return l.no(node, name);
+    return simple(l, name, c.args);
+}
+
+/// Copies whose size is known and small.
+fn simple(l: *Lower, name: []const u8, args: []const Node.Index) Error!?Value {
+    if (args.len != 3) return null;
+    const copy = eql(u8, name, "memcpy") or eql(u8, name, "memmove");
+    if (!copy and !eql(u8, name, "memset")) return null;
+    const n = l.intConst(args[2]) orelse return null;
+    if (n < 0 or n > 64 or !l.isPure(args[2])) return null;
+    if (!args[0].qt(l.tree).isPointer(l.comp)) return null;
+    if (copy) {
+        if (!args[1].qt(l.tree).isPointer(l.comp)) return null;
+        const d = (try l.expr(args[0])).v;
+        const s = (try l.expr(args[1])).v;
+        // Everything is read before anything is written, so the two may overlap.
+        try l.copy(.{ .p = d }, .{ .p = s }, @intCast(n));
+        return .{ .v = d };
+    }
+    if ((l.intConst(args[1]) orelse return null) != 0 or !l.isPure(args[1])) return null;
+    const d = (try l.expr(args[0])).v;
+    try l.clear(.{ .p = d }, @intCast(n));
+    return .{ .v = d };
+}
+
+/// The library's function `to` with the first `count` arguments of the builtin `name`.
+fn external(l: *Lower, name: []const u8, to: []const u8, x: Node.BuiltinCall, count: usize) Error!Value {
+    const fn_ty = l.comp.builtins.lookup(name).qt.get(l.comp, .func).?;
+    const args = try l.arena.alloc(Lower.Arg, count);
+    for (args, x.args[0..count], 0..) |*a, n, i| {
+        const qt = n.qt(l.tree);
+        a.* = .{ .x = try l.expr(n), .qt = qt, .t = try l.abiType(qt), .named = i < fn_ty.params.len };
+    }
+    return l.call(.{ .sym = try l.m.library(to) }, l.m.abi, fn_ty.kind != .normal, l.repOf(x.qt), try l.abiType(x.qt), args, false, null);
+}
+
+/// With the size of the object behind the other arguments: the function without the check. The
+/// size is not known here, and then the check says yes.
+fn checked(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8, base: []const u8) Error!Value {
+    const plain = base[2 .. base.len - 4];
+    for ([_][]const u8{ "memcpy", "memmove", "memset", "mempcpy", "strcpy", "strncpy", "strcat", "strncat", "stpcpy", "stpncpy" }) |s| {
+        if (!eql(u8, s, plain)) continue;
+        const args = x.args[0 .. x.args.len - 1];
+        if (try simple(l, plain, args)) |v| return v;
+        return external(l, name, plain, x, args.len);
+    }
+    if (ends(u8, plain, "printf")) return external(l, name, base, x, x.args.len);
+    return l.no(node, name);
+}
+
+fn breakpoint(l: *Lower) Error!Value {
+    _ = try l.blob(if (l.m.arch == .x86_64) "\tint3\n" else "\tbrk #0xf000\n", &.{}, .{});
+    return .none;
+}
+
+/// Evaluated for what it does.
+fn effects(l: *Lower, args: []const Node.Index) Error!void {
+    for (args) |a| if (!l.isPure(a)) {
+        _ = try l.expr(a);
+    };
+}
+
+fn number(l: *Lower, qt: QualType, x: i64) Error!Value {
+    const r = l.repOf(qt);
+    if (r == .none) return .none;
+    return l.convert(.{ .v = try l.con(.i64, x) }, .{ .int = .{ .ty = .i64, .bits = 64, .signed = true } }, r);
+}
+fn result(l: *Lower, qt: QualType, x: V, ty: Ty) Error!Value {
+    return l.convert(.{ .v = x }, .{ .int = .{ .ty = ty, .bits = @intCast(ty.bits()), .signed = false } }, l.repOf(qt));
+}
+
+fn is(name: []const u8, comptime list: []const []const u8) bool {
+    inline for (list) |x| if (eql(u8, name, x)) return true;
+    return false;
+}
+/// The name without the letters that say how wide its argument is.
+fn stem(name: []const u8, comptime base: []const u8) bool {
+    return starts(u8, name, base) and is(name[base.len..], &.{ "", "l", "ll", "s", "g", "f", "f128" });
+}
+
+/// What needs no function; null: not one of these.
+fn own(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Error!?Value {
+    const args = x.args;
+    const qt = x.qt;
+    if (is(name, &.{ "expect", "expect_with_probability", "unpredictable" })) {
+        const v = try l.expr(args[0]);
+        try effects(l, args[1..]);
+        return v;
+    }
+    if (is(name, &.{ "launder", "assume_aligned", "extract_return_addr", "frob_return_addr" })) {
+        const v = try l.expr(args[0]);
+        try effects(l, args[1..]);
+        return v;
+    }
+    if (eql(u8, name, "unreachable")) {
+        if (l.m.o.trap_undefined) try l.stop(.trap) else try l.stop(.unreach);
+        return .none;
+    }
+    if (eql(u8, name, "trap") or eql(u8, name, "verbose_trap")) {
+        try l.stop(.trap);
+        return .none;
+    }
+    if (eql(u8, name, "debugtrap")) return try breakpoint(l);
+    if (is(name, &.{ "assume", "assume_separate_storage", "assume_dereferenceable" })) return .none;
+    if (is(name, &.{ "prefetch", "va_end" })) {
+        try effects(l, args);
+        return .none;
+    }
+    if (eql(u8, name, "constant_p")) return try number(l, qt, 0);
+    if (is(name, &.{ "object_size", "dynamic_object_size" })) {
+        const kind = l.intConst(args[1]) orelse 0;
+        return try number(l, qt, if (kind & 2 != 0) 0 else -1);
+    }
+    if (eql(u8, name, "classify_type")) return try number(l, qt, classify(l, args[0].qt(l.tree)));
+    if (is(name, &.{ "offsetof", "bitoffsetof" })) {
+        const r = try l.lval(args[0]);
+        const bytes = try l.addr(r.ref);
+        if (name[0] == 'o') return try result(l, qt, bytes, .i64);
+        return try result(l, qt, try l.binc(.add, .i64, try l.binc(.shl, .i64, bytes, 3), if (r.bits) |b| b.shift else 0), .i64);
+    }
+
+    // Stack and frames.
+    if (is(name, &.{ "alloca", "alloca_uninitialized", "alloca_with_align", "alloca_with_align_uninitialized" })) {
+        const n = try l.toInt(try l.expr(args[0]), l.repOf(args[0].qt(l.tree)), Lower.ptr_int);
+        const bits = if (args.len > 1) l.intConst(args[1]) orelse 128 else 128;
+        if (bits < 8 or bits > 1 << 20 or !std.math.isPowerOfTwo(bits)) return l.no(node, "this alignment");
+        return .{ .v = try l.allocate(n, @intCast(@divExact(bits, 8))) };
+    }
+    if (is(name, &.{ "frame_address", "return_address" })) {
+        const level = l.intConst(args[0]) orelse return l.no(node, "a level that is not constant");
+        if (level < 0 or level > 64) return l.no(node, "this level");
+        const ret = name[0] == 'r';
+        if (ret and level == 0) return .{ .v = try l.add(.{ .op = .frame, .ty = .i64, .imm = 0 }) };
+        var p = try l.add(.{ .op = .frame, .ty = .i64, .imm = 1 });
+        for (0..@intCast(level)) |_| p = try l.load(.i64, .{ .p = p }, false);
+        return .{ .v = if (ret) try l.load(.i64, .{ .p = p, .off = 8 }, false) else p };
+    }
+    if (eql(u8, name, "dwarf_cfa")) return .{ .v = try l.binc(.add, .i64, try l.add(.{ .op = .frame, .ty = .i64, .imm = 1 }), 16) };
+    if (eql(u8, name, "eh_return_data_regno")) {
+        const n = l.intConst(args[0]) orelse return l.no(node, name);
+        // DWARF numbers: rax and rdx, x0 and x1.
+        return try number(l, qt, if (n == 0 or n == 1) n else -1);
+    }
+    if (eql(u8, name, "__clear_cache")) {
+        if (l.m.arch == .aarch64) return try external(l, "__builtin___clear_cache", "__clear_cache", x, 2);
+        try effects(l, args);
+        return .none;
+    }
+    if (eql(u8, name, "ia32_pause")) {
+        _ = try l.blob("\tpause\n", &.{}, .{});
+        return .none;
+    }
+    if (is(name, &.{ "va_start", "c23_va_start" })) {
+        try vaStart(l, node, args[0]);
+        return .none;
+    }
+    if (eql(u8, name, "va_copy")) {
+        const size: u64 = switch (l.m.abi) {
+            .sysv => 24,
+            .aapcs64 => 32,
+            else => 8,
+        };
+        try l.copy(try listOf(l, args[0]), try listOf(l, args[1]), size);
+        return .none;
+    }
+    if (eql(u8, name, "va_arg")) return try vaArg(l, node, args[0], qt);
+
+    // Bits.
+    if (is(name, &.{ "bswap16", "bswap32", "bswap64" })) {
+        const v = (try l.expr(args[0])).v;
+        const t = l.f.typeOf(v);
+        if (t == .i16) return .{ .v = try l.bin(.@"or", .i16, try l.binc(.shl, .i16, v, 8), try l.binc(.shr, .i16, v, 8)) };
+        return .{ .v = try l.un(.bswap, t, v) };
+    }
+    if (starts(u8, name, "rotate")) {
+        const v = (try l.expr(args[0])).v;
+        const t = l.f.typeOf(v);
+        const n = try l.toInt(try l.expr(args[1]), l.repOf(args[1].qt(l.tree)), .{ .ty = t, .bits = @intCast(t.bits()), .signed = false });
+        const mask = t.bits() - 1;
+        const a = try l.binc(.@"and", t, n, mask);
+        const b = try l.binc(.@"and", t, try l.un(.neg, t, n), mask);
+        const left = starts(u8, name, "rotateleft");
+        return .{ .v = try l.bin(.@"or", t, try l.bin(if (left) .shl else .shr, t, v, a), try l.bin(if (left) .shr else .shl, t, v, b)) };
+    }
+    if (starts(u8, name, "clrsb")) {
+        const v = (try l.expr(args[0])).v;
+        const t = l.f.typeOf(v);
+        // The bits like the sign: those of the number where they are zeros. One more makes sure of a 1.
+        const y = try l.bin(.xor, t, v, try l.binc(.sar, t, v, t.bits() - 1));
+        const z = try l.binc(.@"or", t, try l.binc(.shl, t, y, 1), 1);
+        return try result(l, qt, try leading(l, t, z), t);
+    }
+    inline for (.{ "clz", "ctz", "popcount", "ffs", "parity" }, 0..) |base, which| if (stem(name, base)) {
+        const rep = l.repOf(args[0].qt(l.tree));
+        if (rep != .int) return l.no(node, "this builtin with more than 64 bits");
+        const from = rep.int;
+        const t: Ty = if (from.ty == .i64) .i64 else .i32;
+        var v = (try l.expr(args[0])).v;
+        // Narrow ones: extended with zeros whatever the sign says.
+        if (from.ty.size() < 4) v = try l.conv(.zext, .i32, from.ty, v);
+        if (from.bits < t.bits() and from.signed) v = try l.binc(.@"and", t, v, (@as(i64, 1) << @intCast(from.bits)) - 1);
+        const r = switch (which) {
+            0 => try l.binc(.sub, t, try leading(l, t, v), t.bits() - from.bits),
+            1 => try l.un(.ctz, t, v),
+            2 => try ones(l, t, v),
+            3 => try l.sel(t, try l.cmpc(.eq, t, v, 0), try l.con(t, 0), try l.binc(.add, t, try l.un(.ctz, t, v), 1)),
+            else => try l.binc(.@"and", t, try ones(l, t, v), 1),
+        };
+        if (which < 2 and args.len > 1) {
+            // clzg and ctzg say what 0 gives.
+            const zero = try l.toInt(try l.expr(args[1]), l.repOf(args[1].qt(l.tree)), .{ .ty = t, .bits = @intCast(t.bits()), .signed = true });
+            return try result(l, qt, try l.sel(t, try l.cmpc(.eq, t, v, 0), zero, r), t);
+        }
+        return try result(l, qt, r, t);
+    };
+    if (is(name, &.{ "align_up", "align_down", "is_aligned" })) {
+        const v = try l.toInt(try l.expr(args[0]), l.repOf(args[0].qt(l.tree)), Lower.ptr_int);
+        const a = try l.toInt(try l.expr(args[1]), l.repOf(args[1].qt(l.tree)), Lower.ptr_int);
+        const mask = try l.binc(.sub, .i64, a, 1);
+        if (name[0] == 'i') return try result(l, qt, try l.cmpc(.eq, .i64, try l.bin(.@"and", .i64, v, mask), 0), .i8);
+        const y = if (eql(u8, name, "align_up")) try l.bin(.add, .i64, v, mask) else v;
+        return try result(l, qt, try l.bin(.@"and", .i64, y, try l.un(.not, .i64, mask)), .i64);
+    }
+    if (is(name, &.{ "abs", "labs", "llabs" })) {
+        const v = (try l.expr(args[0])).v;
+        const t = l.f.typeOf(v);
+        return .{ .v = try l.sel(t, try l.cmpc(.slt, t, v, 0), try l.un(.neg, t, v), v) };
+    }
+
+    if (ends(u8, name, "_overflow")) return try overflow(l, node, x, name);
+    if (starts(u8, name, "addc") or starts(u8, name, "subc")) {
+        const a = (try l.expr(args[0])).v;
+        const b = (try l.expr(args[1])).v;
+        const in = (try l.expr(args[2])).v;
+        const p = (try l.expr(args[3])).v;
+        const t = l.f.typeOf(a);
+        const up = name[0] == 'a';
+        const o: ir.Op = if (up) .add else .sub;
+        const s = try l.bin(o, t, a, b);
+        const r = try l.bin(o, t, s, in);
+        const c1 = if (up) try l.cmp(.ult, t, s, a) else try l.cmp(.ult, t, a, b);
+        const c2 = if (up) try l.cmp(.ult, t, r, s) else try l.cmp(.ult, t, s, in);
+        const c = try l.bin(.@"or", .i8, c1, c2);
+        try l.store(t, .{ .p = p }, if (t == .i8) c else try l.conv(.zext, t, .i8, c), false);
+        return .{ .v = r };
+    }
+
+    if (try floats(l, node, x, name)) |v| return v;
+
+    if (is(name, &.{ "memcpy", "memmove", "memset", "memcpy_inline", "memset_inline" })) {
+        const plain = if (starts(u8, name, "memset")) "memset" else if (starts(u8, name, "memcpy")) "memcpy" else "memmove";
+        if (try simple(l, plain, args)) |v| return if (l.repOf(qt) == .none) .none else v;
+        if (plain.len != name.len) return try external(l, try std.fmt.allocPrint(l.arena, "__builtin_{s}", .{plain}), plain, x, args.len);
+        return null;
+    }
+    return null;
+}
+
+/// GCC's numbers.
+fn classify(l: *Lower, qt: QualType) i64 {
+    return switch (qt.base(l.comp).type) {
+        .void => 0,
+        .pointer, .array, .func, .nullptr_t => 5,
+        .float => 8,
+        .complex => 9,
+        .@"struct" => 12,
+        .@"union" => 13,
+        .atomic => |x| classify(l, x),
+        else => 1,
+    };
+}
+
+/// Zeros above the highest 1; for 0 anything.
+fn leading(l: *Lower, t: Ty, v: V) Error!V {
+    if (l.m.arch == .aarch64 or l.m.features.lzcnt) return l.un(.clz, t, v);
+    const text = if (t == .i64) "\tbsrq %rcx, %rax\n\txorq $63, %rax\n" else "\tbsrl %ecx, %eax\n\txorl $31, %eax\n";
+    return (try l.blob(text, &.{.{ v, Loc.gp(1) }}, .{ .ret = .{ .{ .ty = t, .loc = Loc.gp(0) }, .{} } }))[0];
+}
+fn ones(l: *Lower, t: Ty, v: V) Error!V {
+    if (l.m.arch == .aarch64 or l.m.features.popcnt) return l.un(.popcnt, t, v);
+    // Sums of 2, of 4 and of 8 bits next to each other; the product adds the bytes at the top.
+    const pairs = try l.con(t, 0x5555_5555_5555_5555);
+    const fours = try l.con(t, 0x3333_3333_3333_3333);
+    const bytes = try l.con(t, 0x0f0f_0f0f_0f0f_0f0f);
+    const a = try l.bin(.sub, t, v, try l.bin(.@"and", t, try l.binc(.shr, t, v, 1), pairs));
+    const b = try l.bin(.add, t, try l.bin(.@"and", t, a, fours), try l.bin(.@"and", t, try l.binc(.shr, t, a, 2), fours));
+    const c = try l.bin(.@"and", t, try l.bin(.add, t, b, try l.binc(.shr, t, b, 4)), bytes);
+    return l.binc(.shr, t, try l.bin(.mul, t, c, try l.con(t, 0x0101_0101_0101_0101)), t.bits() - 8);
+}
+
+// Arithmetic that says when it does not fit.
+
+fn overflow(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Error!Value {
+    const op: std.meta.Tag(Node) = if (std.mem.find(u8, name, "add") != null) .add_expr else if (std.mem.find(u8, name, "sub") != null) .sub_expr else .mul_expr;
+    const qa = x.args[0].qt(l.tree);
+    const qb = x.args[1].qt(l.tree);
+    const qr = x.args[2].qt(l.tree).childType(l.comp);
+    const ra = l.repOf(qa);
+    const rb = l.repOf(qb);
+    const rr = l.repOf(qr);
+    const a = try l.expr(x.args[0]);
+    const b = try l.expr(x.args[1]);
+    const p: Ref = .{ .p = (try l.expr(x.args[2])).v };
+    var wrong: V = undefined;
+    var value: Value = undefined;
+    const same = ra == .int and std.meta.eql(ra, rb) and std.meta.eql(ra, rr);
+    if (same and ra.int.ty.size() >= 4 and ra.int.bits == ra.int.ty.bits()) {
+        const o: ir.Op = switch (op) {
+            .add_expr => .add,
+            .sub_expr => .sub,
+            else => .mul,
+        };
+        const r = try l.bin(o, ra.int.ty, a.v, b.v);
+        wrong = try l.overflows(op, ra.int, a.v, b.v, r);
+        value = .{ .v = r };
+    } else if (ra == .int and rb == .int and rr == .int and ra.int.bits <= 32 and rb.int.bits <= 32 and rr.int.bits <= 32) {
+        // 64 bits hold every result. The largest product of two unsigned ones has the sign bit
+        // set, but no result of 32 bits is that number.
+        const wide: Lower.Int = .{ .ty = .i64, .bits = 64, .signed = true };
+        const o: ir.Op = switch (op) {
+            .add_expr => .add,
+            .sub_expr => .sub,
+            else => .mul,
+        };
+        const r = try l.bin(o, .i64, try l.toInt(a, ra, wide), try l.toInt(b, rb, wide));
+        const cut = try l.toInt(.{ .v = r }, .{ .int = wide }, rr.int);
+        wrong = try l.cmp(.ne, .i64, r, try l.toInt(.{ .v = cut }, rr, wide));
+        value = .{ .v = cut };
+    } else if (ra == .int and rb == .int and rr == .int) {
+        // The same with 128 bits.
+        const wide: Lower.Int = .{ .ty = .i64, .bits = 128, .signed = true };
+        const w: Rep = .{ .wide = wide };
+        const wa = (try l.convert(a, ra, w)).pair;
+        const wb = (try l.convert(b, rb, w)).pair;
+        const r = try l.wideArith(op, wide, wa, wb);
+        const cut = try l.toInt(.{ .pair = r }, w, rr.int);
+        const again = try l.convert(.{ .v = cut }, rr, w);
+        wrong = try l.compare(.not_equal_expr, w, .{ .pair = r }, again);
+        value = .{ .v = cut };
+    } else if (ra == .wide and std.meta.eql(ra, rb) and std.meta.eql(ra, rr) and ra.wide.bits == 128 and op != .mul_expr) {
+        const i = ra.wide;
+        const r = try l.wideArith(op, i, a.pair, b.pair);
+        if (i.signed) {
+            const half: Lower.Int = .{ .ty = .i64, .bits = 64, .signed = true };
+            wrong = try l.overflows(op, half, a.pair[1], b.pair[1], r[1]);
+        } else wrong = if (op == .add_expr)
+            try l.compare(.less_than_expr, ra, .{ .pair = r }, a)
+        else
+            try l.compare(.less_than_expr, ra, a, b);
+        value = .{ .pair = r };
+    } else return l.no(node, "overflow checks with these types");
+    try l.write(qr, p, value);
+    return result(l, x.qt, wrong, .i8);
+}
+
+// Floating point.
+
+fn floatConstant(l: *Lower, rep: Rep, x: f128) Error!Value {
+    var b: [16]u8 = @splat(0);
+    switch (rep) {
+        .flt => |t| return .{ .v = try l.floatCon(t, if (t == .f32) @as(u32, @bitCast(@as(f32, @floatCast(x)))) else @bitCast(@as(f64, @floatCast(x)))) },
+        .x87 => std.mem.writeInt(u80, b[0..10], @bitCast(@as(f80, @floatCast(x))), .little),
+        .quad => std.mem.writeInt(u128, &b, @bitCast(x), .little),
+        else => return error.Unsupported,
+    }
+    return .{ .at = .{ .p = try l.add(.{ .op = .sym, .ty = .i64, .aux = try l.m.constant(&b, 16) }) } };
+}
+/// The smallest number that is not subnormal.
+fn smallest(rep: Rep) f128 {
+    return switch (rep) {
+        .flt => |t| if (t == .f32) std.math.floatMin(f32) else std.math.floatMin(f64),
+        .x87 => std.math.floatMin(f80),
+        else => std.math.floatMin(f128),
+    };
+}
+fn magnitude(l: *Lower, rep: Rep, v: Value) Error!Value {
+    switch (rep) {
+        .flt => |t| return .{ .v = try l.un(.fabs, t, v.v) },
+        .x87, .quad => {
+            const t = try l.temp(16, 16);
+            try l.copy(t, v.at, 16);
+            const top = Lower.at(t, if (rep == .x87) 9 else 15);
+            try l.store(.i8, top, try l.binc(.@"and", .i8, try l.load(.i8, top, false), 0x7f), false);
+            return .{ .at = t };
+        },
+        else => return error.Unsupported,
+    }
+}
+/// The byte with the sign.
+fn signByte(l: *Lower, rep: Rep, v: Value) Error!V {
+    switch (rep) {
+        .flt => |t| {
+            const i: Ty = .int(t.size());
+            return l.conv(.trunc, .i8, i, try l.binc(.shr, i, try l.conv(.bitcast, i, t, v.v), t.bits() - 8));
+        },
+        .half => return l.conv(.trunc, .i8, .i16, try l.binc(.shr, .i16, v.v, 8)),
+        .x87, .quad => return l.load(.i8, Lower.at(v.at, if (rep == .x87) 9 else 15), false),
+        else => return error.Unsupported,
+    }
+}
+
+fn floats(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Error!?Value {
+    const args = x.args;
+    const qt = x.qt;
+    if (stem(name, "nans") or stem(name, "nan") or stem(name, "inf") or stem(name, "huge_val")) {
+        const r = l.repOf(qt);
+        if (!starts(u8, name, "nan")) return try floatConstant(l, r, std.math.inf(f128));
+        if (!starts(u8, name, "nans") or name.len == 3) return try floatConstant(l, r, std.math.nan(f128));
+        // Signaling: the bit below the exponent is 0 and another one is 1.
+        switch (r) {
+            .flt => |t| return .{ .v = try l.floatCon(t, if (t == .f32) 0x7fa0_0000 else 0x7ff4_0000_0000_0000) },
+            .x87 => return .{ .at = .{ .p = try l.add(.{ .op = .sym, .ty = .i64, .aux = try l.m.constant(&.{ 0, 0, 0, 0, 0, 0, 0, 0xa0, 0xff, 0x7f, 0, 0, 0, 0, 0, 0 }, 16) }) } },
+            .quad => return .{ .at = .{ .p = try l.add(.{ .op = .sym, .ty = .i64, .aux = try l.m.constant(&.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0xff, 0x7f }, 16) }) } },
+            else => return l.no(node, name),
+        }
+    }
+    if (stem(name, "fabs")) {
+        const r = l.repOf(qt);
+        return try magnitude(l, r, try l.expr(args[0]));
+    }
+    if (stem(name, "copysign")) {
+        const r = l.repOf(qt);
+        const a = try l.expr(args[0]);
+        const b = try l.expr(args[1]);
+        switch (r) {
+            .flt => |t| {
+                const i: Ty = .int(t.size());
+                const top = try l.con(i, @as(i64, std.math.minInt(i64)) >> @intCast(64 - t.bits()));
+                const sign = try l.bin(.@"and", i, try l.conv(.bitcast, i, t, b.v), top);
+                const rest = try l.bin(.@"and", i, try l.conv(.bitcast, i, t, a.v), try l.un(.not, i, top));
+                return .{ .v = try l.conv(.bitcast, t, i, try l.bin(.@"or", i, rest, sign)) };
+            },
+            .x87, .quad => {
+                const m = (try magnitude(l, r, a)).at;
+                const top = Lower.at(m, if (r == .x87) 9 else 15);
+                const sign = try l.binc(.@"and", .i8, try signByte(l, r, b), 0x80);
+                try l.store(.i8, top, try l.bin(.@"or", .i8, try l.load(.i8, top, false), sign), false);
+                return .{ .at = m };
+            },
+            else => return l.no(node, name),
+        }
+    }
+    if (eql(u8, name, "complex")) {
+        const c = l.complexOf(qt) orelse return l.no(node, name);
+        const a = try l.expr(args[0]);
+        return try l.join(c, a, try l.expr(args[1]));
+    }
+    if (stem(name, "signbit")) {
+        const b = try signByte(l, l.repOf(args[0].qt(l.tree)), try l.expr(args[0]));
+        return try result(l, qt, try l.binc(.shr, .i8, b, 7), .i8);
+    }
+    const one = is(name, &.{ "isnan", "isinf", "isfinite", "isnormal", "isinf_sign", "issubnormal", "iszero", "fpclassify", "isnanf", "isnanl", "isinff", "isinfl", "finite", "finitef", "finitel" });
+    if (one) {
+        const arg = args[args.len - 1];
+        const r = l.repOf(arg.qt(l.tree));
+        switch (r) {
+            .flt, .x87, .quad => {},
+            else => return l.no(node, "this builtin with this type"),
+        }
+        const v = try l.expr(arg);
+        if (starts(u8, name, "isnan")) return try result(l, qt, try l.compare(.not_equal_expr, r, v, v), .i8);
+        const m = try magnitude(l, r, v);
+        const inf = try floatConstant(l, r, std.math.inf(f128));
+        const infinite = try l.compare(.equal_expr, r, m, inf);
+        if (eql(u8, name, "isinf_sign")) {
+            const neg = try l.cmpc(.slt, .i8, try signByte(l, r, v), 0);
+            const s = try l.sel(.i32, neg, try l.con(.i32, -1), try l.con(.i32, 1));
+            return .{ .v = try l.sel(.i32, infinite, s, try l.con(.i32, 0)) };
+        }
+        if (starts(u8, name, "isinf")) return try result(l, qt, infinite, .i8);
+        const finite = try l.compare(.less_than_expr, r, m, inf);
+        if (eql(u8, name, "isfinite") or starts(u8, name, "finite")) return try result(l, qt, finite, .i8);
+        const zero = try l.compare(.equal_expr, r, m, try floatConstant(l, r, 0));
+        if (eql(u8, name, "iszero")) return try result(l, qt, zero, .i8);
+        const big = try l.compare(.greater_than_equal_expr, r, m, try floatConstant(l, r, smallest(r)));
+        const normal = try l.bin(.@"and", .i8, big, finite);
+        if (eql(u8, name, "isnormal")) return try result(l, qt, normal, .i8);
+        if (eql(u8, name, "issubnormal")) {
+            const small = try l.compare(.less_than_expr, r, m, try floatConstant(l, r, smallest(r)));
+            return try result(l, qt, try l.bin(.@"and", .i8, small, try l.binc(.xor, .i8, zero, 1)), .i8);
+        }
+        // nan, infinite, normal, subnormal, zero, value
+        if (args.len != 6) return l.no(node, name);
+        var k: [5]V = undefined;
+        for (&k, args[0..5]) |*to, n| to.* = (try l.expr(n)).v;
+        const small = try l.sel(.i32, zero, k[4], k[3]);
+        const some = try l.sel(.i32, normal, k[2], small);
+        const known = try l.sel(.i32, infinite, k[1], some);
+        return .{ .v = try l.sel(.i32, try l.compare(.not_equal_expr, r, v, v), k[0], known) };
+    }
+    if (is(name, &.{ "isgreater", "isgreaterequal", "isless", "islessequal", "islessgreater", "isunordered" })) {
+        const r0 = l.repOf(args[0].qt(l.tree));
+        const r1 = l.repOf(args[1].qt(l.tree));
+        const r: Rep = if (r0 == .quad or r1 == .quad) .quad else if (r0 == .x87 or r1 == .x87) .x87 else .{ .flt = .f64 };
+        const a = try l.convert(try l.expr(args[0]), r0, r);
+        const b = try l.convert(try l.expr(args[1]), r1, r);
+        const c = if (eql(u8, name, "isunordered"))
+            try l.bin(.@"or", .i8, try l.compare(.not_equal_expr, r, a, a), try l.compare(.not_equal_expr, r, b, b))
+        else if (eql(u8, name, "islessgreater"))
+            try l.bin(.@"or", .i8, try l.compare(.less_than_expr, r, a, b), try l.compare(.greater_than_expr, r, a, b))
+        else
+            try l.compare(if (eql(u8, name, "isgreater")) .greater_than_expr else if (eql(u8, name, "isgreaterequal")) .greater_than_equal_expr else if (eql(u8, name, "isless")) .less_than_expr else .less_than_equal_expr, r, a, b);
+        return try result(l, qt, c, .i8);
+    }
+    return null;
+}
+
+// Variable arguments.
+
+/// Where the `va_list` is. It comes as an argument would: an array as a pointer, the others as
+/// their value, of which the object is wanted.
+fn listOf(l: *Lower, node0: Node.Index) Error!Ref {
+    var node = node0;
+    while (true) switch (node.get(l.tree)) {
+        .paren_expr => |x| node = x.operand,
+        .cast => |c| switch (c.kind) {
+            .no_op, .bitcast => node = c.operand,
+            .array_to_pointer => return (try l.lval(c.operand)).ref,
+            .lval_to_rval => {
+                // System V: a parameter of this type is a pointer already.
+                if (l.m.abi == .sysv) break;
+                return (try l.lval(c.operand)).ref;
+            },
+            else => break,
+        },
+        else => break,
+    };
+    if (l.m.abi == .sysv and l.repOf(node.qt(l.tree)) == .int) return .{ .p = (try l.expr(node)).v };
+    return (try l.lval(node)).ref;
+}
+
+fn vaStart(l: *Lower, node: Node.Index, list: Node.Index) Error!void {
+    const va = l.va;
+    if (!va.on) return l.no(node, "va_start in a function without variable arguments");
+    if (l.abi != l.m.abi) return l.no(node, "va_start with the calling convention of another system");
+    const p = try listOf(l, list);
+    const stack = try l.vaStack();
+    switch (l.abi) {
+        .sysv => {
+            try l.store(.i32, p, try l.con(.i32, 8 * @as(i64, va.gp)), false);
+            try l.store(.i32, Lower.at(p, 4), try l.con(.i32, 48 + 16 * @as(i64, va.sse)), false);
+            try l.store(.i64, Lower.at(p, 8), stack, false);
+            try l.store(.i64, Lower.at(p, 16), (try l.slotRef(va.area)).p, false);
+        },
+        .aapcs64 => {
+            const area = (try l.slotRef(va.area)).p;
+            try l.store(.i64, p, stack, false);
+            try l.store(.i64, Lower.at(p, 8), try l.binc(.add, .i64, area, 64), false);
+            try l.store(.i64, Lower.at(p, 16), try l.binc(.add, .i64, area, 64 + 128), false);
+            try l.store(.i32, Lower.at(p, 24), try l.con(.i32, -8 * (8 - @as(i64, @min(8, va.gp)))), false);
+            try l.store(.i32, Lower.at(p, 28), try l.con(.i32, -16 * (8 - @as(i64, @min(8, va.sse)))), false);
+        },
+        .win64, .apple_arm64, .win_arm64 => try l.store(.i64, p, stack, false),
+    }
+}
+
+fn vaArg(l: *Lower, node: Node.Index, list: Node.Index, qt: QualType) Error!Value {
+    const t = try l.abiType(qt);
+    const p = try listOf(l, list);
+    if (t.size == 0) return if (l.repOf(qt) == .none) .none else .{ .at = try l.temp(1, 1) };
+    const abi = l.m.abi;
+    var s: cabi.State = .init(abi, abi != .sysv and abi != .aapcs64);
+    const pass = s.arg(t, abi != .apple_arm64);
+    const plain = qt.unqualified();
+    switch (abi) {
+        .win64, .apple_arm64, .win_arm64 => {
+            var cur = try l.load(.i64, p, false);
+            const by_ref = pass.kind == .pointer;
+            if (!by_ref and t.alignment > 8 and abi != .win64) cur = try l.binc(.@"and", .i64, try l.binc(.add, .i64, cur, 15), -16);
+            const size = if (by_ref or abi == .win64) 8 else std.mem.alignForward(u32, t.size, 8);
+            try l.store(.i64, p, try l.binc(.add, .i64, cur, size), false);
+            if (by_ref) cur = try l.load(.i64, .{ .p = cur }, false);
+            return private(l, plain, .{ .p = cur });
+        },
+        .sysv => {
+            var ng: u32 = 0;
+            var nx: u32 = 0;
+            if (pass.kind == .parts) for (pass.slice()) |part| {
+                if (@as(Loc, @bitCast(part.loc)).kind == .gp) ng += 1 else nx += 1;
+            };
+            if (pass.kind != .parts) return private(l, plain, .{ .p = try overflowArea(l, Lower.at(p, 8), t) });
+            const tmp = try l.newSlot(16, 16);
+            const regs = try l.newBlock();
+            const mem = try l.newBlock();
+            const end = try l.newBlock();
+            const gp = try l.load(.i32, p, false);
+            const fp = try l.load(.i32, Lower.at(p, 4), false);
+            var ok = try l.con(.i8, 1);
+            if (ng != 0) ok = try l.cmpc(.ule, .i32, gp, 48 - 8 * @as(i64, ng));
+            if (nx != 0) {
+                const c = try l.cmpc(.ule, .i32, fp, 176 - 16 * @as(i64, nx));
+                ok = if (ng != 0) try l.bin(.@"and", .i8, ok, c) else c;
+            }
+            try l.branch(ok, regs, mem, 0);
+            l.cur = regs;
+            const area = try l.load(.i64, Lower.at(p, 16), false);
+            const g = try l.bin(.add, .i64, area, try l.conv(.zext, .i64, .i32, gp));
+            const f = try l.bin(.add, .i64, area, try l.conv(.zext, .i64, .i32, fp));
+            var ig: i64 = 0;
+            var ix: i64 = 0;
+            for (pass.slice()) |part| {
+                const to = Lower.at(try l.slotRef(tmp), part.off);
+                if (@as(Loc, @bitCast(part.loc)).kind == .gp) {
+                    try l.store(.i64, to, try l.load(.i64, .{ .p = g, .off = 8 * ig }, false), false);
+                    ig += 1;
+                } else {
+                    const ty: Ty = if (part.size == 16) .v2i64 else .i64;
+                    try l.store(ty, to, try l.load(ty, .{ .p = f, .off = 16 * ix }, false), false);
+                    ix += 1;
+                }
+            }
+            if (ng != 0) try l.store(.i32, p, try l.binc(.add, .i32, gp, 8 * ig), false);
+            if (nx != 0) try l.store(.i32, Lower.at(p, 4), try l.binc(.add, .i32, fp, 16 * ix), false);
+            try l.enter(end);
+            l.cur = mem;
+            const from = try overflowArea(l, Lower.at(p, 8), t);
+            try l.copy(try l.slotRef(tmp), .{ .p = from }, t.size);
+            try l.enter(end);
+            return l.read(plain, try l.slotRef(tmp));
+        },
+        .aapcs64 => {
+            const by_ref = pass.kind == .pointer;
+            if (pass.kind != .parts and !by_ref) return l.no(node, "this type of argument");
+            const sse = @as(Loc, @bitCast(pass.parts[0].loc)).kind == .sse;
+            const place = try l.newSlot(8, 8);
+            const tmp = try l.newSlot(@max(16, t.size), 16);
+            const offs = Lower.at(p, if (sse) 28 else 24);
+            const maybe = try l.newBlock();
+            const regs = try l.newBlock();
+            const mem = try l.newBlock();
+            const end = try l.newBlock();
+            var off = try l.load(.i32, offs, false);
+            try l.branch(try l.cmpc(.sge, .i32, off, 0), mem, maybe, 0);
+            l.cur = maybe;
+            if (!sse and !by_ref and t.alignment >= 16) off = try l.binc(.@"and", .i32, try l.binc(.add, .i32, off, 15), -16);
+            const next = try l.binc(.add, .i32, off, if (sse) 16 * @as(i64, pass.n) else 8 * @as(i64, pass.n));
+            try l.store(.i32, offs, next, false);
+            try l.branch(try l.cmpc(.sgt, .i32, next, 0), mem, regs, 0);
+            l.cur = regs;
+            const top = try l.load(.i64, Lower.at(p, if (sse) 16 else 8), false);
+            const at = try l.bin(.add, .i64, top, try l.conv(.sext, .i64, .i32, off));
+            if (sse and pass.n > 1) {
+                // Each in a register of its own.
+                for (pass.slice(), 0..) |part, i| {
+                    const ty: Ty = if (part.size == 16) .v2i64 else .int(part.size);
+                    try l.store(ty, Lower.at(try l.slotRef(tmp), part.off), try l.load(ty, .{ .p = at, .off = 16 * @as(i64, @intCast(i)) }, false), false);
+                }
+                try l.store(.i64, try l.slotRef(place), (try l.slotRef(tmp)).p, false);
+            } else try l.store(.i64, try l.slotRef(place), at, false);
+            try l.enter(end);
+            l.cur = mem;
+            const st: cabi.Type = if (by_ref) .{ .size = 8, .alignment = 8, .leaves = &.{} } else t;
+            try l.store(.i64, try l.slotRef(place), try overflowArea(l, p, st), false);
+            try l.enter(end);
+            var from = try l.load(.i64, try l.slotRef(place), false);
+            if (by_ref) from = try l.load(.i64, .{ .p = from }, false);
+            return private(l, plain, .{ .p = from });
+        },
+    }
+}
+/// The next argument on the stack, by the pointer at `p`, which moves on.
+fn overflowArea(l: *Lower, p: Ref, t: cabi.Type) Error!V {
+    var cur = try l.load(.i64, p, false);
+    if (t.alignment > 8) cur = try l.binc(.@"and", .i64, try l.binc(.add, .i64, cur, 15), -16);
+    try l.store(.i64, p, try l.binc(.add, .i64, cur, std.mem.alignForward(u32, t.size, 8)), false);
+    return cur;
+}
+/// A record is copied: the memory it came in belongs to nobody for long.
+fn private(l: *Lower, qt: QualType, r: Ref) Error!Value {
+    if (!l.repOf(qt).isMem()) return l.read(qt, r);
+    const t = try l.tempFor(qt);
+    try l.copy(t, r, qt.sizeof(l.comp));
+    return .{ .at = t };
+}
+
+// Atomics.
+
+/// What a pointer argument points at, without _Atomic and qualifiers.
+fn objectOf(l: *Lower, node: Node.Index) Error!QualType {
+    const p = node.qt(l.tree).get(l.comp, .pointer) orelse return l.no(node, "an atomic operation on this type");
+    return l.bare(p.child).unqualified();
+}
+fn sizeType(l: *Lower, node: Node.Index, qt: QualType) Error!Ty {
+    const n = qt.sizeofOrNull(l.comp) orelse 0;
+    return switch (n) {
+        1, 2, 4, 8 => .int(@intCast(n)),
+        else => l.no(node, "atomic operations on objects of this size"),
+    };
+}
+/// An argument as the bits of the object's type.
+fn operand(l: *Lower, node: Node.Index, qt: QualType, t: Ty) Error!V {
+    const from = l.repOf(node.qt(l.tree));
+    const to = l.repOf(qt);
+    var v = try l.expr(node);
+    if (!(from == .mem and to == .mem)) v = try l.convert(v, from, to);
+    return l.toBits(qt, t, v);
+}
+
+const Rmw = enum { swap, add, sub, @"and", @"or", xor, nand };
+
+fn combine(l: *Lower, op: Rmw, t: Ty, a: V, b: V) Error!V {
+    return switch (op) {
+        .swap => b,
+        .add => l.bin(.add, t, a, b),
+        .sub => l.bin(.sub, t, a, b),
+        .@"and" => l.bin(.@"and", t, a, b),
+        .@"or" => l.bin(.@"or", t, a, b),
+        .xor => l.bin(.xor, t, a, b),
+        .nand => l.un(.not, t, try l.bin(.@"and", t, a, b)),
+    };
+}
+/// Gives the old value.
+fn modify(l: *Lower, op: Rmw, t: Ty, p: V, v: V) Error!V {
+    switch (op) {
+        .swap => return l.add(.{ .op = .swap, .ty = t, .a = p, .c = v, .flags = .{ .ordered = true } }),
+        .add => return l.add(.{ .op = .fetchadd, .ty = t, .a = p, .c = v, .flags = .{ .ordered = true } }),
+        .sub => return l.add(.{ .op = .fetchadd, .ty = t, .a = p, .c = try l.un(.neg, t, v), .flags = .{ .ordered = true } }),
+        else => {},
+    }
+    const slot = try l.newSlot(8, 8);
+    try l.store(t, try l.slotRef(slot), try l.atomicLoadBits(t, .{ .p = p }), false);
+    const head = try l.newBlock();
+    const end = try l.newBlock();
+    try l.enter(head);
+    const old = try l.load(t, try l.slotRef(slot), false);
+    const new = try combine(l, op, t, old, v);
+    const was = try l.add(.{ .op = .cas, .ty = t, .a = p, .b = new, .c = old, .flags = .{ .ordered = true } });
+    try l.store(t, try l.slotRef(slot), was, false);
+    try l.branch(try l.cmp(.eq, t, was, old), end, head, 2);
+    l.cur = end;
+    return l.load(t, try l.slotRef(slot), false);
+}
+fn operation(name: []const u8) ?Rmw {
+    inline for (.{ "add", "sub", "and", "or", "xor", "nand" }) |x| if (eql(u8, name, x)) return @field(Rmw, x);
+    return null;
+}
+
+/// Compares with `*expected`, stores there what was found if it is something else.
+fn exchangeIf(l: *Lower, t: Ty, p: V, expected: V, new: V) Error!V {
+    const want = try l.load(t, .{ .p = expected }, false);
+    const was = try l.add(.{ .op = .cas, .ty = t, .a = p, .b = new, .c = want, .flags = .{ .ordered = true } });
+    const ok = try l.cmp(.eq, t, was, want);
+    const differs = try l.newBlock();
+    const end = try l.newBlock();
+    try l.branch(ok, end, differs, 0);
+    l.cur = differs;
+    try l.store(t, .{ .p = expected }, was, false);
+    try l.enter(end);
+    return ok;
+}
+
+fn atomic(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Error!Value {
+    const args = x.args;
+    const qt = x.qt;
+    if (is(name, &.{ "__sync_synchronize", "__atomic_thread_fence", "__c11_atomic_thread_fence", "__atomic_signal_fence", "__c11_atomic_signal_fence" })) {
+        try effects(l, args);
+        _ = try l.add(.{ .op = .fence, .imm = if (std.mem.find(u8, name, "signal") == null) 1 else 0 });
+        return .none;
+    }
+    if (ends(u8, name, "_lock_free")) {
+        const n = l.intConst(args[0]) orelse return l.no(node, "a size that is not constant");
+        return number(l, qt, @intFromBool(n == 1 or n == 2 or n == 4 or n == 8));
+    }
+    if (args.len == 0) return l.no(node, name);
+
+    if (std.mem.cutPrefix(u8, name, "__sync_")) |whole| {
+        // The names with a size do the same: the pointer knows it.
+        var base = whole;
+        for ([_][]const u8{ "_1", "_2", "_4", "_8", "_16" }) |s| if (ends(u8, whole, s)) {
+            base = whole[0 .. whole.len - s.len];
+        };
+        const obj = try objectOf(l, args[0]);
+        const t = try sizeType(l, args[0], obj);
+        const p = (try l.expr(args[0])).v;
+        if (eql(u8, base, "lock_release")) {
+            try l.atomicStoreBits(t, .{ .p = p }, try l.con(t, 0), false);
+            return .none;
+        }
+        if (args.len < 2) return l.no(node, name);
+        const v = try operand(l, args[1], obj, t);
+        if (is(base, &.{ "lock_test_and_set", "swap" })) return l.fromBits(obj, t, try modify(l, .swap, t, p, v));
+        if (is(base, &.{ "bool_compare_and_swap", "val_compare_and_swap" })) {
+            if (args.len < 3) return l.no(node, name);
+            const new = try operand(l, args[2], obj, t);
+            const was = try l.add(.{ .op = .cas, .ty = t, .a = p, .b = new, .c = v, .flags = .{ .ordered = true } });
+            if (base[0] == 'b') return result(l, qt, try l.cmp(.eq, t, was, v), .i8);
+            return l.fromBits(obj, t, was);
+        }
+        return fetch(l, node, name, base, t, obj, p, v);
+    }
+
+    const c11 = starts(u8, name, "__c11_atomic_");
+    const base = name[if (c11) "__c11_atomic_".len else "__atomic_".len..];
+    if (is(base, &.{ "test_and_set", "clear" })) {
+        const p = (try l.expr(args[0])).v;
+        if (base[0] == 'c') {
+            try l.atomicStoreBits(.i8, .{ .p = p }, try l.con(.i8, 0), true);
+            return .none;
+        }
+        return result(l, qt, try l.cmpc(.ne, .i8, try modify(l, .swap, .i8, p, try l.con(.i8, 1)), 0), .i8);
+    }
+    const obj = try objectOf(l, args[0]);
+    const t = try sizeType(l, args[0], obj);
+    const p = (try l.expr(args[0])).v;
+    if (eql(u8, base, "init")) {
+        try l.store(t, .{ .p = p }, try operand(l, args[1], obj, t), false);
+        return .none;
+    }
+    if (eql(u8, base, "load_n") or (c11 and eql(u8, base, "load"))) return l.fromBits(obj, t, try l.atomicLoadBits(t, .{ .p = p }));
+    if (args.len < 2) return l.no(node, name);
+    if (eql(u8, base, "load")) {
+        const to = (try l.expr(args[1])).v;
+        try l.store(t, .{ .p = to }, try l.atomicLoadBits(t, .{ .p = p }), false);
+        return .none;
+    }
+    if (eql(u8, base, "store_n") or (c11 and eql(u8, base, "store"))) {
+        // Relaxed and release (0 and 3) need no fence behind them.
+        const order = if (args.len > 2) l.intConst(args[2]) orelse 5 else 5;
+        try l.atomicStoreBits(t, .{ .p = p }, try operand(l, args[1], obj, t), order != 0 and order != 3);
+        return .none;
+    }
+    if (eql(u8, base, "store")) {
+        const from = (try l.expr(args[1])).v;
+        try l.atomicStoreBits(t, .{ .p = p }, try l.load(t, .{ .p = from }, false), true);
+        return .none;
+    }
+    if (eql(u8, base, "exchange_n") or (c11 and eql(u8, base, "exchange"))) {
+        return l.fromBits(obj, t, try modify(l, .swap, t, p, try operand(l, args[1], obj, t)));
+    }
+    if (eql(u8, base, "exchange") and args.len >= 3) {
+        const from = (try l.expr(args[1])).v;
+        const to = (try l.expr(args[2])).v;
+        try l.store(t, .{ .p = to }, try modify(l, .swap, t, p, try l.load(t, .{ .p = from }, false)), false);
+        return .none;
+    }
+    if (starts(u8, base, "compare_exchange") and args.len >= 3) {
+        const expected = (try l.expr(args[1])).v;
+        const new = if (c11 or ends(u8, base, "_n")) try operand(l, args[2], obj, t) else try l.load(t, .{ .p = (try l.expr(args[2])).v }, false);
+        return result(l, qt, try exchangeIf(l, t, p, expected, new), .i8);
+    }
+    if (l.repOf(obj) != .int) return l.no(node, "atomic arithmetic on this type");
+    var v: V = undefined;
+    if (obj.get(l.comp, .pointer)) |ptr| {
+        v = try l.toInt(try l.expr(args[1]), l.repOf(args[1].qt(l.tree)), .{ .ty = .i64, .bits = 64, .signed = true });
+        // C11 counts objects, GCC bytes.
+        if (c11) v = try l.bin(.mul, .i64, v, try l.sizeOf(ptr.child));
+    } else v = try operand(l, args[1], obj, t);
+    return fetch(l, node, name, base, t, obj, p, v);
+}
+
+/// `fetch_and_add`, `fetch_add` (the old value) and `add_and_fetch`, `add_fetch` (the new one).
+fn fetch(l: *Lower, node: Node.Index, name: []const u8, base: []const u8, t: Ty, obj: QualType, p: V, v: V) Error!Value {
+    if (std.mem.cutPrefix(u8, base, "fetch_and_") orelse std.mem.cutPrefix(u8, base, "fetch_")) |what| {
+        // `fetch_and` itself was cut from `fetch_and_and` only where another word follows.
+        const op = operation(what) orelse return l.no(node, name);
+        return l.fromBits(obj, t, try modify(l, op, t, p, v));
+    }
+    if (std.mem.cutSuffix(u8, base, "_and_fetch") orelse std.mem.cutSuffix(u8, base, "_fetch")) |what| {
+        const op = operation(what) orelse return l.no(node, name);
+        return l.fromBits(obj, t, try combine(l, op, t, try modify(l, op, t, p, v), v));
+    }
+    return l.no(node, name);
+}
