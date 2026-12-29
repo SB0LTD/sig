@@ -1402,7 +1402,8 @@ fn callManyFloats(l: *Lower, sym: u32, tgt: V, r: *const cabi.Pass, rt: cabi.Typ
     const t = try l.temp(32, 16);
     var o = o0;
     if (!wide) {
-        // Another function gives r4 back.
+        // Another function gives r4 back; nothing else may be in it.
+        o.gp |= 1 << 4;
         try list.append(l.arena, .{ try l.addr(t), Loc.gp(4) });
         try text.print(l.arena, "\tvstmia r4, {{d0-d{d}}}\n", .{(rt.size + 7) / 8 - 1});
         _ = try l.blob(text.items, list.items, o);
