@@ -86,7 +86,6 @@ pub const File = union(enum) {
 
     pub fn markLive(file: File, elf_file: *Elf) void {
         switch (file) {
-            .linker_defined => {},
             inline else => |x| x.markLive(elf_file),
         }
     }

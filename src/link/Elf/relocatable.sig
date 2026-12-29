@@ -10,6 +10,7 @@ const state_log = std.log.scoped(.link_state);
 const build_options = @import("build_options");
 
 const eh_frame = @import("eh_frame.sig");
+const finish = @import("finish.sig");
 const link = @import("../../link.sig");
 const Archive = @import("Archive.sig");
 const Compilation = @import("../../Compilation.sig");
@@ -194,6 +195,7 @@ pub fn flushObject(elf_file: *Elf, comp: *Compilation) !void {
     try elf_file.writeMergeSections();
     try writeSyntheticSections(elf_file);
     try elf_file.writeShdrTable();
+    try finish.run(elf_file);
     try elf_file.writeElfHeader();
 
     if (diags.hasErrors()) return error.AlreadyReported;

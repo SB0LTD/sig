@@ -37,6 +37,8 @@ pub const DynamicSection = struct {
         if (elf_file.z_now) {
             flags |= elf.DF_BIND_NOW;
         }
+        if (elf_file.z_origin) flags |= elf.DF_ORIGIN;
+        if (elf_file.opts.bind_globals_locally and elf_file.isEffectivelyDynLib()) flags |= elf.DF_SYMBOLIC;
         for (elf_file.got.entries.items) |entry| switch (entry.tag) {
             .gottp => {
                 flags |= elf.DF_STATIC_TLS;
@@ -60,9 +62,8 @@ pub const DynamicSection = struct {
         if (elf_file.base.isExe() and comp.config.pie) {
             flags_1 |= elf.DF_1_PIE;
         }
-        // if (elf_file.z_nodlopen) {
-        //     flags_1 |= elf.DF_1_NOOPEN;
-        // }
+        if (elf_file.z_nodelete) flags_1 |= elf.DF_1_NODELETE;
+        if (elf_file.z_origin) flags_1 |= elf.DF_1_ORIGIN;
         return if (flags_1 > 0) flags_1 else null;
     }
 
@@ -79,7 +80,7 @@ pub const DynamicSection = struct {
         if (elf_file.section_indexes.rela_dyn != null) nentries += 3; // RELA
         if (elf_file.section_indexes.rela_plt != null) nentries += 3; // JMPREL
         if (elf_file.section_indexes.got_plt != null) nentries += 1; // PLTGOT
-        nentries += 1; // HASH
+        if (elf_file.section_indexes.hash != null) nentries += 1; // HASH
         if (elf_file.section_indexes.gnu_hash != null) nentries += 1; // GNU_HASH
         if (elf_file.has_text_reloc) nentries += 1; // TEXTREL
         nentries += 1; // SYMTAB
@@ -88,6 +89,7 @@ pub const DynamicSection = struct {
         nentries += 1; // STRSZ
         if (elf_file.section_indexes.versym != null) nentries += 1; // VERSYM
         if (elf_file.section_indexes.verneed != null) nentries += 2; // VERNEED
+        if (elf_file.section_indexes.verdef != null) nentries += 2; // VERDEF
         if (dt.getFlags(elf_file) != null) nentries += 1; // FLAGS
         if (dt.getFlags1(elf_file) != null) nentries += 1; // FLAGS_1
         if (!elf_file.isEffectivelyDynLib()) nentries += 1; // DEBUG
@@ -107,10 +109,10 @@ pub const DynamicSection = struct {
             try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .SONAME }, .val = off }), .little);
         }
 
-        // RUNPATH
-        // TODO add option in Options to revert to old RPATH tag
+        // RUNPATH, or RPATH with `--disable-new-dtags`
         if (dt.rpath > 0) {
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .RUNPATH }, .val = dt.rpath }), .little);
+            const tag: elf.DT = if (elf_file.opts.new_dtags) .RUNPATH else .RPATH;
+            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = tag }, .val = dt.rpath }), .little);
         }
 
         // INIT
@@ -168,9 +170,8 @@ pub const DynamicSection = struct {
             try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .PLTGOT }, .val = addr }), .little);
         }
 
-        {
-            assert(elf_file.section_indexes.hash != null);
-            const addr = shdrs[elf_file.section_indexes.hash.?].addr;
+        if (elf_file.section_indexes.hash) |shndx| {
+            const addr = shdrs[shndx].addr;
             try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .HASH }, .val = addr }), .little);
         }
 
@@ -216,6 +217,13 @@ pub const DynamicSection = struct {
             }), .little);
         }
 
+        // VERDEF + VERDEFNUM
+        if (elf_file.section_indexes.verdef) |shndx| {
+            const addr = shdrs[shndx].addr;
+            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .VERDEF }, .val = addr }), .little);
+            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .VERDEFNUM }, .val = elf_file.verdef.count() }), .little);
+        }
+
         // FLAGS
         if (dt.getFlags(elf_file)) |flags| {
             try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .FLAGS }, .val = flags }), .little);
@@ -244,6 +252,8 @@ pub const GotSection = struct {
     const Flags = bitpack struct {
         needs_rela: bool = false,
         needs_tlsld: bool = false,
+        /// Code uses the address of the table itself.
+        needs_got_base: bool = false,
     };
 
     const Tag = enum {
@@ -662,6 +672,7 @@ pub const PltSection = struct {
         return switch (cpu_arch) {
             .x86_64 => 32,
             .aarch64 => 8 * @sizeOf(u32),
+            .riscv64, .riscv64be => riscv64.plt_preamble_size,
             else => @panic("TODO implement preambleSize for this cpu arch"),
         };
     }
@@ -670,6 +681,7 @@ pub const PltSection = struct {
         return switch (cpu_arch) {
             .x86_64 => 16,
             .aarch64 => 4 * @sizeOf(u32),
+            .riscv64, .riscv64be => riscv64.plt_entry_size,
             else => @panic("TODO implement entrySize for this cpu arch"),
         };
     }
@@ -679,6 +691,17 @@ pub const PltSection = struct {
         switch (cpu_arch) {
             .x86_64 => try x86_64.write(plt, elf_file, writer),
             .aarch64 => try aarch64.write(plt, elf_file, writer),
+            .riscv64, .riscv64be => {
+                const shdrs = elf_file.sections.items(.shdr);
+                const plt_addr: i64 = @intCast(shdrs[elf_file.section_indexes.plt.?].addr);
+                const got_plt_addr: i64 = @intCast(shdrs[elf_file.section_indexes.got_plt.?].addr);
+                for (try riscv64.pltPreamble(got_plt_addr - plt_addr)) |inst| try writer.writeInt(u32, inst, .little);
+                for (plt.symbols.items) |ref| {
+                    const sym = elf_file.symbol(ref).?;
+                    const disp = @as(i64, @intCast(sym.gotPltAddress(elf_file))) - @as(i64, @intCast(sym.pltAddress(elf_file)));
+                    for (try riscv64.pltEntry(disp)) |inst| try writer.writeInt(u32, inst, .little);
+                }
+            },
             else => return error.UnsupportedCpuArch,
         }
     }
@@ -910,6 +933,7 @@ pub const PltGotSection = struct {
         return switch (cpu_arch) {
             .x86_64 => 16,
             .aarch64 => 4 * @sizeOf(u32),
+            .riscv64, .riscv64be => riscv64.plt_entry_size,
             else => @panic("TODO implement PltGotSection.entrySize for this arch"),
         };
     }
@@ -919,6 +943,11 @@ pub const PltGotSection = struct {
         switch (cpu_arch) {
             .x86_64 => try x86_64.write(plt_got, elf_file, writer),
             .aarch64 => try aarch64.write(plt_got, elf_file, writer),
+            .riscv64, .riscv64be => for (plt_got.symbols.items) |ref| {
+                const sym = elf_file.symbol(ref).?;
+                const disp = @as(i64, @intCast(sym.gotAddress(elf_file))) - @as(i64, @intCast(sym.pltGotAddress(elf_file)));
+                for (try riscv64.pltEntry(disp)) |inst| try writer.writeInt(u32, inst, .little);
+            },
             else => return error.UnsupportedCpuArch,
         }
     }
@@ -1081,6 +1110,8 @@ pub const DynsymSection = struct {
         ref: Elf.Ref,
         /// Offset into .dynstrtab
         off: u32,
+        /// `GnuHashSection.hasher` of the name.
+        hash: u32,
     };
 
     pub fn deinit(dynsym: *DynsymSection, allocator: Allocator) void {
@@ -1094,8 +1125,15 @@ pub const DynsymSection = struct {
         const sym = elf_file.symbol(ref).?;
         sym.flags.has_dynamic = true;
         sym.addExtra(.{ .dynamic = index }, elf_file);
-        const off = try elf_file.insertDynString(sym.name(elf_file));
-        try dynsym.entries.append(gpa, .{ .ref = ref, .off = off });
+        const name = sym.name(elf_file);
+        // Versions are kept in their own sections.
+        const base_name = if (versions.VersionedName.parse(name)) |versioned| versioned.base else name;
+        const off = try elf_file.insertDynString(base_name);
+        try dynsym.entries.append(gpa, .{
+            .ref = ref,
+            .off = off,
+            .hash = GnuHashSection.hasher(elf_file.getDynString(off)),
+        });
     }
 
     pub fn sort(dynsym: *DynsymSection, elf_file: *Elf) void {
@@ -1108,10 +1146,9 @@ pub const DynsymSection = struct {
                     return rhs_sym.flags.@"export";
                 }
 
-                // TODO cache hash values
                 const nbuckets = ctx.gnu_hash.num_buckets;
-                const lhs_hash = GnuHashSection.hasher(lhs_sym.name(ctx)) % nbuckets;
-                const rhs_hash = GnuHashSection.hasher(rhs_sym.name(ctx)) % nbuckets;
+                const lhs_hash = lhs.hash % nbuckets;
+                const rhs_hash = rhs.hash % nbuckets;
 
                 if (lhs_hash == rhs_hash)
                     return lhs_sym.extra(ctx).dynamic < rhs_sym.extra(ctx).dynamic;
@@ -1165,8 +1202,6 @@ pub const HashSection = struct {
     }
 
     pub fn generate(hs: *HashSection, elf_file: *Elf) !void {
-        if (elf_file.dynsym.count() == 1) return;
-
         const comp = elf_file.base.comp;
         const gpa = comp.gpa;
         const nsyms = elf_file.dynsym.count();
@@ -1268,8 +1303,7 @@ pub const GnuHashSection = struct {
         @memset(bloom, 0);
 
         for (exports, 0..) |entry, i| {
-            const sym = elf_file.symbol(entry.ref).?;
-            const h = hasher(sym.name(elf_file));
+            const h = entry.hash;
             hashes[i] = h;
             indices[i] = h % hash.num_buckets;
             const idx = @divTrunc(h, 64) % hash.num_bloom;
@@ -1365,7 +1399,7 @@ pub const VerneedSection = struct {
 
         for (dynsyms, 1..) |entry, i| {
             const symbol = elf_file.symbol(entry.ref).?;
-            if (symbol.flags.import and symbol.version_index.VERSION > elf.Versym.GLOBAL.VERSION) {
+            if (Elf.needsVersion(symbol, elf_file)) {
                 const shared_object = symbol.file(elf_file).?.shared_object;
                 verneed.appendAssumeCapacity(.{
                     .index = i,
@@ -1376,6 +1410,11 @@ pub const VerneedSection = struct {
         }
 
         mem.sort(VersionedSymbol, verneed.items, elf_file, VersionedSymbol.lessThan);
+
+        if (elf_file.version_script) |script| {
+            // Versions that this file defines come first.
+            vern.index.VERSION = @intCast(VersionScript.first_version_index + script.versions.items.len);
+        }
 
         var last = verneed.items[0];
         var last_verneed = try vern.addVerneed(last.soname(elf_file), elf_file);
@@ -1536,3 +1575,6 @@ const Elf = @import("../Elf.sig");
 const File = @import("file.sig").File;
 const SharedObject = @import("SharedObject.sig");
 const Symbol = @import("Symbol.sig");
+const VersionScript = @import("VersionScript.sig");
+const riscv64 = @import("riscv64.sig");
+const versions = @import("versions.sig");

@@ -24,6 +24,7 @@ const Merge = @import("Merge.sig");
 const Symbol = @import("Symbol.sig");
 const Alignment = Atom.Alignment;
 const riscv = @import("../riscv.sig");
+const riscv64 = @import("riscv64.sig");
 
 archive: ?InArchive = null,
 /// Archive files cannot contain subdirectories, so only the basename is needed
@@ -36,6 +37,8 @@ header: ?elf.Elf64.Ehdr = null,
 shdrs: std.ArrayList(elf.Elf64.Shdr) = .empty,
 
 symtab: std.ArrayList(elf.Elf64.Sym) = .empty,
+/// Contents of `SHT_SYMTAB_SHNDX`: the section of every symbol whose `st_shndx` is `SHN_XINDEX`.
+symtab_shndx: std.ArrayList(u32) = .empty,
 strtab: std.ArrayList(u8) = .empty,
 first_global: ?Symbol.Index = null,
 symbols: std.ArrayList(Symbol) = .empty,
@@ -69,6 +72,7 @@ pub fn deinit(self: *Object, gpa: Allocator) void {
     gpa.free(self.path.sub_path);
     self.shdrs.deinit(gpa);
     self.symtab.deinit(gpa);
+    self.symtab_shndx.deinit(gpa);
     self.strtab.deinit(gpa);
     self.symbols.deinit(gpa);
     self.symbols_extra.deinit(gpa);
@@ -147,10 +151,23 @@ pub fn parseCommon(
     }
     try validateEFlags(diags, path, target, self.header.?.flags.int);
 
-    if (self.header.?.shnum == 0) return;
-
     const shoff = math.cast(usize, self.header.?.shoff) orelse return error.Overflow;
-    const shnum = math.cast(usize, self.header.?.shnum) orelse return error.Overflow;
+    if (shoff == 0) return;
+
+    // Files with too many sections for the ELF header keep the numbers in the null section header.
+    var shnum: usize = self.header.?.shnum;
+    var shstrndx: u32 = self.header.?.shstrndx;
+    if (shnum == 0 or shstrndx == elf.SHN_XINDEX) {
+        const null_shdr_buffer = try Elf.preadAllAlloc(gpa, io, handle, offset + shoff, @sizeOf(elf.Elf64.Shdr));
+        defer gpa.free(null_shdr_buffer);
+        const null_shdr = @as(*align(1) const elf.Elf64.Shdr, @ptrCast(null_shdr_buffer)).*;
+        if (shnum == 0) shnum = math.cast(usize, null_shdr.size) orelse return error.Overflow;
+        if (shstrndx == elf.SHN_XINDEX) shstrndx = null_shdr.link;
+    }
+    if (shnum == 0) return;
+    if (shnum > file_size / @sizeOf(elf.Elf64.Shdr) or shstrndx >= shnum) {
+        return diags.failParse(path, "corrupt header: bad section count or section name table", .{});
+    }
     const shsize = shnum * @sizeOf(elf.Elf64.Shdr);
     if (file_size < offset + shoff or file_size < offset + shoff + shsize) {
         return diags.failParse(path, "corrupt header: section header table extends past the end of file", .{});
@@ -169,7 +186,7 @@ pub fn parseCommon(
         }
     }
 
-    const shstrtab = try self.preadShdrContentsAlloc(gpa, io, handle, self.header.?.shstrndx);
+    const shstrtab = try self.preadShdrContentsAlloc(gpa, io, handle, shstrndx);
     defer gpa.free(shstrtab);
     for (self.shdrs.items) |shdr| {
         if (shdr.name >= shstrtab.len) {
@@ -199,12 +216,36 @@ pub fn parseCommon(
         defer gpa.free(strtab);
         try self.strtab.appendSlice(gpa, strtab);
 
+        for (self.shdrs.items, 0..) |xshdr, i| {
+            if (xshdr.type != .SYMTAB_SHNDX or xshdr.link != index) continue;
+            const raw_shndx = try self.preadShdrContentsAlloc(gpa, io, handle, @intCast(i));
+            defer gpa.free(raw_shndx);
+            if (raw_shndx.len != nsyms * @sizeOf(u32)) {
+                return diags.failParse(path, "extended section index table does not match the symbol table", .{});
+            }
+            try self.symtab_shndx.appendUnalignedSlice(gpa, @as([*]align(1) const u32, @ptrCast(raw_shndx.ptr))[0..nsyms]);
+        }
+
+        for (symtab, 0..) |sym, i| {
+            const sym_shndx: u32 = switch (sym.shndx) {
+                elf.SHN_ABS, elf.SHN_COMMON => continue,
+                elf.SHN_XINDEX => if (self.symtab_shndx.items.len == nsyms)
+                    self.symtab_shndx.items[i]
+                else
+                    return diags.failParse(path, "symbol {d} needs a missing extended section index table", .{i}),
+                else => |x| x,
+            };
+            if (sym_shndx >= shdrs.len) {
+                return diags.failParse(path, "symbol {d} is in unknown section 0x{x}", .{ i, sym_shndx });
+            }
+        }
+
         try self.symtab.ensureUnusedCapacity(gpa, symtab.len);
-        for (symtab) |sym| {
+        for (symtab, 0..) |sym, i| {
             const out_sym = self.symtab.addOneAssumeCapacity();
             out_sym.* = sym;
             out_sym.name = if (sym.name == 0 and sym.info.type == elf.STT.SECTION)
-                shdrs[sym.shndx].name
+                shdrs[self.sectionIndex(sym, @intCast(i))].name
             else
                 sym.name + strtab_bias;
         }
@@ -320,7 +361,7 @@ fn initAtoms(
                 const group_info_sym = self.symtab.items[shdr.info];
                 const group_signature = blk: {
                     if (group_info_sym.name == 0 and group_info_sym.info.type == elf.STT.SECTION) {
-                        const sym_shdr = shdrs[group_info_sym.shndx];
+                        const sym_shdr = shdrs[self.sectionIndex(group_info_sym, shdr.info)];
                         break :blk sym_shdr.name;
                     }
                     break :blk group_info_sym.name;
@@ -355,9 +396,8 @@ fn initAtoms(
                 }
             },
 
-            .SYMTAB_SHNDX => @panic("TODO SHT_SYMTAB_SHNDX"),
-
             .NULL,
+            .SYMTAB_SHNDX,
             .REL,
             .RELA,
             .SYMTAB,
@@ -371,8 +411,8 @@ fn initAtoms(
                     const data = try self.preadShdrContentsAlloc(gpa, io, handle, shndx);
                     defer gpa.free(data);
                     const chdr = @as(*align(1) const elf.Elf64.Chdr, @ptrCast(data.ptr)).*;
-                    break :blk .{ chdr.size, Alignment.fromNonzeroByteUnits(chdr.addralign) };
-                } else .{ shdr.size, Alignment.fromNonzeroByteUnits(shdr.addralign) };
+                    break :blk .{ chdr.size, try sectionAlignment(diags, path, chdr.addralign) };
+                } else .{ shdr.size, try sectionAlignment(diags, path, shdr.addralign) };
                 const atom_index = self.addAtomAssumeCapacity(.{
                     .name = shdr.name,
                     .shndx = shndx,
@@ -387,8 +427,14 @@ fn initAtoms(
     // Parse relocs sections if any.
     for (shdrs, 0..) |shdr, i| switch (shdr.type) {
         .REL, .RELA => {
+            if (shdr.info >= shdrs.len) return diags.failParse(path, "corrupt relocation section", .{});
             const atom_index = self.atoms_indexes.items[shdr.info];
             if (self.atom(atom_index)) |atom_ptr| {
+                if (shdr.type == .REL) return diags.failParse(
+                    path,
+                    "section {s} has relocations without addends (SHT_REL), which 64-bit targets do not use",
+                    .{self.getString(shdr.name)},
+                );
                 const relocs = try self.preadRelocsAlloc(gpa, io, handle, @intCast(i));
                 defer gpa.free(relocs);
                 atom_ptr.relocs_section_index = @intCast(i);
@@ -405,11 +451,31 @@ fn initAtoms(
     };
 }
 
+/// Zero and one both mean that there is no constraint.
+fn sectionAlignment(diags: *Diags, path: Path, addralign: u64) error{AlreadyReported}!Alignment {
+    if (addralign == 0) return .@"1";
+    if (!math.isPowerOfTwo(addralign)) {
+        return diags.failParse(path, "corrupt section: alignment {d} is not a power of two", .{addralign});
+    }
+    return Alignment.fromNonzeroByteUnits(addralign);
+}
+
+/// The input section that a symbol is defined in. The symbol must not be absolute or common.
+pub fn sectionIndex(self: *const Object, sym: elf.Elf64.Sym, sym_index: u32) u32 {
+    return if (sym.shndx == elf.SHN_XINDEX) self.symtab_shndx.items[sym_index] else sym.shndx;
+}
+
 fn skipShdr(self: *Object, index: u32, debug_fmt_strip: bool) bool {
     const shdr = self.shdrs.items[index];
     const name = self.getString(shdr.name);
     const ignore = blk: {
-        if (mem.startsWith(u8, name, ".note")) break :blk true;
+        // Marks a non-executable stack, which is what every output gets.
+        if (mem.eql(u8, name, ".note.GNU-stack")) break :blk true;
+        // The linker makes its own build ID.
+        if (mem.eql(u8, name, ".note.gnu.build-id")) break :blk true;
+        // Promises about the whole program (such as `endbr64` at every branch target): the output may
+        // carry one only if every input does. Dropping it keeps those features off.
+        if (mem.eql(u8, name, ".note.gnu.property")) break :blk true;
         if (mem.startsWith(u8, name, ".llvm_addrsig")) break :blk true;
         if (mem.startsWith(u8, name, ".riscv.attributes")) break :blk true; // TODO: riscv attributes
         if (debug_fmt_strip and !shdr.flags.shf.ALLOC and
@@ -443,7 +509,7 @@ fn initSymbols(
         sym_ptr.version_index = if (i >= first_global) default_sym_version else .LOCAL;
         sym_ptr.flags.weak = sym.info.bind == elf.STB.WEAK;
         if (sym.shndx != elf.SHN_ABS and sym.shndx != elf.SHN_COMMON) {
-            sym_ptr.ref = .{ .index = self.atoms_indexes.items[sym.shndx], .file = self.index };
+            sym_ptr.ref = .{ .index = self.atoms_indexes.items[self.sectionIndex(sym, @intCast(i))], .file = self.index };
         }
     }
 }
@@ -509,6 +575,13 @@ fn parseEhFrame(
                     // https://github.com/llvm/llvm-project/blob/b1dd93c6af666442840896e0f30c1506e587b6db/lld/ELF/InputSection.cpp#L506-L526
                     continue;
                 }
+                {
+                    // An FDE whose function is not in a section that we link describes nothing.
+                    const sym_index = self.relocs.items[@intCast(rel_start + rel_range.start)].info.sym;
+                    const sym = self.symtab.items[sym_index];
+                    if (sym.shndx == elf.SHN_ABS or sym.shndx == elf.SHN_COMMON) continue;
+                    if (self.atoms_indexes.items[self.sectionIndex(sym, sym_index)] == 0) continue;
+                }
                 try self.fdes.append(gpa, .{
                     .offset = data_start + rec.offset,
                     .size = rec.size,
@@ -528,9 +601,8 @@ fn parseEhFrame(
         const cie_index = for (self.cies.items[cies_start..], cies_start..) |cie, cie_index| {
             if (cie.offset == cie_ptr) break @as(u32, @intCast(cie_index));
         } else {
-            // TODO convert into an error
             log.debug("{f}: no matching CIE found for FDE at offset {x}", .{ self.fmtPath(), fde.offset });
-            continue;
+            return error.CorruptEhFrame;
         };
         fde.cie_index = cie_index;
     }
@@ -647,7 +719,7 @@ pub fn resolveSymbols(self: *Object, elf_file: *Elf) !void {
 
         if (esym.shndx == elf.SHN_UNDEF) continue;
         if (esym.shndx != elf.SHN_ABS and esym.shndx != elf.SHN_COMMON) {
-            const atom_index = self.atoms_indexes.items[esym.shndx];
+            const atom_index = self.atoms_indexes.items[self.sectionIndex(esym, @intCast(i))];
             const atom_ptr = self.atom(atom_index) orelse continue;
             if (!atom_ptr.alive) continue;
         }
@@ -673,7 +745,9 @@ pub fn claimUnresolved(self: *Object, elf_file: *Elf) void {
         const is_import = blk: {
             if (!elf_file.isEffectivelyDynLib()) break :blk false;
             const vis = esym.other.visibility;
-            if (vis == .HIDDEN) break :blk false;
+            if (vis == .HIDDEN or vis == .INTERNAL) break :blk false;
+            // `-z defs`: the undefined symbol is reported instead of imported.
+            if (elf_file.z_defs and esym.info.bind != elf.STB.WEAK) break :blk false;
             break :blk true;
         };
 
@@ -745,14 +819,14 @@ pub fn markImportsExports(self: *Object, elf_file: *Elf) void {
         const file = sym.file(elf_file).?;
         if (sym.version_index == elf.Versym.LOCAL) continue;
         const vis = sym.elfSym(elf_file).other.visibility;
-        if (vis == .HIDDEN) continue;
+        if (vis == .HIDDEN or vis == .INTERNAL) continue;
         if (file == .shared_object and !sym.isAbs(elf_file)) {
             sym.flags.import = true;
             continue;
         }
         if (file.index() == self.index) {
             sym.flags.@"export" = true;
-            if (elf_file.isEffectivelyDynLib() and vis != .PROTECTED) {
+            if (elf_file.isEffectivelyDynLib() and vis != .PROTECTED and !elf_file.opts.bind_globals_locally) {
                 sym.flags.import = true;
             }
         }
@@ -776,7 +850,7 @@ pub fn checkDuplicates(self: *Object, dupes: anytype, elf_file: *Elf) error{OutO
             esym.shndx == elf.SHN_COMMON) continue;
 
         if (esym.shndx != elf.SHN_ABS) {
-            const atom_index = self.atoms_indexes.items[esym.shndx];
+            const atom_index = self.atoms_indexes.items[self.sectionIndex(esym, @intCast(esym_idx))];
             const atom_ptr = self.atom(atom_index) orelse continue;
             if (!atom_ptr.alive) continue;
         }
@@ -924,7 +998,7 @@ pub fn resolveMergeSubsections(self: *Object, elf_file: *Elf) error{
         const sym = &self.symbols.items[idx];
         if (esym.shndx == elf.SHN_COMMON or esym.shndx == elf.SHN_UNDEF or esym.shndx == elf.SHN_ABS) continue;
 
-        const imsec_index = self.input_merge_sections_indexes.items[esym.shndx];
+        const imsec_index = self.input_merge_sections_indexes.items[self.sectionIndex(esym.*, @intCast(idx))];
         const imsec = self.inputMergeSection(imsec_index) orelse continue;
         if (imsec.offsets.items.len == 0) continue;
         const res = imsec.findSubsection(@intCast(esym.value)) orelse {
@@ -949,7 +1023,7 @@ pub fn resolveMergeSubsections(self: *Object, elf_file: *Elf) error{
             const esym = self.symtab.items[rel.info.sym];
             if (esym.info.type != elf.STT.SECTION) continue;
 
-            const imsec_index = self.input_merge_sections_indexes.items[esym.shndx];
+            const imsec_index = self.input_merge_sections_indexes.items[self.sectionIndex(esym, rel.info.sym)];
             const imsec = self.inputMergeSection(imsec_index) orelse continue;
             if (imsec.offsets.items.len == 0) continue;
             const msec = elf_file.mergeSection(imsec.merge_section_index);
@@ -1010,7 +1084,7 @@ pub fn convertCommonSymbols(self: *Object, elf_file: *Elf) !void {
             .size = sh_size,
             .link = 0,
             .info = 0,
-            .addralign = esym.value,
+            .addralign = @max(1, esym.value),
             .entsize = 0,
         };
 
@@ -1018,7 +1092,7 @@ pub fn convertCommonSymbols(self: *Object, elf_file: *Elf) !void {
             .name = name_offset,
             .shndx = shndx,
             .size = esym.size,
-            .alignment = Alignment.fromNonzeroByteUnits(esym.value),
+            .alignment = Alignment.fromNonzeroByteUnits(@max(1, esym.value)),
         });
         try self.atoms_indexes.append(gpa, atom_index);
 
@@ -1031,6 +1105,8 @@ pub fn convertCommonSymbols(self: *Object, elf_file: *Elf) !void {
 pub fn resolveGroups(self: *Object, elf_file: *Elf, table: anytype) !void {
     const gpa = elf_file.base.comp.gpa;
     for (self.groups.items, 0..) |*g, gi| {
+        // Groups without `GRP_COMDAT` only tie their members together.
+        if (!g.is_comdat) continue;
         const signature = g.signature(elf_file);
         const gop = try table.getOrPut(gpa, signature);
         if (!gop.found_existing) {
@@ -1242,6 +1318,13 @@ pub fn codeDecompressAlloc(self: *Object, elf_file: *Elf, atom_index: Atom.Index
     const data = try self.preadShdrContentsAlloc(gpa, io, handle, atom_ptr.input_section_index);
     defer if (shdr.flags.shf.COMPRESSED) gpa.free(data);
 
+    // `riscv64.alignCode` made the section smaller.
+    if (atom_ptr.size < data.len and !shdr.flags.shf.COMPRESSED and elf_file.getTarget().cpu.arch.isRiscv64()) {
+        defer gpa.free(data);
+        const code = riscv64.removePadding(atom_ptr.relocs(elf_file), data);
+        return gpa.dupe(u8, code);
+    }
+
     if (shdr.flags.shf.COMPRESSED) {
         const chdr = @as(*align(1) const elf.Elf64.Chdr, @ptrCast(data.ptr)).*;
         var compressed_reader: Io.Reader = .fixed(data[@sizeOf(elf.Elf64.Chdr)..]);
@@ -1257,7 +1340,9 @@ pub fn codeDecompressAlloc(self: *Object, elf_file: *Elf, atom_index: Atom.Index
                 var decompress: std.compress.zstd.Decompress = .init(&compressed_reader, &.{}, .{});
                 _ = try decompress.reader.streamRemaining(&aw.writer);
             },
-            else => @panic("TODO unhandled compression scheme"),
+            else => |t| return elf_file.failFile(self.index, "section {s}: unknown compression type {d}", .{
+                self.getString(shdr.name), @backingInt(t),
+            }),
         }
         return aw.toOwnedSlice();
     }
@@ -1349,7 +1434,7 @@ pub fn getString(self: Object, off: u32) [:0]const u8 {
     return mem.sliceTo(@as([*:0]const u8, @ptrCast(self.strtab.items.ptr + off)), 0);
 }
 
-fn addString(self: *Object, gpa: Allocator, str: []const u8) !u32 {
+pub fn addString(self: *Object, gpa: Allocator, str: []const u8) !u32 {
     const off: u32 = @intCast(self.strtab.items.len);
     try self.strtab.ensureUnusedCapacity(gpa, str.len + 1);
     self.strtab.appendSliceAssumeCapacity(str);

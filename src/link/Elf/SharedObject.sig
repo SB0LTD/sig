@@ -84,6 +84,8 @@ pub const Parsed = struct {
     symbols: []const Parsed.Symbol,
 
     verstrings: []const u32,
+    /// Names of the shared objects that this one needs, as offsets in `strtab`.
+    needed: []const u32,
 
     const Symbol = struct {
         mangled_name: u32,
@@ -96,6 +98,7 @@ pub const Parsed = struct {
         gpa.free(p.versyms);
         gpa.free(p.symbols);
         gpa.free(p.verstrings);
+        gpa.free(p.needed);
         p.* = undefined;
     }
 
@@ -312,6 +315,15 @@ pub fn parse(
         });
     }
 
+    var needed: std.ArrayList(u32) = .empty;
+    defer needed.deinit(gpa);
+    for (header.dynamic_table) |entry| {
+        if (entry.tag.dt == .NULL) break;
+        if (entry.tag.dt != .NEEDED) continue;
+        if (entry.val >= strtab.items.len) return error.BadStringTableIndex;
+        try needed.append(gpa, @intCast(entry.val));
+    }
+
     const sections = header.sections;
     header.sections = &.{};
     errdefer gpa.free(sections);
@@ -321,6 +333,7 @@ pub fn parse(
     try nonlocal_versyms.shrinkToLen(gpa);
     try nonlocal_symbols.shrinkToLen(gpa);
     try verstrings.shrinkToLen(gpa);
+    try needed.shrinkToLen(gpa);
 
     return .{
         .sections = sections,
@@ -331,6 +344,7 @@ pub fn parse(
         .versyms = nonlocal_versyms.toOwnedSliceAssert(),
         .symbols = nonlocal_symbols.toOwnedSliceAssert(),
         .verstrings = verstrings.toOwnedSliceAssert(),
+        .needed = needed.toOwnedSliceAssert(),
     };
 }
 
@@ -383,7 +397,25 @@ pub fn markImportExports(self: *SharedObject, elf_file: *Elf) void {
         const ref_sym = elf_file.symbol(ref) orelse continue;
         const ref_file = ref_sym.file(elf_file).?;
         const vis = ref_sym.elfSym(elf_file).other.visibility;
-        if (ref_file != .shared_object and vis != .HIDDEN) ref_sym.flags.@"export" = true;
+        if (ref_file != .shared_object and vis != .HIDDEN and vis != .INTERNAL) ref_sym.flags.@"export" = true;
+    }
+}
+
+/// `--no-allow-shlib-undefined`: reports symbols that this shared object needs and nothing defines.
+/// Without the shared objects that it needs itself nothing can be said about them.
+pub fn reportUndefined(self: *SharedObject, elf_file: *Elf) !void {
+    for (self.parsed.needed) |off| {
+        if (!elf_file.shared_objects.contains(self.getString(off))) return;
+    }
+    const diags = &elf_file.base.comp.link_diags;
+    for (self.parsed.symtab, 0..) |esym, i| {
+        if (i == 0 and esym.name == 0) continue;
+        if (esym.shndx != elf.SHN_UNDEF or esym.info.bind != elf.STB.GLOBAL) continue;
+        if (elf_file.symbol(self.resolveSymbol(@intCast(i), elf_file)) != null) continue;
+        var err = try diags.addErrorWithNotes(2);
+        try err.addMsg("undefined symbol: {s}", .{self.symbols.items[i].name(elf_file)});
+        err.addNote("referenced by {f}", .{@as(Path, self.path)});
+        err.addNote("shared libraries may have undefined symbols with -fallow-shlib-undefined", .{});
     }
 }
 

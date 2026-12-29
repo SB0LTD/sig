@@ -20,6 +20,9 @@ entry_name: ?[]const u8,
 
 ptr_width: PtrWidth,
 
+/// Options of the passes in `Elf/`.
+opts: Options,
+
 /// A list of all input files.
 /// First index is a special "null file". Order is otherwise not observed.
 files: std.MultiArrayList(File.Entry) = .empty,
@@ -36,6 +39,14 @@ shared_objects: std.array_hash_map.String(File.Index) = .empty,
 sections: std.MultiArrayList(Section) = .empty,
 /// File offset into the shdr table.
 shdr_table_offset: ?u64 = null,
+/// Finds an output section by name until `sortShdrs` renumbers the sections. Keyed by the offset of the
+/// name in `shstrtab`.
+section_table: std.hash_map.Custom(
+    u32,
+    u32,
+    std.hash_map.StringIndexContext,
+    std.hash_map.default_max_load_percentage,
+) = .empty,
 
 /// Stored in native-endian format, depending on target endianness needs to be bswapped on read/write.
 /// Same order as in the file.
@@ -62,6 +73,11 @@ dynstrtab: std.ArrayList(u8) = .empty,
 versym: std.ArrayList(elf.Versym) = .empty,
 /// .verneed section
 verneed: VerneedSection = .{},
+/// .gnu.version_d section
+verdef: versions.VerdefSection = .{},
+version_script: ?VersionScript = null,
+/// The names in `version_script` point into it.
+version_script_source: []const u8 = &.{},
 /// .got section
 got: GotSection = .{},
 /// .rela.dyn section
@@ -121,6 +137,8 @@ const SectionIndexes = struct {
     rela_plt: ?u32 = null,
     versym: ?u32 = null,
     verneed: ?u32 = null,
+    verdef: ?u32 = null,
+    build_id: ?u32 = null,
 
     shstrtab: ?u32 = null,
     strtab: ?u32 = null,
@@ -176,6 +194,13 @@ const ProgramHeaderIndexes = struct {
     /// PT.TLS
     /// TODO I think ELF permits multiple TLS segments but for now, assume one per file.
     tls: OptionalProgramHeaderIndex = .none,
+    /// PT.NOTE: the allocated note sections, which tell the kernels of the BSDs what the program is.
+    note: OptionalProgramHeaderIndex = .none,
+    /// PT.GNU_RELRO
+    gnu_relro: OptionalProgramHeaderIndex = .none,
+    openbsd_mutable: OptionalProgramHeaderIndex = .none,
+    openbsd_randomize: OptionalProgramHeaderIndex = .none,
+    openbsd_syscalls: OptionalProgramHeaderIndex = .none,
 };
 
 /// When allocating, the ideal_capacity is calculated by
@@ -214,7 +239,7 @@ pub fn createEmpty(
     // This is the max page size that the target system can run with, aka the ABI page size. Not to
     // be confused with the common page size, which is the page size that's used in practice on most
     // systems.
-    const page_size: u32 = switch (target.cpu.arch) {
+    const page_size: u32 = Options.maxPageSize(options, switch (target.cpu.arch) {
         .bpfel,
         .bpfeb,
         .sparc64,
@@ -258,7 +283,7 @@ pub fn createEmpty(
         .avr,
         => 0x1,
         else => 0x1000,
-    };
+    });
 
     const is_dyn_lib = output_mode == .Lib and link_mode == .dynamic;
     const default_sym_version: elf.Versym = if (is_dyn_lib or comp.config.rdynamic) .GLOBAL else .LOCAL;
@@ -314,6 +339,7 @@ pub fn createEmpty(
         .z_max_page_size = options.z_max_page_size,
         .soname = options.soname,
         .dump_argv_list = .empty,
+        .opts = try .init(arena, comp, options),
     };
     errdefer self.base.destroy();
 
@@ -374,7 +400,7 @@ pub fn createEmpty(
         })).toOptional();
         self.phdr_indexes.table_load = (try self.addPhdr(.{
             .type = .LOAD,
-            .flags = .{ .R = true },
+            .flags = .{ .R = true, .X = self.opts.no_rosegment },
             .@"align" = self.page_size,
             .addr = self.image_base,
             .offset = 0,
@@ -447,6 +473,7 @@ pub fn deinit(self: *Elf) void {
     }
     self.sections.deinit(gpa);
     self.phdrs.deinit(gpa);
+    self.section_table.deinit(gpa);
     self.shstrtab.deinit(gpa);
     self.symtab.deinit(gpa);
     self.strtab.deinit(gpa);
@@ -470,6 +497,9 @@ pub fn deinit(self: *Elf) void {
     self.hash.deinit(gpa);
     self.versym.deinit(gpa);
     self.verneed.deinit(gpa);
+    self.verdef.deinit(gpa);
+    if (self.version_script) |*script| script.deinit(gpa);
+    gpa.free(self.version_script_source);
     self.copy_rel.deinit(gpa);
     self.rela_dyn.deinit(gpa);
     self.rela_plt.deinit(gpa);
@@ -781,6 +811,8 @@ fn flushInner(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id) !void {
     const gpa = comp.gpa;
     const diags = &comp.link_diags;
 
+    try self.opts.check(self);
+
     if (self.zigObjectPtr()) |zig_object| try zig_object.flush(self, tid);
 
     switch (comp.config.output_mode) {
@@ -805,6 +837,9 @@ fn flushInner(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id) !void {
         try object.initSymbols(self);
     }
 
+    try versions.loadScript(self);
+    try versions.prepareNames(self);
+
     // Now, we are ready to resolve the symbols across all input files.
     // We will first resolve the files in the ZigObject, next in the parsed
     // input Object files.
@@ -817,11 +852,19 @@ fn flushInner(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id) !void {
     for (self.objects.items) |index| {
         try self.file(index).?.object.convertCommonSymbols(self);
     }
+    try versions.assign(self);
     self.markImportsExports();
+
+    if (!self.base.allow_shlib_undefined and self.base.isExe()) {
+        for (self.shared_objects.values()) |index| {
+            try self.file(index).?.shared_object.reportUndefined(self);
+        }
+    }
 
     if (self.base.gc_sections) {
         try gc.gcAtoms(self);
     }
+    if (self.getTarget().cpu.arch.isRiscv64()) try riscv64.alignCode(self);
 
     self.checkDuplicates() catch |err| switch (err) {
         error.HasDuplicates => return error.AlreadyReported,
@@ -935,16 +978,28 @@ fn flushInner(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id) !void {
         else => |e| return e,
     };
 
-    if (self.base.isExe() and self.linkerDefinedPtr().?.entry_index == null) {
+    if (self.missingEntryPoint()) {
         log.debug("flushing. no_entry_point_found = true", .{});
         diags.flags.no_entry_point_found = true;
     } else {
         log.debug("flushing. no_entry_point_found = false", .{});
         diags.flags.no_entry_point_found = false;
+        try finish.run(self);
         try self.writeElfHeader();
+        try finish.writeBuildId(self);
+        if (self.opts.print_map) try finish.printMap(self);
     }
 
     if (diags.hasErrors()) return error.AlreadyReported;
+}
+
+/// An executable that asked for an entry point (or for the default one) must define it. With
+/// `-fno-entry` or a linker script, `e_entry` is left at zero instead.
+fn missingEntryPoint(self: *Elf) bool {
+    if (!self.base.isExe()) return false;
+    if (self.entry_name == null) return false;
+    if (self.opts.linker_script != null and !self.opts.explicit_entry) return false;
+    return self.linkerDefinedPtr().?.entrySymbol(self) == null;
 }
 
 fn dumpArgvInit(self: *Elf, arena: Allocator) !void {
@@ -1112,8 +1167,10 @@ fn parseArchive(
         const object = &files.items(.data)[index].object;
         object.index = index;
         object.alive = obj.must_link;
-        try object.parseCommon(gpa, io, diags, obj.path, obj.file, target);
-        try object.parse(gpa, io, diags, obj.path, obj.file, target, debug_fmt_strip, default_sym_version);
+        // The members of a thin archive are files of their own.
+        const handle = file_handles.items[object.file_handle];
+        try object.parseCommon(gpa, io, diags, obj.path, handle, target);
+        try object.parse(gpa, io, diags, obj.path, handle, target, debug_fmt_strip, default_sym_version);
         try objects.append(gpa, index);
     }
 }
@@ -1223,22 +1280,26 @@ pub fn resolveSymbols(self: *Elf) !void {
     self.resolver.reset();
 
     // Prune dead objects and shared objects.
-    var i: usize = 0;
-    while (i < self.objects.items.len) {
-        const index = self.objects.items[i];
-        if (!self.file(index).?.isAlive()) {
-            _ = self.objects.orderedRemove(i);
-        } else i += 1;
+    {
+        var kept: usize = 0;
+        for (self.objects.items) |index| {
+            if (!self.file(index).?.isAlive()) continue;
+            self.objects.items[kept] = index;
+            kept += 1;
+        }
+        self.objects.shrinkRetainingCapacity(kept);
     }
-    // TODO This loop has 2 major flaws:
-    // 1. It is O(N^2) which is never allowed in the codebase.
-    // 2. It mutates shared_objects, which is a non-starter for incremental compilation.
-    i = 0;
-    while (i < shared_objects.values().len) {
-        const index = shared_objects.values()[i];
-        if (!self.file(index).?.isAlive()) {
-            _ = shared_objects.orderedRemoveAt(i);
-        } else i += 1;
+    // TODO This mutates shared_objects, which is a non-starter for incremental compilation.
+    {
+        const gpa = self.base.comp.gpa;
+        var kept: std.array_hash_map.String(File.Index) = .empty;
+        errdefer kept.deinit(gpa);
+        try kept.ensureTotalCapacity(gpa, shared_objects.count());
+        for (shared_objects.keys(), shared_objects.values()) |soname, index| {
+            if (self.file(index).?.isAlive()) kept.putAssumeCapacity(soname, index);
+        }
+        shared_objects.deinit(gpa);
+        shared_objects.* = kept;
     }
 
     {
@@ -1278,6 +1339,7 @@ fn markLive(self: *Elf) void {
         const file_ptr = self.file(index).?;
         if (file_ptr.isAlive()) file_ptr.markLive(self);
     }
+    if (self.linkerDefinedPtr()) |obj| obj.markLive(self);
 }
 
 pub fn markEhFrameAtomsDead(self: *Elf) void {
@@ -1424,7 +1486,10 @@ pub fn initOutputSection(self: *Elf, args: struct {
         }
         break :blk flags;
     };
-    const out_shndx = self.sectionByName(name) orelse try self.addSection(.{
+    const out_shndx = self.section_table.getAdapted(
+        @as([]const u8, name),
+        std.hash_map.StringIndexAdapter{ .bytes = &self.shstrtab },
+    ) orelse try self.addSection(.{
         .type = @intFromEnum(@"type"),
         .flags = @as(elf.Word, @bitCast(flags)),
         .name = try self.insertShString(name),
@@ -1631,8 +1696,7 @@ pub fn writeElfHeader(self: *Elf) !void {
         },
     }
 
-    const e_flags = 0;
-    mem.writeInt(u32, hdr_buf[index..][0..4], e_flags, endian);
+    mem.writeInt(u32, hdr_buf[index..][0..4], self.elfFlags(), endian);
     index += 4;
 
     const e_ehsize: u16 = switch (self.ptr_width) {
@@ -1660,6 +1724,11 @@ pub fn writeElfHeader(self: *Elf) !void {
     mem.writeInt(u16, hdr_buf[index..][0..2], e_shentsize, endian);
     index += 2;
 
+    if (self.sections.items(.shdr).len >= elf.SHN_LORESERVE) {
+        return diags.fail("the output has {d} sections; ELF allows {d} without extended numbering", .{
+            self.sections.items(.shdr).len, elf.SHN_LORESERVE,
+        });
+    }
     const e_shnum: u16 = @intCast(self.sections.items(.shdr).len);
     mem.writeInt(u16, hdr_buf[index..][0..2], e_shnum, endian);
     index += 2;
@@ -1670,6 +1739,26 @@ pub fn writeElfHeader(self: *Elf) !void {
     assert(index == e_ehsize);
 
     try self.pwriteAll(hdr_buf[0..index], 0);
+}
+
+/// Processor-specific `e_flags` of the output. Input files with an incompatible ABI were refused by
+/// `Object.validateEFlags`, so the flags follow from the target alone.
+fn elfFlags(self: *Elf) u32 {
+    const target = self.getTarget();
+    return switch (target.cpu.arch) {
+        .riscv32, .riscv32be, .riscv64, .riscv64be => @bitCast(@as(riscv.Eflags, .{
+            .rvc = target.cpu.has(.riscv, .c),
+            .fabi = if (target.cpu.has(.riscv, .d))
+                .double
+            else if (target.cpu.has(.riscv, .f))
+                .single
+            else
+                .soft,
+            .rve = target.cpu.has(.riscv, .e),
+            .tso = target.cpu.has(.riscv, .ztso),
+        })),
+        else => 0,
+    };
 }
 
 pub fn freeNav(self: *Elf, nav: InternPool.Nav.Index) void {
@@ -1871,6 +1960,17 @@ fn initSyntheticSections(self: *Elf) !void {
         } else false;
     };
 
+    if (self.base.build_id != .none and self.section_indexes.build_id == null) {
+        const index = try self.addSection(.{
+            .name = try self.insertShString(".note.gnu.build-id"),
+            .type = shtInt(.NOTE),
+            .flags = shfInt(.{ .ALLOC = true }),
+            .addralign = 4,
+        });
+        self.section_indexes.build_id = index;
+        self.sections.items(.shdr)[index].size = finish.build_id_header_size + finish.buildIdSize(self.base.build_id);
+    }
+
     if (needs_eh_frame) {
         if (self.section_indexes.eh_frame == null) {
             self.section_indexes.eh_frame = self.sectionByName(".eh_frame") orelse try self.addSection(.{
@@ -1893,7 +1993,7 @@ fn initSyntheticSections(self: *Elf) !void {
         }
     }
 
-    if (self.got.entries.items.len > 0 and self.section_indexes.got == null) {
+    if ((self.got.entries.items.len > 0 or self.got.flags.needs_got_base) and self.section_indexes.got == null) {
         self.section_indexes.got = try self.addSection(.{
             .name = try self.insertShString(".got"),
             .type = shtInt(.PROGBITS),
@@ -2019,7 +2119,7 @@ fn initSyntheticSections(self: *Elf) !void {
                 .info = 1,
             });
         }
-        if (self.section_indexes.hash == null) {
+        if (self.section_indexes.hash == null and self.opts.hash_style != .gnu) {
             self.section_indexes.hash = try self.addSection(.{
                 .name = try self.insertShString(".hash"),
                 .flags = shfInt(.{ .ALLOC = true }),
@@ -2028,7 +2128,7 @@ fn initSyntheticSections(self: *Elf) !void {
                 .entsize = 4,
             });
         }
-        if (self.section_indexes.gnu_hash == null) {
+        if (self.section_indexes.gnu_hash == null and self.opts.hash_style != .sysv) {
             self.section_indexes.gnu_hash = try self.addSection(.{
                 .name = try self.insertShString(".gnu.hash"),
                 .flags = shfInt(.{ .ALLOC = true }),
@@ -2037,11 +2137,20 @@ fn initSyntheticSections(self: *Elf) !void {
             });
         }
 
+        const defines_versions = self.base.isDynLib() and self.version_script != null and
+            self.version_script.?.versions.items.len > 0;
+        if (defines_versions and self.section_indexes.verdef == null) {
+            self.section_indexes.verdef = try self.addSection(.{
+                .name = try self.insertShString(".gnu.version_d"),
+                .flags = shfInt(.{ .ALLOC = true }),
+                .type = shtInt(.GNU_VERDEF),
+                .addralign = @alignOf(elf.Verdef),
+            });
+        }
         const needs_versions = for (self.dynsym.entries.items) |entry| {
-            const sym = self.symbol(entry.ref).?;
-            if (sym.flags.import and sym.version_index.VERSION > elf.Versym.GLOBAL.VERSION) break true;
+            if (needsVersion(self.symbol(entry.ref).?, self)) break true;
         } else false;
-        if (needs_versions) {
+        if (needs_versions or defines_versions) {
             if (self.section_indexes.versym == null) {
                 self.section_indexes.versym = try self.addSection(.{
                     .name = try self.insertShString(".gnu.version"),
@@ -2051,7 +2160,7 @@ fn initSyntheticSections(self: *Elf) !void {
                     .entsize = @sizeOf(elf.Versym),
                 });
             }
-            if (self.section_indexes.verneed == null) {
+            if (needs_versions and self.section_indexes.verneed == null) {
                 self.section_indexes.verneed = try self.addSection(.{
                     .name = try self.insertShString(".gnu.version_r"),
                     .flags = shfInt(.{ .ALLOC = true }),
@@ -2062,8 +2171,15 @@ fn initSyntheticSections(self: *Elf) !void {
         }
     }
 
-    try self.initSymtab();
+    // `-s`: without debug information the static symbol table is left out as well.
+    if (comp.config.debug_format != .strip or self.opts.emit_relocs) try self.initSymtab();
     try self.initShStrtab();
+}
+
+/// Whether the symbol is imported from a shared object that gives it a version.
+pub fn needsVersion(sym: *const Symbol, self: *Elf) bool {
+    if (!sym.flags.import or sym.version_index.VERSION <= elf.Versym.GLOBAL.VERSION) return false;
+    return sym.file(self).? == .shared_object;
 }
 
 pub fn initSymtab(self: *Elf) !void {
@@ -2101,7 +2217,7 @@ pub fn initShStrtab(self: *Elf) !void {
 }
 
 fn initSpecialPhdrs(self: *Elf) !void {
-    comptime assert(max_number_of_special_phdrs == 5);
+    comptime assert(max_number_of_special_phdrs == 10);
 
     if (self.section_indexes.interp != null and self.phdr_indexes.interp == .none) {
         self.phdr_indexes.interp = (try self.addPhdr(.{
@@ -2141,6 +2257,33 @@ fn initSpecialPhdrs(self: *Elf) !void {
             .@"align" = 1,
         })).toOptional();
     }
+
+    for (self.sections.items(.shdr)) |shdr| {
+        if (!shdr.flags.shf.ALLOC) continue;
+        if (shdr.type == .NOTE and self.phdr_indexes.note == .none) {
+            self.phdr_indexes.note = (try self.addPhdr(.{ .type = .NOTE, .flags = .{ .R = true } })).toOptional();
+        }
+        if (self.opts.relro and self.phdr_indexes.gnu_relro == .none and self.isRelroShdr(shdr)) {
+            self.phdr_indexes.gnu_relro = (try self.addPhdr(.{
+                .type = .GNU_RELRO,
+                .flags = .{ .R = true },
+                .@"align" = 1,
+            })).toOptional();
+        }
+    }
+    for ([_]struct { [:0]const u8, elf.PT, elf.PF, *OptionalProgramHeaderIndex }{
+        .{ ".openbsd.mutable", segments.openbsd.PT_MUTABLE, .{ .R = true, .W = true }, &self.phdr_indexes.openbsd_mutable },
+        .{ ".openbsd.randomdata", segments.openbsd.PT_RANDOMIZE, .{ .R = true, .W = true }, &self.phdr_indexes.openbsd_randomize },
+        .{ ".openbsd.syscalls", segments.openbsd.PT_SYSCALLS, .{ .R = true }, &self.phdr_indexes.openbsd_syscalls },
+    }) |entry| {
+        const name, const pt, const flags, const index = entry;
+        if (index.* != .none or self.sectionByName(name) == null) continue;
+        index.* = (try self.addPhdr(.{ .type = pt, .flags = flags })).toOptional();
+    }
+}
+
+fn isRelroShdr(self: *Elf, shdr: elf.Elf64.Shdr) bool {
+    return segments.isRelro(shdr, self.getShString(shdr.name), self.z_now);
 }
 
 /// We need to sort constructors/destuctors in the following sections:
@@ -2254,7 +2397,17 @@ fn setVersionSymtab(self: *Elf) !void {
     self.versym.items[0] = .LOCAL;
     for (self.dynsym.entries.items, 1..) |entry, i| {
         const sym = self.symbol(entry.ref).?;
-        self.versym.items[i] = sym.version_index;
+        // The index of an import was filled in by `versym` of the shared object; `VerneedSection`
+        // replaces it. Whatever an executable exports is global.
+        self.versym.items[i] = if (sym.version_index == elf.Versym.LOCAL and sym.flags.@"export")
+            .GLOBAL
+        else
+            sym.version_index;
+    }
+
+    if (self.section_indexes.verdef) |shndx| {
+        try self.verdef.generate(self);
+        self.sections.items(.shdr)[shndx].info = self.verdef.count();
     }
 
     if (self.section_indexes.verneed) |shndx| {
@@ -2282,7 +2435,8 @@ fn phdrRank(phdr: elf.Elf64.Phdr) u8 {
         .DYNAMIC, .TLS => 4,
         .GNU_EH_FRAME => 5,
         .GNU_STACK => 6,
-        else => 7,
+        .GNU_RELRO => 7,
+        else => 8,
     };
 }
 
@@ -2344,12 +2498,13 @@ fn shdrRank(shdr: elf.Elf64.Shdr, shstrtab: []const u8) u8 {
 
     switch (shdr.type) {
         .NULL => return 0,
-        .DYNSYM => return 2,
-        .HASH => return 3,
-        .GNU_HASH => return 3,
-        .GNU_VERSYM => return 4,
-        .GNU_VERDEF => return 4,
-        .GNU_VERNEED => return 4,
+        .NOTE => return if (flags.ALLOC) 2 else 0xfa,
+        .DYNSYM => return 3,
+        .HASH => return 4,
+        .GNU_HASH => return 4,
+        .GNU_VERSYM => return 5,
+        .GNU_VERDEF => return 5,
+        .GNU_VERNEED => return 5,
 
         .PREINIT_ARRAY,
         .INIT_ARRAY,
@@ -2364,7 +2519,7 @@ fn shdrRank(shdr: elf.Elf64.Shdr, shstrtab: []const u8) u8 {
             if (flags.EXECINSTR) {
                 return 0xf0;
             } else if (flags.WRITE) {
-                return if (flags.TLS) 0xf3 else 0xf5;
+                return if (flags.TLS) 0xf3 else @as(u8, 0xf5) + segments.writableRank(name);
             } else if (mem.eql(u8, name, ".interp")) {
                 return 1;
             } else if (mem.startsWith(u8, name, ".eh_frame")) {
@@ -2374,16 +2529,16 @@ fn shdrRank(shdr: elf.Elf64.Shdr, shstrtab: []const u8) u8 {
             }
         } else {
             if (mem.startsWith(u8, name, ".debug")) {
-                return 0xf7;
+                return 0xf9;
             } else {
-                return 0xf8;
+                return 0xfa;
             }
         },
         .X86_64_UNWIND => return 0xe1,
 
-        .NOBITS => return if (flags.TLS) 0xf4 else 0xf6,
-        .SYMTAB => return 0xf9,
-        .STRTAB => return if (mem.eql(u8, name, ".dynstr")) 0x4 else 0xfa,
+        .NOBITS => return if (flags.TLS) 0xf4 else 0xf8,
+        .SYMTAB => return 0xfb,
+        .STRTAB => return if (mem.eql(u8, name, ".dynstr")) 0x5 else 0xfc,
         else => return 0xff,
     }
 }
@@ -2462,7 +2617,7 @@ pub fn sortShdrs(
             fileLookup(files, ref.file, zig_object_ptr).?.atom(ref.index).?.output_section_index = atom_list.output_section_index;
         }
         if (shdr.type == .RELA) {
-            shdr.link = section_indexes.symtab.?;
+            shdr.link = section_indexes.symtab orelse 0;
             shdr.info = backlinks[shdr.info];
         }
     }
@@ -2503,7 +2658,8 @@ pub fn sortShdrs(
         shdr.link = section_indexes.dynsymtab.?;
     }
 
-    if (section_indexes.verneed) |index| {
+    for ([_]?u32{ section_indexes.verneed, section_indexes.verdef }) |opt_index| {
+        const index = opt_index orelse continue;
         const shdr = &slice.items(.shdr)[index];
         shdr.link = section_indexes.dynstrtab.?;
     }
@@ -2631,6 +2787,10 @@ fn updateSectionSizes(self: *Elf) !void {
         shdrs[index].size = self.verneed.size();
     }
 
+    if (self.section_indexes.verdef) |index| {
+        shdrs[index].size = self.verdef.size();
+    }
+
     try self.updateSymtabSize();
     self.updateShStrtabSize();
 }
@@ -2641,12 +2801,17 @@ pub fn updateShStrtabSize(self: *Elf) void {
     }
 }
 
-fn shdrToPhdrFlags(shf: elf.SHF) elf.PF {
+fn shdrToPhdrFlags(self: *const Elf, shf: elf.SHF) elf.PF {
     return .{
         .R = true,
         .W = shf.WRITE,
-        .X = shf.EXECINSTR,
+        .X = shf.EXECINSTR or (self.opts.no_rosegment and !shf.WRITE),
     };
+}
+
+/// With `--no-rosegment` the executable segment also holds the ELF header and the program headers.
+fn isHeaderSegment(self: *const Elf, flags: elf.PF) bool {
+    return self.opts.no_rosegment and flags.X and !flags.W;
 }
 
 /// Returns maximum number of program headers that may be emitted by the linker.
@@ -2666,7 +2831,8 @@ fn addLoadPhdrs(self: *Elf) error{OutOfMemory}!void {
     for (self.sections.items(.shdr)) |shdr| {
         if (shdr.type == .NULL) continue;
         if (!shdr.flags.shf.ALLOC) continue;
-        const flags = shdrToPhdrFlags(shdr.flags.shf);
+        const flags = self.shdrToPhdrFlags(shdr.flags.shf);
+        if (self.isHeaderSegment(flags)) continue;
         if (self.getPhdr(.{ .flags = flags, .type = .LOAD }) == .none) {
             _ = try self.addPhdr(.{ .flags = flags, .type = .LOAD });
         }
@@ -2718,6 +2884,9 @@ pub fn allocateAllocSections(self: *Elf) !void {
     const Align = struct {
         tls_start_align: u64 = 1,
         first_tls_index: ?usize = null,
+        /// The first section after the ones that become read-only starts a new page.
+        relro_end_index: ?usize = null,
+        relro_end_align: u64 = 1,
 
         fn isFirstTlsShdr(this: @This(), other: usize) bool {
             if (this.first_tls_index) |index| return index == other;
@@ -2725,7 +2894,8 @@ pub fn allocateAllocSections(self: *Elf) !void {
         }
 
         fn @"align"(this: @This(), index: usize, sh_addralign: u64, addr: u64) u64 {
-            const alignment = if (this.isFirstTlsShdr(index)) this.tls_start_align else sh_addralign;
+            var alignment = if (this.isFirstTlsShdr(index)) this.tls_start_align else @max(1, sh_addralign);
+            if (this.relro_end_index == index) alignment = @max(alignment, this.relro_end_align);
             return mem.alignForward(u64, addr, alignment);
         }
     };
@@ -2737,6 +2907,20 @@ pub fn allocateAllocSections(self: *Elf) !void {
         if (!shdr.flags.shf.TLS) continue;
         if (alignment.first_tls_index == null) alignment.first_tls_index = i;
         alignment.tls_start_align = @max(alignment.tls_start_align, shdr.addralign);
+    }
+    if (self.phdr_indexes.gnu_relro != .none) {
+        alignment.relro_end_align = self.opts.common_page_size;
+        var seen_relro = false;
+        for (slice.items(.shdr), 0..) |shdr, i| {
+            const shf = shdr.flags.shf;
+            if (!shf.ALLOC or !shf.WRITE or shf.EXECINSTR) continue;
+            if (self.isRelroShdr(shdr)) {
+                seen_relro = true;
+            } else {
+                if (seen_relro) alignment.relro_end_index = i;
+                break;
+            }
+        }
     }
 
     // Next, calculate segment covers by scanning all alloc sections.
@@ -2760,7 +2944,7 @@ pub fn allocateAllocSections(self: *Elf) !void {
     for (slice.items(.shdr), 0..) |shdr, shndx| {
         if (shdr.type == .NULL) continue;
         if (!shdr.flags.shf.ALLOC) continue;
-        const flags = shdrToPhdrFlags(shdr.flags.shf);
+        const flags = self.shdrToPhdrFlags(shdr.flags.shf);
         try covers[@as(elf.Word, @bitCast(flags)) - 1].append(gpa, @intCast(shndx));
     }
 
@@ -2780,6 +2964,12 @@ pub fn allocateAllocSections(self: *Elf) !void {
             const shdr = slice.items(.shdr)[shndx];
             if (shdr.type == .NOBITS and shdr.flags.shf.TLS) continue;
             @"align" = @max(@"align", shdr.addralign);
+        }
+
+        const segment_flags = self.shdrToPhdrFlags(slice.items(.shdr)[cover.items[0]].flags.shf);
+        if (self.isHeaderSegment(segment_flags)) {
+            addr = try self.allocateHeaderSegment(cover.items, @"align", addr);
+            continue;
         }
 
         addr = mem.alignForward(u64, addr, @"align");
@@ -2829,7 +3019,7 @@ pub fn allocateAllocSections(self: *Elf) !void {
         }
 
         const first = slice.items(.shdr)[cover.items[0]];
-        const phndx = self.getPhdr(.{ .type = .LOAD, .flags = shdrToPhdrFlags(first.flags.shf) }).unwrap().?;
+        const phndx = self.getPhdr(.{ .type = .LOAD, .flags = segment_flags }).unwrap().?;
         const phdr = &self.phdrs.items[phndx.int()];
         const allocated_size = self.allocatedSize(phdr.offset);
         if (filesz > allocated_size) {
@@ -2874,6 +3064,62 @@ pub fn allocateAllocSections(self: *Elf) !void {
 
         addr = mem.alignForward(u64, addr, self.page_size);
     }
+}
+
+/// Places the sections of the segment that starts with the ELF header: their file offsets follow from
+/// their addresses. Returns the address where the next segment may start.
+fn allocateHeaderSegment(self: *Elf, shndxes: []const u32, segment_align: u64, start_addr: u64) !u64 {
+    const diags = &self.base.comp.link_diags;
+    const phndx = self.phdr_indexes.table_load.unwrap().?;
+    const slice = self.sections.slice();
+    const shdrs = slice.items(.shdr);
+
+    if (!mem.isAligned(self.image_base, segment_align)) {
+        return diags.fail("image base 0x{x} is not aligned to 0x{x}, which a section needs", .{
+            self.image_base, segment_align,
+        });
+    }
+
+    var addr = start_addr;
+    for (shndxes) |shndx| {
+        const shdr = &shdrs[shndx];
+        addr = mem.alignForward(u64, addr, @max(1, shdr.addralign));
+        shdr.addr = addr;
+        addr += shdr.size;
+    }
+    const segment_size = addr - self.image_base;
+    {
+        const phdr = &self.phdrs.items[phndx.int()];
+        phdr.filesz = segment_size;
+        phdr.memsz = segment_size;
+        phdr.@"align" = segment_align;
+    }
+
+    // Move contents that were already written out of the way. The search for free space sees the new
+    // size of the segment, so nothing lands in it again.
+    for (shdrs, 0..) |*shdr, i| {
+        if (shdr.type == .NOBITS or shdr.offset == 0 or shdr.offset >= segment_size) continue;
+        const existing_size = self.sectionSize(@intCast(i));
+        const old_offset = shdr.offset;
+        const new_offset = try self.findFreeSpace(@max(existing_size, shdr.size), self.page_size);
+        try self.base.copyRangeAll(old_offset, new_offset, existing_size);
+        shdr.offset = new_offset;
+    }
+    for (shndxes) |shndx| {
+        const shdr = &shdrs[shndx];
+        slice.items(.phndx)[shndx] = phndx.toOptional();
+        const new_offset = shdr.addr - self.image_base;
+        if (shdr.type == .NOBITS) {
+            shdr.offset = 0;
+            continue;
+        }
+        if (shdr.offset > 0) {
+            try self.base.copyRangeAll(shdr.offset, new_offset, self.sectionSize(shndx));
+        }
+        shdr.offset = new_offset;
+    }
+
+    return mem.alignForward(u64, addr, self.page_size);
 }
 
 /// Allocates non-alloc sections (debug info, symtabs, etc.).
@@ -2923,6 +3169,50 @@ fn allocateSpecialPhdrs(self: *Elf) void {
         }
     }
 
+    for ([_]struct { OptionalProgramHeaderIndex, [:0]const u8 }{
+        .{ self.phdr_indexes.openbsd_mutable, ".openbsd.mutable" },
+        .{ self.phdr_indexes.openbsd_randomize, ".openbsd.randomdata" },
+        .{ self.phdr_indexes.openbsd_syscalls, ".openbsd.syscalls" },
+    }) |pair| {
+        const index = pair[0].int() orelse continue;
+        const shdr = slice.items(.shdr)[self.sectionByName(pair[1]).?];
+        self.phdrs.items[index].@"align" = @max(1, shdr.addralign);
+        self.setPhdrRange(index, shdr.offset, shdr.addr, if (shdr.type == .NOBITS) 0 else shdr.size, shdr.size);
+    }
+
+    // The notes are neighbours. Notes with different alignments are padded differently, so one program
+    // header can only describe the ones that share the alignment of the first.
+    if (self.phdr_indexes.note.int()) |index| {
+        var first: ?elf.Elf64.Shdr = null;
+        var end_offset: u64 = 0;
+        for (slice.items(.shdr)) |shdr| {
+            if (shdr.type != .NOTE or !shdr.flags.shf.ALLOC) continue;
+            if (first == null) first = shdr;
+            if (shdr.addralign != first.?.addralign) break;
+            end_offset = shdr.offset + shdr.size;
+        }
+        const shdr = first.?;
+        const size = end_offset - shdr.offset;
+        self.phdrs.items[index].@"align" = @max(1, shdr.addralign);
+        self.setPhdrRange(index, shdr.offset, shdr.addr, size, size);
+    }
+
+    if (self.phdr_indexes.gnu_relro.int()) |index| {
+        var first: ?elf.Elf64.Shdr = null;
+        var end: u64 = 0;
+        for (slice.items(.shdr)) |shdr| {
+            if (shdr.type == .NOBITS or !self.isRelroShdr(shdr)) continue;
+            if (first == null) first = shdr;
+            end = shdr.addr + shdr.size;
+        }
+        // Without contents (only `.tbss`) the program header stays empty.
+        const shdr = first orelse null_shdr;
+        const filesz = end - shdr.addr;
+        // The dynamic linker protects whole pages only, and rounds the end down.
+        const memsz = mem.alignForward(u64, shdr.addr + filesz, self.opts.common_page_size) - shdr.addr;
+        self.setPhdrRange(index, shdr.offset, shdr.addr, filesz, memsz);
+    }
+
     // Set the TLS segment boundaries.
     // We assume TLS sections are laid out contiguously and that there is
     // a single TLS segment.
@@ -2958,6 +3248,15 @@ fn allocateSpecialPhdrs(self: *Elf) void {
             }
         }
     }
+}
+
+fn setPhdrRange(self: *Elf, index: u16, offset: u64, addr: u64, filesz: u64, memsz: u64) void {
+    const phdr = &self.phdrs.items[index];
+    phdr.offset = offset;
+    phdr.vaddr = addr;
+    phdr.paddr = addr;
+    phdr.filesz = filesz;
+    phdr.memsz = memsz;
 }
 
 fn writeAtoms(self: *Elf) !void {
@@ -3005,6 +3304,8 @@ fn writeAtoms(self: *Elf) !void {
 }
 
 pub fn updateSymtabSize(self: *Elf) !void {
+    if (self.section_indexes.symtab == null) return;
+
     var nlocals: u32 = 0;
     var nglobals: u32 = 0;
     var strsize: u32 = 0;
@@ -3135,6 +3436,14 @@ fn writeSyntheticSections(self: *Elf) !void {
         try self.pwriteAll(buffer.written(), shdr.offset);
     }
 
+    if (self.section_indexes.verdef) |shndx| {
+        const shdr = slice.items(.shdr)[shndx];
+        var buffer = try std.Io.Writer.Allocating.initCapacity(gpa, self.verdef.size());
+        defer buffer.deinit();
+        try self.verdef.write(&buffer.writer);
+        try self.pwriteAll(buffer.written(), shdr.offset);
+    }
+
     if (self.section_indexes.dynamic) |shndx| {
         const shdr = slice.items(.shdr)[shndx];
         var buffer = try std.Io.Writer.Allocating.initCapacity(gpa, self.dynamic.size(self));
@@ -3239,6 +3548,8 @@ pub fn writeShStrtab(self: *Elf) !void {
 }
 
 pub fn writeSymtab(self: *Elf) !void {
+    if (self.section_indexes.symtab == null) return;
+
     const gpa = self.base.comp.gpa;
     const shared_objects = self.shared_objects.values();
 
@@ -3495,6 +3806,18 @@ pub fn addSection(self: *Elf, opts: AddSectionOpts) !u32 {
             .entsize = opts.entsize,
         },
     });
+    if (opts.name != 0) {
+        const gop = try self.section_table.getOrPutContextAdapted(
+            gpa,
+            @as([]const u8, self.getShString(opts.name)),
+            std.hash_map.StringIndexAdapter{ .bytes = &self.shstrtab },
+            std.hash_map.StringIndexContext{ .bytes = &self.shstrtab },
+        );
+        if (!gop.found_existing) {
+            gop.key_ptr.* = opts.name;
+            gop.value_ptr.* = index;
+        }
+    }
     return index;
 }
 
@@ -3514,7 +3837,7 @@ const RelaDyn = struct {
 };
 
 pub fn addRelaDyn(self: *Elf, opts: RelaDyn) !void {
-    try self.rela_dyn.ensureUnusedCapacity(self.base.alloctor, 1);
+    try self.rela_dyn.ensureUnusedCapacity(self.base.comp.gpa, 1);
     self.addRelaDynAssumeCapacity(opts);
 }
 
@@ -4091,7 +4414,7 @@ fn requiresThunks(self: Elf) bool {
 /// Bump these numbers when adding or deleting a Zig specific pre-allocated segment, or adding
 /// more special-purpose program headers.
 const max_number_of_object_segments = 9;
-const max_number_of_special_phdrs = 5;
+const max_number_of_special_phdrs = 10;
 
 const default_entry_addr = 0x8000000;
 
@@ -4414,7 +4737,7 @@ pub fn pwriteAll(elf_file: *Elf, bytes: []const u8, offset: u64) error{AlreadyRe
 
 pub fn setLength(elf_file: *Elf, length: u64) error{AlreadyReported}!void {
     const comp = elf_file.base.comp;
-    const io = comp.i;
+    const io = comp.io;
     const diags = &comp.link_diags;
     elf_file.base.file.?.setLength(io, length) catch |err| {
         return diags.fail("failed to set file end pos: {s}", .{@errorName(err)});
@@ -4448,11 +4771,15 @@ const Stat = std.Build.Cache.Manifest.Stat;
 
 const codegen = @import("../codegen.sig");
 const eh_frame = @import("Elf/eh_frame.sig");
+const finish = @import("Elf/finish.sig");
 const gc = @import("Elf/gc.sig");
 const musl = @import("../libs/musl.sig");
 const link = @import("../link.sig");
 const relocatable = @import("Elf/relocatable.sig");
 const relocation = @import("Elf/relocation.sig");
+const riscv = @import("riscv.sig");
+const riscv64 = @import("Elf/riscv64.sig");
+const segments = @import("Elf/segments.sig");
 const target_util = @import("../target.sig");
 const trace = @import("../tracy.sig").trace;
 const synthetic_sections = @import("Elf/synthetic_sections.sig");
@@ -4476,6 +4803,7 @@ const HashSection = synthetic_sections.HashSection;
 const LinkerDefined = @import("Elf/LinkerDefined.sig");
 const Zcu = @import("../Zcu.sig");
 const Object = @import("Elf/Object.sig");
+const Options = @import("Elf/Options.sig");
 const InternPool = @import("../InternPool.sig");
 const PltSection = synthetic_sections.PltSection;
 const PltGotSection = synthetic_sections.PltGotSection;
@@ -4485,4 +4813,6 @@ const StringTable = @import("StringTable.sig");
 const Thunk = @import("Elf/Thunk.sig");
 const Value = @import("../Value.sig");
 const VerneedSection = synthetic_sections.VerneedSection;
+const VersionScript = @import("Elf/VersionScript.sig");
+const versions = @import("Elf/versions.sig");
 const ZigObject = @import("Elf/ZigObject.sig");
