@@ -8026,10 +8026,8 @@ fn airRuntimeNavPtr(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
         mod.resolved_target.result.cpu.hasAll(.wasm, &.{ .atomics, .bulk_memory });
     const is_obj = config.output_mode == .Obj or
         (config.output_mode == .Lib and config.link_mode == .static);
-    if (can_thread and is_obj) {
-        return cg.fail("TODO: thread-local variables in relocatable WebAssembly output", .{});
-    }
-    if (!can_thread or !config.shared_memory) {
+    // An object does not know what it becomes a part of.
+    if (!can_thread or (!config.shared_memory and !is_obj)) {
         const result: WValue = .{ .nav_ref = .{
             .nav_index = ty_nav.nav,
             .offset = 0,

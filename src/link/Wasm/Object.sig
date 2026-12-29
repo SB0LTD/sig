@@ -390,10 +390,20 @@ pub fn parse(
                                     for (0..symbol_count) |_| {
                                         const kind, pos = readEnum(Wasm.Comdat.Symbol.Type, bytes, pos);
                                         const index, pos = readLeb(u32, bytes, pos);
-                                        if (true) @panic("TODO rebase index depending on kind");
+                                        // Imports come first in each index space, and cannot be meant.
+                                        const imports_len: usize, const start: u32 = switch (kind) {
+                                            .data => .{ 0, data_segment_start },
+                                            .function => .{ ss.func_imports.items.len, functions_start },
+                                            .global => .{ ss.global_imports.items.len, globals_start },
+                                            .table => .{ ss.table_imports.items.len, tables_start },
+                                            .section => .{ 0, local_section_index_base },
+                                            .event => return diags.failParse(path, "exception tag in COMDAT group '{s}'", .{name}),
+                                        };
+                                        if (index < imports_len)
+                                            return diags.failParse(path, "import in COMDAT group '{s}'", .{name});
                                         wasm.object_comdat_symbols.appendAssumeCapacity(.{
                                             .kind = kind,
-                                            .index = index,
+                                            .index = @intCast(start + (index - imports_len)),
                                         });
                                     }
                                     comdat.* = .{

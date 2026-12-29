@@ -2765,14 +2765,19 @@ pub const FunctionImportId = enum(u32) {
 };
 
 /// 0. `__stack_pointer`.
-/// 1. Index into `object_global_imports`.
-/// 2. Index into `imports`.
+/// 1. `__tls_base`.
+/// 2. Index into `object_global_imports`.
+/// 3. Index into `imports`.
 pub const GlobalImportId = enum(u32) {
     __stack_pointer,
+    __tls_base,
     _,
+
+    const first_object = 2;
 
     pub const Unpacked = union(enum) {
         __stack_pointer,
+        __tls_base,
         object_global_import: GlobalImport.Index,
         zcu_import: ZcuImportIndex,
     };
@@ -2780,16 +2785,18 @@ pub const GlobalImportId = enum(u32) {
     pub fn pack(unpacked: Unpacked, wasm: *const Wasm) GlobalImportId {
         return switch (unpacked) {
             .__stack_pointer => .__stack_pointer,
-            .object_global_import => |i| @fromBackingInt(@intCast(@backingInt(i) + 1)),
-            .zcu_import => |i| @fromBackingInt(@intCast(@backingInt(i) + wasm.object_global_imports.entries.len + 1)),
+            .__tls_base => .__tls_base,
+            .object_global_import => |i| @fromBackingInt(@intCast(@backingInt(i) + first_object)),
+            .zcu_import => |i| @fromBackingInt(@intCast(@backingInt(i) + wasm.object_global_imports.entries.len + first_object)),
         };
     }
 
     pub fn unpack(id: GlobalImportId, wasm: *const Wasm) Unpacked {
         return switch (id) {
             .__stack_pointer => .__stack_pointer,
+            .__tls_base => .__tls_base,
             _ => {
-                const i = @backingInt(id) - 1;
+                const i = @backingInt(id) - first_object;
                 if (i < wasm.object_global_imports.entries.len) {
                     return .{ .object_global_import = @fromBackingInt(@intCast(i)) };
                 }
@@ -2805,7 +2812,7 @@ pub const GlobalImportId = enum(u32) {
 
     pub fn flags(id: GlobalImportId, wasm: *const Wasm) SymbolFlags {
         return switch (id.unpack(wasm)) {
-            .__stack_pointer => .{
+            .__stack_pointer, .__tls_base => .{
                 .binding = .strong,
                 .undefined = true,
             },
@@ -2818,7 +2825,7 @@ pub const GlobalImportId = enum(u32) {
     /// diagnostic generation.
     pub fn sourceLocation(id: GlobalImportId, wasm: *const Wasm) SourceLocation {
         switch (id.unpack(wasm)) {
-            .__stack_pointer => return .zig_object_nofile,
+            .__stack_pointer, .__tls_base => return .zig_object_nofile,
             .object_global_import => |obj_global_index| {
                 // TODO binary search
                 for (wasm.objects.items, 0..) |o, i| {
@@ -2836,20 +2843,21 @@ pub const GlobalImportId = enum(u32) {
     pub fn importName(id: GlobalImportId, wasm: *const Wasm) String {
         return switch (unpack(id, wasm)) {
             .__stack_pointer => wasm.preloaded_strings.__stack_pointer,
+            .__tls_base => wasm.preloaded_strings.__tls_base,
             inline .object_global_import, .zcu_import => |i| i.importName(wasm),
         };
     }
 
     pub fn moduleName(id: GlobalImportId, wasm: *const Wasm) OptionalString {
         return switch (unpack(id, wasm)) {
-            .__stack_pointer => wasm.preloaded_strings.env.toOptional(),
+            .__stack_pointer, .__tls_base => wasm.preloaded_strings.env.toOptional(),
             inline .object_global_import, .zcu_import => |i| i.moduleName(wasm),
         };
     }
 
     pub fn globalType(id: GlobalImportId, wasm: *Wasm) ObjectGlobal.Type {
         return switch (unpack(id, wasm)) {
-            .__stack_pointer => .{
+            .__stack_pointer, .__tls_base => .{
                 .valtype = switch (wasm.pointerSize()) {
                     4 => .i32,
                     8 => .i64,
@@ -2932,6 +2940,7 @@ pub const ZcuRelocation = struct {
         data_nav: InternPool.Nav.Index,
         data_resolution: ObjectDataImport.Resolution,
         stack_pointer,
+        tls_base,
         type_index: FunctionType.Index,
     };
 
@@ -3198,8 +3207,7 @@ pub const Comdat = struct {
 
     pub const Symbol = struct {
         kind: Comdat.Symbol.Type,
-        /// Index of the data segment/function/global/event/table within a WASM module.
-        /// The object must not be an import.
+        /// Which of all objects' data segments, functions, globals, tables or sections it is.
         index: u32,
 
         pub const Slice = struct {

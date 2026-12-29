@@ -121,12 +121,31 @@ pub fn lower(emit: *Emit) Error!void {
             continue :loop tags[inst];
         },
         .nav_tls_addr => {
-            assert(!is_obj);
             try code.ensureUnusedCapacity(gpa, 2 * 11 + 1);
             code.appendAssumeCapacity(@backingInt(std.wasm.Opcode.global_get));
-            writeUleb128(code, @as(u32, @intCast(wasm.globals.getIndex(.__tls_base).?)));
+            if (is_obj) {
+                try wasm.zcu_relocations.append(gpa, .{
+                    .offset = @intCast(code.items.len),
+                    .pointee = .tls_base,
+                    .tag = .global_index_leb,
+                    .addend = 0,
+                });
+                appendUlebRelocPlaceholder(code);
+            } else {
+                writeUleb128(code, @as(u32, @intCast(wasm.globals.getIndex(.__tls_base).?)));
+            }
             code.appendAssumeCapacity(@backingInt(@as(std.wasm.Opcode, if (is_wasm32) .i32_const else .i64_const)));
-            writeSleb128(code, wasm.navAddr(datas[inst].nav_index) - wasm.flush_buffer.virtual_addrs.tls_start.?);
+            if (is_obj) {
+                try wasm.zcu_relocations.append(gpa, .{
+                    .offset = @intCast(code.items.len),
+                    .pointee = .{ .data_nav = datas[inst].nav_index },
+                    .tag = if (is_wasm32) .memory_addr_tls_sleb else .memory_addr_tls_sleb64,
+                    .addend = 0,
+                });
+                appendSlebRelocPlaceholder(code, is_wasm32);
+            } else {
+                writeSleb128(code, wasm.navAddr(datas[inst].nav_index) - wasm.flush_buffer.virtual_addrs.tls_start.?);
+            }
             code.appendAssumeCapacity(@backingInt(@as(std.wasm.Opcode, if (is_wasm32) .i32_add else .i64_add)));
             inst += 1;
             continue :loop tags[inst];

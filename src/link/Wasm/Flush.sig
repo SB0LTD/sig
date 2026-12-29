@@ -459,6 +459,10 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                     }
                 }
             },
+            .nav_tls_addr => if (is_obj) {
+                const gop = try f.global_imports.getOrPut(gpa, wasm.preloaded_strings.__tls_base);
+                if (!gop.found_existing) gop.value_ptr.* = .__tls_base;
+            },
             .call_indirect => {
                 const fn_info = zcu.typeToFunc(.fromInterned(data.ip_index)).?;
                 const type_index = wasm.getExistingFunctionType(
@@ -1742,10 +1746,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                 }
             }
 
-            // WASM_COMDAT_INFO
-            {
-                // TODO
-            }
+            try emitComdatInfo(f, wasm, binary_bytes);
         }
 
         if (f.code_relocs.items.len != 0) try emitRelocSection(
@@ -1868,6 +1869,60 @@ const VirtualAddrs = struct {
     bss: ?struct { start: u32, end: u32 },
 };
 
+/// WASM_COMDAT_INFO. What became of the members of a group was decided by the resolution of their
+/// symbols; the group consists of those that are in the output.
+fn emitComdatInfo(f: *Flush, wasm: *Wasm, binary_bytes: *ArrayList(u8)) !void {
+    const gpa = wasm.base.comp.gpa;
+    const kinds = wasm.object_comdat_symbols.items(.kind);
+    const indexes = wasm.object_comdat_symbols.items(.index);
+
+    var groups: std.array_hash_map.Auto(String, std.array_hash_map.Auto([2]u32, void)) = .empty;
+    defer {
+        for (groups.values()) |*members| members.deinit(gpa);
+        groups.deinit(gpa);
+    }
+    for (wasm.objects.items) |*object| {
+        if (!object.is_included) continue;
+        for (wasm.object_comdats.items[object.comdats.off..][0..object.comdats.len]) |*comdat| {
+            const range = comdat.symbols;
+            for (kinds[range.off..][0..range.len], indexes[range.off..][0..range.len]) |kind, index| {
+                const output_index: u32 = switch (kind) {
+                    // In relocatable output each segment is a group of its own.
+                    .data => @intCast(f.data_segments.getIndex(.pack(wasm, .{
+                        .object = @fromBackingInt(@intCast(index)),
+                    })) orelse continue),
+                    .function => @backingInt(Wasm.OutputFunctionIndex.fromResolution(
+                        wasm,
+                        .fromObjectFunction(wasm, @fromBackingInt(@intCast(index))),
+                    ) orelse continue),
+                    .global => @backingInt(Wasm.GlobalIndex.fromResolution(
+                        wasm,
+                        .fromObjectGlobal(wasm, @fromBackingInt(@intCast(index))),
+                    ) orelse continue),
+                    // Sections of the same name become one, which belongs to no group.
+                    .section, .table, .event => continue,
+                };
+                const gop = try groups.getOrPut(gpa, comdat.name);
+                if (!gop.found_existing) gop.value_ptr.* = .empty;
+                try gop.value_ptr.put(gpa, .{ @backingInt(kind), output_index }, {});
+            }
+        }
+    }
+    if (groups.entries.len == 0) return;
+
+    const sub_offset = try reserveCustomSectionHeader(gpa, binary_bytes);
+    defer replaceHeader(binary_bytes, sub_offset, @backingInt(Object.SubsectionType.comdat_info));
+    try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(groups.entries.len)));
+    for (groups.keys(), groups.values()) |name, *members| {
+        try appendString(gpa, binary_bytes, name.slice(wasm));
+        try appendLeb128(gpa, binary_bytes, @as(u32, 0)); // flags
+        try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(members.entries.len)));
+        for (members.keys()) |member| {
+            for (member) |int| try appendLeb128(gpa, binary_bytes, int);
+        }
+    }
+}
+
 /// Joins the custom sections of the objects by name. Among them is the debug information of C code,
 /// which refers to offsets in the code section and in other custom sections.
 fn emitCustomSections(f: *Flush, wasm: *Wasm, binary_bytes: *ArrayList(u8), section_index: *u32) !void {
@@ -1877,11 +1932,26 @@ fn emitCustomSections(f: *Flush, wasm: *Wasm, binary_bytes: *ArrayList(u8), sect
     const section_indexes = wasm.object_custom_segments.keys();
     const segments = wasm.object_custom_segments.values();
 
+    // Of several groups of the same name the sections of one are used (`-fdebug-types-section`).
+    var comdat_names: std.array_hash_map.Auto(String, void) = .empty;
+    defer comdat_names.deinit(gpa);
+    var discarded: std.array_hash_map.Auto(Wasm.ObjectSectionIndex, void) = .empty;
+    defer discarded.deinit(gpa);
+
     for (wasm.objects.items) |*object| {
         if (!object.is_included) continue;
+        for (wasm.object_comdats.items[object.comdats.off..][0..object.comdats.len]) |*comdat| {
+            const gop = try comdat_names.getOrPut(gpa, comdat.name);
+            if (!gop.found_existing) continue;
+            for (comdat.symbols.off..comdat.symbols.off + comdat.symbols.len) |symbol_index| {
+                const symbol = wasm.object_comdat_symbols.get(symbol_index);
+                if (symbol.kind == .section) try discarded.put(gpa, @fromBackingInt(@intCast(symbol.index)), {});
+            }
+        }
         const range = object.custom_segments;
         for (section_indexes[range.off..][0..range.len], segments[range.off..][0..range.len]) |i, *segment| {
             if (strip and segment.isDebug(wasm)) continue;
+            if (discarded.contains(i)) continue;
             const gop = try f.custom_sections.getOrPut(gpa, segment.section_name);
             if (!gop.found_existing) gop.value_ptr.* = .{
                 .size = 0,
@@ -2554,6 +2624,7 @@ fn processZcuRelocs(
             .data_nav => |nav_index| .{ .data = .fromNav(wasm, nav_index) },
             .data_resolution => |resolution| .{ .data = .fromResolution(wasm, resolution) },
             .stack_pointer => .{ .global = .fromSymbolName(wasm, wasm.preloaded_strings.__stack_pointer) },
+            .tls_base => .{ .global = .fromSymbolName(wasm, wasm.preloaded_strings.__tls_base) },
             .type_index => |type_index| .{ .type_index = .fromTypeIndex(type_index, &wasm.flush_buffer) },
         };
         try out.append(gpa, .{
