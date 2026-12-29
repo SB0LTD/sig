@@ -59,6 +59,9 @@ pub fn save(
 
     var defined: std.ArrayList(lib.Symbol) = .empty;
     const members = try arena.alloc(lib.Input, items.len);
+    const any_ec = options.format == .coff and for (items) |item| {
+        if (lib.symbols.isArm64Ec(item.data)) break true;
+    } else false;
     for (members, items, 0..) |*member, item, i| {
         member.* = .{
             .name = item.name,
@@ -70,8 +73,9 @@ pub fn save(
         };
         if (!options.index) continue;
         failure.member = i;
+        const ec = any_ec and lib.symbols.isForEcIndex(item.data);
         var it: lib.symbols.Iterator = try .init(item.data);
-        while (try it.next()) |name| try defined.append(arena, .{ .name = name, .member = @intCast(i) });
+        while (try it.next()) |name| try defined.append(arena, .{ .name = name, .member = @intCast(i), .ec = ec });
     }
     failure.member = null;
 
@@ -122,8 +126,7 @@ pub fn describe(err: anyerror) []const u8 {
     return switch (err) {
         error.InvalidObject => "the object file is damaged",
         error.UnsupportedBitcode => "LLVM bitcode is not supported in archives",
-        error.UnsupportedUniversal => "Mach-O files for several processors are not supported in archives; extract one with lipo",
-        error.UnsupportedArm64Ec => "ARM64EC is not supported",
+        error.UniversalArchive => "this file has archives for several processors; take one of them out with lipo first",
         error.InvalidArchive => "this is not an archive, or it is damaged",
         error.UnsupportedNestedThin => "a thin archive that refers to members of other archives is not supported",
         error.TooManyMembers => "a COFF archive holds at most 65535 members",

@@ -23,6 +23,7 @@ const abi = @import("abi.sig");
 const bits = @import("bits.sig");
 const encoder = @import("encoder.sig");
 const stack_protector = @import("../stack_protector.sig");
+const codegen_coverage = @import("../coverage.sig");
 
 const Condition = bits.Condition;
 const Immediate = bits.Immediate;
@@ -130,6 +131,9 @@ mir_strings: std.HashMapUnmanaged(
 ) = .empty,
 mir_locals: std.ArrayList(Mir.Local) = .empty,
 mir_table: std.ArrayList(Mir.Inst.Index) = .empty,
+mir_coverage: std.ArrayList(Mir.Inst.Index) = .empty,
+/// Whether to count for `-ffuzz`.
+coverage: bool = false,
 
 /// The value is an offset into the `Function` `code` from the beginning.
 /// To perform the reloc, write 32-bit signed little-endian integer
@@ -1037,6 +1041,7 @@ pub fn generate(
         function.mir_locals.deinit(gpa);
         function.mir_extra.deinit(gpa);
         function.mir_table.deinit(gpa);
+        function.mir_coverage.deinit(gpa);
     }
     try function.inst_tracking.ensureTotalCapacity(gpa, Temp.Index.max);
     for (0..Temp.Index.max) |temp_index| {
@@ -1057,6 +1062,7 @@ pub fn generate(
     );
 
     const fn_info = zcu.typeToFunc(fn_type).?;
+    function.coverage = codegen_coverage.enabled(mod, &func, fn_info.cc, ip);
     var call_info = try function.resolveCallingConventionValues(fn_info, &.{}, .args_frame);
     defer call_info.deinit(&function);
 
@@ -1113,6 +1119,7 @@ pub fn generate(
     try function.mir_string_bytes.shrinkToLen(gpa);
     try function.mir_locals.shrinkToLen(gpa);
     try function.mir_table.shrinkToLen(gpa);
+    try function.mir_coverage.shrinkToLen(gpa);
 
     return .{
         .instructions = function.mir_instructions.toOwnedSlice(),
@@ -1120,6 +1127,7 @@ pub fn generate(
         .string_bytes = function.mir_string_bytes.toOwnedSliceAssert(),
         .locals = function.mir_locals.toOwnedSliceAssert(),
         .table = function.mir_table.toOwnedSliceAssert(),
+        .coverage = function.mir_coverage.toOwnedSliceAssert(),
         .frame_locs = function.frame_locs.toOwnedSlice(),
     };
 }
@@ -1169,6 +1177,7 @@ pub fn generateLazy(
         function.mir_locals.deinit(gpa);
         function.mir_extra.deinit(gpa);
         function.mir_table.deinit(gpa);
+        function.mir_coverage.deinit(gpa);
     }
     try function.inst_tracking.ensureTotalCapacity(gpa, Temp.Index.max);
     for (0..Temp.Index.max) |temp_index| {
@@ -2144,7 +2153,7 @@ fn gen(
             if (fn_info.cc == .auto) self.register_manager.getRegAssumeFree(.r11, null);
             const slot = try self.allocFrameIndex(.init(.{ .size = 8, .alignment = .@"8" }));
             self.stack_guard = slot;
-            try self.asmRegisterMemory(.{ ._, .mov }, .r11, stack_guard_value);
+            try self.loadStackGuard();
             try self.asmMemoryRegister(.{ ._, .mov }, .{
                 .base = .{ .frame = slot },
                 .mod = .{ .rm = .{ .size = .qword } },
@@ -2239,15 +2248,30 @@ fn gen(
             });
             const backpatch_restore_vectors = if (fn_info.cc == .x86_64_win) try self.asmVectorPlaceholders() else null;
             if (self.stack_guard) |slot| {
-                try self.asmRegisterMemory(.{ ._, .mov }, .r11, .{
-                    .base = .{ .frame = slot },
-                    .mod = .{ .rm = .{ .size = .qword } },
-                });
-                try self.asmRegisterMemory(.{ ._, .sub }, .r11, stack_guard_value);
+                const saved: Memory = .{ .base = .{ .frame = slot }, .mod = .{ .rm = .{ .size = .qword } } };
+                try self.loadStackGuard();
+                try self.asmRegisterMemory(.{ ._, .sub }, .r11, saved);
                 const intact = try self.asmJccReloc(.z, undefined);
                 const call_frame_align = &self.frame_allocs.items(.abi_align)[@backingInt(FrameIndex.call_frame)];
                 call_frame_align.* = call_frame_align.max(.@"16");
-                try self.asmImmediate(.{ ._, .call }, .{ .extern_func = try self.addString("__stack_chk_fail") });
+                const failure = stack_protector.failure(self.target);
+                const windows = self.target.os.tag == .windows;
+                const argument: Register = if (windows) .rcx else .rdi;
+                switch (failure.argument) {
+                    .none => {},
+                    .value => try self.asmRegisterMemory(.{ ._, .mov }, argument, saved),
+                    .text => {
+                        // An empty string.
+                        try self.asmMemoryImmediate(.{ ._, .mov }, saved, .u(0));
+                        try self.asmRegisterMemory(.{ ._, .lea }, argument, saved);
+                    },
+                }
+                if (windows) {
+                    // The callee may use 32 bytes above the return address.
+                    const call_frame_size = &self.frame_allocs.items(.abi_size)[@backingInt(FrameIndex.call_frame)];
+                    call_frame_size.* = @max(call_frame_size.*, 32);
+                }
+                try self.asmImmediate(.{ ._, .call }, .{ .extern_func = try self.addString(failure.name) });
                 self.performReloc(intact);
             }
             const backpatch_stack_dealloc = try self.asmPlaceholder();
@@ -2437,11 +2461,18 @@ fn setVectorMoves(self: *CodeGen, first: Mir.Inst.Index, pushed: u32, regs: u16,
     }
 }
 
-/// What the C library puts there for each thread (`target_util.supportsStackProtector`).
-const stack_guard_value: Memory = .{
-    .base = .{ .reg = .fs },
-    .mod = .{ .rm = .{ .size = .qword, .disp = 0x28 } },
-};
+fn loadStackGuard(self: *CodeGen) !void {
+    try self.asmRegisterMemory(.{ ._, .mov }, .r11, switch (stack_protector.guard(self.target)) {
+        .thread => |offset| .{
+            .base = .{ .reg = .fs },
+            .mod = .{ .rm = .{ .size = .qword, .disp = offset } },
+        },
+        .symbol => |name| .{
+            .base = .{ .extern_func = try self.addString(name) },
+            .mod = .{ .rm = .{ .size = .qword } },
+        },
+    });
+}
 
 fn genMainBody(
     cg: *CodeGen,
@@ -2500,7 +2531,24 @@ fn genMainBody(
         if (fn_info.is_var_args) try cg.asmPseudo(.pseudo_dbg_var_args_none);
     }
 
+    try cg.coveragePoint();
     try cg.genBody(main_body[air_arg_count..]);
+}
+
+/// Counts that this place has been reached.
+fn coveragePoint(cg: *CodeGen) InnerError!void {
+    if (!cg.coverage) return;
+    try cg.spillEflagsIfOccupied();
+    const counters = (try cg.register_manager.allocReg(null, abi.RegisterClass.gp)).to64();
+    try cg.asmRegisterMemory(.{ ._, .lea }, counters, .{
+        .base = .{ .extern_func = try cg.addString(codegen_coverage.counters_name) },
+    });
+    const number = cg.mir_coverage.items.len;
+    try cg.mir_coverage.append(cg.gpa, @intCast(cg.mir_instructions.len));
+    try cg.asmMemoryImmediate(.{ .@"lock _", .add }, .{
+        .base = .{ .reg = counters },
+        .mod = .{ .rm = .{ .size = .byte, .disp = @intCast(number) } },
+    }, .u(1));
 }
 
 fn checkInvariantsAfterAirInst(cg: *CodeGen) void {
@@ -178414,6 +178462,7 @@ fn genTry(
     const state = try self.saveState();
 
     for (liveness_cond_br.else_deaths) |death| try self.processDeath(death, .{});
+    try self.coveragePoint();
     try self.genBodyBlock(body);
     try self.restoreState(state, &.{}, .{
         .emit_instructions = false,
@@ -178486,6 +178535,7 @@ fn airCondBr(self: *CodeGen, inst: Air.Inst.Index) !void {
     const reloc = try self.genCondBrMir(cond_ty, cond);
 
     for (liveness_cond_br.then_deaths) |death| try self.processDeath(death, .{});
+    if (cond_br.branch_hints.then_cov == .poi) try self.coveragePoint();
     try self.genBodyBlock(then_body);
     try self.restoreState(state, &.{}, .{
         .emit_instructions = false,
@@ -178497,6 +178547,7 @@ fn airCondBr(self: *CodeGen, inst: Air.Inst.Index) !void {
     if (reloc) |r| self.performReloc(r);
 
     for (liveness_cond_br.else_deaths) |death| try self.processDeath(death, .{});
+    if (cond_br.branch_hints.else_cov == .poi) try self.coveragePoint();
     try self.genBodyBlock(else_body);
     try self.restoreState(state, &.{}, .{
         .emit_instructions = false,

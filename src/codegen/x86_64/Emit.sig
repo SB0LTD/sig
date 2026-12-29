@@ -4,6 +4,8 @@ lower: Lower,
 bin_file: *link.File,
 pt: Zcu.PerThread,
 atom_id: link.File.AtomId,
+/// `.none` for what is generated for a type.
+func_index: InternPool.Index,
 debug_output: link.File.DebugInfoOutput,
 w: *std.Io.Writer,
 
@@ -27,10 +29,18 @@ pub fn emitMir(emit: *Emit) Error!void {
     emit.relocs.clearRetainingCapacity();
     emit.table_relocs.clearRetainingCapacity();
     var local_index: usize = 0;
+    const coverage_base: i32 = @intCast(emit.pt.zcu.fuzz_points.items.len);
+    var coverage = emit.lower.mir.coverage;
     for (0..emit.lower.mir.instructions.len) |mir_i| {
         const mir_index: Mir.Inst.Index = @intCast(mir_i);
         emit.code_offset_mapping.items[mir_index] = @intCast(emit.w.end);
         const lowered = try emit.lower.lowerMir(mir_index);
+        const counts = coverage.len != 0 and coverage[0] == mir_index;
+        // `add byte ptr [register + number]`
+        if (counts) emit.lower.result_insts[0].ops[0].mem.sib.disp += coverage_base;
+        defer if (counts) {
+            coverage = coverage[1..];
+        };
         var lowered_relocs = lowered.relocs;
         lowered_inst: for (lowered.insts, 0..) |lowered_inst, lowered_index| {
             if (lowered_inst.prefix == .directive) {
@@ -150,7 +160,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                         else if (emit.bin_file.cast(.elf2)) |elf| try elf.externSymbol(.{
                             .name = extern_func.toSlice(&emit.lower.mir).?,
                             .lib_name = null,
-                            .type = .FUNC,
+                            .type = if (stack_protector.isVariable(extern_func.toSlice(&emit.lower.mir).?)) .OBJECT else .FUNC,
                         }) else if (emit.bin_file.cast(.macho)) |macho_file|
                             @fromBackingInt(@intCast(try macho_file.getGlobalSymbol(extern_func.toSlice(&emit.lower.mir).?, null)))
                         else if (emit.bin_file.cast(.coff)) |coff| @fromBackingInt(@intCast(@backingInt(try coff.globalSymbol(.{
@@ -710,6 +720,14 @@ pub fn emitMir(emit: *Emit) Error!void {
         }
     }
     emit.code_offset_mapping.items[emit.lower.mir.instructions.len] = @intCast(emit.w.end);
+    for (emit.lower.mir.coverage) |mir_index| @import("../coverage.sig").add(
+        emit.pt.zcu,
+        emit.pt.zcu.funcInfo(emit.func_index).owner_nav,
+        emit.code_offset_mapping.items[mir_index + 1],
+    ) catch |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+        error.TooManyPoints => return emit.fail("too much code for the counters of the fuzzer", .{}),
+    };
     for (emit.relocs.items) |reloc| {
         const target = emit.code_offset_mapping.items[reloc.target];
         const disp = @as(i64, @intCast(target)) - @as(i64, @intCast(reloc.inst_offset + reloc.inst_length)) + reloc.target_offset;
@@ -1056,6 +1074,7 @@ const link = @import("../../link.sig");
 const log = std.log.scoped(.emit);
 const Lower = @import("Lower.sig");
 const Mir = @import("Mir.sig");
+const stack_protector = @import("../stack_protector.sig");
 const std = @import("std");
 const Type = @import("../../Type.sig");
 const Zcu = @import("../../Zcu.sig");

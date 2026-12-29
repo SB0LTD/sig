@@ -410,9 +410,14 @@ pub fn resolve(options: Options) ResolveError!Config {
         }
 
         if (options.any_fuzz) {
-            // Fuzzing instrumentation requires the LLVM backend.
-            if (options.use_llvm == false) return error.FuzzRequiresLlvmBackend;
-            break :b true;
+            // Our own backends count for the test runner (codegen/coverage.sig).
+            const without_llvm = options.is_test and !options.san_cov_trace_pc_guard and
+                @import("../codegen/coverage.sig").supported(target, std.sig.compilerBackend(target, false));
+            if (!without_llvm) {
+                if (options.use_llvm == false) return error.FuzzRequiresLlvmBackend;
+                break :b true;
+            }
+            break :b options.use_llvm orelse use_lib_llvm;
         }
 
         if (options.use_llvm) |x| break :b x;

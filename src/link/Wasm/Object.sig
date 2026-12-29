@@ -55,6 +55,16 @@ pub const RelativeSlice = struct {
     len: u32,
 };
 
+pub const Inclusion = enum {
+    /// Everything in the object becomes part of the output (`--whole-archive`).
+    must_link,
+    /// The object was given by itself, or something needed it: a member of an archive that defines
+    /// a missing symbol. What it asks to keep is kept.
+    needed,
+    /// A member of an archive which nothing needs so far. Its definitions stand behind all others.
+    available,
+};
+
 pub const SegmentInfo = struct {
     name: Wasm.String,
     flags: Flags,
@@ -98,6 +108,12 @@ pub const TableImport = struct {
     limits_has_max: bool,
     limits_is_shared: bool,
     ref_type: std.wasm.RefType,
+};
+
+pub const TagImport = struct {
+    module_name: Wasm.String,
+    name: Wasm.String,
+    type_index: ScratchSpace.FuncTypeIndex,
 };
 
 pub const DataSegmentFlags = enum(u32) { active, passive, active_memidx };
@@ -165,6 +181,8 @@ pub const Symbol = struct {
         section: Wasm.ObjectSectionIndex,
         table: Wasm.ObjectTableIndex,
         table_import: ScratchSpace.TableImportIndex,
+        tag: Wasm.ObjectTagIndex,
+        tag_import: ScratchSpace.TagImportIndex,
     };
 };
 
@@ -174,6 +192,7 @@ pub const ScratchSpace = struct {
     func_imports: std.ArrayList(FunctionImport) = .empty,
     global_imports: std.ArrayList(GlobalImport) = .empty,
     table_imports: std.ArrayList(TableImport) = .empty,
+    tag_imports: std.ArrayList(TagImport) = .empty,
     symbol_table: std.ArrayList(Symbol) = .empty,
     segment_info: std.ArrayList(SegmentInfo) = .empty,
     exports: std.ArrayList(Export) = .empty,
@@ -187,6 +206,7 @@ pub const ScratchSpace = struct {
             table: Wasm.ObjectTableIndex,
             memory: Wasm.ObjectMemory.Index,
             global: Wasm.ObjectGlobalIndex,
+            tag: Wasm.ObjectTagIndex,
         };
     };
 
@@ -217,6 +237,15 @@ pub const ScratchSpace = struct {
         }
     };
 
+    /// Index into `tag_imports`.
+    const TagImportIndex = enum(u32) {
+        _,
+
+        fn ptr(index: TagImportIndex, ss: *const ScratchSpace) *TagImport {
+            return &ss.tag_imports.items[@backingInt(index)];
+        }
+    };
+
     /// Index into `func_types`.
     const FuncTypeIndex = enum(u32) {
         _,
@@ -233,6 +262,7 @@ pub const ScratchSpace = struct {
         ss.func_imports.deinit(gpa);
         ss.global_imports.deinit(gpa);
         ss.table_imports.deinit(gpa);
+        ss.tag_imports.deinit(gpa);
         ss.symbol_table.deinit(gpa);
         ss.segment_info.deinit(gpa);
         ss.* = undefined;
@@ -245,6 +275,7 @@ pub const ScratchSpace = struct {
         ss.func_imports.clearRetainingCapacity();
         ss.global_imports.clearRetainingCapacity();
         ss.table_imports.clearRetainingCapacity();
+        ss.tag_imports.clearRetainingCapacity();
         ss.symbol_table.clearRetainingCapacity();
         ss.segment_info.clearRetainingCapacity();
     }
@@ -257,13 +288,14 @@ pub fn parse(
     archive_member_name: ?[]const u8,
     host_name: Wasm.OptionalString,
     ss: *ScratchSpace,
-    must_link: bool,
+    inclusion: Inclusion,
     gc_sections: bool,
 ) anyerror!Object {
     const comp = wasm.base.comp;
     const gpa = comp.gpa;
     const diags = &comp.link_diags;
     const is_relocatable = wasm.base.isRelocatable();
+    const is64 = comp.root_mod.resolved_target.result.cpu.arch == .wasm64;
 
     var pos: usize = 0;
 
@@ -277,6 +309,7 @@ pub fn parse(
     const custom_segment_start: u32 = @intCast(wasm.object_custom_segments.entries.len);
     const functions_start: u32 = @intCast(wasm.object_functions.items.len);
     const tables_start: u32 = @intCast(wasm.object_tables.items.len);
+    const tags_start: u32 = @intCast(wasm.object_tags.items.len);
     const memories_start: u32 = @intCast(wasm.object_memories.items.len);
     const globals_start: u32 = @intCast(wasm.object_globals.items.len);
     const init_funcs_start: u32 = @intCast(wasm.object_init_funcs.items.len);
@@ -380,10 +413,20 @@ pub fn parse(
                                     for (0..symbol_count) |_| {
                                         const kind, pos = readEnum(Wasm.Comdat.Symbol.Type, bytes, pos);
                                         const index, pos = readLeb(u32, bytes, pos);
-                                        if (true) @panic("TODO rebase index depending on kind");
+                                        // Imports come first in each index space, and cannot be meant.
+                                        const imports_len: usize, const start: u32 = switch (kind) {
+                                            .data => .{ 0, data_segment_start },
+                                            .function => .{ ss.func_imports.items.len, functions_start },
+                                            .global => .{ ss.global_imports.items.len, globals_start },
+                                            .table => .{ ss.table_imports.items.len, tables_start },
+                                            .section => .{ 0, local_section_index_base },
+                                            .event => .{ ss.tag_imports.items.len, tags_start },
+                                        };
+                                        if (index < imports_len)
+                                            return diags.failParse(path, "import in COMDAT group '{s}'", .{name});
                                         wasm.object_comdat_symbols.appendAssumeCapacity(.{
                                             .kind = kind,
-                                            .index = index,
+                                            .index = @intCast(start + (index - imports_len)),
                                         });
                                     }
                                     comdat.* = .{
@@ -405,7 +448,13 @@ pub fn parse(
                                         .name = .none,
                                         .pointee = undefined,
                                     };
-                                    symbol.flags.initZigSpecific(must_link, gc_sections);
+                                    symbol.flags.initZigSpecific(
+                                        inclusion != .available,
+                                        // In relocatable output the flag is written, and there every
+                                        // symbol that is not local is kept anyway.
+                                        symbol.flags.no_strip or (!is_relocatable and
+                                            (inclusion == .must_link or !gc_sections)),
+                                    );
 
                                     switch (tag) {
                                         .data => {
@@ -488,9 +537,22 @@ pub fn parse(
                                                 symbol.name = (try wasm.internString(name)).toOptional();
                                             }
                                         },
-                                        else => {
-                                            log.debug("unrecognized symbol type tag: {x}", .{@backingInt(tag)});
-                                            return error.UnrecognizedSymbolType;
+                                        .event => {
+                                            const local_index, pos = readLeb(u32, bytes, pos);
+                                            if (symbol.flags.undefined) {
+                                                const tag_import: ScratchSpace.TagImportIndex = @fromBackingInt(@intCast(local_index));
+                                                symbol.pointee = .{ .tag_import = tag_import };
+                                                if (symbol.flags.explicit_name) {
+                                                    const name, pos = readBytes(bytes, pos);
+                                                    symbol.name = (try wasm.internString(name)).toOptional();
+                                                } else {
+                                                    symbol.name = tag_import.ptr(ss).name.toOptional();
+                                                }
+                                            } else {
+                                                symbol.pointee = .{ .tag = @fromBackingInt(@intCast(tags_start + (local_index - ss.tag_imports.items.len))) };
+                                                const name, pos = readBytes(bytes, pos);
+                                                symbol.name = (try wasm.internString(name)).toOptional();
+                                            }
                                         },
                                     }
                                 }
@@ -525,25 +587,16 @@ pub fn parse(
 
                         const sym = &ss.symbol_table.items[index];
 
-                        // Code compiled with -fPIC works only with the tables of addresses that a
-                        // dynamic library has.
-                        const pic = switch (tag) {
-                            .memory_addr_rel_sleb,
-                            .memory_addr_rel_sleb64,
-                            .table_index_rel_sleb,
-                            .table_index_rel_sleb64,
-                            => !is_relocatable,
-                            .global_index_leb, .global_index_i32 => switch (sym.pointee) {
-                                .global, .global_import => false,
-                                else => true,
+                        // Where code and sections end up is known only after both are written, and
+                        // only custom sections are written later than that.
+                        switch (tag) {
+                            .function_offset_i32, .function_offset_i64, .section_offset_i32 => {
+                                if (section == code_section_index or section == data_section_index) {
+                                    return diags.failParse(path, "relocation {t} outside of a custom section", .{tag});
+                                }
                             },
-                            else => false,
-                        };
-                        if (pic) return diags.failParse(
-                            path,
-                            "position-independent WebAssembly code is not supported (relocation {t}); compile without -fPIC",
-                            .{tag},
-                        );
+                            else => {},
+                        }
 
                         switch (tag) {
                             .memory_addr_leb,
@@ -636,6 +689,29 @@ pub fn parse(
                                 });
                             },
                             .global_index_leb, .global_index_i32 => {
+                                const got_entry: ?Wasm.GotEntry = switch (sym.pointee) {
+                                    .data => |i| Wasm.GotEntry.initData(i),
+                                    .function => |i| Wasm.GotEntry.initFunction(i),
+                                    .data_import => .{
+                                        .kind = .data_import,
+                                        .value = @backingInt(sym.name.unwrap().?),
+                                    },
+                                    .function_import => .{
+                                        .kind = .function_import,
+                                        .value = @backingInt(sym.name.unwrap().?),
+                                    },
+                                    else => null,
+                                };
+                                if (got_entry) |entry| {
+                                    const gop = try wasm.got.getOrPut(gpa, entry);
+                                    wasm.object_relocations.appendAssumeCapacity(.{
+                                        .tag = if (tag == .global_index_leb) .got_index_leb else .got_index_i32,
+                                        .offset = offset,
+                                        .pointee = .{ .got = @fromBackingInt(@intCast(gop.index)) },
+                                        .addend = undefined,
+                                    });
+                                    continue;
+                                }
                                 wasm.object_relocations.appendAssumeCapacity(switch (sym.pointee) {
                                     .global => .{
                                         .tag = .fromType(tag),
@@ -670,7 +746,23 @@ pub fn parse(
                                     else => unreachable,
                                 });
                             },
-                            .event_index_leb => return diags.failParse(path, "unsupported relocation: R_WASM_EVENT_INDEX_LEB", .{}),
+                            .event_index_leb => {
+                                wasm.object_relocations.appendAssumeCapacity(switch (sym.pointee) {
+                                    .tag => |tag_index| .{
+                                        .tag = .fromType(tag),
+                                        .offset = offset,
+                                        .pointee = .{ .tag = tag_index },
+                                        .addend = undefined,
+                                    },
+                                    .tag_import => .{
+                                        .tag = .fromTypeImport(tag),
+                                        .offset = offset,
+                                        .pointee = .{ .symbol_name = sym.name.unwrap().? },
+                                        .addend = undefined,
+                                    },
+                                    else => unreachable,
+                                });
+                            },
                         }
                     }
 
@@ -680,7 +772,24 @@ pub fn parse(
                     });
                 } else if (std.mem.eql(u8, section_name, "target_features")) {
                     opt_features, pos = try parseFeatures(wasm, bytes, pos, path);
-                } else if (std.mem.startsWith(u8, section_name, ".debug")) {
+                } else if (std.mem.eql(u8, section_name, "producers")) {
+                    const fields_len, pos = readLeb(u32, bytes, pos);
+                    for (0..fields_len) |_| {
+                        const field_name, pos = readBytes(bytes, pos);
+                        const field = std.meta.stringToEnum(Wasm.Producer.Field, field_name);
+                        const values_len, pos = readLeb(u32, bytes, pos);
+                        for (0..values_len) |_| {
+                            const name, pos = readBytes(bytes, pos);
+                            const producer_version, pos = readBytes(bytes, pos);
+                            try wasm.object_producers.append(gpa, .{
+                                .field = field orelse continue,
+                                .name = try wasm.internString(name),
+                                .version = try wasm.internString(producer_version),
+                                .object_index = object_index,
+                            });
+                        }
+                    }
+                } else if (isLinkedCustomSection(section_name)) {
                     const debug_content = bytes[pos..section_end];
                     pos = section_end;
 
@@ -732,6 +841,8 @@ pub fn parse(
                         },
                         .memory => {
                             const limits, pos = readLimits(bytes, pos);
+                            if (limits.flags.is_64 != is64)
+                                return diags.failParse(path, "object is for {s}-bit WebAssembly", .{if (is64) "32" else "64"});
                             const gop = try wasm.object_memory_imports.getOrPut(gpa, interned_name);
                             if (gop.found_existing) {
                                 if (gop.value_ptr.module_name != interned_module_name) {
@@ -770,6 +881,13 @@ pub fn parse(
                         .table => {
                             const ref_type, pos = readEnum(std.wasm.RefType, bytes, pos);
                             const limits, pos = readLimits(bytes, pos);
+                            // The table of function pointers is the one with indexes of that size.
+                            const table_is64 = is64 and interned_name == wasm.preloaded_strings.__indirect_function_table;
+                            if (limits.flags.is_64 != table_is64) return diags.failParse(
+                                path,
+                                "table '{s}' with {s}-bit indexes",
+                                .{ name, if (limits.flags.is_64) "64" else "32" },
+                            );
                             try ss.table_imports.append(gpa, .{
                                 .name = interned_name,
                                 .module_name = interned_module_name,
@@ -778,6 +896,16 @@ pub fn parse(
                                 .limits_has_max = limits.flags.has_max,
                                 .limits_is_shared = limits.flags.is_shared,
                                 .ref_type = ref_type,
+                            });
+                        },
+                        .tag => {
+                            const attribute, pos = readLeb(u8, bytes, pos);
+                            if (attribute != 0) return error.UnsupportedTagAttribute;
+                            const type_index, pos = readLeb(u32, bytes, pos);
+                            try ss.tag_imports.append(gpa, .{
+                                .module_name = interned_module_name,
+                                .name = interned_name,
+                                .type_index = @fromBackingInt(@intCast(type_index)),
                             });
                         },
                     }
@@ -795,6 +923,7 @@ pub fn parse(
                 for (try wasm.object_tables.addManyAsSlice(gpa, tables_len)) |*table| {
                     const ref_type, pos = readEnum(std.wasm.RefType, bytes, pos);
                     const limits, pos = readLimits(bytes, pos);
+                    if (limits.flags.is_64) return diags.failParse(path, "definition of a table with 64-bit indexes", .{});
                     table.* = .{
                         .name = .none,
                         .module_name = .none,
@@ -820,6 +949,20 @@ pub fn parse(
                         },
                         .limits_min = limits.min,
                         .limits_max = limits.max,
+                    };
+                }
+            },
+            .tag => {
+                const tags_len, pos = readLeb(u32, bytes, pos);
+                for (try wasm.object_tags.addManyAsSlice(gpa, tags_len)) |*tag| {
+                    const attribute, pos = readLeb(u8, bytes, pos);
+                    if (attribute != 0) return error.UnsupportedTagAttribute;
+                    const type_index, pos = readLeb(u32, bytes, pos);
+                    tag.* = .{
+                        .name = .none,
+                        .flags = .{},
+                        .type_index = ss.func_types.items[type_index],
+                        .object_index = object_index,
                     };
                 }
             },
@@ -868,6 +1011,7 @@ pub fn parse(
                             .table => .{ .table = @fromBackingInt(@intCast(tables_start + (index - ss.table_imports.items.len))) },
                             .memory => .{ .memory = @fromBackingInt(@intCast(memories_start + index)) },
                             .global => .{ .global = @fromBackingInt(@intCast(globals_start + (index - ss.global_imports.items.len))) },
+                            .tag => .{ .tag = @fromBackingInt(@intCast(tags_start + (index - ss.tag_imports.items.len))) },
                         },
                     };
                 }
@@ -947,7 +1091,8 @@ pub fn parse(
             return diags.failParse(path, "object has TLS segment but target CPU feature bulk_memory is disabled", .{});
     }
 
-    const features = opt_features orelse return error.MissingFeatures;
+    // The section is missing in objects made for no more than the first version of WebAssembly.
+    const features = opt_features orelse @as(Wasm.Feature.Set, .fromString(try wasm.internString("")));
     for (features.slice(wasm)) |feat| {
         log.debug("feature: {s}{s}", .{ @tagName(feat.prefix), @tagName(feat.tag) });
         switch (feat.prefix) {
@@ -956,6 +1101,7 @@ pub fn parse(
                 .@"shared-mem" => if (comp.config.shared_memory) {
                     return diags.failParse(path, "object forbids shared-mem but compilation enables it", .{});
                 },
+                .memory64 => if (is64) return diags.failParse(path, "object forbids memory64", .{}),
                 else => {
                     const f = feat.tag.toCpuFeature().?;
                     if (cpu.has(.wasm, f)) {
@@ -971,6 +1117,7 @@ pub fn parse(
                 .@"shared-mem" => if (!comp.config.shared_memory) {
                     return diags.failParse(path, "object requires shared-mem but compilation disables it", .{});
                 },
+                .memory64 => if (!is64) return diags.failParse(path, "object is for 64-bit WebAssembly", .{}),
                 else => {
                     const f = feat.tag.toCpuFeature().?;
                     if (!cpu.has(.wasm, f)) {
@@ -1064,6 +1211,7 @@ pub fn parse(
                     source_location.addNote(&err, "imported as '{s}' here", .{ptr.name.slice(wasm)});
                     continue;
                 }
+                if (gop.value_ptr.resolution == .unresolved) strengthenImport(&gop.value_ptr.flags, symbol.flags);
             } else {
                 gop.value_ptr.* = .{
                     .flags = symbol.flags,
@@ -1121,6 +1269,7 @@ pub fn parse(
                     source_location.addNote(&err, "imported as '{s}' here", .{ptr.name.slice(wasm)});
                     continue;
                 }
+                if (gop.value_ptr.resolution == .unresolved) strengthenImport(&gop.value_ptr.flags, symbol.flags);
             } else {
                 gop.value_ptr.* = .{
                     .flags = symbol.flags,
@@ -1186,6 +1335,63 @@ pub fn parse(
                 gop.value_ptr.flags.ref_type = .from(ptr.ref_type);
             }
         },
+        .tag_import => |index| {
+            const ptr = index.ptr(ss);
+            const name = symbol.name.unwrap() orelse ptr.name;
+            if (symbol.flags.binding == .local) {
+                diags.addParseError(path, "local symbol '{s}' references import", .{name.slice(wasm)});
+                continue;
+            }
+            const type_index = ptr.type_index.ptr(ss).*;
+            const gop = try wasm.object_tag_imports.getOrPut(gpa, name);
+            if (gop.found_existing) {
+                if (gop.value_ptr.type != type_index) {
+                    try addTagMismatch(wasm, name, gop.value_ptr, source_location, type_index);
+                    continue;
+                }
+                if (gop.value_ptr.resolution == .unresolved) strengthenImport(&gop.value_ptr.flags, symbol.flags);
+            } else {
+                gop.value_ptr.* = .{
+                    .flags = symbol.flags,
+                    .module_name = ptr.module_name.toOptional(),
+                    .name = ptr.name,
+                    .source_location = source_location,
+                    .resolution = .unresolved,
+                    .type = type_index,
+                };
+            }
+        },
+        .tag => |index| {
+            assert(!symbol.flags.undefined);
+            const ptr = index.ptr(wasm);
+            ptr.name = symbol.name;
+            ptr.flags = symbol.flags;
+            if (symbol.flags.binding == .local) continue; // No participation in symbol resolution.
+            const name = symbol.name.unwrap().?;
+            const gop = try wasm.object_tag_imports.getOrPut(gpa, name);
+            if (gop.found_existing) {
+                if (gop.value_ptr.type != ptr.type_index) {
+                    try addTagMismatch(wasm, name, gop.value_ptr, source_location, ptr.type_index);
+                    continue;
+                }
+                if (gop.value_ptr.resolution != .unresolved and gop.value_ptr.flags.binding != .weak) {
+                    if (ptr.flags.binding == .weak or inclusion == .available) continue; // Keep the existing one.
+                    var err = try diags.addErrorWithNotes(2);
+                    try err.addMsg("symbol collision: {s}", .{name.slice(wasm)});
+                    gop.value_ptr.source_location.addNote(&err, "exported here", .{});
+                    source_location.addNote(&err, "exported here", .{});
+                    continue;
+                }
+            }
+            gop.value_ptr.* = .{
+                .flags = symbol.flags,
+                .module_name = host_name,
+                .name = name,
+                .source_location = source_location,
+                .resolution = .fromObjectTag(index),
+                .type = ptr.type_index,
+            };
+        },
         .data_import => {
             const name = symbol.name.unwrap().?;
             if (symbol.flags.binding == .local) {
@@ -1197,7 +1403,9 @@ pub fn parse(
                 .flags = symbol.flags,
                 .source_location = source_location,
                 .resolution = .unresolved,
-            };
+            } else if (gop.value_ptr.resolution == .unresolved) {
+                strengthenImport(&gop.value_ptr.flags, symbol.flags);
+            }
         },
         .function => |index| {
             assert(!symbol.flags.undefined);
@@ -1230,9 +1438,7 @@ pub fn parse(
                     // Keep the existing one.
                     continue;
                 }
-                // A linker takes a member out of an archive only for a symbol that is still missing.
-                // Here all of them are read, and the first definition stays.
-                if (archive_member_name != null and !must_link) continue;
+                if (inclusion == .available) continue; // The first definition stays.
                 var err = try diags.addErrorWithNotes(2);
                 try err.addMsg("symbol collision: {s}", .{name.slice(wasm)});
                 gop.value_ptr.source_location.addNote(&err, "exported as {f} here", .{ptr.type_index.fmt(wasm)});
@@ -1290,9 +1496,7 @@ pub fn parse(
                     // Keep the existing one.
                     continue;
                 }
-                // A linker takes a member out of an archive only for a symbol that is still missing.
-                // Here all of them are read, and the first definition stays.
-                if (archive_member_name != null and !must_link) continue;
+                if (inclusion == .available) continue; // The first definition stays.
                 var err = try diags.addErrorWithNotes(2);
                 try err.addMsg("symbol collision: {s}", .{name.slice(wasm)});
                 gop.value_ptr.source_location.addNote(&err, "exported as {s} here", .{@tagName(existing_ty.valtype)});
@@ -1338,9 +1542,7 @@ pub fn parse(
                     // Keep the existing one.
                     continue;
                 }
-                // A linker takes a member out of an archive only for a symbol that is still missing.
-                // Here all of them are read, and the first definition stays.
-                if (archive_member_name != null and !must_link) continue;
+                if (inclusion == .available) continue; // The first definition stays.
                 var err = try diags.addErrorWithNotes(2);
                 try err.addMsg("symbol collision: {s}", .{name.slice(wasm)});
                 gop.value_ptr.source_location.addNote(&err, "exported here", .{});
@@ -1370,7 +1572,7 @@ pub fn parse(
     // that the symbol table can take precedence, overriding the export name.
     for (ss.exports.items) |*exp| {
         switch (exp.pointee) {
-            inline .function, .table, .memory, .global => |index| {
+            inline .function, .table, .memory, .global, .tag => |index| {
                 const ptr = index.ptr(wasm);
                 ptr.name = exp.name.toOptional();
                 ptr.flags.exported = true;
@@ -1449,8 +1651,49 @@ pub fn parse(
         .code_section_index = code_section_index,
         .global_section_index = global_section_index,
         .data_section_index = data_section_index,
-        .is_included = must_link,
+        .is_included = inclusion == .must_link,
     };
+}
+
+/// Custom sections whose contents are put one after another into the output. Those left out here are
+/// about the object itself, or are written by the linker.
+fn isLinkedCustomSection(name: []const u8) bool {
+    const own = std.StaticStringMap(void).initComptime(.{
+        .{"name"},
+        .{"producers"},
+        .{"target_features"},
+        .{"build_id"},
+        .{"sourceMappingURL"},
+        .{"external_debug_info"},
+        .{"dylink"},
+        .{"dylink.0"},
+        // What compilers leave for themselves.
+        .{".llvmbc"},
+        .{".llvmcmd"},
+        .{".llvm.lto"},
+    });
+    // The hints for branches count from the first function of the module.
+    return !own.has(name) and !std.mem.startsWith(u8, name, "metadata.code.");
+}
+
+fn addTagMismatch(
+    wasm: *Wasm,
+    name: Wasm.String,
+    existing: *const Wasm.TagImport,
+    source_location: Wasm.SourceLocation,
+    type_index: Wasm.FunctionType.Index,
+) !void {
+    var err = try wasm.base.comp.link_diags.addErrorWithNotes(2);
+    try err.addMsg("exception tag '{s}' with different types", .{name.slice(wasm)});
+    existing.source_location.addNote(&err, "{f} here", .{existing.type.fmt(wasm)});
+    source_location.addNote(&err, "{f} here", .{type_index.fmt(wasm)});
+}
+
+/// A symbol that several objects refer to is as important as the most demanding of them says.
+fn strengthenImport(existing: *Wasm.SymbolFlags, new: Wasm.SymbolFlags) void {
+    if (new.binding == .strong) existing.binding = .strong;
+    if (new.no_strip) existing.no_strip = true;
+    if (new.must_link) existing.must_link = true;
 }
 
 /// Based on the "features" custom section, parses it into a list of
@@ -1517,12 +1760,13 @@ fn readEnum(comptime T: type, bytes: []const u8, pos: usize) struct { T, usize }
 
 fn readLimits(bytes: []const u8, start_pos: usize) struct { std.wasm.Limits, usize } {
     const flags: std.wasm.Limits.Flags = @bitCast(bytes[start_pos]);
-    const min, const max_pos = readLeb(u32, bytes, start_pos + 1);
-    const max, const end_pos = if (flags.has_max) readLeb(u32, bytes, max_pos) else .{ 0, max_pos };
+    // With 64-bit addresses the numbers have 64 bits as well. No memory has that many pages.
+    const min, const max_pos = readLeb(u64, bytes, start_pos + 1);
+    const max, const end_pos = if (flags.has_max) readLeb(u64, bytes, max_pos) else .{ @as(u64, 0), max_pos };
     return .{ .{
         .flags = flags,
-        .min = min,
-        .max = max,
+        .min = std.math.lossyCast(u32, min),
+        .max = std.math.lossyCast(u32, max),
     }, end_pos };
 }
 

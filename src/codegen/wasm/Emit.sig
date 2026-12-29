@@ -52,18 +52,18 @@ pub fn lower(emit: *Emit) Error!void {
         writeUleb128(code, mir.prologue.sp_local);
         // get the total stack size
         const aligned_stack: i32 = @intCast(stack_alignment.forward(mir.prologue.stack_size));
-        code.appendAssumeCapacity(@backingInt(std.wasm.Opcode.i32_const));
+        code.appendAssumeCapacity(@backingInt(@as(std.wasm.Opcode, if (is_wasm32) .i32_const else .i64_const)));
         writeSleb128(code, aligned_stack);
         // subtract it from the current stack pointer
-        code.appendAssumeCapacity(@backingInt(std.wasm.Opcode.i32_sub));
+        code.appendAssumeCapacity(@backingInt(@as(std.wasm.Opcode, if (is_wasm32) .i32_sub else .i64_sub)));
         if (align_bytes != 16) {
             // Get negative stack alignment
             const neg_stack_align = @as(i32, @intCast(align_bytes)) * -1;
-            code.appendAssumeCapacity(@backingInt(std.wasm.Opcode.i32_const));
+            code.appendAssumeCapacity(@backingInt(@as(std.wasm.Opcode, if (is_wasm32) .i32_const else .i64_const)));
             writeSleb128(code, neg_stack_align);
             // Bitwise-and the value to get the new stack pointer to ensure the
             // pointers are aligned with the abi alignment.
-            code.appendAssumeCapacity(@backingInt(std.wasm.Opcode.i32_and));
+            code.appendAssumeCapacity(@backingInt(@as(std.wasm.Opcode, if (is_wasm32) .i32_and else .i64_and)));
         }
         // The bottom will be used to calculate all stack pointer offsets.
         code.appendAssumeCapacity(@backingInt(std.wasm.Opcode.local_tee));
@@ -121,12 +121,31 @@ pub fn lower(emit: *Emit) Error!void {
             continue :loop tags[inst];
         },
         .nav_tls_addr => {
-            assert(!is_obj);
             try code.ensureUnusedCapacity(gpa, 2 * 11 + 1);
             code.appendAssumeCapacity(@backingInt(std.wasm.Opcode.global_get));
-            writeUleb128(code, @as(u32, @intCast(wasm.globals.getIndex(.__tls_base).?)));
+            if (is_obj) {
+                try wasm.zcu_relocations.append(gpa, .{
+                    .offset = @intCast(code.items.len),
+                    .pointee = .tls_base,
+                    .tag = .global_index_leb,
+                    .addend = 0,
+                });
+                appendUlebRelocPlaceholder(code);
+            } else {
+                writeUleb128(code, @backingInt(Wasm.GlobalIndex.fromResolution(wasm, .__tls_base).?));
+            }
             code.appendAssumeCapacity(@backingInt(@as(std.wasm.Opcode, if (is_wasm32) .i32_const else .i64_const)));
-            writeSleb128(code, wasm.navAddr(datas[inst].nav_index) - wasm.flush_buffer.virtual_addrs.tls_start.?);
+            if (is_obj) {
+                try wasm.zcu_relocations.append(gpa, .{
+                    .offset = @intCast(code.items.len),
+                    .pointee = .{ .data_nav = datas[inst].nav_index },
+                    .tag = if (is_wasm32) .memory_addr_tls_sleb else .memory_addr_tls_sleb64,
+                    .addend = 0,
+                });
+                appendSlebRelocPlaceholder(code, is_wasm32);
+            } else {
+                writeSleb128(code, wasm.navAddr(datas[inst].nav_index) - wasm.flush_buffer.virtual_addrs.tls_start.?);
+            }
             code.appendAssumeCapacity(@backingInt(@as(std.wasm.Opcode, if (is_wasm32) .i32_add else .i64_add)));
             inst += 1;
             continue :loop tags[inst];

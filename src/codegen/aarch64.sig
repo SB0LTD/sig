@@ -379,6 +379,9 @@ pub fn generate(
     try isel.finishAnalysis();
     isel.verify(false);
 
+    isel.counts = @import("coverage.sig").enabled(mod, &func, func_type.cc, ip);
+    const guarded = func_type.cc != .naked and stack_protector.needed(zcu, mod, air.*);
+    if (guarded and isel.returns) try isel.checkStackGuard();
     isel.blocks.values()[0] = .{
         .live_registers = isel.live_registers,
         .target_label = @intCast(isel.instructions.items.len),
@@ -413,6 +416,9 @@ pub fn generate(
         .what = what,
     });
 
+    // The arguments are not in these registers.
+    if (isel.counts) try isel.coveragePoint(.ip0, .ip1);
+    if (guarded) try isel.saveStackGuard();
     const prologue = isel.instructions.items.len;
     // A `callconv(.naked)` function has no compiler-managed frame: it emits only
     // its own body (typically inline asm), with no register saves, no stack
@@ -431,6 +437,7 @@ pub fn generate(
     try isel.uav_relocs.shrinkToLen(gpa);
     try isel.lazy_relocs.shrinkToLen(gpa);
     try isel.global_relocs.shrinkToLen(gpa);
+    try isel.coverage.shrinkToLen(gpa);
     try isel.literal_relocs.shrinkToLen(gpa);
     try isel.owned_reloc_names.shrinkToLen(gpa);
     try isel.marks.shrinkToLen(gpa);
@@ -447,6 +454,7 @@ pub fn generate(
         .uav_relocs = isel.uav_relocs.toOwnedSliceAssert(),
         .lazy_relocs = isel.lazy_relocs.toOwnedSliceAssert(),
         .global_relocs = isel.global_relocs.toOwnedSliceAssert(),
+        .coverage = isel.coverage.toOwnedSliceAssert(),
         .literal_relocs = isel.literal_relocs.toOwnedSliceAssert(),
         .owned_reloc_names = isel.owned_reloc_names.toOwnedSliceAssert(),
         .marks = isel.marks.toOwnedSliceAssert(),
@@ -462,6 +470,7 @@ const Air = @import("../Air.sig");
 const assert = std.safety.assert;
 const InternPool = @import("../InternPool.sig");
 const link = @import("../link.sig");
+const stack_protector = @import("stack_protector.sig");
 const std = @import("std");
 const tracking_log = std.log.scoped(.tracking);
 const Type = @import("../Type.sig");

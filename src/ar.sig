@@ -95,6 +95,7 @@ const Contents = struct {
         const bytes = t.read(sub_path);
         // `ar` may be told to fill a file that a script has only created.
         if (bytes.len == 0) return c;
+        if (lib.universal.is(bytes)) fatal("{s}: {s}", .{ sub_path, archive.describe(error.UniversalArchive) });
         var reader = lib.Reader.init(bytes) catch |err| fatal("{s}: {s}", .{ sub_path, archive.describe(err) });
         c.format = reader.format;
         c.thin = reader.thin;
@@ -141,7 +142,7 @@ fn hasObjects(items: []const archive.Item) bool {
 
 fn guessFormat(items: []const archive.Item) archive.Format {
     for (items) |item| switch (lib.symbols.kindOf(item.data) catch continue) {
-        .macho => return .darwin,
+        .macho, .macho_universal => return .darwin,
         .coff, .coff_import => return .coff,
         .elf, .wasm => return .gnu,
         .other => {},
@@ -667,7 +668,7 @@ const lib_usage =
     \\  /OUT:<file>       the library to write; default: the first file with .lib
     \\  /DEF:<file>       write an import library for this module definition
     \\  /NAME:<name>      the DLL's name, if the definition has none
-    \\  /MACHINE:<X64|X86|ARM|ARM64>
+    \\  /MACHINE:<X64|X86|ARM|ARM64|ARM64EC|ARM64X>
     \\  /LIST             list the members of the library
     \\  /EXTRACT:<name>   write this member to /OUT
     \\  /REMOVE:<name>    leave this member out
@@ -786,12 +787,23 @@ fn librarian(t: Tool, args: []const []const u8) Allocator.Error!u8 {
         return 0;
     }
 
+    const asked = machine != null;
     for (c.items.items) |item| {
         const m = machineOf(item.data) orelse continue;
         const wanted = machine orelse {
             machine = m;
             continue;
         };
+        // An ARM64EC program takes ARM64EC and x86-64 code, and its library may serve ARM64, too.
+        if (isEc(wanted) or isEc(m)) {
+            if (m != .AMD64 and m != .ARM64 and !isEc(m)) fatal("'{s}' is for {t}, the library is for ARM64EC", .{ item.name, m });
+            if (!isEc(wanted)) {
+                if (wanted != .AMD64 and wanted != .ARM64) fatal("'{s}' is for {t}, the library is for {t}", .{ item.name, m, wanted });
+                if (asked) fatal("'{s}' is for {t}, the library is for {t}", .{ item.name, m, wanted });
+                machine = m;
+            }
+            continue;
+        }
         if (m != wanted) fatal("'{s}' is for {t}, the library is for {t}", .{ item.name, m, wanted });
     }
     try c.save(t, out orelse try withExtension(t, files.items[0], ".lib"), .coff, true);
@@ -807,14 +819,11 @@ fn withExtension(t: Tool, file: []const u8, extension: []const u8) Allocator.Err
 }
 
 fn machineOf(data: []const u8) ?Machine {
-    const at: usize = switch (lib.symbols.kindOf(data) catch return null) {
-        .coff_import => 6,
-        // "Big" objects start with 0 and 0xffff, too.
-        .coff => if (mem.readInt(u16, data[2..4], .little) == 0xffff and mem.readInt(u16, data[0..2], .little) == 0) 6 else 0,
-        else => return null,
-    };
-    const machine: Machine = @fromBackingInt(mem.readInt(u16, data[at..][0..2], .little));
-    return machine;
+    return @fromBackingInt(lib.symbols.coffMachine(data) orelse return null);
+}
+
+fn isEc(machine: Machine) bool {
+    return machine == .ARM64EC or machine == .ARM64X;
 }
 
 fn parseMachine(name: []const u8) Machine {
@@ -823,7 +832,8 @@ fn parseMachine(name: []const u8) Machine {
     if (is(name, "x86") or is(name, "i386")) return .I386;
     if (is(name, "arm64")) return .ARM64;
     if (is(name, "arm")) return .ARMNT;
-    if (is(name, "arm64ec") or is(name, "arm64x")) fatal("{s}", .{archive.describe(error.UnsupportedArm64Ec)});
+    if (is(name, "arm64ec")) return .ARM64EC;
+    if (is(name, "arm64x")) return .ARM64X;
     fatal("unknown machine '{s}'", .{name});
 }
 
@@ -925,6 +935,7 @@ fn importLibrary(t: Tool, o: struct {
     machine: Machine,
     kill_at: bool,
 }) Allocator.Error!u8 {
+    if (isEc(o.machine)) fatal("import libraries for ARM64EC are not supported", .{});
     const source = t.cwd().readFileAllocOptions(t.io, o.def_file, t.arena, .unlimited, .of(u8), 0) catch |err|
         fatal("unable to read '{s}': {t}", .{ o.def_file, err });
     var diagnostics: def.Diagnostics = undefined;

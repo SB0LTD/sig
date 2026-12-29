@@ -14,6 +14,7 @@ const link = @import("../../link.sig");
 const Mir = @import("Mir.sig");
 const Select = @import("Select.sig");
 const isIndirect = @import("../aarch64.sig").isIndirect;
+const stack_protector = @import("../stack_protector.sig");
 const Instruction = @import("encoding.sig").Instruction;
 
 const ir = opt.ir;
@@ -46,6 +47,8 @@ pub fn generate(pt: Zcu.PerThread, func_index: InternPool.Index, air: *const Air
     const func = zcu.funcInfo(func_index);
     const mod = zcu.navFileScope(func.owner_nav).mod.?;
     if (mod.resolved_target.result.cpu.arch != .aarch64 or !front.wants(pt, mod, &func, air.instructions.len)) return null;
+    // Only the frames of `Select` have a guard value.
+    if (stack_protector.needed(zcu, mod, air.*)) return null;
     var liveness: Air.Liveness = try .analyze(zcu, air.*, &zcu.intern_pool);
     defer liveness.deinit(zcu.gpa);
     var abi: Abi = .{ .isel = .forTypes(pt, air, func.owner_nav, &mod.resolved_target.result) };
@@ -60,6 +63,8 @@ pub fn summarize(pt: Zcu.PerThread, func_index: InternPool.Index, air: Air, live
     const zcu = pt.zcu;
     const func = zcu.funcInfo(func_index);
     const mod = zcu.navFileScope(func.owner_nav).mod.?;
+    // Its array must not end up in the frame of a caller that has no guard value.
+    if (stack_protector.needed(zcu, mod, air)) return;
     var abi: Abi = .{ .isel = .forTypes(pt, &air, func.owner_nav, &mod.resolved_target.result) };
     defer abi.isel.deinit();
     const cx = context(pt, mod, func.ty, air, liveness, &abi);
