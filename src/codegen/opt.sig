@@ -28,6 +28,7 @@ const Z = @import("s390x/opt.sig");
 const Mips = @import("mips/opt.sig");
 const Ppc = @import("powerpc/opt.sig");
 const Sparc = @import("sparc64/opt.sig");
+const M68k = @import("m68k/opt.sig");
 const Avr = @import("avr/opt.sig");
 const Wasm = @import("wasm/opt.sig");
 const log = std.log.scoped(.opt);
@@ -104,7 +105,7 @@ pub const Ctx = struct {
         /// functions are left to it.
         half: bool = false,
     };
-    pub const Arch = union(enum) { x86_64: X86.Abi, aarch64: *Arm.Abi, riscv64: Riscv.Abi, x86, bpf: Bpf.Abi, arm: Arm32.Abi, loongarch64: Loong.Abi, s390x: Z.Abi, mips: Mips.Abi, ppc: Ppc.Abi, sparc64: Sparc.Abi, avr: Avr.Abi, wasm: Wasm.Abi };
+    pub const Arch = union(enum) { x86_64: X86.Abi, aarch64: *Arm.Abi, riscv64: Riscv.Abi, x86, bpf: Bpf.Abi, arm: Arm32.Abi, loongarch64: Loong.Abi, s390x: Z.Abi, mips: Mips.Abi, ppc: Ppc.Abi, sparc64: Sparc.Abi, avr: Avr.Abi, m68k: M68k.Abi, wasm: Wasm.Abi };
 
     fn typeOf(cx: *const Ctx, ref: Air.Inst.Ref) Type {
         return cx.air.typeOf(ref, &cx.pt.zcu.intern_pool);
@@ -220,6 +221,9 @@ pub const AsmRegisters = struct {
     lose: ?*const fn (lost: *Clobbers, name: []const u8) void = null,
     /// Those a constraint without a name may get, the preferred first.
     gp: []const u8,
+    /// Registers for addresses, where they are of another kind: "a" asks for one, and memory is
+    /// only reached with those.
+    addresses: []const u8 = &.{},
     sse: []const u8 = &.{},
     /// Letters besides "r" for any of `gp`.
     general: []const u8 = "",
@@ -437,6 +441,7 @@ fn speaks(cg: *const Ctx, cc: std.lang.CallingConvention.Tag) bool {
         .powerpc_sysv => cg.arch == .ppc and !cg.arch.ppc.long,
         .sparc64_sysv => cg.arch == .sparc64,
         .avr_gnu, .avr_signal, .avr_interrupt => cg.arch == .avr,
+        .m68k_gnu, .m68k_sysv, .m68k_rtd => cg.arch == .m68k,
         .wasm_mvp => cg.arch == .wasm,
         else => false,
     };
@@ -522,6 +527,7 @@ pub const Inliner = struct {
             .loongarch64 => Loong.summarize(pt, func_index, air, liveness, x),
             .s390x => Z.summarize(pt, func_index, air, liveness, x),
             .sparc64 => Sparc.summarize(pt, func_index, air, liveness, x),
+            .m68k => M68k.summarize(pt, func_index, air, liveness, x),
             .wasm32, .wasm64 => Wasm.summarize(pt, func_index, air, liveness, x),
             .powerpc, .powerpcle, .powerpc64, .powerpc64le => Ppc.summarize(pt, func_index, air, liveness, x),
             else => |arch| if (arch.isMips()) Mips.summarize(pt, func_index, air, liveness, x) else return,
@@ -761,6 +767,8 @@ pub const Build = struct {
     ret_ptr: V = none,
     /// `Conv.pop` of this function.
     pop: u32 = 0,
+    /// The function that is called now is one of the compiler's library.
+    of_library: bool = false,
     cc: std.lang.CallingConvention,
     call_align: u32,
     /// Of a function with variable arguments, and the slot where their registers are.
@@ -1560,6 +1568,7 @@ pub const Build = struct {
             inline .riscv64, .loongarch64, .s390x, .mips, .ppc, .sparc64, .avr, .wasm => |x| try x.convention(b, info, more, out),
             .arm => |x| try x.convention(b, info, more, out),
             .x86 => try X86_32.convention(b, info, more, call_, out),
+            .m68k => |x| try x.convention(b, info, more, call_, out),
             .bpf => |x| if (more.len != 0) return no("variable arguments") else try x.convention(b, info, out),
         }
         if (info.cc == .auto and b.cg.pt.zcu.comp.config.any_error_tracing) {
@@ -1721,6 +1730,7 @@ pub const Build = struct {
             .riscv64 => Riscv.library(b.cg.target, locs),
             .arm => Arm32.library(locs),
             .x86 => X86_32.library(b.cg.target, locs),
+            .m68k => M68k.library(b.cg.target, locs),
             .bpf => Bpf.library(locs),
             .loongarch64 => Loong.library(locs),
             .s390x => Z.library(locs),
@@ -1740,6 +1750,7 @@ pub const Build = struct {
             .wasm => .{ .gp = 0, .sse = 0 },
             .arm => Arm32.clobbers(),
             .x86 => X86_32.clobbers(),
+            .m68k => |x| x.clobbers(cc),
             .bpf => Bpf.clobbers(),
         };
     }
@@ -1782,6 +1793,16 @@ pub const Build = struct {
                 return b.libcall("__tls_get_addr", &.{s});
             }
             if (b.cg.arch == .arm and !Arm32.hasThreadPointer(b.cg.target)) return no("thread-local variable");
+            if (b.cg.arch == .m68k) {
+                // Two functions of C's library that give back an address, in a0.
+                const both = M68k.threadLocal(b.cg.pt.zcu, nav) == .thread_pair;
+                const id = try b.number(.{ .name = if (both) "__tls_get_addr" else "__m68k_read_tp" });
+                var locs: [1]u32 = undefined;
+                const c = M68k.library(b.cg.target, &locs);
+                const n = @intFromBool(both);
+                const p = (try b.emitCall(c.cc, id, none, (&[1]V{s})[0..n], locs[0..n], if (both) c.stack else 0, &.{.{ .loc = ir.Loc.gp(8), .off = 0, .ty = b.ptr }}))[0];
+                return if (both) p else b.bin(.add, b.ptr, p, s);
+            }
             if (b.cg.arch == .x86) {
                 const how = X86_32.threadLocal(b.cg.target, b.cg.pt.zcu, nav) orelse return no("thread-local variable");
                 if (how == .tls_gd) {
@@ -1848,6 +1869,7 @@ pub const Build = struct {
             .ppc => Ppc.nameRegs(&locs),
             .sparc64 => Sparc.nameRegs(&locs),
             .avr => Avr.nameRegs(&locs),
+            .m68k => M68k.nameRegs(&locs),
             else => return no("tag name"),
         };
         const r = try b.emitCall(.auto, id, none, &.{x}, &locs, 0, &.{
@@ -2159,6 +2181,8 @@ pub const Build = struct {
         const s = try b.symbol(.{ .name = name }, 0);
         const id = b.f.insts[s].aux;
         b.f.remove(s);
+        b.of_library = true;
+        defer b.of_library = false;
         return (try b.invoke(pt.zcu.typeToFunc(ty).?, id, none, types, args, false)).?;
     }
     /// One of the functions `Air.Legalize` knows.
@@ -3473,7 +3497,7 @@ pub const Build = struct {
             if (o.constraint.len == 0 or (o.constraint[0] != '=' and o.constraint[0] != '+')) return no("constraint of inline assembly");
             if (std.mem.eql(u8, c, "m")) {
                 if (!regs.memory or o.operand == .none) return no("memory operand of inline assembly");
-                const loc = if (regs.pick) |pick| pick("m", b.ptr.size(), &used) orelse return no("registers for inline assembly") else try pickReg(regs, "r", &used);
+                const loc = if (regs.pick) |pick| pick("m", b.ptr.size(), &used) orelse return no("registers for inline assembly") else try pickReg(regs, addressLetter(regs), &used);
                 try b.plainPointer(cg.typeOf(o.operand));
                 places[o.index] = .{ .reg = .{ .loc = loc, .ty = b.ptr, .mem = true } };
                 vals[m] = try b.get1(o.operand);
@@ -3519,7 +3543,7 @@ pub const Build = struct {
             const own = regs.stack and if (b.flat(cg.typeOf(o.operand))) |x_| x_.n == 1 and x_.ty[0] != .i64 else false;
             if (std.mem.eql(u8, c, "m") and !own) {
                 if (!regs.memory) return no("memory operand of inline assembly");
-                const loc = if (regs.pick) |pick| pick("m", b.ptr.size(), &used) orelse return no("registers for inline assembly") else try pickReg(regs, "r", &used);
+                const loc = if (regs.pick) |pick| pick("m", b.ptr.size(), &used) orelse return no("registers for inline assembly") else try pickReg(regs, addressLetter(regs), &used);
                 place.* = .{ .reg = .{ .loc = loc, .ty = b.ptr, .mem = true } };
                 vals[m] = try b.inMemory(cg.typeOf(o.operand), try b.get(o.operand));
                 locs[m] = loc;
@@ -3574,7 +3598,7 @@ pub const Build = struct {
         var room_at: V = none;
         if (ns != 0) {
             room_at = try b.slotAddr(try b.slotFor(ns * 32, .@"16"));
-            a.save_at = try pickReg(regs, "r", &used);
+            a.save_at = try pickReg(regs, addressLetter(regs), &used);
             vals[m] = room_at;
             locs[m] = a.save_at;
             markReg(&lost, a.save_at);
@@ -3665,15 +3689,20 @@ pub const Build = struct {
         if (l.kind != .gp or l.n % 2 != 0) return no("register of inline assembly");
         return ir.Loc.gp(l.n + 1);
     }
+    /// For a register that holds an address.
+    fn addressLetter(regs: *const AsmRegisters) []const u8 {
+        return if (regs.addresses.len != 0) "a" else "r";
+    }
     fn pickReg(regs: *const AsmRegisters, c: []const u8, used: *Clobbers) Error!u32 {
         for ([_][]const u8{ "rm", "mr", "r,m", "m,r" }) |either_| if (std.mem.eql(u8, c, either_)) return pickReg(regs, "r", used);
         if (c.len != 1) return no("constraint of inline assembly");
-        const float = switch (c[0]) {
+        const address = c[0] == 'a' and regs.addresses.len != 0;
+        const float = if (address) false else switch (c[0]) {
             'r', 'q', 'g' => false,
             'f', 'w', 'x' => true,
             else => |letter| if (std.mem.findScalar(u8, regs.general, letter) != null) false else return no("constraint of inline assembly"),
         };
-        for (if (float) regs.sse else regs.gp) |k| {
+        for (if (address) regs.addresses else if (float) regs.sse else regs.gp) |k| {
             const m = @as(u32, 1) << @intCast(k);
             if ((if (float) used.sse else used.gp) & m != 0) continue;
             if (c[0] == 'q' and regs.bytes & m == 0) continue;

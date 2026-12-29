@@ -5073,6 +5073,14 @@ pub fn callconvSupported(zcu: *Zcu, cc: std.lang.CallingConvention) union(enum) 
                 else => false,
             };
         },
+        .stage2_m68k => {
+            dev.check(.m68k_backend);
+            break :ok switch (cc) {
+                .m68k_gnu, .m68k_sysv, .m68k_rtd => |opts| opts.incoming_stack_alignment == null,
+                .naked => true,
+                else => false,
+            };
+        },
         .stage2_mips => {
             dev.check(.mips_backend);
             break :ok switch (cc) {

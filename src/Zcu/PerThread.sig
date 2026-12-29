@@ -368,7 +368,7 @@ fn inlines(pt: Zcu.PerThread, nav: InternPool.Nav.Index) bool {
     if (comp.time_report != null) return false;
     const mod = zcu.navFileScope(nav).mod.?;
     switch (std.sig.compilerBackend(&mod.resolved_target.result, false)) {
-        .stage2_x86_64, .stage2_aarch64, .stage2_riscv64, .stage2_x86, .stage2_arm, .stage2_bpf, .stage2_s390x, .stage2_mips, .stage2_avr, .stage2_powerpc, .stage2_sparc64, .stage2_wasm => {},
+        .stage2_x86_64, .stage2_aarch64, .stage2_riscv64, .stage2_x86, .stage2_arm, .stage2_bpf, .stage2_s390x, .stage2_mips, .stage2_m68k, .stage2_avr, .stage2_powerpc, .stage2_sparc64, .stage2_wasm => {},
         .stage2_loongarch => if (mod.resolved_target.result.cpu.arch != .loongarch64) return false,
         else => return false,
     }

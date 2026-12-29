@@ -64,6 +64,7 @@ pub fn targetOf(target: *const std.Target) ?lib.Target {
             .powerpcle => .powerpcle,
             .sparc64 => .sparc64,
             .avr => .avr,
+            .m68k => .m68k,
             else => return null,
         },
         .format = switch (target.ofmt) {

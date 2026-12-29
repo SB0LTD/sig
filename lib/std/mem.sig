@@ -797,6 +797,7 @@ const use_vectors = switch (builtin.zig_backend) {
     .stage2_avr,
     .stage2_bpf,
     .stage2_loongarch,
+    .stage2_m68k,
     .stage2_mips,
     .stage2_powerpc,
     .stage2_riscv64,
