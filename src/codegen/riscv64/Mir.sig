@@ -147,7 +147,7 @@ pub fn emit(
                 error.AlreadyReported, error.Canceled, error.OutOfMemory => |e| return e,
                 else => return zcu.codegenFail(func.owner_nav, "debug information: {t}", .{err}),
             },
-            .dwarf2, .eh_frame, .none => {},
+            else => {},
         }
         return;
     };
