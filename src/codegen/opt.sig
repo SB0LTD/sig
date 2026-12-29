@@ -2573,22 +2573,32 @@ pub const Build = struct {
             else => return no("wide operation"),
         }, ty, n, x, y)});
     }
+    /// What the library leaves alone: the memory of the integer at `r` above its last piece of 64
+    /// bits. Others read all of it, so it repeats the sign or is zero.
+    fn filled(b: *Build, ty: Type, n: Num, r: V) Error!V {
+        const k = (n.bits + 63) / 64;
+        const all: u32 = @intCast(b.tySize(ty) / 8);
+        if (k >= all) return r;
+        const x = if (n.signed) try b.imm(.sar, .i64, try b.load(.i64, r, 8 * (k - 1)), 63) else try b.con(.i64, 0);
+        for (k..all) |j| try b.store(.i64, r, @intCast(8 * j), x);
+        return r;
+    }
     fn bigBin(b: *Build, name: []const u8, ty: Type, n: Num, x: V, y: V) Error!V {
         const r = try b.fresh(b.tySize(ty), b.tyAlign(ty));
         _ = try b.limbs(name, .void, &.{ .{ .p = r }, .{ .p = x }, .{ .p = y }, .{ .n = n.bits }, .{ .n = @intFromBool(n.signed) } });
-        return r;
+        return b.filled(ty, n, r);
     }
     fn bigUn(b: *Build, name: []const u8, ty: Type, n: Num, x: V) Error!V {
         const r = try b.fresh(b.tySize(ty), b.tyAlign(ty));
         _ = try b.limbs(name, .void, &.{ .{ .p = r }, .{ .p = x }, .{ .n = n.bits }, .{ .n = @intFromBool(n.signed) } });
-        return r;
+        return b.filled(ty, n, r);
     }
     fn bigShift(b: *Build, op: ir.Op, ty: Type, n: Num, x: V, by: V) Error!V {
         const r = try b.fresh(b.tySize(ty), b.tyAlign(ty));
         _ = try b.limbs(if (op == .shl) "__shlei4" else if (op == .sar) "__ashrei4" else "__lshrei4", .void, &.{
             .{ .p = r }, .{ .p = x }, .{ .u32 = try b.resize(by, .i64, false, .i32) }, .{ .n = n.bits }, .{ .n = @intFromBool(n.signed) },
         });
-        return r;
+        return b.filled(ty, n, r);
     }
     fn bigCompare(b: *Build, op: std.math.CompareOperator, n: Num, x: V, y: V) Error!V {
         if ((op == .eq or op == .neq) and n.bits % 64 == 0 and n.bits <= 512) {
@@ -2610,7 +2620,7 @@ pub const Build = struct {
         if (b.big(from)) {
             const m = try b.bigNum(from);
             _ = try b.limbs("__resizeei4", .void, &(head ++ [_]Limb{ .{ .p = x[0] }, .{ .n = m.bits }, .{ .n = @intFromBool(m.signed) } }));
-            return r;
+            return b.filled(to, n, r);
         }
         const zero = try b.con(.i64, 0);
         var lo = zero;
@@ -2627,7 +2637,7 @@ pub const Build = struct {
             lo = try b.resize(x[0], t, m.signed, .i64);
         }
         _ = try b.limbs("__resize128ei4", .void, &(head ++ [_]Limb{ .{ .u64 = lo }, .{ .u64 = hi }, .{ .n = m.bits }, .{ .n = @intFromBool(m.signed) } }));
-        return r;
+        return b.filled(to, n, r);
     }
     fn bigSwap(b: *Build, ty: Type, x: V) Error!V {
         const n = try b.bigNum(ty);
@@ -3385,7 +3395,7 @@ pub const Build = struct {
             _ = try b.limbs("__shlsatei4", .void, &.{
                 .{ .p = r }, .{ .p = try b.inMemory(ty, try b.get(d.lhs)) }, .{ .u64 = k }, .{ .n = n.bits }, .{ .n = @intFromBool(n.signed) },
             });
-            return b.set(i, if (b.wide(ty)) try b.read(ty, r, 0, false) else &.{r});
+            return b.set(i, if (b.wide(ty)) try b.read(ty, r, 0, false) else &.{try b.filled(ty, n, r)});
         }
         const t = try b.one(ty);
         const st = try b.one(by);
@@ -3590,6 +3600,7 @@ pub const Build = struct {
         if (b.big(to)) {
             const n = try b.bigNum(to);
             if (n.bits % 64 != 0) _ = try b.limbs("__resizeei4", .void, &.{ .{ .p = p }, .{ .n = n.bits }, .{ .n = @intFromBool(n.signed) }, .{ .p = p }, .{ .n = n.bits }, .{ .n = @intFromBool(n.signed) } });
+            _ = try b.filled(to, n, p);
         }
         if (c == null) return b.set(i, &.{p});
         const r = try b.read(to, p, 0, false);
@@ -4034,6 +4045,7 @@ pub const Build = struct {
                             .sub_with_overflow => if (n.signed) "__suboei4" else "__usuboei4",
                             else => if (n.signed) "__muloei4" else "__umuloei4",
                         }, .void, &.{ .{ .p = try b.plus(r, @intCast(to.structFieldOffset(0, zcu))) }, .{ .p = p }, .{ .p = try b.get1(e.rhs) }, .{ .n = n.bits }, .{ .p = flag } });
+                        _ = try b.filled(ty, n, try b.plus(r, @intCast(to.structFieldOffset(0, zcu))));
                         break :blk try b.cmp(.ne, .i32, try b.load(.i32, flag, 0), try b.con(.i32, 0));
                     };
                     try b.store(.i8, r, @intCast(to.structFieldOffset(1, zcu)), o);
