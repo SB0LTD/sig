@@ -17,6 +17,10 @@ const Module = @import("Module.sig");
 const Lower = @import("Lower.sig");
 const x86_64 = @import("x86_64_text.sig");
 const aarch64 = @import("aarch64_text.sig");
+const x86 = @import("x86_text.sig");
+const risc = @import("risc_text.sig");
+const arm = @import("arm_text.sig");
+const machine = @import("machine.sig");
 
 const eql = std.mem.eql;
 const starts = std.mem.startsWith;
@@ -41,12 +45,21 @@ fn onThread(job: *Job, x: *cfront.Flags, result: *Error!void) void {
 
 /// What the machine of the front end is called; null: it knows none like it.
 fn targetOf(t: *const std.Target) ?cxx.target.Target {
+    const arch: cxx.target.Target.Arch = switch (t.cpu.arch) {
+        .x86_64 => .x86_64,
+        .aarch64 => .aarch64,
+        .x86 => .x86,
+        .arm => .arm,
+        .thumb => .thumb,
+        .riscv64 => .riscv64,
+        .riscv32 => .riscv32,
+        .loongarch64 => .loongarch64,
+        else => return null,
+    };
+    // Windows on x86 has rules of its own for methods, names and exceptions.
+    if (arch != .x86_64 and arch != .aarch64 and (t.os.tag != .linux or t.ofmt != .elf)) return null;
     return .{
-        .arch = switch (t.cpu.arch) {
-            .x86_64 => .x86_64,
-            .aarch64 => .aarch64,
-            else => return null,
-        },
+        .arch = arch,
         .os = switch (t.os.tag) {
             .linux => .linux,
             .macos => .macos,
@@ -79,6 +92,8 @@ const Setup = struct {
     /// Lines for a debugger; types and variables too.
     debug: bool = false,
     debug_types: bool = true,
+    /// The command line asks for tables of the unwinder.
+    tables: bool = false,
     /// The assembler did not take the text.
     failed: bool = false,
     dep: Dep = .{},
@@ -181,6 +196,10 @@ fn switch_(s: *Setup, name: []const u8, on: bool) Error!void {
     } else if (eql(u8, name, "PIE") or eql(u8, name, "pie")) {
         s.pie = on;
         s.pic = s.pic or on;
+    } else if (eql(u8, name, "unwind-tables")) {
+        s.tables = on;
+    } else if (eql(u8, name, "asynchronous-unwind-tables")) {
+        s.tables = s.tables or on;
     } else if (eql(u8, name, "unsigned-char")) {
         s.o.char_unsigned = on;
     } else if (eql(u8, name, "signed-char")) {
@@ -198,14 +217,37 @@ fn processor(job: *Job, x: *const cfront.Flags, s: *Setup) Error!void {
     const arena = job.arena;
     const cpu = &x.cpu;
     const define = "#define {s} 1\n";
-    if (cpu.arch == .x86_64) {
+    if (cpu.arch == .arm or cpu.arch == .thumb) {
+        try armMacros(job, x, s);
+    } else if (cpu.arch == .riscv64 or cpu.arch == .riscv32) {
+        const F = std.Target.riscv.Feature;
+        const Extension = struct { F, []const u8, u32 };
+        try s.text.appendSlice(arena, "#define __riscv_i 2001000\n");
+        for ([_]Extension{
+            .{ .m, "m", 2000000 },   .{ .a, "a", 2001000 },   .{ .f, "f", 2002000 },   .{ .d, "d", 2002000 },
+            .{ .c, "c", 2000000 },   .{ .zba, "zba", 1000000 }, .{ .zbb, "zbb", 1000000 }, .{ .zbs, "zbs", 1000000 },
+        }) |p| if (cpu.has(.riscv, p[0])) try s.text.print(arena, "#define __riscv_{s} {d}\n", .{ p[1], p[2] });
+        const Pair = struct { F, []const u8 };
+        for ([_]Pair{
+            .{ .m, "__riscv_mul" },          .{ .m, "__riscv_div" },    .{ .m, "__riscv_muldiv" }, .{ .a, "__riscv_atomic" },
+            .{ .c, "__riscv_compressed" },   .{ .f, "__riscv_fdiv" },   .{ .f, "__riscv_fsqrt" },
+            .{ .a, "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_1" },
+            .{ .a, "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_2" },
+            .{ .a, "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_4" },
+        }) |p| if (cpu.has(.riscv, p[0])) try s.text.print(arena, define, .{p[1]});
+        if (cpu.arch == .riscv64 and cpu.has(.riscv, .a)) try s.text.print(arena, define, .{"__GCC_HAVE_SYNC_COMPARE_AND_SWAP_8"});
+        // `missing` in cfront.sig refuses the others.
+        try s.text.appendSlice(arena, "#define __riscv_flen 64\n#define __riscv_float_abi_double 1\n");
+    } else if (cpu.arch == .loongarch64) {
+        try s.text.appendSlice(arena, "#define __loongarch_frlen 64\n#define __loongarch_hard_float 1\n#define __loongarch_double_float 1\n");
+    } else if (cpu.arch == .x86_64 or cpu.arch == .x86) {
         const F = std.Target.x86.Feature;
         const Pair = struct { F, []const u8 };
         for ([_]Pair{
             .{ .sse3, "__SSE3__" },     .{ .ssse3, "__SSSE3__" },   .{ .sse4_1, "__SSE4_1__" }, .{ .sse4_2, "__SSE4_2__" },
             .{ .avx, "__AVX__" },       .{ .avx2, "__AVX2__" },     .{ .fma, "__FMA__" },       .{ .bmi, "__BMI__" },
             .{ .bmi2, "__BMI2__" },     .{ .popcnt, "__POPCNT__" }, .{ .lzcnt, "__LZCNT__" },   .{ .cx16, "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_16" },
-        }) |p| if (cpu.has(.x86, p[0])) try s.text.print(arena, define, .{p[1]});
+        }) |p| if (cpu.has(.x86, p[0]) and (p[0] != .cx16 or cpu.arch == .x86_64)) try s.text.print(arena, define, .{p[1]});
     } else {
         if (cpu.has(.aarch64, .lse)) try s.text.print(arena, define, .{"__ARM_FEATURE_ATOMICS"});
         if (cpu.has(.aarch64, .crc)) try s.text.print(arena, define, .{"__ARM_FEATURE_CRC32"});
@@ -215,6 +257,51 @@ fn processor(job: *Job, x: *const cfront.Flags, s: *Setup) Error!void {
         const n = v.major * 10000 + v.minor * 100 + v.patch;
         try s.text.print(arena, "#define __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ {d}\n#define __ENVIRONMENT_OS_VERSION_MIN_REQUIRED__ {d}\n", .{ n, n });
     }
+}
+/// The macros of ARM's C language extensions (ACLE) that depend on the processor.
+fn armMacros(job: *Job, x: *const cfront.Flags, s: *Setup) Error!void {
+    const arena = job.arena;
+    const cpu = &x.cpu;
+    const facts = cfront.arm(cpu);
+    const m_profile = cpu.has(.arm, .mclass);
+    const Version = struct { u8, []const u8 };
+    const v: Version = if (cpu.has(.arm, .v8) and !m_profile)
+        .{ 8, if (cpu.has(.arm, .rclass)) "8R" else "8A" }
+    else if (cpu.has(.arm, .v8m_main))
+        .{ 8, "8M_MAIN" }
+    else if (facts.v7)
+        .{ 7, if (!m_profile) (if (cpu.has(.arm, .rclass)) "7R" else "7A") else if (cpu.has(.arm, .dsp)) "7EM" else "7M" }
+    else if (cpu.has(.arm, .v6t2))
+        .{ 6, "6T2" }
+    else if (cpu.has(.arm, .v6m))
+        .{ 6, "6M" }
+    else if (facts.v6k)
+        .{ 6, "6K" }
+    else
+        .{ 6, "6" };
+    const thumb2 = v[0] >= 7 or eql(u8, v[1], "6T2");
+    try s.text.print(arena, "#define __ARM_ARCH {d}\n#define __ARM_ARCH_{s}__ 1\n#define __ARM_ARCH_ISA_THUMB {d}\n", .{ v[0], v[1], @as(u32, if (thumb2) 2 else 1) });
+    if (!m_profile) try s.text.appendSlice(arena, "#define __ARM_ARCH_ISA_ARM 1\n");
+    const profile: u8 = if (cpu.has(.arm, .aclass)) 'A' else if (cpu.has(.arm, .rclass)) 'R' else if (m_profile) 'M' else 0;
+    if (profile != 0) try s.text.print(arena, "#define __ARM_ARCH_PROFILE '{c}'\n", .{profile});
+    // Of 1, 2, 4 and 8 bytes.
+    try s.text.print(arena, "#define __ARM_FEATURE_LDREX {d}\n", .{@as(u32, if (m_profile) 7 else if (facts.v6k) 15 else 4)});
+    const Pair = struct { bool, []const u8 };
+    for ([_]Pair{
+        .{ !eql(u8, v[1], "6M"), "__ARM_FEATURE_CLZ" },
+        .{ !eql(u8, v[1], "6M"), "__ARM_FEATURE_SAT" },
+        .{ !m_profile or cpu.has(.arm, .dsp), "__ARM_FEATURE_DSP" },
+        .{ !m_profile or cpu.has(.arm, .dsp), "__ARM_FEATURE_SIMD32" },
+        .{ !m_profile or v[0] >= 7, "__ARM_FEATURE_QBIT" },
+        .{ facts.hdiv, "__ARM_FEATURE_IDIV" },
+        .{ facts.hdiv, "__ARM_ARCH_EXT_IDIV__" },
+        .{ facts.fma, "__ARM_FEATURE_FMA" },
+        .{ !x.o.strict_align, "__ARM_FEATURE_UNALIGNED" },
+        .{ facts.fpu == .none, "__SOFTFP__" },
+        .{ job.target.abi.float() != .soft, "__ARM_PCS_VFP" },
+    }) |p| if (p[0]) try s.text.print(arena, "#define {s} 1\n", .{p[1]});
+    // Bits: 2 halves, 4 `float`, 8 `double`.
+    if (facts.fpu != .none) try s.text.print(arena, "#define __ARM_FP {d}\n", .{@as(u32, if (facts.fma) 2 else 0) + @as(u32, if (facts.fpu == .double) 12 else 4)});
 }
 
 // Files.
@@ -443,6 +530,9 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
         .abi = cfront.abiOf(t),
         .features = cfront.features(&x.cpu),
         .lse = x.cpu.arch == .aarch64 and x.cpu.has(.aarch64, .lse),
+        .arm = cfront.arm(&x.cpu),
+        .riscv = cfront.riscv(&x.cpu),
+        .in_order = t.cpu.arch == .loongarch64 and x.cpu.has(.loongarch, .ld_seq_sa),
         .o = o.*,
         .main_path = in.source,
         .out = .init(job.gpa),
@@ -456,6 +546,25 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
     c.paths = &lines.paths;
     // Without the tables an exception goes nowhere.
     if (s.o.exceptions) c.o.unwind_tables = true;
+    var b: Backend = .{ .c = &c, .lines = &lines, .ehabi = machine.isArm32(c.arch) and (s.o.exceptions or s.tables) };
+    const cpu: ?cxx.cpu.Cpu = if (c.arch == .x86_64 or c.arch == .aarch64) null else facts: {
+        const k = machine.clobbers(c.arch, c.abi);
+        break :facts .{
+            .abi = c.abi,
+            .first = machine.first(c.arch),
+            .clobbers = .{ .gp = k.gp, .sse = k.sse },
+            .stack_align = machine.stackAlign(c.arch),
+            .extends = machine.extends(c.arch),
+            .extends_zero = machine.extendsZero(c.arch),
+            .has_base = machine.base(c.arch) != null,
+            .get_stack = machine.getStack(c.arch),
+            .end_stack = machine.endStack(c.arch),
+            .allocate = machine.allocate(c.arch, false),
+            .ctx = &b,
+            .halves = Backend.halves,
+            .threadLocal = Backend.threadLocal,
+        };
+    };
     const mem = try job.gpa.alignedAlloc(u8, .@"16", 64 << 20);
     defer job.gpa.free(mem);
     var m: cxx.module.Module = cxx.module.Module.init(a, p, .{
@@ -477,12 +586,12 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
         .debug = if (s.debug) .{ .types = s.debug_types, .ctx = &lines, .place = Lines.place } else null,
         .features = c.features,
         .lse = c.lse,
+        .cpu = if (cpu) |*k| k else null,
         .out = &c.out.writer,
         .mem = mem,
         .path = in.source,
         .caps = scaled(cxx.module.Caps{}, in.part),
     }) catch |e| return broken(job, e);
-    var b: Backend = .{ .c = &c, .lines = &lines };
     m.run(&b) catch |e| {
         if (b.no_memory or lines.no_memory) return error.OutOfMemory;
         switch (e) {
@@ -565,6 +674,50 @@ const Backend = struct {
     c: *Module,
     lines: *Lines,
     no_memory: bool = false,
+    /// ARM: every function has tables for its unwinder.
+    ehabi: bool = false,
+
+    fn invalid(b: *Backend, e: Module.Error) cxx.module.Error {
+        return switch (e) {
+            error.OutOfMemory => {
+                b.no_memory = true;
+                return error.Invalid;
+            },
+            // `Owner.library`: the front end has said why.
+            error.Reported => error.Invalid,
+            error.NoSpace => error.NoSpace,
+            error.Unsupported => error.Unsupported,
+        };
+    }
+    /// The symbols of the library's functions have the front end's numbers.
+    const Owner = struct {
+        m: *cxx.module.Module,
+        arch: @FieldType(Module, "arch"),
+        abi: opt.cabi.Abi,
+        arm: Module.Arm,
+
+        pub fn library(x: Owner, name: []const u8) Module.Error!u32 {
+            return x.m.library(name) catch |e| switch (e) {
+                error.NoSpace => error.NoSpace,
+                error.Unsupported => error.Unsupported,
+                error.Invalid => error.Reported,
+            };
+        }
+    };
+    fn halves(ctx: *anyopaque, m: *cxx.module.Module) cxx.module.Error!opt.ir.Halves {
+        const b: *Backend = @ptrCast(@alignCast(ctx));
+        const x: Owner = .{ .m = m, .arch = b.c.arch, .abi = b.c.abi, .arm = b.c.arm };
+        return machine.halvesOf(x) catch |e| return b.invalid(e);
+    }
+    fn threadLocal(ctx: *anyopaque, _: *cxx.module.Module, name: []const u8, model: cxx.cpu.Model) cxx.module.Error!cxx.cpu.Tls {
+        const b: *Backend = @ptrCast(@alignCast(ctx));
+        const x = machine.threadLocal(b.c, name, switch (model) {
+            .local_exec => .@"local-exec",
+            .initial_exec => .@"initial-exec",
+            .dynamic => .@"global-dynamic",
+        }) catch |e| return b.invalid(e);
+        return .{ .text = x.text, .changed = .{ .gp = x.changed.gp, .sse = x.changed.sse }, .stack = x.stack };
+    }
 
     pub fn object(_: *Backend, m: *cxx.module.Module, x: *const cxx.module.Object) cxx.module.Error!void {
         return m.writeObject(x);
@@ -596,6 +749,14 @@ const Backend = struct {
                 .text = y.text,
             });
         }
+        // The printers add functions of the library: they are gone before the next function.
+        const known = c.syms.items.len;
+        defer {
+            c.syms.shrinkRetainingCapacity(known);
+            c.sym_index.clearRetainingCapacity();
+        }
+        var arena: std.heap.ArenaAllocator = .init(c.gpa);
+        defer arena.deinit();
         var g: Module.Global = .{
             .name = from.name,
             .link = from.link,
@@ -619,10 +780,13 @@ const Backend = struct {
             .m = c,
             .tree = undefined,
             .comp = undefined,
-            .arena = undefined,
+            .arena = arena.allocator(),
             .f = l.f,
             .g = &g,
             .abi = l.abi,
+            .ptr = l.ptr,
+            .pops = l.pops,
+            .ehabi = b.ehabi,
             .ret_qt = undefined,
             .va = .{ .on = l.va.on },
             .dynamic = l.dynamic,
@@ -648,7 +812,14 @@ const Backend = struct {
             pads.head = try cxx.landing.head(l, table.label);
             to.pads = &pads;
         }
-        if (c.arch == .x86_64) try x86_64.write(&to, s) else try aarch64.write(&to, s);
+        switch (c.arch) {
+            .x86_64 => try x86_64.write(&to, s),
+            .aarch64 => try aarch64.write(&to, s),
+            .x86 => try x86.write(&to, s),
+            .riscv64, .riscv32, .loongarch64 => try risc.write(&to, s),
+            .arm, .thumb => try arm.write(&to, s),
+            else => return error.Unsupported,
+        }
         if (from.selectany and c.format == .elf and from.section == null) try b.group(l, start);
         if (l.m.debug) |*d| {
             const r = c.ranges.items[ranges];
@@ -767,12 +938,17 @@ const test_source =
     \\int run(A &a) { return twice(a.f()) + a.n; }
 ;
 
+/// The other processors of C++.
+const little = [_][]const u8{ "x86-linux-musl", "arm-linux-gnueabihf", "arm-linux-musleabi", "thumb-linux-musleabihf", "riscv64-linux-musl", "riscv32-linux-musl", "loongarch64-linux-musl" };
+
 test "C++ as text" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    for ([_][]const u8{ "x86_64-linux-musl", "aarch64-linux-gnu" }) |triple| {
+    for ([_][]const u8{ "x86_64-linux-musl", "aarch64-linux-gnu" } ++ little) |triple| {
         const text = try testText(arena.allocator(), test_source, triple, &.{ "-S", "-O2", "-DNUMBER=3" });
-        for ([_][]const u8{ "_ZTV1A:", "_ZTI1A:", "_ZTS1A:", "_Z3runR1A:", "_ZN1AD0Ev:", "\t.section .text._ZN1A1fEv,\"axG\",@progbits,_ZN1A1fEv,comdat\n" }) |part| {
+        const is_arm = starts(u8, triple, "arm") or starts(u8, triple, "thumb");
+        const section = if (is_arm) "\t.section .text._ZN1A1fEv,\"axG\",%progbits,_ZN1A1fEv,comdat\n" else "\t.section .text._ZN1A1fEv,\"axG\",@progbits,_ZN1A1fEv,comdat\n";
+        for ([_][]const u8{ "_ZTV1A:", "_ZTI1A:", "_ZTS1A:", "_Z3runR1A:", "_ZN1AD0Ev:", section }) |part| {
             if (std.mem.find(u8, text, part) == null) {
                 std.debug.print("no '{s}' in:\n{s}\n", .{ part, text });
                 return error.TestUnexpectedResult;
@@ -794,6 +970,48 @@ test "C++ as objects" {
         const bytes = try testText(arena.allocator(), test_source, k[0], &.{ level, "-DNUMBER=3" });
         try std.testing.expect(starts(u8, bytes, k[1]));
     };
+    for (little) |triple| for ([_][]const u8{ "-O0", "-O2" }) |level| {
+        const bytes = try testText(arena.allocator(), test_source, triple, &.{ level, "-DNUMBER=3" });
+        try std.testing.expect(starts(u8, bytes, "\x7fELF"));
+    };
+}
+
+/// Numbers of 64 bits, variable arguments, memory of the stack, threads, methods by address,
+/// objects that start once, `long double`, atomics.
+const test_wide =
+    \\#include <stdarg.h>
+    \\struct V { long long n; V(long long x) : n(x) {} V(const V &o) : n(o.n) {} ~V(); virtual long long at(int k) const { return n / k; } int plain(int k) { return (int)n + k; } };
+    \\V::~V() {}
+    \\thread_local int here = 3;
+    \\V &once() { static V v(5); return v; }
+    \\long long sum(int count, ...) { va_list a; va_start(a, count); long long s = 0; double d = 0; while (count-- > 0) { s += va_arg(a, long long); d += va_arg(a, double); } va_end(a); return s + (long long)d; }
+    \\int member(V &v, int (V::*f)(int), long long (V::*g)(int) const, int V::*) { return (v.*f)(1) + (int)(v.*g)(2); }
+    \\int V::*nothing;
+    \\V pass(V a, long double b) { return V(a.n % 7 + (long long)b); }
+    \\int use(int n) { char *p = (char *)__builtin_alloca(n); p[0] = 1; V *list = new V[3]{1, 2, 3}; int r = member(list[1], &V::plain, &V::at, nullptr) + here++ + p[0]; delete[] list; return r + (int)sum(2, 5LL, 1.5, 6LL, 2.5) + (int)pass(once(), 2.0L).n; }
+    \\int counter; int count() { return __atomic_add_fetch(&counter, 1, __ATOMIC_SEQ_CST); }
+;
+
+test "C++ of 32 bits and more as objects" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{ "x86_64-linux-musl", "aarch64-linux-gnu" } ++ little) |triple| {
+        for ([_][]const u8{ "-O0", "-O2" }) |level| for ([_][]const u8{ "-fno-PIC", "-fPIC" }) |pic| {
+            const bytes = try testText(arena.allocator(), test_wide, triple, &.{ "-isystem", "lib/include", level, pic });
+            try std.testing.expect(starts(u8, bytes, "\x7fELF"));
+        };
+    }
+}
+
+test "C++ that needs Clang" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{ "x86-windows-gnu", "powerpc64-linux-musl", "s390x-linux-musl" }) |triple| {
+        const query: std.Target.Query = try .parse(.{ .arch_os_abi = triple });
+        var diags: std.sig.system.ResolveTargetDiagnostics = .none;
+        const target = try std.sig.system.resolveTargetQuery(std.testing.io, arena.allocator(), query, &diags);
+        try std.testing.expect(targetOf(&target) == null);
+    }
 }
 
 const test_exceptions =
@@ -849,6 +1067,9 @@ test "C++ for debuggers as objects" {
     }
 }
 
+const dwarf = [_][]const u8{ "\t.cfi_personality 155, .LW", "\t.cfi_lsda 27, .Lexception", "\t.section .gcc_except_table,\"a\",@progbits\n", "\t.long .LW" };
+const ehabi = [_][]const u8{ "\t.fnstart\n", "\t.setfp r", "\t.save {", "\t.personality __gxx_personality_v0\n\t.handlerdata\n", "\t.long _ZTI1E(TARGET2)\n", "\t.fnend\n", "__cxa_end_cleanup" };
+
 test "exceptions as text" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -857,6 +1078,12 @@ test "exceptions as text" {
         .{ "x86_64-linux-gnu", &.{ "\t.cfi_personality 155, .LW", "\t.cfi_lsda 27, .Lexception", "\t.section .gcc_except_table,\"a\",@progbits\n", "\t.section .gcc_except_table._Z4oncei,\"aG\",@progbits,_Z4oncei,comdat\n", "\t.long .LW" } },
         .{ "aarch64-macos", &.{ "\t.cfi_personality 155, ___gxx_personality_v0\n", "\t.cfi_lsda 16, Lexception", "\t.section __TEXT,__gcc_except_tab\n", "\t.long __ZTI1E@GOT-Lexception" } },
         .{ "x86_64-windows-gnu", &.{ "\t.seh_handler __gxx_personality_seh0, @unwind, @except\n", "\t.seh_handlerdata\n", "\t.quad _ZTI1E\n" } },
+        .{ "x86-linux-gnu", &dwarf },
+        .{ "riscv64-linux-gnu", &dwarf },
+        .{ "riscv32-linux-gnu", &dwarf },
+        .{ "loongarch64-linux-gnu", &dwarf },
+        .{ "arm-linux-gnueabihf", &ehabi },
+        .{ "thumb-linux-gnueabihf", &ehabi },
     }) |x| for ([_][]const u8{ "-O0", "-O2" }) |level| {
         const text = try testText(arena.allocator(), test_exceptions, x[0], &.{ "-S", level });
         for (x[1]) |part| if (std.mem.find(u8, text, part) == null) {
@@ -872,4 +1099,9 @@ test "exceptions as objects" {
     for ([_][]const u8{ "x86_64-linux-musl", "aarch64-linux-gnu", "aarch64-macos", "x86_64-macos", "x86_64-windows-gnu", "aarch64-windows-gnu" }) |triple| {
         for ([_][]const u8{ "-O0", "-O2" }) |level| _ = try testText(arena.allocator(), test_exceptions, triple, &.{level});
     }
+    for (little) |triple| for ([_][]const u8{ "-O0", "-O2" }) |level| for ([_][]const u8{ "-fno-PIC", "-fPIC" }) |pic| {
+        _ = try testText(arena.allocator(), test_exceptions, triple, &.{ level, pic });
+        // Lines only: where variables are is not said on these processors.
+        _ = try testText(arena.allocator(), test_debug, triple, &.{ level, pic, "-g" });
+    };
 }

@@ -86,6 +86,8 @@ touched_gp: u32 = 0,
 touched_sse: u32 = 0,
 /// Of a C++ function that an exception may leave or be caught in.
 pads: ?*Pads = null,
+/// Of a C++ function for ARM: the printer writes the tables of its unwinder.
+ehabi: bool = false,
 /// Windows on x86 and hidden pointers of System V there: bytes of arguments that `ret` takes off.
 pops: u32 = 0,
 trap_block: B = none,

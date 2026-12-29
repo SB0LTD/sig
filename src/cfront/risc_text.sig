@@ -78,6 +78,8 @@ fn Text(comptime A: type) type {
             what: union(enum) {
                 block: ir.B,
                 frame: opt.riscv64.Unwind.Op,
+                /// Before a call that an exception may leave; behind it: action and landing pad.
+                guard: ?[2]u32,
             },
         };
 
@@ -116,6 +118,13 @@ fn Text(comptime A: type) type {
             }
             t.ended = false;
             try t.marks.append(t.l.arena, .{ .at = t.here(), .what = .{ .block = b } });
+        }
+        pub fn guardBegin(t: *Self) Error!void {
+            if (t.l.pads == null) return error.Unsupported;
+            try t.marks.append(t.l.arena, .{ .at = t.here(), .what = .{ .guard = null } });
+        }
+        pub fn guardEnd(t: *Self, action: u32, pad: ir.B) Error!void {
+            try t.marks.append(t.l.arena, .{ .at = t.here(), .what = .{ .guard = .{ action, pad } } });
         }
         pub fn frame(t: *Self, op: opt.riscv64.Unwind.Op) Error!void {
             try t.mark(t.here(), op);
@@ -237,6 +246,11 @@ fn Text(comptime A: type) type {
                         open = true;
                     },
                     .frame => |op| try t.unwind(op),
+                    .guard => |g| {
+                        const x = t.l.pads orelse return error.Unsupported;
+                        try x.mark(t.m, t.number, g != null);
+                        if (g) |c| try x.calls.append(t.m.gpa, c);
+                    },
                 };
                 if (aimed[k]) {
                     try t.p(".LI{d}_{d}:\n", .{ t.number, k });

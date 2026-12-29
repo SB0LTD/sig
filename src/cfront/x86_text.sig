@@ -53,6 +53,17 @@ const Text = struct {
         try t.p(":\n", .{});
         t.open = true;
     }
+    pub fn guardBegin(t: *Text) Error!void {
+        const x = t.l.pads orelse return error.Unsupported;
+        try t.release(null);
+        return x.mark(t.m, t.number, false);
+    }
+    pub fn guardEnd(t: *Text, action: u32, pad: ir.B) Error!void {
+        const x = t.l.pads orelse return error.Unsupported;
+        try t.release(null);
+        try x.mark(t.m, t.number, true);
+        return x.calls.append(t.m.gpa, .{ action, pad });
+    }
     fn jump(t: *Text, name: []const u8, b: u32) Error!void {
         try t.p("\t{s} ", .{name});
         try t.block(b);
