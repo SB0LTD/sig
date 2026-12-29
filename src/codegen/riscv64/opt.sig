@@ -36,10 +36,27 @@ pub const Code = struct {
     /// By `at`.
     relocs: []const Reloc,
     lines: []const Line,
-    /// Of `Target.name`.
+    /// Of `Target.name` and `Var.name`.
     names: []const u8,
+    frame: []const Frame = &.{},
+    vars: []const Var = &.{},
 
     pub const Reloc = struct { at: u32, kind: text.Kind, target: Target, off: i64 = 0, hi: u32 = 0 };
+    /// How to undo the stack frame, from `at` on.
+    pub const Frame = struct { at: u32, op: riscv.Unwind.Op };
+    /// What a debugger shows: a place in the frame, or a value that is known.
+    pub const Var = struct {
+        name: struct { at: u32, len: u32 },
+        arg: bool,
+        ty: InternPool.Index,
+        at: union(enum) {
+            /// From the stack pointer.
+            stack: u32,
+            /// The same, of its address.
+            pointer: u32,
+            known: InternPool.Index,
+        },
+    };
     pub const Target = union(enum) {
         nav: InternPool.Nav.Index,
         uav: InternPool.Key.Ptr.BaseAddr.Uav,
@@ -53,7 +70,59 @@ pub const Code = struct {
         gpa.free(c.relocs);
         gpa.free(c.lines);
         gpa.free(c.names);
+        gpa.free(c.frame);
+        gpa.free(c.vars);
         c.* = undefined;
+    }
+
+    /// The function in the debug information, apart from its lines.
+    pub fn describe(c: *const Code, dw: *link.File.Dwarf.WipNav, varargs: bool) !void {
+        // The table's writer does not go back to the old state itself.
+        var now: riscv.Unwind.Op = .{ .cfa = .{ .reg = as.sp, .off = 0 } };
+        var kept = now;
+        for (c.frame) |x| {
+            if (x.at == c.bytes.len) break;
+            switch (x.op) {
+                .cfa => |r| {
+                    now = x.op;
+                    try dw.genCfa(x.at, .{ .def_cfa = .{ .reg = r.reg, .off = r.off } });
+                },
+                .saved => |r| try dw.genCfa(x.at, .{ .offset = .{ .reg = r.reg, .off = r.off } }),
+                .restored => |r| try dw.genCfa(x.at, .{ .restore = r }),
+                .remember => {
+                    kept = now;
+                    try dw.genCfa(x.at, .remember_state);
+                },
+                .recall => {
+                    now = kept;
+                    try dw.genCfa(x.at, .restore_state);
+                    try dw.genCfa(x.at, .{ .def_cfa = .{ .reg = kept.cfa.reg, .off = kept.cfa.off } });
+                },
+            }
+        }
+        for (0..2) |turn| {
+            for (c.vars) |x| if (x.arg == (turn == 0)) {
+                const name = c.names[x.name.at..][0..x.name.len];
+                const Loc = link.File.Dwarf.Loc;
+                const off: i64 = switch (x.at) {
+                    .known => |v| {
+                        try dw.genLocalConstDebugInfo(if (x.arg) .comptime_arg else .local_const, if (name.len == 0) null else name, .fromInterned(v));
+                        continue;
+                    },
+                    .stack, .pointer => |n| n,
+                };
+                const base: Loc = .{ .breg = as.sp };
+                const more: Loc = .{ .consts = off };
+                const place: Loc = .{ .plus = .{ &base, &more } };
+                try dw.genLocalVarDebugInfo(
+                    if (x.arg) .arg else .local_var,
+                    if (name.len == 0) null else name,
+                    .fromInterned(x.ty),
+                    if (x.at == .pointer) .{ .deref = &place } else place,
+                );
+            };
+            if (turn == 0 and varargs) try dw.genVarArgsDebugInfo();
+        }
     }
 
     /// Writes the function `atom_index` and tells the linker where its addresses go.
@@ -134,6 +203,7 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
         // As zpm wants it: the return address, which the epilogue reads again.
         .tail = ir.Loc.gp(as.ra),
         .trace = .{ .loc = ir.Loc.gp(s11) },
+        .vars = mod.optimize_mode == .debug and !mod.strip,
     };
 }
 fn hasFloat(target: *const std.Target) bool {
@@ -155,7 +225,8 @@ pub fn generate(lf: *link.File, pt: Zcu.PerThread, func_index: InternPool.Index,
     const mod = zcu.navFileScope(func.owner_nav).mod.?;
     if (lf.cast(.elf) == null) return zcu.codegenFail(func.owner_nav, "RISC-V without LLVM: {t} files are not supported", .{lf.tag});
     if (missing(&mod.resolved_target.result)) |x| return zcu.codegenFail(func.owner_nav, "RISC-V without LLVM: {s} not supported", .{x});
-    const cx = context(pt, mod, func.ty, air.*, liveness.*.?);
+    var cx = context(pt, mod, func.ty, air.*, liveness.*.?);
+    cx.func = &func;
     var out: Code = undefined;
     front.why = "too large";
     if (try front.drive(&cx, &func, Job{ .cx = &cx, .func = &func, .out = &out })) return out;
@@ -426,6 +497,9 @@ const Job = struct {
             .each_sym = each_sym,
             .each_call = each_call,
         };
+        const unwind = try gpa.alloc(riscv.Unwind, if (cx.mod.strip) 0 else room);
+        defer gpa.free(unwind);
+        sink.unwind = unwind;
         for (0..cx.mod.patchable_function_entry) |_| try sink.inst(.{ .op = .addi, .wide = true });
         const cc = cx.fn_type.fnCallingConvention(zcu);
         try riscv.generate(&f, &s, .{
@@ -443,9 +517,49 @@ const Job = struct {
             .naked = cc == .naked,
         }, &sink);
         front.why = "a far jump";
-        j.out.* = try finish(cx, &sink, syms, texts);
+        var code = try finish(cx, &sink, syms, texts);
+        errdefer code.deinit(gpa);
+        try describeFrame(gpa, &sink, &code);
+        try describeVars(gpa, &f, b.vars[0..b.nvar], &code);
+        j.out.* = code;
     }
 };
+
+fn describeFrame(gpa: std.mem.Allocator, sink: *const riscv.Code, code: *Code) Error!void {
+    const list = try gpa.alloc(Code.Frame, sink.nu);
+    for (list, sink.unwind[0..sink.nu]) |*to, x| to.* = .{ .at = sink.at[x.at], .op = x.op };
+    code.frame = list;
+}
+fn describeVars(gpa: std.mem.Allocator, f: *const ir.Func, vars: []const front.Build.Var, code: *Code) Error!void {
+    if (vars.len == 0) return;
+    var names: std.ArrayList(u8) = .empty;
+    defer names.deinit(gpa);
+    try names.appendSlice(gpa, code.names);
+    var list: std.ArrayList(Code.Var) = .empty;
+    defer list.deinit(gpa);
+    for (vars) |x| {
+        switch (x.at) {
+            // Nothing in the code speaks of it: it is behind a return.
+            .slot, .pointer => |n| if (!f.slots[n].used) continue,
+            .known => {},
+        }
+        try list.append(gpa, .{
+            .name = .{ .at = @intCast(names.items.len), .len = @intCast(x.name.len) },
+            .arg = x.arg,
+            .ty = x.ty.toIntern(),
+            .at = switch (x.at) {
+                .slot => |n| .{ .stack = f.slots[n].off },
+                .pointer => |n| .{ .pointer = f.slots[n].off },
+                .known => |v| .{ .known = v.toIntern() },
+            },
+        });
+        try names.appendSlice(gpa, x.name);
+    }
+    const own = try names.toOwnedSlice(gpa);
+    gpa.free(code.names);
+    code.names = own;
+    code.vars = try list.toOwnedSlice(gpa);
+}
 
 /// Operands in registers that have a purpose of their own.
 fn checkAssembly(f: *const ir.Func, syms: []const front.Sym, naked: bool) Error!void {

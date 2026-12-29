@@ -128,9 +128,17 @@ const DebugFrame = struct {
                     1 + uleb128Bytes(Register.rsp.dwarfNum()) + sleb128Bytes(-1) +
                     1 + uleb128Bytes(1);
             },
+            .riscv32, .riscv64 => len: {
+                dev.checkAny(&.{ .llvm_backend, .riscv64_backend });
+                break :len uleb128Bytes(1) + sleb128Bytes(dwarf.debug_frame.header.data_alignment_factor) +
+                    uleb128Bytes(dwarf.debug_frame.header.return_address_register) +
+                    1 + uleb128Bytes(riscv_sp) + uleb128Bytes(0);
+            },
             else => unreachable,
         });
     }
+    /// The stack pointer of RISC-V, as DWARF numbers registers.
+    const riscv_sp = 2;
 
     fn trailerBytes(dwarf: *Dwarf) u32 {
         return @intCast(switch (dwarf.debug_frame.header.format) {
@@ -2345,6 +2353,13 @@ pub fn init(lf: *link.File, format: DW.Format) Dwarf {
                         .{ .offset = .{ .reg = Register.rip.dwarfNum(), .off = -8 } },
                     },
                 };
+            } else if ((target.cpu.arch == .riscv64 or target.cpu.arch == .riscv32) and target.ofmt == .elf) .{
+                .format = .eh_frame,
+                .code_alignment_factor = 1,
+                .data_alignment_factor = if (target.cpu.arch.isRiscv64()) -8 else -4,
+                // The return address is still in ra, as the caller left it.
+                .return_address_register = 1,
+                .initial_instructions = &.{.{ .def_cfa = .{ .reg = DebugFrame.riscv_sp, .off = 0 } }},
             } else .{
                 .format = .none,
                 .code_alignment_factor = undefined,
@@ -2357,7 +2372,7 @@ pub fn init(lf: *link.File, format: DW.Format) Dwarf {
         .debug_info = .{ .section = Section.init },
         .debug_line = .{
             .header = switch (target.cpu.arch) {
-                .x86_64, .aarch64 => .{
+                .x86_64, .aarch64, .riscv32, .riscv64 => .{
                     .minimum_instruction_length = 1,
                     .maximum_operations_per_instruction = 1,
                     .default_is_stmt = true,
@@ -4847,6 +4862,36 @@ fn flushWriterError(dwarf: *Dwarf, pt: Zcu.PerThread) (UpdateError || Writer.Err
                         hw.writeSleb128(-1) catch unreachable;
                         hw.writeByte(@as(u8, DW.CFA.offset) + Register.rip.dwarfNum()) catch unreachable;
                         hw.writeUleb128(1) catch unreachable;
+                        hw.splatByteAll(DW.CFA.nop, unit.header_len - hw.end) catch unreachable;
+                        try unit.replaceHeader(&dwarf.debug_frame.section, dwarf, header_aw.written());
+                        try unit.writeTrailer(&dwarf.debug_frame.section, dwarf);
+                    }
+                },
+                .riscv32, .riscv64 => {
+                    dev.checkAny(&.{ .llvm_backend, .riscv64_backend });
+                    const header = &dwarf.debug_frame.header;
+                    for (dwarf.debug_frame.section.units.items) |*unit| {
+                        header_aw.clearRetainingCapacity();
+                        try header_aw.ensureTotalCapacity(unit.header_len);
+                        const unit_len = unit.header_len - dwarf.unitLengthBytes();
+                        switch (dwarf.format) {
+                            .@"32" => hw.writeInt(u32, @intCast(unit_len), dwarf.endian) catch unreachable,
+                            .@"64" => {
+                                hw.writeInt(u32, std.math.maxInt(u32), dwarf.endian) catch unreachable;
+                                hw.writeInt(u64, unit_len, dwarf.endian) catch unreachable;
+                            },
+                        }
+                        hw.splatByteAll(0, 4) catch unreachable;
+                        hw.writeByte(1) catch unreachable;
+                        hw.writeAll("zR\x00") catch unreachable;
+                        hw.writeUleb128(header.code_alignment_factor) catch unreachable;
+                        hw.writeSleb128(header.data_alignment_factor) catch unreachable;
+                        hw.writeUleb128(header.return_address_register) catch unreachable;
+                        hw.writeUleb128(1) catch unreachable;
+                        hw.writeByte(@bitCast(@as(DW.EH.PE, .{ .type = .sdata4, .rel = .pcrel }))) catch unreachable;
+                        hw.writeByte(DW.CFA.def_cfa) catch unreachable;
+                        hw.writeUleb128(@as(u8, DebugFrame.riscv_sp)) catch unreachable;
+                        hw.writeUleb128(@as(u8, 0)) catch unreachable;
                         hw.splatByteAll(DW.CFA.nop, unit.header_len - hw.end) catch unreachable;
                         try unit.replaceHeader(&dwarf.debug_frame.section, dwarf, header_aw.written());
                         try unit.writeTrailer(&dwarf.debug_frame.section, dwarf);

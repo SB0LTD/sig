@@ -139,7 +139,7 @@ pub const dwarf = struct {
                     .@"64" => .@"64",
                     else => unreachable,
                 },
-                .debug_frame => unreachable,
+                .debug_frame => .@"32_PCREL",
             })),
             else => @panic("TODO unhandled cpu arch"),
         };

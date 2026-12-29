@@ -47,6 +47,10 @@ pub const Ctx = struct {
     /// The register (`ir.Loc.gp`) in which the processor takes the target of an indirect tail call;
     /// null: it has no tail calls.
     tail: ?u32 = null,
+    /// The function's variables stay in memory, for the debug information (`Build.vars`).
+    vars: bool = false,
+    /// Whose code this is; for the names of its arguments.
+    func: ?*const InternPool.Key.Func = null,
     /// Address spaces besides `generic` that are the same memory, reached the same way.
     spaces: []const std.lang.AddressSpace = &.{},
     /// Where the address of the error return trace travels; null: programs with traces are refused.
@@ -311,6 +315,7 @@ pub fn start(cg: *const Ctx, s: *ir.Scratch, f: *ir.Func, insts: u32) Error!Buil
         .cc = cc,
         .call_align = 8,
         .ptr = if (cg.target.ptrBitWidth() == 32) .i32 else .i64,
+        .vars = if (cg.vars and cc != .naked) try s.take(Build.Var, airs + 256) else &.{},
     };
     // The passes have to know too.
     if (@hasField(ir.Func, "ptr")) f.ptr = b.ptr else if (b.ptr != .i64) return no("addresses of 32 bits");
@@ -590,6 +595,22 @@ pub const Build = struct {
     stack_in: u32 = 0,
     /// The type of an address, and of `usize`.
     ptr: Ty,
+    /// With `Ctx.vars`: the arguments and variables of the function, but not of what is inlined.
+    vars: []Var = &.{},
+    nvar: usize = 0,
+
+    pub const Var = struct {
+        /// Empty: it has none. Of the function's AIR or its file's ZIR.
+        name: []const u8,
+        arg: bool,
+        ty: Type,
+        at: union(enum) {
+            slot: u32,
+            /// The slot has its address.
+            pointer: u32,
+            known: Value,
+        },
+    };
 
     /// Of a block: where it ends and the slot of its result. Of a loop: its start.
     const Target = struct { block: B, slot: u32 };
@@ -1699,6 +1720,7 @@ pub const Build = struct {
             else if (b.flat(ty) == null) try b.keep(vs) else try b.read(ty, vs[0], 0, false);
             b.nargs += 1;
         };
+        if (b.vars.len != 0) try b.nameArguments(info);
         try b.body(cg.air.getMainBody());
         if (!b.done) _ = try b.add(.{ .op = .unreach });
         // Blocks that nothing ended (no way leads there).
@@ -1708,6 +1730,77 @@ pub const Build = struct {
             b.cur = @intCast(i);
             _ = try b.add(.{ .op = .unreach });
         }
+    }
+
+    // Debug information.
+
+    fn nameArguments(b: *Build, info: InternPool.Key.FuncType) Error!void {
+        const zcu = b.cg.pt.zcu;
+        const ip = &zcu.intern_pool;
+        const func = b.cg.func orelse return;
+        const at = func.zir_body_inst.resolveFull(ip) orelse return;
+        const zir = zcu.fileByIndex(at.file).zir orelse return;
+        const fixed: []const InternPool.Index = if (func.comptime_args.len != 0) func.comptime_args.get(ip) else &.{};
+        var typed: usize = 0;
+        var given: usize = 0;
+        for (zir.getParamBody(at.inst), 0..) |p, k| {
+            const name = switch (zir.getParamName(p) orelse break) {
+                .empty => "",
+                else => |x| zir.nullTerminatedString(x),
+            };
+            if (k < fixed.len and fixed[k] != .none) {
+                try b.addVar(.{ .name = name, .arg = true, .ty = .fromInterned(ip.typeOf(fixed[k])), .at = .{ .known = .fromInterned(fixed[k]) } });
+                continue;
+            }
+            const ty: Type = .fromInterned(info.param_types.get(ip)[typed]);
+            typed += 1;
+            if (try ty.onePossibleValue(b.cg.pt)) |x| {
+                try b.addVar(.{ .name = name, .arg = true, .ty = ty, .at = .{ .known = x } });
+                continue;
+            }
+            if (!ty.hasRuntimeBits(zcu)) continue;
+            if (given == b.nargs) return no("argument place");
+            try b.nameValue(name, true, ty, b.args[given]);
+            given += 1;
+        }
+    }
+    /// A copy that stays, whatever happens to the value.
+    fn nameValue(b: *Build, name: []const u8, arg: bool, ty: Type, x: []const V) Error!void {
+        const slot = try b.slotOf(ty);
+        b.f.slots[slot].keep = true;
+        try b.write(ty, try b.slotAddr(slot), 0, x, false);
+        try b.addVar(.{ .name = name, .arg = arg, .ty = ty, .at = .{ .slot = slot } });
+    }
+    fn nameVar(b: *Build, tag: Air.Inst.Tag, operand: Air.Inst.Ref, text: Air.NullTerminatedString) Error!void {
+        if (b.vars.len == 0 or b.inlined != 0) return;
+        const zcu = b.cg.pt.zcu;
+        const name: []const u8 = text.toSlice(b.cg.air);
+        const arg = tag == .dbg_arg_inline;
+        // A variable has a name; only an argument may lack one.
+        if (name.len == 0 and !arg) return;
+        const oty = b.cg.typeOf(operand);
+        if (tag != .dbg_var_ptr) {
+            if (operand.toInterned()) |x| return b.addVar(.{ .name = name, .arg = arg, .ty = oty, .at = .{ .known = .fromInterned(x) } });
+            if (!oty.hasRuntimeBits(zcu)) return;
+            return b.nameValue(name, arg, oty, try b.get(operand));
+        }
+        const ty = oty.childType(zcu);
+        if (!ty.hasRuntimeBits(zcu)) return;
+        const p = try b.get1(operand);
+        const d = &b.f.insts[p];
+        if (d.op == .slot and d.imm == 0) {
+            b.f.slots[d.aux].keep = true;
+            return b.addVar(.{ .name = name, .arg = false, .ty = ty, .at = .{ .slot = d.aux } });
+        }
+        const slot = try b.slotFor(b.ptr.size(), .fromByteUnits(b.ptr.size()));
+        b.f.slots[slot].keep = true;
+        try b.store(b.ptr, try b.slotAddr(slot), 0, p);
+        try b.addVar(.{ .name = name, .arg = false, .ty = ty, .at = .{ .pointer = slot } });
+    }
+    fn addVar(b: *Build, x: Var) Error!void {
+        if (b.nvar == b.vars.len) return error.NoSpace;
+        b.vars[b.nvar] = x;
+        b.nvar += 1;
     }
 
     // Variable arguments.
@@ -3933,7 +4026,8 @@ pub const Build = struct {
             .dbg_stmt => if (b.inlined == 0) {
                 b.loc = ((@as(u32, @min(data.dbg_stmt.line, (1 << 20) - 2)) + 1) << 12) | @min(data.dbg_stmt.column, 4095);
             },
-            .dbg_empty_stmt, .dbg_var_ptr, .dbg_var_val, .dbg_arg_inline, .prefetch => {},
+            .dbg_empty_stmt, .prefetch => {},
+            .dbg_var_ptr, .dbg_var_val, .dbg_arg_inline => try b.nameVar(tag, data.pl_op.operand, @fromBackingInt(@intCast(data.pl_op.payload))),
             .is_null => try b.isNull(i, data.un_op, false, .eq),
             .is_non_null => try b.isNull(i, data.un_op, false, .ne),
             .is_null_ptr => try b.isNull(i, data.un_op, true, .eq),

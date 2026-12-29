@@ -142,6 +142,13 @@ pub fn emit(
             },
             .eh_frame, .none => {},
         }
+        switch (debug_output) {
+            .dwarf => |dw| c.describe(dw, zcu.typeToFunc(.fromInterned(func.ty)).?.is_var_args) catch |err| switch (err) {
+                error.AlreadyReported, error.Canceled, error.OutOfMemory => |e| return e,
+                else => return zcu.codegenFail(func.owner_nav, "debug information: {t}", .{err}),
+            },
+            .dwarf2, .eh_frame, .none => {},
+        }
         return;
     };
     const fn_info = zcu.typeToFunc(.fromInterned(func.ty)).?;
