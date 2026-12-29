@@ -448,7 +448,7 @@ pub const Build = struct {
     fn bin(b: *Build, op: ir.Op, ty: Ty, x: V, y: V) Error!V {
         return b.add(.{ .op = op, .ty = ty, .a = x, .b = y });
     }
-    fn imm(b: *Build, op: ir.Op, ty: Ty, x: V, y: i64) Error!V {
+    pub fn imm(b: *Build, op: ir.Op, ty: Ty, x: V, y: i64) Error!V {
         return b.bin(op, ty, x, try b.con(ty, y));
     }
     fn un(b: *Build, op: ir.Op, ty: Ty, x: V) Error!V {
@@ -547,7 +547,7 @@ pub const Build = struct {
 
     // Types.
 
-    fn num(b: *Build, ty: Type) Num {
+    pub fn num(b: *Build, ty: Type) Num {
         const zcu = b.cg.pt.zcu;
         return switch (ty.zigTypeTag(zcu)) {
             .bool => .{ .bits = 1, .signed = false },
@@ -1175,7 +1175,7 @@ pub const Build = struct {
                     .@"extern" => |x| x.owner_nav,
                     else => break :known,
                 };
-                if (cg.arch == .bpf) try Bpf.check(cg, nav, &cv);
+                if (cg.arch == .bpf) try Bpf.system(b, nav, info, &cv, vals[0..n]);
                 const s = try b.symbol(.{ .nav = nav }, 0);
                 sym = b.f.insts[s].aux;
                 b.f.remove(s);

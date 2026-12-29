@@ -80,6 +80,8 @@ sig build-lib -dynamic \
 
 ## 4. Float-free / no-`compiler_rt` profile
 
+This section is about programs built with LLVM; see 4.1 for `-fno-llvm`.
+
 For `os == .solana`, `want_compiler_rt` defaults to `false`. The soft-float
 helper `compiler_rt.__negxf2` (an `f80` helper) and its siblings cannot be
 lowered by the BPF backend; disabling `compiler_rt` by default keeps them out of
@@ -97,6 +99,31 @@ Banned in on-chain code:
 
 Strict `.sig` mode (no heap allocation) already aligns with the on-chain
 profile.
+
+### 4.1 Without LLVM (`-fno-llvm`)
+
+`-fno-llvm` generates the code with the compiler's own optimizer
+(`std.lang.CompilerBackend.stage2_bpf`) in every build mode; there is no LLVM in
+that path and no second backend to fall back to. LLVM stays the default.
+
+- `compiler_rt` is compiled into the program, so `f32`, `f64` and 128-bit integer
+  arithmetic work (as calls). `f16`, `f80` and `f128` do not. Do not pass
+  `-fno-compiler-rt`: large copies call its `memcpy`.
+- Up to 48 arguments: the first five words go in `r1`-`r5`, the others at the lower
+  end of the callee's frame (caller writes `[r10 + 8*k]`, callee reads
+  `[r10 - 4096 + 8*k]`). A frame has 4096 bytes, not LLVM's 512.
+- Syscalls are the same as in section 5, with the same limits. Arguments under 64 bits are
+  filled up with zeros, signed ones too, as in the LLVM path.
+- A panic without a handler of the program's own, and `@trap()`, call `abort`.
+- The linker keeps only the functions and constants the entry point reaches
+  (`bpfImage` in `src/link/Elf2.sig`), so constants may be in `.data.rel.ro` and
+  may hold addresses, functions' too. Address 0 stays unused.
+- Refused: `sbpfv1`/`sbpfv2`, other systems than Solana, object files and static
+  libraries, thread-local and writable global variables, inline assembly, frames
+  over 4096 bytes. A function of the root module that cannot be translated is a
+  compile error; one of another module is a link error if the program reaches it.
+
+Check: `SBPF_SIG_FLAGS=-fno-llvm ci/test-sbpf-solana-target.sh SIG`.
 
 ## 5. Syscall contract (SIMD-0178 static syscalls)
 
@@ -305,6 +332,8 @@ Compiler/toolchain:
   (`e_phoff = 64`, two ordered `PT_LOAD` headers, bytecode trim, rodata-pointer
   rebase to VA 0) (FEAT-003 + FEAT-005).
 - `tools/build-sbpf.ps1` — build driver (FEAT-005).
+- `src/codegen/bpf.sig`, `src/codegen/bpf/` — code without LLVM; the instructions come
+  from zpm's `src/opt/bpf.sig`.
 
 Out of scope: the on-chain zpm library; the vendored LLVM; `src/link/Lld.sig`
 (bypassed for sBPF).
