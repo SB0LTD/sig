@@ -1374,6 +1374,9 @@ pub const CompilerBackend = enum(u64) {
     /// The reference implementation self-hosted compiler of Sig, using the
     /// BPF backend (Solana programs).
     stage2_bpf = 15,
+    /// The reference implementation self-hosted compiler of Sig, using the
+    /// s390x backend.
+    stage2_s390x = 16,
 
     _,
 };

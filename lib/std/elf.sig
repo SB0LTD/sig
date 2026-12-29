@@ -2673,6 +2673,144 @@ pub const R_ARM = enum(u32) {
     _,
 };
 
+/// IBM Z relocations (ELF ABI s390x Supplement).
+/// S: the symbol, A: the addend, P: the place, GOT: the global offset table.
+pub const R_390 = enum(u32) {
+    /// No reloc
+    NONE = 0,
+    /// S + A
+    @"8" = 1,
+    /// S + A, in the 12 bits of a displacement
+    @"12" = 2,
+    /// S + A
+    @"16" = 3,
+    /// S + A
+    @"32" = 4,
+    /// S + A - P
+    PC32 = 5,
+    /// Offset of the symbol's GOT entry from the GOT, in 12 bits
+    GOT12 = 6,
+    /// Offset of the symbol's GOT entry from the GOT
+    GOT32 = 7,
+    /// The symbol's PLT entry + A - P
+    PLT32 = 8,
+    /// Copy the symbol at runtime
+    COPY = 9,
+    /// The address of the symbol, in the GOT
+    GLOB_DAT = 10,
+    /// The address of the symbol, for the PLT
+    JMP_SLOT = 11,
+    /// Base address + A
+    RELATIVE = 12,
+    /// S + A - GOT
+    GOTOFF32 = 13,
+    /// GOT + A - P
+    GOTPC = 14,
+    /// Offset of the symbol's GOT entry from the GOT
+    GOT16 = 15,
+    /// S + A - P
+    PC16 = 16,
+    /// (S + A - P) / 2
+    PC16DBL = 17,
+    /// (the symbol's PLT entry + A - P) / 2
+    PLT16DBL = 18,
+    /// (S + A - P) / 2
+    PC32DBL = 19,
+    /// (the symbol's PLT entry + A - P) / 2
+    PLT32DBL = 20,
+    /// (GOT + A - P) / 2
+    GOTPCDBL = 21,
+    /// S + A
+    @"64" = 22,
+    /// S + A - P
+    PC64 = 23,
+    /// Offset of the symbol's GOT entry from the GOT
+    GOT64 = 24,
+    /// The symbol's PLT entry + A - P
+    PLT64 = 25,
+    /// (address of the symbol's GOT entry + A - P) / 2
+    GOTENT = 26,
+    /// S + A - GOT
+    GOTOFF16 = 27,
+    /// S + A - GOT
+    GOTOFF64 = 28,
+    /// As `GOT12`, and the entry may be that of the PLT
+    GOTPLT12 = 29,
+    /// As `GOT16`, and the entry may be that of the PLT
+    GOTPLT16 = 30,
+    /// As `GOT32`, and the entry may be that of the PLT
+    GOTPLT32 = 31,
+    /// As `GOT64`, and the entry may be that of the PLT
+    GOTPLT64 = 32,
+    /// As `GOTENT`, and the entry may be that of the PLT
+    GOTPLTENT = 33,
+    /// The symbol's PLT entry + A - GOT
+    PLTOFF16 = 34,
+    /// The symbol's PLT entry + A - GOT
+    PLTOFF32 = 35,
+    /// The symbol's PLT entry + A - GOT
+    PLTOFF64 = 36,
+    /// Marks the load of an offset from the GOT
+    TLS_LOAD = 37,
+    /// Marks the call of the general dynamic model
+    TLS_GDCALL = 38,
+    /// Marks the call of the local dynamic model
+    TLS_LDCALL = 39,
+    /// Offset from the GOT of the module and the offset of the symbol
+    TLS_GD32 = 40,
+    /// Offset from the GOT of the module and the offset of the symbol
+    TLS_GD64 = 41,
+    /// Offset from the GOT of the symbol's offset from the thread pointer, in 12 bits
+    TLS_GOTIE12 = 42,
+    /// Offset from the GOT of the symbol's offset from the thread pointer
+    TLS_GOTIE32 = 43,
+    /// Offset from the GOT of the symbol's offset from the thread pointer
+    TLS_GOTIE64 = 44,
+    /// Offset from the GOT of the module
+    TLS_LDM32 = 45,
+    /// Offset from the GOT of the module
+    TLS_LDM64 = 46,
+    /// Address of the GOT entry of the symbol's offset from the thread pointer
+    TLS_IE32 = 47,
+    /// Address of the GOT entry of the symbol's offset from the thread pointer
+    TLS_IE64 = 48,
+    /// (address of the GOT entry of the symbol's offset from the thread pointer + A - P) / 2
+    TLS_IEENT = 49,
+    /// The symbol's offset from the thread pointer
+    TLS_LE32 = 50,
+    /// The symbol's offset from the thread pointer
+    TLS_LE64 = 51,
+    /// The symbol's offset in the TLS block of its module
+    TLS_LDO32 = 52,
+    /// The symbol's offset in the TLS block of its module
+    TLS_LDO64 = 53,
+    /// The number of the module
+    TLS_DTPMOD = 54,
+    /// The symbol's offset in the TLS block of its module
+    TLS_DTPOFF = 55,
+    /// The symbol's offset from the thread pointer
+    TLS_TPOFF = 56,
+    /// S + A, in the 20 bits of a long displacement
+    @"20" = 57,
+    /// Offset of the symbol's GOT entry from the GOT, in a long displacement
+    GOT20 = 58,
+    /// As `GOT20`, and the entry may be that of the PLT
+    GOTPLT20 = 59,
+    /// As `TLS_GOTIE12`, in a long displacement
+    TLS_GOTIE20 = 60,
+    /// The result of calling the address base + A
+    IRELATIVE = 61,
+    /// (S + A - P) / 2, in 12 bits
+    PC12DBL = 62,
+    /// (the symbol's PLT entry + A - P) / 2, in 12 bits
+    PLT12DBL = 63,
+    /// (S + A - P) / 2, in 24 bits
+    PC24DBL = 64,
+    /// (the symbol's PLT entry + A - P) / 2, in 24 bits
+    PLT24DBL = 65,
+    _,
+};
+
 /// Intel i386 relocations (System V ABI, Intel386 supplement).
 /// S: the symbol, A: the addend, P: the place, GOT: the global offset table.
 pub const R_386 = enum(u32) {
