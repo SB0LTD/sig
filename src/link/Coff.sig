@@ -5810,7 +5810,7 @@ pub fn updateErrorData(coff: *Coff, pt: Zcu.PerThread) !void {
     };
 }
 
-fn flushImplib(coff: *const Coff, implib_file: []const u8) !void {
+fn flushImplib(coff: *const Coff, implib_path: std.Build.Cache.Path) !void {
     // Emitting implibs is only valid for images
 
     const comp = coff.base.comp;
@@ -5867,13 +5867,7 @@ fn flushImplib(coff: *const Coff, implib_file: []const u8) !void {
     };
     defer members.deinit();
 
-    const lib_sub_path = try std.fs.path.join(gpa, &.{
-        std.fs.path.dirname(coff.base.emit.sub_path) orelse "",
-        implib_file,
-    });
-    defer gpa.free(lib_sub_path);
-
-    const lib_final_file = try coff.base.emit.root_dir.handle.createFile(io, lib_sub_path, .{ .truncate = true });
+    const lib_final_file = try implib_path.root_dir.handle.createFile(io, implib_path.sub_path, .{ .truncate = true });
     defer lib_final_file.close(io);
     var buffer: [1024]u8 = undefined;
     var file_writer = lib_final_file.writer(io, &buffer);
@@ -6030,7 +6024,6 @@ pub fn flush(
     tid: Zcu.PerThread.Id,
     prog_node: std.Progress.Node,
 ) link.Error!void {
-    _ = arena;
     _ = tid;
     const sub_prog_node = prog_node.start("COFF Flush", 0);
     defer sub_prog_node.end();
@@ -6074,9 +6067,11 @@ pub fn flush(
 
     if (!coff.isImage() and coff.hasCoffHeader()) coff.flushSectionAlignments();
 
-    if (comp.emit_implib) |implib_file|
-        coff.flushImplib(implib_file) catch |err|
-            return comp.link_diags.fail("flushing implib '{s}' failed: {t}", .{ implib_file, err });
+    if (comp.emit_implib) |raw_emit_path| {
+        const implib_path = try comp.resolveEmitPathFlush(arena, .artifact, raw_emit_path);
+        coff.flushImplib(implib_path) catch |err|
+            return comp.link_diags.fail("flushing implib '{f}' failed: {t}", .{ implib_path, err });
+    }
 
     coff.mf.flush() catch |err| switch (err) {
         error.Canceled => |e| return e,
