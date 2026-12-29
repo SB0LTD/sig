@@ -200,15 +200,15 @@ test "@abs floats" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest; // Fails on lavapipe
 
     try comptime testAbsFloats(f16);
-    if (builtin.sig_backend != .stage2_riscv64) try testAbsFloats(f16);
+    try testAbsFloats(f16);
     try comptime testAbsFloats(f32);
     try testAbsFloats(f32);
     try comptime testAbsFloats(f64);
     try testAbsFloats(f64);
     try comptime testAbsFloats(f80);
-    if (!builtin.cpu.arch.isSpirv() and builtin.sig_backend != .stage2_riscv64) try testAbsFloats(f80);
+    if (!builtin.cpu.arch.isSpirv()) try testAbsFloats(f80);
     try comptime testAbsFloats(f128);
-    if (!builtin.cpu.arch.isSpirv() and builtin.sig_backend != .stage2_riscv64) try testAbsFloats(f128);
+    if (!builtin.cpu.arch.isSpirv()) try testAbsFloats(f128);
 }
 
 fn testAbsFloats(comptime T: type) !void {

@@ -124,7 +124,7 @@ test "vector float operators" {
             try expectEqual(v + x, .{ 11, 22, 33, 44 });
             try expectEqual(v - x, .{ 9, 18, 27, 36 });
             try expectEqual(v * x, .{ 10, 40, 90, 160 });
-            if (builtin.sig_backend != .stage2_riscv64) try expectEqual(-x, .{ -1, -2, -3, -4 });
+            try expectEqual(-x, .{ -1, -2, -3, -4 });
         }
     };
 
