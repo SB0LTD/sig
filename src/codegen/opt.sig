@@ -1714,6 +1714,7 @@ pub const Build = struct {
     }
     fn tagName(b: *Build, i: Air.Inst.Index, ref: Air.Inst.Ref) Error!void {
         const ty = b.cg.typeOf(ref);
+        if (b.wide(ty) or b.big(ty)) return b.wideTagName(i, ref);
         const t = try b.one(ty);
         const x = try b.resize(try b.get1(ref), t, b.num(ty).signed, .i64);
         const s = try b.symbol(.{ .lazy_code = ty.toIntern() }, 0);
@@ -1751,14 +1752,54 @@ pub const Build = struct {
         });
         try b.set(i, &r);
     }
+    /// The name of a value of more than 64 bits, which is one of the enum: compared one by one.
+    fn wideTagName(b: *Build, i: Air.Inst.Index, ref: Air.Inst.Ref) Error!void {
+        const pt = b.cg.pt;
+        const zcu = pt.zcu;
+        const ip = &zcu.intern_pool;
+        const ty = b.cg.typeOf(ref);
+        const x = try b.get(ref);
+        const first = b.nleaf;
+        var r: [2]V = .{ none, none };
+        for (0..ty.enumFieldCount(zcu)) |k| {
+            const name = ty.enumFieldName(k, zcu);
+            const len = name.length(ip);
+            const text_ty = try pt.arrayType(.{ .len = len, .sentinel = .zero_u8, .child = .u8_type });
+            const text = try pt.intern(.{ .aggregate = .{
+                .ty = text_ty.toIntern(),
+                .storage = .{ .bytes = name.toString() },
+            } });
+            const at = try b.symbol(.{ .uav = try b.uavOf(.fromInterned(text), text_ty) }, 0);
+            const size = try b.con(b.ptr, len);
+            if (k == 0) {
+                r = .{ at, size };
+                continue;
+            }
+            const same = try b.wideTest(.eq, ty, x, try b.constant(try pt.enumValueFieldIndex(ty, @intCast(k)), ty));
+            b.nleaf = first;
+            r = .{ try b.sel(b.ptr, same, at, r[0]), try b.sel(b.ptr, same, size, r[1]) };
+        }
+        if (r[0] == none) r = .{ try b.con(b.ptr, 0), try b.con(b.ptr, 0) };
+        try b.set(i, &r);
+    }
     /// Whether an enum's value is one of those with a name.
     fn named(b: *Build, ref: Air.Inst.Ref) Error!V {
         const zcu = b.cg.pt.zcu;
         const ty = b.cg.typeOf(ref);
-        const t = try b.one(ty);
         const n = ty.enumFieldCount(zcu);
-        if (b.wide(ty) or b.big(ty)) return no("enum above 64 bits");
         if (n == 0) return b.con(.i8, 0);
+        if (b.wide(ty) or b.big(ty)) {
+            const v = try b.get(ref);
+            const first = b.nleaf;
+            var any: V = none;
+            for (0..n) |k| {
+                const same = try b.wideTest(.eq, ty, v, try b.constant(try b.cg.pt.enumValueFieldIndex(ty, @intCast(k)), ty));
+                b.nleaf = first;
+                any = if (any == none) same else try b.bin(.@"or", .i8, any, same);
+            }
+            return any;
+        }
+        const t = try b.one(ty);
         var few: [256]i64 = undefined;
         const xs = if (n <= few.len) few[0..n] else try b.scratch.take(i64, n);
         for (xs, 0..) |*x, k| x.* = try b.numberOf(try b.cg.pt.enumValueFieldIndex(ty, @intCast(k)), t);

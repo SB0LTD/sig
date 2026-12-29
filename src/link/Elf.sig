@@ -1634,7 +1634,7 @@ fn phdrTableOffset(self: *const Elf) u64 {
     };
 }
 
-fn writePhdrTable(self: *Elf) !void {
+pub fn writePhdrTable(self: *Elf) !void {
     const gpa = self.base.comp.gpa;
     const target_endian = self.getTarget().cpu.arch.endian();
     const foreign_endian = target_endian != builtin.cpu.arch.endian();

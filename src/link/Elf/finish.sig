@@ -3,8 +3,98 @@
 
 pub fn run(elf_file: *Elf) !void {
     const opts = &elf_file.opts;
+    try closeGaps(elf_file);
     const adds_relocs = opts.emit_relocs and !elf_file.base.isRelocatable();
     if (adds_relocs or opts.compress_debug_sections != .none) try rewriteNonAlloc(elf_file, adds_relocs);
+}
+
+/// Sections that grew were moved to the end of the file and left their old place behind. Moves
+/// everything together again: whole segments, and the sections that are not loaded. Addresses stay.
+fn closeGaps(elf_file: *Elf) !void {
+    const comp = elf_file.base.comp;
+    const gpa = comp.gpa;
+    // The next update writes to where things are, and a script decides about the layout itself.
+    if (comp.config.incremental or elf_file.base.isRelocatable() or elf_file.scriptSections() != null) return;
+
+    const Piece = struct {
+        offset: u64,
+        size: u64,
+        alignment: u64,
+        what: union(enum) { segment: usize, section: usize },
+
+        fn lessThan(_: void, lhs: @This(), rhs: @This()) bool {
+            return lhs.offset < rhs.offset;
+        }
+    };
+    const phdrs = elf_file.phdrs.items;
+    const shdrs = elf_file.sections.items(.shdr);
+    var pieces: std.ArrayList(Piece) = try .initCapacity(gpa, phdrs.len + shdrs.len);
+    defer pieces.deinit(gpa);
+    for (phdrs, 0..) |phdr, i| {
+        if (phdr.type != .LOAD or phdr.filesz == 0) continue;
+        pieces.appendAssumeCapacity(.{
+            .offset = phdr.offset,
+            .size = phdr.filesz,
+            .alignment = @max(phdr.@"align", 1),
+            .what = .{ .segment = i },
+        });
+    }
+    const loaded_count = pieces.items.len;
+    for (shdrs, 0..) |shdr, i| {
+        if (shdr.type == .NULL or shdr.type == .NOBITS or shdr.size == 0) continue;
+        const loaded = for (pieces.items[0..loaded_count]) |piece| {
+            if (shdr.offset >= piece.offset and shdr.offset < piece.offset + piece.size) break true;
+        } else false;
+        if (!loaded) pieces.appendAssumeCapacity(.{
+            .offset = shdr.offset,
+            .size = shdr.size,
+            .alignment = @max(shdr.addralign, 1),
+            .what = .{ .section = i },
+        });
+    }
+    mem.sort(Piece, pieces.items, {}, Piece.lessThan);
+
+    // In the order of the file every piece moves down or stays, so nothing is overwritten before
+    // it was read.
+    var pos: u64 = if (elf_file.ptr_width == .p64) @sizeOf(elf.Elf64.Ehdr) else @sizeOf(elf.Elf32.Ehdr);
+    for (pieces.items) |piece| {
+        // The offset within a page is that of the address.
+        const rest = piece.offset % piece.alignment;
+        var new_offset = pos - pos % piece.alignment + rest;
+        if (new_offset < pos) new_offset += piece.alignment;
+        if (new_offset >= piece.offset) {
+            pos = @max(pos, piece.offset + piece.size);
+            continue;
+        }
+        try moveDown(elf_file, piece.offset, new_offset, piece.size);
+        const delta = piece.offset - new_offset;
+        switch (piece.what) {
+            .section => |i| shdrs[i].offset = new_offset,
+            .segment => |i| {
+                for (shdrs) |*shdr| {
+                    if (shdr.type == .NULL or shdr.type == .NOBITS or !shdr.flags.shf.ALLOC) continue;
+                    if (shdr.addr >= phdrs[i].vaddr and shdr.addr - phdrs[i].vaddr < piece.size and
+                        shdr.offset >= piece.offset) shdr.offset -= delta;
+                }
+                // What is in it, too: the thread-local data, for example.
+                for (phdrs, 0..) |*phdr, k| {
+                    if (k == i or phdr.type == .LOAD or phdr.memsz == 0 or phdr.offset < piece.offset) continue;
+                    if (phdr.vaddr >= phdrs[i].vaddr and phdr.vaddr - phdrs[i].vaddr < piece.size) phdr.offset -= delta;
+                }
+                phdrs[i].offset = new_offset;
+            },
+        }
+        pos = new_offset + piece.size;
+    }
+
+    // Empty sections behind the end of their segment.
+    for (shdrs) |*shdr| shdr.offset = @min(shdr.offset, pos);
+    pos = mem.alignForward(u64, pos, 8);
+    elf_file.shdr_table_offset = pos;
+    pos += shdrs.len * @as(u64, if (elf_file.ptr_width == .p64) @sizeOf(elf.Elf64.Shdr) else @sizeOf(elf.Elf32.Shdr));
+    try elf_file.setLength(pos);
+    try elf_file.writePhdrTable();
+    try elf_file.writeShdrTable();
 }
 
 /// Bytes that `--build-id` puts into its note.
