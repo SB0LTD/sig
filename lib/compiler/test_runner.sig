@@ -26,6 +26,7 @@ const runner_threaded_io: Io = Io.Threaded.global_single_threaded.io();
 /// the test runner will communicate with the build runner via `std.sig.Server`.
 const need_simple = switch (builtin.zig_backend) {
     .stage2_aarch64 => builtin.os.tag == .sb0,
+    .stage2_bpf,
     .stage2_loongarch,
     .stage2_powerpc,
     .stage2_riscv64,

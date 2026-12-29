@@ -5039,6 +5039,13 @@ pub fn callconvSupported(zcu: *Zcu, cc: std.lang.CallingConvention) union(enum) 
                 else => false,
             };
         },
+        .stage2_bpf => {
+            dev.check(.bpf_backend);
+            break :ok switch (cc) {
+                .bpf_std => |opts| opts.incoming_stack_alignment == null,
+                else => false,
+            };
+        },
         .stage2_loongarch => {
             dev.check(.loongarch_backend);
             break :ok switch (cc) {
