@@ -79,7 +79,6 @@ const Flags = struct {
     cpu: std.Target.Cpu,
     freestanding: bool = false,
     version: bool = false,
-    warn_all: bool = false,
     o: Module.Options = .{},
 };
 
@@ -209,7 +208,7 @@ fn flags(job: *Job, x: *Flags) Error!void {
         } else if (eql(u8, arg, "-fhosted")) {
             x.freestanding = false;
         } else if (eql(u8, arg, "-Wall") or eql(u8, arg, "-Wextra")) {
-            x.warn_all = true;
+            // Clang's sets of warnings; Aro shows its own.
         } else if (any(arg, &for_aro_exact) or anyStart(arg, &for_aro)) {
             // -Wa, -Wp and -Wl are for other programs.
             if (starts(u8, arg, "-Wa,") or starts(u8, arg, "-Wp,") or starts(u8, arg, "-Wl,")) continue;
@@ -232,6 +231,8 @@ fn flags(job: *Job, x: *Flags) Error!void {
     if (!headers and job.language == .c and !any("-nostdinc", args)) try x.aro.appendSlice(arena, &.{ "-isystem", aro_headers });
     if (headers or !any("-nostdinc", args)) try x.aro.appendSlice(arena, &.{ "-idirafter", own_headers });
     if (!any("-nostdinc", args)) try x.aro.append(arena, "-nostdinc");
+    // Without it Aro refuses -C.
+    if (x.emit == .preprocessed) try x.aro.append(arena, "-E");
     if (job.language == .assembly_with_cpp) try x.aro.append(arena, "-D__ASSEMBLER__=1");
     const triple = job.target.zigTriple(arena) catch return error.OutOfMemory;
     try x.aro.appendSlice(arena, &.{ "-target", triple });
