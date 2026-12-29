@@ -34,6 +34,8 @@ pub const Operand = struct {
         reg: u8,
         /// All of a float register.
         double: u8,
+        /// The memory that this general register holds the address of.
+        mem: u8,
         imm: i64,
         sym: struct { id: u32, off: i64 },
     },
@@ -797,7 +799,7 @@ const Text = struct {
             try p.symbolic(.{ .op = .movw, .cc = n.cc, .d = d }, .movw, v);
             return p.symbolic(.{ .op = .movt, .cc = n.cc, .d = d }, .movt, v);
         }
-        if (in.s.len != 0 and in.s[0] != '[') {
+        if (in.s.len != 0 and in.s[0] != '[' and !in.atMemory()) {
             const v = try in.value();
             const place = v.here orelse return no("the address of", name);
             if (v.less != null or !load) return no("the address of", name);
@@ -1214,8 +1216,15 @@ const Input = struct {
         if (a.off != 0 or a.index != null or a.mode != .offset) return no("the address", before);
         return a.base;
     }
+    /// Whether an operand in memory is next.
+    fn atMemory(in: *const Input) bool {
+        var x = in.*;
+        const o = (x.operand() catch return false) orelse return false;
+        return o.is == .mem;
+    }
     fn address(in: *Input) Error!Address {
         const before = in.s;
+        if (in.atMemory()) return .{ .base = (try in.operand()).?.is.mem };
         if (!in.tryText("[")) return no("an address expected at", before);
         var a: Address = .{ .base = try in.reg() };
         if (in.tryText("]")) {
@@ -1344,6 +1353,7 @@ test "Thumb text" {
         \\ isb
         \\ bkpt 0xab
     , &.{}, true, &.{ 0xb510, 0xb084, 0x9400, 0x9a02, 0xb004, 0xbd10, 0xdf00, 0xbf30, 0xb672, 0xf3ef, 0x8010, 0xf381, 0x8809, 0xf3bf, 0x8f6f, 0xbeab });
+    try check("ldr r1, %[x]; strb r1, %[x]", &.{.{ .name = "x", .is = .{ .mem = 2 } }}, true, &.{ 0x6811, 0x7011 });
     // The jump is short, so that the constant stands where the addition counts from.
     try check(
         \\ ldr r3, 1f

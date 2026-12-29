@@ -1244,7 +1244,8 @@ pub const Build = struct {
                 return;
             }
         }
-        if (ps.n != 0 and @as(ir.Loc, @bitCast(ps.p[0].loc)).kind == .stack) {
+        const last = if (ps.n == 0) 0 else ps.p[ps.n - 1].off + ps.p[ps.n - 1].ty.size();
+        if (ps.n != 0 and @as(ir.Loc, @bitCast(ps.p[0].loc)).kind == .stack and b.flat(ty) == null and last <= b.tySize(ty)) {
             for (ps.p[0..ps.n], out) |p, *o| o.* = try b.load(p.ty, x[0], p.off);
             return;
         }
@@ -1370,6 +1371,13 @@ pub const Build = struct {
         if (b.cg.arch == .x86) {
             const at = X86_32.name_places;
             return b.set(i, &try b.emitCall(.auto, id, none, &.{x}, &.{at.in}, at.stack, &.{
+                .{ .loc = at.ptr, .off = 0, .ty = b.ptr },
+                .{ .loc = at.len, .off = b.ptr.size(), .ty = b.ptr },
+            }));
+        }
+        if (b.cg.arch == .arm) {
+            const at = Arm32.name_places;
+            return b.set(i, &try b.emitCall(.auto, id, none, &.{x}, &.{at.in}, 0, &.{
                 .{ .loc = at.ptr, .off = 0, .ty = b.ptr },
                 .{ .loc = at.len, .off = b.ptr.size(), .ty = b.ptr },
             }));
