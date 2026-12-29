@@ -558,7 +558,8 @@ const Sink = struct {
     }
     fn assembly(s: *Sink, a: *const front.Assembly) (ir.Error || std.mem.Allocator.Error)!void {
         const text = s.cx.air.unwrapAsm(a.inst);
-        // There are no unwind tables: what is said about them goes nowhere.
+        // The unwind tables find the frame through ebp, so the text has nothing to add; a naked
+        // function is where a backtrace ends.
         const source = try s.arena.dupe(u8, text.source);
         var lines = std.mem.splitScalar(u8, source, '\n');
         while (lines.next()) |x| {

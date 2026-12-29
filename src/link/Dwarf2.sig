@@ -2065,11 +2065,10 @@ pub fn genCie(
         switch (arch) {
             else => unreachable,
             .x86_64, .x86 => {
-                const sp: u7, const ip: u6 = if (arch == .x86) .{ x86.esp, x86.eip } else regs: {
-                    dev.checkAny(&.{ .llvm_backend, .x86_64_backend });
-                    const Register = @import("../codegen/x86_64/bits.sig").Register;
-                    break :regs .{ @intCast(Register.rsp.dwarfNum()), @intCast(Register.rip.dwarfNum()) };
-                };
+                if (arch == .x86_64) dev.checkAny(&.{ .llvm_backend, .x86_64_backend });
+                const Register = @import("../codegen/x86_64/bits.sig").Register;
+                const sp: u6 = if (arch == .x86) x86.esp else Register.rsp.dwarfNum();
+                const ip: u6 = if (arch == .x86) x86.eip else Register.rip.dwarfNum();
                 switch (format) {
                     .eh_frame => try df_w.writeAll("zR\x00"),
                     .debug_frame => try df_w.writeAll("\x00" ++ .{
