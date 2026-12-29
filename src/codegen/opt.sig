@@ -2779,7 +2779,8 @@ pub const Build = struct {
         }
         if (m.by_ref) p = try b.load(b.ptr, p, 0);
         // Big-endian: a number fills its place, so it is at the end; others may be at the start.
-        const end: i64 = if (b.f.big and !m.by_ref and size < w and !m.pieces.left) @intCast(w - size) else 0;
+        // On s390x the address above is that of the end.
+        const end: i64 = if (b.f.big and kind != .s390x and !m.by_ref and size < w and !m.pieces.left) @intCast(w - size) else 0;
         const x = try b.read(pty, p, end, false);
         if (!narrow) return b.set(i, x);
         if (b.oddFloat(ty) or b.oddFloat(pty)) return b.set(i, try b.floatResize(ty, pty, x));
