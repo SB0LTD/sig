@@ -64,7 +64,7 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
 /// What no function can be made without, or null.
 fn missing(mod: *const Module) ?[]const u8 {
     const target = &mod.resolved_target.result;
-    if (target.cpu.has(.sparc, .soft_float)) return "software floating point";
+    if (!target.cpu.has(.sparc, .fpu) or target.abi.float() == .soft) return "software floating point";
     if (target.ofmt != .elf) return "this object format";
     return switch (mod.code_model) {
         // Everything below 4 GB, or not further from the code than 2 GB.

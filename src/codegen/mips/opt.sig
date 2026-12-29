@@ -52,7 +52,7 @@ fn release(target: *const std.Target) u8 {
     return if (cpu.hasAny(.mips, &.{ .mips32r2, .mips64r2 })) 2 else 1;
 }
 fn hasFloat(target: *const std.Target) bool {
-    return target.abi.float() != .soft and !target.cpu.has(.mips, .soft_float);
+    return target.abi.float() != .soft;
 }
 
 fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air: Air, liveness: Air.Liveness) front.Ctx {
@@ -94,9 +94,7 @@ fn missing(mod: *const Module) ?[]const u8 {
         if (target.ptrBitWidth() == 32) return "the n32 ABI";
         if (!cpu.has(.mips, .mips64)) return "a processor before MIPS64";
     } else if (!cpu.has(.mips, .mips32)) return "a processor before MIPS32";
-    if (cpu.has(.mips, .mips16)) return "MIPS16 code";
-    if (cpu.has(.mips, .micromips)) return "microMIPS code";
-    if (cpu.has(.mips, .single_float) and hasFloat(target)) return "a processor with only small floats";
+    if (!cpu.has(.mips, .fpu_d) and hasFloat(target)) return "a processor with only small floats";
     return switch (mod.code_model) {
         .default, .small, .medium => null,
         else => "this code model",
@@ -540,15 +538,15 @@ fn find(name: []const u8) ?u32 {
     if (n > 31) return null;
     return if (float) ir.Loc.sse(n) else ir.Loc.gp(n);
 }
-fn names(comptime form: []const u8) [32][]const u8 {
+fn regNames(comptime form: []const u8) [32][]const u8 {
     comptime {
         var r: [32][]const u8 = undefined;
         for (&r, 0..) |*o, n| o.* = std.fmt.comptimePrint(form, .{n});
         return r;
     }
 }
-const gp_names = names("${d}");
-const fp_names = names("$f{d}");
+const gp_names = regNames("${d}");
+const fp_names = regNames("$f{d}");
 fn nameOf(loc: u32) []const u8 {
     const l: ir.Loc = @bitCast(loc);
     return if (l.kind == .sse) fp_names[l.n] else gp_names[l.n];
