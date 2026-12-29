@@ -39,7 +39,7 @@ pub const Fde = struct {
     pub fn atom(fde: Fde, object: *Object) *Atom {
         const rel = fde.relocs(object)[0];
         const sym = object.symtab.items[rel.info.sym];
-        const atom_index = object.atoms_indexes.items[sym.shndx];
+        const atom_index = object.atoms_indexes.items[object.sectionIndex(sym, rel.info.sym)];
         return object.atom(atom_index).?;
     }
 
@@ -171,7 +171,8 @@ pub const Iterator = struct {
 
         const size = try reader.takeInt(u32, .little);
         if (size == 0) return null;
-        if (size == 0xFFFFFFFF) @panic("TODO");
+        if (size == 0xFFFFFFFF) return error.UnsupportedEhFrame64BitLength;
+        if (size < 4 or size > it.data.len - it.pos - 4) return error.CorruptEhFrame;
 
         const id = try reader.takeInt(u32, .little);
         const record: Record = .{
@@ -185,6 +186,18 @@ pub const Iterator = struct {
     }
 };
 
+const CieContext = struct {
+    elf_file: *Elf,
+
+    pub fn hash(ctx: CieContext, cie: Cie) u64 {
+        return std.hash.Wyhash.hash(cie.rel_num, cie.data(ctx.elf_file));
+    }
+
+    pub fn eql(ctx: CieContext, a: Cie, b: Cie) bool {
+        return a.eql(b, ctx.elf_file);
+    }
+};
+
 pub fn calcEhFrameSize(elf_file: *Elf) !usize {
     const comp = elf_file.base.comp;
     const gpa = comp.gpa;
@@ -194,27 +207,28 @@ pub fn calcEhFrameSize(elf_file: *Elf) !usize {
         break :blk math.cast(usize, sym.atom(elf_file).?.size) orelse return error.Overflow;
     } else 0;
 
-    var cies: std.ArrayList(Cie) = .empty;
+    // Output offsets of the records that are kept, by contents.
+    var cies: std.hash_map.Custom(Cie, u64, CieContext, std.hash_map.default_max_load_percentage) = .empty;
     defer cies.deinit(gpa);
+    const cie_context: CieContext = .{ .elf_file = elf_file };
 
     for (elf_file.objects.items) |index| {
         const object = elf_file.file(index).?.object;
 
-        outer: for (object.cies.items) |*cie| {
-            for (cies.items) |other| {
-                if (other.eql(cie.*, elf_file)) {
-                    // We already have a CIE record that has the exact same contents, so instead of
-                    // duplicating them, we mark this one dead and set its output offset to be
-                    // equal to that of the alive record. This way, we won't have to rewrite
-                    // Fde.cie_index field when committing the records to file.
-                    cie.out_offset = other.out_offset;
-                    continue :outer;
-                }
+        for (object.cies.items) |*cie| {
+            const gop = try cies.getOrPutContext(gpa, cie.*, cie_context);
+            if (gop.found_existing) {
+                // We already have a CIE record that has the exact same contents, so instead of
+                // duplicating them, we mark this one dead and set its output offset to be
+                // equal to that of the alive record. This way, we won't have to rewrite
+                // Fde.cie_index field when committing the records to file.
+                cie.out_offset = gop.value_ptr.*;
+                continue;
             }
             cie.alive = true;
             cie.out_offset = offset;
+            gop.value_ptr.* = offset;
             offset += cie.calcSize();
-            try cies.append(gpa, cie.*);
         }
     }
 
@@ -541,7 +555,7 @@ const x86_64 = struct {
             .NONE => {},
             .@"32" => std.mem.writeInt(i32, data[0..4], @as(i32, @truncate(target)), .little),
             .@"64" => std.mem.writeInt(i64, data[0..8], target, .little),
-            .PC32 => std.mem.writeInt(i32, data[0..4], @as(i32, @intCast(target - source)), .little),
+            .PC32 => std.mem.writeInt(i32, data[0..4], std.math.cast(i32, target - source) orelse return reportInvalidReloc(rec, elf_file, rel), .little),
             .PC64 => std.mem.writeInt(i64, data[0..8], target - source, .little),
             else => try reportInvalidReloc(rec, elf_file, rel),
         }
@@ -555,7 +569,8 @@ const aarch64 = struct {
         switch (r_type) {
             .NONE => {},
             .ABS64 => std.mem.writeInt(i64, data[0..8], target, .little),
-            .PREL32 => std.mem.writeInt(i32, data[0..4], @as(i32, @intCast(target - source)), .little),
+            .ABS32 => std.mem.writeInt(u32, data[0..4], std.math.cast(u32, target) orelse return reportInvalidReloc(rec, elf_file, rel), .little),
+            .PREL32 => std.mem.writeInt(i32, data[0..4], std.math.cast(i32, target - source) orelse return reportInvalidReloc(rec, elf_file, rel), .little),
             .PREL64 => std.mem.writeInt(i64, data[0..8], target - source, .little),
             else => try reportInvalidReloc(rec, elf_file, rel),
         }
@@ -568,7 +583,24 @@ const riscv = struct {
         const r_type: elf.R_RISCV = @fromBackingInt(@intCast(rel.info.type));
         switch (r_type) {
             .NONE => {},
-            .@"32_PCREL" => std.mem.writeInt(i32, data[0..4], @as(i32, @intCast(target - source)), .little),
+            .@"32_PCREL" => std.mem.writeInt(i32, data[0..4], std.math.cast(i32, target - source) orelse return reportInvalidReloc(rec, elf_file, rel), .little),
+            .@"32" => std.mem.writeInt(u32, data[0..4], std.math.cast(u32, target) orelse return reportInvalidReloc(rec, elf_file, rel), .little),
+            .@"64" => std.mem.writeInt(i64, data[0..8], target, .little),
+            .ADD8,
+            .ADD16,
+            .ADD32,
+            .ADD64,
+            .SUB8,
+            .SUB16,
+            .SUB32,
+            .SUB64,
+            .SET6,
+            .SUB6,
+            .SET8,
+            .SET16,
+            .SET32,
+            => riscv64.apply(r_type, .{ .absolute = target, .relative = target - source, .got_relative = 0 }, data) catch
+                return reportInvalidReloc(rec, elf_file, rel),
             else => try reportInvalidReloc(rec, elf_file, rel),
         }
     }
@@ -592,6 +624,7 @@ const elf = std.elf;
 const math = std.math;
 const relocs_log = std.log.scoped(.link_relocs);
 const relocation = @import("relocation.sig");
+const riscv64 = @import("riscv64.sig");
 
 const Allocator = std.mem.Allocator;
 const Atom = @import("Atom.sig");

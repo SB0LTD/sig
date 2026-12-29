@@ -2879,6 +2879,10 @@ pub const R_AARCH64 = enum(u32) {
     LD64_GOT_LO12_NC = 312,
     /// GOT-page-rel. GOT off. LD/ST 14:3
     LD64_GOTPAGE_LO15 = 313,
+    /// PC-relative 32-bit, may go through a PLT entry.
+    PLT32 = 314,
+    /// PC-relative 32-bit offset of a GOT entry.
+    GOTPCREL32 = 315,
     /// PC-relative ADR imm. 20:0.
     TLSGD_ADR_PREL21 = 512,
     /// page-rel. ADRP imm. 32:12.

@@ -1608,7 +1608,13 @@ fn rewriteElfAsRaw(comp: *Compilation, arena: Allocator, output: Cache.Path) !vo
         .mode = .read_write,
     }) catch |err| return diags.fail("failed to open linked raw output: {t}", .{err});
     defer output_file.close(io);
+    return rewriteElfFileAsRaw(comp, arena, output_file);
+}
 
+/// Also used by our own ELF linker.
+pub fn rewriteElfFileAsRaw(comp: *Compilation, arena: Allocator, output_file: Io.File) !void {
+    const io = comp.io;
+    const diags = &comp.link_diags;
     const stat = output_file.stat(io) catch |err|
         return diags.fail("failed to stat linked raw output: {t}", .{err});
     var reader_buffer: [1024]u8 = undefined;
