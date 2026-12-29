@@ -4,7 +4,8 @@
 //! `@ctz`, `@popCount` and `@bitReverse` of 129..4096 bit integers to calls of these functions, and the
 //! saturating operations and `@popCount` of 65..128 bit integers too).
 //!
-//! Operands and results are `bits`-bit integers stored as `(bits + 63) / 64` little-endian `u64` limbs in
+//! Operands and results are `bits`-bit integers stored as `(bits + 63) / 64` `u64` limbs, the
+//! lowest first (last on a big-endian processor), in
 //! caller-owned memory (the stack slots of the compiler's values). Only those limbs are read and written;
 //! the padding that the ABI size of such a type may add is never touched. The bits of the top limb above
 //! `bits` are ignored on input and written as the sign extension (`signed != 0`) or zero extension of the
@@ -55,8 +56,13 @@ comptime {
     symbol(&__bitreverseei4, "__bitreverseei4");
 }
 
-comptime {
-    if (builtin.cpu.arch.endian() != .little) @compileError("bigint.sig: the 32 bit limb view of the division requires little endian");
+const big = builtin.cpu.arch.endian() == .big;
+
+/// Where in memory limb `i` of an integer is. With the most significant byte first the integer ends
+/// where its ABI size ends, and its lowest limb is the last.
+inline fn at(bits: u32, i: usize) usize {
+    if (!big) return i;
+    return std.sig.target.intByteSize(&builtin.target, @intCast(bits)) / 8 - 1 - i;
 }
 
 /// The largest supported integer is 4096 bits.
@@ -89,7 +95,7 @@ fn extendTop(x: *Limbs, bits: u32, signed: bool) void {
 /// Read `bits` bits from `p`; the top limb is extended from bit `bits - 1`.
 fn read(out: *Limbs, p: [*]const u64, bits: u32, signed: bool) void {
     const n = limbCount(bits);
-    for (0..n) |i| out[i] = p[i];
+    for (0..n) |i| out[i] = p[at(bits, i)];
     extendTop(out, bits, signed);
 }
 
@@ -97,7 +103,7 @@ fn read(out: *Limbs, p: [*]const u64, bits: u32, signed: bool) void {
 fn write(p: [*]u64, x: *Limbs, bits: u32, signed: bool) void {
     extendTop(x, bits, signed);
     const n = limbCount(bits);
-    for (0..n) |i| p[i] = x[i];
+    for (0..n) |i| p[at(bits, i)] = x[i];
 }
 
 inline fn isNegative(x: *const Limbs, n: usize) bool {
@@ -213,8 +219,8 @@ pub fn __addei4(res: [*]u64, a: [*]const u64, b: [*]const u64, bits: u32, signed
     var r: Limbs = undefined;
     const n = limbCount(bits);
     for (0..n) |i| {
-        x[i] = a[i];
-        y[i] = b[i];
+        x[i] = a[at(bits, i)];
+        y[i] = b[at(bits, i)];
     }
     _ = addLimbs(&r, &x, &y, n);
     write(res, &r, bits, signed != 0);
@@ -227,8 +233,8 @@ pub fn __subei4(res: [*]u64, a: [*]const u64, b: [*]const u64, bits: u32, signed
     var r: Limbs = undefined;
     const n = limbCount(bits);
     for (0..n) |i| {
-        x[i] = a[i];
-        y[i] = b[i];
+        x[i] = a[at(bits, i)];
+        y[i] = b[at(bits, i)];
     }
     _ = subLimbs(&r, &x, &y, n);
     write(res, &r, bits, signed != 0);
@@ -241,8 +247,8 @@ pub fn __mulei4(res: [*]u64, a: [*]const u64, b: [*]const u64, bits: u32, signed
     var r: Limbs = undefined;
     const n = limbCount(bits);
     for (0..n) |i| {
-        x[i] = a[i];
-        y[i] = b[i];
+        x[i] = a[at(bits, i)];
+        y[i] = b[at(bits, i)];
     }
     mulLow(&r, &x, &y, n);
     write(res, &r, bits, signed != 0);
@@ -251,28 +257,28 @@ pub fn __mulei4(res: [*]u64, a: [*]const u64, b: [*]const u64, bits: u32, signed
 pub fn __andei4(res: [*]u64, a: [*]const u64, b: [*]const u64, bits: u32, signed: u32) callconv(.c) void {
     @setRuntimeSafety(compiler_rt.test_safety);
     var r: Limbs = undefined;
-    for (0..limbCount(bits)) |i| r[i] = a[i] & b[i];
+    for (0..limbCount(bits)) |i| r[i] = a[at(bits, i)] & b[at(bits, i)];
     write(res, &r, bits, signed != 0);
 }
 
 pub fn __orei4(res: [*]u64, a: [*]const u64, b: [*]const u64, bits: u32, signed: u32) callconv(.c) void {
     @setRuntimeSafety(compiler_rt.test_safety);
     var r: Limbs = undefined;
-    for (0..limbCount(bits)) |i| r[i] = a[i] | b[i];
+    for (0..limbCount(bits)) |i| r[i] = a[at(bits, i)] | b[at(bits, i)];
     write(res, &r, bits, signed != 0);
 }
 
 pub fn __xorei4(res: [*]u64, a: [*]const u64, b: [*]const u64, bits: u32, signed: u32) callconv(.c) void {
     @setRuntimeSafety(compiler_rt.test_safety);
     var r: Limbs = undefined;
-    for (0..limbCount(bits)) |i| r[i] = a[i] ^ b[i];
+    for (0..limbCount(bits)) |i| r[i] = a[at(bits, i)] ^ b[at(bits, i)];
     write(res, &r, bits, signed != 0);
 }
 
 pub fn __notei4(res: [*]u64, a: [*]const u64, bits: u32, signed: u32) callconv(.c) void {
     @setRuntimeSafety(compiler_rt.test_safety);
     var r: Limbs = undefined;
-    for (0..limbCount(bits)) |i| r[i] = ~a[i];
+    for (0..limbCount(bits)) |i| r[i] = ~a[at(bits, i)];
     write(res, &r, bits, signed != 0);
 }
 
@@ -285,7 +291,7 @@ pub fn __shlei4(res: [*]u64, a: [*]const u64, amount: u32, bits: u32, signed: u3
     var x: Limbs = undefined;
     var r: Limbs = undefined;
     const n = limbCount(bits);
-    for (0..n) |i| x[i] = a[i];
+    for (0..n) |i| x[i] = a[at(bits, i)];
     if (amount >= bits) {
         for (0..n) |i| r[i] = 0;
     } else {
@@ -413,11 +419,20 @@ fn divide(res: [*]u64, a: [*]const u64, b: [*]const u64, bits: u32, signed_arg: 
     var q: Limbs = undefined;
     var r: Limbs = undefined;
     const u32_len = 2 * n;
+    // `divmod` wants the halves in the order of memory.
+    if (big) {
+        std.mem.reverse(u64, x_mag[0..n]);
+        std.mem.reverse(u64, y_mag[0..n]);
+    }
     const q32: []u32 = @as([*]u32, @ptrCast(&q))[0..u32_len];
     const r32: []u32 = @as([*]u32, @ptrCast(&r))[0..u32_len];
     const x32: []const u32 = @as([*]const u32, @ptrCast(&x_mag))[0..u32_len];
     const y32: []const u32 = @as([*]const u32, @ptrCast(&y_mag))[0..u32_len];
     udivmod(q32, r32, x32, y32) catch {};
+    if (big) {
+        std.mem.reverse(u64, q[0..n]);
+        std.mem.reverse(u64, r[0..n]);
+    }
     const signs_differ = a_negative != b_negative;
     switch (kind) {
         .trunc => {
@@ -652,7 +667,7 @@ fn bound(x: *Limbs, bits: u32, signed: bool, negative: bool) void {
 
 fn readSign(p: [*]const u64, bits: u32) bool {
     const shift: u6 = @intCast(topBits(bits) - 1);
-    return ((p[limbCount(bits) - 1] >> shift) & 1) != 0;
+    return ((p[at(bits, limbCount(bits) - 1)] >> shift) & 1) != 0;
 }
 
 pub fn __addsatei4(res: [*]u64, a: [*]const u64, b: [*]const u64, bits: u32, signed: u32) callconv(.c) void {
@@ -700,15 +715,21 @@ pub fn __shlsatei4(res: [*]u64, a: [*]const u64, amount: u64, bits: u32, signed:
     var overflowed = amount >= bits;
     if (!overflowed) {
         const shift: u32 = @intCast(amount);
-        var shifted: Limbs = undefined;
-        __shlei4(&shifted, &x, shift, bits, signed);
+        // As in memory, one limb more for what the ABI size may add.
+        var shifted: [max_limbs + 1]u64 = undefined;
+        __shlei4(&shifted, a, shift, bits, signed);
         // The shift kept the value iff shifting back gives the operand.
+        var back_there: [max_limbs + 1]u64 = undefined;
+        shiftRight(&back_there, &shifted, shift, bits, signed != 0);
         var back: Limbs = undefined;
-        shiftRight(&back, &shifted, shift, bits, signed != 0);
+        read(&back, &back_there, bits, signed != 0);
         for (0..n) |i| if (back[i] != x[i]) {
             overflowed = true;
         };
-        if (!overflowed) return write(res, &shifted, bits, signed != 0);
+        if (!overflowed) {
+            read(&back, &shifted, bits, signed != 0);
+            return write(res, &back, bits, signed != 0);
+        }
     }
     var r: Limbs = undefined;
     bound(&r, bits, signed != 0, negative);
