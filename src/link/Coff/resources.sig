@@ -129,6 +129,75 @@ pub fn parse(gpa: Allocator, bytes: []const u8, list: *std.ArrayList(Resource)) 
     }
 }
 
+/// What the addresses in a tree of resources lead to, by the offsets of the addresses. Everything
+/// from there to the end of the section.
+pub const Targets = std.hash_map.Auto(u32, []const u8);
+
+/// Adds the resources in the directory section of an object file to `list`. They point into
+/// `bytes` and the contents of `targets`.
+pub fn parseTree(gpa: Allocator, bytes: []const u8, targets: *const Targets, list: *std.ArrayList(Resource)) Error!void {
+    var types: TreeTable = try .init(bytes, 0);
+    while (try types.next()) |by_type| {
+        if (!by_type.is_table) return error.InvalidResource;
+        var names: TreeTable = try .init(bytes, by_type.offset);
+        while (try names.next()) |by_name| {
+            if (!by_name.is_table) return error.InvalidResource;
+            var languages: TreeTable = try .init(bytes, by_name.offset);
+            while (try languages.next()) |leaf| {
+                if (leaf.is_table or leaf.id != .number or leaf.offset + 16 > bytes.len) return error.InvalidResource;
+                const data = targets.get(@intCast(leaf.offset)) orelse return error.InvalidResource;
+                const size = read32(bytes, leaf.offset + 4);
+                if (size > data.len) return error.InvalidResource;
+                try list.append(gpa, .{
+                    .type = by_type.id,
+                    .name = by_name.id,
+                    .language = leaf.id.number,
+                    .data = data[0..size],
+                });
+            }
+        }
+    }
+}
+
+/// One table of the tree, entry by entry.
+const TreeTable = struct {
+    bytes: []const u8,
+    at: usize,
+    left: usize,
+
+    const Item = struct {
+        id: Id,
+        is_table: bool,
+        offset: usize,
+    };
+
+    fn init(bytes: []const u8, offset: usize) Error!TreeTable {
+        if (offset + 16 > bytes.len) return error.InvalidResource;
+        const count = @as(usize, read16(bytes, offset + 12)) + read16(bytes, offset + 14);
+        if (offset + 16 + (8 * count) > bytes.len) return error.InvalidResource;
+        return .{ .bytes = bytes, .at = offset + 16, .left = count };
+    }
+
+    fn next(table: *TreeTable) Error!?Item {
+        if (table.left == 0) return null;
+        const bytes = table.bytes;
+        const id = read32(bytes, table.at);
+        const target = read32(bytes, table.at + 4);
+        table.at += 8;
+        table.left -= 1;
+        const item_id: Id = if (id & 0x8000_0000 == 0)
+            .{ .number = std.math.cast(u16, id) orelse return error.InvalidResource }
+        else name: {
+            const start: usize = id & 0x7fff_ffff;
+            if (start + 2 > bytes.len) return error.InvalidResource;
+            const len = 2 * @as(usize, read16(bytes, start));
+            if (start + 2 + len > bytes.len) return error.InvalidResource;
+            break :name .{ .name = bytes[start + 2 ..][0..len] };
+        };
+        return .{ .id = item_id, .is_table = target & 0x8000_0000 != 0, .offset = target & 0x7fff_ffff };
+    }
+};
+
 pub const Built = struct {
     /// The contents of `.rsrc`. The addresses of the resources in it are relative to its start.
     bytes: []u8,
@@ -317,4 +386,31 @@ test "resources: duplicates and damaged files" {
 
     try testing.expectError(error.InvalidResource, parse(arena, file[0 .. file.len - 4], &list));
     try testing.expectError(error.InvalidResource, parse(arena, "no resources", &list));
+}
+
+test "resources: a tree read back" {
+    var arena_instance: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+
+    var given = [_]Resource{
+        .{ .type = .{ .number = 24 }, .name = .{ .number = 1 }, .language = 0x409, .data = "manifest" },
+        .{ .type = .{ .name = "T\x00" }, .name = .{ .name = "N\x00M\x00" }, .language = 0, .data = "x" },
+        .{ .type = .{ .number = 10 }, .name = .{ .number = 7 }, .language = 0x407, .data = "" },
+    };
+    const built = try build(arena, &given);
+    var targets: Targets = .empty;
+    for (built.fixups) |offset| try targets.put(arena, offset, built.bytes[read32(built.bytes, offset)..]);
+    var list: std.ArrayList(Resource) = .empty;
+    try parseTree(arena, built.bytes, &targets, &list);
+    try testing.expectEqual(given.len, list.items.len);
+    // `build` has sorted them.
+    for (given, list.items) |a, b| {
+        try testing.expectEqual(std.math.Order.eq, a.order(b));
+        try testing.expectEqualStrings(a.data, b.data);
+    }
+    // A directory without the address of a resource, and one that is cut off.
+    var no_targets: Targets = .empty;
+    try testing.expectError(error.InvalidResource, parseTree(arena, built.bytes, &no_targets, &list));
+    try testing.expectError(error.InvalidResource, parseTree(arena, built.bytes[0..20], &targets, &list));
 }

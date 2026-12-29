@@ -142,6 +142,13 @@ pub const LibraryFinder = struct {
     find: *const fn (context: *anyopaque, name: []const u8) Error!?Input,
 };
 
+/// The files that a thin archive only names, read by the caller.
+pub const MemberReader = struct {
+    context: *anyopaque,
+    /// `name` is relative to the directory of the archive. Null when there is no such file.
+    read: *const fn (context: *anyopaque, archive: []const u8, name: []const u8) Error!?[]const u8,
+};
+
 /// The dynamic library of a symbol when no import library has the symbol.
 pub const ImportHint = struct {
     symbol: []const u8,
@@ -194,6 +201,7 @@ pub const Options = struct {
     delay_load: []const []const u8 = &.{},
     import_hints: []const ImportHint = &.{},
     library_finder: ?LibraryFinder = null,
+    member_reader: ?MemberReader = null,
     /// The path of the PDB file as written into the image. Null: no reference to one.
     pdb_path: ?[]const u8 = null,
     build_id: bool = false,
@@ -232,6 +240,8 @@ pub const Object = struct {
     section_count: u32,
     /// By index in the symbol table of the object. `none` for auxiliary records.
     symbols: []u32,
+    /// When it was made, in seconds, if whoever made it says so.
+    timestamp: u32 = 0,
     /// It lists the functions whose address it takes: see `buildGuardTables`.
     has_guard_data: bool = false,
 
@@ -322,6 +332,8 @@ const Archive = struct {
     path: []const u8,
     bytes: []const u8,
     long_names: []const u8 = "",
+    /// It has the names of its members, not their contents.
+    thin: bool = false,
 };
 
 const Dll = struct {
@@ -388,6 +400,7 @@ const select = struct {
     const exact_match = 4;
     const associative = 5;
     const largest = 6;
+    const newest = 7;
 };
 
 const directory = struct {
@@ -473,10 +486,8 @@ const bigobj_class_id = [16]u8{
 };
 
 pub fn addInput(l: *Linker, input: Input) Error!void {
-    if (std.mem.startsWith(u8, input.bytes, "!<arch>\n")) {
+    if (std.mem.startsWith(u8, input.bytes, "!<arch>\n") or std.mem.startsWith(u8, input.bytes, "!<thin>\n")) {
         try l.addArchive(input);
-    } else if (std.mem.startsWith(u8, input.bytes, "!<thin>\n")) {
-        try l.fail("{s}: thin archives are not supported", .{input.path});
     } else if (resources.isRes(input.bytes)) {
         resources.parse(l.arena, input.bytes, &l.resource_list) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -508,6 +519,7 @@ fn addMember(l: *Linker, path: []const u8, member: []const u8, bytes: []const u8
         if (version >= 2 and bytes.len >= 56 and std.mem.eql(u8, bytes[12..28], &bigobj_class_id))
             return l.addObject(name, bytes, .{
                 .machine = read16(bytes, 6),
+                .timestamp = read32(bytes, 8),
                 .section_count = read32(bytes, 44),
                 .symbol_offset = read32(bytes, 48),
                 .symbol_count = read32(bytes, 52),
@@ -518,6 +530,7 @@ fn addMember(l: *Linker, path: []const u8, member: []const u8, bytes: []const u8
     }
     try l.addObject(name, bytes, .{
         .machine = read16(bytes, 0),
+        .timestamp = read32(bytes, 4),
         .section_count = read16(bytes, 2),
         .symbol_offset = read32(bytes, 8),
         .symbol_count = read32(bytes, 12),
@@ -528,6 +541,7 @@ fn addMember(l: *Linker, path: []const u8, member: []const u8, bytes: []const u8
 
 const ObjectHeader = struct {
     machine: u16,
+    timestamp: u32 = 0,
     section_count: u32,
     symbol_offset: usize,
     symbol_count: u32,
@@ -643,6 +657,7 @@ fn addObject(l: *Linker, name: Object, bytes: []const u8, header: ObjectHeader) 
         .first_section = first_section,
         .section_count = header.section_count,
         .symbols = try arena.alloc(u32, header.symbol_count),
+        .timestamp = header.timestamp,
     });
     @memset(l.objects.items[object_index].symbols, none);
 
@@ -1022,6 +1037,7 @@ fn addLeader(
             return index;
         },
         select.largest => new.size > old.size,
+        select.newest => l.objects.items[object_index].timestamp > l.objects.items[old_symbol.object].timestamp,
         else => {
             try l.fail("{f}: section {s} has the COMDAT selection {d}, which is not supported", .{
                 name, new.name, selection,
@@ -1182,6 +1198,7 @@ const Member = struct {
     name: []const u8,
     /// A table of the archive, not a file.
     special: bool,
+    /// Empty for the files of a thin archive: see `contents`.
     bytes: []const u8,
     next: usize,
 };
@@ -1193,16 +1210,18 @@ fn readMember(archive: Archive, offset: usize) ?Member {
     if (header[58] != '`' or header[59] != '\n') return null;
     const size = std.fmt.parseUnsigned(usize, std.mem.trimEnd(u8, header[48..58], " "), 10) catch return null;
     const start = offset + 60;
-    if (size > bytes.len - start) return null;
-    var contents = bytes[start..][0..size];
+    // Only the tables have contents in a thin archive.
+    const absent = archive.thin and (header[0] != '/' or std.ascii.isDigit(header[1]));
+    if (!absent and size > bytes.len - start) return null;
+    var data: []const u8 = if (absent) "" else bytes[start..][0..size];
     var name = std.mem.trimEnd(u8, header[0..16], " ");
     var special = false;
     if (std.mem.cutPrefix(u8, name, "#1/")) |digits| {
         // BSD: the name comes before the contents.
         const len = std.fmt.parseUnsigned(usize, digits, 10) catch return null;
-        if (len > contents.len) return null;
-        name = std.mem.trimEnd(u8, contents[0..len], "\x00");
-        contents = contents[len..];
+        if (len > data.len) return null;
+        name = std.mem.trimEnd(u8, data[0..len], "\x00");
+        data = data[len..];
     } else if (name.len > 1 and name[0] == '/' and std.ascii.isDigit(name[1])) {
         const at = std.fmt.parseUnsigned(usize, name[1..], 10) catch return null;
         if (at >= archive.long_names.len) return null;
@@ -1214,13 +1233,31 @@ fn readMember(archive: Archive, offset: usize) ?Member {
         name = std.mem.trimEnd(u8, name, "/");
     }
     if (std.mem.startsWith(u8, name, "__.SYMDEF")) special = true;
-    return .{ .name = name, .special = special, .bytes = contents, .next = start + size + (size & 1) };
+    return .{
+        .name = name,
+        .special = special,
+        .bytes = data,
+        .next = if (absent) start else start + size + (size & 1),
+    };
+}
+
+/// The file of a member, which is somewhere else if the archive is thin.
+fn contents(l: *Linker, archive: Archive, member: Member) Error![]const u8 {
+    if (!archive.thin) return member.bytes;
+    if (l.options.member_reader) |reader| {
+        if (try reader.read(reader.context, archive.path, member.name)) |bytes| return bytes;
+    }
+    return l.failNow("{s}: unable to read its member '{s}'", .{ archive.path, member.name });
 }
 
 fn addArchive(l: *Linker, input: Input) Error!void {
     const arena = l.arena;
     const archive_index: u32 = @intCast(l.archives.items.len);
-    var archive: Archive = .{ .path = input.path, .bytes = input.bytes };
+    var archive: Archive = .{
+        .path = input.path,
+        .bytes = input.bytes,
+        .thin = std.mem.startsWith(u8, input.bytes, "!<thin>\n"),
+    };
 
     var index: ?[]const u8 = null;
     var first_member: usize = 8;
@@ -1246,7 +1283,8 @@ fn addArchive(l: *Linker, input: Input) Error!void {
         while (offset < input.bytes.len) {
             const member = readMember(archive, offset) orelse
                 return l.fail("{s}: damaged archive", .{input.path});
-            if (!member.special and !isImportTableMember(member.bytes))
+            // Nobody makes thin import libraries.
+            if (!member.special and (archive.thin or !isImportTableMember(member.bytes)))
                 try l.loadMember(archive_index, offset);
             offset = member.next;
         }
@@ -1273,13 +1311,12 @@ fn addArchive(l: *Linker, input: Input) Error!void {
     while (offset < input.bytes.len) {
         const member = readMember(archive, offset) orelse
             return l.fail("{s}: damaged archive", .{input.path});
-        if (!member.special) try l.indexMember(archive_index, @intCast(offset), member);
+        if (!member.special) try l.indexMember(archive_index, @intCast(offset), try l.contents(archive, member));
         offset = member.next;
     }
 }
 
-fn indexMember(l: *Linker, archive_index: u32, offset: u32, member: Member) Error!void {
-    const bytes = member.bytes;
+fn indexMember(l: *Linker, archive_index: u32, offset: u32, bytes: []const u8) Error!void {
     if (bytes.len < 20) return;
     if (read16(bytes, 0) == 0 and read16(bytes, 2) == 0xffff) {
         if (read16(bytes, 4) == 0) {
@@ -1363,7 +1400,7 @@ fn loadMember(l: *Linker, archive_index: u32, offset: usize) Error!void {
     const archive = l.archives.items[archive_index];
     const member = readMember(archive, offset) orelse
         return l.fail("{s}: damaged archive", .{archive.path});
-    try l.addMember(archive.path, member.name, member.bytes);
+    try l.addMember(archive.path, member.name, try l.contents(archive, member));
 }
 
 // Imports.
@@ -3022,17 +3059,14 @@ fn buildExports(l: *Linker) Error!void {
 }
 
 fn buildResources(l: *Linker) Error!void {
-    var from_object: u32 = none;
+    // Objects have resources that other tools converted already. The sections of one are used as they
+    // are; several, or some with `.res` files, are taken apart and put together again.
+    var objects: std.array_hash_map.Auto(u32, void) = .empty;
     for (l.sections.items) |section| {
-        if (!section.live or section.state != .active) continue;
-        if (!std.mem.eql(u8, baseName(section.name), ".rsrc")) continue;
-        // Converted by other tools already. These do not merge.
-        if ((from_object != none and from_object != section.object) or l.resource_list.items.len > 0) {
-            return l.fail("{f}: more than one object or resource file has resources; give them all as .res files", .{
-                l.objects.items[section.object],
-            });
-        }
-        from_object = section.object;
+        if (isResourceSection(section)) try objects.put(l.arena, section.object, {});
+    }
+    if (objects.count() > 1 or l.resource_list.items.len > 0) {
+        for (objects.keys()) |object| try l.takeResources(object);
     }
     if (l.resource_list.items.len == 0) return;
 
@@ -3066,6 +3100,46 @@ fn buildResources(l: *Linker) Error!void {
     };
     const encoded = try l.encodeRelocs(relocs);
     l.sections.items[section].relocs = encoded;
+}
+
+fn isResourceSection(section: Section) bool {
+    return section.live and section.state == .active and std.mem.eql(u8, baseName(section.name), ".rsrc");
+}
+
+/// Moves the resources of an object to `resource_list`.
+fn takeResources(l: *Linker, object_index: u32) Error!void {
+    const object = l.objects.items[object_index];
+    const sections = l.sections.items[object.first_section..][0..object.section_count];
+    // `.rsrc$01` has the directory and `.rsrc$02` the data. Some tools have both in `.rsrc`.
+    var tree: ?Section = null;
+    for (sections) |*section| {
+        if (!isResourceSection(section.*)) continue;
+        if (tree == null or std.mem.lessThan(u8, section.name, tree.?.name)) tree = section.*;
+        section.live = false;
+    }
+    const directory_section = tree orelse return;
+
+    // Where the addresses of the resources in the directory lead to.
+    var targets: resources.Targets = .empty;
+    for (0..relocCount(directory_section)) |i| {
+        const reloc = relocAt(directory_section, i);
+        const symbol = l.symbols.items[l.relocSymbol(directory_section, reloc)];
+        if (reloc.type != l.options.machine.rvaReloc() or symbol.kind != .defined or symbol.section == none or
+            @as(u64, reloc.offset) + 4 > directory_section.data.len)
+        {
+            return l.fail("{f}: section {s} has other relocations than those of resources", .{
+                object, directory_section.name,
+            });
+        }
+        const data = l.sections.items[symbol.section].data;
+        const start = symbol.value + read32(directory_section.data, reloc.offset);
+        if (start > data.len) return l.fail("{f}: damaged resources", .{object});
+        try targets.put(l.arena, reloc.offset, data[@intCast(start)..]);
+    }
+    resources.parseTree(l.arena, directory_section.data, &targets, &l.resource_list) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return l.fail("{f}: damaged resources", .{object}),
+    };
 }
 
 fn describeResource(l: *Linker, id: resources.Id) Error![]const u8 {
@@ -4469,6 +4543,135 @@ test "the largest COMDAT section wins, equal ones have to be equal" {
             else => try expectError(&l, "defined more than once: in a.obj and in b.obj"),
         }
     }
+}
+
+test "the newest COMDAT section wins" {
+    var arena_instance: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+
+    const user: TestObject = .{
+        .sections = &.{.{ .name = ".text", .data = &.{0xc3}, .flags = text_flags }},
+        .symbols = &.{
+            .{ .name = "mainCRTStartup", .section = 1 },
+            .{ .name = "x" },
+        },
+    };
+    const names = [_][]const u8{ "old", "new", "mid" };
+    const times = [_]u32{ 100, 300, 200 };
+    var l: Linker = try .init(arena, test_options);
+    try l.addInput(.{ .path = "user.obj", .bytes = try user.build(arena) });
+    for (names, times) |name, time| {
+        const object: TestObject = .{
+            .sections = &.{.{ .name = ".rdata", .data = name, .selection = select.newest }},
+            .symbols = &.{.{ .name = "x", .section = 1 }},
+        };
+        const bytes = try object.build(arena);
+        write32(bytes, 4, time);
+        try l.addInput(.{ .path = name, .bytes = bytes });
+    }
+    const image = try linkTest(&l);
+    try testing.expectEqualStrings("new", image.at(l.symbolRva(l.find("x").?))[0..3]);
+}
+
+test "members of a thin archive" {
+    var arena_instance: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+
+    const user: TestObject = .{
+        .sections = &.{.{
+            .name = ".text",
+            .data = &.{ 0xe9, 0, 0, 0, 0 },
+            .flags = text_flags,
+            .relocs = &.{.{ .offset = 1, .symbol = 3, .type = 4 }},
+        }},
+        .symbols = &.{
+            .{ .name = "mainCRTStartup", .section = 1 },
+            .{ .name = "f" },
+        },
+    };
+    const member: TestObject = .{
+        .sections = &.{.{ .name = ".text", .data = &.{ 0x90, 0xc3 }, .flags = text_flags }},
+        .symbols = &.{.{ .name = "f", .section = 1, .value = 1 }},
+    };
+    const Files = struct {
+        bytes: []const u8,
+
+        fn read(context: *anyopaque, archive: []const u8, name: []const u8) Error!?[]const u8 {
+            const files: *@This() = @ptrCast(@alignCast(context));
+            if (!std.mem.eql(u8, archive, "libs/thin.a") or !std.mem.eql(u8, name, "objects/f.obj")) return null;
+            return files.bytes;
+        }
+    };
+    var files: Files = .{ .bytes = try member.build(arena) };
+
+    // The table of long names, and only the header of the member.
+    var archive: std.ArrayList(u8) = .empty;
+    try archive.appendSlice(arena, "!<thin>\n");
+    try testMember(arena, &archive, "//", "objects/f.obj/\n");
+    try archive.appendSlice(arena, try arena.print("{s:<16}{d:<12}{s:<6}{s:<6}{s:<8}{d:<10}`\n", .{
+        "/0", 0, "", "", "0", files.bytes.len,
+    }));
+
+    for ([_]bool{ true, false }) |is_whole| {
+        var options = test_options;
+        options.member_reader = .{ .context = &files, .read = Files.read };
+        var l: Linker = try .init(arena, options);
+        try l.addInput(.{ .path = "user.obj", .bytes = try user.build(arena) });
+        try l.addInput(.{ .path = "libs/thin.a", .bytes = archive.items, .whole_archive = is_whole });
+        const image = try linkTest(&l);
+        try testing.expectEqual(l.symbolRva(l.find("f").?), 0x1005 +% read32(image.at(0x1001), 0));
+    }
+    var l: Linker = try .init(arena, test_options);
+    try testing.expectError(error.LinkFailure, l.addInput(.{ .path = "libs/thin.a", .bytes = archive.items }));
+}
+
+test "resources of several objects" {
+    var arena_instance: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+
+    var l: Linker = try .init(arena, test_options);
+    for ([_]u16{ 2, 1 }) |number| {
+        var one = [_]resources.Resource{.{
+            .type = .{ .number = 10 },
+            .name = .{ .number = number },
+            .language = 0x409,
+            .data = "data",
+        }};
+        const built = try resources.build(arena, &one);
+        // Its first section has the symbols 0 and 1.
+        const object: TestObject = .{
+            .sections = &.{
+                .{
+                    .name = ".rsrc$01",
+                    .data = built.bytes,
+                    .relocs = &.{.{ .offset = built.fixups[0], .symbol = 0, .type = 3 }},
+                },
+                .{ .name = ".text", .data = &.{0xc3}, .flags = text_flags },
+            },
+            .symbols = &.{
+                .{ .name = if (number == 1) "mainCRTStartup" else "other", .section = 2 },
+            },
+        };
+        try l.addInput(.{ .path = "a.obj", .bytes = try object.build(arena) });
+    }
+    const image = try linkTest(&l);
+    try testing.expectEqual(@as(usize, 2), l.resource_list.items.len);
+    const start, _ = image.directoryAt(directory.resource);
+    const tree = image.at(start);
+    // One type with two names in order.
+    try testing.expectEqual(@as(u16, 1), read16(tree, 14));
+    try testing.expectEqual(@as(u32, 10), read32(tree, 16));
+    const names = tree[read32(tree, 20) & 0x7fff_ffff ..];
+    try testing.expectEqual(@as(u16, 2), read16(names, 14));
+    try testing.expectEqual(@as(u32, 1), read32(names, 16));
+    try testing.expectEqual(@as(u32, 2), read32(names, 24));
+    const languages = tree[read32(names, 28) & 0x7fff_ffff ..];
+    const leaf = tree[read32(languages, 20)..];
+    try testing.expectEqual(@as(u32, 4), read32(leaf, 4));
+    try testing.expectEqualStrings("data", image.at(read32(leaf, 0))[0..4]);
 }
 
 test "weak, common and absolute symbols" {
