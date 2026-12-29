@@ -210,7 +210,7 @@ fn completeDebugInfo(self: *DebugSymbols, macho_file: *MachO) !void {
         macho_file: *MachO,
         zo: *ZigObject,
 
-        fn address(ctx: @This(), fixup: Dwarf.Fixup) error{}!u64 {
+        pub fn address(ctx: @This(), fixup: Dwarf.Fixup) error{}!u64 {
             const symbol = fixup.target.symbol;
             const ref = ctx.zo.getSymbolRef(@backingInt(symbol.id), ctx.macho_file);
             const sym = ref.getSymbol(ctx.macho_file) orelse return 0;
