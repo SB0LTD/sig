@@ -281,6 +281,8 @@ pub fn parse(
     defer strtab.deinit(gpa);
 
     for (symtab, 0..) |sym, i| {
+        // The first entry of every symbol table is empty.
+        if (i == 0) continue;
         const ver: elf.Versym = if (versyms.len == 0 or sym.shndx == elf.SHN_UNDEF)
             .GLOBAL
         else
@@ -409,7 +411,6 @@ pub fn reportUndefined(self: *SharedObject, elf_file: *Elf) !void {
     }
     const diags = &elf_file.base.comp.link_diags;
     for (self.parsed.symtab, 0..) |esym, i| {
-        if (i == 0 and esym.name == 0) continue;
         if (esym.shndx != elf.SHN_UNDEF or esym.info.bind != elf.STB.GLOBAL) continue;
         if (elf_file.symbol(self.resolveSymbol(@intCast(i), elf_file)) != null) continue;
         var err = try diags.addErrorWithNotes(2);

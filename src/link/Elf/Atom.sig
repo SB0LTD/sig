@@ -1742,7 +1742,8 @@ const aarch64 = struct {
             .JUMP26,
             => {
                 const disp: i28 = math.cast(i28, S + A - P) orelse blk: {
-                    if (file_ptr != .object) return error.Overflow;
+                    // A linker script leaves no room for range extension thunks.
+                    if (file_ptr != .object or elf_file.scriptSections() != null) return error.Overflow;
                     const th = atom.thunk(elf_file);
                     const target_index = file_ptr.resolveSymbol(rel.info.sym, elf_file);
                     const S_ = th.targetAddress(target_index, elf_file);

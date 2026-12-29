@@ -1438,12 +1438,11 @@ pub const File = struct {
                 // Both `.sb0` and `.spork8` are raw bare-machine-code linkers.
                 // The native SB0 target (`aarch64-sb0`) uses the SB0 linker,
                 // which emits the SB0X/SB0K container with its bounded segment
-                // layout and reset-vector-first placement; every other raw
-                // target uses the general spork8 raw linker, which emits flat
-                // machine code for any architecture with a corresponding
-                // backend. The two share the `.raw` object format but differ in
-                // container contract, so we disambiguate on the SB0 OS tag here.
-                .raw => if (target.os.tag == .sb0) .sb0 else .spork8,
+                // layout and reset-vector-first placement; spork8 has a linker
+                // of its own that emits flat machine code. Everything else is
+                // linked as ELF, and the ELF linker then writes only the loaded
+                // contents.
+                .raw => if (target.os.tag == .sb0) .sb0 else if (target.cpu.arch == .spork8) .spork8 else .elf,
             };
         }
 
