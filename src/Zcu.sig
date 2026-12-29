@@ -5063,6 +5063,14 @@ pub fn callconvSupported(zcu: *Zcu, cc: std.lang.CallingConvention) union(enum) 
                 else => false,
             };
         },
+        .stage2_s390x => {
+            dev.check(.s390x_backend);
+            break :ok switch (cc) {
+                .s390x_sysv => |opts| opts.incoming_stack_alignment == null,
+                .naked => true,
+                else => false,
+            };
+        },
         .zsf_spork8 => {
             dev.check(.spork8_backend);
             break :ok switch (cc) {
