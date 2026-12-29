@@ -6392,7 +6392,7 @@ fn lazySymbolInner(elf: *Elf, lazy: link.File.LazySymbol) Error!link.File.Symbol
     const comp = elf.base.comp;
     const gpa = comp.gpa;
 
-    try elf.nodes.ensureUnusedCapacity(gpa, 2); // parent_ni, node
+    try elf.nodes.ensureUnusedCapacity(gpa, 3); // range, range end, node
     try elf.lazy.getPtr(lazy.kind).map.ensureUnusedCapacity(gpa, 1);
 
     const gop = elf.lazy.getPtr(lazy.kind).map.getOrPutAssumeCapacity(lazy.ty);
@@ -12006,8 +12006,8 @@ pub fn zcuFilesReady(elf: *Elf, zcu: *const Zcu) link.Error!void {
 }
 fn updateModules(elf: *Elf, zcu: *const Zcu) Error!void {
     const gpa = zcu.gpa;
-    try elf.nodes.ensureUnusedCapacity(gpa, 4 * elf.dwarf.modules.len);
     for (elf.dwarf.modules, 0..) |*module, module_index| if (module.alive) {
+        try elf.nodes.ensureUnusedCapacity(gpa, 4);
         const mi: Dwarf.Module.Index = @fromBackingInt(@intCast(module_index));
         switch (elf.shndx.debug_info) {
             .UNDEF => {},
@@ -12337,7 +12337,10 @@ fn addSection(elf: *Elf, segment_ni: MappedFile.Node.Index, opts: struct {
     }
     const gpa = elf.base.comp.gpa;
     if (opts.type != .NOBITS) {
-        try elf.nodes.ensureUnusedCapacity(gpa, 1);
+        // A relocation section can be created while a caller is between reserving nodes and adding
+        // them. The node of the section must not use up that reservation, which is at most 16.
+        const reserved = @min(elf.nodes.capacity - elf.nodes.len, 16);
+        try elf.nodes.ensureUnusedCapacity(gpa, reserved + 1);
     }
     try elf.shdrs.ensureUnusedCapacity(gpa, 1);
 

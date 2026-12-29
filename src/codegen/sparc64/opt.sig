@@ -218,7 +218,9 @@ pub const Abi = struct {
                         try r.pieces.add(ir.Loc.sse(@intCast(n)), 8 * k, .f64);
                     } else try r.pieces.add(place(n), 8 * k, if (n < 6) .i64 else .f64);
                 },
-                else => return no("a float without a type in C in a function of the C convention"),
+                // C has no type for them: the bits, as a number.
+                16 => try r.pieces.add(place(first), 0, .i64),
+                else => for (0..2) |k| try r.pieces.add(place(first + @as(u32, @intCast(k))), 8 * k, .i64),
             }
             return r;
         }
@@ -273,7 +275,7 @@ pub const Abi = struct {
                     for (0..bits / 64) |k| parts[@intCast((off / 8) + k)].double = true;
                     return;
                 },
-                else => return no("a float without a type in C in a function of the C convention"),
+                else => {},
             },
             .@"struct" => if (ty.containerLayout(zcu) != .@"bitpack") {
                 for (0..ty.structFieldCount(zcu)) |i| {
@@ -468,11 +470,24 @@ const Job = struct {
     }
 };
 
+/// Whether the assembly of symbol `sym` only gives back what is in `loc`.
+fn onlyResult(f: *const ir.Func, sym: u32, loc: u32) bool {
+    for (f.insts[0..f.n], 0..) |*i, v| if (i.op == .call and i.aux == sym) {
+        const c = f.call(@intCast(v));
+        for (0..c.nargs) |k| if (f.args(@intCast(v))[2 * k + 1] == loc) return false;
+        if (c.ret[0] != loc and c.ret[1] != loc) return false;
+    };
+    return true;
+}
 /// Operands in registers that have a purpose of their own.
 fn checkAssembly(f: *const ir.Func, syms: []const front.Sym, naked: bool) Error!void {
     if (naked) return;
-    for (syms) |x| if (x == .assembly) for (x.assembly.places) |p| if (p == .reg) switch (number(p.reg.loc)) {
-        0, t1, 6, g7, as.sp, as.o7, as.fp, as.i7_, as.vec + 15 => return no("operand of inline assembly in a register with a purpose of its own"),
+    for (syms, 0..) |x, k| if (x == .assembly) for (x.assembly.places) |p| if (p == .reg) switch (number(p.reg.loc)) {
+        // Their value can be read.
+        6, g7, as.sp, as.o7, as.fp, as.i7_ => if (p.reg.mem or !onlyResult(f, @intCast(k), p.reg.loc)) {
+            return no("operand of inline assembly in a register with a purpose of its own");
+        },
+        0, t1, as.vec + 15 => return no("operand of inline assembly in a register with a purpose of its own"),
         else => {},
     };
     for (f.insts[0..f.n], 0..) |*i, v| if (i.op == .call and i.aux != none and syms[i.aux] == .assembly) {

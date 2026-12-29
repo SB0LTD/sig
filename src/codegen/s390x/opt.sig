@@ -176,9 +176,9 @@ pub const Abi = struct {
         if (c) {
             if (ty.zigTypeTag(zcu) == .vector) return no("a vector in a function of the C convention");
             if (floatOf(b, ty)) |bits| {
-                if (bits == 16) return no("f16 in a function of the C convention");
                 if (bits <= 64) {
-                    try r.pieces.add(s.float(), 0, if (bits == 32) .f32 else .f64);
+                    // An f16 is in the upper half of an f32: `Build.boxed`.
+                    try r.pieces.add(s.float(), 0, if (bits <= 32) .f32 else .f64);
                     return r;
                 }
             }

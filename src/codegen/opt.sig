@@ -1508,10 +1508,10 @@ pub const Build = struct {
         const w = ps.p[0].ty;
         return w == .i64 or (w == .i32 and b.tySize(ty) <= 4);
     }
-    /// Every part has its own piece, and there is an f16 that fills the register of a float with
-    /// ones above it, as RISC-V and LoongArch have them.
+    /// Every part has its own piece, and there is an f16 that fills the register of a float: with
+    /// ones above it on RISC-V and LoongArch, from the top on z/Architecture.
     fn boxed(b: *Build, fl: *const Flat, ps: *const Pieces) bool {
-        if ((b.cg.arch != .riscv64 and b.cg.arch != .loongarch64) or fl.n != ps.n) return false;
+        if ((b.cg.arch != .riscv64 and b.cg.arch != .loongarch64 and b.cg.arch != .s390x) or fl.n != ps.n) return false;
         var some = false;
         for (ps.p[0..ps.n], fl.off[0..fl.n], fl.ty[0..fl.n]) |p, o, t| {
             if (p.off != o) return false;
@@ -1527,7 +1527,10 @@ pub const Build = struct {
         if (b.flat(ty)) |fl| {
             if (b.boxed(&fl, ps)) {
                 for (x, out, fl.ty[0..fl.n], ps.p[0..ps.n]) |v, *o, t, p| o.* = if (p.ty == .f32 and t == .i16)
-                    try b.conv(.bitcast, .f32, .i32, try b.imm(.@"or", .i32, try b.resize(v, .i16, false, .i32), -0x1_0000))
+                    try b.conv(.bitcast, .f32, .i32, if (b.cg.arch == .s390x)
+                        try b.imm(.shl, .i32, try b.resize(v, .i16, false, .i32), 16)
+                    else
+                        try b.imm(.@"or", .i32, try b.resize(v, .i16, false, .i32), -0x1_0000))
                 else
                     v;
                 return;
@@ -1588,8 +1591,10 @@ pub const Build = struct {
                 var bits: [Flat.max]V = undefined;
                 for (vs, ps.p[0..ps.n], g.ty[0..g.n], bits[0..g.n]) |v, p, t, *o| o.* = if (p.ty == t)
                     v
-                else if (p.ty == .f32)
-                    try b.conv(.trunc, t, .i32, try b.conv(.bitcast, .i32, .f32, v))
+                else if (p.ty == .f32) f16: {
+                    const w = try b.conv(.bitcast, .i32, .f32, v);
+                    break :f16 try b.conv(.trunc, t, .i32, if (b.cg.arch == .s390x) try b.imm(.shr, .i32, w, 16) else w);
+                }
                 else
                     try b.conv(.trunc, t, p.ty, v);
                 return b.keep(bits[0..g.n]);
@@ -2106,10 +2111,21 @@ pub const Build = struct {
         }
         const ret = func.returnType();
         const plain = b.plainBits(ret);
-        const r = try b.library(func.name(target), func.@"callconv"(target), plain, ts[0..types.len], xs[0..types.len]);
+        const r = try b.library(libraryName(func, target), func.@"callconv"(target), plain, ts[0..types.len], xs[0..types.len]);
         if (plain.toIntern() == ret.toIntern() or b.oddFloat(ret)) return r;
         const to = try b.one(ret);
         return b.keep(&.{try b.conv(.bitcast, to, Ty.int(to.size()), r[0])});
+    }
+    /// On PowerPC, `tf` is the older pair of f64: the functions for f128 have `kf` in its place.
+    fn libraryName(func: Air.CompilerRtFunc, target: *const std.Target) []const u8 {
+        if (!target.cpu.arch.isPowerpc()) return func.name(target);
+        switch (func) {
+            inline else => |f| {
+                const n = @tagName(f);
+                const at = comptime if (std.mem.startsWith(u8, n, "__")) std.mem.indexOf(u8, n, "tf") else null;
+                return comptime if (at) |k| n[0..k] ++ "kf" ++ n[k + 2 ..] else n;
+            },
+        }
     }
     /// The type the library's functions have for a float that C has no type for.
     fn plainBits(b: *Build, ty: Type) Type {
