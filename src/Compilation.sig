@@ -3574,6 +3574,7 @@ fn addNonIncrementalStuffToCacheManifest(comp: *Compilation, man: *Cache.Manifes
     const opts = comp.cache_use.whole.lf_open_opts;
 
     try man.addInputPathOptional(opts.linker_script, .{});
+    if (opts.linker_script) |path| try link.File.Elf.ScriptFiles.addInputs(man, comp.gpa, comp.io, path);
     try man.addInputPathOptional(opts.version_script, .{});
     man.hash.add(opts.allow_undefined_version);
     man.hash.addOptional(opts.enable_new_dtags);

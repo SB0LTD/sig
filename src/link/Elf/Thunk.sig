@@ -40,6 +40,39 @@ pub fn write(thunk: Thunk, elf_file: *Elf, writer: anytype) !void {
     }
 }
 
+/// How far a group of code may stretch before its thunk. The branch with the shortest range has to
+/// reach over the group and the thunk.
+pub fn maxDistance(cpu_arch: std.Target.Cpu.Arch) i64 {
+    return switch (cpu_arch) {
+        .aarch64, .aarch64be => 0x500_000,
+        // A conditional branch of Thumb-2 reaches 1 MiB.
+        .arm, .thumb => 0xc0000,
+        else => unreachable, // see `Elf.requiresThunks`
+    };
+}
+
+/// Whether `rel` is a branch that does not reach `target`. Needs final addresses. `value`: the target's
+/// address if the symbol does not have it.
+pub fn isNeeded(elf_file: *Elf, atom: *const Atom, rel: elf.Elf64.Rela, target: *const Symbol, value: ?i64) bool {
+    const from = atom.address(elf_file) + @as(i64, @intCast(rel.offset));
+    switch (elf_file.getTarget().cpu.arch) {
+        .aarch64, .aarch64be => {
+            const r_type: elf.R_AARCH64 = @fromBackingInt(@intCast(rel.info.type));
+            if (r_type != .CALL26 and r_type != .JUMP26) return false;
+            // A thunk is for a symbol, not for a place near it.
+            if (rel.addend != 0) return false;
+            return math.cast(i28, (value orelse target.address(.{}, elf_file)) - from) == null;
+        },
+        .arm, .thumb => {
+            const r_type: elf.R_ARM = @fromBackingInt(@intCast(rel.info.type));
+            if (arm.scan(r_type) != .plt or rel.addend != arm.branchAddend(r_type)) return false;
+            const to = value orelse Atom.armTarget(target, elf_file, arm.fromThumb(r_type));
+            return !arm.reaches(r_type, to + rel.addend, from);
+        },
+        else => unreachable, // see `Elf.requiresThunks`
+    }
+}
+
 pub fn calcSymtabSize(thunk: *Thunk, elf_file: *Elf) void {
     thunk.output_symtab_ctx.nlocals = @as(u32, @intCast(thunk.symbols.keys().len));
     for (thunk.symbols.keys()) |ref| {

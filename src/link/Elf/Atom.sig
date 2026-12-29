@@ -89,6 +89,15 @@ pub fn thunk(self: Atom, elf_file: *Elf) *Thunk {
     return elf_file.thunk(extras.thunk);
 }
 
+/// Where a branch to the symbol goes if it does not reach it. Null: there is no thunk for it.
+pub fn thunkAddress(self: Atom, elf_file: *Elf, target: Elf.Ref) ?i64 {
+    const index = self.extra(elf_file).thunk;
+    if (index >= elf_file.thunks.items.len) return null;
+    const th = elf_file.thunks.items[index];
+    if (th.output_section_index != self.output_section_index or !th.symbols.contains(target)) return null;
+    return th.targetAddress(target, elf_file);
+}
+
 pub fn inputShdr(self: Atom, elf_file: *Elf) elf.Elf64.Shdr {
     return switch (self.file(elf_file).?) {
         .object => |x| x.shdrs.items[self.input_section_index],
@@ -1784,13 +1793,10 @@ const aarch64 = struct {
             .JUMP26,
             => {
                 const disp: i28 = math.cast(i28, S + A - P) orelse blk: {
-                    // A linker script leaves no room for range extension thunks.
-                    if (file_ptr != .object or elf_file.scriptSections() != null) return error.Overflow;
                     // A thunk is for a symbol, not for a place near it.
-                    if (A != 0) return error.Overflow;
-                    const th = atom.thunk(elf_file);
+                    if (file_ptr != .object or A != 0) return error.Overflow;
                     const target_index = file_ptr.resolveSymbol(rel.info.sym, elf_file);
-                    const S_ = th.targetAddress(target_index, elf_file);
+                    const S_ = atom.thunkAddress(elf_file, target_index) orelse return error.Overflow;
                     break :blk math.cast(i28, S_ + A - P) orelse return error.Overflow;
                 };
                 if (disp & 3 != 0) return error.UnexpectedRemainder;
@@ -2166,13 +2172,11 @@ const small = struct {
             else => if (arm.scan(r_type) == .plt and !nowhere) {
                 with_entry.S = armTarget(target, elf_file, arm.fromThumb(r_type));
                 if (!arm.reaches(r_type, with_entry.S + v.A, v.P)) {
-                    // A linker script leaves no room for thunks, and a thunk is for a symbol, not for
-                    // a place near it.
-                    if (elf_file.scriptSections() != null or v.A != arm.branchAddend(r_type)) return error.Overflow;
-                    const th = atom.thunk(elf_file);
-                    const ref = atom.file(elf_file).?.resolveSymbol(rel.info.sym, elf_file);
+                    // A thunk is for a symbol, not for a place near it.
+                    if (v.A != arm.branchAddend(r_type)) return error.Overflow;
+                    const symbol_ref = atom.file(elf_file).?.resolveSymbol(rel.info.sym, elf_file);
                     with_entry.S = arm.Thunk.of(elf_file.getTarget()).entry(
-                        th.targetAddress(ref, elf_file),
+                        atom.thunkAddress(elf_file, symbol_ref) orelse return error.Overflow,
                         arm.fromThumb(r_type),
                     );
                 }
