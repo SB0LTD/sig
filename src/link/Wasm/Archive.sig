@@ -47,7 +47,7 @@ const Header = extern struct {
         index: u32,
     };
 
-    fn nameOrIndex(archive: Header) !NameOrIndex {
+    fn nameOrIndex(archive: *align(1) const Header) !NameOrIndex {
         const value = getValue(&archive.name);
         const slash_index = mem.findScalar(u8, value, '/') orelse return .{ .name = value };
         const len = value.len;

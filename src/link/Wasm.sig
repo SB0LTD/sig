@@ -3496,8 +3496,10 @@ fn parseArchive(wasm: *Wasm, obj: link.Input.Object) !void {
         .archive = archive,
         .loaded = loaded,
     };
-    if (obj.must_link) {
-        for (0..lazy.archive.members.items.len) |member| try wasm.loadArchiveMember(&lazy, member, .must_link);
+    // Without a table of contents (`ar S`) nobody can say which members are needed.
+    if (obj.must_link or lazy.archive.toc.entries.len == 0) {
+        const inclusion: Object.Inclusion = if (obj.must_link) .must_link else .needed;
+        for (0..lazy.archive.members.items.len) |member| try wasm.loadArchiveMember(&lazy, member, inclusion);
         lazy.deinit(gpa);
         return;
     }
