@@ -32,7 +32,7 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
         .mod = mod,
         .target = &mod.resolved_target.result,
         .fn_type = .fromInterned(func_ty),
-        .can = .{ .mul32 = true, .small = true, .round = true, .fma = true, .clz = true, .ctz = true, .popcnt = true },
+        .can = .{ .mul32 = true, .small = true, .round = true, .fma = true, .clz = true, .ctz = true, .popcnt = true, .half = true },
         .arch = .{ .aarch64 = abi },
     };
 }
@@ -67,15 +67,21 @@ pub const Abi = struct {
     /// Only for its rules about types: both ways of generating code must agree on every place.
     isel: Select,
 
-    pub fn convention(x: *Abi, b: *front.Build, info: InternPool.Key.FuncType, out: *front.Conv) Error!void {
+    pub fn convention(x: *Abi, b: *front.Build, info: InternPool.Key.FuncType, more: []const Type, out: *front.Conv) Error!void {
         const zcu = b.cg.pt.zcu;
         const isel = &x.isel;
-        if (info.is_var_args) return no("variable arguments");
         isel.values.clearRetainingCapacity();
         var it: Select.CallAbiIterator = .init;
+        if (info.is_var_args and b.cg.target.os.tag == .windows) it.windows_var_args = .caller;
         for (info.param_types.get(&zcu.intern_pool), out.args[0..info.param_types.len]) |t, *o| {
             const ty: Type = .fromInterned(t);
             o.* = try place(isel, b, ty, (param(&it, isel, ty, false) catch |e| return failed(e)) orelse continue);
+        }
+        // Where the callee looks for them depends on the system.
+        const apart = b.cg.target.os.tag == .windows or b.cg.target.os.tag.isDarwin();
+        for (more, out.args[info.param_types.len..][0..more.len]) |ty, *o| {
+            const vi = (if (apart) it.nonSysvVarArg(isel, ty) else it.param(isel, ty)) catch |e| return failed(e);
+            o.* = try place(isel, b, ty, vi orelse continue);
         }
         out.stack = std.mem.alignForward(u32, it.nsaa, 16);
         out.stack_align = 16;
@@ -114,9 +120,9 @@ pub const Abi = struct {
                         continue;
                     }
                     try r.pieces.add(ir.Loc.sse(number(x)), off, switch (size) {
-                        4 => .f32,
+                        2, 4 => .f32,
                         8 => .f64,
-                        16 => if (p == vi and ty.zigTypeTag(b.cg.pt.zcu) == .vector) try b.one(ty) else return no("argument in a vector register"),
+                        16 => if (b.flat(ty)) |fl| (if (fl.n == 1) fl.ty[0] else .v2i64) else .v2i64,
                         else => return no("argument in a vector register"),
                     });
                 }
@@ -206,6 +212,10 @@ fn finish(cx: *const front.Ctx, p: *arm64.Words, syms: []const front.Sym) Error!
         const sym = syms[r.m.aux];
         const last = p.n - 1 - r.at;
         if (r.m.op == .bl) {
+            if (sym == .breakpoint) {
+                p.w[r.at] = 0xd43e_0000; // brk #0xf000
+                continue;
+            }
             p.w[r.at] = 0x9400_0000;
             const reloc: Mir.Reloc = .{ .label = last };
             switch (sym) {
@@ -217,7 +227,7 @@ fn finish(cx: *const front.Ctx, p: *arm64.Words, syms: []const front.Sym) Error!
                     names.appendAssumeCapacity(name.ptr);
                     try globals.append(gpa, .{ .name = name.ptr, .reloc = reloc });
                 },
-                .uav, .lazy, .tls => return no("call of data"),
+                .uav, .lazy, .tls, .breakpoint, .assembly => return no("call of data"),
             }
             continue;
         }
@@ -246,7 +256,7 @@ fn finish(cx: *const front.Ctx, p: *arm64.Words, syms: []const front.Sym) Error!
                 .nav, .tls => |x| try navs.append(gpa, .{ .nav = x, .reloc = reloc }),
                 .uav => |x| try uavs.append(gpa, .{ .uav = x, .reloc = reloc }),
                 .lazy => |x| try lazies.append(gpa, .{ .symbol = .{ .kind = .const_data, .ty = x }, .reloc = reloc }),
-                .lazy_code, .name => return no("address of a library function"),
+                .lazy_code, .name, .breakpoint, .assembly => return no("address of a library function"),
             }
         }
     }

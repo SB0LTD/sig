@@ -1168,7 +1168,14 @@ pub fn abiSize(ty: Type, zcu: *const Zcu) u64 {
                     .soft => vec.len * elem_ty.abiSize(zcu),
                 },
                 .stage2_c, .stage2_wasm => vec.len * elem_ty.abiSize(zcu),
-                .stage2_x86_64, .stage2_aarch64 => switch (elem_ty.toIntern()) {
+                // Without LLVM: elements as in an array.
+                .stage2_x86_64,
+                .stage2_aarch64,
+                .stage2_riscv64,
+                .stage2_arm,
+                .stage2_x86,
+                .other,
+                => switch (elem_ty.toIntern()) {
                     .bool_type => @divCeil(vec.len, 8),
                     else => vec.len * elem_ty.abiSize(zcu),
                 },

@@ -43,6 +43,7 @@ fn context(cg: *CodeGen, call_info: *const CodeGen.CallMCValues) front.Ctx {
             .clz = cg.hasFeature(.lzcnt),
             .ctz = cg.hasFeature(.bmi),
             .popcnt = cg.hasFeature(.popcnt),
+            .half = true,
         },
         .arch = .{ .x86_64 = .{ .cg = cg, .own = call_info } },
     };
@@ -89,23 +90,27 @@ pub const Abi = struct {
     /// Of the function itself.
     own: *const CodeGen.CallMCValues,
 
-    pub fn convention(x: Abi, b: *front.Build, info: InternPool.Key.FuncType, call: bool, out: *front.Conv) Error!void {
-        if (!call) return fill(b, info, x.own, out);
-        var ci = x.cg.resolveCallingConventionValues(info, &.{}, .call_frame) catch |e| switch (e) {
+    pub fn convention(x: Abi, b: *front.Build, info: InternPool.Key.FuncType, more: []const Type, call: bool, out: *front.Conv) Error!void {
+        if (!call) return fill(b, info, more, x.own, out);
+        var ci = x.cg.resolveCallingConventionValues(info, more, .call_frame) catch |e| switch (e) {
             error.OutOfMemory => |y| return y,
             else => return no("calling convention"),
         };
         defer ci.deinit(x.cg);
-        try fill(b, info, &ci, out);
+        try fill(b, info, more, &ci, out);
     }
-    fn fill(b: *front.Build, info: InternPool.Key.FuncType, ci: *const CodeGen.CallMCValues, out: *front.Conv) Error!void {
+    fn fill(b: *front.Build, info: InternPool.Key.FuncType, more: []const Type, ci: *const CodeGen.CallMCValues, out: *front.Conv) Error!void {
         const zcu = b.cg.pt.zcu;
         const c_abi = info.cc != .auto;
         out.stack = ci.stack_byte_count;
         out.stack_align = @intCast(ci.stack_align.toByteUnits().?);
-        for (info.param_types.get(&zcu.intern_pool), ci.args, out.args[0..ci.args.len]) |ty, m, *o| {
-            if (m != .none) o.* = .{ .pieces = try pieces(b, .fromInterned(ty), m), .extend = c_abi and m == .register };
+        const params = info.param_types.get(&zcu.intern_pool);
+        for (ci.args, out.args[0..ci.args.len], 0..) |m, *o, i| {
+            const ty: Type = if (i < params.len) .fromInterned(params[i]) else more[i - params.len];
+            if (m == .none or m == .unreach) continue;
+            o.* = .{ .pieces = try pieces(b, ty, m), .extend = c_abi and m == .register, .by_ref = m == .indirect or m == .indirect_load_frame };
         }
+        if (info.is_var_args and info.cc == .x86_64_sysv) out.told = .{ .loc = ir.Loc.gp(0), .n = ci.fp_count };
         out.ret = switch (ci.return_value.long) {
             .indirect => |r| .{ .memory = .{ .in = ir.Loc.gp(r.reg.enc()), .out = ir.Loc.gp(ci.return_value.short.indirect.reg.enc()) } },
             else => .{ .value = .{ .pieces = try pieces(b, .fromInterned(info.return_type), ci.return_value.short), .extend = c_abi } },
@@ -116,16 +121,37 @@ pub const Abi = struct {
         switch (m) {
             .none, .unreach => {},
             .register => |x| try piece(b, &r, x, 0, b.tySize(ty), ty),
-            .register_pair => |x| for (x, 0..) |y, i| try piece(b, &r, y, 8 * i, b.tySize(ty), ty),
+            .register_pair => |x| try row(b, &r, &x, ty),
+            .register_triple => |x| try row(b, &r, &x, ty),
+            .register_quadruple => |x| try row(b, &r, &x, ty),
+            // Variable arguments on Windows: a float in both kinds of register.
+            .register_tee => |x| for (x) |y| if (y != .none) try piece(b, &r, y, 0, b.tySize(ty), ty),
             .load_frame => |fr| return b.onStack(ty, @intCast(fr.off)),
+            // The address of the value.
+            .indirect => |x| if (x.off == 0) try r.add(ir.Loc.gp(x.reg.enc()), 0, .i64) else return no("argument place"),
+            .indirect_load_frame => |fr| try r.add(ir.Loc.stack(@intCast(fr.off)), 0, .i64),
             else => return no("argument place"),
         }
         return r;
     }
+    /// Eight bytes in each.
+    fn row(b: *front.Build, r: *front.Pieces, xs: []const Register, ty: Type) Error!void {
+        const size = b.tySize(ty);
+        if (size > 8 * xs.len or size <= 8 * (xs.len - 1)) return no("vector in several registers");
+        for (xs, 0..) |x, i| try piece(b, r, x, 8 * i, @min(8, size - 8 * i), ty);
+    }
+    /// `size` bytes of the value from `off` on.
     fn piece(b: *front.Build, r: *front.Pieces, x: Register, off: u64, size: u64, ty: Type) Error!void {
         if (x.isClass(.general_purpose)) return r.add(ir.Loc.gp(x.enc()), off, .i64);
         if (!x.isClass(.sse)) return no("x87");
-        const t: Ty = if (size - off >= 16) try b.one(ty) else if (size - off > 4) .f64 else .f32;
+        const t: Ty = if (size > 16) blk: {
+            if (b.flat(ty)) |fl| if (fl.n == 1) break :blk fl.ty[0];
+            if (size > 32 or !b.cg.can.wide) return no("argument in a wide register");
+            break :blk .v4i64;
+        } else if (size > 8) blk: {
+            if (b.flat(ty)) |fl| if (fl.n == 1) break :blk fl.ty[0];
+            break :blk .v2i64;
+        } else if (size > 4) .f64 else .f32;
         try r.add(ir.Loc.sse(x.enc()), off, t);
     }
 
@@ -407,7 +433,7 @@ const Sink = struct {
                     .nav => |x| .{ .nav = x },
                     .uav => |x| .{ .uav = x },
                     .lazy => |x| .{ .lazy_sym = .{ .kind = .const_data, .ty = x } },
-                    .name, .tls, .lazy_code => return error.Unsupported,
+                    .name, .tls, .lazy_code, .breakpoint, .assembly => return error.Unsupported,
                 },
                 .mod = .{ .rm = .{ .size = .qword } },
             }),
@@ -467,7 +493,8 @@ const Sink = struct {
                 .name => |x| try cg.asmImmediate(.{ ._, .call }, .{ .extern_func = try cg.addString(x) }),
                 .tls => |x| try cg.asmRegisterMemory(.{ ._, .lea }, .rax, .{ .base = .{ .nav = x }, .mod = .{ .rm = .{ .size = .qword } } }),
                 .lazy_code => |x| try cg.asmImmediate(.{ ._, .call }, .{ .lazy_sym = .{ .kind = .code, .ty = x } }),
-                .uav, .lazy => return error.Unsupported,
+                .breakpoint => try cg.asmOpOnly(.{ ._3, .int }),
+                .uav, .lazy, .assembly => return error.Unsupported,
             },
             .call_reg => try cg.asmRegister(.{ ._, .call }, r(m.a, .i64)),
             .ret => {
