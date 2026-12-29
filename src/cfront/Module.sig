@@ -64,6 +64,29 @@ pub const Arm = struct {
 /// What a RISC-V processor has.
 pub const RiscV = struct { m: bool = true, a: bool = true, f: bool = true, d: bool = true, zba: bool = false, zbb: bool = false, zbs: bool = false };
 
+/// What a MIPS processor has: which release of its instructions.
+pub const Mips = struct { release: u8 = 1, nan2008: bool = false };
+/// What a processor of z/Architecture has; see `opt.s390x.Config`.
+pub const Z = struct {
+    distinct_ops: bool = false,
+    load_store_on_cond: bool = false,
+    miscellaneous_extensions_3: bool = false,
+};
+/// What a SPARC processor has; see `opt.sparc64.Config`.
+pub const Sparc = struct { popc: bool = false, fmaf: bool = false, vis3: bool = false };
+/// What a PowerPC processor has; see `opt.ppc64.Config`.
+pub const Ppc = struct {
+    fsqrt: bool = false,
+    fprnd: bool = false,
+    fpcvt: bool = false,
+    direct: bool = false,
+    isel: bool = false,
+    popcnt: bool = false,
+    part: bool = false,
+    ldbrx: bool = false,
+    p9: bool = false,
+};
+
 /// What `aux` of a symbol or of a call names.
 pub const Sym = struct {
     kind: Kind,
@@ -150,6 +173,10 @@ features: opt.select.Features,
 lse: bool = false,
 arm: Arm = .{},
 riscv: RiscV = .{},
+mips: Mips = .{},
+ppc: Ppc = .{},
+z: Z = .{},
+sparc: Sparc = .{},
 /// LoongArch: two loads of one place stay in order.
 in_order: bool = false,
 o: Options,
@@ -218,6 +245,7 @@ pub fn asmTarget(m: *const Module) sig_asm.Target {
             .coff => .coff,
             .macho => .macho,
         },
+        .release6 = m.arch.isMips() and m.mips.release == 6,
     };
 }
 
@@ -522,6 +550,7 @@ fn addAttributes(m: *Module, g: *Global, node: Node.Index) Error!void {
 // The file.
 
 pub fn run(m: *Module) Error!void {
+    if (m.arch.isMips()) try m.print("\t{s}\n\t.nan {s}\n", .{ if (m.o.pic or m.o.pie) ".abicalls" else ".option pic0", if (m.mips.nan2008) "2008" else "legacy" });
     for (m.tree.root_decls.items) |node| switch (node.get(m.tree)) {
         .function => _ = try m.declare(node),
         .variable => |v| if (!v.implicit) {
@@ -564,7 +593,7 @@ pub fn run(m: *Module) Error!void {
     }
     if (m.pool.items.len != 0) try m.section("", .rodata, false, "");
     for (m.pool.items) |c| {
-        try m.alignTo(c.alignment);
+        try m.alignTo(m.even(c.alignment));
         try m.print("{s}:\n", .{c.link});
         try m.writeBytes(c.bytes);
     }
@@ -689,6 +718,10 @@ pub fn section(m: *Module, name: []const u8, kind: enum { text, data, rodata, re
     }
 }
 
+/// z/Architecture finds an address by its distance in halves: nothing may begin between two.
+fn even(m: *const Module, alignment: u32) u32 {
+    return if (m.arch == .s390x) @max(2, alignment) else alignment;
+}
 pub fn alignTo(m: *Module, alignment: u32) Error!void {
     if (alignment > 1) try m.print("\t.p2align {d}\n", .{std.math.log2_int(u32, alignment)});
 }
@@ -741,7 +774,9 @@ const Object = struct {
     tok: Tree.TokenIndex,
 };
 
-fn object(m: *Module, x: Object) Error!void {
+fn object(m: *Module, x0: Object) Error!void {
+    var x = x0;
+    x.alignment = m.even(x.alignment);
     const name = try m.quoted(x.link);
     var data: Data = .{ .m = m };
     defer data.deinit();
@@ -786,7 +821,8 @@ pub const Bytes = struct {
     }
 };
 
-/// How a number of the front end looks in memory as a value of type `qt`; null: it is no number.
+/// A number of the front end as a value of type `qt`, its lowest byte first (see `inMemory`); null:
+/// it is no number.
 pub fn scalarBytes(m: *Module, v: aro.Value, qt: QualType, node: Node.Index) Error!?Bytes {
     const comp = m.comp;
     const sk = qt.scalarKind(comp);
@@ -816,7 +852,57 @@ pub fn scalarBytes(m: *Module, v: aro.Value, qt: QualType, node: Node.Index) Err
     }
     return b;
 }
+/// MIPS before the standard of 2008: a quiet NaN has a 0 where others have a 1.
+pub fn oldNan(m: *const Module) bool {
+    return m.arch.isMips() and !m.mips.nan2008;
+}
+/// Such a one, of 32, 64 or 128 bits.
+pub fn quietNan(bits: u32) u128 {
+    return switch (bits) {
+        32 => 0x7fbf_ffff,
+        64 => 0x7ff7_ffff_ffff_ffff,
+        else => 0x7fff_7fff_ffff_ffff_ffff_ffff_ffff_ffff,
+    };
+}
+/// The same bytes as this processor has them in memory.
+pub fn inMemory(m: *const Module, b: *Bytes, qt: QualType) void {
+    if (!m.arch.isBig()) return;
+    const parts: usize = switch (qt.scalarKind(m.comp)) {
+        .complex_float, .complex_int => 2,
+        else => 1,
+    };
+    turn(b.bytes[0..b.len], b.len / parts);
+}
+/// Every `unit` bytes the other way around.
+fn turn(bytes: []u8, unit: usize) void {
+    var i: usize = 0;
+    while (unit > 1 and i + unit <= bytes.len) : (i += unit) std.mem.reverse(u8, bytes[i..][0..unit]);
+}
+/// A number in memory, from its bytes with the lowest one first.
+pub fn number(m: *Module, bytes: []const u8, alignment: u32) Error!u32 {
+    const own = try m.arena.dupe(u8, bytes);
+    if (m.arch.isBig()) turn(own, own.len);
+    return m.constant(own, alignment);
+}
+/// The bytes of a string literal, of which Aro keeps wide characters as this machine has them.
+pub fn literal(m: *Module, node: Node.Index) Error!?[]const u8 {
+    const v = m.tree.value_map.get(node) orelse return null;
+    const s = v.toBytes(m.comp);
+    const unit: usize = @intCast(node.qt(m.tree).childType(m.comp).sizeof(m.comp));
+    const host_big = comptime @import("builtin").cpu.arch.endian() == .big;
+    if (unit <= 1 or m.arch.isBig() == host_big) return s;
+    const own = try m.arena.dupe(u8, s);
+    turn(own, unit);
+    return own;
+}
 fn floatBytes(m: *Module, to: []u8, x: f128, qt: QualType) bool {
+    if (std.math.isNan(x) and m.oldNan()) {
+        const bits = qt.base(m.comp).type.float.bits(m.comp);
+        if (bits == 32 or bits == 64 or bits == 128) {
+            std.mem.writeInt(u128, to[0..16], quietNan(bits), .little);
+            return true;
+        }
+    }
     switch (qt.base(m.comp).type.float.bits(m.comp)) {
         16 => {
             if (qt.base(m.comp).type.float == .bf16) return false;
@@ -863,7 +949,7 @@ pub fn writeBytes(m: *Module, bytes: []const u8) Error!void {
             try m.print("\t.zero {d}\n", .{z - i});
             i = z;
         } else if (bytes.len - i >= 8) {
-            try m.print("\t.quad 0x{x}\n", .{std.mem.readInt(u64, bytes[i..][0..8], .little)});
+            try m.print("\t.quad 0x{x}\n", .{std.mem.readInt(u64, bytes[i..][0..8], if (m.arch.isBig()) .big else .little)});
             i += 8;
         } else {
             try m.print("\t.byte 0x{x}\n", .{bytes[i]});
@@ -875,8 +961,8 @@ pub fn writeBytes(m: *Module, bytes: []const u8) Error!void {
 /// The symbol of a string literal.
 pub fn string(m: *Module, node: Node.Index) Error!u32 {
     if (m.strings.get(node)) |s| return s;
-    const v = m.tree.value_map.get(node) orelse return m.fail(node.tok(m.tree), "string literal without a value", .{});
-    const s = try m.constant(v.toBytes(m.comp), @max(1, node.qt(m.tree).childType(m.comp).alignof(m.comp)));
+    const bytes = (try m.literal(node)) orelse return m.fail(node.tok(m.tree), "string literal without a value", .{});
+    const s = try m.constant(bytes, @max(1, node.qt(m.tree).childType(m.comp).alignof(m.comp)));
     try m.strings.put(m.gpa, node, s);
     return s;
 }

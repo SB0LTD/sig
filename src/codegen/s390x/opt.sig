@@ -51,7 +51,7 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
             .fma = true,
             .clz = true,
             .ctz = true,
-            .popcnt = target.cpu.has(.s390x, .miscellaneous_extensions_3),
+            .popcnt = target.cpu.has(.s390x, .minste3),
         },
         .arch = .{ .s390x = .{} },
         .registers = &registers,
@@ -64,7 +64,7 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
 /// What no function can be made without, or null.
 fn missing(mod: *const Module) ?[]const u8 {
     const target = &mod.resolved_target.result;
-    if (target.cpu.has(.s390x, .soft_float)) return "software floating point";
+    if (target.abi.float() == .soft) return "software floating point";
     if (target.ofmt != .elf) return "this object format";
     return switch (mod.code_model) {
         .default, .small, .medium => null,
@@ -377,9 +377,9 @@ const Job = struct {
         for (0..cx.mod.patchable_function_entry) |_| try sink.inst(.{ .op = .bcr });
         const cc = cx.fn_type.fnCallingConvention(zcu);
         try z.generate(&f, &s, .{
-            .distinct_ops = cpu.has(.s390x, .distinct_ops),
-            .load_store_on_cond = cpu.has(.s390x, .load_store_on_cond),
-            .miscellaneous_extensions_3 = cpu.has(.s390x, .miscellaneous_extensions_3),
+            .distinct_ops = cpu.has(.s390x, .distops),
+            .load_store_on_cond = cpu.has(.s390x, .loc),
+            .miscellaneous_extensions_3 = cpu.has(.s390x, .minste3),
             .frame = cc != .naked and !cx.mod.omit_frame_pointer,
             .varargs = zcu.typeToFunc(cx.fn_type).?.is_var_args,
             .naked = cc == .naked,

@@ -52,7 +52,7 @@ fn release(target: *const std.Target) u8 {
     return if (cpu.hasAny(.mips, &.{ .mips32r2, .mips64r2 })) 2 else 1;
 }
 fn hasFloat(target: *const std.Target) bool {
-    return target.abi.float() != .soft and !target.cpu.has(.mips, .soft_float);
+    return target.abi.float() != .soft;
 }
 
 fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air: Air, liveness: Air.Liveness) front.Ctx {
@@ -94,9 +94,7 @@ fn missing(mod: *const Module) ?[]const u8 {
         if (target.ptrBitWidth() == 32) return "the n32 ABI";
         if (!cpu.has(.mips, .mips64)) return "a processor before MIPS64";
     } else if (!cpu.has(.mips, .mips32)) return "a processor before MIPS32";
-    if (cpu.has(.mips, .mips16)) return "MIPS16 code";
-    if (cpu.has(.mips, .micromips)) return "microMIPS code";
-    if (cpu.has(.mips, .single_float) and hasFloat(target)) return "a processor with only small floats";
+    if (hasFloat(target) and (target.abi.float() == .hard32 or !cpu.has(.mips, .fpu_d))) return "a processor with only small floats";
     return switch (mod.code_model) {
         .default, .small, .medium => null,
         else => "this code model",

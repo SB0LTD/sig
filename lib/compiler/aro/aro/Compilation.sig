@@ -258,6 +258,33 @@ pub const SystemDefinesMode = enum {
     include_system_defines,
 };
 
+/// Those that both sizes of PowerPC have.
+fn powerpcMacros(w: *Io.Writer, target: anytype) !void {
+    const cpu = &target.cpu;
+    if (cpu.arch.endian() == .big) {
+        try w.writeAll("#define _BIG_ENDIAN 1\n");
+    } else {
+        try w.writeAll("#define _LITTLE_ENDIAN 1\n");
+    }
+    if (target.abi.float() == .soft or !cpu.has(.powerpc, .fpu)) {
+        try w.writeAll("#define _SOFT_FLOAT 1\n");
+        try w.writeAll("#define __NO_FPRS__ 1\n");
+    }
+    if (target.cTypeBitSize(.longdouble) == 128) {
+        try w.writeAll("#define __LONG_DOUBLE_128__ 1\n");
+        try w.writeAll("#define __LONGDOUBLE128 1\n");
+    }
+    if (cpu.has(.powerpc, .fsqrt)) try w.writeAll("#define _ARCH_PPCSQ 1\n");
+    if (cpu.has(.powerpc, .fres)) try w.writeAll("#define _ARCH_PPCGR 1\n");
+    if (cpu.has(.powerpc, .fcpsgn)) try w.writeAll("#define _ARCH_PWR5X 1\n");
+    if (cpu.has(.powerpc, .fprnd)) try w.writeAll("#define _ARCH_PWR5 1\n");
+    if (cpu.has(.powerpc, .cmpb)) try w.writeAll("#define _ARCH_PWR6 1\n");
+    if (cpu.has(.powerpc, .popcntd)) try w.writeAll("#define _ARCH_PWR7 1\n");
+    if (cpu.has(.powerpc, .direct_move)) try w.writeAll("#define _ARCH_PWR8 1\n");
+    if (cpu.has(.powerpc, .isa_v30_instructions)) try w.writeAll("#define _ARCH_PWR9 1\n");
+    if (cpu.has(.powerpc, .isa_v31_instructions)) try w.writeAll("#define _ARCH_PWR10 1\n");
+}
+
 fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
     const define = struct {
         fn define(_w: *Io.Writer, name: []const u8) !void {
@@ -814,6 +841,8 @@ fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
                 const spfpset: u8 = if (target.defaultMipsFpMode() == .fpxx) 16 else 32;
                 try w.print("#define _MIPS_SPFPSET {d}\n", .{spfpset});
             }
+            try define(w, if (target.abi.float() == .soft) "__mips_soft_float" else "__mips_hard_float");
+            if (target.mipsAbi() != .o32 or comp.code_gen_options.pic_level != .none) try define(w, "__mips_abicalls");
             if (target.cpu.has(.mips, .nan2008)) try define(w, "__mips_nan2008");
             if (target.cpu.has(.mips, .abs2008)) try define(w, "__mips_abs2008");
             if (target.cpu.has(.mips, .dspr3)) {
@@ -843,7 +872,11 @@ fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
             try define(w, "__ppc__");
             try define(w, "__PPC__");
             try define(w, "_ARCH_PPC");
-            try w.print("#define _CALL_ELF {d}\n", .{target.ppcElfVersion()});
+            try define(w, "__powerpc");
+            try define(w, "__PPC");
+            // The convention of System V; `_CALL_ELF` is for 64 bits.
+            try define(w, "_CALL_SYSV");
+            try powerpcMacros(w, target);
         },
         .powerpc64,
         .powerpc64le,
@@ -859,6 +892,8 @@ fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
             try define(w, "_ARCH_PPC");
             try define(w, "_ARCH_PPC64");
             try w.print("#define _CALL_ELF {d}\n", .{target.ppcElfVersion()});
+            try define(w, "_CALL_LINUX");
+            try powerpcMacros(w, target);
         },
         .sparc64 => {
             try defineStd(w, "sparc", is_gnu);
@@ -868,6 +903,9 @@ fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
                 try define(w, "__sparc64__");
                 try define(w, "__sparc_v9__");
                 try define(w, "__sparcv9__");
+            }
+            if (target.cTypeBitSize(.longdouble) == 128) {
+                try w.writeAll("#define __LONG_DOUBLE_128__ 1\n");
             }
         },
         .sparc => {
@@ -1207,6 +1245,12 @@ fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
             try define(w, "__s390__");
             try define(w, "__s390x__");
             try define(w, "__zarch__");
+            // By what the compiler may use, as others do.
+            const arch: u8 = if (target.cpu.has(.s390x, .minste3)) 13 else if (target.cpu.has(.s390x, .vx)) 11 else if (target.cpu.has(.s390x, .te)) 10 else if (target.cpu.has(.s390x, .distops)) 9 else 8;
+            try w.print("#define __ARCH__ {d}\n", .{arch});
+            if (target.cTypeBitSize(.longdouble) == 128) {
+                try w.writeAll("#define __LONG_DOUBLE_128__ 1\n");
+            }
 
             if (target.cpu.has(.s390x, .te)) {
                 try define(w, "__HTM__");

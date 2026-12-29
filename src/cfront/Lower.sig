@@ -30,6 +30,8 @@ const aarch64 = @import("aarch64_text.sig");
 const x86 = @import("x86_text.sig");
 const risc = @import("risc_text.sig");
 const arm = @import("arm_text.sig");
+const more = @import("more_text.sig");
+const z_text = @import("z_text.sig");
 pub const Error = Module.Error;
 
 const Lower = @This();
@@ -140,7 +142,8 @@ pub const LVal = struct {
     qt: QualType,
     bits: ?Bits = null,
 
-    /// `unit`: the integer around the field at ref; .void: it needs single bytes.
+    /// `unit`: the integer around the field at ref; .void: it needs single bytes, and `shift` are
+    /// the bits in front of it, which with the high byte first are the highest ones of a byte.
     const Bits = struct { shift: u32, width: u32, unit: Ty };
 };
 
@@ -162,6 +165,10 @@ pub fn ptrDiff(l: *const Lower) Int {
 }
 pub fn word(l: *const Lower) u32 {
     return l.ptr.size();
+}
+/// Memory has the highest byte of a number first.
+pub fn isBig(l: *const Lower) bool {
+    return l.m.arch.isBig();
 }
 /// The first register for arguments, and the one of the result; on x86 eax.
 pub fn reg(l: *const Lower, k: u32) u32 {
@@ -232,6 +239,7 @@ fn attempt(m: *Module, g: *Module.Global, insts: u32, full: bool) Error!void {
         .volatile_locals = callsTwice(m, g),
     };
     f.ptr = l.ptr;
+    f.big = m.arch.isBig();
     var halves_: ir.Halves = .{};
     if (l.ptr == .i32) {
         halves_ = try machine.halvesOf(m);
@@ -269,6 +277,8 @@ fn attempt(m: *Module, g: *Module.Global, insts: u32, full: bool) Error!void {
         .x86 => try x86.write(&l, &s),
         .riscv64, .riscv32, .loongarch64 => try risc.write(&l, &s),
         .arm, .thumb => try arm.write(&l, &s),
+        .mips, .mipsel, .mips64, .mips64el, .powerpc, .powerpc64, .powerpc64le => try more.write(&l, &s),
+        .s390x, .sparc64 => try z_text.write(&l, &s),
         else => unreachable, // `missing` in cfront.sig refused it
     }
     try m.constructors(g);
@@ -477,7 +487,9 @@ pub fn load(l: *Lower, ty: Ty, r: Ref, vol: bool) Error!V {
         var k: u32 = 0;
         while (k < t.size()) : (k += n) {
             const y = try l.conv(.zext, t, .int(n), try l.load(.int(n), .{ .p = p.p, .off = p.off + k }, vol));
-            x = if (k == 0) y else try l.bin(.@"or", t, x, try l.binc(.shl, t, y, 8 * k));
+            const up = if (l.isBig()) t.size() - n - k else k;
+            const z = if (up == 0) y else try l.binc(.shl, t, y, 8 * up);
+            x = if (k == 0) z else try l.bin(.@"or", t, x, z);
         }
         return if (ty == t) x else l.conv(.bitcast, ty, t, x);
     }
@@ -491,7 +503,8 @@ pub fn store(l: *Lower, ty: Ty, r: Ref, x: V, vol: bool) Error!void {
         if (n == t.size()) return l.store(t, .{ .p = p.p, .off = p.off }, y, vol);
         var k: u32 = 0;
         while (k < t.size()) : (k += n) {
-            const z = if (k == 0) y else try l.binc(.shr, t, y, 8 * k);
+            const up = if (l.isBig()) t.size() - n - k else k;
+            const z = if (up == 0) y else try l.binc(.shr, t, y, 8 * up);
             try l.store(.int(n), .{ .p = p.p, .off = p.off + k }, try l.conv(.trunc, .int(n), t, z), vol);
         }
         return;
@@ -603,7 +616,7 @@ pub fn readRep(l: *Lower, rep: Rep, r: Ref, vol: bool) Error!Value {
         .int => |i| .{ .v = try l.load(i.ty, r, vol) },
         .flt => |t| .{ .v = try l.load(t, r, vol) },
         .half => .{ .v = try l.load(.i16, r, vol) },
-        .wide => .{ .pair = .{ try l.load(.i64, r, vol), try l.load(.i64, at(r, 8), vol) } },
+        .wide => .{ .pair = .{ try l.load(.i64, at(r, if (l.isBig()) 8 else 0), vol), try l.load(.i64, at(r, if (l.isBig()) 0 else 8), vol) } },
         .x87, .quad, .mem => .{ .at = r },
     };
 }
@@ -618,8 +631,8 @@ fn writeRep(l: *Lower, rep: Rep, r: Ref, x: Value, vol: bool, size: u64) Error!v
         .flt => |t| try l.store(t, r, x.v, vol),
         .half => try l.store(.i16, r, x.v, vol),
         .wide => {
-            try l.store(.i64, r, x.pair[0], vol);
-            try l.store(.i64, at(r, 8), x.pair[1], vol);
+            try l.store(.i64, at(r, if (l.isBig()) 8 else 0), x.pair[0], vol);
+            try l.store(.i64, at(r, if (l.isBig()) 0 else 8), x.pair[1], vol);
         },
         .x87, .quad, .mem => try l.copy(r, x.at, size),
     }
@@ -710,13 +723,48 @@ pub fn abiType(l: *Lower, qt: QualType) Error!cabi.Type {
         else => t.aggregate = true,
     }
     // Large ones go through memory whatever is in them.
-    if (t.size <= 64) try l.leaves(&list, &t.unaligned, 0, qt);
+    if (t.size <= 64 or l.m.abi == .n64) try l.leaves(&list, &t.unaligned, 0, qt, false);
     if (list.items.len == 0) try list.append(l.arena, .{ .off = 0, .size = @min(t.size, 8), .kind = .int });
     t.leaves = list.items;
+    t.single = l.m.arch == .s390x and isSingle(l.comp, qt);
     return t;
 }
-fn leaves(l: *Lower, list: *std.ArrayList(cabi.Leaf), unaligned: *bool, off: u32, qt: QualType) Error!void {
+/// A struct whose only field is a float, or such a struct, of the same size.
+fn isSingle(comp: *const aro.Compilation, qt: QualType) bool {
+    const r = switch (qt.base(comp).type) {
+        .@"struct" => |r| r,
+        else => return false,
+    };
+    var only: ?QualType = null;
+    for (r.fields) |x| {
+        if ((x.qt.sizeofOrNull(comp) orelse 0) == 0) continue;
+        if (only != null) return false;
+        only = x.qt;
+    }
+    const q = only orelse return false;
+    const size = q.sizeofOrNull(comp) orelse return false;
+    if (size > 8 or size != qt.sizeofOrNull(comp)) return false;
+    return switch (q.base(comp).type) {
+        .float => true,
+        .@"struct" => isSingle(comp, q),
+        else => false,
+    };
+}
+/// `deep`: see `cabi.Leaf`.
+fn leaves(l: *Lower, list: *std.ArrayList(cabi.Leaf), unaligned: *bool, off: u32, qt: QualType, deep: bool) Error!void {
     const comp = l.comp;
+    // Of a larger type only the parts that can be in registers matter.
+    if (off >= 64) return;
+    // SPARC: floats in arrays and unions travel as other bytes do.
+    if (l.m.arch == .sparc64) switch (qt.base(comp).type) {
+        .array, .@"union" => {
+            const size = qt.sizeofOrNull(comp) orelse 0;
+            if (size != 0) try list.append(l.arena, .{ .off = off, .size = @intCast(@min(size, 64)), .kind = .int, .deep = deep });
+            return;
+        },
+        .vector => return l.m.fail(l.g.tok, "not supported yet: a struct with a vector as an argument or result on this processor", .{}),
+        else => {},
+    };
     switch (qt.base(comp).type) {
         .array => |a| {
             const n = switch (a.len) {
@@ -725,30 +773,34 @@ fn leaves(l: *Lower, list: *std.ArrayList(cabi.Leaf), unaligned: *bool, off: u32
             };
             const size: u32 = @intCast(a.elem.sizeofOrNull(comp) orelse 0);
             if (size == 0) return;
-            for (0..@intCast(n)) |i| try l.leaves(list, unaligned, off + @as(u32, @intCast(i)) * size, a.elem);
+            for (0..@min(n, 64)) |i| try l.leaves(list, unaligned, off + @as(u32, @intCast(i)) * size, a.elem, true);
         },
         .@"struct", .@"union" => |r| for (r.fields) |x| {
             if (x.bit_width.unpack()) |w| {
                 if (w == 0 or x.name_tok == 0) continue;
                 const first: u32 = @intCast(x.layout.offset_bits / 8);
                 const last: u32 = @intCast((x.layout.offset_bits + w - 1) / 8);
-                try list.append(l.arena, .{ .off = off + first, .size = last - first + 1, .kind = .int });
+                try list.append(l.arena, .{ .off = off + first, .size = last - first + 1, .kind = .int, .deep = deep });
                 continue;
             }
             const o = off + @as(u32, @intCast(x.layout.offset_bits / 8));
             if (o % @max(1, @min(16, naturalAlign(comp, x.qt))) != 0) unaligned.* = true;
-            try l.leaves(list, unaligned, o, x.qt);
+            const inner = switch (x.qt.base(comp).type) {
+                .@"struct", .@"union", .array, .complex => true,
+                else => deep or qt.base(comp).type == .@"union",
+            };
+            try l.leaves(list, unaligned, o, x.qt, inner);
         },
         .complex => |c| {
             const size: u32 = @intCast(c.sizeof(comp));
-            try l.leaves(list, unaligned, off, c);
-            try l.leaves(list, unaligned, off + size, c);
+            try l.leaves(list, unaligned, off, c, deep);
+            try l.leaves(list, unaligned, off + size, c, deep);
         },
-        .vector => try list.append(l.arena, .{ .off = off, .size = @intCast(qt.sizeof(comp)), .kind = .vector }),
-        .atomic => |a| try l.leaves(list, unaligned, off, a),
+        .vector => try list.append(l.arena, .{ .off = off, .size = @intCast(qt.sizeof(comp)), .kind = .vector, .deep = deep }),
+        .atomic => |a| try l.leaves(list, unaligned, off, a, deep),
         else => {
             const t = try l.abiRep(l.repOf(qt), qt.sizeofOrNull(comp) orelse 0);
-            for (t.leaves) |x| try list.append(l.arena, .{ .off = off + x.off, .size = x.size, .kind = x.kind });
+            for (t.leaves) |x| try list.append(l.arena, .{ .off = off + x.off, .size = x.size, .kind = x.kind, .deep = deep });
         },
     }
 }
@@ -769,6 +821,8 @@ fn naturalAlign(comp: *const aro.Compilation, qt: QualType) u32 {
     };
 }
 pub fn abiRep(l: *Lower, rep: Rep, size: u64) Error!cabi.Type {
+    if (rep == .quad and l.m.arch.isPpc()) return l.m.fail(l.g.tok, "not supported yet: long double of 128 bits as an argument or result, or arithmetic with it, on PowerPC", .{});
+    if (rep == .half and (l.m.arch == .s390x or l.m.arch == .sparc64)) return l.m.fail(l.g.tok, "not supported: _Float16 as an argument or result, or arithmetic with it, on this processor", .{});
     const leaf = try l.arena.alloc(cabi.Leaf, 1);
     // A long double of 80 bits: 12 bytes with an alignment of 4 where registers have 32 bits.
     const long: u32 = if (l.ptr == .i64) 16 else 12;
@@ -806,6 +860,14 @@ pub fn stackArguments(l: *const Lower, variadic: bool) i64 {
         .arm, .thumb => if (variadic) 8 + 16 else 8,
         .riscv64, .loongarch64 => if (variadic) 64 else 0,
         .riscv32 => if (variadic) 32 else 0,
+        .mips, .mipsel => 0,
+        .mips64, .mips64el => if (variadic) 64 else 0,
+        // Behind the caller's own words.
+        .powerpc => 8,
+        .powerpc64, .powerpc64le => 32,
+        .s390x => 160,
+        // Without the 2047 bytes that its stack pointer is away.
+        .sparc64 => 176,
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -836,7 +898,7 @@ fn parameters(l: *Lower, fn_ty: aro.Type.Func) Error!void {
                 try l.store(l.ptr, try l.slotRef(slot), v, false);
                 break :blk .{ .pointer = slot };
             },
-            .stack => .{ .caller = l.stackArguments(variadic) + @as(Loc, @bitCast(pass.parts[0].loc)).n },
+            .stack => .{ .caller = l.stackArguments(variadic) + @as(Loc, @bitCast(pass.parts[0].loc)).n + if (l.isBig()) cabi.State.inset(l.abi, t) else 0 },
             .parts => blk: {
                 const slot = try l.newSlot(@max(16, t.size + 7), @max(8, @min(128, qt.alignof(l.comp))));
                 for (pass.slice()) |part| {
@@ -850,8 +912,12 @@ fn parameters(l: *Lower, fn_ty: aro.Type.Func) Error!void {
                         }
                         continue;
                     }
-                    const ty = partType(part.size, x.kind == .sse);
-                    const v = try l.add(.{ .op = .param, .ty = ty, .aux = shifted(part.loc, shift) });
+                    const how = l.wordOf(part);
+                    const ty = if (how == .plain) partType(part.size, x.kind == .sse) else l.ptr;
+                    // A narrow one is at the end of its word on the stack.
+                    const back = if (l.isBig() and !l.widens() and x.kind == .stack and !part.image and ty.size() < w) w - ty.size() else 0;
+                    var v = try l.add(.{ .op = .param, .ty = ty, .aux = shifted(part.loc, shift + back) });
+                    if (how == .low) v = try l.binc(.shl, ty, v, 8 * (w - part.size));
                     // A few bytes too many of an odd size stay inside the slot.
                     try l.store(ty, at(try l.slotRef(slot), part.off), v, l.volatile_locals);
                 }
@@ -863,6 +929,29 @@ fn parameters(l: *Lower, fn_ty: aro.Type.Func) Error!void {
     l.pops = s.pops();
     if (variadic) try l.saveRegisters(&s);
     for (fn_ty.params) |p| try l.measure(p.qt);
+}
+/// The optimizer stores and loads every number on the stack as a whole word: its place is that of the
+/// word.
+fn widens(l: *const Lower) bool {
+    return l.abi == .s390x or l.abi == .sparcv9;
+}
+/// How a part is in its register or word on the stack.
+const Word = enum {
+    /// As a number of its size.
+    plain,
+    /// High byte first: as memory has it, and the bytes behind it.
+    image,
+    /// High byte first, and an odd number of bytes: at the lower end.
+    low,
+};
+fn wordOf(l: *const Lower, part: cabi.Part) Word {
+    const loc: Loc = @bitCast(part.loc);
+    if (!l.isBig() or loc.kind == .sse or part.size >= l.word()) return .plain;
+    if (part.image) return .image;
+    return switch (part.size) {
+        1, 2, 4 => .plain,
+        else => .low,
+    };
 }
 fn shifted(loc: u32, by: u32) u32 {
     const x: Loc = @bitCast(loc);
@@ -924,6 +1013,32 @@ fn saveRegisters(l: *Lower, s: *const cabi.State) Error!void {
         .arm, .thumb => if (s.gp < 4) {
             l.va.stack = -@as(i64, (4 - s.gp) * 4);
         },
+        // The prologue stores all of them, where the words of the first arguments would be.
+        .mips, .mipsel => l.va.stack = 4 * s.gp,
+        .mips64, .mips64el => l.va.stack = @as(i64, 8 * s.gp) - 64,
+        .powerpc64, .powerpc64le => {
+            const home: Ref = .{ .p = try l.add(.{ .op = .frame, .ty = .i64, .imm = 1 }), .off = 32 };
+            for (@min(8, s.gp)..8) |i| {
+                const v = try l.add(.{ .op = .param, .ty = .i64, .aux = Loc.gp(@intCast(3 + i)) });
+                try l.store(.i64, at(home, @intCast(8 * i)), v, true);
+            }
+            l.va.stack = 8 * s.gp;
+        },
+        .powerpc => {
+            l.va.area = try l.newSlot(32 + 64, 8);
+            for (s.gp..8) |i| {
+                const v = try l.add(.{ .op = .param, .ty = .i32, .aux = Loc.gp(@intCast(3 + i)) });
+                try l.store(.i32, at(try l.slotRef(l.va.area), @intCast(4 * i)), v, true);
+            }
+            for (s.sse..8) |i| {
+                const v = try l.add(.{ .op = .param, .ty = .f64, .aux = Loc.sse(@intCast(1 + i)) });
+                try l.store(.f64, at(try l.slotRef(l.va.area), @intCast(32 + 8 * i)), v, true);
+            }
+        },
+        // The prologue stores all of them: r2 to r6 and the floats 16 and 128 bytes above `frame`.
+        .s390x => {},
+        // Here too, where the words of the first arguments would be.
+        .sparc64 => l.va.stack = @as(i64, 8 * s.gp) - 48,
         .x86 => {},
         else => unreachable, // `missing` in cfront.sig refused it
     }
@@ -937,7 +1052,7 @@ pub fn vaStack(l: *Lower) Error!V {
 
 fn returnValue(l: *Lower, x: Value) Error!void {
     const n: u32 = l.ret.n;
-    var parts: [4][2]u32 = undefined;
+    var parts: [cabi.max_parts][2]u32 = undefined;
     var np: u32 = 0;
     switch (l.ret.kind) {
         .ignore, .stack => {},
@@ -947,6 +1062,9 @@ fn returnValue(l: *Lower, x: Value) Error!void {
             // These give the address back.
             if (machine.isX86(l.m.arch) or l.abi == .win_arm64) {
                 parts[0] = .{ p, Loc.gp(0) };
+                np = 1;
+            } else if (l.m.arch.isMips() or l.m.arch.isPpc() or l.m.arch == .sparc64) {
+                parts[0] = .{ p, Loc.gp(if (l.m.arch.isMips()) 2 else if (l.m.arch.isPpc()) 3 else 8) };
                 np = 1;
             }
         },
@@ -992,31 +1110,35 @@ fn partOf(l: *Lower, x: Value, qt: ?QualType, part: cabi.Part, size: u32, index:
             if (part.size < ty.size()) {
                 // One word of two.
                 const whole = if (ty.isSse()) try l.conv(.bitcast, .i64, ty, v) else v;
-                return l.conv(.trunc, .int(part.size), .i64, if (part.off == 0) whole else try l.binc(.shr, .i64, whole, 8 * @as(i64, part.off)));
+                return l.conv(.trunc, .int(part.size), .i64, blk: {
+                    const up = if (l.isBig()) ty.size() - part.off - part.size else part.off;
+                    break :blk if (up == 0) whole else try l.binc(.shr, .i64, whole, 8 * @as(i64, up));
+                });
             }
             const signed = l.signExtends(qt);
             return l.extended(if (ty.isSse()) try l.conv(.bitcast, .int(ty.size()), ty, v) else v, signed);
         },
         .pair => |p| {
-            if (part.size == 8) return p[index];
+            if (part.size == 8) return p[if (l.isBig()) 1 - index else index];
             const t = try l.temp(16, 16);
-            try l.store(.i64, t, p[0], false);
-            try l.store(.i64, at(t, 8), p[1], false);
+            try l.writeRep(.{ .wide = u64_int }, t, x, false, 16);
             return l.load(if (part.size == 16) .v2i64 else .int(part.size), at(t, part.off), false);
         },
         .at => |r| {
             const from = at(r, part.off);
             const ty = partType(part.size, loc.kind != .gp and part.size > 1);
             if (loc.kind == .sse) return if (part.size == 2) l.boxed(try l.load(.i16, from, false)) else l.load(ty, from, false);
-            switch (part.size) {
+            const how = l.wordOf(part);
+            if (how != .image) switch (part.size) {
                 1, 2, 4, 8 => return l.load(.int(part.size), from, false),
                 else => {},
-            }
+            };
             // An odd number of bytes: nothing behind them may be read.
             const t = try l.temp(8, 8);
             try l.store(l.ptr, t, try l.con(l.ptr, 0), false);
             try l.copy(t, from, @min(part.size, size - part.off));
-            return l.load(l.ptr, t, false);
+            const v = try l.load(l.ptr, t, false);
+            return if (how == .low) l.binc(.shr, l.ptr, v, 8 * (l.word() - part.size)) else v;
         },
     }
 }
@@ -1031,7 +1153,9 @@ pub fn extended(l: *Lower, v: V, signed: bool) Error!V {
     const ty = l.f.typeOf(v);
     if (!ty.isInt() or ty.size() > 4) return v;
     const w = if (ty.size() < 4) try l.conv(if (signed) .sext else .zext, .i32, ty, v) else v;
-    return if (machine.extends(l.m.arch)) l.conv(.sext, .i64, .i32, w) else w;
+    if (!machine.extends(l.m.arch)) return w;
+    // RISC-V, LoongArch and MIPS keep numbers without a sign that way too.
+    return l.conv(if (signed or !machine.extendsZero(l.m.arch)) .sext else .zext, .i64, .i32, w);
 }
 
 // Calls.
@@ -1126,7 +1250,9 @@ pub fn call(l: *Lower, target: Target, abi: cabi.Abi, vararg: bool, rep: Rep, rt
                     var v = try l.partOf(a.x, a.qt, part, a.t.size, i);
                     // A whole word on the stack: nobody shares it on these systems.
                     if (loc.kind == .stack and l.f.typeOf(v).isInt() and l.f.typeOf(v).size() < 4) v = try l.conv(.zext, .i32, l.f.typeOf(v), v);
-                    try list.append(gpa, .{ v, part.loc });
+                    const size = l.f.typeOf(v).size();
+                    const back = if (l.isBig() and !l.widens() and loc.kind == .stack and !part.image and size < w) w - size else 0;
+                    try list.append(gpa, .{ v, shifted(part.loc, back) });
                     if (p.also != none) {
                         const ty = l.f.typeOf(v);
                         try list.append(gpa, .{ try l.conv(.bitcast, .int(ty.size()), ty, v), p.also });
@@ -1137,10 +1263,7 @@ pub fn call(l: *Lower, target: Target, abi: cabi.Abi, vararg: bool, rep: Rep, rt
                 const c = try l.temp(a.t.size, @min(16, a.t.alignment));
                 switch (a.x) {
                     .at => |from| try l.copy(c, from, a.t.size),
-                    .pair => |x| {
-                        try l.store(.i64, c, x[0], false);
-                        try l.store(.i64, at(c, 8), x[1], false);
-                    },
+                    .pair => try l.writeRep(.{ .wide = u64_int }, c, a.x, false, 16),
                     .v => |x| try l.store(l.f.typeOf(x), c, x, false),
                     .none => {},
                 }
@@ -1153,13 +1276,13 @@ pub fn call(l: *Lower, target: Target, abi: cabi.Abi, vararg: bool, rep: Rep, rt
                     .v => |x| {
                         // Apple packs small arguments: exactly their bytes. Elsewhere all of the word is ours.
                         const v = if (abi != .apple_arm64) try l.extended(x, l.signExtends(a.qt)) else x;
-                        try list.append(gpa, .{ v, Loc.stack(off) });
+                        const narrow = l.isBig() and l.f.typeOf(v).size() < w;
+                        try list.append(gpa, .{ v, Loc.stack(off + if (narrow) cabi.State.inset(abi, a.t) else 0) });
                     },
-                    .pair => |x| {
-                        try list.append(gpa, .{ x[0], Loc.stack(off) });
-                        try list.append(gpa, .{ x[1], Loc.stack(off + 8) });
+                    .pair => |x| for ([2]u32{ 0, 8 }, 0..) |behind, i| {
+                        try list.append(gpa, .{ x[if (l.isBig()) 1 - i else i], Loc.stack(off + behind) });
                     },
-                    .at => |from| try l.pushMemory(&list, from, if (a.t.leaves.len == 1 and a.t.leaves[0].kind == .x87) 10 else a.t.size, off),
+                    .at => |from| try l.pushMemory(&list, from, if (a.t.leaves.len == 1 and a.t.leaves[0].kind == .x87) 10 else a.t.size, off + if (l.isBig()) cabi.State.inset(abi, a.t) else 0),
                 }
             },
         }
@@ -1177,13 +1300,15 @@ pub fn call(l: *Lower, target: Target, abi: cabi.Abi, vararg: bool, rep: Rep, rt
         .sym => |x| sym = x,
         .ptr => |x| tgt = x,
     }
+    // The callee stores its float registers, or not.
+    if (l.m.arch == .powerpc and vararg) _ = try l.blob(if (s.sse != 0) "\tcrset 6\n" else "\tcrclr 6\n", &.{}, .{});
     if (r.kind == .parts and r.n > 2) return l.callManyFloats(sym, tgt, &r, rt, list.items, o, dst);
     if (r.kind == .parts) for (r.slice(), 0..) |part, i| {
         const loc: Loc = @bitCast(part.loc);
         o.ret[i] = .{ .loc = part.loc, .ty = switch (rep) {
             .int => |x| x.ty,
             .flt => |x| x,
-            else => partType(part.size, loc.kind == .sse),
+            else => if (l.wordOf(part) == .plain) partType(part.size, loc.kind == .sse) else l.ptr,
         } };
     };
     o.noreturn_ = noreturn_;
@@ -1191,7 +1316,7 @@ pub fn call(l: *Lower, target: Target, abi: cabi.Abi, vararg: bool, rep: Rep, rt
         tgt = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = sym });
         sym = none;
     }
-    const v = try l.rawCall(sym, tgt, list.items, o);
+    var v = try l.rawCall(sym, tgt, list.items, o);
     switch (r.kind) {
         .ignore, .stack => return .none,
         .pointer => return .{ .at = dst },
@@ -1205,11 +1330,12 @@ pub fn call(l: *Lower, target: Target, abi: cabi.Abi, vararg: bool, rep: Rep, rt
         .none => return .none,
         .int, .flt => return .{ .v = v[0] },
         .half => return .{ .v = try l.conv(.trunc, .i16, .i32, if (l.f.typeOf(v[0]).isSse()) try l.conv(.bitcast, .i32, .f32, v[0]) else try l.resize(v[0], .{ .ty = l.f.typeOf(v[0]), .bits = 16, .signed = false }, .i32)) },
-        .wide => if (r.n == 2) return .{ .pair = v },
+        .wide => if (r.n == 2) return .{ .pair = if (l.isBig()) .{ v[1], v[0] } else v },
         else => {},
     }
     for (r.slice(), 0..) |part, i| {
         const ty = l.f.typeOf(v[i]);
+        if (l.wordOf(part) == .low) v[i] = try l.binc(.shl, ty, v[i], 8 * (w - part.size));
         if (ty.size() <= part.size or into == null) {
             // Memory of our own is large enough for a whole register.
             try l.store(ty, at(dst, part.off), v[i], false);
@@ -1233,10 +1359,12 @@ fn pushMemory(l: *Lower, list: *std.ArrayList([2]u32), from: Ref, size: u32, off
     }
 }
 
-/// ARM: three or four floats come back in as many registers, two of which the IR can name.
-/// They are joined or stored right behind the call.
+/// ARM: three or four floats come back in as many registers, two of which the IR can name; PowerPC:
+/// up to eight. They are joined or stored right behind the call.
 fn callManyFloats(l: *Lower, sym: u32, tgt: V, r: *const cabi.Pass, rt: cabi.Type, args: []const [2]u32, o0: Blob, dst: Ref) Error!Value {
     const size = r.parts[0].size;
+    if (l.m.arch.isPpc()) return l.callFloatsPpc(sym, tgt, r, args, o0, dst);
+    if (l.m.arch == .sparc64) return l.callManySparc(sym, tgt, r, rt.size, args, o0, dst);
     const wide = l.m.arch == .aarch64;
     var text: std.ArrayList(u8) = .empty;
     var list: std.ArrayList([2]u32) = .empty;
@@ -1274,8 +1402,94 @@ fn callManyFloats(l: *Lower, sym: u32, tgt: V, r: *const cabi.Pass, rt: cabi.Typ
     return .{ .at = dst };
 }
 
+fn callFloatsPpc(l: *Lower, sym: u32, tgt: V, r: *const cabi.Pass, args: []const [2]u32, o0: Blob, dst: Ref) Error!Value {
+    var o = o0;
+    var text: std.ArrayList(u8) = .empty;
+    var list: std.ArrayList([2]u32) = .empty;
+    try list.appendSlice(l.arena, args);
+    if (sym != none) {
+        try text.print(l.arena, "\tbl {s}\n\tnop\n", .{l.m.syms.items[sym].text});
+    } else {
+        // The function may have another table of contents.
+        try list.append(l.arena, .{ tgt, Loc.gp(12) });
+        try text.appendSlice(l.arena, "\tstd 2, 24(1)\n\tmtctr 12\n\tbctrl\n\tld 2, 24(1)\n");
+    }
+    // Another function gives r28 back; nothing else may be in it.
+    o.gp |= 1 << 28;
+    try list.append(l.arena, .{ try l.addr(dst), Loc.gp(28) });
+    for (r.slice()) |part| {
+        const loc: Loc = @bitCast(part.loc);
+        try text.print(l.arena, "\t{s} {d}, {d}(28)\n", .{ if (part.size == 4) "stfs" else "stfd", loc.n, part.off });
+    }
+    _ = try l.blob(text.items, list.items, o);
+    return .{ .at = dst };
+}
+
+/// Up to four words of a struct, and floats besides.
+fn callManySparc(l: *Lower, sym: u32, tgt: V, r: *const cabi.Pass, size: u32, args: []const [2]u32, o0: Blob, dst: Ref) Error!Value {
+    var o = o0;
+    var text: std.ArrayList(u8) = .empty;
+    var list: std.ArrayList([2]u32) = .empty;
+    try list.appendSlice(l.arena, args);
+    if (sym != none) {
+        try text.appendSlice(l.arena, try z_text.callText(l.m, l.m.syms.items[sym].text));
+    } else {
+        try list.append(l.arena, .{ tgt, Loc.gp(4) });
+        try text.appendSlice(l.arena, "\tjmpl %g4, %o7\n");
+    }
+    try text.appendSlice(l.arena, "\tnop\n");
+    // %l7 outlives the call; nothing else may be in it.
+    o.gp |= 1 << 23;
+    const t = try l.temp(32, 16);
+    try list.append(l.arena, .{ try l.addr(t), Loc.gp(23) });
+    for (r.slice()) |part| {
+        const loc: Loc = @bitCast(part.loc);
+        if (loc.kind == .gp) {
+            try text.print(l.arena, "\tstx %{s}, [%l7+{d}]\n", .{ z_text.sparcName(loc.n), part.off });
+        } else if (part.size == 8) {
+            try text.print(l.arena, "\tstd %f{d}, [%l7+{d}]\n", .{ 2 * loc.n, part.off });
+        } else {
+            // The first half of a register, or its second one.
+            try text.print(l.arena, "\tst %f{d}, [%l7+{d}]\n", .{ if (loc.n >= 16) 2 * (loc.n - 16) else 2 * loc.n + 1, part.off });
+        }
+    }
+    _ = try l.blob(text.items, list.items, o);
+    try l.copy(dst, t, size);
+    return .{ .at = dst };
+}
+
+/// SPARC has other names for what the library does with floats of 128 bits, and passes their
+/// addresses.
+const sparc_quad = std.StaticStringMap([]const u8).initComptime(.{
+    .{ "__addtf3", "_Qp_add" },      .{ "__subtf3", "_Qp_sub" },       .{ "__multf3", "_Qp_mul" },       .{ "__divtf3", "_Qp_div" },
+    .{ "__eqtf2", "_Qp_feq" },       .{ "__netf2", "_Qp_fne" },        .{ "__lttf2", "_Qp_flt" },        .{ "__letf2", "_Qp_fle" },
+    .{ "__gttf2", "_Qp_fgt" },       .{ "__getf2", "_Qp_fge" },        .{ "__fixtfsi", "_Qp_qtoi" },     .{ "__fixtfdi", "_Qp_qtox" },
+    .{ "__fixunstfsi", "_Qp_qtoui" }, .{ "__fixunstfdi", "_Qp_qtoux" }, .{ "__floatsitf", "_Qp_itoq" },   .{ "__floatditf", "_Qp_xtoq" },
+    .{ "__floatunsitf", "_Qp_uitoq" }, .{ "__floatunditf", "_Qp_uxtoq" }, .{ "__trunctfsf2", "_Qp_qtos" }, .{ "__trunctfdf2", "_Qp_qtod" },
+    .{ "__extendsftf2", "_Qp_stoq" }, .{ "__extenddftf2", "_Qp_dtoq" },
+});
+fn callQuad(l: *Lower, name: []const u8, rep: Rep, xs: []const Value, reps: []const Rep) Error!Value {
+    var args: [4]Arg = undefined;
+    var n: usize = 0;
+    const place = try l.abiRep(l.ptrRep(), 0);
+    var dst: Ref = undefined;
+    if (rep == .quad) {
+        dst = try l.temp(16, 16);
+        args[0] = .{ .x = .{ .v = try l.addr(dst) }, .qt = null, .t = place };
+        n = 1;
+    }
+    for (xs, reps) |x, r| {
+        args[n] = if (r == .quad) .{ .x = .{ .v = try l.addr(x.at) }, .qt = null, .t = place } else .{ .x = x, .qt = null, .t = try l.abiRep(r, 0) };
+        n += 1;
+    }
+    const to: Rep = if (rep == .quad) .none else rep;
+    const v = try l.call(.{ .sym = try l.m.library(name) }, l.m.abi, false, to, try l.abiRep(to, 0), args[0..n], false, null);
+    return if (rep == .quad) .{ .at = dst } else v;
+}
+
 /// A function of the C library or of compiler-rt.
 pub fn callNamed(l: *Lower, name: []const u8, rep: Rep, xs: []const Value, reps: []const Rep) Error!Value {
+    if (l.m.arch == .sparc64) if (sparc_quad.get(name)) |own| return l.callQuad(own, rep, xs, reps);
     var args: [6]Arg = undefined;
     for (xs, reps, 0..) |x, r, i| args[i] = .{ .x = x, .qt = null, .t = try l.abiRep(r, 0) };
     return l.call(.{ .sym = try l.m.library(name) }, l.m.abi, false, rep, try l.abiRep(rep, 0), args[0..xs.len], false, null);
@@ -1327,8 +1541,8 @@ fn callExpr(l: *Lower, node: Node.Index, c: Node.Call, into: ?Ref) Error!Value {
     }
     const noreturn_ = if (g) |x| x.noreturn_ else false;
     // Without parameters in its declaration a function may be variadic: there the caller says how
-    // many vector registers are in use. Elsewhere it is called as what it most likely is.
-    return l.call(target, abi, if (l.m.arch == .x86_64) fn_ty.kind != .normal else fn_ty.kind == .variadic, l.repOf(c.qt), try l.abiType(c.qt), args, noreturn_, into);
+    // many vector registers are in use, or on PowerPC whether any, or has room for its words. Elsewhere it is called as what it most likely is.
+    return l.call(target, abi, if (l.m.arch == .x86_64 or l.m.arch.isPpc()) fn_ty.kind != .normal else fn_ty.kind == .variadic, l.repOf(c.qt), try l.abiType(c.qt), args, noreturn_, into);
 }
 
 // Constants.
@@ -1370,14 +1584,17 @@ fn constant(l: *Lower, node: Node.Index) Error!?Value {
     if (!l.isPure(node)) return null;
     const qt = l.bare(node.qt(l.tree));
     if (qt.is(l.comp, .vector) or qt.is(l.comp, .void)) return null;
-    const b = (try l.m.scalarBytes(v, qt, node)) orelse return null;
+    var b = (try l.m.scalarBytes(v, qt, node)) orelse return null;
     return switch (l.repOf(qt)) {
         .none => null,
         .int => |i| .{ .v = try l.con(i.ty, std.mem.readInt(i64, b.bytes[0..8], .little)) },
         .flt => |t| .{ .v = try l.floatCon(t, std.mem.readInt(u64, b.bytes[0..8], .little)) },
         .half => .{ .v = try l.con(.i16, std.mem.readInt(i64, b.bytes[0..8], .little)) },
         .wide => .{ .pair = .{ try l.con(.i64, std.mem.readInt(i64, b.bytes[0..8], .little)), try l.con(.i64, std.mem.readInt(i64, b.bytes[8..16], .little)) } },
-        .x87, .quad, .mem => .{ .at = .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.constant(b.slice(), @max(1, qt.alignof(l.comp))) }) } },
+        .x87, .quad, .mem => blk: {
+            l.m.inMemory(&b, qt);
+            break :blk .{ .at = .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.constant(b.slice(), @max(1, qt.alignof(l.comp))) }) } };
+        },
     };
 }
 pub fn floatCon(l: *Lower, t: Ty, bits: u64) Error!V {
@@ -1543,9 +1760,11 @@ pub fn convert(l: *Lower, x: Value, from: Rep, to: Rep) Error!Value {
             .flt => |t| return l.callNamed(if (t == .f32) "__extendsftf2" else "__extenddftf2", to, &.{x}, &.{from}),
             .x87 => return l.callNamed("__extendxftf2", to, &.{x}, &.{from}),
             .int => |i| {
-                const wide = i.ty == .i64;
-                const v = if (wide) x.v else try l.resize(x.v, i, .i32);
-                const signed = i.signed or i.ty.size() < 4;
+                // Where numbers without a sign have zeros above them, `callNamed` does not know of it.
+                const zeros = !i.signed and i.ty == .i32 and machine.extendsZero(l.m.arch);
+                const wide = i.ty == .i64 or zeros;
+                const v = if (zeros) try l.conv(.zext, .i64, .i32, x.v) else if (wide) x.v else try l.resize(x.v, i, .i32);
+                const signed = i.signed or i.ty.size() < 4 or zeros;
                 return l.callNamed(if (wide) (if (signed) "__floatditf" else "__floatunditf") else if (signed) "__floatsitf" else "__floatunsitf", to, &.{.{ .v = v }}, &.{if (wide) i64_rep else i32_rep});
             },
             .wide => |i| return l.callNamed(if (i.signed) "__floattitf" else "__floatuntitf", to, &.{x}, &.{from}),
@@ -1825,7 +2044,8 @@ pub fn compare(l: *Lower, op: Tag, rep: Rep, a: Value, b: Value) Error!V {
                 .ugt => .{ "__gttf2", .sgt },
                 else => .{ "__getf2", .sge },
             };
-            return l.cmpc(c, .i32, (try l.callNamed(name, i32_rep, &.{ a, b }, &.{ .quad, .quad })).v, 0);
+            // SPARC's say 1 where it is so.
+            return l.cmpc(if (l.m.arch == .sparc64) .ne else c, .i32, (try l.callNamed(name, i32_rep, &.{ a, b }, &.{ .quad, .quad })).v, 0);
         },
         .half => return l.halfToFloat(none),
         .none, .mem => return error.Unsupported,
@@ -1843,7 +2063,7 @@ pub fn negate(l: *Lower, rep: Rep, x: Value) Error!Value {
         .x87, .quad => {
             const d = try l.temp(16, 16);
             try l.copy(d, x.at, l.longSize(rep));
-            const top: i64 = if (rep == .x87) 9 else 15;
+            const top: i64 = if (rep == .x87) 9 else if (l.isBig()) 0 else 15;
             const b = try l.load(.i8, at(d, top), false);
             try l.store(.i8, at(d, top), try l.binc(.xor, .i8, b, 0x80), false);
             return .{ .at = d };
@@ -1961,7 +2181,7 @@ fn threadLocal(l: *Lower, link: []const u8, defined: bool, local: bool, model0: 
     const shared = m.o.pic and !m.o.pie;
     const model = model0 orelse (m.o.tls_model orelse @as(aro.Attribute.Args.TlsModel, if (shared) .@"global-dynamic" else if (defined or local) .@"local-exec" else .@"initial-exec"));
     const t = try machine.threadLocal(m, try m.quoted(link), model);
-    return (try l.blob(t.text, &.{}, .{ .gp = t.changed.gp, .sse = t.changed.sse, .ret = .{ .{ .ty = l.ptr, .loc = l.reg(0) }, .{} } }))[0];
+    return (try l.blob(t.text, &.{}, .{ .gp = t.changed.gp, .sse = t.changed.sse, .stack = t.stack, .ret = .{ .{ .ty = l.ptr, .loc = l.reg(0) }, .{} } }))[0];
 }
 
 fn member(l: *Lower, base: Ref, qt: QualType, record: QualType, index: u32) Error!LVal {
@@ -1985,7 +2205,7 @@ fn member(l: *Lower, base: Ref, qt: QualType, record: QualType, index: u32) Erro
             var ref = at(base, @intCast(start));
             const most = record.alignof(l.comp);
             if (most < n and (ref.loose == 0 or ref.loose > most)) ref.loose = @intCast(most);
-            return .{ .ref = ref, .qt = qt, .bits = .{ .shift = @intCast(first - start * 8), .width = width, .unit = .int(n) } };
+            return .{ .ref = ref, .qt = qt, .bits = .{ .shift = @intCast(if (l.isBig()) start * 8 + n * 8 - first - width else first - start * 8), .width = width, .unit = .int(n) } };
         }
     }
     return .{ .ref = at(base, @intCast(first / 8)), .qt = qt, .bits = .{ .shift = @intCast(first % 8), .width = width, .unit = .void } };
@@ -2089,7 +2309,7 @@ pub fn get(l: *Lower, x: LVal) Error!Value {
     const bytes = (b.shift + b.width + 7) / 8;
     for (0..bytes) |k| {
         const v = try l.conv(.zext, .i64, .i8, try l.load(.i8, at(x.ref, @intCast(k)), vol));
-        const to = @as(i64, @intCast(8 * k)) - b.shift;
+        const to = if (l.isBig()) @as(i64, b.shift + b.width) - @as(i64, @intCast(8 * (k + 1))) else @as(i64, @intCast(8 * k)) - b.shift;
         r = try l.bin(.@"or", .i64, r, if (to == 0) v else if (to > 0) try l.binc(.shl, .i64, v, to) else try l.binc(.shr, .i64, v, -to));
     }
     const spare = 64 - b.width;
@@ -2127,11 +2347,14 @@ pub fn set(l: *Lower, x: LVal, v: Value) Error!Value {
         const w = try l.resize(v.v, i, .i64);
         const bytes = (b.shift + b.width + 7) / 8;
         for (0..bytes) |k| {
-            const from = @as(i64, @intCast(8 * k)) - b.shift;
+            const big = l.isBig();
+            // The bits of the field behind this byte; below 0: of the byte behind the field.
+            const behind = @as(i64, b.shift + b.width) - @as(i64, @intCast(8 * (k + 1)));
+            const from = if (big) behind else @as(i64, @intCast(8 * k)) - b.shift;
             const part = if (from >= 0) try l.binc(.shr, .i64, w, from) else try l.binc(.shl, .i64, w, -from);
             const p = try l.conv(.trunc, .i8, .i64, part);
-            const lo: u32 = if (k == 0) b.shift else 0;
-            const hi: u32 = @min(8, b.shift + b.width - 8 * @as(u32, @intCast(k)));
+            const lo: u32 = if (big) @intCast(@max(0, -behind)) else if (k == 0) b.shift else 0;
+            const hi: u32 = if (big) (if (k == 0) 8 - b.shift else 8) else @min(8, b.shift + b.width - 8 * @as(u32, @intCast(k)));
             const mask = ((@as(u32, 1) << @intCast(hi)) - 1) & ~((@as(u32, 1) << @intCast(lo)) - 1);
             const r = at(x.ref, @intCast(k));
             if (mask == 0xff) {
