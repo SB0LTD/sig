@@ -99,8 +99,7 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
         },
         .arch = .{ .ppc = .{ .long = long, .float = conf.f } },
         .registers = &registers,
-        // The list of 32 bits has five parts that no code here fills in.
-        .va_list = if (long) .{ .kind = .pointer } else null,
+        .va_list = if (long) .{ .kind = .pointer } else .{ .kind = .powerpc, .max_align = 8 },
         // As zpm wants it. A jump cannot give the caller its table of contents back: only where
         // there is no other one.
         .tail = if (!long or (config.output_mode == .Exe and config.link_mode == .static)) ir.Loc.gp(t1) else null,
@@ -197,9 +196,17 @@ pub const Abi = struct {
             .gp = .{ .regs = &.{ 3, 4, 5, 6, 7, 8, 9, 10 }, .used = @min(s.gp, words) },
             .home = .stack,
         };
+        if (info.is_var_args and !x.long) out.va = .{
+            .stack = 8,
+            .named = s.stack,
+            .gp = .{ .regs = &.{ 3, 4, 5, 6, 7, 8, 9, 10 }, .used = @min(s.gp, words) },
+            .sse = if (x.float) .{ .regs = &.{ 1, 2, 3, 4, 5, 6, 7, 8 }, .used = s.fp } else .{},
+        };
         for (more, out.args[types.len..][0..more.len]) |ty, *o| {
             if (ty.hasRuntimeBits(zcu)) o.* = try x.place(b, ty, &s, c, false);
         }
+        // Whether any float is in a register, those with a name too.
+        if (info.is_var_args and !x.long) out.pop = if (s.fp != 0) 2 else 1;
         out.stack = if (!c or !x.long) s.stack else if (s.gp > words or info.is_var_args) 8 * @max(s.gp, words) else 0;
         out.stack_align = 8;
     }
@@ -229,7 +236,7 @@ pub const Abi = struct {
         if (!c) return x.own(b, ty, s);
         const zcu = b.cg.pt.zcu;
         if (ty.zigTypeTag(zcu) == .vector) return no("a vector in a function of the C convention");
-        return if (x.long) x.elfv2(b, ty, s, named) else x.sysv(b, ty, s, named);
+        return if (x.long) x.elfv2(b, ty, s, named) else x.sysv(b, ty, s);
     }
 
     /// The compiler's own convention.
@@ -331,7 +338,7 @@ pub const Abi = struct {
     }
 
     /// System V, 32 bits.
-    fn sysv(x: Abi, b: *front.Build, ty: Type, s: *State, named: bool) Error!front.Passed {
+    fn sysv(x: Abi, b: *front.Build, ty: Type, s: *State) Error!front.Passed {
         const size = b.tySize(ty);
         const float = ty.isRuntimeFloat();
         var r: front.Passed = .{ .extend = !float };
@@ -342,8 +349,6 @@ pub const Abi = struct {
             return r;
         }
         if (float and x.float and size >= 4) {
-            // A bit of the conditions would have to tell the function that there are some.
-            if (!named) return no("a float as a variable argument on 32 bits");
             const t: Ty = if (size == 4) .f32 else .f64;
             if (s.fp == words and size == 4) {
                 s.stack += 4;

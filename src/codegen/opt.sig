@@ -124,7 +124,7 @@ pub const Conv = struct {
     stack_align: u32 = 1,
     /// Variable arguments: this register tells the callee how many vector registers hold some.
     told: ?struct { loc: u32, n: u32 } = null,
-    /// Bytes of the stack arguments that the function takes off itself.
+    /// Bytes of the stack arguments that the function takes off itself; see `ir.Call.pop`.
     pop: u32 = 0,
     /// Of a function with variable arguments: where they are when it begins.
     va: ?VarArgs = null,
@@ -177,6 +177,10 @@ pub const VaList = struct {
         /// the caller's room for registers: r2 is 16 bytes into it, f0 128. Smaller arguments
         /// stand at the end of their 8 bytes.
         s390x,
+        /// PowerPC of 32 bits: how many general (of 8) and floating registers (of 8) are used up, a
+        /// byte each, the next argument on the stack, and where the function stored them: r3 to r10,
+        /// then f1 to f8. 64 bits are in an odd register and the next, structures anywhere.
+        powerpc,
     };
 };
 /// What a function with variable arguments finds, filled in by the processor's `convention`.
@@ -2581,6 +2585,16 @@ pub const Build = struct {
             for (gp[va.gp.used..va.gp.regs.len], va.gp.used..) |v, k| try b.store(b.ptr, at, va.stack + w * @as(i64, @intCast(k)), v);
             return;
         }
+        if (kind == .powerpc) {
+            // The caller says in a bit of the conditions whether there are floats. Storing what is
+            // none does no harm, and nobody reads it.
+            for (va.sse.regs[va.sse.used..], sse[va.sse.used..va.sse.regs.len]) |g, *v| v.* = try b.add(.{ .op = .param, .ty = .f64, .aux = ir.Loc.sse(g) });
+            b.va_area = try b.f.newSlot(@intCast(4 * va.gp.regs.len + 8 * va.sse.regs.len), 3);
+            const at = try b.slotAddr(b.va_area);
+            for (gp[va.gp.used..va.gp.regs.len], va.gp.used..) |v, k| try b.store(.i32, at, @intCast(4 * k), v);
+            for (sse[va.sse.used..va.sse.regs.len], va.sse.used..) |v, k| try b.store(.f64, at, @intCast(4 * va.gp.regs.len + 8 * k), v);
+            return;
+        }
         for (va.sse.regs[va.sse.used..], sse[va.sse.used..va.sse.regs.len]) |g, *v| v.* = try b.add(.{ .op = .param, .ty = .v2i64, .aux = ir.Loc.sse(g) });
         // x86-64: the caller says how many vector registers it used at most.
         const told = if (kind == .x86_64_sysv and va.sse.used < va.sse.regs.len) try b.add(.{ .op = .param, .ty = .i8, .aux = ir.Loc.gp(0) }) else none;
@@ -2611,7 +2625,7 @@ pub const Build = struct {
         if (fl.n != @as(usize, switch (kind) {
             .pointer => 1,
             .x86_64_sysv, .s390x => 4,
-            .aapcs64 => 5,
+            .aapcs64, .powerpc => 5,
         })) return no("list of variable arguments");
         if (b.va_given != none) return b.set(i, &.{b.va_given});
         const w = b.ptr.size();
@@ -2625,6 +2639,13 @@ pub const Build = struct {
         const gp: i64 = @intCast(8 * va.gp.regs.len);
         const sse: i64 = @intCast(16 * va.sse.regs.len);
         const at = try b.slotAddr(b.va_area);
+        if (kind == .powerpc) return b.set(i, &.{
+            try b.con(.i8, va.gp.used),
+            try b.con(.i8, va.sse.used),
+            try b.con(.i16, 0),
+            stack,
+            at,
+        });
         if (kind == .x86_64_sysv) return b.set(i, &.{
             try b.con(.i32, 8 * va.gp.used),
             try b.con(.i32, gp + 16 * va.sse.used),
@@ -2709,6 +2730,32 @@ pub const Build = struct {
             try b.goto(end);
             b.enter(end);
             p = try b.load(.i64, try b.slotAddr(s), 0);
+        } else if (kind == .powerpc) {
+            // An f64 in a register for it, two general registers, or one.
+            const float = sse != 0;
+            const pair = !float and size == 8;
+            const s = try b.f.newSlot(4, 2);
+            const in = try b.newBlock();
+            const over = try b.newBlock();
+            const end = try b.newBlock();
+            const which: i64 = @intFromBool(float);
+            var used = try b.resize(try b.load(.i8, at, which), .i8, false, .i32);
+            if (pair) {
+                used = try b.imm(.@"and", .i32, try b.imm(.add, .i32, used, 1), -2);
+                // Once two did not fit, the last one is not used either.
+                try b.store(.i8, at, which, try b.resize(used, .i32, false, .i8));
+            }
+            try b.branch(try b.cmp(.ult, .i32, used, try b.con(.i32, 8)), in, over, 2);
+            b.enter(in);
+            try b.store(.i8, at, which, try b.resize(try b.imm(.add, .i32, used, if (pair) 2 else 1), .i32, false, .i8));
+            const there = try b.bin(.add, .i32, try b.load(.i32, at, 8), try b.imm(.shl, .i32, used, if (float) 3 else 2));
+            try b.store(.i32, try b.slotAddr(s), 0, if (float) try b.plus(there, 4 * 8) else there);
+            try b.goto(end);
+            b.enter(over);
+            try b.store(.i32, try b.slotAddr(s), 0, try b.nextOnStack(at, 4, size, al));
+            try b.goto(end);
+            b.enter(end);
+            p = try b.load(.i32, try b.slotAddr(s), 0);
         } else if (stack) {
             p = try b.nextOnStack(at, if (kind == .aapcs64) 0 else 8, size, al);
         } else {
