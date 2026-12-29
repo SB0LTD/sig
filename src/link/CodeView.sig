@@ -47,6 +47,11 @@ inputs: std.ArrayList(Input) = .empty,
 wip: WipFunc = .{ .gpa = undefined },
 /// What the last flush made of types. The next one adds to it.
 kept: ?*Types = null,
+/// The checksums of source files, for the next flush.
+checksums: std.array_hash_map.Auto(Zcu.File.Index, Checksum) = .empty,
+
+const Checksum = struct { stat: @FieldType(Zcu.File, "stat"), sum: [Sha256.digest_length]u8 };
+const Sha256 = std.crypto.hash.sha2.Sha256;
 
 /// A function that is in the output.
 const Func = struct {
@@ -123,6 +128,7 @@ pub fn deinit(codeview: *CodeView) void {
     }
     codeview.inputs.deinit(gpa);
     codeview.wip.deinit();
+    codeview.checksums.deinit(gpa);
     if (have_pdb) codeview.dropTypes();
 }
 
@@ -966,10 +972,58 @@ const Builder = struct {
         if (!gop.found_existing) {
             gop.value_ptr.* = @intCast(b.checksums.items.len);
             const name = try b.addName(try file.path.toAbsolute(&zcu.comp.dirs, b.arena));
-            try b.append(&b.checksums, cv.checksum_entry, cv.fileChecksum, .{ name, .none, "" });
+            if (try b.checksumOf(resolved.file)) |sum|
+                try b.append(&b.checksums, cv.checksum_entry + sum.len, cv.fileChecksum, .{ name, .sha256, @as([]const u8, &sum) })
+            else
+                try b.append(&b.checksums, cv.checksum_entry, cv.fileChecksum, .{ name, .none, "" });
             try b.file_names.append(b.gpa, name);
         }
         return .{ .file = gop.value_ptr.*, .line = zir.getDeclaration(resolved.inst).src_line + 1 };
+    }
+
+    /// By it a debugger knows whether it shows the source that was compiled. Null: the file is not
+    /// that any more. The source is often not in memory, because its ZIR came from the cache; then
+    /// it is read, so that the output is the same either way.
+    fn checksumOf(b: *Builder, index: Zcu.File.Index) WriteError!?[Sha256.digest_length]u8 {
+        const zcu = b.zcu.?;
+        const io = zcu.comp.io;
+        const file = zcu.fileByIndex(index);
+        var sum: [Sha256.digest_length]u8 = undefined;
+        if (file.is_builtin) {
+            Sha256.hash(file.source orelse return null, &sum, .{});
+            return sum;
+        }
+        const all = &b.codeview.checksums;
+        if (all.get(index)) |known| if (sameFile(known.stat, file.stat)) return known.sum;
+        if (file.source) |source| {
+            Sha256.hash(source, &sum, .{});
+        } else {
+            const source = readSource(b.gpa, io, zcu, file) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled => |e| return e,
+                else => return null,
+            };
+            defer b.gpa.free(source);
+            Sha256.hash(source, &sum, .{});
+        }
+        try all.put(b.codeview.gpa, index, .{ .stat = file.stat, .sum = sum });
+        return sum;
+    }
+    fn sameFile(x: @FieldType(Zcu.File, "stat"), y: @FieldType(Zcu.File, "stat")) bool {
+        return x.size == y.size and x.inode == y.inode and x.mtime.nanoseconds == y.mtime.nanoseconds;
+    }
+    fn readSource(gpa: Allocator, io: Io, zcu: *const Zcu, file: *const Zcu.File) ![]u8 {
+        const dir, const sub_path = file.path.openInfo(&zcu.comp.dirs);
+        const opened = try dir.openFile(io, sub_path, .{});
+        defer opened.close(io);
+        if (!sameFile(.init(try opened.stat(io)), file.stat)) return error.FileChanged;
+        const source = try gpa.alloc(u8, @intCast(file.stat.size));
+        errdefer gpa.free(source);
+        var file_reader = opened.reader(io, &.{});
+        file_reader.interface.readSliceAll(source) catch |err| return switch (err) {
+            error.ReadFailed => file_reader.err.?,
+            error.EndOfStream => error.FileChanged,
+        };
+        return source;
     }
 
     fn function(b: *Builder, nav_index: InternPool.Nav.Index, func: *const Func, si: Coff.Symbol.Index, where: Place) WriteError!void {
