@@ -65,7 +65,8 @@ pub fn main(init: std.process.Init.Minimal) void {
 
     if (builtin.fuzz) {
         const cache_dir = opt_cache_dir orelse @panic("missing --cache-dir=[path] argument");
-        fuzz_abi.fuzzer_init(.fromSlice(cache_dir));
+        const points = builtin.fuzz_points;
+        fuzz_abi.fuzzer_init(.fromSlice(cache_dir), points.ptr, points.len);
     }
 
     if (listen) {

@@ -53,7 +53,7 @@ pub fn failure(target: *const std.Target) Failure {
 
 /// Whether `name`, a symbol that code generation refers to by name only, is a variable.
 pub fn isVariable(name: []const u8) bool {
-    for ([_][]const u8{ "__stack_chk_guard", "__guard_local", "__security_cookie" }) |variable| {
+    for ([_][]const u8{ "__stack_chk_guard", "__guard_local", "__security_cookie", @import("coverage.sig").counters_name }) |variable| {
         if (std.mem.eql(u8, name, variable)) return true;
     }
     return false;

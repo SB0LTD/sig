@@ -2110,6 +2110,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
 
                 .test_filters = options.test_filters,
                 .test_functions = .empty,
+                .fuzz_points = .empty,
 
                 .global_assembly = .empty,
 
@@ -3047,6 +3048,8 @@ pub fn update(comp: *Compilation, main_progress_node: std.Progress.Node) UpdateE
                 // at which point we must populate it with the list of test functions that
                 // have been discovered and not filtered out.
                 try pt.populateTestFunctions();
+                // In the same way, now that all machine code has been written.
+                if (comp.config.any_fuzz and zcu.llvm_object == null) try pt.populateFuzzPoints();
             }
 
             link.updateErrorData(pt);

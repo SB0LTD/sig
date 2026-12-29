@@ -47,6 +47,9 @@ stack_size: u24,
 /// The instructions that compute where the stack protector keeps its value; `layout` knows it.
 stack_guard_labels: [2]u32,
 stack_guard_labels_len: usize,
+/// Whether to count for `-ffuzz`, and where that is done: see `Mir.coverage`.
+counts: bool,
+coverage: std.ArrayList(u32),
 /// The stack slot of the value that `defAddr` is loading from memory right now. If a part of it must
 /// leave its register meanwhile, that part is read again from this slot and not from a new one.
 returned_slot: ?struct { vi: Value.Index, slot: Value.Indirect },
@@ -145,6 +148,8 @@ pub fn forTypes(pt: Zcu.PerThread, air: *const Air, nav: InternPool.Nav.Index, t
         .stack_size = 0,
         .stack_guard_labels = undefined,
         .stack_guard_labels_len = 0,
+        .counts = false,
+        .coverage = .empty,
         .returned_slot = null,
         .stack_align = .@"16",
 
@@ -171,6 +176,7 @@ pub fn deinit(isel: *Select) void {
     isel.uav_relocs.deinit(gpa);
     isel.lazy_relocs.deinit(gpa);
     isel.global_relocs.deinit(gpa);
+    isel.coverage.deinit(gpa);
     isel.literal_relocs.deinit(gpa);
     isel.owned_reloc_names.deinit(gpa);
 
@@ -5685,9 +5691,11 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
             const cond_br = isel.air.unwrapCondBr(air.inst_index);
 
             try isel.body(cond_br.then_body);
+            if (cond_br.branch_hints.then_cov == .poi) try isel.branchCoveragePoint();
             const else_label = isel.instructions.items.len;
             const else_live_registers = isel.live_registers;
             try isel.body(cond_br.else_body);
+            if (cond_br.branch_hints.else_cov == .poi) try isel.branchCoveragePoint();
             try isel.merge(&else_live_registers, .{});
 
             const cond_vi = try isel.use(cond_br.condition);
@@ -6011,6 +6019,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
             const cont_label = isel.instructions.items.len;
             const cont_live_registers = isel.live_registers;
             try isel.body(unwrapped_try.else_body);
+            try isel.branchCoveragePoint();
             try isel.merge(&cont_live_registers, .{});
 
             var error_set_part_it = error_union_vi.field(
@@ -6050,6 +6059,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
             const cont_label = isel.instructions.items.len;
             const cont_live_registers = isel.live_registers;
             try isel.body(unwrapped_try.else_body);
+            try isel.branchCoveragePoint();
             try isel.merge(&cont_live_registers, .{});
 
             const error_set_ra = try isel.allocIntReg();
@@ -9391,6 +9401,27 @@ pub fn verify(isel: *Select, check_values: bool) void {
 ///    5. variable incoming vr argument count >= 2: multiple of 16 of at most 1008 bytes
 ///    6. variable incoming vr argument count >= 1: at most 255 bytes
 ///    7. have frame record: multiple of 8 of at most 504 bytes
+/// Counts that this place has been reached, in front of what has been emitted. Another thread that
+/// counts for the same place at the same time can make one of the two get lost.
+pub fn coveragePoint(isel: *Select, address: Register, count: Register) !void {
+    try isel.coverage.append(isel.pt.zcu.gpa, @intCast(isel.instructions.items.len));
+    try isel.emit(.strb(count.w(), .{ .base = address.x() }));
+    try isel.emit(.add(count.w(), count.w(), .{ .immediate = 1 }));
+    try isel.emit(.ldrb(count.w(), .{ .base = address.x() }));
+    // `Mir.emit` adds the relocations.
+    try isel.emit(.add(address.x(), address.x(), .{ .immediate = 0 }));
+    try isel.emit(.adrp(address.x(), 0));
+}
+
+fn branchCoveragePoint(isel: *Select) !void {
+    if (!isel.counts) return;
+    const address = try isel.allocIntReg();
+    defer isel.freeReg(address);
+    const count = try isel.allocIntReg();
+    defer isel.freeReg(count);
+    try isel.coveragePoint(address.x(), count.x());
+}
+
 /// `ip1 = value of the stack protector`. Like the other functions this one emits backward.
 fn loadStackGuard(isel: *Select) !void {
     switch (stack_protector.guard(isel.target)) {

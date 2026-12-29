@@ -166,7 +166,7 @@ const Executable = struct {
         return map;
     }
 
-    pub fn init(cache_dir_path: []const u8) Executable {
+    pub fn init(cache_dir_path: []const u8, points: []const usize) Executable {
         var self: Executable = undefined;
 
         const cache_dir = Io.Dir.cwd().createDirPathOpen(io, cache_dir_path, .{}) catch |e|
@@ -187,7 +187,7 @@ const Executable = struct {
             else => @compileError("unsupported fuzzing object format '" ++ @tagName(ofmt) ++ "'"),
         };
 
-        self.pc_counters = blk: {
+        self.pc_counters = if (points.len != 0) fuzzer_pc_counters[0..points.len] else blk: {
             const pc_counters_start_name = section_start_prefix ++ "__sancov_cntrs";
             const pc_counters_start = @extern([*]u8, .{
                 .name = pc_counters_start_name,
@@ -203,7 +203,7 @@ const Executable = struct {
             break :blk pc_counters_start[0 .. pc_counters_end - pc_counters_start];
         };
 
-        const pcs = blk: {
+        const pcs = if (points.len != 0) points else blk: {
             const pcs_start_name = section_start_prefix ++ "__sancov_pcs1";
             const pcs_start = @extern([*]usize, .{
                 .name = pcs_start_name,
@@ -2172,8 +2172,12 @@ const Fuzzer = struct {
     }
 };
 
-export fn fuzzer_init(cache_dir_path: abi.Slice) void {
-    exec = .init(cache_dir_path.toSlice());
+/// Code generated without LLVM counts here: src/codegen/coverage.sig in the compiler, which also has
+/// the length.
+export var fuzzer_pc_counters: [1 << 22]u8 = @splat(0);
+
+export fn fuzzer_init(cache_dir_path: abi.Slice, points: [*]const *const anyopaque, points_len: usize) void {
+    exec = .init(cache_dir_path.toSlice(), @ptrCast(points[0..points_len]));
 }
 
 export fn fuzzer_coverage() abi.Coverage {

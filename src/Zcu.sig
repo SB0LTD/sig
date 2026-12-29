@@ -320,6 +320,8 @@ resolved_references: ?std.array_hash_map.Auto(AnalUnit, ?ResolvedReference),
 
 test_filters: []const []const u8,
 test_functions: std.array_hash_map.Auto(InternPool.Nav.Index, void),
+/// What `-ffuzz` counts, without LLVM. Allocated into `gpa`.
+fuzz_points: std.ArrayList(@import("codegen/coverage.sig").Point),
 
 global_assembly: std.array_hash_map.Auto(AnalUnit, []u8),
 
@@ -3146,6 +3148,7 @@ pub fn deinit(zcu: *Zcu) void {
         if (zcu.resolved_references) |*r| r.deinit(gpa);
 
         zcu.test_functions.deinit(gpa);
+        zcu.fuzz_points.deinit(gpa);
 
         for (zcu.global_assembly.values()) |s| gpa.free(s);
         zcu.global_assembly.deinit(gpa);

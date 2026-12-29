@@ -7,6 +7,8 @@ uav_relocs: []const Reloc.Uav,
 lazy_relocs: []const Reloc.Lazy,
 global_relocs: []const Reloc.Global,
 literal_relocs: []const Reloc.Literal,
+/// The labels of the instructions that count for `-ffuzz`, the last instruction first.
+coverage: []const u32 = &.{},
 /// Heap-owned name strings referenced by some `global_relocs` (inline-asm
 /// symbol branches / symbol-address materializations). Freed by `deinit`.
 /// Other `global_relocs` names are static string literals and are not owned.
@@ -53,6 +55,7 @@ pub fn deinit(mir: *Mir, gpa: std.mem.Allocator) void {
     gpa.free(mir.lazy_relocs);
     gpa.free(mir.global_relocs);
     gpa.free(mir.literal_relocs);
+    gpa.free(mir.coverage);
     for (mir.owned_reloc_names) |name| gpa.free(std.mem.span(name));
     gpa.free(mir.owned_reloc_names);
     mir.* = undefined;
@@ -148,21 +151,32 @@ pub fn emit(
         lf,
         zcu,
         atom_index,
-        if (lf.cast(.elf)) |ef|
-            @fromBackingInt(@intCast(try ef.getGlobalSymbol(std.mem.span(global_reloc.name), null)))
-        else if (lf.cast(.macho)) |mf|
-            @fromBackingInt(@intCast(try mf.getGlobalSymbol(std.mem.span(global_reloc.name), null)))
-        else if (lf.cast(.sb0)) |sb0|
-            try sb0.getGlobalSymbol(std.mem.span(global_reloc.name), null)
-        else if (lf.cast(.coff)) |coff|
-            @bitCast(try coff.globalSymbol(.{ .name = std.mem.span(global_reloc.name) }))
-        else
-            return zcu.codegenFail(func.owner_nav, "external symbols unimplemented for {t}", .{lf.tag}),
+        try globalSymbol(lf, zcu, func.owner_nav, std.mem.span(global_reloc.name)),
         mir.body[global_reloc.reloc.label],
         body_end - Instruction.size * (1 + global_reloc.reloc.label),
         global_reloc.reloc.addend,
         if (global_reloc.indirect) .got_load else .direct,
     );
+    const coverage_base = zcu.fuzz_points.items.len;
+    for (0..mir.coverage.len) |number| {
+        // `adrp`, `add`, then the counting
+        const label = mir.coverage[mir.coverage.len - 1 - number];
+        const counters = try globalSymbol(lf, zcu, func.owner_nav, codegen_coverage.counters_name);
+        for ([_]u32{ label + 4, label + 3 }) |address_label| try emitReloc(
+            lf,
+            zcu,
+            atom_index,
+            counters,
+            mir.body[address_label],
+            body_end - Instruction.size * (1 + address_label),
+            coverage_base + number,
+            .direct,
+        );
+        codegen_coverage.add(zcu, func.owner_nav, body_end - Instruction.size * label) catch |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            error.TooManyPoints => return zcu.codegenFail(func.owner_nav, "too much code for the counters of the fuzzer", .{}),
+        };
+    }
     const literal_reloc_offset: i19 = @intCast(mir.epilogue.len + literals_align_gap);
     for (mir.literal_relocs) |literal_reloc| {
         var instruction = mir.body[literal_reloc.label];
@@ -171,6 +185,19 @@ pub fn emit(
             w.buffered()[body_end - Instruction.size * (1 + literal_reloc.label) ..][0..Instruction.size],
         );
     }
+}
+
+fn globalSymbol(lf: *link.File, zcu: *Zcu, owner_nav: InternPool.Nav.Index, name: [:0]const u8) !link.File.SymbolId {
+    return if (lf.cast(.elf)) |ef|
+        @fromBackingInt(@intCast(try ef.getGlobalSymbol(name, null)))
+    else if (lf.cast(.macho)) |mf|
+        @fromBackingInt(@intCast(try mf.getGlobalSymbol(name, null)))
+    else if (lf.cast(.sb0)) |sb0|
+        try sb0.getGlobalSymbol(name, null)
+    else if (lf.cast(.coff)) |coff|
+        @bitCast(try coff.globalSymbol(.{ .name = name }))
+    else
+        return zcu.codegenFail(owner_nav, "external symbols unimplemented for {t}", .{lf.tag});
 }
 
 fn navSymbol(lf: *link.File, ip: *const InternPool, nav: InternPool.Nav.Index, instruction: Instruction) !link.File.SymbolId {
@@ -479,6 +506,7 @@ const Instruction = @import("encoding.sig").Instruction;
 const InternPool = @import("../../InternPool.sig");
 const link = @import("../../link.sig");
 const Mir = @This();
+const codegen_coverage = @import("../coverage.sig");
 const std = @import("std");
 const target_util = @import("../../target.sig");
 const Zcu = @import("../../Zcu.sig");

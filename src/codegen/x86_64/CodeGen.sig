@@ -23,6 +23,7 @@ const abi = @import("abi.sig");
 const bits = @import("bits.sig");
 const encoder = @import("encoder.sig");
 const stack_protector = @import("../stack_protector.sig");
+const codegen_coverage = @import("../coverage.sig");
 
 const Condition = bits.Condition;
 const Immediate = bits.Immediate;
@@ -130,6 +131,9 @@ mir_strings: std.HashMapUnmanaged(
 ) = .empty,
 mir_locals: std.ArrayList(Mir.Local) = .empty,
 mir_table: std.ArrayList(Mir.Inst.Index) = .empty,
+mir_coverage: std.ArrayList(Mir.Inst.Index) = .empty,
+/// Whether to count for `-ffuzz`.
+coverage: bool = false,
 
 /// The value is an offset into the `Function` `code` from the beginning.
 /// To perform the reloc, write 32-bit signed little-endian integer
@@ -1037,6 +1041,7 @@ pub fn generate(
         function.mir_locals.deinit(gpa);
         function.mir_extra.deinit(gpa);
         function.mir_table.deinit(gpa);
+        function.mir_coverage.deinit(gpa);
     }
     try function.inst_tracking.ensureTotalCapacity(gpa, Temp.Index.max);
     for (0..Temp.Index.max) |temp_index| {
@@ -1057,6 +1062,7 @@ pub fn generate(
     );
 
     const fn_info = zcu.typeToFunc(fn_type).?;
+    function.coverage = codegen_coverage.enabled(mod, &func, fn_info.cc, ip);
     var call_info = try function.resolveCallingConventionValues(fn_info, &.{}, .args_frame);
     defer call_info.deinit(&function);
 
@@ -1113,6 +1119,7 @@ pub fn generate(
     try function.mir_string_bytes.shrinkToLen(gpa);
     try function.mir_locals.shrinkToLen(gpa);
     try function.mir_table.shrinkToLen(gpa);
+    try function.mir_coverage.shrinkToLen(gpa);
 
     return .{
         .instructions = function.mir_instructions.toOwnedSlice(),
@@ -1120,6 +1127,7 @@ pub fn generate(
         .string_bytes = function.mir_string_bytes.toOwnedSliceAssert(),
         .locals = function.mir_locals.toOwnedSliceAssert(),
         .table = function.mir_table.toOwnedSliceAssert(),
+        .coverage = function.mir_coverage.toOwnedSliceAssert(),
         .frame_locs = function.frame_locs.toOwnedSlice(),
     };
 }
@@ -1169,6 +1177,7 @@ pub fn generateLazy(
         function.mir_locals.deinit(gpa);
         function.mir_extra.deinit(gpa);
         function.mir_table.deinit(gpa);
+        function.mir_coverage.deinit(gpa);
     }
     try function.inst_tracking.ensureTotalCapacity(gpa, Temp.Index.max);
     for (0..Temp.Index.max) |temp_index| {
@@ -2453,7 +2462,24 @@ fn genMainBody(
         if (fn_info.is_var_args) try cg.asmPseudo(.pseudo_dbg_var_args_none);
     }
 
+    try cg.coveragePoint();
     try cg.genBody(main_body[air_arg_count..]);
+}
+
+/// Counts that this place has been reached.
+fn coveragePoint(cg: *CodeGen) InnerError!void {
+    if (!cg.coverage) return;
+    try cg.spillEflagsIfOccupied();
+    const counters = (try cg.register_manager.allocReg(null, abi.RegisterClass.gp)).to64();
+    try cg.asmRegisterMemory(.{ ._, .lea }, counters, .{
+        .base = .{ .extern_func = try cg.addString(codegen_coverage.counters_name) },
+    });
+    const number = cg.mir_coverage.items.len;
+    try cg.mir_coverage.append(cg.gpa, @intCast(cg.mir_instructions.len));
+    try cg.asmMemoryImmediate(.{ .@"lock _", .add }, .{
+        .base = .{ .reg = counters },
+        .mod = .{ .rm = .{ .size = .byte, .disp = @intCast(number) } },
+    }, .u(1));
 }
 
 fn checkInvariantsAfterAirInst(cg: *CodeGen) void {
@@ -178355,6 +178381,7 @@ fn genTry(
     const state = try self.saveState();
 
     for (liveness_cond_br.else_deaths) |death| try self.processDeath(death, .{});
+    try self.coveragePoint();
     try self.genBodyBlock(body);
     try self.restoreState(state, &.{}, .{
         .emit_instructions = false,
@@ -178427,6 +178454,7 @@ fn airCondBr(self: *CodeGen, inst: Air.Inst.Index) !void {
     const reloc = try self.genCondBrMir(cond_ty, cond);
 
     for (liveness_cond_br.then_deaths) |death| try self.processDeath(death, .{});
+    if (cond_br.branch_hints.then_cov == .poi) try self.coveragePoint();
     try self.genBodyBlock(then_body);
     try self.restoreState(state, &.{}, .{
         .emit_instructions = false,
@@ -178438,6 +178466,7 @@ fn airCondBr(self: *CodeGen, inst: Air.Inst.Index) !void {
     if (reloc) |r| self.performReloc(r);
 
     for (liveness_cond_br.else_deaths) |death| try self.processDeath(death, .{});
+    if (cond_br.branch_hints.else_cov == .poi) try self.coveragePoint();
     try self.genBodyBlock(else_body);
     try self.restoreState(state, &.{}, .{
         .emit_instructions = false,

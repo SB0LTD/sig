@@ -296,6 +296,7 @@ pub fn append(opts: @This(), gpa: Allocator, buffer: *std.ArrayList(u8)) Allocat
     if (opts.is_test) {
         try buffer.appendSlice(gpa,
             \\pub var test_functions: []const std.lang.TestFn = &.{}; // overwritten later
+            \\pub var fuzz_points: []const *const anyopaque = &.{}; // overwritten later, without LLVM
             \\
         );
     }
