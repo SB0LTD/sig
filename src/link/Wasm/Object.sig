@@ -586,26 +586,6 @@ pub fn parse(
 
                         const sym = &ss.symbol_table.items[index];
 
-                        // Code compiled with -fPIC works only with the tables of addresses that a
-                        // dynamic library has.
-                        const pic = switch (tag) {
-                            .memory_addr_rel_sleb,
-                            .memory_addr_rel_sleb64,
-                            .table_index_rel_sleb,
-                            .table_index_rel_sleb64,
-                            => !is_relocatable,
-                            .global_index_leb, .global_index_i32 => switch (sym.pointee) {
-                                .global, .global_import => false,
-                                else => true,
-                            },
-                            else => false,
-                        };
-                        if (pic) return diags.failParse(
-                            path,
-                            "position-independent WebAssembly code is not supported (relocation {t}); compile without -fPIC",
-                            .{tag},
-                        );
-
                         // Where code and sections end up is known only after both are written, and
                         // only custom sections are written later than that.
                         switch (tag) {
@@ -708,6 +688,29 @@ pub fn parse(
                                 });
                             },
                             .global_index_leb, .global_index_i32 => {
+                                const got_entry: ?Wasm.GotEntry = switch (sym.pointee) {
+                                    .data => |i| Wasm.GotEntry.initData(i),
+                                    .function => |i| Wasm.GotEntry.initFunction(i),
+                                    .data_import => .{
+                                        .kind = .data_import,
+                                        .value = @backingInt(sym.name.unwrap().?),
+                                    },
+                                    .function_import => .{
+                                        .kind = .function_import,
+                                        .value = @backingInt(sym.name.unwrap().?),
+                                    },
+                                    else => null,
+                                };
+                                if (got_entry) |entry| {
+                                    const gop = try wasm.got.getOrPut(gpa, entry);
+                                    wasm.object_relocations.appendAssumeCapacity(.{
+                                        .tag = if (tag == .global_index_leb) .got_index_leb else .got_index_i32,
+                                        .offset = offset,
+                                        .pointee = .{ .got = @fromBackingInt(@intCast(gop.index)) },
+                                        .addend = undefined,
+                                    });
+                                    continue;
+                                }
                                 wasm.object_relocations.appendAssumeCapacity(switch (sym.pointee) {
                                     .global => .{
                                         .tag = .fromType(tag),

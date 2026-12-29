@@ -145,6 +145,8 @@ const DataSymbolIndex = enum(u32) {
 
 /// Index into `indirect_function_table`.
 const IndirectFunctionTableIndex = enum(u32) {
+    /// What refers only weakly to a function that is defined nowhere has a null pointer.
+    null = std.math.maxInt(u32),
     _,
 
     fn fromObjectFunctionHandlingWeak(wasm: *const Wasm, index: Wasm.ObjectFunctionIndex) IndirectFunctionTableIndex {
@@ -152,6 +154,7 @@ const IndirectFunctionTableIndex = enum(u32) {
     }
 
     fn fromSymbolName(wasm: *const Wasm, name: String) IndirectFunctionTableIndex {
+        if (isUndefinedWeak(wasm, name)) return .null;
         return fromOutputFunctionIndex(&wasm.flush_buffer, .fromSymbolName(wasm, name));
     }
 
@@ -164,7 +167,12 @@ const IndirectFunctionTableIndex = enum(u32) {
     }
 
     fn toAbi(i: IndirectFunctionTableIndex) u32 {
-        return @backingInt(i) + 1;
+        return if (i == .null) 0 else @backingInt(i) + 1;
+    }
+
+    fn isUndefinedWeak(wasm: *const Wasm, name: String) bool {
+        const import = wasm.object_function_imports.getPtr(name) orelse return false;
+        return import.resolution.unpack(wasm) == .undefined_weak;
     }
 };
 
@@ -203,6 +211,8 @@ const Relocation = struct {
     offset: u32,
     pointee: Pointee,
     addend: i32,
+    /// Whether a global relocation is for a global, or for the one that holds the address of a symbol.
+    global_kind: enum { global, got_data, got_function } = .global,
 
     const Pointee = union {
         data: DataSymbolIndex,
@@ -301,8 +311,12 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                 if (wasm.object_function_imports.getIndex(symbol_name)) |import_index_usize| {
                     const import_index: Wasm.FunctionImport.Index = @fromBackingInt(@intCast(import_index_usize));
                     try wasm.markFunctionImport(symbol_name, import_index.value(wasm), import_index);
-                    f.function_imports.swapRemoveAt(i);
-                    continue;
+                    if (import_index.value(wasm).resolution != .unresolved) {
+                        f.function_imports.swapRemoveAt(i);
+                        continue;
+                    }
+                    // An object needs it as well, and nothing has it so far.
+                    f.function_imports.values()[i] = .fromObject(import_index, wasm);
                 }
                 i += 1;
             }
@@ -315,8 +329,11 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                 if (wasm.object_data_imports.getIndex(symbol_name)) |import_index_usize| {
                     const import_index: Wasm.ObjectDataImport.Index = @fromBackingInt(@intCast(import_index_usize));
                     try wasm.markDataImport(symbol_name, import_index.value(wasm), import_index);
-                    f.data_imports.swapRemoveAt(i);
-                    continue;
+                    if (import_index.value(wasm).resolution != .unresolved) {
+                        f.data_imports.swapRemoveAt(i);
+                        continue;
+                    }
+                    f.data_imports.values()[i] = .fromObject(import_index, wasm);
                 }
                 i += 1;
             }
@@ -547,6 +564,8 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         }
     }
 
+    if (!is_obj) try resolveUndefinedWeak(f, wasm);
+
     if (!allow_undefined) {
         for (f.function_imports.keys(), f.function_imports.values()) |name, function_import_id| {
             if (function_import_id.undefinedAllowed(wasm)) continue;
@@ -580,10 +599,12 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     // This one goes first so the indexes can be stable for MIR lowering.
     for (wasm.zcu_indirect_function_set.keys()) |nav_index|
         f.indirect_function_table.putAssumeCapacity(.fromIpNav(wasm, nav_index), {});
-    for (wasm.object_indirect_function_import_set.keys()) |symbol_name|
+    for (wasm.object_indirect_function_import_set.keys()) |symbol_name| {
+        if (IndirectFunctionTableIndex.isUndefinedWeak(wasm, symbol_name)) continue;
         f.indirect_function_table.putAssumeCapacity(.fromSymbolName(wasm, symbol_name), {});
+    }
     for (wasm.object_indirect_function_set.keys()) |object_function_index|
-        f.indirect_function_table.putAssumeCapacity(.fromObjectFunction(wasm, object_function_index), {});
+        f.indirect_function_table.putAssumeCapacity(.fromObjectFunctionHandlingWeak(wasm, object_function_index), {});
 
     try f.sorted_init_funcs.ensureUnusedCapacity(gpa, wasm.object_init_funcs.items.len);
     for (wasm.object_init_funcs.items) |init_func| {
@@ -769,7 +790,9 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     const virtual_addrs = &f.virtual_addrs;
     virtual_addrs.* = .{
         .global_base = undefined,
+        .stack_low = undefined,
         .stack_pointer = undefined,
+        .data_end = undefined,
         .heap_base = undefined,
         .heap_end = undefined,
         .wasm_first_page_end = page_size,
@@ -783,6 +806,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
 
     if (place_stack_first and !is_obj) {
         memory_ptr = stack_alignment.forward(memory_ptr);
+        virtual_addrs.stack_low = @intCast(memory_ptr);
         memory_ptr += wasm.base.stack_size;
         virtual_addrs.stack_pointer = @intCast(memory_ptr);
     }
@@ -863,8 +887,11 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         memory_ptr += 4;
     }
 
+    virtual_addrs.data_end = @intCast(memory_ptr);
+
     if (!place_stack_first and !is_obj) {
         memory_ptr = stack_alignment.forward(memory_ptr);
+        virtual_addrs.stack_low = @intCast(memory_ptr);
         memory_ptr += wasm.base.stack_size;
         virtual_addrs.stack_pointer = @intCast(memory_ptr);
     }
@@ -916,12 +943,16 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     if (shared_memory) wasm.memories.limits.flags.is_shared = true;
     f.memory_layout_finished = true;
 
+    var any_tls_got = false;
+    if (!is_obj and shared_memory) for (wasm.globals.keys()) |global| switch (global.unpack(wasm)) {
+        .got => |i| any_tls_got = any_tls_got or i.isTls(wasm),
+        else => {},
+    };
+
     // When we have TLS GOT entries and shared memory is enabled, we must
     // perform runtime relocations or else we don't create the function.
     if (!is_obj and shared_memory and virtual_addrs.tls_base != null) {
-        // This logic that checks `any_tls_relocs` is missing the part where it
-        // also notices threadlocal globals from Zcu code.
-        if (wasm.any_tls_relocs) try wasm.addFunction(.__wasm_apply_global_tls_relocs, &.{}, &.{});
+        if (any_tls_got) try wasm.addFunction(.__wasm_apply_global_tls_relocs, &.{}, &.{});
         try wasm.addFunction(.__wasm_init_tls, &.{.i32}, &.{});
         try wasm.globals.ensureUnusedCapacity(gpa, 3);
         wasm.globals.putAssumeCapacity(.__tls_base, {});
@@ -1141,6 +1172,16 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                 .__tls_align => try appendGlobal(gpa, binary_bytes, 0, @intCast(virtual_addrs.tls_align.toByteUnits() orelse 1), is64),
                 .__tls_base => try appendGlobal(gpa, binary_bytes, 1, virtual_addrs.tls_base orelse 0, is64),
                 .__tls_size => try appendGlobal(gpa, binary_bytes, 0, virtual_addrs.tls_size orelse 0, is64),
+                .__memory_base => try appendGlobal(gpa, binary_bytes, 0, 0, is64),
+                .__table_base => try appendGlobal(gpa, binary_bytes, 0, 1, is64),
+                // A thread-local variable has the address that it has in the first thread.
+                .got => |i| try appendGlobal(
+                    gpa,
+                    binary_bytes,
+                    @intFromBool(shared_memory and i.isTls(wasm)),
+                    gotValue(wasm, i),
+                    is64,
+                ),
                 .object_global => |i| {
                     const global = i.ptr(wasm);
                     try binary_bytes.appendSlice(gpa, &.{
@@ -1273,7 +1314,17 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         try f.function_offsets.appendNTimes(gpa, no_offset, wasm.functions.entries.len);
         for (wasm.functions.keys(), f.function_offsets.items) |resolution, *code_offset| switch (resolution.unpack(wasm)) {
             .unresolved => unreachable,
-            .__wasm_apply_global_tls_relocs => @panic("TODO lower __wasm_apply_global_tls_relocs"),
+            .__wasm_apply_global_tls_relocs => {
+                const code_start = try reserveSize(gpa, binary_bytes);
+                defer replaceSize(binary_bytes, code_start);
+                try emitApplyGlobalTlsRelocsFunction(wasm, binary_bytes, is64);
+            },
+            .undefined_weak => try binary_bytes.appendSlice(gpa, &.{
+                3, // size
+                0, // no locals
+                @backingInt(std.wasm.Opcode.@"unreachable"),
+                @backingInt(std.wasm.Opcode.end),
+            }),
             .__wasm_call_ctors => {
                 const code_start = try reserveSize(gpa, binary_bytes);
                 defer replaceSize(binary_bytes, code_start);
@@ -1914,9 +1965,50 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     };
 }
 
+/// Weak references may stay without a definition.
+fn resolveUndefinedWeak(f: *Flush, wasm: *Wasm) !void {
+    const gpa = wasm.base.comp.gpa;
+    var i: usize = 0;
+    while (i < f.function_imports.entries.len) {
+        switch (f.function_imports.values()[i].unpack(wasm)) {
+            .zcu_import => {},
+            .object_function_import => |index| if (index.value(wasm).flags.binding == .weak) {
+                const resolution: Wasm.FunctionImport.Resolution = .pack(wasm, .{ .undefined_weak = index });
+                try wasm.functions.put(gpa, resolution, {});
+                index.value(wasm).resolution = resolution;
+                f.function_imports.swapRemoveAt(i);
+                continue;
+            },
+        }
+        i += 1;
+    }
+    i = 0;
+    while (i < f.data_imports.entries.len) {
+        const is_defined = switch (f.data_imports.values()[i].unpack(wasm)) {
+            // `Wasm.navAddr` knows both.
+            .zcu_import => |index| wasm.syntheticData(f.data_imports.keys()[i]) != null or
+                index.flags(wasm).binding == .weak,
+            .object_data_import => |index| weak: {
+                if (index.value(wasm).flags.binding != .weak) break :weak false;
+                index.value(wasm).resolution = .__undefined_weak;
+                break :weak true;
+            },
+        };
+        if (is_defined) {
+            f.data_imports.swapRemoveAt(i);
+        } else {
+            i += 1;
+        }
+    }
+}
+
 const VirtualAddrs = struct {
     global_base: u32,
+    /// The lowest address of the stack.
+    stack_low: u32,
     stack_pointer: u32,
+    /// The end of all data, the zero-initialized one included.
+    data_end: u32,
     heap_base: u32,
     heap_end: u32,
     wasm_first_page_end: u32,
@@ -2636,7 +2728,11 @@ fn emitRelocSection(
                 try appendLeb128(gpa, binary_bytes, symbol_index);
             },
             .global_index_leb, .global_index_i32 => {
-                const symbol_index: u32 = symbol_table_offsets.global + @backingInt(r.pointee.global);
+                const symbol_index: u32 = switch (r.global_kind) {
+                    .global => symbol_table_offsets.global + @backingInt(r.pointee.global),
+                    .got_data => symbol_table_offsets.data + @backingInt(r.pointee.data),
+                    .got_function => symbol_table_offsets.function + @backingInt(r.pointee.function),
+                };
                 try appendLeb128(gpa, binary_bytes, symbol_index);
             },
             .table_number_leb => {
@@ -2907,6 +3003,25 @@ fn processRelocs(
                 .addend = addend,
             }),
 
+            .got_index_leb, .got_index_i32 => {
+                const entry = pointee.got.entry(wasm);
+                out.appendAssumeCapacity(.{
+                    .tag = if (tag == .got_index_leb) .global_index_leb else .global_index_i32,
+                    .offset = rebased_offset,
+                    .pointee = switch (entry.kind) {
+                        .data => .{ .data = .fromObjectData(wasm, entry.data()) },
+                        .data_import => .{ .data = .fromSymbolName(wasm, entry.symbolName().?) },
+                        .function => .{ .function = .fromObjectFunctionHandlingWeak(wasm, entry.function()) },
+                        .function_import => .{ .function = .fromSymbolName(wasm, entry.symbolName().?) },
+                    },
+                    .addend = addend,
+                    .global_kind = switch (entry.kind) {
+                        .data, .data_import => .got_data,
+                        .function, .function_import => .got_function,
+                    },
+                });
+            },
+
             .event_index_leb => out.appendAssumeCapacity(.{
                 .tag = .event_index_leb,
                 .offset = rebased_offset,
@@ -2975,16 +3090,17 @@ fn applyRelocs(
             => unreachable,
             .table_index_i32 => reloc_u32_table_index(sliced_code, .fromObjectFunctionHandlingWeak(wasm, pointee.function)),
             .table_index_i64 => reloc_u64_table_index(sliced_code, .fromObjectFunctionHandlingWeak(wasm, pointee.function)),
-            // `Object.parse` refuses position-independent code in anything but relocatable output.
-            .table_index_rel_sleb,
-            .table_index_rel_sleb64,
-            .table_import_index_rel_sleb,
-            .table_import_index_rel_sleb64,
-            .memory_addr_rel_sleb,
-            .memory_addr_rel_sleb64,
-            .memory_addr_import_rel_sleb,
-            .memory_addr_import_rel_sleb64,
-            => unreachable,
+            // `__memory_base` is 0 and `__table_base` is 1.
+            .table_index_rel_sleb => reloc_sleb_table_index(sliced_code, fromBase(.fromObjectFunctionHandlingWeak(wasm, pointee.function))),
+            .table_index_rel_sleb64 => reloc_sleb64_table_index(sliced_code, fromBase(.fromObjectFunctionHandlingWeak(wasm, pointee.function))),
+            .table_import_index_rel_sleb => reloc_sleb_table_index(sliced_code, fromBase(.fromSymbolName(wasm, pointee.symbol_name))),
+            .table_import_index_rel_sleb64 => reloc_sleb64_table_index(sliced_code, fromBase(.fromSymbolName(wasm, pointee.symbol_name))),
+            .memory_addr_rel_sleb => reloc_sleb_addr(sliced_code, .fromObjectData(wasm, pointee.data, addend.*)),
+            .memory_addr_rel_sleb64 => reloc_sleb64_addr(sliced_code, .fromObjectData(wasm, pointee.data, addend.*)),
+            .memory_addr_import_rel_sleb => reloc_sleb_addr(sliced_code, .fromSymbolName(wasm, pointee.symbol_name, addend.*)),
+            .memory_addr_import_rel_sleb64 => reloc_sleb64_addr(sliced_code, .fromSymbolName(wasm, pointee.symbol_name, addend.*)),
+            .got_index_leb => reloc_leb_global(sliced_code, Wasm.GlobalIndex.fromResolution(wasm, .pack(wasm, .{ .got = pointee.got })).?),
+            .got_index_i32 => reloc_u32_global(sliced_code, Wasm.GlobalIndex.fromResolution(wasm, .pack(wasm, .{ .got = pointee.got })).?),
             .table_index_sleb => reloc_sleb_table_index(sliced_code, .fromObjectFunctionHandlingWeak(wasm, pointee.function)),
             .table_index_sleb64 => reloc_sleb64_table_index(sliced_code, .fromObjectFunctionHandlingWeak(wasm, pointee.function)),
 
@@ -3040,6 +3156,13 @@ fn reloc_u64_table_index(code: []u8, i: IndirectFunctionTableIndex) void {
     mem.writeInt(u64, code[0..8], i.toAbi(), .little);
 }
 
+/// What code adds to `__table_base`.
+fn fromBase(i: IndirectFunctionTableIndex) IndirectFunctionTableIndex {
+    // One less, so that `toAbi` gives the index in the part of the table that the functions have. The
+    // first of them comes out as null, with the same value of 0.
+    return if (i == .null or @backingInt(i) == 0) .null else @fromBackingInt(@backingInt(i) - 1);
+}
+
 fn reloc_sleb_table_index(code: []u8, i: IndirectFunctionTableIndex) void {
     leb.writeFixed(5, code[0..5], .signed, i.toAbi());
 }
@@ -3075,6 +3198,7 @@ const RelocAddr = struct {
         const flush = &wasm.flush_buffer;
         if (wasm.object_data_imports.getPtr(name)) |import| {
             if (import.resolution != .unresolved) {
+                if (import.resolution == .__undefined_weak) return .{ .addr = 0 };
                 if (wasm.syntheticDataAddr(import.resolution)) |addr| {
                     return fromAddr(addr, addend);
                 }
@@ -3378,6 +3502,45 @@ fn emitInitTlsFunction(wasm: *const Wasm, bytes: *ArrayList(u8)) Allocator.Error
     }
 
     bytes.appendAssumeCapacity(@backingInt(std.wasm.Opcode.end));
+}
+
+fn gotValue(wasm: *const Wasm, i: Wasm.GotIndex) u32 {
+    const entry = i.entry(wasm);
+    return switch (entry.kind) {
+        .data => RelocAddr.fromObjectData(wasm, entry.data(), 0).addr,
+        .data_import => RelocAddr.fromSymbolName(wasm, entry.symbolName().?, 0).addr,
+        .function => IndirectFunctionTableIndex.fromObjectFunctionHandlingWeak(wasm, entry.function()).toAbi(),
+        .function_import => IndirectFunctionTableIndex.fromSymbolName(wasm, entry.symbolName().?).toAbi(),
+    };
+}
+
+/// Every thread computes the addresses of its thread-local variables from its `__tls_base`.
+fn emitApplyGlobalTlsRelocsFunction(wasm: *const Wasm, bytes: *ArrayList(u8), is64: bool) Allocator.Error!void {
+    const gpa = wasm.base.comp.gpa;
+    const tls_start = wasm.flush_buffer.virtual_addrs.tls_start.?;
+    const tls_base = Wasm.GlobalIndex.fromResolution(wasm, .__tls_base).?;
+
+    try appendLeb128(gpa, bytes, @as(u32, 0)); // no locals
+    for (wasm.globals.keys()) |global| switch (global.unpack(wasm)) {
+        .got => |i| {
+            if (!i.isTls(wasm)) continue;
+            try bytes.ensureUnusedCapacity(gpa, 3 * 11 + 1);
+            bytes.appendAssumeCapacity(@backingInt(std.wasm.Opcode.global_get));
+            appendReservedUleb32(bytes, @backingInt(tls_base));
+            const offset = gotValue(wasm, i) - tls_start;
+            if (is64) {
+                appendReservedI64Const(bytes, offset);
+                bytes.appendAssumeCapacity(@backingInt(std.wasm.Opcode.i64_add));
+            } else {
+                appendReservedI32Const(bytes, offset);
+                bytes.appendAssumeCapacity(@backingInt(std.wasm.Opcode.i32_add));
+            }
+            bytes.appendAssumeCapacity(@backingInt(std.wasm.Opcode.global_set));
+            appendReservedUleb32(bytes, @backingInt(Wasm.GlobalIndex.fromResolution(wasm, global).?));
+        },
+        else => {},
+    };
+    try bytes.append(gpa, @backingInt(std.wasm.Opcode.end));
 }
 
 fn emitStartSection(gpa: Allocator, bytes: *ArrayList(u8), i: Wasm.OutputFunctionIndex) !void {
