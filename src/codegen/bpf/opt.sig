@@ -216,7 +216,13 @@ fn finish(cx: *const front.Ctx, p: *bpf.Words, syms: []const front.Sym) Error!Mi
             },
         });
     }
-    const code = try gpa.dupe(u64, p.w[0..p.n]);
+    // Every function has to end with an `exit` or a jump, even where nothing comes back from its
+    // last call. (The second word of a lddw is no instruction either.)
+    const last: u8 = if (p.n == 0) 0 else @truncate(p.w[p.n - 1]);
+    const ends = last == 0x95 or last == 0x05;
+    const code = try gpa.alloc(u64, p.n + @intFromBool(!ends));
     errdefer gpa.free(code);
+    @memcpy(code[0..p.n], p.w[0..p.n]);
+    if (!ends) code[p.n] = 0x95;
     return .{ .code = code, .relocs = try relocs.toOwnedSlice(gpa) };
 }

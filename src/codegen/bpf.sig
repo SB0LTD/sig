@@ -20,6 +20,7 @@ pub fn legalizeFeatures(_: *const std.Target) *const Air.Legalize.Features {
         .expand_add_safe,
         .expand_sub_safe,
         .expand_mul_safe,
+        .expand_shl_with_overflow,
         .expand_div_ceil,
         .expand_div_ceil_optimized,
         .expand_packed_load,
