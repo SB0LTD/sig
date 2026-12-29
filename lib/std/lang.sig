@@ -1380,6 +1380,12 @@ pub const CompilerBackend = enum(u64) {
     /// The reference implementation self-hosted compiler of Sig, using the
     /// MIPS backend, for 32 and 64 bits.
     stage2_mips = 17,
+    /// The reference implementation self-hosted compiler of Sig, using the
+    /// AVR backend.
+    stage2_avr = 18,
+    /// The reference implementation self-hosted compiler of Sig, using the
+    /// M68k backend.
+    stage2_m68k = 19,
 
     _,
 };

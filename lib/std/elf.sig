@@ -2606,6 +2606,112 @@ pub const R_BPF = enum(u32) {
     _,
 };
 
+/// Relocations of M68k.
+pub const R_68K = enum(u32) {
+    NONE = 0,
+    /// S + A
+    @"32" = 1,
+    @"16" = 2,
+    @"8" = 3,
+    /// S + A - P
+    PC32 = 4,
+    PC16 = 5,
+    PC8 = 6,
+    /// The distance to the symbol's place in the global offset table; for `_GLOBAL_OFFSET_TABLE_`
+    /// to the table itself.
+    GOT32 = 7,
+    GOT16 = 8,
+    GOT8 = 9,
+    /// Where in the table it is, from the table's beginning.
+    GOT32O = 10,
+    GOT16O = 11,
+    GOT8O = 12,
+    /// L + A - P
+    PLT32 = 13,
+    PLT16 = 14,
+    PLT8 = 15,
+    /// L + A - GOT
+    PLT32O = 16,
+    PLT16O = 17,
+    PLT8O = 18,
+    COPY = 19,
+    GLOB_DAT = 20,
+    JMP_SLOT = 21,
+    /// B + A
+    RELATIVE = 22,
+    GNU_VTINHERIT = 23,
+    GNU_VTENTRY = 24,
+    // Where in the table the entry for a thread-local variable is, or its distance (LDO, LE).
+    TLS_GD32 = 25,
+    TLS_GD16 = 26,
+    TLS_GD8 = 27,
+    TLS_LDM32 = 28,
+    TLS_LDM16 = 29,
+    TLS_LDM8 = 30,
+    TLS_LDO32 = 31,
+    TLS_LDO16 = 32,
+    TLS_LDO8 = 33,
+    TLS_IE32 = 34,
+    TLS_IE16 = 35,
+    TLS_IE8 = 36,
+    TLS_LE32 = 37,
+    TLS_LE16 = 38,
+    TLS_LE8 = 39,
+    TLS_DTPMOD32 = 40,
+    TLS_DTPREL32 = 41,
+    TLS_TPREL32 = 42,
+    _,
+};
+
+/// Relocations of AVR.
+pub const R_AVR = enum(u32) {
+    NONE = 0,
+    @"32" = 1,
+    /// `brbs` and `brbc`; from behind the instruction, as 13_PCREL is.
+    @"7_PCREL" = 2,
+    @"13_PCREL" = 3,
+    @"16" = 4,
+    /// A word address (half of a byte address), as `_PM` and `_GS` have it too.
+    @"16_PM" = 5,
+    /// `LDI`: the 8 bits that `ldi` and its relatives keep in two halves.
+    LO8_LDI = 6,
+    HI8_LDI = 7,
+    HH8_LDI = 8,
+    LO8_LDI_NEG = 9,
+    HI8_LDI_NEG = 10,
+    HH8_LDI_NEG = 11,
+    LO8_LDI_PM = 12,
+    HI8_LDI_PM = 13,
+    HH8_LDI_PM = 14,
+    LO8_LDI_PM_NEG = 15,
+    HI8_LDI_PM_NEG = 16,
+    HH8_LDI_PM_NEG = 17,
+    /// `call` and `jmp`: 22 bits.
+    CALL = 18,
+    LDI = 19,
+    /// The distance of `ldd` and `std`.
+    @"6" = 20,
+    @"6_ADIW" = 21,
+    MS8_LDI = 22,
+    MS8_LDI_NEG = 23,
+    /// `GS`: over a jump in the first 128 KB if the function is behind them.
+    LO8_LDI_GS = 24,
+    HI8_LDI_GS = 25,
+    @"8" = 26,
+    @"8_LO8" = 27,
+    @"8_HI8" = 28,
+    @"8_HLO8" = 29,
+    /// The distance of two places that relaxation may change: the field has it already.
+    DIFF8 = 30,
+    DIFF16 = 31,
+    DIFF32 = 32,
+    LDS_STS_16 = 33,
+    PORT6 = 34,
+    PORT5 = 35,
+    @"32_PCREL" = 36,
+    _,
+};
+
 /// Relocations of 32-bit ARM ("ELF for the Arm Architecture"). `THM_` are those of Thumb code.
 pub const R_ARM = enum(u32) {
     NONE = 0,

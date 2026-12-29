@@ -88,6 +88,8 @@ comptime {
                 // case it's not required to provide an entrypoint such as main.
                 if (!@hasDecl(root, start_sym_name) and @hasDecl(root, "main"))
                     @export(&wasm_freestanding_start, .{ .name = start_sym_name });
+            } else if (native_arch == .avr and builtin.sig_backend == .stage2_avr and builtin.output_mode == .Exe) {
+                if (!@hasDecl(root, start_sym_name) and @hasDecl(root, "main")) _ = @import("start_avr.sig");
             },
             .other,
             .sb0,

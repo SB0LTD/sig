@@ -2117,8 +2117,10 @@ pub fn compilerBackend(t: *const std.Target, use_llvm: bool) std.lang.CompilerBa
     return switch (t.cpu.arch) {
         .aarch64, .aarch64be => .stage2_aarch64,
         .arm, .armeb, .thumb, .thumbeb => .stage2_arm,
+        .avr => .stage2_avr,
         .bpfel => .stage2_bpf,
         .loongarch32, .loongarch64 => .stage2_loongarch,
+        .m68k => .stage2_m68k,
         .mips, .mipsel, .mipsf32, .mipsf32el, .mipsf64, .mipsf64el,
         .mipsf64n8, .mipsf64n8el, .mipsn8, .mipsn8el, .mipsr6, .mipsr6el,
         .mips64, .mips64el, .mips64n8, .mips64n8el, .mips64r6, .mips64r6el,
@@ -2153,6 +2155,8 @@ pub fn defaultUnwindTables(t: *const std.Target) std.lang.UnwindTables {
         // The old 32-bit x86 variant of SEH doesn't support tables.
         .x86 => if (t.os.tag == .windows) return .none,
         .nvptx, .nvptx64, .spirv32, .spirv64 => return .none,
+        // Tables would take the little memory there is.
+        .avr => return .none,
     }
     return .async;
 }
