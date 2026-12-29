@@ -2003,7 +2003,7 @@ pub fn emit(
             .is_stmt = switch (debug_output) {
                 .dwarf => |dwarf| dwarf.dwarf.debug_line.header.default_is_stmt,
                 .dwarf2 => |dwarf| dwarf.wip_func.dwarf.debug_line.header.default_is_stmt,
-                .eh_frame, .none => undefined,
+                .code_view, .eh_frame, .none => undefined,
             },
         },
         .prev_di_pc = 0,

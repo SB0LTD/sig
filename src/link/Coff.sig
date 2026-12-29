@@ -86,6 +86,8 @@ pending_uavs: std.array_hash_map.Auto(Node.UavMapIndex, struct {
 relocs: std.ArrayList(Reloc),
 first_free_reloc: Reloc.Index,
 last_free_reloc: Reloc.Index,
+/// Null: nothing for debuggers.
+code_view: ?*link.File.CodeView,
 const_prog_node: std.Progress.Node,
 synth_prog_node: std.Progress.Node,
 symbol_prog_node: std.Progress.Node,
@@ -1806,6 +1808,7 @@ fn create(
         .relocs = .empty,
         .first_free_reloc = .none,
         .last_free_reloc = .none,
+        .code_view = if (comp.config.debug_format == .code_view) try link.File.CodeView.create(arena, comp.gpa) else null,
         .const_prog_node = .none,
         .synth_prog_node = .none,
         .symbol_prog_node = .none,
@@ -1883,8 +1886,21 @@ pub fn deinit(coff: *Coff) void {
     for (&coff.lazy.values) |*lazy| lazy.map.deinit(gpa);
     coff.pending_uavs.deinit(gpa);
     coff.relocs.deinit(gpa);
+    if (coff.code_view) |code_view| code_view.deinit();
     coff.* = undefined;
 }
+
+/// For `CodeView`.
+pub const debug_access = struct {
+    pub const isImage = Coff.isImage;
+    pub const sectionParent = Coff.sectionParent;
+    pub const addSection = Coff.addSection;
+    pub const getOrPutString = Coff.getOrPutString;
+    pub const resolve = Coff.resolve;
+    pub const idle = Coff.idle;
+    pub const targetLoad = Coff.targetLoad;
+    pub const targetStore = Coff.targetStore;
+};
 
 /// Whether this file writes an image itself, not an object or archive.
 fn isImage(coff: *const Coff) bool {
@@ -4767,7 +4783,7 @@ fn loadObject(
         if (section.header.flags.LNK_REMOVE or
             section.header.flags.MEM_DISCARDABLE)
         {
-            // TODO: Convert .debug$* sections into PDB
+            // `CodeView.loadInput` takes the .debug$* sections.
             section.comdat_result = .skip;
             continue;
         }
@@ -5198,6 +5214,9 @@ fn loadObject(
             );
         }
     }
+
+    if (coff.isImage()) if (coff.code_view) |code_view|
+        try code_view.loadInput(coff, ioi, sections, &pending_symbols, fr, fl.offset);
 
     // Set up contiguous symbol ranges in `input_symbols` for both symbols we just created,
     // and symbols that were previously created as undefined, but we just defined.
@@ -5763,6 +5782,7 @@ pub fn updateContainerType(
     ty: InternPool.Index,
     success: bool,
 ) link.Error!void {
+    if (coff.code_view) |code_view| try code_view.updateContainerType(ty, success);
     if (!success) return;
     var lazy_it = coff.lazy.iterator();
     while (lazy_it.next()) |lazy| if (lazy.value.map.getIndex(ty)) |lmi| {
@@ -5873,6 +5893,12 @@ fn updateFuncInner(
     var nw: MappedFile.Node.Writer = undefined;
     ni.writer(gpa, &coff.mf, &nw);
     defer nw.deinit();
+    const debug_output: link.File.DebugInfoOutput = debug_output: {
+        const code_view = coff.code_view orelse break :debug_output .none;
+        code_view.dropFunc(func.owner_nav);
+        if (zcu.navFileScope(func.owner_nav).mod.?.strip) break :debug_output .none;
+        break :debug_output .{ .code_view = try code_view.startFunc(zcu, func_index) };
+    };
     codegen.emitFunction(
         &coff.base,
         pt,
@@ -5880,13 +5906,14 @@ fn updateFuncInner(
         @fromBackingInt(@intCast(@backingInt(si))),
         mir,
         &nw.interface,
-        .none,
+        debug_output,
     ) catch |err| switch (err) {
         error.WriteFailed => return nw.err.?,
         else => |e| return e,
     };
 
     si.get(coff).setSize(coff, @intCast(nw.interface.end));
+    if (debug_output == .code_view) try coff.code_view.?.finishFunc(zcu, func_index, nw.interface.end);
     try si.applyLocationRelocs(coff);
 
     // The NAV's node is done---now generate any UAVs or lazy code/data which the NAV needs.
@@ -6129,7 +6156,10 @@ pub fn flush(
     while (try coff.resolve()) {}
     while (try coff.idle()) {}
 
-    if (!coff.isImage() and coff.hasCoffHeader()) try coff.flushUnwind();
+    if (!coff.isImage() and coff.hasCoffHeader()) {
+        if (coff.code_view) |code_view| try code_view.prepare(coff, arena);
+        try coff.flushUnwind();
+    }
 
     // This has to occur after all other flushMoved / flushResized have resolved,
     // but it will also generate one more set of resizes and moves.
@@ -6151,8 +6181,10 @@ pub fn flush(
     }
     while (try coff.idle()) {}
 
-    if (coff.isImage())
+    if (coff.isImage()) {
         try coff.reportUndefs();
+        if (coff.code_view) |code_view| try code_view.prepare(coff, arena);
+    }
 
     if (coff.isImage()) try coff.flushUnwind();
 
@@ -6166,6 +6198,7 @@ pub fn flush(
         };
 
     if (coff.isImage()) coff.flushTlsAlignment() else if (coff.hasCoffHeader()) coff.flushSectionAlignments();
+    if (coff.isImage()) if (coff.code_view) |code_view| try code_view.finish(coff, arena);
 
     if (coff.image) |image| return coff.finishImage(image);
 

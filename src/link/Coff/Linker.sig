@@ -1663,7 +1663,7 @@ fn tryFallbacks(l: *Linker) Error!bool {
 }
 
 /// Follows weak and alternate names to the symbol that is used.
-fn followed(l: *const Linker, index: u32) u32 {
+pub fn followed(l: *const Linker, index: u32) u32 {
     var at = index;
     var steps: usize = 0;
     while (steps < 64) : (steps += 1) {
@@ -2409,7 +2409,7 @@ fn hashSection(l: *const Linker, hasher: *std.hash.Wyhash, classes: []const u64,
 }
 
 /// The section that is in the image for the section `index`.
-fn kept(l: *const Linker, index: u32) u32 {
+pub fn kept(l: *const Linker, index: u32) u32 {
     const replacement = l.sections.items[index].replacement;
     return if (replacement == none) index else replacement;
 }

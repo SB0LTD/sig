@@ -179,7 +179,7 @@ fn mirDebugPrologueEnd(emit: *Emit) !void {
             try dbg_out.setPrologueEnd();
             try emit.dbgAdvancePCAndLine(emit.prev_di_line, emit.prev_di_column);
         },
-        .eh_frame, .none => {},
+        .code_view, .eh_frame, .none => {},
     }
 }
 
@@ -189,7 +189,7 @@ fn mirDebugEpilogueBegin(emit: *Emit) !void {
             try dbg_out.setEpilogueBegin();
             try emit.dbgAdvancePCAndLine(emit.prev_di_line, emit.prev_di_column);
         },
-        .eh_frame, .none => {},
+        .code_view, .eh_frame, .none => {},
     }
 }
 
@@ -502,7 +502,7 @@ fn dbgAdvancePCAndLine(emit: *Emit, line: u32, column: u32) !void {
             emit.prev_di_column = column;
             emit.prev_di_pc = emit.w.end;
         },
-        .eh_frame, .none => {},
+        .code_view, .eh_frame, .none => {},
     }
 }
 
