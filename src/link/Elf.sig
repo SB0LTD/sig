@@ -222,7 +222,7 @@ pub fn createEmpty(
     options: link.File.OpenOptions,
 ) !*Elf {
     const target = &comp.root_mod.resolved_target.result;
-    assert(target.ofmt == .elf);
+    assert(target.ofmt == .elf or target.ofmt == .raw);
 
     const use_llvm = comp.config.use_llvm;
     const opt_zcu = comp.zcu;
@@ -805,8 +805,6 @@ pub fn flush(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id, prog_node: std
 }
 
 fn flushInner(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id) !void {
-    _ = arena;
-
     const comp = self.base.comp;
     const gpa = comp.gpa;
     const diags = &comp.link_diags;
@@ -988,6 +986,7 @@ fn flushInner(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id) !void {
         try self.writeElfHeader();
         try finish.writeBuildId(self);
         if (self.opts.print_map) try finish.printMap(self);
+        if (self.getTarget().ofmt == .raw) try Lld.rewriteElfFileAsRaw(comp, arena, self.base.file.?);
     }
 
     if (diags.hasErrors()) return error.AlreadyReported;
@@ -4771,6 +4770,7 @@ const Stat = std.Build.Cache.Manifest.Stat;
 
 const codegen = @import("../codegen.sig");
 const eh_frame = @import("Elf/eh_frame.sig");
+const Lld = @import("Lld.sig");
 const finish = @import("Elf/finish.sig");
 const gc = @import("Elf/gc.sig");
 const musl = @import("../libs/musl.sig");
