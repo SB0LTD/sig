@@ -275,62 +275,6 @@ pub fn addCases(ctx: *LinkContext) void {
         }
     }
 
-    if (ctx.includeTest("explicit-extern-lib-name")) |case| {
-        // TODO: Lld.sig does not look at explicit inputs to resolve explicit extern lib names
-        if (ctx.use_llvm) return;
-
-        const lib1 = case.addLibrary(.dynamic, .{
-            .name = "lib1",
-            .sig_source_bytes =
-            \\export fn foo() u8 {
-            \\    return 43;
-            \\}
-            ,
-        });
-
-        const lib2 = case.addLibrary(.dynamic, .{
-            .name = "lib2",
-            .sig_source_bytes =
-            \\export fn foo() u8 {
-            \\    return 42;
-            \\}
-            ,
-        });
-
-        const lib3 = case.addLibrary(.static, .{
-            .name = "lib3",
-            .sig_source_bytes =
-            \\extern fn foo() u8;
-            \\export fn callFoo() u8 {
-            \\    return foo();
-            \\}
-            ,
-        });
-
-        const exe = case.addExecutable(.{
-            .name = "test",
-            .sig_source_bytes =
-            \\extern "explicit-extern-lib-name-lib2" fn foo() u8;
-            \\extern fn callFoo() u8;
-            \\pub fn main() !u8 {
-            \\    return foo() + callFoo();
-            \\}
-            ,
-        });
-        exe.root_module.linkLibrary(lib1);
-        exe.root_module.linkLibrary(lib2);
-        // exe.root_module.addLibraryPath(.{
-        //     .generated = .{
-        //         .index = lib2.getEmittedBin().generated.index,
-        //         .up = 1,
-        //     },
-        // });
-        exe.root_module.linkLibrary(lib3);
-
-        const run = case.addRunArtifact(exe);
-        run.addCheck(.{ .expect_term = .{ .exited = 84 } });
-    }
-
     // The stack is walked through functions of both compilers, with what each says about them.
     if (ctx.includeTest("unwind")) |case| {
         const obj = case.addObject(.{
@@ -544,6 +488,62 @@ pub fn addCases(ctx: *LinkContext) void {
 
         const run = case.addRunArtifact(exe);
         run.addCheck(.{ .expect_term = .{ .exited = 0 } });
+    }
+
+    if (ctx.includeTest("explicit-extern-lib-name")) |case| {
+        // TODO: Lld.sig does not look at explicit inputs to resolve explicit extern lib names
+        if (ctx.use_llvm) return;
+
+        const lib1 = case.addLibrary(.dynamic, .{
+            .name = "lib1",
+            .sig_source_bytes =
+            \\export fn foo() u8 {
+            \\    return 43;
+            \\}
+            ,
+        });
+
+        const lib2 = case.addLibrary(.dynamic, .{
+            .name = "lib2",
+            .sig_source_bytes =
+            \\export fn foo() u8 {
+            \\    return 42;
+            \\}
+            ,
+        });
+
+        const lib3 = case.addLibrary(.static, .{
+            .name = "lib3",
+            .sig_source_bytes =
+            \\extern fn foo() u8;
+            \\export fn callFoo() u8 {
+            \\    return foo();
+            \\}
+            ,
+        });
+
+        const exe = case.addExecutable(.{
+            .name = "test",
+            .sig_source_bytes =
+            \\extern "explicit-extern-lib-name-lib2" fn foo() u8;
+            \\extern fn callFoo() u8;
+            \\pub fn main() !u8 {
+            \\    return foo() + callFoo();
+            \\}
+            ,
+        });
+        exe.root_module.linkLibrary(lib1);
+        exe.root_module.linkLibrary(lib2);
+        // exe.root_module.addLibraryPath(.{
+        //     .generated = .{
+        //         .index = lib2.getEmittedBin().generated.index,
+        //         .up = 1,
+        //     },
+        // });
+        exe.root_module.linkLibrary(lib3);
+
+        const run = case.addRunArtifact(exe);
+        run.addCheck(.{ .expect_term = .{ .exited = 84 } });
     }
 }
 
