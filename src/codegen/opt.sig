@@ -649,6 +649,8 @@ pub const Build = struct {
     trace_back: u32 = none,
     /// Bytes of this function's arguments on the stack.
     stack_in: u32 = 0,
+    /// Solana's loader: the function that the next `invoke` calls, when that is known.
+    known: ?InternPool.Nav.Index = null,
     /// The type of an address, and of `usize`.
     ptr: Ty,
     /// With `Ctx.vars`: the arguments and variables of the function, but not of what is inlined.
@@ -690,7 +692,7 @@ pub const Build = struct {
     fn bin(b: *Build, op: ir.Op, ty: Ty, x: V, y: V) Error!V {
         return b.add(.{ .op = op, .ty = ty, .a = x, .b = y });
     }
-    fn imm(b: *Build, op: ir.Op, ty: Ty, x: V, y: i64) Error!V {
+    pub fn imm(b: *Build, op: ir.Op, ty: Ty, x: V, y: i64) Error!V {
         return b.bin(op, ty, x, try b.con(ty, y));
     }
     fn un(b: *Build, op: ir.Op, ty: Ty, x: V) Error!V {
@@ -804,7 +806,7 @@ pub const Build = struct {
 
     // Types.
 
-    fn num(b: *Build, ty: Type) Num {
+    pub fn num(b: *Build, ty: Type) Num {
         const zcu = b.cg.pt.zcu;
         return switch (ty.zigTypeTag(zcu)) {
             .bool => .{ .bits = 1, .signed = false },
@@ -1581,17 +1583,14 @@ pub const Build = struct {
                     .@"extern" => |x| x.owner_nav,
                     else => break :known,
                 };
-                if (cg.arch == .bpf) {
-                    var cv: Conv = undefined;
-                    try b.convention(info, &.{}, true, &cv);
-                    try Bpf.check(cg, nav, &cv);
-                }
+                if (cg.arch == .bpf) b.known = nav;
                 const s = try b.symbol(.{ .nav = nav }, 0);
                 sym = b.f.insts[s].aux;
                 b.f.remove(s);
             }
         }
         if (sym == none) target = try b.get1(c.callee);
+        if (kind == .tail) b.known = null;
         if (kind == .tail) return b.jumpTo(info, sym, target, types[0..c.args.len], vals[0..c.args.len]);
         if (try b.invoke(info, sym, target, types[0..c.args.len], vals[0..c.args.len], kind == .alone)) |r| return b.set(at, r);
         _ = try b.add(.{ .op = .unreach });
@@ -1682,6 +1681,10 @@ pub const Build = struct {
             } else try b.split(ty, x, ps, vals[n..], m.extend);
             for (ps.p[0..ps.n], locs[n..][0..ps.n]) |p, *l| l.* = p.loc;
             n += ps.n;
+        }
+        if (b.known) |nav| {
+            b.known = null;
+            try Bpf.system(b, nav, info, &cv, vals[0..n]);
         }
         if (cv.told) |x| {
             if (n == vals.len) return no("many arguments");

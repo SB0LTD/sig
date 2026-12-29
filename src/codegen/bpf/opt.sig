@@ -124,12 +124,24 @@ fn isSystem(ip: *const InternPool, nav: InternPool.Nav.Index) bool {
     return e.lib_name == .none;
 }
 
-/// Whether a function that is called by name can be called this way.
-pub fn check(cg: *const front.Ctx, nav: InternPool.Nav.Index, cv: *const front.Conv) Error!void {
-    if (!isSystem(&cg.pt.zcu.intern_pool, nav)) return;
+/// Before a call by name: if it is one of the system's functions, whether it can be called this
+/// way, and its arguments as LLVM's way of generating code gives them (`castToSyscallReg`).
+/// Solana's own headers have no signed argument under 64 bits, and nothing written about them.
+pub fn system(b: *front.Build, nav: InternPool.Nav.Index, info: InternPool.Key.FuncType, cv: *const front.Conv, vals: []ir.V) Error!void {
+    const zcu = b.cg.pt.zcu;
+    if (!isSystem(&zcu.intern_pool, nav)) return;
     if (cv.ret == .memory or cv.ret.value.pieces.n > 1) return no("a Solana syscall with a large result");
     for (cv.args) |a| if (a) |x| if (x.by_ref) return no("a Solana syscall with an argument that is not in a register");
     if (cv.stack != 0) return no("a Solana syscall with more than 5 arguments");
+    var at: usize = 0;
+    for (info.param_types.get(&zcu.intern_pool), cv.args[0..info.param_types.len]) |t, a| {
+        const x = a orelse continue;
+        const n = b.num(.fromInterned(t));
+        // They are filled up with their sign; there it is zeros.
+        if (x.pieces.n == 1 and n.signed and n.bits < 64)
+            vals[at] = try b.imm(.@"and", .i64, vals[at], (@as(i64, 1) << @intCast(n.bits)) - 1);
+        at += x.pieces.n;
+    }
 }
 
 const Libs = struct {
