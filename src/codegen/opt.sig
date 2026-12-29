@@ -207,6 +207,8 @@ pub const AsmRegisters = struct {
     /// Those a constraint without a name may get, the preferred first.
     gp: []const u8,
     sse: []const u8 = &.{},
+    /// Letters besides "r" for any of `gp`.
+    general: []const u8 = "",
     /// Those of `gp` that have a name for 8 bits.
     bytes: u32 = 0xffff_ffff,
     /// What finds no register, or asks for memory, may lie on the stack: `Loc.stack`.
@@ -3123,7 +3125,7 @@ pub const Build = struct {
         const float = switch (c[0]) {
             'r', 'q', 'g' => false,
             'f', 'w', 'x' => true,
-            else => return no("constraint of inline assembly"),
+            else => |letter| if (std.mem.findScalar(u8, regs.general, letter) != null) false else return no("constraint of inline assembly"),
         };
         for (if (float) regs.sse else regs.gp) |k| {
             const m = @as(u32, 1) << @intCast(k);

@@ -305,6 +305,7 @@ pub fn create(arena: Allocator, options: CreateOptions) !*Module {
                 .stage2_c,
                 .stage2_riscv64,
                 .stage2_loongarch,
+                .stage2_s390x,
                 => {},
 
                 // Does not apply to this architecture.
