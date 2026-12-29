@@ -13,6 +13,7 @@ const CodeGen = @import("CodeGen.sig");
 const Mir = @import("Mir.sig");
 const Lower = @import("Lower.sig");
 const abi = @import("abi.sig");
+const stack_protector = @import("../stack_protector.sig");
 const bits = @import("bits.sig");
 const Register = bits.Register;
 
@@ -51,6 +52,8 @@ fn context(cg: *CodeGen, call_info: *const CodeGen.CallMCValues) front.Ctx {
 /// Whether `cg`'s function has been generated.
 pub fn generate(cg: *CodeGen, func: *const InternPool.Key.Func, call_info: *const CodeGen.CallMCValues) std.mem.Allocator.Error!bool {
     if (cg.target.cpu.arch != .x86_64 or !front.wants(cg.pt, cg.mod, func, cg.air.instructions.len)) return false;
+    // Only the frames of `CodeGen` have a guard value.
+    if (stack_protector.needed(cg.pt.zcu, cg.mod, cg.air)) return false;
     const cx = context(cg, call_info);
     return front.drive(&cx, func, Job{ .cg = cg, .cx = &cx, .func = func, .call_info = call_info });
 }
@@ -60,6 +63,8 @@ pub fn summarize(pt: Zcu.PerThread, func_index: InternPool.Index, air: Air, live
     const zcu = pt.zcu;
     const func = zcu.funcInfo(func_index);
     const mod = zcu.navFileScope(func.owner_nav).mod.?;
+    // Its array must not end up in the frame of a caller that has no guard value.
+    if (stack_protector.needed(zcu, mod, air)) return;
     var cg: CodeGen = .{
         .gpa = zcu.gpa,
         .pt = pt,
