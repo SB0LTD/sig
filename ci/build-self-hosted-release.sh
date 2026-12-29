@@ -71,6 +71,7 @@ ZPM_DIR="$(absolute_existing "$ZPM_DIR")"
 test -f "$ZPM_DIR/src/opt/opt.sig"
 test -f "$ZPM_DIR/src/archive/archive.sig"
 test -f "$ZPM_DIR/src/pdb/pdb.sig"
+test -f "$ZPM_DIR/src/assembler/assembler.sig"
 
 ZIG_VERSION="$(sed -n 's/^const zig_version:.*major = \([0-9]*\), \.minor = \([0-9]*\), \.patch = \([0-9]*\).*/\1.\2.\3/p' "$ROOT/build.sig" | head -1)"
 SIG_VERSION="$(sed -n 's/^const sig_version_string = "\([^"]*\)".*/\1/p' "$ROOT/build.sig" | head -1)"
@@ -83,6 +84,7 @@ pub const have_llvm: bool = true;
 pub const have_optimizer: bool = true;
 pub const have_archive: bool = true;
 pub const have_pdb: bool = true;
+pub const have_assembler: bool = true;
 pub const llvm_has_m68k: bool = true;
 pub const llvm_has_csky: bool = true;
 pub const llvm_has_arc: bool = true;
@@ -198,12 +200,14 @@ cd "$ROOT"
   --dep sig_opt \
   --dep sig_archive \
   --dep sig_pdb \
+  --dep sig_asm \
   -Mroot=src/main.sig \
   "-Mbuild_options=$BUILD_OPTIONS" \
   -Maro=lib/compiler/aro/aro.sig \
   "-Msig_opt=$ZPM_DIR/src/opt/opt.sig" \
   "-Msig_archive=$ZPM_DIR/src/archive/archive.sig" \
   "-Msig_pdb=$ZPM_DIR/src/pdb/pdb.sig" \
+  "-Msig_asm=$ZPM_DIR/src/assembler/assembler.sig" \
   "-Mstd=$ROOT/lib/std/std.sig" \
   --name sig \
   --cache-dir "$CACHE/compiler" \

@@ -955,7 +955,7 @@ fn preprocessExtra(pp: *Preprocessor, source: Source) MacroError!TokenWithExpans
                         return tokFromRaw(directive);
                     },
                     else => {
-                        try pp.err(tok, .invalid_preprocessing_directive, .{});
+                        if (!pp.comp.langopts.asm_source) try pp.err(tok, .invalid_preprocessing_directive, .{});
                         skipToNl(&tokenizer);
                     },
                 }
@@ -3090,6 +3090,7 @@ fn defineFn(pp: *Preprocessor, tokenizer: *Tokenizer, define_tok: RawToken, macr
                     need_ws = false;
                     try pp.token_buf.append(gpa, .{ .id = .macro_ws, .source = .generated });
                 }
+                const after_hash = tokenizer.*;
                 const param = tokenizer.nextNoWS();
                 blk: {
                     if (var_args and param.id == .keyword_va_args) {
@@ -3112,6 +3113,11 @@ fn defineFn(pp: *Preprocessor, tokenizer: *Tokenizer, define_tok: RawToken, macr
                             continue :tok_loop;
                         }
                     }
+                }
+                if (pp.comp.langopts.asm_source) {
+                    tokenizer.* = after_hash;
+                    try pp.token_buf.append(gpa, tok);
+                    continue :tok_loop;
                 }
                 try pp.err(param, .hash_not_followed_param, .{});
                 return skipToNl(tokenizer);

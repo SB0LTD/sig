@@ -1,0 +1,562 @@
+//! `asm` statements: operands get their registers here, the assembler puts them into the text,
+//! and the whole becomes one step of the function that reads and writes those registers.
+
+const std = @import("std");
+const aro = @import("aro");
+const opt = @import("sig_opt");
+const sig_asm = @import("sig_asm");
+const ir = opt.ir;
+const V = ir.V;
+const Ty = ir.Ty;
+const Loc = ir.Loc;
+const Node = aro.Tree.Node;
+const QualType = aro.QualType;
+const Lower = @import("Lower.sig");
+const Module = @import("Module.sig");
+const Data = @import("Data.sig");
+const Error = Lower.Error;
+const Operand = sig_asm.inline_asm.Operand;
+
+const eql = std.mem.eql;
+
+/// The text of an `asm` without operands.
+pub fn plain(l: *Lower, a: Node.AsmStmt) Error![]const u8 {
+    return l.m.stringText(a.asm_str);
+}
+
+/// What one alternative of a constraint allows.
+const Want = struct {
+    gp: u32 = 0,
+    sse: u32 = 0,
+    mem: bool = false,
+    /// Constants from `lo` to `hi`.
+    imm: bool = false,
+    lo: i64 = std.math.minInt(i64),
+    hi: i64 = std.math.maxInt(i64),
+    tied: ?usize = null,
+    /// Of the x87 stack.
+    st: ?u1 = null,
+    both: bool = false,
+    /// One register by name.
+    fixed: bool = false,
+};
+
+const Item = struct {
+    node: Node.Index,
+    name: []const u8,
+    want: Want,
+    qt: QualType,
+    size: u32,
+    out: bool,
+    lval: Lower.LVal = undefined,
+    /// Where it is during the text.
+    reg: ?u32 = null,
+    /// Its address, in this register.
+    mem: bool = false,
+    value: V = ir.none,
+    imm: ?Operand.Value = null,
+    x87: ?Lower.Ref = null,
+};
+
+const x86_gp = [_][]const u8{ "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15" };
+const arm_gp = [_][]const u8{ "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x18", "x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26", "x27", "x28", "x29", "x30" };
+
+fn regName(l: *Lower, loc: u32) Error![]const u8 {
+    const x: Loc = @bitCast(loc);
+    const x86 = l.m.arch == .x86_64;
+    if (x.kind == .gp) return if (x86) x86_gp[x.n] else arm_gp[x.n];
+    return std.fmt.allocPrint(l.arena, "{s}{d}", .{ if (x86) "xmm" else "v", x.n });
+}
+
+const Named = union(enum) { loc: u32, st: u3, nothing };
+
+/// A register by any of its names, for clobbers and register variables.
+fn named(l: *Lower, name0: []const u8) ?Named {
+    var name = name0;
+    while (name.len != 0 and (name[0] == '%' or name[0] == '#')) name = name[1..];
+    for ([_][]const u8{ "memory", "cc", "flags", "dirflag", "fpsr", "fpcr", "mxcsr", "redzone" }) |x| if (eql(u8, name, x)) return .nothing;
+    if (l.m.arch == .x86_64) {
+        for (x86_gp, 0..) |x, n| {
+            if (eql(u8, name, x)) return .{ .loc = Loc.gp(@intCast(n)) };
+            if (n < 8) {
+                // eax, ax, al, ah
+                if (eql(u8, name, x[1..])) return .{ .loc = Loc.gp(@intCast(n)) };
+                if (name.len == 3 and name[0] == 'e' and eql(u8, name[1..], x[1..])) return .{ .loc = Loc.gp(@intCast(n)) };
+                if (n < 4 and name.len == 2 and name[0] == x[1] and (name[1] == 'l' or name[1] == 'h')) return .{ .loc = Loc.gp(@intCast(n)) };
+                if (n >= 4 and name.len == 3 and name[2] == 'l' and eql(u8, name[0..2], x[1..])) return .{ .loc = Loc.gp(@intCast(n)) };
+            } else if (name.len == x.len + 1 and std.mem.startsWith(u8, name, x) and std.mem.findScalar(u8, "dwb", name[name.len - 1]) != null) return .{ .loc = Loc.gp(@intCast(n)) };
+        }
+        for ([_][]const u8{ "xmm", "ymm", "zmm" }) |x| if (std.mem.cutPrefix(u8, name, x)) |rest| {
+            const n = std.fmt.parseInt(u32, rest, 10) catch return null;
+            return if (n < 16) .{ .loc = Loc.sse(n) } else if (n < 32) .nothing else null;
+        };
+        if (eql(u8, name, "st")) return .{ .st = 0 };
+        if (name.len == 5 and std.mem.startsWith(u8, name, "st(") and name[3] >= '0' and name[3] <= '7') return .{ .st = @intCast(name[3] - '0') };
+        if (name.len == 3 and std.mem.startsWith(u8, name, "mm")) return .nothing;
+        return null;
+    }
+    if (name.len < 2) return null;
+    if (eql(u8, name, "lr")) return .{ .loc = Loc.gp(30) };
+    if (eql(u8, name, "fp")) return .{ .loc = Loc.gp(29) };
+    const n = std.fmt.parseInt(u32, name[1..], 10) catch return null;
+    if (n > 31) return null;
+    return switch (name[0]) {
+        'x', 'w', 'r' => if (n < 31) .{ .loc = Loc.gp(n) } else null,
+        'v', 'q', 'd', 's', 'h', 'b' => .{ .loc = Loc.sse(n) },
+        else => null,
+    };
+}
+
+/// Registers an operand may be given where the constraint names none: not the stack and frame
+/// pointers, and not those the code generator uses between instructions.
+fn general(l: *const Lower) u32 {
+    return if (l.m.arch == .x86_64) 0xffff & ~@as(u32, (1 << 4) | (1 << 5) | (1 << 10)) else 0x1ff8_ffff;
+}
+fn vectors(l: *const Lower) u32 {
+    return if (l.m.arch == .x86_64) 0x1fff else 0x3fff_ffff;
+}
+
+fn parse(l: *Lower, node: Node.Index) Error!Want {
+    const text = try l.m.stringText(node);
+    const x86 = l.m.arch == .x86_64;
+    var w: Want = .{};
+    var i: usize = 0;
+    var letters: u32 = 0;
+    while (i < text.len) : (i += 1) switch (text[i]) {
+        // The first alternative is as good as the others.
+        ',' => break,
+        // No input ever shares a register with an output that is not tied to it, so `&` says nothing new.
+        '=', '%', '*', '?', '!', ' ', '&' => {},
+        '+' => w.both = true,
+        '#' => while (i + 1 < text.len and text[i + 1] != ',') {
+            i += 1;
+        },
+        '0'...'9' => {
+            var n: usize = 0;
+            while (i < text.len and text[i] >= '0' and text[i] <= '9') : (i += 1) n = 10 * (n % 1000) + (text[i] - '0');
+            i -= 1;
+            w.tied = n;
+        },
+        'r', 'p' => w.gp |= general(l),
+        'm', 'o', 'V' => w.mem = true,
+        'g' => {
+            w.gp |= general(l);
+            w.mem = true;
+            w.imm = true;
+        },
+        'i', 'n', 's', 'X' => w.imm = true,
+        else => |c| {
+            letters += 1;
+            if (x86) switch (c) {
+                'a' => w.gp |= 1 << 0,
+                'b' => w.gp |= 1 << 3,
+                'c' => w.gp |= 1 << 1,
+                'd' => w.gp |= 1 << 2,
+                'S' => w.gp |= 1 << 6,
+                'D' => w.gp |= 1 << 7,
+                'Q' => w.gp |= 0xf,
+                'q', 'R', 'l' => w.gp |= general(l),
+                'x', 'v' => w.sse |= vectors(l),
+                't' => w.st = 0,
+                'u' => w.st = 1,
+                'e' => constant(&w, std.math.minInt(i32), std.math.maxInt(i32)),
+                'Z' => constant(&w, 0, std.math.maxInt(u32)),
+                'I' => constant(&w, 0, 31),
+                'J' => constant(&w, 0, 63),
+                'K' => constant(&w, -128, 127),
+                'M' => constant(&w, 0, 3),
+                'N' => constant(&w, 0, 255),
+                'O' => constant(&w, 0, 127),
+                else => return l.no(node, "this constraint"),
+            } else switch (c) {
+                'w', 'x', 'y' => w.sse |= if (c == 'w') vectors(l) else if (c == 'x') 0xffff else 0xff,
+                'Q' => w.mem = true,
+                'I' => constant(&w, 0, 4095),
+                'J' => constant(&w, -4095, 0),
+                'S' => w.imm = true,
+                // What an instruction can hold is not checked here but by the assembler: a
+                // register is taken where one will do.
+                'K', 'L', 'M', 'N' => if (std.mem.findScalar(u8, text, 'r') == null) {
+                    w.imm = true;
+                },
+                'Z' => constant(&w, 0, 0),
+                else => return l.no(node, "this constraint"),
+            },
+        },
+    };
+    return w;
+}
+fn constant(w: *Want, lo: i64, hi: i64) void {
+    if (w.imm) {
+        w.lo = @min(w.lo, lo);
+        w.hi = @max(w.hi, hi);
+    } else {
+        w.imm = true;
+        w.lo = lo;
+        w.hi = hi;
+    }
+}
+
+/// `register long x __asm__("r10")`: only in such a statement is the register certain.
+fn pinned(l: *Lower, node0: Node.Index) Error!?u32 {
+    var node = node0;
+    while (true) switch (node.get(l.tree)) {
+        .paren_expr => |x| node = x.operand,
+        .cast => |c| switch (c.kind) {
+            .lval_to_rval, .no_op => node = c.operand,
+            else => return null,
+        },
+        .decl_ref_expr => |x| {
+            const v = switch (x.decl.get(l.tree)) {
+                .variable => |v| v,
+                else => return null,
+            };
+            if (v.storage_class != .register) return null;
+            for (l.m.attrs(x.decl)) |r| switch (l.tree.attr_map.get(r).args) {
+                .asm_label => |name| {
+                    const n = named(l, name) orelse return l.no(node, "a variable in this register");
+                    return switch (n) {
+                        .loc => |loc| loc,
+                        else => l.no(node, "a variable in this register"),
+                    };
+                },
+                else => {},
+            };
+            return null;
+        },
+        else => return null,
+    };
+}
+
+const State = struct {
+    /// Taken by an input, by an output that is written before the inputs are read, by the text.
+    in: [2]u32 = .{ 0, 0 },
+    out: [2]u32 = .{ 0, 0 },
+    clobber: [2]u32 = .{ 0, 0 },
+
+    fn index(loc: u32) usize {
+        return if (@as(Loc, @bitCast(loc)).kind == .gp) 0 else 1;
+    }
+    fn bit(loc: u32) u32 {
+        return @as(u32, 1) << @intCast(@as(Loc, @bitCast(loc)).n);
+    }
+    fn pick(s: *State, mask: [2]u32) ?u32 {
+        for (0..2) |k| {
+            const free = mask[k] & ~(s.in[k] | s.out[k] | s.clobber[k]);
+            if (free == 0) continue;
+            const n: u32 = @ctz(free);
+            return if (k == 0) Loc.gp(n) else Loc.sse(n);
+        }
+        return null;
+    }
+};
+
+/// Without the cast that reads it.
+fn object(l: *Lower, node0: Node.Index) Node.Index {
+    var node = node0;
+    while (true) switch (node.get(l.tree)) {
+        .paren_expr => |x| node = x.operand,
+        .cast => |c| if (c.kind == .lval_to_rval or c.kind == .no_op) {
+            node = c.operand;
+        } else return node,
+        else => return node,
+    };
+}
+
+pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
+    const tree = l.tree;
+    const m = l.m;
+    const template = try m.stringText(a.asm_str);
+    if (a.labels.len != 0) return l.no(node, "asm goto");
+    const count = a.outputs.len + a.inputs.len;
+    if (count == 0 and a.clobbers.len == 0 and std.mem.find(u8, template, "%%") == null) {
+        _ = try l.blob(try std.fmt.allocPrint(l.arena, "{s}\n", .{template}), &.{}, .{});
+        return;
+    }
+    if (count > 30) return l.no(node, "more than 30 operands");
+    const items = try l.arena.alloc(Item, count);
+    var s: State = .{};
+    var st_clobbers: u32 = 0;
+    for (a.clobbers) |c| {
+        const text = try m.stringText(c);
+        switch (named(l, text) orelse return m.fail(c.tok(tree), "unknown register '{s}'", .{text})) {
+            .nothing => {},
+            .st => |n| st_clobbers |= @as(u32, 1) << n,
+            .loc => |loc| {
+                const n = @as(Loc, @bitCast(loc)).n;
+                if (State.index(loc) == 0 and n == @as(u32, if (m.arch == .x86_64) 5 else 29)) return l.no(node, "asm that overwrites the frame pointer");
+                if (State.index(loc) == 0 and n == 4 and m.arch == .x86_64) continue;
+                s.clobber[State.index(loc)] |= State.bit(loc);
+            },
+        }
+    }
+
+    for (items, 0..) |*it, i| {
+        const out = i < a.outputs.len;
+        const o = if (out) a.outputs[i] else a.inputs[i - a.outputs.len];
+        const qt = o.expr.qt(tree);
+        it.* = .{
+            .node = o.expr,
+            .name = if (o.name == 0) "" else tree.tokSlice(o.name),
+            .want = try parse(l, o.constraint),
+            .qt = qt.unqualified(),
+            .size = std.math.cast(u32, qt.sizeofOrNull(l.comp) orelse 8) orelse return error.Unsupported,
+            .out = out,
+        };
+        if (out) {
+            it.lval = try l.lval(o.expr);
+            if (it.lval.bits != null and !(it.want.gp != 0)) return l.no(o.expr, "a bit-field here");
+        }
+        if (try pinned(l, o.expr)) |loc| if (it.want.gp != 0 or it.want.sse != 0) {
+            it.want.gp = 0;
+            it.want.sse = 0;
+            if (State.index(loc) == 0) it.want.gp = State.bit(loc) else it.want.sse = State.bit(loc);
+        };
+        it.want.fixed = @popCount(it.want.gp) + @popCount(it.want.sse) == 1;
+        if (it.want.tied) |t| if (out or t >= a.outputs.len) return l.no(o.expr, "this constraint");
+    }
+
+    // Constants, and what must be in memory.
+    for (items) |*it| {
+        const w = &it.want;
+        if (w.tied != null) continue;
+        if (!it.out and w.imm) {
+            if (try value(l, it, w)) |x| {
+                it.imm = x;
+                continue;
+            }
+        }
+        if (w.gp != 0 or w.sse != 0 or w.st != null) continue;
+        if (!w.mem) return l.no(it.node, "an operand that must be a constant");
+        it.mem = true;
+    }
+    // One by one: those with a single choice, then the others.
+    for (items) |*it| if (it.imm == null and !it.mem and it.want.tied == null and it.want.st == null and it.want.fixed) {
+        const loc = if (it.want.gp != 0) Loc.gp(@ctz(it.want.gp)) else Loc.sse(@ctz(it.want.sse));
+        const k = State.index(loc);
+        const side = if (it.out) &s.out[k] else &s.in[k];
+        if (side.* & State.bit(loc) != 0) return l.no(it.node, "two operands in one register");
+        side.* |= State.bit(loc);
+        if (it.out and it.want.both) s.in[k] |= State.bit(loc);
+        it.reg = loc;
+    };
+    for (items) |*it| if (it.imm == null and !it.mem and it.want.tied == null and it.want.st == null and !it.want.fixed) {
+        const rep = l.repOf(it.qt);
+        // Floats go where they are at home if there is a choice.
+        const vec = it.want.sse != 0 and (it.want.gp == 0 or rep == .flt);
+        if ((!vec and it.size > 8) or it.size > 16) {
+            if (!it.want.mem) return l.no(it.node, "an operand of more than one register");
+            it.mem = true;
+            continue;
+        }
+        it.reg = s.pick(if (vec) .{ 0, it.want.sse } else .{ it.want.gp, 0 }) orelse {
+            if (!it.want.mem) return l.no(it.node, "asm with more operands than registers");
+            it.mem = true;
+            continue;
+        };
+        const k = State.index(it.reg.?);
+        if (it.out) s.out[k] |= State.bit(it.reg.?);
+        if (!it.out or it.want.both) s.in[k] |= State.bit(it.reg.?);
+    };
+
+    // What goes in.
+    var args: std.ArrayList([2]u32) = .empty;
+    var before: std.ArrayList(u8) = .empty;
+    var after: std.ArrayList(u8) = .empty;
+    var pushed: [2]?Lower.Ref = .{ null, null };
+    var left: u32 = 0;
+    for (items) |*it| {
+        if (it.imm != null) continue;
+        if (it.mem) {
+            const r = if (it.out) it.lval.ref else blk: {
+                const o = object(l, it.node);
+                if (tree.isLval(o)) break :blk (try l.lval(o)).ref;
+                break :blk try l.inMemory(it.qt, try l.expr(it.node));
+            };
+            const loc = s.pick(.{ general(l), 0 }) orelse return l.no(it.node, "asm with more operands than registers");
+            s.in[0] |= State.bit(loc);
+            it.reg = loc;
+            try args.append(l.arena, .{ try l.addr(r), loc });
+            continue;
+        }
+        const st = if (it.want.tied) |t| items[t].want.st else it.want.st;
+        if (st) |n| {
+            if (it.out) {
+                if (it.want.both) pushed[n] = (try l.convert(try l.get(it.lval), l.repOf(it.qt), .x87)).at;
+                continue;
+            }
+            pushed[n] = (try l.convert(try l.expr(it.node), l.repOf(it.qt), .x87)).at;
+            // Whoever does not say so leaves it there.
+            if (it.want.tied == null and st_clobbers & (@as(u32, 1) << n) == 0) left += 1;
+            continue;
+        }
+        if (it.out and !it.want.both) continue;
+        const v = if (it.out) try l.get(it.lval) else try l.expr(it.node);
+        const loc = if (it.want.tied) |t| blk: {
+            const to = &items[t];
+            if (to.mem) {
+                // The same memory: nothing to do but to fill it.
+                it.mem = true;
+                it.reg = to.reg;
+                _ = try l.set(to.lval, v);
+                break :blk ir.none;
+            }
+            it.reg = to.reg;
+            break :blk to.reg orelse return l.no(it.node, "this constraint");
+        } else it.reg.?;
+        if (loc == ir.none) continue;
+        const bits = try bitsOf(l, it, v, State.index(loc) == 1);
+        s.in[State.index(loc)] |= State.bit(loc);
+        try args.append(l.arena, .{ bits, loc });
+    }
+    // The deeper one first.
+    for ([_]usize{ 1, 0 }) |n| if (pushed[n]) |r| {
+        const loc = s.pick(.{ general(l), 0 }) orelse return l.no(node, "asm with more operands than registers");
+        s.in[0] |= State.bit(loc);
+        try args.append(l.arena, .{ try l.addr(r), loc });
+        try before.print(l.arena, "\tfldt (%{s})\n", .{try regName(l, loc)});
+    };
+
+    // What comes out: two in registers the code generator knows, the others through memory.
+    var o: Lower.Blob = .{ .gp = s.clobber[0] | s.out[0], .sse = s.clobber[1] | s.out[1] };
+    var nret: usize = 0;
+    const outs = items[0..a.outputs.len];
+    const kept = try l.arena.alloc(?Lower.Ref, outs.len);
+    for ([_]u1{ 0, 1 }) |n| for (outs) |*it| if (it.want.st == n) {
+        const loc = s.pick(.{ general(l), 0 }) orelse return l.no(node, "asm with more operands than registers");
+        s.in[0] |= State.bit(loc);
+        it.x87 = try l.temp(16, 16);
+        try args.append(l.arena, .{ try l.addr(it.x87.?), loc });
+        try after.print(l.arena, "\tfstpt (%{s})\n", .{try regName(l, loc)});
+    };
+    for (0..left) |_| try after.appendSlice(l.arena, "\tfstp %st(0)\n");
+    for (outs, kept) |*it, *k| {
+        k.* = null;
+        if (it.mem or it.x87 != null) continue;
+        const loc = it.reg.?;
+        const vec = State.index(loc) == 1;
+        const ty = regType(it.size, vec);
+        if (nret < 2) {
+            o.ret[nret] = .{ .ty = ty, .loc = loc };
+            nret += 1;
+            continue;
+        }
+        const p = s.pick(.{ general(l), 0 }) orelse return l.no(node, "asm with more operands than registers");
+        s.in[0] |= State.bit(p);
+        const t = try l.temp(16, 16);
+        k.* = t;
+        try args.append(l.arena, .{ try l.addr(t), p });
+        const from = try regName(l, loc);
+        const to = try regName(l, p);
+        if (m.arch == .x86_64)
+            try after.print(l.arena, "\t{s} %{s}, (%{s})\n", .{ if (vec) "movups" else "movq", from, to })
+        else if (vec)
+            try after.print(l.arena, "\tstr q{s}, [{s}]\n", .{ from[1..], to })
+        else
+            try after.print(l.arena, "\tstr {s}, [{s}]\n", .{ from, to });
+    }
+
+    const ops = try l.arena.alloc(Operand, count);
+    for (ops, items) |*to, *it| {
+        const st = if (it.want.tied) |t| items[t].want.st else it.want.st;
+        to.* = .{ .name = it.name, .size = @intCast(@min(it.size, 16)), .value = if (it.imm) |x| x else if (it.mem)
+            .{ .mem = .{ .base = try regName(l, it.reg.?) } }
+        else if (st) |n|
+            .{ .reg = if (n == 0) "st" else "st(1)" }
+        else
+            .{ .reg = try regName(l, it.reg.?) } };
+    }
+    m.number += 1;
+    var diag: sig_asm.Diag = .{};
+    var room: usize = 4 * template.len + 1024;
+    const text = while (true) {
+        const buf = try l.arena.alloc(u8, room);
+        break sig_asm.inline_asm.expand(template, ops, .{
+            .target = m.asmTarget(),
+            .style = .gcc,
+            .intel = false,
+            .unique = m.number,
+        }, buf, &diag) catch |e| switch (e) {
+            error.NoSpace => {
+                if (room > 1 << 26) return error.Unsupported;
+                room *= 4;
+                continue;
+            },
+            else => return m.fail(node.tok(tree), "asm: {s}", .{diag.message()}),
+        };
+    };
+    const whole = try std.fmt.allocPrint(l.arena, "{s}{s}\n{s}", .{ before.items, text, after.items });
+    const r = try l.blob(whole, args.items, o);
+
+    nret = 0;
+    for (outs, kept) |*it, k| {
+        if (it.mem) continue;
+        if (it.x87) |t| {
+            _ = try l.set(it.lval, try l.convert(.{ .at = t }, .x87, l.repOf(it.qt)));
+            continue;
+        }
+        const ty = regType(it.size, State.index(it.reg.?) == 1);
+        const v = if (k) |t| try l.load(ty, t, false) else blk: {
+            nret += 1;
+            break :blk r[nret - 1];
+        };
+        _ = try l.set(it.lval, try valueOf(l, it, ty, v));
+    }
+}
+
+fn regType(size: u32, vec: bool) Ty {
+    if (vec) return if (size == 4) .f32 else if (size == 8) .f64 else .v2i64;
+    return if (size <= 1) .i8 else if (size <= 2) .i16 else if (size <= 4) .i32 else .i64;
+}
+
+/// A constant operand, or null if it is none that fits.
+fn value(l: *Lower, it: *const Item, w: *const Want) Error!?Operand.Value {
+    if (l.intConst(it.node)) |x| {
+        if (!l.isPure(it.node)) return null;
+        return if (x >= w.lo and x <= w.hi) .{ .imm = x } else null;
+    }
+    if (l.repOf(it.qt) != .int or w.lo != std.math.minInt(i64)) return null;
+    // With a register to choose, only numbers: an address needs an instruction of its own.
+    if (w.gp != 0) return null;
+    const p = (try Data.address(l.m, it.node)) orelse return null;
+    if (p.name) |name| return .{ .symbol = .{ .name = try l.m.quoted(name), .addend = p.off } };
+    return .{ .imm = p.off };
+}
+
+/// The value as a register of its kind takes it.
+fn bitsOf(l: *Lower, it: *const Item, v: Lower.Value, vec: bool) Error!V {
+    const ty = regType(it.size, vec);
+    switch (v) {
+        .none => return error.Unsupported,
+        .v => |x| {
+            const from = l.f.typeOf(x);
+            if (from.isSse() == vec) return x;
+            if (from.size() < 4) return l.no(it.node, "this operand in a vector register");
+            return l.conv(.bitcast, ty, from, x);
+        },
+        .at => |r| {
+            if (it.size < 4 and vec) return l.no(it.node, "this operand in a vector register");
+            if (!std.math.isPowerOfTwo(it.size)) return l.no(it.node, "an operand of this size");
+            return l.load(ty, r, false);
+        },
+        .pair => |p| {
+            if (!vec) return l.no(it.node, "a 128-bit integer in registers");
+            const t = try l.temp(16, 16);
+            try l.store(.i64, t, p[0], false);
+            try l.store(.i64, Lower.at(t, 8), p[1], false);
+            return l.load(.v2i64, t, false);
+        },
+    }
+}
+fn valueOf(l: *Lower, it: *const Item, ty: Ty, v: V) Error!Lower.Value {
+    const rep = l.repOf(it.qt);
+    switch (rep) {
+        .int => |i| if (ty == i.ty) return .{ .v = v },
+        .flt => |t| if (ty == t) return .{ .v = v },
+        else => {},
+    }
+    // The same bytes under another name.
+    const t = try l.temp(16, 16);
+    try l.store(ty, t, v, false);
+    return l.read(it.qt, t);
+}

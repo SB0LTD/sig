@@ -389,6 +389,8 @@ pub const Node = union(enum) {
         qt: QualType,
         static: bool,
         @"inline": bool,
+        /// Written with `extern`: this decides whether an inline definition is one for other files too.
+        @"extern": bool = false,
         body: ?Node.Index,
         /// Actual, non-tentative definition of this function.
         definition: ?Node.Index,
@@ -862,6 +864,7 @@ pub const Node = union(enum) {
                             .qt = @bitCast(node_data[0]),
                             .static = attr.static,
                             .@"inline" = attr.@"inline",
+                            .@"extern" = attr.@"extern",
                             .body = null,
                             .definition = unpackOptIndex(node_data[2]),
                         },
@@ -875,6 +878,7 @@ pub const Node = union(enum) {
                             .qt = @bitCast(node_data[0]),
                             .static = attr.static,
                             .@"inline" = attr.@"inline",
+                            .@"extern" = attr.@"extern",
                             .body = @fromBackingInt(node_data[2]),
                             .definition = null,
                         },
@@ -2273,6 +2277,7 @@ pub fn setNode(tree: *Tree, node: Node, index: usize) !void {
             repr.data[1] = @bitCast(Node.Repr.DeclAttr{
                 .static = function.static,
                 .@"inline" = function.@"inline",
+                .@"extern" = function.@"extern",
             });
             if (function.body) |some| {
                 repr.data[2] = @backingInt(some);

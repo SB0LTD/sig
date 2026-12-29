@@ -1,0 +1,952 @@
+//! One C file as assembly text: its names, what they mean to the linker, and the order in which
+//! functions and data are written. Lower.sig does the functions, Data.sig the values.
+//!
+//! The whole file becomes one text for zpm's assembler, as with GCC. So inline assembly, assembly
+//! at file level, aliases, sections and unwind tables need no second way, and `-S` is this text.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const aro = @import("aro");
+const opt = @import("sig_opt");
+const sig_asm = @import("sig_asm");
+const Tree = aro.Tree;
+const Node = Tree.Node;
+const QualType = aro.QualType;
+const Attribute = aro.Attribute;
+const Visibility = Attribute.Args.Visibility;
+const Data = @import("Data.sig");
+const Lower = @import("Lower.sig");
+
+const Module = @This();
+
+pub const Error = error{ OutOfMemory, NoSpace, Unsupported, Reported };
+
+pub const Format = enum { elf, coff, macho };
+pub const Arch = enum { x86_64, aarch64 };
+
+pub const Options = struct {
+    pic: bool = false,
+    pie: bool = false,
+    optimize: bool = false,
+    small: bool = false,
+    function_sections: bool = false,
+    data_sections: bool = false,
+    common: bool = false,
+    omit_frame_pointer: bool = true,
+    unwind_tables: bool = true,
+    debug_lines: bool = false,
+    /// -fsanitize=undefined with traps.
+    trap_undefined: bool = false,
+    wrapv: bool = false,
+    builtins: bool = true,
+    strict_align: bool = false,
+    visibility: Visibility = .default,
+    /// `inline` as before C99: a definition for all files unless it says `extern` too.
+    gnu_inline: bool = false,
+    tls_model: ?Attribute.Args.TlsModel = null,
+};
+
+/// What `aux` of a symbol or of a call names.
+pub const Sym = struct {
+    kind: Kind,
+    /// The name as the assembler wants it, or the instructions of a blob, one a line.
+    text: []const u8,
+    const Kind = enum {
+        /// Its address is a fixed distance away.
+        direct,
+        /// Its address is in the global offset table (or, on Windows, in the import table).
+        indirect,
+        /// Instructions to put where a call would be.
+        blob,
+    };
+};
+
+pub const Global = struct {
+    /// Of C.
+    name: []const u8,
+    /// Of the assembler, unquoted.
+    link: []const u8,
+    kind: enum { function, variable },
+    qt: QualType,
+    /// The declaration with the body or initializer; of a tentative definition, the last one.
+    def: ?Node.Index = null,
+    tentative: bool = false,
+    static: bool = false,
+    /// No inline definition of C99 counts for other files unless some declaration says so.
+    any_plain: bool = false,
+    any_extern: bool = false,
+    any_inline: bool = false,
+    gnu_inline: bool = false,
+    /// The definition says `extern inline`.
+    extern_def: bool = false,
+    thread_local: bool = false,
+    needed: bool = false,
+    used: bool = false,
+    weak: bool = false,
+    selectany: bool = false,
+    is_const: bool = false,
+    common: ?bool = null,
+    dllimport: bool = false,
+    dllexport: bool = false,
+    noreturn_: bool = false,
+    returns_twice: bool = false,
+    naked: bool = false,
+    visibility: ?Visibility = null,
+    section: ?[]const u8 = null,
+    alias: ?[]const u8 = null,
+    weakref: ?[]const u8 = null,
+    ifunc: ?[]const u8 = null,
+    constructor: ?u32 = null,
+    destructor: ?u32 = null,
+    tls_model: ?Attribute.Args.TlsModel = null,
+    alignment: u32 = 0,
+    tok: Tree.TokenIndex,
+
+    /// The definition here is not the one other files see.
+    fn onlyInline(g: *const Global) bool {
+        if (g.static or g.kind != .function or !g.any_inline) return false;
+        if (g.gnu_inline) return g.extern_def;
+        return !g.any_plain and !g.any_extern;
+    }
+    pub fn isLocal(g: *const Global) bool {
+        return g.static or (g.def != null and g.onlyInline());
+    }
+    pub fn isDefined(g: *const Global) bool {
+        return g.def != null or g.alias != null or g.ifunc != null;
+    }
+};
+
+pub const Problem = struct { tok: Tree.TokenIndex, text: []const u8 };
+
+gpa: Allocator,
+/// Lives as long as the module.
+arena: Allocator,
+tree: *const Tree,
+comp: *aro.Compilation,
+arch: Arch,
+format: Format,
+abi: opt.cabi.Abi,
+features: opt.select.Features,
+lse: bool,
+o: Options,
+
+out: std.Io.Writer.Allocating,
+globals: std.array_hash_map.String(*Global) = .empty,
+/// Declarations that belong to `globals`.
+known: std.AutoHashMapUnmanaged(Node.Index, void) = .empty,
+queue: std.ArrayList(*Global) = .empty,
+syms: std.ArrayList(Sym) = .empty,
+sym_index: std.StringHashMapUnmanaged(u32) = .empty,
+/// Text of constants to their label.
+constants: std.StringHashMapUnmanaged(u32) = .empty,
+/// String literals and static variables inside functions: a function may be compiled twice.
+strings: std.AutoHashMapUnmanaged(Node.Index, u32) = .empty,
+statics: std.AutoHashMapUnmanaged(Node.Index, *Static) = .empty,
+statics_queue: std.ArrayList(*Static) = .empty,
+/// Numbers of `.file`.
+files: std.array_hash_map.Auto(aro.Source.Id, void) = .empty,
+/// Constants that are used, written at the end: the text of a function may be thrown away.
+pool: std.ArrayList(Constant) = .empty,
+ranges: std.ArrayList(Range) = .empty,
+main_path: []const u8 = "",
+number: u32 = 0,
+problem: ?Problem = null,
+mem: []align(16) u8 = &.{},
+
+/// A variable of a function that lives as long as the program, or a static compound literal.
+pub const Static = struct { link: []const u8, sym: u32, qt: QualType, init: ?Node.Index, node: Node.Index, thread_local: bool, alignment: u32, section: ?[]const u8, is_const: bool, done: bool = false };
+
+const Constant = struct { link: []const u8, bytes: []const u8, alignment: u32 };
+
+pub fn deinit(m: *Module) void {
+    const gpa = m.gpa;
+    m.pool.deinit(gpa);
+    m.out.deinit();
+    m.globals.deinit(gpa);
+    m.known.deinit(gpa);
+    m.queue.deinit(gpa);
+    m.syms.deinit(gpa);
+    m.sym_index.deinit(gpa);
+    m.constants.deinit(gpa);
+    m.strings.deinit(gpa);
+    m.statics.deinit(gpa);
+    m.statics_queue.deinit(gpa);
+    m.files.deinit(gpa);
+    m.ranges.deinit(gpa);
+    m.gpa.free(m.mem);
+}
+
+pub fn asmTarget(m: *const Module) sig_asm.Target {
+    return .{
+        .arch = switch (m.arch) {
+            .x86_64 => .x86_64,
+            .aarch64 => .aarch64,
+        },
+        .format = switch (m.format) {
+            .elf => .elf,
+            .coff => .coff,
+            .macho => .macho,
+        },
+    };
+}
+
+pub fn fail(m: *Module, tok: Tree.TokenIndex, comptime fmt: []const u8, args: anytype) Error {
+    m.problem = .{ .tok = tok, .text = std.fmt.allocPrint(m.arena, fmt, args) catch return error.OutOfMemory };
+    return error.Reported;
+}
+
+pub fn print(m: *Module, comptime fmt: []const u8, args: anytype) Error!void {
+    m.out.writer.print(fmt, args) catch return error.OutOfMemory;
+}
+
+pub fn fmtText(m: *Module, comptime fmt: []const u8, args: anytype) Error![]const u8 {
+    return std.fmt.allocPrint(m.arena, fmt, args) catch error.OutOfMemory;
+}
+
+// Names.
+
+/// The name with quotes where the assembler needs them.
+pub fn quoted(m: *Module, name: []const u8) Error![]const u8 {
+    for (name) |c| switch (c) {
+        'a'...'z', 'A'...'Z', '0'...'9', '_', '.' => {},
+        else => return m.fmtText("\"{s}\"", .{name}),
+    };
+    return name;
+}
+/// What C calls `name`.
+pub fn linkName(m: *Module, name: []const u8) Error![]const u8 {
+    return if (m.format == .macho) m.fmtText("_{s}", .{name}) else name;
+}
+/// A label the linker never sees.
+pub fn localLabel(m: *Module, what: []const u8) Error![]const u8 {
+    m.number += 1;
+    return m.fmtText("{s}{s}{d}", .{ if (m.format == .macho) "L" else ".L", what, m.number });
+}
+
+pub fn addSym(m: *Module, s: Sym) Error!u32 {
+    try m.syms.append(m.gpa, s);
+    return @intCast(m.syms.items.len - 1);
+}
+/// A symbol of the assembler by its (unquoted) name.
+pub fn symNamed(m: *Module, link: []const u8, indirect: bool) Error!u32 {
+    const key = try m.fmtText("{s}{s}", .{ if (indirect) "*" else "=", link });
+    const e = try m.sym_index.getOrPut(m.gpa, key);
+    if (!e.found_existing) {
+        errdefer _ = m.sym_index.remove(key);
+        e.value_ptr.* = try m.addSym(.{ .kind = if (indirect) .indirect else .direct, .text = try m.quoted(link) });
+    }
+    return e.value_ptr.*;
+}
+/// A function of the C library or of compiler-rt.
+pub fn library(m: *Module, name: []const u8) Error!u32 {
+    if (m.globals.get(name)) |g| {
+        if (g.isDefined()) m.need(g) catch return error.OutOfMemory;
+        return m.symNamed(g.link, false);
+    }
+    return m.symNamed(try m.linkName(name), false);
+}
+pub fn blob(m: *Module, text: []const u8) Error!u32 {
+    return m.addSym(.{ .kind = .blob, .text = text });
+}
+
+/// Whether the address must come from a table: the thing may be in another file of the program.
+fn isIndirect(m: *const Module, g: *const Global) bool {
+    if (g.isLocal()) return false;
+    const vis = g.visibility orelse m.o.visibility;
+    const hidden = vis != .default;
+    switch (m.format) {
+        .coff => return g.dllimport and !g.isDefined(),
+        .macho => return !g.isDefined() or g.weak or g.tentative,
+        .elf => {
+            if (g.isDefined()) return m.o.pic and !m.o.pie and !hidden;
+            // A weak symbol without a definition is 0, which no distance reaches.
+            if (g.weak) return true;
+            if (hidden) return false;
+            return m.o.pic or m.o.pie;
+        },
+    }
+}
+pub fn symOf(m: *Module, g: *Global) Error!u32 {
+    try m.need(g);
+    if (g.weakref) |to| {
+        const name = try m.linkName(to);
+        return m.symNamed(name, m.format != .coff);
+    }
+    if (g.dllimport and !g.isDefined() and m.format == .coff) return m.symNamed(try m.fmtText("__imp_{s}", .{g.link}), true);
+    return m.symNamed(g.link, m.isIndirect(g));
+}
+/// The same for a call: the linker makes a jump where one is needed.
+pub fn calleeOf(m: *Module, g: *Global) Error!u32 {
+    try m.need(g);
+    if (g.weakref) |to| return m.symNamed(try m.linkName(to), false);
+    if (g.dllimport and !g.isDefined() and m.format == .coff) return m.symOf(g);
+    return m.symNamed(g.link, false);
+}
+pub fn need(m: *Module, g: *Global) Error!void {
+    if (g.needed) return;
+    g.needed = true;
+    if (g.def != null) try m.queue.append(m.gpa, g);
+}
+
+// Tokens of a function.
+
+/// The first token behind the opening brace, and the closing one.
+pub fn bodyTokens(m: *const Module, def: Node.Index) [2]Tree.TokenIndex {
+    const body = def.get(m.tree).function.body.?;
+    const first = body.get(m.tree).compound_stmt.l_brace_tok + 1;
+    const ids = m.tree.tokens.items(.id);
+    var depth: u32 = 1;
+    var t = first;
+    while (t < ids.len) : (t += 1) switch (ids[t]) {
+        .l_brace => depth += 1,
+        .r_brace => {
+            depth -= 1;
+            if (depth == 0) break;
+        },
+        else => {},
+    };
+    return .{ first, t };
+}
+
+/// What `&&name` is: the number of the token that defines the label, in the function around `tok`.
+/// A computed goto compares with it.
+pub fn labelNumber(m: *const Module, tok: Tree.TokenIndex, name: []const u8) ?i64 {
+    const ids = m.tree.tokens.items(.id);
+    for (m.tree.root_decls.items) |d| switch (d.get(m.tree)) {
+        .function => |f| {
+            if (f.body == null) continue;
+            const r = m.bodyTokens(d);
+            if (tok < r[0] or tok >= r[1]) continue;
+            for (r[0]..r[1]) |t| {
+                if (ids[t] != .identifier and ids[t] != .extended_identifier) continue;
+                if (ids[t + 1] == .colon and std.mem.eql(u8, m.tree.tokSlice(@intCast(t)), name)) return @intCast(t);
+            }
+            return null;
+        },
+        else => {},
+    };
+    return null;
+}
+
+// Declarations.
+
+pub fn attrs(m: *Module, node: Node.Index) []const Attribute.Map.Ref {
+    return m.tree.attr_map.attrs(@as(Node.OptIndex, .pack(node)));
+}
+
+/// Joins a declaration at file level, or an `extern` one inside a function, to what is known.
+pub fn declare(m: *Module, node: Node.Index) Error!*Global {
+    const n = node.get(m.tree);
+    const name_tok, const qt = switch (n) {
+        .function => |f| .{ f.name_tok, f.qt },
+        .variable => |v| .{ v.name_tok, v.qt },
+        else => unreachable,
+    };
+    const name = m.tree.tokSlice(name_tok);
+    const e = try m.globals.getOrPut(m.gpa, name);
+    if (!e.found_existing) {
+        const g = m.arena.create(Global) catch |x| {
+            _ = m.globals.pop();
+            return x;
+        };
+        e.value_ptr.* = g;
+        g.* = .{
+            .name = name,
+            .link = name,
+            .kind = if (n == .function) .function else .variable,
+            .qt = qt,
+            .tok = name_tok,
+            .gnu_inline = m.o.gnu_inline,
+        };
+        g.link = try m.linkName(name);
+    }
+    const g = e.value_ptr.*;
+    try m.known.put(m.gpa, node, {});
+    // An array gets its length from any of its declarations.
+    if (g.qt.hasIncompleteSize(m.comp) and !qt.hasIncompleteSize(m.comp)) g.qt = qt;
+    switch (n) {
+        .function => |f| {
+            if (f.static) g.static = true;
+            if (f.@"inline") g.any_inline = true else g.any_plain = true;
+            if (f.@"extern") g.any_extern = true;
+            if (f.body != null) {
+                g.extern_def = f.@"inline" and f.@"extern";
+                g.def = node;
+                g.qt = qt;
+                g.tok = name_tok;
+            }
+        },
+        .variable => |v| {
+            if (v.storage_class == .static) g.static = true;
+            if (v.thread_local) g.thread_local = true;
+            if (v.initializer != null) {
+                g.def = node;
+                g.tentative = false;
+                g.qt = qt;
+                g.tok = name_tok;
+            } else if (v.storage_class != .@"extern" and (g.def == null or g.tentative)) {
+                g.def = node;
+                g.tentative = true;
+                g.tok = name_tok;
+            }
+            if (isConst(m, qt)) g.is_const = true;
+        },
+        else => unreachable,
+    }
+    try m.addAttributes(g, node);
+    return g;
+}
+
+/// What a declaration stands for, or null for a variable of a function.
+pub fn globalOf(m: *Module, decl: Node.Index) Error!?*Global {
+    const name_tok = switch (decl.get(m.tree)) {
+        .function => |f| f.name_tok,
+        .variable => |v| blk: {
+            if (v.storage_class != .@"extern" and !m.known.contains(decl)) return null;
+            break :blk v.name_tok;
+        },
+        else => return null,
+    };
+    if (m.known.contains(decl)) return m.globals.get(m.tree.tokSlice(name_tok)).?;
+    return try m.declare(decl);
+}
+
+pub fn isConst(m: *Module, qt: QualType) bool {
+    if (qt.@"volatile") return false;
+    if (qt.@"const") return true;
+    if (qt.get(m.comp, .array)) |a| return m.isConst(a.elem);
+    return false;
+}
+
+fn addAttributes(m: *Module, g: *Global, node: Node.Index) Error!void {
+    if (m.tree.attr_map.requestedAlignment(@as(Node.OptIndex, .pack(node)), m.comp)) |a| g.alignment = @max(g.alignment, a);
+    for (m.attrs(node)) |ref| {
+        const a = m.tree.attr_map.get(ref);
+        switch (a.args) {
+            .weak => g.weak = true,
+            .selectany => g.selectany = true,
+            .used, .retain => g.used = true,
+            .visibility => |v| g.visibility = v,
+            .section => |s| g.section = try m.arena.dupe(u8, s),
+            .alias => |s| g.alias = try m.arena.dupe(u8, s),
+            .ifunc => |s| g.ifunc = try m.arena.dupe(u8, s),
+            .weakref => |s| {
+                g.weak = true;
+                if (s) |x| g.weakref = try m.arena.dupe(u8, x);
+            },
+            // The label is the whole name: no underscore is put in front.
+            .asm_label => |s| g.link = try m.arena.dupe(u8, if (std.mem.startsWith(u8, s, "\x01")) s[1..] else s),
+            .constructor => |c| g.constructor = c.priority,
+            .destructor => |c| g.destructor = c.priority,
+            .tls_model => |t| g.tls_model = t,
+            .common => g.common = true,
+            .nocommon => g.common = false,
+            .dllimport => g.dllimport = true,
+            .dllexport => g.dllexport = true,
+            .gnu_inline => g.gnu_inline = true,
+            .noreturn => g.noreturn_ = true,
+            .returns_twice => g.returns_twice = true,
+            .naked => g.naked = true,
+            .internal_linkage => g.static = true,
+            else => {},
+        }
+    }
+    if (g.weakref == null) {
+        // `weakref` and `alias` may be two attributes.
+        for (m.attrs(node)) |ref| if (m.tree.attr_map.get(ref).args == .weakref) {
+            g.weakref = g.alias;
+            g.alias = null;
+        };
+    }
+}
+
+// The file.
+
+pub fn run(m: *Module) Error!void {
+    for (m.tree.root_decls.items) |node| switch (node.get(m.tree)) {
+        .function => _ = try m.declare(node),
+        .variable => |v| if (!v.implicit) {
+            _ = try m.declare(node);
+        },
+        else => {},
+    };
+    for (m.tree.root_decls.items) |node| switch (node.get(m.tree)) {
+        .global_asm => |a| {
+            const text = try m.stringText(a.asm_str);
+            // Where the assembler starts, whatever stood before.
+            try m.print("\t.text\n{s}\n", .{text});
+        },
+        else => {},
+    };
+    for (m.globals.values()) |g| {
+        if (g.alias) |to| if (m.globals.get(to)) |t| {
+            if (t != g) try m.need(t);
+        };
+        if (g.ifunc) |to| if (m.globals.get(to)) |t| try m.need(t);
+        if (g.def == null) continue;
+        const root = !g.isLocal() or g.used or g.constructor != null or g.destructor != null;
+        if (root) try m.need(g);
+    }
+    var i: usize = 0;
+    var k: usize = 0;
+    while (i < m.queue.items.len or k < m.statics_queue.items.len) {
+        if (i < m.queue.items.len) {
+            const g = m.queue.items[i];
+            i += 1;
+            switch (g.kind) {
+                .function => try Lower.function(m, g),
+                .variable => try m.variable(g),
+            }
+        } else {
+            const s = m.statics_queue.items[k];
+            k += 1;
+            try m.static(s);
+        }
+    }
+    if (m.pool.items.len != 0) try m.section("", .rodata, false, "");
+    for (m.pool.items) |c| {
+        try m.alignTo(c.alignment);
+        try m.print("{s}:\n", .{c.link});
+        try m.writeBytes(c.bytes);
+    }
+    for (m.globals.values()) |g| try m.finish(g);
+    if (m.o.debug_lines) try m.debugEnd();
+    switch (m.format) {
+        .elf => try m.print("\t.section .note.GNU-stack,\"\",@progbits\n", .{}),
+        .macho => try m.print("\t.subsections_via_symbols\n", .{}),
+        .coff => {},
+    }
+}
+
+pub fn stringText(m: *Module, node: Node.Index) Error![]const u8 {
+    const v = m.tree.value_map.get(node) orelse return m.fail(node.tok(m.tree), "this must be a string literal", .{});
+    if (!v.is(.bytes, m.comp)) return m.fail(node.tok(m.tree), "this must be a string literal", .{});
+    const b = v.toBytes(m.comp);
+    return if (b.len > 0 and b[b.len - 1] == 0) b[0 .. b.len - 1] else b;
+}
+
+/// Aliases, and weak or hidden names that are defined elsewhere.
+fn finish(m: *Module, g: *Global) Error!void {
+    const name = try m.quoted(g.link);
+    if (g.weakref) |to| {
+        if (g.needed) try m.print("\t{s} {s}\n", .{ weakReference(m), try m.quoted(try m.linkName(to)) });
+        return;
+    }
+    if (g.alias orelse g.ifunc) |to| {
+        const target = if (m.globals.get(to)) |t| t.link else try m.linkName(to);
+        try m.linkage(g, name);
+        if (m.format == .elf) try m.print("\t.type {s},@{s}\n", .{ name, if (g.ifunc != null) "gnu_indirect_function" else if (g.kind == .function) "function" else if (g.thread_local) "tls_object" else "object" });
+        if (g.ifunc != null and m.format != .elf) return m.fail(g.tok, "ifunc is known on ELF targets only", .{});
+        return m.print("\t.set {s}, {s}\n", .{ name, try m.quoted(target) });
+    }
+    if (g.def != null or !g.needed) return;
+    if (g.weak) try m.print("\t{s} {s}\n", .{ weakReference(m), name });
+    if (g.visibility) |v| if (v != .default and m.format == .elf) try m.print("\t.{t} {s}\n", .{ v, name });
+}
+fn weakReference(m: *const Module) []const u8 {
+    return if (m.format == .macho) ".weak_reference" else ".weak";
+}
+
+/// Global or local, weak, hidden.
+pub fn linkage(m: *Module, g: *const Global, name: []const u8) Error!void {
+    if (g.isLocal()) return;
+    const vis = g.visibility orelse m.o.visibility;
+    const weak = g.weak or (g.selectany and m.format != .coff);
+    switch (m.format) {
+        .elf => {
+            try m.print("\t.{s} {s}\n", .{ if (weak) "weak" else "globl", name });
+            if (vis != .default) try m.print("\t.{t} {s}\n", .{ vis, name });
+        },
+        .macho => {
+            try m.print("\t.globl {s}\n", .{name});
+            if (weak) try m.print("\t.weak_definition {s}\n", .{name});
+            if (vis != .default) try m.print("\t.private_extern {s}\n", .{name});
+            if (g.used) try m.print("\t.no_dead_strip {s}\n", .{name});
+        },
+        .coff => {
+            try m.print("\t.{s} {s}\n", .{ if (weak) "weak" else "globl", name });
+            if (g.dllexport) {
+                try m.print("\t.section .drectve,\"yn\"\n\t.ascii \" -export:{s}{s}\"\n", .{ g.link, if (g.kind == .variable) ",data" else "" });
+            }
+        },
+    }
+}
+
+/// The section a definition goes to, for `.section`.
+pub fn section(m: *Module, name: []const u8, kind: enum { text, data, rodata, relro, bss, tdata, tbss }, own: bool, link: []const u8) Error!void {
+    switch (m.format) {
+        .elf => {
+            const flags: []const u8, const ty: []const u8 = switch (kind) {
+                .text => .{ "ax", "progbits" },
+                .data, .relro => .{ "aw", "progbits" },
+                .rodata => .{ "a", "progbits" },
+                .bss => .{ "aw", "nobits" },
+                .tdata => .{ "awT", "progbits" },
+                .tbss => .{ "awT", "nobits" },
+            };
+            const base = if (name.len != 0) name else switch (kind) {
+                .text => ".text",
+                .data => ".data",
+                .relro => ".data.rel.ro",
+                .rodata => ".rodata",
+                .bss => ".bss",
+                .tdata => ".tdata",
+                .tbss => ".tbss",
+            };
+            const whole = if (own and name.len == 0) try m.fmtText("{s}.{s}", .{ base, link }) else base;
+            try m.print("\t.section {s},\"{s}\",@{s}\n", .{ try m.quoted(whole), flags, ty });
+        },
+        .macho => {
+            if (name.len != 0) return m.print("\t.section {s}\n", .{name});
+            try m.print("\t.section {s}\n", .{switch (kind) {
+                .text => "__TEXT,__text,regular,pure_instructions",
+                .data => "__DATA,__data",
+                .rodata => "__TEXT,__const",
+                .relro => "__DATA,__const",
+                .bss => "__DATA,__bss,zerofill",
+                .tdata => "__DATA,__thread_data,thread_local_regular",
+                .tbss => "__DATA,__thread_bss,thread_local_zerofill",
+            }});
+        },
+        .coff => {
+            const flags = switch (kind) {
+                .text => "xr",
+                .data => "dw",
+                .rodata, .relro => "dr",
+                .bss => "bw",
+                .tdata, .tbss => "dw",
+            };
+            const base = if (name.len != 0) name else switch (kind) {
+                .text => ".text",
+                .data => ".data",
+                .rodata, .relro => ".rdata",
+                .bss => ".bss",
+                .tdata, .tbss => ".tls$",
+            };
+            try m.print("\t.section {s},\"{s}\"\n", .{ try m.quoted(base), flags });
+        },
+    }
+}
+
+pub fn alignTo(m: *Module, alignment: u32) Error!void {
+    if (alignment > 1) try m.print("\t.p2align {d}\n", .{std.math.log2_int(u32, alignment)});
+}
+
+fn variable(m: *Module, g: *Global) Error!void {
+    if (g.qt.hasIncompleteSize(m.comp)) {
+        // A tentative array of unknown length has one element.
+        return m.fail(g.tok, "'{s}' has an incomplete type", .{g.name});
+    }
+    const init = g.def.?.get(m.tree).variable.initializer;
+    try m.object(.{
+        .g = g,
+        .link = g.link,
+        .qt = g.qt,
+        .init = init,
+        .thread_local = g.thread_local,
+        .alignment = @max(g.alignment, g.qt.alignof(m.comp)),
+        .section = g.section,
+        .is_const = g.is_const and !g.weak,
+        .tok = g.tok,
+    });
+    if (g.constructor != null or g.destructor != null) return m.fail(g.tok, "constructor on a variable", .{});
+}
+
+fn static(m: *Module, s: *Static) Error!void {
+    if (s.done) return;
+    s.done = true;
+    try m.object(.{
+        .g = null,
+        .link = s.link,
+        .qt = s.qt,
+        .init = s.init,
+        .thread_local = s.thread_local,
+        .alignment = s.alignment,
+        .section = s.section,
+        .is_const = s.is_const,
+        .tok = s.node.tok(m.tree),
+    });
+}
+
+const Object = struct {
+    g: ?*const Global,
+    link: []const u8,
+    qt: QualType,
+    init: ?Node.Index,
+    thread_local: bool,
+    alignment: u32,
+    section: ?[]const u8,
+    is_const: bool,
+    tok: Tree.TokenIndex,
+};
+
+fn object(m: *Module, x: Object) Error!void {
+    const name = try m.quoted(x.link);
+    var data: Data = .{ .m = m };
+    defer data.deinit();
+    try data.build(x.qt, x.init);
+    const size = data.bytes.items.len;
+    const empty = data.isZero();
+    if (x.thread_local and m.format == .macho) return m.threadLocalMachO(x, &data);
+    if (x.g) |g| {
+        const common = g.common orelse m.o.common;
+        if (g.tentative and common and !g.static and !g.weak and x.section == null and !x.thread_local and m.format != .macho) {
+            if (m.format == .elf) if (g.visibility) |v| if (v != .default) try m.print("\t.{t} {s}\n", .{ v, name });
+            // COFF gives the alignment as a power of two.
+            return m.print("\t.comm {s}, {d}, {d}\n", .{ name, @max(size, 1), if (m.format == .coff) std.math.log2_int(u32, x.alignment) else x.alignment });
+        }
+        try m.linkage(g, name);
+    }
+    const once = if (x.g) |g| g.selectany and m.format == .coff else false;
+    if (once) {
+        try m.print("\t.section {s}${s},\"{s}\",discard,{s}\n", .{ if (x.is_const) ".rdata" else ".data", x.link, if (x.is_const) "dr" else "dw", name });
+    } else try m.section(
+        x.section orelse "",
+        if (x.thread_local) (if (empty and m.format != .coff) .tbss else .tdata) else if (x.is_const) (if (data.relocs.items.len != 0) .relro else .rodata) else if (empty and x.section == null) .bss else .data,
+        m.o.data_sections,
+        x.link,
+    );
+    try m.alignTo(x.alignment);
+    if (m.format == .elf) {
+        try m.print("\t.type {s},@{s}\n", .{ name, if (x.thread_local) "tls_object" else "object" });
+        try m.print("\t.size {s}, {d}\n", .{ name, size });
+    }
+    try m.print("{s}:\n", .{name});
+    // Two names must not share an address, and Mach-O cuts sections at symbols.
+    if (size == 0 and m.format != .elf) return m.print("\t.zero 1\n", .{});
+    try data.write();
+}
+
+pub const Bytes = struct {
+    bytes: [32]u8 = @splat(0),
+    len: usize,
+    pub fn slice(b: *const Bytes) []const u8 {
+        return b.bytes[0..b.len];
+    }
+};
+
+/// How a number of the front end looks in memory as a value of type `qt`; null: it is no number.
+pub fn scalarBytes(m: *Module, v: aro.Value, qt: QualType, node: Node.Index) Error!?Bytes {
+    const comp = m.comp;
+    const sk = qt.scalarKind(comp);
+    if (sk == .none) return null;
+    const size = qt.sizeof(comp);
+    if (size > 32) return m.fail(node.tok(m.tree), "constants of more than 256 bits are not supported", .{});
+    var b: Bytes = .{ .len = @intCast(size) };
+    switch (sk) {
+        .float => if (!m.floatBytes(b.bytes[0..], v.toFloat(f128, comp), qt)) return m.fail(node.tok(m.tree), "constants of this floating point type are not supported", .{}),
+        .complex_float => {
+            const part = qt.toReal(comp);
+            const half: usize = @intCast(size / 2);
+            if (!m.floatBytes(b.bytes[0..], v.toFloat(f128, comp), part) or !m.floatBytes(b.bytes[half..], v.imag(f128, comp), part))
+                return m.fail(node.tok(m.tree), "constants of this complex type are not supported", .{});
+        },
+        .complex_int => return null,
+        else => {
+            const x: i128 = switch (comp.interner.get(v.ref())) {
+                .null => 0,
+                .int => v.toInt(i128, comp) orelse @bitCast(v.toInt(u128, comp) orelse return m.fail(node.tok(m.tree), "constants of more than 128 bits are not supported", .{})),
+                else => return null,
+            };
+            std.mem.writeInt(i128, b.bytes[0..16], x, .little);
+            if (size > 16 and x < 0) @memset(b.bytes[16..], 0xff);
+            if (sk == .bool) b.bytes[0] = @intFromBool(x != 0);
+        },
+    }
+    return b;
+}
+fn floatBytes(m: *Module, to: []u8, x: f128, qt: QualType) bool {
+    switch (qt.base(m.comp).type.float.bits(m.comp)) {
+        16 => {
+            if (qt.base(m.comp).type.float == .bf16) return false;
+            std.mem.writeInt(u16, to[0..2], @bitCast(@as(f16, @floatCast(x))), .little);
+        },
+        32 => std.mem.writeInt(u32, to[0..4], @bitCast(@as(f32, @floatCast(x))), .little),
+        64 => std.mem.writeInt(u64, to[0..8], @bitCast(@as(f64, @floatCast(x))), .little),
+        80 => std.mem.writeInt(u80, to[0..10], @bitCast(@as(f80, @floatCast(x))), .little),
+        128 => std.mem.writeInt(u128, to[0..16], @bitCast(x), .little),
+        else => return false,
+    }
+    return true;
+}
+
+fn threadLocalMachO(m: *Module, x: Object, data: *Data) Error!void {
+    const name = try m.quoted(x.link);
+    const init = try m.quoted(try m.fmtText("{s}$tlv$init", .{x.link}));
+    try m.section("", if (data.isZero()) .tbss else .tdata, false, "");
+    try m.alignTo(x.alignment);
+    try m.print("{s}:\n", .{init});
+    try data.write();
+    try m.print("\t.section __DATA,__thread_vars,thread_local_variables\n", .{});
+    if (x.g) |g| try m.linkage(g, name);
+    try m.print("\t.p2align 3\n{s}:\n\t.quad __tlv_bootstrap\n\t.quad 0\n\t.quad {s}\n", .{ name, init });
+}
+
+/// Bytes that never change, by their value.
+pub fn constant(m: *Module, bytes: []const u8, alignment: u32) Error!u32 {
+    const key = try m.fmtText("{d}:{s}", .{ alignment, bytes });
+    if (m.constants.get(key)) |s| return s;
+    const link = try m.localLabel("C");
+    try m.pool.append(m.gpa, .{ .link = link, .bytes = try m.arena.dupe(u8, bytes), .alignment = alignment });
+    const s = try m.symNamed(link, false);
+    try m.constants.put(m.gpa, key, s);
+    return s;
+}
+
+pub fn writeBytes(m: *Module, bytes: []const u8) Error!void {
+    var i: usize = 0;
+    while (i < bytes.len) {
+        var z = i;
+        while (z < bytes.len and bytes[z] == 0) z += 1;
+        if (z - i >= 16 or (z == bytes.len and z - i > 1)) {
+            try m.print("\t.zero {d}\n", .{z - i});
+            i = z;
+        } else if (bytes.len - i >= 8) {
+            try m.print("\t.quad 0x{x}\n", .{std.mem.readInt(u64, bytes[i..][0..8], .little)});
+            i += 8;
+        } else {
+            try m.print("\t.byte 0x{x}\n", .{bytes[i]});
+            i += 1;
+        }
+    }
+}
+
+/// The symbol of a string literal.
+pub fn string(m: *Module, node: Node.Index) Error!u32 {
+    if (m.strings.get(node)) |s| return s;
+    const v = m.tree.value_map.get(node) orelse return m.fail(node.tok(m.tree), "string literal without a value", .{});
+    const s = try m.constant(v.toBytes(m.comp), @max(1, node.qt(m.tree).childType(m.comp).alignof(m.comp)));
+    try m.strings.put(m.gpa, node, s);
+    return s;
+}
+
+/// The symbol of a static variable inside a function, or of a static compound literal.
+pub fn staticOf(m: *Module, node: Node.Index, name: []const u8, qt: QualType, init: ?Node.Index, thread_local: bool) Error!*Static {
+    if (m.statics.get(node)) |s| return s;
+    m.number += 1;
+    const link = try m.fmtText("{s}{s}.{d}", .{ if (m.format == .macho) "_" else "", name, m.number });
+    const s = try m.arena.create(Static);
+    s.* = .{
+        .link = link,
+        .sym = try m.symNamed(link, false),
+        .qt = qt,
+        .init = init,
+        .node = node,
+        .thread_local = thread_local,
+        .alignment = qt.alignof(m.comp),
+        .section = null,
+        .is_const = m.isConst(qt),
+    };
+    for (m.attrs(node)) |ref| switch (m.tree.attr_map.get(ref).args) {
+        .section => |x| s.section = try m.arena.dupe(u8, x),
+        .alignment => |x| s.alignment = @max(s.alignment, x orelse m.comp.target.defaultAlignment()),
+        else => {},
+    };
+    try m.statics.put(m.gpa, node, s);
+    try m.statics_queue.append(m.gpa, s);
+    return s;
+}
+
+// Constructors.
+
+pub fn constructors(m: *Module, g: *const Global) Error!void {
+    inline for (.{ "constructor", "destructor" }) |which| if (@field(g, which)) |priority| {
+        const first = which[0] == 'c';
+        const name = try m.quoted(g.link);
+        switch (m.format) {
+            .elf => {
+                const base = if (first) "init_array" else "fini_array";
+                if (priority == 65535)
+                    try m.print("\t.section .{s},\"aw\",@{s}\n", .{ base, base })
+                else
+                    try m.print("\t.section .{s}.{d:0>5},\"aw\",@{s}\n", .{ base, priority, base });
+            },
+            .macho => {
+                if (!first) return m.fail(g.tok, "destructor functions are not supported for macOS yet", .{});
+                try m.print("\t.section __DATA,__mod_init_func,mod_init_funcs\n", .{});
+            },
+            .coff => {
+                const base = if (first) ".ctors" else ".dtors";
+                if (priority == 65535)
+                    try m.print("\t.section {s},\"dw\"\n", .{base})
+                else
+                    try m.print("\t.section {s}.{d:0>5},\"dw\"\n", .{ base, 65535 - priority });
+            },
+        }
+        try m.print("\t.p2align 3\n\t.quad {s}\n", .{name});
+    };
+}
+
+// Source lines.
+
+/// The number `.loc` knows a source by.
+pub fn fileNumber(m: *Module, id: aro.Source.Id) Error!u32 {
+    const e = try m.files.getOrPut(m.gpa, id);
+    const n: u32 = @intCast(e.index + 1);
+    if (e.found_existing) return n;
+    try m.print("\t.file {d} ", .{n});
+    try m.writeText(m.comp.getSource(id).path);
+    try m.print("\n", .{});
+    return n;
+}
+/// In quotes, as `.ascii` and `.file` read it.
+fn writeText(m: *Module, text: []const u8) Error!void {
+    try m.print("\"", .{});
+    for (text) |c| switch (c) {
+        '"', '\\' => try m.print("\\{c}", .{c}),
+        ' '...'!', '#'...'[', ']'...'~' => try m.print("{c}", .{c}),
+        else => try m.print("\\{o:0>3}", .{c}),
+    };
+    try m.print("\"", .{});
+}
+
+/// A function's code is between the two labels.
+pub const Range = struct { name: []const u8, start: []const u8, end: []const u8, external: bool };
+
+fn debugSection(m: *Module, name: []const u8) Error!void {
+    switch (m.format) {
+        .elf => try m.print("\t.section .{s},\"\",@progbits\n", .{name}),
+        .coff => try m.print("\t.section .{s},\"dr\"\n", .{name}),
+        .macho => try m.print("\t.section __DWARF,__{s},regular,debug\n", .{name}),
+    }
+}
+/// The place of `label` in its section.
+fn debugOffset(m: *Module, label: []const u8, start: []const u8) Error!void {
+    switch (m.format) {
+        .elf => try m.print("\t.long {s}\n", .{label}),
+        .coff => try m.print("\t.secrel32 {s}\n", .{label}),
+        .macho => try m.print("\t.long {s}-{s}\n", .{ label, start }),
+    }
+}
+
+/// DWARF 4: one unit with the functions by name; the assembler makes the line table from `.loc`.
+fn debugEnd(m: *Module) Error!void {
+    const l = if (m.format == .macho) "L" else ".L";
+    try m.debugSection("debug_line");
+    try m.print("{s}line0:\n", .{l});
+    try m.debugSection("debug_abbrev");
+    try m.print("{s}abbrev0:\n", .{l});
+    // DW_TAG_compile_unit: language data2, name string, stmt_list sec_offset, low_pc addr, ranges sec_offset
+    try m.print("\t.byte 1, 0x11, 1, 0x13, 0x05, 0x03, 0x08, 0x10, 0x17, 0x11, 0x01, 0x55, 0x17, 0, 0\n", .{});
+    // DW_TAG_subprogram: name string, low_pc addr, high_pc data8, external flag
+    try m.print("\t.byte 2, 0x2e, 0, 0x03, 0x08, 0x11, 0x01, 0x12, 0x07, 0x3f, 0x0c, 0, 0, 0\n", .{});
+    try m.debugSection("debug_ranges");
+    try m.print("{s}ranges0:\n", .{l});
+    for (m.ranges.items) |r| try m.print("\t.quad {s}, {s}\n", .{ r.start, r.end });
+    try m.print("\t.quad 0, 0\n", .{});
+    try m.debugSection("debug_info");
+    try m.print("{s}info0:\n\t.long {s}info2-{s}info1\n{s}info1:\n\t.short 4\n", .{ l, l, l, l });
+    try m.debugOffset(try m.fmtText("{s}abbrev0", .{l}), try m.fmtText("{s}abbrev0", .{l}));
+    try m.print("\t.byte 8, 1\n\t.short 0x0c\n\t.ascii ", .{});
+    try m.writeText(m.main_path);
+    try m.print("\n\t.byte 0\n", .{});
+    try m.debugOffset(try m.fmtText("{s}line0", .{l}), try m.fmtText("{s}line0", .{l}));
+    try m.print("\t.quad 0\n", .{});
+    try m.debugOffset(try m.fmtText("{s}ranges0", .{l}), try m.fmtText("{s}ranges0", .{l}));
+    for (m.ranges.items) |r| {
+        try m.print("\t.byte 2\n\t.ascii ", .{});
+        try m.writeText(r.name);
+        try m.print("\n\t.byte 0\n\t.quad {s}\n\t.quad {s}-{s}\n\t.byte {d}\n", .{ r.start, r.end, r.start, @intFromBool(r.external) });
+    }
+    try m.print("\t.byte 0\n{s}info2:\n", .{l});
+}
