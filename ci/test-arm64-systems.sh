@@ -40,6 +40,7 @@ one() {
   SIG_OPTIMIZER="$optimizer" "$SIG" test "test/$test.sig" --test-no-exec -target "aarch64-$system" "-O$mode" \
     -fno-llvm -fno-lld -fstrip --Sig-lib-dir lib --cache-dir "$cache" "-femit-bin=$file" >"$cache.log" 2>&1 || {
     echo "$system $name does not compile:" >&2
+    rm -f "$file"
     grep -aE 'error|panic|note:' "$cache.log" | cut -c1-300 | head -30 >&2 || tail -20 "$cache.log" >&2
     return 1
   }

@@ -514,6 +514,7 @@ pub fn analyze(isel: *Select, air_body: []const Air.Inst.Index) !void {
 
             try isel.analyzeUse(air_call.callee);
             var param_it: CallAbiIterator = .init;
+            if (func_info.is_var_args and isel.target.os.tag == .windows) param_it.windows_var_args = .caller;
             for (args, 0..) |arg, arg_index| {
                 const restore_values_len = isel.values.items.len;
                 defer isel.values.shrinkRetainingCapacity(restore_values_len);
@@ -4718,6 +4719,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                 ret_addr_vi.hint(isel).?,
             );
             var param_it: CallAbiIterator = .init;
+            if (func_info.is_var_args and isel.target.os.tag == .windows) param_it.windows_var_args = .caller;
             for (args, 0..) |arg, arg_index| {
                 const param_ty = isel.air.typeOf(arg, ip);
                 const param_vi = param_vi: {
@@ -9017,7 +9019,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
             const passed_vi = switch (param_vi.?.parent(isel)) {
                 .unallocated => param_vi.?,
                 .stack_slot, .value, .constant => unreachable,
-                .address => |address_vi| address_vi,
+                .address => return isel.fail("{f} as a variable argument is not supported by this backend", .{isel.fmtType(ty)}),
             };
             const passed_is_vector = passed_vi.isVector(isel);
             // Arguments on the stack take whole 8 byte slots.
@@ -9357,7 +9359,9 @@ pub fn verify(isel: *Select, check_values: bool) void {
 pub fn layout(
     isel: *Select,
     incoming: CallAbiIterator,
-    is_sysv_var_args: bool,
+    /// All registers for arguments, for a variadic function.
+    save_all_gr: bool,
+    save_all_vr: bool,
     saved_gra_len: u7,
     saved_vra_len: u7,
     mod: *const Module,
@@ -9445,7 +9449,7 @@ pub fn layout(
 
         // incoming vr arguments
         save_ra = if (mod.strip) incoming.nsrn else CallAbiIterator.nsrn_start;
-        while (save_ra != if (is_sysv_var_args) CallAbiIterator.nsrn_end else incoming.nsrn) : (save_ra = @fromBackingInt(@intCast(@backingInt(save_ra) + 1))) {
+        while (save_ra != if (save_all_vr) CallAbiIterator.nsrn_end else incoming.nsrn) : (save_ra = @fromBackingInt(@intCast(@backingInt(save_ra) + 1))) {
             saves_size = std.mem.alignForward(u10, saves_size, 16);
             saves_buf[saves_len] = .{
                 .class = .vector,
@@ -9500,7 +9504,7 @@ pub fn layout(
             1 => saves_size += 8,
         }
         save_ra = if (mod.strip) incoming.ngrn else CallAbiIterator.ngrn_start;
-        while (save_ra != if (is_sysv_var_args) CallAbiIterator.ngrn_end else incoming.ngrn) : (save_ra = @fromBackingInt(@intCast(@backingInt(save_ra) + 1))) {
+        while (save_ra != if (save_all_gr) CallAbiIterator.ngrn_end else incoming.ngrn) : (save_ra = @fromBackingInt(@intCast(@backingInt(save_ra) + 1))) {
             saves_size = std.mem.alignForward(u10, saves_size, 8);
             saves_buf[saves_len] = .{
                 .class = .integer,
@@ -12972,6 +12976,15 @@ pub const Value = struct {
             expected_live_registers: *const LiveRegisters = &.initFill(.free),
         };
 
+        /// How much of a value too large for one register to ask for, to have it split. An optional
+        /// splits at the end of its payload: its flag has the padding with it.
+        fn splitSize(isel: *Select, ty: ZigType, whole: u64) u64 {
+            const zcu = isel.pt.zcu;
+            if (ty.zigTypeTag(zcu) == .optional and !ty.optionalReprIsPayload(zcu) and ty.abiSize(zcu) == whole)
+                return @min(whole - 1, ty.optionalChild(zcu).abiSize(zcu));
+            return whole - 1;
+        }
+
         fn load(
             vi: Value.Index,
             isel: *Select,
@@ -12990,7 +13003,7 @@ pub const Value = struct {
                 const part_is_vector = part_vi.isVector(isel);
                 if (part_size > @as(@TypeOf(part_size), if (part_is_vector) 16 else 8)) {
                     if (!opts.split) return false;
-                    var subpart_it = root_vi.field(root_ty, opts.offset - root_offset, part_size - 1);
+                    var subpart_it = root_vi.field(root_ty, opts.offset - root_offset, splitSize(isel, root_ty, part_size));
                     _ = subpart_it.next(isel) catch |err| switch (err) {
                         error.OutOfMemory, error.AlreadyReported => |e| return e,
                         error.Canceled => |e| return e,
@@ -13087,7 +13100,7 @@ pub const Value = struct {
                 const part_is_vector = part_vi.isVector(isel);
                 if (part_size > @as(@TypeOf(part_size), if (part_is_vector) 16 else 8)) {
                     if (!opts.split) return;
-                    var subpart_it = root_vi.field(root_ty, opts.offset - root_offset, part_size - 1);
+                    var subpart_it = root_vi.field(root_ty, opts.offset - root_offset, splitSize(isel, root_ty, part_size));
                     _ = subpart_it.next(isel) catch |err| switch (err) {
                         error.OutOfMemory, error.AlreadyReported => |e| return e,
                         error.Canceled => |e| return e,
@@ -13830,8 +13843,7 @@ pub const Value = struct {
                         // recurses into the child; the flag is a 1-byte leaf; the padding
                         // is a leaf that is never read (so never materialized). Only split
                         // the whole value at offset 0.
-                        // A larger payload, up to two registers with the flag, is split further when used.
-                        if (ty_size <= 16 and offset == 0 and size == ty_size) {
+                        if (child_size <= 8 and offset == 0 and size == ty_size) {
                             // Two parts only — payload and flag — matching the ABI
                             // decomposition `it.integers(.{child_size, 1})`. Trailing
                             // alignment padding is intentionally left uncovered (no part)
@@ -16023,6 +16035,15 @@ const call = struct {
     fn finishCallee(_: *Select) !void {}
     fn prepareParams(_: *Select) !void {}
     fn paramLiveOut(isel: *Select, vi: Value.Index, ra: Register.Alias) !void {
+        if (!ra.isVector()) {
+            var part_it = vi.parts(isel);
+            if (part_it.only()) |part_vi| {
+                // A float in a general register, as Windows passes it to a variadic function.
+                if (part_vi.isVector(isel)) return paramRegion(isel, vi, 0, vi.size(isel), .unsigned, ra);
+            } else while (part_it.next()) |part_vi| {
+                if (part_vi.isVector(isel)) return paramRegion(isel, vi, 0, vi.size(isel), .unsigned, ra);
+            }
+        }
         isel.freeReg(ra);
         try vi.liveOut(isel, ra);
         const live_vi = isel.live_registers.getPtr(ra);
@@ -16081,6 +16102,17 @@ pub const CallAbiIterator = struct {
     nsrn: Register.Alias,
     /// next stacked argument address
     nsaa: u24,
+    /// Windows passes every argument of a variadic function, floats too, as if all were on the stack,
+    /// with the first 64 bytes in x0 to x7.
+    windows_var_args: enum {
+        no,
+        /// A call: those registers, then the stack.
+        caller,
+        /// The function itself, which has stored x0 to x7 below the stack arguments: all in memory.
+        callee,
+    } = .no,
+    /// A value has its first half in x7 and the other half on the stack.
+    halves_apart: bool = false,
 
     pub const ngrn_start: Register.Alias = .r0;
     pub const ngrn_end: Register.Alias = .r8;
@@ -16368,12 +16400,12 @@ pub const CallAbiIterator = struct {
             .memoized_call,
             => unreachable, // values, not types
         }
+        if (it.halves_apart) return isel.fail("a variable argument that is half in a register is not supported by this backend", .{});
         return wip_vi.ref(isel);
     }
 
     pub fn nonSysvVarArg(it: *CallAbiIterator, isel: *Select, ty: ZigType) !?Value.Index {
-        // There, all arguments of such a function go in general registers first, floats too.
-        if (isel.target.os.tag == .windows) return isel.fail("TODO: variadic functions of Windows without LLVM", .{});
+        if (it.windows_var_args != .no) return it.param(isel, ty);
         const ngrn = it.ngrn;
         defer it.ngrn = ngrn;
         it.ngrn = ngrn_end;
@@ -16469,7 +16501,7 @@ pub const CallAbiIterator = struct {
             if (loaded_struct.field_is_comptime_bits.get(ip, field_index)) continue;
             if (loaded_struct.field_aligns.getOrNone(ip, field_index) != .none) return null;
             if (!ZigType.fromInterned(field_ty).hasRuntimeBits(zcu)) continue;
-            const fdt = homogeneousAggregateBaseType(zcu, field_ty);
+            const fdt = homogeneousAggregateBaseType(zcu, field_ty) orelse return null;
             if (common_fdt == null) common_fdt = fdt else if (fdt != common_fdt) return null;
         }
         return common_fdt;
@@ -16479,7 +16511,8 @@ pub const CallAbiIterator = struct {
         var common_fdt: ?FundamentalDataType = null;
         for (tuple_type.values.get(ip), tuple_type.types.get(ip)) |field_val, field_ty| {
             if (field_val != .none) continue;
-            const fdt = homogeneousAggregateBaseType(zcu, field_ty);
+            if (!ZigType.fromInterned(field_ty).hasRuntimeBits(zcu)) continue;
+            const fdt = homogeneousAggregateBaseType(zcu, field_ty) orelse return null;
             if (common_fdt == null) common_fdt = fdt else if (fdt != common_fdt) return null;
         }
         return common_fdt;
@@ -16535,6 +16568,7 @@ pub const CallAbiIterator = struct {
         // which placed the whole value at NSAA but advanced NSAA by only that part: the next stack argument
         // overlapped the value's second half.
         if (@backingInt(it.ngrn) + part_sizes.len > @backingInt(ngrn_end)) {
+            if (it.windows_var_args == .caller and it.ngrn != ngrn_end) it.halves_apart = true;
             it.ngrn = ngrn_end;
             return it.stack(isel, wip_vi);
         }
@@ -16543,8 +16577,18 @@ pub const CallAbiIterator = struct {
             it.integer(isel, wip_vi.addPart(isel, 8 * part_index, part_size));
     }
 
+    /// A float, or a struct or vector of them, that goes in general registers.
+    fn general(it: *CallAbiIterator, isel: *Select, wip_vi: Value.Index) void {
+        switch (wip_vi.size(isel)) {
+            0...8 => it.integer(isel, wip_vi),
+            9...16 => |size| it.integers(isel, wip_vi, .{ 8, size - 8 }),
+            else => it.indirect(isel, wip_vi),
+        }
+    }
+
     fn vector(it: *CallAbiIterator, isel: *Select, wip_vi: Value.Index) void {
         assert(wip_vi.size(isel) <= 16);
+        if (it.windows_var_args == .caller) return it.general(isel, wip_vi);
         const natural_alignment = wip_vi.alignment(isel);
         assert(natural_alignment.order(.@"16").compare(.lte));
         wip_vi.setAlignment(isel, natural_alignment.maxStrict(.@"8"));
@@ -16563,6 +16607,8 @@ pub const CallAbiIterator = struct {
     ) void {
         const fdt_log2_size = fdt.log2Size();
         assert(wip_vi.size(isel) == @shlExact(@as(u9, parts_len), fdt_log2_size));
+        if (it.windows_var_args == .caller or (it.windows_var_args == .callee and wip_vi.size(isel) > 16))
+            return it.general(isel, wip_vi);
         const natural_alignment = wip_vi.alignment(isel);
         assert(natural_alignment.order(.@"16").compare(.lte));
         wip_vi.setAlignment(isel, natural_alignment.maxStrict(.@"8"));

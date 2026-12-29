@@ -2058,7 +2058,8 @@ fn initHeaders(
             .number_of_symbols = 0,
             .size_of_optional_header = optional_header_size + data_directories_size,
             .flags = .{
-                .RELOCS_STRIPPED = is_image,
+                // Windows does not load ARM64 programs that cannot move: `flushBaseRelocs`.
+                .RELOCS_STRIPPED = is_image and machine != .ARM64,
                 .EXECUTABLE_IMAGE = is_image,
                 .DEBUG_STRIPPED = true,
                 .@"32BIT_MACHINE" = magic == .PE32,
@@ -6062,6 +6063,15 @@ pub fn flush(
     if (coff.isImage())
         try coff.reportUndefs();
 
+    if (coff.isImage() and coff.targetLoad(&coff.headerPtr().machine) == .ARM64)
+        coff.flushBaseRelocs() catch |err| switch (err) {
+            else => |e| return e,
+            error.MappedFileIo => return comp.link_diags.fail(
+                "linker failed to write base relocations: {t}",
+                .{coff.mf.io_err.?},
+            ),
+        };
+
     if (comp.emit_implib) |implib_file|
         coff.flushImplib(implib_file) catch |err|
             return comp.link_diags.fail("flushing implib '{s}' failed: {t}", .{ implib_file, err });
@@ -6074,6 +6084,77 @@ pub fn flush(
     if (coff.options.enable_link_snapshots)
         coff.dumpStderr() catch |err|
             return comp.link_diags.fail("dumping link snapshot failed: {t}", .{err});
+}
+
+/// Writes the `.reloc` section: where the image holds absolute addresses, for a loader that puts it
+/// elsewhere. Everything else has its final address by now, and the section comes after it.
+fn flushBaseRelocs(coff: *Coff) !void {
+    const gpa = coff.base.comp.gpa;
+    const name = try coff.getOrPutString(".reloc");
+    const si = if (coff.section_table.getPtr(name)) |section| section.si else si: {
+        const si = try coff.addSection(name, .{
+            .CNT_INITIALIZED_DATA = true,
+            .MEM_DISCARDABLE = true,
+            .MEM_READ = true,
+        });
+        // One more section header can move the others.
+        while (try coff.idle()) {}
+        break :si si;
+    };
+
+    var rvas: std.ArrayList(u32) = .empty;
+    defer rvas.deinit(gpa);
+    for (coff.relocs.items) |*reloc| {
+        if (reloc.flags.free or reloc.type.ARM64 != .ADDR64) continue;
+        const loc = reloc.loc.get(coff);
+        if (loc.ni == .none or reloc.target.get(coff).ni == .none) continue;
+        try rvas.append(gpa, @intCast(loc.rva + reloc.offset));
+    }
+    std.mem.sortUnstable(u32, rvas.items, {}, std.sort.asc(u32));
+
+    const Block = std.coff.BaseRelocationDirectoryEntry;
+    const Entry = std.coff.BaseRelocation;
+    // A block per page of 4 KB, padded to a multiple of 4 bytes.
+    var size: usize = 0;
+    var start: usize = 0;
+    while (start < rvas.items.len) {
+        const end = pageEnd(rvas.items, start);
+        size += @sizeOf(Block) + std.mem.alignForward(usize, (end - start) * @sizeOf(Entry), 4);
+        start = end;
+    }
+    const ni = si.node(coff);
+    try ni.resizeLeaf(gpa, &coff.mf, ni.alignment(&coff.mf).forward(size));
+    while (try coff.idle()) {}
+
+    const bytes = ni.slice(&coff.mf);
+    @memset(bytes, 0);
+    var at: usize = 0;
+    start = 0;
+    while (start < rvas.items.len) {
+        const end = pageEnd(rvas.items, start);
+        const page = rvas.items[start] & ~@as(u32, 0xfff);
+        const block_size = @sizeOf(Block) + std.mem.alignForward(usize, (end - start) * @sizeOf(Entry), 4);
+        std.mem.writeInt(u32, bytes[at..][0..4], page, .little);
+        std.mem.writeInt(u32, bytes[at + 4 ..][0..4], @intCast(block_size), .little);
+        for (rvas.items[start..end], 0..) |rva, i| std.mem.writeInt(
+            u16,
+            bytes[at + @sizeOf(Block) + i * @sizeOf(Entry) ..][0..2],
+            @bitCast(Entry{ .offset = @intCast(rva - page), .type = .DIR64 }),
+            .little,
+        );
+        at += block_size;
+        start = end;
+    }
+    const directory = coff.dataDirectoryPtr(.BASERELOC);
+    coff.targetStore(&directory.virtual_address, if (size == 0) 0 else si.get(coff).rva);
+    coff.targetStore(&directory.size, @intCast(size));
+}
+
+/// The end of the run of `rvas` in the same page as the one at `start`.
+fn pageEnd(rvas: []const u32, start: usize) usize {
+    var end = start + 1;
+    while (end < rvas.len and rvas[end] >> 12 == rvas[start] >> 12) end += 1;
+    return end;
 }
 
 /// Runs a single "resolution" task.

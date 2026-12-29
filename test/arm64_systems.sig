@@ -1,5 +1,6 @@
 //! What a program needs from its system, built without LLVM (ci/test-arm64-systems.sh).
 const std = @import("std");
+const builtin = @import("builtin");
 const expectEqual = std.testing.expectEqual;
 
 threadlocal var set: u64 = 7;
@@ -67,4 +68,66 @@ test "text" {
     var err: anyerror = error.Named;
     _ = .{ &x, &err };
     try std.testing.expectEqualStrings("3.141593 Named", try std.mem.print(&buffer, "{d:.6} {t}", .{ x, err }));
+}
+
+const Pair = extern struct { a: f64, b: f64 };
+const Mixed = extern struct { count: i64, ratio: f64 };
+
+/// Named arguments of every kind, then as many variable ones as `count` says, of types in turn.
+fn variadic(scale: f64, count: c_int, pair: Pair, small: f32, ...) callconv(.c) f64 {
+    var ap = @cVaStart();
+    defer @cVaEnd(&ap);
+    var sum: f64 = scale * 1000 + pair.a * 100 + pair.b * 10 + small;
+    var i: c_int = 0;
+    while (i < count) : (i += 1) sum += switch (@mod(i, 3)) {
+        0 => @cVaArg(&ap, f64),
+        1 => @floatFromInt(@cVaArg(&ap, c_int)),
+        else => @floatFromInt(@cVaArg(&ap, *const i64).*),
+    };
+    return sum;
+}
+
+fn variadicMixed(first: c_int, ...) callconv(.c) i64 {
+    var ap = @cVaStart();
+    defer @cVaEnd(&ap);
+    const mixed = @cVaArg(&ap, Mixed);
+    const last = @cVaArg(&ap, i64);
+    return first + mixed.count * 10 + @as(i64, @trunc(mixed.ratio)) * 100 + last * 1000;
+}
+
+test "variadic functions" {
+    var half: f64 = 0.5;
+    var seven: c_int = 7;
+    var big: i64 = 40;
+    _ = .{ &half, &seven, &big };
+    const pair: Pair = .{ .a = half * 4, .b = half * 6 };
+    const base: f64 = 1000 * 0.5 + 200 + 30 + 1.5;
+    try std.testing.expectEqual(base, variadic(half, 0, pair, 1.5));
+    try std.testing.expectEqual(base + 0.5 + 7 + 40, variadic(half, 3, pair, 1.5, half, seven, &big));
+    try std.testing.expectEqual(base + 3 * (0.5 + 7 + 40), variadic(half, 9, pair, 1.5, half, seven, &big, half, seven, &big, half, seven, &big));
+    try std.testing.expectEqual(1 + 40 * 10 + 200 + 9000, variadicMixed(1, Mixed{ .count = big, .ratio = half * 4 }, @as(i64, 9)));
+}
+
+test "structs that start with an integer, passed to functions of C" {
+    const S = struct {
+        fn take(m: Mixed, x: f64) callconv(.c) f64 {
+            return @as(f64, @floatFromInt(m.count)) + m.ratio * 10 + x * 100;
+        }
+    };
+    var half: f64 = 0.5;
+    _ = &half;
+    const f: *const fn (Mixed, f64) callconv(.c) f64 = &S.take;
+    try std.testing.expectEqual(3 + 5 + 200, f(.{ .count = 3, .ratio = half }, 2));
+}
+
+test "a variadic function of the system" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const ntdll = struct {
+        extern "ntdll" fn _snprintf(buffer: [*]u8, len: usize, format: [*:0]const u8, ...) callconv(.c) c_int;
+    };
+    var buffer: [128]u8 = undefined;
+    var seven: c_int = 7;
+    _ = &seven;
+    const len = ntdll._snprintf(&buffer, buffer.len, "%d %s %x %d %d %d %d %d", seven, @as([*:0]const u8, "text"), @as(c_int, 255), seven, seven, seven, seven, @as(c_int, 8));
+    try std.testing.expectEqualStrings("7 text ff 7 7 7 7 8", buffer[0..@intCast(len)]);
 }

@@ -245,11 +245,15 @@ pub fn generate(
     defer isel.deinit();
     const is_sysv = !isel.target.os.tag.isDarwin() and isel.target.os.tag != .windows;
     const is_sysv_var_args = is_sysv and func_type.is_var_args;
-    if (func_type.is_var_args and isel.target.os.tag == .windows)
-        return isel.fail("TODO: variadic functions of Windows without LLVM", .{});
+    const is_windows_var_args = isel.target.os.tag == .windows and func_type.is_var_args;
 
     const air_main_body = air.getMainBody();
     var param_it: Select.CallAbiIterator = .init;
+    if (is_windows_var_args) {
+        param_it.windows_var_args = .callee;
+        param_it.ngrn = Select.CallAbiIterator.ngrn_end;
+        param_it.nsrn = Select.CallAbiIterator.nsrn_end;
+    }
     const air_args = for (air_main_body, 0..) |air_inst_index, body_index| {
         if (air.instructions.items(.tag)[@backingInt(air_inst_index)] != .arg) break air_main_body[0..body_index];
         const arg = air.instructions.items(.data)[@backingInt(air_inst_index)].arg;
@@ -265,8 +269,13 @@ pub fn generate(
         try isel.live_values.putNoClobber(gpa, air_inst_index, param_vi.?);
     } else unreachable;
 
+    if (is_windows_var_args) {
+        param_it.ngrn = Select.CallAbiIterator.ngrn_start;
+        param_it.nsrn = Select.CallAbiIterator.nsrn_start;
+    }
+
     const saved_gra_start = if (mod.strip) param_it.ngrn else Select.CallAbiIterator.ngrn_start;
-    const saved_gra_end = if (is_sysv_var_args) Select.CallAbiIterator.ngrn_end else param_it.ngrn;
+    const saved_gra_end = if (is_sysv_var_args or is_windows_var_args) Select.CallAbiIterator.ngrn_end else param_it.ngrn;
     const saved_gra_len = @backingInt(saved_gra_end) - @backingInt(saved_gra_start);
 
     const saved_vra_start = if (mod.strip) param_it.nsrn else Select.CallAbiIterator.nsrn_start;
@@ -274,12 +283,15 @@ pub fn generate(
     const saved_vra_len = @backingInt(saved_vra_end) - @backingInt(saved_vra_start);
 
     const frame_record = 2;
-    const named_stack_args: Select.Value.Indirect = .{
+    const gr_top: Select.Value.Indirect = .{
         .base = .fp,
         .offset = 8 * std.mem.alignForward(u7, frame_record + saved_gra_len, 2),
     };
+    const named_stack_args: Select.Value.Indirect = .{
+        .base = .fp,
+        .offset = if (is_windows_var_args) gr_top.offset - 8 * 8 else gr_top.offset,
+    };
     const stack_var_args = named_stack_args.withOffset(param_it.nsaa);
-    const gr_top = named_stack_args;
     const vr_top: Select.Value.Indirect = .{ .base = .fp, .offset = 0 };
     isel.va_list = if (is_sysv) .{ .sysv = .{
         .__stack = stack_var_args,
@@ -367,7 +379,7 @@ pub fn generate(
     const epilogue = if (func_type.cc == .naked)
         prologue
     else
-        try isel.layout(param_it, is_sysv_var_args, saved_gra_len, saved_vra_len, mod);
+        try isel.layout(param_it, is_sysv_var_args or is_windows_var_args, is_sysv_var_args, saved_gra_len, saved_vra_len, mod);
 
     try isel.instructions.shrinkToLen(gpa);
     try isel.literals.shrinkToLen(gpa);
