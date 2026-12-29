@@ -51,7 +51,7 @@ pub const Bind = struct {
                 const seg_id = macho_file.sections.items(.segment_id)[atom.out_n_sect];
                 const seg = macho_file.segments.items[seg_id];
                 for (relocs) |rel| {
-                    if (rel.type != .unsigned or rel.meta.length != 3 or rel.tag != .@"extern") continue;
+                    if (!rel.isPointer() or rel.tag != .@"extern") continue;
                     const rel_offset = rel.offset - atom.off;
                     const addend = rel.addend + rel.getRelocAddend(cpu_arch);
                     const sym = rel.getTargetSymbol(atom.*, macho_file);
@@ -161,16 +161,7 @@ pub const Bind = struct {
         const sym = target.getSymbol(ctx).?;
         const name = sym.getName(ctx);
         const flags: u8 = if (sym.weakRef(ctx)) macho.BIND_SYMBOL_FLAGS_WEAK_IMPORT else 0;
-        const ordinal: i16 = ord: {
-            if (sym.flags.interposable) break :ord macho.BIND_SPECIAL_DYLIB_FLAT_LOOKUP;
-            if (sym.flags.import) {
-                // TODO: if (ctx.options.namespace == .flat) break :ord macho.BIND_SPECIAL_DYLIB_FLAT_LOOKUP;
-                if (sym.getDylibOrdinal(ctx)) |ord| break :ord @bitCast(ord);
-            }
-            if (ctx.undefined_treatment == .dynamic_lookup)
-                break :ord macho.BIND_SPECIAL_DYLIB_FLAT_LOOKUP;
-            break :ord macho.BIND_SPECIAL_DYLIB_SELF;
-        };
+        const ordinal = sym.getBindOrdinal(ctx);
 
         try setSymbol(name, flags, writer);
         try setTypePointer(writer);
@@ -217,7 +208,7 @@ pub const WeakBind = struct {
                 const seg_id = macho_file.sections.items(.segment_id)[atom.out_n_sect];
                 const seg = macho_file.segments.items[seg_id];
                 for (relocs) |rel| {
-                    if (rel.type != .unsigned or rel.meta.length != 3 or rel.tag != .@"extern") continue;
+                    if (!rel.isPointer() or rel.tag != .@"extern") continue;
                     const rel_offset = rel.offset - atom.off;
                     const addend = rel.addend + rel.getRelocAddend(cpu_arch);
                     const sym = rel.getTargetSymbol(atom.*, macho_file);
@@ -391,16 +382,7 @@ pub const LazyBind = struct {
             const sym = entry.target.getSymbol(ctx).?;
             const name = sym.getName(ctx);
             const flags: u8 = if (sym.weakRef(ctx)) macho.BIND_SYMBOL_FLAGS_WEAK_IMPORT else 0;
-            const ordinal: i16 = ord: {
-                if (sym.flags.interposable) break :ord macho.BIND_SPECIAL_DYLIB_FLAT_LOOKUP;
-                if (sym.flags.import) {
-                    // TODO: if (ctx.options.namespace == .flat) break :ord macho.BIND_SPECIAL_DYLIB_FLAT_LOOKUP;
-                    if (sym.getDylibOrdinal(ctx)) |ord| break :ord @bitCast(ord);
-                }
-                if (ctx.undefined_treatment == .dynamic_lookup)
-                    break :ord macho.BIND_SPECIAL_DYLIB_FLAT_LOOKUP;
-                break :ord macho.BIND_SPECIAL_DYLIB_SELF;
-            };
+            const ordinal = sym.getBindOrdinal(ctx);
 
             var allocating: std.Io.Writer.Allocating = .fromArrayList(gpa, &self.buffer);
             defer self.buffer = allocating.toArrayList();

@@ -96,7 +96,7 @@ const Checker = struct {
     symtab: ?macho.symtab_command = null,
     dysymtab: ?macho.dysymtab_command = null,
     dyld_info: ?macho.dyld_info_command = null,
-    has_chained_fixups: bool = false,
+    chained_fixups: ?macho.linkedit_data_command = null,
     exports_trie: ?macho.linkedit_data_command = null,
     code_signature: ?macho.linkedit_data_command = null,
     entry: ?macho.entry_point_command = null,
@@ -190,7 +190,7 @@ const Checker = struct {
                 .DYSYMTAB => c.dysymtab = try c.command(lc, macho.dysymtab_command),
                 .DYLD_INFO, .DYLD_INFO_ONLY => c.dyld_info = try c.command(lc, macho.dyld_info_command),
                 .DYLD_CHAINED_FIXUPS => {
-                    c.has_chained_fixups = true;
+                    c.chained_fixups = try c.command(lc, macho.linkedit_data_command);
                     try c.addBlob("chained fixups", lc, 8);
                 },
                 .DYLD_EXPORTS_TRIE => {
@@ -259,12 +259,17 @@ const Checker = struct {
             try c.checkBinds(info.weak_bind_off, info.weak_bind_size, .weak);
             try c.checkBinds(info.lazy_bind_off, info.lazy_bind_size, .lazy);
             try c.checkExports(info.export_off, info.export_size);
-            c.checkPointerSections();
-            c.checkThreadLocals();
-        } else if (!c.has_chained_fixups) {
-            c.fail("nothing tells dyld what to relocate", .{});
+            if (c.chained_fixups != null) c.fail("both chained fixups and opcodes", .{});
+        } else if (c.chained_fixups) |cmd| {
+            try c.checkChains(cmd);
+            if (c.exports_trie == null) c.fail("chained fixups without an exports trie", .{});
+        } else {
+            return c.broken("nothing tells dyld what to relocate", .{});
         }
+        c.checkPointerSections();
+        c.checkThreadLocals();
         if (c.exports_trie) |cmd| try c.checkExports(cmd.dataoff, cmd.datasize);
+        try c.checkUnwindInfo();
 
         if (c.code_signature) |cmd| {
             try c.checkCodeSignature(cmd);
@@ -603,6 +608,91 @@ const Checker = struct {
         }
     }
 
+    /// The pointers of every page are a list, whose start is in the load command.
+    fn checkChains(c: *Checker, cmd: macho.linkedit_data_command) Error!void {
+        const what = "chained fixups";
+        const blob = c.range(cmd.dataoff, cmd.datasize) orelse return c.broken(what ++ " end after the file", .{});
+        const Header = macho.dyld_chained_fixups_header;
+        const header = readAt(Header, blob, 0) orelse return c.broken(what ++ " are too short", .{});
+        if (header.fixups_version != 0) return c.broken(what ++ ": version {d}", .{header.fixups_version});
+        if (header.symbols_format != .uncompressed) return c.broken(what ++ ": compressed names", .{});
+        if (header.symbols_offset > blob.len) return c.broken(what ++ ": the names are at 0x{x} of 0x{x}", .{ header.symbols_offset, blob.len });
+        const names = blob[header.symbols_offset..];
+
+        const imports = try c.arena.alloc([]const u8, header.imports_count);
+        for (imports, 0..) |*import, i| {
+            var ordinal: i32 = undefined;
+            var name_offset: u32 = undefined;
+            switch (header.imports_format) {
+                .no_addend => {
+                    const bits = (readAt(macho.dyld_chained_import, blob, header.imports_offset + i * 4) orelse
+                        return c.broken(what ++ ": import {d} ends after them", .{i})).bits;
+                    ordinal = if (bits.lib_ordinal > 0xf0) @as(i8, @bitCast(bits.lib_ordinal)) else bits.lib_ordinal;
+                    name_offset = bits.name_offset;
+                },
+                .addend_64 => {
+                    const bits = (readAt(macho.dyld_chained_import_addend64, blob, header.imports_offset + i * 16) orelse
+                        return c.broken(what ++ ": import {d} ends after them", .{i})).bits;
+                    ordinal = if (bits.lib_ordinal > 0xfff0) @as(i16, @bitCast(bits.lib_ordinal)) else bits.lib_ordinal;
+                    name_offset = bits.name_offset;
+                },
+                else => return c.broken(what ++ ": format {d} of imports", .{@backingInt(header.imports_format)}),
+            }
+            if (name_offset >= names.len) return c.broken(what ++ ": import {d} has its name at 0x{x} of 0x{x}", .{ i, name_offset, names.len });
+            import.* = mem.sliceTo(names[name_offset..], 0);
+            if (import.len == 0) c.fail(what ++ ": import {d} has no name", .{i});
+            if (ordinal > c.dylib_count or ordinal < -3) c.fail("'{s}' is from library {d} of {d}", .{ import.*, ordinal, c.dylib_count });
+        }
+
+        const segment_count = readAt(u32, blob, header.starts_offset) orelse return c.broken(what ++ ": no starts", .{});
+        if (segment_count != c.segments.items.len) return c.broken(what ++ ": {d} segments instead of {d}", .{ segment_count, c.segments.items.len });
+        const base = c.findSegment("__TEXT").?.vmaddr;
+        for (c.segments.items, 0..) |seg, i| {
+            const starts_off = readAt(u32, blob, header.starts_offset + 4 + i * 4) orelse return c.broken(what ++ ": no starts", .{});
+            if (starts_off == 0) continue;
+            const at: u64 = @as(u64, header.starts_offset) + starts_off;
+            const size = readAt(u32, blob, at);
+            const page_size = readAt(u16, blob, at + 4);
+            const format = readAt(u16, blob, at + 6);
+            const segment_offset = readAt(u64, blob, at + 8);
+            const page_count = readAt(u16, blob, at + 20) orelse return c.broken(what ++ ": the starts of {s} end after them", .{seg.segName()});
+            if (at % 8 != 0) c.fail(what ++ ": the starts of {s} are not aligned", .{seg.segName()});
+            if (size.? < 22 + 2 * @as(u32, page_count)) c.fail(what ++ ": the starts of {s} have size {d}", .{ seg.segName(), size.? });
+            if (page_size.? != c.page_size) c.fail(what ++ ": pages of 0x{x}", .{page_size.?});
+            if (format.? != 2) return c.broken(what ++ ": pointer format {d}", .{format.?});
+            if (segment_offset.? != seg.vmaddr - base) c.fail(what ++ ": segment {s} at 0x{x}", .{ seg.segName(), segment_offset.? });
+            if (@as(u64, page_count) * c.page_size > seg.vmsize) c.fail(what ++ ": {d} pages of {s}", .{ page_count, seg.segName() });
+            for (0..page_count) |page| {
+                const page_start = readAt(u16, blob, at + 22 + page * 2) orelse return c.broken(what ++ ": the starts of {s} end after them", .{seg.segName()});
+                if (page_start == 0xffff) continue;
+                var off: u64 = page_start;
+                while (true) {
+                    if (off + 8 > c.page_size) return c.broken(what ++ ": a chain leaves page {d} of {s}", .{ page, seg.segName() });
+                    const seg_off = page * c.page_size + off;
+                    const addr = try c.slot(what, std.math.cast(u4, i), seg_off);
+                    const pointer = c.read(macho.dyld_chained_ptr_64, seg.fileoff + seg_off) orelse return;
+                    switch (pointer.kind) {
+                        .rebase => {
+                            const target: u64 = pointer.per_kind.rebase.target;
+                            for (c.segments.items) |other| {
+                                if (other.vmaddr == 0 and other.filesize == 0) continue;
+                                if (target >= other.vmaddr and target <= other.vmaddr + other.vmsize) break;
+                            } else c.fail("the pointer at 0x{x} is rebased and has the value 0x{x}, which is not within the program", .{ addr, target });
+                            try c.rebased.put(c.arena, addr, {});
+                        },
+                        .bind => {
+                            const import = pointer.per_kind.bind.ordinal;
+                            if (import >= imports.len) return c.broken(what ++ ": the pointer at 0x{x} is import {d} of {d}", .{ addr, import, imports.len });
+                            try c.bound.put(c.arena, addr, imports[import]);
+                        },
+                    }
+                    if (pointer.next == 0) break;
+                    off += @as(u64, pointer.next) * 4;
+                }
+            }
+        }
+    }
+
     fn uleb(c: *Checker, r: *std.Io.Reader, what: []const u8) Error!u64 {
         return r.takeLeb128(u64) catch return c.broken("{s}: invalid number", .{what});
     }
@@ -733,6 +823,98 @@ const Checker = struct {
             const child = try c.uleb(&r, what);
             try c.checkExportNode(trie, child, try c.arena.print("{s}{s}", .{ prefix, label }), depth + 1, count);
         }
+    }
+
+    /// The table that finds the caller of a function: two levels, both in the order of addresses.
+    fn checkUnwindInfo(c: *Checker) Error!void {
+        const what = "__unwind_info";
+        const table = c.textSection(what) orelse return;
+        const base = c.findSegment("__TEXT").?.vmaddr;
+        const header = readAt(macho.unwind_info_section_header, table, 0) orelse return c.broken(what ++ " is too short", .{});
+        if (header.version != 1) return c.broken(what ++ ": version {d}", .{header.version});
+        if (header.indexCount == 0) return c.broken(what ++ ": no index", .{});
+        const Index = macho.unwind_info_section_header_index_entry;
+        var before: ?u32 = null;
+        for (0..header.indexCount) |i| {
+            const index = readAt(Index, table, header.indexSectionOffset + i * @sizeOf(Index)) orelse return c.broken(what ++ ": the index ends after the section", .{});
+            const is_last = i + 1 == header.indexCount;
+            if (before) |b| if (index.functionOffset < b or (index.functionOffset == b and !is_last))
+                c.fail(what ++ ": page {d} starts at 0x{x}, not after 0x{x}", .{ i, index.functionOffset, b });
+            if (is_last) {
+                if (index.secondLevelPagesSectionOffset != 0) c.fail(what ++ ": the last page is no end", .{});
+                break;
+            }
+            const next = readAt(Index, table, header.indexSectionOffset + (i + 1) * @sizeOf(Index)) orelse return c.broken(what ++ ": the index ends after the section", .{});
+            const page_off = index.secondLevelPagesSectionOffset;
+            const kind = readAt(u32, table, page_off) orelse return c.broken(what ++ ": page {d} is after the section", .{i});
+            // Both kinds of pages have the same fields up to here.
+            const entries_off = readAt(u16, table, page_off + 4) orelse return c.broken(what ++ ": page {d} is after the section", .{i});
+            const count = readAt(u16, table, page_off + 6) orelse return c.broken(what ++ ": page {d} is after the section", .{i});
+            if (count == 0) c.fail(what ++ ": page {d} is empty", .{i});
+            for (0..count) |j| {
+                var function: u32 = undefined;
+                var encoding: u32 = undefined;
+                switch (kind) {
+                    2 => {
+                        const entry = readAt([2]u32, table, page_off + entries_off + j * 8) orelse return c.broken(what ++ ": page {d} ends after the section", .{i});
+                        function = entry[0];
+                        encoding = entry[1];
+                    },
+                    3 => {
+                        const entry = readAt(u32, table, page_off + entries_off + j * 4) orelse return c.broken(what ++ ": page {d} ends after the section", .{i});
+                        const encodings_off = readAt(u16, table, page_off + 8) orelse unreachable;
+                        const encodings_count = readAt(u16, table, page_off + 10) orelse unreachable;
+                        const number = entry >> 24;
+                        function = index.functionOffset + (entry & 0xff_ffff);
+                        encoding = (if (number < header.commonEncodingsArrayCount)
+                            readAt(u32, table, header.commonEncodingsArraySectionOffset + number * 4)
+                        else if (number - header.commonEncodingsArrayCount < encodings_count)
+                            readAt(u32, table, page_off + encodings_off + (number - header.commonEncodingsArrayCount) * 4)
+                        else
+                            null) orelse return c.broken(what ++ ": encoding {d} of page {d}", .{ number, i });
+                    },
+                    else => return c.broken(what ++ ": page {d} has kind {d}", .{ i, kind }),
+                }
+                if (j == 0 and function != index.functionOffset) c.fail(what ++ ": page {d} starts at 0x{x} and its first function at 0x{x}", .{ i, index.functionOffset, function });
+                if (before) |b| if (function <= b and !(j == 0 and i == 0))
+                    c.fail(what ++ ": function 0x{x} does not come after 0x{x}", .{ function, b });
+                if (function >= next.functionOffset) c.fail(what ++ ": function 0x{x} of page {d} belongs to the next, which starts at 0x{x}", .{ function, i, next.functionOffset });
+                before = function;
+                const sect = c.sectionAt(base + function);
+                if (sect == null or !c.sections.items[sect.?].isCode()) c.fail(what ++ ": 0x{x} is not in a section with code", .{base + function});
+                if (encoding & 0x4000_0000 != 0 and header.personalityArrayCount == 0) c.fail(what ++ ": 0x{x} has exceptions and nothing to handle them", .{base + function});
+                if ((encoding >> 28) & 3 > header.personalityArrayCount) c.fail(what ++ ": 0x{x} has handler {d} of {d}", .{ base + function, (encoding >> 28) & 3, header.personalityArrayCount });
+                const dwarf_mode: u32 = if (c.header.cputype == macho.CPU_TYPE_ARM64) 3 else 4;
+                if ((encoding >> 24) & 15 == dwarf_mode) try c.checkFrameEntry(base + function, encoding & 0xff_ffff);
+            }
+        }
+    }
+
+    /// The hint may be 0 if the place does not fit.
+    fn checkFrameEntry(c: *Checker, function: u64, hint: u32) Error!void {
+        const what = "__eh_frame";
+        const frames = c.textSection(what) orelse return c.broken("the frame of 0x{x} is described in " ++ what ++ ", which is missing", .{function});
+        const section_addr = for (c.sections.items) |sect| {
+            if (mem.eql(u8, sect.sectName(), what)) break sect.addr;
+        } else unreachable;
+        if (hint == 0) return;
+        const cie_distance = readAt(u32, frames, hint + 4) orelse return c.broken(what ++ ": no entry at 0x{x}", .{hint});
+        if (cie_distance == 0 or cie_distance > hint + 4) return c.broken(what ++ ": 0x{x} is no function", .{hint});
+        // Ours and those of other compilers count addresses from where they are, in eight bytes.
+        const distance = readAt(u64, frames, hint + 8) orelse return c.broken(what ++ ": no entry at 0x{x}", .{hint});
+        if ((section_addr + hint + 8) +% distance != function) c.fail(what ++ ": the entry at 0x{x} is not for 0x{x}", .{ hint, function });
+    }
+
+    fn textSection(c: *Checker, name: []const u8) ?[]const u8 {
+        for (c.sections.items) |sect| {
+            if (mem.eql(u8, sect.segName(), "__TEXT") and mem.eql(u8, sect.sectName(), name)) return c.range(sect.offset, sect.size);
+        }
+        return null;
+    }
+
+    fn readAt(comptime T: type, bytes: []const u8, off: usize) ?T {
+        if (off > bytes.len or bytes.len - off < @sizeOf(T)) return null;
+        return @as(*align(1) const T, @ptrCast(bytes[off..].ptr)).*;
     }
 
     fn checkCodeSignature(c: *Checker, cmd: macho.linkedit_data_command) Error!void {
@@ -987,6 +1169,46 @@ test "pointers that dyld cannot change" {
     // After the end of the segment.
     image.rebase = .{ 0x11, 0x21, 0xfc, 0x1f, 0x51, 0x00, 0, 0 };
     try std.testing.expect(try image.failures() != 0);
+}
+
+test "chained fixups" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var c = try TestImage.good.checker(arena);
+    c.dylib_count = 1;
+    const bytes = try arena.dupe(u8, c.bytes);
+    c.bytes = bytes;
+    const blob = bytes[0x2000..];
+    // The header: starts at 32, one import at 80, its name at 84.
+    for ([_]u32{ 0, 32, 80, 84, 1, 1, 0 }, 0..) |value, i| mem.writeInt(u32, blob[i * 4 ..][0..4], value, .little);
+    // Three segments, of which the second has pointers.
+    mem.writeInt(u32, blob[32..36], 3, .little);
+    mem.writeInt(u32, blob[40..44], 24, .little);
+    mem.writeInt(u32, blob[56..60], 24, .little);
+    mem.writeInt(u16, blob[60..62], 0x1000, .little);
+    mem.writeInt(u16, blob[62..64], 2, .little);
+    mem.writeInt(u64, blob[64..72], 0x1000, .little);
+    mem.writeInt(u16, blob[76..78], 1, .little);
+    mem.writeInt(u16, blob[78..80], 0, .little);
+    // Library 1, name 1.
+    mem.writeInt(u32, blob[80..84], 1 | (1 << 9), .little);
+    @memcpy(blob[84..90], "\x00_foo\x00");
+    // A pointer to 0x1008, two units before one to the symbol.
+    mem.writeInt(u64, bytes[0x1000..0x1008], 0x1008 | (2 << 51), .little);
+    mem.writeInt(u64, bytes[0x1008..0x1010], 1 << 63, .little);
+
+    const cmd: macho.linkedit_data_command = .{ .cmd = .DYLD_CHAINED_FIXUPS, .dataoff = 0x2000, .datasize = 96 };
+    try c.checkChains(cmd);
+    try std.testing.expectEqual(1000, c.failures);
+    try std.testing.expect(c.rebased.contains(0x1000));
+    try std.testing.expectEqualStrings("_foo", c.bound.get(0x1008).?);
+
+    // The second pointer is not within the page.
+    mem.writeInt(u64, bytes[0x1000..0x1008], 0x1008 | (0x3ff << 51), .little);
+    c.rebased.clearRetainingCapacity();
+    try std.testing.expectError(error.Broken, c.checkChains(cmd));
 }
 
 test "files that are something else" {

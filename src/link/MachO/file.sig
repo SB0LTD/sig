@@ -139,6 +139,16 @@ pub const File = union(enum) {
         }
     }
 
+    /// Makes symbols private that the options of the command line do not export.
+    pub fn restrictExports(file: File, macho_file: *MachO) void {
+        for (file.getSymbols(), 0..) |*sym, i| {
+            if (sym.visibility != .global) continue;
+            const ref = file.getSymbolRef(@intCast(i), macho_file);
+            if (ref.file != file.getIndex() or ref.index != i) continue;
+            if (!macho_file.options.exports(sym.getName(macho_file))) sym.visibility = .hidden;
+        }
+    }
+
     pub fn markExportsRelocatable(file: File, macho_file: *MachO) void {
         const tracy = trace(@src());
         defer tracy.end();
@@ -206,7 +216,7 @@ pub const File = union(enum) {
                 .@"error" => false,
                 .warn, .suppress => nlist.n_desc.weak_ref,
                 .dynamic_lookup => true,
-            };
+            } or macho_file.options.dynamic_lookup.contains(sym.getName(macho_file));
             if (is_import) {
                 sym.value = 0;
                 sym.atom_ref = .{ .index = 0, .file = 0 };

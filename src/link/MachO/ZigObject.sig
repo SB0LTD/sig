@@ -32,6 +32,9 @@ atom_contents: AtomContentsTable = .empty,
 /// A table of relocations.
 relocs: RelocationTable = .empty,
 
+/// How to find the callers of our functions, see `collectUnwindInfo`.
+unwind: zig_unwind.Table = .{},
+
 dwarf: ?Dwarf = null,
 
 output_symtab_ctx: MachO.SymtabCtx = .{},
@@ -100,6 +103,7 @@ pub fn deinit(self: *ZigObject, allocator: Allocator) void {
         contents.deinit(allocator);
     }
     self.atom_contents.deinit(allocator);
+    self.unwind.deinit(allocator);
 
     if (self.dwarf) |*dwarf| {
         dwarf.deinit();
@@ -191,6 +195,91 @@ pub fn getAtomData(self: ZigObject, macho_file: *MachO, atom: Atom, buffer: []u8
             if (amt != buffer.len) return error.InputOutput;
         },
     }
+}
+
+/// Reads from the code of every function what its frame looks like. Every one gets a record, so that
+/// none is taken for a part of the function before it.
+pub fn collectUnwindInfo(self: *ZigObject, macho_file: *MachO) !void {
+    const tracy = trace(@src());
+    defer tracy.end();
+
+    const comp = macho_file.base.comp;
+    const arch: zig_unwind.Arch = switch (macho_file.getTarget().cpu.arch) {
+        .x86_64 => .x86_64,
+        .aarch64 => .aarch64,
+        else => unreachable,
+    };
+    const wanted = comp.config.any_unwind_tables;
+
+    self.unwind.clear();
+    for (self.getAtoms()) |atom_index| {
+        const atom = self.getAtom(atom_index) orelse continue;
+        if (!atom.isAlive() or atom.size == 0) continue;
+        const sect = macho_file.sections.items(.header)[atom.out_n_sect];
+        if (!sect.isCode()) continue;
+
+        var code_buffer: [zig_unwind.max_prologue]u8 = undefined;
+        const code = code_buffer[0..@intCast(@min(atom.size, code_buffer.len))];
+        if (self.atom_contents.get(atom_index)) |contents| {
+            @memcpy(code, contents.data[0..code.len]);
+        } else if (wanted) {
+            const amt = try macho_file.base.file.?.readPositionalAll(comp.io, code, sect.offset + atom.value);
+            if (amt != code.len) return error.InputOutput;
+        }
+
+        var buffer: [zig_unwind.max_instructions]u8 = undefined;
+        const description: zig_unwind.Description = if (wanted)
+            zig_unwind.describe(arch, code, &buffer)
+        else
+            .{ .encoding = 0 };
+        try self.unwind.add(comp.gpa, description, .{
+            .atom = atom_index,
+            .length = try macho_file.cast(u32, atom.size),
+            .file = self.index,
+        });
+    }
+}
+
+/// Our functions are the last in `__LD,__compact_unwind`.
+pub fn writeCompactUnwindRelocatable(self: *ZigObject, macho_file: *MachO) error{Overflow}!void {
+    const nsect = macho_file.unwind_info_sect_index.?;
+    const buffer = macho_file.sections.items(.out)[nsect].items;
+    const relocs = macho_file.sections.items(.relocs)[nsect].items;
+    const records = self.unwind.records.items;
+    const entry_size = @sizeOf(macho.compact_unwind_entry);
+    const start = buffer.len - records.len * entry_size;
+
+    for (records, relocs[relocs.len - records.len ..], 0..) |rec, *reloc, i| {
+        const offset = start + i * entry_size;
+        const entry: macho.compact_unwind_entry = .{
+            .rangeStart = rec.getAtomAddress(macho_file),
+            .rangeLength = rec.length,
+            .compactUnwindEncoding = rec.enc.enc,
+            .personalityFunction = 0,
+            .lsda = 0,
+        };
+        @memcpy(buffer[offset..][0..entry_size], mem.asBytes(&entry));
+        reloc.* = .{
+            .r_address = std.math.cast(i32, offset) orelse return error.Overflow,
+            .r_symbolnum = rec.getAtom(macho_file).out_n_sect + 1,
+            .r_pcrel = 0,
+            .r_length = 3,
+            .r_extern = 0,
+            .r_type = switch (macho_file.getTarget().cpu.arch) {
+                .aarch64 => @backingInt(macho.reloc_type_arm64.ARM64_RELOC_UNSIGNED),
+                .x86_64 => @backingInt(macho.reloc_type_x86_64.X86_64_RELOC_UNSIGNED),
+                else => unreachable,
+            },
+        };
+    }
+}
+
+pub fn hasUnwindRecords(self: *const ZigObject) bool {
+    return self.unwind.records.items.len > 0;
+}
+
+pub fn hasEhFrameRecords(self: *const ZigObject) bool {
+    return self.unwind.frames.items.len > 0;
 }
 
 pub fn getAtomRelocs(self: *ZigObject, atom: Atom, macho_file: *MachO) []const Relocation {
@@ -1412,6 +1501,8 @@ pub fn updateExports(
         try metadata.exports.append(gpa, global_nlist_index);
 
         const global_nlist = &self.symtab.items(.nlist)[global_nlist_index];
+        // Of several exports with one name a strong one counts, otherwise the first.
+        if (exp.opts.linkage == .weak and global_nlist.n_type.bits.type == .sect) continue;
         const atom_index = self.symtab.items(.atom)[nlist_idx];
         const global_sym = &self.symbols.items[global_nlist_index];
         global_sym.flags.tlv = self.symbols.items[sym_index].flags.tlv;
@@ -1424,7 +1515,9 @@ pub fn updateExports(
 
         switch (exp.opts.linkage) {
             .strong => {
+                global_nlist.n_desc.weak_def_or_ref_to_weak = false;
                 global_sym.visibility = .global;
+                global_sym.flags.weak = false;
             },
             .weak => {
                 // Weak linkage is specified as part of n_desc field.
@@ -1853,3 +1946,4 @@ const Type = @import("../../Type.sig");
 const Value = @import("../../Value.sig");
 const AnalUnit = InternPool.AnalUnit;
 const ZigObject = @This();
+const zig_unwind = @import("zig_unwind.sig");

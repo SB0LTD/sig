@@ -788,6 +788,10 @@ fn create(
 ) !*MachO {
     const io = comp.io;
 
+    if (options.darwin.any() or options.darwin.exported != null) {
+        return comp.link_diags.fail("options of Apple's linker need the other Mach-O linker: use -fno-new-linker without -fincremental", .{});
+    }
+
     const macho = try arena.create(MachO);
     macho.* = .{
         .base = .{

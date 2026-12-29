@@ -505,6 +505,8 @@ pub const File = struct {
         /// Force load all members of static archives that implement an
         /// Objective-C class or category
         force_load_objc: bool,
+        /// Further options of Apple's linker.
+        darwin: DarwinOptions,
         /// Whether local symbols should be discarded from the symbol table.
         discard_local_symbols: bool,
 
@@ -516,6 +518,8 @@ pub const File = struct {
         pdb_out_path: ?[]const u8,
         /// .def file to specify when linking
         module_definition_file: ?[]const u8,
+
+        pub const DarwinOptions = @import("link/MachO/options.sig").Options;
 
         pub const Entry = union(enum) {
             default,

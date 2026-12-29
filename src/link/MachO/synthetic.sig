@@ -278,6 +278,14 @@ pub const LaSymbolPtrSection = struct {
         defer tracy.end();
         _ = laptr;
         const cpu_arch = macho_file.getTarget().cpu.arch;
+        if (macho_file.uses_chained_fixups) {
+            for (macho_file.stubs.symbols.items) |ref| {
+                const sym = ref.getSymbol(macho_file).?;
+                const value = if (sym.flags.import) 0 else sym.getAddress(.{ .stubs = false }, macho_file);
+                try writer.writeInt(u64, value, .little);
+            }
+            return;
+        }
         const sect = macho_file.sections.items(.header)[macho_file.stubs_helper_sect_index.?];
         var stub_helper_idx: u32 = 0;
         for (macho_file.stubs.symbols.items) |ref| {

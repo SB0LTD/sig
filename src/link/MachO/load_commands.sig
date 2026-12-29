@@ -31,8 +31,13 @@ pub fn calcLoadCommandsSize(macho_file: *MachO, assume_max_path_len: bool) !u32 
         sizeofcmds += seg.nsects * @sizeOf(macho.section_64);
     }
 
-    // LC_DYLD_INFO_ONLY
-    sizeofcmds += @sizeOf(macho.dyld_info_command);
+    if (macho_file.uses_chained_fixups) {
+        // LC_DYLD_CHAINED_FIXUPS and LC_DYLD_EXPORTS_TRIE
+        sizeofcmds += 2 * @sizeOf(macho.linkedit_data_command);
+    } else {
+        // LC_DYLD_INFO_ONLY
+        sizeofcmds += @sizeOf(macho.dyld_info_command);
+    }
     // LC_FUNCTION_STARTS
     sizeofcmds += @sizeOf(macho.linkedit_data_command);
     // LC_DATA_IN_CODE
@@ -52,7 +57,7 @@ pub fn calcLoadCommandsSize(macho_file: *MachO, assume_max_path_len: bool) !u32 
         sizeofcmds += @sizeOf(macho.entry_point_command);
     }
     // LC_ID_DYLIB
-    if (macho_file.base.isDynLib()) {
+    if (macho_file.base.isDynLib() and !macho_file.options.bundle) {
         const emit = macho_file.base.emit;
         const install_name = macho_file.install_name orelse
             try emit.root_dir.join(gpa, &.{emit.sub_path});
@@ -102,6 +107,7 @@ pub fn calcLoadCommandsSize(macho_file: *MachO, assume_max_path_len: bool) !u32 
     // LC_LOAD_DYLIB
     for (macho_file.dylibs.items) |index| {
         const dylib = macho_file.getFile(index).?.dylib;
+        if (dylib.executable) continue;
         assert(dylib.isAlive(macho_file));
         const dylib_id = dylib.id.?;
         sizeofcmds += calcInstallNameLen(
