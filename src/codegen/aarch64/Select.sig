@@ -107,6 +107,15 @@ pub const Loop = struct {
     }
 };
 
+/// In a program with error return traces this register holds the address of the current one, from
+/// function to function: calls keep it, and nothing else is ever put there. A function that begins
+/// a trace saves it like any register it changes.
+pub const trace_ra: Register.Alias = .r28;
+
+fn hasTraces(isel: *const Select) bool {
+    return isel.pt.zcu.comp.config.any_error_tracing;
+}
+
 /// Nothing selected yet; what types say about arguments can be asked.
 pub fn forTypes(pt: Zcu.PerThread, air: *const Air, nav: InternPool.Nav.Index, target: *const std.Target) Select {
     return .{
@@ -3233,6 +3242,13 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
             const ty_pl = air.data(air.inst_index).ty_pl;
             const unwrapped_asm = isel.air.unwrapAsm(air.inst_index);
             const inputs = unwrapped_asm.inputs;
+            // Assembly that changes the register of the error return trace gets it back from memory.
+            const trace_slot: ?u24 = if (isel.hasTraces() and isel.asmChanges(unwrapped_asm.clobbers, trace_ra)) slot: {
+                const offset = std.mem.alignForward(u24, isel.stack_size, 8);
+                isel.stack_size = offset + 8;
+                try isel.loadReg(trace_ra, 8, .unsigned, .sp, offset);
+                break :slot offset;
+            } else null;
 
             var as: codegen.aarch64.Assemble = .{
                 .source = undefined,
@@ -3906,6 +3922,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                 isel.freeReg(Register.parse(clobber_name).?.alias);
             }
 
+            if (trace_slot) |offset| try isel.storeReg(trace_ra, 8, .sp, offset);
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
         .bit_and, .bit_or, .xor => |air_tag| {
@@ -4652,6 +4669,31 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                 defer addr_vi.value.deref(isel);
                 const addr_ra = try addr_vi.value.defReg(isel) orelse break :unused;
                 try isel.emit(.ldr(addr_ra.x(), .{ .unsigned_offset = .{ .base = .fp, .offset = 8 } }));
+            }
+            if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
+        },
+        .err_return_trace => {
+            if (isel.live_values.fetchRemove(air.inst_index)) |trace_vi| unused: {
+                defer trace_vi.value.deref(isel);
+                const res_ra = try trace_vi.value.defReg(isel) orelse break :unused;
+                try isel.emit(.orr(res_ra.x(), .xzr, .{ .register = trace_ra.x() }));
+            }
+            if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
+        },
+        .set_err_return_trace => {
+            isel.saved_registers.insert(trace_ra);
+            const trace_vi = try isel.use(air.data(air.inst_index).un_op);
+            const trace_mat = try trace_vi.matReg(isel);
+            try isel.emit(.orr(trace_ra.x(), .xzr, .{ .register = trace_mat.ra.x() }));
+            try trace_mat.finish(isel);
+            if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
+        },
+        .save_err_return_trace_index => {
+            if (isel.live_values.fetchRemove(air.inst_index)) |index_vi| unused: {
+                defer index_vi.value.deref(isel);
+                const index_ra = try index_vi.value.defReg(isel) orelse break :unused;
+                const ty_pl = air.data(air.inst_index).ty_pl;
+                try isel.loadReg(index_ra, 8, .unsigned, trace_ra, @intCast(ty_pl.ty.structFieldOffset(ty_pl.payload, zcu)));
             }
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
@@ -15485,6 +15527,7 @@ fn tryAllocIntReg(isel: *Select) TryAllocRegResult {
     var ra: Register.Alias = .r0;
     while (true) : (ra = @fromBackingInt(@intCast(@backingInt(ra) + 1))) {
         if (ra == .r18) continue; // The Platform Register
+        if (ra == trace_ra and isel.hasTraces()) continue;
         if (ra == Register.Alias.fp) continue;
         const live_vi = isel.live_registers.getPtr(ra);
         switch (live_vi.*) {
@@ -15511,6 +15554,22 @@ fn tryAllocIntReg(isel: *Select) TryAllocRegResult {
         }
         if (ra == Register.Alias.lr) return failed_result;
     }
+}
+
+/// Whether inline assembly says that it changes the register.
+fn asmChanges(isel: *Select, clobbers: InternPool.Index, ra: Register.Alias) bool {
+    const zcu = isel.pt.zcu;
+    const val: Constant = .fromInterned(clobbers);
+    const ty = val.typeOf(zcu);
+    var buf: Constant.BigIntSpace = undefined;
+    const set = val.toBigInt(&buf, zcu);
+    const limb_bits = @bitSizeOf(std.math.big.Limb);
+    for (0..ty.structFieldCount(zcu)) |i| {
+        if (i / limb_bits >= set.limbs.len or @as(u1, @truncate(set.limbs[i / limb_bits] >> @intCast(i % limb_bits))) == 0) continue;
+        const reg = Register.parse(ty.structFieldName(i, zcu).toSlice(&zcu.intern_pool).?) orelse continue;
+        if (reg.alias == ra) return true;
+    }
+    return false;
 }
 
 fn allocIntReg(isel: *Select) !Register.Alias {
