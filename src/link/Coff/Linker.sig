@@ -4928,6 +4928,57 @@ test "imports by name and by number from an archive" {
     }
 }
 
+test "tables for control flow guard" {
+    var arena_instance: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+
+    // The parts of the load configuration that the linker fills, in any place.
+    const object: TestObject = .{
+        .sections = &.{
+            .{ .name = ".text", .data = &.{ 0xc3, 0xc3, 0xc3 }, .flags = text_flags },
+            .{
+                .name = ".rdata",
+                .data = &@as([148]u8, @splat(0)),
+                .relocs = &.{
+                    .{ .offset = 128, .symbol = 10, .type = 1 },
+                    .{ .offset = 136, .symbol = 11, .type = 1 },
+                    .{ .offset = 144, .symbol = 12, .type = 2 },
+                },
+            },
+            .{ .name = ".gfids$y", .data = &.{ 8, 0, 0, 0 } },
+        },
+        .symbols = &.{
+            .{ .name = "mainCRTStartup", .section = 1, .is_function = true }, // 6
+            .{ .name = "unused", .section = 1, .value = 1, .is_function = true },
+            .{ .name = "target", .section = 1, .value = 2, .is_function = true },
+            .{ .name = "_load_config_used", .section = 2 },
+            .{ .name = "__guard_fids_table" }, // 10
+            .{ .name = "__guard_fids_count" },
+            .{ .name = "__guard_flags" },
+        },
+    };
+    for ([_]bool{ true, false }) |is_guarded| {
+        var options = test_options;
+        options.guard_control_flow = is_guarded;
+        var l: Linker = try .init(arena, options);
+        try l.addInput(.{ .path = "a.obj", .bytes = try object.build(arena) });
+        const image = try linkTest(&l);
+        const config = image.at(l.symbolRva(l.find("_load_config_used").?));
+        try testing.expectEqual(is_guarded, read16(image.optional(), 70) & 0x4000 != 0);
+        try testing.expectEqual(@as(u64, if (is_guarded) 2 else 0), read64(config, 136));
+        try testing.expectEqual(is_guarded, read32(config, 144) & 0x400 != 0);
+        if (!is_guarded) {
+            try testing.expectEqual(@as(u64, 0), read64(config, 128));
+            continue;
+        }
+        // The entry point and the function in the list, sorted.
+        const table = image.at(@intCast(read64(config, 128) - 0x1_4000_0000));
+        try testing.expectEqual(@as(u32, 0x1000), read32(table, 0));
+        try testing.expectEqual(@as(u32, 0x1002), read32(table, 4));
+    }
+}
+
 test "delayed imports" {
     var arena_instance: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_instance.deinit();

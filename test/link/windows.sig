@@ -542,12 +542,20 @@ pub fn addCases(ctx: *LinkContext) void {
             \\export fn numbered() u32 {
             \\    return 2;
             \\}
+            \\export fn again() u32 {
+            \\    return 1;
+            \\}
+            \\export fn hidden() u32 {
+            \\    return 3;
+            \\}
             ,
         });
         lib.win32_module_definition = files.add("lib.def",
             \\EXPORTS
             \\renamed=original
             \\numbered @7 NONAME
+            \\again == renamed
+            \\hidden PRIVATE
             \\ticks=KERNEL32.GetTickCount
             \\
         );
@@ -555,6 +563,7 @@ pub fn addCases(ctx: *LinkContext) void {
             .name = "test",
             .sig_source_bytes =
             \\extern fn renamed() u32;
+            \\extern fn again() u32;
             \\extern "kernel32" fn GetModuleHandleA(name: [*:0]const u8) callconv(.winapi) ?*anyopaque;
             \\extern "kernel32" fn GetProcAddress(module: *anyopaque, name: [*:0]const u8) callconv(.winapi) ?*const anyopaque;
             \\pub fn main() u8 {
@@ -564,6 +573,9 @@ pub fn addCases(ctx: *LinkContext) void {
             \\    const numbered: *const fn () callconv(.c) u32 = @ptrCast(@alignCast(address));
             \\    if (numbered() != 2) return 4;
             \\    if (GetProcAddress(lib, "ticks") == null) return 5;
+            \\    if (GetProcAddress(lib, "hidden") == null) return 6;
+            \\    // The import library leads to the other function.
+            \\    if (again() != 40) return 7;
             \\    return 0;
             \\}
             ,
@@ -573,6 +585,210 @@ pub fn addCases(ctx: *LinkContext) void {
         const run = case.addRunArtifact(exe);
         run.addCheck(.{ .expect_term = .{ .exited = 0 } });
     };
+
+    // LLD does not take the option from an object file.
+    if (!ctx.use_lld) if (ctx.includeTest("delay-load")) |case| {
+        const lib = case.addLibrary(.dynamic, .{
+            .name = "lib",
+            .sig_source_bytes =
+            \\export fn sum(a: u32, b: u32, c: u32, d: u32, e: u32) u32 {
+            \\    return a + 2 * b + 3 * c + 4 * d + 5 * e;
+            \\}
+            \\export fn half(x: f64) f64 {
+            \\    return x / 2;
+            \\}
+            ,
+        });
+        const obj = case.addObject(.{
+            .name = "obj",
+            .use_llvm = true, // TODO: sections not supported on self-hosted
+            .use_lld = true,
+            .asm_source_bytes =
+            \\.section .drectve,"yn"
+            \\.ascii " /DELAYLOAD:delay-load-lib.dll"
+            \\
+            ,
+        });
+        const exe = case.addExecutable(.{
+            .name = "test",
+            .sig_source_bytes =
+            \\extern fn sum(a: u32, b: u32, c: u32, d: u32, e: u32) u32;
+            \\extern fn half(x: f64) f64;
+            \\extern const __ImageBase: u8;
+            \\extern "kernel32" fn GetModuleHandleA(name: [*:0]const u8) callconv(.winapi) ?*anyopaque;
+            \\extern "kernel32" fn LoadLibraryA(name: [*:0]const u8) callconv(.winapi) ?*anyopaque;
+            \\extern "kernel32" fn GetProcAddress(module: *anyopaque, name: [*:0]const u8) callconv(.winapi) ?*const anyopaque;
+            \\const Descriptor = extern struct {
+            \\    attributes: u32,
+            \\    name: u32,
+            \\    handle: u32,
+            \\    slots: u32,
+            \\    names: u32,
+            \\    bound: u32,
+            \\    unload: u32,
+            \\    timestamp: u32,
+            \\};
+            \\var calls: u32 = 0;
+            \\// What the C library has for this.
+            \\export fn __delayLoadHelper2(descriptor: *const Descriptor, slot: *?*const anyopaque) callconv(.winapi) ?*const anyopaque {
+            \\    calls += 1;
+            \\    const base = @intFromPtr(&__ImageBase);
+            \\    const index = (@intFromPtr(slot) - (base + descriptor.slots)) / 8;
+            \\    const names: [*]const u64 = @ptrFromInt(base + descriptor.names);
+            \\    const lib = LoadLibraryA(@ptrFromInt(base + descriptor.name)) orelse return null;
+            \\    slot.* = GetProcAddress(lib, @ptrFromInt(base + @as(usize, @intCast(names[index])) + 2));
+            \\    return slot.*;
+            \\}
+            \\pub fn main() u8 {
+            \\    if (GetModuleHandleA("delay-load-lib.dll") != null) return 1;
+            \\    // The arguments have to survive the helper.
+            \\    if (sum(1, 2, 3, 4, 5) != 55) return 2;
+            \\    if (GetModuleHandleA("delay-load-lib.dll") == null) return 3;
+            \\    if (half(5) != 2.5) return 4;
+            \\    if (sum(5, 4, 3, 2, 1) != 35 or half(3) != 1.5) return 5;
+            \\    return @intFromBool(calls != 2);
+            \\}
+            ,
+        });
+        exe.root_module.addObject(obj);
+        exe.root_module.linkLibrary(lib);
+
+        const run = case.addRunArtifact(exe);
+        run.addCheck(.{ .expect_term = .{ .exited = 0 } });
+    };
+
+    // Equal functions are one in a program without debug information.
+    if (!ctx.use_lld) if (ctx.includeTest("identical-functions")) |case| {
+        const obj = case.addObject(.{
+            .name = "obj",
+            .use_llvm = true,
+            .use_lld = true,
+            .strip = true,
+            .c_source_bytes =
+            \\int first(int x) { return x * 3 + 1; }
+            \\int second(int x) { return x * 3 + 1; }
+            \\int third(int x) { return x * 5 + 1; }
+            \\void *address(int which) {
+            \\  return which == 0 ? (void *)first : which == 1 ? (void *)second : (void *)third;
+            \\}
+            ,
+            .c_source_flags = &.{ "-O1", "-ffunction-sections" },
+        });
+        const exe = case.addExecutable(.{
+            .name = "test",
+            .strip = true,
+            .sig_source_bytes =
+            \\extern fn first(x: c_int) c_int;
+            \\extern fn second(x: c_int) c_int;
+            \\extern fn third(x: c_int) c_int;
+            \\extern fn address(which: c_int) *anyopaque;
+            \\pub fn main() u8 {
+            \\    if (first(2) != 7 or second(3) != 10 or third(2) != 11) return 1;
+            \\    if (address(0) != address(1)) return 2;
+            \\    return @intFromBool(address(0) == address(2));
+            \\}
+            ,
+        });
+        exe.root_module.addObject(obj);
+
+        const run = case.addRunArtifact(exe);
+        run.addCheck(.{ .expect_term = .{ .exited = 0 } });
+    };
+
+    if (ctx.includeTest("uefi")) |case| {
+        const image = case.addExecutable(.{
+            .name = "image",
+            .sig_source_bytes =
+            \\pub fn main() void {}
+            ,
+        });
+        image.root_module.resolved_target = ctx.b.resolveTargetQuery(.{
+            .cpu_arch = ctx.target.result.cpu.arch,
+            .os_tag = .uefi,
+        });
+        image.root_module.link_libc = false;
+        // No firmware here: another program reads what the firmware would.
+        const check = case.addExecutable(.{
+            .name = "check",
+            .sig_source_bytes =
+            \\const std = @import("std");
+            \\const builtin = @import("builtin");
+            \\fn read(comptime T: type, bytes: []const u8, at: usize) T {
+            \\    return std.mem.readInt(T, bytes[at..][0..@sizeOf(T)], .little);
+            \\}
+            \\pub fn main(init: std.process.Init) !void {
+            \\    const arena = init.arena.allocator();
+            \\    const args = try init.minimal.args.toSlice(arena);
+            \\    const file = try std.Io.Dir.cwd().readFileAlloc(init.io, args[1], arena, .unlimited);
+            \\    const signature = read(u32, file, 0x3c);
+            \\    if (!std.mem.eql(u8, file[signature..][0..4], "PE\x00\x00")) return error.Signature;
+            \\    const header = file[signature + 4 ..];
+            \\    const machine: u16 = if (builtin.cpu.arch == .aarch64) 0xaa64 else 0x8664;
+            \\    if (read(u16, header, 0) != machine) return error.Machine;
+            \\    const optional = header[20..];
+            \\    if (read(u16, optional, 0) != 0x20b) return error.Magic;
+            \\    if (read(u16, optional, 68) != 10) return error.Subsystem;
+            \\    // Nobody loads libraries for it.
+            \\    if (read(u32, optional, 112 + 8) != 0) return error.Imports;
+            \\    const entry = read(u32, optional, 16);
+            \\    const table = optional[read(u16, header, 16)..];
+            \\    for (0..read(u16, header, 2)) |i| {
+            \\        const section = table[40 * i ..][0..40];
+            \\        const start = read(u32, section, 12);
+            \\        const size = read(u32, section, 16);
+            \\        if (@as(u64, read(u32, section, 20)) + size > file.len) return error.SectionOutsideFile;
+            \\        if (entry < start or entry - start >= size) continue;
+            \\        if (read(u32, section, 36) & 0x2000_0000 == 0) return error.EntryNotExecutable;
+            \\        return;
+            \\    }
+            \\    return error.Entry;
+            \\}
+            ,
+        });
+        const run = case.addRunArtifact(check);
+        run.addArtifactArg(image);
+        run.addCheck(.{ .expect_term = .{ .exited = 0 } });
+    }
+
+    // More relocations in a section than its header can count, and thousands of functions.
+    if (ctx.includeTest("large-program")) |case| {
+        const exe = case.addExecutable(.{
+            .name = "test",
+            .sig_source_bytes =
+            \\const Function = *const fn (x: u32) callconv(.c) u32;
+            \\fn Numbered(comptime n: u32) type {
+            \\    return struct {
+            \\        fn call(x: u32) callconv(.c) u32 {
+            \\            return x *% (n | 1) +% n;
+            \\        }
+            \\    };
+            \\}
+            \\const different: [2000]Function = blk: {
+            \\    @setEvalBranchQuota(1_000_000);
+            \\    var table: [2000]Function = undefined;
+            \\    for (&table, 0..) |*function, i| function.* = &Numbered(i).call;
+            \\    break :blk table;
+            \\};
+            \\var functions: [70_000]Function = blk: {
+            \\    @setEvalBranchQuota(1_000_000);
+            \\    var table: [70_000]Function = undefined;
+            \\    for (&table, 0..) |*function, i| function.* = different[i % different.len];
+            \\    break :blk table;
+            \\};
+            \\var bytes: [4 << 20]u8 = @splat(7);
+            \\pub fn main() u8 {
+            \\    for (&functions, 0..) |function, i| {
+            \\        const n: u32 = @intCast(i % different.len);
+            \\        if (function(9) != 9 *% (n | 1) +% n) return 1;
+            \\    }
+            \\    for (&bytes) |byte| if (byte != 7) return 2;
+            \\    return 0;
+            \\}
+            ,
+        });
+        const run = case.addRunArtifact(exe);
+        run.addCheck(.{ .expect_term = .{ .exited = 0 } });
+    }
 
     if (ctx.includeTest("resources")) |case| {
         const files = ctx.b.addWriteFiles();
