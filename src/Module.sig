@@ -306,6 +306,7 @@ pub fn create(arena: Allocator, options: CreateOptions) !*Module {
                 .stage2_riscv64,
                 .stage2_loongarch,
                 .stage2_s390x,
+                .stage2_sparc64,
                 => {},
 
                 // Does not apply to this architecture.
@@ -316,7 +317,6 @@ pub fn create(arena: Allocator, options: CreateOptions) !*Module {
                 => return error.PatchableFunctionEntryUnsupportedByBackend,
 
                 // Not implemented.
-                .stage2_sparc64,
                 .stage2_x86,
                 .stage2_arm,
                 .stage2_powerpc,

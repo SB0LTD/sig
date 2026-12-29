@@ -37,6 +37,14 @@ pub const x86 = struct {
     pub const eip = 8;
 };
 
+/// The numbers of the registers of SPARC: %g, %o, %l, %i.
+pub const sparc64 = struct {
+    pub const sp = 14;
+    pub const o7 = 15;
+    pub const fp = 30;
+    /// Stack pointers are this far below what they mean.
+    pub const bias = 2047;
+};
 /// The numbers of the registers of s390x; the general ones are those of the processor.
 pub const s390x = struct {
     pub const r14 = 14;
@@ -1589,6 +1597,14 @@ pub fn init(lf: *link.File, format: DW.Format) Dwarf {
                     .{ .def_cfa = .{ .reg = x86.esp, .off = 4 } },
                     .{ .offset = .{ .reg = x86.eip, .off = -4 } },
                 },
+            } else if (target.cpu.arch == .sparc64 and target.ofmt == .elf) comptime .{
+                .code_alignment_factor = 1,
+                // The bias is no multiple of anything.
+                .data_alignment_factor = -1,
+                .return_address_register = sparc64.o7,
+                .initial_instructions = &.{
+                    .{ .def_cfa = .{ .reg = sparc64.sp, .off = sparc64.bias } },
+                },
             } else if (target.cpu.arch == .s390x and target.ofmt == .elf) comptime .{
                 .code_alignment_factor = 1,
                 .data_alignment_factor = -8,
@@ -1613,7 +1629,7 @@ pub fn init(lf: *link.File, format: DW.Format) Dwarf {
         },
         .debug_line = .{
             .header = switch (target.cpu.arch) {
-                .x86_64, .x86, .aarch64, .s390x => .{
+                .x86_64, .x86, .aarch64, .s390x, .sparc64 => .{
                     .minimum_instruction_length = 1,
                     .maximum_operations_per_instruction = 1,
                     .default_is_stmt = true,
@@ -2110,6 +2126,32 @@ pub fn genCie(
                 try df_w.writeSleb128(-1);
                 try df_w.writeByte(@as(u8, DW.CFA.offset) + ip);
                 try df_w.writeUleb128(1);
+            },
+            .sparc64 => {
+                switch (format) {
+                    .eh_frame => try df_w.writeAll("zR\x00"),
+                    .debug_frame => try df_w.writeAll("\x00" ++ .{
+                        @backingInt(dwarf.address_size), 0,
+                    }),
+                }
+                try df_w.writeUleb128(dwarf.frame.header.code_alignment_factor);
+                try df_w.writeSleb128(dwarf.frame.header.data_alignment_factor);
+                // As a byte or as LEB128.
+                try df_w.writeByte(sparc64.o7);
+                switch (format) {
+                    .eh_frame => {
+                        try df_w.writeUleb128(1);
+                        try df_w.writeByte(@bitCast(DW.EH.PE{ .type = .sdata4, .rel = .pcrel }));
+                    },
+                    .debug_frame => {},
+                }
+                try df_w.writeByte(DW.CFA.def_cfa);
+                try df_w.writeUleb128(sparc64.sp);
+                try df_w.writeUleb128(sparc64.bias);
+                // The caller's stack pointer is that far below it, in every function.
+                try df_w.writeByte(DW.CFA.val_offset);
+                try df_w.writeUleb128(sparc64.sp);
+                try df_w.writeUleb128(sparc64.bias);
             },
             .s390x => {
                 switch (format) {
@@ -2720,7 +2762,7 @@ fn updateGlobalInner(
     }.toSlice(ip));
     const addr: Loc = .{ .addr_sym = .{ .si = si } };
     const loc: Loc = if (nav_threadlocal) switch (arch) {
-        .x86_64, .x86, .s390x => .{ .form_tls_address = &addr },
+        .x86_64, .x86, .s390x, .sparc64 => .{ .form_tls_address = &addr },
         else => unreachable,
     } else addr;
     try dwarf.refType(pt, di_nw, .{ .@"const" = nav_const }, nav_ty);

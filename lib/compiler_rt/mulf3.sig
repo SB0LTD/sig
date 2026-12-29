@@ -18,6 +18,8 @@ comptime {
         symbol(&__multf3, "__mulkf3");
     } else if (compiler_rt.want_sparc64_abi) {
         symbol(&_Qp_mul, "_Qp_mul");
+        // What the compiler itself calls.
+        symbol(&__multf3, "__multf3");
     } else if (compiler_rt.want_sparc32_abi) {
         symbol(&__multf3, "_Q_mul");
     } else {

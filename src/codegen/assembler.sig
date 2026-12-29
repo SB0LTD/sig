@@ -48,6 +48,7 @@ pub fn targetOf(target: *const std.Target) ?lib.Target {
             .riscv64 => .riscv64,
             .riscv32 => .riscv32,
             .s390x => .s390x,
+            .sparc64 => .sparc64,
             else => return null,
         },
         .format = switch (target.ofmt) {

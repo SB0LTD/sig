@@ -44,6 +44,9 @@ comptime {
     } else if (compiler_rt.want_sparc64_abi) {
         symbol(&_Qp_itoq, "_Qp_itoq");
         symbol(&_Qp_xtoq, "_Qp_xtoq");
+        // What the compiler itself calls.
+        symbol(&__floatsitf, "__floatsitf");
+        symbol(&__floatditf, "__floatditf");
     } else if (compiler_rt.want_sparc32_abi) {
         symbol(&__floatsitf, "_Q_itoq");
         symbol(&__floatditf, "_Q_lltoq");
@@ -274,6 +277,9 @@ comptime {
     } else if (compiler_rt.want_sparc64_abi) {
         symbol(&_Qp_uitoq, "_Qp_uitoq");
         symbol(&_Qp_uxtoq, "_Qp_uxtoq");
+        // What the compiler itself calls.
+        symbol(&__floatunsitf, "__floatunsitf");
+        symbol(&__floatunditf, "__floatunditf");
     } else if (compiler_rt.want_sparc32_abi) {
         symbol(&__floatunsitf, "_Q_utoq");
         symbol(&__floatunditf, "_Q_ulltoq");

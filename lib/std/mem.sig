@@ -799,6 +799,7 @@ const use_vectors = switch (builtin.zig_backend) {
     .stage2_powerpc,
     .stage2_riscv64,
     .stage2_s390x,
+    .stage2_sparc64,
     => false,
     // The SPIR-V backend does not support the optimized path yet.
     .stage2_spirv => false,
