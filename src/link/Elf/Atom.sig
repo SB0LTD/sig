@@ -350,7 +350,7 @@ pub fn scanRelocs(self: Atom, elf_file: *Elf, code: ?[]const u8, undefs: anytype
                 error.RelocFailure => has_reloc_errors = true,
                 else => |e| return e,
             },
-            .riscv64, .riscv64be => riscv.scanReloc(self, elf_file, rel, symbol, code, &it) catch |err| switch (err) {
+            .riscv32, .riscv32be, .riscv64, .riscv64be => riscv.scanReloc(self, elf_file, rel, symbol, code, &it) catch |err| switch (err) {
                 error.RelocFailure => has_reloc_errors = true,
                 else => |e| return e,
             },
@@ -747,7 +747,7 @@ pub fn resolveRelocsAlloc(self: Atom, elf_file: *Elf, code: []u8) RelocError!voi
                 },
                 else => |e| return e,
             },
-            .riscv64, .riscv64be => riscv.resolveRelocAlloc(self, elf_file, rel, target, args, &it, code) catch |err| switch (err) {
+            .riscv32, .riscv32be, .riscv64, .riscv64be => riscv.resolveRelocAlloc(self, elf_file, rel, target, args, &it, code) catch |err| switch (err) {
                 error.RelocFailure,
                 error.RelaxFailure,
                 => has_reloc_errors = true,
@@ -966,7 +966,7 @@ pub fn resolveRelocsNonAlloc(self: Atom, elf_file: *Elf, code: []u8, undefs: any
                 },
                 else => |e| return e,
             },
-            .riscv64, .riscv64be => riscv.resolveRelocNonAlloc(self, elf_file, rel, target, args, code[r_offset..]) catch |err| switch (err) {
+            .riscv32, .riscv32be, .riscv64, .riscv64be => riscv.resolveRelocNonAlloc(self, elf_file, rel, target, args, code[r_offset..]) catch |err| switch (err) {
                 error.RelocFailure => has_reloc_errors = true,
                 error.Overflow => {
                     try self.reportOutOfRange(rel, target, elf_file);
@@ -2248,8 +2248,14 @@ const riscv = struct {
         const r_type: elf.R_RISCV = @fromBackingInt(@intCast(rel.info.type));
 
         switch (r_type) {
-            .@"32" => try atom.scanReloc(symbol, rel, absRelocAction(symbol, elf_file), elf_file),
-            .@"64" => try atom.scanReloc(symbol, rel, dynAbsRelocAction(symbol, elf_file), elf_file),
+            .@"32" => try atom.scanReloc(symbol, rel, if (elf_file.ptr_width == .p32)
+                dynAbsRelocAction(symbol, elf_file)
+            else
+                absRelocAction(symbol, elf_file), elf_file),
+            .@"64" => if (elf_file.ptr_width == .p32)
+                try atom.reportUnhandledRelocError(rel, elf_file)
+            else
+                try atom.scanReloc(symbol, rel, dynAbsRelocAction(symbol, elf_file), elf_file),
             .HI20 => try atom.scanReloc(symbol, rel, absRelocAction(symbol, elf_file), elf_file),
 
             .CALL_PLT => if (symbol.flags.import) {
@@ -2307,10 +2313,14 @@ const riscv = struct {
         const P, const A, const S, const GOT, const G, const TP, const DTP = args;
         _ = DTP;
 
+        const is_small = elf_file.ptr_width == .p32;
         switch (r_type) {
             .NONE => unreachable,
 
-            .@"32" => mem.writeInt(u32, code[r_offset..][0..4], try fitEither(u32, S + A), .little),
+            .@"32" => if (is_small)
+                try atom.resolveDynAbsReloc(target, rel, dynAbsRelocAction(target, elf_file), elf_file, code, r_offset)
+            else
+                mem.writeInt(u32, code[r_offset..][0..4], try fitEither(u32, S + A), .little),
 
             .@"64" => {
                 try atom.resolveDynAbsReloc(
@@ -2327,25 +2337,25 @@ const riscv = struct {
             .SUB32 => riscv_util.writeAddend(i32, .sub, code[r_offset..][0..4], S + A),
 
             .HI20 => {
-                const value: u32 = @bitCast(math.cast(i32, S + A) orelse return error.Overflow);
+                const value: u32 = @bitCast(try distance(is_small, S + A));
                 riscv_util.writeInstU(code[r_offset..][0..4], value);
             },
 
             .GOT_HI20 => {
                 assert(target.flags.has_got);
-                const disp: u32 = @bitCast(math.cast(i32, G + GOT + A - P) orelse return error.Overflow);
+                const disp: u32 = @bitCast(try distance(is_small, G + GOT + A - P));
                 riscv_util.writeInstU(code[r_offset..][0..4], disp);
             },
 
             .CALL_PLT => {
                 // TODO: relax
-                const disp: u32 = @bitCast(math.cast(i32, S + A - P) orelse return error.Overflow);
+                const disp: u32 = @bitCast(try distance(is_small, S + A - P));
                 riscv_util.writeInstU(code[r_offset..][0..4], disp); // auipc
                 riscv_util.writeInstI(code[r_offset + 4 ..][0..4], disp); // jalr
             },
 
             .PCREL_HI20 => {
-                const disp: u32 = @bitCast(math.cast(i32, S + A - P) orelse return error.Overflow);
+                const disp: u32 = @bitCast(try distance(is_small, S + A - P));
                 riscv_util.writeInstU(code[r_offset..][0..4], disp);
             },
 
@@ -2372,10 +2382,10 @@ const riscv = struct {
                 const P_ = atom_addr + @as(i64, @intCast(pair.offset));
                 const G_ = target_.gotAddress(elf_file) - GOT;
                 const disp = switch (@as(elf.R_RISCV, @fromBackingInt(@intCast(pair.info.type)))) {
-                    .PCREL_HI20 => math.cast(i32, S_ + A_ - P_) orelse return error.Overflow,
-                    .GOT_HI20 => math.cast(i32, G_ + GOT + A_ - P_) orelse return error.Overflow,
-                    .TLS_GOT_HI20 => try fit(i32, target_.gotTpAddress(elf_file) + A_ - P_),
-                    .TLS_GD_HI20 => try fit(i32, target_.tlsGdAddress(elf_file) + A_ - P_),
+                    .PCREL_HI20 => try distance(is_small, S_ + A_ - P_),
+                    .GOT_HI20 => try distance(is_small, G_ + GOT + A_ - P_),
+                    .TLS_GOT_HI20 => try distance(is_small, target_.gotTpAddress(elf_file) + A_ - P_),
+                    .TLS_GD_HI20 => try distance(is_small, target_.tlsGdAddress(elf_file) + A_ - P_),
                     else => unreachable,
                 };
                 relocs_log.debug("      [{x} => {x}]", .{ P_, disp + P_ });
@@ -2389,7 +2399,7 @@ const riscv = struct {
             .LO12_I,
             .LO12_S,
             => {
-                const disp: u32 = @bitCast(math.cast(i32, S + A) orelse return error.Overflow);
+                const disp: u32 = @bitCast(try distance(is_small, S + A));
                 switch (r_type) {
                     .LO12_I => riscv_util.writeInstI(code[r_offset..][0..4], disp),
                     .LO12_S => riscv_util.writeInstS(code[r_offset..][0..4], disp),
@@ -2425,11 +2435,14 @@ const riscv = struct {
             else
                 more.apply(r_type, .{
                     .absolute = S + A,
-                    .relative = S + A - P,
-                    .got_relative = A - P + switch (r_type) {
-                        .TLS_GOT_HI20 => target.gotTpAddress(elf_file),
-                        .TLS_GD_HI20 => target.tlsGdAddress(elf_file),
-                        else => G + GOT,
+                    .relative = if (is_small) try distance(true, S + A - P) else S + A - P,
+                    .got_relative = got: {
+                        const x = A - P + switch (r_type) {
+                            .TLS_GOT_HI20 => target.gotTpAddress(elf_file),
+                            .TLS_GD_HI20 => target.tlsGdAddress(elf_file),
+                            else => G + GOT,
+                        };
+                        break :got if (is_small) try distance(true, x) else x;
                     },
                 }, code[r_offset..]) catch |err| switch (err) {
                     error.Overflow => |e| return e,
@@ -2489,6 +2502,14 @@ const riscv = struct {
 
             else => try atom.reportUnhandledRelocError(rel, elf_file),
         }
+    }
+
+    /// What an instruction with the upper 20 bits and one with the lower 12 make: of 32 bits, and
+    /// a processor of 32 bits forgets what is above.
+    fn distance(is_small: bool, value: i64) error{Overflow}!i32 {
+        if (is_small) return @truncate(value);
+        _ = math.cast(i32, value + 0x800) orelse return error.Overflow;
+        return math.cast(i32, value) orelse error.Overflow;
     }
 
     /// Relocations are sorted by offset.

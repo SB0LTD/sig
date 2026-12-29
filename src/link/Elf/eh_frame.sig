@@ -307,7 +307,7 @@ fn resolveReloc(rec: anytype, sym: *const Symbol, rel: elf.Elf64.Rela, elf_file:
     switch (cpu_arch) {
         .x86_64 => try x86_64.resolveReloc(rec, elf_file, rel, P, S + A, contents[offset..]),
         .aarch64, .aarch64be => try aarch64.resolveReloc(rec, elf_file, rel, P, S + A, contents[offset..]),
-        .riscv64, .riscv64be => try riscv.resolveReloc(rec, elf_file, rel, P, S + A, contents[offset..]),
+        .riscv32, .riscv32be, .riscv64, .riscv64be => try riscv.resolveReloc(rec, elf_file, rel, P, S + A, contents[offset..]),
         .x86, .arm, .thumb => {
             const kind = relocation.ehFrame32(cpu_arch, rel.info.type) orelse return reportInvalidReloc(rec, elf_file, rel);
             const value = switch (kind) {

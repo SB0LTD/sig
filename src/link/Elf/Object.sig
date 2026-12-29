@@ -269,7 +269,7 @@ pub fn validateEFlags(
     e_flags: elf.Word,
 ) !void {
     switch (target.cpu.arch) {
-        .riscv64, .riscv64be => {
+        .riscv32, .riscv32be, .riscv64, .riscv64be => {
             const flags: riscv.Eflags = @bitCast(e_flags);
             var any_errors: bool = false;
 
@@ -316,14 +316,7 @@ pub fn validateEFlags(
                 );
             }
 
-            const fabi: riscv.Eflags.FloatAbi =
-                if (target.cpu.has(.riscv, .d))
-                    .double
-                else if (target.cpu.has(.riscv, .f))
-                    .single
-                else
-                    .soft;
-
+            const fabi = riscv.floatAbi(target);
             if (flags.fabi != fabi) {
                 any_errors = true;
                 diags.addParseError(
@@ -455,7 +448,7 @@ fn initAtoms(
                 const rel_count: u32 = @intCast(relocs.len);
                 self.setAtomFields(atom_ptr, .{ .rel_index = rel_index, .rel_count = rel_count });
                 try self.relocs.appendSlice(gpa, relocs);
-                if (target.cpu.arch.isRiscv64()) {
+                if (target.cpu.arch.isRiscv()) {
                     sortRelocs(self.relocs.items[rel_index..][0..rel_count]);
                 }
             }
@@ -557,7 +550,7 @@ fn parseEhFrame(
     // We expect relocations to be sorted by r_offset as per this comment in mold linker:
     // https://github.com/rui314/mold/blob/8e4f7b53832d8af4f48a633a8385cbc932d1944e/src/input-files.cc#L653
     // Except for RISCV and Loongarch which do not seem to be uphold this convention.
-    if (target.cpu.arch.isRiscv64()) {
+    if (target.cpu.arch.isRiscv()) {
         sortRelocs(self.relocs.items[rel_start..][0..relocs.len]);
     }
     const fdes_start = self.fdes.items.len;
@@ -1339,7 +1332,7 @@ pub fn codeDecompressAlloc(self: *Object, elf_file: *Elf, atom_index: Atom.Index
     defer if (shdr.flags.shf.COMPRESSED) gpa.free(data);
 
     // `riscv64.alignCode` made the section smaller.
-    if (atom_ptr.size < data.len and !shdr.flags.shf.COMPRESSED and elf_file.getTarget().cpu.arch.isRiscv64()) {
+    if (atom_ptr.size < data.len and !shdr.flags.shf.COMPRESSED and elf_file.getTarget().cpu.arch.isRiscv()) {
         defer gpa.free(data);
         const code = riscv64.removePadding(atom_ptr.relocs(elf_file), data);
         return gpa.dupe(u8, code);

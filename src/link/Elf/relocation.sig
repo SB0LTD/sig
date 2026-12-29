@@ -73,6 +73,20 @@ const riscv64_relocs = Table(11, elf.R_RISCV, .{
     .{ .tlsdesc, .TLSDESC },
 });
 
+const riscv32_relocs = Table(11, elf.R_RISCV, .{
+    .{ .none, .NONE },
+    .{ .abs, .@"32" },
+    .{ .copy, .COPY },
+    .{ .rel, .RELATIVE },
+    .{ .irel, .IRELATIVE },
+    .{ .glob_dat, .@"32" },
+    .{ .jump_slot, .JUMP_SLOT },
+    .{ .dtpmod, .TLS_DTPMOD32 },
+    .{ .dtpoff, .TLS_DTPREL32 },
+    .{ .tpoff, .TLS_TPREL32 },
+    .{ .tlsdesc, .TLSDESC },
+});
+
 const x86_relocs = Table(11, elf.R_386, .{
     .{ .none, .NONE },
     .{ .abs, .@"32" },
@@ -106,6 +120,7 @@ pub fn decode(r_type: u32, cpu_arch: std.Target.Cpu.Arch) ?Kind {
         .x86_64 => x86_64_relocs.decode(r_type),
         .aarch64, .aarch64be => aarch64_relocs.decode(r_type),
         .riscv64, .riscv64be => riscv64_relocs.decode(r_type),
+        .riscv32, .riscv32be => riscv32_relocs.decode(r_type),
         .x86 => x86_relocs.decode(r_type),
         .arm, .thumb => arm_relocs.decode(r_type),
         else => @panic("TODO unhandled cpu arch"),
@@ -117,6 +132,7 @@ pub fn encode(comptime kind: Kind, cpu_arch: std.Target.Cpu.Arch) u32 {
         .x86_64 => x86_64_relocs.encode(kind),
         .aarch64, .aarch64be => aarch64_relocs.encode(kind),
         .riscv64, .riscv64be => riscv64_relocs.encode(kind),
+        .riscv32, .riscv32be => riscv32_relocs.encode(kind),
         .x86 => x86_relocs.encode(kind),
         .arm, .thumb => arm_relocs.encode(kind),
         else => @panic("TODO unhandled cpu arch"),
@@ -172,7 +188,7 @@ pub const dwarf = struct {
                 .@"32" => .ABS32,
                 .@"64" => .ABS64,
             })),
-            .riscv64, .riscv64be => @backingInt(@as(elf.R_RISCV, switch (format) {
+            .riscv32, .riscv32be, .riscv64, .riscv64be => @backingInt(@as(elf.R_RISCV, switch (format) {
                 .@"32" => .@"32",
                 .@"64" => .@"64",
             })),
@@ -206,7 +222,7 @@ pub const dwarf = struct {
                 },
                 .debug_frame => .PREL32,
             })),
-            .riscv64, .riscv64be => @backingInt(@as(elf.R_RISCV, switch (source_section) {
+            .riscv32, .riscv32be, .riscv64, .riscv64be => @backingInt(@as(elf.R_RISCV, switch (source_section) {
                 else => switch (address_size) {
                     .@"32" => if (target.flags.is_tls) .TLS_DTPREL32 else .@"32",
                     .@"64" => if (target.flags.is_tls) .TLS_DTPREL64 else .@"64",
@@ -249,7 +265,7 @@ fn formatRelocType(ctx: FormatRelocTypeCtx, writer: *std.Io.Writer) std.Io.Write
     switch (ctx.cpu_arch) {
         .x86_64 => try printName(elf.R_X86_64, "R_X86_64_", ctx.r_type, writer),
         .aarch64, .aarch64be => try printName(elf.R_AARCH64, "R_AARCH64_", ctx.r_type, writer),
-        .riscv64, .riscv64be => try printName(elf.R_RISCV, "R_RISCV_", ctx.r_type, writer),
+        .riscv32, .riscv32be, .riscv64, .riscv64be => try printName(elf.R_RISCV, "R_RISCV_", ctx.r_type, writer),
         .x86 => try printName(elf.R_386, "R_386_", ctx.r_type, writer),
         .arm, .thumb => try printName(elf.R_ARM, "R_ARM_", ctx.r_type, writer),
         else => try writer.print("relocation {d}", .{ctx.r_type}),

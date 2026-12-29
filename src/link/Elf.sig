@@ -875,7 +875,7 @@ fn flushInner(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id) !void {
     if (self.base.gc_sections) {
         try gc.gcAtoms(self);
     }
-    if (self.getTarget().cpu.arch.isRiscv64()) try riscv64.alignCode(self);
+    if (self.getTarget().cpu.arch.isRiscv()) try riscv64.alignCode(self);
 
     self.checkDuplicates() catch |err| switch (err) {
         error.HasDuplicates => return error.AlreadyReported,
@@ -1822,12 +1822,7 @@ fn elfFlags(self: *Elf) u32 {
     return switch (target.cpu.arch) {
         .riscv32, .riscv32be, .riscv64, .riscv64be => @bitCast(@as(riscv.Eflags, .{
             .rvc = target.cpu.has(.riscv, .c),
-            .fabi = if (target.cpu.has(.riscv, .d))
-                .double
-            else if (target.cpu.has(.riscv, .f))
-                .single
-            else
-                .soft,
+            .fabi = riscv.floatAbi(target),
             .rve = target.cpu.has(.riscv, .e),
             .tso = target.cpu.has(.riscv, .ztso),
         })),
@@ -4129,7 +4124,7 @@ pub fn tpAddress(self: *Elf) i64 {
         .x86_64, .x86 => mem.alignForward(u64, phdr.vaddr + phdr.memsz, phdr.@"align"),
         .arm, .thumb => mem.alignBackward(u64, phdr.vaddr - 8, phdr.@"align"),
         .aarch64, .aarch64be => mem.alignBackward(u64, phdr.vaddr - 16, phdr.@"align"),
-        .riscv64, .riscv64be => phdr.vaddr,
+        .riscv32, .riscv32be, .riscv64, .riscv64be => phdr.vaddr,
         else => |arch| std.debug.panic("TODO implement getTpAddress for {s}", .{@tagName(arch)}),
     };
     return @intCast(addr);

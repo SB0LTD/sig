@@ -50,7 +50,7 @@ pub fn writeAddend(
 
 pub fn writeInstU(code: *[4]u8, value: u32) void {
     var data: Instruction = .{ .U = mem.bytesToValue(@FieldType(Instruction, "U"), code) };
-    const compensated: u32 = @bitCast(@as(i32, @bitCast(value)) + 0x800);
+    const compensated = value +% 0x800;
     data.U.imm12_31 = bitSlice(compensated, 31, 12);
     mem.writeInt(u32, code, data.toU32(), .little);
 }
@@ -109,6 +109,34 @@ pub const Eflags = bitpack struct(u32) {
         quad = 0b11,
     };
 };
+
+/// How the C convention passes floats: by the ABI's name, as far as the processor has registers.
+pub fn floatAbi(target: *const std.Target) Eflags.FloatAbi {
+    if (target.cpu.has(.riscv, .e)) return .soft;
+    const abi = target.abi.float();
+    if (abi == .soft or !target.cpu.has(.riscv, .f)) return .soft;
+    return if (abi == .hard64 and target.cpu.has(.riscv, .d)) .double else .single;
+}
+
+test floatAbi {
+    const testing = std.testing;
+    const T = struct {
+        fn abi(cpu: std.Target.Cpu.Arch, tag: std.Target.Abi, features: []const std.Target.riscv.Feature) Eflags.FloatAbi {
+            return floatAbi(&.{
+                .cpu = .{ .arch = cpu, .model = &std.Target.riscv.cpu.generic, .features = std.Target.riscv.featureSet(features) },
+                .os = .{ .tag = .freestanding, .version_range = .{ .none = {} } },
+                .abi = tag,
+                .ofmt = .elf,
+            });
+        }
+    };
+    try testing.expectEqual(.double, T.abi(.riscv64, .musl, &.{ .f, .d }));
+    try testing.expectEqual(.single, T.abi(.riscv64, .muslf32, &.{ .f, .d }));
+    try testing.expectEqual(.soft, T.abi(.riscv64, .muslsf, &.{ .f, .d }));
+    try testing.expectEqual(.single, T.abi(.riscv32, .none, &.{.f}));
+    try testing.expectEqual(.soft, T.abi(.riscv32, .none, &.{ .m, .c }));
+    try testing.expectEqual(.soft, T.abi(.riscv32, .none, &.{.e}));
+}
 
 const mem = std.mem;
 const std = @import("std");
