@@ -1017,17 +1017,11 @@ pub const QualType = bitpack struct(u32) {
     /// promote to int. Otherwise, promote to unsigned int
     /// Returns null if no promotion is necessary
     pub fn promoteBitfield(qt: QualType, comp: *const Compilation, width: u32) ?QualType {
-        const type_size_bits = qt.bitSizeof(comp);
+        const int_bits = QualType.int.bitSizeof(comp);
 
         // Note: GCC and clang will promote `long: 3` to int even though the C standard does not allow this
-        if (width < type_size_bits) {
-            return .int;
-        }
-
-        if (width == type_size_bits) {
-            return if (qt.signedness(comp) == .unsigned) .uint else .int;
-        }
-
+        if (width < int_bits) return .int;
+        if (width == int_bits) return if (qt.signedness(comp) == .unsigned) .uint else .int;
         return null;
     }
 
