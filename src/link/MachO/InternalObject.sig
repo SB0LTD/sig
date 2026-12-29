@@ -566,12 +566,13 @@ pub fn scanRelocs(self: *InternalObject, macho_file: *MachO) void {
             if (sym.flags.import) sym.setSectionFlags(.{ .stubs = true });
         }
     }
-    if (self.getDyldStubBinderRef(macho_file)) |ref| {
+    // Only lazy binding needs it.
+    if (!macho_file.uses_chained_fixups) if (self.getDyldStubBinderRef(macho_file)) |ref| {
         if (ref.getFile(macho_file) != null) {
             const sym = ref.getSymbol(macho_file).?;
             sym.setSectionFlags(.{ .needs_got = true });
         }
-    }
+    };
     if (self.getObjcMsgSendRef(macho_file)) |ref| {
         if (ref.getFile(macho_file) != null) {
             const sym = ref.getSymbol(macho_file).?;
@@ -606,7 +607,9 @@ pub fn checkUndefs(self: InternalObject, macho_file: *MachO) !void {
         }
     }
     if (self.getDyldStubBinderRef(macho_file)) |ref| {
-        if (ref.getFile(macho_file) == null and macho_file.stubs.symbols.items.len > 0) {
+        if (ref.getFile(macho_file) == null and macho_file.stubs.symbols.items.len > 0 and
+            !macho_file.uses_chained_fixups)
+        {
             try addUndef(macho_file, self.globals.items[self.dyld_stub_binder_index.?], .dyld_stub_binder);
         }
     }

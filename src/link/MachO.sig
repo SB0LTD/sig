@@ -38,6 +38,10 @@ dupes: std.array_hash_map.Auto(SymbolResolver.Index, std.ArrayList(File.Index)) 
 dupes_mutex: std.Io.Mutex = .init,
 
 dyld_info_cmd: macho.dyld_info_command = .{},
+/// These two instead of `dyld_info_cmd` if `uses_chained_fixups`.
+chained_fixups_cmd: macho.linkedit_data_command = .{ .cmd = .DYLD_CHAINED_FIXUPS },
+exports_trie_cmd: macho.linkedit_data_command = .{ .cmd = .DYLD_EXPORTS_TRIE },
+uses_chained_fixups: bool = false,
 symtab_cmd: macho.symtab_command = .{},
 dysymtab_cmd: macho.dysymtab_command = .{},
 function_starts_cmd: macho.linkedit_data_command = .{ .cmd = .FUNCTION_STARTS },
@@ -75,6 +79,7 @@ rebase_section: Rebase = .{},
 bind_section: Bind = .{},
 weak_bind_section: WeakBind = .{},
 lazy_bind_section: LazyBind = .{},
+chained_fixups: Chained = .{},
 export_trie: ExportTrie = .{},
 unwind_info: UnwindInfo = .{},
 data_in_code: DataInCode = .{},
@@ -328,6 +333,7 @@ pub fn deinit(self: *MachO) void {
     self.bind_section.deinit(gpa);
     self.weak_bind_section.deinit(gpa);
     self.lazy_bind_section.deinit(gpa);
+    self.chained_fixups.deinit(gpa);
     self.export_trie.deinit(gpa);
     self.unwind_info.deinit(gpa);
     self.data_in_code.deinit(gpa);
@@ -460,6 +466,9 @@ pub fn flush(
 
     self.claimUnresolved();
 
+    self.uses_chained_fixups = self.options.fixup_chains orelse
+        (Chained.isDefault(self.platform) and Chained.isPossible(self));
+
     self.scanRelocs() catch |err| switch (err) {
         error.HasUndefinedSymbols => return error.AlreadyReported,
         else => |e| return diags.fail("failed to scan relocations: {s}", .{@errorName(e)}),
@@ -497,6 +506,10 @@ pub fn flush(
     try self.writeSectionsAndUpdateLinkeditSizes();
 
     try self.writeSectionsToFile();
+    if (self.uses_chained_fixups) self.chained_fixups.writePointers(self) catch |err| switch (err) {
+        error.OutOfMemory, error.AlreadyReported => |e| return e,
+        else => |e| return diags.fail("failed to write the chained fixups: {t}", .{e}),
+    };
     try self.allocateLinkeditSegment();
     self.writeLinkeditSectionsToFile() catch |err| switch (err) {
         error.OutOfMemory, error.AlreadyReported => |e| return e,
@@ -1684,13 +1697,20 @@ fn initSyntheticSections(self: *MachO) !void {
                 else => 0,
             },
         });
-        self.stubs_helper_sect_index = try self.addSection("__TEXT", "__stub_helper", .{
-            .flags = macho.S_ATTR_PURE_INSTRUCTIONS | macho.S_ATTR_SOME_INSTRUCTIONS,
-        });
-        self.la_symbol_ptr_sect_index = try self.addSection("__DATA", "__la_symbol_ptr", .{
-            .flags = macho.S_LAZY_SYMBOL_POINTERS,
-            .reserved1 = @intCast(self.stubs.symbols.items.len + self.got.symbols.items.len),
-        });
+        if (!self.uses_chained_fixups) {
+            self.stubs_helper_sect_index = try self.addSection("__TEXT", "__stub_helper", .{
+                .flags = macho.S_ATTR_PURE_INSTRUCTIONS | macho.S_ATTR_SOME_INSTRUCTIONS,
+            });
+        }
+        // With chained fixups nothing is bound lazily, and the pointers never change after that.
+        self.la_symbol_ptr_sect_index = try self.addSection(
+            if (self.uses_chained_fixups) "__DATA_CONST" else "__DATA",
+            "__la_symbol_ptr",
+            .{
+                .flags = if (self.uses_chained_fixups) macho.S_NON_LAZY_SYMBOL_POINTERS else macho.S_LAZY_SYMBOL_POINTERS,
+                .reserved1 = @intCast(self.stubs.symbols.items.len + self.got.symbols.items.len),
+            },
+        );
     }
 
     if (self.objc_stubs.symbols.items.len > 0) {
@@ -2471,8 +2491,18 @@ fn allocateLinkeditSegment(self: *MachO) !void {
     seg.fileoff = mem.alignForward(u64, fileoff, page_size);
 
     var off = try self.cast(u32, seg.fileoff);
-    // DYLD_INFO_ONLY
-    {
+    if (self.uses_chained_fixups) {
+        // DYLD_CHAINED_FIXUPS
+        self.chained_fixups_cmd.dataoff = off;
+        self.chained_fixups_cmd.datasize = try self.cast(u32, self.chained_fixups.buffer.items.len);
+        off += self.chained_fixups_cmd.datasize;
+        // DYLD_EXPORTS_TRIE
+        self.exports_trie_cmd.dataoff = off;
+        self.exports_trie_cmd.datasize = self.dyld_info_cmd.export_size;
+        off += self.exports_trie_cmd.datasize;
+        off = mem.alignForward(u32, off, @alignOf(u64));
+    } else {
+        // DYLD_INFO_ONLY
         const cmd = &self.dyld_info_cmd;
         cmd.rebase_off = off;
         off += cmd.rebase_size;
@@ -2591,6 +2621,7 @@ fn writeSectionsAndUpdateLinkeditSizes(self: *MachO) !void {
         updateLinkeditSizeWorker(self, .rebase);
         updateLinkeditSizeWorker(self, .bind);
         updateLinkeditSizeWorker(self, .weak_bind);
+        if (self.uses_chained_fixups) updateLinkeditSizeWorker(self, .chained_fixups);
         updateLinkeditSizeWorker(self, .export_trie);
         updateLinkeditSizeWorker(self, .data_in_code);
 
@@ -2719,6 +2750,7 @@ fn updateLazyBindSizeWorker(self: *MachO) void {
     const doWork = struct {
         fn doWork(macho_file: *MachO) !void {
             try macho_file.lazy_bind_section.updateSize(macho_file);
+            if (macho_file.uses_chained_fixups) return;
             const sect_id = macho_file.stubs_helper_sect_index.?;
             const out = &macho_file.sections.items(.out)[sect_id];
             var stream: Writer = .fixed(out.items);
@@ -2733,6 +2765,7 @@ pub fn updateLinkeditSizeWorker(self: *MachO, tag: enum {
     rebase,
     bind,
     weak_bind,
+    chained_fixups,
     export_trie,
     data_in_code,
 }) void {
@@ -2741,6 +2774,7 @@ pub fn updateLinkeditSizeWorker(self: *MachO, tag: enum {
         .rebase => self.rebase_section.updateSize(self),
         .bind => self.bind_section.updateSize(self),
         .weak_bind => self.weak_bind_section.updateSize(self),
+        .chained_fixups => self.chained_fixups.updateSize(self),
         .export_trie => self.export_trie.updateSize(self),
         .data_in_code => self.data_in_code.updateSize(self),
     };
@@ -2772,6 +2806,15 @@ fn writeDyldInfo(self: *MachO) !void {
     defer tracy.end();
 
     const gpa = self.base.comp.gpa;
+    if (self.uses_chained_fixups) {
+        try self.pwriteAll(self.chained_fixups.buffer.items, self.chained_fixups_cmd.dataoff);
+        const trie_buffer = try gpa.alloc(u8, self.exports_trie_cmd.datasize);
+        defer gpa.free(trie_buffer);
+        @memset(trie_buffer, 0);
+        var trie_writer: Writer = .fixed(trie_buffer);
+        try self.export_trie.write(&trie_writer);
+        return self.pwriteAll(trie_buffer, self.exports_trie_cmd.dataoff);
+    }
     const base_off = self.getLinkeditSegment().fileoff;
     const cmd = self.dyld_info_cmd;
     var needed_size: u32 = 0;
@@ -2954,8 +2997,14 @@ fn writeLoadCommands(self: *MachO) !struct { usize, usize, u64 } {
         ncmds += self.segments.items.len;
     }
 
-    try writer.writeStruct(self.dyld_info_cmd, .little);
-    ncmds += 1;
+    if (self.uses_chained_fixups) {
+        try writer.writeStruct(self.chained_fixups_cmd, .little);
+        try writer.writeStruct(self.exports_trie_cmd, .little);
+        ncmds += 2;
+    } else {
+        try writer.writeStruct(self.dyld_info_cmd, .little);
+        ncmds += 1;
+    }
     try writer.writeStruct(self.function_starts_cmd, .little);
     ncmds += 1;
     try writer.writeStruct(self.data_in_code_cmd, .little);
@@ -5520,6 +5569,7 @@ const DataInCode = synthetic.DataInCode;
 const Directory = Cache.Directory;
 const Dylib = @import("MachO/Dylib.sig");
 const Options = @import("MachO/options.sig").Options;
+const Chained = @import("MachO/dyld_info/Chained.sig");
 const ExportTrie = @import("MachO/dyld_info/Trie.sig");
 const Path = Cache.Path;
 const File = @import("MachO/file.sig").File;
@@ -5547,6 +5597,7 @@ const ZigObject = @import("MachO/ZigObject.sig");
 test {
     _ = @import("MachO/section_spec.sig");
     _ = @import("MachO/dyld_info/Rebase.sig");
+    _ = @import("MachO/dyld_info/Chained.sig");
     _ = @import("MachO/dyld_info/Trie.sig");
     _ = @import("MachO/dyld_info/bind.sig");
     _ = @import("MachO/zig_unwind.sig");

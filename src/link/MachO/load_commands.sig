@@ -31,8 +31,13 @@ pub fn calcLoadCommandsSize(macho_file: *MachO, assume_max_path_len: bool) !u32 
         sizeofcmds += seg.nsects * @sizeOf(macho.section_64);
     }
 
-    // LC_DYLD_INFO_ONLY
-    sizeofcmds += @sizeOf(macho.dyld_info_command);
+    if (macho_file.uses_chained_fixups) {
+        // LC_DYLD_CHAINED_FIXUPS and LC_DYLD_EXPORTS_TRIE
+        sizeofcmds += 2 * @sizeOf(macho.linkedit_data_command);
+    } else {
+        // LC_DYLD_INFO_ONLY
+        sizeofcmds += @sizeOf(macho.dyld_info_command);
+    }
     // LC_FUNCTION_STARTS
     sizeofcmds += @sizeOf(macho.linkedit_data_command);
     // LC_DATA_IN_CODE

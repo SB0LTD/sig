@@ -533,7 +533,7 @@ pub fn scanRelocs(self: Atom, macho_file: *MachO) !void {
             },
 
             .unsigned => {
-                if (rel.meta.length == 3) { // TODO this really should check if this is pointer width
+                if (rel.isPointer()) {
                     if (rel.tag == .@"extern") {
                         const symbol = rel.getTargetSymbol(self, macho_file);
                         if (symbol.isTlvInit(macho_file)) {

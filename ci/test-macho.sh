@@ -18,11 +18,13 @@ if [[ "${1:-}" == run && $# == 2 ]]; then
   for mode in Debug ReleaseFast; do
     one "./program-$mode"
     one "./stripped-$mode"
+    one "./chained-$mode"
+    one "./opcodes-$mode"
     one "./opens_library-$mode" "$PWD/liblibrary-$mode.dylib"
     one "./opens_plugin-$mode" "$PWD/plugin-loader-$mode.bundle" "$PWD/plugin-lookup-$mode.bundle"
     for form in "${FORMS[@]}"; do one "./uses_$form-$mode"; done
   done
-  [[ $count == 14 ]] || exit 1
+  [[ $count == 18 ]] || exit 1
   exit "$status"
 fi
 if [[ "${1:-}" != build || $# != 3 ]]; then
@@ -58,6 +60,9 @@ for arch in aarch64 x86_64; do
     T=test/link/macho
     make "program-$mode" build-exe "$T/program.sig"
     make "stripped-$mode" build-exe "$T/program.sig" -dead_strip -headerpad_max_install_names
+    # The two ways to tell dyld what to relocate; the others have the default of the target.
+    make "chained-$mode" build-exe "$T/program.sig" -fixup_chains
+    make "opcodes-$mode" build-exe "$T/program.sig" -no_fixup_chains
     make "liblibrary-$mode.dylib" build-lib -dynamic "$T/library.sig" -install_name "@executable_path/liblibrary-$mode.dylib"
     make "liblibrary-$mode.a" build-lib "$T/library.sig"
     make "library-$mode.o" build-obj "$T/library.sig"

@@ -96,7 +96,7 @@ const Checker = struct {
     symtab: ?macho.symtab_command = null,
     dysymtab: ?macho.dysymtab_command = null,
     dyld_info: ?macho.dyld_info_command = null,
-    has_chained_fixups: bool = false,
+    chained_fixups: ?macho.linkedit_data_command = null,
     exports_trie: ?macho.linkedit_data_command = null,
     code_signature: ?macho.linkedit_data_command = null,
     entry: ?macho.entry_point_command = null,
@@ -190,7 +190,7 @@ const Checker = struct {
                 .DYSYMTAB => c.dysymtab = try c.command(lc, macho.dysymtab_command),
                 .DYLD_INFO, .DYLD_INFO_ONLY => c.dyld_info = try c.command(lc, macho.dyld_info_command),
                 .DYLD_CHAINED_FIXUPS => {
-                    c.has_chained_fixups = true;
+                    c.chained_fixups = try c.command(lc, macho.linkedit_data_command);
                     try c.addBlob("chained fixups", lc, 8);
                 },
                 .DYLD_EXPORTS_TRIE => {
@@ -259,11 +259,15 @@ const Checker = struct {
             try c.checkBinds(info.weak_bind_off, info.weak_bind_size, .weak);
             try c.checkBinds(info.lazy_bind_off, info.lazy_bind_size, .lazy);
             try c.checkExports(info.export_off, info.export_size);
-            c.checkPointerSections();
-            c.checkThreadLocals();
-        } else if (!c.has_chained_fixups) {
-            c.fail("nothing tells dyld what to relocate", .{});
+            if (c.chained_fixups != null) c.fail("both chained fixups and opcodes", .{});
+        } else if (c.chained_fixups) |cmd| {
+            try c.checkChains(cmd);
+            if (c.exports_trie == null) c.fail("chained fixups without an exports trie", .{});
+        } else {
+            return c.broken("nothing tells dyld what to relocate", .{});
         }
+        c.checkPointerSections();
+        c.checkThreadLocals();
         if (c.exports_trie) |cmd| try c.checkExports(cmd.dataoff, cmd.datasize);
         try c.checkUnwindInfo();
 
@@ -600,6 +604,91 @@ const Checker = struct {
                     }
                 },
                 else => return c.broken(what ++ ": 0x{x}", .{byte}),
+            }
+        }
+    }
+
+    /// The pointers of every page are a list, whose start is in the load command.
+    fn checkChains(c: *Checker, cmd: macho.linkedit_data_command) Error!void {
+        const what = "chained fixups";
+        const blob = c.range(cmd.dataoff, cmd.datasize) orelse return c.broken(what ++ " end after the file", .{});
+        const Header = macho.dyld_chained_fixups_header;
+        const header = readAt(Header, blob, 0) orelse return c.broken(what ++ " are too short", .{});
+        if (header.fixups_version != 0) return c.broken(what ++ ": version {d}", .{header.fixups_version});
+        if (header.symbols_format != .uncompressed) return c.broken(what ++ ": compressed names", .{});
+        if (header.symbols_offset > blob.len) return c.broken(what ++ ": the names are at 0x{x} of 0x{x}", .{ header.symbols_offset, blob.len });
+        const names = blob[header.symbols_offset..];
+
+        const imports = try c.arena.alloc([]const u8, header.imports_count);
+        for (imports, 0..) |*import, i| {
+            var ordinal: i32 = undefined;
+            var name_offset: u32 = undefined;
+            switch (header.imports_format) {
+                .no_addend => {
+                    const bits = (readAt(macho.dyld_chained_import, blob, header.imports_offset + i * 4) orelse
+                        return c.broken(what ++ ": import {d} ends after them", .{i})).bits;
+                    ordinal = if (bits.lib_ordinal > 0xf0) @as(i8, @bitCast(bits.lib_ordinal)) else bits.lib_ordinal;
+                    name_offset = bits.name_offset;
+                },
+                .addend_64 => {
+                    const bits = (readAt(macho.dyld_chained_import_addend64, blob, header.imports_offset + i * 16) orelse
+                        return c.broken(what ++ ": import {d} ends after them", .{i})).bits;
+                    ordinal = if (bits.lib_ordinal > 0xfff0) @as(i16, @bitCast(bits.lib_ordinal)) else bits.lib_ordinal;
+                    name_offset = bits.name_offset;
+                },
+                else => return c.broken(what ++ ": format {d} of imports", .{@backingInt(header.imports_format)}),
+            }
+            if (name_offset >= names.len) return c.broken(what ++ ": import {d} has its name at 0x{x} of 0x{x}", .{ i, name_offset, names.len });
+            import.* = mem.sliceTo(names[name_offset..], 0);
+            if (import.len == 0) c.fail(what ++ ": import {d} has no name", .{i});
+            if (ordinal > c.dylib_count or ordinal < -3) c.fail("'{s}' is from library {d} of {d}", .{ import.*, ordinal, c.dylib_count });
+        }
+
+        const segment_count = readAt(u32, blob, header.starts_offset) orelse return c.broken(what ++ ": no starts", .{});
+        if (segment_count != c.segments.items.len) return c.broken(what ++ ": {d} segments instead of {d}", .{ segment_count, c.segments.items.len });
+        const base = c.findSegment("__TEXT").?.vmaddr;
+        for (c.segments.items, 0..) |seg, i| {
+            const starts_off = readAt(u32, blob, header.starts_offset + 4 + i * 4) orelse return c.broken(what ++ ": no starts", .{});
+            if (starts_off == 0) continue;
+            const at: u64 = @as(u64, header.starts_offset) + starts_off;
+            const size = readAt(u32, blob, at);
+            const page_size = readAt(u16, blob, at + 4);
+            const format = readAt(u16, blob, at + 6);
+            const segment_offset = readAt(u64, blob, at + 8);
+            const page_count = readAt(u16, blob, at + 20) orelse return c.broken(what ++ ": the starts of {s} end after them", .{seg.segName()});
+            if (at % 8 != 0) c.fail(what ++ ": the starts of {s} are not aligned", .{seg.segName()});
+            if (size.? < 22 + 2 * @as(u32, page_count)) c.fail(what ++ ": the starts of {s} have size {d}", .{ seg.segName(), size.? });
+            if (page_size.? != c.page_size) c.fail(what ++ ": pages of 0x{x}", .{page_size.?});
+            if (format.? != 2) return c.broken(what ++ ": pointer format {d}", .{format.?});
+            if (segment_offset.? != seg.vmaddr - base) c.fail(what ++ ": segment {s} at 0x{x}", .{ seg.segName(), segment_offset.? });
+            if (@as(u64, page_count) * c.page_size > seg.vmsize) c.fail(what ++ ": {d} pages of {s}", .{ page_count, seg.segName() });
+            for (0..page_count) |page| {
+                const page_start = readAt(u16, blob, at + 22 + page * 2) orelse return c.broken(what ++ ": the starts of {s} end after them", .{seg.segName()});
+                if (page_start == 0xffff) continue;
+                var off: u64 = page_start;
+                while (true) {
+                    if (off + 8 > c.page_size) return c.broken(what ++ ": a chain leaves page {d} of {s}", .{ page, seg.segName() });
+                    const seg_off = page * c.page_size + off;
+                    const addr = try c.slot(what, std.math.cast(u4, i), seg_off);
+                    const pointer = c.read(macho.dyld_chained_ptr_64, seg.fileoff + seg_off) orelse return;
+                    switch (pointer.kind) {
+                        .rebase => {
+                            const target: u64 = pointer.per_kind.rebase.target;
+                            for (c.segments.items) |other| {
+                                if (other.vmaddr == 0 and other.filesize == 0) continue;
+                                if (target >= other.vmaddr and target <= other.vmaddr + other.vmsize) break;
+                            } else c.fail("the pointer at 0x{x} is rebased and has the value 0x{x}, which is not within the program", .{ addr, target });
+                            try c.rebased.put(c.arena, addr, {});
+                        },
+                        .bind => {
+                            const import = pointer.per_kind.bind.ordinal;
+                            if (import >= imports.len) return c.broken(what ++ ": the pointer at 0x{x} is import {d} of {d}", .{ addr, import, imports.len });
+                            try c.bound.put(c.arena, addr, imports[import]);
+                        },
+                    }
+                    if (pointer.next == 0) break;
+                    off += @as(u64, pointer.next) * 4;
+                }
             }
         }
     }
@@ -1080,6 +1169,46 @@ test "pointers that dyld cannot change" {
     // After the end of the segment.
     image.rebase = .{ 0x11, 0x21, 0xfc, 0x1f, 0x51, 0x00, 0, 0 };
     try std.testing.expect(try image.failures() != 0);
+}
+
+test "chained fixups" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var c = try TestImage.good.checker(arena);
+    c.dylib_count = 1;
+    const bytes = try arena.dupe(u8, c.bytes);
+    c.bytes = bytes;
+    const blob = bytes[0x2000..];
+    // The header: starts at 32, one import at 80, its name at 84.
+    for ([_]u32{ 0, 32, 80, 84, 1, 1, 0 }, 0..) |value, i| mem.writeInt(u32, blob[i * 4 ..][0..4], value, .little);
+    // Three segments, of which the second has pointers.
+    mem.writeInt(u32, blob[32..36], 3, .little);
+    mem.writeInt(u32, blob[40..44], 24, .little);
+    mem.writeInt(u32, blob[56..60], 24, .little);
+    mem.writeInt(u16, blob[60..62], 0x1000, .little);
+    mem.writeInt(u16, blob[62..64], 2, .little);
+    mem.writeInt(u64, blob[64..72], 0x1000, .little);
+    mem.writeInt(u16, blob[76..78], 1, .little);
+    mem.writeInt(u16, blob[78..80], 0, .little);
+    // Library 1, name 1.
+    mem.writeInt(u32, blob[80..84], 1 | (1 << 9), .little);
+    @memcpy(blob[84..90], "\x00_foo\x00");
+    // A pointer to 0x1008, two units before one to the symbol.
+    mem.writeInt(u64, bytes[0x1000..0x1008], 0x1008 | (2 << 51), .little);
+    mem.writeInt(u64, bytes[0x1008..0x1010], 1 << 63, .little);
+
+    const cmd: macho.linkedit_data_command = .{ .cmd = .DYLD_CHAINED_FIXUPS, .dataoff = 0x2000, .datasize = 96 };
+    try c.checkChains(cmd);
+    try std.testing.expectEqual(1000, c.failures);
+    try std.testing.expect(c.rebased.contains(0x1000));
+    try std.testing.expectEqualStrings("_foo", c.bound.get(0x1008).?);
+
+    // The second pointer is not within the page.
+    mem.writeInt(u64, bytes[0x1000..0x1008], 0x1008 | (0x3ff << 51), .little);
+    c.rebased.clearRetainingCapacity();
+    try std.testing.expectError(error.Broken, c.checkChains(cmd));
 }
 
 test "files that are something else" {
