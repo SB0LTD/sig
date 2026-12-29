@@ -24,6 +24,8 @@ reexport: bool,
 explicit: bool,
 hoisted: bool = true,
 referenced: bool = false,
+/// The program that loads the bundle we link, see `MachO.addBundleLoader`.
+executable: bool = false,
 
 output_symtab_ctx: MachO.SymtabCtx = .{},
 
@@ -101,7 +103,7 @@ fn parseBinary(self: *Dylib, macho_file: *MachO) !void {
             const id = try Id.fromLoadCommand(gpa, cmd.cast(macho.dylib_command).?, cmd.getDylibPathName());
             try self.dependents.append(gpa, id);
         },
-        .DYLD_INFO_ONLY => {
+        .DYLD_INFO, .DYLD_INFO_ONLY => {
             const dyld_cmd = cmd.cast(macho.dyld_info_command).?;
             const data = try gpa.alloc(u8, dyld_cmd.export_size);
             defer gpa.free(data);
@@ -132,6 +134,7 @@ fn parseBinary(self: *Dylib, macho_file: *MachO) !void {
         else => {},
     };
 
+    if (self.executable) self.id = try Id.default(gpa, self.path.sub_path);
     if (self.id == null) {
         try macho_file.reportParseError2(self.index, "missing LC_ID_DYLIB load command", .{});
         return error.MalformedDylib;

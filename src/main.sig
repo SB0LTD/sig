@@ -64,6 +64,7 @@ pub fn wasi_cwd() Io.Dir {
 }
 
 const fatal = std.process.fatal;
+const DarwinOptions = link.File.OpenOptions.DarwinOptions;
 
 /// This can be global since stdin is a singleton.
 var stdin_buffer: [4096]u8 align(std.heap.page_size_min) = undefined;
@@ -778,6 +779,22 @@ const compile_usage =
     \\  -dead_strip                    (Darwin) remove functions and data that are unreachable by the entry point or exported symbols
     \\  -dead_strip_dylibs             (Darwin) remove dylibs that are unreachable by the entry point or exported symbols
     \\  -ObjC                          (Darwin) force load all members of static archives that implement an Objective-C class or category
+    \\  -all_load                      (Darwin) link all members of the static archives given so far
+    \\  -force_load [path]             (Darwin) link all members of this static archive
+    \\  -load_hidden [path]            (Darwin) link a static archive (-hidden-l[name]: by name) without exporting its symbols
+    \\  -reexport_library [path]       (Darwin) link a dynamic library (-reexport-l[name]: by name) and export its symbols too
+    \\  -exported_symbols_list [path]  (Darwin) export only the symbols listed in a file (-exported_symbol [name]: one of them)
+    \\  -unexported_symbols_list [path] (Darwin) do not export these symbols (-unexported_symbol [name]: one of them)
+    \\  -order_file [path]             (Darwin) place the listed symbols of object files first, in this order
+    \\  -sectcreate [seg] [sect] [path] (Darwin) create a section from a file
+    \\  -alias [symbol] [name]         (Darwin) give a symbol a second name (-alias_list [path]: from a file)
+    \\  -U [symbol]                    (Darwin) look up this symbol at run time if it is undefined
+    \\  -bundle                        (Darwin) create a plugin (MH_BUNDLE) instead of a dynamic library
+    \\  -bundle_loader [path]          (Darwin) the program that loads the plugin and whose symbols it uses
+    \\  -map [path]                    (Darwin) write a list of all sections and symbols
+    \\  -platform_version [platform] [min] [sdk] (Darwin) versions for the load commands
+    \\  -adhoc_codesign                (Darwin) sign the output without identity (-no_adhoc_codesign: never)
+    \\  -fixup_chains                  (Darwin) use chained fixups (-no_fixup_chains: never); the default depends on the deployment target
     \\  --import-memory                (WebAssembly) import memory from the environment
     \\  --export-memory                (WebAssembly) export memory to the host (Default unless --import-memory used)
     \\  --import-symbols               (WebAssembly) import missing symbols from the host environment
@@ -918,6 +935,53 @@ const ArgsIterator = struct {
     }
 };
 
+/// Handles `arg` if it is an option that only the linker for Mach-O knows. `query` says how libraries
+/// are looked for.
+fn addDarwinOption(
+    arena: Allocator,
+    io: Io,
+    options: *DarwinOptions,
+    create_module: *CreateModule,
+    arg: []const u8,
+    args_it: anytype,
+    query: link.UnresolvedInput.Query,
+) !bool {
+    if (mem.eql(u8, arg, "-all_load")) {
+        // Only what the command line names, not the libraries that come with the compiler.
+        for (create_module.cli_link_inputs.items) |*input| switch (input.*) {
+            .name_query => |*nq| nq.query.must_link = true,
+            .path_query => |*pq| pq.query.must_link = true,
+            else => {},
+        };
+        return true;
+    }
+    switch (try options.parse(arena, io, arg, args_it)) {
+        .unknown => return false,
+        .done => {},
+        .name => |input| {
+            var input_query = query;
+            input_query.reexport = input.reexport;
+            input_query.hidden = input.hidden;
+            try create_module.cli_link_inputs.append(arena, .{ .name_query = .{
+                .name = input.text,
+                .query = input_query,
+                .name_done = false,
+            } });
+        },
+        .path => |input| try create_module.cli_link_inputs.append(arena, .{ .path_query = .{
+            .path = Path.initCwd(input.text),
+            .query = .{
+                .reexport = input.reexport,
+                .hidden = input.hidden,
+                .must_link = input.must_link,
+                .preferred_mode = if (input.reexport) .dynamic else .static,
+                .search_strategy = .no_fallback,
+            },
+        } }),
+    }
+    return true;
+}
+
 const CliModule = struct {
     root_path: []const u8,
     root_src_path: []const u8,
@@ -1053,6 +1117,7 @@ fn buildOutputType(
     var headerpad_max_install_names: bool = false;
     var dead_strip_dylibs: bool = false;
     var force_load_objc: bool = false;
+    var darwin_options: DarwinOptions = .{};
     var discard_local_symbols: bool = false;
     var contains_res_file: bool = false;
     var reference_trace: ?u32 = null;
@@ -1908,6 +1973,12 @@ fn buildOutputType(
                         create_module.opts.wasi_exec_model = parseWasiExecModel(rest);
                     } else if (mem.eql(u8, arg, "-municode")) {
                         mingw_unicode_entry_point = true;
+                    } else if (try addDarwinOption(arena, io, &darwin_options, &create_module, arg, &args_iter, .{
+                        .preferred_mode = lib_preferred_mode,
+                        .search_strategy = lib_search_strategy,
+                        .allow_so_scripts = allow_so_scripts,
+                    })) {
+                        // Only the linker for Mach-O knows it.
                     } else {
                         fatal("unrecognized parameter: {s}", .{arg});
                     }
@@ -2043,6 +2114,12 @@ fn buildOutputType(
                         }
                     },
                     .other => {
+                        var other_args_it: ArgsIterator = .{ .args = it.other_args[1..] };
+                        if (try addDarwinOption(arena, io, &darwin_options, &create_module, it.other_args[0], &other_args_it, .{
+                            .preferred_mode = lib_preferred_mode,
+                            .search_strategy = lib_search_strategy,
+                            .allow_so_scripts = allow_so_scripts,
+                        })) continue;
                         try cc_argv.appendSlice(arena, it.other_args);
                     },
                     .positional => switch (file_ext orelse Compilation.classifyFileExt(mem.sliceTo(it.only_arg, 0))) {
@@ -2813,16 +2890,6 @@ fn buildOutputType(
                     };
                 } else if (mem.eql(u8, arg, "--export")) {
                     try linker_export_symbol_names.append(arena, linker_args_it.nextOrFatal());
-                } else if (mem.eql(u8, arg, "-exported_symbols_list")) {
-                    const exported_symbols_list = linker_args_it.nextOrFatal();
-                    const content = Io.Dir.cwd().readFileAlloc(io, exported_symbols_list, arena, .limited(10 * 1024 * 1024)) catch |err| {
-                        fatal("unable to read exported symbols list {q}: {t}", .{ exported_symbols_list, err });
-                    };
-                    var symbols_it = mem.splitScalar(u8, content, '\n');
-                    while (symbols_it.next()) |line| {
-                        if (line.len == 0) continue;
-                        try linker_export_symbol_names.append(arena, line);
-                    }
                 } else if (mem.eql(u8, arg, "--compress-debug-sections")) {
                     const arg1 = linker_args_it.nextOrFatal();
                     linker_compress_debug_sections = stringToEnum(std.sig.CompressDebugSections, arg1) orelse {
@@ -3038,15 +3105,6 @@ fn buildOutputType(
                     }
                 } else if (mem.eql(u8, arg, "-install_name")) {
                     install_name = linker_args_it.nextOrFatal();
-                } else if (mem.eql(u8, arg, "-force_load")) {
-                    try create_module.cli_link_inputs.append(arena, .{ .path_query = .{
-                        .path = Path.initCwd(linker_args_it.nextOrFatal()),
-                        .query = .{
-                            .must_link = true,
-                            .preferred_mode = .static,
-                            .search_strategy = .no_fallback,
-                        },
-                    } });
                 } else if (mem.eql(u8, arg, "-hash-style") or
                     mem.eql(u8, arg, "--hash-style"))
                 {
@@ -3083,6 +3141,12 @@ fn buildOutputType(
                 } else if (mem.eql(u8, arg, "--version")) {
                     try Io.File.stdout().writeStreamingAll(io, "Sig ld " ++ build_options.version ++ "\n");
                     process.exit(0);
+                } else if (try addDarwinOption(arena, io, &darwin_options, &create_module, arg, &linker_args_it, .{
+                    .preferred_mode = lib_preferred_mode,
+                    .search_strategy = lib_search_strategy,
+                    .allow_so_scripts = allow_so_scripts,
+                })) {
+                    // Only the linker for Mach-O knows it.
                 } else {
                     fatal("unsupported linker arg: {s}", .{arg});
                 }
@@ -3117,6 +3181,10 @@ fn buildOutputType(
 
             switch (c_out_mode orelse .link) {
                 .link => {
+                    if (darwin_options.bundle) {
+                        create_module.opts.link_mode = .dynamic;
+                        is_shared_lib = true;
+                    }
                     create_module.opts.output_mode = if (is_shared_lib) .Lib else .Exe;
                     if (emit_bin != .no) {
                         emit_bin = if (out_path) |p| .{ .yes = p } else .yes_a_out;
@@ -3421,6 +3489,18 @@ fn buildOutputType(
     };
 
     const target = &main_mod.resolved_target.result;
+
+    if (target.ofmt != .macho and darwin_options.any()) {
+        fatal("options for Darwin's linker were given, but the output is {t}", .{target.ofmt});
+    }
+    if (darwin_options.exported) |*set| for (set.names.keys()) |name| {
+        try linker_export_symbol_names.append(arena, name);
+        // Members of archives are linked for it, and it has to exist.
+        if (target.ofmt == .macho) try force_undefined_symbols.put(arena, name, {});
+    };
+    if (target.ofmt == .macho) for (darwin_options.aliases.items) |alias| {
+        try force_undefined_symbols.put(arena, alias.target, {});
+    };
 
     if (target.cpu.arch == .arc or target.cpu.arch.isNvptx()) {
         if (emit_bin != .no and target.ofmt != .llvmbc and target.ofmt != .llvmir and create_module.resolved_options.use_llvm) {
@@ -3806,6 +3886,7 @@ fn buildOutputType(
         .headerpad_max_install_names = headerpad_max_install_names,
         .dead_strip_dylibs = dead_strip_dylibs,
         .force_load_objc = force_load_objc,
+        .darwin = darwin_options,
         .discard_local_symbols = discard_local_symbols,
         .reference_trace = reference_trace,
         .pdb_out_path = pdb_out_path,

@@ -136,6 +136,7 @@ no_implicit_dylibs: bool = false,
 force_load_objc: bool = true,
 /// Whether local symbols should be discarded from the symbol table.
 discard_local_symbols: bool = false,
+options: Options = .{},
 
 /// Hot-code swapping state.
 hot_state: if (is_hot_update_compatible) HotUpdateState else struct {} = .{},
@@ -208,8 +209,13 @@ pub fn createEmpty(
         .lib_directories = options.lib_directories,
         .force_load_objc = options.force_load_objc,
         .discard_local_symbols = options.discard_local_symbols,
+        .options = options.darwin,
     };
     errdefer self.base.destroy();
+    if (options.darwin.platform_version) |version| {
+        if (version.min) |min| self.platform.version = @fromBackingInt(min);
+        if (version.sdk) |sdk| self.sdk_version = @fromBackingInt(sdk);
+    }
 
     const io = comp.io;
 
@@ -381,6 +387,8 @@ pub fn flush(
     // --verbose-link
     if (comp.verbose_link) try self.dumpArgv(comp);
 
+    try self.checkOptions();
+
     if (self.getZigObject()) |zo| try zo.flush(self, tid);
     if (self.base.isStaticLib()) return relocatable.flushStaticLib(self, comp);
     if (self.base.isObject()) return relocatable.flushObject(self, comp);
@@ -389,6 +397,8 @@ pub fn flush(
         self.classifyInputFile(input) catch |err|
             diags.addParseError(input.path(), "failed to read input file: {t}", .{err});
     }
+    if (self.options.bundle_loader) |path| self.addBundleLoader(path) catch |err|
+        diags.addParseError(path, "failed to read the program that loads the bundle: {t}", .{err});
 
     try self.parseInputFiles();
     self.parseDependentDylibs() catch |err| {
@@ -409,6 +419,7 @@ pub fn flush(
         const object = self.getInternalObject().?;
         try object.init(gpa);
         try object.initSymbols(self);
+        try object.addCreatedSections(self);
     }
 
     try self.resolveSymbols();
@@ -417,6 +428,10 @@ pub fn flush(
         error.AlreadyReported => |e| return e,
         else => |e| return diags.fail("failed to deduplicate literals: {s}", .{@errorName(e)}),
     };
+
+    self.getInternalObject().?.resolveAliases(self);
+    if (diags.hasErrors()) return error.AlreadyReported;
+    if (self.options.restrictsExports()) self.restrictExports();
 
     if (self.base.gc_sections) {
         try dead_strip.gcAtoms(self);
@@ -430,9 +445,17 @@ pub fn flush(
     self.markImportsAndExports();
     self.deadStripDylibs();
 
-    for (self.dylibs.items, 1..) |index, ord| {
-        const dylib = self.getFile(index).?.dylib;
-        dylib.ordinal = @intCast(ord);
+    {
+        var ordinal: u16 = 0;
+        for (self.dylibs.items) |index| {
+            const dylib = self.getFile(index).?.dylib;
+            if (dylib.executable) {
+                dylib.ordinal = @bitCast(@as(i16, macho.BIND_SPECIAL_DYLIB_MAIN_EXECUTABLE));
+            } else {
+                ordinal += 1;
+                dylib.ordinal = ordinal;
+            }
+        }
     }
 
     self.claimUnresolved();
@@ -446,6 +469,7 @@ pub fn flush(
     try self.initSyntheticSections();
     try self.sortSections();
     try self.addAtomsToSections();
+    if (self.options.order.items.len != 0) try self.orderAtoms();
     try self.calcSectionSizes();
 
     try self.generateUnwindInfo();
@@ -525,6 +549,111 @@ pub fn flush(
             else => |e| return diags.fail("failed to invalidate kernel cache: {t}", .{e}),
         };
     }
+
+    if (self.options.map) |path| map.write(self, path) catch |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+        else => |e| return diags.fail("failed to write the map {s}: {t}", .{ path, e }),
+    };
+}
+
+/// Refuses options that do not fit the output.
+fn checkOptions(self: *MachO) link.Error!void {
+    const diags = &self.base.comp.link_diags;
+    const options = &self.options;
+    if (options.platform_version) |version| if (version.platform) |platform| {
+        if (platform != self.platform.toApplePlatform()) {
+            return diags.fail("the platform in the linker options is {t}, but the target is {t}", .{
+                platform, self.platform.toApplePlatform(),
+            });
+        }
+    };
+    if (options.bundle and !self.base.isDynLib()) return diags.fail("a bundle has to be a dynamic library", .{});
+    if (options.bundle and self.install_name != null) return diags.fail("a bundle has no install name", .{});
+    if (options.bundle_loader != null and !options.bundle) return diags.fail("-bundle_loader needs -bundle", .{});
+    if (self.base.isRelocatable() or self.base.isStaticLib()) {
+        const unsupported: []const u8 = if (options.sections.items.len != 0)
+            "-sectcreate"
+        else if (options.aliases.items.len != 0)
+            "-alias"
+        else if (options.restrictsExports())
+            "a list of exported symbols"
+        else if (options.order.items.len != 0)
+            "-order_file"
+        else if (options.map != null)
+            "-map"
+        else
+            return;
+        return diags.fail("{s} is not supported for object files and static libraries", .{unsupported});
+    }
+}
+
+/// The program that loads a bundle is like a library that has no load command.
+fn addBundleLoader(self: *MachO, path: Path) !void {
+    const io = self.base.comp.io;
+    const file = try path.root_dir.handle.openFile(io, path.sub_path, .{});
+    const handle = try self.addFileHandle(file);
+    const offset = if (try self.parseFatFile(file, path)) |arch| arch.offset else 0;
+    const header = try readMachHeader(io, file, offset);
+    if (header.magic != macho.MH_MAGIC_64 or header.filetype != macho.MH_EXECUTE) return error.NotAnExecutable;
+    const index = try self.addDylib(.{ .path = path }, true, handle, offset);
+    self.getFile(index).?.dylib.executable = true;
+}
+
+/// Hides the symbols that the lists of the command line do not let out.
+fn restrictExports(self: *MachO) void {
+    if (self.getZigObject()) |zo| zo.asFile().restrictExports(self);
+    for (self.objects.items) |index| self.getFile(index).?.restrictExports(self);
+    if (self.getInternalObject()) |obj| obj.asFile().restrictExports(self);
+}
+
+/// Places what the order file names first in its sections. Our own code has its place already.
+fn orderAtoms(self: *MachO) !void {
+    const gpa = self.base.comp.gpa;
+    const arch_prefix = switch (self.getTarget().cpu.arch) {
+        .aarch64 => "arm64:",
+        .x86_64 => "x86_64:",
+        else => unreachable,
+    };
+
+    var ranks: std.array_hash_map.String(void) = .empty;
+    defer ranks.deinit(gpa);
+    for (self.options.order.items) |line| {
+        const name = mem.cutPrefix(u8, line, arch_prefix) orelse line;
+        try ranks.put(gpa, name, {});
+    }
+
+    var atom_ranks: std.array_hash_map.Auto(Ref, usize) = .empty;
+    defer atom_ranks.deinit(gpa);
+    var qualified: std.ArrayList(u8) = .empty;
+    defer qualified.deinit(gpa);
+    for (self.objects.items) |index| {
+        const object = self.getFile(index).?.object;
+        for (object.symbols.items) |sym| {
+            if (sym.name.len == 0) continue;
+            const atom = sym.getAtom(self) orelse continue;
+            if (!atom.isAlive() or atom.file != index) continue;
+            const name = sym.getName(self);
+            // Names of local symbols may be limited to an object file: `file.o:_name`.
+            qualified.clearRetainingCapacity();
+            try qualified.print(gpa, "{s}:{s}", .{ fs.path.basename(object.path), name });
+            const rank = @min(
+                ranks.getIndex(name) orelse std.math.maxInt(usize),
+                ranks.getIndex(qualified.items) orelse std.math.maxInt(usize),
+            );
+            if (rank == std.math.maxInt(usize)) continue;
+            const gop = try atom_ranks.getOrPut(gpa, .{ .index = atom.atom_index, .file = index });
+            gop.value_ptr.* = if (gop.found_existing) @min(gop.value_ptr.*, rank) else rank;
+        }
+    }
+    if (atom_ranks.count() == 0) return;
+
+    const lessThan = struct {
+        fn lessThan(all: *const std.array_hash_map.Auto(Ref, usize), lhs: Ref, rhs: Ref) bool {
+            const none = std.math.maxInt(usize);
+            return (all.get(lhs) orelse none) < (all.get(rhs) orelse none);
+        }
+    }.lessThan;
+    for (self.sections.items(.atoms)) |*atoms| mem.sort(Ref, atoms.items, &atom_ranks, lessThan);
 }
 
 /// --verbose-link output
@@ -869,7 +998,7 @@ fn addArchive(self: *MachO, lib: link.Input.Object, handle: File.HandleIndex, fa
         self.files.set(index, .{ .object = unpacked });
         const object = &self.files.items(.data)[index].object;
         object.index = index;
-        object.alive = lib.must_link; // TODO: or self.options.all_load;
+        object.alive = lib.must_link;
         object.hidden = lib.hidden;
         try self.objects.append(gpa, index);
     }
@@ -2854,7 +2983,7 @@ fn writeLoadCommands(self: *MachO) !struct { usize, usize, u64 } {
         }
     }
 
-    if (self.base.isDynLib()) {
+    if (self.base.isDynLib() and !self.options.bundle) {
         try load_commands.writeDylibIdLC(self, &writer);
         ncmds += 1;
     }
@@ -2893,6 +3022,7 @@ fn writeLoadCommands(self: *MachO) !struct { usize, usize, u64 } {
 
     for (self.dylibs.items) |index| {
         const dylib = self.getFile(index).?.dylib;
+        if (dylib.executable) continue;
         assert(dylib.isAlive(self));
         const dylib_id = dylib.id.?;
         try load_commands.writeDylibLC(.{
@@ -2928,7 +3058,7 @@ fn writeHeader(self: *MachO, ncmds: usize, sizeofcmds: usize) !void {
 
     // Only set MH_NOUNDEFS if we're not allowing undefined symbols via dynamic lookup.
     // When dynamic_lookup is enabled, undefined symbols are resolved at runtime by dyld.
-    if (self.undefined_treatment != .dynamic_lookup) {
+    if (self.undefined_treatment != .dynamic_lookup and self.options.dynamic_lookup.count() == 0) {
         header.flags |= macho.MH_NOUNDEFS;
     }
 
@@ -2949,7 +3079,7 @@ fn writeHeader(self: *MachO, ncmds: usize, sizeofcmds: usize) !void {
     }
 
     if (self.base.isDynLib()) {
-        header.filetype = macho.MH_DYLIB;
+        header.filetype = if (self.options.bundle) macho.MH_BUNDLE else macho.MH_DYLIB;
     } else {
         header.filetype = macho.MH_EXECUTE;
         header.flags |= macho.MH_PIE;
@@ -3584,8 +3714,7 @@ pub inline fn getPageSize(self: MachO) u16 {
 
 pub fn requiresCodeSig(self: MachO) bool {
     if (self.entitlements) |_| return true;
-    // TODO: enable once we support this linker option
-    // if (self.options.adhoc_codesign) |cs| return cs;
+    if (self.options.adhoc_codesign) |sign| return sign;
     const target = self.getTarget();
     return switch (target.cpu.arch) {
         .aarch64 => switch (target.os.tag) {
@@ -4306,6 +4435,8 @@ const supported_platforms = [_]SupportedPlatforms{
 // zig fmt: on
 
 pub fn setDarwinSdkVersion(self: *MachO, version: link.DarwinSdkVersion) link.Error!void {
+    // An explicit one wins.
+    if (self.options.platform_version) |explicit| if (explicit.sdk != null) return;
     self.sdk_version = version;
 }
 
@@ -5373,6 +5504,7 @@ const eh_frame = @import("MachO/eh_frame.sig");
 const fat = @import("MachO/fat.sig");
 const link = @import("../link.sig");
 const load_commands = @import("MachO/load_commands.sig");
+const map = @import("MachO/map.sig");
 const relocatable = @import("MachO/relocatable.sig");
 const tapi = @import("tapi.sig");
 const target_util = @import("../target.sig");
@@ -5387,6 +5519,7 @@ const Compilation = @import("../Compilation.sig");
 const DataInCode = synthetic.DataInCode;
 const Directory = Cache.Directory;
 const Dylib = @import("MachO/Dylib.sig");
+const Options = @import("MachO/options.sig").Options;
 const ExportTrie = @import("MachO/dyld_info/Trie.sig");
 const Path = Cache.Path;
 const File = @import("MachO/file.sig").File;
@@ -5417,4 +5550,5 @@ test {
     _ = @import("MachO/dyld_info/Trie.sig");
     _ = @import("MachO/dyld_info/bind.sig");
     _ = @import("MachO/zig_unwind.sig");
+    _ = @import("MachO/options.sig");
 }

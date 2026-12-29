@@ -12,6 +12,8 @@ globals: std.ArrayList(MachO.SymbolResolver.Index) = .empty,
 
 objc_methnames: std.ArrayList(u8) = .empty,
 objc_selrefs: [@sizeOf(u64)]u8 = @splat(0),
+/// Contents of the sections that `-sectcreate` makes from files.
+created_sections: std.ArrayList(u8) = .empty,
 
 force_undefined: std.ArrayList(Symbol.Index) = .empty,
 entry_index: ?Symbol.Index = null,
@@ -22,6 +24,8 @@ mh_execute_header_index: ?Symbol.Index = null,
 mh_dylib_header_index: ?Symbol.Index = null,
 dso_handle_index: ?Symbol.Index = null,
 boundary_symbols: std.ArrayList(Symbol.Index) = .empty,
+/// One for every `-alias`.
+aliases: std.ArrayList(Symbol.Index) = .empty,
 
 output_symtab_ctx: MachO.SymtabCtx = .{},
 
@@ -39,6 +43,8 @@ pub fn deinit(self: *InternalObject, allocator: Allocator) void {
     self.symbols_extra.deinit(allocator);
     self.globals.deinit(allocator);
     self.objc_methnames.deinit(allocator);
+    self.created_sections.deinit(allocator);
+    self.aliases.deinit(allocator);
     self.force_undefined.deinit(allocator);
     self.boundary_symbols.deinit(allocator);
 }
@@ -81,6 +87,7 @@ pub fn initSymbols(self: *InternalObject, macho_file: *MachO) !void {
 
     const gpa = macho_file.base.comp.gpa;
     var nsyms = macho_file.base.comp.force_undefined_symbols.keys().len;
+    nsyms += macho_file.options.aliases.items.len;
     nsyms += 1; // dyld_stub_binder
     nsyms += 1; // _objc_msgSend
     if (!macho_file.base.isDynLib()) {
@@ -104,6 +111,13 @@ pub fn initSymbols(self: *InternalObject, macho_file: *MachO) !void {
         self.force_undefined.addOneAssumeCapacity().* = newSymbolAssumeCapacity(self, try self.addString(gpa, name), .{});
     }
 
+    try self.aliases.ensureTotalCapacityPrecise(gpa, macho_file.options.aliases.items.len);
+    for (macho_file.options.aliases.items) |alias| {
+        self.aliases.appendAssumeCapacity(newSymbolAssumeCapacity(self, try self.addString(gpa, alias.name), .{
+            .type = macho.N_SECT | macho.N_EXT,
+        }));
+    }
+
     self.dyld_stub_binder_index = newSymbolAssumeCapacity(self, try self.addString(gpa, "dyld_stub_binder"), .{});
     self.objc_msg_send_index = newSymbolAssumeCapacity(self, try self.addString(gpa, "_objc_msgSend"), .{});
 
@@ -114,7 +128,10 @@ pub fn initSymbols(self: *InternalObject, macho_file: *MachO) !void {
             .desc = macho.REFERENCED_DYNAMICALLY,
         });
     } else {
-        self.mh_dylib_header_index = newSymbolAssumeCapacity(self, try self.addString(gpa, "__mh_dylib_header"), .{
+        self.mh_dylib_header_index = newSymbolAssumeCapacity(self, try self.addString(gpa, if (macho_file.options.bundle)
+            "__mh_bundle_header"
+        else
+            "__mh_dylib_header"), .{
             .type = macho.N_SECT | macho.N_EXT,
         });
     }
@@ -217,6 +234,63 @@ pub fn resolveBoundarySymbols(self: *InternalObject, macho_file: *MachO) !void {
         const idx = ref.getFile(macho_file).?.object.globals.items[ref.index];
         self.globals.addOneAssumeCapacity().* = idx;
         macho_file.resolver.values.items[idx - 1] = .{ .index = sym_index, .file = self.index };
+    }
+}
+
+/// Makes the second names point to where the first ones are.
+pub fn resolveAliases(self: *InternalObject, macho_file: *MachO) void {
+    const comp = macho_file.base.comp;
+    for (macho_file.options.aliases.items, self.aliases.items) |alias, index| {
+        // The command line makes every target a symbol that has to exist; it is reported there.
+        const forced = comp.force_undefined_symbols.getIndex(alias.target) orelse continue;
+        const ref = self.getSymbolRef(self.force_undefined.items[forced], macho_file);
+        const file = ref.getFile(macho_file) orelse continue;
+        if (file == .dylib) {
+            comp.link_diags.addError("-alias: {s} is defined in a dynamic library", .{alias.target});
+            continue;
+        }
+        const target = ref.getSymbol(macho_file).?.*;
+        if (target.getAtom(macho_file) == null and !target.flags.abs) {
+            comp.link_diags.addError("-alias: {s} has no content that could get a second name", .{alias.target});
+            continue;
+        }
+        const sym = &self.symbols.items[index];
+        sym.value = target.value;
+        sym.atom_ref = target.atom_ref;
+        sym.flags.abs = target.flags.abs;
+        sym.flags.tlv = target.flags.tlv;
+        sym.flags.weak = target.flags.weak;
+    }
+}
+
+/// The sections of `-sectcreate`.
+pub fn addCreatedSections(self: *InternalObject, macho_file: *MachO) !void {
+    const comp = macho_file.base.comp;
+    const gpa = comp.gpa;
+    for (macho_file.options.sections.items) |created| {
+        const content = created.path.root_dir.handle.readFileAlloc(
+            comp.io,
+            created.path.sub_path,
+            gpa,
+            .limited(std.math.maxInt(u32)),
+        ) catch |err| return comp.link_diags.fail("-sectcreate: failed to read {f}: {t}", .{ created.path, err });
+        defer gpa.free(content);
+
+        const atom_index = try self.addAtom(gpa);
+        try self.atoms_indexes.append(gpa, atom_index);
+        const n_sect = try self.addSection(gpa, created.segname, created.sectname);
+        const sect = &self.sections.items(.header)[n_sect];
+        sect.flags = macho.S_REGULAR | macho.S_ATTR_NO_DEAD_STRIP;
+        sect.offset = std.math.cast(u32, self.created_sections.items.len) orelse
+            return comp.link_diags.fail("-sectcreate: the files are too large", .{});
+        sect.size = content.len;
+        self.sections.items(.extra)[n_sect].is_created = true;
+        try self.created_sections.appendSlice(gpa, content);
+
+        const atom = self.getAtom(atom_index).?;
+        atom.size = content.len;
+        atom.alignment = .@"1";
+        atom.n_sect = n_sect;
     }
 }
 
@@ -657,6 +731,8 @@ fn getSectionData(self: *const InternalObject, index: u32, macho_file: *MachO) e
         return self.objc_methnames.items[sect.offset..][0..size];
     } else if (extra.is_objc_selref)
         return &self.objc_selrefs
+    else if (extra.is_created)
+        return self.created_sections.items[sect.offset..][0..try macho_file.cast(usize, sect.size)]
     else
         @panic("ref to non-existent section");
 }
@@ -886,6 +962,7 @@ const Section = struct {
     const Extra = bitpack struct {
         is_objc_methname: bool = false,
         is_objc_selref: bool = false,
+        is_created: bool = false,
     };
 };
 

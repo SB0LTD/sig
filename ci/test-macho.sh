@@ -19,9 +19,10 @@ if [[ "${1:-}" == run && $# == 2 ]]; then
     one "./program-$mode"
     one "./stripped-$mode"
     one "./opens_library-$mode" "$PWD/liblibrary-$mode.dylib"
+    one "./opens_plugin-$mode" "$PWD/plugin-loader-$mode.bundle" "$PWD/plugin-lookup-$mode.bundle"
     for form in "${FORMS[@]}"; do one "./uses_$form-$mode"; done
   done
-  [[ $count == 12 ]] || exit 1
+  [[ $count == 14 ]] || exit 1
   exit "$status"
 fi
 if [[ "${1:-}" != build || $# != 3 ]]; then
@@ -63,7 +64,15 @@ for arch in aarch64 x86_64; do
     make "opens_library-$mode" build-exe "$T/opens_library.sig"
     make "uses_dynamic-$mode" build-exe "$T/uses_library.sig" "$OUT/liblibrary-$mode.dylib"
     make "uses_archive-$mode" build-exe "$T/uses_library.sig" "$OUT/liblibrary-$mode.a"
-    make "uses_object-$mode" build-exe "$T/uses_library.sig" "$OUT/library-$mode.o"
+    make "uses_object-$mode" build-exe "$T/uses_library.sig" "$OUT/library-$mode.o" \
+      -order_file "$T/order.txt" -map "$OUT/uses_object-$mode.map"
+    grep -q '_addInts$' "$OUT/uses_object-$mode.map" || { echo "$arch: no map" >&2; status=1; }
+    make "opens_plugin-$mode" build-exe "$T/opens_plugin.sig" -alias _hostFunction _hostAlias \
+      -sectcreate __DATA __created "$T/created.txt"
+    PLUGIN=(build-lib -dynamic "$T/plugin.sig" -bundle -alias _pluginEntry _pluginAlias
+      -exported_symbol _pluginEntry -exported_symbol '_plugin[A]*')
+    make "plugin-loader-$mode.bundle" "${PLUGIN[@]}" -bundle_loader "$OUT/opens_plugin-$mode"
+    make "plugin-lookup-$mode.bundle" "${PLUGIN[@]}" -U _hostFunction -U _host_variable
   done
 done
 exit "$status"

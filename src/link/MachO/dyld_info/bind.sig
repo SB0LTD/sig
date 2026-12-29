@@ -161,16 +161,7 @@ pub const Bind = struct {
         const sym = target.getSymbol(ctx).?;
         const name = sym.getName(ctx);
         const flags: u8 = if (sym.weakRef(ctx)) macho.BIND_SYMBOL_FLAGS_WEAK_IMPORT else 0;
-        const ordinal: i16 = ord: {
-            if (sym.flags.interposable) break :ord macho.BIND_SPECIAL_DYLIB_FLAT_LOOKUP;
-            if (sym.flags.import) {
-                // TODO: if (ctx.options.namespace == .flat) break :ord macho.BIND_SPECIAL_DYLIB_FLAT_LOOKUP;
-                if (sym.getDylibOrdinal(ctx)) |ord| break :ord @bitCast(ord);
-            }
-            if (ctx.undefined_treatment == .dynamic_lookup)
-                break :ord macho.BIND_SPECIAL_DYLIB_FLAT_LOOKUP;
-            break :ord macho.BIND_SPECIAL_DYLIB_SELF;
-        };
+        const ordinal = sym.getBindOrdinal(ctx);
 
         try setSymbol(name, flags, writer);
         try setTypePointer(writer);
@@ -391,16 +382,7 @@ pub const LazyBind = struct {
             const sym = entry.target.getSymbol(ctx).?;
             const name = sym.getName(ctx);
             const flags: u8 = if (sym.weakRef(ctx)) macho.BIND_SYMBOL_FLAGS_WEAK_IMPORT else 0;
-            const ordinal: i16 = ord: {
-                if (sym.flags.interposable) break :ord macho.BIND_SPECIAL_DYLIB_FLAT_LOOKUP;
-                if (sym.flags.import) {
-                    // TODO: if (ctx.options.namespace == .flat) break :ord macho.BIND_SPECIAL_DYLIB_FLAT_LOOKUP;
-                    if (sym.getDylibOrdinal(ctx)) |ord| break :ord @bitCast(ord);
-                }
-                if (ctx.undefined_treatment == .dynamic_lookup)
-                    break :ord macho.BIND_SPECIAL_DYLIB_FLAT_LOOKUP;
-                break :ord macho.BIND_SPECIAL_DYLIB_SELF;
-            };
+            const ordinal = sym.getBindOrdinal(ctx);
 
             var allocating: std.Io.Writer.Allocating = .fromArrayList(gpa, &self.buffer);
             defer self.buffer = allocating.toArrayList();

@@ -52,7 +52,7 @@ pub fn calcLoadCommandsSize(macho_file: *MachO, assume_max_path_len: bool) !u32 
         sizeofcmds += @sizeOf(macho.entry_point_command);
     }
     // LC_ID_DYLIB
-    if (macho_file.base.isDynLib()) {
+    if (macho_file.base.isDynLib() and !macho_file.options.bundle) {
         const emit = macho_file.base.emit;
         const install_name = macho_file.install_name orelse
             try emit.root_dir.join(gpa, &.{emit.sub_path});
@@ -102,6 +102,7 @@ pub fn calcLoadCommandsSize(macho_file: *MachO, assume_max_path_len: bool) !u32 
     // LC_LOAD_DYLIB
     for (macho_file.dylibs.items) |index| {
         const dylib = macho_file.getFile(index).?.dylib;
+        if (dylib.executable) continue;
         assert(dylib.isAlive(macho_file));
         const dylib_id = dylib.id.?;
         sizeofcmds += calcInstallNameLen(
