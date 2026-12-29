@@ -1750,8 +1750,9 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         }
 
         try emitProducerSection(gpa, binary_bytes);
-        try emitFeaturesSection(gpa, binary_bytes, target);
     }
+    // Whoever links or runs the output has to know them, whether or not there is debug information.
+    if (is_obj or comp.config.debug_format != .strip) try emitFeaturesSection(gpa, binary_bytes, target);
 
     // Finally, write the entire binary into the file.
     var file_writer = wasm.base.file.?.writer(io, &.{});
@@ -2955,11 +2956,8 @@ fn emitInitTlsFunction(wasm: *const Wasm, bytes: *ArrayList(u8)) Allocator.Error
             bytes.appendAssumeCapacity(@backingInt(std.wasm.Opcode.local_get));
             appendReservedUleb32(bytes, param_local);
 
-            bytes.appendAssumeCapacity(@backingInt(std.wasm.Opcode.i32_const));
-            appendReservedUleb32(bytes, 0); //segment offset
-
-            bytes.appendAssumeCapacity(@backingInt(std.wasm.Opcode.i32_const));
-            appendReservedUleb32(bytes, group_size); //segment offset
+            appendReservedI32Const(bytes, 0); // offset in the segment
+            appendReservedI32Const(bytes, group_size);
         }
 
         // perform the bulk-memory operation to initialize the data segment

@@ -82,6 +82,9 @@ name: []const u8,
 /// List of relocatable files to be linked into the final binary.
 objects: std.ArrayList(Object) = .empty,
 archive_builder: Archive.Builder = .{},
+/// Archives whose members are read when something needs them, in the order of the command line.
+/// Empty after `prelink`.
+lazy_archives: std.ArrayList(LazyArchive) = .empty,
 
 func_types: std.array_hash_map.Auto(FunctionType, void) = .empty,
 /// Provides a mapping of both imports and provided functions to symbol name.
@@ -297,6 +300,21 @@ error_name_offs: std.ArrayList(u32) = .empty,
 
 tag_name_bytes: std.ArrayList(u8) = .empty,
 tag_name_offs: std.ArrayList(u32) = .empty,
+
+const LazyArchive = struct {
+    path: Path,
+    contents: []u8,
+    archive: Archive,
+    /// One bit for each of `archive.members`.
+    loaded: std.DynamicBitSetUnmanaged,
+
+    fn deinit(la: *LazyArchive, gpa: Allocator) void {
+        la.loaded.deinit(gpa);
+        la.archive.deinit(gpa);
+        gpa.free(la.contents);
+        la.* = undefined;
+    }
+};
 
 pub const TagNameOff = extern struct {
     off: u32,
@@ -712,6 +730,7 @@ pub const SymbolFlags = bitpack struct(u32) {
 
     pub fn initZigSpecific(flags: *SymbolFlags, must_link: bool, no_strip: bool) void {
         flags.no_strip = no_strip;
+        flags.padding1 = 0;
         flags.alive = false;
         flags.must_link = must_link;
         flags.global_type = .zero;
@@ -3442,7 +3461,7 @@ fn parseObject(wasm: *Wasm, obj: link.Input.Object) !void {
     var ss: Object.ScratchSpace = .{};
     defer ss.deinit(gpa);
 
-    const object = try Object.parse(wasm, file_contents, obj.path, null, wasm.object_host_name, &ss, obj.must_link, gc_sections);
+    const object = try Object.parse(wasm, file_contents, obj.path, null, wasm.object_host_name, &ss, if (obj.must_link) .must_link else .needed, gc_sections);
     wasm.objects.appendAssumeCapacity(object);
 }
 
@@ -3450,7 +3469,6 @@ fn parseArchive(wasm: *Wasm, obj: link.Input.Object) !void {
     log.debug("parseArchive {f}", .{obj.path});
     const gpa = wasm.base.comp.gpa;
     const io = wasm.base.comp.io;
-    const gc_sections = wasm.base.gc_sections;
 
     defer obj.file.close(io);
 
@@ -3459,7 +3477,7 @@ fn parseArchive(wasm: *Wasm, obj: link.Input.Object) !void {
     const size = std.math.cast(usize, try file_reader.getSize()) orelse return error.FileTooBig;
 
     const file_contents = try gpa.alloc(u8, size);
-    defer gpa.free(file_contents);
+    errdefer gpa.free(file_contents);
 
     const n = file_reader.interface.readSliceShort(file_contents) catch |err| switch (err) {
         error.ReadFailed => return file_reader.err.?,
@@ -3467,27 +3485,127 @@ fn parseArchive(wasm: *Wasm, obj: link.Input.Object) !void {
     if (n != file_contents.len) return error.UnexpectedEndOfFile;
 
     var archive = try Archive.parse(gpa, file_contents);
-    defer archive.deinit(gpa);
+    errdefer archive.deinit(gpa);
 
-    // In this case we must force link all embedded object files within the archive
-    // We loop over all symbols, and then group them by offset as the offset
-    // notates where the object file starts.
-    var offsets: std.array_hash_map.Auto(u32, void) = .empty;
-    defer offsets.deinit(gpa);
-    for (archive.toc.values()) |symbol_offsets| {
-        for (symbol_offsets.items) |sym_offset| {
-            try offsets.put(gpa, sym_offset, {});
-        }
+    var loaded: std.DynamicBitSetUnmanaged = try .initEmpty(gpa, archive.members.items.len);
+    errdefer loaded.deinit(gpa);
+
+    var lazy: LazyArchive = .{
+        .path = obj.path,
+        .contents = file_contents,
+        .archive = archive,
+        .loaded = loaded,
+    };
+    if (obj.must_link) {
+        for (0..lazy.archive.members.items.len) |member| try wasm.loadArchiveMember(&lazy, member, .must_link);
+        lazy.deinit(gpa);
+        return;
     }
+    // `path` lives as long as the linker does: `Object.path` is the same one.
+    try wasm.lazy_archives.append(gpa, lazy);
+}
+
+fn loadArchiveMember(wasm: *Wasm, lazy: *LazyArchive, member: usize, inclusion: Object.Inclusion) !void {
+    const gpa = wasm.base.comp.gpa;
+    if (lazy.loaded.isSet(member)) return;
+    lazy.loaded.set(member);
 
     var ss: Object.ScratchSpace = .{};
     defer ss.deinit(gpa);
 
-    try wasm.objects.ensureUnusedCapacity(gpa, offsets.count());
-    for (offsets.keys()) |file_offset| {
-        const object = try archive.parseObject(wasm, file_contents, file_offset, obj.path, wasm.object_host_name, &ss, obj.must_link, gc_sections);
-        wasm.objects.appendAssumeCapacity(object);
+    try wasm.objects.ensureUnusedCapacity(gpa, 1);
+    const object = try lazy.archive.parseObject(
+        wasm,
+        lazy.contents,
+        lazy.archive.members.items[member],
+        lazy.path,
+        wasm.object_host_name,
+        &ss,
+        inclusion,
+        wasm.base.gc_sections,
+    );
+    wasm.objects.appendAssumeCapacity(object);
+}
+
+/// Reads those members of the archives that define something which is missing, and those that they need
+/// in turn. The indexes which code generation stores depend on how many symbols the objects have, so
+/// that this is the last moment for it.
+fn loadNeededArchiveMembers(wasm: *Wasm) link.Error!void {
+    const comp = wasm.base.comp;
+    const gpa = comp.gpa;
+    if (wasm.lazy_archives.items.len == 0) return;
+    defer {
+        for (wasm.lazy_archives.items) |*lazy| lazy.deinit(gpa);
+        wasm.lazy_archives.clearAndFree(gpa);
     }
+
+    for (wasm.export_symbol_names) |name| try wasm.loadDefinition(try wasm.internString(name));
+    for (comp.force_undefined_symbols.keys()) |name| try wasm.loadDefinition(try wasm.internString(name));
+    if (wasm.entry_name.unwrap()) |name| try wasm.loadDefinition(name);
+
+    // Each list grows while its members are looked at. A weak reference takes nothing out of an
+    // archive, but another object can have a strong one to the same symbol.
+    while (true) {
+        const objects_len = wasm.objects.items.len;
+        inline for (.{
+            &wasm.object_function_imports,
+            &wasm.object_global_imports,
+            &wasm.object_data_imports,
+            &wasm.object_table_imports,
+        }) |imports| {
+            var i: usize = 0;
+            while (i < imports.entries.len) : (i += 1) {
+                const import = &imports.values()[i];
+                if (import.resolution != .unresolved or import.flags.binding == .weak) continue;
+                try wasm.loadDefinition(imports.keys()[i]);
+            }
+        }
+        if (wasm.objects.items.len == objects_len) break;
+    }
+
+    // What the code of this compilation needs is not known yet, so everything has to be there. Of what
+    // it does not use nothing gets into the output.
+    if (comp.zcu != null) {
+        for (wasm.lazy_archives.items) |*lazy| {
+            for (0..lazy.archive.members.items.len) |member| {
+                try wasm.loadArchiveMemberDiag(lazy, member, .available);
+            }
+        }
+    }
+}
+
+/// Reads the member of the first archive that has a definition of the symbol, unless there is one.
+fn loadDefinition(wasm: *Wasm, name: String) link.Error!void {
+    if (wasm.object_function_imports.getPtr(name)) |import| if (import.resolution != .unresolved) return;
+    if (wasm.object_global_imports.getPtr(name)) |import| if (import.resolution != .unresolved) return;
+    if (wasm.object_data_imports.getPtr(name)) |import| if (import.resolution != .unresolved) return;
+    if (wasm.object_table_imports.getPtr(name)) |import| if (import.resolution != .unresolved) return;
+    for (wasm.lazy_archives.items) |*lazy| {
+        const offsets = lazy.archive.toc.get(name.slice(wasm)) orelse continue;
+        for (offsets.items) |offset| {
+            const member = mem.findScalar(u32, lazy.archive.members.items, offset).?;
+            if (lazy.loaded.isSet(member)) continue;
+            return wasm.loadArchiveMemberDiag(lazy, member, .needed);
+        }
+    }
+}
+
+fn loadArchiveMemberDiag(
+    wasm: *Wasm,
+    lazy: *LazyArchive,
+    member: usize,
+    inclusion: Object.Inclusion,
+) link.Error!void {
+    wasm.loadArchiveMember(lazy, member, inclusion) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return error.Canceled,
+        error.AlreadyReported => return error.AlreadyReported,
+        else => |e| return wasm.base.comp.link_diags.failParse(
+            lazy.path,
+            "failed to parse the archive member at offset {d}: {t}",
+            .{ lazy.archive.members.items[member], e },
+        ),
+    };
 }
 
 pub fn deinit(wasm: *Wasm) void {
@@ -3530,6 +3648,8 @@ pub fn deinit(wasm: *Wasm) void {
     wasm.object_comdat_symbols.deinit(gpa);
     wasm.objects.deinit(gpa);
     wasm.archive_builder.deinit(gpa);
+    for (wasm.lazy_archives.items) |*lazy| lazy.deinit(gpa);
+    wasm.lazy_archives.deinit(gpa);
 
     wasm.func_types.deinit(gpa);
     wasm.function_exports.deinit(gpa);
@@ -3821,6 +3941,8 @@ pub fn prelink(wasm: *Wasm, prog_node: std.Progress.Node) link.Error!void {
     const rdynamic = comp.config.rdynamic;
     const is_obj = wasm.base.isRelocatable();
 
+    try wasm.loadNeededArchiveMembers();
+
     assert(wasm.missing_exports.entries.len == 0);
     for (wasm.export_symbol_names) |exp_name| {
         const exp_name_interned = try wasm.internString(exp_name);
@@ -3893,6 +4015,18 @@ pub fn prelink(wasm: *Wasm, prog_node: std.Progress.Node) link.Error!void {
         if (import.flags.isIncluded(rdynamic, is_obj)) {
             try markDataImport(wasm, name, import, @fromBackingInt(@intCast(i)));
         }
+    }
+
+    // Data that an object wants to keep is kept if anything else of the object is. Marking can bring
+    // further objects in.
+    while (true) {
+        const len = wasm.data_segments.entries.len;
+        for (wasm.object_data_segments.items, 0..) |*segment, i| {
+            if (!segment.flags.retain or segment.flags.alive) continue;
+            if (!segment.object_index.ptr(wasm).is_included) continue;
+            try markDataSegment(wasm, @fromBackingInt(@intCast(i)));
+        }
+        if (wasm.data_segments.entries.len == len) break;
     }
 
     // This is a wild ass guess at how to merge memories, haven't checked yet

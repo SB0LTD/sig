@@ -55,6 +55,16 @@ pub const RelativeSlice = struct {
     len: u32,
 };
 
+pub const Inclusion = enum {
+    /// Everything in the object becomes part of the output (`--whole-archive`).
+    must_link,
+    /// The object was given by itself, or something needed it: a member of an archive that defines
+    /// a missing symbol. What it asks to keep is kept.
+    needed,
+    /// A member of an archive which nothing needs so far. Its definitions stand behind all others.
+    available,
+};
+
 pub const SegmentInfo = struct {
     name: Wasm.String,
     flags: Flags,
@@ -257,7 +267,7 @@ pub fn parse(
     archive_member_name: ?[]const u8,
     host_name: Wasm.OptionalString,
     ss: *ScratchSpace,
-    must_link: bool,
+    inclusion: Inclusion,
     gc_sections: bool,
 ) anyerror!Object {
     const comp = wasm.base.comp;
@@ -405,7 +415,13 @@ pub fn parse(
                                         .name = .none,
                                         .pointee = undefined,
                                     };
-                                    symbol.flags.initZigSpecific(must_link, gc_sections);
+                                    symbol.flags.initZigSpecific(
+                                        inclusion != .available,
+                                        // In relocatable output the flag is written, and there every
+                                        // symbol that is not local is kept anyway.
+                                        symbol.flags.no_strip or (!is_relocatable and
+                                            (inclusion == .must_link or !gc_sections)),
+                                    );
 
                                     switch (tag) {
                                         .data => {
@@ -947,7 +963,8 @@ pub fn parse(
             return diags.failParse(path, "object has TLS segment but target CPU feature bulk_memory is disabled", .{});
     }
 
-    const features = opt_features orelse return error.MissingFeatures;
+    // The section is missing in objects made for no more than the first version of WebAssembly.
+    const features = opt_features orelse @as(Wasm.Feature.Set, .fromString(try wasm.internString("")));
     for (features.slice(wasm)) |feat| {
         log.debug("feature: {s}{s}", .{ @tagName(feat.prefix), @tagName(feat.tag) });
         switch (feat.prefix) {
@@ -1064,6 +1081,7 @@ pub fn parse(
                     source_location.addNote(&err, "imported as '{s}' here", .{ptr.name.slice(wasm)});
                     continue;
                 }
+                if (gop.value_ptr.resolution == .unresolved) strengthenImport(&gop.value_ptr.flags, symbol.flags);
             } else {
                 gop.value_ptr.* = .{
                     .flags = symbol.flags,
@@ -1121,6 +1139,7 @@ pub fn parse(
                     source_location.addNote(&err, "imported as '{s}' here", .{ptr.name.slice(wasm)});
                     continue;
                 }
+                if (gop.value_ptr.resolution == .unresolved) strengthenImport(&gop.value_ptr.flags, symbol.flags);
             } else {
                 gop.value_ptr.* = .{
                     .flags = symbol.flags,
@@ -1197,7 +1216,9 @@ pub fn parse(
                 .flags = symbol.flags,
                 .source_location = source_location,
                 .resolution = .unresolved,
-            };
+            } else if (gop.value_ptr.resolution == .unresolved) {
+                strengthenImport(&gop.value_ptr.flags, symbol.flags);
+            }
         },
         .function => |index| {
             assert(!symbol.flags.undefined);
@@ -1230,9 +1251,7 @@ pub fn parse(
                     // Keep the existing one.
                     continue;
                 }
-                // A linker takes a member out of an archive only for a symbol that is still missing.
-                // Here all of them are read, and the first definition stays.
-                if (archive_member_name != null and !must_link) continue;
+                if (inclusion == .available) continue; // The first definition stays.
                 var err = try diags.addErrorWithNotes(2);
                 try err.addMsg("symbol collision: {s}", .{name.slice(wasm)});
                 gop.value_ptr.source_location.addNote(&err, "exported as {f} here", .{ptr.type_index.fmt(wasm)});
@@ -1290,9 +1309,7 @@ pub fn parse(
                     // Keep the existing one.
                     continue;
                 }
-                // A linker takes a member out of an archive only for a symbol that is still missing.
-                // Here all of them are read, and the first definition stays.
-                if (archive_member_name != null and !must_link) continue;
+                if (inclusion == .available) continue; // The first definition stays.
                 var err = try diags.addErrorWithNotes(2);
                 try err.addMsg("symbol collision: {s}", .{name.slice(wasm)});
                 gop.value_ptr.source_location.addNote(&err, "exported as {s} here", .{@tagName(existing_ty.valtype)});
@@ -1338,9 +1355,7 @@ pub fn parse(
                     // Keep the existing one.
                     continue;
                 }
-                // A linker takes a member out of an archive only for a symbol that is still missing.
-                // Here all of them are read, and the first definition stays.
-                if (archive_member_name != null and !must_link) continue;
+                if (inclusion == .available) continue; // The first definition stays.
                 var err = try diags.addErrorWithNotes(2);
                 try err.addMsg("symbol collision: {s}", .{name.slice(wasm)});
                 gop.value_ptr.source_location.addNote(&err, "exported here", .{});
@@ -1449,8 +1464,15 @@ pub fn parse(
         .code_section_index = code_section_index,
         .global_section_index = global_section_index,
         .data_section_index = data_section_index,
-        .is_included = must_link,
+        .is_included = inclusion == .must_link,
     };
+}
+
+/// A symbol that several objects refer to is as important as the most demanding of them says.
+fn strengthenImport(existing: *Wasm.SymbolFlags, new: Wasm.SymbolFlags) void {
+    if (new.binding == .strong) existing.binding = .strong;
+    if (new.no_strip) existing.no_strip = true;
+    if (new.must_link) existing.must_link = true;
 }
 
 /// Based on the "features" custom section, parses it into a list of
