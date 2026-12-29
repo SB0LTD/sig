@@ -2026,7 +2026,7 @@ fn calcSectionSizes(self: *MachO) !void {
             }
         }
 
-        if (self.requiresThunks()) try self.createZigThunk();
+        if (self.requiresThunks()) try self.createZigThunks();
 
         // At this point, we can also calculate most of the symtab and data-in-code linkedit section sizes
         if (self.getZigObject()) |zo| {
@@ -5379,11 +5379,14 @@ fn createThunks(macho_file: *MachO, sect_id: u8) !void {
     }
 }
 
-/// The code of the `ZigObject` has its place in the file already, and gets one thunk at its end when
-/// the program is so large that some of its calls may be out of reach.
-fn createZigThunk(macho_file: *MachO) !void {
+/// The code of the `ZigObject` has its place in the file already. If the program is so large that some
+/// of its calls may be out of reach, a thunk comes behind every `max_allowed_distance` of it, for
+/// which the code behind it moves.
+fn createZigThunks(macho_file: *MachO) !void {
     const zo = macho_file.getZigObject() orelse return;
     const sect_id = macho_file.zig_text_sect_index.?;
+    const comp = macho_file.base.comp;
+    const gpa = comp.gpa;
 
     // Not all sections have their final size yet: be generous. A superfluous thunk does not hurt.
     var span: u64 = 0;
@@ -5395,38 +5398,143 @@ fn createZigThunk(macho_file: *MachO) !void {
     span += macho_file.objc_stubs.size(macho_file);
     if (span + span / 2 < max_allowed_distance) return;
 
-    const gpa = macho_file.base.comp.gpa;
-    const thunk_index = try macho_file.addThunk();
-    const thunk = macho_file.getThunk(thunk_index);
-    thunk.out_n_sect = sect_id;
-    thunk.value = mem.alignForward(
-        u64,
-        macho_file.sections.items(.header)[sect_id].size,
-        Thunk.alignment.toByteUnits().?,
-    );
-    try macho_file.sections.items(.thunks)[sect_id].append(gpa, thunk_index);
-
+    var atoms: std.ArrayList(*Atom) = .empty;
+    defer atoms.deinit(gpa);
     for (zo.getAtoms()) |atom_index| {
         const atom = zo.getAtom(atom_index) orelse continue;
-        if (!atom.isAlive() or atom.out_n_sect != sect_id) continue;
-        for (atom.getRelocs(macho_file)) |rel| {
-            if (rel.type != .branch) continue;
-            if (isReachable(atom, rel, macho_file)) continue;
-            try thunk.symbols.put(gpa, rel.getTargetSymbolRef(atom.*, macho_file), {});
-
-            const source = atom.value + rel.offset;
-            if (thunk.value + thunk.size() - source > max_distance)
-                return macho_file.base.comp.link_diags.fail(
-                    "the code of the program is too large for its calls: they reach {d} MiB, the code has {d} MiB",
-                    .{ max_distance / (1024 * 1024), thunk.value / (1024 * 1024) },
-                );
+        if (atom.isAlive() and atom.out_n_sect == sect_id) try atoms.append(gpa, atom);
+    }
+    if (atoms.items.len == 0) return;
+    mem.sort(*Atom, atoms.items, {}, struct {
+        fn lessThan(_: void, lhs: *Atom, rhs: *Atom) bool {
+            return lhs.value < rhs.value;
         }
-        atom.addExtra(.{ .thunk = thunk_index }, macho_file);
+    }.lessThan);
+
+    const Group = struct {
+        /// The atoms of the group.
+        start: usize,
+        end: usize,
+        thunk: Thunk.Index,
+        /// How far the atoms move.
+        shift: u64,
+    };
+    var groups: std.ArrayList(Group) = .empty;
+    defer groups.deinit(gpa);
+
+    const old_size = macho_file.sections.items(.header)[sect_id].size;
+    const section_alignment = Atom.Alignment.fromLog2Units(@intCast(macho_file.sections.items(.header)[sect_id].@"align"));
+    var shift: u64 = 0;
+    var needed_size: u64 = 0;
+    var start: usize = 0;
+    while (start < atoms.items.len) {
+        const group_start = atoms.items[start].value;
+        var end = start + 1;
+        while (end < atoms.items.len and
+            atoms.items[end].value + atoms.items[end].size - group_start < max_allowed_distance) end += 1;
+
+        const thunk_index = try macho_file.addThunk();
+        try macho_file.sections.items(.thunks)[sect_id].append(gpa, thunk_index);
+        const thunk = macho_file.getThunk(thunk_index);
+        thunk.out_n_sect = sect_id;
+        for (atoms.items[start..end]) |atom| {
+            for (atom.getRelocs(macho_file)) |rel| {
+                if (rel.type != .branch) continue;
+                if (isNear(atom, rel, macho_file)) continue;
+                try thunk.symbols.put(gpa, rel.getTargetSymbolRef(atom.*, macho_file), {});
+            }
+            atom.addExtra(.{ .thunk = thunk_index }, macho_file);
+        }
+
+        // Everything behind the last group is free.
+        const code_end = if (end < atoms.items.len)
+            atoms.items[end - 1].value + atoms.items[end - 1].size
+        else
+            old_size;
+        thunk.value = Thunk.alignment.forward(code_end + shift);
+        try groups.append(gpa, .{ .start = start, .end = end, .thunk = thunk_index, .shift = shift });
+        log.debug("thunk({d}) : {f}", .{ thunk_index, thunk.fmt(macho_file) });
+
+        needed_size = if (thunk.size() > 0) thunk.value + thunk.size() else code_end + shift;
+        if (end < atoms.items.len) {
+            const next = atoms.items[end].value;
+            if (needed_size > next + shift) shift = section_alignment.forward(needed_size - next);
+        }
+        start = end;
     }
 
-    if (thunk.size() > 0) macho_file.growSection(sect_id, thunk.value + thunk.size()) catch |err|
-        return macho_file.base.comp.link_diags.fail("failed to make space for a thunk: {t}", .{err});
-    log.debug("thunk({d}) : {f}", .{ thunk_index, thunk.fmt(macho_file) });
+    if (needed_size > old_size) macho_file.growSection(sect_id, needed_size) catch |err|
+        return comp.link_diags.fail("failed to make space for thunks: {t}", .{err});
+
+    // From the last to the first, since they move towards the end.
+    const file_offset = macho_file.sections.items(.header)[sect_id].offset;
+    var i = groups.items.len;
+    while (i > 0) {
+        i -= 1;
+        const group = groups.items[i];
+        if (group.shift == 0) continue;
+        const group_atoms = atoms.items[group.start..group.end];
+        const last = group_atoms[group_atoms.len - 1];
+        const from = file_offset + group_atoms[0].value;
+        macho_file.moveTowardsEnd(from, from + group.shift, last.value + last.size - group_atoms[0].value) catch |err|
+            return comp.link_diags.fail("failed to make space for thunks: {t}", .{err});
+        for (group_atoms) |atom| atom.value += group.shift;
+    }
+
+    // `isNear` left enough room for the thunks between a call and its target, unless there is
+    // something unusual, such as a single function with more than all other calls reach.
+    for (groups.items) |group| {
+        const thunk = macho_file.getThunk(group.thunk);
+        for (atoms.items[group.start..group.end]) |atom| {
+            for (atom.getRelocs(macho_file)) |rel| {
+                if (rel.type != .branch) continue;
+                const source = atom.value + rel.offset - atom.off;
+                const target_ref = rel.getTargetSymbolRef(atom.*, macho_file);
+                const reaches = if (thunk.symbols.getIndex(target_ref) != null)
+                    thunk.value + thunk.size() - source <= max_distance
+                else
+                    isReachable(atom, rel, macho_file);
+                if (!reaches) return comp.link_diags.fail(
+                    "a call in {s} does not reach {s}: calls reach {d} MiB, the code has {d} MiB",
+                    .{
+                        atom.getName(macho_file),
+                        target_ref.getSymbol(macho_file).?.getName(macho_file),
+                        max_distance / (1024 * 1024),
+                        needed_size / (1024 * 1024),
+                    },
+                );
+            }
+        }
+    }
+}
+
+/// Whether the call reaches its target even if thunks come between them.
+fn isNear(atom: *const Atom, rel: Relocation, macho_file: *MachO) bool {
+    const target = rel.getTargetSymbol(atom.*, macho_file);
+    if (target.getSectionFlags().stubs or target.getSectionFlags().objc_stubs) return false;
+    const target_atom = target.getAtom(macho_file) orelse return false;
+    if (target_atom.out_n_sect != atom.out_n_sect) return false;
+    const source = atom.value + rel.offset - atom.off;
+    const destination = target_atom.value + target.value;
+    const distance = if (source < destination) destination - source else source - destination;
+    return distance < max_allowed_distance;
+}
+
+/// Moves a part of the file. The two places may overlap.
+fn moveTowardsEnd(self: *MachO, old_offset: u64, new_offset: u64, size: u64) !void {
+    assert(new_offset >= old_offset);
+    const comp = self.base.comp;
+    const file = self.base.file.?;
+    const buffer = try comp.gpa.alloc(u8, @intCast(@min(size, 1024 * 1024)));
+    defer comp.gpa.free(buffer);
+    var left = size;
+    while (left > 0) {
+        const chunk = buffer[0..@intCast(@min(left, buffer.len))];
+        left -= chunk.len;
+        const amt = try file.readPositionalAll(comp.io, chunk, old_offset + left);
+        if (amt != chunk.len) return error.UnexpectedEndOfFile;
+        try self.pwriteAll(chunk, new_offset + left);
+    }
 }
 
 fn advanceSection(sect: *macho.section_64, adv_size: u64, alignment: Atom.Alignment) u64 {
