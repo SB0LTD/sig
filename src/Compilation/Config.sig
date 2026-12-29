@@ -629,7 +629,8 @@ pub fn resolve(options: Options) ResolveError!Config {
         };
     };
 
-    const backend_supports_error_tracing = target_util.backendSupportsFeature(backend, .error_return_trace);
+    const backend_supports_error_tracing = target_util.backendSupportsFeature(backend, .error_return_trace) and
+        !target_util.lacksOptimizer(target, backend, .error_return_trace);
 
     const root_error_tracing = b: {
         if (options.root_error_tracing) |x| break :b x;

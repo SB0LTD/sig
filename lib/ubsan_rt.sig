@@ -657,9 +657,8 @@ fn exportHandlerWithAbort(
 }
 
 const can_build_ubsan = switch (builtin.zig_backend) {
-    .stage2_loongarch,
-    .stage2_powerpc,
-    => false,
+    .stage2_loongarch => builtin.cpu.arch != .loongarch32,
+    .stage2_powerpc => false,
     else => true,
 };
 

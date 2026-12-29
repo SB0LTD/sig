@@ -4279,8 +4279,9 @@ pub const Feature = enum {
 };
 
 pub fn backendSupportsFeature(zcu: *const Zcu, comptime feature: Feature) bool {
-    const backend = std.sig.compilerBackend(&zcu.root_mod.resolved_target.result, zcu.comp.config.use_llvm);
-    return target_util.backendSupportsFeature(backend, feature);
+    const target = &zcu.root_mod.resolved_target.result;
+    const backend = std.sig.compilerBackend(target, zcu.comp.config.use_llvm);
+    return target_util.backendSupportsFeature(backend, feature) and !target_util.lacksOptimizer(target, backend, feature);
 }
 
 pub const AtomicPtrAlignmentError = error{
