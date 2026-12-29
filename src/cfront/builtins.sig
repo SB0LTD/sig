@@ -364,7 +364,7 @@ fn own(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Error
         var v = (try l.expr(args[0])).v;
         // Narrow ones: extended with zeros whatever the sign says.
         if (from.ty.size() < 4) v = try l.conv(.zext, .i32, from.ty, v);
-        if (from.bits < t.bits() and from.signed) v = try l.binc(.@"and", t, v, (@as(i64, 1) << @intCast(from.bits)) - 1);
+        if (from.bits < t.bits() and from.signed) v = try l.binc(.@"and", t, v, (@as(i64, 1) << @intCast(from.bits)) -% 1);
         const r = switch (which) {
             0 => try l.binc(.sub, t, try leading(l, t, v), t.bits() - from.bits),
             1 => try l.un(.ctz, t, v),

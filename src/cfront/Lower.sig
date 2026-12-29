@@ -2421,7 +2421,7 @@ pub fn set(l: *Lower, x: LVal, v: Value) Error!Value {
     if (b.unit != .void) {
         const u = b.unit;
         const n = u.bits();
-        const mask: i64 = if (b.width >= 64) -1 else (@as(i64, 1) << @intCast(b.width)) - 1;
+        const mask: i64 = if (b.width >= 64) -1 else (@as(i64, 1) << @intCast(b.width)) -% 1;
         const nv = try l.resize(v.v, i, u);
         if (b.width == n) {
             try l.store(u, x.ref, nv, vol);
