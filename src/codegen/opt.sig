@@ -602,8 +602,23 @@ pub const Flat = struct {
     n: usize = 0,
     off: [max]u32 = undefined,
     ty: [max]Ty = undefined,
+    /// The upper halves of integers of 12 bytes: 64 bits as values, whose upper 32 repeat the sign
+    /// or are zero, and only 32 in memory.
+    half: u8 = 0,
+    /// Those of them that have a sign.
+    signed: u8 = 0,
     const max = 8;
 
+    /// What part `k` is in memory.
+    pub fn stored(x: *const Flat, k: usize) Ty {
+        return if (x.isHalf(k)) .i32 else x.ty[k];
+    }
+    fn isHalf(x: *const Flat, k: usize) bool {
+        return (x.half >> @intCast(k)) & 1 != 0;
+    }
+    fn isSigned(x: *const Flat, k: usize) bool {
+        return (x.signed >> @intCast(k)) & 1 != 0;
+    }
     fn add(x: *Flat, off: u64, ty: Ty) bool {
         if (x.n == max) return false;
         x.off[x.n] = @intCast(off);
@@ -746,11 +761,13 @@ pub const Build = struct {
     }
     /// The address of new memory of its own.
     fn fresh(b: *Build, size: u64, al: InternPool.Alignment) Error!V {
-        if (al.toLog2Units() <= 7) return b.slotAddr(try b.slotFor(size, al));
+        // The library takes large integers in pieces of 64 bits; their types may end earlier.
+        const room = if (b.ptr == .i32 and size > 8) std.mem.alignForward(u64, size, 8) else size;
+        if (al.toLog2Units() <= 7) return b.slotAddr(try b.slotFor(room, al));
         // More than frames promise: round up inside a larger one.
         const n: i64 = @intCast(al.toByteUnits().?);
         if (n > 1 << 16) return no("alignment");
-        const p = try b.slotAddr(try b.slotFor(size + @as(u64, @intCast(n)), .@"16"));
+        const p = try b.slotAddr(try b.slotFor(room + @as(u64, @intCast(n)), .@"16"));
         return b.imm(.@"and", b.ptr, try b.imm(.add, b.ptr, p, n - 1), -n);
     }
     fn slotAddr(b: *Build, s: u32) Error!V {
@@ -833,13 +850,22 @@ pub const Build = struct {
     fn wholeInt(b: *Build, ty: Type, off: u64, out: *Flat) bool {
         const size = ty.abiSize(b.cg.pt.zcu);
         if (size == 16) return out.add(off, .i64) and out.add(off + 8, .i64);
+        if (size == 12) {
+            // Where integers have the alignment of a register of 32 bits.
+            if (!out.add(off, .i64) or !out.add(off + 8, .i64)) return false;
+            const bit = @as(u8, 1) << @intCast(out.n - 1);
+            out.half |= bit;
+            if (b.num(ty).signed) out.signed |= bit;
+            return true;
+        }
         const t = Ty.int(if (size > 8) 3 else @intCast(size));
         return t != .void and out.add(off, t);
     }
     fn wide(b: *Build, ty: Type) bool {
         const zcu = b.cg.pt.zcu;
         if (!ty.hasRuntimeBits(zcu)) return false;
-        return ty.abiSize(zcu) == 16 and switch (ty.zigTypeTag(zcu)) {
+        const size = ty.abiSize(zcu);
+        return (size == 16 or size == 12) and switch (ty.zigTypeTag(zcu)) {
             .int, .@"enum" => true,
             .@"struct", .@"union" => ty.containerLayout(zcu) == .@"bitpack",
             else => false,
@@ -1108,18 +1134,7 @@ pub const Build = struct {
                 _ = try b.keep(&.{try b.con(t, 0)});
                 return;
             }
-            const x: u64 = if (t == .f64) @bitCast(val.toFloat(f64, zcu)) else x: {
-                const ty = val.typeOf(zcu);
-                if (!ty.isAbiInt(zcu)) {
-                    if (b.cg.target.cpu.arch.endian() != .little or ty.abiSize(zcu) != 8) return no("constant");
-                    var bytes: [8]u8 = undefined;
-                    val.writeToMemory(zcu, &bytes) catch return no("constant");
-                    break :x std.mem.readInt(u64, &bytes, .little);
-                }
-                var space: Value.BigIntSpace = undefined;
-                const y = val.toBigInt(&space, zcu);
-                break :x if (y.positive) y.toInt(u64) catch return no("constant") else @bitCast(y.toInt(i64) catch return no("constant"));
-            };
+            const x: u64 = if (t == .f64) @bitCast(val.toFloat(f64, zcu)) else try b.bitsOf(val);
             _ = try b.keep(&.{try b.con(t, @bitCast(x))});
             return;
         }
@@ -1128,6 +1143,28 @@ pub const Build = struct {
             .undef => _ = try b.keep(&.{try b.con(t, 0)}),
             else => return no("constant"),
         }
+    }
+    /// The bits of a constant of 8 bytes that is no float.
+    fn bitsOf(b: *Build, val: Value) Error!u64 {
+        const zcu = b.cg.pt.zcu;
+        const ty = val.typeOf(zcu);
+        if (!ty.isAbiInt(zcu)) {
+            if (b.cg.target.cpu.arch.endian() != .little or ty.abiSize(zcu) != 8) return no("constant");
+            var bytes: [8]u8 = undefined;
+            val.writeToMemory(zcu, &bytes) catch return no("constant");
+            return std.mem.readInt(u64, &bytes, .little);
+        }
+        var space: Value.BigIntSpace = undefined;
+        const y = val.toBigInt(&space, zcu);
+        return if (y.positive) y.toInt(u64) catch return no("constant") else @bitCast(y.toInt(i64) catch return no("constant"));
+    }
+    /// The number of a constant integer or enum of type `t`, with its sign.
+    fn numberOf(b: *Build, val: Value, t: Ty) Error!i64 {
+        if (t == .i64 and b.ptr == .i32) return @bitCast(try b.bitsOf(val));
+        return switch (try codegen.lowerValue(b.cg.pt, val, b.cg.target)) {
+            .immediate => |x| ir.signExtend(@bitCast(x), t.bits()),
+            else => no("constant number"),
+        };
     }
     fn pointer(b: *Build, val: Value, off0: i64) Error!V {
         const pt = b.cg.pt;
@@ -1195,10 +1232,13 @@ pub const Build = struct {
     /// Writes a value to memory.
     fn write(b: *Build, ty: Type, p: V, off: i64, x: []const V, vol: bool) Error!void {
         if (b.flat(ty)) |fl| {
-            for (x, fl.off[0..fl.n], fl.ty[0..fl.n]) |v0, o, t0| {
+            for (x, fl.off[0..fl.n], fl.ty[0..fl.n], 0..) |v0, o, t0, k| {
                 var v = v0;
                 var t = t0;
-                if (b.asBits(ty, t, off + o)) {
+                if (fl.isHalf(k)) {
+                    t = .i32;
+                    v = try b.resize(v, .i64, false, .i32);
+                } else if (b.asBits(ty, t, off + o)) {
                     t = Ty.int(t.size());
                     v = try b.conv(.bitcast, t, t0, v);
                 }
@@ -1215,11 +1255,11 @@ pub const Build = struct {
             return b.keep(&.{to});
         };
         var vs: [Flat.max]V = undefined;
-        for (vs[0..fl.n], fl.off[0..fl.n], fl.ty[0..fl.n]) |*v, o, t| {
+        for (vs[0..fl.n], fl.off[0..fl.n], fl.ty[0..fl.n], 0..) |*v, o, t, k| {
             const bits = b.asBits(ty, t, off + o);
-            const it = if (bits) Ty.int(t.size()) else t;
+            const it = if (bits) Ty.int(t.size()) else fl.stored(k);
             v.* = try b.add(.{ .op = .load, .ty = it, .a = p, .imm = off + o, .flags = .{ .@"volatile" = vol } });
-            if (bits) v.* = try b.conv(.bitcast, t, it, v.*);
+            if (bits) v.* = try b.conv(.bitcast, t, it, v.*) else v.* = try b.resize(v.*, it, fl.isSigned(k), t);
         }
         return b.keep(vs[0..fl.n]);
     }
@@ -1264,7 +1304,7 @@ pub const Build = struct {
         const size = b.tySize(ty);
         var r: Pieces = .{};
         if (b.flat(ty)) |fl| {
-            for (fl.off[0..fl.n], fl.ty[0..fl.n]) |o, t| try r.add(ir.Loc.stack(at + o), o, t);
+            for (fl.off[0..fl.n], 0..) |o, k| try r.add(ir.Loc.stack(at + o), o, fl.stored(k));
         } else {
             var o: u32 = 0;
             while (o < size) {
@@ -1327,8 +1367,8 @@ pub const Build = struct {
                 if (p.off != o or p.ty.isSse() != t.isSse() or (t.isSse() and p.ty != t)) break false;
             } else true;
             if (direct) {
-                for (x, out, fl.ty[0..fl.n]) |v, *o, t| {
-                    o.* = v;
+                for (x, out, fl.ty[0..fl.n], 0..) |v, *o, t, k| {
+                    o.* = if (fl.isHalf(k)) try b.resize(v, .i64, false, ps.p[k].ty) else v;
                     if (extend and fl.n == 1 and (t == .i8 or t == .i16)) o.* = try b.resize(v, t, b.num(ty).signed, .i32);
                     // Whole registers there.
                     if (extend and fl.n == 1 and b.cg.arch == .bpf and t.size() < 8 and !t.isSse()) o.* = try b.resize(v, t, b.num(ty).signed, .i64);
@@ -1377,7 +1417,12 @@ pub const Build = struct {
             } else true;
             var r: [Flat.max]V = undefined;
             if (direct) {
-                for (vs, ps.p[0..ps.n], g.ty[0..g.n], r[0..g.n]) |v, p, t, *o| o.* = if (p.ty == t) v else try b.conv(.trunc, t, p.ty, v);
+                for (vs, ps.p[0..ps.n], g.ty[0..g.n], r[0..g.n], 0..) |v, p, t, *o, k| o.* = if (p.ty == t)
+                    v
+                else if (g.isHalf(k))
+                    try b.resize(v, p.ty, g.isSigned(k), t)
+                else
+                    try b.conv(.trunc, t, p.ty, v);
                 return b.keep(r[0..g.n]);
             }
             if (ps.n == 1 and b.oneWord(ty, ps)) {
@@ -1530,10 +1575,7 @@ pub const Build = struct {
         if (n == 0) return b.con(.i8, 0);
         var few: [256]i64 = undefined;
         const xs = if (n <= few.len) few[0..n] else try b.scratch.take(i64, n);
-        for (xs, 0..) |*x, k| x.* = switch (try codegen.lowerValue(b.cg.pt, try b.cg.pt.enumValueFieldIndex(ty, @intCast(k)), b.cg.target)) {
-            .immediate => |y| ir.signExtend(@bitCast(y), t.bits()),
-            else => return no("enum value"),
-        };
+        for (xs, 0..) |*x, k| x.* = try b.numberOf(try b.cg.pt.enumValueFieldIndex(ty, @intCast(k)), t);
         if (!b.num(ty).signed) for (xs) |*x| {
             x.* = ir.zeroExtend(x.*, t.bits());
         };
@@ -2870,7 +2912,8 @@ pub const Build = struct {
             const t = b.f.typeOf(v);
             const known = b.f.insts[v];
             if (inBraces(c) == null and c.len != 0) switch (c[0]) {
-                'i', 'n', 's', 'S', 'X' => {
+                // The letters of processors for their constants too; the assembler knows which ones fit.
+                'i', 'n', 's', 'S', 'X', 'I', 'J', 'K', 'L', 'M', 'N', 'O' => {
                     if (known.op == .iconst) {
                         place.* = .{ .imm = known.imm };
                         continue;
@@ -3490,7 +3533,7 @@ pub const Build = struct {
         if (!to.hasRuntimeBits(zcu)) return b.set(i, &.{});
         const a = b.flat(from);
         const c = b.flat(to);
-        if (a != null and c != null and a.?.n == c.?.n) same: {
+        if (a != null and c != null and a.?.n == c.?.n and a.?.half == c.?.half) same: {
             var r: [Flat.max]V = undefined;
             for (x, a.?.ty[0..x.len], c.?.ty[0..x.len], a.?.off[0..x.len], c.?.off[0..x.len], r[0..x.len]) |v, f1, t, o1, o2, *y| {
                 if (f1.size() != t.size() or o1 != o2) break :same;
@@ -3793,11 +3836,7 @@ pub const Build = struct {
         return true;
     }
     fn constItem(b: *Build, ref: Air.Inst.Ref, t: Ty) Error!i64 {
-        const v = ref.toInterned() orelse return no("switch item");
-        return switch (try codegen.lowerValue(b.cg.pt, .fromInterned(v), b.cg.target)) {
-            .immediate => |x| ir.signExtend(@bitCast(x), t.bits()),
-            else => no("switch item"),
-        };
+        return b.numberOf(.fromInterned(ref.toInterned() orelse return no("switch item")), t);
     }
     fn switchOn(b: *Build, i: Air.Inst.Index, x: []const V, ty: Type) Error!void {
         const sw = b.cg.air.unwrapSwitch(i);
@@ -3905,7 +3944,12 @@ pub const Build = struct {
         const data = cg.air.instructions.items(.data)[@backingInt(i)];
         switch (tag) {
             .arg => {
-                if (b.next_arg == b.nargs) return no("argument place");
+                if (b.next_arg == b.nargs) {
+                    // Nothing says where they are in a naked function: only its assembly knows.
+                    if (zcu.typeToFunc(cg.fn_type).?.cc != .naked) return no("argument place");
+                    try b.set(i, &.{});
+                    return;
+                }
                 try b.set(i, b.args[b.next_arg]);
                 b.next_arg += 1;
             },
