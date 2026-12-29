@@ -11,6 +11,7 @@ const Crc32 = std.hash.crc.@"CRC-32/JAMCRC";
 
 const codegen = @import("../codegen.sig");
 const Compilation = @import("../Compilation.sig");
+const decorate = @import("Coff/decorate.sig");
 const InternPool = @import("../InternPool.sig");
 const link = @import("../link.sig");
 const MappedFile = link.MappedFile;
@@ -2114,7 +2115,9 @@ fn initHeaders(
                     .checksum = 0,
                     .subsystem = subsystem,
                     .dll_flags = .{
-                        .HIGH_ENTROPY_VA = true,
+                        // Nothing written in Sig registers a structured exception handler, but C
+                        // objects may: they come with libc.
+                        .NO_SEH = machine == .I386 and !comp.config.link_libc,
                         .DYNAMIC_BASE = true,
                         .TERMINAL_SERVER_AWARE = true,
                         .NX_COMPAT = true,
@@ -2364,7 +2367,7 @@ pub fn initBuiltins(coff: *Coff) !void {
     const gpa = comp.gpa;
     const target = &comp.root_mod.resolved_target.result;
     if (coff.isImage()) {
-        const si = try coff.globalSymbol(.{ .name = "__ImageBase", .type = .data });
+        const si = try coff.cSymbol("__ImageBase", .data);
         const sym = si.get(coff);
         sym.ni = .wrap(Node.known.header);
     }
@@ -2410,7 +2413,7 @@ pub fn initBuiltins(coff: *Coff) !void {
             // directly to the section data, since once input sections are added
             // as children, they would overwrite that data.
             const start_sym = start_osmi.symbol(coff).get(coff);
-            const list_len_si = try coff.globalSymbol(.{ .name = list.global, .type = .data });
+            const list_len_si = try coff.cSymbol(list.global, .data);
             const list_len_sym = list_len_si.get(coff);
             list_len_sym.setExtra(.{ .size = addr_info.size });
             list_len_sym.ni = .wrap(try start_sym.ni.unwrap().?.addHeaderChildAfter(gpa, &coff.mf, .none, .{
@@ -2969,6 +2972,44 @@ fn getDefinedGlobal(coff: *Coff, name: []const u8) Symbol.Index {
     return .null;
 }
 
+/// `name` as C compilers write it into object files: 32-bit x86 decorates names, by the calling
+/// convention of a function. `fn_type` is null for data and for cdecl functions. The caller frees
+/// the result.
+fn cName(coff: *Coff, name: []const u8, fn_type: ?Type) ![]const u8 {
+    const comp = coff.base.comp;
+    const gpa = comp.gpa;
+    if (comp.root_mod.resolved_target.result.cpu.arch != .x86) return gpa.dupe(u8, name);
+    var kind: decorate.Kind = .cdecl;
+    var bytes: u32 = 0;
+    if (fn_type) |ty| if (comp.zcu.?.typeToFunc(ty)) |info| {
+        kind = switch (info.cc) {
+            .x86_stdcall => .stdcall,
+            .x86_fastcall => .fastcall,
+            else => .cdecl,
+        };
+        if (info.is_var_args) kind = .cdecl;
+        if (kind != .cdecl) for (info.param_types.get(&comp.zcu.?.intern_pool)) |param| {
+            bytes += @intCast(std.mem.alignForward(u64, Type.fromInterned(param).abiSize(comp.zcu.?), 4));
+        };
+    };
+    const buf = try gpa.alloc(u8, decorate.capacity(name.len));
+    defer gpa.free(buf);
+    return gpa.dupe(u8, decorate.write(buf, name, kind, bytes));
+}
+
+/// The symbol of a C function (cdecl) or of C data, such as those of compiler_rt.
+pub fn cSymbol(coff: *Coff, name: []const u8, @"type": Symbol.Type) !Symbol.Index {
+    const full = try coff.cName(name, null);
+    defer coff.base.comp.gpa.free(full);
+    return coff.globalSymbol(.{ .name = full, .type = @"type" });
+}
+
+fn getDefinedCSymbol(coff: *Coff, name: []const u8) !Symbol.Index {
+    const full = try coff.cName(name, null);
+    defer coff.base.comp.gpa.free(full);
+    return coff.getDefinedGlobal(full);
+}
+
 pub fn globalSymbol(coff: *Coff, opts: struct {
     name: []const u8,
     lib_name: ?[]const u8 = null,
@@ -3059,13 +3100,21 @@ pub fn navSymbol(coff: *Coff, nav_index: InternPool.Nav.Index) link.Error!link.F
     const zcu = coff.base.comp.zcu.?;
     const ip = &zcu.intern_pool;
     const nav = ip.getNav(nav_index);
-    if (nav.getExtern(ip)) |@"extern"| return @bitCast(try coff.globalSymbol(.{
-        .name = @"extern".name.toSlice(ip),
-        .lib_name = @"extern".lib_name.toSlice(ip),
-        // TODO: Threadlocal as well?
-        .type = if (ip.isFunctionType(nav.resolved.?.type)) .code else .data,
-        .dll_storage_class = if (@"extern".is_dll_import) .dllimport else .default,
-    }));
+    if (nav.getExtern(ip)) |@"extern"| {
+        const is_function = ip.isFunctionType(nav.resolved.?.type);
+        const name = try coff.cName(
+            @"extern".name.toSlice(ip),
+            if (is_function) .fromInterned(nav.resolved.?.type) else null,
+        );
+        defer coff.base.comp.gpa.free(name);
+        return @bitCast(try coff.globalSymbol(.{
+            .name = name,
+            .lib_name = @"extern".lib_name.toSlice(ip),
+            // TODO: Threadlocal as well?
+            .type = if (is_function) .code else .data,
+            .dll_storage_class = if (@"extern".is_dll_import) .dllimport else .default,
+        }));
+    }
     const nmi = try coff.navMapIndex(zcu, nav_index);
     return @bitCast(nmi.symbol(coff));
 }
@@ -6112,7 +6161,10 @@ fn flushSectionAlignments(coff: *Coff) void {
 
 /// Windows aligns the memory of a thread's variables as the TLS directory says.
 fn flushTlsAlignment(coff: *Coff) void {
-    const directory_si = coff.getDefinedGlobal("_tls_used").unwrap() orelse return;
+    const directory_si = coff.getDefinedGlobal(
+        // The decorated name, see `cName`.
+        if (coff.targetLoad(&coff.headerPtr().machine) == .I386) "__tls_used" else "_tls_used",
+    ).unwrap() orelse return;
     const template_si = coff.pseudo_section_table.get(.@".tls") orelse return;
     const sym = directory_si.get(coff);
     const ni = sym.ni.unwrap() orelse return;
@@ -6741,7 +6793,13 @@ fn flushGlobal(coff: *Coff, gmi: Node.GlobalMapIndex) !bool {
             switch (gmi.libName(coff)) {
                 .explicit => |lib_name| break :import .{
                     .lib_name = lib_name,
-                    .name = name.toOptional(),
+                    .name = if (coff.targetLoad(&coff.headerPtr().machine) == .I386) plain: {
+                        // The string is moved when the table grows, so take a copy first.
+                        const plain = try gpa.dupe(u8, decorate.undecorate(name.toSlice(coff)));
+                        defer gpa.free(plain);
+                        try coff.ensureUnusedStringCapacity(plain.len);
+                        break :plain coff.getOrPutStringAssumeCapacity(plain).toOptional();
+                    } else name.toOptional(),
                     .ordinal_hint = 0,
                     .kind = if (sym.flags.type == .code) .thunk else .iat_ptr,
                 },
@@ -6951,6 +7009,24 @@ fn flushGlobal(coff: *Coff, gmi: Node.GlobalMapIndex) !bool {
                         .{ .AMD64 = .REL32 },
                     );
                 },
+                .I386 => {
+                    // jmp dword ptr [address]
+                    const init = [_]u8{ 0xff, 0x25, 0x00, 0x00, 0x00, 0x00 };
+                    const ni = try parent_sym.ni.unwrap().?.addFloatingChild(gpa, &coff.mf, .{
+                        .alignment = alignment,
+                        .size = alignment.forward(init.len),
+                    });
+                    @memcpy(ni.slice(&coff.mf)[0..init.len], &init);
+                    sym.ni = .wrap(ni);
+                    sym.extra.size = init.len;
+                    try coff.addReloc(
+                        si,
+                        init.len - 4,
+                        gop.value_ptr.import_address_table_si,
+                        .{ .known = iat_offset },
+                        .{ .I386 = .DIR32 },
+                    );
+                },
                 .ARM64 => {
                     const init = [_]u32{
                         std.mem.nativeToLittle(u32, 0x9000_0010), // adrp x16, 0
@@ -7011,9 +7087,14 @@ fn flushSpecialSymbol(coff: *Coff, pending: SpecialSymbol) !SpecialSymbol {
 
             const entry_si = for (entries) |entry| {
                 if (entry[0]) |required_name|
-                    if (coff.getDefinedGlobal(required_name) == .null) continue;
+                    if (try coff.getDefinedCSymbol(required_name) == .null) continue;
 
-                break try coff.globalSymbol(.{ .name = entry[1], .type = .code });
+                // 32-bit x86: the entry of a library is stdcall with three parameters.
+                if (machine == .I386 and !coff.isExe()) break try coff.globalSymbol(.{
+                    .name = if (target.abi.isGnu()) "_DllMainCRTStartup@12" else "__DllMainCRTStartup@12",
+                    .type = .code,
+                });
+                break try coff.cSymbol(entry[1], .code);
             } else .null;
 
             if (entry_si != .null) {
@@ -7055,7 +7136,7 @@ fn flushSpecialSymbol(coff: *Coff, pending: SpecialSymbol) !SpecialSymbol {
             break :next .tls;
         },
         .tls => {
-            if (coff.getDefinedGlobal("_tls_used").unwrap()) |tls_used_si| {
+            if ((try coff.getDefinedCSymbol("_tls_used")).unwrap()) |tls_used_si| {
                 log.debug("tlsDir({d})", .{tls_used_si});
 
                 const tls_directory = coff.dataDirectoryPtr(.TLS);
@@ -7771,7 +7852,14 @@ fn updateExportInner(
     }
 
     // TODO: add an errMsg if this conflicts with an existing symbol
-    const export_si = try coff.globalSymbol(.{ .name = name });
+    const export_type: Type = switch (exp.exported) {
+        .nav => |nav| .fromInterned(ip.getNav(nav).resolved.?.type),
+        .uav => |uav| .fromInterned(ip.typeOf(uav)),
+    };
+    // The export table below has the undecorated name.
+    const symbol_name = try coff.cName(name, export_type);
+    defer gpa.free(symbol_name);
+    const export_si = try coff.globalSymbol(.{ .name = symbol_name });
     const export_sym = export_si.get(coff);
     export_sym.ni = .wrap(exported_ni);
     export_sym.rva = exported_sym.rva;
@@ -8132,4 +8220,8 @@ fn printNode(
             });
         try w.writeByte('\n');
     }
+}
+
+test {
+    _ = decorate;
 }
