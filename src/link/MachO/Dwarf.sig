@@ -2,12 +2,14 @@ debug_info: []u8 = &[0]u8{},
 debug_abbrev: []u8 = &[0]u8{},
 debug_str: []u8 = &[0]u8{},
 debug_str_offsets: []u8 = &[0]u8{},
+debug_line_str: []u8 = &[0]u8{},
 
 pub fn deinit(dwarf: *Dwarf, allocator: Allocator) void {
     allocator.free(dwarf.debug_info);
     allocator.free(dwarf.debug_abbrev);
     allocator.free(dwarf.debug_str);
     allocator.free(dwarf.debug_str_offsets);
+    allocator.free(dwarf.debug_line_str);
 }
 
 /// Pulls an offset into __debug_str section from a __debug_str_offs section.
@@ -74,24 +76,6 @@ pub const InfoReader = struct {
         };
     }
 
-    pub fn seekToDie(p: *InfoReader, code: Code, cuh: CompileUnitHeader, abbrev_reader: *AbbrevReader) !void {
-        const cuh_length = math.cast(usize, cuh.length) orelse return error.Overflow;
-        const end_pos = p.pos + switch (cuh.format) {
-            .dwarf32 => @as(usize, 4),
-            .dwarf64 => 12,
-        } + cuh_length;
-        while (p.pos < end_pos) {
-            const di_code = try p.readUleb128(u64);
-            if (di_code == 0) return error.UnexpectedEndOfFile;
-            if (di_code == code) return;
-
-            while (try abbrev_reader.readAttr()) |attr| {
-                try p.skip(attr.form, cuh);
-            }
-        }
-        return error.UnexpectedEndOfFile;
-    }
-
     /// When skipping attributes, we don't really need to be able to handle them all
     /// since we only ever care about the DW_TAG_compile_unit.
     pub fn skip(p: *InfoReader, form: Form, cuh: CompileUnitHeader) !void {
@@ -138,9 +122,17 @@ pub const InfoReader = struct {
             },
 
             dw.FORM.strp,
+            dw.FORM.line_strp,
             dw.FORM.string,
             => {
                 _ = try p.readString(form, cuh);
+            },
+
+            // The value is in the abbreviation.
+            dw.FORM.implicit_const => {},
+
+            dw.FORM.rnglistx, dw.FORM.loclistx => {
+                _ = try p.readUleb128(u64);
             },
 
             else => if (cuh.version >= 5) switch (form) {
@@ -214,6 +206,12 @@ pub const InfoReader = struct {
                 const off = try p.readOffset(cuh.format);
                 const off_u = math.cast(usize, off) orelse return error.Overflow;
                 return mem.sliceTo(@as([*:0]const u8, @ptrCast(p.ctx.debug_str.ptr + off_u)), 0);
+            },
+            dw.FORM.line_strp => {
+                const off = try p.readOffset(cuh.format);
+                const off_u = math.cast(usize, off) orelse return error.Overflow;
+                if (off_u >= p.ctx.debug_line_str.len) return error.UnexpectedEndOfFile;
+                return mem.sliceTo(@as([*:0]const u8, @ptrCast(p.ctx.debug_line_str.ptr + off_u)), 0);
             },
             dw.FORM.string => {
                 const start = p.pos;
@@ -321,10 +319,21 @@ pub const AbbrevReader = struct {
         };
     }
 
+    /// Finds the declaration with this code. `readAttr` returns its attributes then.
+    pub fn findDecl(p: *AbbrevReader, code: Code) !?AbbrevDecl {
+        while (try p.readDecl()) |decl| {
+            if (decl.code == code) return decl;
+            while (try p.readAttr()) |_| {}
+        }
+        return null;
+    }
+
     pub fn readAttr(p: *AbbrevReader) !?AbbrevAttr {
         const pos = p.pos;
         const at = try p.readUleb128(At);
         const form = try p.readUleb128(Form);
+        // Comes with its value.
+        if (form == dw.FORM.implicit_const) _ = try p.readIleb128(i64);
         return if (at == 0 and form == 0) null else .{
             .at = at,
             .form = form,
@@ -345,6 +354,10 @@ pub const AbbrevReader = struct {
         defer p.pos = reader.seek;
 
         return reader.takeLeb128(Type);
+    }
+
+    pub fn readIleb128(p: *AbbrevReader, comptime Type: type) !Type {
+        return p.readUleb128(Type);
     }
 
     pub fn seekTo(p: *AbbrevReader, off: u64) !void {

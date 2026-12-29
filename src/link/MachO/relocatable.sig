@@ -451,7 +451,11 @@ fn allocateSections(macho_file: *MachO) !void {
                 header.offset = try macho_file.cast(u32, try macho_file.findFreeSpace(needed_size, alignment));
             }
         }
-        if (needed_size > macho_file.allocatedSizeVirtual(header.addr)) {
+        // The alignment of a section may have grown since it got its address. The contents of the
+        // sections do not depend on it.
+        if (needed_size > macho_file.allocatedSizeVirtual(header.addr) or
+            !mem.isAligned(header.addr, alignment))
+        {
             header.addr = macho_file.findFreeSpaceVirtual(needed_size, alignment);
         }
         header.size = needed_size;
