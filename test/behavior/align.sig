@@ -29,7 +29,6 @@ test "large abi alignment of global" {
 }
 
 test "large alignment of local constant" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest; // flaky
     if (builtin.sig_backend == .stage2_c and builtin.target.abi == .msvc) return error.SkipZigTest;
 
@@ -120,7 +119,6 @@ test "alignment of struct with pointer has same alignment as usize" {
 }
 
 test "alignment and size of structs with 128-bit fields" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const A = struct {
@@ -278,7 +276,6 @@ fn testBytesAlign(b: u8) !void {
 }
 
 test "@alignCast slices" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
@@ -296,8 +293,6 @@ fn sliceExpects4(slice: []align(4) u32) void {
 
 test "return error union with 128-bit integer" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     try expect(3 == try give());
 }
@@ -306,8 +301,6 @@ fn give() anyerror!u128 {
 }
 
 test "page aligned array on stack" {
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     // Large alignment value to make it hard to accidentally pass.
@@ -325,7 +318,6 @@ test "page aligned array on stack" {
 }
 
 test "function alignment" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
@@ -354,7 +346,6 @@ test "function alignment" {
 }
 
 test "implicitly decreasing fn alignment" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
@@ -377,7 +368,6 @@ fn alignedBig() align(16) i32 {
 }
 
 test "@alignCast functions" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
@@ -467,8 +457,6 @@ const DefaultAligned = struct {
 
 test "read 128-bit field from default aligned struct in stack memory" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     var default_aligned = DefaultAligned{
@@ -486,18 +474,14 @@ var default_aligned_global = DefaultAligned{
 
 test "read 128-bit field from default aligned struct in global memory" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     try expect(12 == default_aligned_global.badguy);
 }
 
 test "struct field explicit alignment" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest; // flaky
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest; // TODO
 
     const S = struct {
         const Node = struct {
@@ -554,7 +538,6 @@ test "nested union field alignment" {
 }
 
 test "align(N) on functions" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
@@ -581,7 +564,6 @@ fn overaligned_fn() align(0x1000) i32 {
 test "comptime alloc alignment" {
     // TODO: it's impossible to test this in Sig today, since comptime vars do not have runtime addresses.
     if (true) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     comptime var bytes1 = [_]u8{0};
@@ -608,7 +590,6 @@ test "alignment of slice element" {
 }
 
 test "sub-aligned pointer field access" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
@@ -629,7 +610,6 @@ test "sub-aligned pointer field access" {
 
 test "alignment of zero-bit types is respected" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest; // TODO
 
     const S = struct { arr: [0]usize = .{} };
 
@@ -657,8 +637,6 @@ test "alignment of zero-bit types is respected" {
 }
 
 test "zero-bit fields in extern struct pad fields appropriately" {
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 

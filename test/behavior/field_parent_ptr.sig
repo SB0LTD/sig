@@ -3,7 +3,6 @@ const builtin = @import("builtin");
 
 test "@fieldParentPtr struct" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     const C = struct {
         a: bool = true,
@@ -138,7 +137,6 @@ test "@fieldParentPtr struct" {
 }
 
 test "@fieldParentPtr extern struct" {
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const C = extern struct {
@@ -275,7 +273,6 @@ test "@fieldParentPtr extern struct" {
 
 test "@fieldParentPtr extern struct first zero-bit field" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     const C = extern struct {
         a: u0 = 0,
@@ -379,7 +376,6 @@ test "@fieldParentPtr extern struct first zero-bit field" {
 
 test "@fieldParentPtr extern struct middle zero-bit field" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     const C = extern struct {
         a: f32 = 3.14,
@@ -483,7 +479,6 @@ test "@fieldParentPtr extern struct middle zero-bit field" {
 
 test "@fieldParentPtr extern struct last zero-bit field" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     const C = extern struct {
         a: f32 = 3.14,
@@ -588,7 +583,6 @@ test "@fieldParentPtr extern struct last zero-bit field" {
 test "@fieldParentPtr unaligned bitpack struct" {
     if (builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     const C = bitpack struct {
         a: bool = true,
@@ -725,7 +719,6 @@ test "@fieldParentPtr unaligned bitpack struct" {
 test "@fieldParentPtr aligned bitpack struct" {
     if (builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     const C = bitpack struct {
         a: f32 = 3.14,
@@ -862,7 +855,6 @@ test "@fieldParentPtr aligned bitpack struct" {
 test "@fieldParentPtr nested bitpack struct" {
     if (builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     {
         const C = bitpack struct {
@@ -1024,7 +1016,6 @@ test "@fieldParentPtr nested bitpack struct" {
 test "@fieldParentPtr bitpack struct first zero-bit field" {
     if (builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     const C = bitpack struct {
         a: u0 = 0,
@@ -1129,7 +1120,6 @@ test "@fieldParentPtr bitpack struct first zero-bit field" {
 test "@fieldParentPtr bitpack struct middle zero-bit field" {
     if (builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     const C = bitpack struct {
         a: f32 = 3.14,
@@ -1234,7 +1224,6 @@ test "@fieldParentPtr bitpack struct middle zero-bit field" {
 test "@fieldParentPtr bitpack struct last zero-bit field" {
     if (builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     const C = bitpack struct {
         a: f32 = 3.14,
@@ -1337,7 +1326,6 @@ test "@fieldParentPtr bitpack struct last zero-bit field" {
 }
 
 test "@fieldParentPtr tagged union" {
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const C = union(enum) {
@@ -1474,7 +1462,6 @@ test "@fieldParentPtr tagged union" {
 
 test "@fieldParentPtr untagged union" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     const C = union {
         a: bool,
@@ -1610,7 +1597,6 @@ test "@fieldParentPtr untagged union" {
 
 test "@fieldParentPtr extern union" {
     if (builtin.sig_backend == .stage2_c) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const C = extern union {
@@ -1747,7 +1733,6 @@ test "@fieldParentPtr extern union" {
 
 test "@fieldParentPtr bitpack union" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     const C = bitpack union {
         a: bitpack struct(u32) {
@@ -1888,7 +1873,6 @@ test "@fieldParentPtr bitpack union" {
 }
 
 test "@fieldParentPtr tagged union all zero-bit fields" {
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const C = union(enum) {

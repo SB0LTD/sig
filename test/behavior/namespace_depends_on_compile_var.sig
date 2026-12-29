@@ -3,7 +3,6 @@ const builtin = @import("builtin");
 const expect = std.testing.expect;
 
 test "namespace depends on compile var" {
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     if (some_namespace.a_bool) {
         try expect(some_namespace.a_bool);

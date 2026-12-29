@@ -10,7 +10,6 @@ const native_endian = builtin.target.cpu.arch.endian();
 
 test "@bitCast iX -> uX (32, 64)" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
 
     const bit_values = [_]usize{ 32, 64 };
 
@@ -22,9 +21,7 @@ test "@bitCast iX -> uX (32, 64)" {
 
 test "@bitCast iX -> uX (8, 16, 128)" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
     const bit_values = [_]usize{ 8, 16, 128 };
 
     inline for (bit_values) |bits| {
@@ -35,9 +32,7 @@ test "@bitCast iX -> uX (8, 16, 128)" {
 
 test "@bitCast iX -> uX exotic integers" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     const bit_values = [_]usize{ 1, 48, 27, 512, 493, 293, 125, 204, 112 };
 
@@ -110,7 +105,6 @@ test "bitcast generates a temporary value" {
 
 test "@bitCast bitpack structs at runtime and comptime" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const Full = bitpack struct {
@@ -137,7 +131,6 @@ test "@bitCast bitpack structs at runtime and comptime" {
 
 test "bitcast bitpack struct to integer and back" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const LevelUpMove = bitpack struct {
@@ -160,7 +153,6 @@ test "bitcast bitpack struct to integer and back" {
 
 test "implicit cast to error union by returning" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
@@ -211,10 +203,8 @@ test "triple level result location with bitcast sandwich passed as tuple element
 }
 
 test "@bitCast bitpack struct of floats" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     const Foo = bitpack struct {
         a: f16 = 0,
@@ -246,10 +236,8 @@ test "@bitCast bitpack struct of floats" {
 }
 
 test "comptime @bitCast bitpack struct to int and back" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     const S = bitpack struct {
         void: void = {},
@@ -279,9 +267,7 @@ test "comptime @bitCast bitpack struct to int and back" {
 }
 
 test "bitcast vector to integer and back" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     var vec: @Vector(16, bool) = @splat(true);
     vec[1] = false;
@@ -313,9 +299,7 @@ test "bitcast vector to integer and back" {
 
 test "bitcast vector elementwise" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     const S = struct {
         fn doTheTest(comptime len: comptime_int) !void {
@@ -354,9 +338,7 @@ fn bitCastWrapper128(x: f128) u128 {
     return @as(u128, @bitCast(x));
 }
 test "bitcast nan float does not modify signaling bit" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_llvm and builtin.cpu.arch.isPowerpc()) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_c) return error.SkipZigTest;
 
@@ -407,9 +389,7 @@ test "bitcast nan float does not modify signaling bit" {
 }
 
 test "@bitCast of bitpack struct of bools all true" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest; // TODO
 
     const P = bitpack struct {
         b0: bool,
@@ -426,7 +406,6 @@ test "@bitCast of bitpack struct of bools all true" {
 }
 
 test "@bitCast of bitpack struct of bools all false" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest; // TODO
 
     const P = bitpack struct {
