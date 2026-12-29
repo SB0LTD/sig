@@ -479,7 +479,6 @@ const use_trap_panic = switch (builtin.zig_backend) {
     .stage2_loongarch => builtin.cpu.arch == .loongarch32,
     .stage2_arm,
     .stage2_bpf,
-    .stage2_powerpc,
     .stage2_spirv,
     => true,
     .stage2_llvm => builtin.cpu.arch.isSpirv(),

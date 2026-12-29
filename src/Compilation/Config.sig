@@ -550,8 +550,8 @@ pub fn resolve(options: Options) ResolveError!Config {
 
         // Legacy ELF linker does not support LoongArch
         if (target.cpu.arch.isLoongarch() and target.ofmt == .elf) break :b true;
-        // nor 32-bit x86, nor 32-bit ARM, nor s390x.
-        if ((target.cpu.arch == .x86 or target.cpu.arch == .s390x or target.cpu.arch.isArm()) and target.ofmt == .elf) break :b true;
+        // nor 32-bit x86, nor 32-bit ARM, nor s390x, nor PowerPC.
+        if ((target.cpu.arch == .x86 or target.cpu.arch == .s390x or target.cpu.arch.isPowerpc() or target.cpu.arch.isArm()) and target.ofmt == .elf) break :b true;
 
         break :b options.incremental;
     };

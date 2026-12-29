@@ -237,8 +237,9 @@ pub const Env = enum {
             .@"powerpc-linux" => switch (feature) {
                 .stdio_listen,
                 .incremental,
-                .x86_64_backend,
-                .elf_linker,
+                .legalize,
+                .powerpc_backend,
+                .elf2_linker,
                 => true,
                 else => Env.sema.supports(feature),
             },

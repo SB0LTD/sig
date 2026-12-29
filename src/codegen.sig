@@ -36,7 +36,7 @@ fn devFeatureForBackend(backend: std.lang.CompilerBackend) dev.Feature {
         .stage2_c => .c_backend,
         .stage2_llvm => .llvm_backend,
         .stage2_loongarch => .loongarch_backend,
-        .stage2_powerpc => unreachable,
+        .stage2_powerpc => .powerpc_backend,
         .stage2_riscv64 => .riscv64_backend,
         .stage2_s390x => .s390x_backend,
         .stage2_sparc64 => .sparc64_backend,
@@ -58,7 +58,7 @@ fn importBackend(comptime backend: std.lang.CompilerBackend) type {
         .stage2_c => @import("codegen/c.sig"),
         .stage2_llvm => @import("codegen/llvm.sig"),
         .stage2_loongarch => loongarch,
-        .stage2_powerpc => unreachable,
+        .stage2_powerpc => @import("codegen/powerpc.sig"),
         .stage2_riscv64 => @import("codegen/riscv64/CodeGen.sig"),
         .stage2_s390x => @import("codegen/s390x.sig"),
         .stage2_sparc64 => @import("codegen/sparc64/CodeGen.sig"),
@@ -89,6 +89,7 @@ pub fn legalizeFeatures(pt: Zcu.PerThread, nav_index: InternPool.Nav.Index) ?*co
         .stage2_loongarch,
         .stage2_x86,
         .stage2_riscv64,
+        .stage2_powerpc,
         .stage2_s390x,
         .stage2_sparc64,
         .zsf_spork8,
@@ -120,6 +121,7 @@ pub const AnyMir = union {
     arm: if (dev.env.supports(.arm_backend)) @import("codegen/arm/Mir.sig") else noreturn,
     bpf: if (dev.env.supports(.bpf_backend)) @import("codegen/bpf/Mir.sig") else noreturn,
     loongarch: if (dev.env.supports(.loongarch_backend)) @import("codegen/loongarch/Mir.sig") else noreturn,
+    powerpc: if (dev.env.supports(.powerpc_backend)) @import("codegen/powerpc/Mir.sig") else noreturn,
     riscv64: if (dev.env.supports(.riscv64_backend)) @import("codegen/riscv64/Mir.sig") else noreturn,
     s390x: if (dev.env.supports(.s390x_backend)) @import("codegen/s390x/Mir.sig") else noreturn,
     sparc64: if (dev.env.supports(.sparc64_backend)) @import("codegen/sparc64/Mir.sig") else noreturn,
@@ -136,6 +138,7 @@ pub const AnyMir = union {
             .stage2_arm => "arm",
             .stage2_bpf => "bpf",
             .stage2_loongarch => "loongarch",
+            .stage2_powerpc => "powerpc",
             .stage2_riscv64 => "riscv64",
             .stage2_s390x => "s390x",
             .stage2_sparc64 => "sparc64",
@@ -159,6 +162,7 @@ pub const AnyMir = union {
             .stage2_bpf,
             .stage2_loongarch,
             .stage2_riscv64,
+            .stage2_powerpc,
             .stage2_s390x,
             .stage2_sparc64,
             .stage2_x86,
@@ -194,6 +198,7 @@ pub fn generateFunction(
         .stage2_bpf,
         .stage2_loongarch,
         .stage2_riscv64,
+        .stage2_powerpc,
         .stage2_s390x,
         .stage2_sparc64,
         .stage2_x86,
@@ -243,6 +248,7 @@ pub fn emitFunction(
         .stage2_bpf,
         .stage2_loongarch,
         .stage2_riscv64,
+        .stage2_powerpc,
         .stage2_s390x,
         .stage2_sparc64,
         .stage2_x86,
@@ -270,7 +276,7 @@ pub fn generateLazyFunction(
         zcu.getTarget();
     switch (std.sig.compilerBackend(target, zcu.comp.config.use_llvm)) {
         else => unreachable,
-        inline .stage2_arm, .stage2_loongarch, .stage2_riscv64, .stage2_s390x, .stage2_x86, .stage2_x86_64 => |backend| {
+        inline .stage2_arm, .stage2_loongarch, .stage2_powerpc, .stage2_riscv64, .stage2_s390x, .stage2_x86, .stage2_x86_64 => |backend| {
             dev.check(devFeatureForBackend(backend));
             return importBackend(backend).generateLazy(lf, pt, lazy_sym, atom_id, w, debug_output);
         },
