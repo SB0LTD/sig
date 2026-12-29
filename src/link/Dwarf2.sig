@@ -45,6 +45,13 @@ pub const s390x = struct {
     pub const area = 160;
 };
 
+/// The numbers of the registers of PowerPC that are not those of the processor, and of the stack
+/// pointer; floating-point registers begin at 32.
+pub const powerpc = struct {
+    pub const r1 = 1;
+    pub const lr = 65;
+};
+
 const AddressSize = enum(u8) { @"32" = 4, @"64" = 8, _ };
 
 pub const Module = struct {
@@ -1596,6 +1603,13 @@ pub fn init(lf: *link.File, format: DW.Format) Dwarf {
                 .initial_instructions = &.{
                     .{ .def_cfa = .{ .reg = s390x.r15, .off = s390x.area } },
                 },
+            } else if (target.cpu.arch.isPowerpc() and target.ofmt == .elf) .{
+                .code_alignment_factor = 4,
+                .data_alignment_factor = if (target.ptrBitWidth() == 64) -8 else -4,
+                .return_address_register = powerpc.lr,
+                .initial_instructions = comptime &.{
+                    .{ .def_cfa = .{ .reg = powerpc.r1, .off = 0 } },
+                },
             } else .{
                 .code_alignment_factor = undefined,
                 .data_alignment_factor = undefined,
@@ -1613,7 +1627,7 @@ pub fn init(lf: *link.File, format: DW.Format) Dwarf {
         },
         .debug_line = .{
             .header = switch (target.cpu.arch) {
-                .x86_64, .x86, .aarch64, .s390x => .{
+                .x86_64, .x86, .aarch64, .s390x, .powerpc, .powerpcle, .powerpc64, .powerpc64le => .{
                     .minimum_instruction_length = 1,
                     .maximum_operations_per_instruction = 1,
                     .default_is_stmt = true,
@@ -2111,7 +2125,7 @@ pub fn genCie(
                 try df_w.writeByte(@as(u8, DW.CFA.offset) + ip);
                 try df_w.writeUleb128(1);
             },
-            .s390x => {
+            .s390x, .powerpc, .powerpcle, .powerpc64, .powerpc64le => {
                 switch (format) {
                     .eh_frame => try df_w.writeAll("zR\x00"),
                     .debug_frame => try df_w.writeAll("\x00" ++ .{
@@ -2121,7 +2135,7 @@ pub fn genCie(
                 try df_w.writeUleb128(dwarf.frame.header.code_alignment_factor);
                 try df_w.writeSleb128(dwarf.frame.header.data_alignment_factor);
                 // As a byte or as LEB128.
-                try df_w.writeByte(s390x.r14);
+                try df_w.writeByte(if (arch == .s390x) s390x.r14 else powerpc.lr);
                 switch (format) {
                     .eh_frame => {
                         try df_w.writeUleb128(1);
@@ -2131,8 +2145,8 @@ pub fn genCie(
                 }
                 // The return address is still in its register.
                 try df_w.writeByte(DW.CFA.def_cfa);
-                try df_w.writeUleb128(s390x.r15);
-                try df_w.writeUleb128(s390x.area);
+                try df_w.writeUleb128(@as(u8, if (arch == .s390x) s390x.r15 else powerpc.r1));
+                try df_w.writeUleb128(@as(u8, if (arch == .s390x) s390x.area else 0));
             },
         }
         switch (format) {
@@ -2720,7 +2734,7 @@ fn updateGlobalInner(
     }.toSlice(ip));
     const addr: Loc = .{ .addr_sym = .{ .si = si } };
     const loc: Loc = if (nav_threadlocal) switch (arch) {
-        .x86_64, .x86, .s390x => .{ .form_tls_address = &addr },
+        .x86_64, .x86, .s390x, .powerpc, .powerpcle, .powerpc64, .powerpc64le => .{ .form_tls_address = &addr },
         else => unreachable,
     } else addr;
     try dwarf.refType(pt, di_nw, .{ .@"const" = nav_const }, nav_ty);
