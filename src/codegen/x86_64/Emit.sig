@@ -562,7 +562,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                             .dwarf2 => .{ link.File.Dwarf2.Loc, "addrx_sym" },
                             .code_view, .eh_frame, .none => comptime unreachable,
                         };
-                        var loc_buf: [2]DwarfLoc = undefined;
+                        var loc_buf: [3]DwarfLoc = undefined;
                         const loc: DwarfLoc = loc: switch (mir_inst.ops) {
                             else => unreachable,
                             .pseudo_dbg_arg_i_s,
@@ -582,16 +582,11 @@ pub fn emitMir(emit: *Emit) Error!void {
                             } },
                             .pseudo_dbg_arg_fa, .pseudo_dbg_var_fa => {
                                 const reg_off = emit.lower.mir.resolveFrameAddr(mir_inst.data.fa);
-                                break :loc .{ .plus = .{
-                                    reg: {
-                                        loc_buf[0] = .{ .breg = reg_off.reg.dwarfNum() };
-                                        break :reg &loc_buf[0];
-                                    },
-                                    off: {
-                                        loc_buf[1] = .{ .consts = reg_off.off };
-                                        break :off &loc_buf[1];
-                                    },
-                                } };
+                                loc_buf[0] = .{ .breg = reg_off.reg.dwarfNum() };
+                                loc_buf[1] = .{ .consts = reg_off.off };
+                                loc_buf[2] = .{ .plus = .{ &loc_buf[0], &loc_buf[1] } };
+                                // A pointer: the address is the value, not where the value is.
+                                break :loc .{ .stack_value = &loc_buf[2] };
                             },
                             .pseudo_dbg_arg_m, .pseudo_dbg_var_m => {
                                 const mem = emit.lower.mir.resolveMemoryExtra(mir_inst.data.x.payload).decode();
@@ -669,10 +664,8 @@ pub fn emitMir(emit: *Emit) Error!void {
                                 .unsigned => |x| .{ .u = x },
                             } },
                             .pseudo_dbg_arg_i_64, .pseudo_dbg_var_i_64 => .{ .number = .{ .u = mir_inst.data.i64 } },
-                            .pseudo_dbg_arg_fa, .pseudo_dbg_var_fa => loc: {
-                                const reg_off = emit.lower.mir.resolveFrameAddr(mir_inst.data.fa);
-                                break :loc .{ .memory = .{ .reg = reg_off.reg.dwarfNum(), .offset = reg_off.off } };
-                            },
+                            // A pointer to the frame that is not in memory itself: there is no record for it.
+                            .pseudo_dbg_arg_fa, .pseudo_dbg_var_fa => .unknown,
                             .pseudo_dbg_arg_m, .pseudo_dbg_var_m => loc: {
                                 const mem = emit.lower.mir.resolveMemoryExtra(mir_inst.data.x.payload).decode();
                                 break :loc switch (mem.base()) {
