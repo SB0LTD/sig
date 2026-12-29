@@ -76,6 +76,9 @@ fn regName(l: *Lower, loc: u32) Error![]const u8 {
         .arm, .thumb => l.m.fmtText("{c}{d}", .{ @as(u8, if (gp) 'r' else 'd'), x.n }),
         .riscv64, .riscv32 => l.m.fmtText("{c}{d}", .{ @as(u8, if (gp) 'x' else 'f'), x.n }),
         .loongarch64 => l.m.fmtText("${c}{d}", .{ @as(u8, if (gp) 'r' else 'f'), x.n }),
+        .mips, .mipsel, .mips64, .mips64el => if (gp) l.m.fmtText("${d}", .{x.n}) else l.m.fmtText("$f{d}", .{x.n}),
+        // A plain number: the instruction says which kind.
+        .powerpc, .powerpc64, .powerpc64le => l.m.fmtText("{d}", .{x.n}),
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -93,6 +96,8 @@ fn storeText(l: *Lower, loc: u32, size: u32, at: u32, off: u32) Error![]const u8
         .arm, .thumb => m.fmtText("\t{s} {s}, [{s}, #{d}]\n", .{ if (vec) "vstr" else "str", from, to, off }),
         .riscv64, .riscv32 => m.fmtText("\t{s} {s}, {d}({s})\n", .{ if (vec) (if (size == 4) "fsw" else "fsd") else if (m.arch == .riscv64) "sd" else "sw", from, off, to }),
         .loongarch64 => m.fmtText("\t{s} {s}, {s}, {d}\n", .{ if (vec) (if (size == 4) "fst.s" else "fst.d") else "st.d", from, to, off }),
+        .mips, .mipsel, .mips64, .mips64el => m.fmtText("\t{s} {s}, {d}({s})\n", .{ if (vec) (if (size == 4) "swc1" else "sdc1") else if (m.arch.is64()) "sd" else "sw", from, off, to }),
+        .powerpc, .powerpc64, .powerpc64le => m.fmtText("\t{s} {s}, {d}({s})\n", .{ if (vec) (if (size == 4) "stfs" else "stfd") else if (m.arch.is64()) "std" else "stw", from, off, to }),
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -108,6 +113,8 @@ fn moveText(l: *Lower, to: u32, from: u32) Error![]const u8 {
         .arm, .thumb => m.fmtText("\t{s} {s}, {s}\n", .{ if (vec) "vmov.f64" else "mov", a, b }),
         .riscv64, .riscv32 => m.fmtText("\t{s} {s}, {s}\n", .{ if (vec) "fmv.d" else "mv", a, b }),
         .loongarch64 => m.fmtText("\t{s} {s}, {s}\n", .{ if (vec) "fmov.d" else "move", a, b }),
+        .mips, .mipsel, .mips64, .mips64el => m.fmtText("\t{s} {s}, {s}\n", .{ if (vec) "mov.d" else "move", a, b }),
+        .powerpc, .powerpc64, .powerpc64le => m.fmtText("\t{s} {s}, {s}\n", .{ if (vec) "fmr" else "mr", a, b }),
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -120,12 +127,16 @@ fn passing(l: *const Lower, loc: u32) bool {
         .arm, .thumb => n == 12 or n == 14,
         .riscv64, .riscv32 => n == 1 or (n >= 5 and n <= 7),
         .loongarch64 => n == 1 or (n >= 18 and n <= 20),
+        .mips, .mipsel, .mips64, .mips64el => n <= 1 or n == 15 or (n >= 24 and n <= 28) or n == 31,
+        .powerpc, .powerpc64, .powerpc64le => n == 0 or n == 2 or (n >= 11 and n <= 13),
         else => unreachable, // `missing` in cfront.sig refused it
     };
     return switch (l.m.arch) {
         .x86 => n >= 6,
         .riscv64, .riscv32 => n >= 30,
         .loongarch64 => n == 22 or n == 23,
+        .mips, .mipsel, .mips64, .mips64el => n == 8 or n == 10,
+        .powerpc, .powerpc64, .powerpc64le => n == 0,
         else => false,
     };
 }
@@ -139,6 +150,20 @@ fn named(l: *Lower, name0: []const u8) ?Named {
     for ([_][]const u8{ "memory", "cc", "flags", "dirflag", "fpsr", "fpcr", "mxcsr", "redzone", "vl", "vtype", "vxsat", "fflags", "frm", "fcsr" }) |x| if (eql(u8, name, x)) return .nothing;
     if (l.m.arch != .x86_64 and l.m.arch != .aarch64) {
         if (l.m.arch == .loongarch64 and std.mem.startsWith(u8, name, "$fcc")) return .nothing;
+        if (l.m.arch.isMips()) {
+            if (name.len > 0 and name[0] == '$') {
+                const rest = name[1..];
+                if (eql(u8, rest, "hi") or eql(u8, rest, "lo") or std.mem.startsWith(u8, rest, "fcc") or std.mem.startsWith(u8, rest, "ac")) return .nothing;
+            }
+            if (eql(u8, name, "hi") or eql(u8, name, "lo")) return .nothing;
+        }
+        if (l.m.arch.isPpc()) {
+            for ([_][]const u8{ "cr0", "cr1", "cr5", "cr6", "cr7", "ctr", "lr", "xer", "ca", "fpscr", "vscr" }) |x| if (eql(u8, name, x)) return .nothing;
+            // Of the vector registers only those that no function has to give back.
+            if (name.len > 1 and name[0] == 'v') if (std.fmt.parseInt(u32, name[1..], 10)) |n| {
+                return if (n < 20) .nothing else null;
+            } else |_| {};
+        }
         if (machine.isArm32(l.m.arch)) {
             if (eql(u8, name, "fp")) return .{ .loc = Loc.gp(11) };
             // Two single ones in each of the first 16 double ones.
@@ -156,6 +181,8 @@ fn named(l: *Lower, name0: []const u8) ?Named {
         }
         const x = found orelse return null;
         if (x.general != 0) return .{ .loc = Loc.gp(@ctz(x.general)) };
+        // Two registers for one double.
+        if (l.m.abi == .o32 and x.vector != 0) return .{ .loc = Loc.sse(@ctz(x.vector) & ~@as(u32, 1)) };
         if (x.vector != 0) return .{ .loc = Loc.sse(@ctz(x.vector)) };
         if (x.x87 != 0) return .{ .st = @intCast(@ctz(x.x87)) };
         return .nothing;
@@ -203,6 +230,9 @@ fn general(l: *const Lower) u32 {
         .arm, .thumb => 0x067f,
         .riscv64, .riscv32 => 0xffff_fc00,
         .loongarch64 => 0xff03_fff0,
+        // Without s7, and r29 of PowerPC: see `machine.base`.
+        .mips, .mipsel, .mips64, .mips64el => 0x007f_7ffc,
+        .powerpc, .powerpc64, .powerpc64le => 0x5fff_c7f8,
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -214,6 +244,9 @@ fn vectors(l: *const Lower) u32 {
         .arm, .thumb => 0xffff,
         .riscv64, .riscv32 => 0x3fff_ffff,
         .loongarch64 => 0xff3f_ffff,
+        .mips, .mipsel => 0x5555_5055,
+        .mips64, .mips64el => 0xffff_faff,
+        .powerpc, .powerpc64, .powerpc64le => 0xffff_fffe,
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -423,12 +456,17 @@ pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
             .loc => |loc| {
                 const n = @as(Loc, @bitCast(loc)).n;
                 if (State.index(loc) == 0 and n == machine.framePointer(m.arch)) return l.no(node, "asm that overwrites the frame pointer");
+                // The address of the table that symbols are reached through.
+                if (State.index(loc) == 0 and ((m.arch.isMips() and m.arch.is64() and n == 28 and (m.o.pic or m.o.pie)) or (m.arch.isPpc() and m.arch.is64() and n == 2)))
+                    return l.no(node, "asm that overwrites the register with the table of addresses");
                 if (State.index(loc) == 0 and n == switch (m.arch) {
                     .x86_64, .x86 => 4,
                     .aarch64 => 31,
                     .arm, .thumb => 13,
                     .riscv64, .riscv32 => 2,
                     .loongarch64 => @as(u32, 3),
+                    .mips, .mipsel, .mips64, .mips64el => 29,
+                    .powerpc, .powerpc64, .powerpc64le => 1,
                     else => unreachable, // `missing` in cfront.sig refused it
                 }) continue;
                 s.clobber[State.index(loc)] |= State.bit(loc);
@@ -673,7 +711,9 @@ pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
             continue;
         }
         const ty = regType(it.size, State.index(it.reg.?) == 1);
-        const v = if (k) |t| try l.load(ty, t, false) else blk: {
+        // The text stored a whole register.
+        const behind = if (l.isBig() and ty.isInt()) l.word() - ty.size() else 0;
+        const v = if (k) |t| try l.load(ty, Lower.at(t, behind), false) else blk: {
             nret += 1;
             break :blk r[nret - 1];
         };

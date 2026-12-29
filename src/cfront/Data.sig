@@ -120,7 +120,7 @@ fn put(d: *Data, off: u64, qt: QualType, node: Node.Index) Error!void {
         },
         .string_literal_expr => {
             // An array made from a string: cut to its size, or filled with zeros.
-            const s = (m.tree.value_map.get(node) orelse return d.no(node)).toBytes(comp);
+            const s = (try m.literal(node)) orelse return d.no(node);
             const have = if (qt.sizeofOrNull(comp)) |n| @min(n, s.len) else s.len;
             const len: usize = @intCast(have);
             try d.room(off + len);
@@ -129,7 +129,9 @@ fn put(d: *Data, off: u64, qt: QualType, node: Node.Index) Error!void {
         },
         else => {},
     }
-    if (m.tree.value_map.get(node)) |v| if (try m.scalarBytes(v, qt, node)) |b| {
+    if (m.tree.value_map.get(node)) |v| if (try m.scalarBytes(v, qt, node)) |b0| {
+        var b = b0;
+        m.inMemory(&b, qt);
         try d.room(off + b.len);
         @memcpy(d.bytes.items[@intCast(off)..][0..b.len], b.slice());
         return;
@@ -142,9 +144,10 @@ fn put(d: *Data, off: u64, qt: QualType, node: Node.Index) Error!void {
         return d.relocs.append(m.gpa, .{ .off = off, .size = @intCast(size), .name = name, .addend = a.off });
     }
     var buf: [8]u8 = undefined;
-    std.mem.writeInt(i64, &buf, a.off, .little);
     if (size > 8) return d.no(node);
-    @memcpy(d.bytes.items[@intCast(off)..][0..size], buf[0..size]);
+    const big = m.arch.isBig();
+    std.mem.writeInt(i64, &buf, a.off, if (big) .big else .little);
+    @memcpy(d.bytes.items[@intCast(off)..][0..size], if (big) buf[8 - size ..] else buf[0..size]);
 }
 
 fn field(d: *Data, base: u64, f: aro.Type.Record.Field, node: Node.Index) Error!void {
@@ -156,11 +159,13 @@ fn field(d: *Data, base: u64, f: aro.Type.Record.Field, node: Node.Index) Error!
     const b = (try m.scalarBytes(v, f.qt, node)) orelse return d.no(node);
     const at = base * 8 + f.layout.offset_bits;
     try d.room((at + width + 7) / 8);
+    const big = m.arch.isBig();
     for (0..width) |i| {
         const bit = (b.bytes[i / 8] >> @intCast(i % 8)) & 1;
-        const to = at + i;
+        // The first bit of a byte is its highest one there, and of a number too.
+        const to = if (big) at + width - 1 - i else at + i;
         const p = &d.bytes.items[@intCast(to / 8)];
-        const mask = @as(u8, 1) << @intCast(to % 8);
+        const mask = @as(u8, 1) << @intCast(if (big) 7 - to % 8 else to % 8);
         p.* = if (bit != 0) p.* | mask else p.* & ~mask;
     }
 }

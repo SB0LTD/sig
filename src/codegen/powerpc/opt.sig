@@ -295,7 +295,8 @@ pub const Abi = struct {
         const float = ty.isRuntimeFloat();
         // Of a float's bits nothing is extended.
         var r: front.Passed = .{ .extend = !float };
-        if (b.tyAlign(ty).compare(.gte, .@"16")) s.gp = std.mem.alignForward(u32, s.gp, 2);
+        // An integer of 128 bits may begin at any word.
+        if (isAggregate(b, ty) and b.tyAlign(ty).compare(.gte, .@"16")) s.gp = std.mem.alignForward(u32, s.gp, 2);
         var h: Same = .{};
         if (named and h.of(b, ty, 0) and h.n != 0 and h.n <= 8) {
             if (s.fp + h.n <= 13) {

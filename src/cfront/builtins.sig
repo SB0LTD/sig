@@ -12,6 +12,7 @@ const Loc = ir.Loc;
 const Node = aro.Tree.Node;
 const QualType = aro.QualType;
 const Lower = @import("Lower.sig");
+const Module = @import("Module.sig");
 const machine = @import("machine.sig");
 const Error = Lower.Error;
 const Value = Lower.Value;
@@ -268,7 +269,7 @@ fn own(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Error
         const r = try l.lval(args[0]);
         const bytes = try l.addr(r.ref);
         if (name[0] == 'o') return try result(l, qt, bytes, l.ptr);
-        return try result(l, qt, try l.binc(.add, l.ptr, try l.binc(.shl, l.ptr, bytes, 3), if (r.bits) |b| b.shift else 0), l.ptr);
+        return try result(l, qt, try l.binc(.add, l.ptr, try l.binc(.shl, l.ptr, bytes, 3), if (r.bits) |b| (if (l.isBig() and b.unit != .void) b.unit.bits() - b.shift - b.width else b.shift) else 0), l.ptr);
     }
 
     // Stack and frames.
@@ -283,15 +284,19 @@ fn own(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Error
         if (level < 0 or level > 64) return l.no(node, "this level");
         const ret = name[0] == 'r';
         if (ret and level == 0) return .{ .v = try l.add(.{ .op = .frame, .ty = l.ptr, .imm = 0 }) };
+        if (level != 0 and l.m.arch.isMips()) return l.no(node, "the frame of a caller on this processor");
         var p = try l.add(.{ .op = .frame, .ty = l.ptr, .imm = 1 });
         // The frame pointer the caller had and the return address: at the frame pointer and behind
         // it, or, on RISC-V and LoongArch, below it the other way round.
         const w: i64 = l.word();
+        // PowerPC: the word at the stack pointer is the caller's one, and that is where a function
+        // keeps its return address.
+        const link = if (l.m.arch.isPpc() and w == 8) 16 else w;
         const below = machine.isRiscV(l.m.arch) or l.m.arch == .loongarch64;
         for (0..@intCast(level)) |_| p = try l.load(l.ptr, .{ .p = p, .off = if (below) -2 * w else 0 }, false);
-        return .{ .v = if (ret) try l.load(l.ptr, .{ .p = p, .off = if (below) -w else w }, false) else p };
+        return .{ .v = if (ret) try l.load(l.ptr, .{ .p = p, .off = if (below) -w else link }, false) else p };
     }
-    if (eql(u8, name, "dwarf_cfa")) return .{ .v = try l.binc(.add, l.ptr, try l.add(.{ .op = .frame, .ty = l.ptr, .imm = 1 }), l.stackArguments(l.va.on)) };
+    if (eql(u8, name, "dwarf_cfa")) return .{ .v = try l.binc(.add, l.ptr, try l.add(.{ .op = .frame, .ty = l.ptr, .imm = 1 }), if (l.m.arch.isPpc()) 0 else l.stackArguments(l.va.on)) };
     if (eql(u8, name, "eh_return_data_regno")) {
         const n = l.intConst(args[0]) orelse return l.no(node, name);
         if (n != 0 and n != 1) return try number(l, qt, -1);
@@ -315,6 +320,7 @@ fn own(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Error
         const size: u64 = switch (l.m.abi) {
             .sysv => 24,
             .aapcs64 => 32,
+            .ppc32 => 12,
             else => l.word(),
         };
         try l.copy(try listOf(l, args[0]), try listOf(l, args[1]), size);
@@ -515,13 +521,21 @@ fn overflow(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) 
 
 fn floatConstant(l: *Lower, rep: Rep, x: f128) Error!Value {
     var b: [16]u8 = @splat(0);
+    if (std.math.isNan(x) and l.m.oldNan()) switch (rep) {
+        .flt => |t| return .{ .v = try l.floatCon(t, @truncate(Module.quietNan(t.bits()))) },
+        .quad => {
+            std.mem.writeInt(u128, &b, Module.quietNan(128), .little);
+            return .{ .at = .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.number(&b, 16) }) } };
+        },
+        else => {},
+    };
     switch (rep) {
         .flt => |t| return .{ .v = try l.floatCon(t, if (t == .f32) @as(u32, @bitCast(@as(f32, @floatCast(x)))) else @bitCast(@as(f64, @floatCast(x)))) },
         .x87 => std.mem.writeInt(u80, b[0..10], @bitCast(@as(f80, @floatCast(x))), .little),
         .quad => std.mem.writeInt(u128, &b, @bitCast(x), .little),
         else => return error.Unsupported,
     }
-    return .{ .at = .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.constant(&b, 16) }) } };
+    return .{ .at = .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.number(&b, 16) }) } };
 }
 /// The smallest number that is not subnormal.
 fn smallest(rep: Rep) f128 {
@@ -537,12 +551,16 @@ fn magnitude(l: *Lower, rep: Rep, v: Value) Error!Value {
         .x87, .quad => {
             const t = try l.temp(16, 16);
             try l.copy(t, v.at, l.longSize(rep));
-            const top = Lower.at(t, if (rep == .x87) 9 else 15);
+            const top = Lower.at(t, signAt(l, rep));
             try l.store(.i8, top, try l.binc(.@"and", .i8, try l.load(.i8, top, false), 0x7f), false);
             return .{ .at = t };
         },
         else => return error.Unsupported,
     }
+}
+/// Where the sign of a long float is.
+fn signAt(l: *const Lower, rep: Rep) i64 {
+    return if (rep == .x87) 9 else if (l.isBig()) 0 else 15;
 }
 /// The byte with the sign.
 fn signByte(l: *Lower, rep: Rep, v: Value) Error!V {
@@ -552,7 +570,7 @@ fn signByte(l: *Lower, rep: Rep, v: Value) Error!V {
             return l.conv(.trunc, .i8, i, try l.binc(.shr, i, try l.conv(.bitcast, i, t, v.v), t.bits() - 8));
         },
         .half => return l.conv(.trunc, .i8, .i16, try l.binc(.shr, .i16, v.v, 8)),
-        .x87, .quad => return l.load(.i8, Lower.at(v.at, if (rep == .x87) 9 else 15), false),
+        .x87, .quad => return l.load(.i8, Lower.at(v.at, signAt(l, rep)), false),
         else => return error.Unsupported,
     }
 }
@@ -565,10 +583,15 @@ fn floats(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Er
         if (!starts(u8, name, "nan")) return try floatConstant(l, r, std.math.inf(f128));
         if (!starts(u8, name, "nans") or name.len == 3) return try floatConstant(l, r, std.math.nan(f128));
         // Signaling: the bit below the exponent is 0 and another one is 1.
+        if (l.m.oldNan()) switch (r) {
+            .flt => |t| return .{ .v = try l.floatCon(t, if (t == .f32) 0x7fc0_0000 else 0x7ff8_0000_0000_0000) },
+            .quad => return .{ .at = .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.number(&.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x80, 0xff, 0x7f }, 16) }) } },
+            else => {},
+        };
         switch (r) {
             .flt => |t| return .{ .v = try l.floatCon(t, if (t == .f32) 0x7fa0_0000 else 0x7ff4_0000_0000_0000) },
             .x87 => return .{ .at = .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.constant(&.{ 0, 0, 0, 0, 0, 0, 0, 0xa0, 0xff, 0x7f, 0, 0, 0, 0, 0, 0 }, 16) }) } },
-            .quad => return .{ .at = .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.constant(&.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0xff, 0x7f }, 16) }) } },
+            .quad => return .{ .at = .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.number(&.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0xff, 0x7f }, 16) }) } },
             else => return l.no(node, name),
         }
     }
@@ -590,7 +613,7 @@ fn floats(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Er
             },
             .x87, .quad => {
                 const m = (try magnitude(l, r, a)).at;
-                const top = Lower.at(m, if (r == .x87) 9 else 15);
+                const top = Lower.at(m, signAt(l, r));
                 const sign = try l.binc(.@"and", .i8, try signByte(l, r, b), 0x80);
                 try l.store(.i8, top, try l.bin(.@"or", .i8, try l.load(.i8, top, false), sign), false);
                 return .{ .at = m };
@@ -665,6 +688,10 @@ fn floats(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Er
 
 // Variable arguments.
 
+/// `va_list` is an array of one struct.
+fn isArray(abi: cabi.Abi) bool {
+    return abi == .sysv or abi == .ppc32;
+}
 /// Where the `va_list` is. It comes as an argument would: an array as a pointer, the others as
 /// their value, of which the object is wanted.
 fn listOf(l: *Lower, node0: Node.Index) Error!Ref {
@@ -676,14 +703,14 @@ fn listOf(l: *Lower, node0: Node.Index) Error!Ref {
             .array_to_pointer => return (try l.lval(c.operand)).ref,
             .lval_to_rval => {
                 // System V: a parameter of this type is a pointer already.
-                if (l.m.abi == .sysv) break;
+                if (isArray(l.m.abi)) break;
                 return (try l.lval(c.operand)).ref;
             },
             else => break,
         },
         else => break,
     };
-    if (l.m.abi == .sysv and l.repOf(node.qt(l.tree)) == .int) return .{ .p = (try l.expr(node)).v };
+    if (isArray(l.m.abi) and l.repOf(node.qt(l.tree)) == .int) return .{ .p = (try l.expr(node)).v };
     return (try l.lval(node)).ref;
 }
 
@@ -707,6 +734,12 @@ fn vaStart(l: *Lower, node: Node.Index, list: Node.Index) Error!void {
             try l.store(.i64, Lower.at(p, 16), try l.binc(.add, .i64, area, 64 + 128), false);
             try l.store(.i32, Lower.at(p, 24), try l.con(.i32, -8 * (8 - @as(i64, @min(8, va.gp)))), false);
             try l.store(.i32, Lower.at(p, 28), try l.con(.i32, -16 * (8 - @as(i64, @min(8, va.sse)))), false);
+        },
+        .ppc32 => {
+            try l.store(.i8, p, try l.con(.i8, va.gp), false);
+            try l.store(.i8, Lower.at(p, 1), try l.con(.i8, va.sse), false);
+            try l.store(.i32, Lower.at(p, 4), stack, false);
+            try l.store(.i32, Lower.at(p, 8), (try l.slotRef(va.area)).p, false);
         },
         else => try l.store(l.ptr, p, stack, false),
     }
@@ -739,13 +772,46 @@ fn vaArg(l: *Lower, node: Node.Index, list: Node.Index, qt: QualType) Error!Valu
                 for (t.leaves) |x| if (x.size == 16 and x.kind != .int) {
                     alignment = 16;
                 };
-            } else if (!by_ref and t.alignment >= 2 * w) alignment = 2 * w;
+            } else if (!by_ref and t.alignment >= 2 * w and (abi != .elfv2 or t.aggregate)) alignment = 2 * w;
             var cur = try l.load(l.ptr, p, false);
             if (alignment > w) cur = try l.binc(.@"and", l.ptr, try l.binc(.add, l.ptr, cur, alignment - 1), -@as(i64, alignment));
             const size = if (by_ref) w else std.mem.alignForward(u32, t.size, w);
             try l.store(l.ptr, p, try l.binc(.add, l.ptr, cur, size), false);
             if (by_ref) cur = try l.load(l.ptr, .{ .p = cur }, false);
-            return private(l, plain, .{ .p = cur });
+            return private(l, plain, .{ .p = cur, .off = if (l.isBig() and !by_ref) cabi.State.inset(abi, t) else 0 });
+        },
+        // How many registers are used up, and where all of them are.
+        .ppc32 => {
+            const by_ref = pass.kind == .pointer;
+            const float = @as(Loc, @bitCast(pass.parts[0].loc)).kind == .sse;
+            if (float and t.size != 8) return l.no(node, "this type of argument");
+            const n: u32 = if (!float and !by_ref and t.size == 8) 2 else 1;
+            const size: u32 = if (!by_ref and t.size == 8) 8 else 4;
+            const used = Lower.at(p, if (float) 1 else 0);
+            const place = try l.newSlot(4, 4);
+            const regs = try l.newBlock();
+            const mem = try l.newBlock();
+            const end = try l.newBlock();
+            var k = try l.conv(.zext, .i32, .i8, try l.load(.i8, used, false));
+            if (n == 2) k = try l.binc(.@"and", .i32, try l.binc(.add, .i32, k, 1), -2);
+            try l.branch(try l.cmpc(.ule, .i32, k, 8 - n), regs, mem, 0);
+            l.cur = regs;
+            const area = try l.load(.i32, Lower.at(p, 8), false);
+            const off = try l.binc(.shl, .i32, k, if (float) 3 else 2);
+            try l.store(.i32, try l.slotRef(place), try l.binc(.add, .i32, try l.bin(.add, .i32, area, off), if (float) 32 else 0), false);
+            try l.store(.i8, used, try l.conv(.trunc, .i8, .i32, try l.binc(.add, .i32, k, n)), false);
+            try l.enter(end);
+            l.cur = mem;
+            // A pair that did not fit leaves nothing for those behind it.
+            try l.store(.i8, used, try l.con(.i8, 8), false);
+            var next = try l.load(.i32, Lower.at(p, 4), false);
+            if (size == 8) next = try l.binc(.@"and", .i32, try l.binc(.add, .i32, next, 7), -8);
+            try l.store(.i32, try l.slotRef(place), next, false);
+            try l.store(.i32, Lower.at(p, 4), try l.binc(.add, .i32, next, size), false);
+            try l.enter(end);
+            var from = try l.load(.i32, try l.slotRef(place), false);
+            if (by_ref) from = try l.load(.i32, .{ .p = from }, false);
+            return private(l, plain, .{ .p = from, .off = if (by_ref) 0 else cabi.State.inset(abi, t) });
         },
         .sysv => {
             var ng: u32 = 0;
