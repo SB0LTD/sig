@@ -561,6 +561,17 @@ pub fn parse(
                             .{tag},
                         );
 
+                        // Where code and sections end up is known only after both are written, and
+                        // only custom sections are written later than that.
+                        switch (tag) {
+                            .function_offset_i32, .function_offset_i64, .section_offset_i32 => {
+                                if (section == code_section_index or section == data_section_index) {
+                                    return diags.failParse(path, "relocation {t} outside of a custom section", .{tag});
+                                }
+                            },
+                            else => {},
+                        }
+
                         switch (tag) {
                             .memory_addr_leb,
                             .memory_addr_sleb,
@@ -696,7 +707,24 @@ pub fn parse(
                     });
                 } else if (std.mem.eql(u8, section_name, "target_features")) {
                     opt_features, pos = try parseFeatures(wasm, bytes, pos, path);
-                } else if (std.mem.startsWith(u8, section_name, ".debug")) {
+                } else if (std.mem.eql(u8, section_name, "producers")) {
+                    const fields_len, pos = readLeb(u32, bytes, pos);
+                    for (0..fields_len) |_| {
+                        const field_name, pos = readBytes(bytes, pos);
+                        const field = std.meta.stringToEnum(Wasm.Producer.Field, field_name);
+                        const values_len, pos = readLeb(u32, bytes, pos);
+                        for (0..values_len) |_| {
+                            const name, pos = readBytes(bytes, pos);
+                            const producer_version, pos = readBytes(bytes, pos);
+                            try wasm.object_producers.append(gpa, .{
+                                .field = field orelse continue,
+                                .name = try wasm.internString(name),
+                                .version = try wasm.internString(producer_version),
+                                .object_index = object_index,
+                            });
+                        }
+                    }
+                } else if (isLinkedCustomSection(section_name)) {
                     const debug_content = bytes[pos..section_end];
                     pos = section_end;
 
@@ -1466,6 +1494,27 @@ pub fn parse(
         .data_section_index = data_section_index,
         .is_included = inclusion == .must_link,
     };
+}
+
+/// Custom sections whose contents are put one after another into the output. Those left out here are
+/// about the object itself, or are written by the linker.
+fn isLinkedCustomSection(name: []const u8) bool {
+    const own = std.StaticStringMap(void).initComptime(.{
+        .{"name"},
+        .{"producers"},
+        .{"target_features"},
+        .{"build_id"},
+        .{"sourceMappingURL"},
+        .{"external_debug_info"},
+        .{"dylink"},
+        .{"dylink.0"},
+        // What compilers leave for themselves.
+        .{".llvmbc"},
+        .{".llvmcmd"},
+        .{".llvm.lto"},
+    });
+    // The hints for branches count from the first function of the module.
+    return !own.has(name) and !std.mem.startsWith(u8, name, "metadata.code.");
 }
 
 /// A symbol that several objects refer to is as important as the most demanding of them says.

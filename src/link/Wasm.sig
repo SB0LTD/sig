@@ -129,6 +129,9 @@ object_data_imports: std.array_hash_map.Auto(String, ObjectDataImport) = .empty,
 /// Non-synthetic section that can essentially be mem-cpy'd into place after performing relocations.
 object_custom_segments: std.array_hash_map.Auto(ObjectSectionIndex, CustomSegment) = .empty,
 
+/// Which tools and languages the objects name.
+object_producers: std.ArrayList(Producer) = .empty,
+
 /// All comdat information for all objects.
 object_comdats: std.ArrayList(Comdat) = .empty,
 /// A table that maps the relocations to be performed where the key represents
@@ -2403,6 +2406,19 @@ pub const CustomSegment = extern struct {
     section_name: String,
 
     pub const Payload = DataPayload;
+
+    pub fn isDebug(cs: *const CustomSegment, wasm: *const Wasm) bool {
+        return mem.startsWith(u8, cs.section_name.slice(wasm), ".debug");
+    }
+};
+
+pub const Producer = struct {
+    field: Field,
+    name: String,
+    version: String,
+    object_index: ObjectIndex,
+
+    pub const Field = enum { language, @"processed-by", sdk };
 };
 
 /// An index into string_bytes where a wasm expression is found.
@@ -3645,6 +3661,7 @@ pub fn deinit(wasm: *Wasm) void {
     wasm.object_datas.deinit(gpa);
     wasm.object_custom_segments.deinit(gpa);
     wasm.object_init_funcs.deinit(gpa);
+    wasm.object_producers.deinit(gpa);
     wasm.object_comdats.deinit(gpa);
     wasm.object_relocations_table.deinit(gpa);
     wasm.object_comdat_symbols.deinit(gpa);
@@ -4354,9 +4371,8 @@ fn markRelocations(wasm: *Wasm, relocs: ObjectRelocation.IterableSlice) link.Err
             .table_number_leb,
             => try markTable(wasm, pointee.table.chaseWeak(wasm)),
 
-            .section_offset_i32 => {
-                log.warn("TODO: ensure section {d} is included in output", .{pointee.section});
-            },
+            // `Object.parse` refuses these in anything but custom sections, which keep nothing alive.
+            .section_offset_i32 => unreachable,
 
             .memory_addr_leb,
             .memory_addr_sleb,

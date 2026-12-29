@@ -8,6 +8,7 @@ const Zcu = @import("../../Zcu.sig");
 const Alignment = Wasm.Alignment;
 const String = Wasm.String;
 const InternPool = @import("../../InternPool.sig");
+const Compilation = @import("../../Compilation.sig");
 const Mir = @import("../../codegen/wasm/Mir.sig");
 
 const build_options = @import("build_options");
@@ -50,6 +51,15 @@ enum_tag_name_table: std.array_hash_map.Auto(InternPool.Index, u32) = .empty,
 
 code_relocs: std.ArrayList(Relocation) = .empty,
 data_relocs: std.ArrayList(Relocation) = .empty,
+custom_relocs: std.ArrayList(Relocation) = .empty,
+
+/// For each of `Wasm.functions` that comes from an object, where its code is in the code section,
+/// counted from the number of functions. `no_offset` for the others.
+function_offsets: std.ArrayList(u32) = .empty,
+/// Custom sections of objects, in the order in which their names first appear.
+custom_sections: std.array_hash_map.Auto(String, CustomSection) = .empty,
+/// Where in the section of the same name in the output the one of an object begins.
+custom_section_offsets: std.array_hash_map.Auto(Wasm.ObjectSectionIndex, u32) = .empty,
 
 /// For debug purposes only.
 memory_layout_finished: bool = false,
@@ -162,7 +172,19 @@ const SymbolTableOffsets = struct {
     function: u32,
     data: u32,
     global: u32,
+    section: u32,
     table: u32,
+};
+
+const no_offset = std.math.maxInt(u32);
+
+const CustomSection = struct {
+    size: u32,
+    /// Counted among all sections of the output.
+    section_index: u32,
+    /// Range in `custom_relocs`.
+    relocs_off: u32,
+    relocs_len: u32,
 };
 
 const FunctionExportSymbol = struct {
@@ -184,7 +206,8 @@ const Relocation = struct {
     const Pointee = union {
         data: DataSymbolIndex,
         type_index: FuncTypeIndex,
-        section: Wasm.ObjectSectionIndex,
+        /// Index into `custom_sections`.
+        section: u32,
         function: FunctionSymbolIndex,
         global: Wasm.GlobalIndex,
         table: Wasm.TableIndex,
@@ -209,6 +232,10 @@ pub fn clear(f: *Flush) void {
     f.enum_tag_name_table.clearRetainingCapacity();
     f.code_relocs.clearRetainingCapacity();
     f.data_relocs.clearRetainingCapacity();
+    f.custom_relocs.clearRetainingCapacity();
+    f.function_offsets.clearRetainingCapacity();
+    f.custom_sections.clearRetainingCapacity();
+    f.custom_section_offsets.clearRetainingCapacity();
     f.memory_layout_finished = false;
     f.virtual_addrs = undefined;
 }
@@ -230,6 +257,10 @@ pub fn deinit(f: *Flush, gpa: Allocator) void {
     f.enum_tag_name_table.deinit(gpa);
     f.code_relocs.deinit(gpa);
     f.data_relocs.deinit(gpa);
+    f.custom_relocs.deinit(gpa);
+    f.function_offsets.deinit(gpa);
+    f.custom_sections.deinit(gpa);
+    f.custom_section_offsets.deinit(gpa);
     f.* = undefined;
 }
 
@@ -1192,7 +1223,8 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         const header_offset = try reserveVecSectionHeader(gpa, binary_bytes);
         const section_offset = binary_bytes.items.len - uleb128size(@intCast(wasm.functions.count()));
 
-        for (wasm.functions.keys()) |resolution| switch (resolution.unpack(wasm)) {
+        try f.function_offsets.appendNTimes(gpa, no_offset, wasm.functions.entries.len);
+        for (wasm.functions.keys(), f.function_offsets.items) |resolution, *code_offset| switch (resolution.unpack(wasm)) {
             .unresolved => unreachable,
             .__wasm_apply_global_tls_relocs => @panic("TODO lower __wasm_apply_global_tls_relocs"),
             .__wasm_call_ctors => {
@@ -1216,6 +1248,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                 try appendLeb128(gpa, binary_bytes, code.len);
                 const code_start = binary_bytes.items.len;
                 const output_offset: u32 = @intCast(binary_bytes.items.len - section_offset);
+                code_offset.* = output_offset;
                 try binary_bytes.appendSlice(gpa, code);
                 if (is_obj) {
                     try processRelocs(
@@ -1462,6 +1495,9 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         section_index += 1;
     }
 
+    const main_sections_len = binary_bytes.items.len;
+    try emitCustomSections(f, wasm, binary_bytes, &section_index);
+
     if (is_obj) {
         var symbol_table_offsets: SymbolTableOffsets = undefined;
         {
@@ -1509,6 +1545,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                         f.function_export_symbols.entries.len +
                         f.data_imports.entries.len + wasm.datas.entries.len + f.data_exports.entries.len +
                         f.global_imports.entries.len + wasm.globals.entries.len +
+                        f.custom_sections.entries.len +
                         wasm.table_imports.entries.len + wasm.tables.entries.len,
                 );
                 try appendLeb128(gpa, binary_bytes, total_symbols);
@@ -1651,7 +1688,14 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
 
                 // SYMTAB_SECTION
                 {
-                    // TODO not parsed correctly yet
+                    symbol_table_offsets.section = symbol_count;
+                    const flags: Wasm.SymbolFlags = .{ .binding = .local };
+                    for (f.custom_sections.values()) |section| {
+                        try binary_bytes.append(gpa, @backingInt(Object.Symbol.Tag.section));
+                        try appendLeb128(gpa, binary_bytes, flags.toAbiInteger());
+                        try appendLeb128(gpa, binary_bytes, section.section_index);
+                        symbol_count += 1;
+                    }
                 }
 
                 // SYMTAB_TABLE
@@ -1720,36 +1764,55 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             f.data_relocs.items,
             symbol_table_offsets,
         );
+        for (f.custom_sections.keys(), f.custom_sections.values()) |name, section| {
+            if (section.relocs_len == 0) continue;
+            const reloc_name = try gpa.print("reloc.{s}", .{name.slice(wasm)});
+            defer gpa.free(reloc_name);
+            try emitRelocSection(
+                wasm,
+                binary_bytes,
+                section.section_index,
+                reloc_name,
+                f.custom_relocs.items[section.relocs_off..][0..section.relocs_len],
+                symbol_table_offsets,
+            );
+        }
     } else if (comp.config.debug_format != .strip) {
         try emitNameSection(wasm, f.data_segment_groups.items, binary_bytes);
     }
 
     if (comp.config.debug_format != .strip) {
-        // The build id must be computed on the main sections only,
-        // so we have to do it now, before the debug sections.
+        // The build id is about what runs, so that an output has the same one with and without debug
+        // information.
+        const main_sections = binary_bytes.items[0..main_sections_len];
         switch (wasm.base.build_id) {
             .none => {},
             .fast => {
                 var id: [16]u8 = undefined;
-                std.crypto.hash.sha3.TurboShake128(null).hash(binary_bytes.items, &id, .{});
-                var uuid: [36]u8 = undefined;
-                _ = try std.mem.print(&uuid, "{x}-{x}-{x}-{x}-{x}", .{
-                    id[0..4], id[4..6], id[6..8], id[8..10], id[10..],
-                });
-                try emitBuildIdSection(gpa, binary_bytes, &uuid);
+                std.crypto.hash.sha3.TurboShake128(null).hash(main_sections, &id, .{});
+                try emitBuildIdSection(gpa, binary_bytes, &id);
             },
-            .hexstring => |hs| {
-                var buffer: [32 * 2]u8 = undefined;
-                const str = std.mem.print(&buffer, "{x}", .{hs.toSlice()}) catch unreachable;
-                try emitBuildIdSection(gpa, binary_bytes, str);
+            .md5 => {
+                var id: [std.crypto.hash.Md5.digest_length]u8 = undefined;
+                std.crypto.hash.Md5.hash(main_sections, &id, .{});
+                try emitBuildIdSection(gpa, binary_bytes, &id);
             },
-            else => |mode| {
-                var err = try diags.addErrorWithNotes(0);
-                try err.addMsg("build-id '{s}' is not supported for WebAssembly", .{@tagName(mode)});
+            .sha1 => {
+                var id: [std.crypto.hash.Sha1.digest_length]u8 = undefined;
+                std.crypto.hash.Sha1.hash(main_sections, &id, .{});
+                try emitBuildIdSection(gpa, binary_bytes, &id);
             },
+            .uuid => {
+                var id: [16]u8 = undefined;
+                io.random(&id);
+                id[6] = (id[6] & 0x0f) | 0x40; // version 4
+                id[8] = (id[8] & 0x3f) | 0x80; // variant 1
+                try emitBuildIdSection(gpa, binary_bytes, &id);
+            },
+            .hexstring => |hs| try emitBuildIdSection(gpa, binary_bytes, hs.toSlice()),
         }
 
-        try emitProducerSection(gpa, binary_bytes);
+        try emitProducerSection(wasm, binary_bytes);
     }
     // Whoever links or runs the output has to know them, whether or not there is debug information.
     if (is_obj or comp.config.debug_format != .strip) try emitFeaturesSection(gpa, binary_bytes, target);
@@ -1804,6 +1867,191 @@ const VirtualAddrs = struct {
     /// The zero-initialized data at the end of the data, which has no segment in the output.
     bss: ?struct { start: u32, end: u32 },
 };
+
+/// Joins the custom sections of the objects by name. Among them is the debug information of C code,
+/// which refers to offsets in the code section and in other custom sections.
+fn emitCustomSections(f: *Flush, wasm: *Wasm, binary_bytes: *ArrayList(u8), section_index: *u32) !void {
+    const comp = wasm.base.comp;
+    const gpa = comp.gpa;
+    const strip = comp.config.debug_format == .strip;
+    const section_indexes = wasm.object_custom_segments.keys();
+    const segments = wasm.object_custom_segments.values();
+
+    for (wasm.objects.items) |*object| {
+        if (!object.is_included) continue;
+        const range = object.custom_segments;
+        for (section_indexes[range.off..][0..range.len], segments[range.off..][0..range.len]) |i, *segment| {
+            if (strip and segment.isDebug(wasm)) continue;
+            const gop = try f.custom_sections.getOrPut(gpa, segment.section_name);
+            if (!gop.found_existing) gop.value_ptr.* = .{
+                .size = 0,
+                .section_index = undefined,
+                .relocs_off = 0,
+                .relocs_len = 0,
+            };
+            try f.custom_section_offsets.put(gpa, i, gop.value_ptr.size);
+            gop.value_ptr.size += segment.payload.len;
+        }
+    }
+
+    for (f.custom_sections.keys(), f.custom_sections.values()) |name, *section| {
+        section.section_index = section_index.*;
+        section_index.* += 1;
+        section.relocs_off = @intCast(f.custom_relocs.items.len);
+
+        const header_offset = try reserveCustomSectionHeader(gpa, binary_bytes);
+        defer writeCustomSectionHeader(binary_bytes, header_offset);
+        const name_slice = name.slice(wasm);
+        try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(name_slice.len)));
+        try binary_bytes.appendSlice(gpa, name_slice);
+
+        for (section_indexes, segments) |i, *segment| {
+            if (segment.section_name != name) continue;
+            const offset = f.custom_section_offsets.get(i) orelse continue;
+            const start = binary_bytes.items.len;
+            try binary_bytes.appendSlice(gpa, segment.payload.slice(wasm));
+            const relocs = wasm.object_relocations_table.get(i) orelse continue;
+            try relocateCustomSection(f, wasm, name_slice, binary_bytes.items[start..], offset, relocs);
+        }
+        section.relocs_len = @intCast(f.custom_relocs.items.len - section.relocs_off);
+    }
+}
+
+/// `code` is the part of the custom section that comes from one object, and `code_offset` where it
+/// begins. Nothing is kept in the output because debug information describes it. What is not in the
+/// output has a value which no code and no data has.
+fn relocateCustomSection(
+    f: *Flush,
+    wasm: *Wasm,
+    section_name: []const u8,
+    code: []u8,
+    code_offset: u32,
+    relocs: Wasm.ObjectRelocation.Slice,
+) !void {
+    const comp = wasm.base.comp;
+    const gpa = comp.gpa;
+    const is_obj = wasm.base.isRelocatable();
+    // All ones begin a new base address in the older kind of lists.
+    const dead: u64 = if (mem.eql(u8, section_name, ".debug_ranges") or mem.eql(u8, section_name, ".debug_loc"))
+        std.math.maxInt(u64) - 1
+    else
+        std.math.maxInt(u64);
+
+    for (relocs.tags(wasm), relocs.pointees(wasm), relocs.offsets(wasm), relocs.addends(wasm)) |tag, pointee, offset, addend| {
+        // For executables the value, for objects what the symbol is.
+        const Target = struct { value: u64 = 0, pointee: Relocation.Pointee = undefined };
+        const target: ?Target, const out_tag: Object.RelocationType = switch (tag) {
+            .function_offset_i32,
+            .function_offset_i64,
+            .function_import_offset_i32,
+            .function_import_offset_i64,
+            => .{ t: {
+                const i = switch (tag) {
+                    .function_offset_i32, .function_offset_i64 => Wasm.FunctionIndex.fromResolution(
+                        wasm,
+                        .fromObjectFunction(wasm, pointee.function),
+                    ),
+                    else => Wasm.FunctionIndex.fromSymbolName(wasm, pointee.symbol_name),
+                } orelse break :t null;
+                const function_offset = f.function_offsets.items[@backingInt(i)];
+                if (function_offset == no_offset) break :t null;
+                if (is_obj) break :t .{ .pointee = .{ .function = .fromOutputFunctionIndex(.fromFunctionIndex(wasm, i)) } };
+                break :t .{ .value = addSigned(function_offset, addend) };
+            }, switch (tag) {
+                .function_offset_i64, .function_import_offset_i64 => .function_offset_i64,
+                else => .function_offset_i32,
+            } },
+
+            .memory_addr_i32,
+            .memory_addr_i64,
+            .memory_addr_import_i32,
+            .memory_addr_import_i64,
+            => .{ t: {
+                const resolution: Wasm.ObjectDataImport.Resolution = switch (tag) {
+                    .memory_addr_i32, .memory_addr_i64 => .fromObjectDataIndex(wasm, pointee.data),
+                    else => r: {
+                        if (wasm.object_data_imports.getPtr(pointee.symbol_name)) |import| {
+                            if (import.resolution != .unresolved) break :r import.resolution;
+                        }
+                        break :t null;
+                    },
+                };
+                if (is_obj) break :t .{ .pointee = .{
+                    .data = .fromOutputDataIndex(Wasm.OutputDataIndex.fromResolution(wasm, resolution) orelse break :t null),
+                } };
+                if (wasm.syntheticDataAddr(resolution)) |addr| break :t .{ .value = addSigned(addr, addend) };
+                const data_loc = resolution.dataLoc(wasm);
+                const segment_addr = f.data_segments.get(data_loc.segment) orelse break :t null;
+                break :t .{ .value = addSigned(segment_addr + data_loc.offset, addend) };
+            }, switch (tag) {
+                .memory_addr_i64, .memory_addr_import_i64 => .memory_addr_i64,
+                else => .memory_addr_i32,
+            } },
+
+            .global_index_i32, .global_import_index_i32 => .{ t: {
+                const i: Wasm.GlobalIndex = i: {
+                    const resolution: Wasm.GlobalImport.Resolution = switch (tag) {
+                        .global_index_i32 => .fromObjectGlobal(wasm, pointee.global),
+                        else => r: {
+                            if (f.global_imports.getIndex(pointee.symbol_name)) |import_index| {
+                                break :i @fromBackingInt(@intCast(import_index));
+                            }
+                            const import = wasm.object_global_imports.getPtr(pointee.symbol_name) orelse break :t null;
+                            // Debug information can be all that names the stack pointer in an object.
+                            if (import.resolution == .unresolved and
+                                pointee.symbol_name == wasm.preloaded_strings.__stack_pointer) break :r .__stack_pointer;
+                            break :r import.resolution;
+                        },
+                    };
+                    break :i Wasm.GlobalIndex.fromResolution(wasm, resolution) orelse break :t null;
+                };
+                break :t .{ .value = @backingInt(i), .pointee = .{ .global = i } };
+            }, .global_index_i32 },
+
+            .section_offset_i32 => .{ t: {
+                const section_offset = f.custom_section_offsets.get(pointee.section) orelse break :t null;
+                const name = wasm.object_custom_segments.getPtr(pointee.section).?.section_name;
+                break :t .{
+                    .value = addSigned(section_offset, addend),
+                    .pointee = .{ .section = @intCast(f.custom_sections.getIndex(name).?) },
+                };
+            }, .section_offset_i32 },
+
+            else => return comp.link_diags.fail("unsupported relocation {t} in section '{s}'", .{ tag, section_name }),
+        };
+
+        const value = if (target) |t| t.value else dead;
+        switch (out_tag) {
+            .function_offset_i64, .memory_addr_i64 => {
+                if (offset > code.len or code.len - offset < 8) return badOffset(comp, section_name, offset);
+                mem.writeInt(u64, code[offset..][0..8], value, .little);
+            },
+            else => {
+                if (offset > code.len or code.len - offset < 4) return badOffset(comp, section_name, offset);
+                mem.writeInt(u32, code[offset..][0..4], @truncate(value), .little);
+            },
+        }
+
+        if (is_obj) if (target) |t| try f.custom_relocs.append(gpa, .{
+            .tag = out_tag,
+            .offset = code_offset + offset,
+            .pointee = t.pointee,
+            .addend = switch (out_tag) {
+                // The symbol is for the whole section of the output.
+                .section_offset_i32 => @intCast(t.value),
+                else => addend,
+            },
+        });
+    }
+}
+
+fn badOffset(comp: *Compilation, section_name: []const u8, offset: u32) error{AlreadyReported} {
+    return comp.link_diags.fail("relocation at {d} outside of section '{s}'", .{ offset, section_name });
+}
+
+fn addSigned(base: u32, addend: i32) u64 {
+    return @as(u64, base) +% @as(u64, @bitCast(@as(i64, addend)));
+}
 
 fn emitNameSection(
     wasm: *Wasm,
@@ -1923,66 +2171,54 @@ fn emitFeaturesSection(
     assert(safety_count == 0);
 }
 
+/// https://github.com/WebAssembly/tool-conventions/blob/main/BuildId.md
 fn emitBuildIdSection(gpa: Allocator, binary_bytes: *ArrayList(u8), build_id: []const u8) !void {
     const header_offset = try reserveCustomSectionHeader(gpa, binary_bytes);
     defer writeCustomSectionHeader(binary_bytes, header_offset);
 
-    const hdr_build_id = "build_id";
-    try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(hdr_build_id.len)));
-    try binary_bytes.appendSlice(gpa, hdr_build_id);
-
-    try appendLeb128(gpa, binary_bytes, @as(u32, 1));
-    try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(build_id.len)));
-    try binary_bytes.appendSlice(gpa, build_id);
+    try appendString(gpa, binary_bytes, "build_id");
+    try appendString(gpa, binary_bytes, build_id);
 }
 
-fn emitProducerSection(gpa: Allocator, binary_bytes: *ArrayList(u8)) !void {
+/// https://github.com/WebAssembly/tool-conventions/blob/main/ProducersSection.md
+fn emitProducerSection(wasm: *const Wasm, binary_bytes: *ArrayList(u8)) !void {
+    const comp = wasm.base.comp;
+    const gpa = comp.gpa;
+
+    // A name stands once in a field, with the first version that was met.
+    var fields: std.EnumArray(Wasm.Producer.Field, std.array_hash_map.String([]const u8)) = .initFill(.empty);
+    defer for (&fields.values) |*field| field.deinit(gpa);
+    if (comp.zcu != null) try fields.getPtr(.language).put(gpa, "sig", build_options.version);
+    try fields.getPtr(.@"processed-by").put(gpa, "sig", build_options.version);
+    for (wasm.object_producers.items) |*producer| {
+        if (!producer.object_index.ptr(wasm).is_included) continue;
+        const gop = try fields.getPtr(producer.field).getOrPut(gpa, producer.name.slice(wasm));
+        if (!gop.found_existing) gop.value_ptr.* = producer.version.slice(wasm);
+    }
+
     const header_offset = try reserveCustomSectionHeader(gpa, binary_bytes);
     defer writeCustomSectionHeader(binary_bytes, header_offset);
 
-    const producers = "producers";
-    try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(producers.len)));
-    try binary_bytes.appendSlice(gpa, producers);
+    try appendString(gpa, binary_bytes, "producers");
+    var fields_len: u32 = 0;
+    for (&fields.values) |*field| fields_len += @intFromBool(field.entries.len != 0);
+    try appendLeb128(gpa, binary_bytes, fields_len);
 
-    try appendLeb128(gpa, binary_bytes, @as(u32, 2)); // 2 fields: Language + processed-by
-
-    // language field
-    {
-        const language = "language";
-        try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(language.len)));
-        try binary_bytes.appendSlice(gpa, language);
-
-        // field_value_count (TODO: Parse object files for producer sections to detect their language)
-        try appendLeb128(gpa, binary_bytes, @as(u32, 1));
-
-        // versioned name
-        {
-            try appendLeb128(gpa, binary_bytes, @as(u32, 3)); // len of "sig"
-            try binary_bytes.appendSlice(gpa, "sig");
-
-            try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(build_options.version.len)));
-            try binary_bytes.appendSlice(gpa, build_options.version);
+    var it = fields.iterator();
+    while (it.next()) |entry| {
+        if (entry.value.entries.len == 0) continue;
+        try appendString(gpa, binary_bytes, @tagName(entry.key));
+        try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(entry.value.entries.len)));
+        for (entry.value.keys(), entry.value.values()) |name, version| {
+            try appendString(gpa, binary_bytes, name);
+            try appendString(gpa, binary_bytes, version);
         }
     }
+}
 
-    // processed-by field
-    {
-        const processed_by = "processed-by";
-        try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(processed_by.len)));
-        try binary_bytes.appendSlice(gpa, processed_by);
-
-        // field_value_count (TODO: Parse object files for producer sections to detect other used tools)
-        try appendLeb128(gpa, binary_bytes, @as(u32, 1));
-
-        // versioned name
-        {
-            try appendLeb128(gpa, binary_bytes, @as(u32, 3)); // len of "sig"
-            try binary_bytes.appendSlice(gpa, "sig");
-
-            try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(build_options.version.len)));
-            try binary_bytes.appendSlice(gpa, build_options.version);
-        }
-    }
+fn appendString(gpa: Allocator, binary_bytes: *ArrayList(u8), string: []const u8) Allocator.Error!void {
+    try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(string.len)));
+    try binary_bytes.appendSlice(gpa, string);
 }
 
 fn splitSegmentName(name: []const u8) struct { []const u8, []const u8 } {
@@ -2243,7 +2479,8 @@ fn emitRelocSection(
                 try appendLeb128(gpa, binary_bytes, symbol_index);
             },
             .section_offset_i32 => {
-                @panic("TODO");
+                const symbol_index: u32 = symbol_table_offsets.section + r.pointee.section;
+                try appendLeb128(gpa, binary_bytes, symbol_index);
             },
             .type_index_leb => {
                 try appendLeb128(gpa, binary_bytes, @backingInt(r.pointee.type_index));
@@ -2514,7 +2751,8 @@ fn processRelocs(
                 .addend = addend,
             }),
 
-            .section_offset_i32 => @panic("TODO this value is not known yet"),
+            // `Object.parse` refuses it in code and data.
+            .section_offset_i32 => unreachable,
 
             .table_number_leb => out.appendAssumeCapacity(.{
                 .tag = .table_number_leb,
@@ -2575,8 +2813,13 @@ fn applyRelocs(
         switch (tag) {
             .function_index_i32 => reloc_u32_function(sliced_code, .fromObjectFunctionHandlingWeak(wasm, pointee.function)),
             .function_index_leb => reloc_leb_function(sliced_code, .fromObjectFunctionHandlingWeak(wasm, pointee.function)),
-            .function_offset_i32 => @panic("TODO this value is not known yet"),
-            .function_offset_i64 => @panic("TODO this value is not known yet"),
+            // `Object.parse` refuses them in code and data.
+            .function_offset_i32,
+            .function_offset_i64,
+            .function_import_offset_i32,
+            .function_import_offset_i64,
+            .section_offset_i32,
+            => unreachable,
             .table_index_i32 => reloc_u32_table_index(sliced_code, .fromObjectFunctionHandlingWeak(wasm, pointee.function)),
             .table_index_i64 => reloc_u64_table_index(sliced_code, .fromObjectFunctionHandlingWeak(wasm, pointee.function)),
             // `Object.parse` refuses position-independent code in anything but relocatable output.
@@ -2594,8 +2837,6 @@ fn applyRelocs(
 
             .function_import_index_i32 => reloc_u32_function(sliced_code, .fromSymbolName(wasm, pointee.symbol_name)),
             .function_import_index_leb => reloc_leb_function(sliced_code, .fromSymbolName(wasm, pointee.symbol_name)),
-            .function_import_offset_i32 => @panic("TODO this value is not known yet"),
-            .function_import_offset_i64 => @panic("TODO this value is not known yet"),
             .table_import_index_i32 => reloc_u32_table_index(sliced_code, .fromSymbolName(wasm, pointee.symbol_name)),
             .table_import_index_i64 => reloc_u64_table_index(sliced_code, .fromSymbolName(wasm, pointee.symbol_name)),
             .table_import_index_sleb => reloc_sleb_table_index(sliced_code, .fromSymbolName(wasm, pointee.symbol_name)),
@@ -2626,8 +2867,6 @@ fn applyRelocs(
             .memory_addr_import_sleb64 => reloc_sleb64_addr(sliced_code, .fromSymbolName(wasm, pointee.symbol_name, addend.*)),
             .memory_addr_import_tls_sleb => reloc_sleb_addr(sliced_code, RelocAddr.fromSymbolName(wasm, pointee.symbol_name, addend.*).threadLocal(wasm)),
             .memory_addr_import_tls_sleb64 => reloc_sleb64_addr(sliced_code, RelocAddr.fromSymbolName(wasm, pointee.symbol_name, addend.*).threadLocal(wasm)),
-
-            .section_offset_i32 => @panic("TODO this value is not known yet"),
 
             .table_number_leb => reloc_leb_table(sliced_code, .fromObjectTable(wasm, pointee.table)),
             .table_import_number_leb => reloc_leb_table(sliced_code, .fromSymbolName(wasm, pointee.symbol_name)),
