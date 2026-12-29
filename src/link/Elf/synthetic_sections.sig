@@ -38,6 +38,7 @@ pub const DynamicSection = struct {
             flags |= elf.DF_BIND_NOW;
         }
         if (elf_file.z_origin) flags |= elf.DF_ORIGIN;
+        if (elf_file.opts.bind_globals_locally and elf_file.isEffectivelyDynLib()) flags |= elf.DF_SYMBOLIC;
         for (elf_file.got.entries.items) |entry| switch (entry.tag) {
             .gottp => {
                 flags |= elf.DF_STATIC_TLS;
@@ -88,6 +89,7 @@ pub const DynamicSection = struct {
         nentries += 1; // STRSZ
         if (elf_file.section_indexes.versym != null) nentries += 1; // VERSYM
         if (elf_file.section_indexes.verneed != null) nentries += 2; // VERNEED
+        if (elf_file.section_indexes.verdef != null) nentries += 2; // VERDEF
         if (dt.getFlags(elf_file) != null) nentries += 1; // FLAGS
         if (dt.getFlags1(elf_file) != null) nentries += 1; // FLAGS_1
         if (!elf_file.isEffectivelyDynLib()) nentries += 1; // DEBUG
@@ -213,6 +215,13 @@ pub const DynamicSection = struct {
                 .tag = .{ .dt = .VERNEEDNUM },
                 .val = elf_file.verneed.verneed.items.len,
             }), .little);
+        }
+
+        // VERDEF + VERDEFNUM
+        if (elf_file.section_indexes.verdef) |shndx| {
+            const addr = shdrs[shndx].addr;
+            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .VERDEF }, .val = addr }), .little);
+            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .VERDEFNUM }, .val = elf_file.verdef.count() }), .little);
         }
 
         // FLAGS
@@ -1080,6 +1089,8 @@ pub const DynsymSection = struct {
         ref: Elf.Ref,
         /// Offset into .dynstrtab
         off: u32,
+        /// `GnuHashSection.hasher` of the name.
+        hash: u32,
     };
 
     pub fn deinit(dynsym: *DynsymSection, allocator: Allocator) void {
@@ -1093,8 +1104,15 @@ pub const DynsymSection = struct {
         const sym = elf_file.symbol(ref).?;
         sym.flags.has_dynamic = true;
         sym.addExtra(.{ .dynamic = index }, elf_file);
-        const off = try elf_file.insertDynString(sym.name(elf_file));
-        try dynsym.entries.append(gpa, .{ .ref = ref, .off = off });
+        const name = sym.name(elf_file);
+        // Versions are kept in their own sections.
+        const base_name = if (versions.VersionedName.parse(name)) |versioned| versioned.base else name;
+        const off = try elf_file.insertDynString(base_name);
+        try dynsym.entries.append(gpa, .{
+            .ref = ref,
+            .off = off,
+            .hash = GnuHashSection.hasher(elf_file.getDynString(off)),
+        });
     }
 
     pub fn sort(dynsym: *DynsymSection, elf_file: *Elf) void {
@@ -1107,10 +1125,9 @@ pub const DynsymSection = struct {
                     return rhs_sym.flags.@"export";
                 }
 
-                // TODO cache hash values
                 const nbuckets = ctx.gnu_hash.num_buckets;
-                const lhs_hash = GnuHashSection.hasher(lhs_sym.name(ctx)) % nbuckets;
-                const rhs_hash = GnuHashSection.hasher(rhs_sym.name(ctx)) % nbuckets;
+                const lhs_hash = lhs.hash % nbuckets;
+                const rhs_hash = rhs.hash % nbuckets;
 
                 if (lhs_hash == rhs_hash)
                     return lhs_sym.extra(ctx).dynamic < rhs_sym.extra(ctx).dynamic;
@@ -1265,8 +1282,7 @@ pub const GnuHashSection = struct {
         @memset(bloom, 0);
 
         for (exports, 0..) |entry, i| {
-            const sym = elf_file.symbol(entry.ref).?;
-            const h = hasher(sym.name(elf_file));
+            const h = entry.hash;
             hashes[i] = h;
             indices[i] = h % hash.num_buckets;
             const idx = @divTrunc(h, 64) % hash.num_bloom;
@@ -1362,7 +1378,7 @@ pub const VerneedSection = struct {
 
         for (dynsyms, 1..) |entry, i| {
             const symbol = elf_file.symbol(entry.ref).?;
-            if (symbol.flags.import and symbol.version_index.VERSION > elf.Versym.GLOBAL.VERSION) {
+            if (Elf.needsVersion(symbol, elf_file)) {
                 const shared_object = symbol.file(elf_file).?.shared_object;
                 verneed.appendAssumeCapacity(.{
                     .index = i,
@@ -1373,6 +1389,11 @@ pub const VerneedSection = struct {
         }
 
         mem.sort(VersionedSymbol, verneed.items, elf_file, VersionedSymbol.lessThan);
+
+        if (elf_file.version_script) |script| {
+            // Versions that this file defines come first.
+            vern.index.VERSION = @intCast(VersionScript.first_version_index + script.versions.items.len);
+        }
 
         var last = verneed.items[0];
         var last_verneed = try vern.addVerneed(last.soname(elf_file), elf_file);
@@ -1533,3 +1554,5 @@ const Elf = @import("../Elf.sig");
 const File = @import("file.sig").File;
 const SharedObject = @import("SharedObject.sig");
 const Symbol = @import("Symbol.sig");
+const VersionScript = @import("VersionScript.sig");
+const versions = @import("versions.sig");

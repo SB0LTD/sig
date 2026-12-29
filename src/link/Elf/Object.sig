@@ -744,7 +744,9 @@ pub fn claimUnresolved(self: *Object, elf_file: *Elf) void {
         const is_import = blk: {
             if (!elf_file.isEffectivelyDynLib()) break :blk false;
             const vis = esym.other.visibility;
-            if (vis == .HIDDEN) break :blk false;
+            if (vis == .HIDDEN or vis == .INTERNAL) break :blk false;
+            // `-z defs`: the undefined symbol is reported instead of imported.
+            if (elf_file.z_defs and esym.info.bind != elf.STB.WEAK) break :blk false;
             break :blk true;
         };
 
@@ -816,14 +818,14 @@ pub fn markImportsExports(self: *Object, elf_file: *Elf) void {
         const file = sym.file(elf_file).?;
         if (sym.version_index == elf.Versym.LOCAL) continue;
         const vis = sym.elfSym(elf_file).other.visibility;
-        if (vis == .HIDDEN) continue;
+        if (vis == .HIDDEN or vis == .INTERNAL) continue;
         if (file == .shared_object and !sym.isAbs(elf_file)) {
             sym.flags.import = true;
             continue;
         }
         if (file.index() == self.index) {
             sym.flags.@"export" = true;
-            if (elf_file.isEffectivelyDynLib() and vis != .PROTECTED) {
+            if (elf_file.isEffectivelyDynLib() and vis != .PROTECTED and !elf_file.opts.bind_globals_locally) {
                 sym.flags.import = true;
             }
         }
@@ -1424,7 +1426,7 @@ pub fn getString(self: Object, off: u32) [:0]const u8 {
     return mem.sliceTo(@as([*:0]const u8, @ptrCast(self.strtab.items.ptr + off)), 0);
 }
 
-fn addString(self: *Object, gpa: Allocator, str: []const u8) !u32 {
+pub fn addString(self: *Object, gpa: Allocator, str: []const u8) !u32 {
     const off: u32 = @intCast(self.strtab.items.len);
     try self.strtab.ensureUnusedCapacity(gpa, str.len + 1);
     self.strtab.appendSliceAssumeCapacity(str);

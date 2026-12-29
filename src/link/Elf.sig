@@ -73,6 +73,11 @@ dynstrtab: std.ArrayList(u8) = .empty,
 versym: std.ArrayList(elf.Versym) = .empty,
 /// .verneed section
 verneed: VerneedSection = .{},
+/// .gnu.version_d section
+verdef: versions.VerdefSection = .{},
+version_script: ?VersionScript = null,
+/// The names in `version_script` point into it.
+version_script_source: []const u8 = &.{},
 /// .got section
 got: GotSection = .{},
 /// .rela.dyn section
@@ -132,6 +137,7 @@ const SectionIndexes = struct {
     rela_plt: ?u32 = null,
     versym: ?u32 = null,
     verneed: ?u32 = null,
+    verdef: ?u32 = null,
 
     shstrtab: ?u32 = null,
     strtab: ?u32 = null,
@@ -490,6 +496,9 @@ pub fn deinit(self: *Elf) void {
     self.hash.deinit(gpa);
     self.versym.deinit(gpa);
     self.verneed.deinit(gpa);
+    self.verdef.deinit(gpa);
+    if (self.version_script) |*script| script.deinit(gpa);
+    gpa.free(self.version_script_source);
     self.copy_rel.deinit(gpa);
     self.rela_dyn.deinit(gpa);
     self.rela_plt.deinit(gpa);
@@ -827,6 +836,9 @@ fn flushInner(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id) !void {
         try object.initSymbols(self);
     }
 
+    try versions.loadScript(self);
+    try versions.prepareNames(self);
+
     // Now, we are ready to resolve the symbols across all input files.
     // We will first resolve the files in the ZigObject, next in the parsed
     // input Object files.
@@ -839,7 +851,14 @@ fn flushInner(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id) !void {
     for (self.objects.items) |index| {
         try self.file(index).?.object.convertCommonSymbols(self);
     }
+    try versions.assign(self);
     self.markImportsExports();
+
+    if (!self.base.allow_shlib_undefined and self.base.isExe()) {
+        for (self.shared_objects.values()) |index| {
+            try self.file(index).?.shared_object.reportUndefined(self);
+        }
+    }
 
     if (self.base.gc_sections) {
         try gc.gcAtoms(self);
@@ -2102,11 +2121,20 @@ fn initSyntheticSections(self: *Elf) !void {
             });
         }
 
+        const defines_versions = self.base.isDynLib() and self.version_script != null and
+            self.version_script.?.versions.items.len > 0;
+        if (defines_versions and self.section_indexes.verdef == null) {
+            self.section_indexes.verdef = try self.addSection(.{
+                .name = try self.insertShString(".gnu.version_d"),
+                .flags = shfInt(.{ .ALLOC = true }),
+                .type = shtInt(.GNU_VERDEF),
+                .addralign = @alignOf(elf.Verdef),
+            });
+        }
         const needs_versions = for (self.dynsym.entries.items) |entry| {
-            const sym = self.symbol(entry.ref).?;
-            if (sym.flags.import and sym.version_index.VERSION > elf.Versym.GLOBAL.VERSION) break true;
+            if (needsVersion(self.symbol(entry.ref).?, self)) break true;
         } else false;
-        if (needs_versions) {
+        if (needs_versions or defines_versions) {
             if (self.section_indexes.versym == null) {
                 self.section_indexes.versym = try self.addSection(.{
                     .name = try self.insertShString(".gnu.version"),
@@ -2116,7 +2144,7 @@ fn initSyntheticSections(self: *Elf) !void {
                     .entsize = @sizeOf(elf.Versym),
                 });
             }
-            if (self.section_indexes.verneed == null) {
+            if (needs_versions and self.section_indexes.verneed == null) {
                 self.section_indexes.verneed = try self.addSection(.{
                     .name = try self.insertShString(".gnu.version_r"),
                     .flags = shfInt(.{ .ALLOC = true }),
@@ -2130,6 +2158,12 @@ fn initSyntheticSections(self: *Elf) !void {
     // `-s`: without debug information the static symbol table is left out as well.
     if (comp.config.debug_format != .strip or self.opts.emit_relocs) try self.initSymtab();
     try self.initShStrtab();
+}
+
+/// Whether the symbol is imported from a shared object that gives it a version.
+pub fn needsVersion(sym: *const Symbol, self: *Elf) bool {
+    if (!sym.flags.import or sym.version_index.VERSION <= elf.Versym.GLOBAL.VERSION) return false;
+    return sym.file(self).? == .shared_object;
 }
 
 pub fn initSymtab(self: *Elf) !void {
@@ -2347,7 +2381,17 @@ fn setVersionSymtab(self: *Elf) !void {
     self.versym.items[0] = .LOCAL;
     for (self.dynsym.entries.items, 1..) |entry, i| {
         const sym = self.symbol(entry.ref).?;
-        self.versym.items[i] = sym.version_index;
+        // The index of an import was filled in by `versym` of the shared object; `VerneedSection`
+        // replaces it. Whatever an executable exports is global.
+        self.versym.items[i] = if (sym.version_index == elf.Versym.LOCAL and sym.flags.@"export")
+            .GLOBAL
+        else
+            sym.version_index;
+    }
+
+    if (self.section_indexes.verdef) |shndx| {
+        try self.verdef.generate(self);
+        self.sections.items(.shdr)[shndx].info = self.verdef.count();
     }
 
     if (self.section_indexes.verneed) |shndx| {
@@ -2598,7 +2642,8 @@ pub fn sortShdrs(
         shdr.link = section_indexes.dynsymtab.?;
     }
 
-    if (section_indexes.verneed) |index| {
+    for ([_]?u32{ section_indexes.verneed, section_indexes.verdef }) |opt_index| {
+        const index = opt_index orelse continue;
         const shdr = &slice.items(.shdr)[index];
         shdr.link = section_indexes.dynstrtab.?;
     }
@@ -2724,6 +2769,10 @@ fn updateSectionSizes(self: *Elf) !void {
 
     if (self.section_indexes.verneed) |index| {
         shdrs[index].size = self.verneed.size();
+    }
+
+    if (self.section_indexes.verdef) |index| {
+        shdrs[index].size = self.verdef.size();
     }
 
     try self.updateSymtabSize();
@@ -3368,6 +3417,14 @@ fn writeSyntheticSections(self: *Elf) !void {
         var buffer = try std.Io.Writer.Allocating.initCapacity(gpa, self.verneed.size());
         defer buffer.deinit();
         try self.verneed.write(&buffer.writer);
+        try self.pwriteAll(buffer.written(), shdr.offset);
+    }
+
+    if (self.section_indexes.verdef) |shndx| {
+        const shdr = slice.items(.shdr)[shndx];
+        var buffer = try std.Io.Writer.Allocating.initCapacity(gpa, self.verdef.size());
+        defer buffer.deinit();
+        try self.verdef.write(&buffer.writer);
         try self.pwriteAll(buffer.written(), shdr.offset);
     }
 
@@ -4738,4 +4795,6 @@ const StringTable = @import("StringTable.sig");
 const Thunk = @import("Elf/Thunk.sig");
 const Value = @import("../Value.sig");
 const VerneedSection = synthetic_sections.VerneedSection;
+const VersionScript = @import("Elf/VersionScript.sig");
+const versions = @import("Elf/versions.sig");
 const ZigObject = @import("Elf/ZigObject.sig");
