@@ -1815,9 +1815,9 @@ pub const Build = struct {
         try b.set(i, &r);
     }
     /// Slice number `n` of a table.
-    fn sliceAt(b: *Build, table: V, n: V) Error![2]V {
+    fn sliceAt(b: *Build, slices: V, n: V) Error![2]V {
         const size = b.ptr.size();
-        const at = try b.bin(.add, b.ptr, table, try b.imm(.shl, b.ptr, n, @ctz(2 * size)));
+        const at = try b.bin(.add, b.ptr, slices, try b.imm(.shl, b.ptr, n, @ctz(2 * size)));
         return .{ try b.load(b.ptr, at, 0), try b.load(b.ptr, at, size) };
     }
     /// Whether an enum's value is one of those with a name.
