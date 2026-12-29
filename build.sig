@@ -144,6 +144,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = ctx.option(bool, "strip", "Omit debug info");
     _ = ctx.option([]const u8, "version-string", "Override version");
     _ = ctx.option([]const u8, "llvm-prefix", "LLVM prefix path");
+    const zpm = ctx.option([]const u8, "zpm", "A checkout of zpm (ci/fetch-zpm.sh): optimizer, archives, PDB files and assembler without LLVM");
     _ = ctx.option([]const u8, "cpp-compiler", "C++ compiler path");
     _ = ctx.option(bool, "llvm-has-m68k", "LLVM m68k target");
     _ = ctx.option(bool, "llvm-has-csky", "LLVM csky target");
@@ -168,10 +169,25 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
         const build_options_basename = "build_options.sig";
         @memcpy(build_options_path[cache_dir.len + 1 ..][0..build_options_basename.len], build_options_basename);
         const build_options_path_len = cache_dir.len + 1 + build_options_basename.len;
-        const compiler_imports = [_]sig_build.Import_Entry{
-            importEntry("build_options", build_options_path[0..build_options_path_len]),
-            importEntry("aro", "lib/compiler/aro/aro.sig"),
-            importEntry("std", "lib/std/std.sig"),
+        const zpm_packages = [_][2][]const u8{
+            .{ "sig_opt", "/src/opt/opt.sig" },
+            .{ "sig_archive", "/src/archive/archive.sig" },
+            .{ "sig_pdb", "/src/pdb/pdb.sig" },
+            .{ "sig_asm", "/src/assembler/assembler.sig" },
+        };
+        var compiler_imports: [3 + zpm_packages.len]sig_build.Import_Entry = undefined;
+        compiler_imports[0] = importEntry("build_options", build_options_path[0..build_options_path_len]);
+        compiler_imports[1] = importEntry("aro", "lib/compiler/aro/aro.sig");
+        compiler_imports[2] = importEntry("std", "lib/std/std.sig");
+        var n_imports: usize = 3;
+        if (zpm) |dir| for (zpm_packages) |package| {
+            var path: [sig_build.MODULE_PATH_BUF_SIZE]u8 = undefined;
+            const len = dir.len + package[1].len;
+            if (len > path.len) return error.BufferTooSmall;
+            @memcpy(path[0..dir.len], dir);
+            @memcpy(path[dir.len..len], package[1]);
+            compiler_imports[n_imports] = importEntry(package[0], path[0..len]);
+            n_imports += 1;
         };
         var compiler_options: sig_build.Compile_Options = .{
             .source_path = "src/main.sig",
@@ -179,7 +195,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
             .cache_dir = ctx.cache_dir[0..ctx.cache_dir_len],
             .optimize = ctx.optimize,
             .target = if (has_target) &ctx.target else null,
-            .imports = &compiler_imports,
+            .imports = compiler_imports[0..n_imports],
             .compiler_path = "",
         };
         // With few processors the main thread generates code too, so it needs the

@@ -2116,6 +2116,9 @@ pub fn generateBuildOptions(
     // 4. Get sig_version from Build_Context
     const sig_version_str = build_ctx.sig_version[0..build_ctx.sig_version_len];
 
+    // The packages of zpm that the compiler is built with: build.sig passes them all or none.
+    const have_zpm = boolStr(build_ctx.options.getValue("zpm") != null);
+
     // 5. Format all declarations into the stack buffer
     var buf: [BUILD_OPTIONS_BUF_SIZE]u8 = undefined;
     const content = sig_fmt.bufPrint(&buf,
@@ -2170,6 +2173,10 @@ pub fn generateBuildOptions(
         \\    by_name = 1,
         \\}};
         \\pub const value_interpret_mode: @"build.ValueInterpretMode" = .{s};
+        \\pub const have_optimizer: bool = {s};
+        \\pub const have_archive: bool = {s};
+        \\pub const have_pdb: bool = {s};
+        \\pub const have_assembler: bool = {s};
         \\
     , .{
         mem_leak_frames,
@@ -2198,6 +2205,10 @@ pub fn generateBuildOptions(
         dev_str,
         io_mode_str,
         vim_str,
+        have_zpm,
+        have_zpm,
+        have_zpm,
+        have_zpm,
     }) catch return error.BufferTooSmall;
 
     // 6. Write file
