@@ -794,6 +794,7 @@ test lessThanZ {
 
 const use_vectors = switch (builtin.zig_backend) {
     // These backends don't support vectors yet.
+    .stage2_avr,
     .stage2_bpf,
     .stage2_loongarch,
     .stage2_mips,

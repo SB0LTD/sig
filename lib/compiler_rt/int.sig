@@ -30,8 +30,10 @@ comptime {
     symbol(&__moddi3, "__moddi3");
     symbol(&__umodsi3, "__umodsi3");
     symbol(&__umoddi3, "__umoddi3");
-    symbol(&__divmodsi4, "__divmodsi4");
-    symbol(&__udivmodsi4, "__udivmodsi4");
+    if (!compiler_rt.own_avr) {
+        symbol(&__divmodsi4, "__divmodsi4");
+        symbol(&__udivmodsi4, "__udivmodsi4");
+    }
 
     if (arch == .sparc) {
         // SPARC v7 millicode aliases:

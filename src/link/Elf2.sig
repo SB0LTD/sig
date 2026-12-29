@@ -1817,6 +1817,7 @@ const MachineRelocType = union {
     MIPS: std.elf.R_MIPS,
     ARM: std.elf.R_ARM,
     BPF: std.elf.R_BPF,
+    AVR: std.elf.R_AVR,
 
     const Format = struct {
         rt: MachineRelocType,
@@ -1839,6 +1840,7 @@ const MachineRelocType = union {
                     try w.print("R_MIPS_({x})", .{@backingInt(f.rt.MIPS)}),
                 .ARM => try w.print("R_ARM_{t}", .{f.rt.ARM}),
                 .BPF => try w.print("R_BPF_{t}", .{f.rt.BPF}),
+                .AVR => try w.print("R_AVR_{t}", .{f.rt.AVR}),
             }
         }
     };
@@ -1861,6 +1863,7 @@ const MachineRelocType = union {
             .MIPS => .{ .MIPS = .NONE },
             .ARM => .{ .ARM = .NONE },
             .BPF => .{ .BPF = .NONE },
+            .AVR => .{ .AVR = .NONE },
         };
     }
     fn copy(elf: *const Elf) MachineRelocType {
@@ -1879,6 +1882,7 @@ const MachineRelocType = union {
             // sBPF has no COPY relocation: on-chain programs import no shared-library
             // data, so copy relocations are never produced.
             .BPF => unreachable,
+            .AVR => unreachable, // nothing there loads programs
         };
     }
     fn relative(elf: *const Elf) MachineRelocType {
@@ -1901,7 +1905,7 @@ const MachineRelocType = union {
             // sBPF has no base-relative dynamic relocation: the deployed artifact is
             // static and relocation-free (FEAT-001 PC2/PC3), so every absolute
             // address is resolved at link time rather than left for the loader.
-            .BPF => unreachable,
+            .BPF, .AVR => unreachable,
         };
     }
     fn jumpSlot(elf: *const Elf) MachineRelocType {
@@ -1918,7 +1922,7 @@ const MachineRelocType = union {
             .MIPS => .{ .MIPS = .JUMP_SLOT },
             .ARM => .{ .ARM = .JUMP_SLOT },
             // No PLT on sBPF.
-            .BPF => unreachable,
+            .BPF, .AVR => unreachable,
         };
     }
     fn globDat(elf: *const Elf) MachineRelocType {
@@ -1944,7 +1948,7 @@ const MachineRelocType = union {
             .MIPS => .{ .MIPS = .JUMP_SLOT },
             .ARM => .{ .ARM = .GLOB_DAT },
             // No GOT on sBPF.
-            .BPF => unreachable,
+            .BPF, .AVR => unreachable,
         };
     }
     fn dtpMod(elf: *const Elf) MachineRelocType {
@@ -1981,7 +1985,7 @@ const MachineRelocType = union {
             } },
             .ARM => .{ .ARM = .TLS_DTPMOD32 },
             // No TLS on sBPF: on-chain code is single-threaded.
-            .BPF => unreachable,
+            .BPF, .AVR => unreachable,
         };
     }
     fn dtpOff(elf: *const Elf) MachineRelocType {
@@ -2018,7 +2022,7 @@ const MachineRelocType = union {
             } },
             .ARM => .{ .ARM = .TLS_DTPOFF32 },
             // No TLS on sBPF.
-            .BPF => unreachable,
+            .BPF, .AVR => unreachable,
         };
     }
     fn tpOff(elf: *const Elf) MachineRelocType {
@@ -2055,7 +2059,7 @@ const MachineRelocType = union {
             } },
             .ARM => .{ .ARM = .TLS_TPOFF32 },
             // No TLS on sBPF.
-            .BPF => unreachable,
+            .BPF, .AVR => unreachable,
         };
     }
     pub fn absAddr(elf: *const Elf) MachineRelocType {
@@ -2081,6 +2085,7 @@ const MachineRelocType = union {
             // sBPF spells the 32-bit absolute reloc `R_SBF_64_32` (value 10);
             // there is no separate `ABS32` type (FEAT-001 PC2).
             .BPF => .{ .BPF = .@"64_32" },
+            .AVR => .{ .AVR = .@"32" },
         };
     }
     pub fn abs64(elf: *const Elf) MachineRelocType {
@@ -2093,7 +2098,7 @@ const MachineRelocType = union {
             .X86_64 => .{ .X86_64 = .@"64" },
             .S390 => .{ .S390 = .@"64" },
             .MIPS => .{ .MIPS = .@"64" },
-            .@"386", .ARM, .PPC => unreachable,
+            .@"386", .ARM, .PPC, .AVR => unreachable,
             .BPF => .{ .BPF = .@"64_ABS64" },
         };
     }
@@ -2113,6 +2118,7 @@ const MachineRelocType = union {
             // sBPF has no PC-relative data relocation; addresses go through the
             // `lddw` pair (R_SBF_64_64) resolved at link time.
             .BPF => unreachable,
+            .AVR => .{ .AVR = .@"32_PCREL" },
         };
     }
     pub fn rel64(elf: *const Elf) MachineRelocType {
@@ -2126,7 +2132,7 @@ const MachineRelocType = union {
             .S390 => .{ .S390 = .PC64 },
             .@"386", .ARM, .MIPS, .PPC => unreachable,
             // No PC-relative data relocation on sBPF.
-            .BPF => unreachable,
+            .BPF, .AVR => unreachable,
         };
     }
     fn size32(elf: *const Elf) ?MachineRelocType {
@@ -2140,6 +2146,7 @@ const MachineRelocType = union {
             .S390,
             .MIPS,
             .BPF,
+            .AVR,
             => null,
 
             .SPARCV9 => .{ .SPARC = .SIZE32 },
@@ -2159,6 +2166,7 @@ const MachineRelocType = union {
             .S390,
             .MIPS,
             .BPF,
+            .AVR,
             => null,
 
             .SPARCV9 => .{ .SPARC = .SIZE64 },
@@ -2180,6 +2188,7 @@ const MachineRelocType = union {
             .MIPS => .{ .MIPS = @fromBackingInt(int) },
             .ARM => .{ .ARM = @fromBackingInt(int) },
             .BPF => .{ .BPF = @fromBackingInt(int) },
+            .AVR => .{ .AVR = @fromBackingInt(int) },
         };
     }
     fn unwrap(rt: MachineRelocType, elf: *const Elf) u32 {
@@ -2196,6 +2205,7 @@ const MachineRelocType = union {
             .MIPS => @backingInt(rt.MIPS),
             .ARM => @backingInt(rt.ARM),
             .BPF => @backingInt(rt.BPF),
+            .AVR => @backingInt(rt.AVR),
         };
     }
 };
@@ -2405,6 +2415,8 @@ const Reloc = struct {
             special: Reloc.Type.Special,
             /// With `target == .ppc`.
             ppc: Reloc.Type.Ppc,
+            /// With `target == .avr`: `std.elf.R_AVR`.
+            avr: bitpack struct(u13) { kind: u8, _: u5 = 0 },
         },
 
         /// If a relocation is "special", indicates that using the value `.@"special"`.
@@ -2461,6 +2473,9 @@ const Reloc = struct {
 
             /// PowerPC: what is computed is in the `action.ppc` field too.
             ppc,
+
+            /// AVR: `finalizeAvr` applies it, when it lays out the final file.
+            avr,
         };
 
         /// PowerPC takes any of the usual values apart into halves of 32 bits, of which the lower
@@ -2555,6 +2570,9 @@ const Reloc = struct {
                 }
             }
         };
+        fn avrType(kind: std.elf.R_AVR) Reloc.Type {
+            return .{ .target = .avr, .action = .{ .avr = .{ .kind = @intCast(@backingInt(kind)) } } };
+        }
         fn ppcType(x: Ppc) Reloc.Type {
             return .{ .target = .ppc, .action = .{ .ppc = x } };
         }
@@ -3217,6 +3235,7 @@ const Reloc = struct {
                 .gotabs_tpoff, .gotrel_tpoff, .gotoff_tpoff => .tpoff,
                 .gotabs_tlsgd, .gotrel_tlsgd, .gotoff_tlsgd => .tlsgd,
 
+                .avr => null,
                 .ppc => switch (t.action.ppc.of) {
                     .got => .symbol,
                     .got_tpoff => .tpoff,
@@ -3308,6 +3327,7 @@ const Reloc = struct {
                 => false,
 
                 .ppc => t.action.ppc.of == .toc,
+                .avr => false,
 
                 .special => switch (t.action.special) {
                     .none => unreachable,
@@ -3368,7 +3388,7 @@ const Reloc = struct {
             // sBPF has no TLS at all (single-threaded on-chain code), so no
             // relocation can depend on a TLS block size. Return false before
             // consulting targetTlsVariant (which is `unreachable` for BPF).
-            if (elf.ehdrMachine() == .BPF) return false;
+            if (elf.ehdrMachine() == .BPF or elf.ehdrMachine() == .AVR) return false;
             return switch (elf.targetTlsVariant()) {
                 // In TLS variant I, the executable's TLS block starts at a fixed offset from the
                 // thread pointer, so everything is fine...
@@ -3399,6 +3419,7 @@ const Reloc = struct {
 
                     .tpoff => true,
                     .ppc => unreachable, // variant I
+                    .avr => unreachable, // see above
 
                     .special => switch (t.action.special) {
                         .none => unreachable,
@@ -3614,6 +3635,7 @@ const Reloc = struct {
                     => return,
 
                     .ppc => if (reloc.bits.type.action.ppc.of == .abs) .illegal else return,
+                    .avr => .illegal,
 
                     .abs,
                     .pltabs,
@@ -3700,6 +3722,7 @@ const Reloc = struct {
                     => return,
                     // PC-relative relocations are not valid dynamic relocations.
                     .rel => .illegal,
+                    .avr => .illegal,
                     .ppc => switch (reloc.bits.type.action.ppc.of) {
                         .got, .got_tpoff, .got_tlsgd, .branch => return,
                         .abs, .rel, .toc, .tpoff, .dtpoff => .illegal,
@@ -3989,6 +4012,12 @@ const Reloc = struct {
                 break :type got_offset +% reloc.addend.unsigned;
             },
 
+            .avr => {
+                // What a section for the debugger says about another one of them is final already.
+                if (reloc.bits.type.action.avr.kind == @backingInt(std.elf.R_AVR.@"32"))
+                    std.mem.writeInt(u32, dest_slice[0..4], @truncate(reloc_target.value(elf) +% reloc.addend.unsigned), .little);
+                return;
+            },
             .ppc => {
                 const how = reloc.bits.type.action.ppc;
                 if (how.of == .branch and how.field == .b24 and elf.ehdrMachine() == .PPC64)
@@ -6550,6 +6579,7 @@ pub fn navSymbol(elf: *Elf, nav_index: InternPool.Nav.Index) link.Error!link.Fil
     return nmi.zav(elf).symbol().id().toTypeErased();
 }
 pub fn relocSymAddr(elf: *Elf, reloc_info: link.File.RelocInfo) link.Error!void {
+    const target: Symbol.Id = .fromTypeErased(reloc_info.target);
     try elf.addReloc(
         switch (reloc_info.parent) {
             .none => unreachable,
@@ -6557,9 +6587,14 @@ pub fn relocSymAddr(elf: *Elf, reloc_info: link.File.RelocInfo) link.Error!void 
             .debug_output => |debug_output| debug_output.dwarf2.info_writer.node,
         },
         reloc_info.offset,
-        .{ .symbol = .fromTypeErased(reloc_info.target) },
+        .{ .symbol = target },
         reloc_info.addend,
-        .absAddr(elf),
+        // Pointers have half the size of what the file's format calls an address, and those to
+        // functions count words.
+        if (elf.ehdrMachine() == .AVR)
+            .{ .AVR = if (target.index(elf).type(elf) == .FUNC) .@"16_PM" else .@"16" }
+        else
+            .absAddr(elf),
     );
 }
 pub fn uavSymbol(
@@ -6635,6 +6670,11 @@ fn create(
     if (machine == .ARM and @"type" != .REL and comp.config.link_mode == .dynamic and target.cpu.has(.arm, .mclass)) {
         // The table of linked functions is ARM code.
         return comp.link_diags.fail("microcontrollers have no dynamic linking", .{});
+    }
+    if (machine == .AVR and @"type" != .REL) {
+        if (comp.config.link_mode == .dynamic) return comp.link_diags.fail("AVR has no dynamic linking", .{});
+        if (comp.config.incremental) return comp.link_diags.fail("AVR: only object files can be updated incrementally, not programs", .{});
+        if (target.cpu.arch.endian() != std.lang.Endian.native) return comp.link_diags.fail("AVR: no programs on a big-endian computer, only object files", .{});
     }
     if (machine == .MIPS and target.abi.isN32()) {
         return comp.link_diags.fail("MIPS: the ABI N32 is not supported without LLD", .{});
@@ -6924,7 +6964,8 @@ fn initHeaders(
     // sole exception: it is ET_DYN yet emits no GOT/PLT (design §4.4), so the
     // scaffold is suppressed ONLY for the BPF machine. All other targets —
     // including non-dynamic static executables — keep the original behavior.
-    const emit_got_plt = @"type" != .REL and machine != .BPF;
+    // AVR has none either: `finalizeAvr` makes the program.
+    const emit_got_plt = @"type" != .REL and machine != .BPF and machine != .AVR;
     const have_arm_attributes = @"type" == .REL and machine == .ARM and arm_attributes.have;
     const have_eh_frame = machine.debugArch() != null and comp.config.any_unwind_tables;
     const have_self_hosted_debug_info = machine.debugArch() != null and switch (comp.config.debug_format) {
@@ -7313,6 +7354,7 @@ fn initHeaders(
                 .MIPS => .{ .int = link.mips.flags(comp.getTarget(), comp.config.pic or @"type" == .DYN) },
                 // sBPFv3 reference objects carry e_flags == 0x3 (FEAT-001 PC3).
                 .BPF => .{ .int = 0x3 },
+                .AVR => .{ .int = link.avr.flags(&comp.getTarget().cpu) },
                 // The ABI with local entries (ELFv2).
                 .PPC64 => .{ .int = 2 },
                 .PPC => .{ .int = 0 },
@@ -7618,7 +7660,7 @@ fn initHeaders(
                 .LOONGARCH, .SPARCV9, .ARM, .S390, .PPC64 => elf.targetPtrSize(),
                 .MIPS => 2 * elf.targetPtrSize(),
                 // sBPF has no GOT (unreachable: BPF never enters this block).
-                .BPF => unreachable,
+                .BPF, .AVR => unreachable,
             },
             .flags = .{ .WRITE = true, .ALLOC = true },
             .addralign = addr_align,
@@ -7879,7 +7921,7 @@ fn initHeaders(
 
             switch (machine) {
                 // sBPF has no PLT (static, relocation-free artifact).
-                .AARCH64, .RISCV, .BPF => @panic(@tagName(machine)),
+                .AARCH64, .RISCV, .BPF, .AVR => @panic(@tagName(machine)),
                 // The first entry stays empty: `DF_BIND_NOW` leaves nothing to resolve later.
                 .PPC64, .PPC => {},
                 .X86_64 => {
@@ -8136,7 +8178,7 @@ fn initHeaders(
             },
             // sBPF has no GOT, so there are no reserved words to populate (the .got
             // section was created with size 0 above).
-            .BPF => {},
+            .BPF, .AVR => {},
             .X86_64, .@"386", .PPC => {
                 // used by `GOTPC64`/`GOTPC32`/`GOTPC` in `addRelocAssumeCapacity`
                 elf.section_first_target_reloc.putAssumeCapacityNoClobber(elf.shndx.got, .none);
@@ -8241,7 +8283,7 @@ fn initHeaders(
                     .MIPS,
                     => elf.shndx.got.vaddr(elf),
                     // sBPF never reaches here (have_dynamic is false).
-                    .BPF => unreachable,
+                    .BPF, .AVR => unreachable,
 
                     //.QDSP6,
                     .X86_64,
@@ -8892,6 +8934,7 @@ const EhdrMachine = enum(u16) {
     S390 = @backingInt(std.elf.EM.S390),
     MIPS = @backingInt(std.elf.EM.MIPS),
     BPF = @backingInt(std.elf.EM.BPF),
+    AVR = @backingInt(std.elf.EM.AVR),
 
     fn toElf(m: EhdrMachine) std.elf.EM {
         return @bitCast(m);
@@ -8911,6 +8954,7 @@ const EhdrMachine = enum(u16) {
             .PPC64 => .powerpc64,
             .PPC => .powerpc,
             .SPARCV9 => .sparc64,
+            .AVR => .avr,
             else => null,
         };
     }
@@ -8955,6 +8999,8 @@ fn baseLoadableSegmentVAddr(elf: *const Elf) u64 {
             // 0x100000000 in the Solana contract (FEAT-001 PC3). EXEC output is
             // not produced for sBPF, but keep the arm consistent.
             .BPF => 0x100000000,
+            // Not the final addresses: see `finalizeAvr`.
+            .AVR => 0x10000,
         },
     };
 }
@@ -8984,11 +9030,11 @@ fn targetPageAlign(elf: *const Elf) Alignment {
         // sBPF segments are mapped by the Solana loader with 8-byte alignment, not
         // OS page granularity (FEAT-001 PC3: both LOAD segments have p_align 0x8).
         .BPF => 0x8,
+        .AVR => 0x8,
 
         //.@"68K" => 0x2000,
         //.AMDGPU => 0x10000,
         //.ARC_COMPACT2 => 0x2000,
-        //.AVR => 0x1,
         //.MSP430 => 0x4,
         //.QDSP6 => 0x10000,
         //.SPARC => 0x10000,
@@ -9018,7 +9064,7 @@ fn targetTlsVariant(elf: *const Elf) union(enum) {
         .MIPS => .{ .I_modified = .{ .tp_off = link.mips.tp_offset } },
         .ARM => .{ .I_original = .{ .tcb_size = 2 * elf.targetPtrSize() } },
         // sBPF has no TLS: on-chain code is single-threaded.
-        .BPF => unreachable,
+        .BPF, .AVR => unreachable,
     };
 }
 
@@ -9126,7 +9172,7 @@ const PltInfo = struct {
             // a zeroed no-PLT descriptor (rather than panicking) lets the BPF
             // non-dynamic path proceed. No .plt/.got.plt content is ever emitted
             // for BPF because have_dynamic is false (design §4.4).
-            .BPF => .{
+            .BPF, .AVR => .{
                 .got_plt = null,
                 .plt_sec = null,
                 .@"align" = .@"8",
@@ -9614,6 +9660,33 @@ fn navMapIndex(elf: *Elf, zcu: *Zcu, nav_index: InternPool.Nav.Index) Error!Node
 
                 }
             }
+            // AVR: constants that stay in the program memory, by which 64 KB of it.
+            const flash: ?[]const u8 = switch (nav.resolved.?.@"addrspace") {
+                .flash => if (is_code) null else ".progmem.data",
+                .flash1 => ".progmem1.data",
+                .flash2 => ".progmem2.data",
+                .flash3 => ".progmem3.data",
+                .flash4 => ".progmem4.data",
+                .flash5 => ".progmem5.data",
+                else => null,
+            };
+            if (flash) |name| if (elf.mapInputSection(.{
+                .name = name,
+                .flags = .{ .ALLOC = true },
+                .entsize = 0,
+                .type = .PROGBITS,
+            })) |shndx| {
+                break :section shndx;
+            } else |err| switch (err) {
+                else => |e| return e,
+                error.StripSection,
+                error.TlsSectionUnavailable,
+                error.UnsupportedSectionFlags,
+                error.SectionTypeConflict,
+                error.SectionFlagsConflict,
+                error.UnsupportedNobitsSection,
+                => return elf.base.comp.link_diags.fail("the section {q} holds something else than constants", .{name}),
+            };
             if (elf.base.comp.config.any_non_single_threaded and nav.resolved.?.@"threadlocal") {
                 break :section elf.shndx.tdata;
             } else if (!nav.resolved.?.@"const") {
@@ -12474,7 +12547,7 @@ fn ensureUnusedRelocCapacity(elf: *Elf, node: MappedFile.Node.Index, len: usize)
             // (design §4.4). Only the symbol/node reloc arrays (reserved
             // above) are used; the BPF reloc apply path writes section contents
             // directly.
-            if (elf.ehdrMachine() == .BPF) return;
+            if (elf.ehdrMachine() == .BPF or elf.ehdrMachine() == .AVR) return;
 
             const new_got_entries = len * 2; // at worst, every reloc is a new TLSGD
             try elf.got.ensureUnusedCapacity(gpa, new_got_entries);
@@ -13203,6 +13276,10 @@ fn addRelocAssumeCapacity(
                     try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .special(.sbf_call));
                 },
             },
+            .AVR => switch (link.avr.size(@"type".AVR) orelse return error.UnimplementedRelocation) {
+                0 => {},
+                else => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .avrType(@"type".AVR)),
+            },
         },
     }
 }
@@ -13240,6 +13317,7 @@ fn addRelocAssumeCapacityInner(
         // about TLS symbols being dynamic.)
         const want_static_value: bool = switch (@"type".target) {
             .rel, .abs => true,
+            .avr => true,
             .ppc => switch (@"type".action.ppc.of) {
                 .abs, .rel, .toc => true,
                 .got, .got_tpoff, .got_tlsgd, .tpoff, .dtpoff, .branch => false,
@@ -14080,7 +14158,9 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
 
     // Of a Solana program only what it uses is kept: `bpfImage` says what is missing there.
     const bpf_image = elf.ehdrMachine() == .BPF and !comp.config.use_llvm;
-    if (comp.config.output_mode == .Exe and elf.unknown_globals.count() > 0 and !bpf_image) {
+    // The same goes for a program for AVR: `finalizeAvr`.
+    const avr_image = elf.ehdrMachine() == .AVR and elf.ehdrType() != .REL;
+    if (comp.config.output_mode == .Exe and elf.unknown_globals.count() > 0 and !bpf_image and !avr_image) {
         for (elf.unknown_globals.keys()) |gsi| {
             diags.addError("undefined global symbol {q}", .{gsi.rawName(elf).slice(elf)});
         }
@@ -14098,7 +14178,7 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
     try elf.updateSegmentLoadAddresses();
     while (try elf.idle()) {}
     // What `bpfImage` makes is another file anyway.
-    if (elf.mf.compacts and elf.ehdrMachine() != .BPF) try elf.compact();
+    if (elf.mf.compacts and elf.ehdrMachine() != .BPF and !avr_image) try elf.compact();
 
     assert(elf.input_pending_index == elf.inputs.items.len);
     assert(elf.input_section_pending_index == elf.input_sections.items.len);
@@ -14188,6 +14268,11 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
             else => |e| return diags.fail("sBPF SIMD-0189 program-header finalization failed: {t}", .{e}),
         };
     }
+
+    if (avr_image) elf.finalizeAvr() catch |err| switch (err) {
+        error.AlreadyReported, error.OutOfMemory => |e| return e,
+        else => |e| return diags.fail("AVR: the program was not written: {t}", .{e}),
+    };
 
     if (elf.options.enable_link_snapshots) {
         elf.dumpStderr() catch |err| switch (err) {
@@ -14618,6 +14703,648 @@ fn bpfName(elf: *const Elf, ni: MappedFile.Node.Index) []const u8 {
         inline .nav, .uav, .lazy_code, .lazy_const_data => |mi| elf.bpfSymbolName(mi.zav(elf).symbol().id()),
         else => "an input file",
     };
+}
+
+/// A piece of a program for AVR: a function, a constant or a variable.
+const AvrPiece = struct {
+    bytes: []const u8,
+    /// In the file as the linker laid it out.
+    vaddr: u64,
+    where: Where,
+    alignment: u64,
+    /// Where it goes: as `link.avr` counts, data behind `link.avr.ram`.
+    at: u64 = undefined,
+
+    /// Its number in the file; 0 for the rare ones.
+    fn section(p: *const AvrPiece) u16 {
+        return switch (p.where) {
+            .data => 2,
+            .zero, .noinit => 3,
+            .eeprom, .fuse, .lock => 0,
+            else => 1,
+        };
+    }
+
+    const Where = enum {
+        /// A table of vectors of the program's own.
+        vectors,
+        flash,
+        flash1,
+        flash2,
+        flash3,
+        flash4,
+        flash5,
+        code,
+        /// RAM that the start of the program copies from behind the code, clears, or leaves alone.
+        data,
+        zero,
+        noinit,
+        eeprom,
+        fuse,
+        lock,
+
+        fn isRam(w: Where) bool {
+            return w == .data or w == .zero or w == .noinit;
+        }
+        /// Kept though nobody refers to it.
+        fn isRoot(w: Where) bool {
+            return switch (w) {
+                .vectors, .eeprom, .fuse, .lock => true,
+                else => false,
+            };
+        }
+        /// Those of the last three.
+        fn base(w: Where) u32 {
+            return switch (w) {
+                .eeprom => 0x81_0000,
+                .fuse => 0x82_0000,
+                .lock => 0x83_0000,
+                else => unreachable,
+            };
+        }
+    };
+};
+/// What a relocation of AVR refers to.
+const AvrTarget = union(enum) {
+    /// How far behind the start of what is at the node.
+    node: struct { ni: MappedFile.Node.Index, off: u64 },
+    /// Variables of input files that begin as zeros.
+    bss: u64,
+    /// A symbol that `finalizeAvr` defines.
+    own: AvrOwn,
+    absolute: u64,
+    undefined: Symbol.Id,
+    /// A section that does not belong to the program.
+    other,
+};
+/// By their names. What starts a program needs them (lib/std/start_avr.sig, or that of avr-libc).
+const AvrOwn = enum {
+    __data_start,
+    __data_end,
+    __data_load_start,
+    __data_load_end,
+    __bss_start,
+    __bss_end,
+    __heap_start,
+    /// The last address of the RAM.
+    __stack,
+};
+
+fn avrTarget(elf: *const Elf, reloc_target: Reloc.Target) AvrTarget {
+    const id = switch (reloc_target) {
+        .node => |ni| return .{ .node = .{ .ni = ni, .off = 0 } },
+        .section => return .other,
+        .symbol => |x| x.resolveAlias(elf),
+    };
+    const si = id.index(elf);
+    if (si.ptr(elf).node.unwrap()) |ni| return .{ .node = .{ .ni = ni, .off = id.value(elf) -% elf.getNodeVAddr(ni) } };
+    const shndx = si.shndx(elf);
+    if (shndx == .UNDEF) {
+        if (std.meta.stringToEnum(AvrOwn, elf.bpfSymbolName(id))) |x| return .{ .own = x };
+        switch (id.unwrap()) {
+            .local => {},
+            .global => |gsi| if (gsi.ptr(elf).status.bind == .weak) return .{ .absolute = 0 },
+        }
+        return .{ .undefined = id };
+    }
+    if (shndx == elf.shndx.bss) return .{ .bss = id.value(elf) -% shndx.vaddr(elf) };
+    if (shndx == .ABS) return .{ .absolute = id.value(elf) };
+    return .other;
+}
+/// What is at this node, or null if it does not belong to the program.
+fn avrPiece(elf: *Elf, ni: MappedFile.Node.Index, has_relocs: bool) ?AvrPiece {
+    const bytes = ni.slice(&elf.mf);
+    const size: u64 = switch (elf.getNode(ni)) {
+        .input_section => |isi| isi.ptr(elf).size,
+        .merge_section => bytes.len,
+        inline .nav, .uav, .lazy_code, .lazy_const_data => |mi| mi.zav(elf).symbol().id().size(elf),
+        else => return null,
+    };
+    const shndx = elf.getNodeShndx(ni);
+    const flags = shndx.flags(elf);
+    if (!flags.ALLOC) return null;
+    const name = shndx.name(elf).slice(elf);
+    const is = struct {
+        fn f(x: []const u8, part: []const u8) bool {
+            return std.mem.startsWith(u8, x, part) and (x.len == part.len or x[part.len] == '.');
+        }
+    }.f;
+    const own = bytes[0..@intCast(size)];
+    const where: AvrPiece.Where = if (is(name, ".vectors"))
+        .vectors
+    else if (is(name, ".progmem"))
+        .flash
+    else if (is(name, ".progmem1"))
+        .flash1
+    else if (is(name, ".progmem2"))
+        .flash2
+    else if (is(name, ".progmem3"))
+        .flash3
+    else if (is(name, ".progmem4"))
+        .flash4
+    else if (is(name, ".progmem5"))
+        .flash5
+    else if (is(name, ".eeprom"))
+        .eeprom
+    else if (is(name, ".fuse"))
+        .fuse
+    else if (is(name, ".lock"))
+        .lock
+    else if (is(name, ".noinit"))
+        .noinit
+    else if (flags.EXECINSTR)
+        .code
+    else data: {
+        if (has_relocs) break :data .data;
+        // Room in the program memory only for what is not zero.
+        const undef = switch (elf.getNode(ni)) {
+            .nav => |nmi| undef: {
+                const ip = &elf.base.comp.zcu.?.intern_pool;
+                break :undef ip.isUndef(ip.getNav(nmi.nav(elf)).resolved.?.value);
+            },
+            else => false,
+        };
+        break :data if (undef or std.mem.allEqual(u8, own, 0)) .zero else .data;
+    };
+    return .{
+        .bytes = own,
+        .vaddr = elf.getNodeVAddr(ni),
+        .where = where,
+        .alignment = @max(ni.alignment(&elf.mf).toByteUnits(), @as(u64, if (where == .code or where == .vectors) 2 else 1)),
+    };
+}
+/// The number of `__vector_1` and the like, as handlers of interrupts are called.
+fn avrVector(name: []const u8) ?u32 {
+    const prefix = "__vector_";
+    if (!std.mem.startsWith(u8, name, prefix) or name.len == prefix.len or !std.ascii.isDigit(name[prefix.len])) return null;
+    const n = std.fmt.parseInt(u32, name[prefix.len..], 10) catch return null;
+    return if (n == 0 or n > 255) null else n;
+}
+
+/// Writes the program for AVR. As for Solana, only what it uses is in it: what the entry point, the
+/// handlers of interrupts and a table of vectors refer to. From address 0 of the program memory on:
+///
+///   the vectors: a jump to the entry point, and one to each `__vector_N`; missing ones start the
+///   program again. Or the section ".vectors", if the program has one.
+///   jumps to functions that pointers cannot reach
+///   constants of the address space `.flash`
+///   functions, and between them the constants of `.flash1` to `.flash5` in their 64 KB
+///   the first values of the variables, which `_start` copies to the RAM
+fn finalizeAvr(elf: *Elf) !void {
+    const comp = elf.base.comp;
+    const gpa = comp.gpa;
+    const diags = &comp.link_diags;
+    const target = comp.getTarget();
+    const cpu = &target.cpu;
+    const avr = link.avr;
+
+    // The relocations of a node.
+    var first: std.AutoHashMapUnmanaged(MappedFile.Node.Index, usize) = .empty;
+    defer first.deinit(gpa);
+    const next = try gpa.alloc(usize, elf.relocs.items.len);
+    defer gpa.free(next);
+    const end = std.math.maxInt(usize);
+    for (elf.relocs.items, next, 0..) |*reloc, *n, i| {
+        n.* = end;
+        if (reloc.bits.deleted) continue;
+        const gop = try first.getOrPut(gpa, reloc.node);
+        if (gop.found_existing) n.* = gop.value_ptr.*;
+        gop.value_ptr.* = i;
+    }
+
+    var pieces: std.array_hash_map.Auto(MappedFile.Node.Index, AvrPiece) = .empty;
+    defer pieces.deinit(gpa);
+    const entry: ?AvrTarget = entry: {
+        const gsi = (elf.entry_gsi.unwrap() orelse break :entry null).resolveAlias(elf);
+        const to = elf.avrTarget(.{ .symbol = gsi.id() });
+        if (to != .node) return diags.fail("entry point symbol {q} is not a function", .{gsi.name(elf)});
+        const piece = elf.avrPiece(to.node.ni, first.contains(to.node.ni));
+        if (piece == null or piece.?.where != .code) return diags.fail("entry point symbol {q} is not a function", .{gsi.name(elf)});
+        try pieces.put(gpa, to.node.ni, piece.?);
+        break :entry to;
+    };
+    var handlers: [256]?AvrTarget = @splat(null);
+    var nvectors: u32 = 1;
+    var own_vectors = false;
+    for (0..elf.globals.items.len) |i| {
+        const gsi: Symbol.Global.Index = @fromBackingInt(@intCast(i));
+        if (!gsi.defined(elf)) continue;
+        const to = elf.avrTarget(.{ .symbol = gsi.id() });
+        if (to != .node or pieces.contains(to.node.ni)) continue;
+        const piece = elf.avrPiece(to.node.ni, first.contains(to.node.ni)) orelse continue;
+        const handler = if (piece.where == .code) avrVector(gsi.name(elf)) else null;
+        // Without an entry point nobody says what is needed: everything with a name for others.
+        const all = entry == null and gsi.ptr(elf).status.bind != .weak;
+        if (handler == null and !piece.where.isRoot() and !all) continue;
+        try pieces.put(gpa, to.node.ni, piece);
+        if (handler) |n| {
+            handlers[n] = to;
+            nvectors = @max(nvectors, n + 1);
+        }
+    }
+    // Those without a name for others.
+    for (elf.navs.values()) |*zav| {
+        const ni = zav.symbol().id().index(elf).ptr(elf).node.unwrap() orelse continue;
+        if (pieces.contains(ni)) continue;
+        const piece = elf.avrPiece(ni, first.contains(ni)) orelse continue;
+        if (piece.where.isRoot()) try pieces.put(gpa, ni, piece);
+    }
+    for (elf.input_sections.items) |*input| {
+        const ni = input.node;
+        if (pieces.contains(ni)) continue;
+        const piece = elf.avrPiece(ni, first.contains(ni)) orelse continue;
+        if (piece.where.isRoot()) try pieces.put(gpa, ni, piece);
+    }
+
+    // `pieces` grows on the way.
+    var missing: std.array_hash_map.Auto(Symbol.Id, void) = .empty;
+    defer missing.deinit(gpa);
+    var failed = false;
+    var k: usize = 0;
+    while (k < pieces.count()) : (k += 1) {
+        const user = pieces.keys()[k];
+        if (pieces.values()[k].where == .vectors) own_vectors = true;
+        var i = first.get(user) orelse end;
+        while (i != end) : (i = next[i]) switch (elf.avrTarget(elf.relocs.items[i].target())) {
+            .bss, .own, .absolute => {},
+            .node => |to| {
+                if (pieces.contains(to.ni)) continue;
+                try pieces.put(gpa, to.ni, elf.avrPiece(to.ni, first.contains(to.ni)) orelse {
+                    failed = true;
+                    diags.addError("reference to something that is not part of the program, in {q}", .{elf.bpfName(user)});
+                    continue;
+                });
+            },
+            .undefined => |id| {
+                failed = true;
+                if ((try missing.getOrPut(gpa, id)).found_existing) continue;
+                diags.addError("undefined symbol {q}, used by {q}", .{ elf.bpfSymbolName(id), elf.bpfName(user) });
+            },
+            .other => {
+                failed = true;
+                diags.addError("unsupported reference to a section, in {q}", .{elf.bpfName(user)});
+            },
+        };
+    }
+    if (failed) return error.AlreadyReported;
+    if (own_vectors or (entry == null and nvectors == 1)) nvectors = 0;
+
+    // Addresses.
+    const long_jumps = cpu.has(.avr, .jmpcall);
+    const vector_size: u32 = if (long_jumps) 4 else 2;
+    var order: std.ArrayList(u32) = .empty;
+    defer order.deinit(gpa);
+    try order.ensureTotalCapacity(gpa, pieces.count());
+    for (std.enums.values(AvrPiece.Where)) |where| {
+        for (pieces.values(), 0..) |*p, i| if (p.where == where) order.appendAssumeCapacity(@intCast(i));
+    }
+    // Which functions pointers refer to, if some of them may be out of reach: the place of a jump.
+    var stubs: std.array_hash_map.Auto(u64, AvrTarget) = .empty;
+    defer stubs.deinit(gpa);
+    var total: u64 = @as(u64, nvectors) * vector_size;
+    for (pieces.values()) |*p| if (@backingInt(p.where) <= @backingInt(AvrPiece.Where.data)) {
+        total += p.bytes.len + p.alignment;
+    };
+    const has_far_constants = for (pieces.values()) |*p| {
+        switch (p.where) {
+            .flash1, .flash2, .flash3, .flash4, .flash5 => break true,
+            else => {},
+        }
+    } else false;
+    if (total > avr.near or has_far_constants) for (pieces.keys()) |ni| {
+        var i = first.get(ni) orelse end;
+        while (i != end) : (i = next[i]) {
+            const reloc = &elf.relocs.items[i];
+            const kind = avrKind(reloc) orelse continue;
+            if (!avr.isPointer(kind)) continue;
+            const to = elf.avrTarget(reloc.target());
+            if (to != .node) continue;
+            try stubs.put(gpa, stubKey(to.node.ni, to.node.off +% reloc.addend.unsigned), to);
+        }
+    };
+
+    var at: u64 = @as(u64, nvectors) * vector_size;
+    var cursor: usize = 0;
+    const list = order.items;
+    const values = pieces.values();
+    while (cursor < list.len and values[list[cursor]].where == .vectors) : (cursor += 1) {
+        const p = &values[list[cursor]];
+        if (cursor != 0) return diags.fail("more than one table of vectors", .{});
+        p.at = 0;
+        at = std.mem.alignForward(u64, p.bytes.len, 2);
+    }
+    const stubs_at = at;
+    at += 4 * stubs.count();
+    while (cursor < list.len and values[list[cursor]].where == .flash) : (cursor += 1) {
+        const p = &values[list[cursor]];
+        at = std.mem.alignForward(u64, at, p.alignment);
+        p.at = at;
+        at += p.bytes.len;
+    }
+    if (at > 0x1_0000) return diags.fail("the constants in the address space 'flash' do not fit into the first 64 KB: {d} bytes too many", .{at - 0x1_0000});
+    // Functions, as many as there is room for before each part of the memory with constants.
+    const far_first = cursor;
+    while (cursor < list.len and values[list[cursor]].where != .code) : (cursor += 1) {
+        if (@backingInt(values[list[cursor]].where) > @backingInt(AvrPiece.Where.code)) break;
+    }
+    const far_constants = list[far_first..cursor];
+    var code_cursor = cursor;
+    var banks: [6]u64 = @splat(0);
+    for (far_constants) |i| {
+        const p = &values[i];
+        banks[@backingInt(p.where) - @backingInt(AvrPiece.Where.flash)] += p.bytes.len + p.alignment;
+    }
+    var far_cursor: usize = 0;
+    for (1..banks.len) |bank| {
+        if (banks[bank] == 0) continue;
+        const start: u64 = @as(u64, bank) << 16;
+        while (code_cursor < list.len and values[list[code_cursor]].where == .code) : (code_cursor += 1) {
+            const p = &values[list[code_cursor]];
+            const a = std.mem.alignForward(u64, at, p.alignment);
+            if (a + p.bytes.len > start) break;
+            p.at = a;
+            at = a + p.bytes.len;
+        }
+        at = @max(at, start);
+        while (far_cursor < far_constants.len) : (far_cursor += 1) {
+            const p = &values[far_constants[far_cursor]];
+            if (@backingInt(p.where) - @backingInt(AvrPiece.Where.flash) != bank) break;
+            at = std.mem.alignForward(u64, at, p.alignment);
+            p.at = at;
+            at += p.bytes.len;
+        }
+        if (at > start + 0x1_0000) return diags.fail("the constants in the address space 'flash{d}' do not fit into their 64 KB", .{bank});
+    }
+    while (code_cursor < list.len and values[list[code_cursor]].where == .code) : (code_cursor += 1) {
+        const p = &values[list[code_cursor]];
+        at = std.mem.alignForward(u64, at, p.alignment);
+        p.at = at;
+        at += p.bytes.len;
+    }
+    const text_size = std.mem.alignForward(u64, at, 2);
+
+    const device = cpu.model.name;
+    const memory = avr.memory(device);
+    const ram_start: u64 = avr.ram + @as(u64, if (memory) |m| m.start else elf.avrNumber("__DATA_REGION_ORIGIN__") orelse 0);
+    var ram_at = ram_start;
+    cursor = code_cursor;
+    var ends: [3]u64 = undefined;
+    for ([_]AvrPiece.Where{ .data, .zero, .noinit }, &ends) |where, *e| {
+        while (cursor < list.len and values[list[cursor]].where == where) : (cursor += 1) {
+            const p = &values[list[cursor]];
+            ram_at = std.mem.alignForward(u64, ram_at, p.alignment);
+            p.at = ram_at;
+            ram_at += p.bytes.len;
+        }
+        // Behind Sig's variables without a value those of the input files.
+        if (where == .zero) ram_at += elf.shndx.bss.size(elf);
+        e.* = ram_at;
+    }
+    const data_end, const bss_end, const ram_end = ends;
+    const bss_at = bss_end - elf.shndx.bss.size(elf);
+    var extra: [3]u32 = @splat(0);
+    while (cursor < list.len) : (cursor += 1) {
+        const p = &values[list[cursor]];
+        const x = &extra[@backingInt(p.where) - @backingInt(AvrPiece.Where.eeprom)];
+        x.* = @intCast(std.mem.alignForward(u64, x.*, p.alignment));
+        p.at = p.where.base() + x.*;
+        x.* += @intCast(p.bytes.len);
+    }
+
+    const ram_size: ?u64 = if (memory) |m| m.size else elf.avrNumber("__DATA_REGION_LENGTH__");
+    var needs_ram = ram_end != ram_start;
+    var needs_size = false;
+    for (pieces.keys()) |ni| {
+        var i = first.get(ni) orelse end;
+        while (i != end) : (i = next[i]) switch (elf.avrTarget(elf.relocs.items[i].target())) {
+            .own => |x| {
+                if (x == .__stack) needs_size = true;
+                if (x != .__data_load_start and x != .__data_load_end) needs_ram = true;
+            },
+            else => {},
+        };
+    }
+    if (memory == null and ((needs_ram and elf.avrNumber("__DATA_REGION_ORIGIN__") == null) or (needs_size and ram_size == null)))
+        return diags.fail("where the RAM of {q} is and how large it is are not known: name the device with -mcpu, or define the absolute symbols __DATA_REGION_ORIGIN__ and __DATA_REGION_LENGTH__", .{device});
+    if (ram_size) |n| if (ram_end - ram_start > n) return diags.fail("the variables do not fit into the RAM of {q}: {d} bytes of {d}", .{ device, ram_end - ram_start, n });
+    if (ram_end > avr.ram + 0x1_0000) return diags.fail("the variables do not fit into the RAM", .{});
+
+    const place: AvrPlaces = .{
+        .elf = elf,
+        .pieces = &pieces,
+        .bss = bss_at,
+        .own = .init(.{
+            .__data_start = ram_start,
+            .__data_end = data_end,
+            .__data_load_start = text_size,
+            .__data_load_end = text_size + (data_end - ram_start),
+            .__bss_start = data_end,
+            .__bss_end = bss_end,
+            .__heap_start = ram_end,
+            .__stack = ram_start + (ram_size orelse 1) - 1,
+        }),
+    };
+
+    // Contents.
+    const text = try gpa.alloc(u8, @intCast(text_size));
+    defer gpa.free(text);
+    @memset(text, 0xff); // as the memory is without a program
+    const data = try gpa.alloc(u8, @intCast(data_end - ram_start));
+    defer gpa.free(data);
+    @memset(data, 0);
+    var others: [3][]u8 = @splat(&.{});
+    defer for (others) |x| gpa.free(x);
+    for (&others, extra) |*x, n| {
+        x.* = try gpa.alloc(u8, n);
+        @memset(x.*, 0xff);
+    }
+    // Relative jumps go around in 8 KB, which is all that a processor without `jmp` has.
+    const wraps = !long_jumps;
+    if (wraps and text_size + data.len > 0x2000) return diags.fail("the program does not fit into the 8 KB of {q}: {d} bytes", .{ device, text_size + data.len });
+    for (0..nvectors) |n| {
+        const from = n * vector_size;
+        const to = if (n == 0) entry else handlers[n];
+        try avrJump(text[from..][0..vector_size], from, if (to) |x| place.of(x).? else 0, wraps);
+    }
+    for (stubs.keys(), stubs.values(), 0..) |key, to, n| {
+        const from = stubs_at + 4 * n;
+        const off = @as(u32, @truncate(key));
+        try avrJump(text[@intCast(from)..][0..4], from, place.of(.{ .node = .{ .ni = to.node.ni, .off = off } }).?, false);
+    }
+    for (pieces.keys(), pieces.values()) |ni, *p| {
+        const out: []u8 = (switch (p.where) {
+            .zero, .noinit => continue,
+            .data => data[@intCast(p.at - ram_start)..],
+            .eeprom, .fuse, .lock => others[@backingInt(p.where) - @backingInt(AvrPiece.Where.eeprom)][@intCast(p.at - p.where.base())..],
+            else => text[@intCast(p.at)..],
+        })[0..p.bytes.len];
+        @memcpy(out, p.bytes);
+        var i = first.get(ni) orelse end;
+        while (i != end) : (i = next[i]) {
+            const reloc = &elf.relocs.items[i];
+            const kind = avrKind(reloc) orelse return error.UnsupportedAvrRelocation;
+            const to = elf.avrTarget(reloc.target());
+            var val: i64 = @bitCast(place.of(to).? +% reloc.addend.unsigned);
+            if (avr.isPointer(kind) and val >= avr.near and to == .node) {
+                const n = stubs.getIndex(stubKey(to.node.ni, to.node.off +% reloc.addend.unsigned)).?;
+                val = @intCast(stubs_at + 4 * n);
+            }
+            if (reloc.offset > out.len or out.len - reloc.offset < avr.size(kind).?) return error.AvrRelocationOutOfBounds;
+            avr.apply(kind, val, @intCast(p.at + reloc.offset), wraps, out[@intCast(reloc.offset)..]) catch |err| switch (err) {
+                error.UnimplementedRelocation => return error.UnsupportedAvrRelocation,
+                else => {
+                    failed = true;
+                    diags.addError("relocation R_AVR_{t} in {q}: {s}", .{ kind, elf.bpfName(ni), switch (err) {
+                        error.RelocationOverflow => "the value does not fit",
+                        else => "an odd address in the program memory",
+                    } });
+                },
+            };
+        }
+    }
+    if (failed) return error.AlreadyReported;
+
+    // The file.
+    var sections: std.ArrayList(avr.Section) = .empty;
+    defer sections.deinit(gpa);
+    try sections.append(gpa, .{ .name = ".text", .kind = .code, .addr = 0, .load = 0, .bytes = text, .size = @intCast(text.len) });
+    try sections.append(gpa, .{ .name = ".data", .kind = .data, .addr = @intCast(ram_start), .load = @intCast(text_size), .bytes = data, .size = @intCast(data.len) });
+    try sections.append(gpa, .{ .name = ".bss", .kind = .zero, .addr = @intCast(data_end), .load = @intCast(data_end), .bytes = &.{}, .size = @intCast(ram_end - data_end) });
+    for (others, [_][]const u8{ ".eeprom", ".fuse", ".lock" }, [_]AvrPiece.Where{ .eeprom, .fuse, .lock }) |bytes, name, where| {
+        if (bytes.len != 0) try sections.append(gpa, .{ .name = name, .kind = .data, .addr = where.base(), .load = where.base(), .bytes = bytes, .size = @intCast(bytes.len) });
+    }
+    const loaded = sections.items.len;
+    defer for (sections.items[loaded..]) |x| gpa.free(x.bytes);
+    for (0..elf.shdrs.items.len) |i| {
+        const shndx: Section.Index = @fromBackingInt(@intCast(i + 1));
+        if (shndx.flags(elf).ALLOC) continue;
+        const name = shndx.name(elf).slice(elf);
+        if (!std.mem.startsWith(u8, name, ".debug_")) continue;
+        const bytes = shndx.node(elf).slice(&elf.mf)[0..@intCast(shndx.size(elf))];
+        if (bytes.len == 0) continue;
+        try sections.ensureUnusedCapacity(gpa, 1);
+        sections.appendAssumeCapacity(.{ .name = name, .kind = .debug, .bytes = try gpa.dupe(u8, bytes), .size = @intCast(bytes.len) });
+    }
+    if (sections.items.len != loaded) for (elf.relocs.items) |*reloc| {
+        // The others are final: places in sections for the debugger.
+        if (reloc.bits.deleted) continue;
+        if ((avrKind(reloc) orelse continue) != .@"32") continue;
+        switch (elf.getNode(reloc.node)) {
+            .nav, .uav, .lazy_code, .lazy_const_data => continue,
+            else => {},
+        }
+        const shndx = elf.getNodeShndx(reloc.node);
+        if (shndx.flags(elf).ALLOC) continue;
+        const name = shndx.name(elf).slice(elf);
+        const bytes = for (sections.items[loaded..]) |x| {
+            if (std.mem.eql(u8, x.name, name)) break x.bytes;
+        } else continue;
+        const to = elf.avrTarget(reloc.target());
+        const val: u64 = switch (to) {
+            .other => continue,
+            // All of the code.
+            .node => |x| if (elf.getNode(x.ni) == .compile_unit_range)
+                0
+            else if (elf.getNode(x.ni) == .zav_range_end)
+                text_size
+            else if (pieces.contains(x.ni))
+                place.of(to).? +% reloc.addend.unsigned
+            else if (elf.avrPiece(x.ni, true) != null)
+                // What the program does not use. No code is there.
+                0xffff_ffff
+            else
+                continue,
+            .undefined => 0,
+            .bss, .own, .absolute => place.of(to).? +% reloc.addend.unsigned,
+        };
+        const in = elf.getNodeVAddr(reloc.node) +% reloc.offset -% shndx.vaddr(elf);
+        if (in > bytes.len or bytes.len - in < 4) return error.AvrRelocationOutOfBounds;
+        std.mem.writeInt(u32, bytes[@intCast(in)..][0..4], @truncate(val), .little);
+    };
+
+    var symbols: std.ArrayList(avr.Symbol) = .empty;
+    defer symbols.deinit(gpa);
+    if (!comp.root_mod.strip) {
+        for (pieces.keys(), pieces.values()) |ni, *p| switch (elf.getNode(ni)) {
+            .nav, .uav, .lazy_code, .lazy_const_data => try symbols.append(gpa, .{
+                .name = elf.bpfName(ni),
+                .value = @intCast(p.at),
+                .size = @intCast(p.bytes.len),
+                .code = p.where == .code,
+                .section = p.section(),
+            }),
+            else => {},
+        };
+        for (0..elf.globals.items.len) |i| {
+            const gsi: Symbol.Global.Index = @fromBackingInt(@intCast(i));
+            if (!gsi.defined(elf)) continue;
+            const to = elf.avrTarget(.{ .symbol = gsi.id() });
+            if (to != .node) continue;
+            const p = pieces.getPtr(to.node.ni) orelse continue;
+            try symbols.append(gpa, .{
+                .name = gsi.name(elf),
+                .value = @intCast(place.of(to).?),
+                .size = @intCast(gsi.id().size(elf)),
+                .code = p.where == .code,
+                .section = p.section(),
+                .global = true,
+            });
+        }
+        for (std.enums.values(AvrOwn)) |x| try symbols.append(gpa, .{
+            .name = @tagName(x),
+            .value = @intCast(place.own.get(x)),
+            .global = true,
+        });
+        // In a file the others come first.
+        std.mem.sort(avr.Symbol, symbols.items, {}, avr.Symbol.before);
+    }
+    const file = try avr.writeFile(gpa, .{
+        .sections = sections.items,
+        .symbols = symbols.items,
+        .entry = if (entry) |x| @intCast(place.of(x).?) else 0,
+        .flags = avr.flags(cpu),
+    });
+    defer gpa.free(file);
+
+    // See `finalizeBpfSolanaObject`.
+    elf.mf.unmap();
+    const out_file = elf.base.file.?;
+    try out_file.writePositionalAll(comp.io, file, 0);
+    try out_file.setLength(comp.io, file.len);
+}
+const AvrPlaces = struct {
+    elf: *const Elf,
+    pieces: *const std.array_hash_map.Auto(MappedFile.Node.Index, AvrPiece),
+    bss: u64,
+    own: std.enums.EnumArray(AvrOwn, u64),
+
+    /// Null: nothing of the program.
+    fn of(x: *const AvrPlaces, to: AvrTarget) ?u64 {
+        return switch (to) {
+            .node => |n| (x.pieces.getPtr(n.ni) orelse return null).at +% n.off,
+            .bss => |off| x.bss +% off,
+            .own => |o| x.own.get(o),
+            .absolute => |v| v,
+            .undefined, .other => null,
+        };
+    }
+};
+fn stubKey(ni: MappedFile.Node.Index, off: u64) u64 {
+    return (@as(u64, @backingInt(ni)) << 32) | @as(u32, @truncate(off));
+}
+fn avrKind(reloc: *const Reloc) ?std.elf.R_AVR {
+    return if (reloc.bits.type.target == .avr) @fromBackingInt(@as(u32, reloc.bits.type.action.avr.kind)) else null;
+}
+/// rjmp or jmp at `from`.
+fn avrJump(dest: []u8, from: u64, to: u64, wraps: bool) link.avr.Error!void {
+    std.mem.writeInt(u16, dest[0..2], if (dest.len == 2) 0xc000 else 0x940c, .little);
+    try link.avr.apply(if (dest.len == 2) .@"13_PCREL" else .CALL, @intCast(to), @intCast(from), wraps, dest);
+}
+/// The value of an absolute symbol.
+fn avrNumber(elf: *const Elf, name: []const u8) ?u64 {
+    const gsi = elf.globalByName(.{ .name = name, .version = null }) orelse return null;
+    const to = elf.avrTarget(.{ .symbol = gsi.id() });
+    return if (to == .absolute and gsi.defined(elf)) to.absolute else null;
 }
 
 pub fn idle(elf: *Elf) link.Error!bool {
@@ -16102,7 +16829,7 @@ fn ensurePltEntry(elf: *Elf, gsi: Symbol.Global.Index) Error!bool {
 
     switch (elf.ehdrMachine()) {
         // sBPF has no PLT (static, relocation-free artifact), so this is never reached.
-        .AARCH64, .RISCV, .BPF => |machine| @panic(@tagName(machine)),
+        .AARCH64, .RISCV, .BPF, .AVR => |machine| @panic(@tagName(machine)),
         .ARM => {
             const plt_shdr = elf.shdrPtr(elf.shndx.plt).@"32";
             const old_size = 20 * (1 + @backingInt(plt_entry));
@@ -16720,7 +17447,7 @@ fn flushMovedPltSection(elf: *Elf, which: enum { plt, plt_sec, got_plt }, old_ad
 
     switch (elf.ehdrMachine()) {
         // sBPF has no PLT (static, relocation-free artifact), so this is never reached.
-        .AARCH64, .RISCV, .BPF => |machine| @panic(@tagName(machine)),
+        .AARCH64, .RISCV, .BPF, .AVR => |machine| @panic(@tagName(machine)),
         .ARM => {
             if (which == .got_plt) for (0..elf.plt.count()) |plt_index| {
                 const plt_entry: PltEntry = @fromBackingInt(@intCast(plt_index));

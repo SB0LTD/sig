@@ -303,6 +303,7 @@ pub fn create(arena: Allocator, options: CreateOptions) !*Module {
                 .stage2_loongarch,
                 .stage2_s390x,
                 .stage2_mips,
+                .stage2_avr,
                 .stage2_powerpc,
                 .stage2_sparc64,
                 => {},

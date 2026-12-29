@@ -5065,6 +5065,14 @@ pub fn callconvSupported(zcu: *Zcu, cc: std.lang.CallingConvention) union(enum) 
                 else => false,
             };
         },
+        .stage2_avr => {
+            dev.check(.avr_backend);
+            break :ok switch (cc) {
+                // `avr_builtin` is what the library's own helpers use: nobody can write one but in assembly.
+                .avr_gnu, .avr_signal, .avr_interrupt, .naked => true,
+                else => false,
+            };
+        },
         .stage2_mips => {
             dev.check(.mips_backend);
             break :ok switch (cc) {

@@ -65,6 +65,12 @@ pub const powerpc = struct {
     pub const lr = 65;
 };
 
+/// The numbers of what AVR has besides its 32 registers.
+pub const avr = struct {
+    pub const sp = 32;
+    pub const pc = 36;
+};
+
 const AddressSize = enum(u8) { @"32" = 4, @"64" = 8, _ };
 
 pub const Module = struct {
@@ -1631,6 +1637,13 @@ pub fn init(lf: *link.File, format: DW.Format) Dwarf {
                 .initial_instructions = comptime &.{
                     .{ .def_cfa = .{ .reg = mips.sp, .off = 0 } },
                 },
+            } else if (target.cpu.arch == .avr and target.ofmt == .elf) comptime .{
+                .code_alignment_factor = 1,
+                .data_alignment_factor = -1,
+                .return_address_register = avr.pc,
+                .initial_instructions = &.{
+                    .{ .def_cfa = .{ .reg = avr.sp, .off = 2 } },
+                },
             } else if (target.cpu.arch.isPowerpc() and target.ofmt == .elf) .{
                 .code_alignment_factor = 4,
                 .data_alignment_factor = if (target.ptrBitWidth() == 64) -8 else -4,
@@ -1655,7 +1668,7 @@ pub fn init(lf: *link.File, format: DW.Format) Dwarf {
         },
         .debug_line = .{
             .header = switch (target.cpu.arch) {
-                .x86_64, .x86, .aarch64, .s390x, .sparc64, .powerpc, .powerpcle, .powerpc64, .powerpc64le,
+                .x86_64, .x86, .aarch64, .avr, .s390x, .sparc64, .powerpc, .powerpcle, .powerpc64, .powerpc64le,
                 .mips, .mipsel, .mipsf32, .mipsf32el, .mipsf64, .mipsf64el,
                 .mipsf64n8, .mipsf64n8el, .mipsn8, .mipsn8el, .mipsr6, .mipsr6el,
                 .mips64, .mips64el, .mips64n8, .mips64n8el, .mips64r6, .mips64r6el,
@@ -2208,6 +2221,33 @@ pub fn genCie(
                 try df_w.writeByte(DW.CFA.val_offset);
                 try df_w.writeUleb128(sparc64.sp);
                 try df_w.writeUleb128(sparc64.bias);
+            },
+            .avr => {
+                // Nothing there can take part in unwinding while it runs: only a debugger reads it.
+                switch (format) {
+                    .eh_frame => try df_w.writeAll("zR\x00"),
+                    .debug_frame => try df_w.writeAll("\x00" ++ .{
+                        @backingInt(dwarf.address_size), 0,
+                    }),
+                }
+                try df_w.writeUleb128(dwarf.frame.header.code_alignment_factor);
+                try df_w.writeSleb128(dwarf.frame.header.data_alignment_factor);
+                try df_w.writeByte(avr.pc);
+                switch (format) {
+                    .eh_frame => {
+                        try df_w.writeUleb128(1);
+                        try df_w.writeByte(@bitCast(DW.EH.PE{ .type = .sdata4, .rel = .pcrel }));
+                    },
+                    .debug_frame => {},
+                }
+                try df_w.writeByte(DW.CFA.def_cfa);
+                try df_w.writeUleb128(avr.sp);
+                try df_w.writeUleb128(2);
+                // The return address, the upper byte first, ends there: SP points to the free byte
+                // below it.
+                try df_w.writeByte(DW.CFA.offset_extended);
+                try df_w.writeUleb128(avr.pc);
+                try df_w.writeUleb128(1);
             },
             .s390x, .powerpc, .powerpcle, .powerpc64, .powerpc64le => {
                 switch (format) {

@@ -2606,6 +2606,55 @@ pub const R_BPF = enum(u32) {
     _,
 };
 
+/// Relocations of AVR.
+pub const R_AVR = enum(u32) {
+    NONE = 0,
+    @"32" = 1,
+    /// `brbs` and `brbc`; from behind the instruction, as 13_PCREL is.
+    @"7_PCREL" = 2,
+    @"13_PCREL" = 3,
+    @"16" = 4,
+    /// A word address (half of a byte address), as `_PM` and `_GS` have it too.
+    @"16_PM" = 5,
+    /// `LDI`: the 8 bits that `ldi` and its relatives keep in two halves.
+    LO8_LDI = 6,
+    HI8_LDI = 7,
+    HH8_LDI = 8,
+    LO8_LDI_NEG = 9,
+    HI8_LDI_NEG = 10,
+    HH8_LDI_NEG = 11,
+    LO8_LDI_PM = 12,
+    HI8_LDI_PM = 13,
+    HH8_LDI_PM = 14,
+    LO8_LDI_PM_NEG = 15,
+    HI8_LDI_PM_NEG = 16,
+    HH8_LDI_PM_NEG = 17,
+    /// `call` and `jmp`: 22 bits.
+    CALL = 18,
+    LDI = 19,
+    /// The distance of `ldd` and `std`.
+    @"6" = 20,
+    @"6_ADIW" = 21,
+    MS8_LDI = 22,
+    MS8_LDI_NEG = 23,
+    /// `GS`: over a jump in the first 128 KB if the function is behind them.
+    LO8_LDI_GS = 24,
+    HI8_LDI_GS = 25,
+    @"8" = 26,
+    @"8_LO8" = 27,
+    @"8_HI8" = 28,
+    @"8_HLO8" = 29,
+    /// The distance of two places that relaxation may change: the field has it already.
+    DIFF8 = 30,
+    DIFF16 = 31,
+    DIFF32 = 32,
+    LDS_STS_16 = 33,
+    PORT6 = 34,
+    PORT5 = 35,
+    @"32_PCREL" = 36,
+    _,
+};
+
 /// Relocations of 32-bit ARM ("ELF for the Arm Architecture"). `THM_` are those of Thumb code.
 pub const R_ARM = enum(u32) {
     NONE = 0,

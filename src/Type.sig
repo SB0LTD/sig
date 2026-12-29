@@ -1177,6 +1177,7 @@ pub fn abiSize(ty: Type, zcu: *const Zcu) u64 {
                 .stage2_x86,
                 .stage2_s390x,
                 .stage2_mips,
+                .stage2_avr,
                 .stage2_powerpc,
                 .stage2_sparc64,
                 .other,
