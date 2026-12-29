@@ -7,7 +7,6 @@ const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
 
 test "implicit cast vector to array - bool" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -32,7 +31,6 @@ test "implicit cast vector to array - bool" {
 
 test "implicit cast array to vector - bool" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
 
     const S = struct {
         fn doTheTest() !void {
@@ -55,7 +53,6 @@ test "implicit cast array to vector - bool" {
 }
 
 test "vector wrap operators" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
@@ -78,7 +75,6 @@ test "vector wrap operators" {
 }
 
 test "vector bin compares with mem.eql" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
@@ -102,7 +98,6 @@ test "vector bin compares with mem.eql" {
 }
 
 test "vector int operators" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
@@ -124,7 +119,6 @@ test "vector int operators" {
 }
 
 test "vector float operators" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
@@ -160,7 +154,6 @@ test "vector float operators" {
 }
 
 test "vector bit operators" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
@@ -191,7 +184,6 @@ test "vector bit operators" {
 }
 
 test "implicit cast vector to array" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
@@ -211,7 +203,6 @@ test "implicit cast vector to array" {
 }
 
 test "array to vector" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
@@ -230,7 +221,6 @@ test "array to vector" {
 }
 
 test "array of abi-sized integer to vector of same type" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
@@ -315,7 +305,6 @@ test "array of abi-sized integer to vector of same type" {
 }
 
 test "array of float to vector of same type" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
@@ -376,7 +365,6 @@ test "array of float to vector of same type" {
 
 test "array of non-abi-sized integer to vector of same type" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
@@ -429,7 +417,6 @@ test "array of non-abi-sized integer to vector of same type" {
 
 test "array vector coercion - odd sizes" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
@@ -467,7 +454,6 @@ test "array vector coercion - odd sizes" {
 }
 
 test "array to vector with element type coercion" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
@@ -505,7 +491,6 @@ test "peer type resolution with coercible element types" {
 
 test "tuple to vector" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
@@ -527,7 +512,6 @@ test "tuple to vector" {
 }
 
 test "vector casts of sizes not divisible by 8" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
@@ -635,7 +619,6 @@ test "initialize vector which is a struct field" {
 }
 
 test "vector comparison operators" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
@@ -680,7 +663,6 @@ test "vector comparison operators" {
 }
 
 test "vector division operators" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
@@ -807,7 +789,6 @@ test "vector division operators" {
 
 test "vector bitwise not operator" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
@@ -840,7 +821,6 @@ test "vector bitwise not operator" {
 
 test "vector boolean not operator" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
@@ -862,7 +842,6 @@ test "vector boolean not operator" {
 }
 
 test "vector shift operators" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
@@ -932,7 +911,6 @@ test "vector shift operators" {
 }
 
 test "vector reduce operation" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
@@ -1106,7 +1084,6 @@ test "vector @reduce comptime" {
 }
 
 test "saturating add" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
@@ -1206,7 +1183,6 @@ test "saturating add" {
 }
 
 test "saturating subtraction" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
@@ -1298,7 +1274,6 @@ test "saturating subtraction" {
 }
 
 test "saturating multiplication" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
@@ -1322,7 +1297,6 @@ test "saturating multiplication" {
 }
 
 test "saturating shift-left" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
@@ -1346,7 +1320,6 @@ test "saturating shift-left" {
 
 test "multiplication-assignment operator with an array operand" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
@@ -1365,7 +1338,6 @@ test "multiplication-assignment operator with an array operand" {
 }
 
 test "@addWithOverflow" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
@@ -1412,7 +1384,6 @@ test "@addWithOverflow" {
 }
 
 test "@subWithOverflow" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
@@ -1444,7 +1415,6 @@ test "@subWithOverflow" {
 
 test "@mulWithOverflow" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
@@ -1465,7 +1435,6 @@ test "@mulWithOverflow" {
 
 test "@shlWithOverflow" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
@@ -1494,6 +1463,7 @@ test "alignment of vectors" {
     });
     try expect(@alignOf(@Vector(2, u1)) == switch (builtin.sig_backend) {
         else => 1,
+        .stage2_aarch64 => 2,
         .stage2_c, .stage2_wasm => @alignOf(u1),
         .stage2_x86_64 => 16,
     });
@@ -1525,7 +1495,6 @@ test "loading the second vector from a slice of vectors" {
 }
 
 test "array of vectors is copied" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
@@ -1548,7 +1517,6 @@ test "array of vectors is copied" {
 }
 
 test "byte vector initialized in inline function" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
@@ -1590,7 +1558,6 @@ test "zero multiplicand" {
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const zeros = @Vector(2, u32){ 0.0, 0.0 };
@@ -1634,7 +1601,6 @@ test "modRem with zero divisor" {
 
 test "array operands to shuffle are coerced to vectors" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
@@ -1649,7 +1615,6 @@ test "array operands to shuffle are coerced to vectors" {
 
 test "load packed vector element" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
@@ -1661,7 +1626,6 @@ test "load packed vector element" {
 
 test "store packed vector element" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
@@ -1674,7 +1638,6 @@ test "store packed vector element" {
 }
 
 test "store to vector in slice" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
@@ -1691,7 +1654,6 @@ test "store to vector in slice" {
 }
 
 test "store vector with memset" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest; // TODO
@@ -1722,7 +1684,6 @@ test "store vector with memset" {
 
 test "addition of vectors represented as strings" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
 
     const V = @Vector(3, u8);
@@ -1733,7 +1694,6 @@ test "addition of vectors represented as strings" {
 
 test "compare vectors with different element types" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
@@ -1779,7 +1739,6 @@ test "boolean vector with 2 or more booleans" {
 }
 
 test "bitcast to vector with different child type" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
@@ -1833,7 +1792,6 @@ test "@reduce on bool vector" {
 }
 
 test "bitcast vector to array of smaller vectors" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
@@ -1853,7 +1811,6 @@ test "bitcast vector to array of smaller vectors" {
 }
 
 test "runtime index into comptime-known array of aggregates holding a vector" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;

@@ -107,6 +107,48 @@ pub const Loop = struct {
     }
 };
 
+/// Nothing selected yet; what types say about arguments can be asked.
+pub fn forTypes(pt: Zcu.PerThread, air: *const Air, nav: InternPool.Nav.Index, target: *const std.Target) Select {
+    return .{
+        .pt = pt,
+        .target = target,
+        .air = air.*,
+        .nav_index = nav,
+
+        .def_order = .empty,
+        .blocks = .empty,
+        .loops = .empty,
+        .active_loops = .empty,
+        .loop_live = .{
+            .set = .empty,
+            .list = .empty,
+        },
+        .dom_start = 0,
+        .dom_len = 0,
+        .dom = .empty,
+
+        .saved_registers = .empty,
+        .instructions = .empty,
+        .literals = .empty,
+        .nav_relocs = .empty,
+        .uav_relocs = .empty,
+        .lazy_relocs = .empty,
+        .global_relocs = .empty,
+        .literal_relocs = .empty,
+        .owned_reloc_names = .empty,
+
+        .returns = false,
+        .va_list = undefined,
+        .stack_size = 0,
+        .returned_slot = null,
+        .stack_align = .@"16",
+
+        .live_registers = comptime .initFill(.free),
+        .live_values = .empty,
+        .values = .empty,
+    };
+}
+
 pub fn deinit(isel: *Select) void {
     const gpa = isel.pt.zcu.gpa;
 
@@ -1325,7 +1367,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                 const int_info = ty.intInfo(zcu);
                 if (try isel.helperIntBits(air_tag, ty, 64)) |_| {
                     const amount_ty = isel.air.typeOf(bin_op.rhs, ip);
-                    if (!amount_ty.isAbiInt(zcu) or amount_ty.intInfo(zcu).bits > 64)
+                    if (!amount_ty.isAbiInt(zcu) or amount_ty.intInfo(zcu).bits > wide_int_max_bits)
                         return isel.fail("bad {t} amount {f}", .{ air_tag, isel.fmtType(amount_ty) });
                     try isel.wideShift(res_vi.value, ty, "__shlsatei4", bin_op.lhs, bin_op.rhs);
                     break :unused;
@@ -1335,13 +1377,24 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                     // The shift amount of a 1 bit integer has no bits.
                     1 => return isel.fail("unimplemented {t} {f}", .{ air_tag, isel.fmtType(ty) }),
                     2...64 => {
+                        const amount_ty = isel.air.typeOf(bin_op.rhs, ip);
+                        const amount_bits = if (amount_ty.isAbiInt(zcu)) amount_ty.intInfo(zcu).bits else std.math.maxInt(u16);
+                        if (amount_bits > wide_int_max_bits)
+                            return isel.fail("bad {t} amount {f}", .{ air_tag, isel.fmtType(amount_ty) });
                         const res_ra = try res_vi.value.defReg(isel) orelse break :unused;
                         const lhs_vi = try isel.use(bin_op.lhs);
-                        const rhs_vi = try isel.use(bin_op.rhs);
                         const lhs_mat = try lhs_vi.matReg(isel);
-                        const rhs_mat = try rhs_vi.matReg(isel);
-                        try isel.narrowShlSat(int_info, res_ra, lhs_mat.ra, rhs_mat.ra);
-                        try rhs_mat.finish(isel);
+                        if (amount_bits > 64) {
+                            const amount_ra = try isel.allocIntReg();
+                            defer isel.freeReg(amount_ra);
+                            try isel.narrowShlSat(int_info, res_ra, lhs_mat.ra, amount_ra, 64);
+                            try isel.clampedAmount(amount_ra, bin_op.rhs);
+                        } else {
+                            const rhs_vi = try isel.use(bin_op.rhs);
+                            const rhs_mat = try rhs_vi.matReg(isel);
+                            try isel.narrowShlSat(int_info, res_ra, lhs_mat.ra, rhs_mat.ra, @intCast(amount_bits));
+                            try rhs_mat.finish(isel);
+                        }
                         try lhs_mat.finish(isel);
                     },
                     else => return isel.fail("too big {t} {f}", .{ air_tag, isel.fmtType(ty) }),
@@ -2469,6 +2522,13 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             16, 32, 64 => {
                                 const res_ra = try res_vi.value.defReg(isel) orelse break :unused;
                                 try call.prepareReturn(isel);
+                                // The code below writes the result register before its last use of `rhs`
+                                // and before values that live across the call come back.
+                                const res_lock = isel.lockRegIfFree(res_ra);
+                                defer res_lock.unlock(isel);
+                                // Values that live across the call come back after what follows here, which
+                                // uses registers of its own.
+                                try call.finishReturn(isel);
                                 const rem_ra: Register.Alias = .v0;
                                 const temp1_ra: Register.Alias = .v1;
                                 const temp2_ra: Register.Alias = switch (res_ra) {
@@ -2488,37 +2548,39 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                                 });
                                 const rhs_vi = try isel.use(bin_op.rhs);
                                 const rhs_mat = try rhs_vi.matReg(isel);
-                                try isel.emit(bits: switch (bits) {
+                                // Without `fullfp16` all of it is done in `f32`.
+                                const rhs_ra: Register.Alias = if (!need_fcvt)
+                                    rhs_mat.ra
+                                else if (temp2_ra == Register.Alias.v3) .v2 else .v3;
+                                const op_bits = if (need_fcvt) 32 else bits;
+                                try isel.emit(switch (op_bits) {
                                     else => unreachable,
-                                    16 => if (need_fcvt)
-                                        continue :bits 32
-                                    else
-                                        .fadd(temp2_ra.h(), rem_ra.h(), rhs_mat.ra.h()),
-                                    32 => .fadd(temp2_ra.s(), rem_ra.s(), rhs_mat.ra.s()),
-                                    64 => .fadd(temp2_ra.d(), rem_ra.d(), rhs_mat.ra.d()),
+                                    16 => .fadd(temp2_ra.h(), rem_ra.h(), rhs_ra.h()),
+                                    32 => .fadd(temp2_ra.s(), rem_ra.s(), rhs_ra.s()),
+                                    64 => .fadd(temp2_ra.d(), rem_ra.d(), rhs_ra.d()),
                                 });
-                                if (need_fcvt) {
-                                    try isel.emit(.fcvt(rhs_mat.ra.s(), rhs_mat.ra.h()));
-                                    try isel.emit(.fcvt(rem_ra.s(), rem_ra.h()));
-                                }
                                 try isel.emit(.orr(temp1_ra.@"8b"(), temp1_ra.@"8b"(), .{
                                     .register = temp2_ra.@"8b"(),
                                 }));
-                                try isel.emit(switch (bits) {
+                                try isel.emit(switch (op_bits) {
                                     else => unreachable,
                                     16 => .cmge(temp1_ra.@"4h"(), temp1_ra.@"4h"(), .zero),
                                     32 => .cmge(temp1_ra.@"2s"(), temp1_ra.@"2s"(), .zero),
                                     64 => .cmge(temp1_ra.d(), temp1_ra.d(), .zero),
                                 });
-                                try isel.emit(switch (bits) {
+                                try isel.emit(switch (op_bits) {
                                     else => unreachable,
                                     16 => .fcmeq(temp2_ra.h(), rem_ra.h(), .zero),
                                     32 => .fcmeq(temp2_ra.s(), rem_ra.s(), .zero),
                                     64 => .fcmeq(temp2_ra.d(), rem_ra.d(), .zero),
                                 });
                                 try isel.emit(.eor(temp1_ra.@"8b"(), rem_ra.@"8b"(), .{
-                                    .register = rhs_mat.ra.@"8b"(),
+                                    .register = rhs_ra.@"8b"(),
                                 }));
+                                if (need_fcvt) {
+                                    try isel.emit(.fcvt(rhs_ra.s(), rhs_mat.ra.h()));
+                                    try isel.emit(.fcvt(rem_ra.s(), rem_ra.h()));
+                                }
                                 try rhs_mat.finish(isel);
                                 try call.finishReturn(isel);
                             },
@@ -2537,6 +2599,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                                         try call.returnLiveIn(isel, res_lo64_vi.?, .r0);
                                     },
                                 }
+                                try call.finishReturn(isel);
                                 const skip_label = isel.instructions.items.len;
                                 try isel.global_relocs.append(gpa, .{
                                     .name = switch (bits) {
@@ -2559,12 +2622,6 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                                         const rhs_lo64_ra: Register.Alias = .r2;
                                         const rhs_hi16_ra: Register.Alias = .r3;
                                         const temp_ra: Register.Alias = .r4;
-                                        var rhs_hi16_it = rhs_vi.field(ty, 8, 8);
-                                        const rhs_hi16_vi = try rhs_hi16_it.only(isel);
-                                        try call.paramLiveOut(isel, rhs_hi16_vi.?, rhs_hi16_ra);
-                                        var rhs_lo64_it = rhs_vi.field(ty, 0, 8);
-                                        const rhs_lo64_vi = try rhs_lo64_it.only(isel);
-                                        try call.paramLiveOut(isel, rhs_lo64_vi.?, rhs_lo64_ra);
                                         try isel.emit(.cbz(
                                             temp_ra.x(),
                                             @intCast((isel.instructions.items.len + 1 - skip_label) << 2),
@@ -2581,34 +2638,39 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                                         try isel.emit(.eor(temp_ra.w(), lhs_hi16_ra.w(), .{
                                             .register = rhs_hi16_ra.w(),
                                         }));
+                                        // Executes first: the code above reads the divisor.
+                                        var rhs_hi16_it = rhs_vi.field(ty, 8, 8);
+                                        const rhs_hi16_vi = try rhs_hi16_it.only(isel);
+                                        try call.paramLiveOut(isel, rhs_hi16_vi.?, rhs_hi16_ra);
+                                        var rhs_lo64_it = rhs_vi.field(ty, 0, 8);
+                                        const rhs_lo64_vi = try rhs_lo64_it.only(isel);
+                                        try call.paramLiveOut(isel, rhs_lo64_vi.?, rhs_lo64_ra);
                                     },
                                     128 => {
                                         const lhs_ra: Register.Alias = .v0;
                                         const rhs_ra: Register.Alias = .v1;
                                         const temp1_ra: Register.Alias = .r0;
                                         const temp2_ra: Register.Alias = .r1;
-                                        try call.paramLiveOut(isel, rhs_vi, rhs_ra);
-                                        try isel.emit(.@"b."(
-                                            .pl,
-                                            @intCast((isel.instructions.items.len + 1 - skip_label) << 2),
-                                        ));
+                                        // The divisor is added when the remainder is not zero and has the
+                                        // other sign:
+                                        //   fmov temp1, rem.d[1] ; fmov temp2, rhs.d[1] ; eor temp2, temp1, temp2
+                                        //   tbz temp2, #63, skip ; fmov temp2, rem.d[0]
+                                        //   orr temp1, temp2, temp1, lsl #1 ; cbz temp1, skip
                                         try isel.emit(.cbz(
                                             temp1_ra.x(),
                                             @intCast((isel.instructions.items.len + 1 - skip_label) << 2),
                                         ));
-                                        try isel.emit(.orr(temp1_ra.x(), temp1_ra.x(), .{ .shifted_register = .{
-                                            .register = temp2_ra.x(),
+                                        try isel.emit(.orr(temp1_ra.x(), temp2_ra.x(), .{ .shifted_register = .{
+                                            .register = temp1_ra.x(),
                                             .shift = .{ .lsl = 1 },
                                         } }));
-                                        try isel.emit(.fmov(temp1_ra.x(), .{
-                                            .register = rhs_ra.d(),
-                                        }));
+                                        try isel.emit(.fmov(temp2_ra.x(), .{ .register = lhs_ra.d() }));
                                         try isel.emit(.tbz(
-                                            temp1_ra.x(),
+                                            temp2_ra.x(),
                                             63,
                                             @intCast((isel.instructions.items.len + 1 - skip_label) << 2),
                                         ));
-                                        try isel.emit(.eor(temp1_ra.x(), temp1_ra.x(), .{
+                                        try isel.emit(.eor(temp2_ra.x(), temp1_ra.x(), .{
                                             .register = temp2_ra.x(),
                                         }));
                                         try isel.emit(.fmov(temp2_ra.x(), .{
@@ -2617,6 +2679,8 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                                         try isel.emit(.fmov(temp1_ra.x(), .{
                                             .register = lhs_ra.@"d[]"(1),
                                         }));
+                                        // Executes first: the code above reads the divisor.
+                                        try call.paramLiveOut(isel, rhs_vi, rhs_ra);
                                     },
                                 }
                                 try call.finishReturn(isel);
@@ -3928,7 +3992,13 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         const res_hi64_ra = try res_hi64_vi.?.defReg(isel);
                         var res_lo64_it = res_vi.value.field(ty, 0, 8);
                         const res_lo64_vi = try res_lo64_it.only(isel);
-                        const res_lo64_ra = try res_lo64_vi.?.defReg(isel);
+                        const res_lo64_ra = res_lo64_ra: {
+                            // A half that only has a stack slot gets a register that is free again already:
+                            // the other half must not get the same one.
+                            const res_hi64_lock: RegLock = if (res_hi64_ra) |ra| isel.tryLockReg(ra) else .empty;
+                            defer res_hi64_lock.unlock(isel);
+                            break :res_lo64_ra try res_lo64_vi.?.defReg(isel);
+                        };
                         if (res_hi64_ra == null and res_lo64_ra == null) break :unused;
                         if (res_hi64_ra) |res_ra| switch (air_tag) {
                             else => unreachable,
@@ -4222,6 +4292,9 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         129...wide_int_helper_max_bits => try isel.wideResize(dst_vi.value, dst_ty, ty_op.operand, src_ty),
                         else => return isel.fail("bad {t} {f} {f}", .{ air_tag, isel.fmtType(dst_ty), isel.fmtType(src_ty) }),
                     }
+                } else if (dst_tag == .@"union" and dst_ty.abiSize(zcu) == src_ty.abiSize(zcu)) {
+                    // A union whose fields have no bits is its tag.
+                    try dst_vi.value.move(isel, ty_op.operand);
                 } else if (dst_tag == .bool and src_ty.isAbiInt(zcu) and src_ty.intInfo(zcu).bits == 1) {
                     // Canonicalize the single bit, including sign-extended i1.
                     // Bool is intentionally not isAbiInt.
@@ -5261,7 +5334,13 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             const res_hi64_ra = try res_hi64_vi.?.defReg(isel);
                             var res_lo64_it = res_vi.value.field(ty, 0, 8);
                             const res_lo64_vi = try res_lo64_it.only(isel);
-                            const res_lo64_ra = try res_lo64_vi.?.defReg(isel);
+                            const res_lo64_ra = res_lo64_ra: {
+                                // A half that only has a stack slot gets a register that is free again already:
+                                // the other half must not get the same one.
+                                const res_hi64_lock: RegLock = if (res_hi64_ra) |ra| isel.tryLockReg(ra) else .empty;
+                                defer res_hi64_lock.unlock(isel);
+                                break :res_lo64_ra try res_lo64_vi.?.defReg(isel);
+                            };
                             if (res_hi64_ra == null and res_lo64_ra == null) break :unused;
                             const src_ty = isel.air.typeOf(ty_op.operand, ip);
                             const src_vi = try isel.use(ty_op.operand);
@@ -5469,6 +5548,21 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             const lhs_vi = try isel.use(bin_op.lhs);
                             const rhs_vi = try isel.use(bin_op.rhs);
                             const payload_size = ZigType.abiSize(.fromInterned(payload_ty), zcu);
+                            if (payload_size == 0) {
+                                // Only the has-value flags exist.
+                                var lhs_flag_it = lhs_vi.field(ty, 0, 1);
+                                const lhs_flag_vi = try lhs_flag_it.only(isel);
+                                var rhs_flag_it = rhs_vi.field(ty, 0, 1);
+                                const rhs_flag_vi = try rhs_flag_it.only(isel);
+                                _ = try isel.cmp(
+                                    try res_vi.value.defReg(isel) orelse break :unused,
+                                    .bool,
+                                    lhs_flag_vi.?,
+                                    air_tag.toCmpOp().?,
+                                    rhs_flag_vi.?,
+                                );
+                                break :unused;
+                            }
                             var lhs_payload_part_it = lhs_vi.field(ty, 0, payload_size);
                             const lhs_payload_part_vi = try lhs_payload_part_it.only(isel);
                             var rhs_payload_part_it = rhs_vi.field(ty, 0, payload_size);
@@ -5548,6 +5642,8 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                 .{ .signedness = .unsigned, .bits = 1 }
             else if (cond_ty.isAbiInt(zcu))
                 cond_ty.intInfo(zcu)
+            else if (cond_ty.isPtrAtRuntime(zcu))
+                .{ .signedness = .unsigned, .bits = 64 }
             else
                 return isel.fail("bad switch cond {f}", .{isel.fmtType(cond_ty)});
 
@@ -5640,7 +5736,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             .{ .immediate = pos_imm },
                             .{ .n = false, .z = true, .c = false, .v = false },
                             if (case_range_index > 0) .hi else .ne,
-                        )) else if (std.math.cast(u5, -delta_int)) |neg_imm| try isel.emit(.ccmn(
+                        )) else if (std.math.cast(u5, -%delta_int)) |neg_imm| try isel.emit(.ccmn(
                             adjusted_reg,
                             .{ .immediate = neg_imm },
                             .{ .n = false, .z = true, .c = false, .v = false },
@@ -5666,7 +5762,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             zero_reg,
                             adjusted_reg,
                             .{ .immediate = pos_imm },
-                        )) else if (std.math.cast(u12, -delta_int)) |neg_imm| try isel.emit(.adds(
+                        )) else if (std.math.cast(u12, -%delta_int)) |neg_imm| try isel.emit(.adds(
                             zero_reg,
                             adjusted_reg,
                             .{ .immediate = neg_imm },
@@ -5677,8 +5773,8 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             zero_reg,
                             adjusted_reg,
                             .{ .shifted_immediate = .{ .immediate = pos_imm_lsr_12, .lsl = .@"12" } },
-                        )) else if (if (@as(i12, @truncate(-delta_int)) == 0)
-                            std.math.cast(u12, -delta_int >> 12)
+                        )) else if (if (@as(i12, @truncate(-%delta_int)) == 0)
+                            std.math.cast(u12, -%delta_int >> 12)
                         else
                             null) |neg_imm_lsr_12| try isel.emit(.adds(
                             zero_reg,
@@ -5704,7 +5800,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                                 adjusted_reg,
                                 cond_reg,
                                 .{ .immediate = pos_imm },
-                            )) else if (std.math.cast(u12, -low_int)) |neg_imm| try isel.emit(.add(
+                            )) else if (std.math.cast(u12, -%low_int)) |neg_imm| try isel.emit(.add(
                                 adjusted_reg,
                                 cond_reg,
                                 .{ .immediate = neg_imm },
@@ -5715,8 +5811,8 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                                 adjusted_reg,
                                 cond_reg,
                                 .{ .shifted_immediate = .{ .immediate = pos_imm_lsr_12, .lsl = .@"12" } },
-                            )) else if (if (@as(i12, @truncate(-low_int)) == 0)
-                                std.math.cast(u12, -low_int >> 12)
+                            )) else if (if (@as(i12, @truncate(-%low_int)) == 0)
+                                std.math.cast(u12, -%low_int >> 12)
                             else
                                 null) |neg_imm_lsr_12| try isel.emit(.add(
                                 adjusted_reg,
@@ -5755,7 +5851,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             .{ .immediate = pos_imm },
                             .{ .n = false, .z = true, .c = false, .v = false },
                             .ne,
-                        )) else if (std.math.cast(u5, -item_int)) |neg_imm| try isel.emit(.ccmn(
+                        )) else if (std.math.cast(u5, -%item_int)) |neg_imm| try isel.emit(.ccmn(
                             cond_reg,
                             .{ .immediate = neg_imm },
                             .{ .n = false, .z = true, .c = false, .v = false },
@@ -5781,7 +5877,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             zero_reg,
                             cond_reg,
                             .{ .immediate = pos_imm },
-                        )) else if (std.math.cast(u12, -item_int)) |neg_imm| try isel.emit(.adds(
+                        )) else if (std.math.cast(u12, -%item_int)) |neg_imm| try isel.emit(.adds(
                             zero_reg,
                             cond_reg,
                             .{ .immediate = neg_imm },
@@ -5792,8 +5888,8 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             zero_reg,
                             cond_reg,
                             .{ .shifted_immediate = .{ .immediate = pos_imm_lsr_12, .lsl = .@"12" } },
-                        )) else if (if (@as(i12, @truncate(-item_int)) == 0)
-                            std.math.cast(u12, -item_int >> 12)
+                        )) else if (if (@as(i12, @truncate(-%item_int)) == 0)
+                            std.math.cast(u12, -%item_int >> 12)
                         else
                             null) |neg_imm_lsr_12| try isel.emit(.adds(
                             zero_reg,
@@ -5997,6 +6093,65 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
             }
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
+        .is_err_ptr, .is_non_err_ptr => |air_tag| {
+            if (isel.live_values.fetchRemove(air.inst_index)) |is_vi| unused: {
+                defer is_vi.value.deref(isel);
+                const is_ra = try is_vi.value.defReg(isel) orelse break :unused;
+                const operand = air.data(air.inst_index).un_op;
+                const error_union_ty = isel.air.typeOf(operand, ip).childType(zcu);
+                const ptr_vi = try isel.use(operand);
+                const ptr_mat = try ptr_vi.matReg(isel);
+                const error_ra = try isel.allocIntReg();
+                defer isel.freeReg(error_ra);
+                try isel.emit(.csinc(is_ra.w(), .wzr, .wzr, .invert(if (air_tag == .is_err_ptr) .ne else .eq)));
+                try isel.emit(.subs(.wzr, error_ra.w(), .{ .immediate = 0 }));
+                try isel.loadReg(
+                    error_ra,
+                    error_union_ty.errorUnionSet(zcu).abiSize(zcu),
+                    .unsigned,
+                    ptr_mat.ra,
+                    @intCast(codegen.errUnionErrorOffset(error_union_ty.errorUnionPayload(zcu), zcu)),
+                );
+                try ptr_mat.finish(isel);
+            }
+            if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
+        },
+        .freeze => {
+            // The bits as they are now; what matters is that every reader gets the same.
+            const un_op = air.data(air.inst_index).un_op;
+            if (isel.live_values.fetchRemove(air.inst_index)) |dst_vi| unused: {
+                defer dst_vi.value.deref(isel);
+                const ty = isel.air.typeOf(un_op, ip);
+                const info: std.lang.Type.Int = if (ty.toIntern() == .bool_type)
+                    .{ .signedness = .unsigned, .bits = 1 }
+                else if (ty.isAbiInt(zcu))
+                    ty.intInfo(zcu)
+                else
+                    .{ .signedness = .unsigned, .bits = 0 };
+                const bits = info.bits;
+                if (bits == 0 or bits > 64 or bits == 8 * ty.abiSize(zcu)) {
+                    try dst_vi.value.move(isel, un_op);
+                    break :unused;
+                }
+                // One of the type's values: nothing stray above its bits.
+                const dst_ra = try dst_vi.value.defReg(isel) orelse break :unused;
+                const src_vi = try isel.use(un_op);
+                const src_mat = try src_vi.matReg(isel);
+                const mask: codegen.aarch64.encoding.Instruction.DataProcessingImmediate.Bitmask = .{
+                    .N = if (bits <= 32) .word else .doubleword,
+                    .immr = 0,
+                    .imms = @intCast(bits - 1),
+                };
+                const dst_reg = if (bits <= 32) dst_ra.w() else dst_ra.x();
+                const src_reg = if (bits <= 32) src_mat.ra.w() else src_mat.ra.x();
+                try isel.emit(switch (info.signedness) {
+                    .signed => .sbfm(dst_reg, src_reg, mask),
+                    .unsigned => .ubfm(dst_reg, src_reg, mask),
+                });
+                try src_mat.finish(isel);
+            }
+            if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
+        },
         .is_err, .is_non_err => |air_tag| {
             if (isel.live_values.fetchRemove(air.inst_index)) |is_vi| unused: {
                 defer is_vi.value.deref(isel);
@@ -6100,6 +6255,12 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                     const ptr_mat = try ptr_vi.matReg(isel);
                     _ = try dst_vi.value.load(isel, ty_op.ty, ptr_mat.ra, .{
                         .@"volatile" = ptr_info.flags.is_volatile,
+                        // A store to one field of a bitpack container keeps the bits above the container
+                        // as they were, and those are stray when it started out undefined.
+                        .wrap = switch (loaded_ty.zigTypeTag(zcu)) {
+                            .@"struct", .@"union" => if (loaded_ty.isAbiInt(zcu)) loaded_ty.intInfo(zcu) else null,
+                            else => null,
+                        },
                     });
                     try ptr_mat.finish(isel);
                 } else {
@@ -6271,7 +6432,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
             };
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
-        .store, .store_safe, .atomic_store_unordered => {
+        .store, .store_safe, .atomic_store_unordered => |air_tag| {
             const bin_op = air.data(air.inst_index).bin_op;
             const ptr_ty = isel.air.typeOf(bin_op.lhs, ip);
             const ptr_info = ptr_ty.ptrInfo(zcu);
@@ -6282,8 +6443,30 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                 break :air_tag if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
             }
             if (ptr_info.packed_offset.host_size > 0) return isel.fail("packed store", .{});
-            if (bin_op.rhs.toInterned()) |rhs_val| if (ip.isUndef(rhs_val))
+            if (bin_op.rhs.toInterned()) |rhs_val| if (ip.isUndef(rhs_val)) {
+                const undef_size = isel.air.typeOf(bin_op.rhs, ip).abiSize(zcu);
+                if (air_tag == .store_safe and undef_size != 0) {
+                    // Undefined memory reads as 0xaa in the safe modes.
+                    try call.prepareReturn(isel);
+                    try call.finishReturn(isel);
+
+                    try call.prepareCallee(isel);
+                    try isel.global_relocs.append(gpa, .{
+                        .name = "memset",
+                        .reloc = .{ .label = @intCast(isel.instructions.items.len) },
+                    });
+                    try isel.emit(.bl(0));
+                    try call.finishCallee(isel);
+
+                    try call.prepareParams(isel);
+                    const undef_ptr_vi = try isel.use(bin_op.lhs);
+                    try isel.movImmediate(.x2, undef_size);
+                    try isel.movImmediate(.w1, 0xaa);
+                    try call.paramLiveOut(isel, undef_ptr_vi, .r0);
+                    try call.finishParams(isel);
+                }
                 break :air_tag if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
+            };
 
             const src_vi = try isel.use(bin_op.rhs);
             const size = src_vi.size(isel);
@@ -6784,26 +6967,26 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
         .optional_payload_ptr_set => {
-            if (isel.live_values.fetchRemove(air.inst_index)) |payload_ptr_vi| {
-                defer payload_ptr_vi.value.deref(isel);
-                const ty_op = air.data(air.inst_index).ty_op;
-                const opt_ty = isel.air.typeOf(ty_op.operand, ip).childType(zcu);
-                if (!opt_ty.optionalReprIsPayload(zcu)) {
-                    const opt_ptr_vi = try isel.use(ty_op.operand);
-                    const opt_ptr_mat = try opt_ptr_vi.matReg(isel);
-                    const has_value_ra = try isel.allocIntReg();
-                    defer isel.freeReg(has_value_ra);
-                    try isel.storeReg(
-                        has_value_ra,
-                        1,
-                        opt_ptr_mat.ra,
-                        opt_ty.optionalChild(zcu).abiSize(zcu),
-                    );
-                    try opt_ptr_mat.finish(isel);
-                    try isel.emit(.movz(has_value_ra.w(), 1, .{ .lsl = .@"0" }));
-                }
-                try payload_ptr_vi.value.move(isel, ty_op.operand);
+            // The flag is set even when nobody uses the pointer (a payload without bits).
+            const payload_ptr_vi = isel.live_values.fetchRemove(air.inst_index);
+            defer if (payload_ptr_vi) |vi| vi.value.deref(isel);
+            const ty_op = air.data(air.inst_index).ty_op;
+            const opt_ty = isel.air.typeOf(ty_op.operand, ip).childType(zcu);
+            if (!opt_ty.optionalReprIsPayload(zcu)) {
+                const opt_ptr_vi = try isel.use(ty_op.operand);
+                const opt_ptr_mat = try opt_ptr_vi.matReg(isel);
+                const has_value_ra = try isel.allocIntReg();
+                defer isel.freeReg(has_value_ra);
+                try isel.storeReg(
+                    has_value_ra,
+                    1,
+                    opt_ptr_mat.ra,
+                    opt_ty.optionalChild(zcu).abiSize(zcu),
+                );
+                try opt_ptr_mat.finish(isel);
+                try isel.emit(.movz(has_value_ra.w(), 1, .{ .lsl = .@"0" }));
             }
+            if (payload_ptr_vi) |vi| try vi.value.move(isel, ty_op.operand);
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
         .wrap_optional => {
@@ -6925,32 +7108,26 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
         .errunion_payload_ptr_set => {
-            if (isel.live_values.fetchRemove(air.inst_index)) |payload_ptr_vi| unused: {
-                defer payload_ptr_vi.value.deref(isel);
-                const ty_op = air.data(air.inst_index).ty_op;
-                const payload_ty = ty_op.ty.childType(zcu);
-                const error_union_ty = isel.air.typeOf(ty_op.operand, ip).childType(zcu);
-                const error_set_size = error_union_ty.errorUnionSet(zcu).abiSize(zcu);
-                const error_union_ptr_vi = try isel.use(ty_op.operand);
-                const error_union_ptr_mat = try error_union_ptr_vi.matReg(isel);
-                if (error_set_size > 0) try isel.storeReg(
-                    .zr,
-                    error_set_size,
-                    error_union_ptr_mat.ra,
-                    codegen.errUnionErrorOffset(payload_ty, zcu),
-                );
-                switch (codegen.errUnionPayloadOffset(payload_ty, zcu)) {
-                    0 => {
-                        try error_union_ptr_mat.finish(isel);
-                        try payload_ptr_vi.value.move(isel, ty_op.operand);
-                    },
-                    else => |payload_offset| {
-                        const payload_ptr_ra = try payload_ptr_vi.value.defReg(isel) orelse break :unused;
-                        try isel.addOffset(.add, payload_ptr_ra, error_union_ptr_mat.ra, payload_offset);
-                        try error_union_ptr_mat.finish(isel);
-                    },
-                }
-            }
+            // The error is cleared even when nobody uses the pointer (a payload without bits).
+            const payload_ptr_vi = isel.live_values.fetchRemove(air.inst_index);
+            defer if (payload_ptr_vi) |vi| vi.value.deref(isel);
+            const ty_op = air.data(air.inst_index).ty_op;
+            const error_union_ty = isel.air.typeOf(ty_op.operand, ip).childType(zcu);
+            const payload_ty = error_union_ty.errorUnionPayload(zcu);
+            const payload_offset = codegen.errUnionPayloadOffset(payload_ty, zcu);
+            const error_set_size = error_union_ty.errorUnionSet(zcu).abiSize(zcu);
+            const error_union_ptr_vi = try isel.use(ty_op.operand);
+            const error_union_ptr_mat = try error_union_ptr_vi.matReg(isel);
+            if (error_set_size > 0) try isel.storeReg(
+                .zr,
+                error_set_size,
+                error_union_ptr_mat.ra,
+                codegen.errUnionErrorOffset(payload_ty, zcu),
+            );
+            if (payload_offset != 0) if (payload_ptr_vi) |vi| if (try vi.value.defReg(isel)) |payload_ptr_ra|
+                try isel.addOffset(.add, payload_ptr_ra, error_union_ptr_mat.ra, payload_offset);
+            try error_union_ptr_mat.finish(isel);
+            if (payload_offset == 0) if (payload_ptr_vi) |vi| try vi.value.move(isel, ty_op.operand);
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
         .wrap_errunion_payload => {
@@ -7164,6 +7341,20 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             try field_vi.value.copyFromField(isel, field_ty, agg_vi, agg_ty, @divExact(field_bit_offset, 8));
                             break :unused;
                         }
+                        // A field of two registers is defined register by register. When it is all of the
+                        // aggregate (a tuple whose other fields are comptime), nothing else splits it.
+                        const field_size = field_ty.abiSize(zcu);
+                        if (field_size > 8 and agg_ty.abiSize(zcu) <= 16 and !CallAbiIterator.fitsVectorRegister(zcu, field_ty)) {
+                            var split_it = field_vi.value.field(field_ty, 0, field_size - 1);
+                            _ = split_it.next(isel) catch |err| switch (err) {
+                                error.OutOfMemory, error.AlreadyReported => |e| return e,
+                                error.Canceled => |e| return e,
+                                error.PartBudgetExceeded, error.PartStraddle => {
+                                    try field_vi.value.copyFromField(isel, field_ty, agg_vi, agg_ty, @divExact(field_bit_offset, 8));
+                                    break :unused;
+                                },
+                            };
+                        }
                         var agg_part_it = agg_vi.field(agg_ty, @divExact(field_bit_offset, 8), @divExact(field_bit_size, 8));
                         while (agg_part_it.next(isel) catch |err| switch (err) {
                             error.OutOfMemory, error.AlreadyReported => |e| return e,
@@ -7220,6 +7411,9 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
             const bin_op = air.data(air.inst_index).bin_op;
             const union_ty = isel.air.typeOf(bin_op.lhs, ip).childType(zcu);
             const union_layout = union_ty.unionGetLayout(zcu);
+            // A tag with a single possible value is not stored: its place would be past the union.
+            if (union_layout.tag_size == 0)
+                break :air_tag if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
             const tag_vi = try isel.use(bin_op.rhs);
             const union_ptr_vi = try isel.use(bin_op.lhs);
             const union_ptr_mat = try union_ptr_vi.matReg(isel);
@@ -7807,7 +8001,6 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                     },
                     // Wider integers: `__fixdfei(r: [*]u8, bits, a)` writes the result to memory.
                     else => {
-                        if (src_bits == 80) return isel.fail("too big {t} {f} {f}", .{ air_tag, isel.fmtType(dst_ty), isel.fmtType(src_ty) });
                         try dst_vi.value.defAddr(isel, dst_ty, .{}) orelse break :unused;
                         try call.prepareReturn(isel);
                         try call.finishReturn(isel);
@@ -7819,6 +8012,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                                     16 => "__fixhfei",
                                     32 => "__fixsfei",
                                     64 => "__fixdfei",
+                                    80 => "__fixxfei",
                                     128 => "__fixtfei",
                                 },
                                 .unsigned => switch (src_bits) {
@@ -7826,6 +8020,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                                     16 => "__fixunshfei",
                                     32 => "__fixunssfei",
                                     64 => "__fixunsdfei",
+                                    80 => "__fixunsxfei",
                                     128 => "__fixunstfei",
                                 },
                             },
@@ -7834,7 +8029,16 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         try isel.emit(.bl(0));
                         try call.finishCallee(isel);
                         try call.prepareParams(isel);
-                        try call.paramLiveOut(isel, try isel.use(ty_op.operand), .v0);
+                        const src_vi = try isel.use(ty_op.operand);
+                        if (src_bits == 80) {
+                            // Passed like a 16 byte integer, in an even and an odd register.
+                            var src_hi16_it = src_vi.field(src_ty, 8, 8);
+                            const src_hi16_vi = try src_hi16_it.only(isel);
+                            try call.paramLiveOut(isel, src_hi16_vi.?, .r3);
+                            var src_lo64_it = src_vi.field(src_ty, 0, 8);
+                            const src_lo64_vi = try src_lo64_it.only(isel);
+                            try call.paramLiveOut(isel, src_lo64_vi.?, .r2);
+                        } else try call.paramLiveOut(isel, src_vi, .v0);
                         try isel.movImmediate(.x1, dst_int_info.bits);
                         try call.paramAddress(isel, dst_vi.value, .r0);
                         try call.finishParams(isel);
@@ -7981,9 +8185,15 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                     // Wider integers (up to the 4096 bits of this backend) are passed by address to
                     // compiler_rt's arbitrary-width conversions: `__floateidf(a: [*]const u8, bits)`.
                     else => {
-                        if (dst_bits == 80) return isel.fail("too big {t} {f} {f}", .{ air_tag, isel.fmtType(dst_ty), isel.fmtType(src_ty) });
                         try call.prepareReturn(isel);
-                        try call.returnLiveIn(isel, dst_vi.value, .v0);
+                        if (dst_bits == 80) {
+                            var dst_hi16_it = dst_vi.value.field(dst_ty, 8, 8);
+                            const dst_hi16_vi = try dst_hi16_it.only(isel);
+                            try call.returnLiveIn(isel, dst_hi16_vi.?, .r1);
+                            var dst_lo64_it = dst_vi.value.field(dst_ty, 0, 8);
+                            const dst_lo64_vi = try dst_lo64_it.only(isel);
+                            try call.returnLiveIn(isel, dst_lo64_vi.?, .r0);
+                        } else try call.returnLiveIn(isel, dst_vi.value, .v0);
                         try call.finishReturn(isel);
                         try call.prepareCallee(isel);
                         try isel.global_relocs.append(gpa, .{
@@ -7993,6 +8203,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                                     16 => "__floateihf",
                                     32 => "__floateisf",
                                     64 => "__floateidf",
+                                    80 => "__floateixf",
                                     128 => "__floateitf",
                                 },
                                 .unsigned => switch (dst_bits) {
@@ -8000,6 +8211,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                                     16 => "__floatuneihf",
                                     32 => "__floatuneisf",
                                     64 => "__floatuneidf",
+                                    80 => "__floatuneixf",
                                     128 => "__floatuneitf",
                                 },
                             },
@@ -8277,7 +8489,12 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                 const ptr_part_ra = try ptr_part_vi.?.defReg(isel);
                 var len_part_it = name_vi.value.field(.slice_const_u8_sentinel_0, 8, 8);
                 const len_part_vi = try len_part_it.only(isel);
-                const len_part_ra = try len_part_vi.?.defReg(isel);
+                const len_part_ra = len_part_ra: {
+                    // As for the halves of a wide shift: not the register of the pointer.
+                    const ptr_part_lock: RegLock = if (ptr_part_ra) |ra| isel.tryLockReg(ra) else .empty;
+                    defer ptr_part_lock.unlock(isel);
+                    break :len_part_ra try len_part_vi.?.defReg(isel);
+                };
                 if (ptr_part_ra == null and len_part_ra == null) break :unused;
 
                 const un_op = air.data(air.inst_index).un_op;
@@ -8442,11 +8659,9 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         else => return isel.fail("too big {t} {f}", .{ air_tag, isel.fmtType(union_ty) }),
                     }
                 }
-                // The payload is copied in bulk, so we only need its address. Materialize
-                // the union's own address (extern/auto unions place the payload at
-                // offset 0, so the union address is the payload address) without
-                // decomposing the opaque payload into register parts.
-                assert(union_layout.payloadOffset() == 0);
+                // The payload is copied in bulk, so we only need its address, without
+                // decomposing the opaque payload into register parts. It lies after the tag
+                // when no payload needs a greater alignment than the tag.
                 try union_vi.value.defAddr(isel, union_ty, .{}) orelse break :unused;
 
                 try call.prepareReturn(isel);
@@ -8464,7 +8679,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                 const init_vi = try isel.use(extra.init);
                 try isel.movImmediate(.x2, init_vi.size(isel));
                 try call.paramAddress(isel, init_vi, .r1);
-                try call.paramAddress(isel, union_vi.value, .r0);
+                try call.paramFieldAddress(isel, union_vi.value, union_ty, union_layout.payloadOffset(), .r0);
                 try call.finishParams(isel);
             }
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
@@ -8697,7 +8912,8 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                     });
                     try isel.emit(.add(ptr_ra.x(), ptr_ra.x(), .{ .shifted_immediate = .{ .immediate = 0, .lsl = .@"12" } }));
                     try isel.emit(.mrs(ptr_ra.x(), .tpidr_el0));
-                } else if (ZigType.fromInterned(nav.resolved.?.type).isRuntimeFnOrHasRuntimeBits(zcu)) switch (true) {
+                } else if (nav.getExtern(ip) != null or // also of an opaque type, which has no size
+                    ZigType.fromInterned(nav.resolved.?.type).isRuntimeFnOrHasRuntimeBits(zcu)) switch (true) {
                     false => {
                         try isel.nav_relocs.append(gpa, .{
                             .nav = ty_nav.nav,
@@ -8729,16 +8945,21 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
             defer if (maybe_arg_vi) |arg_vi| arg_vi.value.deref(isel);
             const ty_op = air.data(air.inst_index).ty_op;
             const ty = ty_op.ty;
+            // As in C, a smaller float is passed as an `f64`.
+            const narrow_float = ty.isRuntimeFloat() and ty.floatBits(isel.target) < 64;
             var param_it: CallAbiIterator = .init;
-            const param_vi = try param_it.param(isel, ty);
+            const param_vi = try param_it.param(isel, if (narrow_float) .f64 else ty);
             defer param_vi.?.deref(isel);
             const passed_vi = switch (param_vi.?.parent(isel)) {
                 .unallocated => param_vi.?,
                 .stack_slot, .value, .constant => unreachable,
                 .address => |address_vi| address_vi,
             };
-            const passed_size: u5 = @intCast(passed_vi.alignment(isel).forward(passed_vi.size(isel)));
             const passed_is_vector = passed_vi.isVector(isel);
+            // Arguments on the stack take whole 8 byte slots.
+            const passed_size: u5 = @intCast(@max(8, passed_vi.alignment(isel).forward(passed_vi.size(isel))));
+            // The save area has 8 bytes for a general register and 16 for a vector register.
+            const saved_size: u5 = if (passed_is_vector) 16 else @intCast(std.mem.alignForward(u64, passed_size, 8));
 
             const va_list_ptr_vi = try isel.use(ty_op.operand);
             const va_list_ptr_mat = try va_list_ptr_vi.matReg(isel);
@@ -8755,6 +8976,12 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                 while (part_it.next()) |part_vi| : (parts_len += 1) {
                     part_vis[parts_len] = part_vi;
                     const arg_vi = maybe_arg_vi orelse continue;
+                    if (narrow_float) {
+                        const arg_ra = try arg_vi.value.defReg(isel) orelse continue;
+                        try isel.emit(.fcvt(if (ty.floatBits(isel.target) == 16) arg_ra.h() else arg_ra.s(), arg_ra.d()));
+                        arg_part_ras[parts_len] = arg_ra;
+                        continue;
+                    }
                     const part_offset, const part_size = part_vi.position(isel);
                     var arg_part_it = arg_vi.value.field(ty, part_offset, part_size);
                     const arg_part_vi = try arg_part_it.only(isel);
@@ -8762,6 +8989,8 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                 }
                 break :parts_len parts_len;
             };
+            if (parts_len == 2 and part_vis[0].isVector(isel))
+                return isel.fail("{f} as a variable argument is not supported by this backend", .{isel.fmtType(ty)});
 
             const done_label = isel.instructions.items.len;
             try isel.emit(.str(stack_ra.x(), .{ .unsigned_offset = .{
@@ -8907,7 +9136,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         .base = va_list_ptr_mat.ra.x(),
                         .offset = if (passed_is_vector) 28 else 24,
                     } }));
-                    try isel.emit(.adds(stack_ra.w(), offs_ra.w(), .{ .immediate = passed_size }));
+                    try isel.emit(.adds(stack_ra.w(), offs_ra.w(), .{ .immediate = saved_size }));
                     try isel.emit(.tbz(
                         offs_ra.w(),
                         31,
@@ -9473,6 +9702,8 @@ fn block(
 const AtomicInteger = struct {
     size: codegen.aarch64.encoding.Instruction.LoadStore.Size,
     signedness: std.lang.Signedness,
+    /// The width of the type. It can be less than that of `size`: memory then holds the value extended.
+    bits: u16,
 
     fn bytes(operand: AtomicInteger) u64 {
         return @as(u64, 1) << @as(u2, @intCast(@backingInt(operand.size)));
@@ -9540,7 +9771,7 @@ fn atomic128Call(isel: *Select, name: [*:0]const u8, ret_vi: ?Value.Index, ret_t
             .pair => |arg| {
                 const vi = try isel.use(arg.ref);
                 const ty = isel.air.typeOf(arg.ref, ip);
-                const hi_ra: Register.Alias = @enumFromInt(@intFromEnum(arg.lo) + 1);
+                const hi_ra: Register.Alias = @fromBackingInt(@intCast(@backingInt(arg.lo) + 1));
                 var hi_it = vi.field(ty, 8, 8);
                 try call.paramLiveOut(isel, (try hi_it.only(isel)).?, hi_ra);
                 var lo_it = vi.field(ty, 0, 8);
@@ -9570,14 +9801,15 @@ fn atomicInteger(isel: *Select, pointer: Air.Inst.Ref) !AtomicInteger {
     else
         return isel.fail("unsupported atomic integer type {f}", .{isel.fmtType(ty)});
     const operand: AtomicInteger = .{
-        .size = switch (info.bits) {
-            8 => .byte,
-            16 => .halfword,
-            32 => .word,
-            64 => .doubleword,
+        .size = switch (ty.abiSize(zcu)) {
+            1 => .byte,
+            2 => .halfword,
+            4 => .word,
+            8 => .doubleword,
             else => return isel.fail("unsupported atomic integer width {d}", .{info.bits}),
         },
         .signedness = info.signedness,
+        .bits = info.bits,
     };
     if (ptr_info.packed_offset.host_size != 0 or (ptr_ty.ptrAlignment(zcu).toByteUnits() orelse 0) < operand.bytes())
         return isel.fail("atomic integer access requires natural alignment", .{});
@@ -9655,6 +9887,8 @@ fn atomicIntRmw(
             .{ .imm = .{ .value = 5, .ra = .r4 } },
         });
     }
+    if (isel.air.typeOf(value, &isel.pt.zcu.intern_pool).isRuntimeFloat())
+        return isel.atomicFloatRmw(inst, op, pointer, value, order);
     const operand = try isel.atomicInteger(pointer);
     const result = isel.live_values.fetchRemove(inst);
     defer if (result) |old| old.value.deref(isel);
@@ -9676,6 +9910,18 @@ fn atomicIntRmw(
     try isel.emit(.cbnz(status_ra.w(), 0));
     try isel.emit(.storeAtomicSingle(operand.size, updated, address.ra.x(), atomicRelease(order), status_ra.w()));
     const increment_reg = operand.register(increment.ra);
+    // An arithmetic result of an odd width is extended before it is stored.
+    if (operand.bits < 8 * operand.bytes()) switch (op) {
+        .Add, .Sub, .Nand => {
+            const imms: u6 = @intCast(operand.bits - 1);
+            const wide = operand.size == .doubleword;
+            try isel.emit(switch (operand.signedness) {
+                .signed => .sbfm(updated, updated, .{ .N = if (wide) .doubleword else .word, .immr = 0, .imms = imms }),
+                .unsigned => .ubfm(updated, updated, .{ .N = if (wide) .doubleword else .word, .immr = 0, .imms = imms }),
+            });
+        },
+        else => {},
+    };
     switch (op) {
         .Xchg => try isel.emit(.orr(updated, operand.register(.zr), .{ .register = increment_reg })),
         .Add => try isel.emit(.add(updated, loaded, .{ .register = increment_reg })),
@@ -9718,6 +9964,94 @@ fn atomicIntRmw(
         },
     }
     try isel.emit(.loadAtomicSingle(operand.size, loaded, address.ra.x(), atomicAcquire(order), true));
+    isel.instructions.items[retry] = .cbnz(status_ra.w(), -@as(i21, @intCast((isel.instructions.items.len - 1 - retry) * 4)));
+    try increment.finish(isel);
+    try address.finish(isel);
+}
+
+/// A read-modify-write of a float: the same loop, with the operation done in vector registers.
+fn atomicFloatRmw(
+    isel: *Select,
+    inst: Air.Inst.Index,
+    op: std.lang.AtomicRmwOp,
+    pointer: Air.Inst.Ref,
+    value: Air.Inst.Ref,
+    order: std.lang.AtomicOrder,
+) !void {
+    const zcu = isel.pt.zcu;
+    const ty = isel.air.typeOf(value, &zcu.intern_pool);
+    const bits = ty.floatBits(isel.target);
+    const size: codegen.aarch64.encoding.Instruction.LoadStore.Size = switch (bits) {
+        16 => .halfword,
+        32 => .word,
+        64 => .doubleword,
+        else => return isel.fail("unsupported atomic type {f}", .{isel.fmtType(ty)}),
+    };
+    const ptr_ty = isel.air.typeOf(pointer, &zcu.intern_pool);
+    if ((ptr_ty.ptrAlignment(zcu).toByteUnits() orelse 0) < @divExact(bits, 8))
+        return isel.fail("atomic access requires natural alignment", .{});
+    const result = isel.live_values.fetchRemove(inst);
+    defer if (result) |old| old.value.deref(isel);
+    const result_ra = if (result) |old| try old.value.defReg(isel) else null;
+    // Without `fullfp16` the operation is done in `f32`.
+    const need_fcvt = bits == 16 and !isel.target.cpu.has(.aarch64, .fullfp16);
+    const loaded_ra = try isel.allocIntReg();
+    defer isel.freeReg(loaded_ra);
+    const S = struct {
+        fn general(ra: Register.Alias, float_bits: u16) Register {
+            return if (float_bits == 64) ra.x() else ra.w();
+        }
+        fn scalar(ra: Register.Alias, float_bits: u16) Register {
+            return switch (float_bits) {
+                16 => ra.h(),
+                32 => ra.s(),
+                else => ra.d(),
+            };
+        }
+    };
+    const loaded = S.general(loaded_ra, bits);
+    // The bits move through `s` for `f16`: `fmov` between `h` and `w` needs `fullfp16`.
+    const move_bits = @max(bits, 32);
+    if (result_ra) |ra| try isel.emit(.fmov(S.scalar(ra, move_bits), .{ .register = loaded }));
+
+    const address = try (try isel.use(pointer)).matReg(isel);
+    const increment = try (try isel.use(value)).matReg(isel);
+    const updated_ra = try isel.allocIntReg();
+    defer isel.freeReg(updated_ra);
+    const status_ra = try isel.allocIntReg();
+    defer isel.freeReg(status_ra);
+    const temp_ra = try isel.allocVecReg();
+    defer isel.freeReg(temp_ra);
+    const rhs_ra = if (need_fcvt) try isel.allocVecReg() else increment.ra;
+    defer if (need_fcvt) isel.freeReg(rhs_ra);
+    const updated = S.general(updated_ra, bits);
+
+    // Select emits backward. The failed store retries the load, update and store.
+    const retry = isel.instructions.items.len;
+    try isel.emit(.cbnz(status_ra.w(), 0));
+    try isel.emit(.storeAtomicSingle(size, updated, address.ra.x(), atomicRelease(order), status_ra.w()));
+    if (op == .Xchg) {
+        try isel.emit(.fmov(updated, .{ .register = S.scalar(increment.ra, move_bits) }));
+    } else {
+        try isel.emit(.fmov(updated, .{ .register = S.scalar(temp_ra, move_bits) }));
+        if (need_fcvt) try isel.emit(.fcvt(temp_ra.h(), temp_ra.s()));
+        const op_bits = if (need_fcvt) 32 else bits;
+        const lhs = S.scalar(temp_ra, op_bits);
+        const rhs = S.scalar(rhs_ra, op_bits);
+        try isel.emit(switch (op) {
+            .Add => .fadd(lhs, lhs, rhs),
+            .Sub => .fsub(lhs, lhs, rhs),
+            .Max => .fmaxnm(lhs, lhs, rhs),
+            .Min => .fminnm(lhs, lhs, rhs),
+            else => return isel.fail("bad atomic {t} {f}", .{ op, isel.fmtType(ty) }),
+        });
+        if (need_fcvt) {
+            try isel.emit(.fcvt(rhs_ra.s(), increment.ra.h()));
+            try isel.emit(.fcvt(temp_ra.s(), temp_ra.h()));
+        }
+        try isel.emit(.fmov(S.scalar(temp_ra, move_bits), .{ .register = loaded }));
+    }
+    try isel.emit(.loadAtomicSingle(size, loaded, address.ra.x(), atomicAcquire(order), true));
     isel.instructions.items[retry] = .cbnz(status_ra.w(), -@as(i21, @intCast((isel.instructions.items.len - 1 - retry) * 4)));
     try increment.finish(isel);
     try address.finish(isel);
@@ -9779,18 +10113,15 @@ fn atomicIntCmpxchg(isel: *Select, inst: Air.Inst.Index, optional_ty: ZigType, c
     if (payload_repr) if (result_ra) |ra| try isel.emit(.movz(operand.register(ra), 0, .{ .lsl = .@"0" }));
     const branch_on_status = isel.instructions.items.len;
     try isel.emit(.cbnz(status_ra.w(), if (strong) 0 else @intCast((branch_on_status + 1 - failure) * 4)));
-    try isel.emit(.storeAtomicSingle(operand.size, operand.register(replacement.ra), address.ra.x(),
-        atomicRelease(cmpxchg.successOrder()), status_ra.w()));
+    try isel.emit(.storeAtomicSingle(operand.size, operand.register(replacement.ra), address.ra.x(), atomicRelease(cmpxchg.successOrder()), status_ra.w()));
     try isel.emit(.@"b."(.ne, @intCast((isel.instructions.items.len + 1 - mismatch) * 4)));
     try isel.emit(.subs(operand.register(.zr), loaded, switch (operand.size) {
         .byte => .{ .extended_register = .{ .register = expected_reg, .extend = .{ .uxtb = 0 } } },
         .halfword => .{ .extended_register = .{ .register = expected_reg, .extend = .{ .uxth = 0 } } },
         .word, .doubleword => .{ .register = expected_reg },
     }));
-    try isel.emit(.loadAtomicSingle(operand.size, loaded, address.ra.x(),
-        atomicAcquire(cmpxchg.successOrder()) or atomicAcquire(cmpxchg.failureOrder()), true));
-    if (strong) isel.instructions.items[branch_on_status] = .cbnz(status_ra.w(),
-        -@as(i21, @intCast((isel.instructions.items.len - branch_on_status - 1) * 4)));
+    try isel.emit(.loadAtomicSingle(operand.size, loaded, address.ra.x(), atomicAcquire(cmpxchg.successOrder()) or atomicAcquire(cmpxchg.failureOrder()), true));
+    if (strong) isel.instructions.items[branch_on_status] = .cbnz(status_ra.w(), -@as(i21, @intCast((isel.instructions.items.len - branch_on_status - 1) * 4)));
     try replacement.finish(isel);
     try expected.finish(isel);
     try address.finish(isel);
@@ -9924,6 +10255,7 @@ fn narrowShlSat(
     res_ra: Register.Alias,
     lhs_ra: Register.Alias,
     rhs_ra: Register.Alias,
+    rhs_bits: u7,
 ) !void {
     const gs: Register.GeneralSize = if (int_info.bits > 32) .doubleword else .word;
     const reg_bits: u7 = if (int_info.bits > 32) 64 else 32;
@@ -9980,12 +10312,40 @@ fn narrowShlSat(
         .unsigned => .lsrv(check_ra.general(gs), shifted_ra.general(gs), rhs_ra.general(gs)),
         .signed => .asrv(check_ra.general(gs), shifted_ra.general(gs), rhs_ra.general(gs)),
     });
+    // The instruction takes the amount modulo the size of the register: from there on nothing is left.
+    if (rhs_bits > std.math.log2_int(u7, reg_bits)) {
+        const rhs_gs: Register.GeneralSize = if (rhs_bits > 32) .doubleword else .word;
+        try isel.emit(.csel(shifted_ra.general(gs), shifted_ra.general(gs), Register.Alias.zr.general(gs), .lo));
+        try isel.emit(.subs(Register.Alias.zr.general(rhs_gs), rhs_ra.general(rhs_gs), .{ .immediate = reg_bits }));
+    }
     try isel.emit(.lslv(shifted_ra.general(gs), top_ra.general(gs), rhs_ra.general(gs)));
     if (k != 0) try isel.emit(.ubfm(top_ra.general(gs), lhs_ra.general(gs), .{
         .N = gs,
         .immr = @intCast(reg_bits - k),
         .imms = @intCast(bits - 1),
     }));
+}
+/// `amount_ra` = a shift amount of more than 64 bits, or all ones when it does not fit in 64.
+fn clampedAmount(isel: *Select, amount_ra: Register.Alias, amount: Air.Inst.Ref) !void {
+    const ty = isel.air.typeOf(amount, &isel.pt.zcu.intern_pool);
+    const amount_vi = try isel.use(amount);
+    const rest_ra = try isel.allocIntReg();
+    defer isel.freeReg(rest_ra);
+    try isel.emit(.csinv(amount_ra.x(), amount_ra.x(), .xzr, .eq));
+    try isel.emit(.subs(.xzr, rest_ra.x(), .{ .immediate = 0 }));
+    var offset = ty.abiSize(isel.pt.zcu);
+    while (offset > 0) {
+        offset -= 8;
+        var part_it = amount_vi.field(ty, offset, 8);
+        const part_vi = try part_it.only(isel);
+        const part_mat = try part_vi.?.matReg(isel);
+        try isel.emit(switch (offset) {
+            0 => .orr(amount_ra.x(), .xzr, .{ .register = part_mat.ra.x() }),
+            8 => .orr(rest_ra.x(), .xzr, .{ .register = part_mat.ra.x() }),
+            else => .orr(rest_ra.x(), rest_ra.x(), .{ .register = part_mat.ra.x() }),
+        });
+        try part_mat.finish(isel);
+    }
 }
 /// The largest integer width with a register part model (`Value.max_parts` 64 bit parts).
 const wide_int_max_bits = 1024;
@@ -10034,6 +10394,8 @@ const WideArg = union(enum) {
     address: Air.Inst.Ref,
     /// The integer `ref` of at most 64 bits, in a register.
     value: Air.Inst.Ref,
+    /// The shift amount `ref` of more than 64 bits, or all ones when it needs them.
+    clamped: Air.Inst.Ref,
     /// The 64 bit part at `offset` of the integer `ref` of 65...128 bits, in a register.
     part: struct { ref: Air.Inst.Ref, offset: u64 },
     imm: u64,
@@ -10072,6 +10434,7 @@ fn wideArgs(isel: *Select, res_vi: Value.Index, args: []const WideArg) !void {
             .result => try call.paramAddress(isel, res_vi, ra),
             .address => |ref| try call.paramAddress(isel, try isel.use(ref), ra),
             .value => |ref| try call.paramLiveOut(isel, try isel.use(ref), ra),
+            .clamped => |ref| try isel.clampedAmount(ra, ref),
             .part => |part| {
                 const vi = try isel.use(part.ref);
                 var part_it = vi.field(isel.air.typeOf(part.ref, ip), part.offset, 8);
@@ -10124,7 +10487,7 @@ fn wideShift(isel: *Select, res_vi: Value.Index, ty: ZigType, name: [*:0]const u
     try isel.wideArgs(res_vi, &.{
         .result,
         .{ .address = lhs },
-        .{ .value = amount },
+        if (isel.air.typeOf(amount, &isel.pt.zcu.intern_pool).intInfo(isel.pt.zcu).bits > 64) .{ .clamped = amount } else .{ .value = amount },
         .{ .imm = ty.intInfo(isel.pt.zcu).bits },
         .{ .imm = isel.wideSigned(ty) },
     });
@@ -10146,7 +10509,7 @@ fn wideCompare(
         .{ .address = rhs },
         .{ .imm = ty.intInfo(isel.pt.zcu).bits },
         .{ .imm = isel.wideSigned(ty) },
-        .{ .imm = @intFromEnum(op) },
+        .{ .imm = @backingInt(op) },
     });
 }
 
@@ -10201,14 +10564,17 @@ fn wideAddOrSub(
             const flag_offset = InternPool.Alignment.@"4".forward(isel.stack_size);
             isel.stack_size = @intCast(flag_offset + 4);
             try res_vi.defAddr(isel, ty, .{}) orelse return;
-            const flag_ra = try isel.allocIntReg();
-            defer isel.freeReg(flag_ra);
-            // Panic unless the flag read back from the stack is zero.
-            const skip_label = isel.instructions.items.len;
-            try isel.emitPanic(.integer_overflow);
-            try isel.emit(.@"b."(.eq, @intCast((isel.instructions.items.len + 1 - skip_label) << 2)));
-            try isel.emit(.subs(.wzr, flag_ra.w(), .{ .immediate = 0 }));
-            try isel.loadReg(flag_ra, 4, .unsigned, .sp, flag_offset);
+            {
+                // The register is free again before the call: `prepareReturn` expects no reserved one.
+                const flag_ra = try isel.allocIntReg();
+                defer isel.freeReg(flag_ra);
+                // Panic unless the flag read back from the stack is zero.
+                const skip_label = isel.instructions.items.len;
+                try isel.emitPanic(.integer_overflow);
+                try isel.emit(.@"b."(.eq, @intCast((isel.instructions.items.len + 1 - skip_label) << 2)));
+                try isel.emit(.subs(.wzr, flag_ra.w(), .{ .immediate = 0 }));
+                try isel.loadReg(flag_ra, 4, .unsigned, .sp, flag_offset);
+            }
             try isel.beginWideCall(if (is_add)
                 (if (signed) "__addoei4" else "__uaddoei4")
             else
@@ -10420,9 +10786,9 @@ fn reserveAsmOutput(isel: *Select, output_ra: Register.Alias, reserved: *[32]Reg
 }
 
 const VectorLayout = union(enum) {
-    /// Whole-byte elements of this many bytes.
+    /// Elements of this many bytes, one after another like in an array.
     bytes: u64,
-    /// Bit-packed elements of this many bits (1 to 7): element `i` is bits `i * b ..< (i + 1) * b` of the
+    /// Bit-packed elements of this many bits (1, for `bool`): element `i` is bits `i * b ..< (i + 1) * b` of the
     /// vector's memory, little endian.
     bits: u6,
 };
@@ -10430,15 +10796,13 @@ const VectorLayout = union(enum) {
 fn vectorLayout(isel: *Select, air_tag: Air.Inst.Tag, vec_ty: ZigType) !VectorLayout {
     const zcu = isel.pt.zcu;
     const elem_ty = vec_ty.childType(zcu);
-    const elem_bits = elem_ty.bitSize(zcu);
-    const elem_size = elem_ty.abiSize(zcu);
-    if (elem_bits == 8 * elem_size) {
+    if (elem_ty.toIntern() != .bool_type) {
+        const elem_size = elem_ty.abiSize(zcu);
         if (elem_size > 16) return isel.fail("{t} {f}: vector elements of more than 16 bytes are not supported by this backend", .{ air_tag, isel.fmtType(vec_ty) });
         return .{ .bytes = elem_size };
     }
-    if (elem_bits >= 8) return isel.fail("{t} {f}: vectors of {d} bit elements are not supported by this backend", .{ air_tag, isel.fmtType(vec_ty), elem_bits });
     if (vec_ty.abiSize(zcu) > 4097) return isel.fail("{t} {f}: bit-packed vectors of more than 4097 bytes are not supported by this backend", .{ air_tag, isel.fmtType(vec_ty) });
-    return .{ .bits = @intCast(elem_bits) };
+    return .{ .bits = 1 };
 }
 
 /// Emits (backwards, like everything in `Select`) the address of the 1 or 2 bytes that hold element
@@ -10657,8 +11021,8 @@ fn vecBitCast(isel: *Select, air_tag: Air.Inst.Tag, dst_vi: Value.Index, dst_ty:
     // integer result clears below.
     if (src_ty.abiSize(zcu) != size)
         return isel.fail("{t} {f} {f}: bit casts between different sizes are not supported by this backend", .{ air_tag, isel.fmtType(dst_ty), isel.fmtType(src_ty) });
-    const dst_simd = size <= 16 and CallAbiIterator.homogeneousAggregateBaseType(zcu, dst_ty.toIntern()) != null;
-    const src_simd = size <= 16 and CallAbiIterator.homogeneousAggregateBaseType(zcu, src_ty.toIntern()) != null;
+    const dst_simd = size <= 16 and CallAbiIterator.fitsVectorRegister(zcu, dst_ty);
+    const src_simd = size <= 16 and CallAbiIterator.fitsVectorRegister(zcu, src_ty);
     if (size <= 8 and !dst_simd and !src_simd) {
         // One general register on both sides.
         if (dst_ty.isAbiInt(zcu) and dst_ty.intInfo(zcu).bits < 64) {
@@ -10924,6 +11288,9 @@ fn cmp(
             ty.intInfo(isel.pt.zcu)
         else if (ty.isPtrAtRuntime(isel.pt.zcu))
             .{ .signedness = .unsigned, .bits = 64 }
+        else if (ty.optionalReprIsPayload(isel.pt.zcu) and ty.abiSize(isel.pt.zcu) <= 8)
+            // An optional error: null is 0.
+            .{ .signedness = .unsigned, .bits = @intCast(8 * ty.abiSize(isel.pt.zcu)) }
         else
             return isel.fail("bad cmp_{t} {f}", .{ op, isel.fmtType(ty) });
         if (int_info.bits > 256) return isel.fail("too big cmp_{t} {f}", .{ op, isel.fmtType(ty) });
@@ -13272,7 +13639,9 @@ pub const Value = struct {
             // at all). Parts of such aggregates must therefore be general-register parts: giving an
             // `error{..}!f32` a vector payload part conflicts with the general register that holds the
             // whole value. Float values move in and out of those parts with fmov.
-            const parts_may_be_vector = ty_size > 16 or CallAbiIterator.homogeneousAggregateBaseType(zcu, ty.toIntern()) != null;
+            const parts_may_be_vector = ty_size > 16 or
+                ((ty_size > 8 or std.math.isPowerOfTwo(ty_size)) and
+                    CallAbiIterator.homogeneousAggregateBaseType(zcu, ty.toIntern()) != null);
             // Every iteration either descends into a smaller part or splits the current leaf, so the
             // loop is bounded by the nesting depth. Asserts are compiled out of the release compiler,
             // so a no-progress cycle must be reported here rather than assumed away.
@@ -13395,7 +13764,7 @@ pub const Value = struct {
                             break :elem_signedness if (elem_int_info.bits <= 16) elem_int_info.signedness else null;
                         } else null;
                         const elem_is_vector = parts_may_be_vector and elem_size <= 16 and
-                            CallAbiIterator.homogeneousAggregateBaseType(zcu, elem_ty.toIntern()) != null;
+                            CallAbiIterator.fitsVectorRegister(zcu, elem_ty);
                         var elem_end: u64 = 0;
                         for (0..@intCast(array_len)) |_| {
                             const elem_begin = elem_end;
@@ -13485,7 +13854,7 @@ pub const Value = struct {
                                 break :field_signedness if (field_int_info.bits <= 16) field_int_info.signedness else null;
                             } else null;
                             const field_is_vector = parts_may_be_vector and !field_clipped and field_size <= 16 and
-                                CallAbiIterator.homogeneousAggregateBaseType(zcu, field_ty.toIntern()) != null;
+                                CallAbiIterator.fitsVectorRegister(zcu, field_ty);
                             if (parts_len > 0) combine: {
                                 const prev_part = &parts[parts_len - 1];
                                 const combined_size = part_end - prev_part.offset;
@@ -13517,7 +13886,8 @@ pub const Value = struct {
                         }
                     },
                     .simple_type => |simple_type| switch (simple_type) {
-                        .f16, .f32, .f64, .f128, .c_longdouble => return isel.fail("Value.FieldPartIterator.next({f})", .{isel.fmtType(ty)}),
+                        // Like an integer: no part of a vector register is a value of its own.
+                        .f16, .f32, .f64, .f128, .c_longdouble => return error.PartStraddle,
                         .f80 => continue :type_key .{ .int_type = .{ .signedness = .unsigned, .bits = 80 } },
                         .usize,
                         .isize,
@@ -13594,7 +13964,7 @@ pub const Value = struct {
                                 break :field_signedness if (field_int_info.bits <= 16) field_int_info.signedness else null;
                             } else null;
                             const field_is_vector = parts_may_be_vector and !field_clipped and field_size <= 16 and
-                                CallAbiIterator.homogeneousAggregateBaseType(zcu, field_ty.toIntern()) != null;
+                                CallAbiIterator.fitsVectorRegister(zcu, field_ty);
                             if (parts_len > 0) combine: {
                                 const prev_part = &parts[parts_len - 1];
                                 const combined_size = part_end - prev_part.offset;
@@ -13659,7 +14029,7 @@ pub const Value = struct {
                             const part_end = @min(field_end, offset + size);
                             const field_clipped = part_begin != field_begin or part_end != field_end;
                             const field_is_vector = parts_may_be_vector and !field_clipped and field_size <= 16 and
-                                CallAbiIterator.homogeneousAggregateBaseType(zcu, field_ty.toIntern()) != null;
+                                CallAbiIterator.fitsVectorRegister(zcu, field_ty);
                             if (parts_len > 0) combine: {
                                 const prev_part = &parts[parts_len - 1];
                                 const combined_size = part_end - prev_part.offset;
@@ -13723,9 +14093,15 @@ pub const Value = struct {
                                 .bits = @intCast(size * 8),
                             } };
                         }
-                        // A request that spans more than one register has no direct
-                        // register form; address it in memory instead.
-                        if (next_part_size > 8) return error.PartBudgetExceeded;
+                        // A request that spans more than one register: split a union of two
+                        // registers into them, address a larger one in memory instead.
+                        if (next_part_size > 8) {
+                            if (size <= 8 or size > 16) return error.PartBudgetExceeded;
+                            vi.setParts(isel, 2);
+                            _ = vi.addPart(isel, 0, 8);
+                            _ = vi.addPart(isel, 8, size - 8);
+                            continue;
+                        }
                         // Carve up to three parts around the requested region:
                         // `[0, npo)`, `[npo, npo+nps)`, `[npo+nps, size)`, skipping empties.
                         // Each part is at most one register wide except the carved head/tail
@@ -14170,6 +14546,11 @@ pub const Value = struct {
                                         64 => continue :storage .{ .f64 = @floatCast(imm) },
                                         128 => {
                                             const bits: u128 = @bitCast(imm);
+                                            // A half of it in a general register, as in an argument `[1]f128`.
+                                            if (!mat.ra.isVector()) break :free try isel.movImmediate(
+                                                mat.ra.x(),
+                                                @truncate(std.math.shr(u128, bits, 8 * offset)),
+                                            );
                                             const hi64: u64 = @intCast(bits >> 64);
                                             const lo64: u64 = @truncate(bits >> 0);
                                             const temp_ra = try isel.allocIntReg();
@@ -14197,7 +14578,8 @@ pub const Value = struct {
                                 .ptr => |ptr| {
                                     assert(offset == 0 and size == 8);
                                     break :free switch (ptr.base_addr) {
-                                        .nav => |nav| if (ZigType.fromInterned(ip.getNav(nav).resolved.?.type).isRuntimeFnOrHasRuntimeBits(zcu)) switch (true) {
+                                        .nav => |nav| if (ip.getNav(nav).getExtern(ip) != null or
+                                            ZigType.fromInterned(ip.getNav(nav).resolved.?.type).isRuntimeFnOrHasRuntimeBits(zcu)) switch (true) {
                                             false => {
                                                 try isel.nav_relocs.append(zcu.gpa, .{
                                                     .nav = nav,
@@ -14407,7 +14789,7 @@ pub const Value = struct {
                                     .struct_type => {
                                         const loaded_struct = ip.loadStructType(aggregate.ty);
                                         switch (loaded_struct.layout) {
-                                            .auto => {
+                                            .auto, .@"extern" => {
                                                 var field_offset: u64 = 0;
                                                 var field_it = loaded_struct.iterateRuntimeOrder(ip);
                                                 while (field_it.next()) |field_index| {
@@ -14428,7 +14810,7 @@ pub const Value = struct {
                                                     field_offset += field_size;
                                                 }
                                             },
-                                            .@"extern", .@"bitpack" => {},
+                                            .@"bitpack" => {},
                                         }
                                     },
                                     .tuple_type => |tuple_type| {
@@ -14719,10 +15101,9 @@ fn writeToMemory(isel: *Select, constant: Constant, buffer: []u8) error{OutOfMem
     if (try isel.writeKeyToMemory(ip.indexToKey(constant.toIntern()), buffer)) return true;
     const ty = constant.typeOf(zcu);
     if (ty.zigTypeTag(zcu) == .vector and !constant.isUndef(zcu)) {
-        // The layout of `vectorLayout`: whole-byte elements one after another, others bit-packed.
+        // The layout of `vectorLayout`: elements one after another, bools bit-packed.
         const elem_ty = ty.childType(zcu);
-        const elem_bits = elem_ty.bitSize(zcu);
-        const elem_size = elem_ty.abiSize(zcu);
+        const elem_size: usize = @intCast(elem_ty.abiSize(zcu));
         const len: usize = @intCast(ty.vectorLen(zcu));
         const size: usize = @intCast(ty.abiSize(zcu));
         if (buffer.len < size) return false;
@@ -14738,21 +15119,9 @@ fn writeToMemory(isel: *Select, constant: Constant, buffer: []u8) error{OutOfMem
                 .repeated_elem => |elem| elem,
             });
             if (elem.isUndef(zcu)) continue;
-            if (elem_bits == 8 * elem_size) {
+            if (elem_ty.toIntern() != .bool_type) {
                 if (!try isel.writeToMemory(elem, buffer[index * elem_size ..][0..@intCast(elem_size)])) return false;
-                continue;
-            }
-            if (elem_bits > 64) return false;
-            const bits: u64 = switch (elem_ty.zigTypeTag(zcu)) {
-                .bool => @intFromBool(elem.toBool()),
-                .int => if (elem_ty.isSignedInt(zcu)) @bitCast(elem.toSignedInt(zcu)) else elem.toUnsignedInt(zcu),
-                else => return false,
-            };
-            for (0..@intCast(elem_bits)) |bit| {
-                if ((bits >> @intCast(bit)) & 1 == 0) continue;
-                const bit_index = index * @as(usize, @intCast(elem_bits)) + bit;
-                buffer[bit_index / 8] |= @as(u8, 1) << @intCast(bit_index % 8);
-            }
+            } else if (elem.toBool()) buffer[index / 8] |= @as(u8, 1) << @intCast(index % 8);
         }
         return true;
     }
@@ -15079,7 +15448,7 @@ fn use(isel: *Select, air_ref: Air.Inst.Ref) !Value.Index {
         const int_info = ty.intInfo(zcu);
         if (int_info.bits <= 16) vi.setSignedness(isel, int_info.signedness);
     } else if (vi.size(isel) <= 16 and
-        CallAbiIterator.homogeneousAggregateBaseType(zcu, ty.toIntern()) != null) vi.setIsVector(isel);
+        CallAbiIterator.fitsVectorRegister(zcu, ty)) vi.setIsVector(isel);
     return vi;
 }
 
@@ -15808,7 +16177,7 @@ pub const CallAbiIterator = struct {
                     9...16 => {
                         const union_layout = ZigType.getUnionLayout(loaded_union, zcu);
                         var sizes: [2]u64 = @splat(0);
-                        {
+                        if (union_layout.tag_size != 0) {
                             const offset = union_layout.tagOffset();
                             const end = offset % 8 + union_layout.tag_size;
                             const part_index: usize = @intCast(offset / 8);
@@ -15925,6 +16294,12 @@ pub const CallAbiIterator = struct {
             .struct_type => homogeneousStructBaseType(zcu, &ip.loadStructType(ty)),
             .tuple_type => |tuple_type| homogeneousTupleBaseType(zcu, tuple_type),
         };
+    }
+    /// Whether one vector register holds a whole `ty` of at most 16 bytes. `[3]f32` is made of floats, but
+    /// there is no 12 byte load or store: it is split into parts, and `[3]f16` stays in a general register.
+    fn fitsVectorRegister(zcu: *Zcu, ty: ZigType) bool {
+        const size = ty.abiSize(zcu);
+        return size > 0 and std.math.isPowerOfTwo(size) and homogeneousAggregateBaseType(zcu, ty.toIntern()) != null;
     }
     fn hasVectorAggregateAbi(zcu: *Zcu, ty: ZigType) bool {
         switch (ty.zigTypeTag(zcu)) {

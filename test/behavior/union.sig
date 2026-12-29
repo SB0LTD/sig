@@ -587,7 +587,6 @@ test "tagged union type" {
 
 test "tagged union as return value" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
@@ -632,7 +631,6 @@ test "tagged union with all void fields but a meaningful tag" {
 
 test "union(enum(u32)) with specified and unspecified tag values" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
@@ -785,7 +783,6 @@ fn Setter(comptime attr: Attribute) type {
 
 test "return union init with void payload" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
@@ -940,7 +937,6 @@ test "anonymous union literal syntax" {
 
 test "function call result coerces from tagged union to the tag" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
@@ -1179,7 +1175,6 @@ test "union tag is set when initiated as a temporary value at runtime" {
 }
 
 test "extern union most-aligned field is smaller" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
@@ -1358,7 +1353,6 @@ test "union field ptr - zero sized field" {
 test "bitpack union in bitpack struct" {
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = bitpack struct {
@@ -1556,7 +1550,6 @@ test "undefined-layout union field pointer has correct alignment" {
 }
 
 test "bitpack union field pointer has correct alignment" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest; // TODO
@@ -1591,7 +1584,6 @@ test "bitpack union field pointer has correct alignment" {
 
 test "union with 128 bit integer" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
 
     const ValueTag = enum { int, other };
 
@@ -1736,7 +1728,6 @@ test "reinterpret extern union" {
 }
 
 test "reinterpret bitpack union" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const U = bitpack union {
@@ -1814,7 +1805,6 @@ test "reinterpret bitpack union" {
 }
 
 test "reinterpret bitpack union inside bitpack struct" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest; // TODO
 
@@ -1926,7 +1916,6 @@ test "extern union initialized via reintepreted struct field initializer" {
 }
 
 test "bitpack union initialized via reintepreted struct field initializer" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const bytes = [_]u8{ 0xaa, 0xbb, 0xcc, 0xdd };
@@ -1972,7 +1961,6 @@ test "store of comptime reinterpreted memory to extern union" {
 }
 
 test "store of comptime reinterpreted memory to bitpack union" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const bytes = [_]u8{ 0xaa, 0xbb, 0xcc, 0xdd };
@@ -2011,7 +1999,6 @@ test "union field is a pointer to an aligned version of itself" {
 }
 
 test "pass register-sized field as non-register-sized union" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
@@ -2126,7 +2113,6 @@ test "copied union field doesn't alias source" {
 }
 
 test "create union(enum) from other union(enum)" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
@@ -2383,4 +2369,32 @@ test "union with function body field" {
     y.f = U.foo;
     try std.testing.expect(y.f == U.foo);
     y.f();
+}
+
+test "@unionInit of payloads that lie after the tag" {
+    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest; // TODO
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
+
+    const S = struct {
+        const Small = union(enum) { flag: bool, byte: u8, bytes: [5]u8 };
+        const Wide = union(enum(u32)) { a: u16 = 7, b: u32 = 9, c: [2]u32 = 11 };
+
+        fn doTheTest() !void {
+            var byte: u8 = 69;
+            var wide: u32 = 0x12345678;
+            _ = .{ &byte, &wide };
+            const small: Small = @unionInit(Small, "byte", byte);
+            try expect(small == .byte and small.byte == 69);
+            const bytes: Small = @unionInit(Small, "bytes", .{ byte, 1, 2, 3, byte });
+            try expect(bytes == .bytes and bytes.bytes[0] == 69 and bytes.bytes[3] == 3 and bytes.bytes[4] == 69);
+            const word: Wide = @unionInit(Wide, "b", wide);
+            try expect(@backingInt(@as(std.meta.Tag(Wide), word)) == 9 and word.b == 0x12345678);
+            const words: Wide = @unionInit(Wide, "c", .{ 1, wide });
+            try expect(@backingInt(@as(std.meta.Tag(Wide), words)) == 11 and words.c[0] == 1 and words.c[1] == 0x12345678);
+        }
+    };
+    try S.doTheTest();
+    try comptime S.doTheTest();
 }

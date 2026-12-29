@@ -4685,6 +4685,7 @@ fn dirCreateFileWindows(
         },
     };
 
+    const max_invalid_parameter_retries = 5;
     var io_status_block: windows.IO_STATUS_BLOCK = undefined;
     var attempt: u5 = 0;
     var handle: windows.HANDLE = undefined;
@@ -4760,7 +4761,21 @@ fn dirCreateFileWindows(
         .USER_MAPPED_FILE => return syscall.fail(error.AccessDenied),
         .VIRUS_INFECTED, .VIRUS_DELETED => return syscall.fail(error.AntivirusInterference),
         .DISK_FULL => return syscall.fail(error.NoSpaceLeft),
-        .INVALID_PARAMETER => |status| return syscall.ntstatusBug(status),
+        .INVALID_PARAMETER => |status| {
+            // Windows rarely returns this for a valid call that opens an
+            // existing file while the system is busy (seen about once in
+            // 1000 compilations). The same call succeeds when repeated, so
+            // only a status that persists is a bug in the arguments.
+            if (attempt >= max_invalid_parameter_retries) return syscall.ntstatusBug(status);
+            syscall.finish();
+            try parking_sleep.sleep(.{ .duration = .{
+                .raw = .fromMilliseconds((@as(u32, 1) << attempt) >> 1),
+                .clock = .awake,
+            } });
+            attempt += 1;
+            syscall = try .start();
+            continue;
+        },
         .OBJECT_PATH_SYNTAX_BAD => |status| return syscall.ntstatusBug(status),
         .INVALID_HANDLE => |status| return syscall.ntstatusBug(status),
         else => |status| return syscall.unexpectedNtstatus(status),

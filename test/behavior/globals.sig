@@ -187,7 +187,6 @@ test "function pointer field call on global extern struct, conditional on global
 }
 
 test "function pointer field call on global extern struct" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {

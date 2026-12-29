@@ -7,7 +7,7 @@ Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both
 ## [Unreleased]
 
 ### Added
-- An optimizer of our own for x86-64, written in Sig and free of allocators. It
+- An optimizer of our own for x86-64 and ARM64 (SB0), written in Sig and free of allocators. It
   lives in zpm (`src/opt`), and release builds take it from the commit in
   `ci/zpm.commit`. Release programs built with `-fno-llvm` use it: inlining,
   values in registers, repeated work removed, loops over arrays on vectors. LLVM
@@ -15,6 +15,11 @@ Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both
   covers atomics, integers up to 128 bits and thread-local variables.
 
 ### Fixed
+- On Windows the compiler could stop with `INVALID_PARAMETER`, about once in 1000
+  compilations, when several ran at once. Windows returns it for a valid call that opens
+  a cache file. `std.Io` now repeats the call.
+- Byte swaps of odd-sized integers used a shift amount of the wrong type inside the
+  compiler, which a compiler built with checks rejected.
 - The aarch64 backend (SB0) accepts asm inputs that share an output's register
   (`"0"`). std.crypto uses them since 0.7.0 and did not compile without them.
 - The aarch64 backend keeps a value alive in a loop when only an asm input in
@@ -28,6 +33,40 @@ Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both
 - Without LLVM, x86-64 multiplication of integers wider than 64 bits could miss
   an overflow: `@mulWithOverflow` answered 0, `*|` did not saturate, and the
   safety check of `*` stayed silent. The product itself was right.
+- Without LLVM, converting an `f16` to an `f128` on x86-64 Windows gave 0. The
+  compiler itself did this at compile time in such a build, so constants could be
+  wrong as well.
+- ARM64 without LLVM, wrong results: shifts of 65 to 128 bit integers, `@abs` of them
+  and `@errorName` could give both halves of the result the same register when registers
+  ran out, and `@mod` of `f80` and `f128` with operands of different signs was wrong.
+- ARM64 without LLVM, compiler crashes and refusals: checked addition of integers above
+  128 bits, `f128` in an array argument, tuples of one 16-byte union, comparing optional
+  errors and `?void`, `switch` on a pointer or on the smallest `i64`, unions without
+  payload made from their tag, constant extern structs with function pointers, and
+  atomics on `f16`, `f32`, `f64` and integers of odd widths.
+- Windows programs linked without LLD: the linker could write past the end of its list of
+  nodes when it added the jump to an imported function.
+- ARM64 without LLVM, wrong results: `@unionInit` with a value known only at run time put
+  it where the tag belongs when no payload of the union needs a greater alignment than the tag,
+  and setting the tag of a union with a single field wrote past the end of the union.
+- ARM64 without LLVM: `undefined` is written as 0xaa bytes in the safe modes, `@freeze`
+  of a `bool` gives a `bool`, a success stored in an error union whose payload has no bits
+  is stored, and `bitpack` values that started out undefined compare by their own bits.
+- ARM64 without LLVM: float `@mod` could overwrite values that live across it, and gave wrong results for `f16`; `<<|` by 32 or 64 bits and more did not saturate, and shift amounts of more than 64 bits did not compile; `@cVaArg` of `f16` and `f32` read the wrong bits; a 16-byte union without a tag and a one-element vector of `f128` crashed the compiler.
+- Windows without LLVM: `@mod` of `f128`, and of vectors of `f80`, passed wrong arguments.
+- Without LLVM, a function on x86-64 that ends in `unreachable` could crash the compiler.
+- Windows: several exports with one name crashed the linker. The strong one now
+  wins over the weak ones, as elsewhere.
+- The SB0 linker respects the alignment of globals, constants and functions, exports
+  constants, and prefers a strong export to a weak one.
+- The aarch64 backend (SB0) has the operations it lacked: `@freeze`, labeled
+  `switch` with `continue`, `switch` on integers wider than 64 bits, error checks
+  through a pointer, bit casts of arrays and of vectors with odd elements, vectors
+  of `f80`, conversions between `f80` and very wide integers, and values made of
+  three floats.
+- `@cVaArg` on aarch64 read the wrong place after the first float.
+- Vectors of odd-sized integers have the same layout on aarch64 (SB0) as on x86-64:
+  every element takes whole bytes. Only vectors of `bool` are packed.
 
 ## [0.7.1] — No more crash on machines with few processors
 

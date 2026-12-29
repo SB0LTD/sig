@@ -367,9 +367,12 @@ fn inlines(pt: Zcu.PerThread, nav: InternPool.Nav.Index) bool {
     if (comp.bin_file == null or comp.config.use_llvm or comp.config.incremental or comp.config.any_error_tracing) return false;
     if (comp.time_report != null) return false;
     const mod = zcu.navFileScope(nav).mod.?;
-    if (std.sig.compilerBackend(&mod.resolved_target.result, false) != .stage2_x86_64) return false;
+    switch (std.sig.compilerBackend(&mod.resolved_target.result, false)) {
+        .stage2_x86_64, .stage2_aarch64 => {},
+        else => return false,
+    }
     if (comp.environ_map.get("SIG_OPTIMIZER")) |x| if (std.mem.eql(u8, x, "off") or std.mem.eql(u8, x, "alone")) return false;
-    return @import("../codegen/x86_64/opt.sig").Inliner.usable(mod);
+    return @import("../codegen/opt.sig").Inliner.usable(mod);
 }
 
 /// Analysis is over: looks at all functions that waited, then generates their code.

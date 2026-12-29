@@ -102,7 +102,6 @@ fn testOneClz(comptime T: type, x: T) u32 {
 }
 
 test "@clz vectors" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
@@ -183,7 +182,6 @@ fn testCtz128() !void {
 }
 
 test "@ctz vectors" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
@@ -635,7 +633,6 @@ fn testFloatDivision() !void {
 }
 
 test "large integer division" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
@@ -829,7 +826,6 @@ fn should_not_be_zero(x: f128) !void {
 
 test "umax wrapped squaring" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     {
@@ -1053,7 +1049,6 @@ fn testMulWithOverflow(comptime T: type, a: T, b: T, mul: T, bit: u1) !void {
 
 test "basic @mulWithOverflow" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest; // TODO
 
@@ -1066,7 +1061,6 @@ test "basic @mulWithOverflow" {
 
 test "extensive @mulWithOverflow" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
@@ -1106,7 +1100,6 @@ test "extensive @mulWithOverflow" {
 
 test "@mulWithOverflow bitsize > 32" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
@@ -1143,7 +1136,6 @@ fn testMutiplyUnwrap(comptime T: type, wrapped_a: anyerror!T, comptime b: T, exp
 
 test "Multiply unwrap error * immediate" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
@@ -1155,7 +1147,6 @@ test "Multiply unwrap error * immediate" {
 }
 
 test "@mulWithOverflow bitsize 128 bits" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
@@ -1207,7 +1198,6 @@ fn testWideMulOverflow(comptime T: type) !void {
 }
 
 test "wide multiplication notices every overflow" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
@@ -1222,7 +1212,6 @@ test "wide multiplication notices every overflow" {
 }
 
 test "@mulWithOverflow > 128 bits" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testMulWithOverflow(u140, 0, maxInt(u140), 0, 0);
@@ -1251,7 +1240,6 @@ test "@mulWithOverflow > 128 bits" {
 }
 
 test "@mulWithOverflow bitsize 256 bits" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
@@ -1401,7 +1389,6 @@ fn testShlWithOverflow(comptime T: type, a: T, b: math.Log2Int(T), shl: T, bit: 
 }
 
 test "@shlWithOverflow" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
@@ -1420,7 +1407,6 @@ test "@shlWithOverflow" {
 }
 
 test "@shlWithOverflow > 64 bits" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
@@ -1447,7 +1433,6 @@ test "@shlWithOverflow > 64 bits" {
 }
 
 test "@shlWithOverflow > 128 bits" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testShlWithOverflow(u140, 1 << 100, 20, 1 << 120, 0);
@@ -1477,7 +1462,6 @@ fn testAnd(comptime T: type, a: T, b: T, expected: T) !void {
 
 test "and > 128 bits" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
 
     try testAnd(u140, (1 << 139) | (1 << 70) | 0xaa, (1 << 139) | (1 << 69) | 0xcc, (1 << 139) | 0x88);
     try testAnd(u140, maxInt(u140), 1 << 100, 1 << 100);
@@ -1506,7 +1490,6 @@ fn testOr(comptime T: type, a: T, b: T, expected: T) !void {
 
 test "or > 128 bits" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
 
     try testOr(u140, 0, 1 << 139, 1 << 139);
     try testOr(u140, (1 << 70) | 0xa, (1 << 69) | 0x5, (1 << 70) | (1 << 69) | 0xf);
@@ -1535,7 +1518,6 @@ fn testXor(comptime T: type, a: T, b: T, expected: T) !void {
 
 test "xor > 128 bits" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
 
     try testXor(u140, 0, maxInt(u140), maxInt(u140));
     try testXor(u140, 1 << 139, 1 << 139, 0);
@@ -1564,7 +1546,6 @@ fn testNot(comptime T: type, a: T, expected: T) !void {
 
 test "not > 128 bits" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
 
     try testNot(u140, 0, maxInt(u140));
     try testNot(u140, maxInt(u140), 0);
@@ -1593,7 +1574,6 @@ fn testShl(comptime T: type, a: T, b: std.math.Log2Int(T), expected: T) !void {
 
 test "shl > 128 bits" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
 
     try testShl(u140, 1 << 5, 10, 1 << 15);
     try testShl(u140, 3, 138, (1 << 139) | (1 << 138));
@@ -1622,7 +1602,6 @@ fn testShr(comptime T: type, a: T, b: std.math.Log2Int(T), expected: T) !void {
 
 test "shr > 128 bits" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
 
     try testShr(u140, 1 << 139, 39, 1 << 100);
     try testShr(u140, (1 << 70) | 8, 3, (1 << 67) | 1);
@@ -1650,7 +1629,6 @@ fn testClz(comptime T: type, a: T, expected: u16) !void {
 }
 
 test "@clz > 128 bits" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testClz(u140, 0, 140);
@@ -1679,7 +1657,6 @@ fn testCtz(comptime T: type, a: T, expected: u16) !void {
 }
 
 test "@ctz > 128 bits" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testCtz(u140, 0, 140);
@@ -1708,7 +1685,6 @@ fn testPopCount(comptime T: type, a: T, expected: u16) !void {
 }
 
 test "@popCount > 128 bits" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testPopCount(u140, 0, 0);
@@ -1737,7 +1713,6 @@ fn testBitReverse(comptime T: type, a: T, expected: T) !void {
 }
 
 test "@bitReverse > 128 bits" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testBitReverse(u140, 1 << 139, 1);
@@ -1766,7 +1741,6 @@ fn testByteSwap(comptime T: type, a: T, expected: T) !void {
 }
 
 test "@byteSwap > 128 bits" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testByteSwap(u144, 1 << 136, 1);
@@ -1795,7 +1769,6 @@ fn testMax(comptime T: type, a: T, b: T, expected: T) !void {
 }
 
 test "@max > 128 bits" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testMax(u140, 0, maxInt(u140), maxInt(u140));
@@ -1824,7 +1797,6 @@ fn testMin(comptime T: type, a: T, b: T, expected: T) !void {
 }
 
 test "@min > 128 bits" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testMin(u140, 0, maxInt(u140), 0);
@@ -1854,7 +1826,6 @@ fn testAbs(comptime T: type, a: T, expected: anytype) !void {
 
 test "@abs > 128 bits" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
 
     try testAbs(u140, 0, 0);
     try testAbs(u140, 1 << 139, 1 << 139);
@@ -1877,7 +1848,6 @@ fn testRem(comptime T: type, numerator: T, denominator: T, expected: T) !void {
 }
 
 test "@rem > 128 bits" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testRem(u140, 0, maxInt(u140), 0);
@@ -1904,7 +1874,6 @@ fn testMod(comptime T: type, numerator: T, denominator: T, expected: T) !void {
 }
 
 test "@mod > 128 bits" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testMod(u140, 0, maxInt(u140), 0);
@@ -1931,7 +1900,6 @@ fn testDivFloor(comptime T: type, numerator: T, denominator: T, expected: T) !vo
 }
 
 test "@divFloor > 128 bits" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testDivFloor(u140, 0, maxInt(u140), 0);
@@ -1959,7 +1927,6 @@ fn testDivCeil(comptime T: type, numerator: T, denominator: T, expected: T) !voi
 }
 
 test "@divCeil > 128 bits" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testDivCeil(u140, 0, maxInt(u140), 0);
@@ -1987,7 +1954,6 @@ fn testDivTrunc(comptime T: type, numerator: T, denominator: T, expected: T) !vo
 }
 
 test "@divTrunc > 128 bits" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testDivTrunc(u140, 0, maxInt(u140), 0);
@@ -2213,7 +2179,6 @@ test "comptime float rem int" {
 }
 
 test "remainder division" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
@@ -2288,7 +2253,6 @@ fn fremOne(comptime T: type, a: T, b: T, c: T, epsilon: T) !void {
 }
 
 test "float modulo division using @mod" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
@@ -2386,7 +2350,6 @@ fn testRound(comptime T: type, x: T) !void {
 }
 
 test "vector integer addition" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
@@ -2446,7 +2409,6 @@ fn testNanEqNan(comptime F: type) !void {
 }
 
 test "vector comparison" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
@@ -2537,7 +2499,6 @@ test "mod lazy values" {
 }
 
 test "@clz works on both vector and scalar inputs" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
@@ -2643,7 +2604,6 @@ test "float divide by zero" {
 }
 
 test "partially-runtime integer vector division would be illegal if vector elements were reordered" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
@@ -2671,7 +2631,6 @@ test "partially-runtime integer vector division would be illegal if vector eleme
 
 test "float vector division of comptime zero by runtime nan is nan" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest; // Fails on nvidia
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
@@ -2687,7 +2646,6 @@ test "float vector division of comptime zero by runtime nan is nan" {
 }
 
 test "float vector multiplication of comptime zero by runtime nan is nan" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
@@ -2778,4 +2736,63 @@ test "zero returned from @mod matches zero in switch" {
         0 => true,
         else => false,
     });
+}
+
+test "u80 shifts and products under register pressure" {
+    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
+    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
+    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.sig_backend == .stage2_wasm) return error.SkipZigTest;
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
+
+    const S = struct {
+        inline fn mul(a: u80, b: u80) u80 {
+            const ahi = a >> 40;
+            const alo = a & 0xFF_FFFF_FFFF;
+            const bhi = b >> 40;
+            const blo = b & 0xFF_FFFF_FFFF;
+            return ahi * bhi + ((ahi * blo) >> 40) + ((alo * bhi) >> 40);
+        }
+        noinline fn doTheTest(x: u80, y: u64) !void {
+            @setRuntimeSafety(true);
+            var top = x >> 64;
+            const odd = (top & 1) != 0;
+            const m = if (odd) (x << 15) & 0x7FFF_FFFF_FFFF_FFFF_FFFF else x << 16;
+            top = (top +% 0x3FFF) >> 1;
+            var r: u80 = y;
+            r <<= 16;
+            var s = mul(m, r);
+            try expect(s == 0x3FFF_FFFF_FFFF_FFFC_0000);
+            const d = mul(s, r);
+            try expect(d == 0x3FFF_FFFF_FFFF_FFF7_FFFF);
+            const u = 0xC000_0000_0000_0000_0000 - d;
+            s = mul(u, s);
+            try expect(s == 0x2000_0000_0000_0000_0000);
+            s = (s - 4) >> 14;
+            s |= top << 64;
+            try expect(s == 0x4000_7FFF_FFFF_FFFF_FFFF);
+        }
+    };
+    try S.doTheTest(0x4001_8000_0000_0000_0000, 0xFFFF_FFFF_FFFF_FFF0);
+}
+
+test "checked u256 addition and subtraction" {
+    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
+    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
+    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.sig_backend == .stage2_wasm) return error.SkipZigTest;
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn add(a: u256, b: u256) u256 {
+            @setRuntimeSafety(true);
+            return a + b;
+        }
+        noinline fn sub(a: i256, b: i256) i256 {
+            @setRuntimeSafety(true);
+            return a - b;
+        }
+    };
+    try expect(S.add(math.maxInt(u128), 1) == 1 << 128);
+    try expect(S.sub(3, 1 << 200) == 3 - (1 << 200));
 }

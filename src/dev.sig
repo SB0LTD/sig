@@ -178,6 +178,7 @@ pub const Env = enum {
                 else => Env.ast_gen.supports(feature),
             },
             .@"aarch64-linux" => switch (feature) {
+                .test_command,
                 .stdio_listen,
                 .incremental,
                 .version_command,

@@ -146,7 +146,6 @@ test {
 
 // This bug only repros in the root file
 test "dereference @embedFile() of a file full of zero bytes" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const contents = @embedFile("behavior/zero.bin").*;

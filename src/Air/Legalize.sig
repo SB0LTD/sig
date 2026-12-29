@@ -150,6 +150,10 @@ pub const Feature = enum {
     /// * `.legalize_vec_store_elem`
     scalarize_bit_cast_padded_elems,
 
+    /// Scalarize `freeze` of a vector whose integer elements have padding bits: each of them has to
+    /// become a value of its type.
+    scalarize_freeze_padded_elems,
+
     /// Legalize (shift lhs, (splat rhs)) -> (shift lhs, rhs)
     unsplat_shift_rhs,
     /// Legalize reduce of a one element vector to a bitcast.
@@ -232,6 +236,9 @@ pub const Feature = enum {
 
     /// Converts `loop_switch_br` and `switch_dispatch` to a `loop` and a `switch_br`.
     expand_loop_switch_br,
+    /// Replace a `switch_br` on an integer of more than 64 bits with a chain of comparisons and
+    /// `cond_br`. A `loop_switch_br` is not handled: it needs `expand_loop_switch_br` too.
+    expand_wide_switch_br,
 
     /// Replace `is_[non_]err` with `alloc` and `store` followed by `is_[non_]err_ptr`.
     expand_is_err,
@@ -865,6 +872,11 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
                     continue :inst l.replaceInst(inst, .block, try l.loopSwitchBrBlockPayload(inst));
                 }
                 const pl_op = l.air_instructions.items(.data)[@backingInt(inst)].pl_op;
+                if (l.features.has(.expand_wide_switch_br) and air_tag == .switch_br) {
+                    const ty = l.typeOf(pl_op.operand);
+                    if (ty.isAbiInt(zcu) and ty.intInfo(zcu).bits > 64)
+                        continue :inst l.replaceInst(inst, .block, try l.wideSwitchBrBlockPayload(inst));
+                }
                 const extra = l.extraData(Air.SwitchBr, pl_op.payload);
                 const hint_bag_count = @divCeil(extra.data.cases_len + 1, 10);
                 var extra_index = extra.end + hint_bag_count;
@@ -1160,8 +1172,15 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
             .error_from_int,
             .int_from_error,
             .union_from_enum,
-            .freeze,
             => {},
+            .freeze => if (l.features.has(.scalarize_freeze_padded_elems)) {
+                const ty = l.typeOf(l.air_instructions.items(.data)[@backingInt(inst)].un_op);
+                if (ty.zigTypeTag(zcu) == .vector) {
+                    const elem_ty = ty.childType(zcu);
+                    if (elem_ty.isAbiInt(zcu) and elem_ty.bitSize(zcu) != 8 * elem_ty.abiSize(zcu))
+                        continue :inst l.replaceInst(inst, .block, try l.scalarizeBlockPayload(inst, .un_op));
+                }
+            },
         }
     }
 }
@@ -3013,9 +3032,8 @@ fn byteSwapBlockPayload(l: *Legalize, orig_inst: Air.Inst.Index) Error!Air.Inst.
     // preserves the type), so no leading bit_cast is required.
 
     const u8_ty: Type = .u8;
-    // Shift amounts must be an unsigned integer wide enough to hold values up to
-    // bits-1; an unsigned integer of the same bit width as the operand always is.
-    const shift_ty = try pt.intType(.unsigned, int_info.bits);
+    // The type of shift amounts of an integer this wide.
+    const shift_ty = try pt.intType(.unsigned, std.math.log2_int_ceil(u16, int_info.bits));
 
     // Per byte: shr, trunc, int_cast, shl_exact = 4 instructions. Plus (nbytes - 1)
     // bit_or reductions and one terminating br.
@@ -3104,6 +3122,71 @@ fn loopSwitchBrBlockPayload(l: *Legalize, orig_inst: Air.Inst.Index) Error!Air.I
     return .{ .ty_pl = .{
         .ty = .noreturn,
         .payload = try l.addBlockBody(main_block.body()),
+    } };
+}
+
+fn wideSwitchBrBlockPayload(l: *Legalize, orig_inst: Air.Inst.Index) Error!Air.Inst.Data {
+    const gpa = l.pt.zcu.gpa;
+    const pl_op = l.air_instructions.items(.data)[@backingInt(orig_inst)].pl_op;
+    const operand = pl_op.operand;
+    const switch_br = l.extraData(Air.SwitchBr, pl_op.payload);
+    const cases_len = switch_br.data.cases_len;
+
+    // Where each case is in `air_extra`, which moves as it grows.
+    const cases = try gpa.alloc(@TypeOf(l.extraData(Air.SwitchBr.Case, 0)), cases_len);
+    defer gpa.free(cases);
+    var extra_index = switch_br.end + @divCeil(cases_len + 1, 10);
+    for (cases) |*case| {
+        case.* = l.extraData(Air.SwitchBr.Case, extra_index);
+        extra_index = case.end + case.data.items_len + 2 * case.data.ranges_len + case.data.body_len;
+    }
+
+    // From the last case to the first: what runs when none of the later ones is chosen.
+    var rest: std.ArrayList(Air.Inst.Index) = .empty;
+    defer rest.deinit(gpa);
+    try rest.appendSlice(gpa, @ptrCast(l.air_extra.items[extra_index..][0..switch_br.data.else_body_len]));
+    var case_index = cases.len;
+    while (case_index > 0) {
+        case_index -= 1;
+        const case = cases[case_index];
+        const items_start = case.end;
+        const ranges_start = items_start + case.data.items_len;
+        const body_start = ranges_start + 2 * case.data.ranges_len;
+        if (case_index == cases.len - 1 and switch_br.data.else_body_len == 0) {
+            // The operand can only be one of these.
+            try rest.appendSlice(gpa, @ptrCast(l.air_extra.items[body_start..][0..case.data.body_len]));
+            continue;
+        }
+        const insts_len = 2 * case.data.items_len + 4 * case.data.ranges_len + 1;
+        const buf = try gpa.alloc(Air.Inst.Index, insts_len);
+        defer gpa.free(buf);
+        var block: Block = .init(buf);
+        try l.air_instructions.ensureUnusedCapacity(gpa, insts_len);
+        var chosen: Air.Inst.Ref = .none;
+        for (0..case.data.items_len + case.data.ranges_len) |k| {
+            const this = if (k < case.data.items_len)
+                block.addBinOp(l, .cmp_eq, operand, @fromBackingInt(l.air_extra.items[items_start + k])).toRef()
+            else this: {
+                const range = ranges_start + 2 * (k - case.data.items_len);
+                const from = block.addBinOp(l, .cmp_gte, operand, @fromBackingInt(l.air_extra.items[range])).toRef();
+                const to = block.addBinOp(l, .cmp_lte, operand, @fromBackingInt(l.air_extra.items[range + 1])).toRef();
+                break :this block.addBinOp(l, .bit_and, from, to).toRef();
+            };
+            chosen = if (chosen == .none) this else block.addBinOp(l, .bit_or, chosen, this).toRef();
+        }
+        if (chosen == .none) chosen = .bool_false;
+        var condbr: CondBr = .init(l, chosen, &block, .{});
+        const body = try gpa.dupe(Air.Inst.Index, @ptrCast(l.air_extra.items[body_start..][0..case.data.body_len]));
+        defer gpa.free(body);
+        condbr.then_block = .{ .instructions = body, .len = body.len };
+        condbr.else_block = .{ .instructions = rest.items, .len = rest.items.len };
+        try condbr.finish(l);
+        rest.clearRetainingCapacity();
+        try rest.appendSlice(gpa, block.instructions[0..block.len]);
+    }
+    return .{ .ty_pl = .{
+        .ty = .noreturn,
+        .payload = try l.addBlockBody(rest.items),
     } };
 }
 

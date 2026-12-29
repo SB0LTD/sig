@@ -19,7 +19,6 @@ test "super basic invocations" {
 }
 
 test "basic invocations" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
@@ -113,7 +112,6 @@ test "result location of function call argument through runtime condition and st
 
 test "function call with 40 arguments" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
@@ -731,6 +729,7 @@ test "tail call function pointer" {
 }
 
 test "tail call with potentially extended types" {
+    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_wasm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_x86_64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;

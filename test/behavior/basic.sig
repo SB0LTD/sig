@@ -1294,6 +1294,7 @@ test "reference to inferred local variable works as expected" {
     var crasher_local = crasher_ptr.*;
     const crasher_local_ptr = &crasher_local;
     crasher_local_ptr.lets_crash = 1;
+    a.lets_crash = 0; // undefined memory could hold a 1
 
     try expect(crasher_local.lets_crash != a.lets_crash);
 }

@@ -87,7 +87,9 @@ pub fn legalizeFeatures(pt: Zcu.PerThread, nav_index: InternPool.Nav.Index) ?*co
         .stage2_spirv,
         => |backend| {
             dev.check(devFeatureForBackend(backend));
-            return importBackend(backend).legalizeFeatures(target);
+            const Backend = importBackend(backend);
+            if (backend == .stage2_aarch64 and Backend.keepsVectors(zcu, nav_index)) return Backend.vector_features;
+            return Backend.legalizeFeatures(target);
         },
     }
 }
@@ -542,36 +544,6 @@ pub fn generateSymbol(
                                 else => unreachable,
                             },
                         }) byte.* |= mask else byte.* &= ~mask;
-                    }
-                } else if (zcu.comp.getZigBackend() == .stage2_aarch64 and Type.fromInterned(vector_type.child).isAbiInt(zcu) and
-                    Type.fromInterned(vector_type.child).bitSize(zcu) < 8 * Type.fromInterned(vector_type.child).abiSize(zcu) and
-                    Type.fromInterned(vector_type.child).bitSize(zcu) <= 64)
-                {
-                    // Integer elements that are not whole bytes (`@Vector(16, u3)`, the shift amounts of
-                    // `v >> @splat(3)`) are bit-packed like bools: element i is bits i*b ..< (i+1)*b.
-                    const elem_bits: u7 = @intCast(Type.fromInterned(vector_type.child).bitSize(zcu));
-                    const signed = Type.fromInterned(vector_type.child).isSignedInt(zcu);
-                    const bytes = try w.writableSlice(abi_size);
-                    @memset(bytes, 0);
-                    const len = math.cast(usize, vector_type.len) orelse {
-                        return zcu.comp.link_diags.fail("failed to generate symbol: vector length overflow", .{});
-                    };
-                    for (0..len) |index| {
-                        const elem: Value = .fromInterned(switch (aggregate.storage) {
-                            .bytes => |elem_bytes| try pt.intern(.{ .int = .{
-                                .ty = vector_type.child,
-                                .storage = .{ .u64 = elem_bytes.at(index, ip) },
-                            } }),
-                            .elems => |elems| elems[index],
-                            .repeated_elem => |elem| elem,
-                        });
-                        if (elem.isUndef(zcu)) continue;
-                        const bits: u64 = if (signed) @bitCast(elem.toSignedInt(zcu)) else elem.toUnsignedInt(zcu);
-                        for (0..elem_bits) |bit| {
-                            if ((bits >> @intCast(bit)) & 1 == 0) continue;
-                            const bit_index = index * elem_bits + bit;
-                            bytes[bit_index / 8] |= @as(u8, 1) << @intCast(bit_index % 8);
-                        }
                     }
                 } else {
                     switch (aggregate.storage) {

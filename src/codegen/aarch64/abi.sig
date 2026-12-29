@@ -42,9 +42,8 @@ pub fn classifyType(ty: Type, zcu: *Zcu) Class {
             80 => .double_integer,
         },
         .vector => {
-            const bit_size = ty.bitSize(zcu);
             // TODO is this controlled by a cpu feature?
-            if (bit_size > 128) return .memory;
+            if (ty.abiSize(zcu) > 16) return .memory;
             return .byval;
         },
         .optional => {
