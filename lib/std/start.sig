@@ -217,10 +217,7 @@ fn _start() callconv(.naked) noreturn {
             => ".cfi_undefined $ra",
             .or1k => ".cfi_undefined 9",
             .powerpc, .powerpcle, .powerpc64, .powerpc64le => ".cfi_undefined lr",
-            .riscv32, .riscv32be, .riscv64, .riscv64be => if (builtin.zig_backend == .stage2_riscv64)
-                ""
-            else
-                ".cfi_undefined ra",
+            .riscv32, .riscv32be, .riscv64, .riscv64be => ".cfi_undefined ra",
             .s390x => ".cfi_undefined %%r14",
             .sh, .sheb => ".cfi_undefined pr",
             .sparc, .sparc64 => ".cfi_undefined %%i7",
@@ -231,7 +228,7 @@ fn _start() callconv(.naked) noreturn {
         });
 
     // Move this to the riscv prong below when this is resolved: https://github.com/ziglang/Sig/issues/20918
-    if (builtin.cpu.arch.isRiscv() and builtin.zig_backend != .stage2_riscv64) asm volatile (
+    if (builtin.cpu.arch.isRiscv()) asm volatile (
         \\ .weak __global_pointer$
         \\ .hidden __global_pointer$
         \\ .option push

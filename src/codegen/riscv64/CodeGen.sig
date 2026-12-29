@@ -50,6 +50,9 @@ const Instruction = encoding.Instruction;
 const InnerError = codegen.Error || error{OutOfRegisters};
 
 pub fn legalizeFeatures(_: *const std.Target) *const Air.Legalize.Features {
+    // In a compiler with the optimizer everything goes through it (opt.sig). What follows here
+    // only serves the bootstrap compiler and SIG_OPTIMIZER=off.
+    if (Zcu.have_optimizer) return &@import("../opt.sig").legalize;
     return comptime &.initMany(&.{
         .expand_bit_cast_safe,
         .expand_int_cast_safe,
@@ -749,6 +752,11 @@ pub fn generate(
     liveness: *const ?Air.Liveness,
 ) codegen.Error!Mir {
     const zcu = pt.zcu;
+    if (Zcu.have_optimizer and optimizes(zcu)) return .{
+        .instructions = .empty,
+        .frame_locs = .empty,
+        .code = try @import("opt.sig").generate(bin_file, pt, func_index, air, liveness),
+    };
     const gpa = zcu.gpa;
     const ip = &zcu.intern_pool;
     const func = zcu.funcInfo(func_index);
@@ -850,6 +858,11 @@ pub fn generate(
     return mir;
 }
 
+fn optimizes(zcu: *const Zcu) bool {
+    const x = zcu.comp.environ_map.get("SIG_OPTIMIZER") orelse return true;
+    return !std.mem.eql(u8, x, "off");
+}
+
 pub fn generateLazy(
     bin_file: *link.File,
     pt: Zcu.PerThread,
@@ -858,7 +871,8 @@ pub fn generateLazy(
     w: *std.Io.Writer,
     debug_output: link.File.DebugInfoOutput,
 ) link.EmitError!void {
-    _ = atom_index;
+    // Both ways call it differently, but only one of them is used in a compilation.
+    if (Zcu.have_optimizer and optimizes(pt.zcu)) return @import("opt.sig").generateLazy(bin_file, pt, lazy_sym, atom_index, w);
     const comp = bin_file.comp;
     const gpa = comp.gpa;
     const mod = comp.root_mod;

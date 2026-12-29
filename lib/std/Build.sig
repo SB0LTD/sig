@@ -570,8 +570,6 @@ pub fn addRunArtifact(b: *Build, exe: *Step.Compile) *Step.Run {
                     .powerpcle,
                     .powerpc64,
                     .powerpc64le,
-                    // stage2_riscv64
-                    .riscv64,
                     => break :s false,
 
                     else => {},

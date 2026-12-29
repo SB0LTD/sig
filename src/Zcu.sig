@@ -4986,8 +4986,12 @@ pub fn callconvSupported(zcu: *Zcu, cc: std.lang.CallingConvention) union(enum) 
                 .x86_sysv,
                 .x86_win,
                 .x86_mingw,
-                => |opts| opts.incoming_stack_alignment == null and opts.register_params == 0,
-                .naked => true,
+                .x86_stdcall,
+                .x86_fastcall,
+                .x86_thiscall,
+                .x86_thiscall_mingw,
+                .naked,
+                => true, // incoming stack alignment supported
                 else => false,
             };
         },
@@ -5036,6 +5040,13 @@ pub fn callconvSupported(zcu: *Zcu, cc: std.lang.CallingConvention) union(enum) 
                 .spirv_device, .spirv_kernel => true,
                 .spirv_fragment, .spirv_vertex => target.os.tag == .vulkan or target.os.tag == .opengl,
                 .spirv_task, .spirv_mesh => target.os.tag == .vulkan,
+                else => false,
+            };
+        },
+        .stage2_bpf => {
+            dev.check(.bpf_backend);
+            break :ok switch (cc) {
+                .bpf_std => |opts| opts.incoming_stack_alignment == null,
                 else => false,
             };
         },

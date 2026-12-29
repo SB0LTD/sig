@@ -281,6 +281,9 @@ pub fn create(arena: Allocator, options: CreateOptions) !*Module {
         if (options.inherited.stack_protector) |x| break :sp x;
         if (options.parent) |p| break :sp p.stack_protector;
         if (!is_safe_mode) break :sp 0;
+        // The self-hosted backends do this on request only: a function with a guard value is not
+        // optimized there.
+        if (use_zig_backend and zig_backend != .stage2_llvm) break :sp 0;
 
         break :sp target_util.default_stack_protector_buffer_size;
     };
@@ -305,6 +308,7 @@ pub fn create(arena: Allocator, options: CreateOptions) !*Module {
                 => {},
 
                 // Does not apply to this architecture.
+                .stage2_bpf,
                 .stage2_spirv,
                 .zsf_spork8,
                 .stage2_wasm,

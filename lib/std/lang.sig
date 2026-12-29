@@ -1371,6 +1371,9 @@ pub const CompilerBackend = enum(u64) {
     /// The Zig Software Foundation self-hosted implementation of Zig. Backend
     /// originally contributed by Ben Anderman in 2026.
     zsf_spork8 = 14,
+    /// The reference implementation self-hosted compiler of Sig, using the
+    /// BPF backend (Solana programs).
+    stage2_bpf = 15,
 
     _,
 };
@@ -1402,7 +1405,6 @@ pub const panic: type = p: {
     break :p switch (builtin.zig_backend) {
         .stage2_loongarch,
         .stage2_powerpc,
-        .stage2_riscv64,
         => std.debug.simple_panic,
         .stage2_spirv => std.debug.no_panic,
         .stage2_llvm => {

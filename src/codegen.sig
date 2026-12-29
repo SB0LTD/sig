@@ -32,6 +32,7 @@ fn devFeatureForBackend(backend: std.lang.CompilerBackend) dev.Feature {
         .other, .stage1 => unreachable,
         .stage2_aarch64 => .aarch64_backend,
         .stage2_arm => .arm_backend,
+        .stage2_bpf => .bpf_backend,
         .stage2_c => .c_backend,
         .stage2_llvm => .llvm_backend,
         .stage2_loongarch => .loongarch_backend,
@@ -52,6 +53,7 @@ fn importBackend(comptime backend: std.lang.CompilerBackend) type {
         .other, .stage1 => unreachable,
         .stage2_aarch64 => aarch64,
         .stage2_arm => unreachable,
+        .stage2_bpf => @import("codegen/bpf.sig"),
         .stage2_c => @import("codegen/c.sig"),
         .stage2_llvm => @import("codegen/llvm.sig"),
         .stage2_loongarch => loongarch,
@@ -61,7 +63,8 @@ fn importBackend(comptime backend: std.lang.CompilerBackend) type {
         .stage2_spirv => @import("codegen/spirv/CodeGen.sig"),
         .zsf_spork8 => @import("codegen/spork8/CodeGen.sig"),
         .stage2_wasm => @import("codegen/wasm/CodeGen.sig"),
-        .stage2_x86, .stage2_x86_64 => @import("codegen/x86_64/CodeGen.sig"),
+        .stage2_x86 => @import("codegen/x86/CodeGen.sig"),
+        .stage2_x86_64 => @import("codegen/x86_64/CodeGen.sig"),
         _ => unreachable,
     };
 }
@@ -79,6 +82,7 @@ pub fn legalizeFeatures(pt: Zcu.PerThread, nav_index: InternPool.Nav.Index) ?*co
         .stage2_wasm,
         .stage2_x86_64,
         .stage2_aarch64,
+        .stage2_bpf,
         .stage2_loongarch,
         .stage2_x86,
         .stage2_riscv64,
@@ -108,9 +112,11 @@ pub fn wantsLiveness(pt: Zcu.PerThread, nav_index: InternPool.Nav.Index) bool {
 /// union of all MIR types. The active tag is known from the backend in use; see `AnyMir.tag`.
 pub const AnyMir = union {
     aarch64: if (dev.env.supports(.aarch64_backend)) @import("codegen/aarch64/Mir.sig") else noreturn,
+    bpf: if (dev.env.supports(.bpf_backend)) @import("codegen/bpf/Mir.sig") else noreturn,
     loongarch: if (dev.env.supports(.loongarch_backend)) @import("codegen/loongarch/Mir.sig") else noreturn,
     riscv64: if (dev.env.supports(.riscv64_backend)) @import("codegen/riscv64/Mir.sig") else noreturn,
     sparc64: if (dev.env.supports(.sparc64_backend)) @import("codegen/sparc64/Mir.sig") else noreturn,
+    x86: if (dev.env.supports(.x86_backend)) @import("codegen/x86/Mir.sig") else noreturn,
     x86_64: if (dev.env.supports(.x86_64_backend)) @import("codegen/x86_64/Mir.sig") else noreturn,
     wasm: if (dev.env.supports(.wasm_backend)) @import("codegen/wasm/Mir.sig") else noreturn,
     c: if (dev.env.supports(.c_backend)) @import("codegen/c.sig").Mir else noreturn,
@@ -120,9 +126,11 @@ pub const AnyMir = union {
     pub inline fn tag(comptime backend: std.lang.CompilerBackend) []const u8 {
         return switch (backend) {
             .stage2_aarch64 => "aarch64",
+            .stage2_bpf => "bpf",
             .stage2_loongarch => "loongarch",
             .stage2_riscv64 => "riscv64",
             .stage2_sparc64 => "sparc64",
+            .stage2_x86 => "x86",
             .stage2_x86_64 => "x86_64",
             .stage2_wasm => "wasm",
             .stage2_c => "c",
@@ -138,9 +146,11 @@ pub const AnyMir = union {
         switch (backend) {
             else => unreachable,
             inline .stage2_aarch64,
+            .stage2_bpf,
             .stage2_loongarch,
             .stage2_riscv64,
             .stage2_sparc64,
+            .stage2_x86,
             .stage2_x86_64,
             .stage2_wasm,
             .stage2_c,
@@ -169,9 +179,11 @@ pub fn generateFunction(
     switch (std.sig.compilerBackend(target, false)) {
         else => unreachable,
         inline .stage2_aarch64,
+        .stage2_bpf,
         .stage2_loongarch,
         .stage2_riscv64,
         .stage2_sparc64,
+        .stage2_x86,
         .stage2_x86_64,
         .stage2_wasm,
         .stage2_c,
@@ -214,9 +226,11 @@ pub fn emitFunction(
     switch (std.sig.compilerBackend(target, zcu.comp.config.use_llvm)) {
         else => unreachable,
         inline .stage2_aarch64,
+        .stage2_bpf,
         .stage2_loongarch,
         .stage2_riscv64,
         .stage2_sparc64,
+        .stage2_x86,
         .stage2_x86_64,
         => |backend| {
             dev.check(devFeatureForBackend(backend));
@@ -241,7 +255,7 @@ pub fn generateLazyFunction(
         zcu.getTarget();
     switch (std.sig.compilerBackend(target, zcu.comp.config.use_llvm)) {
         else => unreachable,
-        inline .stage2_riscv64, .stage2_x86_64 => |backend| {
+        inline .stage2_riscv64, .stage2_x86, .stage2_x86_64 => |backend| {
             dev.check(devFeatureForBackend(backend));
             return importBackend(backend).generateLazy(lf, pt, lazy_sym, atom_id, w, debug_output);
         },

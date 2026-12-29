@@ -201,6 +201,11 @@ pub const Inst = struct {
         ///
         /// Uses `tag` (no additional data).
         global_set_sp,
+        /// The address of a thread-local variable: `__tls_base` plus the offset of the variable in
+        /// the thread-local data.
+        ///
+        /// Uses `nav_index`.
+        nav_tls_addr,
         /// Loads a 32-bit integer from memory (data section) onto the stack
         /// Pops the value from the stack which represents the offset into memory.
         ///

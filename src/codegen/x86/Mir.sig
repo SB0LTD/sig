@@ -1,0 +1,137 @@
+//! A function for 32-bit x86: its bytes, and the places in them that depend on symbols.
+
+const std = @import("std");
+const link = @import("../../link.sig");
+const InternPool = @import("../../InternPool.sig");
+const Type = @import("../../Type.sig");
+const Zcu = @import("../../Zcu.sig");
+
+const Mir = @This();
+
+code: []const u8,
+refs: []const Ref,
+
+/// Four bytes that the linker writes. S: the target, A: the addend, P: the place.
+pub const Ref = struct {
+    at: u32,
+    kind: Kind,
+    addend: i32 = 0,
+    target: Target,
+};
+pub const Kind = enum(u8) {
+    /// S + A
+    abs,
+    /// S + A - P
+    rel,
+    /// The same for a call or a jump.
+    call,
+    /// The distance of the target's entry in the global offset table from the table, + A.
+    got,
+    /// The global offset table + A - P. No target.
+    gotpc,
+    /// S + A - the thread pointer.
+    tls,
+    /// S + A - the start of its section.
+    secrel,
+};
+pub const Target = union(enum) {
+    none,
+    nav: InternPool.Nav.Index,
+    uav: InternPool.Key.Ptr.BaseAddr.Uav,
+    lazy: link.File.LazySymbol,
+    /// A C symbol. The memory is this `Mir`'s.
+    name: []const u8,
+    /// A symbol as the object file has it. The memory is this `Mir`'s.
+    raw: []const u8,
+};
+
+pub fn deinit(mir: *Mir, gpa: std.mem.Allocator) void {
+    free(gpa, mir.refs);
+    gpa.free(mir.refs);
+    gpa.free(mir.code);
+    mir.* = undefined;
+}
+/// The names of `refs`.
+pub fn free(gpa: std.mem.Allocator, refs: []const Ref) void {
+    for (refs) |r| switch (r.target) {
+        .name, .raw => |x| gpa.free(x),
+        else => {},
+    };
+}
+
+pub fn emit(
+    mir: *const Mir,
+    lf: *link.File,
+    pt: Zcu.PerThread,
+    func_index: InternPool.Index,
+    atom_id: link.File.AtomId,
+    w: *std.Io.Writer,
+    debug_output: link.File.DebugInfoOutput,
+) link.EmitError!void {
+    // There are no tables for debuggers yet; the linkers ask for none.
+    _ = debug_output;
+    const zcu = pt.zcu;
+    const nav = zcu.funcInfo(func_index).owner_nav;
+    return mir.put(lf, pt, atom_id, w) catch |err| switch (err) {
+        error.OutOfMemory, error.AlreadyReported, error.Canceled, error.WriteFailed => |e| return e,
+        error.Unsupported => return zcu.codegenFail(nav, "32-bit x86 cannot be linked as {t} yet", .{lf.tag}),
+    };
+}
+
+/// Writes the code and gives the linker its relocations.
+pub fn put(
+    mir: *const Mir,
+    lf: *link.File,
+    pt: Zcu.PerThread,
+    atom_id: link.File.AtomId,
+    w: *std.Io.Writer,
+) (link.EmitError || error{Unsupported})!void {
+    const start: u32 = @intCast(w.end);
+    try w.writeAll(mir.code);
+    if (lf.cast(.elf2)) |elf| {
+        for (mir.refs) |r| {
+            const symbol: link.File.SymbolId = switch (r.target) {
+                // Nothing of the symbol is used, but there has to be one.
+                .none => try elf.externSymbol(.{ .name = "_GLOBAL_OFFSET_TABLE_", .lib_name = null, .type = .NOTYPE }),
+                .nav => |x| try lf.navSymbol(x),
+                .uav => |x| try lf.uavSymbol(pt, x.val, Type.fromInterned(x.orig_ty).ptrAlignment(pt.zcu)),
+                .lazy => |x| try elf.lazySymbol(x),
+                .name, .raw => |x| try elf.externSymbol(.{ .name = x, .lib_name = null, .type = if (r.kind == .call) .FUNC else .NOTYPE }),
+            };
+            try elf.addAtomReloc(atom_id, start + r.at, symbol, r.addend, .{ .@"386" = switch (r.kind) {
+                .abs => .@"32",
+                .rel => .PC32,
+                .call => .PLT32,
+                .got => .GOT32,
+                .gotpc => .GOTPC,
+                .tls => .TLS_LE,
+                .secrel => return error.Unsupported,
+            } });
+        }
+    } else if (lf.cast(.coff)) |coff| {
+        for (mir.refs) |r| {
+            const symbol: link.File.Coff.Symbol.Index = switch (r.target) {
+                .none => return error.Unsupported,
+                .nav => |x| @fromBackingInt(@intCast(@backingInt(try lf.navSymbol(x)))),
+                .uav => |x| @fromBackingInt(@intCast(@backingInt(try lf.uavSymbol(pt, x.val, Type.fromInterned(x.orig_ty).ptrAlignment(pt.zcu))))),
+                .lazy => |x| try coff.lazySymbol(x),
+                .name => |x| try coff.cSymbol(x, if (r.kind == .call) .code else .unknown),
+                .raw => |x| try coff.globalSymbol(.{ .name = x, .type = if (r.kind == .call) .code else .unknown }),
+            };
+            // In this format distances are from the end of the four bytes.
+            const near = r.kind == .rel or r.kind == .call;
+            try coff.addReloc(
+                @fromBackingInt(@intCast(@backingInt(atom_id))),
+                start + r.at,
+                symbol,
+                .{ .known = @as(i64, r.addend) + @as(i64, if (near) 4 else 0) },
+                .{ .I386 = switch (r.kind) {
+                    .abs => .DIR32,
+                    .rel, .call => .REL32,
+                    .secrel => .SECREL,
+                    .got, .gotpc, .tls => return error.Unsupported,
+                } },
+            );
+        }
+    } else return error.Unsupported;
+}

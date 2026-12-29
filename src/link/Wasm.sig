@@ -71,6 +71,8 @@ global_base: ?u64,
 initial_memory: ?u64,
 /// When defined, sets the maximum memory size of the memory.
 max_memory: ?u64,
+/// When true, the host provides the function table.
+import_table: bool,
 /// When true, will export the function table to the host environment.
 export_table: bool,
 /// When true, remove maximum size from function table, allowing table to grow.
@@ -2289,6 +2291,7 @@ pub const DataSegmentId = enum(u32) {
     pub fn isPassive(id: DataSegmentId, wasm: *const Wasm) bool {
         const comp = wasm.base.comp;
         if (comp.config.import_memory) return true;
+        if (comp.config.shared_memory and !wasm.base.isRelocatable()) return true;
         return switch (unpack(id, wasm)) {
             .__zig_error_names,
             .__zig_error_name_table,
@@ -3363,6 +3366,7 @@ pub fn createEmpty(
         .name = undefined,
         .string_table = .empty,
         .string_bytes = .empty,
+        .import_table = options.import_table,
         .export_table = options.export_table,
         .growable_table = options.growable_table,
         .import_symbols = options.import_symbols,
@@ -4067,7 +4071,7 @@ pub fn markTableImport(
 
     if (import.resolution == .unresolved) {
         if (!is_obj) {
-            if (name == wasm.preloaded_strings.__indirect_function_table) {
+            if (name == wasm.preloaded_strings.__indirect_function_table and !wasm.import_table) {
                 import.resolution = .__indirect_function_table;
                 wasm.tables.putAssumeCapacity(.__indirect_function_table, {});
             } else {
@@ -4090,7 +4094,7 @@ fn markDataSegment(wasm: *Wasm, segment_index: ObjectDataSegment.Index) link.Err
     try markObject(wasm, segment.object_index);
 
     wasm.any_passive_inits = wasm.any_passive_inits or segment.flags.is_passive or
-        (comp.config.import_memory and !wasm.isBss(segment.name));
+        ((comp.config.import_memory or comp.config.shared_memory) and !wasm.isBss(segment.name));
 
     try wasm.data_segments.put(comp.gpa, .pack(wasm, .{ .object = segment_index }), {});
     try wasm.markRelocations(segment.relocations(wasm));
@@ -5032,7 +5036,8 @@ fn lowerZcuData(wasm: *Wasm, pt: Zcu.PerThread, ip_index: InternPool.Index) !Zcu
             .len = naive_code.len,
         };
     } else c: {
-        wasm.any_passive_inits = wasm.any_passive_inits or wasm.base.comp.config.import_memory;
+        wasm.any_passive_inits = wasm.any_passive_inits or
+            wasm.base.comp.config.import_memory or wasm.base.comp.config.shared_memory;
         break :c naive_code;
     };
 
