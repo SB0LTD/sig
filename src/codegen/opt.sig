@@ -4920,6 +4920,25 @@ pub const Build = struct {
                 // Any value will do, but it must be one of the type.
                 const ty = cg.typeOf(data.un_op);
                 const x = try b.get(data.un_op);
+                if (ty.zigTypeTag(zcu) == .vector) {
+                    const e = ty.childType(zcu);
+                    const size = e.abiSize(zcu);
+                    if (e.toIntern() == .bool_type or !e.isAbiInt(zcu) or e.intInfo(zcu).bits == size * 8) return b.set(i, x);
+                    if (!b.likeArray(ty)) return no("freeze of a vector");
+                    // One by one in memory.
+                    const t = try b.fresh(b.tySize(ty), b.tyAlign(ty));
+                    try b.write(ty, t, 0, x, false);
+                    for (0..ty.vectorLen(zcu)) |k| {
+                        const at: i64 = @intCast(k * size);
+                        const y = try b.read(e, t, at, false);
+                        if (b.wide(e)) {
+                            try b.write(e, t, at, &try b.wrapWide(y[0..2].*, b.num(e)), false);
+                        } else if (b.flat(e)) |fe| {
+                            try b.write(e, t, at, &.{try b.wrap(y[0], fe.ty[0], b.num(e))}, false);
+                        } else return no("freeze of a vector");
+                    }
+                    return b.set(i, if (b.flat(ty) == null) &.{t} else try b.read(ty, t, 0, false));
+                }
                 const fl = b.flat(ty) orelse return b.set(i, x);
                 if (b.wide(ty)) return b.set(i, &try b.wrapWide(x[0..2].*, b.num(ty)));
                 if (fl.n == 1 and fl.ty[0].isInt()) return b.set(i, &.{try b.wrap(x[0], fl.ty[0], b.num(ty))});
