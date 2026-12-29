@@ -17,6 +17,7 @@ const Type = @import("../Type.sig");
 const Value = @import("../Value.sig");
 const X86 = @import("x86_64/opt.sig");
 const Arm = @import("aarch64/opt.sig");
+const Arm32 = @import("arm/opt.sig");
 const log = std.log.scoped(.opt);
 
 const ir = opt.ir;
@@ -48,6 +49,8 @@ pub const Ctx = struct {
 
     /// What takes one or two instructions.
     pub const Can = bitpack struct {
+        /// Vectors of 16 bytes.
+        vec: bool = true,
         /// Vectors of 32 bytes.
         wide: bool = false,
         /// Products of vectors of 32-bit integers.
@@ -67,11 +70,14 @@ pub const Ctx = struct {
         /// f32 and f64 in registers of their own. Without them they are bits like the other
         /// floats, and the library computes with them.
         float: bool = true,
+        /// Loads and stores of floats at any address. Without it those that may be at none of the
+        /// multiples of 4 are done with integers.
+        loose_float: bool = true,
         /// The processor has an older way of generating code that knows f16 better: such
         /// functions are left to it.
         half: bool = false,
     };
-    pub const Arch = union(enum) { x86_64: X86.Abi, aarch64: *Arm.Abi };
+    pub const Arch = union(enum) { x86_64: X86.Abi, aarch64: *Arm.Abi, arm: Arm32.Abi };
 
     fn typeOf(cx: *const Ctx, ref: Air.Inst.Ref) Type {
         return cx.air.typeOf(ref, &cx.pt.zcu.intern_pool);
@@ -245,6 +251,7 @@ pub fn drive(cx: *const Ctx, func: *const InternPool.Key.Func, job: anytype) std
         log.debug("optimized: {s}", .{names});
         return true;
     }
+    why = "too large";
     log.debug("not optimized: {s} (too large)", .{names});
     return false;
 }
@@ -303,6 +310,9 @@ fn speaks(cg: *const Ctx, cc: std.lang.CallingConvention.Tag) bool {
         .naked => cg.registers != null,
         .x86_64_sysv, .x86_64_win => cg.arch == .x86_64,
         .aarch64_aapcs, .aarch64_aapcs_darwin, .aarch64_aapcs_win => cg.arch == .aarch64,
+        .arm_aapcs, .arm_aapcs_vfp => cg.arch == .arm,
+        // An ordinary function to a microcontroller: the processor itself saves registers.
+        .arm_interrupt => cg.arch == .arm and cg.target.cpu.has(.arm, .mclass),
         else => false,
     };
 }
@@ -378,6 +388,7 @@ pub const Inliner = struct {
         (switch (target.cpu.arch) {
             .x86_64 => X86.summarize(pt, func_index, air, liveness, x),
             .aarch64 => Arm.summarize(pt, func_index, air, liveness, x),
+            .arm, .thumb => Arm32.summarize(pt, func_index, air, liveness, x),
             else => return,
         }) catch |e| switch (e) {
             error.OutOfMemory => |y| return y,
@@ -562,6 +573,8 @@ pub const Build = struct {
     trace_back: u32 = none,
     /// The type of an address, and of `usize`.
     ptr: Ty,
+    /// What `read` and `write` get may be at any address, whatever its type says.
+    rough: bool = false,
 
     /// Of a block: where it ends and the slot of its result. Of a loop: its start.
     const Target = struct { block: B, slot: u32 };
@@ -674,7 +687,7 @@ pub const Build = struct {
     fn symbol(b: *Build, x: Sym, off: i64) Error!V {
         return b.add(.{ .op = .sym, .ty = b.ptr, .aux = try b.number(x), .imm = off });
     }
-    fn number(b: *Build, x: Sym) Error!u32 {
+    pub fn number(b: *Build, x: Sym) Error!u32 {
         for (b.syms[0..b.nsym], 0..) |y, i| {
             if (std.meta.activeTag(x) != std.meta.activeTag(y)) continue;
             if (switch (x) {
@@ -822,6 +835,7 @@ pub const Build = struct {
         return ty.childType(b.cg.pt.zcu).toIntern() == .bool_type and b.cg.target.cpu.arch.endian() == .little;
     }
     fn vecTy(b: *Build, ty: Type) ?Ty {
+        if (!b.cg.can.vec) return null;
         const zcu = b.cg.pt.zcu;
         const child = ty.childType(zcu);
         const e: Ty = switch (child.zigTypeTag(zcu)) {
@@ -1047,10 +1061,25 @@ pub const Build = struct {
         }
     }
 
+    /// Whether a part of type `t` has to go through memory as an integer.
+    fn asBits(b: *Build, ty: Type, t: Ty, off: i64) bool {
+        if (b.cg.can.loose_float or !t.isFloat()) return false;
+        return b.rough or off & 3 != 0 or b.tyAlign(ty).compareStrict(.lt, .@"4");
+    }
+    /// The pointer promises less than a float's load needs.
+    fn isRough(b: *Build, pty: Type) bool {
+        return !b.cg.can.loose_float and pty.ptrAlignment(b.cg.pt.zcu).compareStrict(.lt, .@"4");
+    }
     /// Writes a value to memory.
     fn write(b: *Build, ty: Type, p: V, off: i64, x: []const V, vol: bool) Error!void {
         if (b.flat(ty)) |fl| {
-            for (x, fl.off[0..fl.n], fl.ty[0..fl.n]) |v, o, t| {
+            for (x, fl.off[0..fl.n], fl.ty[0..fl.n]) |v0, o, t0| {
+                var v = v0;
+                var t = t0;
+                if (b.asBits(ty, t, off + o)) {
+                    t = Ty.int(t.size());
+                    v = try b.conv(.bitcast, t, t0, v);
+                }
                 _ = try b.add(.{ .op = .store, .ty = t, .a = p, .imm = off + o, .c = v, .flags = .{ .@"volatile" = vol } });
             }
             return;
@@ -1065,7 +1094,10 @@ pub const Build = struct {
         };
         var vs: [Flat.max]V = undefined;
         for (vs[0..fl.n], fl.off[0..fl.n], fl.ty[0..fl.n]) |*v, o, t| {
-            v.* = try b.add(.{ .op = .load, .ty = t, .a = p, .imm = off + o, .flags = .{ .@"volatile" = vol } });
+            const bits = b.asBits(ty, t, off + o);
+            const it = if (bits) Ty.int(t.size()) else t;
+            v.* = try b.add(.{ .op = .load, .ty = it, .a = p, .imm = off + o, .flags = .{ .@"volatile" = vol } });
+            if (bits) v.* = try b.conv(.bitcast, t, it, v.*);
         }
         return b.keep(vs[0..fl.n]);
     }
@@ -1084,7 +1116,7 @@ pub const Build = struct {
         var at: u64 = 0;
         while (at < size) : (n += 1) {
             const left = size - at;
-            const t: Ty = if (left >= 16 and size > 32) .v2i64 else if (left >= 8) .i64 else if (left >= 4) .i32 else if (left >= 2) .i16 else .i8;
+            const t: Ty = if (left >= 16 and size > 32 and b.cg.can.vec) .v2i64 else if (left >= 8) .i64 else if (left >= 4) .i32 else if (left >= 2) .i16 else .i8;
             ts[n] = t;
             vs[n] = try b.add(.{ .op = .load, .ty = t, .a = from, .imm = foff + @as(i64, @intCast(at)), .flags = flags });
             at += t.size();
@@ -1115,7 +1147,7 @@ pub const Build = struct {
             var o: u32 = 0;
             while (o < size) {
                 const left = size - o;
-                const t: Ty = if (left >= 16) .v2i64 else if (left >= 8) .i64 else if (left >= 4) .i32 else if (left >= 2) .i16 else .i8;
+                const t: Ty = if (left >= 16 and b.cg.can.vec) .v2i64 else if (left >= 8) .i64 else if (left >= 4) .i32 else if (left >= 2) .i16 else .i8;
                 try r.add(ir.Loc.stack(at + o), o, t);
                 o += t.size();
             }
@@ -1131,6 +1163,7 @@ pub const Build = struct {
         switch (b.cg.arch) {
             .x86_64 => |x| try x.convention(b, info, more, call_, out),
             .aarch64 => |x| try x.convention(b, info, more, out),
+            .arm => |x| try x.convention(b, info, more, out),
         }
         if (info.cc == .auto and b.cg.pt.zcu.comp.config.any_error_tracing) {
             out.trace = b.cg.trace orelse return no("error return trace");
@@ -1212,6 +1245,7 @@ pub const Build = struct {
         const c = switch (b.cg.arch) {
             .x86_64 => X86.clobbers(cc),
             .aarch64 => Arm.clobbers(),
+            .arm => Arm32.clobbers(),
         };
         const rty: Ty = if (ret.len == 0) .void else ret[0].ty;
         const v = try b.add(.{ .op = .call, .ty = rty, .a = reg, .aux = sym, .info = at });
@@ -1243,6 +1277,7 @@ pub const Build = struct {
         const c = switch (b.cg.arch) {
             .x86_64 => |x| x.library(locs[0..vals.len]),
             .aarch64 => Arm.library(locs[0..vals.len]),
+            .arm => Arm32.library(locs[0..vals.len]),
         };
         const ret = [2]Piece{ .{ .loc = ir.Loc.gp(0), .off = 0, .ty = b.ptr }, .{ .loc = ir.Loc.gp(c.second), .off = 8, .ty = b.ptr } };
         return b.emitCall(c.cc, id, none, vals, locs[0..vals.len], c.stack, ret[0..if (two) 2 else 1]);
@@ -1255,6 +1290,7 @@ pub const Build = struct {
             if (b.cg.arch == .aarch64 and (!@import("aarch64.sig").hasLocalExecTls(b.cg.target) or
                 b.cg.pt.zcu.intern_pool.getNav(nav).getExtern(&b.cg.pt.zcu.intern_pool) != null))
                 return no("thread-local variable");
+            if (b.cg.arch == .arm and !Arm32.hasThreadPointer(b.cg.target)) return no("thread-local variable");
             return s;
         }
         // The linker finds the variable with rax and rdi, or by a call of the system's convention.
@@ -2558,9 +2594,13 @@ pub const Build = struct {
             _ = try b.add(.{ .op = .swap, .ty = t, .a = p, .c = x, .flags = .{ .ordered = true } });
             return;
         }
-        const ordered = order == .release or order == .seq_cst;
+        const ordered = order == .release or order == .seq_cst or b.inHalves(t);
         if (ordered) try b.fence(false);
         _ = try b.add(.{ .op = .store, .ty = t, .a = p, .c = x, .flags = .{ .@"volatile" = true, .ordered = ordered } });
+    }
+    /// Two loads or stores, unless it is said that nobody may see one without the other.
+    fn inHalves(b: *Build, t: Ty) bool {
+        return b.ptr == .i32 and t == .i64;
     }
     fn strict(order: std.lang.AtomicOrder) bool {
         return order != .unordered and order != .monotonic;
@@ -2586,7 +2626,7 @@ pub const Build = struct {
         }
         // Again until nobody was in between.
         const s = try b.slotFor(t.size(), .@"8");
-        try b.store(t, try b.slotAddr(s), 0, try b.add(.{ .op = .load, .ty = t, .a = p, .flags = .{ .@"volatile" = true } }));
+        try b.store(t, try b.slotAddr(s), 0, try b.add(.{ .op = .load, .ty = t, .a = p, .flags = .{ .@"volatile" = true, .ordered = b.inHalves(t) } }));
         const head = try b.newBlock();
         const end = try b.newBlock();
         try b.goto(head);
@@ -3029,7 +3069,7 @@ pub const Build = struct {
     }
     fn readElement(b: *Build, i: Air.Inst.Index, ty: Type, p: Place, vol: bool) Error!void {
         if (!ty.hasRuntimeBits(b.cg.pt.zcu)) return b.set(i, &.{});
-        if (b.flat(ty)) |fl| if (fl.n == 1) {
+        if (b.flat(ty)) |fl| if (fl.n == 1 and !b.asBits(ty, fl.ty[0], p.o + fl.off[0])) {
             return b.set(i, &.{try b.add(.{ .op = .load, .ty = fl.ty[0], .a = p.a, .b = p.i, .scale = p.s, .imm = p.o + fl.off[0], .flags = .{ .@"volatile" = vol } })});
         };
         try b.set(i, try b.read(ty, try b.addrOf(p), 0, vol));
@@ -3558,7 +3598,7 @@ pub const Build = struct {
                 if (!ty.hasRuntimeBits(zcu)) return b.set(i, &.{});
                 const t = try b.atom(ty);
                 const ordered = switch (data.atomic_load.order) {
-                    .unordered, .monotonic => false,
+                    .unordered, .monotonic => b.inHalves(t),
                     else => true,
                 };
                 const x = try b.add(.{ .op = .load, .ty = t, .a = try b.get1(data.atomic_load.ptr), .flags = .{ .@"volatile" = true, .ordered = ordered } });
@@ -3684,6 +3724,8 @@ pub const Build = struct {
                 const pty = cg.typeOf(data.ty_op.operand);
                 const off = try b.within(pty);
                 if (!data.ty_op.ty.hasRuntimeBits(zcu)) return b.set(i, &.{});
+                b.rough = b.isRough(pty);
+                defer b.rough = false;
                 try b.set(i, try b.read(data.ty_op.ty, try b.get1(data.ty_op.operand), off, pty.isVolatilePtr(zcu)));
             },
             .store, .store_safe => {
@@ -3697,7 +3739,10 @@ pub const Build = struct {
                     if (tag == .store_safe) _ = try b.libcall("memset", &.{ p, try b.con(.i32, 0xaa), try b.con(b.ptr, @intCast(ty.abiSize(zcu))) });
                     return;
                 }
-                try b.write(ty, p, 0, try b.get(data.bin_op.rhs), pty.isVolatilePtr(zcu));
+                const x = try b.get(data.bin_op.rhs);
+                b.rough = b.isRough(pty);
+                defer b.rough = false;
+                try b.write(ty, p, 0, x, pty.isVolatilePtr(zcu));
             },
             .ret => try b.finish(cg.typeOf(data.un_op), try b.get(data.un_op), none),
             .ret_safe => {
@@ -3837,6 +3882,8 @@ pub const Build = struct {
                 const pty = cg.typeOf(data.bin_op.lhs);
                 const ety = pty.indexableElem(zcu);
                 if (!ety.hasRuntimeBits(zcu)) return b.set(i, &.{});
+                b.rough = b.isRough(pty);
+                defer b.rough = false;
                 try b.readElement(i, ety, try b.element(try b.slicePtr(data.bin_op.lhs), data.bin_op.rhs, ety.abiSize(zcu)), pty.isVolatilePtr(zcu));
             },
             .slice_elem_ptr, .ptr_elem_ptr => {
