@@ -190,13 +190,18 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
             compiler_imports[n_imports] = importEntry(package[0], path[0..len]);
             n_imports += 1;
         };
-        // The C++ front end knows the optimizer as `opt`.
+        // The C++ front end knows the optimizer as `opt`, the assembler as `assembler`.
         if (n_imports > 3) {
             const o = try ctx.modules.register("opt", "src/cfront/cxx_opt.sig");
             try ctx.addImport(o, "sig_opt", compiler_imports[3].path[0..compiler_imports[3].path_len]);
+            const s = try ctx.modules.register("assembler", "src/cfront/cxx_asm.sig");
+            for (compiler_imports[3..n_imports]) |x| if (std.mem.eql(u8, x.name[0..x.name_len], "sig_asm")) {
+                try ctx.addImport(s, "sig_asm", x.path[0..x.path_len]);
+            };
             const last = compiler_imports[n_imports - 1];
             const c = try ctx.modules.register("sig_cxx", last.path[0..last.path_len]);
             try ctx.addImport(c, "opt", "src/cfront/cxx_opt.sig");
+            try ctx.addImport(c, "assembler", "src/cfront/cxx_asm.sig");
         }
         var compiler_options: sig_build.Compile_Options = .{
             .source_path = "src/main.sig",

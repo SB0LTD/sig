@@ -2119,6 +2119,7 @@ pub const Build = struct {
     /// On PowerPC, `tf` is the older pair of f64: the functions for f128 have `kf` in its place.
     fn libraryName(func: Air.CompilerRtFunc, target: *const std.Target) []const u8 {
         if (!target.cpu.arch.isPowerpc()) return func.name(target);
+        @setEvalBranchQuota(100_000);
         switch (func) {
             inline else => |f| {
                 const n = @tagName(f);
