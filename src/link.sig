@@ -31,6 +31,7 @@ pub const MappedFile = @import("link/MappedFile.sig");
 pub const Queue = @import("link/Queue.sig");
 
 pub const aarch64 = @import("link/aarch64.sig");
+pub const arm = @import("link/arm.sig");
 pub const loongarch = @import("link/loongarch.sig");
 
 pub const Error = Allocator.Error || Io.Cancelable || error{
