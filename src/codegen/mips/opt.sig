@@ -540,6 +540,7 @@ fn find(name: []const u8) ?u32 {
 }
 fn regNames(comptime form: []const u8) [32][]const u8 {
     comptime {
+        @setEvalBranchQuota(100_000);
         var r: [32][]const u8 = undefined;
         for (&r, 0..) |*o, n| o.* = std.fmt.comptimePrint(form, .{n});
         return r;
