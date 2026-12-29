@@ -60,6 +60,8 @@ pub const Operand = struct {
     is: union(enum) {
         /// 0-31 general, 32-63 floating.
         reg: u8,
+        /// The memory at the address in this register.
+        mem: u8,
         imm: i64,
         sym: struct { id: u32, off: i64 },
     },
@@ -348,7 +350,7 @@ const Text = struct {
         for (base, buf[0..base.len]) |c, *x| x.* = if (c == '.') '_' else std.ascii.toLower(c);
         const op = std.meta.stringToEnum(as.Op, buf[0..base.len]) orelse return no("instruction", name);
         // The inner names of the tables are no instructions, and `_` is not a dot.
-        if (op == .sym or op == .call or std.mem.indexOfScalar(u8, base, '_') != null) return no("instruction", name);
+        if (op == .sym or op == .call or op == .tail or std.mem.indexOfScalar(u8, base, '_') != null) return no("instruction", name);
         const args: Args = .{ .a = a, .name = name };
         var m: M = .{ .op = op, .aq = aq, .rl = rl };
         switch (as.info(op).f) {
@@ -932,6 +934,7 @@ const Input = struct {
                 x.i = end + 1;
                 for (x.p.operands) |o| if (std.mem.eql(u8, o.name, name)) return switch (o.is) {
                     .reg => |g| .{ .reg = g },
+                    .mem => |g| .{ .mem = .{ .base = g } },
                     .imm => |v| .{ .imm = v },
                     .sym => |v| .{ .sym = .{ .target = .{ .sym = v.id }, .off = v.off } },
                 };
@@ -1007,6 +1010,12 @@ test "labels, memory, atomics" {
     , &.{ .{ .name = "x", .is = .{ .reg = 10 } }, .{ .name = "k", .is = .{ .imm = 16 } } }, plain, &.{
         0x140522af, 0x00029663, 0x18b522af, 0xfe029ae3, 0x00a13423, 0x01013503, 0x0310000f, 0xc0002573, 0xff1ff06f, 0x00000073,
     }, &.{});
+}
+test "operands in memory" {
+    try expectWords(
+        \\ ld %[a], %[m]
+        \\ amoadd.w zero, %[a], %[m]
+    , &.{ .{ .name = "a", .is = .{ .reg = 10 } }, .{ .name = "m", .is = .{ .mem = 11 } } }, plain, &.{ 0x0005b503, 0x00a5a02f }, &.{});
 }
 test "what is not known is refused" {
     const gpa = std.testing.allocator;

@@ -131,6 +131,8 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
         .arch = .{ .riscv64 = .{ .hard = target.abi.float() != .soft } },
         .registers = &registers,
         .va_list = .{ .kind = .pointer },
+        // As zpm wants it: the return address, which the epilogue reads again.
+        .tail = ir.Loc.gp(as.ra),
         .trace = .{ .loc = ir.Loc.gp(s11) },
     };
 }
@@ -247,9 +249,10 @@ pub const Abi = struct {
             if (s.fp + floats <= 8 and s.gp + ints <= 8) {
                 // Whether the parts are those of `Build.flat`, so that each is a value already.
                 const fl = b.flat(ty);
-                const same = if (fl) |g| g.n == p.n and for (g.off[0..g.n], p.off[0..p.n]) |m, n| {
-                    if (m != n) break false;
-                } else true else false;
+                var same = fl != null and fl.?.n == p.n;
+                if (same) for (fl.?.off[0..p.n], p.off[0..p.n]) |m, n| {
+                    if (m != n) same = false;
+                };
                 for (p.off[0..p.n], p.size[0..p.n], p.float[0..p.n]) |off, n, float| {
                     if (float) {
                         // An f16 fills a register as an f32 whose upper half is ones: `Build` does
@@ -339,6 +342,8 @@ const registers: front.AsmRegisters = .{
     .find = &find,
     .gp = &.{ 28, 29, 30, 31, 17, 16, 15, 14, 13, 12, 11, 10 },
     .sse = &.{ 0, 1, 2, 3, 4, 5, 6, 7, 28, 29, 17, 16, 15, 14, 13, 12, 11, 10 },
+    .memory = true,
+    .saves = true,
 };
 fn find(name: []const u8) ?u32 {
     const g = text.register(name) orelse return null;
@@ -471,20 +476,34 @@ fn assemble(cx: *const front.Ctx, a: *const front.Assembly, short: bool) Error!t
     const x = cx.air.unwrapAsm(a.inst);
     var operands: [32]text.Operand = undefined;
     var n: usize = 0;
-    var tail: [4]M = undefined;
+    // Behind the text: outputs that go to memory, and extensions.
+    var tail: [40]M = undefined;
     var nt: usize = 0;
     for (0..2) |inputs| {
         var it = if (inputs == 1) x.iterateInputs() else x.iterateOutputs();
         while (it.next()) |o| : (n += 1) {
             operands[n] = .{ .name = o.name, .is = switch (a.places[n]) {
-                .reg => |r| .{ .reg = number(r.loc) },
+                .reg => |r| if (r.mem) .{ .mem = number(r.loc) } else .{ .reg = number(r.loc) },
                 .imm => |v| .{ .imm = v },
                 .sym => |v| .{ .sym = .{ .id = v.id, .off = v.off } },
             } };
-            if (inputs == 0 and a.places[n] == .reg and a.places[n].reg.ty == .i32) {
+            if (inputs == 1 or a.places[n] != .reg or a.places[n].reg.mem) continue;
+            const r = a.places[n].reg;
+            const g = number(r.loc);
+            if (nt == tail.len) return no("outputs of inline assembly");
+            if (r.save) |off| {
+                tail[nt] = .{ .op = switch (r.ty) {
+                    .i8 => .sb,
+                    .i16 => .sh,
+                    .i32 => .sw,
+                    .i64 => .sd,
+                    .f32 => .fsw,
+                    .f64 => .fsd,
+                    else => return no("outputs of inline assembly"),
+                }, .b = g, .a = number(a.save_at), .imm = off };
+                nt += 1;
+            } else if (r.ty == .i32) {
                 // The optimizer keeps these sign-extended; the text need not.
-                if (nt == tail.len) return no("outputs of inline assembly");
-                const g = number(a.places[n].reg.loc);
                 tail[nt] = .{ .op = .addiw, .d = g, .a = g };
                 nt += 1;
             }
@@ -561,9 +580,11 @@ const Writer = struct {
         try o.names.appendSlice(o.gpa, x);
         return .{ .name = .{ .at = at, .len = @intCast(x.len) } };
     }
-    fn call(o: *Writer, at: u32, to: Code.Target) Error!void {
-        try o.put(at, .{ .op = .auipc, .d = as.ra });
-        try o.put(at + 4, .{ .op = .jalr, .d = as.ra, .a = as.ra });
+    /// `last`: a jump, by way of t1.
+    fn call(o: *Writer, at: u32, to: Code.Target, last: bool) Error!void {
+        const by: u8 = if (last) t1 else as.ra;
+        try o.put(at, .{ .op = .auipc, .d = by });
+        try o.put(at + 4, .{ .op = .jalr, .d = if (last) as.zero else as.ra, .a = by });
         try o.reloc(at, .call, to, 0, 0);
     }
     fn address(o: *Writer, at: u32, d: u8, how: Reach, to: Code.Target, off: i64) Error!void {
@@ -607,7 +628,7 @@ fn finish(cx: *const front.Ctx, p: *riscv.Code, syms: []const front.Sym, texts: 
     var most: usize = 0;
     var nrefs: usize = 0;
     for (p.m[0..p.n]) |m| switch (m.op) {
-        .sym, .call => {
+        .sym, .call, .tail => {
             nrefs += 1;
             most += if (m.op == .sym) p.each_sym[m.aux] else p.each_call[m.aux];
         },
@@ -630,15 +651,16 @@ fn finish(cx: *const front.Ctx, p: *riscv.Code, syms: []const front.Sym, texts: 
                 .nav, .tls => |x| .{ .nav = x },
                 .uav => |x| .{ .uav = x },
                 .lazy => |x| .{ .lazy = .{ .kind = .const_data, .ty = x } },
-                .lazy_code, .name, .breakpoint, .assembly => return no("address of a library function"),
+                .lazy_code, .name, .breakpoint, .assembly, .cas16 => return no("address of a library function"),
             };
             try o.address(r.at, r.m.d, reach(cx, sym), to, r.m.imm);
             continue;
         }
+        const last = r.m.op == .tail;
         switch (sym) {
-            .nav => |x| try o.call(r.at, .{ .nav = x }),
-            .lazy_code => |x| try o.call(r.at, .{ .lazy = .{ .kind = .code, .ty = x } }),
-            .name => |x| try o.call(r.at, try o.name(x)),
+            .nav => |x| try o.call(r.at, .{ .nav = x }, last),
+            .lazy_code => |x| try o.call(r.at, .{ .lazy = .{ .kind = .code, .ty = x } }, last),
+            .name => |x| try o.call(r.at, try o.name(x), last),
             .breakpoint => if (r.size == 2)
                 std.mem.writeInt(u16, o.bytes[r.at..][0..2], as.compress(.{ .op = .ebreak }).?, .little)
             else
@@ -660,7 +682,7 @@ fn finish(cx: *const front.Ctx, p: *riscv.Code, syms: []const front.Sym, texts: 
                     },
                 }, x.off, r.at + x.hi);
             },
-            .uav, .lazy, .tls => return no("call of data"),
+            .uav, .lazy, .tls, .cas16 => return no("call of data"),
         }
     }
 
