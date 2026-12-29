@@ -1240,7 +1240,7 @@ fn parseDso(
 
     gop.value_ptr.* = index;
 
-    var parsed = try SharedObject.parse(gpa, io, &header, handle);
+    var parsed = try SharedObject.parse(gpa, io, &header, handle, class32.isSmall(target));
     errdefer parsed.deinit(gpa);
 
     const duped_path: Path = .{
@@ -4834,7 +4834,10 @@ test {
     _ = @import("Elf/Script.sig");
     _ = @import("Elf/VersionScript.sig");
     _ = @import("Elf/aarch64_relocs.sig");
+    _ = @import("Elf/arm.sig");
+    _ = @import("Elf/class32.sig");
     _ = @import("Elf/glob.sig");
+    _ = @import("Elf/x86.sig");
 }
 
 const Lld = @import("Lld.sig");
@@ -4847,6 +4850,9 @@ const relocatable = @import("Elf/relocatable.sig");
 const relocation = @import("Elf/relocation.sig");
 const riscv = @import("riscv.sig");
 const riscv64 = @import("Elf/riscv64.sig");
+const arm = @import("Elf/arm.sig");
+const class32 = @import("Elf/class32.sig");
+const x86 = @import("Elf/x86.sig");
 const segments = @import("Elf/segments.sig");
 const target_util = @import("../target.sig");
 const trace = @import("../tracy.sig").trace;

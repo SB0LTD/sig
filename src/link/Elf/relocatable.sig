@@ -92,7 +92,7 @@ pub fn flushStaticLib(elf_file: *Elf, comp: *Compilation) !void {
     // Update file offsets of contributing objects.
     const total_size: usize = blk: {
         var pos: usize = elf.ARMAG.len;
-        pos += @sizeOf(elf.ar_hdr) + ar_symtab.size(.p64);
+        pos += @sizeOf(elf.ar_hdr) + ar_symtab.size(elf_file.ptr_width);
         pos = mem.alignForward(usize, pos, 2);
 
         if (ar_strtab.size() > 0) {
@@ -127,7 +127,7 @@ pub fn flushStaticLib(elf_file: *Elf, comp: *Compilation) !void {
     try writer.writeAll(elf.ARMAG);
 
     // Write symtab
-    try ar_symtab.write(.p64, elf_file, &writer);
+    try ar_symtab.write(elf_file.ptr_width, elf_file, &writer);
     if (!mem.isAligned(writer.end, 2)) try writer.writeByte(0);
 
     // Write strtab

@@ -6,6 +6,7 @@ const assert = std.safety.assert;
 const elf = std.elf;
 const fs = std.fs;
 const log = std.log.scoped(.link);
+const math = std.math;
 const mem = std.mem;
 const Path = std.Build.Cache.Path;
 const Allocator = std.mem.Allocator;
@@ -209,7 +210,8 @@ test memberName {
 
 pub fn setArHdr(opts: struct {
     name: union(enum) {
-        symtab: void,
+        /// Whether the offsets in it have 32 or 64 bits.
+        symtab: Elf.PtrWidth,
         strtab: void,
         name: []const u8,
         name_off: u32,
@@ -230,7 +232,10 @@ pub fn setArHdr(opts: struct {
     {
         var writer: Io.Writer = .fixed(&hdr.ar_name);
         switch (opts.name) {
-            .symtab => writer.print("{s}", .{elf.SYM64NAME}) catch unreachable,
+            .symtab => |kind| writer.writeAll(switch (kind) {
+                .p32 => elf.SYMNAME,
+                .p64 => elf.SYM64NAME,
+            }) catch unreachable,
             .strtab => writer.print("//", .{}) catch unreachable,
             .name => |x| writer.print("{s}/", .{x}) catch unreachable,
             .name_off => |x| writer.print("/{d}", .{x}) catch unreachable,
@@ -265,7 +270,7 @@ pub const ArSymtab = struct {
         mem.sort(Entry, ar.symtab.items, {}, Entry.lessThan);
     }
 
-    pub fn size(ar: ArSymtab, kind: enum { p32, p64 }) usize {
+    pub fn size(ar: ArSymtab, kind: Elf.PtrWidth) usize {
         const ptr_size: usize = switch (kind) {
             .p32 => 4,
             .p64 => 8,
@@ -277,9 +282,8 @@ pub const ArSymtab = struct {
         return ss;
     }
 
-    pub fn write(ar: ArSymtab, kind: enum { p32, p64 }, elf_file: *Elf, writer: anytype) !void {
-        assert(kind == .p64); // TODO p32
-        const hdr = setArHdr(.{ .name = .symtab, .size = @intCast(ar.size(.p64)) });
+    pub fn write(ar: ArSymtab, kind: Elf.PtrWidth, elf_file: *Elf, writer: anytype) !void {
+        const hdr = setArHdr(.{ .name = .{ .symtab = kind }, .size = @intCast(ar.size(kind)) });
         try writer.writeAll(mem.asBytes(&hdr));
 
         const comp = elf_file.base.comp;
@@ -296,12 +300,18 @@ pub const ArSymtab = struct {
         }
 
         // Number of symbols
-        try writer.writeInt(u64, @as(u64, @intCast(ar.symtab.items.len)), .big);
+        switch (kind) {
+            .p32 => try writer.writeInt(u32, @intCast(ar.symtab.items.len), .big),
+            .p64 => try writer.writeInt(u64, ar.symtab.items.len, .big),
+        }
 
         // Offsets to files
         for (ar.symtab.items) |entry| {
             const off = offsets.get(entry.file_index).?;
-            try writer.writeInt(u64, off, .big);
+            switch (kind) {
+                .p32 => try writer.writeInt(u32, math.cast(u32, off) orelse return error.Overflow, .big),
+                .p64 => try writer.writeInt(u64, off, .big),
+            }
         }
 
         // Strings
