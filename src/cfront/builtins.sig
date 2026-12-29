@@ -284,19 +284,20 @@ fn own(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Error
         if (level < 0 or level > 64) return l.no(node, "this level");
         const ret = name[0] == 'r';
         if (ret and level == 0) return .{ .v = try l.add(.{ .op = .frame, .ty = l.ptr, .imm = 0 }) };
-        if (level != 0 and l.m.arch.isMips()) return l.no(node, "the frame of a caller on this processor");
+        if (level != 0 and (l.m.arch.isMips() or l.m.arch == .sparc64)) return l.no(node, "the frame of a caller on this processor");
         var p = try l.add(.{ .op = .frame, .ty = l.ptr, .imm = 1 });
         // The frame pointer the caller had and the return address: at the frame pointer and behind
         // it, or, on RISC-V and LoongArch, below it the other way round.
         const w: i64 = l.word();
         // PowerPC: the word at the stack pointer is the caller's one, and that is where a function
         // keeps its return address.
-        const link = if (l.m.arch.isPpc() and w == 8) 16 else w;
+        // z/Architecture: the same, and r14 is 112 bytes above.
+        const link = if (l.m.arch.isPpc() and w == 8) 16 else if (l.m.arch == .s390x) 112 else w;
         const below = machine.isRiscV(l.m.arch) or l.m.arch == .loongarch64;
         for (0..@intCast(level)) |_| p = try l.load(l.ptr, .{ .p = p, .off = if (below) -2 * w else 0 }, false);
         return .{ .v = if (ret) try l.load(l.ptr, .{ .p = p, .off = if (below) -w else link }, false) else p };
     }
-    if (eql(u8, name, "dwarf_cfa")) return .{ .v = try l.binc(.add, l.ptr, try l.add(.{ .op = .frame, .ty = l.ptr, .imm = 1 }), if (l.m.arch.isPpc()) 0 else l.stackArguments(l.va.on)) };
+    if (eql(u8, name, "dwarf_cfa")) return .{ .v = try l.binc(.add, l.ptr, try l.add(.{ .op = .frame, .ty = l.ptr, .imm = 1 }), if (l.m.arch.isPpc() or l.m.arch == .sparc64) 0 else l.stackArguments(l.va.on)) };
     if (eql(u8, name, "eh_return_data_regno")) {
         const n = l.intConst(args[0]) orelse return l.no(node, name);
         if (n != 0 and n != 1) return try number(l, qt, -1);
@@ -319,7 +320,7 @@ fn own(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Error
     if (eql(u8, name, "va_copy")) {
         const size: u64 = switch (l.m.abi) {
             .sysv => 24,
-            .aapcs64 => 32,
+            .aapcs64, .s390x => 32,
             .ppc32 => 12,
             else => l.word(),
         };
@@ -690,7 +691,7 @@ fn floats(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Er
 
 /// `va_list` is an array of one struct.
 fn isArray(abi: cabi.Abi) bool {
-    return abi == .sysv or abi == .ppc32;
+    return abi == .sysv or abi == .ppc32 or abi == .s390x;
 }
 /// Where the `va_list` is. It comes as an argument would: an array as a pointer, the others as
 /// their value, of which the object is wanted.
@@ -741,6 +742,13 @@ fn vaStart(l: *Lower, node: Node.Index, list: Node.Index) Error!void {
             try l.store(.i32, Lower.at(p, 4), stack, false);
             try l.store(.i32, Lower.at(p, 8), (try l.slotRef(va.area)).p, false);
         },
+        .s390x => {
+            // How many registers are used up, and where the caller has room for all of them.
+            try l.store(.i64, p, try l.con(.i64, va.gp), false);
+            try l.store(.i64, Lower.at(p, 8), try l.con(.i64, va.sse), false);
+            try l.store(.i64, Lower.at(p, 16), stack, false);
+            try l.store(.i64, Lower.at(p, 24), try l.add(.{ .op = .frame, .ty = .i64, .imm = 2 }), false);
+        },
         else => try l.store(l.ptr, p, stack, false),
     }
 }
@@ -779,6 +787,33 @@ fn vaArg(l: *Lower, node: Node.Index, list: Node.Index, qt: QualType) Error!Valu
             try l.store(l.ptr, p, try l.binc(.add, l.ptr, cur, size), false);
             if (by_ref) cur = try l.load(l.ptr, .{ .p = cur }, false);
             return private(l, plain, .{ .p = cur, .off = if (l.isBig() and !by_ref) cabi.State.inset(abi, t) else 0 });
+        },
+        .s390x => {
+            const by_ref = pass.kind == .pointer;
+            const float = !by_ref and @as(Loc, @bitCast(pass.parts[0].loc)).kind == .sse;
+            const inset: i64 = if (by_ref) 0 else cabi.State.inset(abi, t);
+            const used = Lower.at(p, if (float) 8 else 0);
+            const place = try l.newSlot(8, 8);
+            const regs = try l.newBlock();
+            const mem = try l.newBlock();
+            const end = try l.newBlock();
+            const k = try l.load(.i64, used, false);
+            try l.branch(try l.cmpc(.ult, .i64, k, if (float) 4 else 5), regs, mem, 0);
+            l.cur = regs;
+            const area = try l.load(.i64, Lower.at(p, 24), false);
+            const word = try l.bin(.add, .i64, area, try l.binc(.shl, .i64, k, 3));
+            // A small float is at the beginning of its register, and of its place there.
+            try l.store(.i64, try l.slotRef(place), try l.binc(.add, .i64, word, if (float) 128 else 16 + inset), false);
+            try l.store(.i64, used, try l.binc(.add, .i64, k, 1), false);
+            try l.enter(end);
+            l.cur = mem;
+            const next = try l.load(.i64, Lower.at(p, 16), false);
+            try l.store(.i64, try l.slotRef(place), try l.binc(.add, .i64, next, inset), false);
+            try l.store(.i64, Lower.at(p, 16), try l.binc(.add, .i64, next, 8), false);
+            try l.enter(end);
+            var from = try l.load(.i64, try l.slotRef(place), false);
+            if (by_ref) from = try l.load(.i64, .{ .p = from }, false);
+            return private(l, plain, .{ .p = from });
         },
         // How many registers are used up, and where all of them are.
         .ppc32 => {

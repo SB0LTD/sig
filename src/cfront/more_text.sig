@@ -503,7 +503,7 @@ fn Text(comptime A: type) type {
 }
 
 /// A function that is compiled here and that nobody replaces: it is called by its own address.
-fn isOwn(m: *const Module, link: []const u8) bool {
+pub fn isOwn(m: *const Module, link: []const u8) bool {
     const g = m.globals.get(link) orelse return false;
     if (g.kind != .function or g.def == null or g.weak or g.ifunc != null or !std.mem.eql(u8, g.link, link)) return false;
     if (g.isLocal() or !m.o.pic or m.o.pie) return true;
@@ -511,7 +511,7 @@ fn isOwn(m: *const Module, link: []const u8) bool {
 }
 
 /// The backend's view of the registers, with `taken` taken out as well.
-fn Without(comptime T: type, comptime taken: []const u8) type {
+pub fn Without(comptime T: type, comptime taken: []const u8) type {
     return struct {
         pub const Config = T.Config;
         pub const regs = T.regs;

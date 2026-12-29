@@ -904,6 +904,9 @@ fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
                 try define(w, "__sparc_v9__");
                 try define(w, "__sparcv9__");
             }
+            if (target.cTypeBitSize(.longdouble) == 128) {
+                try w.writeAll("#define __LONG_DOUBLE_128__ 1\n");
+            }
         },
         .sparc => {
             try defineStd(w, "sparc", is_gnu);
@@ -1242,6 +1245,12 @@ fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
             try define(w, "__s390__");
             try define(w, "__s390x__");
             try define(w, "__zarch__");
+            // By what the compiler may use, as others do.
+            const arch: u8 = if (target.cpu.has(.s390x, .minste3)) 13 else if (target.cpu.has(.s390x, .vx)) 11 else if (target.cpu.has(.s390x, .te)) 10 else if (target.cpu.has(.s390x, .distops)) 9 else 8;
+            try w.print("#define __ARCH__ {d}\n", .{arch});
+            if (target.cTypeBitSize(.longdouble) == 128) {
+                try w.writeAll("#define __LONG_DOUBLE_128__ 1\n");
+            }
 
             if (target.cpu.has(.s390x, .te)) {
                 try define(w, "__HTM__");

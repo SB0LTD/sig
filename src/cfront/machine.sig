@@ -33,10 +33,17 @@ pub fn isRiscV(a: Arch) bool {
 pub fn hasVectors(a: Arch) bool {
     return a == .x86_64 or a == .aarch64 or a == .x86;
 }
-/// Integers in registers of 64 bits have the sign of their lower half above it.
+/// Integers in registers of 64 bits have the sign of their lower half above it, or `extendsZero`.
 pub fn extends(a: Arch) bool {
     return switch (a) {
-        .riscv64, .loongarch64, .mips64, .mips64el, .powerpc64, .powerpc64le => true,
+        .riscv64, .loongarch64, .mips64, .mips64el, .powerpc64, .powerpc64le, .s390x, .sparc64 => true,
+        else => false,
+    };
+}
+/// But those without a sign have zeros there.
+pub fn extendsZero(a: Arch) bool {
+    return switch (a) {
+        .powerpc64, .powerpc64le, .s390x, .sparc64 => true,
         else => false,
     };
 }
@@ -48,6 +55,8 @@ pub fn first(a: Arch) u8 {
         .riscv64, .riscv32 => 10,
         .loongarch64, .mips, .mipsel, .mips64, .mips64el => 4,
         .powerpc, .powerpc64, .powerpc64le => 3,
+        .s390x => 2,
+        .sparc64 => 8,
         else => 0,
     };
 }
@@ -61,6 +70,8 @@ pub fn framePointer(a: Arch) u8 {
         .loongarch64 => 22,
         .mips, .mipsel, .mips64, .mips64el => 30,
         .powerpc, .powerpc64, .powerpc64le => 31,
+        .s390x => 11,
+        .sparc64 => 30,
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -76,6 +87,9 @@ pub fn base(a: Arch) ?u8 {
         .mips, .mipsel, .mips64, .mips64el => 23,
         // Not r30, which the linker's jumps to other modules may want on 32 bits.
         .powerpc, .powerpc64, .powerpc64le => 29,
+        .s390x => 10,
+        // %l6
+        .sparc64 => 22,
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -93,10 +107,12 @@ pub fn clobbers(a: Arch, abi: cabi.Abi) Clobbers {
         .mips, .mipsel => .{ .gp = 0x8300_fffe, .sse = 0x000f_ffff },
         .mips64, .mips64el => .{ .gp = 0x8300_fffe, .sse = 0x00ff_ffff },
         .powerpc, .powerpc64, .powerpc64le => .{ .gp = 0x1ff9, .sse = 0x3fff },
+        .s390x => .{ .gp = 0x403f, .sse = 0x00ff },
+        .sparc64 => .{ .gp = 0xbf3e, .sse = 0xffff },
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
-/// The registers a function must give back.
+/// The registers a function must give back: on SPARC none that its window does not.
 pub fn saved(a: Arch) Clobbers {
     return switch (a) {
         .x86_64 => .{ .gp = 0xf008, .sse = 0 },
@@ -108,6 +124,8 @@ pub fn saved(a: Arch) Clobbers {
         .mips, .mipsel => .{ .gp = 0x00ff_0000, .sse = 0x5550_0000 },
         .mips64, .mips64el => .{ .gp = 0x00ff_0000, .sse = 0xff00_0000 },
         .powerpc, .powerpc64, .powerpc64le => .{ .gp = 0xffff_c000, .sse = 0xffff_c000 },
+        .s390x => .{ .gp = 0x3fc0, .sse = 0xff00 },
+        .sparc64 => .{ .gp = 0, .sse = 0 },
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -125,6 +143,8 @@ pub fn setStack(a: Arch) []const u8 {
         // What was at the place it goes to belonged to `alloca`, and there is the chain of frames.
         .powerpc => "\tlwz 0, 0(1)\n\tsubf 12, 1, 3\n\tstwux 0, 1, 12\n",
         .powerpc64, .powerpc64le => "\tld 0, 0(1)\n\tsubf 12, 1, 3\n\tstdux 0, 1, 12\n",
+        .s390x => "\tlg %r0, 0(%r15)\n\tlgr %r15, %r2\n\tstg %r0, 0(%r15)\n",
+        .sparc64 => "\tmov %o0, %sp\n",
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -138,6 +158,8 @@ pub fn getStack(a: Arch) []const u8 {
         .loongarch64 => "\tmove $a0, $sp\n",
         .mips, .mipsel, .mips64, .mips64el => "\tmove $4, $sp\n",
         .powerpc, .powerpc64, .powerpc64le => "\tmr 3, 1\n",
+        .s390x => "\tlgr %r2, %r15\n",
+        .sparc64 => "\tmov %sp, %o0\n",
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -153,6 +175,8 @@ pub fn endStack(a: Arch) []const u8 {
         .mips, .mipsel, .mips64, .mips64el => "\tmove $sp, $23\n",
         .powerpc => "\tlwz 0, 0(1)\n\tsubf 12, 1, 29\n\tstwux 0, 1, 12\n",
         .powerpc64, .powerpc64le => "\tld 0, 0(1)\n\tsubf 12, 1, 29\n\tstdux 0, 1, 12\n",
+        .s390x => "\tlgr %r15, %r10\n",
+        .sparc64 => "\tmov %l6, %sp\n",
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -176,6 +200,9 @@ pub fn allocate(a: Arch, windows: bool) []const u8 {
         // The lowest word is the address of the caller's frame, at every moment.
         .powerpc => "\tlwz 0, 0(1)\n\tneg 3, 3\n\tstwux 0, 1, 3\n\taddi 3, 1, @OUT@\n",
         .powerpc64, .powerpc64le => "\tld 0, 0(1)\n\tneg 3, 3\n\tstdux 0, 1, 3\n\taddi 3, 1, @OUT@\n",
+        .s390x => "\tlg %r0, 0(%r15)\n\tsgr %r15, %r2\n\tstg %r0, 0(%r15)\n\tla %r2, @OUT@+160(%r15)\n",
+        // The window and room for six arguments, 2047 bytes above the stack pointer.
+        .sparc64 => "\tsub %sp, %o0, %sp\n\tadd %sp, @OUT@+2223, %o0\n",
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -188,6 +215,9 @@ pub fn breakpoint(a: Arch) []const u8 {
         .loongarch64 => "\tbreak 0\n",
         .mips, .mipsel, .mips64, .mips64el => "\tbreak\n",
         .powerpc, .powerpc64, .powerpc64le => "\ttrap\n",
+        // No instruction: a system says so with the signal of a debugger.
+        .s390x => "\t.short 1\n",
+        .sparc64 => "\tta 1\n",
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -290,6 +320,26 @@ pub fn threadLocal(m: *Module, name: []const u8, model: Model) Error!Tls {
                 "\tlis 3, _GLOBAL_OFFSET_TABLE_@ha\n\taddi 3, 3, _GLOBAL_OFFSET_TABLE_@l\n";
             if (!dynamic) return .{ .text = try m.fmtText("{s}\taddis 3, 3, {s}@got@tprel@ha\n\tlwz 3, {s}@got@tprel@l(3)\n\tadd 3, 3, 2\n", .{ table, name, name }) };
             return .{ .changed = all, .text = try m.fmtText("{s}\taddis 3, 3, {s}@got@tlsgd@ha\n\taddi 3, 3, {s}@got@tlsgd@l\n\tbl __tls_get_addr@plt({s}@tlsgd)\n", .{ table, name, name, name }) };
+        },
+        .s390x => {
+            // The thread pointer in two halves, and a word in the code behind a jump.
+            const thread = "\tear %r2, %a0\n\tsllg %r2, %r2, 32\n\tear %r2, %a1\n";
+            const link: Clobbers = .{ .gp = 2, .sse = 0 };
+            if (local) return .{ .changed = link, .text = try m.fmtText(thread ++ "\tbras %r1, 1f\n\t.quad {s}@NTPOFF\n1:\tlg %r1, 0(%r1)\n\tla %r2, 0(%r1,%r2)\n", .{name}) };
+            if (!dynamic) return .{ .changed = link, .text = try m.fmtText(thread ++ "\tlgrl %r1, {s}@INDNTPOFF\n\tla %r2, 0(%r1,%r2)\n", .{name}) };
+            var c = all;
+            // The table's address, for the function and the jumps to it.
+            c.gp |= 1 << 12;
+            return .{ .changed = c, .text = try m.fmtText("\tlarl %r12, _GLOBAL_OFFSET_TABLE_\n\tbras %r1, 1f\n\t.quad {s}@TLSGD\n1:\tlg %r2, 0(%r1)\n\tbrasl %r14, __tls_get_offset@PLT:tls_gdcall:{s}\n" ++
+                "\tear %r1, %a0\n\tsllg %r1, %r1, 32\n\tear %r1, %a1\n\tla %r2, 0(%r1,%r2)\n", .{ name, name }) };
+        },
+        .sparc64 => {
+            // %g7 is the thread's address.
+            const some: Clobbers = .{ .gp = 1 << 5, .sse = 0 };
+            if (local) return .{ .text = try m.fmtText("\tsethi %tle_hix22({s}), %o0\n\txor %o0, %tle_lox10({s}), %o0\n\tadd %g7, %o0, %o0\n", .{ name, name }) };
+            const table = "\trd %pc, %g5\n\tsethi %pc22(_GLOBAL_OFFSET_TABLE_+4), %o0\n\tor %o0, %pc10(_GLOBAL_OFFSET_TABLE_+8), %o0\n\tsra %o0, 0, %o0\n\tadd %o0, %g5, %o0\n";
+            if (!dynamic) return .{ .changed = some, .text = try m.fmtText(table ++ "\tsethi %tie_hi22({s}), %g5\n\tadd %g5, %tie_lo10({s}), %g5\n\tldx [%o0+%g5], %o0, %tie_ldx({s})\n\tadd %g7, %o0, %o0, %tie_add({s})\n", .{ name, name, name, name }) };
+            return .{ .changed = all, .text = try m.fmtText(table ++ "\tsethi %tgd_hi22({s}), %o1\n\tadd %o1, %tgd_lo10({s}), %o1\n\tadd %o0, %o1, %o0, %tgd_add({s})\n\tcall __tls_get_addr, %tgd_call({s})\n\tnop\n", .{ name, name, name, name }) };
         },
         else => unreachable, // `missing` in cfront.sig refused it
     }
@@ -411,7 +461,7 @@ pub fn halvesOf(m: *Module) Error!ir.Halves {
 test "roles do not collide" {
     for (std.enums.values(Arch)) |a| {
         // No C for these yet.
-        if (a == .s390x or a == .sparc64 or a == .powerpcle) continue;
+        if (a == .powerpcle) continue;
         const abi: cabi.Abi = if (a == .x86_64) .sysv else .aapcs64;
         const c = clobbers(a, abi);
         const s = saved(a);
@@ -419,7 +469,8 @@ test "roles do not collide" {
         try std.testing.expectEqual(@as(u32, 0), c.sse & s.sse);
         try std.testing.expect((c.gp >> @intCast(first(a))) & 1 != 0);
         if (base(a)) |b| {
-            try std.testing.expect((s.gp >> @intCast(b)) & 1 != 0);
+            // SPARC: a window gives it.
+            try std.testing.expect((s.gp >> @intCast(b)) & 1 != 0 or (a == .sparc64 and b >= 16));
             try std.testing.expect(b != framePointer(a));
         }
     }

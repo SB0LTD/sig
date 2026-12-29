@@ -66,6 +66,14 @@ pub const RiscV = struct { m: bool = true, a: bool = true, f: bool = true, d: bo
 
 /// What a MIPS processor has: which release of its instructions.
 pub const Mips = struct { release: u8 = 1, nan2008: bool = false };
+/// What a processor of z/Architecture has; see `opt.s390x.Config`.
+pub const Z = struct {
+    distinct_ops: bool = false,
+    load_store_on_cond: bool = false,
+    miscellaneous_extensions_3: bool = false,
+};
+/// What a SPARC processor has; see `opt.sparc64.Config`.
+pub const Sparc = struct { popc: bool = false, fmaf: bool = false, vis3: bool = false };
 /// What a PowerPC processor has; see `opt.ppc64.Config`.
 pub const Ppc = struct {
     fsqrt: bool = false,
@@ -167,6 +175,8 @@ arm: Arm = .{},
 riscv: RiscV = .{},
 mips: Mips = .{},
 ppc: Ppc = .{},
+z: Z = .{},
+sparc: Sparc = .{},
 /// LoongArch: two loads of one place stay in order.
 in_order: bool = false,
 o: Options,
@@ -583,7 +593,7 @@ pub fn run(m: *Module) Error!void {
     }
     if (m.pool.items.len != 0) try m.section("", .rodata, false, "");
     for (m.pool.items) |c| {
-        try m.alignTo(c.alignment);
+        try m.alignTo(m.even(c.alignment));
         try m.print("{s}:\n", .{c.link});
         try m.writeBytes(c.bytes);
     }
@@ -708,6 +718,10 @@ pub fn section(m: *Module, name: []const u8, kind: enum { text, data, rodata, re
     }
 }
 
+/// z/Architecture finds an address by its distance in halves: nothing may begin between two.
+fn even(m: *const Module, alignment: u32) u32 {
+    return if (m.arch == .s390x) @max(2, alignment) else alignment;
+}
 pub fn alignTo(m: *Module, alignment: u32) Error!void {
     if (alignment > 1) try m.print("\t.p2align {d}\n", .{std.math.log2_int(u32, alignment)});
 }
@@ -760,7 +774,9 @@ const Object = struct {
     tok: Tree.TokenIndex,
 };
 
-fn object(m: *Module, x: Object) Error!void {
+fn object(m: *Module, x0: Object) Error!void {
+    var x = x0;
+    x.alignment = m.even(x.alignment);
     const name = try m.quoted(x.link);
     var data: Data = .{ .m = m };
     defer data.deinit();

@@ -31,6 +31,7 @@ const x86 = @import("x86_text.sig");
 const risc = @import("risc_text.sig");
 const arm = @import("arm_text.sig");
 const more = @import("more_text.sig");
+const z_text = @import("z_text.sig");
 pub const Error = Module.Error;
 
 const Lower = @This();
@@ -277,6 +278,7 @@ fn attempt(m: *Module, g: *Module.Global, insts: u32, full: bool) Error!void {
         .riscv64, .riscv32, .loongarch64 => try risc.write(&l, &s),
         .arm, .thumb => try arm.write(&l, &s),
         .mips, .mipsel, .mips64, .mips64el, .powerpc, .powerpc64, .powerpc64le => try more.write(&l, &s),
+        .s390x, .sparc64 => try z_text.write(&l, &s),
         else => unreachable, // `missing` in cfront.sig refused it
     }
     try m.constructors(g);
@@ -724,13 +726,45 @@ pub fn abiType(l: *Lower, qt: QualType) Error!cabi.Type {
     if (t.size <= 64 or l.m.abi == .n64) try l.leaves(&list, &t.unaligned, 0, qt, false);
     if (list.items.len == 0) try list.append(l.arena, .{ .off = 0, .size = @min(t.size, 8), .kind = .int });
     t.leaves = list.items;
+    t.single = l.m.arch == .s390x and isSingle(l.comp, qt);
     return t;
+}
+/// A struct whose only field is a float, or such a struct, of the same size.
+fn isSingle(comp: *const aro.Compilation, qt: QualType) bool {
+    const r = switch (qt.base(comp).type) {
+        .@"struct" => |r| r,
+        else => return false,
+    };
+    var only: ?QualType = null;
+    for (r.fields) |x| {
+        if ((x.qt.sizeofOrNull(comp) orelse 0) == 0) continue;
+        if (only != null) return false;
+        only = x.qt;
+    }
+    const q = only orelse return false;
+    const size = q.sizeofOrNull(comp) orelse return false;
+    if (size > 8 or size != qt.sizeofOrNull(comp)) return false;
+    return switch (q.base(comp).type) {
+        .float => true,
+        .@"struct" => isSingle(comp, q),
+        else => false,
+    };
 }
 /// `deep`: see `cabi.Leaf`.
 fn leaves(l: *Lower, list: *std.ArrayList(cabi.Leaf), unaligned: *bool, off: u32, qt: QualType, deep: bool) Error!void {
     const comp = l.comp;
     // Of a larger type only the parts that can be in registers matter.
     if (off >= 64) return;
+    // SPARC: floats in arrays and unions travel as other bytes do.
+    if (l.m.arch == .sparc64) switch (qt.base(comp).type) {
+        .array, .@"union" => {
+            const size = qt.sizeofOrNull(comp) orelse 0;
+            if (size != 0) try list.append(l.arena, .{ .off = off, .size = @intCast(@min(size, 64)), .kind = .int, .deep = deep });
+            return;
+        },
+        .vector => return l.m.fail(l.g.tok, "not supported yet: a struct with a vector as an argument or result on this processor", .{}),
+        else => {},
+    };
     switch (qt.base(comp).type) {
         .array => |a| {
             const n = switch (a.len) {
@@ -788,6 +822,7 @@ fn naturalAlign(comp: *const aro.Compilation, qt: QualType) u32 {
 }
 pub fn abiRep(l: *Lower, rep: Rep, size: u64) Error!cabi.Type {
     if (rep == .quad and l.m.arch.isPpc()) return l.m.fail(l.g.tok, "not supported yet: long double of 128 bits as an argument or result, or arithmetic with it, on PowerPC", .{});
+    if (rep == .half and (l.m.arch == .s390x or l.m.arch == .sparc64)) return l.m.fail(l.g.tok, "not supported: _Float16 as an argument or result, or arithmetic with it, on this processor", .{});
     const leaf = try l.arena.alloc(cabi.Leaf, 1);
     // A long double of 80 bits: 12 bytes with an alignment of 4 where registers have 32 bits.
     const long: u32 = if (l.ptr == .i64) 16 else 12;
@@ -830,6 +865,9 @@ pub fn stackArguments(l: *const Lower, variadic: bool) i64 {
         // Behind the caller's own words.
         .powerpc => 8,
         .powerpc64, .powerpc64le => 32,
+        .s390x => 160,
+        // Without the 2047 bytes that its stack pointer is away.
+        .sparc64 => 176,
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -877,7 +915,7 @@ fn parameters(l: *Lower, fn_ty: aro.Type.Func) Error!void {
                     const how = l.wordOf(part);
                     const ty = if (how == .plain) partType(part.size, x.kind == .sse) else l.ptr;
                     // A narrow one is at the end of its word on the stack.
-                    const back = if (l.isBig() and x.kind == .stack and !part.image and ty.size() < w) w - ty.size() else 0;
+                    const back = if (l.isBig() and !l.widens() and x.kind == .stack and !part.image and ty.size() < w) w - ty.size() else 0;
                     var v = try l.add(.{ .op = .param, .ty = ty, .aux = shifted(part.loc, shift + back) });
                     if (how == .low) v = try l.binc(.shl, ty, v, 8 * (w - part.size));
                     // A few bytes too many of an odd size stay inside the slot.
@@ -891,6 +929,11 @@ fn parameters(l: *Lower, fn_ty: aro.Type.Func) Error!void {
     l.pops = s.pops();
     if (variadic) try l.saveRegisters(&s);
     for (fn_ty.params) |p| try l.measure(p.qt);
+}
+/// The optimizer stores and loads every number on the stack as a whole word: its place is that of the
+/// word.
+fn widens(l: *const Lower) bool {
+    return l.abi == .s390x or l.abi == .sparcv9;
 }
 /// How a part is in its register or word on the stack.
 const Word = enum {
@@ -992,6 +1035,10 @@ fn saveRegisters(l: *Lower, s: *const cabi.State) Error!void {
                 try l.store(.f64, at(try l.slotRef(l.va.area), @intCast(32 + 8 * i)), v, true);
             }
         },
+        // The prologue stores all of them: r2 to r6 and the floats 16 and 128 bytes above `frame`.
+        .s390x => {},
+        // Here too, where the words of the first arguments would be.
+        .sparc64 => l.va.stack = @as(i64, 8 * s.gp) - 48,
         .x86 => {},
         else => unreachable, // `missing` in cfront.sig refused it
     }
@@ -1016,8 +1063,8 @@ fn returnValue(l: *Lower, x: Value) Error!void {
             if (machine.isX86(l.m.arch) or l.abi == .win_arm64) {
                 parts[0] = .{ p, Loc.gp(0) };
                 np = 1;
-            } else if (l.m.arch.isMips() or l.m.arch.isPpc()) {
-                parts[0] = .{ p, Loc.gp(if (l.m.arch.isMips()) 2 else 3) };
+            } else if (l.m.arch.isMips() or l.m.arch.isPpc() or l.m.arch == .sparc64) {
+                parts[0] = .{ p, Loc.gp(if (l.m.arch.isMips()) 2 else if (l.m.arch.isPpc()) 3 else 8) };
                 np = 1;
             }
         },
@@ -1108,7 +1155,7 @@ pub fn extended(l: *Lower, v: V, signed: bool) Error!V {
     const w = if (ty.size() < 4) try l.conv(if (signed) .sext else .zext, .i32, ty, v) else v;
     if (!machine.extends(l.m.arch)) return w;
     // RISC-V, LoongArch and MIPS keep numbers without a sign that way too.
-    return l.conv(if (signed or !l.m.arch.isPpc()) .sext else .zext, .i64, .i32, w);
+    return l.conv(if (signed or !machine.extendsZero(l.m.arch)) .sext else .zext, .i64, .i32, w);
 }
 
 // Calls.
@@ -1204,7 +1251,7 @@ pub fn call(l: *Lower, target: Target, abi: cabi.Abi, vararg: bool, rep: Rep, rt
                     // A whole word on the stack: nobody shares it on these systems.
                     if (loc.kind == .stack and l.f.typeOf(v).isInt() and l.f.typeOf(v).size() < 4) v = try l.conv(.zext, .i32, l.f.typeOf(v), v);
                     const size = l.f.typeOf(v).size();
-                    const back = if (l.isBig() and loc.kind == .stack and !part.image and size < w) w - size else 0;
+                    const back = if (l.isBig() and !l.widens() and loc.kind == .stack and !part.image and size < w) w - size else 0;
                     try list.append(gpa, .{ v, shifted(part.loc, back) });
                     if (p.also != none) {
                         const ty = l.f.typeOf(v);
@@ -1317,6 +1364,7 @@ fn pushMemory(l: *Lower, list: *std.ArrayList([2]u32), from: Ref, size: u32, off
 fn callManyFloats(l: *Lower, sym: u32, tgt: V, r: *const cabi.Pass, rt: cabi.Type, args: []const [2]u32, o0: Blob, dst: Ref) Error!Value {
     const size = r.parts[0].size;
     if (l.m.arch.isPpc()) return l.callFloatsPpc(sym, tgt, r, args, o0, dst);
+    if (l.m.arch == .sparc64) return l.callManySparc(sym, tgt, r, rt.size, args, o0, dst);
     const wide = l.m.arch == .aarch64;
     var text: std.ArrayList(u8) = .empty;
     var list: std.ArrayList([2]u32) = .empty;
@@ -1377,8 +1425,71 @@ fn callFloatsPpc(l: *Lower, sym: u32, tgt: V, r: *const cabi.Pass, args: []const
     return .{ .at = dst };
 }
 
+/// Up to four words of a struct, and floats besides.
+fn callManySparc(l: *Lower, sym: u32, tgt: V, r: *const cabi.Pass, size: u32, args: []const [2]u32, o0: Blob, dst: Ref) Error!Value {
+    var o = o0;
+    var text: std.ArrayList(u8) = .empty;
+    var list: std.ArrayList([2]u32) = .empty;
+    try list.appendSlice(l.arena, args);
+    if (sym != none) {
+        try text.appendSlice(l.arena, try z_text.callText(l.m, l.m.syms.items[sym].text));
+    } else {
+        try list.append(l.arena, .{ tgt, Loc.gp(4) });
+        try text.appendSlice(l.arena, "\tjmpl %g4, %o7\n");
+    }
+    try text.appendSlice(l.arena, "\tnop\n");
+    // %l7 outlives the call; nothing else may be in it.
+    o.gp |= 1 << 23;
+    const t = try l.temp(32, 16);
+    try list.append(l.arena, .{ try l.addr(t), Loc.gp(23) });
+    for (r.slice()) |part| {
+        const loc: Loc = @bitCast(part.loc);
+        if (loc.kind == .gp) {
+            try text.print(l.arena, "\tstx %{s}, [%l7+{d}]\n", .{ z_text.sparcName(loc.n), part.off });
+        } else if (part.size == 8) {
+            try text.print(l.arena, "\tstd %f{d}, [%l7+{d}]\n", .{ 2 * loc.n, part.off });
+        } else {
+            // The first half of a register, or its second one.
+            try text.print(l.arena, "\tst %f{d}, [%l7+{d}]\n", .{ if (loc.n >= 16) 2 * (loc.n - 16) else 2 * loc.n + 1, part.off });
+        }
+    }
+    _ = try l.blob(text.items, list.items, o);
+    try l.copy(dst, t, size);
+    return .{ .at = dst };
+}
+
+/// SPARC has other names for what the library does with floats of 128 bits, and passes their
+/// addresses.
+const sparc_quad = std.StaticStringMap([]const u8).initComptime(.{
+    .{ "__addtf3", "_Qp_add" },      .{ "__subtf3", "_Qp_sub" },       .{ "__multf3", "_Qp_mul" },       .{ "__divtf3", "_Qp_div" },
+    .{ "__eqtf2", "_Qp_feq" },       .{ "__netf2", "_Qp_fne" },        .{ "__lttf2", "_Qp_flt" },        .{ "__letf2", "_Qp_fle" },
+    .{ "__gttf2", "_Qp_fgt" },       .{ "__getf2", "_Qp_fge" },        .{ "__fixtfsi", "_Qp_qtoi" },     .{ "__fixtfdi", "_Qp_qtox" },
+    .{ "__fixunstfsi", "_Qp_qtoui" }, .{ "__fixunstfdi", "_Qp_qtoux" }, .{ "__floatsitf", "_Qp_itoq" },   .{ "__floatditf", "_Qp_xtoq" },
+    .{ "__floatunsitf", "_Qp_uitoq" }, .{ "__floatunditf", "_Qp_uxtoq" }, .{ "__trunctfsf2", "_Qp_qtos" }, .{ "__trunctfdf2", "_Qp_qtod" },
+    .{ "__extendsftf2", "_Qp_stoq" }, .{ "__extenddftf2", "_Qp_dtoq" },
+});
+fn callQuad(l: *Lower, name: []const u8, rep: Rep, xs: []const Value, reps: []const Rep) Error!Value {
+    var args: [4]Arg = undefined;
+    var n: usize = 0;
+    const place = try l.abiRep(l.ptrRep(), 0);
+    var dst: Ref = undefined;
+    if (rep == .quad) {
+        dst = try l.temp(16, 16);
+        args[0] = .{ .x = .{ .v = try l.addr(dst) }, .qt = null, .t = place };
+        n = 1;
+    }
+    for (xs, reps) |x, r| {
+        args[n] = if (r == .quad) .{ .x = .{ .v = try l.addr(x.at) }, .qt = null, .t = place } else .{ .x = x, .qt = null, .t = try l.abiRep(r, 0) };
+        n += 1;
+    }
+    const to: Rep = if (rep == .quad) .none else rep;
+    const v = try l.call(.{ .sym = try l.m.library(name) }, l.m.abi, false, to, try l.abiRep(to, 0), args[0..n], false, null);
+    return if (rep == .quad) .{ .at = dst } else v;
+}
+
 /// A function of the C library or of compiler-rt.
 pub fn callNamed(l: *Lower, name: []const u8, rep: Rep, xs: []const Value, reps: []const Rep) Error!Value {
+    if (l.m.arch == .sparc64) if (sparc_quad.get(name)) |own| return l.callQuad(own, rep, xs, reps);
     var args: [6]Arg = undefined;
     for (xs, reps, 0..) |x, r, i| args[i] = .{ .x = x, .qt = null, .t = try l.abiRep(r, 0) };
     return l.call(.{ .sym = try l.m.library(name) }, l.m.abi, false, rep, try l.abiRep(rep, 0), args[0..xs.len], false, null);
@@ -1649,9 +1760,11 @@ pub fn convert(l: *Lower, x: Value, from: Rep, to: Rep) Error!Value {
             .flt => |t| return l.callNamed(if (t == .f32) "__extendsftf2" else "__extenddftf2", to, &.{x}, &.{from}),
             .x87 => return l.callNamed("__extendxftf2", to, &.{x}, &.{from}),
             .int => |i| {
-                const wide = i.ty == .i64;
-                const v = if (wide) x.v else try l.resize(x.v, i, .i32);
-                const signed = i.signed or i.ty.size() < 4;
+                // Where numbers without a sign have zeros above them, `callNamed` does not know of it.
+                const zeros = !i.signed and i.ty == .i32 and machine.extendsZero(l.m.arch);
+                const wide = i.ty == .i64 or zeros;
+                const v = if (zeros) try l.conv(.zext, .i64, .i32, x.v) else if (wide) x.v else try l.resize(x.v, i, .i32);
+                const signed = i.signed or i.ty.size() < 4 or zeros;
                 return l.callNamed(if (wide) (if (signed) "__floatditf" else "__floatunditf") else if (signed) "__floatsitf" else "__floatunsitf", to, &.{.{ .v = v }}, &.{if (wide) i64_rep else i32_rep});
             },
             .wide => |i| return l.callNamed(if (i.signed) "__floattitf" else "__floatuntitf", to, &.{x}, &.{from}),
@@ -1931,7 +2044,8 @@ pub fn compare(l: *Lower, op: Tag, rep: Rep, a: Value, b: Value) Error!V {
                 .ugt => .{ "__gttf2", .sgt },
                 else => .{ "__getf2", .sge },
             };
-            return l.cmpc(c, .i32, (try l.callNamed(name, i32_rep, &.{ a, b }, &.{ .quad, .quad })).v, 0);
+            // SPARC's say 1 where it is so.
+            return l.cmpc(if (l.m.arch == .sparc64) .ne else c, .i32, (try l.callNamed(name, i32_rep, &.{ a, b }, &.{ .quad, .quad })).v, 0);
         },
         .half => return l.halfToFloat(none),
         .none, .mem => return error.Unsupported,

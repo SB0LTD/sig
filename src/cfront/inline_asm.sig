@@ -15,6 +15,7 @@ const Lower = @import("Lower.sig");
 const Module = @import("Module.sig");
 const Data = @import("Data.sig");
 const machine = @import("machine.sig");
+const z_text = @import("z_text.sig");
 const Error = Lower.Error;
 const Operand = sig_asm.inline_asm.Operand;
 
@@ -79,14 +80,22 @@ fn regName(l: *Lower, loc: u32) Error![]const u8 {
         .mips, .mipsel, .mips64, .mips64el => if (gp) l.m.fmtText("${d}", .{x.n}) else l.m.fmtText("$f{d}", .{x.n}),
         // A plain number: the instruction says which kind.
         .powerpc, .powerpc64, .powerpc64le => l.m.fmtText("{d}", .{x.n}),
+        .s390x => l.m.fmtText("{c}{d}", .{ @as(u8, if (gp) 'r' else 'f'), x.n }),
+        .sparc64 => if (gp) z_text.sparcName(x.n) else l.m.fmtText("f{d}", .{2 * x.n}),
         else => unreachable, // `missing` in cfront.sig refused it
     };
+}
+/// The same for a value of `size` bytes: on SPARC a small float is the second half of the register.
+fn sizedName(l: *Lower, loc: u32, size: u32) Error![]const u8 {
+    const x: Loc = @bitCast(loc);
+    if (l.m.arch == .sparc64 and x.kind == .sse and size == 4) return l.m.fmtText("f{d}", .{2 * x.n + 1});
+    return regName(l, loc);
 }
 
 /// `size` bytes of a register to memory at another.
 fn storeText(l: *Lower, loc: u32, size: u32, at: u32, off: u32) Error![]const u8 {
     const vec = State.index(loc) == 1;
-    const from = try regName(l, loc);
+    const from = try sizedName(l, loc, size);
     const to = try regName(l, at);
     const m = l.m;
     return switch (m.arch) {
@@ -98,6 +107,8 @@ fn storeText(l: *Lower, loc: u32, size: u32, at: u32, off: u32) Error![]const u8
         .loongarch64 => m.fmtText("\t{s} {s}, {s}, {d}\n", .{ if (vec) (if (size == 4) "fst.s" else "fst.d") else "st.d", from, to, off }),
         .mips, .mipsel, .mips64, .mips64el => m.fmtText("\t{s} {s}, {d}({s})\n", .{ if (vec) (if (size == 4) "swc1" else "sdc1") else if (m.arch.is64()) "sd" else "sw", from, off, to }),
         .powerpc, .powerpc64, .powerpc64le => m.fmtText("\t{s} {s}, {d}({s})\n", .{ if (vec) (if (size == 4) "stfs" else "stfd") else if (m.arch.is64()) "std" else "stw", from, off, to }),
+        .s390x => m.fmtText("\t{s} %{s}, {d}(%{s})\n", .{ if (vec) (if (size == 4) "ste" else "std") else "stg", from, off, to }),
+        .sparc64 => m.fmtText("\t{s} %{s}, [%{s}+{d}]\n", .{ if (vec) (if (size == 4) "st" else "std") else "stx", from, to, off }),
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -115,6 +126,8 @@ fn moveText(l: *Lower, to: u32, from: u32) Error![]const u8 {
         .loongarch64 => m.fmtText("\t{s} {s}, {s}\n", .{ if (vec) "fmov.d" else "move", a, b }),
         .mips, .mipsel, .mips64, .mips64el => m.fmtText("\t{s} {s}, {s}\n", .{ if (vec) "mov.d" else "move", a, b }),
         .powerpc, .powerpc64, .powerpc64le => m.fmtText("\t{s} {s}, {s}\n", .{ if (vec) "fmr" else "mr", a, b }),
+        .s390x => m.fmtText("\t{s} %{s}, %{s}\n", .{ if (vec) "ldr" else "lgr", a, b }),
+        .sparc64 => m.fmtText("\t{s} %{s}, %{s}\n", .{ if (vec) "fmovd" else "mov", b, a }),
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -129,6 +142,8 @@ fn passing(l: *const Lower, loc: u32) bool {
         .loongarch64 => n == 1 or (n >= 18 and n <= 20),
         .mips, .mipsel, .mips64, .mips64el => n <= 1 or n == 15 or (n >= 24 and n <= 28) or n == 31,
         .powerpc, .powerpc64, .powerpc64le => n == 0 or n == 2 or (n >= 11 and n <= 13),
+        .s390x => n <= 1 or n == 14,
+        .sparc64 => n == 1 or (n >= 5 and n <= 7) or n == 15,
         else => unreachable, // `missing` in cfront.sig refused it
     };
     return switch (l.m.arch) {
@@ -137,6 +152,8 @@ fn passing(l: *const Lower, loc: u32) bool {
         .loongarch64 => n == 22 or n == 23,
         .mips, .mipsel, .mips64, .mips64el => n == 8 or n == 10,
         .powerpc, .powerpc64, .powerpc64le => n == 0,
+        .s390x => n == 1,
+        .sparc64 => n == 15,
         else => false,
     };
 }
@@ -163,6 +180,16 @@ fn named(l: *Lower, name0: []const u8) ?Named {
             if (name.len > 1 and name[0] == 'v') if (std.fmt.parseInt(u32, name[1..], 10)) |n| {
                 return if (n < 20) .nothing else null;
             } else |_| {};
+        }
+        // The vector registers are the float registers and more behind them.
+        if (l.m.arch == .s390x and name.len > 1 and name[0] == 'v') {
+            const n = std.fmt.parseInt(u32, name[1..], 10) catch return null;
+            return if (n < 16) .{ .loc = Loc.sse(n) } else if (n < 32) .nothing else null;
+        }
+        if (l.m.arch == .sparc64) {
+            for ([_][]const u8{ "icc", "xcc", "fcc0", "fcc1", "fcc2", "fcc3", "y", "asi", "gsr" }) |x| if (eql(u8, name, x)) return .nothing;
+            // Those behind %f31 have no value in them.
+            if (sig_asm.constraints.byName(name, .sparc64)) |x| if (x.vector >> 16 != 0) return .nothing;
         }
         if (machine.isArm32(l.m.arch)) {
             if (eql(u8, name, "fp")) return .{ .loc = Loc.gp(11) };
@@ -233,6 +260,9 @@ fn general(l: *const Lower) u32 {
         // Without s7, and r29 of PowerPC: see `machine.base`.
         .mips, .mipsel, .mips64, .mips64el => 0x007f_7ffc,
         .powerpc, .powerpc64, .powerpc64le => 0x5fff_c7f8,
+        // Without r0, which is no address, and r10; without %l6 and %l7.
+        .s390x => 0x33fc,
+        .sparc64 => 0x3f3f_3f1c,
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -247,6 +277,8 @@ fn vectors(l: *const Lower) u32 {
         .mips, .mipsel => 0x5555_5055,
         .mips64, .mips64el => 0xffff_faff,
         .powerpc, .powerpc64, .powerpc64le => 0xffff_fffe,
+        .s390x => 0xfffd,
+        .sparc64 => 0x7fff,
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -456,6 +488,7 @@ pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
             .loc => |loc| {
                 const n = @as(Loc, @bitCast(loc)).n;
                 if (State.index(loc) == 0 and n == machine.framePointer(m.arch)) return l.no(node, "asm that overwrites the frame pointer");
+                if (m.arch == .sparc64 and State.index(loc) == 0 and n == 31) return l.no(node, "asm that overwrites the return address");
                 // The address of the table that symbols are reached through.
                 if (State.index(loc) == 0 and ((m.arch.isMips() and m.arch.is64() and n == 28 and (m.o.pic or m.o.pie)) or (m.arch.isPpc() and m.arch.is64() and n == 2)))
                     return l.no(node, "asm that overwrites the register with the table of addresses");
@@ -467,6 +500,8 @@ pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
                     .loongarch64 => @as(u32, 3),
                     .mips, .mipsel, .mips64, .mips64el => 29,
                     .powerpc, .powerpc64, .powerpc64le => 1,
+                    .s390x => 15,
+                    .sparc64 => 14,
                     else => unreachable, // `missing` in cfront.sig refused it
                 }) continue;
                 s.clobber[State.index(loc)] |= State.bit(loc);
@@ -674,7 +709,7 @@ pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
         else if (st) |n|
             .{ .reg = if (n == 0) "st" else "st(1)" }
         else
-            .{ .reg = try regName(l, it.reg.?) } };
+            .{ .reg = try sizedName(l, it.reg.?, it.size) } };
         if (m.arch == .x86 and to.size > 4 and to.value == .reg and State.index(it.reg orelse Loc.gp(0)) == 0) to.size = if (st == null) 4 else to.size;
     }
     m.number += 1;
