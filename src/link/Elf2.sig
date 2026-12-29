@@ -2540,6 +2540,7 @@ const Reloc = struct {
             larch_got_pcala_hi20,
             larch_got_pcala64_lo20,
             larch_got_pcala64_hi12,
+            larch_got_tpoff_pcala_hi20,
 
             sparc_olo10,
             sparc_hix22,
@@ -2657,9 +2658,13 @@ const Reloc = struct {
                         }
                     },
 
-                    .larch_got_pcala_hi20 => {
+                    .larch_got_pcala_hi20, .larch_got_tpoff_pcala_hi20 => {
                         const got_vaddr = elf.shndx.got.vaddr(elf);
-                        const got_offset = elf.got.getIndex(.{ .symbol = reloc_target.symbol }).? * elf.targetPtrSize();
+                        const got_index = if (s == .larch_got_pcala_hi20)
+                            elf.got.getIndex(.{ .symbol = reloc_target.symbol }).?
+                        else
+                            elf.got.getIndex(.{ .tpoff = reloc_target.symbol }).?;
+                        const got_offset = got_index * elf.targetPtrSize();
                         const val = got_vaddr +% got_offset +% reloc_addend.unsigned;
                         const inst: *align(1) link.loongarch.J20 = @ptrCast(dest_slice[0..4]);
                         elf.targetStore(inst, .{
@@ -2816,6 +2821,13 @@ const Reloc = struct {
             }
         };
 
+        /// The lower 12 bits of an address, which are the same wherever the output is loaded. (The
+        /// rest comes from an instruction that knows its own address, or is refused by itself.)
+        fn isPageOffset(t: Reloc.Type, elf: *const Elf) bool {
+            const simple = t.action.simple;
+            return elf.ehdrMachine() == .LOONGARCH and simple.dest == .@"32[21:10]" and simple.shift == .@"0";
+        }
+
         fn needsGotEntry(t: Reloc.Type) ?enum { symbol, tpoff, tlsgd } {
             return switch (t.target) {
                 .abs,
@@ -2854,6 +2866,8 @@ const Reloc = struct {
                     .sparc_got_op_lox10,
                     .sparc_got_op_hix22,
                     => .symbol,
+
+                    .larch_got_tpoff_pcala_hi20 => .tpoff,
                 },
             };
         }
@@ -2902,6 +2916,7 @@ const Reloc = struct {
                     .larch_got_pcala_hi20,
                     .larch_got_pcala64_lo20,
                     .larch_got_pcala64_hi12,
+                    .larch_got_tpoff_pcala_hi20,
                     .sparc_got_op_lox10,
                     .sparc_got_op_hix22,
                     => true,
@@ -2957,6 +2972,7 @@ const Reloc = struct {
                         .larch_got_pcala_hi20,
                         .larch_got_pcala64_lo20,
                         .larch_got_pcala64_hi12,
+                        .larch_got_tpoff_pcala_hi20,
 
                         .sparc_olo10,
                         .sparc_hix22,
@@ -3135,7 +3151,7 @@ const Reloc = struct {
                     .gotabs_tlsgd,
                     => switch (reloc.bits.type.action.simple.dest.isAddr(elf)) {
                         true => .relative,
-                        false => .illegal,
+                        false => if (reloc.bits.type.isPageOffset(elf)) return else .illegal,
                     },
 
                     .special => switch (reloc.bits.type.action.special) {
@@ -3154,6 +3170,7 @@ const Reloc = struct {
                         .larch_got_pcala_hi20,
                         .larch_got_pcala64_lo20,
                         .larch_got_pcala64_hi12,
+                        .larch_got_tpoff_pcala_hi20,
                         .sparc_got_op_lox10,
                         .sparc_got_op_hix22,
                         => return,
@@ -3173,7 +3190,7 @@ const Reloc = struct {
                     .gotabs_tlsgd,
                     => switch (reloc.bits.type.action.simple.dest.isAddr(elf)) {
                         true => .relative,
-                        false => .illegal,
+                        false => if (reloc.bits.type.isPageOffset(elf)) return else .illegal,
                     },
                     // ...although PC-relative PLT/GOT relocations don't even need that that!
                     .pltrel,
@@ -3219,6 +3236,7 @@ const Reloc = struct {
                         .larch_got_pcala_hi20,
                         .larch_got_pcala64_lo20,
                         .larch_got_pcala64_hi12,
+                        .larch_got_tpoff_pcala_hi20,
                         .sparc_got_op_lox10,
                         .sparc_got_op_hix22,
                         => return,
@@ -8194,7 +8212,7 @@ fn targetTlsVariant(elf: *const Elf) union(enum) {
 } {
     return switch (elf.ehdrMachine()) {
         .AARCH64 => .{ .I_original = .{ .tcb_size = 2 * elf.targetPtrSize() } },
-        .LOONGARCH => .{ .I_original = .{ .tcb_size = elf.targetPtrSize() } },
+        .LOONGARCH => .{ .I_modified = .{ .tp_off = 0 } },
         .PPC64 => .{ .I_modified = .{ .tp_off = 0x7000 } },
         .RISCV => .{ .I_modified = .{ .tp_off = 0 } },
         .SPARCV9 => .II,
@@ -11570,6 +11588,9 @@ fn addRelocAssumeCapacity(
                 .TLS_LE64_LO20 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.tpoff, .{ .dest = .@"32[24:5]",  .cast = .trunc,    .shift = .@"32" })),
                 .TLS_LE64_HI12 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.tpoff, .{ .dest = .@"32[21:10]", .cast = .unsigned, .shift = .@"52" })),
 
+                .TLS_IE_PC_LO12 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotabs_tpoff, .{ .dest = .@"32[21:10]", .cast = .trunc, .shift = .@"0" })),
+                .TLS_IE_PC_HI20 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .special(.larch_got_tpoff_pcala_hi20)),
+
                 .GOT_PC_LO12   => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotabs_symbol, .{ .dest = .@"32[21:10]", .cast = .trunc, .shift = .@"0" })),
                 .GOT_PC_HI20   => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .special(.larch_got_pcala_hi20)),
                 .GOT64_PC_LO20 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .special(.larch_got_pcala64_lo20)),
@@ -11923,6 +11944,7 @@ fn addRelocAssumeCapacityInner(
                 .larch_got_pcala_hi20,
                 .larch_got_pcala64_lo20,
                 .larch_got_pcala64_hi12,
+                .larch_got_tpoff_pcala_hi20,
 
                 .sparc_le_hix22,
                 .sbf_lddw,
@@ -12047,6 +12069,12 @@ fn updateGotEntry(elf: *Elf, got_index: usize) void {
         .tpoff => |symbol| val: {
             // Only the executable's per-module TLS block is at a known offset from the TLS pointer.
             if (elf.base.comp.config.output_mode == .Exe and symbol.classifyValue(elf) != .dynamic) {
+                const sym_value = symbol.value(elf);
+                switch (elf.targetTlsVariant()) {
+                    .I_original => |tls| break :val .{ .signed = @bitCast(sym_value +% tls.tcb_size) },
+                    .I_modified => |tls| break :val .{ .signed = @bitCast(sym_value -% tls.tp_off) },
+                    .II => {},
+                }
                 const tls_phndx = elf.getNode(elf.ni.tls.unwrap().?).segment;
                 const tls_size: u64 = switch (elf.phdrSlice()) {
                     inline else => |phdr| tls_size: {
@@ -12054,7 +12082,6 @@ fn updateGotEntry(elf: *Elf, got_index: usize) void {
                         break :tls_size elf.targetLoad(&phdr[tls_phndx].memsz);
                     },
                 };
-                const sym_value = symbol.value(elf);
                 break :val .{ .signed = @bitCast(sym_value -% tls_size) };
             }
             switch (symbol.unwrap()) {
