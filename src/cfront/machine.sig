@@ -401,11 +401,13 @@ pub fn threadLocal(m: *Module, name: []const u8, model: Model) Error!Tls {
 
 // What the library does for integers of 64 bits where registers have 32.
 
-pub fn halvesOf(m: *Module) Error!ir.Halves {
+/// `m`: the module, or whatever else has `arch`, `abi`, `arm` and gives symbols for `library`.
+pub fn halvesOf(m: anytype) Error!ir.Halves {
     const T = ir.Halves.Helper;
+    const Owner = @TypeOf(m);
     const c = clobbers(m.arch, m.abi);
     const S = struct {
-        fn helper(x: *Module, name: []const u8, args: [6]u32, back: [2]u32, stack: u32) Error!T {
+        fn helper(x: Owner, name: []const u8, args: [6]u32, back: [2]u32, stack: u32) Error!T {
             return .{ .sym = try x.library(name), .args = args, .ret = back, .stack = stack };
         }
     };

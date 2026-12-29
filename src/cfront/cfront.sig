@@ -173,7 +173,7 @@ pub fn abiOf(target: *const std.Target) opt.cabi.Abi {
         else => if (target.os.tag.isDarwin()) .apple_arm64 else if (windows) .win_arm64 else .aapcs64,
     };
 }
-fn arm(cpu: *const std.Target.Cpu) Module.Arm {
+pub fn arm(cpu: *const std.Target.Cpu) Module.Arm {
     if (cpu.arch != .arm and cpu.arch != .thumb) return .{};
     const v7 = cpu.has(.arm, .v7);
     const v6k = v7 or cpu.has(.arm, .v6k);
@@ -190,7 +190,7 @@ fn arm(cpu: *const std.Target.Cpu) Module.Arm {
         .round = cpu.has(.arm, .fp_armv8d16sp),
     };
 }
-fn riscv(cpu: *const std.Target.Cpu) Module.RiscV {
+pub fn riscv(cpu: *const std.Target.Cpu) Module.RiscV {
     if (cpu.arch != .riscv64 and cpu.arch != .riscv32) return .{};
     return .{
         .m = cpu.has(.riscv, .m),

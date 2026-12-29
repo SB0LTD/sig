@@ -4,6 +4,7 @@
 const assembler = @import("sig_asm");
 
 pub const inline_asm = assembler.inline_asm;
+pub const constraints = assembler.constraints;
 pub const Target = assembler.Target;
 pub const Arch = assembler.Arch;
 pub const Format = assembler.Format;

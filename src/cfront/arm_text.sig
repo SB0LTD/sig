@@ -2,7 +2,8 @@
 //!
 //! What names nothing is written as the words it is: zpm's optimizer has the encoders. Where a
 //! function moves its stack pointer, r8 keeps the place its variables are at (`machine.base`).
-//! There are no unwind tables.
+//! C++ has the tables of ARM's unwinder (EHABI): every function has a frame pointer, so they say
+//! where the saved registers are from there and nothing about the rest of the frame.
 
 const std = @import("std");
 const opt = @import("sig_opt");
@@ -25,11 +26,27 @@ const Text = struct {
     number: u32,
     isa: as.Isa,
     items: std.ArrayList(as.M) = .empty,
-    marks: std.ArrayList(struct { at: u32, block: ir.B }) = .empty,
+    marks: std.ArrayList(Mark) = .empty,
     body: bool = false,
     /// The stack pointer is right again: the function's end.
     ended: bool = false,
     loc: u32 = 0,
+    // What the prologue has done: the registers it pushed, first and second; doubles from d8 on;
+    // whether the frame pointer is there.
+    pushed: [2]u32 = .{ 0, 0 },
+    npushed: u32 = 0,
+    doubles: u32 = 0,
+    pointer: bool = false,
+    args: bool = false,
+
+    const Mark = struct {
+        at: u32,
+        what: union(enum) {
+            block: ir.B,
+            /// Before a call that an exception may leave; behind it: action and landing pad.
+            guard: ?[2]u32,
+        },
+    };
 
     fn p(t: *Text, comptime fmt: []const u8, args: anytype) Error!void {
         return t.m.print(fmt, args);
@@ -40,7 +57,59 @@ const Text = struct {
             if (t.l.dynamic) try t.items.append(t.l.arena, .{ .op = .mov, .d = machine.base(.arm).?, .b = sp });
         }
         t.ended = false;
-        try t.marks.append(t.l.arena, .{ .at = @intCast(t.items.items.len), .block = b });
+        try t.marks.append(t.l.arena, .{ .at = @intCast(t.items.items.len), .what = .{ .block = b } });
+    }
+    pub fn guardBegin(t: *Text) Error!void {
+        if (t.l.pads == null) return error.Unsupported;
+        try t.marks.append(t.l.arena, .{ .at = @intCast(t.items.items.len), .what = .{ .guard = null } });
+    }
+    pub fn guardEnd(t: *Text, action: u32, pad: ir.B) Error!void {
+        try t.marks.append(t.l.arena, .{ .at = @intCast(t.items.items.len), .what = .{ .guard = .{ action, pad } } });
+    }
+    fn framePointer(t: *const Text) u8 {
+        return if (t.isa.thumb) 7 else 11;
+    }
+    /// Before the body.
+    fn follow(t: *Text, m: *const as.M) Error!void {
+        switch (m.op) {
+            .push => {
+                // The arguments of a variadic function: see `unwinding`.
+                if (t.l.va.on and t.npushed == 0 and t.pushed[0] == 0 and m.imm == 0xf and !t.args) {
+                    t.args = true;
+                    return;
+                }
+                if (t.npushed == t.pushed.len) return error.Unsupported;
+                t.pushed[t.npushed] = @intCast(m.imm & 0xffff);
+                t.npushed += 1;
+            },
+            .vpush => t.doubles = @intCast(m.imm),
+            else => if (m.d == t.framePointer() and t.npushed != 0) {
+                t.pointer = true;
+            },
+        }
+    }
+    /// The way back to the caller, in the order of the prologue; the last line is the first step.
+    fn unwinding(t: *Text) Error!void {
+        const fp = t.framePointer();
+        if (!t.pointer or t.npushed == 0) return error.Unsupported;
+        if (t.args) try t.p("\t.pad #16\n", .{});
+        // How far below the frame pointer the last saved register is.
+        var below = 4 * @as(u32, @popCount(t.pushed[0] & ((@as(u32, 1) << @intCast(fp)) - 1)));
+        for (t.pushed[0..t.npushed], 0..) |set, k| {
+            if (k != 0) below += 4 * @as(u32, @popCount(set));
+            try t.p("\t.save {{", .{});
+            var comma: []const u8 = "";
+            for (0..16) |n| if ((set >> @intCast(n)) & 1 != 0) {
+                try t.p("{s}r{d}", .{ comma, n });
+                comma = ", ";
+            };
+            try t.p("}}\n", .{});
+        }
+        if (t.doubles != 0) {
+            below += 8 * t.doubles;
+            try t.p("\t.vsave {{d8-d{d}}}\n", .{7 + t.doubles});
+        }
+        try t.p("\t.setfp r{d}, sp, #{d}\n", .{ fp, below });
     }
     pub fn inst(t: *Text, m0: as.M) Error!void {
         var m = m0;
@@ -59,6 +128,7 @@ const Text = struct {
                 if (m.a == sp and (m.b != as.no or m.imm >= t.l.f.out_args)) m.a = own;
             },
         };
+        if (!t.body and t.l.ehabi) try t.follow(&m);
         try t.items.append(t.l.arena, m);
     }
 
@@ -75,8 +145,17 @@ const Text = struct {
         var open = true;
         for (0..list.len + 1) |k| {
             while (next < t.marks.items.len and t.marks.items[next].at == k) : (next += 1) {
-                try t.p(".LBB{d}_{d}:\n", .{ t.number, t.marks.items[next].block });
-                open = true;
+                switch (t.marks.items[next].what) {
+                    .block => |b| {
+                        try t.p(".LBB{d}_{d}:\n", .{ t.number, b });
+                        open = true;
+                    },
+                    .guard => |g| {
+                        const x = t.l.pads orelse return error.Unsupported;
+                        try x.mark(t.m, t.number, g != null);
+                        if (g) |c| try x.calls.append(t.m.gpa, c);
+                    },
+                }
             }
             if (aimed[k]) {
                 try t.p(".LI{d}_{d}:\n", .{ t.number, k });
@@ -115,6 +194,7 @@ const Text = struct {
             }
         }
         if (open) try t.p("\tudf #0\n", .{});
+        if (t.l.ehabi) try t.unwinding();
     }
 
     fn words(t: *Text, m: as.M) Error!void {
