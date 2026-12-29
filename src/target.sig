@@ -183,7 +183,7 @@ pub fn hasValgrindSupport(target: *const std.Target, backend: std.lang.CompilerB
             else => false,
         },
         .riscv64 => switch (target.os.tag) {
-            .linux => backend != .stage2_riscv64, // Insufficient inline assembly support in self-hosted.
+            .linux => true,
             else => false,
         },
         .s390x => switch (target.os.tag) {
@@ -498,7 +498,7 @@ pub fn canBuildLibCompilerRt(target: *const std.Target) enum { no, yes, llvm_onl
         else => {},
     }
     return switch (std.sig.compilerBackend(target, false)) {
-        .stage2_aarch64, .stage2_wasm, .stage2_x86_64, .stage2_loongarch => .yes,
+        .stage2_aarch64, .stage2_wasm, .stage2_x86_64, .stage2_loongarch, .stage2_riscv64 => .yes,
         else => .llvm_only,
     };
 }
@@ -518,6 +518,7 @@ pub fn canBuildLibUbsanRt(target: *const std.Target) enum { no, yes, llvm_only, 
     return switch (std.sig.compilerBackend(target, false)) {
         .stage2_wasm => .yes,
         .stage2_x86_64 => .yes,
+        .stage2_riscv64 => .yes,
         else => .llvm_only,
     };
 }
@@ -987,19 +988,19 @@ pub inline fn backendSupportsFeature(backend: std.lang.CompilerBackend, comptime
         .error_return_trace => switch (backend) {
             // A processor that only has the optimizer (codegen/opt.sig) belongs here once it fills
             // in `Ctx.trace`.
-            .stage2_llvm, .stage2_x86_64, .stage2_aarch64 => true,
+            .stage2_llvm, .stage2_x86_64, .stage2_aarch64, .stage2_riscv64 => true,
             else => false,
         },
         .is_named_enum_value => switch (backend) {
-            .stage2_llvm, .stage2_x86_64, .stage2_wasm => true,
+            .stage2_llvm, .stage2_x86_64, .stage2_wasm, .stage2_riscv64 => true,
             else => false,
         },
         .error_set_has_value => switch (backend) {
-            .stage2_llvm, .stage2_wasm, .stage2_x86_64 => true,
+            .stage2_llvm, .stage2_wasm, .stage2_x86_64, .stage2_riscv64 => true,
             else => false,
         },
         .field_reordering => switch (backend) {
-            .stage2_aarch64, .stage2_c, .stage2_llvm, .stage2_loongarch, .stage2_x86_64, .stage2_wasm => true,
+            .stage2_aarch64, .stage2_c, .stage2_llvm, .stage2_loongarch, .stage2_x86_64, .stage2_wasm, .stage2_riscv64 => true,
             else => false,
         },
         .separate_thread => switch (backend) {

@@ -859,7 +859,6 @@ pub fn generate(
 }
 
 fn optimizes(zcu: *const Zcu) bool {
-
     const x = zcu.comp.environ_map.get("SIG_OPTIMIZER") orelse return true;
     return !std.mem.eql(u8, x, "off");
 }
