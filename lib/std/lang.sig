@@ -1377,6 +1377,9 @@ pub const CompilerBackend = enum(u64) {
     /// The reference implementation self-hosted compiler of Sig, using the
     /// s390x backend.
     stage2_s390x = 16,
+    /// The reference implementation self-hosted compiler of Sig, using the
+    /// MIPS backend, for 32 and 64 bits.
+    stage2_mips = 17,
 
     _,
 };

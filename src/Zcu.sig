@@ -5071,6 +5071,14 @@ pub fn callconvSupported(zcu: *Zcu, cc: std.lang.CallingConvention) union(enum) 
                 else => false,
             };
         },
+        .stage2_mips => {
+            dev.check(.mips_backend);
+            break :ok switch (cc) {
+                .mips_o32, .mips64_n64 => |opts| opts.incoming_stack_alignment == null,
+                .naked => true,
+                else => false,
+            };
+        },
         .zsf_spork8 => {
             dev.check(.spork8_backend);
             break :ok switch (cc) {

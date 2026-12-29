@@ -982,6 +982,12 @@ pub const SHT = enum(Word) {
     pub const X86_64_UNWIND: SHT = @fromBackingInt(@intCast(0x70000001));
     pub const ARM_EXIDX: SHT = @fromBackingInt(@intCast(0x70000001));
     pub const ARM_ATTRIBUTES: SHT = @fromBackingInt(@intCast(0x70000003));
+    /// The registers that the code uses
+    pub const MIPS_REGINFO: SHT = @fromBackingInt(@intCast(0x70000006));
+    pub const MIPS_OPTIONS: SHT = @fromBackingInt(@intCast(0x7000000d));
+    /// Debug information
+    pub const MIPS_DWARF: SHT = @fromBackingInt(@intCast(0x7000001e));
+    pub const MIPS_ABIFLAGS: SHT = @fromBackingInt(@intCast(0x7000002a));
 
     /// Start of application-specific
     pub const LOUSER: SHT = @fromBackingInt(@intCast(0x80000000));
@@ -2670,6 +2676,124 @@ pub const R_ARM = enum(u32) {
     TLS_LE12 = 110,
     TLS_IE12GP = 111,
     IRELATIVE = 160,
+    _,
+};
+
+/// MIPS relocations (System V ABI, MIPS Supplement; for 64 bits the 64-bit ELF Object File
+/// Specification, in which one entry holds up to three: `first | second << 8 | third << 16`).
+/// S: the symbol, A: the addend, P: the place, GP: `_gp`, which `$gp` holds.
+pub const R_MIPS = enum(u32) {
+    /// No reloc
+    NONE = 0,
+    /// S + A
+    @"16" = 1,
+    /// S + A
+    @"32" = 2,
+    /// S + A minus where the symbol was before loading; with symbol 0, the load address + A
+    REL32 = 3,
+    /// (S + A) >> 2, in a jump
+    @"26" = 4,
+    /// Upper half of S + A, rounded for the signed lower one
+    HI16 = 5,
+    /// Lower half of S + A
+    LO16 = 6,
+    /// S + A - GP
+    GPREL16 = 7,
+    /// As GPREL16, for a constant
+    LITERAL = 8,
+    /// The symbol's GOT entry from GP; for a local symbol, that of its page
+    GOT16 = 9,
+    /// (S + A - P) >> 2, in a branch
+    PC16 = 10,
+    /// The GOT entry of the function from GP
+    CALL16 = 11,
+    /// S + A - GP
+    GPREL32 = 12,
+    /// S + A, a shift distance
+    SHIFT5 = 16,
+    /// S + A, a shift distance of six bits
+    SHIFT6 = 17,
+    /// S + A
+    @"64" = 18,
+    /// The GOT entry of S + A from GP
+    GOT_DISP = 19,
+    /// The GOT entry of the page of S + A from GP
+    GOT_PAGE = 20,
+    /// S + A in that page
+    GOT_OFST = 21,
+    /// Upper half of GOT_DISP
+    GOT_HI16 = 22,
+    /// Lower half of GOT_DISP
+    GOT_LO16 = 23,
+    /// S - A
+    SUB = 24,
+    /// Third quarter of S + A
+    HIGHER = 28,
+    /// Uppermost quarter of S + A
+    HIGHEST = 29,
+    /// Upper half of CALL16
+    CALL_HI16 = 30,
+    /// Lower half of CALL16
+    CALL_LO16 = 31,
+    /// The jalr that calls the symbol: a hint
+    JALR = 37,
+    /// Module of the thread-local symbol
+    TLS_DTPMOD32 = 38,
+    /// Offset in its module's block - 0x8000
+    TLS_DTPREL32 = 39,
+    /// Module of the thread-local symbol
+    TLS_DTPMOD64 = 40,
+    /// Offset in its module's block - 0x8000
+    TLS_DTPREL64 = 41,
+    /// The GOT's module and offset of the symbol from GP
+    TLS_GD = 42,
+    /// The GOT's module entry of this module from GP
+    TLS_LDM = 43,
+    /// Upper half of the offset in the module's block
+    TLS_DTPREL_HI16 = 44,
+    /// Lower half of the offset in the module's block
+    TLS_DTPREL_LO16 = 45,
+    /// The GOT's offset from the thread pointer, from GP
+    TLS_GOTTPREL = 46,
+    /// Offset from the thread pointer
+    TLS_TPREL32 = 47,
+    /// Offset from the thread pointer
+    TLS_TPREL64 = 48,
+    /// Upper half of the offset from the thread pointer
+    TLS_TPREL_HI16 = 49,
+    /// Lower half of the offset from the thread pointer
+    TLS_TPREL_LO16 = 50,
+    /// The address of the symbol, in the GOT
+    GLOB_DAT = 51,
+    /// (S + A - P) >> 2, release 6
+    PC21_S2 = 60,
+    /// (S + A - P) >> 2, release 6
+    PC26_S2 = 61,
+    /// (S + A - (P & ~7)) >> 3, release 6
+    PC18_S3 = 62,
+    /// (S + A - P) >> 2, release 6
+    PC19_S2 = 63,
+    /// Upper half of S + A - P, release 6
+    PCHI16 = 64,
+    /// Lower half of S + A - P, release 6
+    PCLO16 = 65,
+    /// Copy the symbol at runtime
+    COPY = 126,
+    /// The address of the symbol, for the PLT
+    JUMP_SLOT = 127,
+    /// S + A - P
+    PC32 = 248,
+    /// (S + A - P) >> 2
+    GNU_REL16_S2 = 250,
+
+    /// 64 bits: GPREL32 of 64.
+    GPREL32_64 = 0x00120c,
+    /// 64 bits: REL32 of 64, the load address + A.
+    REL32_64 = 0x001203,
+    /// 64 bits: the upper half of -(S + A - GP).
+    GPREL16_SUB_HI16 = 0x051807,
+    /// 64 bits: the lower half of -(S + A - GP).
+    GPREL16_SUB_LO16 = 0x061807,
     _,
 };
 

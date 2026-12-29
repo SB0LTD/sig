@@ -1176,6 +1176,7 @@ pub fn abiSize(ty: Type, zcu: *const Zcu) u64 {
                 .stage2_arm,
                 .stage2_x86,
                 .stage2_s390x,
+                .stage2_mips,
                 .other,
                 => switch (elem_ty.toIntern()) {
                     .bool_type => @divCeil(vec.len, 8),

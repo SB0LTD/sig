@@ -45,6 +45,12 @@ pub const s390x = struct {
     pub const area = 160;
 };
 
+/// The numbers of the registers of MIPS.
+pub const mips = struct {
+    pub const sp = 29;
+    pub const ra = 31;
+};
+
 const AddressSize = enum(u8) { @"32" = 4, @"64" = 8, _ };
 
 pub const Module = struct {
@@ -1596,6 +1602,13 @@ pub fn init(lf: *link.File, format: DW.Format) Dwarf {
                 .initial_instructions = &.{
                     .{ .def_cfa = .{ .reg = s390x.r15, .off = s390x.area } },
                 },
+            } else if (target.cpu.arch.isMips() and target.ofmt == .elf) .{
+                .code_alignment_factor = 1,
+                .data_alignment_factor = if (target.cpu.arch.isMips64()) -8 else -4,
+                .return_address_register = mips.ra,
+                .initial_instructions = comptime &.{
+                    .{ .def_cfa = .{ .reg = mips.sp, .off = 0 } },
+                },
             } else .{
                 .code_alignment_factor = undefined,
                 .data_alignment_factor = undefined,
@@ -1613,7 +1626,11 @@ pub fn init(lf: *link.File, format: DW.Format) Dwarf {
         },
         .debug_line = .{
             .header = switch (target.cpu.arch) {
-                .x86_64, .x86, .aarch64, .s390x => .{
+                .x86_64, .x86, .aarch64, .s390x,
+                .mips, .mipsel, .mipsf32, .mipsf32el, .mipsf64, .mipsf64el,
+                .mipsf64n8, .mipsf64n8el, .mipsn8, .mipsn8el, .mipsr6, .mipsr6el,
+                .mips64, .mips64el, .mips64n8, .mips64n8el, .mips64r6, .mips64r6el,
+                => .{
                     .minimum_instruction_length = 1,
                     .maximum_operations_per_instruction = 1,
                     .default_is_stmt = true,
@@ -2079,6 +2096,32 @@ pub fn genCie(
         });
         switch (arch) {
             else => unreachable,
+            .mips, .mipsel, .mipsf32, .mipsf32el, .mipsf64, .mipsf64el,
+            .mipsf64n8, .mipsf64n8el, .mipsn8, .mipsn8el, .mipsr6, .mipsr6el,
+            .mips64, .mips64el, .mips64n8, .mips64n8el, .mips64r6, .mips64r6el,
+            => {
+                switch (format) {
+                    .eh_frame => try df_w.writeAll("zR\x00"),
+                    .debug_frame => try df_w.writeAll("\x00" ++ .{
+                        @backingInt(dwarf.address_size), 0,
+                    }),
+                }
+                try df_w.writeUleb128(dwarf.frame.header.code_alignment_factor);
+                try df_w.writeSleb128(dwarf.frame.header.data_alignment_factor);
+                // As a byte or as LEB128.
+                try df_w.writeByte(mips.ra);
+                switch (format) {
+                    .eh_frame => {
+                        try df_w.writeUleb128(1);
+                        try df_w.writeByte(@bitCast(DW.EH.PE{ .type = .sdata4, .rel = .pcrel }));
+                    },
+                    .debug_frame => {},
+                }
+                // The return address is still in its register, and the stack is as the caller left it.
+                try df_w.writeByte(DW.CFA.def_cfa);
+                try df_w.writeUleb128(mips.sp);
+                try df_w.writeUleb128(0);
+            },
             .x86_64, .x86 => {
                 if (arch == .x86_64) dev.checkAny(&.{ .llvm_backend, .x86_64_backend });
                 const Register = @import("../codegen/x86_64/bits.sig").Register;
@@ -2720,7 +2763,11 @@ fn updateGlobalInner(
     }.toSlice(ip));
     const addr: Loc = .{ .addr_sym = .{ .si = si } };
     const loc: Loc = if (nav_threadlocal) switch (arch) {
-        .x86_64, .x86, .s390x => .{ .form_tls_address = &addr },
+        .x86_64, .x86, .s390x,
+        .mips, .mipsel, .mipsf32, .mipsf32el, .mipsf64, .mipsf64el,
+        .mipsf64n8, .mipsf64n8el, .mipsn8, .mipsn8el, .mipsr6, .mipsr6el,
+        .mips64, .mips64el, .mips64n8, .mips64n8el, .mips64r6, .mips64r6el,
+        => .{ .form_tls_address = &addr },
         else => unreachable,
     } else addr;
     try dwarf.refType(pt, di_nw, .{ .@"const" = nav_const }, nav_ty);

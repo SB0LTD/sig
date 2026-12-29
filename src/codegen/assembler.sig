@@ -48,6 +48,14 @@ pub fn targetOf(target: *const std.Target) ?lib.Target {
             .riscv64 => .riscv64,
             .riscv32 => .riscv32,
             .s390x => .s390x,
+            .mips, .mipsf32, .mipsf64, .mipsf64n8, .mipsn8, .mipsr6,
+            => .mips,
+            .mipsel, .mipsf32el, .mipsf64el, .mipsf64n8el, .mipsn8el, .mipsr6el,
+            => .mipsel,
+            .mips64, .mips64n8, .mips64r6,
+            => .mips64,
+            .mips64el, .mips64n8el, .mips64r6el,
+            => .mips64el,
             else => return null,
         },
         .format = switch (target.ofmt) {
@@ -56,6 +64,7 @@ pub fn targetOf(target: *const std.Target) ?lib.Target {
             .macho => .macho,
             else => return null,
         },
+        .release6 = target.cpu.arch.isMipsR6() or target.cpu.hasAny(.mips, &.{ .mips32r6, .mips64r6 }),
     };
 }
 

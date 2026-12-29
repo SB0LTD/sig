@@ -23,6 +23,7 @@ const X86_32 = @import("x86/opt.sig");
 const Bpf = @import("bpf/opt.sig");
 const Loong = @import("loongarch/opt.sig");
 const Z = @import("s390x/opt.sig");
+const Mips = @import("mips/opt.sig");
 const log = std.log.scoped(.opt);
 
 const ir = opt.ir;
@@ -95,7 +96,7 @@ pub const Ctx = struct {
         /// functions are left to it.
         half: bool = false,
     };
-    pub const Arch = union(enum) { x86_64: X86.Abi, aarch64: *Arm.Abi, riscv64: Riscv.Abi, x86, bpf: Bpf.Abi, arm: Arm32.Abi, loongarch64: Loong.Abi, s390x: Z.Abi };
+    pub const Arch = union(enum) { x86_64: X86.Abi, aarch64: *Arm.Abi, riscv64: Riscv.Abi, x86, bpf: Bpf.Abi, arm: Arm32.Abi, loongarch64: Loong.Abi, s390x: Z.Abi, mips: Mips.Abi };
 
     fn typeOf(cx: *const Ctx, ref: Air.Inst.Ref) Type {
         return cx.air.typeOf(ref, &cx.pt.zcu.intern_pool);
@@ -380,6 +381,8 @@ fn speaks(cg: *const Ctx, cc: std.lang.CallingConvention.Tag) bool {
         .bpf_std => cg.arch == .bpf,
         .loongarch64_lp64 => cg.arch == .loongarch64,
         .s390x_sysv => cg.arch == .s390x,
+        .mips_o32 => cg.arch == .mips and cg.target.cpu.arch.isMips32(),
+        .mips64_n64 => cg.arch == .mips and cg.target.cpu.arch.isMips64(),
         else => false,
     };
 }
@@ -463,7 +466,7 @@ pub const Inliner = struct {
             .bpfel => Bpf.summarize(pt, func_index, air, liveness, x),
             .loongarch64 => Loong.summarize(pt, func_index, air, liveness, x),
             .s390x => Z.summarize(pt, func_index, air, liveness, x),
-            else => return,
+            else => |arch| if (arch.isMips()) Mips.summarize(pt, func_index, air, liveness, x) else return,
         }) catch |e| switch (e) {
             error.OutOfMemory => |y| return y,
             error.NoSpace, error.Unsupported => {},
@@ -1413,7 +1416,7 @@ pub const Build = struct {
         switch (b.cg.arch) {
             .x86_64 => |x| try x.convention(b, info, more, call_, out),
             .aarch64 => |x| try x.convention(b, info, more, out),
-            inline .riscv64, .loongarch64, .s390x => |x| try x.convention(b, info, more, out),
+            inline .riscv64, .loongarch64, .s390x, .mips => |x| try x.convention(b, info, more, out),
             .arm => |x| try x.convention(b, info, more, out),
             .x86 => try X86_32.convention(b, info, more, call_, out),
             .bpf => |x| if (more.len != 0) return no("variable arguments") else try x.convention(b, info, out),
@@ -1484,7 +1487,9 @@ pub const Build = struct {
             }
         }
         const last = if (ps.n == 0) 0 else ps.p[ps.n - 1].off + ps.p[ps.n - 1].ty.size();
-        if (ps.n != 0 and @as(ir.Loc, @bitCast(ps.p[0].loc)).kind == .stack and b.flat(ty) == null and last <= b.tySize(ty)) {
+        if (ps.n != 0 and @as(ir.Loc, @bitCast(ps.p[0].loc)).kind == .stack and b.flat(ty) == null and last <= b.tySize(ty) and
+            (!b.cg.can.strict or b.multiple(ty) >= ps.p[0].ty.size()))
+        {
             for (ps.p[0..ps.n], out) |p, *o| o.* = try b.load(p.ty, x[0], p.off);
             return;
         }
@@ -1547,7 +1552,7 @@ pub const Build = struct {
         const c = switch (b.cg.arch) {
             .x86_64 => X86.clobbers(cc),
             .aarch64 => Arm.clobbers(),
-            inline .riscv64, .loongarch64, .s390x => |x| x.clobbers(),
+            inline .riscv64, .loongarch64, .s390x, .mips => |x| x.clobbers(),
             .arm => Arm32.clobbers(),
             .x86 => X86_32.clobbers(),
             .bpf => Bpf.clobbers(),
@@ -1588,6 +1593,7 @@ pub const Build = struct {
             .bpf => Bpf.library(locs[0..vals.len]),
             .loongarch64 => Loong.library(locs[0..vals.len]),
             .s390x => Z.library(locs[0..vals.len]),
+            .mips => |x| x.library(locs[0..vals.len]),
         };
         const ret = [2]Piece{ .{ .loc = ir.Loc.gp(c.first), .off = 0, .ty = b.ptr }, .{ .loc = ir.Loc.gp(c.second), .off = 8, .ty = b.ptr } };
         return b.emitCall(c.cc, id, none, vals, locs[0..vals.len], c.stack, ret[0..if (two) 2 else 1]);
@@ -1600,7 +1606,7 @@ pub const Build = struct {
             if (b.cg.arch == .aarch64 and (!@import("aarch64.sig").hasLocalExecTls(b.cg.target) or
                 b.cg.pt.zcu.intern_pool.getNav(nav).getExtern(&b.cg.pt.zcu.intern_pool) != null))
                 return no("thread-local variable");
-            if (b.cg.arch == .riscv64 and Riscv.threadPair(b.cg.pt.zcu)) {
+            if ((b.cg.arch == .riscv64 and Riscv.threadPair(b.cg.pt.zcu)) or (b.cg.arch == .mips and Mips.threadPair(b.cg.pt.zcu))) {
                 // The symbol is the pair of module and distance that C's function wants.
                 return b.libcall("__tls_get_addr", &.{s});
             }
@@ -1658,6 +1664,7 @@ pub const Build = struct {
             .riscv64 => Riscv.nameRegs(&locs),
             .loongarch64 => Loong.nameRegs(&locs),
             .s390x => Z.nameRegs(&locs),
+            .mips => Mips.nameRegs(&locs),
             else => return no("tag name"),
         };
         const r = try b.emitCall(.auto, id, none, &.{x}, &locs, 0, &.{

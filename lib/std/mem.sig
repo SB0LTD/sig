@@ -796,6 +796,7 @@ const use_vectors = switch (builtin.zig_backend) {
     // These backends don't support vectors yet.
     .stage2_bpf,
     .stage2_loongarch,
+    .stage2_mips,
     .stage2_powerpc,
     .stage2_riscv64,
     .stage2_s390x,
