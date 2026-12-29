@@ -16,6 +16,7 @@ const Path = std.Build.Cache.Path;
 pub const Linker = @import("Linker.sig");
 const decorate = @import("decorate.sig");
 pub const dll = @import("dll.sig");
+const Pdb = @import("Pdb.sig");
 
 arena_state: std.heap.ArenaAllocator,
 inputs: std.ArrayList(Linker.Input) = .empty,
@@ -253,7 +254,8 @@ pub fn finish(
         .timestamp = if (options.repro) null else 0,
         .dos_stub = &@import("../Coff.sig").msdos_stub,
     };
-    if (!is_dll) link_options.stack_reserve = options.stack_size orelse 16 * 1024 * 1024;
+    link_options.pdb_path = try Pdb.imagePath(base, options, arena);
+    if (!is_dll) link_options.stack_reserve = options.stack_size orelse (16 * 1024 * 1024);
     if (comp.version) |version| {
         link_options.version_major = std.math.cast(u16, version.major) orelse
             return diags.fail("the version of a Windows image has 16-bit parts", .{});
@@ -283,6 +285,7 @@ pub fn finish(
         error.Canceled => |e| return e,
         else => |e| return diags.fail("failed to write output file: {t}", .{e}),
     };
+    if (link_options.pdb_path != null) try Pdb.write(base, options, linker);
     if (linker.sideBySideManifest() catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
         error.LinkFailure => unreachable,
@@ -432,4 +435,7 @@ fn writeImportLibrary(comp: *Compilation, linker: *const Linker, name: []const u
 test {
     _ = Linker;
     _ = dll;
+    _ = @import("unwind.sig");
+    _ = @import("frame.sig");
+    _ = Pdb;
 }

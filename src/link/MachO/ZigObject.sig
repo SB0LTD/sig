@@ -25,8 +25,9 @@ navs: NavTable = .empty,
 /// Table of tracked Uavs.
 uavs: UavTable = .empty,
 
-/// TLV initializers indexed by Atom.Index.
-tlv_initializers: TlvInitializerTable = .empty,
+/// Contents of the atoms in other sections than ours, indexed by Atom.Index: initializers of
+/// thread-local variables, and whatever has a `linksection`. `flush` lays out these sections.
+atom_contents: AtomContentsTable = .empty,
 
 /// A table of relocations.
 relocs: RelocationTable = .empty,
@@ -95,10 +96,10 @@ pub fn deinit(self: *ZigObject, allocator: Allocator) void {
     }
     self.relocs.deinit(allocator);
 
-    for (self.tlv_initializers.values()) |*tlv_init| {
-        tlv_init.deinit(allocator);
+    for (self.atom_contents.values()) |*contents| {
+        contents.deinit(allocator);
     }
-    self.tlv_initializers.deinit(allocator);
+    self.atom_contents.deinit(allocator);
 
     if (self.dwarf) |*dwarf| {
         dwarf.deinit();
@@ -174,11 +175,12 @@ pub fn getAtomData(self: ZigObject, macho_file: *MachO, atom: Atom, buffer: []u8
     const comp = macho_file.base.comp;
     const io = comp.io;
 
+    if (self.atom_contents.get(atom.atom_index)) |contents| {
+        @memcpy(buffer, contents.data);
+        return;
+    }
+
     switch (isec.type()) {
-        macho.S_THREAD_LOCAL_REGULAR => {
-            const tlv = self.tlv_initializers.get(atom.atom_index).?;
-            @memcpy(buffer, tlv.data);
-        },
         macho.S_THREAD_LOCAL_VARIABLES => {
             @memset(buffer, 0);
         },
@@ -425,6 +427,10 @@ pub fn calcNumRelocs(self: *ZigObject, macho_file: *MachO) void {
         atom.addExtra(.{ .rel_out_index = header.nreloc, .rel_out_count = nreloc }, macho_file);
         header.nreloc += nreloc;
     }
+    if (self.dwarf) |*dwarf| for (Dwarf.macho_sections) |index| {
+        const header = &macho_file.sections.items(.header)[dwarf.getSectionIndex(index)];
+        header.nreloc = dwarf.countAddresses(index);
+    };
 }
 
 pub fn writeRelocs(self: *ZigObject, macho_file: *MachO) error{ AlreadyReported, OutOfMemory }!void {
@@ -449,6 +455,71 @@ pub fn writeRelocs(self: *ZigObject, macho_file: *MachO) error{ AlreadyReported,
         try atom.writeRelocs(macho_file, code, relocs[extra.rel_out_index..][0..extra.rel_out_count]);
         try macho_file.pwriteAll(code, file_offset);
     }
+
+    if (self.dwarf) |*dwarf| for (Dwarf.macho_sections) |index| {
+        self.writeDebugSectionRelocs(macho_file, dwarf, index) catch |err|
+            return diags.fail("failed to write relocations of {t}: {t}", .{ index, err });
+    };
+}
+
+/// Offsets into other debug sections are final, since linkers do not merge these sections. Addresses
+/// are those within this file, with a relocation relative to the section, as other compilers do it:
+/// debuggers read the debug information from here without applying relocations.
+fn writeDebugSectionRelocs(
+    self: *ZigObject,
+    macho_file: *MachO,
+    dwarf: *Dwarf,
+    index: Dwarf.Section.Index,
+) !void {
+    const Context = struct {
+        macho_file: *MachO,
+        zo: *ZigObject,
+        relocs: []macho.relocation_info,
+        count: usize = 0,
+
+        pub fn address(ctx: *@This(), fixup: Dwarf.Fixup) error{MissingSymbol}!u64 {
+            const target = fixup.target.symbol;
+            const ref = ctx.zo.getSymbolRef(@backingInt(target.id), ctx.macho_file);
+            const sym = ref.getSymbol(ctx.macho_file) orelse return error.MissingSymbol;
+            const is_import = sym.flags.import;
+            const symbolnum: u32 = if (is_import)
+                sym.getOutputSymtabIndex(ctx.macho_file) orelse return error.MissingSymbol
+            else
+                @as(u32, sym.getOutputSectionIndex(ctx.macho_file)) + 1;
+
+            ctx.relocs[ctx.count] = .{
+                .r_address = @intCast(fixup.off),
+                .r_symbolnum = @intCast(symbolnum),
+                .r_pcrel = 0,
+                .r_length = 3,
+                .r_extern = @intFromBool(is_import),
+                .r_type = switch (ctx.macho_file.getTarget().cpu.arch) {
+                    .aarch64 => @backingInt(macho.reloc_type_arm64.ARM64_RELOC_UNSIGNED),
+                    .x86_64 => @backingInt(macho.reloc_type_x86_64.X86_64_RELOC_UNSIGNED),
+                    else => unreachable,
+                },
+            };
+            ctx.count += 1;
+            if (is_import) return target.addend;
+            return sym.getAddress(.{ .stubs = false }, ctx.macho_file) +% target.addend;
+        }
+    };
+
+    const io = macho_file.base.comp.io;
+    const n_sect = dwarf.getSectionIndex(index);
+    const header = macho_file.sections.items(.header)[n_sect];
+    // `writeSections` made space for the contents, and writes them once more.
+    const contents = macho_file.sections.items(.out)[n_sect].items;
+    const amt = try macho_file.base.file.?.readPositionalAll(io, contents, header.offset);
+    @memset(contents[amt..], 0);
+
+    var context: Context = .{
+        .macho_file = macho_file,
+        .zo = self,
+        .relocs = macho_file.sections.items(.relocs)[n_sect].items,
+    };
+    try dwarf.applyFixups(index, contents, &context);
+    assert(context.count == header.nreloc);
 }
 
 // TODO we need this because not everything gets written out incrementally.
@@ -464,11 +535,11 @@ pub fn writeAtomsRelocatable(self: *ZigObject, macho_file: *MachO) !void {
         const sect = atom.getInputSection(macho_file);
         if (sect.isZerofill()) continue;
         if (macho_file.isZigSection(atom.out_n_sect)) continue;
-        if (atom.getRelocs(macho_file).len == 0) continue;
         const off = try macho_file.cast(usize, atom.value);
         const size = try macho_file.cast(usize, atom.size);
         const buffer = macho_file.sections.items(.out)[atom.out_n_sect].items;
         try self.getAtomData(macho_file, atom.*, buffer[off..][0..size]);
+        if (atom.getRelocs(macho_file).len == 0) continue;
         const relocs = macho_file.sections.items(.relocs)[atom.out_n_sect].items;
         const extra = atom.getExtra(macho_file);
         try atom.writeRelocs(macho_file, buffer[off..][0..size], relocs[extra.rel_out_index..][0..extra.rel_out_count]);
@@ -625,20 +696,23 @@ pub fn navSymbol(
             nav.name.toSlice(ip),
             @"extern".lib_name.toSlice(ip),
         );
-        if (@"extern".linkage == .weak) {
-            zo.symbols.items[sym_index].flags.weak = true;
-        }
+        if (@"extern".linkage == .weak) zo.markWeakImport(sym_index);
         if (nav.resolved.?.@"threadlocal") {
             zo.symbols.items[sym_index].flags.tlv = true;
         }
         return @fromBackingInt(sym_index);
     } else {
-        const sym_index = try zo.getOrCreateMetadataForNav(macho_file, nav_index);
-        if (nav.resolved.?.@"threadlocal") {
-            zo.symbols.items[sym_index].flags.tlv = true;
-        }
-        return @fromBackingInt(sym_index);
+        return @fromBackingInt(try zo.getOrCreateMetadataForNav(macho_file, nav_index));
     }
+}
+
+/// The program runs without a definition of the symbol; its address is null then.
+fn markWeakImport(zo: *ZigObject, sym_index: Symbol.Index) void {
+    const sym = &zo.symbols.items[sym_index];
+    const nlist = &zo.symtab.items(.nlist)[sym.nlist_idx];
+    if (nlist.n_type.bits.type != .undf) return; // Exported by this module.
+    sym.flags.weak_ref = true;
+    nlist.n_desc.weak_ref = true;
 }
 
 pub fn relocSymAddr(
@@ -777,57 +851,12 @@ pub fn updateFunc(
     const code = aw.written();
 
     const sect_index = try self.getNavOutputSection(macho_file, zcu, func.owner_nav, sym_index, code);
-    const old_rva, const old_alignment = blk: {
-        const atom = self.symbols.items[sym_index].getAtom(macho_file).?;
-        break :blk .{ atom.value, atom.alignment };
-    };
     try self.updateNavCode(macho_file, pt, func.owner_nav, sym_index, sect_index, code);
-    const new_rva, const new_alignment = blk: {
-        const atom = self.symbols.items[sym_index].getAtom(macho_file).?;
-        break :blk .{ atom.value, atom.alignment };
-    };
-
     if (debug_wip_nav) |*wip_nav| self.dwarf.?.finishWipNavFunc(pt, func.owner_nav, code.len, wip_nav) catch |err|
         return macho_file.base.cgFail(func.owner_nav, "falied to finish dwarf function: {s}", .{@errorName(err)});
 
     // Exports will be updated by `Zcu.processExports` after the update.
-    if (old_rva != new_rva and old_rva > 0) {
-        // If we had to reallocate the function, we re-use the existing slot for a trampoline.
-        // In the rare case that the function has been further overaligned we skip creating a
-        // trampoline and update all symbols referring this function.
-        if (old_alignment.order(new_alignment) == .lt) {
-            @panic("TODO update all symbols referring this function");
-        }
-
-        // Create a trampoline to the new location at `old_rva`.
-        if (!self.symbols.items[sym_index].flags.trampoline) {
-            const name = try gpa.print("{s}$trampoline", .{
-                self.symbols.items[sym_index].getName(macho_file),
-            });
-            defer gpa.free(name);
-            const name_off = try self.addString(gpa, name);
-            const tr_size = trampolineSize(macho_file.getTarget().cpu.arch);
-            const tr_sym_index = try self.newSymbolWithAtom(gpa, name_off, macho_file);
-            const tr_sym = &self.symbols.items[tr_sym_index];
-            tr_sym.out_n_sect = macho_file.zig_text_sect_index.?;
-            const tr_nlist = &self.symtab.items(.nlist)[tr_sym.nlist_idx];
-            tr_nlist.n_sect = macho_file.zig_text_sect_index.? + 1;
-            const tr_atom = tr_sym.getAtom(macho_file).?;
-            tr_atom.value = old_rva;
-            tr_atom.setAlive(true);
-            tr_atom.alignment = old_alignment;
-            tr_atom.out_n_sect = macho_file.zig_text_sect_index.?;
-            tr_atom.size = tr_size;
-            self.symtab.items(.size)[tr_sym.nlist_idx] = tr_size;
-            const target_sym = &self.symbols.items[sym_index];
-            target_sym.addExtra(.{ .trampoline = tr_sym_index }, macho_file);
-            target_sym.flags.trampoline = true;
-        }
-        const target_sym = self.symbols.items[sym_index];
-        const source_sym = self.symbols.items[target_sym.getExtra(macho_file).trampoline];
-        writeTrampoline(source_sym, target_sym, macho_file) catch |err|
-            return macho_file.base.cgFail(func.owner_nav, "failed to write trampoline: {s}", .{@errorName(err)});
-    }
+    // When the function moved, `flush` resolves the relocations of its callers anew.
 }
 
 pub fn updateNav(
@@ -850,6 +879,7 @@ pub fn updateNav(
             const name = @"extern".name.toSlice(ip);
             const lib_name = @"extern".lib_name.toSlice(ip);
             const sym_index = try self.getGlobalSymbol(macho_file, name, lib_name);
+            if (@"extern".linkage == .weak) self.markWeakImport(sym_index);
             if (nav.resolved.?.@"threadlocal" and macho_file.base.comp.config.any_non_single_threaded) self.symbols.items[sym_index].flags.tlv = true;
             if (self.dwarf) |*dwarf| {
                 var debug_wip_nav = try dwarf.initWipNav(pt, nav_index, @fromBackingInt(@intCast(sym_index)));
@@ -946,6 +976,19 @@ fn updateNavCode(
     nlist.n_sect = sect_index + 1;
     self.symtab.items(.size)[sym.nlist_idx] = code.len;
 
+    if (!macho_file.isZigSection(sect_index)) {
+        // `flush` places this one together with the atoms of other objects. Variables keep their
+        // natural alignment: some sections are arrays for others, such as `__mod_init_func`.
+        atom.alignment = if (ip.isFunctionType(nav.resolved.?.type))
+            required_alignment
+        else
+            zcu.navAlignment(nav_index);
+        atom.size = code.len;
+        sym.value = 0;
+        nlist.n_value = 0;
+        return self.setAtomContents(gpa, atom.atom_index, sym_index, code);
+    }
+
     const old_size = atom.size;
     const old_vaddr = atom.value;
     atom.alignment = required_alignment;
@@ -966,8 +1009,8 @@ fn updateNavCode(
         } else if (code.len < old_size) {
             atom.shrink(macho_file);
         } else if (self.getAtom(atom.next_index) == null) {
-            const needed_size = atom.value + code.len;
-            sect.size = needed_size;
+            atom.grow(macho_file) catch |err|
+                return macho_file.base.cgFail(nav_index, "failed to grow atom: {s}", .{@errorName(err)});
         }
     } else {
         atom.allocate(macho_file) catch |err|
@@ -983,6 +1026,20 @@ fn updateNavCode(
         macho_file.base.file.?.writePositionalAll(io, code, file_offset) catch |err|
             return macho_file.base.cgFail(nav_index, "failed to write output file: {t}", .{err});
     }
+}
+
+fn setAtomContents(
+    self: *ZigObject,
+    gpa: Allocator,
+    atom_index: Atom.Index,
+    sym_index: Symbol.Index,
+    code: []const u8,
+) error{OutOfMemory}!void {
+    const data = try gpa.dupe(u8, code);
+    errdefer gpa.free(data);
+    const gop = try self.atom_contents.getOrPut(gpa, atom_index);
+    if (gop.found_existing) gop.value_ptr.deinit(gpa);
+    gop.value_ptr.* = .{ .symbol_index = sym_index, .data = data };
 }
 
 /// Lowering a TLV on macOS involves two stages:
@@ -1055,14 +1112,13 @@ fn createTlvInitializer(
     const slice = macho_file.sections.slice();
     const header = slice.items(.header)[sect_index];
 
-    const gop = try self.tlv_initializers.getOrPut(gpa, atom.atom_index);
-    assert(!gop.found_existing); // TODO incremental updates
-    gop.value_ptr.* = .{ .symbol_index = sym_index };
-
     // We only store the data for the TLV if it's non-zerofill.
-    if (!header.isZerofill()) {
-        gop.value_ptr.data = try gpa.dupe(u8, code);
-    }
+    try self.setAtomContents(
+        gpa,
+        atom.atom_index,
+        sym_index,
+        if (header.isZerofill()) &.{} else code,
+    );
 
     return sym_index;
 }
@@ -1138,10 +1194,12 @@ fn getNavOutputSection(
     nav_index: InternPool.Nav.Index,
     sym_index: Symbol.Index,
     code: []const u8,
-) error{OutOfMemory}!u8 {
+) link.Error!u8 {
     const ip = &zcu.intern_pool;
     const nav = ip.getNav(nav_index);
     const nav_val: Value = .fromInterned(nav.resolved.?.value);
+    if (nav.resolved.?.@"linksection".unwrap()) |section_name|
+        return self.getLinksection(macho_file, zcu, nav_index, sym_index, section_name.toSlice(ip));
     if (ip.isFunctionType(nav_val.typeOf(zcu).toIntern())) return macho_file.zig_text_sect_index.?;
     // The bytes of a pointer are 0 until its relocation is applied.
     const is_zero = self.symbols.items[sym_index].getAtom(macho_file).?.getRelocs(macho_file).len == 0 and
@@ -1166,6 +1224,60 @@ fn getNavOutputSection(
         };
     if (is_zero) return macho_file.zig_bss_sect_index.?;
     return macho_file.zig_data_sect_index.?;
+}
+
+fn getLinksection(
+    self: *ZigObject,
+    macho_file: *MachO,
+    zcu: *Zcu,
+    nav_index: InternPool.Nav.Index,
+    sym_index: Symbol.Index,
+    section_name: []const u8,
+) link.Error!u8 {
+    const ip = &zcu.intern_pool;
+    const nav = ip.getNav(nav_index);
+    const spec = section_spec.parse(section_name) catch |err| switch (err) {
+        error.InvalidSectionSpec => return macho_file.base.cgFail(
+            nav_index,
+            "invalid linksection '{s}': Mach-O sections are given as \"segment,section[,type[,attributes]]\"",
+            .{section_name},
+        ),
+        error.UnsupportedSectionType => return macho_file.base.cgFail(
+            nav_index,
+            "linksection '{s}': sections of this type are made by the linker",
+            .{section_name},
+        ),
+    };
+    if (isThreadlocal(macho_file, nav_index)) return macho_file.base.cgFail(
+        nav_index,
+        "linksection '{s}': thread-local variables have their own sections on Mach-O",
+        .{section_name},
+    );
+
+    if (ip.isFunctionType(nav.resolved.?.type)) {
+        return macho_file.getSectionByName(spec.segname, spec.sectname) orelse
+            try macho_file.addSection(spec.segname, spec.sectname, .{
+                .flags = spec.flags | macho.S_ATTR_PURE_INSTRUCTIONS | macho.S_ATTR_SOME_INSTRUCTIONS,
+            });
+    }
+
+    // dyld does not write to the segment of the code.
+    if (mem.eql(u8, spec.segname, "__TEXT") and
+        self.symbols.items[sym_index].getAtom(macho_file).?.getRelocs(macho_file).len > 0)
+    {
+        return macho_file.base.cgFail(
+            nav_index,
+            "linksection '{s}': a variable with pointers cannot be in a read-only segment",
+            .{section_name},
+        );
+    }
+
+    // The same section as for a variable of a C object.
+    return Atom.initOutputSection(.{
+        .segname = MachO.makeStaticString(spec.segname),
+        .sectname = MachO.makeStaticString(spec.sectname),
+        .flags = spec.flags,
+    }, macho_file);
 }
 
 fn lowerConst(
@@ -1302,6 +1414,7 @@ pub fn updateExports(
         const global_nlist = &self.symtab.items(.nlist)[global_nlist_index];
         const atom_index = self.symtab.items(.atom)[nlist_idx];
         const global_sym = &self.symbols.items[global_nlist_index];
+        global_sym.flags.tlv = self.symbols.items[sym_index].flags.tlv;
         global_nlist.n_value = nlist.n_value;
         global_nlist.n_sect = nlist.n_sect;
         global_nlist.n_type = .{ .bits = .{ .ext = true, .type = .sect, .pext = false, .is_stab = 0 } };
@@ -1321,6 +1434,15 @@ pub fn updateExports(
                 global_sym.flags.weak = true;
             },
         }
+        switch (exp.opts.visibility) {
+            // There is no protected visibility: symbols of an image are never replaced by others
+            // here, because of the two-level namespace.
+            .default, .protected => {},
+            .hidden => {
+                global_nlist.n_type.bits.pext = true;
+                global_sym.visibility = .hidden;
+            },
+        }
     }
 }
 
@@ -1333,6 +1455,8 @@ fn updateLazySymbol(
 ) !void {
     const zcu = pt.zcu;
     const gpa = zcu.gpa;
+
+    self.symbols.items[symbol_index].getAtom(macho_file).?.freeRelocs(macho_file);
 
     var required_alignment: Atom.Alignment = .none;
     var aw: std.Io.Writer.Allocating = .init(gpa);
@@ -1416,31 +1540,6 @@ pub fn getGlobalSymbol(self: *ZigObject, macho_file: *MachO, name: []const u8, l
     return lookup_gop.value_ptr.*;
 }
 
-const max_trampoline_len = 12;
-
-fn trampolineSize(cpu_arch: std.Target.Cpu.Arch) u64 {
-    const len = switch (cpu_arch) {
-        .x86_64 => 5, // jmp rel32
-        else => @panic("TODO implement trampoline size for this CPU arch"),
-    };
-    comptime assert(len <= max_trampoline_len);
-    return len;
-}
-
-fn writeTrampoline(tr_sym: Symbol, target: Symbol, macho_file: *MachO) !void {
-    const atom = tr_sym.getAtom(macho_file).?;
-    const header = macho_file.sections.items(.header)[atom.out_n_sect];
-    const fileoff = header.offset + atom.value;
-    const source_addr = tr_sym.getAddress(.{}, macho_file);
-    const target_addr = target.getAddress(.{ .trampoline = false }, macho_file);
-    var buf: [max_trampoline_len]u8 = undefined;
-    const out = switch (macho_file.getTarget().cpu.arch) {
-        .x86_64 => try x86_64.writeTrampolineCode(source_addr, target_addr, &buf),
-        else => @panic("TODO implement write trampoline for this CPU arch"),
-    };
-    return macho_file.pwriteAll(out, fileoff);
-}
-
 pub fn getOrCreateMetadataForNav(
     self: *ZigObject,
     macho_file: *MachO,
@@ -1449,7 +1548,11 @@ pub fn getOrCreateMetadataForNav(
     const gpa = macho_file.base.comp.gpa;
     const gop = try self.navs.getOrPut(gpa, nav_index);
     if (!gop.found_existing) {
-        const sym_index = try self.newSymbolWithAtom(gpa, .{}, macho_file);
+        // Variables without a size never get any code, but may be referred to.
+        const ip = &macho_file.base.comp.zcu.?.intern_pool;
+        const name = try gpa.print("_{s}", .{ip.getNav(nav_index).fqn.toSlice(ip)});
+        defer gpa.free(name);
+        const sym_index = try self.newSymbolWithAtom(gpa, try self.addString(gpa, name), macho_file);
         const sym = &self.symbols.items[sym_index];
         if (isThreadlocal(macho_file, nav_index)) {
             sym.flags.tlv = true;
@@ -1705,12 +1808,12 @@ const LazySymbolMetadata = struct {
     const_state: State = .unused,
 };
 
-const TlvInitializer = struct {
+const AtomContents = struct {
     symbol_index: Symbol.Index,
     data: []const u8 = &[0]u8{},
 
-    fn deinit(tlv_init: *TlvInitializer, allocator: Allocator) void {
-        allocator.free(tlv_init.data);
+    fn deinit(contents: *AtomContents, allocator: Allocator) void {
+        allocator.free(contents.data);
     }
 };
 
@@ -1718,30 +1821,16 @@ const NavTable = std.array_hash_map.Auto(InternPool.Nav.Index, AvMetadata);
 const UavTable = std.array_hash_map.Auto(InternPool.Index, AvMetadata);
 const LazySymbolTable = std.array_hash_map.Auto(InternPool.Index, LazySymbolMetadata);
 const RelocationTable = std.ArrayList(std.ArrayList(Relocation));
-const TlvInitializerTable = std.array_hash_map.Auto(Atom.Index, TlvInitializer);
-
-const x86_64 = struct {
-    fn writeTrampolineCode(source_addr: u64, target_addr: u64, buf: *[max_trampoline_len]u8) ![]u8 {
-        dev.checkAny(&.{ .llvm_backend, .x86_64_backend });
-        const disp = @as(i64, @intCast(target_addr)) - @as(i64, @intCast(source_addr)) - 5;
-        var bytes = [_]u8{
-            0xe9, 0x00, 0x00, 0x00, 0x00, // jmp rel32
-        };
-        assert(bytes.len == trampolineSize(.x86_64));
-        mem.writeInt(i32, bytes[1..][0..4], @intCast(disp), .little);
-        @memcpy(buf[0..bytes.len], &bytes);
-        return buf[0..bytes.len];
-    }
-};
+const AtomContentsTable = std.array_hash_map.Auto(Atom.Index, AtomContents);
 
 const assert = std.safety.assert;
 const builtin = @import("builtin");
 const codegen = @import("../../codegen.sig");
-const dev = @import("../../dev.sig");
 const link = @import("../../link.sig");
 const log = std.log.scoped(.link);
 const macho = std.macho;
 const mem = std.mem;
+const section_spec = @import("section_spec.sig");
 const target_util = @import("../../target.sig");
 const trace = @import("../../tracy.sig").trace;
 const std = @import("std");

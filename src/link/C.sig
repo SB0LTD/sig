@@ -11,7 +11,6 @@ const Allocator = std.mem.Allocator;
 const fs = std.fs;
 const Path = std.Build.Cache.Path;
 
-const build_options = @import("build_options");
 const Zcu = @import("../Zcu.sig");
 const Module = @import("../Module.sig");
 const InternPool = @import("../InternPool.sig");
@@ -434,12 +433,11 @@ pub fn createEmpty(
     assert(comp.root_mod.resolved_target.result.ofmt == .c);
     const io = comp.io;
     const optimize_mode = comp.root_mod.optimize_mode;
-    const use_lld = build_options.have_llvm and comp.config.use_lld;
     const use_llvm = comp.config.use_llvm;
     const output_mode = comp.config.output_mode;
 
     // These are caught by `Compilation.Config.resolve`.
-    assert(!use_lld);
+    assert(!comp.config.use_lld);
     assert(!use_llvm);
 
     const file = try emit.root_dir.handle.createFile(io, emit.sub_path, .{

@@ -263,7 +263,7 @@ pub fn flush(
 
     const comp = lld.base.comp;
     const result = if (comp.config.output_mode == .Lib and comp.config.link_mode == .static) r: {
-        if (!@import("build_options").have_llvm or !comp.config.use_lib_llvm) {
+        if (!archive.have and (!@import("build_options").have_llvm or !comp.config.use_lib_llvm)) {
             return lld.base.comp.link_diags.fail("using lld without libllvm not implemented", .{});
         }
         break :r linkAsArchive(lld, arena);
@@ -334,8 +334,30 @@ fn linkAsArchive(lld: *Lld, arena: Allocator) link.Error!void {
         std.debug.print("\n", .{});
     }
 
-    const libllvm = @import("../codegen/llvm/lib.sig");
     const target = &comp.root_mod.resolved_target.result;
+    if (archive.have and (!@import("build_options").have_llvm or !comp.config.use_lib_llvm)) {
+        const files = try arena.alloc([]const u8, object_files.items.len);
+        for (files, object_files.items) |*file, name| file.* = std.mem.span(name);
+        var failure: archive.Failure = .{};
+        archive.saveFiles(
+            arena,
+            comp.io,
+            directory.handle,
+            base.emit.sub_path,
+            files,
+            archive.defaultFormat(target),
+            &failure,
+        ) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            if (failure.member) |i|
+                return comp.link_diags.fail("static library: '{s}': {s}", .{ files[i], archive.describe(err) });
+            return comp.link_diags.fail("unable to write the static library: {s}", .{archive.describe(err)});
+        };
+        return;
+    }
+    if (!@import("build_options").have_llvm) unreachable;
+
+    const libllvm = @import("../codegen/llvm/lib.sig");
     libllvm.initializeLLVMTarget(comp.io, target.cpu.arch);
     var err_file_index: usize = undefined;
     var err_msg: [*:0]u8 = undefined;
@@ -1734,6 +1756,7 @@ const fs = std.fs;
 const log = std.log.scoped(.link);
 const mem = std.mem;
 
+const archive = @import("archive.sig");
 const Compilation = @import("../Compilation.sig");
 const Zcu = @import("../Zcu.sig");
 const dev = @import("../dev.sig");

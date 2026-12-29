@@ -368,7 +368,7 @@ fn inlines(pt: Zcu.PerThread, nav: InternPool.Nav.Index) bool {
     if (comp.time_report != null) return false;
     const mod = zcu.navFileScope(nav).mod.?;
     switch (std.sig.compilerBackend(&mod.resolved_target.result, false)) {
-        .stage2_x86, .stage2_x86_64, .stage2_aarch64, .stage2_riscv64 => {},
+        .stage2_x86_64, .stage2_aarch64, .stage2_riscv64, .stage2_x86, .stage2_bpf => {},
         else => return false,
     }
     if (comp.environ_map.get("SIG_OPTIMIZER")) |x| if (std.mem.eql(u8, x, "off") or std.mem.eql(u8, x, "alone")) return false;

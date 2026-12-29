@@ -149,7 +149,12 @@ pub const File = union(enum) {
             const ref = file.getSymbolRef(@intCast(i), macho_file);
             const other_file = ref.getFile(macho_file) orelse continue;
             if (other_file.getIndex() != file.getIndex()) continue;
-            if (sym.visibility != .global) continue;
+            switch (sym.visibility) {
+                .global => {},
+                // Other objects of the same program may still refer to it, see `Symbol.setOutputSym`.
+                .hidden => if (file != .zig_object) continue,
+                .local => continue,
+            }
             sym.flags.@"export" = true;
         }
     }

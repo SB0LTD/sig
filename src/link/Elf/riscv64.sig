@@ -241,11 +241,11 @@ const t2 = 7;
 const t3 = 28;
 
 fn uType(opcode: u32, rd: u32, hi_lo: u32) u32 {
-    return ((hi_lo +% 0x800) & 0xfffff000) | rd << 7 | opcode;
+    return ((hi_lo +% 0x800) & 0xfffff000) | (rd << 7) | opcode;
 }
 
 fn iType(opcode: u32, funct3: u32, rd: u32, rs1: u32, imm: u32) u32 {
-    return (imm & 0xfff) << 20 | rs1 << 15 | funct3 << 12 | rd << 7 | opcode;
+    return ((imm & 0xfff) << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | opcode;
 }
 
 pub const plt_preamble_size = 32;
@@ -257,7 +257,7 @@ pub fn pltPreamble(disp: i64) error{Overflow}![8]u32 {
     const value = try hiLo(disp);
     return .{
         uType(0x17, t2, value), // auipc t2, %pcrel_hi(.got.plt)
-        0x40000033 | t3 << 20 | t1 << 15 | t1 << 7, // sub t1, t1, t3
+        0x40000033 | (t3 << 20) | (t1 << 15) | (t1 << 7), // sub t1, t1, t3
         iType(0x03, 3, t3, t2, value), // ld t3, %pcrel_lo(.got.plt)(t2)
         iType(0x13, 0, t1, t1, @bitCast(@as(i32, -(plt_preamble_size + 12)))), // addi t1, t1, -44
         iType(0x13, 0, t0, t2, value), // addi t0, t2, %pcrel_lo(.got.plt)

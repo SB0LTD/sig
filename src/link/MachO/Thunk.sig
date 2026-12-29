@@ -87,6 +87,8 @@ const Format = struct {
 
 const trampoline_size = 3 * @sizeOf(u32);
 
+pub const alignment: Atom.Alignment = .@"4";
+
 pub const Index = u32;
 
 const aarch64 = @import("../aarch64.sig");

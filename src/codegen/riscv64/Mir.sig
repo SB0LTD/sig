@@ -140,7 +140,7 @@ pub fn emit(
                 }
                 try dw.advanceLineAndPc(@as(i33, func.rbrace_line) - @as(i33, line), w.end - start - pc, false);
             },
-            .eh_frame, .none => {},
+            .code_view, .eh_frame, .none => {},
         }
         switch (debug_output) {
             .dwarf => |dw| c.describe(dw, zcu.typeToFunc(.fromInterned(func.ty)).?.is_var_args) catch |err| switch (err) {

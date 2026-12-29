@@ -47,7 +47,7 @@ pub const Case = struct {
             .root_module = self.ctx.createModule(overlay),
             .use_llvm = overlay.use_llvm orelse self.ctx.use_llvm,
             .use_lld = overlay.use_lld orelse self.ctx.use_lld,
-            .zig_lib_dir = self.ctx.b.path("lib"),
+            .sig_lib_dir = self.ctx.b.path("lib"),
         });
         lib.use_new_linker = overlay.use_new_linker orelse self.ctx.use_new_linker;
         return lib;
@@ -62,7 +62,7 @@ pub const Case = struct {
             .root_module = self.ctx.createModule(overlay),
             .use_llvm = overlay.use_llvm orelse self.ctx.use_llvm,
             .use_lld = overlay.use_lld orelse self.ctx.use_lld,
-            .zig_lib_dir = self.ctx.b.path("lib"),
+            .sig_lib_dir = self.ctx.b.path("lib"),
         });
         exe.use_new_linker = overlay.use_new_linker orelse self.ctx.use_new_linker;
         return exe;
@@ -87,7 +87,7 @@ pub const Case = struct {
             .root_module = self.ctx.createModule(overlay),
             .use_llvm = overlay.use_llvm orelse self.ctx.use_llvm,
             .use_lld = overlay.use_lld orelse self.ctx.use_lld,
-            .zig_lib_dir = self.ctx.b.path("lib"),
+            .sig_lib_dir = self.ctx.b.path("lib"),
         });
         obj.use_new_linker = overlay.use_new_linker orelse self.ctx.use_new_linker;
         return obj;
@@ -142,7 +142,7 @@ pub const Case = struct {
             "objdump {s} {s}",
             .{ snapshot_name, ctx.target_desc },
         ));
-        run_step.addArgs(&.{ ctx.b.graph.sig_exe, "objdump" });
+        run_step.addArgs(&.{ ctx.b.graph.zig_exe, "objdump" });
         run_step.addDirectoryArg2(ctx.b.path("lib"), .{ .prefix = "--Sig-lib=" });
         run_step.addFileArg2(file, .{});
         run_step.addArgs(args);

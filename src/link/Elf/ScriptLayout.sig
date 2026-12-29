@@ -485,7 +485,7 @@ pub fn plan(l: *ScriptLayout, elf_file: *Elf) !void {
             if (!section.isDiscard()) {
                 try lists[match.command].append(
                     arena,
-                    l.entryFor(elf_file, match, .{ .chunk = shndx }, name, shdr.addralign, @as(u64, 1) << 32 | shndx),
+                    l.entryFor(elf_file, match, .{ .chunk = shndx }, name, shdr.addralign, (@as(u64, 1) << 32) | shndx),
                 );
                 continue;
             }

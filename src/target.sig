@@ -393,6 +393,8 @@ pub fn supportsStackProtector(target: *const std.Target, backend: std.lang.Compi
     }
     return switch (backend) {
         .stage2_llvm => true,
+        // The guard value is in the thread control block, at an address all C libraries share.
+        .stage2_x86_64 => target.os.tag == .linux and target.cpu.arch == .x86_64 and target.ptrBitWidth() == 64,
         else => false,
     };
 }
@@ -498,7 +500,7 @@ pub fn canBuildLibCompilerRt(target: *const std.Target) enum { no, yes, llvm_onl
         else => {},
     }
     return switch (std.sig.compilerBackend(target, false)) {
-        .stage2_aarch64, .stage2_wasm, .stage2_x86, .stage2_x86_64, .stage2_loongarch, .stage2_riscv64 => .yes,
+        .stage2_aarch64, .stage2_wasm, .stage2_x86_64, .stage2_loongarch, .stage2_riscv64, .stage2_x86, .stage2_bpf => .yes,
         else => .llvm_only,
     };
 }
@@ -917,7 +919,7 @@ pub fn supportsThreads(target: *const std.Target, backend: std.lang.CompilerBack
         // Thread-local variables are at fixed offsets from TPIDR_EL0 (local-exec).
         // Other targets have no TLS model here.
         .stage2_aarch64 => @import("codegen/aarch64.sig").hasThreadLocal(target),
-        .stage2_loongarch => false,
+        .stage2_loongarch, .stage2_bpf => false,
         else => true,
     };
 }
@@ -977,6 +979,7 @@ pub inline fn backendSupportsFeature(backend: std.lang.CompilerBackend, comptime
     return switch (feature) {
         .panic_fn => switch (backend) {
             .stage2_aarch64,
+            .stage2_bpf,
             .stage2_c,
             .stage2_llvm,
             .stage2_x86,
@@ -993,15 +996,15 @@ pub inline fn backendSupportsFeature(backend: std.lang.CompilerBackend, comptime
             else => false,
         },
         .is_named_enum_value => switch (backend) {
-            .stage2_llvm, .stage2_x86, .stage2_x86_64, .stage2_wasm, .stage2_riscv64 => true,
+            .stage2_llvm, .stage2_x86_64, .stage2_wasm, .stage2_riscv64, .stage2_x86 => true,
             else => false,
         },
         .error_set_has_value => switch (backend) {
-            .stage2_llvm, .stage2_wasm, .stage2_x86, .stage2_x86_64, .stage2_riscv64 => true,
+            .stage2_llvm, .stage2_wasm, .stage2_x86_64, .stage2_riscv64, .stage2_x86 => true,
             else => false,
         },
         .field_reordering => switch (backend) {
-            .stage2_aarch64, .stage2_c, .stage2_llvm, .stage2_loongarch, .stage2_x86, .stage2_x86_64, .stage2_wasm, .stage2_riscv64 => true,
+            .stage2_aarch64, .stage2_c, .stage2_llvm, .stage2_loongarch, .stage2_x86_64, .stage2_wasm, .stage2_riscv64, .stage2_x86, .stage2_bpf => true,
             else => false,
         },
         .separate_thread => switch (backend) {

@@ -4538,7 +4538,7 @@ fn addOneModuleTest(
         .filters = options.test_filters,
         .use_llvm = test_target.use_llvm,
         .use_lld = test_target.use_lld,
-        .zig_lib_dir = b.path("lib"),
+        .sig_lib_dir = b.path("lib"),
     });
     these_tests.linkage = test_target.linkage;
     these_tests.use_new_linker = test_target.new_linker;
@@ -4600,7 +4600,7 @@ fn addOneModuleTest(
         const compile_c_exe = b.addExecutable(.{
             .name = qualified_name,
             .root_module = compile_c,
-            .zig_lib_dir = b.path("lib"),
+            .sig_lib_dir = b.path("lib"),
         });
 
         compile_c.addCSourceFile(.{
@@ -4845,7 +4845,7 @@ pub fn addCAbiTests(b: *std.Build, options: CAbiTestOptions) *Step {
                 .use_llvm = c_abi_target.use_llvm,
                 .use_lld = c_abi_target.use_lld,
                 .max_rss = options.max_rss,
-                .zig_lib_dir = b.path("lib"),
+                .sig_lib_dir = b.path("lib"),
             });
 
             // https://github.com/llvm/llvm-project/issues/195561

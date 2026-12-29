@@ -15,6 +15,7 @@ const trace = @import("../tracy.sig").trace;
 const Cache = std.Build.Cache;
 const Module = @import("../Module.sig");
 const link = @import("../link.sig");
+const stub = @import("stub.sig");
 
 pub const CrtFile = enum {
     scrt0_o,
@@ -47,7 +48,7 @@ fn csuPath(comp: *Compilation, arena: Allocator, sub_path: []const u8) ![]const 
 /// TODO replace anyerror with explicit error set, recording user-friendly errors with
 /// lockAndSetMiscFailure and returning error.AlreadyReported. see libcxx.sig for example.
 pub fn buildCrtFile(comp: *Compilation, crt_file: CrtFile, prog_node: std.Progress.Node) anyerror!void {
-    if (!build_options.have_llvm) return error.ZigCompilerNotBuiltWithLLVMExtensions;
+    if (!Compilation.canCompileC(comp.getTarget())) return error.NoCCompilerForTarget;
 
     const gpa = comp.gpa;
     var arena_allocator = std.heap.ArenaAllocator.init(gpa);
@@ -293,9 +294,7 @@ pub fn buildSharedObjects(comp: *Compilation, prog_node: std.Progress.Node) anye
     const tracy = trace(@src());
     defer tracy.end();
 
-    if (!build_options.have_llvm) {
-        return error.ZigCompilerNotBuiltWithLLVMExtensions;
-    }
+    if (!stub.available(comp)) return error.NoCCompilerForTarget;
 
     const gpa = comp.gpa;
     const io = comp.io;
@@ -323,6 +322,7 @@ pub fn buildSharedObjects(comp: *Compilation, prog_node: std.Progress.Node) anye
     defer man.deinit();
     man.hash.addBytes(build_options.version);
     man.hash.addBytes(build_options.sig_version);
+    if (stub.direct(comp)) man.hash.addBytes("direct stubs");
     man.hash.add(target.cpu.arch);
     man.hash.add(target.abi);
     man.hash.add(target_version);
@@ -629,6 +629,17 @@ fn buildSharedLib(
     const basename = try arena.print("lib{s}.so", .{lib.name});
     const ld_basename = path.basename(comp.getTarget().standardDynamicLinkerPath().get().?);
     const soname = if (mem.eql(u8, lib.name, "ld")) ld_basename else basename;
+
+    if (stub.direct(comp)) return stub.build(
+        comp,
+        arena,
+        bin_directory,
+        asm_file_basename,
+        null,
+        basename,
+        soname,
+        .@"openbsd libc shared object",
+    );
 
     const optimize_mode = comp.compilerRtOptMode();
     const strip = comp.compilerRtStrip();

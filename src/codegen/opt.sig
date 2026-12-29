@@ -20,6 +20,7 @@ const Arm = @import("aarch64/opt.sig");
 const Riscv = @import("riscv64/opt.sig");
 const Arm32 = @import("arm/opt.sig");
 const X86_32 = @import("x86/opt.sig");
+const Bpf = @import("bpf/opt.sig");
 const log = std.log.scoped(.opt);
 
 const ir = opt.ir;
@@ -60,7 +61,7 @@ pub const Ctx = struct {
 
     /// What takes one or two instructions.
     pub const Can = bitpack struct {
-        /// Vectors of 16 bytes.
+        /// Vectors of 16 bytes in registers at all.
         vec: bool = true,
         /// Vectors of 32 bytes.
         wide: bool = false,
@@ -88,7 +89,7 @@ pub const Ctx = struct {
         /// functions are left to it.
         half: bool = false,
     };
-    pub const Arch = union(enum) { x86_64: X86.Abi, aarch64: *Arm.Abi, riscv64: Riscv.Abi, x86, arm: Arm32.Abi };
+    pub const Arch = union(enum) { x86_64: X86.Abi, aarch64: *Arm.Abi, riscv64: Riscv.Abi, x86, bpf: Bpf.Abi, arm: Arm32.Abi };
 
     fn typeOf(cx: *const Ctx, ref: Air.Inst.Ref) Type {
         return cx.air.typeOf(ref, &cx.pt.zcu.intern_pool);
@@ -264,6 +265,9 @@ pub fn wants(pt: Zcu.PerThread, mod: *const Module, func: *const InternPool.Key.
     return true;
 }
 
+/// Bytes of memory for each instruction there may be.
+const per_inst = 276;
+
 /// Runs `job.attempt(mem, insts)` with more memory until it is enough. Whether it worked.
 pub fn drive(cx: *const Ctx, func: *const InternPool.Key.Func, job: anytype) std.mem.Allocator.Error!bool {
     const zcu = cx.pt.zcu;
@@ -271,7 +275,7 @@ pub fn drive(cx: *const Ctx, func: *const InternPool.Key.Func, job: anytype) std
     var insts: u32 = @intCast(cx.air.instructions.len * 6 + 1000);
     if (zcu.inliner != null) insts += Inliner.max_growth;
     for (0..3) |_| {
-        const size = @as(usize, insts) * 260 + (1 << 16);
+        const size = @as(usize, insts) * per_inst + (1 << 16);
         const mem = try cx.gpa.alignedAlloc(u8, .@"16", size);
         defer cx.gpa.free(mem);
         job.attempt(mem, insts) catch |e| switch (e) {
@@ -321,6 +325,9 @@ pub fn start(cg: *const Ctx, s: *ir.Scratch, f: *ir.Func, insts: u32) Error!Buil
     }
     const airs = cg.air.instructions.len;
     f.* = try .init(s, .{ .insts = insts, .blocks = insts / 4, .extra = insts, .slots = insts / 4 });
+    // With and without debug information alike: it must not decide what fits.
+    f.places = try s.take(ir.Place, insts);
+    f.scopes = try s.take(ir.Scope, insts / 4);
     var b: Build = .{
         .cg = cg,
         .f = f,
@@ -353,6 +360,7 @@ fn speaks(cg: *const Ctx, cc: std.lang.CallingConvention.Tag) bool {
         // An ordinary function to a microcontroller: the processor itself saves registers.
         .arm_interrupt => cg.arch == .arm and cg.target.cpu.has(.arm, .mclass),
         .x86_sysv, .x86_win, .x86_mingw, .x86_stdcall, .x86_fastcall, .x86_thiscall, .x86_thiscall_mingw => cg.arch == .x86,
+        .bpf_std => cg.arch == .bpf,
         else => false,
     };
 }
@@ -377,11 +385,11 @@ pub const Inliner = struct {
         /// For the backend: `run` with what it knows.
         pub const Job = struct {
             in: *Inliner,
-            nav: InternPool.Nav.Index,
+            func: InternPool.Index,
             mem: []align(16) u8,
             insts: u32,
             pub fn run(x: Job, cx: *const Ctx) Error!void {
-                return x.in.keep(cx, x.nav, x.mem, x.insts);
+                return x.in.keep(cx, x.func, x.mem, x.insts);
             }
         };
     };
@@ -397,6 +405,8 @@ pub const Inliner = struct {
             gpa.free(k.*.body.blocks);
             gpa.free(k.*.body.extra);
             gpa.free(k.*.body.slots);
+            gpa.free(k.*.body.places);
+            gpa.free(k.*.body.scopes);
             gpa.free(k.*.syms);
             gpa.destroy(k.*);
         }
@@ -422,22 +432,23 @@ pub const Inliner = struct {
         defer liveness.deinit(gpa);
         const target = &mod.resolved_target.result;
         const insts: u32 = @intCast(air.instructions.len * 6 + 1000);
-        const mem = try gpa.alignedAlloc(u8, .@"16", @as(usize, insts) * 260 + (1 << 16));
+        const mem = try gpa.alignedAlloc(u8, .@"16", @as(usize, insts) * per_inst + (1 << 16));
         defer gpa.free(mem);
-        const x: Kept.Job = .{ .in = in, .nav = func.owner_nav, .mem = mem, .insts = insts };
+        const x: Kept.Job = .{ .in = in, .func = func_index, .mem = mem, .insts = insts };
         (switch (target.cpu.arch) {
             .x86_64 => X86.summarize(pt, func_index, air, liveness, x),
             .aarch64 => Arm.summarize(pt, func_index, air, liveness, x),
             .riscv64 => Riscv.summarize(pt, func_index, air, liveness, x),
             .arm, .thumb => Arm32.summarize(pt, func_index, air, liveness, x),
             .x86 => X86_32.summarize(pt, func_index, air, liveness, x),
+            .bpfel => Bpf.summarize(pt, func_index, air, liveness, x),
             else => return,
         }) catch |e| switch (e) {
             error.OutOfMemory => |y| return y,
             error.NoSpace, error.Unsupported => {},
         };
     }
-    pub fn keep(in: *Inliner, cg: *const Ctx, nav: InternPool.Nav.Index, mem: []align(16) u8, insts: u32) Error!void {
+    pub fn keep(in: *Inliner, cg: *const Ctx, func: InternPool.Index, mem: []align(16) u8, insts: u32) Error!void {
         const gpa = cg.gpa;
         var s: ir.Scratch = .{ .mem = mem };
         var f: ir.Func = undefined;
@@ -455,6 +466,10 @@ pub const Inliner = struct {
         errdefer gpa.free(x);
         const sl = try gpa.dupe(ir.Slot, f.slots[0..f.ns]);
         errdefer gpa.free(sl);
+        const pl = try gpa.dupe(ir.Place, f.places[0..f.np]);
+        errdefer gpa.free(pl);
+        const sc = try gpa.dupe(ir.Scope, f.scopes[0..f.nsc]);
+        errdefer gpa.free(sc);
         const sy = try gpa.dupe(Sym, b.syms[0..b.nsym]);
         errdefer gpa.free(sy);
         try opt.optimize(&f, &s, .{});
@@ -468,11 +483,19 @@ pub const Inliner = struct {
             };
         }
         if (cost > 120) return no("large");
-        k.* = .{ .body = .{ .insts = i, .blocks = bl, .extra = x, .slots = sl }, .syms = sy, .cost = cost, .call_align = b.call_align, .mod = cg.mod };
+        k.* = .{ .body = .{
+            .insts = i,
+            .blocks = bl,
+            .extra = x,
+            .slots = sl,
+            .func = if (cg.mod.strip) none else @backingInt(func),
+            .places = pl,
+            .scopes = sc,
+        }, .syms = sy, .cost = cost, .call_align = b.call_align, .mod = cg.mod };
         const io = cg.pt.zcu.comp.io;
         in.lock.lockUncancelable(io);
         defer in.lock.unlock(io);
-        try in.bodies.putNoClobber(gpa, nav, k);
+        try in.bodies.putNoClobber(gpa, cg.pt.zcu.funcInfo(func).owner_nav, k);
     }
 
     const Call = struct { v: V, depth: u8, again: u8 };
@@ -589,7 +612,11 @@ pub const Build = struct {
     f: *ir.Func,
     cur: B = 0,
     done: bool = false,
+    /// Where the source is now: `ir.Func.places`.
     loc: u32 = 0,
+    /// The function inlined by the front end that it is in: `ir.Func.scopes`.
+    scope: u32 = 0,
+    /// Those around it without a scope: they stand where they are called.
     inlined: u32 = 0,
     val: []u32,
     target: []Target,
@@ -912,7 +939,7 @@ pub const Build = struct {
             },
             else => .void,
         };
-        if (e == .void) return null;
+        if (e == .void or !b.cg.can.vec) return null;
         const size = @as(u64, e.size()) * ty.vectorLen(zcu);
         if (size != ty.abiSize(zcu)) return null;
         if (size == 32 and !b.cg.can.wide) return null;
@@ -1231,6 +1258,7 @@ pub const Build = struct {
             .riscv64 => |x| try x.convention(b, info, more, out),
             .arm => |x| try x.convention(b, info, more, out),
             .x86 => try X86_32.convention(b, info, more, call_, out),
+            .bpf => |x| if (more.len != 0) return no("variable arguments") else try x.convention(b, info, out),
         }
         if (info.cc == .auto and b.cg.pt.zcu.comp.config.any_error_tracing) {
             out.trace = b.cg.trace orelse return no("error return trace");
@@ -1272,6 +1300,8 @@ pub const Build = struct {
                 for (x, out, fl.ty[0..fl.n]) |v, *o, t| {
                     o.* = v;
                     if (extend and fl.n == 1 and (t == .i8 or t == .i16)) o.* = try b.resize(v, t, b.num(ty).signed, .i32);
+                    // Whole registers there.
+                    if (extend and fl.n == 1 and b.cg.arch == .bpf and t.size() < 8 and !t.isSse()) o.* = try b.resize(v, t, b.num(ty).signed, .i64);
                 }
                 return;
             }
@@ -1346,6 +1376,7 @@ pub const Build = struct {
             .riscv64 => |x| x.clobbers(),
             .arm => Arm32.clobbers(),
             .x86 => X86_32.clobbers(),
+            .bpf => Bpf.clobbers(),
         };
         const rty: Ty = if (ret.len == 0) .void else ret[0].ty;
         const v = try b.add(.{ .op = .call, .ty = rty, .a = reg, .aux = sym, .info = at });
@@ -1380,6 +1411,7 @@ pub const Build = struct {
             .riscv64 => Riscv.library(locs[0..vals.len]),
             .arm => Arm32.library(locs[0..vals.len]),
             .x86 => X86_32.library(b.cg.target, locs[0..vals.len]),
+            .bpf => Bpf.library(locs[0..vals.len]),
         };
         const ret = [2]Piece{ .{ .loc = ir.Loc.gp(c.first), .off = 0, .ty = b.ptr }, .{ .loc = ir.Loc.gp(c.second), .off = 8, .ty = b.ptr } };
         return b.emitCall(c.cc, id, none, vals, locs[0..vals.len], c.stack, ret[0..if (two) 2 else 1]);
@@ -1409,6 +1441,7 @@ pub const Build = struct {
             }
             return s;
         }
+        if (b.cg.arch == .bpf) return no("thread-local variable");
         // The linker finds the variable with rax and rdi, or by a call of the system's convention.
         const id = b.f.insts[s].aux;
         b.f.remove(s);
@@ -1538,6 +1571,11 @@ pub const Build = struct {
                     .@"extern" => |x| x.owner_nav,
                     else => break :known,
                 };
+                if (cg.arch == .bpf) {
+                    var cv: Conv = undefined;
+                    try b.convention(info, &.{}, true, &cv);
+                    try Bpf.check(cg, nav, &cv);
+                }
                 const s = try b.symbol(.{ .nav = nav }, 0);
                 sym = b.f.insts[s].aux;
                 b.f.remove(s);
@@ -3963,8 +4001,15 @@ pub const Build = struct {
             },
             .dbg_inline_block => {
                 const x = cg.air.unwrapDbgBlock(i);
-                b.inlined += 1;
-                defer b.inlined -= 1;
+                const loc = b.loc;
+                const scope = b.scope;
+                const inner = if (cg.mod.strip or b.inlined > 0) null else b.f.newScope(.{ .parent = scope, .loc = loc, .func = @backingInt(x.func) });
+                if (inner) |to| b.scope = to else b.inlined += 1;
+                defer {
+                    if (inner == null) b.inlined -= 1;
+                    b.scope = scope;
+                    b.loc = loc;
+                }
                 try b.block(i, x.ty, x.body);
             },
             .loop => {
@@ -4223,7 +4268,8 @@ pub const Build = struct {
                 try b.set(i, &.{try b.plus(at, @intCast(codegen.errUnionPayloadOffset(p, zcu)))});
             },
             .dbg_stmt => if (b.inlined == 0) {
-                b.loc = ((@as(u32, @min(data.dbg_stmt.line, (1 << 20) - 2)) + 1) << 12) | @min(data.dbg_stmt.column, 4095);
+                const at: ir.Place = .{ .line = data.dbg_stmt.line, .column = data.dbg_stmt.column, .scope = b.scope };
+                if (b.loc == 0 or !std.meta.eql(b.f.places[b.loc - 1], at)) b.loc = b.f.newPlace(at) orelse b.loc;
             },
             .dbg_empty_stmt, .prefetch => {},
             .dbg_var_ptr, .dbg_var_val, .dbg_arg_inline => try b.nameVar(tag, data.pl_op.operand, @fromBackingInt(@intCast(data.pl_op.payload))),

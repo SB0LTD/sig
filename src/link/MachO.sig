@@ -1622,14 +1622,20 @@ fn initSyntheticSections(self: *MachO) !void {
                     });
                 }
             } else if (eatPrefix(name, "section$start$")) |actual_name| {
-                const sep = mem.findScalar(u8, actual_name, '$').?; // TODO error rather than a panic
+                const sep = mem.findScalar(u8, actual_name, '$') orelse {
+                    self.base.comp.link_diags.addError("symbol '{s}' has no section name: expected SEGMENT$SECTION", .{name});
+                    continue;
+                };
                 const segname = actual_name[0..sep]; // TODO check segname is valid
                 const sectname = actual_name[sep + 1 ..]; // TODO check sectname is valid
                 if (self.getSectionByName(segname, sectname) == null) {
                     _ = try self.addSection(segname, sectname, .{});
                 }
             } else if (eatPrefix(name, "section$end$")) |actual_name| {
-                const sep = mem.findScalar(u8, actual_name, '$').?; // TODO error rather than a panic
+                const sep = mem.findScalar(u8, actual_name, '$') orelse {
+                    self.base.comp.link_diags.addError("symbol '{s}' has no section name: expected SEGMENT$SECTION", .{name});
+                    continue;
+                };
                 const segname = actual_name[0..sep]; // TODO check segname is valid
                 const sectname = actual_name[sep + 1 ..]; // TODO check sectname is valid
                 if (self.getSectionByName(segname, sectname) == null) {
@@ -1650,16 +1656,16 @@ fn getSegmentProt(segname: []const u8) macho.vm_prot_t {
 fn getSegmentRank(segname: []const u8) u8 {
     if (mem.eql(u8, segname, "__PAGEZERO")) return 0x0;
     if (mem.eql(u8, segname, "__LINKEDIT")) return 0xf;
-    // By address, see `initMetadata`: dyld wants the load commands in this order.
-    if (mem.eql(u8, segname, "__TEXT_ZIG")) return 0xa;
+    // The code of the `ZigObject` comes right behind the rest of the code (and the stubs), so that
+    // calls between them stay in reach however much data the program has.
+    if (mem.eql(u8, segname, "__TEXT_ZIG")) return 0x2;
     if (mem.eql(u8, segname, "__CONST_ZIG")) return 0xb;
     if (mem.eql(u8, segname, "__DATA_ZIG")) return 0xc;
     if (mem.eql(u8, segname, "__BSS_ZIG")) return 0xd;
-    if (mem.find(u8, segname, "ZIG")) |_| return 0xe;
     if (mem.startsWith(u8, segname, "__TEXT")) return 0x1;
-    if (mem.startsWith(u8, segname, "__DATA_CONST")) return 0x2;
-    if (mem.startsWith(u8, segname, "__DATA")) return 0x3;
-    return 0x4;
+    if (mem.startsWith(u8, segname, "__DATA_CONST")) return 0x3;
+    if (mem.startsWith(u8, segname, "__DATA")) return 0x4;
+    return 0x5;
 }
 
 fn segmentLessThan(ctx: void, lhs: []const u8, rhs: []const u8) bool {
@@ -1748,6 +1754,7 @@ pub fn sortSections(self: *MachO) !void {
     }
 
     for (&[_]*?u8{
+        &self.text_sect_index,
         &self.data_sect_index,
         &self.got_sect_index,
         &self.zig_text_sect_index,
@@ -1864,6 +1871,8 @@ fn calcSectionSizes(self: *MachO) !void {
                 createThunksWorker(self, @as(u8, @intCast(i)));
             }
         }
+
+        if (self.requiresThunks()) try self.createZigThunk();
 
         // At this point, we can also calculate most of the symtab and data-in-code linkedit section sizes
         if (self.getZigObject()) |zo| {
@@ -2111,17 +2120,55 @@ fn allocateSections(self: *MachO) !void {
 
     const page_size = self.getPageSize();
     const slice = self.sections.slice();
-    const last_index = for (0..slice.items(.header).len) |i| {
-        if (self.isZigSection(@intCast(i))) break i;
-    } else slice.items(.header).len;
 
-    for (slice.items(.header)[0..last_index], slice.items(.segment_id)[0..last_index]) |*header, curr_seg_id| {
+    // The offset of a thread-local variable counts from the start of the first of these sections,
+    // and dyld aligns only that start: every one of them must keep the strictest alignment.
+    {
+        var tls_align: u32 = 0;
+        for (slice.items(.header)) |header| {
+            if (isThreadLocalSection(header)) tls_align = @max(tls_align, header.@"align");
+        }
+        for (slice.items(.header)) |*header| {
+            if (isThreadLocalSection(header.*)) header.@"align" = tls_align;
+        }
+    }
+
+    // dyld wants the segments in the same order in the file as in memory. The sections are sorted
+    // by segment already, so that each segment simply follows the one before it. The addresses of
+    // the segments of the `ZigObject` are free to change up to this point, since everything that
+    // refers to them is a relocation; their contents however are in the file by now.
+    for (
+        slice.items(.header),
+        slice.items(.segment_id),
+        0..,
+    ) |*header, curr_seg_id, sect_id| {
+        const alignment = try self.alignPow(header.@"align");
+
+        if (self.isZigSection(@intCast(sect_id))) {
+            // The only section of its segment.
+            const seg = &self.segments.items[curr_seg_id];
+            vmaddr = mem.alignForward(u64, vmaddr, @max(page_size, alignment));
+            header.addr = vmaddr;
+            seg.vmaddr = vmaddr;
+            seg.vmsize = header.size;
+            vmaddr += header.size;
+
+            if (!header.isZerofill()) {
+                fileoff = mem.alignForward(u32, fileoff, page_size);
+                if (header.offset < fileoff) try self.moveZigSectionToEnd(header, fileoff);
+                seg.fileoff = header.offset;
+                seg.filesize = header.size;
+                fileoff = try self.cast(u32, header.offset + header.size);
+            }
+
+            prev_seg_id = curr_seg_id;
+            continue;
+        }
+
         if (prev_seg_id != curr_seg_id) {
             vmaddr = mem.alignForward(u64, vmaddr, page_size);
             fileoff = mem.alignForward(u32, fileoff, page_size);
         }
-
-        const alignment = try self.alignPow(header.@"align");
 
         vmaddr = mem.alignForward(u64, vmaddr, alignment);
         header.addr = vmaddr;
@@ -2130,51 +2177,46 @@ fn allocateSections(self: *MachO) !void {
         if (!header.isZerofill()) {
             fileoff = mem.alignForward(u32, fileoff, alignment);
             header.offset = fileoff;
-            fileoff += @intCast(header.size);
+            fileoff = try self.cast(u32, @as(u64, fileoff) + header.size);
         }
 
         prev_seg_id = curr_seg_id;
     }
+}
 
-    // dyld wants the segments in the same order in the file as in memory. The ones of the
-    // `ZigObject` grew wherever there was space: move those that come too early to the end.
-    fileoff = mem.alignForward(u32, fileoff, page_size);
-    for (slice.items(.header)[last_index..], slice.items(.segment_id)[last_index..]) |*header, seg_id| {
-        if (header.isZerofill()) continue;
-        if (header.offset < fileoff) {
-            const existing_size = header.size;
+fn isThreadLocalSection(header: macho.section_64) bool {
+    return switch (header.type()) {
+        macho.S_THREAD_LOCAL_REGULAR, macho.S_THREAD_LOCAL_ZEROFILL => true,
+        else => false,
+    };
+}
 
-            // Must move the entire section.
-            var end: u64 = fileoff;
-            for (slice.items(.header)) |other| {
-                if (!other.isZerofill()) end = @max(end, other.offset + other.size);
-            }
-            for (self.segments.items) |seg| end = @max(end, seg.fileoff + seg.filesize);
-            const new_offset = try self.cast(u32, mem.alignForward(u64, end, page_size));
-            try self.base.file.?.setLength(self.base.comp.io, new_offset + existing_size);
-
-            log.debug("moving '{s},{s}' from 0x{x} to 0x{x}", .{
-                header.segName(),
-                header.sectName(),
-                header.offset,
-                new_offset,
-            });
-
-            try self.copyRangeAllZeroOut(header.offset, new_offset, existing_size);
-
-            header.offset = new_offset;
-            self.segments.items[seg_id].fileoff = new_offset;
-        }
-        fileoff = try self.cast(u32, mem.alignForward(u64, header.offset + header.size, page_size));
+/// A section of the `ZigObject` grew wherever there was space in the file. Moves one that comes
+/// before `min_offset` behind everything that has a place already.
+fn moveZigSectionToEnd(self: *MachO, header: *macho.section_64, min_offset: u32) !void {
+    var end: u64 = min_offset;
+    for (self.sections.items(.header)) |other| {
+        if (!other.isZerofill()) end = @max(end, other.offset + other.size);
     }
+    for (self.segments.items) |seg| end = @max(end, seg.fileoff + seg.filesize);
+    const new_offset = try self.cast(u32, mem.alignForward(u64, end, self.getPageSize()));
+    try self.base.file.?.setLength(self.base.comp.io, new_offset + header.size);
+
+    log.debug("moving '{s},{s}' from 0x{x} to 0x{x}", .{
+        header.segName(),
+        header.sectName(),
+        header.offset,
+        new_offset,
+    });
+
+    try self.copyRangeAllZeroOut(header.offset, new_offset, header.size);
+    header.offset = new_offset;
 }
 
 /// We allocate segments in a separate step to also consider segments that have no sections.
+/// The segments of the `ZigObject` have their place already, see `allocateSections`.
 fn allocateSegments(self: *MachO) void {
     const first_index = if (self.pagezero_seg_index) |index| index + 1 else 0;
-    const last_index = for (0..self.segments.items.len) |i| {
-        if (self.isZigSegment(@intCast(i))) break i;
-    } else self.segments.items.len;
 
     var vmaddr: u64 = if (self.pagezero_seg_index) |index|
         self.segments.items[index].vmaddr + self.segments.items[index].vmsize
@@ -2186,9 +2228,17 @@ fn allocateSegments(self: *MachO) void {
     const slice = self.sections.slice();
 
     var next_sect_id: u8 = 0;
-    for (self.segments.items[first_index..last_index], first_index..last_index) |*seg, seg_id| {
-        seg.vmaddr = vmaddr;
-        seg.fileoff = fileoff;
+    for (self.segments.items[first_index..], first_index..) |*seg, seg_id| {
+        if (!self.isZigSegment(@intCast(seg_id))) {
+            seg.vmaddr = vmaddr;
+            seg.fileoff = fileoff;
+        }
+
+        // The header and the load commands are part of __TEXT, even when it has no sections.
+        if (seg_id == self.text_seg_index.?) {
+            vmaddr += self.header_size.?;
+            fileoff += self.header_size.?;
+        }
 
         while (next_sect_id < slice.items(.header).len) : (next_sect_id += 1) {
             const header = slice.items(.header)[next_sect_id];
@@ -2202,8 +2252,10 @@ fn allocateSegments(self: *MachO) void {
             }
         }
 
-        seg.vmsize = vmaddr - seg.vmaddr;
-        seg.filesize = fileoff - seg.fileoff;
+        if (!self.isZigSegment(@intCast(seg_id))) {
+            seg.vmsize = vmaddr - seg.vmaddr;
+            seg.filesize = fileoff - seg.fileoff;
+        }
 
         vmaddr = mem.alignForward(u64, vmaddr, page_size);
         fileoff = mem.alignForward(u64, fileoff, page_size);
@@ -2237,7 +2289,7 @@ fn allocateSyntheticSymbols(self: *MachO) void {
                 }
             } else if (mem.startsWith(u8, name, "section$start$")) {
                 const actual_name = name["section$start$".len..];
-                const sep = mem.findScalar(u8, actual_name, '$').?; // TODO error rather than a panic
+                const sep = mem.findScalar(u8, actual_name, '$') orelse continue; // already reported
                 const segname = actual_name[0..sep];
                 const sectname = actual_name[sep + 1 ..];
                 if (self.getSectionByName(segname, sectname)) |sect_id| {
@@ -2247,7 +2299,7 @@ fn allocateSyntheticSymbols(self: *MachO) void {
                 }
             } else if (mem.startsWith(u8, name, "section$end$")) {
                 const actual_name = name["section$end$".len..];
-                const sep = mem.findScalar(u8, actual_name, '$').?; // TODO error rather than a panic
+                const sep = mem.findScalar(u8, actual_name, '$') orelse continue; // already reported
                 const segname = actual_name[0..sep];
                 const sectname = actual_name[sep + 1 ..];
                 if (self.getSectionByName(segname, sectname)) |sect_id| {
@@ -2446,8 +2498,18 @@ fn writeThunkWorker(self: *MachO, thunk: Thunk) void {
 
     const doWork = struct {
         fn doWork(th: Thunk, buffer: []u8, macho_file: *MachO) !void {
-            const off = try macho_file.cast(usize, th.value);
             const size = th.size();
+            if (macho_file.isZigSection(th.out_n_sect)) {
+                // The contents of these are in the file only.
+                const gpa = macho_file.base.comp.gpa;
+                const code = try gpa.alloc(u8, size);
+                defer gpa.free(code);
+                var stream: Writer = .fixed(code);
+                try th.write(macho_file, &stream);
+                const header = macho_file.sections.items(.header)[th.out_n_sect];
+                return macho_file.pwriteAll(code, header.offset + th.value);
+            }
+            const off = try macho_file.cast(usize, th.value);
             var stream: Writer = .fixed(buffer[off..][0..size]);
             try th.write(macho_file, &stream);
         }
@@ -2997,7 +3059,7 @@ pub fn updateExports(
 }
 
 pub fn freeNav(self: *MachO, nav: InternPool.Nav.Index) void {
-    return self.getZigObject().?.freeNav(nav);
+    return self.getZigObject().?.freeNav(self, nav);
 }
 
 pub fn navSymbol(self: *MachO, nav: InternPool.Nav.Index) link.Error!link.File.SymbolId {
@@ -3226,18 +3288,13 @@ fn initMetadata(self: *MachO, options: InitMetadataOptions) !void {
     const io = comp.io;
 
     if (!self.base.isRelocatable()) {
-        const base_vmaddr = blk: {
-            const pagezero_size = self.pagezero_size orelse default_pagezero_size;
-            break :blk mem.alignBackward(u64, pagezero_size, self.getPageSize());
-        };
-
+        // `allocateSections` assigns the addresses of these segments once their sizes are final.
         {
             const filesize = options.program_code_size_hint;
             const off = try self.findFreeSpace(filesize, self.getPageSize());
             self.zig_text_seg_index = try self.addSegment("__TEXT_ZIG", .{
                 .fileoff = off,
                 .filesize = filesize,
-                .vmaddr = base_vmaddr + 0x4000000,
                 .vmsize = filesize,
                 .prot = .{ .READ = true, .EXEC = true },
             });
@@ -3249,7 +3306,6 @@ fn initMetadata(self: *MachO, options: InitMetadataOptions) !void {
             self.zig_const_seg_index = try self.addSegment("__CONST_ZIG", .{
                 .fileoff = off,
                 .filesize = filesize,
-                .vmaddr = base_vmaddr + 0xc000000,
                 .vmsize = filesize,
                 .prot = .{ .READ = true, .WRITE = true },
             });
@@ -3261,7 +3317,6 @@ fn initMetadata(self: *MachO, options: InitMetadataOptions) !void {
             self.zig_data_seg_index = try self.addSegment("__DATA_ZIG", .{
                 .fileoff = off,
                 .filesize = filesize,
-                .vmaddr = base_vmaddr + 0x10000000,
                 .vmsize = filesize,
                 .prot = .{ .READ = true, .WRITE = true },
             });
@@ -3270,7 +3325,6 @@ fn initMetadata(self: *MachO, options: InitMetadataOptions) !void {
         {
             const memsize: u64 = 1024;
             self.zig_bss_seg_index = try self.addSegment("__BSS_ZIG", .{
-                .vmaddr = base_vmaddr + 0x14000000,
                 .vmsize = memsize,
                 .prot = .{ .READ = true, .WRITE = true },
             });
@@ -3397,7 +3451,6 @@ pub fn growSection(self: *MachO, sect_index: u8, needed_size: u64) !void {
 }
 
 fn growSectionNonRelocatable(self: *MachO, sect_index: u8, needed_size: u64) !void {
-    const diags = &self.base.comp.link_diags;
     const sect = &self.sections.items(.header)[sect_index];
 
     const seg_id = self.sections.items(.segment_id)[sect_index];
@@ -3434,17 +3487,7 @@ fn growSectionNonRelocatable(self: *MachO, sect_index: u8, needed_size: u64) !vo
     sect.size = needed_size;
     seg.fileoff = sect.offset;
 
-    const mem_capacity = self.allocatedSizeVirtual(seg.vmaddr);
-    if (needed_size > mem_capacity) {
-        var err = try diags.addErrorWithNotes(2);
-        try err.addMsg("fatal linker error: cannot expand segment seg({d})({s}) in virtual memory", .{
-            seg_id,
-            seg.segName(),
-        });
-        err.addNote("TODO: emit relocations to memory locations in self-hosted backends", .{});
-        err.addNote("as a workaround, try increasing pre-allocated virtual memory of each segment", .{});
-    }
-
+    // `allocateSections` gives the segment its address once all sizes are final.
     seg.vmsize = needed_size;
 }
 
@@ -3589,6 +3632,9 @@ pub fn isDebugSection(self: MachO, sect_id: u8) bool {
         self.debug_str_sect_index,
         self.debug_aranges_sect_index,
         self.debug_line_sect_index,
+        self.debug_line_str_sect_index,
+        self.debug_loclists_sect_index,
+        self.debug_rnglists_sect_index,
     }) |maybe_index| {
         if (maybe_index) |index| {
             if (index == sect_id) return true;
@@ -5142,10 +5188,60 @@ fn createThunks(macho_file: *MachO, sect_id: u8) !void {
 
         // Scan relocs in the group and create trampolines for any unreachable callsite
         try scanThunkRelocs(thunk_index, gpa, atoms[start..i], macho_file);
-        thunk.value = advanceSection(header, thunk.size(), .@"4");
+        thunk.value = advanceSection(header, thunk.size(), Thunk.alignment);
 
         log.debug("thunk({d}) : {f}", .{ thunk_index, thunk.fmt(macho_file) });
     }
+}
+
+/// The code of the `ZigObject` has its place in the file already, and gets one thunk at its end when
+/// the program is so large that some of its calls may be out of reach.
+fn createZigThunk(macho_file: *MachO) !void {
+    const zo = macho_file.getZigObject() orelse return;
+    const sect_id = macho_file.zig_text_sect_index.?;
+
+    // Not all sections have their final size yet: be generous. A superfluous thunk does not hurt.
+    var span: u64 = 0;
+    for (macho_file.sections.items(.header)) |header| {
+        if (mem.startsWith(u8, header.segName(), "__TEXT")) span += header.size + macho_file.getPageSize();
+    }
+    // Three instructions each for the stub and its helper.
+    span += macho_file.stubs.symbols.items.len * 24;
+    span += macho_file.objc_stubs.size(macho_file);
+    if (span + span / 2 < max_allowed_distance) return;
+
+    const gpa = macho_file.base.comp.gpa;
+    const thunk_index = try macho_file.addThunk();
+    const thunk = macho_file.getThunk(thunk_index);
+    thunk.out_n_sect = sect_id;
+    thunk.value = mem.alignForward(
+        u64,
+        macho_file.sections.items(.header)[sect_id].size,
+        Thunk.alignment.toByteUnits().?,
+    );
+    try macho_file.sections.items(.thunks)[sect_id].append(gpa, thunk_index);
+
+    for (zo.getAtoms()) |atom_index| {
+        const atom = zo.getAtom(atom_index) orelse continue;
+        if (!atom.isAlive() or atom.out_n_sect != sect_id) continue;
+        for (atom.getRelocs(macho_file)) |rel| {
+            if (rel.type != .branch) continue;
+            if (isReachable(atom, rel, macho_file)) continue;
+            try thunk.symbols.put(gpa, rel.getTargetSymbolRef(atom.*, macho_file), {});
+
+            const source = atom.value + rel.offset;
+            if (thunk.value + thunk.size() - source > max_distance)
+                return macho_file.base.comp.link_diags.fail(
+                    "the code of the program is too large for its calls: they reach {d} MiB, the code has {d} MiB",
+                    .{ max_distance / (1024 * 1024), thunk.value / (1024 * 1024) },
+                );
+        }
+        atom.addExtra(.{ .thunk = thunk_index }, macho_file);
+    }
+
+    if (thunk.size() > 0) macho_file.growSection(sect_id, thunk.value + thunk.size()) catch |err|
+        return macho_file.base.comp.link_diags.fail("failed to make space for a thunk: {t}", .{err});
+    log.debug("thunk({d}) : {f}", .{ thunk_index, thunk.fmt(macho_file) });
 }
 
 fn advanceSection(sect: *macho.section_64, adv_size: u64, alignment: Atom.Alignment) u64 {
@@ -5309,3 +5405,10 @@ const Value = @import("../Value.sig");
 const UnwindInfo = @import("MachO/UnwindInfo.sig");
 const WeakBind = bind.WeakBind;
 const ZigObject = @import("MachO/ZigObject.sig");
+
+test {
+    _ = @import("MachO/section_spec.sig");
+    _ = @import("MachO/dyld_info/Rebase.sig");
+    _ = @import("MachO/dyld_info/Trie.sig");
+    _ = @import("MachO/dyld_info/bind.sig");
+}

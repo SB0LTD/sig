@@ -194,7 +194,7 @@ pub fn gotPltAddress(symbol: Symbol, elf_file: *Elf) i64 {
     if (!symbol.flags.has_plt) return 0;
     const extras = symbol.extra(elf_file);
     const shdr = elf_file.sections.items(.shdr)[elf_file.section_indexes.got_plt.?];
-    return @intCast(shdr.addr + extras.plt * 8 + GotPltSection.preamble_size);
+    return @intCast(shdr.addr + extras.plt * elf_file.ptrWidthBytes() + GotPltSection.preambleSize(elf_file));
 }
 
 pub fn copyRelAddress(symbol: Symbol, elf_file: *Elf) i64 {
@@ -296,7 +296,7 @@ pub fn setOutputSym(symbol: Symbol, elf_file: *Elf, out: *elf.Elf64.Sym) void {
         if (symbol.mergeSubsection(elf_file)) |msub| break :blk @intCast(msub.mergeSection(elf_file).output_section_index);
         if (symbol.atom(elf_file) == null and file_ptr != .linker_defined) break :blk elf.SHN_ABS;
         break :blk @intCast(symbol.outputShndx(elf_file) orelse
-            if (symbol.flags.is_absolute) elf.SHN_ABS else elf.SHN_UNDEF);
+            if (symbol.flags.is_absolute) @as(u32, elf.SHN_ABS) else elf.SHN_UNDEF);
     };
     const st_value = blk: {
         if (symbol.flags.has_copy_rel) break :blk symbol.address(.{}, elf_file);

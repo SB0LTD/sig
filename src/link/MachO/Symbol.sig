@@ -248,11 +248,11 @@ pub fn setOutputSym(symbol: Symbol, macho_file: *MachO, out: *macho.nlist_64) vo
             else => {},
         }
     } else if (symbol.flags.@"export") {
-        assert(symbol.visibility == .global);
         out.n_type = .{ .bits = .{
             .ext = true,
             .type = if (symbol.flags.abs) .abs else .sect,
-            .pext = false,
+            // Only in relocatable files; elsewhere these are local symbols.
+            .pext = symbol.visibility == .hidden,
             .is_stab = 0,
         } };
         out.n_sect = if (symbol.flags.abs) 0 else @intCast(symbol.getOutputSectionIndex(macho_file) + 1);
