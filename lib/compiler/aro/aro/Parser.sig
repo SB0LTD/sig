@@ -6265,6 +6265,17 @@ const CallExpr = union(enum) {
                     .__builtin_mul_overflow,
                     .__builtin_isnan,
                     .__builtin_sub_overflow,
+                    .__builtin_isfinite,
+                    .__builtin_isnormal,
+                    .__builtin_issubnormal,
+                    .__builtin_issignaling,
+                    .__builtin_iszero,
+                    .__builtin_signbit,
+                    .__builtin_fpclassify,
+                    .__builtin_classify_type,
+                    .__builtin_clzg,
+                    .__builtin_ctzg,
+                    .__builtin_popcountg,
                     => false,
                     else => true,
                 },
@@ -6571,10 +6582,6 @@ const CallExpr = union(enum) {
 
                 .__atomic_exchange_n,
                 .__c11_atomic_exchange,
-                => {
-                    const second_param = args[1].qt(&p.tree);
-                    return second_param;
-                },
 
                 .__sync_fetch_and_add,
                 .__sync_fetch_and_and,
@@ -6594,9 +6601,11 @@ const CallExpr = union(enum) {
                 .__sync_lock_test_and_set,
                 .__sync_val_compare_and_swap,
                 => {
+                    // The value argument may have been promoted: the object decides.
                     if (args.len < 2) return .invalid;
-                    const second_param = args[1].qt(&p.tree);
-                    return second_param;
+                    const pointer = args[0].qt(&p.tree).get(p.comp, .pointer) orelse return .invalid;
+                    const object = pointer.child.unqualified();
+                    return if (object.get(p.comp, .atomic)) |atomic| atomic.unqualified() else object;
                 },
                 .__builtin_complex => {
                     const last_param = args[args.len - 1].qt(&p.tree);
@@ -6605,16 +6614,12 @@ const CallExpr = union(enum) {
                 },
                 .__atomic_compare_exchange,
                 .__atomic_compare_exchange_n,
+                .__c11_atomic_compare_exchange_strong,
+                .__c11_atomic_compare_exchange_weak,
                 .__c11_atomic_is_lock_free,
                 .__sync_bool_compare_and_swap,
                 => .bool,
 
-                .__c11_atomic_compare_exchange_strong,
-                .__c11_atomic_compare_exchange_weak,
-                => {
-                    const third_param = args[2].qt(&p.tree);
-                    return third_param;
-                },
 
                 .__builtin_elementwise_abs,
                 .__builtin_elementwise_bitreverse,
@@ -6683,7 +6688,8 @@ const CallExpr = union(enum) {
                     const first_param = args[0].qt(&p.tree);
                     if (first_param.isInvalid()) return .invalid;
                     if (!first_param.isPointer(p.comp)) return .invalid;
-                    return first_param.childType(p.comp);
+                    const object = first_param.childType(p.comp).unqualified();
+                    return if (object.get(p.comp, .atomic)) |atomic| atomic.unqualified() else object;
                 },
                 else => func_ty.return_type,
             },
