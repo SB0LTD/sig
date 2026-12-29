@@ -45,6 +45,8 @@ funcs: std.array_hash_map.Auto(InternPool.Nav.Index, Func) = .empty,
 complete: std.array_hash_map.Auto(InternPool.Index, void) = .empty,
 inputs: std.ArrayList(Input) = .empty,
 wip: WipFunc = .{ .gpa = undefined },
+/// What the last flush made of types. The next one adds to it.
+kept: ?*Types = null,
 
 /// A function that is in the output.
 const Func = struct {
@@ -92,6 +94,8 @@ pub const Loc = union(enum) {
 const Input = struct {
     object: Coff.InputObject.Index,
     sections: std.ArrayList(Section),
+    /// The indices of its types in `kept`.
+    map: ?[]const u32 = null,
 
     const Section = struct { types: bool, data: []u8, fixes: []const Fix };
     const Fix = struct { offset: u32, symbol: Coff.Symbol.Index, kind: enum { offset, section } };
@@ -119,6 +123,7 @@ pub fn deinit(codeview: *CodeView) void {
     }
     codeview.inputs.deinit(gpa);
     codeview.wip.deinit();
+    if (have_pdb) codeview.dropTypes();
 }
 
 pub fn updateContainerType(codeview: *CodeView, ty: InternPool.Index, success: bool) Allocator.Error!void {
@@ -126,7 +131,124 @@ pub fn updateContainerType(codeview: *CodeView, ty: InternPool.Index, success: b
         try codeview.complete.put(codeview.gpa, ty, {})
     else
         _ = codeview.complete.swapRemove(ty);
+    if (have_pdb) if (codeview.kept) |kept| {
+        if (kept.asked.contains(ty)) kept.stale = true;
+    };
 }
+
+fn dropTypes(codeview: *CodeView) void {
+    const kept = codeview.kept orelse return;
+    codeview.kept = null;
+    for (codeview.inputs.items) |*input| input.map = null;
+    kept.deinit();
+    codeview.gpa.destroy(kept);
+}
+/// The types of the last flush if they still say the truth, or none.
+fn keptTypes(codeview: *CodeView, zcu: ?*Zcu) Allocator.Error!*Types {
+    if (codeview.kept) |kept| {
+        if (kept.usable(zcu)) return kept;
+        codeview.dropTypes();
+    }
+    const gpa = codeview.gpa;
+    const kept = try gpa.create(Types);
+    errdefer gpa.destroy(kept);
+    kept.* = try .init(gpa);
+    codeview.kept = kept;
+    return kept;
+}
+
+/// The records about types, and which type each is about.
+const Types = struct {
+    gpa: Allocator,
+    /// For names and the maps of object files.
+    arena: std.heap.ArenaAllocator,
+    table: pdb.Table,
+    ids: pdb.Table,
+    /// The index that stands for a type wherever it is used.
+    map: std.array_hash_map.Auto(InternPool.Index, u32) = .empty,
+    /// The records with a type's fields.
+    definitions: std.array_hash_map.Auto(InternPool.Index, Definition) = .empty,
+    /// Types that need a definition still. Empty after a flush.
+    pending: std.ArrayList(InternPool.Index) = .empty,
+    names: std.array_hash_map.String(InternPool.Index) = .empty,
+
+    // What the records depend on.
+
+    /// Structs, unions and enums whose layout, or lack of one, went into a record.
+    asked: std.array_hash_map.Auto(InternPool.Index, void) = .empty,
+    /// The error sets of functions that infer theirs.
+    inferred: std.array_hash_map.Auto(InternPool.Index, InternPool.Index) = .empty,
+    /// The number of names in `anyerror`.
+    errors: usize = 0,
+
+    /// The size of both tables after the first flush. What is not used any more stays in them, so
+    /// they are made anew when they have grown much.
+    fresh: ?usize = null,
+    /// Something has changed, or a flush did not reach its end.
+    stale: bool = false,
+    /// `asked` is not complete.
+    missed: bool = false,
+    /// Two types had the same name.
+    clash: bool = false,
+
+    const Definition = struct { index: u32, name: []const u8 };
+
+    fn init(gpa: Allocator) Allocator.Error!Types {
+        const table = try newTable(gpa, 1 << 20, 1 << 14);
+        errdefer freeTable(gpa, table);
+        const ids = try newTable(gpa, 1 << 18, 1 << 12);
+        return .{ .gpa = gpa, .arena = .init(gpa), .table = table, .ids = ids };
+    }
+    fn deinit(kept: *Types) void {
+        const gpa = kept.gpa;
+        freeTable(gpa, kept.table);
+        freeTable(gpa, kept.ids);
+        kept.map.deinit(gpa);
+        kept.definitions.deinit(gpa);
+        kept.pending.deinit(gpa);
+        kept.names.deinit(gpa);
+        kept.asked.deinit(gpa);
+        kept.inferred.deinit(gpa);
+        kept.arena.deinit();
+    }
+    fn newTable(gpa: Allocator, size: usize, count: usize) Allocator.Error!pdb.Table {
+        const bytes = try gpa.alloc(u8, size);
+        errdefer gpa.free(bytes);
+        const starts = try gpa.alloc(u32, count);
+        errdefer gpa.free(starts);
+        const hashes = try gpa.alloc(u32, count);
+        errdefer gpa.free(hashes);
+        return .init(bytes, starts, hashes, try gpa.alloc(u32, 2 * count));
+    }
+    fn freeTable(gpa: Allocator, table: pdb.Table) void {
+        gpa.free(table.bytes);
+        gpa.free(table.starts);
+        gpa.free(table.hashes);
+        gpa.free(table.slots);
+    }
+
+    fn usedBytes(kept: *const Types) usize {
+        return kept.table.n + kept.ids.n;
+    }
+    fn usable(kept: *const Types, opt_zcu: ?*Zcu) bool {
+        if (kept.stale) return false;
+        const fresh = kept.fresh orelse return false;
+        if (kept.usedBytes() > 2 * fresh + (1 << 20)) return false;
+        const zcu = opt_zcu orelse return true;
+        const ip = &zcu.intern_pool;
+        if (kept.errors != ip.global_error_set.getNamesFromMainThread().len) return false;
+        for (kept.inferred.keys(), kept.inferred.values()) |func, resolved| {
+            if (ip.funcIesResolvedUnordered(func) != resolved) return false;
+        }
+        return true;
+    }
+    /// The flush has used all of it without an error.
+    fn done(kept: *Types, opt_zcu: ?*Zcu) void {
+        if (opt_zcu) |zcu| kept.errors = zcu.intern_pool.global_error_set.getNamesFromMainThread().len;
+        if (kept.fresh == null) kept.fresh = kept.usedBytes();
+        kept.stale = kept.missed;
+    }
+};
 
 // ── What backends call ──
 
@@ -403,17 +525,27 @@ fn finishImage(codeview: *CodeView, coff: *Coff, arena: Allocator) WriteError!vo
     const comp = coff.base.comp;
     var b: Builder = try .init(codeview, coff, arena, .image);
     defer b.deinit();
-    try b.program();
+    try b.ownProgram();
     try b.mergeInputs();
     const guid = try b.identity();
-    const file = try b.pdbFile(guid);
-    defer b.gpa.free(file);
 
     const dir, const path = try pdbPath(coff, arena);
-    dir.writeFile(comp.io, .{ .sub_path = path, .data = file }) catch |err| switch (err) {
-        error.Canceled => |e| return e,
-        else => |e| return comp.link_diags.fail("failed to write '{s}': {t}", .{ path, e }),
-    };
+    {
+        const file = dir.createFile(comp.io, path, .{}) catch |err| switch (err) {
+            error.Canceled => |e| return e,
+            else => |e| return comp.link_diags.fail("failed to write '{s}': {t}", .{ path, e }),
+        };
+        defer file.close(comp.io);
+        var file_writer = file.writer(comp.io, try arena.alloc(u8, 1 << 16));
+        b.writePdb(guid, &file_writer.interface) catch |err| switch (err) {
+            error.WriteFailed => switch (file_writer.err.?) {
+                error.Canceled => |e| return e,
+                else => |e| return comp.link_diags.fail("failed to write '{s}': {t}", .{ path, e }),
+            },
+            else => |e| return e,
+        };
+    }
+    b.kept.done(b.zcu);
 
     // The entry of the debug directory, then what it points to.
     const si = coff.section_table.getPtr(try access.getOrPutString(coff, image_section)).?.si;
@@ -448,12 +580,7 @@ fn prepareObject(codeview: *CodeView, coff: *Coff, arena: Allocator) WriteError!
 
     var b: Builder = try .init(codeview, coff, arena, .object);
     defer b.deinit();
-    // Ids follow the types in one table: their first index is known only after all types are.
-    try b.program();
-    const types = b.types.count;
-    b.restart(types);
-    try b.program();
-    if (b.types.count != types) return error.Internal;
+    try b.ownProgram();
 
     var symbols: std.ArrayList(u8) = .empty;
     defer symbols.deinit(b.gpa);
@@ -463,6 +590,7 @@ fn prepareObject(codeview: *CodeView, coff: *Coff, arena: Allocator) WriteError!
     symbols.clearRetainingCapacity();
     try b.debugT(&symbols);
     try writeObjectSection(coff, ".debug$T", symbols.items, &.{});
+    b.kept.done(b.zcu);
 }
 
 /// A place in a section of an object file that the linker fills in: the offset of a symbol in its
@@ -549,11 +677,11 @@ const Builder = struct {
     output: enum { image, object },
     cpu: cv.Cpu,
 
-    types: pdb.Table,
-    ids: pdb.Table,
+    kept: *Types,
     names: pdb.Names,
-    /// What to add to the index of an id: in object files ids come after types.
-    id_offset: u32 = 0,
+    /// Object files only: where `symbols` name an id. Ids follow the types in one table there, so
+    /// their indices are known only after all types are.
+    id_places: std.ArrayList(u32) = .empty,
     /// Room for one record.
     scratch: []u8,
 
@@ -573,14 +701,7 @@ const Builder = struct {
     /// Object files and archives' members of other compilers, and ours, which is the first.
     modules: std.ArrayList(pdb.Module) = .empty,
     contributions: std.ArrayList(pdb.Contribution) = .empty,
-
-    /// The index that stands for a type wherever it is used.
-    type_map: std.array_hash_map.Auto(InternPool.Index, u32) = .empty,
-    /// The index with a type's fields.
-    definitions: std.array_hash_map.Auto(InternPool.Index, u32) = .empty,
-    /// Types that need a definition still.
-    pending: std.ArrayList(InternPool.Index) = .empty,
-    type_names: std.array_hash_map.String(InternPool.Index) = .empty,
+    input_modules: std.array_hash_map.Auto(Coff.InputObject.Index, u16) = .empty,
 
     rows: std.ArrayList(Row) = .empty,
 
@@ -588,11 +709,15 @@ const Builder = struct {
 
     fn init(codeview: *CodeView, coff: *Coff, arena: Allocator, output: @FieldType(Builder, "output")) WriteError!Builder {
         const gpa = coff.base.comp.gpa;
+        // The object file of LLVM is one of the inputs.
+        const opt_zcu = if (coff.base.comp.zcu) |zcu| if (zcu.llvm_object == null) zcu else null else null;
+        const kept = try codeview.keptTypes(opt_zcu);
+        kept.stale = true; // until `done`
+        kept.clash = false;
         return .{
             .codeview = codeview,
             .coff = coff,
-            // The object file of LLVM is one of the inputs.
-            .zcu = if (coff.base.comp.zcu) |zcu| if (zcu.llvm_object == null) zcu else null else null,
+            .zcu = opt_zcu,
             .gpa = gpa,
             .arena = arena,
             .output = output,
@@ -602,18 +727,7 @@ const Builder = struct {
                 .I386 => .x86,
                 else => return error.Internal,
             },
-            .types = .init(
-                try arena.alloc(u8, 1 << 20),
-                try arena.alloc(u32, 1 << 14),
-                try arena.alloc(u32, 1 << 14),
-                try arena.alloc(u32, 1 << 15),
-            ),
-            .ids = .init(
-                try arena.alloc(u8, 1 << 18),
-                try arena.alloc(u32, 1 << 12),
-                try arena.alloc(u32, 1 << 12),
-                try arena.alloc(u32, 1 << 13),
-            ),
+            .kept = kept,
             .names = pdb.Names.init(
                 try arena.alloc(u8, 1 << 16),
                 try arena.alloc(u32, 1 << 11),
@@ -635,23 +749,31 @@ const Builder = struct {
         b.inlinees.deinit(gpa);
         b.modules.deinit(gpa);
         b.contributions.deinit(gpa);
-        b.type_map.deinit(gpa);
-        b.definitions.deinit(gpa);
-        b.pending.deinit(gpa);
-        b.type_names.deinit(gpa);
+        b.input_modules.deinit(gpa);
+        b.id_places.deinit(gpa);
         b.rows.deinit(gpa);
     }
-    /// Forgets the symbols and keeps the types.
-    fn restart(b: *Builder, id_offset: u32) void {
+    /// `program`, with types of an earlier flush if possible.
+    fn ownProgram(b: *Builder) WriteError!void {
+        try b.program();
+        if (!b.kept.clash or b.kept.fresh == null) return;
+        // A type may have the name of one that is gone, and debuggers would find the old one.
+        b.codeview.dropTypes();
+        b.kept = try b.codeview.keptTypes(b.zcu);
+        b.kept.stale = true;
         b.symbols.clearRetainingCapacity();
         b.lines.clearRetainingCapacity();
+        b.globals.clearRetainingCapacity();
         b.symbol_fixes.clearRetainingCapacity();
         b.line_fixes.clearRetainingCapacity();
+        b.id_places.clearRetainingCapacity();
         b.checksums.clearRetainingCapacity();
         b.files.clearRetainingCapacity();
         b.file_names.clearRetainingCapacity();
         b.inlinees.clearRetainingCapacity();
-        b.id_offset = id_offset;
+        b.modules.clearRetainingCapacity();
+        b.contributions.clearRetainingCapacity();
+        try b.program();
     }
 
     // ── Writing records ──
@@ -667,10 +789,14 @@ const Builder = struct {
         try b.append(list, pdb.merge.scratch_size, write, args);
     }
     fn addType(b: *Builder, comptime write: anytype, args: anytype) WriteError!u32 {
-        return b.addRecord(&b.types, write, args);
+        return b.addRecord(&b.kept.table, write, args);
     }
     fn addId(b: *Builder, comptime write: anytype, args: anytype) WriteError!u32 {
-        return try b.addRecord(&b.ids, write, args) + b.id_offset;
+        return b.addRecord(&b.kept.ids, write, args);
+    }
+    /// The record of `symbols` that starts at `start` has the index of an id at `at`.
+    fn idPlace(b: *Builder, start: usize, at: usize) WriteError!void {
+        if (b.output == .object) try b.id_places.append(b.gpa, @intCast(start + at));
     }
     fn addRecord(b: *Builder, table: *pdb.Table, comptime write: anytype, args: anytype) WriteError!u32 {
         var o: cv.Out = .init(b.scratch);
@@ -682,12 +808,11 @@ const Builder = struct {
         return table.add(record) catch |err| return narrow(err);
     }
     fn growTable(b: *Builder, table: *pdb.Table) WriteError!void {
-        table.grow(
-            try b.arena.alloc(u8, 2 * table.bytes.len),
-            try b.arena.alloc(u32, 2 * table.starts.len),
-            try b.arena.alloc(u32, 2 * table.hashes.len),
-            try b.arena.alloc(u32, 2 * table.slots.len),
-        ) catch |err| return narrow(err);
+        const old = table.*;
+        const new = try Types.newTable(b.gpa, 2 * old.bytes.len, 2 * old.starts.len);
+        errdefer Types.freeTable(b.gpa, new);
+        table.grow(new.bytes, new.starts, new.hashes, new.slots) catch |err| return narrow(err);
+        Types.freeTable(b.gpa, old);
     }
     fn addName(b: *Builder, name: []const u8) WriteError!u32 {
         try b.roomForNames(1, name.len + 1);
@@ -786,16 +911,20 @@ const Builder = struct {
             try b.fix(&b.symbol_fixes, start, cv.data_offset_at, si);
         }
         try b.definePending();
-        for (b.definitions.keys(), b.definitions.values()) |ty, index| {
+        for (b.kept.definitions.values()) |definition| {
             const list = if (b.output == .image) &b.globals else &b.symbols;
-            try b.symbol(list, cv.udt, .{ index, try b.typeName(.fromInterned(ty)) });
+            try b.symbol(list, cv.udt, .{ definition.index, definition.name });
         }
+        const first_id: u32 = if (b.output == .image) 0 else b.kept.table.count;
+        for (b.id_places.items) |at| cv.put(u32, b.symbols.items, at, cv.get(u32, b.symbols.items, at) + first_id);
 
         // The files, and the first lines of the functions that were inlined.
         try b.append(&b.lines, 16 + b.checksums.items.len, subsection, .{ cv.Sub.checksums, b.checksums.items });
         var inlinees: std.ArrayList(cv.Inlinee) = .empty;
         defer inlinees.deinit(b.gpa);
-        for (b.inlinees.values()) |inlinee| if (inlinee) |x| try inlinees.append(b.gpa, x);
+        for (b.inlinees.values()) |inlinee| if (inlinee) |x| {
+            try inlinees.append(b.gpa, .{ .id = x.id + first_id, .file = x.file, .line = x.line });
+        };
         if (inlinees.items.len > 0) try b.append(
             &b.lines,
             16 + inlinees.items.len * @sizeOf(cv.Inlinee),
@@ -870,6 +999,7 @@ const Builder = struct {
             .name = name,
         }});
         try b.fix(&b.symbol_fixes, start, cv.Proc.offset_at, si);
+        try b.idPlace(start, cv.Proc.type_at);
 
         const items = func.items;
         const partner = try b.gpa.alloc(u32, items.len);
@@ -1020,6 +1150,7 @@ const Builder = struct {
             annotations.row(row.pc, @intCast(row.line), inlinee.file) catch |err| return narrow(err);
         }
         annotations.close(end_pc) catch |err| return narrow(err);
+        try b.idPlace(b.symbols.items.len, cv.inlinee_at);
         try b.symbol(&b.symbols, cv.inlinesite, .{ inlinee.id, @as([]const u8, annotations.o.written()) });
 
         var i = start + 1;
@@ -1119,10 +1250,17 @@ const Builder = struct {
                     if (!b.isComplete(ty.fieldType(i, zcu))) return false;
                 }
                 return true;
-            } else b.codeview.complete.contains(ty.toIntern()),
-            .@"union", .@"enum" => b.codeview.complete.contains(ty.toIntern()),
+            } else b.isResolved(ty),
+            .@"union", .@"enum" => b.isResolved(ty),
             else => true,
         };
+    }
+    fn isResolved(b: *Builder, ty: Type) bool {
+        const kept = b.kept;
+        kept.asked.put(b.gpa, ty.toIntern(), {}) catch {
+            kept.missed = true;
+        };
+        return b.codeview.complete.contains(ty.toIntern());
     }
     fn hasBits(b: *Builder, ty: Type) bool {
         return b.isComplete(ty) and ty.hasRuntimeBits(b.zcu.?);
@@ -1131,9 +1269,9 @@ const Builder = struct {
     /// The index of a type. For structs and unions it only names the type: so they can point to
     /// each other. `T_VOID` stands for a type without a value at run time.
     fn use(b: *Builder, ty: Type) WriteError!u32 {
-        if (b.type_map.get(ty.toIntern())) |known| return known;
+        if (b.kept.map.get(ty.toIntern())) |known| return known;
         const made = try b.make(ty);
-        try b.type_map.put(b.gpa, ty.toIntern(), made);
+        try b.kept.map.put(b.gpa, ty.toIntern(), made);
         return made;
     }
     /// The same with the fields.
@@ -1142,7 +1280,7 @@ const Builder = struct {
         return if (b.isNamedAggregate(ty) and b.hasBits(ty)) b.define(ty) else index;
     }
     fn definePending(b: *Builder) WriteError!void {
-        while (b.pending.pop()) |ty| _ = try b.define(.fromInterned(ty));
+        while (b.kept.pending.pop()) |ty| _ = try b.define(.fromInterned(ty));
     }
 
     fn isNamedAggregate(b: *Builder, ty: Type) bool {
@@ -1153,11 +1291,13 @@ const Builder = struct {
     }
     /// Different types have different names: debuggers find a type by its name.
     fn typeName(b: *Builder, ty: Type) WriteError![]const u8 {
-        const name = try b.arena.print("{f}", .{ty.fmt(b.zcu.?)});
-        const gop = try b.type_names.getOrPut(b.gpa, name);
+        const arena = b.kept.arena.allocator();
+        const name = try arena.print("{f}", .{ty.fmt(b.zcu.?)});
+        const gop = try b.kept.names.getOrPut(b.gpa, name);
         if (!gop.found_existing) gop.value_ptr.* = ty.toIntern();
         if (gop.value_ptr.* == ty.toIntern()) return name;
-        return b.arena.print("{s}#{d}", .{ name, @backingInt(ty.toIntern()) });
+        b.kept.clash = true;
+        return arena.print("{s}#{d}", .{ name, @backingInt(ty.toIntern()) });
     }
 
     fn make(b: *Builder, ty: Type) WriteError!u32 {
@@ -1183,7 +1323,7 @@ const Builder = struct {
             },
             .struct_type, .union_type => {
                 const complete = b.hasBits(ty);
-                if (complete) try b.pending.append(b.gpa, ty.toIntern());
+                if (complete) try b.kept.pending.append(b.gpa, ty.toIntern());
                 const name = try b.typeName(ty);
                 return if (b.isPlainUnion(ty))
                     b.addType(cv.unionType, .{ 0, cv.Property.forward, 0, 0, name })
@@ -1213,9 +1353,10 @@ const Builder = struct {
                 else => return cv.Basic.void_,
             },
             .error_set_type => |set| return b.errorSet(ty, set.names.get(ip)),
-            .inferred_error_set_type => |func_index| switch (ip.funcIesResolvedUnordered(func_index)) {
-                .none, .anyerror_type => return b.use(.anyerror),
-                else => |resolved| return b.use(.fromInterned(resolved)),
+            .inferred_error_set_type => |func_index| {
+                const resolved = ip.funcIesResolvedUnordered(func_index);
+                try b.kept.inferred.put(b.gpa, func_index, resolved);
+                return b.use(if (resolved == .none) .anyerror else .fromInterned(resolved));
             },
             .enum_type => return b.enumType(ty),
             .array_type, .vector_type => {
@@ -1351,7 +1492,7 @@ const Builder = struct {
 
     /// The record with the fields of a struct or union.
     fn define(b: *Builder, ty: Type) WriteError!u32 {
-        if (b.definitions.get(ty.toIntern())) |known| return known;
+        if (b.kept.definitions.get(ty.toIntern())) |known| return known.index;
         const zcu = b.zcu.?;
         const ip = &zcu.intern_pool;
         const size = ty.abiSize(zcu);
@@ -1423,7 +1564,7 @@ const Builder = struct {
                 break :index try b.structType(&parts, size, name);
             },
         };
-        try b.definitions.put(b.gpa, ty.toIntern(), index);
+        try b.kept.definitions.put(b.gpa, ty.toIntern(), .{ .index = index, .name = name });
         return index;
     }
     fn structType(b: *Builder, fields: *Fields, size: u64, name: []const u8) WriteError!u32 {
@@ -1458,7 +1599,7 @@ const Builder = struct {
             while (true) {
                 var o: cv.Out = .init(b.scratch);
                 if (!(fields.f.next(&split, &o, last) catch |err| return narrow(err))) return last.?;
-                last = try b.put(&b.types, o.written());
+                last = try b.put(&b.kept.table, o.written());
             }
         }
     };
@@ -1481,6 +1622,18 @@ const Builder = struct {
                 else => |e| return e,
             };
         }
+        for (b.coff.input_sections.items) |*code| {
+            const module = b.input_modules.get(code.ioi) orelse continue;
+            const where = b.place(code.si) orelse continue;
+            if (code.file_location.size == 0) continue;
+            try b.contributions.append(b.gpa, .{
+                .section = where.section,
+                .offset = where.offset,
+                .size = @intCast(code.file_location.size),
+                .characteristics = where.characteristics,
+                .module = module,
+            });
+        }
     }
     const MergeError = WriteError || error{ Invalid, Unsupported };
     fn mergeError(err: anyerror) MergeError {
@@ -1492,38 +1645,47 @@ const Builder = struct {
         };
     }
 
-    fn mergeInput(b: *Builder, input: *const Input) MergeError!void {
+    fn mergeTypes(b: *Builder, data: []const u8) MergeError![]const u32 {
+        const room = pdb.merge.countTypes(data) catch |err| return mergeError(err);
+        const map = try b.kept.arena.allocator().alloc(u32, room);
+        while (true) {
+            const count = pdb.merge.addTypes(&b.kept.table, &b.kept.ids, data, map, b.scratch) catch |err| switch (err) {
+                error.NoSpace => {
+                    try b.growTable(&b.kept.table);
+                    try b.growTable(&b.kept.ids);
+                    continue;
+                },
+                else => return mergeError(err),
+            };
+            return map[0..count];
+        }
+    }
+
+    fn mergeInput(b: *Builder, input: *Input) MergeError!void {
         const coff = b.coff;
         const arena = b.arena;
-        var map: []u32 = &.{};
-        var count: usize = 0;
+        var map: []const u32 = &.{};
+        var has_types = false;
         var size: usize = 0;
-        for (input.sections.items) |*part| if (part.types) {
-            // A file has one such section; a second one's indices would mean other types.
-            if (count > 0) return error.Unsupported;
-            map = try arena.alloc(u32, pdb.merge.countTypes(part.data) catch |err| return mergeError(err));
-            while (true) {
-                count = pdb.merge.addTypes(&b.types, &b.ids, part.data, map, b.scratch) catch |err| switch (err) {
-                    error.NoSpace => {
-                        try b.growTable(&b.types);
-                        try b.growTable(&b.ids);
-                        continue;
-                    },
-                    else => return mergeError(err),
-                };
-                break;
+        for (input.sections.items) |*part| {
+            if (!part.types) {
+                size += part.data.len;
+                continue;
             }
-        } else {
-            size += part.data.len;
-        };
+            // A file has one such section; a second one's indices would mean other types.
+            if (has_types) return error.Unsupported;
+            has_types = true;
+            map = input.map orelse try b.mergeTypes(part.data);
+            input.map = map;
+        }
 
         const module = std.math.cast(u16, b.modules.items.len) orelse return error.TooLarge;
         try b.globals.ensureUnusedCapacity(b.gpa, 2 * size + 64);
         var globals: cv.Out = .init(b.globals.unusedCapacitySlice());
         var object: pdb.merge.Object = .{
-            .ids = &b.ids,
+            .ids = &b.kept.ids,
             .names = &b.names,
-            .map = map[0..count],
+            .map = map,
             .module = module,
             .symbols = .init(try arena.alloc(u8, 2 * size + 64)),
             .globals = &globals,
@@ -1559,18 +1721,7 @@ const Builder = struct {
         });
         b.globals.items.len += globals.n;
 
-        for (coff.input_sections.items) |*code| {
-            if (code.ioi != input.object) continue;
-            const where = b.place(code.si) orelse continue;
-            if (code.file_location.size == 0) continue;
-            try b.contributions.append(b.gpa, .{
-                .section = where.section,
-                .offset = where.offset,
-                .size = @intCast(code.file_location.size),
-                .characteristics = where.characteristics,
-                .module = module,
-            });
-        }
+        try b.input_modules.put(b.gpa, input.object, module);
     }
 
     // ── The output ──
@@ -1584,8 +1735,8 @@ const Builder = struct {
             hasher.update(module.lines);
         }
         hasher.update(b.globals.items);
-        hasher.update(b.types.bytes[0..b.types.n]);
-        hasher.update(b.ids.bytes[0..b.ids.n]);
+        hasher.update(b.kept.table.bytes[0..b.kept.table.n]);
+        hasher.update(b.kept.ids.bytes[0..b.kept.ids.n]);
         hasher.update(b.names.bytes[0..b.names.n]);
         // The code too: a debugger must not take the PDB of a program that only looks alike.
         for (b.coff.section_table.values()) |x| {
@@ -1597,8 +1748,7 @@ const Builder = struct {
         return guid;
     }
 
-    /// The whole PDB, in memory of `gpa`.
-    fn pdbFile(b: *Builder, guid: [16]u8) WriteError![]u8 {
+    fn writePdb(b: *Builder, guid: [16]u8, w: *Io.Writer) (WriteError || Io.Writer.Error)!void {
         const coff = b.coff;
         const globals_end = b.globals.items.len;
         if (b.zcu) |zcu| for (b.codeview.funcs.keys()) |nav| {
@@ -1626,8 +1776,8 @@ const Builder = struct {
             .cpu = b.cpu,
             .guid = guid,
             .signature = cv.get(u32, &guid, 0),
-            .types = &b.types,
-            .ids = &b.ids,
+            .types = &b.kept.table,
+            .ids = &b.kept.ids,
             .names = &b.names,
             .modules = b.modules.items,
             .contributions = b.contributions.items,
@@ -1640,10 +1790,12 @@ const Builder = struct {
             try b.arena.alloc(u32, pdb_program.streams()),
             try b.arena.alloc(u32, pdb_program.streams()),
         ) catch |err| return narrow(err);
-        const file = try b.gpa.alloc(u8, layout.fileSize());
-        errdefer b.gpa.free(file);
-        pdb_program.write(&layout, file, try b.arena.alloc(u32, publics.entries.len)) catch |err| return narrow(err);
-        return file;
+        const scratch = try b.arena.alloc(u32, @max(publics.entries.len, b.modules.items.len));
+        pdb_program.write(&layout, w, scratch) catch |err| return switch (err) {
+            error.WriteFailed => |e| e,
+            else => narrow(err),
+        };
+        try w.flush();
     }
 
     /// The contents of `.debug$S`, and `fixes` for it.
@@ -1661,8 +1813,8 @@ const Builder = struct {
     /// The contents of `.debug$T`: types, then ids.
     fn debugT(b: *Builder, out: *std.ArrayList(u8)) WriteError!void {
         try out.appendSlice(b.gpa, &.{ 4, 0, 0, 0 });
-        try out.appendSlice(b.gpa, b.types.bytes[0..b.types.n]);
-        try out.appendSlice(b.gpa, b.ids.bytes[0..b.ids.n]);
+        try out.appendSlice(b.gpa, b.kept.table.bytes[0..b.kept.table.n]);
+        try out.appendSlice(b.gpa, b.kept.ids.bytes[0..b.kept.ids.n]);
     }
 };
 
@@ -1692,4 +1844,21 @@ test "blocks with variables are shown, others are not" {
     try std.testing.expect(shown[0] and shown[1] and shown[3] and shown[9]);
     try std.testing.expect(!shown[4] and !shown[8]);
     try std.testing.expectError(error.Internal, Builder.pairScopes(gpa, items[0..2], partner[0..2], shown[0..2]));
+}
+
+test "types are made anew when one has changed" {
+    if (!have_pdb) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var codeview: CodeView = .{ .gpa = gpa };
+    codeview.wip.gpa = gpa;
+    defer codeview.deinit();
+    const kept = try codeview.keptTypes(null);
+    kept.done(null);
+    try std.testing.expectEqual(kept, try codeview.keptTypes(null));
+    try kept.asked.put(gpa, .u32_type, {});
+    try codeview.updateContainerType(.u8_type, true);
+    try std.testing.expect(kept.usable(null));
+    try codeview.updateContainerType(.u32_type, true);
+    try std.testing.expect(!kept.usable(null));
+    try std.testing.expectEqual(0, (try codeview.keptTypes(null)).asked.count());
 }
