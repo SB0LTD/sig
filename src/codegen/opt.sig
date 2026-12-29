@@ -2874,7 +2874,7 @@ pub const Build = struct {
                 stack = std.mem.alignForward(u32, stack, @min(t.size(), 16));
                 defer stack += std.mem.alignForward(u32, t.size(), 4);
                 break :blk ir.Loc.stack(stack);
-            } else try pickReg(regs, if (std.mem.eql(u8, c, "X") or std.mem.eql(u8, c, "r")) (if (t == .i8) "q" else "r") else c, &used);
+            } else try pickReg(regs, if (t.isSse() and orMemory(c)) "f" else if (std.mem.eql(u8, c, "X") or std.mem.eql(u8, c, "r")) (if (t == .i8) "q" else "r") else c, &used);
             const on_stack = @as(ir.Loc, @bitCast(loc)).kind == .stack;
             if (!on_stack and isSseLoc(loc) != t.isSse()) return no("register of inline assembly");
             place.* = .{ .reg = .{ .loc = loc, .ty = t } };
@@ -2919,6 +2919,11 @@ pub const Build = struct {
         const c = std.mem.trimStart(u8, c0, "=+&");
         if (c.len < 3 or c[0] != '{' or c[c.len - 1] != '}') return null;
         return c[1 .. c.len - 1];
+    }
+    /// "rm" and the like: any place will do, so a float takes a register for floats.
+    fn orMemory(c: []const u8) bool {
+        for ([_][]const u8{ "rm", "mr", "r,m", "m,r", "g" }) |x| if (std.mem.eql(u8, c, x)) return true;
+        return false;
     }
     fn pickReg(regs: *const AsmRegisters, c: []const u8, used: *Clobbers) Error!u32 {
         for ([_][]const u8{ "rm", "mr", "r,m", "m,r" }) |either_| if (std.mem.eql(u8, c, either_)) return pickReg(regs, "r", used);

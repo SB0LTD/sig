@@ -461,7 +461,7 @@ const Job = struct {
             return e;
         };
         try sink.code.finish();
-        j.out.* = try finish(cx, j.func.owner_nav, &sink, if (cc == .naked) null else .{
+        j.out.* = try finish(cx, f.places, j.func.owner_nav, &sink, if (cc == .naked) null else .{
             .saved = @intCast(frame.saved_gp),
             .body = if (labels[0] == none) 0 else labels[0],
         });
@@ -688,7 +688,7 @@ const Sink = struct {
     }
 };
 
-fn finish(cx: *const front.Ctx, owner: InternPool.Nav.Index, s: *Sink, frame: ?Mir.Frame) Error!Mir {
+fn finish(cx: *const front.Ctx, places: []const ir.Place, owner: InternPool.Nav.Index, s: *Sink, frame: ?Mir.Frame) Error!Mir {
     const gpa = cx.gpa;
     var refs: std.ArrayList(Mir.Ref) = .empty;
     errdefer {
@@ -742,8 +742,7 @@ fn finish(cx: *const front.Ctx, owner: InternPool.Nav.Index, s: *Sink, frame: ?M
     const steps = try gpa.alloc(Mir.Step, s.code.nl);
     errdefer gpa.free(steps);
     for (steps, s.code.lines[0..s.code.nl]) |*x, l| x.* = .{ .at = l.at, .what = switch (l.what) {
-        // As the front end packs them.
-        .position => .{ .source = .{ .line = (l.loc >> 12) - 1, .column = l.loc & 4095 } },
+        .position => .{ .source = .{ .line = places[l.loc - 1].line, .column = places[l.loc - 1].column } },
         .left => .left,
         .again => .again,
     } };

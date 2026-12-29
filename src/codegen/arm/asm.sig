@@ -375,7 +375,11 @@ const Text = struct {
                     } else {
                         m.a = first.reg;
                         x = try in.second();
-                        if (x == .reg and in.tryComma()) x = .{ .shifted = try in.shiftBy(x.reg, in.shift() orelse return no("operand of", name)) };
+                        if (x == .reg and in.tryComma()) {
+                    // Not in one step: the register would be gone before it is read.
+                    const by = try in.shiftBy(x.reg, in.shift() orelse return no("operand of", name));
+                    x = .{ .shifted = by };
+                }
                     }
                 }
                 return p.arith(m, x, wide);
@@ -384,7 +388,11 @@ const Text = struct {
                 var m: M = .{ .op = if (n.m == .mvn) .mvn else .mov, .cc = cc, .s = n.s, .d = try in.reg() };
                 try in.comma();
                 var x = try in.second();
-                if (x == .reg and in.tryComma()) x = .{ .shifted = try in.shiftBy(x.reg, in.shift() orelse return no("operand of", name)) };
+                if (x == .reg and in.tryComma()) {
+                    // Not in one step: the register would be gone before it is read.
+                    const by = try in.shiftBy(x.reg, in.shift() orelse return no("operand of", name));
+                    x = .{ .shifted = by };
+                }
                 if (x == .imm and m.op == .mov and !m.s and !as.fits(x.imm, t) and !as.fits(~x.imm, t)) {
                     if (!p.o.v7 or x.imm < 0 or x.imm > 0xffff) return no("the constant of", name);
                     m.op = .movw;
@@ -400,7 +408,11 @@ const Text = struct {
                 const m: M = .{ .op = std.meta.stringToEnum(as.Op, @tagName(n.m)).?, .cc = cc, .a = try in.reg() };
                 try in.comma();
                 var x = try in.second();
-                if (x == .reg and in.tryComma()) x = .{ .shifted = try in.shiftBy(x.reg, in.shift() orelse return no("operand of", name)) };
+                if (x == .reg and in.tryComma()) {
+                    // Not in one step: the register would be gone before it is read.
+                    const by = try in.shiftBy(x.reg, in.shift() orelse return no("operand of", name));
+                    x = .{ .shifted = by };
+                }
                 return p.arith(m, x, wide);
             },
             .movw, .movt => {

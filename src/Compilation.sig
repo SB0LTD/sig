@@ -2688,8 +2688,9 @@ pub fn getTarget(comp: *const Compilation) *const Target {
 /// libraries and runtimes that are built from source ask this; it is the one place to change when
 /// that no longer takes clang.
 pub fn canCompileC(target: *const Target) bool {
-    _ = target;
-    return build_options.have_llvm;
+    if (build_options.have_llvm) return true;
+    if (!have_cfront) return false;
+    return @import("cfront/cfront.sig").supports(target);
 }
 
 /// Only legal to call when cache mode is incremental and a link file is present.

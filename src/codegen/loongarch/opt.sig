@@ -421,7 +421,7 @@ const Job = struct {
             .naked = cc == .naked,
         }, &sink);
         front.why = "a far jump";
-        j.out.* = try finish(cx, &sink, syms, texts);
+        j.out.* = try finish(cx, f.places, &sink, syms, texts);
     }
 };
 
@@ -574,7 +574,7 @@ const Writer = struct {
     }
 };
 
-fn finish(cx: *const front.Ctx, p: *loong.Code, syms: []const front.Sym, texts: []const ?text.Code) Error!Code {
+fn finish(cx: *const front.Ctx, places: []const ir.Place, p: *loong.Code, syms: []const front.Sym, texts: []const ?text.Code) Error!Code {
     const gpa = cx.gpa;
     // As much as it can be.
     var most: usize = 0;
@@ -641,7 +641,8 @@ fn finish(cx: *const front.Ctx, p: *loong.Code, syms: []const front.Sym, texts: 
         var last: u32 = 0;
         for (p.m[0..p.n], p.at[0..p.n]) |m, at| if (m.loc != last and m.loc != 0) {
             last = m.loc;
-            try lines.append(gpa, .{ .at = at, .line = (last >> 12) - 1, .column = last & 4095 });
+            const x = places[last - 1];
+            try lines.append(gpa, .{ .at = at, .line = x.line, .column = x.column });
         };
     }
     const own = try gpa.dupe(u8, o.bytes);
