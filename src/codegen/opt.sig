@@ -1050,7 +1050,9 @@ pub const Build = struct {
     fn threadLocal(b: *Build, nav: InternPool.Nav.Index) Error!V {
         const s = try b.symbol(.{ .tls = nav }, 0);
         if (b.cg.arch == .aarch64) {
-            if (b.cg.target.os.tag != .sb0) return no("thread-local variable");
+            if (!@import("aarch64.sig").hasLocalExecTls(b.cg.target) or
+                b.cg.pt.zcu.intern_pool.getNav(nav).getExtern(&b.cg.pt.zcu.intern_pool) != null)
+                return no("thread-local variable");
             return s;
         }
         // The linker finds the variable with rax and rdi, or by a call of the system's convention.

@@ -9,6 +9,15 @@ pub fn legalizeFeatures(_: *const std.Target) *const Air.Legalize.Features {
     return &all_features;
 }
 
+/// Whether a program finds its thread-local variables at fixed offsets from the thread pointer.
+/// Shared libraries do not: the linker reports that.
+pub fn hasLocalExecTls(target: *const std.Target) bool {
+    return switch (target.ofmt) {
+        .elf => target.os.tag == .linux,
+        else => target.os.tag == .sb0,
+    };
+}
+
 /// The optimizer takes vectors whole; `generate` splits them where it does not.
 pub fn keepsVectors(zcu: *Zcu, nav: InternPool.Nav.Index) bool {
     if (!Zcu.have_optimizer) return false;

@@ -3230,6 +3230,11 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                 as.operands.deinit(gpa);
             }
 
+            // The symbols among the operands that are not extern, by the address of their name in `as`:
+            // a declaration of this program is linked by itself, since its name may not be exported.
+            var symbol_navs: std.AutoHashMapUnmanaged([*]const u8, InternPool.Nav.Index) = .empty;
+            defer symbol_navs.deinit(gpa);
+
             var pointer_outputs: [16]struct { ptr: Air.Inst.Ref, ra: Register.Alias, size: u64 } = undefined;
             var pointer_outputs_len: usize = 0;
             // Every output register stays reserved until the asm is emitted: the asm writes it, so no
@@ -3397,7 +3402,9 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         if (operand_gop.found_existing) return isel.fail("duplicate input name: '{s}'", .{name});
                         operand_gop.value_ptr.* = .{ .register = if (input_size > 4) input_ra.x() else input_ra.w() };
                     }
-                } else if (std.mem.eql(u8, constraint, "S")) {
+                } else if (std.mem.eql(u8, constraint, "S") or
+                    (std.mem.eql(u8, constraint, "X") and isel.asmSymbolNav(input.operand) != null))
+                {
                     // "S" is an absolute symbolic-address constraint: the operand
                     // is the compile-time address of a symbol (e.g. `&func`).
                     // Register it as a symbolic operand so `%[name]` substitutes
@@ -3406,19 +3413,10 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                     // `adrp x0, %[main]` -> `adrp x0, <name>` (a page relocation).
                     // The referenced value must be a comptime-known pointer to a
                     // nav; otherwise there is no symbol to name.
-                    const sym_name: []const u8 = name: {
-                        const val_ip = input.operand.toInternedAllowNone() orelse
-                            return isel.fail("'S' asm operand is not comptime-known", .{});
-                        const nav = switch (ip.indexToKey(val_ip)) {
-                            inline .@"extern", .func => |func| func.owner_nav,
-                            .ptr => |ptr| switch (ptr.base_addr) {
-                                .nav => |nav| nav,
-                                else => return isel.fail("'S' asm operand is not the address of a symbol", .{}),
-                            },
-                            else => return isel.fail("'S' asm operand is not the address of a symbol", .{}),
-                        };
-                        break :name try gpa.dupe(u8, ip.getNav(nav).name.toSlice(ip));
-                    };
+                    // "X" takes any operand, so also a symbol.
+                    const nav = isel.asmSymbolNav(input.operand) orelse
+                        return isel.fail("'S' asm operand is not the address of a symbol", .{});
+                    const sym_name: []const u8 = try gpa.dupe(u8, ip.getNav(nav).name.toSlice(ip));
                     // No register is materialized for a symbolic operand; the
                     // finalize pass skips "S", so this slot is never read.
                     input_mats[index] = undefined;
@@ -3426,8 +3424,27 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         const operand_gop = try as.operands.getOrPut(gpa, name);
                         if (operand_gop.found_existing) return isel.fail("duplicate input name: '{s}'", .{name});
                         operand_gop.value_ptr.* = .{ .symbol = sym_name };
+                        // An extern symbol is known by its name only.
+                        if (ip.getNav(nav).getExtern(ip) == null)
+                            try symbol_navs.put(gpa, sym_name.ptr, nav);
+                    } else gpa.free(sym_name);
+                } else if (std.mem.eql(u8, constraint, "i")) {
+                    const val_ip = input.operand.toInternedAllowNone() orelse
+                        return isel.fail("'i' asm operand is not comptime-known", .{});
+                    const input_ty = isel.air.typeOf(input.operand, ip);
+                    if (!input_ty.isAbiInt(zcu) or input_ty.intInfo(zcu).bits > 64)
+                        return isel.fail("invalid input type for constraint 'i': '{f}'", .{isel.fmtType(input_ty)});
+                    const val: Constant = .fromInterned(val_ip);
+                    input_mats[index] = undefined;
+                    if (!std.mem.eql(u8, name, "_")) {
+                        const operand_gop = try as.operands.getOrPut(gpa, name);
+                        if (operand_gop.found_existing) return isel.fail("duplicate input name: '{s}'", .{name});
+                        operand_gop.value_ptr.* = .{ .immediate = switch (input_ty.intInfo(zcu).signedness) {
+                            .signed => val.toSignedInt(zcu),
+                            .unsigned => val.toUnsignedInt(zcu),
+                        } };
                     }
-                } else if (std.mem.eql(u8, constraint, "r")) {
+                } else if (std.mem.eql(u8, constraint, "r") or std.mem.eql(u8, constraint, "X")) {
                     const input_vi = try isel.use(input.operand);
                     input_mats[index] = try input_vi.matReg(isel);
                     if (!std.mem.eql(u8, name, "_")) {
@@ -3787,6 +3804,13 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
             for (pending_symbols[0..pending_symbols_len], 0..) |p, i| {
                 if (sym_branch_local[i]) continue;
                 const final_index = asm_start + (asm_len - 1 - p.slot);
+                if (symbol_navs.get(p.branch.name.ptr)) |nav| {
+                    try isel.nav_relocs.append(gpa, .{
+                        .nav = nav,
+                        .reloc = .{ .label = @intCast(final_index) },
+                    });
+                    continue;
+                }
                 const name = try gpa.dupeSentinel(u8, p.branch.name, 0);
                 try isel.owned_reloc_names.append(gpa, name.ptr);
                 try isel.global_relocs.append(gpa, .{
@@ -3802,6 +3826,13 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
             for (pending_refs[0..pending_refs_len], 0..) |p, i| {
                 if (sym_ref_local[i]) continue;
                 const final_index = asm_start + (asm_len - 1 - p.slot);
+                if (symbol_navs.get(p.ref.name.ptr)) |nav| {
+                    try isel.nav_relocs.append(gpa, .{
+                        .nav = nav,
+                        .reloc = .{ .label = @intCast(final_index) },
+                    });
+                    continue;
+                }
                 const name = try gpa.dupeSentinel(u8, p.ref.name, 0);
                 try isel.owned_reloc_names.append(gpa, name.ptr);
                 try isel.global_relocs.append(gpa, .{
@@ -3827,11 +3858,17 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                     if (isel.live_registers.get(input_mats[index].ra) == .allocating)
                         return isel.fail("asm input register '{s}' is also clobbered or used by another input; make it an output instead", .{constraint});
                     try input_mats[index].vi.liveOut(isel, input_mats[index].ra);
-                } else if (std.mem.eql(u8, constraint, "r") or tiedOutput(constraint) != null) {
-                    try input_mats[index].finish(isel);
-                } else if (std.mem.eql(u8, constraint, "S")) {
+                } else if (std.mem.eql(u8, constraint, "S") or
+                    (std.mem.eql(u8, constraint, "X") and isel.asmSymbolNav(input.operand) != null))
+                {
                     // Symbolic-address operand: no register was materialized;
                     // the name is substituted textually and relocated.
+                } else if (std.mem.eql(u8, constraint, "i")) {
+                    // Substituted as text.
+                } else if (std.mem.eql(u8, constraint, "r") or std.mem.eql(u8, constraint, "X") or
+                    tiedOutput(constraint) != null)
+                {
+                    try input_mats[index].finish(isel);
                 } else if (std.mem.eql(u8, name, "_")) {
                     try input_mats[index].vi.mat(isel);
                 } else unreachable;
@@ -8896,11 +8933,10 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                 if (nav.resolved.?.@"threadlocal" and zcu.comp.config.any_non_single_threaded and
                     ZigType.fromInterned(nav.resolved.?.type).hasRuntimeBits(zcu))
                 {
-                    // Local-exec TLS: the thread pointer (TPIDR_EL0) holds the start of this
-                    // thread's TLS block, and the variable lies at a link-time constant offset
-                    // inside it. Emitted backward: mrs, add #hi12, lsl #12, add #lo12.
-                    if (isel.target.os.tag != .sb0)
-                        return isel.fail("threadlocal variables are only supported on aarch64-sb0 by this backend", .{});
+                    // Local-exec TLS: the variable lies at a link-time constant offset from the thread
+                    // pointer (TPIDR_EL0). Emitted backward: mrs, add #hi12, lsl #12, add #lo12.
+                    if (!codegen.aarch64.hasLocalExecTls(isel.target) or nav.getExtern(ip) != null)
+                        return isel.fail("TODO: this thread-local variable without LLVM", .{});
                     try isel.nav_relocs.append(gpa, .{
                         .nav = ty_nav.nav,
                         .reloc = .{ .label = @intCast(isel.instructions.items.len) },
@@ -10753,6 +10789,19 @@ fn movImmediate(isel: *Select, dst_reg: Register, src_imm: u64) !void {
         });
     }
     assert(remaining_parts == 0);
+}
+
+/// The declaration whose address an asm operand is, or null when it is something else.
+fn asmSymbolNav(isel: *Select, operand: Air.Inst.Ref) ?InternPool.Nav.Index {
+    const ip = &isel.pt.zcu.intern_pool;
+    return switch (ip.indexToKey(operand.toInternedAllowNone() orelse return null)) {
+        inline .@"extern", .func => |func| func.owner_nav,
+        .ptr => |ptr| switch (ptr.base_addr) {
+            .nav => |nav| if (ptr.byte_offset == 0) nav else null,
+            else => null,
+        },
+        else => null,
+    };
 }
 
 /// The number of the output whose register an asm input shares (`"0"`), or null for other constraints.
@@ -13720,7 +13769,8 @@ pub const Value = struct {
                         // recurses into the child; the flag is a 1-byte leaf; the padding
                         // is a leaf that is never read (so never materialized). Only split
                         // the whole value at offset 0.
-                        if (child_size <= 8 and offset == 0 and size == ty_size) {
+                        // A larger payload, up to two registers with the flag, is split further when used.
+                        if (ty_size <= 16 and offset == 0 and size == ty_size) {
                             // Two parts only — payload and flag — matching the ABI
                             // decomposition `it.integers(.{child_size, 1})`. Trailing
                             // alignment padding is intentionally left uncovered (no part)
@@ -14591,14 +14641,20 @@ pub const Value = struct {
                                                 try isel.emit(.adr(mat.ra.x(), 0));
                                             },
                                             true => {
+                                                // The address of an extern symbol is loaded from the GOT, so an
+                                                // offset from it is added afterwards. Emitted backward.
+                                                const indirect = ip.getNav(nav).getExtern(ip) != null;
+                                                if (indirect and ptr.byte_offset != 0)
+                                                    try isel.addOffset(.add, mat.ra, mat.ra, ptr.byte_offset);
+                                                const addend = if (indirect) 0 else ptr.byte_offset;
                                                 try isel.nav_relocs.append(zcu.gpa, .{
                                                     .nav = nav,
                                                     .reloc = .{
                                                         .label = @intCast(isel.instructions.items.len),
-                                                        .addend = ptr.byte_offset,
+                                                        .addend = addend,
                                                     },
                                                 });
-                                                if (ip.getNav(nav).getExtern(ip)) |_|
+                                                if (indirect)
                                                     try isel.emit(.ldr(mat.ra.x(), .{ .unsigned_offset = .{ .base = mat.ra.x(), .offset = 0 } }))
                                                 else
                                                     try isel.emit(.add(mat.ra.x(), mat.ra.x(), .{ .immediate = 0 }));
@@ -14606,7 +14662,7 @@ pub const Value = struct {
                                                     .nav = nav,
                                                     .reloc = .{
                                                         .label = @intCast(isel.instructions.items.len),
-                                                        .addend = ptr.byte_offset,
+                                                        .addend = addend,
                                                     },
                                                 });
                                                 try isel.emit(.adrp(mat.ra.x(), 0));

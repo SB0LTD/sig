@@ -844,6 +844,7 @@ pub const Register = struct {
             else
                 null,
             'f' => return if (toLowerEqlAssertLower(reg, "fp")) .fp else null,
+            'l' => return if (toLowerEqlAssertLower(reg, "lr")) .lr else null,
             'p' => return if (toLowerEqlAssertLower(reg, "pc")) .pc else null,
             'v' => if (std.fmt.parseInt(u5, reg[1..], 10)) |n| .{
                 .alias = @fromBackingInt(@intCast(@backingInt(Alias.v0) + n)),

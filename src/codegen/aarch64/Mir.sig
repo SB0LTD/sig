@@ -191,7 +191,7 @@ fn emitReloc(
     offset: u32,
     addend: u64,
     /// `tprel`: the offset of a thread-local variable from the thread pointer
-    /// (SB0 local-exec TLS: `add #hi12, lsl #12` then `add #lo12`).
+    /// (local-exec TLS: `add #hi12, lsl #12` then `add #lo12`).
     kind: enum { direct, got_load, tprel },
 ) !void {
     const gpa = zcu.gpa;
@@ -216,7 +216,11 @@ fn emitReloc(
                 .add_subtract_immediate => |add_subtract_immediate| switch (add_subtract_immediate.group.op) {
                     .add => switch (kind) {
                         .direct => .ADD_ABS_LO12_NC,
-                        .got_load, .tprel => unreachable,
+                        .tprel => switch (add_subtract_immediate.group.sh) {
+                            .@"0" => .TLSLE_ADD_TPREL_LO12_NC,
+                            .@"12" => .TLSLE_ADD_TPREL_HI12,
+                        },
+                        .got_load => unreachable,
                     },
                     .sub => unreachable,
                 },
