@@ -6037,6 +6037,9 @@ fn lazySymbolInner(elf: *Elf, lazy: link.File.LazySymbol) Error!link.File.Symbol
         const node = elf.addNodeAssumeCapacity(
             try parent_ni.addFloatingChild(gpa, &elf.mf, .{
                 .alignment = alignment,
+                // At the start of its parent it would otherwise count as in place already, and
+                // its symbol would keep the value 0.
+                .moved = true,
             }),
             switch (lazy.kind) {
                 .code => .{ .lazy_code = @fromBackingInt(@intCast(gop.index)) },
@@ -9056,6 +9059,7 @@ fn navMapIndex(elf: *Elf, zcu: *Zcu, nav_index: InternPool.Nav.Index) Error!Node
         try shndx.ensureAligned(elf, alignment);
         const node = elf.addNodeAssumeCapacity(try parent_ni.addFloatingChild(gpa, &elf.mf, .{
             .alignment = alignment,
+            .moved = true, // as in `lazySymbolInner`
         }), .{ .nav = nmi });
         nav_gop.value_ptr.* = .{
             .first_symbol = .null,
