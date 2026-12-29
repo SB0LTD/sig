@@ -78,6 +78,8 @@ verdef: versions.VerdefSection = .{},
 version_script: ?VersionScript = null,
 /// The names in `version_script` point into it.
 version_script_source: []const u8 = &.{},
+/// The linker script (`-T`).
+script: ?*ScriptLayout = null,
 /// .got section
 got: GotSection = .{},
 /// .rela.dyn section
@@ -156,7 +158,7 @@ const OptionalProgramHeaderIndex = enum(u16) {
         return @fromBackingInt(@intCast(@backingInt(i)));
     }
 
-    fn int(i: OptionalProgramHeaderIndex) ?u16 {
+    pub fn int(i: OptionalProgramHeaderIndex) ?u16 {
         if (i == .none) return null;
         return @backingInt(i);
     }
@@ -165,13 +167,13 @@ const OptionalProgramHeaderIndex = enum(u16) {
 const ProgramHeaderIndex = enum(u16) {
     _,
 
-    fn toOptional(i: ProgramHeaderIndex) OptionalProgramHeaderIndex {
+    pub fn toOptional(i: ProgramHeaderIndex) OptionalProgramHeaderIndex {
         const result: OptionalProgramHeaderIndex = @fromBackingInt(@intCast(@backingInt(i)));
         assert(result != .none);
         return result;
     }
 
-    fn int(i: ProgramHeaderIndex) u16 {
+    pub fn int(i: ProgramHeaderIndex) u16 {
         return @backingInt(i);
     }
 };
@@ -500,6 +502,7 @@ pub fn deinit(self: *Elf) void {
     self.verdef.deinit(gpa);
     if (self.version_script) |*script| script.deinit(gpa);
     gpa.free(self.version_script_source);
+    if (self.script) |script| script.deinit(gpa);
     self.copy_rel.deinit(gpa);
     self.rela_dyn.deinit(gpa);
     self.rela_plt.deinit(gpa);
@@ -529,7 +532,10 @@ fn detectAllocCollision(self: *Elf, start: u64, size: u64) !?u64 {
     const comp = self.base.comp;
     const io = comp.io;
     const small_ptr = self.ptr_width == .p32;
-    const ehdr_size: u64 = if (small_ptr) @sizeOf(elf.Elf32.Ehdr) else @sizeOf(elf.Elf64.Ehdr);
+    var ehdr_size: u64 = if (small_ptr) @sizeOf(elf.Elf32.Ehdr) else @sizeOf(elf.Elf64.Ehdr);
+    // Usually the program headers are in the first segment.
+    if (self.scriptSections() != null)
+        ehdr_size += self.phdrs.items.len * @as(u64, if (small_ptr) @sizeOf(elf.Elf32.Phdr) else @sizeOf(elf.Elf64.Phdr));
     if (start < ehdr_size)
         return ehdr_size;
 
@@ -824,6 +830,8 @@ fn flushInner(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id) !void {
 
     if (diags.hasErrors()) return error.AlreadyReported;
 
+    try ScriptLayout.load(self);
+
     // If we haven't already, create a linker-generated input file comprising of
     // linker-defined synthetic symbols only such as `_DYNAMIC`, etc.
     if (self.linker_defined_index == null) {
@@ -833,6 +841,7 @@ fn flushInner(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id) !void {
         const object = self.linkerDefinedPtr().?;
         try object.init(gpa);
         try object.initSymbols(self);
+        if (self.script) |script| try object.addScriptSymbols(script, self);
     }
 
     try versions.loadScript(self);
@@ -859,6 +868,7 @@ fn flushInner(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id) !void {
         }
     }
 
+    if (self.scriptSections()) |script| try script.assign(self);
     if (self.base.gc_sections) {
         try gc.gcAtoms(self);
     }
@@ -870,6 +880,7 @@ fn flushInner(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id) !void {
     };
 
     try self.addCommentString();
+    if (self.scriptSections()) |script| try script.checkDiscarded(self);
     try self.finalizeMergeSections();
     try self.initOutputSections();
     if (self.linkerDefinedPtr()) |obj| {
@@ -882,6 +893,7 @@ fn flushInner(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id) !void {
 
     // Generate and emit synthetic sections.
     try self.initSyntheticSections();
+    if (self.scriptSections()) |script| try script.plan(self);
     try self.initSpecialPhdrs();
     try sortShdrs(
         gpa,
@@ -903,15 +915,21 @@ fn flushInner(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id) !void {
     try self.updateMergeSectionSizes();
     try self.updateSectionSizes();
 
-    try self.addLoadPhdrs();
-    try self.allocatePhdrTable();
-    try self.allocateAllocSections();
+    if (self.scriptSections()) |script| {
+        try script.allocate(self);
+    } else {
+        try self.addLoadPhdrs();
+        try self.allocatePhdrTable();
+        try self.allocateAllocSections();
+    }
     try sortPhdrs(gpa, &self.phdrs, &self.phdr_indexes, self.sections.items(.phndx));
     try self.allocateNonAllocSections();
+    if (self.scriptSections()) |script| try script.restoreContents(self);
     self.allocateSpecialPhdrs();
     if (self.linkerDefinedPtr()) |obj| {
         obj.allocateSymbols(self);
     }
+    if (self.script) |script| try script.applySymbols(self);
 
     // Dump the state for easy debugging.
     // State can be dumped via `--debug-log link_state`.
@@ -976,6 +994,8 @@ fn flushInner(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id) !void {
         else => |e| return e,
     };
 
+    if (self.scriptSections()) |script| try script.writeData(self);
+
     if (self.missingEntryPoint()) {
         log.debug("flushing. no_entry_point_found = true", .{});
         diags.flags.no_entry_point_found = true;
@@ -990,6 +1010,17 @@ fn flushInner(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id) !void {
     }
 
     if (diags.hasErrors()) return error.AlreadyReported;
+}
+
+/// The linker script, if it decides about the layout.
+pub fn scriptSections(self: *const Elf) ?*ScriptLayout {
+    const script = self.script orelse return null;
+    return if (script.script.has_sections) script else null;
+}
+
+/// Whether the linker script throws away a section that this linker would make.
+fn scriptDiscards(self: *const Elf, name: []const u8) bool {
+    return if (self.scriptSections()) |script| script.discards(name) else false;
 }
 
 /// An executable that asked for an entry point (or for the default one) must define it. With
@@ -1552,16 +1583,22 @@ pub fn writeShdrTable(self: *Elf) !void {
     }
 }
 
+/// With a linker script, `PT_PHDR` only exists if the headers are part of the image.
+fn phdrTableOffset(self: *const Elf) u64 {
+    if (self.phdr_indexes.table.int()) |phndx| return self.phdrs.items[phndx].offset;
+    return switch (self.ptr_width) {
+        .p32 => @sizeOf(elf.Elf32.Ehdr),
+        .p64 => @sizeOf(elf.Elf64.Ehdr),
+    };
+}
+
 fn writePhdrTable(self: *Elf) !void {
     const gpa = self.base.comp.gpa;
     const target_endian = self.getTarget().cpu.arch.endian();
     const foreign_endian = target_endian != builtin.cpu.arch.endian();
-    const phdr_table = &self.phdrs.items[self.phdr_indexes.table.int().?];
+    const table_offset = self.phdrTableOffset();
 
-    log.debug("writing program headers from 0x{x} to 0x{x}", .{
-        phdr_table.offset,
-        phdr_table.offset + phdr_table.filesz,
-    });
+    log.debug("writing {d} program headers at 0x{x}", .{ self.phdrs.items.len, table_offset });
 
     switch (self.ptr_width) {
         .p32 => {
@@ -1574,7 +1611,7 @@ fn writePhdrTable(self: *Elf) !void {
                     mem.byteSwap(elf.Elf32.Phdr, phdr);
                 }
             }
-            try self.pwriteAll(@ptrCast(buf), phdr_table.offset);
+            try self.pwriteAll(@ptrCast(buf), table_offset);
         },
         .p64 => {
             const buf = try gpa.alloc(elf.Elf64.Phdr, self.phdrs.items.len);
@@ -1586,7 +1623,7 @@ fn writePhdrTable(self: *Elf) !void {
                     mem.byteSwap(elf.Elf64.Phdr, phdr);
                 }
             }
-            try self.pwriteAll(@ptrCast(buf), phdr_table.offset);
+            try self.pwriteAll(@ptrCast(buf), table_offset);
         },
     }
 }
@@ -1666,7 +1703,7 @@ pub fn writeElfHeader(self: *Elf) !void {
         const entry_sym = obj.entrySymbol(self) orelse break :blk 0;
         break :blk @intCast(entry_sym.address(.{}, self));
     } else 0;
-    const phdr_table_offset = if (self.phdr_indexes.table.int()) |phndx| self.phdrs.items[phndx].offset else 0;
+    const phdr_table_offset = if (self.phdrs.items.len != 0) self.phdrTableOffset() else 0;
     switch (self.ptr_width) {
         .p32 => {
             mem.writeInt(u32, hdr_buf[index..][0..4], @intCast(e_entry), endian);
@@ -1930,7 +1967,9 @@ pub fn writeMergeSections(self: *Elf) !void {
 }
 
 fn initOutputSections(self: *Elf) !void {
-    for (self.objects.items) |index| {
+    if (self.scriptSections()) |script| {
+        try script.initOutputSections(self);
+    } else for (self.objects.items) |index| {
         try self.file(index).?.object.initOutputSections(self);
     }
     for (self.merge_sections.items) |*msec| {
@@ -1954,12 +1993,15 @@ fn initSyntheticSections(self: *Elf) !void {
     const needs_eh_frame = blk: {
         if (self.zigObjectPtr()) |zo|
             if (zo.eh_frame_index != null) break :blk true;
+        if (self.scriptDiscards(".eh_frame")) break :blk false;
         break :blk for (self.objects.items) |index| {
             if (self.file(index).?.object.cies.items.len > 0) break true;
         } else false;
     };
 
-    if (self.base.build_id != .none and self.section_indexes.build_id == null) {
+    if (self.base.build_id != .none and self.section_indexes.build_id == null and
+        !self.scriptDiscards(".note.gnu.build-id"))
+    {
         const index = try self.addSection(.{
             .name = try self.insertShString(".note.gnu.build-id"),
             .type = shtInt(.NOTE),
@@ -1982,7 +2024,9 @@ fn initSyntheticSections(self: *Elf) !void {
                 .addralign = ptr_size,
             });
         }
-        if (comp.link_eh_frame_hdr and self.section_indexes.eh_frame_hdr == null) {
+        if (comp.link_eh_frame_hdr and self.section_indexes.eh_frame_hdr == null and
+            !self.scriptDiscards(".eh_frame_hdr"))
+        {
             self.section_indexes.eh_frame_hdr = try self.addSection(.{
                 .name = try self.insertShString(".eh_frame_hdr"),
                 .type = shtInt(.PROGBITS),
@@ -2075,6 +2119,7 @@ fn initSyntheticSections(self: *Elf) !void {
     if (needs_interp: {
         if (comp.config.link_mode == .static) break :needs_interp false;
         if (target.dynamic_linker.get() == null) break :needs_interp false;
+        if (self.scriptDiscards(".interp")) break :needs_interp false;
         break :needs_interp switch (comp.config.output_mode) {
             .Exe => true,
             .Lib => comp.root_mod.resolved_target.is_explicit_dynamic_linker,
@@ -2215,7 +2260,7 @@ pub fn initShStrtab(self: *Elf) !void {
     }
 }
 
-fn initSpecialPhdrs(self: *Elf) !void {
+pub fn initSpecialPhdrs(self: *Elf) !void {
     comptime assert(max_number_of_special_phdrs == 10);
 
     if (self.section_indexes.interp != null and self.phdr_indexes.interp == .none) {
@@ -2557,10 +2602,13 @@ pub fn sortShdrs(
 
         const Context = struct {
             shdrs: []const elf.Elf64.Shdr,
+            script_ranks: []const u32,
             shstrtab: []const u8,
         };
 
         pub fn lessThan(ctx: Context, lhs: @This(), rhs: @This()) bool {
+            if (ctx.script_ranks[lhs.shndx] != ctx.script_ranks[rhs.shndx])
+                return ctx.script_ranks[lhs.shndx] < ctx.script_ranks[rhs.shndx];
             const lhs_rank = shdrRank(ctx.shdrs[lhs.shndx], ctx.shstrtab);
             const rhs_rank = shdrRank(ctx.shdrs[rhs.shndx], ctx.shstrtab);
             if (lhs_rank == rhs_rank) {
@@ -2582,6 +2630,7 @@ pub fn sortShdrs(
 
     const sort_context: Entry.Context = .{
         .shdrs = shdrs,
+        .script_ranks = sections.items(.script_rank),
         .shstrtab = shstrtab,
     };
     mem.sortUnstable(Entry, entries, sort_context, Entry.lessThan);
@@ -3725,7 +3774,7 @@ fn getPhdr(self: *Elf, opts: struct {
     return .none;
 }
 
-fn addPhdr(self: *Elf, opts: struct {
+pub fn addPhdr(self: *Elf, opts: struct {
     type: elf.PT = @enumFromInt(0),
     flags: elf.PF = .{},
     @"align": u64 = 0,
@@ -4400,6 +4449,8 @@ pub fn getTarget(self: *const Elf) *const std.Target {
 }
 
 fn requiresThunks(self: Elf) bool {
+    // A linker script leaves no room for thunks: a branch that does not reach is an error.
+    if (self.scriptSections() != null) return false;
     return switch (self.getTarget().cpu.arch) {
         .aarch64, .aarch64be => true,
         .x86_64, .riscv64, .riscv64be => false,
@@ -4609,6 +4660,9 @@ const Section = struct {
     /// Index of the last allocated atom in this section.
     last_atom: Ref = .{ .index = 0, .file = 0 },
 
+    /// Place among the section headers that a linker script decided.
+    script_rank: u32 = std.math.maxInt(u32),
+
     /// A list of atoms that have surplus capacity. This list can have false
     /// positives, as functions grow and shrink over time, only sometimes being added
     /// or removed from the freelist.
@@ -4770,8 +4824,22 @@ const Stat = std.Build.Cache.Manifest.Stat;
 
 const codegen = @import("../codegen.sig");
 const eh_frame = @import("Elf/eh_frame.sig");
+test {
+    _ = Options;
+    _ = ScriptLayout;
+    _ = finish;
+    _ = riscv64;
+    _ = segments;
+    _ = versions;
+    _ = @import("Elf/Script.sig");
+    _ = @import("Elf/VersionScript.sig");
+    _ = @import("Elf/aarch64_relocs.sig");
+    _ = @import("Elf/glob.sig");
+}
+
 const Lld = @import("Lld.sig");
 const finish = @import("Elf/finish.sig");
+const ScriptLayout = @import("Elf/ScriptLayout.sig");
 const gc = @import("Elf/gc.sig");
 const musl = @import("../libs/musl.sig");
 const link = @import("../link.sig");

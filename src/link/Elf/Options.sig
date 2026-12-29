@@ -3,7 +3,7 @@
 //! refused with a clear error in `check`.
 
 hash_style: Lld.Elf.HashStyle = .both,
-/// Only sorts what wildcards of a linker script select.
+/// Only sorts what the wildcards of a linker script select.
 sort_section: ?Lld.Elf.SortSection = null,
 /// Put the read-only sections into the executable segment (`--no-rosegment`), together with the
 /// ELF header and the program headers.
@@ -25,6 +25,8 @@ print_map: bool = false,
 print_icf_sections: bool = false,
 compress_debug_sections: std.sig.CompressDebugSections = .none,
 linker_script: ?Path = null,
+/// Where a linker script with `SECTIONS` starts: at zero unless `--image-base` says something else.
+script_base: u64 = 0,
 version_script: ?Path = null,
 /// `-u` symbols. Owned by `Compilation`.
 undefined_symbols: []const []const u8 = &.{},
@@ -64,6 +66,7 @@ pub fn init(arena: Allocator, comp: *Compilation, options: link.File.OpenOptions
         .print_icf_sections = options.print_icf_sections,
         .compress_debug_sections = options.compress_debug_sections,
         .linker_script = options.linker_script,
+        .script_base = options.image_base orelse 0,
         .version_script = options.version_script,
         .undefined_symbols = comp.force_undefined_symbols.keys(),
         .wrap = try arena.dupe([]const u8, options.symbol_wrap_set.keys()),
@@ -102,6 +105,8 @@ pub fn check(options: *const Options, elf_file: *Elf) error{AlreadyReported}!voi
         return diags.fail("--compress-debug-sections=zstd is not supported by this linker, use zlib", .{});
     if (options.bad_common_page_size) |size|
         return diags.fail("-z common-page-size={d}: the value is not a power of two up to 1 GiB", .{size});
+    if (elf_file.base.isObject() and options.linker_script != null)
+        return diags.fail("a linker script cannot be applied to object file output", .{});
     if (elf_file.base.isRelocatable()) return;
     if (options.nmagic and comp.config.link_mode == .dynamic)
         return diags.fail("--nmagic needs a static link: a dynamic linker cannot map segments that share a page", .{});
