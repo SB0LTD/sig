@@ -28,6 +28,7 @@ const assert = std.safety.assert;
 
 pub const directives = @import("directives.sig");
 pub const resources = @import("resources.sig");
+const decorate = @import("decorate.sig");
 pub const Export = directives.Export;
 
 arena: Allocator,
@@ -67,6 +68,8 @@ imports: std.ArrayList(Import) = .empty,
 delay_dlls: std.array_hash_map.String(void) = .empty,
 base_relocs: std.ArrayList(BaseReloc) = .empty,
 pseudo_relocs: std.ArrayList(PseudoReloc) = .empty,
+/// Branches that go to another symbol than their relocations say, see `addThunks`. By `thunkKey`.
+thunks: std.hash_map.Auto(u64, u32) = .empty,
 
 entry_symbol: u32 = none,
 image: []u8 = &.{},
@@ -82,6 +85,9 @@ pseudo_section: u32 = none,
 debug_section: u32 = none,
 /// In the order of `guard_names`.
 guard_tables: [guard_names.len]u32 = @splat(none),
+/// The exception handlers of a 32-bit x86 image that lists them all.
+handler_table: u32 = none,
+handler_count: usize = 0,
 /// What has to be in the image because of something else than a reference in a section.
 roots: std.ArrayList(u32) = .empty,
 
@@ -140,6 +146,13 @@ pub const LibraryFinder = struct {
     find: *const fn (context: *anyopaque, name: []const u8) Error!?Input,
 };
 
+/// The files that a thin archive only names, read by the caller.
+pub const MemberReader = struct {
+    context: *anyopaque,
+    /// `name` is relative to the directory of the archive. Null when there is no such file.
+    read: *const fn (context: *anyopaque, archive: []const u8, name: []const u8) Error!?[]const u8,
+};
+
 /// The dynamic library of a symbol when no import library has the symbol.
 pub const ImportHint = struct {
     symbol: []const u8,
@@ -192,6 +205,7 @@ pub const Options = struct {
     delay_load: []const []const u8 = &.{},
     import_hints: []const ImportHint = &.{},
     library_finder: ?LibraryFinder = null,
+    member_reader: ?MemberReader = null,
     /// The path of the PDB file as written into the image. Null: no reference to one.
     pdb_path: ?[]const u8 = null,
     build_id: bool = false,
@@ -201,6 +215,8 @@ pub const Options = struct {
     timestamp: ?u32 = 0,
     /// Everything before the PE signature. Its length is a multiple of 8.
     dos_stub: []const u8 = &default_dos_stub,
+    /// How far a call of ARM64 goes. Less only in tests.
+    branch_reach: u32 = 1 << 27,
 };
 
 const default_dos_stub: [64]u8 = stub: {
@@ -228,8 +244,12 @@ pub const Object = struct {
     section_count: u32,
     /// By index in the symbol table of the object. `none` for auxiliary records.
     symbols: []u32,
+    /// When it was made, in seconds, if whoever made it says so.
+    timestamp: u32 = 0,
     /// It lists the functions whose address it takes: see `buildGuardTables`.
     has_guard_data: bool = false,
+    /// 32-bit x86: its list of exception handlers is complete.
+    has_safe_handlers: bool = false,
 
     pub fn format(object: Object, w: *std.Io.Writer) std.Io.Writer.Error!void {
         if (object.member.len == 0) return w.writeAll(object.path);
@@ -318,6 +338,8 @@ const Archive = struct {
     path: []const u8,
     bytes: []const u8,
     long_names: []const u8 = "",
+    /// It has the names of its members, not their contents.
+    thin: bool = false,
 };
 
 const Dll = struct {
@@ -384,6 +406,7 @@ const select = struct {
     const exact_match = 4;
     const associative = 5;
     const largest = 6;
+    const newest = 7;
 };
 
 const directory = struct {
@@ -469,10 +492,8 @@ const bigobj_class_id = [16]u8{
 };
 
 pub fn addInput(l: *Linker, input: Input) Error!void {
-    if (std.mem.startsWith(u8, input.bytes, "!<arch>\n")) {
+    if (std.mem.startsWith(u8, input.bytes, "!<arch>\n") or std.mem.startsWith(u8, input.bytes, "!<thin>\n")) {
         try l.addArchive(input);
-    } else if (std.mem.startsWith(u8, input.bytes, "!<thin>\n")) {
-        try l.fail("{s}: thin archives are not supported", .{input.path});
     } else if (resources.isRes(input.bytes)) {
         resources.parse(l.arena, input.bytes, &l.resource_list) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -504,6 +525,7 @@ fn addMember(l: *Linker, path: []const u8, member: []const u8, bytes: []const u8
         if (version >= 2 and bytes.len >= 56 and std.mem.eql(u8, bytes[12..28], &bigobj_class_id))
             return l.addObject(name, bytes, .{
                 .machine = read16(bytes, 6),
+                .timestamp = read32(bytes, 8),
                 .section_count = read32(bytes, 44),
                 .symbol_offset = read32(bytes, 48),
                 .symbol_count = read32(bytes, 52),
@@ -514,6 +536,7 @@ fn addMember(l: *Linker, path: []const u8, member: []const u8, bytes: []const u8
     }
     try l.addObject(name, bytes, .{
         .machine = read16(bytes, 0),
+        .timestamp = read32(bytes, 4),
         .section_count = read16(bytes, 2),
         .symbol_offset = read32(bytes, 8),
         .symbol_count = read32(bytes, 12),
@@ -524,6 +547,7 @@ fn addMember(l: *Linker, path: []const u8, member: []const u8, bytes: []const u8
 
 const ObjectHeader = struct {
     machine: u16,
+    timestamp: u32 = 0,
     section_count: u32,
     symbol_offset: usize,
     symbol_count: u32,
@@ -639,6 +663,7 @@ fn addObject(l: *Linker, name: Object, bytes: []const u8, header: ObjectHeader) 
         .first_section = first_section,
         .section_count = header.section_count,
         .symbols = try arena.alloc(u32, header.symbol_count),
+        .timestamp = header.timestamp,
     });
     @memset(l.objects.items[object_index].symbols, none);
 
@@ -691,6 +716,8 @@ fn addObject(l: *Linker, name: Object, bytes: []const u8, header: ObjectHeader) 
         } else if (isGuard(section_name)) {
             section.state = .guard;
             l.objects.items[object_index].has_guard_data = true;
+        } else if (l.options.machine == .x86 and std.mem.eql(u8, section_name, ".sxdata")) {
+            section.state = .guard;
         } else if (flags & (scn.remove | scn.info) != 0) {
             section.state = .dropped;
         } else if (isDwarf(section_name) and !l.options.dwarf) {
@@ -701,8 +728,7 @@ fn addObject(l: *Linker, name: Object, bytes: []const u8, header: ObjectHeader) 
             std.mem.startsWith(u8, section_name, ".voltbl") or
             std.mem.startsWith(u8, section_name, ".llvm"))
         {
-            // Lists of safe exception handlers (the image does not claim to have any), and
-            // hints for other linkers.
+            // Exception handlers of 32-bit x86, and hints for other linkers.
             section.state = .dropped;
         }
         if (flags & scn.comdat != 0) section.root = false;
@@ -840,6 +866,8 @@ fn addObjectSymbols(l: *Linker, name: Object, r: ObjectReader, object_index: u32
                 try l.define(symbols[i], definition);
             } else {
                 symbols[i] = try l.addSymbol(definition);
+                if (raw.section == -1 and std.mem.eql(u8, raw.name, "@feat.00"))
+                    l.objects.items[object_index].has_safe_handlers = raw.value & 1 != 0;
             }
         } else if (raw.class == RawSymbol.external and raw.value > 0) {
             symbols[i] = try l.global(raw.name);
@@ -1018,6 +1046,7 @@ fn addLeader(
             return index;
         },
         select.largest => new.size > old.size,
+        select.newest => l.objects.items[object_index].timestamp > l.objects.items[old_symbol.object].timestamp,
         else => {
             try l.fail("{f}: section {s} has the COMDAT selection {d}, which is not supported", .{
                 name, new.name, selection,
@@ -1094,7 +1123,14 @@ fn addDirective(l: *Linker, name: Object, directive: directives.Directive) !void
             var it = std.mem.tokenizeScalar(u8, value, ',');
             while (it.next()) |symbol| try l.excluded_symbols.put(arena, symbol, {});
         },
-        .@"export" => try l.exports.append(arena, try .parse(value)),
+        .@"export" => {
+            var e: Export = try .parse(value);
+            // The compiler gives the decorated name. C's underscore is not in the table of exports;
+            // LINK.EXE keeps it for functions that take their arguments off the stack.
+            if (l.options.machine == .x86 and std.mem.startsWith(u8, e.name, "_") and e.name.len > 1 and
+                (l.options.is_mingw or std.mem.findScalar(u8, e.name, '@') == null)) e.name = e.name[1..];
+            try l.exports.append(arena, e);
+        },
         .failifmismatch => {
             const key, const setting = std.mem.cutScalar(u8, value, '=') orelse return error.InvalidOption;
             const gop = try l.mismatch_values.getOrPut(arena, key);
@@ -1178,6 +1214,7 @@ const Member = struct {
     name: []const u8,
     /// A table of the archive, not a file.
     special: bool,
+    /// Empty for the files of a thin archive: see `contents`.
     bytes: []const u8,
     next: usize,
 };
@@ -1189,16 +1226,18 @@ fn readMember(archive: Archive, offset: usize) ?Member {
     if (header[58] != '`' or header[59] != '\n') return null;
     const size = std.fmt.parseUnsigned(usize, std.mem.trimEnd(u8, header[48..58], " "), 10) catch return null;
     const start = offset + 60;
-    if (size > bytes.len - start) return null;
-    var contents = bytes[start..][0..size];
+    // Only the tables have contents in a thin archive.
+    const absent = archive.thin and (header[0] != '/' or std.ascii.isDigit(header[1]));
+    if (!absent and size > bytes.len - start) return null;
+    var data: []const u8 = if (absent) "" else bytes[start..][0..size];
     var name = std.mem.trimEnd(u8, header[0..16], " ");
     var special = false;
     if (std.mem.cutPrefix(u8, name, "#1/")) |digits| {
         // BSD: the name comes before the contents.
         const len = std.fmt.parseUnsigned(usize, digits, 10) catch return null;
-        if (len > contents.len) return null;
-        name = std.mem.trimEnd(u8, contents[0..len], "\x00");
-        contents = contents[len..];
+        if (len > data.len) return null;
+        name = std.mem.trimEnd(u8, data[0..len], "\x00");
+        data = data[len..];
     } else if (name.len > 1 and name[0] == '/' and std.ascii.isDigit(name[1])) {
         const at = std.fmt.parseUnsigned(usize, name[1..], 10) catch return null;
         if (at >= archive.long_names.len) return null;
@@ -1210,13 +1249,31 @@ fn readMember(archive: Archive, offset: usize) ?Member {
         name = std.mem.trimEnd(u8, name, "/");
     }
     if (std.mem.startsWith(u8, name, "__.SYMDEF")) special = true;
-    return .{ .name = name, .special = special, .bytes = contents, .next = start + size + (size & 1) };
+    return .{
+        .name = name,
+        .special = special,
+        .bytes = data,
+        .next = if (absent) start else start + size + (size & 1),
+    };
+}
+
+/// The file of a member, which is somewhere else if the archive is thin.
+fn contents(l: *Linker, archive: Archive, member: Member) Error![]const u8 {
+    if (!archive.thin) return member.bytes;
+    if (l.options.member_reader) |reader| {
+        if (try reader.read(reader.context, archive.path, member.name)) |bytes| return bytes;
+    }
+    return l.failNow("{s}: unable to read its member '{s}'", .{ archive.path, member.name });
 }
 
 fn addArchive(l: *Linker, input: Input) Error!void {
     const arena = l.arena;
     const archive_index: u32 = @intCast(l.archives.items.len);
-    var archive: Archive = .{ .path = input.path, .bytes = input.bytes };
+    var archive: Archive = .{
+        .path = input.path,
+        .bytes = input.bytes,
+        .thin = std.mem.startsWith(u8, input.bytes, "!<thin>\n"),
+    };
 
     var index: ?[]const u8 = null;
     var first_member: usize = 8;
@@ -1242,7 +1299,8 @@ fn addArchive(l: *Linker, input: Input) Error!void {
         while (offset < input.bytes.len) {
             const member = readMember(archive, offset) orelse
                 return l.fail("{s}: damaged archive", .{input.path});
-            if (!member.special and !isImportTableMember(member.bytes))
+            // Nobody makes thin import libraries.
+            if (!member.special and (archive.thin or !isImportTableMember(member.bytes)))
                 try l.loadMember(archive_index, offset);
             offset = member.next;
         }
@@ -1269,13 +1327,12 @@ fn addArchive(l: *Linker, input: Input) Error!void {
     while (offset < input.bytes.len) {
         const member = readMember(archive, offset) orelse
             return l.fail("{s}: damaged archive", .{input.path});
-        if (!member.special) try l.indexMember(archive_index, @intCast(offset), member);
+        if (!member.special) try l.indexMember(archive_index, @intCast(offset), try l.contents(archive, member));
         offset = member.next;
     }
 }
 
-fn indexMember(l: *Linker, archive_index: u32, offset: u32, member: Member) Error!void {
-    const bytes = member.bytes;
+fn indexMember(l: *Linker, archive_index: u32, offset: u32, bytes: []const u8) Error!void {
     if (bytes.len < 20) return;
     if (read16(bytes, 0) == 0 and read16(bytes, 2) == 0xffff) {
         if (read16(bytes, 4) == 0) {
@@ -1359,7 +1416,7 @@ fn loadMember(l: *Linker, archive_index: u32, offset: usize) Error!void {
     const archive = l.archives.items[archive_index];
     const member = readMember(archive, offset) orelse
         return l.fail("{s}: damaged archive", .{archive.path});
-    try l.addMember(archive.path, member.name, member.bytes);
+    try l.addMember(archive.path, member.name, try l.contents(archive, member));
 }
 
 // Imports.
@@ -1557,9 +1614,27 @@ fn find(l: *const Linker, name: []const u8) ?u32 {
     return l.globals.get(name);
 }
 
+/// The symbol of a function or variable that is called `name` in C. 32-bit x86 has the size of the
+/// arguments in the names of some functions, which nobody writes in a definition file.
+fn decorated(l: *Linker, name: []const u8) Error![]const u8 {
+    if (l.options.machine != .x86 or l.find(name) != null) return name;
+    const full = try l.mangled(name);
+    if (l.hasDefinition(full)) return full;
+    for (l.symbols.items) |symbol| {
+        if (!symbol.is_global or symbol.kind == .undefined) continue;
+        if (std.mem.findScalar(u8, symbol.name, '@') == null) continue;
+        if (std.mem.eql(u8, decorate.undecorate(symbol.name), name)) return symbol.name;
+    }
+    return full;
+}
+
 /// Defined, or in an archive.
 fn isAvailable(l: *Linker, name: []const u8) Error!bool {
-    const index = l.find(try l.mangled(name)) orelse return false;
+    return l.hasDefinition(try l.mangled(name));
+}
+
+fn hasDefinition(l: *const Linker, name: []const u8) bool {
+    const index = l.find(name) orelse return false;
     const symbol = l.symbols.items[index];
     return symbol.kind != .undefined or symbol.fallback != none;
 }
@@ -1572,7 +1647,8 @@ fn resolve(l: *Linker) Error!void {
         while (l.exports_done < l.exports.items.len) : (l.exports_done += 1) {
             const e = &l.exports.items[l.exports_done];
             if (e.forward != null) continue;
-            if (l.options.machine == .x86 and l.find(e.symbol) == null) e.symbol = try l.mangled(e.symbol);
+            const symbol = try l.decorated(e.symbol);
+            e.symbol = symbol;
             try l.reference(try l.global(e.symbol));
             progress = true;
         }
@@ -1647,10 +1723,16 @@ fn tryFallbacks(l: *Linker) Error!bool {
                 if (l.symbols.items[other].kind != .undefined) continue;
             }
         }
-        if (l.import_hints.get(plain orelse symbol.name)) |hint| {
+        const wanted = plain orelse symbol.name;
+        const by_name = l.import_hints.get(wanted) orelse if (l.options.machine == .x86)
+            // A library exports `f` for `_f@4`.
+            l.import_hints.get(try l.mangled(decorate.undecorate(wanted)))
+        else
+            null;
+        if (by_name) |hint| {
             const has_extension = hasDllExtension(hint.library);
             try l.addImport(.{
-                .symbol = hint.symbol,
+                .symbol = wanted,
                 .dll = try l.arena.print("{s}{s}", .{ hint.library, if (has_extension) "" else ".dll" }),
                 .name = hint.name orelse hint.symbol,
                 .hint = 0,
@@ -1715,7 +1797,11 @@ fn chooseEntry(l: *Linker) Error!void {
         if (!o.no_default_libs) for ([_]bool{ true, false }) |strict| {
             for (entry_points) |point| {
                 if (strict and wanted_windows != null and point.windows != wanted_windows.?) continue;
-                if (!try l.isAvailable(point.main)) continue;
+                if (!try l.isAvailable(point.main)) {
+                    // WinMain takes its 4 arguments off the stack.
+                    if (o.machine != .x86 or !point.windows) continue;
+                    if (!l.hasDefinition(try l.arena.print("_{s}@16", .{point.main}))) continue;
+                }
                 name = try l.mangled(point.startup);
                 windows = point.windows;
                 break;
@@ -1740,8 +1826,7 @@ fn chooseEntry(l: *Linker) Error!void {
             if (!o.is_dll) try l.fail("a program needs an entry point", .{});
         },
         .named => |given| {
-            const decorated = try l.mangled(given);
-            l.entry_symbol = l.find(given) orelse try l.global(decorated);
+            l.entry_symbol = try l.global(try l.decorated(given));
             try l.addRoot(l.entry_symbol);
         },
         .default => if (name) |chosen| {
@@ -1796,6 +1881,7 @@ pub fn link(l: *Linker) Error![]u8 {
     if (o.fold_identical) try l.fold();
 
     if (o.guard_control_flow) try l.buildGuardTables();
+    if (o.machine == .x86) try l.buildHandlerTable();
     try l.buildPseudoRelocs();
     try l.buildImports();
     try l.buildDelayImports();
@@ -1804,6 +1890,7 @@ pub fn link(l: *Linker) Error![]u8 {
     try l.buildDebugDirectory();
     try l.check();
     try l.layout();
+    try l.check();
     try l.writeImage();
     try l.check();
     return l.image;
@@ -2041,6 +2128,13 @@ fn defineGuardSymbols(l: *Linker) Error!void {
     for (guard_names) |names| {
         try l.defineAbsolute(names.table, 0);
         try l.defineAbsolute(names.count, 0);
+    }
+    if (l.options.machine == .x86 and l.hasSafeHandlers()) {
+        const name = try l.mangled("__safe_se_handler_table");
+        if (l.find(name)) |index| if (l.symbols.items[index].kind == .undefined) {
+            l.handler_table = try l.makeSection(.{ .name = ".rdata$~guard", .alignment = 4 });
+            try l.define(index, .{ .name = name, .kind = .defined, .section = l.handler_table });
+        };
     }
     for ([_][]const u8{
         "__guard_flags",              "__guard_eh_cont_table",
@@ -2419,7 +2513,6 @@ pub fn kept(l: *const Linker, index: u32) u32 {
 /// The functions that indirect calls may go to, the import slots whose address is taken, and the
 /// places that longjmp may go to.
 fn buildGuardTables(l: *Linker) Error!void {
-    const arena = l.arena;
     for (guard_names, l.guard_tables, 0..) |names, table, kind| {
         if (table == none or !l.sections.items[table].live) continue;
         var targets: std.array_hash_map.Auto(u64, void) = .empty;
@@ -2461,27 +2554,61 @@ fn buildGuardTables(l: *Linker) Error!void {
             }
         }
 
-        const relocs = try arena.alloc(Reloc, targets.count());
-        for (targets.keys(), relocs, 0..) |key, *reloc, i| reloc.* = .{
-            .offset = @intCast(4 * i),
-            .symbol = try l.addSymbol(.{
-                .name = "",
-                .kind = .defined,
-                .section = @intCast(key >> 32),
-                .value = @as(u32, @truncate(key)),
-            }),
-            .type = l.options.machine.rvaReloc(),
-        };
-        const encoded = try l.encodeRelocs(relocs);
-        const data = try l.zeros(4 * relocs.len);
-        const section = &l.sections.items[table];
-        section.data = data;
-        section.size = @intCast(data.len);
-        section.relocs = encoded;
-        const count_index = l.find(try l.mangled(names.count)) orelse continue;
-        const count_symbol = &l.symbols.items[count_index];
-        if (count_symbol.kind == .absolute and count_symbol.object == none) count_symbol.value = relocs.len;
+        try l.fillGuardTable(table, targets.keys(), names.count);
     }
+}
+
+/// `targets`: sections in the upper halves, offsets in the lower. `finishTables` sorts the table.
+fn fillGuardTable(l: *Linker, table: u32, targets: []const u64, count_name: []const u8) Error!void {
+    const relocs = try l.arena.alloc(Reloc, targets.len);
+    for (targets, relocs, 0..) |key, *reloc, i| reloc.* = .{
+        .offset = @intCast(4 * i),
+        .symbol = try l.addSymbol(.{
+            .name = "",
+            .kind = .defined,
+            .section = @intCast(key >> 32),
+            .value = @as(u32, @truncate(key)),
+        }),
+        .type = l.options.machine.rvaReloc(),
+    };
+    const encoded = try l.encodeRelocs(relocs);
+    const data = try l.zeros(4 * relocs.len);
+    const section = &l.sections.items[table];
+    section.data = data;
+    section.size = @intCast(data.len);
+    section.relocs = encoded;
+    const count_index = l.find(try l.mangled(count_name)) orelse return;
+    const count_symbol = &l.symbols.items[count_index];
+    if (count_symbol.kind == .absolute and count_symbol.object == none) count_symbol.value = relocs.len;
+}
+
+/// Whether everything in the image says which exception handlers it has.
+fn hasSafeHandlers(l: *const Linker) bool {
+    for (l.objects.items) |object| {
+        if (!object.has_safe_handlers) return false;
+    }
+    return true;
+}
+
+/// Windows calls no other exception handlers of a 32-bit x86 image than those in this table. It is
+/// left out if an object does not list its handlers.
+fn buildHandlerTable(l: *Linker) Error!void {
+    if (!l.hasSafeHandlers()) return;
+    var targets: std.array_hash_map.Auto(u64, void) = .empty;
+    for (l.sections.items) |section| {
+        if (section.state != .guard or !std.mem.eql(u8, section.name, ".sxdata")) continue;
+        const object = l.objects.items[section.object];
+        var at: usize = 0;
+        while (at + 4 <= section.data.len) : (at += 4) {
+            const index = read32(section.data, at);
+            if (index >= object.symbols.len or object.symbols[index] == none)
+                return l.fail("{f}: damaged section {s}", .{ object, section.name });
+            try l.addGuardTarget(&targets, object.symbols[index]);
+        }
+    }
+    l.handler_count = targets.count();
+    if (l.handler_table == none or !l.sections.items[l.handler_table].live) return;
+    try l.fillGuardTable(l.handler_table, targets.keys(), "__safe_se_handler_count");
 }
 
 fn addGuardTarget(l: *Linker, targets: *std.array_hash_map.Auto(u64, void), index: u32) Error!void {
@@ -3017,17 +3144,14 @@ fn buildExports(l: *Linker) Error!void {
 }
 
 fn buildResources(l: *Linker) Error!void {
-    var from_object: u32 = none;
+    // Objects have resources that other tools converted already. The sections of one are used as they
+    // are; several, or some with `.res` files, are taken apart and put together again.
+    var objects: std.array_hash_map.Auto(u32, void) = .empty;
     for (l.sections.items) |section| {
-        if (!section.live or section.state != .active) continue;
-        if (!std.mem.eql(u8, baseName(section.name), ".rsrc")) continue;
-        // Converted by other tools already. These do not merge.
-        if ((from_object != none and from_object != section.object) or l.resource_list.items.len > 0) {
-            return l.fail("{f}: more than one object or resource file has resources; give them all as .res files", .{
-                l.objects.items[section.object],
-            });
-        }
-        from_object = section.object;
+        if (isResourceSection(section)) try objects.put(l.arena, section.object, {});
+    }
+    if (objects.count() > 1 or l.resource_list.items.len > 0) {
+        for (objects.keys()) |object| try l.takeResources(object);
     }
     if (l.resource_list.items.len == 0) return;
 
@@ -3061,6 +3185,46 @@ fn buildResources(l: *Linker) Error!void {
     };
     const encoded = try l.encodeRelocs(relocs);
     l.sections.items[section].relocs = encoded;
+}
+
+fn isResourceSection(section: Section) bool {
+    return section.live and section.state == .active and std.mem.eql(u8, baseName(section.name), ".rsrc");
+}
+
+/// Moves the resources of an object to `resource_list`.
+fn takeResources(l: *Linker, object_index: u32) Error!void {
+    const object = l.objects.items[object_index];
+    const sections = l.sections.items[object.first_section..][0..object.section_count];
+    // `.rsrc$01` has the directory and `.rsrc$02` the data. Some tools have both in `.rsrc`.
+    var tree: ?Section = null;
+    for (sections) |*section| {
+        if (!isResourceSection(section.*)) continue;
+        if (tree == null or std.mem.lessThan(u8, section.name, tree.?.name)) tree = section.*;
+        section.live = false;
+    }
+    const directory_section = tree orelse return;
+
+    // Where the addresses of the resources in the directory lead to.
+    var targets: resources.Targets = .empty;
+    for (0..relocCount(directory_section)) |i| {
+        const reloc = relocAt(directory_section, i);
+        const symbol = l.symbols.items[l.relocSymbol(directory_section, reloc)];
+        if (reloc.type != l.options.machine.rvaReloc() or symbol.kind != .defined or symbol.section == none or
+            @as(u64, reloc.offset) + 4 > directory_section.data.len)
+        {
+            return l.fail("{f}: section {s} has other relocations than those of resources", .{
+                object, directory_section.name,
+            });
+        }
+        const data = l.sections.items[symbol.section].data;
+        const start = symbol.value + read32(directory_section.data, reloc.offset);
+        if (start > data.len) return l.fail("{f}: damaged resources", .{object});
+        try targets.put(l.arena, reloc.offset, data[@intCast(start)..]);
+    }
+    resources.parseTree(l.arena, directory_section.data, &targets, &l.resource_list) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return l.fail("{f}: damaged resources", .{object}),
+    };
 }
 
 fn describeResource(l: *Linker, id: resources.Id) Error![]const u8 {
@@ -3319,6 +3483,25 @@ fn layout(l: *Linker) Error!void {
     }
     std.mem.sort(Output, list, {}, outputLessThan);
 
+    try l.assignAddresses(list);
+    try l.check();
+    if (l.options.machine == .aarch64 and l.image_size >= l.options.branch_reach / 2 and try l.addThunks(list)) {
+        l.outputs.clearRetainingCapacity();
+        try l.assignAddresses(list);
+        try l.check();
+    }
+    if (l.outputs.items.len + 1 > max_outputs)
+        return l.fail("the image has {d} sections, more than Windows loads", .{l.outputs.items.len + 1});
+
+    var offset: u64 = l.headers_size;
+    for (l.outputs.items) |*output| {
+        output.file_offset = if (output.file_size == 0) 0 else @intCast(offset);
+        offset += output.file_size;
+    }
+}
+
+fn assignAddresses(l: *Linker, list: []const Output) Error!void {
+    const arena = l.arena;
     // One more for `.reloc`.
     const headers = l.options.dos_stub.len + 4 + 20 + l.optionalHeaderSize() + (40 * (list.len + 1));
     l.headers_size = @intCast(alignUp(headers, file_alignment));
@@ -3364,15 +3547,144 @@ fn layout(l: *Linker) Error!void {
         try l.outputs.append(arena, placed);
         rva = alignUp(address + size, section_alignment);
     }
-    if (l.outputs.items.len + 1 > max_outputs)
-        return l.fail("the image has {d} sections, more than Windows loads", .{l.outputs.items.len + 1});
     l.image_size = @intCast(rva);
+}
 
-    var offset: u64 = l.headers_size;
-    for (l.outputs.items) |*output| {
-        output.file_offset = if (output.file_size == 0) 0 else @intCast(offset);
-        offset += output.file_size;
+/// A detour to `symbol` for the branches of some sections that are next to each other.
+const Thunk = struct {
+    /// Index in the list of outputs, not in `outputs`.
+    output: u32,
+    group: u32,
+    symbol: u32,
+};
+
+fn thunkKey(section: u32, reloc: usize) u64 {
+    return (@as(u64, section) << 32) | reloc;
+}
+
+/// Splits the sections of an output into groups that a branch crosses easily.
+const ThunkGroups = struct {
+    size: u32,
+    start: ?u32 = null,
+    number: u32 = 0,
+
+    fn of(groups: *ThunkGroups, section: *const Section) u32 {
+        const start = groups.start orelse section.rva;
+        if (section.rva + section.size - start > groups.size and start != section.rva) {
+            groups.number += 1;
+            groups.start = section.rva;
+        } else groups.start = start;
+        return groups.number;
     }
+};
+
+/// A call of ARM64 reaches 128 MB. For calls that go further, code is added behind each group of
+/// sections that jumps to any address. Needs the addresses of everything as they are without that
+/// code, and returns whether they have to be assigned again.
+fn addThunks(l: *Linker, list: []Output) Error!bool {
+    const arena = l.arena;
+    const reach = l.options.branch_reach;
+    const group_size = reach / 2;
+    const thunk_size = 12;
+
+    const Use = struct { key: u64, thunk: u32 };
+    var wanted: std.array_hash_map.Auto(Thunk, void) = .empty;
+    var uses: std.ArrayList(Use) = .empty;
+    // How much further away things can be after the new code is there.
+    var margin = reach / 64;
+    while (true) : (margin *= 2) {
+        wanted.clearRetainingCapacity();
+        uses.clearRetainingCapacity();
+        var added: u64 = 0;
+        for (list, 0..) |output, number| {
+            if (output.flags & scn.execute == 0) continue;
+            var groups: ThunkGroups = .{ .size = group_size };
+            var alignment: u32 = 1;
+            for (output.sections.items) |index| {
+                const section = &l.sections.items[index];
+                if (section.size == 0) continue;
+                alignment = @max(alignment, section.alignment);
+                const group = groups.of(section);
+                for (0..relocCount(section.*)) |i| {
+                    const reloc = relocAt(section.*, i);
+                    if (reloc.type != 3 or @as(u64, reloc.offset) + 4 > section.data.len) continue;
+                    // One with an offset from its symbol is not made by any compiler.
+                    if (read32(section.data, reloc.offset) & 0x03ff_ffff != 0) continue;
+                    const symbol = l.relocSymbol(section.*, reloc);
+                    if (l.symbols.items[symbol].kind != .defined) continue;
+                    const from: i64 = section.rva + reloc.offset;
+                    const distance = @abs(@as(i64, l.symbolRva(symbol)) - from);
+                    if (distance + margin < reach) continue;
+                    const gop = try wanted.getOrPut(arena, .{
+                        .output = @intCast(number),
+                        .group = group,
+                        .symbol = symbol,
+                    });
+                    try uses.append(arena, .{ .key = thunkKey(index, i), .thunk = @intCast(gop.index) });
+                }
+            }
+            added += section_alignment + (@as(u64, alignment) * (groups.number + 1));
+        }
+        if (wanted.count() == 0) return false;
+        added += thunk_size * wanted.count();
+        if (added <= margin or margin >= reach / 4) break;
+    }
+
+    const thunks = wanted.keys();
+    const symbols = try arena.alloc(u32, thunks.len);
+    var done: usize = 0;
+    for (list, 0..) |*output, number| {
+        if (done == thunks.len or thunks[done].output != number) continue;
+        var sections: std.ArrayList(u32) = .empty;
+        var groups: ThunkGroups = .{ .size = group_size };
+        for (output.sections.items) |index| {
+            const section = l.sections.items[index];
+            if (section.size > 0 and done < thunks.len and thunks[done].output == number and
+                groups.of(&section) > thunks[done].group)
+            {
+                try sections.append(arena, try l.makeThunks(output.name, thunks, symbols, &done));
+            }
+            try sections.append(arena, index);
+        }
+        if (done < thunks.len and thunks[done].output == number)
+            try sections.append(arena, try l.makeThunks(output.name, thunks, symbols, &done));
+        output.sections = sections;
+    }
+    assert(done == thunks.len);
+    for (uses.items) |use| try l.thunks.put(arena, use.key, symbols[use.thunk]);
+    return true;
+}
+
+/// The section with the thunks of one group, which start at `done`.
+fn makeThunks(l: *Linker, name: []const u8, thunks: []const Thunk, symbols: []u32, done: *usize) Error!u32 {
+    const start = done.*;
+    var end = start;
+    while (end < thunks.len and thunks[end].output == thunks[start].output and thunks[end].group == thunks[start].group)
+        end += 1;
+    done.* = end;
+
+    const data = try l.arena.alloc(u8, 12 * (end - start));
+    const relocs = try l.arena.alloc(Reloc, 2 * (end - start));
+    for (thunks[start..end], 0..) |thunk, i| {
+        const at: u32 = @intCast(12 * i);
+        write32(data, at, 0x9000_0010); // adrp x16, symbol
+        write32(data, at + 4, 0x9100_0210); // add x16, x16, symbol
+        write32(data, at + 8, 0xd61f_0200); // br x16
+        relocs[2 * i] = .{ .offset = at, .symbol = thunk.symbol, .type = 4 };
+        relocs[(2 * i) + 1] = .{ .offset = at + 4, .symbol = thunk.symbol, .type = 6 };
+    }
+    const section = try l.makeSection(.{
+        .name = name,
+        .data = data,
+        .alignment = 4,
+        .flags = scn.code | scn.execute | scn.read,
+        .relocs = relocs,
+        .live = true,
+    });
+    for (symbols[start..end], 0..) |*symbol, i| {
+        symbol.* = try l.addSymbol(.{ .name = "", .kind = .defined, .section = section, .value = 12 * i });
+    }
+    return section;
 }
 
 fn optionalHeaderSize(l: *const Linker) usize {
@@ -3427,7 +3739,7 @@ fn writeImage(l: *Linker) Error!void {
             const len = @min(section.data.len, out.len);
             @memcpy(out[0..len], section.data[0..len]);
             @memset(out[len..], 0);
-            try l.relocate(section, @intCast(number), out);
+            try l.relocate(index, @intCast(number), out);
         }
     }
     try l.check();
@@ -3494,7 +3806,7 @@ fn finishTables(l: *Linker, file: []u8) Error!void {
         else
             sortEntries(8, bytes);
     }
-    for (l.guard_tables) |table| {
+    for (l.guard_tables ++ [_]u32{l.handler_table}) |table| {
         if (table == none) continue;
         const section = l.sections.items[table];
         if (!section.live or section.size == 0) continue;
@@ -3619,6 +3931,8 @@ fn writeHeaders(l: *Linker, names: []const [8]u8, strings_offset: u32) void {
     if (o.dynamic_base) dll_flags |= 0x40;
     if (o.dynamic_base and o.high_entropy_va and o.large_address_aware and is64) dll_flags |= 0x20;
     if (o.nx_compatible) dll_flags |= 0x100;
+    // Nothing in the image is an exception handler, and everything says so.
+    if (o.machine == .x86 and l.handler_count == 0 and l.hasSafeHandlers()) dll_flags |= 0x400;
     if (o.guard_control_flow) dll_flags |= 0x4000;
     if (o.terminal_server_aware and !o.is_dll) dll_flags |= 0x8000;
     write16(optional, 70, dll_flags);
@@ -3731,12 +4045,14 @@ const Place = struct {
     section_offset: u32,
 };
 
-fn relocate(l: *Linker, section: Section, output: u32, bytes: []u8) Error!void {
+fn relocate(l: *Linker, section_index: u32, output: u32, bytes: []u8) Error!void {
+    const section = l.sections.items[section_index];
     const base = l.options.image_base.?;
     for (0..relocCount(section)) |i| {
         const reloc = relocAt(section, i);
         if (reloc.type == 0) continue;
-        const index = l.relocSymbol(section, reloc);
+        const index = (if (l.thunks.count() > 0) l.thunks.get(thunkKey(section_index, i)) else null) orelse
+            l.relocSymbol(section, reloc);
         const symbol = l.symbols.items[index];
         var place: Place = .{ .rva = 0, .absolute = false, .section = 0, .section_offset = 0 };
         switch (symbol.kind) {
@@ -4316,6 +4632,135 @@ test "the largest COMDAT section wins, equal ones have to be equal" {
     }
 }
 
+test "the newest COMDAT section wins" {
+    var arena_instance: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+
+    const user: TestObject = .{
+        .sections = &.{.{ .name = ".text", .data = &.{0xc3}, .flags = text_flags }},
+        .symbols = &.{
+            .{ .name = "mainCRTStartup", .section = 1 },
+            .{ .name = "x" },
+        },
+    };
+    const names = [_][]const u8{ "old", "new", "mid" };
+    const times = [_]u32{ 100, 300, 200 };
+    var l: Linker = try .init(arena, test_options);
+    try l.addInput(.{ .path = "user.obj", .bytes = try user.build(arena) });
+    for (names, times) |name, time| {
+        const object: TestObject = .{
+            .sections = &.{.{ .name = ".rdata", .data = name, .selection = select.newest }},
+            .symbols = &.{.{ .name = "x", .section = 1 }},
+        };
+        const bytes = try object.build(arena);
+        write32(bytes, 4, time);
+        try l.addInput(.{ .path = name, .bytes = bytes });
+    }
+    const image = try linkTest(&l);
+    try testing.expectEqualStrings("new", image.at(l.symbolRva(l.find("x").?))[0..3]);
+}
+
+test "members of a thin archive" {
+    var arena_instance: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+
+    const user: TestObject = .{
+        .sections = &.{.{
+            .name = ".text",
+            .data = &.{ 0xe9, 0, 0, 0, 0 },
+            .flags = text_flags,
+            .relocs = &.{.{ .offset = 1, .symbol = 3, .type = 4 }},
+        }},
+        .symbols = &.{
+            .{ .name = "mainCRTStartup", .section = 1 },
+            .{ .name = "f" },
+        },
+    };
+    const member: TestObject = .{
+        .sections = &.{.{ .name = ".text", .data = &.{ 0x90, 0xc3 }, .flags = text_flags }},
+        .symbols = &.{.{ .name = "f", .section = 1, .value = 1 }},
+    };
+    const Files = struct {
+        bytes: []const u8,
+
+        fn read(context: *anyopaque, archive: []const u8, name: []const u8) Error!?[]const u8 {
+            const files: *@This() = @ptrCast(@alignCast(context));
+            if (!std.mem.eql(u8, archive, "libs/thin.a") or !std.mem.eql(u8, name, "objects/f.obj")) return null;
+            return files.bytes;
+        }
+    };
+    var files: Files = .{ .bytes = try member.build(arena) };
+
+    // The table of long names, and only the header of the member.
+    var archive: std.ArrayList(u8) = .empty;
+    try archive.appendSlice(arena, "!<thin>\n");
+    try testMember(arena, &archive, "//", "objects/f.obj/\n");
+    try archive.appendSlice(arena, try arena.print("{s:<16}{d:<12}{s:<6}{s:<6}{s:<8}{d:<10}`\n", .{
+        "/0", 0, "", "", "0", files.bytes.len,
+    }));
+
+    for ([_]bool{ true, false }) |is_whole| {
+        var options = test_options;
+        options.member_reader = .{ .context = &files, .read = Files.read };
+        var l: Linker = try .init(arena, options);
+        try l.addInput(.{ .path = "user.obj", .bytes = try user.build(arena) });
+        try l.addInput(.{ .path = "libs/thin.a", .bytes = archive.items, .whole_archive = is_whole });
+        const image = try linkTest(&l);
+        try testing.expectEqual(l.symbolRva(l.find("f").?), 0x1005 +% read32(image.at(0x1001), 0));
+    }
+    var l: Linker = try .init(arena, test_options);
+    try testing.expectError(error.LinkFailure, l.addInput(.{ .path = "libs/thin.a", .bytes = archive.items }));
+}
+
+test "resources of several objects" {
+    var arena_instance: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+
+    var l: Linker = try .init(arena, test_options);
+    for ([_]u16{ 2, 1 }) |number| {
+        var one = [_]resources.Resource{.{
+            .type = .{ .number = 10 },
+            .name = .{ .number = number },
+            .language = 0x409,
+            .data = "data",
+        }};
+        const built = try resources.build(arena, &one);
+        // Its first section has the symbols 0 and 1.
+        const object: TestObject = .{
+            .sections = &.{
+                .{
+                    .name = ".rsrc$01",
+                    .data = built.bytes,
+                    .relocs = &.{.{ .offset = built.fixups[0], .symbol = 0, .type = 3 }},
+                },
+                .{ .name = ".text", .data = &.{0xc3}, .flags = text_flags },
+            },
+            .symbols = &.{
+                .{ .name = if (number == 1) "mainCRTStartup" else "other", .section = 2 },
+            },
+        };
+        try l.addInput(.{ .path = "a.obj", .bytes = try object.build(arena) });
+    }
+    const image = try linkTest(&l);
+    try testing.expectEqual(@as(usize, 2), l.resource_list.items.len);
+    const start, _ = image.directoryAt(directory.resource);
+    const tree = image.at(start);
+    // One type with two names in order.
+    try testing.expectEqual(@as(u16, 1), read16(tree, 14));
+    try testing.expectEqual(@as(u32, 10), read32(tree, 16));
+    const names = tree[read32(tree, 20) & 0x7fff_ffff ..];
+    try testing.expectEqual(@as(u16, 2), read16(names, 14));
+    try testing.expectEqual(@as(u32, 1), read32(names, 16));
+    try testing.expectEqual(@as(u32, 2), read32(names, 24));
+    const languages = tree[read32(names, 28) & 0x7fff_ffff ..];
+    const leaf = tree[read32(languages, 20)..];
+    try testing.expectEqual(@as(u32, 4), read32(leaf, 4));
+    try testing.expectEqualStrings("data", image.at(read32(leaf, 0))[0..4]);
+}
+
 test "weak, common and absolute symbols" {
     var arena_instance: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_instance.deinit();
@@ -4480,6 +4925,57 @@ test "imports by name and by number from an archive" {
         try testing.expectEqual(@as(u16, 0x25ff), read16(image.at(jump), 0));
         try testing.expectEqual(slots, jump + 6 + read32(image.at(jump + 2), 0));
         try testing.expectEqual(slots + 16, 0x100b + read32(image.at(0x1007), 0));
+    }
+}
+
+test "tables for control flow guard" {
+    var arena_instance: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+
+    // The parts of the load configuration that the linker fills, in any place.
+    const object: TestObject = .{
+        .sections = &.{
+            .{ .name = ".text", .data = &.{ 0xc3, 0xc3, 0xc3 }, .flags = text_flags },
+            .{
+                .name = ".rdata",
+                .data = &@as([148]u8, @splat(0)),
+                .relocs = &.{
+                    .{ .offset = 128, .symbol = 10, .type = 1 },
+                    .{ .offset = 136, .symbol = 11, .type = 1 },
+                    .{ .offset = 144, .symbol = 12, .type = 2 },
+                },
+            },
+            .{ .name = ".gfids$y", .data = &.{ 8, 0, 0, 0 } },
+        },
+        .symbols = &.{
+            .{ .name = "mainCRTStartup", .section = 1, .is_function = true }, // 6
+            .{ .name = "unused", .section = 1, .value = 1, .is_function = true },
+            .{ .name = "target", .section = 1, .value = 2, .is_function = true },
+            .{ .name = "_load_config_used", .section = 2 },
+            .{ .name = "__guard_fids_table" }, // 10
+            .{ .name = "__guard_fids_count" },
+            .{ .name = "__guard_flags" },
+        },
+    };
+    for ([_]bool{ true, false }) |is_guarded| {
+        var options = test_options;
+        options.guard_control_flow = is_guarded;
+        var l: Linker = try .init(arena, options);
+        try l.addInput(.{ .path = "a.obj", .bytes = try object.build(arena) });
+        const image = try linkTest(&l);
+        const config = image.at(l.symbolRva(l.find("_load_config_used").?));
+        try testing.expectEqual(is_guarded, read16(image.optional(), 70) & 0x4000 != 0);
+        try testing.expectEqual(@as(u64, if (is_guarded) 2 else 0), read64(config, 136));
+        try testing.expectEqual(is_guarded, read32(config, 144) & 0x400 != 0);
+        if (!is_guarded) {
+            try testing.expectEqual(@as(u64, 0), read64(config, 128));
+            continue;
+        }
+        // The entry point and the function in the list, sorted.
+        const table = image.at(@intCast(read64(config, 128) - 0x1_4000_0000));
+        try testing.expectEqual(@as(u32, 0x1000), read32(table, 0));
+        try testing.expectEqual(@as(u32, 0x1002), read32(table, 4));
     }
 }
 
@@ -4667,6 +5163,164 @@ test "ARM64 relocations" {
     try testing.expectEqual(@as(u32, 0x94000003), read32(text, 12));
     try testing.expectEqual(@as(u32, 0x54000000 + (2 << 5)), read32(text, 16));
     try testing.expectEqual(@as(u32, 0x36000000 + (1 << 5)), read32(text, 20));
+}
+
+test "32-bit x86: relocations, exception handlers and decorated names" {
+    var arena_instance: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+
+    for ([_]enum { handler, no_handler, unsafe }{ .handler, .no_handler, .unsafe }) |case| {
+        const object: TestObject = .{
+            .machine = .x86,
+            .sections = &.{
+                .{
+                    .name = ".text",
+                    // call handler; mov eax, [__load_config_used]; ret; handler: ret; f: ret 8
+                    .data = &.{ 0xe8, 0, 0, 0, 0, 0xa1, 0, 0, 0, 0, 0xc3, 0xc3, 0xc2, 8, 0 },
+                    .flags = text_flags,
+                    .relocs = &.{
+                        .{ .offset = 1, .symbol = 7, .type = 0x14 },
+                        .{ .offset = 6, .symbol = 8, .type = 6 },
+                    },
+                },
+                .{
+                    .name = ".rdata",
+                    .data = &@as([72]u8, @splat(0)),
+                    .relocs = &.{
+                        .{ .offset = 64, .symbol = 9, .type = 6 },
+                        .{ .offset = 68, .symbol = 10, .type = 6 },
+                    },
+                },
+                .{ .name = ".sxdata", .data = if (case == .no_handler) "" else &.{ 7, 0, 0, 0 }, .flags = scn.info },
+            },
+            .symbols = &.{
+                .{ .name = "_mainCRTStartup", .section = 1, .is_function = true },
+                .{ .name = "_handler", .section = 1, .value = 11, .is_function = true },
+                .{ .name = "__load_config_used", .section = 2 },
+                .{ .name = "___safe_se_handler_table" },
+                .{ .name = "___safe_se_handler_count" },
+                .{ .name = "@feat.00", .section = -1, .value = @intFromBool(case != .unsafe), .class = RawSymbol.static },
+                .{ .name = "_f@8", .section = 1, .value = 12, .is_function = true },
+            },
+        };
+        var options = test_options;
+        options.machine = .x86;
+        options.exports = &.{.{ .name = "f", .symbol = "f" }};
+        var l: Linker = try .init(arena, options);
+        try l.addInput(.{ .path = "a.obj", .bytes = try object.build(arena) });
+        const image = try linkTest(&l);
+        const text = image.at(0x1000);
+        const config = l.symbolRva(l.find("__load_config_used").?);
+        try testing.expectEqual(@as(u32, 6), read32(text, 1));
+        try testing.expectEqual(0x40_0000 + config, read32(text, 6));
+
+        // The first address to change is that in the code: type 3, offset 6.
+        const base_relocs, _ = image.directoryAt(directory.base_reloc);
+        try testing.expectEqual(@as(u32, 0x1000), read32(image.at(base_relocs), 0));
+        try testing.expectEqual(@as(u16, 0x3006), read16(image.at(base_relocs), 8));
+
+        const has_table = case == .handler;
+        const table = read32(image.at(config), 64);
+        const count = read32(image.at(config), 68);
+        try testing.expectEqual(@as(u32, @intFromBool(has_table)), count);
+        if (has_table) try testing.expectEqual(@as(u32, 0x100b), read32(image.at(table - 0x40_0000), 0));
+        if (case == .unsafe) try testing.expectEqual(@as(u32, 0), table);
+        // IMAGE_DLLCHARACTERISTICS_NO_SEH
+        try testing.expectEqual(case == .no_handler, read16(image.optional(), 70) & 0x400 != 0);
+
+        const exports, _ = image.directoryAt(directory.exports);
+        const functions = read32(image.at(exports), 28);
+        try testing.expectEqual(@as(u32, 0x100c), read32(image.at(functions), 0));
+        const names = read32(image.at(exports), 32);
+        try testing.expectEqualStrings("f", image.string(read32(image.at(names), 0)));
+    }
+}
+
+test "32-bit x86: a function of a library that is not declared with its arguments" {
+    var arena_instance: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+
+    const object: TestObject = .{
+        .machine = .x86,
+        .sections = &.{.{
+            .name = ".text",
+            .data = &.{ 0xe8, 0, 0, 0, 0 },
+            .flags = text_flags,
+            .relocs = &.{.{ .offset = 1, .symbol = 3, .type = 0x14 }},
+        }},
+        .symbols = &.{
+            .{ .name = "_mainCRTStartup", .section = 1 },
+            .{ .name = "_ExitProcess@4" },
+        },
+    };
+    var options = test_options;
+    options.machine = .x86;
+    options.import_hints = &.{.{ .symbol = "_ExitProcess", .name = "ExitProcess", .library = "kernel32", .is_code = true }};
+    var l: Linker = try .init(arena, options);
+    try l.addInput(.{ .path = "a.obj", .bytes = try object.build(arena) });
+    const image = try linkTest(&l);
+    const imports, _ = image.directoryAt(directory.imports);
+    try testing.expectEqualStrings("kernel32.dll", image.string(read32(image.at(imports), 12)));
+    const slots, _ = image.directoryAt(directory.iat);
+    try testing.expectEqualStrings("ExitProcess", image.string(read32(image.at(slots), 0) + 2));
+    // jmp [slot]
+    const jump = 0x1005 +% read32(image.at(0x1001), 0);
+    try testing.expectEqual(@as(u16, 0x25ff), read16(image.at(jump), 0));
+    try testing.expectEqual(0x40_0000 + slots, read32(image.at(jump + 2), 0));
+}
+
+test "ARM64 calls that are too far go through other code" {
+    var arena_instance: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+
+    var near: [12]u8 = undefined;
+    write32(&near, 0, 0x94000000); // bl far
+    write32(&near, 4, 0x94000000); // bl far
+    write32(&near, 8, 0xd65f03c0);
+    var far: [8]u8 = undefined;
+    write32(&far, 0, 0x94000000); // bl mainCRTStartup
+    write32(&far, 4, 0xd65f03c0);
+    const between = try arena.alloc(u8, 0x18_0000);
+    @memset(between, 0);
+    const object: TestObject = .{
+        .machine = .aarch64,
+        .sections = &.{
+            .{ .name = ".text", .data = &near, .flags = text_flags, .relocs = &.{
+                .{ .offset = 0, .symbol = 7, .type = 3 },
+                .{ .offset = 4, .symbol = 7, .type = 3 },
+            } },
+            .{ .name = ".text", .data = between, .flags = text_flags },
+            .{ .name = ".text", .data = &far, .flags = text_flags, .relocs = &.{
+                .{ .offset = 0, .symbol = 6, .type = 3 },
+            } },
+        },
+        .symbols = &.{
+            .{ .name = "mainCRTStartup", .section = 1 },
+            .{ .name = "far", .section = 3 },
+        },
+    };
+    var options = test_options;
+    options.machine = .aarch64;
+    options.branch_reach = 1 << 20;
+    var l: Linker = try .init(arena, options);
+    try l.addInput(.{ .path = "a.obj", .bytes = try object.build(arena) });
+    const image = try linkTest(&l);
+    const text = image.at(0x1000);
+    // Both calls use the same detour, right behind their function.
+    try testing.expectEqual(@as(u32, 0x94000003), read32(text, 0));
+    try testing.expectEqual(@as(u32, 0x94000002), read32(text, 4));
+    // `far` is at 0x181018.
+    try testing.expectEqual(@as(u32, 0x90000c10), read32(text, 12));
+    try testing.expectEqual(@as(u32, 0x91006210), read32(text, 16));
+    try testing.expectEqual(@as(u32, 0xd61f0200), read32(text, 20));
+    const second = image.at(0x18_1018);
+    try testing.expectEqual(@as(u32, 0x94000002), read32(second, 0));
+    // To the page of the start, 0x180 pages back.
+    try testing.expectEqual(@as(u32, 0x90fff410), read32(second, 8));
+    try testing.expectEqual(@as(u32, 0x91000210), read32(second, 12));
 }
 
 test "MinGW: data of a dynamic library without a declaration" {

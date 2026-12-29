@@ -199,6 +199,7 @@ const Job = struct {
             .lse = cx.target.cpu.has(.aarch64, .lse),
             .frame = !cx.mod.strip or !cx.mod.omit_frame_pointer,
             .probe = cx.target.os.tag == .windows,
+            .adjacent = cx.target.os.tag == .windows,
             .varargs = cx.target.os.tag == .windows and zcu.typeToFunc(cx.fn_type).?.is_var_args,
         }, &sink);
         front.why = "a far jump";

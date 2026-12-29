@@ -180,6 +180,16 @@ const Finder = struct {
         return null;
     }
 
+    fn readMember(context: *anyopaque, archive: []const u8, name: []const u8) Linker.Error!?[]const u8 {
+        const finder: *Finder = @ptrCast(@alignCast(context));
+        const arena = finder.image.arena_state.allocator();
+        const path = if (std.fs.path.isAbsolute(name))
+            name
+        else
+            try std.fs.path.join(arena, &.{ std.fs.path.dirname(archive) orelse ".", name });
+        return readAt(arena, finder.comp.io, .cwd(), path);
+    }
+
     fn readAt(arena: Allocator, io: Io, dir: Io.Dir, path: []const u8) error{OutOfMemory}!?[]const u8 {
         return dir.readFileAlloc(io, path, arena, .unlimited) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -240,6 +250,8 @@ pub fn finish(
         .subsystem_minor = options.minor_subsystem_version orelse 0,
         .image_base = image_base,
         .dynamic_base = options.dynamicbase,
+        // 32-bit programs can take addresses over 2 GB for negative numbers.
+        .large_address_aware = machine != .x86,
         .gc_sections = optimize,
         .fold_identical = optimize and stripped,
         .force_unresolved = options.allow_shlib_undefined orelse false,
@@ -249,6 +261,7 @@ pub fn finish(
         .merges = if (is_efi) &.{.{ ".rdata", ".data" }} else &.{},
         .alternate_names = if (!is_efi and comp.config.link_libc and target.abi.isGnu()) &gnu_names else &.{},
         .library_finder = .{ .context = &finder, .find = Finder.find },
+        .member_reader = .{ .context = &finder, .read = Finder.readMember },
         .build_id = options.build_id != .none,
         .reproducible = options.repro,
         .timestamp = if (options.repro) null else 0,
@@ -368,8 +381,6 @@ fn readDefinitions(
         link_options.version_minor = version.minor;
     };
     for (module.exports.items) |e| {
-        if (e.import_name != null)
-            return diags.fail("{s}: '{s}' has an import name, which is only for import libraries", .{ path, e.name });
         const symbol = e.name;
         const name = e.export_as orelse plain: {
             const decorated = e.ext_name orelse break :plain if (machine == .I386)
@@ -388,6 +399,7 @@ fn readDefinitions(
             .data = e.type == .DATA,
             .constant = e.type == .CONST,
             .private = e.private,
+            .import_name = e.import_name,
         });
     }
 }
@@ -409,7 +421,7 @@ fn writeImportLibrary(comp: *Compilation, linker: *const Linker, name: []const u
             .name = if (is_plain) e.name else try arena.print("_{s}", .{e.name}),
             .mangled_symbol_name = null,
             .ext_name = null,
-            .import_name = null,
+            .import_name = e.import_name,
             .export_as = null,
             .no_name = e.no_name,
             .ordinal = e.ordinal,

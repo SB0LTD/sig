@@ -2132,6 +2132,7 @@ fn gen(
         try self.asmRegisterRegister(.{ ._, .mov }, .rbp, .rsp);
         try self.asmPseudoRegister(.pseudo_cfi_def_cfa_register_r, .rbp);
         const backpatch_push_callee_preserved_regs = try self.asmPlaceholder();
+        const backpatch_save_vectors = if (fn_info.cc == .x86_64_win) try self.asmVectorPlaceholders() else null;
         const backpatch_frame_align = try self.asmPlaceholder();
         const backpatch_frame_align_extra = try self.asmPlaceholder();
         const backpatch_stack_alloc = try self.asmPlaceholder();
@@ -2236,6 +2237,7 @@ fn gen(
                     .column = func.rbrace_column,
                 } },
             });
+            const backpatch_restore_vectors = if (fn_info.cc == .x86_64_win) try self.asmVectorPlaceholders() else null;
             if (self.stack_guard) |slot| {
                 try self.asmRegisterMemory(.{ ._, .mov }, .r11, .{
                     .base = .{ .frame = slot },
@@ -2254,6 +2256,7 @@ fn gen(
             try self.asmPseudoRegisterImmediate(.pseudo_cfi_def_cfa_ri_s, .rsp, .s(8));
             try self.asmOpOnly(.{ ._, .ret });
             break :epilogue .{
+                .backpatch_restore_vectors = backpatch_restore_vectors,
                 .backpatch_stack_dealloc = backpatch_stack_dealloc,
                 .backpatch_pop_callee_preserved_regs = backpatch_pop_callee_preserved_regs,
             };
@@ -2263,6 +2266,12 @@ fn gen(
         const need_frame_align = frame_layout.stack_mask != std.math.maxInt(u32);
         const need_stack_adjust = frame_layout.stack_adjust > 0;
         const need_save_reg = frame_layout.save_reg_list.count() > 0;
+        if (frame_layout.saved_vectors != 0) {
+            const pushed: u32 = @intCast(frame_layout.save_reg_list.size(self.target));
+            try self.setVectorSaves(backpatch_save_vectors.?, pushed, frame_layout.saved_vectors);
+            if (epilogue) |e|
+                try self.setVectorRestores(e.backpatch_restore_vectors.?, pushed, frame_layout.saved_vectors);
+        }
         if (need_frame_align) {
             const page_align = @as(u32, std.math.maxInt(u32)) << 12;
             self.mir_instructions.set(backpatch_frame_align, .{
@@ -2327,7 +2336,7 @@ fn gen(
                 });
             }
         }
-        if (epilogue) |e| if (need_frame_align or need_stack_adjust) {
+        if (epilogue) |e| if (need_frame_align or need_stack_adjust or frame_layout.saved_vectors != 0) {
             self.mir_instructions.set(e.backpatch_stack_dealloc, switch (-frame_layout.save_reg_list.size(self.target)) {
                 0 => .{
                     .tag = .mov,
@@ -2366,6 +2375,66 @@ fn gen(
             });
         }
     } else try self.genMainBody(zir, func_zir_inst, func.comptime_args, air_arg_count);
+}
+
+/// Room for `setVectorSaves` or `setVectorRestores`.
+pub fn asmVectorPlaceholders(self: *CodeGen) !Mir.Inst.Index {
+    const first = try self.asmPlaceholder();
+    for (abi.Win64.callee_preserved_low_regs) |_| _ = try self.asmPlaceholder();
+    return first;
+}
+
+/// How far the stack pointer goes down for the vector registers `regs`, a set of their numbers,
+/// after `pushed` bytes of other registers. A multiple of 16, so that nothing else has to change.
+pub fn vectorSaveSize(pushed: u32, regs: u16) u32 {
+    if (regs == 0) return 0;
+    const padding: u32 = if (pushed % 16 != 0) 16 else 0;
+    return 16 * @as(u32, @popCount(regs)) + padding;
+}
+
+/// Windows wants the lower halves of xmm6 to xmm15 back from a function. They are saved right
+/// below the registers that are pushed, whose place `link/Coff/unwind.sig` knows: it reads these
+/// instructions.
+pub fn setVectorSaves(self: *CodeGen, first: Mir.Inst.Index, pushed: u32, regs: u16) !void {
+    self.mir_instructions.set(first, .{
+        .tag = .sub,
+        .ops = .ri_s,
+        .data = .{ .ri = .{
+            .r1 = .rsp,
+            .i = vectorSaveSize(pushed, regs),
+        } },
+    });
+    try self.setVectorMoves(first + 1, pushed, regs, .mr);
+}
+
+/// Goes before what sets the stack pointer back.
+pub fn setVectorRestores(self: *CodeGen, first: Mir.Inst.Index, pushed: u32, regs: u16) !void {
+    try self.setVectorMoves(first, pushed, regs, .rm);
+}
+
+fn setVectorMoves(self: *CodeGen, first: Mir.Inst.Index, pushed: u32, regs: u16, ops: Mir.Inst.Ops) !void {
+    var disp: i32 = -@as(i32, @intCast(std.mem.alignForward(u32, pushed, 16)));
+    var index = first;
+    for (abi.Win64.callee_preserved_low_regs) |reg| {
+        if ((regs >> @intCast(reg.enc())) & 1 == 0) continue;
+        disp -= 16;
+        self.mir_instructions.set(index, .{
+            .tag = .mova,
+            .ops = ops,
+            .data = .{ .rx = .{
+                .fixes = ._ps,
+                .r1 = reg.to128(),
+                .payload = try self.addExtra(Mir.Memory.encode(.{
+                    .base = .{ .reg = .rbp },
+                    .mod = .{ .rm = .{
+                        .size = .xword,
+                        .disp = disp,
+                    } },
+                })),
+            } },
+        });
+        index += 1;
+    }
 }
 
 /// What the C library puts there for each thread (`target_util.supportsStackProtector`).
@@ -175449,6 +175518,8 @@ const FrameLayout = struct {
     stack_mask: u32,
     stack_adjust: u32,
     save_reg_list: Mir.RegisterList,
+    /// See `setVectorSaves`.
+    saved_vectors: u16,
 };
 
 fn setFrameLoc(
@@ -175511,6 +175582,12 @@ fn computeFrameLayout(self: *CodeGen, cc: std.lang.CallingConvention.Tag) !Frame
             save_reg_list.push(callee_preserved_regs, reg);
         }
     }
+    var saved_vectors: u16 = 0;
+    if (cc == .x86_64_win) for (abi.Win64.callee_preserved_low_regs) |reg| {
+        if (self.register_manager.isRegAllocated(reg)) saved_vectors |= @as(u16, 1) << @intCast(reg.enc());
+    };
+    const saved_size = save_reg_list.size(self.target);
+    const vectors_size: i32 = @intCast(vectorSaveSize(@intCast(saved_size), saved_vectors));
 
     var rbp_offset: i32 = 0;
     self.setFrameLoc(.base_ptr, .rbp, &rbp_offset, false);
@@ -175519,7 +175596,7 @@ fn computeFrameLayout(self: *CodeGen, cc: std.lang.CallingConvention.Tag) !Frame
     const stack_frame_align_offset = if (need_align_stack)
         0
     else
-        save_reg_list.size(self.target) + frame_offset[@backingInt(FrameIndex.args_frame)];
+        saved_size + vectors_size + frame_offset[@backingInt(FrameIndex.args_frame)];
 
     var rsp_offset: i32 = 0;
     self.setFrameLoc(.call_frame, .rsp, &rsp_offset, true);
@@ -175535,6 +175612,7 @@ fn computeFrameLayout(self: *CodeGen, cc: std.lang.CallingConvention.Tag) !Frame
         .stack_mask = @as(u32, std.math.maxInt(u32)) << @intCast(if (need_align_stack) @backingInt(needed_align) else 0),
         .stack_adjust = @intCast(rsp_offset - frame_offset[@backingInt(FrameIndex.call_frame)]),
         .save_reg_list = save_reg_list,
+        .saved_vectors = saved_vectors,
     };
 }
 
@@ -175819,8 +175897,11 @@ pub fn spillEflagsIfOccupied(self: *CodeGen) !void {
 
 pub fn spillCallerPreservedRegs(self: *CodeGen, cc: std.lang.CallingConvention.Tag, ignore_reg: Register) !void {
     switch (cc) {
-        inline .auto, .x86_64_sysv, .x86_64_win => |tag| inline for (comptime abi.getCallerPreservedRegs(tag)) |reg|
-            if (reg != ignore_reg) try self.register_manager.getKnownReg(reg, null),
+        inline .auto, .x86_64_sysv, .x86_64_win => |tag| inline for (comptime abi.getCallerPreservedRegs(tag)) |reg| {
+            // This function does not have to save what the callee gives back.
+            const is_kept = (comptime abi.isLowPreserved(tag, reg)) and self.register_manager.isKnownRegFree(reg);
+            if (reg != ignore_reg and !is_kept) try self.register_manager.getKnownReg(reg, null);
+        },
         else => unreachable,
     }
 }
@@ -193657,7 +193738,9 @@ fn select(
                     inline .x86_64_sysv, .x86_64_win, .auto => |_, tag| inline for (comptime abi.getCallerPreservedRegs(tag)) |reg| skip: {
                         if (reg == err_ret_trace_reg) break :skip;
                         const tracked_index = RegisterManager.indexOfKnownRegIntoTracked(reg) orelse break :skip;
-                        try cg.register_manager.getRegIndex(tracked_index, null);
+                        // This function does not have to save what the callee gives back.
+                        if (!(comptime abi.isLowPreserved(tag, reg)) or !cg.register_manager.isRegIndexFree(tracked_index))
+                            try cg.register_manager.getRegIndex(tracked_index, null);
                         assert(cg.register_manager.lockRegIndexAssumeUnused(tracked_index).tracked_index == tracked_index);
                     },
                 }

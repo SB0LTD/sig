@@ -9472,6 +9472,13 @@ pub fn layout(
 
     const stack_size: u24 = @intCast(InternPool.Alignment.@"16".forward(isel.stack_size));
 
+    // The unwind information of Windows has no code for two registers that do not follow each other.
+    const only_adjacent = isel.target.os.tag == .windows;
+    if (only_adjacent) {
+        isel.saveBetween(.r19, .r29);
+        isel.saveBetween(.v8, .v16);
+    }
+
     var saves_buf: [10 + 8 + 8 + 2 + 8]struct {
         class: enum { integer, vector },
         needs_restore: bool,
@@ -9629,6 +9636,7 @@ pub fn layout(
 
         var save_index: usize = 0;
         while (save_index < saves.len) if (save_index + 2 <= saves.len and
+            (!only_adjacent or areAdjacent(saves[save_index + 0].register, saves[save_index + 1].register)) and
             saves[save_index + 0].class == saves[save_index + 1].class and
             saves[save_index + 0].size == saves[save_index + 1].size and
             saves[save_index + 0].offset + saves[save_index + 0].size == saves[save_index + 1].offset)
@@ -9725,6 +9733,7 @@ pub fn layout(
         var first_offset: ?u10 = null;
         while (save_index < saves.len) {
             if (save_index + 2 <= saves.len and saves[save_index + 1].needs_restore and
+                (!only_adjacent or areAdjacent(saves[save_index + 0].register, saves[save_index + 1].register)) and
                 saves[save_index + 0].class == saves[save_index + 1].class and
                 saves[save_index + 0].size == saves[save_index + 1].size and
                 saves[save_index + 0].offset + saves[save_index + 0].size == saves[save_index + 1].offset)
@@ -9782,6 +9791,25 @@ pub fn layout(
         wip_mir_log.debug("{f}<epilogue>:\n", .{nav.fqn.fmt(ip)});
     }
     return epilogue;
+}
+
+fn areAdjacent(first: Register, second: Register) bool {
+    return @backingInt(second.alias) == @backingInt(first.alias) + 1;
+}
+
+/// Saves the registers in [start, end) that are between two which are saved.
+fn saveBetween(isel: *Select, start: Register.Alias, end: Register.Alias) void {
+    var last: ?Register.Alias = null;
+    var ra = start;
+    while (ra != end) : (ra = @fromBackingInt(@intCast(@backingInt(ra) + 1))) {
+        if (!isel.saved_registers.contains(ra)) continue;
+        if (last) |other| {
+            var between = other;
+            while (between != ra) : (between = @fromBackingInt(@intCast(@backingInt(between) + 1)))
+                isel.saved_registers.insert(between);
+        }
+        last = ra;
+    }
 }
 
 fn fmtDom(isel: *Select, inst: Air.Inst.Index, start: u32, len: u32) struct {

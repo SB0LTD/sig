@@ -206,7 +206,28 @@ pub fn clobbers(cc: std.lang.CallingConvention.Tag) front.Clobbers {
         const m = @as(u32, 1) << @intCast(r.enc());
         if (r.isClass(.general_purpose)) gp &= ~m else if (r.isClass(.sse)) sse &= ~m;
     }
+    if (cc == .x86_64_win) sse |= gives_low;
     return .{ .gp = gp, .sse = sse };
+}
+
+/// xmm6 to xmm15: a function that C on Windows can call gives their lower halves back.
+const low_sse: u32 = 0xffc0;
+/// In `Clobbers.sse`, behind the registers: the callee does that. No value stays in them during the
+/// call, since the upper halves are lost, but the caller does not have to save them for it.
+const gives_low: u32 = 1 << 16;
+
+/// Which of `low_sse` the calls of the function destroy.
+fn lostLow(f: *const ir.Func) u32 {
+    var lost: u32 = 0;
+    for (f.rpo[0..f.nr]) |k| {
+        var v = f.blocks[k].first;
+        while (v != none) : (v = f.insts[v].next) {
+            if (f.insts[v].op != .call) continue;
+            const sse = f.call(v).sse_clobber;
+            if (sse & gives_low == 0) lost |= sse & low_sse;
+        }
+    }
+    return lost;
 }
 
 const Job = struct {
@@ -245,10 +266,7 @@ fn write(cg: *CodeGen, cx: *const front.Ctx, func: *const InternPool.Key.Func, c
     for (abi.getCalleePreservedRegs(cc)) |r| if (r.isClass(.general_purpose) and r.enc() != opt.regalloc.rbp) {
         saved |= @as(u32, 1) << @intCast(r.enc());
     };
-    var saved_sse: u32 = 0;
-    for (abi.getCalleePreservedRegs(cc)) |r| if (r.isClass(.sse)) {
-        saved_sse |= @as(u32, 1) << @intCast(r.enc());
-    };
+    const saved_sse: u32 = if (cc == .x86_64_win) low_sse else 0;
     const avx = cg.hasFeature(.avx);
     const conf: emit.Config = .{
         .regs = .{ .saved_gp = saved, .saved_sse = saved_sse, .bmi2 = cg.hasFeature(.bmi2), .avx = avx },
@@ -269,7 +287,6 @@ fn write(cg: *CodeGen, cx: *const front.Ctx, func: *const InternPool.Key.Func, c
     try opt.select.run(&f, &s, conf.feat);
     front.why = "registers";
     const r = try opt.regalloc.run(&f, &s, conf.regs);
-    if (r.used_sse & saved_sse != 0) return no("vector registers to save");
     front.why = "emission";
     var sink: Sink = .{
         .cg = cg,
@@ -280,6 +297,7 @@ fn write(cg: *CodeGen, cx: *const front.Ctx, func: *const InternPool.Key.Func, c
         .avx = avx,
         .avx2 = cg.hasFeature(.avx2),
         .line = .{ .line = func.rbrace_line, .column = func.rbrace_column },
+        .saves = if (saved_sse == 0) null else .{ .regs = lostLow(&f), .exits = try s.take(Mir.Inst.Index, f.nb) },
     };
     _ = try emit.run(&f, &s, conf, &r, &sink);
     try sink.patch();
@@ -299,6 +317,13 @@ const Sink = struct {
     frame: emit.Frame = undefined,
     /// The last place told, and the inlined function that is open: `ir.Func.places`, `scopes`.
     loc: u32 = 0,
+    /// Vector registers to give back. Which ones is known at the end, `patch` writes the code.
+    saves: ?struct {
+        regs: u32,
+        entry: Mir.Inst.Index = undefined,
+        exits: []Mir.Inst.Index,
+        n: usize = 0,
+    },
     scope: u32 = 0,
 
     const Fix = struct { inst: Mir.Inst.Index, to: B };
@@ -408,6 +433,7 @@ const Sink = struct {
         try cg.asmRegisterRegister(.{ ._, .mov }, .rbp, .rsp);
         try cg.asmPseudoRegister(.pseudo_cfi_def_cfa_register_r, .rbp);
         for (0..16) |n| if ((fr.saved_gp >> @intCast(n)) & 1 != 0) try cg.asmRegister(.{ ._, .push }, r(@intCast(n), .i64));
+        if (s.saves) |*x| x.entry = try cg.asmVectorPlaceholders();
         if (fr.realign != 0) try cg.asmRegisterImmediate(.{ ._, .@"and" }, .rsp, .s(-@as(i32, @intCast(fr.realign))));
         const page = 1 << 12;
         if (fr.size == 0) {} else if (fr.size <= page) {
@@ -437,6 +463,12 @@ const Sink = struct {
         };
         const data = s.cg.mir_instructions.items(.data);
         for (s.fix[0..s.nfix]) |x| data[x.inst].inst.inst = s.labels[x.to];
+        if (s.saves) |x| if (x.regs & low_sse != 0) {
+            const regs: u16 = @intCast(x.regs & low_sse);
+            const pushed = 8 * @as(u32, @popCount(s.frame.saved_gp));
+            try s.cg.setVectorSaves(x.entry, pushed, regs);
+            for (x.exits[0..x.n]) |i| try s.cg.setVectorRestores(i, pushed, regs);
+        };
         try s.goScope(0);
     }
 
@@ -469,6 +501,9 @@ const Sink = struct {
             try s.tell(m.loc);
         }
         const ty = m.ty;
+        if (s.saves) |*x| if (m.d >= 16 and m.d < 32) {
+            x.regs |= @as(u32, 1) << @intCast(m.d - 16);
+        };
         switch (m.op) {
             .mov => {
                 if (m.b == .imm and ty == .i64 and m.b.imm >= 0 and m.b.imm <= std.math.maxInt(u32)) {
@@ -559,7 +594,12 @@ const Sink = struct {
                 if (!cg.mod.strip) _ = try cg.addInst(.{ .tag = .pseudo, .ops = .pseudo_dbg_epilogue_begin_line_column, .data = .{ .line_column = .{ .line = s.line.line, .column = s.line.column } } });
                 s.loc = 0;
                 const n: i32 = @popCount(s.frame.saved_gp);
-                if (s.frame.realign != 0 or s.frame.size != 0) {
+                if (s.saves) |*x| {
+                    if (x.n == x.exits.len) return error.NoSpace;
+                    x.exits[x.n] = try cg.asmVectorPlaceholders();
+                    x.n += 1;
+                }
+                if (s.frame.realign != 0 or s.frame.size != 0 or s.saves != null) {
                     if (n == 0) try cg.asmRegisterRegister(.{ ._, .mov }, .rsp, .rbp) else try cg.asmRegisterMemory(.{ ._, .lea }, .rsp, .{ .base = .{ .reg = .rbp }, .mod = .{ .rm = .{ .size = .qword, .disp = -8 * n } } });
                 }
                 var k: u8 = 16;

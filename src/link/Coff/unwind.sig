@@ -5,9 +5,8 @@
 //! with a frame starts with one of a few sequences, and both the older backends and the optimizer
 //! use them. A function that starts otherwise has no frame.
 //!
-//! The end of a function gets no description of its own. Until its last instructions the frame
-//! pointer is as the body left it, so only a stack trace taken between those few instructions
-//! misses one caller on ARM64; on x86-64 the system recognizes them itself.
+//! On x86-64 the system recognizes the last instructions of a function itself. On ARM64 they are
+//! described too, wherever a function returns or jumps to another at its end.
 
 const std = @import("std");
 const assert = std.safety.assert;
@@ -38,11 +37,20 @@ pub const Table = struct {
     machine: Machine,
     info: std.ArrayList(u8) = .empty,
     known: std.hash_map.String(u32) = .empty,
+    /// Of the function in work: where it gives its frame back, and a record while it grows.
+    epilogues: std.ArrayList(Range) = .empty,
+    scopes: std.ArrayList(u32) = .empty,
+    codes: std.ArrayList(u8) = .empty,
+    record: std.ArrayList(u8) = .empty,
 
     /// The keys of `known` are in `arena`.
     pub fn deinit(table: *Table, gpa: Allocator) void {
         table.info.deinit(gpa);
         table.known.deinit(gpa);
+        table.epilogues.deinit(gpa);
+        table.scopes.deinit(gpa);
+        table.codes.deinit(gpa);
+        table.record.deinit(gpa);
         table.* = undefined;
     }
 
@@ -55,9 +63,9 @@ pub const Table = struct {
         code: []const u8,
         buffer: *[max_entries]Entry,
     ) error{ OutOfMemory, FunctionTooLarge }![]const Entry {
-        var bytes: [max_info]u8 = undefined;
         switch (table.machine) {
             .x86_64 => {
+                var bytes: [max_info]u8 = undefined;
                 const start = skipped(code, &.{0x90});
                 const info = describeX86(code[start..], &bytes) orelse return &.{};
                 buffer[0] = .{
@@ -71,22 +79,139 @@ pub const Table = struct {
                 const start = skipped(code, &.{ 0x1f, 0x20, 0x03, 0xd5 });
                 var codes: Codes = .{};
                 if (!describeArm(code[start..], &codes)) return &.{};
+                try table.findEpilogues(gpa, code, start);
+                var rest: []const Range = table.epilogues.items;
                 var n: usize = 0;
                 var at = start;
                 while (at < code.len) : (n += 1) {
                     if (n == buffer.len) return error.FunctionTooLarge;
-                    const len = @min(code.len - at, max_arm_length);
-                    const info = encodeArm(&codes, len, n > 0, &bytes);
+                    var end = @min(code.len, at + max_arm_length);
+                    var count: usize = 0;
+                    while (count < rest.len and rest[count].end <= end) count += 1;
+                    // An epilogue stays in one piece.
+                    if (count < rest.len and rest[count].begin < end) end = rest[count].begin;
+                    const info = try table.encodeArm(gpa, &codes, code, at, end, n > 0, rest[0..count]);
                     buffer[n] = .{
                         .begin = @intCast(at),
-                        .end = @intCast(at + len),
+                        .end = @intCast(end),
                         .info = try table.put(gpa, arena, info),
                     };
-                    at += len;
+                    rest = rest[count..];
+                    at = end;
                 }
                 return buffer[0..n];
             },
         }
+    }
+
+    /// Where the code gives its frame back and leaves.
+    fn findEpilogues(table: *Table, gpa: Allocator, code: []const u8, start: usize) Allocator.Error!void {
+        table.epilogues.clearRetainingCapacity();
+        const first = start / 4;
+        for (first..code.len / 4) |last| {
+            const word = wordAt(code, last);
+            // ret, b and br
+            if (word != 0xd65f_03c0 and word & 0xfc00_0000 != 0x1400_0000 and word & 0xffff_fc1f != 0xd61f_0000) continue;
+            var begin = last;
+            var saved: u64 = 0;
+            var moves = false;
+            while (begin > first and last - begin < max_epilogue) : (begin -= 1) {
+                const before = wordAt(code, begin - 1);
+                var ignored: Codes = .{};
+                if (!addRestore(before, &ignored)) break;
+                if (Store.decodeLoad(before)) |load| {
+                    // What was loaded only to be loaded again is not the caller's.
+                    if (load.saved() & saved != 0) break;
+                    saved |= load.saved();
+                    moves = moves or load.allocates > 0;
+                } else moves = true;
+            }
+            if (!moves) continue;
+            try table.epilogues.append(gpa, .{ .begin = begin * 4, .end = (last + 1) * 4 });
+        }
+    }
+
+    /// An .xdata record for the code in [begin, end). `continues` if its prologue is in another.
+    /// The result is good until the next call.
+    fn encodeArm(
+        table: *Table,
+        gpa: Allocator,
+        prologue: *const Codes,
+        code: []const u8,
+        begin: usize,
+        end: usize,
+        continues: bool,
+        epilogues: []const Range,
+    ) Allocator.Error![]const u8 {
+        const length: u32 = @intCast((end - begin) / 4);
+        assert(length < 1 << 18);
+        const codes = &table.codes;
+        codes.clearRetainingCapacity();
+        // The end of the prologue comes first in a continuation: it has no instructions there.
+        if (continues) try codes.append(gpa, 0xe5);
+        var i = prologue.len;
+        while (i > 0) {
+            i -= 1;
+            try codes.appendSlice(gpa, prologue.items[i].bytes[0..prologue.items[i].len]);
+        }
+        try codes.append(gpa, 0xe4);
+
+        const scopes = &table.scopes;
+        scopes.clearRetainingCapacity();
+        for (epilogues) |epilogue| {
+            var steps: Codes = .{};
+            var at = epilogue.begin;
+            while (at + 4 < epilogue.end) : (at += 4) assert(addRestore(wordAt(code, at / 4), &steps));
+            var bytes: [max_epilogue * 4 + 1]u8 = undefined;
+            var len: usize = 0;
+            for (steps.items[0..steps.len]) |*step| {
+                @memcpy(bytes[len..][0..step.len], step.bytes[0..step.len]);
+                len += step.len;
+            }
+            bytes[len] = 0xe4;
+            len += 1;
+            // Most are the same as another, or as the end of the prologue backwards.
+            const index = std.mem.find(u8, codes.items, bytes[0..len]) orelse new: {
+                // Without a description a stack trace from inside of it misses a caller, no more.
+                if (codes.items.len + len > max_codes) continue;
+                const added = codes.items.len;
+                try codes.appendSlice(gpa, bytes[0..len]);
+                break :new added;
+            };
+            if (scopes.items.len == std.math.maxInt(u16)) break;
+            const offset: u32 = @intCast((epilogue.begin - begin) / 4);
+            try scopes.append(gpa, offset | (@as(u32, @intCast(index)) << 22));
+        }
+        while (codes.items.len % 4 != 0) try codes.append(gpa, 0xe3);
+
+        // Version 0, no handler. The two counts are 5 bits wide each, and both zero means that a
+        // longer header follows.
+        const words: u32 = @intCast(codes.items.len / 4);
+        const count: u32 = @intCast(scopes.items.len);
+        const record = &table.record;
+        record.clearRetainingCapacity();
+        if (count == 1 and words < 32 and (scopes.items[0] >> 22) < 32 and epilogues[epilogues.len - 1].end == end and
+            epilogues.len == 1)
+        {
+            // The only one, at the end: the header says where its codes are.
+            try appendWord(record, gpa, length | (1 << 21) | (scopes.items[0] & 0xffc0_0000) | (words << 27));
+        } else {
+            if (words < 32 and count < 32) {
+                try appendWord(record, gpa, length | (count << 22) | (words << 27));
+            } else {
+                try appendWord(record, gpa, length);
+                try appendWord(record, gpa, count | (words << 16));
+            }
+            for (scopes.items) |scope| try appendWord(record, gpa, scope);
+        }
+        try record.appendSlice(gpa, codes.items);
+        return record.items;
+    }
+
+    fn appendWord(list: *std.ArrayList(u8), gpa: Allocator, word: u32) Allocator.Error!void {
+        var bytes: [4]u8 = undefined;
+        std.mem.writeInt(u32, &bytes, word, .little);
+        try list.appendSlice(gpa, &bytes);
     }
 
     fn put(table: *Table, gpa: Allocator, arena: Allocator, info: []const u8) Allocator.Error!u32 {
@@ -100,6 +225,14 @@ pub const Table = struct {
         return gop.value_ptr.*;
     }
 };
+
+/// Bytes of a function.
+const Range = struct { begin: usize, end: usize };
+
+/// Instructions of an epilogue, without the last one.
+const max_epilogue = 32;
+/// The number of words has 8 bits.
+const max_codes = 255 * 4;
 
 /// 32 MB of code in one function of ARM64.
 pub const max_entries = 32;
@@ -115,16 +248,18 @@ fn skipped(code: []const u8, nop: []const u8) usize {
 
 /// UNWIND_INFO: https://learn.microsoft.com/cpp/build/exception-handling-x64
 ///
-///     push rbp; mov rbp, rsp; push ...; [and rsp, ...]; [sub rsp, ...]
+///     push rbp; mov rbp, rsp; push ...; [sub rsp, ...; movaps [rbp - ...], xmm...]; [and rsp, ...]; [sub rsp, ...]
 ///
 /// The registers are found from the frame pointer: what happens to the stack pointer after them does
 /// not matter. For that the frame has to start below them, so the description has a frame pointer
 /// that points `16 * offset` bytes into an area that starts there. The area is popped before `rbp`.
 fn describeX86(code: []const u8, buffer: *[max_info]u8) ?[]const u8 {
     const push_nonvolatile = 0;
+    const allocate_large = 1;
     const allocate_small = 2;
     const set_frame = 3;
     const save_nonvolatile = 4;
+    const save_vector = 8;
     const rbp = 5;
 
     if (code.len < 4 or code[0] != 0x55) return null;
@@ -151,8 +286,32 @@ fn describeX86(code: []const u8, buffer: *[max_info]u8) ?[]const u8 {
         count += 1;
     }
 
-    const offset: u8 = @intCast((count + 1) / 2);
+    // Vector registers, in units of 16 bytes below the frame pointer.
+    const Save = struct { register: u8, below: u8, end: u8 };
+    var saves: [10]Save = undefined;
+    var saved: usize = 0;
+    var offset: u8 = @intCast((count + 1) / 2);
+    const room = subtractionLength(code[at..]);
+    var next = at + room;
+    if (room > 0) while (saved < saves.len) {
+        const store = vectorStore(code[next..]) orelse break;
+        next += store.len;
+        saves[saved] = .{ .register = store.register, .below = store.below, .end = @intCast(next) };
+        saved += 1;
+        offset = @max(offset, store.below);
+    };
+    if (saved > 0) at = next;
+
     var len: usize = 4;
+    var j = saved;
+    while (j > 0) {
+        j -= 1;
+        buffer[len] = saves[j].end;
+        buffer[len + 1] = save_vector | (saves[j].register << 4);
+        // In units of 16 bytes from the start of the area.
+        std.mem.writeInt(u16, buffer[len + 2 ..][0..2], offset - saves[j].below, .little);
+        len += 4;
+    }
     var i = count;
     while (i > 0) {
         i -= 1;
@@ -165,7 +324,12 @@ fn describeX86(code: []const u8, buffer: *[max_info]u8) ?[]const u8 {
     buffer[len] = 4;
     buffer[len + 1] = set_frame;
     len += 2;
-    if (offset > 0) {
+    if (offset > 8) {
+        buffer[len] = 4;
+        buffer[len + 1] = allocate_large;
+        std.mem.writeInt(u16, buffer[len + 2 ..][0..2], 2 * @as(u16, offset), .little);
+        len += 4;
+    } else if (offset > 0) {
         buffer[len] = 4;
         buffer[len + 1] = allocate_small | ((2 * offset - 1) << 4);
         len += 2;
@@ -183,6 +347,42 @@ fn describeX86(code: []const u8, buffer: *[max_info]u8) ?[]const u8 {
         len += 2;
     }
     return buffer[0..len];
+}
+
+/// Of `sub rsp, n` at the start of `code`, 0 if it is something else.
+fn subtractionLength(code: []const u8) usize {
+    if (code.len >= 4 and std.mem.eql(u8, code[0..3], &.{ 0x48, 0x83, 0xec })) return 4;
+    if (code.len >= 7 and std.mem.eql(u8, code[0..3], &.{ 0x48, 0x81, 0xec })) return 7;
+    return 0;
+}
+
+const VectorStore = struct {
+    register: u8,
+    /// How far below the frame pointer, in units of 16 bytes.
+    below: u8,
+    len: usize,
+};
+
+/// `movaps [rbp - 16 * below], xmm6...xmm15`
+fn vectorStore(code: []const u8) ?VectorStore {
+    const extended = code.len > 0 and code[0] == 0x44;
+    const rest = code[@intFromBool(extended)..];
+    if (rest.len < 4 or rest[0] != 0x0f or rest[1] != 0x29) return null;
+    const mode = rest[2] & 0xc7;
+    if (mode != 0x45 and (mode != 0x85 or rest.len < 7)) return null;
+    const len: usize = if (mode == 0x45) 4 else 7;
+    const distance: i32 = if (mode == 0x45)
+        @as(i8, @bitCast(rest[3]))
+    else
+        std.mem.readInt(i32, rest[3..7], .little);
+    const register = ((rest[2] >> 3) & 7) + @as(u8, if (extended) 8 else 0);
+    // The frame pointer of the description is at most 15 units away.
+    if (register < 6 or distance >= 0 or distance < -15 * 16 or @rem(distance, 16) != 0) return null;
+    return .{
+        .register = register,
+        .below = @intCast(@divExact(-distance, 16)),
+        .len = len + @intFromBool(extended),
+    };
 }
 
 /// What one instruction of a prologue does, in the code that undoes it.
@@ -307,6 +507,46 @@ pub const Store = struct {
         }
     }
 
+    /// A load of one or two registers relative to the stack pointer, as the store that it undoes.
+    fn decodeLoad(word: u32) ?Store {
+        const load_bit: u32 = 1 << 22;
+        if ((word >> 5) & 31 != sp or word & load_bit == 0) return null;
+        const first: u8 = @intCast(word & 31);
+        const base: u8 = if (word & (1 << 26) != 0) vector else 0;
+        switch (word & 0xffc0_0000) {
+            // ldp of x and d registers which then moves the stack pointer.
+            0xa8c0_0000, 0x6cc0_0000 => {
+                const distance: i7 = @bitCast(@as(u7, @truncate(word >> 15)));
+                if (distance <= 0) return null;
+                return .{
+                    .registers = .{ base + first, base + @as(u8, @intCast((word >> 10) & 31)) },
+                    .count = 2,
+                    .size = 8,
+                    .offset = 0,
+                    .allocates = @as(u32, @intCast(distance)) * 8,
+                };
+            },
+            else => {},
+        }
+        switch (word & 0xffe0_0c00) {
+            // ldr of x and d registers which then moves the stack pointer.
+            0xf840_0400, 0xfc40_0400 => {
+                const distance: i9 = @bitCast(@as(u9, @truncate(word >> 12)));
+                if (distance <= 0) return null;
+                return .{
+                    .registers = .{ base + first, 0 },
+                    .count = 1,
+                    .size = 8,
+                    .offset = 0,
+                    .allocates = @intCast(distance),
+                };
+            },
+            else => {},
+        }
+        const store = decode(word & ~load_bit) orelse return null;
+        return if (store.allocates == 0) store else null;
+    }
+
     /// The registers that a function gives back as it found them, as a set.
     pub fn saved(store: Store) u64 {
         var set: u64 = 0;
@@ -345,6 +585,7 @@ pub const Store = struct {
         }
         // Two registers that do not follow each other have a code each. The system then takes the
         // prologue for longer than it is, which matters only between its first store and its end.
+        // Our backends store only neighbours together.
         var added = store.allocates > 0;
         for (store.registers[0..store.count], 0..) |register, i| {
             if (set & (@as(u64, 1) << @intCast(register)) == 0) continue;
@@ -418,37 +659,23 @@ fn wordAt(code: []const u8, index: usize) u32 {
     return std.mem.readInt(u32, code[index * 4 ..][0..4], .little);
 }
 
-/// An .xdata record for `length` bytes of the function. `continues` if its prologue is in another.
-fn encodeArm(codes: *const Codes, length: usize, continues: bool, buffer: *[max_info]u8) []const u8 {
-    assert(length % 4 == 0 and length / 4 < 1 << 18);
-    var len: usize = 4;
-    if (continues) {
-        // The end of the prologue comes first: it has no instructions here.
-        buffer[len] = 0xe5;
-        len += 1;
+/// Adds the code for an instruction that gives a part of the frame back: exactly one, by which the
+/// system counts. Returns false for any other instruction.
+fn addRestore(word: u32, codes: *Codes) bool {
+    if (Store.decodeLoad(word)) |load| {
+        if (@popCount(load.saved()) != load.count) return false;
+        const before = codes.len;
+        return load.addTo(codes) and codes.len == before + 1;
     }
-    var i = codes.len;
-    while (i > 0) {
-        i -= 1;
-        const code = codes.items[i];
-        @memcpy(buffer[len..][0..code.len], code.bytes[0..code.len]);
-        len += code.len;
-    }
-    buffer[len] = 0xe4;
-    len += 1;
-    while (len % 4 != 0) : (len += 1) buffer[len] = 0xe3;
-
-    // Version 0, no handler, no descriptions of epilogues. They are 5 bits wide each, and both
-    // zero means that a longer header follows.
-    const words: u32 = @intCast(len / 4 - 1);
-    if (words < 32) {
-        std.mem.writeInt(u32, buffer[0..4], @as(u32, @intCast(length / 4)) | (words << 27), .little);
-        return buffer[0..len];
-    }
-    @memmove(buffer[8..][0 .. len - 4], buffer[4..len]);
-    std.mem.writeInt(u32, buffer[0..4], @intCast(length / 4), .little);
-    std.mem.writeInt(u32, buffer[4..8], words << 16, .little);
-    return buffer[0 .. len + 4];
+    const immediate = (word >> 10) & 0xfff;
+    // add sp, sp, #n
+    if (word & 0xff80_03ff == 0x9100_03ff)
+        return codes.allocate(immediate << @as(u5, if (word & (1 << 22) != 0) 12 else 0));
+    // mov sp, x29
+    if (word == 0x9100_03bf) return codes.frame(0);
+    // sub sp, x29, #n
+    if (word & 0xffc0_03ff == 0xd100_03bf) return codes.frame(immediate);
+    return false;
 }
 
 const testing = std.testing;
@@ -500,6 +727,57 @@ test "a frame of x86-64 with saved registers" {
 
 test "a frame of x86-64 without saved registers" {
     try expectInfo(.x86_64, &.{ 0x55, 0x48, 0x8b, 0xec, 0x5d, 0xc3 }, &.{ 1, 4, 2, 5, 4, 3, 1, 0x50 });
+}
+
+test "a frame of x86-64 with vector registers" {
+    try expectInfo(.x86_64, &.{
+        0x55, // push rbp
+        0x48, 0x89, 0xe5, // mov rbp, rsp
+        0x53, // push rbx
+        0x48, 0x83, 0xec, 0x30, // sub rsp, 48
+        0x0f, 0x29, 0x75, 0xe0, // movaps [rbp - 32], xmm6
+        0x44, 0x0f, 0x29, 0x45, 0xd0, // movaps [rbp - 48], xmm8
+        0x48, 0x83, 0xec, 0x20, // sub rsp, 32
+        0xc3,
+    }, &.{
+        1,    18,   9, 0x35,
+        18,   0x88, 0, 0, // xmm8 at the start of the area
+        13,   0x68, 1, 0, // xmm6 above it
+        5,    0x34, 5, 0, // rbx
+        4,    0x03, // the frame pointer
+        4,    0x52, // 48 bytes
+        1,    0x50, // rbp
+        0,    0,
+    });
+}
+
+test "a frame of x86-64 with all registers" {
+    var code: std.ArrayList(u8) = .empty;
+    defer code.deinit(testing.allocator);
+    try code.appendSlice(testing.allocator, &.{
+        0x55, 0x48, 0x89, 0xe5, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57,
+        0x48, 0x81, 0xec, 0xb0, 0, 0, 0, // sub rsp, 176
+    });
+    for (6..16) |register| {
+        const distance: i32 = -64 - 16 * @as(i32, @intCast(register - 5));
+        if (register >= 8) try code.append(testing.allocator, 0x44);
+        const field: u8 = @intCast((register & 7) << 3);
+        if (distance >= -128) {
+            try code.appendSlice(testing.allocator, &.{ 0x0f, 0x29, 0x45 | field, @bitCast(@as(i8, @intCast(distance))) });
+        } else {
+            var bytes: [7]u8 = .{ 0x0f, 0x29, 0x85 | field, 0, 0, 0, 0 };
+            std.mem.writeInt(i32, bytes[3..7], distance, .little);
+            try code.appendSlice(testing.allocator, &bytes);
+        }
+    }
+    var buffer: [max_info]u8 = undefined;
+    const info = describeX86(code.items, &buffer).?;
+    try testing.expectEqual(@as(u8, @intCast(code.items.len)), info[1]);
+    // 10 and 7 registers with two codes each, the frame pointer, 2 for 224 bytes, rbp.
+    try testing.expectEqual(@as(u8, 38), info[2]);
+    try testing.expectEqual(@as(u8, 0xe5), info[3]);
+    try testing.expectEqualSlices(u8, &.{ 0xf8, 0, 0 }, info[5..8]);
+    try testing.expectEqualSlices(u8, &.{ 4, 0x03, 4, 0x01, 28, 0, 1, 0x50 }, info[4 + 68 ..][0..8]);
 }
 
 test "functions without a frame, and room before one" {
@@ -561,6 +839,74 @@ test "a function of ARM64 without a frame pointer" {
         0xf940_0013, // ldr x19, [x0]
         0xd65f_03c0,
     }, &.{ 0xd0, 0x00, 0x01, 0xe4 });
+}
+
+test "the end of an ARM64 function" {
+    const code: []const u32 = &.{
+        0xa9bf_7bfd, // stp x29, x30, [sp, #-16]!
+        0x9100_03fd, // mov x29, sp
+        0xd100_43ff, // sub sp, sp, #16
+        0xa900_53f3, // stp x19, x20, [sp]
+        0xd100_83ff, // sub sp, sp, #32
+        0xd503_201f,
+        0x9100_83ff, // add sp, sp, #32
+        0xa940_53f3, // ldp x19, x20, [sp]
+        0x9100_43ff, // add sp, sp, #16
+        0xa8c1_7bfd, // ldp x29, x30, [sp], #16
+        0xd65f_03c0,
+    };
+    var expected: [20]u8 = .{
+        0,    0, 0,    0,
+        0xe2, 2, 0xc8, 0x00,
+        0x01, 0xe1, 0x81, 0xe4,
+        0x02, 0xc8, 0x00, 0x01, // in the order of the instructions
+        0x81, 0xe4, 0xe3, 0xe3,
+    };
+    // One at the end, with its codes from the 9th byte on.
+    std.mem.writeInt(u32, expected[0..4], 11 | (1 << 21) | (8 << 22) | (4 << 27), .little);
+    try expectInfo(.aarch64, std.mem.sliceAsBytes(code), &expected);
+}
+
+test "an ARM64 function with two ends" {
+    const code: []const u32 = &.{
+        0xa9bf_7bfd, // stp x29, x30, [sp, #-16]!
+        0x9100_03fd, // mov x29, sp
+        0xa8c1_7bfd, // ldp x29, x30, [sp], #16
+        0xd65f_03c0,
+        0xa8c1_7bfd, // ldp x29, x30, [sp], #16
+        0x1400_0000, // b
+    };
+    var expected: [16]u8 = undefined;
+    std.mem.writeInt(u32, expected[0..4], 6 | (2 << 22) | (1 << 27), .little);
+    // Both share the codes of the prologue, without the first.
+    std.mem.writeInt(u32, expected[4..8], 2 | (1 << 22), .little);
+    std.mem.writeInt(u32, expected[8..12], 4 | (1 << 22), .little);
+    expected[12..16].* = .{ 0xe1, 0x81, 0xe4, 0xe3 };
+    try expectInfo(.aarch64, std.mem.sliceAsBytes(code), &expected);
+}
+
+test "the entries of a large ARM64 function do not cut an epilogue" {
+    const code = try testing.allocator.alloc(u8, max_arm_length + 64);
+    defer testing.allocator.free(code);
+    @memset(code, 0);
+    std.mem.writeInt(u32, code[0..4], 0xa9bf_7bfd, .little);
+    std.mem.writeInt(u32, code[4..8], 0x9100_03fd, .little);
+    std.mem.writeInt(u32, code[max_arm_length - 4 ..][0..4], 0xa8c1_7bfd, .little);
+    std.mem.writeInt(u32, code[max_arm_length..][0..4], 0xd65f_03c0, .little);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var table: Table = .{ .machine = .aarch64 };
+    defer table.deinit(testing.allocator);
+    var buffer: [max_entries]Entry = undefined;
+    const entries = try table.add(testing.allocator, arena.allocator(), code, &buffer);
+    try testing.expectEqual(@as(usize, 2), entries.len);
+    try testing.expectEqual(@as(u32, max_arm_length - 4), entries[0].end);
+    try testing.expectEqual(@as(u32, max_arm_length - 4), entries[1].begin);
+    // One epilogue, at its first instruction.
+    const second = table.info.items[entries[1].info..];
+    try testing.expectEqual(@as(u32, 17 | (1 << 22) | (1 << 27)), std.mem.readInt(u32, second[0..4], .little));
+    try testing.expectEqual(@as(u32, 2 << 22), std.mem.readInt(u32, second[4..8], .little));
+    try testing.expectEqualSlices(u8, &.{ 0xe5, 0xe1, 0x81, 0xe4 }, second[8..12]);
 }
 
 test "a large function of ARM64 has several entries" {

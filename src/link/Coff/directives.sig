@@ -128,6 +128,8 @@ pub const Export = struct {
     constant: bool = false,
     /// Not in the import library.
     private: bool = false,
+    /// What programs that use the import library ask the library for, if it is another name.
+    import_name: ?[]const u8 = null,
 
     pub fn parse(text: []const u8) error{InvalidExport}!Export {
         var parts = std.mem.splitScalar(u8, text, ',');
