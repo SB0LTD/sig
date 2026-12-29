@@ -28,6 +28,7 @@ const assert = std.safety.assert;
 
 pub const directives = @import("directives.sig");
 pub const resources = @import("resources.sig");
+const decorate = @import("decorate.sig");
 pub const Export = directives.Export;
 
 arena: Allocator,
@@ -84,6 +85,9 @@ pseudo_section: u32 = none,
 debug_section: u32 = none,
 /// In the order of `guard_names`.
 guard_tables: [guard_names.len]u32 = @splat(none),
+/// The exception handlers of a 32-bit x86 image that lists them all.
+handler_table: u32 = none,
+handler_count: usize = 0,
 /// What has to be in the image because of something else than a reference in a section.
 roots: std.ArrayList(u32) = .empty,
 
@@ -244,6 +248,8 @@ pub const Object = struct {
     timestamp: u32 = 0,
     /// It lists the functions whose address it takes: see `buildGuardTables`.
     has_guard_data: bool = false,
+    /// 32-bit x86: its list of exception handlers is complete.
+    has_safe_handlers: bool = false,
 
     pub fn format(object: Object, w: *std.Io.Writer) std.Io.Writer.Error!void {
         if (object.member.len == 0) return w.writeAll(object.path);
@@ -710,6 +716,8 @@ fn addObject(l: *Linker, name: Object, bytes: []const u8, header: ObjectHeader) 
         } else if (isGuard(section_name)) {
             section.state = .guard;
             l.objects.items[object_index].has_guard_data = true;
+        } else if (l.options.machine == .x86 and std.mem.eql(u8, section_name, ".sxdata")) {
+            section.state = .guard;
         } else if (flags & (scn.remove | scn.info) != 0) {
             section.state = .dropped;
         } else if (isDwarf(section_name) and !l.options.dwarf) {
@@ -720,8 +728,7 @@ fn addObject(l: *Linker, name: Object, bytes: []const u8, header: ObjectHeader) 
             std.mem.startsWith(u8, section_name, ".voltbl") or
             std.mem.startsWith(u8, section_name, ".llvm"))
         {
-            // Lists of safe exception handlers (the image does not claim to have any), and
-            // hints for other linkers.
+            // Exception handlers of 32-bit x86, and hints for other linkers.
             section.state = .dropped;
         }
         if (flags & scn.comdat != 0) section.root = false;
@@ -859,6 +866,8 @@ fn addObjectSymbols(l: *Linker, name: Object, r: ObjectReader, object_index: u32
                 try l.define(symbols[i], definition);
             } else {
                 symbols[i] = try l.addSymbol(definition);
+                if (raw.section == -1 and std.mem.eql(u8, raw.name, "@feat.00"))
+                    l.objects.items[object_index].has_safe_handlers = raw.value & 1 != 0;
             }
         } else if (raw.class == RawSymbol.external and raw.value > 0) {
             symbols[i] = try l.global(raw.name);
@@ -1114,7 +1123,14 @@ fn addDirective(l: *Linker, name: Object, directive: directives.Directive) !void
             var it = std.mem.tokenizeScalar(u8, value, ',');
             while (it.next()) |symbol| try l.excluded_symbols.put(arena, symbol, {});
         },
-        .@"export" => try l.exports.append(arena, try .parse(value)),
+        .@"export" => {
+            var e: Export = try .parse(value);
+            // The compiler gives the decorated name. C's underscore is not in the table of exports;
+            // LINK.EXE keeps it for functions that take their arguments off the stack.
+            if (l.options.machine == .x86 and std.mem.startsWith(u8, e.name, "_") and e.name.len > 1 and
+                (l.options.is_mingw or std.mem.findScalar(u8, e.name, '@') == null)) e.name = e.name[1..];
+            try l.exports.append(arena, e);
+        },
         .failifmismatch => {
             const key, const setting = std.mem.cutScalar(u8, value, '=') orelse return error.InvalidOption;
             const gop = try l.mismatch_values.getOrPut(arena, key);
@@ -1598,9 +1614,27 @@ fn find(l: *const Linker, name: []const u8) ?u32 {
     return l.globals.get(name);
 }
 
+/// The symbol of a function or variable that is called `name` in C. 32-bit x86 has the size of the
+/// arguments in the names of some functions, which nobody writes in a definition file.
+fn decorated(l: *Linker, name: []const u8) Error![]const u8 {
+    if (l.options.machine != .x86 or l.find(name) != null) return name;
+    const full = try l.mangled(name);
+    if (l.hasDefinition(full)) return full;
+    for (l.symbols.items) |symbol| {
+        if (!symbol.is_global or symbol.kind == .undefined) continue;
+        if (std.mem.findScalar(u8, symbol.name, '@') == null) continue;
+        if (std.mem.eql(u8, decorate.undecorate(symbol.name), name)) return symbol.name;
+    }
+    return full;
+}
+
 /// Defined, or in an archive.
 fn isAvailable(l: *Linker, name: []const u8) Error!bool {
-    const index = l.find(try l.mangled(name)) orelse return false;
+    return l.hasDefinition(try l.mangled(name));
+}
+
+fn hasDefinition(l: *const Linker, name: []const u8) bool {
+    const index = l.find(name) orelse return false;
     const symbol = l.symbols.items[index];
     return symbol.kind != .undefined or symbol.fallback != none;
 }
@@ -1613,7 +1647,8 @@ fn resolve(l: *Linker) Error!void {
         while (l.exports_done < l.exports.items.len) : (l.exports_done += 1) {
             const e = &l.exports.items[l.exports_done];
             if (e.forward != null) continue;
-            if (l.options.machine == .x86 and l.find(e.symbol) == null) e.symbol = try l.mangled(e.symbol);
+            const symbol = try l.decorated(e.symbol);
+            e.symbol = symbol;
             try l.reference(try l.global(e.symbol));
             progress = true;
         }
@@ -1688,10 +1723,16 @@ fn tryFallbacks(l: *Linker) Error!bool {
                 if (l.symbols.items[other].kind != .undefined) continue;
             }
         }
-        if (l.import_hints.get(plain orelse symbol.name)) |hint| {
+        const wanted = plain orelse symbol.name;
+        const by_name = l.import_hints.get(wanted) orelse if (l.options.machine == .x86)
+            // A library exports `f` for `_f@4`.
+            l.import_hints.get(try l.mangled(decorate.undecorate(wanted)))
+        else
+            null;
+        if (by_name) |hint| {
             const has_extension = hasDllExtension(hint.library);
             try l.addImport(.{
-                .symbol = hint.symbol,
+                .symbol = wanted,
                 .dll = try l.arena.print("{s}{s}", .{ hint.library, if (has_extension) "" else ".dll" }),
                 .name = hint.name orelse hint.symbol,
                 .hint = 0,
@@ -1756,7 +1797,11 @@ fn chooseEntry(l: *Linker) Error!void {
         if (!o.no_default_libs) for ([_]bool{ true, false }) |strict| {
             for (entry_points) |point| {
                 if (strict and wanted_windows != null and point.windows != wanted_windows.?) continue;
-                if (!try l.isAvailable(point.main)) continue;
+                if (!try l.isAvailable(point.main)) {
+                    // WinMain takes its 4 arguments off the stack.
+                    if (o.machine != .x86 or !point.windows) continue;
+                    if (!l.hasDefinition(try l.arena.print("_{s}@16", .{point.main}))) continue;
+                }
                 name = try l.mangled(point.startup);
                 windows = point.windows;
                 break;
@@ -1781,8 +1826,7 @@ fn chooseEntry(l: *Linker) Error!void {
             if (!o.is_dll) try l.fail("a program needs an entry point", .{});
         },
         .named => |given| {
-            const decorated = try l.mangled(given);
-            l.entry_symbol = l.find(given) orelse try l.global(decorated);
+            l.entry_symbol = try l.global(try l.decorated(given));
             try l.addRoot(l.entry_symbol);
         },
         .default => if (name) |chosen| {
@@ -1837,6 +1881,7 @@ pub fn link(l: *Linker) Error![]u8 {
     if (o.fold_identical) try l.fold();
 
     if (o.guard_control_flow) try l.buildGuardTables();
+    if (o.machine == .x86) try l.buildHandlerTable();
     try l.buildPseudoRelocs();
     try l.buildImports();
     try l.buildDelayImports();
@@ -2083,6 +2128,13 @@ fn defineGuardSymbols(l: *Linker) Error!void {
     for (guard_names) |names| {
         try l.defineAbsolute(names.table, 0);
         try l.defineAbsolute(names.count, 0);
+    }
+    if (l.options.machine == .x86 and l.hasSafeHandlers()) {
+        const name = try l.mangled("__safe_se_handler_table");
+        if (l.find(name)) |index| if (l.symbols.items[index].kind == .undefined) {
+            l.handler_table = try l.makeSection(.{ .name = ".rdata$~guard", .alignment = 4 });
+            try l.define(index, .{ .name = name, .kind = .defined, .section = l.handler_table });
+        };
     }
     for ([_][]const u8{
         "__guard_flags",              "__guard_eh_cont_table",
@@ -2461,7 +2513,6 @@ pub fn kept(l: *const Linker, index: u32) u32 {
 /// The functions that indirect calls may go to, the import slots whose address is taken, and the
 /// places that longjmp may go to.
 fn buildGuardTables(l: *Linker) Error!void {
-    const arena = l.arena;
     for (guard_names, l.guard_tables, 0..) |names, table, kind| {
         if (table == none or !l.sections.items[table].live) continue;
         var targets: std.array_hash_map.Auto(u64, void) = .empty;
@@ -2503,27 +2554,61 @@ fn buildGuardTables(l: *Linker) Error!void {
             }
         }
 
-        const relocs = try arena.alloc(Reloc, targets.count());
-        for (targets.keys(), relocs, 0..) |key, *reloc, i| reloc.* = .{
-            .offset = @intCast(4 * i),
-            .symbol = try l.addSymbol(.{
-                .name = "",
-                .kind = .defined,
-                .section = @intCast(key >> 32),
-                .value = @as(u32, @truncate(key)),
-            }),
-            .type = l.options.machine.rvaReloc(),
-        };
-        const encoded = try l.encodeRelocs(relocs);
-        const data = try l.zeros(4 * relocs.len);
-        const section = &l.sections.items[table];
-        section.data = data;
-        section.size = @intCast(data.len);
-        section.relocs = encoded;
-        const count_index = l.find(try l.mangled(names.count)) orelse continue;
-        const count_symbol = &l.symbols.items[count_index];
-        if (count_symbol.kind == .absolute and count_symbol.object == none) count_symbol.value = relocs.len;
+        try l.fillGuardTable(table, targets.keys(), names.count);
     }
+}
+
+/// `targets`: sections in the upper halves, offsets in the lower. `finishTables` sorts the table.
+fn fillGuardTable(l: *Linker, table: u32, targets: []const u64, count_name: []const u8) Error!void {
+    const relocs = try l.arena.alloc(Reloc, targets.len);
+    for (targets, relocs, 0..) |key, *reloc, i| reloc.* = .{
+        .offset = @intCast(4 * i),
+        .symbol = try l.addSymbol(.{
+            .name = "",
+            .kind = .defined,
+            .section = @intCast(key >> 32),
+            .value = @as(u32, @truncate(key)),
+        }),
+        .type = l.options.machine.rvaReloc(),
+    };
+    const encoded = try l.encodeRelocs(relocs);
+    const data = try l.zeros(4 * relocs.len);
+    const section = &l.sections.items[table];
+    section.data = data;
+    section.size = @intCast(data.len);
+    section.relocs = encoded;
+    const count_index = l.find(try l.mangled(count_name)) orelse return;
+    const count_symbol = &l.symbols.items[count_index];
+    if (count_symbol.kind == .absolute and count_symbol.object == none) count_symbol.value = relocs.len;
+}
+
+/// Whether everything in the image says which exception handlers it has.
+fn hasSafeHandlers(l: *const Linker) bool {
+    for (l.objects.items) |object| {
+        if (!object.has_safe_handlers) return false;
+    }
+    return true;
+}
+
+/// Windows calls no other exception handlers of a 32-bit x86 image than those in this table. It is
+/// left out if an object does not list its handlers.
+fn buildHandlerTable(l: *Linker) Error!void {
+    if (!l.hasSafeHandlers()) return;
+    var targets: std.array_hash_map.Auto(u64, void) = .empty;
+    for (l.sections.items) |section| {
+        if (section.state != .guard or !std.mem.eql(u8, section.name, ".sxdata")) continue;
+        const object = l.objects.items[section.object];
+        var at: usize = 0;
+        while (at + 4 <= section.data.len) : (at += 4) {
+            const index = read32(section.data, at);
+            if (index >= object.symbols.len or object.symbols[index] == none)
+                return l.fail("{f}: damaged section {s}", .{ object, section.name });
+            try l.addGuardTarget(&targets, object.symbols[index]);
+        }
+    }
+    l.handler_count = targets.count();
+    if (l.handler_table == none or !l.sections.items[l.handler_table].live) return;
+    try l.fillGuardTable(l.handler_table, targets.keys(), "__safe_se_handler_count");
 }
 
 fn addGuardTarget(l: *Linker, targets: *std.array_hash_map.Auto(u64, void), index: u32) Error!void {
@@ -3721,7 +3806,7 @@ fn finishTables(l: *Linker, file: []u8) Error!void {
         else
             sortEntries(8, bytes);
     }
-    for (l.guard_tables) |table| {
+    for (l.guard_tables ++ [_]u32{l.handler_table}) |table| {
         if (table == none) continue;
         const section = l.sections.items[table];
         if (!section.live or section.size == 0) continue;
@@ -3846,6 +3931,8 @@ fn writeHeaders(l: *Linker, names: []const [8]u8, strings_offset: u32) void {
     if (o.dynamic_base) dll_flags |= 0x40;
     if (o.dynamic_base and o.high_entropy_va and o.large_address_aware and is64) dll_flags |= 0x20;
     if (o.nx_compatible) dll_flags |= 0x100;
+    // Nothing in the image is an exception handler, and everything says so.
+    if (o.machine == .x86 and l.handler_count == 0 and l.hasSafeHandlers()) dll_flags |= 0x400;
     if (o.guard_control_flow) dll_flags |= 0x4000;
     if (o.terminal_server_aware and !o.is_dll) dll_flags |= 0x8000;
     write16(optional, 70, dll_flags);
@@ -5025,6 +5112,112 @@ test "ARM64 relocations" {
     try testing.expectEqual(@as(u32, 0x94000003), read32(text, 12));
     try testing.expectEqual(@as(u32, 0x54000000 + (2 << 5)), read32(text, 16));
     try testing.expectEqual(@as(u32, 0x36000000 + (1 << 5)), read32(text, 20));
+}
+
+test "32-bit x86: relocations, exception handlers and decorated names" {
+    var arena_instance: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+
+    for ([_]enum { handler, no_handler, unsafe }{ .handler, .no_handler, .unsafe }) |case| {
+        const object: TestObject = .{
+            .machine = .x86,
+            .sections = &.{
+                .{
+                    .name = ".text",
+                    // call handler; mov eax, [__load_config_used]; ret; handler: ret; f: ret 8
+                    .data = &.{ 0xe8, 0, 0, 0, 0, 0xa1, 0, 0, 0, 0, 0xc3, 0xc3, 0xc2, 8, 0 },
+                    .flags = text_flags,
+                    .relocs = &.{
+                        .{ .offset = 1, .symbol = 7, .type = 0x14 },
+                        .{ .offset = 6, .symbol = 8, .type = 6 },
+                    },
+                },
+                .{
+                    .name = ".rdata",
+                    .data = &@as([72]u8, @splat(0)),
+                    .relocs = &.{
+                        .{ .offset = 64, .symbol = 9, .type = 6 },
+                        .{ .offset = 68, .symbol = 10, .type = 6 },
+                    },
+                },
+                .{ .name = ".sxdata", .data = if (case == .no_handler) "" else &.{ 7, 0, 0, 0 }, .flags = scn.info },
+            },
+            .symbols = &.{
+                .{ .name = "_mainCRTStartup", .section = 1, .is_function = true },
+                .{ .name = "_handler", .section = 1, .value = 11, .is_function = true },
+                .{ .name = "__load_config_used", .section = 2 },
+                .{ .name = "___safe_se_handler_table" },
+                .{ .name = "___safe_se_handler_count" },
+                .{ .name = "@feat.00", .section = -1, .value = @intFromBool(case != .unsafe), .class = RawSymbol.static },
+                .{ .name = "_f@8", .section = 1, .value = 12, .is_function = true },
+            },
+        };
+        var options = test_options;
+        options.machine = .x86;
+        options.exports = &.{.{ .name = "f", .symbol = "f" }};
+        var l: Linker = try .init(arena, options);
+        try l.addInput(.{ .path = "a.obj", .bytes = try object.build(arena) });
+        const image = try linkTest(&l);
+        const text = image.at(0x1000);
+        const config = l.symbolRva(l.find("__load_config_used").?);
+        try testing.expectEqual(@as(u32, 6), read32(text, 1));
+        try testing.expectEqual(0x40_0000 + config, read32(text, 6));
+
+        // The first address to change is that in the code: type 3, offset 6.
+        const base_relocs, _ = image.directoryAt(directory.base_reloc);
+        try testing.expectEqual(@as(u32, 0x1000), read32(image.at(base_relocs), 0));
+        try testing.expectEqual(@as(u16, 0x3006), read16(image.at(base_relocs), 8));
+
+        const has_table = case == .handler;
+        const table = read32(image.at(config), 64);
+        const count = read32(image.at(config), 68);
+        try testing.expectEqual(@as(u32, @intFromBool(has_table)), count);
+        if (has_table) try testing.expectEqual(@as(u32, 0x100b), read32(image.at(table - 0x40_0000), 0));
+        if (case == .unsafe) try testing.expectEqual(@as(u32, 0), table);
+        // IMAGE_DLLCHARACTERISTICS_NO_SEH
+        try testing.expectEqual(case == .no_handler, read16(image.optional(), 70) & 0x400 != 0);
+
+        const exports, _ = image.directoryAt(directory.exports);
+        const functions = read32(image.at(exports), 28);
+        try testing.expectEqual(@as(u32, 0x100c), read32(image.at(functions), 0));
+        const names = read32(image.at(exports), 32);
+        try testing.expectEqualStrings("f", image.string(read32(image.at(names), 0)));
+    }
+}
+
+test "32-bit x86: a function of a library that is not declared with its arguments" {
+    var arena_instance: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+
+    const object: TestObject = .{
+        .machine = .x86,
+        .sections = &.{.{
+            .name = ".text",
+            .data = &.{ 0xe8, 0, 0, 0, 0 },
+            .flags = text_flags,
+            .relocs = &.{.{ .offset = 1, .symbol = 3, .type = 0x14 }},
+        }},
+        .symbols = &.{
+            .{ .name = "_mainCRTStartup", .section = 1 },
+            .{ .name = "_ExitProcess@4" },
+        },
+    };
+    var options = test_options;
+    options.machine = .x86;
+    options.import_hints = &.{.{ .symbol = "_ExitProcess", .name = "ExitProcess", .library = "kernel32", .is_code = true }};
+    var l: Linker = try .init(arena, options);
+    try l.addInput(.{ .path = "a.obj", .bytes = try object.build(arena) });
+    const image = try linkTest(&l);
+    const imports, _ = image.directoryAt(directory.imports);
+    try testing.expectEqualStrings("kernel32.dll", image.string(read32(image.at(imports), 12)));
+    const slots, _ = image.directoryAt(directory.iat);
+    try testing.expectEqualStrings("ExitProcess", image.string(read32(image.at(slots), 0) + 2));
+    // jmp [slot]
+    const jump = 0x1005 +% read32(image.at(0x1001), 0);
+    try testing.expectEqual(@as(u16, 0x25ff), read16(image.at(jump), 0));
+    try testing.expectEqual(0x40_0000 + slots, read32(image.at(jump + 2), 0));
 }
 
 test "ARM64 calls that are too far go through other code" {

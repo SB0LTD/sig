@@ -250,6 +250,8 @@ pub fn finish(
         .subsystem_minor = options.minor_subsystem_version orelse 0,
         .image_base = image_base,
         .dynamic_base = options.dynamicbase,
+        // 32-bit programs can take addresses over 2 GB for negative numbers.
+        .large_address_aware = machine != .x86,
         .gc_sections = optimize,
         .fold_identical = optimize and stripped,
         .force_unresolved = options.allow_shlib_undefined orelse false,
