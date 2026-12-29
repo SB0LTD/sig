@@ -31,7 +31,7 @@ pub fn contents(target: *const std.Target, buf: *Buffer) []const u8 {
         v.put(.FP_arch, if (cpu.has(.arm, .fp_armv8d16sp)) @as(u32, if (wide) 7 else 8) else if (cpu.has(.arm, .vfp4d16sp)) @as(u32, if (wide) 5 else 6) else if (cpu.has(.arm, .vfp3d16sp)) @as(u32, if (wide) 3 else 4) else 2);
         if (!cpu.has(.arm, .fp64)) v.put(.ABI_HardFP_use, 1);
         if (cpu.has(.arm, .neon)) v.put(.Advanced_SIMD_arch, if (cpu.has(.arm, .fp_armv8d16sp)) 3 else if (cpu.has(.arm, .vfp4d16sp)) 2 else 1);
-        if (target.abi.float() == .hard) v.put(.ABI_VFP_args, 1);
+        if (target.abi.float() != .soft) v.put(.ABI_VFP_args, 1);
     }
     if (!m and cpu.has(.arm, .hwdiv_arm) and !v8) v.put(.DIV_use, 2);
     if (!cpu.has(.arm, .no_unaligned_access)) v.put(.CPU_unaligned_access, 1);
