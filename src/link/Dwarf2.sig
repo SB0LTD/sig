@@ -27,6 +27,16 @@ debug_str_offsets: StrOffsets,
 relocs: std.ArrayList(Reloc),
 overflowed_reloc_count: u32,
 
+/// The numbers of the registers of 32-bit x86, as ELF systems count them.
+pub const x86 = struct {
+    pub const ebx = 3;
+    pub const esp = 4;
+    pub const ebp = 5;
+    pub const esi = 6;
+    pub const edi = 7;
+    pub const eip = 8;
+};
+
 const AddressSize = enum(u8) { @"32" = 4, @"64" = 8, _ };
 
 pub const Module = struct {
@@ -1563,6 +1573,14 @@ pub fn init(lf: *link.File, format: DW.Format) Dwarf {
                         .{ .offset = .{ .reg = Register.rip.dwarfNum(), .off = -8 } },
                     },
                 };
+            } else if (target.cpu.arch == .x86 and target.ofmt == .elf) comptime .{
+                .code_alignment_factor = 1,
+                .data_alignment_factor = -4,
+                .return_address_register = x86.eip,
+                .initial_instructions = &.{
+                    .{ .def_cfa = .{ .reg = x86.esp, .off = 4 } },
+                    .{ .offset = .{ .reg = x86.eip, .off = -4 } },
+                },
             } else .{
                 .code_alignment_factor = undefined,
                 .data_alignment_factor = undefined,
@@ -1580,7 +1598,7 @@ pub fn init(lf: *link.File, format: DW.Format) Dwarf {
         },
         .debug_line = .{
             .header = switch (target.cpu.arch) {
-                .x86_64, .aarch64 => .{
+                .x86_64, .x86, .aarch64 => .{
                     .minimum_instruction_length = 1,
                     .maximum_operations_per_instruction = 1,
                     .default_is_stmt = true,
@@ -2046,9 +2064,11 @@ pub fn genCie(
         });
         switch (arch) {
             else => unreachable,
-            .x86_64 => {
-                dev.checkAny(&.{ .llvm_backend, .x86_64_backend });
+            .x86_64, .x86 => {
+                if (arch == .x86_64) dev.checkAny(&.{ .llvm_backend, .x86_64_backend });
                 const Register = @import("../codegen/x86_64/bits.sig").Register;
+                const sp: u6 = if (arch == .x86) x86.esp else Register.rsp.dwarfNum();
+                const ip: u6 = if (arch == .x86) x86.eip else Register.rip.dwarfNum();
                 switch (format) {
                     .eh_frame => try df_w.writeAll("zR\x00"),
                     .debug_frame => try df_w.writeAll("\x00" ++ .{
@@ -2071,9 +2091,9 @@ pub fn genCie(
                     .debug_frame => {},
                 }
                 try df_w.writeByte(DW.CFA.def_cfa_sf);
-                try df_w.writeUleb128(Register.rsp.dwarfNum());
+                try df_w.writeUleb128(sp);
                 try df_w.writeSleb128(-1);
-                try df_w.writeByte(@as(u8, DW.CFA.offset) + Register.rip.dwarfNum());
+                try df_w.writeByte(@as(u8, DW.CFA.offset) + ip);
                 try df_w.writeUleb128(1);
             },
         }
@@ -2662,7 +2682,7 @@ fn updateGlobalInner(
     }.toSlice(ip));
     const addr: Loc = .{ .addr_sym = .{ .si = si } };
     const loc: Loc = if (nav_threadlocal) switch (arch) {
-        .x86_64 => .{ .form_tls_address = &addr },
+        .x86_64, .x86 => .{ .form_tls_address = &addr },
         else => unreachable,
     } else addr;
     try dwarf.refType(pt, di_nw, .{ .@"const" = nav_const }, nav_ty);

@@ -436,6 +436,8 @@ const Job = struct {
             .syms = syms,
             .code = .{ .b = bytes, .labels = labels, .jumps = jumps, .refs = refs },
         };
+        const mod = zcu.navFileScope(j.func.owner_nav).mod.?;
+        if (!mod.strip or mod.unwind_tables != .none) sink.code.lines = try arena.alloc(as.Code.Line, room);
         const cc = zcu.typeToFunc(cx.fn_type).?.cc;
         const cpu = &cx.target.cpu;
         const call_align: u32 = cx.target.stackAlignment();
@@ -454,12 +456,15 @@ const Job = struct {
             .refused = &refused,
         };
         front.why = "more registers or a larger frame than the processor offers";
-        _ = x86.generate(&f, &s, conf, &sink) catch |e| {
+        const frame = x86.generate(&f, &s, conf, &sink) catch |e| {
             if (sink.why) |x| front.why = x else if (refused != .nop) front.why = @tagName(refused);
             return e;
         };
         try sink.code.finish();
-        j.out.* = try finish(cx, j.func.owner_nav, &sink);
+        j.out.* = try finish(cx, j.func.owner_nav, &sink, if (cc == .naked) null else .{
+            .saved = @intCast(frame.saved_gp),
+            .body = if (labels[0] == none) 0 else labels[0],
+        });
     }
 };
 
@@ -533,6 +538,7 @@ const Sink = struct {
         return s.code.label(b);
     }
     pub fn inst(s: *Sink, m: as.M) ir.Error!void {
+        try s.code.position(m.loc);
         if (m.op == .call_sym) switch (s.syms[m.aux]) {
             .breakpoint => return s.code.bytes(&.{0xcc}), // int3
             .assembly => |a| {
@@ -552,7 +558,8 @@ const Sink = struct {
     }
     fn assembly(s: *Sink, a: *const front.Assembly) (ir.Error || std.mem.Allocator.Error)!void {
         const text = s.cx.air.unwrapAsm(a.inst);
-        // There are no unwind tables: what is said about them goes nowhere.
+        // The unwind tables find the frame through ebp, so the text has nothing to add; a naked
+        // function is where a backtrace ends.
         const source = try s.arena.dupe(u8, text.source);
         var lines = std.mem.splitScalar(u8, source, '\n');
         while (lines.next()) |x| {
@@ -681,7 +688,7 @@ const Sink = struct {
     }
 };
 
-fn finish(cx: *const front.Ctx, owner: InternPool.Nav.Index, s: *Sink) Error!Mir {
+fn finish(cx: *const front.Ctx, owner: InternPool.Nav.Index, s: *Sink, frame: ?Mir.Frame) Error!Mir {
     const gpa = cx.gpa;
     var refs: std.ArrayList(Mir.Ref) = .empty;
     errdefer {
@@ -732,7 +739,15 @@ fn finish(cx: *const front.Ctx, owner: InternPool.Nav.Index, s: *Sink) Error!Mir
     }
     const code = try gpa.dupe(u8, s.code.b[0..s.code.n]);
     errdefer gpa.free(code);
-    return .{ .code = code, .refs = try refs.toOwnedSlice(gpa) };
+    const steps = try gpa.alloc(Mir.Step, s.code.nl);
+    errdefer gpa.free(steps);
+    for (steps, s.code.lines[0..s.code.nl]) |*x, l| x.* = .{ .at = l.at, .what = switch (l.what) {
+        // As the front end packs them.
+        .position => .{ .source = .{ .line = (l.loc >> 12) - 1, .column = l.loc & 4095 } },
+        .left => .left,
+        .again => .again,
+    } };
+    return .{ .code = code, .refs = try refs.toOwnedSlice(gpa), .steps = steps, .frame = frame };
 }
 
 /// The function that finds the name of an enum's value, see `name_places`.

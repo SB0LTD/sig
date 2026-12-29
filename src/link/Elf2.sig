@@ -6504,8 +6504,8 @@ fn initHeaders(
     // scaffold is suppressed ONLY for the BPF machine. All other targets —
     // including non-dynamic static executables — keep the original behavior.
     const emit_got_plt = @"type" != .REL and machine != .BPF;
-    const have_eh_frame = machine == .X86_64 and comp.config.any_unwind_tables;
-    const have_self_hosted_debug_info = machine == .X86_64 and switch (comp.config.debug_format) {
+    const have_eh_frame = machine.debugArch() != null and comp.config.any_unwind_tables;
+    const have_self_hosted_debug_info = machine.debugArch() != null and switch (comp.config.debug_format) {
         .strip => false,
         .dwarf => comp.zcu != null and !comp.config.use_llvm,
         .code_view, .nsdi => unreachable,
@@ -8337,6 +8337,14 @@ const EhdrMachine = enum(u16) {
     /// Returns `null` if `m` is not a supported ELF machine architecture.
     fn fromElf(m: std.elf.EM) ?EhdrMachine {
         return std.enums.fromInt(EhdrMachine, @backingInt(m));
+    }
+    /// `null` if the code generator for `m` does not describe its frames and source positions yet.
+    fn debugArch(m: EhdrMachine) ?std.Target.Cpu.Arch {
+        return switch (m) {
+            .X86_64 => .x86_64,
+            .@"386" => .x86,
+            else => null,
+        };
     }
 };
 /// Like `std.elf.ET`, but only includes the types of ELF file we can produce, so that we can use
@@ -11250,10 +11258,7 @@ fn prelinkInner(elf: *Elf) Error!void {
             defer efc_nw.deinit();
             const first_ri = elf.relocs.items.len;
             defer assert(first_ri == elf.relocs.items.len);
-            elf.dwarf.genCie(&efc_nw.interface, switch (elf.ehdrMachine()) {
-                else => unreachable,
-                .X86_64 => .x86_64,
-            }, .eh_frame) catch |err| switch (err) {
+            elf.dwarf.genCie(&efc_nw.interface, elf.ehdrMachine().debugArch().?, .eh_frame) catch |err| switch (err) {
                 else => |e| return e,
                 error.WriteFailed => return efc_nw.err.?,
             };
@@ -11265,10 +11270,7 @@ fn prelinkInner(elf: *Elf) Error!void {
             defer dfc_nw.deinit();
             const first_ri = elf.relocs.items.len;
             defer assert(first_ri == elf.relocs.items.len);
-            elf.dwarf.genCie(&dfc_nw.interface, switch (elf.ehdrMachine()) {
-                else => unreachable,
-                .X86_64 => .x86_64,
-            }, .debug_frame) catch |err| switch (err) {
+            elf.dwarf.genCie(&dfc_nw.interface, elf.ehdrMachine().debugArch().?, .debug_frame) catch |err| switch (err) {
                 else => |e| return e,
                 error.WriteFailed => return dfc_nw.err.?,
             };
@@ -12613,7 +12615,7 @@ fn updateNavInner(elf: *Elf, pt: Zcu.PerThread, nav_index: InternPool.Nav.Index)
     const mod = zcu.fileByIndex(nav.srcInst(ip).resolveFile(ip)).mod.?;
     switch (ip.indexToKey(nav.resolved.?.value)) {
         .@"extern" => {
-            if (mod.strip or elf.ehdrMachine() != .X86_64) return;
+            if (mod.strip or elf.ehdrMachine().debugArch() == null) return;
             const gi = try elf.dwarf.getGlobal(nav_index);
             const debug_info_ni = gi.ptr(&elf.dwarf).debug_info_ni.unwrap().?;
             try debug_info_ni.nextMoved(gpa, &elf.mf);
@@ -12650,7 +12652,7 @@ fn updateNavInner(elf: *Elf, pt: Zcu.PerThread, nav_index: InternPool.Nav.Index)
                 }
             }
 
-            if (mod.strip or elf.ehdrMachine() != .X86_64) break :runtime;
+            if (mod.strip or elf.ehdrMachine().debugArch() == null) break :runtime;
             const gi = try elf.dwarf.getGlobal(nav_index);
             const debug_info_ni = gi.ptr(&elf.dwarf).debug_info_ni.unwrap().?;
             try debug_info_ni.nextMoved(gpa, &elf.mf);
@@ -12658,13 +12660,10 @@ fn updateNavInner(elf: *Elf, pt: Zcu.PerThread, nav_index: InternPool.Nav.Index)
             debug_info_ni.writer(gpa, &elf.mf, &di_nw);
             defer di_nw.deinit();
             elf.resetNodeRelocs(debug_info_ni);
-            try elf.dwarf.updateGlobal(pt, &di_nw, switch (elf.ehdrMachine()) {
-                else => unreachable,
-                .X86_64 => .x86_64,
-            }, lsi.id().toTypeErased(), nav_index);
+            try elf.dwarf.updateGlobal(pt, &di_nw, elf.ehdrMachine().debugArch().?, lsi.id().toTypeErased(), nav_index);
             gi.ptr(&elf.dwarf).debug_info_size = di_nw.interface.end;
         } else {
-            if (mod.strip or elf.ehdrMachine() != .X86_64) return;
+            if (mod.strip or elf.ehdrMachine().debugArch() == null) return;
             try elf.dwarf.updateComptimeGlobal(pt, nav_index);
         },
     }
@@ -12860,7 +12859,7 @@ fn updateFuncInner(
         defer nw.deinit();
         var debug_output_buf: Dwarf.WipFunc.Debug = undefined;
         const debug_output: link.File.DebugInfoOutput, const dwarf_fi = debug_output: {
-            if (elf.ehdrMachine() != .X86_64) break :debug_output .{ .none, undefined };
+            if (elf.ehdrMachine().debugArch() == null) break :debug_output .{ .none, undefined };
             const dwarf = &elf.dwarf;
             const mod = zcu.fileByIndex(nav.srcInst(ip).resolveFile(ip)).mod.?;
             if (mod.strip and mod.unwind_tables == .none) break :debug_output .{ .none, undefined };
