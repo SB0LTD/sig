@@ -171,6 +171,7 @@ const Job = struct {
             .bytes = if (cx.mod.optimize_mode == .small) 0 else 16,
             .mul32 = true,
             .small = true,
+            .tables = true,
         });
         // Its instructions and the constants and copies between them.
         const room = @as(usize, insts) * 4 + 1000;

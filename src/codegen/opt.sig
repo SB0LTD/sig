@@ -588,7 +588,8 @@ pub const Build = struct {
 
     /// Of a block: where it ends and the slot of its result. Of a loop: its start.
     const Target = struct { block: B, slot: u32 };
-    const Case = struct { x: u64, to: B };
+    /// Everything from `lo` to `hi`, both included and without sign.
+    const Case = struct { lo: u64, hi: u64, to: B };
     const max_args = 48;
     const Num = struct { bits: u32, signed: bool };
 
@@ -1345,9 +1346,11 @@ pub const Build = struct {
         const nope = try b.newBlock();
         const end = try b.newBlock();
         const cs = try b.scratch.take(Case, xs.len);
-        for (cs, xs) |*c, y| c.* = .{ .x = @bitCast(ir.zeroExtend(y, t.bits())), .to = yes };
-        std.mem.sortUnstable(Case, cs, {}, caseLess);
-        try b.tree(t, x, cs, nope);
+        for (cs, xs) |*c, y| {
+            const n: u64 = @bitCast(ir.zeroExtend(y, t.bits()));
+            c.* = .{ .lo = n, .hi = n, .to = yes };
+        }
+        try b.tree(t, x, runs(cs), nope);
         for ([_]B{ yes, nope }, [_]i64{ 1, 0 }) |at, r| {
             b.enter(at);
             try b.store(.i8, try b.slotAddr(s), 0, try b.con(.i8, r));
@@ -2024,21 +2027,7 @@ pub const Build = struct {
         };
         if (fl.n == 0) return b.set(i, &.{try b.con(.i8, @intFromBool(op == .eq or op == .gte or op == .lte))});
         if (b.wide(ty)) {
-            const n = b.num(ty);
-            var p = try b.pair(d.lhs);
-            var q = try b.pair(d.rhs);
-            if (b.loose(ty)) {
-                p = try b.wrapWide(p, n);
-                q = try b.wrapWide(q, n);
-            }
-            return b.set(i, &.{switch (op) {
-                .eq => try b.wideEq(.eq, p, q),
-                .neq => try b.wideEq(.ne, p, q),
-                .lt => try b.wideLess(n.signed, p, q),
-                .gt => try b.wideLess(n.signed, q, p),
-                .lte => try b.imm(.xor, .i8, try b.wideLess(n.signed, q, p), 1),
-                .gte => try b.imm(.xor, .i8, try b.wideLess(n.signed, p, q), 1),
-            }});
+            return b.set(i, &.{try b.wideTest(op, ty, try b.get(d.lhs), try b.get(d.rhs))});
         }
         const zcu = b.cg.pt.zcu;
         if (ty.zigTypeTag(zcu) == .optional and !ty.optionalReprIsPayload(zcu)) {
@@ -3378,25 +3367,115 @@ pub const Build = struct {
     // Switches.
 
     fn caseLess(_: void, x: Case, y: Case) bool {
-        return x.x < y.x;
+        return x.lo < y.lo;
     }
+    /// Sorted, and neighbours that go to the same place joined.
+    fn runs(cs: []Case) []Case {
+        std.mem.sortUnstable(Case, cs, {}, caseLess);
+        var n: usize = 0;
+        for (cs) |c| {
+            if (n > 0 and cs[n - 1].to == c.to and cs[n - 1].hi +% 1 == c.lo) {
+                cs[n - 1].hi = c.hi;
+                continue;
+            }
+            cs[n] = c;
+            n += 1;
+        }
+        return cs[0..n];
+    }
+    fn addCase(b: *Build, t: Ty, lo: i64, hi: i64, to: B) Error!void {
+        if (b.switches.len - b.nswitch < 2) return error.NoSpace;
+        const x: u64 = @bitCast(ir.zeroExtend(lo, t.bits()));
+        const y: u64 = @bitCast(ir.zeroExtend(hi, t.bits()));
+        if (x <= y) {
+            b.switches[b.nswitch] = .{ .lo = x, .hi = y, .to = to };
+            b.nswitch += 1;
+            return;
+        }
+        // From below zero to above: without sign that is both ends.
+        b.switches[b.nswitch] = .{ .lo = 0, .hi = y, .to = to };
+        b.switches[b.nswitch + 1] = .{ .lo = x, .hi = @bitCast(ir.zeroExtend(-1, t.bits())), .to = to };
+        b.nswitch += 2;
+    }
+    /// Branches on `x`; `cs` are what `runs` gives.
     fn tree(b: *Build, t: Ty, x: V, cs: []const Case, other: B) Error!void {
+        if (cs.len > 2 and try b.inSet(t, x, cs, other)) return;
         if (cs.len <= 3) {
             for (cs) |c| {
                 const on = try b.newBlock();
-                try b.branch(try b.cmp(.eq, t, x, try b.con(t, @bitCast(c.x))), c.to, on, 0);
+                const c_ = if (c.lo == c.hi)
+                    try b.cmp(.eq, t, x, try b.con(t, @bitCast(c.lo)))
+                else
+                    try b.cmp(.ule, t, try b.minus(t, x, c.lo), try b.con(t, @bitCast(c.hi - c.lo)));
+                try b.branch(c_, c.to, on, 0);
                 b.enter(on);
             }
             return b.goto(other);
         }
+        if (cs.len > 4 and try b.table(t, x, cs, other)) return;
         const mid = cs.len / 2;
         const lo = try b.newBlock();
         const hi = try b.newBlock();
-        try b.branch(try b.cmp(.ult, t, x, try b.con(t, @bitCast(cs[mid].x))), lo, hi, 0);
+        try b.branch(try b.cmp(.ult, t, x, try b.con(t, @bitCast(cs[mid].lo))), lo, hi, 0);
         b.enter(lo);
         try b.tree(t, x, cs[0..mid], other);
         b.enter(hi);
         try b.tree(t, x, cs[mid..], other);
+    }
+    fn minus(b: *Build, t: Ty, x: V, n: u64) Error!V {
+        return if (n == 0) x else b.imm(.sub, t, x, @bitCast(n));
+    }
+    /// One place for all of `cs`, close together: a bit for each value.
+    fn inSet(b: *Build, t: Ty, x: V, cs: []const Case, other: B) Error!bool {
+        const lo = cs[0].lo;
+        const span = cs[cs.len - 1].hi - lo;
+        if (span >= b.ptr.bits() or t.size() > b.ptr.size()) return false;
+        var set_: u64 = 0;
+        for (cs) |c| {
+            if (c.to != cs[0].to) return false;
+            // Never all 64: then there would be one run.
+            set_ |= ((@as(u64, 1) << @intCast(c.hi - c.lo + 1)) - 1) << @intCast(c.lo - lo);
+        }
+        const at = try b.minus(t, x, lo);
+        const near = try b.newBlock();
+        try b.branch(try b.cmp(.ule, t, at, try b.con(t, @bitCast(span))), near, other, 0);
+        b.enter(near);
+        const bits = try b.bin(.shr, b.ptr, try b.con(b.ptr, @bitCast(set_)), try b.resize(at, t, false, b.ptr));
+        try b.branch(try b.cmp(.ne, b.ptr, try b.imm(.@"and", b.ptr, bits, 1), try b.con(b.ptr, 0)), cs[0].to, other, 0);
+        return true;
+    }
+    /// `cs` as one jump, if they are close enough together.
+    fn table(b: *Build, t: Ty, x: V, cs: []const Case, other: B) Error!bool {
+        const lo = cs[0].lo;
+        const span = cs[cs.len - 1].hi - lo;
+        if (span >= 1024 or t.size() > b.ptr.size()) return false;
+        var n: u64 = 0;
+        for (cs) |c| n += c.hi - c.lo + 1;
+        if (span + 1 > 8 * n) return false;
+        const count_: u32 = @intCast(span + 1);
+        const at = try b.f.newExtra(2 + @as(u32, @intCast(cs.len)) + 1 + count_);
+        const ex = b.f.extra[at..];
+        // The successors, each once.
+        ex[2] = other;
+        var ns: u32 = 1;
+        for (cs) |c| {
+            if (std.mem.indexOfScalar(u32, ex[2..][0..ns], c.to) != null) continue;
+            ex[2 + ns] = c.to;
+            ns += 1;
+        }
+        ex[0] = ns;
+        ex[1] = count_;
+        const list = ex[2 + ns ..][0..count_];
+        @memset(list, 0);
+        for (cs) |c| {
+            const k: u32 = @intCast(std.mem.indexOfScalar(u32, ex[2..][0..ns], c.to).?);
+            @memset(list[@intCast(c.lo - lo)..@intCast(c.hi - lo + 1)], k);
+        }
+        // Compared first: the index has to be right in all of its bits.
+        const index = try b.resize(try b.minus(t, x, lo), t, false, b.ptr);
+        _ = try b.add(.{ .op = .table, .ty = b.ptr, .a = index, .aux = at });
+        b.done = true;
+        return true;
     }
     fn constItem(b: *Build, ref: Air.Inst.Ref, t: Ty) Error!i64 {
         const v = ref.toInterned() orelse return no("switch item");
@@ -3405,38 +3484,39 @@ pub const Build = struct {
             else => no("switch item"),
         };
     }
-    fn switchOn(b: *Build, i: Air.Inst.Index, x: V, ty: Type) Error!void {
+    fn switchOn(b: *Build, i: Air.Inst.Index, x: []const V, ty: Type) Error!void {
         const sw = b.cg.air.unwrapSwitch(i);
-        const t = try b.one(ty);
-        if (!t.isInt()) return no("switch");
-        const signed = b.num(ty).signed;
-        const other = try b.newBlock();
         const first = b.nswitch;
         defer b.nswitch = first;
         const base = b.f.nb;
         for (0..sw.cases_len) |_| _ = try b.newBlock();
+        const other = try b.newBlock();
         var it = sw.iterateCases();
-        while (it.next()) |c| {
-            const to: B = @intCast(base + c.idx);
-            for (c.items) |item| {
-                if (b.nswitch == b.switches.len) return error.NoSpace;
-                b.switches[b.nswitch] = .{ .x = @bitCast(ir.zeroExtend(try b.constItem(item, t), t.bits())), .to = to };
-                b.nswitch += 1;
+        if (b.wide(ty) or b.big(ty)) {
+            while (it.next()) |c| {
+                const to: B = @intCast(base + c.idx);
+                for (c.items) |item| try b.onCase(try b.wideTest(.eq, ty, x, try b.get(item)), to);
+                for (c.ranges) |r| {
+                    const above = try b.wideTest(.gte, ty, x, try b.get(r[0]));
+                    const below = try b.wideTest(.lte, ty, x, try b.get(r[1]));
+                    try b.onCase(try b.bin(.@"and", .i8, above, below), to);
+                }
             }
-            for (c.ranges) |r| {
-                const lo = try b.con(t, try b.constItem(r[0], t));
-                const hi = try b.con(t, try b.constItem(r[1], t));
-                const two = try b.newBlock();
-                const on = try b.newBlock();
-                try b.branch(try b.cmp(if (signed) .sge else .uge, t, x, lo), two, on, 0);
-                b.enter(two);
-                try b.branch(try b.cmp(if (signed) .sle else .ule, t, x, hi), to, on, 0);
-                b.enter(on);
+            try b.goto(other);
+        } else {
+            const t = try b.one(ty);
+            if (!t.isInt() or x.len != 1) return no("switch");
+            while (it.next()) |c| {
+                const to: B = @intCast(base + c.idx);
+                for (c.items) |item| {
+                    const n = try b.constItem(item, t);
+                    try b.addCase(t, n, n, to);
+                }
+                for (c.ranges) |r| try b.addCase(t, try b.constItem(r[0], t), try b.constItem(r[1], t), to);
             }
+            const v = if (b.loose(ty)) try b.wrap(x[0], t, b.num(ty)) else x[0];
+            try b.tree(t, v, runs(b.switches[first..b.nswitch]), other);
         }
-        const cs = b.switches[first..b.nswitch];
-        std.mem.sortUnstable(Case, cs, {}, caseLess);
-        try b.tree(t, x, cs, other);
         it = sw.iterateCases();
         while (it.next()) |c| {
             b.enter(@intCast(base + c.idx));
@@ -3445,6 +3525,30 @@ pub const Build = struct {
         b.enter(other);
         try b.body(it.elseBody());
         b.done = true;
+    }
+    fn onCase(b: *Build, c: V, to: B) Error!void {
+        const on = try b.newBlock();
+        try b.branch(c, to, on, 0);
+        b.enter(on);
+    }
+    /// A comparison of integers above 64 bits.
+    fn wideTest(b: *Build, op: std.math.CompareOperator, ty: Type, x: []const V, y: []const V) Error!V {
+        if (b.big(ty)) return b.bigCompare(op, try b.bigNum(ty), x[0], y[0]);
+        const n = b.num(ty);
+        var p = x[0..2].*;
+        var q = y[0..2].*;
+        if (b.loose(ty)) {
+            p = try b.wrapWide(p, n);
+            q = try b.wrapWide(q, n);
+        }
+        return switch (op) {
+            .eq => b.wideEq(.eq, p, q),
+            .neq => b.wideEq(.ne, p, q),
+            .lt => b.wideLess(n.signed, p, q),
+            .gt => b.wideLess(n.signed, q, p),
+            .lte => b.imm(.xor, .i8, try b.wideLess(n.signed, q, p), 1),
+            .gte => b.imm(.xor, .i8, try b.wideLess(n.signed, p, q), 1),
+        };
     }
 
     fn errPart(b: *Build, ref: Air.Inst.Ref) Error!struct { v: V, t: Ty } {
@@ -3650,21 +3754,20 @@ pub const Build = struct {
                 }
                 try b.goto(t.block);
             },
-            .switch_br => try b.switchOn(i, try b.get1(data.pl_op.operand), cg.typeOf(data.pl_op.operand)),
+            .switch_br => try b.switchOn(i, try b.get(data.pl_op.operand), cg.typeOf(data.pl_op.operand)),
             .loop_switch_br => {
                 const ty = cg.typeOf(data.pl_op.operand);
-                const t = try b.one(ty);
-                const s = try b.f.newSlot(8, 3);
+                const s = try b.slotOf(ty);
                 const head = try b.newBlock();
                 b.target[@backingInt(i)] = .{ .block = head, .slot = s };
-                try b.store(t, try b.slotAddr(s), 0, try b.get1(data.pl_op.operand));
+                try b.write(ty, try b.slotAddr(s), 0, try b.get(data.pl_op.operand), false);
                 try b.goto(head);
                 b.enter(head);
-                try b.switchOn(i, try b.load(t, try b.slotAddr(s), 0), ty);
+                try b.switchOn(i, try b.read(ty, try b.slotAddr(s), 0, false), ty);
             },
             .switch_dispatch => {
                 const t = b.target[@backingInt(data.br.block_inst)];
-                try b.store(try b.one(cg.typeOf(data.br.operand)), try b.slotAddr(t.slot), 0, try b.get1(data.br.operand));
+                try b.write(cg.typeOf(data.br.operand), try b.slotAddr(t.slot), 0, try b.get(data.br.operand), false);
                 try b.goto(t.block);
             },
             .trap => {
