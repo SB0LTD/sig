@@ -217,7 +217,8 @@ pub const Abi = struct {
                 o.na += 1;
                 return;
             }
-            try ps.add(ir.Loc.stack(o.at), off, if (ty.size() < 4) .i32 else ty);
+            // What is smaller stands at the end of its 4 bytes, as in C.
+            try ps.add(ir.Loc.stack(o.at + (4 -| @as(u32, ty.size()))), off, ty);
             o.at += std.mem.alignForward(u32, ty.size(), 4);
         }
         /// null: in memory whose address the caller passes in a0.
