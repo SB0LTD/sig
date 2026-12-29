@@ -157,6 +157,13 @@ const Text = struct {
         }
     }
 
+    /// Where a branch goes: a block, or so many instructions from here.
+    fn target(t: *Text, m: as.M) Error!void {
+        if (m.aux != std.math.maxInt(u32)) return t.block(m.aux);
+        if (m.op == .tbz or m.op == .tbnz) return error.Unsupported;
+        if (m.imm < 0) try t.p(".-{d}", .{-4 * m.imm}) else try t.p(".+{d}", .{4 * m.imm});
+    }
+
     pub fn inst(t: *Text, m: as.M) Error!void {
         switch (t.phase) {
             .body => {},
@@ -182,22 +189,22 @@ const Text = struct {
         switch (m.op) {
             .b => {
                 try t.p("\tb ", .{});
-                try t.block(m.aux);
+                try t.target(m);
                 try t.p("\n", .{});
             },
             .bcond => {
                 try t.p("\tb.{t} ", .{m.cc});
-                try t.block(m.aux);
+                try t.target(m);
                 try t.p("\n", .{});
             },
             .cbz, .cbnz => {
                 try t.p("\t{t} {c}{s}, ", .{ m.op, @as(u8, if (m.ty == .i64) 'x' else 'w'), number(m.a) });
-                try t.block(m.aux);
+                try t.target(m);
                 try t.p("\n", .{});
             },
             .tbz, .tbnz => {
                 try t.p("\t{t} {c}{s}, #{d}, ", .{ m.op, @as(u8, if (m.imm > 31) 'x' else 'w'), number(m.a), m.imm });
-                try t.block(m.aux);
+                try t.target(m);
                 try t.p("\n", .{});
             },
             .bl => {
