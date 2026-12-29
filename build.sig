@@ -197,6 +197,9 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
             const s = try ctx.modules.register("assembler", "src/cfront/cxx_asm.sig");
             for (compiler_imports[3..n_imports]) |x| if (std.mem.eql(u8, x.name[0..x.name_len], "sig_asm")) {
                 try ctx.addImport(s, "sig_asm", x.path[0..x.path_len]);
+                // It takes the words of some processors from the optimizer.
+                const a = try ctx.modules.register("sig_asm", x.path[0..x.path_len]);
+                try ctx.addImport(a, "opt", "src/cfront/cxx_opt.sig");
             };
             const last = compiler_imports[n_imports - 1];
             const c = try ctx.modules.register("sig_cxx", last.path[0..last.path_len]);

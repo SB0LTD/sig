@@ -1022,7 +1022,8 @@ pub const Build = struct {
                 64 => out.add(off, if (b.cg.can.float and b.cg.can.double) .f64 else .i64),
                 // Bits that only the library computes with.
                 16 => out.add(off, .i16),
-                80 => if (b.f.big) out.add(off + 2, .i64) and out.add(off, .i16) else out.add(off, .i64) and out.add(off + 8, .i16),
+                // Without a type in C it is a structure of these two, on every processor.
+                80 => if (b.f.big and std.sig.target.compilerRtFloatAbi(b.cg.target, 80) == .hard) out.add(off + 2, .i64) and out.add(off, .i16) else out.add(off, .i64) and out.add(off + 8, .i16),
                 128 => out.add(off + b.halfAt(0), .i64) and out.add(off + b.halfAt(1), .i64),
                 else => false,
             },
@@ -1089,14 +1090,15 @@ pub const Build = struct {
         const n = b.num(ty);
         return if (n.bits > 4096) no("integer above 4096 bits") else n;
     }
-    /// A vector whose elements lie in memory as an array's do. One of `bool` has a bit for each.
+    /// A vector whose elements lie in memory as an array's do. One of `bool` has a bit for each,
+    /// but in WebAssembly a byte.
     fn likeArray(b: *Build, ty: Type) bool {
         const zcu = b.cg.pt.zcu;
         const child = ty.childType(zcu);
-        return child.toIntern() != .bool_type and child.abiSize(zcu) * ty.vectorLen(zcu) <= ty.abiSize(zcu);
+        return !b.ofBits(ty) and child.abiSize(zcu) * ty.vectorLen(zcu) <= ty.abiSize(zcu);
     }
     fn ofBits(b: *Build, ty: Type) bool {
-        return ty.childType(b.cg.pt.zcu).toIntern() == .bool_type;
+        return b.cg.arch != .wasm and ty.childType(b.cg.pt.zcu).toIntern() == .bool_type;
     }
     fn vecTy(b: *Build, ty: Type) ?Ty {
         if (!b.cg.can.vec) return null;
@@ -1541,9 +1543,9 @@ pub const Build = struct {
     pub fn onStack(b: *Build, ty: Type, at: u32) Error!Pieces {
         const size = b.tySize(ty);
         var r: Pieces = .{};
-        const parts = b.flat(ty);
-        if (parts != null and parts.?.plain()) {
-            const fl = &parts.?;
+        const flat_ = b.flat(ty);
+        if (flat_ != null and flat_.?.plain()) {
+            const fl = &flat_.?;
             for (fl.off[0..fl.n], 0..) |o, k| try r.add(ir.Loc.stack(at + o), o, fl.stored(k));
         } else {
             var o: u32 = 0;
@@ -3429,7 +3431,7 @@ pub const Build = struct {
     /// the vector's.
     fn bitOf(b: *Build, pty: Type) Error!?u32 {
         const info = pty.ptrInfo(b.cg.pt.zcu);
-        if (info.flags.vector_index == .none or info.child != .bool_type) return null;
+        if (info.flags.vector_index == .none or info.child != .bool_type or b.cg.arch == .wasm) return null;
         if (!b.isPlain(info.flags.address_space)) return no("packed pointer");
         const k = @backingInt(info.flags.vector_index);
         // As in `bitAt`.
@@ -4330,7 +4332,7 @@ pub const Build = struct {
             return b.set(i, r[0..x.len]);
         }
         if (from.zigTypeTag(zcu) == .error_union and to.zigTypeTag(zcu) == .error_union) return b.set(i, x);
-        // An f80 is at the beginning of its memory, a big-endian integer of 80 bits at the end.
+        // The parts of an f80 lie elsewhere than those of a big-endian integer of 80 bits.
         if (b.f.big) for ([_]Type{ from, to }, [_]Type{ to, from }, 0..) |t, other, k| {
             if (!t.isRuntimeFloat() or t.floatBits(b.cg.target) != 80) continue;
             if (!b.wide(other)) return no("bit cast");
@@ -4920,6 +4922,25 @@ pub const Build = struct {
                 // Any value will do, but it must be one of the type.
                 const ty = cg.typeOf(data.un_op);
                 const x = try b.get(data.un_op);
+                if (ty.zigTypeTag(zcu) == .vector) {
+                    const e = ty.childType(zcu);
+                    const size = e.abiSize(zcu);
+                    if (e.toIntern() == .bool_type or !e.isAbiInt(zcu) or e.intInfo(zcu).bits == size * 8) return b.set(i, x);
+                    if (!b.likeArray(ty)) return no("freeze of a vector");
+                    // One by one in memory.
+                    const t = try b.fresh(b.tySize(ty), b.tyAlign(ty));
+                    try b.write(ty, t, 0, x, false);
+                    for (0..ty.vectorLen(zcu)) |k| {
+                        const at: i64 = @intCast(k * size);
+                        const y = try b.read(e, t, at, false);
+                        if (b.wide(e)) {
+                            try b.write(e, t, at, &try b.wrapWide(y[0..2].*, b.num(e)), false);
+                        } else if (b.flat(e)) |fe| {
+                            try b.write(e, t, at, &.{try b.wrap(y[0], fe.ty[0], b.num(e))}, false);
+                        } else return no("freeze of a vector");
+                    }
+                    return b.set(i, if (b.flat(ty) == null) &.{t} else try b.read(ty, t, 0, false));
+                }
                 const fl = b.flat(ty) orelse return b.set(i, x);
                 if (b.wide(ty)) return b.set(i, &try b.wrapWide(x[0..2].*, b.num(ty)));
                 if (fl.n == 1 and fl.ty[0].isInt()) return b.set(i, &.{try b.wrap(x[0], fl.ty[0], b.num(ty))});

@@ -211,6 +211,8 @@ statics: std.AutoHashMapUnmanaged(Node.Index, *Static) = .empty,
 statics_queue: std.ArrayList(*Static) = .empty,
 /// Numbers of `.file`.
 files: std.array_hash_map.Auto(aro.Source.Id, void) = .empty,
+/// Of C++: the names behind those numbers.
+paths: ?*const std.ArrayList([]const u8) = null,
 /// Constants that are used, written at the end: the text of a function may be thrown away.
 pool: std.ArrayList(Constant) = .empty,
 ranges: std.ArrayList(Range) = .empty,
@@ -1064,7 +1066,7 @@ pub fn fileNumber(m: *Module, id: aro.Source.Id) Error!u32 {
     const n: u32 = @intCast(e.index + 1);
     if (e.found_existing) return n;
     try m.print("\t.file {d} ", .{n});
-    try m.writeText(m.comp.getSource(id).path);
+    try m.writeText(if (m.paths) |p| p.items[@as(u32, @bitCast(id))] else m.comp.getSource(id).path);
     try m.print("\n", .{});
     return n;
 }
