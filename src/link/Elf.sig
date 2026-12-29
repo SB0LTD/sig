@@ -20,6 +20,9 @@ entry_name: ?[]const u8,
 
 ptr_width: PtrWidth,
 
+/// Options of the passes in `Elf/`.
+opts: Options,
+
 /// A list of all input files.
 /// First index is a special "null file". Order is otherwise not observed.
 files: std.MultiArrayList(File.Entry) = .empty,
@@ -214,7 +217,7 @@ pub fn createEmpty(
     // This is the max page size that the target system can run with, aka the ABI page size. Not to
     // be confused with the common page size, which is the page size that's used in practice on most
     // systems.
-    const page_size: u32 = switch (target.cpu.arch) {
+    const page_size: u32 = Options.maxPageSize(options, switch (target.cpu.arch) {
         .bpfel,
         .bpfeb,
         .sparc64,
@@ -258,7 +261,7 @@ pub fn createEmpty(
         .avr,
         => 0x1,
         else => 0x1000,
-    };
+    });
 
     const is_dyn_lib = output_mode == .Lib and link_mode == .dynamic;
     const default_sym_version: elf.Versym = if (is_dyn_lib or comp.config.rdynamic) .GLOBAL else .LOCAL;
@@ -314,6 +317,7 @@ pub fn createEmpty(
         .z_max_page_size = options.z_max_page_size,
         .soname = options.soname,
         .dump_argv_list = .empty,
+        .opts = try .init(arena, comp, options),
     };
     errdefer self.base.destroy();
 
@@ -781,6 +785,8 @@ fn flushInner(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id) !void {
     const gpa = comp.gpa;
     const diags = &comp.link_diags;
 
+    try self.opts.check(self);
+
     if (self.zigObjectPtr()) |zig_object| try zig_object.flush(self, tid);
 
     switch (comp.config.output_mode) {
@@ -935,7 +941,7 @@ fn flushInner(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id) !void {
         else => |e| return e,
     };
 
-    if (self.base.isExe() and self.linkerDefinedPtr().?.entry_index == null) {
+    if (self.missingEntryPoint()) {
         log.debug("flushing. no_entry_point_found = true", .{});
         diags.flags.no_entry_point_found = true;
     } else {
@@ -945,6 +951,15 @@ fn flushInner(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id) !void {
     }
 
     if (diags.hasErrors()) return error.AlreadyReported;
+}
+
+/// An executable that asked for an entry point (or for the default one) must define it. With
+/// `-fno-entry` or a linker script, `e_entry` is left at zero instead.
+fn missingEntryPoint(self: *Elf) bool {
+    if (!self.base.isExe()) return false;
+    if (self.entry_name == null) return false;
+    if (self.opts.linker_script != null and !self.opts.explicit_entry) return false;
+    return self.linkerDefinedPtr().?.entrySymbol(self) == null;
 }
 
 fn dumpArgvInit(self: *Elf, arena: Allocator) !void {
@@ -1223,22 +1238,26 @@ pub fn resolveSymbols(self: *Elf) !void {
     self.resolver.reset();
 
     // Prune dead objects and shared objects.
-    var i: usize = 0;
-    while (i < self.objects.items.len) {
-        const index = self.objects.items[i];
-        if (!self.file(index).?.isAlive()) {
-            _ = self.objects.orderedRemove(i);
-        } else i += 1;
+    {
+        var kept: usize = 0;
+        for (self.objects.items) |index| {
+            if (!self.file(index).?.isAlive()) continue;
+            self.objects.items[kept] = index;
+            kept += 1;
+        }
+        self.objects.shrinkRetainingCapacity(kept);
     }
-    // TODO This loop has 2 major flaws:
-    // 1. It is O(N^2) which is never allowed in the codebase.
-    // 2. It mutates shared_objects, which is a non-starter for incremental compilation.
-    i = 0;
-    while (i < shared_objects.values().len) {
-        const index = shared_objects.values()[i];
-        if (!self.file(index).?.isAlive()) {
-            _ = shared_objects.orderedRemoveAt(i);
-        } else i += 1;
+    // TODO This mutates shared_objects, which is a non-starter for incremental compilation.
+    {
+        const gpa = self.base.comp.gpa;
+        var kept: std.array_hash_map.String(File.Index) = .empty;
+        errdefer kept.deinit(gpa);
+        try kept.ensureTotalCapacity(gpa, shared_objects.count());
+        for (shared_objects.keys(), shared_objects.values()) |soname, index| {
+            if (self.file(index).?.isAlive()) kept.putAssumeCapacity(soname, index);
+        }
+        shared_objects.deinit(gpa);
+        shared_objects.* = kept;
     }
 
     {
@@ -1278,6 +1297,7 @@ fn markLive(self: *Elf) void {
         const file_ptr = self.file(index).?;
         if (file_ptr.isAlive()) file_ptr.markLive(self);
     }
+    if (self.linkerDefinedPtr()) |obj| obj.markLive(self);
 }
 
 pub fn markEhFrameAtomsDead(self: *Elf) void {
@@ -1631,8 +1651,7 @@ pub fn writeElfHeader(self: *Elf) !void {
         },
     }
 
-    const e_flags = 0;
-    mem.writeInt(u32, hdr_buf[index..][0..4], e_flags, endian);
+    mem.writeInt(u32, hdr_buf[index..][0..4], self.elfFlags(), endian);
     index += 4;
 
     const e_ehsize: u16 = switch (self.ptr_width) {
@@ -1670,6 +1689,26 @@ pub fn writeElfHeader(self: *Elf) !void {
     assert(index == e_ehsize);
 
     try self.pwriteAll(hdr_buf[0..index], 0);
+}
+
+/// Processor-specific `e_flags` of the output. Input files with an incompatible ABI were refused by
+/// `Object.validateEFlags`, so the flags follow from the target alone.
+fn elfFlags(self: *Elf) u32 {
+    const target = self.getTarget();
+    return switch (target.cpu.arch) {
+        .riscv32, .riscv32be, .riscv64, .riscv64be => @bitCast(@as(riscv.Eflags, .{
+            .rvc = target.cpu.has(.riscv, .c),
+            .fabi = if (target.cpu.has(.riscv, .d))
+                .double
+            else if (target.cpu.has(.riscv, .f))
+                .single
+            else
+                .soft,
+            .rve = target.cpu.has(.riscv, .e),
+            .tso = target.cpu.has(.riscv, .ztso),
+        })),
+        else => 0,
+    };
 }
 
 pub fn freeNav(self: *Elf, nav: InternPool.Nav.Index) void {
@@ -2019,7 +2058,7 @@ fn initSyntheticSections(self: *Elf) !void {
                 .info = 1,
             });
         }
-        if (self.section_indexes.hash == null) {
+        if (self.section_indexes.hash == null and self.opts.hash_style != .gnu) {
             self.section_indexes.hash = try self.addSection(.{
                 .name = try self.insertShString(".hash"),
                 .flags = shfInt(.{ .ALLOC = true }),
@@ -2028,7 +2067,7 @@ fn initSyntheticSections(self: *Elf) !void {
                 .entsize = 4,
             });
         }
-        if (self.section_indexes.gnu_hash == null) {
+        if (self.section_indexes.gnu_hash == null and self.opts.hash_style != .sysv) {
             self.section_indexes.gnu_hash = try self.addSection(.{
                 .name = try self.insertShString(".gnu.hash"),
                 .flags = shfInt(.{ .ALLOC = true }),
@@ -2062,7 +2101,8 @@ fn initSyntheticSections(self: *Elf) !void {
         }
     }
 
-    try self.initSymtab();
+    // `-s`: without debug information the static symbol table is left out as well.
+    if (comp.config.debug_format != .strip or self.opts.emit_relocs) try self.initSymtab();
     try self.initShStrtab();
 }
 
@@ -2462,7 +2502,7 @@ pub fn sortShdrs(
             fileLookup(files, ref.file, zig_object_ptr).?.atom(ref.index).?.output_section_index = atom_list.output_section_index;
         }
         if (shdr.type == .RELA) {
-            shdr.link = section_indexes.symtab.?;
+            shdr.link = section_indexes.symtab orelse 0;
             shdr.info = backlinks[shdr.info];
         }
     }
@@ -3005,6 +3045,8 @@ fn writeAtoms(self: *Elf) !void {
 }
 
 pub fn updateSymtabSize(self: *Elf) !void {
+    if (self.section_indexes.symtab == null) return;
+
     var nlocals: u32 = 0;
     var nglobals: u32 = 0;
     var strsize: u32 = 0;
@@ -3239,6 +3281,8 @@ pub fn writeShStrtab(self: *Elf) !void {
 }
 
 pub fn writeSymtab(self: *Elf) !void {
+    if (self.section_indexes.symtab == null) return;
+
     const gpa = self.base.comp.gpa;
     const shared_objects = self.shared_objects.values();
 
@@ -3514,7 +3558,7 @@ const RelaDyn = struct {
 };
 
 pub fn addRelaDyn(self: *Elf, opts: RelaDyn) !void {
-    try self.rela_dyn.ensureUnusedCapacity(self.base.alloctor, 1);
+    try self.rela_dyn.ensureUnusedCapacity(self.base.comp.gpa, 1);
     self.addRelaDynAssumeCapacity(opts);
 }
 
@@ -4414,7 +4458,7 @@ pub fn pwriteAll(elf_file: *Elf, bytes: []const u8, offset: u64) error{AlreadyRe
 
 pub fn setLength(elf_file: *Elf, length: u64) error{AlreadyReported}!void {
     const comp = elf_file.base.comp;
-    const io = comp.i;
+    const io = comp.io;
     const diags = &comp.link_diags;
     elf_file.base.file.?.setLength(io, length) catch |err| {
         return diags.fail("failed to set file end pos: {s}", .{@errorName(err)});
@@ -4453,6 +4497,7 @@ const musl = @import("../libs/musl.sig");
 const link = @import("../link.sig");
 const relocatable = @import("Elf/relocatable.sig");
 const relocation = @import("Elf/relocation.sig");
+const riscv = @import("riscv.sig");
 const target_util = @import("../target.sig");
 const trace = @import("../tracy.sig").trace;
 const synthetic_sections = @import("Elf/synthetic_sections.sig");
@@ -4476,6 +4521,7 @@ const HashSection = synthetic_sections.HashSection;
 const LinkerDefined = @import("Elf/LinkerDefined.sig");
 const Zcu = @import("../Zcu.sig");
 const Object = @import("Elf/Object.sig");
+const Options = @import("Elf/Options.sig");
 const InternPool = @import("../InternPool.sig");
 const PltSection = synthetic_sections.PltSection;
 const PltGotSection = synthetic_sections.PltGotSection;

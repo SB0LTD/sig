@@ -25,8 +25,17 @@ rela_iplt_start_index: ?Symbol.Index = null,
 rela_iplt_end_index: ?Symbol.Index = null,
 global_pointer_index: ?Symbol.Index = null,
 start_stop_indexes: std.ArrayList(u32) = .empty,
+/// Symbols that traditional linkers define only when an input file refers to them. Index `i` is the
+/// symbol named `optional_names[i]`.
+optional_indexes: [optional_names.len]Symbol.Index = undefined,
+/// Symbols that must be found (`-u`): they pull archive members in and are never collected.
+forced_indexes: std.ArrayList(Symbol.Index) = .empty,
 
 output_symtab_ctx: Elf.SymtabCtx = .{},
+
+const optional_names = [_][]const u8{
+    "__bss_start", "edata", "_edata", "etext", "_etext", "end", "__executable_start",
+};
 
 pub fn deinit(self: *LinkerDefined, allocator: Allocator) void {
     self.symtab.deinit(allocator);
@@ -35,6 +44,7 @@ pub fn deinit(self: *LinkerDefined, allocator: Allocator) void {
     self.symbols_extra.deinit(allocator);
     self.symbols_resolver.deinit(allocator);
     self.start_stop_indexes.deinit(allocator);
+    self.forced_indexes.deinit(allocator);
 }
 
 pub fn init(self: *LinkerDefined, allocator: Allocator) !void {
@@ -63,6 +73,27 @@ fn newSymbolAssumeCapacity(self: *LinkerDefined, name_off: u32, elf_file: *Elf) 
     return index;
 }
 
+/// A symbol that the linker only refers to: input files define it.
+fn newUndefinedAssumeCapacity(self: *LinkerDefined, name_off: u32, elf_file: *Elf) Symbol.Index {
+    const index = self.newSymbolAssumeCapacity(name_off, elf_file);
+    self.symtab.items[self.symbols.items[index].esym_index].shndx = elf.SHN_UNDEF;
+    return index;
+}
+
+/// Keeps the files that define the entry point and the `-u` symbols.
+pub fn markLive(self: *LinkerDefined, elf_file: *Elf) void {
+    if (self.entry_index) |index| self.markSymbolLive(index, elf_file);
+    for (self.forced_indexes.items) |index| self.markSymbolLive(index, elf_file);
+}
+
+fn markSymbolLive(self: *LinkerDefined, index: Symbol.Index, elf_file: *Elf) void {
+    const sym = elf_file.symbol(self.resolveSymbol(index, elf_file)) orelse return;
+    const file = sym.file(elf_file).?;
+    if (file.isAlive()) return;
+    file.setAlive();
+    file.markLive(elf_file);
+}
+
 pub fn initSymbols(self: *LinkerDefined, elf_file: *Elf) !void {
     const gpa = elf_file.base.comp.gpa;
 
@@ -70,6 +101,8 @@ pub fn initSymbols(self: *LinkerDefined, elf_file: *Elf) !void {
     if (elf_file.entry_name) |_| {
         nsyms += 1; // entry
     }
+    nsyms += optional_names.len;
+    nsyms += elf_file.opts.undefined_symbols.len;
     nsyms += 1; // _DYNAMIC
     nsyms += 1; // __ehdr_start
     nsyms += 1; // __init_array_start
@@ -87,7 +120,7 @@ pub fn initSymbols(self: *LinkerDefined, elf_file: *Elf) !void {
     nsyms += 1; // __dso_handle
     nsyms += 1; // __rela_iplt_start
     nsyms += 1; // __rela_iplt_end
-    if (elf_file.getTarget().cpu.arch.isRiscv() and elf_file.isEffectivelyDynLib()) {
+    if (elf_file.getTarget().cpu.arch.isRiscv() and !elf_file.isEffectivelyDynLib()) {
         nsyms += 1; // __global_pointer$
     }
 
@@ -99,7 +132,16 @@ pub fn initSymbols(self: *LinkerDefined, elf_file: *Elf) !void {
     @memset(self.symbols_resolver.items, 0);
 
     if (elf_file.entry_name) |name| {
-        self.entry_index = self.newSymbolAssumeCapacity(try self.addString(gpa, name), elf_file);
+        self.entry_index = self.newUndefinedAssumeCapacity(try self.addString(gpa, name), elf_file);
+    }
+    for (&self.optional_indexes, optional_names) |*index, name| {
+        index.* = self.newUndefinedAssumeCapacity(try self.addString(gpa, name), elf_file);
+    }
+    try self.forced_indexes.ensureTotalCapacityPrecise(gpa, elf_file.opts.undefined_symbols.len);
+    for (elf_file.opts.undefined_symbols) |name| {
+        self.forced_indexes.appendAssumeCapacity(
+            self.newUndefinedAssumeCapacity(try self.addString(gpa, name), elf_file),
+        );
     }
 
     self.dynamic_index = self.newSymbolAssumeCapacity(try self.addString(gpa, "_DYNAMIC"), elf_file);
@@ -122,7 +164,7 @@ pub fn initSymbols(self: *LinkerDefined, elf_file: *Elf) !void {
     self.rela_iplt_start_index = self.newSymbolAssumeCapacity(try self.addString(gpa, "__rela_iplt_start"), elf_file);
     self.rela_iplt_end_index = self.newSymbolAssumeCapacity(try self.addString(gpa, "__rela_iplt_end"), elf_file);
 
-    if (elf_file.getTarget().cpu.arch.isRiscv() and elf_file.isEffectivelyDynLib()) {
+    if (elf_file.getTarget().cpu.arch.isRiscv() and !elf_file.isEffectivelyDynLib()) {
         self.global_pointer_index = self.newSymbolAssumeCapacity(try self.addString(gpa, "__global_pointer$"), elf_file);
     }
 }
@@ -159,7 +201,10 @@ pub fn initStartStopSymbols(self: *LinkerDefined, elf_file: *Elf) !void {
                     .index = index,
                     .file = self.index,
                 }, elf_file);
-                gop.ref.* = .{ .index = index, .file = self.index };
+                // A definition in an input file wins.
+                if (!gop.found_existing or elf_file.symbol(gop.ref.*) == null) {
+                    gop.ref.* = .{ .index = index, .file = self.index };
+                }
                 self.symbols_resolver.appendAssumeCapacity(gop.index);
             }
         }
@@ -179,7 +224,17 @@ pub fn resolveSymbols(self: *LinkerDefined, elf_file: *Elf) !void {
         }
         resolv.* = gop.index;
 
-        if (esym.shndx == elf.SHN_UNDEF) continue;
+        if (esym.shndx == elf.SHN_UNDEF) {
+            // Input files were resolved before: an entry that exists without a definition is a
+            // reference that nothing satisfied.
+            if (gop.found_existing and elf_file.symbol(gop.ref.*) == null and
+                mem.findScalar(Symbol.Index, &self.optional_indexes, @intCast(i)) != null)
+            {
+                self.symtab.items[i].shndx = elf.SHN_ABS;
+                gop.ref.* = .{ .index = @intCast(i), .file = self.index };
+            }
+            continue;
+        }
         if (elf_file.symbol(gop.ref.*) == null) {
             gop.ref.* = .{ .index = @intCast(i), .file = self.index };
             continue;
@@ -198,7 +253,10 @@ pub fn allocateSymbols(self: *LinkerDefined, elf_file: *Elf) void {
 
     const allocSymbol = struct {
         fn allocSymbol(ld: *LinkerDefined, index: Symbol.Index, value: u64, osec: u32, ef: *Elf) void {
-            const sym = ef.symbol(ld.resolveSymbol(index, ef)).?;
+            const ref = ld.resolveSymbol(index, ef);
+            // A definition in an input file keeps its value.
+            if (ref.file != ld.index) return;
+            const sym = ef.symbol(ref).?;
             sym.value = @intCast(value);
             sym.output_section_index = osec;
         }
@@ -277,25 +335,47 @@ pub fn allocateSymbols(self: *LinkerDefined, elf_file: *Elf) void {
         allocSymbol(self, self.rela_iplt_end_index.?, end_addr, shndx, elf_file);
     }
 
-    // _end
+    // _end, end, __bss_start, edata, _edata, etext, _etext, __executable_start
     {
-        var value: u64 = 0;
-        var osec: u32 = 0;
-        for (shdrs, 0..) |shdr, shndx| {
-            if (shdr.flags.shf.ALLOC) {
-                value = shdr.addr + shdr.size;
-                osec = @intCast(shndx);
-            }
+        const Boundary = struct { value: u64 = 0, osec: u32 = 0 };
+        var end: Boundary = .{};
+        var data_end: Boundary = .{};
+        var text_end: Boundary = .{};
+        var bss_start: ?Boundary = null;
+        for (shdrs, 0..) |shdr, i| {
+            const shf = shdr.flags.shf;
+            if (!shf.ALLOC) continue;
+            const zerofill = shdr.type == .NOBITS;
+            if (zerofill and shf.TLS) continue;
+            const shndx: u32 = @intCast(i);
+            const shdr_end: Boundary = .{ .value = shdr.addr + shdr.size, .osec = shndx };
+            if (shdr_end.value >= end.value) end = shdr_end;
+            if (shf.EXECINSTR and shdr_end.value >= text_end.value) text_end = shdr_end;
+            if (!zerofill and shf.WRITE and shdr_end.value >= data_end.value) data_end = shdr_end;
+            if (zerofill and (bss_start == null or shdr.addr < bss_start.?.value))
+                bss_start = .{ .value = shdr.addr, .osec = shndx };
         }
-        allocSymbol(self, self.end_index.?, value, osec, elf_file);
+        if (data_end.osec == 0) data_end = if (text_end.osec != 0) text_end else end;
+        allocSymbol(self, self.end_index.?, end.value, end.osec, elf_file);
+        for (self.optional_indexes, optional_names) |index, name| {
+            const boundary: Boundary = if (mem.eql(u8, name, "__bss_start"))
+                bss_start orelse data_end
+            else if (mem.eql(u8, name, "edata") or mem.eql(u8, name, "_edata"))
+                data_end
+            else if (mem.eql(u8, name, "etext") or mem.eql(u8, name, "_etext"))
+                text_end
+            else if (mem.eql(u8, name, "__executable_start"))
+                .{ .value = elf_file.image_base, .osec = 1 }
+            else
+                end;
+            allocSymbol(self, index, boundary.value, boundary.osec, elf_file);
+        }
     }
 
     // __global_pointer$
     if (self.global_pointer_index) |index| {
-        const value, const osec = if (elf_file.sectionByName(".sdata")) |shndx| .{
-            shdrs[shndx].addr + 0x800,
-            shndx,
-        } else .{ 0, 0 };
+        const opt_shndx = elf_file.sectionByName(".sdata") orelse elf_file.sectionByName(".data");
+        const value: u64, const osec: u32 = if (opt_shndx) |shndx| .{ shdrs[shndx].addr + 0x800, shndx } else .{ 0, 0 };
         allocSymbol(self, index, value, osec, elf_file);
     }
 
@@ -310,10 +390,14 @@ pub fn allocateSymbols(self: *LinkerDefined, elf_file: *Elf) void {
             const stop = elf_file.symbol(stop_ref).?;
             const shndx = elf_file.sectionByName(name["__start_".len..]).?;
             const shdr = shdrs[shndx];
-            start.value = @intCast(shdr.addr);
-            start.output_section_index = shndx;
-            stop.value = @intCast(shdr.addr + shdr.size);
-            stop.output_section_index = shndx;
+            if (start_ref.file == self.index) {
+                start.value = @intCast(shdr.addr);
+                start.output_section_index = shndx;
+            }
+            if (stop_ref.file == self.index) {
+                stop.value = @intCast(shdr.addr + shdr.size);
+                stop.output_section_index = shndx;
+            }
         }
     }
 }

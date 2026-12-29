@@ -37,6 +37,7 @@ pub const DynamicSection = struct {
         if (elf_file.z_now) {
             flags |= elf.DF_BIND_NOW;
         }
+        if (elf_file.z_origin) flags |= elf.DF_ORIGIN;
         for (elf_file.got.entries.items) |entry| switch (entry.tag) {
             .gottp => {
                 flags |= elf.DF_STATIC_TLS;
@@ -60,9 +61,8 @@ pub const DynamicSection = struct {
         if (elf_file.base.isExe() and comp.config.pie) {
             flags_1 |= elf.DF_1_PIE;
         }
-        // if (elf_file.z_nodlopen) {
-        //     flags_1 |= elf.DF_1_NOOPEN;
-        // }
+        if (elf_file.z_nodelete) flags_1 |= elf.DF_1_NODELETE;
+        if (elf_file.z_origin) flags_1 |= elf.DF_1_ORIGIN;
         return if (flags_1 > 0) flags_1 else null;
     }
 
@@ -79,7 +79,7 @@ pub const DynamicSection = struct {
         if (elf_file.section_indexes.rela_dyn != null) nentries += 3; // RELA
         if (elf_file.section_indexes.rela_plt != null) nentries += 3; // JMPREL
         if (elf_file.section_indexes.got_plt != null) nentries += 1; // PLTGOT
-        nentries += 1; // HASH
+        if (elf_file.section_indexes.hash != null) nentries += 1; // HASH
         if (elf_file.section_indexes.gnu_hash != null) nentries += 1; // GNU_HASH
         if (elf_file.has_text_reloc) nentries += 1; // TEXTREL
         nentries += 1; // SYMTAB
@@ -107,10 +107,10 @@ pub const DynamicSection = struct {
             try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .SONAME }, .val = off }), .little);
         }
 
-        // RUNPATH
-        // TODO add option in Options to revert to old RPATH tag
+        // RUNPATH, or RPATH with `--disable-new-dtags`
         if (dt.rpath > 0) {
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .RUNPATH }, .val = dt.rpath }), .little);
+            const tag: elf.DT = if (elf_file.opts.new_dtags) .RUNPATH else .RPATH;
+            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = tag }, .val = dt.rpath }), .little);
         }
 
         // INIT
@@ -168,9 +168,8 @@ pub const DynamicSection = struct {
             try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .PLTGOT }, .val = addr }), .little);
         }
 
-        {
-            assert(elf_file.section_indexes.hash != null);
-            const addr = shdrs[elf_file.section_indexes.hash.?].addr;
+        if (elf_file.section_indexes.hash) |shndx| {
+            const addr = shdrs[shndx].addr;
             try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .HASH }, .val = addr }), .little);
         }
 
@@ -1165,8 +1164,6 @@ pub const HashSection = struct {
     }
 
     pub fn generate(hs: *HashSection, elf_file: *Elf) !void {
-        if (elf_file.dynsym.count() == 1) return;
-
         const comp = elf_file.base.comp;
         const gpa = comp.gpa;
         const nsyms = elf_file.dynsym.count();
