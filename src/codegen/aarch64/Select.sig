@@ -9491,12 +9491,12 @@ pub fn verify(isel: *Select, check_values: bool) void {
 /// counts for the same place at the same time can make one of the two get lost.
 pub fn coveragePoint(isel: *Select, address: Register, count: Register) !void {
     try isel.coverage.append(isel.pt.zcu.gpa, @intCast(isel.instructions.items.len));
-    try isel.emit(.strb(count.w(), .{ .base = address.x() }));
-    try isel.emit(.add(count.w(), count.w(), .{ .immediate = 1 }));
-    try isel.emit(.ldrb(count.w(), .{ .base = address.x() }));
+    try isel.emit(.strb(count.alias.w(), .{ .base = address.alias.x() }));
+    try isel.emit(.add(count.alias.w(), count.alias.w(), .{ .immediate = 1 }));
+    try isel.emit(.ldrb(count.alias.w(), .{ .base = address.alias.x() }));
     // `Mir.emit` adds the relocations.
-    try isel.emit(.add(address.x(), address.x(), .{ .immediate = 0 }));
-    try isel.emit(.adrp(address.x(), 0));
+    try isel.emit(.add(address.alias.x(), address.alias.x(), .{ .immediate = 0 }));
+    try isel.emit(.adrp(address.alias.x(), 0));
 }
 
 fn branchCoveragePoint(isel: *Select) !void {

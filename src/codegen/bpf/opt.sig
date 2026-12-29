@@ -227,6 +227,7 @@ fn finish(cx: *const front.Ctx, p: *bpf.Words, syms: []const front.Sym) Error!Mi
                 .tls => return no("thread-local variable"),
                 .breakpoint => return no("a breakpoint"),
                 .assembly => return no("inline assembly"),
+                .cas16 => return no("an atomic operation on 128 bits"),
             },
         });
     }

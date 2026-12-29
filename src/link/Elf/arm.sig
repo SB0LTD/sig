@@ -290,7 +290,7 @@ pub fn pltEntry(disp: i64) [4]u32 {
 /// `e_flags` of the output: version 5 of the ABI and how floats are passed.
 pub fn outputFlags(target: *const std.Target, relocatable: bool) u32 {
     if (relocatable) return ef_eabi5;
-    return ef_eabi5 | @as(u32, if (target.abi.float() == .hard) ef_float_hard else ef_float_soft);
+    return ef_eabi5 | @as(u32, if (target.abi.float() != .soft) ef_float_hard else ef_float_soft);
 }
 
 const ef_eabi_mask = 0xff00_0000;
@@ -304,7 +304,7 @@ pub fn flagsProblem(target: *const std.Target, flags: u32) ?[]const u8 {
     const version = flags & ef_eabi_mask;
     if (version != ef_eabi5 and version != 0) return "it was made for an old version of the ARM ABI";
     if (flags & ef_be8 != 0) return "it has little-endian code with big-endian data";
-    const hard = target.abi.float() == .hard;
+    const hard = target.abi.float() != .soft;
     if (flags & ef_float_hard != 0 and !hard) return "it passes floats in registers, the target does not";
     if (flags & ef_float_soft != 0 and hard) return "it does not pass floats in registers, the target does";
     return null;

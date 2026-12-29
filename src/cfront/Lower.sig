@@ -299,8 +299,8 @@ pub fn no(l: *Lower, node: Node.Index, what: []const u8) Error {
 
 // Instructions.
 
-pub fn add(l: *Lower, i0: ir.Inst) Error!V {
-    var i = i0;
+pub fn add(l: *Lower, inst: ir.Inst) Error!V {
+    var i = inst;
     i.loc = l.loc;
     if (i.op == .param) {
         // All of them stand first.
@@ -877,7 +877,7 @@ fn rawCall(l: *Lower, sym: u32, target: V, args: []const [2]u32, o: Blob) Error!
         const x: Loc = @bitCast(r.loc);
         if (x.kind == .gp) gp |= @as(u32, 1) << @intCast(x.n) else sse |= @as(u32, 1) << @intCast(x.n);
     };
-    l.f.extra[info..][0..ir.Call.words].* = .{ gp, sse, o.ret[0].loc, o.ret[1].loc, o.stack, @intFromBool(o.noreturn_), n };
+    l.f.extra[info..][0..ir.Call.words].* = .{ gp, sse, o.ret[0].loc, o.ret[1].loc, o.stack, @intFromBool(o.noreturn_), 0, n };
     for (args, 0..) |a, i| l.f.extra[info + ir.Call.words + 2 * i ..][0..2].* = a;
     l.f.has_call = true;
     const v = try l.add(.{ .op = .call, .ty = o.ret[0].ty, .a = target, .aux = sym, .info = info });
@@ -2951,7 +2951,7 @@ fn declareLocal(l: *Lower, node: Node.Index, x: Node.Variable) Error!Local {
     if (l.tree.attr_map.requestedAlignment(@as(Node.OptIndex, .pack(node)), l.comp)) |a| alignment = @max(alignment, a);
     const size = l.fixedSize(qt) orelse return l.no(node, "a jump past the declaration of an array of variable length");
     if (alignment > 128) return l.no(node, "local variables aligned to more than 128 bytes");
-    const s: Local = .{ .slot = try l.newSlot(size, @max(if (size >= 8) 8 else 1, alignment)) };
+    const s: Local = .{ .slot = try l.newSlot(size, @max(@as(u32, if (size >= 8) 8 else 1), alignment)) };
     try l.locals.put(l.arena, node, s);
     return s;
 }

@@ -204,6 +204,7 @@ const Text = struct {
     labels: std.ArrayList(Label) = .empty,
     named: usize = 0,
     names_only: bool = false,
+    end: u32 = 0,
 
     fn run(p: *Text, text: []const u8) Error!void {
         var lines = std.mem.splitScalar(u8, text, '\n');
@@ -231,7 +232,8 @@ const Text = struct {
         if (s[0] == '.') return p.directive(s[1..n], &in);
         var low: [12]u8 = undefined;
         if (n > low.len) return no("instruction", s[0..n]);
-        var name: []const u8 = std.ascii.lowerString(&low, s[0..n]);
+        std.ascii.lowerString(low[0..n], s[0..n]);
+        var name: []const u8 = low[0..n];
         var wide = false;
         if (std.mem.endsWith(u8, name, ".w")) {
             wide = true;
@@ -865,7 +867,6 @@ const Text = struct {
         };
         return if (item == p.items.items.len) p.end else p.items.items[item].at;
     }
-    end: u32 = 0,
     fn layout(p: *Text) void {
         var at: u32 = 0;
         for (p.items.items) |*x| {
@@ -1013,7 +1014,8 @@ fn special(x: []const u8) ?u32 {
 fn written(x: []const u8) Error!struct { saved: u32, fields: u32 } {
     var low: [16]u8 = undefined;
     if (x.len > low.len) return no("special register", x);
-    const s = std.ascii.lowerString(&low, x);
+    const s = low[0..x.len];
+    std.ascii.lowerString(s, x);
     if (std.mem.eql(u8, s, "apsr_nzcvq")) return .{ .saved = 0, .fields = 8 };
     const saved = std.mem.startsWith(u8, s, "spsr");
     if (!saved and !std.mem.startsWith(u8, s, "cpsr")) return no("special register", x);

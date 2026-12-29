@@ -299,7 +299,7 @@ pub fn parse(
         const start = p;
         const word = try p.name();
         if (mem.eql(u8, word, "ENTRY")) {
-            try p.entry(&script);
+            try p.entryName(&script);
         } else if (mem.eql(u8, word, "EXTERN")) {
             try p.expect("(");
             while (!try p.eat(")")) {
@@ -316,7 +316,7 @@ pub fn parse(
                 }
                 const name = try p.name();
                 if (mem.eql(u8, name, "ENTRY")) {
-                    try p.entry(&script);
+                    try p.entryName(&script);
                 } else if (mem.eql(u8, name, "OVERLAY")) {
                     try p.overlay();
                 } else {
@@ -463,7 +463,7 @@ const Parser = struct {
         });
     }
 
-    fn entry(p: *Parser, script: *Script) Error!void {
+    fn entryName(p: *Parser, script: *Script) Error!void {
         try p.expect("(");
         script.entry = try p.name();
         try p.expect(")");

@@ -213,6 +213,8 @@ const Text = struct {
             else => true,
         };
         switch (m.op) {
+            // Nobody asks for tables or masks here (`Options`).
+            .jump_table, .jump_entry, .vmins, .vmaxs, .vminu, .vmaxu, .vcmpeq, .vcmpgt, .vcmp, .vandn, .vblend => return error.Unsupported,
             .mov => {
                 if (m.b == .imm) {
                     const x = m.b.imm;

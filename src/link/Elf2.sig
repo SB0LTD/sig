@@ -2073,6 +2073,7 @@ const MachineRelocType = union {
             .LOONGARCH,
             .PPC64,
             .RISCV,
+            .ARM,
             .BPF,
             => null,
 
@@ -2608,6 +2609,12 @@ const Reloc = struct {
             arm_thumb_movt_pc,
             arm_prel31,
 
+            /// `R_386_GOTOFF`: the offset of the symbol from the start of the GOT.
+            i386_gotoff,
+            /// `R_386_GOT32` and `R_386_GOT32X`: the offset of the GOT entry of the symbol from the
+            /// start of the GOT or, if the instruction has no base register, its address.
+            i386_got32,
+
             fn fromArm(kind: link.arm.Kind) Special {
                 return switch (kind) {
                     inline else => |k| @field(Special, "arm_" ++ @tagName(k)),
@@ -2621,11 +2628,6 @@ const Reloc = struct {
                         null,
                 };
             }
-            /// `R_386_GOTOFF`: the offset of the symbol from the start of the GOT.
-            i386_gotoff,
-            /// `R_386_GOT32` and `R_386_GOT32X`: the offset of the GOT entry of the symbol from the
-            /// start of the GOT or, if the instruction has no base register, its address.
-            i386_got32,
 
             fn applyInner(
                 s: Reloc.Type.Special,
@@ -2909,8 +2911,8 @@ const Reloc = struct {
         /// The lower 12 bits of an address, which are the same wherever the output is loaded. (The
         /// rest comes from an instruction that knows its own address, or is refused by itself.)
         fn isPageOffset(t: Reloc.Type, elf: *const Elf) bool {
-            const simple = t.action.simple;
-            return elf.ehdrMachine() == .LOONGARCH and simple.dest == .@"32[21:10]" and simple.shift == .@"0";
+            const action = t.action.simple;
+            return elf.ehdrMachine() == .LOONGARCH and action.dest == .@"32[21:10]" and action.shift == .@"0";
         }
 
         fn needsGotEntry(t: Reloc.Type) ?enum { symbol, tpoff, tlsgd } {
@@ -8651,7 +8653,7 @@ fn targetLoad(elf: *const Elf, ptr: anytype) @typeInfo(@TypeOf(ptr)).pointer.chi
         .int => std.mem.toNative(Child, ptr.*, elf.targetEndian()),
         .@"enum" => |@"enum"| @fromBackingInt(elf.targetLoad(@as(*align(alignment) const @"enum".tag_type, @ptrCast(ptr)))),
         .@"struct" => |@"struct"| @bitCast(
-            elf.targetLoad(@as(*align(alignment) @"struct".backing_integer.?, @ptrCast(ptr))),
+            elf.targetLoad(@as(*align(alignment) const @"struct".backing_integer.?, @ptrCast(ptr))),
         ),
     };
 }
@@ -9512,8 +9514,8 @@ fn loadObject(
 
                     // The unwinder's index, and what the object needs of the processor. Nothing
                     // here unwinds with the former (`SHT.X86_64_UNWIND` has the same number).
-                    if (elf.ehdrMachine() == .ARM and (section.shdr.type == .ARM_EXIDX or
-                        section.shdr.type == .ARM_ATTRIBUTES or std.mem.startsWith(u8, name, ".ARM.extab"))) continue;
+                    if (elf.ehdrMachine() == .ARM and (section.shdr.type == std.elf.SHT.ARM_EXIDX or
+                        section.shdr.type == std.elf.SHT.ARM_ATTRIBUTES or std.mem.startsWith(u8, name, ".ARM.extab"))) continue;
 
                     switch (section.shdr.type) {
                         .NULL,
@@ -15292,7 +15294,7 @@ fn finishRel(elf: *Elf) void {
 
         var out: usize = 0;
         for (0..count) |i| {
-            const rela: Rela = @bitCast(bytes[i * @sizeOf(Rela) ..][0..@sizeOf(Rela)].*);
+            const rela = std.mem.bytesToValue(Rela, bytes[i * @sizeOf(Rela) ..][0..@sizeOf(Rela)]);
             const info = elf.targetLoad(&rela.info);
             const @"type": R = @fromBackingInt(@as(u8, info.type));
             var rel: Rel = .{ .offset = rela.offset, .info = rela.info };

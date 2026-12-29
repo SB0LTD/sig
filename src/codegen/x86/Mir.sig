@@ -115,7 +115,7 @@ pub fn emit(
             try mir.positions(d, func.lbrace_line, func.lbrace_column);
         },
         // No linker for this processor asks for the older tables.
-        .dwarf, .none => {},
+        .dwarf, .code_view, .none => {},
     }
 }
 

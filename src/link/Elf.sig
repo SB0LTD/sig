@@ -2617,13 +2617,12 @@ fn shdrRank(shdr: elf.Elf64.Shdr, shstrtab: []const u8) u8 {
                 return 0xfa;
             }
         },
+        // Also `ARM_EXIDX`: the same number.
         .X86_64_UNWIND => return 0xe1,
 
         .NOBITS => return if (flags.TLS) 0xf4 else 0xf8,
         .SYMTAB => return 0xfb,
         .STRTAB => return if (mem.eql(u8, name, ".dynstr")) 0x5 else 0xfc,
-        // Read-only data like `.eh_frame`.
-        elf.SHT.ARM_EXIDX => return if (flags.ALLOC) 0xe1 else 0xff,
         else => return 0xff,
     }
 }

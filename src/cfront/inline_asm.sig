@@ -181,7 +181,7 @@ fn parse(l: *Lower, node: Node.Index) Error!Want {
                 },
                 'Z' => constant(&w, 0, 0),
                 else => return l.no(node, "this constraint"),
-            },
+            }
         },
     };
     return w;

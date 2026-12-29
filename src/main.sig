@@ -938,7 +938,7 @@ const ArgsIterator = struct {
         defer it.i += 1;
         return it.args[it.i];
     }
-    fn nextOrFatal(it: *@This()) []const u8 {
+    pub fn nextOrFatal(it: *@This()) []const u8 {
         if (it.i >= it.args.len) {
             if (it.resp_file) |*resp| if (resp.next()) |ret| return ret;
             fatal("expected parameter after {s}", .{it.args[it.i - 1]});
