@@ -187,6 +187,13 @@ const ProgramHeaderIndexes = struct {
     /// PT.TLS
     /// TODO I think ELF permits multiple TLS segments but for now, assume one per file.
     tls: OptionalProgramHeaderIndex = .none,
+    /// PT.NOTE: the allocated note sections, which tell the kernels of the BSDs what the program is.
+    note: OptionalProgramHeaderIndex = .none,
+    /// PT.GNU_RELRO
+    gnu_relro: OptionalProgramHeaderIndex = .none,
+    openbsd_mutable: OptionalProgramHeaderIndex = .none,
+    openbsd_randomize: OptionalProgramHeaderIndex = .none,
+    openbsd_syscalls: OptionalProgramHeaderIndex = .none,
 };
 
 /// When allocating, the ideal_capacity is calculated by
@@ -386,7 +393,7 @@ pub fn createEmpty(
         })).toOptional();
         self.phdr_indexes.table_load = (try self.addPhdr(.{
             .type = .LOAD,
-            .flags = .{ .R = true },
+            .flags = .{ .R = true, .X = self.opts.no_rosegment },
             .@"align" = self.page_size,
             .addr = self.image_base,
             .offset = 0,
@@ -1136,8 +1143,10 @@ fn parseArchive(
         const object = &files.items(.data)[index].object;
         object.index = index;
         object.alive = obj.must_link;
-        try object.parseCommon(gpa, io, diags, obj.path, obj.file, target);
-        try object.parse(gpa, io, diags, obj.path, obj.file, target, debug_fmt_strip, default_sym_version);
+        // The members of a thin archive are files of their own.
+        const handle = file_handles.items[object.file_handle];
+        try object.parseCommon(gpa, io, diags, obj.path, handle, target);
+        try object.parse(gpa, io, diags, obj.path, handle, target, debug_fmt_strip, default_sym_version);
         try objects.append(gpa, index);
     }
 }
@@ -2158,7 +2167,7 @@ pub fn initShStrtab(self: *Elf) !void {
 }
 
 fn initSpecialPhdrs(self: *Elf) !void {
-    comptime assert(max_number_of_special_phdrs == 5);
+    comptime assert(max_number_of_special_phdrs == 10);
 
     if (self.section_indexes.interp != null and self.phdr_indexes.interp == .none) {
         self.phdr_indexes.interp = (try self.addPhdr(.{
@@ -2198,6 +2207,33 @@ fn initSpecialPhdrs(self: *Elf) !void {
             .@"align" = 1,
         })).toOptional();
     }
+
+    for (self.sections.items(.shdr)) |shdr| {
+        if (!shdr.flags.shf.ALLOC) continue;
+        if (shdr.type == .NOTE and self.phdr_indexes.note == .none) {
+            self.phdr_indexes.note = (try self.addPhdr(.{ .type = .NOTE, .flags = .{ .R = true } })).toOptional();
+        }
+        if (self.opts.relro and self.phdr_indexes.gnu_relro == .none and self.isRelroShdr(shdr)) {
+            self.phdr_indexes.gnu_relro = (try self.addPhdr(.{
+                .type = .GNU_RELRO,
+                .flags = .{ .R = true },
+                .@"align" = 1,
+            })).toOptional();
+        }
+    }
+    for ([_]struct { [:0]const u8, elf.PT, elf.PF, *OptionalProgramHeaderIndex }{
+        .{ ".openbsd.mutable", segments.openbsd.PT_MUTABLE, .{ .R = true, .W = true }, &self.phdr_indexes.openbsd_mutable },
+        .{ ".openbsd.randomdata", segments.openbsd.PT_RANDOMIZE, .{ .R = true, .W = true }, &self.phdr_indexes.openbsd_randomize },
+        .{ ".openbsd.syscalls", segments.openbsd.PT_SYSCALLS, .{ .R = true }, &self.phdr_indexes.openbsd_syscalls },
+    }) |entry| {
+        const name, const pt, const flags, const index = entry;
+        if (index.* != .none or self.sectionByName(name) == null) continue;
+        index.* = (try self.addPhdr(.{ .type = pt, .flags = flags })).toOptional();
+    }
+}
+
+fn isRelroShdr(self: *Elf, shdr: elf.Elf64.Shdr) bool {
+    return segments.isRelro(shdr, self.getShString(shdr.name), self.z_now);
 }
 
 /// We need to sort constructors/destuctors in the following sections:
@@ -2339,7 +2375,8 @@ fn phdrRank(phdr: elf.Elf64.Phdr) u8 {
         .DYNAMIC, .TLS => 4,
         .GNU_EH_FRAME => 5,
         .GNU_STACK => 6,
-        else => 7,
+        .GNU_RELRO => 7,
+        else => 8,
     };
 }
 
@@ -2401,12 +2438,13 @@ fn shdrRank(shdr: elf.Elf64.Shdr, shstrtab: []const u8) u8 {
 
     switch (shdr.type) {
         .NULL => return 0,
-        .DYNSYM => return 2,
-        .HASH => return 3,
-        .GNU_HASH => return 3,
-        .GNU_VERSYM => return 4,
-        .GNU_VERDEF => return 4,
-        .GNU_VERNEED => return 4,
+        .NOTE => return if (flags.ALLOC) 2 else 0xfa,
+        .DYNSYM => return 3,
+        .HASH => return 4,
+        .GNU_HASH => return 4,
+        .GNU_VERSYM => return 5,
+        .GNU_VERDEF => return 5,
+        .GNU_VERNEED => return 5,
 
         .PREINIT_ARRAY,
         .INIT_ARRAY,
@@ -2421,7 +2459,7 @@ fn shdrRank(shdr: elf.Elf64.Shdr, shstrtab: []const u8) u8 {
             if (flags.EXECINSTR) {
                 return 0xf0;
             } else if (flags.WRITE) {
-                return if (flags.TLS) 0xf3 else 0xf5;
+                return if (flags.TLS) 0xf3 else @as(u8, 0xf5) + segments.writableRank(name);
             } else if (mem.eql(u8, name, ".interp")) {
                 return 1;
             } else if (mem.startsWith(u8, name, ".eh_frame")) {
@@ -2431,16 +2469,16 @@ fn shdrRank(shdr: elf.Elf64.Shdr, shstrtab: []const u8) u8 {
             }
         } else {
             if (mem.startsWith(u8, name, ".debug")) {
-                return 0xf7;
+                return 0xf9;
             } else {
-                return 0xf8;
+                return 0xfa;
             }
         },
         .X86_64_UNWIND => return 0xe1,
 
-        .NOBITS => return if (flags.TLS) 0xf4 else 0xf6,
-        .SYMTAB => return 0xf9,
-        .STRTAB => return if (mem.eql(u8, name, ".dynstr")) 0x4 else 0xfa,
+        .NOBITS => return if (flags.TLS) 0xf4 else 0xf8,
+        .SYMTAB => return 0xfb,
+        .STRTAB => return if (mem.eql(u8, name, ".dynstr")) 0x5 else 0xfc,
         else => return 0xff,
     }
 }
@@ -2698,12 +2736,17 @@ pub fn updateShStrtabSize(self: *Elf) void {
     }
 }
 
-fn shdrToPhdrFlags(shf: elf.SHF) elf.PF {
+fn shdrToPhdrFlags(self: *const Elf, shf: elf.SHF) elf.PF {
     return .{
         .R = true,
         .W = shf.WRITE,
-        .X = shf.EXECINSTR,
+        .X = shf.EXECINSTR or (self.opts.no_rosegment and !shf.WRITE),
     };
+}
+
+/// With `--no-rosegment` the executable segment also holds the ELF header and the program headers.
+fn isHeaderSegment(self: *const Elf, flags: elf.PF) bool {
+    return self.opts.no_rosegment and flags.X and !flags.W;
 }
 
 /// Returns maximum number of program headers that may be emitted by the linker.
@@ -2723,7 +2766,8 @@ fn addLoadPhdrs(self: *Elf) error{OutOfMemory}!void {
     for (self.sections.items(.shdr)) |shdr| {
         if (shdr.type == .NULL) continue;
         if (!shdr.flags.shf.ALLOC) continue;
-        const flags = shdrToPhdrFlags(shdr.flags.shf);
+        const flags = self.shdrToPhdrFlags(shdr.flags.shf);
+        if (self.isHeaderSegment(flags)) continue;
         if (self.getPhdr(.{ .flags = flags, .type = .LOAD }) == .none) {
             _ = try self.addPhdr(.{ .flags = flags, .type = .LOAD });
         }
@@ -2775,6 +2819,9 @@ pub fn allocateAllocSections(self: *Elf) !void {
     const Align = struct {
         tls_start_align: u64 = 1,
         first_tls_index: ?usize = null,
+        /// The first section after the ones that become read-only starts a new page.
+        relro_end_index: ?usize = null,
+        relro_end_align: u64 = 1,
 
         fn isFirstTlsShdr(this: @This(), other: usize) bool {
             if (this.first_tls_index) |index| return index == other;
@@ -2782,7 +2829,8 @@ pub fn allocateAllocSections(self: *Elf) !void {
         }
 
         fn @"align"(this: @This(), index: usize, sh_addralign: u64, addr: u64) u64 {
-            const alignment = if (this.isFirstTlsShdr(index)) this.tls_start_align else sh_addralign;
+            var alignment = if (this.isFirstTlsShdr(index)) this.tls_start_align else @max(1, sh_addralign);
+            if (this.relro_end_index == index) alignment = @max(alignment, this.relro_end_align);
             return mem.alignForward(u64, addr, alignment);
         }
     };
@@ -2794,6 +2842,20 @@ pub fn allocateAllocSections(self: *Elf) !void {
         if (!shdr.flags.shf.TLS) continue;
         if (alignment.first_tls_index == null) alignment.first_tls_index = i;
         alignment.tls_start_align = @max(alignment.tls_start_align, shdr.addralign);
+    }
+    if (self.phdr_indexes.gnu_relro != .none) {
+        alignment.relro_end_align = self.opts.common_page_size;
+        var seen_relro = false;
+        for (slice.items(.shdr), 0..) |shdr, i| {
+            const shf = shdr.flags.shf;
+            if (!shf.ALLOC or !shf.WRITE or shf.EXECINSTR) continue;
+            if (self.isRelroShdr(shdr)) {
+                seen_relro = true;
+            } else {
+                if (seen_relro) alignment.relro_end_index = i;
+                break;
+            }
+        }
     }
 
     // Next, calculate segment covers by scanning all alloc sections.
@@ -2817,7 +2879,7 @@ pub fn allocateAllocSections(self: *Elf) !void {
     for (slice.items(.shdr), 0..) |shdr, shndx| {
         if (shdr.type == .NULL) continue;
         if (!shdr.flags.shf.ALLOC) continue;
-        const flags = shdrToPhdrFlags(shdr.flags.shf);
+        const flags = self.shdrToPhdrFlags(shdr.flags.shf);
         try covers[@as(elf.Word, @bitCast(flags)) - 1].append(gpa, @intCast(shndx));
     }
 
@@ -2837,6 +2899,12 @@ pub fn allocateAllocSections(self: *Elf) !void {
             const shdr = slice.items(.shdr)[shndx];
             if (shdr.type == .NOBITS and shdr.flags.shf.TLS) continue;
             @"align" = @max(@"align", shdr.addralign);
+        }
+
+        const segment_flags = self.shdrToPhdrFlags(slice.items(.shdr)[cover.items[0]].flags.shf);
+        if (self.isHeaderSegment(segment_flags)) {
+            addr = try self.allocateHeaderSegment(cover.items, @"align", addr);
+            continue;
         }
 
         addr = mem.alignForward(u64, addr, @"align");
@@ -2886,7 +2954,7 @@ pub fn allocateAllocSections(self: *Elf) !void {
         }
 
         const first = slice.items(.shdr)[cover.items[0]];
-        const phndx = self.getPhdr(.{ .type = .LOAD, .flags = shdrToPhdrFlags(first.flags.shf) }).unwrap().?;
+        const phndx = self.getPhdr(.{ .type = .LOAD, .flags = segment_flags }).unwrap().?;
         const phdr = &self.phdrs.items[phndx.int()];
         const allocated_size = self.allocatedSize(phdr.offset);
         if (filesz > allocated_size) {
@@ -2931,6 +2999,62 @@ pub fn allocateAllocSections(self: *Elf) !void {
 
         addr = mem.alignForward(u64, addr, self.page_size);
     }
+}
+
+/// Places the sections of the segment that starts with the ELF header: their file offsets follow from
+/// their addresses. Returns the address where the next segment may start.
+fn allocateHeaderSegment(self: *Elf, shndxes: []const u32, segment_align: u64, start_addr: u64) !u64 {
+    const diags = &self.base.comp.link_diags;
+    const phndx = self.phdr_indexes.table_load.unwrap().?;
+    const slice = self.sections.slice();
+    const shdrs = slice.items(.shdr);
+
+    if (!mem.isAligned(self.image_base, segment_align)) {
+        return diags.fail("image base 0x{x} is not aligned to 0x{x}, which a section needs", .{
+            self.image_base, segment_align,
+        });
+    }
+
+    var addr = start_addr;
+    for (shndxes) |shndx| {
+        const shdr = &shdrs[shndx];
+        addr = mem.alignForward(u64, addr, @max(1, shdr.addralign));
+        shdr.addr = addr;
+        addr += shdr.size;
+    }
+    const segment_size = addr - self.image_base;
+    {
+        const phdr = &self.phdrs.items[phndx.int()];
+        phdr.filesz = segment_size;
+        phdr.memsz = segment_size;
+        phdr.@"align" = segment_align;
+    }
+
+    // Move contents that were already written out of the way. The search for free space sees the new
+    // size of the segment, so nothing lands in it again.
+    for (shdrs, 0..) |*shdr, i| {
+        if (shdr.type == .NOBITS or shdr.offset == 0 or shdr.offset >= segment_size) continue;
+        const existing_size = self.sectionSize(@intCast(i));
+        const old_offset = shdr.offset;
+        const new_offset = try self.findFreeSpace(@max(existing_size, shdr.size), self.page_size);
+        try self.base.copyRangeAll(old_offset, new_offset, existing_size);
+        shdr.offset = new_offset;
+    }
+    for (shndxes) |shndx| {
+        const shdr = &shdrs[shndx];
+        slice.items(.phndx)[shndx] = phndx.toOptional();
+        const new_offset = shdr.addr - self.image_base;
+        if (shdr.type == .NOBITS) {
+            shdr.offset = 0;
+            continue;
+        }
+        if (shdr.offset > 0) {
+            try self.base.copyRangeAll(shdr.offset, new_offset, self.sectionSize(shndx));
+        }
+        shdr.offset = new_offset;
+    }
+
+    return mem.alignForward(u64, addr, self.page_size);
 }
 
 /// Allocates non-alloc sections (debug info, symtabs, etc.).
@@ -2980,6 +3104,50 @@ fn allocateSpecialPhdrs(self: *Elf) void {
         }
     }
 
+    for ([_]struct { OptionalProgramHeaderIndex, [:0]const u8 }{
+        .{ self.phdr_indexes.openbsd_mutable, ".openbsd.mutable" },
+        .{ self.phdr_indexes.openbsd_randomize, ".openbsd.randomdata" },
+        .{ self.phdr_indexes.openbsd_syscalls, ".openbsd.syscalls" },
+    }) |pair| {
+        const index = pair[0].int() orelse continue;
+        const shdr = slice.items(.shdr)[self.sectionByName(pair[1]).?];
+        self.phdrs.items[index].@"align" = @max(1, shdr.addralign);
+        self.setPhdrRange(index, shdr.offset, shdr.addr, if (shdr.type == .NOBITS) 0 else shdr.size, shdr.size);
+    }
+
+    // The notes are neighbours. Notes with different alignments are padded differently, so one program
+    // header can only describe the ones that share the alignment of the first.
+    if (self.phdr_indexes.note.int()) |index| {
+        var first: ?elf.Elf64.Shdr = null;
+        var end_offset: u64 = 0;
+        for (slice.items(.shdr)) |shdr| {
+            if (shdr.type != .NOTE or !shdr.flags.shf.ALLOC) continue;
+            if (first == null) first = shdr;
+            if (shdr.addralign != first.?.addralign) break;
+            end_offset = shdr.offset + shdr.size;
+        }
+        const shdr = first.?;
+        const size = end_offset - shdr.offset;
+        self.phdrs.items[index].@"align" = @max(1, shdr.addralign);
+        self.setPhdrRange(index, shdr.offset, shdr.addr, size, size);
+    }
+
+    if (self.phdr_indexes.gnu_relro.int()) |index| {
+        var first: ?elf.Elf64.Shdr = null;
+        var end: u64 = 0;
+        for (slice.items(.shdr)) |shdr| {
+            if (shdr.type == .NOBITS or !self.isRelroShdr(shdr)) continue;
+            if (first == null) first = shdr;
+            end = shdr.addr + shdr.size;
+        }
+        // Without contents (only `.tbss`) the program header stays empty.
+        const shdr = first orelse null_shdr;
+        const filesz = end - shdr.addr;
+        // The dynamic linker protects whole pages only, and rounds the end down.
+        const memsz = mem.alignForward(u64, shdr.addr + filesz, self.opts.common_page_size) - shdr.addr;
+        self.setPhdrRange(index, shdr.offset, shdr.addr, filesz, memsz);
+    }
+
     // Set the TLS segment boundaries.
     // We assume TLS sections are laid out contiguously and that there is
     // a single TLS segment.
@@ -3015,6 +3183,15 @@ fn allocateSpecialPhdrs(self: *Elf) void {
             }
         }
     }
+}
+
+fn setPhdrRange(self: *Elf, index: u16, offset: u64, addr: u64, filesz: u64, memsz: u64) void {
+    const phdr = &self.phdrs.items[index];
+    phdr.offset = offset;
+    phdr.vaddr = addr;
+    phdr.paddr = addr;
+    phdr.filesz = filesz;
+    phdr.memsz = memsz;
 }
 
 fn writeAtoms(self: *Elf) !void {
@@ -4164,7 +4341,7 @@ fn requiresThunks(self: Elf) bool {
 /// Bump these numbers when adding or deleting a Zig specific pre-allocated segment, or adding
 /// more special-purpose program headers.
 const max_number_of_object_segments = 9;
-const max_number_of_special_phdrs = 5;
+const max_number_of_special_phdrs = 10;
 
 const default_entry_addr = 0x8000000;
 
@@ -4527,6 +4704,7 @@ const link = @import("../link.sig");
 const relocatable = @import("Elf/relocatable.sig");
 const relocation = @import("Elf/relocation.sig");
 const riscv = @import("riscv.sig");
+const segments = @import("Elf/segments.sig");
 const target_util = @import("../target.sig");
 const trace = @import("../tracy.sig").trace;
 const synthetic_sections = @import("Elf/synthetic_sections.sig");
