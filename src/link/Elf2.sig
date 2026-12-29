@@ -1808,6 +1808,7 @@ const MachineRelocType = union {
     RISCV: std.elf.R_RISCV,
     SPARC: std.elf.R_SPARC,
     X86_64: std.elf.R_X86_64,
+    @"386": std.elf.R_386,
     BPF: std.elf.R_BPF,
 
     const Format = struct {
@@ -1822,6 +1823,7 @@ const MachineRelocType = union {
                 .RISCV => try w.print("R_RISCV_{t}", .{f.rt.RISCV}),
                 .SPARCV9 => try w.print("R_SPARC_{t}", .{f.rt.SPARC}),
                 .X86_64 => try w.print("R_X86_64_{t}", .{f.rt.X86_64}),
+                .@"386" => try w.print("R_386_{t}", .{f.rt.@"386"}),
                 .BPF => try w.print("R_BPF_{t}", .{f.rt.BPF}),
             }
         }
@@ -1839,6 +1841,7 @@ const MachineRelocType = union {
             .RISCV => .{ .RISCV = .NONE },
             .SPARCV9 => .{ .SPARC = .NONE },
             .X86_64 => .{ .X86_64 = .NONE },
+            .@"386" => .{ .@"386" = .NONE },
             .BPF => .{ .BPF = .NONE },
         };
     }
@@ -1850,6 +1853,7 @@ const MachineRelocType = union {
             .RISCV => .{ .RISCV = .COPY },
             .SPARCV9 => .{ .SPARC = .COPY },
             .X86_64 => .{ .X86_64 = .COPY },
+            .@"386" => .{ .@"386" = .COPY },
             // sBPF has no COPY relocation: on-chain programs import no shared-library
             // data, so copy relocations are never produced.
             .BPF => unreachable,
@@ -1863,6 +1867,7 @@ const MachineRelocType = union {
             .RISCV => .{ .RISCV = .RELATIVE },
             .SPARCV9 => .{ .SPARC = .RELATIVE },
             .X86_64 => .{ .X86_64 = .RELATIVE },
+            .@"386" => .{ .@"386" = .RELATIVE },
             // sBPF has no base-relative dynamic relocation: the deployed artifact is
             // static and relocation-free (FEAT-001 PC2/PC3), so every absolute
             // address is resolved at link time rather than left for the loader.
@@ -1877,6 +1882,7 @@ const MachineRelocType = union {
             .RISCV => .{ .RISCV = .JUMP_SLOT },
             .SPARCV9 => .{ .SPARC = .JMP_SLOT },
             .X86_64 => .{ .X86_64 = .JUMP_SLOT },
+            .@"386" => .{ .@"386" = .JMP_SLOT },
             // No PLT on sBPF.
             .BPF => unreachable,
         };
@@ -1897,6 +1903,7 @@ const MachineRelocType = union {
             } },
             .SPARCV9 => .{ .SPARC = .GLOB_DAT },
             .X86_64 => .{ .X86_64 = .GLOB_DAT },
+            .@"386" => .{ .@"386" = .GLOB_DAT },
             // No GOT on sBPF.
             .BPF => unreachable,
         };
@@ -1925,6 +1932,7 @@ const MachineRelocType = union {
                 .@"64" => .TLS_DTPMOD64,
             } },
             .X86_64 => .{ .X86_64 = .DTPMOD64 },
+            .@"386" => .{ .@"386" = .TLS_DTPMOD32 },
             // No TLS on sBPF: on-chain code is single-threaded.
             .BPF => unreachable,
         };
@@ -1953,6 +1961,7 @@ const MachineRelocType = union {
                 .@"64" => .TLS_DTPOFF64,
             } },
             .X86_64 => .{ .X86_64 = .DTPOFF64 },
+            .@"386" => .{ .@"386" = .TLS_DTPOFF32 },
             // No TLS on sBPF.
             .BPF => unreachable,
         };
@@ -1981,6 +1990,7 @@ const MachineRelocType = union {
                 .@"64" => .TLS_TPOFF64,
             } },
             .X86_64 => .{ .X86_64 = .TPOFF64 },
+            .@"386" => .{ .@"386" = .TLS_TPOFF },
             // No TLS on sBPF.
             .BPF => unreachable,
         };
@@ -2000,6 +2010,7 @@ const MachineRelocType = union {
             .RISCV => .{ .RISCV = .@"32" },
             .SPARCV9 => .{ .SPARC = .@"32" },
             .X86_64 => .{ .X86_64 = .@"32" },
+            .@"386" => .{ .@"386" = .@"32" },
             // sBPF spells the 32-bit absolute reloc `R_SBF_64_32` (value 10);
             // there is no separate `ABS32` type (FEAT-001 PC2).
             .BPF => .{ .BPF = .@"64_32" },
@@ -2013,6 +2024,7 @@ const MachineRelocType = union {
             .RISCV => .{ .RISCV = .@"64" },
             .SPARCV9 => .{ .SPARC = .@"64" },
             .X86_64 => .{ .X86_64 = .@"64" },
+            .@"386" => unreachable,
             .BPF => .{ .BPF = .@"64_ABS64" },
         };
     }
@@ -2024,6 +2036,7 @@ const MachineRelocType = union {
             .RISCV => .{ .RISCV = .@"32_PCREL" },
             .SPARCV9 => .{ .SPARC = .DISP32 },
             .X86_64 => .{ .X86_64 = .PC32 },
+            .@"386" => .{ .@"386" = .PC32 },
             // sBPF has no PC-relative data relocation; addresses go through the
             // `lddw` pair (R_SBF_64_64) resolved at link time.
             .BPF => unreachable,
@@ -2037,6 +2050,7 @@ const MachineRelocType = union {
             .RISCV => unreachable,
             .SPARCV9 => .{ .SPARC = .DISP64 },
             .X86_64 => .{ .X86_64 = .PC64 },
+            .@"386" => unreachable,
             // No PC-relative data relocation on sBPF.
             .BPF => unreachable,
         };
@@ -2052,6 +2066,7 @@ const MachineRelocType = union {
 
             .SPARCV9 => .{ .SPARC = .SIZE32 },
             .X86_64 => .{ .X86_64 = .SIZE32 },
+            .@"386" => .{ .@"386" = .SIZE32 },
         };
     }
     fn size64(elf: *const Elf) ?MachineRelocType {
@@ -2060,6 +2075,7 @@ const MachineRelocType = union {
             .LOONGARCH,
             .PPC64,
             .RISCV,
+            .@"386",
             .BPF,
             => null,
 
@@ -2076,6 +2092,7 @@ const MachineRelocType = union {
             .RISCV => .{ .RISCV = @fromBackingInt(int) },
             .SPARCV9 => .{ .SPARC = @fromBackingInt(int) },
             .X86_64 => .{ .X86_64 = @fromBackingInt(int) },
+            .@"386" => .{ .@"386" = @fromBackingInt(int) },
             .BPF => .{ .BPF = @fromBackingInt(int) },
         };
     }
@@ -2087,6 +2104,7 @@ const MachineRelocType = union {
             .RISCV => @backingInt(rt.RISCV),
             .SPARCV9 => @backingInt(rt.SPARC),
             .X86_64 => @backingInt(rt.X86_64),
+            .@"386" => @backingInt(rt.@"386"),
             .BPF => @backingInt(rt.BPF),
         };
     }
@@ -6042,6 +6060,9 @@ fn create(
     const machine = EhdrMachine.fromElf(target.toElfMachine()) orelse {
         std.debug.panic("TODO(Elf2): add support for target machine '{t}'", .{target.toElfMachine()});
     };
+    if (machine == .@"386" and (@"type" == .DYN or (@"type" == .EXEC and comp.config.link_mode == .dynamic))) {
+        return comp.link_diags.fail("32-bit x86: only static executables and object files can be linked without LLD so far, no dynamic linking and no PIE", .{});
+    }
     const maybe_interp = switch (comp.config.link_mode) {
         .static => null,
         .dynamic => switch (comp.config.output_mode) {
@@ -6690,7 +6711,7 @@ fn initHeaders(
                         .le_data = false,
                     },
                 } },
-                .X86_64 => .{ .int = 0 },
+                .X86_64, .@"386" => .{ .int = 0 },
                 // sBPFv3 reference objects carry e_flags == 0x3 (FEAT-001 PC3).
                 .BPF => .{ .int = 0x3 },
                 .PPC64, .RISCV => @panic(@tagName(machine)),
@@ -6980,7 +7001,7 @@ fn initHeaders(
             // Reserve space for the reserved words, populated later.
             .size = switch (machine) {
                 .AARCH64, .PPC64, .RISCV => @panic(@tagName(machine)),
-                .X86_64 => 3 * elf.targetPtrSize(),
+                .X86_64, .@"386" => 3 * elf.targetPtrSize(),
                 .LOONGARCH, .SPARCV9 => elf.targetPtrSize(),
                 // sBPF has no GOT (unreachable: BPF never enters this block).
                 .BPF => unreachable,
@@ -7346,6 +7367,8 @@ fn initHeaders(
                     };
                 },
                 .SPARCV9 => {},
+                // `create` refuses everything that has a PLT.
+                .@"386" => unreachable,
             }
         }
         if (have_eh_frame) {
@@ -7404,8 +7427,8 @@ fn initHeaders(
             // sBPF has no GOT, so there are no reserved words to populate (the .got
             // section was created with size 0 above).
             .BPF => {},
-            .X86_64 => {
-                // used by `GOTPC64`/`GOTPC32` in `addRelocAssumeCapacity`
+            .X86_64, .@"386" => {
+                // used by `GOTPC64`/`GOTPC32`/`GOTPC` in `addRelocAssumeCapacity`
                 elf.section_first_target_reloc.putAssumeCapacityNoClobber(elf.shndx.got, .none);
 
                 try elf.got.ensureUnusedCapacity(gpa, 3);
@@ -7492,12 +7515,13 @@ fn initHeaders(
                     .PPC64,
                     .RISCV,
                     .SPARCV9,
+                    // `GOTPC` and `GOT32` below agree with this.
+                    .@"386",
                     => elf.shndx.got.vaddr(elf),
                     // sBPF never reaches here (have_dynamic is false).
                     .BPF => unreachable,
 
                     //.QDSP6,
-                    //.@"386",
                     .X86_64,
                     => elf.shndx.got_plt.vaddr(elf),
                 },
@@ -8099,6 +8123,7 @@ const EhdrMachine = enum(u16) {
     RISCV = @backingInt(std.elf.EM.RISCV),
     SPARCV9 = @backingInt(std.elf.EM.SPARCV9),
     X86_64 = @backingInt(std.elf.EM.X86_64),
+    @"386" = @backingInt(std.elf.EM.@"386"),
     BPF = @backingInt(std.elf.EM.BPF),
 
     fn toElf(m: EhdrMachine) std.elf.EM {
@@ -8141,6 +8166,7 @@ fn baseLoadableSegmentVAddr(elf: *const Elf) u64 {
             .RISCV => 0x10000,
             .SPARCV9 => 0x100000,
             .X86_64 => 0x200000,
+            .@"386" => 0x400000,
             // sBPF deploys as ET_DYN (base 0); .text lives at the fixed high VA
             // 0x100000000 in the Solana contract (FEAT-001 PC3). EXEC output is
             // not produced for sBPF, but keep the arm consistent.
@@ -8162,7 +8188,7 @@ fn targetPageAlign(elf: *const Elf) Alignment {
         .PPC64 => 0x10000,
         .RISCV => 0x1000,
         .SPARCV9 => 0x100000,
-        .X86_64 => 0x1000,
+        .X86_64, .@"386" => 0x1000,
         // sBPF segments are mapped by the Solana loader with 8-byte alignment, not
         // OS page granularity (FEAT-001 PC3: both LOAD segments have p_align 0x8).
         .BPF => 0x8,
@@ -8198,7 +8224,7 @@ fn targetTlsVariant(elf: *const Elf) union(enum) {
         .PPC64 => .{ .I_modified = .{ .tp_off = 0x7000 } },
         .RISCV => .{ .I_modified = .{ .tp_off = 0 } },
         .SPARCV9 => .II,
-        .X86_64 => .II,
+        .X86_64, .@"386" => .II,
         // sBPF has no TLS: on-chain code is single-threaded.
         .BPF => unreachable,
     };
@@ -8300,6 +8326,14 @@ const PltInfo = struct {
                 .@"align" = .fromByteUnits(256),
                 .entry_size = 32,
                 .header_entries = 4,
+            },
+            // Only the sizes of sections that stay empty: there is no dynamic linking yet.
+            .@"386" => .{
+                .got_plt = .{ .header_entries = 3 },
+                .plt_sec = null,
+                .@"align" = .@"16",
+                .entry_size = 16,
+                .header_entries = 1,
             },
             .X86_64 => .{
                 .got_plt = .{ .header_entries = 3 },
@@ -9962,11 +9996,29 @@ fn loadObject(
                             .{ rel_sec.shdr.size, rel_sec.shdr.entsize },
                         );
                         try elf.ensureUnusedRelocCapacity(loc_node, relnum);
+                        // 32-bit x86 keeps the addends in the bytes that are relocated.
+                        const in_place = sht == .REL and elf.ehdrMachine() == .@"386";
+                        if (in_place and loc_sec.shdr.flags.shf.COMPRESSED) return diags.failParse(
+                            path,
+                            "relocations without addends in the compressed section {q}",
+                            .{std.mem.sliceTo(shstrtab[loc_sec.shdr.name..], 0)},
+                        );
+                        const loc_bytes = try gpa.alloc(u8, if (in_place) @intCast(loc_sec.shdr.size) else 0);
+                        defer gpa.free(loc_bytes);
+                        if (in_place) {
+                            try fr.seekTo(fl.offset + loc_sec.shdr.offset);
+                            try r.readSliceAll(loc_bytes);
+                        }
                         try fr.seekTo(fl.offset + rel_sec.shdr.offset);
                         for (0..relnum) |_| {
                             const rel = try r.peekStruct(Rel, target_endian);
                             try r.discardAll64(rel_sec.shdr.entsize);
                             if (rel.info.sym == 0) continue;
+                            const rel_addend: i64 = if (in_place) implicit: {
+                                const at = rel.offset -% loc_sec.shdr.addr;
+                                break :implicit implicitAddend386(@fromBackingInt(@as(u32, @intCast(rel.info.type))), loc_bytes, at) orelse
+                                    return diags.failParse(path, "relocation outside of its section", .{});
+                            } else rel.addend;
                             const si = rel.info.sym - 1;
                             if (si > symmap.items.len) return diags.failParse(
                                 path,
@@ -9983,7 +10035,7 @@ fn loadObject(
                                         );
                                         continue;
                                     },
-                                    else => .{ .{ .symbol = symbol }, rel.addend },
+                                    else => .{ .{ .symbol = symbol }, rel_addend },
                                 },
                                 .input_section => |input_shndx| switch (sections[input_shndx].placement) {
                                     .none => {
@@ -10001,22 +10053,22 @@ fn loadObject(
                                     },
                                     .progbits => |isi| .{
                                         .{ .node = isi.ptr(elf).node },
-                                        rel.addend,
+                                        rel_addend,
                                     },
                                     .merge => |merge| .{
                                         .{ .node = merge.index.ptr(elf).node },
-                                        @bitCast(merge.map.get(std.math.cast(u32, rel.addend) orelse {
+                                        @bitCast(merge.map.get(std.math.cast(u32, rel_addend) orelse {
                                             diags.addParseError(
                                                 path,
                                                 "unsupported addend {d} for merge section",
-                                                .{rel.addend},
+                                                .{rel_addend},
                                             );
                                             continue;
                                         })),
                                     },
                                     .nobits => |nobits| .{
                                         .{ .section = nobits.shndx },
-                                        @as(i64, @bitCast(nobits.offset)) +% rel.addend,
+                                        @as(i64, @bitCast(nobits.offset)) +% rel_addend,
                                     },
                                 },
                             };
@@ -10053,6 +10105,28 @@ fn loadObject(
             if (input_has_tbss) try elf.ni.tls.unwrap().?.resized(gpa, &elf.mf);
         },
     }
+}
+/// The addend of a relocation in an `SHT.REL` section, or null when it is not inside `bytes`.
+fn implicitAddend386(kind: std.elf.R_386, bytes: []const u8, at: u64) ?i64 {
+    const size: usize = switch (kind) {
+        .NONE => return 0,
+        .@"8", .PC8 => 1,
+        .@"16", .PC16 => 2,
+        else => 4,
+    };
+    if (at > bytes.len or bytes.len - at < size) return null;
+    const x = bytes[@intCast(at)..];
+    return switch (size) {
+        1 => @as(i8, @bitCast(x[0])),
+        2 => std.mem.readInt(i16, x[0..2], .little),
+        else => std.mem.readInt(i32, x[0..4], .little),
+    };
+}
+test implicitAddend386 {
+    const bytes = [_]u8{ 0xe8, 0xfc, 0xff, 0xff, 0xff, 0x80 };
+    try std.testing.expectEqual(-4, implicitAddend386(.PC32, &bytes, 1).?);
+    try std.testing.expectEqual(-128, implicitAddend386(.PC8, &bytes, 5).?);
+    try std.testing.expectEqual(null, implicitAddend386(.@"32", &bytes, 3));
 }
 /// This function may resize the archive header, so therefore invalidates `member_ar_hdr`.
 fn populateArchiveMemberName(elf: *Elf, member_ar_hdr: *std.elf.ar_hdr, member_name: []const u8) Error!void {
@@ -11831,6 +11905,48 @@ fn addRelocAssumeCapacity(
 
                 .GOTPC64 => try elf.addRelocAssumeCapacityInner(node, offset, .{ .section = elf.shndx.got }, .{ .signed = addend }, .simple(.rel, .{ .dest = .@"64", .cast = .signed, .shift = .@"0" })),
                 .GOTPC32 => try elf.addRelocAssumeCapacityInner(node, offset, .{ .section = elf.shndx.got }, .{ .signed = addend }, .simple(.rel, .{ .dest = .@"32", .cast = .signed, .shift = .@"0" })),
+            },
+            // Addresses are taken modulo 2^32, as the processor does.
+            .@"386" => rel_type: switch (@"type".@"386") {
+                .NONE => {},
+                _ => return error.UnknownRelocation,
+                .COPY,
+                .GLOB_DAT,
+                .JMP_SLOT,
+                .RELATIVE,
+                .IRELATIVE,
+                .TLS_TPOFF,
+                .TLS_DTPMOD32,
+                .TLS_DTPOFF32,
+                .TLS_TPOFF32,
+                => return error.NonStaticRelocation,
+                // The first two are relative to the start of the GOT (see `GOTOFF64` above).
+                // `TLS_LE_32` and `TLS_IE_32` are the old forms with the opposite sign.
+                .GOTOFF,
+                .@"32PLT",
+                .TLS_LE_32,
+                .TLS_IE_32,
+                .TLS_GOTDESC,
+                .TLS_DESC_CALL,
+                .TLS_DESC,
+                => return error.UnimplementedRelocation,
+                .GOT32X => continue :rel_type .GOT32,
+                .@"32" => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.abs, .{ .dest = .@"32", .cast = .trunc, .shift = .@"0" })),
+                .@"16" => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.abs, .{ .dest = .@"16", .cast = .unsigned, .shift = .@"0" })),
+                .@"8" => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.abs, .{ .dest = .@"8", .cast = .unsigned, .shift = .@"0" })),
+                .PC32 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.rel, .{ .dest = .@"32", .cast = .trunc, .shift = .@"0" })),
+                .PC16 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.rel, .{ .dest = .@"16", .cast = .signed, .shift = .@"0" })),
+                .PC8 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.rel, .{ .dest = .@"8", .cast = .signed, .shift = .@"0" })),
+                .PLT32 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.pltrel, .{ .dest = .@"32", .cast = .trunc, .shift = .@"0" })),
+                .SIZE32 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.size, .{ .dest = .@"32", .cast = .unsigned, .shift = .@"0" })),
+                .GOT32 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotoff_symbol, .{ .dest = .@"32", .cast = .signed, .shift = .@"0" })),
+                .GOTPC => try elf.addRelocAssumeCapacityInner(node, offset, .{ .section = elf.shndx.got }, .{ .signed = addend }, .simple(.rel, .{ .dest = .@"32", .cast = .trunc, .shift = .@"0" })),
+                .TLS_LE => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.tpoff, .{ .dest = .@"32", .cast = .signed, .shift = .@"0" })),
+                .TLS_IE => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotabs_tpoff, .{ .dest = .@"32", .cast = .unsigned, .shift = .@"0" })),
+                .TLS_GOTIE => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotoff_tpoff, .{ .dest = .@"32", .cast = .signed, .shift = .@"0" })),
+                .TLS_GD => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotoff_tlsgd, .{ .dest = .@"32", .cast = .signed, .shift = .@"0" })),
+                .TLS_LDM => try elf.addRelocAssumeCapacityInner(node, offset, .null, .{ .signed = addend }, .simple(.gotoff_tlsgd, .{ .dest = .@"32", .cast = .signed, .shift = .@"0" })),
+                .TLS_LDO_32 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.dtpoff, .{ .dest = .@"32", .cast = .unsigned, .shift = .@"0" })),
             },
             // sBPF (Solana) produces a static, relocation-free ET_DYN: because
             // the output has no `.dynamic` section, classifySymbolValue returns
@@ -14397,7 +14513,7 @@ fn ensurePltEntry(elf: *Elf, gsi: Symbol.Global.Index) Error!bool {
 
     switch (elf.ehdrMachine()) {
         // sBPF has no PLT (static, relocation-free artifact), so this is never reached.
-        .AARCH64, .PPC64, .RISCV, .BPF => |machine| @panic(@tagName(machine)),
+        .AARCH64, .PPC64, .RISCV, .BPF, .@"386" => |machine| @panic(@tagName(machine)),
         .X86_64 => {
             const plt_ni = elf.shndx.plt.node(elf);
             const plt_addr = plt_addr: switch (elf.shdrPtr(elf.shndx.plt)) {
@@ -14586,6 +14702,8 @@ fn flushMovedPltSection(elf: *Elf, which: enum { plt, plt_sec, got_plt }, old_ad
     switch (elf.ehdrMachine()) {
         // sBPF has no PLT (static, relocation-free artifact), so this is never reached.
         .AARCH64, .PPC64, .RISCV, .BPF => |machine| @panic(@tagName(machine)),
+        // Nothing but the empty table moved.
+        .@"386" => assert(elf.plt.count() == 0),
         .X86_64 => {
             switch (which) {
                 .plt => return,

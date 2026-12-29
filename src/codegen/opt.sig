@@ -18,6 +18,7 @@ const Value = @import("../Value.sig");
 const X86 = @import("x86_64/opt.sig");
 const Arm = @import("aarch64/opt.sig");
 const Riscv = @import("riscv64/opt.sig");
+const X86_32 = @import("x86/opt.sig");
 const log = std.log.scoped(.opt);
 
 const ir = opt.ir;
@@ -74,7 +75,7 @@ pub const Ctx = struct {
         /// functions are left to it.
         half: bool = false,
     };
-    pub const Arch = union(enum) { x86_64: X86.Abi, aarch64: *Arm.Abi, riscv64: Riscv.Abi };
+    pub const Arch = union(enum) { x86_64: X86.Abi, aarch64: *Arm.Abi, riscv64: Riscv.Abi, x86 };
 
     fn typeOf(cx: *const Ctx, ref: Air.Inst.Ref) Type {
         return cx.air.typeOf(ref, &cx.pt.zcu.intern_pool);
@@ -96,11 +97,19 @@ pub const Conv = struct {
     /// Of a function with variable arguments: where they are when it begins.
     va: ?VarArgs = null,
     trace: ?Trace = null,
+    /// Bytes of the stack arguments that the function takes off itself.
+    pop: u32 = 0,
 
     pub const Ret = union(enum) {
         value: Passed,
         /// In memory: where its address comes in, and where the callee gives it back.
-        memory: struct { in: u32, out: u32 = none },
+        memory: struct {
+            in: u32,
+            out: u32 = none,
+            /// Nobody passes an address: the processor moves the value from a slot of the function
+            /// to one of its caller, and `in` and `out` stand for the way it goes.
+            own: bool = false,
+        },
     };
 };
 pub const Passed = struct {
@@ -174,6 +183,10 @@ pub const AsmRegisters = struct {
     /// Those a constraint without a name may get, the preferred first.
     gp: []const u8,
     sse: []const u8 = &.{},
+    /// Those of `gp` that have a name for 8 bits.
+    bytes: u32 = 0xffff_ffff,
+    /// What finds no register, or asks for memory, may lie on the stack: `Loc.stack`.
+    memory: bool = false,
 };
 /// Inline assembly: a call whose arguments and results are in registers. The processor writes
 /// its text where the call would be; no other instruction belongs to it.
@@ -307,6 +320,7 @@ fn speaks(cg: *const Ctx, cc: std.lang.CallingConvention.Tag) bool {
         .x86_64_sysv, .x86_64_win => cg.arch == .x86_64,
         .aarch64_aapcs, .aarch64_aapcs_darwin, .aarch64_aapcs_win => cg.arch == .aarch64,
         .riscv64_lp64 => cg.arch == .riscv64,
+        .x86_sysv, .x86_win, .x86_mingw, .x86_stdcall, .x86_fastcall, .x86_thiscall, .x86_thiscall_mingw => cg.arch == .x86,
         else => false,
     };
 }
@@ -383,6 +397,7 @@ pub const Inliner = struct {
             .x86_64 => X86.summarize(pt, func_index, air, liveness, x),
             .aarch64 => Arm.summarize(pt, func_index, air, liveness, x),
             .riscv64 => Riscv.summarize(pt, func_index, air, liveness, x),
+            .x86 => X86_32.summarize(pt, func_index, air, liveness, x),
             else => return,
         }) catch |e| switch (e) {
             error.OutOfMemory => |y| return y,
@@ -556,6 +571,8 @@ pub const Build = struct {
     next_arg: usize = 0,
     ret: Conv.Ret = .{ .value = .{} },
     ret_ptr: V = none,
+    /// `Conv.pop` of this function.
+    pop: u32 = 0,
     cc: std.lang.CallingConvention,
     call_align: u32,
     /// Of a function with variable arguments, and the slot where their registers are.
@@ -679,7 +696,7 @@ pub const Build = struct {
     fn symbol(b: *Build, x: Sym, off: i64) Error!V {
         return b.add(.{ .op = .sym, .ty = b.ptr, .aux = try b.number(x), .imm = off });
     }
-    fn number(b: *Build, x: Sym) Error!u32 {
+    pub fn number(b: *Build, x: Sym) Error!u32 {
         for (b.syms[0..b.nsym], 0..) |y, i| {
             if (std.meta.activeTag(x) != std.meta.activeTag(y)) continue;
             if (switch (x) {
@@ -1138,6 +1155,7 @@ pub const Build = struct {
             .x86_64 => |x| try x.convention(b, info, more, call_, out),
             .aarch64 => |x| try x.convention(b, info, more, out),
             .riscv64 => |x| try x.convention(b, info, more, out),
+            .x86 => try X86_32.convention(b, info, more, call_, out),
         }
         if (info.cc == .auto and b.cg.pt.zcu.comp.config.any_error_tracing) {
             out.trace = b.cg.trace orelse return no("error return trace");
@@ -1251,6 +1269,7 @@ pub const Build = struct {
             .x86_64 => X86.clobbers(cc),
             .aarch64 => Arm.clobbers(),
             .riscv64 => |x| x.clobbers(),
+            .x86 => X86_32.clobbers(),
         };
         const rty: Ty = if (ret.len == 0) .void else ret[0].ty;
         const v = try b.add(.{ .op = .call, .ty = rty, .a = reg, .aux = sym, .info = at });
@@ -1283,6 +1302,7 @@ pub const Build = struct {
             .x86_64 => |x| x.library(locs[0..vals.len]),
             .aarch64 => Arm.library(locs[0..vals.len]),
             .riscv64 => Riscv.library(locs[0..vals.len]),
+            .x86 => X86_32.library(b.cg.target, locs[0..vals.len]),
         };
         const ret = [2]Piece{ .{ .loc = ir.Loc.gp(c.first), .off = 0, .ty = b.ptr }, .{ .loc = ir.Loc.gp(c.second), .off = 8, .ty = b.ptr } };
         return b.emitCall(c.cc, id, none, vals, locs[0..vals.len], c.stack, ret[0..if (two) 2 else 1]);
@@ -1295,6 +1315,7 @@ pub const Build = struct {
             if (b.cg.arch == .aarch64 and (!@import("aarch64.sig").hasLocalExecTls(b.cg.target) or
                 b.cg.pt.zcu.intern_pool.getNav(nav).getExtern(&b.cg.pt.zcu.intern_pool) != null))
                 return no("thread-local variable");
+            if (b.cg.arch == .x86 and !X86_32.hasThreadLocal(b, nav)) return no("thread-local variable");
             return s;
         }
         // The linker finds the variable with rax and rdi, or by a call of the system's convention.
@@ -1317,6 +1338,13 @@ pub const Build = struct {
         const id = b.f.insts[s].aux;
         b.f.remove(s);
         b.call_align = @max(b.call_align, 16);
+        if (b.cg.arch == .x86) {
+            const at = X86_32.name_places;
+            return b.set(i, &try b.emitCall(.auto, id, none, &.{x}, &.{at.in}, at.stack, &.{
+                .{ .loc = at.ptr, .off = 0, .ty = b.ptr },
+                .{ .loc = at.len, .off = b.ptr.size(), .ty = b.ptr },
+            }));
+        }
         var locs: [1]u32 = undefined;
         const out = switch (b.cg.arch) {
             .x86_64 => X86.nameRegs(&locs),
@@ -1479,6 +1507,7 @@ pub const Build = struct {
         if (rp.n > 2) return no("return place");
         const r = try b.emitCall(info.cc, sym, target, vals[0..n], locs[0..n], cv.stack, rp.p[0..rp.n]);
         if (trace) |x| b.f.call(r[0]).gp_clobber |= @as(u32, 1) << @intCast(@as(ir.Loc, @bitCast(x.loc)).n);
+        if (cv.pop != 0) b.f.call(r[0]).pop = cv.pop;
         // Tells the inliner to leave it.
         if (alone or ret_ty.isNoReturn(zcu)) b.f.call(r[0]).noreturn_ = 1;
         if (ret_ty.isNoReturn(zcu)) return null;
@@ -1596,7 +1625,11 @@ pub const Build = struct {
         var cv: Conv = undefined;
         try b.convention(info, &.{}, false, &cv);
         b.ret = cv.ret;
-        if (cv.ret == .memory) b.ret_ptr = try b.add(.{ .op = .param, .ty = b.ptr, .aux = cv.ret.memory.in });
+        b.pop = cv.pop;
+        if (cv.ret == .memory and cv.ret.memory.own) {
+            const ret_ty: Type = .fromInterned(info.return_type);
+            b.ret_ptr = try b.slotAddr(try b.slotOf(ret_ty));
+        } else if (cv.ret == .memory) b.ret_ptr = try b.add(.{ .op = .param, .ty = b.ptr, .aux = cv.ret.memory.in });
         if (cv.trace) |x| {
             b.trace = try b.add(.{ .op = .param, .ty = b.ptr, .aux = x.loc });
             if (x.back) b.trace_back = x.loc;
@@ -2485,7 +2518,8 @@ pub const Build = struct {
             const ty = if (o.operand == .none) cg.typeOfIndex(i) else cg.typeOf(o.operand).childType(zcu);
             const t = try b.one(ty);
             if (o.constraint.len == 0 or o.constraint[0] != '=') return no("constraint of inline assembly");
-            const loc = if (inBraces(o.constraint)) |name| regs.find(name).? else try pickReg(regs, c, &used);
+            if (t == .i64 and b.ptr == .i32) return no("a value of 64 bits in inline assembly");
+            const loc = if (inBraces(o.constraint)) |name| regs.find(name).? else try pickReg(regs, if (t == .i8 and std.mem.eql(u8, c, "r")) "q" else c, &used);
             if (isSseLoc(loc) != t.isSse()) return no("register of inline assembly");
             if (n == ret.len) return no("more than two outputs of inline assembly");
             places[o.index] = .{ .reg = .{ .loc = loc, .ty = t } };
@@ -2497,6 +2531,7 @@ pub const Build = struct {
         var vals: [32]V = undefined;
         var locs: [32]u32 = undefined;
         var m: usize = 0;
+        var stack: u32 = 0;
         it = x.iterateInputs();
         while (it.next()) |o| {
             const place = &places[x.outputs.len + o.index];
@@ -2518,13 +2553,21 @@ pub const Build = struct {
                 },
                 else => {},
             };
+            if (t == .i64 and b.ptr == .i32) return no("a value of 64 bits in inline assembly");
             const loc = if (inBraces(c)) |name|
                 regs.find(name).?
             else if (std.fmt.parseInt(usize, c, 10) catch null) |k| blk: {
                 if (k >= x.outputs.len) return no("constraint of inline assembly");
                 break :blk places[k].reg.loc;
-            } else try pickReg(regs, if (std.mem.eql(u8, c, "X")) "r" else c, &used);
-            if (isSseLoc(loc) != t.isSse()) return no("register of inline assembly");
+            } else if (regs.memory and (std.mem.eql(u8, c, "m") or std.mem.eql(u8, c, "rm") or std.mem.eql(u8, c, "g"))) blk: {
+                // A register, unless memory is asked for or none is left.
+                if (c[0] != 'm') if (pickReg(regs, if (t == .i8) "q" else if (t.isSse()) "x" else "r", &used) catch null) |free| break :blk free;
+                stack = std.mem.alignForward(u32, stack, @min(t.size(), 16));
+                defer stack += std.mem.alignForward(u32, t.size(), 4);
+                break :blk ir.Loc.stack(stack);
+            } else try pickReg(regs, if (std.mem.eql(u8, c, "X") or std.mem.eql(u8, c, "r")) (if (t == .i8) "q" else "r") else c, &used);
+            const on_stack = @as(ir.Loc, @bitCast(loc)).kind == .stack;
+            if (!on_stack and isSseLoc(loc) != t.isSse()) return no("register of inline assembly");
             place.* = .{ .reg = .{ .loc = loc, .ty = t } };
             vals[m] = v;
             locs[m] = loc;
@@ -2533,7 +2576,7 @@ pub const Build = struct {
         const a = &(try b.scratch.take(Assembly, 1))[0];
         a.* = .{ .inst = i, .places = places };
         const id = try b.number(.{ .assembly = a });
-        const r = try b.emitCall(.auto, id, none, vals[0..m], locs[0..m], 0, ret[0..n]);
+        const r = try b.emitCall(.auto, id, none, vals[0..m], locs[0..m], stack, ret[0..n]);
         const c = b.f.call(r[0]);
         c.gp_clobber = lost.gp;
         c.sse_clobber = lost.sse;
@@ -2566,6 +2609,7 @@ pub const Build = struct {
         for (if (float) regs.sse else regs.gp) |k| {
             const m = @as(u32, 1) << @intCast(k);
             if ((if (float) used.sse else used.gp) & m != 0) continue;
+            if (c[0] == 'q' and regs.bytes & m == 0) continue;
             const loc = if (float) ir.Loc.sse(k) else ir.Loc.gp(k);
             markReg(used, loc);
             return loc;
@@ -2597,7 +2641,7 @@ pub const Build = struct {
         const t = try b.atom(ty);
         const p = try b.get1(d.lhs);
         const x = try b.rebit(try b.get1(d.rhs), try b.one(ty), t);
-        if (order == .seq_cst and b.cg.arch == .x86_64) {
+        if (order == .seq_cst and (b.cg.arch == .x86_64 or b.cg.arch == .x86)) {
             _ = try b.add(.{ .op = .swap, .ty = t, .a = p, .c = x, .flags = .{ .ordered = true } });
             return;
         }

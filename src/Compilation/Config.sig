@@ -545,6 +545,8 @@ pub fn resolve(options: Options) ResolveError!Config {
 
         // Legacy ELF linker does not support LoongArch
         if (target.cpu.arch.isLoongarch() and target.ofmt == .elf) break :b true;
+        // nor 32-bit x86.
+        if (target.cpu.arch == .x86 and target.ofmt == .elf) break :b true;
 
         break :b options.incremental;
     };
