@@ -82,6 +82,8 @@ fn regName(l: *Lower, loc: u32) Error![]const u8 {
         .powerpc, .powerpc64, .powerpc64le => l.m.fmtText("{d}", .{x.n}),
         .s390x => l.m.fmtText("{c}{d}", .{ @as(u8, if (gp) 'r' else 'f'), x.n }),
         .sparc64 => if (gp) z_text.sparcName(x.n) else l.m.fmtText("f{d}", .{2 * x.n}),
+        .m68k => if (!gp) l.m.fmtText("fp{d}", .{x.n}) else if (x.n == 15) "sp" else l.m.fmtText("{c}{d}", .{ @as(u8, if (x.n < 8) 'd' else 'a'), x.n % 8 }),
+        .avr => l.m.fmtText("r{d}", .{x.n}),
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -109,6 +111,8 @@ fn storeText(l: *Lower, loc: u32, size: u32, at: u32, off: u32) Error![]const u8
         .powerpc, .powerpc64, .powerpc64le => m.fmtText("\t{s} {s}, {d}({s})\n", .{ if (vec) (if (size == 4) "stfs" else "stfd") else if (m.arch.is64()) "std" else "stw", from, off, to }),
         .s390x => m.fmtText("\t{s} %{s}, {d}(%{s})\n", .{ if (vec) (if (size == 4) "ste" else "std") else "stg", from, off, to }),
         .sparc64 => m.fmtText("\t{s} %{s}, [%{s}+{d}]\n", .{ if (vec) (if (size == 4) "st" else "std") else "stx", from, to, off }),
+        .m68k => m.fmtText("\t{s} %{s}, ({d},%{s})\n", .{ if (!vec) "move.l" else if (size == 4) "fmove.s" else "fmove.d", from, off, to }),
+        .avr => machine.avrStore(m, @as(Loc, @bitCast(loc)).n, size, off),
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -128,6 +132,9 @@ fn moveText(l: *Lower, to: u32, from: u32) Error![]const u8 {
         .powerpc, .powerpc64, .powerpc64le => m.fmtText("\t{s} {s}, {s}\n", .{ if (vec) "fmr" else "mr", a, b }),
         .s390x => m.fmtText("\t{s} %{s}, %{s}\n", .{ if (vec) "ldr" else "lgr", a, b }),
         .sparc64 => m.fmtText("\t{s} %{s}, %{s}\n", .{ if (vec) "fmovd" else "mov", b, a }),
+        .m68k => m.fmtText("\t{s} %{s}, %{s}\n", .{ if (vec) "fmove.x" else "move.l", b, a }),
+        // None of these is given out: see `passing`.
+        .avr => error.Unsupported,
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -144,6 +151,8 @@ fn passing(l: *const Lower, loc: u32) bool {
         .powerpc, .powerpc64, .powerpc64le => n == 0 or n == 2 or (n >= 11 and n <= 13),
         .s390x => n <= 1 or n == 14,
         .sparc64 => n == 1 or (n >= 5 and n <= 7) or n == 15,
+        .m68k => n == 1 or n == 9,
+        .avr => false,
         else => unreachable, // `missing` in cfront.sig refused it
     };
     return switch (l.m.arch) {
@@ -154,6 +163,7 @@ fn passing(l: *const Lower, loc: u32) bool {
         .powerpc, .powerpc64, .powerpc64le => n == 0,
         .s390x => n == 1,
         .sparc64 => n == 15,
+        .m68k => n == 1,
         else => false,
     };
 }
@@ -191,6 +201,8 @@ fn named(l: *Lower, name0: []const u8) ?Named {
             // Those behind %f31 have no value in them.
             if (sig_asm.constraints.byName(name, .sparc64)) |x| if (x.vector >> 16 != 0) return .nothing;
         }
+        if (l.m.arch == .m68k and (eql(u8, name, "ccr") or eql(u8, name, "fpiar"))) return .nothing;
+        if (l.m.arch == .avr and eql(u8, name, "sreg")) return .nothing;
         if (machine.isArm32(l.m.arch)) {
             if (eql(u8, name, "fp")) return .{ .loc = Loc.gp(11) };
             // Two single ones in each of the first 16 double ones.
@@ -263,6 +275,10 @@ fn general(l: *const Lower) u32 {
         // Without r0, which is no address, and r10; without %l6 and %l7.
         .s390x => 0x33fc,
         .sparc64 => 0x3f3f_3f1c,
+        // Without d1, a1 and the frame pointer.
+        .m68k => 0x3dfd,
+        // Without r0, r1 and Y.
+        .avr => 0xcfff_fffc,
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -279,6 +295,8 @@ fn vectors(l: *const Lower) u32 {
         .powerpc, .powerpc64, .powerpc64le => 0xffff_fffe,
         .s390x => 0xfffd,
         .sparc64 => 0x7fff,
+        .m68k => 0xfd,
+        .avr => 0,
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -443,6 +461,26 @@ const State = struct {
     fn bit(loc: u32) u32 {
         return @as(u32, 1) << @intCast(@as(Loc, @bitCast(loc)).n);
     }
+    /// The registers `size` bytes take from this one on.
+    fn span(arch: machine.Arch, loc: u32, size: u32) u32 {
+        if (arch != .avr) return bit(loc);
+        // More than that is no operand in registers.
+        return if (size > 8) std.math.maxInt(u32) else machine.span(@as(Loc, @bitCast(loc)).n, size);
+    }
+    /// AVR: as many as the value has bytes, from an even one on if they are more than one. `mask`:
+    /// the letter's registers, of pointers only the lower one of each. Constants go to the upper
+    /// half, so those come first.
+    fn pickSpan(s: *State, mask: u32, size: u32) ?u32 {
+        const used = s.in[0] | s.out[0] | s.clobber[0] | 0x3000_0003;
+        const ways: u32 = if (size == 1) 2 else 1;
+        for ([_]u8{ 24, 22, 20, 18, 30, 26, 16, 14, 12, 10, 8, 6, 4, 2 }) |g| for (0..ways) |k| {
+            const n = g + @as(u32, @intCast(k));
+            const m = machine.span(n, size);
+            if (n + size > 32 or m & used != 0 or (mask >> @intCast(n)) & 1 == 0) continue;
+            if (m & mask == m or (size == 2 and (mask >> @intCast(n)) & 3 == 1)) return Loc.gp(n);
+        };
+        return null;
+    }
     fn pick(s: *State, mask: [2]u32) ?u32 {
         for (0..2) |k| {
             const free = mask[k] & ~(s.in[k] | s.out[k] | s.clobber[k]);
@@ -487,7 +525,7 @@ pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
             .st => |n| st_clobbers |= @as(u32, 1) << n,
             .loc => |loc| {
                 const n = @as(Loc, @bitCast(loc)).n;
-                if (State.index(loc) == 0 and n == machine.framePointer(m.arch)) return l.no(node, "asm that overwrites the frame pointer");
+                if (State.index(loc) == 0 and (n == machine.framePointer(m.arch) or (m.arch == .avr and n == 29))) return l.no(node, "asm that overwrites the frame pointer");
                 if (m.arch == .sparc64 and State.index(loc) == 0 and n == 31) return l.no(node, "asm that overwrites the return address");
                 // The address of the table that symbols are reached through.
                 if (State.index(loc) == 0 and ((m.arch.isMips() and m.arch.is64() and n == 28 and (m.o.pic or m.o.pie)) or (m.arch.isPpc() and m.arch.is64() and n == 2)))
@@ -502,6 +540,9 @@ pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
                     .powerpc, .powerpc64, .powerpc64le => 1,
                     .s390x => 15,
                     .sparc64 => 14,
+                    .m68k => 15,
+                    // Not one of the others.
+                    .avr => 32,
                     else => unreachable, // `missing` in cfront.sig refused it
                 }) continue;
                 s.clobber[State.index(loc)] |= State.bit(loc);
@@ -528,6 +569,8 @@ pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
         if (try pinned(l, o.expr)) |loc| if (it.want.gp != 0 or it.want.sse != 0) {
             it.want.gp = 0;
             it.want.sse = 0;
+            // A pointer to the frame, or the two that every function uses.
+            if (m.arch == .avr and State.span(m.arch, loc, it.size) & 0x3000_0003 != 0) return l.no(o.expr, "asm with a variable in r0, r1 or Y");
             if (State.index(loc) == 0) it.want.gp = State.bit(loc) else it.want.sse = State.bit(loc);
         };
         it.want.fixed = @popCount(it.want.gp) + @popCount(it.want.sse) == 1;
@@ -567,30 +610,33 @@ pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
         const loc = if (it.want.gp != 0) Loc.gp(@ctz(it.want.gp)) else Loc.sse(@ctz(it.want.sse));
         const k = State.index(loc);
         const side = if (it.out) &s.out[k] else &s.in[k];
-        if (side.* & State.bit(loc) != 0) return l.no(it.node, "two operands in one register");
-        side.* |= State.bit(loc);
-        if (it.out and it.want.both) s.in[k] |= State.bit(loc);
+        const own = State.span(m.arch, loc, it.size);
+        if (side.* & own != 0) return l.no(it.node, "two operands in one register");
+        if (m.arch == .avr and own & 0x3000_0003 != 0) return l.no(it.node, "asm with an operand in r0, r1 or Y");
+        side.* |= own;
+        if (it.out and it.want.both) s.in[k] |= own;
         it.reg = loc;
     };
     for (items) |*it| if (it.imm == null and !it.mem and it.want.tied == null and it.want.st == null and !it.want.wide and !it.want.fixed) {
         const rep = l.repOf(it.qt);
         // Floats go where they are at home if there is a choice.
         const vec = it.want.sse != 0 and (it.want.gp == 0 or rep == .flt);
-        if ((!vec and it.size > machine.word(m.arch)) or it.size > @as(u32, if (machine.hasVectors(m.arch)) 16 else 8)) {
+        if ((!vec and it.size > @as(u32, if (m.arch == .avr) 8 else machine.word(m.arch))) or it.size > @as(u32, if (machine.hasVectors(m.arch)) 16 else 8)) {
             if (!it.want.mem) return l.no(it.node, "an operand of more than one register");
             it.mem = true;
             continue;
         }
         // Of esi and edi there is no byte.
         const gps = if (m.arch == .x86 and it.size == 1) it.want.gp & 0xf else it.want.gp;
-        it.reg = s.pick(if (vec) .{ 0, it.want.sse } else .{ gps, 0 }) orelse {
+        it.reg = (if (m.arch == .avr) s.pickSpan(gps, std.math.ceilPowerOfTwoAssert(u32, @max(1, it.size))) else s.pick(if (vec) .{ 0, it.want.sse } else .{ gps, 0 })) orelse {
             if (!it.want.mem) return l.no(it.node, "asm with more operands than registers");
             it.mem = true;
             continue;
         };
         const k = State.index(it.reg.?);
-        if (it.out) s.out[k] |= State.bit(it.reg.?);
-        if (!it.out or it.want.both) s.in[k] |= State.bit(it.reg.?);
+        const own = State.span(m.arch, it.reg.?, std.math.ceilPowerOfTwoAssert(u32, @max(1, it.size)));
+        if (it.out) s.out[k] |= own;
+        if (!it.out or it.want.both) s.in[k] |= own;
     };
 
     // What goes in.
@@ -607,8 +653,9 @@ pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
                 if (tree.isLval(o)) break :blk (try l.lval(o)).ref;
                 break :blk try l.inMemory(it.qt, try l.expr(it.node));
             };
-            const loc = s.pick(.{ general(l), 0 }) orelse return l.no(it.node, "asm with more operands than registers");
-            s.in[0] |= State.bit(loc);
+            // On AVR only two pairs are addresses.
+            const loc = (if (m.arch == .avr) s.pickSpan(0x4400_0000, 2) else s.pick(.{ general(l), 0 })) orelse return l.no(it.node, "asm with more operands than registers");
+            s.in[0] |= State.span(m.arch, loc, l.word());
             it.reg = loc;
             try args.append(l.arena, .{ try l.addr(r), loc });
             continue;
@@ -650,7 +697,7 @@ pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
         } else it.reg.?;
         if (loc == ir.none) continue;
         const bits = try l.extended(try bitsOf(l, it, v, State.index(loc) == 1), signedInt(l, it.qt));
-        s.in[State.index(loc)] |= State.bit(loc);
+        s.in[State.index(loc)] |= State.span(m.arch, loc, it.size);
         if (passing(l, loc)) {
             const p = s.pick(if (State.index(loc) == 0) .{ general(l), 0 } else .{ 0, vectors(l) }) orelse return l.no(it.node, "asm with more operands than registers");
             s.in[State.index(p)] |= State.bit(p);
@@ -692,8 +739,8 @@ pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
             nret += 1;
             continue;
         }
-        const p = s.pick(.{ general(l), 0 }) orelse return l.no(node, "asm with more operands than registers");
-        s.in[0] |= State.bit(p);
+        const p = (if (m.arch == .avr) s.pickSpan(0x4000_0000, 2) else s.pick(.{ general(l), 0 })) orelse return l.no(node, "asm with more operands than registers");
+        s.in[0] |= State.span(m.arch, p, l.word());
         const t = try l.temp(16, 16);
         k.* = t;
         try args.append(l.arena, .{ try l.addr(t), p });

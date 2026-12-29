@@ -285,6 +285,47 @@ fn powerpcMacros(w: *Io.Writer, target: anytype) !void {
     if (cpu.has(.powerpc, .isa_v31_instructions)) try w.writeAll("#define _ARCH_PWR10 1\n");
 }
 
+/// The device by the name its headers know, and what it has.
+fn avrMacros(w: *Io.Writer, cpu: *const std.Target.Cpu) !void {
+    const has = std.Target.avr.featureSetHas;
+    const set = cpu.features;
+    const name = cpu.model.name;
+    if (std.mem.startsWith(u8, name, "at")) {
+        // ATmega328P, ATtiny85, ATxmega128A1, AT90CAN128
+        try w.writeAll("#define __AVR_AT");
+        var rest = name[2..];
+        for ([_][]const u8{ "mega", "tiny", "xmega" }) |x| if (std.mem.startsWith(u8, rest, x)) {
+            try w.writeAll(x);
+            rest = rest[x.len..];
+            break;
+        };
+        for (rest) |c| try w.writeByte(std.ascii.toUpper(c));
+        try w.writeAll("__ 1\n");
+        try w.print("#define __AVR_DEVICE_NAME__ {s}\n", .{name});
+    }
+    const F = std.Target.avr.Feature;
+    const arch: u32 = for ([_]struct { F, u32 }{
+        .{ .avrtiny, 100 }, .{ .xmega, 106 }, .{ .xmega4, 104 }, .{ .xmega2, 102 },
+        .{ .xmega3, 103 },  .{ .avr6, 6 },    .{ .avr51, 51 },   .{ .avr5, 5 },
+        .{ .avr4, 4 },      .{ .avr35, 35 },  .{ .avr31, 31 },   .{ .avr3, 3 },
+        .{ .avr25, 25 },    .{ .avr2, 2 },
+    }) |x| {
+        if (has(set, x[0])) break x[1];
+    } else 1;
+    try w.print("#define __AVR_ARCH__ {d}\n", .{arch});
+    if (arch > 100) try w.writeAll("#define __AVR_XMEGA__ 1\n");
+    if (arch == 100) try w.writeAll("#define __AVR_TINY__ 1\n");
+    if (has(set, .mul)) try w.writeAll("#define __AVR_ENHANCED__ 1\n#define __AVR_HAVE_MUL__ 1\n");
+    if (has(set, .movw)) try w.writeAll("#define __AVR_HAVE_MOVW__ 1\n");
+    if (has(set, .lpmx)) try w.writeAll("#define __AVR_HAVE_LPMX__ 1\n");
+    if (has(set, .elpm)) try w.writeAll("#define __AVR_HAVE_ELPM__ 1\n#define __AVR_HAVE_RAMPZ__ 1\n");
+    if (has(set, .elpmx)) try w.writeAll("#define __AVR_HAVE_ELPMX__ 1\n");
+    if (has(set, .jmpcall)) try w.writeAll("#define __AVR_MEGA__ 1\n#define __AVR_HAVE_JMP_CALL__ 1\n");
+    if (has(set, .eijmpcall)) try w.writeAll("#define __AVR_HAVE_EIJMP_EICALL__ 1\n#define __AVR_3_BYTE_PC__ 1\n") else try w.writeAll("#define __AVR_2_BYTE_PC__ 1\n");
+    const byte_stack = has(set, .smallstack);
+    try w.writeAll(if (byte_stack) "#define __AVR_HAVE_8BIT_SP__ 1\n" else "#define __AVR_HAVE_16BIT_SP__ 1\n");
+    try w.print("#define __AVR_SFR_OFFSET__ 0x{s}\n", .{if (arch >= 100) "0" else "20"});
+}
 fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
     const define = struct {
         fn define(_w: *Io.Writer, name: []const u8) !void {
@@ -1217,6 +1258,25 @@ fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
             const min_enum_size: u8 = if (comp.langopts.short_enums) 1 else 4;
             try w.print("#define __ARM_SIZEOF_MINIMAL_ENUM {d}\n", .{min_enum_size});
             try w.print("#define __ARM_SIZEOF_WCHAR_T {d}\n", .{comp.type_store.wchar.sizeof(comp)});
+        },
+        .m68k => {
+            try define(w, "__m68k__");
+            try defineStd(w, "mc68000", is_gnu);
+            const has = std.Target.m68k.featureSetHas;
+            const set = target.cpu.features;
+            inline for (.{ .{ .isa_68060, "mc68060" }, .{ .isa_68040, "mc68040" }, .{ .isa_68030, "mc68030" }, .{ .isa_68020, "mc68020" }, .{ .isa_68010, "mc68010" } }) |x| {
+                if (has(set, x[0])) {
+                    try defineStd(w, x[1], is_gnu);
+                    break;
+                }
+            }
+            if (has(set, .isa_68881) or has(set, .isa_68882)) try define(w, "__HAVE_68881__");
+        },
+        .avr => {
+            if (is_gnu) try define(w, "AVR");
+            try define(w, "__AVR");
+            try define(w, "__AVR__");
+            try avrMacros(w, &target.cpu);
         },
         .msp430 => {
             try define(w, "MSP430");
