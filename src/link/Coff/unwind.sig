@@ -115,16 +115,18 @@ fn skipped(code: []const u8, nop: []const u8) usize {
 
 /// UNWIND_INFO: https://learn.microsoft.com/cpp/build/exception-handling-x64
 ///
-///     push rbp; mov rbp, rsp; push ...; [and rsp, ...]; [sub rsp, ...]
+///     push rbp; mov rbp, rsp; push ...; [sub rsp, ...; movaps [rbp - ...], xmm...]; [and rsp, ...]; [sub rsp, ...]
 ///
 /// The registers are found from the frame pointer: what happens to the stack pointer after them does
 /// not matter. For that the frame has to start below them, so the description has a frame pointer
 /// that points `16 * offset` bytes into an area that starts there. The area is popped before `rbp`.
 fn describeX86(code: []const u8, buffer: *[max_info]u8) ?[]const u8 {
     const push_nonvolatile = 0;
+    const allocate_large = 1;
     const allocate_small = 2;
     const set_frame = 3;
     const save_nonvolatile = 4;
+    const save_vector = 8;
     const rbp = 5;
 
     if (code.len < 4 or code[0] != 0x55) return null;
@@ -151,8 +153,32 @@ fn describeX86(code: []const u8, buffer: *[max_info]u8) ?[]const u8 {
         count += 1;
     }
 
-    const offset: u8 = @intCast((count + 1) / 2);
+    // Vector registers, in units of 16 bytes below the frame pointer.
+    const Save = struct { register: u8, below: u8, end: u8 };
+    var saves: [10]Save = undefined;
+    var saved: usize = 0;
+    var offset: u8 = @intCast((count + 1) / 2);
+    const room = subtractionLength(code[at..]);
+    var next = at + room;
+    if (room > 0) while (saved < saves.len) {
+        const store = vectorStore(code[next..]) orelse break;
+        next += store.len;
+        saves[saved] = .{ .register = store.register, .below = store.below, .end = @intCast(next) };
+        saved += 1;
+        offset = @max(offset, store.below);
+    };
+    if (saved > 0) at = next;
+
     var len: usize = 4;
+    var j = saved;
+    while (j > 0) {
+        j -= 1;
+        buffer[len] = saves[j].end;
+        buffer[len + 1] = save_vector | (saves[j].register << 4);
+        // In units of 16 bytes from the start of the area.
+        std.mem.writeInt(u16, buffer[len + 2 ..][0..2], offset - saves[j].below, .little);
+        len += 4;
+    }
     var i = count;
     while (i > 0) {
         i -= 1;
@@ -165,7 +191,12 @@ fn describeX86(code: []const u8, buffer: *[max_info]u8) ?[]const u8 {
     buffer[len] = 4;
     buffer[len + 1] = set_frame;
     len += 2;
-    if (offset > 0) {
+    if (offset > 8) {
+        buffer[len] = 4;
+        buffer[len + 1] = allocate_large;
+        std.mem.writeInt(u16, buffer[len + 2 ..][0..2], 2 * @as(u16, offset), .little);
+        len += 4;
+    } else if (offset > 0) {
         buffer[len] = 4;
         buffer[len + 1] = allocate_small | ((2 * offset - 1) << 4);
         len += 2;
@@ -183,6 +214,42 @@ fn describeX86(code: []const u8, buffer: *[max_info]u8) ?[]const u8 {
         len += 2;
     }
     return buffer[0..len];
+}
+
+/// Of `sub rsp, n` at the start of `code`, 0 if it is something else.
+fn subtractionLength(code: []const u8) usize {
+    if (code.len >= 4 and std.mem.eql(u8, code[0..3], &.{ 0x48, 0x83, 0xec })) return 4;
+    if (code.len >= 7 and std.mem.eql(u8, code[0..3], &.{ 0x48, 0x81, 0xec })) return 7;
+    return 0;
+}
+
+const VectorStore = struct {
+    register: u8,
+    /// How far below the frame pointer, in units of 16 bytes.
+    below: u8,
+    len: usize,
+};
+
+/// `movaps [rbp - 16 * below], xmm6...xmm15`
+fn vectorStore(code: []const u8) ?VectorStore {
+    const extended = code.len > 0 and code[0] == 0x44;
+    const rest = code[@intFromBool(extended)..];
+    if (rest.len < 4 or rest[0] != 0x0f or rest[1] != 0x29) return null;
+    const mode = rest[2] & 0xc7;
+    if (mode != 0x45 and (mode != 0x85 or rest.len < 7)) return null;
+    const len: usize = if (mode == 0x45) 4 else 7;
+    const distance: i32 = if (mode == 0x45)
+        @as(i8, @bitCast(rest[3]))
+    else
+        std.mem.readInt(i32, rest[3..7], .little);
+    const register = ((rest[2] >> 3) & 7) + @as(u8, if (extended) 8 else 0);
+    // The frame pointer of the description is at most 15 units away.
+    if (register < 6 or distance >= 0 or distance < -15 * 16 or @rem(distance, 16) != 0) return null;
+    return .{
+        .register = register,
+        .below = @intCast(@divExact(-distance, 16)),
+        .len = len + @intFromBool(extended),
+    };
 }
 
 /// What one instruction of a prologue does, in the code that undoes it.
@@ -500,6 +567,57 @@ test "a frame of x86-64 with saved registers" {
 
 test "a frame of x86-64 without saved registers" {
     try expectInfo(.x86_64, &.{ 0x55, 0x48, 0x8b, 0xec, 0x5d, 0xc3 }, &.{ 1, 4, 2, 5, 4, 3, 1, 0x50 });
+}
+
+test "a frame of x86-64 with vector registers" {
+    try expectInfo(.x86_64, &.{
+        0x55, // push rbp
+        0x48, 0x89, 0xe5, // mov rbp, rsp
+        0x53, // push rbx
+        0x48, 0x83, 0xec, 0x30, // sub rsp, 48
+        0x0f, 0x29, 0x75, 0xe0, // movaps [rbp - 32], xmm6
+        0x44, 0x0f, 0x29, 0x45, 0xd0, // movaps [rbp - 48], xmm8
+        0x48, 0x83, 0xec, 0x20, // sub rsp, 32
+        0xc3,
+    }, &.{
+        1,    18,   9, 0x35,
+        18,   0x88, 0, 0, // xmm8 at the start of the area
+        13,   0x68, 1, 0, // xmm6 above it
+        5,    0x34, 5, 0, // rbx
+        4,    0x03, // the frame pointer
+        4,    0x52, // 48 bytes
+        1,    0x50, // rbp
+        0,    0,
+    });
+}
+
+test "a frame of x86-64 with all registers" {
+    var code: std.ArrayList(u8) = .empty;
+    defer code.deinit(testing.allocator);
+    try code.appendSlice(testing.allocator, &.{
+        0x55, 0x48, 0x89, 0xe5, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57,
+        0x48, 0x81, 0xec, 0xb0, 0, 0, 0, // sub rsp, 176
+    });
+    for (6..16) |register| {
+        const distance: i32 = -64 - 16 * @as(i32, @intCast(register - 5));
+        if (register >= 8) try code.append(testing.allocator, 0x44);
+        const field: u8 = @intCast((register & 7) << 3);
+        if (distance >= -128) {
+            try code.appendSlice(testing.allocator, &.{ 0x0f, 0x29, 0x45 | field, @bitCast(@as(i8, @intCast(distance))) });
+        } else {
+            var bytes: [7]u8 = .{ 0x0f, 0x29, 0x85 | field, 0, 0, 0, 0 };
+            std.mem.writeInt(i32, bytes[3..7], distance, .little);
+            try code.appendSlice(testing.allocator, &bytes);
+        }
+    }
+    var buffer: [max_info]u8 = undefined;
+    const info = describeX86(code.items, &buffer).?;
+    try testing.expectEqual(@as(u8, @intCast(code.items.len)), info[1]);
+    // 10 and 7 registers with two codes each, the frame pointer, 2 for 224 bytes, rbp.
+    try testing.expectEqual(@as(u8, 38), info[2]);
+    try testing.expectEqual(@as(u8, 0xe5), info[3]);
+    try testing.expectEqualSlices(u8, &.{ 0xf8, 0, 0 }, info[5..8]);
+    try testing.expectEqualSlices(u8, &.{ 4, 0x03, 4, 0x01, 28, 0, 1, 0x50 }, info[4 + 68 ..][0..8]);
 }
 
 test "functions without a frame, and room before one" {

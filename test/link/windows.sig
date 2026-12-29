@@ -317,6 +317,111 @@ pub fn addCases(ctx: *LinkContext) void {
         run.addCheck(.{ .expect_term = .{ .exited = 0 } });
     }
 
+    // C keeps values in xmm6 to xmm15 during a call.
+    if (ctx.target.result.cpu.arch == .x86_64) if (ctx.includeTest("vector-registers")) |case| {
+        const obj = case.addObject(.{
+            .name = "obj",
+            .use_llvm = true, // TODO: .globl not supported on self-hosted
+            .use_lld = true,
+            .asm_source_bytes =
+            \\.text
+            \\.globl vectors_after_call
+            \\vectors_after_call:
+            \\    subq $200, %rsp
+            \\    movaps %xmm6, 32(%rsp)
+            \\    movaps %xmm7, 48(%rsp)
+            \\    movaps %xmm8, 64(%rsp)
+            \\    movaps %xmm9, 80(%rsp)
+            \\    movaps %xmm10, 96(%rsp)
+            \\    movaps %xmm11, 112(%rsp)
+            \\    movaps %xmm12, 128(%rsp)
+            \\    movaps %xmm13, 144(%rsp)
+            \\    movaps %xmm14, 160(%rsp)
+            \\    movaps %xmm15, 176(%rsp)
+            \\    pcmpeqd %xmm6, %xmm6
+            \\    pcmpeqd %xmm7, %xmm7
+            \\    pcmpeqd %xmm8, %xmm8
+            \\    pcmpeqd %xmm9, %xmm9
+            \\    pcmpeqd %xmm10, %xmm10
+            \\    pcmpeqd %xmm11, %xmm11
+            \\    pcmpeqd %xmm12, %xmm12
+            \\    pcmpeqd %xmm13, %xmm13
+            \\    pcmpeqd %xmm14, %xmm14
+            \\    pcmpeqd %xmm15, %xmm15
+            \\    callq *%rcx
+            \\    pcmpeqd %xmm0, %xmm0
+            \\    pand %xmm6, %xmm0
+            \\    pand %xmm7, %xmm0
+            \\    pand %xmm8, %xmm0
+            \\    pand %xmm9, %xmm0
+            \\    pand %xmm10, %xmm0
+            \\    pand %xmm11, %xmm0
+            \\    pand %xmm12, %xmm0
+            \\    pand %xmm13, %xmm0
+            \\    pand %xmm14, %xmm0
+            \\    pand %xmm15, %xmm0
+            \\    pmovmskb %xmm0, %eax
+            \\    movaps 32(%rsp), %xmm6
+            \\    movaps 48(%rsp), %xmm7
+            \\    movaps 64(%rsp), %xmm8
+            \\    movaps 80(%rsp), %xmm9
+            \\    movaps 96(%rsp), %xmm10
+            \\    movaps 112(%rsp), %xmm11
+            \\    movaps 128(%rsp), %xmm12
+            \\    movaps 144(%rsp), %xmm13
+            \\    movaps 160(%rsp), %xmm14
+            \\    movaps 176(%rsp), %xmm15
+            \\    addq $200, %rsp
+            \\    retq
+            \\
+            ,
+        });
+        const exe = case.addExecutable(.{
+            .name = "test",
+            .sig_source_bytes =
+            \\extern fn vectors_after_call(f: *const fn () callconv(.c) void) u32;
+            \\var count: u32 = 0;
+            \\noinline fn clear() void {
+            \\    asm volatile (
+            \\        \\pxor %%xmm6, %%xmm6
+            \\        \\pxor %%xmm7, %%xmm7
+            \\        \\pxor %%xmm8, %%xmm8
+            \\        \\pxor %%xmm9, %%xmm9
+            \\        \\pxor %%xmm10, %%xmm10
+            \\        \\pxor %%xmm11, %%xmm11
+            \\        \\pxor %%xmm12, %%xmm12
+            \\        \\pxor %%xmm13, %%xmm13
+            \\        \\pxor %%xmm14, %%xmm14
+            \\        \\pxor %%xmm15, %%xmm15
+            \\        :
+            \\        :
+            \\        : .{ .xmm6 = true, .xmm7 = true, .xmm8 = true, .xmm9 = true, .xmm10 = true, .xmm11 = true, .xmm12 = true, .xmm13 = true, .xmm14 = true, .xmm15 = true });
+            \\    count += 1;
+            \\}
+            \\fn nothing() callconv(.c) void {}
+            \\fn direct() callconv(.c) void {
+            \\    asm volatile ("pxor %%xmm7, %%xmm7"
+            \\        :
+            \\        :
+            \\        : .{ .xmm7 = true });
+            \\}
+            \\fn indirect() callconv(.c) void {
+            \\    if (count == 0) clear();
+            \\}
+            \\pub fn main() u8 {
+            \\    if (vectors_after_call(&nothing) != 0xffff) return 1;
+            \\    if (vectors_after_call(&direct) != 0xffff) return 2;
+            \\    if (vectors_after_call(&indirect) != 0xffff) return 3;
+            \\    return @intFromBool(count != 1);
+            \\}
+            ,
+        });
+        exe.root_module.addObject(obj);
+
+        const run = case.addRunArtifact(exe);
+        run.addCheck(.{ .expect_term = .{ .exited = 0 } });
+    };
+
     // Directives, sections sorted by what follows the `$`, and data that several objects define.
     if (ctx.includeTest("c-objects")) |case| {
         const first = case.addObject(.{
