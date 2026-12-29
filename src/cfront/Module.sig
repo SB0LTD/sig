@@ -879,7 +879,7 @@ fn turn(bytes: []u8, unit: usize) void {
     while (unit > 1 and i + unit <= bytes.len) : (i += unit) std.mem.reverse(u8, bytes[i..][0..unit]);
 }
 /// A number in memory, from its bytes with the lowest one first.
-pub fn number(m: *Module, bytes: []const u8, alignment: u32) Error!u32 {
+pub fn pooled(m: *Module, bytes: []const u8, alignment: u32) Error!u32 {
     const own = try m.arena.dupe(u8, bytes);
     if (m.arch.isBig()) turn(own, own.len);
     return m.constant(own, alignment);

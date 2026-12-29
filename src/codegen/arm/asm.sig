@@ -49,6 +49,9 @@ pub const Options = struct {
     aligned: bool,
     /// A microcontroller: other special registers.
     mclass: bool,
+    /// `arm32.as.Isa`'s. This file knows Thumb-2 and A32 only.
+    thumb1: bool = false,
+    base8: bool = false,
 };
 
 pub threadlocal var why: []const u8 = "";

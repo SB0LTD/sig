@@ -8868,7 +8868,9 @@ pub fn resetNodeRelocs(elf: *Elf, ni: MappedFile.Node.Index) void {
             if (reloc.node != ni) {
                 for (opts.skip_nodes) |skip_node| {
                     if (reloc.node.toOptional() == skip_node) break;
-                } else break;
+                } else if (elf.getNode(reloc.node) != .debug_rnglists_compile_unit) break;
+                // The first symbol in a section adds a range to the compilation unit, and that may
+                // happen between two relocations of the node that refers to it.
                 continue;
             }
             const ri: Reloc.Index = @fromBackingInt(@intCast(reloc_index));
@@ -8895,7 +8897,9 @@ fn applyNodeRelocs(
             if (reloc.node != node) {
                 for (opts.skip_nodes) |skip_node| {
                     if (reloc.node.toOptional() == skip_node) break;
-                } else break;
+                } else if (elf.getNode(reloc.node) != .debug_rnglists_compile_unit) break;
+                // The first symbol in a section adds a range to the compilation unit, and that may
+                // happen between two relocations of the node that refers to it.
                 continue;
             }
             reloc.apply(elf);

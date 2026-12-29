@@ -7,6 +7,7 @@ const std = @import("std");
 const compiler_rt = @import("../compiler_rt.sig");
 const symbol = compiler_rt.symbol;
 const pair = @import("arm_atomics.sig");
+const sync = @import("arm_sync.sig");
 
 // This parameter is true iff the target architecture supports the bare minimum
 // to implement the atomic load/store intrinsics.
@@ -16,11 +17,9 @@ const pair = @import("arm_atomics.sig");
 const supports_atomic_ops = switch (arch) {
     .msp430, .avr, .bpfel, .bpfeb, .lanai => false,
     .arm, .armeb, .thumb, .thumbeb =>
-    // The ARM v6m ISA has no ldrex/strex and so it's impossible to do CAS
-    // operations (unless we're targeting Linux, the kernel provides a way to
-    // perform CAS operations).
-    // XXX: The Linux code path is not implemented yet.
-    !(builtin.cpu.has(.arm, .v6m) and !builtin.cpu.has(.arm, .v8m)),
+    // ARMv6-M has no ldrex and strex, so compare-and-swap is a function that disables interrupts
+    // for a moment (arm_sync.sig). LLVM calls the functions of this file for it.
+    !sync.interrupts or builtin.sig_backend == .stage2_arm,
     // Without the extension A there is nothing to make a lock of. LLVM calls these functions for
     // every atomic operation then, so they stay for it.
     .riscv32, .riscv32be, .riscv64, .riscv64be => builtin.sig_backend != .stage2_riscv64 or
@@ -58,7 +57,7 @@ const cache_line_size = 64;
 
 const SpinlockTable = struct {
     // Allocate ~4096 bytes of memory for the spinlock table
-    const max_spinlocks = 64;
+    const max_spinlocks = if (sync.interrupts) 1 else 64;
 
     const Spinlock = struct {
         // SPARC ldstub instruction will write a 255 into the memory location.
@@ -69,9 +68,15 @@ const SpinlockTable = struct {
 
         // Prevent false sharing by providing enough padding between two
         // consecutive spinlock elements
-        v: if (arch.isSparc()) sparc_lock else other_lock align(cache_line_size) = .Unlocked,
+        v: if (sync.interrupts) usize else if (arch.isSparc()) sparc_lock else other_lock align(if (sync.interrupts) 4 else cache_line_size) = if (sync.interrupts) 0 else .Unlocked,
 
         fn acquire(self: *@This()) void {
+            // An interrupt handler that waited for a lock would wait for ever.
+            if (comptime sync.interrupts) {
+                const before = sync.disable();
+                self.v = before;
+                return;
+            }
             while (true) {
                 const flag = if (comptime arch.isSparc()) flag: {
                     break :flag asm volatile ("ldstub [%[addr]], %[flag]"
@@ -89,6 +94,7 @@ const SpinlockTable = struct {
             }
         }
         fn release(self: *@This()) void {
+            if (comptime sync.interrupts) return sync.restore(self.v);
             if (comptime arch.isSparc()) {
                 _ = asm volatile ("clrb [%[addr]]"
                     :
@@ -114,6 +120,10 @@ const SpinlockTable = struct {
 };
 
 var spinlocks: SpinlockTable = SpinlockTable{};
+
+comptime {
+    if (builtin.object_format != .c) sync.exportAll();
+}
 
 // The following builtins do not respect the specified memory model and instead
 // uses seq_cst, the strongest one, for simplicity sake.

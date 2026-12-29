@@ -1,5 +1,5 @@
-//! 32-bit ARM without LLVM, in every mode of optimization, as A32 (ARMv6 and later) or Thumb-2
-//! (ARMv7 and later, microcontrollers too): zpm's optimizer (`sig_opt`) makes the machine code.
+//! 32-bit ARM without LLVM, in every mode of optimization, as A32 (ARMv6 and later), Thumb-2
+//! (ARMv7 and later, microcontrollers too) or the Thumb of ARMv6-M and ARMv8-M baseline: zpm's optimizer (`sig_opt`) makes the machine code.
 //! The translation to its form is ../opt.sig; here is what depends on the processor: ARM's
 //! calling conventions, how symbols are reached, inline assembly. There is no other way of
 //! generating code for this processor, so what cannot be translated is a compile error
@@ -35,6 +35,10 @@ const Allocator = std.mem.Allocator;
 
 const Cpu = struct {
     thumb: bool,
+    /// A microcontroller without Thumb-2.
+    thumb1: bool,
+    /// One of ARMv8-M baseline.
+    base8: bool,
     /// movw and movt.
     v7: bool,
     /// Exclusive loads and stores of less than 32 bits.
@@ -51,13 +55,17 @@ const Cpu = struct {
         const cpu = &target.cpu;
         const thumb = cpu.arch == .thumb or cpu.arch == .thumbeb;
         const v7 = cpu.has(.arm, .v7);
-        const single = cpu.hasAny(.arm, &.{ .vfp2sp, .vfp3d16sp, .vfp4d16sp, .fp_armv8d16sp });
+        const thumb1 = thumb and !v7;
+        const base8 = thumb1 and cpu.has(.arm, .v8m);
+        const single = !thumb1 and cpu.hasAny(.arm, &.{ .vfp2sp, .vfp3d16sp, .vfp4d16sp, .fp_armv8d16sp });
         const double = single and cpu.has(.arm, .fp64);
         return .{
             .thumb = thumb,
+            .thumb1 = thumb1,
+            .base8 = base8,
             .v7 = v7,
-            .narrow = v7 or cpu.has(.arm, .v6k),
-            .hdiv = cpu.has(.arm, if (thumb) .hwdiv else .hwdiv_arm),
+            .narrow = if (thumb1) base8 else v7 or cpu.has(.arm, .v6k),
+            .hdiv = if (thumb1) base8 else cpu.has(.arm, if (thumb) .hwdiv else .hwdiv_arm),
             .fpu = if (double) .double else if (single) .single else .none,
             .vfp3 = cpu.hasAny(.arm, &.{ .vfp3d16sp, .vfp4d16sp, .fp_armv8d16sp }),
             .fma = cpu.hasAny(.arm, &.{ .vfp4d16sp, .fp_armv8d16sp }),
@@ -67,6 +75,9 @@ const Cpu = struct {
             .mclass = cpu.has(.arm, .mclass),
         };
     }
+    fn isa(cpu: *const Cpu) as.Isa {
+        return .{ .thumb = cpu.thumb, .thumb1 = cpu.thumb1, .base8 = cpu.base8 };
+    }
 };
 
 /// What is in the way of any code for this processor or program; null: nothing.
@@ -74,8 +85,7 @@ fn missing(target: *const std.Target) ?[]const u8 {
     const cpu = &target.cpu;
     if (cpu.arch.endian() != .little) return "big-endian memory";
     if (!cpu.has(.arm, .v6)) return "a processor before ARMv6";
-    if ((cpu.arch == .thumb) and !cpu.has(.arm, .v7)) return "Thumb without the instructions of ARMv7 (Cortex-M0, M0+, M1 and M23)";
-    if (cpu.has(.arm, .no_unaligned_access)) return "memory accesses that all have to be aligned";
+    if (cpu.arch == .thumb and !cpu.has(.arm, .v7) and !cpu.has(.arm, .mclass)) return "Thumb on an ARMv6 that is no microcontroller (it has A32)";
     if (target.ofmt != .elf) return "an object format other than ELF";
     return null;
 }
@@ -116,13 +126,14 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
             .popcnt = true,
             // Those of floats need multiples of 4 even where others do not.
             .loose_float = false,
+            .strict = cpu.thumb1 or target.cpu.has(.arm, .no_unaligned_access),
         },
         .arch = .{ .arm = .{ .fpu = cpu.fpu } },
         .tail = arm32.tail,
-        .registers = if (cpu.fpu == .none) &soft_registers else &registers,
+        .registers = if (cpu.thumb1) &low_registers else if (cpu.fpu == .none) &soft_registers else &registers,
         .va_list = .{ .kind = .pointer, .max_align = 8 },
-        // Calls keep it.
-        .trace = .{ .loc = Loc.gp(10) },
+        // Calls keep it. (arm32_thumb1.sig knows that r6 has something in it at the start.)
+        .trace = .{ .loc = Loc.gp(if (cpu.thumb1) 6 else 10) },
     };
 }
 
@@ -534,6 +545,15 @@ const soft_registers: front.AsmRegisters = .{
     .soft = true,
 };
 
+/// Values are in r0 to r7 only there.
+const low_registers: front.AsmRegisters = .{
+    .find = findRegister,
+    .gp = &.{ 3, 2, 1, 0, 4, 5, 6 },
+    .memory = true,
+    .saves = true,
+    .soft = true,
+};
+
 // Machine code.
 
 const Job = struct {
@@ -572,8 +592,18 @@ const Job = struct {
         if (cpu.fpu != .double) for (std.enums.values(arm32.softfloat.Fn)) |x| {
             soft.syms[@backingInt(x)] = try b.number(.{ .name = softName(x) orelse continue });
         };
+        // What this processor has no instructions for: functions of lib/compiler_rt/arm_sync.sig.
+        var sync: arm32.Sync = undefined;
+        if (!cpu.narrow) for ([_][]const u8{ "1", "2", "4" }, 0..) |size, k| {
+            sync.swap[k] = try b.number(.{ .name = try arena.print("__sync_lock_test_and_set_{s}", .{size}) });
+            sync.fetchadd[k] = try b.number(.{ .name = try arena.print("__sync_fetch_and_add_{s}", .{size}) });
+            sync.cas[k] = try b.number(.{ .name = try arena.print("__sync_val_compare_and_swap_{s}", .{size}) });
+        };
         const conf: arm32.Config = .{
             .thumb = cpu.thumb,
+            .thumb1 = cpu.thumb1,
+            .base8 = cpu.base8,
+            .sync = if (cpu.narrow) null else &sync,
             .v7 = cpu.v7,
             .narrow_atomics = cpu.narrow,
             .hdiv = cpu.hdiv,
@@ -596,7 +626,7 @@ const Job = struct {
         };
         front.why = "the optimizer's own passes refused it";
         try opt.optimize(&f, &s, .{
-            .bytes = if (cpu.neon and cx.mod.optimize_mode != .small) 16 else 0,
+            .bytes = if (cpu.neon and !cx.can.strict and cx.mod.optimize_mode != .small) 16 else 0,
             .mul32 = true,
             .small = true,
             .masks = true,
@@ -607,13 +637,14 @@ const Job = struct {
             .flush = true,
         });
         try wholeEntries(&f, zcu, b.syms[0..b.nsym]);
+        if (cpu.thumb1 and !naked and losesHigh(&f)) return no("inline assembly that changes r8 to r11, on this processor, in a function that is not naked");
 
         const syms = b.syms[0..b.nsym];
         const texts = try arena.alloc(?text_asm.Code, syms.len);
         const sizes = try arena.alloc(u16, syms.len);
         const calls = try arena.alloc(u16, syms.len);
         // Only a function of nothing else can promise where its text is.
-        const aligned = !cpu.thumb or (naked and isAligned(cx, j.func.owner_nav));
+        const aligned = !cpu.thumb or (naked and (cpu.thumb1 or isAligned(cx, j.func.owner_nav)));
         for (syms, texts, sizes, calls) |x, *t, *size, *call| {
             t.* = null;
             size.* = reach(zcu, x).size(&cpu);
@@ -625,6 +656,8 @@ const Job = struct {
                 .v7 = cpu.v7,
                 .aligned = aligned,
                 .mclass = cpu.mclass,
+                .thumb1 = cpu.thumb1,
+                .base8 = cpu.base8,
             }, conf.frame);
             call.* = std.math.cast(u16, t.*.?.bytes.len) orelse return no("a very long text of inline assembly");
         }
@@ -635,8 +668,9 @@ const Job = struct {
         @memset(labels, none);
         var words: arm32.Words = .{
             .b = try arena.alloc(u8, room * 8),
-            .isa = .{ .thumb = cpu.thumb },
+            .isa = cpu.isa(),
             .labels = labels,
+            .long = if (cpu.thumb1) try arena.alloc(u8, room) else &.{},
             .starts = try arena.alloc(u32, room),
             .jumps = try arena.alloc(arm32.Words.Jump, room),
             .refs = try arena.alloc(arm32.Words.Ref, room),
@@ -644,6 +678,7 @@ const Job = struct {
             .each = sizes,
             .each_call = calls,
         };
+        @memset(words.long, 0);
         front.why = "an operation, a jump or a frame that the processor has no instructions for";
         try arm32.generate(&f, &s, conf, &words);
         front.why = "a far jump";
@@ -659,6 +694,18 @@ fn isAligned(cx: *const front.Ctx, nav: InternPool.Nav.Index) bool {
         .none => cx.mod.optimize_mode != .small,
         else => |x| x.compare(.gte, .@"4"),
     };
+}
+
+/// Thumb-1 code never has a value in r8 to r11, and does not save them; but who called it from
+/// elsewhere may have one there.
+fn losesHigh(f: *const ir.Func) bool {
+    for (f.rpo[0..f.nr]) |block| {
+        var v = f.blocks[block].first;
+        while (v != none) : (v = f.insts[v].next) {
+            if (f.insts[v].op == .call and f.call(v).gp_clobber & 0x0f00 != 0) return true;
+        }
+    }
+    return false;
 }
 
 /// ARM's names for the library's functions; null: it has none.
@@ -720,7 +767,7 @@ fn textOf(cx: *const front.Ctx, arena: Allocator, a: *const front.Assembly, o: t
                             // The optimizer keeps some for itself.
                             const frame: u8 = if (o.thumb) 7 else 11;
                             const last = if (r.ty == .f64) n + 1 else n;
-                            if (last >= 12 or (record and (n == frame or last == frame))) return no("that register for an operand of inline assembly");
+                            if (last >= @as(u8, if (o.thumb1) 8 else 12) or (record and (n == frame or last == frame))) return no("that register for an operand of inline assembly");
                             op.is = if (r.mem) .{ .mem = n } else .{ .reg = n };
                         },
                         .sse => {
@@ -739,7 +786,8 @@ fn textOf(cx: *const front.Ctx, arena: Allocator, a: *const front.Assembly, o: t
             }
         }
     }
-    const c = text_asm.assemble(arena, text.source, ops, o) catch |e| switch (e) {
+    // asm.sig takes long instructions where there are no short ones.
+    const c = if (o.thumb1) try assembled(cx, arena, text.source, ops, o) else text_asm.assemble(arena, text.source, ops, o) catch |e| switch (e) {
         error.OutOfMemory => |x| return x,
         error.Unsupported => try assembled(cx, arena, text.source, ops, o),
     };
@@ -757,7 +805,7 @@ fn textOf(cx: *const front.Ctx, arena: Allocator, a: *const front.Assembly, o: t
                 .d = @intCast(if (loc.kind == .sse) as.vec + loc.n else loc.n),
                 .a = @intCast(at.n),
                 .imm = off,
-            }, 0, .{ .thumb = o.thumb });
+            }, 0, .{ .thumb = o.thumb, .thumb1 = o.thumb1, .base8 = o.base8 });
             try stores.appendSlice(arena, x.b[0..x.n]);
         },
         else => {},
@@ -772,11 +820,11 @@ const operand_prefix = "__sig_operand_";
 
 /// What asm.sig does not know goes to zpm's assembler, which knows nearly all instructions.
 fn assembled(cx: *const front.Ctx, arena: Allocator, source: []const u8, ops: []const text_asm.Operand, o: text_asm.Options) Error!text_asm.Code {
-    if (!assembler.have) return no(text_asm.why);
+    if (!assembler.have) return no(if (o.thumb1) "inline assembly (this compiler was built without zpm's assembler)" else text_asm.why);
     // It would put the constant behind the text, into the way of the program.
     var lines = std.mem.splitAny(u8, source, "\n;");
     while (lines.next()) |line| {
-        if (std.ascii.findIgnoreCase(line, "ldr") != null and std.mem.findScalar(u8, line, '=') != null) return no(text_asm.why);
+        if (std.ascii.findIgnoreCase(line, "ldr") != null and std.mem.findScalar(u8, line, '=') != null) return no(if (o.thumb1) "'ldr =' in inline assembly" else text_asm.why);
     }
     const Operand = assembler.lib.inline_asm.Operand;
     const names = struct {
@@ -855,8 +903,16 @@ const How = enum {
     /// See `threadPair`: the address of the pair.
     thread_pair,
 
+    /// How many bytes the instructions take; in Thumb-1 it is one of `arm32.Words.Reach`.
     fn size(how: How, cpu: *const Cpu) u16 {
         const t = cpu.thumb;
+        if (cpu.thumb1) return switch (how) {
+            .absolute => arm32.Words.Reach.absolute,
+            .relative => arm32.Words.Reach.relative,
+            .table => arm32.Words.Reach.table,
+            // No microcontroller has a thread pointer. The optimizer refuses it.
+            .thread, .thread_table, .thread_pair => 0,
+        };
         return switch (how) {
             .absolute => if (cpu.v7) 8 else 12,
             .relative => if (!cpu.v7) 16 else if (t) 10 else 12,
@@ -924,6 +980,15 @@ const Holes = struct {
     }
 };
 
+/// The same in Thumb-1, where the instructions are done: `r` is the number behind them.
+fn behind(how: How, r: *const arm32.Words.Ref) ir.Error!Holes {
+    return switch (how) {
+        .absolute => .one(0, .abs, 0),
+        .relative => .one(0, .rel, @intCast(r.near)),
+        .table => .one(0, .table, @intCast(r.near)),
+        else => error.Unsupported,
+    };
+}
 /// Register `d` gets a symbol's address: `how.size` bytes. All but `absolute` may change r12.
 fn address(cpu: *const Cpu, how: How, b: []u8, d: u8) ir.Error!Holes {
     const r: u32 = d;
@@ -1083,7 +1148,9 @@ fn finish(cx: *const front.Ctx, cpu: *const Cpu, w: *arm32.Words, syms: []const 
                 .table, .thread_table, .thread_pair => if (r.m.imm != 0) return no("a distance from an address in the linker's table"),
                 .absolute, .relative, .thread => {},
             }
-            const h = try address(cpu, how, bytes, r.m.d);
+            // Those of Thumb read numbers that are not at multiples of 4.
+            if (cx.can.strict and cpu.thumb and !cpu.thumb1 and how != .absolute and how != .relative) return no("the linker's table in Thumb where memory accesses have to be aligned");
+            const h = if (cpu.thumb1) try behind(how, &r) else try address(cpu, how, bytes, r.m.d);
             const off = std.math.cast(i32, r.m.imm) orelse return no("a far address");
             for (h.h[0..h.n]) |k| try refs.append(gpa, .{ .at = r.at + k.at, .kind = k.kind, .addend = k.addend +% off, .target = try targetOf(gpa, x) });
         }
@@ -1126,20 +1193,29 @@ pub fn emitLazy(
     @memset(labels, none);
     var p: arm32.Words = .{
         .b = try arena.alloc(u8, 100 * (names.len + 1)),
-        .isa = .{ .thumb = cpu.thumb },
+        .isa = cpu.isa(),
         .labels = labels,
+        .long = try arena.alloc(u8, 2 * names.len + 1),
         .starts = try arena.alloc(u32, 25 * (names.len + 1)),
         .jumps = try arena.alloc(arm32.Words.Jump, 2 * names.len + 1),
         .refs = try arena.alloc(arm32.Words.Ref, names.len + 1),
         .sym_bytes = how.size(&cpu),
     };
-    table(pt, ty, names, &cpu, &p) catch |e| switch (e) {
-        error.NoSpace => unreachable, // more than enough above
-        else => |x| return x,
-    };
+    @memset(p.long, 0);
+    while (true) {
+        p.restart();
+        table(pt, ty, names, &cpu, &p) catch |e| switch (e) {
+            error.NoSpace => unreachable, // more than enough above
+            else => |x| return x,
+        };
+        // In Thumb-1 again until all jumps are long enough.
+        if (p.settled() catch return error.Unsupported) break;
+    }
+    p.finish() catch return error.Unsupported;
+    if (p.losesLr()) return error.Unsupported;
     var refs: std.ArrayList(Mir.Ref) = .empty;
     for (p.refs[0..p.nr]) |r| {
-        const h = address(&cpu, how, p.b[r.at..p.n], r.m.d) catch return error.Unsupported;
+        const h = (if (cpu.thumb1) behind(how, &r) else address(&cpu, how, p.b[r.at..p.n], r.m.d)) catch return error.Unsupported;
         for (h.h[0..h.n]) |k| try refs.append(arena, .{
             .at = r.at + k.at,
             .kind = k.kind,
@@ -1173,10 +1249,10 @@ fn table(pt: Zcu.PerThread, ty: Type, names: anytype, cpu: *const Cpu, p: *arm32
     }
     // Not reached: the caller has made sure that there is a name.
     try p.inst(.{ .op = .udf });
-    return p.finish();
 }
 /// Register `d` gets a number.
 fn number(cpu: *const Cpu, p: *arm32.Words, d: u8, x: u32) ir.Error!void {
+    if (cpu.thumb1) return p.inst(if (x < 256) .{ .op = .mov, .s = true, .d = d, .imm = x } else .{ .op = .lit, .d = d, .imm = x });
     if (as.fits(x, cpu.thumb)) return p.inst(.{ .op = .mov, .d = d, .imm = x });
     if (cpu.v7) {
         try p.inst(.{ .op = .movw, .d = d, .imm = x & 0xffff });

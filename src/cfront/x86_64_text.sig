@@ -38,6 +38,16 @@ const Text = struct {
         if (t.m.format == .coff) try t.m.print(fmt, args);
     }
 
+    pub fn guardBegin(t: *Text) Error!void {
+        const x = t.l.pads orelse return error.Unsupported;
+        return x.mark(t.m, t.number, false);
+    }
+    pub fn guardEnd(t: *Text, action: u32, pad: ir.B) Error!void {
+        const x = t.l.pads orelse return error.Unsupported;
+        try x.mark(t.m, t.number, true);
+        return x.calls.append(t.m.gpa, .{ action, pad });
+    }
+
     /// The frame is found from rbp when rsp says nothing.
     fn byFrame(t: *const Text) bool {
         return t.dynamic or t.frame.realign != 0;
@@ -537,9 +547,7 @@ pub const Around = struct {
         const m = l.m;
         const g = l.g;
         const name = try m.quoted(g.link);
-        if (g.selectany and m.format == .coff) {
-            try m.print("\t.section .text${s},\"xr\",discard,{s}\n", .{ g.link, name });
-        } else try m.section(g.section orelse "", .text, m.o.function_sections, g.link);
+        try enter(l, name);
         const x: Around = .{ .name = name, .first = try m.localLabel("func_begin"), .last = try m.localLabel("func_end") };
         const al: u32 = @max(g.alignment, @as(u32, if (!machine.isX86(m.arch)) 4 else if (m.o.small) 1 else 16));
         // Between functions only what fills the gap: `.p2align` of a code section uses nops.
@@ -555,14 +563,34 @@ pub const Around = struct {
         if (m.arch == .thumb) try m.print("\t.thumb_func\n", .{});
         try m.print("{s}:\n{s}:\n", .{ name, x.first });
         if (m.hasSeh()) try m.print("\t.seh_proc {s}\n", .{name}) else if (m.hasCfi()) try m.print("\t.cfi_startproc\n", .{});
+        if (l.pads) |p| {
+            p.first = x.first;
+            p.last = x.last;
+            try m.print("{s}", .{p.head});
+        }
         return x;
+    }
+    /// The section of the function.
+    fn enter(l: *Lower, name: []const u8) Error!void {
+        const m = l.m;
+        const g = l.g;
+        if (g.selectany and m.format == .coff) {
+            try m.print("\t.section .text${s},\"xr\",discard,{s}\n", .{ g.link, name });
+        } else try m.section(g.section orelse "", .text, m.o.function_sections, g.link);
     }
     pub fn end(x: Around, l: *Lower) Error!void {
         const m = l.m;
+        if (l.pads) |p| if (m.format == .coff) {
+            // The table follows what the unwinder knows of the function.
+            try m.print("\t.seh_handlerdata\n", .{});
+            try p.table(p.ctx, p);
+            try enter(l, x.name);
+        };
         if (m.hasSeh()) try m.print("\t.seh_endproc\n", .{}) else if (m.hasCfi()) try m.print("\t.cfi_endproc\n", .{});
         try m.print("{s}:\n", .{x.last});
         if (m.format == .elf) try m.print("\t.size {s}, {s}-{s}\n", .{ x.name, x.last, x.name });
         if (m.o.debug_lines) try m.ranges.append(m.gpa, .{ .name = l.g.name, .start = x.first, .end = x.last, .external = !l.g.isLocal() });
+        if (l.pads) |p| if (m.format != .coff) try p.table(p.ctx, p);
     }
 };
 

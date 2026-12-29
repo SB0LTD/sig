@@ -538,15 +538,16 @@ fn find(name: []const u8) ?u32 {
     if (n > 31) return null;
     return if (float) ir.Loc.sse(n) else ir.Loc.gp(n);
 }
-fn names(comptime form: []const u8) [32][]const u8 {
+fn regNames(comptime form: []const u8) [32][]const u8 {
     comptime {
+        @setEvalBranchQuota(100_000);
         var r: [32][]const u8 = undefined;
         for (&r, 0..) |*o, n| o.* = std.fmt.comptimePrint(form, .{n});
         return r;
     }
 }
-const gp_names = names("${d}");
-const fp_names = names("$f{d}");
+const gp_names = regNames("${d}");
+const fp_names = regNames("$f{d}");
 fn nameOf(loc: u32) []const u8 {
     const l: ir.Loc = @bitCast(loc);
     return if (l.kind == .sse) fp_names[l.n] else gp_names[l.n];

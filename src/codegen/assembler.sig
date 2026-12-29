@@ -72,6 +72,7 @@ pub fn targetOf(target: *const std.Target) ?lib.Target {
             .macho => .macho,
             else => return null,
         },
+        .thumb = if (!target.cpu.arch.isArm() or target.cpu.hasAny(.arm, &.{ .v7, .thumb2 })) .all else if (target.cpu.has(.arm, .v8m)) .v8m_base else .v6,
         .release6 = target.cpu.arch.isMipsR6() or target.cpu.hasAny(.mips, &.{ .mips32r6, .mips64r6 }),
     };
 }

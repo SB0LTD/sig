@@ -78,11 +78,34 @@ dynamic: bool = false,
 /// Registers that blobs and calls with another convention write.
 touched_gp: u32 = 0,
 touched_sse: u32 = 0,
+/// Of a C++ function that an exception may leave or be caught in.
+pads: ?*Pads = null,
 /// Windows on x86 and hidden pointers of System V there: bytes of arguments that `ret` takes off.
 pops: u32 = 0,
 trap_block: B = none,
 
 pub const Source = struct { file: aro.Source.Id, line: u32 };
+/// What the printers note for the tables of the unwinder, which cpp.sig has written.
+pub const Pads = struct {
+    /// Lines behind `.cfi_startproc` or `.seh_proc`.
+    head: []const u8,
+    /// Of the calls an exception may leave: action and landing pad, in the order of the code.
+    calls: std.ArrayList([2]u32) = .empty,
+    /// What the labels of the function are called.
+    number: u32 = 0,
+    first: []const u8 = "",
+    last: []const u8 = "",
+    ctx: *anyopaque,
+    table: *const fn (ctx: *anyopaque, pads: *const Pads) Module.Error!void,
+
+    /// The label before a call, or behind it.
+    pub fn mark(x: *Pads, m: *Module, number: u32, behind: bool) Module.Error!void {
+        x.number = number;
+        // Windows takes a return address with the end of a function behind it for one in there.
+        if (behind and m.format == .coff) try m.print("\tnop\n", .{});
+        try m.print("{s}G{c}{d}_{d}:\n", .{ if (m.format == .macho) "L" else ".L", @as(u8, if (behind) 'E' else 'B'), number, x.calls.items.len });
+    }
+};
 const Exit = struct { block: B, depth: usize };
 const Local = union(enum) {
     slot: u32,
@@ -1379,7 +1402,8 @@ fn callManyFloats(l: *Lower, sym: u32, tgt: V, r: *const cabi.Pass, rt: cabi.Typ
     const t = try l.temp(32, 16);
     var o = o0;
     if (!wide) {
-        // Another function gives r4 back.
+        // Another function gives r4 back; nothing else may be in it.
+        o.gp |= 1 << 4;
         try list.append(l.arena, .{ try l.addr(t), Loc.gp(4) });
         try text.print(l.arena, "\tvstmia r4, {{d0-d{d}}}\n", .{(rt.size + 7) / 8 - 1});
         _ = try l.blob(text.items, list.items, o);
