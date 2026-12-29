@@ -7,6 +7,7 @@ set -euo pipefail
 FORMS=(dynamic archive object)
 if [[ "${1:-}" == run && $# == 2 ]]; then
   cd "$2"
+  chmod +x ./*-Debug ./*-ReleaseFast # artifacts of GitHub lose this
   status=0 count=0
   one() {
     local code=0
