@@ -255,7 +255,7 @@ pub fn finish(
         .dos_stub = &@import("../Coff.sig").msdos_stub,
     };
     link_options.pdb_path = try Pdb.imagePath(base, options, arena);
-    if (!is_dll) link_options.stack_reserve = options.stack_size orelse 16 * 1024 * 1024;
+    if (!is_dll) link_options.stack_reserve = options.stack_size orelse (16 * 1024 * 1024);
     if (comp.version) |version| {
         link_options.version_major = std.math.cast(u16, version.major) orelse
             return diags.fail("the version of a Windows image has 16-bit parts", .{});

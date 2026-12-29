@@ -1479,7 +1479,11 @@ pub const Build = struct {
                     .@"extern" => |x| x.owner_nav,
                     else => break :known,
                 };
-                if (cg.arch == .bpf) try Bpf.check(cg, nav, &cv);
+                if (cg.arch == .bpf) {
+                    var cv: Conv = undefined;
+                    try b.convention(info, &.{}, true, &cv);
+                    try Bpf.check(cg, nav, &cv);
+                }
                 const s = try b.symbol(.{ .nav = nav }, 0);
                 sym = b.f.insts[s].aux;
                 b.f.remove(s);

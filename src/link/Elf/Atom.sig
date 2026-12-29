@@ -2201,15 +2201,15 @@ const riscv = struct {
     }
 
     /// Relocations are sorted by offset.
-    fn findHi20(relocs: []const elf.Elf64.Rela, offset: i64) ?elf.Elf64.Rela {
-        const wanted = math.cast(u64, offset) orelse return null;
+    fn findHi20(list: []const elf.Elf64.Rela, at: i64) ?elf.Elf64.Rela {
+        const wanted = math.cast(u64, at) orelse return null;
         var low: usize = 0;
-        var high = relocs.len;
+        var high = list.len;
         while (low < high) {
             const middle = (low + high) / 2;
-            if (relocs[middle].offset < wanted) low = middle + 1 else high = middle;
+            if (list[middle].offset < wanted) low = middle + 1 else high = middle;
         }
-        for (relocs[low..]) |rel| {
+        for (list[low..]) |rel| {
             if (rel.offset != wanted) return null;
             if (more.isHi20(@fromBackingInt(@intCast(rel.info.type)))) return rel;
         }

@@ -19,7 +19,7 @@ comptime {
 
     // `stat` and its relatives were not in the shared library until glibc 2.33.
     if (version.order(.{ .major = 2, .minor = 33, .patch = 0 }) == .lt) {
-        inline for (.{ "", "64" }) |suffix| {
+        for (.{ "", "64" }) |suffix| {
             const f = Stat(suffix);
             symbol(&f.stat, "stat" ++ suffix, .weak);
             symbol(&f.fstat, "fstat" ++ suffix, .weak);
