@@ -51,6 +51,15 @@ fn collectRoots(gpa: Allocator, roots: *std.ArrayList(*Atom), objects: []const F
         }
     }
 
+    // The compiler only generates what is used, so nothing of the `ZigObject` is ever pruned. What it
+    // refers to in other objects has to stay with it.
+    if (macho_file.getZigObject()) |zo| {
+        for (zo.getAtoms()) |atom_index| {
+            const atom = zo.getAtom(atom_index) orelse continue;
+            if (markAtom(atom)) try roots.append(gpa, atom);
+        }
+    }
+
     if (macho_file.getInternalObject()) |obj| {
         for (obj.force_undefined.items) |sym_index| {
             const ref = obj.getSymbolRef(sym_index, macho_file);
