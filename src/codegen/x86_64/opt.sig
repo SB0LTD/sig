@@ -46,6 +46,7 @@ fn context(cg: *CodeGen, call_info: *const CodeGen.CallMCValues) front.Ctx {
             .half = true,
         },
         .arch = .{ .x86_64 = .{ .cg = cg, .own = call_info } },
+        .tail = ir.Loc.gp(opt.regalloc.scratch_gp),
         .trace = .{ .loc = ir.Loc.gp(traceReg().enc()), .back = true },
         .va_list = .{ .kind = if (cg.target.os.tag == .windows or cg.target.os.tag == .uefi) .pointer else .x86_64_sysv },
     };
@@ -458,7 +459,7 @@ const Sink = struct {
                     .nav => |x| .{ .nav = x },
                     .uav => |x| .{ .uav = x },
                     .lazy => |x| .{ .lazy_sym = .{ .kind = .const_data, .ty = x } },
-                    .name, .tls, .lazy_code, .breakpoint, .assembly => return error.Unsupported,
+                    .name, .tls, .lazy_code, .breakpoint, .assembly, .cas16 => return error.Unsupported,
                 },
                 .mod = .{ .rm = .{ .size = .qword } },
             }),
@@ -519,6 +520,7 @@ const Sink = struct {
                 .tls => |x| try cg.asmRegisterMemory(.{ ._, .lea }, .rax, .{ .base = .{ .nav = x }, .mod = .{ .rm = .{ .size = .qword } } }),
                 .lazy_code => |x| try cg.asmImmediate(.{ ._, .call }, .{ .lazy_sym = .{ .kind = .code, .ty = x } }),
                 .breakpoint => try cg.asmOpOnly(.{ ._3, .int }),
+                .cas16 => try cg.asmMemory(.{ .@"lock _16b", .cmpxchg }, .{ .base = .{ .reg = .rdi }, .mod = .{ .rm = .{ .size = .xword } } }),
                 .uav, .lazy, .assembly => return error.Unsupported,
             },
             .call_reg => try cg.asmRegister(.{ ._, .call }, r(m.a, .i64)),
@@ -536,7 +538,22 @@ const Sink = struct {
                 }
                 try cg.asmRegister(.{ ._, .pop }, .rbp);
                 try cg.asmPseudoRegisterImmediate(.pseudo_cfi_def_cfa_ri_s, .rsp, .s(8));
-                try cg.asmOpOnly(.{ ._, .ret });
+                switch (m.imm) {
+                    0 => try cg.asmOpOnly(.{ ._, .ret }),
+                    1 => {
+                        // Through a register: an address is found in every kind of file.
+                        const to = r(opt.regalloc.scratch_gp, .i64);
+                        try cg.asmRegisterMemory(.{ ._, .lea }, to, .{
+                            .base = .{ .nav = switch (s.syms[m.aux]) {
+                                .nav => |x| x,
+                                else => return error.Unsupported,
+                            } },
+                            .mod = .{ .rm = .{ .size = .qword } },
+                        });
+                        try cg.asmRegister(.{ ._mp, .j }, to);
+                    },
+                    else => try cg.asmRegister(.{ ._mp, .j }, r(m.a, .i64)),
+                }
                 // Code of other blocks may follow: the frame is there again.
                 try cg.asmPseudoRegisterImmediate(.pseudo_cfi_def_cfa_ri_s, .rbp, .s(16));
             },
