@@ -1101,6 +1101,28 @@ pub const Build = struct {
         _ = try b.keep(&.{ try b.con(.i64, @bitCast(@as(u64, @truncate(w)))), try b.con(.i64, @bitCast(@as(u64, @truncate(w >> 64)))) });
     }
     fn simple(b: *Build, val: Value, t: Ty) Error!void {
+        const zcu = b.cg.pt.zcu;
+        // More than an address has: `lowerValue` has no number for these.
+        if (t.size() == 8 and b.ptr == .i32) {
+            if (val.isUndef(zcu)) {
+                _ = try b.keep(&.{try b.con(t, 0)});
+                return;
+            }
+            const x: u64 = if (t == .f64) @bitCast(val.toFloat(f64, zcu)) else x: {
+                const ty = val.typeOf(zcu);
+                if (!ty.isAbiInt(zcu)) {
+                    if (b.cg.target.cpu.arch.endian() != .little or ty.abiSize(zcu) != 8) return no("constant");
+                    var bytes: [8]u8 = undefined;
+                    val.writeToMemory(zcu, &bytes) catch return no("constant");
+                    break :x std.mem.readInt(u64, &bytes, .little);
+                }
+                var space: Value.BigIntSpace = undefined;
+                const y = val.toBigInt(&space, zcu);
+                break :x if (y.positive) y.toInt(u64) catch return no("constant") else @bitCast(y.toInt(i64) catch return no("constant"));
+            };
+            _ = try b.keep(&.{try b.con(t, @bitCast(x))});
+            return;
+        }
         switch (try codegen.lowerValue(b.cg.pt, val, b.cg.target)) {
             .immediate => |x| _ = try b.keep(&.{try b.con(t, @bitCast(x))}),
             .undef => _ = try b.keep(&.{try b.con(t, 0)}),
