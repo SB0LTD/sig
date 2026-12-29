@@ -15,7 +15,6 @@ comptime {
 test "thingy" {}
 
 test thingy {
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     if (thingy(1, 2) != 3) unreachable;
 }

@@ -6,7 +6,6 @@ const assert = std.safety.assert;
 
 test "@splat array" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const Foo = struct { x: u8 };
@@ -35,7 +34,6 @@ test "@splat array" {
 
 test "@splat array with sentinel" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
@@ -58,7 +56,6 @@ test "@splat array with sentinel" {
 
 test "@splat zero-length array" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
@@ -94,7 +91,6 @@ test "splat with an error union or optional result type" {
 
 test "read/write through global variable array of struct fields initialized via splat" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
@@ -115,9 +111,7 @@ test "read/write through global variable array of struct fields initialized via 
 
 test "vector @splat" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
     const S = struct {
         fn doTheTest() !void {
             // Splats with multiple-of-8 bit types that fill a 128bit vector.
@@ -157,9 +151,7 @@ test "vector @splat" {
 
 test "vector @splat (f80, f128)" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest; // SPIR-V does not have f80 or f128.
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     const S = struct {
         fn doTheTest() !void {
@@ -209,9 +201,7 @@ test "scalar @splat" {
 
 test "vector @splat of a u1 known to be zero" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
     const S = struct {
         fn doTheTest(x: u1, d: u1) !void {
             const vec: @Vector(8, u1) = @splat(x % (d | 1));

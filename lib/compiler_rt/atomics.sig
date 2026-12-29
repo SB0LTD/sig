@@ -6,6 +6,7 @@ const std = @import("std");
 
 const compiler_rt = @import("../compiler_rt.sig");
 const symbol = compiler_rt.symbol;
+const pair = @import("arm_atomics.sig");
 
 // This parameter is true iff the target architecture supports the bare minimum
 // to implement the atomic load/store intrinsics.
@@ -575,73 +576,73 @@ comptime {
         symbol(&__atomic_fetch_add_1, "__atomic_fetch_add_1");
         symbol(&__atomic_fetch_add_2, "__atomic_fetch_add_2");
         symbol(&__atomic_fetch_add_4, "__atomic_fetch_add_4");
-        symbol(&__atomic_fetch_add_8, "__atomic_fetch_add_8");
+        symbol(if (pair.have) pair.update(.add) else &__atomic_fetch_add_8, "__atomic_fetch_add_8");
         symbol(&__atomic_fetch_add_16, "__atomic_fetch_add_16");
 
         symbol(&__atomic_fetch_sub_1, "__atomic_fetch_sub_1");
         symbol(&__atomic_fetch_sub_2, "__atomic_fetch_sub_2");
         symbol(&__atomic_fetch_sub_4, "__atomic_fetch_sub_4");
-        symbol(&__atomic_fetch_sub_8, "__atomic_fetch_sub_8");
+        symbol(if (pair.have) pair.update(.sub) else &__atomic_fetch_sub_8, "__atomic_fetch_sub_8");
         symbol(&__atomic_fetch_sub_16, "__atomic_fetch_sub_16");
 
         symbol(&__atomic_fetch_and_1, "__atomic_fetch_and_1");
         symbol(&__atomic_fetch_and_2, "__atomic_fetch_and_2");
         symbol(&__atomic_fetch_and_4, "__atomic_fetch_and_4");
-        symbol(&__atomic_fetch_and_8, "__atomic_fetch_and_8");
+        symbol(if (pair.have) pair.update(.@"and") else &__atomic_fetch_and_8, "__atomic_fetch_and_8");
         symbol(&__atomic_fetch_and_16, "__atomic_fetch_and_16");
 
         symbol(&__atomic_fetch_or_1, "__atomic_fetch_or_1");
         symbol(&__atomic_fetch_or_2, "__atomic_fetch_or_2");
         symbol(&__atomic_fetch_or_4, "__atomic_fetch_or_4");
-        symbol(&__atomic_fetch_or_8, "__atomic_fetch_or_8");
+        symbol(if (pair.have) pair.update(.@"or") else &__atomic_fetch_or_8, "__atomic_fetch_or_8");
         symbol(&__atomic_fetch_or_16, "__atomic_fetch_or_16");
 
         symbol(&__atomic_fetch_xor_1, "__atomic_fetch_xor_1");
         symbol(&__atomic_fetch_xor_2, "__atomic_fetch_xor_2");
         symbol(&__atomic_fetch_xor_4, "__atomic_fetch_xor_4");
-        symbol(&__atomic_fetch_xor_8, "__atomic_fetch_xor_8");
+        symbol(if (pair.have) pair.update(.xor) else &__atomic_fetch_xor_8, "__atomic_fetch_xor_8");
         symbol(&__atomic_fetch_xor_16, "__atomic_fetch_xor_16");
 
         symbol(&__atomic_fetch_nand_1, "__atomic_fetch_nand_1");
         symbol(&__atomic_fetch_nand_2, "__atomic_fetch_nand_2");
         symbol(&__atomic_fetch_nand_4, "__atomic_fetch_nand_4");
-        symbol(&__atomic_fetch_nand_8, "__atomic_fetch_nand_8");
+        symbol(if (pair.have) pair.update(.nand) else &__atomic_fetch_nand_8, "__atomic_fetch_nand_8");
         symbol(&__atomic_fetch_nand_16, "__atomic_fetch_nand_16");
 
         symbol(&__atomic_fetch_umax_1, "__atomic_fetch_umax_1");
         symbol(&__atomic_fetch_umax_2, "__atomic_fetch_umax_2");
         symbol(&__atomic_fetch_umax_4, "__atomic_fetch_umax_4");
-        symbol(&__atomic_fetch_umax_8, "__atomic_fetch_umax_8");
+        symbol(if (pair.have) pair.update(.umax) else &__atomic_fetch_umax_8, "__atomic_fetch_umax_8");
         symbol(&__atomic_fetch_umax_16, "__atomic_fetch_umax_16");
 
         symbol(&__atomic_fetch_umin_1, "__atomic_fetch_umin_1");
         symbol(&__atomic_fetch_umin_2, "__atomic_fetch_umin_2");
         symbol(&__atomic_fetch_umin_4, "__atomic_fetch_umin_4");
-        symbol(&__atomic_fetch_umin_8, "__atomic_fetch_umin_8");
+        symbol(if (pair.have) pair.update(.umin) else &__atomic_fetch_umin_8, "__atomic_fetch_umin_8");
         symbol(&__atomic_fetch_umin_16, "__atomic_fetch_umin_16");
 
         symbol(&__atomic_load_1, "__atomic_load_1");
         symbol(&__atomic_load_2, "__atomic_load_2");
         symbol(&__atomic_load_4, "__atomic_load_4");
-        symbol(&__atomic_load_8, "__atomic_load_8");
+        symbol(if (pair.have) &pair.load else &__atomic_load_8, "__atomic_load_8");
         symbol(&__atomic_load_16, "__atomic_load_16");
 
         symbol(&__atomic_store_1, "__atomic_store_1");
         symbol(&__atomic_store_2, "__atomic_store_2");
         symbol(&__atomic_store_4, "__atomic_store_4");
-        symbol(&__atomic_store_8, "__atomic_store_8");
+        symbol(if (pair.have) &pair.store else &__atomic_store_8, "__atomic_store_8");
         symbol(&__atomic_store_16, "__atomic_store_16");
 
         symbol(&__atomic_exchange_1, "__atomic_exchange_1");
         symbol(&__atomic_exchange_2, "__atomic_exchange_2");
         symbol(&__atomic_exchange_4, "__atomic_exchange_4");
-        symbol(&__atomic_exchange_8, "__atomic_exchange_8");
+        symbol(if (pair.have) pair.update(.exchange) else &__atomic_exchange_8, "__atomic_exchange_8");
         symbol(&__atomic_exchange_16, "__atomic_exchange_16");
 
         symbol(&__atomic_compare_exchange_1, "__atomic_compare_exchange_1");
         symbol(&__atomic_compare_exchange_2, "__atomic_compare_exchange_2");
         symbol(&__atomic_compare_exchange_4, "__atomic_compare_exchange_4");
-        symbol(&__atomic_compare_exchange_8, "__atomic_compare_exchange_8");
+        symbol(if (pair.have) &pair.compareExchange else &__atomic_compare_exchange_8, "__atomic_compare_exchange_8");
         symbol(&__atomic_compare_exchange_16, "__atomic_compare_exchange_16");
     }
 }

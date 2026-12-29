@@ -140,6 +140,10 @@ fn emitAll(
     if (Zcu.have_optimizer) if (mir.code) |*c| {
         const start = w.end;
         try c.emit(lf, pt, atom_index, w);
+        for (c.points) |at| @import("../coverage.sig").add(zcu, func.owner_nav, at) catch |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            error.TooManyPoints => return zcu.codegenFail(func.owner_nav, "too much code for the counters of the fuzzer", .{}),
+        };
         // The function's own variables stand before what is inlined in it.
         switch (debug_output) {
             .dwarf => |dw| c.describe(dw, zcu.typeToFunc(.fromInterned(func.ty)).?.is_var_args) catch |err| switch (err) {

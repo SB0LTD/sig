@@ -12,7 +12,6 @@ const supports_128_bit_atomics = switch (builtin.cpu.arch) {
 
 test "cmpxchg" {
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testCmpxchg();
@@ -38,9 +37,7 @@ fn testCmpxchg() !void {
 
 test "atomicrmw and atomicload" {
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     var data: u8 = 200;
     try testAtomicRmw(&data);
@@ -66,9 +63,7 @@ fn testAtomicLoad(ptr: *u8) !void {
 
 test "cmpxchg with ptr" {
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     var data1: i32 = 1234;
     var data2: i32 = 5678;
@@ -91,7 +86,6 @@ test "cmpxchg with ptr" {
 
 test "cmpxchg with ignored result" {
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     var x: i32 = 1234;
@@ -107,7 +101,6 @@ test "128-bit cmpxchg" {
 
     if (builtin.sig_backend == .stage2_wasm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
 
     try test_u128_cmpxchg();
     try comptime test_u128_cmpxchg();
@@ -141,7 +134,6 @@ var a_global_variable = @as(u32, 1234);
 
 test "cmpxchg on a global variable" {
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     _ = @cmpxchgStrong(u32, &a_global_variable, 1234, 42, .acquire, .monotonic);
@@ -150,9 +142,7 @@ test "cmpxchg on a global variable" {
 
 test "atomic load and rmw with enum" {
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest; // TODO
 
     const Value = enum(u8) { a, b, c };
     var x = Value.a;
@@ -167,7 +157,6 @@ test "atomic load and rmw with enum" {
 
 test "atomic store" {
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try comptime testAtomicStore();
@@ -185,9 +174,7 @@ fn testAtomicStore() !void {
 test "atomicrmw with floats" {
     if (builtin.sig_backend == .stage2_wasm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest; // TODO
 
     try testAtomicRmwFloat();
     try comptime testAtomicRmwFloat();
@@ -210,9 +197,7 @@ fn testAtomicRmwFloat() !void {
 
 test "atomicrmw with ints" {
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     try testAtomicRmwInts();
     try comptime testAtomicRmwInts();
@@ -351,9 +336,7 @@ fn testAtomicRmwInt128(comptime signedness: std.builtin.Signedness) !void {
 
 test "atomics with different types" {
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     try testAtomicsWithType(bool, true, false);
 
@@ -405,7 +388,6 @@ fn testAtomicsWithBitpackStruct(comptime T: type, a: T, b: T) !void {
 
 test "return @atomicStore, using it as a void value" {
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {

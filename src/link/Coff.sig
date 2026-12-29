@@ -1827,6 +1827,8 @@ fn create(
     });
     coff.base.file = file;
     try coff.mf.map(comp.gpa, io, file);
+    // An image that is written in place is updated later.
+    coff.mf.compacts = !coff.isImage() and !comp.config.incremental and !options.enable_link_snapshots;
 
     {
         const strings = std.enums.values(String);
@@ -3482,7 +3484,8 @@ fn flushSymbolTableEntry(coff: *Coff, index: u32) !void {
         const new_num_symbols = old_num_symbols + 1 + num_aux_symbols;
         coff.targetStore(&coff.headerPtr().number_of_symbols, new_num_symbols);
 
-        try coff.symbol_table.ni.resizeLeaf(gpa, &coff.mf, new_num_symbols * std.coff.Symbol.sizeOf());
+        // With room for more: what follows moves each time this grows. `flush` takes the rest away.
+        try coff.symbol_table.ni.ensureMinimumSize(gpa, &coff.mf, new_num_symbols * std.coff.Symbol.sizeOf());
 
         sti.* = .wrap(old_num_symbols);
         si.flushSymbolTableIndex(coff);
@@ -4070,7 +4073,9 @@ fn addRelocAssumeCapacity(
                     coff.targetStore(&aux_ptr.number_of_relocations, header_number);
 
                 if (section.relocation_table_ni.unwrap()) |relocation_table_ni| {
-                    try relocation_table_ni.resizeLeaf(gpa, &coff.mf, new_size);
+                    // With room for more: the tables of several sections grow in turns, and each
+                    // time one cannot grow in place it leaves a hole behind.
+                    try relocation_table_ni.ensureMinimumSize(gpa, &coff.mf, new_size);
                 } else {
                     section.relocation_table_ni = .wrap(try coff.sectionParent().addFloatingChild(gpa, &coff.mf, .{
                         .size = new_size,
@@ -5793,8 +5798,8 @@ fn updateNavInner(coff: *Coff, pt: Zcu.PerThread, nav_index: InternPool.Nav.Inde
     }
 
     if (nav.resolved.?.@"linksection".unwrap()) |_| {
-        try ni.resizeLeaf(gpa, &coff.mf, si.get(coff).extra.size);
-    }
+        try ni.resizeLeaf(gpa, &coff.mf, ni.alignment(&coff.mf).forward(si.get(coff).extra.size));
+    } else try coff.mf.trim(gpa, ni, si.get(coff).size(coff));
 
     // The NAV's node is done---now generate any UAVs or lazy code/data which the NAV needs.
     try coff.genPending(pt);
@@ -5939,6 +5944,7 @@ fn updateFuncInner(
     si.get(coff).setSize(coff, @intCast(nw.interface.end));
     if (debug_output == .code_view) try coff.code_view.?.finishFunc(zcu, func_index, nw.interface.end);
     try si.applyLocationRelocs(coff);
+    try coff.trimCode(ni, si.get(coff).size(coff));
 
     // The NAV's node is done---now generate any UAVs or lazy code/data which the NAV needs.
     try coff.genPending(pt);
@@ -6204,6 +6210,7 @@ pub fn flush(
         };
     }
     while (try coff.idle()) {}
+    if (coff.mf.compacts) try coff.compact();
 
     if (coff.isImage()) {
         try coff.reportUndefs();
@@ -6256,7 +6263,8 @@ fn finishImage(coff: *Coff, image: *Image) link.Error!void {
             try image.addImport(comp, name.toSlice(coff), lib_name.toSlice(coff), sym.flags.type == .code);
         },
     };
-    const object = if (has_code) try gpa.dupe(u8, coff.mf.memory_map.memory) else null;
+    _, const object_size = Node.known.file.location(&coff.mf).resolve(&coff.mf);
+    const object = if (has_code) try gpa.dupe(u8, coff.mf.memory_map.memory[0..@intCast(object_size)]) else null;
     defer if (object) |bytes| gpa.free(bytes);
     // The image takes the place of the object in the file, with another size.
     coff.mf.unmap();
@@ -6966,6 +6974,7 @@ fn genUav(
 
     si.get(coff).setSize(coff, @intCast(nw.interface.end));
     try si.applyLocationRelocs(coff);
+    try coff.mf.trim(gpa, ni, si.get(coff).size(coff));
 }
 
 fn aliasGlobal(coff: *Coff, gmi: Node.GlobalMapIndex, alias_si: Symbol.Index) !void {
@@ -7624,24 +7633,40 @@ fn genLazyInner(coff: *Coff, pt: Zcu.PerThread, lmr: Node.LazyMapRef) !void {
     const lazy = lmr.lazySymbol(coff);
     const si = lmr.symbol(coff);
     const ni = ni: {
-        const sym = si.get(coff);
-        switch (sym.ni) {
+        switch (si.get(coff).ni) {
             .none => {
+                // Next to the other functions and constants. In the section itself they would stand
+                // in the way of the node with all of those, which then moves whenever it grows.
+                const sec_si = (try coff.objectSectionMapIndex(
+                    switch (lazy.kind) {
+                        .code => .@".text",
+                        .const_data => .@".rdata",
+                    },
+                    coff.mf.flags.block_size,
+                    switch (lazy.kind) {
+                        .code => .{ .read = true, .execute = true },
+                        .const_data => .{ .read = true, .initialized = true },
+                    },
+                )).symbol(coff);
                 try coff.nodes.ensureUnusedCapacity(gpa, 1);
-                const sec_si: Symbol.Index = switch (lazy.kind) {
-                    .code => .text,
-                    .const_data => .rdata,
-                };
-                const ni = try sec_si.node(coff).addFloatingChild(gpa, &coff.mf, .{ .moved = true });
+                const ni = try sec_si.node(coff).addFloatingChild(gpa, &coff.mf, .{
+                    .alignment = switch (lazy.kind) {
+                        .code => .fromIp(target_util.minFunctionAlignment(coff.base.comp.getTarget())),
+                        .const_data => .@"1", // see below
+                    },
+                    .moved = true,
+                });
                 coff.nodes.appendAssumeCapacity(switch (lazy.kind) {
                     .code => .{ .lazy_code = @fromBackingInt(@intCast(lmr.index)) },
                     .const_data => .{ .lazy_const_data = @fromBackingInt(@intCast(lmr.index)) },
                 });
+                const sym = si.get(coff);
                 sym.ni = .wrap(ni);
                 sym.section_number = sec_si.get(coff).section_number;
             },
             else => si.deleteLocationRelocs(coff),
         }
+        const sym = si.get(coff);
         assert(sym.loc_relocs == .none);
         sym.loc_relocs = @fromBackingInt(@intCast(coff.relocs.items.len));
         if (!isImage(coff) and sym.target_relocs != .none)
@@ -7668,7 +7693,61 @@ fn genLazyInner(coff: *Coff, pt: Zcu.PerThread, lmr: Node.LazyMapRef) !void {
     };
 
     si.get(coff).setSize(coff, @intCast(nw.interface.end));
+    if (required_alignment != .none) {
+        const alignment: Alignment = .fromIp(required_alignment);
+        if (alignment.compare(.gt, ni.alignment(&coff.mf))) try ni.realign(gpa, &coff.mf, alignment);
+    }
     try si.applyLocationRelocs(coff);
+    switch (lazy.kind) {
+        .code => try coff.trimCode(ni, si.get(coff).size(coff)),
+        .const_data => try coff.mf.trim(gpa, ni, si.get(coff).size(coff)),
+    }
+}
+
+/// The bytes between functions. They are never executed, unless something is wrong.
+fn codePadding(coff: *Coff) []const u8 {
+    return switch (coff.targetLoad(&coff.headerPtr().machine)) {
+        .AMD64, .I386 => &.{0xcc}, // int3
+        .ARM64 => &.{ 0x00, 0x00, 0x3e, 0xd4 }, // brk #0xf000
+        else => &.{0},
+    };
+}
+
+/// Ends the node of a function where its code does.
+fn trimCode(coff: *Coff, ni: MappedFile.Node.Index, size: u64) !void {
+    if (!coff.mf.compacts) return;
+    try coff.mf.trim(coff.base.comp.gpa, ni, size);
+    coff.mf.fillLeafPadding(ni, size, coff.codePadding());
+}
+
+/// Takes all unused space out of an object file or archive that is not going to be updated.
+fn compact(coff: *Coff) link.Error!void {
+    coff.compactInner() catch |err| switch (err) {
+        else => |e| return e,
+        error.MappedFileIo => return coff.base.comp.link_diags.fail(
+            "linker failed to compact the output file: {t}",
+            .{coff.mf.io_err.?},
+        ),
+    };
+}
+
+fn compactInner(coff: *Coff) !void {
+    const gpa = coff.base.comp.gpa;
+    for (coff.section_table.values()) |*section| {
+        const table_ni = section.relocation_table_ni.unwrap() orelse continue;
+        const count = section.relocation_count;
+        const records = @as(u64, count) + @intFromBool(count >= Section.relocation_overflow);
+        try coff.mf.trim(gpa, table_ni, records * std.coff.Relocation.sizeOf());
+    }
+    // What `finishImage` reads is not the file but its copy in memory.
+    try coff.mf.compact(gpa, coff.image == null);
+    while (try coff.idle()) {}
+    // The last member goes to the end of the file, which is somewhere else now.
+    if (coff.isArchive() and coff.members.items.len > 0)
+        try coff.flushResized(coff.members.items[coff.members.items.len - 1].content_ni);
+    if (coff.hasCoffHeader()) for (coff.section_table.values(), coff.sectionTableSlice()) |section, *header| {
+        if (coff.targetLoad(&header.flags).CNT_CODE) coff.mf.fillPadding(section.si.node(coff), coff.codePadding());
+    };
 }
 
 fn flushMoved(coff: *Coff, ni: MappedFile.Node.Index) !void {

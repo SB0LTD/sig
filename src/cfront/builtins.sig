@@ -12,6 +12,7 @@ const Loc = ir.Loc;
 const Node = aro.Tree.Node;
 const QualType = aro.QualType;
 const Lower = @import("Lower.sig");
+const machine = @import("machine.sig");
 const Error = Lower.Error;
 const Value = Lower.Value;
 const Rep = Lower.Rep;
@@ -41,7 +42,7 @@ pub fn call(l: *Lower, node: Node.Index, x: Node.BuiltinCall) Error!Value {
 /// A declared function of the C library, or null to call it.
 pub fn library(l: *Lower, name: []const u8, node: Node.Index, c: Node.Call) Error!?Value {
     if ((eql(u8, name, "alloca") or eql(u8, name, "_alloca")) and c.args.len == 1) {
-        const n = try l.toInt(try l.expr(c.args[0]), l.repOf(c.args[0].qt(l.tree)), Lower.ptr_int);
+        const n = try l.toInt(try l.expr(c.args[0]), l.repOf(c.args[0].qt(l.tree)), l.ptrInt());
         return .{ .v = try l.allocate(n, 16) };
     }
     if (starts(u8, name, "__builtin_")) return l.no(node, name);
@@ -61,12 +62,13 @@ fn simple(l: *Lower, name: []const u8, args: []const Node.Index) Error!?Value {
         const d = (try l.expr(args[0])).v;
         const s = (try l.expr(args[1])).v;
         // Everything is read before anything is written, so the two may overlap.
-        try l.copy(.{ .p = d }, .{ .p = s }, @intCast(n));
+        // Of the places it is known only what `char` needs.
+        try l.copy(.{ .p = d, .loose = 1 }, .{ .p = s, .loose = 1 }, @intCast(n));
         return .{ .v = d };
     }
     if ((l.intConst(args[1]) orelse return null) != 0 or !l.isPure(args[1])) return null;
     const d = (try l.expr(args[0])).v;
-    try l.clear(.{ .p = d }, @intCast(n));
+    try l.clear(.{ .p = d, .loose = 1 }, @intCast(n));
     return .{ .v = d };
 }
 
@@ -78,16 +80,20 @@ fn external(l: *Lower, name: []const u8, to: []const u8, x: Node.BuiltinCall, co
         const qt = n.qt(l.tree);
         a.* = .{ .x = try l.expr(n), .qt = qt, .t = try l.abiType(qt), .named = i < fn_ty.params.len };
     }
-    return l.call(.{ .sym = try l.m.library(to) }, l.m.abi, fn_ty.kind != .normal, l.repOf(x.qt), try l.abiType(x.qt), args, false, null);
+    return l.call(.{ .sym = try l.m.library(to) }, l.m.abi, fn_ty.kind == .variadic, l.repOf(x.qt), try l.abiType(x.qt), args, false, null);
 }
 
-/// With the size of the object behind the other arguments: the function without the check. The
-/// size is not known here, and then the check says yes.
+/// With the size of the object behind the other arguments: the function without the check where the
+/// size is not known, or where what is copied fits.
 fn checked(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8, base: []const u8) Error!Value {
     const plain = base[2 .. base.len - 4];
     for ([_][]const u8{ "memcpy", "memmove", "memset", "mempcpy", "strcpy", "strncpy", "strcat", "strncat", "stpcpy", "stpncpy" }) |s| {
         if (!eql(u8, s, plain)) continue;
         const args = x.args[0 .. x.args.len - 1];
+        if (roomOf(l, x.args[args.len])) |size| {
+            const n: ?i64 = if (starts(u8, plain, "mem") and args.len == 3) l.intConst(args[2]) else null;
+            if (n == null or n.? < 0 or n.? > size) return external(l, name, base, x, x.args.len);
+        }
         if (try simple(l, plain, args)) |v| return v;
         return external(l, name, plain, x, args.len);
     }
@@ -95,8 +101,107 @@ fn checked(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8, b
     return l.no(node, name);
 }
 
+/// The number a size argument is, if there is one: usually `__builtin_object_size(p, 0)`.
+fn roomOf(l: *Lower, node0: Node.Index) ?i64 {
+    var node = node0;
+    while (true) switch (node.get(l.tree)) {
+        .paren_expr => |x| node = x.operand,
+        .cast => |x| node = x.operand,
+        .builtin_call_expr => |x| {
+            const name = l.tree.tokSlice(x.builtin_tok);
+            if (!eql(u8, name, "__builtin_object_size") and !eql(u8, name, "__builtin_dynamic_object_size")) return null;
+            const n = objectSize(l, x.args[0], l.intConst(x.args[1]) orelse 0);
+            return if (n < 0) null else n;
+        },
+        else => {
+            const n = l.intConst(node) orelse return null;
+            return if (n < 0) null else n;
+        },
+    };
+}
+
+/// An object whose size is known, how far into it something is, and the same for the member or
+/// array it is in.
+const Room = struct { size: i64, off: i64 = 0, part: i64, part_off: i64 = 0 };
+
+/// `__builtin_object_size`: the bytes from `node`, a pointer, to the end of its object; of the
+/// member it points into if bit 0 of `kind` is set. Unknown: -1, or 0 if bit 1 is set.
+fn objectSize(l: *Lower, node: Node.Index, kind: i64) i64 {
+    const r = pointee(l, node, 0) orelse return if (kind & 2 != 0) 0 else -1;
+    const left = if (kind & 1 != 0) r.part -| r.part_off else r.size -| r.off;
+    return if (r.off < 0 or r.part_off < 0 or left < 0) 0 else left;
+}
+fn entire(l: *Lower, qt: QualType) ?Room {
+    if (qt.is(l.comp, .func)) return null;
+    const n = std.math.cast(i64, qt.sizeofOrNull(l.comp) orelse return null) orelse return null;
+    return .{ .size = n, .part = n };
+}
+fn pointee(l: *Lower, node: Node.Index, depth: u32) ?Room {
+    if (depth > 50) return null;
+    switch (node.get(l.tree)) {
+        .paren_expr => |x| return pointee(l, x.operand, depth + 1),
+        .generic_expr => |x| return pointee(l, x.chosen, depth + 1),
+        .generic_association_expr => |x| return pointee(l, x.expr, depth + 1),
+        .generic_default_expr => |x| return pointee(l, x.expr, depth + 1),
+        .cast => |x| switch (x.kind) {
+            .no_op, .bitcast => return pointee(l, x.operand, depth + 1),
+            .array_to_pointer => return placeOf(l, x.operand, depth + 1),
+            else => return null,
+        },
+        .addr_of_expr => |x| return placeOf(l, x.operand, depth + 1),
+        .add_expr, .sub_expr => |x| {
+            const swap = x.lhs.qt(l.tree).get(l.comp, .pointer) == null;
+            const p = if (swap) x.rhs else x.lhs;
+            const to = p.qt(l.tree).get(l.comp, .pointer) orelse return null;
+            const n = l.intConst(if (swap) x.lhs else x.rhs) orelse return null;
+            return moved(pointee(l, p, depth + 1) orelse return null, if (node.get(l.tree) == .add_expr) n else 0 -| n, to.child.sizeofOrNull(l.comp) orelse 1);
+        },
+        else => return null,
+    }
+}
+fn moved(r0: Room, n: i64, size: u64) Room {
+    var r = r0;
+    const d = n *| (std.math.cast(i64, size) orelse std.math.maxInt(i64));
+    r.off +|= d;
+    r.part_off +|= d;
+    return r;
+}
+fn placeOf(l: *Lower, node: Node.Index, depth: u32) ?Room {
+    if (depth > 50) return null;
+    switch (node.get(l.tree)) {
+        .paren_expr => |x| return placeOf(l, x.operand, depth + 1),
+        .decl_ref_expr => |x| switch (x.decl.get(l.tree)) {
+            .variable => |v| {
+                if (l.tree.attr_map.hasAttribute(x.decl, .weak)) return null;
+                return entire(l, v.qt);
+            },
+            else => return null,
+        },
+        .string_literal_expr, .compound_literal_expr => return entire(l, node.qt(l.tree)),
+        .deref_expr => |x| return pointee(l, x.operand, depth + 1),
+        .member_access_expr => |x| return memberOf(l, placeOf(l, x.base, depth + 1) orelse return null, x.base.qt(l.tree), x.member_index),
+        .member_access_ptr_expr => |x| return memberOf(l, pointee(l, x.base, depth + 1) orelse return null, x.base.qt(l.tree).childType(l.comp), x.member_index),
+        .array_access_expr => |x| {
+            const swap = x.base.qt(l.tree).get(l.comp, .pointer) == null;
+            const n = l.intConst(if (swap) x.base else x.index) orelse return null;
+            return moved(pointee(l, if (swap) x.index else x.base, depth + 1) orelse return null, n, x.qt.sizeofOrNull(l.comp) orelse return null);
+        },
+        else => return null,
+    }
+}
+fn memberOf(l: *Lower, r: Room, qt: QualType, index: u32) ?Room {
+    const fields = (qt.getRecord(l.comp) orelse return null).fields;
+    const f = fields[index];
+    if (f.bit_width.unpack() != null) return null;
+    const off = r.off +| (std.math.cast(i64, f.layout.offset_bits / 8) orelse return null);
+    const n = std.math.cast(i64, f.qt.sizeofOrNull(l.comp) orelse 0) orelse return null;
+    // The last array of a struct may be longer than it says.
+    const open = index + 1 == fields.len and f.qt.is(l.comp, .array);
+    return .{ .size = r.size, .off = off, .part = if (open) r.size -| off else n };
+}
+
 fn breakpoint(l: *Lower) Error!Value {
-    _ = try l.blob(if (l.m.arch == .x86_64) "\tint3\n" else "\tbrk #0xf000\n", &.{}, .{});
+    _ = try l.blob(machine.breakpoint(l.m.arch), &.{}, .{});
     return .none;
 }
 
@@ -156,19 +261,19 @@ fn own(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Error
     if (eql(u8, name, "constant_p")) return try number(l, qt, 0);
     if (is(name, &.{ "object_size", "dynamic_object_size" })) {
         const kind = l.intConst(args[1]) orelse 0;
-        return try number(l, qt, if (kind & 2 != 0) 0 else -1);
+        return try number(l, qt, objectSize(l, args[0], kind));
     }
     if (eql(u8, name, "classify_type")) return try number(l, qt, classify(l, args[0].qt(l.tree)));
     if (is(name, &.{ "offsetof", "bitoffsetof" })) {
         const r = try l.lval(args[0]);
         const bytes = try l.addr(r.ref);
-        if (name[0] == 'o') return try result(l, qt, bytes, .i64);
-        return try result(l, qt, try l.binc(.add, .i64, try l.binc(.shl, .i64, bytes, 3), if (r.bits) |b| b.shift else 0), .i64);
+        if (name[0] == 'o') return try result(l, qt, bytes, l.ptr);
+        return try result(l, qt, try l.binc(.add, l.ptr, try l.binc(.shl, l.ptr, bytes, 3), if (r.bits) |b| b.shift else 0), l.ptr);
     }
 
     // Stack and frames.
     if (is(name, &.{ "alloca", "alloca_uninitialized", "alloca_with_align", "alloca_with_align_uninitialized" })) {
-        const n = try l.toInt(try l.expr(args[0]), l.repOf(args[0].qt(l.tree)), Lower.ptr_int);
+        const n = try l.toInt(try l.expr(args[0]), l.repOf(args[0].qt(l.tree)), l.ptrInt());
         const bits = if (args.len > 1) l.intConst(args[1]) orelse 128 else 128;
         if (bits < 8 or bits > 1 << 20 or !std.math.isPowerOfTwo(bits)) return l.no(node, "this alignment");
         return .{ .v = try l.allocate(n, @intCast(@divExact(bits, 8))) };
@@ -177,19 +282,24 @@ fn own(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Error
         const level = l.intConst(args[0]) orelse return l.no(node, "a level that is not constant");
         if (level < 0 or level > 64) return l.no(node, "this level");
         const ret = name[0] == 'r';
-        if (ret and level == 0) return .{ .v = try l.add(.{ .op = .frame, .ty = .i64, .imm = 0 }) };
-        var p = try l.add(.{ .op = .frame, .ty = .i64, .imm = 1 });
-        for (0..@intCast(level)) |_| p = try l.load(.i64, .{ .p = p }, false);
-        return .{ .v = if (ret) try l.load(.i64, .{ .p = p, .off = 8 }, false) else p };
+        if (ret and level == 0) return .{ .v = try l.add(.{ .op = .frame, .ty = l.ptr, .imm = 0 }) };
+        var p = try l.add(.{ .op = .frame, .ty = l.ptr, .imm = 1 });
+        // The frame pointer the caller had and the return address: at the frame pointer and behind
+        // it, or, on RISC-V and LoongArch, below it the other way round.
+        const w: i64 = l.word();
+        const below = machine.isRiscV(l.m.arch) or l.m.arch == .loongarch64;
+        for (0..@intCast(level)) |_| p = try l.load(l.ptr, .{ .p = p, .off = if (below) -2 * w else 0 }, false);
+        return .{ .v = if (ret) try l.load(l.ptr, .{ .p = p, .off = if (below) -w else w }, false) else p };
     }
-    if (eql(u8, name, "dwarf_cfa")) return .{ .v = try l.binc(.add, .i64, try l.add(.{ .op = .frame, .ty = .i64, .imm = 1 }), 16) };
+    if (eql(u8, name, "dwarf_cfa")) return .{ .v = try l.binc(.add, l.ptr, try l.add(.{ .op = .frame, .ty = l.ptr, .imm = 1 }), l.stackArguments(l.va.on)) };
     if (eql(u8, name, "eh_return_data_regno")) {
         const n = l.intConst(args[0]) orelse return l.no(node, name);
-        // DWARF numbers: rax and rdx, x0 and x1.
-        return try number(l, qt, if (n == 0 or n == 1) n else -1);
+        if (n != 0 and n != 1) return try number(l, qt, -1);
+        // DWARF numbers: rax and rdx, eax and edx, otherwise the first two for arguments.
+        return try number(l, qt, if (l.m.arch == .x86) 2 * n else machine.first(l.m.arch) + n);
     }
     if (eql(u8, name, "__clear_cache")) {
-        if (l.m.arch == .aarch64) return try external(l, "__builtin___clear_cache", "__clear_cache", x, 2);
+        if (!machine.isX86(l.m.arch)) return try external(l, "__builtin___clear_cache", "__clear_cache", x, 2);
         try effects(l, args);
         return .none;
     }
@@ -205,7 +315,7 @@ fn own(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Error
         const size: u64 = switch (l.m.abi) {
             .sysv => 24,
             .aapcs64 => 32,
-            else => 8,
+            else => l.word(),
         };
         try l.copy(try listOf(l, args[0]), try listOf(l, args[1]), size);
         return .none;
@@ -261,12 +371,13 @@ fn own(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Error
         return try result(l, qt, r, t);
     };
     if (is(name, &.{ "align_up", "align_down", "is_aligned" })) {
-        const v = try l.toInt(try l.expr(args[0]), l.repOf(args[0].qt(l.tree)), Lower.ptr_int);
-        const a = try l.toInt(try l.expr(args[1]), l.repOf(args[1].qt(l.tree)), Lower.ptr_int);
-        const mask = try l.binc(.sub, .i64, a, 1);
-        if (name[0] == 'i') return try result(l, qt, try l.cmpc(.eq, .i64, try l.bin(.@"and", .i64, v, mask), 0), .i8);
-        const y = if (eql(u8, name, "align_up")) try l.bin(.add, .i64, v, mask) else v;
-        return try result(l, qt, try l.bin(.@"and", .i64, y, try l.un(.not, .i64, mask)), .i64);
+        const v = try l.toInt(try l.expr(args[0]), l.repOf(args[0].qt(l.tree)), l.ptrInt());
+        const a = try l.toInt(try l.expr(args[1]), l.repOf(args[1].qt(l.tree)), l.ptrInt());
+        const t = l.ptr;
+        const mask = try l.binc(.sub, t, a, 1);
+        if (name[0] == 'i') return try result(l, qt, try l.cmpc(.eq, t, try l.bin(.@"and", t, v, mask), 0), .i8);
+        const y = if (eql(u8, name, "align_up")) try l.bin(.add, t, v, mask) else v;
+        return try result(l, qt, try l.bin(.@"and", t, y, try l.un(.not, t, mask)), t);
     }
     if (is(name, &.{ "abs", "labs", "llabs" })) {
         const v = (try l.expr(args[0])).v;
@@ -319,12 +430,12 @@ fn classify(l: *Lower, qt: QualType) i64 {
 
 /// Zeros above the highest 1; for 0 anything.
 fn leading(l: *Lower, t: Ty, v: V) Error!V {
-    if (l.m.arch == .aarch64 or l.m.features.lzcnt) return l.un(.clz, t, v);
+    if (l.m.arch != .x86_64 or l.m.features.lzcnt) return l.un(.clz, t, v);
     const text = if (t == .i64) "\tbsrq %rcx, %rax\n\txorq $63, %rax\n" else "\tbsrl %ecx, %eax\n\txorl $31, %eax\n";
     return (try l.blob(text, &.{.{ v, Loc.gp(1) }}, .{ .ret = .{ .{ .ty = t, .loc = Loc.gp(0) }, .{} } }))[0];
 }
 fn ones(l: *Lower, t: Ty, v: V) Error!V {
-    if (l.m.arch == .aarch64 or l.m.features.popcnt) return l.un(.popcnt, t, v);
+    if (l.m.arch != .x86_64 or l.m.features.popcnt) return l.un(.popcnt, t, v);
     // Sums of 2, of 4 and of 8 bits next to each other; the product adds the bytes at the top.
     const pairs = try l.con(t, 0x5555_5555_5555_5555);
     const fours = try l.con(t, 0x3333_3333_3333_3333);
@@ -410,7 +521,7 @@ fn floatConstant(l: *Lower, rep: Rep, x: f128) Error!Value {
         .quad => std.mem.writeInt(u128, &b, @bitCast(x), .little),
         else => return error.Unsupported,
     }
-    return .{ .at = .{ .p = try l.add(.{ .op = .sym, .ty = .i64, .aux = try l.m.constant(&b, 16) }) } };
+    return .{ .at = .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.constant(&b, 16) }) } };
 }
 /// The smallest number that is not subnormal.
 fn smallest(rep: Rep) f128 {
@@ -425,7 +536,7 @@ fn magnitude(l: *Lower, rep: Rep, v: Value) Error!Value {
         .flt => |t| return .{ .v = try l.un(.fabs, t, v.v) },
         .x87, .quad => {
             const t = try l.temp(16, 16);
-            try l.copy(t, v.at, 16);
+            try l.copy(t, v.at, l.longSize(rep));
             const top = Lower.at(t, if (rep == .x87) 9 else 15);
             try l.store(.i8, top, try l.binc(.@"and", .i8, try l.load(.i8, top, false), 0x7f), false);
             return .{ .at = t };
@@ -456,8 +567,8 @@ fn floats(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Er
         // Signaling: the bit below the exponent is 0 and another one is 1.
         switch (r) {
             .flt => |t| return .{ .v = try l.floatCon(t, if (t == .f32) 0x7fa0_0000 else 0x7ff4_0000_0000_0000) },
-            .x87 => return .{ .at = .{ .p = try l.add(.{ .op = .sym, .ty = .i64, .aux = try l.m.constant(&.{ 0, 0, 0, 0, 0, 0, 0, 0xa0, 0xff, 0x7f, 0, 0, 0, 0, 0, 0 }, 16) }) } },
-            .quad => return .{ .at = .{ .p = try l.add(.{ .op = .sym, .ty = .i64, .aux = try l.m.constant(&.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0xff, 0x7f }, 16) }) } },
+            .x87 => return .{ .at = .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.constant(&.{ 0, 0, 0, 0, 0, 0, 0, 0xa0, 0xff, 0x7f, 0, 0, 0, 0, 0, 0 }, 16) }) } },
+            .quad => return .{ .at = .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.constant(&.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0xff, 0x7f }, 16) }) } },
             else => return l.no(node, name),
         }
     }
@@ -597,7 +708,7 @@ fn vaStart(l: *Lower, node: Node.Index, list: Node.Index) Error!void {
             try l.store(.i32, Lower.at(p, 24), try l.con(.i32, -8 * (8 - @as(i64, @min(8, va.gp)))), false);
             try l.store(.i32, Lower.at(p, 28), try l.con(.i32, -16 * (8 - @as(i64, @min(8, va.sse)))), false);
         },
-        .win64, .apple_arm64, .win_arm64 => try l.store(.i64, p, stack, false),
+        else => try l.store(l.ptr, p, stack, false),
     }
 }
 
@@ -606,7 +717,7 @@ fn vaArg(l: *Lower, node: Node.Index, list: Node.Index, qt: QualType) Error!Valu
     const p = try listOf(l, list);
     if (t.size == 0) return if (l.repOf(qt) == .none) .none else .{ .at = try l.temp(1, 1) };
     const abi = l.m.abi;
-    var s: cabi.State = .init(abi, abi != .sysv and abi != .aapcs64);
+    var s = l.newState(abi, abi != .sysv and abi != .aapcs64);
     const pass = s.arg(t, abi != .apple_arm64);
     const plain = qt.unqualified();
     switch (abi) {
@@ -617,6 +728,23 @@ fn vaArg(l: *Lower, node: Node.Index, list: Node.Index, qt: QualType) Error!Valu
             const size = if (by_ref or abi == .win64) 8 else std.mem.alignForward(u32, t.size, 8);
             try l.store(.i64, p, try l.binc(.add, .i64, cur, size), false);
             if (by_ref) cur = try l.load(.i64, .{ .p = cur }, false);
+            return private(l, plain, .{ .p = cur });
+        },
+        // One pointer over words, the first of which came in registers.
+        else => {
+            const w = l.word();
+            const by_ref = pass.kind == .pointer;
+            var alignment: u32 = w;
+            if (l.m.arch == .x86) {
+                for (t.leaves) |x| if (x.size == 16 and x.kind != .int) {
+                    alignment = 16;
+                };
+            } else if (!by_ref and t.alignment >= 2 * w) alignment = 2 * w;
+            var cur = try l.load(l.ptr, p, false);
+            if (alignment > w) cur = try l.binc(.@"and", l.ptr, try l.binc(.add, l.ptr, cur, alignment - 1), -@as(i64, alignment));
+            const size = if (by_ref) w else std.mem.alignForward(u32, t.size, w);
+            try l.store(l.ptr, p, try l.binc(.add, l.ptr, cur, size), false);
+            if (by_ref) cur = try l.load(l.ptr, .{ .p = cur }, false);
             return private(l, plain, .{ .p = cur });
         },
         .sysv => {
@@ -806,7 +934,8 @@ fn atomic(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Er
     }
     if (ends(u8, name, "_lock_free")) {
         const n = l.intConst(args[0]) orelse return l.no(node, "a size that is not constant");
-        return number(l, qt, @intFromBool(n == 1 or n == 2 or n == 4 or n == 8));
+        // With registers of 32 bits only x86 has an instruction for twice as many.
+        return number(l, qt, @intFromBool(n == 1 or n == 2 or n == 4 or (n == 8 and (l.ptr == .i64 or l.m.arch == .x86))));
     }
     if (args.len == 0) return l.no(node, name);
 
@@ -888,9 +1017,9 @@ fn atomic(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Er
     if (l.repOf(obj) != .int) return l.no(node, "atomic arithmetic on this type");
     var v: V = undefined;
     if (obj.get(l.comp, .pointer)) |ptr| {
-        v = try l.toInt(try l.expr(args[1]), l.repOf(args[1].qt(l.tree)), .{ .ty = .i64, .bits = 64, .signed = true });
+        v = try l.toInt(try l.expr(args[1]), l.repOf(args[1].qt(l.tree)), l.ptrDiff());
         // C11 counts objects, GCC bytes.
-        if (c11) v = try l.bin(.mul, .i64, v, try l.sizeOf(ptr.child));
+        if (c11) v = try l.bin(.mul, l.ptr, v, try l.sizeOf(ptr.child));
     } else v = try operand(l, args[1], obj, t);
     return fetch(l, node, name, base, t, obj, p, v);
 }

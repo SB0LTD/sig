@@ -862,6 +862,7 @@ fn create(
     });
     macho.base.file = file;
     try macho.mf.map(comp.gpa, io, file);
+    macho.mf.compacts = !comp.config.incremental and !options.enable_link_snapshots;
 
     try macho.initInner();
 
@@ -1740,7 +1741,8 @@ fn updateSegmentLoadAddresses(macho: *MachO) Error!void {
         const starts_hdr: *std.macho.dyld_chained_starts_in_segment = @ptrCast(@alignCast(
             starts_node.slice(&macho.mf)[0..@sizeOf(std.macho.dyld_chained_starts_in_segment)],
         ));
-        const old_page_count = macho.targetLoad(&starts_hdr.page_count);
+        // After `compact` there can be fewer pages than before.
+        const old_page_count = @min(macho.targetLoad(&starts_hdr.page_count), page_count);
         macho.targetStore(&starts_hdr.page_count, page_count);
         macho.targetStore(&starts_hdr.size, @sizeOf(std.macho.dyld_chained_starts_in_segment) + 2 * page_count);
         const page_starts: []u16 = @ptrCast(@alignCast(
@@ -1768,7 +1770,7 @@ fn updateSegmentLoadAddresses(macho: *MachO) Error!void {
         macho.targetStore(&cmd_ptr.vmsize, size);
 
         const old_addr = macho.targetLoad(&cmd_ptr.vmaddr);
-        if (old_addr >= cur_addr) {
+        if (old_addr == cur_addr or (old_addr > cur_addr and !macho.mf.compacts)) {
             cur_addr = old_addr;
         } else {
             macho.targetStore(&cmd_ptr.vmaddr, cur_addr);
@@ -3563,12 +3565,17 @@ pub fn flush(
     _ = tid;
     _ = prog_node;
 
+    if (macho.mf.compacts) macho.compact() catch |err| switch (err) {
+        error.MappedFileIo => return diags.fail("failed to write output file: {t}", .{macho.mf.io_err.?}),
+        else => |e| return e,
+    };
     macho.updateSegmentLoadAddresses() catch |err| switch (err) {
         error.MappedFileIo => return diags.fail("failed to write output file: {t}", .{macho.mf.io_err.?}),
         else => |e| return e,
     };
 
     while (try macho.idle()) {}
+    if (macho.mf.compacts) macho.fillCodePadding();
 
     if (macho.overflowed_reloc_count > 0) {
         diags.addError("failed to apply {d} relocations: overflow", .{macho.overflowed_reloc_count});
@@ -3616,6 +3623,56 @@ pub fn flush(
         macho.dumpStderr() catch |err|
             return diags.fail("dumping link snapshot failed: {t}", .{err});
 }
+/// Takes the unused space out of a file that is not going to be updated. The new places of
+/// everything still have to be flushed.
+fn compact(macho: *MachO) Error!void {
+    const gpa = macho.base.comp.gpa;
+
+    // The load commands keep their room: tools that sign or edit the file add some.
+    const symtab_cmd = macho.lc.symtab.ptr(macho, std.macho.symtab_command);
+    const strsize = macho.targetLoad(&symtab_cmd.strsize);
+    for ([_]struct { MappedFile.Node.Index, u64 }{
+        .{ macho.node.symtab, macho.symtab.items.len * @sizeOf(std.macho.nlist_64) },
+        .{ macho.node.strtab, strsize },
+        .{ macho.node.got_indirect_syms, macho.got.count() * 4 },
+        .{ macho.node.stubs_indirect_syms, macho.stubs.count() * 4 },
+        .{ macho.node.fixup_chains_imports, macho.imports.count() * @sizeOf(std.macho.dyld_chained_import_addend64) },
+        .{ macho.node.fixup_chains_symbol_names, macho.fixup_chain_symbol_names_len },
+        .{ macho.known_sections.got.node(macho), macho.got.count() * macho.targetPtrSize() },
+        .{ macho.known_sections.stubs.node(macho), macho.stubs.count() * macho.targetStubSize() },
+    }) |leaf| try macho.mf.trim(gpa, leaf[0], leaf[1]);
+
+    // The addresses of the segments, which come next, decide how long some tables have to be.
+    try macho.mf.compact(gpa, true);
+
+    // The fixups of a page form a list, which changes when one of them comes or goes. Atoms only
+    // tell where they come to.
+    for (0..macho.segments.len) |segment_raw| {
+        const segment: Segment = @fromBackingInt(@intCast(segment_raw));
+        if (segment.fixupChainStartsNode(macho) == .none) continue;
+        _, const size = segment.node(macho).location(&macho.mf).resolve(&macho.mf);
+        const page_count = @divExact(size, macho.targetPageAlign().toByteUnits());
+        for (0..@intCast(page_count)) |page| {
+            try macho.dirty_fixup_chain_pages.put(gpa, .{ .seg = segment, .page = @intCast(page) }, {});
+        }
+    }
+}
+
+/// Puts nops between functions, like Apple's linker.
+fn fillCodePadding(macho: *MachO) void {
+    const nop: []const u8 = switch (macho.base.comp.getTarget().cpu.arch) {
+        .x86_64 => &.{0x90},
+        .aarch64 => &.{ 0x1f, 0x20, 0x03, 0xd5 },
+        else => return,
+    };
+    for (0..macho.sections.len) |section_raw| {
+        const section: Section = @fromBackingInt(@intCast(section_raw));
+        const flags = macho.targetLoad(&section.lcPtr(macho).flags);
+        if (flags & std.macho.S_ATTR_SOME_INSTRUCTIONS == 0) continue;
+        macho.mf.fillPadding(section.node(macho), nop);
+    }
+}
+
 pub fn updateErrorData(macho: *MachO, pt: Zcu.PerThread) link.Error!void {
     _ = macho;
     _ = pt;
@@ -4313,6 +4370,12 @@ fn flushFixupChains(
     page: u16,
 ) void {
     assert(!std.mem.eql(u8, segment.name(macho), "__LINKEDIT"));
+
+    const starts_hdr: *const std.macho.dyld_chained_starts_in_segment = @ptrCast(@alignCast(
+        segment.fixupChainStartsNode(macho).unwrap().?.slice(&macho.mf)[0..@sizeOf(std.macho.dyld_chained_starts_in_segment)],
+    ));
+    // After `compact` the segment can be shorter than when the page changed.
+    if (page >= macho.targetLoad(&starts_hdr.page_count)) return;
 
     const page_size = macho.targetPageAlign().toByteUnits();
     const start_vaddr = segment.vaddr(macho) + @as(u64, page) * page_size;

@@ -6,7 +6,6 @@ const builtin = @import("builtin");
 
 test "switch on error union catch capture" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     const S = struct {
         const Error = error{ A, B, C };
@@ -370,7 +369,6 @@ test "switch on error union catch capture" {
 
 test "switch on error union if else capture" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     const S = struct {
         const Error = error{ A, B, C };

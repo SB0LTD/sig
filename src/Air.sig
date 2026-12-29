@@ -2714,7 +2714,8 @@ pub const CompilerRtFunc = enum(u32) {
             else => true,
         };
 
-        if (use_gnu_f16_abi) switch (f) {
+        // With AEABI they take and return integers, whatever registers floats have otherwise.
+        if (use_gnu_f16_abi and !use_aeabi) switch (f) {
             .__truncsfhf2,
             .__extendhfsf2,
             => return target.cCallingConvention().?,

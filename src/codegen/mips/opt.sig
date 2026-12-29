@@ -1001,7 +1001,7 @@ fn dataOf(sym: front.Sym) ?Mir.Target {
         .uav => |x| .{ .uav = x },
         .lazy => |x| .{ .lazy = .{ .kind = .const_data, .ty = x } },
         .lazy_code => |x| .{ .lazy = .{ .kind = .code, .ty = x } },
-        .name, .breakpoint, .assembly, .cas16 => null,
+        .name, .breakpoint, .assembly, .cas16, .count, .guard, .pause => null,
     };
 }
 
@@ -1075,7 +1075,7 @@ fn finish(cx: *const front.Ctx, self: InternPool.Nav.Index, places: []const ir.P
                     .self => .{ .nav = self },
                 }, x.off + @as(i64, if (x.target == .self) r.at else 0));
             },
-            .uav, .lazy, .tls, .cas16 => return no("call of data"),
+            .uav, .lazy, .tls, .cas16, .count, .guard, .pause => return no("call of data"),
         }
     }
 

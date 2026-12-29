@@ -5,7 +5,6 @@ const builtin = @import("builtin");
 
 test "int comparison elision" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     testIntEdges(u0);
     testIntEdges(u1);
@@ -14,7 +13,6 @@ test "int comparison elision" {
     testIntEdges(i4);
 
     // TODO: support int types > 128 bits wide in other backends
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     // TODO: panic: integer overflow with int types > 65528 bits wide

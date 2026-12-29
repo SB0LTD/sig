@@ -18,6 +18,7 @@ const Value = @import("../../Value.sig");
 const link = @import("../../link.sig");
 const Mir = @import("Mir.sig");
 const text_asm = @import("asm.sig");
+const assembler = @import("../assembler.sig");
 
 const ir = opt.ir;
 const arm32 = opt.arm32;
@@ -25,6 +26,7 @@ const as = arm32.as;
 const Loc = ir.Loc;
 const Ty = ir.Ty;
 const none = ir.none;
+const stack_protector = @import("../stack_protector.sig");
 const no = front.no;
 const Error = front.Error;
 const Allocator = std.mem.Allocator;
@@ -42,6 +44,7 @@ const Cpu = struct {
     vfp3: bool,
     fma: bool,
     round: bool,
+    neon: bool,
     mclass: bool,
 
     fn of(target: *const std.Target) Cpu {
@@ -59,26 +62,34 @@ const Cpu = struct {
             .vfp3 = cpu.hasAny(.arm, &.{ .vfp3d16sp, .vfp4d16sp, .fp_armv8d16sp }),
             .fma = cpu.hasAny(.arm, &.{ .vfp4d16sp, .fp_armv8d16sp }),
             .round = cpu.has(.arm, .fp_armv8d16sp),
+            // q8 to q15 are what it is used with.
+            .neon = v7 and double and cpu.has(.arm, .neon) and cpu.has(.arm, .d32),
             .mclass = cpu.has(.arm, .mclass),
         };
     }
 };
 
 /// What is in the way of any code for this processor or program; null: nothing.
-fn missing(target: *const std.Target, zcu: *const Zcu) ?[]const u8 {
+fn missing(target: *const std.Target) ?[]const u8 {
     const cpu = &target.cpu;
     if (cpu.arch.endian() != .little) return "big-endian memory";
     if (!cpu.has(.arm, .v6)) return "a processor before ARMv6";
     if ((cpu.arch == .thumb) and !cpu.has(.arm, .v7)) return "Thumb without the instructions of ARMv7 (Cortex-M0, M0+, M1 and M23)";
     if (cpu.has(.arm, .no_unaligned_access)) return "memory accesses that all have to be aligned";
     if (target.ofmt != .elf) return "an object format other than ELF";
-    if (zcu.comp.config.pic) return "position-independent code (-fno-PIC -fno-PIE make programs without it)";
     return null;
 }
 
 /// Whether thread-local variables can be found.
 pub fn hasThreadPointer(target: *const std.Target) bool {
     return target_util.armThreadPointer(target);
+}
+/// Whether thread-local variables may be in a block that did not exist when the program began:
+/// in code of a shared library, or that can become part of one. Their symbol is what
+/// `__tls_get_addr` takes then.
+pub fn threadPair(zcu: *const Zcu) bool {
+    const config = &zcu.comp.config;
+    return config.pic and config.output_mode != .Exe;
 }
 
 fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air: Air, liveness: Air.Liveness) front.Ctx {
@@ -94,7 +105,10 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
         .target = target,
         .fn_type = .fromInterned(func_ty),
         .can = .{
+            // Arithmetic on vectors arrives as arithmetic on their elements, and no convention
+            // has a place for a vector: only copies gain, and loops (`opt.optimize`).
             .vec = false,
+            .quads = cpu.neon,
             .round = cpu.round and double,
             .fma = cpu.fma and double,
             .clz = true,
@@ -104,7 +118,8 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
             .loose_float = false,
         },
         .arch = .{ .arm = .{ .fpu = cpu.fpu } },
-        .registers = &registers,
+        .tail = arm32.tail,
+        .registers = if (cpu.fpu == .none) &soft_registers else &registers,
         .va_list = .{ .kind = .pointer, .max_align = 8 },
         // Calls keep it.
         .trace = .{ .loc = Loc.gp(10) },
@@ -116,11 +131,12 @@ pub fn generate(pt: Zcu.PerThread, func_index: InternPool.Index, air: *const Air
     const zcu = pt.zcu;
     const func = zcu.funcInfo(func_index);
     const mod = zcu.navFileScope(func.owner_nav).mod.?;
-    if (missing(&mod.resolved_target.result, zcu)) |x| {
+    if (missing(&mod.resolved_target.result)) |x| {
         front.why = x;
         return null;
     }
-    const cx = context(pt, mod, func.ty, air.*, liveness);
+    var cx = context(pt, mod, func.ty, air.*, liveness);
+    cx.func = &func;
     var out: ?Mir = null;
     return if (try front.drive(&cx, &func, Job{ .cx = &cx, .func = &func, .out = &out })) out.? else null;
 }
@@ -465,7 +481,8 @@ pub fn library(locs: []u32) front.Library {
 }
 
 pub fn clobbers() front.Clobbers {
-    return .{ .gp = 0x500f, .sse = 0x00ff };
+    // d0 to d7, and q8 to q15 from bit 16 on.
+    return .{ .gp = 0x500f, .sse = 0x00ff_00ff };
 }
 
 /// The function that names an enum's values (`emitLazy`): 64 bits in r0 and r1, a slice back.
@@ -484,12 +501,37 @@ fn findRegister(name: []const u8) ?u32 {
     const d = if (f.double) f.n else f.n / 2;
     return if (d < 16) Loc.sse(d) else null;
 }
+/// What the text destroys: also registers that only vectors live in, and pairs of others.
+fn loseRegister(lost: *front.Clobbers, name: []const u8) void {
+    if (text_asm.general(name)) |g| {
+        lost.gp |= @as(u32, 1) << @intCast(g);
+        return;
+    }
+    if (name.len < 2) return;
+    const n = std.fmt.parseInt(u5, name[1..], 10) catch return;
+    // Registers of 8 bytes: the first, and how many.
+    const at: [2]u8 = switch (std.ascii.toLower(name[0])) {
+        's' => .{ n / 2, 1 },
+        'd' => .{ n, 1 },
+        'q' => .{ if (n < 16) 2 * @as(u8, n) else return, 2 },
+        else => return,
+    };
+    for (at[0]..at[0] + at[1]) |d| lost.sse |= @as(u32, 1) << @intCast(if (d < 16) d else 16 + (d - 16) / 2);
+}
 const registers: front.AsmRegisters = .{
     .find = findRegister,
+    .lose = loseRegister,
     .gp = &.{ 3, 2, 1, 0, 4, 5, 6, 8, 9, 10 },
     .sse = &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 },
     .memory = true,
     .saves = true,
+};
+const soft_registers: front.AsmRegisters = .{
+    .find = findRegister,
+    .gp = registers.gp,
+    .memory = true,
+    .saves = true,
+    .soft = true,
 };
 
 // Machine code.
@@ -539,9 +581,11 @@ const Job = struct {
             .fma = cpu.fma,
             .round = cpu.round,
             .fpu = cpu.fpu,
+            .neon = cpu.neon,
             .frame = !cx.mod.strip or !cx.mod.omit_frame_pointer,
             .varargs = info.is_var_args,
             .naked = naked,
+            .probe = cx.mod.stack_check,
             .udiv = try b.number(.{ .name = "__aeabi_uidiv" }),
             .sdiv = try b.number(.{ .name = "__aeabi_idiv" }),
             .udivmod = try b.number(.{ .name = "__aeabi_uidivmod" }),
@@ -551,7 +595,18 @@ const Job = struct {
             .soft = &soft,
         };
         front.why = "the optimizer's own passes refused it";
-        try opt.optimize(&f, &s, .{ .bytes = 0 });
+        try opt.optimize(&f, &s, .{
+            .bytes = if (cpu.neon and cx.mod.optimize_mode != .small) 16 else 0,
+            .mul32 = true,
+            .small = true,
+            .masks = true,
+            // Vectors of 64-bit integers cannot be compared, there are none of f64, and floats
+            // next to 0 count as 0.
+            .double = false,
+            .divide = false,
+            .flush = true,
+        });
+        try wholeEntries(&f, zcu, b.syms[0..b.nsym]);
 
         const syms = b.syms[0..b.nsym];
         const texts = try arena.alloc(?text_asm.Code, syms.len);
@@ -561,7 +616,7 @@ const Job = struct {
         const aligned = !cpu.thumb or (naked and isAligned(cx, j.func.owner_nav));
         for (syms, texts, sizes, calls) |x, *t, *size, *call| {
             t.* = null;
-            size.* = if (x == .tls) tlsSize(&cpu) else addressSize(&cpu);
+            size.* = reach(zcu, x).size(&cpu);
             call.* = 4;
             if (x == .breakpoint and cpu.thumb) call.* = 2;
             if (x != .assembly) continue;
@@ -585,7 +640,7 @@ const Job = struct {
             .starts = try arena.alloc(u32, room),
             .jumps = try arena.alloc(arm32.Words.Jump, room),
             .refs = try arena.alloc(arm32.Words.Ref, room),
-            .sym_bytes = addressSize(&cpu),
+            .sym_bytes = How.absolute.size(&cpu),
             .each = sizes,
             .each_call = calls,
         };
@@ -664,7 +719,8 @@ fn textOf(cx: *const front.Ctx, arena: Allocator, a: *const front.Assembly, o: t
                         .gp => {
                             // The optimizer keeps some for itself.
                             const frame: u8 = if (o.thumb) 7 else 11;
-                            if (n >= 12 or (record and n == frame)) return no("that register for an operand of inline assembly");
+                            const last = if (r.ty == .f64) n + 1 else n;
+                            if (last >= 12 or (record and (n == frame or last == frame))) return no("that register for an operand of inline assembly");
                             op.is = if (r.mem) .{ .mem = n } else .{ .reg = n };
                         },
                         .sse => {
@@ -685,7 +741,7 @@ fn textOf(cx: *const front.Ctx, arena: Allocator, a: *const front.Assembly, o: t
     }
     const c = text_asm.assemble(arena, text.source, ops, o) catch |e| switch (e) {
         error.OutOfMemory => |x| return x,
-        error.Unsupported => return no(text_asm.why),
+        error.Unsupported => try assembled(cx, arena, text.source, ops, o),
     };
     if (c.bytes.len % @as(usize, if (o.thumb) 2 else 4) != 0) return no("inline assembly that ends inside an instruction");
     var stores: std.ArrayList(u8) = .empty;
@@ -693,9 +749,11 @@ fn textOf(cx: *const front.Ctx, arena: Allocator, a: *const front.Assembly, o: t
         .reg => |r| if (r.save) |off| {
             const loc: Loc = @bitCast(r.loc);
             const at: Loc = @bitCast(a.save_at);
+            // Without registers for floats one of 32 bits is where an integer would be.
+            if (loc.kind == .gp and r.ty == .f64) return no("more than two outputs of inline assembly, one of them an f64");
             const x = try as.encode(.{
                 .op = .str,
-                .ty = r.ty,
+                .ty = if (loc.kind == .gp and r.ty == .f32) .i32 else r.ty,
                 .d = @intCast(if (loc.kind == .sse) as.vec + loc.n else loc.n),
                 .a = @intCast(at.n),
                 .imm = off,
@@ -708,13 +766,140 @@ fn textOf(cx: *const front.Ctx, arena: Allocator, a: *const front.Assembly, o: t
     return .{ .bytes = try std.mem.concat(arena, u8, &.{ c.bytes, stores.items }), .fixes = c.fixes };
 }
 
+threadlocal var refusal: [400]u8 = undefined;
+/// The name of an operand that is a symbol, in the text for the other assembler.
+const operand_prefix = "__sig_operand_";
+
+/// What asm.sig does not know goes to zpm's assembler, which knows nearly all instructions.
+fn assembled(cx: *const front.Ctx, arena: Allocator, source: []const u8, ops: []const text_asm.Operand, o: text_asm.Options) Error!text_asm.Code {
+    if (!assembler.have) return no(text_asm.why);
+    // It would put the constant behind the text, into the way of the program.
+    var lines = std.mem.splitAny(u8, source, "\n;");
+    while (lines.next()) |line| {
+        if (std.ascii.findIgnoreCase(line, "ldr") != null and std.mem.findScalar(u8, line, '=') != null) return no(text_asm.why);
+    }
+    const Operand = assembler.lib.inline_asm.Operand;
+    const names = struct {
+        fn of(gpa: Allocator, r: u8, double: bool) Allocator.Error![]const u8 {
+            if (r < as.vec) return gpa.print("r{d}", .{r});
+            const n = r - as.vec;
+            return if (double) gpa.print("d{d}", .{n}) else gpa.print("s{d}", .{2 * n});
+        }
+    };
+    const theirs = try arena.alloc(Operand, ops.len);
+    for (ops, theirs) |*mine, *x| x.* = .{ .name = mine.name, .value = switch (mine.is) {
+        .reg => |r| .{ .reg = try names.of(arena, r, false) },
+        .double => |r| .{ .reg = try names.of(arena, r, true) },
+        .mem => |r| .{ .mem = .{ .base = try names.of(arena, r, false) } },
+        .imm => |k| .{ .imm = k },
+        .sym => |k| .{ .symbol = .{ .name = try arena.print("{s}{d}", .{ operand_prefix, k.id }), .addend = k.off } },
+    } };
+    const target = assembler.targetOf(cx.target) orelse return no(text_asm.why);
+    var message: assembler.Message = .{};
+    var code = assembler.inlined(cx.gpa, source, theirs, target, &message) catch |e| switch (e) {
+        error.OutOfMemory => |x| return x,
+        error.Refused => return no(std.fmt.bufPrint(&refusal, "inline assembly: {s}", .{message.text()}) catch text_asm.why),
+    };
+    defer code.deinit(cx.gpa);
+    if (code.out.sections.len == 0) return .{ .bytes = &.{}, .fixes = &.{} };
+    const section = &code.out.sections[0];
+    if (!o.aligned and section.alignment > @as(u32, if (o.thumb) 2 else 4)) return no("inline assembly that aligns what follows");
+    const pipe: i64 = if (o.thumb) 4 else 8;
+    const relocs = code.out.relocsOf(0);
+    const fixes = try arena.alloc(text_asm.Fix, relocs.len);
+    for (relocs, fixes) |*r, *fix| {
+        const kind: text_asm.Kind = switch (@as(std.elf.R_ARM, @fromBackingInt(r.kind))) {
+            .CALL, .THM_CALL => .call,
+            .JUMP24, .THM_JUMP24 => .jump,
+            .MOVW_ABS_NC, .THM_MOVW_ABS_NC => .movw,
+            .MOVT_ABS, .THM_MOVT_ABS => .movt,
+            .ABS32 => .abs,
+            .REL32 => .rel,
+            else => return no("such a use of a symbol in inline assembly"),
+        };
+        if (r.special != .none or r.minus != null) return no("a difference of symbols in inline assembly");
+        const symbol = switch (r.target) {
+            .symbol => |k| &code.out.symbols[k],
+            else => return no("the address of a label in inline assembly"),
+        };
+        if (symbol.place != .undefined) return no("the address of a label in inline assembly");
+        const near = kind == .call or kind == .jump;
+        fix.* = .{
+            .at = @intCast(r.offset),
+            .kind = kind,
+            .off = r.addend + (if (near) pipe else 0),
+            .target = if (std.mem.cutPrefix(u8, symbol.name, operand_prefix)) |k|
+                .{ .sym = std.fmt.parseInt(u32, k, 10) catch return no("a symbol in inline assembly") }
+            else
+                .{ .name = try arena.dupe(u8, symbol.name) },
+        };
+    }
+    return .{ .bytes = try arena.dupe(u8, section.bytes), .fixes = fixes };
+}
+
 // Addresses.
 
-fn addressSize(cpu: *const Cpu) u16 {
-    return if (cpu.v7) 8 else 12;
+/// How a register gets the address of a symbol.
+const How = enum {
+    /// It is in the code.
+    absolute,
+    /// The distance is.
+    relative,
+    /// From the linker's table: the symbol may be in a shared library.
+    table,
+    /// This thread's copy of a variable of the program itself, at a distance from the thread
+    /// pointer that the linker knows.
+    thread,
+    /// The distance is in the linker's table.
+    thread_table,
+    /// See `threadPair`: the address of the pair.
+    thread_pair,
+
+    fn size(how: How, cpu: *const Cpu) u16 {
+        const t = cpu.thumb;
+        return switch (how) {
+            .absolute => if (cpu.v7) 8 else 12,
+            .relative => if (!cpu.v7) 16 else if (t) 10 else 12,
+            .table => 16,
+            .thread => if (t) 18 else 20,
+            .thread_table => if (t) 22 else 24,
+            .thread_pair => if (t) 14 else 16,
+        };
+    }
+};
+fn reach(zcu: *const Zcu, x: front.Sym) How {
+    const ip = &zcu.intern_pool;
+    const pic = zcu.comp.config.pic;
+    switch (x) {
+        .tls => |nav| return if (threadPair(zcu)) .thread_pair else if (ip.getNav(nav).getExtern(ip) != null) .thread_table else .thread,
+        .nav => |nav| if (pic) if (ip.getNav(nav).getExtern(ip)) |e| {
+            if (e.visibility == .default and e.relocation == .any) return .table;
+        },
+        // The function may be in a shared library.
+        .name => |name| if (pic or stack_protector.isVariable(name)) return .table,
+        else => {},
+    }
+    return if (pic) .relative else .absolute;
 }
-fn tlsSize(cpu: *const Cpu) u16 {
-    return if (cpu.thumb) 18 else 20;
+/// What comes from the linker's table is the symbol itself: a distance from it is added behind.
+fn wholeEntries(f: *ir.Func, zcu: *const Zcu, syms: []const front.Sym) ir.Error!void {
+    for (f.rpo[0..f.nr]) |block| {
+        var v = f.blocks[block].first;
+        while (v != none) : (v = f.insts[v].next) {
+            const i = f.insts[v];
+            if (i.op != .sym or i.imm == 0) continue;
+            switch (reach(zcu, syms[i.aux])) {
+                .table, .thread_table, .thread_pair => {},
+                .absolute, .relative, .thread => continue,
+            }
+            const x = try f.before(v, .{ .op = .sym, .ty = i.ty, .aux = i.aux, .loc = i.loc });
+            const add = &f.insts[v];
+            add.op = .add;
+            add.a = x;
+            add.b = none;
+            add.aux = none;
+        }
+    }
 }
 fn put32(b: []u8, x: u32) void {
     std.mem.writeInt(u32, b[0..4], x, .little);
@@ -729,26 +914,106 @@ fn put16(b: []u8, x: u16) void {
 }
 
 /// Where in the instructions the linker's part is.
-const Hole = struct { at: u32, kind: Mir.Kind };
-const Holes = struct { h: [2]Hole, n: usize };
+const Hole = struct { at: u32, kind: Mir.Kind, addend: i32 = 0 };
+const Holes = struct {
+    h: [2]Hole,
+    n: usize,
 
-/// Register `d` gets a symbol's address: `addressSize` bytes.
-fn address(cpu: *const Cpu, b: []u8, d: u8) ir.Error!Holes {
-    if (cpu.v7) {
+    fn one(at: u32, kind: Mir.Kind, addend: i32) Holes {
+        return .{ .h = .{ .{ .at = at, .kind = kind, .addend = addend }, undefined }, .n = 1 };
+    }
+};
+
+/// Register `d` gets a symbol's address: `how.size` bytes. All but `absolute` may change r12.
+fn address(cpu: *const Cpu, how: How, b: []u8, d: u8) ir.Error!Holes {
+    const r: u32 = d;
+    if (r > 14 or r == 13 or (how != .absolute and r == 12)) return error.Unsupported;
+    if (cpu.v7 and (how == .absolute or how == .relative)) {
         for ([_]as.Op{ .movw, .movt }, 0..) |op, k| {
             const x = try as.encode(.{ .op = op, .d = d, .imm = 0 }, 0, .{ .thumb = cpu.thumb });
             if (x.n != 4) return error.Unsupported;
             @memcpy(b[4 * k ..][0..4], x.b[0..4]);
         }
-        return .{ .h = .{ .{ .at = 0, .kind = .movw }, .{ .at = 4, .kind = .movt } }, .n = 2 };
+        if (how == .absolute) return .{ .h = .{ .{ .at = 0, .kind = .movw }, .{ .at = 4, .kind = .movt } }, .n = 2 };
+        // The program counter is one or two instructions ahead of the addition.
+        const ahead: i32 = if (cpu.thumb) 12 else 16;
+        if (cpu.thumb) put16(b[8..], plusHigh(r, 15)) else put32(b[8..], 0xe08f0000 | (r << 12) | r); // add d, pc
+        return .{ .h = .{
+            .{ .at = 0, .kind = .movw_pc, .addend = -ahead },
+            .{ .at = 4, .kind = .movt_pc, .addend = 4 - ahead },
+        }, .n = 2 };
+    }
+    if (cpu.thumb) switch (how) {
+        .absolute, .relative => return error.Unsupported, // ARMv7 only
+        .thread => return threadLocal(cpu, b, d),
+        // The numbers may stand at any even address: they are read as ones that are not aligned.
+        .table => {
+            put16(b, 0x4678 | highBit(r)); // mov d, pc: 4 bytes from the start
+            putHalves(b[2..], 0xf8d0c008 | (r << 16)); // ldr.w ip, [d, #8]
+            putHalves(b[6..], 0xf850000c | (r << 16) | (r << 12)); // ldr.w d, [d, ip]
+            put16(b[10..], 0xe001); // b over the number
+            put32(b[12..], 0);
+            return .one(12, .table, 8);
+        },
+        .thread_table => {
+            put16(b, 0x4678 | highBit(r)); // mov d, pc
+            putHalves(b[2..], 0xf8d0c00e | (r << 16)); // ldr.w ip, [d, #14]
+            putHalves(b[6..], 0xf850000c | (r << 16) | (r << 12)); // ldr.w d, [d, ip]
+            putHalves(b[10..], 0xee1dcf70); // mrc p15, 0, ip, c13, c0, 3
+            put16(b[14..], plusHigh(r, 12)); // add d, ip
+            put16(b[16..], 0xe001);
+            put32(b[18..], 0);
+            return .one(18, .tls_table, 14);
+        },
+        .thread_pair => {
+            put16(b, 0x4678 | highBit(r)); // mov d, pc
+            putHalves(b[2..], 0xf8d0c006 | (r << 16)); // ldr.w ip, [d, #6]
+            put16(b[6..], plusHigh(r, 12)); // add d, ip
+            put16(b[8..], 0xe001);
+            put32(b[10..], 0);
+            return .one(10, .tls_pair, 6);
+        },
+    };
+    switch (how) {
+        .absolute => {}, // below
+        .thread => return threadLocal(cpu, b, d),
+        .relative, .table, .thread_pair => {
+            put32(b, 0xe59f0004 | (r << 12)); // ldr d, [pc, #4]
+            // add d, pc, d; or ldr d, [pc, d]: 12 bytes from the start, where the number is
+            put32(b[4..], @as(u32, if (how == .table) 0xe79f0000 else 0xe08f0000) | (r << 12) | r);
+            put32(b[8..], 0xea000000); // b over the number
+            put32(b[12..], 0);
+            return .one(12, switch (how) {
+                .relative => .rel,
+                .table => .table,
+                else => .tls_pair,
+            }, 0);
+        },
+        .thread_table => {
+            put32(b, 0xee1d0f70 | (r << 12)); // mrc p15, 0, d, c13, c0, 3
+            put32(b[4..], 0xe59fc008); // ldr ip, [pc, #8]
+            put32(b[8..], 0xe79fc00c); // ldr ip, [pc, ip]: 16 bytes from the start
+            put32(b[12..], 0xe080000c | (r << 16) | (r << 12)); // add d, d, ip
+            put32(b[16..], 0xea000000);
+            put32(b[20..], 0);
+            return .one(20, .tls_table, 4);
+        },
     }
     // ldr d, [pc]; b over it; the address
-    put32(b, 0xe59f0000 | (@as(u32, d) << 12));
+    put32(b, 0xe59f0000 | (r << 12));
     put32(b[4..], 0xea000000);
     put32(b[8..], 0);
     return .{ .h = .{ .{ .at = 8, .kind = .abs }, undefined }, .n = 1 };
 }
-/// Register `d` gets the address of this thread's copy of a variable: `tlsSize` bytes. Changes r12.
+/// A register of a short Thumb instruction that has the fourth bit of its number elsewhere.
+fn highBit(r: u32) u16 {
+    return @intCast(((r & 8) << 4) | (r & 7));
+}
+/// add r, s
+fn plusHigh(r: u32, s: u32) u16 {
+    return @intCast(0x4400 | highBit(r) | (s << 3));
+}
+/// `address` for `thread`.
 fn threadLocal(cpu: *const Cpu, b: []u8, d: u8) Holes {
     const r: u32 = d;
     if (cpu.thumb) {
@@ -780,7 +1045,9 @@ fn finish(cx: *const front.Ctx, cpu: *const Cpu, w: *arm32.Words, syms: []const 
     for (w.refs[0..w.nr]) |r| {
         const bytes = w.b[r.at..w.n];
         const x = syms[r.m.aux];
-        if (r.m.op == .bl) switch (x) {
+        if (r.m.op == .tail) {
+            try refs.append(gpa, .{ .at = r.at, .kind = .jump, .addend = @intCast(-pipe), .target = try targetOf(gpa, x) });
+        } else if (r.m.op == .bl) switch (x) {
             .breakpoint => if (cpu.thumb) put16(bytes, 0xbe00) else put32(bytes, 0xe1200070),
             .assembly => {
                 const c = &texts[r.m.aux].?;
@@ -809,11 +1076,16 @@ fn finish(cx: *const front.Ctx, cpu: *const Cpu, w: *arm32.Words, syms: []const 
             },
             else => try refs.append(gpa, .{ .at = r.at, .kind = .call, .addend = @intCast(-pipe), .target = try targetOf(gpa, x) }),
         } else {
+            const how = reach(cx.pt.zcu, x);
             // The way to it goes through that one.
-            if (x == .tls and r.m.d == 12) return no("a thread-local variable in r12");
-            const h = if (x == .tls) threadLocal(cpu, bytes, r.m.d) else try address(cpu, bytes, r.m.d);
+            if (how != .absolute and r.m.d == 12) return no("such an address in r12");
+            switch (how) {
+                .table, .thread_table, .thread_pair => if (r.m.imm != 0) return no("a distance from an address in the linker's table"),
+                .absolute, .relative, .thread => {},
+            }
+            const h = try address(cpu, how, bytes, r.m.d);
             const off = std.math.cast(i32, r.m.imm) orelse return no("a far address");
-            for (h.h[0..h.n]) |k| try refs.append(gpa, .{ .at = r.at + k.at, .kind = k.kind, .addend = off, .target = try targetOf(gpa, x) });
+            for (h.h[0..h.n]) |k| try refs.append(gpa, .{ .at = r.at + k.at, .kind = k.kind, .addend = k.addend +% off, .target = try targetOf(gpa, x) });
         }
     }
     const code = try gpa.dupe(u8, w.b[0..w.n]);
@@ -827,7 +1099,7 @@ fn targetOf(gpa: Allocator, x: front.Sym) Error!Mir.Target {
         .name => |name| .{ .name = try gpa.dupe(u8, name) },
         .lazy => |ty| .{ .lazy = .{ .kind = .const_data, .ty = ty } },
         .lazy_code => |ty| .{ .lazy = .{ .kind = .code, .ty = ty } },
-        .breakpoint, .assembly, .cas16 => no("the address of an instruction"),
+        .breakpoint, .assembly, .cas16, .count, .guard, .pause => no("the address of an instruction"),
     };
 }
 
@@ -843,12 +1115,13 @@ pub fn emitLazy(
     const ip = &zcu.intern_pool;
     const ty: Type = .fromInterned(lazy.ty);
     const target = zcu.getTarget();
-    if (ty.zigTypeTag(zcu) != .@"enum" or missing(target, zcu) != null) return error.Unsupported;
+    if (ty.zigTypeTag(zcu) != .@"enum" or missing(target) != null) return error.Unsupported;
     const names = ip.loadEnumType(lazy.ty).field_names;
     var arena_state: std.heap.ArenaAllocator = .init(zcu.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const cpu: Cpu = .of(target);
+    const how: How = if (zcu.comp.config.pic) .relative else .absolute;
     const labels = try arena.alloc(u32, names.len + 1);
     @memset(labels, none);
     var p: arm32.Words = .{
@@ -858,7 +1131,7 @@ pub fn emitLazy(
         .starts = try arena.alloc(u32, 25 * (names.len + 1)),
         .jumps = try arena.alloc(arm32.Words.Jump, 2 * names.len + 1),
         .refs = try arena.alloc(arm32.Words.Ref, names.len + 1),
-        .sym_bytes = addressSize(&cpu),
+        .sym_bytes = how.size(&cpu),
     };
     table(pt, ty, names, &cpu, &p) catch |e| switch (e) {
         error.NoSpace => unreachable, // more than enough above
@@ -866,11 +1139,11 @@ pub fn emitLazy(
     };
     var refs: std.ArrayList(Mir.Ref) = .empty;
     for (p.refs[0..p.nr]) |r| {
-        const h = address(&cpu, p.b[r.at..p.n], r.m.d) catch return error.Unsupported;
+        const h = address(&cpu, how, p.b[r.at..p.n], r.m.d) catch return error.Unsupported;
         for (h.h[0..h.n]) |k| try refs.append(arena, .{
             .at = r.at + k.at,
             .kind = k.kind,
-            .addend = std.math.cast(i32, r.m.imm) orelse return error.Unsupported,
+            .addend = k.addend +% (std.math.cast(i32, r.m.imm) orelse return error.Unsupported),
             .target = .{ .lazy = .{ .kind = .const_data, .ty = lazy.ty } },
         });
     }

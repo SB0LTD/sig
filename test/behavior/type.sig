@@ -108,7 +108,6 @@ test "@Pointer on @typeInfo round-trips sentinels" {
 }
 
 test "Type.Opaque" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
@@ -126,7 +125,6 @@ fn add(a: i32, b: i32) i32 {
 }
 
 test "Type.Struct" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
@@ -219,7 +217,6 @@ test "reified struct default value pointer with unresolved field layout" {
 }
 
 test "Type.Enum" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const Foo = @Enum(u8, .exhaustive, &.{ "a", "b" }, &.{ 1, 5 });
@@ -255,7 +252,6 @@ test "Type.Enum" {
 }
 
 test "Type.Union" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const Untagged = @Union(.@"extern", null, &.{ "int", "float" }, &.{ i32, f32 }, &.{ .{}, .{} });
@@ -315,7 +311,6 @@ test "Type.Union from empty Type.Enum" {
 }
 
 test "Type.Fn" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const some_opaque = opaque {};
@@ -390,7 +385,6 @@ test "empty struct assigned to reified struct field" {
 }
 
 test "struct field names sliced at comptime from larger string" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
 
     const text =
         \\f1

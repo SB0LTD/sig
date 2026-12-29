@@ -13,7 +13,6 @@ pub const Bar = struct {
 
 test "@hasDecl" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     try expect(@hasDecl(Foo, "public_thing"));
     try expect(!@hasDecl(Foo, "private_thing"));
@@ -26,7 +25,6 @@ test "@hasDecl" {
 
 test "@hasDecl using a sliced string literal" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     try expect(@hasDecl(@This(), "Bar") == true);
     try expect(@hasDecl(@This(), "Bar"[0..0]) == false);

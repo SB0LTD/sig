@@ -27,11 +27,9 @@ extern fn @"break"() Id;
 extern fn an_alias_of_some_non_c_keyword_function() Id;
 
 test "import c keywords" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_wasm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     try std.testing.expect(int == .c_keyword_variable);
     try std.testing.expect(long == .c_keyword_variable);

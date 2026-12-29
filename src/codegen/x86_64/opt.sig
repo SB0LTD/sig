@@ -14,6 +14,7 @@ const Mir = @import("Mir.sig");
 const Lower = @import("Lower.sig");
 const abi = @import("abi.sig");
 const stack_protector = @import("../stack_protector.sig");
+const coverage = @import("../coverage.sig");
 const bits = @import("bits.sig");
 const Register = bits.Register;
 
@@ -62,9 +63,8 @@ fn traceReg() Register {
 /// Whether `cg`'s function has been generated.
 pub fn generate(cg: *CodeGen, func: *const InternPool.Key.Func, call_info: *const CodeGen.CallMCValues) std.mem.Allocator.Error!bool {
     if (cg.target.cpu.arch != .x86_64 or !front.wants(cg.pt, cg.mod, func, cg.air.instructions.len)) return false;
-    // Only the frames of `CodeGen` have a guard value.
-    if (stack_protector.needed(cg.pt.zcu, cg.mod, cg.air)) return false;
-    const cx = context(cg, call_info);
+    var cx = context(cg, call_info);
+    cx.func = func;
     return front.drive(&cx, func, Job{ .cg = cg, .cx = &cx, .func = func, .call_info = call_info });
 }
 
@@ -73,8 +73,6 @@ pub fn summarize(pt: Zcu.PerThread, func_index: InternPool.Index, air: Air, live
     const zcu = pt.zcu;
     const func = zcu.funcInfo(func_index);
     const mod = zcu.navFileScope(func.owner_nav).mod.?;
-    // Its array must not end up in the frame of a caller that has no guard value.
-    if (stack_protector.needed(zcu, mod, air)) return;
     var cg: CodeGen = .{
         .gpa = zcu.gpa,
         .pt = pt,
@@ -242,7 +240,9 @@ const Job = struct {
         const before = cg.mir_instructions.len;
         const extra = cg.mir_extra.items.len;
         const strings = cg.mir_string_bytes.items.len;
+        const counted = cg.mir_coverage.items.len;
         errdefer {
+            cg.mir_coverage.shrinkRetainingCapacity(counted);
             cg.mir_instructions.shrinkRetainingCapacity(before);
             cg.mir_extra.shrinkRetainingCapacity(extra);
             cg.mir_string_bytes.shrinkRetainingCapacity(strings);
@@ -542,7 +542,7 @@ const Sink = struct {
                     .nav => |x| .{ .nav = x },
                     .uav => |x| .{ .uav = x },
                     .lazy => |x| .{ .lazy_sym = .{ .kind = .const_data, .ty = x } },
-                    .name, .tls, .lazy_code, .breakpoint, .assembly, .cas16 => return error.Unsupported,
+                    .name, .tls, .lazy_code, .breakpoint, .assembly, .cas16, .count, .guard, .pause => return error.Unsupported,
                 },
                 .mod = .{ .rm = .{ .size = .qword } },
             }),
@@ -629,6 +629,22 @@ const Sink = struct {
                 .lazy_code => |x| try cg.asmImmediate(.{ ._, .call }, .{ .lazy_sym = .{ .kind = .code, .ty = x } }),
                 .breakpoint => try cg.asmOpOnly(.{ ._3, .int }),
                 .cas16 => try cg.asmMemory(.{ .@"lock _16b", .cmpxchg }, .{ .base = .{ .reg = .rdi }, .mod = .{ .rm = .{ .size = .xword } } }),
+                .count => {
+                    const counters = r(opt.regalloc.scratch_gp, .i64);
+                    try cg.asmRegisterMemory(.{ ._, .lea }, counters, .{ .base = .{ .extern_func = try cg.addString(coverage.counters_name) } });
+                    // `Emit` adds the number of the function's first one.
+                    const nr = cg.mir_coverage.items.len;
+                    try cg.mir_coverage.append(cg.gpa, @intCast(cg.mir_instructions.len));
+                    try cg.asmMemoryImmediate(.{ .@"lock _", .add }, .{
+                        .base = .{ .reg = counters },
+                        .mod = .{ .rm = .{ .size = .byte, .disp = @intCast(nr) } },
+                    }, .u(1));
+                },
+                .guard => try cg.asmRegisterMemory(.{ ._, .mov }, .rax, switch (stack_protector.guard(cg.target)) {
+                    .thread => |offset| .{ .base = .{ .reg = .fs }, .mod = .{ .rm = .{ .size = .qword, .disp = offset } } },
+                    .symbol => |name| .{ .base = .{ .extern_func = try cg.addString(name) }, .mod = .{ .rm = .{ .size = .qword } } },
+                }),
+                .pause => try cg.asmOpOnly(.{ ._, .pause }),
                 .uav, .lazy, .assembly => return error.Unsupported,
             },
             .call_reg => try cg.asmRegister(.{ ._, .call }, r(m.a, .i64)),

@@ -404,9 +404,11 @@ pub fn resolve(options: Options) ResolveError!Config {
         }
 
         if (options.any_sanitize_thread) {
-            // Thread sanitization instrumentation requires the LLVM backend.
-            if (options.use_llvm == false) return error.SanitizeThreadRequiresLlvmBackend;
-            break :b true;
+            if (!target_util.supportsThreadSanitizer(target, std.sig.compilerBackend(target, false))) {
+                if (options.use_llvm == false) return error.SanitizeThreadRequiresLlvmBackend;
+                break :b true;
+            }
+            break :b options.use_llvm orelse use_lib_llvm;
         }
 
         if (options.any_fuzz) {

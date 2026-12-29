@@ -80,6 +80,10 @@ pub fn emit(
     if (Zcu.have_optimizer) if (mir.code) |*c| {
         const start = w.end;
         try c.emit(lf, pt, atom_index, w);
+        for (c.points) |at| @import("../coverage.sig").add(zcu, func.owner_nav, at) catch |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            error.TooManyPoints => return zcu.codegenFail(func.owner_nav, "too much code for the counters of the fuzzer", .{}),
+        };
         switch (debug_output) {
             inline .dwarf, .dwarf2 => |dw| {
                 var line = func.lbrace_line;

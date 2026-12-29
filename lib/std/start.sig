@@ -14,7 +14,20 @@ const root = @import("root");
 
 const start_sym_name = if (native_arch.isMips()) "__start" else "_start";
 
+/// Starts ThreadSanitizer's library before anything calls it. LLVM adds this by itself.
+const thread_sanitizer = struct {
+    extern fn __tsan_init() callconv(.c) void;
+    const init: *const fn () callconv(.c) void linksection(if (builtin.object_format == .macho)
+        "__DATA,__mod_init_func,mod_init_funcs"
+    else
+        ".init_array") = &__tsan_init;
+};
+
 comptime {
+    if (builtin.sanitize_thread and builtin.sig_backend != .stage2_llvm and builtin.output_mode == .Exe) {
+        @export(&thread_sanitizer.init, .{ .name = "__sig_tsan_init", .visibility = .hidden });
+    }
+
     // No matter what, we import the root file, so that any export, test, comptime
     // decls there get run.
     _ = root;

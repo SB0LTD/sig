@@ -3730,8 +3730,14 @@ fn writeImage(l: *Linker) Error!void {
     try file.appendNTimes(arena, 0, body_end);
     for (l.outputs.items, 0..) |output, number| {
         const bytes = file.items[output.file_offset..][0..output.file_size];
-        // int3 between functions, so that a stray jump stops.
-        if (output.flags & scn.execute != 0 and o.machine != .aarch64) @memset(bytes, 0xcc);
+        // int3 or brk between functions, so that a stray jump stops.
+        if (output.flags & scn.execute != 0) {
+            if (o.machine != .aarch64) {
+                @memset(bytes, 0xcc);
+            } else for (0..bytes.len / 4) |i| {
+                std.mem.writeInt(u32, bytes[4 * i ..][0..4], 0xd43e0000, .little);
+            }
+        }
         for (output.sections.items) |index| {
             const section = l.sections.items[index];
             if (section.size == 0 or isZeroFilled(section)) continue;

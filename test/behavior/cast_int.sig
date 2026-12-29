@@ -7,9 +7,7 @@ const minInt = std.math.minInt;
 
 test "@intCast i32 to u7" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     var x: u128 = maxInt(u128);
     var y: i32 = 120;
@@ -19,7 +17,6 @@ test "@intCast i32 to u7" {
 }
 
 test "coerce i8 to i32 and @intCast back" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     var x: i8 = -5;
@@ -35,7 +32,6 @@ test "coerce i8 to i32 and @intCast back" {
 
 test "coerce non byte-sized integers accross 32bits boundary" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest; // TODO
 
     {
         var v: u21 = 6417;
@@ -139,7 +135,6 @@ test "coerce non byte-sized integers accross 32bits boundary" {
 }
 
 test "i32 sign extends to i128" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
 
     inline for (.{ i8, i16, i32, i64 }) |T| {
@@ -262,9 +257,7 @@ fn intCastValues(comptime Src: type, comptime Dest: type) [8]comptime_int {
 }
 
 test "@intCast between signednesses and widths, scalars and vectors" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_spirv) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_llvm and builtin.cpu.arch == .hexagon) return error.SkipZigTest;
 
@@ -288,9 +281,7 @@ test "@intCast between signednesses and widths, scalars and vectors" {
 }
 
 test "upper half of the unsigned range after @intCast from signed" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     // Each use of the narrowed value is a place where the optimizer or instruction selection can
     // exploit a wrong claim that the top bit is clear.

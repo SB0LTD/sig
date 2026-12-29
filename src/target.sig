@@ -376,7 +376,8 @@ pub fn selfHostedBackendIsAsRobustAsLlvm(target: *const std.Target) bool {
 
 pub fn supportsStackProbing(target: *const std.Target, backend: std.lang.CompilerBackend) bool {
     return switch (backend) {
-        .stage2_aarch64, .stage2_x86, .stage2_x86_64 => true,
+        .stage2_aarch64, .stage2_arm, .stage2_x86, .stage2_x86_64, .stage2_riscv64 => true,
+        .stage2_loongarch => @import("codegen/loongarch.sig").optimizes(target),
         .stage2_llvm => target.os.tag != .windows and target.os.tag != .uefi and (target.cpu.arch.isX86()),
         else => false,
     };
@@ -401,6 +402,30 @@ pub fn supportsStackProtector(target: *const std.Target, backend: std.lang.Compi
             },
             else => false,
         },
+        .stage2_riscv64, .stage2_loongarch, .stage2_arm => !lacksOptimizer(target, backend, .panic_fn) and switch (target.os.tag) {
+            // Android has its own place for the value on RISC-V.
+            .linux => !(target.abi.isAndroid() and target.cpu.arch.isRiscv()),
+            .freebsd, .netbsd, .openbsd => true,
+            else => false,
+        },
+        .stage2_x86 => switch (target.os.tag) {
+            .linux, .freebsd, .netbsd, .openbsd => true,
+            // Microsoft's check takes the value in ecx and has a name of its own.
+            .windows => target.abi != .msvc,
+            else => false,
+        },
+        else => false,
+    };
+}
+
+/// Whether the backend calls ThreadSanitizer's library, which only knows processors of 64 bits.
+pub fn supportsThreadSanitizer(target: *const std.Target, backend: std.lang.CompilerBackend) bool {
+    if (backend == .stage2_llvm) return true;
+    if (!@import("Zcu.sig").have_optimizer or target.ptrBitWidth() != 64) return false;
+    return switch (backend) {
+        .stage2_x86_64, .stage2_aarch64 => target.ofmt == .elf or target.ofmt == .macho,
+        .stage2_riscv64 => target.ofmt == .elf,
+        .stage2_loongarch => target.ofmt == .elf and target.cpu.arch == .loongarch64,
         else => false,
     };
 }
@@ -924,8 +949,8 @@ pub fn supportsTailCall(target: *const std.Target, backend: std.lang.CompilerBac
             return @import("codegen/llvm.sig").supportsTailCall(target);
         },
         .stage2_c => return true,
-        // codegen/riscv64/opt.sig
-        .stage2_riscv64 => return @import("Zcu.sig").have_optimizer,
+        // codegen/riscv64/opt.sig, codegen/arm/opt.sig, codegen/x86/opt.sig
+        .stage2_riscv64, .stage2_arm, .stage2_x86 => return @import("Zcu.sig").have_optimizer,
         .stage2_loongarch => return @import("codegen/loongarch.sig").optimizes(target),
         .stage2_s390x => return @import("codegen/s390x.sig").optimizes(target),
         .stage2_mips => return @import("codegen/mips.sig").optimizes(target),
@@ -1035,7 +1060,7 @@ pub inline fn backendSupportsFeature(backend: std.lang.CompilerBackend, comptime
         .error_return_trace => switch (backend) {
             // A processor that only has the optimizer (codegen/opt.sig) belongs here once it fills
             // in `Ctx.trace`.
-            .stage2_llvm, .stage2_x86_64, .stage2_aarch64, .stage2_arm, .stage2_riscv64, .stage2_loongarch, .stage2_s390x, .stage2_mips => true,
+            .stage2_llvm, .stage2_x86_64, .stage2_aarch64, .stage2_arm, .stage2_riscv64, .stage2_loongarch, .stage2_x86, .stage2_s390x, .stage2_mips => true,
             else => false,
         },
         .is_named_enum_value => switch (backend) {

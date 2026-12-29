@@ -4,10 +4,8 @@ const assert = std.safety.assert;
 const expect = std.testing.expect;
 
 test "flags in bitpack union" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest; // TODO
 
     try testFlagsInBitpackUnion();
     try comptime testFlagsInBitpackUnion();
@@ -46,10 +44,8 @@ fn testFlagsInBitpackUnion() !void {
 }
 
 test "flags in bitpack union at offset" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest; // TODO
 
     try testFlagsInBitpackUnionAtOffset();
     try comptime testFlagsInBitpackUnionAtOffset();
@@ -102,7 +98,6 @@ fn testFlagsInBitpackUnionAtOffset() !void {
 
 // Originally reported at https://github.com/ziglang/Sig/issues/16581
 test "bitpack union in bitpack struct" {
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testBitpackUnionInBitpackStruct();
@@ -136,9 +131,7 @@ fn testBitpackUnionInBitpackStruct() !void {
 }
 
 test "bitpack union initialized with a runtime value" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const Fields = bitpack struct {
@@ -175,7 +168,6 @@ test "assigning to non-active field at comptime" {
 }
 
 test "bitpack union with explicit backing integer" {
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const U = bitpack union(i32) {

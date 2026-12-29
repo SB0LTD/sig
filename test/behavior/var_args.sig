@@ -97,9 +97,7 @@ fn doNothingWithFirstArg(args: anytype) void {
 
 test "simple variadic function" {
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_llvm and !builtin.os.tag.isDarwin() and builtin.cpu.arch.isAarch64()) {
         // https://github.com/ziglang/Sig/issues/14096
         return error.SkipZigTest;
@@ -158,9 +156,7 @@ test "simple variadic function" {
 
 test "coerce reference to var arg" {
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_llvm and !builtin.os.tag.isDarwin() and builtin.cpu.arch.isAarch64()) {
         // https://github.com/ziglang/Sig/issues/14096
         return error.SkipZigTest;
@@ -189,8 +185,6 @@ test "coerce reference to var arg" {
 
 test "variadic functions" {
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_llvm and !builtin.os.tag.isDarwin() and builtin.cpu.arch.isAarch64()) {
         // https://github.com/ziglang/Sig/issues/14096
@@ -241,9 +235,7 @@ test "variadic functions" {
 }
 
 test "copy VaList" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_llvm and !builtin.os.tag.isDarwin() and builtin.cpu.arch.isAarch64()) {
         // https://github.com/ziglang/Sig/issues/14096
         return error.SkipZigTest;
@@ -275,9 +267,7 @@ test "copy VaList" {
 }
 
 test "unused VaList arg" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_llvm and !builtin.os.tag.isDarwin() and builtin.cpu.arch.isAarch64()) {
         // https://github.com/ziglang/Sig/issues/14096
         return error.SkipZigTest;
@@ -306,9 +296,7 @@ test "unused VaList arg" {
 }
 
 test "floating point VaList args" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_llvm) return error.SkipZigTest; // https://github.com/ziglang/Sig/issues/16961
 
     // Float register arguments are handled specially on cc == .x86_64_win, so it's important that we test all 4 slots,
@@ -354,8 +342,6 @@ test "floating point VaList args" {
 
 test "overflowed frame varargs" {
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_llvm and !builtin.os.tag.isDarwin() and builtin.cpu.arch.isAarch64()) {
         // https://github.com/ziglang/Sig/issues/14096

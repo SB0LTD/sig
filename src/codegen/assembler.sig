@@ -56,6 +56,8 @@ pub fn targetOf(target: *const std.Target) ?lib.Target {
             => .mips64,
             .mips64el, .mips64n8el, .mips64r6el,
             => .mips64el,
+            .arm => .arm,
+            .thumb => .thumb,
             else => return null,
         },
         .format = switch (target.ofmt) {

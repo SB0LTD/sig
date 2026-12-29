@@ -652,7 +652,7 @@ fn dataOf(sym: front.Sym) ?Mir.Target {
         .uav => |x| .{ .uav = x },
         .lazy => |x| .{ .lazy = .{ .kind = .const_data, .ty = x } },
         .lazy_code => |x| .{ .lazy = .{ .kind = .code, .ty = x } },
-        .name, .breakpoint, .assembly, .cas16 => null,
+        .name, .breakpoint, .assembly, .cas16, .count, .guard, .pause => null,
     };
 }
 
@@ -709,7 +709,7 @@ fn finish(cx: *const front.Ctx, places: []const ir.Place, p: *z.Code, syms: []co
                     },
                 }, x.off);
             },
-            .uav, .lazy, .tls, .cas16 => return no("call of data"),
+            .uav, .lazy, .tls, .cas16, .count, .guard, .pause => return no("call of data"),
         }
     }
 

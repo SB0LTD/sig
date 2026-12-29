@@ -37,7 +37,8 @@ pub fn isIndirect(target: *const std.Target, ip: *const InternPool, nav: InternP
 pub fn keepsVectors(zcu: *Zcu, nav: InternPool.Nav.Index) bool {
     if (!Zcu.have_optimizer) return false;
     if (zcu.comp.environ_map.get("SIG_OPTIMIZER")) |x| if (std.mem.eql(u8, x, "off")) return false;
-    return @import("opt.sig").Inliner.usable(zcu.navFileScope(nav).mod.?);
+    const mod = zcu.navFileScope(nav).mod.?;
+    return mod.sanitize_thread or @import("opt.sig").Inliner.usable(mod);
 }
 pub const vector_features: *const Air.Legalize.Features = features: {
     var set = all_features;
@@ -236,6 +237,9 @@ pub fn generate(
         try split.?.legalize(pt, &all_features);
         // Nothing was a vector: it would be refused again.
         if (split.?.instructions.len != whole.instructions.len) if (try opt.generate(pt, func_index, &split.?)) |mir| return mir;
+        const front = @import("opt.sig");
+        if (front.unheard(zcu, zcu.navFileScope(func.owner_nav).mod.?, &func, split.?))
+            return zcu.codegenFail(func.owner_nav, "-fsanitize-thread without LLVM: atomic operations in a function that cannot be translated: {s}", .{front.why});
         break :air &split.?;
     };
 

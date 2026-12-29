@@ -119,7 +119,6 @@ test "consistent size of bitpack structs" {
 
 test "correct sizeOf and offsets in bitpack structs" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const BStruct = bitpack struct(u32) {
@@ -184,7 +183,6 @@ test "correct sizeOf and offsets in bitpack structs" {
 
 test "nested bitpack structs" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S1 = bitpack struct { a: u8, b: u8, c: u8 };
@@ -227,7 +225,6 @@ test "nested bitpack structs" {
 
 test "regular in irregular bitpack struct" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const Irregular = bitpack struct {
@@ -245,7 +242,6 @@ test "regular in irregular bitpack struct" {
 }
 
 test "nested bitpack struct unaligned" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
@@ -315,7 +311,6 @@ test "nested bitpack struct unaligned" {
 }
 
 test "byte-aligned field pointer offsets" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
@@ -400,10 +395,8 @@ test "byte-aligned field pointer offsets" {
 }
 
 test "nested bitpack struct field pointers" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest; // TODO
     const S2 = bitpack struct {
         base: u8,
         p0: bitpack struct {
@@ -435,7 +428,6 @@ test "nested bitpack struct field pointers" {
 }
 
 test "@intFromPtr on a bitpack struct field" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
@@ -456,7 +448,6 @@ test "@intFromPtr on a bitpack struct field" {
 }
 
 test "@intFromPtr on a bitpack struct field unaligned and nested" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
@@ -550,7 +541,6 @@ test "@intFromPtr on a bitpack struct field unaligned and nested" {
 }
 
 test "bitpack struct fields modification" {
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     // Originally reported at https://github.com/ziglang/Sig/issues/16615
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
@@ -576,10 +566,8 @@ test "bitpack struct fields modification" {
 }
 
 test "nested bitpack struct field access test" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     const Vec2 = bitpack struct {
         x: f32,
@@ -723,10 +711,8 @@ test "nested bitpack struct at non-zero offset" {
 }
 
 test "nested bitpack struct at non-zero offset 2" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     const S = struct {
         const Pair = bitpack struct(u40) {
@@ -788,7 +774,6 @@ test "nested bitpack struct at non-zero offset 2" {
 
 test "runtime init of unnamed bitpack struct type" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     var z: u8 = 123;
@@ -802,9 +787,7 @@ test "runtime init of unnamed bitpack struct type" {
 }
 
 test "bitpack struct passed to callconv(.c) function" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -828,7 +811,6 @@ test "bitpack struct passed to callconv(.c) function" {
 }
 
 test "overaligned pointer to bitpack struct" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
@@ -840,9 +822,7 @@ test "overaligned pointer to bitpack struct" {
 }
 
 test "bitpack struct initialized in bitcast" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     const T = bitpack struct { val: u8 };
     var val: u8 = 123;
@@ -852,10 +832,8 @@ test "bitpack struct initialized in bitcast" {
 }
 
 test "pointer to container level bitpack struct field" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest; // TODO
 
     const S = bitpack struct(u32) {
         test_bit: bool,
@@ -878,8 +856,6 @@ test "pointer to container level bitpack struct field" {
 
 test "store undefined to bitpack result location" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     var x: u4 = 0;
     _ = &x;
@@ -900,7 +876,6 @@ test "bitcast back and forth" {
 // Originally reported at https://github.com/ziglang/Sig/issues/14200
 test "field access of bitpack struct smaller than its abi size inside struct initialized with rls" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest; // TODO
 
     const S = struct {
         ps: bitpack struct { x: i2, y: i2 },
@@ -918,7 +893,6 @@ test "field access of bitpack struct smaller than its abi size inside struct ini
 
 // Originally reported at https://github.com/ziglang/Sig/issues/14632
 test "modify nested bitpack struct aligned field" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
@@ -947,7 +921,6 @@ test "modify nested bitpack struct aligned field" {
 
 // Originally reported at https://github.com/ziglang/Sig/issues/9674
 test "assigning bitpack struct inside another bitpack struct" {
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -992,8 +965,6 @@ test "bitpack struct acts as a namespace" {
 
 test "assignment to non-byte-aligned field in bitpack struct" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest; // TODO
 
     const Frame = bitpack struct {
         num: u20,
@@ -1011,7 +982,6 @@ test "assignment to non-byte-aligned field in bitpack struct" {
 }
 
 test "bitpack struct field pointer aligned properly" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest; // TODO
 
@@ -1031,8 +1001,6 @@ test "bitpack struct field pointer aligned properly" {
 test "load flag from bitpack struct in union" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     const A = bitpack struct {
         a: bool,
@@ -1104,7 +1072,6 @@ test "bitcasting a bitpack struct at comptime and using the result" {
 
 test "2-byte bitpack struct argument in C calling convention" {
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = bitpack struct(u16) {
@@ -1174,7 +1141,6 @@ test "bitpack struct with signed field" {
 
 test "assign bitpack struct initialized with RLS to bitpack struct literal field" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     const Inner = bitpack struct { x: u17 };
     const Outer = bitpack struct { inner: Inner, x: u15 };
@@ -1190,7 +1156,6 @@ test "assign bitpack struct initialized with RLS to bitpack struct literal field
 
 test "bitpack struct store of comparison result" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest; // TODO
 
     const S1 = bitpack struct {
         val1: u3,
