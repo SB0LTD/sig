@@ -243,7 +243,7 @@ pub fn generate(
     encoding.current_function = ip.getNav(func.owner_nav).fqn.toSlice(ip);
     var isel: Select = .forTypes(pt, air, func.owner_nav, &mod.resolved_target.result);
     defer isel.deinit();
-    isel.wants_marks = !mod.strip and isel.target.ofmt == .coff;
+    isel.wants_marks = !mod.strip;
     const is_sysv = !isel.target.os.tag.isDarwin() and isel.target.os.tag != .windows;
     const is_sysv_var_args = is_sysv and func_type.is_var_args;
     const is_windows_var_args = isel.target.os.tag == .windows and func_type.is_var_args;

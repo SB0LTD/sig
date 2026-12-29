@@ -118,7 +118,51 @@ pub fn emit(
             }
             if (mir.epilogue.len > 0) try wip.setLine(body_end, func.rbrace_line, func.rbrace_column, true);
         },
-        .dwarf, .eh_frame, .dwarf2, .none => {},
+        inline .dwarf, .dwarf2 => |dwarf| {
+            var line = func.lbrace_line;
+            var column = func.lbrace_column;
+            var last: usize = 0;
+            var current = func_index;
+            var callers: std.ArrayList(InternPool.Index) = .empty;
+            defer callers.deinit(zcu.gpa);
+            try dwarf.setPrologueEnd();
+            var it = std.mem.reverseIterator(mir.marks);
+            while (it.next()) |mark| {
+                const pc = body_end - Instruction.size * mark.label;
+                const moved = switch (mark.what) {
+                    .stmt => |x| {
+                        if (x.column != column) try dwarf.setColumn(x.column);
+                        try dwarf.advanceLineAndPc(@as(i33, x.line) - line, pc - last, false);
+                        line = x.line;
+                        column = x.column;
+                        last = pc;
+                        continue;
+                    },
+                    .enter_inline => |callee| moved: {
+                        try callers.append(zcu.gpa, current);
+                        current = callee;
+                        break :moved try dwarf.enterInlineFunc(callee, pc, line, column);
+                    },
+                    .leave_inline => moved: {
+                        current = callers.pop().?;
+                        break :moved try dwarf.leaveInlineFunc(current, pc);
+                    },
+                };
+                // Lines count from the declaration; an incremental line table starts again there.
+                if (moved) {
+                    line = 0;
+                    column = 0;
+                }
+            }
+            if (mir.epilogue.len > 0) {
+                try dwarf.setEpilogueBegin();
+                if (func.rbrace_column != column) try dwarf.setColumn(func.rbrace_column);
+                try dwarf.advanceLineAndPc(@as(i33, func.rbrace_line) - line, body_end - last, false);
+                last = body_end;
+            }
+            try dwarf.advanceLineAndPc(0, w.end - last, true);
+        },
+        .eh_frame, .none => {},
     }
     w.splatByteAll(0, Instruction.size * literals_align_gap) catch unreachable;
     w.writeAll(@ptrCast(mir.literals)) catch unreachable;
