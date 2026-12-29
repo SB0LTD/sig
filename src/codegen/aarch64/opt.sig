@@ -175,6 +175,11 @@ const Job = struct {
         defer gpa.free(labels);
         @memset(labels, none);
         var sink: arm64.Words = .{ .w = words, .labels = labels, .jumps = jumps, .refs = refs, .sym_words = 2, .each = each };
+        // A zpm from before it could do this makes code without lines.
+        const has_lines = @hasField(arm64.Words, "lines");
+        const lines = if (has_lines) try gpa.alloc(arm64.Words.Line, if (cx.mod.strip or cx.target.ofmt != .coff) 0 else room) else {};
+        defer if (has_lines) gpa.free(lines);
+        if (has_lines) sink.lines = lines;
         try arm64.generate(&f, &s, .{
             .lse = cx.target.cpu.has(.aarch64, .lse),
             .frame = !cx.mod.strip or !cx.mod.omit_frame_pointer,
@@ -250,6 +255,12 @@ fn finish(cx: *const front.Ctx, p: *arm64.Words, syms: []const front.Sym) Error!
             }
         }
     }
+    const marks = try gpa.alloc(Mir.Mark, if (@hasField(arm64.Words, "lines")) p.nl else 0);
+    errdefer gpa.free(marks);
+    if (@hasField(arm64.Words, "lines")) for (marks, 0..) |*x, i| {
+        const line = p.lines[p.nl - 1 - i];
+        x.* = .{ .label = p.n - line.at, .what = .{ .stmt = .{ .line = (line.loc >> 12) - 1, .column = line.loc & 4095 } } };
+    };
     const code = try gpa.alloc(Instruction, p.n);
     errdefer gpa.free(code);
     for (code, 0..) |*x, i| x.* = @bitCast(p.w[p.n - 1 - i]);
@@ -272,5 +283,6 @@ fn finish(cx: *const front.Ctx, p: *arm64.Words, syms: []const front.Sym) Error!
         .global_relocs = global_relocs,
         .literal_relocs = &.{},
         .owned_reloc_names = try names.toOwnedSlice(gpa),
+        .marks = marks,
     };
 }

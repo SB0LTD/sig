@@ -82,7 +82,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                         }),
                         else => unreachable,
                     },
-                    .none => {},
+                    .code_view, .none => {},
                 }
                 continue;
             }
@@ -464,6 +464,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                             emit.prev_di_loc.line, emit.prev_di_loc.column,
                         });
                     },
+                    .code_view => |wip| wip.setPrologueEnd(emit.w.end),
                     .eh_frame, .none => {},
                 },
                 .pseudo_dbg_line_stmt_line_column => try emit.dbgAdvanceLineAndPc(.{
@@ -484,7 +485,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                                 emit.prev_di_loc.line, emit.prev_di_loc.column,
                             });
                         },
-                        .eh_frame, .none => {},
+                        .code_view, .eh_frame, .none => {},
                     }
                     try emit.dbgAdvanceLineAndPc(.{
                         .line = mir_inst.data.line_column.line,
@@ -498,6 +499,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                         });
                         try dwarf.enterBlock(emit.w.end);
                     },
+                    .code_view => |wip| try wip.enterBlock(emit.w.end),
                     .eh_frame, .none => {},
                 },
                 .pseudo_dbg_leave_block_none => switch (emit.debug_output) {
@@ -507,6 +509,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                         });
                         try dwarf.leaveBlock(emit.w.end);
                     },
+                    .code_view => |wip| try wip.leaveBlock(emit.w.end),
                     .eh_frame, .none => {},
                 },
                 .pseudo_dbg_enter_inline_func => switch (emit.debug_output) {
@@ -519,6 +522,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                             emit.prev_di_loc.column = 0;
                         }
                     },
+                    .code_view => |wip| try wip.enterInlineFunc(emit.w.end, mir_inst.data.ip_index),
                     .eh_frame, .none => {},
                 },
                 .pseudo_dbg_leave_inline_func => switch (emit.debug_output) {
@@ -531,6 +535,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                             emit.prev_di_loc.column = 0;
                         }
                     },
+                    .code_view => |wip| try wip.leaveInlineFunc(emit.w.end),
                     .eh_frame, .none => {},
                 },
                 .pseudo_dbg_end_none => try emit.dbgAdvanceLineAndPc(.{
@@ -555,7 +560,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                         const DwarfLoc, const addr_loc = switch (tag) {
                             .dwarf => .{ link.File.Dwarf.Loc, "addr_reloc" },
                             .dwarf2 => .{ link.File.Dwarf2.Loc, "addrx_sym" },
-                            .eh_frame, .none => comptime unreachable,
+                            .code_view, .eh_frame, .none => comptime unreachable,
                         };
                         var loc_buf: [2]DwarfLoc = undefined;
                         const loc: DwarfLoc = loc: switch (mir_inst.ops) {
@@ -650,6 +655,36 @@ pub fn emitMir(emit: *Emit) Error!void {
                             loc,
                         );
                     },
+                    .code_view => |wip| {
+                        const local = &emit.lower.mir.locals[local_index];
+                        local_index += 1;
+                        try wip.addVariable(local.name.toSlice(&emit.lower.mir), local.type, switch (mir_inst.ops) {
+                            else => .unknown,
+                            .pseudo_dbg_arg_i_s,
+                            .pseudo_dbg_arg_i_u,
+                            .pseudo_dbg_var_i_s,
+                            .pseudo_dbg_var_i_u,
+                            => .{ .number = switch (emit.lower.imm(mir_inst.ops, mir_inst.data.i.i)) {
+                                .signed => |x| .{ .i = x },
+                                .unsigned => |x| .{ .u = x },
+                            } },
+                            .pseudo_dbg_arg_i_64, .pseudo_dbg_var_i_64 => .{ .number = .{ .u = mir_inst.data.i64 } },
+                            .pseudo_dbg_arg_fa, .pseudo_dbg_var_fa => loc: {
+                                const reg_off = emit.lower.mir.resolveFrameAddr(mir_inst.data.fa);
+                                break :loc .{ .memory = .{ .reg = reg_off.reg.dwarfNum(), .offset = reg_off.off } };
+                            },
+                            .pseudo_dbg_arg_m, .pseudo_dbg_var_m => loc: {
+                                const mem = emit.lower.mir.resolveMemoryExtra(mir_inst.data.x.payload).decode();
+                                break :loc switch (mem.base()) {
+                                    .reg => |reg| .{ .memory = .{ .reg = reg.dwarfNum(), .offset = switch (mem.disp()) {
+                                        .signed => |x| x,
+                                        .unsigned => |x| @bitCast(@as(u32, @truncate(x))),
+                                    } } },
+                                    else => .unknown,
+                                };
+                            },
+                        });
+                    },
                     .eh_frame, .none => local_index += 1,
                 },
                 .pseudo_dbg_arg_val, .pseudo_dbg_var_val => switch (emit.debug_output) {
@@ -666,11 +701,16 @@ pub fn emitMir(emit: *Emit) Error!void {
                             .fromInterned(mir_inst.data.ip_index),
                         );
                     },
+                    .code_view => |wip| {
+                        const local = &emit.lower.mir.locals[local_index];
+                        local_index += 1;
+                        try wip.addConstant(local.name.toSlice(&emit.lower.mir), mir_inst.data.ip_index);
+                    },
                     .eh_frame, .none => local_index += 1,
                 },
                 .pseudo_dbg_var_args_none => switch (emit.debug_output) {
                     inline .dwarf, .dwarf2 => |dwarf| try dwarf.genVarArgsDebugInfo(),
-                    .eh_frame, .none => {},
+                    .code_view, .eh_frame, .none => {},
                 },
                 .pseudo_dead_none => {},
             }
@@ -1000,6 +1040,11 @@ fn dbgAdvanceLineAndPc(emit: *Emit, loc: Loc) Error!void {
             if (loc.is_stmt) |is_stmt| if (is_stmt != emit.prev_di_loc.is_stmt) try dwarf.negateStmt();
             if (loc.column != emit.prev_di_loc.column) try dwarf.setColumn(loc.column);
             try dwarf.advanceLineAndPc(delta_line, delta_pc, loc.end);
+            emit.prev_di_loc = loc;
+            emit.prev_di_pc = emit.w.end;
+        },
+        .code_view => |wip| if (!loc.end) {
+            try wip.setLine(emit.w.end, loc.line, loc.column, loc.is_stmt orelse true);
             emit.prev_di_loc = loc;
             emit.prev_di_pc = emit.w.end;
         },

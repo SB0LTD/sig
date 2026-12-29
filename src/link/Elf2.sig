@@ -12519,12 +12519,12 @@ fn updateFuncInner(
             break :debug_output .{ .{ .dwarf2 = debug }, dwarf_fi };
         };
         defer switch (debug_output) {
-            .dwarf => unreachable,
+            .dwarf, .code_view => unreachable,
             inline .eh_frame, .dwarf2 => |dwarf| dwarf.deinit(),
             .none => {},
         };
         switch (debug_output) {
-            .dwarf => unreachable,
+            .dwarf, .code_view => unreachable,
             .eh_frame => |wip_func| {
                 const dwarf_func = dwarf_fi.ptr(&elf.dwarf);
                 elf.resetNodeRelocs(dwarf_func.fde_ni.unwrap().?);
@@ -12559,7 +12559,7 @@ fn updateFuncInner(
             inline else => |sym| elf.targetStore(&sym.size, @intCast(func_length)),
         }
         switch (debug_output) {
-            .dwarf => unreachable,
+            .dwarf, .code_view => unreachable,
             .eh_frame => |wip_func| wip_func.finishFde(func_length),
             .dwarf2 => |debug| {
                 const dwarf_func = dwarf_fi.ptr(&elf.dwarf);

@@ -783,6 +783,7 @@ pub const File = struct {
         dwarf: *Dwarf.WipNav,
         eh_frame: *Dwarf2.WipFunc,
         dwarf2: *Dwarf2.WipFunc.Debug,
+        code_view: *CodeView.WipFunc,
         none,
     };
     pub const UpdateDebugInfoError = Dwarf.UpdateError;
@@ -1533,6 +1534,7 @@ pub const File = struct {
     pub const Wasm = @import("link/Wasm.sig");
     pub const Dwarf = @import("link/Dwarf.sig");
     pub const Dwarf2 = @import("link/Dwarf2.sig");
+    pub const CodeView = @import("link/CodeView.sig");
 };
 
 pub const PrelinkTask = union(enum) {

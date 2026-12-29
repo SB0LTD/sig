@@ -243,6 +243,7 @@ pub fn generate(
     encoding.current_function = ip.getNav(func.owner_nav).fqn.toSlice(ip);
     var isel: Select = .forTypes(pt, air, func.owner_nav, &mod.resolved_target.result);
     defer isel.deinit();
+    isel.wants_marks = !mod.strip and isel.target.ofmt == .coff;
     const is_sysv = !isel.target.os.tag.isDarwin() and isel.target.os.tag != .windows;
     const is_sysv_var_args = is_sysv and func_type.is_var_args;
     const is_windows_var_args = isel.target.os.tag == .windows and func_type.is_var_args;
@@ -393,6 +394,7 @@ pub fn generate(
     try isel.global_relocs.shrinkToLen(gpa);
     try isel.literal_relocs.shrinkToLen(gpa);
     try isel.owned_reloc_names.shrinkToLen(gpa);
+    try isel.marks.shrinkToLen(gpa);
 
     const instructions = isel.instructions.toOwnedSliceAssert();
 
@@ -407,6 +409,7 @@ pub fn generate(
         .global_relocs = isel.global_relocs.toOwnedSliceAssert(),
         .literal_relocs = isel.literal_relocs.toOwnedSliceAssert(),
         .owned_reloc_names = isel.owned_reloc_names.toOwnedSliceAssert(),
+        .marks = isel.marks.toOwnedSliceAssert(),
     };
 }
 

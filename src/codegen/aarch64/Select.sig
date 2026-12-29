@@ -30,6 +30,9 @@ literal_relocs: std.ArrayList(codegen.aarch64.Mir.Reloc.Literal),
 /// source buffer). Transferred to the `Mir` and freed by `Mir.deinit`; all
 /// other `global_relocs` names are static string literals and are not owned.
 owned_reloc_names: std.ArrayList([*:0]const u8),
+/// Only filled when `wants_marks`: when the linker writes debug information.
+marks: std.ArrayList(codegen.aarch64.Mir.Mark),
+wants_marks: bool,
 
 // Stack Frame
 returns: bool,
@@ -136,6 +139,8 @@ pub fn forTypes(pt: Zcu.PerThread, air: *const Air, nav: InternPool.Nav.Index, t
         .global_relocs = .empty,
         .literal_relocs = .empty,
         .owned_reloc_names = .empty,
+        .marks = .empty,
+        .wants_marks = false,
 
         .returns = false,
         .va_list = undefined,
@@ -168,6 +173,7 @@ pub fn deinit(isel: *Select) void {
     isel.global_relocs.deinit(gpa);
     isel.literal_relocs.deinit(gpa);
     isel.owned_reloc_names.deinit(gpa);
+    isel.marks.deinit(gpa);
 
     isel.live_values.deinit(gpa);
     isel.values.deinit(gpa);
@@ -6068,14 +6074,23 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
 
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
-        .dbg_stmt => if (air.next()) |next_air_tag| continue :air_tag next_air_tag,
+        .dbg_stmt => {
+            if (isel.wants_marks) {
+                const dbg_stmt = air.data(air.inst_index).dbg_stmt;
+                try isel.mark(.{ .stmt = .{ .line = dbg_stmt.line, .column = dbg_stmt.column } });
+            }
+            if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
+        },
         .dbg_empty_stmt => {
             try isel.emit(.nop());
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
         .dbg_inline_block => {
             const dbg_block = isel.air.unwrapDbgBlock(air.inst_index);
+            // Backwards: the end comes first.
+            if (isel.wants_marks) try isel.mark(.leave_inline);
             try isel.block(air.inst_index, dbg_block.ty, dbg_block.body);
+            if (isel.wants_marks) try isel.mark(.{ .enter_inline = dbg_block.func });
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
         .dbg_var_ptr, .dbg_var_val, .dbg_arg_inline => {
@@ -10229,6 +10244,10 @@ fn atomicIntCmpxchg(isel: *Select, inst: Air.Inst.Index, optional_ty: ZigType, c
 fn emit(isel: *Select, instruction: codegen.aarch64.encoding.Instruction) !void {
     wip_mir_log.debug("  | {f}", .{instruction});
     try isel.instructions.append(isel.pt.zcu.gpa, instruction);
+}
+
+fn mark(isel: *Select, what: @FieldType(codegen.aarch64.Mir.Mark, "what")) !void {
+    try isel.marks.append(isel.pt.zcu.gpa, .{ .label = @intCast(isel.instructions.items.len), .what = what });
 }
 
 fn emitPanic(isel: *Select, panic_id: Zcu.SimplePanicId) !void {

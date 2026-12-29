@@ -11,6 +11,19 @@ literal_relocs: []const Reloc.Literal,
 /// symbol branches / symbol-address materializations). Freed by `deinit`.
 /// Other `global_relocs` names are static string literals and are not owned.
 owned_reloc_names: []const [*:0]const u8 = &.{},
+/// Where source positions change, from the last to the first, like `body`.
+marks: []const Mark = &.{},
+
+pub const Mark = struct {
+    /// How many instructions of the body follow.
+    label: u32,
+    what: union(enum) {
+        /// Counted from the declaration of the function it is in.
+        stmt: struct { line: u32, column: u32 },
+        enter_inline: InternPool.Index,
+        leave_inline,
+    },
+};
 
 pub const Reloc = struct {
     label: u32,
@@ -53,6 +66,7 @@ pub fn deinit(mir: *Mir, gpa: std.mem.Allocator) void {
     gpa.free(mir.literal_relocs);
     for (mir.owned_reloc_names) |name| gpa.free(std.mem.span(name));
     gpa.free(mir.owned_reloc_names);
+    gpa.free(mir.marks);
     mir.* = undefined;
 }
 
@@ -65,7 +79,6 @@ pub fn emit(
     w: *std.Io.Writer,
     debug_output: link.File.DebugInfoOutput,
 ) !void {
-    _ = debug_output;
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
     const func = zcu.funcInfo(func_index);
@@ -91,6 +104,22 @@ pub fn emit(
     emitInstructionsBackward(w, mir.body) catch unreachable;
     const body_end: u32 = @intCast(w.end);
     emitInstructionsBackward(w, mir.epilogue) catch unreachable;
+    switch (debug_output) {
+        .code_view => |wip| {
+            wip.setPrologueEnd(Instruction.size * mir.prologue.len);
+            var it = std.mem.reverseIterator(mir.marks);
+            while (it.next()) |mark| {
+                const pc = body_end - Instruction.size * mark.label;
+                switch (mark.what) {
+                    .stmt => |x| try wip.setLine(pc, x.line, x.column, true),
+                    .enter_inline => |callee| try wip.enterInlineFunc(pc, callee),
+                    .leave_inline => try wip.leaveInlineFunc(pc),
+                }
+            }
+            if (mir.epilogue.len > 0) try wip.setLine(body_end, func.rbrace_line, func.rbrace_column, true);
+        },
+        .dwarf, .eh_frame, .dwarf2, .none => {},
+    }
     w.splatByteAll(0, Instruction.size * literals_align_gap) catch unreachable;
     w.writeAll(@ptrCast(mir.literals)) catch unreachable;
     mir_log.debug("", .{});
