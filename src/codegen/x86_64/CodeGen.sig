@@ -20,6 +20,7 @@ const Type = @import("../../Type.sig");
 const Value = @import("../../Value.sig");
 
 const abi = @import("abi.sig");
+const assembler = @import("../assembler.sig");
 const bits = @import("bits.sig");
 const encoder = @import("encoder.sig");
 
@@ -1252,6 +1253,8 @@ fn formatWipMir(data: FormatWipMirData, w: *Writer) Writer.Error!void {
             .pseudo_dbg_leave_block_none,
             .pseudo_dbg_end_none,
             .pseudo_dbg_var_args_none,
+            .pseudo_raw_bytes,
+            .pseudo_jmp_extern_func,
             .pseudo_dead_none,
             => {},
             .pseudo_dbg_line_stmt_line_column,
@@ -179004,7 +179007,7 @@ fn airSwitchDispatch(self: *CodeGen, inst: Air.Inst.Index) !void {
 fn performReloc(self: *CodeGen, reloc: Mir.Inst.Index) void {
     const next_inst: u32 = @intCast(self.mir_instructions.len);
     switch (self.mir_instructions.items(.tag)[reloc]) {
-        .j => {},
+        .j, .call => {},
         .pseudo => switch (self.mir_instructions.items(.ops)[reloc]) {
             .pseudo_j_z_and_np_inst, .pseudo_j_nz_or_p_inst => {},
             else => unreachable,
@@ -179290,6 +179293,7 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
     const clobbers_ty = clobbers_val.typeOf(zcu);
     var clobbers_bigint_buf: Value.BigIntSpace = undefined;
     const clobbers_bigint = clobbers_val.toBigInt(&clobbers_bigint_buf, zcu);
+    var clobbered: RegisterManager.RegisterBitSet = .empty;
     for (0..clobbers_ty.structFieldCount(zcu)) |field_index| {
         assert(clobbers_ty.fieldType(field_index, zcu).toIntern() == .bool_type);
         const limb_bits = @bitSizeOf(std.math.big.Limb);
@@ -179315,8 +179319,10 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
         {
             try self.spillEflagsIfOccupied();
         } else {
-            try self.register_manager.getReg(parseRegName(clobber) orelse
-                return self.fail("invalid clobber: '{s}'", .{clobber}), null);
+            const reg = parseRegName(clobber) orelse
+                return self.fail("invalid clobber: '{s}'", .{clobber});
+            try self.register_manager.getReg(reg, null);
+            if (RegisterManager.indexOfRegIntoTracked(reg)) |tracked_index| clobbered.set(tracked_index);
         }
     }
 
@@ -179354,7 +179360,13 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
     }
 
     const asm_source = unwrapped_asm.source;
-    var line_it = std.mem.tokenizeAny(u8, asm_source, "\n\r;");
+    const is_whole = if (assembler.have) assembler.isWhole(asm_source) else false;
+    if (assembler.have) if (is_whole) {
+        if (std.mem.find(u8, asm_source, ".cfi_") != null)
+            return self.fail("inline assembly with unwind information next to directives like '.macro' or '.section'", .{});
+        try self.asmText(asm_source, args, &arg_map, clobbered);
+    };
+    var line_it = std.mem.tokenizeAny(u8, if (is_whole) "" else asm_source, "\n\r;");
     next_line: while (line_it.next()) |line| {
         var mnem_it = std.mem.tokenizeAny(u8, line, " \t");
         var prefix: encoder.Instruction.Prefix = .none;
@@ -179430,6 +179442,10 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
         ) orelse if (mnem_size.size != .none) {
             mnem_size = .init(null);
             continue;
+        } else if (assembler.have) {
+            // Not an instruction of this backend, or data: the assembler knows more of them.
+            try self.asmLine(prefix, line, mnem_str, args, &arg_map, clobbered);
+            continue :next_line;
         } else return self.fail("invalid mnemonic: '{s}'", .{mnem_str});
         fixed_mnem_size: {
             const fixed_mnem_size: Memory.Size = switch (mnem_tag) {
@@ -179746,6 +179762,10 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
             ) orelse continue };
         } else {
             assert(prefix != .none); // no combination of fixes produced a known mnemonic
+            if (assembler.have) {
+                try self.asmLine(prefix, line, mnem_str, args, &arg_map, clobbered);
+                continue :next_line;
+            }
             return self.fail("invalid prefix for mnemonic: '{s} {s}'", .{
                 @tagName(prefix), mnem_name,
             });
@@ -179807,7 +179827,10 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
             .@".cfi_escape" => error.InvalidInstruction,
             else => unreachable,
         } else self.asmOps(mnem_fixed_tag, ops)) catch |err| switch (err) {
-            error.InvalidInstruction => return self.fail("invalid instruction: '{s} {s} {s} {s} {s}'", .{
+            error.InvalidInstruction => if (assembler.have and prefix != .directive and !hasLabel(&ops)) {
+                try self.asmLine(prefix, line, mnem_str, args, &arg_map, clobbered);
+                continue :next_line;
+            } else return self.fail("invalid instruction: '{s} {s} {s} {s} {s}'", .{
                 mnem_str,
                 @tagName(ops[0]),
                 @tagName(ops[1]),
@@ -179819,8 +179842,9 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
     }
 
     var label_it = labels.iterator();
-    while (label_it.next()) |label| if (label.value_ptr.pending_relocs.items.len > 0)
-        return self.fail("undefined label: '{s}'", .{label.key_ptr.*});
+    while (label_it.next()) |label| for (label.value_ptr.pending_relocs.items) |reloc|
+        if (!try self.externReloc(reloc, label.key_ptr.*))
+            return self.fail("undefined label: '{s}'", .{label.key_ptr.*});
 
     it = unwrapped_asm.iterateOutputs();
     while (it.next()) |out| {
@@ -179849,6 +179873,189 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
     for (outputs) |output| if (output != .none) try self.feed(&bt, output);
     for (inputs) |input| try self.feed(&bt, input);
     return self.finishAirResult(inst, result);
+}
+
+fn hasLabel(ops: *const [4]Operand) bool {
+    for (ops) |*op| switch (op.*) {
+        .inst => return true,
+        .mem => |*m| if (m.base == .rip_inst) return true,
+        else => {},
+    };
+    return false;
+}
+
+/// The instruction of inline assembly at `reloc` refers to a name that is no label of it: one of
+/// another function or object file.
+fn externReloc(self: *CodeGen, reloc: Mir.Inst.Index, name: []const u8) !bool {
+    if (name[0] == '.' or std.ascii.isDigit(name[0])) return false;
+    // Names in assembly are those of the object file.
+    const symbol = if (self.target.ofmt == .macho) (std.mem.cutPrefix(u8, name, "_") orelse return false) else name;
+    const tag = &self.mir_instructions.items(.tag)[reloc];
+    const ops = &self.mir_instructions.items(.ops)[reloc];
+    const data = &self.mir_instructions.items(.data)[reloc];
+    switch (tag.*) {
+        .j => {
+            if (ops.* != .inst or data.inst.fixes != ._mp) return false;
+            tag.* = .pseudo;
+            ops.* = .pseudo_jmp_extern_func;
+            data.* = .{ .extern_func = try self.addString(symbol) };
+        },
+        .call => {
+            if (ops.* != .inst) return false;
+            ops.* = .extern_func;
+            data.* = .{ .extern_func = try self.addString(symbol) };
+        },
+        else => return false,
+    }
+    return true;
+}
+
+/// One line of inline assembly from `mnemonic` on, which is part of `line`.
+fn asmLine(
+    self: *CodeGen,
+    prefix: encoder.Instruction.Prefix,
+    line: []const u8,
+    mnemonic: []const u8,
+    args: []const MCValue,
+    arg_map: *const std.hash_map.String(u8),
+    clobbered: RegisterManager.RegisterBitSet,
+) !void {
+    const text = line[@intFromPtr(mnemonic.ptr) - @intFromPtr(line.ptr) ..];
+    switch (prefix) {
+        .none, .directive => return self.asmText(text, args, arg_map, clobbered),
+        else => {},
+    }
+    const prefixed = try self.gpa.print("{s} {s}", .{ @tagName(prefix), text });
+    defer self.gpa.free(prefixed);
+    return self.asmText(prefixed, args, arg_map, clobbered);
+}
+
+/// Inline assembly that zpm's assembler turns into bytes. Its operands have their places already;
+/// the registers of `clobbered` cannot help to reach them.
+fn asmText(
+    self: *CodeGen,
+    text: []const u8,
+    args: []const MCValue,
+    arg_map: *const std.hash_map.String(u8),
+    clobbered: RegisterManager.RegisterBitSet,
+) !void {
+    const gpa = self.gpa;
+    var operands: std.ArrayList(assembler.lib.inline_asm.Operand) = .empty;
+    defer operands.deinit(gpa);
+    var locks: std.ArrayList(RegisterManager.RegisterLock) = .empty;
+    defer {
+        for (locks.items) |lock| self.register_manager.unlockReg(lock);
+        locks.deinit(gpa);
+    }
+    try operands.ensureTotalCapacity(gpa, arg_map.count());
+    try locks.ensureTotalCapacity(gpa, arg_map.count());
+    var arg_it = arg_map.iterator();
+    while (arg_it.next()) |arg| {
+        const name = arg.key_ptr.*;
+        if (!mentions(text, name)) continue;
+        const mcv = args[arg.value_ptr.*];
+        operands.appendAssumeCapacity(.{ .name = name, .value = switch (mcv) {
+            .immediate => |imm| .{ .imm = @bitCast(imm) },
+            .register => |reg| .{ .reg = asmRegName(reg) },
+            .memory => |addr| .{ .mem = .{ .disp = @bitCast(addr) } },
+            .indirect => |reg_off| .{ .mem = .{ .base = asmRegName(reg_off.reg.to64()), .disp = reg_off.off } },
+            .load_frame => mem: {
+                // Where the frame is gets known later, so its address goes through a register.
+                var free = abi.RegisterClass.gp;
+                free.setIntersection(clobbered.complement());
+                const reg = self.register_manager.tryAllocReg(null, free) orelse
+                    return self.fail("ran out of registers lowering inline asm", .{});
+                locks.appendAssumeCapacity(self.register_manager.lockRegAssumeUnused(reg));
+                try self.genSetReg(reg.to64(), .usize, mcv.address(), .{});
+                break :mem .{ .mem = .{ .base = asmRegName(reg.to64()) } };
+            },
+            else => return self.fail("the operand '{s}' has no place that '{s}' can use", .{ name, text }),
+        } });
+    }
+
+    const target = assembler.targetOf(self.target) orelse
+        return self.fail("unable to assemble: '{s}'", .{text});
+    var message: assembler.Message = .{};
+    var code = assembler.inlined(gpa, text, operands.items, target, &message) catch |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+        error.Refused => return self.fail("unable to assemble '{s}': {s}", .{
+            std.mem.trim(u8, text, &std.ascii.whitespace), message.text(),
+        }),
+    };
+    defer code.deinit(gpa);
+    if (code.out.sections.len == 0) return;
+
+    const bytes = code.out.sections[0].bytes;
+    var start: usize = 0;
+    for (code.out.relocsOf(0)) |reloc| {
+        // Calls and jumps to other functions; other uses of names need an operand.
+        const at: usize = @intCast(reloc.offset);
+        const name: []const u8 = name: {
+            if (reloc.special != .none or reloc.minus != null or reloc.addend != -4) break :name "";
+            if (reloc.kind != @backingInt(std.elf.R_X86_64.PLT32) or at <= start) break :name "";
+            if (bytes[at - 1] != 0xe8 and bytes[at - 1] != 0xe9) break :name "";
+            const symbol = switch (reloc.target) {
+                .symbol => |index| &code.out.symbols[index],
+                else => break :name "",
+            };
+            if (symbol.place != .undefined) break :name "";
+            break :name if (self.target.ofmt == .macho) (std.mem.cutPrefix(u8, symbol.name, "_") orelse "") else symbol.name;
+        };
+        if (name.len == 0 or name[0] == '.') return self.fail("unsupported use of a symbol in inline assembly: '{s}'", .{
+            std.mem.trim(u8, text, &std.ascii.whitespace),
+        });
+        try self.asmRawBytes(bytes[start .. at - 1]);
+        const func = try self.addString(name);
+        if (bytes[at - 1] == 0xe8) {
+            try self.asmImmediate(.{ ._, .call }, .{ .extern_func = func });
+        } else _ = try self.addInst(.{
+            .tag = .pseudo,
+            .ops = .pseudo_jmp_extern_func,
+            .data = .{ .extern_func = func },
+        });
+        start = at + 4;
+    }
+    try self.asmRawBytes(bytes[start..]);
+}
+
+fn asmRawBytes(self: *CodeGen, bytes: []const u8) !void {
+    if (bytes.len == 0) return;
+    const payload: u32 = @intCast(self.mir_extra.items.len);
+    const words = try self.mir_extra.addManyAsSlice(self.gpa, @divCeil(bytes.len, 4));
+    @memset(words, 0);
+    @memcpy(std.mem.sliceAsBytes(words)[0..bytes.len], bytes);
+    _ = try self.addInst(.{
+        .tag = .pseudo,
+        .ops = .pseudo_raw_bytes,
+        .data = .{ .bytes = .{ .payload = payload, .len = @intCast(bytes.len) } },
+    });
+}
+
+/// Whether `text` uses the operand `name`: `%[name]` or `%[name:modifier]`.
+fn mentions(text: []const u8, name: []const u8) bool {
+    var pos: usize = 0;
+    while (std.mem.findPos(u8, text, pos, "%[")) |at| {
+        pos = at + "%[".len;
+        const rest = text[pos..];
+        if (rest.len > name.len and std.mem.startsWith(u8, rest, name) and
+            (rest[name.len] == ']' or rest[name.len] == ':')) return true;
+    }
+    return false;
+}
+
+/// As the assembler writes it.
+fn asmRegName(reg: Register) []const u8 {
+    return switch (reg) {
+        .st0 => "st(0)",
+        .st1 => "st(1)",
+        .st2 => "st(2)",
+        .st3 => "st(3)",
+        .st4 => "st(4)",
+        .st5 => "st(5)",
+        .st6 => "st(6)",
+        .st7 => "st(7)",
+        else => @tagName(reg),
+    };
 }
 
 const MoveStrategy = union(enum) {

@@ -3604,15 +3604,32 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
             var pending_refs: [256]PendingSymbolRef = undefined;
             var pending_refs_len: usize = 0;
             while (true) {
-                const line = as.nextLine() catch |err| switch (err) {
-                    error.InvalidSyntax => {
-                        const remaining_source = std.mem.span(as.source);
-                        return isel.fail("unable to assemble: '{s}'", .{std.mem.trim(
-                            u8,
-                            as.source[0 .. std.mem.findScalar(u8, remaining_source, '\n') orelse remaining_source.len],
-                            &std.ascii.whitespace,
-                        )});
-                    },
+                const line_source = as.source;
+                const line: codegen.aarch64.Assemble.Line = line: {
+                    if (as.nextLine()) |found| {
+                        // Data is ignored there.
+                        const is_data = found == .directive and found.directive.kind == .other and
+                            zpm_assembler.isData(std.mem.span(line_source));
+                        if (!is_data) break :line found;
+                    } else |err| switch (err) {
+                        error.InvalidSyntax => {},
+                    }
+                    // zpm's assembler knows every instruction.
+                    as.source = line_source;
+                    var message: zpm_assembler.Message = .{};
+                    const instructions = zpm_assembler.next(gpa, &as, isel.target, &message) catch |err| switch (err) {
+                        error.OutOfMemory => |e| return e,
+                        error.Refused => {
+                            const rest = std.mem.trimStart(u8, std.mem.span(line_source), &std.ascii.whitespace);
+                            return isel.fail("inline assembly: {s}: '{s}'", .{
+                                message.text(),
+                                std.mem.trim(u8, rest[0 .. std.mem.findScalar(u8, rest, '\n') orelse rest.len], &std.ascii.whitespace),
+                            });
+                        },
+                    };
+                    defer gpa.free(instructions);
+                    for (instructions) |instruction| try isel.emit(instruction);
+                    continue;
                 };
                 switch (line) {
                     .end => break,
@@ -16693,6 +16710,7 @@ const std = @import("std");
 const tracking_log = std.log.scoped(.tracking);
 const wip_mir_log = std.log.scoped(.@"wip-mir");
 const Zcu = @import("../../Zcu.sig");
+const zpm_assembler = @import("assembler.sig");
 const ZigType = @import("../../Type.sig");
 
 /// One byte of a byte-sized aggregate element: its integer value (either

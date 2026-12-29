@@ -1519,6 +1519,13 @@ pub const Inst = struct {
         /// Uses `bytes` payload.
         pseudo_cfi_escape_bytes,
 
+        /// Machine code from zpm's assembler.
+        /// Uses `bytes` payload.
+        pseudo_raw_bytes,
+        /// Jump to a function of another object file, without a call.
+        /// Uses `extern_func` payload.
+        pseudo_jmp_extern_func,
+
         /// End of prologue.
         /// Uses `none` payload.
         pseudo_dbg_prologue_end_none,
