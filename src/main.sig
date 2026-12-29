@@ -347,6 +347,13 @@ fn mainArgs(
         },
         .dlltool, .ranlib, .lib, .ar => {
             dev.check(.ar_command);
+            const own_ar = @import("ar.sig");
+            // SIG_AR=sig chooses our own tools in a compiler that also has LLVM's.
+            if (own_ar.have) {
+                const choice = environ_map.get("SIG_AR") orelse "";
+                if (!build_options.have_llvm or mem.eql(u8, choice, "sig"))
+                    return process.exit(try own_ar.main(arena, io, environ_map, args[1..]));
+            }
             return process.exit(try llvmArMain(arena, args));
         },
         .build => {
@@ -5718,7 +5725,7 @@ pub fn clangMain(alloc: Allocator, args: []const []const u8) error{OutOfMemory}!
 
 pub fn llvmArMain(alloc: Allocator, args: []const []const u8) error{OutOfMemory}!u8 {
     if (!build_options.have_llvm)
-        fatal("`zig ar`, `zig dlltool`, `zig ranlib', and `zig lib` unavailable: compiler built without LLVM extensions", .{});
+        fatal("`sig ar`, `sig dlltool`, `sig ranlib`, and `sig lib` unavailable: compiler built without LLVM and without zpm's archive library", .{});
 
     var arena_instance = std.heap.ArenaAllocator.init(alloc);
     defer arena_instance.deinit();
