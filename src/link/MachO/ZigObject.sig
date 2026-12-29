@@ -1501,6 +1501,8 @@ pub fn updateExports(
         try metadata.exports.append(gpa, global_nlist_index);
 
         const global_nlist = &self.symtab.items(.nlist)[global_nlist_index];
+        // Of several exports with one name a strong one counts, otherwise the first.
+        if (exp.opts.linkage == .weak and global_nlist.n_type.bits.type == .sect) continue;
         const atom_index = self.symtab.items(.atom)[nlist_idx];
         const global_sym = &self.symbols.items[global_nlist_index];
         global_sym.flags.tlv = self.symbols.items[sym_index].flags.tlv;
@@ -1513,7 +1515,9 @@ pub fn updateExports(
 
         switch (exp.opts.linkage) {
             .strong => {
+                global_nlist.n_desc.weak_def_or_ref_to_weak = false;
                 global_sym.visibility = .global;
+                global_sym.flags.weak = false;
             },
             .weak => {
                 // Weak linkage is specified as part of n_desc field.
