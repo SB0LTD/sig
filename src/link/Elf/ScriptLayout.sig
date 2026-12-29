@@ -165,7 +165,9 @@ pub fn deinit(l: *ScriptLayout, gpa: Allocator) void {
 }
 
 pub fn load(elf_file: *Elf) !void {
-    const path = elf_file.opts.linker_script orelse return;
+    const defsyms = elf_file.opts.defsyms;
+    const path = elf_file.opts.linker_script orelse
+        if (defsyms.len != 0) Path.initCwd("command line") else return;
     const comp = elf_file.base.comp;
     const gpa = comp.gpa;
     const diags = &comp.link_diags;
@@ -177,10 +179,15 @@ pub fn load(elf_file: *Elf) !void {
     elf_file.script = l;
     const arena = l.arena.allocator();
 
-    const source = path.root_dir.handle.readFileAlloc(comp.io, path.sub_path, arena, ScriptFiles.max_size) catch |err|
-        return diags.failParse(path, "cannot read the linker script: {t}", .{err});
+    const script_source: []const u8 = if (elf_file.opts.linker_script != null)
+        path.root_dir.handle.readFileAlloc(comp.io, path.sub_path, arena, ScriptFiles.max_size) catch |err|
+            return diags.failParse(path, "cannot read the linker script: {t}", .{err})
+    else
+        "";
+    // On the same line, so that the lines of the script keep their numbers.
+    const source = if (defsyms.len != 0) try mem.concat(arena, u8, &.{ "INCLUDE \"--defsym\" ", script_source }) else script_source;
     var failure: Script.Failure = .{};
-    var files: ScriptFiles = .{ .io = comp.io, .path = path };
+    var files: ScriptFiles = .{ .io = comp.io, .path = path, .defsyms = defsyms };
     l.script = Script.parse(arena, source, files.includes(), &failure) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
         error.InvalidScript => return diags.failParse(path, "{s}{s}line {d}: {s}{s}{s}", .{

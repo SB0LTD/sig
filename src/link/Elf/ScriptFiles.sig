@@ -3,6 +3,8 @@
 io: std.Io,
 /// The script.
 path: Path,
+/// What the file with the name `--defsym` has in it.
+defsyms: []const u8 = "",
 /// The files that were read, allocated like their contents.
 opened: std.ArrayList(Path) = .empty,
 
@@ -16,6 +18,7 @@ pub fn includes(files: *ScriptFiles) Script.Includes {
 
 fn read(context: *anyopaque, arena: Allocator, name: []const u8) error{OutOfMemory}!?[]const u8 {
     const files: *ScriptFiles = @ptrCast(@alignCast(context));
+    if (files.defsyms.len != 0 and std.mem.eql(u8, name, "--defsym")) return files.defsyms;
     if (!std.fs.path.isAbsolute(name)) if (std.fs.path.dirname(files.path.sub_path)) |directory| {
         const beside: Path = .{
             .root_dir = files.path.root_dir,

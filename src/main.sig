@@ -1072,6 +1072,7 @@ fn buildOutputType(
     var extra_cflags: std.ArrayList([]const u8) = .empty;
     var extra_rcflags: std.ArrayList([]const u8) = .empty;
     var symbol_wrap_set: std.array_hash_map.String(void) = .empty;
+    var linker_defsyms: std.ArrayList([]const u8) = .empty;
     var rc_includes: std.sig.RcIncludes = .any;
     var manifest_file: ?[]const u8 = null;
     var linker_export_symbol_names: std.ArrayList([]const u8) = .empty;
@@ -3069,6 +3070,14 @@ fn buildOutputType(
                     try symbol_wrap_set.put(arena, next_arg, {});
                 } else if (mem.cutPrefix(u8, arg, "--wrap=")) |symbol| {
                     try symbol_wrap_set.put(arena, symbol, {});
+                } else if (mem.eql(u8, arg, "-defsym") or mem.eql(u8, arg, "--defsym") or
+                    mem.startsWith(u8, arg, "--defsym=") or mem.startsWith(u8, arg, "-defsym="))
+                {
+                    const inline_value = if (mem.findScalar(u8, arg, '=')) |i| arg[i + 1 ..] else null;
+                    const definition = inline_value orelse linker_args_it.nextOrFatal();
+                    if ((mem.findScalar(u8, definition, '=') orelse 0) == 0)
+                        fatal("expected [symbol]=[expression] after --defsym, found {q}", .{definition});
+                    try linker_defsyms.append(arena, definition);
                 } else if (mem.startsWith(u8, arg, "/subsystem:")) {
                     var split_it = mem.splitBackwardsScalar(u8, arg, ':');
                     subsystem = try parseSubsystem(split_it.first());
@@ -3450,6 +3459,10 @@ fn buildOutputType(
         };
     }
 
+    if (linker_defsyms.items.len != 0 and
+        (target.ofmt != .elf or create_module.resolved_options.use_new_linker))
+        fatal("this linker does not support --defsym", .{});
+
     if (target.ofmt != .coff) {
         if (manifest_file != null) {
             fatal("manifest file is not allowed unless the target object format is coff (Windows/UEFI)", .{});
@@ -3734,6 +3747,7 @@ fn buildOutputType(
         .framework_directories = create_module.framework_directories.items,
         .rpath_list = create_module.rpath_list.items,
         .symbol_wrap_set = symbol_wrap_set,
+        .linker_defsyms = linker_defsyms.items,
         .c_source_files = create_module.c_source_files.items,
         .rc_source_files = create_module.rc_source_files.items,
         .manifest_file = manifest_file,
