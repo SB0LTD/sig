@@ -132,7 +132,7 @@ pub fn lower(emit: *Emit) Error!void {
                 });
                 appendUlebRelocPlaceholder(code);
             } else {
-                writeUleb128(code, @as(u32, @intCast(wasm.globals.getIndex(.__tls_base).?)));
+                writeUleb128(code, @backingInt(Wasm.GlobalIndex.fromResolution(wasm, .__tls_base).?));
             }
             code.appendAssumeCapacity(@backingInt(@as(std.wasm.Opcode, if (is_wasm32) .i32_const else .i64_const)));
             if (is_obj) {
