@@ -36,6 +36,8 @@ const Module = @import("Module.sig");
 test {
     _ = @import("codegen.sig");
     _ = link.MappedFile;
+    _ = @import("listing.sig");
+    _ = @import("codegen/x86_64/length.sig");
 }
 
 /// The main thread runs the same tasks when there are no more workers to give them

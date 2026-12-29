@@ -42,6 +42,7 @@ const dev = @import("dev.sig");
 const Module = @import("Module.sig");
 const libllvm = @import("codegen/llvm/lib.sig");
 const CabirGen = @import("CabirGen.sig");
+const listing = @import("listing.sig");
 const debugLogScopeEnabled = @import("main.sig").debugLogScopeEnabled;
 
 pub const Config = @import("Compilation/Config.sig");
@@ -3397,6 +3398,33 @@ fn flush(comp: *Compilation, arena: Allocator) (Io.Cancelable || Allocator.Error
             error.AlreadyReported => return,
         };
     }
+    if (comp.emit_asm) |raw| if (comp.zcu != null and !comp.config.use_llvm) {
+        comp.emitListing(arena, try comp.resolveEmitPathFlush(arena, .artifact, raw)) catch |err| switch (err) {
+            error.Canceled, error.OutOfMemory => |e| return e,
+            else => |e| comp.link_diags.addError("unable to write the assembly listing: {t}", .{e}),
+        };
+    };
+}
+
+/// `-femit-asm` of the self-hosted backends, from the file that has just been linked.
+fn emitListing(comp: *Compilation, arena: Allocator, path: Cache.Path) !void {
+    const io = comp.io;
+    const arch = comp.getTarget().cpu.arch;
+    const lf = comp.bin_file orelse
+        return comp.link_diags.addError("-femit-asm lists the emitted binary with this backend: do not disable it", .{});
+    if (lf.tag == .sb0) return; // That linker has written it.
+    if (!listing.supports(arch))
+        return comp.link_diags.addError("-femit-asm is not implemented for {t} by this backend", .{arch});
+    const object = try lf.emit.root_dir.handle.readFileAlloc(io, lf.emit.sub_path, arena, .unlimited);
+    const file = try path.root_dir.handle.createFile(io, path.sub_path, .{});
+    defer file.close(io);
+    var buffer: [4096]u8 = undefined;
+    var file_writer = file.writer(io, &buffer);
+    listing.write(arena, arch, object, &file_writer.interface) catch |err| switch (err) {
+        error.WriteFailed => return file_writer.err.?,
+        else => |e| return e,
+    };
+    file_writer.interface.flush() catch return file_writer.err.?;
 }
 
 /// This function is called by the frontend before flush(). It communicates that
