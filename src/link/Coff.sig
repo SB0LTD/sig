@@ -20,11 +20,15 @@ const Value = @import("../Value.sig");
 const Zcu = @import("../Zcu.sig");
 const ModuleDefinition = @import("../libs/mingw/def.sig").ModuleDefinition;
 const implib = @import("../libs/mingw/implib.sig");
+const Image = @import("Coff/Image.sig");
 const Path = std.Build.Cache.Path;
 const Alignment = MappedFile.Alignment;
 
 base: link.File,
 options: link.File.OpenOptions,
+/// Makes the image from an object file and the inputs. This file then only produces that object file,
+/// at the place of the image. Null for images that change in place, and for objects and archives.
+image: ?*Image,
 mf: MappedFile,
 nodes: std.MultiArrayList(Node),
 members: std.ArrayList(Member),
@@ -1713,6 +1717,10 @@ fn create(
 
     const io = comp.io;
 
+    const makes_image = Image.wants(comp, &options);
+    if (!makes_image and options.module_definition_file != null)
+        return error.ModuleDefinitionFileWithIncrementalLink;
+
     const coff = try arena.create(Coff);
     coff.* = .{
         .base = .{
@@ -1729,6 +1737,7 @@ fn create(
             .stack_size = 0,
         },
         .options = options,
+        .image = if (makes_image) try .create(arena, comp.gpa) else null,
         .mf = .init,
         .nodes = .empty,
         .members = .empty,
@@ -1824,7 +1833,7 @@ fn create(
         major_subsystem_version,
         minor_subsystem_version,
         magic,
-        if (options.subsystem) |s| switch (s) {
+        if (coff.image != null) .WINDOWS_CUI else if (options.subsystem) |s| switch (s) {
             .console => .WINDOWS_CUI,
             .windows => .WINDOWS_GUI,
             else => return error.UnsupportedCOFFSubsystem,
@@ -1838,6 +1847,7 @@ fn create(
 
 pub fn deinit(coff: *Coff) void {
     const gpa = coff.base.comp.gpa;
+    if (coff.image) |image| image.deinit();
     coff.mf.deinit(gpa);
     coff.nodes.deinit(gpa);
     coff.pending_members.deinit(gpa);
@@ -1874,7 +1884,9 @@ pub fn deinit(coff: *Coff) void {
     coff.* = undefined;
 }
 
+/// Whether this file writes an image itself, not an object or archive.
 fn isImage(coff: *const Coff) bool {
+    if (coff.image != null) return false;
     const comp = coff.base.comp;
     return switch (comp.config.output_mode) {
         .Exe => true,
@@ -2071,7 +2083,7 @@ fn initHeaders(
                 .DEBUG_STRIPPED = true,
                 .@"32BIT_MACHINE" = magic == .PE32,
                 .LARGE_ADDRESS_AWARE = magic == .@"PE32+",
-                .DLL = comp.config.output_mode == .Lib and comp.config.link_mode == .dynamic,
+                .DLL = is_image and comp.config.output_mode == .Lib and comp.config.link_mode == .dynamic,
             },
         };
         if (target_endian != native_endian) std.mem.byteSwap(std.coff.Header, coff_header);
@@ -2099,7 +2111,9 @@ fn initHeaders(
                         .base_of_code = 0,
                     },
                     .base_of_data = 0,
-                    .image_base = switch (coff.base.comp.config.output_mode) {
+                    .image_base = if (coff.options.image_base) |image_base|
+                        std.math.cast(u32, image_base) orelse return error.ImageBaseTooLarge
+                    else switch (coff.base.comp.config.output_mode) {
                         .Exe => 0x400000,
                         .Lib => switch (coff.base.comp.config.link_mode) {
                             .static => 0,
@@ -2126,7 +2140,10 @@ fn initHeaders(
                         .TERMINAL_SERVER_AWARE = true,
                         .NX_COMPAT = true,
                     },
-                    .size_of_stack_reserve = default_size_of_stack_reserve,
+                    .size_of_stack_reserve = std.math.cast(
+                        @FieldType(@TypeOf(optional_header.*), "size_of_stack_reserve"),
+                        coff.options.stack_size orelse default_size_of_stack_reserve,
+                    ) orelse return error.StackSizeTooLarge,
                     .size_of_stack_commit = default_size_of_stack_commit,
                     .size_of_heap_reserve = default_size_of_heap_reserve,
                     .size_of_heap_commit = default_size_of_heap_commit,
@@ -2148,7 +2165,7 @@ fn initHeaders(
                         .address_of_entry_point = 0,
                         .base_of_code = 0,
                     },
-                    .image_base = switch (coff.base.comp.config.output_mode) {
+                    .image_base = coff.options.image_base orelse switch (coff.base.comp.config.output_mode) {
                         .Exe => 0x140000000,
                         .Lib => switch (coff.base.comp.config.link_mode) {
                             .static => 0,
@@ -2175,7 +2192,10 @@ fn initHeaders(
                         .TERMINAL_SERVER_AWARE = true,
                         .NX_COMPAT = true,
                     },
-                    .size_of_stack_reserve = default_size_of_stack_reserve,
+                    .size_of_stack_reserve = std.math.cast(
+                        @FieldType(@TypeOf(optional_header.*), "size_of_stack_reserve"),
+                        coff.options.stack_size orelse default_size_of_stack_reserve,
+                    ) orelse return error.StackSizeTooLarge,
                     .size_of_stack_commit = default_size_of_stack_commit,
                     .size_of_heap_reserve = default_size_of_heap_reserve,
                     .size_of_heap_commit = default_size_of_heap_commit,
@@ -4065,6 +4085,7 @@ pub fn loadInput(coff: *Coff, input: link.Input) link.Error!void {
     const gop = try coff.inputs.getOrPut(comp.gpa, path);
     if (gop.found_existing) return;
     errdefer _ = coff.inputs.swapRemove(path);
+    if (coff.image) |image| return image.loadInput(comp, input);
 
     var buf: [4096]u8 = undefined;
     switch (input) {
@@ -4081,16 +4102,8 @@ pub fn loadInput(coff: *Coff, input: link.Input) link.Error!void {
             coff.loadArchive(archive.path, &fr) catch |err|
                 return coff.failLoadInput(err, &fr, archive.path);
         },
-        .res => |res| {
-            var fr = res.file.reader(io, &buf);
-            coff.loadRes(res.path, &fr) catch |err|
-                return coff.failLoadInput(err, &fr, res.path);
-        },
-        .dso => |dso| {
-            var fr = dso.file.reader(io, &buf);
-            coff.loadDll(dso.path, &fr) catch |err|
-                return coff.failLoadInput(err, &fr, dso.path);
-        },
+        .res => return comp.link_diags.failParse(path, "resources go into images made without -fincremental", .{}),
+        .dso => return comp.link_diags.failParse(path, "only images made without -fincremental link with a DLL itself; use its import library", .{}),
         .tbd => unreachable,
     }
 }
@@ -5545,32 +5558,6 @@ fn loadArchive(coff: *Coff, path: std.Build.Cache.Path, fr: *Io.File.Reader) Loa
     }
 }
 
-fn loadRes(coff: *Coff, path: std.Build.Cache.Path, fr: *Io.File.Reader) LoadInputError!void {
-    const comp = coff.base.comp;
-    const gpa = comp.gpa;
-    const diags = &comp.link_diags;
-    const r = &fr.interface;
-
-    log.debug("loadRes({f})", .{path.fmtEscapeString()});
-
-    _ = gpa;
-    _ = diags;
-    _ = r;
-}
-
-fn loadDll(coff: *Coff, path: std.Build.Cache.Path, fr: *Io.File.Reader) LoadInputError!void {
-    const comp = coff.base.comp;
-    const gpa = comp.gpa;
-    const diags = &comp.link_diags;
-    const r = &fr.interface;
-
-    log.debug("loadDll({f})", .{path.fmtEscapeString()});
-
-    _ = gpa;
-    _ = diags;
-    _ = r;
-}
-
 pub fn prelink(coff: *Coff, prog_node: std.Progress.Node) link.Error!void {
     const sub_prog_node = prog_node.start("COFF Prelink", 0);
     defer sub_prog_node.end();
@@ -6128,6 +6115,8 @@ pub fn flush(
 
     if (coff.isImage()) coff.flushTlsAlignment() else if (coff.hasCoffHeader()) coff.flushSectionAlignments();
 
+    if (coff.image) |image| return coff.finishImage(image);
+
     if (comp.emit_implib) |raw_emit_path| {
         const implib_path = try comp.resolveEmitPathFlush(arena, .artifact, raw_emit_path);
         coff.flushImplib(implib_path) catch |err|
@@ -6144,16 +6133,42 @@ pub fn flush(
             return comp.link_diags.fail("dumping link snapshot failed: {t}", .{err});
 }
 
+/// Links the object file that is complete now, and puts the image in its place.
+fn finishImage(coff: *Coff, image: *Image) link.Error!void {
+    const comp = coff.base.comp;
+    const gpa = comp.gpa;
+    // The object file of LLVM is one of the inputs.
+    const has_code = comp.zcu != null and !comp.config.use_llvm;
+    if (has_code) for (coff.globals.keys(), coff.globals.values()) |name, global| switch (global.lib_name) {
+        .any, .lib_c => {},
+        .explicit => |lib_name| {
+            const sym = global.si.get(coff);
+            if (sym.ni != .none) continue;
+            try image.addImport(comp, name.toSlice(coff), lib_name.toSlice(coff), sym.flags.type == .code);
+        },
+    };
+    const object = if (has_code) try gpa.dupe(u8, coff.mf.memory_map.memory) else null;
+    defer if (object) |bytes| gpa.free(bytes);
+    // The image takes the place of the object in the file, with another size.
+    coff.mf.unmap();
+    try image.finish(&coff.base, &coff.options, object);
+}
+
 /// A section of an object file without an alignment has this one.
 const default_section_align = 16;
 
-/// Tells the linker that reads this object file the strictest alignment within each section.
+/// Tells the linker that reads this object file the strictest alignment within each section, and
+/// where each ends. Room to grow at the end would come between the sections of several objects: a
+/// zero there ends the list of functions that prepare a thread, for example.
 fn flushSectionAlignments(coff: *Coff) void {
     for (coff.section_table.values(), coff.sectionTableSlice()) |section, *header| {
         var flags = coff.targetLoad(&header.flags);
         const alignment = coff.contentAlignment(section.si.node(coff));
         flags.ALIGN = .fromByteUnits(@intCast(@min(alignment.toByteUnits(), 8192)));
         coff.targetStore(&header.flags, flags);
+        const size: u32 = @intCast(coff.contentEnd(section.si.node(coff)));
+        coff.targetStore(&header.size_of_raw_data, size);
+        if (coff.symbolTableSectionAuxEntryPtr(section.si.sti(coff))) |aux_ptr| coff.targetStore(&aux_ptr.length, size);
     }
 }
 
@@ -6184,6 +6199,20 @@ fn contentAlignment(coff: *Coff, parent_ni: MappedFile.Node.Index) Alignment {
         else => ni.alignment(&coff.mf),
     });
     return alignment;
+}
+
+fn contentEnd(coff: *Coff, parent_ni: MappedFile.Node.Index) u64 {
+    var end: u64 = 0;
+    var it = parent_ni.first(&coff.mf);
+    while (it.unwrap()) |ni| : (it = ni.next(&coff.mf)) {
+        const offset, const node_size = ni.location(&coff.mf).resolve(&coff.mf);
+        const size = switch (coff.getNode(ni)) {
+            .pseudo_section, .object_section => coff.contentEnd(ni),
+            else => node_size,
+        };
+        if (size > 0) end = @max(end, offset + size);
+    }
+    return end;
 }
 
 /// Writes the `.reloc` section: where the image holds absolute addresses, for a loader that puts it
@@ -7038,8 +7067,15 @@ fn flushSpecialSymbol(coff: *Coff, pending: SpecialSymbol) !SpecialSymbol {
 
     return next: switch (pending) {
         .entry => {
-            // TODO: Use explicitly specified entry if set, add err if not found
-            const entries: []const struct { ?[]const u8, []const u8 } = if (coff.isExe())
+            const given: [1]struct { ?[]const u8, []const u8 } = .{.{ null, switch (coff.options.entry) {
+                .default, .enabled, .disabled => "",
+                .named => |name| name,
+            } }};
+            const entries: []const struct { ?[]const u8, []const u8 } = if (coff.options.entry == .named)
+                &given
+            else if (coff.options.entry == .disabled)
+                &.{}
+            else if (coff.isExe())
                 if (comp.config.link_libc) switch (coff.optionalHeaderField(.subsystem)) {
                     .WINDOWS_CUI => &.{
                         .{ "main", "mainCRTStartup" },
@@ -7739,7 +7775,18 @@ pub fn updateExports(
     const diags = &coff.base.comp.link_diags;
     var alias_syms: std.array_hash_map.Auto(Symbol.Index, Symbol.Index) = .empty;
     defer alias_syms.deinit(coff.base.comp.gpa);
+    // Of several exports with one name, a strong one wins, otherwise the first.
+    var chosen: std.array_hash_map.Auto(InternPool.NullTerminatedString, Zcu.Export.Index) = .empty;
+    defer chosen.deinit(coff.base.comp.gpa);
+    if (!coff.isImage()) for (export_indices) |export_index| {
+        const exp = export_index.ptr(pt.zcu);
+        const gop = try chosen.getOrPut(coff.base.comp.gpa, exp.opts.name);
+        if (!gop.found_existing or
+            (exp.opts.linkage != .weak and gop.value_ptr.ptr(pt.zcu).opts.linkage == .weak))
+            gop.value_ptr.* = export_index;
+    };
     for (export_indices) |export_index| {
+        if (chosen.get(export_index.ptr(pt.zcu).opts.name)) |winner| if (winner != export_index) continue;
         coff.updateExportInner(pt, export_index, &alias_syms) catch |err| switch (err) {
             error.MappedFileIo => return diags.fail(
                 "failed to write output file: {t}",
@@ -7850,6 +7897,11 @@ fn updateExportInner(
 
     prev_alias_sym.setExtra(.{ .next_alias_si = export_si });
 
+    if (coff.image) |image| if (coff.base.comp.config.dll_export_fns and @"export".opts.visibility != .hidden)
+        try image.addExport(name, switch (@"export".exported) {
+            .nav => |nav| ip.isFunctionType(ip.getNav(nav).resolved.?.type),
+            .uav => |uav| ip.isFunctionType(ip.typeOf(uav)),
+        });
     if (!coff.isImage()) return;
 
     const entries_ctx = ExportTable.Adapter{ .coff = coff };

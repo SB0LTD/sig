@@ -143,6 +143,8 @@ pub const LibraryFinder = struct {
 /// The dynamic library of a symbol when no import library has the symbol.
 pub const ImportHint = struct {
     symbol: []const u8,
+    /// What the library calls it. Null: the same.
+    name: ?[]const u8 = null,
     /// With or without its extension.
     library: []const u8,
     is_code: bool,
@@ -403,7 +405,7 @@ const file_alignment = 0x200;
 /// Windows does not load images with more.
 const max_outputs = 96;
 
-const imp_prefix = "__imp_";
+pub const imp_prefix = "__imp_";
 
 // Reading and writing.
 
@@ -1650,7 +1652,7 @@ fn tryFallbacks(l: *Linker) Error!bool {
             try l.addImport(.{
                 .symbol = hint.symbol,
                 .dll = try l.arena.print("{s}{s}", .{ hint.library, if (has_extension) "" else ".dll" }),
-                .name = hint.symbol,
+                .name = hint.name orelse hint.symbol,
                 .hint = 0,
                 .kind = if (hint.is_code) .code else .data,
             });
@@ -1710,7 +1712,7 @@ fn chooseEntry(l: *Linker) Error!void {
         name = try l.mangled("EfiMain");
     } else {
         // First by what the subsystem calls for, then by what there is.
-        for ([_]bool{ true, false }) |strict| {
+        if (!o.no_default_libs) for ([_]bool{ true, false }) |strict| {
             for (entry_points) |point| {
                 if (strict and wanted_windows != null and point.windows != wanted_windows.?) continue;
                 if (!try l.isAvailable(point.main)) continue;
@@ -1719,7 +1721,7 @@ fn chooseEntry(l: *Linker) Error!void {
                 break;
             }
             if (name != null) break;
-        }
+        };
         if (name == null) for ([_]bool{ true, false }) |strict| {
             for (entry_points) |point| {
                 if (strict and wanted_windows != null and point.windows != wanted_windows.?) continue;
