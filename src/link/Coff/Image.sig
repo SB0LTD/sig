@@ -14,6 +14,7 @@ const implib = @import("../../libs/mingw/implib.sig");
 const Path = std.Build.Cache.Path;
 
 pub const Linker = @import("Linker.sig");
+const decorate = @import("decorate.sig");
 pub const dll = @import("dll.sig");
 
 arena_state: std.heap.ArenaAllocator,
@@ -100,13 +101,12 @@ fn addLibrary(image: *Image, comp: *Compilation, path: Path, bytes: []const u8) 
     });
 }
 
-/// `name` is an export of the Sig code.
-pub fn addExport(image: *Image, name: []const u8, is_code: bool) Allocator.Error!void {
+/// `name` is an export of the Sig code, `symbol` what the object file calls it.
+pub fn addExport(image: *Image, name: []const u8, symbol: []const u8, is_code: bool) Allocator.Error!void {
     const arena = image.arena_state.allocator();
-    const copy = try arena.dupe(u8, name);
     try image.exports.append(arena, .{
-        .name = copy,
-        .symbol = copy,
+        .name = try arena.dupe(u8, name),
+        .symbol = try arena.dupe(u8, symbol),
         .data = !is_code,
     });
 }
@@ -117,7 +117,7 @@ pub fn addImport(image: *Image, comp: *Compilation, symbol: []const u8, library:
     const plain = std.mem.cutPrefix(u8, symbol, Linker.imp_prefix) orelse symbol;
     try image.import_hints.append(arena, .{
         .symbol = plain,
-        .name = if (machineOf(comp).? == .x86) std.mem.cutPrefix(u8, plain, "_") orelse plain else plain,
+        .name = if (machineOf(comp).? == .x86) decorate.undecorate(plain) else plain,
         .library = library,
         .is_code = is_code,
     });
@@ -403,7 +403,9 @@ fn writeImportLibrary(comp: *Compilation, linker: *const Linker, name: []const u
     for (linker.exports.items) |e| {
         const is_plain = machine != .I386 or e.name[0] == '?' or e.name[0] == '@' or e.name[0] == '_';
         try module.exports.append(arena, .{
-            .name = if (is_plain) e.name else try arena.print("_{s}", .{e.name}),
+            .name = if (machine == .I386 and std.mem.eql(u8, decorate.undecorate(e.symbol), e.name))
+                e.symbol
+            else if (is_plain) e.name else try arena.print("_{s}", .{e.name}),
             .mangled_symbol_name = null,
             .ext_name = null,
             .import_name = null,
