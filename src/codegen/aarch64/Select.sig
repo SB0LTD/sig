@@ -44,6 +44,9 @@ va_list: union(enum) {
     },
 },
 stack_size: u24,
+/// The instructions that compute where the stack protector keeps its value; `layout` knows it.
+stack_guard_labels: [2]u32,
+stack_guard_labels_len: usize,
 /// The stack slot of the value that `defAddr` is loading from memory right now. If a part of it must
 /// leave its register meanwhile, that part is read again from this slot and not from a new one.
 returned_slot: ?struct { vi: Value.Index, slot: Value.Indirect },
@@ -140,6 +143,8 @@ pub fn forTypes(pt: Zcu.PerThread, air: *const Air, nav: InternPool.Nav.Index, t
         .returns = false,
         .va_list = undefined,
         .stack_size = 0,
+        .stack_guard_labels = undefined,
+        .stack_guard_labels_len = 0,
         .returned_slot = null,
         .stack_align = .@"16",
 
@@ -9386,6 +9391,76 @@ pub fn verify(isel: *Select, check_values: bool) void {
 ///    5. variable incoming vr argument count >= 2: multiple of 16 of at most 1008 bytes
 ///    6. variable incoming vr argument count >= 1: at most 255 bytes
 ///    7. have frame record: multiple of 8 of at most 504 bytes
+/// `ip1 = value of the stack protector`. Like the other functions this one emits backward.
+fn loadStackGuard(isel: *Select) !void {
+    switch (stack_protector.guard(isel.target)) {
+        .thread => |offset| {
+            try isel.emit(.ldr(.ip1, .{ .unsigned_offset = .{ .base = .ip1, .offset = offset } }));
+            try isel.emit(.mrs(.ip1, .tpidr_el0));
+        },
+        .symbol => |name| {
+            const gpa = isel.pt.zcu.gpa;
+            const indirect = isel.target.ofmt != .coff;
+            if (indirect) try isel.emit(.ldr(.ip1, .{ .base = .ip1 }));
+            try isel.global_relocs.append(gpa, .{
+                .name = name,
+                .reloc = .{ .label = @intCast(isel.instructions.items.len) },
+                .indirect = indirect,
+            });
+            try isel.emit(.ldr(.ip1, .{ .unsigned_offset = .{ .base = .ip1, .offset = 0 } }));
+            try isel.global_relocs.append(gpa, .{
+                .name = name,
+                .reloc = .{ .label = @intCast(isel.instructions.items.len) },
+                .indirect = indirect,
+            });
+            try isel.emit(.adrp(.ip1, 0));
+        },
+    }
+}
+
+/// `ip0 = where the frame keeps it`, for `layout` to complete.
+fn stackGuardAddress(isel: *Select) !void {
+    isel.stack_guard_labels[isel.stack_guard_labels_len] = @intCast(isel.instructions.items.len);
+    isel.stack_guard_labels_len += 1;
+    try isel.emit(.nop());
+}
+
+/// At the end of the function, before its body is emitted. The registers of a result stay as they
+/// are; the link register is restored behind this.
+pub fn checkStackGuard(isel: *Select) !void {
+    const failure = stack_protector.failure(isel.target);
+    const start = isel.instructions.items.len;
+    try isel.global_relocs.append(isel.pt.zcu.gpa, .{
+        .name = failure.name,
+        .reloc = .{ .label = @intCast(start) },
+    });
+    try isel.emit(.bl(0));
+    switch (failure.argument) {
+        .none => {},
+        .value => try isel.emit(.ldr(.x0, .{ .base = .ip0 })),
+        .text => {
+            // An empty string.
+            try isel.emit(.orr(.x0, .xzr, .{ .register = .ip0 }));
+            try isel.emit(.str(.xzr, .{ .base = .ip0 }));
+        },
+    }
+    const skipped = isel.instructions.items.len - start;
+    try isel.emit(.cbz(.ip1, @intCast(4 * (skipped + 1))));
+    try isel.emit(.sub(.ip1, .lr, .{ .register = .ip1 }));
+    try isel.emit(.ldr(.lr, .{ .base = .ip0 }));
+    try isel.stackGuardAddress();
+    try isel.loadStackGuard();
+}
+
+/// At the start of the function, after its body has been emitted.
+pub fn saveStackGuard(isel: *Select) !void {
+    try isel.emit(.str(.ip1, .{ .base = .ip0 }));
+    try isel.stackGuardAddress();
+    try isel.loadStackGuard();
+    // Above all variables, below the saved registers.
+    isel.stack_size = @intCast(InternPool.Alignment.@"16".forward(isel.stack_size) + 16);
+}
+
 pub fn layout(
     isel: *Select,
     incoming: CallAbiIterator,
@@ -9548,6 +9623,8 @@ pub fn layout(
         }
 
         assert(InternPool.Alignment.@"16".check(saves_size));
+        for (isel.stack_guard_labels[0..isel.stack_guard_labels_len]) |label|
+            isel.instructions.items[label] = .sub(.ip0, .fp, .{ .immediate = @as(u12, frame_record_offset) + 8 });
         break :saves .{ saves_buf[0..saves_len], saves_size, frame_record_offset };
     };
 
@@ -16689,6 +16766,7 @@ const InternPool = @import("../../InternPool.sig");
 const Module = @import("../../Module.sig");
 const Register = codegen.aarch64.encoding.Register;
 const Select = @This();
+const stack_protector = @import("../stack_protector.sig");
 const std = @import("std");
 const tracking_log = std.log.scoped(.tracking);
 const wip_mir_log = std.log.scoped(.@"wip-mir");

@@ -150,7 +150,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                         else if (emit.bin_file.cast(.elf2)) |elf| try elf.externSymbol(.{
                             .name = extern_func.toSlice(&emit.lower.mir).?,
                             .lib_name = null,
-                            .type = .FUNC,
+                            .type = if (stack_protector.isVariable(extern_func.toSlice(&emit.lower.mir).?)) .OBJECT else .FUNC,
                         }) else if (emit.bin_file.cast(.macho)) |macho_file|
                             @fromBackingInt(@intCast(try macho_file.getGlobalSymbol(extern_func.toSlice(&emit.lower.mir).?, null)))
                         else if (emit.bin_file.cast(.coff)) |coff| @fromBackingInt(@intCast(@backingInt(try coff.globalSymbol(.{
@@ -1018,6 +1018,7 @@ const link = @import("../../link.sig");
 const log = std.log.scoped(.emit);
 const Lower = @import("Lower.sig");
 const Mir = @import("Mir.sig");
+const stack_protector = @import("../stack_protector.sig");
 const std = @import("std");
 const Type = @import("../../Type.sig");
 const Zcu = @import("../../Zcu.sig");

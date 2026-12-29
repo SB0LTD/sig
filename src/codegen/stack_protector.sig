@@ -11,6 +11,54 @@ const Module = @import("../Module.sig");
 const Type = @import("../Type.sig");
 const Zcu = @import("../Zcu.sig");
 
+/// Where the value is that a function keeps in its frame.
+pub const Guard = union(enum) {
+    /// At this offset from the thread pointer (`fs` on x86-64).
+    thread: u12,
+    /// In a variable of the C library or of compiler_rt.
+    symbol: [:0]const u8,
+};
+
+pub fn guard(target: *const std.Target) Guard {
+    return switch (target.os.tag) {
+        .linux => if (target.cpu.arch == .x86_64 or target.abi.isAndroid()) .{ .thread = 0x28 } else .{ .symbol = "__stack_chk_guard" },
+        .openbsd => .{ .symbol = "__guard_local" },
+        .windows => if (target.abi == .msvc) .{ .symbol = "__security_cookie" } else .{ .symbol = "__stack_chk_guard" },
+        else => .{ .symbol = "__stack_chk_guard" },
+    };
+}
+
+/// Called when the value in the frame has changed. It does not return.
+pub const Failure = struct {
+    name: [:0]const u8,
+    argument: enum {
+        none,
+        /// What was in the frame.
+        value,
+        /// A string for the message.
+        text,
+    } = .none,
+};
+
+pub fn failure(target: *const std.Target) Failure {
+    return switch (target.os.tag) {
+        .openbsd => .{ .name = "__stack_smash_handler", .argument = .text },
+        .windows => if (target.abi == .msvc)
+            .{ .name = "__security_check_cookie", .argument = .value }
+        else
+            .{ .name = "__stack_chk_fail" },
+        else => .{ .name = "__stack_chk_fail" },
+    };
+}
+
+/// Whether `name`, a symbol that code generation refers to by name only, is a variable.
+pub fn isVariable(name: []const u8) bool {
+    for ([_][]const u8{ "__stack_chk_guard", "__guard_local", "__security_cookie" }) |variable| {
+        if (std.mem.eql(u8, name, variable)) return true;
+    }
+    return false;
+}
+
 pub fn needed(zcu: *const Zcu, mod: *const Module, air: Air) bool {
     if (mod.stack_protector == 0) return false;
     for (air.instructions.items(.tag), air.instructions.items(.data)) |tag, data| switch (tag) {

@@ -344,6 +344,8 @@ pub fn generate(
     try isel.finishAnalysis();
     isel.verify(false);
 
+    const guarded = func_type.cc != .naked and stack_protector.needed(zcu, mod, air.*);
+    if (guarded and isel.returns) try isel.checkStackGuard();
     isel.blocks.values()[0] = .{
         .live_registers = isel.live_registers,
         .target_label = @intCast(isel.instructions.items.len),
@@ -373,6 +375,7 @@ pub fn generate(
     }
     isel.verify(true);
 
+    if (guarded) try isel.saveStackGuard();
     const prologue = isel.instructions.items.len;
     // A `callconv(.naked)` function has no compiler-managed frame: it emits only
     // its own body (typically inline asm), with no register saves, no stack
@@ -418,6 +421,7 @@ const Air = @import("../Air.sig");
 const assert = std.safety.assert;
 const InternPool = @import("../InternPool.sig");
 const link = @import("../link.sig");
+const stack_protector = @import("stack_protector.sig");
 const std = @import("std");
 const tracking_log = std.log.scoped(.tracking);
 const Zcu = @import("../Zcu.sig");

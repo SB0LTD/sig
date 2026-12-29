@@ -2143,7 +2143,7 @@ fn gen(
             if (fn_info.cc == .auto) self.register_manager.getRegAssumeFree(.r11, null);
             const slot = try self.allocFrameIndex(.init(.{ .size = 8, .alignment = .@"8" }));
             self.stack_guard = slot;
-            try self.asmRegisterMemory(.{ ._, .mov }, .r11, stack_guard_value);
+            try self.loadStackGuard();
             try self.asmMemoryRegister(.{ ._, .mov }, .{
                 .base = .{ .frame = slot },
                 .mod = .{ .rm = .{ .size = .qword } },
@@ -2237,15 +2237,30 @@ fn gen(
                 } },
             });
             if (self.stack_guard) |slot| {
-                try self.asmRegisterMemory(.{ ._, .mov }, .r11, .{
-                    .base = .{ .frame = slot },
-                    .mod = .{ .rm = .{ .size = .qword } },
-                });
-                try self.asmRegisterMemory(.{ ._, .sub }, .r11, stack_guard_value);
+                const saved: Memory = .{ .base = .{ .frame = slot }, .mod = .{ .rm = .{ .size = .qword } } };
+                try self.loadStackGuard();
+                try self.asmRegisterMemory(.{ ._, .sub }, .r11, saved);
                 const intact = try self.asmJccReloc(.z, undefined);
                 const call_frame_align = &self.frame_allocs.items(.abi_align)[@backingInt(FrameIndex.call_frame)];
                 call_frame_align.* = call_frame_align.max(.@"16");
-                try self.asmImmediate(.{ ._, .call }, .{ .extern_func = try self.addString("__stack_chk_fail") });
+                const failure = stack_protector.failure(self.target);
+                const windows = self.target.os.tag == .windows;
+                const argument: Register = if (windows) .rcx else .rdi;
+                switch (failure.argument) {
+                    .none => {},
+                    .value => try self.asmRegisterMemory(.{ ._, .mov }, argument, saved),
+                    .text => {
+                        // An empty string.
+                        try self.asmMemoryImmediate(.{ ._, .mov }, saved, .u(0));
+                        try self.asmRegisterMemory(.{ ._, .lea }, argument, saved);
+                    },
+                }
+                if (windows) {
+                    // The callee may use 32 bytes above the return address.
+                    const call_frame_size = &self.frame_allocs.items(.abi_size)[@backingInt(FrameIndex.call_frame)];
+                    call_frame_size.* = @max(call_frame_size.*, 32);
+                }
+                try self.asmImmediate(.{ ._, .call }, .{ .extern_func = try self.addString(failure.name) });
                 self.performReloc(intact);
             }
             const backpatch_stack_dealloc = try self.asmPlaceholder();
@@ -2368,11 +2383,18 @@ fn gen(
     } else try self.genMainBody(zir, func_zir_inst, func.comptime_args, air_arg_count);
 }
 
-/// What the C library puts there for each thread (`target_util.supportsStackProtector`).
-const stack_guard_value: Memory = .{
-    .base = .{ .reg = .fs },
-    .mod = .{ .rm = .{ .size = .qword, .disp = 0x28 } },
-};
+fn loadStackGuard(self: *CodeGen) !void {
+    try self.asmRegisterMemory(.{ ._, .mov }, .r11, switch (stack_protector.guard(self.target)) {
+        .thread => |offset| .{
+            .base = .{ .reg = .fs },
+            .mod = .{ .rm = .{ .size = .qword, .disp = offset } },
+        },
+        .symbol => |name| .{
+            .base = .{ .extern_func = try self.addString(name) },
+            .mod = .{ .rm = .{ .size = .qword } },
+        },
+    });
+}
 
 fn genMainBody(
     cg: *CodeGen,

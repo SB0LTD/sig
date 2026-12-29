@@ -34,6 +34,8 @@ pub const Reloc = struct {
     pub const Global = struct {
         name: [*:0]const u8,
         reloc: Reloc,
+        /// A variable that may be in another file: its address is in a table.
+        indirect: bool = false,
     };
 
     pub const Literal = struct {
@@ -159,7 +161,7 @@ pub fn emit(
         mir.body[global_reloc.reloc.label],
         body_end - Instruction.size * (1 + global_reloc.reloc.label),
         global_reloc.reloc.addend,
-        .direct,
+        if (global_reloc.indirect) .got_load else .direct,
     );
     const literal_reloc_offset: i19 = @intCast(mir.epilogue.len + literals_align_gap);
     for (mir.literal_relocs) |literal_reloc| {
