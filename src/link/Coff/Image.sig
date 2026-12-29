@@ -430,4 +430,5 @@ fn writeImportLibrary(comp: *Compilation, linker: *const Linker, name: []const u
 test {
     _ = Linker;
     _ = dll;
+    _ = @import("unwind.sig");
 }

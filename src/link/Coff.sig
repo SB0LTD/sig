@@ -21,6 +21,7 @@ const Zcu = @import("../Zcu.sig");
 const ModuleDefinition = @import("../libs/mingw/def.sig").ModuleDefinition;
 const implib = @import("../libs/mingw/implib.sig");
 const Image = @import("Coff/Image.sig");
+const unwind = @import("Coff/unwind.sig");
 const Path = std.Build.Cache.Path;
 const Alignment = MappedFile.Alignment;
 
@@ -2400,6 +2401,8 @@ pub fn initBuiltins(coff: *Coff) !void {
     if (coff.isImage()) {
         // In images, the .tls section is a read-only template
         try coff.section_merges.put(gpa, .@".tls", .@".rdata");
+        // `flushUnwind` makes the table that Windows reads, from these sections of the inputs too.
+        try coff.section_merges.put(gpa, try coff.getOrPutString(".pdata"), .@".rdata");
     }
 
     if (coff.isImage() and target.isMinGW() and comp.config.link_libc) {
@@ -4867,11 +4870,6 @@ fn loadObject(
             .pending => unreachable,
         }
 
-        // Until we support sorting .pdata, we shouldn't merge these in, the result would be invalid
-        const section_name = section.name.toSlice(coff);
-        if (std.mem.startsWith(u8, section_name, ".pdata"))
-            continue;
-
         num_included_sections += 1;
         num_included_symbols += section.num_symbols;
         num_included_relocs += section.header.number_of_relocations;
@@ -6081,6 +6079,8 @@ pub fn flush(
     while (try coff.resolve()) {}
     while (try coff.idle()) {}
 
+    if (!coff.isImage() and coff.hasCoffHeader()) try coff.flushUnwind();
+
     // This has to occur after all other flushMoved / flushResized have resolved,
     // but it will also generate one more set of resizes and moves.
     if (coff.symbol_table.pending_shrink) {
@@ -6103,6 +6103,8 @@ pub fn flush(
 
     if (coff.isImage())
         try coff.reportUndefs();
+
+    if (coff.isImage()) try coff.flushUnwind();
 
     if (coff.isImage() and coff.targetLoad(&coff.headerPtr().machine) == .ARM64)
         coff.flushBaseRelocs() catch |err| switch (err) {
@@ -6163,6 +6165,12 @@ const default_section_align = 16;
 fn flushSectionAlignments(coff: *Coff) void {
     for (coff.section_table.values(), coff.sectionTableSlice()) |section, *header| {
         var flags = coff.targetLoad(&header.flags);
+        if (section.si.node(coff).first(&coff.mf) == .none and @backingInt(section.si) >= Symbol.Index.known_count) {
+            // Made as a whole, like the unwind information: who made it stored its size.
+            if (flags.ALIGN.toByteUnits() == null) flags.ALIGN = .fromByteUnits(1);
+            coff.targetStore(&header.flags, flags);
+            continue;
+        }
         const alignment = coff.contentAlignment(section.si.node(coff));
         flags.ALIGN = .fromByteUnits(@intCast(@min(alignment.toByteUnits(), 8192)));
         coff.targetStore(&header.flags, flags);
@@ -6215,21 +6223,285 @@ fn contentEnd(coff: *Coff, parent_ni: MappedFile.Node.Index) u64 {
     return end;
 }
 
+/// Writes what Windows needs to find the callers of the functions of our backends, for stack traces
+/// and exceptions: a table of functions, and how to undo what each did to the stack.
+fn flushUnwind(coff: *Coff) link.Error!void {
+    coff.flushUnwindInner() catch |err| switch (err) {
+        else => |e| return e,
+        error.MappedFileIo => return coff.base.comp.link_diags.fail(
+            "linker failed to write unwind information: {t}",
+            .{coff.mf.io_err.?},
+        ),
+        error.FunctionTooLarge => return coff.base.comp.link_diags.fail(
+            "a function is too large for unwind information",
+            .{},
+        ),
+    };
+}
+
+const Unwound = struct {
+    si: Symbol.Index,
+    /// Relative to the start of the function, and to that of the descriptions.
+    entry: unwind.Entry,
+};
+
+fn flushUnwindInner(coff: *Coff) !void {
+    const comp = coff.base.comp;
+    const gpa = comp.gpa;
+    const machine: unwind.Machine = switch (coff.targetLoad(&coff.headerPtr().machine)) {
+        .AMD64 => .x86_64,
+        .ARM64 => .aarch64,
+        else => return,
+    };
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var table: unwind.Table = .{ .machine = machine };
+    defer table.deinit(gpa);
+    var functions: std.ArrayList(Unwound) = .empty;
+    defer functions.deinit(gpa);
+
+    if (comp.zcu) |zcu| {
+        const ip = &zcu.intern_pool;
+        for (coff.navs.keys(), coff.navs.values()) |nav_index, si| {
+            const resolved = ip.getNav(nav_index).resolved orelse continue;
+            if (!ip.isFunctionType(resolved.type)) continue;
+            if (zcu.navFileScope(nav_index).mod.?.unwind_tables == .none) continue;
+            try coff.addUnwound(&table, &functions, arena, si);
+        }
+        if (comp.root_mod.unwind_tables != .none) for (coff.lazy.getPtr(.code).map.values()) |si|
+            try coff.addUnwound(&table, &functions, arena, si);
+    }
+
+    if (coff.isImage())
+        try coff.writeUnwindImage(&table, functions.items, arena)
+    else if (functions.items.len > 0)
+        try coff.writeUnwindObject(&table, functions.items);
+}
+
+fn addUnwound(
+    coff: *Coff,
+    table: *unwind.Table,
+    functions: *std.ArrayList(Unwound),
+    arena: std.mem.Allocator,
+    si: Symbol.Index,
+) !void {
+    const gpa = coff.base.comp.gpa;
+    const sym = si.get(coff);
+    const ni = sym.ni.unwrap() orelse return;
+    const code = ni.sliceConst(&coff.mf)[0..sym.size(coff)];
+    var buffer: [unwind.max_entries]unwind.Entry = undefined;
+    for (try table.add(gpa, arena, code, &buffer)) |entry| try functions.append(gpa, .{ .si = si, .entry = entry });
+}
+
+/// One section with the sorted table of all functions, those of C objects too, and the
+/// descriptions of ours after it.
+fn writeUnwindImage(coff: *Coff, table: *const unwind.Table, functions: []const Unwound, arena: std.mem.Allocator) !void {
+    const gpa = coff.base.comp.gpa;
+    const entry_size = table.machine.entrySize();
+    const directory = std.coff.IMAGE.DIRECTORY_ENTRY.EXCEPTION;
+
+    var count = functions.len;
+    for (coff.input_sections.items) |*input| {
+        if (coff.isUnwindInput(input)) count += @intCast(input.file_location.size / entry_size);
+    }
+    const name = try coff.getOrPutString(".pdata");
+    if (count == 0 and !coff.section_table.contains(name)) return;
+    const si = if (coff.section_table.getPtr(name)) |section| section.si else try coff.addSection(name, .{
+        .CNT_INITIALIZED_DATA = true,
+        .MEM_READ = true,
+    });
+    // It comes after this one, and no address may change when the table is written.
+    if (table.machine == .aarch64) _ = try coff.baseRelocSection();
+    const info_start = count * entry_size;
+    const ni = si.node(coff);
+    try ni.resizeLeaf(gpa, &coff.mf, ni.alignment(&coff.mf).forward(info_start + table.info.items.len));
+    while (try coff.idle()) {}
+
+    const Row = struct {
+        begin: u32,
+        end: u32,
+        info: u32,
+
+        fn lessThan(_: void, a: @This(), b: @This()) bool {
+            return a.begin < b.begin;
+        }
+    };
+    var rows: std.ArrayList(Row) = try .initCapacity(arena, count);
+    const info_rva: u32 = si.get(coff).rva + @as(u32, @intCast(info_start));
+    for (functions) |function| {
+        const rva = function.si.get(coff).rva;
+        rows.appendAssumeCapacity(.{
+            .begin = rva + function.entry.begin,
+            .end = rva + function.entry.end,
+            .info = info_rva + function.entry.info,
+        });
+    }
+    for (coff.input_sections.items) |*input| {
+        if (!coff.isUnwindInput(input)) continue;
+        const part = input.si.node(coff).sliceConst(&coff.mf)[0..@intCast(input.file_location.size)];
+        for (0..part.len / entry_size) |i| {
+            const entry = part[i * entry_size ..][0..entry_size];
+            const begin = std.mem.readInt(u32, entry[0..4], .little);
+            if (begin == 0) continue;
+            rows.appendAssumeCapacity(.{
+                .begin = begin,
+                .end = if (entry_size == 12) std.mem.readInt(u32, entry[4..8], .little) else 0,
+                .info = std.mem.readInt(u32, entry[entry_size - 4 ..][0..4], .little),
+            });
+        }
+    }
+    std.mem.sortUnstable(Row, rows.items, {}, Row.lessThan);
+
+    const bytes = ni.slice(&coff.mf);
+    @memset(bytes, 0);
+    for (rows.items, 0..) |row, i| {
+        const entry = bytes[i * entry_size ..][0..entry_size];
+        std.mem.writeInt(u32, entry[0..4], row.begin, .little);
+        if (entry_size == 12) std.mem.writeInt(u32, entry[4..8], row.end, .little);
+        std.mem.writeInt(u32, entry[entry_size - 4 ..][0..4], row.info, .little);
+    }
+    @memcpy(bytes[info_start..][0..table.info.items.len], table.info.items);
+    const directory_ptr = coff.dataDirectoryPtr(directory);
+    coff.targetStore(&directory_ptr.virtual_address, if (rows.items.len == 0) 0 else si.get(coff).rva);
+    coff.targetStore(&directory_ptr.size, @intCast(rows.items.len * entry_size));
+}
+
+/// Whether the section of an object holds a part of the table of functions.
+fn isUnwindInput(coff: *const Coff, input: *const Node.InputSection) bool {
+    const ni = input.si.get(coff).ni.unwrap() orelse return false;
+    return switch (coff.getNode(ni.parent(&coff.mf).unwrap().?)) {
+        .object_section => |osmi| {
+            const name = osmi.name(coff).toSlice(coff);
+            return std.mem.eql(u8, name, ".pdata") or std.mem.startsWith(u8, name, ".pdata$");
+        },
+        else => false,
+    };
+}
+
+/// The table in the order of our functions, with relocations: who links the object sorts it.
+fn writeUnwindObject(coff: *Coff, table: *const unwind.Table, functions: []const Unwound) !void {
+    const gpa = coff.base.comp.gpa;
+    const entry_size = table.machine.entrySize();
+    const record_size = std.coff.Relocation.sizeOf();
+    const relocs_per_entry = entry_size / 4;
+
+    const flags: std.coff.SectionHeader.Flags = .{
+        .CNT_INITIALIZED_DATA = true,
+        .MEM_READ = true,
+        .ALIGN = .fromByteUnits(4),
+    };
+    const table_name = try coff.getOrPutString(".pdata");
+    const table_si = if (coff.section_table.getPtr(table_name)) |section| section.si else try coff.addSection(table_name, flags);
+    const info_name = try coff.getOrPutString(".xdata");
+    const info_si = if (coff.section_table.getPtr(info_name)) |section| section.si else try coff.addSection(info_name, flags);
+    for (functions) |function| try coff.pendingSymbolTableEntry(function.si);
+
+    const table_size = functions.len * entry_size;
+    const table_ni = table_si.node(coff);
+    try table_ni.resizeLeaf(gpa, &coff.mf, table_ni.alignment(&coff.mf).forward(table_size));
+    const info_ni = info_si.node(coff);
+    try info_ni.resizeLeaf(gpa, &coff.mf, info_ni.alignment(&coff.mf).forward(table.info.items.len));
+
+    const reloc_count: u32 = @intCast(functions.len * relocs_per_entry);
+    const overflows = reloc_count >= Section.relocation_overflow;
+    const relocs_size = (@as(u64, reloc_count) + @intFromBool(overflows)) * record_size;
+    const table_sn = table_si.get(coff).section_number;
+    if (table_sn.section(coff).relocation_table_ni.unwrap()) |relocs_ni| {
+        try relocs_ni.resizeLeaf(gpa, &coff.mf, relocs_size);
+    } else {
+        try coff.nodes.ensureUnusedCapacity(gpa, 1);
+        const relocs_ni = try coff.sectionParent().addFloatingChild(gpa, &coff.mf, .{
+            .size = relocs_size,
+            .alignment = .@"2",
+            .moved = true,
+            .resized = true,
+        });
+        table_sn.section(coff).relocation_table_ni = .wrap(relocs_ni);
+        coff.nodes.appendAssumeCapacity(.{ .relocation_table = table_sn });
+    }
+    table_sn.section(coff).relocation_count = reloc_count;
+
+    // Gives every function its place in the table of symbols.
+    while (try coff.resolve()) {}
+    while (try coff.idle()) {}
+
+    const bytes = table_ni.slice(&coff.mf);
+    @memset(bytes, 0);
+    const relocs = table_sn.section(coff).relocation_table_ni.unwrap().?.slice(&coff.mf);
+    @memset(relocs, 0);
+    var at: usize = 0;
+    if (overflows) {
+        // This record counts itself.
+        std.mem.writeInt(u32, relocs[0..4], reloc_count + 1, .little);
+        at += record_size;
+    }
+    const reloc_type: Reloc.Type = switch (table.machine) {
+        .x86_64 => .{ .AMD64 = .ADDR32NB },
+        .aarch64 => .{ .ARM64 = .ADDR32NB },
+    };
+    const info_symbol = info_si.sti(coff).unwrap().?;
+    for (functions, 0..) |function, i| {
+        const function_symbol = function.si.sti(coff).unwrap().?;
+        const Field = struct { value: u32, symbol: u32 };
+        const fields: [3]Field = .{
+            .{ .value = function.entry.begin, .symbol = function_symbol },
+            .{ .value = function.entry.end, .symbol = function_symbol },
+            .{ .value = function.entry.info, .symbol = info_symbol },
+        };
+        for (0..relocs_per_entry) |k| {
+            // ARM64 has the length of the function with its description.
+            const field = fields[if (k > 0 and relocs_per_entry == 2) 2 else k];
+            const offset = i * entry_size + k * 4;
+            std.mem.writeInt(u32, bytes[offset..][0..4], field.value, .little);
+            const record = relocs[at..][0..record_size];
+            std.mem.writeInt(u32, record[0..4], @intCast(offset), .little);
+            std.mem.writeInt(u32, record[4..8], field.symbol, .little);
+            std.mem.writeInt(u16, record[8..10], reloc_type.u16, .little);
+            at += record_size;
+        }
+    }
+    const info_bytes = info_ni.slice(&coff.mf);
+    @memset(info_bytes, 0);
+    @memcpy(info_bytes[0..table.info.items.len], table.info.items);
+
+    const header = table_sn.header(coff);
+    const header_count: u16 = @intCast(@min(reloc_count, Section.relocation_overflow));
+    var header_flags = coff.targetLoad(&header.flags);
+    header_flags.LNK_NRELOC_OVFL = overflows;
+    coff.targetStore(&header.flags, header_flags);
+    coff.targetStore(&header.number_of_relocations, header_count);
+    coff.storeWholeSize(table_si, table_size);
+    coff.storeWholeSize(info_si, table.info.items.len);
+    if (coff.symbolTableSectionAuxEntryPtr(table_si.sti(coff))) |aux_ptr|
+        coff.targetStore(&aux_ptr.number_of_relocations, header_count);
+}
+
+/// The size of a section of an object file without the room behind its content.
+fn storeWholeSize(coff: *Coff, si: Symbol.Index, size: usize) void {
+    coff.targetStore(&si.get(coff).section_number.header(coff).size_of_raw_data, @intCast(size));
+    if (coff.symbolTableSectionAuxEntryPtr(si.sti(coff))) |aux_ptr| coff.targetStore(&aux_ptr.length, @intCast(size));
+}
+
+fn baseRelocSection(coff: *Coff) !Symbol.Index {
+    const name = try coff.getOrPutString(".reloc");
+    if (coff.section_table.getPtr(name)) |section| return section.si;
+    const si = try coff.addSection(name, .{
+        .CNT_INITIALIZED_DATA = true,
+        .MEM_DISCARDABLE = true,
+        .MEM_READ = true,
+    });
+    // One more section header can move the others.
+    while (try coff.idle()) {}
+    return si;
+}
+
 /// Writes the `.reloc` section: where the image holds absolute addresses, for a loader that puts it
 /// elsewhere. Everything else has its final address by now, and the section comes after it.
 fn flushBaseRelocs(coff: *Coff) !void {
     const gpa = coff.base.comp.gpa;
-    const name = try coff.getOrPutString(".reloc");
-    const si = if (coff.section_table.getPtr(name)) |section| section.si else si: {
-        const si = try coff.addSection(name, .{
-            .CNT_INITIALIZED_DATA = true,
-            .MEM_DISCARDABLE = true,
-            .MEM_READ = true,
-        });
-        // One more section header can move the others.
-        while (try coff.idle()) {}
-        break :si si;
-    };
+    const si = try coff.baseRelocSection();
 
     var rvas: std.ArrayList(u32) = .empty;
     defer rvas.deinit(gpa);
