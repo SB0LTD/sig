@@ -980,6 +980,8 @@ pub const SHT = enum(Word) {
 
     /// Unwind information
     pub const X86_64_UNWIND: SHT = @fromBackingInt(@intCast(0x70000001));
+    pub const ARM_EXIDX: SHT = @fromBackingInt(@intCast(0x70000001));
+    pub const ARM_ATTRIBUTES: SHT = @fromBackingInt(@intCast(0x70000003));
 
     /// Start of application-specific
     pub const LOUSER: SHT = @fromBackingInt(@intCast(0x80000000));
@@ -2595,6 +2597,143 @@ pub const R_BPF = enum(u32) {
     /// 32-bit value written into a single instruction's imm field (call targets /
     /// 32-bit references); the dominant type in a real object.
     @"64_32" = 10,
+    _,
+};
+
+/// Relocations of 32-bit ARM ("ELF for the Arm Architecture"). `THM_` are those of Thumb code.
+pub const R_ARM = enum(u32) {
+    NONE = 0,
+    PC24 = 1,
+    ABS32 = 2,
+    REL32 = 3,
+    LDR_PC_G0 = 4,
+    ABS16 = 5,
+    ABS12 = 6,
+    THM_ABS5 = 7,
+    ABS8 = 8,
+    SBREL32 = 9,
+    THM_CALL = 10,
+    THM_PC8 = 11,
+    BREL_ADJ = 12,
+    TLS_DESC = 13,
+    TLS_DTPMOD32 = 17,
+    TLS_DTPOFF32 = 18,
+    TLS_TPOFF32 = 19,
+    COPY = 20,
+    GLOB_DAT = 21,
+    JUMP_SLOT = 22,
+    RELATIVE = 23,
+    GOTOFF32 = 24,
+    BASE_PREL = 25,
+    GOT_BREL = 26,
+    PLT32 = 27,
+    CALL = 28,
+    JUMP24 = 29,
+    THM_JUMP24 = 30,
+    BASE_ABS = 31,
+    TARGET1 = 38,
+    SBREL31 = 39,
+    V4BX = 40,
+    TARGET2 = 41,
+    PREL31 = 42,
+    MOVW_ABS_NC = 43,
+    MOVT_ABS = 44,
+    MOVW_PREL_NC = 45,
+    MOVT_PREL = 46,
+    THM_MOVW_ABS_NC = 47,
+    THM_MOVT_ABS = 48,
+    THM_MOVW_PREL_NC = 49,
+    THM_MOVT_PREL = 50,
+    THM_JUMP19 = 51,
+    THM_JUMP6 = 52,
+    THM_ALU_PREL_11_0 = 53,
+    THM_PC12 = 54,
+    ABS32_NOI = 55,
+    REL32_NOI = 56,
+    TLS_GOTDESC = 90,
+    TLS_CALL = 91,
+    TLS_DESCSEQ = 92,
+    THM_TLS_CALL = 93,
+    PLT32_ABS = 94,
+    GOT_ABS = 95,
+    GOT_PREL = 96,
+    GOT_BREL12 = 97,
+    GOTOFF12 = 98,
+    THM_JUMP11 = 102,
+    THM_JUMP8 = 103,
+    TLS_GD32 = 104,
+    TLS_LDM32 = 105,
+    TLS_LDO32 = 106,
+    TLS_IE32 = 107,
+    TLS_LE32 = 108,
+    TLS_LDO12 = 109,
+    TLS_LE12 = 110,
+    TLS_IE12GP = 111,
+    IRELATIVE = 160,
+    _,
+};
+
+/// Intel i386 relocations (System V ABI, Intel386 supplement).
+/// S: the symbol, A: the addend, P: the place, GOT: the global offset table.
+pub const R_386 = enum(u32) {
+    /// No reloc
+    NONE = 0,
+    /// S + A
+    @"32" = 1,
+    /// S + A - P
+    PC32 = 2,
+    /// Offset of the symbol's GOT entry from the GOT
+    GOT32 = 3,
+    /// The symbol's PLT entry + A - P
+    PLT32 = 4,
+    /// Copy the symbol at runtime
+    COPY = 5,
+    /// Create GOT entry
+    GLOB_DAT = 6,
+    /// Create PLT entry
+    JMP_SLOT = 7,
+    /// Adjust by program base
+    RELATIVE = 8,
+    /// S + A - GOT
+    GOTOFF = 9,
+    /// GOT + A - P
+    GOTPC = 10,
+    @"32PLT" = 11,
+    /// Negated offset in the static TLS block, for the dynamic linker
+    TLS_TPOFF = 14,
+    /// Address of the GOT entry with the offset in the static TLS block
+    TLS_IE = 15,
+    /// Offset from the GOT of the entry with the offset in the static TLS block
+    TLS_GOTIE = 16,
+    /// Offset from the thread pointer
+    TLS_LE = 17,
+    TLS_GD = 18,
+    TLS_LDM = 19,
+    /// 16 bit S + A
+    @"16" = 20,
+    /// 16 bit S + A - P
+    PC16 = 21,
+    /// 8 bit S + A
+    @"8" = 22,
+    /// 8 bit S + A - P
+    PC8 = 23,
+    /// Offset in the module's TLS block
+    TLS_LDO_32 = 32,
+    TLS_IE_32 = 33,
+    TLS_LE_32 = 34,
+    /// ID of the module that contains the symbol
+    TLS_DTPMOD32 = 35,
+    TLS_DTPOFF32 = 36,
+    TLS_TPOFF32 = 37,
+    /// Size of the symbol + A
+    SIZE32 = 38,
+    TLS_GOTDESC = 39,
+    TLS_DESC_CALL = 40,
+    TLS_DESC = 41,
+    /// Adjust indirectly by program base
+    IRELATIVE = 42,
+    /// GOT32 whose instruction may be changed by the linker
+    GOT32X = 43,
     _,
 };
 
