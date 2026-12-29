@@ -1623,6 +1623,7 @@ fn decl(p: *Parser) Error!bool {
             .name_tok = init_d.d.name,
             .@"inline" = decl_spec.@"inline" != null,
             .static = decl_spec.storage_class == .static,
+            .@"extern" = decl_spec.storage_class == .@"extern",
             .qt = p.func.qt.?,
             .body = null,
             .definition = null,
@@ -1679,6 +1680,7 @@ fn decl(p: *Parser) Error!bool {
                 .qt = init_d.d.qt,
                 .static = decl_spec.storage_class == .static,
                 .@"inline" = decl_spec.@"inline" != null,
+                .@"extern" = decl_spec.storage_class == .@"extern",
                 .body = null,
                 .definition = null,
             } }, @backingInt(decl_node));
@@ -10065,8 +10067,11 @@ fn callExpr(p: *Parser, lhs: Result) Error!Result {
 
         if (arg_count >= typed_params_len) {
             if (call_expr.shouldPromoteVarArg(arg_count)) switch (arg.qt.base(p.comp).type) {
-                .int => |int_ty| if (int_ty == .int) try arg.castToInt(p, arg.qt.promoteInt(p.comp), param_tok),
-                .float => |float_ty| if (float_ty == .double) try arg.castToFloat(p, .double),
+                .int, .bool, .@"enum" => try arg.castToInt(p, arg.qt.promoteInt(p.comp), param_tok),
+                .float => |float_ty| switch (float_ty) {
+                    .float, .fp16 => try arg.castToFloat(p, .double),
+                    else => {},
+                },
                 else => {},
             };
 

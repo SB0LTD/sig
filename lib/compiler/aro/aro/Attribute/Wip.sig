@@ -277,7 +277,7 @@ fn checkTarget(wip: *Wip, list: []const Target) !bool {
         },
         .global_variable => switch (node) {
             .variable => |variable| switch (variable.storage_class) {
-                .static => {},
+                .static => return false,
                 .auto, .register => if (wip.current.parser.func.qt == null) return false,
                 .@"extern" => return false,
             },
@@ -469,6 +469,79 @@ pub fn applyDeclAttrsExtra(
                     try wip.add(.selectany);
                 },
                 .unused => try wip.applyUnused(),
+                .alias => try wip.applyString(.alias),
+                .ifunc => try wip.applyString(.ifunc),
+                .weakref => {
+                    if (try wip.checkTarget(&.{ .function, .variable })) continue;
+                    if (try wip.argCountMinMax(0, 1)) continue;
+                    const name = (try wip.arg(?[]const u8)) orelse continue;
+                    try wip.add(.{ .weakref = name });
+                },
+                .constructor => {
+                    if (try wip.checkTarget(&.{.function})) continue;
+                    if (try wip.argCountMinMax(0, 1)) continue;
+                    const priority = (try wip.arg(?u16)) orelse continue;
+                    try wip.add(.{ .constructor = .{ .priority = priority orelse 65535 } });
+                },
+                .destructor => {
+                    if (try wip.checkTarget(&.{.function})) continue;
+                    if (try wip.argCountMinMax(0, 1)) continue;
+                    const priority = (try wip.arg(?u16)) orelse continue;
+                    try wip.add(.{ .destructor = .{ .priority = priority orelse 65535 } });
+                },
+                .tls_model => {
+                    if (try wip.checkTarget(&.{.variable})) continue;
+                    if (try wip.argCount(1)) continue;
+                    const name = (try wip.arg([]const u8)) orelse continue;
+                    const model = std.meta.stringToEnum(Attribute.Args.TlsModel, name) orelse {
+                        try wip.err(.unimplemented, .{attr});
+                        continue;
+                    };
+                    try wip.add(.{ .tls_model = model });
+                },
+                inline .used, .@"noinline", .naked, .returns_twice, .common, .nocommon, .dllexport, .dllimport, .retain => |tag| {
+                    if (try wip.checkTarget(&.{ .function, .variable })) continue;
+                    if (try wip.argCount(0)) continue;
+                    try wip.add(@field(Attribute.Args, @tagName(tag)));
+                },
+                // They help the optimizer or a checker, and change nothing about the program.
+                .access,
+                .alloc_align,
+                .alloc_size,
+                .artificial,
+                .assume_aligned,
+                .externally_visible,
+                .flatten,
+                .format,
+                .format_arg,
+                .leaf,
+                .malloc,
+                .may_alias,
+                .no_address_safety_analysis,
+                .no_icf,
+                .no_instrument_function,
+                .no_profile_instrument_function,
+                .no_reorder,
+                .no_sanitize,
+                .no_sanitize_address,
+                .no_sanitize_coverage,
+                .no_sanitize_thread,
+                .no_sanitize_undefined,
+                .no_split_stack,
+                .no_stack_limit,
+                .no_stack_protector,
+                .noclone,
+                .nonstring,
+                .noplt,
+                .nothrow,
+                .optimize,
+                .pure,
+                .returns_nonnull,
+                .sentinel,
+                .stack_protect,
+                .target,
+                .warn_unused,
+                => {},
                 else => {
                     try wip.err(.unimplemented, .{attr});
                 },
@@ -494,6 +567,14 @@ pub fn applyDeclAttrsExtra(
                     if (try wip.argCount(0)) continue;
                     try wip.add(.internal_linkage);
                 },
+                .@"noinline" => try wip.add(.@"noinline"),
+                .optnone => try wip.add(.optnone),
+                .availability,
+                .no_sanitize,
+                .no_sanitize_address,
+                .no_sanitize_memory,
+                .no_stack_protector,
+                => {},
                 else => {
                     try wip.err(.unimplemented, .{attr});
                 },
@@ -510,6 +591,19 @@ pub fn applyDeclAttrsExtra(
                     if (try wip.argCount(0)) continue;
                     try wip.add(.selectany);
                 },
+                inline .dllexport, .dllimport, .naked, .@"noinline" => |tag| {
+                    if (try wip.checkTarget(&.{ .function, .variable })) continue;
+                    if (try wip.argCount(0)) continue;
+                    try wip.add(@field(Attribute.Args, @tagName(tag)));
+                },
+                .thread => {
+                    if (try wip.checkTarget(&.{.variable})) continue;
+                    if (try wip.argCount(0)) continue;
+                    var variable = wip.current.node().variable;
+                    variable.thread_local = true;
+                    try p.tree.setNode(.{ .variable = variable }, @backingInt(decl));
+                },
+                .allocator, .@"noalias", .restrict, .safebuffers, .uuid => {},
                 else => {
                     try wip.err(.unimplemented, .{attr});
                 },
@@ -538,6 +632,10 @@ pub fn applyDeclAttrsExtra(
                 => try wip.applyCallingConvention(),
                 .noreturn => try wip.applyNoreturn(),
                 ._forceinline, .__forceinline => try wip.applyAlwaysInline(),
+                .asm_label => {
+                    const name = (try wip.arg([]const u8)) orelse continue;
+                    try wip.add(.{ .asm_label = name });
+                },
                 else => {
                     try wip.err(.unimplemented, .{attr});
                 },
@@ -980,6 +1078,46 @@ fn applySection(wip: *Wip) !void {
     try wip.add(.{ .section = section_name });
 }
 
+/// alias and ifunc: the name of another symbol.
+fn applyString(wip: *Wip, comptime tag: Attribute.Tag) !void {
+    if (try wip.checkTarget(&.{ .function, .variable })) return;
+    if (try wip.argCount(1)) return;
+    const name = (try wip.arg([]const u8)) orelse return;
+    try wip.add(@unionInit(Attribute.Args, @tagName(tag), name));
+}
+
+/// The width of an integer or float by GCC's name for a machine mode.
+fn applyMode(wip: *Wip) !void {
+    if (try wip.argCount(1)) return;
+    const p = wip.current.parser;
+    const comp = p.comp;
+    const attr = wip.current.attr;
+    const node = attr.args(wip)[0].node.get(&p.tree);
+    if (node != .identifier_arg) return wip.err(.unimplemented, .{attr});
+    const name = Attribute.normalize(p.tokSlice(node.identifier_arg.identifier_tok));
+    const old = wip.current.qt;
+    const sk = old.scalarKind(comp);
+    const Mode = enum { byte, word, unwind_word, pointer, QI, HI, SI, DI, TI, SF, DF };
+    const mode = std.meta.stringToEnum(Mode, name) orelse return wip.err(.unimplemented, .{attr});
+    const bits: u16 = switch (mode) {
+        .byte, .QI => 8,
+        .HI => 16,
+        .SI => 32,
+        .DI => 64,
+        .TI => 128,
+        .word, .unwind_word, .pointer => comp.target.ptrBitWidth(),
+        .SF, .DF => {
+            if (!sk.isFloat() or !sk.isReal()) return wip.err(.unimplemented, .{attr});
+            const float: QualType = if (mode == .SF) .float else .double;
+            wip.current.qt = float.withQualifiers(old);
+            return;
+        },
+    };
+    if (!sk.isInt() or !sk.isReal() or sk == .bool) return wip.err(.unimplemented, .{attr});
+    const new = comp.smallestNBitIntTargetIndependent(bits, old.signedness(comp));
+    wip.current.qt = new.withQualifiers(old);
+}
+
 fn applyUnused(wip: *Wip) !void {
     if (try wip.checkTarget(&.{ .function, .variable, .param, .typedef, .tag, .field, .label })) return;
     if (try wip.argCount(0)) return;
@@ -1017,6 +1155,10 @@ pub fn applyTypeAttrs(wip: *Wip, p: *Parser, qt: QualType) !QualType {
                 .riscv_rvv_vector_bits,
                 => {
                     try wip.err(.unimplemented, .{attr});
+                    attr.used_as_type_attr = true;
+                },
+                .mode => {
+                    try wip.applyMode();
                     attr.used_as_type_attr = true;
                 },
                 else => {},
