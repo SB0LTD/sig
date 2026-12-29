@@ -17,6 +17,7 @@ const Type = @import("../Type.sig");
 const Value = @import("../Value.sig");
 const X86 = @import("x86_64/opt.sig");
 const Arm = @import("aarch64/opt.sig");
+const Riscv = @import("riscv64/opt.sig");
 const log = std.log.scoped(.opt);
 
 const ir = opt.ir;
@@ -53,6 +54,8 @@ pub const Ctx = struct {
 
     /// What takes one or two instructions.
     pub const Can = bitpack struct {
+        /// Vectors of 16 bytes.
+        vec: bool = true,
         /// Vectors of 32 bytes.
         wide: bool = false,
         /// Products of vectors of 32-bit integers.
@@ -76,7 +79,7 @@ pub const Ctx = struct {
         /// functions are left to it.
         half: bool = false,
     };
-    pub const Arch = union(enum) { x86_64: X86.Abi, aarch64: *Arm.Abi };
+    pub const Arch = union(enum) { x86_64: X86.Abi, aarch64: *Arm.Abi, riscv64: Riscv.Abi };
 
     fn typeOf(cx: *const Ctx, ref: Air.Inst.Ref) Type {
         return cx.air.typeOf(ref, &cx.pt.zcu.intern_pool);
@@ -166,7 +169,7 @@ pub const VarArgs = struct {
     };
 };
 /// How a function of the library is called; `second`: where the upper half of its result is.
-pub const Library = struct { cc: std.lang.CallingConvention.Tag, second: u8, stack: u32 };
+pub const Library = struct { cc: std.lang.CallingConvention.Tag, first: u8 = 0, second: u8, stack: u32 };
 /// What a call may change.
 pub const Clobbers = struct { gp: u32, sse: u32 };
 /// The registers of a processor as inline assembly names them.
@@ -322,6 +325,7 @@ fn speaks(cg: *const Ctx, cc: std.lang.CallingConvention.Tag) bool {
         .naked => cg.registers != null,
         .x86_64_sysv, .x86_64_win => cg.arch == .x86_64,
         .aarch64_aapcs, .aarch64_aapcs_darwin, .aarch64_aapcs_win => cg.arch == .aarch64,
+        .riscv64_lp64 => cg.arch == .riscv64,
         else => false,
     };
 }
@@ -397,6 +401,7 @@ pub const Inliner = struct {
         (switch (target.cpu.arch) {
             .x86_64 => X86.summarize(pt, func_index, air, liveness, x),
             .aarch64 => Arm.summarize(pt, func_index, air, liveness, x),
+            .riscv64 => Riscv.summarize(pt, func_index, air, liveness, x),
             else => return,
         }) catch |e| switch (e) {
             error.OutOfMemory => |y| return y,
@@ -846,6 +851,7 @@ pub const Build = struct {
         return ty.childType(b.cg.pt.zcu).toIntern() == .bool_type and b.cg.target.cpu.arch.endian() == .little;
     }
     fn vecTy(b: *Build, ty: Type) ?Ty {
+        if (!b.cg.can.vec) return null;
         const zcu = b.cg.pt.zcu;
         const child = ty.childType(zcu);
         const e: Ty = switch (child.zigTypeTag(zcu)) {
@@ -1108,7 +1114,7 @@ pub const Build = struct {
         var at: u64 = 0;
         while (at < size) : (n += 1) {
             const left = size - at;
-            const t: Ty = if (left >= 16 and size > 32) .v2i64 else if (left >= 8) .i64 else if (left >= 4) .i32 else if (left >= 2) .i16 else .i8;
+            const t: Ty = if (left >= 16 and size > 32 and b.cg.can.vec) .v2i64 else if (left >= 8) .i64 else if (left >= 4) .i32 else if (left >= 2) .i16 else .i8;
             ts[n] = t;
             vs[n] = try b.add(.{ .op = .load, .ty = t, .a = from, .imm = foff + @as(i64, @intCast(at)), .flags = flags });
             at += t.size();
@@ -1139,7 +1145,7 @@ pub const Build = struct {
             var o: u32 = 0;
             while (o < size) {
                 const left = size - o;
-                const t: Ty = if (left >= 16) .v2i64 else if (left >= 8) .i64 else if (left >= 4) .i32 else if (left >= 2) .i16 else .i8;
+                const t: Ty = if (left >= 16 and b.cg.can.vec) .v2i64 else if (left >= 8) .i64 else if (left >= 4) .i32 else if (left >= 2) .i16 else .i8;
                 try r.add(ir.Loc.stack(at + o), o, t);
                 o += t.size();
             }
@@ -1155,6 +1161,7 @@ pub const Build = struct {
         switch (b.cg.arch) {
             .x86_64 => |x| try x.convention(b, info, more, call_, out),
             .aarch64 => |x| try x.convention(b, info, more, out),
+            .riscv64 => |x| try x.convention(b, info, more, out),
         }
         if (info.cc == .auto and b.cg.pt.zcu.comp.config.any_error_tracing) {
             out.trace = b.cg.trace orelse return no("error return trace");
@@ -1165,10 +1172,30 @@ pub const Build = struct {
         const w = ps.p[0].ty;
         return w == .i64 or (w == .i32 and b.tySize(ty) <= 4);
     }
+    /// Every part has its own piece, and there is an f16 that fills the register of a float with
+    /// ones above it, as RISC-V has them.
+    fn boxed(b: *Build, fl: *const Flat, ps: *const Pieces) bool {
+        if (b.cg.arch != .riscv64 or fl.n != ps.n) return false;
+        var some = false;
+        for (ps.p[0..ps.n], fl.off[0..fl.n], fl.ty[0..fl.n]) |p, o, t| {
+            if (p.off != o) return false;
+            if (p.ty == .f32 and t == .i16) {
+                some = true;
+            } else if (p.ty.isSse() != t.isSse() or (t.isSse() and p.ty != t)) return false;
+        }
+        return some;
+    }
     /// A value as the pieces want it.
     fn split(b: *Build, ty: Type, x: []const V, ps: *const Pieces, room: []V, extend: bool) Error!void {
         const out = room[0..ps.n];
         if (b.flat(ty)) |fl| {
+            if (b.boxed(&fl, ps)) {
+                for (x, out, fl.ty[0..fl.n], ps.p[0..ps.n]) |v, *o, t, p| o.* = if (p.ty == .f32 and t == .i16)
+                    try b.conv(.bitcast, .f32, .i32, try b.imm(.@"or", .i32, try b.resize(v, .i16, false, .i32), -0x1_0000))
+                else
+                    v;
+                return;
+            }
             const direct = fl.n == ps.n and for (ps.p[0..ps.n], fl.off[0..fl.n], fl.ty[0..fl.n]) |p, o, t| {
                 if (p.off != o or p.ty.isSse() != t.isSse() or (t.isSse() and p.ty != t)) break false;
             } else true;
@@ -1193,7 +1220,8 @@ pub const Build = struct {
                 return;
             }
         }
-        if (ps.n != 0 and @as(ir.Loc, @bitCast(ps.p[0].loc)).kind == .stack) {
+        const last = if (ps.n == 0) 0 else ps.p[ps.n - 1].off + ps.p[ps.n - 1].ty.size();
+        if (ps.n != 0 and @as(ir.Loc, @bitCast(ps.p[0].loc)).kind == .stack and b.flat(ty) == null and last <= b.tySize(ty)) {
             for (ps.p[0..ps.n], out) |p, *o| o.* = try b.load(p.ty, x[0], p.off);
             return;
         }
@@ -1205,6 +1233,16 @@ pub const Build = struct {
     fn join(b: *Build, ty: Type, vs: []const V, ps: *const Pieces) Error![]const V {
         const fl = b.flat(ty);
         if (fl) |g| {
+            if (b.boxed(&g, ps)) {
+                var bits: [Flat.max]V = undefined;
+                for (vs, ps.p[0..ps.n], g.ty[0..g.n], bits[0..g.n]) |v, p, t, *o| o.* = if (p.ty == t)
+                    v
+                else if (p.ty == .f32)
+                    try b.conv(.trunc, t, .i32, try b.conv(.bitcast, .i32, .f32, v))
+                else
+                    try b.conv(.trunc, t, p.ty, v);
+                return b.keep(bits[0..g.n]);
+            }
             const direct = g.n == ps.n and for (ps.p[0..ps.n], g.off[0..g.n], g.ty[0..g.n]) |p, o, t| {
                 if (p.off != o or p.ty.isSse() != t.isSse() or (t.isSse() and p.ty != t)) break false;
             } else true;
@@ -1236,6 +1274,7 @@ pub const Build = struct {
         const c = switch (b.cg.arch) {
             .x86_64 => X86.clobbers(cc),
             .aarch64 => Arm.clobbers(),
+            .riscv64 => |x| x.clobbers(),
         };
         const rty: Ty = if (ret.len == 0) .void else ret[0].ty;
         const v = try b.add(.{ .op = .call, .ty = rty, .a = reg, .aux = sym, .info = at });
@@ -1267,8 +1306,9 @@ pub const Build = struct {
         const c = switch (b.cg.arch) {
             .x86_64 => |x| x.library(locs[0..vals.len]),
             .aarch64 => Arm.library(locs[0..vals.len]),
+            .riscv64 => Riscv.library(locs[0..vals.len]),
         };
-        const ret = [2]Piece{ .{ .loc = ir.Loc.gp(0), .off = 0, .ty = b.ptr }, .{ .loc = ir.Loc.gp(c.second), .off = 8, .ty = b.ptr } };
+        const ret = [2]Piece{ .{ .loc = ir.Loc.gp(c.first), .off = 0, .ty = b.ptr }, .{ .loc = ir.Loc.gp(c.second), .off = 8, .ty = b.ptr } };
         return b.emitCall(c.cc, id, none, vals, locs[0..vals.len], c.stack, ret[0..if (two) 2 else 1]);
     }
 
@@ -1301,9 +1341,12 @@ pub const Build = struct {
         const id = b.f.insts[s].aux;
         b.f.remove(s);
         b.call_align = @max(b.call_align, 16);
-        if (b.cg.arch != .x86_64) return no("tag name");
         var locs: [1]u32 = undefined;
-        const out = X86.nameRegs(&locs);
+        const out = switch (b.cg.arch) {
+            .x86_64 => X86.nameRegs(&locs),
+            .riscv64 => Riscv.nameRegs(&locs),
+            else => return no("tag name"),
+        };
         const r = try b.emitCall(.auto, id, none, &.{x}, &locs, 0, &.{
             .{ .loc = out[0], .off = 0, .ty = .i64 },
             .{ .loc = out[1], .off = 8, .ty = .i64 },

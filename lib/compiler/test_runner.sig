@@ -28,7 +28,6 @@ const need_simple = switch (builtin.zig_backend) {
     .stage2_aarch64 => builtin.os.tag == .sb0,
     .stage2_loongarch,
     .stage2_powerpc,
-    .stage2_riscv64,
     => true,
     else => false,
 };

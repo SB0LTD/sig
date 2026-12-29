@@ -34,7 +34,7 @@ pub fn isAbs(symbol: Symbol, elf_file: *Elf) bool {
     if (file_ptr == .shared_object) return symbol.elfSym(elf_file).shndx == elf.SHN_ABS;
     return !symbol.flags.import and symbol.atom(elf_file) == null and
         symbol.mergeSubsection(elf_file) == null and symbol.outputShndx(elf_file) == null and
-        file_ptr != .linker_defined;
+        (file_ptr != .linker_defined or symbol.flags.is_absolute);
 }
 
 pub fn outputShndx(symbol: Symbol, elf_file: *Elf) ?u32 {
@@ -295,7 +295,8 @@ pub fn setOutputSym(symbol: Symbol, elf_file: *Elf, out: *elf.Elf64.Sym) void {
         if (elf_file.base.isRelocatable() and esym.shndx == elf.SHN_COMMON) break :blk elf.SHN_COMMON;
         if (symbol.mergeSubsection(elf_file)) |msub| break :blk @intCast(msub.mergeSection(elf_file).output_section_index);
         if (symbol.atom(elf_file) == null and file_ptr != .linker_defined) break :blk elf.SHN_ABS;
-        break :blk @intCast(symbol.outputShndx(elf_file) orelse elf.SHN_UNDEF);
+        break :blk @intCast(symbol.outputShndx(elf_file) orelse
+            if (symbol.flags.is_absolute) elf.SHN_ABS else elf.SHN_UNDEF);
     };
     const st_value = blk: {
         if (symbol.flags.has_copy_rel) break :blk symbol.address(.{}, elf_file);
@@ -336,9 +337,10 @@ const Format = struct {
             @backingInt(elf.VER_NDX.LOCAL), @backingInt(elf.VER_NDX.GLOBAL) => {},
             else => {
                 const file_ptr = symbol.file(elf_file).?;
-                assert(file_ptr == .shared_object);
-                const shared_object = file_ptr.shared_object;
-                try writer.print("@{s}", .{shared_object.versionString(symbol.version_index)});
+                switch (file_ptr) {
+                    .shared_object => |so| try writer.print("@{s}", .{so.versionString(symbol.version_index)}),
+                    else => try writer.print("@{d}", .{symbol.version_index.VERSION}),
+                }
             },
         }
     }
@@ -436,6 +438,9 @@ pub const Flags = bitpack struct {
 
     /// Whether the symbol is a merge subsection.
     merge_subsection: bool = false,
+
+    /// Whether the linker script gives the symbol a value that is not an address of the image.
+    is_absolute: bool = false,
 
     /// ZigObject specific flags
     /// Whether the symbol has a trampoline.

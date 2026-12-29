@@ -3,6 +3,11 @@
 
 instructions: std.MultiArrayList(Inst).Slice,
 frame_locs: std.MultiArrayList(FrameLoc).Slice,
+/// Finished code of the optimizer (opt.sig) instead of instructions.
+code: ?Code = null,
+
+/// Without the optimizer's module nothing is ever put there.
+const Code = if (Zcu.have_optimizer) @import("opt.sig").Code else noreturn;
 
 pub const Inst = struct {
     tag: Mnemonic,
@@ -100,6 +105,7 @@ pub const Inst = struct {
 pub fn deinit(mir: *Mir, gpa: std.mem.Allocator) void {
     mir.instructions.deinit(gpa);
     mir.frame_locs.deinit(gpa);
+    if (Zcu.have_optimizer) if (mir.code) |*c| c.deinit(gpa);
     mir.* = undefined;
 }
 
@@ -112,11 +118,32 @@ pub fn emit(
     w: *std.Io.Writer,
     debug_output: link.File.DebugInfoOutput,
 ) link.EmitError!void {
-    _ = atom_index;
     const zcu = pt.zcu;
     const comp = zcu.comp;
     const gpa = comp.gpa;
     const func = zcu.funcInfo(func_index);
+    if (Zcu.have_optimizer) if (mir.code) |*c| {
+        const start = w.end;
+        try c.emit(lf, pt, atom_index, w);
+        switch (debug_output) {
+            inline .dwarf, .dwarf2 => |dw| {
+                var line = func.lbrace_line;
+                var column = func.lbrace_column;
+                var pc: usize = 0;
+                try dw.setPrologueEnd();
+                for (c.lines) |x| {
+                    if (x.column != column) try dw.setColumn(x.column);
+                    try dw.advanceLineAndPc(@as(i33, x.line) - @as(i33, line), x.at - pc, false);
+                    line = x.line;
+                    column = x.column;
+                    pc = x.at;
+                }
+                try dw.advanceLineAndPc(@as(i33, func.rbrace_line) - @as(i33, line), w.end - start - pc, false);
+            },
+            .eh_frame, .none => {},
+        }
+        return;
+    };
     const fn_info = zcu.typeToFunc(.fromInterned(func.ty)).?;
     const nav = func.owner_nav;
     var e: Emit = .{

@@ -1402,7 +1402,6 @@ pub const panic: type = p: {
     break :p switch (builtin.zig_backend) {
         .stage2_loongarch,
         .stage2_powerpc,
-        .stage2_riscv64,
         => std.debug.simple_panic,
         .stage2_spirv => std.debug.no_panic,
         .stage2_llvm => {

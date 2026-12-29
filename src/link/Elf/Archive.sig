@@ -30,19 +30,22 @@ pub fn parse(
     gpa: Allocator,
     io: Io,
     diags: *Diags,
-    file_handles: *const std.ArrayList(File.Handle),
+    file_handles: *std.ArrayList(File.Handle),
     path: Path,
     handle_index: File.HandleIndex,
 ) !Archive {
     const file = file_handles.items[handle_index];
     var pos: usize = 0;
-    {
+    // A thin archive only names its members; they are separate files.
+    const is_thin: bool = is_thin: {
         var magic_buffer: [elf.ARMAG.len]u8 = undefined;
         const n = try file.readPositionalAll(io, &magic_buffer, pos);
         if (n != magic_buffer.len) return error.BadMagic;
-        if (!mem.eql(u8, &magic_buffer, elf.ARMAG)) return error.BadMagic;
         pos += magic_buffer.len;
-    }
+        if (mem.eql(u8, &magic_buffer, elf.ARMAG)) break :is_thin false;
+        if (mem.eql(u8, &magic_buffer, thin_magic)) break :is_thin true;
+        return error.BadMagic;
+    };
 
     const size = (try file.stat(io)).size;
 
@@ -67,7 +70,10 @@ pub fn parse(
         }
 
         const obj_size = try hdr.size();
-        defer pos = std.mem.alignForward(usize, pos + obj_size, 2);
+        const is_table = hdr.isSymtab() or hdr.isSymtab64() or hdr.isStrtab();
+        // The size field of a member of a thin archive is the size of the other file.
+        const stored_size: usize = if (is_thin and !is_table) 0 else obj_size;
+        defer pos = std.mem.alignForward(usize, pos + stored_size, 2);
 
         if (hdr.isSymtab() or hdr.isSymtab64()) continue;
         if (hdr.isStrtab()) {
@@ -78,12 +84,47 @@ pub fn parse(
         }
         if (hdr.isSymdef() or hdr.isSymdefSorted()) continue;
 
-        const name = if (hdr.name()) |name|
+        // BSD archives keep a long name in front of the contents: "#1/<length>".
+        var bsd_name: []u8 = &.{};
+        defer gpa.free(bsd_name);
+        if (try bsdNameLength(&hdr)) |len| {
+            if (is_thin or len > obj_size) return diags.failParse(path, "corrupt archive member name", .{});
+            bsd_name = try gpa.alloc(u8, len);
+            if (try file.readPositionalAll(io, bsd_name, pos) != len) return error.UnexpectedEndOfFile;
+        }
+
+        const name: []const u8 = if (bsd_name.len > 0)
+            mem.sliceTo(bsd_name, 0)
+        else if (hdr.name()) |name|
             name
         else if (try hdr.nameOffset()) |off|
-            stringTableLookup(strtab.items, off)
+            memberName(strtab.items, off) orelse
+                return diags.failParse(path, "archive member name is outside the name table", .{})
         else
-            unreachable;
+            return diags.failParse(path, "cannot read the name of an archive member", .{});
+
+        // The symbol tables of BSD archives.
+        if (mem.eql(u8, name, "__.SYMDEF") or mem.eql(u8, name, "__.SYMDEF SORTED") or
+            mem.eql(u8, name, "__.SYMDEF_64")) continue;
+
+        if (is_thin) {
+            const member_path = try thinMemberPath(gpa, path, mem.trimEnd(u8, name, "/"));
+            errdefer gpa.free(member_path);
+            const member_file = path.root_dir.handle.openFile(io, member_path, .{}) catch |err|
+                return diags.failParse(path, "cannot open member '{s}' of the thin archive: {t}", .{ member_path, err });
+            const member_handle = Elf.addFileHandle(gpa, file_handles, member_file) catch |err| {
+                member_file.close(io);
+                return err;
+            };
+            try objects.append(gpa, .{
+                .archive = null,
+                .path = .{ .root_dir = path.root_dir, .sub_path = member_path },
+                .file_handle = member_handle,
+                .index = undefined,
+                .alive = false,
+            });
+            continue;
+        }
 
         const object: Object = .{
             .archive = .{
@@ -91,8 +132,8 @@ pub fn parse(
                     .root_dir = path.root_dir,
                     .sub_path = try gpa.dupe(u8, path.sub_path),
                 },
-                .offset = pos,
-                .size = obj_size,
+                .offset = pos + bsd_name.len,
+                .size = obj_size - bsd_name.len,
             },
             .path = Path.initCwd(try gpa.dupe(u8, name)),
             .file_handle = handle_index,
@@ -119,6 +160,51 @@ pub fn parse(
 pub fn stringTableLookup(strtab: []const u8, off: u32) [:'\n']const u8 {
     const slice = strtab[off..];
     return slice[0..mem.findScalar(u8, slice, '\n').? :'\n'];
+}
+
+const thin_magic = elf.ARMAG_THIN;
+
+/// Members of a thin archive are named relative to the directory of the archive.
+fn thinMemberPath(gpa: Allocator, archive_path: Path, name: []const u8) Allocator.Error![]u8 {
+    if (fs.path.isAbsolute(name)) return gpa.dupe(u8, name);
+    const dir = fs.path.dirname(archive_path.sub_path) orelse return gpa.dupe(u8, name);
+    return fs.path.join(gpa, &.{ dir, name });
+}
+
+fn bsdNameLength(hdr: *const elf.ar_hdr) !?usize {
+    const prefix = "#1/";
+    if (!mem.startsWith(u8, &hdr.ar_name, prefix)) return null;
+    const digits = mem.trimEnd(u8, hdr.ar_name[prefix.len..], " ");
+    return try std.fmt.parseInt(usize, digits, 10);
+}
+
+/// Like `stringTableLookup`, for offsets that come from a file.
+fn memberName(strtab: []const u8, off: u32) ?[]const u8 {
+    if (off >= strtab.len) return null;
+    return mem.sliceTo(strtab[off..], '\n');
+}
+
+test thinMemberPath {
+    const gpa = std.testing.allocator;
+    const root = Path.initCwd("out/libfoo.a");
+    const joined = try thinMemberPath(gpa, root, "a.o");
+    defer gpa.free(joined);
+    const expected = try fs.path.join(gpa, &.{ "out", "a.o" });
+    defer gpa.free(expected);
+    try std.testing.expectEqualStrings(expected, joined);
+}
+
+test bsdNameLength {
+    var hdr = setArHdr(.{ .name = .{ .name = "#1/20" }, .size = 0 });
+    @memcpy(hdr.ar_name[0..6], "#1/20 ");
+    try std.testing.expectEqual(@as(?usize, 20), try bsdNameLength(&hdr));
+    @memcpy(hdr.ar_name[0..6], "foo.o/");
+    try std.testing.expectEqual(@as(?usize, null), try bsdNameLength(&hdr));
+}
+
+test memberName {
+    try std.testing.expectEqualStrings("b.o/", memberName("a.o/\nb.o/\n", 5).?);
+    try std.testing.expect(memberName("a.o/\n", 6) == null);
 }
 
 pub fn setArHdr(opts: struct {
