@@ -8020,14 +8020,24 @@ fn airFrameAddress(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
 fn airRuntimeNavPtr(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
     const ty_nav = cg.air.instructions.items(.data)[@backingInt(inst)].ty_nav;
     const mod = cg.zcu.navFileScope(cg.owner_nav).mod.?;
-    if (mod.single_threaded) {
+    const config = &cg.zcu.comp.config;
+    // Without atomics and bulk memory there is no second thread, whatever the module allows.
+    const can_thread = !mod.single_threaded and
+        mod.resolved_target.result.cpu.hasAll(.wasm, &.{ .atomics, .bulk_memory });
+    const is_obj = config.output_mode == .Obj or
+        (config.output_mode == .Lib and config.link_mode == .static);
+    if (can_thread and is_obj) {
+        return cg.fail("TODO: thread-local variables in relocatable WebAssembly output", .{});
+    }
+    if (!can_thread or !config.shared_memory) {
         const result: WValue = .{ .nav_ref = .{
             .nav_index = ty_nav.nav,
             .offset = 0,
         } };
         return cg.finishAir(inst, result, &.{});
     }
-    return cg.fail("TODO: thread-local variables", .{});
+    try cg.addInst(.{ .tag = .nav_tls_addr, .data = .{ .nav_index = ty_nav.nav } });
+    return cg.finishAir(inst, .stack, &.{});
 }
 
 fn airAsm(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {

@@ -263,6 +263,7 @@ pub fn parse(
     const comp = wasm.base.comp;
     const gpa = comp.gpa;
     const diags = &comp.link_diags;
+    const is_relocatable = wasm.base.isRelocatable();
 
     var pos: usize = 0;
 
@@ -523,6 +524,26 @@ pub fn parse(
                         prev_offset = offset;
 
                         const sym = &ss.symbol_table.items[index];
+
+                        // Code compiled with -fPIC works only with the tables of addresses that a
+                        // dynamic library has.
+                        const pic = switch (tag) {
+                            .memory_addr_rel_sleb,
+                            .memory_addr_rel_sleb64,
+                            .table_index_rel_sleb,
+                            .table_index_rel_sleb64,
+                            => !is_relocatable,
+                            .global_index_leb, .global_index_i32 => switch (sym.pointee) {
+                                .global, .global_import => false,
+                                else => true,
+                            },
+                            else => false,
+                        };
+                        if (pic) return diags.failParse(
+                            path,
+                            "position-independent WebAssembly code is not supported (relocation {t}); compile without -fPIC",
+                            .{tag},
+                        );
 
                         switch (tag) {
                             .memory_addr_leb,
@@ -1209,6 +1230,9 @@ pub fn parse(
                     // Keep the existing one.
                     continue;
                 }
+                // A linker takes a member out of an archive only for a symbol that is still missing.
+                // Here all of them are read, and the first definition stays.
+                if (archive_member_name != null and !must_link) continue;
                 var err = try diags.addErrorWithNotes(2);
                 try err.addMsg("symbol collision: {s}", .{name.slice(wasm)});
                 gop.value_ptr.source_location.addNote(&err, "exported as {f} here", .{ptr.type_index.fmt(wasm)});
@@ -1266,6 +1290,9 @@ pub fn parse(
                     // Keep the existing one.
                     continue;
                 }
+                // A linker takes a member out of an archive only for a symbol that is still missing.
+                // Here all of them are read, and the first definition stays.
+                if (archive_member_name != null and !must_link) continue;
                 var err = try diags.addErrorWithNotes(2);
                 try err.addMsg("symbol collision: {s}", .{name.slice(wasm)});
                 gop.value_ptr.source_location.addNote(&err, "exported as {s} here", .{@tagName(existing_ty.valtype)});
@@ -1311,6 +1338,9 @@ pub fn parse(
                     // Keep the existing one.
                     continue;
                 }
+                // A linker takes a member out of an archive only for a symbol that is still missing.
+                // Here all of them are read, and the first definition stays.
+                if (archive_member_name != null and !must_link) continue;
                 var err = try diags.addErrorWithNotes(2);
                 try err.addMsg("symbol collision: {s}", .{name.slice(wasm)});
                 gop.value_ptr.source_location.addNote(&err, "exported here", .{});
