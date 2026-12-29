@@ -1929,7 +1929,7 @@ fn asmRegisterRegisterMemoryRegister(
     });
 }
 
-fn asmMemory(self: *CodeGen, tag: Mir.Inst.FixedTag, m: Memory) !void {
+pub fn asmMemory(self: *CodeGen, tag: Mir.Inst.FixedTag, m: Memory) !void {
     _ = try self.addInst(.{
         .tag = tag[1],
         .ops = .m,
