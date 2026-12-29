@@ -67,6 +67,8 @@ imports: std.ArrayList(Import) = .empty,
 delay_dlls: std.array_hash_map.String(void) = .empty,
 base_relocs: std.ArrayList(BaseReloc) = .empty,
 pseudo_relocs: std.ArrayList(PseudoReloc) = .empty,
+/// Branches that go to another symbol than their relocations say, see `addThunks`. By `thunkKey`.
+thunks: std.hash_map.Auto(u64, u32) = .empty,
 
 entry_symbol: u32 = none,
 image: []u8 = &.{},
@@ -201,6 +203,8 @@ pub const Options = struct {
     timestamp: ?u32 = 0,
     /// Everything before the PE signature. Its length is a multiple of 8.
     dos_stub: []const u8 = &default_dos_stub,
+    /// How far a call of ARM64 goes. Less only in tests.
+    branch_reach: u32 = 1 << 27,
 };
 
 const default_dos_stub: [64]u8 = stub: {
@@ -1804,6 +1808,7 @@ pub fn link(l: *Linker) Error![]u8 {
     try l.buildDebugDirectory();
     try l.check();
     try l.layout();
+    try l.check();
     try l.writeImage();
     try l.check();
     return l.image;
@@ -3319,6 +3324,25 @@ fn layout(l: *Linker) Error!void {
     }
     std.mem.sort(Output, list, {}, outputLessThan);
 
+    try l.assignAddresses(list);
+    try l.check();
+    if (l.options.machine == .aarch64 and l.image_size >= l.options.branch_reach / 2 and try l.addThunks(list)) {
+        l.outputs.clearRetainingCapacity();
+        try l.assignAddresses(list);
+        try l.check();
+    }
+    if (l.outputs.items.len + 1 > max_outputs)
+        return l.fail("the image has {d} sections, more than Windows loads", .{l.outputs.items.len + 1});
+
+    var offset: u64 = l.headers_size;
+    for (l.outputs.items) |*output| {
+        output.file_offset = if (output.file_size == 0) 0 else @intCast(offset);
+        offset += output.file_size;
+    }
+}
+
+fn assignAddresses(l: *Linker, list: []const Output) Error!void {
+    const arena = l.arena;
     // One more for `.reloc`.
     const headers = l.options.dos_stub.len + 4 + 20 + l.optionalHeaderSize() + (40 * (list.len + 1));
     l.headers_size = @intCast(alignUp(headers, file_alignment));
@@ -3364,15 +3388,144 @@ fn layout(l: *Linker) Error!void {
         try l.outputs.append(arena, placed);
         rva = alignUp(address + size, section_alignment);
     }
-    if (l.outputs.items.len + 1 > max_outputs)
-        return l.fail("the image has {d} sections, more than Windows loads", .{l.outputs.items.len + 1});
     l.image_size = @intCast(rva);
+}
 
-    var offset: u64 = l.headers_size;
-    for (l.outputs.items) |*output| {
-        output.file_offset = if (output.file_size == 0) 0 else @intCast(offset);
-        offset += output.file_size;
+/// A detour to `symbol` for the branches of some sections that are next to each other.
+const Thunk = struct {
+    /// Index in the list of outputs, not in `outputs`.
+    output: u32,
+    group: u32,
+    symbol: u32,
+};
+
+fn thunkKey(section: u32, reloc: usize) u64 {
+    return (@as(u64, section) << 32) | reloc;
+}
+
+/// Splits the sections of an output into groups that a branch crosses easily.
+const ThunkGroups = struct {
+    size: u32,
+    start: ?u32 = null,
+    number: u32 = 0,
+
+    fn of(groups: *ThunkGroups, section: *const Section) u32 {
+        const start = groups.start orelse section.rva;
+        if (section.rva + section.size - start > groups.size and start != section.rva) {
+            groups.number += 1;
+            groups.start = section.rva;
+        } else groups.start = start;
+        return groups.number;
     }
+};
+
+/// A call of ARM64 reaches 128 MB. For calls that go further, code is added behind each group of
+/// sections that jumps to any address. Needs the addresses of everything as they are without that
+/// code, and returns whether they have to be assigned again.
+fn addThunks(l: *Linker, list: []Output) Error!bool {
+    const arena = l.arena;
+    const reach = l.options.branch_reach;
+    const group_size = reach / 2;
+    const thunk_size = 12;
+
+    const Use = struct { key: u64, thunk: u32 };
+    var wanted: std.array_hash_map.Auto(Thunk, void) = .empty;
+    var uses: std.ArrayList(Use) = .empty;
+    // How much further away things can be after the new code is there.
+    var margin = reach / 64;
+    while (true) : (margin *= 2) {
+        wanted.clearRetainingCapacity();
+        uses.clearRetainingCapacity();
+        var added: u64 = 0;
+        for (list, 0..) |output, number| {
+            if (output.flags & scn.execute == 0) continue;
+            var groups: ThunkGroups = .{ .size = group_size };
+            var alignment: u32 = 1;
+            for (output.sections.items) |index| {
+                const section = &l.sections.items[index];
+                if (section.size == 0) continue;
+                alignment = @max(alignment, section.alignment);
+                const group = groups.of(section);
+                for (0..relocCount(section.*)) |i| {
+                    const reloc = relocAt(section.*, i);
+                    if (reloc.type != 3 or @as(u64, reloc.offset) + 4 > section.data.len) continue;
+                    // One with an offset from its symbol is not made by any compiler.
+                    if (read32(section.data, reloc.offset) & 0x03ff_ffff != 0) continue;
+                    const symbol = l.relocSymbol(section.*, reloc);
+                    if (l.symbols.items[symbol].kind != .defined) continue;
+                    const from: i64 = section.rva + reloc.offset;
+                    const distance = @abs(@as(i64, l.symbolRva(symbol)) - from);
+                    if (distance + margin < reach) continue;
+                    const gop = try wanted.getOrPut(arena, .{
+                        .output = @intCast(number),
+                        .group = group,
+                        .symbol = symbol,
+                    });
+                    try uses.append(arena, .{ .key = thunkKey(index, i), .thunk = @intCast(gop.index) });
+                }
+            }
+            added += section_alignment + (@as(u64, alignment) * (groups.number + 1));
+        }
+        if (wanted.count() == 0) return false;
+        added += thunk_size * wanted.count();
+        if (added <= margin or margin >= reach / 4) break;
+    }
+
+    const thunks = wanted.keys();
+    const symbols = try arena.alloc(u32, thunks.len);
+    var done: usize = 0;
+    for (list, 0..) |*output, number| {
+        if (done == thunks.len or thunks[done].output != number) continue;
+        var sections: std.ArrayList(u32) = .empty;
+        var groups: ThunkGroups = .{ .size = group_size };
+        for (output.sections.items) |index| {
+            const section = l.sections.items[index];
+            if (section.size > 0 and done < thunks.len and thunks[done].output == number and
+                groups.of(&section) > thunks[done].group)
+            {
+                try sections.append(arena, try l.makeThunks(output.name, thunks, symbols, &done));
+            }
+            try sections.append(arena, index);
+        }
+        if (done < thunks.len and thunks[done].output == number)
+            try sections.append(arena, try l.makeThunks(output.name, thunks, symbols, &done));
+        output.sections = sections;
+    }
+    assert(done == thunks.len);
+    for (uses.items) |use| try l.thunks.put(arena, use.key, symbols[use.thunk]);
+    return true;
+}
+
+/// The section with the thunks of one group, which start at `done`.
+fn makeThunks(l: *Linker, name: []const u8, thunks: []const Thunk, symbols: []u32, done: *usize) Error!u32 {
+    const start = done.*;
+    var end = start;
+    while (end < thunks.len and thunks[end].output == thunks[start].output and thunks[end].group == thunks[start].group)
+        end += 1;
+    done.* = end;
+
+    const data = try l.arena.alloc(u8, 12 * (end - start));
+    const relocs = try l.arena.alloc(Reloc, 2 * (end - start));
+    for (thunks[start..end], 0..) |thunk, i| {
+        const at: u32 = @intCast(12 * i);
+        write32(data, at, 0x9000_0010); // adrp x16, symbol
+        write32(data, at + 4, 0x9100_0210); // add x16, x16, symbol
+        write32(data, at + 8, 0xd61f_0200); // br x16
+        relocs[2 * i] = .{ .offset = at, .symbol = thunk.symbol, .type = 4 };
+        relocs[(2 * i) + 1] = .{ .offset = at + 4, .symbol = thunk.symbol, .type = 6 };
+    }
+    const section = try l.makeSection(.{
+        .name = name,
+        .data = data,
+        .alignment = 4,
+        .flags = scn.code | scn.execute | scn.read,
+        .relocs = relocs,
+        .live = true,
+    });
+    for (symbols[start..end], 0..) |*symbol, i| {
+        symbol.* = try l.addSymbol(.{ .name = "", .kind = .defined, .section = section, .value = 12 * i });
+    }
+    return section;
 }
 
 fn optionalHeaderSize(l: *const Linker) usize {
@@ -3427,7 +3580,7 @@ fn writeImage(l: *Linker) Error!void {
             const len = @min(section.data.len, out.len);
             @memcpy(out[0..len], section.data[0..len]);
             @memset(out[len..], 0);
-            try l.relocate(section, @intCast(number), out);
+            try l.relocate(index, @intCast(number), out);
         }
     }
     try l.check();
@@ -3731,12 +3884,14 @@ const Place = struct {
     section_offset: u32,
 };
 
-fn relocate(l: *Linker, section: Section, output: u32, bytes: []u8) Error!void {
+fn relocate(l: *Linker, section_index: u32, output: u32, bytes: []u8) Error!void {
+    const section = l.sections.items[section_index];
     const base = l.options.image_base.?;
     for (0..relocCount(section)) |i| {
         const reloc = relocAt(section, i);
         if (reloc.type == 0) continue;
-        const index = l.relocSymbol(section, reloc);
+        const index = (if (l.thunks.count() > 0) l.thunks.get(thunkKey(section_index, i)) else null) orelse
+            l.relocSymbol(section, reloc);
         const symbol = l.symbols.items[index];
         var place: Place = .{ .rva = 0, .absolute = false, .section = 0, .section_offset = 0 };
         switch (symbol.kind) {
@@ -4667,6 +4822,58 @@ test "ARM64 relocations" {
     try testing.expectEqual(@as(u32, 0x94000003), read32(text, 12));
     try testing.expectEqual(@as(u32, 0x54000000 + (2 << 5)), read32(text, 16));
     try testing.expectEqual(@as(u32, 0x36000000 + (1 << 5)), read32(text, 20));
+}
+
+test "ARM64 calls that are too far go through other code" {
+    var arena_instance: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+
+    var near: [12]u8 = undefined;
+    write32(&near, 0, 0x94000000); // bl far
+    write32(&near, 4, 0x94000000); // bl far
+    write32(&near, 8, 0xd65f03c0);
+    var far: [8]u8 = undefined;
+    write32(&far, 0, 0x94000000); // bl mainCRTStartup
+    write32(&far, 4, 0xd65f03c0);
+    const between = try arena.alloc(u8, 0x18_0000);
+    @memset(between, 0);
+    const object: TestObject = .{
+        .machine = .aarch64,
+        .sections = &.{
+            .{ .name = ".text", .data = &near, .flags = text_flags, .relocs = &.{
+                .{ .offset = 0, .symbol = 7, .type = 3 },
+                .{ .offset = 4, .symbol = 7, .type = 3 },
+            } },
+            .{ .name = ".text", .data = between, .flags = text_flags },
+            .{ .name = ".text", .data = &far, .flags = text_flags, .relocs = &.{
+                .{ .offset = 0, .symbol = 6, .type = 3 },
+            } },
+        },
+        .symbols = &.{
+            .{ .name = "mainCRTStartup", .section = 1 },
+            .{ .name = "far", .section = 3 },
+        },
+    };
+    var options = test_options;
+    options.machine = .aarch64;
+    options.branch_reach = 1 << 20;
+    var l: Linker = try .init(arena, options);
+    try l.addInput(.{ .path = "a.obj", .bytes = try object.build(arena) });
+    const image = try linkTest(&l);
+    const text = image.at(0x1000);
+    // Both calls use the same detour, right behind their function.
+    try testing.expectEqual(@as(u32, 0x94000003), read32(text, 0));
+    try testing.expectEqual(@as(u32, 0x94000002), read32(text, 4));
+    // `far` is at 0x181018.
+    try testing.expectEqual(@as(u32, 0x90000c10), read32(text, 12));
+    try testing.expectEqual(@as(u32, 0x91006210), read32(text, 16));
+    try testing.expectEqual(@as(u32, 0xd61f0200), read32(text, 20));
+    const second = image.at(0x18_1018);
+    try testing.expectEqual(@as(u32, 0x94000002), read32(second, 0));
+    // To the page of the start, 0x180 pages back.
+    try testing.expectEqual(@as(u32, 0x90fff410), read32(second, 8));
+    try testing.expectEqual(@as(u32, 0x91000210), read32(second, 12));
 }
 
 test "MinGW: data of a dynamic library without a declaration" {
