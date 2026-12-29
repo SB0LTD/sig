@@ -93,6 +93,62 @@ pub const Case = struct {
         return obj;
     }
 
+    /// Links with options that `Step.Compile` does not have. The arguments start with the inputs.
+    pub fn addLinkCommand(
+        self: *const Case,
+        name: []const u8,
+        inputs: []const Build.LazyPath,
+        args: []const []const u8,
+    ) Build.LazyPath {
+        const ctx = self.ctx;
+        const run_step = Step.Run.create(ctx.b, ctx.b.fmt("link {s}-{s} {s}", .{ self.prefix, name, ctx.target_desc }));
+        run_step.addArgs(&.{ ctx.b.graph.zig_exe, "build-exe", "-target" });
+        run_step.addArg(ctx.target.query.zigTriple(ctx.b.allocator) catch @panic("OOM"));
+        run_step.addArg(if (ctx.use_llvm) "-fllvm" else "-fno-llvm");
+        run_step.addArg(if (ctx.use_lld) "-flld" else "-fno-lld");
+        run_step.addArg(if (ctx.use_new_linker) "-fnew-linker" else "-fno-new-linker");
+        if (ctx.link_libc) run_step.addArg("-lc");
+        run_step.addArg("--zig-lib-dir");
+        run_step.addDirectoryArg2(ctx.b.path("lib"), .{});
+        for (inputs) |input| run_step.addFileArg2(input, .{});
+        run_step.addArgs(args);
+        return run_step.addOutputFileArg2(name, .{ .prefix = "-femit-bin=" });
+    }
+
+    /// Runs a program that `addLinkCommand` made.
+    pub fn addRunFile(self: *const Case, exe: Build.LazyPath) *Step.Run {
+        const ctx = self.ctx;
+        const run_step = Step.Run.create(ctx.b, ctx.b.fmt("run {s} {s}", .{ self.prefix, ctx.target_desc }));
+        run_step.addFileArg2(exe, .{});
+        run_step.skip_foreign_checks = true;
+        ctx.step.dependOn(&run_step.step);
+        return run_step;
+    }
+
+    /// `test/link/elf_tool.sig`
+    pub fn addElfTool(self: *const Case, command: []const u8) *Step.Run {
+        const b = self.ctx.b;
+        const tool = b.addExecutable(.{
+            .name = "elf_tool",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("test/link/elf_tool.sig"),
+                .target = b.graph.host,
+            }),
+            .sig_lib_dir = b.path("lib"),
+        });
+        const run_step = b.addRunArtifact(tool);
+        run_step.addArg(command);
+        return run_step;
+    }
+
+    pub fn checkElf(self: *const Case, file: Build.LazyPath, args: []const []const u8) void {
+        const run_step = self.addElfTool("check");
+        run_step.addFileArg2(file, .{});
+        run_step.addArgs(args);
+        run_step.addCheck(.{ .expect_term = .{ .exited = 0 } });
+        self.ctx.step.dependOn(&run_step.step);
+    }
+
     pub fn expectLinkErrors(
         self: *const Case,
         comp: *Step.Compile,

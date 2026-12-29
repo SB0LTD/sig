@@ -10694,7 +10694,8 @@ fn loadDso(
                 }
 
                 if (sym.shndx == std.elf.SHN_UNDEF) continue;
-                if (sym.shndx >= shnum) continue;
+                // Libraries of illumos have absolute symbols for functions of other libraries.
+                if (sym.shndx >= shnum and sym.shndx != std.elf.SHN_ABS) continue;
 
                 if (sym.name >= dynstr.len) {
                     return diags.failParse(path, "bad symbol name string", .{});
@@ -10712,7 +10713,7 @@ fn loadDso(
 
                 // We need to guess the worst-case alignment of the symbol. Yes, I know this seems
                 // insane---refer to the doc comment on `DsoGlobals.Symbol.alignment`.
-                const sym_align: Alignment = switch (sym.value) {
+                const sym_align: Alignment = if (sym.shndx == std.elf.SHN_ABS) .@"16" else switch (sym.value) {
                     0 => section_aligns[sym.shndx],
                     else => section_aligns[sym.shndx].min(@fromBackingInt(@intCast(@ctz(sym.value)))),
                 };

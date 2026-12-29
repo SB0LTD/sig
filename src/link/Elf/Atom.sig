@@ -72,10 +72,12 @@ pub fn debugTombstoneValue(self: Atom, target: Symbol, elf_file: *Elf) ?u64 {
     if (target.mergeSubsection(elf_file)) |msub| {
         if (msub.alive) return null;
     }
-    if (target.atom(elf_file)) |atom_ptr| {
-        if (atom_ptr.alive) return null;
-    }
     const atom_name = self.name(elf_file);
+    if (target.atom(elf_file)) |atom_ptr| {
+        // Only one function describes code that several share, but all their lines have it.
+        const is_folded = target.flags.folded and !mem.eql(u8, atom_name, ".debug_line");
+        if (atom_ptr.alive and !is_folded) return null;
+    }
     if (!mem.startsWith(u8, atom_name, ".debug")) return null;
     return if (mem.eql(u8, atom_name, ".debug_loc") or mem.eql(u8, atom_name, ".debug_ranges")) 1 else 0;
 }
@@ -87,6 +89,15 @@ pub fn file(self: Atom, elf_file: *Elf) ?File {
 pub fn thunk(self: Atom, elf_file: *Elf) *Thunk {
     const extras = self.extra(elf_file);
     return elf_file.thunk(extras.thunk);
+}
+
+/// Where a branch to the symbol goes if it does not reach it. Null: there is no thunk for it.
+pub fn thunkAddress(self: Atom, elf_file: *Elf, target: Elf.Ref) ?i64 {
+    const index = self.extra(elf_file).thunk;
+    if (index >= elf_file.thunks.items.len) return null;
+    const th = elf_file.thunks.items[index];
+    if (th.output_section_index != self.output_section_index or !th.symbols.contains(target)) return null;
+    return th.targetAddress(target, elf_file);
 }
 
 pub fn inputShdr(self: Atom, elf_file: *Elf) elf.Elf64.Shdr {
@@ -1226,6 +1237,10 @@ const x86_64 = struct {
 
             .GOTPCRELX => {
                 if (!target.flags.import and !target.isIFunc(elf_file) and !target.isAbs(elf_file)) blk: {
+                    if (x86_64.gotOperand(elf_file, S + A + 4)) |value| {
+                        if (x86_64.relaxGotOperand(code[r_offset - 2 ..], null, value)) |_| return else |_| {}
+                    }
+                    if (math.cast(i32, S + A - P) == null) break :blk;
                     x86_64.relaxGotpcrelx(code[r_offset - 2 ..], t) catch break :blk;
                     mem.writeInt(i32, code[r_offset..][0..4], try fit(i32, S + A - P), .little);
                     return;
@@ -1235,6 +1250,10 @@ const x86_64 = struct {
 
             .REX_GOTPCRELX => {
                 if (!target.flags.import and !target.isIFunc(elf_file) and !target.isAbs(elf_file)) blk: {
+                    if (x86_64.gotOperand(elf_file, S + A + 4)) |value| {
+                        if (x86_64.relaxGotOperand(code[r_offset - 2 ..], &code[r_offset - 3], value)) |_| return else |_| {}
+                    }
+                    if (math.cast(i32, S + A - P) == null) break :blk;
                     x86_64.relaxRexGotpcrelx(code[r_offset - 3 ..], t) catch break :blk;
                     mem.writeInt(i32, code[r_offset..][0..4], try fit(i32, S + A - P), .little);
                     return;
@@ -1398,6 +1417,12 @@ const x86_64 = struct {
     fn relaxGotpcrelx(code: []u8, t: *const std.Target) !void {
         dev.checkAny(&.{ .llvm_backend, .x86_64_backend });
         const old_inst = disassemble(code) orelse return error.RelaxFailure;
+        if (old_inst.encoding.mnemonic == .mov) {
+            // The operands stay: `mov` with 0x8b is `lea` with 0x8d.
+            if (code[0] != 0x8b) return error.RelaxFailure;
+            code[0] = 0x8d;
+            return;
+        }
         const inst: Instruction = switch (old_inst.encoding.mnemonic) {
             .call => try .new(old_inst.prefix, .call, &.{
                 // TODO: hack to force imm32s in the assembler
@@ -1425,6 +1450,35 @@ const x86_64 = struct {
             },
             else => return error.RelaxFailure,
         }
+    }
+
+    /// Replaces the operand of `test` and of arithmetic, which is the GOT entry, by the address of the
+    /// symbol itself. Only for programs with a fixed address below 2 GiB. `code` starts at the opcode;
+    /// `rex` is the prefix before it, if there is one.
+    fn relaxGotOperand(code: []u8, rex: ?*u8, value: i32) error{RelaxFailure}!void {
+        const opcode = code[0];
+        const mod_rm = code[1];
+        // disp32(%rip)
+        if (mod_rm & 0xc7 != 0x05) return error.RelaxFailure;
+        const register = (mod_rm >> 3) & 7;
+        if (opcode == 0x85) {
+            // test %reg, x@GOTPCREL(%rip) => test $x, %reg
+            code[0] = 0xf7;
+            code[1] = 0xc0 | register;
+        } else if (opcode & 0xc7 == 0x03) {
+            // add x@GOTPCREL(%rip), %reg => add $x, %reg, and the same for or, adc, sbb, and, sub, xor, cmp
+            code[0] = 0x81;
+            code[1] = 0xc0 | (opcode & 0x38) | register;
+        } else return error.RelaxFailure;
+        // The register moves from the `reg` field to the `rm` field.
+        if (rex) |prefix| prefix.* = (prefix.* & ~@as(u8, 0b101)) | ((prefix.* & 0b100) >> 2);
+        mem.writeInt(i32, code[2..6], value, .little);
+    }
+
+    /// The value for `relaxGotOperand`.
+    fn gotOperand(elf_file: *Elf, address_: i64) ?i32 {
+        if (elf_file.isEffectivelyDynLib() or elf_file.base.comp.config.pie) return null;
+        return math.cast(i32, address_);
     }
 
     fn relaxTlsGdToIe(
@@ -1523,8 +1577,33 @@ const x86_64 = struct {
         }
     }
 
+    /// add x@GOTTPOFF(%rip), %reg
+    fn isGotTpAdd(code: []const u8) bool {
+        return code[0] & 0xf8 == 0x48 and code[1] == 0x03 and code[2] & 0xc7 == 0x05;
+    }
+
+    test relaxGotOperand {
+        // addq x@GOTPCREL(%rip), %r9 => addq $0x1234, %r9
+        var code = [_]u8{ 0x4c, 0x03, 0x0d, 0, 0, 0, 0 };
+        try std.testing.expect(isGotTpAdd(&code));
+        try relaxGotOperand(code[1..], &code[0], 0x1234);
+        try std.testing.expectEqualSlices(u8, &.{ 0x49, 0x81, 0xc1, 0x34, 0x12, 0, 0 }, &code);
+        // cmpl x@GOTPCREL(%rip), %ebx => cmpl $1, %ebx
+        var compare = [_]u8{ 0x3b, 0x1d, 0, 0, 0, 0 };
+        try relaxGotOperand(&compare, null, 1);
+        try std.testing.expectEqualSlices(u8, &.{ 0x81, 0xfb, 1, 0, 0, 0 }, &compare);
+        // testq %rax, x@GOTPCREL(%rip) => testq $1, %rax
+        var test_code = [_]u8{ 0x48, 0x85, 0x05, 0, 0, 0, 0 };
+        try relaxGotOperand(test_code[1..], &test_code[0], 1);
+        try std.testing.expectEqualSlices(u8, &.{ 0x48, 0xf7, 0xc0, 1, 0, 0, 0 }, &test_code);
+        // A load is no operand.
+        var load = [_]u8{ 0x8b, 0x05, 0, 0, 0, 0 };
+        try std.testing.expectError(error.RelaxFailure, relaxGotOperand(&load, null, 1));
+    }
+
     fn canRelaxGotTpOff(code: []const u8, t: *const std.Target) bool {
         dev.checkAny(&.{ .llvm_backend, .x86_64_backend });
+        if (isGotTpAdd(code)) return true;
         const old_inst = disassemble(code) orelse return false;
         switch (old_inst.encoding.mnemonic) {
             .mov => {
@@ -1543,6 +1622,7 @@ const x86_64 = struct {
 
     fn relaxGotTpOff(code: []u8, t: *const std.Target) void {
         dev.checkAny(&.{ .llvm_backend, .x86_64_backend });
+        if (isGotTpAdd(code)) return relaxGotOperand(code[1..], &code[0], 0) catch unreachable;
         const old_inst = disassemble(code).?;
         switch (old_inst.encoding.mnemonic) {
             .mov => {
@@ -1727,6 +1807,7 @@ const aarch64 = struct {
                     symbol.flags.needs_plt = true;
                 },
                 .local_exec => if (is_dyn_lib) try atom.reportPicError(symbol, rel, elf_file),
+                .local_dynamic => elf_file.got.flags.needs_tlsld = true,
             },
         }
     }
@@ -1750,7 +1831,6 @@ const aarch64 = struct {
         const file_ptr = atom.file(elf_file).?;
 
         const P, const A, const target_address, const GOT, const G, const TP, const DTP = args;
-        _ = DTP;
         // Code that is far from address zero cannot reach it. References to undefined weak symbols
         // that are relative to the instruction give the place itself instead, and branches do
         // nothing.
@@ -1784,13 +1864,10 @@ const aarch64 = struct {
             .JUMP26,
             => {
                 const disp: i28 = math.cast(i28, S + A - P) orelse blk: {
-                    // A linker script leaves no room for range extension thunks.
-                    if (file_ptr != .object or elf_file.scriptSections() != null) return error.Overflow;
                     // A thunk is for a symbol, not for a place near it.
-                    if (A != 0) return error.Overflow;
-                    const th = atom.thunk(elf_file);
+                    if (file_ptr != .object or A != 0) return error.Overflow;
                     const target_index = file_ptr.resolveSymbol(rel.info.sym, elf_file);
-                    const S_ = th.targetAddress(target_index, elf_file);
+                    const S_ = atom.thunkAddress(elf_file, target_index) orelse return error.Overflow;
                     break :blk math.cast(i28, S_ + A - P) orelse return error.Overflow;
                 };
                 if (disp & 3 != 0) return error.UnexpectedRemainder;
@@ -1932,6 +2009,7 @@ const aarch64 = struct {
                 .got = GOT,
                 .P = P,
                 .tp_relative = S + A - TP,
+                .dtp_relative = S + A - DTP,
             }, code_buffer[r_offset..]),
             else => if (more.scan(r_type) == .unknown)
                 try atom.reportUnhandledRelocError(rel, elf_file)
@@ -1943,6 +2021,11 @@ const aarch64 = struct {
                     .got = GOT,
                     .P = P,
                     .tp_relative = S + A - TP,
+                    .dtp_relative = S + A - DTP,
+                    .module = if (elf_file.got.tlsld_index) |index|
+                        elf_file.got.entries.items[index].address(elf_file)
+                    else
+                        0,
                 }, code_buffer[r_offset..]),
         }
     }
@@ -2166,13 +2249,11 @@ const small = struct {
             else => if (arm.scan(r_type) == .plt and !nowhere) {
                 with_entry.S = armTarget(target, elf_file, arm.fromThumb(r_type));
                 if (!arm.reaches(r_type, with_entry.S + v.A, v.P)) {
-                    // A linker script leaves no room for thunks, and a thunk is for a symbol, not for
-                    // a place near it.
-                    if (elf_file.scriptSections() != null or v.A != arm.branchAddend(r_type)) return error.Overflow;
-                    const th = atom.thunk(elf_file);
-                    const ref = atom.file(elf_file).?.resolveSymbol(rel.info.sym, elf_file);
+                    // A thunk is for a symbol, not for a place near it.
+                    if (v.A != arm.branchAddend(r_type)) return error.Overflow;
+                    const symbol_ref = atom.file(elf_file).?.resolveSymbol(rel.info.sym, elf_file);
                     with_entry.S = arm.Thunk.of(elf_file.getTarget()).entry(
-                        th.targetAddress(ref, elf_file),
+                        atom.thunkAddress(elf_file, symbol_ref) orelse return error.Overflow,
                         arm.fromThumb(r_type),
                     );
                 }
@@ -2292,6 +2373,9 @@ const riscv = struct {
                 },
                 .initial_exec => symbol.flags.needs_gottp = true,
                 .general_dynamic => symbol.flags.needs_tlsgd = true,
+                .descriptor => if (elf_file.isEffectivelyDynLib() or symbol.flags.import) {
+                    symbol.flags.needs_tlsdesc = true;
+                },
             },
         }
     }
@@ -2429,6 +2513,27 @@ const riscv = struct {
 
             .SET_ULEB128 => riscv_util.writeSetUleb(code[r_offset..], S + A),
             .SUB_ULEB128 => riscv_util.writeSubUleb(code[r_offset..], S + A),
+
+            .TLSDESC_HI20,
+            .TLSDESC_LOAD_LO12,
+            .TLSDESC_ADD_LO12,
+            .TLSDESC_CALL,
+            => {
+                const atom_addr = atom.address(elf_file);
+                const first = if (r_type == .TLSDESC_HI20) rel else findHi20(it.relocs, S - atom_addr) orelse {
+                    try atom.reportRelaxError(rel, target, elf_file);
+                    return error.RelocFailure;
+                };
+                const ref_ = atom.file(elf_file).?.resolveSymbol(first.info.sym, elf_file);
+                const variable = elf_file.symbol(ref_).?;
+                const inst = code[r_offset..][0..4];
+                if (variable.flags.has_tlsdesc) {
+                    const from = atom_addr + @as(i64, @intCast(first.offset));
+                    try more.applyDescriptor(r_type, variable.tlsDescAddress(elf_file) + first.addend - from, inst);
+                } else {
+                    try more.relaxDescriptor(r_type, variable.address(.{}, elf_file) + first.addend - TP, inst);
+                }
+            },
 
             else => if (more.scan(r_type) == .unknown)
                 try atom.reportUnhandledRelocError(rel, elf_file)

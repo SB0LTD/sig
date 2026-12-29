@@ -1,7 +1,7 @@
 //! ARM64 relocations that only hand-written assembly, the large and tiny code models, `-ffixed`
 //! offsets of C compilers and unusual data use. The common ones are in `Atom.sig`.
 
-pub const Scan = enum { unknown, none, absolute, pc_relative, got, plt, local_exec };
+pub const Scan = enum { unknown, none, absolute, pc_relative, got, plt, local_exec, local_dynamic };
 
 /// What the relocation needs from the synthetic sections.
 pub fn scan(r_type: elf.R_AARCH64) Scan {
@@ -55,6 +55,29 @@ pub fn scan(r_type: elf.R_AARCH64) Scan {
         .TLSLE_LDST128_TPREL_LO12_NC,
         => .local_exec,
 
+        .TLSLD_ADR_PREL21, .TLSLD_ADR_PAGE21, .TLSLD_ADD_LO12_NC => .local_dynamic,
+
+        // Offsets in the block of the module, which the code already has.
+        .TLSLD_MOVW_DTPREL_G2,
+        .TLSLD_MOVW_DTPREL_G1,
+        .TLSLD_MOVW_DTPREL_G1_NC,
+        .TLSLD_MOVW_DTPREL_G0,
+        .TLSLD_MOVW_DTPREL_G0_NC,
+        .TLSLD_ADD_DTPREL_HI12,
+        .TLSLD_ADD_DTPREL_LO12,
+        .TLSLD_ADD_DTPREL_LO12_NC,
+        .TLSLD_LDST8_DTPREL_LO12,
+        .TLSLD_LDST8_DTPREL_LO12_NC,
+        .TLSLD_LDST16_DTPREL_LO12,
+        .TLSLD_LDST16_DTPREL_LO12_NC,
+        .TLSLD_LDST32_DTPREL_LO12,
+        .TLSLD_LDST32_DTPREL_LO12_NC,
+        .TLSLD_LDST64_DTPREL_LO12,
+        .TLSLD_LDST64_DTPREL_LO12_NC,
+        .TLSLD_LDST128_DTPREL_LO12,
+        .TLSLD_LDST128_DTPREL_LO12_NC,
+        => .none,
+
         else => .unknown,
     };
 }
@@ -71,6 +94,10 @@ pub const Values = struct {
     P: i64,
     /// S + A - TP
     tp_relative: i64,
+    /// S + A - DTP
+    dtp_relative: i64,
+    /// The GOT entries for the block of this module, if there are any.
+    module: i64 = 0,
 };
 
 /// Applies a relocation for which `scan` does not return `unknown`, or `LD64_GOTPAGE_LO15`.
@@ -133,6 +160,28 @@ pub fn apply(r_type: elf.R_AARCH64, v: Values, code: []u8) error{ Overflow, Unex
         .TLSLE_LDST128_TPREL_LO12 => try low12(code, v.tp_relative, 16, true),
         .TLSLE_LDST128_TPREL_LO12_NC => try low12(code, v.tp_relative, 16, false),
 
+        .TLSLD_ADR_PREL21 => writeAdr(code, try cast(i21, v.module - v.P)),
+        .TLSLD_ADR_PAGE21 => writeAdr(code, try cast(i21, (v.module >> 12) - (v.P >> 12))),
+        .TLSLD_ADD_LO12_NC => try low12(code, v.module, 1, false),
+        .TLSLD_MOVW_DTPREL_G0 => try moveSigned(code, v.dtp_relative, 0),
+        .TLSLD_MOVW_DTPREL_G1 => try moveSigned(code, v.dtp_relative, 1),
+        .TLSLD_MOVW_DTPREL_G2 => try moveSigned(code, v.dtp_relative, 2),
+        .TLSLD_MOVW_DTPREL_G0_NC => moveBits(code, v.dtp_relative, 0),
+        .TLSLD_MOVW_DTPREL_G1_NC => moveBits(code, v.dtp_relative, 1),
+        .TLSLD_ADD_DTPREL_HI12 => setBits(code, 10, u12, try cast(u12, v.dtp_relative >> 12)),
+        .TLSLD_ADD_DTPREL_LO12 => try low12(code, v.dtp_relative, 1, true),
+        .TLSLD_ADD_DTPREL_LO12_NC => try low12(code, v.dtp_relative, 1, false),
+        .TLSLD_LDST8_DTPREL_LO12 => try low12(code, v.dtp_relative, 1, true),
+        .TLSLD_LDST8_DTPREL_LO12_NC => try low12(code, v.dtp_relative, 1, false),
+        .TLSLD_LDST16_DTPREL_LO12 => try low12(code, v.dtp_relative, 2, true),
+        .TLSLD_LDST16_DTPREL_LO12_NC => try low12(code, v.dtp_relative, 2, false),
+        .TLSLD_LDST32_DTPREL_LO12 => try low12(code, v.dtp_relative, 4, true),
+        .TLSLD_LDST32_DTPREL_LO12_NC => try low12(code, v.dtp_relative, 4, false),
+        .TLSLD_LDST64_DTPREL_LO12 => try low12(code, v.dtp_relative, 8, true),
+        .TLSLD_LDST64_DTPREL_LO12_NC => try low12(code, v.dtp_relative, 8, false),
+        .TLSLD_LDST128_DTPREL_LO12 => try low12(code, v.dtp_relative, 16, true),
+        .TLSLD_LDST128_DTPREL_LO12_NC => try low12(code, v.dtp_relative, 16, false),
+
         else => unreachable,
     }
 }
@@ -179,6 +228,12 @@ fn moveSigned(code: []u8, value: i64, comptime group: u2) error{Overflow}!void {
     moveBits(code, if (value < 0) ~value else value, group);
 }
 
+fn writeAdr(code: []u8, value: i21) void {
+    const bits: u21 = @bitCast(value);
+    setBits(code, 5, u19, @truncate(bits >> 2));
+    setBits(code, 29, u2, @truncate(bits));
+}
+
 fn low12(code: []u8, value: i64, scale: u12, checked: bool) error{ Overflow, UnexpectedRemainder }!void {
     if (checked and (value < 0 or value > 0xfff)) return error.Overflow;
     const low: u12 = @truncate(@as(u64, @bitCast(value)));
@@ -193,7 +248,7 @@ fn testApply(r_type: elf.R_AARCH64, inst: u32, values: Values) !u32 {
     return mem.readInt(u32, &code, .little);
 }
 
-const zero: Values = .{ .absolute = 0, .relative = 0, .got_entry = 0, .got = 0, .P = 0, .tp_relative = 0 };
+const zero: Values = .{ .absolute = 0, .relative = 0, .got_entry = 0, .got = 0, .P = 0, .tp_relative = 0, .dtp_relative = 0 };
 
 test "move wide" {
     const expectEqual = std.testing.expectEqual;
@@ -220,6 +275,14 @@ test "offsets" {
     v.tp_relative = 0x18;
     // ldr x0, [x0, #0x18]
     try expectEqual(@as(u32, 0xf9400c00), try testApply(.TLSLE_LDST64_TPREL_LO12, 0xf9400000, v));
+    v.dtp_relative = 0x12340;
+    // add x0, x0, #0x12, lsl #12; ldr x0, [x0, #0x340]
+    try expectEqual(@as(u32, 0x91404800), try testApply(.TLSLD_ADD_DTPREL_HI12, 0x91400000, v));
+    try expectEqual(@as(u32, 0xf941a000), try testApply(.TLSLD_LDST64_DTPREL_LO12_NC, 0xf9400000, v));
+    v.module = 0x5010;
+    v.P = 0x1004;
+    // adrp x0, .+0x4000
+    try expectEqual(@as(u32, 0x90000020), try testApply(.TLSLD_ADR_PAGE21, 0x90000000, v));
     v.absolute = 0xffff_ffff;
     try expectEqual(@as(u32, 0xffff_ffff), try testApply(.ABS32, 0, v));
     v.absolute = 0x1_0000_0000;

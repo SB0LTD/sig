@@ -828,7 +828,7 @@ pub fn markImportsExports(self: *Object, elf_file: *Elf) void {
         if (sym.version_index == elf.Versym.LOCAL) continue;
         const vis = sym.elfSym(elf_file).other.visibility;
         if (vis == .HIDDEN or vis == .INTERNAL) continue;
-        if (file == .shared_object and !sym.isAbs(elf_file)) {
+        if (file == .shared_object) {
             sym.flags.import = true;
             continue;
         }
@@ -1466,7 +1466,7 @@ pub fn addString(self: *Object, gpa: Allocator, str: []const u8) !u32 {
 }
 
 /// Caller owns the memory.
-fn preadShdrContentsAlloc(self: Object, gpa: Allocator, io: Io, handle: Io.File, index: u32) ![]u8 {
+pub fn preadShdrContentsAlloc(self: Object, gpa: Allocator, io: Io, handle: Io.File, index: u32) ![]u8 {
     assert(index < self.shdrs.items.len);
     const offset = if (self.archive) |ar| ar.offset else 0;
     const shdr = self.shdrs.items[index];

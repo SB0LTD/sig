@@ -476,6 +476,8 @@ pub const File = struct {
         /// __wrap_symbol. If it wishes to call the system function, it should call
         /// __real_symbol.
         symbol_wrap_set: std.array_hash_map.String(void),
+        /// `--defsym`: `symbol=expression`, the latter as in linker scripts.
+        defsyms: []const []const u8,
 
         compatibility_version: ?std.SemanticVersion,
 

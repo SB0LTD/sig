@@ -713,7 +713,7 @@ pub fn markImportsExports(self: *ZigObject, elf_file: *Elf) void {
         if (sym.version_index == elf.Versym.LOCAL) continue;
         const vis = sym.elfSym(elf_file).other.visibility;
         if (vis == .HIDDEN or vis == .INTERNAL) continue;
-        if (file == .shared_object and !sym.isAbs(elf_file)) {
+        if (file == .shared_object) {
             sym.flags.import = true;
             continue;
         }

@@ -882,6 +882,8 @@ fn flushInner(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id) !void {
         else => |e| return e,
     };
 
+    if (comp.config.icf != .none) try icf.run(self);
+
     try self.addCommentString();
     if (self.scriptSections()) |script| try script.checkDiscarded(self);
     try self.finalizeMergeSections();
@@ -925,7 +927,9 @@ fn flushInner(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id) !void {
         try self.allocatePhdrTable();
         try self.allocateAllocSections();
     }
-    try sortPhdrs(gpa, &self.phdrs, &self.phdr_indexes, self.sections.items(.phndx));
+    // `PHDRS` of a linker script has the order that is wanted.
+    if (self.script == null or !self.script.?.script.has_headers)
+        try sortPhdrs(gpa, &self.phdrs, &self.phdr_indexes, self.sections.items(.phndx));
     try self.allocateNonAllocSections();
     if (self.scriptSections()) |script| try script.restoreContents(self);
     self.allocateSpecialPhdrs();
@@ -4498,9 +4502,7 @@ pub fn getTarget(self: *const Elf) *const std.Target {
     return &self.base.comp.root_mod.resolved_target.result;
 }
 
-fn requiresThunks(self: Elf) bool {
-    // A linker script leaves no room for thunks: a branch that does not reach is an error.
-    if (self.scriptSections() != null) return false;
+pub fn requiresThunks(self: Elf) bool {
     return switch (self.getTarget().cpu.arch) {
         .aarch64, .aarch64be, .arm, .thumb => true,
         // The branches of the others reach everything, or calls are longer sequences.
@@ -4745,14 +4747,7 @@ fn createThunks(elf_file: *Elf, atom_list: *AtomList) !void {
     const gpa = elf_file.base.comp.gpa;
     const cpu_arch = elf_file.getTarget().cpu.arch;
 
-    // A branch will need an extender if its target is larger than
-    // `2^(jump_bits - 1) - margin` where margin is some arbitrary number.
-    const max_distance = switch (cpu_arch) {
-        .aarch64, .aarch64be => 0x500_000,
-        // A conditional branch of Thumb-2 reaches 1 MiB.
-        .arm, .thumb => 0xc0000,
-        else => unreachable, // see `requiresThunks`
-    };
+    const max_distance = Thunk.maxDistance(cpu_arch);
 
     const advance = struct {
         fn advance(list: *AtomList, size: u64, alignment: Atom.Alignment) !i64 {
@@ -4899,6 +4894,8 @@ test {
     _ = @import("Elf/aarch64_relocs.sig");
     _ = @import("Elf/arm.sig");
     _ = @import("Elf/class32.sig");
+    _ = @import("Elf/icf.sig");
+    _ = @import("Elf/ScriptFiles.sig");
     _ = @import("Elf/glob.sig");
     _ = @import("Elf/x86.sig");
 }
@@ -4906,7 +4903,9 @@ test {
 const Lld = @import("Lld.sig");
 const finish = @import("Elf/finish.sig");
 const ScriptLayout = @import("Elf/ScriptLayout.sig");
+pub const ScriptFiles = @import("Elf/ScriptFiles.sig");
 const gc = @import("Elf/gc.sig");
+const icf = @import("Elf/icf.sig");
 const musl = @import("../libs/musl.sig");
 const link = @import("../link.sig");
 const relocatable = @import("Elf/relocatable.sig");

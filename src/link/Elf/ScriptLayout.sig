@@ -29,12 +29,20 @@ segments: std.ArrayList(Segment) = .empty,
 snapshot: std.ArrayList(u64) = .empty,
 data: std.ArrayList(Data) = .empty,
 saved: std.ArrayList(Saved) = .empty,
+gaps: std.ArrayList(Gap) = .empty,
+/// The memory regions, in the order of the script.
+regions: []Region = &.{},
+/// Whether the runs with code have places for thunks.
+has_thunks: bool = false,
 
 // The state of a pass.
 final: bool = false,
 location: u64 = 0,
 /// Load address minus address.
 load_delta: u64 = 0,
+/// The regions of the output section before.
+region: ?u32 = null,
+load_region: ?u32 = null,
 /// The section header that symbols at the location counter belong to.
 section: u32 = 1,
 number_of_special_phdrs: u64 = 0,
@@ -78,7 +86,19 @@ const Item = union(enum) {
     /// A section header whose contents are laid out elsewhere.
     chunk: u32,
     statement: *const Script.Statement,
+    /// Where branches of the code before go if their target is too far away.
+    thunk: Thunk.Index,
 };
+
+const Region = struct {
+    origin: u64 = 0,
+    length: u64 = 0,
+    /// Behind the last output section in it.
+    cursor: u64 = 0,
+};
+
+/// Bytes between the contents of a section, and what goes there.
+const Gap = struct { shndx: u32, address: u64, size: u64, pattern: []const u8 };
 
 const Logical = struct {
     name: []const u8,
@@ -91,7 +111,17 @@ const Logical = struct {
     thread_zerofill: bool = false,
     /// Only moves the location counter.
     reserve: bool = false,
+    /// The first section header starts where the output section does.
+    whole: bool = false,
     alignment: u64 = 1,
+    /// The largest alignment of the contents.
+    content_alignment: u64 = 1,
+    region: ?u32 = null,
+    load_region: ?u32 = null,
+    /// Indexes of program headers of the script.
+    headers: []const u32 = &.{},
+    /// Index in `segments`.
+    segment: ?u32 = null,
 
     address: u64 = 0,
     end: u64 = 0,
@@ -117,6 +147,8 @@ const Segment = struct {
     load_delta: u64,
     ends_with_zerofill: bool,
     offset: u64 = 0,
+    /// The program header of the script that it is.
+    header: ?u32 = null,
 };
 
 /// `BYTE`, `SHORT`, `LONG`, `QUAD`.
@@ -133,7 +165,9 @@ pub fn deinit(l: *ScriptLayout, gpa: Allocator) void {
 }
 
 pub fn load(elf_file: *Elf) !void {
-    const path = elf_file.opts.linker_script orelse return;
+    const defsyms = elf_file.opts.defsyms;
+    const path = elf_file.opts.linker_script orelse
+        if (defsyms.len != 0) Path.initCwd("command line") else return;
     const comp = elf_file.base.comp;
     const gpa = comp.gpa;
     const diags = &comp.link_diags;
@@ -145,15 +179,30 @@ pub fn load(elf_file: *Elf) !void {
     elf_file.script = l;
     const arena = l.arena.allocator();
 
-    const source = path.root_dir.handle.readFileAlloc(comp.io, path.sub_path, arena, .limited(64 * 1024 * 1024)) catch |err|
-        return diags.failParse(path, "cannot read the linker script: {t}", .{err});
+    const script_source: []const u8 = if (elf_file.opts.linker_script != null)
+        path.root_dir.handle.readFileAlloc(comp.io, path.sub_path, arena, ScriptFiles.max_size) catch |err|
+            return diags.failParse(path, "cannot read the linker script: {t}", .{err})
+    else
+        "";
+    // On the same line, so that the lines of the script keep their numbers.
+    const source = if (defsyms.len != 0) try mem.concat(arena, u8, &.{ "INCLUDE \"--defsym\" ", script_source }) else script_source;
     var failure: Script.Failure = .{};
-    l.script = Script.parse(arena, source, &failure) catch |err| switch (err) {
+    var files: ScriptFiles = .{ .io = comp.io, .path = path, .defsyms = defsyms };
+    l.script = Script.parse(arena, source, files.includes(), &failure) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
-        error.InvalidScript => return diags.failParse(path, "line {d}: {s}{s}{s}", .{
-            failure.line, failure.message, if (failure.subject.len != 0) ": " else "", failure.subject,
+        error.InvalidScript => return diags.failParse(path, "{s}{s}line {d}: {s}{s}{s}", .{
+            failure.file orelse "",
+            if (failure.file != null) ", " else "",
+            failure.line,
+            failure.message,
+            if (failure.subject.len != 0) ": " else "",
+            failure.subject,
         }),
     };
+    l.regions = try arena.alloc(Region, l.script.regions.len);
+    @memset(l.regions, .{});
+    if (l.script.has_headers and !l.script.has_sections)
+        return diags.failParse(path, "PHDRS needs SECTIONS", .{});
 
     if (l.script.entry) |name| if (!elf_file.opts.explicit_entry) {
         elf_file.entry_name = name;
@@ -170,29 +219,41 @@ pub fn load(elf_file: *Elf) !void {
             else => {},
         },
     };
+    for (l.script.externs) |name| try l.addReferences(&.{ .symbol = name }, 0);
+    for (l.script.regions) |region| {
+        try l.addReferences(region.origin, region.line);
+        try l.addReferences(region.length, region.line);
+    }
+    for (l.script.headers) |header| {
+        for ([_]?*const Expr{ header.load_address, header.flags }) |expr| {
+            if (expr) |x| try l.addReferences(x, header.line);
+        }
+    }
     for (l.script.commands) |command| switch (command) {
         .assignment => |a| try l.addReferences(a.value, a.line),
         .assertion => |a| try l.addReferences(a.condition, a.line),
         .section => |section| {
-            for ([_]?*const Expr{ section.address, section.alignment, section.load_address }) |expr| {
+            for ([_]?*const Expr{ section.address, section.alignment, section.sub_alignment, section.load_address }) |expr| {
                 if (expr) |x| try l.addReferences(x, section.line);
             }
+            if (section.fill) |fill| if (fill == .value) try l.addReferences(fill.value.expr, fill.value.line);
             for (section.statements) |statement| switch (statement) {
                 .assignment => |a| try l.addReferences(a.value, a.line),
                 .assertion => |a| try l.addReferences(a.condition, a.line),
                 .data => |d| try l.addReferences(d.value, d.line),
+                .fill => |fill| if (fill == .value) try l.addReferences(fill.value.expr, fill.value.line),
                 .input => {},
             };
         },
     };
     if (!l.script.has_sections) for (l.script.commands) |command| {
-        const expr: *const Expr, const line: usize, const moves: bool = switch (command) {
+        const expr: *const Expr, const line: u32, const moves: bool = switch (command) {
             .assignment => |a| .{ a.value, a.line, a.isDot() },
             .assertion => |a| .{ a.condition, a.line, false },
             .section => unreachable,
         };
         if (moves or usesLocation(expr))
-            return diags.failParse(path, "line {d}: the location counter only exists inside of SECTIONS", .{line});
+            return l.fail(elf_file, line, "the location counter only exists inside of SECTIONS", .{});
     };
 }
 
@@ -208,7 +269,7 @@ fn addAssignment(l: *ScriptLayout, a: Script.Assignment) !void {
     }
 }
 
-fn addReferences(l: *ScriptLayout, expr: *const Expr, line: usize) !void {
+fn addReferences(l: *ScriptLayout, expr: *const Expr, line: u32) !void {
     const name: []const u8, const weak: bool = switch (expr.*) {
         .symbol => |name| .{ name, false },
         .defined => |name| .{ name, true },
@@ -228,8 +289,9 @@ fn addReferences(l: *ScriptLayout, expr: *const Expr, line: usize) !void {
 
 fn operands(expr: *const Expr) [3]?*const Expr {
     return switch (expr.*) {
-        .number, .dot, .symbol, .defined, .section, .sizeof_headers, .max_page_size, .common_page_size => .{ null, null, null },
-        .not, .complement, .negate => |x| .{ x, null, null },
+        .number, .dot, .symbol, .defined, .section, .region => .{ null, null, null },
+        .sizeof_headers, .max_page_size, .common_page_size => .{ null, null, null },
+        .not, .complement, .negate, .log2 => |x| .{ x, null, null },
         .binary => |b| .{ b.lhs, b.rhs, null },
         .conditional => |c| .{ c.condition, c.then, c.@"else" },
         .@"align" => |a| .{ a.value, a.alignment, null },
@@ -253,8 +315,8 @@ fn isRelative(l: *const ScriptLayout, expr: *const Expr) bool {
         .dot => true,
         .symbol => |name| if (l.symbols.get(name)) |sym| !sym.absolute else true,
         .section => |s| s.property == .address or s.property == .load_address,
-        .number, .defined, .sizeof_headers, .max_page_size, .common_page_size => false,
-        .not, .complement, .negate => false,
+        .number, .defined, .region, .sizeof_headers, .max_page_size, .common_page_size => false,
+        .not, .complement, .negate, .log2 => false,
         .binary => |b| switch (b.op) {
             .@"or", .@"and", .equal, .not_equal, .less, .greater, .less_equal, .greater_equal => false,
             // The distance between two addresses does not move.
@@ -267,9 +329,19 @@ fn isRelative(l: *const ScriptLayout, expr: *const Expr) bool {
     };
 }
 
-fn fail(l: *const ScriptLayout, elf_file: *Elf, line: usize, comptime format: []const u8, args: anytype) error{AlreadyReported} {
+fn fail(l: *const ScriptLayout, elf_file: *Elf, line: u32, comptime format: []const u8, args: anytype) error{AlreadyReported} {
     @branchHint(.cold);
-    return elf_file.base.comp.link_diags.failParse(l.path, "line {d}: " ++ format, .{line} ++ args);
+    const place_ = l.script.location(line);
+    return elf_file.base.comp.link_diags.failParse(l.path, "{s}{s}line {d}: " ++ format, .{
+        place_.file orelse "", if (place_.file != null) ", " else "", place_.line,
+    } ++ args);
+}
+
+fn inputFile(object: *const Object) Script.InputFile {
+    return .{
+        .archive = if (object.archive) |archive| archive.path.sub_path else null,
+        .name = object.path.sub_path,
+    };
 }
 
 /// Whether a section that the linker would make is not wanted.
@@ -293,7 +365,7 @@ pub fn assign(l: *ScriptLayout, elf_file: *Elf) !void {
             if (!atom_ptr.alive) continue;
             const shdr = atom_ptr.inputShdr(elf_file);
             if (!shdr.flags.shf.ALLOC) {
-                const match = l.script.findInput(object.path.sub_path, object.getString(shdr.name)) orelse continue;
+                const match = l.script.findInput(inputFile(object), object.getString(shdr.name)) orelse continue;
                 if (l.script.commands[match.command].section.isDiscard()) atom_ptr.alive = false;
                 continue;
             }
@@ -302,7 +374,7 @@ pub fn assign(l: *ScriptLayout, elf_file: *Elf) !void {
                 "COMMON"
             else
                 input_name;
-            const match = l.script.findInput(object.path.sub_path, name) orelse {
+            const match = l.script.findInput(inputFile(object), name) orelse {
                 try l.placed.append(arena, .{ .ref = atom_ptr.ref(), .match = null, .keep = false });
                 continue;
             };
@@ -387,6 +459,7 @@ const Entry = struct {
     /// Patterns that are not sorted take the input in its order, whichever of them matches.
     group: u32,
     sort: Script.Sort,
+    then_sort: Script.Sort = .none,
     name: []const u8,
     alignment: u64,
     sequence: u64,
@@ -394,8 +467,8 @@ const Entry = struct {
     fn lessThan(_: void, a: Entry, b: Entry) bool {
         if (a.statement != b.statement) return a.statement < b.statement;
         if (a.group != b.group) return a.group < b.group;
-        switch (a.sort) {
-            .none => {},
+        for ([_]Script.Sort{ a.sort, a.then_sort }) |sort| switch (sort) {
+            .none, .keep => {},
             .name => switch (mem.order(u8, a.name, b.name)) {
                 .lt => return true,
                 .gt => return false,
@@ -407,7 +480,7 @@ const Entry = struct {
                 const rhs = initPriority(b.name);
                 if (lhs != rhs) return lhs < rhs;
             },
-        }
+        };
         return a.sequence < b.sequence;
     }
 };
@@ -440,18 +513,25 @@ fn entryFor(
             };
         }
         if (elf_file.opts.sort_section == null) {
-            while (group > 0 and patterns[group - 1].sort == .none) group -= 1;
+            while (group > 0 and isUnsorted(patterns[group - 1].sort)) group -= 1;
         }
+    } else if (sort == .keep) {
+        while (group > 0 and isUnsorted(patterns[group - 1].sort)) group -= 1;
     }
     return .{
         .what = what,
         .statement = match.statement,
         .group = group,
         .sort = sort,
+        .then_sort = patterns[match.pattern].then_sort,
         .name = name,
         .alignment = alignment,
         .sequence = sequence,
     };
+}
+
+fn isUnsorted(sort: Script.Sort) bool {
+    return sort == .none or sort == .keep;
 }
 
 /// Decides the order of everything and makes the remaining section headers. Runs when all generated
@@ -509,6 +589,7 @@ pub fn plan(l: *ScriptLayout, elf_file: *Elf) !void {
             .zerofill = shdr.type == .NOBITS,
             .thread_zerofill = shdr.type == .NOBITS and shdr.flags.shf.TLS,
             .alignment = @max(1, shdr.addralign),
+            .content_alignment = @max(1, shdr.addralign),
         });
     }
 
@@ -555,6 +636,9 @@ pub fn plan(l: *ScriptLayout, elf_file: *Elf) !void {
         if (position == null) try l.steps.append(arena, .{ .logical = @intCast(i) });
     }
 
+    try l.assignRegions(elf_file);
+    try l.assignHeaders();
+
     // Sorting the section headers by rank makes the rank the index.
     const ranks = elf_file.sections.items(.script_rank);
     ranks[0] = 0;
@@ -571,6 +655,66 @@ pub fn plan(l: *ScriptLayout, elf_file: *Elf) !void {
         else => {},
     };
 }
+
+fn assignRegions(l: *ScriptLayout, elf_file: *Elf) !void {
+    if (l.script.regions.len == 0) return;
+    var previous: ?u32 = null;
+    for (l.steps.items) |step| {
+        const logical = switch (step) {
+            .logical => |index| &l.logicals.items[index],
+            else => continue,
+        };
+        defer previous = logical.region orelse previous;
+        const section = logical.source orelse {
+            // What the script does not mention follows its neighbour.
+            logical.region = previous;
+            continue;
+        };
+        if (section.load_region) |name| logical.load_region = l.script.findRegion(name).?;
+        if (section.region) |name| {
+            logical.region = l.script.findRegion(name).?;
+            continue;
+        }
+        if (section.address != null or logical.items.len == 0) continue;
+        const attributes: Script.Region.Attributes = .{
+            .read_only = !logical.write,
+            .write = logical.write,
+            .execute = logical.execute,
+            .allocated = true,
+            .initialized = !logical.zerofill,
+        };
+        logical.region = for (l.script.regions, 0..) |region, i| {
+            if (region.accepts(attributes)) break @intCast(i);
+        } else return l.fail(elf_file, section.line, "{s} is in no memory region: name one with '>' behind it", .{section.name});
+    }
+}
+
+fn assignHeaders(l: *ScriptLayout) !void {
+    if (!l.script.has_headers) return;
+    const arena = l.arena.allocator();
+    // The first segment has what the script does not assign.
+    var previous: []const u32 = for (l.script.headers, 0..) |header, i| {
+        if (header.type == pt_load) break try arena.dupe(u32, &.{@as(u32, @intCast(i))});
+    } else &.{};
+    for (l.steps.items) |step| {
+        const logical = switch (step) {
+            .logical => |index| &l.logicals.items[index],
+            else => continue,
+        };
+        defer previous = logical.headers;
+        logical.headers = previous;
+        const names = if (logical.source) |section| section.headers else continue;
+        if (names.len == 0) continue;
+        var headers: std.ArrayList(u32) = try .initCapacity(arena, names.len);
+        for (names) |name| {
+            if (mem.eql(u8, name, "NONE")) continue;
+            headers.appendAssumeCapacity(l.script.findHeader(name).?);
+        }
+        logical.headers = headers.items;
+    }
+}
+
+const pt_load = @backingInt(elf.PT.LOAD);
 
 fn isGenerated(elf_file: *Elf, shndx: u32) bool {
     inline for (@typeInfo(@TypeOf(elf_file.section_indexes)).@"struct".field_names) |field_name| {
@@ -607,13 +751,19 @@ fn makeLogical(
 
     var has_data = false;
     var moves = false;
+    var fills = section.fill != null;
     for (section.statements) |statement| switch (statement) {
+        .fill => fills = true,
         .data => has_data = true,
         .assignment => |a| if (a.isDot()) {
             moves = true;
         },
         else => {},
     };
+
+    // A pattern in space that nothing else takes is data as well.
+    fills = fills and moves;
+    if (fills) has_data = true;
 
     var zerofill = !has_data;
     var thread_local = entries.len != 0 and !has_data;
@@ -635,6 +785,7 @@ fn makeLogical(
                 section.name, entry.name,
             });
     }
+    result.content_alignment = result.alignment;
     if (section.no_load) zerofill = true;
     result.zerofill = zerofill;
     result.thread_zerofill = zerofill and thread_local and !moves;
@@ -652,11 +803,16 @@ fn makeLogical(
     const name = try arena.dupeSentinel(u8, section.name, 0);
     var items: std.ArrayList(Item) = .empty;
     var run: ?Run = null;
-    if (result.reserve) run = try l.startRun(elf_file, &items, name, flags);
+    result.whole = result.reserve or fills;
+    if (result.whole) run = try l.startRun(elf_file, &items, name, flags);
+    if (fills) {
+        run.?.type = .PROGBITS;
+        run.?.mixed = true;
+    }
 
     var next: usize = 0;
     for (section.statements, 0..) |*statement, i| switch (statement.*) {
-        .assignment, .assertion => try items.append(arena, .{ .statement = statement }),
+        .assignment, .assertion, .fill => try items.append(arena, .{ .statement = statement }),
         .data => {
             if (run == null) run = try l.startRun(elf_file, &items, name, flags);
             run.?.type = .PROGBITS;
@@ -736,6 +892,7 @@ fn headersSize(l: *const ScriptLayout, elf_file: *const Elf) u64 {
         .p32 => .{ @sizeOf(elf.Elf32.Ehdr), @sizeOf(elf.Elf32.Phdr) },
         .p64 => .{ @sizeOf(elf.Elf64.Ehdr), @sizeOf(elf.Elf64.Phdr) },
     };
+    if (l.script.has_headers) return ehdr + phdr * l.script.headers.len;
     // One more for `PT_PHDR`.
     return ehdr + phdr * (l.number_of_special_phdrs + l.segments.items.len + 1);
 }
@@ -748,14 +905,20 @@ pub fn allocate(l: *ScriptLayout, elf_file: *Elf) !void {
     elf_file.phdrs.clearRetainingCapacity();
     elf_file.phdr_indexes = .{};
     for (elf_file.sections.items(.phndx)) |*phndx| phndx.* = .none;
-    try elf_file.initSpecialPhdrs();
+    if (!l.script.has_headers) try elf_file.initSpecialPhdrs();
     l.number_of_special_phdrs = elf_file.phdrs.items.len;
 
-    // Expressions can refer to what comes later, so repeat until nothing changes.
-    const max_passes = 16;
-    for (0..max_passes) |_| {
-        if (!try l.pass(elf_file)) break;
-    } else return comp.link_diags.failParse(l.path, "the addresses do not settle: they depend on each other", .{});
+    // Thunks are only ever added, so this ends.
+    while (true) {
+        // Expressions can refer to what comes later, so repeat until nothing changes.
+        const max_passes = 16;
+        for (0..max_passes) |_| {
+            if (!try l.pass(elf_file)) break;
+        } else return comp.link_diags.failParse(l.path, "the addresses do not settle: they depend on each other", .{});
+        if (!elf_file.requiresThunks() or !try l.addThunks(elf_file)) break;
+    }
+    // The symbol table was measured without them.
+    if (l.has_thunks) try elf_file.updateSymtabSize();
     l.final = true;
     _ = try l.pass(elf_file);
     try l.checkOverlaps(elf_file);
@@ -770,7 +933,19 @@ pub fn allocate(l: *ScriptLayout, elf_file: *Elf) !void {
             if (segment.address < first.address) break false;
         } else true;
         const page_start = mem.alignBackward(u64, first.address, page_size);
-        if (lowest and first.address - page_start >= headers_size and first.content_end > first.address) {
+        const wanted = if (first.header) |h| l.script.headers[h].file_header else true;
+        for (l.segments.items[1..]) |segment| {
+            const header = l.script.headers[segment.header orelse break];
+            if (header.file_header)
+                return l.fail(elf_file, header.line, "{s} has FILEHDR but is not the first segment with contents", .{header.name});
+        }
+        if (first.header != null and wanted and first.address - page_start < headers_size) {
+            const header = l.script.headers[first.header.?];
+            return l.fail(elf_file, header.line, "there is no room for the headers of the file below 0x{x}, where {s} starts: leave SIZEOF_HEADERS bytes", .{
+                first.address, header.name,
+            });
+        }
+        if (wanted and (lowest or first.header != null) and first.address - page_start >= headers_size and first.content_end > first.address) {
             first.address = page_start;
             has_headers = true;
         }
@@ -781,6 +956,8 @@ pub fn allocate(l: *ScriptLayout, elf_file: *Elf) !void {
     for (l.segments.items) |*segment| {
         offset += (segment.address -% offset) & (page_size - 1);
         segment.offset = offset;
+        defer offset += segment.content_end - segment.address;
+        if (segment.header != null) continue;
         const index = try elf_file.addPhdr(.{
             .type = .LOAD,
             .flags = segment.flags,
@@ -791,9 +968,10 @@ pub fn allocate(l: *ScriptLayout, elf_file: *Elf) !void {
             .memsz = segment.end - segment.address,
         });
         elf_file.phdrs.items[index.int()].paddr = segment.address +% segment.load_delta;
-        offset += segment.content_end - segment.address;
     }
-    if (has_headers) {
+    if (l.script.has_headers) {
+        try l.addScriptHeaders(elf_file, has_headers);
+    } else if (has_headers) {
         const ehdr_size: u64 = switch (elf_file.ptr_width) {
             .p32 => @sizeOf(elf.Elf32.Ehdr),
             .p64 => @sizeOf(elf.Elf64.Ehdr),
@@ -816,9 +994,7 @@ pub fn allocate(l: *ScriptLayout, elf_file: *Elf) !void {
             .logical => |index| &l.logicals.items[index],
             else => continue,
         };
-        // Segments were made in this order.
-        while (segment_index + 1 < l.segments.items.len and logical.takesSpace() and
-            !contains(l.segments.items[segment_index], logical.*)) segment_index += 1;
+        if (logical.segment) |index| segment_index = index;
         for (logical.items) |item| {
             const shndx = switch (item) {
                 .run, .chunk => |shndx| shndx,
@@ -840,9 +1016,114 @@ pub fn allocate(l: *ScriptLayout, elf_file: *Elf) !void {
     }
 }
 
-fn contains(segment: Segment, logical: Logical) bool {
-    return logical.address >= segment.address and logical.end <= segment.end and
-        logical.load_delta == segment.load_delta;
+/// The program headers of `PHDRS`, in their order.
+fn addScriptHeaders(l: *ScriptLayout, elf_file: *Elf, has_headers: bool) !void {
+    const page_size = pageSize(elf_file);
+    const shdrs = elf_file.sections.items(.shdr);
+    for (l.script.headers, 0..) |header, i| {
+        const h: u32 = @intCast(i);
+        const pt: elf.PT = @fromBackingInt(@intCast(header.type));
+        var flags: elf.PF = .{ .R = true };
+        var range: ?struct { start: *const Logical, end: u64, content_end: u64, alignment: u64 } = null;
+        for (l.steps.items) |step| {
+            const logical = switch (step) {
+                .logical => |index| &l.logicals.items[index],
+                else => continue,
+            };
+            if (logical.items.len == 0 or mem.findScalar(u32, logical.headers, h) == null) continue;
+            if (logical.write) flags.W = true;
+            if (logical.execute) flags.X = true;
+            if (range == null) range = .{
+                .start = logical,
+                .end = logical.address,
+                .content_end = logical.address,
+                .alignment = 1,
+            };
+            range.?.end = @max(range.?.end, logical.end);
+            range.?.content_end = @max(range.?.content_end, contentEnd(shdrs, logical));
+            range.?.alignment = @max(range.?.alignment, logical.alignment);
+        }
+
+        var address: u64 = 0;
+        var offset: u64 = 0;
+        var load_delta: u64 = 0;
+        var file_size: u64 = 0;
+        var size: u64 = 0;
+        var alignment: u64 = 1;
+        if (header.type == pt_load) {
+            alignment = page_size;
+            for (l.segments.items) |segment| if (segment.header == h) {
+                address = segment.address;
+                offset = segment.offset;
+                load_delta = segment.load_delta;
+                file_size = segment.content_end - address;
+                size = segment.end - address;
+            };
+        } else if (pt == .PHDR) {
+            if (!has_headers) return l.fail(elf_file, header.line, "{s} is PT_PHDR, but no PT_LOAD has FILEHDR and PHDRS", .{header.name});
+            offset = switch (elf_file.ptr_width) {
+                .p32 => @sizeOf(elf.Elf32.Ehdr),
+                .p64 => @sizeOf(elf.Elf64.Ehdr),
+            };
+            address = elf_file.image_base + offset;
+            size = l.headersSize(elf_file) - offset;
+            file_size = size;
+            alignment = elf_file.ptrWidthBytes();
+        } else if (pt == elf.PT.GNU_STACK) {
+            flags.W = true;
+            size = elf_file.base.stack_size;
+        } else if (range) |r| {
+            address = r.start.address;
+            load_delta = r.start.load_delta;
+            size = r.end - address;
+            file_size = r.content_end - address;
+            alignment = r.alignment;
+            if (r.start.segment) |index| {
+                const segment = l.segments.items[index];
+                if (file_size != 0) offset = segment.offset + (address - segment.address);
+            }
+        }
+        if (header.flags) |expr| {
+            const value = try l.evaluate(elf_file, expr, header.line);
+            flags = @bitCast(math.cast(u32, value) orelse
+                return l.fail(elf_file, header.line, "the flags 0x{x} of {s} have more than 32 bits", .{ value, header.name }));
+        }
+        const index = try elf_file.addPhdr(.{
+            .type = pt,
+            .flags = flags,
+            .@"align" = alignment,
+            .offset = offset,
+            .addr = address,
+            .filesz = file_size,
+            .memsz = size,
+        });
+        elf_file.phdrs.items[index.int()].paddr = if (header.load_address) |expr|
+            try l.evaluate(elf_file, expr, header.line)
+        else
+            address +% load_delta;
+        // Code that uses thread-local variables asks where they are.
+        if (pt == .TLS) elf_file.phdr_indexes.tls = index.toOptional();
+        if (pt == .PHDR) elf_file.phdr_indexes.table = index.toOptional();
+    }
+    if (elf_file.phdr_indexes.tls == .none) for (shdrs) |shdr| {
+        if (shdr.flags.shf.TLS) return elf_file.base.comp.link_diags.failParse(
+            l.path,
+            "PHDRS has no PT_TLS, which the thread-local variables of the program need",
+            .{},
+        );
+    };
+}
+
+fn contentEnd(shdrs: []const elf.Elf64.Shdr, logical: *const Logical) u64 {
+    var result = logical.address;
+    for (logical.items) |item| switch (item) {
+        .run, .chunk => |shndx| {
+            const shdr = shdrs[shndx];
+            if (shdr.type != .NOBITS and shdr.size != 0) result = @max(result, shdr.addr + shdr.size);
+        },
+        else => {},
+    };
+    return result;
 }
 
 /// Takes everything that was written so far out of the file: the script decides where it goes.
@@ -875,6 +1156,15 @@ pub fn restoreContents(l: *ScriptLayout, elf_file: *Elf) !void {
 
 /// Runs after the contents of the sections were written.
 pub fn writeData(l: *ScriptLayout, elf_file: *Elf) !void {
+    const gpa = elf_file.base.comp.gpa;
+    for (l.gaps.items) |gap| {
+        const shdr = elf_file.sections.items(.shdr)[gap.shndx];
+        if (shdr.type == .NOBITS) continue;
+        const bytes = try gpa.alloc(u8, try elf_file.cast(usize, gap.size));
+        defer gpa.free(bytes);
+        for (bytes, 0..) |*byte, i| byte.* = gap.pattern[i % gap.pattern.len];
+        try elf_file.pwriteAll(bytes, shdr.offset + (gap.address - shdr.addr));
+    }
     const endian = elf_file.getTarget().cpu.arch.endian();
     for (l.data.items) |d| {
         const shdr = elf_file.sections.items(.shdr)[d.shndx];
@@ -894,8 +1184,12 @@ fn pass(l: *ScriptLayout, elf_file: *Elf) !bool {
     const arena = l.arena.allocator();
     l.location = elf_file.opts.script_base;
     l.load_delta = 0;
+    l.region = null;
+    l.load_region = null;
     l.section = 1;
     l.data.clearRetainingCapacity();
+    l.gaps.clearRetainingCapacity();
+    try l.evaluateRegions(elf_file);
     for (l.steps.items) |step| switch (step) {
         .assignment => |a| try l.assignSymbol(elf_file, a, false),
         .assertion => |a| try l.checkAssertion(elf_file, a),
@@ -917,6 +1211,14 @@ fn pass(l: *ScriptLayout, elf_file: *Elf) !bool {
     return changed;
 }
 
+fn evaluateRegions(l: *ScriptLayout, elf_file: *Elf) !void {
+    for (l.regions, l.script.regions) |*region, source| {
+        region.origin = try l.evaluate(elf_file, source.origin, source.line);
+        region.length = try l.evaluate(elf_file, source.length, source.line);
+        region.cursor = region.origin;
+    }
+}
+
 fn record(l: *ScriptLayout, i: *usize, changed: *bool, value: u64) void {
     if (l.snapshot.items[i.*] != value) changed.* = true;
     l.snapshot.items[i.*] = value;
@@ -926,7 +1228,7 @@ fn record(l: *ScriptLayout, i: *usize, changed: *bool, value: u64) void {
 const Context = struct {
     layout: *ScriptLayout,
     elf_file: *Elf,
-    line: usize,
+    line: u32,
 
     pub fn dot(c: Context) u64 {
         return c.layout.location;
@@ -986,6 +1288,15 @@ const Context = struct {
         };
     }
 
+    pub fn region(c: Context, name: []const u8, property: Expr.RegionProperty) Script.EvalError!u64 {
+        const index = c.layout.script.findRegion(name) orelse
+            return c.failSymbol("there is no memory region {s}", name);
+        return switch (property) {
+            .origin => c.layout.regions[index].origin,
+            .length => c.layout.regions[index].length,
+        };
+    }
+
     pub fn headersSize(c: Context) u64 {
         return c.layout.headersSize(c.elf_file);
     }
@@ -1014,7 +1325,7 @@ fn isInput(elf_file: *Elf, index: Symbol.Index) bool {
 }
 
 /// Before the last pass, what cannot be computed yet is zero.
-fn evaluate(l: *ScriptLayout, elf_file: *Elf, expr: *const Expr, line: usize) !u64 {
+fn evaluate(l: *ScriptLayout, elf_file: *Elf, expr: *const Expr, line: u32) !u64 {
     const context: Context = .{ .layout = l, .elf_file = elf_file, .line = line };
     return Script.eval(expr, context) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
@@ -1047,30 +1358,44 @@ fn checkAssertion(l: *ScriptLayout, elf_file: *Elf, a: Script.Assertion) !void {
 }
 
 fn place(l: *ScriptLayout, elf_file: *Elf, logical: *Logical) !void {
-    const start = l.location;
     if (logical.items.len == 0) {
-        logical.address = start;
-        logical.end = start;
+        logical.address = if (logical.region) |r| l.regions[r].cursor else l.location;
+        logical.end = logical.address;
         logical.load_delta = l.load_delta;
         return;
     }
+    // Without a load address of its own, a section keeps the distance of the one before, unless that
+    // was in another region.
+    const same_region = l.region == logical.region and l.load_region == null;
+    l.region = logical.region;
+    l.load_region = logical.load_region;
+    if (logical.region) |r| l.location = l.regions[r].cursor;
+    const start = l.location;
+
     const line = if (logical.source) |section| section.line else 0;
+    var sub_alignment: ?u64 = null;
+    var fill: ?[]const u8 = null;
+    logical.alignment = logical.content_alignment;
     if (logical.source) |section| {
         if (section.address) |expr| l.location = try l.evaluate(elf_file, expr, line);
-        if (section.alignment) |expr| {
-            const alignment = try l.evaluate(elf_file, expr, line);
-            if (alignment != 0 and math.isPowerOfTwo(alignment)) {
-                logical.alignment = @max(logical.alignment, alignment);
-            } else if (l.final) {
-                return l.fail(elf_file, line, "the alignment 0x{x} of {s} is not a power of two", .{ alignment, logical.name });
-            }
+        if (section.sub_alignment) |expr| {
+            sub_alignment = try l.evaluateAlignment(elf_file, logical, expr);
+            logical.alignment = sub_alignment.?;
         }
+        if (section.alignment) |expr| {
+            logical.alignment = @max(logical.alignment, try l.evaluateAlignment(elf_file, logical, expr));
+        }
+        if (section.fill) |x| fill = try l.fillPattern(elf_file, x);
     }
     l.location = mem.alignForward(u64, l.location, logical.alignment);
     logical.address = l.location;
-    if (logical.source) |section| if (section.load_address) |expr| {
-        l.load_delta = (try l.evaluate(elf_file, expr, line)) -% logical.address;
-    };
+    if (logical.source != null and logical.source.?.load_address != null) {
+        l.load_delta = (try l.evaluate(elf_file, logical.source.?.load_address.?, line)) -% logical.address;
+    } else if (logical.load_region) |r| {
+        l.load_delta = mem.alignForward(u64, l.regions[r].cursor, logical.alignment) -% logical.address;
+    } else if (!same_region) {
+        l.load_delta = 0;
+    }
     logical.load_delta = l.load_delta;
 
     var run: ?u32 = null;
@@ -1078,29 +1403,52 @@ fn place(l: *ScriptLayout, elf_file: *Elf, logical: *Logical) !void {
     for (logical.items) |item| switch (item) {
         .run => |shndx| {
             run = shndx;
-            run_start = if (logical.reserve) l.location else null;
+            run_start = if (logical.whole) l.location else null;
             l.section = shndx;
             elf_file.sections.items(.shdr)[shndx].addr = l.location;
         },
         .atom => |ref| {
             const atom_ptr = elf_file.atom(ref).?;
-            const address = atom_ptr.alignment.forward(l.location);
-            if (run_start == null) run_start = address;
+            const address = if (sub_alignment) |x|
+                mem.alignForward(u64, l.location, x)
+            else
+                atom_ptr.alignment.forward(l.location);
+            if (run_start == null) run_start = address else try l.addGap(run, l.location, address, fill);
             atom_ptr.value = @intCast(address - run_start.?);
             l.location = address + atom_ptr.size;
         },
+        .thunk => |index| {
+            const size = elf_file.thunk(index).size(elf_file);
+            if (size != 0) {
+                const address = mem.alignForward(u64, l.location, 4);
+                try l.addGap(run, l.location, address, fill);
+                elf_file.thunk(index).value = @intCast(address - run_start.?);
+                l.location = address + size;
+            }
+        },
         .chunk => |shndx| {
+            const shdr = &elf_file.sections.items(.shdr)[shndx];
+            if (fill != null and run_start != null) {
+                // The section header before has the bytes between the two.
+                const address = mem.alignForward(u64, l.location, @max(1, shdr.addralign));
+                try l.addGap(run, l.location, address, fill);
+                l.location = address;
+            }
             l.finishRun(elf_file, run, run_start);
             run = null;
             run_start = null;
             l.section = shndx;
-            const shdr = &elf_file.sections.items(.shdr)[shndx];
             shdr.addr = mem.alignForward(u64, l.location, @max(1, shdr.addralign));
             l.location = shdr.addr + shdr.size;
         },
         .statement => |statement| switch (statement.*) {
-            .assignment => |a| try l.assignSymbol(elf_file, a, true),
+            .assignment => |a| {
+                const before = l.location;
+                try l.assignSymbol(elf_file, a, true);
+                if (run_start != null) try l.addGap(run, before, l.location, fill);
+            },
             .assertion => |a| try l.checkAssertion(elf_file, a),
+            .fill => |x| fill = try l.fillPattern(elf_file, x),
             .data => |d| {
                 if (run_start == null) run_start = l.location;
                 try l.data.append(l.arena.allocator(), .{
@@ -1117,6 +1465,136 @@ fn place(l: *ScriptLayout, elf_file: *Elf, logical: *Logical) !void {
     l.finishRun(elf_file, run, run_start);
     logical.end = l.location;
     if (logical.thread_zerofill) l.location = start;
+
+    if (logical.region) |r| {
+        const region = &l.regions[r];
+        region.cursor = @max(region.cursor, l.location);
+        try l.checkRegion(elf_file, logical, r, logical.address, l.location);
+    }
+    if (logical.load_region) |r| if (r != logical.region and !logical.zerofill) {
+        const region = &l.regions[r];
+        const load_start = logical.address +% logical.load_delta;
+        region.cursor = @max(region.cursor, load_start +% (logical.end - logical.address));
+        try l.checkRegion(elf_file, logical, r, load_start, load_start +% (logical.end - logical.address));
+    };
+}
+
+fn checkRegion(l: *ScriptLayout, elf_file: *Elf, logical: *const Logical, r: u32, start: u64, end: u64) !void {
+    if (!l.final) return;
+    const line = if (logical.source) |section| section.line else l.script.regions[r].line;
+    const region = l.regions[r];
+    const name = l.script.regions[r].name;
+    if (start < region.origin)
+        return l.fail(elf_file, line, "{s} at 0x{x} is below the memory region {s}, which starts at 0x{x}", .{
+            logical.name, start, name, region.origin,
+        });
+    if (end - region.origin > region.length)
+        return l.fail(elf_file, line, "{s} does not fit into the memory region {s}: {d} bytes too many", .{
+            logical.name, name, end - region.origin - region.length,
+        });
+}
+
+fn evaluateAlignment(l: *ScriptLayout, elf_file: *Elf, logical: *const Logical, expr: *const Expr) !u64 {
+    const line = logical.source.?.line;
+    const alignment = try l.evaluate(elf_file, expr, line);
+    if (alignment != 0 and math.isPowerOfTwo(alignment)) return alignment;
+    if (!l.final) return 1;
+    return l.fail(elf_file, line, "the alignment 0x{x} of {s} is not a power of two", .{ alignment, logical.name });
+}
+
+fn fillPattern(l: *ScriptLayout, elf_file: *Elf, fill: Script.Fill) ![]const u8 {
+    switch (fill) {
+        .bytes => |bytes| return bytes,
+        .value => |x| {
+            const value = try l.evaluate(elf_file, x.expr, x.line);
+            if (!l.final) return &.{0};
+            const bytes = try l.arena.allocator().create([4]u8);
+            mem.writeInt(u32, bytes, @truncate(value), .big);
+            return bytes;
+        },
+    }
+}
+
+fn addGap(l: *ScriptLayout, run: ?u32, start: u64, end: u64, fill: ?[]const u8) !void {
+    const pattern = fill orelse return;
+    if (!l.final or end <= start) return;
+    try l.gaps.append(l.arena.allocator(), .{ .shndx = run orelse return, .address = start, .size = end - start, .pattern = pattern });
+}
+
+/// Finds the branches that do not reach their targets with the current addresses, and gives each a
+/// thunk. Returns whether there are new ones.
+fn addThunks(l: *ScriptLayout, elf_file: *Elf) !bool {
+    if (!l.has_thunks) try l.makeThunks(elf_file);
+    l.has_thunks = true;
+    const gpa = elf_file.base.comp.gpa;
+    var found = false;
+    for (l.logicals.items) |logical| {
+        if (!logical.execute) continue;
+        for (logical.items) |item| {
+            const atom_ptr = elf_file.atom(if (item == .atom) item.atom else continue).?;
+            const file = atom_ptr.file(elf_file).?;
+            for (atom_ptr.relocs(elf_file)) |rel| {
+                const ref = file.resolveSymbol(rel.info.sym, elf_file);
+                const target = elf_file.symbol(ref) orelse continue;
+                if (!Thunk.isNeeded(elf_file, atom_ptr, rel, target, l.scriptValue(elf_file, target))) continue;
+                const gop = try atom_ptr.thunk(elf_file).symbols.getOrPut(gpa, ref);
+                if (!gop.found_existing) found = true;
+            }
+        }
+    }
+    return found;
+}
+
+/// The value of a symbol of the script, which the symbol itself does not have yet. Null for others.
+fn scriptValue(l: *const ScriptLayout, elf_file: *Elf, sym: *const Symbol) ?i64 {
+    if (sym.file(elf_file).? != .linker_defined) return null;
+    const entry = l.symbols.get(sym.name(elf_file)) orelse return null;
+    return @bitCast(entry.value);
+}
+
+/// Divides the code of every run into groups, short enough for all branches in it to reach the end of
+/// the group, where its thunk goes.
+fn makeThunks(l: *ScriptLayout, elf_file: *Elf) !void {
+    const arena = l.arena.allocator();
+    const max_distance = Thunk.maxDistance(elf_file.getTarget().cpu.arch);
+    for (l.logicals.items) |*logical| {
+        if (!logical.execute) continue;
+        var items: std.ArrayList(Item) = try .initCapacity(arena, logical.items.len + 1);
+        var run: ?u32 = null;
+        var group: ?struct { start: i64, thunk: Thunk.Index, end: usize } = null;
+        for (logical.items) |item| {
+            switch (item) {
+                .run => |shndx| run = shndx,
+                .chunk => run = null,
+                .statement, .thunk => {},
+                .atom => |ref| {
+                    const atom_ptr = elf_file.atom(ref).?;
+                    const address = atom_ptr.address(elf_file);
+                    if (group) |g| if (address - g.start >= max_distance) {
+                        try items.insert(arena, g.end, .{ .thunk = g.thunk });
+                        group = null;
+                    };
+                    if (group == null) {
+                        const index = try elf_file.addThunk();
+                        elf_file.thunk(index).output_section_index = run.?;
+                        group = .{ .start = address, .thunk = index, .end = 0 };
+                    }
+                    atom_ptr.addExtra(.{ .thunk = group.?.thunk }, elf_file);
+                    try items.append(arena, item);
+                    // Before a symbol that marks the end of the code.
+                    group.?.end = items.items.len;
+                    continue;
+                },
+            }
+            if (run == null or item == .run) if (group) |g| {
+                try items.insert(arena, g.end, .{ .thunk = g.thunk });
+                group = null;
+            };
+            try items.append(arena, item);
+        }
+        if (group) |g| try items.insert(arena, g.end, .{ .thunk = g.thunk });
+        logical.items = items.items;
+    }
 }
 
 fn finishRun(l: *ScriptLayout, elf_file: *Elf, run: ?u32, run_start: ?u64) void {
@@ -1133,21 +1611,14 @@ fn makeSegments(l: *ScriptLayout, elf_file: *Elf) !void {
     const page_size = pageSize(elf_file);
     const shdrs = elf_file.sections.items(.shdr);
     l.segments.clearRetainingCapacity();
+    if (l.script.has_headers) return l.makeScriptSegments(elf_file);
     for (l.steps.items) |step| {
         const logical = switch (step) {
             .logical => |index| &l.logicals.items[index],
             else => continue,
         };
         if (!logical.takesSpace()) continue;
-
-        var content_end = logical.address;
-        for (logical.items) |item| switch (item) {
-            .run, .chunk => |shndx| {
-                const shdr = shdrs[shndx];
-                if (shdr.type != .NOBITS and shdr.size != 0) content_end = @max(content_end, shdr.addr + shdr.size);
-            },
-            else => {},
-        };
+        const content_end = contentEnd(shdrs, logical);
         const has_contents = content_end > logical.address;
         const flags: elf.PF = .{ .R = true, .W = logical.write, .X = logical.execute };
 
@@ -1161,9 +1632,11 @@ fn makeSegments(l: *ScriptLayout, elf_file: *Elf) !void {
                 last.end = logical.end;
                 if (has_contents) last.content_end = content_end;
                 last.ends_with_zerofill = !has_contents;
+                logical.segment = @intCast(l.segments.items.len - 1);
                 continue;
             }
         }
+        logical.segment = @intCast(l.segments.items.len);
         try l.segments.append(arena, .{
             .flags = flags,
             .address = logical.address,
@@ -1175,12 +1648,66 @@ fn makeSegments(l: *ScriptLayout, elf_file: *Elf) !void {
     }
 }
 
+/// The segments that `PHDRS` describes.
+fn makeScriptSegments(l: *ScriptLayout, elf_file: *Elf) !void {
+    const arena = l.arena.allocator();
+    const shdrs = elf_file.sections.items(.shdr);
+    for (l.logicals.items) |*logical| logical.segment = null;
+    for (l.script.headers, 0..) |header, i| {
+        if (header.type != pt_load) continue;
+        const h: u32 = @intCast(i);
+        if (header.file_header != header.program_headers)
+            return l.fail(elf_file, header.line, "{s} needs both FILEHDR and PHDRS or none of them", .{header.name});
+        var segment: ?Segment = null;
+        for (l.steps.items) |step| {
+            const logical = switch (step) {
+                .logical => |index| &l.logicals.items[index],
+                else => continue,
+            };
+            if (!logical.takesSpace() or mem.findScalar(u32, logical.headers, h) == null) continue;
+            const line = if (logical.source) |section| section.line else header.line;
+            if (logical.segment != null)
+                return l.fail(elf_file, line, "{s} is in more than one PT_LOAD segment", .{logical.name});
+            logical.segment = @intCast(l.segments.items.len);
+            const content_end = contentEnd(shdrs, logical);
+            if (segment == null) segment = .{
+                .flags = .{},
+                .address = logical.address,
+                .content_end = content_end,
+                .end = logical.end,
+                .load_delta = logical.load_delta,
+                .ends_with_zerofill = false,
+                .header = h,
+            };
+            const s = &segment.?;
+            if (l.final and logical.address < s.address)
+                return l.fail(elf_file, line, "{s} is in the segment {s} but has a lower address than the start of it", .{
+                    logical.name, header.name,
+                });
+            if (l.final and header.load_address == null and logical.load_delta != s.load_delta)
+                return l.fail(elf_file, line, "{s} is in the segment {s} but is loaded at another distance than the start of it", .{
+                    logical.name, header.name,
+                });
+            s.content_end = @max(s.content_end, content_end);
+            s.end = @max(s.end, logical.end);
+        }
+        if (segment) |s| try l.segments.append(arena, s);
+    }
+    if (!l.final) return;
+    for (l.logicals.items) |logical| {
+        if (!logical.takesSpace() or logical.segment != null) continue;
+        const line = if (logical.source) |section| section.line else 0;
+        return l.fail(elf_file, line, "{s} is in no PT_LOAD segment of PHDRS", .{logical.name});
+    }
+}
+
 fn checkOverlaps(l: *ScriptLayout, elf_file: *Elf) !void {
     const arena = l.arena.allocator();
     const Range = struct {
         start: u64,
         end: u64,
         name: []const u8,
+        overlay: u32,
 
         fn lessThan(_: void, a: @This(), b: @This()) bool {
             return a.start < b.start;
@@ -1200,13 +1727,17 @@ fn checkOverlaps(l: *ScriptLayout, elf_file: *Elf) !void {
                 .start = logical.address +% delta,
                 .end = logical.end +% delta,
                 .name = logical.name,
+                .overlay = if (loaded) 0 else if (logical.source) |section| section.overlay else 0,
             });
         }
         mem.sort(Range, ranges.items, {}, Range.lessThan);
+        var highest: usize = 0;
         for (ranges.items, 0..) |range, i| {
             if (i == 0) continue;
-            const before = ranges.items[i - 1];
+            const before = ranges.items[highest];
+            if (range.end > before.end) highest = i;
             if (range.start >= before.end) continue;
+            if (range.overlay != 0 and range.overlay == before.overlay) continue;
             return diags.failParse(l.path, "{s} at 0x{x} overlaps {s}, which ends at 0x{x}{s}", .{
                 range.name, range.start, before.name, before.end, if (loaded) " (load addresses)" else "",
             });
@@ -1219,6 +1750,7 @@ fn checkOverlaps(l: *ScriptLayout, elf_file: *Elf) !void {
 pub fn applySymbols(l: *ScriptLayout, elf_file: *Elf) !void {
     if (!l.script.has_sections) {
         l.final = true;
+        try l.evaluateRegions(elf_file);
         for (l.script.commands) |command| switch (command) {
             .assignment => |a| try l.assignSymbol(elf_file, a, false),
             .assertion => |a| try l.checkAssertion(elf_file, a),
@@ -1267,5 +1799,8 @@ const Path = std.Build.Cache.Path;
 const Elf = @import("../Elf.sig");
 const Expr = Script.Expr;
 const File = @import("file.sig").File;
+const Object = @import("Object.sig");
 const Script = @import("Script.sig");
+const ScriptFiles = @import("ScriptFiles.sig");
 const Symbol = @import("Symbol.sig");
+const Thunk = @import("Thunk.sig");

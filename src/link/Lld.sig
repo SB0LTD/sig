@@ -94,6 +94,7 @@ pub const Elf = struct {
     z_max_page_size: ?u64,
     rpath_list: []const []const u8,
     symbol_wrap_set: []const []const u8,
+    defsyms: []const []const u8,
     soname: ?[]const u8,
     allow_undefined_version: bool,
     enable_new_dtags: ?bool,
@@ -148,6 +149,7 @@ pub const Elf = struct {
             .z_max_page_size = options.z_max_page_size,
             .rpath_list = options.rpath_list,
             .symbol_wrap_set = options.symbol_wrap_set.keys(),
+            .defsyms = options.defsyms,
             .soname = options.soname,
             .allow_undefined_version = options.allow_undefined_version,
             .enable_new_dtags = options.enable_new_dtags,
@@ -1079,6 +1081,10 @@ fn elfLink(lld: *Lld, arena: Allocator) !void {
 
         for (elf.symbol_wrap_set) |symbol_name| {
             try argv.appendSlice(gpa, &.{ "-wrap", symbol_name });
+        }
+
+        for (elf.defsyms) |definition| {
+            try argv.append(gpa, try arena.print("--defsym={s}", .{definition}));
         }
 
         if (comp.config.link_libc) {

@@ -1493,6 +1493,8 @@ pub const CreateOptions = struct {
     framework_directories: []const Cache.Directory = &.{},
     rpath_list: []const []const u8 = &[0][]const u8{},
     symbol_wrap_set: std.array_hash_map.String(void) = .empty,
+    /// `symbol=expression`
+    linker_defsyms: []const []const u8 = &.{},
     c_source_files: []const CSourceFile = &.{},
     rc_source_files: []const RcSourceFile = &.{},
     manifest_file: ?[]const u8 = null,
@@ -2243,6 +2245,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             .lib_directories = options.lib_directories,
             .rpath_list = options.rpath_list,
             .symbol_wrap_set = options.symbol_wrap_set,
+            .defsyms = options.linker_defsyms,
             .repro = options.linker_repro orelse (options.root_mod.optimize_mode != .debug),
             .allow_shlib_undefined = options.linker_allow_shlib_undefined,
             .bind_global_refs_locally = options.linker_bind_global_refs_locally orelse false,
@@ -3574,6 +3577,7 @@ fn addNonIncrementalStuffToCacheManifest(comp: *Compilation, man: *Cache.Manifes
     const opts = comp.cache_use.whole.lf_open_opts;
 
     try man.addInputPathOptional(opts.linker_script, .{});
+    if (opts.linker_script) |path| try link.File.Elf.ScriptFiles.addInputs(man, comp.gpa, comp.io, path);
     try man.addInputPathOptional(opts.version_script, .{});
     man.hash.add(opts.allow_undefined_version);
     man.hash.addOptional(opts.enable_new_dtags);
@@ -3590,6 +3594,7 @@ fn addNonIncrementalStuffToCacheManifest(comp: *Compilation, man: *Cache.Manifes
     }
     man.hash.addListOfBytes(opts.rpath_list);
     man.hash.addListOfBytes(opts.symbol_wrap_set.keys());
+    man.hash.addListOfBytes(opts.defsyms);
     if (comp.config.link_libc) {
         LibCInstallation.addToHash(comp.libc_installation, &man.hash, target.abi);
         man.hash.addOptionalBytes(target.dynamic_linker.get());

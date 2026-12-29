@@ -25,6 +25,8 @@ print_map: bool = false,
 print_icf_sections: bool = false,
 compress_debug_sections: std.sig.CompressDebugSections = .none,
 linker_script: ?Path = null,
+/// `--defsym` as the text of a linker script.
+defsyms: []const u8 = "",
 /// Where a linker script with `SECTIONS` starts: at zero unless `--image-base` says something else.
 script_base: u64 = 0,
 version_script: ?Path = null,
@@ -50,6 +52,11 @@ pub fn init(arena: Allocator, comp: *Compilation, options: link.File.OpenOptions
         .Lib => comp.config.link_mode == .dynamic,
         .Obj => false,
     };
+    var defsyms: std.ArrayList(u8) = .empty;
+    for (options.defsyms) |definition| {
+        const equals = std.mem.findScalar(u8, definition, '=').?;
+        try defsyms.print(arena, "{s} = {s};\n", .{ definition[0..equals], definition[equals + 1 ..] });
+    }
     return .{
         .hash_style = options.hash_style,
         .sort_section = options.sort_section,
@@ -66,6 +73,7 @@ pub fn init(arena: Allocator, comp: *Compilation, options: link.File.OpenOptions
         .print_icf_sections = options.print_icf_sections,
         .compress_debug_sections = options.compress_debug_sections,
         .linker_script = options.linker_script,
+        .defsyms = defsyms.items,
         .script_base = options.image_base orelse 0,
         .version_script = options.version_script,
         .undefined_symbols = comp.force_undefined_symbols.keys(),
@@ -107,6 +115,8 @@ pub fn check(options: *const Options, elf_file: *Elf) error{AlreadyReported}!voi
         return diags.fail("-z common-page-size={d}: the value is not a power of two up to 1 GiB", .{size});
     if (elf_file.base.isObject() and options.linker_script != null)
         return diags.fail("a linker script cannot be applied to object file output", .{});
+    if (elf_file.base.isObject() and options.defsyms.len != 0)
+        return diags.fail("--defsym cannot be applied to object file output", .{});
     if (elf_file.base.isRelocatable()) return;
     if (options.nmagic and comp.config.link_mode == .dynamic)
         return diags.fail("--nmagic needs a static link: a dynamic linker cannot map segments that share a page", .{});
