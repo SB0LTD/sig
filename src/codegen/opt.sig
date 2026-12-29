@@ -1469,6 +1469,13 @@ pub const Build = struct {
                 .{ .loc = at.len, .off = b.ptr.size(), .ty = b.ptr },
             }));
         }
+        if (b.cg.arch == .arm) {
+            const at = Arm32.name_places;
+            return b.set(i, &try b.emitCall(.auto, id, none, &.{x}, &.{at.in}, 0, &.{
+                .{ .loc = at.ptr, .off = 0, .ty = b.ptr },
+                .{ .loc = at.len, .off = b.ptr.size(), .ty = b.ptr },
+            }));
+        }
         var locs: [1]u32 = undefined;
         const out = switch (b.cg.arch) {
             .x86_64 => X86.nameRegs(&locs),
