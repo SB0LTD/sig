@@ -3022,7 +3022,7 @@ const aarch64 = struct {
 
             switch (@as(macho.reloc_type_arm64, @fromBackingInt(@intCast(rel.r_type)))) {
                 .ARM64_RELOC_ADDEND => {
-                    addend = rel.r_symbolnum;
+                    addend = @as(i24, @bitCast(rel.r_symbolnum));
                     i += 1;
                     if (i >= relocs.len) {
                         try macho_file.reportParseError2(self.index, "{s},{s}: 0x{x}: unterminated ARM64_RELOC_ADDEND", .{
@@ -3032,7 +3032,7 @@ const aarch64 = struct {
                     }
                     rel = relocs[i];
                     switch (@as(macho.reloc_type_arm64, @fromBackingInt(@intCast(rel.r_type)))) {
-                        .ARM64_RELOC_PAGE21, .ARM64_RELOC_PAGEOFF12 => {},
+                        .ARM64_RELOC_PAGE21, .ARM64_RELOC_PAGEOFF12, .ARM64_RELOC_BRANCH26 => {},
                         else => |x| {
                             try macho_file.reportParseError2(
                                 self.index,
