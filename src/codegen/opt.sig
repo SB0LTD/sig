@@ -1573,9 +1573,25 @@ pub const Build = struct {
             .m68k => |x| try x.convention(b, info, more, call_, out),
             .bpf => |x| if (more.len != 0) return no("variable arguments") else try x.convention(b, info, out),
         }
+        // An f80 that C has no type for is a structure, whose last bytes begin a register.
+        if (b.f.big and info.cc != .auto) {
+            if (b.isPair80(.fromInterned(info.return_type))) if (out.ret == .value) {
+                out.ret.value.pieces.left = true;
+            };
+            const own = info.param_types.get(&b.cg.pt.zcu.intern_pool);
+            for (own, out.args[0..own.len]) |t, *x| if (x.*) |*y| if (b.isPair80(.fromInterned(t))) {
+                y.pieces.left = true;
+            };
+            for (more, out.args[own.len..][0..more.len]) |t, *x| if (x.*) |*y| if (b.isPair80(t)) {
+                y.pieces.left = true;
+            };
+        }
         if (info.cc == .auto and b.cg.pt.zcu.comp.config.any_error_tracing) {
             out.trace = b.cg.trace orelse return no("error return trace");
         }
+    }
+    fn isPair80(b: *Build, ty: Type) bool {
+        return ty.isRuntimeFloat() and ty.floatBits(b.cg.target) == 80 and std.sig.target.compilerRtFloatAbi(b.cg.target, 80) == .soft;
     }
     /// The one piece is a general register that holds the whole value.
     fn oneWord(b: *Build, ty: Type, ps: *const Pieces) bool {
