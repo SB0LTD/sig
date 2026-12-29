@@ -53,6 +53,9 @@ comptime {
     } else if (compiler_rt.want_sparc32_abi) {
         symbol(&__fixtfsi, "_Q_qtoi");
         symbol(&__fixtfdi, "_Q_qtoll");
+        // What the compiler itself calls.
+        symbol(&__fixtfsi, "__fixtfsi");
+        symbol(&__fixtfdi, "__fixtfdi");
     } else {
         symbol(&__fixtfsi, "__fixtfsi");
         symbol(&__fixtfdi, "__fixtfdi");
@@ -319,6 +322,9 @@ comptime {
     } else if (compiler_rt.want_sparc32_abi) {
         symbol(&__fixunstfsi, "_Q_qtou");
         symbol(&__fixunstfdi, "_Q_qtoull");
+        // What the compiler itself calls.
+        symbol(&__fixunstfsi, "__fixunstfsi");
+        symbol(&__fixunstfdi, "__fixunstfdi");
     } else {
         symbol(&__fixunstfsi, "__fixunstfsi");
         symbol(&__fixunstfdi, "__fixunstfdi");

@@ -1,4 +1,4 @@
-//! Finished machine code of a function for SPARC V9, and what the linker has to know about it.
+//! Finished machine code of a function for SPARC, and what the linker has to know about it.
 
 const std = @import("std");
 const elf = std.elf;
@@ -20,6 +20,8 @@ frame: []const Unwind,
 names: []const u8,
 /// Nobody knows its frame: callers end there.
 naked: bool,
+/// Registers and addresses of 32 bits.
+small: bool,
 
 /// Without the optimizer's module nothing is ever put there.
 const Unwind = if (Zcu.have_optimizer) @import("sig_opt").sparc64.Unwind else noreturn;
@@ -98,9 +100,9 @@ fn unwinding(mir: *const Mir, d: *Dwarf2.WipFunc) link.Error!void {
             // The caller's out registers are the in registers here; what it had in its own local
             // and in registers is where its stack pointer shows, once the windows are in memory.
             .window => {
-                try d.genCfa(x.at, .{ .def_cfa = .{ .reg = Dwarf2.sparc64.fp, .off = Dwarf2.sparc64.bias } });
+                try d.genCfa(x.at, .{ .def_cfa = .{ .reg = Dwarf2.sparc64.fp, .off = if (mir.small) 0 else Dwarf2.sparc64.bias } });
                 try d.genCfa(x.at, .{ .register = .{ Dwarf2.sparc64.o7, 31 } });
-                for (16..32) |n| try d.genCfa(x.at, .{ .offset = .{ .reg = @intCast(n), .off = @as(i64, @intCast(n - 16)) * 8 } });
+                for (16..32) |n| try d.genCfa(x.at, .{ .offset = .{ .reg = @intCast(n), .off = @as(i64, @intCast(n - 16)) * @as(i64, if (mir.small) 4 else 8) } });
             },
         }
     }

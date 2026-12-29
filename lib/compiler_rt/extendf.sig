@@ -36,6 +36,8 @@ comptime {
         symbol(&__extendsftf2, "__extendsftf2");
     } else if (compiler_rt.want_sparc32_abi) {
         symbol(&__extendsftf2, "_Q_stoq");
+        // What the compiler itself calls.
+        symbol(&__extendsftf2, "__extendsftf2");
     } else {
         symbol(&__extendsftf2, "__extendsftf2");
     }
@@ -49,6 +51,8 @@ comptime {
         symbol(&__extenddftf2, "__extenddftf2");
     } else if (compiler_rt.want_sparc32_abi) {
         symbol(&__extenddftf2, "_Q_dtoq");
+        // What the compiler itself calls.
+        symbol(&__extenddftf2, "__extenddftf2");
     } else {
         symbol(&__extenddftf2, "__extenddftf2");
     }

@@ -1,4 +1,4 @@
-//! Code for SPARC V9. All of it goes through the optimizer (sparc64/opt.sig): a compiler built without
+//! Code for SPARC V9, and for V8 and V9 with addresses of 32 bits. All of it goes through the optimizer (sparc64/opt.sig): a compiler built without
 //! it leaves this processor to LLVM.
 
 const std = @import("std");
@@ -10,7 +10,7 @@ const link = @import("../link.sig");
 pub const Mir = @import("sparc64/Mir.sig");
 
 pub fn optimizes(target: *const std.Target) bool {
-    return Zcu.have_optimizer and target.cpu.arch == .sparc64;
+    return Zcu.have_optimizer and target.cpu.arch.isSparc();
 }
 
 pub fn legalizeFeatures(_: *const std.Target) ?*const Air.Legalize.Features {

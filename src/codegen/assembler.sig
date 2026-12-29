@@ -63,6 +63,7 @@ pub fn targetOf(target: *const std.Target) ?lib.Target {
             .powerpc => .powerpc,
             .powerpcle => .powerpcle,
             .sparc64 => .sparc64,
+            .sparc => .sparc,
             .avr => .avr,
             .m68k => .m68k,
             else => return null,
@@ -74,6 +75,7 @@ pub fn targetOf(target: *const std.Target) ?lib.Target {
             else => return null,
         },
         .thumb = if (!target.cpu.arch.isArm() or target.cpu.hasAny(.arm, &.{ .v7, .thumb2 })) .all else if (target.cpu.has(.arm, .v8m)) .v8m_base else .v6,
+        .v8plus = target.cpu.arch == .sparc and target.cpu.has(.sparc, .v9),
         .release6 = target.cpu.arch.isMipsR6() or target.cpu.hasAny(.mips, &.{ .mips32r6, .mips64r6 }),
     };
 }

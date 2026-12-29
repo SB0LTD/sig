@@ -5029,7 +5029,8 @@ pub fn callconvSupported(zcu: *Zcu, cc: std.lang.CallingConvention) union(enum) 
         .stage2_sparc64 => {
             dev.check(.sparc64_backend);
             break :ok switch (cc) {
-                .sparc64_sysv => |opts| opts.incoming_stack_alignment == null,
+                .sparc64_sysv => |opts| target.cpu.arch == .sparc64 and opts.incoming_stack_alignment == null,
+                .sparc_sysv => |opts| target.cpu.arch == .sparc and opts.incoming_stack_alignment == null,
                 .naked => true,
                 else => false,
             };

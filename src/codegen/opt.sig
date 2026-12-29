@@ -101,6 +101,9 @@ pub const Ctx = struct {
         loose_float: bool = true,
         /// A load or store has to be at a multiple of its size: others are done in parts.
         strict: bool = false,
+        /// No instruction changes memory in one step that others see, but for one that takes a
+        /// lock: compiler_rt's functions do it, and store what they protect as well.
+        locks: bool = false,
         /// The processor has an older way of generating code that knows f16 better: such
         /// functions are left to it.
         half: bool = false,
@@ -443,7 +446,8 @@ fn speaks(cg: *const Ctx, cc: std.lang.CallingConvention.Tag) bool {
         .mips64_n64 => cg.arch == .mips and cg.target.cpu.arch.isMips64(),
         .powerpc64_elf_v2 => cg.arch == .ppc and cg.arch.ppc.long,
         .powerpc_sysv => cg.arch == .ppc and !cg.arch.ppc.long,
-        .sparc64_sysv => cg.arch == .sparc64,
+        .sparc64_sysv => cg.arch == .sparc64 and cg.arch.sparc64.model == .v9,
+        .sparc_sysv => cg.arch == .sparc64 and cg.arch.sparc64.model != .v9,
         .avr_gnu, .avr_signal, .avr_interrupt => cg.arch == .avr,
         .m68k_gnu, .m68k_sysv, .m68k_rtd => cg.arch == .m68k,
         .wasm_mvp => cg.arch == .wasm,
@@ -1631,7 +1635,7 @@ pub const Build = struct {
                         continue;
                     }
                     // Whole registers there.
-                    if (extend and fl.n == 1 and (b.cg.arch == .bpf or b.cg.arch == .s390x or b.cg.arch == .sparc64 or (b.cg.arch == .ppc and b.ptr == .i64)) and t.size() < 8 and !t.isSse()) o.* = try b.resize(v, t, b.num(ty).signed, .i64);
+                    if (extend and fl.n == 1 and (b.cg.arch == .bpf or b.cg.arch == .s390x or ((b.cg.arch == .sparc64 or b.cg.arch == .ppc) and b.ptr == .i64)) and t.size() < 8 and !t.isSse()) o.* = try b.resize(v, t, b.num(ty).signed, .i64);
                 }
                 return;
             }
@@ -1747,7 +1751,7 @@ pub const Build = struct {
             .s390x => Z.library(locs),
             .mips => |x| x.library(locs),
             .ppc => Ppc.library(b.cg.target, locs),
-            .sparc64 => Sparc.library(locs),
+            .sparc64 => Sparc.library(b.cg.target, locs),
             .avr => Avr.library(locs),
             .wasm => Wasm.library(locs),
         };
@@ -2827,6 +2831,12 @@ pub const Build = struct {
         if (m.by_ref) p = try b.load(b.ptr, p, 0);
         // Big-endian: a number fills its place, so it is at the end; others may be at the start.
         const end: i64 = if (b.f.big and !m.by_ref and size < w and !m.pieces.left) @intCast(w - size) else 0;
+        // It may be where a value of its type is nowhere else.
+        const loose_ = kind == .pointer and b.cg.can.strict and !m.by_ref and al > b.cg.va_list.?.max_align;
+        if (loose_) b.near = b.cg.va_list.?.max_align;
+        defer if (loose_) {
+            b.near = 0;
+        };
         const x = try b.read(pty, p, end, false);
         if (!narrow) return b.set(i, x);
         if (b.oddFloat(ty) or b.oddFloat(pty)) return b.set(i, try b.floatResize(ty, pty, x));
@@ -3807,6 +3817,44 @@ pub const Build = struct {
         const cc = b.cg.target.cCallingConvention() orelse return no("calling convention of the library");
         return b.library(name, cc, ret, types, args);
     }
+    /// The instruction `x`, which others see as one step, or what the library has for it.
+    fn step1(b: *Build, x: ir.Inst) Error!V {
+        const n = x.ty.size();
+        // Larger ones go to the library anyway: `ir.Halves`.
+        if (!b.cg.can.locks or n > b.ptr.size()) return b.add(x);
+        const ty: Type = switch (n) {
+            1 => .u8,
+            2 => .u16,
+            else => .u32,
+        };
+        const p = [1]V{x.a};
+        const v = [1]V{x.c};
+        const order = [1]V{try b.con(.i32, strongest)};
+        switch (x.op) {
+            .store => {
+                _ = try b.atomLibrary(sized("__atomic_store_", n), .void, &.{ .ptr_usize, ty, .i32 }, &.{ &p, &v, &order });
+                return none;
+            },
+            .swap => return (try b.atomLibrary(sized("__atomic_exchange_", n), ty, &.{ .ptr_usize, ty, .i32 }, &.{ &p, &v, &order }))[0],
+            .fetchadd => return (try b.atomLibrary(sized("__atomic_fetch_add_", n), ty, &.{ .ptr_usize, ty, .i32 }, &.{ &p, &v, &order }))[0],
+            .cas => {
+                const at = [1]V{try b.slotAddr(try b.slotFor(n, .@"8"))};
+                try b.store(x.ty, at[0], 0, x.c);
+                const new = [1]V{x.b};
+                _ = try b.atomLibrary(sized("__atomic_compare_exchange_", n), .i32, &.{ .ptr_usize, .ptr_usize, ty, .i32, .i32 }, &.{ &p, &at, &new, &order, &order });
+                // What was expected, or what was there instead.
+                return b.load(x.ty, at[0], 0);
+            },
+            else => return no("atomic operation"),
+        }
+    }
+    fn sized(comptime what: []const u8, n: u32) []const u8 {
+        return switch (n) {
+            1 => what ++ "1",
+            2 => what ++ "2",
+            else => what ++ "4",
+        };
+    }
     /// The number the library has for `seq_cst`.
     const strongest = 5;
     /// What was at `p`; it is `new` now if that was `want`.
@@ -3901,7 +3949,7 @@ pub const Build = struct {
         }
         const ordered = order == .release or order == .seq_cst or b.inHalves(t);
         if (ordered) try b.fence(false);
-        _ = try b.add(.{ .op = .store, .ty = t, .a = p, .c = x, .flags = .{ .@"volatile" = true, .ordered = ordered } });
+        _ = try b.step1(.{ .op = .store, .ty = t, .a = p, .c = x, .flags = .{ .@"volatile" = true, .ordered = ordered } });
     }
     /// Two loads or stores, unless it is said that nobody may see one without the other.
     fn inHalves(b: *Build, t: Ty) bool {
@@ -3941,12 +3989,12 @@ pub const Build = struct {
                 return b.set(i, &.{try b.rebit(was, t, vt)});
             }
         }
-        if (op == .Xchg) return b.set(i, &.{try b.rebit(try b.add(.{ .op = .swap, .ty = t, .a = p, .c = try b.rebit(x, vt, t), .flags = flags }), t, vt)});
+        if (op == .Xchg) return b.set(i, &.{try b.rebit(try b.step1(.{ .op = .swap, .ty = t, .a = p, .c = try b.rebit(x, vt, t), .flags = flags }), t, vt)});
         const n = b.num(ty);
         const lib = b.oddFloat(ty);
         if (!vt.isFloat() and !lib and n.bits == t.bits() and (op == .Add or op == .Sub)) {
             const y = if (op == .Add) x else try b.un(.neg, t, x);
-            return b.set(i, &.{try b.add(.{ .op = .fetchadd, .ty = t, .a = p, .c = y, .flags = flags })});
+            return b.set(i, &.{try b.step1(.{ .op = .fetchadd, .ty = t, .a = p, .c = y, .flags = flags })});
         }
         // Again until nobody was in between.
         const s = try b.slotFor(t.size(), .@"8");
@@ -3978,7 +4026,7 @@ pub const Build = struct {
         const was = if (b.watched)
             (try b.atomWatched(.compare_exchange_val, t.size(), p, &.{ &.{old}, &.{next} }, &.{ e.ordering(), failing(e.ordering()) }))[0]
         else
-            try b.add(.{ .op = .cas, .ty = t, .a = p, .b = next, .c = old, .flags = flags });
+            try b.step1(.{ .op = .cas, .ty = t, .a = p, .b = next, .c = old, .flags = flags });
         try b.store(t, try b.slotAddr(s), 0, was);
         try b.branch(try b.cmp(.eq, t, was, old), end, head, 2);
         b.enter(end);
@@ -4002,7 +4050,7 @@ pub const Build = struct {
         const was = if (b.watched)
             (try b.atomWatched(.compare_exchange_val, t.size(), try b.get1(e.ptr), &.{ &.{want}, &.{new} }, &.{ e.successOrder(), e.failureOrder() }))[0]
         else
-            try b.add(.{ .op = .cas, .ty = t, .a = try b.get1(e.ptr), .b = new, .c = want, .flags = .{ .ordered = strict(e.successOrder()) or strict(e.failureOrder()) } });
+            try b.step1(.{ .op = .cas, .ty = t, .a = try b.get1(e.ptr), .b = new, .c = want, .flags = .{ .ordered = strict(e.successOrder()) or strict(e.failureOrder()) } });
         const failed = try b.cmp(.ne, t, was, want);
         if (d.ty.optionalReprIsPayload(b.cg.pt.zcu)) return b.set(i, &.{try b.sel(t, failed, was, try b.con(t, 0))});
         try b.set(i, &.{ try b.rebit(was, t, vt), failed });
