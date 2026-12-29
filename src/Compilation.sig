@@ -5408,18 +5408,95 @@ fn reportRetryableWin32ResourceError(
     }
 }
 
+/// Whether this compiler was built with what C without Clang needs: zpm's optimizer (module
+/// `sig_opt`) and assembler (module `sig_asm`).
+const have_cfront = Zcu.have_optimizer and @hasDecl(build_options, "have_assembler") and build_options.have_assembler;
+
+/// One C or assembly file, in this process. `args`: the source and Clang's options.
+fn compileWithoutClang(
+    comp: *Compilation,
+    arena: Allocator,
+    c_object: *CObject,
+    ext: FileExt,
+    args: []const []const u8,
+) error{ OutOfMemory, AlreadyReported }!void {
+    if (!have_cfront) unreachable;
+    const cfront = @import("cfront/cfront.sig");
+    const gpa = comp.gpa;
+    const mod = c_object.src.owner;
+    // This one has no runtime for either; `full` traps too.
+    if (mod.sanitize_thread) return comp.failCObj(c_object, "-fsanitize-thread needs Clang for C files", .{});
+    if (mod.fuzz) return comp.failCObj(c_object, "-ffuzz needs Clang for C files", .{});
+    // In front, so that the flags of the file can switch it off.
+    const undefined_traps: []const []const u8 = if (mod.sanitize_c != .off) &.{"-fsanitize=undefined"} else &.{};
+    var job: cfront.Job = .{
+        .gpa = gpa,
+        .arena = arena,
+        .io = comp.io,
+        .environ_map = comp.environ_map,
+        .target = &mod.resolved_target.result,
+        .lib_dir = comp.dirs.sig_lib.path orelse "",
+        .language = switch (ext) {
+            .c => .c,
+            .assembly => .assembly,
+            .assembly_with_cpp => .assembly_with_cpp,
+            else => return comp.failCObj(c_object, "'{t}' files need Clang", .{ext}),
+        },
+        .args = try std.mem.concat(arena, []const u8, &.{ undefined_traps, args }),
+    };
+    const failed = if (cfront.compile(&job)) |_| false else |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+        error.Failed => true,
+    };
+    if (comp.clang_passthrough_mode) {
+        for (job.messages.items) |m| {
+            if (m.line != 0) std.debug.print("{s}:{d}:{d}: ", .{ m.path, m.line, m.column });
+            std.debug.print("{t}: {s}\n", .{ m.kind, m.text });
+        }
+        if (failed) std.process.exit(1);
+        switch (comp.clang_preprocessor_mode) {
+            .stdout, .version => std.process.exit(0),
+            else => return,
+        }
+    }
+    if (!failed) return;
+
+    const bundle = make: {
+        const made = try gpa.create(CObject.Diag.Bundle);
+        made.* = .{};
+        errdefer made.destroy(gpa);
+        const diags = try gpa.alloc(CObject.Diag, job.messages.items.len);
+        @memset(diags, .{});
+        made.diags = diags;
+        for (diags, job.messages.items, 1..) |*to, m, file| {
+            // Clang's numbers.
+            to.level = switch (m.kind) {
+                .note => 1,
+                .warning => 2,
+                .@"error" => 3,
+            };
+            to.msg = try gpa.dupe(u8, m.text);
+            try made.file_names.ensureUnusedCapacity(gpa, 1);
+            made.file_names.putAssumeCapacity(@intCast(file), try gpa.dupe(u8, if (m.path.len != 0) m.path else c_object.src.src_path));
+            to.src_loc = .{ .file = @intCast(file), .line = m.line, .column = m.column };
+        }
+        break :make made;
+    };
+    return comp.failCObjWithOwnedDiagBundle(c_object, bundle);
+}
+
 fn updateCObject(
     comp: *Compilation,
     c_object: *CObject,
     c_obj_prog_node: std.Progress.Node,
 ) (Allocator.Error || Io.Cancelable || error{AlreadyReported})!void {
-    if (comp.config.c_frontend == .aro) {
-        return comp.failCObj(c_object, "aro does not support compiling C objects yet", .{});
-    }
-    if (!build_options.have_llvm) {
+    const without_clang = comp.config.c_frontend == .aro;
+    if (without_clang) {
+        if (!have_cfront) return comp.failCObj(c_object, "this compiler was built without its own C compiler (zpm's optimizer and assembler)", .{});
+    } else if (!build_options.have_llvm) {
         return comp.failCObj(c_object, "clang not available: compiler built without LLVM extensions", .{});
     }
-    const self_exe_path = comp.self_exe_path orelse
+    const self_exe_path = comp.self_exe_path orelse if (without_clang) "sig" else
         return comp.failCObj(c_object, "clang compilation disabled", .{});
 
     const tracy_trace = trace(@src());
@@ -5442,6 +5519,7 @@ fn updateCObject(
     var man = comp.obtainCObjectCacheManifest(c_object.src.owner);
     defer man.deinit();
 
+    man.hash.add(comp.config.c_frontend);
     man.hash.add(comp.clang_preprocessor_mode);
     man.hash.addOptionalBytes(comp.emit_asm);
     man.hash.addOptionalBytes(comp.emit_llvm_ir);
@@ -5525,7 +5603,7 @@ fn updateCObject(
         // that we could "tail call" clang by doing an execve, and any use of
         // the caching system would actually be problematic since the user is
         // presumably doing their own caching by using dep file flags.
-        if (std.process.can_replace and direct_o and
+        if (std.process.can_replace and direct_o and !without_clang and
             comp.disable_c_depfile and comp.clang_passthrough_mode)
         {
             try comp.addCCArgs(arena, &argv, ext, null, c_object.src.owner);
@@ -5575,7 +5653,7 @@ fn updateCObject(
         };
         defer zig_cache_tmp_dir.close(io);
 
-        const out_diag_path = if (comp.clang_passthrough_mode or !ext.clangSupportsDiagnostics())
+        const out_diag_path = if (comp.clang_passthrough_mode or without_clang or !ext.clangSupportsDiagnostics())
             null
         else
             try arena.print("{s}.diag", .{out_obj_path});
@@ -5621,7 +5699,10 @@ fn updateCObject(
             error.FileNotFound => {}, // the file wasn't created due to an error we reported
             else => log.warn("failed to delete {q}: {t}", .{ dep_file_path, err }),
         };
-        if (std.process.can_spawn) {
+        if (without_clang) {
+            // The first two are this program and `clang`.
+            try comp.compileWithoutClang(arena, c_object, ext, argv.items[2..]);
+        } else if (std.process.can_spawn) {
             var diags: EvalZigLlvmProcessDiagnostics = undefined;
             const result = comp.evalZigLlvmProcess(arena, &diags, argv.items) catch |err| switch (err) {
                 else => |e| return e,
