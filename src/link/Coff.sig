@@ -21,11 +21,15 @@ const Value = @import("../Value.sig");
 const Zcu = @import("../Zcu.sig");
 const ModuleDefinition = @import("../libs/mingw/def.sig").ModuleDefinition;
 const implib = @import("../libs/mingw/implib.sig");
+const Image = @import("Coff/Image.sig");
 const Path = std.Build.Cache.Path;
 const Alignment = MappedFile.Alignment;
 
 base: link.File,
 options: link.File.OpenOptions,
+/// Makes the image from an object file and the inputs. This file then only produces that object file,
+/// at the place of the image. Null for images that change in place, and for objects and archives.
+image: ?*Image,
 mf: MappedFile,
 nodes: std.MultiArrayList(Node),
 members: std.ArrayList(Member),
@@ -834,16 +838,21 @@ pub const String = enum(u32) {
 pub const Section = struct {
     si: Symbol.Index,
     relocation_table_ni: MappedFile.Node.Index.Optional,
+    /// Without the record that holds the number when it does not fit in the section's header.
+    relocation_count: u32,
 
-    pub const RelocationIndex = enum(u16) {
+    /// From this number of relocations on, the first record of the table holds the number.
+    pub const relocation_overflow = 0xffff;
+
+    pub const RelocationIndex = enum(u32) {
         none,
         _,
 
-        pub fn wrap(i: ?u16) RelocationIndex {
+        pub fn wrap(i: ?u32) RelocationIndex {
             return @fromBackingInt(@intCast((i orelse return .none) + 1));
         }
 
-        pub fn unwrap(sri: RelocationIndex) ?u16 {
+        pub fn unwrap(sri: RelocationIndex) ?u32 {
             return switch (sri) {
                 .none => null,
                 _ => @backingInt(sri) - 1,
@@ -856,8 +865,10 @@ pub const Section = struct {
             sn: Symbol.SectionNumber,
         ) ?*align(2) std.coff.Relocation {
             if (sri == .none) return null;
-            const table_slice = sn.section(coff).relocation_table_ni.unwrap().?.slice(&coff.mf);
-            return @ptrCast(@alignCast(&table_slice[@as(u32, sri.unwrap().?) * std.coff.Relocation.sizeOf()]));
+            const section = sn.section(coff);
+            const table_slice = section.relocation_table_ni.unwrap().?.slice(&coff.mf);
+            const record = sri.unwrap().? + @intFromBool(section.relocation_count >= relocation_overflow);
+            return @ptrCast(@alignCast(&table_slice[@as(usize, record) * std.coff.Relocation.sizeOf()]));
         }
     };
 };
@@ -1168,11 +1179,6 @@ pub const Reloc = extern struct {
     offset: u64,
     addend: i64,
     type: Reloc.Type,
-    sri: Section.RelocationIndex,
-    prev: Reloc.Index,
-    next: Reloc.Index,
-    loc: Symbol.Index,
-    target: Symbol.Index,
     flags: bitpack struct(u8) {
         /// Indicates the addend is not known and should be recovered from the location itself.
         /// COFF relocation tables don't encode the addend, only the location.
@@ -1183,6 +1189,11 @@ pub const Reloc = extern struct {
         free: bool,
         _: u6 = 0,
     },
+    sri: Section.RelocationIndex,
+    prev: Reloc.Index,
+    next: Reloc.Index,
+    loc: Symbol.Index,
+    target: Symbol.Index,
 
     pub const Type = extern union {
         AMD64: std.coff.IMAGE.REL.AMD64,
@@ -1707,6 +1718,10 @@ fn create(
 
     const io = comp.io;
 
+    const makes_image = Image.wants(comp, &options);
+    if (!makes_image and options.module_definition_file != null)
+        return error.ModuleDefinitionFileWithIncrementalLink;
+
     const coff = try arena.create(Coff);
     coff.* = .{
         .base = .{
@@ -1723,6 +1738,7 @@ fn create(
             .stack_size = 0,
         },
         .options = options,
+        .image = if (makes_image) try .create(arena, comp.gpa) else null,
         .mf = .init,
         .nodes = .empty,
         .members = .empty,
@@ -1818,7 +1834,7 @@ fn create(
         major_subsystem_version,
         minor_subsystem_version,
         magic,
-        if (options.subsystem) |s| switch (s) {
+        if (coff.image != null) .WINDOWS_CUI else if (options.subsystem) |s| switch (s) {
             .console => .WINDOWS_CUI,
             .windows => .WINDOWS_GUI,
             else => return error.UnsupportedCOFFSubsystem,
@@ -1832,6 +1848,7 @@ fn create(
 
 pub fn deinit(coff: *Coff) void {
     const gpa = coff.base.comp.gpa;
+    if (coff.image) |image| image.deinit();
     coff.mf.deinit(gpa);
     coff.nodes.deinit(gpa);
     coff.pending_members.deinit(gpa);
@@ -1868,7 +1885,9 @@ pub fn deinit(coff: *Coff) void {
     coff.* = undefined;
 }
 
+/// Whether this file writes an image itself, not an object or archive.
 fn isImage(coff: *const Coff) bool {
+    if (coff.image != null) return false;
     const comp = coff.base.comp;
     return switch (comp.config.output_mode) {
         .Exe => true,
@@ -2059,13 +2078,14 @@ fn initHeaders(
             .number_of_symbols = 0,
             .size_of_optional_header = optional_header_size + data_directories_size,
             .flags = .{
-                // Windows does not load ARM64 programs that cannot move: `flushBaseRelocs`.
-                .RELOCS_STRIPPED = is_image and machine != .ARM64,
+                // Windows does not load ARM64 programs that cannot move, and puts 32-bit DLLs where
+                // there is room: `flushBaseRelocs`.
+                .RELOCS_STRIPPED = is_image and machine != .ARM64 and machine != .I386,
                 .EXECUTABLE_IMAGE = is_image,
                 .DEBUG_STRIPPED = true,
                 .@"32BIT_MACHINE" = magic == .PE32,
                 .LARGE_ADDRESS_AWARE = magic == .@"PE32+",
-                .DLL = comp.config.output_mode == .Lib and comp.config.link_mode == .dynamic,
+                .DLL = is_image and comp.config.output_mode == .Lib and comp.config.link_mode == .dynamic,
             },
         };
         if (target_endian != native_endian) std.mem.byteSwap(std.coff.Header, coff_header);
@@ -2093,7 +2113,9 @@ fn initHeaders(
                         .base_of_code = 0,
                     },
                     .base_of_data = 0,
-                    .image_base = switch (coff.base.comp.config.output_mode) {
+                    .image_base = if (coff.options.image_base) |image_base|
+                        std.math.cast(u32, image_base) orelse return error.ImageBaseTooLarge
+                    else switch (coff.base.comp.config.output_mode) {
                         .Exe => 0x400000,
                         .Lib => switch (coff.base.comp.config.link_mode) {
                             .static => 0,
@@ -2122,7 +2144,10 @@ fn initHeaders(
                         .TERMINAL_SERVER_AWARE = true,
                         .NX_COMPAT = true,
                     },
-                    .size_of_stack_reserve = default_size_of_stack_reserve,
+                    .size_of_stack_reserve = std.math.cast(
+                        @FieldType(@TypeOf(optional_header.*), "size_of_stack_reserve"),
+                        coff.options.stack_size orelse default_size_of_stack_reserve,
+                    ) orelse return error.StackSizeTooLarge,
                     .size_of_stack_commit = default_size_of_stack_commit,
                     .size_of_heap_reserve = default_size_of_heap_reserve,
                     .size_of_heap_commit = default_size_of_heap_commit,
@@ -2144,7 +2169,7 @@ fn initHeaders(
                         .address_of_entry_point = 0,
                         .base_of_code = 0,
                     },
-                    .image_base = switch (coff.base.comp.config.output_mode) {
+                    .image_base = coff.options.image_base orelse switch (coff.base.comp.config.output_mode) {
                         .Exe => 0x140000000,
                         .Lib => switch (coff.base.comp.config.link_mode) {
                             .static => 0,
@@ -2171,7 +2196,10 @@ fn initHeaders(
                         .TERMINAL_SERVER_AWARE = true,
                         .NX_COMPAT = true,
                     },
-                    .size_of_stack_reserve = default_size_of_stack_reserve,
+                    .size_of_stack_reserve = std.math.cast(
+                        @FieldType(@TypeOf(optional_header.*), "size_of_stack_reserve"),
+                        coff.options.stack_size orelse default_size_of_stack_reserve,
+                    ) orelse return error.StackSizeTooLarge,
                     .size_of_stack_commit = default_size_of_stack_commit,
                     .size_of_heap_reserve = default_size_of_heap_reserve,
                     .size_of_heap_commit = default_size_of_heap_commit,
@@ -2209,7 +2237,9 @@ fn initHeaders(
 
     if (!is_image) {
         // TODO: These two nodes could be inside one movable node?
+        const has_features = machine == .I386;
         coff.symbol_table.ni = try coff_parent_ni.addHeaderChildAfter(gpa, &coff.mf, .wrap(section_table_ni), .{
+            .size = if (has_features) std.coff.Symbol.sizeOf() else 0,
             .alignment = .@"2",
             .moved = true,
         });
@@ -2221,6 +2251,18 @@ fn initHeaders(
         });
         coff.nodes.appendAssumeCapacity(.string_table);
         coff.targetStore(coff.symbolTableStringLenPtr(), @sizeOf(u32));
+
+        if (has_features) {
+            // Bit 0: every handler of exceptions is listed in `.sxdata`. This code has none.
+            // Without it the linkers of Windows refuse the object in images with /SAFESEH.
+            const entry = coff.symbolTableEntryStoragePtr(0);
+            entry.* = @splat(0);
+            @memcpy(entry[0..8], "@feat.00");
+            std.mem.writeInt(u32, entry[8..12], 1, .little);
+            std.mem.writeInt(i16, entry[12..14], @backingInt(std.coff.SectionNumber.ABSOLUTE), .little);
+            entry[16] = @backingInt(std.coff.StorageClass.STATIC);
+            coff.targetStore(&coff.headerPtr().number_of_symbols, 1);
+        }
     }
 
     try coff.symbols.ensureTotalCapacity(gpa, Symbol.Index.known_count);
@@ -3107,6 +3149,16 @@ pub fn navSymbol(coff: *Coff, nav_index: InternPool.Nav.Index) link.Error!link.F
             if (is_function) .fromInterned(nav.resolved.?.type) else null,
         );
         defer coff.base.comp.gpa.free(name);
+        if (@"extern".is_dll_import and !coff.isImage()) {
+            // In an object file the slot with the address has a name of its own.
+            const slot_name = try zcu.gpa.print(imp_prefix ++ "{s}", .{name});
+            defer zcu.gpa.free(slot_name);
+            return @bitCast(try coff.globalSymbol(.{
+                .name = slot_name,
+                .lib_name = @"extern".lib_name.toSlice(ip),
+                .type = .data,
+            }));
+        }
         return @bitCast(try coff.globalSymbol(.{
             .name = name,
             .lib_name = @"extern".lib_name.toSlice(ip),
@@ -3342,7 +3394,7 @@ fn flushSymbolTableEntry(coff: *Coff, index: u32) !void {
                 };
             } else blk: switch (coff.getNode(sym.ni.unwrap().?)) {
                 .image_section => .{
-                    try coff.getOrPutSymbolName(.{ .slice = &sym.section_number.header(coff).name }),
+                    try coff.getOrPutSymbolName(.{ .string = sym.section_number.name(coff) }),
                     1,
                     .NULL,
                 },
@@ -3570,6 +3622,7 @@ fn addSection(coff: *Coff, name: String, flags: std.coff.SectionHeader.Flags) !S
     coff.section_table.putAssumeCapacity(name, .{
         .si = si,
         .relocation_table_ni = .none,
+        .relocation_count = 0,
     });
     coff.nodes.appendAssumeCapacity(.{ .image_section = si });
     const section_table = coff.sectionTableSlice();
@@ -3618,7 +3671,17 @@ fn addSection(coff: *Coff, name: String, flags: std.coff.SectionHeader.Flags) !S
             ),
         }
     } else {
-        (try coff.getOrPutSymbolName(.{ .string = name })).store(coff, &section.name);
+        const symbol_name = try coff.getOrPutSymbolName(.{ .string = name });
+        // The file may have moved in memory.
+        const field = &coff.sectionTableSlice()[section_index].name;
+        switch (symbol_name) {
+            .short => |short| field.* = short,
+            .long => |offset| {
+                field.* = @splat(0);
+                _ = std.mem.print(field, "/{d}", .{@backingInt(offset)}) catch
+                    return coff.base.comp.link_diags.fail("too many symbol names before section '{s}'", .{name.toSlice(coff)});
+            },
+        }
         try coff.pendingSymbolTableEntry(si);
     }
 
@@ -3662,7 +3725,8 @@ const ObjectSectionAttributes = bitpack struct {
             .MEM_NOT_CACHED = attr.nocache,
             .MEM_DISCARDABLE = attr.discard,
             .LNK_REMOVE = attr.remove,
-            .CNT_INITIALIZED_DATA = attr.uninitialized,
+            .CNT_CODE = attr.execute,
+            .CNT_INITIALIZED_DATA = attr.initialized,
             .CNT_UNINITIALIZED_DATA = attr.uninitialized,
         };
     }
@@ -3961,13 +4025,21 @@ fn addRelocAssumeCapacity(
 
                 const section = loc_sn.section(coff);
                 const header = loc_sn.header(coff);
-                const old_num_relocations = coff.targetLoad(&header.number_of_relocations);
+                const old_num_relocations = section.relocation_count;
                 const new_num_relocations = old_num_relocations + 1;
-                const new_size = @as(u32, new_num_relocations) * std.coff.Relocation.sizeOf();
+                const overflows = new_num_relocations >= Section.relocation_overflow;
+                const new_size = @as(u64, new_num_relocations + @intFromBool(overflows)) * std.coff.Relocation.sizeOf();
+                section.relocation_count = new_num_relocations;
 
-                coff.targetStore(&header.number_of_relocations, new_num_relocations);
+                const header_number: u16 = @intCast(@min(new_num_relocations, Section.relocation_overflow));
+                coff.targetStore(&header.number_of_relocations, header_number);
+                if (overflows) {
+                    var header_flags = coff.targetLoad(&header.flags);
+                    header_flags.LNK_NRELOC_OVFL = true;
+                    coff.targetStore(&header.flags, header_flags);
+                }
                 if (coff.symbolTableSectionAuxEntryPtr(loc_sn.symbol(coff).sti(coff))) |aux_ptr|
-                    coff.targetStore(&aux_ptr.number_of_relocations, new_num_relocations);
+                    coff.targetStore(&aux_ptr.number_of_relocations, header_number);
 
                 if (section.relocation_table_ni.unwrap()) |relocation_table_ni| {
                     try relocation_table_ni.resizeLeaf(gpa, &coff.mf, new_size);
@@ -3979,6 +4051,17 @@ fn addRelocAssumeCapacity(
                         .resized = true,
                     }));
                     coff.nodes.appendAssumeCapacity(.{ .relocation_table = loc_sn });
+                }
+                if (overflows) {
+                    const record_size = std.coff.Relocation.sizeOf();
+                    const table = section.relocation_table_ni.unwrap().?.slice(&coff.mf);
+                    if (new_num_relocations == Section.relocation_overflow) {
+                        const old_len = @as(usize, old_num_relocations) * record_size;
+                        @memmove(table[record_size..][0..old_len], table[0..old_len]);
+                        @memset(table[0..record_size], 0);
+                    }
+                    // This record counts itself.
+                    std.mem.writeInt(u32, table[0..4], new_num_relocations + 1, coff.targetEndian());
                 }
 
                 // TODO: These need to allocate from a free list, once deleting relocs from the table is supported
@@ -4067,6 +4150,7 @@ pub fn loadInput(coff: *Coff, input: link.Input) link.Error!void {
     const gop = try coff.inputs.getOrPut(comp.gpa, path);
     if (gop.found_existing) return;
     errdefer _ = coff.inputs.swapRemove(path);
+    if (coff.image) |image| return image.loadInput(comp, input);
 
     var buf: [4096]u8 = undefined;
     switch (input) {
@@ -4083,16 +4167,8 @@ pub fn loadInput(coff: *Coff, input: link.Input) link.Error!void {
             coff.loadArchive(archive.path, &fr) catch |err|
                 return coff.failLoadInput(err, &fr, archive.path);
         },
-        .res => |res| {
-            var fr = res.file.reader(io, &buf);
-            coff.loadRes(res.path, &fr) catch |err|
-                return coff.failLoadInput(err, &fr, res.path);
-        },
-        .dso => |dso| {
-            var fr = dso.file.reader(io, &buf);
-            coff.loadDll(dso.path, &fr) catch |err|
-                return coff.failLoadInput(err, &fr, dso.path);
-        },
+        .res => return comp.link_diags.failParse(path, "resources go into images made without -fincremental", .{}),
+        .dso => return comp.link_diags.failParse(path, "only images made without -fincremental link with a DLL itself; use its import library", .{}),
         .tbd => unreachable,
     }
 }
@@ -5547,32 +5623,6 @@ fn loadArchive(coff: *Coff, path: std.Build.Cache.Path, fr: *Io.File.Reader) Loa
     }
 }
 
-fn loadRes(coff: *Coff, path: std.Build.Cache.Path, fr: *Io.File.Reader) LoadInputError!void {
-    const comp = coff.base.comp;
-    const gpa = comp.gpa;
-    const diags = &comp.link_diags;
-    const r = &fr.interface;
-
-    log.debug("loadRes({f})", .{path.fmtEscapeString()});
-
-    _ = gpa;
-    _ = diags;
-    _ = r;
-}
-
-fn loadDll(coff: *Coff, path: std.Build.Cache.Path, fr: *Io.File.Reader) LoadInputError!void {
-    const comp = coff.base.comp;
-    const gpa = comp.gpa;
-    const diags = &comp.link_diags;
-    const r = &fr.interface;
-
-    log.debug("loadDll({f})", .{path.fmtEscapeString()});
-
-    _ = gpa;
-    _ = diags;
-    _ = r;
-}
-
 pub fn prelink(coff: *Coff, prog_node: std.Progress.Node) link.Error!void {
     const sub_prog_node = prog_node.start("COFF Prelink", 0);
     defer sub_prog_node.end();
@@ -6119,7 +6169,7 @@ pub fn flush(
     if (coff.isImage())
         try coff.reportUndefs();
 
-    if (coff.isImage() and coff.targetLoad(&coff.headerPtr().machine) == .ARM64)
+    if (coff.isImage() and !coff.targetLoad(&coff.headerPtr().flags).RELOCS_STRIPPED)
         coff.flushBaseRelocs() catch |err| switch (err) {
             else => |e| return e,
             error.MappedFileIo => return comp.link_diags.fail(
@@ -6129,6 +6179,8 @@ pub fn flush(
         };
 
     if (coff.isImage()) coff.flushTlsAlignment() else if (coff.hasCoffHeader()) coff.flushSectionAlignments();
+
+    if (coff.image) |image| return coff.finishImage(image);
 
     if (comp.emit_implib) |raw_emit_path| {
         const implib_path = try comp.resolveEmitPathFlush(arena, .artifact, raw_emit_path);
@@ -6146,16 +6198,42 @@ pub fn flush(
             return comp.link_diags.fail("dumping link snapshot failed: {t}", .{err});
 }
 
+/// Links the object file that is complete now, and puts the image in its place.
+fn finishImage(coff: *Coff, image: *Image) link.Error!void {
+    const comp = coff.base.comp;
+    const gpa = comp.gpa;
+    // The object file of LLVM is one of the inputs.
+    const has_code = comp.zcu != null and !comp.config.use_llvm;
+    if (has_code) for (coff.globals.keys(), coff.globals.values()) |name, global| switch (global.lib_name) {
+        .any, .lib_c => {},
+        .explicit => |lib_name| {
+            const sym = global.si.get(coff);
+            if (sym.ni != .none) continue;
+            try image.addImport(comp, name.toSlice(coff), lib_name.toSlice(coff), sym.flags.type == .code);
+        },
+    };
+    const object = if (has_code) try gpa.dupe(u8, coff.mf.memory_map.memory) else null;
+    defer if (object) |bytes| gpa.free(bytes);
+    // The image takes the place of the object in the file, with another size.
+    coff.mf.unmap();
+    try image.finish(&coff.base, &coff.options, object);
+}
+
 /// A section of an object file without an alignment has this one.
 const default_section_align = 16;
 
-/// Tells the linker that reads this object file the strictest alignment within each section.
+/// Tells the linker that reads this object file the strictest alignment within each section, and
+/// where each ends. Room to grow at the end would come between the sections of several objects: a
+/// zero there ends the list of functions that prepare a thread, for example.
 fn flushSectionAlignments(coff: *Coff) void {
     for (coff.section_table.values(), coff.sectionTableSlice()) |section, *header| {
         var flags = coff.targetLoad(&header.flags);
         const alignment = coff.contentAlignment(section.si.node(coff));
         flags.ALIGN = .fromByteUnits(@intCast(@min(alignment.toByteUnits(), 8192)));
         coff.targetStore(&header.flags, flags);
+        const size: u32 = @intCast(coff.contentEnd(section.si.node(coff)));
+        coff.targetStore(&header.size_of_raw_data, size);
+        if (coff.symbolTableSectionAuxEntryPtr(section.si.sti(coff))) |aux_ptr| coff.targetStore(&aux_ptr.length, size);
     }
 }
 
@@ -6191,6 +6269,20 @@ fn contentAlignment(coff: *Coff, parent_ni: MappedFile.Node.Index) Alignment {
     return alignment;
 }
 
+fn contentEnd(coff: *Coff, parent_ni: MappedFile.Node.Index) u64 {
+    var end: u64 = 0;
+    var it = parent_ni.first(&coff.mf);
+    while (it.unwrap()) |ni| : (it = ni.next(&coff.mf)) {
+        const offset, const node_size = ni.location(&coff.mf).resolve(&coff.mf);
+        const size = switch (coff.getNode(ni)) {
+            .pseudo_section, .object_section => coff.contentEnd(ni),
+            else => node_size,
+        };
+        if (size > 0) end = @max(end, offset + size);
+    }
+    return end;
+}
+
 /// Writes the `.reloc` section: where the image holds absolute addresses, for a loader that puts it
 /// elsewhere. Everything else has its final address by now, and the section comes after it.
 fn flushBaseRelocs(coff: *Coff) !void {
@@ -6207,10 +6299,12 @@ fn flushBaseRelocs(coff: *Coff) !void {
         break :si si;
     };
 
+    const machine = coff.targetLoad(&coff.headerPtr().machine);
     var rvas: std.ArrayList(u32) = .empty;
     defer rvas.deinit(gpa);
     for (coff.relocs.items) |*reloc| {
-        if (reloc.flags.free or reloc.type.ARM64 != .ADDR64) continue;
+        if (reloc.flags.free) continue;
+        if (if (machine == .I386) reloc.type.I386 != .DIR32 else reloc.type.ARM64 != .ADDR64) continue;
         const loc = reloc.loc.get(coff);
         if (loc.ni == .none or reloc.target.get(coff).ni == .none) continue;
         try rvas.append(gpa, @intCast(loc.rva + reloc.offset));
@@ -6244,7 +6338,7 @@ fn flushBaseRelocs(coff: *Coff) !void {
         for (rvas.items[start..end], 0..) |rva, i| std.mem.writeInt(
             u16,
             bytes[at + @sizeOf(Block) + i * @sizeOf(Entry) ..][0..2],
-            @bitCast(Entry{ .offset = @intCast(rva - page), .type = .DIR64 }),
+            @bitCast(Entry{ .offset = @intCast(rva - page), .type = if (machine == .I386) .HIGHLOW else .DIR64 }),
             .little,
         );
         at += block_size;
@@ -7067,8 +7161,15 @@ fn flushSpecialSymbol(coff: *Coff, pending: SpecialSymbol) !SpecialSymbol {
 
     return next: switch (pending) {
         .entry => {
-            // TODO: Use explicitly specified entry if set, add err if not found
-            const entries: []const struct { ?[]const u8, []const u8 } = if (coff.isExe())
+            const given: [1]struct { ?[]const u8, []const u8 } = .{.{ null, switch (coff.options.entry) {
+                .default, .enabled, .disabled => "",
+                .named => |name| name,
+            } }};
+            const entries: []const struct { ?[]const u8, []const u8 } = if (coff.options.entry == .named)
+                &given
+            else if (coff.options.entry == .disabled)
+                &.{}
+            else if (coff.isExe())
                 if (comp.config.link_libc) switch (coff.optionalHeaderField(.subsystem)) {
                     .WINDOWS_CUI => &.{
                         .{ "main", "mainCRTStartup" },
@@ -7773,7 +7874,18 @@ pub fn updateExports(
     const diags = &coff.base.comp.link_diags;
     var alias_syms: std.array_hash_map.Auto(Symbol.Index, Symbol.Index) = .empty;
     defer alias_syms.deinit(coff.base.comp.gpa);
+    // Of several exports with one name, a strong one wins, otherwise the first.
+    var chosen: std.array_hash_map.Auto(InternPool.NullTerminatedString, Zcu.Export.Index) = .empty;
+    defer chosen.deinit(coff.base.comp.gpa);
+    if (!coff.isImage()) for (export_indices) |export_index| {
+        const exp = export_index.ptr(pt.zcu);
+        const gop = try chosen.getOrPut(coff.base.comp.gpa, exp.opts.name);
+        if (!gop.found_existing or
+            (exp.opts.linkage != .weak and gop.value_ptr.ptr(pt.zcu).opts.linkage == .weak))
+            gop.value_ptr.* = export_index;
+    };
     for (export_indices) |export_index| {
+        if (chosen.get(export_index.ptr(pt.zcu).opts.name)) |winner| if (winner != export_index) continue;
         coff.updateExportInner(pt, export_index, &alias_syms) catch |err| switch (err) {
             error.MappedFileIo => return diags.fail(
                 "failed to write output file: {t}",
@@ -7891,6 +8003,11 @@ fn updateExportInner(
 
     prev_alias_sym.setExtra(.{ .next_alias_si = export_si });
 
+    if (coff.image) |image| if (coff.base.comp.config.dll_export_fns and @"export".opts.visibility != .hidden)
+        try image.addExport(name, symbol_name, switch (@"export".exported) {
+            .nav => |nav| ip.isFunctionType(ip.getNav(nav).resolved.?.type),
+            .uav => |uav| ip.isFunctionType(ip.typeOf(uav)),
+        });
     if (!coff.isImage()) return;
 
     const entries_ctx = ExportTable.Adapter{ .coff = coff };

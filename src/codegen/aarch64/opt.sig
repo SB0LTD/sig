@@ -239,7 +239,7 @@ fn finish(cx: *const front.Ctx, p: *arm64.Words, syms: []const front.Sym) Error!
                     names.appendAssumeCapacity(name.ptr);
                     try globals.append(gpa, .{ .name = name.ptr, .reloc = reloc });
                 },
-                .uav, .lazy, .tls, .breakpoint, .assembly => return no("call of data"),
+                .uav, .lazy, .tls, .breakpoint, .assembly, .cas16 => return no("call of data"),
             }
             continue;
         }
@@ -268,7 +268,7 @@ fn finish(cx: *const front.Ctx, p: *arm64.Words, syms: []const front.Sym) Error!
                 .nav, .tls => |x| try navs.append(gpa, .{ .nav = x, .reloc = reloc }),
                 .uav => |x| try uavs.append(gpa, .{ .uav = x, .reloc = reloc }),
                 .lazy => |x| try lazies.append(gpa, .{ .symbol = .{ .kind = .const_data, .ty = x }, .reloc = reloc }),
-                .lazy_code, .name, .breakpoint, .assembly => return no("address of a library function"),
+                .lazy_code, .name, .breakpoint, .assembly, .cas16 => return no("address of a library function"),
             }
         }
     }
