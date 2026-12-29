@@ -148,6 +148,7 @@ pub const Code = struct {
                 .pc_hi => .PCREL_HI20,
                 .got_hi => .GOT_HI20,
                 .tls_got_hi => .TLS_GOT_HI20,
+                .tls_gd_hi => .TLS_GD_HI20,
                 .pc_lo_i => .PCREL_LO12_I,
                 .pc_lo_s => .PCREL_LO12_S,
                 .tp_hi => .TPREL_HI20,
@@ -171,7 +172,7 @@ pub const Code = struct {
                 .name => |x| try ef.getGlobalSymbol(c.names[x.at..][0..x.len], null),
             };
             switch (r.kind) {
-                .pc_hi, .got_hi, .tls_got_hi => try labels.append(gpa, .{ .at = r.at, .sym = try zo.newLabel(gpa, self, r.at) }),
+                .pc_hi, .got_hi, .tls_got_hi, .tls_gd_hi => try labels.append(gpa, .{ .at = r.at, .sym = try zo.newLabel(gpa, self, r.at) }),
                 else => {},
             }
             // Symbols may have moved the atoms.
@@ -458,7 +459,7 @@ const Job = struct {
         }
         for (syms, each_sym, each_call, texts) |x, *n, *m, *t| {
             n.* = switch (reach(cx, x)) {
-                .absolute, .relative => 8,
+                .absolute, .relative, .thread_pair => 8,
                 .table, .thread => 12,
                 .thread_table => 16,
             };
@@ -655,13 +656,21 @@ const Reach = enum {
     thread,
     /// auipc, ld, add, addi: the distance is in the linker's table.
     thread_table,
+    /// auipc, addi: of what `__tls_get_addr` takes, in the linker's table.
+    thread_pair,
 };
+/// Whether thread-local variables may be in a block that did not exist when the program began:
+/// in code of a shared library, or that can become part of one.
+pub fn threadPair(zcu: *const Zcu) bool {
+    const config = &zcu.comp.config;
+    return config.pic and config.output_mode != .Exe;
+}
 fn reach(cx: *const front.Ctx, sym: front.Sym) Reach {
     const zcu = cx.pt.zcu;
     const ip = &zcu.intern_pool;
     const config = &zcu.comp.config;
     switch (sym) {
-        .tls => |nav| return if (ip.getNav(nav).getExtern(ip) != null or (config.pic and config.output_mode != .Exe)) .thread_table else .thread,
+        .tls => |nav| return if (threadPair(zcu)) .thread_pair else if (ip.getNav(nav).getExtern(ip) != null) .thread_table else .thread,
         .nav => |nav| if (ip.getNav(nav).getExtern(ip) != null) return .table,
         else => {},
     }
@@ -709,10 +718,11 @@ const Writer = struct {
                 try o.reloc(at, .hi, to, off, 0);
                 try o.reloc(at + 4, .lo_i, to, off, 0);
             },
-            .relative => {
+            .relative, .thread_pair => {
                 try o.put(at, .{ .op = .auipc, .d = d });
                 try o.put(at + 4, .{ .op = .addi, .d = d, .a = d });
-                try o.reloc(at, .pc_hi, to, off, 0);
+                if (how == .thread_pair and off != 0) return no("offset from a thread-local variable");
+                try o.reloc(at, if (how == .relative) .pc_hi else .tls_gd_hi, to, off, 0);
                 try o.reloc(at + 4, .pc_lo_i, to, 0, at);
             },
             .table, .thread_table => {
@@ -789,7 +799,7 @@ fn finish(cx: *const front.Ctx, p: *riscv.Code, syms: []const front.Sym, texts: 
                         .uav => |n| .{ .uav = n },
                         .lazy => |n| .{ .lazy = .{ .kind = .const_data, .ty = n } },
                         .tls => |n| switch (x.kind) {
-                            .tls_got_hi, .pc_lo_i, .pc_lo_s, .tp_hi, .tp_add, .tp_lo_i, .tp_lo_s => .{ .nav = n },
+                            .tls_got_hi, .tls_gd_hi, .pc_lo_i, .pc_lo_s, .tp_hi, .tp_add, .tp_lo_i, .tp_lo_s => .{ .nav = n },
                             else => return no("inline assembly: address of a thread-local variable"),
                         },
                         else => return no("symbol in inline assembly"),

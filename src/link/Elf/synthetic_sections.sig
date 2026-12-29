@@ -411,7 +411,10 @@ pub const GotSection = struct {
                         try writeInt(0, elf_file, writer);
                     } else {
                         try writeInt(if (is_dyn_lib) @as(i64, 0) else 1, elf_file, writer);
-                        const offset = symbol.?.address(.{}, elf_file) - elf_file.dtpAddress();
+                        // The function that adds it to the module's block expects it that much
+                        // lower on RISC-V.
+                        const bias: i64 = if (elf_file.getTarget().cpu.arch.isRiscv()) 0x800 else 0;
+                        const offset = symbol.?.address(.{}, elf_file) - elf_file.dtpAddress() - bias;
                         try writeInt(offset, elf_file, writer);
                     }
                 },

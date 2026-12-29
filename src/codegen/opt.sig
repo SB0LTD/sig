@@ -1392,6 +1392,10 @@ pub const Build = struct {
             if (b.cg.arch == .aarch64 and (!@import("aarch64.sig").hasLocalExecTls(b.cg.target) or
                 b.cg.pt.zcu.intern_pool.getNav(nav).getExtern(&b.cg.pt.zcu.intern_pool) != null))
                 return no("thread-local variable");
+            if (b.cg.arch == .riscv64 and Riscv.threadPair(b.cg.pt.zcu)) {
+                // The symbol is the pair of module and distance that C's function wants.
+                return b.libcall("__tls_get_addr", &.{s});
+            }
             if (b.cg.arch == .arm and !Arm32.hasThreadPointer(b.cg.target)) return no("thread-local variable");
             if (b.cg.arch == .x86) {
                 const how = X86_32.threadLocal(b.cg.target, b.cg.pt.zcu, nav) orelse return no("thread-local variable");

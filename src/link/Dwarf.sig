@@ -2865,7 +2865,7 @@ fn initWipNavInner(
             const loc: Loc = if (decl.is_threadlocal) loc: {
                 const target = zcu.comp.root_mod.resolved_target.result;
                 break :loc switch (target.cpu.arch) {
-                    .x86_64 => .{ .form_tls_address = &addr },
+                    .x86_64, .riscv32, .riscv64 => .{ .form_tls_address = &addr },
                     else => .empty,
                 };
             } else addr;

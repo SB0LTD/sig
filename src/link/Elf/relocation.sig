@@ -135,8 +135,8 @@ pub const dwarf = struct {
             })),
             .riscv64, .riscv64be => @backingInt(@as(elf.R_RISCV, switch (source_section) {
                 else => switch (address_size) {
-                    .@"32" => .@"32",
-                    .@"64" => .@"64",
+                    .@"32" => if (target.flags.is_tls) .TLS_DTPREL32 else .@"32",
+                    .@"64" => if (target.flags.is_tls) .TLS_DTPREL64 else .@"64",
                     else => unreachable,
                 },
                 .debug_frame => .@"32_PCREL",

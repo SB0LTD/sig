@@ -460,7 +460,9 @@ pub fn flush(self: *ZigObject, elf_file: *Elf, tid: Zcu.PerThread.Id) !void {
                     for (entry.external_relocs.items) |reloc| {
                         const target_sym = self.symbol(@backingInt(reloc.target_sym));
                         const r_offset = entry_off + reloc.source_off;
-                        const r_addend: i64 = @intCast(reloc.target_off);
+                        var r_addend: i64 = @intCast(reloc.target_off);
+                        // RISC-V's distances into a thread's block begin that far in.
+                        if (target_sym.flags.is_tls and cpu_arch.isRiscv()) r_addend += 0x800;
                         const r_type = relocation.dwarf.externalRelocType(target_sym.*, sect_index, dwarf.address_size, cpu_arch);
                         atom_ptr.addRelocAssumeCapacity(.{
                             .offset = r_offset,

@@ -38,6 +38,7 @@ pub const Kind = enum {
     pc_hi,
     got_hi,
     tls_got_hi,
+    tls_gd_hi,
     /// The other half of the auipc at `Fix.hi`.
     pc_lo_i,
     pc_lo_s,
@@ -146,7 +147,7 @@ const Place = union(enum) {
     before: struct { number: u32, seen: u32 },
 };
 const Ref = struct { target: Target = undefined, here: ?Place = null, off: i64 = 0 };
-const Half = enum { hi, lo, pcrel_hi, pcrel_lo, got_pcrel_hi, tls_ie_pcrel_hi, tprel_hi, tprel_lo, tprel_add };
+const Half = enum { hi, lo, pcrel_hi, pcrel_lo, got_pcrel_hi, tls_ie_pcrel_hi, tls_gd_pcrel_hi, tprel_hi, tprel_lo, tprel_add };
 const Low = struct { half: Half, ref: Ref };
 const Arg = union(enum) {
     reg: u8,
@@ -423,6 +424,7 @@ const Text = struct {
                         .pcrel_hi => .pc_hi,
                         .got_pcrel_hi => .got_hi,
                         .tls_ie_pcrel_hi => .tls_got_hi,
+                        .tls_gd_pcrel_hi => .tls_gd_hi,
                         else => return no("operands of", name),
                     }, x.ref);
                 }
@@ -465,7 +467,7 @@ const Text = struct {
     fn short_name(p: *Text, name: []const u8, a: []const Arg) Error!bool {
         const args: Args = .{ .a = a, .name = name };
         const Short = enum {
-            nop, li, la, lla, @"la.local", @"la.tls.ie", mv, move, not, neg, negw, @"sext.w", @"zext.b", @"zext.w", @"sext.b", @"sext.h", @"zext.h",
+            nop, li, la, lla, @"la.local", @"la.tls.ie", @"la.tls.gd", mv, move, not, neg, negw, @"sext.w", @"zext.b", @"zext.w", @"sext.b", @"sext.h", @"zext.h",
             seqz, snez, sltz, sgtz, sgt, sgtu, beqz, bnez, blez, bgez, bltz, bgtz, bgt, ble, bgtu, bleu,
             j, jr, jal, jalr, ret, call, tail, csrr, csrw, csrs, csrc, csrwi, csrsi, csrci, rdcycle, rdtime, rdinstret,
             frcsr, fscsr, frrm, fsrm, frflags, fsflags, @"fmv.s", @"fmv.d", @"fabs.s", @"fabs.d", @"fneg.s", @"fneg.d", sbreak, scall,
@@ -494,6 +496,13 @@ const Text = struct {
                 const x = try args.sym(1);
                 try p.half(.{ .op = .auipc, .d = d }, .tls_got_hi, x);
                 try p.half(.{ .op = .ld, .d = d, .a = d }, .pc_lo_i, x);
+            },
+            .@"la.tls.gd" => {
+                try args.count(2, 2);
+                const d = try args.general(0);
+                const x = try args.sym(1);
+                try p.half(.{ .op = .auipc, .d = d }, .tls_gd_hi, x);
+                try p.half(.{ .op = .addi, .d = d, .a = d }, .pc_lo_i, x);
             },
             .mv, .move, .not, .neg, .negw, .@"sext.w", .@"zext.b", .@"zext.w", .@"sext.b", .@"sext.h", .@"zext.h", .seqz, .snez, .sltz, .sgtz => {
                 try args.count(2, 2);
@@ -691,7 +700,7 @@ const Text = struct {
         for (fixes.items) |f| switch (f.kind) {
             .pc_lo_i, .pc_lo_s => {
                 for (fixes.items) |g| {
-                    if (g.at == f.hi and (g.kind == .pc_hi or g.kind == .got_hi or g.kind == .tls_got_hi)) break;
+                    if (g.at == f.hi and (g.kind == .pc_hi or g.kind == .got_hi or g.kind == .tls_got_hi or g.kind == .tls_gd_hi)) break;
                 } else return no("no upper half for", "%pcrel_lo");
             },
             else => {},
