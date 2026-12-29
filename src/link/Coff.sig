@@ -3035,7 +3035,11 @@ fn navSection(
     return (try coff.objectSectionMapIndex(
         (try coff.getOrPutOptionalString(nav_resolved.@"linksection".toSlice(ip))).unwrap() orelse default,
         switch (nav_resolved.@"linksection") {
-            .none => coff.mf.flags.block_size,
+            // Every thread gets a copy of the thread locals: no more padding than they need.
+            .none => if (default != .@".tls$") coff.mf.flags.block_size else switch (nav_resolved.@"align") {
+                .none => .fromIp(Type.fromInterned(ip.typeOf(nav_resolved.value)).abiAlignment(zcu)),
+                else => |a| .fromIp(a),
+            },
             else => switch (nav_resolved.@"align") {
                 .none => .fromIp(Type.fromInterned(ip.typeOf(nav_resolved.value)).abiAlignment(zcu)),
                 else => |a| .fromIp(a),
@@ -3748,6 +3752,16 @@ fn objectSectionMapIndex(
     if (alignment.compare(.gt, old_alignment)) {
         log.debug("realignObject({s}) {d}->{d}", .{ name.toSlice(coff), old_alignment.toByteUnits(), alignment.toByteUnits() });
         try sym.ni.unwrap().?.realign(gpa, &coff.mf, alignment);
+    }
+
+    // The sections follow each other without gaps: the size of each has to suit those after it.
+    {
+        var strictest: Alignment = .@"1";
+        var it = parent_ni.last(&coff.mf);
+        while (it.unwrap()) |ni| : (it = ni.prev(&coff.mf)) {
+            strictest = strictest.max(ni.alignment(&coff.mf));
+            if (strictest.compare(.gt, ni.alignment(&coff.mf))) try ni.realign(gpa, &coff.mf, strictest);
+        }
     }
 
     try coff.verifyParentSectionAttributes(

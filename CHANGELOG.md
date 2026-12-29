@@ -23,8 +23,8 @@ Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both
 - Windows programs could crash on processors without AVX when built with `-fno-lld`: object files did not
   say how their constants must be aligned, and the linker took 1 byte.
 - With `-fno-lld`, `-femit-bin=DIR/program.exe` failed for Windows: the import library's path had `DIR` twice.
-- With `-fno-lld`, Windows ignored the alignment of thread local variables above 16 bytes: the TLS
-  directory did not mention it.
+- With `-fno-lld`, thread local variables of Windows programs could miss their alignment, and every
+  thread got a block of 64 KB for them. The block has the size and alignment they need now.
 - The aarch64 backend read a field of an extern variable from the wrong address.
 - The aarch64 backend passed a struct that starts with an integer and goes on with floats, such as
   `{ i64, f64 }`, in the wrong registers. C functions got wrong values.
