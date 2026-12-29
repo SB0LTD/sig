@@ -290,7 +290,7 @@ pub fn calcSize(macho_file: *MachO) !u32 {
     const tracy = trace(@src());
     defer tracy.end();
 
-    var offset: u32 = 0;
+    var offset: u32 = if (macho_file.getZigObject()) |zo| zo.unwind.allocate() else 0;
 
     var cies: std.ArrayList(Cie) = .empty;
     defer cies.deinit(macho_file.base.comp.gpa);
@@ -347,11 +347,26 @@ pub fn calcNumRelocs(macho_file: *MachO) u32 {
     return nreloc;
 }
 
+/// The entries of our own functions.
+fn writeZigObject(macho_file: *MachO, buffer: []u8, section_addr: u64) void {
+    const zo = macho_file.getZigObject() orelse return;
+    const Context = struct {
+        zo: *ZigObject,
+        macho_file: *MachO,
+
+        pub fn address(ctx: @This(), atom_index: Atom.Index) u64 {
+            return ctx.zo.getAtom(atom_index).?.getAddress(ctx.macho_file);
+        }
+    };
+    zo.unwind.write(buffer, section_addr, @as(Context, .{ .zo = zo, .macho_file = macho_file }));
+}
+
 pub fn write(macho_file: *MachO, buffer: []u8) void {
     const tracy = trace(@src());
     defer tracy.end();
 
     const sect = macho_file.sections.items(.header)[macho_file.eh_frame_sect_index.?];
+    writeZigObject(macho_file, buffer, sect.addr);
     const addend: i64 = switch (macho_file.getTarget().cpu.arch) {
         .x86_64 => 4,
         else => 0,
@@ -441,6 +456,7 @@ pub fn writeRelocs(macho_file: *MachO, code: []u8, relocs: []macho.relocation_in
 
     const cpu_arch = macho_file.getTarget().cpu.arch;
     const sect = macho_file.sections.items(.header)[macho_file.eh_frame_sect_index.?];
+    writeZigObject(macho_file, code, sect.addr);
     const addend: i64 = switch (cpu_arch) {
         .x86_64 => 4,
         else => 0,
@@ -549,3 +565,4 @@ const File = @import("file.sig").File;
 const MachO = @import("../MachO.sig");
 const Object = @import("Object.sig");
 const Symbol = @import("Symbol.sig");
+const ZigObject = @import("ZigObject.sig");

@@ -1576,16 +1576,21 @@ fn initSyntheticSections(self: *MachO) !void {
         });
     }
 
+    if (self.getZigObject()) |zo| zo.collectUnwindInfo(self) catch |err| switch (err) {
+        error.OutOfMemory, error.AlreadyReported => |e| return e,
+        else => |e| return self.base.comp.link_diags.fail("failed to read our own functions: {t}", .{e}),
+    };
+
     const needs_unwind_info = for (self.objects.items) |index| {
         if (self.getFile(index).?.object.hasUnwindRecords()) break true;
-    } else false;
+    } else if (self.getZigObject()) |zo| zo.hasUnwindRecords() else false;
     if (needs_unwind_info) {
         self.unwind_info_sect_index = try self.addSection("__TEXT", "__unwind_info", .{});
     }
 
     const needs_eh_frame = for (self.objects.items) |index| {
         if (self.getFile(index).?.object.hasEhFrameRecords()) break true;
-    } else false;
+    } else if (self.getZigObject()) |zo| zo.hasEhFrameRecords() else false;
     if (needs_eh_frame) {
         assert(needs_unwind_info);
         self.eh_frame_sect_index = try self.addSection("__TEXT", "__eh_frame", .{
@@ -5411,4 +5416,5 @@ test {
     _ = @import("MachO/dyld_info/Rebase.sig");
     _ = @import("MachO/dyld_info/Trie.sig");
     _ = @import("MachO/dyld_info/bind.sig");
+    _ = @import("MachO/zig_unwind.sig");
 }

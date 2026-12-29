@@ -47,6 +47,50 @@ fn inThread(ok: *bool) void {
         std.mem.allEqual(u8, &thread_zeroed, 0);
 }
 
+/// What the system's unwinder finds, which exceptions depend on: it does not follow frame pointers.
+const unwinder = struct {
+    const Context = opaque {};
+    extern "c" fn _Unwind_Backtrace(callback: *const fn (*Context, ?*anyopaque) callconv(.c) c_int, argument: ?*anyopaque) c_int;
+    extern "c" fn _Unwind_GetRegionStart(context: *Context) usize;
+
+    const Found = struct { level: [depth]bool = @splat(false), main: bool = false, count: u32 = 0 };
+    const depth = 3;
+
+    fn visit(context: *Context, argument: ?*anyopaque) callconv(.c) c_int {
+        const found: *Found = @ptrCast(@alignCast(argument.?));
+        const start = _Unwind_GetRegionStart(context);
+        for (&found.level, levels) |*level, function| {
+            if (start == @intFromPtr(function)) level.* = true;
+        }
+        found.count += 1;
+        return 0;
+    }
+
+    const levels: [depth]*const fn (*Found, u64) u64 = .{ &first, &second, &third };
+
+    // Frames with saved registers, with a large buffer, and with a stricter alignment.
+    noinline fn first(found: *Found, x: u64) u64 {
+        var values: [12]u64 = undefined;
+        for (&values, 0..) |*value, i| value.* = x *% (i + 3);
+        const result = second(found, x + 1);
+        var sum = result;
+        for (values) |value| sum +%= value;
+        return sum;
+    }
+    noinline fn second(found: *Found, x: u64) u64 {
+        var buffer: [20000]u8 = undefined;
+        @memset(&buffer, @truncate(x));
+        std.mem.doNotOptimizeAway(&buffer);
+        return third(found, x + 1) + buffer[17];
+    }
+    noinline fn third(found: *Found, x: u64) u64 {
+        var aligned: [4]u64 align(128) = @splat(x);
+        std.mem.doNotOptimizeAway(&aligned);
+        _ = _Unwind_Backtrace(&visit, found);
+        return aligned[3];
+    }
+};
+
 noinline fn traced(buffer: []usize) std.debug.StackTrace {
     const trace = std.debug.captureCurrentStackTrace(.{}, buffer);
     std.mem.doNotOptimizeAway(&trace);
@@ -77,6 +121,11 @@ pub fn main() !u8 {
     const thread = try std.Thread.spawn(.{}, inThread, .{&ok});
     thread.join();
     if (!ok or thread_data[2] != 9) return 13;
+
+    var found: unwinder.Found = .{};
+    const sum = unwinder.first(&found, 1);
+    if (sum != 3 + 2 + (3 + 4 + 5 + 6 + 7 + 8 + 9 + 10 + 11 + 12 + 13 + 14)) return 14;
+    if (!found.level[0] or !found.level[1] or !found.level[2] or found.count < 4) return 15;
 
     if (builtin.mode == .debug) {
         // Our own frames come with their file and line, from the debug symbol file.

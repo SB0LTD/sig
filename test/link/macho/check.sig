@@ -265,6 +265,7 @@ const Checker = struct {
             c.fail("nothing tells dyld what to relocate", .{});
         }
         if (c.exports_trie) |cmd| try c.checkExports(cmd.dataoff, cmd.datasize);
+        try c.checkUnwindInfo();
 
         if (c.code_signature) |cmd| {
             try c.checkCodeSignature(cmd);
@@ -733,6 +734,98 @@ const Checker = struct {
             const child = try c.uleb(&r, what);
             try c.checkExportNode(trie, child, try c.arena.print("{s}{s}", .{ prefix, label }), depth + 1, count);
         }
+    }
+
+    /// The table that finds the caller of a function: two levels, both in the order of addresses.
+    fn checkUnwindInfo(c: *Checker) Error!void {
+        const what = "__unwind_info";
+        const table = c.textSection(what) orelse return;
+        const base = c.findSegment("__TEXT").?.vmaddr;
+        const header = readAt(macho.unwind_info_section_header, table, 0) orelse return c.broken(what ++ " is too short", .{});
+        if (header.version != 1) return c.broken(what ++ ": version {d}", .{header.version});
+        if (header.indexCount == 0) return c.broken(what ++ ": no index", .{});
+        const Index = macho.unwind_info_section_header_index_entry;
+        var before: ?u32 = null;
+        for (0..header.indexCount) |i| {
+            const index = readAt(Index, table, header.indexSectionOffset + i * @sizeOf(Index)) orelse return c.broken(what ++ ": the index ends after the section", .{});
+            const is_last = i + 1 == header.indexCount;
+            if (before) |b| if (index.functionOffset < b or (index.functionOffset == b and !is_last))
+                c.fail(what ++ ": page {d} starts at 0x{x}, not after 0x{x}", .{ i, index.functionOffset, b });
+            if (is_last) {
+                if (index.secondLevelPagesSectionOffset != 0) c.fail(what ++ ": the last page is no end", .{});
+                break;
+            }
+            const next = readAt(Index, table, header.indexSectionOffset + (i + 1) * @sizeOf(Index)) orelse return c.broken(what ++ ": the index ends after the section", .{});
+            const page_off = index.secondLevelPagesSectionOffset;
+            const kind = readAt(u32, table, page_off) orelse return c.broken(what ++ ": page {d} is after the section", .{i});
+            // Both kinds of pages have the same fields up to here.
+            const entries_off = readAt(u16, table, page_off + 4) orelse return c.broken(what ++ ": page {d} is after the section", .{i});
+            const count = readAt(u16, table, page_off + 6) orelse return c.broken(what ++ ": page {d} is after the section", .{i});
+            if (count == 0) c.fail(what ++ ": page {d} is empty", .{i});
+            for (0..count) |j| {
+                var function: u32 = undefined;
+                var encoding: u32 = undefined;
+                switch (kind) {
+                    2 => {
+                        const entry = readAt([2]u32, table, page_off + entries_off + j * 8) orelse return c.broken(what ++ ": page {d} ends after the section", .{i});
+                        function = entry[0];
+                        encoding = entry[1];
+                    },
+                    3 => {
+                        const entry = readAt(u32, table, page_off + entries_off + j * 4) orelse return c.broken(what ++ ": page {d} ends after the section", .{i});
+                        const encodings_off = readAt(u16, table, page_off + 8) orelse unreachable;
+                        const encodings_count = readAt(u16, table, page_off + 10) orelse unreachable;
+                        const number = entry >> 24;
+                        function = index.functionOffset + (entry & 0xff_ffff);
+                        encoding = (if (number < header.commonEncodingsArrayCount)
+                            readAt(u32, table, header.commonEncodingsArraySectionOffset + number * 4)
+                        else if (number - header.commonEncodingsArrayCount < encodings_count)
+                            readAt(u32, table, page_off + encodings_off + (number - header.commonEncodingsArrayCount) * 4)
+                        else
+                            null) orelse return c.broken(what ++ ": encoding {d} of page {d}", .{ number, i });
+                    },
+                    else => return c.broken(what ++ ": page {d} has kind {d}", .{ i, kind }),
+                }
+                if (j == 0 and function != index.functionOffset) c.fail(what ++ ": page {d} starts at 0x{x} and its first function at 0x{x}", .{ i, index.functionOffset, function });
+                if (before) |b| if (function <= b and !(j == 0 and i == 0))
+                    c.fail(what ++ ": function 0x{x} does not come after 0x{x}", .{ function, b });
+                if (function >= next.functionOffset) c.fail(what ++ ": function 0x{x} of page {d} belongs to the next, which starts at 0x{x}", .{ function, i, next.functionOffset });
+                before = function;
+                const sect = c.sectionAt(base + function);
+                if (sect == null or !c.sections.items[sect.?].isCode()) c.fail(what ++ ": 0x{x} is not in a section with code", .{base + function});
+                if (encoding & 0x4000_0000 != 0 and header.personalityArrayCount == 0) c.fail(what ++ ": 0x{x} has exceptions and nothing to handle them", .{base + function});
+                if ((encoding >> 28) & 3 > header.personalityArrayCount) c.fail(what ++ ": 0x{x} has handler {d} of {d}", .{ base + function, (encoding >> 28) & 3, header.personalityArrayCount });
+                const dwarf_mode: u32 = if (c.header.cputype == macho.CPU_TYPE_ARM64) 3 else 4;
+                if ((encoding >> 24) & 15 == dwarf_mode) try c.checkFrameEntry(base + function, encoding & 0xff_ffff);
+            }
+        }
+    }
+
+    /// The hint may be 0 if the place does not fit.
+    fn checkFrameEntry(c: *Checker, function: u64, hint: u32) Error!void {
+        const what = "__eh_frame";
+        const frames = c.textSection(what) orelse return c.broken("the frame of 0x{x} is described in " ++ what ++ ", which is missing", .{function});
+        const section_addr = for (c.sections.items) |sect| {
+            if (mem.eql(u8, sect.sectName(), what)) break sect.addr;
+        } else unreachable;
+        if (hint == 0) return;
+        const cie_distance = readAt(u32, frames, hint + 4) orelse return c.broken(what ++ ": no entry at 0x{x}", .{hint});
+        if (cie_distance == 0 or cie_distance > hint + 4) return c.broken(what ++ ": 0x{x} is no function", .{hint});
+        // Ours and those of other compilers count addresses from where they are, in eight bytes.
+        const distance = readAt(u64, frames, hint + 8) orelse return c.broken(what ++ ": no entry at 0x{x}", .{hint});
+        if ((section_addr + hint + 8) +% distance != function) c.fail(what ++ ": the entry at 0x{x} is not for 0x{x}", .{ hint, function });
+    }
+
+    fn textSection(c: *Checker, name: []const u8) ?[]const u8 {
+        for (c.sections.items) |sect| {
+            if (mem.eql(u8, sect.segName(), "__TEXT") and mem.eql(u8, sect.sectName(), name)) return c.range(sect.offset, sect.size);
+        }
+        return null;
+    }
+
+    fn readAt(comptime T: type, bytes: []const u8, off: usize) ?T {
+        if (off > bytes.len or bytes.len - off < @sizeOf(T)) return null;
+        return @as(*align(1) const T, @ptrCast(bytes[off..].ptr)).*;
     }
 
     fn checkCodeSignature(c: *Checker, cmd: macho.linkedit_data_command) Error!void {

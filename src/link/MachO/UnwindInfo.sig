@@ -29,6 +29,10 @@ fn canFold(macho_file: *MachO, lhs_ref: Record.Ref, rhs_ref: Record.Ref) bool {
     const cpu_arch = macho_file.getTarget().cpu.arch;
     const lhs = lhs_ref.getUnwindRecord(macho_file);
     const rhs = rhs_ref.getUnwindRecord(macho_file);
+    // The entry in __eh_frame is for one function only, also where its place does not fit.
+    if (lhs.enc.isDwarf(macho_file) or rhs.enc.isDwarf(macho_file)) return false;
+    // The sections have no address yet.
+    if (lhs.getAtom(macho_file).out_n_sect != rhs.getAtom(macho_file).out_n_sect) return false;
     if (cpu_arch == .x86_64) {
         if (lhs.enc.getMode() == @backingInt(macho.UNWIND_X86_64_MODE.STACK_IND) or
             rhs.enc.getMode() == @backingInt(macho.UNWIND_X86_64_MODE.STACK_IND)) return false;
@@ -64,9 +68,26 @@ pub fn generate(info: *UnwindInfo, macho_file: *MachO) !void {
         }
     }
 
+    if (macho_file.getZigObject()) |zo| {
+        try info.records.ensureUnusedCapacity(gpa, zo.unwind.records.items.len);
+        for (0..zo.unwind.records.items.len) |i| {
+            info.records.appendAssumeCapacity(.{ .record = @intCast(i), .file = zo.index });
+        }
+    }
+
     // Encode records
     for (info.records.items) |ref| {
         const rec = ref.getUnwindRecord(macho_file);
+        switch (macho_file.getFile(ref.file).?) {
+            .zig_object => |zo| {
+                if (rec.enc.isDwarf(macho_file)) {
+                    const out_offset = zo.unwind.frames.items[rec.fde].out_offset;
+                    rec.enc.setDwarfSectionOffset(std.math.cast(u24, out_offset) orelse 0);
+                }
+                continue;
+            },
+            else => {},
+        }
         if (rec.getFde(macho_file)) |fde| {
             // The unwinder will look for the DWARF entry starting at the hint,
             // assuming the hint points to a valid CFI record start. If it
@@ -122,7 +143,10 @@ pub fn generate(info: *UnwindInfo, macho_file: *MachO) !void {
         while (j < info.records.items.len) : (j += 1) {
             if (canFold(macho_file, info.records.items[i], info.records.items[j])) {
                 const rec = info.records.items[i].getUnwindRecord(macho_file);
-                rec.length += info.records.items[j].getUnwindRecord(macho_file).length + 1;
+                const next = info.records.items[j].getUnwindRecord(macho_file);
+                // There may be padding between them.
+                const end = next.getAtomAddress(macho_file) + next.length;
+                rec.length = @intCast(end - rec.getAtomAddress(macho_file));
             } else {
                 i += 1;
                 info.records.items[i] = info.records.items[j];
@@ -213,6 +237,7 @@ pub fn generate(info: *UnwindInfo, macho_file: *MachO) !void {
         while (i < info.records.items.len) {
             const rec = info.records.items[i].getUnwindRecord(macho_file);
             const range_start_max: u64 = rec.getAtomAddress(macho_file) + compressed_entry_func_offset_mask;
+            const page_sect = rec.getAtom(macho_file).out_n_sect;
             var encoding_count: u9 = info.common_encodings_count;
             var space_left: u32 = second_level_page_words -
                 @sizeOf(macho.unwind_info_compressed_second_level_page_header) / @sizeOf(u32);
@@ -227,6 +252,9 @@ pub fn generate(info: *UnwindInfo, macho_file: *MachO) !void {
                 const is_dwarf = next.enc.isDwarf(macho_file);
 
                 if (next.getAtomAddress(macho_file) >= range_start_max) {
+                    break;
+                } else if (next.getAtom(macho_file).out_n_sect != page_sect) {
+                    // How far apart the sections will be is not known yet.
                     break;
                 } else if (info.getCommonEncoding(next.enc) != null or
                     (page.getPageEncoding(next.enc) != null and !is_dwarf))
@@ -486,11 +514,14 @@ pub const Record = struct {
     }
 
     pub fn getAtom(rec: Record, macho_file: *MachO) *Atom {
-        return rec.getObject(macho_file).getAtom(rec.atom).?;
+        return macho_file.getFile(rec.file).?.getAtom(rec.atom).?;
     }
 
     pub fn getLsdaAtom(rec: Record, macho_file: *MachO) ?*Atom {
-        return rec.getObject(macho_file).getAtom(rec.lsda);
+        return switch (macho_file.getFile(rec.file).?) {
+            .object => |x| x.getAtom(rec.lsda),
+            else => null,
+        };
     }
 
     pub fn getPersonality(rec: Record, macho_file: *MachO) ?*Symbol {
@@ -549,7 +580,11 @@ pub const Record = struct {
         file: File.Index,
 
         pub fn getUnwindRecord(ref: Ref, macho_file: *MachO) *Record {
-            return macho_file.getFile(ref.file).?.object.getUnwindRecord(ref.record);
+            return switch (macho_file.getFile(ref.file).?) {
+                .zig_object => |x| &x.unwind.records.items[ref.record],
+                .object => |x| x.getUnwindRecord(ref.record),
+                else => unreachable,
+            };
         }
     };
 };

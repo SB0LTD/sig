@@ -97,6 +97,8 @@ pub fn flushStaticLib(macho_file: *MachO, comp: *Compilation) link.Error!void {
         try zo.resolveSymbols(macho_file);
         zo.asFile().markExportsRelocatable(macho_file);
         zo.asFile().claimUnresolvedRelocatable(macho_file);
+        // The other files go into the archive as they are.
+        try addUnwindSections(macho_file, &.{});
         try macho_file.sortSections();
         try macho_file.addAtomsToSections();
         try calcSectionSizes(macho_file);
@@ -252,18 +254,27 @@ fn initOutputSections(macho_file: *MachO) !void {
         }
     }
 
-    const needs_unwind_info = for (macho_file.objects.items) |index| {
+    try addUnwindSections(macho_file, macho_file.objects.items);
+}
+
+fn addUnwindSections(macho_file: *MachO, objects: []const File.Index) link.Error!void {
+    if (macho_file.getZigObject()) |zo| zo.collectUnwindInfo(macho_file) catch |err| switch (err) {
+        error.OutOfMemory, error.AlreadyReported => |e| return e,
+        else => |e| return macho_file.base.comp.link_diags.fail("failed to read our own functions: {t}", .{e}),
+    };
+
+    const needs_unwind_info = for (objects) |index| {
         if (macho_file.getFile(index).?.object.hasUnwindRecords()) break true;
-    } else false;
+    } else if (macho_file.getZigObject()) |zo| zo.hasUnwindRecords() else false;
     if (needs_unwind_info) {
         macho_file.unwind_info_sect_index = try macho_file.addSection("__LD", "__compact_unwind", .{
             .flags = macho.S_ATTR_DEBUG,
         });
     }
 
-    const needs_eh_frame = for (macho_file.objects.items) |index| {
+    const needs_eh_frame = for (objects) |index| {
         if (macho_file.getFile(index).?.object.hasEhFrameRecords()) break true;
-    } else false;
+    } else if (macho_file.getZigObject()) |zo| zo.hasEhFrameRecords() else false;
     if (needs_eh_frame) {
         assert(needs_unwind_info);
         macho_file.eh_frame_sect_index = try macho_file.addSection("__TEXT", "__eh_frame", .{
@@ -373,6 +384,11 @@ fn calcCompactUnwindSize(macho_file: *MachO) void {
         ctx.reloc_index = nreloc;
         nrec += ctx.rec_count;
         nreloc += ctx.reloc_count;
+    }
+    if (macho_file.getZigObject()) |zo| {
+        // One relocation each: the address of the function.
+        nrec += @intCast(zo.unwind.records.items.len);
+        nreloc += @intCast(zo.unwind.records.items.len);
     }
 
     const sect = &macho_file.sections.items(.header)[macho_file.unwind_info_sect_index.?];
@@ -611,6 +627,8 @@ fn writeSections(macho_file: *MachO) link.Error!void {
             for (macho_file.objects.items) |index| {
                 writeCompactUnwindWorker(macho_file, macho_file.getFile(index).?.object);
             }
+            if (macho_file.getZigObject()) |zo| zo.writeCompactUnwindRelocatable(macho_file) catch |err|
+                diags.addError("failed to write '__LD,__compact_unwind' section: {t}", .{err});
         }
     }
 
