@@ -4986,8 +4986,12 @@ pub fn callconvSupported(zcu: *Zcu, cc: std.lang.CallingConvention) union(enum) 
                 .x86_sysv,
                 .x86_win,
                 .x86_mingw,
-                => |opts| opts.incoming_stack_alignment == null and opts.register_params == 0,
-                .naked => true,
+                .x86_stdcall,
+                .x86_fastcall,
+                .x86_thiscall,
+                .x86_thiscall_mingw,
+                .naked,
+                => true, // incoming stack alignment supported
                 else => false,
             };
         },

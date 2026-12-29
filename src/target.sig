@@ -376,7 +376,7 @@ pub fn selfHostedBackendIsAsRobustAsLlvm(target: *const std.Target) bool {
 
 pub fn supportsStackProbing(target: *const std.Target, backend: std.lang.CompilerBackend) bool {
     return switch (backend) {
-        .stage2_aarch64, .stage2_x86_64 => true,
+        .stage2_aarch64, .stage2_x86, .stage2_x86_64 => true,
         .stage2_llvm => target.os.tag != .windows and target.os.tag != .uefi and (target.cpu.arch.isX86()),
         else => false,
     };
@@ -498,7 +498,7 @@ pub fn canBuildLibCompilerRt(target: *const std.Target) enum { no, yes, llvm_onl
         else => {},
     }
     return switch (std.sig.compilerBackend(target, false)) {
-        .stage2_aarch64, .stage2_wasm, .stage2_x86_64, .stage2_loongarch, .stage2_riscv64 => .yes,
+        .stage2_aarch64, .stage2_wasm, .stage2_x86, .stage2_x86_64, .stage2_loongarch, .stage2_riscv64 => .yes,
         else => .llvm_only,
     };
 }
@@ -979,6 +979,7 @@ pub inline fn backendSupportsFeature(backend: std.lang.CompilerBackend, comptime
             .stage2_aarch64,
             .stage2_c,
             .stage2_llvm,
+            .stage2_x86,
             .stage2_x86_64,
             .stage2_riscv64,
             .stage2_wasm,
@@ -992,15 +993,15 @@ pub inline fn backendSupportsFeature(backend: std.lang.CompilerBackend, comptime
             else => false,
         },
         .is_named_enum_value => switch (backend) {
-            .stage2_llvm, .stage2_x86_64, .stage2_wasm, .stage2_riscv64 => true,
+            .stage2_llvm, .stage2_x86, .stage2_x86_64, .stage2_wasm, .stage2_riscv64 => true,
             else => false,
         },
         .error_set_has_value => switch (backend) {
-            .stage2_llvm, .stage2_wasm, .stage2_x86_64, .stage2_riscv64 => true,
+            .stage2_llvm, .stage2_wasm, .stage2_x86, .stage2_x86_64, .stage2_riscv64 => true,
             else => false,
         },
         .field_reordering => switch (backend) {
-            .stage2_aarch64, .stage2_c, .stage2_llvm, .stage2_loongarch, .stage2_x86_64, .stage2_wasm, .stage2_riscv64 => true,
+            .stage2_aarch64, .stage2_c, .stage2_llvm, .stage2_loongarch, .stage2_x86, .stage2_x86_64, .stage2_wasm, .stage2_riscv64 => true,
             else => false,
         },
         .separate_thread => switch (backend) {
