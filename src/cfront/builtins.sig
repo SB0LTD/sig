@@ -641,7 +641,7 @@ fn floats(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Er
             .flt, .x87, .quad => {},
             else => return l.no(node, "this builtin with this type"),
         }
-        const c_int = machine.int(l.m.arch);
+        const int_ = machine.int(l.m.arch);
         const v = try l.expr(arg);
         if (starts(u8, name, "isnan")) return try result(l, qt, try l.compare(.not_equal_expr, r, v, v), .i8);
         const m = try magnitude(l, r, v);
@@ -649,8 +649,8 @@ fn floats(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Er
         const infinite = try l.compare(.equal_expr, r, m, inf);
         if (eql(u8, name, "isinf_sign")) {
             const neg = try l.cmpc(.slt, .i8, try signByte(l, r, v), 0);
-            const s = try l.sel(c_int, neg, try l.con(c_int, -1), try l.con(c_int, 1));
-            return .{ .v = try l.sel(c_int, infinite, s, try l.con(c_int, 0)) };
+            const s = try l.sel(int_, neg, try l.con(int_, -1), try l.con(int_, 1));
+            return .{ .v = try l.sel(int_, infinite, s, try l.con(int_, 0)) };
         }
         if (starts(u8, name, "isinf")) return try result(l, qt, infinite, .i8);
         const finite = try l.compare(.less_than_expr, r, m, inf);

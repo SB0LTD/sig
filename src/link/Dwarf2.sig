@@ -2218,7 +2218,7 @@ pub fn genCie(
                 try df_w.writeByte(@as(u8, DW.CFA.offset) + ip);
                 try df_w.writeUleb128(1);
             },
-            .sparc64, .sparc => |arch| {
+            .sparc64, .sparc => |which| {
                 switch (format) {
                     .eh_frame => try df_w.writeAll("zR\x00"),
                     .debug_frame => try df_w.writeAll("\x00" ++ .{
@@ -2236,7 +2236,7 @@ pub fn genCie(
                     },
                     .debug_frame => {},
                 }
-                const bias: u32 = if (arch == .sparc64) sparc64.bias else 0;
+                const bias: u32 = if (which == .sparc64) sparc64.bias else 0;
                 try df_w.writeByte(DW.CFA.def_cfa);
                 try df_w.writeUleb128(sparc64.sp);
                 try df_w.writeUleb128(bias);
