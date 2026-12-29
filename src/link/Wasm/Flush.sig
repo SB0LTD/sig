@@ -521,6 +521,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             src_loc.addError(wasm, "undefined global: {s}", .{name.slice(wasm)});
         }
         for (wasm.table_imports.keys(), wasm.table_imports.values()) |name, table_import_id| {
+            if (wasm.import_table and name == wasm.preloaded_strings.__indirect_function_table) continue;
             const src_loc = table_import_id.value(wasm).source_location;
             src_loc.addError(wasm, "undefined table: {s}", .{name.slice(wasm)});
         }
@@ -613,6 +614,15 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     // dropped in __wasm_init_memory, which is registered as the start function
     // We also initialize bss segments (using memory.fill) as part of this
     // function.
+    if (!is_obj and shared_memory and !wasm.any_passive_inits) {
+        // Even if all of it is zero, the first thread needs its `__tls_base`.
+        for (f.data_segments.keys()) |segment_id| {
+            if (segment_id.isTls(wasm)) {
+                wasm.any_passive_inits = true;
+                break;
+            }
+        }
+    }
     if (!is_obj and wasm.any_passive_inits) {
         try wasm.addFunction(.__wasm_init_memory, &.{}, &.{});
     }
@@ -620,7 +630,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     try wasm.tables.ensureUnusedCapacity(gpa, 1);
 
     if (f.indirect_function_table.entries.len > 0) {
-        if (is_obj) {
+        if (is_obj or wasm.import_table) {
             const name = wasm.preloaded_strings.__indirect_function_table;
             const gop = try wasm.object_table_imports.getOrPut(gpa, name);
             if (!gop.found_existing) gop.value_ptr.* = .{
@@ -637,6 +647,11 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             };
             const import_index: Wasm.TableImport.Index = @fromBackingInt(@intCast(gop.index));
             try wasm.markTableImport(name, gop.value_ptr, import_index);
+            if (!is_obj) {
+                // What the host has to bring: room for the null pointer and every function.
+                gop.value_ptr.limits_min = @intCast(f.indirect_function_table.entries.len + 1);
+                gop.value_ptr.flags.limits_has_max = false;
+            }
         } else {
             wasm.tables.putAssumeCapacity(.__indirect_function_table, {});
         }
@@ -718,9 +733,11 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         .heap_end = undefined,
         .wasm_first_page_end = page_size,
         .tls_base = null,
+        .tls_start = null,
         .tls_align = .none,
         .tls_size = null,
         .init_memory_flag = null,
+        .bss = null,
     };
 
     if (place_stack_first and !is_obj) {
@@ -750,6 +767,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                     .before => switch (category) {
                         .tls => {
                             virtual_addrs.tls_base = if (shared_memory) 0 else @intCast(start_addr);
+                            virtual_addrs.tls_start = @intCast(start_addr);
                             virtual_addrs.tls_align = alignment;
                             seen_tls = .during;
                             break :b f.data_segment_groups.items.len > 0;
@@ -759,10 +777,10 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                     .during => switch (category) {
                         .tls => {
                             virtual_addrs.tls_align = virtual_addrs.tls_align.maxStrict(alignment);
-                            virtual_addrs.tls_size = @intCast(memory_ptr - virtual_addrs.tls_base.?);
                             break :b false;
                         },
                         else => {
+                            virtual_addrs.tls_size = @intCast(memory_ptr - virtual_addrs.tls_start.?);
                             seen_tls = .after;
                             break :b true;
                         },
@@ -790,8 +808,12 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             .end_addr = @intCast(memory_ptr),
         });
         if (category == .tls and seen_tls == .during) {
-            virtual_addrs.tls_size = @intCast(memory_ptr - virtual_addrs.tls_base.?);
+            virtual_addrs.tls_size = @intCast(memory_ptr - virtual_addrs.tls_start.?);
         }
+        if (!is_obj and category == .zero) virtual_addrs.bss = .{
+            .start = f.data_segments.get(first_segment).?,
+            .end = @intCast(memory_ptr),
+        };
     }
 
     if (shared_memory and wasm.any_passive_inits) {
@@ -844,9 +866,13 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         if (diags.hasErrors()) return error.AlreadyReported;
         wasm.memories.limits.max = @intCast(max_memory / page_size);
         wasm.memories.limits.flags.has_max = true;
-        if (shared_memory) wasm.memories.limits.flags.is_shared = true;
         log.debug("maximum memory pages: {d}", .{wasm.memories.limits.max});
+    } else if (shared_memory) {
+        // A shared memory must have a maximum; without one from the user it is the address space.
+        wasm.memories.limits.max = (1 << 32) / page_size;
+        wasm.memories.limits.flags.has_max = true;
     }
+    if (shared_memory) wasm.memories.limits.flags.is_shared = true;
     f.memory_layout_finished = true;
 
     // When we have TLS GOT entries and shared memory is enabled, we must
@@ -964,7 +990,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             const name = if (is_obj) wasm.preloaded_strings.__linear_memory else wasm.preloaded_strings.memory;
             try emitMemoryImport(wasm, binary_bytes, name, &.{
                 // TODO the import_memory option needs to specify from which module
-                .module_name = wasm.object_host_name.unwrap().?,
+                .module_name = wasm.object_host_name.unwrap() orelse wasm.preloaded_strings.env,
                 .limits_min = wasm.memories.limits.min,
                 .limits_max = wasm.memories.limits.max,
                 .limits_has_max = wasm.memories.limits.flags.has_max,
@@ -1042,9 +1068,9 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                 .__heap_base => try appendGlobal(gpa, binary_bytes, 0, virtual_addrs.heap_base, is64),
                 .__heap_end => try appendGlobal(gpa, binary_bytes, 0, virtual_addrs.heap_end, is64),
                 .__stack_pointer => try appendGlobal(gpa, binary_bytes, 1, virtual_addrs.stack_pointer, is64),
-                .__tls_align => try appendGlobal(gpa, binary_bytes, 0, @intCast(virtual_addrs.tls_align.toByteUnits().?), is64),
-                .__tls_base => try appendGlobal(gpa, binary_bytes, 1, virtual_addrs.tls_base.?, is64),
-                .__tls_size => try appendGlobal(gpa, binary_bytes, 0, virtual_addrs.tls_size.?, is64),
+                .__tls_align => try appendGlobal(gpa, binary_bytes, 0, @intCast(virtual_addrs.tls_align.toByteUnits() orelse 1), is64),
+                .__tls_base => try appendGlobal(gpa, binary_bytes, 1, virtual_addrs.tls_base orelse 0, is64),
+                .__tls_size => try appendGlobal(gpa, binary_bytes, 0, virtual_addrs.tls_size orelse 0, is64),
                 .object_global => |i| {
                     const global = i.ptr(wasm);
                     try binary_bytes.appendSlice(gpa, &.{
@@ -1200,7 +1226,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                         ptr.relocations(wasm),
                     );
                 } else {
-                    applyRelocs(binary_bytes.items[code_start..], ptr.offset, ptr.relocations(wasm), wasm);
+                    applyRelocs(binary_bytes.items[code_start..], ptr.offset, 0, ptr.relocations(wasm), wasm);
                 }
             },
             .zcu_func => |i| {
@@ -1317,6 +1343,9 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             }
             if (first_segment_in_group) {
                 first_segment_in_group = false;
+                // The bytes between two groups belong to neither, so that the addresses in
+                // `__wasm_init_memory` and `__wasm_init_tls` are those of the data.
+                if (!is_obj) group_start_addr = segment_vaddr;
                 const group_size = group_end_addr - group_start_addr;
                 log.debug("emit data section group, {d} bytes", .{group_size});
                 const flags: Object.DataSegmentFlags = if (segment_id.isPassive(wasm)) .passive else .active;
@@ -1401,7 +1430,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                                 ptr.relocations(wasm),
                             );
                         } else {
-                            applyRelocs(binary_bytes.items[code_start..], ptr.offset, ptr.relocations(wasm), wasm);
+                            applyRelocs(binary_bytes.items[code_start..], ptr.offset, segment_vaddr, ptr.relocations(wasm), wasm);
                         }
                         break :append;
                     },
@@ -1422,6 +1451,10 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                 try binary_bytes.appendSlice(gpa, code.slice(wasm));
             }
             segment_offset += @intCast(binary_bytes.items.len - code_start);
+        }
+        // Thread-local data can end in zeroes.
+        if (!is_obj and group_index < f.data_segment_groups.items.len) {
+            try binary_bytes.appendNTimes(gpa, 0, group_end_addr - group_start_addr - segment_offset);
         }
 
         replaceVecSectionHeader(binary_bytes, header_offset, .data, @intCast(f.data_segment_groups.items.len));
@@ -1760,10 +1793,15 @@ const VirtualAddrs = struct {
     heap_base: u32,
     heap_end: u32,
     wasm_first_page_end: u32,
+    /// Initial value of `__tls_base`. With shared memory every thread sets its own.
     tls_base: ?u32,
+    /// Address of the thread-local data, which thread-local relocations are relative to.
+    tls_start: ?u32,
     tls_align: Alignment,
     tls_size: ?u32,
     init_memory_flag: ?u32,
+    /// The zero-initialized data at the end of the data, which has no segment in the output.
+    bss: ?struct { start: u32, end: u32 },
 };
 
 fn emitNameSection(
@@ -2319,8 +2357,22 @@ fn processRelocs(
                 .pointee = .{ .function = .fromObjectFunctionHandlingWeak(wasm, pointee.function) },
                 .addend = addend,
             }),
-            .function_offset_i32 => @panic("TODO this value is not known yet"),
-            .function_offset_i64 => @panic("TODO this value is not known yet"),
+            .function_offset_i32,
+            .function_offset_i64,
+            .table_index_rel_sleb,
+            .table_index_rel_sleb64,
+            => out.appendAssumeCapacity(.{
+                .tag = switch (tag) {
+                    .function_offset_i32 => .function_offset_i32,
+                    .function_offset_i64 => .function_offset_i64,
+                    .table_index_rel_sleb => .table_index_rel_sleb,
+                    .table_index_rel_sleb64 => .table_index_rel_sleb64,
+                    else => unreachable,
+                },
+                .offset = rebased_offset,
+                .pointee = .{ .function = .fromObjectFunctionHandlingWeak(wasm, pointee.function) },
+                .addend = addend,
+            }),
             .table_index_i32 => out.appendAssumeCapacity(.{
                 .tag = .table_index_i32,
                 .offset = rebased_offset,
@@ -2333,8 +2385,6 @@ fn processRelocs(
                 .pointee = .{ .function = .fromObjectFunctionHandlingWeak(wasm, pointee.function) },
                 .addend = addend,
             }),
-            .table_index_rel_sleb => @panic("TODO what does this reloc tag mean?"),
-            .table_index_rel_sleb64 => @panic("TODO what does this reloc tag mean?"),
             .table_index_sleb => out.appendAssumeCapacity(.{
                 .tag = .table_index_sleb,
                 .offset = rebased_offset,
@@ -2360,8 +2410,22 @@ fn processRelocs(
                 .pointee = .{ .function = .fromSymbolName(wasm, pointee.symbol_name) },
                 .addend = addend,
             }),
-            .function_import_offset_i32 => @panic("TODO this value is not known yet"),
-            .function_import_offset_i64 => @panic("TODO this value is not known yet"),
+            .function_import_offset_i32,
+            .function_import_offset_i64,
+            .table_import_index_rel_sleb,
+            .table_import_index_rel_sleb64,
+            => out.appendAssumeCapacity(.{
+                .tag = switch (tag) {
+                    .function_import_offset_i32 => .function_offset_i32,
+                    .function_import_offset_i64 => .function_offset_i64,
+                    .table_import_index_rel_sleb => .table_index_rel_sleb,
+                    .table_import_index_rel_sleb64 => .table_index_rel_sleb64,
+                    else => unreachable,
+                },
+                .offset = rebased_offset,
+                .pointee = .{ .function = .fromSymbolName(wasm, pointee.symbol_name) },
+                .addend = addend,
+            }),
             .table_import_index_i32 => out.appendAssumeCapacity(.{
                 .tag = .table_index_i32,
                 .offset = rebased_offset,
@@ -2374,8 +2438,6 @@ fn processRelocs(
                 .pointee = .{ .function = .fromSymbolName(wasm, pointee.symbol_name) },
                 .addend = addend,
             }),
-            .table_import_index_rel_sleb => @panic("TODO what does this reloc tag mean?"),
-            .table_import_index_rel_sleb64 => @panic("TODO what does this reloc tag mean?"),
             .table_import_index_sleb => out.appendAssumeCapacity(.{
                 .tag = .table_index_sleb,
                 .offset = rebased_offset,
@@ -2423,15 +2485,15 @@ fn processRelocs(
             .memory_addr_sleb64,
             .memory_addr_tls_sleb,
             .memory_addr_tls_sleb64,
+            .memory_addr_locrel_i32,
+            .memory_addr_rel_sleb,
+            .memory_addr_rel_sleb64,
             => out.appendAssumeCapacity(.{
                 .tag = memoryRelocationType(tag),
                 .offset = rebased_offset,
                 .pointee = .{ .data = .fromObjectData(wasm, pointee.data) },
                 .addend = addend,
             }),
-            .memory_addr_locrel_i32 => @panic("TODO implement relocation memory_addr_locrel_i32"),
-            .memory_addr_rel_sleb => @panic("TODO implement relocation memory_addr_rel_sleb"),
-            .memory_addr_rel_sleb64 => @panic("TODO implement relocation memory_addr_rel_sleb64"),
 
             .memory_addr_import_i32,
             .memory_addr_import_i64,
@@ -2439,17 +2501,17 @@ fn processRelocs(
             .memory_addr_import_leb64,
             .memory_addr_import_sleb,
             .memory_addr_import_sleb64,
+            .memory_addr_import_locrel_i32,
+            .memory_addr_import_rel_sleb,
+            .memory_addr_import_rel_sleb64,
+            .memory_addr_import_tls_sleb,
+            .memory_addr_import_tls_sleb64,
             => out.appendAssumeCapacity(.{
                 .tag = memoryRelocationType(tag),
                 .offset = rebased_offset,
                 .pointee = .{ .data = .fromSymbolName(wasm, pointee.symbol_name) },
                 .addend = addend,
             }),
-            .memory_addr_import_locrel_i32 => @panic("TODO implement relocation memory_addr_import_locrel_i32"),
-            .memory_addr_import_rel_sleb => @panic("TODO implement relocation memory_addr_import_rel_sleb"),
-            .memory_addr_import_rel_sleb64 => @panic("TODO implement memory_addr_import_rel_sleb64"),
-            .memory_addr_import_tls_sleb => @panic("TODO"),
-            .memory_addr_import_tls_sleb64 => @panic("TODO"),
 
             .section_offset_i32 => @panic("TODO this value is not known yet"),
 
@@ -2493,7 +2555,14 @@ fn memoryRelocationType(tag: Wasm.ObjectRelocation.Tag) Object.RelocationType {
     };
 }
 
-fn applyRelocs(code: []u8, code_offset: u32, relocs: Wasm.ObjectRelocation.IterableSlice, wasm: *const Wasm) void {
+/// `code_addr` is the address of `code` in memory, which only data has.
+fn applyRelocs(
+    code: []u8,
+    code_offset: u32,
+    code_addr: u32,
+    relocs: Wasm.ObjectRelocation.IterableSlice,
+    wasm: *const Wasm,
+) void {
     for (
         relocs.slice.tags(wasm),
         relocs.slice.pointees(wasm),
@@ -2509,8 +2578,16 @@ fn applyRelocs(code: []u8, code_offset: u32, relocs: Wasm.ObjectRelocation.Itera
             .function_offset_i64 => @panic("TODO this value is not known yet"),
             .table_index_i32 => reloc_u32_table_index(sliced_code, .fromObjectFunctionHandlingWeak(wasm, pointee.function)),
             .table_index_i64 => reloc_u64_table_index(sliced_code, .fromObjectFunctionHandlingWeak(wasm, pointee.function)),
-            .table_index_rel_sleb => @panic("TODO what does this reloc tag mean?"),
-            .table_index_rel_sleb64 => @panic("TODO what does this reloc tag mean?"),
+            // `Object.parse` refuses position-independent code in anything but relocatable output.
+            .table_index_rel_sleb,
+            .table_index_rel_sleb64,
+            .table_import_index_rel_sleb,
+            .table_import_index_rel_sleb64,
+            .memory_addr_rel_sleb,
+            .memory_addr_rel_sleb64,
+            .memory_addr_import_rel_sleb,
+            .memory_addr_import_rel_sleb64,
+            => unreachable,
             .table_index_sleb => reloc_sleb_table_index(sliced_code, .fromObjectFunctionHandlingWeak(wasm, pointee.function)),
             .table_index_sleb64 => reloc_sleb64_table_index(sliced_code, .fromObjectFunctionHandlingWeak(wasm, pointee.function)),
 
@@ -2520,8 +2597,6 @@ fn applyRelocs(code: []u8, code_offset: u32, relocs: Wasm.ObjectRelocation.Itera
             .function_import_offset_i64 => @panic("TODO this value is not known yet"),
             .table_import_index_i32 => reloc_u32_table_index(sliced_code, .fromSymbolName(wasm, pointee.symbol_name)),
             .table_import_index_i64 => reloc_u64_table_index(sliced_code, .fromSymbolName(wasm, pointee.symbol_name)),
-            .table_import_index_rel_sleb => @panic("TODO what does this reloc tag mean?"),
-            .table_import_index_rel_sleb64 => @panic("TODO what does this reloc tag mean?"),
             .table_import_index_sleb => reloc_sleb_table_index(sliced_code, .fromSymbolName(wasm, pointee.symbol_name)),
             .table_import_index_sleb64 => reloc_sleb64_table_index(sliced_code, .fromSymbolName(wasm, pointee.symbol_name)),
 
@@ -2535,25 +2610,21 @@ fn applyRelocs(code: []u8, code_offset: u32, relocs: Wasm.ObjectRelocation.Itera
             .memory_addr_i64 => reloc_u64_addr(sliced_code, .fromObjectData(wasm, pointee.data, addend.*)),
             .memory_addr_leb => reloc_leb_addr(sliced_code, .fromObjectData(wasm, pointee.data, addend.*)),
             .memory_addr_leb64 => reloc_leb64_addr(sliced_code, .fromObjectData(wasm, pointee.data, addend.*)),
-            .memory_addr_locrel_i32 => @panic("TODO implement relocation memory_addr_locrel_i32"),
-            .memory_addr_rel_sleb => @panic("TODO implement relocation memory_addr_rel_sleb"),
-            .memory_addr_rel_sleb64 => @panic("TODO implement relocation memory_addr_rel_sleb64"),
+            .memory_addr_locrel_i32 => reloc_i32_locrel(sliced_code, .fromObjectData(wasm, pointee.data, addend.*), code_addr + (offset - code_offset)),
             .memory_addr_sleb => reloc_sleb_addr(sliced_code, .fromObjectData(wasm, pointee.data, addend.*)),
             .memory_addr_sleb64 => reloc_sleb64_addr(sliced_code, .fromObjectData(wasm, pointee.data, addend.*)),
-            .memory_addr_tls_sleb => reloc_sleb_addr(sliced_code, .fromObjectData(wasm, pointee.data, addend.*)),
-            .memory_addr_tls_sleb64 => reloc_sleb64_addr(sliced_code, .fromObjectData(wasm, pointee.data, addend.*)),
+            .memory_addr_tls_sleb => reloc_sleb_addr(sliced_code, RelocAddr.fromObjectData(wasm, pointee.data, addend.*).threadLocal(wasm)),
+            .memory_addr_tls_sleb64 => reloc_sleb64_addr(sliced_code, RelocAddr.fromObjectData(wasm, pointee.data, addend.*).threadLocal(wasm)),
 
             .memory_addr_import_i32 => reloc_u32_addr(sliced_code, .fromSymbolName(wasm, pointee.symbol_name, addend.*)),
             .memory_addr_import_i64 => reloc_u64_addr(sliced_code, .fromSymbolName(wasm, pointee.symbol_name, addend.*)),
             .memory_addr_import_leb => reloc_leb_addr(sliced_code, .fromSymbolName(wasm, pointee.symbol_name, addend.*)),
             .memory_addr_import_leb64 => reloc_leb64_addr(sliced_code, .fromSymbolName(wasm, pointee.symbol_name, addend.*)),
-            .memory_addr_import_locrel_i32 => @panic("TODO implement relocation memory_addr_import_locrel_i32"),
-            .memory_addr_import_rel_sleb => @panic("TODO implement relocation memory_addr_import_rel_sleb"),
-            .memory_addr_import_rel_sleb64 => @panic("TODO implement memory_addr_import_rel_sleb64"),
+            .memory_addr_import_locrel_i32 => reloc_i32_locrel(sliced_code, .fromSymbolName(wasm, pointee.symbol_name, addend.*), code_addr + (offset - code_offset)),
             .memory_addr_import_sleb => reloc_sleb_addr(sliced_code, .fromSymbolName(wasm, pointee.symbol_name, addend.*)),
             .memory_addr_import_sleb64 => reloc_sleb64_addr(sliced_code, .fromSymbolName(wasm, pointee.symbol_name, addend.*)),
-            .memory_addr_import_tls_sleb => @panic("TODO"),
-            .memory_addr_import_tls_sleb64 => @panic("TODO"),
+            .memory_addr_import_tls_sleb => reloc_sleb_addr(sliced_code, RelocAddr.fromSymbolName(wasm, pointee.symbol_name, addend.*).threadLocal(wasm)),
+            .memory_addr_import_tls_sleb64 => reloc_sleb64_addr(sliced_code, RelocAddr.fromSymbolName(wasm, pointee.symbol_name, addend.*).threadLocal(wasm)),
 
             .section_offset_i32 => @panic("TODO this value is not known yet"),
 
@@ -2578,7 +2649,7 @@ fn reloc_sleb_table_index(code: []u8, i: IndirectFunctionTableIndex) void {
 }
 
 fn reloc_sleb64_table_index(code: []u8, i: IndirectFunctionTableIndex) void {
-    leb.writeFixed(11, code[0..11], .signed, i.toAbi());
+    leb.writeFixed(10, code[0..10], .signed, i.toAbi());
 }
 
 fn reloc_u32_function(code: []u8, function: Wasm.OutputFunctionIndex) void {
@@ -2630,10 +2701,20 @@ const RelocAddr = struct {
     fn fromAddr(addr: u32, addend: i32) RelocAddr {
         return .{ .addr = @intCast(@as(i64, addr) + addend) };
     }
+
+    /// The offset in the thread-local data, which the program adds to `__tls_base`.
+    fn threadLocal(ra: RelocAddr, wasm: *const Wasm) RelocAddr {
+        return .{ .addr = ra.addr -% (wasm.flush_buffer.virtual_addrs.tls_start orelse 0) };
+    }
 };
 
 fn reloc_u32_addr(code: []u8, ra: RelocAddr) void {
     mem.writeInt(u32, code[0..4], ra.addr, .little);
+}
+
+/// Relative to the location itself.
+fn reloc_i32_locrel(code: []u8, ra: RelocAddr, location: u32) void {
+    mem.writeInt(u32, code[0..4], ra.addr -% location, .little);
 }
 
 fn reloc_u64_addr(code: []u8, ra: RelocAddr) void {
@@ -2645,7 +2726,7 @@ fn reloc_leb_addr(code: []u8, ra: RelocAddr) void {
 }
 
 fn reloc_leb64_addr(code: []u8, ra: RelocAddr) void {
-    leb.writeFixed(11, code[0..11], .unsigned, ra.addr);
+    leb.writeFixed(10, code[0..10], .unsigned, ra.addr);
 }
 
 fn reloc_sleb_addr(code: []u8, ra: RelocAddr) void {
@@ -2653,7 +2734,7 @@ fn reloc_sleb_addr(code: []u8, ra: RelocAddr) void {
 }
 
 fn reloc_sleb64_addr(code: []u8, ra: RelocAddr) void {
-    leb.writeFixed(11, code[0..11], .signed, ra.addr);
+    leb.writeFixed(10, code[0..10], .signed, ra.addr);
 }
 
 fn reloc_leb_table(code: []u8, table: Wasm.TableIndex) void {
@@ -2757,13 +2838,13 @@ fn emitInitMemoryFunction(wasm: *const Wasm, binary_bytes: *ArrayList(u8)) Alloc
             // TLS data for the first/main thread.
             appendReservedI32Const(binary_bytes, start_addr);
             binary_bytes.appendAssumeCapacity(@backingInt(std.wasm.Opcode.global_set));
-            appendReservedUleb32(binary_bytes, virtual_addrs.tls_base.?);
+            appendReservedUleb32(binary_bytes, @intCast(wasm.globals.getIndex(.__tls_base).?));
         }
 
         appendReservedI32Const(binary_bytes, 0);
         appendReservedI32Const(binary_bytes, segment_size);
         binary_bytes.appendAssumeCapacity(@backingInt(std.wasm.Opcode.misc_prefix));
-        if (segment.isBss(wasm)) {
+        if (segment.isBss(wasm) and !segment.isTls(wasm)) {
             // fill bss segment with zeroes
             appendReservedUleb32(binary_bytes, @backingInt(std.wasm.MiscOpcode.memory_fill));
         } else {
@@ -2771,6 +2852,16 @@ fn emitInitMemoryFunction(wasm: *const Wasm, binary_bytes: *ArrayList(u8)) Alloc
             appendReservedUleb32(binary_bytes, @backingInt(std.wasm.MiscOpcode.memory_init));
             appendReservedUleb32(binary_bytes, @intCast(segment_index));
         }
+        binary_bytes.appendAssumeCapacity(0); // memory index immediate
+    }
+
+    if (virtual_addrs.bss) |bss| {
+        try binary_bytes.ensureUnusedCapacity(gpa, 6 * 3 + 1 + 5 + 1);
+        appendReservedI32Const(binary_bytes, bss.start);
+        appendReservedI32Const(binary_bytes, 0);
+        appendReservedI32Const(binary_bytes, bss.end - bss.start);
+        binary_bytes.appendAssumeCapacity(@backingInt(std.wasm.Opcode.misc_prefix));
+        appendReservedUleb32(binary_bytes, @backingInt(std.wasm.MiscOpcode.memory_fill));
         binary_bytes.appendAssumeCapacity(0); // memory index immediate
     }
 
@@ -2837,8 +2928,6 @@ fn emitInitTlsFunction(wasm: *const Wasm, bytes: *ArrayList(u8)) Allocator.Error
     const comp = wasm.base.comp;
     const gpa = comp.gpa;
 
-    assert(comp.config.shared_memory);
-
     try bytes.ensureUnusedCapacity(gpa, 5 * 10 + 8);
 
     appendReservedUleb32(bytes, 0); // no locals
@@ -2846,7 +2935,7 @@ fn emitInitTlsFunction(wasm: *const Wasm, bytes: *ArrayList(u8)) Allocator.Error
     // If there's a TLS segment, initialize it during runtime using the bulk-memory feature
     // TLS segment is always the first one due to how we sort the data segments.
     const data_segments = wasm.flush_buffer.data_segments.keys();
-    if (data_segments.len > 0 and data_segments[0].isTls(wasm)) {
+    if (comp.config.shared_memory and data_segments.len > 0 and data_segments[0].isTls(wasm)) {
         const start_addr = wasm.flush_buffer.data_segments.values()[0];
         const end_addr = wasm.flush_buffer.data_segment_groups.items[0].end_addr;
         const group_size = end_addr - start_addr;

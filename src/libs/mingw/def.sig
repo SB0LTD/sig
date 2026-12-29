@@ -41,7 +41,11 @@ pub const ModuleDefinition = struct {
     /// Modifies `exports` such that import library generation will
     /// behave as expected. Based on LLVM's dlltool driver.
     pub fn fixupForImportLibraryGeneration(self: *ModuleDefinition, machine_type: std.coff.IMAGE.FILE.MACHINE) void {
-        const kill_at = true;
+        self.fixupForImportLibrary(machine_type, true);
+    }
+
+    /// `kill_at`: the DLL exports `foo` where the program calls `foo@4`.
+    pub fn fixupForImportLibrary(self: *ModuleDefinition, machine_type: std.coff.IMAGE.FILE.MACHINE, kill_at: bool) void {
         for (self.exports.items) |*e| {
             // If ExtName is set (if the "ExtName = Name" syntax was used), overwrite
             // Name with ExtName and clear ExtName. When only creating an import
@@ -526,7 +530,7 @@ pub const Parser = struct {
                         else
                             try arena.dupe(u8, name_tok.slice(self.tokenizer.source));
 
-                        const ext_name: ?[]const u8 = if (ext_name_tok) |ext_name| if (name_needs_underscore)
+                        const ext_name: ?[]const u8 = if (ext_name_tok) |ext_name| if (ext_name_needs_underscore)
                             try std.mem.concat(arena, u8, &.{ "_", ext_name.slice(self.tokenizer.source) })
                         else
                             try arena.dupe(u8, ext_name.slice(self.tokenizer.source)) else null;

@@ -11,6 +11,63 @@ literal_relocs: []const Reloc.Literal,
 /// symbol branches / symbol-address materializations). Freed by `deinit`.
 /// Other `global_relocs` names are static string literals and are not owned.
 owned_reloc_names: []const [*:0]const u8 = &.{},
+/// Where source positions change, from the last to the first, like `body`.
+marks: []const Mark = &.{},
+/// The names of variables in `marks`.
+mark_names: []const u8 = &.{},
+
+pub const Mark = struct {
+    /// How many instructions of the body follow.
+    label: u32,
+    what: union(enum) {
+        /// Counted from the declaration of the function it is in.
+        stmt: struct { line: u32, column: u32 },
+        enter_inline: InternPool.Index,
+        leave_inline,
+        enter_block,
+        leave_block,
+        /// An argument or variable that is there from here to the end of its block.
+        variable: struct { arg: bool, name: Name, type: InternPool.Index, place: Place },
+        /// More arguments without names.
+        var_args,
+    },
+
+    pub const Name = struct {
+        start: u32,
+        len: u32,
+
+        pub const none: Name = .{ .start = std.math.maxInt(u32), .len = 0 };
+    };
+    pub const Place = union(enum) {
+        memory: Memory,
+        /// Memory holds its address.
+        pointer: Memory,
+        value: InternPool.Index,
+        /// Where this instruction put it. Only while instructions are selected.
+        alloc: @import("../../Air.sig").Inst.Index,
+        /// It has no place, or none that is sure.
+        unknown,
+
+        /// After the prologue neither register changes.
+        pub const Memory = struct {
+            base: enum { fp, sp },
+            offset: i32,
+
+            /// As DWARF counts registers.
+            fn register(m: Memory) u32 {
+                return switch (m.base) {
+                    .fp => 29,
+                    .sp => 31,
+                };
+            }
+        };
+    };
+
+    fn nameOf(mir: *const Mir, name: Name) ?[]const u8 {
+        if (name.start == Name.none.start) return null;
+        return mir.mark_names[name.start..][0..name.len];
+    }
+};
 
 pub const Reloc = struct {
     label: u32,
@@ -53,6 +110,8 @@ pub fn deinit(mir: *Mir, gpa: std.mem.Allocator) void {
     gpa.free(mir.literal_relocs);
     for (mir.owned_reloc_names) |name| gpa.free(std.mem.span(name));
     gpa.free(mir.owned_reloc_names);
+    gpa.free(mir.marks);
+    gpa.free(mir.mark_names);
     mir.* = undefined;
 }
 
@@ -61,11 +120,25 @@ pub fn emit(
     lf: *link.File,
     pt: Zcu.PerThread,
     func_index: InternPool.Index,
+    atom_id: link.File.AtomId,
+    w: *std.Io.Writer,
+    debug_output: link.File.DebugInfoOutput,
+) link.EmitError!void {
+    mir.emitAll(lf, pt, func_index, atom_id, w, debug_output) catch |err| switch (err) {
+        error.AlreadyReported, error.Canceled, error.OutOfMemory, error.WriteFailed => |e| return e,
+        else => return pt.zcu.codegenFail(pt.zcu.funcInfo(func_index).owner_nav, "emit MIR failed: {s}", .{@errorName(err)}),
+    };
+}
+
+fn emitAll(
+    mir: Mir,
+    lf: *link.File,
+    pt: Zcu.PerThread,
+    func_index: InternPool.Index,
     atom_index: link.File.AtomId,
     w: *std.Io.Writer,
     debug_output: link.File.DebugInfoOutput,
 ) !void {
-    _ = debug_output;
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
     const func = zcu.funcInfo(func_index);
@@ -91,6 +164,126 @@ pub fn emit(
     emitInstructionsBackward(w, mir.body) catch unreachable;
     const body_end: u32 = @intCast(w.end);
     emitInstructionsBackward(w, mir.epilogue) catch unreachable;
+    switch (debug_output) {
+        .code_view => |wip| {
+            wip.setPrologueEnd(Instruction.size * mir.prologue.len);
+            var it = std.mem.reverseIterator(mir.marks);
+            while (it.next()) |mark| {
+                const pc = body_end - Instruction.size * mark.label;
+                switch (mark.what) {
+                    .stmt => |x| try wip.setLine(pc, x.line, x.column, true),
+                    .enter_inline => |callee| try wip.enterInlineFunc(pc, callee),
+                    .leave_inline => try wip.leaveInlineFunc(pc),
+                    .enter_block => try wip.enterBlock(pc),
+                    .leave_block => try wip.leaveBlock(pc),
+                    .variable => |x| switch (x.place) {
+                        .value => |value| try wip.addConstant(Mark.nameOf(&mir, x.name), value),
+                        else => try wip.addVariable(Mark.nameOf(&mir, x.name), x.type, switch (x.place) {
+                            .memory => |m| .{ .memory = .{ .reg = m.register(), .offset = m.offset } },
+                            .pointer => |m| .{ .pointer = .{ .reg = m.register(), .offset = m.offset } },
+                            .value, .alloc, .unknown => .unknown,
+                        }),
+                    },
+                    .var_args => {},
+                }
+            }
+            if (mir.epilogue.len > 0) try wip.setLine(body_end, func.rbrace_line, func.rbrace_column, true);
+        },
+        inline .dwarf, .dwarf2 => |dwarf, tag| {
+            const Loc = switch (tag) {
+                .dwarf => link.File.Dwarf.Loc,
+                .dwarf2 => link.File.Dwarf2.Loc,
+                .code_view, .eh_frame, .none => comptime unreachable,
+            };
+            var line = func.lbrace_line;
+            var column = func.lbrace_column;
+            var last: usize = 0;
+            var current = func_index;
+            var callers: std.ArrayList(InternPool.Index) = .empty;
+            defer callers.deinit(zcu.gpa);
+            try dwarf.setPrologueEnd();
+            var it = std.mem.reverseIterator(mir.marks);
+            while (it.next()) |mark| {
+                const pc = body_end - Instruction.size * mark.label;
+                const moved = switch (mark.what) {
+                    .stmt => |x| {
+                        if (x.column != column) try dwarf.setColumn(x.column);
+                        try dwarf.advanceLineAndPc(@as(i33, x.line) - line, pc - last, false);
+                        line = x.line;
+                        column = x.column;
+                        last = pc;
+                        continue;
+                    },
+                    .enter_inline => |callee| moved: {
+                        try callers.append(zcu.gpa, current);
+                        current = callee;
+                        break :moved try dwarf.enterInlineFunc(callee, pc, line, column);
+                    },
+                    .leave_inline => moved: {
+                        current = callers.pop().?;
+                        break :moved try dwarf.leaveInlineFunc(current, pc);
+                    },
+                    .enter_block => {
+                        try dwarf.enterBlock(pc);
+                        continue;
+                    },
+                    .leave_block => {
+                        try dwarf.leaveBlock(pc);
+                        continue;
+                    },
+                    .variable => |x| {
+                        const name = Mark.nameOf(&mir, x.name);
+                        var base: Loc = undefined;
+                        var offset: Loc = undefined;
+                        var address: Loc = undefined;
+                        switch (x.place) {
+                            .memory, .pointer => |m| {
+                                base = .{ .breg = m.register() };
+                                offset = .{ .consts = m.offset };
+                                address = .{ .plus = .{ &base, &offset } };
+                            },
+                            .value, .alloc, .unknown => {},
+                        }
+                        switch (x.place) {
+                            .value => |value| try dwarf.genLocalConstDebugInfo(
+                                if (x.arg) .comptime_arg else .local_const,
+                                name,
+                                .fromInterned(value),
+                            ),
+                            else => try dwarf.genLocalVarDebugInfo(
+                                if (x.arg) .arg else .local_var,
+                                name,
+                                .fromInterned(x.type),
+                                switch (x.place) {
+                                    .memory => address,
+                                    .pointer => .{ .deref = &address },
+                                    .value, .alloc, .unknown => .empty,
+                                },
+                            ),
+                        }
+                        continue;
+                    },
+                    .var_args => {
+                        try dwarf.genVarArgsDebugInfo();
+                        continue;
+                    },
+                };
+                // Lines count from the declaration; an incremental line table starts again there.
+                if (moved) {
+                    line = 0;
+                    column = 0;
+                }
+            }
+            if (mir.epilogue.len > 0) {
+                try dwarf.setEpilogueBegin();
+                if (func.rbrace_column != column) try dwarf.setColumn(func.rbrace_column);
+                try dwarf.advanceLineAndPc(@as(i33, func.rbrace_line) - line, body_end - last, false);
+                last = body_end;
+            }
+            try dwarf.advanceLineAndPc(0, w.end - last, true);
+        },
+        .eh_frame, .none => {},
+    }
     w.splatByteAll(0, Instruction.size * literals_align_gap) catch unreachable;
     w.writeAll(@ptrCast(mir.literals)) catch unreachable;
     mir_log.debug("", .{});

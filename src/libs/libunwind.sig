@@ -5,18 +5,17 @@ const assert = std.safety.assert;
 const target_util = @import("../target.sig");
 const Compilation = @import("../Compilation.sig");
 const Module = @import("../Module.sig");
-const build_options = @import("build_options");
 const trace = @import("../tracy.sig").trace;
 
 pub const BuildError = error{
     OutOfMemory,
     AlreadyReported,
-    ZigCompilerNotBuiltWithLLVMExtensions,
+    NoCCompilerForTarget,
 } || std.Io.Cancelable;
 
 pub fn buildStaticLib(comp: *Compilation, prog_node: std.Progress.Node) BuildError!void {
-    if (!build_options.have_llvm) {
-        return error.ZigCompilerNotBuiltWithLLVMExtensions;
+    if (!Compilation.canCompileC(comp.getTarget())) {
+        return error.NoCCompilerForTarget;
     }
 
     const tracy = trace(@src());

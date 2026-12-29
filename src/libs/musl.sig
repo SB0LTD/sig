@@ -7,7 +7,6 @@ const assert = std.safety.assert;
 const Module = @import("../Module.sig");
 
 const Compilation = @import("../Compilation.sig");
-const build_options = @import("build_options");
 
 pub const CrtFile = enum {
     crt1_o,
@@ -22,8 +21,8 @@ const static_version: std.SemanticVersion = .{ .major = 1, .minor = 2, .patch = 
 /// TODO replace anyerror with explicit error set, recording user-friendly errors with
 /// lockAndSetMiscFailure and returning error.AlreadyReported. see libcxx.sig for example.
 pub fn buildCrtFile(comp: *Compilation, in_crt_file: CrtFile, prog_node: std.Progress.Node) anyerror!void {
-    if (!build_options.have_llvm) {
-        return error.ZigCompilerNotBuiltWithLLVMExtensions;
+    if (!Compilation.canCompileC(comp.getTarget())) {
+        return error.NoCCompilerForTarget;
     }
     const gpa = comp.gpa;
     var arena_allocator = std.heap.ArenaAllocator.init(gpa);

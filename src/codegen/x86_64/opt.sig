@@ -13,6 +13,7 @@ const CodeGen = @import("CodeGen.sig");
 const Mir = @import("Mir.sig");
 const Lower = @import("Lower.sig");
 const abi = @import("abi.sig");
+const stack_protector = @import("../stack_protector.sig");
 const bits = @import("bits.sig");
 const Register = bits.Register;
 
@@ -43,14 +44,25 @@ fn context(cg: *CodeGen, call_info: *const CodeGen.CallMCValues) front.Ctx {
             .clz = cg.hasFeature(.lzcnt),
             .ctz = cg.hasFeature(.bmi),
             .popcnt = cg.hasFeature(.popcnt),
+            .half = true,
         },
         .arch = .{ .x86_64 = .{ .cg = cg, .own = call_info } },
+        .trace = .{ .loc = ir.Loc.gp(traceReg().enc()), .back = true },
+        .va_list = .{ .kind = if (cg.target.os.tag == .windows or cg.target.os.tag == .uefi) .pointer else .x86_64_sysv },
     };
+}
+
+/// `resolveCallingConventionValues` keeps it free.
+fn traceReg() Register {
+    const all = abi.getCAbiIntParamRegs(.auto);
+    return all[all.len - 1];
 }
 
 /// Whether `cg`'s function has been generated.
 pub fn generate(cg: *CodeGen, func: *const InternPool.Key.Func, call_info: *const CodeGen.CallMCValues) std.mem.Allocator.Error!bool {
     if (cg.target.cpu.arch != .x86_64 or !front.wants(cg.pt, cg.mod, func, cg.air.instructions.len)) return false;
+    // Only the frames of `CodeGen` have a guard value.
+    if (stack_protector.needed(cg.pt.zcu, cg.mod, cg.air)) return false;
     const cx = context(cg, call_info);
     return front.drive(&cx, func, Job{ .cg = cg, .cx = &cx, .func = func, .call_info = call_info });
 }
@@ -60,6 +72,8 @@ pub fn summarize(pt: Zcu.PerThread, func_index: InternPool.Index, air: Air, live
     const zcu = pt.zcu;
     const func = zcu.funcInfo(func_index);
     const mod = zcu.navFileScope(func.owner_nav).mod.?;
+    // Its array must not end up in the frame of a caller that has no guard value.
+    if (stack_protector.needed(zcu, mod, air)) return;
     var cg: CodeGen = .{
         .gpa = zcu.gpa,
         .pt = pt,
@@ -89,23 +103,44 @@ pub const Abi = struct {
     /// Of the function itself.
     own: *const CodeGen.CallMCValues,
 
-    pub fn convention(x: Abi, b: *front.Build, info: InternPool.Key.FuncType, call: bool, out: *front.Conv) Error!void {
-        if (!call) return fill(b, info, x.own, out);
-        var ci = x.cg.resolveCallingConventionValues(info, &.{}, .call_frame) catch |e| switch (e) {
+    pub fn convention(x: Abi, b: *front.Build, info: InternPool.Key.FuncType, more: []const Type, call: bool, out: *front.Conv) Error!void {
+        if (!call) return fill(b, info, more, x.own, out);
+        var ci = x.cg.resolveCallingConventionValues(info, more, .call_frame) catch |e| switch (e) {
             error.OutOfMemory => |y| return y,
             else => return no("calling convention"),
         };
         defer ci.deinit(x.cg);
-        try fill(b, info, &ci, out);
+        try fill(b, info, more, &ci, out);
     }
-    fn fill(b: *front.Build, info: InternPool.Key.FuncType, ci: *const CodeGen.CallMCValues, out: *front.Conv) Error!void {
+    fn fill(b: *front.Build, info: InternPool.Key.FuncType, more: []const Type, ci: *const CodeGen.CallMCValues, out: *front.Conv) Error!void {
         const zcu = b.cg.pt.zcu;
         const c_abi = info.cc != .auto;
         out.stack = ci.stack_byte_count;
         out.stack_align = @intCast(ci.stack_align.toByteUnits().?);
-        for (info.param_types.get(&zcu.intern_pool), ci.args, out.args[0..ci.args.len]) |ty, m, *o| {
-            if (m != .none) o.* = .{ .pieces = try pieces(b, .fromInterned(ty), m), .extend = c_abi and m == .register };
+        const params = info.param_types.get(&zcu.intern_pool);
+        for (ci.args, out.args[0..ci.args.len], 0..) |m, *o, i| {
+            const ty: Type = if (i < params.len) .fromInterned(params[i]) else more[i - params.len];
+            if (m == .none or m == .unreach) continue;
+            o.* = .{ .pieces = try pieces(b, ty, m), .extend = c_abi and m == .register, .by_ref = m == .indirect or m == .indirect_load_frame };
         }
+        if (info.is_var_args and info.cc == .x86_64_sysv) out.told = .{ .loc = ir.Loc.gp(0), .n = ci.fp_count };
+        if (info.is_var_args) out.va = switch (info.cc) {
+            .x86_64_sysv => .{
+                .stack = 16,
+                .named = std.mem.alignForward(u32, @intCast(ci.stack_byte_count), 8),
+                .gp = .{ .regs = &.{ 7, 6, 2, 1, 8, 9 }, .used = @intCast(ci.gp_count) },
+                .sse = .{ .regs = &.{ 0, 1, 2, 3, 4, 5, 6, 7 }, .used = @intCast(ci.fp_count) },
+            },
+            // Every argument has one register or one place on the stack, which begins with places
+            // for the registers.
+            .x86_64_win => .{
+                .stack = 16,
+                .named = @intCast(8 * params.len),
+                .gp = .{ .regs = &.{ 1, 2, 8, 9 }, .used = @intCast(@min(4, params.len)) },
+                .home = .stack,
+            },
+            else => null,
+        };
         out.ret = switch (ci.return_value.long) {
             .indirect => |r| .{ .memory = .{ .in = ir.Loc.gp(r.reg.enc()), .out = ir.Loc.gp(ci.return_value.short.indirect.reg.enc()) } },
             else => .{ .value = .{ .pieces = try pieces(b, .fromInterned(info.return_type), ci.return_value.short), .extend = c_abi } },
@@ -116,16 +151,37 @@ pub const Abi = struct {
         switch (m) {
             .none, .unreach => {},
             .register => |x| try piece(b, &r, x, 0, b.tySize(ty), ty),
-            .register_pair => |x| for (x, 0..) |y, i| try piece(b, &r, y, 8 * i, b.tySize(ty), ty),
+            .register_pair => |x| try row(b, &r, &x, ty),
+            .register_triple => |x| try row(b, &r, &x, ty),
+            .register_quadruple => |x| try row(b, &r, &x, ty),
+            // Variable arguments on Windows: a float in both kinds of register.
+            .register_tee => |x| for (x) |y| if (y != .none) try piece(b, &r, y, 0, b.tySize(ty), ty),
             .load_frame => |fr| return b.onStack(ty, @intCast(fr.off)),
+            // The address of the value.
+            .indirect => |x| if (x.off == 0) try r.add(ir.Loc.gp(x.reg.enc()), 0, .i64) else return no("argument place"),
+            .indirect_load_frame => |fr| try r.add(ir.Loc.stack(@intCast(fr.off)), 0, .i64),
             else => return no("argument place"),
         }
         return r;
     }
+    /// Eight bytes in each.
+    fn row(b: *front.Build, r: *front.Pieces, xs: []const Register, ty: Type) Error!void {
+        const size = b.tySize(ty);
+        if (size > 8 * xs.len or size <= 8 * (xs.len - 1)) return no("vector in several registers");
+        for (xs, 0..) |x, i| try piece(b, r, x, 8 * i, @min(8, size - 8 * i), ty);
+    }
+    /// `size` bytes of the value from `off` on.
     fn piece(b: *front.Build, r: *front.Pieces, x: Register, off: u64, size: u64, ty: Type) Error!void {
         if (x.isClass(.general_purpose)) return r.add(ir.Loc.gp(x.enc()), off, .i64);
         if (!x.isClass(.sse)) return no("x87");
-        const t: Ty = if (size - off >= 16) try b.one(ty) else if (size - off > 4) .f64 else .f32;
+        const t: Ty = if (size > 16) blk: {
+            if (b.flat(ty)) |fl| if (fl.n == 1) break :blk fl.ty[0];
+            if (size > 32 or !b.cg.can.wide) return no("argument in a wide register");
+            break :blk .v4i64;
+        } else if (size > 8) blk: {
+            if (b.flat(ty)) |fl| if (fl.n == 1) break :blk fl.ty[0];
+            break :blk .v2i64;
+        } else if (size > 4) .f64 else .f32;
         try r.add(ir.Loc.sse(x.enc()), off, t);
     }
 
@@ -234,6 +290,7 @@ fn write(cg: *CodeGen, cx: *const front.Ctx, func: *const InternPool.Key.Func, c
     front.why = "emission";
     var sink: Sink = .{
         .cg = cg,
+        .f = &f,
         .syms = b.syms[0..b.nsym],
         .labels = try s.fill(u32, f.nb, none),
         .fix = try s.take(Sink.Fix, 2 * @as(usize, f.nb) + 8),
@@ -249,6 +306,7 @@ fn write(cg: *CodeGen, cx: *const front.Ctx, func: *const InternPool.Key.Func, c
 /// Machine instructions to Mir.
 const Sink = struct {
     cg: *CodeGen,
+    f: *const ir.Func,
     syms: []const Sym,
     labels: []u32,
     fix: []Fix,
@@ -257,6 +315,7 @@ const Sink = struct {
     avx2: bool,
     line: struct { line: u32, column: u32 },
     frame: emit.Frame = undefined,
+    /// The last place told, and the inlined function that is open: `ir.Func.places`, `scopes`.
     loc: u32 = 0,
     /// Vector registers to give back. Which ones is known at the end, `patch` writes the code.
     saves: ?struct {
@@ -265,6 +324,7 @@ const Sink = struct {
         exits: []Mir.Inst.Index,
         n: usize = 0,
     },
+    scope: u32 = 0,
 
     const Fix = struct { inst: Mir.Inst.Index, to: B };
     const Tag = Mir.Inst.FixedTag;
@@ -409,13 +469,36 @@ const Sink = struct {
             try s.cg.setVectorSaves(x.entry, pushed, regs);
             for (x.exits[0..x.n]) |i| try s.cg.setVectorRestores(i, pushed, regs);
         };
+        try s.goScope(0);
+    }
+
+    fn tell(s: *Sink, loc: u32) !void {
+        const x = &s.f.places[loc - 1];
+        _ = try s.cg.addInst(.{ .tag = .pseudo, .ops = .pseudo_dbg_line_stmt_line_column, .data = .{ .line_column = .{ .line = x.line, .column = x.column } } });
+    }
+    /// Leaves and enters inlined functions until the code is in this one. A function may be
+    /// entered again and again: the optimizer mixes its instructions with others.
+    fn goScope(s: *Sink, to: u32) !void {
+        while (s.scope != to) {
+            const next = s.f.nextScope(s.scope, to);
+            const enters = next > s.scope;
+            // The place of the call is the last line of the caller.
+            if (enters) try s.tell(s.f.scopes[next - 1].loc);
+            _ = try s.cg.addInst(.{
+                .tag = .pseudo,
+                .ops = if (enters) .pseudo_dbg_enter_inline_func else .pseudo_dbg_leave_inline_func,
+                .data = .{ .ip_index = if (next == 0) s.cg.inline_func else @fromBackingInt(@intCast(s.f.scopes[next - 1].func)) },
+            });
+            s.scope = next;
+        }
     }
 
     pub fn inst(s: *Sink, m: emit.M) !void {
         const cg = s.cg;
         if (m.loc != s.loc and m.loc != 0 and !cg.mod.strip) {
             s.loc = m.loc;
-            _ = try cg.addInst(.{ .tag = .pseudo, .ops = .pseudo_dbg_line_stmt_line_column, .data = .{ .line_column = .{ .line = (m.loc >> 12) - 1, .column = m.loc & 4095 } } });
+            try s.goScope(s.f.places[m.loc - 1].scope);
+            try s.tell(m.loc);
         }
         const ty = m.ty;
         if (s.saves) |*x| if (m.d >= 16 and m.d < 32) {
@@ -442,7 +525,7 @@ const Sink = struct {
                     .nav => |x| .{ .nav = x },
                     .uav => |x| .{ .uav = x },
                     .lazy => |x| .{ .lazy_sym = .{ .kind = .const_data, .ty = x } },
-                    .name, .tls, .lazy_code => return error.Unsupported,
+                    .name, .tls, .lazy_code, .breakpoint, .assembly => return error.Unsupported,
                 },
                 .mod = .{ .rm = .{ .size = .qword } },
             }),
@@ -502,10 +585,12 @@ const Sink = struct {
                 .name => |x| try cg.asmImmediate(.{ ._, .call }, .{ .extern_func = try cg.addString(x) }),
                 .tls => |x| try cg.asmRegisterMemory(.{ ._, .lea }, .rax, .{ .base = .{ .nav = x }, .mod = .{ .rm = .{ .size = .qword } } }),
                 .lazy_code => |x| try cg.asmImmediate(.{ ._, .call }, .{ .lazy_sym = .{ .kind = .code, .ty = x } }),
-                .uav, .lazy => return error.Unsupported,
+                .breakpoint => try cg.asmOpOnly(.{ ._3, .int }),
+                .uav, .lazy, .assembly => return error.Unsupported,
             },
             .call_reg => try cg.asmRegister(.{ ._, .call }, r(m.a, .i64)),
             .ret => {
+                try s.goScope(0);
                 if (!cg.mod.strip) _ = try cg.addInst(.{ .tag = .pseudo, .ops = .pseudo_dbg_epilogue_begin_line_column, .data = .{ .line_column = .{ .line = s.line.line, .column = s.line.column } } });
                 s.loc = 0;
                 const n: i32 = @popCount(s.frame.saved_gp);
@@ -597,7 +682,16 @@ const Sink = struct {
                 try cg.asmRegisterRegisterRegister(.{ .v_ps, .xor }, r(m.d, .v4f32), r(m.d, .v4f32), r(m.d, .v4f32))
             else
                 try cg.asmRegisterRegister(.{ ._ps, .xor }, r(m.d, .v4f32), r(m.d, .v4f32)),
-            .vshl, .vshr, .vsar => return error.Unsupported,
+            .vshl, .vshr, .vsar => {
+                if (ty.elem() == .i8 or (m.op == .vsar and ty.elem() == .i64)) return error.Unsupported;
+                const tag = switch (m.op) {
+                    .vshl => s.ints(.sll, ty),
+                    .vshr => s.ints(.srl, ty),
+                    else => s.ints(.sra, ty),
+                };
+                const by: bits.Immediate = .u(@intCast(m.b.imm));
+                if (s.avx) try cg.asmRegisterRegisterImmediate(tag, r(m.d, ty), r(m.a, ty), by) else try cg.asmRegisterImmediate(tag, r(m.d, ty), by);
+            },
         }
     }
 };

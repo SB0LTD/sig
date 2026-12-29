@@ -30,6 +30,13 @@ literal_relocs: std.ArrayList(codegen.aarch64.Mir.Reloc.Literal),
 /// source buffer). Transferred to the `Mir` and freed by `Mir.deinit`; all
 /// other `global_relocs` names are static string literals and are not owned.
 owned_reloc_names: std.ArrayList([*:0]const u8),
+/// Only filled when `wants_marks`: when the linker writes debug information.
+marks: std.ArrayList(codegen.aarch64.Mir.Mark),
+wants_marks: bool,
+/// The names of variables in `marks`.
+mark_names: std.ArrayList(u8),
+/// Where `alloc` instructions have their memory, from the stack pointer. Only when `wants_marks`.
+alloc_offsets: std.AutoHashMapUnmanaged(Air.Inst.Index, u24),
 
 // Stack Frame
 returns: bool,
@@ -107,6 +114,15 @@ pub const Loop = struct {
     }
 };
 
+/// In a program with error return traces this register holds the address of the current one, from
+/// function to function: calls keep it, and nothing else is ever put there. A function that begins
+/// a trace saves it like any register it changes.
+pub const trace_ra: Register.Alias = .r28;
+
+fn hasTraces(isel: *const Select) bool {
+    return isel.pt.zcu.comp.config.any_error_tracing;
+}
+
 /// Nothing selected yet; what types say about arguments can be asked.
 pub fn forTypes(pt: Zcu.PerThread, air: *const Air, nav: InternPool.Nav.Index, target: *const std.Target) Select {
     return .{
@@ -136,6 +152,10 @@ pub fn forTypes(pt: Zcu.PerThread, air: *const Air, nav: InternPool.Nav.Index, t
         .global_relocs = .empty,
         .literal_relocs = .empty,
         .owned_reloc_names = .empty,
+        .marks = .empty,
+        .wants_marks = false,
+        .mark_names = .empty,
+        .alloc_offsets = .empty,
 
         .returns = false,
         .va_list = undefined,
@@ -168,6 +188,9 @@ pub fn deinit(isel: *Select) void {
     isel.global_relocs.deinit(gpa);
     isel.literal_relocs.deinit(gpa);
     isel.owned_reloc_names.deinit(gpa);
+    isel.marks.deinit(gpa);
+    isel.mark_names.deinit(gpa);
+    isel.alloc_offsets.deinit(gpa);
 
     isel.live_values.deinit(gpa);
     isel.values.deinit(gpa);
@@ -3224,6 +3247,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                 const slot_align = ty.ptrAlignment(zcu);
                 const slot_offset = slot_align.forward(isel.stack_size);
                 isel.stack_size = @intCast(slot_offset + slot_size);
+                if (isel.wants_marks) try isel.alloc_offsets.put(gpa, air.inst_index, @intCast(slot_offset));
                 try isel.addOffset(.add, ptr_ra, .sp, slot_offset);
             }
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
@@ -3233,6 +3257,13 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
             const ty_pl = air.data(air.inst_index).ty_pl;
             const unwrapped_asm = isel.air.unwrapAsm(air.inst_index);
             const inputs = unwrapped_asm.inputs;
+            // Assembly that changes the register of the error return trace gets it back from memory.
+            const trace_slot: ?u24 = if (isel.hasTraces() and isel.asmChanges(unwrapped_asm.clobbers, trace_ra)) slot: {
+                const offset = std.mem.alignForward(u24, isel.stack_size, 8);
+                isel.stack_size = offset + 8;
+                try isel.loadReg(trace_ra, 8, .unsigned, .sp, offset);
+                break :slot offset;
+            } else null;
 
             var as: codegen.aarch64.Assemble = .{
                 .source = undefined,
@@ -3906,6 +3937,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                 isel.freeReg(Register.parse(clobber_name).?.alias);
             }
 
+            if (trace_slot) |offset| try isel.storeReg(trace_ra, 8, .sp, offset);
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
         .bit_and, .bit_or, .xor => |air_tag| {
@@ -4572,11 +4604,13 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
         },
         .block => {
             const unwrapped_block = isel.air.unwrapBlock(air.inst_index);
+            if (isel.wants_marks) try isel.mark(.leave_block);
             try isel.block(
                 air.inst_index,
                 unwrapped_block.ty,
                 unwrapped_block.body,
             );
+            if (isel.wants_marks) try isel.markBlock();
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
         .loop => {
@@ -4614,7 +4648,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
 
             loop.live_registers = isel.live_registers;
             loop.repeat_list = Loop.empty_list;
-            try isel.body(unwrapped_block.body);
+            try isel.scope(unwrapped_block.body);
             try isel.merge(&loop.live_registers, .{ .fill_extra = true });
 
             var repeat_label = loop.repeat_list;
@@ -4652,6 +4686,31 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                 defer addr_vi.value.deref(isel);
                 const addr_ra = try addr_vi.value.defReg(isel) orelse break :unused;
                 try isel.emit(.ldr(addr_ra.x(), .{ .unsigned_offset = .{ .base = .fp, .offset = 8 } }));
+            }
+            if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
+        },
+        .err_return_trace => {
+            if (isel.live_values.fetchRemove(air.inst_index)) |trace_vi| unused: {
+                defer trace_vi.value.deref(isel);
+                const res_ra = try trace_vi.value.defReg(isel) orelse break :unused;
+                try isel.emit(.orr(res_ra.x(), .xzr, .{ .register = trace_ra.x() }));
+            }
+            if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
+        },
+        .set_err_return_trace => {
+            isel.saved_registers.insert(trace_ra);
+            const trace_vi = try isel.use(air.data(air.inst_index).un_op);
+            const trace_mat = try trace_vi.matReg(isel);
+            try isel.emit(.orr(trace_ra.x(), .xzr, .{ .register = trace_mat.ra.x() }));
+            try trace_mat.finish(isel);
+            if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
+        },
+        .save_err_return_trace_index => {
+            if (isel.live_values.fetchRemove(air.inst_index)) |index_vi| unused: {
+                defer index_vi.value.deref(isel);
+                const index_ra = try index_vi.value.defReg(isel) orelse break :unused;
+                const ty_pl = air.data(air.inst_index).ty_pl;
+                try isel.loadReg(index_ra, 8, .unsigned, trace_ra, @intCast(ty_pl.ty.structFieldOffset(ty_pl.payload, zcu)));
             }
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
@@ -5679,10 +5738,10 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
         .cond_br => {
             const cond_br = isel.air.unwrapCondBr(air.inst_index);
 
-            try isel.body(cond_br.then_body);
+            try isel.scope(cond_br.then_body);
             const else_label = isel.instructions.items.len;
             const else_live_registers = isel.live_registers;
-            try isel.body(cond_br.else_body);
+            try isel.scope(cond_br.else_body);
             try isel.merge(&else_live_registers, .{});
 
             const cond_vi = try isel.use(cond_br.condition);
@@ -5712,7 +5771,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
             if (switch_br.else_body_len > 0) {
                 var cases_it = switch_br.iterateCases();
                 while (cases_it.next()) |_| {}
-                try isel.body(cases_it.elseBody());
+                try isel.scope(cases_it.elseBody());
                 assert(final_case);
                 final_case = false;
             }
@@ -5727,7 +5786,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
             while (cases_it.next()) |case| {
                 const next_label = isel.instructions.items.len;
                 const next_live_registers = isel.live_registers;
-                try isel.body(case.body);
+                try isel.scope(case.body);
                 if (final_case) {
                     final_case = false;
                     continue;
@@ -6005,7 +6064,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
 
             const cont_label = isel.instructions.items.len;
             const cont_live_registers = isel.live_registers;
-            try isel.body(unwrapped_try.else_body);
+            try isel.scope(unwrapped_try.else_body);
             try isel.merge(&cont_live_registers, .{});
 
             var error_set_part_it = error_union_vi.field(
@@ -6044,7 +6103,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
 
             const cont_label = isel.instructions.items.len;
             const cont_live_registers = isel.live_registers;
-            try isel.body(unwrapped_try.else_body);
+            try isel.scope(unwrapped_try.else_body);
             try isel.merge(&cont_live_registers, .{});
 
             const error_set_ra = try isel.allocIntReg();
@@ -6068,17 +6127,27 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
 
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
-        .dbg_stmt => if (air.next()) |next_air_tag| continue :air_tag next_air_tag,
+        .dbg_stmt => {
+            if (isel.wants_marks) {
+                const dbg_stmt = air.data(air.inst_index).dbg_stmt;
+                try isel.mark(.{ .stmt = .{ .line = dbg_stmt.line, .column = dbg_stmt.column } });
+            }
+            if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
+        },
         .dbg_empty_stmt => {
             try isel.emit(.nop());
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
         .dbg_inline_block => {
             const dbg_block = isel.air.unwrapDbgBlock(air.inst_index);
+            // Backwards: the end comes first.
+            if (isel.wants_marks) try isel.mark(.leave_inline);
             try isel.block(air.inst_index, dbg_block.ty, dbg_block.body);
+            if (isel.wants_marks) try isel.mark(.{ .enter_inline = dbg_block.func });
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
-        .dbg_var_ptr, .dbg_var_val, .dbg_arg_inline => {
+        .dbg_var_ptr, .dbg_var_val, .dbg_arg_inline => |air_tag| {
+            if (isel.wants_marks) try isel.markVariable(air.inst_index, air_tag);
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
         .is_null, .is_non_null => |air_tag| {
@@ -10257,6 +10326,105 @@ fn atomicIntCmpxchg(isel: *Select, inst: Air.Inst.Index, optional_ty: ZigType, c
 fn emit(isel: *Select, instruction: codegen.aarch64.encoding.Instruction) !void {
     wip_mir_log.debug("  | {f}", .{instruction});
     try isel.instructions.append(isel.pt.zcu.gpa, instruction);
+}
+
+fn mark(isel: *Select, what: @FieldType(codegen.aarch64.Mir.Mark, "what")) !void {
+    try isel.marks.append(isel.pt.zcu.gpa, .{ .label = @intCast(isel.instructions.items.len), .what = what });
+}
+
+/// `body`, whose variables are only there while it runs.
+fn scope(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void {
+    // Backwards: the end comes first.
+    if (isel.wants_marks) try isel.mark(.leave_block);
+    try isel.body(air_body);
+    if (isel.wants_marks) try isel.markBlock();
+}
+/// The start of the block whose `leave_block` came before.
+fn markBlock(isel: *Select) !void {
+    const label = isel.instructions.items.len;
+    if (isel.marks.last()) |last| if (last.what == .leave_block and last.label == label) {
+        // Nothing is in it.
+        _ = isel.marks.pop();
+        return;
+    };
+    try isel.mark(.enter_block);
+}
+
+pub fn markName(isel: *Select, name: []const u8) !codegen.aarch64.Mir.Mark.Name {
+    const start = isel.mark_names.items.len;
+    try isel.mark_names.appendSlice(isel.pt.zcu.gpa, name);
+    return .{ .start = @intCast(start), .len = @intCast(name.len) };
+}
+
+/// Where a value is in memory, for the debugger. With `keep` it gets a place there if it has none.
+/// Registers are not told: they hold a value only for a few instructions. A value that has a place
+/// is written to it as soon as it is computed, and the place is never used for anything else.
+pub fn placeOf(isel: *Select, vi: Value.Index, keep: bool) codegen.aarch64.Mir.Mark.Place {
+    const offset, const root_vi = vi.valueParent(isel);
+    const slot: Value.Indirect = switch (root_vi.parent(isel)) {
+        .stack_slot => |stack_slot| stack_slot,
+        .unallocated => new: {
+            if (!keep) return .unknown;
+            const stack_slot = root_vi.allocStackSlot(isel);
+            root_vi.setParent(isel, .{ .stack_slot = stack_slot });
+            break :new stack_slot;
+        },
+        // An argument that is passed by its address.
+        .address => |address_vi| return switch (isel.placeOf(address_vi, keep)) {
+            .memory => |m| if (offset == 0) .{ .pointer = m } else .unknown,
+            else => .unknown,
+        },
+        .value => unreachable,
+        .constant => return .unknown,
+    };
+    return .{ .memory = .{
+        .base = if (slot.base == Register.Alias.fp) .fp else .sp,
+        .offset = std.math.cast(i32, @as(i65, slot.offset) + offset) orelse return .unknown,
+    } };
+}
+
+fn markVariable(isel: *Select, air_inst_index: Air.Inst.Index, air_tag: Air.Inst.Tag) !void {
+    const zcu = isel.pt.zcu;
+    const pl_op = isel.air.instructions.items(.data)[@backingInt(air_inst_index)].pl_op;
+    const op_ty = isel.air.typeOf(pl_op.operand, &zcu.intern_pool);
+    const place: codegen.aarch64.Mir.Mark.Place = if (pl_op.operand.toInterned()) |known|
+        if (air_tag == .dbg_var_ptr) .unknown else .{ .value = known }
+    else place: {
+        var operand = pl_op.operand.toIndex().?;
+        if (air_tag == .dbg_var_ptr) {
+            const tags = isel.air.instructions.items(.tag);
+            while (tags[@backingInt(operand)] == .ptr_cast or tags[@backingInt(operand)] == .bit_cast) {
+                const ty_op = isel.air.instructions.items(.data)[@backingInt(operand)].ty_op;
+                operand = ty_op.operand.toIndex() orelse break :place .unknown;
+            }
+            // Its memory is known when the instructions before this one are done.
+            break :place .{ .alloc = operand };
+        }
+        // Nothing needs the value from here on: by now it may be gone.
+        const vi = isel.live_values.get(operand) orelse break :place .unknown;
+        break :place isel.placeOf(vi, zcu.navFileScope(isel.nav_index).mod.?.optimize_mode == .debug);
+    };
+    const air_name: Air.NullTerminatedString = @fromBackingInt(@intCast(pl_op.payload));
+    try isel.mark(.{ .variable = .{
+        .arg = air_tag == .dbg_arg_inline,
+        .name = if (air_name == .none) .none else try isel.markName(air_name.toSlice(isel.air)),
+        .type = (if (air_tag == .dbg_var_ptr) op_ty.childType(zcu) else op_ty).toIntern(),
+        .place = place,
+    } });
+}
+
+/// All memory of variables has its place now.
+pub fn finishMarks(isel: *Select) void {
+    for (isel.marks.items) |*x| switch (x.what) {
+        .variable => |*variable| switch (variable.place) {
+            .alloc => |inst| variable.place = if (isel.alloc_offsets.get(inst)) |offset|
+                .{ .memory = .{ .base = .sp, .offset = offset } }
+            else
+                .unknown,
+            else => {},
+        },
+        else => {},
+    };
 }
 
 fn emitPanic(isel: *Select, panic_id: Zcu.SimplePanicId) !void {
@@ -15513,6 +15681,7 @@ fn tryAllocIntReg(isel: *Select) TryAllocRegResult {
     var ra: Register.Alias = .r0;
     while (true) : (ra = @fromBackingInt(@intCast(@backingInt(ra) + 1))) {
         if (ra == .r18) continue; // The Platform Register
+        if (ra == trace_ra and isel.hasTraces()) continue;
         if (ra == Register.Alias.fp) continue;
         const live_vi = isel.live_registers.getPtr(ra);
         switch (live_vi.*) {
@@ -15539,6 +15708,22 @@ fn tryAllocIntReg(isel: *Select) TryAllocRegResult {
         }
         if (ra == Register.Alias.lr) return failed_result;
     }
+}
+
+/// Whether inline assembly says that it changes the register.
+fn asmChanges(isel: *Select, clobbers: InternPool.Index, ra: Register.Alias) bool {
+    const zcu = isel.pt.zcu;
+    const val: Constant = .fromInterned(clobbers);
+    const ty = val.typeOf(zcu);
+    var buf: Constant.BigIntSpace = undefined;
+    const set = val.toBigInt(&buf, zcu);
+    const limb_bits = @bitSizeOf(std.math.big.Limb);
+    for (0..ty.structFieldCount(zcu)) |i| {
+        if (i / limb_bits >= set.limbs.len or @as(u1, @truncate(set.limbs[i / limb_bits] >> @intCast(i % limb_bits))) == 0) continue;
+        const reg = Register.parse(ty.structFieldName(i, zcu).toSlice(&zcu.intern_pool).?) orelse continue;
+        if (reg.alias == ra) return true;
+    }
+    return false;
 }
 
 fn allocIntReg(isel: *Select) !Register.Alias {

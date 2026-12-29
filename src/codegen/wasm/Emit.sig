@@ -120,6 +120,17 @@ pub fn lower(emit: *Emit) Error!void {
             inst += 1;
             continue :loop tags[inst];
         },
+        .nav_tls_addr => {
+            assert(!is_obj);
+            try code.ensureUnusedCapacity(gpa, 2 * 11 + 1);
+            code.appendAssumeCapacity(@backingInt(std.wasm.Opcode.global_get));
+            writeUleb128(code, @as(u32, @intCast(wasm.globals.getIndex(.__tls_base).?)));
+            code.appendAssumeCapacity(@backingInt(@as(std.wasm.Opcode, if (is_wasm32) .i32_const else .i64_const)));
+            writeSleb128(code, wasm.navAddr(datas[inst].nav_index) - wasm.flush_buffer.virtual_addrs.tls_start.?);
+            code.appendAssumeCapacity(@backingInt(@as(std.wasm.Opcode, if (is_wasm32) .i32_add else .i64_add)));
+            inst += 1;
+            continue :loop tags[inst];
+        },
         .func_ref => {
             try code.ensureUnusedCapacity(gpa, 11);
             const opcode: std.wasm.Opcode = if (is_wasm32) .i32_const else .i64_const;

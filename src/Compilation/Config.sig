@@ -533,12 +533,20 @@ pub fn resolve(options: Options) ResolveError!Config {
             break :b false;
         }
 
+        // Only the older ELF linker has the relocations of RISC-V.
+        if (target.cpu.arch.isRiscv() and target.ofmt == .elf) {
+            if (options.use_new_linker == true) return error.NewLinkerIncompatibleObjectFormat;
+            break :b false;
+        }
+
         if (options.use_new_linker) |x| break :b x;
 
         if (target_util.preferNewLinkerOverLld(target)) break :b true;
 
         // Legacy ELF linker does not support LoongArch
         if (target.cpu.arch.isLoongarch() and target.ofmt == .elf) break :b true;
+        // nor 32-bit x86.
+        if (target.cpu.arch == .x86 and target.ofmt == .elf) break :b true;
 
         break :b options.incremental;
     };

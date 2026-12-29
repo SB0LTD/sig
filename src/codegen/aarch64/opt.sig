@@ -32,8 +32,10 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
         .mod = mod,
         .target = &mod.resolved_target.result,
         .fn_type = .fromInterned(func_ty),
-        .can = .{ .mul32 = true, .small = true, .round = true, .fma = true, .clz = true, .ctz = true, .popcnt = true },
+        .can = .{ .mul32 = true, .small = true, .round = true, .fma = true, .clz = true, .ctz = true, .popcnt = true, .half = true },
         .arch = .{ .aarch64 = abi },
+        .trace = .{ .loc = ir.Loc.gp(number(Select.trace_ra)) },
+        .va_list = .{ .kind = if (mod.resolved_target.result.os.tag == .windows or mod.resolved_target.result.os.tag.isDarwin()) .pointer else .aapcs64 },
     };
 }
 
@@ -63,19 +65,37 @@ pub fn summarize(pt: Zcu.PerThread, func_index: InternPool.Index, air: Air, live
     return job.run(&cx);
 }
 
+fn number(r: anytype) u8 {
+    return @intCast(@backingInt(r) - @backingInt(@as(@TypeOf(r), if (r.isVector()) .v0 else .r0)));
+}
+
 pub const Abi = struct {
     /// Only for its rules about types: both ways of generating code must agree on every place.
     isel: Select,
 
-    pub fn convention(x: *Abi, b: *front.Build, info: InternPool.Key.FuncType, out: *front.Conv) Error!void {
+    pub fn convention(x: *Abi, b: *front.Build, info: InternPool.Key.FuncType, more: []const Type, out: *front.Conv) Error!void {
         const zcu = b.cg.pt.zcu;
         const isel = &x.isel;
-        if (info.is_var_args) return no("variable arguments");
         isel.values.clearRetainingCapacity();
         var it: Select.CallAbiIterator = .init;
+        if (info.is_var_args and b.cg.target.os.tag == .windows) it.windows_var_args = .caller;
         for (info.param_types.get(&zcu.intern_pool), out.args[0..info.param_types.len]) |t, *o| {
             const ty: Type = .fromInterned(t);
             o.* = try place(isel, b, ty, (param(&it, isel, ty, false) catch |e| return failed(e)) orelse continue);
+        }
+        // Where the callee looks for them depends on the system.
+        const darwin = b.cg.target.os.tag.isDarwin();
+        const windows = b.cg.target.os.tag == .windows;
+        const apart = windows or darwin;
+        if (info.is_var_args) {
+            const all: []const u8 = &.{ 0, 1, 2, 3, 4, 5, 6, 7 };
+            out.va = .{ .stack = 16, .named = std.mem.alignForward(u32, it.nsaa, 8), .home = if (windows) .prologue else .none };
+            if (!darwin) out.va.?.gp = .{ .regs = all, .used = @intCast(@backingInt(it.ngrn) - @backingInt(Select.CallAbiIterator.ngrn_start)) };
+            if (!apart) out.va.?.sse = .{ .regs = all, .used = @intCast(@backingInt(it.nsrn) - @backingInt(Select.CallAbiIterator.nsrn_start)) };
+        }
+        for (more, out.args[info.param_types.len..][0..more.len]) |ty, *o| {
+            const vi = (if (apart) it.nonSysvVarArg(isel, ty) else it.param(isel, ty)) catch |e| return failed(e);
+            o.* = try place(isel, b, ty, vi orelse continue);
         }
         out.stack = std.mem.alignForward(u32, it.nsaa, 16);
         out.stack_align = 16;
@@ -92,9 +112,6 @@ pub const Abi = struct {
     }
     fn failed(e: anyerror) Error {
         return if (e == error.OutOfMemory) error.OutOfMemory else no("calling convention");
-    }
-    fn number(r: anytype) u8 {
-        return @intCast(@backingInt(r) - @backingInt(@as(@TypeOf(r), if (r.isVector()) .v0 else .r0)));
     }
     fn place(isel: *Select, b: *front.Build, ty: Type, vi: Select.Value.Index) Error!front.Passed {
         var r: front.Passed = .{ .extend = true };
@@ -114,9 +131,9 @@ pub const Abi = struct {
                         continue;
                     }
                     try r.pieces.add(ir.Loc.sse(number(x)), off, switch (size) {
-                        4 => .f32,
+                        2, 4 => .f32,
                         8 => .f64,
-                        16 => if (p == vi and ty.zigTypeTag(b.cg.pt.zcu) == .vector) try b.one(ty) else return no("argument in a vector register"),
+                        16 => if (b.flat(ty)) |fl| (if (fl.n == 1) fl.ty[0] else .v2i64) else .v2i64,
                         else => return no("argument in a vector register"),
                     });
                 }
@@ -175,20 +192,56 @@ const Job = struct {
         defer gpa.free(labels);
         @memset(labels, none);
         var sink: arm64.Words = .{ .w = words, .labels = labels, .jumps = jumps, .refs = refs, .sym_words = 2, .each = each };
+        const lines = try gpa.alloc(arm64.Words.Line, if (cx.mod.strip) 0 else room);
+        defer gpa.free(lines);
+        sink.lines = lines;
         try arm64.generate(&f, &s, .{
             .lse = cx.target.cpu.has(.aarch64, .lse),
             .frame = !cx.mod.strip or !cx.mod.omit_frame_pointer,
             .probe = cx.target.os.tag == .windows,
             .adjacent = cx.target.os.tag == .windows,
+            .varargs = cx.target.os.tag == .windows and zcu.typeToFunc(cx.fn_type).?.is_var_args,
         }, &sink);
         front.why = "a far jump";
         try sink.finish();
-        j.out.* = try finish(cx, &sink, b.syms[0..b.nsym]);
+        j.out.* = try finish(cx, &f, &sink, b.syms[0..b.nsym]);
     }
 };
 
+/// Where lines change and inlined functions start and end, from the last to the first.
+fn marksOf(cx: *const front.Ctx, f: *const ir.Func, p: *const arm64.Words) Error![]Mir.Mark {
+    const gpa = cx.gpa;
+    var out: std.ArrayList(Mir.Mark) = .empty;
+    defer out.deinit(gpa);
+    var scope: u32 = 0;
+    for (0..p.nl + 1) |i| {
+        // After the last one, out of everything.
+        const loc = if (i < p.nl) p.lines[i].loc else 0;
+        const label = if (i < p.nl) p.n - p.lines[i].at else 0;
+        const to = if (loc != 0) f.places[loc - 1].scope else 0;
+        // A function may be entered again and again: the optimizer mixes its code with other code.
+        while (scope != to) {
+            const next = f.nextScope(scope, to);
+            if (next > scope) {
+                const x = f.scopes[next - 1];
+                // The place of the call is the last line of the caller.
+                try out.append(gpa, .{ .label = label, .what = stmt(f, x.loc) });
+                try out.append(gpa, .{ .label = label, .what = .{ .enter_inline = @fromBackingInt(@intCast(x.func)) } });
+            } else try out.append(gpa, .{ .label = label, .what = .leave_inline });
+            scope = next;
+        }
+        if (loc != 0) try out.append(gpa, .{ .label = label, .what = stmt(f, loc) });
+    }
+    std.mem.reverse(Mir.Mark, out.items);
+    return out.toOwnedSlice(gpa);
+}
+fn stmt(f: *const ir.Func, loc: u32) @FieldType(Mir.Mark, "what") {
+    const x = f.places[loc - 1];
+    return .{ .stmt = .{ .line = x.line, .column = x.column } };
+}
+
 /// `Mir` keeps the instructions of the body from the last to the first.
-fn finish(cx: *const front.Ctx, p: *arm64.Words, syms: []const front.Sym) Error!Mir {
+fn finish(cx: *const front.Ctx, f: *const ir.Func, p: *arm64.Words, syms: []const front.Sym) Error!Mir {
     const gpa = cx.gpa;
     var navs: std.ArrayList(Mir.Reloc.Nav) = .empty;
     defer navs.deinit(gpa);
@@ -207,6 +260,10 @@ fn finish(cx: *const front.Ctx, p: *arm64.Words, syms: []const front.Sym) Error!
         const sym = syms[r.m.aux];
         const last = p.n - 1 - r.at;
         if (r.m.op == .bl) {
+            if (sym == .breakpoint) {
+                p.w[r.at] = 0xd43e_0000; // brk #0xf000
+                continue;
+            }
             p.w[r.at] = 0x9400_0000;
             const reloc: Mir.Reloc = .{ .label = last };
             switch (sym) {
@@ -218,7 +275,7 @@ fn finish(cx: *const front.Ctx, p: *arm64.Words, syms: []const front.Sym) Error!
                     names.appendAssumeCapacity(name.ptr);
                     try globals.append(gpa, .{ .name = name.ptr, .reloc = reloc });
                 },
-                .uav, .lazy, .tls => return no("call of data"),
+                .uav, .lazy, .tls, .breakpoint, .assembly => return no("call of data"),
             }
             continue;
         }
@@ -247,10 +304,12 @@ fn finish(cx: *const front.Ctx, p: *arm64.Words, syms: []const front.Sym) Error!
                 .nav, .tls => |x| try navs.append(gpa, .{ .nav = x, .reloc = reloc }),
                 .uav => |x| try uavs.append(gpa, .{ .uav = x, .reloc = reloc }),
                 .lazy => |x| try lazies.append(gpa, .{ .symbol = .{ .kind = .const_data, .ty = x }, .reloc = reloc }),
-                .lazy_code, .name => return no("address of a library function"),
+                .lazy_code, .name, .breakpoint, .assembly => return no("address of a library function"),
             }
         }
     }
+    const marks = try marksOf(cx, f, p);
+    errdefer gpa.free(marks);
     const code = try gpa.alloc(Instruction, p.n);
     errdefer gpa.free(code);
     for (code, 0..) |*x, i| x.* = @bitCast(p.w[p.n - 1 - i]);
@@ -273,5 +332,6 @@ fn finish(cx: *const front.Ctx, p: *arm64.Words, syms: []const front.Sym) Error!
         .global_relocs = global_relocs,
         .literal_relocs = &.{},
         .owned_reloc_names = try names.toOwnedSlice(gpa),
+        .marks = marks,
     };
 }

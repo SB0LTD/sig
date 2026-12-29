@@ -12,12 +12,14 @@ const mem = std.mem;
 const Writer = std.Io.Writer;
 const Allocator = std.mem.Allocator;
 
+const Dwarf = @import("../Dwarf.sig");
 const link = @import("../../link.sig");
 const MachO = @import("../MachO.sig");
 const StringTable = @import("../StringTable.sig");
 const Type = @import("../../Type.sig");
 const trace = @import("../../tracy.sig").trace;
 const load_commands = @import("load_commands.sig");
+const ZigObject = @import("ZigObject.sig");
 const padToIdeal = MachO.padToIdeal;
 
 io: Io,
@@ -42,21 +44,13 @@ debug_line_str_section_index: ?u8 = null,
 debug_loclists_section_index: ?u8 = null,
 debug_rnglists_section_index: ?u8 = null,
 
-relocs: std.ArrayList(Reloc) = .empty,
-
 /// Output synthetic sections
 symtab: std.ArrayList(macho.nlist_64) = .empty,
 strtab: std.ArrayList(u8) = .empty,
 
-pub const Reloc = struct {
-    type: enum {
-        direct_load,
-        got_load,
-    },
-    target: u32,
-    offset: u64,
-    addend: u32,
-};
+/// Space for the header and the load commands, which are those of the binary and some more. The debug
+/// sections come behind it while the number of sections is not known yet.
+const max_header_size = 0x8000;
 
 /// You must call this function *after* `ZigObject.initMetadata()`
 /// has been called to get a viable debug symbols output.
@@ -67,7 +61,7 @@ pub fn initMetadata(self: *DebugSymbols, macho_file: *MachO) !void {
         self.dwarf_segment_cmd_index = @as(u8, @intCast(self.segments.items.len));
 
         const page_size = macho_file.getPageSize();
-        const off = @as(u64, @intCast(page_size));
+        const off = mem.alignForward(u64, max_header_size, page_size);
         const ideal_size: u16 = 200 + 128 + 160 + 250;
         const needed_size = mem.alignForward(u64, padToIdeal(ideal_size), page_size);
 
@@ -196,23 +190,7 @@ fn findFreeSpace(self: *DebugSymbols, object_size: u64, min_alignment: u64) !u64
 }
 
 pub fn flush(self: *DebugSymbols, macho_file: *MachO) !void {
-    const io = self.io;
-    const zo = macho_file.getZigObject().?;
-    for (self.relocs.items) |*reloc| {
-        const sym = zo.symbols.items[reloc.target];
-        const sym_name = sym.getName(macho_file);
-        const addr = switch (reloc.type) {
-            .direct_load => sym.getAddress(.{}, macho_file),
-            .got_load => sym.getGotAddress(macho_file),
-        };
-        const sect = &self.sections.items[self.debug_info_section_index.?];
-        const file_offset = sect.offset + reloc.offset;
-        log.debug("resolving relocation: {d}@{x} ('{s}') at offset {x}", .{
-            reloc.target, addr, sym_name, file_offset,
-        });
-        try self.file.?.writePositionalAll(io, mem.asBytes(&addr), file_offset);
-    }
-
+    try self.completeDebugInfo(macho_file);
     self.finalizeDwarfSegment(macho_file);
     try self.writeLinkeditSegmentData(macho_file);
 
@@ -221,28 +199,45 @@ pub fn flush(self: *DebugSymbols, macho_file: *MachO) !void {
     try self.writeHeader(macho_file, ncmds, sizeofcmds);
 }
 
+/// Everything has its address now: fills in what the debug information refers to.
+fn completeDebugInfo(self: *DebugSymbols, macho_file: *MachO) !void {
+    const gpa = self.allocator;
+    const io = self.io;
+    const zo = macho_file.getZigObject().?;
+    const dwarf = &(zo.dwarf orelse return);
+
+    const Context = struct {
+        macho_file: *MachO,
+        zo: *ZigObject,
+
+        pub fn address(ctx: @This(), fixup: Dwarf.Fixup) error{}!u64 {
+            const symbol = fixup.target.symbol;
+            const ref = ctx.zo.getSymbolRef(@backingInt(symbol.id), ctx.macho_file);
+            const sym = ref.getSymbol(ctx.macho_file) orelse return 0;
+            return sym.getAddress(.{ .stubs = false }, ctx.macho_file) +% symbol.addend;
+        }
+    };
+
+    for (Dwarf.macho_sections) |index| {
+        const sect = self.getSection(@intCast(dwarf.getSectionIndex(index)));
+        if (sect.size == 0) continue;
+        const contents = try gpa.alloc(u8, math.cast(usize, sect.size) orelse return error.Overflow);
+        defer gpa.free(contents);
+        const amt = try self.file.?.readPositionalAll(io, contents, sect.offset);
+        @memset(contents[amt..], 0);
+        try dwarf.applyFixups(index, contents, @as(Context, .{ .macho_file = macho_file, .zo = zo }));
+        try self.file.?.writePositionalAll(io, contents, sect.offset);
+    }
+}
+
 pub fn deinit(self: *DebugSymbols) void {
     const gpa = self.allocator;
     const io = self.io;
     if (self.file) |file| file.close(io);
     self.segments.deinit(gpa);
     self.sections.deinit(gpa);
-    self.relocs.deinit(gpa);
     self.symtab.deinit(gpa);
     self.strtab.deinit(gpa);
-}
-
-pub fn swapRemoveRelocs(self: *DebugSymbols, target: u32) void {
-    // TODO re-implement using a hashmap with free lists
-    var last_index: usize = 0;
-    while (last_index < self.relocs.items.len) {
-        const reloc = self.relocs.items[last_index];
-        if (reloc.target == target) {
-            _ = self.relocs.swapRemove(last_index);
-        } else {
-            last_index += 1;
-        }
-    }
 }
 
 fn finalizeDwarfSegment(self: *DebugSymbols, macho_file: *MachO) void {
@@ -258,13 +253,15 @@ fn finalizeDwarfSegment(self: *DebugSymbols, macho_file: *MachO) void {
     };
     const dwarf_segment = self.getDwarfSegmentPtr();
 
-    var file_size: u64 = 0;
-    for (self.sections.items) |header| {
-        file_size = @max(file_size, header.offset + header.size);
+    var file_end: u64 = dwarf_segment.fileoff;
+    for (self.sections.items) |*header| {
+        if (header.size == 0) continue;
+        header.addr = base_vmaddr + (header.offset - dwarf_segment.fileoff);
+        file_end = @max(file_end, header.offset + header.size);
     }
 
     const page_size = macho_file.getPageSize();
-    const aligned_size = mem.alignForward(u64, file_size, page_size);
+    const aligned_size = mem.alignForward(u64, file_end - dwarf_segment.fileoff, page_size);
     dwarf_segment.vmaddr = base_vmaddr;
     dwarf_segment.filesize = aligned_size;
     dwarf_segment.vmsize = aligned_size;
@@ -287,6 +284,10 @@ fn writeLoadCommands(self: *DebugSymbols, macho_file: *MachO) !struct { usize, u
     const io = self.io;
     const gpa = self.allocator;
     const needed_size = load_commands.calcLoadCommandsSizeDsym(macho_file, self);
+    if (@sizeOf(macho.mach_header_64) + needed_size > self.getDwarfSegmentPtr().fileoff) {
+        // Would overwrite the debug sections.
+        return error.TooManySections;
+    }
     const buffer = try gpa.alloc(u8, needed_size);
     defer gpa.free(buffer);
 
@@ -421,6 +422,9 @@ pub fn writeSymtab(self: *DebugSymbols, off: u32, macho_file: *MachO) !u32 {
     }
     if (macho_file.getInternalObject()) |internal| {
         internal.writeSymtab(macho_file, self);
+    }
+    for (macho_file.thunks.items) |th| {
+        th.writeSymtab(macho_file, self);
     }
 
     try self.file.?.writePositionalAll(io, @ptrCast(self.symtab.items), cmd.symoff);

@@ -12,10 +12,13 @@
 #
 # Usage: test-sbpf-solana-target.sh SIG [SIG_SOURCE_ROOT] [LLVM_PREFIX]
 #
-#   SIG              the LLVM-backed Sig compiler under test (BPF codegen needs LLVM)
+#   SIG              the Sig compiler under test
 #   SIG_SOURCE_ROOT  repository root (defaults to this script's parent)
 #   LLVM_PREFIX      optional LLVM closure root; if it has bin/llvm-objdump it is
 #                    used for a cross-check only
+#
+# SBPF_SIG_FLAGS (environment) is added to the compiler's arguments; `-fno-llvm`
+# there tests the compiler's own BPF backend instead of LLVM's.
 set -euo pipefail
 
 if [ "$#" -lt 1 ] || [ "$#" -gt 3 ]; then
@@ -46,6 +49,7 @@ echo "sbpf-solana: compiling entrypoint probe to a loadable .so ..."
   -target sbf-solana-solana \
   -OReleaseSmall \
   -fstrip \
+  ${SBPF_SIG_FLAGS:-} \
   --Sig-lib-dir "$ROOT/lib" \
   --cache-dir "$TMP/cache" \
   --global-cache-dir "$TMP/global-cache" \

@@ -477,9 +477,9 @@ threadlocal var panic_stage: usize = 0;
 const use_trap_panic = switch (builtin.zig_backend) {
     .stage2_aarch64 => builtin.os.tag == .sb0,
     .stage2_arm,
+    .stage2_bpf,
     .stage2_loongarch,
     .stage2_powerpc,
-    .stage2_riscv64,
     .stage2_spirv,
     .stage2_x86,
     => true,

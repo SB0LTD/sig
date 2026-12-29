@@ -2598,6 +2598,70 @@ pub const R_BPF = enum(u32) {
     _,
 };
 
+/// Intel i386 relocations (System V ABI, Intel386 supplement).
+/// S: the symbol, A: the addend, P: the place, GOT: the global offset table.
+pub const R_386 = enum(u32) {
+    /// No reloc
+    NONE = 0,
+    /// S + A
+    @"32" = 1,
+    /// S + A - P
+    PC32 = 2,
+    /// Offset of the symbol's GOT entry from the GOT
+    GOT32 = 3,
+    /// The symbol's PLT entry + A - P
+    PLT32 = 4,
+    /// Copy the symbol at runtime
+    COPY = 5,
+    /// Create GOT entry
+    GLOB_DAT = 6,
+    /// Create PLT entry
+    JMP_SLOT = 7,
+    /// Adjust by program base
+    RELATIVE = 8,
+    /// S + A - GOT
+    GOTOFF = 9,
+    /// GOT + A - P
+    GOTPC = 10,
+    @"32PLT" = 11,
+    /// Negated offset in the static TLS block, for the dynamic linker
+    TLS_TPOFF = 14,
+    /// Address of the GOT entry with the offset in the static TLS block
+    TLS_IE = 15,
+    /// Offset from the GOT of the entry with the offset in the static TLS block
+    TLS_GOTIE = 16,
+    /// Offset from the thread pointer
+    TLS_LE = 17,
+    TLS_GD = 18,
+    TLS_LDM = 19,
+    /// 16 bit S + A
+    @"16" = 20,
+    /// 16 bit S + A - P
+    PC16 = 21,
+    /// 8 bit S + A
+    @"8" = 22,
+    /// 8 bit S + A - P
+    PC8 = 23,
+    /// Offset in the module's TLS block
+    TLS_LDO_32 = 32,
+    TLS_IE_32 = 33,
+    TLS_LE_32 = 34,
+    /// ID of the module that contains the symbol
+    TLS_DTPMOD32 = 35,
+    TLS_DTPOFF32 = 36,
+    TLS_TPOFF32 = 37,
+    /// Size of the symbol + A
+    SIZE32 = 38,
+    TLS_GOTDESC = 39,
+    TLS_DESC_CALL = 40,
+    TLS_DESC = 41,
+    /// Adjust indirectly by program base
+    IRELATIVE = 42,
+    /// GOT32 whose instruction may be changed by the linker
+    GOT32X = 43,
+    _,
+};
+
 /// AMD x86-64 relocations.
 pub const R_X86_64 = enum(u32) {
     /// No reloc
@@ -2815,6 +2879,10 @@ pub const R_AARCH64 = enum(u32) {
     LD64_GOT_LO12_NC = 312,
     /// GOT-page-rel. GOT off. LD/ST 14:3
     LD64_GOTPAGE_LO15 = 313,
+    /// PC-relative 32-bit, may go through a PLT entry.
+    PLT32 = 314,
+    /// PC-relative 32-bit offset of a GOT entry.
+    GOTPCREL32 = 315,
     /// PC-relative ADR imm. 20:0.
     TLSGD_ADR_PREL21 = 512,
     /// page-rel. ADRP imm. 32:12.
