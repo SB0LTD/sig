@@ -21,6 +21,7 @@ const Riscv = @import("riscv64/opt.sig");
 const Arm32 = @import("arm/opt.sig");
 const X86_32 = @import("x86/opt.sig");
 const Bpf = @import("bpf/opt.sig");
+const Loong = @import("loongarch/opt.sig");
 const log = std.log.scoped(.opt);
 
 const ir = opt.ir;
@@ -91,7 +92,7 @@ pub const Ctx = struct {
         /// functions are left to it.
         half: bool = false,
     };
-    pub const Arch = union(enum) { x86_64: X86.Abi, aarch64: *Arm.Abi, riscv64: Riscv.Abi, x86, bpf: Bpf.Abi, arm: Arm32.Abi };
+    pub const Arch = union(enum) { x86_64: X86.Abi, aarch64: *Arm.Abi, riscv64: Riscv.Abi, x86, bpf: Bpf.Abi, arm: Arm32.Abi, loongarch64: Loong.Abi };
 
     fn typeOf(cx: *const Ctx, ref: Air.Inst.Ref) Type {
         return cx.air.typeOf(ref, &cx.pt.zcu.intern_pool);
@@ -364,6 +365,7 @@ fn speaks(cg: *const Ctx, cc: std.lang.CallingConvention.Tag) bool {
         .arm_interrupt => cg.arch == .arm and cg.target.cpu.has(.arm, .mclass),
         .x86_sysv, .x86_win, .x86_mingw, .x86_stdcall, .x86_fastcall, .x86_thiscall, .x86_thiscall_mingw => cg.arch == .x86,
         .bpf_std => cg.arch == .bpf,
+        .loongarch64_lp64 => cg.arch == .loongarch64,
         else => false,
     };
 }
@@ -445,6 +447,7 @@ pub const Inliner = struct {
             .arm, .thumb => Arm32.summarize(pt, func_index, air, liveness, x),
             .x86 => X86_32.summarize(pt, func_index, air, liveness, x),
             .bpfel => Bpf.summarize(pt, func_index, air, liveness, x),
+            .loongarch64 => Loong.summarize(pt, func_index, air, liveness, x),
             else => return,
         }) catch |e| switch (e) {
             error.OutOfMemory => |y| return y,
@@ -1260,7 +1263,7 @@ pub const Build = struct {
         switch (b.cg.arch) {
             .x86_64 => |x| try x.convention(b, info, more, call_, out),
             .aarch64 => |x| try x.convention(b, info, more, out),
-            .riscv64 => |x| try x.convention(b, info, more, out),
+            inline .riscv64, .loongarch64 => |x| try x.convention(b, info, more, out),
             .arm => |x| try x.convention(b, info, more, out),
             .x86 => try X86_32.convention(b, info, more, call_, out),
             .bpf => |x| if (more.len != 0) return no("variable arguments") else try x.convention(b, info, out),
@@ -1275,9 +1278,9 @@ pub const Build = struct {
         return w == .i64 or (w == .i32 and b.tySize(ty) <= 4);
     }
     /// Every part has its own piece, and there is an f16 that fills the register of a float with
-    /// ones above it, as RISC-V has them.
+    /// ones above it, as RISC-V and LoongArch have them.
     fn boxed(b: *Build, fl: *const Flat, ps: *const Pieces) bool {
-        if (b.cg.arch != .riscv64 or fl.n != ps.n) return false;
+        if ((b.cg.arch != .riscv64 and b.cg.arch != .loongarch64) or fl.n != ps.n) return false;
         var some = false;
         for (ps.p[0..ps.n], fl.off[0..fl.n], fl.ty[0..fl.n]) |p, o, t| {
             if (p.off != o) return false;
@@ -1378,7 +1381,7 @@ pub const Build = struct {
         const c = switch (b.cg.arch) {
             .x86_64 => X86.clobbers(cc),
             .aarch64 => Arm.clobbers(),
-            .riscv64 => |x| x.clobbers(),
+            inline .riscv64, .loongarch64 => |x| x.clobbers(),
             .arm => Arm32.clobbers(),
             .x86 => X86_32.clobbers(),
             .bpf => Bpf.clobbers(),
@@ -1417,6 +1420,7 @@ pub const Build = struct {
             .arm => Arm32.library(locs[0..vals.len]),
             .x86 => X86_32.library(b.cg.target, locs[0..vals.len]),
             .bpf => Bpf.library(locs[0..vals.len]),
+            .loongarch64 => Loong.library(locs[0..vals.len]),
         };
         const ret = [2]Piece{ .{ .loc = ir.Loc.gp(c.first), .off = 0, .ty = b.ptr }, .{ .loc = ir.Loc.gp(c.second), .off = 8, .ty = b.ptr } };
         return b.emitCall(c.cc, id, none, vals, locs[0..vals.len], c.stack, ret[0..if (two) 2 else 1]);
@@ -1485,6 +1489,7 @@ pub const Build = struct {
         const out = switch (b.cg.arch) {
             .x86_64 => X86.nameRegs(&locs),
             .riscv64 => Riscv.nameRegs(&locs),
+            .loongarch64 => Loong.nameRegs(&locs),
             else => return no("tag name"),
         };
         const r = try b.emitCall(.auto, id, none, &.{x}, &locs, 0, &.{

@@ -1403,9 +1403,11 @@ pub const panic: type = p: {
         break :p root.panic;
     }
     break :p switch (builtin.zig_backend) {
-        .stage2_loongarch,
-        .stage2_powerpc,
-        => std.debug.simple_panic,
+        .stage2_powerpc => std.debug.simple_panic,
+        .stage2_loongarch => {
+            if (builtin.cpu.arch == .loongarch32) break :p std.debug.simple_panic;
+            break :p std.debug.FullPanic(std.debug.defaultPanic);
+        },
         .stage2_spirv => std.debug.no_panic,
         .stage2_llvm => {
             if (builtin.cpu.arch.isSpirv()) break :p std.debug.no_panic;

@@ -189,7 +189,7 @@ fn _start() callconv(.naked) noreturn {
             .csky => ".cfi_undefined lr",
             .hexagon => ".cfi_undefined r31",
             .kvx => ".cfi_undefined r14",
-            .loongarch32, .loongarch64 => if (builtin.zig_backend == .stage2_loongarch)
+            .loongarch32, .loongarch64 => if (builtin.zig_backend == .stage2_loongarch and native_arch == .loongarch32)
                 ""
             else
                 ".cfi_undefined 1",
@@ -242,7 +242,7 @@ fn _start() callconv(.naked) noreturn {
     // kernel is usually good about upholding the ABI guarantees, the same cannot be said of dynamic
     // linkers; musl's ldso, for example, opts to not align the stack when invoking the dynamic
     // linker explicitly.
-    if (builtin.zig_backend == .stage2_loongarch) {
+    if (builtin.zig_backend == .stage2_loongarch and native_arch == .loongarch32) {
         // TODO: need "X" constraint support
         asm volatile (switch (native_arch) {
                 .loongarch32 =>
@@ -251,13 +251,6 @@ fn _start() callconv(.naked) noreturn {
                 \\ move $a0, $sp
                 \\ srli.w $sp, $sp, 4
                 \\ slli.w $sp, $sp, 4
-                \\ jirl $ra, %[posixCallMainAndExit], 0
-                ,
-                .loongarch64 =>
-                \\ move $fp, $zero
-                \\ move $ra, $zero
-                \\ move $a0, $sp
-                \\ bstrins.d $sp, $zero, 3, 0
                 \\ jirl $ra, %[posixCallMainAndExit], 0
                 ,
                 else => unreachable,

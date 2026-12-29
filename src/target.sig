@@ -527,6 +527,7 @@ pub fn canBuildLibUbsanRt(target: *const std.Target) enum { no, yes, llvm_only, 
         .stage2_wasm => .yes,
         .stage2_x86_64 => .yes,
         .stage2_riscv64 => .yes,
+        .stage2_loongarch => if (@import("codegen/loongarch.sig").optimizes(target)) .yes else .llvm_only,
         else => .llvm_only,
     };
 }
@@ -918,6 +919,7 @@ pub fn supportsTailCall(target: *const std.Target, backend: std.lang.CompilerBac
         .stage2_c => return true,
         // codegen/riscv64/opt.sig
         .stage2_riscv64 => return @import("Zcu.sig").have_optimizer,
+        .stage2_loongarch => return @import("codegen/loongarch.sig").optimizes(target),
         else => return false,
     }
 }
@@ -927,7 +929,8 @@ pub fn supportsThreads(target: *const std.Target, backend: std.lang.CompilerBack
         // Thread-local variables are at fixed offsets from TPIDR_EL0 (local-exec).
         // Other targets have no TLS model here.
         .stage2_aarch64 => @import("codegen/aarch64.sig").hasThreadLocal(target),
-        .stage2_loongarch, .stage2_bpf => false,
+        .stage2_bpf => false,
+        .stage2_loongarch => @import("codegen/loongarch.sig").optimizes(target),
         .stage2_arm => armThreadPointer(target),
         else => true,
     };
@@ -992,6 +995,16 @@ pub fn fnCallConvAllowsZigTypes(cc: std.lang.CallingConvention) bool {
     };
 }
 
+/// Whether `backendSupportsFeature` is about the optimizer (codegen/opt.sig), and this target is
+/// one of the few of the same backend that do not have it.
+pub fn lacksOptimizer(target: *const std.Target, backend: std.lang.CompilerBackend, comptime feature: Feature) bool {
+    return switch (feature) {
+        .panic_fn, .error_return_trace, .is_named_enum_value, .error_set_has_value => backend == .stage2_loongarch and
+            !@import("codegen/loongarch.sig").optimizes(target),
+        .field_reordering, .separate_thread => false,
+    };
+}
+
 pub inline fn backendSupportsFeature(backend: std.lang.CompilerBackend, comptime feature: Feature) bool {
     return switch (feature) {
         .panic_fn => switch (backend) {
@@ -1003,6 +1016,7 @@ pub inline fn backendSupportsFeature(backend: std.lang.CompilerBackend, comptime
             .stage2_x86,
             .stage2_x86_64,
             .stage2_riscv64,
+            .stage2_loongarch,
             .stage2_wasm,
             => true,
             else => false,
@@ -1010,15 +1024,15 @@ pub inline fn backendSupportsFeature(backend: std.lang.CompilerBackend, comptime
         .error_return_trace => switch (backend) {
             // A processor that only has the optimizer (codegen/opt.sig) belongs here once it fills
             // in `Ctx.trace`.
-            .stage2_llvm, .stage2_x86_64, .stage2_aarch64, .stage2_arm, .stage2_riscv64 => true,
+            .stage2_llvm, .stage2_x86_64, .stage2_aarch64, .stage2_arm, .stage2_riscv64, .stage2_loongarch => true,
             else => false,
         },
         .is_named_enum_value => switch (backend) {
-            .stage2_llvm, .stage2_arm, .stage2_x86_64, .stage2_wasm, .stage2_riscv64, .stage2_x86 => true,
+            .stage2_llvm, .stage2_arm, .stage2_x86_64, .stage2_wasm, .stage2_riscv64, .stage2_x86, .stage2_loongarch => true,
             else => false,
         },
         .error_set_has_value => switch (backend) {
-            .stage2_llvm, .stage2_arm, .stage2_wasm, .stage2_x86_64, .stage2_riscv64, .stage2_x86 => true,
+            .stage2_llvm, .stage2_arm, .stage2_wasm, .stage2_x86_64, .stage2_riscv64, .stage2_x86, .stage2_loongarch => true,
             else => false,
         },
         .field_reordering => switch (backend) {
