@@ -9,6 +9,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const aro = @import("aro");
 const cxx = @import("sig_cxx");
 const opt = @import("sig_opt");
 const cfront = @import("cfront.sig");
@@ -75,6 +76,11 @@ const Setup = struct {
     pic: bool = false,
     pie: bool = false,
     hidden: bool = false,
+    /// Lines for a debugger; types and variables too.
+    debug: bool = false,
+    debug_types: bool = true,
+    /// The assembler did not take the text.
+    failed: bool = false,
     dep: Dep = .{},
 };
 
@@ -136,6 +142,18 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
             if (cut(u8, name, "visibility=")) |v| {
                 s.hidden = !eql(u8, v, "default");
             } else try switch_(&s, name, true);
+        } else if (starts(u8, arg, "-g")) {
+            const how = arg[2..];
+            if (cfront.any(how, &.{ "0", "codeview", "no-codeview" })) {
+                // CodeView is not written.
+                s.debug = false;
+            } else if (cfront.any(how, &.{ "1", "line-tables-only", "mlt" })) {
+                s.debug = true;
+                s.debug_types = false;
+            } else if (cfront.any(how, &.{ "", "2", "3", "full" }) or cfront.anyStart(how, &.{ "gdb", "dwarf", "lldb" })) {
+                s.debug = true;
+                s.debug_types = true;
+            }
         } else if (starts(u8, arg, "-dM") or starts(u8, arg, "-dD") or starts(u8, arg, "-dN")) return job.fail("'{s}' is not supported for C++ without Clang", .{arg});
     }
     try s.dirs.appendSlice(arena, system.items);
@@ -233,7 +251,7 @@ fn whole(job: *Job, x: *cfront.Flags) Error!void {
     const target = targetOf(job.target) orelse return job.fail("C++ for this target needs Clang", .{});
     var arena: std.heap.ArenaAllocator = .init(job.gpa);
     defer arena.deinit();
-    const s = try setup(job, x);
+    var s = try setup(job, x);
     const text = blk: {
         const buffer = try arena.allocator().alloc(u8, 1 << 17);
         var w: Io.Writer = .fixed(buffer);
@@ -243,12 +261,27 @@ fn whole(job: *Job, x: *cfront.Flags) Error!void {
     var files: Files = .{ .job = job, .arena = arena.allocator() };
     // Eighths of what the front end thinks is plenty.
     var part: u64 = 1;
-    while (part <= 16) : (part *= 2) {
+    while (part <= 16) {
         const size: usize = @intCast((part << 31) / 8);
         const mem = try job.gpa.alignedAlloc(u8, .@"16", size);
         defer job.gpa.free(mem);
         attempt(job, x, &s, .{ .source = source, .target = target, .predefined = text, .files = &files, .part = part }, mem) catch |e| switch (e) {
-            error.NoSpace => continue,
+            error.NoSpace => {
+                part *= 2;
+                continue;
+            },
+            // Better no lines than no program.
+            error.Failed => if (s.debug and s.failed) {
+                s.debug = false;
+                s.failed = false;
+                const why = job.messages.pop().?;
+                try job.messages.append(job.arena, .{
+                    .kind = .warning,
+                    .path = try job.arena.dupe(u8, source),
+                    .text = try std.fmt.allocPrint(job.arena, "nothing for debuggers in this object: {s}", .{why.text}),
+                });
+                continue;
+            } else return error.Failed,
             else => |k| return k,
         };
         return;
@@ -268,7 +301,7 @@ fn scaled(caps: anytype, part: u64) @TypeOf(caps) {
 
 const Input = struct { source: []const u8, target: cxx.target.Target, predefined: []const u8, files: *Files, part: u64 };
 
-fn attempt(job: *Job, x: *cfront.Flags, s: *const Setup, in: Input, mem: []align(16) u8) (Error || error{NoSpace})!void {
+fn attempt(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, mem: []align(16) u8) (Error || error{NoSpace})!void {
     var a: cxx.base.Arena = .{ .mem = mem };
     var symbols: cxx.base.Symbols = cxx.base.Symbols.init(&a, @intCast(125_000 * in.part), @intCast(in.part << 23)) catch |e| return broken(job, e);
     var log: cxx.base.Log = cxx.base.Log.init(&a, 1000) catch |e| return broken(job, e);
@@ -389,7 +422,7 @@ fn escaped(w: *Io.Writer, path: []const u8) Io.Writer.Error!void {
 
 // The object.
 
-fn generate(job: *Job, x: *cfront.Flags, s: *const Setup, in: Input, a: *cxx.base.Arena, p: *cxx.parser.Parser, pp: *const cxx.pp.Preprocessor) (Error || error{NoSpace})!void {
+fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Arena, p: *cxx.parser.Parser, pp: *const cxx.pp.Preprocessor) (Error || error{NoSpace})!void {
     const t = job.target;
     const o = &x.o;
     var arena: std.heap.ArenaAllocator = .init(job.gpa);
@@ -418,8 +451,9 @@ fn generate(job: *Job, x: *cfront.Flags, s: *const Setup, in: Input, a: *cxx.bas
     c.o.pic = s.pic and !s.pie;
     c.o.pie = s.pie;
     c.o.visibility = if (s.hidden) .hidden else .default;
-    // Positions are not kept as Aro has them.
-    c.o.debug_lines = false;
+    c.o.debug_lines = s.debug;
+    var lines: Lines = .{ .pp = pp, .c = &c, .arena = arena.allocator() };
+    c.paths = &lines.paths;
     // Without the tables an exception goes nowhere.
     if (s.o.exceptions) c.o.unwind_tables = true;
     const mem = try job.gpa.alignedAlloc(u8, .@"16", 64 << 20);
@@ -438,7 +472,9 @@ fn generate(job: *Job, x: *cfront.Flags, s: *const Setup, in: Input, a: *cxx.bas
             .wrapv = o.wrapv,
             .strict_align = o.strict_align,
             .hidden = s.hidden,
+            .debug_lines = s.debug,
         },
+        .debug = if (s.debug) .{ .types = s.debug_types, .ctx = &lines, .place = Lines.place } else null,
         .features = c.features,
         .lse = c.lse,
         .out = &c.out.writer,
@@ -446,23 +482,88 @@ fn generate(job: *Job, x: *cfront.Flags, s: *const Setup, in: Input, a: *cxx.bas
         .path = in.source,
         .caps = scaled(cxx.module.Caps{}, in.part),
     }) catch |e| return broken(job, e);
-    var b: Backend = .{ .c = &c };
+    var b: Backend = .{ .c = &c, .lines = &lines };
     m.run(&b) catch |e| {
-        if (b.no_memory) return error.OutOfMemory;
+        if (b.no_memory or lines.no_memory) return error.OutOfMemory;
         switch (e) {
             error.NoSpace => return error.NoSpace,
             error.Unsupported => return job.fail("the code generator cannot compile '{s}' yet", .{in.source}),
             error.Invalid => return report(job, pp, p.u.log),
         }
     };
-    m.finishText() catch return error.OutOfMemory;
+    m.finishText() catch |e| return switch (e) {
+        error.NoSpace => if (lines.no_memory) error.OutOfMemory else error.NoSpace,
+        error.Unsupported => job.fail("the code generator cannot compile '{s}' yet", .{in.source}),
+        error.Invalid => report(job, pp, p.u.log),
+    };
     const text = c.out.written();
     if (x.emit == .assembly) return cfront.writeOut(job, x.output, text);
-    return cfront.assembleTo(job, x, text, null);
+    return cfront.assembleTo(job, x, text, null) catch |e| {
+        if (e == error.Failed) s.failed = true;
+        return e;
+    };
 }
+
+/// Files and lines of positions, for `.loc` and the entries of variables.
+const Lines = struct {
+    pp: *const cxx.pp.Preprocessor,
+    c: *Module,
+    arena: Allocator,
+    /// Where the lines of a text begin, by its address.
+    starts: std.AutoHashMapUnmanaged(usize, []const u32) = .empty,
+    /// The name of a file to its number here, which is that in `paths`.
+    known: std.AutoHashMapUnmanaged(cxx.base.Sym, u32) = .empty,
+    paths: std.ArrayList([]const u8) = .empty,
+    no_memory: bool = false,
+
+    const At = struct { file: aro.Source.Id, line: u32 };
+
+    fn find(x: *Lines, loc: u32) error{OutOfMemory}!?At {
+        const f = x.pp.fileAt(loc) orelse return null;
+        const at: usize = loc - f.base;
+        const name = x.pp.symbols.text(f.name);
+        if (at > f.src.len or eql(u8, name, "<built-in>")) return null;
+        const e = try x.starts.getOrPut(x.arena, @intFromPtr(f.src.ptr));
+        if (!e.found_existing) {
+            var list: std.ArrayList(u32) = .empty;
+            try list.append(x.arena, 0);
+            for (f.src, 1..) |ch, i| if (ch == '\n') try list.append(x.arena, @intCast(i));
+            e.value_ptr.* = list.items;
+        }
+        // The last line that begins there or before.
+        var lo: usize = 0;
+        var hi = e.value_ptr.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (e.value_ptr.*[mid] <= at) lo = mid + 1 else hi = mid;
+        }
+        const line = @as(i64, @intCast(lo)) + f.line_delta;
+        if (line <= 0) return null;
+        const n = try x.known.getOrPut(x.arena, f.name);
+        if (!n.found_existing) {
+            n.value_ptr.* = @intCast(x.paths.items.len);
+            try x.paths.append(x.arena, try x.arena.dupe(u8, name));
+        }
+        return .{ .file = @bitCast(n.value_ptr.*), .line = @intCast(line) };
+    }
+    /// For debug.sig.
+    fn place(ctx: *anyopaque, loc: u32) cxx.module.Error!?cxx.debug.Place {
+        const x: *Lines = @ptrCast(@alignCast(ctx));
+        const at = x.find(loc) catch {
+            x.no_memory = true;
+            return error.NoSpace;
+        } orelse return null;
+        const n = x.c.fileNumber(at.file) catch {
+            x.no_memory = true;
+            return error.NoSpace;
+        };
+        return .{ .file = n, .line = at.line };
+    }
+};
 
 const Backend = struct {
     c: *Module,
+    lines: *Lines,
     no_memory: bool = false,
 
     pub fn object(_: *Backend, m: *cxx.module.Module, x: *const cxx.module.Object) cxx.module.Error!void {
@@ -505,6 +606,11 @@ const Backend = struct {
             .weak = from.binding == .weak,
             .selectany = from.selectany,
             .dllexport = from.dllexport,
+            .visibility = switch (from.visibility) {
+                .hidden => .hidden,
+                .protected => .protected,
+                .none, .default => .default,
+            },
             .section = from.section,
             .alignment = from.alignment,
             .tok = 0,
@@ -523,6 +629,15 @@ const Backend = struct {
             .touched_gp = l.touched_gp,
             .touched_sse = l.touched_sse,
         };
+        defer to.locs.deinit(c.gpa);
+        // A function may be made again: then nothing of this one stays.
+        const files = c.files.count();
+        const ranges = c.ranges.items.len;
+        errdefer {
+            c.files.shrinkRetainingCapacity(files);
+            c.ranges.shrinkRetainingCapacity(ranges);
+        }
+        if (c.o.debug_lines) try b.locate(l, &to);
         const w = &c.out.writer;
         const start = w.end;
         var table: Table = .{ .l = l };
@@ -534,7 +649,44 @@ const Backend = struct {
             to.pads = &pads;
         }
         if (c.arch == .x86_64) try x86_64.write(&to, s) else try aarch64.write(&to, s);
-        if (!from.selectany or c.format != .elf or from.section != null) return;
+        if (from.selectany and c.format == .elf and from.section == null) try b.group(l, start);
+        if (l.m.debug) |*d| {
+            const r = c.ranges.items[ranges];
+            try d.function(l, r.start, r.end, to.below);
+        }
+    }
+    /// Puts the line of its place in the source into every instruction, as the printers want it.
+    fn locate(b: *Backend, l: *cxx.lower.Lower, to: *Lower) Module.Error!void {
+        const gpa = b.c.gpa;
+        var known: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+        defer known.deinit(gpa);
+        var by_line: std.AutoHashMapUnmanaged(u64, u32) = .empty;
+        defer by_line.deinit(gpa);
+        for (l.f.insts[0..l.f.n]) |*i| {
+            if (i.loc == 0) continue;
+            i.loc = try b.lineOf(i.loc, to, &known, &by_line);
+        }
+        if (l.g.decl != cxx.base.none) to.first_loc = try b.lineOf(l.u.decl(l.g.decl).loc, to, &known, &by_line);
+    }
+    /// One more than an index in `locs`; 0: it is in no file.
+    fn lineOf(b: *Backend, loc: u32, to: *Lower, known: *std.AutoHashMapUnmanaged(u32, u32), by_line: *std.AutoHashMapUnmanaged(u64, u32)) Module.Error!u32 {
+        const gpa = b.c.gpa;
+        const e = try known.getOrPut(gpa, loc);
+        if (e.found_existing) return e.value_ptr.*;
+        e.value_ptr.* = 0;
+        const at = try b.lines.find(loc) orelse return 0;
+        const n = try by_line.getOrPut(gpa, (@as(u64, @as(u32, @bitCast(at.file))) << 32) | at.line);
+        if (!n.found_existing) {
+            try to.locs.append(gpa, .{ .file = at.file, .line = at.line });
+            n.value_ptr.* = @intCast(to.locs.items.len);
+        }
+        e.value_ptr.* = n.value_ptr.*;
+        return n.value_ptr.*;
+    }
+    /// Gives the function whose text begins at `start` a section of its own that others may have too.
+    fn group(b: *Backend, l: *cxx.lower.Lower, start: usize) Module.Error!void {
+        const c = b.c;
+        const w = &c.out.writer;
         // C has no functions that every file may have: on ELF they go to a group of sections, of
         // which the linker keeps one. The text begins with the line for its section.
         const old = try c.gpa.dupe(u8, w.buffered()[start..]);
@@ -542,7 +694,7 @@ const Backend = struct {
         const line = std.mem.findScalar(u8, old, '\n') orelse return error.Unsupported;
         if (!starts(u8, old, "\t.section ")) return error.Unsupported;
         w.end = start;
-        try l.m.section("", .text, l.m.o.function_sections, from.link);
+        l.m.section("", .text, l.m.o.function_sections, l.g.link) catch |e| return if (e == error.NoSpace) error.NoSpace else error.Unsupported;
         w.writeAll(old[line + 1 ..]) catch return error.OutOfMemory;
     }
 };
@@ -653,6 +805,49 @@ const test_exceptions =
     \\inline int once(int n) { try { may(n); } catch (int k) { return k; } return 0; }
     \\int twice(int n) { return once(n) + once(n + 1); }
 ;
+
+const test_debug =
+    \\namespace shop { template <class T, int N> struct Box { T items[N]; int used : 3; static int made; int add(T x) { items[0] = x; return ++made; } virtual ~Box() {} };
+    \\template <class T, int N> int Box<T, N>::made;
+    \\enum class Color : unsigned char { red, green = 7 }; Color last = Color::green; }
+    \\struct Pair { double a; const char *b; Pair *next; };
+    \\static int sum(const Pair &p, Pair by_value) {
+    \\  int total = (int)p.a;
+    \\  for (int i = 0; i < 3; i++) total += i;
+    \\  return total + (int)by_value.a;
+    \\}
+    \\int run(int n) { shop::Box<char, 4> box; box.add('x'); Pair p = {1.5, "a", nullptr}; return sum(p, p) + n; }
+;
+
+test "C++ for debuggers" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{ "x86_64-linux-gnu", "aarch64-macos", "x86_64-windows-gnu" }) |triple| for ([_][]const u8{ "-O0", "-O2" }) |level| {
+        const text = try testText(arena.allocator(), test_debug, triple, &.{ "-S", "-g", level });
+        for ([_][]const u8{ "\t.file 1 ", "\t.loc 1 6 0\n", "\t.asciz \"Box<char, 4>\"\n", "\t.asciz \"shop\"\n", "\t.asciz \"_ZN4shop3BoxIcLi4EE3addEc\"\n", "\t.asciz \"_vptr.Box\"\n", "\t.asciz \"green\"\n", "\t.asciz \"by_value\"\n", "\t.asciz \"total\"\n", "\t.asciz \"used\"\n" }) |part| if (std.mem.find(u8, text, part) == null) {
+            std.debug.print("no '{s}' in:\n{s}\n", .{ part, text });
+            return error.TestUnexpectedResult;
+        };
+        // Only lines and functions.
+        const less = try testText(arena.allocator(), test_debug, triple, &.{ "-S", "-g1", level });
+        try std.testing.expect(std.mem.find(u8, less, "\t.loc 1 6 0\n") != null);
+        try std.testing.expect(std.mem.find(u8, less, "\"by_value\"") == null);
+        const nothing = try testText(arena.allocator(), test_debug, triple, &.{ "-S", "-g0", level });
+        try std.testing.expect(std.mem.find(u8, nothing, "\t.loc") == null and std.mem.find(u8, nothing, "debug_") == null);
+    };
+}
+
+test "C++ for debuggers as objects" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{ "x86_64-linux-musl", "aarch64-linux-gnu", "aarch64-macos", "x86_64-macos", "x86_64-windows-gnu", "aarch64-windows-gnu" }) |triple| {
+        for ([_][]const u8{ test_debug, test_exceptions }) |source| for ([_][]const u8{ "-O0", "-O2" }) |level| {
+            const object = try testText(arena.allocator(), source, triple, &.{ "-g", level });
+            // It is left out when the assembler does not take it.
+            try std.testing.expect(std.mem.find(u8, object, "debug_info") != null or std.mem.find(u8, object, "debug_abbrev") != null);
+        };
+    }
+}
 
 test "exceptions as text" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);

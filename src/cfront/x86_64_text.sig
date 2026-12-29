@@ -568,6 +568,10 @@ pub const Around = struct {
             p.last = x.last;
             try m.print("{s}", .{p.head});
         }
+        if (l.first_loc != 0) {
+            const s = l.locs.items[l.first_loc - 1];
+            try m.print("\t.loc {d} {d} 0\n", .{ try m.fileNumber(s.file), s.line });
+        }
         return x;
     }
     /// The section of the function.
@@ -628,7 +632,8 @@ pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
         .extra = conf.extra,
         .saved_sse = vectors,
     };
-    _ = try emit.run(f, s, conf, &r, &t);
+    const frame = try emit.run(f, s, conf, &r, &t);
+    if (l.dynamic) l.below = @as(i64, frame.size) + conf.extra + 8 * @as(i64, @popCount(frame.saved_gp));
     if (t.open) try m.print("\tud2\n", .{});
     try x.end(l);
 }
