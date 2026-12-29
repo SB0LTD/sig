@@ -491,7 +491,13 @@ fn checkAssembly(f: *const ir.Func, syms: []const front.Sym, naked: bool) Error!
         else => {},
     };
     for (f.insts[0..f.n], 0..) |*i, v| if (i.op == .call and i.aux != none and syms[i.aux] == .assembly) {
-        if (f.call(@intCast(v)).gp_clobber & ((1 << as.fp) | (1 << as.sp) | (1 << as.i7_)) != 0) return no("inline assembly that changes %sp, %fp or %i7");
+        const c = f.call(@intCast(v));
+        const own_ = (1 << as.fp) | (1 << as.sp) | (1 << as.i7_);
+        // A result counts as changed, but one of these is only read.
+        for (c.ret) |r| if (r != none and number(r) < 32) {
+            c.gp_clobber &= ~(@as(u32, own_) & @as(u32, 1) << @intCast(number(r)));
+        };
+        if (c.gp_clobber & own_ != 0) return no("inline assembly that changes %sp, %fp or %i7");
     };
 }
 
