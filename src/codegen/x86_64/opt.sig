@@ -584,7 +584,16 @@ const Sink = struct {
                 try cg.asmRegisterRegisterRegister(.{ .v_ps, .xor }, r(m.d, .v4f32), r(m.d, .v4f32), r(m.d, .v4f32))
             else
                 try cg.asmRegisterRegister(.{ ._ps, .xor }, r(m.d, .v4f32), r(m.d, .v4f32)),
-            .vshl, .vshr, .vsar => return error.Unsupported,
+            .vshl, .vshr, .vsar => {
+                if (ty.elem() == .i8 or (m.op == .vsar and ty.elem() == .i64)) return error.Unsupported;
+                const tag = switch (m.op) {
+                    .vshl => s.ints(.sll, ty),
+                    .vshr => s.ints(.srl, ty),
+                    else => s.ints(.sra, ty),
+                };
+                const by: bits.Immediate = .u(@intCast(m.b.imm));
+                if (s.avx) try cg.asmRegisterRegisterImmediate(tag, r(m.d, ty), r(m.a, ty), by) else try cg.asmRegisterImmediate(tag, r(m.d, ty), by);
+            },
         }
     }
 };
