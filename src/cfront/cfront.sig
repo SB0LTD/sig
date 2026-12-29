@@ -20,7 +20,7 @@ const eql = std.mem.eql;
 const starts = std.mem.startsWith;
 const cut = std.mem.cutPrefix;
 
-pub const Language = enum { c, assembly, assembly_with_cpp };
+pub const Language = enum { c, cpp, assembly, assembly_with_cpp };
 
 pub const Message = struct {
     kind: enum { note, warning, @"error" },
@@ -97,7 +97,7 @@ fn missing(target: *const std.Target) ?[]const u8 {
     return null;
 }
 
-fn archOf(target: *const std.Target) sig_asm.Arch {
+pub fn archOf(target: *const std.Target) sig_asm.Arch {
     return switch (target.cpu.arch) {
         .x86_64 => .x86_64,
         .x86 => .x86,
@@ -109,7 +109,7 @@ fn archOf(target: *const std.Target) sig_asm.Arch {
         else => .aarch64,
     };
 }
-fn abiOf(target: *const std.Target) opt.cabi.Abi {
+pub fn abiOf(target: *const std.Target) opt.cabi.Abi {
     const windows = target.os.tag == .windows or target.os.tag == .uefi;
     return switch (target.cpu.arch) {
         .x86_64 => if (windows) .win64 else .sysv,
@@ -169,9 +169,9 @@ fn headerFlags(target: *const std.Target) u32 {
     };
 }
 
-const Emit = enum { object, assembly, preprocessed };
+pub const Emit = enum { object, assembly, preprocessed };
 
-const Flags = struct {
+pub const Flags = struct {
     /// For Aro.
     aro: std.ArrayList([]const u8) = .empty,
     source: ?[]const u8 = null,
@@ -190,6 +190,7 @@ pub fn compile(job: *Job) Error!void {
     try flags(job, &x);
     if (x.version) return writeOut(job, null, "Sig C compiler (Aro " ++ aro.version_str ++ ")\n");
     if (missing(job.target)) |what| return job.fail("C for this target needs Clang: {s}", .{what});
+    if (job.language == .cpp) return @import("cpp.sig").compile(job, &x);
     const source = x.source orelse return job.fail("no input file", .{});
     if (job.language == .assembly) {
         const text = Io.Dir.cwd().readFileAlloc(job.io, source, job.gpa, .unlimited) catch |e| switch (e) {
@@ -206,7 +207,7 @@ pub fn compile(job: *Job) Error!void {
 // The command line.
 
 /// Options with another argument that say nothing about the code.
-const two_words = [_][]const u8{ "--param", "-Xpreprocessor", "-Xassembler", "-Xlinker", "-mllvm", "--serialize-diagnostics", "-arch", "-z", "-T", "-u" };
+pub const two_words = [_][]const u8{ "--param", "-Xpreprocessor", "-Xassembler", "-Xlinker", "-mllvm", "--serialize-diagnostics", "-arch", "-z", "-T", "-u" };
 /// Things that would be missing in the program if they were dropped.
 const refused = [_][]const u8{
     "-fopenmp",          "-fpatchable-function-entry=", "-fsanitize-coverage", "-finstrument-functions",
@@ -254,11 +255,11 @@ const for_aro_exact = [_][]const u8{ "-w", "-P", "-C", "-CC", "-MD", "-M", "-MV"
 /// With a path in the same or in the next argument.
 const with_path = [_][]const u8{ "-isystem", "-iquote", "-idirafter", "-iframework", "-isysroot", "-include", "-imacros", "-F", "-MF" };
 
-fn any(arg: []const u8, list: []const []const u8) bool {
+pub fn any(arg: []const u8, list: []const []const u8) bool {
     for (list) |s| if (eql(u8, arg, s)) return true;
     return false;
 }
-fn anyStart(arg: []const u8, list: []const []const u8) bool {
+pub fn anyStart(arg: []const u8, list: []const []const u8) bool {
     for (list) |s| if (starts(u8, arg, s)) return true;
     return false;
 }
@@ -635,7 +636,7 @@ fn generate(job: *Job, x: *Flags, comp: *aro.Compilation, tree: *const aro.Tree,
     }
 }
 
-fn features(cpu: *const std.Target.Cpu) opt.select.Features {
+pub fn features(cpu: *const std.Target.Cpu) opt.select.Features {
     if (cpu.arch != .x86_64 and cpu.arch != .x86) return .{};
     return .{
         .avx = cpu.has(.x86, .avx),
@@ -652,7 +653,7 @@ fn features(cpu: *const std.Target.Cpu) opt.select.Features {
 // The object.
 
 /// `path`: of the text, or null if its lines are not those of a file.
-fn assembleTo(job: *Job, x: *const Flags, text: []const u8, path: ?[]const u8) Error!void {
+pub fn assembleTo(job: *Job, x: *const Flags, text: []const u8, path: ?[]const u8) Error!void {
     const gpa = job.gpa;
     const target: sig_asm.Target = .{
         .arch = archOf(job.target),
@@ -704,7 +705,7 @@ fn lineOf(text: []const u8, number: u32) []const u8 {
     return "";
 }
 
-fn writeOut(job: *Job, path: ?[]const u8, bytes: []const u8) Error!void {
+pub fn writeOut(job: *Job, path: ?[]const u8, bytes: []const u8) Error!void {
     const p = path orelse "-";
     if (eql(u8, p, "-")) {
         Io.File.stdout().writeStreamingAll(job.io, bytes) catch |e| return job.fail("cannot write: {t}", .{e});

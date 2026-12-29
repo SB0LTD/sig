@@ -174,6 +174,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
             .{ "sig_archive", "/src/archive/archive.sig" },
             .{ "sig_pdb", "/src/pdb/pdb.sig" },
             .{ "sig_asm", "/src/assembler/assembler.sig" },
+            .{ "sig_cxx", "/src/cxx/cxx.sig" },
         };
         var compiler_imports: [3 + zpm_packages.len]sig_build.Import_Entry = undefined;
         compiler_imports[0] = importEntry("build_options", build_options_path[0..build_options_path_len]);
@@ -189,6 +190,14 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
             compiler_imports[n_imports] = importEntry(package[0], path[0..len]);
             n_imports += 1;
         };
+        // The C++ front end knows the optimizer as `opt`.
+        if (n_imports > 3) {
+            const o = try ctx.modules.register("opt", "src/cfront/cxx_opt.sig");
+            try ctx.addImport(o, "sig_opt", compiler_imports[3].path[0..compiler_imports[3].path_len]);
+            const last = compiler_imports[n_imports - 1];
+            const c = try ctx.modules.register("sig_cxx", last.path[0..last.path_len]);
+            try ctx.addImport(c, "opt", "src/cfront/cxx_opt.sig");
+        }
         var compiler_options: sig_build.Compile_Options = .{
             .source_path = "src/main.sig",
             .output_name = "sig",

@@ -72,6 +72,7 @@ test -f "$ZPM_DIR/src/opt/opt.sig"
 test -f "$ZPM_DIR/src/archive/archive.sig"
 test -f "$ZPM_DIR/src/pdb/pdb.sig"
 test -f "$ZPM_DIR/src/assembler/assembler.sig"
+test -f "$ZPM_DIR/src/cxx/cxx.sig"
 
 ZIG_VERSION="$(sed -n 's/^const zig_version:.*major = \([0-9]*\), \.minor = \([0-9]*\), \.patch = \([0-9]*\).*/\1.\2.\3/p' "$ROOT/build.sig" | head -1)"
 SIG_VERSION="$(sed -n 's/^const sig_version_string = "\([^"]*\)".*/\1/p' "$ROOT/build.sig" | head -1)"
@@ -201,6 +202,7 @@ cd "$ROOT"
   --dep sig_archive \
   --dep sig_pdb \
   --dep sig_asm \
+  --dep sig_cxx \
   -Mroot=src/main.sig \
   "-Mbuild_options=$BUILD_OPTIONS" \
   -Maro=lib/compiler/aro/aro.sig \
@@ -208,6 +210,7 @@ cd "$ROOT"
   "-Msig_archive=$ZPM_DIR/src/archive/archive.sig" \
   "-Msig_pdb=$ZPM_DIR/src/pdb/pdb.sig" \
   "-Msig_asm=$ZPM_DIR/src/assembler/assembler.sig" \
+  --dep opt=sig_opt "-Msig_cxx=$ZPM_DIR/src/cxx/cxx.sig" \
   "-Mstd=$ROOT/lib/std/std.sig" \
   --name sig \
   --cache-dir "$CACHE/compiler" \

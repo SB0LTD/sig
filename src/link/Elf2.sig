@@ -6,6 +6,7 @@ const assert = std.safety.assert;
 const log = std.log.scoped(.link);
 
 const codegen = @import("../codegen.sig");
+const arm_attributes = @import("../codegen/arm/attributes.sig");
 const Compilation = @import("../Compilation.sig");
 const Dwarf = @import("Dwarf2.sig");
 const InternPool = @import("../InternPool.sig");
@@ -6540,6 +6541,7 @@ fn initHeaders(
     // scaffold is suppressed ONLY for the BPF machine. All other targets —
     // including non-dynamic static executables — keep the original behavior.
     const emit_got_plt = @"type" != .REL and machine != .BPF;
+    const have_arm_attributes = @"type" == .REL and machine == .ARM and arm_attributes.have;
     const have_eh_frame = machine.debugArch() != null and comp.config.any_unwind_tables;
     const have_self_hosted_debug_info = machine.debugArch() != null and switch (comp.config.debug_format) {
         .strip => false,
@@ -6577,6 +6579,7 @@ fn initHeaders(
         shnum += @intFromBool(comp.config.any_non_single_threaded); // .tdata
         shnum += @intFromBool(comp.config.any_non_single_threaded); // .tbss
         shnum += 1; // .data.rel.ro
+        if (have_arm_attributes) shnum += 1; // .ARM.attributes
         if (have_dynamic) {
             shnum += 1; // .dynamic
             shnum += 1; // .dynstr
@@ -7194,6 +7197,17 @@ fn initHeaders(
         .node_tag = null,
     });
 
+    if (have_arm_attributes) {
+        var buf: arm_attributes.Buffer = undefined;
+        const contents = arm_attributes.contents(&comp.root_mod.resolved_target.result, &buf);
+        const attributes_shndx = try elf.addSection(elf.ni.elf, .{
+            .name = ".ARM.attributes",
+            .type = std.elf.SHT.ARM_ATTRIBUTES,
+            .size = contents.len,
+            .node_tag = .custom,
+        });
+        @memcpy(attributes_shndx.node(elf).slice(&elf.mf)[0..contents.len], contents);
+    }
     if (@"type" != .REL) {
         // sBPF (Solana) emits a static, relocation-free ET_DYN with no GOT/PLT
         // and no dynamic sections (design §4.4 / FEAT-001 PC3: the artifact has
