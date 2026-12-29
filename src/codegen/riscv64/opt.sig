@@ -396,6 +396,8 @@ pub const Abi = struct {
     fn words(x: Abi, s: *State, r: *front.Pieces, size: u64, al: u64, whole: bool, named: bool) Error!void {
         // ilp32e aligns nothing to more than 4 bytes.
         const two = al >= 2 * x.word and !(x.few and x.word == 4);
+        // The stack of lp64e is only aligned to 8 bytes: `va_arg` would look elsewhere.
+        if (!named and two and x.few) return no("a variable argument of 16 bytes in lp64e");
         // Only variable arguments of two words begin at an even register.
         if (!named and two) s.gp = std.mem.alignForward(u8, s.gp, 2);
         if (s.gp >= x.args() and two) s.stack = std.mem.alignForward(u32, s.stack, 2 * x.word);
