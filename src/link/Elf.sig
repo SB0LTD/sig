@@ -138,6 +138,7 @@ const SectionIndexes = struct {
     versym: ?u32 = null,
     verneed: ?u32 = null,
     verdef: ?u32 = null,
+    build_id: ?u32 = null,
 
     shstrtab: ?u32 = null,
     strtab: ?u32 = null,
@@ -863,6 +864,7 @@ fn flushInner(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id) !void {
     if (self.base.gc_sections) {
         try gc.gcAtoms(self);
     }
+    if (self.getTarget().cpu.arch.isRiscv64()) try riscv64.alignCode(self);
 
     self.checkDuplicates() catch |err| switch (err) {
         error.HasDuplicates => return error.AlreadyReported,
@@ -982,7 +984,10 @@ fn flushInner(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id) !void {
     } else {
         log.debug("flushing. no_entry_point_found = false", .{});
         diags.flags.no_entry_point_found = false;
+        try finish.run(self);
         try self.writeElfHeader();
+        try finish.writeBuildId(self);
+        if (self.opts.print_map) try finish.printMap(self);
     }
 
     if (diags.hasErrors()) return error.AlreadyReported;
@@ -1955,6 +1960,17 @@ fn initSyntheticSections(self: *Elf) !void {
         } else false;
     };
 
+    if (self.base.build_id != .none and self.section_indexes.build_id == null) {
+        const index = try self.addSection(.{
+            .name = try self.insertShString(".note.gnu.build-id"),
+            .type = shtInt(.NOTE),
+            .flags = shfInt(.{ .ALLOC = true }),
+            .addralign = 4,
+        });
+        self.section_indexes.build_id = index;
+        self.sections.items(.shdr)[index].size = finish.build_id_header_size + finish.buildIdSize(self.base.build_id);
+    }
+
     if (needs_eh_frame) {
         if (self.section_indexes.eh_frame == null) {
             self.section_indexes.eh_frame = self.sectionByName(".eh_frame") orelse try self.addSection(.{
@@ -1977,7 +1993,7 @@ fn initSyntheticSections(self: *Elf) !void {
         }
     }
 
-    if (self.got.entries.items.len > 0 and self.section_indexes.got == null) {
+    if ((self.got.entries.items.len > 0 or self.got.flags.needs_got_base) and self.section_indexes.got == null) {
         self.section_indexes.got = try self.addSection(.{
             .name = try self.insertShString(".got"),
             .type = shtInt(.PROGBITS),
@@ -4755,12 +4771,14 @@ const Stat = std.Build.Cache.Manifest.Stat;
 
 const codegen = @import("../codegen.sig");
 const eh_frame = @import("Elf/eh_frame.sig");
+const finish = @import("Elf/finish.sig");
 const gc = @import("Elf/gc.sig");
 const musl = @import("../libs/musl.sig");
 const link = @import("../link.sig");
 const relocatable = @import("Elf/relocatable.sig");
 const relocation = @import("Elf/relocation.sig");
 const riscv = @import("riscv.sig");
+const riscv64 = @import("Elf/riscv64.sig");
 const segments = @import("Elf/segments.sig");
 const target_util = @import("../target.sig");
 const trace = @import("../tracy.sig").trace;

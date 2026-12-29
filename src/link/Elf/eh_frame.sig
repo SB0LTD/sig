@@ -555,7 +555,7 @@ const x86_64 = struct {
             .NONE => {},
             .@"32" => std.mem.writeInt(i32, data[0..4], @as(i32, @truncate(target)), .little),
             .@"64" => std.mem.writeInt(i64, data[0..8], target, .little),
-            .PC32 => std.mem.writeInt(i32, data[0..4], @as(i32, @intCast(target - source)), .little),
+            .PC32 => std.mem.writeInt(i32, data[0..4], std.math.cast(i32, target - source) orelse return reportInvalidReloc(rec, elf_file, rel), .little),
             .PC64 => std.mem.writeInt(i64, data[0..8], target - source, .little),
             else => try reportInvalidReloc(rec, elf_file, rel),
         }
@@ -569,7 +569,8 @@ const aarch64 = struct {
         switch (r_type) {
             .NONE => {},
             .ABS64 => std.mem.writeInt(i64, data[0..8], target, .little),
-            .PREL32 => std.mem.writeInt(i32, data[0..4], @as(i32, @intCast(target - source)), .little),
+            .ABS32 => std.mem.writeInt(u32, data[0..4], std.math.cast(u32, target) orelse return reportInvalidReloc(rec, elf_file, rel), .little),
+            .PREL32 => std.mem.writeInt(i32, data[0..4], std.math.cast(i32, target - source) orelse return reportInvalidReloc(rec, elf_file, rel), .little),
             .PREL64 => std.mem.writeInt(i64, data[0..8], target - source, .little),
             else => try reportInvalidReloc(rec, elf_file, rel),
         }
@@ -582,7 +583,24 @@ const riscv = struct {
         const r_type: elf.R_RISCV = @fromBackingInt(@intCast(rel.info.type));
         switch (r_type) {
             .NONE => {},
-            .@"32_PCREL" => std.mem.writeInt(i32, data[0..4], @as(i32, @intCast(target - source)), .little),
+            .@"32_PCREL" => std.mem.writeInt(i32, data[0..4], std.math.cast(i32, target - source) orelse return reportInvalidReloc(rec, elf_file, rel), .little),
+            .@"32" => std.mem.writeInt(u32, data[0..4], std.math.cast(u32, target) orelse return reportInvalidReloc(rec, elf_file, rel), .little),
+            .@"64" => std.mem.writeInt(i64, data[0..8], target, .little),
+            .ADD8,
+            .ADD16,
+            .ADD32,
+            .ADD64,
+            .SUB8,
+            .SUB16,
+            .SUB32,
+            .SUB64,
+            .SET6,
+            .SUB6,
+            .SET8,
+            .SET16,
+            .SET32,
+            => riscv64.apply(r_type, .{ .absolute = target, .relative = target - source, .got_relative = 0 }, data) catch
+                return reportInvalidReloc(rec, elf_file, rel),
             else => try reportInvalidReloc(rec, elf_file, rel),
         }
     }
@@ -606,6 +624,7 @@ const elf = std.elf;
 const math = std.math;
 const relocs_log = std.log.scoped(.link_relocs);
 const relocation = @import("relocation.sig");
+const riscv64 = @import("riscv64.sig");
 
 const Allocator = std.mem.Allocator;
 const Atom = @import("Atom.sig");

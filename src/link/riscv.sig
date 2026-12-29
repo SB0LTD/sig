@@ -4,7 +4,7 @@ pub fn writeSetSub6(comptime op: enum { set, sub }, code: *[1]u8, addend: anytyp
     var value: u8 = mem.readInt(u8, code, .little);
     switch (op) {
         .set => value = (value & mask) | @as(u8, @bitCast(actual & ~mask)),
-        .sub => value = (value & mask) | (@as(u8, @bitCast(@as(i8, @bitCast(value)) -| actual)) & ~mask),
+        .sub => value = (value & mask) | (@as(u8, @bitCast(@as(i8, @bitCast(value)) -% actual)) & ~mask),
     }
     mem.writeInt(u8, code, value, .little);
 }
@@ -42,8 +42,8 @@ pub fn writeAddend(
     var V: Int = mem.readInt(Int, code, .little);
     const addend: Int = @truncate(value);
     switch (op) {
-        .add => V +|= addend, // TODO: I think saturating arithmetic is correct here
-        .sub => V -|= addend,
+        .add => V +%= addend,
+        .sub => V -%= addend,
     }
     mem.writeInt(Int, code, V, .little);
 }

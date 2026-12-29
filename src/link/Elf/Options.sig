@@ -3,6 +3,7 @@
 //! refused with a clear error in `check`.
 
 hash_style: Lld.Elf.HashStyle = .both,
+/// Only sorts what wildcards of a linker script select.
 sort_section: ?Lld.Elf.SortSection = null,
 /// Put the read-only sections into the executable segment (`--no-rosegment`), together with the
 /// ELF header and the program headers.
@@ -13,6 +14,7 @@ relro: bool = false,
 common_page_size: u64 = 0x1000,
 emit_relocs: bool = false,
 nmagic: bool = false,
+/// This linker has no warnings: what it does not accept is an error.
 fatal_warnings: bool = false,
 /// `-Bsymbolic`
 bind_globals_locally: bool = false,
@@ -96,6 +98,8 @@ pub fn check(options: *const Options, elf_file: *Elf) error{AlreadyReported}!voi
     const diags = &comp.link_diags;
     if (options.bad_max_page_size) |size|
         return diags.fail("-z max-page-size={d}: the value is not a power of two up to 1 GiB", .{size});
+    if (options.compress_debug_sections == .zstd)
+        return diags.fail("--compress-debug-sections=zstd is not supported by this linker, use zlib", .{});
     if (options.bad_common_page_size) |size|
         return diags.fail("-z common-page-size={d}: the value is not a power of two up to 1 GiB", .{size});
     if (elf_file.base.isRelocatable()) return;

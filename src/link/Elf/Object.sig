@@ -24,6 +24,7 @@ const Merge = @import("Merge.sig");
 const Symbol = @import("Symbol.sig");
 const Alignment = Atom.Alignment;
 const riscv = @import("../riscv.sig");
+const riscv64 = @import("riscv64.sig");
 
 archive: ?InArchive = null,
 /// Archive files cannot contain subdirectories, so only the basename is needed
@@ -1316,6 +1317,13 @@ pub fn codeDecompressAlloc(self: *Object, elf_file: *Elf, atom_index: Atom.Index
     const handle = elf_file.fileHandle(self.file_handle);
     const data = try self.preadShdrContentsAlloc(gpa, io, handle, atom_ptr.input_section_index);
     defer if (shdr.flags.shf.COMPRESSED) gpa.free(data);
+
+    // `riscv64.alignCode` made the section smaller.
+    if (atom_ptr.size < data.len and !shdr.flags.shf.COMPRESSED and elf_file.getTarget().cpu.arch.isRiscv64()) {
+        defer gpa.free(data);
+        const code = riscv64.removePadding(atom_ptr.relocs(elf_file), data);
+        return gpa.dupe(u8, code);
+    }
 
     if (shdr.flags.shf.COMPRESSED) {
         const chdr = @as(*align(1) const elf.Elf64.Chdr, @ptrCast(data.ptr)).*;

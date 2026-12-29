@@ -252,6 +252,8 @@ pub const GotSection = struct {
     const Flags = bitpack struct {
         needs_rela: bool = false,
         needs_tlsld: bool = false,
+        /// Code uses the address of the table itself.
+        needs_got_base: bool = false,
     };
 
     const Tag = enum {
@@ -670,6 +672,7 @@ pub const PltSection = struct {
         return switch (cpu_arch) {
             .x86_64 => 32,
             .aarch64 => 8 * @sizeOf(u32),
+            .riscv64, .riscv64be => riscv64.plt_preamble_size,
             else => @panic("TODO implement preambleSize for this cpu arch"),
         };
     }
@@ -678,6 +681,7 @@ pub const PltSection = struct {
         return switch (cpu_arch) {
             .x86_64 => 16,
             .aarch64 => 4 * @sizeOf(u32),
+            .riscv64, .riscv64be => riscv64.plt_entry_size,
             else => @panic("TODO implement entrySize for this cpu arch"),
         };
     }
@@ -687,6 +691,17 @@ pub const PltSection = struct {
         switch (cpu_arch) {
             .x86_64 => try x86_64.write(plt, elf_file, writer),
             .aarch64 => try aarch64.write(plt, elf_file, writer),
+            .riscv64, .riscv64be => {
+                const shdrs = elf_file.sections.items(.shdr);
+                const plt_addr: i64 = @intCast(shdrs[elf_file.section_indexes.plt.?].addr);
+                const got_plt_addr: i64 = @intCast(shdrs[elf_file.section_indexes.got_plt.?].addr);
+                for (try riscv64.pltPreamble(got_plt_addr - plt_addr)) |inst| try writer.writeInt(u32, inst, .little);
+                for (plt.symbols.items) |ref| {
+                    const sym = elf_file.symbol(ref).?;
+                    const disp = @as(i64, @intCast(sym.gotPltAddress(elf_file))) - @as(i64, @intCast(sym.pltAddress(elf_file)));
+                    for (try riscv64.pltEntry(disp)) |inst| try writer.writeInt(u32, inst, .little);
+                }
+            },
             else => return error.UnsupportedCpuArch,
         }
     }
@@ -918,6 +933,7 @@ pub const PltGotSection = struct {
         return switch (cpu_arch) {
             .x86_64 => 16,
             .aarch64 => 4 * @sizeOf(u32),
+            .riscv64, .riscv64be => riscv64.plt_entry_size,
             else => @panic("TODO implement PltGotSection.entrySize for this arch"),
         };
     }
@@ -927,6 +943,11 @@ pub const PltGotSection = struct {
         switch (cpu_arch) {
             .x86_64 => try x86_64.write(plt_got, elf_file, writer),
             .aarch64 => try aarch64.write(plt_got, elf_file, writer),
+            .riscv64, .riscv64be => for (plt_got.symbols.items) |ref| {
+                const sym = elf_file.symbol(ref).?;
+                const disp = @as(i64, @intCast(sym.gotAddress(elf_file))) - @as(i64, @intCast(sym.pltGotAddress(elf_file)));
+                for (try riscv64.pltEntry(disp)) |inst| try writer.writeInt(u32, inst, .little);
+            },
             else => return error.UnsupportedCpuArch,
         }
     }
@@ -1555,4 +1576,5 @@ const File = @import("file.sig").File;
 const SharedObject = @import("SharedObject.sig");
 const Symbol = @import("Symbol.sig");
 const VersionScript = @import("VersionScript.sig");
+const riscv64 = @import("riscv64.sig");
 const versions = @import("versions.sig");
