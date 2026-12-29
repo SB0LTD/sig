@@ -16,13 +16,14 @@ const Attribute = aro.Attribute;
 const Visibility = Attribute.Args.Visibility;
 const Data = @import("Data.sig");
 const Lower = @import("Lower.sig");
+const machine = @import("machine.sig");
 
 const Module = @This();
 
 pub const Error = error{ OutOfMemory, NoSpace, Unsupported, Reported };
 
 pub const Format = enum { elf, coff, macho };
-pub const Arch = enum { x86_64, aarch64 };
+pub const Arch = sig_asm.Arch;
 
 pub const Options = struct {
     pic: bool = false,
@@ -45,6 +46,23 @@ pub const Options = struct {
     gnu_inline: bool = false,
     tls_model: ?Attribute.Args.TlsModel = null,
 };
+
+/// What a processor of ARM's 32-bit kind has.
+pub const Arm = struct {
+    /// movw, movt and the rest of Thumb-2.
+    v7: bool = true,
+    /// ldrexb, ldrexh and the register with the thread's address.
+    v6k: bool = true,
+    thread_register: bool = true,
+    hdiv: bool = false,
+    fpu: enum { none, single, double } = .double,
+    vfp3: bool = true,
+    fma: bool = false,
+    round: bool = false,
+    blx: bool = true,
+};
+/// What a RISC-V processor has.
+pub const RiscV = struct { m: bool = true, a: bool = true, f: bool = true, d: bool = true, zba: bool = false, zbb: bool = false, zbs: bool = false };
 
 /// What `aux` of a symbol or of a call names.
 pub const Sym = struct {
@@ -89,6 +107,8 @@ pub const Global = struct {
     dllimport: bool = false,
     dllexport: bool = false,
     noreturn_: bool = false,
+    /// `asm("name")` gives the whole name of the assembler.
+    labelled: bool = false,
     returns_twice: bool = false,
     naked: bool = false,
     visibility: ?Visibility = null,
@@ -127,7 +147,11 @@ arch: Arch,
 format: Format,
 abi: opt.cabi.Abi,
 features: opt.select.Features,
-lse: bool,
+lse: bool = false,
+arm: Arm = .{},
+riscv: RiscV = .{},
+/// LoongArch: two loads of one place stay in order.
+in_order: bool = false,
 o: Options,
 
 out: std.Io.Writer.Allocating,
@@ -176,12 +200,19 @@ pub fn deinit(m: *Module) void {
     m.gpa.free(m.mem);
 }
 
+/// Unwind information as `.cfi_` directives. Windows has its own (none on x86), and the tables of
+/// 32-bit ARM are not written.
+pub fn hasCfi(m: *const Module) bool {
+    return m.o.unwind_tables and m.format != .coff and !machine.isArm32(m.arch);
+}
+/// Windows' unwind information.
+pub fn hasSeh(m: *const Module) bool {
+    return m.format == .coff and m.arch != .x86;
+}
+
 pub fn asmTarget(m: *const Module) sig_asm.Target {
     return .{
-        .arch = switch (m.arch) {
-            .x86_64 => .x86_64,
-            .aarch64 => .aarch64,
-        },
+        .arch = m.arch,
         .format = switch (m.format) {
             .elf => .elf,
             .coff => .coff,
@@ -215,7 +246,31 @@ pub fn quoted(m: *Module, name: []const u8) Error![]const u8 {
 }
 /// What C calls `name`.
 pub fn linkName(m: *Module, name: []const u8) Error![]const u8 {
-    return if (m.format == .macho) m.fmtText("_{s}", .{name}) else name;
+    return if (m.underscore()) m.fmtText("_{s}", .{name}) else name;
+}
+fn underscore(m: *const Module) bool {
+    return m.format == .macho or (m.format == .coff and m.arch == .x86);
+}
+/// Windows on x86: the name says how a function is called and how many bytes it takes off the stack.
+fn decorated(m: *Module, g: *const Global) Error![]const u8 {
+    const ty = g.qt.get(m.comp, .func) orelse return g.link;
+    const fast = switch (ty.cc) {
+        .stdcall => false,
+        .fastcall => true,
+        else => return m.linkName(g.name),
+    };
+    if (ty.kind != .normal) return m.linkName(g.name);
+    var n: u64 = 0;
+    for (ty.params) |p| n += std.mem.alignForward(u64, p.qt.sizeofOrNull(m.comp) orelse 4, 4);
+    return m.fmtText("{c}{s}@{d}", .{ @as(u8, if (fast) '@' else '_'), g.name, n });
+}
+/// The directive for an address in data.
+pub fn pointerData(m: *const Module) []const u8 {
+    return if (m.arch.is64()) ".quad" else ".long";
+}
+/// In front of the type of a section or symbol: `@` begins a comment on ARM.
+pub fn sigil(m: *const Module) u8 {
+    return if (machine.isArm32(m.arch)) '%' else '@';
 }
 /// A label the linker never sees.
 pub fn localLabel(m: *Module, what: []const u8) Error![]const u8 {
@@ -394,6 +449,7 @@ pub fn declare(m: *Module, node: Node.Index) Error!*Global {
         else => unreachable,
     }
     try m.addAttributes(g, node);
+    if (m.format == .coff and m.arch == .x86 and g.kind == .function and !g.labelled) g.link = try m.decorated(g);
     return g;
 }
 
@@ -435,7 +491,10 @@ fn addAttributes(m: *Module, g: *Global, node: Node.Index) Error!void {
                 if (s) |x| g.weakref = try m.arena.dupe(u8, x);
             },
             // The label is the whole name: no underscore is put in front.
-            .asm_label => |s| g.link = try m.arena.dupe(u8, if (std.mem.startsWith(u8, s, "\x01")) s[1..] else s),
+            .asm_label => |s| {
+                g.link = try m.arena.dupe(u8, if (std.mem.startsWith(u8, s, "\x01")) s[1..] else s);
+                g.labelled = true;
+            },
             .constructor => |c| g.constructor = c.priority,
             .destructor => |c| g.destructor = c.priority,
             .tls_model => |t| g.tls_model = t,
@@ -512,7 +571,7 @@ pub fn run(m: *Module) Error!void {
     for (m.globals.values()) |g| try m.finish(g);
     if (m.o.debug_lines) try m.debugEnd();
     switch (m.format) {
-        .elf => try m.print("\t.section .note.GNU-stack,\"\",@progbits\n", .{}),
+        .elf => try m.print("\t.section .note.GNU-stack,\"\",{c}progbits\n", .{m.sigil()}),
         .macho => try m.print("\t.subsections_via_symbols\n", .{}),
         .coff => {},
     }
@@ -535,9 +594,11 @@ fn finish(m: *Module, g: *Global) Error!void {
     if (g.alias orelse g.ifunc) |to| {
         const target = if (m.globals.get(to)) |t| t.link else try m.linkName(to);
         try m.linkage(g, name);
-        if (m.format == .elf) try m.print("\t.type {s},@{s}\n", .{ name, if (g.ifunc != null) "gnu_indirect_function" else if (g.kind == .function) "function" else if (g.thread_local) "tls_object" else "object" });
+        if (m.format == .elf) try m.print("\t.type {s},{c}{s}\n", .{ name, m.sigil(), if (g.ifunc != null) "gnu_indirect_function" else if (g.kind == .function) "function" else if (g.thread_local) "tls_object" else "object" });
         if (g.ifunc != null and m.format != .elf) return m.fail(g.tok, "ifunc is known on ELF targets only", .{});
-        return m.print("\t.set {s}, {s}\n", .{ name, try m.quoted(target) });
+        // The lowest bit of a function's address says Thumb: an alias has to know.
+        const how = if (m.arch == .thumb and g.kind == .function and g.ifunc == null) ".thumb_set" else ".set";
+        return m.print("\t{s} {s}, {s}\n", .{ how, name, try m.quoted(target) });
     }
     if (g.def != null or !g.needed) return;
     if (g.weak) try m.print("\t{s} {s}\n", .{ weakReference(m), name });
@@ -594,7 +655,7 @@ pub fn section(m: *Module, name: []const u8, kind: enum { text, data, rodata, re
                 .tbss => ".tbss",
             };
             const whole = if (own and name.len == 0) try m.fmtText("{s}.{s}", .{ base, link }) else base;
-            try m.print("\t.section {s},\"{s}\",@{s}\n", .{ try m.quoted(whole), flags, ty });
+            try m.print("\t.section {s},\"{s}\",{c}{s}\n", .{ try m.quoted(whole), flags, m.sigil(), ty });
         },
         .macho => {
             if (name.len != 0) return m.print("\t.section {s}\n", .{name});
@@ -708,7 +769,7 @@ fn object(m: *Module, x: Object) Error!void {
     );
     try m.alignTo(x.alignment);
     if (m.format == .elf) {
-        try m.print("\t.type {s},@{s}\n", .{ name, if (x.thread_local) "tls_object" else "object" });
+        try m.print("\t.type {s},{c}{s}\n", .{ name, m.sigil(), if (x.thread_local) "tls_object" else "object" });
         try m.print("\t.size {s}, {d}\n", .{ name, size });
     }
     try m.print("{s}:\n", .{name});
@@ -824,7 +885,7 @@ pub fn string(m: *Module, node: Node.Index) Error!u32 {
 pub fn staticOf(m: *Module, node: Node.Index, name: []const u8, qt: QualType, init: ?Node.Index, thread_local: bool) Error!*Static {
     if (m.statics.get(node)) |s| return s;
     m.number += 1;
-    const link = try m.fmtText("{s}{s}.{d}", .{ if (m.format == .macho) "_" else "", name, m.number });
+    const link = try m.fmtText("{s}{s}.{d}", .{ if (m.underscore()) "_" else "", name, m.number });
     const s = try m.arena.create(Static);
     s.* = .{
         .link = link,
@@ -857,9 +918,9 @@ pub fn constructors(m: *Module, g: *const Global) Error!void {
             .elf => {
                 const base = if (first) "init_array" else "fini_array";
                 if (priority == 65535)
-                    try m.print("\t.section .{s},\"aw\",@{s}\n", .{ base, base })
+                    try m.print("\t.section .{s},\"aw\",{c}{s}\n", .{ base, m.sigil(), base })
                 else
-                    try m.print("\t.section .{s}.{d:0>5},\"aw\",@{s}\n", .{ base, priority, base });
+                    try m.print("\t.section .{s}.{d:0>5},\"aw\",{c}{s}\n", .{ base, priority, m.sigil(), base });
             },
             .macho => {
                 if (!first) return m.fail(g.tok, "destructor functions are not supported for macOS yet", .{});
@@ -873,7 +934,7 @@ pub fn constructors(m: *Module, g: *const Global) Error!void {
                     try m.print("\t.section {s}.{d:0>5},\"dw\"\n", .{ base, 65535 - priority });
             },
         }
-        try m.print("\t.p2align 3\n\t.quad {s}\n", .{name});
+        try m.print("\t.p2align {d}\n\t{s} {s}\n", .{ @as(u32, if (m.arch.is64()) 3 else 2), m.pointerData(), name });
     };
 }
 
@@ -905,7 +966,7 @@ pub const Range = struct { name: []const u8, start: []const u8, end: []const u8,
 
 fn debugSection(m: *Module, name: []const u8) Error!void {
     switch (m.format) {
-        .elf => try m.print("\t.section .{s},\"\",@progbits\n", .{name}),
+        .elf => try m.print("\t.section .{s},\"\",{c}progbits\n", .{ name, m.sigil() }),
         .coff => try m.print("\t.section .{s},\"dr\"\n", .{name}),
         .macho => try m.print("\t.section __DWARF,__{s},regular,debug\n", .{name}),
     }
@@ -922,6 +983,7 @@ fn debugOffset(m: *Module, label: []const u8, start: []const u8) Error!void {
 /// DWARF 4: one unit with the functions by name; the assembler makes the line table from `.loc`.
 fn debugEnd(m: *Module) Error!void {
     const l = if (m.format == .macho) "L" else ".L";
+    const word = m.pointerData();
     try m.debugSection("debug_line");
     try m.print("{s}line0:\n", .{l});
     try m.debugSection("debug_abbrev");
@@ -932,21 +994,21 @@ fn debugEnd(m: *Module) Error!void {
     try m.print("\t.byte 2, 0x2e, 0, 0x03, 0x08, 0x11, 0x01, 0x12, 0x07, 0x3f, 0x0c, 0, 0, 0\n", .{});
     try m.debugSection("debug_ranges");
     try m.print("{s}ranges0:\n", .{l});
-    for (m.ranges.items) |r| try m.print("\t.quad {s}, {s}\n", .{ r.start, r.end });
-    try m.print("\t.quad 0, 0\n", .{});
+    for (m.ranges.items) |r| try m.print("\t{s} {s}, {s}\n", .{ word, r.start, r.end });
+    try m.print("\t{s} 0, 0\n", .{word});
     try m.debugSection("debug_info");
     try m.print("{s}info0:\n\t.long {s}info2-{s}info1\n{s}info1:\n\t.short 4\n", .{ l, l, l, l });
     try m.debugOffset(try m.fmtText("{s}abbrev0", .{l}), try m.fmtText("{s}abbrev0", .{l}));
-    try m.print("\t.byte 8, 1\n\t.short 0x0c\n\t.ascii ", .{});
+    try m.print("\t.byte {d}, 1\n\t.short 0x0c\n\t.ascii ", .{machine.word(m.arch)});
     try m.writeText(m.main_path);
     try m.print("\n\t.byte 0\n", .{});
     try m.debugOffset(try m.fmtText("{s}line0", .{l}), try m.fmtText("{s}line0", .{l}));
-    try m.print("\t.quad 0\n", .{});
+    try m.print("\t{s} 0\n", .{word});
     try m.debugOffset(try m.fmtText("{s}ranges0", .{l}), try m.fmtText("{s}ranges0", .{l}));
     for (m.ranges.items) |r| {
         try m.print("\t.byte 2\n\t.ascii ", .{});
         try m.writeText(r.name);
-        try m.print("\n\t.byte 0\n\t.quad {s}\n\t.quad {s}-{s}\n\t.byte {d}\n", .{ r.start, r.end, r.start, @intFromBool(r.external) });
+        try m.print("\n\t.byte 0\n\t{s} {s}\n\t.quad {s}-{s}\n\t.byte {d}\n", .{ word, r.start, r.end, r.start, @intFromBool(r.external) });
     }
     try m.print("\t.byte 0\n{s}info2:\n", .{l});
 }

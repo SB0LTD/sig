@@ -6,6 +6,7 @@ const Tree = aro.Tree;
 const Node = Tree.Node;
 const QualType = aro.QualType;
 const Module = @import("Module.sig");
+const machine = @import("machine.sig");
 const Error = Module.Error;
 
 const Data = @This();
@@ -137,7 +138,7 @@ fn put(d: *Data, off: u64, qt: QualType, node: Node.Index) Error!void {
     const size: usize = @intCast(qt.sizeof(comp));
     try d.room(off + size);
     if (a.name) |name| {
-        if (size != 8 and size != 4) return d.no(node);
+        if (size != machine.word(m.arch) and size != 4) return d.no(node);
         return d.relocs.append(m.gpa, .{ .off = off, .size = @intCast(size), .name = name, .addend = a.off });
     }
     var buf: [8]u8 = undefined;
@@ -200,12 +201,12 @@ pub fn address(m: *Module, node: Node.Index) Error!?Address {
         .cast => |c| switch (c.kind) {
             .no_op, .bitcast, .pointer_to_int, .int_to_pointer, .null_to_pointer, .non_atomic_to_atomic, .atomic_to_non_atomic => {
                 const a = (try address(m, c.operand)) orelse return null;
-                if (a.name != null and c.qt.sizeof(comp) < 8) return null;
+                if (a.name != null and c.qt.sizeof(comp) < machine.word(m.arch)) return null;
                 return a;
             },
             .int_cast => {
                 const a = (try address(m, c.operand)) orelse return null;
-                return if (a.name == null or c.qt.sizeof(comp) == 8) a else null;
+                return if (a.name == null or c.qt.sizeof(comp) == machine.word(m.arch)) a else null;
             },
             .array_to_pointer, .function_to_pointer => return place(m, c.operand),
             else => return null,

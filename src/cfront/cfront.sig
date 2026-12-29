@@ -14,6 +14,7 @@ const aro = @import("aro");
 const opt = @import("sig_opt");
 const sig_asm = @import("sig_asm");
 const Module = @import("Module.sig");
+const machine = @import("machine.sig");
 
 const eql = std.mem.eql;
 const starts = std.mem.startsWith;
@@ -54,17 +55,118 @@ pub const Error = error{ OutOfMemory, Failed };
 
 /// Whether code for this target can be made at all.
 pub fn supports(target: *const std.Target) bool {
-    switch (target.cpu.arch) {
-        .x86_64, .aarch64 => {},
-        else => return false,
+    return missing(target) == null;
+}
+/// What stands in the way; null: nothing.
+fn missing(target: *const std.Target) ?[]const u8 {
+    const cpu = &target.cpu;
+    const elf = target.ofmt == .elf;
+    const other = "this object format";
+    switch (cpu.arch) {
+        .x86_64, .aarch64 => {
+            if (!elf and target.ofmt != .coff and target.ofmt != .macho) return other;
+            // A convention of its own.
+            if (target.ptrBitWidth() != 64) return "pointers of 32 bits on a processor of 64";
+        },
+        .x86 => {
+            if (!elf and target.ofmt != .coff) return other;
+            if (!cpu.has(.x86, .sse2)) return "a processor without SSE2";
+        },
+        .riscv64, .riscv32 => {
+            if (!elf) return other;
+            if (!cpu.has(.riscv, .f) or !cpu.has(.riscv, .d) or cpu.has(.riscv, .e)) return "a processor without the extensions F and D";
+            if (!cpu.has(.riscv, .m)) return "a processor without multiplications";
+            if (target.abi.float() != .hard64) return "floats that are passed in general registers";
+        },
+        .loongarch64 => {
+            if (!elf) return other;
+            if (!cpu.has(.loongarch, .f) or !cpu.has(.loongarch, .d)) return "a processor without floats";
+            if (target.abi.float() != .hard64) return "floats that are passed in general registers";
+        },
+        .arm, .thumb => {
+            if (!elf) return other;
+            if (!cpu.has(.arm, .v6)) return "a processor before ARMv6";
+            if (cpu.arch == .thumb and !cpu.has(.arm, .v7)) return "Thumb without the instructions of ARMv7";
+            const float = arm(cpu).fpu;
+            // Of a processor with floats of 32 bits only, `double` still travels in its registers.
+            if (float == .none and target.abi.float() != .soft) return "floats in registers that the processor has not";
+        },
+        else => return "this processor",
     }
-    switch (target.ofmt) {
-        .elf, .coff, .macho => {},
-        else => return false,
-    }
-    // Pointers of 4 bytes and floats in general registers are conventions of their own.
-    if (target.ptrBitWidth() != 64 or target.abi.float() == .soft) return false;
-    return true;
+    if (cpu.arch != .arm and cpu.arch != .thumb and target.abi.float() == .soft) return "floats that are passed in general registers";
+    return null;
+}
+
+fn archOf(target: *const std.Target) sig_asm.Arch {
+    return switch (target.cpu.arch) {
+        .x86_64 => .x86_64,
+        .x86 => .x86,
+        .riscv64 => .riscv64,
+        .riscv32 => .riscv32,
+        .loongarch64 => .loongarch64,
+        .arm => .arm,
+        .thumb => .thumb,
+        else => .aarch64,
+    };
+}
+fn abiOf(target: *const std.Target) opt.cabi.Abi {
+    const windows = target.os.tag == .windows or target.os.tag == .uefi;
+    return switch (target.cpu.arch) {
+        .x86_64 => if (windows) .win64 else .sysv,
+        .x86 => if (!windows) .sysv32_cdecl else if (target.abi.isGnu()) .mingw32_cdecl else .msvc32_cdecl,
+        .riscv64, .loongarch64 => .lp64d,
+        .riscv32 => .ilp32d,
+        .arm, .thumb => if (target.abi.float() == .soft) .aapcs else .aapcs_vfp,
+        else => if (target.os.tag.isDarwin()) .apple_arm64 else if (windows) .win_arm64 else .aapcs64,
+    };
+}
+fn arm(cpu: *const std.Target.Cpu) Module.Arm {
+    if (cpu.arch != .arm and cpu.arch != .thumb) return .{};
+    const v7 = cpu.has(.arm, .v7);
+    const v6k = v7 or cpu.has(.arm, .v6k);
+    const single = cpu.hasAny(.arm, &.{ .vfp2sp, .vfp3d16sp, .vfp4d16sp, .fp_armv8d16sp });
+    return .{
+        .v7 = v7,
+        .v6k = v6k,
+        // Processors of the M profile have no such register: their system answers a call.
+        .thread_register = v6k and !cpu.has(.arm, .mclass),
+        .hdiv = cpu.has(.arm, if (cpu.arch == .thumb) .hwdiv else .hwdiv_arm),
+        .fpu = if (!single) .none else if (cpu.has(.arm, .fp64)) .double else .single,
+        .vfp3 = cpu.hasAny(.arm, &.{ .vfp3d16sp, .vfp4d16sp, .fp_armv8d16sp }),
+        .fma = cpu.hasAny(.arm, &.{ .vfp4d16sp, .fp_armv8d16sp }),
+        .round = cpu.has(.arm, .fp_armv8d16sp),
+    };
+}
+fn riscv(cpu: *const std.Target.Cpu) Module.RiscV {
+    if (cpu.arch != .riscv64 and cpu.arch != .riscv32) return .{};
+    return .{
+        .m = cpu.has(.riscv, .m),
+        .a = cpu.has(.riscv, .a) or (cpu.has(.riscv, .zaamo) and cpu.has(.riscv, .zalrsc)),
+        .f = cpu.has(.riscv, .f),
+        .d = cpu.has(.riscv, .d),
+        .zba = cpu.has(.riscv, .zba),
+        .zbb = cpu.has(.riscv, .zbb),
+        .zbs = cpu.has(.riscv, .zbs),
+    };
+}
+/// Whether an access has to be at a multiple of its size, or is slow where it is not.
+fn strict(cpu: *const std.Target.Cpu) bool {
+    return switch (cpu.arch) {
+        .riscv64, .riscv32 => !cpu.has(.riscv, .unaligned_access),
+        .loongarch64 => !cpu.has(.loongarch, .unaligned_access),
+        .arm, .thumb => cpu.has(.arm, .no_unaligned_access),
+        else => false,
+    };
+}
+/// `e_flags`: which convention for floats, so that linkers do not mix them.
+fn headerFlags(target: *const std.Target) u32 {
+    if (target.ofmt != .elf) return 0;
+    return switch (target.cpu.arch) {
+        .riscv64, .riscv32 => 4,
+        .loongarch64 => 0x43,
+        .arm, .thumb => if (target.abi.float() == .soft) 0x0500_0200 else 0x0500_0400,
+        else => 0,
+    };
 }
 
 const Emit = enum { object, assembly, preprocessed };
@@ -84,9 +186,10 @@ const Flags = struct {
 
 pub fn compile(job: *Job) Error!void {
     var x: Flags = .{ .cpu = job.target.cpu };
+    x.o.strict_align = strict(&x.cpu);
     try flags(job, &x);
     if (x.version) return writeOut(job, null, "Sig C compiler (Aro " ++ aro.version_str ++ ")\n");
-    if (!supports(job.target)) return job.fail("C for this target needs Clang", .{});
+    if (missing(job.target)) |what| return job.fail("C for this target needs Clang: {s}", .{what});
     const source = x.source orelse return job.fail("no input file", .{});
     if (job.language == .assembly) {
         const text = Io.Dir.cwd().readFileAlloc(job.io, source, job.gpa, .unlimited) catch |e| switch (e) {
@@ -121,6 +224,32 @@ const for_aro = [_][]const u8{
     "-fchar8_t",     "-fno-char8_t", "-ffp-eval-method=", "-pedantic", "-dM", "-dD", "-dN", "-undef", "-pthread",
     "-fPIC",         "-fpic",     "-fno-PIC", "-fno-pic",    "-fPIE",         "-fpie",         "-fno-PIE", "-fno-pie",
 };
+/// Tuning, messages, and what this compiler does or leaves out in any case.
+const without_effect = [_][]const u8{
+    "PIC",           "pic",             "PIE",           "pie",           "plt",          "ident",        "math-",       "rounding-math",
+    "trapping-math", "signed-zeros",    "signaling-",    "honor-",        "fast-math",    "finite-math",  "unsafe-math", "associative-math",
+    "reciprocal-math", "fp-",           "fp",            "cx-",           "strict-",      "delete-null-", "stack-protector", "stack-clash-protection",
+    "stack-check",   "inline",          "unroll-",       "vectorize",     "slp-",         "tree-",        "jump-tables", "optimize-sibling-calls",
+    "semantic-interposition", "lto",    "whole-program-vtables", "split-lto-unit", "color-", "diagnostics-", "caret-", "show-",
+    "spell-checking", "message-length=", "error-limit=", "bracket-depth=", "constexpr-", "template-", "macro-backtrace-limit=", "debug-", "rtlib-", "addrsig-", "input-charset=UTF-8", "exec-charset=UTF-8",
+    "file-prefix-map=", "standalone-debug", "limit-debug-info", "eliminate-", "merge-", "addrsig", "modules", "implicit-module", "module-",
+    "cxx-exceptions", "rtti",           "asynchronous-", "zero-initialized-in-bss", "keep-", "lax-vector-", "strict", "sanitize-trap", "sanitize-recover",
+    "sanitize-minimal-runtime", "ms-compatibility", "ms-volatile", "autolink", "threadsafe-statics", "sized-deallocation", "aligned-allocation",
+    "char8_t",       "coroutines",      "gnu-keywords",  "gnu-inline-asm", "asm",         "integrated-",  "verbose-asm", "temp-file",
+    "reorder-",      "align-",          "gcse",          "ipa-",          "code-hoisting", "schedule-",   "cse-",        "caller-saves",
+    "peephole",      "ivopts",          "web",           "split-",        "move-",        "partial-",     "prefetch-",   "crossjumping",
+    "use-line-directives", "use-init-array", "force-", "emulated-tls", "double-square-bracket-attributes", "experimental-", "clang-abi-compat=",
+    "visibility-",   "xray-",           "profile-",      "coverage-",     "test-coverage", "leading-underscore", "record-", "stack-usage", "stack-size-section",
+    "trigraphs",     "std",             "max-",          "single-precision-constant", "excess-precision=", "unit-at-a-time", "toplevel-reorder", "openmp",
+    "cf-protection=none", "ffp-", "objc-", "pascal-strings", "constant-cfstrings", "minimize-whitespace", "keep-system-includes", "memory-profile",
+};
+const without_effect_machine = [_][]const u8{
+    "exec-model=", "save-restore", "no-save-restore", "backchain", "no-backchain", "tune=", "arch=", "cpu=", "abi=", "float-abi=", "fpu=", "red-zone", "no-red-zone", "stack", "relax", "no-relax", "implicit-float", "no-implicit-float",
+    "windows", "unicode", "console", "dll", "threads", "omit-leaf-frame-pointer", "no-omit-leaf-frame-pointer", "macosx-version-min=", "macos-version-min=",
+    "strict-align", "no-strict-align", "unaligned-access", "no-unaligned-access", "32", "64", "thumb", "arm", "no-thumb", "cmodel=", "crc", "tls-", "fix-", "no-fix-",
+    "outline", "no-outline", "implicit-it", "little-endian", "fpmath=", "ms-bitfields", "no-ms-bitfields", "sve-vector-bits=", "retpoline", "speculative-load-hardening", "seses", "lvi-",
+    "prefer-vector-width=", "branch-protection=none", "sign-return-address=none", "execute-only", "no-execute-only", "global-merge", "no-global-merge", "harden-sls=none", "small-data-limit=", "default-build-version", "linker-version=",
+};
 const for_aro_exact = [_][]const u8{ "-w", "-P", "-C", "-CC", "-MD", "-M", "-MV", "-g", "-g0", "-gcodeview", "-gdwarf", "-gdwarf-2", "-gdwarf-3", "-gdwarf-4", "-gdwarf-5", "-gdwarf32", "-gdwarf64", "-nostdinc" };
 /// With a path in the same or in the next argument.
 const with_path = [_][]const u8{ "-isystem", "-iquote", "-idirafter", "-iframework", "-isysroot", "-include", "-imacros", "-F", "-MF" };
@@ -151,6 +280,8 @@ fn flags(job: *Job, x: *Flags) Error!void {
             x.source = arg;
             continue;
         }
+        // That is this target's convention anyway.
+        if (eql(u8, arg, "-msoft-float") and job.target.abi.float() == .soft) continue;
         if (anyStart(arg, &refused)) return job.fail("'{s}' is not supported without Clang", .{arg});
         if (eql(u8, arg, "-Xclang") or eql(u8, arg, "-Xclangas")) {
             i += 1;
@@ -224,7 +355,7 @@ fn flags(job: *Job, x: *Flags) Error!void {
         } else if (starts(u8, arg, "-f")) {
             try codeFlag(job, x, arg);
         } else if (starts(u8, arg, "-m")) {
-            machineFlag(job, x, arg);
+            try machineFlag(job, x, arg);
         }
         // The rest is about messages, or about linking.
     }
@@ -277,19 +408,23 @@ fn codeFlag(job: *Job, x: *Flags, arg: []const u8) Error!void {
                 return job.fail("'-fsanitize={s}' is not supported without Clang", .{s});
             }
         }
-    }
+    } else if (!anyStart(base, &without_effect)) try dropped(job, arg);
+}
+fn dropped(job: *Job, arg: []const u8) Error!void {
+    try job.messages.append(job.arena, .{ .kind = .warning, .text = try std.fmt.allocPrint(job.arena, "'{s}' is not known here and has no effect", .{arg}) });
 }
 
 /// `-mavx2` and the like for one file; the others are part of the target already.
-fn machineFlag(job: *Job, x: *Flags, arg: []const u8) void {
-    if (eql(u8, arg, "-mstrict-align")) x.o.strict_align = true;
+fn machineFlag(job: *Job, x: *Flags, arg: []const u8) Error!void {
+    if (eql(u8, arg, "-mstrict-align") or eql(u8, arg, "-mno-unaligned-access")) x.o.strict_align = true;
+    if (eql(u8, arg, "-mno-strict-align") or eql(u8, arg, "-munaligned-access")) x.o.strict_align = false;
     const off = starts(u8, arg, "-mno-");
     const name = if (off) arg[5..] else arg[2..];
     for (job.target.cpu.arch.allFeaturesList(), 0..) |feature, i| {
         if (!eql(u8, feature.llvm_name orelse continue, name)) continue;
         if (off) x.cpu.features.removeFeature(@intCast(i)) else x.cpu.features.addFeature(@intCast(i));
         break;
-    }
+    } else if (!anyStart(arg[2..], &without_effect_machine)) try dropped(job, arg);
     if (!off) x.cpu.features.populateDependencies(job.target.cpu.arch.allFeaturesList());
 }
 
@@ -448,15 +583,16 @@ fn generate(job: *Job, x: *Flags, comp: *aro.Compilation, tree: *const aro.Tree,
             .arena = arena.allocator(),
             .tree = tree,
             .comp = comp,
-            .arch = if (t.cpu.arch == .x86_64) .x86_64 else .aarch64,
+            .arch = archOf(t),
             .format = switch (t.ofmt) {
                 .coff => .coff,
                 .macho => .macho,
                 else => .elf,
             },
-            .abi = if (t.cpu.arch == .x86_64)
-                (if (t.os.tag == .windows or t.os.tag == .uefi) .win64 else .sysv)
-            else if (t.os.tag.isDarwin()) .apple_arm64 else if (t.os.tag == .windows or t.os.tag == .uefi) .win_arm64 else .aapcs64,
+            .abi = abiOf(t),
+            .arm = arm(&x.cpu),
+            .riscv = riscv(&x.cpu),
+            .in_order = t.cpu.arch == .loongarch64 and x.cpu.has(.loongarch, .ld_seq_sa),
             .features = features(&x.cpu),
             .lse = x.cpu.arch == .aarch64 and x.cpu.has(.aarch64, .lse),
             .o = o.*,
@@ -486,7 +622,12 @@ fn generate(job: *Job, x: *Flags, comp: *aro.Compilation, tree: *const aro.Tree,
             // Better no lines than no program.
             if (e == error.Failed and o.debug_lines) {
                 o.debug_lines = false;
-                _ = job.messages.pop();
+                const why = job.messages.pop().?;
+                try job.messages.append(job.arena, .{
+                    .kind = .warning,
+                    .path = try job.arena.dupe(u8, path),
+                    .text = try std.fmt.allocPrint(job.arena, "no line numbers for debuggers in this object: {s}", .{why.text}),
+                });
                 continue;
             }
             return e;
@@ -495,7 +636,7 @@ fn generate(job: *Job, x: *Flags, comp: *aro.Compilation, tree: *const aro.Tree,
 }
 
 fn features(cpu: *const std.Target.Cpu) opt.select.Features {
-    if (cpu.arch != .x86_64) return .{};
+    if (cpu.arch != .x86_64 and cpu.arch != .x86) return .{};
     return .{
         .avx = cpu.has(.x86, .avx),
         .avx2 = cpu.has(.x86, .avx2),
@@ -514,7 +655,7 @@ fn features(cpu: *const std.Target.Cpu) opt.select.Features {
 fn assembleTo(job: *Job, x: *const Flags, text: []const u8, path: ?[]const u8) Error!void {
     const gpa = job.gpa;
     const target: sig_asm.Target = .{
-        .arch = if (job.target.cpu.arch == .x86_64) .x86_64 else .aarch64,
+        .arch = archOf(job.target),
         .format = switch (job.target.ofmt) {
             .coff => .coff,
             .macho => .macho,
@@ -528,7 +669,7 @@ fn assembleTo(job: *Job, x: *const Flags, text: []const u8, path: ?[]const u8) E
         const mem = try gpa.alignedAlloc(u8, .@"16", size);
         defer gpa.free(mem);
         diag = .{};
-        const out = sig_asm.assemble(text, .{ .target = target }, mem, &diag) catch |e| switch (e) {
+        var out = sig_asm.assemble(text, .{ .target = target }, mem, &diag) catch |e| switch (e) {
             error.NoSpace => continue,
             error.Invalid, error.Unsupported => {
                 const line = lineOf(text, diag.line);
@@ -541,6 +682,7 @@ fn assembleTo(job: *Job, x: *const Flags, text: []const u8, path: ?[]const u8) E
                 return error.Failed;
             },
         };
+        out.flags |= headerFlags(job.target);
         var room: usize = text.len + (1 << 16);
         while (true) : (room *= 2) {
             if (room > 1 << 34) return job.fail("the object file is too large", .{});
@@ -675,6 +817,15 @@ test "C to an object, for every format" {
         .{ "aarch64-windows-gnu", "\x64\xaa" },
         .{ "x86_64-macos-none", "\xcf\xfa\xed\xfe" },
         .{ "aarch64-macos-none", "\xcf\xfa\xed\xfe" },
+        .{ "x86-linux-musl", "\x7fELF" },
+        .{ "x86-windows-gnu", "\x4c\x01" },
+        .{ "x86-windows-msvc", "\x4c\x01" },
+        .{ "riscv64-linux-musl", "\x7fELF" },
+        .{ "riscv32-linux-musl", "\x7fELF" },
+        .{ "loongarch64-linux-musl", "\x7fELF" },
+        .{ "arm-linux-musleabihf", "\x7fELF" },
+        .{ "arm-linux-musleabi", "\x7fELF" },
+        .{ "thumb-linux-musleabihf", "\x7fELF" },
     }) |t| {
         inline for (.{ "-O0", "-O2" }) |level| {
             var c: Case = try .init(t[0]);
@@ -682,6 +833,120 @@ test "C to an object, for every format" {
             try testing.expect(starts(u8, try testCompile(&c, test_source, .c, &.{ level, "-c" }), t[1]));
         }
     }
+}
+
+/// What the text of every processor has to have: wide integers, structs by value, variable
+/// arguments, frames of unknown size, floats, atomics, static data, jump tables, bit-fields.
+const wide_source =
+    \\typedef __builtin_va_list va_list;
+    \\struct small { short a; char b; };
+    \\struct floats { float x, y; };
+    \\struct big { long long v[5]; };
+    \\struct bits { unsigned a : 3, b : 13; signed c : 20; };
+    \\struct __attribute__((packed)) odd { char c; double d; int i; };
+    \\extern void take(char *, int);
+    \\extern struct big more(struct big, struct small, struct floats, long long);
+    \\static int hidden = 3;
+    \\int *where = &hidden;
+    \\long long arith(long long a, unsigned long long b, int n) {
+    \\    return ((a * n) >> 3) + (long long)(b << n) - (a < (long long)b);
+    \\}
+    \\struct small swap(struct small s) { struct small t = { s.b, (char)s.a }; return t; }
+    \\struct floats both(struct floats f, double d) { f.x += f.y; f.y = (float)(d * f.x); return f; }
+    \\long long all(int n, ...) {
+    \\    va_list ap;
+    \\    long long s = 0;
+    \\    __builtin_va_start(ap, n);
+    \\    for (int i = 0; i < n; i++) s += __builtin_va_arg(ap, int) + (long long)__builtin_va_arg(ap, double) + __builtin_va_arg(ap, long long);
+    \\    __builtin_va_end(ap);
+    \\    return s;
+    \\}
+    \\int sized(int n) {
+    \\    int a[n];
+    \\    char *p = __builtin_alloca(n * 2);
+    \\    take(p, n);
+    \\    take((char *)a, n);
+    \\    return a[n - 1] + p[0];
+    \\}
+    \\struct big pass(struct big b, struct small s) {
+    \\    struct floats f = { 1, 2 };
+    \\    b.v[2] += s.a;
+    \\    return more(b, s, f, b.v[1]);
+    \\}
+    \\int add(int *p, int v) { return __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST) + __sync_val_compare_and_swap(p, 1, 2); }
+    \\unsigned pick(struct bits *b, unsigned x) {
+    \\    switch (x) {
+    \\        case 0: b->a = 5; return b->b;
+    \\        case 1: return b->c;
+    \\        case 2: b->c = x; break;
+    \\        case 3 ... 5: return x * 7;
+    \\        case 6: return hidden++;
+    \\        default: return x / 10 + x % 7;
+    \\    }
+    \\    return b->a;
+    \\}
+    \\double unaligned(struct odd *o, double d) { double r = o->d; o->d = d; o->i = (int)r; return r; }
+    \\void barrier(void) { __asm__ __volatile__("" : : : "memory"); }
+    \\int chosen(int i, int n) {
+    \\    static void *const to[] = { &&one, &&two };
+    \\    goto *to[i & 1];
+    \\one: return ({ int t = n; t * t; });
+    \\two: return -n;
+    \\}
+    \\
+;
+const all_elf = .{ "x86_64-linux-musl", "aarch64-linux-musl", "x86-linux-musl", "riscv64-linux-musl", "riscv32-linux-musl", "loongarch64-linux-musl", "arm-linux-musleabihf", "arm-linux-musleabi", "thumb-linux-musleabihf" };
+
+test "C to an object: all of the language, on every processor" {
+    inline for (all_elf ++ .{ "x86-windows-gnu", "x86_64-windows-gnu" }) |triple| {
+        for ([_][]const []const u8{ &.{ "-O0", "-c", "-g" }, &.{ "-O2", "-c" }, &.{ "-O2", "-c", "-fPIC", "-fsanitize=undefined" } }) |args| {
+            var c: Case = try .init(triple);
+            defer c.deinit();
+            _ = testCompile(&c, wide_source, .c, args) catch |e| {
+                std.debug.print("{s}: {s}\n", .{ triple, args[0] });
+                return e;
+            };
+        }
+    }
+}
+
+test "inline assembly, on every processor" {
+    inline for (.{
+        .{ "x86-linux-musl", "int f(int n, int a) { int r; __asm__ __volatile__(\"int $128\" : \"=a\"(r) : \"a\"(n), \"b\"(a) : \"memory\"); return r; }\n" },
+        .{ "x86-linux-musl", "unsigned long long f(void) { unsigned long long r; __asm__(\"rdtsc\" : \"=A\"(r)); return r; }\n" },
+        .{ "riscv64-linux-musl", "long f(long n, long a) { register long a7 __asm__(\"a7\") = n; register long a0 __asm__(\"a0\") = a; __asm__ __volatile__(\"ecall\" : \"+r\"(a0) : \"r\"(a7) : \"memory\"); return a0; }\n" },
+        .{ "riscv32-linux-musl", "int f(int a, int b) { int r; __asm__(\"add %0, %1, %2\" : \"=r\"(r) : \"r\"(a), \"rI\"(b)); return r; }\n" },
+        .{ "loongarch64-linux-musl", "long f(long n, long a) { register long a7 __asm__(\"$a7\") = n; register long a0 __asm__(\"$a0\") = a; __asm__ __volatile__(\"syscall 0\" : \"+r\"(a0) : \"r\"(a7) : \"$t0\", \"memory\"); return a0; }\n" },
+        .{ "arm-linux-musleabihf", "int f(int n, int a) { register int r7 __asm__(\"r7\") = n; register int r0 __asm__(\"r0\") = a; __asm__ __volatile__(\"svc 0\" : \"+r\"(r0) : \"r\"(r7) : \"memory\"); return r0; }\n" },
+        .{ "thumb-linux-musleabihf", "int f(int a, int b) { int r; __asm__(\"add %0, %1, %2\" : \"=r\"(r) : \"r\"(a), \"r\"(b)); return r; }\n" },
+    }) |t| {
+        var c: Case = try .init(t[0]);
+        defer c.deinit();
+        try testing.expect(starts(u8, try testCompile(&c, t[1], .c, &.{ "-O2", "-c" }), "\x7fELF"));
+    }
+}
+
+test "what stands in the way of a target" {
+    inline for (all_elf) |triple| {
+        var c: Case = try .init(triple);
+        defer c.deinit();
+        try testing.expect(supports(&c.target));
+    }
+    inline for (.{ "x86_64-linux-gnux32", "wasm32-wasi-musl", "aarch64_be-linux-musl" }) |triple| {
+        var c: Case = try .init(triple);
+        defer c.deinit();
+        try testing.expect(!supports(&c.target));
+    }
+}
+
+test "flags nobody knows have a warning" {
+    var c: Case = try .init("x86_64-linux-musl");
+    defer c.deinit();
+    var j = c.job(.c, &.{ "a.c", "-fno-such-thing", "-mno-such-thing", "-fno-plt", "-Wall" });
+    var x: Flags = .{ .cpu = c.target.cpu };
+    try flags(&j, &x);
+    try testing.expectEqual(2, j.messages.items.len);
+    for (j.messages.items) |m| try testing.expect(m.kind == .warning);
 }
 
 test "C to assembly" {

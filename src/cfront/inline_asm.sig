@@ -14,6 +14,7 @@ const QualType = aro.QualType;
 const Lower = @import("Lower.sig");
 const Module = @import("Module.sig");
 const Data = @import("Data.sig");
+const machine = @import("machine.sig");
 const Error = Lower.Error;
 const Operand = sig_asm.inline_asm.Operand;
 
@@ -33,12 +34,16 @@ const Want = struct {
     imm: bool = false,
     lo: i64 = std.math.minInt(i64),
     hi: i64 = std.math.maxInt(i64),
+    /// And only those an instruction can hold.
+    form: sig_asm.constraints.Immediate = .any,
     tied: ?usize = null,
     /// Of the x87 stack.
     st: ?u1 = null,
     both: bool = false,
     /// One register by name.
     fixed: bool = false,
+    /// Two registers for 64 bits: edx:eax.
+    wide: bool = false,
 };
 
 const Item = struct {
@@ -63,9 +68,62 @@ const arm_gp = [_][]const u8{ "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x
 
 fn regName(l: *Lower, loc: u32) Error![]const u8 {
     const x: Loc = @bitCast(loc);
-    const x86 = l.m.arch == .x86_64;
-    if (x.kind == .gp) return if (x86) x86_gp[x.n] else arm_gp[x.n];
-    return std.fmt.allocPrint(l.arena, "{s}{d}", .{ if (x86) "xmm" else "v", x.n });
+    const gp = x.kind == .gp;
+    return switch (l.m.arch) {
+        .x86_64 => if (gp) x86_gp[x.n] else l.m.fmtText("xmm{d}", .{x.n}),
+        .x86 => if (gp) l.m.fmtText("e{s}", .{x86_gp[x.n][1..]}) else l.m.fmtText("xmm{d}", .{x.n}),
+        .aarch64 => if (gp) arm_gp[x.n] else l.m.fmtText("v{d}", .{x.n}),
+        .arm, .thumb => l.m.fmtText("{c}{d}", .{ @as(u8, if (gp) 'r' else 'd'), x.n }),
+        .riscv64, .riscv32 => l.m.fmtText("{c}{d}", .{ @as(u8, if (gp) 'x' else 'f'), x.n }),
+        .loongarch64 => l.m.fmtText("${c}{d}", .{ @as(u8, if (gp) 'r' else 'f'), x.n }),
+    };
+}
+
+/// `size` bytes of a register to memory at another.
+fn storeText(l: *Lower, loc: u32, size: u32, at: u32, off: u32) Error![]const u8 {
+    const vec = State.index(loc) == 1;
+    const from = try regName(l, loc);
+    const to = try regName(l, at);
+    const m = l.m;
+    return switch (m.arch) {
+        .x86_64 => m.fmtText("\t{s} %{s}, {d}(%{s})\n", .{ if (vec) "movups" else "movq", from, off, to }),
+        .x86 => m.fmtText("\t{s} %{s}, {d}(%{s})\n", .{ if (vec) "movups" else "movl", from, off, to }),
+        .aarch64 => if (vec) m.fmtText("\tstr q{s}, [{s}, #{d}]\n", .{ from[1..], to, off }) else m.fmtText("\tstr {s}, [{s}, #{d}]\n", .{ from, to, off }),
+        .arm, .thumb => m.fmtText("\t{s} {s}, [{s}, #{d}]\n", .{ if (vec) "vstr" else "str", from, to, off }),
+        .riscv64, .riscv32 => m.fmtText("\t{s} {s}, {d}({s})\n", .{ if (vec) (if (size == 4) "fsw" else "fsd") else if (m.arch == .riscv64) "sd" else "sw", from, off, to }),
+        .loongarch64 => m.fmtText("\t{s} {s}, {s}, {d}\n", .{ if (vec) (if (size == 4) "fst.s" else "fst.d") else "st.d", from, to, off }),
+    };
+}
+fn moveText(l: *Lower, to: u32, from: u32) Error![]const u8 {
+    const vec = State.index(from) == 1;
+    const a = try regName(l, to);
+    const b = try regName(l, from);
+    const m = l.m;
+    return switch (m.arch) {
+        .x86_64 => m.fmtText("\t{s} %{s}, %{s}\n", .{ if (vec) "movaps" else "movq", b, a }),
+        .x86 => m.fmtText("\t{s} %{s}, %{s}\n", .{ if (vec) "movaps" else "movl", b, a }),
+        .aarch64 => if (vec) m.fmtText("\tmov {s}.16b, {s}.16b\n", .{ a, b }) else m.fmtText("\tmov {s}, {s}\n", .{ a, b }),
+        .arm, .thumb => m.fmtText("\t{s} {s}, {s}\n", .{ if (vec) "vmov.f64" else "mov", a, b }),
+        .riscv64, .riscv32 => m.fmtText("\t{s} {s}, {s}\n", .{ if (vec) "fmv.d" else "mv", a, b }),
+        .loongarch64 => m.fmtText("\t{s} {s}, {s}\n", .{ if (vec) "fmov.d" else "move", a, b }),
+    };
+}
+/// Registers the code generator changes between instructions: a value gets there, and from there,
+/// only by an instruction of the text.
+fn passing(l: *const Lower, loc: u32) bool {
+    const n = @as(Loc, @bitCast(loc)).n;
+    if (State.index(loc) == 0) return switch (l.m.arch) {
+        .x86_64, .x86, .aarch64 => false,
+        .arm, .thumb => n == 12 or n == 14,
+        .riscv64, .riscv32 => n == 1 or (n >= 5 and n <= 7),
+        .loongarch64 => n == 1 or (n >= 18 and n <= 20),
+    };
+    return switch (l.m.arch) {
+        .x86 => n >= 6,
+        .riscv64, .riscv32 => n >= 30,
+        .loongarch64 => n == 22 or n == 23,
+        else => false,
+    };
 }
 
 const Named = union(enum) { loc: u32, st: u3, nothing };
@@ -74,7 +132,30 @@ const Named = union(enum) { loc: u32, st: u3, nothing };
 fn named(l: *Lower, name0: []const u8) ?Named {
     var name = name0;
     while (name.len != 0 and (name[0] == '%' or name[0] == '#')) name = name[1..];
-    for ([_][]const u8{ "memory", "cc", "flags", "dirflag", "fpsr", "fpcr", "mxcsr", "redzone" }) |x| if (eql(u8, name, x)) return .nothing;
+    for ([_][]const u8{ "memory", "cc", "flags", "dirflag", "fpsr", "fpcr", "mxcsr", "redzone", "vl", "vtype", "vxsat", "fflags", "frm", "fcsr" }) |x| if (eql(u8, name, x)) return .nothing;
+    if (l.m.arch != .x86_64 and l.m.arch != .aarch64) {
+        if (l.m.arch == .loongarch64 and std.mem.startsWith(u8, name, "$fcc")) return .nothing;
+        if (machine.isArm32(l.m.arch)) {
+            if (eql(u8, name, "fp")) return .{ .loc = Loc.gp(11) };
+            // Two single ones in each of the first 16 double ones.
+            if (name.len > 1 and (name[0] == 's' or name[0] == 'd')) {
+                const n = std.fmt.parseInt(u32, name[1..], 10) catch 99;
+                if (n < 32 and name[0] == 's') return .{ .loc = Loc.sse(n / 2) };
+                if (n >= 16 and n < 32) return .nothing;
+            }
+        }
+        var found = sig_asm.constraints.byName(name, l.m.arch);
+        if (found == null and l.m.arch == .loongarch64 and name.len > 0 and name[0] != '$') {
+            // LoongArch names them with a sign and without.
+            const t = l.m.fmtText("${s}", .{name}) catch return null;
+            found = sig_asm.constraints.byName(t, l.m.arch);
+        }
+        const x = found orelse return null;
+        if (x.general != 0) return .{ .loc = Loc.gp(@ctz(x.general)) };
+        if (x.vector != 0) return .{ .loc = Loc.sse(@ctz(x.vector)) };
+        if (x.x87 != 0) return .{ .st = @intCast(@ctz(x.x87)) };
+        return .nothing;
+    }
     if (l.m.arch == .x86_64) {
         for (x86_gp, 0..) |x, n| {
             if (eql(u8, name, x)) return .{ .loc = Loc.gp(@intCast(n)) };
@@ -110,18 +191,70 @@ fn named(l: *Lower, name0: []const u8) ?Named {
 /// Registers an operand may be given where the constraint names none: not the stack and frame
 /// pointers, and not those the code generator uses between instructions.
 fn general(l: *const Lower) u32 {
-    return if (l.m.arch == .x86_64) 0xffff & ~@as(u32, (1 << 4) | (1 << 5) | (1 << 10)) else 0x1ff8_ffff;
+    return switch (l.m.arch) {
+        .x86_64 => 0xffff & ~@as(u32, (1 << 4) | (1 << 5) | (1 << 10)),
+        .aarch64 => 0x1ff8_ffff,
+        .x86 => 0xcf,
+        // Without r7, r8 and r11: pointers to the frame.
+        .arm, .thumb => 0x067f,
+        .riscv64, .riscv32 => 0xffff_fc00,
+        .loongarch64 => 0xff03_fff0,
+    };
 }
 fn vectors(l: *const Lower) u32 {
-    return if (l.m.arch == .x86_64) 0x1fff else 0x3fff_ffff;
+    return switch (l.m.arch) {
+        .x86_64 => 0x1fff,
+        .aarch64 => 0x3fff_ffff,
+        .x86 => 0x3f,
+        .arm, .thumb => 0xffff,
+        .riscv64, .riscv32 => 0x3fff_ffff,
+        .loongarch64 => 0xff3f_ffff,
+    };
+}
+
+/// The other processors: the assembler knows their letters.
+fn letters(l: *Lower, node: Node.Index) Error!Want {
+    const text = try l.m.stringText(node);
+    var diag: sig_asm.Diag = .{};
+    const c = sig_asm.constraints.parse(text, l.m.arch, &diag) catch return l.no(node, "this constraint");
+    if (c.flag.len != 0 or c.named.len != 0) return l.no(node, "this constraint");
+    var w: Want = .{ .both = c.inout, .tied = if (c.tied) |t| t else null };
+    const a = c.alternatives()[0];
+    if (a.registers.mmx != 0 or a.registers.mask != 0) return l.no(node, "this constraint");
+    if (l.m.arch == .x86 and std.mem.findScalar(u8, text, 'A') != null) {
+        w.wide = true;
+        return w;
+    }
+    w.gp = if (@popCount(a.registers.general) > 1) a.registers.general & general(l) else a.registers.general;
+    w.sse = if (@popCount(a.registers.vector) > 1) a.registers.vector & vectors(l) else a.registers.vector;
+    w.st = switch (a.registers.x87) {
+        0 => null,
+        1 => 0,
+        2 => 1,
+        else => return l.no(node, "this constraint"),
+    };
+    w.mem = a.memory;
+    if (a.immediate) |form| {
+        w.imm = true;
+        w.form = form;
+        switch (form) {
+            .range => |x| {
+                w.lo = x.min;
+                w.hi = x.max;
+            },
+            else => {},
+        }
+    }
+    if (a.symbol) w.imm = true;
+    return w;
 }
 
 fn parse(l: *Lower, node: Node.Index) Error!Want {
+    if (l.m.arch != .x86_64 and l.m.arch != .aarch64) return letters(l, node);
     const text = try l.m.stringText(node);
     const x86 = l.m.arch == .x86_64;
     var w: Want = .{};
     var i: usize = 0;
-    var letters: u32 = 0;
     while (i < text.len) : (i += 1) switch (text[i]) {
         // The first alternative is as good as the others.
         ',' => break,
@@ -146,7 +279,6 @@ fn parse(l: *Lower, node: Node.Index) Error!Want {
         },
         'i', 'n', 's', 'X' => w.imm = true,
         else => |c| {
-            letters += 1;
             if (x86) switch (c) {
                 'a' => w.gp |= 1 << 0,
                 'b' => w.gp |= 1 << 3,
@@ -284,8 +416,14 @@ pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
             .st => |n| st_clobbers |= @as(u32, 1) << n,
             .loc => |loc| {
                 const n = @as(Loc, @bitCast(loc)).n;
-                if (State.index(loc) == 0 and n == @as(u32, if (m.arch == .x86_64) 5 else 29)) return l.no(node, "asm that overwrites the frame pointer");
-                if (State.index(loc) == 0 and n == 4 and m.arch == .x86_64) continue;
+                if (State.index(loc) == 0 and n == machine.framePointer(m.arch)) return l.no(node, "asm that overwrites the frame pointer");
+                if (State.index(loc) == 0 and n == switch (m.arch) {
+                    .x86_64, .x86 => 4,
+                    .aarch64 => 31,
+                    .arm, .thumb => 13,
+                    .riscv64, .riscv32 => 2,
+                    .loongarch64 => @as(u32, 3),
+                }) continue;
                 s.clobber[State.index(loc)] |= State.bit(loc);
             },
         }
@@ -326,12 +464,26 @@ pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
                 continue;
             }
         }
+        if (w.wide) {
+            if (it.size != 2 * machine.word(m.arch)) {
+                w.wide = false;
+                w.gp = 1;
+                w.fixed = true;
+                continue;
+            }
+            const side = if (it.out) &s.out[0] else &s.in[0];
+            if (side.* & 5 != 0) return l.no(it.node, "two operands in one register");
+            side.* |= 5;
+            if (it.out and w.both) s.in[0] |= 5;
+            it.reg = Loc.gp(0);
+            continue;
+        }
         if (w.gp != 0 or w.sse != 0 or w.st != null) continue;
         if (!w.mem) return l.no(it.node, "an operand that must be a constant");
         it.mem = true;
     }
     // One by one: those with a single choice, then the others.
-    for (items) |*it| if (it.imm == null and !it.mem and it.want.tied == null and it.want.st == null and it.want.fixed) {
+    for (items) |*it| if (it.imm == null and !it.mem and it.want.tied == null and it.want.st == null and !it.want.wide and it.want.fixed) {
         const loc = if (it.want.gp != 0) Loc.gp(@ctz(it.want.gp)) else Loc.sse(@ctz(it.want.sse));
         const k = State.index(loc);
         const side = if (it.out) &s.out[k] else &s.in[k];
@@ -340,16 +492,18 @@ pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
         if (it.out and it.want.both) s.in[k] |= State.bit(loc);
         it.reg = loc;
     };
-    for (items) |*it| if (it.imm == null and !it.mem and it.want.tied == null and it.want.st == null and !it.want.fixed) {
+    for (items) |*it| if (it.imm == null and !it.mem and it.want.tied == null and it.want.st == null and !it.want.wide and !it.want.fixed) {
         const rep = l.repOf(it.qt);
         // Floats go where they are at home if there is a choice.
         const vec = it.want.sse != 0 and (it.want.gp == 0 or rep == .flt);
-        if ((!vec and it.size > 8) or it.size > 16) {
+        if ((!vec and it.size > machine.word(m.arch)) or it.size > @as(u32, if (machine.hasVectors(m.arch)) 16 else 8)) {
             if (!it.want.mem) return l.no(it.node, "an operand of more than one register");
             it.mem = true;
             continue;
         }
-        it.reg = s.pick(if (vec) .{ 0, it.want.sse } else .{ it.want.gp, 0 }) orelse {
+        // Of esi and edi there is no byte.
+        const gps = if (m.arch == .x86 and it.size == 1) it.want.gp & 0xf else it.want.gp;
+        it.reg = s.pick(if (vec) .{ 0, it.want.sse } else .{ gps, 0 }) orelse {
             if (!it.want.mem) return l.no(it.node, "asm with more operands than registers");
             it.mem = true;
             continue;
@@ -390,6 +544,16 @@ pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
             if (it.want.tied == null and st_clobbers & (@as(u32, 1) << n) == 0) left += 1;
             continue;
         }
+        if (it.want.wide or (it.want.tied != null and items[it.want.tied.?].want.wide)) {
+            if (it.out and !it.want.both) continue;
+            if (it.size != 2 * machine.word(m.arch)) return l.no(it.node, "this constraint");
+            const x = try l.inMemory(it.qt, if (it.out) try l.get(it.lval) else try l.expr(it.node));
+            it.reg = Loc.gp(0);
+            s.in[0] |= 5;
+            try args.append(l.arena, .{ try l.load(.i32, x, false), Loc.gp(0) });
+            try args.append(l.arena, .{ try l.load(.i32, Lower.at(x, 4), false), Loc.gp(2) });
+            continue;
+        }
         if (it.out and !it.want.both) continue;
         const v = if (it.out) try l.get(it.lval) else try l.expr(it.node);
         const loc = if (it.want.tied) |t| blk: {
@@ -405,8 +569,15 @@ pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
             break :blk to.reg orelse return l.no(it.node, "this constraint");
         } else it.reg.?;
         if (loc == ir.none) continue;
-        const bits = try bitsOf(l, it, v, State.index(loc) == 1);
+        const bits = try l.extended(try bitsOf(l, it, v, State.index(loc) == 1), signedInt(l, it.qt));
         s.in[State.index(loc)] |= State.bit(loc);
+        if (passing(l, loc)) {
+            const p = s.pick(if (State.index(loc) == 0) .{ general(l), 0 } else .{ 0, vectors(l) }) orelse return l.no(it.node, "asm with more operands than registers");
+            s.in[State.index(p)] |= State.bit(p);
+            try args.append(l.arena, .{ bits, p });
+            try before.appendSlice(l.arena, try moveText(l, loc, p));
+            continue;
+        }
         try args.append(l.arena, .{ bits, loc });
     }
     // The deeper one first.
@@ -436,7 +607,7 @@ pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
         const loc = it.reg.?;
         const vec = State.index(loc) == 1;
         const ty = regType(it.size, vec);
-        if (nret < 2) {
+        if (nret < 2 and !it.want.wide and !passing(l, loc)) {
             o.ret[nret] = .{ .ty = ty, .loc = loc };
             nret += 1;
             continue;
@@ -446,14 +617,8 @@ pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
         const t = try l.temp(16, 16);
         k.* = t;
         try args.append(l.arena, .{ try l.addr(t), p });
-        const from = try regName(l, loc);
-        const to = try regName(l, p);
-        if (m.arch == .x86_64)
-            try after.print(l.arena, "\t{s} %{s}, (%{s})\n", .{ if (vec) "movups" else "movq", from, to })
-        else if (vec)
-            try after.print(l.arena, "\tstr q{s}, [{s}]\n", .{ from[1..], to })
-        else
-            try after.print(l.arena, "\tstr {s}, [{s}]\n", .{ from, to });
+        try after.appendSlice(l.arena, try storeText(l, loc, it.size, p, 0));
+        if (it.want.wide) try after.appendSlice(l.arena, try storeText(l, Loc.gp(2), 4, p, 4));
     }
 
     const ops = try l.arena.alloc(Operand, count);
@@ -465,6 +630,7 @@ pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
             .{ .reg = if (n == 0) "st" else "st(1)" }
         else
             .{ .reg = try regName(l, it.reg.?) } };
+        if (m.arch == .x86 and to.size > 4 and to.value == .reg and State.index(it.reg orelse Loc.gp(0)) == 0) to.size = if (st == null) 4 else to.size;
     }
     m.number += 1;
     var diag: sig_asm.Diag = .{};
@@ -495,6 +661,10 @@ pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
             _ = try l.set(it.lval, try l.convert(.{ .at = t }, .x87, l.repOf(it.qt)));
             continue;
         }
+        if (it.want.wide) {
+            _ = try l.set(it.lval, try l.read(it.qt, k.?));
+            continue;
+        }
         const ty = regType(it.size, State.index(it.reg.?) == 1);
         const v = if (k) |t| try l.load(ty, t, false) else blk: {
             nret += 1;
@@ -504,6 +674,12 @@ pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
     }
 }
 
+fn signedInt(l: *const Lower, qt: QualType) bool {
+    return switch (l.repOf(qt)) {
+        .int => |i| i.signed,
+        else => false,
+    };
+}
 fn regType(size: u32, vec: bool) Ty {
     if (vec) return if (size == 4) .f32 else if (size == 8) .f64 else .v2i64;
     return if (size <= 1) .i8 else if (size <= 2) .i16 else if (size <= 4) .i32 else .i64;
@@ -513,9 +689,9 @@ fn regType(size: u32, vec: bool) Ty {
 fn value(l: *Lower, it: *const Item, w: *const Want) Error!?Operand.Value {
     if (l.intConst(it.node)) |x| {
         if (!l.isPure(it.node)) return null;
-        return if (x >= w.lo and x <= w.hi) .{ .imm = x } else null;
+        return if (x >= w.lo and x <= w.hi and w.form.fits(x)) .{ .imm = x } else null;
     }
-    if (l.repOf(it.qt) != .int or w.lo != std.math.minInt(i64)) return null;
+    if (l.repOf(it.qt) != .int or w.lo != std.math.minInt(i64) or w.form != .any) return null;
     // With a register to choose, only numbers: an address needs an instruction of its own.
     if (w.gp != 0) return null;
     const p = (try Data.address(l.m, it.node)) orelse return null;

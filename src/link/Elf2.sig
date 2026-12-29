@@ -2639,7 +2639,16 @@ const Reloc = struct {
             ) error{ RelocationMisaligned, RelocationOverflow }!void {
                 if (s.toArm()) |kind| {
                     const plt_entry = if (kind.calls()) reloc_target.pltEntry(elf) else null;
-                    const address = if (plt_entry) |x| x.targetAddr(elf) else reloc_target.value(elf);
+                    const address = if (plt_entry) |x| address: {
+                        const code = x.targetAddr(elf);
+                        // `bl` can change to ARM code, as which the entry is made; jumps cannot.
+                        const jumps = switch (kind) {
+                            .thumb_branch => dest_slice[3] & 0x40 == 0,
+                            .thumb_jump19 => true,
+                            else => false,
+                        };
+                        break :address if (jumps) (code - arm_plt_way_in) | 1 else code;
+                    } else reloc_target.value(elf);
                     return link.arm.apply(kind, dest_slice, address +% reloc_addend.unsigned, dest_vaddr, address == 0);
                 }
                 switch (s) {
@@ -6248,14 +6257,17 @@ fn create(
     const machine = EhdrMachine.fromElf(target.toElfMachine()) orelse {
         std.debug.panic("TODO(Elf2): add support for target machine '{t}'", .{target.toElfMachine()});
     };
-    if (machine == .ARM and (@"type" == .DYN or (@"type" == .EXEC and comp.config.link_mode == .dynamic))) {
-        return comp.link_diags.fail("32-bit ARM: only static executables and object files can be linked without LLD so far, no dynamic linking and no PIE", .{});
+    if (machine == .ARM and @"type" != .REL and comp.config.link_mode == .dynamic and target.cpu.has(.arm, .mclass)) {
+        // The table of linked functions is ARM code.
+        return comp.link_diags.fail("microcontrollers have no dynamic linking", .{});
     }
-    if (machine == .@"386" and comp.config.incremental and
+    if (hasRel(machine, @"type") and comp.config.incremental and
         (@"type" != .EXEC or comp.config.link_mode == .dynamic))
     {
         // `finishRel` turns the relocation sections into their final form, which is not updatable.
-        return comp.link_diags.fail("32-bit x86: only static executables can be updated incrementally, not outputs with relocations", .{});
+        return comp.link_diags.fail("32-bit {s}: only static executables can be updated incrementally, not outputs with relocations", .{
+            if (machine == .ARM) "ARM" else "x86",
+        });
     }
     const maybe_interp = switch (comp.config.link_mode) {
         .static => null,
@@ -6437,6 +6449,7 @@ fn create(
     });
     elf.base.file = file;
     try elf.mf.map(comp.gpa, io, file);
+    elf.mf.compacts = !comp.config.incremental and !options.enable_link_snapshots;
 
     try elf.initHeaders(arena, class, data, osabi, @"type", machine, maybe_interp);
     return elf;
@@ -7339,7 +7352,7 @@ fn initHeaders(
                 inline else => |ct_class| @sizeOf(ct_class.ElfN().Rela),
             };
             elf.shndx.rela_dyn = try elf.addSection(elf.ni.rodata, .{
-                .name = if (machine == .@"386") ".rel.dyn" else ".rela.dyn", // see `finishRel`
+                .name = if (hasRel(machine, @"type")) ".rel.dyn" else ".rela.dyn", // see `finishRel`
                 .type = .RELA,
                 .flags = .{ .ALLOC = true },
                 .link = elf.shndx.dynsym.toSectionIndex().?,
@@ -7349,7 +7362,7 @@ fn initHeaders(
                 .node_tag = .custom,
             });
             elf.shndx.rela_plt = try elf.addSection(elf.ni.rodata, .{
-                .name = if (machine == .@"386") ".rel.plt" else ".rela.plt",
+                .name = if (hasRel(machine, @"type")) ".rel.plt" else ".rela.plt",
                 .type = .RELA,
                 .flags = .{ .ALLOC = true, .INFO_LINK = true },
                 .link = elf.shndx.dynsym.toSectionIndex().?,
@@ -7563,8 +7576,34 @@ fn initHeaders(
                     };
                 },
                 .SPARCV9 => {},
-                // `create` refuses everything that has a PLT.
-                .ARM => unreachable,
+                .ARM => {
+                    elf.section_first_target_reloc.putAssumeCapacityNoClobber(elf.shndx.got_plt, .none);
+                    const plt_ni = elf.shndx.plt.node(elf);
+                    // The entry that was called has the address of its slot in ip.
+                    for ([5]u32{
+                        0xe52d_e004, // str lr, [sp, #-4]!
+                        0xe59f_e004, // ldr lr, [pc, #4]
+                        0xe08f_e00e, // add lr, pc, lr
+                        0xe5be_f008, // ldr pc, [lr, #8]!
+                        0, // .word .got.plt - .
+                    }, 0..) |word, k| {
+                        std.mem.writeInt(u32, plt_ni.slice(&elf.mf)[4 * k ..][0..4], word, .little);
+                    }
+                    elf.plt_first_reloc = @fromBackingInt(@intCast(elf.relocs.items.len));
+                    try elf.ensureUnusedRelocCapacity(plt_ni, 1);
+                    elf.addRelocAssumeCapacity(
+                        plt_ni,
+                        16,
+                        .{ .section = elf.shndx.got_plt },
+                        0,
+                        .{ .ARM = .REL32 },
+                    ) catch |err| switch (err) {
+                        else => |e| return e,
+                        error.UnknownRelocation => unreachable,
+                        error.NonStaticRelocation => unreachable,
+                        error.UnimplementedRelocation => unreachable,
+                    };
+                },
                 .@"386" => {
                     elf.section_first_target_reloc.putAssumeCapacityNoClobber(elf.shndx.got_plt, .none);
                     const plt_ni = elf.shndx.plt.node(elf);
@@ -8523,7 +8562,9 @@ const PltEntry = enum(u32) {
         if (plt.plt_sec) |plt_sec| {
             return elf.shndx.plt_sec.vaddr(elf) +% @backingInt(plt_entry) * plt_sec.entry_size;
         } else {
-            return elf.shndx.plt.vaddr(elf) +% (plt.header_entries + @backingInt(plt_entry)) * plt.entry_size;
+            // On ARM, an entry begins with the way into it for jumps from Thumb code.
+            const skip: u8 = if (elf.ehdrMachine() == .ARM) arm_plt_way_in else 0;
+            return elf.shndx.plt.vaddr(elf) +% (plt.header_entries + @backingInt(plt_entry)) * plt.entry_size + skip;
         }
     }
 
@@ -8599,11 +8640,10 @@ const PltInfo = struct {
                 .header_entries = 4,
             },
             .ARM => .{
-                // Only the sizes of sections that stay empty: there is no dynamic linking yet.
                 .got_plt = .{ .header_entries = 3 },
                 .plt_sec = null,
-                .@"align" = .@"16",
-                .entry_size = 16,
+                .@"align" = .@"4",
+                .entry_size = 20,
                 .header_entries = 1,
             },
             .@"386" => .{
@@ -11532,7 +11572,7 @@ fn flushDynamic(elf: *Elf) void {
 
             var dynamic_index: usize = 0;
 
-            const rel = elf.ehdrMachine() == .@"386"; // `finishRel` has run already
+            const rel = hasRel(elf.ehdrMachine(), elf.ehdrType()); // `finishRel` has run already
 
             for (
                 dynamic_entries[dynamic_index..][0..elf.needed.count()],
@@ -11777,7 +11817,7 @@ fn ensureUnusedRelocCapacity(elf: *Elf, node: MappedFile.Node.Index, len: usize)
                 const allocator = bfa.allocator();
 
                 const rela_name = try allocator.print("{s}{s}", .{
-                    if (elf.ehdrMachine() == .@"386") ".rel" else ".rela", // see `finishRel`
+                    if (hasRel(elf.ehdrMachine(), .REL)) ".rel" else ".rela", // see `finishRel`
                     shndx.name(elf).slice(elf),
                 });
                 defer allocator.free(rela_name);
@@ -13051,6 +13091,8 @@ fn updateFuncInner(
         }
     }
 
+    try elf.mf.trim(gpa, ni, lsi.id().size(elf));
+
     // The NAV's node is done---now generate any UAVs or lazy code/data which the NAV needs.
     try elf.genPending(pt);
     try elf.dwarf.const_pool.flushPending(pt, .{ .elf2 = elf });
@@ -13152,6 +13194,8 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
     try elf.prepareDynamic();
     try elf.updateSegmentLoadAddresses();
     while (try elf.idle()) {}
+    // What `bpfImage` makes is another file anyway.
+    if (elf.mf.compacts and elf.ehdrMachine() != .BPF) try elf.compact();
 
     assert(elf.input_pending_index == elf.inputs.items.len);
     assert(elf.input_section_pending_index == elf.input_sections.items.len);
@@ -13193,7 +13237,7 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
         );
     }
 
-    if (elf.ehdrMachine() == .@"386") elf.finishRel();
+    if (hasRel(elf.ehdrMachine(), elf.ehdrType())) elf.finishRel();
     elf.flushDynamic();
 
     const entry_addr: u64 = entry: {
@@ -14468,6 +14512,74 @@ fn flushMoved(elf: *Elf, ni: MappedFile.Node.Index) std.mem.Allocator.Error!void
     try ni.childrenMoved(elf.base.comp.gpa, &elf.mf);
 }
 
+/// Takes the unused space out of a file that is not going to be updated. All sizes have to be known.
+fn compact(elf: *Elf) Error!void {
+    const gpa = elf.base.comp.gpa;
+    const padding = elf.codePadding();
+
+    for (0..elf.nodes.len) |node_index| {
+        const ni: MappedFile.Node.Index = @fromBackingInt(@intCast(node_index));
+        const node = elf.getNode(ni);
+        // Only leaf nodes have a size that is not that of what is in them.
+        if (node == .deleted or ni.first(&elf.mf) != .none) continue;
+        const used_size: u64 = switch (node) {
+            .shdr => switch (elf.ehdrPtr()) {
+                inline else => |ehdr| (elf.shdrs.items.len + 1) * @as(u64, elf.targetLoad(&ehdr.shentsize)),
+            },
+            .custom_section => |shndx| shndx.size(elf),
+            .merge_section => |msi| msi.ptr(elf).free_list.items[0],
+            inline .nav, .uav, .lazy_code, .lazy_const_data => |mi| mi.zav(elf).symbol().id().size(elf),
+            .debug_abbrev => elf.dwarf.debug_abbrev.size(),
+            .debug_addr => elf.dwarf.debug_addr.size(&elf.dwarf),
+            .debug_str_offsets => elf.dwarf.debug_str_offsets.size(&elf.dwarf),
+            .eh_frame_cie => elf.dwarf.frame.eh_cie_size,
+            .debug_frame_cie => elf.dwarf.frame.debug_cie_size,
+            .eh_frame_fde, .debug_frame_fde => |fi| fi.ptr(&elf.dwarf).fde_size,
+            .debug_info_header => elf.dwarf.debug_info.header_size,
+            .debug_info_module_header => |mi| mi.ptr(&elf.dwarf).debug_info_header_size,
+            .debug_info_qualified_type => |qti| qti.ptr(&elf.dwarf).debug_info_size,
+            .debug_info_const => |cpi| Dwarf.Const.ptr(cpi, &elf.dwarf).debug_info_size,
+            inline .debug_info_global,
+            .debug_info_func,
+            .debug_info_decl,
+            => |i| i.ptr(&elf.dwarf).debug_info_size,
+            .debug_line_header => elf.dwarf.debug_line.header_size,
+            .debug_line_func => |fi| fi.ptr(&elf.dwarf).debug_line_size,
+            .debug_rnglists_header => elf.dwarf.debug_rnglists.header_size,
+            .debug_rnglists_compile_unit => elf.dwarf.debug_rnglists.compileUnitSize(),
+            .debug_rnglists_module => |mi| Dwarf.Rnglists.moduleSize(&elf.dwarf, mi),
+            else => continue,
+        };
+        // Nothing is known about nodes that never got any content.
+        if (used_size > 0) try elf.mf.trim(gpa, ni, used_size);
+        switch (node) {
+            .nav, .lazy_code => if (used_size > 0 and padding.len > 0 and elf.getNodeShndx(ni).flags(elf).EXECINSTR)
+                elf.mf.fillLeafPadding(ni, used_size, padding),
+            // The size of the section depends on where in it these are, see `flushResized`.
+            .merge_section, .debug_abbrev, .debug_addr, .debug_str_offsets => try ni.resized(gpa, &elf.mf),
+            else => {},
+        }
+    }
+
+    try elf.mf.compact(gpa, true);
+    try elf.assignSegmentLoadAddresses(true);
+    while (try elf.idle()) {}
+
+    if (padding.len > 0) elf.mf.fillPadding(Section.Index.text.node(elf), padding);
+}
+
+/// The bytes between functions, or nothing to keep zeroes there. They are never executed, unless
+/// something is wrong.
+fn codePadding(elf: *const Elf) []const u8 {
+    return switch (elf.ehdrMachine()) {
+        .X86_64, .@"386" => &.{0xcc}, // int3
+        .AARCH64 => &.{ 0x00, 0x00, 0x3e, 0xd4 }, // brk #0xf000
+        .LOONGARCH => &.{ 0x00, 0x00, 0x2a, 0x00 }, // break 0
+        .RISCV => &.{ 0x73, 0x00, 0x10, 0x00 }, // ebreak
+        else => &.{},
+    };
+}
+
 /// If any loadable segments have invalid virtual addresses, assigns them new valid addresses and
 /// queues the necessary idle tasks (e.g. re-applying relocations targeting those segments).
 ///
@@ -14476,6 +14588,11 @@ fn flushMoved(elf: *Elf, ni: MappedFile.Node.Index) std.mem.Allocator.Error!void
 /// cannot be called from `idle` as this function does not have the required idempotency guarantee
 /// so calling it non-deterministically it would lead to unreproducible output files.
 fn updateSegmentLoadAddresses(elf: *Elf) std.mem.Allocator.Error!void {
+    return elf.assignSegmentLoadAddresses(false);
+}
+
+/// If `final`, all segments get new addresses, without room to grow between them.
+fn assignSegmentLoadAddresses(elf: *Elf, final: bool) std.mem.Allocator.Error!void {
     if (elf.ehdrType() == .REL) return;
 
     const page_align = elf.targetPageAlign();
@@ -14557,7 +14674,7 @@ fn updateSegmentLoadAddresses(elf: *Elf) std.mem.Allocator.Error!void {
                 else => {},
             };
 
-            if (vaddrs_valid) {
+            if (vaddrs_valid and !final) {
                 @branchHint(.likely);
                 return;
             }
@@ -14583,7 +14700,7 @@ fn updateSegmentLoadAddresses(elf: *Elf) std.mem.Allocator.Error!void {
             // TODO: we might want to decrease this multiplier, or even omit it entirely, in cases
             // where the virtual address space is constrained; for instance, 32-bit targets, or
             // targets where short PC-relative relocations between segments are common.
-            const reserve_size_multiplier = 4;
+            const reserve_size_multiplier: u64 = if (final) 1 else 4;
 
             first_free_vaddr = elf.baseLoadableSegmentVAddr();
             var preferred_vaddr = first_free_vaddr;
@@ -14596,7 +14713,7 @@ fn updateSegmentLoadAddresses(elf: *Elf) std.mem.Allocator.Error!void {
 
                 // If the existing address is valid, then don't do anything.
                 const ph_vaddr: u64 = elf.targetLoad(&phdr[phndx].vaddr);
-                if (ph_vaddr >= first_free_vaddr and
+                if (!final and ph_vaddr >= first_free_vaddr and
                     ph_vaddr % ph_align.toByteUnits() == ph_offset % ph_align.toByteUnits())
                 {
                     // The current virtual address is already valid, so just stay put. Perhaps the
@@ -14608,13 +14725,13 @@ fn updateSegmentLoadAddresses(elf: *Elf) std.mem.Allocator.Error!void {
 
                 // Otherwise, put ourselves at a new address just after the previous segment.
                 const new_vaddr = ph_align.forward(preferred_vaddr) + ph_offset % ph_align.toByteUnits();
-                assert(new_vaddr != ph_vaddr); // `ph_vaddr` was not valid
-
-                elf.targetStore(&phdr[phndx].vaddr, @intCast(new_vaddr));
-                elf.targetStore(&phdr[phndx].paddr, @intCast(new_vaddr));
-                const segment_ni = elf.phdrs[phndx].unwrap().?;
-                try segment_ni.childrenMoved(gpa, &elf.mf);
-                if (segment_ni == elf.ni.data) elf.bss_moved = true;
+                if (new_vaddr != ph_vaddr) {
+                    elf.targetStore(&phdr[phndx].vaddr, @intCast(new_vaddr));
+                    elf.targetStore(&phdr[phndx].paddr, @intCast(new_vaddr));
+                    const segment_ni = elf.phdrs[phndx].unwrap().?;
+                    try segment_ni.childrenMoved(gpa, &elf.mf);
+                    if (segment_ni == elf.ni.data) elf.bss_moved = true;
+                } else assert(final); // otherwise `ph_vaddr` was not valid
 
                 first_free_vaddr = page_align.forward(new_vaddr + ph_memsz);
                 preferred_vaddr = page_align.forward(new_vaddr + ph_memsz * reserve_size_multiplier);
@@ -15077,7 +15194,17 @@ fn ensurePltEntry(elf: *Elf, gsi: Symbol.Global.Index) Error!bool {
 
     switch (elf.ehdrMachine()) {
         // sBPF has no PLT (static, relocation-free artifact), so this is never reached.
-        .AARCH64, .PPC64, .RISCV, .BPF, .ARM => |machine| @panic(@tagName(machine)),
+        .AARCH64, .PPC64, .RISCV, .BPF => |machine| @panic(@tagName(machine)),
+        .ARM => {
+            const plt_shdr = elf.shdrPtr(elf.shndx.plt).@"32";
+            const old_size = 20 * (1 + @backingInt(plt_entry));
+            assert(elf.targetLoad(&plt_shdr.size) == old_size);
+            elf.targetStore(&plt_shdr.size, old_size + 20);
+            const got_plt_shdr = elf.shdrPtr(elf.shndx.got_plt).@"32";
+            assert(elf.targetLoad(&got_plt_shdr.size) == got_plt_offset);
+            elf.targetStore(&got_plt_shdr.size, @intCast(got_plt_offset + 4));
+            elf.writeArmPltEntry(@backingInt(plt_entry));
+        },
         .@"386" => {
             const plt_shdr = elf.shdrPtr(elf.shndx.plt).@"32";
             const old_size = 16 * (1 + @backingInt(plt_entry));
@@ -15275,15 +15402,50 @@ fn writeI386PltEntry(elf: *Elf, index: u32) void {
         .little,
     );
 }
-/// The relocations of 32-bit x86 are of the form `Rel`, with the addend in the place that is
+/// The bytes of an entry of the PLT of ARM that come before its ARM code.
+const arm_plt_way_in = 4;
+/// Writes one entry of `.plt` and its word in `.got.plt`, from the current addresses of both: to be
+/// called for each entry again whenever one of them moves.
+fn writeArmPltEntry(elf: *Elf, index: u32) void {
+    const entry_offset = 20 * (1 + index);
+    const slot_offset = 4 * (3 + index);
+    const plt_addr = elf.shndx.plt.vaddr(elf);
+    const slot_addr = elf.shndx.got_plt.vaddr(elf) + slot_offset;
+    const entry = elf.shndx.plt.node(elf).slice(&elf.mf)[entry_offset..][0..20];
+    std.mem.writeInt(u16, entry[0..2], 0x4778, .little); // bx pc: to the next word, as ARM code
+    std.mem.writeInt(u16, entry[2..4], 0x46c0, .little); // nop
+    std.mem.writeInt(u32, entry[4..8], 0xe59f_c004, .little); // ldr ip, [pc, #4]
+    std.mem.writeInt(u32, entry[8..12], 0xe08f_c00c, .little); // add ip, pc, ip
+    std.mem.writeInt(u32, entry[12..16], 0xe59c_f000, .little); // ldr pc, [ip]
+    std.mem.writeInt(u32, entry[16..20], @truncate(slot_addr -% (plt_addr + entry_offset + 16)), .little);
+    // Until the function is resolved, its slot leads to the first entry.
+    std.mem.writeInt(
+        u32,
+        elf.shndx.got_plt.node(elf).slice(&elf.mf)[slot_offset..][0..4],
+        @truncate(plt_addr),
+        .little,
+    );
+}
+/// Whether the relocations in the output end up in the form `Rel`, see `finishRel`.
+fn hasRel(machine: EhdrMachine, @"type": EhdrType) bool {
+    return switch (machine) {
+        .@"386" => true,
+        // Object files may have either form, and the addends of `movw` do not all fit in it.
+        .ARM => @"type" != .REL,
+        else => false,
+    };
+}
+/// The relocations of 32-bit x86 and ARM are of the form `Rel`, with the addend in the place that is
 /// relocated: the dynamic loader of glibc requires it for the PLT, and the tools that read object
-/// files expect it. The linker keeps addends in tables of the form `Rela`, as for all machines, and
-/// this function turns those into the final form. It is called once, when all addresses are final.
+/// files of x86 expect it. The linker keeps addends in tables of the form `Rela`, as for all
+/// machines, and this function turns those into the final form. It is called once, when all
+/// addresses are final.
 fn finishRel(elf: *Elf) void {
     const Rela = std.elf.Elf32.Rela;
     const Rel = std.elf.Elf32.Rel;
     comptime assert(@sizeOf(Rel) == 8);
     const R = std.elf.R_386;
+    const arm = elf.ehdrMachine() == .ARM;
 
     for (1..1 + elf.shdrs.items.len) |shndx_usize| {
         const rela_shndx: Section.Index = @fromBackingInt(@intCast(shndx_usize));
@@ -15304,7 +15466,15 @@ fn finishRel(elf: *Elf) void {
         for (0..count) |i| {
             const rela = std.mem.bytesToValue(Rela, bytes[i * @sizeOf(Rela) ..][0..@sizeOf(Rela)]);
             const info = elf.targetLoad(&rela.info);
-            const @"type": R = @fromBackingInt(@as(u8, info.type));
+            // What ARM puts into a loaded file has names of the same meaning.
+            const @"type": R = if (arm) switch (@as(std.elf.R_ARM, @fromBackingInt(@as(u8, info.type)))) {
+                .NONE => .NONE,
+                .JUMP_SLOT => .JMP_SLOT,
+                .GLOB_DAT => .GLOB_DAT,
+                .COPY => .COPY,
+                // RELATIVE, ABS32 and those of thread-local variables: a word with the addend
+                else => .@"32",
+            } else @fromBackingInt(@as(u8, info.type));
             var rel: Rel = .{ .offset = rela.offset, .info = rela.info };
             switch (@"type") {
                 .NONE => {
@@ -15313,7 +15483,10 @@ fn finishRel(elf: *Elf) void {
                     // dynamic loader accepts this one, which has no symbol: it only relocates the
                     // unused slot.
                     elf.targetStore(&rel.offset, @intCast(elf.shndx.got_plt.vaddr(elf) + 4 * (3 + i)));
-                    elf.targetStore(&rel.info, .{ .type = @intCast(@backingInt(R.JMP_SLOT)), .sym = 0 });
+                    elf.targetStore(&rel.info, .{
+                        .type = @intCast(if (arm) @backingInt(std.elf.R_ARM.JUMP_SLOT) else @backingInt(R.JMP_SLOT)),
+                        .sym = 0,
+                    });
                 },
                 // These have no addend, and the slots of the PLT have contents of their own.
                 .JMP_SLOT, .GLOB_DAT, .COPY, .TLS_DESC_CALL => {},
@@ -15384,8 +15557,14 @@ fn flushMovedPltSection(elf: *Elf, which: enum { plt, plt_sec, got_plt }, old_ad
     switch (elf.ehdrMachine()) {
         // sBPF has no PLT (static, relocation-free artifact), so this is never reached.
         .AARCH64, .PPC64, .RISCV, .BPF => |machine| @panic(@tagName(machine)),
-        // Nothing but the empty table moved.
-        .ARM => assert(elf.plt.count() == 0),
+        .ARM => {
+            if (which == .got_plt) for (0..elf.plt.count()) |plt_index| {
+                const plt_entry: PltEntry = @fromBackingInt(@intCast(plt_index));
+                if (plt_entry.isDead(elf)) continue;
+                elf.shndx.rela_plt.relaAdjustOffset(elf, plt_entry.rela(), old_addr, addr);
+            };
+            for (0..elf.plt.count()) |plt_index| elf.writeArmPltEntry(@intCast(plt_index));
+        },
         .@"386" => {
             if (which == .got_plt) for (0..elf.plt.count()) |plt_index| {
                 const plt_entry: PltEntry = @fromBackingInt(@intCast(plt_index));

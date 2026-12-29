@@ -10,6 +10,7 @@ const Ty = ir.Ty;
 const emit = opt.emit;
 const Lower = @import("Lower.sig");
 const Module = @import("Module.sig");
+const machine = @import("machine.sig");
 const Error = Module.Error;
 
 const Text = struct {
@@ -31,7 +32,7 @@ const Text = struct {
         return t.m.print(fmt, args);
     }
     fn cfi(t: *Text, comptime fmt: []const u8, args: anytype) Error!void {
-        if (t.m.o.unwind_tables and t.m.format != .coff) try t.m.print(fmt, args);
+        if (t.m.hasCfi()) try t.m.print(fmt, args);
     }
     fn seh(t: *Text, comptime fmt: []const u8, args: anytype) Error!void {
         if (t.m.format == .coff) try t.m.print(fmt, args);
@@ -99,7 +100,11 @@ const Text = struct {
             i += 1;
         };
         const n: i32 = @popCount(t.frame.saved_gp);
-        if (t.byFrame() or t.extra + t.frame.size != 0) try t.p("\tleaq {d}(%rbp), %rsp\n", .{-8 * n});
+        const total = t.extra + t.frame.size;
+        // Windows recognizes a function's end by its form: from rbp only if the tables name it.
+        if (t.m.format == .coff and !t.byFrame()) {
+            if (total != 0) try t.p("\taddq ${d}, %rsp\n", .{total});
+        } else if (t.byFrame() or total != 0) try t.p("\tleaq {d}(%rbp), %rsp\n", .{-8 * n});
         var k: u8 = 16;
         while (k > 0) {
             k -= 1;
@@ -536,24 +541,25 @@ pub const Around = struct {
             try m.print("\t.section .text${s},\"xr\",discard,{s}\n", .{ g.link, name });
         } else try m.section(g.section orelse "", .text, m.o.function_sections, g.link);
         const x: Around = .{ .name = name, .first = try m.localLabel("func_begin"), .last = try m.localLabel("func_end") };
-        const al: u32 = @max(g.alignment, @as(u32, if (m.arch == .aarch64) 4 else if (m.o.small) 1 else 16));
+        const al: u32 = @max(g.alignment, @as(u32, if (!machine.isX86(m.arch)) 4 else if (m.o.small) 1 else 16));
         // Between functions only what fills the gap: `.p2align` of a code section uses nops.
         try m.alignTo(al);
         switch (m.format) {
-            .elf => try m.print("\t.type {s},@function\n", .{name}),
+            .elf => try m.print("\t.type {s},{c}function\n", .{ name, m.sigil() }),
             .coff => try m.print("\t.def {s}\n\t.scl {d}\n\t.type 32\n\t.endef\n", .{ name, @as(u32, if (g.isLocal()) 3 else 2) }),
             .macho => {},
         }
         // -export goes to another section and comes back.
         try m.linkage(g, name);
         if (m.format == .coff and g.dllexport) try m.section(g.section orelse "", .text, m.o.function_sections, g.link);
+        if (m.arch == .thumb) try m.print("\t.thumb_func\n", .{});
         try m.print("{s}:\n{s}:\n", .{ name, x.first });
-        if (m.format == .coff) try m.print("\t.seh_proc {s}\n", .{name}) else if (m.o.unwind_tables) try m.print("\t.cfi_startproc\n", .{});
+        if (m.hasSeh()) try m.print("\t.seh_proc {s}\n", .{name}) else if (m.hasCfi()) try m.print("\t.cfi_startproc\n", .{});
         return x;
     }
     pub fn end(x: Around, l: *Lower) Error!void {
         const m = l.m;
-        if (m.format == .coff) try m.print("\t.seh_endproc\n", .{}) else if (m.o.unwind_tables) try m.print("\t.cfi_endproc\n", .{});
+        if (m.hasSeh()) try m.print("\t.seh_endproc\n", .{}) else if (m.hasCfi()) try m.print("\t.cfi_endproc\n", .{});
         try m.print("{s}:\n", .{x.last});
         if (m.format == .elf) try m.print("\t.size {s}, {s}-{s}\n", .{ x.name, x.last, x.name });
         if (m.o.debug_lines) try m.ranges.append(m.gpa, .{ .name = l.g.name, .start = x.first, .end = x.last, .external = !l.g.isLocal() });

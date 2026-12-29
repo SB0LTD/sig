@@ -15,6 +15,7 @@ const Mir = @import("Mir.sig");
 const Select = @import("Select.sig");
 const isIndirect = @import("../aarch64.sig").isIndirect;
 const stack_protector = @import("../stack_protector.sig");
+const coverage = @import("../coverage.sig");
 const Instruction = @import("encoding.sig").Instruction;
 
 const ir = opt.ir;
@@ -47,13 +48,12 @@ pub fn generate(pt: Zcu.PerThread, func_index: InternPool.Index, air: *const Air
     const func = zcu.funcInfo(func_index);
     const mod = zcu.navFileScope(func.owner_nav).mod.?;
     if (mod.resolved_target.result.cpu.arch != .aarch64 or !front.wants(pt, mod, &func, air.instructions.len)) return null;
-    // Only the frames of `Select` have a guard value.
-    if (stack_protector.needed(zcu, mod, air.*)) return null;
     var liveness: Air.Liveness = try .analyze(zcu, air.*, &zcu.intern_pool);
     defer liveness.deinit(zcu.gpa);
     var abi: Abi = .{ .isel = .forTypes(pt, air, func.owner_nav, &mod.resolved_target.result) };
     defer abi.isel.deinit();
-    const cx = context(pt, mod, func.ty, air.*, liveness, &abi);
+    var cx = context(pt, mod, func.ty, air.*, liveness, &abi);
+    cx.func = &func;
     var out: ?Mir = null;
     return if (try front.drive(&cx, &func, Job{ .cx = &cx, .func = &func, .out = &out })) out.? else null;
 }
@@ -63,8 +63,6 @@ pub fn summarize(pt: Zcu.PerThread, func_index: InternPool.Index, air: Air, live
     const zcu = pt.zcu;
     const func = zcu.funcInfo(func_index);
     const mod = zcu.navFileScope(func.owner_nav).mod.?;
-    // Its array must not end up in the frame of a caller that has no guard value.
-    if (stack_protector.needed(zcu, mod, air)) return;
     var abi: Abi = .{ .isel = .forTypes(pt, &air, func.owner_nav, &mod.resolved_target.result) };
     defer abi.isel.deinit();
     const cx = context(pt, mod, func.ty, air, liveness, &abi);
@@ -190,24 +188,33 @@ const Job = struct {
         defer gpa.free(refs);
         const each = try gpa.alloc(u8, b.nsym);
         defer gpa.free(each);
-        for (each, b.syms[0..b.nsym]) |*n, x| n.* = switch (x) {
-            .tls => 3,
-            .nav => |nav| if (isIndirect(cx.target, &zcu.intern_pool, nav)) 3 else 2,
-            else => 2,
-        };
+        const each_call = try gpa.alloc(u8, b.nsym);
+        defer gpa.free(each_call);
+        for (each, each_call, b.syms[0..b.nsym]) |*n, *c, x| {
+            n.* = switch (x) {
+                .tls => 3,
+                .nav => |nav| if (isIndirect(cx.target, &zcu.intern_pool, nav)) 3 else 2,
+                else => 2,
+            };
+            c.* = switch (x) {
+                .count => 5,
+                .guard => if (stack_protector.guard(cx.target) == .symbol and cx.target.ofmt != .coff) 3 else 2,
+                else => 1,
+            };
+        }
         front.why = "ARM64";
         // Blocks may be added on the way: labels last.
         const labels = try gpa.alloc(u32, @as(usize, f.nb) * 3 + 1000);
         defer gpa.free(labels);
         @memset(labels, none);
-        var sink: arm64.Words = .{ .w = words, .labels = labels, .jumps = jumps, .refs = refs, .sym_words = 2, .each = each };
+        var sink: arm64.Words = .{ .w = words, .labels = labels, .jumps = jumps, .refs = refs, .sym_words = 2, .each = each, .each_call = each_call };
         const lines = try gpa.alloc(arm64.Words.Line, if (cx.mod.strip) 0 else room);
         defer gpa.free(lines);
         sink.lines = lines;
         try arm64.generate(&f, &s, .{
             .lse = cx.target.cpu.has(.aarch64, .lse),
             .frame = !cx.mod.strip or !cx.mod.omit_frame_pointer,
-            .probe = cx.target.os.tag == .windows,
+            .probe = cx.target.os.tag == .windows or cx.mod.stack_check,
             .adjacent = cx.target.os.tag == .windows,
             .varargs = cx.target.os.tag == .windows and zcu.typeToFunc(cx.fn_type).?.is_var_args,
         }, &sink);
@@ -260,6 +267,8 @@ fn finish(cx: *const front.Ctx, f: *const ir.Func, p: *arm64.Words, syms: []cons
     defer lazies.deinit(gpa);
     var globals: std.ArrayList(Mir.Reloc.Global) = .empty;
     defer globals.deinit(gpa);
+    var counts: std.ArrayList(u32) = .empty;
+    defer counts.deinit(gpa);
     var names: std.ArrayList([*:0]const u8) = .empty;
     defer {
         for (names.items) |x| gpa.free(std.mem.span(x));
@@ -273,6 +282,42 @@ fn finish(cx: *const front.Ctx, f: *const ir.Func, p: *arm64.Words, syms: []cons
                 p.w[r.at] = 0xd43e_0000; // brk #0xf000
                 continue;
             }
+            if (sym == .pause) {
+                p.w[r.at] = 0xd503_3fdf; // isb
+                continue;
+            }
+            if (sym == .count) {
+                p.w[r.at..][0..5].* = .{
+                    0x9000_0010, // adrp x16, the counter
+                    0x9100_0210, // add x16, x16, its place in the page
+                    0x3940_0211, // ldrb w17, [x16]
+                    0x1100_0631, // add w17, w17, #1
+                    0x3900_0211, // strb w17, [x16]
+                };
+                try counts.append(gpa, last - 4);
+                continue;
+            }
+            if (sym == .guard) {
+                switch (stack_protector.guard(cx.target)) {
+                    .thread => |offset| {
+                        p.w[r.at] = 0xd53b_d040; // mrs x0, tpidr_el0
+                        p.w[r.at + 1] = 0xf940_0000 | (@as(u32, @divExact(offset, 8)) << 10); // ldr x0, [x0, #offset]
+                    },
+                    .symbol => |x| {
+                        const indirect = cx.target.ofmt != .coff;
+                        p.w[r.at] = 0x9000_0000; // adrp x0
+                        p.w[r.at + 1] = 0xf940_0000; // ldr x0, [x0]
+                        if (indirect) p.w[r.at + 2] = 0xf940_0000;
+                        for (0..2) |k| {
+                            try names.ensureUnusedCapacity(gpa, 1);
+                            const name = try gpa.dupeSentinel(u8, x, 0);
+                            names.appendAssumeCapacity(name.ptr);
+                            try globals.append(gpa, .{ .name = name.ptr, .reloc = .{ .label = last - @as(u32, @intCast(k)) }, .indirect = indirect });
+                        }
+                    },
+                }
+                continue;
+            }
             if (r.m.op == .bl) p.w[r.at] = 0x9400_0000 else p.w[r.at] = 0x1400_0000; // b
             const reloc: Mir.Reloc = .{ .label = last };
             switch (sym) {
@@ -284,7 +329,7 @@ fn finish(cx: *const front.Ctx, f: *const ir.Func, p: *arm64.Words, syms: []cons
                     names.appendAssumeCapacity(name.ptr);
                     try globals.append(gpa, .{ .name = name.ptr, .reloc = reloc });
                 },
-                .uav, .lazy, .tls, .breakpoint, .assembly, .cas16 => return no("call of data"),
+                .uav, .lazy, .tls, .breakpoint, .assembly, .cas16, .count, .guard, .pause => return no("call of data"),
             }
             continue;
         }
@@ -313,7 +358,7 @@ fn finish(cx: *const front.Ctx, f: *const ir.Func, p: *arm64.Words, syms: []cons
                 .nav, .tls => |x| try navs.append(gpa, .{ .nav = x, .reloc = reloc }),
                 .uav => |x| try uavs.append(gpa, .{ .uav = x, .reloc = reloc }),
                 .lazy => |x| try lazies.append(gpa, .{ .symbol = .{ .kind = .const_data, .ty = x }, .reloc = reloc }),
-                .lazy_code, .name, .breakpoint, .assembly, .cas16 => return no("address of a library function"),
+                .lazy_code, .name, .breakpoint, .assembly, .cas16, .count, .guard, .pause => return no("address of a library function"),
             }
         }
     }
@@ -330,6 +375,10 @@ fn finish(cx: *const front.Ctx, f: *const ir.Func, p: *arm64.Words, syms: []cons
     errdefer gpa.free(lazy_relocs);
     const global_relocs = try globals.toOwnedSlice(gpa);
     errdefer gpa.free(global_relocs);
+    // The last one first.
+    std.mem.reverse(u32, counts.items);
+    const counted = try counts.toOwnedSlice(gpa);
+    errdefer gpa.free(counted);
     return .{
         .body = code,
         .prologue = code[p.n..],
@@ -340,6 +389,7 @@ fn finish(cx: *const front.Ctx, f: *const ir.Func, p: *arm64.Words, syms: []cons
         .lazy_relocs = lazy_relocs,
         .global_relocs = global_relocs,
         .literal_relocs = &.{},
+        .coverage = counted,
         .owned_reloc_names = try names.toOwnedSlice(gpa),
         .marks = marks,
     };

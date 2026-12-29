@@ -21,6 +21,8 @@ const Riscv = @import("riscv64/opt.sig");
 const Arm32 = @import("arm/opt.sig");
 const X86_32 = @import("x86/opt.sig");
 const Bpf = @import("bpf/opt.sig");
+const coverage = @import("coverage.sig");
+const stack_protector = @import("stack_protector.sig");
 const Loong = @import("loongarch/opt.sig");
 const log = std.log.scoped(.opt);
 
@@ -64,6 +66,8 @@ pub const Ctx = struct {
     pub const Can = bitpack struct {
         /// Vectors of 16 bytes in registers at all.
         vec: bool = true,
+        /// Without `vec`: registers of 16 bytes at least for copies.
+        quads: bool = false,
         /// Vectors of 32 bytes.
         wide: bool = false,
         /// Products of vectors of 32-bit integers.
@@ -197,6 +201,9 @@ pub const Clobbers = struct { gp: u32, sse: u32 };
 pub const AsmRegisters = struct {
     /// Its place (`ir.Loc`), or null for a name that is no register code keeps values in.
     find: *const fn (name: []const u8) ?u32,
+    /// Adds a register the text destroys, where it can be more than one of `find`'s, or none of
+    /// them.
+    lose: ?*const fn (lost: *Clobbers, name: []const u8) void = null,
     /// Those a constraint without a name may get, the preferred first.
     gp: []const u8,
     sse: []const u8 = &.{},
@@ -266,9 +273,29 @@ pub const legalize: Air.Legalize.Features = blk: {
 /// Whether functions of this module are optimized at all.
 pub fn wants(pt: Zcu.PerThread, mod: *const Module, func: *const InternPool.Key.Func, airs: usize) bool {
     const comp = pt.zcu.comp;
-    if (!Inliner.usable(mod) or airs > 40_000) return false;
+    // The other ways of generating code announce nothing to ThreadSanitizer.
+    if (!mod.sanitize_thread and (!Inliner.usable(mod) or airs > 40_000)) return false;
     if (comp.environ_map.get("SIG_OPTIMIZER")) |x| if (!wanted(x, pt, func)) return false;
     return true;
+}
+
+/// Whether a function that was not translated must not go another way: ThreadSanitizer would not
+/// hear of its atomic operations, and call what they protect a data race.
+pub fn unheard(zcu: *const Zcu, mod: *const Module, func: *const InternPool.Key.Func, air: Air) bool {
+    if (!mod.sanitize_thread or func.analysisUnordered(&zcu.intern_pool).disable_instrumentation) return false;
+    for (air.instructions.items(.tag)) |tag| switch (tag) {
+        .atomic_load,
+        .atomic_store_unordered,
+        .atomic_store_monotonic,
+        .atomic_store_release,
+        .atomic_store_seq_cst,
+        .atomic_rmw,
+        .cmpxchg_weak,
+        .cmpxchg_strong,
+        => return true,
+        else => {},
+    };
+    return false;
 }
 
 /// Bytes of memory for each instruction there may be.
@@ -348,9 +375,15 @@ pub fn start(cg: *const Ctx, s: *ir.Scratch, f: *ir.Func, insts: u32) Error!Buil
         .ptr = if (cg.target.ptrBitWidth() == 32) .i32 else .i64,
         .vars = if (cg.vars and cc != .naked) try s.take(Build.Var, airs + 256) else &.{},
     };
+    if (cg.func) |func| {
+        const ip = &cg.pt.zcu.intern_pool;
+        b.counts = coverage.enabled(cg.mod, func, cc, ip);
+        b.watched = cg.mod.sanitize_thread and cc != .naked and !func.analysisUnordered(ip).disable_instrumentation;
+    }
     // The passes have to know too.
     if (@hasField(ir.Func, "ptr")) f.ptr = b.ptr else if (b.ptr != .i64) return no("addresses of 32 bits");
     why = "?";
+    if (b.watched) f.threads = try b.threadLibrary();
     try b.run();
     return b;
 }
@@ -459,9 +492,18 @@ pub const Inliner = struct {
     }
     pub fn keep(in: *Inliner, cg: *const Ctx, func: InternPool.Index, mem: []align(16) u8, insts: u32) Error!void {
         const gpa = cg.gpa;
+        const info = cg.pt.zcu.funcInfo(func);
+        // Its array must not end up in the frame of a caller that has no guard value.
+        if (stack_protector.needed(cg.pt.zcu, cg.mod, cg.air)) return no("a guard value");
+        // Nor its code in a function that announces or counts what it does.
+        if ((cg.mod.sanitize_thread or cg.mod.fuzz) and info.analysisUnordered(&cg.pt.zcu.intern_pool).disable_instrumentation) return no("no instrumentation");
+        var named = cg.*;
+        named.func = &info;
         var s: ir.Scratch = .{ .mem = mem };
         var f: ir.Func = undefined;
-        const b = try start(cg, &s, &f, insts);
+        const b = try start(&named, &s, &f, insts);
+        // The caller announces the accesses of the copy.
+        f.threads = null;
         if (f.n > 1200) return;
         // Its operands are part of this function's AIR.
         for (b.syms[0..b.nsym]) |x| if (x == .assembly) return no("inline assembly");
@@ -511,6 +553,8 @@ pub const Inliner = struct {
 
     pub fn run(in: *const Inliner, b: *Build, self: InternPool.Nav.Index, s: *ir.Scratch) Error!void {
         if (!b.f.has_call) return;
+        // Code that must not call the libraries of the sanitizers would get what does.
+        if ((b.cg.mod.sanitize_thread and !b.watched) or (b.cg.mod.fuzz and !b.counts)) return;
         const f = b.f;
         const mark = s.pos;
         defer s.pos = mark;
@@ -574,10 +618,11 @@ pub const Inliner = struct {
     }
 
     pub fn usable(mod: *const Module) bool {
-        return mod.optimize_mode != .debug and !mod.fuzz and !mod.valgrind and mod.patchable_function_entry == 0;
+        return mod.optimize_mode != .debug and !mod.valgrind and mod.patchable_function_entry == 0;
     }
     fn alike(x: *const Module, y: *const Module) bool {
-        return x.optimize_mode == y.optimize_mode and x.resolved_target.result.cpu.features.eql(y.resolved_target.result.cpu.features);
+        return x.optimize_mode == y.optimize_mode and x.fuzz == y.fuzz and x.sanitize_thread == y.sanitize_thread and
+            x.resolved_target.result.cpu.features.eql(y.resolved_target.result.cpu.features);
     }
 };
 
@@ -598,6 +643,14 @@ pub const Sym = union(enum) {
     assembly: *const Assembly,
     /// "Called", x86-64 only: `lock cmpxchg16b [rdi]`.
     cas16,
+    /// "Called": adds one to the next counter of the fuzzer (coverage.sig). It changes no register
+    /// that the optimizer uses. Every copy of it has a counter of its own.
+    count,
+    /// "Called": the first register for a result gets the guard value (stack_protector.sig), and no
+    /// other one changes.
+    guard,
+    /// "Called", x86-64 and ARM64 only: what `std.atomic.spinLoopHint` is there. It changes nothing.
+    pause,
 };
 
 /// The parts of a value: each a piece of at most a register, at its place in memory.
@@ -679,6 +732,12 @@ pub const Build = struct {
     nvar: usize = 0,
     /// What `read` and `write` get may be at any address, whatever its type says.
     rough: bool = false,
+    /// `-ffuzz`: see `point`.
+    counts: bool = false,
+    /// `-fsanitize-thread`: atomic operations are done by its library, which hears of all accesses.
+    watched: bool = false,
+    /// The slot with the guard value, in a function that has one.
+    guard: u32 = none,
 
     pub const Var = struct {
         /// Empty: it has none. Of the function's AIR or its file's ZIR.
@@ -817,7 +876,7 @@ pub const Build = struct {
                 .lazy => |n| n == y.lazy,
                 .lazy_code => |n| n == y.lazy_code,
                 .tls => |n| n == y.tls,
-                .breakpoint, .cas16 => true,
+                .breakpoint, .cas16, .count, .guard, .pause => true,
                 .assembly => |n| n == y.assembly,
             }) return @intCast(i);
         }
@@ -1281,7 +1340,7 @@ pub const Build = struct {
         var at: u64 = 0;
         while (at < size) : (n += 1) {
             const left = size - at;
-            const t: Ty = if (left >= 16 and size > 32 and b.cg.can.vec) .v2i64 else if (left >= 8) .i64 else if (left >= 4) .i32 else if (left >= 2) .i16 else .i8;
+            const t: Ty = if (left >= 16 and size > 32 and (b.cg.can.vec or (b.cg.can.quads and !flags.@"volatile"))) .v2i64 else if (left >= 8) .i64 else if (left >= 4) .i32 else if (left >= 2) .i16 else .i8;
             ts[n] = t;
             vs[n] = try b.add(.{ .op = .load, .ty = t, .a = from, .imm = foff + @as(i64, @intCast(at)), .flags = flags });
             at += t.size();
@@ -1448,14 +1507,7 @@ pub const Build = struct {
     fn emitCall(b: *Build, cc: std.lang.CallingConvention.Tag, sym: u32, reg: V, vals: []const V, locs: []const u32, stack: u32, ret: []const Piece) Error![2]V {
         const n: u32 = @intCast(vals.len);
         const at = try b.f.newExtra(ir.Call.words + 2 * n);
-        const c = switch (b.cg.arch) {
-            .x86_64 => X86.clobbers(cc),
-            .aarch64 => Arm.clobbers(),
-            inline .riscv64, .loongarch64 => |x| x.clobbers(),
-            .arm => Arm32.clobbers(),
-            .x86 => X86_32.clobbers(),
-            .bpf => Bpf.clobbers(),
-        };
+        const c = b.clobbersOf(cc);
         const rty: Ty = if (ret.len == 0) .void else ret[0].ty;
         const v = try b.add(.{ .op = .call, .ty = rty, .a = reg, .aux = sym, .info = at });
         b.f.call(v).* = .{
@@ -1474,24 +1526,35 @@ pub const Build = struct {
         const second = if (ret.len > 1) try b.add(.{ .op = .callres, .ty = ret[1].ty, .a = v }) else none;
         return .{ v, second };
     }
+    fn libraryPlaces(b: *Build, locs: []u32) Library {
+        return switch (b.cg.arch) {
+            .x86_64 => |x| x.library(locs),
+            .aarch64 => Arm.library(locs),
+            .riscv64 => Riscv.library(b.cg.target, locs),
+            .arm => Arm32.library(locs),
+            .x86 => X86_32.library(b.cg.target, locs),
+            .bpf => Bpf.library(locs),
+            .loongarch64 => Loong.library(locs),
+        };
+    }
+    fn clobbersOf(b: *Build, cc: std.lang.CallingConvention.Tag) Clobbers {
+        return switch (b.cg.arch) {
+            .x86_64 => X86.clobbers(cc),
+            .aarch64 => Arm.clobbers(),
+            inline .riscv64, .loongarch64 => |x| x.clobbers(),
+            .arm => Arm32.clobbers(),
+            .x86 => X86_32.clobbers(),
+            .bpf => Bpf.clobbers(),
+        };
+    }
     fn libcall(b: *Build, name: []const u8, vals: []const V) Error!V {
         return (try b.libcall2(name, vals, false))[0];
     }
     fn libcall2(b: *Build, name: []const u8, vals: []const V, two: bool) Error![2]V {
-        const s = try b.symbol(.{ .name = name }, 0);
-        const id = b.f.insts[s].aux;
-        b.f.remove(s);
+        const id = try b.number(.{ .name = name });
         b.call_align = @max(b.call_align, 16);
         var locs: [4]u32 = undefined;
-        const c = switch (b.cg.arch) {
-            .x86_64 => |x| x.library(locs[0..vals.len]),
-            .aarch64 => Arm.library(locs[0..vals.len]),
-            .riscv64 => Riscv.library(b.cg.target, locs[0..vals.len]),
-            .arm => Arm32.library(locs[0..vals.len]),
-            .x86 => X86_32.library(b.cg.target, locs[0..vals.len]),
-            .bpf => Bpf.library(locs[0..vals.len]),
-            .loongarch64 => Loong.library(locs[0..vals.len]),
-        };
+        const c = b.libraryPlaces(locs[0..vals.len]);
         const ret = [2]Piece{ .{ .loc = ir.Loc.gp(c.first), .off = 0, .ty = b.ptr }, .{ .loc = ir.Loc.gp(c.second), .off = 8, .ty = b.ptr } };
         return b.emitCall(c.cc, id, none, vals, locs[0..vals.len], c.stack, ret[0..if (two) 2 else 1]);
     }
@@ -1503,7 +1566,9 @@ pub const Build = struct {
             if (b.cg.arch == .aarch64 and (!@import("aarch64.sig").hasLocalExecTls(b.cg.target) or
                 b.cg.pt.zcu.intern_pool.getNav(nav).getExtern(&b.cg.pt.zcu.intern_pool) != null))
                 return no("thread-local variable");
-            if (b.cg.arch == .riscv64 and Riscv.threadPair(b.cg.pt.zcu)) {
+            if ((b.cg.arch == .riscv64 and Riscv.threadPair(b.cg.pt.zcu)) or
+                (b.cg.arch == .arm and Arm32.hasThreadPointer(b.cg.target) and Arm32.threadPair(b.cg.pt.zcu)))
+            {
                 // The symbol is the pair of module and distance that C's function wants.
                 return b.libcall("__tls_get_addr", &.{s});
             }
@@ -1714,6 +1779,7 @@ pub const Build = struct {
             locs[n] = last;
             n += 1;
         }
+        try b.checkGuard();
         const at = try b.f.newExtra(@intCast(1 + 2 * n));
         b.f.extra[at] = @intCast(n);
         for (out[0..n], locs[0..n], 0..) |v, l, i| {
@@ -1879,6 +1945,7 @@ pub const Build = struct {
             out[ps.n] = b.trace;
             try ps.add(b.trace_back, 0, b.ptr);
         }
+        try b.checkGuard();
         const at = try b.f.newExtra(@intCast(1 + 2 * ps.n));
         b.f.extra[at] = @intCast(ps.n);
         for (out[0..ps.n], ps.p[0..ps.n], 0..) |v, p, i| {
@@ -1887,6 +1954,144 @@ pub const Build = struct {
         }
         _ = try b.add(.{ .op = .ret, .aux = at });
         b.done = true;
+    }
+
+    // Guards, counters and announcements.
+
+    /// `-fstack-protector`: a value between the variables and the return address.
+    fn setGuard(b: *Build) Error!void {
+        const size = b.ptr.size();
+        const s = try b.f.newSlot(size, @intCast(@ctz(size)));
+        b.f.slots[s].keep = true;
+        b.f.slots[s].top = true;
+        const x = try b.guardValue();
+        _ = try b.add(.{ .op = .store, .ty = b.ptr, .a = try b.slotAddr(s), .c = x, .flags = .{ .@"volatile" = true } });
+        b.guard = s;
+    }
+    fn guardValue(b: *Build) Error!V {
+        const own = b.cg.arch == .x86_64 or b.cg.arch == .aarch64;
+        switch (stack_protector.guard(b.cg.target)) {
+            .thread => if (!own and b.cg.arch != .x86) return no("a guard value"),
+            .symbol => |name| if (!own) {
+                const p = try b.symbol(.{ .name = name }, 0);
+                return b.add(.{ .op = .load, .ty = b.ptr, .a = p, .flags = .{ .@"volatile" = true } });
+            },
+        }
+        // Its instructions keep the value in no other register.
+        const to = ir.Loc.gp(0);
+        const v = (try b.emitCall(.auto, try b.number(.guard), none, &.{}, &.{}, 0, &.{.{ .loc = to, .off = 0, .ty = b.ptr }}))[0];
+        b.f.call(v).gp_clobber = 1;
+        b.f.call(v).sse_clobber = 0;
+        return v;
+    }
+    /// In front of every return.
+    fn checkGuard(b: *Build) Error!void {
+        if (b.guard == none) return;
+        const p = try b.slotAddr(b.guard);
+        const was = try b.add(.{ .op = .load, .ty = b.ptr, .a = p, .flags = .{ .@"volatile" = true } });
+        const bad = try b.newBlock();
+        const good = try b.newBlock();
+        try b.branch(try b.cmp(.ne, b.ptr, was, try b.guardValue()), bad, good, 1);
+        b.enter(bad);
+        const failure = stack_protector.failure(b.cg.target);
+        const cc = b.cg.target.cCallingConvention() orelse return no("calling convention of the library");
+        switch (failure.argument) {
+            .none => _ = try b.library(failure.name, cc, .void, &.{}, &.{}),
+            .value => _ = try b.library(failure.name, cc, .void, &.{.usize}, &.{&.{was}}),
+            .text => {
+                // An empty string.
+                const text = try b.fresh(8, .@"8");
+                try b.store(b.ptr, text, 0, try b.con(b.ptr, 0));
+                _ = try b.library(failure.name, cc, .void, &.{.ptr_usize}, &.{&.{text}});
+            },
+        }
+        _ = try b.add(.{ .op = .unreach });
+        b.enter(good);
+    }
+
+    /// `-ffuzz`: counts that this place has been reached.
+    fn point(b: *Build) Error!void {
+        if (!b.counts) return;
+        const v = (try b.emitCall(.auto, try b.number(.count), none, &.{}, &.{}, 0, &.{}))[0];
+        b.f.call(v).gp_clobber = 0;
+        b.f.call(v).sse_clobber = 0;
+    }
+
+    /// The functions of ThreadSanitizer's library that `opt.sanitize` calls.
+    fn threadLibrary(b: *Build) Error!*const ir.Threads {
+        const t = &(try b.scratch.take(ir.Threads, 1))[0];
+        var locs: [2]u32 = undefined;
+        const c = b.libraryPlaces(&locs);
+        const k = b.clobbersOf(c.cc);
+        b.call_align = @max(b.call_align, 16);
+        t.* = .{
+            .read = undefined,
+            .write = undefined,
+            .read_range = try b.number(.{ .name = "__tsan_read_range" }),
+            .write_range = try b.number(.{ .name = "__tsan_write_range" }),
+            .entry = try b.number(.{ .name = "__tsan_func_entry" }),
+            .exit = try b.number(.{ .name = "__tsan_func_exit" }),
+            .args = locs,
+            .gp_clobber = k.gp,
+            .sse_clobber = k.sse,
+            .stack = c.stack,
+        };
+        const reads = [_][]const u8{ "__tsan_read1", "__tsan_unaligned_read2", "__tsan_unaligned_read4", "__tsan_unaligned_read8", "__tsan_unaligned_read16" };
+        const writes = [_][]const u8{ "__tsan_write1", "__tsan_unaligned_write2", "__tsan_unaligned_write4", "__tsan_unaligned_write8", "__tsan_unaligned_write16" };
+        for (reads, &t.read) |name, *x| x.* = try b.number(.{ .name = name });
+        for (writes, &t.write) |name, *x| x.* = try b.number(.{ .name = name });
+        return t;
+    }
+    const Watched = enum { load, store, exchange, fetch_add, fetch_and, fetch_or, fetch_xor, fetch_nand, compare_exchange_val };
+    /// An atomic operation of `size` bytes at `p`, done by that library.
+    fn atomWatched(b: *Build, what: Watched, size: u32, p: V, vals: []const []const V, orders: []const std.lang.AtomicOrder) Error![]const V {
+        const ty: Type = switch (size) {
+            1 => .u8,
+            2 => .u16,
+            4 => .u32,
+            8 => .u64,
+            16 => .u128,
+            else => return no("the size of an atomic operation"),
+        };
+        const name: []const u8 = switch (what) {
+            inline else => |w| switch (size) {
+                1 => "__tsan_atomic8_" ++ @tagName(w),
+                2 => "__tsan_atomic16_" ++ @tagName(w),
+                4 => "__tsan_atomic32_" ++ @tagName(w),
+                8 => "__tsan_atomic64_" ++ @tagName(w),
+                else => "__tsan_atomic128_" ++ @tagName(w),
+            },
+        };
+        var types: [5]Type = undefined;
+        var args: [5][]const V = undefined;
+        types[0] = .ptr_usize;
+        args[0] = try b.keep(&.{p});
+        for (vals, 1..) |x, k| {
+            types[k] = ty;
+            args[k] = x;
+        }
+        for (orders, 1 + vals.len..) |x, k| {
+            types[k] = .i32;
+            // The numbers of C.
+            args[k] = try b.keep(&.{try b.con(.i32, switch (x) {
+                .unordered, .monotonic => 0,
+                .acquire => 2,
+                .release => 3,
+                .acq_rel => 4,
+                .seq_cst => 5,
+            })});
+        }
+        const n = 1 + vals.len + orders.len;
+        const cc = b.cg.target.cCallingConvention() orelse return no("calling convention of the library");
+        return b.library(name, cc, if (what == .store) .void else ty, types[0..n], args[0..n]);
+    }
+    /// What an exchange that fails may promise, which is never that others see a store.
+    fn failing(order: std.lang.AtomicOrder) std.lang.AtomicOrder {
+        return switch (order) {
+            .unordered, .monotonic, .release => .monotonic,
+            .acquire, .acq_rel => .acquire,
+            .seq_cst => .seq_cst,
+        };
     }
 
     fn run(b: *Build) Error!void {
@@ -1918,6 +2123,7 @@ pub const Build = struct {
             n += ps.n;
         };
         if (info.is_var_args) try b.keepVarArgs(cv.va orelse return no("variable arguments"));
+        if (b.cc != .naked and stack_protector.needed(zcu, cg.mod, cg.air)) try b.setGuard();
         n = 0;
         for (cv.args[0..types.len], types) |*m, pty| if (m.*) |*x| {
             const ty: Type = .fromInterned(pty);
@@ -1929,6 +2135,7 @@ pub const Build = struct {
             b.nargs += 1;
         };
         if (b.vars.len != 0) try b.nameArguments(info);
+        try b.point();
         try b.body(cg.air.getMainBody());
         if (!b.done) _ = try b.add(.{ .op = .unreach });
         // Blocks that nothing ended (no way leads there).
@@ -2799,7 +3006,11 @@ pub const Build = struct {
                 else => if (n.signed) .i128 else .u128,
             };
             const y = if (c.bits == 128) x else &[1]V{try b.resize(x[0], try b.one(from), n.signed, Ty.int(@intCast(c.bits / 8)))};
-            return b.runtime(rtAt(base, c.off), &.{ty}, &.{y});
+            const func = rtAt(base, c.off);
+            // On 32-bit x86 these two take the integer where an f128 goes: aligned on the stack.
+            if (b.cg.target.cpu.arch == .x86 and (func == .__floattitf or func == .__floatuntitf))
+                return b.runtime(func, &.{.f128}, &.{try b.read(.f128, try b.inMemory(ty, y), 0, false)});
+            return b.runtime(func, &.{ty}, &.{y});
         }
         return b.runtime(rtAt(base, 15), &.{ .ptr_usize, .usize }, &.{ &.{try b.inMemory(from, x)}, &.{try b.con(b.ptr, n.bits)} });
     }
@@ -2855,9 +3066,21 @@ pub const Build = struct {
         const cg = b.cg;
         const zcu = cg.pt.zcu;
         const ip = &zcu.intern_pool;
-        const regs = cg.registers orelse return no("inline assembly");
         const x = cg.air.unwrapAsm(i);
         const total = x.outputs.len + x.inputs.len;
+        const regs = cg.registers orelse {
+            // Loops that wait for an atomic variable are full of this one.
+            const hint = switch (b.cg.arch) {
+                .x86_64 => "pause",
+                .aarch64 => "isb",
+                else => return no("inline assembly"),
+            };
+            if (total != 0 or !std.mem.eql(u8, x.source, hint)) return no("inline assembly");
+            const v = (try b.emitCall(.auto, try b.number(.pause), none, &.{}, &.{}, 0, &.{}))[0];
+            b.f.call(v).gp_clobber = 0;
+            b.f.call(v).sse_clobber = 0;
+            return;
+        };
         if (total > 32) return no("operands of inline assembly");
         const places = try b.scratch.take(Assembly.Place, total);
         // Registers with a name first: the others must not get them.
@@ -2870,7 +3093,8 @@ pub const Build = struct {
         for (0..names.structFieldCount(zcu)) |k| {
             const limb = @bitSizeOf(std.math.big.Limb);
             if (k / limb >= set_.limbs.len or (set_.limbs[k / limb] >> @intCast(k % limb)) & 1 == 0) continue;
-            markReg(&lost, regs.find(names.structFieldName(k, zcu).toSlice(ip).?) orelse continue);
+            const name = names.structFieldName(k, zcu).toSlice(ip).?;
+            if (regs.lose) |lose| lose(&lost, name) else markReg(&lost, regs.find(name) orelse continue);
         }
         used = lost;
         for (0..2) |inputs| {
@@ -3103,7 +3327,8 @@ pub const Build = struct {
     /// The number the library has for `seq_cst`.
     const strongest = 5;
     /// What was at `p`; it is `new` now if that was `want`.
-    fn cas16(b: *Build, p: V, want: [2]V, new: [2]V) Error![2]V {
+    fn cas16(b: *Build, p: V, want: [2]V, new: [2]V, orders: [2]std.lang.AtomicOrder) Error![2]V {
+        if (b.watched) return (try b.atomWatched(.compare_exchange_val, 16, p, &.{ &want, &new }, &orders))[0..2].*;
         if (b.cg.arch == .x86_64) {
             // rdi; rdx:rax; rcx:rbx.
             const r = try b.emitCall(.auto, try b.number(.cas16), none, &.{ p, want[0], want[1], new[0], new[1] }, &.{
@@ -3122,18 +3347,23 @@ pub const Build = struct {
         _ = try b.atomLibrary("__atomic_compare_exchange_16", .i32, &.{ .ptr_usize, .ptr_usize, .u128, .i32, .i32 }, &.{ &.{p}, &.{at}, &new, &.{order}, &.{order} });
         return .{ try b.load(.i64, at, 0), try b.load(.i64, at, 8) };
     }
-    fn load16(b: *Build, p: V) Error![2]V {
+    fn load16(b: *Build, p: V, order: std.lang.AtomicOrder) Error![2]V {
+        if (b.watched) return (try b.atomWatched(.load, 16, p, &.{}, &.{order}))[0..2].*;
         if (b.cg.arch == .x86_64) {
             const zero: [2]V = @splat(try b.con(.i64, 0));
-            return b.cas16(p, zero, zero);
+            return b.cas16(p, zero, zero, .{ order, order });
         }
         return (try b.atomLibrary("__atomic_load_16", .u128, &.{ .ptr_usize, .i32 }, &.{ &.{p}, &.{try b.con(.i32, strongest)} }))[0..2].*;
     }
     /// Replaces the 16 bytes at `p` by what `op` makes of them and `x`; what was there.
-    fn rmw16(b: *Build, op: std.lang.AtomicRmwOp, p: V, x: [2]V, n: Num) Error![2]V {
+    fn rmw16(b: *Build, op: std.lang.AtomicRmwOp, p: V, x: [2]V, n: Num, order: std.lang.AtomicOrder) Error![2]V {
         const at = try b.slotAddr(try b.slotFor(16, .@"16"));
-        // Two loads that may not belong together: the first exchange fails then.
-        for (0..2) |k| try b.store(.i64, at, @intCast(8 * k), try b.add(.{ .op = .load, .ty = .i64, .a = p, .imm = @intCast(8 * k), .flags = .{ .@"volatile" = true } }));
+        if (b.watched) {
+            for (try b.load16(p, .monotonic), 0..) |w, k| try b.store(.i64, at, @intCast(8 * k), w);
+        } else {
+            // Two loads that may not belong together: the first exchange fails then.
+            for (0..2) |k| try b.store(.i64, at, @intCast(8 * k), try b.add(.{ .op = .load, .ty = .i64, .a = p, .imm = @intCast(8 * k), .flags = .{ .@"volatile" = true } }));
+        }
         const head = try b.newBlock();
         const end = try b.newBlock();
         try b.goto(head);
@@ -3153,7 +3383,7 @@ pub const Build = struct {
             .Max => try b.selWide(try b.wideLess(n.signed, old, x), x, old),
             .Min => try b.selWide(try b.wideLess(n.signed, old, x), old, x),
         };
-        const was = try b.cas16(p, old, new);
+        const was = try b.cas16(p, old, new, .{ order, failing(order) });
         for (was, 0..) |w, k| try b.store(.i64, at, @intCast(8 * k), w);
         try b.branch(try b.wideEq(.eq, was, old), end, head, 2);
         b.enter(end);
@@ -3169,14 +3399,20 @@ pub const Build = struct {
         if (try b.atomWide(ty)) {
             const to = try b.get1(d.lhs);
             const v = try b.pair(d.rhs);
-            if (b.cg.arch == .x86_64) {
-                _ = try b.rmw16(.Xchg, to, v, b.num(ty));
+            if (b.watched) {
+                _ = try b.atomWatched(.store, 16, to, &.{&v}, &.{order});
+            } else if (b.cg.arch == .x86_64) {
+                _ = try b.rmw16(.Xchg, to, v, b.num(ty), order);
             } else _ = try b.atomLibrary("__atomic_store_16", .void, &.{ .ptr_usize, .u128, .i32 }, &.{ &.{to}, &v, &.{try b.con(.i32, strongest)} });
             return;
         }
         const t = try b.atom(ty);
         const p = try b.get1(d.lhs);
         const x = try b.rebit(try b.get1(d.rhs), try b.one(ty), t);
+        if (b.watched) {
+            _ = try b.atomWatched(.store, t.size(), p, &.{&.{x}}, &.{order});
+            return;
+        }
         if (order == .seq_cst and (b.cg.arch == .x86_64 or b.cg.arch == .x86)) {
             _ = try b.add(.{ .op = .swap, .ty = t, .a = p, .c = x, .flags = .{ .ordered = true } });
             return;
@@ -3198,13 +3434,31 @@ pub const Build = struct {
         const ty = b.cg.typeOf(e.operand);
         try b.plainPointer(b.cg.typeOf(d.operand));
         if (!ty.hasRuntimeBits(b.cg.pt.zcu)) return b.set(i, &.{});
-        if (try b.atomWide(ty)) return b.set(i, &try b.rmw16(e.op(), try b.get1(d.operand), try b.pair(e.operand), b.num(ty)));
+        if (try b.atomWide(ty)) return b.set(i, &try b.rmw16(e.op(), try b.get1(d.operand), try b.pair(e.operand), b.num(ty), e.ordering()));
         const vt = try b.one(ty);
         const t = try b.atom(ty);
         const p = try b.get1(d.operand);
         const x = try b.get1(e.operand);
         const op = e.op();
         const flags: ir.Flags = .{ .ordered = strict(e.ordering()) };
+        if (b.watched) {
+            const n = b.num(ty);
+            const whole = !vt.isFloat() and !b.oddFloat(ty);
+            const what: ?Watched = switch (op) {
+                .Xchg => .exchange,
+                .And => if (whole) .fetch_and else null,
+                .Or => if (whole) .fetch_or else null,
+                .Xor => if (whole) .fetch_xor else null,
+                .Nand => if (whole and n.bits == t.bits()) .fetch_nand else null,
+                .Add, .Sub => if (whole and n.bits == t.bits()) .fetch_add else null,
+                .Max, .Min => null,
+            };
+            if (what) |w| {
+                const y = if (op == .Sub) try b.un(.neg, t, x) else try b.rebit(x, vt, t);
+                const was = (try b.atomWatched(w, t.size(), p, &.{&.{y}}, &.{e.ordering()}))[0];
+                return b.set(i, &.{try b.rebit(was, t, vt)});
+            }
+        }
         if (op == .Xchg) return b.set(i, &.{try b.rebit(try b.add(.{ .op = .swap, .ty = t, .a = p, .c = try b.rebit(x, vt, t), .flags = flags }), t, vt)});
         const n = b.num(ty);
         const lib = b.oddFloat(ty);
@@ -3214,7 +3468,10 @@ pub const Build = struct {
         }
         // Again until nobody was in between.
         const s = try b.slotFor(t.size(), .@"8");
-        try b.store(t, try b.slotAddr(s), 0, try b.add(.{ .op = .load, .ty = t, .a = p, .flags = .{ .@"volatile" = true, .ordered = b.inHalves(t) } }));
+        try b.store(t, try b.slotAddr(s), 0, if (b.watched)
+            (try b.atomWatched(.load, t.size(), p, &.{}, &.{.monotonic}))[0]
+        else
+            try b.add(.{ .op = .load, .ty = t, .a = p, .flags = .{ .@"volatile" = true, .ordered = b.inHalves(t) } }));
         const head = try b.newBlock();
         const end = try b.newBlock();
         try b.goto(head);
@@ -3235,7 +3492,11 @@ pub const Build = struct {
             .Max, .Min => if (lib) (try b.floatOp(if (op == .Max) .__fmaxh else .__fminh, ty, &.{ &.{o}, &.{x} }))[0] else try b.larger(op == .Max, vt, n.signed, o, x),
             .Xchg => unreachable,
         };
-        const was = try b.add(.{ .op = .cas, .ty = t, .a = p, .b = try b.rebit(new, vt, t), .c = old, .flags = flags });
+        const next = try b.rebit(new, vt, t);
+        const was = if (b.watched)
+            (try b.atomWatched(.compare_exchange_val, t.size(), p, &.{ &.{old}, &.{next} }, &.{ e.ordering(), failing(e.ordering()) }))[0]
+        else
+            try b.add(.{ .op = .cas, .ty = t, .a = p, .b = next, .c = old, .flags = flags });
         try b.store(t, try b.slotAddr(s), 0, was);
         try b.branch(try b.cmp(.eq, t, was, old), end, head, 2);
         b.enter(end);
@@ -3249,14 +3510,17 @@ pub const Build = struct {
         if (!ty.hasRuntimeBits(b.cg.pt.zcu)) return no("empty atomic");
         if (try b.atomWide(ty)) {
             const want = try b.pair(e.expected_value);
-            const was = try b.cas16(try b.get1(e.ptr), want, try b.pair(e.new_value));
+            const was = try b.cas16(try b.get1(e.ptr), want, try b.pair(e.new_value), .{ e.successOrder(), e.failureOrder() });
             return b.set(i, &.{ was[0], was[1], try b.wideEq(.ne, was, want) });
         }
         const vt = try b.one(ty);
         const t = try b.atom(ty);
         const want = try b.rebit(try b.get1(e.expected_value), vt, t);
         const new = try b.rebit(try b.get1(e.new_value), vt, t);
-        const was = try b.add(.{ .op = .cas, .ty = t, .a = try b.get1(e.ptr), .b = new, .c = want, .flags = .{ .ordered = strict(e.successOrder()) or strict(e.failureOrder()) } });
+        const was = if (b.watched)
+            (try b.atomWatched(.compare_exchange_val, t.size(), try b.get1(e.ptr), &.{ &.{want}, &.{new} }, &.{ e.successOrder(), e.failureOrder() }))[0]
+        else
+            try b.add(.{ .op = .cas, .ty = t, .a = try b.get1(e.ptr), .b = new, .c = want, .flags = .{ .ordered = strict(e.successOrder()) or strict(e.failureOrder()) } });
         const failed = try b.cmp(.ne, t, was, want);
         if (d.ty.optionalReprIsPayload(b.cg.pt.zcu)) return b.set(i, &.{try b.sel(t, failed, was, try b.con(t, 0))});
         try b.set(i, &.{ try b.rebit(was, t, vt), failed });
@@ -4330,8 +4594,12 @@ pub const Build = struct {
                 try b.plainPointer(pty);
                 const ty = pty.childType(zcu);
                 if (!ty.hasRuntimeBits(zcu)) return b.set(i, &.{});
-                if (try b.atomWide(ty)) return b.set(i, &try b.load16(try b.get1(data.atomic_load.ptr)));
+                if (try b.atomWide(ty)) return b.set(i, &try b.load16(try b.get1(data.atomic_load.ptr), data.atomic_load.order));
                 const t = try b.atom(ty);
+                if (b.watched) {
+                    const w = (try b.atomWatched(.load, t.size(), try b.get1(data.atomic_load.ptr), &.{}, &.{data.atomic_load.order}))[0];
+                    return b.set(i, &.{try b.rebit(w, t, try b.one(ty))});
+                }
                 const ordered = switch (data.atomic_load.order) {
                     .unordered, .monotonic => b.inHalves(t),
                     else => true,
@@ -4404,8 +4672,10 @@ pub const Build = struct {
                 const usual = h.true == .likely or h.false == .unlikely or h.false == .cold;
                 try b.branch(try b.get1(x.condition), t, e, if (rare) 1 else if (usual) 2 else 0);
                 b.enter(t);
+                if (h.then_cov == .poi) try b.point();
                 try b.body(x.then_body);
                 b.enter(e);
+                if (h.else_cov == .poi) try b.point();
                 try b.body(x.else_body);
                 b.done = true;
             },
@@ -4416,6 +4686,7 @@ pub const Build = struct {
                 const ok = try b.newBlock();
                 try b.branch(try b.cmp(.ne, e.t, e.v, try b.con(e.t, 0)), bad, ok, 1);
                 b.enter(bad);
+                try b.point();
                 try b.body(x.else_body);
                 b.enter(ok);
                 const ty = cg.typeOf(x.error_union);
@@ -4433,6 +4704,7 @@ pub const Build = struct {
                 const ok = try b.newBlock();
                 try b.branch(try b.cmp(.ne, et, e, try b.con(et, 0)), bad, ok, 1);
                 b.enter(bad);
+                try b.point();
                 try b.body(x.else_body);
                 b.enter(ok);
                 try b.set(i, &.{try b.plus(at, @intCast(codegen.errUnionPayloadOffset(p, zcu)))});

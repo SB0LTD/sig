@@ -1,0 +1,14 @@
+//! Module `opt` of `sig_cxx`: zpm's C++ front end knows the optimizer by that name, the rest of
+//! this compiler as `sig_opt`. A file belongs to one module only, so this one hands it on; the
+//! types are the same.
+
+const opt = @import("sig_opt");
+
+pub const ir = opt.ir;
+pub const cfg = opt.cfg;
+pub const cabi = opt.cabi;
+pub const select = opt.select;
+pub const mem2reg = opt.mem2reg;
+pub const simplify = opt.simplify;
+pub const testing = opt.testing;
+pub const optimize = opt.optimize;

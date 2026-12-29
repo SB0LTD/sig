@@ -13,7 +13,7 @@ const Zcu = @import("../Zcu.sig");
 
 /// Where the value is that a function keeps in its frame.
 pub const Guard = union(enum) {
-    /// At this offset from the thread pointer (`fs` on x86-64).
+    /// At this offset from the thread pointer (`fs` on x86-64, `gs` on 32-bit x86).
     thread: u12,
     /// In a variable of the C library or of compiler_rt.
     symbol: [:0]const u8,
@@ -21,7 +21,7 @@ pub const Guard = union(enum) {
 
 pub fn guard(target: *const std.Target) Guard {
     return switch (target.os.tag) {
-        .linux => if (target.cpu.arch == .x86_64 or target.abi.isAndroid()) .{ .thread = 0x28 } else .{ .symbol = "__stack_chk_guard" },
+        .linux => if (target.cpu.arch == .x86) .{ .thread = 0x14 } else if (target.cpu.arch == .x86_64 or (target.cpu.arch == .aarch64 and target.abi.isAndroid())) .{ .thread = 0x28 } else .{ .symbol = "__stack_chk_guard" },
         .openbsd => .{ .symbol = "__guard_local" },
         .windows => if (target.abi == .msvc) .{ .symbol = "__security_cookie" } else .{ .symbol = "__stack_chk_guard" },
         else => .{ .symbol = "__stack_chk_guard" },

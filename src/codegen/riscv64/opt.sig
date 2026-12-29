@@ -14,6 +14,7 @@ const Type = @import("../../Type.sig");
 const link = @import("../../link.sig");
 const floatAbi = @import("../../link/riscv.sig").floatAbi;
 const text = @import("asm.sig");
+const coverage = @import("../coverage.sig");
 
 const ir = opt.ir;
 const riscv = opt.riscv64;
@@ -42,8 +43,10 @@ pub const Code = struct {
     names: []const u8,
     frame: []const Frame = &.{},
     vars: []const Var = &.{},
+    /// Where the code behind each counting for `-ffuzz` is.
+    points: []const u32 = &.{},
 
-    pub const Reloc = struct { at: u32, kind: text.Kind, target: Target, off: i64 = 0, hi: u32 = 0 };
+    pub const Reloc = struct { at: u32, kind: text.Kind, target: Target, off: i64 = 0, hi: u32 = 0, count: bool = false };
     /// How to undo the stack frame, from `at` on.
     pub const Frame = struct { at: u32, op: riscv.Unwind.Op };
     /// What a debugger shows: a place in the frame, or a value that is known.
@@ -82,6 +85,7 @@ pub const Code = struct {
         gpa.free(c.names);
         gpa.free(c.frame);
         gpa.free(c.vars);
+        gpa.free(c.points);
         c.* = undefined;
     }
 
@@ -141,6 +145,7 @@ pub const Code = struct {
         const ef = lf.cast(.elf).?;
         const zo = ef.zigObjectPtr().?;
         const self = @backingInt(atom_index);
+        const first_point = pt.zcu.fuzz_points.items.len;
         try w.writeAll(c.bytes);
         // Names for the instructions with an upper half, which the lower halves refer to.
         const Label = struct { at: u32, sym: u32 };
@@ -189,7 +194,7 @@ pub const Code = struct {
             try zo.symbol(self).atom(ef).?.addReloc(gpa, .{
                 .offset = r.at,
                 .info = .{ .type = @intCast(@backingInt(kind)), .sym = @intCast(sym) },
-                .addend = if (low) 0 else r.off,
+                .addend = if (low) 0 else if (r.count) r.off + @as(i64, @intCast(first_point)) else r.off,
             }, zo);
         }
     }
@@ -359,7 +364,7 @@ pub const Abi = struct {
             return r;
         }
         var p: Parts = .{};
-        if (x.float != 0 and named and x.parts(b, ty, 0, &p) and p.n != 0 and (p.float[0] or (p.n == 2 and p.float[1]))) {
+        if (x.float != 0 and named and x.parts(b, ty, 0, &p) and p.n != 0 and (p.float[0] or (p.n == 2 and p.float[1]))) regs: {
             var floats: u8 = 0;
             for (p.float[0..p.n]) |f| floats += @intFromBool(f);
             const ints = @as(u8, @intCast(p.n)) - floats;
@@ -370,6 +375,13 @@ pub const Abi = struct {
                 if (same) for (fl.?.off[0..p.n], p.off[0..p.n]) |m, n| {
                     if (m != n) same = false;
                 };
+                var halves = false;
+                for (p.size[0..p.n], p.float[0..p.n]) |n, float| {
+                    if (float and n == 2 and !same) halves = true;
+                }
+                // Not one value but memory: its upper half is not ones. Only another language
+                // minds in which registers it goes.
+                if (halves and !c) break :regs;
                 for (p.off[0..p.n], p.size[0..p.n], p.float[0..p.n]) |off, n, float| {
                     if (float) {
                         // An f16 fills a register as an f32 whose upper half is ones: `Build` does
@@ -514,7 +526,7 @@ const Job = struct {
         var s: ir.Scratch = .{ .mem = mem };
         var f: ir.Func = undefined;
         var b = try front.start(cx, &s, &f, insts);
-        try checkAssembly(&f, b.syms[0..b.nsym], b.cc == .naked);
+        try checkAssembly(b.syms[0..b.nsym]);
         if (zcu.inliner) |*in| try in.run(&b, j.func.owner_nav, &s);
         if (!hasAtomics(cx.target)) try checkAtomics(&f);
         const abi = cx.arch.riscv64;
@@ -542,7 +554,7 @@ const Job = struct {
             gpa.free(texts);
         }
         for (syms, each_sym, each_call, texts) |x, *n, *m, *t| {
-            n.* = switch (reach(cx, x)) {
+            n.* = if (x == .name) 12 else switch (reach(cx, x)) {
                 .absolute, .relative, .thread_pair => 8,
                 .table, .thread => 12,
                 .thread_table => 16,
@@ -550,6 +562,7 @@ const Job = struct {
             m.* = 8;
             switch (x) {
                 .breakpoint => m.* = if (short) 2 else 4,
+                .count => m.* = 20,
                 .assembly => |a| {
                     t.* = try assemble(cx, a, short);
                     m.* = std.math.cast(u16, t.*.?.bytes.len) orelse return no("long inline assembly");
@@ -605,6 +618,7 @@ const Job = struct {
             .frame = cc != .naked and (!cx.mod.strip or !cx.mod.omit_frame_pointer),
             .varargs = zcu.typeToFunc(cx.fn_type).?.is_var_args,
             .naked = cc == .naked,
+            .probe = cx.mod.stack_check,
         }, &sink);
         front.why = "a far jump";
         var code = try finish(cx, &f, &sink, syms, texts);
@@ -715,7 +729,7 @@ fn describeVars(gpa: std.mem.Allocator, f: *const ir.Func, vars: []const front.B
 }
 
 /// Operands in registers that have a purpose of their own.
-fn checkAssembly(f: *const ir.Func, syms: []const front.Sym, naked: bool) Error!void {
+fn checkAssembly(syms: []const front.Sym) Error!void {
     for (syms) |x| if (x == .assembly) {
         // t0 is free unless values have to change places.
         var regs: usize = 0;
@@ -729,12 +743,6 @@ fn checkAssembly(f: *const ir.Func, syms: []const front.Sym, naked: bool) Error!
             }
         };
         if (t != 0 and regs != 1) return no("operand of inline assembly in t0 besides others");
-    };
-    if (naked) return;
-    for (f.insts[0..f.n], 0..) |*i, v| if (i.op == .call and i.aux != none and syms[i.aux] == .assembly) {
-        // The stack and frame pointer. What else has a purpose (gp, tp) is never read back from
-        // an older copy.
-        if (f.call(@intCast(v)).gp_clobber & ((1 << 2) | (1 << 8)) != 0) return no("inline assembly that changes sp or fp");
     };
 }
 
@@ -943,6 +951,8 @@ fn finish(cx: *const front.Ctx, f: *const ir.Func, p: *riscv.Code, syms: []const
 
     var o: Writer = .{ .gpa = gpa, .bytes = bytes[0..p.len], .small = cx.arch.riscv64.word == 4 };
     defer o.deinit();
+    var points: std.ArrayList(u32) = .empty;
+    defer points.deinit(gpa);
     for (refs[0..p.nr]) |r| {
         const sym = syms[r.m.aux];
         if (r.m.op == .sym) {
@@ -950,9 +960,11 @@ fn finish(cx: *const front.Ctx, f: *const ir.Func, p: *riscv.Code, syms: []const
                 .nav, .tls => |x| .{ .nav = x },
                 .uav => |x| .{ .uav = x },
                 .lazy => |x| .{ .lazy = .{ .kind = .const_data, .ty = x } },
-                .lazy_code, .name, .breakpoint, .assembly, .cas16 => return no("address of a library function"),
+                .name => |x| try o.name(x),
+                .lazy_code, .breakpoint, .assembly, .cas16, .count, .guard, .pause => return no("address of a library function"),
             };
-            try o.address(r.at, r.m.d, reach(cx, sym), to, r.m.imm);
+            // A variable of C's library may be in another file.
+            try o.address(r.at, r.m.d, if (sym == .name) .table else reach(cx, sym), to, r.m.imm);
             continue;
         }
         const last = r.m.op == .tail;
@@ -981,7 +993,16 @@ fn finish(cx: *const front.Ctx, f: *const ir.Func, p: *riscv.Code, syms: []const
                     },
                 }, x.off, r.at + x.hi);
             },
-            .uav, .lazy, .tls, .cas16 => return no("call of data"),
+            .count => {
+                // Its number is added when the function is written.
+                try o.address(r.at, t0, .relative, try o.name(coverage.counters_name), @intCast(points.items.len));
+                o.relocs.items[o.relocs.items.len - 2].count = true;
+                try o.put(r.at + 8, .{ .op = .lbu, .d = t1, .a = t0 });
+                try o.put(r.at + 12, .{ .op = .addi, .d = t1, .a = t1, .imm = 1 });
+                try o.put(r.at + 16, .{ .op = .sb, .b = t1, .a = t0 });
+                try points.append(gpa, r.at + 20);
+            },
+            .uav, .lazy, .tls, .cas16, .guard, .pause => return no("call of data"),
         }
     }
 
@@ -1003,7 +1024,9 @@ fn finish(cx: *const front.Ctx, f: *const ir.Func, p: *riscv.Code, syms: []const
     errdefer gpa.free(relocs);
     const names = try o.names.toOwnedSlice(gpa);
     errdefer gpa.free(names);
-    return .{ .bytes = own, .relocs = relocs, .names = names, .lines = try lines.toOwnedSlice(gpa) };
+    const counted = try points.toOwnedSlice(gpa);
+    errdefer gpa.free(counted);
+    return .{ .bytes = own, .relocs = relocs, .names = names, .points = counted, .lines = try lines.toOwnedSlice(gpa) };
 }
 
 /// Code the compiler makes from a type: the function that names the values of an enum. It takes

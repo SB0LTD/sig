@@ -33,7 +33,7 @@ const Text = struct {
         return t.m.print(fmt, args);
     }
     fn cfi(t: *Text, comptime fmt: []const u8, args: anytype) Error!void {
-        if (t.m.o.unwind_tables and t.m.format != .coff) try t.m.print(fmt, args);
+        if (t.m.hasCfi()) try t.m.print(fmt, args);
     }
     fn seh(t: *Text, comptime fmt: []const u8, args: anytype) Error!void {
         if (t.m.format == .coff) try t.m.print(fmt, args);

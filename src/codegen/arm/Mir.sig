@@ -32,8 +32,17 @@ pub const Kind = enum(u8) {
     /// The lower half of S + A in a `movw`, and the upper one in a `movt`.
     movw,
     movt,
+    /// The same of S + A - P.
+    movw_pc,
+    movt_pc,
+    /// The place of the symbol's address in the linker's table + A - P, in four bytes.
+    table,
     /// S + A - the thread pointer, in four bytes.
     tls,
+    /// The place of that distance in the linker's table + A - P, in four bytes.
+    tls_table,
+    /// The same for the pair of module and distance that `__tls_get_addr` takes.
+    tls_pair,
 };
 pub const Target = union(enum) {
     nav: InternPool.Nav.Index,
@@ -92,7 +101,7 @@ pub fn put(
             .nav => |x| try lf.navSymbol(x),
             .uav => |x| try lf.uavSymbol(pt, x.val, Type.fromInterned(x.orig_ty).ptrAlignment(pt.zcu)),
             .lazy => |x| try elf.lazySymbol(x),
-            .name => |x| try elf.externSymbol(.{ .name = x, .lib_name = null, .type = if (r.kind == .call) .FUNC else .NOTYPE }),
+            .name => |x| try elf.externSymbol(.{ .name = x, .lib_name = null, .type = if (r.kind == .call or r.kind == .jump) .FUNC else .NOTYPE }),
         };
         try elf.addAtomReloc(atom_id, start + r.at, symbol, r.addend, .{ .ARM = switch (r.kind) {
             .abs => .ABS32,
@@ -101,7 +110,12 @@ pub fn put(
             .jump => if (mir.thumb) .THM_JUMP24 else .JUMP24,
             .movw => if (mir.thumb) .THM_MOVW_ABS_NC else .MOVW_ABS_NC,
             .movt => if (mir.thumb) .THM_MOVT_ABS else .MOVT_ABS,
+            .movw_pc => if (mir.thumb) .THM_MOVW_PREL_NC else .MOVW_PREL_NC,
+            .movt_pc => if (mir.thumb) .THM_MOVT_PREL else .MOVT_PREL,
+            .table => .GOT_PREL,
             .tls => .TLS_LE32,
+            .tls_table => .TLS_IE32,
+            .tls_pair => .TLS_GD32,
         } });
     }
 }

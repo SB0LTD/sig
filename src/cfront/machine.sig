@@ -1,0 +1,315 @@
+//! What the front end has to know about a processor besides its calling convention: registers in
+//! fixed roles, and the few instructions that are written as text (the stack pointer, `alloca`,
+//! thread-local variables).
+
+const std = @import("std");
+const aro = @import("aro");
+const opt = @import("sig_opt");
+const sig_asm = @import("sig_asm");
+const cabi = opt.cabi;
+const ir = opt.ir;
+const Loc = ir.Loc;
+const none = ir.none;
+const Module = @import("Module.sig");
+const Error = Module.Error;
+const Model = aro.Attribute.Args.TlsModel;
+
+pub const Arch = sig_asm.Arch;
+
+/// Bytes of a pointer and of a general register.
+pub fn word(a: Arch) u32 {
+    return if (a.is64()) 8 else 4;
+}
+pub fn isX86(a: Arch) bool {
+    return a == .x86 or a == .x86_64;
+}
+pub fn isArm32(a: Arch) bool {
+    return a == .arm or a == .thumb;
+}
+pub fn isRiscV(a: Arch) bool {
+    return a == .riscv32 or a == .riscv64;
+}
+/// The registers of these can hold vectors.
+pub fn hasVectors(a: Arch) bool {
+    return a == .x86_64 or a == .aarch64 or a == .x86;
+}
+/// Integers in registers of 64 bits have the sign of their lower half above it.
+pub fn extends(a: Arch) bool {
+    return a == .riscv64 or a == .loongarch64;
+}
+
+/// The general register the blobs below take their operand in and leave their result in: the
+/// first one for arguments, on x86 eax.
+pub fn first(a: Arch) u8 {
+    return switch (a) {
+        .riscv64, .riscv32 => 10,
+        .loongarch64 => 4,
+        else => 0,
+    };
+}
+pub fn framePointer(a: Arch) u8 {
+    return switch (a) {
+        .x86_64, .x86 => 5,
+        .aarch64 => 29,
+        .arm => 11,
+        .thumb => 7,
+        .riscv64, .riscv32 => 8,
+        .loongarch64 => 22,
+    };
+}
+/// A register every function gives back. In functions that move the stack pointer it keeps the
+/// place their variables are at; the backends that ask for it here know no such functions.
+pub fn base(a: Arch) ?u8 {
+    return switch (a) {
+        .x86_64, .aarch64 => null,
+        .x86 => 6,
+        .arm, .thumb => 8,
+        .riscv64, .riscv32 => 9,
+        .loongarch64 => 23,
+    };
+}
+
+pub const Clobbers = struct { gp: u32, sse: u32 };
+/// The registers a call may change.
+pub fn clobbers(a: Arch, abi: cabi.Abi) Clobbers {
+    return switch (a) {
+        .x86_64 => if (abi == .win64) .{ .gp = 0x0f07, .sse = 0x003f } else .{ .gp = 0x0fc7, .sse = 0xffff },
+        .aarch64 => .{ .gp = 0x4007_ffff, .sse = 0xffff_00ff },
+        .x86 => .{ .gp = 7, .sse = 0xff },
+        .arm, .thumb => .{ .gp = 0x500f, .sse = 0x00ff },
+        .riscv64, .riscv32 => .{ .gp = 0xf003_fce2, .sse = 0xf003_fcff },
+        .loongarch64 => .{ .gp = 0x001f_fff2, .sse = 0x00ff_ffff },
+    };
+}
+/// The registers a function must give back.
+pub fn saved(a: Arch) Clobbers {
+    return switch (a) {
+        .x86_64 => .{ .gp = 0xf008, .sse = 0 },
+        .aarch64 => .{ .gp = 0x1ff8_0000, .sse = 0x0000_ff00 },
+        .x86 => .{ .gp = 0xc8, .sse = 0 },
+        .arm, .thumb => .{ .gp = 0x0ff0, .sse = 0xff00 },
+        .riscv64, .riscv32 => .{ .gp = 0x0ffc_0200, .sse = 0x0ffc_0300 },
+        .loongarch64 => .{ .gp = 0xff80_0000, .sse = 0xff00_0000 },
+    };
+}
+
+/// The stack pointer from the first register.
+pub fn setStack(a: Arch) []const u8 {
+    return switch (a) {
+        .x86_64 => "\tmovq %rax, %rsp\n",
+        .x86 => "\tmovl %eax, %esp\n",
+        .aarch64 => "\tmov sp, x0\n",
+        .arm, .thumb => "\tmov sp, r0\n",
+        .riscv64, .riscv32 => "\tmv sp, a0\n",
+        .loongarch64 => "\tmove $sp, $a0\n",
+    };
+}
+pub fn getStack(a: Arch) []const u8 {
+    return switch (a) {
+        .x86_64 => "\tmovq %rsp, %rax\n",
+        .x86 => "\tmovl %esp, %eax\n",
+        .aarch64 => "\tmov x0, sp\n",
+        .arm, .thumb => "\tmov r0, sp\n",
+        .riscv64, .riscv32 => "\tmv a0, sp\n",
+        .loongarch64 => "\tmove $a0, $sp\n",
+    };
+}
+/// The stack pointer as the function had it at its beginning, from `base`. The printers look for
+/// this text: what follows is the function's end.
+pub fn endStack(a: Arch) []const u8 {
+    return switch (a) {
+        .x86_64, .aarch64 => "",
+        .x86 => "\tmovl %esi, %esp\n",
+        .arm, .thumb => "\tmov sp, r8\n",
+        .riscv64, .riscv32 => "\tmv sp, s1\n",
+        .loongarch64 => "\tmove $sp, $s0\n",
+    };
+}
+/// As many bytes as the first register says, a multiple of 16. The arguments of later calls lie
+/// below, so the memory starts above them: `@OUT@` is their size, which is known only when the
+/// function is written.
+pub fn allocate(a: Arch, windows: bool) []const u8 {
+    return switch (a) {
+        // Every page in order: Windows gives the stack out that way, and elsewhere a guard page may be there.
+        .x86_64 => "1:\tcmpq $4096, %rax\n\tjb 2f\n\tsubq $4096, %rsp\n\torq $0, (%rsp)\n\tsubq $4096, %rax\n\tjmp 1b\n2:\tsubq %rax, %rsp\n\tleaq @OUT@(%rsp), %rax\n",
+        .x86 => "1:\tcmpl $4096, %eax\n\tjb 2f\n\tsubl $4096, %esp\n\torl $0, (%esp)\n\tsubl $4096, %eax\n\tjmp 1b\n2:\tsubl %eax, %esp\n\tleal @OUT@(%esp), %eax\n",
+        .aarch64 => if (windows)
+            "1:\tcmp x0, #4096\n\tb.lo 2f\n\tsub sp, sp, #4096\n\tldr xzr, [sp]\n\tsub x0, x0, #4096\n\tb 1b\n2:\tsub sp, sp, x0\n\tadd x0, sp, #@OUT@\n"
+        else
+            "\tsub sp, sp, x0\n\tadd x0, sp, #@OUT@\n",
+        .arm, .thumb => "\tsub sp, sp, r0\n\tadd r0, sp, #@OUT@\n",
+        .riscv64, .riscv32 => "\tsub sp, sp, a0\n\taddi a0, sp, @OUT@\n",
+        .loongarch64 => "\tsub.d $sp, $sp, $a0\n\taddi.d $a0, $sp, @OUT@\n",
+    };
+}
+pub fn breakpoint(a: Arch) []const u8 {
+    return switch (a) {
+        .x86_64, .x86 => "\tint3\n",
+        .aarch64 => "\tbrk #0xf000\n",
+        .arm, .thumb => "\tbkpt #0\n",
+        .riscv64, .riscv32 => "\tebreak\n",
+        .loongarch64 => "\tbreak 0\n",
+    };
+}
+
+// Thread-local variables.
+
+pub const Tls = struct {
+    text: []const u8,
+    /// Registers it changes besides the first one, which gets the address.
+    changed: Clobbers = .{ .gp = 0, .sse = 0 },
+};
+
+/// The address of the thread-local `name` (quoted where needed).
+pub fn threadLocal(m: *Module, name: []const u8, model: Model) Error!Tls {
+    const all = clobbers(m.arch, m.abi);
+    const dynamic = model == .@"global-dynamic" or model == .@"local-dynamic";
+    switch (m.format) {
+        .macho => return .{ .changed = all, .text = if (m.arch == .x86_64)
+            try m.fmtText("\tmovq {s}@TLVP(%rip), %rdi\n\tcall *(%rdi)\n", .{name})
+        else
+            try m.fmtText("\tadrp x0, {s}@TLVPPAGE\n\tldr x0, [x0, {s}@TLVPPAGEOFF]\n\tldr x1, [x0]\n\tblr x1\n", .{ name, name }) },
+        .coff => return .{ .changed = .{ .gp = 2, .sse = 0 }, .text = switch (m.arch) {
+            .x86_64 => try m.fmtText("\tmovl _tls_index(%rip), %ecx\n\tmovq %gs:88, %rax\n\tmovq (%rax,%rcx,8), %rax\n\tleaq {s}@SECREL32(%rax), %rax\n", .{name}),
+            .x86 => try m.fmtText("\tmovl __tls_index, %ecx\n\tmovl %fs:44, %eax\n\tmovl (%eax,%ecx,4), %eax\n\tleal {s}@SECREL32(%eax), %eax\n", .{name}),
+            .aarch64 => try m.fmtText("\tadrp x1, _tls_index\n\tldr w1, [x1, :lo12:_tls_index]\n\tldr x0, [x18, #88]\n\tldr x0, [x0, x1, lsl #3]\n\tadd x0, x0, :secrel_hi12:{s}\n\tadd x0, x0, :secrel_lo12:{s}\n", .{ name, name }),
+            else => return error.Unsupported,
+        } },
+        .elf => {},
+    }
+    const local = model == .@"local-exec";
+    const one: Clobbers = .{ .gp = @as(u32, 1) << @intCast(first(m.arch) + 1), .sse = 0 };
+    switch (m.arch) {
+        .x86_64 => {
+            if (local) return .{ .text = try m.fmtText("\tmovq %fs:0, %rax\n\tleaq {s}@TPOFF(%rax), %rax\n", .{name}) };
+            if (!dynamic) return .{ .text = try m.fmtText("\tmovq %fs:0, %rax\n\taddq {s}@GOTTPOFF(%rip), %rax\n", .{name}) };
+            // The prefixes make room for what the linker may put here instead.
+            return .{ .changed = all, .text = try m.fmtText("\t.byte 0x66\n\tleaq {s}@TLSGD(%rip), %rdi\n\t.byte 0x66, 0x66, 0x48\n\tcall __tls_get_addr@PLT\n", .{name}) };
+        },
+        .x86 => {
+            if (local) return .{ .text = try m.fmtText("\tmovl %gs:0, %eax\n\tleal {s}@NTPOFF(%eax), %eax\n", .{name}) };
+            if (!dynamic and !m.o.pic and !m.o.pie) return .{ .text = try m.fmtText("\tmovl %gs:0, %eax\n\taddl {s}@INDNTPOFF, %eax\n", .{name}) };
+            const table = "\tcall 1f\n1:\tpopl %ecx\n\taddl $_GLOBAL_OFFSET_TABLE_+(.-1b), %ecx\n";
+            if (!dynamic) return .{ .changed = one, .text = try m.fmtText(table ++ "\tmovl %gs:0, %eax\n\taddl {s}@GOTNTPOFF(%ecx), %eax\n", .{name}) };
+            return .{ .changed = all, .text = try m.fmtText(table ++ "\tleal {s}@TLSGD(%ecx), %eax\n\tcall *___tls_get_addr@GOT(%ecx)\n", .{name}) };
+        },
+        .aarch64 => {
+            if (local) return .{ .text = try m.fmtText("\tmrs x0, tpidr_el0\n\tadd x0, x0, :tprel_hi12:{s}, lsl #12\n\tadd x0, x0, :tprel_lo12_nc:{s}\n", .{ name, name }) };
+            if (!dynamic) return .{ .changed = one, .text = try m.fmtText("\tmrs x0, tpidr_el0\n\tadrp x1, :gottprel:{s}\n\tldr x1, [x1, :gottprel_lo12:{s}]\n\tadd x0, x0, x1\n", .{ name, name }) };
+            return .{ .changed = all, .text = try m.fmtText("\tadrp x0, :tlsdesc:{s}\n\tldr x1, [x0, :tlsdesc_lo12:{s}]\n\tadd x0, x0, :tlsdesc_lo12:{s}\n\t.tlsdesccall {s}\n\tblr x1\n\tmrs x1, tpidr_el0\n\tadd x0, x0, x1\n", .{ name, name, name, name }) };
+        },
+        .riscv64, .riscv32 => {
+            if (local) return .{ .text = try m.fmtText("\tlui a0, %tprel_hi({s})\n\tadd a0, a0, tp, %tprel_add({s})\n\taddi a0, a0, %tprel_lo({s})\n", .{ name, name, name }) };
+            if (!dynamic) return .{ .text = try m.fmtText("\tla.tls.ie a0, {s}\n\tadd a0, a0, tp\n", .{name}) };
+            return .{ .changed = all, .text = try m.fmtText("\tla.tls.gd a0, {s}\n\tcall __tls_get_addr@plt\n", .{name}) };
+        },
+        .loongarch64 => {
+            if (local) return .{ .text = try m.fmtText("\tla.tls.le $a0, {s}\n\tadd.d $a0, $a0, $tp\n", .{name}) };
+            if (!dynamic) return .{ .text = try m.fmtText("\tla.tls.ie $a0, {s}\n\tadd.d $a0, $a0, $tp\n", .{name}) };
+            return .{ .changed = all, .text = try m.fmtText("\tla.tls.gd $a0, {s}\n\tcall36 __tls_get_addr\n", .{name}) };
+        },
+        .arm, .thumb => {
+            // Where the program counter is when an instruction reads it.
+            const ahead: u32 = if (m.arch == .thumb) 4 else 8;
+            if (dynamic) return .{
+                .changed = all,
+                .text = try m.fmtText("\tldr r0, 1f\n2:\tadd r0, r0, pc\n\tbl __tls_get_addr\n\tb 3f\n\t.p2align 2\n1:\t.word {s}(TLSGD)+(.-2b-{d})\n3:\n", .{ name, ahead }),
+            };
+            const thread = if (m.arm.thread_register) "\tmrc p15, 0, r0, c13, c0, 3\n" else "\tbl __aeabi_read_tp\n";
+            const changed: Clobbers = .{ .gp = 2 | (1 << 12) | (1 << 14), .sse = 0 };
+            if (local) return .{ .changed = changed, .text = try m.fmtText("{s}\tldr r1, 1f\n\tadd r0, r0, r1\n\tb 2f\n\t.p2align 2\n1:\t.word {s}(TPOFF)\n2:\n", .{ thread, name }) };
+            return .{
+                .changed = changed,
+                .text = try m.fmtText("{s}\tldr r1, 1f\n3:\tadd r1, r1, pc\n\tldr r1, [r1]\n\tadd r0, r0, r1\n\tb 2f\n\t.p2align 2\n1:\t.word {s}(GOTTPOFF)+(.-3b-{d})\n2:\n", .{ thread, name, ahead }),
+            };
+        },
+    }
+}
+
+// What the library does for integers of 64 bits where registers have 32.
+
+pub fn halvesOf(m: *Module) Error!ir.Halves {
+    const T = ir.Halves.Helper;
+    const c = clobbers(m.arch, m.abi);
+    const S = struct {
+        fn helper(x: *Module, name: []const u8, args: [6]u32, back: [2]u32, stack: u32) Error!T {
+            return .{ .sym = try x.library(name), .args = args, .ret = back, .stack = stack };
+        }
+    };
+    const nothing = [2]u32{ none, none };
+    if (m.arch == .x86) {
+        const four = [6]u32{ Loc.stack(0), Loc.stack(4), Loc.stack(8), Loc.stack(12), none, none };
+        const back = [2]u32{ Loc.gp(0), Loc.gp(2) };
+        // What several threads change goes through cmpxchg8b.
+        return .{
+            .pack = true,
+            .ret_hi = Loc.gp(2),
+            .gp_clobber = c.gp,
+            .sse_clobber = c.sse,
+            .udiv = try S.helper(m, "__udivdi3", four, back, 16),
+            .sdiv = try S.helper(m, "__divdi3", four, back, 16),
+            .urem = try S.helper(m, "__umoddi3", four, back, 16),
+            .srem = try S.helper(m, "__moddi3", four, back, 16),
+            .from_f32 = try S.helper(m, "__fixsfdi", four, back, 16),
+            .from_f64 = try S.helper(m, "__fixdfdi", four, back, 16),
+        };
+    }
+    if (isArm32(m.arch)) {
+        const four = [6]u32{ Loc.gp(0), Loc.gp(1), Loc.gp(2), Loc.gp(3), none, none };
+        // An address, a value at an even register, how strong.
+        const value = [6]u32{ Loc.gp(0), Loc.gp(2), Loc.gp(3), Loc.stack(0), none, none };
+        const low = [2]u32{ Loc.gp(0), Loc.gp(1) };
+        const high = [2]u32{ Loc.gp(2), Loc.gp(3) };
+        return .{
+            .pack = m.arm.fpu != .none,
+            .gp_clobber = c.gp,
+            .sse_clobber = if (m.arm.fpu == .none) 0 else c.sse,
+            .udiv = try S.helper(m, "__aeabi_uldivmod", four, low, 0),
+            .sdiv = try S.helper(m, "__aeabi_ldivmod", four, low, 0),
+            .urem = try S.helper(m, "__aeabi_uldivmod", four, high, 0),
+            .srem = try S.helper(m, "__aeabi_ldivmod", four, high, 0),
+            .from_f32 = try S.helper(m, "__aeabi_f2lz", four, low, 0),
+            .from_f64 = try S.helper(m, "__aeabi_d2lz", four, low, 0),
+            .load = try S.helper(m, "__atomic_load_8", four, low, 0),
+            .store = try S.helper(m, "__atomic_store_8", value, nothing, 8),
+            .swap = try S.helper(m, "__atomic_exchange_8", value, low, 8),
+            .fetchadd = try S.helper(m, "__atomic_fetch_add_8", value, low, 8),
+            .cas = try S.helper(m, "__atomic_compare_exchange_8", .{ Loc.gp(0), Loc.gp(1), Loc.gp(2), Loc.gp(3), Loc.stack(0), Loc.stack(4) }, nothing, 8),
+        };
+    }
+    var six: [6]u32 = undefined;
+    for (&six, 0..) |*l, i| l.* = Loc.gp(@intCast(10 + i));
+    var float = six;
+    float[0] = Loc.sse(10);
+    const back = [2]u32{ Loc.gp(10), Loc.gp(11) };
+    return .{
+        .gp_clobber = c.gp,
+        .sse_clobber = c.sse,
+        .udiv = try S.helper(m, "__udivdi3", six, back, 0),
+        .sdiv = try S.helper(m, "__divdi3", six, back, 0),
+        .urem = try S.helper(m, "__umoddi3", six, back, 0),
+        .srem = try S.helper(m, "__moddi3", six, back, 0),
+        .from_f32 = try S.helper(m, "__fixsfdi", float, back, 0),
+        .from_f64 = try S.helper(m, "__fixdfdi", float, back, 0),
+        .load = try S.helper(m, "__atomic_load_8", six, back, 0),
+        .store = try S.helper(m, "__atomic_store_8", six, nothing, 0),
+        .swap = try S.helper(m, "__atomic_exchange_8", six, back, 0),
+        .fetchadd = try S.helper(m, "__atomic_fetch_add_8", six, back, 0),
+        .cas = try S.helper(m, "__atomic_compare_exchange_8", six, nothing, 0),
+    };
+}
+
+test "roles do not collide" {
+    for (std.enums.values(Arch)) |a| {
+        const abi: cabi.Abi = if (a == .x86_64) .sysv else .aapcs64;
+        const c = clobbers(a, abi);
+        const s = saved(a);
+        try std.testing.expectEqual(@as(u32, 0), c.gp & s.gp);
+        try std.testing.expectEqual(@as(u32, 0), c.sse & s.sse);
+        try std.testing.expect((c.gp >> @intCast(first(a))) & 1 != 0);
+        if (base(a)) |b| {
+            try std.testing.expect((s.gp >> @intCast(b)) & 1 != 0);
+            try std.testing.expect(b != framePointer(a));
+        }
+    }
+}

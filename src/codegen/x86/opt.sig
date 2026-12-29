@@ -23,6 +23,7 @@ const as = x86.as;
 const Loc = ir.Loc;
 const Ty = ir.Ty;
 const none = ir.none;
+const stack_protector = @import("../stack_protector.sig");
 const no = front.no;
 const Error = front.Error;
 
@@ -48,6 +49,8 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
         .arch = .x86,
         .tail = x86.tail,
         .registers = &registers,
+        // A register that calls keep: a function that never fails passes it on for nothing.
+        .trace = .{ .loc = Loc.gp(as.esi) },
         // C aligns nothing but vectors and `f128` to more than 4 bytes there, and the latter only
         // on some systems, see `convention`.
         .va_list = .{ .kind = .pointer, .max_align = if (wideArgs(&mod.resolved_target.result)) 16 else 4 },
@@ -70,7 +73,8 @@ pub fn generate(pt: Zcu.PerThread, func_index: InternPool.Index, air: *const Air
         front.why = "a processor without SSE2";
         return null;
     }
-    const cx = context(pt, mod, func.ty, air.*, liveness);
+    var cx = context(pt, mod, func.ty, air.*, liveness);
+    cx.func = &func;
     var out: ?Mir = null;
     return if (try front.drive(&cx, &func, Job{ .cx = &cx, .func = &func, .out = &out })) out.? else null;
 }
@@ -512,7 +516,7 @@ fn reach(cx: *const front.Ctx, x: front.Sym) as.How {
             if (pic and e.visibility == .default and e.relocation == .any) return .got;
         },
         // The function may be in a shared library.
-        .name => if (pic) return .got,
+        .name => |name| if (pic or (cx.target.ofmt == .elf and stack_protector.isVariable(name))) return .got,
         else => {},
     }
     return if (pic) .relative else .absolute;
@@ -542,6 +546,15 @@ const Sink = struct {
         try s.code.position(m.loc);
         if (m.op == .call_sym) switch (s.syms[m.aux]) {
             .breakpoint => return s.code.bytes(&.{0xcc}), // int3
+            .guard => switch (stack_protector.guard(s.cx.target)) {
+                // mov eax, gs:[offset]
+                .thread => |offset| {
+                    var x = [6]u8{ 0x65, 0xa1, 0, 0, 0, 0 };
+                    std.mem.writeInt(u32, x[2..6], offset, .little);
+                    return s.code.bytes(&x);
+                },
+                .symbol => return s.refuse("a guard value"), // the front end loads it
+            },
             .assembly => |a| {
                 s.assembly(a) catch |e| return switch (e) {
                     error.OutOfMemory => s.refuse("memory for inline assembly"),
@@ -728,7 +741,7 @@ fn finish(cx: *const front.Ctx, places: []const ir.Place, owner: InternPool.Nav.
             .name => |name| x.target = .{ .name = try gpa.dupe(u8, name) },
             .lazy => |ty| x.target = .{ .lazy = .{ .kind = .const_data, .ty = ty } },
             .lazy_code => |ty| x.target = .{ .lazy = .{ .kind = .code, .ty = ty } },
-            .breakpoint, .assembly, .cas16 => return no("address of an instruction"),
+            .breakpoint, .assembly, .cas16, .count, .guard, .pause => return no("address of an instruction"),
         } else switch (s.more.items[r.sym - s.syms.len]) {
             .raw => |name| x.target = .{ .raw = try gpa.dupe(u8, name) },
             .own => |o| {
