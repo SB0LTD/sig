@@ -63,7 +63,15 @@ pub const Code = struct {
         lazy: link.File.LazySymbol,
         name: struct { at: u32, len: u32 },
     };
-    pub const Line = struct { at: u32, line: u32, column: u32 };
+    /// Where the source goes on, or an inlined function begins or ends.
+    pub const Line = struct {
+        at: u32,
+        what: union(enum) {
+            stmt: struct { line: u32, column: u32 },
+            enter: InternPool.Index,
+            leave,
+        },
+    };
 
     pub fn deinit(c: *Code, gpa: std.mem.Allocator) void {
         gpa.free(c.bytes);
@@ -518,7 +526,7 @@ const Job = struct {
             .naked = cc == .naked,
         }, &sink);
         front.why = "a far jump";
-        var code = try finish(cx, &sink, syms, texts);
+        var code = try finish(cx, &f, &sink, syms, texts);
         errdefer code.deinit(gpa);
         try describeFrame(gpa, &sink, &code);
         try describeVars(gpa, &f, b.vars[0..b.nvar], &code);
@@ -746,7 +754,26 @@ const Writer = struct {
     }
 };
 
-fn finish(cx: *const front.Ctx, p: *riscv.Code, syms: []const front.Sym, texts: []const ?text.Code) Error!Code {
+/// Into and out of inlined functions, from `scope` to `to`. One may be entered again and again: the
+/// optimizer mixes its code with other code.
+fn goScope(gpa: std.mem.Allocator, f: *const ir.Func, lines: *std.ArrayList(Code.Line), at: u32, scope: *u32, to: u32) Error!void {
+    while (scope.* != to) {
+        const next = f.nextScope(scope.*, to);
+        if (next > scope.*) {
+            const x = f.scopes[next - 1];
+            // The place of the call is the last line of the caller.
+            try lines.append(gpa, .{ .at = at, .what = stmt(f, x.loc) });
+            try lines.append(gpa, .{ .at = at, .what = .{ .enter = @fromBackingInt(@intCast(x.func)) } });
+        } else try lines.append(gpa, .{ .at = at, .what = .leave });
+        scope.* = next;
+    }
+}
+fn stmt(f: *const ir.Func, loc: u32) @FieldType(Code.Line, "what") {
+    const x = f.places[loc - 1];
+    return .{ .stmt = .{ .line = x.line, .column = x.column } };
+}
+
+fn finish(cx: *const front.Ctx, f: *const ir.Func, p: *riscv.Code, syms: []const front.Sym, texts: []const ?text.Code) Error!Code {
     const gpa = cx.gpa;
     // As much as it can be.
     var most: usize = 0;
@@ -814,10 +841,13 @@ fn finish(cx: *const front.Ctx, p: *riscv.Code, syms: []const front.Sym, texts: 
     defer lines.deinit(gpa);
     if (!cx.mod.strip) {
         var last: u32 = 0;
+        var scope: u32 = 0;
         for (p.m[0..p.n], p.at[0..p.n]) |m, at| if (m.loc != last and m.loc != 0) {
             last = m.loc;
-            try lines.append(gpa, .{ .at = at, .line = (last >> 12) - 1, .column = last & 4095 });
+            try goScope(gpa, f, &lines, at, &scope, f.places[last - 1].scope);
+            try lines.append(gpa, .{ .at = at, .what = stmt(f, last) });
         };
+        try goScope(gpa, f, &lines, p.len, &scope, 0);
     }
     const own = try gpa.dupe(u8, o.bytes);
     errdefer gpa.free(own);
