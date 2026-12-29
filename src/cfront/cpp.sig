@@ -549,10 +549,10 @@ const Lines = struct {
     /// For debug.sig.
     fn place(ctx: *anyopaque, loc: u32) cxx.module.Error!?cxx.debug.Place {
         const x: *Lines = @ptrCast(@alignCast(ctx));
-        const at = x.find(loc) catch {
+        const at = (x.find(loc) catch {
             x.no_memory = true;
             return error.NoSpace;
-        } orelse return null;
+        }) orelse return null;
         const n = x.c.fileNumber(at.file) catch {
             x.no_memory = true;
             return error.NoSpace;
