@@ -200,7 +200,7 @@ test "move wide" {
     var v = zero;
     v.absolute = 0x1122_3344_5566_7788;
     // movk x0, #0x5566, lsl #16
-    try expectEqual(@as(u32, 0xf2a00000 | 0x5566 << 5), try testApply(.MOVW_UABS_G1_NC, 0xf2a00000, v));
+    try expectEqual(@as(u32, 0xf2a00000 | (0x5566 << 5)), try testApply(.MOVW_UABS_G1_NC, 0xf2a00000, v));
     try std.testing.expectError(error.Overflow, testApply(.MOVW_UABS_G1, 0xd2a00000, v));
     v.absolute = -2;
     // movz x0, #0 becomes movn x0, #1
