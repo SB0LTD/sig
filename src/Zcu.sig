@@ -5023,7 +5023,7 @@ pub fn callconvSupported(zcu: *Zcu, cc: std.lang.CallingConvention) union(enum) 
         .stage2_riscv64 => {
             dev.check(.riscv64_backend);
             break :ok switch (cc) {
-                .riscv64_lp64 => |opts| opts.incoming_stack_alignment == null,
+                .riscv64_lp64, .riscv32_ilp32 => |opts| opts.incoming_stack_alignment == null,
                 .naked => true,
                 else => false,
             };

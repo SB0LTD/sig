@@ -762,6 +762,7 @@ pub fn generate(
     const func = zcu.funcInfo(func_index);
     const fn_type = Type.fromInterned(func.ty);
     const mod = zcu.navFileScope(func.owner_nav).mod.?;
+    if (mod.resolved_target.result.cpu.arch != .riscv64) return zcu.codegenFail(func.owner_nav, only64, .{});
 
     var branch_stack: std.ArrayList(Branch) = .empty;
     defer {
@@ -858,6 +859,8 @@ pub fn generate(
     return mir;
 }
 
+const only64 = "32-bit RISC-V without LLVM needs a compiler with zpm's optimizer, and SIG_OPTIMIZER not 'off'";
+
 fn optimizes(zcu: *const Zcu) bool {
     const x = zcu.comp.environ_map.get("SIG_OPTIMIZER") orelse return true;
     return !std.mem.eql(u8, x, "off");
@@ -876,6 +879,7 @@ pub fn generateLazy(
     const comp = bin_file.comp;
     const gpa = comp.gpa;
     const mod = comp.root_mod;
+    if (mod.resolved_target.result.cpu.arch != .riscv64) return pt.zcu.codegenFailType(lazy_sym.ty, only64, .{});
 
     var function: Func = .{
         .gpa = gpa,

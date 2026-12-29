@@ -82,6 +82,8 @@ pub const Ctx = struct {
         /// f32 and f64 in registers of their own. Without them they are bits like the other
         /// floats, and the library computes with them.
         float: bool = true,
+        /// The same for f64 alone, where the processor only has registers for f32.
+        double: bool = true,
         /// Loads and stores of floats at any address. Without it those that may be at none of the
         /// multiples of 4 are done with integers.
         loose_float: bool = true,
@@ -355,7 +357,8 @@ fn speaks(cg: *const Ctx, cc: std.lang.CallingConvention.Tag) bool {
         .naked => cg.registers != null,
         .x86_64_sysv, .x86_64_win => cg.arch == .x86_64,
         .aarch64_aapcs, .aarch64_aapcs_darwin, .aarch64_aapcs_win => cg.arch == .aarch64,
-        .riscv64_lp64 => cg.arch == .riscv64,
+        .riscv64_lp64 => cg.arch == .riscv64 and cg.target.ptrBitWidth() == 64,
+        .riscv32_ilp32 => cg.arch == .riscv64 and cg.target.ptrBitWidth() == 32,
         .arm_aapcs, .arm_aapcs_vfp => cg.arch == .arm,
         // An ordinary function to a microcontroller: the processor itself saves registers.
         .arm_interrupt => cg.arch == .arm and cg.target.cpu.has(.arm, .mclass),
@@ -438,7 +441,7 @@ pub const Inliner = struct {
         (switch (target.cpu.arch) {
             .x86_64 => X86.summarize(pt, func_index, air, liveness, x),
             .aarch64 => Arm.summarize(pt, func_index, air, liveness, x),
-            .riscv64 => Riscv.summarize(pt, func_index, air, liveness, x),
+            .riscv32, .riscv64 => Riscv.summarize(pt, func_index, air, liveness, x),
             .arm, .thumb => Arm32.summarize(pt, func_index, air, liveness, x),
             .x86 => X86_32.summarize(pt, func_index, air, liveness, x),
             .bpfel => Bpf.summarize(pt, func_index, air, liveness, x),
@@ -847,7 +850,7 @@ pub const Build = struct {
             },
             .float => return switch (ty.floatBits(b.cg.target)) {
                 32 => out.add(off, if (b.cg.can.float) .f32 else .i32),
-                64 => out.add(off, if (b.cg.can.float) .f64 else .i64),
+                64 => out.add(off, if (b.cg.can.float and b.cg.can.double) .f64 else .i64),
                 // Bits that only the library computes with.
                 16 => out.add(off, .i16),
                 80 => out.add(off, .i64) and out.add(off + 8, .i16),
@@ -901,7 +904,7 @@ pub const Build = struct {
     fn oddFloat(b: *Build, ty: Type) bool {
         if (!ty.isRuntimeFloat()) return false;
         const n = ty.floatBits(b.cg.target);
-        return (n != 32 and n != 64) or !b.cg.can.float;
+        return (n != 32 and n != 64) or !b.cg.can.float or (n == 64 and !b.cg.can.double);
     }
     /// An integer of more than 128 bits: in memory, and the library computes with it.
     fn big(b: *Build, ty: Type) bool {
@@ -934,7 +937,7 @@ pub const Build = struct {
             .int => if (child.intInfo(zcu).bits == child.abiSize(zcu) * 8) Ty.int(@intCast(@min(child.abiSize(zcu), 16))) else .void,
             .float => switch (child.floatBits(b.cg.target)) {
                 32 => if (b.cg.can.float) .f32 else .void,
-                64 => if (b.cg.can.float) .f64 else .void,
+                64 => if (b.cg.can.float and b.cg.can.double) .f64 else .void,
                 else => .void,
             },
             else => .void,
@@ -1408,7 +1411,7 @@ pub const Build = struct {
         const c = switch (b.cg.arch) {
             .x86_64 => |x| x.library(locs[0..vals.len]),
             .aarch64 => Arm.library(locs[0..vals.len]),
-            .riscv64 => Riscv.library(locs[0..vals.len]),
+            .riscv64 => Riscv.library(b.cg.target, locs[0..vals.len]),
             .arm => Arm32.library(locs[0..vals.len]),
             .x86 => X86_32.library(b.cg.target, locs[0..vals.len]),
             .bpf => Bpf.library(locs[0..vals.len]),
@@ -1483,8 +1486,8 @@ pub const Build = struct {
             else => return no("tag name"),
         };
         const r = try b.emitCall(.auto, id, none, &.{x}, &locs, 0, &.{
-            .{ .loc = out[0], .off = 0, .ty = .i64 },
-            .{ .loc = out[1], .off = 8, .ty = .i64 },
+            .{ .loc = out[0], .off = 0, .ty = b.ptr },
+            .{ .loc = out[1], .off = b.ptr.size(), .ty = b.ptr },
         });
         try b.set(i, &r);
     }
@@ -2118,7 +2121,7 @@ pub const Build = struct {
         if (m.by_ref) p = try b.load(b.ptr, p, 0);
         const x = try b.read(pty, p, 0, false);
         if (!narrow) return b.set(i, x);
-        if (b.oddFloat(ty)) return b.set(i, try b.floatResize(ty, pty, x));
+        if (b.oddFloat(ty) or b.oddFloat(pty)) return b.set(i, try b.floatResize(ty, pty, x));
         try b.set(i, &.{try b.conv(.fptrunc, try b.one(ty), .f64, x[0])});
     }
 

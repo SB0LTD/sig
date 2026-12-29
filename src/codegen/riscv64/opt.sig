@@ -1,4 +1,4 @@
-//! RISC-V, 64 bits, without LLVM, in every mode of optimization: the machine code of zpm's
+//! RISC-V, 64 and 32 bits, without LLVM, in every mode of optimization: the machine code of zpm's
 //! optimizer (`sig_opt`) and where its addresses go. The translation to the optimizer's form is
 //! ../opt.sig; inline assembly is asm.sig.
 
@@ -12,6 +12,7 @@ const InternPool = @import("../../InternPool.sig");
 const Module = @import("../../Module.sig");
 const Type = @import("../../Type.sig");
 const link = @import("../../link.sig");
+const floatAbi = @import("../../link/riscv.sig").floatAbi;
 const text = @import("asm.sig");
 
 const ir = opt.ir;
@@ -27,8 +28,9 @@ const a0 = 10;
 const t0 = 5;
 const t1 = 6;
 const tp = 4;
-/// Keeps the address of the error return trace between functions.
+/// Keeps the address of the error return trace between functions; with sixteen registers s1 does.
 const s11 = 27;
+const s1 = 9;
 
 /// What a function becomes; part of `Mir`.
 pub const Code = struct {
@@ -195,7 +197,13 @@ pub const Code = struct {
 
 fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air: Air, liveness: Air.Liveness) front.Ctx {
     const target = &mod.resolved_target.result;
-    const float = hasFloat(target);
+    const cpu = &target.cpu;
+    const abi: Abi = .of(target);
+    const few = cpu.has(.riscv, .e);
+    // Where a float has the registers of a convention without floats, a processor of 32 bits
+    // needs two for an f64: such programs compute with the library.
+    const float = cpu.has(.riscv, .f) and (abi.word == 8 or abi.float >= 4);
+    const double = cpu.has(.riscv, .d) and (abi.word == 8 or abi.float >= 8);
     return .{
         .gpa = pt.zcu.gpa,
         .pt = pt,
@@ -205,26 +213,24 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
         .target = target,
         .fn_type = .fromInterned(func_ty),
         // What takes the Zbb extension is a few more instructions without it.
-        .can = .{ .vec = false, .round = float, .fma = float, .sqrt = float, .float = float, .clz = true, .ctz = true, .popcnt = true },
-        .arch = .{ .riscv64 = .{ .hard = target.abi.float() != .soft } },
-        .registers = &registers,
-        .va_list = .{ .kind = .pointer },
+        .can = .{ .vec = false, .round = float, .fma = float, .sqrt = float, .float = float, .double = double, .clz = true, .ctz = true, .popcnt = true },
+        .arch = .{ .riscv64 = abi },
+        .registers = if (few) &few_registers else &registers,
+        .va_list = .{ .kind = .pointer, .max_align = if (abi.word == 8) 16 else if (few) 4 else 8 },
         // As zpm wants it: the return address, which the epilogue reads again.
         .tail = ir.Loc.gp(as.ra),
-        .trace = .{ .loc = ir.Loc.gp(s11) },
+        .trace = .{ .loc = ir.Loc.gp(if (few) s1 else s11) },
         .vars = mod.optimize_mode == .debug and !mod.strip,
     };
 }
-fn hasFloat(target: *const std.Target) bool {
-    return target.cpu.has(.riscv, .f) and target.cpu.has(.riscv, .d);
-}
-/// What no function can be made without, or null.
+/// What makes any function impossible, or null.
 fn missing(target: *const std.Target) ?[]const u8 {
-    if (target.cpu.has(.riscv, .f) and !target.cpu.has(.riscv, .d)) return "processors with F and without D";
-    if (target.abi.float() == .hard64 and !hasFloat(target)) return "the lp64d convention without the extension D";
-    if (target.abi.float() == .hard32) return "the lp64f convention";
-    if (target.cpu.has(.riscv, .e)) return "the extension E";
+    if (target.cpu.has(.riscv, .e) and target.cpu.has(.riscv, .d)) return "the extensions E and D together are";
+    if (target.cpu.arch.endian() != .little) return "big-endian memory is";
     return null;
+}
+fn hasAtomics(target: *const std.Target) bool {
+    return target.cpu.has(.riscv, .a) or (target.cpu.has(.riscv, .zaamo) and target.cpu.has(.riscv, .zalrsc));
 }
 
 /// The function's code. There is no other way: what cannot be translated is an error.
@@ -251,10 +257,41 @@ pub fn summarize(pt: Zcu.PerThread, func_index: InternPool.Index, air: Air, live
     return job.run(&cx);
 }
 
-/// The calling conventions lp64 and lp64d of the psABI. The compiler's own convention is the same.
+/// The calling conventions lp64, lp64f, lp64d, lp64e, ilp32, ilp32f, ilp32d and ilp32e of the
+/// psABI. The compiler's own convention is the same.
 pub const Abi = struct {
-    /// Floats travel in registers of their own.
-    hard: bool,
+    /// Bytes of a general register.
+    word: u8,
+    /// Sixteen registers: six arguments.
+    few: bool,
+    /// Floats of up to so many bytes travel in registers of their own.
+    float: u8,
+    /// The float registers are not wider than that: what calls keep, they keep whole.
+    keeps: bool,
+
+    fn of(target: *const std.Target) Abi {
+        const float: u8 = switch (floatAbi(target)) {
+            .soft => 0,
+            .single => 4,
+            .double, .quad => 8,
+        };
+        return .{
+            .word = if (target.ptrBitWidth() == 32) 4 else 8,
+            .few = target.cpu.has(.riscv, .e),
+            .float = float,
+            .keeps = float == 8 or (float == 4 and !target.cpu.has(.riscv, .d)),
+        };
+    }
+    fn args(x: Abi) u8 {
+        return if (x.few) 6 else 8;
+    }
+    /// What the stack pointer is a multiple of.
+    fn stackAlign(x: Abi) u32 {
+        return if (x.few) x.word else 16;
+    }
+    fn wordTy(x: Abi) Ty {
+        return if (x.word == 4) .i32 else .i64;
+    }
 
     const State = struct {
         gp: u8 = 0,
@@ -268,8 +305,8 @@ pub const Abi = struct {
         size: [2]u32 = undefined,
         float: [2]bool = undefined,
 
-        fn add(x: *Parts, off: u64, size: u64, float: bool) bool {
-            if (x.n == 2 or size > 8) return false;
+        fn add(x: *Parts, off: u64, size: u64, most: u8, float: bool) bool {
+            if (x.n == 2 or size > most) return false;
             x.off[x.n] = @intCast(off);
             x.size[x.n] = @intCast(size);
             x.float[x.n] = float;
@@ -284,7 +321,7 @@ pub const Abi = struct {
         var s: State = .{};
         const ret: Type = .fromInterned(info.return_type);
         if (!ret.isNoReturn(zcu) and ret.hasRuntimeBits(zcu)) {
-            if (b.tySize(ret) > 16) {
+            if (b.tySize(ret) > 2 * x.word) {
                 out.ret = .{ .memory = .{ .in = ir.Loc.gp(a0) } };
                 s.gp = 1;
             } else {
@@ -298,16 +335,16 @@ pub const Abi = struct {
             if (ty.hasRuntimeBits(zcu)) o.* = try x.place(b, ty, &s, true, c);
         }
         if (info.is_var_args) out.va = .{
-            .stack = 64,
+            .stack = @as(u32, x.args()) * x.word,
             .named = s.stack,
-            .gp = .{ .regs = &.{ 10, 11, 12, 13, 14, 15, 16, 17 }, .used = s.gp },
+            .gp = .{ .regs = (&[_]u8{ 10, 11, 12, 13, 14, 15, 16, 17 })[0..x.args()], .used = s.gp },
             .home = .prologue,
         };
         for (more, out.args[types.len..][0..more.len]) |ty, *o| {
             if (ty.hasRuntimeBits(zcu)) o.* = try x.place(b, ty, &s, false, c);
         }
-        out.stack = std.mem.alignForward(u32, s.stack, 16);
-        out.stack_align = 16;
+        out.stack = std.mem.alignForward(u32, s.stack, x.stackAlign());
+        out.stack_align = x.stackAlign();
     }
 
     /// `named`: not a variable argument. `c`: another language's compiler has to agree.
@@ -316,17 +353,17 @@ pub const Abi = struct {
         const zcu = b.cg.pt.zcu;
         if (c and ty.zigTypeTag(zcu) == .vector) return no("a vector in a function of the C convention");
         const size = b.tySize(ty);
-        if (size > 16) {
+        if (size > 2 * x.word) {
             r.by_ref = true;
-            try words(s, &r.pieces, 8, 8, named);
+            try x.words(s, &r.pieces, x.word, x.word, false, named);
             return r;
         }
         var p: Parts = .{};
-        if (x.hard and named and x.parts(b, ty, 0, &p) and p.n != 0 and (p.float[0] or (p.n == 2 and p.float[1]))) {
+        if (x.float != 0 and named and x.parts(b, ty, 0, &p) and p.n != 0 and (p.float[0] or (p.n == 2 and p.float[1]))) {
             var floats: u8 = 0;
             for (p.float[0..p.n]) |f| floats += @intFromBool(f);
             const ints = @as(u8, @intCast(p.n)) - floats;
-            if (s.fp + floats <= 8 and s.gp + ints <= 8) {
+            if (s.fp + floats <= 8 and s.gp + ints <= x.args()) {
                 // Whether the parts are those of `Build.flat`, so that each is a value already.
                 const fl = b.flat(ty);
                 var same = fl != null and fl.?.n == p.n;
@@ -341,7 +378,7 @@ pub const Abi = struct {
                         try r.pieces.add(ir.Loc.sse(a0 + s.fp), off, if (n == 8) .f64 else .f32);
                         s.fp += 1;
                     } else {
-                        const t: Ty = if (same) .i64 else Ty.int(@intCast(n));
+                        const t: Ty = if (same) x.wordTy() else Ty.int(@intCast(n));
                         if (t == .void) return no("argument of an odd size");
                         try r.pieces.add(ir.Loc.gp(a0 + s.gp), off, t);
                         s.gp += 1;
@@ -350,23 +387,37 @@ pub const Abi = struct {
                 return r;
             }
         }
-        try words(s, &r.pieces, size, b.tyAlign(ty).toByteUnits().?, named);
+        // A number of 64 bits stays one where both halves of it are next to each other.
+        const whole = x.word == 4 and size > 4 and if (b.flat(ty)) |fl| fl.n == 1 else false;
+        try x.words(s, &r.pieces, size, b.tyAlign(ty).toByteUnits().?, whole, named);
         return r;
     }
     /// General registers, then the stack.
-    fn words(s: *State, r: *front.Pieces, size: u64, al: u64, named: bool) Error!void {
-        // Only variable arguments of 16 bytes begin at an even register.
-        if (!named and al >= 16) s.gp = std.mem.alignForward(u8, s.gp, 2);
+    fn words(x: Abi, s: *State, r: *front.Pieces, size: u64, al: u64, whole: bool, named: bool) Error!void {
+        // ilp32e aligns nothing to more than 4 bytes.
+        const two = al >= 2 * x.word and !(x.few and x.word == 4);
+        // Only variable arguments of two words begin at an even register.
+        if (!named and two) s.gp = std.mem.alignForward(u8, s.gp, 2);
+        if (s.gp >= x.args() and two) s.stack = std.mem.alignForward(u32, s.stack, 2 * x.word);
+        if (whole and s.gp + 2 <= x.args()) {
+            try r.add(ir.Loc.gp(a0 + s.gp), 0, .i64);
+            s.gp += 2;
+            return;
+        }
+        if (whole and s.gp >= x.args()) {
+            try r.add(ir.Loc.stack(s.stack), 0, .i64);
+            s.stack += 8;
+            return;
+        }
         var off: u64 = 0;
-        while (off < size) : (off += 8) {
-            if (s.gp < 8) {
-                try r.add(ir.Loc.gp(a0 + s.gp), off, .i64);
+        while (off < size) : (off += x.word) {
+            if (s.gp < x.args()) {
+                try r.add(ir.Loc.gp(a0 + s.gp), off, x.wordTy());
                 s.gp += 1;
                 continue;
             }
-            if (off == 0 and al >= 16) s.stack = std.mem.alignForward(u32, s.stack, 16);
-            try r.add(ir.Loc.stack(s.stack), off, .i64);
-            s.stack += 8;
+            try r.add(ir.Loc.stack(s.stack), off, x.wordTy());
+            s.stack += x.word;
         }
     }
     /// Whether `ty` has at most two parts.
@@ -376,14 +427,14 @@ pub const Abi = struct {
         const size = b.tySize(ty);
         switch (ty.zigTypeTag(zcu)) {
             .float => return switch (ty.floatBits(b.cg.target)) {
-                16, 32, 64 => out.add(off, size, true),
+                16, 32, 64 => out.add(off, size, x.float, true),
                 else => false,
             },
-            .bool, .int, .@"enum", .error_set => return out.add(off, size, false),
-            .pointer => return !ty.isSlice(zcu) and out.add(off, size, false),
+            .bool, .int, .@"enum", .error_set => return out.add(off, size, x.word, false),
+            .pointer => return !ty.isSlice(zcu) and out.add(off, size, x.word, false),
             .optional => return ty.optionalReprIsPayload(zcu) and x.parts(b, ty.optionalChild(zcu), off, out),
             .@"struct" => {
-                if (ty.containerLayout(zcu) == .@"bitpack") return out.add(off, size, false);
+                if (ty.containerLayout(zcu) == .@"bitpack") return out.add(off, size, x.word, false);
                 for (0..ty.structFieldCount(zcu)) |i| {
                     if (ty.structFieldIsComptime(i, zcu)) continue;
                     if (!x.parts(b, ty.fieldType(i, zcu), off + ty.structFieldOffset(i, zcu), out)) return false;
@@ -403,16 +454,18 @@ pub const Abi = struct {
     }
 
     pub fn clobbers(x: Abi) front.Clobbers {
-        // ra, t0-t6, a0-a7; ft0-ft11, fa0-fa7. Without a convention for them no float is kept.
-        return .{ .gp = 0xf003_fce2, .sse = if (x.hard) 0xf003_fcff else 0xffff_ffff };
+        // ra, t0-t6, a0-a7; ft0-ft11, fa0-fa7. Of a register wider than the convention's floats
+        // calls keep only the lower half, and without a convention for them no float at all.
+        return .{ .gp = if (x.few) 0xfce2 else 0xf003_fce2, .sse = if (x.keeps) 0xf003_fcff else 0xffff_ffff };
     }
 };
 
-pub fn library(locs: []u32) front.Library {
+pub fn library(target: *const std.Target, locs: []u32) front.Library {
     for (locs, 0..) |*l, i| l.* = ir.Loc.gp(@intCast(a0 + i));
-    return .{ .cc = .riscv64_lp64, .first = a0, .second = a0 + 1, .stack = 0 };
+    return .{ .cc = if (target.ptrBitWidth() == 32) .riscv32_ilp32 else .riscv64_lp64, .first = a0, .second = a0 + 1, .stack = 0 };
 }
-/// Where a function that names enum values takes the value and gives back the slice.
+/// Where a function that names enum values takes the value, always of 64 bits, and gives back the
+/// slice.
 pub fn nameRegs(in: *[1]u32) [2]u32 {
     in[0] = ir.Loc.gp(a0);
     return .{ ir.Loc.gp(a0), ir.Loc.gp(a0 + 1) };
@@ -425,6 +478,17 @@ const registers: front.AsmRegisters = .{
     .memory = true,
     .saves = true,
 };
+const few_registers: front.AsmRegisters = .{
+    .find = &findOfFew,
+    .gp = &.{ 15, 14, 13, 12, 11, 10 },
+    .sse = registers.sse,
+    .memory = true,
+    .saves = true,
+};
+fn findOfFew(name: []const u8) ?u32 {
+    const g = text.register(name) orelse return null;
+    return if (g >= 16 and g < as.vec) null else find(name);
+}
 fn find(name: []const u8) ?u32 {
     const g = text.register(name) orelse return null;
     return if (g < as.vec) ir.Loc.gp(g) else ir.Loc.sse(g - as.vec);
@@ -450,8 +514,18 @@ const Job = struct {
         var b = try front.start(cx, &s, &f, insts);
         try checkAssembly(&f, b.syms[0..b.nsym], b.cc == .naked);
         if (zcu.inliner) |*in| try in.run(&b, j.func.owner_nav, &s);
+        if (!hasAtomics(cx.target)) try checkAtomics(&f);
+        const abi = cx.arch.riscv64;
+        const halves: ir.Halves = if (abi.word == 4) try halvesOf(&b, abi) else .{};
+        if (abi.word == 4) f.halves = &halves;
+        const lib: ?riscv.Lib = if (cpu.has(.riscv, .m)) null else try libOf(&b, abi);
         front.why = "optimization";
-        try opt.optimize(&f, &s, .{});
+        try opt.optimize(&f, &s, .{ .bytes = 0 });
+        if (abi.word == 4) {
+            front.why = "a number of 64 bits on a processor of 32";
+            try opt.split64.run(&f, &s);
+            try opt.split64.simple(&f, &s);
+        }
 
         const syms = b.syms[0..b.nsym];
         const short = cpu.has(.riscv, .c);
@@ -512,9 +586,14 @@ const Job = struct {
         for (0..cx.mod.patchable_function_entry) |_| try sink.inst(.{ .op = .addi, .wide = true });
         const cc = cx.fn_type.fnCallingConvention(zcu);
         try riscv.generate(&f, &s, .{
-            .saved_sse = if (cx.arch.riscv64.hard) 0x0ffc_0300 else 0,
+            .rv32 = abi.word == 4,
+            .e = abi.few,
+            .stack_align = abi.stackAlign(),
+            .lib = if (lib) |*x| x else null,
+            .saved_gp = if (abi.few) 1 << s1 else 0x0ffc_0200,
+            .saved_sse = if (abi.float != 0) 0x0ffc_0300 else 0,
             .m = cpu.has(.riscv, .m),
-            .a = cpu.has(.riscv, .a) or (cpu.has(.riscv, .zaamo) and cpu.has(.riscv, .zalrsc)),
+            .a = hasAtomics(cx.target),
             .f = cpu.has(.riscv, .f),
             .d = cpu.has(.riscv, .d),
             .zba = cpu.has(.riscv, .zba),
@@ -533,6 +612,69 @@ const Job = struct {
         j.out.* = code;
     }
 };
+
+/// What the library does for a processor of 32 bits with numbers of 64.
+fn halvesOf(b: *front.Build, abi: Abi) Error!ir.Halves {
+    const T = ir.Halves.Helper;
+    const S = struct {
+        b: *front.Build,
+        fn helper(x: @This(), name: []const u8, arg0: u32, back: bool) Error!T {
+            var h: T = .{ .sym = try x.b.number(.{ .name = name }) };
+            for (&h.args, 0..) |*l, i| l.* = ir.Loc.gp(@intCast(a0 + i));
+            h.args[0] = arg0;
+            if (back) h.ret = .{ ir.Loc.gp(a0), ir.Loc.gp(a0 + 1) };
+            return h;
+        }
+    };
+    const s: S = .{ .b = b };
+    const first = ir.Loc.gp(a0);
+    const float = ir.Loc.sse(a0);
+    const c = abi.clobbers();
+    return .{
+        .gp_clobber = c.gp,
+        .sse_clobber = c.sse,
+        .udiv = try s.helper("__udivdi3", first, true),
+        .sdiv = try s.helper("__divdi3", first, true),
+        .urem = try s.helper("__umoddi3", first, true),
+        .srem = try s.helper("__moddi3", first, true),
+        // `context` has no float that would be passed in general registers.
+        .from_f32 = if (abi.float >= 4) try s.helper("__fixsfdi", float, true) else .{},
+        .from_f64 = if (abi.float >= 8) try s.helper("__fixdfdi", float, true) else .{},
+        // In registers in the order of `ir.Halves`: named arguments need no even one.
+        .load = try s.helper("__atomic_load_8", first, true),
+        .store = try s.helper("__atomic_store_8", first, false),
+        .swap = try s.helper("__atomic_exchange_8", first, true),
+        .fetchadd = try s.helper("__atomic_fetch_add_8", first, true),
+        .cas = try s.helper("__atomic_compare_exchange_8", first, false),
+    };
+}
+/// What it does for a processor without M.
+fn libOf(b: *front.Build, abi: Abi) Error!riscv.Lib {
+    const S = struct {
+        fn two(build: *front.Build, small: []const u8, large: []const u8) Error![2]u32 {
+            return .{ try build.number(.{ .name = small }), try build.number(.{ .name = large }) };
+        }
+    };
+    const c = abi.clobbers();
+    return .{
+        .mul = try S.two(b, "__mulsi3", "__muldi3"),
+        .udiv = try S.two(b, "__udivsi3", "__udivdi3"),
+        .sdiv = try S.two(b, "__divsi3", "__divdi3"),
+        .urem = try S.two(b, "__umodsi3", "__umoddi3"),
+        .srem = try S.two(b, "__modsi3", "__moddi3"),
+        .twice = try b.number(.{ .name = if (abi.word == 4) "__muldi3" else "__multi3" }),
+        .gp_clobber = c.gp,
+        .sse_clobber = c.sse,
+    };
+}
+fn checkAtomics(f: *const ir.Func) Error!void {
+    for (f.insts[0..f.n]) |i| switch (i.op) {
+        .swap, .fetchadd, .cas => return no("an atomic change of memory without the extension A"),
+        // The library needs a lock for these.
+        .load, .store => if (f.ptr == .i32 and i.flags.ordered and (i.ty == .i64 or i.ty == .f64)) return no("an atomic number of 64 bits without the extension A"),
+        else => {},
+    };
+}
 
 fn describeFrame(gpa: std.mem.Allocator, sink: *const riscv.Code, code: *Code) Error!void {
     const list = try gpa.alloc(Code.Frame, sink.nu);
@@ -625,7 +767,7 @@ fn assemble(cx: *const front.Ctx, a: *const front.Assembly, short: bool) Error!t
                     else => return no("outputs of inline assembly"),
                 }, .b = g, .a = number(a.save_at), .imm = off };
                 nt += 1;
-            } else if (r.ty == .i32) {
+            } else if (r.ty == .i32 and cx.arch.riscv64.word == 8) {
                 // The optimizer keeps these sign-extended; the text need not.
                 tail[nt] = .{ .op = .addiw, .d = g, .a = g };
                 nt += 1;
@@ -638,6 +780,8 @@ fn assemble(cx: *const front.Ctx, a: *const front.Assembly, short: bool) Error!t
         .zba = cpu.has(.riscv, .zba),
         .zbb = cpu.has(.riscv, .zbb),
         .pic = cx.pt.zcu.comp.config.pic,
+        .rv32 = cx.arch.riscv64.word == 4,
+        .e = cx.arch.riscv64.few,
     }) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Unsupported => return no(text.why),
@@ -692,6 +836,8 @@ fn reach(cx: *const front.Ctx, sym: front.Sym) Reach {
 const Writer = struct {
     gpa: std.mem.Allocator,
     bytes: []u8,
+    /// Addresses have 32 bits.
+    small: bool,
     relocs: std.ArrayList(Code.Reloc) = .empty,
     names: std.ArrayList(u8) = .empty,
 
@@ -736,7 +882,7 @@ const Writer = struct {
             .table, .thread_table => {
                 const thread = how == .thread_table;
                 try o.put(at, .{ .op = .auipc, .d = d });
-                try o.put(at + 4, .{ .op = .ld, .d = d, .a = d });
+                try o.put(at + 4, .{ .op = if (o.small) .lw else .ld, .d = d, .a = d });
                 try o.reloc(at, if (thread) .tls_got_hi else .got_hi, to, 0, 0);
                 try o.reloc(at + 4, .pc_lo_i, to, 0, at);
                 if (thread) try o.put(at + 8, .{ .op = .add, .d = d, .a = d, .b = tp });
@@ -793,7 +939,7 @@ fn finish(cx: *const front.Ctx, f: *const ir.Func, p: *riscv.Code, syms: []const
     p.refs = refs;
     try p.finish();
 
-    var o: Writer = .{ .gpa = gpa, .bytes = bytes[0..p.len] };
+    var o: Writer = .{ .gpa = gpa, .bytes = bytes[0..p.len], .small = cx.arch.riscv64.word == 4 };
     defer o.deinit();
     for (refs[0..p.nr]) |r| {
         const sym = syms[r.m.aux];
@@ -897,7 +1043,17 @@ fn tagNames(pt: Zcu.PerThread, ty: Type) Error!Code {
     defer gpa.free(bytes);
     var refs: [1]riscv.Code.Ref = undefined;
     var p: riscv.Code = .{ .m = list, .at = at, .size = size, .labels = labels, .bytes = bytes, .refs = &refs, .short = target.cpu.has(.riscv, .c) };
-    var buf: [as.li_max]M = undefined;
+    const small = target.ptrBitWidth() == 32;
+    const S = struct {
+        fn li(code: *riscv.Code, d: u8, x: i64, narrow: bool) Error!void {
+            var buf: [as.li_max]M = undefined;
+            for (as.li(d, if (narrow) ir.signExtend(x, 32) else x, &buf)) |m0| {
+                var m = m0;
+                if (narrow) m.op = as.narrow(m.op).?; // lui and addiw
+                try code.inst(m);
+            }
+        }
+    };
     if (fields.len != 0) try p.inst(.{ .op = .sym, .d = t0, .aux = 0 });
     var off: i64 = 0;
     for (0..fields.len) |k| {
@@ -907,16 +1063,21 @@ fn tagNames(pt: Zcu.PerThread, ty: Type) Error!Code {
             else => return error.Unsupported,
         };
         const v = if (width >= 64) x else if (info.signedness == .signed) ir.signExtend(x, width) else ir.zeroExtend(x, width);
-        for (as.li(t1, v, &buf)) |m| try p.inst(m);
+        try S.li(&p, t1, v, small);
         try p.inst(.{ .op = .bne, .a = a0, .b = t1, .aux = @intCast(k) });
+        if (small and width > 32) {
+            // The upper half is in a1.
+            try S.li(&p, t1, v >> 32, small);
+            try p.inst(.{ .op = .bne, .a = a0 + 1, .b = t1, .aux = @intCast(k) });
+        }
         if (as.fits12(off)) {
             try p.inst(.{ .op = .addi, .d = a0, .a = t0, .imm = off });
         } else {
-            for (as.li(a0, off, &buf)) |m| try p.inst(m);
+            try S.li(&p, a0, off, small);
             try p.inst(.{ .op = .add, .d = a0, .a = a0, .b = t0 });
         }
         const len = fields.get(ip)[k].length(ip);
-        for (as.li(a0 + 1, len, &buf)) |m| try p.inst(m);
+        try S.li(&p, a0 + 1, len, small);
         try p.inst(.{ .op = .jalr, .a = as.ra });
         try p.label(@intCast(k));
         // The names stand in a row, each with a zero behind it.
@@ -926,7 +1087,7 @@ fn tagNames(pt: Zcu.PerThread, ty: Type) Error!Code {
     try p.inst(.{ .op = .jalr, .a = as.ra });
     try p.finish();
 
-    var o: Writer = .{ .gpa = gpa, .bytes = bytes[0..p.len] };
+    var o: Writer = .{ .gpa = gpa, .bytes = bytes[0..p.len], .small = small };
     defer o.deinit();
     for (refs[0..p.nr]) |r| try o.address(r.at, r.m.d, if (zcu.comp.config.pic) .relative else switch (mod.code_model) {
         .default, .small, .medlow => .absolute,

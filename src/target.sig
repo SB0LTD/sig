@@ -910,6 +910,8 @@ pub fn supportsTailCall(target: *const std.Target, backend: std.lang.CompilerBac
             return @import("codegen/llvm.sig").supportsTailCall(target);
         },
         .stage2_c => return true,
+        // codegen/riscv64/opt.sig
+        .stage2_riscv64 => return @import("Zcu.sig").have_optimizer,
         else => return false,
     }
 }
