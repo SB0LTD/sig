@@ -4804,7 +4804,7 @@ fn loadObject(
 
         section.parent_si = (try coff.objectSectionMapIndex(
             section.name,
-            .fromByteUnits(section.header.flags.ALIGN.toByteUnits() orelse 1),
+            .fromByteUnits(section.header.flags.ALIGN.toByteUnits() orelse default_section_align),
             .fromFlags(section.header.flags),
         )).symbol(coff);
     }
@@ -4817,7 +4817,7 @@ fn loadObject(
     for (sections) |*section| {
         if (section.parent_si == .null) continue;
 
-        const alignment: Alignment = .fromByteUnits(section.header.flags.ALIGN.toByteUnits() orelse 1);
+        const alignment: Alignment = .fromByteUnits(section.header.flags.ALIGN.toByteUnits() orelse default_section_align);
         const ni = try section.parent_si.node(coff).addFloatingChild(gpa, &coff.mf, .{
             .size = alignment.forward(section.header.size_of_raw_data),
             .alignment = alignment,
@@ -6072,6 +6072,8 @@ pub fn flush(
             ),
         };
 
+    if (!coff.isImage() and coff.hasCoffHeader()) coff.flushSectionAlignments();
+
     if (comp.emit_implib) |implib_file|
         coff.flushImplib(implib_file) catch |err|
             return comp.link_diags.fail("flushing implib '{s}' failed: {t}", .{ implib_file, err });
@@ -6084,6 +6086,30 @@ pub fn flush(
     if (coff.options.enable_link_snapshots)
         coff.dumpStderr() catch |err|
             return comp.link_diags.fail("dumping link snapshot failed: {t}", .{err});
+}
+
+/// A section of an object file without an alignment has this one.
+const default_section_align = 16;
+
+/// Tells the linker that reads this object file the strictest alignment within each section.
+fn flushSectionAlignments(coff: *Coff) void {
+    for (coff.section_table.values(), coff.sectionTableSlice()) |section, *header| {
+        var flags = coff.targetLoad(&header.flags);
+        const alignment = coff.contentAlignment(section.si.node(coff));
+        flags.ALIGN = .fromByteUnits(@intCast(@min(alignment.toByteUnits(), 8192)));
+        coff.targetStore(&header.flags, flags);
+    }
+}
+
+fn contentAlignment(coff: *Coff, parent_ni: MappedFile.Node.Index) Alignment {
+    var alignment: Alignment = .@"1";
+    var it = parent_ni.first(&coff.mf);
+    while (it.unwrap()) |ni| : (it = ni.next(&coff.mf)) alignment = alignment.max(switch (coff.getNode(ni)) {
+        // These are aligned to pages, whatever is in them.
+        .pseudo_section, .object_section => coff.contentAlignment(ni),
+        else => ni.alignment(&coff.mf),
+    });
+    return alignment;
 }
 
 /// Writes the `.reloc` section: where the image holds absolute addresses, for a loader that puts it
@@ -6423,6 +6449,8 @@ fn genUav(
                 )) {
                     return;
                 }
+                // Needed before with a smaller alignment.
+                try si.get(coff).ni.unwrap().?.realign(gpa, &coff.mf, .fromIp(uav_align));
                 si.deleteLocationRelocs(coff);
             },
         }

@@ -20,6 +20,8 @@ Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both
 - On Windows the compiler could stop with `INVALID_PARAMETER`, about once in 1000
   compilations, when several ran at once. Windows returns it for a valid call that opens
   a cache file. `std.Io` now repeats the call.
+- Windows programs could crash on processors without AVX when built with `-fno-lld`: object files did not
+  say how their constants must be aligned, and the linker took 1 byte.
 - The aarch64 backend read a field of an extern variable from the wrong address.
 - The aarch64 backend passed a struct that starts with an integer and goes on with floats, such as
   `{ i64, f64 }`, in the wrong registers. C functions got wrong values.

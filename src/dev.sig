@@ -190,6 +190,7 @@ pub const Env = enum {
                 .coff_linker,
                 .macho_linker,
                 .sb0_linker,
+                .build_import_lib,
                 => true,
                 else => Env.sema.supports(feature),
             },
