@@ -4070,9 +4070,9 @@ const TestImage = struct {
     file: []const u8,
 
     fn header(image: TestImage) []const u8 {
-        const at = read32(image.file, 0x3c);
-        assert(std.mem.eql(u8, image.file[at..][0..4], "PE\x00\x00"));
-        return image.file[at + 4 ..];
+        const signature_at = read32(image.file, 0x3c);
+        assert(std.mem.eql(u8, image.file[signature_at..][0..4], "PE\x00\x00"));
+        return image.file[signature_at + 4 ..];
     }
 
     fn optional(image: TestImage) []const u8 {
