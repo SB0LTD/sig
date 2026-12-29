@@ -43,6 +43,11 @@ pub const Ctx = struct {
     /// How `VaList` finds arguments that a function's type does not name; null: `@cVaArg` and the
     /// others are refused. For functions that take such arguments see `Conv.va`.
     va_list: ?VaList = null,
+    /// The register (`ir.Loc.gp`) in which the processor takes the target of an indirect tail call;
+    /// null: it has no tail calls.
+    tail: ?u32 = null,
+    /// Address spaces besides `generic` that are the same memory, reached the same way.
+    spaces: []const std.lang.AddressSpace = &.{},
     /// Where the address of the error return trace travels; null: programs with traces are refused.
     trace: ?Trace = null,
 
@@ -576,6 +581,8 @@ pub const Build = struct {
     trace: V = none,
     /// The register it goes back in.
     trace_back: u32 = none,
+    /// Bytes of this function's arguments on the stack.
+    stack_in: u32 = 0,
     /// The type of an address, and of `usize`.
     ptr: Ty,
 
@@ -1358,7 +1365,7 @@ pub const Build = struct {
         return b.among(try b.one(b.cg.typeOf(ref)), try b.get1(ref), xs);
     }
 
-    fn call(b: *Build, at: Air.Inst.Index, alone: bool) Error!void {
+    fn call(b: *Build, at: Air.Inst.Index, kind: enum { normal, alone, tail }) Error!void {
         const cg = b.cg;
         const zcu = cg.pt.zcu;
         const ip = &zcu.intern_pool;
@@ -1396,8 +1403,61 @@ pub const Build = struct {
             }
         }
         if (sym == none) target = try b.get1(c.callee);
-        if (try b.invoke(info, sym, target, types[0..c.args.len], vals[0..c.args.len], alone)) |r| return b.set(at, r);
+        if (kind == .tail) return b.jumpTo(info, sym, target, types[0..c.args.len], vals[0..c.args.len]);
+        if (try b.invoke(info, sym, target, types[0..c.args.len], vals[0..c.args.len], kind == .alone)) |r| return b.set(at, r);
         _ = try b.add(.{ .op = .unreach });
+        b.done = true;
+    }
+
+    /// Ends the function with a jump to another one, in place of a call and a return.
+    fn jumpTo(b: *Build, info: InternPool.Key.FuncType, sym: u32, target: V, types: []const Type, args: []const []const V) Error!void {
+        const zcu = b.cg.pt.zcu;
+        const last = b.cg.tail orelse return no("a call that must be a tail call");
+        if (info.is_var_args or b.va != null) return no("a tail call with variable arguments");
+        if (std.meta.activeTag(info.cc) != std.meta.activeTag(zcu.typeToFunc(b.cg.fn_type).?.cc)) return no("a tail call of another convention");
+        var cv: Conv = undefined;
+        try b.convention(info, &.{}, true, &cv);
+        if (cv.stack > b.stack_in) return no("a tail call with more arguments on the stack than its caller got");
+        var out: [160]V = undefined;
+        var locs: [160]u32 = undefined;
+        var n: usize = 0;
+        if (cv.ret == .memory) {
+            if (b.ret_ptr == none) return no("the result of a tail call");
+            out[0] = b.ret_ptr;
+            locs[0] = cv.ret.memory.in;
+            n = 1;
+        }
+        for (types, args, 0..) |ty, x, k| {
+            if (!ty.hasRuntimeBits(zcu)) continue;
+            const m = &(cv.args[k] orelse return no("argument place"));
+            const ps = &m.pieces;
+            if (n + ps.n + 2 > out.len) return no("many arguments");
+            if (m.by_ref) {
+                // This function's memory is gone by then; what it got itself is still there.
+                if (b.flat(ty) != null or b.f.insts[x[0]].op != .param) return no("an argument of a tail call in its caller's memory");
+                out[n] = x[0];
+            } else try b.split(ty, x, ps, out[n..], m.extend);
+            for (ps.p[0..ps.n], locs[n..][0..ps.n]) |p, *l| l.* = p.loc;
+            n += ps.n;
+        }
+        // In a register that calls keep it is there already.
+        if (cv.trace) |x| if (x.back and b.trace != none) {
+            out[n] = b.trace;
+            locs[n] = x.loc;
+            n += 1;
+        };
+        if (sym == none) {
+            out[n] = target;
+            locs[n] = last;
+            n += 1;
+        }
+        const at = try b.f.newExtra(@intCast(1 + 2 * n));
+        b.f.extra[at] = @intCast(n);
+        for (out[0..n], locs[0..n], 0..) |v, l, i| {
+            b.f.extra[at + 1 + 2 * i] = v;
+            b.f.extra[at + 2 + 2 * i] = l;
+        }
+        _ = try b.add(.{ .op = .ret, .aux = at, .info = sym, .imm = if (sym == none) 2 else 1 });
         b.done = true;
     }
 
@@ -1569,6 +1629,7 @@ pub const Build = struct {
         var cv: Conv = undefined;
         try b.convention(info, &.{}, false, &cv);
         b.ret = cv.ret;
+        b.stack_in = cv.stack;
         if (cv.ret == .memory) b.ret_ptr = try b.add(.{ .op = .param, .ty = b.ptr, .aux = cv.ret.memory.in });
         if (cv.trace) |x| {
             b.trace = try b.add(.{ .op = .param, .ty = b.ptr, .aux = x.loc });
@@ -3207,15 +3268,18 @@ pub const Build = struct {
             },
             else => |x| @backingInt(x),
         };
-        if (info.flags.address_space != .generic) return no("address space");
+        if (!b.isPlain(info.flags.address_space)) return no("address space");
         const child: Type = .fromInterned(info.child);
         if (!b.likeArray(try b.cg.pt.vectorType(.{ .len = info.packed_offset.host_size, .child = info.child }))) return no("packed pointer");
         return @intCast(k * child.abiSize(zcu));
     }
+    fn isPlain(b: *Build, space: std.lang.AddressSpace) bool {
+        return space == .generic or std.mem.findScalar(std.lang.AddressSpace, b.cg.spaces, space) != null;
+    }
     fn plainPointer(b: *Build, ty: Type) Error!void {
         const info = ty.ptrInfo(b.cg.pt.zcu);
         if (info.packed_offset.host_size != 0 or info.flags.vector_index != .none) return no("packed pointer");
-        if (info.flags.address_space != .generic) return no("address space");
+        if (!b.isPlain(info.flags.address_space)) return no("address space");
     }
 
     fn fieldPtr(b: *Build, i: Air.Inst.Index, to: Type, ref: Air.Inst.Ref, index: u32) Error!void {
@@ -3630,8 +3694,8 @@ pub const Build = struct {
                 _ = try b.add(.{ .op = .unreach });
                 b.done = true;
             },
-            .call, .call_never_tail => try b.call(i, false),
-            .call_never_inline => try b.call(i, true),
+            .call, .call_never_tail => try b.call(i, .normal),
+            .call_never_inline => try b.call(i, .alone),
             .clz => try b.countBits(i, .clz),
             .ctz => try b.countBits(i, .ctz),
             .popcount => try b.countBits(i, .popcnt),
@@ -4221,8 +4285,11 @@ pub const Build = struct {
             .c_va_arg => try b.vaArg(i, try b.get1(data.ty_op.operand), data.ty_op.ty),
             .c_va_copy => try b.set(i, try b.read(data.ty_op.ty, try b.get1(data.ty_op.operand), 0, false)),
             .c_va_end => try b.set(i, &.{}),
-            // The compiler guarantees that no stack is used, which takes more than a call and a return.
-            .call_always_tail => return no("a call that must be a tail call"),
+            .call_always_tail => try b.call(i, .tail),
+            .addrspace_cast => {
+                for ([_]Type{ data.ty_op.ty, cg.typeOf(data.ty_op.operand) }) |ty| if (!b.isPlain(ty.scalarType(zcu).ptrAddressSpace(zcu))) return no("address space");
+                try b.set(i, try b.get(data.ty_op.operand));
+            },
             else => return no(@tagName(tag)),
         }
     }

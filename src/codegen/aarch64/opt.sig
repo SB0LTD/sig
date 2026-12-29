@@ -34,6 +34,7 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
         .fn_type = .fromInterned(func_ty),
         .can = .{ .mul32 = true, .small = true, .round = true, .fma = true, .clz = true, .ctz = true, .popcnt = true, .half = true },
         .arch = .{ .aarch64 = abi },
+        .tail = ir.Loc.gp(30),
         .trace = .{ .loc = ir.Loc.gp(number(Select.trace_ra)) },
         .va_list = .{ .kind = if (mod.resolved_target.result.os.tag == .windows or mod.resolved_target.result.os.tag.isDarwin()) .pointer else .aapcs64 },
     };
@@ -223,12 +224,12 @@ fn finish(cx: *const front.Ctx, p: *arm64.Words, syms: []const front.Sym) Error!
     for (p.refs[0..p.nr]) |r| {
         const sym = syms[r.m.aux];
         const last = p.n - 1 - r.at;
-        if (r.m.op == .bl) {
+        if (r.m.op != .sym) {
             if (sym == .breakpoint) {
                 p.w[r.at] = 0xd43e_0000; // brk #0xf000
                 continue;
             }
-            p.w[r.at] = 0x9400_0000;
+            if (r.m.op == .bl) p.w[r.at] = 0x9400_0000 else p.w[r.at] = 0x1400_0000; // b
             const reloc: Mir.Reloc = .{ .label = last };
             switch (sym) {
                 .nav => |x| try navs.append(gpa, .{ .nav = x, .reloc = reloc }),
