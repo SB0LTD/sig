@@ -6065,7 +6065,7 @@ pub fn flush(
             ),
         };
 
-    if (!coff.isImage() and coff.hasCoffHeader()) coff.flushSectionAlignments();
+    if (coff.isImage()) coff.flushTlsAlignment() else if (coff.hasCoffHeader()) coff.flushSectionAlignments();
 
     if (comp.emit_implib) |raw_emit_path| {
         const implib_path = try comp.resolveEmitPathFlush(arena, .artifact, raw_emit_path);
@@ -6094,6 +6094,24 @@ fn flushSectionAlignments(coff: *Coff) void {
         flags.ALIGN = .fromByteUnits(@intCast(@min(alignment.toByteUnits(), 8192)));
         coff.targetStore(&header.flags, flags);
     }
+}
+
+/// Windows aligns the memory of a thread's variables as the TLS directory says.
+fn flushTlsAlignment(coff: *Coff) void {
+    const directory_si = coff.getDefinedGlobal("_tls_used").unwrap() orelse return;
+    const template_si = coff.pseudo_section_table.get(.@".tls") orelse return;
+    const sym = directory_si.get(coff);
+    const ni = sym.ni.unwrap() orelse return;
+    const alignment = coff.contentAlignment(template_si.node(coff)).toByteUnits();
+    const flags: std.coff.SectionHeader.Flags = .{ .ALIGN = .fromByteUnits(@intCast(@min(alignment, 8192))) };
+    const directory = ni.slice(&coff.mf)[@intCast(sym.rva - coff.computeNodeRva(ni))..];
+    // `Characteristics` is the last field of the directory.
+    const offset: usize = switch (coff.targetLoad(&coff.optionalHeaderStandardPtr().magic)) {
+        _ => unreachable,
+        .PE32 => 20,
+        .@"PE32+" => 36,
+    };
+    std.mem.writeInt(u32, directory[offset..][0..4], @bitCast(flags), coff.targetEndian());
 }
 
 fn contentAlignment(coff: *Coff, parent_ni: MappedFile.Node.Index) Alignment {

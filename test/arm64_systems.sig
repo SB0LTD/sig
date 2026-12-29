@@ -37,7 +37,22 @@ noinline fn far(x: u8) usize {
     std.mem.doNotOptimizeAway(&frame);
     return frame[0] + @intFromPtr(&frame) % 64;
 }
+noinline fn fill(frame: []u8, x: u8) void {
+    for (frame, 0..) |*byte, i| byte.* = x +% @as(u8, @truncate(i));
+}
+/// Without assembly, so that the optimizer compiles it.
+noinline fn pages(comptime count: usize, x: u8) usize {
+    var frame: [count * 4096 + 64]u8 = undefined;
+    fill(&frame, x);
+    var sum: usize = 0;
+    for (0..count + 1) |i| sum += frame[i * 4096 + i];
+    return sum;
+}
 test "large stack frames" {
+    try expectEqual(2 * 5 + 1, pages(1, 5));
+    try expectEqual(3 * 5 + 3, pages(2, 5));
+    try expectEqual(9 * 5 + 36, pages(8, 5));
+    try expectEqual(21 * 5 + 210, pages(20, 5));
     try expectEqual(9, far(9));
     try expectEqual(21 * 5, deep(20, 5));
 }

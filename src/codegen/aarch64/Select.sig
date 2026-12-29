@@ -1167,6 +1167,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         try call.finishReturn(isel);
 
                         try call.prepareCallee(isel);
+                        try call.softFloatReturn(isel, bits);
                         try isel.global_relocs.append(gpa, .{
                             .name = switch (air_tag) {
                                 else => unreachable,
@@ -1190,6 +1191,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             .reloc = .{ .label = @intCast(isel.instructions.items.len) },
                         });
                         try isel.emit(.bl(0));
+                        try call.softFloatParams(isel, bits, 2, .r0);
                         try call.finishCallee(isel);
 
                         try call.prepareParams(isel);
@@ -1609,6 +1611,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         try call.finishReturn(isel);
 
                         try call.prepareCallee(isel);
+                        try call.softFloatReturn(isel, bits);
                         try isel.global_relocs.append(gpa, .{
                             .name = switch (bits) {
                                 else => unreachable,
@@ -1621,6 +1624,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             .reloc = .{ .label = @intCast(isel.instructions.items.len) },
                         });
                         try isel.emit(.bl(0));
+                        try call.softFloatParams(isel, bits, 2, .r0);
                         try call.finishCallee(isel);
 
                         try call.prepareParams(isel);
@@ -2088,6 +2092,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         try call.finishReturn(isel);
 
                         try call.prepareCallee(isel);
+                        try call.softFloatReturn(isel, bits);
                         try isel.global_relocs.append(gpa, .{
                             .name = switch (bits) {
                                 else => unreachable,
@@ -2100,6 +2105,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             .reloc = .{ .label = @intCast(isel.instructions.items.len) },
                         });
                         try isel.emit(.bl(0));
+                        try call.softFloatParams(isel, bits, 2, .r0);
                         try call.finishCallee(isel);
 
                         try call.prepareParams(isel);
@@ -2339,6 +2345,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         switch (air_tag) {
                             else => unreachable,
                             .div_trunc, .div_trunc_optimized => {
+                                try call.softFloatReturn(isel, bits);
                                 try isel.global_relocs.append(gpa, .{
                                     .name = switch (bits) {
                                         else => unreachable,
@@ -2351,8 +2358,10 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                                     .reloc = .{ .label = @intCast(isel.instructions.items.len) },
                                 });
                                 try isel.emit(.bl(0));
+                                try call.softFloatParams(isel, bits, 1, .r0);
                             },
                             .div_floor, .div_floor_optimized => {
+                                try call.softFloatReturn(isel, bits);
                                 try isel.global_relocs.append(gpa, .{
                                     .name = switch (bits) {
                                         else => unreachable,
@@ -2365,9 +2374,11 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                                     .reloc = .{ .label = @intCast(isel.instructions.items.len) },
                                 });
                                 try isel.emit(.bl(0));
+                                try call.softFloatParams(isel, bits, 1, .r0);
                             },
                             .div_exact, .div_exact_optimized => {},
                         }
+                        try call.softFloatReturn(isel, bits);
                         try isel.global_relocs.append(gpa, .{
                             .name = switch (bits) {
                                 else => unreachable,
@@ -2380,6 +2391,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             .reloc = .{ .label = @intCast(isel.instructions.items.len) },
                         });
                         try isel.emit(.bl(0));
+                        try call.softFloatParams(isel, bits, 2, .r0);
                         try call.finishCallee(isel);
 
                         try call.prepareParams(isel);
@@ -2602,6 +2614,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                                 }
                                 try call.finishReturn(isel);
                                 const skip_label = isel.instructions.items.len;
+                                try call.softFloatReturn(isel, bits);
                                 try isel.global_relocs.append(gpa, .{
                                     .name = switch (bits) {
                                         else => unreachable,
@@ -2614,6 +2627,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                                     .reloc = .{ .label = @intCast(isel.instructions.items.len) },
                                 });
                                 try isel.emit(.bl(0));
+                                try call.softFloatParams(isel, bits, 2, .r0);
                                 const rhs_vi = try isel.use(bin_op.rhs);
                                 switch (bits) {
                                     else => unreachable,
@@ -2690,6 +2704,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                     }
 
                     try call.prepareCallee(isel);
+                    try call.softFloatReturn(isel, bits);
                     try isel.global_relocs.append(gpa, .{
                         .name = switch (bits) {
                             else => unreachable,
@@ -2702,6 +2717,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         .reloc = .{ .label = @intCast(isel.instructions.items.len) },
                     });
                     try isel.emit(.bl(0));
+                    try call.softFloatParams(isel, bits, 2, .r0);
                     try call.finishCallee(isel);
 
                     try call.prepareParams(isel);
@@ -2897,6 +2913,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         try call.finishReturn(isel);
 
                         try call.prepareCallee(isel);
+                        try call.softFloatReturn(isel, bits);
                         try isel.global_relocs.append(gpa, .{
                             .name = switch (air_tag) {
                                 else => unreachable,
@@ -2920,6 +2937,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             .reloc = .{ .label = @intCast(isel.instructions.items.len) },
                         });
                         try isel.emit(.bl(0));
+                        try call.softFloatParams(isel, bits, 2, .r0);
                         try call.finishCallee(isel);
 
                         try call.prepareParams(isel);
@@ -5146,6 +5164,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         try call.finishReturn(isel);
 
                         try call.prepareCallee(isel);
+                        try call.softFloatReturn(isel, bits);
                         try isel.global_relocs.append(gpa, .{
                             .name = switch (air_tag) {
                                 else => unreachable,
@@ -5193,6 +5212,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             .reloc = .{ .label = @intCast(isel.instructions.items.len) },
                         });
                         try isel.emit(.bl(0));
+                        try call.softFloatParams(isel, bits, 1, .r0);
                         try call.finishCallee(isel);
 
                         try call.prepareParams(isel);
@@ -5238,6 +5258,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                 try call.finishReturn(isel);
 
                 try call.prepareCallee(isel);
+                try call.softFloatReturn(isel, bits);
                 try isel.global_relocs.append(gpa, .{
                     .name = switch (air_tag) {
                         else => unreachable,
@@ -5309,6 +5330,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                     .reloc = .{ .label = @intCast(isel.instructions.items.len) },
                 });
                 try isel.emit(.bl(0));
+                try call.softFloatParams(isel, bits, 1, .r0);
                 try call.finishCallee(isel);
 
                 try call.prepareParams(isel);
@@ -6596,6 +6618,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         try call.finishReturn(isel);
 
                         try call.prepareCallee(isel);
+                        try call.softFloatReturn(isel, dst_bits);
                         try isel.global_relocs.append(gpa, .{
                             .name = switch (dst_bits) {
                                 else => unreachable,
@@ -6638,6 +6661,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             .reloc = .{ .label = @intCast(isel.instructions.items.len) },
                         });
                         try isel.emit(.bl(0));
+                        try call.softFloatParams(isel, src_bits, 1, .r0);
                         try call.finishCallee(isel);
 
                         try call.prepareParams(isel);
@@ -8020,6 +8044,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             .reloc = .{ .label = @intCast(isel.instructions.items.len) },
                         });
                         try isel.emit(.bl(0));
+                        try call.softFloatParams(isel, src_bits, 1, .r0);
                         try call.finishCallee(isel);
 
                         try call.prepareParams(isel);
@@ -8066,6 +8091,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             .reloc = .{ .label = @intCast(isel.instructions.items.len) },
                         });
                         try isel.emit(.bl(0));
+                        try call.softFloatParams(isel, src_bits, 1, .r2);
                         try call.finishCallee(isel);
                         try call.prepareParams(isel);
                         const src_vi = try isel.use(ty_op.operand);
@@ -8142,6 +8168,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         try call.finishReturn(isel);
 
                         try call.prepareCallee(isel);
+                        try call.softFloatReturn(isel, dst_bits);
                         try isel.global_relocs.append(gpa, .{
                             .name = switch (src_int_info.bits) {
                                 else => unreachable,
@@ -8235,6 +8262,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         } else try call.returnLiveIn(isel, dst_vi.value, .v0);
                         try call.finishReturn(isel);
                         try call.prepareCallee(isel);
+                        try call.softFloatReturn(isel, dst_bits);
                         try isel.global_relocs.append(gpa, .{
                             .name = switch (src_int_info.signedness) {
                                 .signed => switch (dst_bits) {
@@ -8823,6 +8851,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         try call.finishReturn(isel);
 
                         try call.prepareCallee(isel);
+                        try call.softFloatReturn(isel, bits);
                         try isel.global_relocs.append(gpa, .{
                             .name = switch (bits) {
                                 else => unreachable,
@@ -8835,6 +8864,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             .reloc = .{ .label = @intCast(isel.instructions.items.len) },
                         });
                         try isel.emit(.bl(0));
+                        try call.softFloatParams(isel, bits, 3, .r0);
                         try call.finishCallee(isel);
 
                         try call.prepareParams(isel);
@@ -11537,6 +11567,7 @@ fn cmp(
                 .reloc = .{ .label = @intCast(isel.instructions.items.len) },
             });
             try isel.emit(.bl(0));
+            try call.softFloatParams(isel, bits, 2, .r0);
             try call.finishCallee(isel);
 
             try call.prepareParams(isel);
@@ -16033,6 +16064,29 @@ const call = struct {
         };
     }
     fn finishCallee(_: *Select) !void {}
+    /// Whether compiler_rt takes and returns a float of `bits` bits as two integers. The code around a
+    /// call has it in vector registers in either case: it moves right before and after the `bl`, where
+    /// the parameter registers hold nothing else.
+    fn isSoftFloat(isel: *const Select, bits: u16) bool {
+        return bits == 128 and std.sig.target.compilerRtFloatAbi(isel.target, bits) == .soft;
+    }
+    /// Emitted before the `bl`, so it executes after it.
+    fn softFloatReturn(isel: *Select, bits: u16) !void {
+        if (!isSoftFloat(isel, bits)) return;
+        try isel.emit(.fmov(Register.Alias.v0.@"d[]"(1), .{ .register = .x1 }));
+        try isel.emit(.fmov(Register.Alias.v0.d(), .{ .register = .x0 }));
+    }
+    /// Emitted after the `bl`, so it executes before it. `first_ra` gets the low half of the first one.
+    fn softFloatParams(isel: *Select, bits: u16, count: u5, first_ra: Register.Alias) !void {
+        if (!isSoftFloat(isel, bits)) return;
+        for (0..count) |index| {
+            const vec_ra: Register.Alias = @fromBackingInt(@intCast(@backingInt(Register.Alias.v0) + index));
+            const lo_ra: Register.Alias = @fromBackingInt(@intCast(@backingInt(first_ra) + 2 * index));
+            const hi_ra: Register.Alias = @fromBackingInt(@intCast(@backingInt(first_ra) + 2 * index + 1));
+            try isel.emit(.fmov(hi_ra.x(), .{ .register = vec_ra.@"d[]"(1) }));
+            try isel.emit(.fmov(lo_ra.x(), .{ .register = vec_ra.d() }));
+        }
+    }
     fn prepareParams(_: *Select) !void {}
     fn paramLiveOut(isel: *Select, vi: Value.Index, ra: Register.Alias) !void {
         if (!ra.isVector()) {

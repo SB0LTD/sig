@@ -291,7 +291,8 @@ pub fn generate(
         .base = .fp,
         .offset = if (is_windows_var_args) gr_top.offset - 8 * 8 else gr_top.offset,
     };
-    const stack_var_args = named_stack_args.withOffset(param_it.nsaa);
+    // A small named argument does not fill its slot.
+    const stack_var_args = named_stack_args.withOffset(std.mem.alignForward(u24, param_it.nsaa, 8));
     const vr_top: Select.Value.Indirect = .{ .base = .fp, .offset = 0 };
     isel.va_list = if (is_sysv) .{ .sysv = .{
         .__stack = stack_var_args,
