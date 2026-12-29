@@ -996,10 +996,11 @@ const M68k = extern struct {
         switch (register_num) {
             0...7 => return @ptrCast(&ctx.d[register_num]),
             8...15 => return @ptrCast(&ctx.a[register_num - 8]),
-            26 => return @ptrCast(&ctx.pc),
+            // 24 is where tables for the unwinder have the return address.
+            24, 26 => return @ptrCast(&ctx.pc),
 
             16...23 => return error.UnsupportedRegister, // fp0 - fp7
-            24...25 => return error.UnsupportedRegister, // Return columns in GCC...?
+            25 => return error.UnsupportedRegister,
 
             else => return error.InvalidRegister,
         }

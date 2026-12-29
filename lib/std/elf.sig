@@ -2606,6 +2606,63 @@ pub const R_BPF = enum(u32) {
     _,
 };
 
+/// Relocations of M68k.
+pub const R_68K = enum(u32) {
+    NONE = 0,
+    /// S + A
+    @"32" = 1,
+    @"16" = 2,
+    @"8" = 3,
+    /// S + A - P
+    PC32 = 4,
+    PC16 = 5,
+    PC8 = 6,
+    /// The distance to the symbol's place in the global offset table; for `_GLOBAL_OFFSET_TABLE_`
+    /// to the table itself.
+    GOT32 = 7,
+    GOT16 = 8,
+    GOT8 = 9,
+    /// Where in the table it is, from the table's beginning.
+    GOT32O = 10,
+    GOT16O = 11,
+    GOT8O = 12,
+    /// L + A - P
+    PLT32 = 13,
+    PLT16 = 14,
+    PLT8 = 15,
+    /// L + A - GOT
+    PLT32O = 16,
+    PLT16O = 17,
+    PLT8O = 18,
+    COPY = 19,
+    GLOB_DAT = 20,
+    JMP_SLOT = 21,
+    /// B + A
+    RELATIVE = 22,
+    GNU_VTINHERIT = 23,
+    GNU_VTENTRY = 24,
+    // Where in the table the entry for a thread-local variable is, or its distance (LDO, LE).
+    TLS_GD32 = 25,
+    TLS_GD16 = 26,
+    TLS_GD8 = 27,
+    TLS_LDM32 = 28,
+    TLS_LDM16 = 29,
+    TLS_LDM8 = 30,
+    TLS_LDO32 = 31,
+    TLS_LDO16 = 32,
+    TLS_LDO8 = 33,
+    TLS_IE32 = 34,
+    TLS_IE16 = 35,
+    TLS_IE8 = 36,
+    TLS_LE32 = 37,
+    TLS_LE16 = 38,
+    TLS_LE8 = 39,
+    TLS_DTPMOD32 = 40,
+    TLS_DTPREL32 = 41,
+    TLS_TPREL32 = 42,
+    _,
+};
+
 /// Relocations of AVR.
 pub const R_AVR = enum(u32) {
     NONE = 0,

@@ -209,6 +209,8 @@ relocs: std.ArrayList(Reloc),
 got_relocs: std.array_hash_map.Auto(Reloc.Index, void),
 /// MIPS, 32 bits: `_gp_disp`, which stands for the distance to `_gp`. `.null` in object files.
 mips_gp_disp: Symbol.Id,
+/// `_GLOBAL_OFFSET_TABLE_`, or null in object files. Relocations of the 68000 family treat it apart.
+got_symbol: Symbol.Id,
 /// Set of relocations which must be re-applied if the size of the TLS segment changes.
 tls_size_relocs: std.array_hash_map.Auto(Reloc.Index, void),
 /// Index matches the index into `shdrs`. Like `shdrs`, this map excludes `SHN_UNDEF`.
@@ -1818,6 +1820,7 @@ const MachineRelocType = union {
     ARM: std.elf.R_ARM,
     BPF: std.elf.R_BPF,
     AVR: std.elf.R_AVR,
+    @"68K": std.elf.R_68K,
 
     const Format = struct {
         rt: MachineRelocType,
@@ -1841,6 +1844,10 @@ const MachineRelocType = union {
                 .ARM => try w.print("R_ARM_{t}", .{f.rt.ARM}),
                 .BPF => try w.print("R_BPF_{t}", .{f.rt.BPF}),
                 .AVR => try w.print("R_AVR_{t}", .{f.rt.AVR}),
+                .@"68K" => if (std.enums.tagName(std.elf.R_68K, f.rt.@"68K")) |name|
+                    try w.print("R_68K_{s}", .{name})
+                else
+                    try w.print("R_68K_({x})", .{@backingInt(f.rt.@"68K")}),
             }
         }
     };
@@ -1855,6 +1862,7 @@ const MachineRelocType = union {
             .LOONGARCH => .{ .LARCH = .NONE },
             .PPC64 => .{ .PPC64 = .NONE },
             .PPC => .{ .PPC = .NONE },
+            .@"68K" => .{ .@"68K" = .NONE },
             .RISCV => .{ .RISCV = .NONE },
             .SPARCV9 => .{ .SPARC = .NONE },
             .X86_64 => .{ .X86_64 = .NONE },
@@ -1872,6 +1880,7 @@ const MachineRelocType = union {
             .LOONGARCH => .{ .LARCH = .COPY },
             .PPC64 => .{ .PPC64 = .COPY },
             .PPC => .{ .PPC = .COPY },
+            .@"68K" => .{ .@"68K" = .COPY },
             .RISCV => .{ .RISCV = .COPY },
             .SPARCV9 => .{ .SPARC = .COPY },
             .X86_64 => .{ .X86_64 = .COPY },
@@ -1891,6 +1900,7 @@ const MachineRelocType = union {
             .LOONGARCH => .{ .LARCH = .RELATIVE },
             .PPC64 => .{ .PPC64 = .RELATIVE },
             .PPC => .{ .PPC = .RELATIVE },
+            .@"68K" => .{ .@"68K" = .RELATIVE },
             .RISCV => .{ .RISCV = .RELATIVE },
             .SPARCV9 => .{ .SPARC = .RELATIVE },
             .X86_64 => .{ .X86_64 = .RELATIVE },
@@ -1914,6 +1924,7 @@ const MachineRelocType = union {
             .LOONGARCH => .{ .LARCH = .JUMP_SLOT },
             .PPC64 => .{ .PPC64 = .JMP_SLOT },
             .PPC => .{ .PPC = .JMP_SLOT },
+            .@"68K" => .{ .@"68K" = .JMP_SLOT },
             .RISCV => .{ .RISCV = .JUMP_SLOT },
             .SPARCV9 => .{ .SPARC = .JMP_SLOT },
             .X86_64 => .{ .X86_64 = .JUMP_SLOT },
@@ -1935,6 +1946,7 @@ const MachineRelocType = union {
             } },
             .PPC64 => .{ .PPC64 = .GLOB_DAT },
             .PPC => .{ .PPC = .GLOB_DAT },
+            .@"68K" => .{ .@"68K" = .GLOB_DAT },
             .RISCV => .{ .RISCV = switch (elf.identClass()) {
                 .NONE, _ => unreachable,
                 .@"32" => .@"32",
@@ -1965,6 +1977,7 @@ const MachineRelocType = union {
             } },
             .PPC64 => .{ .PPC64 = .DTPMOD64 },
             .PPC => .{ .PPC = .DTPMOD32 },
+            .@"68K" => .{ .@"68K" = .TLS_DTPMOD32 },
             .RISCV => .{ .RISCV = switch (elf.identClass()) {
                 .NONE, _ => unreachable,
                 .@"32" => .TLS_DTPMOD32,
@@ -2002,6 +2015,7 @@ const MachineRelocType = union {
             } },
             .PPC64 => .{ .PPC64 = .DTPREL64 },
             .PPC => .{ .PPC = .DTPREL32 },
+            .@"68K" => .{ .@"68K" = .TLS_DTPREL32 },
             .RISCV => .{ .RISCV = switch (elf.identClass()) {
                 .NONE, _ => unreachable,
                 .@"32" => .TLS_DTPREL32,
@@ -2039,6 +2053,7 @@ const MachineRelocType = union {
             } },
             .PPC64 => .{ .PPC64 = .TPREL64 },
             .PPC => .{ .PPC = .TPREL32 },
+            .@"68K" => .{ .@"68K" = .TLS_TPREL32 },
             .RISCV => .{ .RISCV = switch (elf.identClass()) {
                 .NONE, _ => unreachable,
                 .@"32" => .TLS_TPREL32,
@@ -2075,6 +2090,7 @@ const MachineRelocType = union {
             .LOONGARCH => .{ .LARCH = .@"32" },
             .PPC64 => .{ .PPC64 = .ADDR32 },
             .PPC => .{ .PPC = .ADDR32 },
+            .@"68K" => .{ .@"68K" = .@"32" },
             .RISCV => .{ .RISCV = .@"32" },
             .SPARCV9 => .{ .SPARC = .@"32" },
             .X86_64 => .{ .X86_64 = .@"32" },
@@ -2098,7 +2114,7 @@ const MachineRelocType = union {
             .X86_64 => .{ .X86_64 = .@"64" },
             .S390 => .{ .S390 = .@"64" },
             .MIPS => .{ .MIPS = .@"64" },
-            .@"386", .ARM, .PPC, .AVR => unreachable,
+            .@"386", .ARM, .PPC, .AVR, .@"68K" => unreachable,
             .BPF => .{ .BPF = .@"64_ABS64" },
         };
     }
@@ -2108,6 +2124,7 @@ const MachineRelocType = union {
             .LOONGARCH => .{ .LARCH = .@"32_PCREL" },
             .PPC64 => .{ .PPC64 = .REL32 },
             .PPC => .{ .PPC = .REL32 },
+            .@"68K" => .{ .@"68K" = .PC32 },
             .RISCV => .{ .RISCV = .@"32_PCREL" },
             .SPARCV9 => .{ .SPARC = .DISP32 },
             .X86_64 => .{ .X86_64 = .PC32 },
@@ -2130,7 +2147,7 @@ const MachineRelocType = union {
             .SPARCV9 => .{ .SPARC = .DISP64 },
             .X86_64 => .{ .X86_64 = .PC64 },
             .S390 => .{ .S390 = .PC64 },
-            .@"386", .ARM, .MIPS, .PPC => unreachable,
+            .@"386", .ARM, .MIPS, .PPC, .@"68K" => unreachable,
             // No PC-relative data relocation on sBPF.
             .BPF, .AVR => unreachable,
         };
@@ -2147,6 +2164,7 @@ const MachineRelocType = union {
             .MIPS,
             .BPF,
             .AVR,
+            .@"68K",
             => null,
 
             .SPARCV9 => .{ .SPARC = .SIZE32 },
@@ -2167,6 +2185,7 @@ const MachineRelocType = union {
             .MIPS,
             .BPF,
             .AVR,
+            .@"68K",
             => null,
 
             .SPARCV9 => .{ .SPARC = .SIZE64 },
@@ -2189,6 +2208,7 @@ const MachineRelocType = union {
             .ARM => .{ .ARM = @fromBackingInt(int) },
             .BPF => .{ .BPF = @fromBackingInt(int) },
             .AVR => .{ .AVR = @fromBackingInt(int) },
+            .@"68K" => .{ .@"68K" = @fromBackingInt(int) },
         };
     }
     fn unwrap(rt: MachineRelocType, elf: *const Elf) u32 {
@@ -2206,6 +2226,7 @@ const MachineRelocType = union {
             .ARM => @backingInt(rt.ARM),
             .BPF => @backingInt(rt.BPF),
             .AVR => @backingInt(rt.AVR),
+            .@"68K" => @backingInt(rt.@"68K"),
         };
     }
 };
@@ -6829,6 +6850,7 @@ fn create(
         .relocs = .empty,
         .got_relocs = .empty,
         .mips_gp_disp = .null,
+        .got_symbol = .null,
         .tls_size_relocs = .empty,
         .section_by_name = .empty,
         .changed_symtab_index = .empty,
@@ -6991,7 +7013,7 @@ fn initHeaders(
 
     const plt: PltInfo = .fromMachine(machine);
     // Its entries only know how to jump to a function that is known.
-    if (machine == .PPC64 or machine == .PPC) elf.options.z_now = true;
+    if (machine == .PPC64 or machine == .PPC or machine == .@"68K") elf.options.z_now = true;
 
     const shnum: u32 = shnum: {
         var shnum: u32 = 1; // reserved ("null") shdr
@@ -7357,7 +7379,8 @@ fn initHeaders(
                 .AVR => .{ .int = link.avr.flags(&comp.getTarget().cpu) },
                 // The ABI with local entries (ELFv2).
                 .PPC64 => .{ .int = 2 },
-                .PPC => .{ .int = 0 },
+                // None of the flags is for a 68020 or later.
+                .PPC, .@"68K" => .{ .int = 0 },
                 .RISCV => @panic(@tagName(machine)),
             };
             ehdr.ehsize = @sizeOf(ElfN.Ehdr);
@@ -7656,7 +7679,7 @@ fn initHeaders(
             // Reserve space for the reserved words, populated later.
             .size = switch (machine) {
                 .AARCH64, .RISCV => @panic(@tagName(machine)),
-                .X86_64, .@"386", .PPC => 3 * elf.targetPtrSize(),
+                .X86_64, .@"386", .PPC, .@"68K" => 3 * elf.targetPtrSize(),
                 .LOONGARCH, .SPARCV9, .ARM, .S390, .PPC64 => elf.targetPtrSize(),
                 .MIPS => 2 * elf.targetPtrSize(),
                 // sBPF has no GOT (unreachable: BPF never enters this block).
@@ -7923,7 +7946,7 @@ fn initHeaders(
                 // sBPF has no PLT (static, relocation-free artifact).
                 .AARCH64, .RISCV, .BPF, .AVR => @panic(@tagName(machine)),
                 // The first entry stays empty: `DF_BIND_NOW` leaves nothing to resolve later.
-                .PPC64, .PPC => {},
+                .PPC64, .PPC, .@"68K" => {},
                 .X86_64 => {
                     elf.section_first_target_reloc.putAssumeCapacityNoClobber(elf.shndx.got_plt, .none);
                     const plt_ni = elf.shndx.plt.node(elf);
@@ -8179,7 +8202,7 @@ fn initHeaders(
             // sBPF has no GOT, so there are no reserved words to populate (the .got
             // section was created with size 0 above).
             .BPF, .AVR => {},
-            .X86_64, .@"386", .PPC => {
+            .X86_64, .@"386", .PPC, .@"68K" => {
                 // used by `GOTPC64`/`GOTPC32`/`GOTPC` in `addRelocAssumeCapacity`
                 elf.section_first_target_reloc.putAssumeCapacityNoClobber(elf.shndx.got, .none);
 
@@ -8266,7 +8289,7 @@ fn initHeaders(
                 error.UndefinedDefaultVersion => unreachable, // not a versioned symbol
                 else => |e| return e,
             };
-            _ = elf.addGlobalSymbol(.{
+            const got_symbol = elf.addGlobalSymbol(.{
                 .node = .wrap(elf.shndx.got.node(elf)),
                 .name = "_GLOBAL_OFFSET_TABLE_",
                 .value = switch (machine) {
@@ -8281,6 +8304,7 @@ fn initHeaders(
                     .ARM,
                     .S390,
                     .MIPS,
+                    .@"68K",
                     => elf.shndx.got.vaddr(elf),
                     // sBPF never reaches here (have_dynamic is false).
                     .BPF, .AVR => unreachable,
@@ -8300,6 +8324,7 @@ fn initHeaders(
                 error.UndefinedDefaultVersion => unreachable, // not a versioned symbol
                 else => |e| return e,
             };
+            elf.got_symbol = got_symbol.id();
         }
         if (machine == .MIPS) {
             for ([_][]const u8{ "_gp", "__gnu_local_gp", "_gp_disp" }) |name| {
@@ -8939,6 +8964,7 @@ const EhdrMachine = enum(u16) {
     MIPS = @backingInt(std.elf.EM.MIPS),
     BPF = @backingInt(std.elf.EM.BPF),
     AVR = @backingInt(std.elf.EM.AVR),
+    @"68K" = @backingInt(std.elf.EM.@"68K"),
 
     fn toElf(m: EhdrMachine) std.elf.EM {
         return @bitCast(m);
@@ -8959,6 +8985,7 @@ const EhdrMachine = enum(u16) {
             .PPC => .powerpc,
             .SPARCV9 => .sparc64,
             .AVR => .avr,
+            .@"68K" => .m68k,
             else => null,
         };
     }
@@ -9005,6 +9032,7 @@ fn baseLoadableSegmentVAddr(elf: *const Elf) u64 {
             .BPF => 0x100000000,
             // Not the final addresses: see `finalizeAvr`.
             .AVR => 0x10000,
+            .@"68K" => 0x80000000,
         },
     };
 }
@@ -9035,8 +9063,8 @@ fn targetPageAlign(elf: *const Elf) Alignment {
         // OS page granularity (FEAT-001 PC3: both LOAD segments have p_align 0x8).
         .BPF => 0x8,
         .AVR => 0x8,
+        .@"68K" => 0x2000,
 
-        //.@"68K" => 0x2000,
         //.AMDGPU => 0x10000,
         //.ARC_COMPACT2 => 0x2000,
         //.MSP430 => 0x4,
@@ -9061,7 +9089,7 @@ fn targetTlsVariant(elf: *const Elf) union(enum) {
     return switch (elf.ehdrMachine()) {
         .AARCH64 => .{ .I_original = .{ .tcb_size = 2 * elf.targetPtrSize() } },
         .LOONGARCH => .{ .I_modified = .{ .tp_off = 0 } },
-        .PPC64, .PPC => .{ .I_modified = .{ .tp_off = 0x7000 } },
+        .PPC64, .PPC, .@"68K" => .{ .I_modified = .{ .tp_off = 0x7000 } },
         .RISCV => .{ .I_modified = .{ .tp_off = 0 } },
         .SPARCV9 => .II,
         .X86_64, .@"386", .S390 => .II,
@@ -9203,6 +9231,14 @@ const PltInfo = struct {
                 .plt_sec = null,
                 .@"align" = .@"16",
                 .entry_size = 32,
+                .header_entries = 1,
+            },
+            // See `writeM68kPltEntry`.
+            .@"68K" => .{
+                .got_plt = .{ .header_entries = 3 },
+                .plt_sec = null,
+                .@"align" = .@"8",
+                .entry_size = 8,
                 .header_entries = 1,
             },
             .RISCV => @panic(@tagName(machine)),
@@ -12809,6 +12845,48 @@ fn addRelocAssumeCapacity(
                 .REL14 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .branch, .field = .b14 })),
                 .ADDR14 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .abs, .field = .b14 })),
             },
+            .@"68K" => {
+                // Of the table itself this is the distance, not that of an entry with its address.
+                const table = elf.got_symbol != Symbol.Id.null and target == .symbol and target.symbol == elf.got_symbol;
+                switch (@"type".@"68K") {
+                    // The last two are hints about virtual tables.
+                    .NONE, .GNU_VTINHERIT, .GNU_VTENTRY => {},
+                    _ => return error.UnknownRelocation,
+                    .COPY, .GLOB_DAT, .JMP_SLOT, .RELATIVE, .TLS_DTPMOD32, .TLS_DTPREL32, .TLS_TPREL32 => return error.NonStaticRelocation,
+                    // From the table to an entry of the PLT: no compiler asks for it.
+                    .PLT32O, .PLT16O, .PLT8O => return error.UnimplementedRelocation,
+                    .@"32" => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.abs, .{ .dest = .@"32", .cast = .trunc, .shift = .@"0" })),
+                    .@"16" => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.abs, .{ .dest = .@"16", .cast = .signed, .shift = .@"0" })),
+                    .@"8" => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.abs, .{ .dest = .@"8", .cast = .signed, .shift = .@"0" })),
+                    .PC32 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.rel, .{ .dest = .@"32", .cast = .trunc, .shift = .@"0" })),
+                    .PC16 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.rel, .{ .dest = .@"16", .cast = .signed, .shift = .@"0" })),
+                    .PC8 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.rel, .{ .dest = .@"8", .cast = .signed, .shift = .@"0" })),
+                    .PLT32 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.pltrel, .{ .dest = .@"32", .cast = .trunc, .shift = .@"0" })),
+                    .PLT16 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.pltrel, .{ .dest = .@"16", .cast = .signed, .shift = .@"0" })),
+                    .PLT8 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.pltrel, .{ .dest = .@"8", .cast = .signed, .shift = .@"0" })),
+                    .GOT32 => if (table) try elf.addRelocAssumeCapacityInner(node, offset, .{ .section = elf.shndx.got }, .{ .signed = addend }, .simple(.rel, .{ .dest = .@"32", .cast = .trunc, .shift = .@"0" })) else try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotrel_symbol, .{ .dest = .@"32", .cast = .trunc, .shift = .@"0" })),
+                    .GOT16 => if (table) try elf.addRelocAssumeCapacityInner(node, offset, .{ .section = elf.shndx.got }, .{ .signed = addend }, .simple(.rel, .{ .dest = .@"16", .cast = .signed, .shift = .@"0" })) else try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotrel_symbol, .{ .dest = .@"16", .cast = .signed, .shift = .@"0" })),
+                    .GOT8 => if (table) try elf.addRelocAssumeCapacityInner(node, offset, .{ .section = elf.shndx.got }, .{ .signed = addend }, .simple(.rel, .{ .dest = .@"8", .cast = .signed, .shift = .@"0" })) else try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotrel_symbol, .{ .dest = .@"8", .cast = .signed, .shift = .@"0" })),
+                    .GOT32O => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotoff_symbol, .{ .dest = .@"32", .cast = .trunc, .shift = .@"0" })),
+                    .GOT16O => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotoff_symbol, .{ .dest = .@"16", .cast = .signed, .shift = .@"0" })),
+                    .GOT8O => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotoff_symbol, .{ .dest = .@"8", .cast = .signed, .shift = .@"0" })),
+                    .TLS_GD32 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotoff_tlsgd, .{ .dest = .@"32", .cast = .trunc, .shift = .@"0" })),
+                    .TLS_GD16 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotoff_tlsgd, .{ .dest = .@"16", .cast = .signed, .shift = .@"0" })),
+                    .TLS_GD8 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotoff_tlsgd, .{ .dest = .@"8", .cast = .signed, .shift = .@"0" })),
+                    .TLS_LDM32 => try elf.addRelocAssumeCapacityInner(node, offset, .null, .{ .signed = addend }, .simple(.gotoff_tlsgd, .{ .dest = .@"32", .cast = .trunc, .shift = .@"0" })),
+                    .TLS_LDM16 => try elf.addRelocAssumeCapacityInner(node, offset, .null, .{ .signed = addend }, .simple(.gotoff_tlsgd, .{ .dest = .@"16", .cast = .signed, .shift = .@"0" })),
+                    .TLS_LDM8 => try elf.addRelocAssumeCapacityInner(node, offset, .null, .{ .signed = addend }, .simple(.gotoff_tlsgd, .{ .dest = .@"8", .cast = .signed, .shift = .@"0" })),
+                    .TLS_LDO32 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.dtpoff, .{ .dest = .@"32", .cast = .trunc, .shift = .@"0" })),
+                    .TLS_LDO16 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.dtpoff, .{ .dest = .@"16", .cast = .signed, .shift = .@"0" })),
+                    .TLS_LDO8 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.dtpoff, .{ .dest = .@"8", .cast = .signed, .shift = .@"0" })),
+                    .TLS_IE32 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotoff_tpoff, .{ .dest = .@"32", .cast = .trunc, .shift = .@"0" })),
+                    .TLS_IE16 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotoff_tpoff, .{ .dest = .@"16", .cast = .signed, .shift = .@"0" })),
+                    .TLS_IE8 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotoff_tpoff, .{ .dest = .@"8", .cast = .signed, .shift = .@"0" })),
+                    .TLS_LE32 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.tpoff, .{ .dest = .@"32", .cast = .trunc, .shift = .@"0" })),
+                    .TLS_LE16 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.tpoff, .{ .dest = .@"16", .cast = .signed, .shift = .@"0" })),
+                    .TLS_LE8 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.tpoff, .{ .dest = .@"8", .cast = .signed, .shift = .@"0" })),
+                }
+            },
             .RISCV => switch (@"type".RISCV) {
                 .NONE => {},
                 _ => return error.UnknownRelocation,
@@ -16215,6 +16293,7 @@ fn codePadding(elf: *const Elf) []const u8 {
         .AARCH64 => &.{ 0x00, 0x00, 0x3e, 0xd4 }, // brk #0xf000
         .LOONGARCH => &.{ 0x00, 0x00, 0x2a, 0x00 }, // break 0
         .RISCV => &.{ 0x73, 0x00, 0x10, 0x00 }, // ebreak
+        .@"68K" => &.{ 0x4a, 0xfc }, // illegal
         else => &.{},
     };
 }
@@ -16844,7 +16923,7 @@ fn ensurePltEntry(elf: *Elf, gsi: Symbol.Global.Index) Error!bool {
             elf.targetStore(&got_plt_shdr.size, @intCast(got_plt_offset + 4));
             elf.writeArmPltEntry(@backingInt(plt_entry));
         },
-        .PPC64, .PPC => {
+        .PPC64, .PPC, .@"68K" => |machine| {
             switch (elf.shdrPtr(elf.shndx.plt)) {
                 inline else => |shdr| {
                     const old_size = plt.entry_size * (plt.header_entries + @as(u32, @backingInt(plt_entry)));
@@ -16858,7 +16937,10 @@ fn ensurePltEntry(elf: *Elf, gsi: Symbol.Global.Index) Error!bool {
                     elf.targetStore(&shdr.size, @intCast(got_plt_offset + elf.targetPtrSize()));
                 },
             }
-            elf.writePpcPltEntry(@backingInt(plt_entry));
+            if (machine == .@"68K")
+                elf.writeM68kPltEntry(@backingInt(plt_entry))
+            else
+                elf.writePpcPltEntry(@backingInt(plt_entry));
         },
         .@"386" => {
             const plt_shdr = elf.shdrPtr(elf.shndx.plt).@"32";
@@ -17161,6 +17243,17 @@ fn hasRel(machine: EhdrMachine, @"type": EhdrType) bool {
         else => false,
     };
 }
+/// Writes one entry of `.plt`, from the current addresses of it and of its word in `.got.plt`,
+/// which the dynamic loader fills before the program starts.
+fn writeM68kPltEntry(elf: *Elf, index: u32) void {
+    const plt = elf.targetPltInfo();
+    const entry_offset = plt.entry_size * (plt.header_entries + @as(u64, index));
+    const slot = elf.shndx.got_plt.vaddr(elf) + 4 * (plt.got_plt.?.header_entries + @as(u64, index));
+    const entry = elf.shndx.plt.node(elf).slice(&elf.mf)[@intCast(entry_offset)..][0..8];
+    // jmp ([slot,%pc]): the address counts from the second word
+    entry[0..4].* = .{ 0x4e, 0xfb, 0x01, 0x71 };
+    std.mem.writeInt(u32, entry[4..8], @truncate(slot -% (elf.shndx.plt.vaddr(elf) + entry_offset + 2)), .big);
+}
 /// How far the table of contents of 64-bit PowerPC, which r2 has, is behind the start of the GOT.
 const ppc_toc_bias = 0x8000;
 /// Like `writeS390PltEntry`, for PowerPC. All addresses in `.got.plt` are there before the
@@ -17290,7 +17383,7 @@ fn ppcRestoreToc(elf: *const Elf, code: []u8, over_plt: bool) error{RelocationOv
 /// What `__tls_get_addr` adds to an offset in a module's TLS block.
 fn dtpBias(elf: *const Elf) u64 {
     return switch (elf.ehdrMachine()) {
-        .PPC64, .PPC => 0x8000,
+        .PPC64, .PPC, .@"68K" => 0x8000,
         else => 0,
     };
 }
@@ -17460,13 +17553,18 @@ fn flushMovedPltSection(elf: *Elf, which: enum { plt, plt_sec, got_plt }, old_ad
             };
             for (0..elf.plt.count()) |plt_index| elf.writeArmPltEntry(@intCast(plt_index));
         },
-        .PPC64, .PPC => {
+        .PPC64, .PPC, .@"68K" => |machine| {
             if (which == .got_plt) for (0..elf.plt.count()) |plt_index| {
                 const plt_entry: PltEntry = @fromBackingInt(@intCast(plt_index));
                 if (plt_entry.isDead(elf)) continue;
                 elf.shndx.rela_plt.relaAdjustOffset(elf, plt_entry.rela(), old_addr, addr);
             };
-            for (0..elf.plt.count()) |plt_index| elf.writePpcPltEntry(@intCast(plt_index));
+            for (0..elf.plt.count()) |plt_index| {
+                if (machine == .@"68K")
+                    elf.writeM68kPltEntry(@intCast(plt_index))
+                else
+                    elf.writePpcPltEntry(@intCast(plt_index));
+            }
         },
         .@"386" => {
             if (which == .got_plt) for (0..elf.plt.count()) |plt_index| {
@@ -18036,7 +18134,8 @@ test "EhdrMachine.fromElf(.BPF) resolves to .BPF (no panic seam for EM_BPF)" {
     try testing.expectEqual(EhdrMachine.BPF, m);
     try testing.expectEqual(std.elf.EM.BPF, m.toElf());
     // A machine we deliberately do not support still returns null.
-    try testing.expect(EhdrMachine.fromElf(std.elf.EM.@"68K") == null);
+    try testing.expect(EhdrMachine.fromElf(std.elf.EM.MSP430) == null);
+    try testing.expectEqual(EhdrMachine.@"68K", EhdrMachine.fromElf(std.elf.EM.@"68K").?);
 }
 
 test "R_BPF_64_64 lddw split matches the PC2-measured byte layout" {

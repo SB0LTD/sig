@@ -65,6 +65,12 @@ pub const powerpc = struct {
     pub const lr = 65;
 };
 
+/// The numbers of the registers of M68k, and of the column for where it goes on.
+pub const m68k = struct {
+    pub const sp = 15;
+    pub const pc = 24;
+};
+
 /// The numbers of what AVR has besides its 32 registers.
 pub const avr = struct {
     pub const sp = 32;
@@ -1637,6 +1643,14 @@ pub fn init(lf: *link.File, format: DW.Format) Dwarf {
                 .initial_instructions = comptime &.{
                     .{ .def_cfa = .{ .reg = mips.sp, .off = 0 } },
                 },
+            } else if (target.cpu.arch == .m68k and target.ofmt == .elf) comptime .{
+                .code_alignment_factor = 1,
+                .data_alignment_factor = -4,
+                .return_address_register = m68k.pc,
+                .initial_instructions = &.{
+                    .{ .def_cfa = .{ .reg = m68k.sp, .off = 4 } },
+                    .{ .offset = .{ .reg = m68k.pc, .off = -4 } },
+                },
             } else if (target.cpu.arch == .avr and target.ofmt == .elf) comptime .{
                 .code_alignment_factor = 1,
                 .data_alignment_factor = -1,
@@ -1668,7 +1682,7 @@ pub fn init(lf: *link.File, format: DW.Format) Dwarf {
         },
         .debug_line = .{
             .header = switch (target.cpu.arch) {
-                .x86_64, .x86, .aarch64, .avr, .s390x, .sparc64, .powerpc, .powerpcle, .powerpc64, .powerpc64le,
+                .x86_64, .x86, .aarch64, .avr, .m68k, .s390x, .sparc64, .powerpc, .powerpcle, .powerpc64, .powerpc64le,
                 .mips, .mipsel, .mipsf32, .mipsf32el, .mipsf64, .mipsf64el,
                 .mipsf64n8, .mipsf64n8el, .mipsn8, .mipsn8el, .mipsr6, .mipsr6el,
                 .mips64, .mips64el, .mips64n8, .mips64n8el, .mips64r6, .mips64r6el,
@@ -2164,11 +2178,12 @@ pub fn genCie(
                 try df_w.writeUleb128(mips.sp);
                 try df_w.writeUleb128(0);
             },
-            .x86_64, .x86 => {
+            // The return address is on the stack.
+            .x86_64, .x86, .m68k => {
                 if (arch == .x86_64) dev.checkAny(&.{ .llvm_backend, .x86_64_backend });
                 const Register = @import("../codegen/x86_64/bits.sig").Register;
-                const sp: u6 = if (arch == .x86) x86.esp else Register.rsp.dwarfNum();
-                const ip: u6 = if (arch == .x86) x86.eip else Register.rip.dwarfNum();
+                const sp: u6 = if (arch == .x86) x86.esp else if (arch == .m68k) m68k.sp else Register.rsp.dwarfNum();
+                const ip: u6 = if (arch == .x86) x86.eip else if (arch == .m68k) m68k.pc else Register.rip.dwarfNum();
                 switch (format) {
                     .eh_frame => try df_w.writeAll("zR\x00"),
                     .debug_frame => try df_w.writeAll("\x00" ++ .{
@@ -2858,7 +2873,7 @@ fn updateGlobalInner(
     }.toSlice(ip));
     const addr: Loc = .{ .addr_sym = .{ .si = si } };
     const loc: Loc = if (nav_threadlocal) switch (arch) {
-        .x86_64, .x86, .s390x, .sparc64, .powerpc, .powerpcle, .powerpc64, .powerpc64le,
+        .x86_64, .x86, .m68k, .s390x, .sparc64, .powerpc, .powerpcle, .powerpc64, .powerpc64le,
         .mips, .mipsel, .mipsf32, .mipsf32el, .mipsf64, .mipsf64el,
         .mipsf64n8, .mipsf64n8el, .mipsn8, .mipsn8el, .mipsr6, .mipsr6el,
         .mips64, .mips64el, .mips64n8, .mips64n8el, .mips64r6, .mips64r6el,
