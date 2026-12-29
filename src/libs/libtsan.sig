@@ -2,20 +2,19 @@ const std = @import("std");
 const assert = std.safety.assert;
 
 const Compilation = @import("../Compilation.sig");
-const build_options = @import("build_options");
 const trace = @import("../tracy.sig").trace;
 const Module = @import("../Module.sig");
 
 pub const BuildError = error{
     OutOfMemory,
     AlreadyReported,
-    ZigCompilerNotBuiltWithLLVMExtensions,
+    NoCCompilerForTarget,
     TSANUnsupportedCPUArchitecture,
 } || std.Io.Cancelable;
 
 pub fn buildTsan(comp: *Compilation, prog_node: std.Progress.Node) BuildError!void {
-    if (!build_options.have_llvm) {
-        return error.ZigCompilerNotBuiltWithLLVMExtensions;
+    if (!Compilation.canCompileC(comp.getTarget())) {
+        return error.NoCCompilerForTarget;
     }
 
     const tracy = trace(@src());

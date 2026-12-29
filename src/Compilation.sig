@@ -2528,11 +2528,11 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             if (comp.wantBuildLibUnwindFromSource()) {
                 comp.oneshot_queued_jobs.libunwind = true;
             }
-            if (build_options.have_llvm and is_exe_or_dyn_lib and comp.config.link_libcpp) {
+            if (canCompileC(target) and is_exe_or_dyn_lib and comp.config.link_libcpp) {
                 comp.oneshot_queued_jobs.libcxx = true;
                 comp.oneshot_queued_jobs.libcxxabi = true;
             }
-            if (build_options.have_llvm and is_exe_or_dyn_lib and comp.config.any_sanitize_thread) {
+            if (canCompileC(target) and is_exe_or_dyn_lib and comp.config.any_sanitize_thread) {
                 comp.oneshot_queued_jobs.libtsan = true;
             }
 
@@ -2673,6 +2673,14 @@ pub fn clearMiscFailures(comp: *Compilation) void {
 
 pub fn getTarget(comp: *const Compilation) *const Target {
     return &comp.root_mod.resolved_target.result;
+}
+
+/// Whether this compiler can turn C, C++ and assembly sources into objects for `target`. The C
+/// libraries and runtimes that are built from source ask this; it is the one place to change when
+/// that no longer takes clang.
+pub fn canCompileC(target: *const Target) bool {
+    _ = target;
+    return build_options.have_llvm;
 }
 
 /// Only legal to call when cache mode is incremental and a link file is present.
@@ -7513,6 +7521,46 @@ fn buildOutputFromZig(
     out.* = crt_file;
 
     try comp.queuePrelinkTaskMode(crt_file.full_object_path, false, &config);
+}
+
+/// Like `build_crt_file`, from a file of the library directory written in Sig.
+pub fn buildCrtFileFromSig(
+    comp: *Compilation,
+    src_basename: []const u8,
+    root_name: []const u8,
+    /// `.Obj`, or `.Lib` for a static library.
+    output_mode: std.lang.OutputMode,
+    misc_task_tag: MiscTask,
+    prog_node: std.Progress.Node,
+) SubUpdateError!void {
+    const gpa = comp.gpa;
+    const io = comp.io;
+    const target = comp.getTarget();
+    const basename = try std.sig.binNameAlloc(gpa, .{
+        .root_name = root_name,
+        .cpu_arch = target.cpu.arch,
+        .os_tag = target.os.tag,
+        .ofmt = target.ofmt,
+        .abi = target.abi,
+        .output_mode = output_mode,
+    });
+
+    var out: ?CrtFile = null;
+    try comp.buildOutputFromZig(
+        src_basename,
+        root_name,
+        output_mode,
+        .static,
+        misc_task_tag,
+        prog_node,
+        .{ .allow_lto = false },
+        &out,
+    );
+
+    comp.mutex.lockUncancelable(io);
+    defer comp.mutex.unlock(io);
+    try comp.crt_files.ensureUnusedCapacity(gpa, 1);
+    comp.crt_files.putAssumeCapacityNoClobber(basename, out.?);
 }
 
 pub const CrtFileOptions = struct {
