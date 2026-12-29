@@ -33,17 +33,30 @@ pub fn isRiscV(a: Arch) bool {
 pub fn hasVectors(a: Arch) bool {
     return a == .x86_64 or a == .aarch64 or a == .x86;
 }
-/// Integers in registers of 64 bits have the sign of their lower half above it.
+/// Integers in registers of 64 bits have the sign of their lower half above it, or `extendsZero`.
 pub fn extends(a: Arch) bool {
-    return a == .riscv64 or a == .loongarch64;
+    return switch (a) {
+        .riscv64, .loongarch64, .mips64, .mips64el, .powerpc64, .powerpc64le, .s390x, .sparc64 => true,
+        else => false,
+    };
+}
+/// But those without a sign have zeros there.
+pub fn extendsZero(a: Arch) bool {
+    return switch (a) {
+        .powerpc64, .powerpc64le, .s390x, .sparc64 => true,
+        else => false,
+    };
 }
 
 /// The general register the blobs below take their operand in and leave their result in: the
-/// first one for arguments, on x86 eax.
+/// first one for arguments (on MIPS too, where functions leave theirs elsewhere), on x86 eax.
 pub fn first(a: Arch) u8 {
     return switch (a) {
         .riscv64, .riscv32 => 10,
-        .loongarch64 => 4,
+        .loongarch64, .mips, .mipsel, .mips64, .mips64el => 4,
+        .powerpc, .powerpc64, .powerpc64le => 3,
+        .s390x => 2,
+        .sparc64 => 8,
         else => 0,
     };
 }
@@ -55,6 +68,10 @@ pub fn framePointer(a: Arch) u8 {
         .thumb => 7,
         .riscv64, .riscv32 => 8,
         .loongarch64 => 22,
+        .mips, .mipsel, .mips64, .mips64el => 30,
+        .powerpc, .powerpc64, .powerpc64le => 31,
+        .s390x => 11,
+        .sparc64 => 30,
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -67,6 +84,12 @@ pub fn base(a: Arch) ?u8 {
         .arm, .thumb => 8,
         .riscv64, .riscv32 => 9,
         .loongarch64 => 23,
+        .mips, .mipsel, .mips64, .mips64el => 23,
+        // Not r30, which the linker's jumps to other modules may want on 32 bits.
+        .powerpc, .powerpc64, .powerpc64le => 29,
+        .s390x => 10,
+        // %l6
+        .sparc64 => 22,
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -81,10 +104,15 @@ pub fn clobbers(a: Arch, abi: cabi.Abi) Clobbers {
         .arm, .thumb => .{ .gp = 0x500f, .sse = 0x00ff },
         .riscv64, .riscv32 => .{ .gp = 0xf003_fce2, .sse = 0xf003_fcff },
         .loongarch64 => .{ .gp = 0x001f_fff2, .sse = 0x00ff_ffff },
+        .mips, .mipsel => .{ .gp = 0x8300_fffe, .sse = 0x000f_ffff },
+        .mips64, .mips64el => .{ .gp = 0x8300_fffe, .sse = 0x00ff_ffff },
+        .powerpc, .powerpc64, .powerpc64le => .{ .gp = 0x1ff9, .sse = 0x3fff },
+        .s390x => .{ .gp = 0x403f, .sse = 0x00ff },
+        .sparc64 => .{ .gp = 0xbf3e, .sse = 0xffff },
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
-/// The registers a function must give back.
+/// The registers a function must give back: on SPARC none that its window does not.
 pub fn saved(a: Arch) Clobbers {
     return switch (a) {
         .x86_64 => .{ .gp = 0xf008, .sse = 0 },
@@ -93,6 +121,11 @@ pub fn saved(a: Arch) Clobbers {
         .arm, .thumb => .{ .gp = 0x0ff0, .sse = 0xff00 },
         .riscv64, .riscv32 => .{ .gp = 0x0ffc_0200, .sse = 0x0ffc_0300 },
         .loongarch64 => .{ .gp = 0xff80_0000, .sse = 0xff00_0000 },
+        .mips, .mipsel => .{ .gp = 0x00ff_0000, .sse = 0x5550_0000 },
+        .mips64, .mips64el => .{ .gp = 0x00ff_0000, .sse = 0xff00_0000 },
+        .powerpc, .powerpc64, .powerpc64le => .{ .gp = 0xffff_c000, .sse = 0xffff_c000 },
+        .s390x => .{ .gp = 0x3fc0, .sse = 0xff00 },
+        .sparc64 => .{ .gp = 0, .sse = 0 },
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -106,6 +139,12 @@ pub fn setStack(a: Arch) []const u8 {
         .arm, .thumb => "\tmov sp, r0\n",
         .riscv64, .riscv32 => "\tmv sp, a0\n",
         .loongarch64 => "\tmove $sp, $a0\n",
+        .mips, .mipsel, .mips64, .mips64el => "\tmove $sp, $4\n",
+        // What was at the place it goes to belonged to `alloca`, and there is the chain of frames.
+        .powerpc => "\tlwz 0, 0(1)\n\tsubf 12, 1, 3\n\tstwux 0, 1, 12\n",
+        .powerpc64, .powerpc64le => "\tld 0, 0(1)\n\tsubf 12, 1, 3\n\tstdux 0, 1, 12\n",
+        .s390x => "\tlg %r0, 0(%r15)\n\tlgr %r15, %r2\n\tstg %r0, 0(%r15)\n",
+        .sparc64 => "\tmov %o0, %sp\n",
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -117,6 +156,10 @@ pub fn getStack(a: Arch) []const u8 {
         .arm, .thumb => "\tmov r0, sp\n",
         .riscv64, .riscv32 => "\tmv a0, sp\n",
         .loongarch64 => "\tmove $a0, $sp\n",
+        .mips, .mipsel, .mips64, .mips64el => "\tmove $4, $sp\n",
+        .powerpc, .powerpc64, .powerpc64le => "\tmr 3, 1\n",
+        .s390x => "\tlgr %r2, %r15\n",
+        .sparc64 => "\tmov %sp, %o0\n",
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -129,6 +172,11 @@ pub fn endStack(a: Arch) []const u8 {
         .arm, .thumb => "\tmov sp, r8\n",
         .riscv64, .riscv32 => "\tmv sp, s1\n",
         .loongarch64 => "\tmove $sp, $s0\n",
+        .mips, .mipsel, .mips64, .mips64el => "\tmove $sp, $23\n",
+        .powerpc => "\tlwz 0, 0(1)\n\tsubf 12, 1, 29\n\tstwux 0, 1, 12\n",
+        .powerpc64, .powerpc64le => "\tld 0, 0(1)\n\tsubf 12, 1, 29\n\tstdux 0, 1, 12\n",
+        .s390x => "\tlgr %r15, %r10\n",
+        .sparc64 => "\tmov %l6, %sp\n",
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -147,6 +195,14 @@ pub fn allocate(a: Arch, windows: bool) []const u8 {
         .arm, .thumb => "\tsub sp, sp, r0\n\tadd r0, sp, #@OUT@\n",
         .riscv64, .riscv32 => "\tsub sp, sp, a0\n\taddi a0, sp, @OUT@\n",
         .loongarch64 => "\tsub.d $sp, $sp, $a0\n\taddi.d $a0, $sp, @OUT@\n",
+        .mips, .mipsel => "\tsubu $sp, $sp, $4\n\taddiu $4, $sp, @OUT@\n",
+        .mips64, .mips64el => "\tdsubu $sp, $sp, $4\n\tdaddiu $4, $sp, @OUT@\n",
+        // The lowest word is the address of the caller's frame, at every moment.
+        .powerpc => "\tlwz 0, 0(1)\n\tneg 3, 3\n\tstwux 0, 1, 3\n\taddi 3, 1, @OUT@\n",
+        .powerpc64, .powerpc64le => "\tld 0, 0(1)\n\tneg 3, 3\n\tstdux 0, 1, 3\n\taddi 3, 1, @OUT@\n",
+        .s390x => "\tlg %r0, 0(%r15)\n\tsgr %r15, %r2\n\tstg %r0, 0(%r15)\n\tla %r2, @OUT@+160(%r15)\n",
+        // The window and room for six arguments, 2047 bytes above the stack pointer.
+        .sparc64 => "\tsub %sp, %o0, %sp\n\tadd %sp, @OUT@+2223, %o0\n",
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -157,6 +213,11 @@ pub fn breakpoint(a: Arch) []const u8 {
         .arm, .thumb => "\tbkpt #0\n",
         .riscv64, .riscv32 => "\tebreak\n",
         .loongarch64 => "\tbreak 0\n",
+        .mips, .mipsel, .mips64, .mips64el => "\tbreak\n",
+        .powerpc, .powerpc64, .powerpc64le => "\ttrap\n",
+        // No instruction: a system says so with the signal of a debugger.
+        .s390x => "\t.short 1\n",
+        .sparc64 => "\tta 1\n",
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -167,6 +228,8 @@ pub const Tls = struct {
     text: []const u8,
     /// Registers it changes besides the first one, which gets the address.
     changed: Clobbers = .{ .gp = 0, .sse = 0 },
+    /// Bytes at the stack pointer that belong to a function it calls.
+    stack: u32 = 0,
 };
 
 /// The address of the thread-local `name` (quoted where needed).
@@ -232,6 +295,52 @@ pub fn threadLocal(m: *Module, name: []const u8, model: Model) Error!Tls {
                 .text = try m.fmtText("{s}\tldr r1, 1f\n3:\tadd r1, r1, pc\n\tldr r1, [r1]\n\tadd r0, r0, r1\n\tb 2f\n\t.p2align 2\n1:\t.word {s}(GOTTPOFF)+(.-3b-{d})\n2:\n", .{ thread, name, ahead }),
             };
         },
+        .mips, .mipsel, .mips64, .mips64el => {
+            const wide = m.arch.is64();
+            const add = if (wide) "daddu" else "addu";
+            const addi = if (wide) "daddiu" else "addiu";
+            const load = if (wide) "ld" else "lw";
+            const pic = m.o.pic or m.o.pie;
+            // Without a register that has the address of the table the program's own variables only.
+            if (local or (!dynamic and !pic)) return .{ .text = try m.fmtText("\trdhwr $4, $29\n\tlui $1, %tprel_hi({s})\n\t{s} $4, $4, $1\n\t{s} $4, $4, %tprel_lo({s})\n", .{ name, add, addi, name }) };
+            if (!pic) return error.Unsupported;
+            if (!dynamic) return .{ .text = try m.fmtText("\trdhwr $4, $29\n\t{s} $1, %gottprel({s})($28)\n\t{s} $4, $4, $1\n", .{ load, name, add }) };
+            return .{ .changed = all, .stack = if (wide) 0 else 16, .text = try m.fmtText("\t{s} $4, $28, %tlsgd({s})\n\t{s} $25, %call16(__tls_get_addr)($28)\n\tjalr $25\n\tmove $4, $2\n", .{ addi, name, load }) };
+        },
+        .powerpc64, .powerpc64le => {
+            if (local) return .{ .text = try m.fmtText("\taddis 3, 13, {s}@tprel@ha\n\taddi 3, 3, {s}@tprel@l\n", .{ name, name }) };
+            if (!dynamic) return .{ .text = try m.fmtText("\taddis 3, 2, {s}@got@tprel@ha\n\tld 3, {s}@got@tprel@l(3)\n\tadd 3, 3, 13\n", .{ name, name }) };
+            return .{ .changed = all, .text = try m.fmtText("\taddis 3, 2, {s}@got@tlsgd@ha\n\taddi 3, 3, {s}@got@tlsgd@l\n\tbl __tls_get_addr({s}@tlsgd)\n\tnop\n", .{ name, name, name }) };
+        },
+        .powerpc => {
+            if (local) return .{ .text = try m.fmtText("\taddis 3, 2, {s}@tprel@ha\n\taddi 3, 3, {s}@tprel@l\n", .{ name, name }) };
+            const table = if (m.o.pic or m.o.pie)
+                "\tmflr 0\n\tbcl 20, 31, 1f\n1:\tmflr 3\n\tmtlr 0\n\taddis 3, 3, _GLOBAL_OFFSET_TABLE_-1b@ha\n\taddi 3, 3, _GLOBAL_OFFSET_TABLE_-1b@l\n"
+            else
+                "\tlis 3, _GLOBAL_OFFSET_TABLE_@ha\n\taddi 3, 3, _GLOBAL_OFFSET_TABLE_@l\n";
+            if (!dynamic) return .{ .text = try m.fmtText("{s}\taddis 3, 3, {s}@got@tprel@ha\n\tlwz 3, {s}@got@tprel@l(3)\n\tadd 3, 3, 2\n", .{ table, name, name }) };
+            return .{ .changed = all, .text = try m.fmtText("{s}\taddis 3, 3, {s}@got@tlsgd@ha\n\taddi 3, 3, {s}@got@tlsgd@l\n\tbl __tls_get_addr@plt({s}@tlsgd)\n", .{ table, name, name, name }) };
+        },
+        .s390x => {
+            // The thread pointer in two halves, and a word in the code behind a jump.
+            const thread = "\tear %r2, %a0\n\tsllg %r2, %r2, 32\n\tear %r2, %a1\n";
+            const link: Clobbers = .{ .gp = 2, .sse = 0 };
+            if (local) return .{ .changed = link, .text = try m.fmtText(thread ++ "\tbras %r1, 1f\n\t.quad {s}@NTPOFF\n1:\tlg %r1, 0(%r1)\n\tla %r2, 0(%r1,%r2)\n", .{name}) };
+            if (!dynamic) return .{ .changed = link, .text = try m.fmtText(thread ++ "\tlgrl %r1, {s}@INDNTPOFF\n\tla %r2, 0(%r1,%r2)\n", .{name}) };
+            var c = all;
+            // The table's address, for the function and the jumps to it.
+            c.gp |= 1 << 12;
+            return .{ .changed = c, .text = try m.fmtText("\tlarl %r12, _GLOBAL_OFFSET_TABLE_\n\tbras %r1, 1f\n\t.quad {s}@TLSGD\n1:\tlg %r2, 0(%r1)\n\tbrasl %r14, __tls_get_offset@PLT:tls_gdcall:{s}\n" ++
+                "\tear %r1, %a0\n\tsllg %r1, %r1, 32\n\tear %r1, %a1\n\tla %r2, 0(%r1,%r2)\n", .{ name, name }) };
+        },
+        .sparc64 => {
+            // %g7 is the thread's address.
+            const some: Clobbers = .{ .gp = 1 << 5, .sse = 0 };
+            if (local) return .{ .text = try m.fmtText("\tsethi %tle_hix22({s}), %o0\n\txor %o0, %tle_lox10({s}), %o0\n\tadd %g7, %o0, %o0\n", .{ name, name }) };
+            const table = "\trd %pc, %g5\n\tsethi %pc22(_GLOBAL_OFFSET_TABLE_+4), %o0\n\tor %o0, %pc10(_GLOBAL_OFFSET_TABLE_+8), %o0\n\tsra %o0, 0, %o0\n\tadd %o0, %g5, %o0\n";
+            if (!dynamic) return .{ .changed = some, .text = try m.fmtText(table ++ "\tsethi %tie_hi22({s}), %g5\n\tadd %g5, %tie_lo10({s}), %g5\n\tldx [%o0+%g5], %o0, %tie_ldx({s})\n\tadd %g7, %o0, %o0, %tie_add({s})\n", .{ name, name, name, name }) };
+            return .{ .changed = all, .text = try m.fmtText(table ++ "\tsethi %tgd_hi22({s}), %o1\n\tadd %o1, %tgd_lo10({s}), %o1\n\tadd %o0, %o1, %o0, %tgd_add({s})\n\tcall __tls_get_addr, %tgd_call({s})\n\tnop\n", .{ name, name, name, name }) };
+        },
         else => unreachable, // `missing` in cfront.sig refused it
     }
 }
@@ -287,6 +396,46 @@ pub fn halvesOf(m: *Module) Error!ir.Halves {
             .cas = try S.helper(m, "__atomic_compare_exchange_8", .{ Loc.gp(0), Loc.gp(1), Loc.gp(2), Loc.gp(3), Loc.stack(0), Loc.stack(4) }, nothing, 8),
         };
     }
+    if (m.arch.isMips() or m.arch.isPpc()) {
+        // A number of 64 bits is in two registers side by side, as in memory.
+        const big = m.arch.isBig();
+        const P = struct {
+            fn pair(upper_first: bool, k: u32) [2]u32 {
+                return if (upper_first) .{ Loc.gp(k + 1), Loc.gp(k) } else .{ Loc.gp(k), Loc.gp(k + 1) };
+            }
+        };
+        const mips = m.arch.isMips();
+        // The registers of the arguments, and of a result.
+        const a: u32 = first(m.arch);
+        const back = P.pair(big, if (mips) 2 else 3);
+        const x = P.pair(big, a);
+        const y = P.pair(big, a + 2);
+        const two = [6]u32{ x[0], x[1], y[0], y[1], none, none };
+        const one = [6]u32{ Loc.sse(if (mips) 12 else 1), none, none, none, none, none };
+        // MIPS has room on the stack for the first four words as well.
+        const room: u32 = if (mips) 16 else 0;
+        const more: u32 = if (mips) 24 else 0;
+        const fifth = if (mips) Loc.stack(16) else Loc.gp(7);
+        const sixth = if (mips) Loc.stack(20) else Loc.gp(8);
+        // An address, a value at an even place, how strong.
+        const value = [6]u32{ Loc.gp(a), y[0], y[1], fifth, none, none };
+        return .{
+            .pack = mips,
+            .gp_clobber = c.gp,
+            .sse_clobber = c.sse,
+            .udiv = try S.helper(m, "__udivdi3", two, back, room),
+            .sdiv = try S.helper(m, "__divdi3", two, back, room),
+            .urem = try S.helper(m, "__umoddi3", two, back, room),
+            .srem = try S.helper(m, "__moddi3", two, back, room),
+            .from_f32 = try S.helper(m, "__fixsfdi", one, back, room),
+            .from_f64 = try S.helper(m, "__fixdfdi", one, back, room),
+            .load = try S.helper(m, "__atomic_load_8", .{ Loc.gp(a), Loc.gp(a + 1), none, none, none, none }, back, room),
+            .store = try S.helper(m, "__atomic_store_8", value, nothing, more),
+            .swap = try S.helper(m, "__atomic_exchange_8", value, back, more),
+            .fetchadd = try S.helper(m, "__atomic_fetch_add_8", value, back, more),
+            .cas = try S.helper(m, "__atomic_compare_exchange_8", .{ Loc.gp(a), Loc.gp(a + 1), y[0], y[1], fifth, sixth }, nothing, more),
+        };
+    }
     var six: [6]u32 = undefined;
     for (&six, 0..) |*l, i| l.* = Loc.gp(@intCast(10 + i));
     var float = six;
@@ -311,6 +460,8 @@ pub fn halvesOf(m: *Module) Error!ir.Halves {
 
 test "roles do not collide" {
     for (std.enums.values(Arch)) |a| {
+        // No C for these yet.
+        if (a == .powerpcle) continue;
         const abi: cabi.Abi = if (a == .x86_64) .sysv else .aapcs64;
         const c = clobbers(a, abi);
         const s = saved(a);
@@ -318,7 +469,8 @@ test "roles do not collide" {
         try std.testing.expectEqual(@as(u32, 0), c.sse & s.sse);
         try std.testing.expect((c.gp >> @intCast(first(a))) & 1 != 0);
         if (base(a)) |b| {
-            try std.testing.expect((s.gp >> @intCast(b)) & 1 != 0);
+            // SPARC: a window gives it.
+            try std.testing.expect((s.gp >> @intCast(b)) & 1 != 0 or (a == .sparc64 and b >= 16));
             try std.testing.expect(b != framePointer(a));
         }
     }

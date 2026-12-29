@@ -94,7 +94,7 @@ fn missing(mod: *const Module) ?[]const u8 {
         if (target.ptrBitWidth() == 32) return "the n32 ABI";
         if (!cpu.has(.mips, .mips64)) return "a processor before MIPS64";
     } else if (!cpu.has(.mips, .mips32)) return "a processor before MIPS32";
-    if (!cpu.has(.mips, .fpu_d) and hasFloat(target)) return "a processor with only small floats";
+    if (hasFloat(target) and (target.abi.float() == .hard32 or !cpu.has(.mips, .fpu_d))) return "a processor with only small floats";
     return switch (mod.code_model) {
         .default, .small, .medium => null,
         else => "this code model",
