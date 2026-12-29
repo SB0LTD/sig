@@ -649,7 +649,7 @@ fn makeLogical(
     }
 
     const flags: elf.SHF = .{ .ALLOC = true, .WRITE = result.write, .EXECINSTR = result.execute, .TLS = thread_local };
-    const name = try arena.dupeZ(u8, section.name);
+    const name = try arena.dupeSentinel(u8, section.name, 0);
     var items: std.ArrayList(Item) = .empty;
     var run: ?Run = null;
     if (result.reserve) run = try l.startRun(elf_file, &items, name, flags);
