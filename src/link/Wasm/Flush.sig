@@ -173,6 +173,7 @@ const SymbolTableOffsets = struct {
     data: u32,
     global: u32,
     section: u32,
+    event: u32,
     table: u32,
 };
 
@@ -211,6 +212,7 @@ const Relocation = struct {
         function: FunctionSymbolIndex,
         global: Wasm.GlobalIndex,
         table: Wasm.TableIndex,
+        event: Wasm.OutputTagIndex,
     };
 };
 
@@ -559,6 +561,10 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             if (wasm.import_table and name == wasm.preloaded_strings.__indirect_function_table) continue;
             const src_loc = table_import_id.value(wasm).source_location;
             src_loc.addError(wasm, "undefined table: {s}", .{name.slice(wasm)});
+        }
+        for (wasm.tag_imports.keys()) |name| {
+            const src_loc = wasm.object_tag_imports.getPtr(name).?.source_location;
+            src_loc.addError(wasm, "undefined exception tag: {s}", .{name.slice(wasm)});
         }
         for (f.data_imports.keys(), f.data_imports.values()) |name, data_import_id| {
             const src_loc = data_import_id.sourceLocation(wasm);
@@ -945,6 +951,12 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     for (wasm.functions.keys()) |function| {
         try f.func_types.put(gpa, function.typeIndex(wasm), {});
     }
+    for (wasm.tag_imports.keys()) |name| {
+        try f.func_types.put(gpa, wasm.object_tag_imports.getPtr(name).?.type, {});
+    }
+    for (wasm.tags.keys()) |tag| {
+        try f.func_types.put(gpa, tag.ptr(wasm).type_index, {});
+    }
     if (f.func_types.entries.len != 0) {
         const header_offset = try reserveVecSectionHeader(gpa, binary_bytes);
         for (f.func_types.keys()) |func_type_index| {
@@ -1051,6 +1063,17 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         }
         total_imports += f.global_imports.entries.len;
 
+        for (wasm.tag_imports.keys()) |symbol_name| {
+            const import = wasm.object_tag_imports.getPtr(symbol_name).?;
+            const module_name = import.module_name.unwrap() orelse wasm.preloaded_strings.env;
+            try appendString(gpa, binary_bytes, module_name.slice(wasm));
+            try appendString(gpa, binary_bytes, import.name.slice(wasm));
+            try binary_bytes.append(gpa, @backingInt(std.wasm.ExternalKind.tag));
+            try binary_bytes.append(gpa, 0); // the attribute: an exception
+            try appendLeb128(gpa, binary_bytes, @backingInt(FuncTypeIndex.fromTypeIndex(import.type, f)));
+        }
+        total_imports += wasm.tag_imports.entries.len;
+
         if (total_imports > 0) {
             replaceVecSectionHeader(binary_bytes, header_offset, .import, @intCast(total_imports));
             section_index += 1;
@@ -1089,6 +1112,18 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         const header_offset = try reserveVecSectionHeader(gpa, binary_bytes);
         try emitLimits(gpa, binary_bytes, wasm.memories.limits);
         replaceVecSectionHeader(binary_bytes, header_offset, .memory, 1);
+        section_index += 1;
+    }
+
+    // Tag section.
+    if (wasm.tags.entries.len > 0) {
+        const header_offset = try reserveVecSectionHeader(gpa, binary_bytes);
+        for (wasm.tags.keys()) |tag| {
+            try binary_bytes.append(gpa, 0); // the attribute: an exception
+            const type_index: FuncTypeIndex = .fromTypeIndex(tag.ptr(wasm).type_index, f);
+            try appendLeb128(gpa, binary_bytes, @backingInt(type_index));
+        }
+        replaceVecSectionHeader(binary_bytes, header_offset, .tag, @intCast(wasm.tags.entries.len));
         section_index += 1;
     }
 
@@ -1167,6 +1202,14 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             try appendLeb128(gpa, binary_bytes, @backingInt(exp.global_index));
         }
         exports_len += wasm.global_exports.items.len;
+
+        if (!is_obj) for (wasm.tags.keys(), wasm.tag_imports.entries.len..) |tag, tag_index| {
+            if (!tag.ptr(wasm).flags.isExported(comp.config.rdynamic)) continue;
+            try appendString(gpa, binary_bytes, tag.ptr(wasm).name.slice(wasm) orelse continue);
+            try binary_bytes.append(gpa, @backingInt(std.wasm.ExternalKind.tag));
+            try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(tag_index)));
+            exports_len += 1;
+        };
 
         if (exports_len > 0) {
             replaceVecSectionHeader(binary_bytes, header_offset, .@"export", @intCast(exports_len));
@@ -1549,6 +1592,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                         f.function_export_symbols.entries.len +
                         f.data_imports.entries.len + wasm.datas.entries.len + f.data_exports.entries.len +
                         f.global_imports.entries.len + wasm.globals.entries.len +
+                        wasm.tag_imports.entries.len + wasm.tags.entries.len +
                         f.custom_sections.entries.len +
                         wasm.table_imports.entries.len + wasm.tables.entries.len,
                 );
@@ -1687,7 +1731,25 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
 
                 // SYMTAB_EVENT
                 {
-                    // TODO not parsed yet
+                    symbol_table_offsets.event = symbol_count;
+                    for (wasm.tag_imports.keys(), 0..) |name, tag_index| {
+                        const import = wasm.object_tag_imports.getPtr(name).?;
+                        try binary_bytes.append(gpa, @backingInt(Object.Symbol.Tag.event));
+                        assert(import.flags.undefined);
+                        try appendLeb128(gpa, binary_bytes, import.flags.toAbiInteger());
+                        try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(tag_index)));
+                        if (import.flags.explicit_name) try appendString(gpa, binary_bytes, name.slice(wasm));
+                        symbol_count += 1;
+                    }
+                    for (wasm.tags.keys(), wasm.tag_imports.entries.len..) |tag, tag_index| {
+                        const ptr = tag.ptr(wasm);
+                        try binary_bytes.append(gpa, @backingInt(Object.Symbol.Tag.event));
+                        assert(!ptr.flags.undefined);
+                        try appendLeb128(gpa, binary_bytes, ptr.flags.toAbiInteger());
+                        try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(tag_index)));
+                        try appendString(gpa, binary_bytes, ptr.name.slice(wasm) orelse "");
+                        symbol_count += 1;
+                    }
                 }
 
                 // SYMTAB_SECTION
@@ -1899,8 +1961,12 @@ fn emitComdatInfo(f: *Flush, wasm: *Wasm, binary_bytes: *ArrayList(u8)) !void {
                         wasm,
                         .fromObjectGlobal(wasm, @fromBackingInt(@intCast(index))),
                     ) orelse continue),
+                    .event => @backingInt(Wasm.OutputTagIndex.fromObjectTag(
+                        wasm,
+                        @fromBackingInt(@intCast(index)),
+                    ) orelse continue),
                     // Sections of the same name become one, which belongs to no group.
-                    .section, .table, .event => continue,
+                    .section, .table => continue,
                 };
                 const gop = try groups.getOrPut(gpa, comdat.name);
                 if (!gop.found_existing) gop.value_ptr.* = .empty;
@@ -2577,7 +2643,10 @@ fn emitRelocSection(
                 const symbol_index: u32 = symbol_table_offsets.table + @backingInt(r.pointee.table);
                 try appendLeb128(gpa, binary_bytes, symbol_index);
             },
-            .event_index_leb => @panic("TODO"),
+            .event_index_leb => {
+                const symbol_index: u32 = symbol_table_offsets.event + @backingInt(r.pointee.event);
+                try appendLeb128(gpa, binary_bytes, symbol_index);
+            },
         }
         switch (r.tag) {
             .memory_addr_leb,
@@ -2838,6 +2907,19 @@ fn processRelocs(
                 .addend = addend,
             }),
 
+            .event_index_leb => out.appendAssumeCapacity(.{
+                .tag = .event_index_leb,
+                .offset = rebased_offset,
+                .pointee = .{ .event = .fromObjectTagHandlingWeak(wasm, pointee.tag) },
+                .addend = addend,
+            }),
+            .event_import_index_leb => out.appendAssumeCapacity(.{
+                .tag = .event_index_leb,
+                .offset = rebased_offset,
+                .pointee = .{ .event = .fromSymbolName(wasm, pointee.symbol_name) },
+                .addend = addend,
+            }),
+
             .type_index_leb => out.appendAssumeCapacity(.{
                 .tag = .type_index_leb,
                 .offset = rebased_offset,
@@ -2941,6 +3023,9 @@ fn applyRelocs(
 
             .table_number_leb => reloc_leb_table(sliced_code, .fromObjectTable(wasm, pointee.table)),
             .table_import_number_leb => reloc_leb_table(sliced_code, .fromSymbolName(wasm, pointee.symbol_name)),
+
+            .event_index_leb => reloc_leb_event(sliced_code, .fromObjectTagHandlingWeak(wasm, pointee.tag)),
+            .event_import_index_leb => reloc_leb_event(sliced_code, .fromSymbolName(wasm, pointee.symbol_name)),
 
             .type_index_leb => reloc_leb_type(sliced_code, .fromTypeIndex(pointee.type_index, &wasm.flush_buffer)),
         }
@@ -3050,6 +3135,10 @@ fn reloc_sleb64_addr(code: []u8, ra: RelocAddr) void {
 
 fn reloc_leb_table(code: []u8, table: Wasm.TableIndex) void {
     leb.writeFixed(5, code[0..5], .unsigned, @backingInt(table));
+}
+
+fn reloc_leb_event(code: []u8, tag: Wasm.OutputTagIndex) void {
+    leb.writeFixed(5, code[0..5], .unsigned, @backingInt(tag));
 }
 
 fn reloc_leb_type(code: []u8, index: FuncTypeIndex) void {

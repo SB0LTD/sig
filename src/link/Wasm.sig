@@ -105,6 +105,11 @@ object_table_imports: std.array_hash_map.Auto(String, TableImport) = .empty,
 /// All parsed table sections for all objects.
 object_tables: std.ArrayList(Table) = .empty,
 
+/// Exception tags by symbol name, imported and defined.
+object_tag_imports: std.array_hash_map.Auto(String, TagImport) = .empty,
+/// All exception tags of all objects.
+object_tags: std.ArrayList(ObjectTag) = .empty,
+
 /// All memory imports for all objects.
 object_memory_imports: std.array_hash_map.Auto(String, MemoryImport) = .empty,
 /// All parsed memory sections for all objects.
@@ -267,6 +272,11 @@ global_imports: std.array_hash_map.Auto(String, GlobalImportId) = .empty,
 /// Empty until prelink.
 tables: std.array_hash_map.Auto(TableImport.Resolution, void) = .empty,
 table_imports: std.array_hash_map.Auto(String, TableImport.Index) = .empty,
+
+/// Exception tags that will appear in the final binary.
+tags: std.array_hash_map.Auto(ObjectTagIndex, void) = .empty,
+/// Exception tags that something needs and no object defines.
+tag_imports: std.array_hash_map.Auto(String, void) = .empty,
 
 /// All functions that have had their address taken and therefore might be
 /// called via a `call_indirect` function.
@@ -567,6 +577,25 @@ pub const TableIndex = enum(u32) {
     pub fn fromSymbolName(wasm: *const Wasm, name: String) TableIndex {
         const import = wasm.object_table_imports.getPtr(name).?;
         return @fromBackingInt(@intCast(wasm.tables.getIndex(import.resolution).?));
+    }
+};
+
+/// Index into `tag_imports`, followed by `tags`.
+pub const OutputTagIndex = enum(u32) {
+    _,
+
+    pub fn fromObjectTag(wasm: *const Wasm, i: ObjectTagIndex) ?OutputTagIndex {
+        const index = wasm.tags.getIndex(i) orelse return null;
+        return @fromBackingInt(@intCast(wasm.tag_imports.entries.len + index));
+    }
+
+    pub fn fromObjectTagHandlingWeak(wasm: *const Wasm, i: ObjectTagIndex) OutputTagIndex {
+        return fromObjectTag(wasm, i.chaseWeak(wasm)).?;
+    }
+
+    pub fn fromSymbolName(wasm: *const Wasm, name: String) OutputTagIndex {
+        if (wasm.tag_imports.getIndex(name)) |i| return @fromBackingInt(@intCast(i));
+        return fromObjectTag(wasm, wasm.object_tag_imports.getPtr(name).?.resolution.unwrap().?).?;
     }
 };
 
@@ -1607,6 +1636,57 @@ pub const Table = extern struct {
             .min = t.limits_min,
             .max = t.limits_max,
         };
+    }
+};
+
+/// An exception tag. Its type is that of a function which takes what is thrown and returns nothing.
+pub const ObjectTag = extern struct {
+    /// `none` if this tag has no symbol describing it.
+    name: OptionalString,
+    flags: SymbolFlags,
+    type_index: FunctionType.Index,
+    object_index: ObjectIndex,
+};
+
+pub const TagImport = extern struct {
+    flags: SymbolFlags,
+    module_name: OptionalString,
+    /// May be different than the key which is a symbol name.
+    name: String,
+    source_location: SourceLocation,
+    resolution: Resolution,
+    type: FunctionType.Index,
+
+    pub const Resolution = enum(u32) {
+        unresolved = std.math.maxInt(u32),
+        /// Index into `object_tags`.
+        _,
+
+        pub fn fromObjectTag(i: ObjectTagIndex) Resolution {
+            const result: Resolution = @fromBackingInt(@backingInt(i));
+            assert(result != .unresolved);
+            return result;
+        }
+
+        pub fn unwrap(r: Resolution) ?ObjectTagIndex {
+            if (r == .unresolved) return null;
+            return @fromBackingInt(@backingInt(r));
+        }
+    };
+};
+
+/// Index into `object_tags`.
+pub const ObjectTagIndex = enum(u32) {
+    _,
+
+    pub fn ptr(index: ObjectTagIndex, wasm: *const Wasm) *ObjectTag {
+        return &wasm.object_tags.items[@backingInt(index)];
+    }
+
+    pub fn chaseWeak(i: ObjectTagIndex, wasm: *const Wasm) ObjectTagIndex {
+        const tag = ptr(i, wasm);
+        if (tag.flags.binding != .weak) return i;
+        return wasm.object_tag_imports.getPtr(tag.name.unwrap().?).?.resolution.unwrap().?;
     }
 };
 
@@ -3037,10 +3117,14 @@ pub const ObjectRelocation = struct {
         table_import_number_leb,
         /// Uses `Pointee.type_index`.
         type_index_leb,
+        /// Uses `Pointee.tag`.
+        event_index_leb,
+        /// Uses `Pointee.symbol_name`.
+        event_import_index_leb,
 
         pub fn fromType(t: Object.RelocationType) Tag {
             return switch (t) {
-                .event_index_leb => unreachable,
+                .event_index_leb => .event_index_leb,
                 .function_index_i32 => .function_index_i32,
                 .function_index_leb => .function_index_leb,
                 .function_offset_i32 => .function_offset_i32,
@@ -3072,7 +3156,7 @@ pub const ObjectRelocation = struct {
 
         pub fn fromTypeImport(t: Object.RelocationType) Tag {
             return switch (t) {
-                .event_index_leb => unreachable,
+                .event_index_leb => .event_import_index_leb,
                 .function_index_i32 => .function_import_index_i32,
                 .function_index_leb => .function_import_index_leb,
                 .function_offset_i32 => .function_import_offset_i32,
@@ -3111,6 +3195,7 @@ pub const ObjectRelocation = struct {
         function: ObjectFunctionIndex,
         global: ObjectGlobalIndex,
         table: ObjectTableIndex,
+        tag: ObjectTagIndex,
     };
 
     pub const Slice = extern struct {
@@ -3578,6 +3663,7 @@ fn loadNeededArchiveMembers(wasm: *Wasm) link.Error!void {
             &wasm.object_global_imports,
             &wasm.object_data_imports,
             &wasm.object_table_imports,
+            &wasm.object_tag_imports,
         }) |imports| {
             var i: usize = 0;
             while (i < imports.entries.len) : (i += 1) {
@@ -3606,6 +3692,7 @@ fn loadDefinition(wasm: *Wasm, name: String) link.Error!void {
     if (wasm.object_global_imports.getPtr(name)) |import| if (import.resolution != .unresolved) return;
     if (wasm.object_data_imports.getPtr(name)) |import| if (import.resolution != .unresolved) return;
     if (wasm.object_table_imports.getPtr(name)) |import| if (import.resolution != .unresolved) return;
+    if (wasm.object_tag_imports.getPtr(name)) |import| if (import.resolution != .unresolved) return;
     for (wasm.lazy_archives.items) |*lazy| {
         const offsets = lazy.archive.toc.get(name.slice(wasm)) orelse continue;
         for (offsets.items) |offset| {
@@ -3661,6 +3748,8 @@ pub fn deinit(wasm: *Wasm) void {
     wasm.object_globals.deinit(gpa);
     wasm.object_table_imports.deinit(gpa);
     wasm.object_tables.deinit(gpa);
+    wasm.object_tag_imports.deinit(gpa);
+    wasm.object_tags.deinit(gpa);
     wasm.object_memory_imports.deinit(gpa);
     wasm.object_memories.deinit(gpa);
     wasm.object_relocations.deinit(gpa);
@@ -3688,6 +3777,8 @@ pub fn deinit(wasm: *Wasm) void {
     wasm.global_imports.deinit(gpa);
     wasm.table_imports.deinit(gpa);
     wasm.tables.deinit(gpa);
+    wasm.tags.deinit(gpa);
+    wasm.tag_imports.deinit(gpa);
     wasm.data_imports.deinit(gpa);
     wasm.datas.deinit(gpa);
     wasm.data_segments.deinit(gpa);
@@ -4044,6 +4135,10 @@ pub fn prelink(wasm: *Wasm, prog_node: std.Progress.Node) link.Error!void {
         }
     }
 
+    for (wasm.object_tag_imports.keys(), wasm.object_tag_imports.values()) |name, *import| {
+        if (import.flags.isIncluded(rdynamic, is_obj)) try markTagImport(wasm, name, import);
+    }
+
     // Data that an object wants to keep is kept if anything else of the object is. Marking can bring
     // further objects in.
     while (true) {
@@ -4396,8 +4491,25 @@ fn markRelocations(wasm: *Wasm, relocs: ObjectRelocation.IterableSlice) link.Err
             => try markData(wasm, pointee.data),
 
             .type_index_leb => continue,
+
+            .event_index_leb => try markTag(wasm, pointee.tag.chaseWeak(wasm)),
+            .event_import_index_leb => {
+                const name = pointee.symbol_name;
+                try markTagImport(wasm, name, wasm.object_tag_imports.getPtr(name).?);
+            },
         }
     }
+}
+
+fn markTagImport(wasm: *Wasm, name: String, import: *TagImport) link.Error!void {
+    if (import.resolution.unwrap()) |i| return markTag(wasm, i);
+    try wasm.tag_imports.put(wasm.base.comp.gpa, name, {});
+}
+
+fn markTag(wasm: *Wasm, i: ObjectTagIndex) link.Error!void {
+    const gop = try wasm.tags.getOrPut(wasm.base.comp.gpa, i);
+    if (gop.found_existing) return;
+    try markObject(wasm, i.ptr(wasm).object_index);
 }
 
 fn markTable(wasm: *Wasm, i: ObjectTableIndex) link.Error!void {

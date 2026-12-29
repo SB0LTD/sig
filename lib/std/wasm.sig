@@ -621,6 +621,7 @@ pub const Section = enum(u8) {
     code,
     data,
     data_count,
+    tag,
     _,
 };
 
@@ -631,6 +632,7 @@ pub const ExternalKind = enum(u8) {
     table,
     memory,
     global,
+    tag,
 };
 
 /// Defines the enum values for each subsection id for the "Names" custom section
