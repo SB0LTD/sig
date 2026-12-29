@@ -31,7 +31,9 @@ extra_index: u32 = 0,
 
 pub fn isAbs(symbol: Symbol, elf_file: *Elf) bool {
     const file_ptr = symbol.file(elf_file).?;
-    if (file_ptr == .shared_object) return symbol.elfSym(elf_file).shndx == elf.SHN_ABS;
+    // An absolute symbol of a shared library can stand for one of another library: libc of illumos has
+    // `dl_iterate_phdr` as an absolute zero with the note that the dynamic linker has the function.
+    if (file_ptr == .shared_object) return false;
     return !symbol.flags.import and symbol.atom(elf_file) == null and
         symbol.mergeSubsection(elf_file) == null and symbol.outputShndx(elf_file) == null and
         (file_ptr != .linker_defined or symbol.flags.is_absolute);
@@ -236,6 +238,7 @@ pub fn dsoAlignment(symbol: Symbol, elf_file: *Elf) !u64 {
     assert(file_ptr == .shared_object);
     const shared_object = file_ptr.shared_object;
     const esym = symbol.elfSym(elf_file);
+    if (esym.shndx >= shared_object.parsed.sections.len) return 16; // in another library
     const shdr = shared_object.parsed.sections[esym.shndx];
     const alignment = @max(1, shdr.addralign);
     return if (esym.value == 0)
