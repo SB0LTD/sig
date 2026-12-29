@@ -1,5 +1,7 @@
 //! Which output sections belong to which program header, apart from `PT_LOAD`.
 
+pub const PT_ARM_EXIDX: elf.PT = @fromBackingInt(@intCast(0x70000001));
+
 /// Program headers of OpenBSD that describe one section each. The kernel fills the random data that
 /// the stack protector and retguard use, and reads the table of system call sites.
 pub const openbsd = struct {

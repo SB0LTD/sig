@@ -821,8 +821,8 @@ pub fn initRelaSections(self: *ZigObject, elf_file: *Elf) !void {
         const out_shndx = atom_ptr.output_section_index;
         const out_shdr = elf_file.sections.items(.shdr)[out_shndx];
         if (out_shdr.type == .NOBITS) continue;
-        const rela_sect_name = try gpa.printSentinel(".rela{s}", .{
-            elf_file.getShString(out_shdr.name),
+        const rela_sect_name = try gpa.printSentinel("{s}{s}", .{
+            if (elf_file.implicitAddends()) ".rel" else ".rela", elf_file.getShString(out_shdr.name),
         }, 0);
         defer gpa.free(rela_sect_name);
         _ = elf_file.sectionByName(rela_sect_name) orelse
@@ -842,8 +842,8 @@ pub fn addAtomsToRelaSections(self: *ZigObject, elf_file: *Elf) !void {
         const out_shndx = atom_ptr.output_section_index;
         const out_shdr = elf_file.sections.items(.shdr)[out_shndx];
         if (out_shdr.type == .NOBITS) continue;
-        const rela_sect_name = try gpa.printSentinel(".rela{s}", .{
-            elf_file.getShString(out_shdr.name),
+        const rela_sect_name = try gpa.printSentinel("{s}{s}", .{
+            if (elf_file.implicitAddends()) ".rel" else ".rela", elf_file.getShString(out_shdr.name),
         }, 0);
         defer gpa.free(rela_sect_name);
         const out_rela_shndx = elf_file.sectionByName(rela_sect_name).?;

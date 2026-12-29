@@ -203,6 +203,8 @@ const ProgramHeaderIndexes = struct {
     openbsd_mutable: OptionalProgramHeaderIndex = .none,
     openbsd_randomize: OptionalProgramHeaderIndex = .none,
     openbsd_syscalls: OptionalProgramHeaderIndex = .none,
+    /// The table of unwind information of 32-bit ARM.
+    arm_exidx: OptionalProgramHeaderIndex = .none,
 };
 
 /// When allocating, the ideal_capacity is calculated by
@@ -325,7 +327,7 @@ pub fn createEmpty(
             if (is_dyn_lib) break :b 0;
             if (output_mode == .Exe and (comp.config.pie or target.os.tag == .haiku)) break :b 0;
             break :b options.image_base orelse switch (ptr_width) {
-                .p32 => 0x10000,
+                .p32 => if (target.cpu.arch == .x86) 0x400000 else 0x10000,
                 .p64 => 0x1000000,
             };
         },
@@ -854,6 +856,7 @@ fn flushInner(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id) !void {
     // symbol for potential resolution at load-time.
     try self.resolveSymbols();
     self.markEhFrameAtomsDead();
+    if (self.getTarget().cpu.arch.isArm()) self.keepFirstAttributes();
     try self.resolveMergeSections();
 
     for (self.objects.items) |index| {
@@ -1002,6 +1005,7 @@ fn flushInner(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id) !void {
     } else {
         log.debug("flushing. no_entry_point_found = false", .{});
         diags.flags.no_entry_point_found = false;
+        if (self.getTarget().cpu.arch.isArm()) try self.finishUnwindTable();
         try finish.run(self);
         try self.writeElfHeader();
         try finish.writeBuildId(self);
@@ -1380,6 +1384,37 @@ pub fn markEhFrameAtomsDead(self: *Elf) void {
     }
 }
 
+/// `.ARM.attributes` says for which processors and with which conventions a file was made. The
+/// contents do not simply add up; the ones of the first file, normally the start-up code, stand for
+/// the output. Nothing reads them to run a program.
+fn keepFirstAttributes(self: *Elf) void {
+    var found = false;
+    for (self.objects.items) |index| {
+        const file_ptr = self.file(index).?;
+        if (!file_ptr.isAlive()) continue;
+        for (file_ptr.object.atoms_indexes.items) |atom_index| {
+            const atom_ptr = file_ptr.object.atom(atom_index) orelse continue;
+            if (!atom_ptr.alive or atom_ptr.inputShdr(self).type != elf.SHT.ARM_ATTRIBUTES) continue;
+            if (found) atom_ptr.alive = false;
+            found = true;
+        }
+    }
+}
+
+fn finishUnwindTable(self: *Elf) !void {
+    const gpa = self.base.comp.gpa;
+    const shndx = self.sectionByName(".ARM.exidx") orelse return;
+    const shdrs = self.sections.items(.shdr);
+    const table = try gpa.alloc(u8, try self.cast(usize, shdrs[shndx].size));
+    defer gpa.free(table);
+    try finish.readAll(self, table, shdrs[shndx].offset);
+    try arm.sortUnwindTable(gpa, table, @intCast(shdrs[shndx].addr));
+    try self.pwriteAll(table, shdrs[shndx].offset);
+    if (shdrs[shndx].flags.shf.LINK_ORDER) {
+        shdrs[shndx].link = self.sectionByName(".text") orelse 0;
+    }
+}
+
 fn markImportsExports(self: *Elf) void {
     const shared_objects = self.shared_objects.values();
     if (self.zigObjectPtr()) |zo| {
@@ -1484,6 +1519,9 @@ pub fn initOutputSection(self: *Elf, args: struct {
                 break :blk prefix;
             }
         }
+        if (self.getTarget().cpu.arch.isArm()) inline for (.{ ".ARM.exidx", ".ARM.extab" }) |prefix| {
+            if (mem.startsWith(u8, args.name, prefix ++ ".")) break :blk prefix;
+        };
         break :blk args.name;
     };
     const @"type" = tt: {
@@ -1793,6 +1831,7 @@ fn elfFlags(self: *Elf) u32 {
             .rve = target.cpu.has(.riscv, .e),
             .tso = target.cpu.has(.riscv, .ztso),
         })),
+        .arm, .thumb => arm.outputFlags(target, self.base.isRelocatable()),
         else => 0,
     };
 }
@@ -2051,7 +2090,7 @@ fn initSyntheticSections(self: *Elf) !void {
                 .name = try self.insertShString(".got.plt"),
                 .type = shtInt(.PROGBITS),
                 .flags = shfInt(.{ .ALLOC = true, .WRITE = true }),
-                .addralign = @alignOf(u64),
+                .addralign = ptr_size,
             });
         }
     } else {
@@ -2071,11 +2110,11 @@ fn initSyntheticSections(self: *Elf) !void {
     };
     if (needs_rela_dyn and self.section_indexes.rela_dyn == null) {
         self.section_indexes.rela_dyn = try self.addSection(.{
-            .name = try self.insertShString(".rela.dyn"),
-            .type = shtInt(.RELA),
+            .name = try self.insertShString(if (self.implicitAddends()) ".rel.dyn" else ".rela.dyn"),
+            .type = if (self.implicitAddends()) shtInt(.REL) else shtInt(.RELA),
             .flags = shfInt(.{ .ALLOC = true }),
-            .addralign = @alignOf(elf.Elf64.Rela),
-            .entsize = @sizeOf(elf.Elf64.Rela),
+            .addralign = ptr_size,
+            .entsize = self.relocSize(),
         });
     }
 
@@ -2090,11 +2129,11 @@ fn initSyntheticSections(self: *Elf) !void {
         }
         if (self.section_indexes.rela_plt == null) {
             self.section_indexes.rela_plt = try self.addSection(.{
-                .name = try self.insertShString(".rela.plt"),
-                .type = shtInt(.RELA),
+                .name = try self.insertShString(if (self.implicitAddends()) ".rel.plt" else ".rela.plt"),
+                .type = if (self.implicitAddends()) shtInt(.REL) else shtInt(.RELA),
                 .flags = shfInt(.{ .ALLOC = true }),
-                .addralign = @alignOf(elf.Elf64.Rela),
-                .entsize = @sizeOf(elf.Elf64.Rela),
+                .addralign = ptr_size,
+                .entsize = self.relocSize(),
             });
         }
     }
@@ -2149,8 +2188,8 @@ fn initSyntheticSections(self: *Elf) !void {
                 .name = try self.insertShString(".dynamic"),
                 .flags = shfInt(.{ .ALLOC = true, .WRITE = true }),
                 .type = shtInt(.DYNAMIC),
-                .entsize = @sizeOf(elf.Elf64.Dyn),
-                .addralign = @alignOf(elf.Elf64.Dyn),
+                .entsize = class32.size(elf.Elf64.Dyn, self.ptr_width == .p32),
+                .addralign = ptr_size,
             });
         }
         if (self.section_indexes.dynsymtab == null) {
@@ -2158,8 +2197,8 @@ fn initSyntheticSections(self: *Elf) !void {
                 .name = try self.insertShString(".dynsym"),
                 .flags = shfInt(.{ .ALLOC = true }),
                 .type = shtInt(.DYNSYM),
-                .addralign = @alignOf(elf.Elf64.Sym),
-                .entsize = @sizeOf(elf.Elf64.Sym),
+                .addralign = ptr_size,
+                .entsize = class32.size(elf.Elf64.Sym, self.ptr_width == .p32),
                 .info = 1,
             });
         }
@@ -2177,7 +2216,7 @@ fn initSyntheticSections(self: *Elf) !void {
                 .name = try self.insertShString(".gnu.hash"),
                 .flags = shfInt(.{ .ALLOC = true }),
                 .type = shtInt(.GNU_HASH),
-                .addralign = 8,
+                .addralign = ptr_size,
             });
         }
 
@@ -2261,7 +2300,7 @@ pub fn initShStrtab(self: *Elf) !void {
 }
 
 pub fn initSpecialPhdrs(self: *Elf) !void {
-    comptime assert(max_number_of_special_phdrs == 10);
+    comptime assert(max_number_of_special_phdrs == 11);
 
     if (self.section_indexes.interp != null and self.phdr_indexes.interp == .none) {
         self.phdr_indexes.interp = (try self.addPhdr(.{
@@ -2319,6 +2358,7 @@ pub fn initSpecialPhdrs(self: *Elf) !void {
         .{ ".openbsd.mutable", segments.openbsd.PT_MUTABLE, .{ .R = true, .W = true }, &self.phdr_indexes.openbsd_mutable },
         .{ ".openbsd.randomdata", segments.openbsd.PT_RANDOMIZE, .{ .R = true, .W = true }, &self.phdr_indexes.openbsd_randomize },
         .{ ".openbsd.syscalls", segments.openbsd.PT_SYSCALLS, .{ .R = true }, &self.phdr_indexes.openbsd_syscalls },
+        .{ ".ARM.exidx", segments.PT_ARM_EXIDX, .{ .R = true }, &self.phdr_indexes.arm_exidx },
     }) |entry| {
         const name, const pt, const flags, const index = entry;
         if (index.* != .none or self.sectionByName(name) == null) continue;
@@ -2557,7 +2597,7 @@ fn shdrRank(shdr: elf.Elf64.Shdr, shstrtab: []const u8) u8 {
 
         .DYNAMIC => return 0xf2,
 
-        .RELA, .GROUP => return 0xf,
+        .REL, .RELA, .GROUP => return 0xf,
 
         .PROGBITS => if (flags.ALLOC) {
             if (flags.EXECINSTR) {
@@ -2583,6 +2623,8 @@ fn shdrRank(shdr: elf.Elf64.Shdr, shstrtab: []const u8) u8 {
         .NOBITS => return if (flags.TLS) 0xf4 else 0xf8,
         .SYMTAB => return 0xfb,
         .STRTAB => return if (mem.eql(u8, name, ".dynstr")) 0x5 else 0xfc,
+        // Read-only data like `.eh_frame`.
+        elf.SHT.ARM_EXIDX => return if (flags.ALLOC) 0xe1 else 0xff,
         else => return 0xff,
     }
 }
@@ -2664,7 +2706,7 @@ pub fn sortShdrs(
         for (atom_list.atoms.keys()) |ref| {
             fileLookup(files, ref.file, zig_object_ptr).?.atom(ref.index).?.output_section_index = atom_list.output_section_index;
         }
-        if (shdr.type == .RELA) {
+        if (shdr.type == .RELA or shdr.type == .REL) {
             shdr.link = section_indexes.symtab orelse 0;
             shdr.info = backlinks[shdr.info];
         }
@@ -2792,11 +2834,11 @@ fn updateSectionSizes(self: *Elf) !void {
         for (self.objects.items) |index| {
             num += self.file(index).?.object.num_dynrelocs;
         }
-        shdrs[shndx].size = num * @sizeOf(elf.Elf64.Rela);
+        shdrs[shndx].size = num * self.relocSize();
     }
 
     if (self.section_indexes.rela_plt) |index| {
-        shdrs[index].size = self.plt.numRela() * @sizeOf(elf.Elf64.Rela);
+        shdrs[index].size = self.plt.numRela() * self.relocSize();
     }
 
     if (self.section_indexes.copy_rel) |index| {
@@ -2820,7 +2862,7 @@ fn updateSectionSizes(self: *Elf) !void {
     }
 
     if (self.section_indexes.dynsymtab) |index| {
-        shdrs[index].size = self.dynsym.size();
+        shdrs[index].size = self.dynsym.size(self);
     }
 
     if (self.section_indexes.dynstrtab) |index| {
@@ -3221,6 +3263,7 @@ fn allocateSpecialPhdrs(self: *Elf) void {
         .{ self.phdr_indexes.openbsd_mutable, ".openbsd.mutable" },
         .{ self.phdr_indexes.openbsd_randomize, ".openbsd.randomdata" },
         .{ self.phdr_indexes.openbsd_syscalls, ".openbsd.syscalls" },
+        .{ self.phdr_indexes.arm_exidx, ".ARM.exidx" },
     }) |pair| {
         const index = pair[0].int() orelse continue;
         const shdr = slice.items(.shdr)[self.sectionByName(pair[1]).?];
@@ -3502,7 +3545,7 @@ fn writeSyntheticSections(self: *Elf) !void {
 
     if (self.section_indexes.dynsymtab) |shndx| {
         const shdr = slice.items(.shdr)[shndx];
-        var buffer = try std.Io.Writer.Allocating.initCapacity(gpa, self.dynsym.size());
+        var buffer = try std.Io.Writer.Allocating.initCapacity(gpa, self.dynsym.size(self));
         defer buffer.deinit();
         try self.dynsym.write(self, &buffer.writer);
         try self.pwriteAll(buffer.written(), shdr.offset);
@@ -3550,7 +3593,7 @@ fn writeSyntheticSections(self: *Elf) !void {
         try self.got.addRela(self);
         try self.copy_rel.addRela(self);
         self.sortRelaDyn();
-        try self.pwriteAll(@ptrCast(self.rela_dyn.items), shdr.offset);
+        try self.writeDynamicRelocs(self.rela_dyn.items, shdr);
     }
 
     if (self.section_indexes.plt) |shndx| {
@@ -3580,11 +3623,29 @@ fn writeSyntheticSections(self: *Elf) !void {
     if (self.section_indexes.rela_plt) |shndx| {
         const shdr = slice.items(.shdr)[shndx];
         try self.plt.addRela(self);
-        try self.pwriteAll(@ptrCast(self.rela_plt.items), shdr.offset);
+        try self.writeDynamicRelocs(self.rela_plt.items, shdr);
     }
 
     try self.writeSymtab();
     try self.writeShStrtab();
+}
+
+/// `SHT_REL`: the addends are in the section contents already.
+fn writeDynamicRelocs(self: *Elf, relocs: []const elf.Elf64.Rela, shdr: elf.Elf64.Shdr) !void {
+    var buffer: std.Io.Writer.Allocating = try .initCapacity(self.base.comp.gpa, @intCast(relocs.len * self.relocSize()));
+    defer buffer.deinit();
+    try class32.writeRelocs(&buffer.writer, relocs, self.ptr_width == .p32, shdr.type == .REL);
+    try self.pwriteAll(buffer.written(), shdr.offset);
+}
+
+/// Whether relocations of the output keep their addends in the section contents.
+pub fn implicitAddends(self: *const Elf) bool {
+    return self.ptr_width == .p32 and class32.hasImplicitAddends(self.getTarget().cpu.arch);
+}
+
+/// The size of a relocation of the output.
+pub fn relocSize(self: *const Elf) usize {
+    return class32.relocSize(self.ptr_width == .p32, self.implicitAddends());
 }
 
 pub fn writeShStrtab(self: *Elf) !void {
@@ -3799,21 +3860,13 @@ pub fn addPhdr(self: *Elf, opts: struct {
 }
 
 pub fn addRelaShdr(self: *Elf, name: u32, shndx: u32) !u32 {
-    const entsize: u64 = switch (self.ptr_width) {
-        .p32 => @sizeOf(elf.Elf32.Rela),
-        .p64 => @sizeOf(elf.Elf64.Rela),
-    };
-    const addralign: u64 = switch (self.ptr_width) {
-        .p32 => @alignOf(elf.Elf32.Rela),
-        .p64 => @alignOf(elf.Elf64.Rela),
-    };
     return self.addSection(.{
         .name = name,
-        .type = shtInt(.RELA),
+        .type = if (self.implicitAddends()) shtInt(.REL) else shtInt(.RELA),
         .flags = shfInt(.{ .INFO_LINK = true }),
-        .entsize = entsize,
+        .entsize = self.relocSize(),
         .info = shndx,
-        .addralign = addralign,
+        .addralign = self.ptrWidthBytes(),
     });
 }
 
@@ -4061,7 +4114,8 @@ pub fn mergeSection(self: *Elf, index: Merge.Section.Index) *Merge.Section {
 
 pub fn gotAddress(self: *Elf) i64 {
     const shndx = blk: {
-        if (self.getTarget().cpu.arch == .x86_64 and self.section_indexes.got_plt != null)
+        if ((self.getTarget().cpu.arch == .x86_64 or self.getTarget().cpu.arch == .x86) and
+            self.section_indexes.got_plt != null)
             break :blk self.section_indexes.got_plt.?;
         break :blk if (self.section_indexes.got) |shndx| shndx else null;
     };
@@ -4072,7 +4126,8 @@ pub fn tpAddress(self: *Elf) i64 {
     const index = self.phdr_indexes.tls.int() orelse return 0;
     const phdr = self.phdrs.items[index];
     const addr = switch (self.getTarget().cpu.arch) {
-        .x86_64 => mem.alignForward(u64, phdr.vaddr + phdr.memsz, phdr.@"align"),
+        .x86_64, .x86 => mem.alignForward(u64, phdr.vaddr + phdr.memsz, phdr.@"align"),
+        .arm, .thumb => mem.alignBackward(u64, phdr.vaddr - 8, phdr.@"align"),
         .aarch64, .aarch64be => mem.alignBackward(u64, phdr.vaddr - 16, phdr.@"align"),
         .riscv64, .riscv64be => phdr.vaddr,
         else => |arch| std.debug.panic("TODO implement getTpAddress for {s}", .{@tagName(arch)}),
@@ -4452,9 +4507,9 @@ fn requiresThunks(self: Elf) bool {
     // A linker script leaves no room for thunks: a branch that does not reach is an error.
     if (self.scriptSections() != null) return false;
     return switch (self.getTarget().cpu.arch) {
-        .aarch64, .aarch64be => true,
-        .x86_64, .riscv64, .riscv64be => false,
-        else => @panic("TODO unimplemented architecture"),
+        .aarch64, .aarch64be, .arm, .thumb => true,
+        // The branches of the others reach everything, or calls are longer sequences.
+        else => false,
     };
 }
 
@@ -4464,7 +4519,7 @@ fn requiresThunks(self: Elf) bool {
 /// Bump these numbers when adding or deleting a Zig specific pre-allocated segment, or adding
 /// more special-purpose program headers.
 const max_number_of_object_segments = 9;
-const max_number_of_special_phdrs = 10;
+const max_number_of_special_phdrs = 11;
 
 const default_entry_addr = 0x8000000;
 
@@ -4699,8 +4754,9 @@ fn createThunks(elf_file: *Elf, atom_list: *AtomList) !void {
     // `2^(jump_bits - 1) - margin` where margin is some arbitrary number.
     const max_distance = switch (cpu_arch) {
         .aarch64, .aarch64be => 0x500_000,
-        .x86_64, .riscv64, .riscv64be => unreachable,
-        else => @panic("unhandled arch"),
+        // A conditional branch of Thumb-2 reaches 1 MiB.
+        .arm, .thumb => 0xc0000,
+        else => unreachable, // see `requiresThunks`
     };
 
     const advance = struct {
@@ -4759,8 +4815,20 @@ fn createThunks(elf_file: *Elf, atom_list: *AtomList) !void {
                         _ = math.cast(i28, taddr + rel.addend - saddr) orelse break :r false;
                         break :r true;
                     },
-                    .x86_64, .riscv64, .riscv64be => unreachable,
-                    else => @panic("unsupported arch"),
+                    .arm, .thumb => r: {
+                        const r_type: elf.R_ARM = @fromBackingInt(@intCast(rel.info.type));
+                        if (arm.scan(r_type) != .plt) break :r true;
+                        const target_ref = file_ptr.resolveSymbol(rel.info.sym, elf_file);
+                        const target = elf_file.symbol(target_ref).?;
+                        if (target.flags.has_plt) break :r false;
+                        if (atom_ptr.output_section_index != target.output_section_index) break :r false;
+                        const target_atom = target.atom(elf_file).?;
+                        if (target_atom.value == -1) break :r false;
+                        const saddr = atom_ptr.address(elf_file) + @as(i64, @intCast(rel.offset));
+                        const taddr = Atom.armTarget(target, elf_file, arm.fromThumb(r_type));
+                        break :r arm.reaches(r_type, taddr + rel.addend, saddr);
+                    },
+                    else => unreachable,
                 };
                 if (is_reachable) continue;
                 const target = file_ptr.resolveSymbol(rel.info.sym, elf_file);
@@ -4769,7 +4837,7 @@ fn createThunks(elf_file: *Elf, atom_list: *AtomList) !void {
             atom_ptr.addExtra(.{ .thunk = thunk_index }, elf_file);
         }
 
-        thunk_ptr.value = try advance(atom_list, thunk_ptr.size(elf_file), Atom.Alignment.fromNonzeroByteUnits(2));
+        thunk_ptr.value = try advance(atom_list, thunk_ptr.size(elf_file), Atom.Alignment.fromNonzeroByteUnits(4));
 
         log.debug("thunk({d}) : {f}", .{ thunk_index, thunk_ptr.fmt(elf_file) });
     }

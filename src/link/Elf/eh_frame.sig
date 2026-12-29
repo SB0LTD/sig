@@ -308,6 +308,17 @@ fn resolveReloc(rec: anytype, sym: *const Symbol, rel: elf.Elf64.Rela, elf_file:
         .x86_64 => try x86_64.resolveReloc(rec, elf_file, rel, P, S + A, contents[offset..]),
         .aarch64, .aarch64be => try aarch64.resolveReloc(rec, elf_file, rel, P, S + A, contents[offset..]),
         .riscv64, .riscv64be => try riscv.resolveReloc(rec, elf_file, rel, P, S + A, contents[offset..]),
+        .x86, .arm, .thumb => {
+            const kind = relocation.ehFrame32(cpu_arch, rel.info.type) orelse return reportInvalidReloc(rec, elf_file, rel);
+            const value = switch (kind) {
+                .none => return,
+                .absolute => S + A,
+                .relative => S + A - P,
+            };
+            if (contents.len - offset < 4) return reportInvalidReloc(rec, elf_file, rel);
+            std.mem.writeInt(u32, contents[offset..][0..4], class32.wrap(value) catch
+                return reportInvalidReloc(rec, elf_file, rel), .little);
+        },
         else => return error.UnsupportedCpuArch,
     }
 }
@@ -623,6 +634,7 @@ const dev = @import("../../dev.sig");
 const elf = std.elf;
 const math = std.math;
 const relocs_log = std.log.scoped(.link_relocs);
+const class32 = @import("class32.sig");
 const relocation = @import("relocation.sig");
 const riscv64 = @import("riscv64.sig");
 

@@ -37,6 +37,7 @@ output_symtab_ctx: Elf.SymtabCtx = .{},
 
 const optional_names = [_][]const u8{
     "__bss_start", "edata", "_edata", "etext", "_etext", "end", "__executable_start",
+    "__exidx_start", "__exidx_end",
 };
 
 pub fn deinit(self: *LinkerDefined, allocator: Allocator) void {
@@ -163,8 +164,8 @@ pub fn initSymbols(self: *LinkerDefined, elf_file: *Elf) !void {
     }
 
     self.dso_handle_index = self.newSymbolAssumeCapacity(try self.addString(gpa, "__dso_handle"), elf_file);
-    self.rela_iplt_start_index = self.newSymbolAssumeCapacity(try self.addString(gpa, "__rela_iplt_start"), elf_file);
-    self.rela_iplt_end_index = self.newSymbolAssumeCapacity(try self.addString(gpa, "__rela_iplt_end"), elf_file);
+    self.rela_iplt_start_index = self.newSymbolAssumeCapacity(try self.addString(gpa, if (elf_file.implicitAddends()) "__rel_iplt_start" else "__rela_iplt_start"), elf_file);
+    self.rela_iplt_end_index = self.newSymbolAssumeCapacity(try self.addString(gpa, if (elf_file.implicitAddends()) "__rel_iplt_end" else "__rela_iplt_end"), elf_file);
 
     if (elf_file.getTarget().cpu.arch.isRiscv() and !elf_file.isEffectivelyDynLib()) {
         self.global_pointer_index = self.newSymbolAssumeCapacity(try self.addString(gpa, "__global_pointer$"), elf_file);
@@ -332,7 +333,7 @@ pub fn allocateSymbols(self: *LinkerDefined, elf_file: *Elf) void {
     }
 
     // _GLOBAL_OFFSET_TABLE_
-    if (elf_file.getTarget().cpu.arch == .x86_64) {
+    if (elf_file.getTarget().cpu.arch == .x86_64 or elf_file.getTarget().cpu.arch == .x86) {
         if (elf_file.section_indexes.got_plt) |shndx| {
             const shdr = shdrs[shndx];
             allocSymbol(self, self.got_index.?, shdr.addr, shndx, elf_file);
@@ -369,7 +370,7 @@ pub fn allocateSymbols(self: *LinkerDefined, elf_file: *Elf) void {
         if (link_mode != .static or comp.config.pie) break :blk;
         const shdr = shdrs[shndx];
         const end_addr = shdr.addr + shdr.size;
-        const start_addr = end_addr - elf_file.calcNumIRelativeRelocs() * @sizeOf(elf.Elf64.Rela);
+        const start_addr = end_addr - elf_file.calcNumIRelativeRelocs() * elf_file.relocSize();
         allocSymbol(self, self.rela_iplt_start_index.?, start_addr, shndx, elf_file);
         allocSymbol(self, self.rela_iplt_end_index.?, end_addr, shndx, elf_file);
     }
@@ -405,7 +406,11 @@ pub fn allocateSymbols(self: *LinkerDefined, elf_file: *Elf) void {
                 text_end
             else if (mem.eql(u8, name, "__executable_start"))
                 .{ .value = elf_file.image_base, .osec = 1 }
-            else
+            else if (mem.startsWith(u8, name, "__exidx_")) exidx: {
+                const shndx = elf_file.sectionByName(".ARM.exidx") orelse break :exidx .{};
+                const at_end = mem.eql(u8, name, "__exidx_end");
+                break :exidx .{ .value = shdrs[shndx].addr + (if (at_end) shdrs[shndx].size else 0), .osec = shndx };
+            } else
                 end;
             allocSymbol(self, index, boundary.value, boundary.osec, elf_file);
         }

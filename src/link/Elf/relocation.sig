@@ -133,6 +133,25 @@ pub fn implicitAddend(arch: std.Target.Cpu.Arch, r_type: u32, bytes: []const u8,
     };
 }
 
+/// What a relocation in `.eh_frame` of a 32-bit processor puts into four bytes. Null: not there.
+pub fn ehFrame32(arch: std.Target.Cpu.Arch, r_type: u32) ?enum { none, absolute, relative } {
+    switch (arch) {
+        .x86 => return switch (@as(elf.R_386, @fromBackingInt(@intCast(r_type)))) {
+            .NONE => .none,
+            .@"32" => .absolute,
+            .PC32 => .relative,
+            else => null,
+        },
+        .arm, .thumb => return switch (@as(elf.R_ARM, @fromBackingInt(@intCast(r_type)))) {
+            .NONE => .none,
+            .ABS32 => .absolute,
+            .REL32 => .relative,
+            else => null,
+        },
+        else => return null,
+    }
+}
+
 /// The opposite of `implicitAddend`.
 pub fn writeAddend(arch: std.Target.Cpu.Arch, r_type: u32, bytes: []u8, at: usize, addend: i64) error{Overflow}!void {
     return switch (arch) {
