@@ -2128,7 +2128,7 @@ pub fn compilerBackend(t: *const std.Target, use_llvm: bool) std.lang.CompilerBa
         .powerpc, .powerpcle, .powerpc64, .powerpc64le => .stage2_powerpc,
         .riscv32, .riscv64 => .stage2_riscv64,
         .s390x => .stage2_s390x,
-        .sparc64 => .stage2_sparc64,
+        .sparc, .sparc64 => .stage2_sparc64,
         .spirv32, .spirv64 => .stage2_spirv,
         .wasm32, .wasm64 => .stage2_wasm,
         .x86, .x86c16 => .stage2_x86,

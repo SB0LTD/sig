@@ -101,6 +101,15 @@ comptime {
         symbol(&_Q_fle, "_Q_fle");
         symbol(&_Q_fgt, "_Q_fgt");
         symbol(&_Q_fge, "_Q_fge");
+        // What the compiler itself calls.
+        symbol(&__cmptf2, "__cmptf2");
+        symbol(&__cmptf2, "__eqtf2");
+        symbol(&__cmptf2, "__netf2");
+        symbol(&__cmptf2, "__lttf2");
+        symbol(&__cmptf2, "__letf2");
+        symbol(&__getf2, "__gttf2");
+        symbol(&__getf2, "__getf2");
+        symbol(&__unordtf2, "__unordtf2");
     } else {
         symbol(&__cmptf2, "__cmptf2");
         symbol(&__cmptf2, "__eqtf2");

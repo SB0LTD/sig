@@ -15,6 +15,8 @@ comptime {
         symbol(&__divtf3, "__divtf3");
     } else if (compiler_rt.want_sparc32_abi) {
         symbol(&__divtf3, "_Q_div");
+        // What the compiler itself calls.
+        symbol(&__divtf3, "__divtf3");
     } else {
         symbol(&__divtf3, "__divtf3");
     }

@@ -555,7 +555,7 @@ pub fn resolve(options: Options) ResolveError!Config {
         // nor 32-bit x86, nor AVR, nor 32-bit ARM, nor s390x, nor MIPS, nor PowerPC, nor SPARC,
         // nor M68k.
         const cpu_arch = target.cpu.arch;
-        if ((cpu_arch == .x86 or cpu_arch == .avr or cpu_arch == .s390x or cpu_arch == .sparc64 or cpu_arch == .m68k or cpu_arch.isPowerpc() or cpu_arch.isArm() or cpu_arch.isMips()) and target.ofmt == .elf) break :b true;
+        if ((cpu_arch == .x86 or cpu_arch == .avr or cpu_arch == .s390x or cpu_arch.isSparc() or cpu_arch == .m68k or cpu_arch.isPowerpc() or cpu_arch.isArm() or cpu_arch.isMips()) and target.ofmt == .elf) break :b true;
 
         break :b options.incremental;
     };

@@ -275,7 +275,8 @@ fn own(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Error
     // Stack and frames.
     if (is(name, &.{ "alloca", "alloca_uninitialized", "alloca_with_align", "alloca_with_align_uninitialized" })) {
         const n = try l.toInt(try l.expr(args[0]), l.repOf(args[0].qt(l.tree)), l.ptrInt());
-        const bits = if (args.len > 1) l.intConst(args[1]) orelse 128 else 128;
+        const usual: i64 = 8 * machine.stackAlign(l.m.arch);
+        const bits = if (args.len > 1) l.intConst(args[1]) orelse usual else usual;
         if (bits < 8 or bits > 1 << 20 or !std.math.isPowerOfTwo(bits)) return l.no(node, "this alignment");
         return .{ .v = try l.allocate(n, @intCast(@divExact(bits, 8))) };
     }
@@ -284,7 +285,7 @@ fn own(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Error
         if (level < 0 or level > 64) return l.no(node, "this level");
         const ret = name[0] == 'r';
         if (ret and level == 0) return .{ .v = try l.add(.{ .op = .frame, .ty = l.ptr, .imm = 0 }) };
-        if (level != 0 and (l.m.arch.isMips() or l.m.arch == .sparc64)) return l.no(node, "the frame of a caller on this processor");
+        if (level != 0 and (l.m.arch.isMips() or l.m.arch == .sparc64 or l.m.arch == .avr)) return l.no(node, "the frame of a caller on this processor");
         var p = try l.add(.{ .op = .frame, .ty = l.ptr, .imm = 1 });
         // The frame pointer the caller had and the return address: at the frame pointer and behind
         // it, or, on RISC-V and LoongArch, below it the other way round.
@@ -297,6 +298,7 @@ fn own(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Error
         for (0..@intCast(level)) |_| p = try l.load(l.ptr, .{ .p = p, .off = if (below) -2 * w else 0 }, false);
         return .{ .v = if (ret) try l.load(l.ptr, .{ .p = p, .off = if (below) -w else link }, false) else p };
     }
+    if (eql(u8, name, "dwarf_cfa") and l.m.arch == .avr) return l.no(node, "this builtin on this processor");
     if (eql(u8, name, "dwarf_cfa")) return .{ .v = try l.binc(.add, l.ptr, try l.add(.{ .op = .frame, .ty = l.ptr, .imm = 1 }), if (l.m.arch.isPpc() or l.m.arch == .sparc64) 0 else l.stackArguments(l.va.on)) };
     if (eql(u8, name, "eh_return_data_regno")) {
         const n = l.intConst(args[0]) orelse return l.no(node, name);
@@ -561,7 +563,7 @@ fn magnitude(l: *Lower, rep: Rep, v: Value) Error!Value {
 }
 /// Where the sign of a long float is.
 fn signAt(l: *const Lower, rep: Rep) i64 {
-    return if (rep == .x87) 9 else if (l.isBig()) 0 else 15;
+    return if (l.isBig()) 0 else if (rep == .x87) 9 else 15;
 }
 /// The byte with the sign.
 fn signByte(l: *Lower, rep: Rep, v: Value) Error!V {
@@ -639,6 +641,7 @@ fn floats(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Er
             .flt, .x87, .quad => {},
             else => return l.no(node, "this builtin with this type"),
         }
+        const c_int = machine.int(l.m.arch);
         const v = try l.expr(arg);
         if (starts(u8, name, "isnan")) return try result(l, qt, try l.compare(.not_equal_expr, r, v, v), .i8);
         const m = try magnitude(l, r, v);
@@ -646,8 +649,8 @@ fn floats(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Er
         const infinite = try l.compare(.equal_expr, r, m, inf);
         if (eql(u8, name, "isinf_sign")) {
             const neg = try l.cmpc(.slt, .i8, try signByte(l, r, v), 0);
-            const s = try l.sel(.i32, neg, try l.con(.i32, -1), try l.con(.i32, 1));
-            return .{ .v = try l.sel(.i32, infinite, s, try l.con(.i32, 0)) };
+            const s = try l.sel(c_int, neg, try l.con(c_int, -1), try l.con(c_int, 1));
+            return .{ .v = try l.sel(c_int, infinite, s, try l.con(c_int, 0)) };
         }
         if (starts(u8, name, "isinf")) return try result(l, qt, infinite, .i8);
         const finite = try l.compare(.less_than_expr, r, m, inf);
@@ -665,15 +668,15 @@ fn floats(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Er
         if (args.len != 6) return l.no(node, name);
         var k: [5]V = undefined;
         for (&k, args[0..5]) |*to, n| to.* = (try l.expr(n)).v;
-        const small = try l.sel(.i32, zero, k[4], k[3]);
-        const some = try l.sel(.i32, normal, k[2], small);
-        const known = try l.sel(.i32, infinite, k[1], some);
-        return .{ .v = try l.sel(.i32, try l.compare(.not_equal_expr, r, v, v), k[0], known) };
+        const small = try l.sel(c_int, zero, k[4], k[3]);
+        const some = try l.sel(c_int, normal, k[2], small);
+        const known = try l.sel(c_int, infinite, k[1], some);
+        return .{ .v = try l.sel(c_int, try l.compare(.not_equal_expr, r, v, v), k[0], known) };
     }
     if (is(name, &.{ "isgreater", "isgreaterequal", "isless", "islessequal", "islessgreater", "isunordered" })) {
         const r0 = l.repOf(args[0].qt(l.tree));
         const r1 = l.repOf(args[1].qt(l.tree));
-        const r: Rep = if (r0 == .quad or r1 == .quad) .quad else if (r0 == .x87 or r1 == .x87) .x87 else .{ .flt = .f64 };
+        const r: Rep = if (r0 == .quad or r1 == .quad) .quad else if (r0 == .x87 or r1 == .x87) .x87 else .{ .flt = if (l.m.arch == .avr) .f32 else .f64 };
         const a = try l.convert(try l.expr(args[0]), r0, r);
         const b = try l.convert(try l.expr(args[1]), r1, r);
         const c = if (eql(u8, name, "isunordered"))
@@ -773,14 +776,15 @@ fn vaArg(l: *Lower, node: Node.Index, list: Node.Index, qt: QualType) Error!Valu
         },
         // One pointer over words, the first of which came in registers.
         else => {
-            const w = l.word();
+            // AVR has no gaps between them.
+            const w: u32 = if (l.m.arch == .avr) 1 else l.word();
             const by_ref = pass.kind == .pointer;
             var alignment: u32 = w;
             if (l.m.arch == .x86) {
                 for (t.leaves) |x| if (x.size == 16 and x.kind != .int) {
                     alignment = 16;
                 };
-            } else if (!by_ref and t.alignment >= 2 * w and (abi != .elfv2 or t.aggregate)) alignment = 2 * w;
+            } else if (!by_ref and l.m.arch != .m68k and l.m.arch != .avr and t.alignment >= 2 * w and (abi != .elfv2 or t.aggregate)) alignment = 2 * w;
             var cur = try l.load(l.ptr, p, false);
             if (alignment > w) cur = try l.binc(.@"and", l.ptr, try l.binc(.add, l.ptr, cur, alignment - 1), -@as(i64, alignment));
             const size = if (by_ref) w else std.mem.alignForward(u32, t.size, w);

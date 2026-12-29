@@ -1357,7 +1357,7 @@ pub const CompilerBackend = enum(u64) {
     /// riscv64 backend.
     stage2_riscv64 = 9,
     /// The reference implementation self-hosted compiler of Sig, using the
-    /// sparc64 backend.
+    /// sparc64 backend, which is also that for SPARC of 32 bits.
     stage2_sparc64 = 10,
     /// The reference implementation self-hosted compiler of Sig, using the
     /// spirv backend.

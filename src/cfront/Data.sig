@@ -47,7 +47,17 @@ pub fn write(d: *Data) Error!void {
     for (d.relocs.items) |r| {
         try d.m.writeBytes(d.bytes.items[at..@intCast(r.off)]);
         const name = try d.m.quoted(r.name);
-        const what = if (r.size == 8) ".quad" else ".long";
+        const what = switch (r.size) {
+            2 => ".word",
+            4 => ".long",
+            else => ".quad",
+        };
+        if (d.m.isCode(r.name)) {
+            if (r.addend != 0) return error.Unsupported;
+            try d.m.print("\t{s} gs({s})\n", .{ what, name });
+            at = @intCast(r.off + r.size);
+            continue;
+        }
         if (r.addend == 0) try d.m.print("\t{s} {s}\n", .{ what, name }) else try d.m.print("\t{s} {s}{s}{d}\n", .{ what, name, if (r.addend > 0) "+" else "", r.addend });
         at = @intCast(r.off + r.size);
     }

@@ -22,6 +22,8 @@ comptime {
         symbol(&__multf3, "__multf3");
     } else if (compiler_rt.want_sparc32_abi) {
         symbol(&__multf3, "_Q_mul");
+        // What the compiler itself calls.
+        symbol(&__multf3, "__multf3");
     } else {
         symbol(&__multf3, "__multf3");
     }

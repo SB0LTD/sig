@@ -37,6 +37,8 @@ comptime {
         symbol(&__trunctfsf2, "__trunctfsf2");
     } else if (compiler_rt.want_sparc32_abi) {
         symbol(&__trunctfsf2, "_Q_qtos");
+        // What the compiler itself calls.
+        symbol(&__trunctfsf2, "__trunctfsf2");
     } else {
         symbol(&__trunctfsf2, "__trunctfsf2");
     }
@@ -51,6 +53,8 @@ comptime {
         symbol(&__trunctfdf2, "__trunctfdf2");
     } else if (compiler_rt.want_sparc32_abi) {
         symbol(&__trunctfdf2, "_Q_qtod");
+        // What the compiler itself calls.
+        symbol(&__trunctfdf2, "__trunctfdf2");
     } else {
         symbol(&__trunctfdf2, "__trunctfdf2");
     }

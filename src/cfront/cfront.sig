@@ -112,6 +112,18 @@ fn missing(target: *const std.Target) ?[]const u8 {
             if (!elf) return other;
             if (target.ptrBitWidth() != 64) return "pointers of 32 bits on a processor of 64";
         },
+        .m68k => {
+            if (!elf) return other;
+            if (!cpu.has(.m68k, .isa_68020)) return "a processor before the 68020";
+            if (!cpu.hasAny(.m68k, &.{ .isa_68881, .isa_68882 })) return "a processor without floats";
+        },
+        .avr => {
+            if (!elf) return other;
+            if (cpu.has(.avr, .tinyencoding)) return "the reduced core with 16 registers";
+            if (!cpu.has(.avr, .sram) or !cpu.has(.avr, .addsubiw)) return "the first core, without RAM";
+            // All floats are calls of the library.
+            return null;
+        },
         else => return "this processor",
     }
     if (cpu.arch != .arm and cpu.arch != .thumb and target.abi.float() == .soft) return "floats that are passed in general registers";
@@ -137,6 +149,8 @@ pub fn archOf(target: *const std.Target) sig_asm.Arch {
         .powerpc64le => .powerpc64le,
         .s390x => .s390x,
         .sparc64 => .sparc64,
+        .m68k => .m68k,
+        .avr => .avr,
         else => .aarch64,
     };
 }
@@ -153,6 +167,8 @@ pub fn abiOf(target: *const std.Target) opt.cabi.Abi {
         .powerpc64, .powerpc64le => .elfv2,
         .s390x => .s390x,
         .sparc64 => .sparcv9,
+        .m68k => .m68k,
+        .avr => .avr,
         .arm, .thumb => if (target.abi.float() == .soft) .aapcs else .aapcs_vfp,
         else => if (target.os.tag.isDarwin()) .apple_arm64 else if (windows) .win_arm64 else .aapcs64,
     };
@@ -219,6 +235,30 @@ fn sparc(cpu: *const std.Target.Cpu) Module.Sparc {
     if (cpu.arch != .sparc64) return .{};
     return .{ .popc = cpu.has(.sparc, .popc), .fmaf = cpu.has(.sparc, .fmaf), .vis3 = cpu.has(.sparc, .vis3) };
 }
+fn avr(cpu: *const std.Target.Cpu) Module.Avr {
+    if (cpu.arch != .avr) return .{};
+    return .{
+        .mul = cpu.has(.avr, .mul),
+        .movw = cpu.has(.avr, .movw),
+        .far = cpu.has(.avr, .jmpcall),
+        .long_pc = cpu.has(.avr, .eijmpcall),
+        .io = if (cpu.has(.avr, .xmega)) 0 else 0x20,
+        .low_first = cpu.has(.avr, .lowbytefirst),
+        .rampz = cpu.has(.avr, .elpm),
+    };
+}
+/// Which of avr-gcc's architectures; what the name does not say is told from the features.
+fn avrArch(cpu: *const std.Target.Cpu) u32 {
+    const F = std.Target.avr.Feature;
+    if (std.mem.cutPrefix(u8, cpu.model.name, "avrxmega")) |n| if (std.fmt.parseInt(u32, n, 10)) |k| return 100 + k else |_| {};
+    // Each contains what stands below it.
+    for ([_]struct { F, u32 }{
+        .{ .xmega, 106 }, .{ .xmega4, 104 }, .{ .xmega2, 102 }, .{ .xmega3, 103 },
+        .{ .avr6, 6 },    .{ .avr51, 51 },   .{ .avr5, 5 },     .{ .avr4, 4 },
+        .{ .avr35, 35 },  .{ .avr31, 31 },   .{ .avr3, 3 },     .{ .avr25, 25 },
+    }) |x| if (std.Target.avr.featureSetHas(cpu.features, x[0])) return x[1];
+    return 2;
+}
 /// Whether an access has to be at a multiple of its size, or is slow where it is not.
 fn strict(cpu: *const std.Target.Cpu) bool {
     return switch (cpu.arch) {
@@ -238,6 +278,7 @@ fn headerFlags(target: *const std.Target) u32 {
         .riscv64, .riscv32 => 4,
         .loongarch64 => 0x43,
         .arm, .thumb => if (target.abi.float() == .soft) 0x0500_0200 else 0x0500_0400,
+        .avr => avrArch(&target.cpu),
         else => 0,
     };
 }
@@ -260,12 +301,14 @@ pub const Flags = struct {
 pub fn compile(job: *Job) Error!void {
     var x: Flags = .{ .cpu = job.target.cpu };
     x.o.strict_align = strict(&x.cpu);
+    // There they would take memory of the program, and nobody unwinds it.
+    if (x.cpu.arch == .avr) x.o.unwind_tables = false;
     try flags(job, &x);
     if (x.version) return writeOut(job, null, "Sig C compiler (Aro " ++ aro.version_str ++ ")\n");
     if (missing(job.target)) |what| return job.fail("C for this target needs Clang: {s}", .{what});
     if (job.language == .cpp) {
         const a = archOf(job.target);
-        if (a.isMips() or a.isPpc() or a == .s390x or a == .sparc64) return job.fail("C++ for this target needs Clang", .{});
+        if (a.isMips() or a.isPpc() or a == .s390x or a == .sparc64 or a == .m68k or a == .avr) return job.fail("C++ for this target needs Clang", .{});
         return @import("cpp.sig").compile(job, &x);
     }
     const source = x.source orelse return job.fail("no input file", .{});
@@ -656,6 +699,11 @@ fn generate(job: *Job, x: *Flags, comp: *aro.Compilation, tree: *const aro.Tree,
     const o = &x.o;
     o.pic = comp.code_gen_options.pic_level != .none;
     o.pie = comp.code_gen_options.is_pie;
+    // One program at one address.
+    if (t.cpu.arch == .avr) {
+        o.pic = false;
+        o.pie = false;
+    }
     o.common = comp.code_gen_options.common;
     o.visibility = comp.langopts.default_symbol_visibility;
     o.debug_lines = comp.code_gen_options.debug == .dwarf;
@@ -684,6 +732,8 @@ fn generate(job: *Job, x: *Flags, comp: *aro.Compilation, tree: *const aro.Tree,
             .ppc = ppc(&x.cpu),
             .z = z(&x.cpu),
             .sparc = sparc(&x.cpu),
+            .m68k = .{ .round = x.cpu.arch == .m68k and x.cpu.hasAny(.m68k, &.{ .isa_68040, .isa_68060 }) },
+            .avr = avr(&x.cpu),
             .in_order = t.cpu.arch == .loongarch64 and x.cpu.has(.loongarch, .ld_seq_sa),
             .features = features(&x.cpu),
             .lse = x.cpu.arch == .aarch64 and x.cpu.has(.aarch64, .lse),
@@ -819,7 +869,11 @@ const Case = struct {
         var c: Case = .{ .arena = .init(testing.allocator), .env = .init(testing.allocator), .target = undefined };
         errdefer c.deinit();
         var diags: std.sig.system.ResolveTargetDiagnostics = .none;
-        const query: std.Target.Query = try .parse(.{ .arch_os_abi = triple });
+        const query: std.Target.Query = try .parse(.{
+            .arch_os_abi = triple,
+            // There is no usual one.
+            .cpu_features = if (comptime std.mem.startsWith(u8, triple, "avr-")) "atmega328p" else null,
+        });
         c.target = try std.sig.system.resolveTargetQuery(testing.io, c.arena.allocator(), query, &diags);
         return c;
     }
@@ -928,6 +982,8 @@ test "C to an object, for every format" {
         .{ "powerpc64le-linux-musl", "\x7fELF\x02\x01" },
         .{ "s390x-linux-musl", "\x7fELF\x02\x02" },
         .{ "sparc64-linux-gnu", "\x7fELF\x02\x02" },
+        .{ "m68k-linux-musl", "\x7fELF\x01\x02" },
+        .{ "avr-freestanding-none", "\x7fELF\x01\x01" },
     }) |t| {
         inline for (.{ "-O0", "-O2" }) |level| {
             var c: Case = try .init(t[0]);
@@ -998,7 +1054,7 @@ const wide_source =
     \\
 ;
 const all_elf = .{ "x86_64-linux-musl", "aarch64-linux-musl", "x86-linux-musl", "riscv64-linux-musl", "riscv32-linux-musl", "loongarch64-linux-musl", "arm-linux-musleabihf", "arm-linux-musleabi", "thumb-linux-musleabihf" } ++ more_elf;
-const more_elf = .{ "mips-linux-musl", "mipsel-linux-musl", "mips64-linux-musl", "mips64el-linux-musl", "powerpc-linux-musl", "powerpc64-linux-musl", "powerpc64le-linux-musl", "s390x-linux-musl", "sparc64-linux-gnu" };
+const more_elf = .{ "mips-linux-musl", "mipsel-linux-musl", "mips64-linux-musl", "mips64el-linux-musl", "powerpc-linux-musl", "powerpc64-linux-musl", "powerpc64le-linux-musl", "s390x-linux-musl", "sparc64-linux-gnu", "m68k-linux-musl" };
 
 test "C to an object: all of the language, on every processor" {
     inline for (all_elf ++ .{ "x86-windows-gnu", "x86_64-windows-gnu" }) |triple| {
@@ -1011,6 +1067,72 @@ test "C to an object: all of the language, on every processor" {
             };
         }
     }
+}
+
+/// As `wide_source`, for a processor without wide atomics, threads and aligned variables.
+const small_source =
+    \\typedef __builtin_va_list va_list;
+    \\struct small { int a; char b; };
+    \\struct three { char x[3]; };
+    \\struct big { long long v[5]; };
+    \\struct bits { unsigned a : 3, b : 13; signed long c : 20; };
+    \\extern void take(char *, int);
+    \\extern struct big more(struct big, struct small, struct three, long long);
+    \\static int hidden = 3;
+    \\int *where = &hidden;
+    \\static int twice(int x) { return x * 2; }
+    \\int (*const call[])(int) = { twice, 0 };
+    \\int through(int i, int x) { return call[i](x) + (*(volatile unsigned char *)0x25); }
+    \\int (*pointer(void))(int) { return twice; }
+    \\long long arith(long long a, unsigned long long b, int n) { return ((a * n) >> 3) + (long long)(b << n) - (a < (long long)b); }
+    \\struct small swap(struct small s) { struct small t = { s.b, (char)s.a }; return t; }
+    \\struct three turn(struct three t) { char c = t.x[0]; t.x[0] = t.x[2]; t.x[2] = c; return t; }
+    \\double real(float a, double b, long n) { return a < b ? a * b : -a / n; }
+    \\long long all(int n, ...) {
+    \\    va_list ap;
+    \\    long long s = 0;
+    \\    __builtin_va_start(ap, n);
+    \\    for (int i = 0; i < n; i++) s += __builtin_va_arg(ap, int) + (long)__builtin_va_arg(ap, double) + __builtin_va_arg(ap, long long);
+    \\    __builtin_va_end(ap);
+    \\    return s;
+    \\}
+    \\int sized(int n) { int a[n]; char *p = __builtin_alloca(n * 2); take(p, n); take((char *)a, n); return a[n - 1] + p[0]; }
+    \\struct big pass(struct big b, struct small s) { struct three f = { { 1, 2, 3 } }; b.v[2] += s.a; return more(b, s, f, b.v[1]); }
+    \\unsigned long pick(struct bits *b, unsigned x) {
+    \\    switch (x) {
+    \\        case 0: b->a = 5; return b->b;
+    \\        case 1: return b->c;
+    \\        case 2: b->c = x; break;
+    \\        case 3 ... 5: return x * 7;
+    \\        case 6: return hidden++;
+    \\        default: return x / 10 + x % 7;
+    \\    }
+    \\    return b->a;
+    \\}
+    \\void __vector_1(void) { hidden++; }
+    \\unsigned char status(void) { unsigned char r; __asm__ __volatile__("in %0, %1\n\tcli" : "=r"(r) : "I"(0x3f) : "memory"); return r; }
+    \\
+;
+test "C to an object: AVR" {
+    for ([_][]const []const u8{ &.{ "-O0", "-c", "-g" }, &.{ "-O2", "-c" }, &.{ "-Os", "-c", "-fPIC" } }) |args| {
+        var c: Case = try .init("avr-freestanding-none");
+        defer c.deinit();
+        const object = try testCompile(&c, small_source, .c, args);
+        // EM_AVR, and avr5 among the flags.
+        try testing.expectEqual(83, object[18]);
+        try testing.expectEqual(5, object[36]);
+    }
+    var c: Case = try .init("avr-freestanding-none");
+    defer c.deinit();
+    const text = try testCompile(&c, small_source, .c, &.{ "-O2", "-S" });
+    for ([_][]const u8{ "gs(twice)", "\tcall more\n", "\tcall __mulsf3\n", "\t.word hidden\n" }) |x| try testing.expect(std.mem.find(u8, text, x) != null);
+}
+test "C to text: M68k reaches the outside through tables where the program may move" {
+    const source = "extern int far; extern int out(int); int f(int a) { return out(a) + far; }\nlong double k = 1.0L;\n";
+    var c: Case = try .init("m68k-linux-musl");
+    defer c.deinit();
+    const text = try testCompile(&c, source, .c, &.{ "-O2", "-S", "-fPIC" });
+    for ([_][]const u8{ "\tbsr.l out@PLTPC\n", "far@GOTPC" }) |x| try testing.expect(std.mem.find(u8, text, x) != null);
 }
 
 test "inline assembly, on every processor" {
@@ -1030,6 +1152,9 @@ test "inline assembly, on every processor" {
         .{ "sparc64-linux-gnu", "long f(long n, long a) { register long g1 __asm__(\"g1\") = n; register long o0 __asm__(\"o0\") = a; __asm__ __volatile__(\"ta 0x6d\" : \"+r\"(o0) : \"r\"(g1) : \"memory\", \"cc\"); return o0; }\n" },
         .{ "sparc64-linux-gnu", "long f(long *p, long b) { long r; __asm__(\"ldx %1, %0\" : \"=r\"(r) : \"m\"(*p)); __asm__(\"add %1, %2, %0\" : \"=r\"(r) : \"r\"(r), \"r\"(b)); return r; }\n" },
         .{ "powerpc64le-linux-musl", "int f(volatile int *p, int v) { int r; __asm__ __volatile__(\"1: lwarx %0,0,%1; stwcx. %2,0,%1; bne- 1b; isync\" : \"=&r\"(r) : \"r\"(p), \"r\"(v) : \"cc\", \"memory\"); return r; }\n" },
+        .{ "m68k-linux-musl", "int f(int n, int a) { register int d0 __asm__(\"d0\") = n; register int d1 __asm__(\"d1\") = a; __asm__ __volatile__(\"trap #0\" : \"+r\"(d0) : \"r\"(d1) : \"memory\"); return d0; }\n" },
+        .{ "m68k-linux-musl", "double f(double a) { double r; __asm__(\"fsqrt.x %1,%0\" : \"=f\"(r) : \"f\"(a)); return r; }\n" },
+        .{ "avr-freestanding-none", "int f(int a, int b) { __asm__(\"add %A0, %A1\\n\\tadc %B0, %B1\" : \"+r\"(a) : \"r\"(b)); return a; }\n" },
     }) |t| {
         var c: Case = try .init(t[0]);
         defer c.deinit();

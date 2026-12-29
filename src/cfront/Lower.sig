@@ -32,6 +32,8 @@ const risc = @import("risc_text.sig");
 const arm = @import("arm_text.sig");
 const more = @import("more_text.sig");
 const z_text = @import("z_text.sig");
+const m68k = @import("m68k_text.sig");
+const avr = @import("avr_text.sig");
 pub const Error = Module.Error;
 
 const Lower = @This();
@@ -197,6 +199,11 @@ pub fn word(l: *const Lower) u32 {
 pub fn isBig(l: *const Lower) bool {
     return l.m.arch.isBig();
 }
+/// C's `int`.
+pub fn intRep(l: *const Lower) Rep {
+    const ty = machine.int(l.m.arch);
+    return .{ .int = .{ .ty = ty, .bits = @intCast(ty.bits()), .signed = true } };
+}
 /// The first register for arguments, and the one of the result; on x86 eax.
 pub fn reg(l: *const Lower, k: u32) u32 {
     return Loc.gp(machine.first(l.m.arch) + k);
@@ -260,7 +267,7 @@ fn attempt(m: *Module, g: *Module.Global, insts: u32, full: bool) Error!void {
         .f = &f,
         .g = g,
         .abi = try abiOf(m, fn_ty, g.tok),
-        .ptr = if (m.arch.is64()) .i64 else .i32,
+        .ptr = .int(machine.word(m.arch)),
         .ret_qt = fn_ty.return_type,
         .body = node.body.?,
         .volatile_locals = callsTwice(m, g),
@@ -306,6 +313,8 @@ fn attempt(m: *Module, g: *Module.Global, insts: u32, full: bool) Error!void {
         .arm, .thumb => try arm.write(&l, &s),
         .mips, .mipsel, .mips64, .mips64el, .powerpc, .powerpc64, .powerpc64le => try more.write(&l, &s),
         .s390x, .sparc64 => try z_text.write(&l, &s),
+        .m68k => try m68k.write(&l, &s),
+        .avr => try avr.write(&l, &s),
         else => unreachable, // `missing` in cfront.sig refused it
     }
     try m.constructors(g);
@@ -486,7 +495,16 @@ pub fn check(l: *Lower, c: V) Error!void {
 pub fn newSlot(l: *Lower, size: u64, alignment: u32) Error!u32 {
     const n = std.math.cast(u32, @max(1, size)) orelse return error.Unsupported;
     if (n >= 1 << 30) return error.Unsupported;
-    return l.f.newSlot(n, std.math.log2_int(u32, @min(alignment, 128)));
+    // Where the stack itself has less, nothing in here needs more.
+    const most = machine.stackAlign(l.m.arch);
+    return l.f.newSlot(n, std.math.log2_int(u32, if (alignment <= 16) @min(alignment, most) else @min(alignment, 128)));
+}
+/// For an object that says itself what its address is a multiple of.
+fn objectSlot(l: *Lower, size: u64, alignment: u32) Error!u32 {
+    const s = try l.newSlot(size, alignment);
+    if (alignment <= machine.stackAlign(l.m.arch) or alignment > 16) return s;
+    l.f.slots[s].log2_align = @intCast(std.math.log2_int(u32, alignment));
+    return s;
 }
 pub fn slotRef(l: *Lower, slot: u32) Error!Ref {
     return .{ .p = try l.add(.{ .op = .slot, .ty = l.ptr, .aux = slot }) };
@@ -579,7 +597,7 @@ pub fn copy(l: *Lower, to: Ref, from: Ref, size: u64) Error!void {
 }
 pub fn clear(l: *Lower, to: Ref, size: u64) Error!void {
     if (size > 128) {
-        _ = try l.callNamed("memset", .none, &.{ .{ .v = try l.addr(to) }, .{ .v = try l.con(.i32, 0) }, .{ .v = try l.con(l.ptr, @intCast(size)) } }, &.{ l.ptrRep(), i32_rep, l.ptrRep() });
+        _ = try l.callNamed("memset", .none, &.{ .{ .v = try l.addr(to) }, .{ .v = try l.con(machine.int(l.m.arch), 0) }, .{ .v = try l.con(l.ptr, @intCast(size)) } }, &.{ l.ptrRep(), l.intRep(), l.ptrRep() });
         return;
     }
     var off: u64 = 0;
@@ -603,8 +621,8 @@ pub fn repOf(l: *const Lower, qt: QualType) Rep {
         .void => .none,
         .bool => .{ .int = .{ .ty = .i8, .bits = 8, .signed = false } },
         .nullptr_t, .pointer, .block, .func => l.ptrRep(),
-        .int => |x| ofBits(x.bits(comp), qt.signedness(comp) == .signed),
-        .bit_int => |x| ofBits(x.bits, x.signedness == .signed),
+        .int => |x| l.tight(qt, ofBits(x.bits(comp), qt.signedness(comp) == .signed)),
+        .bit_int => |x| l.tight(qt, ofBits(x.bits, x.signedness == .signed)),
         .float => |x| switch (x.bits(comp)) {
             16 => .half,
             32 => .{ .flt = .f32 },
@@ -613,10 +631,21 @@ pub fn repOf(l: *const Lower, qt: QualType) Rep {
             128 => if (x == .long_double and comp.target.cTypeBitSize(.longdouble) == 80) .x87 else .quad,
             else => .mem,
         },
-        .@"enum" => |x| if (x.tag) |t| l.repOf(t) else i32_rep,
+        .@"enum" => |x| if (x.tag) |t| l.repOf(t) else l.intRep(),
         .atomic => |x| l.repOf(x),
         else => .mem,
     };
+}
+/// Where numbers have no gaps behind them, one of three bytes is no value of a register: it may only
+/// be moved around.
+fn tight(l: *const Lower, qt: QualType, r: Rep) Rep {
+    if (l.m.arch != .avr and l.m.arch != .m68k) return r;
+    const size: u32 = switch (r) {
+        .int => |i| i.ty.size(),
+        .wide => 16,
+        else => return r,
+    };
+    return if ((qt.sizeofOrNull(l.comp) orelse size) == size) r else .mem;
 }
 fn ofBits(bits: u16, signed: bool) Rep {
     if (bits > 128) return .mem;
@@ -849,7 +878,8 @@ fn naturalAlign(comp: *const aro.Compilation, qt: QualType) u32 {
 }
 pub fn abiRep(l: *Lower, rep: Rep, size: u64) Error!cabi.Type {
     if (rep == .quad and l.m.arch.isPpc()) return l.m.fail(l.g.tok, "not supported yet: long double of 128 bits as an argument or result, or arithmetic with it, on PowerPC", .{});
-    if (rep == .half and (l.m.arch == .s390x or l.m.arch == .sparc64)) return l.m.fail(l.g.tok, "not supported: _Float16 as an argument or result, or arithmetic with it, on this processor", .{});
+    if (rep == .x87 and !machine.isX86(l.m.arch)) return l.noLong();
+    if (rep == .half and (l.m.arch == .s390x or l.m.arch == .sparc64 or l.m.arch == .m68k or l.m.arch == .avr)) return l.m.fail(l.g.tok, "not supported: _Float16 as an argument or result, or arithmetic with it, on this processor", .{});
     const leaf = try l.arena.alloc(cabi.Leaf, 1);
     // A long double of 80 bits: 12 bytes with an alignment of 4 where registers have 32 bits.
     const long: u32 = if (l.ptr == .i64) 16 else 12;
@@ -877,7 +907,11 @@ pub fn newState(l: *const Lower, abi: cabi.Abi, variadic: bool) cabi.State {
     return s;
 }
 
-/// From `frame` with imm 1, where the arguments on the stack begin.
+/// Where the frame of the caller is: what `stackArguments` counts from.
+fn incoming(l: *Lower) Error!V {
+    return l.add(.{ .op = .frame, .ty = l.ptr, .imm = if (l.m.arch == .avr) 2 else 1 });
+}
+/// From there, where the arguments on the stack begin.
 pub fn stackArguments(l: *const Lower, variadic: bool) i64 {
     // The registers of a variadic function are saved right below them.
     return switch (l.m.arch) {
@@ -895,6 +929,9 @@ pub fn stackArguments(l: *const Lower, variadic: bool) i64 {
         .s390x => 160,
         // Without the 2047 bytes that its stack pointer is away.
         .sparc64 => 176,
+        .m68k => 8,
+        // `frame` counts from there: see `incoming`.
+        .avr => 0,
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -1066,13 +1103,14 @@ fn saveRegisters(l: *Lower, s: *const cabi.State) Error!void {
         .s390x => {},
         // Here too, where the words of the first arguments would be.
         .sparc64 => l.va.stack = @as(i64, 8 * s.gp) - 48,
-        .x86 => {},
+        // No argument of theirs is in a register, on AVR none of a variadic function.
+        .x86, .m68k, .avr => {},
         else => unreachable, // `missing` in cfront.sig refused it
     }
 }
 /// The address of the first unnamed argument on the stack.
 pub fn vaStack(l: *Lower) Error!V {
-    const fp = try l.add(.{ .op = .frame, .ty = l.ptr, .imm = 1 });
+    const fp = try l.incoming();
     // On win64 the saved registers are the first 32 bytes of the arguments.
     return l.binc(.add, l.ptr, fp, l.stackArguments(true) + l.va.stack);
 }
@@ -1093,6 +1131,14 @@ fn returnValue(l: *Lower, x: Value) Error!void {
             } else if (l.m.arch.isMips() or l.m.arch.isPpc() or l.m.arch == .sparc64) {
                 parts[0] = .{ p, Loc.gp(if (l.m.arch.isMips()) 2 else if (l.m.arch.isPpc()) 3 else 8) };
                 np = 1;
+            } else if (l.m.arch == .m68k) {
+                // Whoever takes the function for one that returns a pointer looks in the second one.
+                parts[0] = .{ p, Loc.gp(0) };
+                parts[1] = .{ p, Loc.gp(8) };
+                np = 2;
+            } else if (l.m.arch == .avr) {
+                parts[0] = .{ p, Loc.gp(24) };
+                np = 1;
             }
         },
         .x87 => {
@@ -1104,6 +1150,11 @@ fn returnValue(l: *Lower, x: Value) Error!void {
             np = n;
             const size: u32 = @intCast(l.ret_qt.sizeof(l.comp));
             for (l.ret.slice(), 0..) |part, i| parts[i] = .{ try l.partOf(x, l.ret_qt, part, size, i), part.loc };
+            // A pointer comes back in %d0 and in %a0: compilers do not agree on where to look.
+            if (l.m.arch == .m68k and np == 1 and l.ret_qt.is(l.comp, .pointer)) {
+                parts[1] = .{ parts[0][0], Loc.gp(8) };
+                np = 2;
+            }
         },
     }
     const e = try l.f.newExtra(1 + 2 * np);
@@ -1161,10 +1212,11 @@ fn partOf(l: *Lower, x: Value, qt: ?QualType, part: cabi.Part, size: u32, index:
                 else => {},
             };
             // An odd number of bytes: nothing behind them may be read.
+            const whole: Ty = if (l.m.arch == .avr) partType(part.size, false) else l.ptr;
             const t = try l.temp(8, 8);
-            try l.store(l.ptr, t, try l.con(l.ptr, 0), false);
+            try l.store(whole, t, try l.con(whole, 0), false);
             try l.copy(t, from, @min(part.size, size - part.off));
-            const v = try l.load(l.ptr, t, false);
+            const v = try l.load(whole, t, false);
             return if (how == .low) l.binc(.shr, l.ptr, v, 8 * (l.word() - part.size)) else v;
         },
     }
@@ -1178,7 +1230,8 @@ fn boxed(l: *Lower, half: V) Error!V {
 /// An integer as wide as calls want it.
 pub fn extended(l: *Lower, v: V, signed: bool) Error!V {
     const ty = l.f.typeOf(v);
-    if (!ty.isInt() or ty.size() > 4) return v;
+    // Nothing is promised about the register above a byte on AVR.
+    if (!ty.isInt() or ty.size() > 4 or l.m.arch == .avr) return v;
     const w = if (ty.size() < 4) try l.conv(if (signed) .sext else .zext, .i32, ty, v) else v;
     if (!machine.extends(l.m.arch)) return w;
     // RISC-V, LoongArch and MIPS keep numbers without a sign that way too.
@@ -1201,12 +1254,17 @@ pub fn blob(l: *Lower, text: []const u8, args: []const [2]u32, o: Blob) Error![2
 /// Instructions of the x87 with the addresses in registers of 64 bits, or, on a processor of 32,
 /// in the same ones with their names there.
 fn x87Blob(l: *Lower, text: []const u8, args: []const [2]u32, o: Blob) Error![2]V {
-    if (l.m.arch != .x86) return l.blob(text, args, o);
+    if (l.m.arch == .x86_64) return l.blob(text, args, o);
+    if (l.m.arch != .x86) return l.noLong();
     const t = try l.arena.dupe(u8, text);
     for (t, 0..) |*c, i| if (c.* == 'r' and i > 0 and t[i - 1] == '%') {
         c.* = 'e';
     };
     return l.blob(t, args, o);
+}
+/// The 68881 has the same numbers as the x87, but no text for them is here yet.
+fn noLong(l: *Lower) Error {
+    return l.m.fail(l.g.tok, "not supported yet: long double of 80 bits as an argument or result, or arithmetic with it, on this processor", .{});
 }
 /// The number of a float register: ARM's single ones are halves of the others.
 fn floatBit(loc: Loc) u32 {
@@ -1231,6 +1289,8 @@ fn rawCall(l: *Lower, sym: u32, target: V, args: []const [2]u32, o: Blob) Error!
         const x: Loc = @bitCast(r.loc);
         if (x.kind == .gp) {
             gp |= @as(u32, 1) << @intCast(x.n);
+            // As many registers as bytes.
+            if (l.m.arch == .avr) gp |= machine.span(x.n, r.ty.size());
             // The upper half of 64 bits: in edx or in the next one.
             if (l.ptr == .i32 and r.ty.size() == 8) gp |= @as(u32, 1) << @intCast(if (l.m.arch == .x86) 2 else x.n + 1);
         } else sse |= floatBit(x);
@@ -1276,7 +1336,7 @@ pub fn call(l: *Lower, target: Target, abi: cabi.Abi, vararg: bool, rep: Rep, rt
                     }
                     var v = try l.partOf(a.x, a.qt, part, a.t.size, i);
                     // A whole word on the stack: nobody shares it on these systems.
-                    if (loc.kind == .stack and l.f.typeOf(v).isInt() and l.f.typeOf(v).size() < 4) v = try l.conv(.zext, .i32, l.f.typeOf(v), v);
+                    if (loc.kind == .stack and l.f.typeOf(v).isInt() and l.f.typeOf(v).size() < 4 and l.m.arch != .avr) v = try l.conv(.zext, .i32, l.f.typeOf(v), v);
                     const size = l.f.typeOf(v).size();
                     const back = if (l.isBig() and !l.widens() and loc.kind == .stack and !part.image and size < w) w - size else 0;
                     try list.append(gpa, .{ v, shifted(part.loc, back) });
@@ -1301,7 +1361,7 @@ pub fn call(l: *Lower, target: Target, abi: cabi.Abi, vararg: bool, rep: Rep, rt
                 switch (a.x) {
                     .none => {},
                     .v => |x| {
-                        // Apple packs small arguments: exactly their bytes. Elsewhere all of the word is ours.
+                        // Apple packs small arguments: exactly their bytes (so does AVR). Elsewhere all of the word is ours.
                         const v = if (abi != .apple_arm64) try l.extended(x, l.signExtends(a.qt)) else x;
                         const narrow = l.isBig() and l.f.typeOf(v).size() < w;
                         try list.append(gpa, .{ v, Loc.stack(off + if (narrow) cabi.State.inset(abi, a.t) else 0) });
@@ -1897,7 +1957,7 @@ pub fn arith(l: *Lower, op: Tag, rep: Rep, a: Value, b: Value) Error!Value {
 
 fn intArith(l: *Lower, op: Tag, i: Int, a: V, b: V) Error!V {
     const ty = i.ty;
-    const checked = l.m.o.trap_undefined and i.signed and i.bits == ty.bits() and ty.size() >= 4;
+    const checked = l.m.o.trap_undefined and i.signed and i.bits == ty.bits() and ty.size() >= machine.int(l.m.arch).size();
     const o: ir.Op = switch (op) {
         .add_expr => .add,
         .sub_expr => .sub,
@@ -2091,7 +2151,7 @@ pub fn negate(l: *Lower, rep: Rep, x: Value) Error!Value {
         .x87, .quad => {
             const d = try l.temp(16, 16);
             try l.copy(d, x.at, l.longSize(rep));
-            const top: i64 = if (rep == .x87) 9 else if (l.isBig()) 0 else 15;
+            const top: i64 = if (l.isBig()) 0 else if (rep == .x87) 9 else 15;
             const b = try l.load(.i8, at(d, top), false);
             try l.store(.i8, at(d, top), try l.binc(.xor, .i8, b, 0x80), false);
             return .{ .at = d };
@@ -2178,7 +2238,7 @@ pub fn localRef(l: *Lower, x: Local) Error!Ref {
     return switch (x) {
         .slot => |s| l.slotRef(s),
         .pointer => |s| .{ .p = try l.load(l.ptr, try l.slotRef(s), false) },
-        .caller => |off| .{ .p = try l.add(.{ .op = .frame, .ty = l.ptr, .imm = 1 }), .off = off },
+        .caller => |off| .{ .p = try l.incoming(), .off = off },
     };
 }
 
@@ -2277,7 +2337,7 @@ pub fn lval(l: *Lower, node: Node.Index) Error!LVal {
                 if (x.thread_local) return .{ .ref = .{ .p = try l.threadLocal(s.link, true, true, null, null) }, .qt = qt };
                 return .{ .ref = .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = s.sym }) }, .qt = qt };
             }
-            const slot = try l.newSlot(qt.sizeof(l.comp), @max(8, qt.alignof(l.comp)));
+            const slot = try l.objectSlot(qt.sizeof(l.comp), @max(@min(8, machine.stackAlign(l.m.arch)), qt.alignof(l.comp)));
             try l.initialize(try l.slotRef(slot), qt, x.initializer);
             return .{ .ref = try l.slotRef(slot), .qt = qt };
         },
@@ -3393,7 +3453,9 @@ fn declareLocal(l: *Lower, node: Node.Index, x: Node.Variable) Error!Local {
     if (l.tree.attr_map.requestedAlignment(@as(Node.OptIndex, .pack(node)), l.comp)) |a| alignment = @max(alignment, a);
     const size = l.fixedSize(qt) orelse return l.no(node, "a jump past the declaration of an array of variable length");
     if (alignment > 128) return l.no(node, "local variables aligned to more than 128 bytes");
-    const s: Local = .{ .slot = try l.newSlot(size, @max(@as(u32, if (size >= 8) 8 else 1), alignment)) };
+    if (l.m.arch == .avr and alignment > 1) return l.no(node, "local variables with an alignment on this processor");
+    const good: u32 = if (size >= 8) @min(8, machine.stackAlign(l.m.arch)) else 1;
+    const s: Local = .{ .slot = try l.objectSlot(size, @max(good, alignment)) };
     try l.locals.put(l.arena, node, s);
     return s;
 }
@@ -3434,10 +3496,14 @@ pub fn stackPointer(l: *Lower) Error!V {
 /// `alloca`.
 pub fn allocate(l: *Lower, size: V, alignment: u32) Error!V {
     l.dynamic = true;
-    const al: i64 = @max(16, alignment);
-    const n = try l.binc(.@"and", l.ptr, try l.binc(.add, l.ptr, size, 15 + al), -16);
+    // What the stack pointer is a multiple of, before and afterwards.
+    const unit: i64 = machine.stackAlign(l.m.arch);
+    const al: i64 = @max(unit, alignment);
+    const more_ = try l.binc(.add, l.ptr, size, unit - 1 + al);
+    const n = if (unit == 1) more_ else try l.binc(.@"and", l.ptr, more_, -unit);
     const text = machine.allocate(l.m.arch, l.m.format == .coff);
     const p = (try l.blob(text, &.{.{ n, l.reg(0) }}, .{ .ret = .{ .{ .ty = l.ptr, .loc = l.reg(0) }, .{} } }))[0];
+    if (al == 1) return p;
     return l.binc(.@"and", l.ptr, try l.binc(.add, l.ptr, p, al - 1), -al);
 }
 

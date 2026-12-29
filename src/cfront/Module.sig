@@ -74,6 +74,18 @@ pub const Z = struct {
 };
 /// What a SPARC processor has; see `opt.sparc64.Config`.
 pub const Sparc = struct { popc: bool = false, fmaf: bool = false, vis3: bool = false };
+/// What a processor of the 68000's family has: operations that round to 32 or 64 bits.
+pub const M68k = struct { round: bool = false };
+/// What an AVR device has; see `opt.avr.Config`.
+pub const Avr = struct {
+    mul: bool = false,
+    movw: bool = false,
+    far: bool = false,
+    long_pc: bool = false,
+    io: u8 = 0x20,
+    low_first: bool = false,
+    rampz: bool = false,
+};
 /// What a PowerPC processor has; see `opt.ppc64.Config`.
 pub const Ppc = struct {
     fsqrt: bool = false,
@@ -134,6 +146,7 @@ pub const Global = struct {
     labelled: bool = false,
     returns_twice: bool = false,
     naked: bool = false,
+    interrupt: bool = false,
     visibility: ?Visibility = null,
     section: ?[]const u8 = null,
     alias: ?[]const u8 = null,
@@ -177,6 +190,8 @@ mips: Mips = .{},
 ppc: Ppc = .{},
 z: Z = .{},
 sparc: Sparc = .{},
+m68k: M68k = .{},
+avr: Avr = .{},
 /// LoongArch: two loads of one place stay in order.
 in_order: bool = false,
 o: Options,
@@ -296,7 +311,14 @@ fn decorated(m: *Module, g: *const Global) Error![]const u8 {
 }
 /// The directive for an address in data.
 pub fn pointerData(m: *const Module) []const u8 {
-    return if (m.arch.is64()) ".quad" else ".long";
+    return if (m.arch.is64()) ".quad" else if (m.arch == .avr) ".word" else ".long";
+}
+/// AVR: a pointer to a function counts words, and may go to a jump that the linker adds.
+pub fn isCode(m: *const Module, link0: []const u8) bool {
+    if (m.arch != .avr) return false;
+    const link = std.mem.trim(u8, link0, "\"");
+    for (m.globals.values()) |g| if (std.mem.eql(u8, g.link, link)) return g.kind == .function;
+    return false;
 }
 /// In front of the type of a section or symbol: `@` begins a comment on ARM.
 pub fn sigil(m: *const Module) u8 {
@@ -536,6 +558,10 @@ fn addAttributes(m: *Module, g: *Global, node: Node.Index) Error!void {
             .noreturn => g.noreturn_ = true,
             .returns_twice => g.returns_twice = true,
             .naked => g.naked = true,
+            .interrupt, .interrupt_handler => {
+                if (m.arch == .m68k) return m.fail(g.tok, "functions that an interrupt calls are not supported on this processor", .{});
+                g.interrupt = true;
+            },
             .internal_linkage => g.static = true,
             else => {},
         }
@@ -874,6 +900,11 @@ pub fn inMemory(m: *const Module, b: *Bytes, qt: QualType) void {
         else => 1,
     };
     turn(b.bytes[0..b.len], b.len / parts);
+    // The 68881: sign and exponent, 16 bits of nothing, the digits.
+    if (m.arch == .m68k and b.len / parts == 12) for (0..parts) |k| {
+        const x = b.bytes[12 * k ..][0..4];
+        x.* = .{ x[2], x[3], 0, 0 };
+    };
 }
 /// Every `unit` bytes the other way around.
 fn turn(bytes: []u8, unit: usize) void {
@@ -1022,6 +1053,7 @@ pub fn constructors(m: *Module, g: *const Global) Error!void {
                     try m.print("\t.section {s}.{d:0>5},\"dw\"\n", .{ base, 65535 - priority });
             },
         }
+        if (m.arch == .avr) return m.fail(g.tok, "constructor and destructor functions are not supported on this processor", .{});
         try m.print("\t.p2align {d}\n\t{s} {s}\n", .{ @as(u32, if (m.arch.is64()) 3 else 2), m.pointerData(), name });
     };
 }

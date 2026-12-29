@@ -37,7 +37,7 @@ pub const x86 = struct {
     pub const eip = 8;
 };
 
-/// The numbers of the registers of SPARC: %g, %o, %l, %i.
+/// The numbers of the registers of SPARC: %g, %o, %l, %i. With 32 bits there is no bias.
 pub const sparc64 = struct {
     pub const sp = 14;
     pub const o7 = 15;
@@ -1629,6 +1629,13 @@ pub fn init(lf: *link.File, format: DW.Format) Dwarf {
                 .initial_instructions = &.{
                     .{ .def_cfa = .{ .reg = sparc64.sp, .off = sparc64.bias } },
                 },
+            } else if (target.cpu.arch == .sparc and target.ofmt == .elf) comptime .{
+                .code_alignment_factor = 1,
+                .data_alignment_factor = -4,
+                .return_address_register = sparc64.o7,
+                .initial_instructions = &.{
+                    .{ .def_cfa = .{ .reg = sparc64.sp, .off = 0 } },
+                },
             } else if (target.cpu.arch == .s390x and target.ofmt == .elf) comptime .{
                 .code_alignment_factor = 1,
                 .data_alignment_factor = -8,
@@ -1682,7 +1689,7 @@ pub fn init(lf: *link.File, format: DW.Format) Dwarf {
         },
         .debug_line = .{
             .header = switch (target.cpu.arch) {
-                .x86_64, .x86, .aarch64, .avr, .m68k, .s390x, .sparc64, .powerpc, .powerpcle, .powerpc64, .powerpc64le,
+                .x86_64, .x86, .aarch64, .avr, .m68k, .s390x, .sparc64, .sparc, .powerpc, .powerpcle, .powerpc64, .powerpc64le,
                 .mips, .mipsel, .mipsf32, .mipsf32el, .mipsf64, .mipsf64el,
                 .mipsf64n8, .mipsf64n8el, .mipsn8, .mipsn8el, .mipsr6, .mipsr6el,
                 .mips64, .mips64el, .mips64n8, .mips64n8el, .mips64r6, .mips64r6el,
@@ -2211,7 +2218,7 @@ pub fn genCie(
                 try df_w.writeByte(@as(u8, DW.CFA.offset) + ip);
                 try df_w.writeUleb128(1);
             },
-            .sparc64 => {
+            .sparc64, .sparc => |arch| {
                 switch (format) {
                     .eh_frame => try df_w.writeAll("zR\x00"),
                     .debug_frame => try df_w.writeAll("\x00" ++ .{
@@ -2229,13 +2236,14 @@ pub fn genCie(
                     },
                     .debug_frame => {},
                 }
+                const bias: u32 = if (arch == .sparc64) sparc64.bias else 0;
                 try df_w.writeByte(DW.CFA.def_cfa);
                 try df_w.writeUleb128(sparc64.sp);
-                try df_w.writeUleb128(sparc64.bias);
+                try df_w.writeUleb128(bias);
                 // The caller's stack pointer is that far below it, in every function.
                 try df_w.writeByte(DW.CFA.val_offset);
                 try df_w.writeUleb128(sparc64.sp);
-                try df_w.writeUleb128(sparc64.bias);
+                try df_w.writeUleb128(bias);
             },
             .avr => {
                 // Nothing there can take part in unwinding while it runs: only a debugger reads it.
@@ -2873,7 +2881,7 @@ fn updateGlobalInner(
     }.toSlice(ip));
     const addr: Loc = .{ .addr_sym = .{ .si = si } };
     const loc: Loc = if (nav_threadlocal) switch (arch) {
-        .x86_64, .x86, .m68k, .s390x, .sparc64, .powerpc, .powerpcle, .powerpc64, .powerpc64le,
+        .x86_64, .x86, .m68k, .s390x, .sparc64, .sparc, .powerpc, .powerpcle, .powerpc64, .powerpc64le,
         .mips, .mipsel, .mipsf32, .mipsf32el, .mipsf64, .mipsf64el,
         .mipsf64n8, .mipsf64n8el, .mipsn8, .mipsn8el, .mipsr6, .mipsr6el,
         .mips64, .mips64el, .mips64n8, .mips64n8el, .mips64r6, .mips64r6el,

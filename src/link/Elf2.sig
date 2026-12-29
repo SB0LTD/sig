@@ -1833,7 +1833,7 @@ const MachineRelocType = union {
                 .PPC64 => try w.print("R_PPC64_{t}", .{f.rt.PPC64}),
                 .PPC => try w.print("R_PPC_{t}", .{f.rt.PPC}),
                 .RISCV => try w.print("R_RISCV_{t}", .{f.rt.RISCV}),
-                .SPARCV9 => try w.print("R_SPARC_{t}", .{f.rt.SPARC}),
+                .SPARCV9, .SPARC => try w.print("R_SPARC_{t}", .{f.rt.SPARC}),
                 .X86_64 => try w.print("R_X86_64_{t}", .{f.rt.X86_64}),
                 .@"386" => try w.print("R_386_{t}", .{f.rt.@"386"}),
                 .S390 => try w.print("R_390_{t}", .{f.rt.S390}),
@@ -1864,7 +1864,7 @@ const MachineRelocType = union {
             .PPC => .{ .PPC = .NONE },
             .@"68K" => .{ .@"68K" = .NONE },
             .RISCV => .{ .RISCV = .NONE },
-            .SPARCV9 => .{ .SPARC = .NONE },
+            .SPARCV9, .SPARC => .{ .SPARC = .NONE },
             .X86_64 => .{ .X86_64 = .NONE },
             .@"386" => .{ .@"386" = .NONE },
             .S390 => .{ .S390 = .NONE },
@@ -1882,7 +1882,7 @@ const MachineRelocType = union {
             .PPC => .{ .PPC = .COPY },
             .@"68K" => .{ .@"68K" = .COPY },
             .RISCV => .{ .RISCV = .COPY },
-            .SPARCV9 => .{ .SPARC = .COPY },
+            .SPARCV9, .SPARC => .{ .SPARC = .COPY },
             .X86_64 => .{ .X86_64 = .COPY },
             .@"386" => .{ .@"386" = .COPY },
             .S390 => .{ .S390 = .COPY },
@@ -1902,7 +1902,7 @@ const MachineRelocType = union {
             .PPC => .{ .PPC = .RELATIVE },
             .@"68K" => .{ .@"68K" = .RELATIVE },
             .RISCV => .{ .RISCV = .RELATIVE },
-            .SPARCV9 => .{ .SPARC = .RELATIVE },
+            .SPARCV9, .SPARC => .{ .SPARC = .RELATIVE },
             .X86_64 => .{ .X86_64 = .RELATIVE },
             .@"386" => .{ .@"386" = .RELATIVE },
             .S390 => .{ .S390 = .RELATIVE },
@@ -1926,7 +1926,7 @@ const MachineRelocType = union {
             .PPC => .{ .PPC = .JMP_SLOT },
             .@"68K" => .{ .@"68K" = .JMP_SLOT },
             .RISCV => .{ .RISCV = .JUMP_SLOT },
-            .SPARCV9 => .{ .SPARC = .JMP_SLOT },
+            .SPARCV9, .SPARC => .{ .SPARC = .JMP_SLOT },
             .X86_64 => .{ .X86_64 = .JUMP_SLOT },
             .@"386" => .{ .@"386" = .JMP_SLOT },
             .S390 => .{ .S390 = .JMP_SLOT },
@@ -1952,7 +1952,7 @@ const MachineRelocType = union {
                 .@"32" => .@"32",
                 .@"64" => .@"64",
             } },
-            .SPARCV9 => .{ .SPARC = .GLOB_DAT },
+            .SPARCV9, .SPARC => .{ .SPARC = .GLOB_DAT },
             .X86_64 => .{ .X86_64 = .GLOB_DAT },
             .@"386" => .{ .@"386" = .GLOB_DAT },
             .S390 => .{ .S390 = .GLOB_DAT },
@@ -1983,7 +1983,7 @@ const MachineRelocType = union {
                 .@"32" => .TLS_DTPMOD32,
                 .@"64" => .TLS_DTPMOD64,
             } },
-            .SPARCV9 => .{ .SPARC = switch (elf.identClass()) {
+            .SPARCV9, .SPARC => .{ .SPARC = switch (elf.identClass()) {
                 .NONE, _ => unreachable,
                 .@"32" => .TLS_DTPMOD32,
                 .@"64" => .TLS_DTPMOD64,
@@ -2021,7 +2021,7 @@ const MachineRelocType = union {
                 .@"32" => .TLS_DTPREL32,
                 .@"64" => .TLS_DTPREL64,
             } },
-            .SPARCV9 => .{ .SPARC = switch (elf.identClass()) {
+            .SPARCV9, .SPARC => .{ .SPARC = switch (elf.identClass()) {
                 .NONE, _ => unreachable,
                 .@"32" => .TLS_DTPOFF32,
                 .@"64" => .TLS_DTPOFF64,
@@ -2059,7 +2059,7 @@ const MachineRelocType = union {
                 .@"32" => .TLS_TPREL32,
                 .@"64" => .TLS_TPREL64,
             } },
-            .SPARCV9 => .{ .SPARC = switch (elf.identClass()) {
+            .SPARCV9, .SPARC => .{ .SPARC = switch (elf.identClass()) {
                 .NONE, _ => unreachable,
                 .@"32" => .TLS_TPOFF32,
                 .@"64" => .TLS_TPOFF64,
@@ -2092,7 +2092,7 @@ const MachineRelocType = union {
             .PPC => .{ .PPC = .ADDR32 },
             .@"68K" => .{ .@"68K" = .@"32" },
             .RISCV => .{ .RISCV = .@"32" },
-            .SPARCV9 => .{ .SPARC = .@"32" },
+            .SPARCV9, .SPARC => .{ .SPARC = .@"32" },
             .X86_64 => .{ .X86_64 = .@"32" },
             .@"386" => .{ .@"386" = .@"32" },
             .S390 => .{ .S390 = .@"32" },
@@ -2110,7 +2110,7 @@ const MachineRelocType = union {
             .LOONGARCH => .{ .LARCH = .@"64" },
             .PPC64 => .{ .PPC64 = .ADDR64 },
             .RISCV => .{ .RISCV = .@"64" },
-            .SPARCV9 => .{ .SPARC = .@"64" },
+            .SPARCV9, .SPARC => .{ .SPARC = .@"64" },
             .X86_64 => .{ .X86_64 = .@"64" },
             .S390 => .{ .S390 = .@"64" },
             .MIPS => .{ .MIPS = .@"64" },
@@ -2126,7 +2126,7 @@ const MachineRelocType = union {
             .PPC => .{ .PPC = .REL32 },
             .@"68K" => .{ .@"68K" = .PC32 },
             .RISCV => .{ .RISCV = .@"32_PCREL" },
-            .SPARCV9 => .{ .SPARC = .DISP32 },
+            .SPARCV9, .SPARC => .{ .SPARC = .DISP32 },
             .X86_64 => .{ .X86_64 = .PC32 },
             .@"386" => .{ .@"386" = .PC32 },
             .S390 => .{ .S390 = .PC32 },
@@ -2144,7 +2144,7 @@ const MachineRelocType = union {
             .LOONGARCH => unreachable,
             .PPC64 => .{ .PPC64 = .REL64 },
             .RISCV => unreachable,
-            .SPARCV9 => .{ .SPARC = .DISP64 },
+            .SPARCV9, .SPARC => .{ .SPARC = .DISP64 },
             .X86_64 => .{ .X86_64 = .PC64 },
             .S390 => .{ .S390 = .PC64 },
             .@"386", .ARM, .MIPS, .PPC, .@"68K" => unreachable,
@@ -2167,7 +2167,7 @@ const MachineRelocType = union {
             .@"68K",
             => null,
 
-            .SPARCV9 => .{ .SPARC = .SIZE32 },
+            .SPARCV9, .SPARC => .{ .SPARC = .SIZE32 },
             .X86_64 => .{ .X86_64 = .SIZE32 },
             .@"386" => .{ .@"386" = .SIZE32 },
         };
@@ -2188,7 +2188,7 @@ const MachineRelocType = union {
             .@"68K",
             => null,
 
-            .SPARCV9 => .{ .SPARC = .SIZE64 },
+            .SPARCV9, .SPARC => .{ .SPARC = .SIZE64 },
             .X86_64 => .{ .X86_64 = .SIZE64 },
         };
     }
@@ -2200,7 +2200,7 @@ const MachineRelocType = union {
             .PPC64 => .{ .PPC64 = @fromBackingInt(int) },
             .PPC => .{ .PPC = @fromBackingInt(int) },
             .RISCV => .{ .RISCV = @fromBackingInt(int) },
-            .SPARCV9 => .{ .SPARC = @fromBackingInt(int) },
+            .SPARCV9, .SPARC => .{ .SPARC = @fromBackingInt(int) },
             .X86_64 => .{ .X86_64 = @fromBackingInt(int) },
             .@"386" => .{ .@"386" = @fromBackingInt(int) },
             .S390 => .{ .S390 = @fromBackingInt(int) },
@@ -2218,7 +2218,7 @@ const MachineRelocType = union {
             .PPC64 => @backingInt(rt.PPC64),
             .PPC => @backingInt(rt.PPC),
             .RISCV => @backingInt(rt.RISCV),
-            .SPARCV9 => @backingInt(rt.SPARC),
+            .SPARCV9, .SPARC => @backingInt(rt.SPARC),
             .X86_64 => @backingInt(rt.X86_64),
             .@"386" => @backingInt(rt.@"386"),
             .S390 => @backingInt(rt.S390),
@@ -7013,7 +7013,7 @@ fn initHeaders(
 
     const plt: PltInfo = .fromMachine(machine);
     // Its entries only know how to jump to a function that is known.
-    if (machine == .PPC64 or machine == .PPC or machine == .@"68K") elf.options.z_now = true;
+    if (machine == .PPC64 or machine == .PPC or machine == .@"68K" or machine == .SPARC) elf.options.z_now = true;
 
     const shnum: u32 = shnum: {
         var shnum: u32 = 1; // reserved ("null") shdr
@@ -7344,7 +7344,7 @@ fn initHeaders(
                 .abiversion = 0,
             };
             ehdr.type = @"type".toElf();
-            ehdr.machine = machine.toElf();
+            ehdr.machine = if (machine == .SPARC and sparcPlus(comp)) .SPARC32PLUS else machine.toElf();
             ehdr.version = 1;
             ehdr.entry = 0;
             ehdr.phoff = 0;
@@ -7370,6 +7370,8 @@ fn initHeaders(
                         .le_data = false,
                     },
                 } },
+                // The registers have 64 bits, but for those that a window keeps.
+                .SPARC => .{ .int = if (sparcPlus(comp)) 0x100 else 0 },
                 .X86_64, .@"386", .S390 => .{ .int = 0 },
                 // Version 5 of the EABI, and how floats are passed.
                 .ARM => .{ .int = @as(u32, 0x0500_0000) | @as(u32, if (comp.getTarget().abi.float() == .soft) 0x200 else 0x400) },
@@ -7680,7 +7682,7 @@ fn initHeaders(
             .size = switch (machine) {
                 .AARCH64, .RISCV => @panic(@tagName(machine)),
                 .X86_64, .@"386", .PPC, .@"68K" => 3 * elf.targetPtrSize(),
-                .LOONGARCH, .SPARCV9, .ARM, .S390, .PPC64 => elf.targetPtrSize(),
+                .LOONGARCH, .SPARCV9, .SPARC, .ARM, .S390, .PPC64 => elf.targetPtrSize(),
                 .MIPS => 2 * elf.targetPtrSize(),
                 // sBPF has no GOT (unreachable: BPF never enters this block).
                 .BPF, .AVR => unreachable,
@@ -8047,7 +8049,7 @@ fn initHeaders(
                         error.UnimplementedRelocation => unreachable,
                     };
                 },
-                .SPARCV9 => {},
+                .SPARCV9, .SPARC => {},
                 // The dynamic loader binds all functions before anything runs. Nothing comes here.
                 .MIPS => for (0..4) |i| {
                     const code = elf.shndx.plt.node(elf).slice(&elf.mf)[4 * i ..][0..4];
@@ -8220,7 +8222,7 @@ fn initHeaders(
                 elf.got.putAssumeCapacityNoClobber(.{ .reserved = 0 }, .none);
                 elf.got.putAssumeCapacityNoClobber(.{ .reserved = 1 }, .none);
             },
-            .LOONGARCH, .SPARCV9, .ARM, .S390 => {
+            .LOONGARCH, .SPARCV9, .SPARC, .ARM, .S390 => {
                 // for `BASE_PREL`, `GOTPC` and `GOTPCDBL` in `addRelocAssumeCapacity`
                 if (machine == .ARM or machine == .S390) elf.section_first_target_reloc.putAssumeCapacityNoClobber(elf.shndx.got, .none);
                 try elf.got.ensureUnusedCapacity(gpa, 1);
@@ -8298,7 +8300,7 @@ fn initHeaders(
                     .PPC64,
                     .PPC,
                     .RISCV,
-                    .SPARCV9,
+                    .SPARCV9, .SPARC,
                     // `GOTPC` and `GOT32` below agree with this, and those of ARM.
                     .@"386",
                     .ARM,
@@ -8957,6 +8959,8 @@ const EhdrMachine = enum(u16) {
     PPC = @backingInt(std.elf.EM.PPC),
     RISCV = @backingInt(std.elf.EM.RISCV),
     SPARCV9 = @backingInt(std.elf.EM.SPARCV9),
+    /// 32 bits. Files for V9 processors have another number, see `sparcPlus`.
+    SPARC = @backingInt(std.elf.EM.SPARC),
     X86_64 = @backingInt(std.elf.EM.X86_64),
     @"386" = @backingInt(std.elf.EM.@"386"),
     ARM = @backingInt(std.elf.EM.ARM),
@@ -8984,6 +8988,7 @@ const EhdrMachine = enum(u16) {
             .PPC64 => .powerpc64,
             .PPC => .powerpc,
             .SPARCV9 => .sparc64,
+            .SPARC => .sparc,
             .AVR => .avr,
             .@"68K" => .m68k,
             else => null,
@@ -9000,6 +9005,10 @@ const EhdrType = enum(u16) {
         return @bitCast(t);
     }
 };
+/// SPARC of 32 bits: whether the program needs a V9 processor.
+fn sparcPlus(comp: *const Compilation) bool {
+    return comp.getTarget().cpu.has(.sparc, .v9);
+}
 fn ehdrMachine(elf: *const Elf) EhdrMachine {
     // We used to get this value from `elf.ni.ehdr`, but it turns out this function is called often
     // enough to see measurable performance gains from memoizing its result on `Elf`.
@@ -9021,6 +9030,7 @@ fn baseLoadableSegmentVAddr(elf: *const Elf) u64 {
             .PPC64, .PPC => 0x10000000,
             .RISCV => 0x10000,
             .SPARCV9 => 0x100000,
+            .SPARC => 0x10000,
             .X86_64 => 0x200000,
             .@"386" => 0x400000,
             .ARM => 0x10000,
@@ -9055,6 +9065,7 @@ fn targetPageAlign(elf: *const Elf) Alignment {
         .PPC64, .PPC => 0x10000,
         .RISCV => 0x1000,
         .SPARCV9 => 0x100000,
+        .SPARC => 0x10000,
         .X86_64, .@"386", .S390 => 0x1000,
         // Some kernels have pages of 64 KiB.
         .ARM => 0x10000,
@@ -9069,8 +9080,6 @@ fn targetPageAlign(elf: *const Elf) Alignment {
         //.ARC_COMPACT2 => 0x2000,
         //.MSP430 => 0x4,
         //.QDSP6 => 0x10000,
-        //.SPARC => 0x10000,
-        //.SPARC32PLUS => 0x10000,
     });
 }
 fn targetEndian(elf: *const Elf) std.lang.Endian {
@@ -9091,7 +9100,7 @@ fn targetTlsVariant(elf: *const Elf) union(enum) {
         .LOONGARCH => .{ .I_modified = .{ .tp_off = 0 } },
         .PPC64, .PPC, .@"68K" => .{ .I_modified = .{ .tp_off = 0x7000 } },
         .RISCV => .{ .I_modified = .{ .tp_off = 0 } },
-        .SPARCV9 => .II,
+        .SPARCV9, .SPARC => .II,
         .X86_64, .@"386", .S390 => .II,
         .MIPS => .{ .I_modified = .{ .tp_off = link.mips.tp_offset } },
         .ARM => .{ .I_original = .{ .tcb_size = 2 * elf.targetPtrSize() } },
@@ -9255,6 +9264,15 @@ const PltInfo = struct {
                 .@"align" = .fromByteUnits(256),
                 .entry_size = 32,
                 .header_entries = 4,
+            },
+            // The dynamic loader writes them. One is three instructions; here there is room for what
+            // stands behind the jump at its end.
+            .SPARC => .{
+                .got_plt = null,
+                .plt_sec = null,
+                .@"align" = .@"16",
+                .entry_size = 16,
+                .header_entries = 3,
             },
             .ARM => .{
                 .got_plt = .{ .header_entries = 3 },
@@ -10122,7 +10140,7 @@ fn loadObject(
             const ehdr = try r.peekStruct(ElfN.Ehdr, target_endian);
 
             if (ehdr.type != .REL) return diags.failParse(path, "unsupported object type", .{});
-            if (ehdr.machine != elf.ehdrMachine().toElf())
+            if (ehdr.machine != elf.ehdrMachine().toElf() and !(ehdr.machine == .SPARC32PLUS and elf.ehdrMachine() == .SPARC and sparcPlus(elf.base.comp)))
                 return diags.failParse(path, "bad machine", .{});
             if (ehdr.shoff == 0) return diags.failParse(path, "missing section headers", .{});
             try fr.seekTo(fl.offset + ehdr.shoff);
@@ -11232,7 +11250,7 @@ fn loadDso(
             const ElfN = class.ElfN();
             const ehdr = try r.peekStruct(ElfN.Ehdr, target_endian);
             if (ehdr.type != .DYN) return diags.failParse(path, "unsupported dso type", .{});
-            if (ehdr.machine != elf.ehdrMachine().toElf())
+            if (ehdr.machine != elf.ehdrMachine().toElf() and !(ehdr.machine == .SPARC32PLUS and elf.ehdrMachine() == .SPARC and sparcPlus(elf.base.comp)))
                 return diags.failParse(path, "bad machine", .{});
             if (ehdr.shoff == 0) return diags.failParse(path, "missing section headers", .{});
             try fr.seekTo(ehdr.shoff);
@@ -12896,7 +12914,7 @@ fn addRelocAssumeCapacity(
                 else => return error.UnimplementedRelocation,
             },
             // For SPARC, only the 8 lower bits represent the type. See the `R_SPARC_OLO10` prong below for more info.
-            .SPARCV9 => switch (@as(std.elf.R_SPARC, @fromBackingInt(@as(u8, @truncate(@backingInt(@"type".SPARC)))))) {
+            .SPARCV9, .SPARC => switch (@as(std.elf.R_SPARC, @fromBackingInt(@as(u8, @truncate(@backingInt(@"type".SPARC)))))) {
                 .NONE => {},
                 _ => return error.UnknownRelocation,
 
@@ -17097,6 +17115,19 @@ fn ensurePltEntry(elf: *Elf, gsi: Symbol.Global.Index) Error!bool {
                 .b22_31 = elf.targetLoad(inst1).b22_31,
             });
         },
+        .SPARC => {
+            const shdr = elf.shdrPtr(elf.shndx.plt).@"32";
+            assert(elf.targetLoad(&shdr.size) == got_plt_offset);
+            elf.targetStore(&shdr.size, @intCast(got_plt_offset + 16));
+            const entry = elf.shndx.plt.node(elf).slice(&elf.mf)[@intCast(got_plt_offset)..][0..16];
+            // The loader leaves the first as it is and makes the next two a jump.
+            for ([4]u32{
+                0x0300_0000 | (@as(u32, @truncate(got_plt_offset)) & 0x3f_ffff), // sethi (. - .plt), %g1
+                0x91d0_2001, // ta 1
+                0x0100_0000, // nop
+                0x0100_0000, // nop
+            }, 0..) |inst, k| std.mem.writeInt(u32, entry[4 * k ..][0..4], inst, elf.targetEndian());
+        },
         .SPARCV9 => {
             // add a .PLT entry, writing the template
             const plt_ni = elf.shndx.plt.node(elf);
@@ -17706,7 +17737,7 @@ fn flushMovedPltSection(elf: *Elf, which: enum { plt, plt_sec, got_plt }, old_ad
                 },
             }
         },
-        .SPARCV9 => switch (which) {
+        .SPARCV9, .SPARC => switch (which) {
             .plt => {
                 // Update the offsets of the relocation entries in `.rela.plt`.
                 const rela_plt_shndx = elf.shndx.rela_plt;

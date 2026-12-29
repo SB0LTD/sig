@@ -1103,6 +1103,7 @@ pub const Symbol = struct {
         pub fn flushMoved(si: Symbol.Index, coff: *Coff) !void {
             const sym = si.get(coff);
             sym.rva = coff.computeNodeRva(sym.ni.unwrap().?) + sym.nodeOffset(coff);
+            si.storeValue(coff);
             try si.applyLocationRelocs(coff);
             try si.applyTargetRelocs(coff, .none);
 
@@ -1112,7 +1113,21 @@ pub const Symbol = struct {
                 alias_sym = alias_si.get(coff);
                 assert(alias_sym.ni == sym.ni);
                 alias_sym.rva = sym.rva;
+                alias_si.storeValue(coff);
                 try alias_si.applyTargetRelocs(coff, .none);
+            }
+        }
+
+        /// Of an object file: where the symbol is now, for those who read its symbol table.
+        fn storeValue(si: Symbol.Index, coff: *Coff) void {
+            if (coff.isImage()) return;
+            const entry = coff.symbolTableEntryPtr(si.sti(coff)) orelse return;
+            if (entry.storage_class == .WEAK_EXTERNAL) return;
+            const sym = si.get(coff);
+            switch (sym.section_number) {
+                .UNDEFINED, .ABSOLUTE, .DEBUG => {},
+                else => if (coff.getNode(sym.ni.unwrap().?) != .image_section)
+                    coff.targetStore(&entry.value, @intCast(coff.computeSymbolSectionOffset(sym, .image))),
             }
         }
 
