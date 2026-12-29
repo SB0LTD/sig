@@ -35,6 +35,7 @@ const Module = @import("Module.sig");
 
 test {
     _ = @import("codegen.sig");
+    _ = @import("link/MachO.sig");
     _ = link.MappedFile;
 }
 

@@ -115,7 +115,8 @@ pub fn generate(info: *UnwindInfo, macho_file: *MachO) !void {
 
     // Fold the records
     // Any adjacent two records that share encoding can be folded into one.
-    {
+    // There are none when every function that came with records was stripped.
+    if (info.records.items.len > 0) {
         var i: usize = 0;
         var j: usize = 1;
         while (j < info.records.items.len) : (j += 1) {
@@ -345,8 +346,10 @@ pub fn write(info: UnwindInfo, macho_file: *MachO, buffer: []u8) !void {
         page_offset += page.size;
     }
 
-    const last_rec = info.records.items[info.records.items.len - 1].getUnwindRecord(macho_file);
-    const sentinel_address = @as(u32, @intCast(last_rec.getAtomAddress(macho_file) + last_rec.length - seg.vmaddr));
+    const sentinel_address: u32 = if (info.records.last()) |last_ref| sentinel: {
+        const last_rec = last_ref.getUnwindRecord(macho_file);
+        break :sentinel @intCast(last_rec.getAtomAddress(macho_file) + last_rec.length - seg.vmaddr);
+    } else 0;
     try writer.writeStruct(@as(macho.unwind_info_section_header_index_entry, .{
         .functionOffset = sentinel_address,
         .secondLevelPagesSectionOffset = 0,

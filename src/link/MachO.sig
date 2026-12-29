@@ -5405,3 +5405,10 @@ const Value = @import("../Value.sig");
 const UnwindInfo = @import("MachO/UnwindInfo.sig");
 const WeakBind = bind.WeakBind;
 const ZigObject = @import("MachO/ZigObject.sig");
+
+test {
+    _ = @import("MachO/section_spec.sig");
+    _ = @import("MachO/dyld_info/Rebase.sig");
+    _ = @import("MachO/dyld_info/Trie.sig");
+    _ = @import("MachO/dyld_info/bind.sig");
+}

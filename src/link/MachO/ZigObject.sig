@@ -1009,8 +1009,8 @@ fn updateNavCode(
         } else if (code.len < old_size) {
             atom.shrink(macho_file);
         } else if (self.getAtom(atom.next_index) == null) {
-            const needed_size = atom.value + code.len;
-            sect.size = needed_size;
+            atom.grow(macho_file) catch |err|
+                return macho_file.base.cgFail(nav_index, "failed to grow atom: {s}", .{@errorName(err)});
         }
     } else {
         atom.allocate(macho_file) catch |err|

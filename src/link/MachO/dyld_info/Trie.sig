@@ -116,7 +116,9 @@ pub fn updateSize(self: *Trie, macho_file: *MachO) !void {
         }
         try self.put(gpa, .{
             .name = sym.getName(macho_file),
-            .vmaddr_offset = sym.getAddress(.{ .stubs = false }, macho_file) - seg.vmaddr,
+            // The value of an absolute symbol is not an address within the image.
+            .vmaddr_offset = sym.getAddress(.{ .stubs = false }, macho_file) -
+                if (sym.flags.abs) 0 else seg.vmaddr,
             .export_flags = flags,
         });
     }
