@@ -142,7 +142,12 @@ fn Text(comptime A: type) type {
 
         const Mark = struct {
             at: u32,
-            what: union(enum) { block: ir.B, frame: UnwindOp },
+            what: union(enum) {
+                block: ir.B,
+                frame: UnwindOp,
+                /// Before a call that an exception may leave; behind it: action and landing pad.
+                guard: ?[2]u32,
+            },
         };
 
         l: *Lower,
@@ -179,6 +184,13 @@ fn Text(comptime A: type) type {
             }
             t.ended = false;
             try t.marks.append(t.l.arena, .{ .at = t.here(), .what = .{ .block = b } });
+        }
+        pub fn guardBegin(t: *Self) Error!void {
+            if (t.l.pads == null) return error.Unsupported;
+            try t.marks.append(t.l.arena, .{ .at = t.here(), .what = .{ .guard = null } });
+        }
+        pub fn guardEnd(t: *Self, action: u32, pad: ir.B) Error!void {
+            try t.marks.append(t.l.arena, .{ .at = t.here(), .what = .{ .guard = .{ action, pad } } });
         }
         pub fn frame(t: *Self, op: UnwindOp) Error!void {
             if (!t.body) switch (op) {
@@ -286,6 +298,11 @@ fn Text(comptime A: type) type {
                         open = true;
                     },
                     .frame => |op| try t.unwind(op),
+                    .guard => |g| {
+                        const x = t.l.pads orelse return error.Unsupported;
+                        try x.mark(t.m, t.number, g != null);
+                        if (g) |c| try x.calls.append(t.m.gpa, c);
+                    },
                 };
                 if (aimed[k]) {
                     try t.p(".LI{d}_{d}:\n", .{ t.number, k });
@@ -504,6 +521,7 @@ fn Text(comptime A: type) type {
 
 /// A function that is compiled here and that nobody replaces: it is called by its own address.
 pub fn isOwn(m: *const Module, link: []const u8) bool {
+    if (m.owner) |x| return x.isOwn(x.ctx, link);
     const g = m.globals.get(link) orelse return false;
     if (g.kind != .function or g.def == null or g.weak or g.ifunc != null or !std.mem.eql(u8, g.link, link)) return false;
     if (g.isLocal() or !m.o.pic or m.o.pie) return true;

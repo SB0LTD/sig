@@ -20,6 +20,7 @@ const aarch64 = @import("aarch64_text.sig");
 const x86 = @import("x86_text.sig");
 const risc = @import("risc_text.sig");
 const arm = @import("arm_text.sig");
+const more_text = @import("more_text.sig");
 const machine = @import("machine.sig");
 
 const eql = std.mem.eql;
@@ -54,10 +55,19 @@ fn targetOf(t: *const std.Target) ?cxx.target.Target {
         .riscv64 => .riscv64,
         .riscv32 => .riscv32,
         .loongarch64 => .loongarch64,
+        .mips, .mipsr6 => .mips,
+        .mipsel, .mipsr6el => .mipsel,
+        .mips64, .mips64r6 => .mips64,
+        .mips64el, .mips64r6el => .mips64el,
+        .powerpc => .powerpc,
+        .powerpc64 => .powerpc64,
+        .powerpc64le => .powerpc64le,
         else => return null,
     };
     // Windows on x86 has rules of its own for methods, names and exceptions.
     if (arch != .x86_64 and arch != .aarch64 and (t.os.tag != .linux or t.ofmt != .elf)) return null;
+    // PowerPC with the GNU library has one of 128 bits, which the front end does not know there.
+    if (arch.isPpc() and t.cTypeBitSize(.longdouble) != 64) return null;
     return .{
         .arch = arch,
         .os = switch (t.os.tag) {
@@ -92,8 +102,6 @@ const Setup = struct {
     /// Lines for a debugger; types and variables too.
     debug: bool = false,
     debug_types: bool = true,
-    /// The command line asks for tables of the unwinder.
-    tables: bool = false,
     /// The assembler did not take the text.
     failed: bool = false,
     dep: Dep = .{},
@@ -174,6 +182,7 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
     try s.dirs.appendSlice(arena, system.items);
     try s.dirs.appendSlice(arena, after.items);
     if (own_headers) try s.dirs.append(arena, .{ .path = try std.fs.path.join(arena, &.{ job.lib_dir, "include" }), .system = true });
+    if (x.cpu.arch.isMips() and (s.pic or s.pie or x.cpu.arch.isMips64())) try s.text.appendSlice(arena, "#define __mips_abicalls 1\n");
     if (!s.pic and !s.pie) try s.text.appendSlice(arena, "#undef __pic__\n#undef __PIC__\n");
     if (s.pie) try s.text.appendSlice(arena, "#define __pie__ 2\n#define __PIE__ 2\n");
     return s;
@@ -196,10 +205,6 @@ fn switch_(s: *Setup, name: []const u8, on: bool) Error!void {
     } else if (eql(u8, name, "PIE") or eql(u8, name, "pie")) {
         s.pie = on;
         s.pic = s.pic or on;
-    } else if (eql(u8, name, "unwind-tables")) {
-        s.tables = on;
-    } else if (eql(u8, name, "asynchronous-unwind-tables")) {
-        s.tables = s.tables or on;
     } else if (eql(u8, name, "unsigned-char")) {
         s.o.char_unsigned = on;
     } else if (eql(u8, name, "signed-char")) {
@@ -238,6 +243,33 @@ fn processor(job: *Job, x: *const cfront.Flags, s: *Setup) Error!void {
         if (cpu.arch == .riscv64 and cpu.has(.riscv, .a)) try s.text.print(arena, define, .{"__GCC_HAVE_SYNC_COMPARE_AND_SWAP_8"});
         // `missing` in cfront.sig refuses the others.
         try s.text.appendSlice(arena, "#define __riscv_flen 64\n#define __riscv_float_abi_double 1\n");
+    } else if (cpu.arch.isMips()) {
+        const wide = cpu.arch.isMips64();
+        const facts = cfront.mips(cpu);
+        const six = std.mem.eql(u8, cpu.model.name, "mips32r6");
+        try s.text.print(arena, "#define __mips_isa_rev {d}\n#define __mips_hard_float 1\n#define __mips_fpr {d}\n#define _MIPS_FPSET {d}\n#define _MIPS_SPFPSET {d}\n", .{
+            facts.release,
+            // The registers of o32 are used so that both of their sizes do.
+            @as(u32, if (wide or six) 64 else if (std.mem.eql(u8, cpu.model.name, "mips1")) 32 else 0),
+            @as(u32, if (wide or six) 32 else 16),
+            @as(u32, if (wide or six) 32 else 16),
+        });
+        if (facts.nan2008) try s.text.print(arena, define, .{"__mips_nan2008"});
+        if (cpu.has(.mips, .abs2008)) try s.text.print(arena, define, .{"__mips_abs2008"});
+        for ([_][]const u8{ "1", "2", "4", "8" }) |n| if (wide or n[0] != '8') try s.text.print(arena, "#define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_{s} 1\n", .{n});
+    } else if (cpu.arch.isPowerpc()) {
+        const F = std.Target.powerpc.Feature;
+        const Pair = struct { F, []const u8 };
+        try s.text.appendSlice(arena, "#define __powerpc 1\n#define __PPC 1\n");
+        if (cpu.arch != .powerpc) try s.text.print(arena, define, .{"_CALL_LINUX"});
+        for ([_]Pair{
+            .{ .fsqrt, "_ARCH_PPCSQ" },        .{ .fres, "_ARCH_PPCGR" },
+            .{ .fcpsgn, "_ARCH_PWR5X" },       .{ .fprnd, "_ARCH_PWR5" },
+            .{ .cmpb, "_ARCH_PWR6" },          .{ .popcntd, "_ARCH_PWR7" },
+            .{ .direct_move, "_ARCH_PWR8" },   .{ .isa_v30_instructions, "_ARCH_PWR9" },
+            .{ .isa_v31_instructions, "_ARCH_PWR10" },
+        }) |p| if (cpu.has(.powerpc, p[0])) try s.text.print(arena, define, .{p[1]});
+        for ([_][]const u8{ "1", "2", "4", "8" }) |n| if (cpu.arch != .powerpc or n[0] != '8') try s.text.print(arena, "#define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_{s} 1\n", .{n});
     } else if (cpu.arch == .loongarch64) {
         try s.text.appendSlice(arena, "#define __loongarch_frlen 64\n#define __loongarch_hard_float 1\n#define __loongarch_double_float 1\n");
     } else if (cpu.arch == .x86_64 or cpu.arch == .x86) {
@@ -532,6 +564,8 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
         .lse = x.cpu.arch == .aarch64 and x.cpu.has(.aarch64, .lse),
         .arm = cfront.arm(&x.cpu),
         .riscv = cfront.riscv(&x.cpu),
+        .mips = cfront.mips(&x.cpu),
+        .ppc = cfront.ppc(&x.cpu),
         .in_order = t.cpu.arch == .loongarch64 and x.cpu.has(.loongarch, .ld_seq_sa),
         .o = o.*,
         .main_path = in.source,
@@ -546,7 +580,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
     c.paths = &lines.paths;
     // Without the tables an exception goes nowhere.
     if (s.o.exceptions) c.o.unwind_tables = true;
-    var b: Backend = .{ .c = &c, .lines = &lines, .ehabi = machine.isArm32(c.arch) and (s.o.exceptions or s.tables) };
+    var b: Backend = .{ .c = &c, .lines = &lines, .ehabi = if (!machine.isArm32(c.arch)) .none else if (s.o.exceptions or o.unwind_asked) .tables else .ends };
     const cpu: ?cxx.cpu.Cpu = if (c.arch == .x86_64 or c.arch == .aarch64) null else facts: {
         const k = machine.clobbers(c.arch, c.abi);
         break :facts .{
@@ -592,6 +626,9 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
         .path = in.source,
         .caps = scaled(cxx.module.Caps{}, in.part),
     }) catch |e| return broken(job, e);
+    b.m = &m;
+    c.owner = .{ .ctx = &b, .isOwn = Backend.isOwn };
+    c.header() catch return error.OutOfMemory;
     m.run(&b) catch |e| {
         if (b.no_memory or lines.no_memory) return error.OutOfMemory;
         switch (e) {
@@ -674,8 +711,17 @@ const Backend = struct {
     c: *Module,
     lines: *Lines,
     no_memory: bool = false,
-    /// ARM: every function has tables for its unwinder.
-    ehabi: bool = false,
+    ehabi: @FieldType(Lower, "ehabi") = .none,
+    m: ?*const cxx.module.Module = null,
+
+    /// See `isOwn` in more_text.sig.
+    fn isOwn(ctx: *anyopaque, link: []const u8) bool {
+        const b: *Backend = @ptrCast(@alignCast(ctx));
+        const m = b.m orelse return false;
+        const g = m.globals.at(m.links.get(m.u.symbols.find(link) orelse return false) orelse return false);
+        if (g.kind != .function or !g.defined or g.binding == .weak or g.binding == .once) return false;
+        return g.isLocal() or !m.o.pic or m.o.pie or g.visibility != .default;
+    }
 
     fn invalid(b: *Backend, e: Module.Error) cxx.module.Error {
         return switch (e) {
@@ -818,6 +864,7 @@ const Backend = struct {
             .x86 => try x86.write(&to, s),
             .riscv64, .riscv32, .loongarch64 => try risc.write(&to, s),
             .arm, .thumb => try arm.write(&to, s),
+            .mips, .mipsel, .mips64, .mips64el, .powerpc, .powerpc64, .powerpc64le => try more_text.write(&to, s),
             else => return error.Unsupported,
         }
         if (from.selectany and c.format == .elf and from.section == null) try b.group(l, start);
@@ -939,12 +986,13 @@ const test_source =
 ;
 
 /// The other processors of C++.
-const little = [_][]const u8{ "x86-linux-musl", "arm-linux-gnueabihf", "arm-linux-musleabi", "thumb-linux-musleabihf", "riscv64-linux-musl", "riscv32-linux-musl", "loongarch64-linux-musl" };
+const others = [_][]const u8{ "x86-linux-musl", "arm-linux-gnueabihf", "arm-linux-musleabi", "thumb-linux-musleabihf", "riscv64-linux-musl", "riscv32-linux-musl", "loongarch64-linux-musl" } ++ linked;
+const linked = [_][]const u8{ "mipsel-linux-musl", "mips64el-linux-musl", "powerpc64le-linux-musl", "mips-linux-musl", "mips64-linux-musl", "powerpc-linux-musl", "powerpc64-linux-musl" };
 
 test "C++ as text" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    for ([_][]const u8{ "x86_64-linux-musl", "aarch64-linux-gnu" } ++ little) |triple| {
+    for ([_][]const u8{ "x86_64-linux-musl", "aarch64-linux-gnu" } ++ others) |triple| {
         const text = try testText(arena.allocator(), test_source, triple, &.{ "-S", "-O2", "-DNUMBER=3" });
         const is_arm = starts(u8, triple, "arm") or starts(u8, triple, "thumb");
         const section = if (is_arm) "\t.section .text._ZN1A1fEv,\"axG\",%progbits,_ZN1A1fEv,comdat\n" else "\t.section .text._ZN1A1fEv,\"axG\",@progbits,_ZN1A1fEv,comdat\n";
@@ -970,7 +1018,7 @@ test "C++ as objects" {
         const bytes = try testText(arena.allocator(), test_source, k[0], &.{ level, "-DNUMBER=3" });
         try std.testing.expect(starts(u8, bytes, k[1]));
     };
-    for (little) |triple| for ([_][]const u8{ "-O0", "-O2" }) |level| {
+    for (others) |triple| for ([_][]const u8{ "-O0", "-O2" }) |level| {
         const bytes = try testText(arena.allocator(), test_source, triple, &.{ level, "-DNUMBER=3" });
         try std.testing.expect(starts(u8, bytes, "\x7fELF"));
     };
@@ -995,7 +1043,7 @@ const test_wide =
 test "C++ of 32 bits and more as objects" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    for ([_][]const u8{ "x86_64-linux-musl", "aarch64-linux-gnu" } ++ little) |triple| {
+    for ([_][]const u8{ "x86_64-linux-musl", "aarch64-linux-gnu" } ++ others) |triple| {
         for ([_][]const u8{ "-O0", "-O2" }) |level| for ([_][]const u8{ "-fno-PIC", "-fPIC" }) |pic| {
             const bytes = try testText(arena.allocator(), test_wide, triple, &.{ "-isystem", "lib/include", level, pic });
             try std.testing.expect(starts(u8, bytes, "\x7fELF"));
@@ -1006,7 +1054,7 @@ test "C++ of 32 bits and more as objects" {
 test "C++ that needs Clang" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    for ([_][]const u8{ "x86-windows-gnu", "powerpc64-linux-musl", "s390x-linux-musl" }) |triple| {
+    for ([_][]const u8{ "x86-windows-gnu", "sparc64-linux-gnu", "s390x-linux-musl" }) |triple| {
         const query: std.Target.Query = try .parse(.{ .arch_os_abi = triple });
         var diags: std.sig.system.ResolveTargetDiagnostics = .none;
         const target = try std.sig.system.resolveTargetQuery(std.testing.io, arena.allocator(), query, &diags);
@@ -1082,6 +1130,10 @@ test "exceptions as text" {
         .{ "riscv64-linux-gnu", &dwarf },
         .{ "riscv32-linux-gnu", &dwarf },
         .{ "loongarch64-linux-gnu", &dwarf },
+        .{ "mipsel-linux-musl", &dwarf },
+        .{ "mips64el-linux-musl", &dwarf },
+        .{ "powerpc64le-linux-musl", &dwarf },
+        .{ "powerpc-linux-musl", &dwarf },
         .{ "arm-linux-gnueabihf", &ehabi },
         .{ "thumb-linux-gnueabihf", &ehabi },
     }) |x| for ([_][]const u8{ "-O0", "-O2" }) |level| {
@@ -1099,7 +1151,7 @@ test "exceptions as objects" {
     for ([_][]const u8{ "x86_64-linux-musl", "aarch64-linux-gnu", "aarch64-macos", "x86_64-macos", "x86_64-windows-gnu", "aarch64-windows-gnu" }) |triple| {
         for ([_][]const u8{ "-O0", "-O2" }) |level| _ = try testText(arena.allocator(), test_exceptions, triple, &.{level});
     }
-    for (little) |triple| for ([_][]const u8{ "-O0", "-O2" }) |level| for ([_][]const u8{ "-fno-PIC", "-fPIC" }) |pic| {
+    for (others) |triple| for ([_][]const u8{ "-O0", "-O2" }) |level| for ([_][]const u8{ "-fno-PIC", "-fPIC" }) |pic| {
         _ = try testText(arena.allocator(), test_exceptions, triple, &.{ level, pic });
         // Lines only: where variables are is not said on these processors.
         _ = try testText(arena.allocator(), test_debug, triple, &.{ level, pic, "-g" });

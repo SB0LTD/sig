@@ -202,12 +202,12 @@ pub fn riscv(cpu: *const std.Target.Cpu) Module.RiscV {
         .zbs = cpu.has(.riscv, .zbs),
     };
 }
-fn mips(cpu: *const std.Target.Cpu) Module.Mips {
+pub fn mips(cpu: *const std.Target.Cpu) Module.Mips {
     if (!cpu.arch.isMips()) return .{};
     if (cpu.arch.isMipsR6() or cpu.hasAny(.mips, &.{ .mips32r6, .mips64r6 })) return .{ .release = 6, .nan2008 = true };
     return .{ .release = if (cpu.hasAny(.mips, &.{ .mips32r2, .mips64r2 })) 2 else 1, .nan2008 = cpu.has(.mips, .nan2008) };
 }
-fn ppc(cpu: *const std.Target.Cpu) Module.Ppc {
+pub fn ppc(cpu: *const std.Target.Cpu) Module.Ppc {
     if (!cpu.arch.isPowerpc()) return .{};
     const wide = cpu.arch != .powerpc;
     const v206 = cpu.has(.powerpc, .isa_v206_instructions);
@@ -308,7 +308,7 @@ pub fn compile(job: *Job) Error!void {
     if (missing(job.target)) |what| return job.fail("C for this target needs Clang: {s}", .{what});
     if (job.language == .cpp) {
         const a = archOf(job.target);
-        if (a.isMips() or a.isPpc() or a == .s390x or a == .sparc64 or a == .m68k or a == .avr) return job.fail("C++ for this target needs Clang", .{});
+        if (a == .s390x or a == .sparc64 or a == .m68k or a == .avr) return job.fail("C++ for this target needs Clang", .{});
         return @import("cpp.sig").compile(job, &x);
     }
     const source = x.source orelse return job.fail("no input file", .{});
@@ -509,6 +509,7 @@ fn codeFlag(job: *Job, x: *Flags, arg: []const u8) Error!void {
     } else if (eql(u8, base, "unwind-tables") or eql(u8, base, "asynchronous-unwind-tables") or eql(u8, base, "exceptions")) {
         // One of them is enough, and `-fno-asynchronous-unwind-tables -funwind-tables` keeps them.
         if (on or !eql(u8, base, "exceptions")) o.unwind_tables = on;
+        if (on or eql(u8, base, "unwind-tables")) o.unwind_asked = on;
     } else if (eql(u8, base, "wrapv") or eql(u8, base, "strict-overflow")) {
         o.wrapv = on == eql(u8, base, "wrapv");
     } else if (eql(u8, base, "builtin")) {
@@ -1127,6 +1128,47 @@ test "C to an object: AVR" {
     const text = try testCompile(&c, small_source, .c, &.{ "-O2", "-S" });
     for ([_][]const u8{ "gs(twice)", "\tcall more\n", "\tcall __mulsf3\n", "\t.word hidden\n" }) |x| try testing.expect(std.mem.find(u8, text, x) != null);
 }
+/// Where a comparison needs its constant in a register, hundreds of them live in all of the loop.
+const switch_source =
+    \\#define C(n) case (n) * 7: s ^= x[n] + (n) * 4099; *++t = s; break;
+    \\#define C4(n) C(n) C((n) + 1) C((n) + 2) C((n) + 3)
+    \\#define C16(n) C4(n) C4((n) + 4) C4((n) + 8) C4((n) + 12)
+    \\#define C64(n) C16(n) C16((n) + 16) C16((n) + 32) C16((n) + 48)
+    \\long run(const unsigned short *p, const unsigned short *e, const long *x) {
+    \\    long stack[300], *t = stack, s = 0;
+    \\    while (p < e) switch (*p++) { C64(0) C64(64) C64(128) default: s = *t--; }
+    \\    return s;
+    \\}
+    \\
+;
+test "C to an object: a large switch in a loop" {
+    inline for (all_elf) |triple| {
+        for ([_][]const u8{ "-O0", "-O2" }) |level| {
+            var c: Case = try .init(triple);
+            defer c.deinit();
+            _ = try testCompile(&c, switch_source, .c, &.{ level, "-c" });
+        }
+    }
+}
+
+test "C to text: the tables of ARM's unwinder" {
+    const source = "extern int out(int); int f(int a) { char *p = __builtin_alloca(a); return out(p[0]); }\nint g(int n, ...) { return n; }\n";
+    inline for (.{ "arm-linux-musleabihf", "thumb-linux-musleabihf", "arm-linux-musleabi" }) |triple| {
+        for ([_][]const u8{ "-funwind-tables", "-fexceptions" }) |arg| {
+            var c: Case = try .init(triple);
+            defer c.deinit();
+            const text = try testCompile(&c, source, .c, &.{ "-O2", "-S", arg });
+            for ([_][]const u8{ "\t.fnstart\n", "\t.pad #16\n", "\t.save {", "\t.setfp r", "\t.fnend\n" }) |x| try testing.expect(std.mem.find(u8, text, x) != null);
+            try testing.expect(std.mem.find(u8, text, ".cantunwind") == null);
+            _ = try testCompile(&c, wide_source, .c, &.{ "-O2", "-c", arg });
+        }
+        var c: Case = try .init(triple);
+        defer c.deinit();
+        const text = try testCompile(&c, source, .c, &.{ "-O2", "-S", "-fno-unwind-tables" });
+        try testing.expect(std.mem.find(u8, text, "\t.cantunwind\n\t.fnend\n") != null and std.mem.find(u8, text, "\t.save") == null);
+    }
+}
+
 test "C to text: M68k reaches the outside through tables where the program may move" {
     const source = "extern int far; extern int out(int); int f(int a) { return out(a) + far; }\nlong double k = 1.0L;\n";
     var c: Case = try .init("m68k-linux-musl");

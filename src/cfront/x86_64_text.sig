@@ -562,7 +562,7 @@ pub const Around = struct {
         if (m.format == .coff and g.dllexport) try m.section(g.section orelse "", .text, m.o.function_sections, g.link);
         if (m.arch == .thumb) try m.print("\t.thumb_func\n", .{});
         try m.print("{s}:\n{s}:\n", .{ name, x.first });
-        if (l.ehabi) try m.print("\t.fnstart\n", .{});
+        if (l.ehabi != .none) try m.print("\t.fnstart\n", .{});
         if (m.hasSeh()) try m.print("\t.seh_proc {s}\n", .{name}) else if (m.hasCfi()) try m.print("\t.cfi_startproc\n", .{});
         if (l.pads) |p| {
             p.first = x.first;
@@ -595,7 +595,8 @@ pub const Around = struct {
         try m.print("{s}:\n", .{x.last});
         if (m.format == .elf) try m.print("\t.size {s}, {s}-{s}\n", .{ x.name, x.last, x.name });
         if (m.o.debug_lines) try m.ranges.append(m.gpa, .{ .name = l.g.name, .start = x.first, .end = x.last, .external = !l.g.isLocal() });
-        if (l.ehabi) {
+        if (l.ehabi != .none) {
+            if (l.ehabi == .ends) try m.print("\t.cantunwind\n", .{});
             // The table follows what the unwinder does with the registers, in one section.
             if (l.pads) |p| {
                 try m.print("\t.personality __gxx_personality_v0\n\t.handlerdata\n", .{});

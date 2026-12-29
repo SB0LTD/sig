@@ -35,6 +35,8 @@ pub const Options = struct {
     common: bool = false,
     omit_frame_pointer: bool = true,
     unwind_tables: bool = true,
+    /// The command line names them: ARM, where C has none otherwise.
+    unwind_asked: bool = false,
     debug_lines: bool = false,
     /// -fsanitize=undefined with traps.
     trap_undefined: bool = false,
@@ -203,6 +205,8 @@ known: std.AutoHashMapUnmanaged(Node.Index, void) = .empty,
 queue: std.ArrayList(*Global) = .empty,
 syms: std.ArrayList(Sym) = .empty,
 sym_index: std.StringHashMapUnmanaged(u32) = .empty,
+/// From cpp.sig, whose functions are not in `globals`: what `isOwn` of more_text.sig says of them.
+owner: ?struct { ctx: *anyopaque, isOwn: *const fn (ctx: *anyopaque, link: []const u8) bool } = null,
 /// Text of constants to their label.
 constants: std.StringHashMapUnmanaged(u32) = .empty,
 /// String literals and static variables inside functions: a function may be compiled twice.
@@ -244,8 +248,8 @@ pub fn deinit(m: *Module) void {
     m.gpa.free(m.mem);
 }
 
-/// Unwind information as `.cfi_` directives. Windows has its own (none on x86), and the tables of
-/// 32-bit ARM are not written.
+/// Unwind information as `.cfi_` directives. Windows has its own (none on x86), and so has 32-bit
+/// ARM: `Lower.ehabi`.
 pub fn hasCfi(m: *const Module) bool {
     return m.o.unwind_tables and m.format != .coff and !machine.isArm32(m.arch);
 }
@@ -577,8 +581,12 @@ fn addAttributes(m: *Module, g: *Global, node: Node.Index) Error!void {
 
 // The file.
 
-pub fn run(m: *Module) Error!void {
+/// What the assembler has to know before anything else.
+pub fn header(m: *Module) Error!void {
     if (m.arch.isMips()) try m.print("\t{s}\n\t.nan {s}\n", .{ if (m.o.pic or m.o.pie) ".abicalls" else ".option pic0", if (m.mips.nan2008) "2008" else "legacy" });
+}
+pub fn run(m: *Module) Error!void {
+    try m.header();
     for (m.tree.root_decls.items) |node| switch (node.get(m.tree)) {
         .function => _ = try m.declare(node),
         .variable => |v| if (!v.implicit) {

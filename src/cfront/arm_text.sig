@@ -2,7 +2,7 @@
 //!
 //! What names nothing is written as the words it is: zpm's optimizer has the encoders. Where a
 //! function moves its stack pointer, r8 keeps the place its variables are at (`machine.base`).
-//! C++ has the tables of ARM's unwinder (EHABI): every function has a frame pointer, so they say
+//! C++, and C that asks for it, has the tables of ARM's unwinder (EHABI): every function has a frame pointer, so they say
 //! where the saved registers are from there and nothing about the rest of the frame.
 
 const std = @import("std");
@@ -128,7 +128,7 @@ const Text = struct {
                 if (m.a == sp and (m.b != as.no or m.imm >= t.l.f.out_args)) m.a = own;
             },
         };
-        if (!t.body and t.l.ehabi) try t.follow(&m);
+        if (!t.body and t.l.ehabi == .tables) try t.follow(&m);
         try t.items.append(t.l.arena, m);
     }
 
@@ -194,7 +194,7 @@ const Text = struct {
             }
         }
         if (open) try t.p("\tudf #0\n", .{});
-        if (t.l.ehabi) try t.unwinding();
+        if (t.l.ehabi == .tables) try t.unwinding();
     }
 
     fn words(t: *Text, m: as.M) Error!void {

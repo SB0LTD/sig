@@ -86,8 +86,9 @@ touched_gp: u32 = 0,
 touched_sse: u32 = 0,
 /// Of a C++ function that an exception may leave or be caught in.
 pads: ?*Pads = null,
-/// Of a C++ function for ARM: the printer writes the tables of its unwinder.
-ehabi: bool = false,
+/// ARM: what its unwinder is told about the function. A function that says nothing would share what
+/// is said of the one before it, so without tables the unwinder ends there.
+ehabi: enum { none, ends, tables } = .none,
 /// Windows on x86 and hidden pointers of System V there: bytes of arguments that `ret` takes off.
 pops: u32 = 0,
 trap_block: B = none,
@@ -273,6 +274,7 @@ fn attempt(m: *Module, g: *Module.Global, insts: u32, full: bool) Error!void {
         .ret_qt = fn_ty.return_type,
         .body = node.body.?,
         .volatile_locals = callsTwice(m, g),
+        .ehabi = if (!machine.isArm32(m.arch)) .none else if (m.o.unwind_asked) .tables else .ends,
     };
     f.ptr = l.ptr;
     f.big = m.arch.isBig();
