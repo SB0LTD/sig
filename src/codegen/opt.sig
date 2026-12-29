@@ -2733,21 +2733,21 @@ pub const Build = struct {
         } else if (kind == .powerpc) {
             // An f64 in a register for it, two general registers, or one.
             const float = sse != 0;
-            const pair = !float and size == 8;
+            const twin = !float and size == 8;
             const s = try b.f.newSlot(4, 2);
             const in = try b.newBlock();
             const over = try b.newBlock();
             const end = try b.newBlock();
             const which: i64 = @intFromBool(float);
             var used = try b.resize(try b.load(.i8, at, which), .i8, false, .i32);
-            if (pair) {
+            if (twin) {
                 used = try b.imm(.@"and", .i32, try b.imm(.add, .i32, used, 1), -2);
                 // Once two did not fit, the last one is not used either.
                 try b.store(.i8, at, which, try b.resize(used, .i32, false, .i8));
             }
             try b.branch(try b.cmp(.ult, .i32, used, try b.con(.i32, 8)), in, over, 2);
             b.enter(in);
-            try b.store(.i8, at, which, try b.resize(try b.imm(.add, .i32, used, if (pair) 2 else 1), .i32, false, .i8));
+            try b.store(.i8, at, which, try b.resize(try b.imm(.add, .i32, used, if (twin) 2 else 1), .i32, false, .i8));
             const there = try b.bin(.add, .i32, try b.load(.i32, at, 8), try b.imm(.shl, .i32, used, if (float) 3 else 2));
             try b.store(.i32, try b.slotAddr(s), 0, if (float) try b.plus(there, 4 * 8) else there);
             try b.goto(end);
