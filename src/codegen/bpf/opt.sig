@@ -213,6 +213,8 @@ fn finish(cx: *const front.Ctx, p: *bpf.Words, syms: []const front.Sym) Error!Mi
                 .name => |x| .{ .name = try gpa.dupeSentinel(u8, x, 0) },
                 .lazy_code => return no("tag name"),
                 .tls => return no("thread-local variable"),
+                .breakpoint => return no("a breakpoint"),
+                .assembly => return no("inline assembly"),
             },
         });
     }

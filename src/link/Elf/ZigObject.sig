@@ -1975,12 +1975,12 @@ pub fn getGlobalSymbol(self: *ZigObject, elf_file: *Elf, name: []const u8, lib_n
 const max_trampoline_len = 12;
 
 fn trampolineSize(cpu_arch: std.Target.Cpu.Arch) u64 {
-    const len = switch (cpu_arch) {
+    const len: u64 = switch (cpu_arch) {
         .x86_64 => 5, // jmp rel32
         .riscv64 => 8, // auipc t1; jr t1
         else => @panic("TODO implement trampoline size for this CPU arch"),
     };
-    comptime assert(len <= max_trampoline_len);
+    assert(len <= max_trampoline_len);
     return len;
 }
 

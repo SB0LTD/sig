@@ -140,7 +140,7 @@ pub fn emit(
                 }
                 try dw.advanceLineAndPc(@as(i33, func.rbrace_line) - @as(i33, line), w.end - start - pc, false);
             },
-            .eh_frame, .none => {},
+            .code_view, .eh_frame, .none => {},
         }
         return;
     };

@@ -133,7 +133,7 @@ pub fn parse(
                     .sub_path = try gpa.dupe(u8, path.sub_path),
                 },
                 .offset = pos + bsd_name.len,
-                .size = obj_size - bsd_name.len,
+                .size = @intCast(obj_size - bsd_name.len),
             },
             .path = Path.initCwd(try gpa.dupe(u8, name)),
             .file_handle = handle_index,

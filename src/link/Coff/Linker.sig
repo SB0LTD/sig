@@ -987,7 +987,7 @@ fn addLeader(
         try l.failDuplicate(old_symbol, definition);
         return index;
     }
-    const selection = if (old.selection == new.selection)
+    const selection: @TypeOf(new.selection) = if (old.selection == new.selection)
         new.selection
     else if (old.selection == select.largest or new.selection == select.largest)
         select.largest

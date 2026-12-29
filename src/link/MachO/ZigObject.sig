@@ -477,7 +477,7 @@ fn writeDebugSectionRelocs(
         relocs: []macho.relocation_info,
         count: usize = 0,
 
-        fn address(ctx: *@This(), fixup: Dwarf.Fixup) error{MissingSymbol}!u64 {
+        pub fn address(ctx: *@This(), fixup: Dwarf.Fixup) error{MissingSymbol}!u64 {
             const target = fixup.target.symbol;
             const ref = ctx.zo.getSymbolRef(@backingInt(target.id), ctx.macho_file);
             const sym = ref.getSymbol(ctx.macho_file) orelse return error.MissingSymbol;
