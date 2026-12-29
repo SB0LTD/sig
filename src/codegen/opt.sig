@@ -1089,14 +1089,15 @@ pub const Build = struct {
         const n = b.num(ty);
         return if (n.bits > 4096) no("integer above 4096 bits") else n;
     }
-    /// A vector whose elements lie in memory as an array's do. One of `bool` has a bit for each.
+    /// A vector whose elements lie in memory as an array's do. One of `bool` has a bit for each,
+    /// but in WebAssembly a byte.
     fn likeArray(b: *Build, ty: Type) bool {
         const zcu = b.cg.pt.zcu;
         const child = ty.childType(zcu);
-        return child.toIntern() != .bool_type and child.abiSize(zcu) * ty.vectorLen(zcu) <= ty.abiSize(zcu);
+        return !b.ofBits(ty) and child.abiSize(zcu) * ty.vectorLen(zcu) <= ty.abiSize(zcu);
     }
     fn ofBits(b: *Build, ty: Type) bool {
-        return ty.childType(b.cg.pt.zcu).toIntern() == .bool_type;
+        return b.cg.arch != .wasm and ty.childType(b.cg.pt.zcu).toIntern() == .bool_type;
     }
     fn vecTy(b: *Build, ty: Type) ?Ty {
         if (!b.cg.can.vec) return null;
@@ -3429,7 +3430,7 @@ pub const Build = struct {
     /// the vector's.
     fn bitOf(b: *Build, pty: Type) Error!?u32 {
         const info = pty.ptrInfo(b.cg.pt.zcu);
-        if (info.flags.vector_index == .none or info.child != .bool_type) return null;
+        if (info.flags.vector_index == .none or info.child != .bool_type or b.cg.arch == .wasm) return null;
         if (!b.isPlain(info.flags.address_space)) return no("packed pointer");
         const k = @backingInt(info.flags.vector_index);
         // As in `bitAt`.
