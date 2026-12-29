@@ -179,6 +179,7 @@ const Job = struct {
             .lse = cx.target.cpu.has(.aarch64, .lse),
             .frame = !cx.mod.strip or !cx.mod.omit_frame_pointer,
             .probe = cx.target.os.tag == .windows,
+            .adjacent = cx.target.os.tag == .windows,
         }, &sink);
         front.why = "a far jump";
         try sink.finish();
