@@ -298,7 +298,14 @@ pub fn writeToMemory(val: Value, zcu: *const Zcu, buffer: []u8) error{
                 16 => std.mem.writeInt(u16, buffer[0..2], @bitCast(val.toFloat(f16, zcu)), endian),
                 32 => std.mem.writeInt(u32, buffer[0..4], @bitCast(val.toFloat(f32, zcu)), endian),
                 64 => std.mem.writeInt(u64, buffer[0..8], @bitCast(val.toFloat(f64, zcu)), endian),
-                80 => std.mem.writeInt(u80, buffer[0..10], @bitCast(val.toFloat(f80, zcu)), endian),
+                80 => {
+                    const bits: u80 = @bitCast(val.toFloat(f80, zcu));
+                    // As `codegen.generateSymbol` lays it out.
+                    if (std.sig.target.compilerRtFloatAbi(target, 80) == .soft) {
+                        std.mem.writeInt(u64, buffer[0..8], @truncate(bits), endian);
+                        std.mem.writeInt(u16, buffer[8..10], @truncate(bits >> 64), endian);
+                    } else std.mem.writeInt(u80, buffer[0..10], bits, endian);
+                },
                 128 => std.mem.writeInt(u128, buffer[0..16], @bitCast(val.toFloat(f128, zcu)), endian),
                 else => unreachable,
             }

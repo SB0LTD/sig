@@ -504,7 +504,12 @@ pub fn generateSymbol(
             .f32 => |f32_val| try w.writeInt(u32, @bitCast(f32_val), endian),
             .f64 => |f64_val| try w.writeInt(u64, @bitCast(f64_val), endian),
             .f80 => |f80_val| {
-                try w.writeInt(u80, @bitCast(f80_val), endian);
+                const bits: u80 = @bitCast(f80_val);
+                if (std.sig.target.compilerRtFloatAbi(target, 80) == .soft) {
+                    // The structure that compiler_rt has for it, the same for both byte orders.
+                    try w.writeInt(u64, @truncate(bits), endian);
+                    try w.writeInt(u16, @truncate(bits >> 64), endian);
+                } else try w.writeInt(u80, bits, endian);
                 try w.splatByteAll(0, abi_size - 10);
             },
             .f128 => |f128_val| switch (Type.fromInterned(float.ty).floatBits(target)) {

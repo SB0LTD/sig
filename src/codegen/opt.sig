@@ -1022,7 +1022,8 @@ pub const Build = struct {
                 64 => out.add(off, if (b.cg.can.float and b.cg.can.double) .f64 else .i64),
                 // Bits that only the library computes with.
                 16 => out.add(off, .i16),
-                80 => if (b.f.big) out.add(off + 2, .i64) and out.add(off, .i16) else out.add(off, .i64) and out.add(off + 8, .i16),
+                // Without a type in C it is a structure of these two, on every processor.
+                80 => if (b.f.big and std.sig.target.compilerRtFloatAbi(b.cg.target, 80) == .hard) out.add(off + 2, .i64) and out.add(off, .i16) else out.add(off, .i64) and out.add(off + 8, .i16),
                 128 => out.add(off + b.halfAt(0), .i64) and out.add(off + b.halfAt(1), .i64),
                 else => false,
             },
@@ -4331,7 +4332,7 @@ pub const Build = struct {
             return b.set(i, r[0..x.len]);
         }
         if (from.zigTypeTag(zcu) == .error_union and to.zigTypeTag(zcu) == .error_union) return b.set(i, x);
-        // An f80 is at the beginning of its memory, a big-endian integer of 80 bits at the end.
+        // The parts of an f80 lie elsewhere than those of a big-endian integer of 80 bits.
         if (b.f.big) for ([_]Type{ from, to }, [_]Type{ to, from }, 0..) |t, other, k| {
             if (!t.isRuntimeFloat() or t.floatBits(b.cg.target) != 80) continue;
             if (!b.wide(other)) return no("bit cast");
