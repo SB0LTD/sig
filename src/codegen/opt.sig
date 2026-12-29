@@ -2375,9 +2375,12 @@ pub const Build = struct {
             const inside = if (last == 0) none else if (b.wide(c)) blk: {
                 const n = b.num(c);
                 break :blk try b.wideEq(.eq, try b.wrapWide(p[0..2].*, n), try b.wrapWide(q[0..2].*, n));
-            } else blk: {
+            } else if (b.oddFloat(c)) try b.floatCompare(.eq, c, p[0..last], q[0..last]) else blk: {
                 const t = fl.ty[0];
-                if (last != 1 or !t.isInt()) return no("comparison");
+                if (last != 1) return no("comparison");
+                if (t.isFloat()) break :blk try b.add(.{ .op = .fcmp, .ty = t, .cc = .eq, .a = p[0], .b = q[0] });
+                // A float that is computed with elsewhere is no integer to compare.
+                if (!t.isInt() or c.isRuntimeFloat()) return no("comparison");
                 const n = b.num(c);
                 break :blk try b.cmp(.eq, t, try b.wrap(p[0], t, n), try b.wrap(q[0], t, n));
             };
