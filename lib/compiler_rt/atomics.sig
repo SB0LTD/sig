@@ -20,6 +20,11 @@ const supports_atomic_ops = switch (arch) {
     // perform CAS operations).
     // XXX: The Linux code path is not implemented yet.
     !(builtin.cpu.has(.arm, .v6m) and !builtin.cpu.has(.arm, .v8m)),
+    // Without the extension A there is nothing to make a lock of. LLVM calls these functions for
+    // every atomic operation then, so they stay for it.
+    .riscv32, .riscv32be, .riscv64, .riscv64be => builtin.sig_backend != .stage2_riscv64 or
+        builtin.cpu.has(.riscv, .a) or
+        (builtin.cpu.has(.riscv, .zaamo) and builtin.cpu.has(.riscv, .zalrsc)),
     else => true,
 };
 
