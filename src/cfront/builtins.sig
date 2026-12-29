@@ -669,9 +669,9 @@ fn floats(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Er
         var k: [5]V = undefined;
         for (&k, args[0..5]) |*to, n| to.* = (try l.expr(n)).v;
         const small = try l.sel(int_, zero, k[4], k[3]);
-        const some = try l.sel(c_int, normal, k[2], small);
-        const known = try l.sel(c_int, infinite, k[1], some);
-        return .{ .v = try l.sel(c_int, try l.compare(.not_equal_expr, r, v, v), k[0], known) };
+        const some = try l.sel(int_, normal, k[2], small);
+        const known = try l.sel(int_, infinite, k[1], some);
+        return .{ .v = try l.sel(int_, try l.compare(.not_equal_expr, r, v, v), k[0], known) };
     }
     if (is(name, &.{ "isgreater", "isgreaterequal", "isless", "islessequal", "islessgreater", "isunordered" })) {
         const r0 = l.repOf(args[0].qt(l.tree));
