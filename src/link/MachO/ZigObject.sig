@@ -427,6 +427,10 @@ pub fn calcNumRelocs(self: *ZigObject, macho_file: *MachO) void {
         atom.addExtra(.{ .rel_out_index = header.nreloc, .rel_out_count = nreloc }, macho_file);
         header.nreloc += nreloc;
     }
+    if (self.dwarf) |*dwarf| for (Dwarf.macho_sections) |index| {
+        const header = &macho_file.sections.items(.header)[dwarf.getSectionIndex(index)];
+        header.nreloc = dwarf.countAddresses(index);
+    };
 }
 
 pub fn writeRelocs(self: *ZigObject, macho_file: *MachO) error{ AlreadyReported, OutOfMemory }!void {
@@ -451,6 +455,71 @@ pub fn writeRelocs(self: *ZigObject, macho_file: *MachO) error{ AlreadyReported,
         try atom.writeRelocs(macho_file, code, relocs[extra.rel_out_index..][0..extra.rel_out_count]);
         try macho_file.pwriteAll(code, file_offset);
     }
+
+    if (self.dwarf) |*dwarf| for (Dwarf.macho_sections) |index| {
+        self.writeDebugSectionRelocs(macho_file, dwarf, index) catch |err|
+            return diags.fail("failed to write relocations of {t}: {t}", .{ index, err });
+    };
+}
+
+/// Offsets into other debug sections are final, since linkers do not merge these sections. Addresses
+/// are those within this file, with a relocation relative to the section, as other compilers do it:
+/// debuggers read the debug information from here without applying relocations.
+fn writeDebugSectionRelocs(
+    self: *ZigObject,
+    macho_file: *MachO,
+    dwarf: *Dwarf,
+    index: Dwarf.Section.Index,
+) !void {
+    const Context = struct {
+        macho_file: *MachO,
+        zo: *ZigObject,
+        relocs: []macho.relocation_info,
+        count: usize = 0,
+
+        fn address(ctx: *@This(), fixup: Dwarf.Fixup) error{MissingSymbol}!u64 {
+            const target = fixup.target.symbol;
+            const ref = ctx.zo.getSymbolRef(@backingInt(target.id), ctx.macho_file);
+            const sym = ref.getSymbol(ctx.macho_file) orelse return error.MissingSymbol;
+            const is_import = sym.flags.import;
+            const symbolnum: u32 = if (is_import)
+                sym.getOutputSymtabIndex(ctx.macho_file) orelse return error.MissingSymbol
+            else
+                @as(u32, sym.getOutputSectionIndex(ctx.macho_file)) + 1;
+
+            ctx.relocs[ctx.count] = .{
+                .r_address = @intCast(fixup.off),
+                .r_symbolnum = @intCast(symbolnum),
+                .r_pcrel = 0,
+                .r_length = 3,
+                .r_extern = @intFromBool(is_import),
+                .r_type = switch (ctx.macho_file.getTarget().cpu.arch) {
+                    .aarch64 => @backingInt(macho.reloc_type_arm64.ARM64_RELOC_UNSIGNED),
+                    .x86_64 => @backingInt(macho.reloc_type_x86_64.X86_64_RELOC_UNSIGNED),
+                    else => unreachable,
+                },
+            };
+            ctx.count += 1;
+            if (is_import) return target.addend;
+            return sym.getAddress(.{ .stubs = false }, ctx.macho_file) +% target.addend;
+        }
+    };
+
+    const io = macho_file.base.comp.io;
+    const n_sect = dwarf.getSectionIndex(index);
+    const header = macho_file.sections.items(.header)[n_sect];
+    // `writeSections` made space for the contents, and writes them once more.
+    const contents = macho_file.sections.items(.out)[n_sect].items;
+    const amt = try macho_file.base.file.?.readPositionalAll(io, contents, header.offset);
+    @memset(contents[amt..], 0);
+
+    var context: Context = .{
+        .macho_file = macho_file,
+        .zo = self,
+        .relocs = macho_file.sections.items(.relocs)[n_sect].items,
+    };
+    try dwarf.applyFixups(index, contents, &context);
+    assert(context.count == header.nreloc);
 }
 
 // TODO we need this because not everything gets written out incrementally.

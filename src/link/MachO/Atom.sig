@@ -235,7 +235,7 @@ pub fn capacity(self: Atom, macho_file: *MachO) u64 {
     const next_addr = if (zo.getAtom(self.next_index)) |next|
         next.getAddress(macho_file)
     else
-        std.math.maxInt(u32);
+        std.math.maxInt(u64);
     return next_addr - self.getAddress(macho_file);
 }
 
@@ -256,6 +256,15 @@ pub fn allocate(self: *Atom, macho_file: *MachO) !void {
     const free_list = &macho_file.sections.items(.free_list)[self.out_n_sect];
     const last_atom_index = &macho_file.sections.items(.last_atom_index)[self.out_n_sect];
     const new_atom_ideal_capacity = MachO.padToIdeal(self.size);
+
+    if (last_atom_index.* == self.atom_index) {
+        // Nothing comes behind it, so it can stay and the section grows.
+        self.value = self.alignment.forward(self.value);
+        try macho_file.growSection(self.out_n_sect, self.value + self.size);
+        sect.@"align" = @max(sect.@"align", self.alignment.toLog2Units());
+        self.setAlive(true);
+        return;
+    }
 
     // We use these to indicate our intention to update metadata, placing the new atom,
     // and possibly removing a free list node.
@@ -377,7 +386,7 @@ pub fn shrink(self: *Atom, macho_file: *MachO) void {
 }
 
 pub fn grow(self: *Atom, macho_file: *MachO) !void {
-    if (!self.alignment.check(self.value) or self.size > self.capacity(macho_file))
+    if (!self.alignment.check(self.value) or self.next_index == 0 or self.size > self.capacity(macho_file))
         try self.allocate(macho_file);
 }
 
@@ -438,7 +447,7 @@ pub fn free(self: *Atom, macho_file: *MachO) void {
     // TODO figure out how to free input section mappind in ZigModule
     // const zig_object = macho_file.zigObjectPtr().?
     // assert(zig_object.atoms.swapRemove(self.atom_index));
-    self.* = .{};
+    self.* = .{ .alive = AtomicBool.init(false) };
 }
 
 pub fn addReloc(self: *Atom, macho_file: *MachO, reloc: Relocation) !void {

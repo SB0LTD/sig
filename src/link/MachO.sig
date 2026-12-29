@@ -1622,14 +1622,20 @@ fn initSyntheticSections(self: *MachO) !void {
                     });
                 }
             } else if (eatPrefix(name, "section$start$")) |actual_name| {
-                const sep = mem.findScalar(u8, actual_name, '$').?; // TODO error rather than a panic
+                const sep = mem.findScalar(u8, actual_name, '$') orelse {
+                    self.base.comp.link_diags.addError("symbol '{s}' has no section name: expected SEGMENT$SECTION", .{name});
+                    continue;
+                };
                 const segname = actual_name[0..sep]; // TODO check segname is valid
                 const sectname = actual_name[sep + 1 ..]; // TODO check sectname is valid
                 if (self.getSectionByName(segname, sectname) == null) {
                     _ = try self.addSection(segname, sectname, .{});
                 }
             } else if (eatPrefix(name, "section$end$")) |actual_name| {
-                const sep = mem.findScalar(u8, actual_name, '$').?; // TODO error rather than a panic
+                const sep = mem.findScalar(u8, actual_name, '$') orelse {
+                    self.base.comp.link_diags.addError("symbol '{s}' has no section name: expected SEGMENT$SECTION", .{name});
+                    continue;
+                };
                 const segname = actual_name[0..sep]; // TODO check segname is valid
                 const sectname = actual_name[sep + 1 ..]; // TODO check sectname is valid
                 if (self.getSectionByName(segname, sectname) == null) {
@@ -2283,7 +2289,7 @@ fn allocateSyntheticSymbols(self: *MachO) void {
                 }
             } else if (mem.startsWith(u8, name, "section$start$")) {
                 const actual_name = name["section$start$".len..];
-                const sep = mem.findScalar(u8, actual_name, '$').?; // TODO error rather than a panic
+                const sep = mem.findScalar(u8, actual_name, '$') orelse continue; // already reported
                 const segname = actual_name[0..sep];
                 const sectname = actual_name[sep + 1 ..];
                 if (self.getSectionByName(segname, sectname)) |sect_id| {
@@ -2293,7 +2299,7 @@ fn allocateSyntheticSymbols(self: *MachO) void {
                 }
             } else if (mem.startsWith(u8, name, "section$end$")) {
                 const actual_name = name["section$end$".len..];
-                const sep = mem.findScalar(u8, actual_name, '$').?; // TODO error rather than a panic
+                const sep = mem.findScalar(u8, actual_name, '$') orelse continue; // already reported
                 const segname = actual_name[0..sep];
                 const sectname = actual_name[sep + 1 ..];
                 if (self.getSectionByName(segname, sectname)) |sect_id| {
@@ -3053,7 +3059,7 @@ pub fn updateExports(
 }
 
 pub fn freeNav(self: *MachO, nav: InternPool.Nav.Index) void {
-    return self.getZigObject().?.freeNav(nav);
+    return self.getZigObject().?.freeNav(self, nav);
 }
 
 pub fn navSymbol(self: *MachO, nav: InternPool.Nav.Index) link.Error!link.File.SymbolId {
@@ -3626,6 +3632,9 @@ pub fn isDebugSection(self: MachO, sect_id: u8) bool {
         self.debug_str_sect_index,
         self.debug_aranges_sect_index,
         self.debug_line_sect_index,
+        self.debug_line_str_sect_index,
+        self.debug_loclists_sect_index,
+        self.debug_rnglists_sect_index,
     }) |maybe_index| {
         if (maybe_index) |index| {
             if (index == sect_id) return true;

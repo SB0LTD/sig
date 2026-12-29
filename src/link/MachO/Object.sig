@@ -1472,6 +1472,9 @@ fn parseDebugInfo(self: *Object, macho_file: *MachO) !void {
         if (mem.eql(u8, sect.sectName(), "__debug_str")) {
             dwarf.debug_str = try self.readSectionData(gpa, io, file, n_sect);
         }
+        if (mem.eql(u8, sect.sectName(), "__debug_line_str")) {
+            dwarf.debug_line_str = try self.readSectionData(gpa, io, file, n_sect);
+        }
         // __debug_str_offs[ets] section is a new addition in DWARFv5 and is generally
         // required in order to correctly parse strings.
         if (mem.eql(u8, sect.sectName(), "__debug_str_offs")) {
@@ -1481,8 +1484,6 @@ fn parseDebugInfo(self: *Object, macho_file: *MachO) !void {
 
     if (dwarf.debug_info.len == 0) return;
 
-    // TODO return error once we fix emitting DWARF in self-hosted backend.
-    // https://github.com/ziglang/zig/issues/21719
     self.compile_unit = self.findCompileUnit(gpa, dwarf) catch null;
 }
 
@@ -1493,10 +1494,10 @@ fn findCompileUnit(self: *Object, gpa: Allocator, ctx: Dwarf) !CompileUnit {
     const cuh = try info_reader.readCompileUnitHeader();
     try abbrev_reader.seekTo(cuh.debug_abbrev_offset);
 
-    const cu_decl = (try abbrev_reader.readDecl()) orelse return error.UnexpectedEndOfFile;
+    // The first entry of a unit is the unit itself. Its abbreviation can be anywhere.
+    const cu_code = try info_reader.readUleb128(Dwarf.Code);
+    const cu_decl = (try abbrev_reader.findDecl(cu_code)) orelse return error.UnexpectedEndOfFile;
     if (cu_decl.tag != Dwarf.TAG.compile_unit) return error.UnexpectedTag;
-
-    try info_reader.seekToDie(cu_decl.code, cuh, &abbrev_reader);
 
     const Pos = struct {
         pos: usize,
@@ -1539,6 +1540,7 @@ fn findCompileUnit(self: *Object, gpa: Allocator, ctx: Dwarf) !CompileUnit {
         try info_reader.seekTo(pos.pos);
         str_offset_ptr.* = switch (pos.form) {
             Dwarf.FORM.strp,
+            Dwarf.FORM.line_strp,
             Dwarf.FORM.string,
             => try self.addString(gpa, try info_reader.readString(pos.form, cuh)),
             Dwarf.FORM.strx,
