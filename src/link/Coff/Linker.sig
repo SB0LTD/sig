@@ -3779,8 +3779,8 @@ fn relocate(l: *Linker, section: Section, output: u32, bytes: []u8) Error!void {
             if (section.object == none) {
                 try l.fail("symbol {s} {s} a table of the linker", .{ symbol.name, what });
             } else {
-                try l.fail("{f}: {s} {s} section {s} (relocation type 0x{x} at 0x{x})", .{
-                    l.objects.items[section.object], symbol.name, what, section.name, reloc.type, reloc.offset,
+                try l.fail("symbol {s} {s} section {s} of {f} (relocation type 0x{x} at 0x{x})", .{
+                    symbol.name, what, section.name, l.objects.items[section.object], reloc.type, reloc.offset,
                 });
             }
             continue;
