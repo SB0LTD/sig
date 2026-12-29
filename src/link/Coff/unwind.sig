@@ -243,7 +243,7 @@ const lr = 30;
 const vector = 32;
 
 /// A store of one or two registers relative to the stack pointer.
-const Store = struct {
+pub const Store = struct {
     registers: [2]u8,
     count: u8,
     /// Of each register.
@@ -253,7 +253,7 @@ const Store = struct {
     /// How far the instruction moves the stack pointer down.
     allocates: u32,
 
-    fn decode(word: u32) ?Store {
+    pub fn decode(word: u32) ?Store {
         if ((word >> 5) & 31 != sp) return null;
         const first: u8 = @intCast(word & 31);
         const second: u8 = @intCast((word >> 10) & 31);
@@ -308,7 +308,7 @@ const Store = struct {
     }
 
     /// The registers that a function gives back as it found them, as a set.
-    fn saved(store: Store) u64 {
+    pub fn saved(store: Store) u64 {
         var set: u64 = 0;
         for (store.registers[0..store.count]) |register| {
             const is_saved = (register >= 19 and register <= lr) or

@@ -434,5 +434,6 @@ test {
     _ = Linker;
     _ = dll;
     _ = @import("unwind.sig");
+    _ = @import("frame.sig");
     _ = Pdb;
 }

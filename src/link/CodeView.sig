@@ -32,6 +32,7 @@ const cv = pdb.cv;
 
 const codegen = @import("../codegen.sig");
 const Coff = @import("Coff.sig");
+const frame = @import("Coff/frame.sig");
 const Compilation = @import("../Compilation.sig");
 const InternPool = @import("../InternPool.sig");
 const link = @import("../link.sig");
@@ -1137,6 +1138,16 @@ const Builder = struct {
         }});
         try b.fix(&b.symbol_fixes, start, cv.Proc.offset_at, si);
         try b.idPlace(start, cv.Proc.type_at);
+        if (b.frameOf(si, func.size)) |x| {
+            // Variables name their register themselves; this is what unwinders start from.
+            const register: cv.FrameBase = if (x.pointer) .frame else .stack;
+            try b.symbol(&b.symbols, cv.frameproc, .{cv.FrameProc{
+                .size = x.locals,
+                .saved_registers = x.saved,
+                .locals = register,
+                .params = register,
+            }});
+        }
 
         const items = func.items;
         const partner = try b.gpa.alloc(u32, items.len);
@@ -1202,6 +1213,17 @@ const Builder = struct {
             // The first module: its symbols start right after the signature.
             try b.symbol(&b.globals, cv.procref, .{ false, @as(u32, @intCast(pdb.module_symbols_at + start)), 0, name });
         }
+    }
+
+    fn frameOf(b: *Builder, si: Coff.Symbol.Index, size: u32) ?frame.Frame {
+        const ni = si.get(b.coff).ni.unwrap() orelse return null;
+        const node = ni.sliceConst(&b.coff.mf);
+        const code = node[0..@min(size, node.len)];
+        return switch (b.cpu) {
+            .x86 => null,
+            .x64 => frame.of(.x86_64, code),
+            .arm64 => frame.of(.aarch64, code),
+        };
     }
 
     /// `partner[i]`: the other end of the block or call that starts or ends at `i`. `shown[i]`:
