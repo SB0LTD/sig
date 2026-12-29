@@ -46,6 +46,7 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
             .ctz = cpu.has(.x86, .bmi),
         },
         .arch = .x86,
+        .tail = x86.tail,
         .registers = &registers,
         // C aligns nothing but vectors and `f128` to more than 4 bytes there, and the latter only
         // on some systems, see `convention`.

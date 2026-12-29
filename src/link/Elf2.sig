@@ -8135,7 +8135,11 @@ fn getNodeVAddr(elf: *const Elf, ni: MappedFile.Node.Index) u64 {
         .debug_rnglists_module,
         .debug_str_offsets,
         => elf.computeNodeVAddr(ni),
-        inline .nav, .uav, .lazy_code, .lazy_const_data => |mi| mi.zav(elf).symbol().id().value(elf),
+        // Where the bytes are: without the bit that a Thumb function's symbol has.
+        inline .nav, .uav, .lazy_code, .lazy_const_data => |mi| node: {
+            const id = mi.zav(elf).symbol().id();
+            break :node id.value(elf) & ~@as(u64, elf.thumbBit(id));
+        },
     };
 }
 

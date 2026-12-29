@@ -104,7 +104,8 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
             .loose_float = false,
         },
         .arch = .{ .arm = .{ .fpu = cpu.fpu } },
-        .registers = &registers,
+        .tail = arm32.tail,
+        .registers = if (cpu.fpu == .none) &soft_registers else &registers,
         .va_list = .{ .kind = .pointer, .max_align = 8 },
         // Calls keep it.
         .trace = .{ .loc = Loc.gp(10) },
@@ -491,6 +492,13 @@ const registers: front.AsmRegisters = .{
     .memory = true,
     .saves = true,
 };
+const soft_registers: front.AsmRegisters = .{
+    .find = findRegister,
+    .gp = registers.gp,
+    .memory = true,
+    .saves = true,
+    .soft = true,
+};
 
 // Machine code.
 
@@ -664,7 +672,8 @@ fn textOf(cx: *const front.Ctx, arena: Allocator, a: *const front.Assembly, o: t
                         .gp => {
                             // The optimizer keeps some for itself.
                             const frame: u8 = if (o.thumb) 7 else 11;
-                            if (n >= 12 or (record and n == frame)) return no("that register for an operand of inline assembly");
+                            const last = if (r.ty == .f64) n + 1 else n;
+                            if (last >= 12 or (record and (n == frame or last == frame))) return no("that register for an operand of inline assembly");
                             op.is = if (r.mem) .{ .mem = n } else .{ .reg = n };
                         },
                         .sse => {
@@ -693,9 +702,11 @@ fn textOf(cx: *const front.Ctx, arena: Allocator, a: *const front.Assembly, o: t
         .reg => |r| if (r.save) |off| {
             const loc: Loc = @bitCast(r.loc);
             const at: Loc = @bitCast(a.save_at);
+            // Without registers for floats one of 32 bits is where an integer would be.
+            if (loc.kind == .gp and r.ty == .f64) return no("more than two outputs of inline assembly, one of them an f64");
             const x = try as.encode(.{
                 .op = .str,
-                .ty = r.ty,
+                .ty = if (loc.kind == .gp and r.ty == .f32) .i32 else r.ty,
                 .d = @intCast(if (loc.kind == .sse) as.vec + loc.n else loc.n),
                 .a = @intCast(at.n),
                 .imm = off,
@@ -780,7 +791,9 @@ fn finish(cx: *const front.Ctx, cpu: *const Cpu, w: *arm32.Words, syms: []const 
     for (w.refs[0..w.nr]) |r| {
         const bytes = w.b[r.at..w.n];
         const x = syms[r.m.aux];
-        if (r.m.op == .bl) switch (x) {
+        if (r.m.op == .tail) {
+            try refs.append(gpa, .{ .at = r.at, .kind = .jump, .addend = @intCast(-pipe), .target = try targetOf(gpa, x) });
+        } else if (r.m.op == .bl) switch (x) {
             .breakpoint => if (cpu.thumb) put16(bytes, 0xbe00) else put32(bytes, 0xe1200070),
             .assembly => {
                 const c = &texts[r.m.aux].?;
