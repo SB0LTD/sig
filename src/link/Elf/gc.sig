@@ -45,7 +45,13 @@ fn collectRoots(gpa: Allocator, roots: *std.ArrayList(*Atom), elf_file: *Elf) !v
     }
 
     const atomRoots = struct {
-        fn atomRoots(allocator: Allocator, file: File, rs: *std.ArrayList(*Atom), ef: *Elf) !void {
+        fn atomRoots(
+            allocator: Allocator,
+            file: File,
+            rs: *std.ArrayList(*Atom),
+            ef: *Elf,
+            kept_sections: []const bool,
+        ) !void {
             for (file.atoms()) |atom_index| {
                 const atom = file.atom(atom_index) orelse continue;
                 if (!atom.alive) continue;
@@ -66,6 +72,9 @@ fn collectRoots(gpa: Allocator, roots: *std.ArrayList(*Atom), elf_file: *Elf) !v
                     break :blk false;
                 };
                 if (is_gc_root and markAtom(atom)) try rs.append(allocator, atom);
+                if (kept_sections.len != 0 and file == .zig_object and
+                    atom.output_section_index < kept_sections.len and
+                    kept_sections[atom.output_section_index] and markAtom(atom)) try rs.append(allocator, atom);
                 if (!shdr.flags.shf.ALLOC) atom.visited = true;
             }
 
@@ -81,11 +90,24 @@ fn collectRoots(gpa: Allocator, roots: *std.ArrayList(*Atom), elf_file: *Elf) !v
     }.atomRoots;
 
     if (elf_file.zigObjectPtr()) |zo| {
-        try atomRoots(gpa, zo.asFile(), roots, elf_file);
+        var kept_sections: []bool = &.{};
+        defer gpa.free(kept_sections);
+        if (elf_file.scriptSections()) |layout| {
+            const shdrs = elf_file.sections.items(.shdr);
+            kept_sections = try gpa.alloc(bool, shdrs.len);
+            for (kept_sections, shdrs) |*kept, shdr|
+                kept.* = shdr.flags.shf.ALLOC and layout.keepsSection(elf_file.getShString(shdr.name));
+        }
+        try atomRoots(gpa, zo.asFile(), roots, elf_file, kept_sections);
     }
     for (elf_file.objects.items) |index| {
-        try atomRoots(gpa, elf_file.file(index).?, roots, elf_file);
+        try atomRoots(gpa, elf_file.file(index).?, roots, elf_file, &.{});
     }
+    if (elf_file.scriptSections()) |layout| for (layout.placed.items) |p| {
+        if (!p.keep) continue;
+        const atom = elf_file.atom(p.ref).?;
+        if (markAtom(atom)) try roots.append(gpa, atom);
+    };
 }
 
 fn markSymbol(sym: *Symbol, gpa: Allocator, roots: *std.ArrayList(*Atom), elf_file: *Elf) !void {

@@ -764,6 +764,137 @@ pub fn addCases(ctx: *LinkContext) void {
         const run = case.addRunArtifact(exe);
         run.expectStdErrEqual("arr_size: 25\n");
     }
+
+    if (ctx.includeTest("linker_script_layout")) |case| case: {
+        // The newer linker does not read linker scripts, and libc startup code is not needed here.
+        if (ctx.use_new_linker or ctx.link_libc) break :case;
+
+        const exe = case.addExecutable(.{
+            .name = "test",
+            .pic = false,
+            .sig_source_bytes =
+            \\extern const absolute: u8;
+            \\extern const table_start: [2]u32;
+            \\extern const table_end: u8;
+            \\extern const provided: u8;
+            \\extern const zero_start: u8;
+            \\extern const zero_end: u8;
+            \\export var zero: u32 = 0;
+            \\export const kept: u32 linksection(".table.b") = 2;
+            \\export const first: u32 linksection(".table.a") = 1;
+            \\// Wins over the PROVIDE of the script.
+            \\export var not_provided: u32 = 7;
+            \\pub fn main() void {
+            \\    const zero_address = @intFromPtr(&zero);
+            \\    std.debug.print("{x} {d} {d} {d} {x} {d} {}\n", .{
+            \\        @intFromPtr(&absolute),
+            \\        @as(*const volatile [2]u32, &table_start)[0],
+            \\        @as(*const volatile [2]u32, &table_start)[1],
+            \\        @intFromPtr(&table_end) - @intFromPtr(&table_start),
+            \\        @intFromPtr(&provided) - @intFromPtr(&table_start),
+            \\        not_provided,
+            \\        zero_address >= @intFromPtr(&zero_start) and zero_address < @intFromPtr(&zero_end),
+            \\    });
+            \\}
+            \\const std = @import("std");
+            \\
+            ,
+        });
+        exe.linkage = .static;
+        exe.setLinkerScript(ctx.b.addWriteFiles().add("layout.ld",
+            \\ENTRY(_start)
+            \\BASE = 32M;
+            \\SECTIONS
+            \\{
+            \\    absolute = 0x1230 + 4;
+            \\    . = BASE;
+            \\    .table : ALIGN(4K) {
+            \\        table_start = .;
+            \\        KEEP(*(SORT_BY_NAME(.table.*)))
+            \\        table_end = .;
+            \\    }
+            \\    PROVIDE(provided = table_start + 0x20);
+            \\    PROVIDE(not_provided = 0);
+            \\    .rodata : { *(.rodata .rodata.*) }
+            \\    .text : ALIGN(CONSTANT(MAXPAGESIZE)) { *(.text .text.*) }
+            \\    . = ALIGN(CONSTANT(MAXPAGESIZE));
+            \\    .tdata : { *(.tdata .tdata.*) }
+            \\    .tbss : { *(.tbss .tbss.*) }
+            \\    .data : { *(.data .data.*) }
+            \\    .bss : {
+            \\        zero_start = .;
+            \\        *(.bss .bss.*) *(COMMON)
+            \\        zero_end = .;
+            \\    }
+            \\    ASSERT(table_end - table_start == 8, "the table has two entries")
+            \\    /DISCARD/ : { *(.comment) }
+            \\}
+            \\
+        ));
+        const run = case.addRunArtifact(exe);
+        run.expectStdErrEqual("1234 1 2 8 20 7 true\n");
+    }
+
+    if (ctx.includeTest("linker_script_assert")) |case| case: {
+        if (ctx.use_new_linker or ctx.use_lld or ctx.link_libc) break :case;
+
+        const exe = case.addExecutable(.{
+            .name = "test",
+            .pic = false,
+            .sig_source_bytes =
+            \\pub fn main() void {}
+            \\
+            ,
+        });
+        exe.linkage = .static;
+        exe.setLinkerScript(ctx.b.addWriteFiles().add("assert.ld",
+            \\ASSERT(1 > 2, "one is not enough")
+            \\
+        ));
+        case.expectLinkErrors(exe, .{ .contains = "line 1: assertion failed: one is not enough" });
+    }
+
+    if (ctx.includeTest("version_script")) |case| case: {
+        if (ctx.use_new_linker or !ctx.link_libc) break :case;
+
+        const lib = case.addLibrary(.dynamic, .{
+            .name = "lib",
+            .sig_source_bytes =
+            \\export fn public_function() u32 {
+            \\    return hidden_function() + 1;
+            \\}
+            \\export fn hidden_function() u32 {
+            \\    return 41;
+            \\}
+            \\
+            ,
+        });
+        lib.setVersionScript(ctx.b.addWriteFiles().add("lib.map",
+            \\LIB_1.0 { global: public_*; local: *; };
+            \\
+        ));
+
+        const exe = case.addExecutable(.{
+            .name = "test",
+            .sig_source_bytes =
+            \\extern fn public_function() u32;
+            \\// Would be a duplicate of an exported symbol of the library otherwise, and be called from it.
+            \\export fn hidden_function() u32 {
+            \\    return 0;
+            \\}
+            \\pub fn main() void {
+            \\    std.debug.print("{d} {d}\n", .{ public_function(), hidden_function() });
+            \\}
+            \\const std = @import("std");
+            \\
+            ,
+        });
+        exe.linkage = .dynamic;
+        exe.rdynamic = true;
+        exe.root_module.linkLibrary(lib);
+        const run = case.addRunArtifact(exe);
+        run.expectStdErrEqual("42 0\n");
+    }
 }
 
 const LinkContext = @import("../tests.sig").LinkContext;
