@@ -1816,7 +1816,7 @@ pub fn asmRegisterRegisterRegister(
     });
 }
 
-fn asmRegisterRegisterRegisterRegister(
+pub fn asmRegisterRegisterRegisterRegister(
     self: *CodeGen,
     tag: Mir.Inst.FixedTag,
     reg1: Register,

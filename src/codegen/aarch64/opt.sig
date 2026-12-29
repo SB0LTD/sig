@@ -172,6 +172,8 @@ const Job = struct {
             .mul32 = true,
             .small = true,
             .tables = true,
+            .masks = true,
+            .cmp64 = true,
         });
         // Its instructions and the constants and copies between them.
         const room = @as(usize, insts) * 4 + 1000;
