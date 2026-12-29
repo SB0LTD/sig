@@ -336,9 +336,10 @@ const Format = struct {
             @backingInt(elf.VER_NDX.LOCAL), @backingInt(elf.VER_NDX.GLOBAL) => {},
             else => {
                 const file_ptr = symbol.file(elf_file).?;
-                assert(file_ptr == .shared_object);
-                const shared_object = file_ptr.shared_object;
-                try writer.print("@{s}", .{shared_object.versionString(symbol.version_index)});
+                switch (file_ptr) {
+                    .shared_object => |so| try writer.print("@{s}", .{so.versionString(symbol.version_index)}),
+                    else => try writer.print("@{d}", .{symbol.version_index.VERSION}),
+                }
             },
         }
     }
