@@ -961,6 +961,8 @@ pub fn supportsTailCall(target: *const std.Target, backend: std.lang.CompilerBac
         .stage2_mips => return @import("codegen/mips.sig").optimizes(target),
         .stage2_powerpc => return @import("codegen/powerpc.sig").optimizes(target),
         .stage2_sparc64 => return @import("codegen/sparc64.sig").optimizes(target),
+        // codegen/wasm/opt.sig
+        .stage2_wasm => return @import("Zcu.sig").have_optimizer and target.cpu.has(.wasm, .tail_call),
         else => return false,
     }
 }

@@ -28,6 +28,7 @@ const Z = @import("s390x/opt.sig");
 const Mips = @import("mips/opt.sig");
 const Ppc = @import("powerpc/opt.sig");
 const Sparc = @import("sparc64/opt.sig");
+const Wasm = @import("wasm/opt.sig");
 const log = std.log.scoped(.opt);
 
 const ir = opt.ir;
@@ -102,7 +103,7 @@ pub const Ctx = struct {
         /// functions are left to it.
         half: bool = false,
     };
-    pub const Arch = union(enum) { x86_64: X86.Abi, aarch64: *Arm.Abi, riscv64: Riscv.Abi, x86, bpf: Bpf.Abi, arm: Arm32.Abi, loongarch64: Loong.Abi, s390x: Z.Abi, mips: Mips.Abi, ppc: Ppc.Abi, sparc64: Sparc.Abi };
+    pub const Arch = union(enum) { x86_64: X86.Abi, aarch64: *Arm.Abi, riscv64: Riscv.Abi, x86, bpf: Bpf.Abi, arm: Arm32.Abi, loongarch64: Loong.Abi, s390x: Z.Abi, mips: Mips.Abi, ppc: Ppc.Abi, sparc64: Sparc.Abi, wasm: Wasm.Abi };
 
     fn typeOf(cx: *const Ctx, ref: Air.Inst.Ref) Type {
         return cx.air.typeOf(ref, &cx.pt.zcu.intern_pool);
@@ -185,6 +186,8 @@ pub const VarArgs = struct {
     gp: Bank = .{},
     sse: Bank = .{},
     home: Home = .none,
+    /// The parameter (`ir.Loc`) that has their address: the caller puts them in memory of its own.
+    area: u32 = none,
 
     pub const Bank = struct {
         /// The registers that arguments come in, in their order; those from `used` on have no name.
@@ -424,6 +427,7 @@ fn speaks(cg: *const Ctx, cc: std.lang.CallingConvention.Tag) bool {
         .powerpc64_elf_v2 => cg.arch == .ppc and cg.arch.ppc.long,
         .powerpc_sysv => cg.arch == .ppc and !cg.arch.ppc.long,
         .sparc64_sysv => cg.arch == .sparc64,
+        .wasm_mvp => cg.arch == .wasm,
         else => false,
     };
 }
@@ -508,6 +512,7 @@ pub const Inliner = struct {
             .loongarch64 => Loong.summarize(pt, func_index, air, liveness, x),
             .s390x => Z.summarize(pt, func_index, air, liveness, x),
             .sparc64 => Sparc.summarize(pt, func_index, air, liveness, x),
+            .wasm32, .wasm64 => Wasm.summarize(pt, func_index, air, liveness, x),
             .powerpc, .powerpcle, .powerpc64, .powerpc64le => Ppc.summarize(pt, func_index, air, liveness, x),
             else => |arch| if (arch.isMips()) Mips.summarize(pt, func_index, air, liveness, x) else return,
         }) catch |e| switch (e) {
@@ -742,6 +747,10 @@ pub const Build = struct {
     /// Of a function with variable arguments, and the slot where their registers are.
     va: ?VarArgs = null,
     va_area: u32 = none,
+    /// `VarArgs.area` as this function got it.
+    va_given: V = none,
+    /// WebAssembly: the type of the function that is called next.
+    callee: u32 = none,
     /// The address of the error return trace, when this function has one.
     trace: V = none,
     /// The register it goes back in.
@@ -1485,7 +1494,7 @@ pub const Build = struct {
         switch (b.cg.arch) {
             .x86_64 => |x| try x.convention(b, info, more, call_, out),
             .aarch64 => |x| try x.convention(b, info, more, out),
-            inline .riscv64, .loongarch64, .s390x, .mips, .ppc, .sparc64 => |x| try x.convention(b, info, more, out),
+            inline .riscv64, .loongarch64, .s390x, .mips, .ppc, .sparc64, .wasm => |x| try x.convention(b, info, more, out),
             .arm => |x| try x.convention(b, info, more, out),
             .x86 => try X86_32.convention(b, info, more, call_, out),
             .bpf => |x| if (more.len != 0) return no("variable arguments") else try x.convention(b, info, out),
@@ -1535,6 +1544,11 @@ pub const Build = struct {
                         continue;
                     }
                     if (extend and fl.n == 1 and (t == .i8 or t == .i16)) o.* = try b.resize(v, t, b.num(ty).signed, .i32);
+                    // Every value has one type there, the caller's and the function's the same.
+                    if (b.cg.arch == .wasm and !t.isSse() and t.size() < ps.p[k].ty.size()) {
+                        o.* = try b.resize(v, t, fl.n == 1 and b.num(ty).signed, ps.p[k].ty);
+                        continue;
+                    }
                     // Whole registers there.
                     if (extend and fl.n == 1 and (b.cg.arch == .bpf or b.cg.arch == .s390x or b.cg.arch == .sparc64 or (b.cg.arch == .ppc and b.ptr == .i64)) and t.size() < 8 and !t.isSse()) o.* = try b.resize(v, t, b.num(ty).signed, .i64);
                 }
@@ -1648,6 +1662,7 @@ pub const Build = struct {
             .mips => |x| x.library(locs),
             .ppc => Ppc.library(b.cg.target, locs),
             .sparc64 => Sparc.library(locs),
+            .wasm => Wasm.library(locs),
         };
     }
     fn clobbersOf(b: *Build, cc: std.lang.CallingConvention.Tag) Clobbers {
@@ -1655,12 +1670,21 @@ pub const Build = struct {
             .x86_64 => X86.clobbers(cc),
             .aarch64 => Arm.clobbers(),
             inline .riscv64, .loongarch64, .s390x, .mips, .ppc, .sparc64 => |x| x.clobbers(),
+            // Nothing is in registers.
+            .wasm => .{ .gp = 0, .sse = 0 },
             .arm => Arm32.clobbers(),
             .x86 => X86_32.clobbers(),
             .bpf => Bpf.clobbers(),
         };
     }
     fn libcall(b: *Build, name: []const u8, vals: []const V) Error!V {
+        if (b.cg.arch == .wasm) for ([_][]const u8{ "memcpy", "memmove", "memset" }, [_]ir.Op{ .memcpy, .memmove, .memset }) |x, op| {
+            // An instruction, or the generator calls the function itself.
+            if (!std.mem.eql(u8, name, x)) continue;
+            const y = if (op == .memset) try b.resize(vals[1], .i32, false, .i8) else vals[1];
+            _ = try b.add(.{ .op = op, .a = vals[0], .b = y, .c = vals[2] });
+            return vals[0];
+        };
         return (try b.libcall2(name, vals, false))[0];
     }
     fn libcall2(b: *Build, name: []const u8, vals: []const V, two: bool) Error![2]V {
@@ -1716,6 +1740,14 @@ pub const Build = struct {
         const ty = b.cg.typeOf(ref);
         if (b.wide(ty) or b.big(ty)) return b.wideTagName(i, ref);
         const t = try b.one(ty);
+        if (b.cg.arch == .wasm) {
+            // The function gives the number of the name in a table of slices.
+            const w: Ty = if (t.size() > 4) .i64 else .i32;
+            const v = try b.resize(try b.get1(ref), t, b.num(ty).signed, w);
+            const names = try b.symbol(.{ .lazy_code = ty.toIntern() }, 0);
+            const n = (try b.emitCall(.auto, b.f.insts[names].aux, none, &.{v}, &.{ir.Loc.gp(0)}, 0, &.{.{ .loc = ir.Loc.gp(0), .off = 0, .ty = .i32 }}))[0];
+            return b.set(i, &try b.sliceAt(names, try b.resize(n, .i32, false, b.ptr)));
+        }
         const x = try b.resize(try b.get1(ref), t, b.num(ty).signed, .i64);
         const s = try b.symbol(.{ .lazy_code = ty.toIntern() }, 0);
         const id = b.f.insts[s].aux;
@@ -1781,6 +1813,12 @@ pub const Build = struct {
         }
         if (r[0] == none) r = .{ try b.con(b.ptr, 0), try b.con(b.ptr, 0) };
         try b.set(i, &r);
+    }
+    /// Slice number `n` of a table.
+    fn sliceAt(b: *Build, table: V, n: V) Error![2]V {
+        const size = b.ptr.size();
+        const at = try b.bin(.add, b.ptr, table, try b.imm(.shl, b.ptr, n, @ctz(2 * size)));
+        return .{ try b.load(b.ptr, at, 0), try b.load(b.ptr, at, size) };
     }
     /// Whether an enum's value is one of those with a name.
     fn named(b: *Build, ref: Air.Inst.Ref) Error!V {
@@ -1880,12 +1918,16 @@ pub const Build = struct {
                     else => break :known,
                 };
                 if (cg.arch == .bpf) b.known = nav;
+                // Called as something it is not: only the table of functions takes that, and
+                // compares the types when the program runs.
+                if (cg.arch == .wasm and ip.getNav(nav).resolved.?.type != fn_ty.toIntern()) break :known;
                 const s = try b.symbol(.{ .nav = nav }, 0);
                 sym = b.f.insts[s].aux;
                 b.f.remove(s);
             }
         }
         if (sym == none) target = try b.get1(c.callee);
+        if (cg.arch == .wasm) b.callee = @backingInt(fn_ty.toIntern());
         if (kind == .tail) b.known = null;
         if (kind == .tail) return b.jumpTo(info, sym, target, types[0..c.args.len], vals[0..c.args.len]);
         if (try b.invoke(info, sym, target, types[0..c.args.len], vals[0..c.args.len], kind == .alone)) |r| return b.set(at, r);
@@ -1945,7 +1987,7 @@ pub const Build = struct {
             b.f.extra[at + 1 + 2 * i] = v;
             b.f.extra[at + 2 + 2 * i] = l;
         }
-        _ = try b.add(.{ .op = .ret, .aux = at, .info = sym, .imm = if (sym == none) 2 else 1 });
+        _ = try b.add(.{ .op = .ret, .aux = at, .info = if (sym == none) b.callee else sym, .imm = if (sym == none) 2 else 1 });
         b.done = true;
     }
 
@@ -1986,6 +2028,25 @@ pub const Build = struct {
             b.known = null;
             try Bpf.system(b, nav, info, &cv, vals[0..n]);
         }
+        if (cv.va) |x| if (x.area != none) {
+            const at = if (cv.stack == 0) try b.con(b.ptr, 0) else try b.fresh(cv.stack, .@"16");
+            var k: usize = 0;
+            for (0..n) |j| {
+                const l: ir.Loc = @bitCast(locs[j]);
+                if (l.kind == .stack) {
+                    try b.store(b.f.typeOf(vals[j]), at, l.n, vals[j]);
+                    continue;
+                }
+                vals[k] = vals[j];
+                locs[k] = locs[j];
+                k += 1;
+            }
+            if (k == vals.len) return no("many arguments");
+            vals[k] = at;
+            locs[k] = x.area;
+            n = k + 1;
+            cv.stack = 0;
+        };
         if (cv.told) |x| {
             if (n == vals.len) return no("many arguments");
             vals[n] = try b.con(.i64, x.n);
@@ -2004,6 +2065,7 @@ pub const Build = struct {
         if (rp.n > 2) return no("return place");
         const r = try b.emitCall(info.cc, sym, target, vals[0..n], locs[0..n], cv.stack, rp.p[0..rp.n]);
         if (cv.pop != 0) b.f.call(r[0]).pop = cv.pop;
+        if (sym == none and b.callee != none) b.f.call(r[0]).gp_clobber = b.callee;
         if (trace) |x| b.f.call(r[0]).gp_clobber |= @as(u32, 1) << @intCast(@as(ir.Loc, @bitCast(x.loc)).n);
         // Tells the inliner to leave it.
         if (alone or ret_ty.isNoReturn(zcu)) b.f.call(r[0]).noreturn_ = 1;
@@ -2382,6 +2444,10 @@ pub const Build = struct {
     /// Stores the registers that may hold some, before anything else needs them.
     fn keepVarArgs(b: *Build, va: VarArgs) Error!void {
         b.va = va;
+        if (va.area != none) {
+            b.va_given = try b.add(.{ .op = .param, .ty = b.ptr, .aux = va.area });
+            return;
+        }
         const kind = b.cg.va_list.?.kind;
         if (kind == .s390x or (kind == .pointer and va.home != .stack)) return;
         const w: i64 = b.ptr.size();
@@ -2427,6 +2493,7 @@ pub const Build = struct {
             .x86_64_sysv, .s390x => 4,
             .aapcs64 => 5,
         })) return no("list of variable arguments");
+        if (b.va_given != none) return b.set(i, &.{b.va_given});
         const w = b.ptr.size();
         if (kind == .pointer and va.home == .prologue) {
             const from = if (va.gp.used < va.gp.regs.len) w * va.gp.used else w * @as(u32, @intCast(va.gp.regs.len)) + va.named;
@@ -2454,7 +2521,7 @@ pub const Build = struct {
     }
     /// The next `size` bytes of the arguments on the stack; their address is in memory at `off`.
     fn nextOnStack(b: *Build, list: V, off: i64, size: u64, al: u64) Error!V {
-        const w = b.ptr.size();
+        const w: u32 = if (b.cg.arch == .wasm) 4 else b.ptr.size();
         const n: i64 = @intCast(@min(al, b.cg.va_list.?.max_align));
         var p = try b.load(b.ptr, list, off);
         if (n > w) p = try b.imm(.@"and", b.ptr, try b.imm(.add, b.ptr, p, n - 1), -n);
@@ -3258,6 +3325,7 @@ pub const Build = struct {
         const ip = &zcu.intern_pool;
         const x = cg.air.unwrapAsm(i);
         const total = x.outputs.len + x.inputs.len;
+        if (cg.arch == .wasm) return b.assemblyOfLocals(i);
         const regs = cg.registers orelse {
             // Loops that wait for an atomic variable are full of this one.
             const hint = switch (b.cg.arch) {
@@ -3433,6 +3501,37 @@ pub const Build = struct {
         }
         for (saved[0..ns]) |s| try b.store(s.ty, try b.get1(s.op), 0, try b.load(s.ty, room_at, s.off));
     }
+    /// WebAssembly has no registers: what the text names are variables. They are arguments and
+    /// the result of the "call", in order.
+    fn assemblyOfLocals(b: *Build, i: Air.Inst.Index) Error!void {
+        const cg = b.cg;
+        const x = cg.air.unwrapAsm(i);
+        if (x.outputs.len > 1 or x.inputs.len > 32) return no("operands of inline assembly");
+        const places = try b.scratch.take(Assembly.Place, x.outputs.len + x.inputs.len);
+        var ret: [1]Piece = undefined;
+        var it = x.iterateOutputs();
+        while (it.next()) |o| {
+            if (o.operand != .none or !std.mem.eql(u8, o.constraint, "=r")) return no("constraint of inline assembly");
+            ret[0] = .{ .loc = ir.Loc.gp(0), .off = 0, .ty = try b.one(cg.typeOfIndex(i)) };
+            places[o.index] = .{ .reg = .{ .loc = ret[0].loc, .ty = ret[0].ty } };
+        }
+        var vals: [32]V = undefined;
+        var locs: [32]u32 = undefined;
+        it = x.iterateInputs();
+        while (it.next()) |o| {
+            if (!std.mem.eql(u8, o.constraint, "r")) return no("constraint of inline assembly");
+            var v = try b.get1(o.operand);
+            const t = b.f.typeOf(v);
+            if (t == .i8 or t == .i16) v = try b.resize(v, t, b.num(cg.typeOf(o.operand)).signed, .i32);
+            vals[o.index] = v;
+            locs[o.index] = ir.Loc.gp(o.index);
+            places[x.outputs.len + o.index] = .{ .reg = .{ .loc = locs[o.index], .ty = b.f.typeOf(v) } };
+        }
+        const a = &(try b.scratch.take(Assembly, 1))[0];
+        a.* = .{ .inst = i, .places = places };
+        const r = try b.emitCall(.auto, try b.number(.{ .assembly = a }), none, vals[0..x.inputs.len], locs[0..x.inputs.len], 0, ret[0..x.outputs.len]);
+        try b.set(i, if (x.outputs.len == 0) &.{} else &.{r[0]});
+    }
     fn isSseLoc(loc: u32) bool {
         return @as(ir.Loc, @bitCast(loc)).kind == .sse;
     }
@@ -3505,7 +3604,7 @@ pub const Build = struct {
     /// Whether it takes 16 bytes, which no operation of the IR changes at once.
     fn atomWide(b: *Build, ty: Type) Error!bool {
         if (!b.wide(ty)) return false;
-        if (b.cg.arch != .x86_64 and b.ptr != .i64) return no("wide atomic");
+        if (b.cg.arch != .x86_64 and b.cg.arch != .wasm and b.ptr != .i64) return no("wide atomic");
         return true;
     }
     /// compiler_rt's functions for 16 bytes, on processors without an instruction in use here:
@@ -4688,6 +4787,8 @@ pub const Build = struct {
             },
             .breakpoint => {
                 try b.set(i, &.{});
+                // It has no instruction for this that a program goes on after.
+                if (cg.arch == .wasm) return;
                 const r = try b.emitCall(.auto, try b.number(.breakpoint), none, &.{}, &.{}, 0, &.{});
                 b.f.call(r[0]).gp_clobber = 0;
                 b.f.call(r[0]).sse_clobber = 0;
@@ -4757,6 +4858,12 @@ pub const Build = struct {
             .cmp_lte_errors_len => {
                 // How many errors there are stands in front of their names.
                 const t = try b.one(cg.typeOf(data.un_op));
+                if (cg.arch == .wasm) {
+                    // "Called", the table gives how many there are with the one that is none.
+                    const id = try b.number(.{ .lazy = .anyerror_type });
+                    const all = (try b.emitCall(.auto, id, none, &.{}, &.{}, 0, &.{.{ .loc = ir.Loc.gp(0), .off = 0, .ty = .i32 }}))[0];
+                    return b.set(i, &.{try b.cmp(.ult, .i32, try b.resize(try b.get1(data.un_op), t, false, .i32), all)});
+                }
                 const n = try b.load(.i32, try b.symbol(.{ .lazy = .anyerror_type }, 0), 0);
                 try b.set(i, &.{try b.cmp(.ule, .i32, try b.resize(try b.get1(data.un_op), t, false, .i32), n)});
             },
@@ -4786,6 +4893,7 @@ pub const Build = struct {
                 const t = try b.one(cg.typeOf(data.un_op));
                 const p = try b.symbol(.{ .lazy = .anyerror_type }, 0);
                 const at = try b.resize(try b.get1(data.un_op), t, false, b.ptr);
+                if (cg.arch == .wasm) return b.set(i, &try b.sliceAt(p, at));
                 const from = try b.resize(try b.add(.{ .op = .load, .ty = .i32, .a = p, .b = at, .scale = 2, .imm = 0 }), .i32, false, b.ptr);
                 const to = try b.resize(try b.add(.{ .op = .load, .ty = .i32, .a = p, .b = at, .scale = 2, .imm = 4 }), .i32, false, b.ptr);
                 try b.set(i, &.{ try b.bin(.add, b.ptr, p, from), try b.imm(.sub, b.ptr, try b.bin(.sub, b.ptr, to, from), 1) });
@@ -5329,7 +5437,7 @@ pub const Build = struct {
             },
             .runtime_nav_ptr => {
                 const nav = zcu.intern_pool.getNav(data.ty_nav.nav);
-                if (nav.resolved.?.@"threadlocal" and zcu.comp.config.any_non_single_threaded) return b.set(i, &.{try b.threadLocal(data.ty_nav.nav)});
+                if (nav.resolved.?.@"threadlocal" and (if (cg.arch == .wasm) Wasm.hasThreads(cg) else zcu.comp.config.any_non_single_threaded)) return b.set(i, &.{try b.threadLocal(data.ty_nav.nav)});
                 try b.set(i, &.{try b.symbol(.{ .nav = data.ty_nav.nav }, 0)});
             },
             .err_return_trace => {

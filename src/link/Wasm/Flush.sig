@@ -308,8 +308,13 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
 
     const entry_name = if (wasm.entry_resolution.isNavOrUnresolved(wasm)) wasm.entry_name else .none;
 
+    // Pointers to functions can also come from outside, so that no function here has to be in the table.
+    var calls_pointers = false;
+
     if (comp.zcu) |zcu| {
         const ip: *const InternPool = &zcu.intern_pool; // No mutations allowed!
+        // Who loads the module finds data by name only there.
+        const export_data = is_pic and wasm.exportsAll();
         const function_imports_start = wasm.function_imports.entries.len;
         const global_imports_start = wasm.global_imports.entries.len;
         const data_imports_start = wasm.data_imports.entries.len;
@@ -416,20 +421,9 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                         },
                         .exported = explicit,
                         .tls = ip.getNav(nav_export.nav_index).resolved.?.@"threadlocal",
-                    } else .{},
+                    } else .{ .exported = explicit or (export_data and opts.visibility != .hidden) },
                 });
                 _ = f.data_imports.swapRemove(nav_export.name);
-                if (explicit and !is_obj) {
-                    const global_resolution: Wasm.GlobalImport.Resolution = .fromIpNav(
-                        wasm,
-                        nav_export.nav_index,
-                    );
-                    try wasm.globals.put(gpa, global_resolution, {});
-                    try wasm.global_exports.append(gpa, .{
-                        .name = nav_export.name,
-                        .global_index = Wasm.GlobalIndex.fromResolution(wasm, global_resolution).?,
-                    });
-                }
             }
         }
         // handle exported values without navs
@@ -450,20 +444,9 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                         .protected => false,
                     },
                     .exported = explicit,
-                } else .{},
+                } else .{ .exported = explicit or (export_data and opts.visibility != .hidden) },
             });
             _ = f.data_imports.swapRemove(uav_export.name);
-            if (explicit and !is_obj) {
-                const global_resolution: Wasm.GlobalImport.Resolution = .fromIpIndex(
-                    wasm,
-                    uav_export.uav_index,
-                );
-                try wasm.globals.put(gpa, global_resolution, {});
-                try wasm.global_exports.append(gpa, .{
-                    .name = uav_export.name,
-                    .global_index = Wasm.GlobalIndex.fromResolution(wasm, global_resolution).?,
-                });
-            }
         }
 
         // Detect any intrinsics that were called; they need to have dependencies on the symbols marked.
@@ -495,6 +478,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                 if (!gop.found_existing) gop.value_ptr.* = .__tls_base;
             },
             .call_indirect, .return_call_indirect => {
+                calls_pointers = true;
                 const fn_info = zcu.typeToFunc(.fromInterned(data.ip_index)).?;
                 const type_index = wasm.getExistingFunctionType(
                     fn_info.cc,
@@ -563,6 +547,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
             }
         }
 
+        if (is_pic) try resolvePicAddresses(f, wasm);
     }
 
     for (f.missing_exports.keys()) |exp_name| {
@@ -610,8 +595,10 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     try f.indirect_function_table.ensureUnusedCapacity(gpa, wasm.zcu_indirect_function_set.entries.len +
         wasm.object_indirect_function_import_set.entries.len + wasm.object_indirect_function_set.entries.len);
     // This one goes first so the indexes can be stable for MIR lowering.
-    for (wasm.zcu_indirect_function_set.keys()) |nav_index|
+    for (wasm.zcu_indirect_function_set.keys()) |nav_index| {
+        if (is_pic and importedAddress(wasm, nav_index) != null) continue;
         f.indirect_function_table.putAssumeCapacity(.fromIpNav(wasm, nav_index), {});
+    }
     for (wasm.object_indirect_function_import_set.keys()) |symbol_name| {
         if (IndirectFunctionTableIndex.isUndefinedWeak(wasm, symbol_name)) continue;
         f.indirect_function_table.putAssumeCapacity(.fromSymbolName(wasm, symbol_name), {});
@@ -706,7 +693,9 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
 
     try wasm.tables.ensureUnusedCapacity(gpa, 1);
 
-    if (f.indirect_function_table.entries.len > 0) {
+    if (f.indirect_function_table.entries.len > 0 or calls_pointers or
+        ((wasm.export_table or wasm.import_table) and !is_obj))
+    {
         if (is_obj or wasm.import_table or is_pic) {
             const name = wasm.preloaded_strings.__indirect_function_table;
             const gop = try wasm.object_table_imports.getOrPut(gpa, name);
@@ -947,7 +936,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         if (memory_ptr > max_memory) {
             diags.addError("maximum memory value {d} insufficient; minimum {d}", .{ max_memory, memory_ptr });
         }
-        if (!is64 and max_memory > std.math.maxInt(u32)) {
+        if (!is64 and max_memory > 1 << 32) {
             diags.addError("maximum memory value {d} exceeds 32-bit address space", .{max_memory});
         }
         if (diags.hasErrors()) return error.AlreadyReported;
@@ -1254,16 +1243,15 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         }
         exports_len += wasm.function_exports.entries.len;
 
-        if (wasm.export_table and !is_pic and f.indirect_function_table.entries.len > 0) {
+        if (wasm.export_table) if (wasm.tables.getIndex(.__indirect_function_table)) |table_index| {
             const name = "__indirect_function_table";
-            const index: u32 = @intCast(wasm.table_imports.entries.len +
-                wasm.tables.getIndex(.__indirect_function_table).?);
+            const index: u32 = @intCast(wasm.table_imports.entries.len + table_index);
             try appendLeb128(gpa, binary_bytes, @as(u32, @intCast(name.len)));
             try binary_bytes.appendSlice(gpa, name);
             try binary_bytes.append(gpa, @backingInt(std.wasm.ExternalKind.table));
             try appendLeb128(gpa, binary_bytes, index);
             exports_len += 1;
-        }
+        };
 
         if (export_memory) {
             const name = "memory";
@@ -1497,14 +1485,15 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                 mem.writeInt(u64, wasm.string_bytes.items[nav_fixup.offset..][0..8], vaddr, .little);
             }
         }
-        for (wasm.func_table_fixups.items) |fixup| {
+        // `__wasm_apply_data_relocs` writes these: there may be none here with the address of a function.
+        if (!is_pic) for (wasm.func_table_fixups.items) |fixup| {
             const table_index: IndirectFunctionTableIndex = .fromIpNav(wasm, fixup.nav_index);
             if (!is64) {
                 mem.writeInt(u32, wasm.string_bytes.items[fixup.offset..][0..4], table_index.toAbi(), .little);
             } else {
                 mem.writeInt(u64, wasm.string_bytes.items[fixup.offset..][0..8], table_index.toAbi(), .little);
             }
-        }
+        };
     }
 
     // Data section.
@@ -2864,6 +2853,12 @@ fn processZcuRelocs(
             .data_resolution => |resolution| .{ .data = .fromResolution(wasm, resolution) },
             .stack_pointer => .{ .global = .fromSymbolName(wasm, wasm.preloaded_strings.__stack_pointer) },
             .tls_base => .{ .global = .fromSymbolName(wasm, wasm.preloaded_strings.__tls_base) },
+            .memory_base => .{ .global = .fromSymbolName(wasm, wasm.preloaded_strings.__memory_base) },
+            .table_base => .{ .global = .fromSymbolName(wasm, wasm.preloaded_strings.__table_base) },
+            .got_nav => |nav_index| if (isFunctionNav(wasm, nav_index))
+                .{ .function = .fromIpNav(wasm, nav_index) }
+            else
+                .{ .data = .fromNav(wasm, nav_index) },
             .type_index => |type_index| .{ .type_index = .fromTypeIndex(type_index, &wasm.flush_buffer) },
         };
         try out.append(gpa, .{
@@ -2871,6 +2866,10 @@ fn processZcuRelocs(
             .offset = output_offset + (offset - input_offset),
             .pointee = output_pointee,
             .addend = addend,
+            .global_kind = switch (pointee) {
+                .got_nav => |nav_index| if (isFunctionNav(wasm, nav_index)) .got_function else .got_data,
+                else => .global,
+            },
         });
     }
 }
@@ -3644,6 +3643,90 @@ fn collectExportedData(f: *Flush, wasm: *Wasm) !void {
             .addr = RelocAddr.fromObjectData(wasm, data, 0).addr,
         });
     }
+    for (f.data_exports.keys(), f.data_exports.values()) |name, symbol| {
+        if (!symbol.flags.exported) continue;
+        try f.exported_data.append(comp.gpa, .{
+            .name = name,
+            .addr = RelocAddr.fromDataLoc(f, symbol.resolution.dataLoc(wasm), 0).addr,
+        });
+    }
+}
+
+fn isFunctionNav(wasm: *const Wasm, nav_index: InternPool.Nav.Index) bool {
+    const ip = &wasm.base.comp.zcu.?.intern_pool;
+    return ip.isFunctionType(ip.getNav(nav_index).resolved.?.type);
+}
+
+/// The symbol of something that Sig code only declares. A function that is said to be in a module has
+/// no address there; it gets a place in the table of this module.
+fn externName(wasm: *const Wasm, nav_index: InternPool.Nav.Index) ?String {
+    const ip = &wasm.base.comp.zcu.?.intern_pool;
+    const ext = switch (ip.indexToKey(ip.getNav(nav_index).resolved.?.value)) {
+        .@"extern" => |ext| ext,
+        else => return null,
+    };
+    if (isFunctionNav(wasm, nav_index)) if (ext.lib_name.toSlice(ip)) |lib_name| {
+        if (!mem.eql(u8, lib_name, "c")) return null;
+    };
+    return wasm.imports.get(ext.owner_nav);
+}
+
+/// The symbol whose address is in a global because another module defines it.
+fn importedAddress(wasm: *const Wasm, nav_index: InternPool.Nav.Index) ?String {
+    const name = externName(wasm, nav_index) orelse return null;
+    const id = wasm.flush_buffer.global_imports.get(name) orelse return null;
+    return switch (id.unpack(wasm)) {
+        .got => name,
+        else => null,
+    };
+}
+
+/// Decides for position-independent output with Sig code which addresses come from other modules, now
+/// that everything defined here is known.
+fn resolvePicAddresses(f: *Flush, wasm: *Wasm) !void {
+    const gpa = wasm.base.comp.gpa;
+
+    // Those of objects that Sig code defines are of this module.
+    var i: usize = 0;
+    while (i < f.global_imports.entries.len) {
+        const name = f.global_imports.keys()[i];
+        const got = switch (f.global_imports.values()[i].unpack(wasm)) {
+            .got => |got| got,
+            else => {
+                i += 1;
+                continue;
+            },
+        };
+        const is_defined = switch (got.entry(wasm).kind) {
+            .data_import => f.data_exports.contains(name),
+            .function_import => Wasm.FunctionIndex.fromSymbolName(wasm, name) != null,
+            .data, .function => unreachable, // these are not imported
+        };
+        if (!is_defined) {
+            i += 1;
+            continue;
+        }
+        if (got.entry(wasm).kind == .function_import) {
+            try wasm.object_indirect_function_import_set.put(gpa, name, {});
+        }
+        try wasm.globals.put(gpa, .pack(wasm, .{ .got = got }), {});
+        f.global_imports.swapRemoveAt(i);
+    }
+
+    for (f.data_imports.keys()) |name| {
+        if (wasm.syntheticData(name) != null) continue; // `Wasm.navAddr` knows it
+        try importAddress(f, wasm, .data_import, name);
+    }
+    for (wasm.zcu_indirect_function_set.keys()) |nav_index| {
+        const name = externName(wasm, nav_index) orelse continue;
+        if (f.function_imports.contains(name)) try importAddress(f, wasm, .function_import, name);
+    }
+}
+
+fn importAddress(f: *Flush, wasm: *Wasm, kind: @FieldType(Wasm.GotEntry, "kind"), name: String) !void {
+    const gpa = wasm.base.comp.gpa;
+    const gop = try wasm.got.getOrPut(gpa, .{ .kind = kind, .value = @backingInt(name) });
+    try f.global_imports.put(gpa, name, .pack(.{ .got = @fromBackingInt(@intCast(gop.index)) }, wasm));
 }
 
 /// What a program needs to know to load the module: how much memory and room in the table to give it.
@@ -3654,6 +3737,7 @@ fn emitDylinkSection(f: *Flush, wasm: *Wasm, bytes: *ArrayList(u8)) !void {
     try appendString(gpa, bytes, "dylink.0");
 
     const mem_info = 1;
+    const needed = 2;
     const import_info = 4;
 
     {
@@ -3665,6 +3749,13 @@ fn emitDylinkSection(f: *Flush, wasm: *Wasm, bytes: *ArrayList(u8)) !void {
         try appendLeb128(gpa, bytes, @as(u32, alignment.toLog2Units()));
         try appendLeb128(gpa, bytes, @as(u32, @intCast(f.indirect_function_table.entries.len)));
         try appendLeb128(gpa, bytes, @as(u32, 0)); // alignment in the table
+    }
+
+    if (wasm.needed_libraries.items.len > 0) {
+        const sub_offset = try reserveCustomSectionHeader(gpa, bytes);
+        defer replaceHeader(bytes, sub_offset, needed);
+        try appendLeb128(gpa, bytes, @as(u32, @intCast(wasm.needed_libraries.items.len)));
+        for (wasm.needed_libraries.items) |name| try appendString(gpa, bytes, name.slice(wasm));
     }
 
     // Imports that may stay without a definition.
@@ -3739,19 +3830,28 @@ fn emitApplyGlobalRelocsFunction(wasm: *const Wasm, bytes: *ArrayList(u8), is64:
     try bytes.append(gpa, @backingInt(std.wasm.Opcode.end));
 }
 
-const Address = union(enum) {
+pub const Address = union(enum) {
     /// Relative to `__memory_base`.
     memory: u32,
     /// Relative to `__table_base`.
     table: IndirectFunctionTableIndex,
     /// In a global that whoever loads the module sets.
     imported: struct { name: String, addend: i32 = 0 },
+
+    pub fn fromNav(wasm: *const Wasm, nav_index: InternPool.Nav.Index, addend: i32) Address {
+        if (importedAddress(wasm, nav_index)) |name| return .{ .imported = .{ .name = name, .addend = addend } };
+        if (isFunctionNav(wasm, nav_index)) {
+            assert(addend == 0);
+            return .{ .table = .fromIpNav(wasm, nav_index) };
+        }
+        return .{ .memory = RelocAddr.fromAddr(wasm.navAddr(nav_index), addend).addr };
+    }
 };
 
 /// Two instructions with an immediate operand, and one without.
-const max_address_code_size = 2 * (1 + 10) + 1;
+pub const max_address_code_size = 2 * (1 + 10) + 1;
 
-fn emitAddress(wasm: *const Wasm, bytes: *ArrayList(u8), address: Address, is64: bool) void {
+pub fn emitAddress(wasm: *const Wasm, bytes: *ArrayList(u8), address: Address, is64: bool) void {
     const global: u32, const offset: i64 = switch (address) {
         .memory => |addr| .{ baseIndex(wasm, .__memory_base), addr },
         .table => |i| .{ baseIndex(wasm, .__table_base), @backingInt(i) },
@@ -3788,8 +3888,13 @@ fn isAddressInData(tag: Wasm.ObjectRelocation.Tag) bool {
 }
 
 fn hasDataRelocs(f: *const Flush, wasm: *const Wasm) bool {
+    if (wasm.uav_fixups.items.len > 0 or wasm.nav_fixups.items.len > 0 or wasm.func_table_fixups.items.len > 0) return true;
     for (f.data_segments.keys()) |segment_id| {
-        const relocs = segment_id.unpack(wasm).object.ptr(wasm).relocations(wasm);
+        const relocs = switch (segment_id.unpack(wasm)) {
+            .object => |i| i.ptr(wasm).relocations(wasm),
+            .__zig_error_name_table, .__zig_tag_name_table => return true,
+            else => continue,
+        };
         for (relocs.slice.tags(wasm), relocs.slice.offsets(wasm)) |tag, offset| {
             if (offset >= relocs.end) break;
             if (isAddressInData(tag)) return true;
@@ -3801,11 +3906,14 @@ fn hasDataRelocs(f: *const Flush, wasm: *const Wasm) bool {
 /// Whoever loads the module calls this once every global has its value.
 fn emitApplyDataRelocsFunction(f: *const Flush, wasm: *const Wasm, bytes: *ArrayList(u8), is64: bool) Allocator.Error!void {
     const gpa = wasm.base.comp.gpa;
-    const memory_base = baseIndex(wasm, .__memory_base);
 
     try appendLeb128(gpa, bytes, @as(u32, 0)); // no locals
+    try emitZcuDataRelocs(f, wasm, bytes, is64);
     for (f.data_segments.keys(), f.data_segments.values()) |segment_id, segment_addr| {
-        const segment = segment_id.unpack(wasm).object.ptr(wasm);
+        const segment = switch (segment_id.unpack(wasm)) {
+            .object => |i| i.ptr(wasm),
+            else => continue,
+        };
         const relocs = segment.relocations(wasm);
         for (
             relocs.slice.tags(wasm),
@@ -3842,22 +3950,102 @@ fn emitApplyDataRelocsFunction(f: *const Flush, wasm: *const Wasm, bytes: *Array
                 else => false,
             };
 
-            try bytes.ensureUnusedCapacity(gpa, (1 + 5) + max_address_code_size + 1 + (1 + 1 + 5));
-            bytes.appendAssumeCapacity(@backingInt(std.wasm.Opcode.global_get));
-            appendReservedUleb32(bytes, memory_base);
-            emitAddress(wasm, bytes, address, is64);
-            if (is64 and !store64) {
-                bytes.appendAssumeCapacity(@backingInt(std.wasm.Opcode.i32_wrap_i64));
-            } else if (!is64 and store64) {
-                bytes.appendAssumeCapacity(@backingInt(std.wasm.Opcode.i64_extend_i32_u));
-            }
-            bytes.appendAssumeCapacity(@backingInt(@as(std.wasm.Opcode, if (store64) .i64_store else .i32_store)));
-            // No alignment is promised: the data can be packed.
-            bytes.appendAssumeCapacity(0);
-            appendReservedUleb32(bytes, segment_addr + (offset - segment.offset));
+            try emitStoreAddress(wasm, bytes, segment_addr + (offset - segment.offset), address, is64, store64);
         }
     }
     try bytes.append(gpa, @backingInt(std.wasm.Opcode.end));
+}
+
+/// `place` is relative to `__memory_base`.
+fn emitStoreAddress(
+    wasm: *const Wasm,
+    bytes: *ArrayList(u8),
+    place: u32,
+    address: Address,
+    is64: bool,
+    store64: bool,
+) Allocator.Error!void {
+    try bytes.ensureUnusedCapacity(wasm.base.comp.gpa, (1 + 5) + max_address_code_size + 1 + (1 + 1 + 5));
+    bytes.appendAssumeCapacity(@backingInt(std.wasm.Opcode.global_get));
+    appendReservedUleb32(bytes, baseIndex(wasm, .__memory_base));
+    emitAddress(wasm, bytes, address, is64);
+    if (is64 and !store64) {
+        bytes.appendAssumeCapacity(@backingInt(std.wasm.Opcode.i32_wrap_i64));
+    } else if (!is64 and store64) {
+        bytes.appendAssumeCapacity(@backingInt(std.wasm.Opcode.i64_extend_i32_u));
+    }
+    bytes.appendAssumeCapacity(@backingInt(@as(std.wasm.Opcode, if (store64) .i64_store else .i32_store)));
+    // No alignment is promised: the data can be packed.
+    bytes.appendAssumeCapacity(0);
+    appendReservedUleb32(bytes, place);
+}
+
+/// The addresses in the data of Sig code.
+fn emitZcuDataRelocs(f: *const Flush, wasm: *const Wasm, bytes: *ArrayList(u8), is64: bool) Allocator.Error!void {
+    const gpa = wasm.base.comp.gpa;
+
+    // Where the bytes of `Wasm.string_bytes` end up in memory.
+    const Part = struct {
+        off: u32,
+        len: u32,
+        addr: u32,
+
+        fn lessThan(_: void, a: @This(), b: @This()) bool {
+            return a.off < b.off;
+        }
+        /// Data that was replaced or that nothing uses leaves its addresses behind.
+        fn find(all: []const @This(), off: u32) ?u32 {
+            var low: usize = 0;
+            var high: usize = all.len;
+            while (low < high) {
+                const middle = low + (high - low) / 2;
+                if (all[middle].off <= off) low = middle + 1 else high = middle;
+            }
+            if (low == 0) return null;
+            const part = all[low - 1];
+            return if (off - part.off < part.len) part.addr + (off - part.off) else null;
+        }
+    };
+    var parts: ArrayList(Part) = .empty;
+    defer parts.deinit(gpa);
+    for (f.data_segments.keys(), f.data_segments.values()) |segment_id, addr| switch (segment_id.unpack(wasm)) {
+        inline .uav_exe, .nav_exe => |i| {
+            const code = i.value(wasm).code;
+            const off = code.off.unwrap() orelse continue;
+            try parts.append(gpa, .{ .off = off, .len = code.len, .addr = addr });
+        },
+        else => {},
+    };
+    mem.sortUnstable(Part, parts.items, {}, Part.lessThan);
+
+    for (wasm.uav_fixups.items) |fixup| {
+        const place = Part.find(parts.items, fixup.offset) orelse continue;
+        const segment_id: Wasm.DataSegmentId = .pack(wasm, .{ .uav_exe = fixup.uavs_exe_index });
+        const addr = f.data_segments.get(segment_id).? + fixup.addend;
+        try emitStoreAddress(wasm, bytes, place, .{ .memory = addr }, is64, is64);
+    }
+    for (wasm.nav_fixups.items) |fixup| {
+        const place = Part.find(parts.items, fixup.offset) orelse continue;
+        try emitStoreAddress(wasm, bytes, place, .fromNav(wasm, fixup.nav_index, @bitCast(fixup.addend)), is64, is64);
+    }
+    for (wasm.func_table_fixups.items) |fixup| {
+        const place = Part.find(parts.items, fixup.offset) orelse continue;
+        try emitStoreAddress(wasm, bytes, place, .fromNav(wasm, fixup.nav_index, 0), is64, is64);
+    }
+
+    const entry_size: u32 = if (is64) 16 else 8;
+    const NameTable = struct { table: Wasm.DataSegmentId, names: Wasm.DataSegmentId, offs: []const u32 };
+    for ([_]NameTable{
+        .{ .table = .__zig_error_name_table, .names = .__zig_error_names, .offs = wasm.error_name_offs.items },
+        .{ .table = .__zig_tag_name_table, .names = .__zig_tag_names, .offs = wasm.tag_name_offs.items },
+    }) |t| {
+        const table = f.data_segments.get(t.table) orelse continue;
+        const names = f.data_segments.get(t.names).?;
+        for (t.offs, 0..) |off, k| {
+            const place = table + @as(u32, @intCast(k)) * entry_size;
+            try emitStoreAddress(wasm, bytes, place, .{ .memory = names + off }, is64, is64);
+        }
+    }
 }
 
 fn emitStartSection(gpa: Allocator, bytes: *ArrayList(u8), i: Wasm.OutputFunctionIndex) !void {

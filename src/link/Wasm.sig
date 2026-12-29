@@ -182,6 +182,8 @@ memories: std.wasm.Memory = .{ .limits = .{
 /// Initialized on creation, appended to as inputs are added, printed during `flush`.
 /// String data is allocated into Compilation arena.
 dump_argv_list: std.ArrayList([]const u8),
+/// The names of the dynamic libraries that whoever loads the output has to load as well.
+needed_libraries: std.ArrayList(String) = .empty,
 
 preloaded_strings: PreloadedStrings,
 
@@ -525,15 +527,13 @@ pub const OutputDataIndex = enum(u32) {
 pub const GlobalIndex = enum(u32) {
     _,
 
-    /// This is only accurate when not emitting an object and there is a Zcu.
-    pub const stack_pointer: GlobalIndex = @fromBackingInt(@intCast(0));
-
-    /// Same as `stack_pointer` but with a safety assertion.
-    pub fn stackPointer(wasm: *const Wasm) ObjectGlobal.Index {
-        const comp = wasm.base.comp;
+    /// Position-independent output uses the stack of the program that loads it. Only if there is a Zcu.
+    pub fn stackPointer(wasm: *const Wasm) GlobalIndex {
         assert(!wasm.base.isRelocatable());
-        assert(comp.zcu != null);
-        return .stack_pointer;
+        if (wasm.flush_buffer.global_imports.getIndex(wasm.preloaded_strings.__stack_pointer)) |i| {
+            return @fromBackingInt(@intCast(i));
+        }
+        return fromResolution(wasm, .__stack_pointer).?;
     }
 
     pub fn fromResolution(wasm: *const Wasm, resolution: GlobalImport.Resolution) ?GlobalIndex {
@@ -3127,8 +3127,14 @@ pub const GlobalImportId = enum(u32) {
                 const e = i.entry(wasm);
                 const name = e.symbolName().?;
                 break :f switch (e.kind) {
-                    .data_import => wasm.object_data_imports.getPtr(name).?.flags,
-                    .function_import => wasm.object_function_imports.getPtr(name).?.flags,
+                    .data_import => if (wasm.object_data_imports.getPtr(name)) |import|
+                        import.flags
+                    else
+                        wasm.data_imports.get(name).?.flags(wasm),
+                    .function_import => if (wasm.object_function_imports.getPtr(name)) |import|
+                        import.flags
+                    else
+                        wasm.function_imports.get(name).?.flags(wasm),
                     .data, .function => unreachable,
                 };
             },
@@ -3271,6 +3277,10 @@ pub const ZcuRelocation = struct {
         data_resolution: ObjectDataImport.Resolution,
         stack_pointer,
         tls_base,
+        memory_base,
+        table_base,
+        /// The global with the address of this function or variable.
+        got_nav: InternPool.Nav.Index,
         type_index: FunctionType.Index,
     };
 
@@ -4050,6 +4060,7 @@ pub fn deinit(wasm: *Wasm) void {
     wasm.string_bytes.deinit(gpa);
     wasm.string_table.deinit(gpa);
     wasm.dump_argv_list.deinit(gpa);
+    wasm.needed_libraries.deinit(gpa);
 
     wasm.params_scratch.deinit(gpa);
     wasm.returns_scratch.deinit(gpa);
@@ -4282,7 +4293,9 @@ pub fn loadInput(wasm: *Wasm, input: link.Input) !void {
         const argv = &wasm.dump_argv_list;
         switch (input) {
             .res => unreachable,
-            .dso => unreachable,
+            .dso => |dso| {
+                try argv.append(gpa, try dso.path.toString(comp.arena));
+            },
             .tbd => unreachable,
             .object, .archive => |obj| {
                 try argv.append(gpa, try obj.path.toString(comp.arena));
@@ -4292,7 +4305,19 @@ pub fn loadInput(wasm: *Wasm, input: link.Input) !void {
 
     switch (input) {
         .res => unreachable,
-        .dso => unreachable,
+        .dso => |dso| {
+            dso.file.close(io);
+            // What it defines is imported like everything else without a definition.
+            if (!wasm.isPic()) return comp.link_diags.failParse(
+                dso.path,
+                "only dynamic libraries and position-independent executables can use a dynamic library",
+                .{},
+            );
+            const name = try wasm.internString(std.fs.path.basename(dso.path.sub_path));
+            for (wasm.needed_libraries.items) |other| {
+                if (other == name) break;
+            } else try wasm.needed_libraries.append(gpa, name);
+        },
         .tbd => unreachable,
         .object => |obj| try parseObject(wasm, obj),
         .archive => |obj| if (wasm.base.isStaticLib()) {
@@ -4318,10 +4343,6 @@ pub fn prelink(wasm: *Wasm, prog_node: std.Progress.Node) link.Error!void {
     const is_pic = wasm.isPic();
     if (is_pic) {
         const what = if (comp.config.output_mode == .Lib) "dynamic libraries" else "position-independent executables";
-        if (comp.zcu != null) return comp.link_diags.fail(
-            "WebAssembly {s} can only be made out of objects so far, not out of Sig code",
-            .{what},
-        );
         if (comp.config.shared_memory) return comp.link_diags.fail(
             "WebAssembly {s} with shared memory are not supported yet",
             .{what},
@@ -4380,9 +4401,14 @@ pub fn prelink(wasm: *Wasm, prog_node: std.Progress.Node) link.Error!void {
                 wasm.preloaded_strings.__stack_pointer,
                 .__stack_pointer,
             );
+            if (comp.config.pic) {
+                try wasm.global_imports.put(gpa, wasm.preloaded_strings.__memory_base, .__memory_base);
+                try wasm.global_imports.put(gpa, wasm.preloaded_strings.__table_base, .__table_base);
+            }
+        } else if (is_pic) {
+            try wasm.global_imports.put(gpa, wasm.preloaded_strings.__stack_pointer, .__stack_pointer);
         } else {
             try wasm.globals.put(gpa, .__stack_pointer, {});
-            assert(wasm.globals.entries.len - 1 == @backingInt(GlobalIndex.stack_pointer));
         }
     }
 
