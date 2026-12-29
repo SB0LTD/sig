@@ -46,7 +46,15 @@ fn context(cg: *CodeGen, call_info: *const CodeGen.CallMCValues) front.Ctx {
             .half = true,
         },
         .arch = .{ .x86_64 = .{ .cg = cg, .own = call_info } },
+        .trace = .{ .loc = ir.Loc.gp(traceReg().enc()), .back = true },
+        .va_list = .{ .kind = if (cg.target.os.tag == .windows or cg.target.os.tag == .uefi) .pointer else .x86_64_sysv },
     };
+}
+
+/// `resolveCallingConventionValues` keeps it free.
+fn traceReg() Register {
+    const all = abi.getCAbiIntParamRegs(.auto);
+    return all[all.len - 1];
 }
 
 /// Whether `cg`'s function has been generated.
@@ -111,6 +119,23 @@ pub const Abi = struct {
             o.* = .{ .pieces = try pieces(b, ty, m), .extend = c_abi and m == .register, .by_ref = m == .indirect or m == .indirect_load_frame };
         }
         if (info.is_var_args and info.cc == .x86_64_sysv) out.told = .{ .loc = ir.Loc.gp(0), .n = ci.fp_count };
+        if (info.is_var_args) out.va = switch (info.cc) {
+            .x86_64_sysv => .{
+                .stack = 16,
+                .named = std.mem.alignForward(u32, @intCast(ci.stack_byte_count), 8),
+                .gp = .{ .regs = &.{ 7, 6, 2, 1, 8, 9 }, .used = @intCast(ci.gp_count) },
+                .sse = .{ .regs = &.{ 0, 1, 2, 3, 4, 5, 6, 7 }, .used = @intCast(ci.fp_count) },
+            },
+            // Every argument has one register or one place on the stack, which begins with places
+            // for the registers.
+            .x86_64_win => .{
+                .stack = 16,
+                .named = @intCast(8 * params.len),
+                .gp = .{ .regs = &.{ 1, 2, 8, 9 }, .used = @intCast(@min(4, params.len)) },
+                .home = .stack,
+            },
+            else => null,
+        };
         out.ret = switch (ci.return_value.long) {
             .indirect => |r| .{ .memory = .{ .in = ir.Loc.gp(r.reg.enc()), .out = ir.Loc.gp(ci.return_value.short.indirect.reg.enc()) } },
             else => .{ .value = .{ .pieces = try pieces(b, .fromInterned(info.return_type), ci.return_value.short), .extend = c_abi } },
@@ -433,7 +458,7 @@ const Sink = struct {
                     .nav => |x| .{ .nav = x },
                     .uav => |x| .{ .uav = x },
                     .lazy => |x| .{ .lazy_sym = .{ .kind = .const_data, .ty = x } },
-                    .name, .tls, .lazy_code, .breakpoint, .assembly => return error.Unsupported,
+                    .name, .tls, .lazy_code, .breakpoint, .assembly, .cas16 => return error.Unsupported,
                 },
                 .mod = .{ .rm = .{ .size = .qword } },
             }),
@@ -494,6 +519,7 @@ const Sink = struct {
                 .tls => |x| try cg.asmRegisterMemory(.{ ._, .lea }, .rax, .{ .base = .{ .nav = x }, .mod = .{ .rm = .{ .size = .qword } } }),
                 .lazy_code => |x| try cg.asmImmediate(.{ ._, .call }, .{ .lazy_sym = .{ .kind = .code, .ty = x } }),
                 .breakpoint => try cg.asmOpOnly(.{ ._3, .int }),
+                .cas16 => try cg.asmMemory(.{ .@"lock _16b", .cmpxchg }, .{ .base = .{ .reg = .rdi }, .mod = .{ .rm = .{ .size = .xword } } }),
                 .uav, .lazy, .assembly => return error.Unsupported,
             },
             .call_reg => try cg.asmRegister(.{ ._, .call }, r(m.a, .i64)),
@@ -584,7 +610,16 @@ const Sink = struct {
                 try cg.asmRegisterRegisterRegister(.{ .v_ps, .xor }, r(m.d, .v4f32), r(m.d, .v4f32), r(m.d, .v4f32))
             else
                 try cg.asmRegisterRegister(.{ ._ps, .xor }, r(m.d, .v4f32), r(m.d, .v4f32)),
-            .vshl, .vshr, .vsar => return error.Unsupported,
+            .vshl, .vshr, .vsar => {
+                if (ty.elem() == .i8 or (m.op == .vsar and ty.elem() == .i64)) return error.Unsupported;
+                const tag = switch (m.op) {
+                    .vshl => s.ints(.sll, ty),
+                    .vshr => s.ints(.srl, ty),
+                    else => s.ints(.sra, ty),
+                };
+                const by: bits.Immediate = .u(@intCast(m.b.imm));
+                if (s.avx) try cg.asmRegisterRegisterImmediate(tag, r(m.d, ty), r(m.a, ty), by) else try cg.asmRegisterImmediate(tag, r(m.d, ty), by);
+            },
         }
     }
 };

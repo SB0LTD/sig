@@ -986,7 +986,9 @@ pub inline fn backendSupportsFeature(backend: std.lang.CompilerBackend, comptime
             else => false,
         },
         .error_return_trace => switch (backend) {
-            .stage2_llvm, .stage2_x86_64 => true,
+            // A processor that only has the optimizer (codegen/opt.sig) belongs here once it fills
+            // in `Ctx.trace`.
+            .stage2_llvm, .stage2_x86_64, .stage2_aarch64 => true,
             else => false,
         },
         .is_named_enum_value => switch (backend) {
