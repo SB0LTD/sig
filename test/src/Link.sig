@@ -47,7 +47,7 @@ pub const Case = struct {
             .root_module = self.ctx.createModule(overlay),
             .use_llvm = overlay.use_llvm orelse self.ctx.use_llvm,
             .use_lld = overlay.use_lld orelse self.ctx.use_lld,
-            .zig_lib_dir = self.ctx.b.path("lib"),
+            .sig_lib_dir = self.ctx.b.path("lib"),
         });
         lib.use_new_linker = overlay.use_new_linker orelse self.ctx.use_new_linker;
         return lib;
@@ -62,7 +62,7 @@ pub const Case = struct {
             .root_module = self.ctx.createModule(overlay),
             .use_llvm = overlay.use_llvm orelse self.ctx.use_llvm,
             .use_lld = overlay.use_lld orelse self.ctx.use_lld,
-            .zig_lib_dir = self.ctx.b.path("lib"),
+            .sig_lib_dir = self.ctx.b.path("lib"),
         });
         exe.use_new_linker = overlay.use_new_linker orelse self.ctx.use_new_linker;
         return exe;
@@ -87,7 +87,7 @@ pub const Case = struct {
             .root_module = self.ctx.createModule(overlay),
             .use_llvm = overlay.use_llvm orelse self.ctx.use_llvm,
             .use_lld = overlay.use_lld orelse self.ctx.use_lld,
-            .zig_lib_dir = self.ctx.b.path("lib"),
+            .sig_lib_dir = self.ctx.b.path("lib"),
         });
         obj.use_new_linker = overlay.use_new_linker orelse self.ctx.use_new_linker;
         return obj;

@@ -1,0 +1,434 @@
+//! What `Coff.sig` keeps while it makes an image with `Linker.sig`: the inputs, and what the Sig
+//! code exports and imports. `finish` links all of it and writes the files.
+
+const Image = @This();
+
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+
+const Compilation = @import("../../Compilation.sig");
+const link = @import("../../link.sig");
+const def = @import("../../libs/mingw/def.sig");
+const implib = @import("../../libs/mingw/implib.sig");
+const Path = std.Build.Cache.Path;
+
+pub const Linker = @import("Linker.sig");
+pub const dll = @import("dll.sig");
+
+arena_state: std.heap.ArenaAllocator,
+inputs: std.ArrayList(Linker.Input) = .empty,
+/// Lower-case names of the archives in `inputs`.
+given: std.array_hash_map.String(void) = .empty,
+/// Of the Sig code.
+exports: std.ArrayList(Linker.Export) = .empty,
+import_hints: std.ArrayList(Linker.ImportHint) = .empty,
+/// After `finish`, for whoever writes debug information.
+linker: ?*Linker = null,
+
+/// Images that change in place between updates are for the other linker.
+pub fn wants(comp: *const Compilation, options: *const link.File.OpenOptions) bool {
+    switch (comp.config.output_mode) {
+        .Exe => {},
+        .Lib => if (comp.config.link_mode == .static) return false,
+        .Obj => return false,
+    }
+    if (comp.config.incremental or options.enable_link_snapshots) return false;
+    return machineOf(comp) != null;
+}
+
+fn machineOf(comp: *const Compilation) ?Linker.Machine {
+    return switch (comp.root_mod.resolved_target.result.toCoffMachine()) {
+        .I386 => .x86,
+        .AMD64 => .x86_64,
+        .ARM64 => .aarch64,
+        else => null,
+    };
+}
+
+pub fn create(arena: Allocator, gpa: Allocator) Allocator.Error!*Image {
+    const image = try arena.create(Image);
+    image.* = .{ .arena_state = .init(gpa) };
+    return image;
+}
+
+pub fn deinit(image: *Image) void {
+    image.arena_state.deinit();
+    image.* = undefined;
+}
+
+pub fn loadInput(image: *Image, comp: *Compilation, input: link.Input) link.Error!void {
+    const arena = image.arena_state.allocator();
+    const path, const file = input.pathAndFile();
+    const bytes = readFile(arena, comp.io, file) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |e| return e,
+        else => |e| return comp.link_diags.failParse(path, "unable to read: {t}", .{e}),
+    };
+    const name = try path.toString(arena);
+    switch (input) {
+        .object, .res => try image.inputs.append(arena, .{ .path = name, .bytes = bytes }),
+        .archive => |archive| {
+            const base_name = try std.ascii.allocLowerString(arena, path.basename());
+            try image.given.put(arena, base_name, {});
+            if (dll.isImage(bytes)) return image.addLibrary(comp, path, bytes);
+            try image.inputs.append(arena, .{
+                .path = name,
+                .bytes = bytes,
+                .whole_archive = archive.must_link,
+            });
+        },
+        .dso => try image.addLibrary(comp, path, bytes),
+        .tbd => unreachable,
+    }
+}
+
+/// The library itself, instead of its import library.
+fn addLibrary(image: *Image, comp: *Compilation, path: Path, bytes: []const u8) link.Error!void {
+    const arena = image.arena_state.allocator();
+    const machine = machineOf(comp).?;
+    const library = dll.read(arena, bytes) catch |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+        error.InvalidLibrary => return comp.link_diags.failParse(path, "damaged dynamic library", .{}),
+    };
+    if (library.machine != @backingInt(machine))
+        return comp.link_diags.failParse(path, "the dynamic library is for another processor", .{});
+    for (library.exports) |e| try image.import_hints.append(arena, .{
+        .symbol = if (machine == .x86) try arena.print("_{s}", .{e.name}) else e.name,
+        .name = e.name,
+        .library = library.name,
+        .is_code = e.is_code,
+    });
+}
+
+/// `name` is an export of the Sig code.
+pub fn addExport(image: *Image, name: []const u8, is_code: bool) Allocator.Error!void {
+    const arena = image.arena_state.allocator();
+    const copy = try arena.dupe(u8, name);
+    try image.exports.append(arena, .{
+        .name = copy,
+        .symbol = copy,
+        .data = !is_code,
+    });
+}
+
+/// The Sig code uses `symbol` of the dynamic library `library`.
+pub fn addImport(image: *Image, comp: *Compilation, symbol: []const u8, library: []const u8, is_code: bool) Allocator.Error!void {
+    const arena = image.arena_state.allocator();
+    const plain = std.mem.cutPrefix(u8, symbol, Linker.imp_prefix) orelse symbol;
+    try image.import_hints.append(arena, .{
+        .symbol = plain,
+        .name = if (machineOf(comp).? == .x86) std.mem.cutPrefix(u8, plain, "_") orelse plain else plain,
+        .library = library,
+        .is_code = is_code,
+    });
+}
+
+const ReadError = error{ OutOfMemory, UnexpectedEndOfFile, FileTooBig } ||
+    Io.File.LengthError || Io.File.ReadPositionalError;
+
+fn readFile(arena: Allocator, io: Io, file: Io.File) ReadError![]u8 {
+    const size = std.math.cast(usize, try file.length(io)) orelse return error.FileTooBig;
+    const bytes = try arena.alloc(u8, size);
+    if (try file.readPositionalAll(io, bytes, 0) != size) return error.UnexpectedEndOfFile;
+    return bytes;
+}
+
+const Finder = struct {
+    image: *Image,
+    comp: *Compilation,
+    lib_directories: []const std.Build.Cache.Directory,
+
+    fn find(context: *anyopaque, name: []const u8) Linker.Error!?Linker.Input {
+        const finder: *Finder = @ptrCast(@alignCast(context));
+        const image = finder.image;
+        const comp = finder.comp;
+        const arena = image.arena_state.allocator();
+        const nothing: Linker.Input = .{ .path = name, .bytes = "!<arch>\n" };
+        if (image.given.contains(name)) return nothing;
+        try image.given.put(arena, try arena.dupe(u8, name), {});
+
+        if (comp.crt_files.get(name)) |crt_file| {
+            const path = crt_file.full_object_path;
+            // One of the inputs under another name.
+            if (image.given.contains(try std.ascii.allocLowerString(arena, path.basename()))) return nothing;
+            if (try readAt(arena, comp.io, path.root_dir.handle, path.sub_path)) |bytes|
+                return .{ .path = try path.toString(arena), .bytes = bytes };
+        }
+        const stem = std.fs.path.stem(name);
+        const names = [_][]const u8{
+            name,
+            try arena.print("lib{s}.dll.a", .{stem}),
+            try arena.print("lib{s}.a", .{stem}),
+        };
+        const is_gnu = comp.root_mod.resolved_target.result.abi.isGnu();
+        const candidates: []const []const u8 = if (is_gnu) &names else names[0..1];
+        for (candidates) |candidate| {
+            for (finder.lib_directories) |directory| {
+                if (try readAt(arena, comp.io, directory.handle, candidate)) |bytes|
+                    return .{ .path = try directory.join(arena, &.{candidate}), .bytes = bytes };
+            }
+            if (comp.libc_installation) |libc| {
+                for ([_]?[]const u8{ libc.crt_dir, libc.msvc_lib_dir, libc.kernel32_lib_dir }) |maybe_dir| {
+                    const dir = maybe_dir orelse continue;
+                    const path = try std.fs.path.join(arena, &.{ dir, candidate });
+                    if (try readAt(arena, comp.io, .cwd(), path)) |bytes|
+                        return .{ .path = path, .bytes = bytes };
+                }
+            }
+        }
+        return null;
+    }
+
+    fn readAt(arena: Allocator, io: Io, dir: Io.Dir, path: []const u8) error{OutOfMemory}!?[]const u8 {
+        return dir.readFileAlloc(io, path, arena, .unlimited) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+    }
+};
+
+/// Links the inputs, and `object` with the Sig code, to the file of `base`.
+pub fn finish(
+    image: *Image,
+    base: *link.File,
+    options: *const link.File.OpenOptions,
+    object: ?[]const u8,
+) link.Error!void {
+    const comp = base.comp;
+    const io = comp.io;
+    const diags = &comp.link_diags;
+    const arena = image.arena_state.allocator();
+    const target = &comp.root_mod.resolved_target.result;
+    const machine = machineOf(comp).?;
+    const is_dll = comp.config.output_mode == .Lib;
+    const subsystem: ?u16 = if (options.subsystem) |subsystem| switch (subsystem) {
+        .native => 1,
+        .windows => 2,
+        .console => 3,
+        .posix => 7,
+        .efi_application => 10,
+        .efi_boot_service_driver => 11,
+        .efi_runtime_driver => 12,
+        .efi_rom => 13,
+    } else if (target.os.tag == .uefi) 10 else null;
+    const is_efi = if (subsystem) |value| value >= 10 else false;
+    const stripped = comp.config.debug_format == .strip;
+    const optimize = options.gc_sections orelse (stripped or is_efi);
+
+    const gnu_names = [1][2][]const u8{
+        .{ "__image_base__", if (machine == .x86) "___ImageBase" else "__ImageBase" },
+    };
+    const image_base: ?u64 = if (options.image_base) |address| address else if (is_efi) 0 else null;
+    var finder: Finder = .{
+        .image = image,
+        .comp = comp,
+        .lib_directories = options.lib_directories,
+    };
+    var link_options: Linker.Options = .{
+        .machine = machine,
+        .is_dll = is_dll,
+        .is_mingw = target.isMinGW(),
+        .name = base.emit.basename(),
+        .entry = switch (options.entry) {
+            .default, .enabled => .default,
+            .disabled => .disabled,
+            .named => |name| .{ .named = name },
+        },
+        .subsystem = subsystem,
+        .subsystem_major = options.major_subsystem_version orelse 6,
+        .subsystem_minor = options.minor_subsystem_version orelse 0,
+        .image_base = image_base,
+        .dynamic_base = options.dynamicbase,
+        .gc_sections = optimize,
+        .fold_identical = optimize and stripped,
+        .force_unresolved = options.allow_shlib_undefined orelse false,
+        .dwarf = comp.config.debug_format == .dwarf,
+        .no_default_libs = is_efi or !comp.config.link_libc,
+        .include = comp.force_undefined_symbols.keys(),
+        .merges = if (is_efi) &.{.{ ".rdata", ".data" }} else &.{},
+        .alternate_names = if (!is_efi and comp.config.link_libc and target.abi.isGnu()) &gnu_names else &.{},
+        .library_finder = .{ .context = &finder, .find = Finder.find },
+        .build_id = options.build_id != .none,
+        .reproducible = options.repro,
+        .timestamp = if (options.repro) null else 0,
+        .dos_stub = &@import("../Coff.sig").msdos_stub,
+    };
+    if (!is_dll) link_options.stack_reserve = options.stack_size orelse 16 * 1024 * 1024;
+    if (comp.version) |version| {
+        link_options.version_major = std.math.cast(u16, version.major) orelse
+            return diags.fail("the version of a Windows image has 16-bit parts", .{});
+        link_options.version_minor = std.math.cast(u16, version.minor) orelse
+            return diags.fail("the version of a Windows image has 16-bit parts", .{});
+    }
+    if (options.module_definition_file) |path| try image.readDefinitions(comp, options, path, &link_options);
+    link_options.exports = image.exports.items;
+    link_options.import_hints = image.import_hints.items;
+
+    const linker = try arena.create(Linker);
+    linker.* = Linker.init(arena, link_options) catch |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+        error.LinkFailure => unreachable, // nothing is read yet
+    };
+    image.linker = linker;
+    const bytes = image.run(comp, linker, object) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled, error.AlreadyReported => |e| return e,
+        error.LinkFailure => {
+            for (linker.errors.items) |text| diags.addError("{s}", .{text});
+            return error.AlreadyReported;
+        },
+    };
+
+    const file = base.file.?;
+    writeFile(file, io, bytes) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        else => |e| return diags.fail("failed to write output file: {t}", .{e}),
+    };
+    if (linker.sideBySideManifest() catch |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+        error.LinkFailure => unreachable,
+    }) |manifest| {
+        const path = try arena.print("{s}.manifest", .{base.emit.sub_path});
+        base.emit.root_dir.handle.writeFile(io, .{ .sub_path = path, .data = manifest }) catch |err| switch (err) {
+            error.Canceled => |e| return e,
+            else => |e| return diags.fail("failed to write the manifest '{s}': {t}", .{ path, e }),
+        };
+    }
+    if (comp.emit_implib) |raw_emit_path| {
+        const path = try comp.resolveEmitPathFlush(arena, .artifact, raw_emit_path);
+        writeImportLibrary(comp, linker, link_options.name, path) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |e| return e,
+            else => |e| return diags.fail("failed to write the import library '{f}': {t}", .{ path, e }),
+        };
+    }
+}
+
+fn run(
+    image: *Image,
+    comp: *Compilation,
+    linker: *Linker,
+    object: ?[]const u8,
+) (Linker.Error || link.Error)![]const u8 {
+    const arena = image.arena_state.allocator();
+    if (object) |bytes| try linker.addInput(.{ .path = comp.root_name, .bytes = bytes });
+    for (image.inputs.items) |input| try linker.addInput(input);
+    for (comp.win32_resources.items) |win32_resource| {
+        const path = win32_resource.status.success.res_path;
+        const bytes = Io.Dir.cwd().readFileAlloc(comp.io, path, arena, .unlimited) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |e| return e,
+            else => |e| return comp.link_diags.fail("unable to read '{s}': {t}", .{ path, e }),
+        };
+        try linker.addInput(.{ .path = path, .bytes = bytes });
+    }
+    return linker.link();
+}
+
+fn writeFile(file: Io.File, io: Io, bytes: []const u8) !void {
+    try file.setLength(io, bytes.len);
+    try file.writePositionalAll(io, bytes, 0);
+}
+
+/// A module definition file: exports, and what the command line does not say.
+fn readDefinitions(
+    image: *Image,
+    comp: *Compilation,
+    options: *const link.File.OpenOptions,
+    path: []const u8,
+    link_options: *Linker.Options,
+) link.Error!void {
+    const arena = image.arena_state.allocator();
+    const diags = &comp.link_diags;
+    const source = Io.Dir.cwd().readFileAllocOptions(comp.io, path, arena, .unlimited, .of(u8), 0) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |e| return e,
+        else => |e| return diags.fail("unable to read '{s}': {t}", .{ path, e }),
+    };
+    var problem: def.Diagnostics = undefined;
+    const machine = comp.root_mod.resolved_target.result.toCoffMachine();
+    // The memory is that of `arena`.
+    const module = def.parse(arena, source, machine, .mingw, &problem) catch |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+        error.ParseError => {
+            var text: Io.Writer.Allocating = .init(arena);
+            problem.writeMsg(&text.writer, source) catch return error.OutOfMemory;
+            return diags.fail("{s}: {s}", .{ path, text.written() });
+        },
+    };
+    if (module.name) |name| link_options.name = name;
+    if (options.image_base == null and module.base_address != 0) link_options.image_base = module.base_address;
+    if (options.stack_size == null) if (module.stack_reserve) |size| {
+        link_options.stack_reserve = size;
+    };
+    if (module.stack_commit) |size| link_options.stack_commit = size;
+    if (module.heap_reserve) |size| link_options.heap_reserve = size;
+    if (module.heap_commit) |size| link_options.heap_commit = size;
+    if (comp.version == null) if (module.version) |version| {
+        link_options.version_major = version.major;
+        link_options.version_minor = version.minor;
+    };
+    for (module.exports.items) |e| {
+        if (e.import_name != null)
+            return diags.fail("{s}: '{s}' has an import name, which is only for import libraries", .{ path, e.name });
+        const symbol = e.name;
+        const name = e.export_as orelse plain: {
+            const decorated = e.ext_name orelse break :plain if (machine == .I386)
+                std.mem.cutPrefix(u8, symbol, "_") orelse symbol
+            else
+                symbol;
+            break :plain if (machine == .I386) std.mem.cutPrefix(u8, decorated, "_") orelse decorated else decorated;
+        };
+        const is_forward = e.ext_name != null and Linker.Export.isForward(name, symbol);
+        try image.exports.append(arena, .{
+            .name = name,
+            .symbol = symbol,
+            .forward = if (is_forward) symbol else null,
+            .ordinal = e.ordinal,
+            .no_name = e.no_name,
+            .data = e.type == .DATA,
+            .constant = e.type == .CONST,
+            .private = e.private,
+        });
+    }
+}
+
+fn writeImportLibrary(comp: *Compilation, linker: *const Linker, name: []const u8, path: Path) !void {
+    const gpa = comp.gpa;
+    const io = comp.io;
+    const machine = comp.root_mod.resolved_target.result.toCoffMachine();
+    var module: def.ModuleDefinition = .{
+        .name = name,
+        .arena = .init(gpa),
+        .type = .mingw,
+    };
+    defer module.deinit();
+    const arena = module.arena.allocator();
+    for (linker.exports.items) |e| {
+        const is_plain = machine != .I386 or e.name[0] == '?' or e.name[0] == '@' or e.name[0] == '_';
+        try module.exports.append(arena, .{
+            .name = if (is_plain) e.name else try arena.print("_{s}", .{e.name}),
+            .mangled_symbol_name = null,
+            .ext_name = null,
+            .import_name = null,
+            .export_as = null,
+            .no_name = e.no_name,
+            .ordinal = e.ordinal,
+            .type = if (e.constant) .CONST else if (e.data) .DATA else .CODE,
+            .private = e.private,
+        });
+    }
+    // Names of 32-bit programs have more to them than those in the export table.
+    if (machine == .I386) module.fixupForImportLibraryGeneration(machine);
+    const members = try implib.getMembers(gpa, module, machine);
+    defer members.deinit();
+
+    const file = try path.root_dir.handle.createFile(io, path.sub_path, .{ .truncate = true });
+    defer file.close(io);
+    var buffer: [4096]u8 = undefined;
+    var file_writer = file.writer(io, &buffer);
+    try implib.writeCoffArchive(gpa, &file_writer.interface, members);
+    try file_writer.interface.flush();
+}
+
+test {
+    _ = Linker;
+    _ = dll;
+    _ = @import("unwind.sig");
+}
