@@ -764,7 +764,10 @@ fn runResourceFromGlobalCache(
         var resource: Resource = .{ .file = file.reader(io, resource_buffer) };
         return f.runResource(cached_tarball_sub_path, &resource, expected_hash, true);
     } else |err| switch (err) {
-        error.FileNotFound => log.debug("FileNotFound: {f}", .{cached_tarball_path}),
+        error.FileNotFound => |e| {
+            log.debug("FileNotFound: {f}", .{cached_tarball_path});
+            return e;
+        },
         error.Canceled => |e| return e,
         else => |e| {
             try eb.addRootErrorMessage(.{
