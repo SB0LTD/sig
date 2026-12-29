@@ -1,4 +1,4 @@
-//! RISC-V parts of the ELF linker that are not in `Atom.sig`: `R_RISCV_ALIGN`, relocations of
+//! RISC-V parts of the ELF linker, for 32 bits too, that are not in `Atom.sig`: `R_RISCV_ALIGN`, relocations of
 //! hand-written and compressed code, and procedure linkage tables.
 
 pub const Scan = enum { unknown, none, absolute, pc_relative, got, plt, initial_exec, general_dynamic };
@@ -252,27 +252,28 @@ pub const plt_preamble_size = 32;
 pub const plt_entry_size = 16;
 
 /// The first entry of `.plt`, which calls the lazy binding of the dynamic linker. `disp` is the
-/// distance to `.got.plt`.
-pub fn pltPreamble(disp: i64) error{Overflow}![8]u32 {
+/// distance to `.got.plt`. `small`: 32 bits.
+pub fn pltPreamble(disp: i64, small: bool) error{Overflow}![8]u32 {
     const value = try hiLo(disp);
+    const ld: u32 = if (small) 2 else 3;
     return .{
         uType(0x17, t2, value), // auipc t2, %pcrel_hi(.got.plt)
         0x40000033 | (t3 << 20) | (t1 << 15) | (t1 << 7), // sub t1, t1, t3
-        iType(0x03, 3, t3, t2, value), // ld t3, %pcrel_lo(.got.plt)(t2)
+        iType(0x03, ld, t3, t2, value), // ld t3, %pcrel_lo(.got.plt)(t2)
         iType(0x13, 0, t1, t1, @bitCast(@as(i32, -(plt_preamble_size + 12)))), // addi t1, t1, -44
         iType(0x13, 0, t0, t2, value), // addi t0, t2, %pcrel_lo(.got.plt)
-        iType(0x13, 5, t1, t1, 1), // srli t1, t1, 1
-        iType(0x03, 3, t0, t0, 8), // ld t0, 8(t0)
+        iType(0x13, 5, t1, t1, if (small) 2 else 1), // srli t1, t1, 1
+        iType(0x03, ld, t0, t0, if (small) 4 else 8), // ld t0, 8(t0)
         iType(0x67, 0, 0, t3, 0), // jr t3
     };
 }
 
 /// An entry of `.plt` or `.plt.got`. `disp` is the distance to its GOT entry.
-pub fn pltEntry(disp: i64) error{Overflow}![4]u32 {
+pub fn pltEntry(disp: i64, small: bool) error{Overflow}![4]u32 {
     const value = try hiLo(disp);
     return .{
         uType(0x17, t3, value), // auipc t3, %pcrel_hi(entry)
-        iType(0x03, 3, t3, t3, value), // ld t3, %pcrel_lo(entry)(t3)
+        iType(0x03, if (small) 2 else 3, t3, t3, value), // ld t3, %pcrel_lo(entry)(t3)
         iType(0x67, 0, t1, t3, 0), // jalr t1, t3
         nop,
     };
@@ -321,7 +322,14 @@ test "branches" {
 
 test "plt" {
     // auipc t3, 0x1; ld t3, 16(t3); jalr t1, t3; nop
-    try std.testing.expectEqual([4]u32{ 0x00001e17, 0x010e3e03, 0x000e0367, 0x00000013 }, try pltEntry(0x1010));
+    try std.testing.expectEqual([4]u32{ 0x00001e17, 0x010e3e03, 0x000e0367, 0x00000013 }, try pltEntry(0x1010, false));
+    // With lw instead.
+    try std.testing.expectEqual([4]u32{ 0x00001e17, 0x010e2e03, 0x000e0367, 0x00000013 }, try pltEntry(0x1010, true));
+    // lw t3, 0(t2); srli t1, t1, 2; lw t0, 4(t0)
+    const first = try pltPreamble(0x1000, true);
+    try std.testing.expectEqual(@as(u32, 0x0003ae03), first[2]);
+    try std.testing.expectEqual(@as(u32, 0x00235313), first[5]);
+    try std.testing.expectEqual(@as(u32, 0x0042a283), first[6]);
 }
 
 const std = @import("std");

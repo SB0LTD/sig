@@ -8,8 +8,7 @@ pub fn deinit(thunk: *Thunk, allocator: Allocator) void {
 }
 
 pub fn size(thunk: Thunk, elf_file: *Elf) usize {
-    const cpu_arch = elf_file.getTarget().cpu.arch;
-    return thunk.symbols.keys().len * trampolineSize(cpu_arch);
+    return thunk.symbols.keys().len * trampolineSize(elf_file);
 }
 
 pub fn address(thunk: Thunk, elf_file: *Elf) i64 {
@@ -18,15 +17,26 @@ pub fn address(thunk: Thunk, elf_file: *Elf) i64 {
 }
 
 pub fn targetAddress(thunk: Thunk, ref: Elf.Ref, elf_file: *Elf) i64 {
-    const cpu_arch = elf_file.getTarget().cpu.arch;
-    return thunk.address(elf_file) + @as(i64, @intCast(thunk.symbols.getIndex(ref).? * trampolineSize(cpu_arch)));
+    return thunk.address(elf_file) + @as(i64, @intCast(thunk.symbols.getIndex(ref).? * trampolineSize(elf_file)));
 }
 
 pub fn write(thunk: Thunk, elf_file: *Elf, writer: anytype) !void {
     switch (elf_file.getTarget().cpu.arch) {
         .aarch64, .aarch64be => try aarch64.write(thunk, elf_file, writer),
-        .x86_64, .riscv64, .riscv64be => unreachable,
-        else => @panic("unhandled arch"),
+        .arm, .thumb => {
+            const kind: arm.Thunk = .of(elf_file.getTarget());
+            for (thunk.symbols.keys()) |ref| {
+                const sym = elf_file.symbol(ref).?;
+                var code: [arm.Thunk.size(.both)]u8 = undefined;
+                kind.write(
+                    &code,
+                    @intCast(thunk.targetAddress(ref, elf_file)),
+                    try class32.wrap(Atom.armTarget(sym, elf_file, kind != .both)),
+                );
+                try writer.writeAll(code[0..kind.size()]);
+            }
+        },
+        else => unreachable, // see `Elf.requiresThunks`
     }
 }
 
@@ -39,7 +49,6 @@ pub fn calcSymtabSize(thunk: *Thunk, elf_file: *Elf) void {
 }
 
 pub fn writeSymtab(thunk: Thunk, elf_file: *Elf) void {
-    const cpu_arch = elf_file.getTarget().cpu.arch;
     for (thunk.symbols.keys(), thunk.output_symtab_ctx.ilocal..) |ref, ilocal| {
         const sym = elf_file.symbol(ref).?;
         const st_name = @as(u32, @intCast(elf_file.strtab.items.len));
@@ -52,16 +61,16 @@ pub fn writeSymtab(thunk: Thunk, elf_file: *Elf) void {
             .other = .{ .visibility = .DEFAULT },
             .shndx = @intCast(thunk.output_section_index),
             .value = @intCast(thunk.targetAddress(ref, elf_file)),
-            .size = trampolineSize(cpu_arch),
+            .size = trampolineSize(elf_file),
         };
     }
 }
 
-fn trampolineSize(cpu_arch: std.Target.Cpu.Arch) usize {
-    return switch (cpu_arch) {
+fn trampolineSize(elf_file: *Elf) usize {
+    return switch (elf_file.getTarget().cpu.arch) {
         .aarch64, .aarch64be => aarch64.trampoline_size,
-        .x86_64, .riscv64, .riscv64be => unreachable,
-        else => @panic("unhandled arch"),
+        .arm, .thumb => arm.Thunk.of(elf_file.getTarget()).size(),
+        else => unreachable, // see `Elf.requiresThunks`
     };
 }
 
@@ -122,6 +131,8 @@ const mem = std.mem;
 const std = @import("std");
 
 const Allocator = mem.Allocator;
+const arm = @import("arm.sig");
+const class32 = @import("class32.sig");
 const Atom = @import("Atom.sig");
 const Elf = @import("../Elf.sig");
 const Symbol = @import("Symbol.sig");

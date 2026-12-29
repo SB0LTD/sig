@@ -460,7 +460,9 @@ pub fn flush(self: *ZigObject, elf_file: *Elf, tid: Zcu.PerThread.Id) !void {
                     for (entry.external_relocs.items) |reloc| {
                         const target_sym = self.symbol(@backingInt(reloc.target_sym));
                         const r_offset = entry_off + reloc.source_off;
-                        const r_addend: i64 = @intCast(reloc.target_off);
+                        var r_addend: i64 = @intCast(reloc.target_off);
+                        // RISC-V's distances into a thread's block begin that far in.
+                        if (target_sym.flags.is_tls and cpu_arch.isRiscv()) r_addend += 0x800;
                         const r_type = relocation.dwarf.externalRelocType(target_sym.*, sect_index, dwarf.address_size, cpu_arch);
                         atom_ptr.addRelocAssumeCapacity(.{
                             .offset = r_offset,
@@ -821,8 +823,8 @@ pub fn initRelaSections(self: *ZigObject, elf_file: *Elf) !void {
         const out_shndx = atom_ptr.output_section_index;
         const out_shdr = elf_file.sections.items(.shdr)[out_shndx];
         if (out_shdr.type == .NOBITS) continue;
-        const rela_sect_name = try gpa.printSentinel(".rela{s}", .{
-            elf_file.getShString(out_shdr.name),
+        const rela_sect_name = try gpa.printSentinel("{s}{s}", .{
+            if (elf_file.implicitAddends()) ".rel" else ".rela", elf_file.getShString(out_shdr.name),
         }, 0);
         defer gpa.free(rela_sect_name);
         _ = elf_file.sectionByName(rela_sect_name) orelse
@@ -842,8 +844,8 @@ pub fn addAtomsToRelaSections(self: *ZigObject, elf_file: *Elf) !void {
         const out_shndx = atom_ptr.output_section_index;
         const out_shdr = elf_file.sections.items(.shdr)[out_shndx];
         if (out_shdr.type == .NOBITS) continue;
-        const rela_sect_name = try gpa.printSentinel(".rela{s}", .{
-            elf_file.getShString(out_shdr.name),
+        const rela_sect_name = try gpa.printSentinel("{s}{s}", .{
+            if (elf_file.implicitAddends()) ".rel" else ".rela", elf_file.getShString(out_shdr.name),
         }, 0);
         defer gpa.free(rela_sect_name);
         const out_rela_shndx = elf_file.sectionByName(rela_sect_name).?;
@@ -1977,7 +1979,7 @@ const max_trampoline_len = 12;
 fn trampolineSize(cpu_arch: std.Target.Cpu.Arch) u64 {
     const len: u64 = switch (cpu_arch) {
         .x86_64 => 5, // jmp rel32
-        .riscv64 => 8, // auipc t1; jr t1
+        .riscv32, .riscv64 => 8, // auipc t1; jr t1
         else => @panic("TODO implement trampoline size for this CPU arch"),
     };
     assert(len <= max_trampoline_len);
@@ -1994,7 +1996,7 @@ fn writeTrampoline(tr_sym: Symbol, target: Symbol, elf_file: *Elf) !void {
     var buf: [max_trampoline_len]u8 = undefined;
     const out = switch (elf_file.getTarget().cpu.arch) {
         .x86_64 => try x86_64.writeTrampolineCode(source_addr, target_addr, &buf),
-        .riscv64 => try riscv64.writeTrampolineCode(source_addr, target_addr, &buf),
+        .riscv32, .riscv64 => try riscv64.writeTrampolineCode(source_addr, target_addr, &buf),
         else => @panic("TODO implement write trampoline for this CPU arch"),
     };
     try elf_file.base.file.?.writePositionalAll(io, out, fileoff);

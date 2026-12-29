@@ -980,6 +980,8 @@ pub const SHT = enum(Word) {
 
     /// Unwind information
     pub const X86_64_UNWIND: SHT = @fromBackingInt(@intCast(0x70000001));
+    pub const ARM_EXIDX: SHT = @fromBackingInt(@intCast(0x70000001));
+    pub const ARM_ATTRIBUTES: SHT = @fromBackingInt(@intCast(0x70000003));
 
     /// Start of application-specific
     pub const LOUSER: SHT = @fromBackingInt(@intCast(0x80000000));
@@ -2595,6 +2597,79 @@ pub const R_BPF = enum(u32) {
     /// 32-bit value written into a single instruction's imm field (call targets /
     /// 32-bit references); the dominant type in a real object.
     @"64_32" = 10,
+    _,
+};
+
+/// Relocations of 32-bit ARM ("ELF for the Arm Architecture"). `THM_` are those of Thumb code.
+pub const R_ARM = enum(u32) {
+    NONE = 0,
+    PC24 = 1,
+    ABS32 = 2,
+    REL32 = 3,
+    LDR_PC_G0 = 4,
+    ABS16 = 5,
+    ABS12 = 6,
+    THM_ABS5 = 7,
+    ABS8 = 8,
+    SBREL32 = 9,
+    THM_CALL = 10,
+    THM_PC8 = 11,
+    BREL_ADJ = 12,
+    TLS_DESC = 13,
+    TLS_DTPMOD32 = 17,
+    TLS_DTPOFF32 = 18,
+    TLS_TPOFF32 = 19,
+    COPY = 20,
+    GLOB_DAT = 21,
+    JUMP_SLOT = 22,
+    RELATIVE = 23,
+    GOTOFF32 = 24,
+    BASE_PREL = 25,
+    GOT_BREL = 26,
+    PLT32 = 27,
+    CALL = 28,
+    JUMP24 = 29,
+    THM_JUMP24 = 30,
+    BASE_ABS = 31,
+    TARGET1 = 38,
+    SBREL31 = 39,
+    V4BX = 40,
+    TARGET2 = 41,
+    PREL31 = 42,
+    MOVW_ABS_NC = 43,
+    MOVT_ABS = 44,
+    MOVW_PREL_NC = 45,
+    MOVT_PREL = 46,
+    THM_MOVW_ABS_NC = 47,
+    THM_MOVT_ABS = 48,
+    THM_MOVW_PREL_NC = 49,
+    THM_MOVT_PREL = 50,
+    THM_JUMP19 = 51,
+    THM_JUMP6 = 52,
+    THM_ALU_PREL_11_0 = 53,
+    THM_PC12 = 54,
+    ABS32_NOI = 55,
+    REL32_NOI = 56,
+    TLS_GOTDESC = 90,
+    TLS_CALL = 91,
+    TLS_DESCSEQ = 92,
+    THM_TLS_CALL = 93,
+    PLT32_ABS = 94,
+    GOT_ABS = 95,
+    GOT_PREL = 96,
+    GOT_BREL12 = 97,
+    GOTOFF12 = 98,
+    THM_JUMP11 = 102,
+    THM_JUMP8 = 103,
+    TLS_GD32 = 104,
+    TLS_LDM32 = 105,
+    TLS_LDO32 = 106,
+    TLS_IE32 = 107,
+    TLS_LE32 = 108,
+    TLS_LDO12 = 109,
+    TLS_LE12 = 110,
+    TLS_IE12GP = 111,
+    IRELATIVE = 160,
     _,
 };
 

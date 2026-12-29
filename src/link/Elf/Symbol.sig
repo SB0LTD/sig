@@ -194,7 +194,7 @@ pub fn gotPltAddress(symbol: Symbol, elf_file: *Elf) i64 {
     if (!symbol.flags.has_plt) return 0;
     const extras = symbol.extra(elf_file);
     const shdr = elf_file.sections.items(.shdr)[elf_file.section_indexes.got_plt.?];
-    return @intCast(shdr.addr + extras.plt * 8 + GotPltSection.preamble_size);
+    return @intCast(shdr.addr + extras.plt * elf_file.ptrWidthBytes() + GotPltSection.preambleSize(elf_file));
 }
 
 pub fn copyRelAddress(symbol: Symbol, elf_file: *Elf) i64 {

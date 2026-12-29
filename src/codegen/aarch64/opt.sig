@@ -34,6 +34,7 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
         .fn_type = .fromInterned(func_ty),
         .can = .{ .mul32 = true, .small = true, .round = true, .fma = true, .clz = true, .ctz = true, .popcnt = true, .half = true },
         .arch = .{ .aarch64 = abi },
+        .tail = ir.Loc.gp(30),
         .trace = .{ .loc = ir.Loc.gp(number(Select.trace_ra)) },
         .va_list = .{ .kind = if (mod.resolved_target.result.os.tag == .windows or mod.resolved_target.result.os.tag.isDarwin()) .pointer else .aapcs64 },
     };
@@ -170,6 +171,9 @@ const Job = struct {
             .bytes = if (cx.mod.optimize_mode == .small) 0 else 16,
             .mul32 = true,
             .small = true,
+            .tables = true,
+            .masks = true,
+            .cmp64 = true,
         });
         // Its instructions and the constants and copies between them.
         const room = @as(usize, insts) * 4 + 1000;
@@ -259,12 +263,12 @@ fn finish(cx: *const front.Ctx, f: *const ir.Func, p: *arm64.Words, syms: []cons
     for (p.refs[0..p.nr]) |r| {
         const sym = syms[r.m.aux];
         const last = p.n - 1 - r.at;
-        if (r.m.op == .bl) {
+        if (r.m.op != .sym) {
             if (sym == .breakpoint) {
                 p.w[r.at] = 0xd43e_0000; // brk #0xf000
                 continue;
             }
-            p.w[r.at] = 0x9400_0000;
+            if (r.m.op == .bl) p.w[r.at] = 0x9400_0000 else p.w[r.at] = 0x1400_0000; // b
             const reloc: Mir.Reloc = .{ .label = last };
             switch (sym) {
                 .nav => |x| try navs.append(gpa, .{ .nav = x, .reloc = reloc }),
@@ -275,7 +279,7 @@ fn finish(cx: *const front.Ctx, f: *const ir.Func, p: *arm64.Words, syms: []cons
                     names.appendAssumeCapacity(name.ptr);
                     try globals.append(gpa, .{ .name = name.ptr, .reloc = reloc });
                 },
-                .uav, .lazy, .tls, .breakpoint, .assembly => return no("call of data"),
+                .uav, .lazy, .tls, .breakpoint, .assembly, .cas16 => return no("call of data"),
             }
             continue;
         }
@@ -304,7 +308,7 @@ fn finish(cx: *const front.Ctx, f: *const ir.Func, p: *arm64.Words, syms: []cons
                 .nav, .tls => |x| try navs.append(gpa, .{ .nav = x, .reloc = reloc }),
                 .uav => |x| try uavs.append(gpa, .{ .uav = x, .reloc = reloc }),
                 .lazy => |x| try lazies.append(gpa, .{ .symbol = .{ .kind = .const_data, .ty = x }, .reloc = reloc }),
-                .lazy_code, .name, .breakpoint, .assembly => return no("address of a library function"),
+                .lazy_code, .name, .breakpoint, .assembly, .cas16 => return no("address of a library function"),
             }
         }
     }

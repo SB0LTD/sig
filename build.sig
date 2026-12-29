@@ -5,6 +5,7 @@
 //
 const sig_build = @import("sig_build");
 const std = @import("std");
+const builtin = @import("builtin");
 
 const zig_version: std.SemanticVersion = .{ .major = 0, .minor = 18, .patch = 0 };
 const sig_version_string = "0.7.1";
@@ -16,6 +17,115 @@ fn importEntry(name: []const u8, path: []const u8) sig_build.Import_Entry {
     @memcpy(entry.path[0..path.len], path);
     entry.path_len = path.len;
     return entry;
+}
+
+/// The switches of build_tests.sig that a test step passes on.
+const std_test_switches = [_][]const u8{
+    "skip-non-native",
+    "skip-freebsd",
+    "skip-netbsd",
+    "skip-openbsd",
+    "skip-windows",
+    "skip-darwin",
+    "skip-linux",
+    "skip-llvm",
+    "skip-libc",
+    "link-snapshot-update",
+};
+
+/// Run the step of build_tests.sig with the same name as this step. Those tests are described
+/// with std.Build, so the program that carries out such a description (lib/compiler/Maker.sig)
+/// is compiled first. The compiler that runs the build is the one that is tested.
+fn runStdBuildTests(step: *sig_build.Step_Context) sig_build.SigError!void {
+    const ctx = step.build_ctx;
+    const io = step.io;
+    const compiler = if (step.compiler_path.len > 0) step.compiler_path else "sig";
+    const entry = &ctx.steps.entries[step.step_handle];
+    const name = entry.name[0..entry.name_len];
+    const build_cache_dir = ctx.cache_dir[0..ctx.cache_dir_len];
+    var cache_dir_buf: [sig_build.PATH_BUF_SIZE]u8 = undefined;
+    const cache_dir = std.fmt.bufPrint(&cache_dir_buf, "{s}/std-build", .{build_cache_dir}) catch
+        return error.BufferTooSmall;
+    const global_cache_dir = if (ctx.global_cache_dir_len > 0)
+        ctx.global_cache_dir[0..ctx.global_cache_dir_len]
+    else
+        build_cache_dir;
+    // The tests are for the standard library next to them.
+    const lib_dir = "lib";
+
+    var maker_buf: [sig_build.PATH_BUF_SIZE]u8 = undefined;
+    const maker = std.fmt.bufPrint(&maker_buf, "{s}/maker{s}", .{
+        build_cache_dir, if (builtin.os.tag == .windows) ".exe" else "",
+    }) catch return error.BufferTooSmall;
+    var emit_buf: [sig_build.PATH_BUF_SIZE]u8 = undefined;
+    const emit = std.fmt.bufPrint(&emit_buf, "-femit-bin={s}", .{maker}) catch
+        return error.BufferTooSmall;
+
+    var cmd: sig_build.Command_Buffer = .{};
+    for ([_][]const u8{
+        compiler,
+        "build-exe",
+        "lib/compiler/Maker.sig",
+        "-OReleaseSafe",
+        "--name",
+        "maker",
+        "--cache-dir",
+        cache_dir,
+        "--global-cache-dir",
+        global_cache_dir,
+        "--Sig-lib-dir",
+        lib_dir,
+        emit,
+    }) |arg| try cmd.appendArg(arg);
+    try runTestCommand(io, name, &cmd);
+
+    cmd = .{};
+    try cmd.appendArg(maker);
+    try cmd.appendArg("build");
+    // These five are expected first and in this order.
+    try cmd.appendArg("--Sig-lib=" ++ lib_dir);
+    var arg_buf: [sig_build.PATH_BUF_SIZE]u8 = undefined;
+    try cmd.appendArg(std.fmt.bufPrint(&arg_buf, "--Sig={s}", .{compiler}) catch return error.BufferTooSmall);
+    try cmd.appendArg(std.fmt.bufPrint(&arg_buf, "--global-cache={s}", .{global_cache_dir}) catch return error.BufferTooSmall);
+    try cmd.appendArg("--seed=0x0");
+    try cmd.appendArg("--build-file");
+    try cmd.appendArg("build_tests.sig");
+    try cmd.appendArg("--cache-dir");
+    try cmd.appendArg(cache_dir);
+    try cmd.appendArg("--error-style");
+    try cmd.appendArg("minimal");
+    try cmd.appendArg("--summary");
+    try cmd.appendArg("failures");
+    inline for (.{ "test-filter", "test-target-filter" }) |option| {
+        if (ctx.option([]const u8, option, "Comma separated parts of names; only tests with one of them run")) |list| {
+            var it = std.mem.tokenizeScalar(u8, list, ',');
+            while (it.next()) |filter| {
+                try cmd.appendArg(std.fmt.bufPrint(&arg_buf, "-D" ++ option ++ "={s}", .{filter}) catch
+                    return error.BufferTooSmall);
+            }
+        }
+    }
+    for (std_test_switches) |option| {
+        if (ctx.option(bool, option, "See build_tests.sig") orelse false) {
+            try cmd.appendArg(std.fmt.bufPrint(&arg_buf, "-D{s}=true", .{option}) catch return error.BufferTooSmall);
+        }
+    }
+    try cmd.appendArg(name);
+    try runTestCommand(io, name, &cmd);
+}
+
+fn runTestCommand(io: anytype, name: []const u8, cmd: *const sig_build.Command_Buffer) sig_build.SigError!void {
+    var stderr_buf: [sig_build.STDERR_CAPTURE_SIZE]u8 = undefined;
+    var stderr_len: usize = 0;
+    const exit_code = try sig_build.runCommand(cmd, &stderr_buf, &stderr_len, io);
+    if (exit_code == 0) return;
+    sig_build.printMsg(io, "step '{s}' failed (exit code {d}):\n{s}", .{ name, exit_code, stderr_buf[0..stderr_len] });
+    if (stderr_len == stderr_buf.len) {
+        // Only the first part was kept: show how to see the rest.
+        sig_build.printMsg(io, "there may be more errors: run this command to see all of them", .{});
+        for (0..cmd.arg_count) |i| sig_build.printMsg(io, "  {s}", .{cmd.getArg(i)});
+    }
+    return error.BufferTooSmall;
 }
 
 pub fn build(ctx: *sig_build.Build_Context) !void {
@@ -137,4 +247,8 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
         .name = "test",
         .imports = &.{},
     });
+
+    // The linker tests of test/link, for example:
+    // `sig build test-link -Dtest-filter=version_script,linker_script -Dskip-non-native=true`
+    _ = try ctx.addStep("test-link", "Run the linker tests", &runStdBuildTests);
 }

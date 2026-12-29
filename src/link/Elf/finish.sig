@@ -153,8 +153,11 @@ fn rewriteNonAlloc(elf_file: *Elf, adds_relocs: bool) !void {
         shdr.offset = pos;
         const relocs = try collectRelocs(elf_file, shdr.info);
         defer gpa.free(relocs);
-        assert(relocs.len * @sizeOf(elf.Elf64.Rela) == shdr.size);
-        try elf_file.pwriteAll(@ptrCast(relocs), pos);
+        assert(relocs.len * class32.size(elf.Elf64.Rela, !is_64) == shdr.size);
+        var buffer: std.Io.Writer.Allocating = try .initCapacity(gpa, @intCast(shdr.size));
+        defer buffer.deinit();
+        try class32.writeRelocs(&buffer.writer, relocs, !is_64, false);
+        try elf_file.pwriteAll(buffer.written(), pos);
         pos += shdr.size;
     }
 
@@ -181,7 +184,7 @@ fn moveDown(elf_file: *Elf, old_offset: u64, new_offset: u64, size: u64) !void {
     }
 }
 
-fn readAll(elf_file: *Elf, buffer: []u8, offset: u64) error{AlreadyReported}!void {
+pub fn readAll(elf_file: *Elf, buffer: []u8, offset: u64) error{AlreadyReported}!void {
     const comp = elf_file.base.comp;
     const amt = elf_file.base.file.?.readPositionalAll(comp.io, buffer, offset) catch |err|
         return comp.link_diags.fail("failed to read the output file: {t}", .{err});
@@ -238,6 +241,8 @@ fn compress(gpa: Allocator, contents: []const u8, addralign: u64, is_64: bool, e
 fn addRelaSections(elf_file: *Elf) !void {
     const gpa = elf_file.base.comp.gpa;
     const symtab_shndx = elf_file.section_indexes.symtab orelse return;
+    // With explicit addends for every processor: the contents have the final values.
+    const entsize = class32.size(elf.Elf64.Rela, elf_file.ptr_width == .p32);
     const count = elf_file.sections.len;
     for (0..count) |i| {
         const shndx: u32 = @intCast(i);
@@ -253,10 +258,10 @@ fn addRelaSections(elf_file: *Elf) !void {
             .flags = @as(u64, @as(elf.Word, @bitCast(elf.SHF{ .INFO_LINK = true }))),
             .link = symtab_shndx,
             .info = shndx,
-            .addralign = @alignOf(elf.Elf64.Rela),
-            .entsize = @sizeOf(elf.Elf64.Rela),
+            .addralign = elf_file.ptrWidthBytes(),
+            .entsize = entsize,
         });
-        elf_file.sections.items(.shdr)[index].size = n * @sizeOf(elf.Elf64.Rela);
+        elf_file.sections.items(.shdr)[index].size = n * entsize;
     }
 }
 
@@ -449,5 +454,6 @@ const mem = std.mem;
 const Allocator = mem.Allocator;
 
 const Atom = @import("Atom.sig");
+const class32 = @import("class32.sig");
 const Elf = @import("../Elf.sig");
 const eh_frame = @import("eh_frame.sig");

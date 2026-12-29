@@ -142,7 +142,7 @@ pub const Case = struct {
             "objdump {s} {s}",
             .{ snapshot_name, ctx.target_desc },
         ));
-        run_step.addArgs(&.{ ctx.b.graph.sig_exe, "objdump" });
+        run_step.addArgs(&.{ ctx.b.graph.zig_exe, "objdump" });
         run_step.addDirectoryArg2(ctx.b.path("lib"), .{ .prefix = "--Sig-lib=" });
         run_step.addFileArg2(file, .{});
         run_step.addArgs(args);

@@ -3,9 +3,30 @@ pub fn gcAtoms(elf_file: *Elf) !void {
     const gpa = comp.gpa;
     var roots: std.ArrayList(*Atom) = .empty;
     defer roots.deinit(gpa);
+    var unwind_tables: UnwindTables = .empty;
+    defer unwind_tables.deinit(gpa);
+    if (elf_file.getTarget().cpu.arch.isArm()) try collectUnwindTables(gpa, &unwind_tables, elf_file);
     try collectRoots(gpa, &roots, elf_file);
-    try mark(gpa, &roots, elf_file);
+    try mark(gpa, &roots, &unwind_tables, elf_file);
     try prune(elf_file);
+}
+
+/// The `.ARM.exidx` section of a section with code. Nothing refers to it: it lives as long as the
+/// code, and the unwind information and personality routines that it names live with it.
+const UnwindTables = std.array_hash_map.Auto(Elf.Ref, *Atom);
+
+fn collectUnwindTables(gpa: Allocator, tables: *UnwindTables, elf_file: *Elf) !void {
+    for (elf_file.objects.items) |index| {
+        const object = elf_file.file(index).?.object;
+        for (object.atoms_indexes.items) |atom_index| {
+            const atom = object.atom(atom_index) orelse continue;
+            if (!atom.alive) continue;
+            const shdr = atom.inputShdr(elf_file);
+            if (shdr.type != elf.SHT.ARM_EXIDX or shdr.link >= object.atoms_indexes.items.len) continue;
+            const code = object.atom(object.atoms_indexes.items[shdr.link]) orelse continue;
+            try tables.put(gpa, code.ref(), atom);
+        }
+    }
 }
 
 fn collectRoots(gpa: Allocator, roots: *std.ArrayList(*Atom), elf_file: *Elf) !void {
@@ -151,8 +172,11 @@ fn markLive(atom: *Atom, gpa: Allocator, queue: *std.ArrayList(*Atom), elf_file:
     }
 }
 
-fn mark(gpa: Allocator, queue: *std.ArrayList(*Atom), elf_file: *Elf) !void {
+fn mark(gpa: Allocator, queue: *std.ArrayList(*Atom), unwind_tables: *const UnwindTables, elf_file: *Elf) !void {
     while (queue.pop()) |atom| {
+        if (unwind_tables.count() != 0) if (unwind_tables.get(atom.ref())) |table| {
+            if (markAtom(table)) try queue.append(gpa, table);
+        };
         gc_track_live_log.debug("live atom({f})", .{atom.ref()});
         try markLive(atom, gpa, queue, elf_file);
     }

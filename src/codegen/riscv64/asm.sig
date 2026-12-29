@@ -1,4 +1,4 @@
-//! The text of inline assembly for RISC-V, 64 bits, as machine code. Instructions are those of
+//! The text of inline assembly for RISC-V, 64 and 32 bits, as machine code. Instructions are those of
 //! zpm's `riscv64_asm.sig` under the names of the ISA manual, with the assembler's usual short
 //! names for some of them, local labels, and symbols as operands.
 //!
@@ -38,6 +38,7 @@ pub const Kind = enum {
     pc_hi,
     got_hi,
     tls_got_hi,
+    tls_gd_hi,
     /// The other half of the auipc at `Fix.hi`.
     pc_lo_i,
     pc_lo_s,
@@ -60,6 +61,8 @@ pub const Operand = struct {
     is: union(enum) {
         /// 0-31 general, 32-63 floating.
         reg: u8,
+        /// The memory at the address in this register.
+        mem: u8,
         imm: i64,
         sym: struct { id: u32, off: i64 },
     },
@@ -71,6 +74,10 @@ pub const Options = struct {
     zba: bool,
     /// `la` reads the address of a symbol from a table.
     pic: bool,
+    /// Registers of 32 bits.
+    rv32: bool = false,
+    /// Only x0-x15.
+    e: bool = false,
 };
 
 pub threadlocal var why: []const u8 = "";
@@ -144,7 +151,7 @@ const Place = union(enum) {
     before: struct { number: u32, seen: u32 },
 };
 const Ref = struct { target: Target = undefined, here: ?Place = null, off: i64 = 0 };
-const Half = enum { hi, lo, pcrel_hi, pcrel_lo, got_pcrel_hi, tls_ie_pcrel_hi, tprel_hi, tprel_lo, tprel_add };
+const Half = enum { hi, lo, pcrel_hi, pcrel_lo, got_pcrel_hi, tls_ie_pcrel_hi, tls_gd_pcrel_hi, tprel_hi, tprel_lo, tprel_add };
 const Low = struct { half: Half, ref: Ref };
 const Arg = union(enum) {
     reg: u8,
@@ -285,7 +292,31 @@ const Text = struct {
     }
 
     fn add(p: *Text, x: Item) Error!void {
-        try p.items.append(p.gpa, x);
+        var it = x;
+        if (x.data == null) it.m = try p.fit(x.m);
+        try p.items.append(p.gpa, it);
+    }
+    /// The instruction as this processor has it.
+    fn fit(p: *const Text, m0: M) Error!M {
+        var m = m0;
+        if (p.o.rv32) {
+            // These have another number there.
+            if (m.op == .zext_h or m.op == .rev8) m.op = as.narrow(m.op).?;
+            if (as.only64(m.op) or (as.info(m.op).f == .sh6 and m.imm > 31)) return no("a processor of 32 bits has no", @tagName(m.op));
+        }
+        if (p.o.e and as.info(m.op).f != .csri) for ([_]u8{ m.d, m.a, m.b, m.c }) |g| {
+            if (g >= 16 and g < vec) return no("a register above x15 in", @tagName(m.op));
+        };
+        return m;
+    }
+    fn constant(p: *Text, d: u8, x: i64) Error!void {
+        if (p.o.rv32 and (x < -0x8000_0000 or x > 0xffff_ffff)) return no("a number of more than 32 bits in", "li");
+        var buf: [as.li_max]M = undefined;
+        for (as.li(d, if (p.o.rv32) opt.ir.signExtend(x, 32) else x, &buf)) |m0| {
+            var m = m0;
+            if (p.o.rv32) m.op = as.narrow(m.op) orelse unreachable; // lui and addiw
+            try p.inst(m);
+        }
     }
     fn inst(p: *Text, m: M) Error!void {
         _ = as.encode(m) catch return no("operands of", @tagName(m.op));
@@ -321,7 +352,12 @@ const Text = struct {
         if (table and ref.off != 0) return no("an offset in", "la");
         try p.half(.{ .op = .auipc, .d = d }, if (table) .got_hi else .pc_hi, ref);
         // It belongs to the instruction before.
-        try p.half(.{ .op = if (table) .ld else .addi, .d = d, .a = d }, .pc_lo_i, ref);
+        try p.half(.{ .op = if (table) p.load() else .addi, .d = d, .a = d }, .pc_lo_i, ref);
+    }
+
+    /// Reads an address.
+    fn load(p: *const Text) as.Op {
+        return if (p.o.rv32) .lw else .ld;
     }
 
     fn instruction(p: *Text, name: []const u8, a: []const Arg) Error!void {
@@ -348,7 +384,7 @@ const Text = struct {
         for (base, buf[0..base.len]) |c, *x| x.* = if (c == '.') '_' else std.ascii.toLower(c);
         const op = std.meta.stringToEnum(as.Op, buf[0..base.len]) orelse return no("instruction", name);
         // The inner names of the tables are no instructions, and `_` is not a dot.
-        if (op == .sym or op == .call or std.mem.indexOfScalar(u8, base, '_') != null) return no("instruction", name);
+        if (op == .sym or op == .call or op == .tail or op == .zext_h32 or op == .rev8_32 or std.mem.indexOfScalar(u8, base, '_') != null) return no("instruction", name);
         const args: Args = .{ .a = a, .name = name };
         var m: M = .{ .op = op, .aq = aq, .rl = rl };
         switch (as.info(op).f) {
@@ -421,6 +457,7 @@ const Text = struct {
                         .pcrel_hi => .pc_hi,
                         .got_pcrel_hi => .got_hi,
                         .tls_ie_pcrel_hi => .tls_got_hi,
+                        .tls_gd_pcrel_hi => .tls_gd_hi,
                         else => return no("operands of", name),
                     }, x.ref);
                 }
@@ -463,9 +500,9 @@ const Text = struct {
     fn short_name(p: *Text, name: []const u8, a: []const Arg) Error!bool {
         const args: Args = .{ .a = a, .name = name };
         const Short = enum {
-            nop, li, la, lla, @"la.local", @"la.tls.ie", mv, move, not, neg, negw, @"sext.w", @"zext.b", @"zext.w", @"sext.b", @"sext.h", @"zext.h",
+            nop, li, la, lla, @"la.local", @"la.tls.ie", @"la.tls.gd", mv, move, not, neg, negw, @"sext.w", @"zext.b", @"zext.w", @"sext.b", @"sext.h", @"zext.h",
             seqz, snez, sltz, sgtz, sgt, sgtu, beqz, bnez, blez, bgez, bltz, bgtz, bgt, ble, bgtu, bleu,
-            j, jr, jal, jalr, ret, call, tail, csrr, csrw, csrs, csrc, csrwi, csrsi, csrci, rdcycle, rdtime, rdinstret,
+            j, jr, jal, jalr, ret, call, tail, csrr, csrw, csrs, csrc, csrwi, csrsi, csrci, rdcycle, rdtime, rdinstret, rdcycleh, rdtimeh, rdinstreth,
             frcsr, fscsr, frrm, fsrm, frflags, fsflags, @"fmv.s", @"fmv.d", @"fabs.s", @"fabs.d", @"fneg.s", @"fneg.d", sbreak, scall,
         };
         const op = std.meta.stringToEnum(Short, name) orelse return false;
@@ -478,9 +515,7 @@ const Text = struct {
             .scall => try p.inst(.{ .op = .ecall }),
             .li => {
                 try args.count(2, 2);
-                var buf: [as.li_max]M = undefined;
-                const d = try args.general(0);
-                for (as.li(d, try args.imm(1), &buf)) |m| try p.inst(m);
+                try p.constant(try args.general(0), try args.imm(1));
             },
             .la, .lla, .@"la.local" => {
                 try args.count(2, 2);
@@ -491,12 +526,20 @@ const Text = struct {
                 const d = try args.general(0);
                 const x = try args.sym(1);
                 try p.half(.{ .op = .auipc, .d = d }, .tls_got_hi, x);
-                try p.half(.{ .op = .ld, .d = d, .a = d }, .pc_lo_i, x);
+                try p.half(.{ .op = p.load(), .d = d, .a = d }, .pc_lo_i, x);
+            },
+            .@"la.tls.gd" => {
+                try args.count(2, 2);
+                const d = try args.general(0);
+                const x = try args.sym(1);
+                try p.half(.{ .op = .auipc, .d = d }, .tls_gd_hi, x);
+                try p.half(.{ .op = .addi, .d = d, .a = d }, .pc_lo_i, x);
             },
             .mv, .move, .not, .neg, .negw, .@"sext.w", .@"zext.b", .@"zext.w", .@"sext.b", .@"sext.h", .@"zext.h", .seqz, .snez, .sltz, .sgtz => {
                 try args.count(2, 2);
                 const d = try args.general(0);
                 const s = try args.general(1);
+                const bits: i64 = if (p.o.rv32) 32 else 64;
                 switch (op) {
                     .mv, .move => try p.inst(.{ .op = .addi, .d = d, .a = s }),
                     .not => try p.inst(.{ .op = .xori, .d = d, .a = s, .imm = -1 }),
@@ -505,9 +548,9 @@ const Text = struct {
                     .@"sext.w" => try p.inst(.{ .op = .addiw, .d = d, .a = s }),
                     .@"zext.b" => try p.inst(.{ .op = .andi, .d = d, .a = s, .imm = 255 }),
                     .@"zext.w" => if (p.o.zba) try p.inst(.{ .op = .add_uw, .d = d, .a = s }) else try p.shifts(d, s, .srli, 32),
-                    .@"zext.h" => if (p.o.zbb) try p.inst(.{ .op = .zext_h, .d = d, .a = s }) else try p.shifts(d, s, .srli, 48),
-                    .@"sext.h" => if (p.o.zbb) try p.inst(.{ .op = .sext_h, .d = d, .a = s }) else try p.shifts(d, s, .srai, 48),
-                    .@"sext.b" => if (p.o.zbb) try p.inst(.{ .op = .sext_b, .d = d, .a = s }) else try p.shifts(d, s, .srai, 56),
+                    .@"zext.h" => if (p.o.zbb) try p.inst(.{ .op = .zext_h, .d = d, .a = s }) else try p.shifts(d, s, .srli, bits - 16),
+                    .@"sext.h" => if (p.o.zbb) try p.inst(.{ .op = .sext_h, .d = d, .a = s }) else try p.shifts(d, s, .srai, bits - 16),
+                    .@"sext.b" => if (p.o.zbb) try p.inst(.{ .op = .sext_b, .d = d, .a = s }) else try p.shifts(d, s, .srai, bits - 8),
                     .seqz => try p.inst(.{ .op = .sltiu, .d = d, .a = s, .imm = 1 }),
                     .snez => try p.inst(.{ .op = .sltu, .d = d, .b = s }),
                     .sltz => try p.inst(.{ .op = .slt, .d = d, .a = s }),
@@ -598,12 +641,16 @@ const Text = struct {
                     else => .csrrci,
                 }, .a = try args.small(1), .imm = try args.csr(0) });
             },
-            .rdcycle, .rdtime, .rdinstret, .frcsr, .frrm, .frflags => {
+            .rdcycle, .rdtime, .rdinstret, .rdcycleh, .rdtimeh, .rdinstreth, .frcsr, .frrm, .frflags => {
                 try args.count(1, 1);
+                if (!p.o.rv32 and (op == .rdcycleh or op == .rdtimeh or op == .rdinstreth)) return no("only a processor of 32 bits has", name);
                 try p.inst(.{ .op = .csrrs, .d = try args.general(0), .imm = switch (op) {
                     .rdcycle => 0xc00,
                     .rdtime => 0xc01,
                     .rdinstret => 0xc02,
+                    .rdcycleh => 0xc80,
+                    .rdtimeh => 0xc81,
+                    .rdinstreth => 0xc82,
                     .frcsr => 3,
                     .frrm => 2,
                     else => 1,
@@ -689,7 +736,7 @@ const Text = struct {
         for (fixes.items) |f| switch (f.kind) {
             .pc_lo_i, .pc_lo_s => {
                 for (fixes.items) |g| {
-                    if (g.at == f.hi and (g.kind == .pc_hi or g.kind == .got_hi or g.kind == .tls_got_hi)) break;
+                    if (g.at == f.hi and (g.kind == .pc_hi or g.kind == .got_hi or g.kind == .tls_got_hi or g.kind == .tls_gd_hi)) break;
                 } else return no("no upper half for", "%pcrel_lo");
             },
             else => {},
@@ -805,6 +852,8 @@ const Args = struct {
         for ([_]struct { []const u8, u12 }{
             .{ "fflags", 0x001 },   .{ "frm", 0x002 },      .{ "fcsr", 0x003 },       .{ "seed", 0x015 },
             .{ "cycle", 0xc00 },    .{ "time", 0xc01 },     .{ "instret", 0xc02 },    .{ "vl", 0xc20 },
+            .{ "cycleh", 0xc80 },   .{ "timeh", 0xc81 },    .{ "instreth", 0xc82 },   .{ "mstatush", 0x310 },
+            .{ "mcycle", 0xb00 },   .{ "minstret", 0xb02 }, .{ "mcycleh", 0xb80 },    .{ "minstreth", 0xb82 },
             .{ "vtype", 0xc21 },    .{ "vlenb", 0xc22 },    .{ "vstart", 0x008 },     .{ "vcsr", 0x00f },
             .{ "sstatus", 0x100 },  .{ "sie", 0x104 },      .{ "stvec", 0x105 },      .{ "scounteren", 0x106 },
             .{ "sscratch", 0x140 }, .{ "sepc", 0x141 },     .{ "scause", 0x142 },     .{ "stval", 0x143 },
@@ -932,6 +981,7 @@ const Input = struct {
                 x.i = end + 1;
                 for (x.p.operands) |o| if (std.mem.eql(u8, o.name, name)) return switch (o.is) {
                     .reg => |g| .{ .reg = g },
+                    .mem => |g| .{ .mem = .{ .base = g } },
                     .imm => |v| .{ .imm = v },
                     .sym => |v| .{ .sym = .{ .target = .{ .sym = v.id }, .off = v.off } },
                 };
@@ -1007,6 +1057,41 @@ test "labels, memory, atomics" {
     , &.{ .{ .name = "x", .is = .{ .reg = 10 } }, .{ .name = "k", .is = .{ .imm = 16 } } }, plain, &.{
         0x140522af, 0x00029663, 0x18b522af, 0xfe029ae3, 0x00a13423, 0x01013503, 0x0310000f, 0xc0002573, 0xff1ff06f, 0x00000073,
     }, &.{});
+}
+test "operands in memory" {
+    try expectWords(
+        \\ ld %[a], %[m]
+        \\ amoadd.w zero, %[a], %[m]
+    , &.{ .{ .name = "a", .is = .{ .reg = 10 } }, .{ .name = "m", .is = .{ .mem = 11 } } }, plain, &.{ 0x0005b503, 0x00a5a02f }, &.{});
+}
+test "32 bits" {
+    const small: Options = .{ .c = false, .zba = false, .zbb = false, .pic = true, .rv32 = true };
+    try expectWords(
+        \\ la a0, foo
+        \\ li a1, 0x80000001
+        \\ zext.h a0, a0
+        \\ sext.b a0, a0
+        \\ rdcycleh a0
+        \\ csrw mstatush, zero
+    , &.{}, small, &.{
+        0x00000517, 0x00052503, 0x800005b7, 0x00158593, 0x01051513, 0x01055513, 0x01851513, 0x41855513, 0xc8002573, 0x31001073,
+    }, &.{
+        .{ .at = 0, .kind = .got_hi, .target = .{ .name = "foo" } },
+        .{ .at = 4, .kind = .pc_lo_i, .target = .{ .name = "foo" }, .hi = 0 },
+    });
+    var bits = small;
+    bits.zbb = true;
+    try expectWords("zext.h a0, a0; rev8 a0, a0", &.{}, bits, &.{ 0x08054533, 0x69855513 }, &.{});
+    const gpa = std.testing.allocator;
+    for ([_][]const u8{ "ld a0, 0(a1)", "sext.w a0, a0", "slli a0, a0, 32", "li a0, 0x100000000", "amoadd.d a0, a1, (a2)", "zext.w a0, a0" }) |text| {
+        try std.testing.expectError(error.Unsupported, assemble(gpa, text, &.{}, small));
+    }
+    var few = small;
+    few.e = true;
+    try expectWords("mv a5, a0; csrwi mstatus, 17", &.{}, few, &.{ 0x00050793, 0x3008d073 }, &.{});
+    for ([_][]const u8{ "mv a6, a0", "add a0, a0, s2", "sw t3, 0(sp)" }) |text| {
+        try std.testing.expectError(error.Unsupported, assemble(gpa, text, &.{}, few));
+    }
 }
 test "what is not known is refused" {
     const gpa = std.testing.allocator;

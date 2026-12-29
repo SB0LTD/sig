@@ -47,6 +47,16 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
         },
         .arch = .x86,
         .registers = &registers,
+        // C aligns nothing but vectors and `f128` to more than 4 bytes there, and the latter only
+        // on some systems, see `convention`.
+        .va_list = .{ .kind = .pointer, .max_align = if (wideArgs(&mod.resolved_target.result)) 16 else 4 },
+    };
+}
+/// Whether variable arguments may be vectors and `f128`, which lie at multiples of 16 then.
+fn wideArgs(target: *const std.Target) bool {
+    return switch (target.os.tag) {
+        .windows, .uefi => false,
+        else => true,
     };
 }
 
@@ -202,7 +212,12 @@ pub fn convention(b: *front.Build, info: InternPool.Key.FuncType, more: []const 
         out.stack = o.at + room;
         return;
     }
-    const r: Rules = try .of(b, info.cc);
+    var r: Rules = try .of(b, info.cc);
+    if (info.is_var_args) {
+        // All of them are on the stack then.
+        r.ints = &.{};
+        r.more = false;
+    }
     var ni: usize = 0;
     var nv: u32 = 0;
     var at: u32 = 0;
@@ -226,6 +241,13 @@ pub fn convention(b: *front.Build, info: InternPool.Key.FuncType, more: []const 
         const ps = &out.args[k].?.pieces;
         const size = b.tySize(ty);
         const kind = ty.zigTypeTag(zcu);
+        if (info.is_var_args and k >= named.len) {
+            // `va_arg` goes by the type's own alignment: where that is not what C does, neither
+            // side knows what the other means.
+            const wide = kind == .vector or (kind == .float and ty.floatBits(b.cg.target) == 128);
+            if (wide != (b.tyAlign(ty).toByteUnits().? > 4) and wideArgs(b.cg.target)) return no("alignment of a variable argument");
+            if (wide and !wideArgs(b.cg.target)) return no("variable argument of 16 bytes");
+        }
         if (kind == .vector) {
             const t = b.one(ty) catch return no("vector in a C call");
             if (nv < 3 and !info.is_var_args) {
@@ -249,6 +271,8 @@ pub fn convention(b: *front.Build, info: InternPool.Key.FuncType, more: []const 
         at += @intCast(std.mem.alignForward(u64, size, 4));
     }
     out.stack = at + room;
+    // Behind the caller's ebp and the return address.
+    if (info.is_var_args) out.va = .{ .stack = 8, .named = at };
     if (r.pops and !info.is_var_args) out.pop = at else if (hidden and r.pops_hidden) out.pop = 4;
 }
 
@@ -322,11 +346,16 @@ pub const name_places = struct {
     pub const len = edx;
 };
 
-/// Thread-local variables: at a fixed distance from the thread pointer, or in the DLL's block.
-pub fn hasThreadLocal(b: *front.Build, nav: InternPool.Nav.Index) bool {
-    const zcu = b.cg.pt.zcu;
-    if (b.cg.target.ofmt == .coff) return true;
-    return b.cg.target.os.tag == .linux and !zcu.comp.config.pic and zcu.intern_pool.getNav(nav).getExtern(&zcu.intern_pool) == null;
+/// How the address of a thread-local variable is found; null: not known for this system.
+pub fn threadLocal(target: *const std.Target, zcu: *const Zcu, nav: InternPool.Nav.Index) ?as.How {
+    if (target.ofmt == .coff) return .tls_fs;
+    if (target.os.tag != .linux) return null;
+    const config = &zcu.comp.config;
+    // Only the program itself has its variables at a distance from the thread pointer that is known
+    // when it starts. An object file that is not position-independent can only become part of one.
+    if (config.output_mode != .Exe and config.pic) return .tls_gd;
+    if (zcu.intern_pool.getNav(nav).getExtern(&zcu.intern_pool) == null) return .tls_gs;
+    return if (config.pic) .tls_ie_pic else .tls_ie;
 }
 
 // Inline assembly.
@@ -357,7 +386,9 @@ const registers: front.AsmRegisters = .{
     .gp = &.{ as.eax, as.ecx, as.edx, as.ebx, as.esi, as.edi },
     .sse = &.{ 0, 1, 2, 3, 4, 5 },
     .bytes = 0b1111,
+    .stack = true,
     .memory = true,
+    .saves = true,
 };
 
 // Machine code.
@@ -469,11 +500,13 @@ fn reach(cx: *const front.Ctx, x: front.Sym) as.How {
     const coff = cx.target.ofmt == .coff;
     const pic = zcu.comp.config.pic and !coff;
     switch (x) {
-        .tls => return if (coff) .tls_fs else .tls_gs,
+        .tls => |nav| return threadLocal(cx.target, zcu, nav).?, // the front end has asked
         .nav => |nav| if (ip.getNav(nav).getExtern(ip)) |e| {
             if (coff and e.is_dll_import) return .import;
             if (pic and e.visibility == .default and e.relocation == .any) return .got;
         },
+        // The function may be in a shared library.
+        .name => if (pic) return .got,
         else => {},
     }
     return if (pic) .relative else .absolute;
@@ -502,9 +535,12 @@ const Sink = struct {
     pub fn inst(s: *Sink, m: as.M) ir.Error!void {
         if (m.op == .call_sym) switch (s.syms[m.aux]) {
             .breakpoint => return s.code.bytes(&.{0xcc}), // int3
-            .assembly => |a| return s.assembly(a) catch |e| switch (e) {
-                error.OutOfMemory => s.refuse("memory for inline assembly"),
-                else => |x| x,
+            .assembly => |a| {
+                s.assembly(a) catch |e| return switch (e) {
+                    error.OutOfMemory => s.refuse("memory for inline assembly"),
+                    else => |x| x,
+                };
+                return s.saves(a);
             },
             else => {},
         };
@@ -539,6 +575,11 @@ const Sink = struct {
                 switch (a.places[first + o.index]) {
                     .reg => |r| {
                         const loc: Loc = @bitCast(r.loc);
+                        if (r.mem) {
+                            if (loc.kind != .gp) return s.refuse("memory operand of inline assembly");
+                            op.value = .{ .mem = .{ .base = gp_names[loc.n][0] } };
+                            continue;
+                        }
                         op.size = @intCast(r.ty.size());
                         op.value = switch (loc.kind) {
                             .gp => .{ .reg = gp_names[loc.n][0] },
@@ -584,6 +625,9 @@ const Sink = struct {
                     .GOT32, .GOT32X => .got,
                     .GOTPC => .gotpc,
                     .TLS_LE => .tls_gs,
+                    .TLS_IE => .tls_ie,
+                    .TLS_GOTIE => .tls_got,
+                    .TLS_GD => .tls_gd,
                     else => return s.refuse("relocation of inline assembly"),
                 },
                 .secrel32 => .secrel,
@@ -606,6 +650,23 @@ const Sink = struct {
             s.code.nr += 1;
         }
         try s.code.bytes(out.sections[0].bytes);
+    }
+    /// Outputs beyond the second go to memory.
+    fn saves(s: *Sink, a: *const front.Assembly) ir.Error!void {
+        for (a.places) |place| switch (place) {
+            .reg => |r| if (r.save) |off| {
+                const loc: Loc = @bitCast(r.loc);
+                const at: Loc = @bitCast(a.save_at);
+                const float = loc.kind == .sse;
+                try s.code.inst(.{
+                    .op = if (float) .fstore else .store,
+                    .ty = r.ty,
+                    .a = @intCast(if (float) as.vec + loc.n else loc.n),
+                    .b = .{ .mem = .{ .base = @intCast(at.n), .disp = @intCast(off) } },
+                });
+            },
+            else => {},
+        };
     }
     fn offsetIn(all: []const u8, part: []const u8) usize {
         return @intFromPtr(part.ptr) - @intFromPtr(all.ptr);
@@ -639,12 +700,18 @@ fn finish(cx: *const front.Ctx, owner: InternPool.Nav.Index, s: *Sink) Error!Mir
                 .got => .got,
                 .gotpc => .gotpc,
                 .tls_gs => .tls,
+                .tls_ie => .tls_ie,
+                .tls_got => .tls_got,
+                .tls_gd => .tls_gd,
+                .tls_call => .got_call,
                 .secrel => .secrel,
             },
             .target = .none,
         };
         if (r.kind == .tls_index) {
             x.target = .{ .name = try gpa.dupe(u8, "_tls_index") };
+        } else if (r.kind == .tls_call) {
+            x.target = .{ .name = try gpa.dupe(u8, "___tls_get_addr") };
         } else if (r.sym == none) {
             // Only the global offset table has no symbol.
         } else if (r.sym < s.syms.len) switch (s.syms[r.sym]) {
@@ -653,7 +720,7 @@ fn finish(cx: *const front.Ctx, owner: InternPool.Nav.Index, s: *Sink) Error!Mir
             .name => |name| x.target = .{ .name = try gpa.dupe(u8, name) },
             .lazy => |ty| x.target = .{ .lazy = .{ .kind = .const_data, .ty = ty } },
             .lazy_code => |ty| x.target = .{ .lazy = .{ .kind = .code, .ty = ty } },
-            .breakpoint, .assembly => return no("address of an instruction"),
+            .breakpoint, .assembly, .cas16 => return no("address of an instruction"),
         } else switch (s.more.items[r.sym - s.syms.len]) {
             .raw => |name| x.target = .{ .raw = try gpa.dupe(u8, name) },
             .own => |o| {

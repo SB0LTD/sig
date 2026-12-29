@@ -31,6 +31,14 @@ pub const Kind = enum(u8) {
     gotpc,
     /// S + A - the thread pointer.
     tls,
+    /// The entry with that distance in the global offset table, for the dynamic loader.
+    tls_ie,
+    /// The distance of that entry from the table, + A.
+    tls_got,
+    /// The distance from the table of the two entries that `___tls_get_addr` reads, + A.
+    tls_gd,
+    /// `got` in a call through the table that linkers may change.
+    got_call,
     /// S + A - the start of its section.
     secrel,
 };
@@ -103,8 +111,12 @@ pub fn put(
                 .rel => .PC32,
                 .call => .PLT32,
                 .got => .GOT32,
+                .got_call => .GOT32X,
                 .gotpc => .GOTPC,
                 .tls => .TLS_LE,
+                .tls_ie => .TLS_IE,
+                .tls_got => .TLS_GOTIE,
+                .tls_gd => .TLS_GD,
                 .secrel => return error.Unsupported,
             } });
         }
@@ -129,7 +141,7 @@ pub fn put(
                     .abs => .DIR32,
                     .rel, .call => .REL32,
                     .secrel => .SECREL,
-                    .got, .gotpc, .tls => return error.Unsupported,
+                    .got, .got_call, .gotpc, .tls, .tls_ie, .tls_got, .tls_gd => return error.Unsupported,
                 } },
             );
         }

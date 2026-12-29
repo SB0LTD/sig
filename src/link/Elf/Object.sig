@@ -25,6 +25,9 @@ const Symbol = @import("Symbol.sig");
 const Alignment = Atom.Alignment;
 const riscv = @import("../riscv.sig");
 const riscv64 = @import("riscv64.sig");
+const arm = @import("arm.sig");
+const class32 = @import("class32.sig");
+const relocation = @import("relocation.sig");
 
 archive: ?InArchive = null,
 /// Archive files cannot contain subdirectories, so only the basename is needed
@@ -119,7 +122,7 @@ pub fn parse(
         if ((target.cpu.arch == .x86_64 and shdr.type == elf.SHT.X86_64_UNWIND) or
             mem.eql(u8, self.getString(atom_ptr.name_offset), ".eh_frame"))
         {
-            try self.parseEhFrame(gpa, io, handle, @intCast(i), target);
+            try self.parseEhFrame(gpa, io, diags, path, handle, @intCast(i), target);
         }
     }
 }
@@ -136,9 +139,11 @@ pub fn parseCommon(
     const offset = if (self.archive) |ar| ar.offset else 0;
     const file_size = (try handle.stat(io)).size;
 
-    const header_buffer = try Elf.preadAllAlloc(gpa, io, handle, offset, @sizeOf(elf.Elf64.Ehdr));
+    const small = class32.isSmall(target);
+    const shdr_size = class32.size(elf.Elf64.Shdr, small);
+    const header_buffer = try Elf.preadAllAlloc(gpa, io, handle, offset, class32.size(elf.Elf64.Ehdr, small));
     defer gpa.free(header_buffer);
-    self.header = @as(*align(1) const elf.Elf64.Ehdr, @ptrCast(header_buffer)).*;
+    self.header = class32.read(elf.Elf64.Ehdr, header_buffer, small);
     if (!mem.eql(u8, self.header.?.ident.magic[0..4], elf.MAGIC)) {
         return diags.failParse(path, "not an ELF file", .{});
     }
@@ -149,6 +154,9 @@ pub fn parseCommon(
             @tagName(self.header.?.machine),
         });
     }
+    if (self.header.?.ident.class != @as(elf.CLASS, if (small) .@"32" else .@"64")) {
+        return diags.failParse(path, "it is not for a {s}-bit target", .{if (small) "32" else "64"});
+    }
     try validateEFlags(diags, path, target, self.header.?.flags.int);
 
     const shoff = math.cast(usize, self.header.?.shoff) orelse return error.Overflow;
@@ -158,25 +166,26 @@ pub fn parseCommon(
     var shnum: usize = self.header.?.shnum;
     var shstrndx: u32 = self.header.?.shstrndx;
     if (shnum == 0 or shstrndx == elf.SHN_XINDEX) {
-        const null_shdr_buffer = try Elf.preadAllAlloc(gpa, io, handle, offset + shoff, @sizeOf(elf.Elf64.Shdr));
+        const null_shdr_buffer = try Elf.preadAllAlloc(gpa, io, handle, offset + shoff, shdr_size);
         defer gpa.free(null_shdr_buffer);
-        const null_shdr = @as(*align(1) const elf.Elf64.Shdr, @ptrCast(null_shdr_buffer)).*;
+        const null_shdr = class32.read(elf.Elf64.Shdr, null_shdr_buffer, small);
         if (shnum == 0) shnum = math.cast(usize, null_shdr.size) orelse return error.Overflow;
         if (shstrndx == elf.SHN_XINDEX) shstrndx = null_shdr.link;
     }
     if (shnum == 0) return;
-    if (shnum > file_size / @sizeOf(elf.Elf64.Shdr) or shstrndx >= shnum) {
+    if (shnum > file_size / shdr_size or shstrndx >= shnum) {
         return diags.failParse(path, "corrupt header: bad section count or section name table", .{});
     }
-    const shsize = shnum * @sizeOf(elf.Elf64.Shdr);
+    const shsize = shnum * shdr_size;
     if (file_size < offset + shoff or file_size < offset + shoff + shsize) {
         return diags.failParse(path, "corrupt header: section header table extends past the end of file", .{});
     }
 
     const shdrs_buffer = try Elf.preadAllAlloc(gpa, io, handle, offset + shoff, shsize);
     defer gpa.free(shdrs_buffer);
-    const shdrs = @as([*]align(1) const elf.Elf64.Shdr, @ptrCast(shdrs_buffer.ptr))[0..shnum];
-    try self.shdrs.appendUnalignedSlice(gpa, shdrs);
+    const shdrs = try class32.readAll(elf.Elf64.Shdr, gpa, shdrs_buffer, small);
+    defer gpa.free(shdrs);
+    try self.shdrs.appendSlice(gpa, shdrs);
 
     for (self.shdrs.items) |shdr| {
         if (shdr.type != .NOBITS) {
@@ -206,10 +215,11 @@ pub fn parseCommon(
 
         const raw_symtab = try self.preadShdrContentsAlloc(gpa, io, handle, index);
         defer gpa.free(raw_symtab);
-        const nsyms = math.divExact(usize, raw_symtab.len, @sizeOf(elf.Elf64.Sym)) catch {
+        const nsyms = math.divExact(usize, raw_symtab.len, class32.size(elf.Elf64.Sym, small)) catch {
             return diags.failParse(path, "symbol table not evenly divisible", .{});
         };
-        const symtab = @as([*]align(1) const elf.Elf64.Sym, @ptrCast(raw_symtab.ptr))[0..nsyms];
+        const symtab = try class32.readAll(elf.Elf64.Sym, gpa, raw_symtab, small);
+        defer gpa.free(symtab);
 
         const strtab_bias = @as(u32, @intCast(self.strtab.items.len));
         const strtab = try self.preadShdrContentsAlloc(gpa, io, handle, shdr.link);
@@ -259,7 +269,7 @@ pub fn validateEFlags(
     e_flags: elf.Word,
 ) !void {
     switch (target.cpu.arch) {
-        .riscv64, .riscv64be => {
+        .riscv32, .riscv32be, .riscv64, .riscv64be => {
             const flags: riscv.Eflags = @bitCast(e_flags);
             var any_errors: bool = false;
 
@@ -306,14 +316,7 @@ pub fn validateEFlags(
                 );
             }
 
-            const fabi: riscv.Eflags.FloatAbi =
-                if (target.cpu.has(.riscv, .d))
-                    .double
-                else if (target.cpu.has(.riscv, .f))
-                    .single
-                else
-                    .soft;
-
+            const fabi = riscv.floatAbi(target);
             if (flags.fabi != fabi) {
                 any_errors = true;
                 diags.addParseError(
@@ -325,6 +328,10 @@ pub fn validateEFlags(
 
             if (any_errors) return error.AlreadyReported;
         },
+        .arm, .thumb => if (arm.flagsProblem(target, e_flags)) |problem|
+            return diags.failParse(path, "cannot link this file: {s}", .{problem}),
+        .x86_64 => if (class32.isSmall(target))
+            return diags.failParse(path, "x86-64 code with 32-bit pointers (x32) is not supported", .{}),
         else => {},
     }
 }
@@ -339,6 +346,7 @@ fn initAtoms(
     debug_fmt_strip: bool,
     target: *const std.Target,
 ) !void {
+    const small = class32.isSmall(target);
     const shdrs = self.shdrs.items;
     try self.atoms.ensureTotalCapacityPrecise(gpa, shdrs.len);
     try self.atoms_extra.ensureTotalCapacityPrecise(gpa, shdrs.len * @sizeOf(Atom.Extra));
@@ -410,7 +418,10 @@ fn initAtoms(
                 const size, const alignment = if (shdr.flags.shf.COMPRESSED) blk: {
                     const data = try self.preadShdrContentsAlloc(gpa, io, handle, shndx);
                     defer gpa.free(data);
-                    const chdr = @as(*align(1) const elf.Elf64.Chdr, @ptrCast(data.ptr)).*;
+                    if (data.len < class32.size(elf.Elf64.Chdr, small)) {
+                        return diags.failParse(path, "corrupt compressed section", .{});
+                    }
+                    const chdr = class32.read(elf.Elf64.Chdr, data, small);
                     break :blk .{ chdr.size, try sectionAlignment(diags, path, chdr.addralign) };
                 } else .{ shdr.size, try sectionAlignment(diags, path, shdr.addralign) };
                 const atom_index = self.addAtomAssumeCapacity(.{
@@ -430,19 +441,14 @@ fn initAtoms(
             if (shdr.info >= shdrs.len) return diags.failParse(path, "corrupt relocation section", .{});
             const atom_index = self.atoms_indexes.items[shdr.info];
             if (self.atom(atom_index)) |atom_ptr| {
-                if (shdr.type == .REL) return diags.failParse(
-                    path,
-                    "section {s} has relocations without addends (SHT_REL), which 64-bit targets do not use",
-                    .{self.getString(shdr.name)},
-                );
-                const relocs = try self.preadRelocsAlloc(gpa, io, handle, @intCast(i));
+                const relocs = try self.preadRelocsAlloc(gpa, io, diags, path, handle, @intCast(i), target);
                 defer gpa.free(relocs);
                 atom_ptr.relocs_section_index = @intCast(i);
                 const rel_index: u32 = @intCast(self.relocs.items.len);
                 const rel_count: u32 = @intCast(relocs.len);
                 self.setAtomFields(atom_ptr, .{ .rel_index = rel_index, .rel_count = rel_count });
-                try self.relocs.appendUnalignedSlice(gpa, relocs);
-                if (target.cpu.arch.isRiscv64()) {
+                try self.relocs.appendSlice(gpa, relocs);
+                if (target.cpu.arch.isRiscv()) {
                     sortRelocs(self.relocs.items[rel_index..][0..rel_count]);
                 }
             }
@@ -518,12 +524,14 @@ fn parseEhFrame(
     self: *Object,
     gpa: Allocator,
     io: Io,
+    diags: *Diags,
+    path: Path,
     handle: Io.File,
     shndx: u32,
     target: *const std.Target,
 ) !void {
     const relocs_shndx = for (self.shdrs.items, 0..) |shdr, i| switch (shdr.type) {
-        .RELA => if (shdr.info == shndx) break @as(u32, @intCast(i)),
+        .REL, .RELA => if (shdr.info == shndx) break @as(u32, @intCast(i)),
         else => {},
     } else null;
 
@@ -532,17 +540,17 @@ fn parseEhFrame(
     const data_start: u32 = @intCast(self.eh_frame_data.items.len);
     try self.eh_frame_data.appendSlice(gpa, raw);
     const relocs = if (relocs_shndx) |index|
-        try self.preadRelocsAlloc(gpa, io, handle, index)
+        try self.preadRelocsAlloc(gpa, io, diags, path, handle, index, target)
     else
-        &[0]elf.Elf64.Rela{};
+        try gpa.alloc(elf.Elf64.Rela, 0);
     defer gpa.free(relocs);
     const rel_start: u32 = @intCast(self.relocs.items.len);
-    try self.relocs.appendUnalignedSlice(gpa, relocs);
+    try self.relocs.appendSlice(gpa, relocs);
 
     // We expect relocations to be sorted by r_offset as per this comment in mold linker:
     // https://github.com/rui314/mold/blob/8e4f7b53832d8af4f48a633a8385cbc932d1944e/src/input-files.cc#L653
     // Except for RISCV and Loongarch which do not seem to be uphold this convention.
-    if (target.cpu.arch.isRiscv64()) {
+    if (target.cpu.arch.isRiscv()) {
         sortRelocs(self.relocs.items[rel_start..][0..relocs.len]);
     }
     const fdes_start = self.fdes.items.len;
@@ -1169,9 +1177,10 @@ pub fn initRelaSections(self: *Object, elf_file: *Elf) !void {
             .type = @intFromEnum(shdr.type),
         });
         const out_shdr = &elf_file.sections.items(.shdr)[out_shndx];
-        out_shdr.type = .RELA;
-        out_shdr.addralign = @alignOf(elf.Elf64.Rela);
-        out_shdr.entsize = @sizeOf(elf.Elf64.Rela);
+        const small = class32.isSmall(elf_file.getTarget());
+        out_shdr.type = shdr.type;
+        out_shdr.addralign = class32.alignment(elf.Elf64.Rela, small);
+        out_shdr.entsize = class32.relocSize(small, shdr.type == .REL);
         out_shdr.flags.shf.INFO_LINK = true;
     }
 }
@@ -1323,35 +1332,45 @@ pub fn codeDecompressAlloc(self: *Object, elf_file: *Elf, atom_index: Atom.Index
     defer if (shdr.flags.shf.COMPRESSED) gpa.free(data);
 
     // `riscv64.alignCode` made the section smaller.
-    if (atom_ptr.size < data.len and !shdr.flags.shf.COMPRESSED and elf_file.getTarget().cpu.arch.isRiscv64()) {
+    if (atom_ptr.size < data.len and !shdr.flags.shf.COMPRESSED and elf_file.getTarget().cpu.arch.isRiscv()) {
         defer gpa.free(data);
         const code = riscv64.removePadding(atom_ptr.relocs(elf_file), data);
         return gpa.dupe(u8, code);
     }
 
     if (shdr.flags.shf.COMPRESSED) {
-        const chdr = @as(*align(1) const elf.Elf64.Chdr, @ptrCast(data.ptr)).*;
-        var compressed_reader: Io.Reader = .fixed(data[@sizeOf(elf.Elf64.Chdr)..]);
-        const size = std.math.cast(usize, chdr.size) orelse return error.Overflow;
-        var aw: Io.Writer.Allocating = try .initCapacity(gpa, size);
-        defer aw.deinit();
-        switch (chdr.type) {
-            .ZLIB => {
-                var decompress: std.compress.flate.Decompress = .init(&compressed_reader, .zlib, &.{});
-                _ = try decompress.reader.streamRemaining(&aw.writer);
-            },
-            .ZSTD => {
-                var decompress: std.compress.zstd.Decompress = .init(&compressed_reader, &.{}, .{});
-                _ = try decompress.reader.streamRemaining(&aw.writer);
-            },
-            else => |t| return elf_file.failFile(self.index, "section {s}: unknown compression type {d}", .{
-                self.getString(shdr.name), @backingInt(t),
-            }),
-        }
-        return aw.toOwnedSlice();
+        return decompressAlloc(gpa, data, class32.isSmall(elf_file.getTarget())) catch |err| switch (err) {
+            error.UnknownCompressionType => return elf_file.failFile(
+                self.index,
+                "section {s}: unknown compression type",
+                .{self.getString(shdr.name)},
+            ),
+            else => |e| return e,
+        };
     }
 
     return data;
+}
+
+/// `data`: a section with `SHF_COMPRESSED`. Caller owns the memory.
+fn decompressAlloc(gpa: Allocator, data: []const u8, small: class32.Small) ![]u8 {
+    const chdr = class32.read(elf.Elf64.Chdr, data, small);
+    var compressed_reader: Io.Reader = .fixed(data[class32.size(elf.Elf64.Chdr, small)..]);
+    const size = std.math.cast(usize, chdr.size) orelse return error.Overflow;
+    var aw: Io.Writer.Allocating = try .initCapacity(gpa, size);
+    defer aw.deinit();
+    switch (chdr.type) {
+        .ZLIB => {
+            var decompress: std.compress.flate.Decompress = .init(&compressed_reader, .zlib, &.{});
+            _ = try decompress.reader.streamRemaining(&aw.writer);
+        },
+        .ZSTD => {
+            var decompress: std.compress.zstd.Decompress = .init(&compressed_reader, &.{}, .{});
+            _ = try decompress.reader.streamRemaining(&aw.writer);
+        },
+        else => return error.UnknownCompressionType,
+    }
+    return aw.toOwnedSlice();
 }
 
 fn locals(self: *Object) []Symbol {
@@ -1456,11 +1475,56 @@ fn preadShdrContentsAlloc(self: Object, gpa: Allocator, io: Io, handle: Io.File,
     return Elf.preadAllAlloc(gpa, io, handle, offset + sh_offset, sh_size);
 }
 
-/// Caller owns the memory.
-fn preadRelocsAlloc(self: Object, gpa: Allocator, io: Io, handle: Io.File, shndx: u32) ![]align(1) const elf.Elf64.Rela {
+/// The relocations of section `shndx`, with addends in either case. Caller owns the memory.
+fn preadRelocsAlloc(
+    self: Object,
+    gpa: Allocator,
+    io: Io,
+    diags: *Diags,
+    path: Path,
+    handle: Io.File,
+    shndx: u32,
+    target: *const std.Target,
+) ![]elf.Elf64.Rela {
+    const arch = target.cpu.arch;
+    const small = class32.isSmall(target);
+    const shdr = self.shdrs.items[shndx];
     const raw = try self.preadShdrContentsAlloc(gpa, io, handle, shndx);
-    const num = @divExact(raw.len, @sizeOf(elf.Elf64.Rela));
-    return @as([*]align(1) const elf.Elf64.Rela, @ptrCast(raw.ptr))[0..num];
+    defer gpa.free(raw);
+    if (shdr.type == .RELA) return class32.readAll(elf.Elf64.Rela, gpa, raw, small);
+
+    if (!small or !class32.hasImplicitAddends(arch)) return diags.failParse(
+        path,
+        "section {s} has relocations without addends (SHT_REL), which the target does not use",
+        .{self.getString(shdr.name)},
+    );
+    const patched = self.shdrs.items[shdr.info];
+    var contents = try self.preadShdrContentsAlloc(gpa, io, handle, shdr.info);
+    defer gpa.free(contents);
+    if (patched.flags.shf.COMPRESSED) {
+        const decompressed = decompressAlloc(gpa, contents, small) catch |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            else => |e| return diags.failParse(path, "cannot decompress section {s}: {t}", .{ self.getString(patched.name), e }),
+        };
+        gpa.free(contents);
+        contents = decompressed;
+    }
+
+    const relocs = try gpa.alloc(elf.Elf64.Rela, raw.len / @sizeOf(elf.Elf32.Rel));
+    errdefer gpa.free(relocs);
+    for (relocs, 0..) |*rel, i| {
+        const x = @as(*align(1) const elf.Elf32.Rel, @ptrCast(raw[i * @sizeOf(elf.Elf32.Rel) ..][0..@sizeOf(elf.Elf32.Rel)])).*;
+        rel.* = .{
+            .offset = x.offset,
+            .info = .{ .type = x.info.type, .sym = x.info.sym },
+            .addend = relocation.implicitAddend(arch, x.info.type, contents, x.offset) orelse return diags.failParse(
+                path,
+                "a relocation is outside of section {s}: offset 0x{x}",
+                .{ self.getString(patched.name), x.offset },
+            ),
+        };
+    }
+    return relocs;
 }
 
 const AddAtomArgs = struct {

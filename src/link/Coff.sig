@@ -2099,8 +2099,9 @@ fn initHeaders(
             .number_of_symbols = 0,
             .size_of_optional_header = optional_header_size + data_directories_size,
             .flags = .{
-                // Windows does not load ARM64 programs that cannot move: `flushBaseRelocs`.
-                .RELOCS_STRIPPED = is_image and machine != .ARM64,
+                // Windows does not load ARM64 programs that cannot move, and puts 32-bit DLLs where
+                // there is room: `flushBaseRelocs`.
+                .RELOCS_STRIPPED = is_image and machine != .ARM64 and machine != .I386,
                 .EXECUTABLE_IMAGE = is_image,
                 .DEBUG_STRIPPED = true,
                 .@"32BIT_MACHINE" = magic == .PE32,
@@ -2257,7 +2258,9 @@ fn initHeaders(
 
     if (!is_image) {
         // TODO: These two nodes could be inside one movable node?
+        const has_features = machine == .I386;
         coff.symbol_table.ni = try coff_parent_ni.addHeaderChildAfter(gpa, &coff.mf, .wrap(section_table_ni), .{
+            .size = if (has_features) std.coff.Symbol.sizeOf() else 0,
             .alignment = .@"2",
             .moved = true,
         });
@@ -2269,6 +2272,18 @@ fn initHeaders(
         });
         coff.nodes.appendAssumeCapacity(.string_table);
         coff.targetStore(coff.symbolTableStringLenPtr(), @sizeOf(u32));
+
+        if (has_features) {
+            // Bit 0: every handler of exceptions is listed in `.sxdata`. This code has none.
+            // Without it the linkers of Windows refuse the object in images with /SAFESEH.
+            const entry = coff.symbolTableEntryStoragePtr(0);
+            entry.* = @splat(0);
+            @memcpy(entry[0..8], "@feat.00");
+            std.mem.writeInt(u32, entry[8..12], 1, .little);
+            std.mem.writeInt(i16, entry[12..14], @backingInt(std.coff.SectionNumber.ABSOLUTE), .little);
+            entry[16] = @backingInt(std.coff.StorageClass.STATIC);
+            coff.targetStore(&coff.headerPtr().number_of_symbols, 1);
+        }
     }
 
     try coff.symbols.ensureTotalCapacity(gpa, Symbol.Index.known_count);
@@ -6197,7 +6212,7 @@ pub fn flush(
 
     if (coff.isImage()) try coff.flushUnwind();
 
-    if (coff.isImage() and coff.targetLoad(&coff.headerPtr().machine) == .ARM64)
+    if (coff.isImage() and !coff.targetLoad(&coff.headerPtr().flags).RELOCS_STRIPPED)
         coff.flushBaseRelocs() catch |err| switch (err) {
             else => |e| return e,
             error.MappedFileIo => return comp.link_diags.fail(
@@ -6598,10 +6613,12 @@ fn flushBaseRelocs(coff: *Coff) !void {
     const gpa = coff.base.comp.gpa;
     const si = try coff.baseRelocSection();
 
+    const machine = coff.targetLoad(&coff.headerPtr().machine);
     var rvas: std.ArrayList(u32) = .empty;
     defer rvas.deinit(gpa);
     for (coff.relocs.items) |*reloc| {
-        if (reloc.flags.free or reloc.type.ARM64 != .ADDR64) continue;
+        if (reloc.flags.free) continue;
+        if (if (machine == .I386) reloc.type.I386 != .DIR32 else reloc.type.ARM64 != .ADDR64) continue;
         const loc = reloc.loc.get(coff);
         if (loc.ni == .none or reloc.target.get(coff).ni == .none) continue;
         try rvas.append(gpa, @intCast(loc.rva + reloc.offset));
@@ -6635,7 +6652,7 @@ fn flushBaseRelocs(coff: *Coff) !void {
         for (rvas.items[start..end], 0..) |rva, i| std.mem.writeInt(
             u16,
             bytes[at + @sizeOf(Block) + i * @sizeOf(Entry) ..][0..2],
-            @bitCast(Entry{ .offset = @intCast(rva - page), .type = .DIR64 }),
+            @bitCast(Entry{ .offset = @intCast(rva - page), .type = if (machine == .I386) .HIGHLOW else .DIR64 }),
             .little,
         );
         at += block_size;
@@ -8303,7 +8320,7 @@ fn updateExportInner(
     prev_alias_sym.setExtra(.{ .next_alias_si = export_si });
 
     if (coff.image) |image| if (coff.base.comp.config.dll_export_fns and @"export".opts.visibility != .hidden)
-        try image.addExport(name, switch (@"export".exported) {
+        try image.addExport(name, symbol_name, switch (@"export".exported) {
             .nav => |nav| ip.isFunctionType(ip.getNav(nav).resolved.?.type),
             .uav => |uav| ip.isFunctionType(ip.typeOf(uav)),
         });
