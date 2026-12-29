@@ -833,16 +833,21 @@ pub const String = enum(u32) {
 pub const Section = struct {
     si: Symbol.Index,
     relocation_table_ni: MappedFile.Node.Index.Optional,
+    /// Without the record that holds the number when it does not fit in the section's header.
+    relocation_count: u32,
 
-    pub const RelocationIndex = enum(u16) {
+    /// From this number of relocations on, the first record of the table holds the number.
+    pub const relocation_overflow = 0xffff;
+
+    pub const RelocationIndex = enum(u32) {
         none,
         _,
 
-        pub fn wrap(i: ?u16) RelocationIndex {
+        pub fn wrap(i: ?u32) RelocationIndex {
             return @fromBackingInt(@intCast((i orelse return .none) + 1));
         }
 
-        pub fn unwrap(sri: RelocationIndex) ?u16 {
+        pub fn unwrap(sri: RelocationIndex) ?u32 {
             return switch (sri) {
                 .none => null,
                 _ => @backingInt(sri) - 1,
@@ -855,8 +860,10 @@ pub const Section = struct {
             sn: Symbol.SectionNumber,
         ) ?*align(2) std.coff.Relocation {
             if (sri == .none) return null;
-            const table_slice = sn.section(coff).relocation_table_ni.unwrap().?.slice(&coff.mf);
-            return @ptrCast(@alignCast(&table_slice[@as(u32, sri.unwrap().?) * std.coff.Relocation.sizeOf()]));
+            const section = sn.section(coff);
+            const table_slice = section.relocation_table_ni.unwrap().?.slice(&coff.mf);
+            const record = sri.unwrap().? + @intFromBool(section.relocation_count >= relocation_overflow);
+            return @ptrCast(@alignCast(&table_slice[@as(usize, record) * std.coff.Relocation.sizeOf()]));
         }
     };
 };
@@ -1167,11 +1174,6 @@ pub const Reloc = extern struct {
     offset: u64,
     addend: i64,
     type: Reloc.Type,
-    sri: Section.RelocationIndex,
-    prev: Reloc.Index,
-    next: Reloc.Index,
-    loc: Symbol.Index,
-    target: Symbol.Index,
     flags: bitpack struct(u8) {
         /// Indicates the addend is not known and should be recovered from the location itself.
         /// COFF relocation tables don't encode the addend, only the location.
@@ -1182,6 +1184,11 @@ pub const Reloc = extern struct {
         free: bool,
         _: u6 = 0,
     },
+    sri: Section.RelocationIndex,
+    prev: Reloc.Index,
+    next: Reloc.Index,
+    loc: Symbol.Index,
+    target: Symbol.Index,
 
     pub const Type = extern union {
         AMD64: std.coff.IMAGE.REL.AMD64,
@@ -3059,7 +3066,16 @@ pub fn navSymbol(coff: *Coff, nav_index: InternPool.Nav.Index) link.Error!link.F
     const zcu = coff.base.comp.zcu.?;
     const ip = &zcu.intern_pool;
     const nav = ip.getNav(nav_index);
-    if (nav.getExtern(ip)) |@"extern"| return @bitCast(try coff.globalSymbol(.{
+    if (nav.getExtern(ip)) |@"extern"| if (@"extern".is_dll_import and !coff.isImage()) {
+        // In an object file the slot with the address has a name of its own.
+        const name = try zcu.gpa.print(imp_prefix ++ "{s}", .{@"extern".name.toSlice(ip)});
+        defer zcu.gpa.free(name);
+        return @bitCast(try coff.globalSymbol(.{
+            .name = name,
+            .lib_name = @"extern".lib_name.toSlice(ip),
+            .type = .data,
+        }));
+    } else return @bitCast(try coff.globalSymbol(.{
         .name = @"extern".name.toSlice(ip),
         .lib_name = @"extern".lib_name.toSlice(ip),
         // TODO: Threadlocal as well?
@@ -3293,7 +3309,7 @@ fn flushSymbolTableEntry(coff: *Coff, index: u32) !void {
                 };
             } else blk: switch (coff.getNode(sym.ni.unwrap().?)) {
                 .image_section => .{
-                    try coff.getOrPutSymbolName(.{ .slice = &sym.section_number.header(coff).name }),
+                    try coff.getOrPutSymbolName(.{ .string = sym.section_number.name(coff) }),
                     1,
                     .NULL,
                 },
@@ -3521,6 +3537,7 @@ fn addSection(coff: *Coff, name: String, flags: std.coff.SectionHeader.Flags) !S
     coff.section_table.putAssumeCapacity(name, .{
         .si = si,
         .relocation_table_ni = .none,
+        .relocation_count = 0,
     });
     coff.nodes.appendAssumeCapacity(.{ .image_section = si });
     const section_table = coff.sectionTableSlice();
@@ -3569,7 +3586,17 @@ fn addSection(coff: *Coff, name: String, flags: std.coff.SectionHeader.Flags) !S
             ),
         }
     } else {
-        (try coff.getOrPutSymbolName(.{ .string = name })).store(coff, &section.name);
+        const symbol_name = try coff.getOrPutSymbolName(.{ .string = name });
+        // The file may have moved in memory.
+        const field = &coff.sectionTableSlice()[section_index].name;
+        switch (symbol_name) {
+            .short => |short| field.* = short,
+            .long => |offset| {
+                field.* = @splat(0);
+                _ = std.mem.print(field, "/{d}", .{@backingInt(offset)}) catch
+                    return coff.base.comp.link_diags.fail("too many symbol names before section '{s}'", .{name.toSlice(coff)});
+            },
+        }
         try coff.pendingSymbolTableEntry(si);
     }
 
@@ -3613,7 +3640,8 @@ const ObjectSectionAttributes = bitpack struct {
             .MEM_NOT_CACHED = attr.nocache,
             .MEM_DISCARDABLE = attr.discard,
             .LNK_REMOVE = attr.remove,
-            .CNT_INITIALIZED_DATA = attr.uninitialized,
+            .CNT_CODE = attr.execute,
+            .CNT_INITIALIZED_DATA = attr.initialized,
             .CNT_UNINITIALIZED_DATA = attr.uninitialized,
         };
     }
@@ -3912,13 +3940,21 @@ fn addRelocAssumeCapacity(
 
                 const section = loc_sn.section(coff);
                 const header = loc_sn.header(coff);
-                const old_num_relocations = coff.targetLoad(&header.number_of_relocations);
+                const old_num_relocations = section.relocation_count;
                 const new_num_relocations = old_num_relocations + 1;
-                const new_size = @as(u32, new_num_relocations) * std.coff.Relocation.sizeOf();
+                const overflows = new_num_relocations >= Section.relocation_overflow;
+                const new_size = @as(u64, new_num_relocations + @intFromBool(overflows)) * std.coff.Relocation.sizeOf();
+                section.relocation_count = new_num_relocations;
 
-                coff.targetStore(&header.number_of_relocations, new_num_relocations);
+                const header_number: u16 = @intCast(@min(new_num_relocations, Section.relocation_overflow));
+                coff.targetStore(&header.number_of_relocations, header_number);
+                if (overflows) {
+                    var header_flags = coff.targetLoad(&header.flags);
+                    header_flags.LNK_NRELOC_OVFL = true;
+                    coff.targetStore(&header.flags, header_flags);
+                }
                 if (coff.symbolTableSectionAuxEntryPtr(loc_sn.symbol(coff).sti(coff))) |aux_ptr|
-                    coff.targetStore(&aux_ptr.number_of_relocations, new_num_relocations);
+                    coff.targetStore(&aux_ptr.number_of_relocations, header_number);
 
                 if (section.relocation_table_ni.unwrap()) |relocation_table_ni| {
                     try relocation_table_ni.resizeLeaf(gpa, &coff.mf, new_size);
@@ -3930,6 +3966,17 @@ fn addRelocAssumeCapacity(
                         .resized = true,
                     }));
                     coff.nodes.appendAssumeCapacity(.{ .relocation_table = loc_sn });
+                }
+                if (overflows) {
+                    const record_size = std.coff.Relocation.sizeOf();
+                    const table = section.relocation_table_ni.unwrap().?.slice(&coff.mf);
+                    if (new_num_relocations == Section.relocation_overflow) {
+                        const old_len = @as(usize, old_num_relocations) * record_size;
+                        @memmove(table[record_size..][0..old_len], table[0..old_len]);
+                        @memset(table[0..record_size], 0);
+                    }
+                    // This record counts itself.
+                    std.mem.writeInt(u32, table[0..4], new_num_relocations + 1, coff.targetEndian());
                 }
 
                 // TODO: These need to allocate from a free list, once deleting relocs from the table is supported
