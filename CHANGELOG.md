@@ -15,6 +15,9 @@ Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both
   covers atomics, integers up to 128 bits and thread-local variables.
 
 ### Fixed
+- On Windows the compiler could stop with `INVALID_PARAMETER`, about once in 1000
+  compilations, when several ran at once. Windows returns it for a valid call that opens
+  a cache file. `std.Io` now repeats the call.
 - Byte swaps of odd-sized integers used a shift amount of the wrong type inside the
   compiler, which a compiler built with checks rejected.
 - The aarch64 backend (SB0) accepts asm inputs that share an output's register
