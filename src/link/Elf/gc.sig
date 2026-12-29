@@ -13,9 +13,9 @@ pub fn gcAtoms(elf_file: *Elf) !void {
 
 /// The `.ARM.exidx` section of a section with code. Nothing refers to it: it lives as long as the
 /// code, and the unwind information and personality routines that it names live with it.
-const UnwindTables = std.array_hash_map.Auto(Elf.Ref, *Atom);
+pub const UnwindTables = std.array_hash_map.Auto(Elf.Ref, *Atom);
 
-fn collectUnwindTables(gpa: Allocator, tables: *UnwindTables, elf_file: *Elf) !void {
+pub fn collectUnwindTables(gpa: Allocator, tables: *UnwindTables, elf_file: *Elf) !void {
     for (elf_file.objects.items) |index| {
         const object = elf_file.file(index).?.object;
         for (object.atoms_indexes.items) |atom_index| {

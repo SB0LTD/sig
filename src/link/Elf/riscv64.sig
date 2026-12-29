@@ -1,7 +1,7 @@
 //! RISC-V parts of the ELF linker that are not in `Atom.sig`: `R_RISCV_ALIGN`, relocations of
 //! hand-written and compressed code, and procedure linkage tables.
 
-pub const Scan = enum { unknown, none, absolute, pc_relative, got, plt, initial_exec, general_dynamic };
+pub const Scan = enum { unknown, none, absolute, pc_relative, got, plt, initial_exec, general_dynamic, descriptor };
 
 pub fn scan(r_type: elf.R_RISCV) Scan {
     return switch (r_type) {
@@ -12,6 +12,9 @@ pub fn scan(r_type: elf.R_RISCV) Scan {
         .GOT32_PCREL => .got,
         .TLS_GOT_HI20 => .initial_exec,
         .TLS_GD_HI20 => .general_dynamic,
+        .TLSDESC_HI20 => .descriptor,
+        // They name the instruction with `TLSDESC_HI20`.
+        .TLSDESC_LOAD_LO12, .TLSDESC_ADD_LO12, .TLSDESC_CALL => .none,
         .ADD8,
         .ADD16,
         .ADD64,
@@ -37,7 +40,7 @@ pub const Values = struct {
     got_relative: i64,
 };
 
-/// Applies a relocation for which `scan` does not return `unknown`.
+/// Applies a relocation for which `scan` does not return `unknown`, except for `TLSDESC`.
 pub fn apply(r_type: elf.R_RISCV, v: Values, code: []u8) error{ Overflow, UnexpectedRemainder }!void {
     switch (r_type) {
         .RELAX, .ALIGN => {},
@@ -83,6 +86,29 @@ pub fn apply(r_type: elf.R_RISCV, v: Values, code: []u8) error{ Overflow, Unexpe
     }
 }
 
+/// The four instructions that get the address of a thread-local variable from its descriptor.
+/// `disp`: the distance from the first one to the descriptor.
+pub fn applyDescriptor(r_type: elf.R_RISCV, disp: i64, code: *[4]u8) error{Overflow}!void {
+    const value = try hiLo(disp);
+    switch (r_type) {
+        .TLSDESC_HI20 => util.writeInstU(code, value),
+        .TLSDESC_LOAD_LO12, .TLSDESC_ADD_LO12 => util.writeInstI(code, value),
+        .TLSDESC_CALL => {},
+        else => unreachable,
+    }
+}
+
+/// The same instructions when the variable has a fixed distance from the thread pointer.
+pub fn relaxDescriptor(r_type: elf.R_RISCV, tp_relative: i64, code: *[4]u8) error{Overflow}!void {
+    const value = try hiLo(tp_relative);
+    mem.writeInt(u32, code, switch (r_type) {
+        .TLSDESC_HI20, .TLSDESC_LOAD_LO12 => nop,
+        .TLSDESC_ADD_LO12 => uType(0x37, a0, value), // lui a0, %tprel_hi(x)
+        .TLSDESC_CALL => iType(0x13, 0, a0, a0, value), // addi a0, a0, %tprel_lo(x)
+        else => unreachable,
+    }, .little);
+}
+
 fn cast(comptime T: type, value: i64) error{Overflow}!T {
     return math.cast(T, value) orelse error.Overflow;
 }
@@ -106,7 +132,7 @@ fn bit(value: u12, comptime from: u4, comptime to: u4) u16 {
 /// Whether the relocation starts an address that a `PCREL_LO12` relocation refers to.
 pub fn isHi20(r_type: elf.R_RISCV) bool {
     return switch (r_type) {
-        .PCREL_HI20, .GOT_HI20, .TLS_GOT_HI20, .TLS_GD_HI20 => true,
+        .PCREL_HI20, .GOT_HI20, .TLS_GOT_HI20, .TLS_GD_HI20, .TLSDESC_HI20 => true,
         else => false,
     };
 }
@@ -239,6 +265,7 @@ const t0 = 5;
 const t1 = 6;
 const t2 = 7;
 const t3 = 28;
+const a0 = 10;
 
 fn uType(opcode: u32, rd: u32, hi_lo: u32) u32 {
     return ((hi_lo +% 0x800) & 0xfffff000) | (rd << 7) | opcode;
@@ -317,6 +344,15 @@ test "branches" {
     try apply(.RVC_BRANCH, .{ .absolute = 0, .relative = 4, .got_relative = 0 }, &code);
     try expectEqual(@as(u16, 0xc011), mem.readInt(u16, code[0..2], .little));
     try std.testing.expectError(error.Overflow, apply(.RVC_BRANCH, .{ .absolute = 0, .relative = 512, .got_relative = 0 }, &code));
+}
+
+test "descriptor" {
+    var code: [4]u8 = undefined;
+    try relaxDescriptor(.TLSDESC_ADD_LO12, 0x1804, &code);
+    // lui a0, 0x2; addi a0, a0, -0x7fc
+    try std.testing.expectEqual(@as(u32, 0x00002537), mem.readInt(u32, &code, .little));
+    try relaxDescriptor(.TLSDESC_CALL, 0x1804, &code);
+    try std.testing.expectEqual(@as(u32, 0x80450513), mem.readInt(u32, &code, .little));
 }
 
 test "plt" {

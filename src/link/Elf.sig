@@ -882,6 +882,8 @@ fn flushInner(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id) !void {
         else => |e| return e,
     };
 
+    if (comp.config.icf != .none) try icf.run(self);
+
     try self.addCommentString();
     if (self.scriptSections()) |script| try script.checkDiscarded(self);
     try self.finalizeMergeSections();
@@ -4897,6 +4899,7 @@ test {
     _ = @import("Elf/aarch64_relocs.sig");
     _ = @import("Elf/arm.sig");
     _ = @import("Elf/class32.sig");
+    _ = @import("Elf/icf.sig");
     _ = @import("Elf/ScriptFiles.sig");
     _ = @import("Elf/glob.sig");
     _ = @import("Elf/x86.sig");
@@ -4907,6 +4910,7 @@ const finish = @import("Elf/finish.sig");
 const ScriptLayout = @import("Elf/ScriptLayout.sig");
 pub const ScriptFiles = @import("Elf/ScriptFiles.sig");
 const gc = @import("Elf/gc.sig");
+const icf = @import("Elf/icf.sig");
 const musl = @import("../libs/musl.sig");
 const link = @import("../link.sig");
 const relocatable = @import("Elf/relocatable.sig");

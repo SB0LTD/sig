@@ -442,6 +442,9 @@ pub const Flags = bitpack struct {
     /// Whether the linker script gives the symbol a value that is not an address of the image.
     is_absolute: bool = false,
 
+    /// Whether the code of the symbol was replaced by an identical copy.
+    folded: bool = false,
+
     /// ZigObject specific flags
     /// Whether the symbol has a trampoline.
     has_trampoline: bool = false,
