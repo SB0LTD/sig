@@ -77,7 +77,7 @@ pub fn emit(
         };
         try elf.addAtomReloc(atom, start + 8 * @as(u64, r.at), sym, r.addend, .{ .BPF = switch (r.kind) {
             .lddw => .@"64_64",
-            .call => .@"64_32",
+            .call => link.File.Elf2.sbf_call,
         } });
     }
 }

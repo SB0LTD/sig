@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const Air = @import("../Air.sig");
+const Compilation = @import("../Compilation.sig");
 const Zcu = @import("../Zcu.sig");
 const InternPool = @import("../InternPool.sig");
 const link = @import("../link.sig");
@@ -122,10 +123,12 @@ pub fn legalizeFeatures(_: *const std.Target) *const Air.Legalize.Features {
 }
 
 /// Why there can be no code for this target at all, or null.
-fn unsupported(target: *const std.Target) ?[]const u8 {
+fn unsupported(target: *const std.Target, config: *const Compilation.Config) ?[]const u8 {
     if (!Zcu.have_optimizer) return "this compiler was built without its optimizer";
     if (target.cpu.arch != .bpfel or target.os.tag != .solana)
         return "without LLVM only programs for Solana (sbf-solana-solana) can be built; eBPF for a kernel needs -fllvm";
+    if (config.output_mode == .Obj or (config.output_mode == .Lib and config.link_mode == .static))
+        return "without LLVM only whole Solana programs can be built (sig build-lib -dynamic), no object files or static libraries";
     // The linker marks every program as version 3, and no older one has the same instructions.
     if (!std.mem.eql(u8, target.cpu.model.name, "sbpfv3"))
         return "without LLVM only version 3 of sBPF is supported (-mcpu=sbpfv3)";
@@ -142,7 +145,7 @@ pub fn generate(
     const zcu = pt.zcu;
     const nav = zcu.funcInfo(func_index).owner_nav;
     const mod = zcu.navFileScope(nav).mod.?;
-    if (unsupported(&mod.resolved_target.result)) |x| return zcu.codegenFail(nav, "{s}", .{x});
+    if (unsupported(&mod.resolved_target.result, &zcu.comp.config)) |x| return zcu.codegenFail(nav, "{s}", .{x});
     if (!Zcu.have_optimizer) unreachable; // said above
     const opt = @import("bpf/opt.sig");
     if (try opt.generate(pt, func_index, air, liveness.*.?)) |mir| return mir;
