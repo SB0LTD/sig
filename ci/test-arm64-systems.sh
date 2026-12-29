@@ -7,7 +7,8 @@ set -euo pipefail
 if [[ "${1:-}" == run && $# == 2 ]]; then
   cd "$2"
   status=0 count=0
-  for file in *.test*; do
+  for file in *.test *.test.exe; do
+    [[ -f "$file" ]] || continue
     chmod +x "$file"
     code=0
     "./$file" >"$file.log" 2>&1 || code=$?
@@ -36,9 +37,12 @@ one() {
   local name="$test-$mode-$optimizer" suffix=""
   [[ $system != windows ]] || suffix=.exe
   local file="$DEST/$system/$name.test$suffix" cache="$DEST/cache-$system-$name"
+  # Debug information changes where arguments are kept: one test has it, the large one does not.
+  local strip=()
+  [[ $test != behavior ]] || strip=(-fstrip)
   mkdir -p "$DEST/$system"
   SIG_OPTIMIZER="$optimizer" "$SIG" test "test/$test.sig" --test-no-exec -target "aarch64-$system" "-O$mode" \
-    -fno-llvm -fno-lld -fstrip --Sig-lib-dir lib --cache-dir "$cache" "-femit-bin=$file" >"$cache.log" 2>&1 || {
+    -fno-llvm -fno-lld ${strip[@]+"${strip[@]}"} --Sig-lib-dir lib --cache-dir "$cache" "-femit-bin=$file" >"$cache.log" 2>&1 || {
     echo "$system $name does not compile:" >&2
     rm -f "$file"
     grep -aE 'error|panic|note:' "$cache.log" | cut -c1-300 | head -30 >&2 || tail -20 "$cache.log" >&2

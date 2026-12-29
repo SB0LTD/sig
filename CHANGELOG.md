@@ -26,6 +26,8 @@ Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both
 - With `-fno-lld`, `-femit-bin=DIR/program.exe` failed for Windows: the import library's path had `DIR` twice.
 - Current macOS versions did not start programs built without LLVM ("vm address out of order"): the
   linker listed the segments in another order than their addresses.
+- Without LLVM and LLD on macOS, a variable that only holds a pointer to another one started as null, and
+  variables aligned to more than 16 bytes could miss their alignment.
 - With `-fno-lld`, large Windows programs could reserve so much address space that Windows refused to
   start them.
 - With `-fno-lld`, thread local variables of Windows programs could miss their alignment, and every
@@ -54,6 +56,8 @@ Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both
 - ARM64 without LLVM, wrong results: shifts of 65 to 128 bit integers, `@abs` of them
   and `@errorName` could give both halves of the result the same register when registers
   ran out, and `@mod` of `f80` and `f128` with operands of different signs was wrong.
+- ARM64 without LLVM, programs with debug information: a struct of floats passed as an argument, such as
+  `{ f64, f64 }`, had wrong values after the first.
 - ARM64 without LLVM, compiler crashes and refusals: checked addition of integers above
   128 bits, `f128` in an array argument, tuples of one 16-byte union, comparing optional
   errors and `?void`, `switch` on a pointer or on the smallest `i64`, unions without

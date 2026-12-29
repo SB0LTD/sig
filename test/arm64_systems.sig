@@ -6,12 +6,16 @@ const expectEqual = std.testing.expectEqual;
 threadlocal var set: u64 = 7;
 threadlocal var aligned: [100]u8 align(64) = @splat(3);
 threadlocal var zeroed: u32 = 0;
+threadlocal var pointer: *u32 = &pointed[1];
+var pointed: [2]u32 = .{ 40, 50 };
 var total: std.atomic.Value(u64) = .init(0);
 
 fn add(i: u64) void {
     set += i;
     zeroed += 1;
     aligned[99] += 1;
+    if (pointer != &pointed[1] or pointer.* != 50) set += 1000;
+    pointer = &pointed[0];
     _ = total.fetchAdd(set * 1000 + zeroed * 10 + aligned[99], .seq_cst);
 }
 
@@ -23,6 +27,21 @@ test "threads and their variables" {
     try expectEqual(7, set);
     try expectEqual(3, aligned[99]);
     try expectEqual(0, @intFromPtr(&aligned) % 64);
+    try expectEqual(&pointed[1], pointer);
+}
+
+const Wide = struct { x: u64 align(64) };
+var wide: [3]Wide = .{ .{ .x = 1 }, .{ .x = 2 }, .{ .x = 3 } };
+var byte: u8 = 4;
+var wide_after_byte: Wide = .{ .x = 5 };
+var to_first: *Wide = &wide[0];
+var to_last: *Wide = &wide[2];
+test "globals: alignment and pointers" {
+    try expectEqual(4, byte);
+    try expectEqual(0, @intFromPtr(&wide_after_byte) % 64);
+    try expectEqual(0, @intFromPtr(&wide) % 64);
+    try expectEqual(1, to_first.x);
+    try expectEqual(3, to_last.x);
 }
 
 noinline fn deep(n: usize, x: u8) usize {
@@ -38,7 +57,7 @@ noinline fn far(x: u8) usize {
     return frame[0] + @intFromPtr(&frame) % 64;
 }
 noinline fn fill(frame: []u8, x: u8) void {
-    for (frame, 0..) |*byte, i| byte.* = x +% @as(u8, @truncate(i));
+    for (frame, 0..) |*b, i| b.* = x +% @as(u8, @truncate(i));
 }
 /// Without assembly, so that the optimizer compiles it.
 noinline fn pages(comptime count: usize, x: u8) usize {

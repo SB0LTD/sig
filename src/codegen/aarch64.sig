@@ -316,6 +316,9 @@ pub fn generate(
                 var part_it = passed_vi.parts(&isel);
                 const first_passed_part_vi = part_it.next().?;
                 const hint_ra = first_passed_part_vi.hint(&isel).?;
+                // Vector registers are saved 16 bytes apart: the parts of a smaller element size
+                // are not next to each other there, as they are in memory.
+                if (hint_ra.isVector() and part_it.next() != null and first_passed_part_vi.size(&isel) != 16) continue;
                 passed_vi.setParent(&isel, .{ .stack_slot = if (hint_ra.isVector())
                     vr_top.withOffset(@as(i8, -16) * (@backingInt(saved_vra_end) - @backingInt(hint_ra)))
                 else
