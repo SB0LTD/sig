@@ -7,9 +7,17 @@ pub const encoding = @import("loongarch/encoding.sig");
 test {
     _ = bits;
     _ = Disassemble;
+    if (Zcu.have_optimizer) _ = @import("loongarch/asm.sig");
 }
 
-pub fn legalizeFeatures(_: *const std.Target) ?*const Air.Legalize.Features {
+/// In a compiler with the optimizer all code for 64 bits goes through it (loongarch/opt.sig). The
+/// rest of this file serves 32 bits and the bootstrap compiler.
+pub fn optimizes(target: *const std.Target) bool {
+    return Zcu.have_optimizer and target.cpu.arch == .loongarch64;
+}
+
+pub fn legalizeFeatures(target: *const std.Target) ?*const Air.Legalize.Features {
+    if (Zcu.have_optimizer) if (optimizes(target)) return &@import("opt.sig").legalize;
     return comptime &.initMany(&.{
         .expand_bit_cast_safe,
         .expand_int_cast_safe,
@@ -30,8 +38,21 @@ pub fn legalizeFeatures(_: *const std.Target) ?*const Air.Legalize.Features {
     });
 }
 
+/// Code made from a type.
+pub fn generateLazy(
+    lf: *link.File,
+    pt: Zcu.PerThread,
+    lazy_sym: link.File.LazySymbol,
+    atom_index: link.File.AtomId,
+    w: *std.Io.Writer,
+    _: link.File.DebugInfoOutput,
+) link.EmitError!void {
+    if (Zcu.have_optimizer) if (optimizes(pt.zcu.getTarget())) return @import("loongarch/opt.sig").generateLazy(lf, pt, lazy_sym, atom_index, w);
+    return pt.zcu.codegenFailType(lazy_sym.ty, "LoongArch without the optimizer: no functions made from types", .{});
+}
+
 pub fn generate(
-    _: *link.File,
+    lf: *link.File,
     pt: Zcu.PerThread,
     func_index: InternPool.Index,
     air: *const Air,
@@ -41,6 +62,18 @@ pub fn generate(
     const gpa = zcu.gpa;
     const ip = &zcu.intern_pool;
     const func = zcu.funcInfo(func_index);
+    const mod = zcu.navFileScope(func.owner_nav).mod.?;
+    if (Zcu.have_optimizer) if (optimizes(&mod.resolved_target.result)) return .{
+        .prologue = &.{},
+        .body = &.{},
+        .epilogue = &.{},
+        .nav_relocs = &.{},
+        .uav_relocs = &.{},
+        .lazy_relocs = &.{},
+        .global_relocs = &.{},
+        .internal_relocs = &.{},
+        .code = try @import("loongarch/opt.sig").generate(lf, pt, func_index, air, liveness),
+    };
     const func_zir = func.zir_body_inst.resolveFull(ip).?;
     const file = zcu.fileByIndex(func_zir.file);
     const named_params_len = file.zir.?.getParamBody(func_zir.inst).len;
@@ -48,7 +81,6 @@ pub fn generate(
     assert(liveness.* == null);
 
     // Initialize ISel
-    const mod = zcu.navFileScope(func.owner_nav).mod.?;
     var isel: Select = .{
         .pt = pt,
         .target = &mod.resolved_target.result,

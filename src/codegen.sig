@@ -99,7 +99,8 @@ pub fn wantsLiveness(pt: Zcu.PerThread, nav_index: InternPool.Nav.Index) bool {
     const target = &zcu.navFileScope(nav_index).mod.?.resolved_target.result;
     return switch (std.sig.compilerBackend(target, zcu.comp.config.use_llvm)) {
         else => true,
-        .stage2_aarch64, .stage2_loongarch => false,
+        .stage2_aarch64 => false,
+        .stage2_loongarch => @import("codegen/loongarch.sig").optimizes(target),
     };
 }
 
@@ -241,7 +242,7 @@ pub fn generateLazyFunction(
         zcu.getTarget();
     switch (std.sig.compilerBackend(target, zcu.comp.config.use_llvm)) {
         else => unreachable,
-        inline .stage2_riscv64, .stage2_x86_64 => |backend| {
+        inline .stage2_loongarch, .stage2_riscv64, .stage2_x86_64 => |backend| {
             dev.check(devFeatureForBackend(backend));
             return importBackend(backend).generateLazy(lf, pt, lazy_sym, atom_id, w, debug_output);
         },
