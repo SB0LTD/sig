@@ -585,7 +585,10 @@ pub fn parse(
                             return diags.failParse(path, "relocation entries not sorted by offset", .{});
                         prev_offset = offset;
 
-                        const sym = &ss.symbol_table.items[index];
+                        // The index of a type is no symbol's.
+                        if (tag != .type_index_leb and index >= ss.symbol_table.items.len)
+                            return diags.failParse(path, "relocation of symbol {d}, which does not exist", .{index});
+                        const sym: @TypeOf(&ss.symbol_table.items[0]) = if (tag == .type_index_leb) undefined else &ss.symbol_table.items[index];
 
                         // Where code and sections end up is known only after both are written, and
                         // only custom sections are written later than that.
