@@ -109,6 +109,13 @@ grep -qFx -- "-Msig_cxx=$TMP/zpm/src/cxx/cxx.sig" "$windows_args" || {
   echo "Windows release has no C++ front end" >&2
   exit 1
 }
+# What the two import, in front of the module as `--dep`.
+for pair in "-Msig_asm=$TMP/zpm/src/assembler/assembler.sig|opt=sig_opt" "-Msig_cxx=$TMP/zpm/src/cxx/cxx.sig|assembler=sig_asm"; do
+  grep -B1 -Fx -- "${pair%|*}" "$windows_args" | grep -qFx -- "${pair#*|}" || {
+    echo "Windows release: a module is missing its import ${pair#*|}" >&2
+    exit 1
+  }
+done
 for flag in -lole32 -luuid -lversion -ladvapi32 -lshell32 -luser32 -lws2_32; do
   grep -qFx -- "$flag" "$windows_args" || {
     echo "Windows release is missing $flag" >&2

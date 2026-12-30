@@ -209,8 +209,8 @@ cd "$ROOT"
   "-Msig_opt=$ZPM_DIR/src/opt/opt.sig" \
   "-Msig_archive=$ZPM_DIR/src/archive/archive.sig" \
   "-Msig_pdb=$ZPM_DIR/src/pdb/pdb.sig" \
-  "-Msig_asm=$ZPM_DIR/src/assembler/assembler.sig" \
-  --dep opt=sig_opt "-Msig_cxx=$ZPM_DIR/src/cxx/cxx.sig" \
+  --dep opt=sig_opt "-Msig_asm=$ZPM_DIR/src/assembler/assembler.sig" \
+  --dep opt=sig_opt --dep assembler=sig_asm "-Msig_cxx=$ZPM_DIR/src/cxx/cxx.sig" \
   "-Mstd=$ROOT/lib/std/std.sig" \
   --name sig \
   --cache-dir "$CACHE/compiler" \
