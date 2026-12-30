@@ -104,7 +104,7 @@ const Text = struct {
     }
 
     /// The end of the function. `m.imm` 2: it goes on at the address in `m.a`, with the caller's stack.
-    fn leave(t: *Text, m: as.M) Error!void {
+    fn leave(t: *Text, m: emit.M) Error!void {
         var i: u32 = 0;
         for (0..16) |n| if ((t.saved_sse >> @intCast(n)) & 1 != 0) {
             try t.p("\tmovups {d}(%rbp), %xmm{d}\n", .{ t.vectorAt(i), n });
