@@ -338,6 +338,8 @@ fn bitCastWrapper128(x: f128) u128 {
     return @as(u128, @bitCast(x));
 }
 test "bitcast nan float does not modify signaling bit" {
+    // Its registers for floats have 80 bits, and a number of 32 or 64 bits that goes there becomes quiet.
+    if (builtin.cpu.arch == .m68k) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_llvm and builtin.cpu.arch.isPowerpc()) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_c) return error.SkipZigTest;
