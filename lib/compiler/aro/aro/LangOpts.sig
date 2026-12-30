@@ -166,6 +166,10 @@ has_char8_t_override: ?bool = null,
 /// Whether to allow GNU-style inline assembly
 gnu_asm: bool = true,
 
+/// The source is assembly: a line that starts with `#` and no directive is a comment, and `#` in a
+/// macro stands for itself where no parameter follows.
+asm_source: bool = false,
+
 /// Preserve comments when preprocessing
 preserve_comments: bool = false,
 /// Preserve comments in macros when preprocessing

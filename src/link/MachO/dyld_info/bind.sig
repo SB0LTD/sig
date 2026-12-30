@@ -51,7 +51,7 @@ pub const Bind = struct {
                 const seg_id = macho_file.sections.items(.segment_id)[atom.out_n_sect];
                 const seg = macho_file.segments.items[seg_id];
                 for (relocs) |rel| {
-                    if (rel.type != .unsigned or rel.meta.length != 3 or rel.tag != .@"extern") continue;
+                    if (!rel.isPointer() or rel.tag != .@"extern") continue;
                     const rel_offset = rel.offset - atom.off;
                     const addend = rel.addend + rel.getRelocAddend(cpu_arch);
                     const sym = rel.getTargetSymbol(atom.*, macho_file);
@@ -154,115 +154,18 @@ pub const Bind = struct {
     }
 
     fn finalizeSegment(entries: []const Entry, ctx: *MachO, writer: *std.Io.Writer) !void {
-        if (entries.len == 0) return;
+        return finalizeEntries(entries, ctx, writeSymbol, writer);
+    }
 
-        const seg_id = entries[0].segment_id;
-        try setSegmentOffset(seg_id, 0, writer);
+    fn writeSymbol(ctx: *MachO, target: MachO.Ref, writer: *std.Io.Writer) !void {
+        const sym = target.getSymbol(ctx).?;
+        const name = sym.getName(ctx);
+        const flags: u8 = if (sym.weakRef(ctx)) macho.BIND_SYMBOL_FLAGS_WEAK_IMPORT else 0;
+        const ordinal = sym.getBindOrdinal(ctx);
 
-        var offset: u64 = 0;
-        var addend: i64 = 0;
-        var count: usize = 0;
-        var skip: u64 = 0;
-        var target: ?MachO.Ref = null;
-
-        var state: enum {
-            start,
-            bind_single,
-            bind_times_skip,
-        } = .start;
-
-        var i: usize = 0;
-        while (i < entries.len) : (i += 1) {
-            const current = entries[i];
-            if (target == null or !target.?.eql(current.target)) {
-                switch (state) {
-                    .start => {},
-                    .bind_single => try doBind(writer),
-                    .bind_times_skip => try doBindTimesSkip(count, skip, writer),
-                }
-                state = .start;
-                target = current.target;
-
-                const sym = current.target.getSymbol(ctx).?;
-                const name = sym.getName(ctx);
-                const flags: u8 = if (sym.weakRef(ctx)) macho.BIND_SYMBOL_FLAGS_WEAK_IMPORT else 0;
-                const ordinal: i16 = ord: {
-                    if (sym.flags.interposable) break :ord macho.BIND_SPECIAL_DYLIB_FLAT_LOOKUP;
-                    if (sym.flags.import) {
-                        // TODO: if (ctx.options.namespace == .flat) break :ord macho.BIND_SPECIAL_DYLIB_FLAT_LOOKUP;
-                        if (sym.getDylibOrdinal(ctx)) |ord| break :ord @bitCast(ord);
-                    }
-                    if (ctx.undefined_treatment == .dynamic_lookup)
-                        break :ord macho.BIND_SPECIAL_DYLIB_FLAT_LOOKUP;
-                    break :ord macho.BIND_SPECIAL_DYLIB_SELF;
-                };
-
-                try setSymbol(name, flags, writer);
-                try setTypePointer(writer);
-                try setDylibOrdinal(ordinal, writer);
-
-                if (current.addend != addend) {
-                    addend = current.addend;
-                    try setAddend(addend, writer);
-                }
-            }
-
-            log.debug("{x}, {d}, {x}, {x}, {s}", .{ offset, count, skip, addend, @tagName(state) });
-            log.debug("  => {x}", .{current.offset});
-            switch (state) {
-                .start => {
-                    if (current.offset < offset) {
-                        try addAddr(@bitCast(@as(i64, @intCast(current.offset)) - @as(i64, @intCast(offset))), writer);
-                        offset = offset - (offset - current.offset);
-                    } else if (current.offset > offset) {
-                        const delta = current.offset - offset;
-                        try addAddr(delta, writer);
-                        offset += delta;
-                    }
-                    state = .bind_single;
-                    offset += @sizeOf(u64);
-                    count = 1;
-                },
-                .bind_single => {
-                    if (current.offset == offset) {
-                        try doBind(writer);
-                        state = .start;
-                    } else if (current.offset > offset) {
-                        const delta = current.offset - offset;
-                        state = .bind_times_skip;
-                        skip = @as(u64, @intCast(delta));
-                        offset += skip;
-                    } else unreachable;
-                    i -= 1;
-                },
-                .bind_times_skip => {
-                    if (current.offset < offset) {
-                        count -= 1;
-                        if (count == 1) {
-                            try doBindAddAddr(skip, writer);
-                        } else {
-                            try doBindTimesSkip(count, skip, writer);
-                        }
-                        state = .start;
-                        offset = offset - (@sizeOf(u64) + skip);
-                        i -= 2;
-                    } else if (current.offset == offset) {
-                        count += 1;
-                        offset += @sizeOf(u64) + skip;
-                    } else {
-                        try doBindTimesSkip(count, skip, writer);
-                        state = .start;
-                        i -= 1;
-                    }
-                },
-            }
-        }
-
-        switch (state) {
-            .start => unreachable,
-            .bind_single => try doBind(writer),
-            .bind_times_skip => try doBindTimesSkip(count, skip, writer),
-        }
+        try setSymbol(name, flags, writer);
+        try setTypePointer(writer);
+        try setDylibOrdinal(ordinal, writer);
     }
 
     pub fn write(self: Self, writer: *std.Io.Writer) !void {
@@ -305,7 +208,7 @@ pub const WeakBind = struct {
                 const seg_id = macho_file.sections.items(.segment_id)[atom.out_n_sect];
                 const seg = macho_file.segments.items[seg_id];
                 for (relocs) |rel| {
-                    if (rel.type != .unsigned or rel.meta.length != 3 or rel.tag != .@"extern") continue;
+                    if (!rel.isPointer() or rel.tag != .@"extern") continue;
                     const rel_offset = rel.offset - atom.off;
                     const addend = rel.addend + rel.getRelocAddend(cpu_arch);
                     const sym = rel.getTargetSymbol(atom.*, macho_file);
@@ -409,104 +312,14 @@ pub const WeakBind = struct {
     }
 
     fn finalizeSegment(entries: []const Entry, ctx: *MachO, writer: *std.Io.Writer) !void {
-        if (entries.len == 0) return;
+        return finalizeEntries(entries, ctx, writeSymbol, writer);
+    }
 
-        const seg_id = entries[0].segment_id;
-        try setSegmentOffset(seg_id, 0, writer);
-
-        var offset: u64 = 0;
-        var addend: i64 = 0;
-        var count: usize = 0;
-        var skip: u64 = 0;
-        var target: ?MachO.Ref = null;
-
-        var state: enum {
-            start,
-            bind_single,
-            bind_times_skip,
-        } = .start;
-
-        var i: usize = 0;
-        while (i < entries.len) : (i += 1) {
-            const current = entries[i];
-            if (target == null or !target.?.eql(current.target)) {
-                switch (state) {
-                    .start => {},
-                    .bind_single => try doBind(writer),
-                    .bind_times_skip => try doBindTimesSkip(count, skip, writer),
-                }
-                state = .start;
-                target = current.target;
-
-                const sym = current.target.getSymbol(ctx).?;
-                const name = sym.getName(ctx);
-                const flags: u8 = 0; // TODO NON_WEAK_DEFINITION
-
-                try setSymbol(name, flags, writer);
-                try setTypePointer(writer);
-
-                if (current.addend != addend) {
-                    addend = current.addend;
-                    try setAddend(addend, writer);
-                }
-            }
-
-            log.debug("{x}, {d}, {x}, {x}, {s}", .{ offset, count, skip, addend, @tagName(state) });
-            log.debug("  => {x}", .{current.offset});
-            switch (state) {
-                .start => {
-                    if (current.offset < offset) {
-                        try addAddr(@as(u64, @bitCast(@as(i64, @intCast(current.offset)) - @as(i64, @intCast(offset)))), writer);
-                        offset = offset - (offset - current.offset);
-                    } else if (current.offset > offset) {
-                        const delta = current.offset - offset;
-                        try addAddr(delta, writer);
-                        offset += delta;
-                    }
-                    state = .bind_single;
-                    offset += @sizeOf(u64);
-                    count = 1;
-                },
-                .bind_single => {
-                    if (current.offset == offset) {
-                        try doBind(writer);
-                        state = .start;
-                    } else if (current.offset > offset) {
-                        const delta = current.offset - offset;
-                        state = .bind_times_skip;
-                        skip = @intCast(delta);
-                        offset += skip;
-                    } else unreachable;
-                    i -= 1;
-                },
-                .bind_times_skip => {
-                    if (current.offset < offset) {
-                        count -= 1;
-                        if (count == 1) {
-                            try doBindAddAddr(skip, writer);
-                        } else {
-                            try doBindTimesSkip(count, skip, writer);
-                        }
-                        state = .start;
-                        offset = offset - (@sizeOf(u64) + skip);
-                        i -= 2;
-                    } else if (current.offset == offset) {
-                        count += 1;
-                        offset += @sizeOf(u64) + skip;
-                    } else {
-                        try doBindTimesSkip(count, skip, writer);
-                        state = .start;
-                        i -= 1;
-                    }
-                },
-            }
-        }
-
-        switch (state) {
-            .start => unreachable,
-            .bind_single => try doBind(writer),
-            .bind_times_skip => try doBindTimesSkip(count, skip, writer),
-        }
+    fn writeSymbol(ctx: *MachO, target: MachO.Ref, writer: *std.Io.Writer) !void {
+        const sym = target.getSymbol(ctx).?;
+        const flags: u8 = 0; // TODO NON_WEAK_DEFINITION
+        try setSymbol(sym.getName(ctx), flags, writer);
+        try setTypePointer(writer);
     }
 
     pub fn write(self: Self, writer: *std.Io.Writer) !void {
@@ -569,16 +382,7 @@ pub const LazyBind = struct {
             const sym = entry.target.getSymbol(ctx).?;
             const name = sym.getName(ctx);
             const flags: u8 = if (sym.weakRef(ctx)) macho.BIND_SYMBOL_FLAGS_WEAK_IMPORT else 0;
-            const ordinal: i16 = ord: {
-                if (sym.flags.interposable) break :ord macho.BIND_SPECIAL_DYLIB_FLAT_LOOKUP;
-                if (sym.flags.import) {
-                    // TODO: if (ctx.options.namespace == .flat) break :ord macho.BIND_SPECIAL_DYLIB_FLAT_LOOKUP;
-                    if (sym.getDylibOrdinal(ctx)) |ord| break :ord @bitCast(ord);
-                }
-                if (ctx.undefined_treatment == .dynamic_lookup)
-                    break :ord macho.BIND_SPECIAL_DYLIB_FLAT_LOOKUP;
-                break :ord macho.BIND_SPECIAL_DYLIB_SELF;
-            };
+            const ordinal = sym.getBindOrdinal(ctx);
 
             var allocating: std.Io.Writer.Allocating = .fromArrayList(gpa, &self.buffer);
             defer self.buffer = allocating.toArrayList();
@@ -601,6 +405,113 @@ pub const LazyBind = struct {
         try writer.writeAll(self.buffer.items);
     }
 };
+
+/// Binds `entries`, which are all in one segment and sorted by `Entry.lessThan`. `writeSymbol`
+/// emits the opcodes that select a symbol.
+fn finalizeEntries(
+    entries: []const Entry,
+    ctx: anytype,
+    comptime writeSymbol: anytype,
+    writer: *std.Io.Writer,
+) !void {
+    if (entries.len == 0) return;
+
+    const seg_id = entries[0].segment_id;
+    try setSegmentOffset(seg_id, 0, writer);
+
+    var offset: u64 = 0;
+    var addend: i64 = 0;
+    var count: usize = 0;
+    var skip: u64 = 0;
+    var target: ?MachO.Ref = null;
+
+    var state: enum {
+        start,
+        bind_single,
+        bind_times_skip,
+    } = .start;
+
+    var i: usize = 0;
+    while (i < entries.len) : (i += 1) {
+        const current = entries[i];
+        const new_target = target == null or !target.?.eql(current.target);
+        // The addend is part of the state of dyld as well: pointers to different places within
+        // the same symbol cannot share a run.
+        if (new_target or current.addend != addend) {
+            switch (state) {
+                .start => {},
+                .bind_single => try doBind(writer),
+                .bind_times_skip => try doBindTimesSkip(count, skip, writer),
+            }
+            state = .start;
+
+            if (new_target) {
+                target = current.target;
+                try writeSymbol(ctx, current.target, writer);
+            }
+            if (current.addend != addend) {
+                addend = current.addend;
+                try setAddend(addend, writer);
+            }
+        }
+
+        log.debug("{x}, {d}, {x}, {x}, {s}", .{ offset, count, skip, addend, @tagName(state) });
+        log.debug("  => {x}", .{current.offset});
+        switch (state) {
+            .start => {
+                if (current.offset < offset) {
+                    try addAddr(@bitCast(@as(i64, @intCast(current.offset)) - @as(i64, @intCast(offset))), writer);
+                    offset = offset - (offset - current.offset);
+                } else if (current.offset > offset) {
+                    const delta = current.offset - offset;
+                    try addAddr(delta, writer);
+                    offset += delta;
+                }
+                state = .bind_single;
+                offset += @sizeOf(u64);
+                count = 1;
+            },
+            .bind_single => {
+                if (current.offset == offset) {
+                    try doBind(writer);
+                    state = .start;
+                } else if (current.offset > offset) {
+                    const delta = current.offset - offset;
+                    state = .bind_times_skip;
+                    skip = @as(u64, @intCast(delta));
+                    offset += skip;
+                } else unreachable;
+                i -= 1;
+            },
+            .bind_times_skip => {
+                if (current.offset < offset) {
+                    count -= 1;
+                    if (count == 1) {
+                        try doBindAddAddr(skip, writer);
+                    } else {
+                        try doBindTimesSkip(count, skip, writer);
+                    }
+                    state = .start;
+                    offset = offset - (@sizeOf(u64) + skip);
+                    i -= 2;
+                } else if (current.offset == offset) {
+                    count += 1;
+                    offset += @sizeOf(u64) + skip;
+                } else {
+                    try doBindTimesSkip(count, skip, writer);
+                    state = .start;
+                    i -= 1;
+                }
+            },
+        }
+    }
+
+    switch (state) {
+        .start => unreachable,
+        .bind_single => try doBind(writer),
+        .bind_times_skip => try doBindTimesSkip(count, skip, writer),
+    }
+}
 
 fn setSegmentOffset(segment_id: u8, offset: u64, writer: *std.Io.Writer) !void {
     log.debug(">>> set segment: {d} and offset: {x}", .{ segment_id, offset });
@@ -700,3 +611,102 @@ const Allocator = mem.Allocator;
 const File = @import("../file.sig").File;
 const MachO = @import("../../MachO.sig");
 const Symbol = @import("../Symbol.sig");
+
+/// Runs the opcodes the way dyld does and checks that they bind exactly `entries`.
+fn expectBinds(entries: []const Entry) !void {
+    const gpa = testing.allocator;
+
+    const writeSymbol = struct {
+        fn writeSymbol(_: void, target: MachO.Ref, writer: *std.Io.Writer) !void {
+            var name_buf: [16]u8 = undefined;
+            const name = std.mem.print(&name_buf, "_{d}", .{target.index}) catch unreachable;
+            try setSymbol(name, 0, writer);
+            try setTypePointer(writer);
+        }
+    }.writeSymbol;
+
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    try finalizeEntries(entries, {}, writeSymbol, &aw.writer);
+    try done(&aw.writer);
+
+    var bound: std.ArrayList(Entry) = .empty;
+    defer bound.deinit(gpa);
+
+    var reader: std.Io.Reader = .fixed(aw.written());
+    var current: Entry = .{ .target = .{ .index = 0, .file = 0 }, .offset = 0, .segment_id = 0, .addend = 0 };
+    while (true) {
+        const byte = try reader.takeByte();
+        const imm: u8 = byte & macho.BIND_IMMEDIATE_MASK;
+        var count: u64 = 0;
+        var skip: u64 = 0;
+        switch (byte & macho.BIND_OPCODE_MASK) {
+            macho.BIND_OPCODE_DONE => break,
+            macho.BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB => {
+                current.segment_id = imm;
+                current.offset = try reader.takeLeb128(u64);
+            },
+            macho.BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM => {
+                const name = try reader.takeSentinel(0);
+                current.target.index = try std.fmt.parseInt(u32, name[1..], 10);
+            },
+            macho.BIND_OPCODE_SET_TYPE_IMM => try testing.expectEqual(@as(u8, macho.BIND_TYPE_POINTER), imm),
+            macho.BIND_OPCODE_SET_ADDEND_SLEB => current.addend = try reader.takeLeb128(i64),
+            macho.BIND_OPCODE_ADD_ADDR_ULEB => current.offset +%= try reader.takeLeb128(u64),
+            macho.BIND_OPCODE_DO_BIND => count = 1,
+            macho.BIND_OPCODE_DO_BIND_ADD_ADDR_ULEB => {
+                count = 1;
+                skip = try reader.takeLeb128(u64);
+            },
+            macho.BIND_OPCODE_DO_BIND_ADD_ADDR_IMM_SCALED => {
+                count = 1;
+                skip = @as(u64, imm) * @sizeOf(u64);
+            },
+            macho.BIND_OPCODE_DO_BIND_ULEB_TIMES_SKIPPING_ULEB => {
+                count = try reader.takeLeb128(u64);
+                skip = try reader.takeLeb128(u64);
+            },
+            else => return error.UnexpectedOpcode,
+        }
+        for (0..count) |_| {
+            try bound.append(gpa, current);
+            current.offset +%= @sizeOf(u64) + skip;
+        }
+    }
+
+    try testing.expectEqualSlices(Entry, entries, bound.items);
+}
+
+fn testEntry(index: u32, offset: u64, addend: i64) Entry {
+    return .{ .target = .{ .index = index, .file = 0 }, .offset = offset, .segment_id = 3, .addend = addend };
+}
+
+test "bind - one symbol with different addends" {
+    try expectBinds(&.{
+        testEntry(1, 0x0, 0),
+        testEntry(1, 0x8, 16),
+        testEntry(1, 0x10, 0),
+    });
+}
+
+test "bind - addend is reset for the next symbol" {
+    try expectBinds(&.{
+        testEntry(1, 0x10, 8),
+        testEntry(1, 0x20, 8),
+        testEntry(1, 0x30, -8),
+        testEntry(2, 0x0, 0),
+        testEntry(2, 0x18, 0),
+    });
+}
+
+test "bind - runs of equal distance are split where the addend changes" {
+    try expectBinds(&.{
+        testEntry(1, 0x0, 0),
+        testEntry(1, 0x10, 0),
+        testEntry(1, 0x20, 0),
+        testEntry(1, 0x30, 4),
+        testEntry(1, 0x40, 4),
+        testEntry(1, 0x48, 4),
+        testEntry(1, 0x100, 4),
+    });
+}

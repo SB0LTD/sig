@@ -108,6 +108,18 @@ pub fn getDylibOrdinal(symbol: Symbol, macho_file: *MachO) ?u16 {
     };
 }
 
+/// Number of the library that `dyld` takes the symbol from, or one of its special values.
+pub fn getBindOrdinal(symbol: Symbol, macho_file: *MachO) i16 {
+    if (symbol.flags.interposable) return macho.BIND_SPECIAL_DYLIB_FLAT_LOOKUP;
+    if (symbol.flags.import) {
+        // One that no library defines is looked up everywhere.
+        return @bitCast(symbol.getDylibOrdinal(macho_file) orelse
+            return macho.BIND_SPECIAL_DYLIB_FLAT_LOOKUP);
+    }
+    if (macho_file.undefined_treatment == .dynamic_lookup) return macho.BIND_SPECIAL_DYLIB_FLAT_LOOKUP;
+    return macho.BIND_SPECIAL_DYLIB_SELF;
+}
+
 pub fn getSymbolRank(symbol: Symbol, macho_file: *MachO) u32 {
     const file = symbol.getFile(macho_file) orelse return std.math.maxInt(u32);
     const in_archive = switch (file) {
@@ -248,11 +260,11 @@ pub fn setOutputSym(symbol: Symbol, macho_file: *MachO, out: *macho.nlist_64) vo
             else => {},
         }
     } else if (symbol.flags.@"export") {
-        assert(symbol.visibility == .global);
         out.n_type = .{ .bits = .{
             .ext = true,
             .type = if (symbol.flags.abs) .abs else .sect,
-            .pext = false,
+            // Only in relocatable files; elsewhere these are local symbols.
+            .pext = symbol.visibility == .hidden,
             .is_stab = 0,
         } };
         out.n_sect = if (symbol.flags.abs) 0 else @intCast(symbol.getOutputSectionIndex(macho_file) + 1);
@@ -284,11 +296,8 @@ pub fn setOutputSym(symbol: Symbol, macho_file: *MachO, out: *macho.nlist_64) vo
         //     ord
         // else
         //     macho.BIND_SPECIAL_DYLIB_SELF;
-        const ord: u16 = if (symbol.getDylibOrdinal(macho_file)) |ord|
-            ord
-        else
-            macho.BIND_SPECIAL_DYLIB_SELF;
-        out.n_desc = @bitCast(macho.N_SYMBOL_RESOLVER * ord);
+        const ord: u16 = @bitCast(symbol.getBindOrdinal(macho_file));
+        out.n_desc = @bitCast((ord & 0xff) << 8);
 
         if (symbol.flags.weak) {
             out.n_desc.weak_def_or_ref_to_weak = true;

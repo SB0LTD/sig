@@ -8,8 +8,8 @@ const native_endian = builtin.target.cpu.arch.endian();
 const has_mul = builtin.cpu.has(.riscv, .m);
 
 comptime {
-    symbol(&__mulsi3, "__mulsi3");
-    if (compiler_rt.want_aeabi) {
+    if (!compiler_rt.own_avr) symbol(&__mulsi3, "__mulsi3");
+    if (compiler_rt.own_avr) {} else if (compiler_rt.want_aeabi) {
         symbol(&__aeabi_lmul, "__aeabi_lmul");
     } else {
         symbol(&__muldi3, "__muldi3");

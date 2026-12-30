@@ -27,6 +27,72 @@ debug_str_offsets: StrOffsets,
 relocs: std.ArrayList(Reloc),
 overflowed_reloc_count: u32,
 
+/// The numbers of the registers of 32-bit x86, as ELF systems count them.
+pub const x86 = struct {
+    pub const ebx = 3;
+    pub const esp = 4;
+    pub const ebp = 5;
+    pub const esi = 6;
+    pub const edi = 7;
+    pub const eip = 8;
+};
+
+/// The numbers of the registers of SPARC: %g, %o, %l, %i. With 32 bits there is no bias.
+pub const sparc64 = struct {
+    pub const sp = 14;
+    pub const o7 = 15;
+    pub const fp = 30;
+    /// Stack pointers are this far below what they mean.
+    pub const bias = 2047;
+};
+/// The numbers of the registers of s390x; the general ones are those of the processor.
+pub const s390x = struct {
+    pub const r14 = 14;
+    pub const r15 = 15;
+    /// The CFA is this far above the stack pointer of the caller.
+    pub const area = 160;
+};
+
+/// The numbers of the registers of MIPS.
+pub const mips = struct {
+    pub const sp = 29;
+    pub const ra = 31;
+};
+/// The numbers of the registers of PowerPC that are not those of the processor, and of the stack
+/// pointer; floating-point registers begin at 32.
+pub const powerpc = struct {
+    pub const r1 = 1;
+    pub const lr = 65;
+};
+
+/// The numbers of the registers of M68k, and of the column for where it goes on.
+pub const m68k = struct {
+    pub const sp = 15;
+    pub const pc = 24;
+};
+
+/// The numbers of the registers of LoongArch; floating-point registers begin at 32.
+pub const loongarch = struct {
+    pub const ra = 1;
+    pub const sp = 3;
+};
+/// The numbers of the registers of 32-bit ARM.
+pub const arm = struct {
+    pub const sp = 13;
+    pub const lr = 14;
+};
+/// The numbers of the registers of BPF, and of the column for where it goes on, which nobody can read.
+pub const bpf = struct {
+    pub const fp = 10;
+    pub const pc = 11;
+};
+
+/// The numbers of what AVR has besides its 32 registers.
+pub const avr = struct {
+    pub const sp = 32;
+    pub const pc = 36;
+};
+
 const AddressSize = enum(u8) { @"32" = 4, @"64" = 8, _ };
 
 pub const Module = struct {
@@ -513,6 +579,8 @@ pub const Loc = union(enum) {
         offset: usize = 0,
     },
     deref: *const Loc,
+    /// A pointer that is smaller than the addresses of these tables.
+    deref_size: struct { addr: *const Loc, size: u8 },
     constu: u64,
     consts: i64,
     plus: Bin,
@@ -584,6 +652,13 @@ pub const Loc = union(enum) {
             .deref => |addr| {
                 try addr.write(writer, dwarf);
                 try w.writeByte(DW.OP.deref);
+            },
+            .deref_size => |x| {
+                try x.addr.write(writer, dwarf);
+                if (x.size == @backingInt(dwarf.address_size))
+                    try w.writeByte(DW.OP.deref)
+                else
+                    try w.writeAll(&.{ DW.OP.deref_size, x.size });
             },
             .constu => |constu| if (std.math.cast(u5, constu)) |lit| {
                 try w.writeByte(@as(u8, DW.OP.lit0) + lit);
@@ -1563,6 +1638,86 @@ pub fn init(lf: *link.File, format: DW.Format) Dwarf {
                         .{ .offset = .{ .reg = Register.rip.dwarfNum(), .off = -8 } },
                     },
                 };
+            } else if (target.cpu.arch == .x86 and target.ofmt == .elf) comptime .{
+                .code_alignment_factor = 1,
+                .data_alignment_factor = -4,
+                .return_address_register = x86.eip,
+                .initial_instructions = &.{
+                    .{ .def_cfa = .{ .reg = x86.esp, .off = 4 } },
+                    .{ .offset = .{ .reg = x86.eip, .off = -4 } },
+                },
+            } else if (target.cpu.arch == .sparc64 and target.ofmt == .elf) comptime .{
+                .code_alignment_factor = 1,
+                // The bias is no multiple of anything.
+                .data_alignment_factor = -1,
+                .return_address_register = sparc64.o7,
+                .initial_instructions = &.{
+                    .{ .def_cfa = .{ .reg = sparc64.sp, .off = sparc64.bias } },
+                },
+            } else if (target.cpu.arch == .sparc and target.ofmt == .elf) comptime .{
+                .code_alignment_factor = 1,
+                .data_alignment_factor = -4,
+                .return_address_register = sparc64.o7,
+                .initial_instructions = &.{
+                    .{ .def_cfa = .{ .reg = sparc64.sp, .off = 0 } },
+                },
+            } else if (target.cpu.arch == .s390x and target.ofmt == .elf) comptime .{
+                .code_alignment_factor = 1,
+                .data_alignment_factor = -8,
+                .return_address_register = s390x.r14,
+                .initial_instructions = &.{
+                    .{ .def_cfa = .{ .reg = s390x.r15, .off = s390x.area } },
+                },
+            } else if (target.cpu.arch.isMips() and target.ofmt == .elf) .{
+                .code_alignment_factor = 1,
+                .data_alignment_factor = if (target.cpu.arch.isMips64()) -8 else -4,
+                .return_address_register = mips.ra,
+                .initial_instructions = comptime &.{
+                    .{ .def_cfa = .{ .reg = mips.sp, .off = 0 } },
+                },
+            } else if (target.cpu.arch == .m68k and target.ofmt == .elf) comptime .{
+                .code_alignment_factor = 1,
+                .data_alignment_factor = -4,
+                .return_address_register = m68k.pc,
+                .initial_instructions = &.{
+                    .{ .def_cfa = .{ .reg = m68k.sp, .off = 4 } },
+                    .{ .offset = .{ .reg = m68k.pc, .off = -4 } },
+                },
+            } else if (target.cpu.arch == .avr and target.ofmt == .elf) comptime .{
+                .code_alignment_factor = 1,
+                .data_alignment_factor = -1,
+                .return_address_register = avr.pc,
+                .initial_instructions = &.{
+                    .{ .def_cfa = .{ .reg = avr.sp, .off = 2 } },
+                },
+            } else if (target.cpu.arch.isPowerpc() and target.ofmt == .elf) .{
+                .code_alignment_factor = 4,
+                .data_alignment_factor = if (target.ptrBitWidth() == 64) -8 else -4,
+                .return_address_register = powerpc.lr,
+                .initial_instructions = comptime &.{
+                    .{ .def_cfa = .{ .reg = powerpc.r1, .off = 0 } },
+                },
+            } else if (target.cpu.arch.isLoongarch() and target.ofmt == .elf) comptime .{
+                .code_alignment_factor = 1,
+                .data_alignment_factor = -8,
+                .return_address_register = loongarch.ra,
+                .initial_instructions = &.{
+                    .{ .def_cfa = .{ .reg = loongarch.sp, .off = 0 } },
+                },
+            } else if (target.cpu.arch.isArm() and target.ofmt == .elf) comptime .{
+                .code_alignment_factor = 1,
+                .data_alignment_factor = -4,
+                .return_address_register = arm.lr,
+                .initial_instructions = &.{
+                    .{ .def_cfa = .{ .reg = arm.sp, .off = 0 } },
+                },
+            } else if (target.cpu.arch.isBpf() and target.ofmt == .elf) comptime .{
+                .code_alignment_factor = 1,
+                .data_alignment_factor = -8,
+                .return_address_register = bpf.pc,
+                .initial_instructions = &.{
+                    .{ .def_cfa = .{ .reg = bpf.fp, .off = 0 } },
+                },
             } else .{
                 .code_alignment_factor = undefined,
                 .data_alignment_factor = undefined,
@@ -1580,7 +1735,12 @@ pub fn init(lf: *link.File, format: DW.Format) Dwarf {
         },
         .debug_line = .{
             .header = switch (target.cpu.arch) {
-                .x86_64, .aarch64 => .{
+                .x86_64, .x86, .aarch64, .avr, .m68k, .s390x, .sparc64, .sparc, .powerpc, .powerpcle, .powerpc64, .powerpc64le,
+                .mips, .mipsel, .mipsf32, .mipsf32el, .mipsf64, .mipsf64el,
+                .mipsf64n8, .mipsf64n8el, .mipsn8, .mipsn8el, .mipsr6, .mipsr6el,
+                .mips64, .mips64el, .mips64n8, .mips64n8el, .mips64r6, .mips64r6el,
+                .loongarch32, .loongarch64, .arm, .armeb, .thumb, .thumbeb, .bpfel, .bpfeb,
+                => .{
                     .minimum_instruction_length = 1,
                     .maximum_operations_per_instruction = 1,
                     .default_is_stmt = true,
@@ -1777,6 +1937,17 @@ fn getGlobalIfExists(dwarf: *const Dwarf, nav: InternPool.Nav.Index) ?Global.Ind
     return @fromBackingInt(@intCast(dwarf.globals.getIndex(nav) orelse return null));
 }
 
+/// Where a function of `mod` says how its frame is undone. On 32-bit ARM tables of another kind serve
+/// whoever unwinds a running program, and BPF has no address of 32 bits relative to its place.
+pub fn frameFormat(dwarf: *const Dwarf, mod: *const ZigModule) Frame.Format {
+    const arch = dwarf.lf.comp.getTarget().cpu.arch;
+    if (arch.isArm() or arch.isBpf()) return .debug_frame;
+    return switch (mod.unwind_tables) {
+        .none => .debug_frame,
+        .sync, .async => .eh_frame,
+    };
+}
+
 pub fn getFunc(dwarf: *Dwarf, nav: InternPool.Nav.Index) link.Error!Func.Index {
     const comp = dwarf.lf.comp;
     const gpa = comp.gpa;
@@ -1799,20 +1970,20 @@ pub fn getFunc(dwarf: *Dwarf, nav: InternPool.Nav.Index) link.Error!Func.Index {
     const fi: Func.Index = @fromBackingInt(@intCast(func_gop.index));
     if (func_gop.value_ptr.debug_info_ni != .none) return fi;
     const mod = comp.zcu.?.navFileScope(nav).mod.?;
-    func_gop.value_ptr.fde = switch (mod.unwind_tables) {
-        .none => .{ .debug_frame = {} },
-        .sync, .async => .{ .eh_frame = .{
+    func_gop.value_ptr.fde = switch (dwarf.frameFormat(mod)) {
+        .debug_frame => .{ .debug_frame = {} },
+        .eh_frame => .{ .eh_frame = .{
             .first_target_reloc = .none,
         } },
     };
     if (dwarf.lf.cast(.elf2)) |elf| {
         try elf.nodes.ensureUnusedCapacity(gpa, 1);
         try elf.debug_funcs.append(gpa, .{
-            .fde = switch (mod.unwind_tables) {
-                .none => .{ .debug_frame = .{
+            .fde = switch (dwarf.frameFormat(mod)) {
+                .debug_frame => .{ .debug_frame = .{
                     .first_reloc = .none,
                 } },
-                .sync, .async => .{ .eh_frame = .{
+                .eh_frame => .{ .eh_frame = .{
                     .first_target_reloc = .none,
                     .first_reloc = .none,
                 } },
@@ -2046,9 +2217,38 @@ pub fn genCie(
         });
         switch (arch) {
             else => unreachable,
-            .x86_64 => {
-                dev.checkAny(&.{ .llvm_backend, .x86_64_backend });
+            .mips, .mipsel, .mipsf32, .mipsf32el, .mipsf64, .mipsf64el,
+            .mipsf64n8, .mipsf64n8el, .mipsn8, .mipsn8el, .mipsr6, .mipsr6el,
+            .mips64, .mips64el, .mips64n8, .mips64n8el, .mips64r6, .mips64r6el,
+            => {
+                switch (format) {
+                    .eh_frame => try df_w.writeAll("zR\x00"),
+                    .debug_frame => try df_w.writeAll("\x00" ++ .{
+                        @backingInt(dwarf.address_size), 0,
+                    }),
+                }
+                try df_w.writeUleb128(dwarf.frame.header.code_alignment_factor);
+                try df_w.writeSleb128(dwarf.frame.header.data_alignment_factor);
+                // As a byte or as LEB128.
+                try df_w.writeByte(mips.ra);
+                switch (format) {
+                    .eh_frame => {
+                        try df_w.writeUleb128(1);
+                        try df_w.writeByte(@bitCast(DW.EH.PE{ .type = .sdata4, .rel = .pcrel }));
+                    },
+                    .debug_frame => {},
+                }
+                // The return address is still in its register, and the stack is as the caller left it.
+                try df_w.writeByte(DW.CFA.def_cfa);
+                try df_w.writeUleb128(mips.sp);
+                try df_w.writeUleb128(0);
+            },
+            // The return address is on the stack.
+            .x86_64, .x86, .m68k => {
+                if (arch == .x86_64) dev.checkAny(&.{ .llvm_backend, .x86_64_backend });
                 const Register = @import("../codegen/x86_64/bits.sig").Register;
+                const sp: u6 = if (arch == .x86) x86.esp else if (arch == .m68k) m68k.sp else Register.rsp.dwarfNum();
+                const ip: u6 = if (arch == .x86) x86.eip else if (arch == .m68k) m68k.pc else Register.rip.dwarfNum();
                 switch (format) {
                     .eh_frame => try df_w.writeAll("zR\x00"),
                     .debug_frame => try df_w.writeAll("\x00" ++ .{
@@ -2071,10 +2271,98 @@ pub fn genCie(
                     .debug_frame => {},
                 }
                 try df_w.writeByte(DW.CFA.def_cfa_sf);
-                try df_w.writeUleb128(Register.rsp.dwarfNum());
+                try df_w.writeUleb128(sp);
                 try df_w.writeSleb128(-1);
-                try df_w.writeByte(@as(u8, DW.CFA.offset) + Register.rip.dwarfNum());
+                try df_w.writeByte(@as(u8, DW.CFA.offset) + ip);
                 try df_w.writeUleb128(1);
+            },
+            .sparc64, .sparc => |which| {
+                switch (format) {
+                    .eh_frame => try df_w.writeAll("zR\x00"),
+                    .debug_frame => try df_w.writeAll("\x00" ++ .{
+                        @backingInt(dwarf.address_size), 0,
+                    }),
+                }
+                try df_w.writeUleb128(dwarf.frame.header.code_alignment_factor);
+                try df_w.writeSleb128(dwarf.frame.header.data_alignment_factor);
+                // As a byte or as LEB128.
+                try df_w.writeByte(sparc64.o7);
+                switch (format) {
+                    .eh_frame => {
+                        try df_w.writeUleb128(1);
+                        try df_w.writeByte(@bitCast(DW.EH.PE{ .type = .sdata4, .rel = .pcrel }));
+                    },
+                    .debug_frame => {},
+                }
+                const bias: u32 = if (which == .sparc64) sparc64.bias else 0;
+                try df_w.writeByte(DW.CFA.def_cfa);
+                try df_w.writeUleb128(sparc64.sp);
+                try df_w.writeUleb128(bias);
+                // The caller's stack pointer is that far below it, in every function.
+                try df_w.writeByte(DW.CFA.val_offset);
+                try df_w.writeUleb128(sparc64.sp);
+                try df_w.writeUleb128(bias);
+            },
+            .avr => {
+                // Nothing there can take part in unwinding while it runs: only a debugger reads it.
+                switch (format) {
+                    .eh_frame => try df_w.writeAll("zR\x00"),
+                    .debug_frame => try df_w.writeAll("\x00" ++ .{
+                        @backingInt(dwarf.address_size), 0,
+                    }),
+                }
+                try df_w.writeUleb128(dwarf.frame.header.code_alignment_factor);
+                try df_w.writeSleb128(dwarf.frame.header.data_alignment_factor);
+                try df_w.writeByte(avr.pc);
+                switch (format) {
+                    .eh_frame => {
+                        try df_w.writeUleb128(1);
+                        try df_w.writeByte(@bitCast(DW.EH.PE{ .type = .sdata4, .rel = .pcrel }));
+                    },
+                    .debug_frame => {},
+                }
+                try df_w.writeByte(DW.CFA.def_cfa);
+                try df_w.writeUleb128(avr.sp);
+                try df_w.writeUleb128(2);
+                // The return address, the upper byte first, ends there: SP points to the free byte
+                // below it.
+                try df_w.writeByte(DW.CFA.offset_extended);
+                try df_w.writeUleb128(avr.pc);
+                try df_w.writeUleb128(1);
+            },
+            .s390x, .powerpc, .powerpcle, .powerpc64, .powerpc64le, .loongarch64, .arm, .bpfel => {
+                switch (format) {
+                    .eh_frame => try df_w.writeAll("zR\x00"),
+                    .debug_frame => try df_w.writeAll("\x00" ++ .{
+                        @backingInt(dwarf.address_size), 0,
+                    }),
+                }
+                try df_w.writeUleb128(dwarf.frame.header.code_alignment_factor);
+                try df_w.writeSleb128(dwarf.frame.header.data_alignment_factor);
+                // As a byte or as LEB128.
+                try df_w.writeByte(@intCast(dwarf.frame.header.return_address_register));
+                switch (format) {
+                    .eh_frame => {
+                        try df_w.writeUleb128(1);
+                        try df_w.writeByte(@bitCast(DW.EH.PE{ .type = .sdata4, .rel = .pcrel }));
+                    },
+                    .debug_frame => {},
+                }
+                // The return address is still in its register.
+                try df_w.writeByte(DW.CFA.def_cfa);
+                try df_w.writeUleb128(@as(u8, switch (arch) {
+                    .s390x => s390x.r15,
+                    .loongarch64 => loongarch.sp,
+                    .arm => arm.sp,
+                    .bpfel => bpf.fp,
+                    else => powerpc.r1,
+                }));
+                try df_w.writeUleb128(@as(u8, if (arch == .s390x) s390x.area else 0));
+                if (arch == .bpfel) {
+                    // It is in no register that a program sees.
+                    try df_w.writeByte(DW.CFA.@"undefined");
+                    try df_w.writeUleb128(bpf.pc);
+                }
             },
         }
         switch (format) {
@@ -2662,7 +2950,12 @@ fn updateGlobalInner(
     }.toSlice(ip));
     const addr: Loc = .{ .addr_sym = .{ .si = si } };
     const loc: Loc = if (nav_threadlocal) switch (arch) {
-        .x86_64 => .{ .form_tls_address = &addr },
+        .x86_64, .x86, .m68k, .s390x, .sparc64, .sparc, .powerpc, .powerpcle, .powerpc64, .powerpc64le,
+        .mips, .mipsel, .mipsf32, .mipsf32el, .mipsf64, .mipsf64el,
+        .mipsf64n8, .mipsf64n8el, .mipsn8, .mipsn8el, .mipsr6, .mipsr6el,
+        .mips64, .mips64el, .mips64n8, .mips64n8el, .mips64r6, .mips64r6el,
+        .loongarch64, .arm,
+        => .{ .form_tls_address = &addr },
         else => unreachable,
     } else addr;
     try dwarf.refType(pt, di_nw, .{ .@"const" = nav_const }, nav_ty);

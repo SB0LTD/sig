@@ -108,7 +108,6 @@ fn testBreakOuter() void {
 
 test "while copies its payload" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
@@ -147,9 +146,7 @@ fn runContinueAndBreakTest() !void {
 
 test "while with optional as condition" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     numbers_left = 10;
     var sum: i32 = 0;
@@ -161,9 +158,7 @@ test "while with optional as condition" {
 
 test "while with optional as condition with else" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     numbers_left = 10;
     var sum: i32 = 0;
@@ -181,7 +176,6 @@ test "while with optional as condition with else" {
 test "while with error union condition" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     numbers_left = 10;
     var sum: i32 = 0;
@@ -212,7 +206,6 @@ test "while on bool with else result follow break prong" {
 
 test "while on optional with else result follow else prong" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const result = while (returnNull()) |value| {
@@ -223,7 +216,6 @@ test "while on optional with else result follow else prong" {
 
 test "while on optional with else result follow break prong" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const result = while (returnOptional(10)) |value| {
@@ -297,7 +289,6 @@ test "while bool 2 break statements and an else" {
 
 test "while optional 2 break statements and an else" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
@@ -316,7 +307,6 @@ test "while optional 2 break statements and an else" {
 
 test "while error 2 break statements and an else" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
@@ -353,7 +343,6 @@ test "else continue outer while" {
 }
 
 test "try terminating an infinite loop" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     // Test coverage for https://github.com/ziglang/Sig/issues/13546
@@ -393,7 +382,6 @@ test "int returned from switch in while" {
 
 test "breaking from a loop in an if statement" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {

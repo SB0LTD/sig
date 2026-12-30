@@ -4,6 +4,8 @@ lower: Lower,
 bin_file: *link.File,
 pt: Zcu.PerThread,
 atom_id: link.File.AtomId,
+/// `.none` for what is generated for a type.
+func_index: InternPool.Index,
 debug_output: link.File.DebugInfoOutput,
 w: *std.Io.Writer,
 
@@ -27,10 +29,18 @@ pub fn emitMir(emit: *Emit) Error!void {
     emit.relocs.clearRetainingCapacity();
     emit.table_relocs.clearRetainingCapacity();
     var local_index: usize = 0;
+    const coverage_base: i32 = @intCast(emit.pt.zcu.fuzz_points.items.len);
+    var coverage = emit.lower.mir.coverage;
     for (0..emit.lower.mir.instructions.len) |mir_i| {
         const mir_index: Mir.Inst.Index = @intCast(mir_i);
         emit.code_offset_mapping.items[mir_index] = @intCast(emit.w.end);
         const lowered = try emit.lower.lowerMir(mir_index);
+        const counts = coverage.len != 0 and coverage[0] == mir_index;
+        // `add byte ptr [register + number]`
+        if (counts) emit.lower.result_insts[0].ops[0].mem.sib.disp += coverage_base;
+        defer if (counts) {
+            coverage = coverage[1..];
+        };
         var lowered_relocs = lowered.relocs;
         lowered_inst: for (lowered.insts, 0..) |lowered_inst, lowered_index| {
             if (lowered_inst.prefix == .directive) {
@@ -82,7 +92,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                         }),
                         else => unreachable,
                     },
-                    .none => {},
+                    .code_view, .none => {},
                 }
                 continue;
             }
@@ -150,7 +160,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                         else if (emit.bin_file.cast(.elf2)) |elf| try elf.externSymbol(.{
                             .name = extern_func.toSlice(&emit.lower.mir).?,
                             .lib_name = null,
-                            .type = .FUNC,
+                            .type = if (stack_protector.isVariable(extern_func.toSlice(&emit.lower.mir).?)) .OBJECT else .FUNC,
                         }) else if (emit.bin_file.cast(.macho)) |macho_file|
                             @fromBackingInt(@intCast(try macho_file.getGlobalSymbol(extern_func.toSlice(&emit.lower.mir).?, null)))
                         else if (emit.bin_file.cast(.coff)) |coff| @fromBackingInt(@intCast(@backingInt(try coff.globalSymbol(.{
@@ -464,6 +474,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                             emit.prev_di_loc.line, emit.prev_di_loc.column,
                         });
                     },
+                    .code_view => |wip| wip.setPrologueEnd(emit.w.end),
                     .eh_frame, .none => {},
                 },
                 .pseudo_dbg_line_stmt_line_column => try emit.dbgAdvanceLineAndPc(.{
@@ -484,7 +495,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                                 emit.prev_di_loc.line, emit.prev_di_loc.column,
                             });
                         },
-                        .eh_frame, .none => {},
+                        .code_view, .eh_frame, .none => {},
                     }
                     try emit.dbgAdvanceLineAndPc(.{
                         .line = mir_inst.data.line_column.line,
@@ -498,6 +509,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                         });
                         try dwarf.enterBlock(emit.w.end);
                     },
+                    .code_view => |wip| try wip.enterBlock(emit.w.end),
                     .eh_frame, .none => {},
                 },
                 .pseudo_dbg_leave_block_none => switch (emit.debug_output) {
@@ -507,6 +519,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                         });
                         try dwarf.leaveBlock(emit.w.end);
                     },
+                    .code_view => |wip| try wip.leaveBlock(emit.w.end),
                     .eh_frame, .none => {},
                 },
                 .pseudo_dbg_enter_inline_func => switch (emit.debug_output) {
@@ -519,6 +532,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                             emit.prev_di_loc.column = 0;
                         }
                     },
+                    .code_view => |wip| try wip.enterInlineFunc(emit.w.end, mir_inst.data.ip_index),
                     .eh_frame, .none => {},
                 },
                 .pseudo_dbg_leave_inline_func => switch (emit.debug_output) {
@@ -531,6 +545,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                             emit.prev_di_loc.column = 0;
                         }
                     },
+                    .code_view => |wip| try wip.leaveInlineFunc(emit.w.end),
                     .eh_frame, .none => {},
                 },
                 .pseudo_dbg_end_none => try emit.dbgAdvanceLineAndPc(.{
@@ -555,9 +570,9 @@ pub fn emitMir(emit: *Emit) Error!void {
                         const DwarfLoc, const addr_loc = switch (tag) {
                             .dwarf => .{ link.File.Dwarf.Loc, "addr_reloc" },
                             .dwarf2 => .{ link.File.Dwarf2.Loc, "addrx_sym" },
-                            .eh_frame, .none => comptime unreachable,
+                            .code_view, .eh_frame, .none => comptime unreachable,
                         };
-                        var loc_buf: [2]DwarfLoc = undefined;
+                        var loc_buf: [3]DwarfLoc = undefined;
                         const loc: DwarfLoc = loc: switch (mir_inst.ops) {
                             else => unreachable,
                             .pseudo_dbg_arg_i_s,
@@ -577,16 +592,11 @@ pub fn emitMir(emit: *Emit) Error!void {
                             } },
                             .pseudo_dbg_arg_fa, .pseudo_dbg_var_fa => {
                                 const reg_off = emit.lower.mir.resolveFrameAddr(mir_inst.data.fa);
-                                break :loc .{ .plus = .{
-                                    reg: {
-                                        loc_buf[0] = .{ .breg = reg_off.reg.dwarfNum() };
-                                        break :reg &loc_buf[0];
-                                    },
-                                    off: {
-                                        loc_buf[1] = .{ .consts = reg_off.off };
-                                        break :off &loc_buf[1];
-                                    },
-                                } };
+                                loc_buf[0] = .{ .breg = reg_off.reg.dwarfNum() };
+                                loc_buf[1] = .{ .consts = reg_off.off };
+                                loc_buf[2] = .{ .plus = .{ &loc_buf[0], &loc_buf[1] } };
+                                // A pointer: the address is the value, not where the value is.
+                                break :loc .{ .stack_value = &loc_buf[2] };
                             },
                             .pseudo_dbg_arg_m, .pseudo_dbg_var_m => {
                                 const mem = emit.lower.mir.resolveMemoryExtra(mir_inst.data.x.payload).decode();
@@ -650,6 +660,34 @@ pub fn emitMir(emit: *Emit) Error!void {
                             loc,
                         );
                     },
+                    .code_view => |wip| {
+                        const local = &emit.lower.mir.locals[local_index];
+                        local_index += 1;
+                        try wip.addVariable(local.name.toSlice(&emit.lower.mir), local.type, switch (mir_inst.ops) {
+                            else => .unknown,
+                            .pseudo_dbg_arg_i_s,
+                            .pseudo_dbg_arg_i_u,
+                            .pseudo_dbg_var_i_s,
+                            .pseudo_dbg_var_i_u,
+                            => .{ .number = switch (emit.lower.imm(mir_inst.ops, mir_inst.data.i.i)) {
+                                .signed => |x| .{ .i = x },
+                                .unsigned => |x| .{ .u = x },
+                            } },
+                            .pseudo_dbg_arg_i_64, .pseudo_dbg_var_i_64 => .{ .number = .{ .u = mir_inst.data.i64 } },
+                            // A pointer to the frame that is not in memory itself: there is no record for it.
+                            .pseudo_dbg_arg_fa, .pseudo_dbg_var_fa => .unknown,
+                            .pseudo_dbg_arg_m, .pseudo_dbg_var_m => loc: {
+                                const mem = emit.lower.mir.resolveMemoryExtra(mir_inst.data.x.payload).decode();
+                                break :loc switch (mem.base()) {
+                                    .reg => |reg| .{ .memory = .{ .reg = reg.dwarfNum(), .offset = switch (mem.disp()) {
+                                        .signed => |x| x,
+                                        .unsigned => |x| @bitCast(@as(u32, @truncate(x))),
+                                    } } },
+                                    else => .unknown,
+                                };
+                            },
+                        });
+                    },
                     .eh_frame, .none => local_index += 1,
                 },
                 .pseudo_dbg_arg_val, .pseudo_dbg_var_val => switch (emit.debug_output) {
@@ -666,17 +704,45 @@ pub fn emitMir(emit: *Emit) Error!void {
                             .fromInterned(mir_inst.data.ip_index),
                         );
                     },
+                    .code_view => |wip| {
+                        const local = &emit.lower.mir.locals[local_index];
+                        local_index += 1;
+                        try wip.addConstant(local.name.toSlice(&emit.lower.mir), mir_inst.data.ip_index);
+                    },
                     .eh_frame, .none => local_index += 1,
                 },
                 .pseudo_dbg_var_args_none => switch (emit.debug_output) {
                     inline .dwarf, .dwarf2 => |dwarf| try dwarf.genVarArgsDebugInfo(),
-                    .eh_frame, .none => {},
+                    .code_view, .eh_frame, .none => {},
+                },
+                .pseudo_raw_bytes => try emit.w.writeAll(mir_inst.data.bytes.get(emit.lower.mir)),
+                .pseudo_jmp_extern_func => {
+                    // A call with another opcode.
+                    const start = emit.w.end;
+                    try emit.encodeInst(try .new(.none, .call, &.{
+                        .{ .imm = .s(0) },
+                    }, emit.lower.target), &.{.{
+                        .op_index = 0,
+                        .target = .{ .branch = .{
+                            .symbol = try emit.functionSymbol(mir_inst.data.extern_func.toSlice(&emit.lower.mir).?),
+                            .is_extern = true,
+                        } },
+                    }});
+                    emit.w.buffered()[start] = 0xe9;
                 },
                 .pseudo_dead_none => {},
             }
         }
     }
     emit.code_offset_mapping.items[emit.lower.mir.instructions.len] = @intCast(emit.w.end);
+    for (emit.lower.mir.coverage) |mir_index| @import("../coverage.sig").add(
+        emit.pt.zcu,
+        emit.pt.zcu.funcInfo(emit.func_index).owner_nav,
+        emit.code_offset_mapping.items[mir_index + 1],
+    ) catch |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+        error.TooManyPoints => return emit.fail("too much code for the counters of the fuzzer", .{}),
+    };
     for (emit.relocs.items) |reloc| {
         const target = emit.code_offset_mapping.items[reloc.target];
         const disp = @as(i64, @intCast(target)) - @as(i64, @intCast(reloc.inst_offset + reloc.inst_length)) + reloc.target_offset;
@@ -763,6 +829,19 @@ const RelocInfo = struct {
         };
     };
 };
+
+/// A function of another object file.
+fn functionSymbol(emit: *Emit, name: []const u8) Error!link.File.SymbolId {
+    if (emit.bin_file.cast(.elf)) |elf_file| {
+        return @fromBackingInt(@intCast(try elf_file.getGlobalSymbol(name, null)));
+    } else if (emit.bin_file.cast(.elf2)) |elf| {
+        return elf.externSymbol(.{ .name = name, .lib_name = null, .type = .FUNC });
+    } else if (emit.bin_file.cast(.macho)) |macho_file| {
+        return @fromBackingInt(@intCast(try macho_file.getGlobalSymbol(name, null)));
+    } else if (emit.bin_file.cast(.coff)) |coff| {
+        return @fromBackingInt(@intCast(@backingInt(try coff.globalSymbol(.{ .name = name }))));
+    } else return emit.fail("external symbol unimplemented for {s}", .{@tagName(emit.bin_file.tag)});
+}
 
 fn encodeInst(emit: *Emit, lowered_inst: Instruction, reloc_info: []const RelocInfo) Error!void {
     const comp = emit.bin_file.comp;
@@ -1003,6 +1082,11 @@ fn dbgAdvanceLineAndPc(emit: *Emit, loc: Loc) Error!void {
             emit.prev_di_loc = loc;
             emit.prev_di_pc = emit.w.end;
         },
+        .code_view => |wip| if (!loc.end) {
+            try wip.setLine(emit.w.end, loc.line, loc.column, loc.is_stmt orelse true);
+            emit.prev_di_loc = loc;
+            emit.prev_di_pc = emit.w.end;
+        },
         .eh_frame, .none => {},
     }
 }
@@ -1018,6 +1102,7 @@ const link = @import("../../link.sig");
 const log = std.log.scoped(.emit);
 const Lower = @import("Lower.sig");
 const Mir = @import("Mir.sig");
+const stack_protector = @import("../stack_protector.sig");
 const std = @import("std");
 const Type = @import("../../Type.sig");
 const Zcu = @import("../../Zcu.sig");

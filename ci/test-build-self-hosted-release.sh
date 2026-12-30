@@ -13,11 +13,12 @@ mkdir -p \
   "$TMP/llvm/lib" \
   "$TMP/source/src" \
   "$TMP/source/lib/std" \
-  "$TMP/zpm/src/opt"
+  "$TMP/zpm/src/opt" \
+  "$TMP/zpm/src/archive" "$TMP/zpm/src/pdb" "$TMP/zpm/src/assembler" "$TMP/zpm/src/cxx"
 
 touch "$TMP/llvm/include/llvm/Config/llvm-config.h"
 touch "$TMP/llvm/lib/libLLVMCore.a"
-touch "$TMP/zpm/src/opt/opt.sig" "$TMP/source/src/main.sig" "$TMP/source/lib/std/std.sig"
+touch "$TMP/zpm/src/opt/opt.sig" "$TMP/zpm/src/archive/archive.sig" "$TMP/zpm/src/pdb/pdb.sig" "$TMP/zpm/src/assembler/assembler.sig" "$TMP/zpm/src/cxx/cxx.sig" "$TMP/source/src/main.sig" "$TMP/source/lib/std/std.sig"
 
 cat > "$TMP/source/build.sig" <<'EOF'
 const zig_version: std.SemanticVersion = .{ .major = 0, .minor = 18, .patch = 0 };
@@ -92,6 +93,29 @@ grep -qFx -- "-Msig_opt=$TMP/zpm/src/opt/opt.sig" "$windows_args" || {
   echo "Windows release has no optimizer" >&2
   exit 1
 }
+grep -qFx -- "-Msig_archive=$TMP/zpm/src/archive/archive.sig" "$windows_args" || {
+  echo "Windows release has no archive library" >&2
+  exit 1
+}
+grep -qFx -- "-Msig_pdb=$TMP/zpm/src/pdb/pdb.sig" "$windows_args" || {
+  echo "Windows release cannot write PDB files" >&2
+  exit 1
+}
+grep -qFx -- "-Msig_asm=$TMP/zpm/src/assembler/assembler.sig" "$windows_args" || {
+  echo "Windows release has no assembler" >&2
+  exit 1
+}
+grep -qFx -- "-Msig_cxx=$TMP/zpm/src/cxx/cxx.sig" "$windows_args" || {
+  echo "Windows release has no C++ front end" >&2
+  exit 1
+}
+# What the two import, in front of the module as `--dep`.
+for pair in "-Msig_asm=$TMP/zpm/src/assembler/assembler.sig|opt=sig_opt" "-Msig_cxx=$TMP/zpm/src/cxx/cxx.sig|assembler=sig_asm"; do
+  grep -B1 -Fx -- "${pair%|*}" "$windows_args" | grep -qFx -- "${pair#*|}" || {
+    echo "Windows release: a module is missing its import ${pair#*|}" >&2
+    exit 1
+  }
+done
 for flag in -lole32 -luuid -lversion -ladvapi32 -lshell32 -luser32 -lws2_32; do
   grep -qFx -- "$flag" "$windows_args" || {
     echo "Windows release is missing $flag" >&2

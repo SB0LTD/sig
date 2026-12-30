@@ -583,7 +583,9 @@ pub const Limits = struct {
     pub const Flags = bitpack struct(u8) {
         has_max: bool,
         is_shared: bool,
-        reserved: u6 = 0,
+        /// Addresses, or indexes of a table, have 64 bits.
+        is_64: bool = false,
+        reserved: u5 = 0,
     };
 };
 
@@ -621,6 +623,7 @@ pub const Section = enum(u8) {
     code,
     data,
     data_count,
+    tag,
     _,
 };
 
@@ -631,6 +634,7 @@ pub const ExternalKind = enum(u8) {
     table,
     memory,
     global,
+    tag,
 };
 
 /// Defines the enum values for each subsection id for the "Names" custom section

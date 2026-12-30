@@ -3,8 +3,6 @@ const builtin = @import("builtin");
 const expect = std.testing.expect;
 
 test "@byteSwap integers" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
@@ -37,8 +35,6 @@ test "@byteSwap integers" {
 }
 
 test "@byteSwap exotic integers" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
@@ -80,10 +76,8 @@ fn vector8() !void {
 }
 
 test "@byteSwap vectors u8" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     try comptime vector8();
     try vector8();
@@ -98,10 +92,8 @@ fn vector16() !void {
 }
 
 test "@byteSwap vectors u16" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     try comptime vector16();
     try vector16();
@@ -116,10 +108,8 @@ fn vector24() !void {
 }
 
 test "@byteSwap vectors u24" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     try comptime vector24();
     try vector24();

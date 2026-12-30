@@ -15,7 +15,16 @@ const R_KVX_RELATIVE = 39;
 const R_LARCH_RELATIVE = 3;
 const R_68K_RELATIVE = 22;
 const R_MICROBLAZE_REL = 16;
-const R_MIPS_RELATIVE = 128;
+/// `R_MIPS_REL32` without a symbol. In the 64-bit ABI the entry says `R_MIPS_64` too, and the
+/// little-endian one has the types in the other half of `r_info`, in the opposite order.
+const R_MIPS_RELATIVE = if (!builtin.cpu.arch.isMips64())
+    3
+else if (builtin.abi.isN32())
+    3
+else switch (builtin.cpu.arch.endian()) {
+    .big => 0x1203,
+    .little => 0x0312_0000,
+};
 const R_OR1K_RELATIVE = 21;
 const R_PPC_RELATIVE = 22;
 const R_RISCV_RELATIVE = 3;
@@ -65,6 +74,13 @@ const R_RELATIVE = switch (builtin.cpu.arch) {
     .xtensa, .xtensaeb => R_XTENSA_RELATIVE,
     else => @compileError("Missing R_RELATIVE definition for this target"),
 };
+
+inline fn relocType(info: elf.ElfN.Rel.Info) u32 {
+    // The symbol is zero, so the other half says nothing.
+    if (comptime builtin.cpu.arch.isMips64() and !builtin.abi.isN32() and builtin.cpu.arch.endian() == .little)
+        return info.sym;
+    return info.type;
+}
 
 // Obtain a pointer to the _DYNAMIC array.
 // We have to compute its address as a PC-relative quantity not to require a
@@ -408,7 +424,7 @@ pub fn relocate(phdrs: []const elf.ElfN.Phdr) void {
             @as([*]align(@alignOf(elf.ElfN.Rel)) const u8, @ptrFromInt(base_addr + rel))[0..sorted_dynv[elf.DT_RELSZ]],
         ));
         for (rels) |r| {
-            if (r.info.type != R_RELATIVE) continue;
+            if (relocType(r.info) != R_RELATIVE) continue;
             @as(*usize, @ptrFromInt(base_addr + r.offset)).* += base_addr;
         }
     }
@@ -419,7 +435,7 @@ pub fn relocate(phdrs: []const elf.ElfN.Phdr) void {
             @as([*]align(@alignOf(elf.ElfN.Rela)) const u8, @ptrFromInt(base_addr + rela))[0..sorted_dynv[elf.DT_RELASZ]],
         ));
         for (relas) |r| {
-            if (r.info.type != R_RELATIVE) continue;
+            if (relocType(r.info) != R_RELATIVE) continue;
             @as(*usize, @ptrFromInt(base_addr + r.offset)).* = base_addr + @as(usize, @bitCast(r.addend));
         }
     }

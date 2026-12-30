@@ -1623,6 +1623,7 @@ fn decl(p: *Parser) Error!bool {
             .name_tok = init_d.d.name,
             .@"inline" = decl_spec.@"inline" != null,
             .static = decl_spec.storage_class == .static,
+            .@"extern" = decl_spec.storage_class == .@"extern",
             .qt = p.func.qt.?,
             .body = null,
             .definition = null,
@@ -1679,6 +1680,7 @@ fn decl(p: *Parser) Error!bool {
                 .qt = init_d.d.qt,
                 .static = decl_spec.storage_class == .static,
                 .@"inline" = decl_spec.@"inline" != null,
+                .@"extern" = decl_spec.storage_class == .@"extern",
                 .body = null,
                 .definition = null,
             } }, @backingInt(decl_node));
@@ -6263,6 +6265,17 @@ const CallExpr = union(enum) {
                     .__builtin_mul_overflow,
                     .__builtin_isnan,
                     .__builtin_sub_overflow,
+                    .__builtin_isfinite,
+                    .__builtin_isnormal,
+                    .__builtin_issubnormal,
+                    .__builtin_issignaling,
+                    .__builtin_iszero,
+                    .__builtin_signbit,
+                    .__builtin_fpclassify,
+                    .__builtin_classify_type,
+                    .__builtin_clzg,
+                    .__builtin_ctzg,
+                    .__builtin_popcountg,
                     => false,
                     else => true,
                 },
@@ -6569,10 +6582,6 @@ const CallExpr = union(enum) {
 
                 .__atomic_exchange_n,
                 .__c11_atomic_exchange,
-                => {
-                    const second_param = args[1].qt(&p.tree);
-                    return second_param;
-                },
 
                 .__sync_fetch_and_add,
                 .__sync_fetch_and_and,
@@ -6592,9 +6601,11 @@ const CallExpr = union(enum) {
                 .__sync_lock_test_and_set,
                 .__sync_val_compare_and_swap,
                 => {
+                    // The value argument may have been promoted: the object decides.
                     if (args.len < 2) return .invalid;
-                    const second_param = args[1].qt(&p.tree);
-                    return second_param;
+                    const pointer = args[0].qt(&p.tree).get(p.comp, .pointer) orelse return .invalid;
+                    const object = pointer.child.unqualified();
+                    return if (object.get(p.comp, .atomic)) |atomic| atomic.unqualified() else object;
                 },
                 .__builtin_complex => {
                     const last_param = args[args.len - 1].qt(&p.tree);
@@ -6603,16 +6614,12 @@ const CallExpr = union(enum) {
                 },
                 .__atomic_compare_exchange,
                 .__atomic_compare_exchange_n,
+                .__c11_atomic_compare_exchange_strong,
+                .__c11_atomic_compare_exchange_weak,
                 .__c11_atomic_is_lock_free,
                 .__sync_bool_compare_and_swap,
                 => .bool,
 
-                .__c11_atomic_compare_exchange_strong,
-                .__c11_atomic_compare_exchange_weak,
-                => {
-                    const third_param = args[2].qt(&p.tree);
-                    return third_param;
-                },
 
                 .__builtin_elementwise_abs,
                 .__builtin_elementwise_bitreverse,
@@ -6681,7 +6688,8 @@ const CallExpr = union(enum) {
                     const first_param = args[0].qt(&p.tree);
                     if (first_param.isInvalid()) return .invalid;
                     if (!first_param.isPointer(p.comp)) return .invalid;
-                    return first_param.childType(p.comp);
+                    const object = first_param.childType(p.comp).unqualified();
+                    return if (object.get(p.comp, .atomic)) |atomic| atomic.unqualified() else object;
                 },
                 else => func_ty.return_type,
             },
@@ -6875,6 +6883,8 @@ pub const Result = struct {
     /// Adjust types for binary operation, returns true if the result can and should be evaluated.
     fn adjustTypes(a: *Result, tok: TokenIndex, b: *Result, p: *Parser, kind: enum {
         integer,
+        /// Each operand is promoted by itself, and the result has the type of the left one.
+        shift,
         arithmetic,
         boolean_logic,
         relational,
@@ -6940,10 +6950,15 @@ pub const Result = struct {
         const b_sk = b.qt.scalarKind(p.comp);
 
         if (a_sk.isInt() and b_sk.isInt()) {
+            if (kind == .shift) {
+                try a.usualUnaryConversion(p, tok);
+                try b.usualUnaryConversion(p, tok);
+                return;
+            }
             try a.usualArithmeticConversion(b, p, tok);
             return;
         }
-        if (kind == .integer) return a.invalidBinTy(tok, b, p);
+        if (kind == .integer or kind == .shift) return a.invalidBinTy(tok, b, p);
 
         if (a_sk.isArithmetic() and b_sk.isArithmetic()) {
             // <, <=, >, >= only work on real types
@@ -8224,6 +8239,7 @@ fn binaryExpr(p: *Parser, min_prec: Token.Precedence, eval: bool) Error!?Result 
                     .add_assign_expr => try lhs_dummy.adjustTypes(operator, &rhs, p, .add),
                     .shl_assign_expr,
                     .shr_assign_expr,
+                    => try lhs_dummy.adjustTypes(operator, &rhs, p, .shift),
                     .bit_and_assign_expr,
                     .bit_xor_assign_expr,
                     .bit_or_assign_expr,
@@ -8422,7 +8438,7 @@ fn binaryExpr(p: *Parser, min_prec: Token.Precedence, eval: bool) Error!?Result 
                     else => unreachable,
                 };
 
-                try lhs.adjustTypes(operator, &rhs, p, .integer);
+                try lhs.adjustTypes(operator, &rhs, p, .shift);
                 if (try lhs.shouldEval(&rhs, p, eval)) {
                     if (rhs.val.compare(.lt, .zero, p.comp)) {
                         try p.err(operator, .negative_shift_count, .{});
@@ -9095,6 +9111,7 @@ fn unExpr(p: *Parser, eval: bool) Error!?Result {
 
             var operand = try p.expectResult(try p.unExpr(eval));
             try operand.lvalConversion(p);
+            if (operand.qt.isInvalid()) return operand;
             const scalar_qt = if (operand.qt.get(p.comp, .vector)) |vec| vec.elem else operand.qt;
             if (!scalar_qt.isInt(p.comp) and !scalar_qt.isFloat(p.comp))
                 try p.err(tok, .invalid_argument_un, .{operand.qt});
@@ -9108,6 +9125,7 @@ fn unExpr(p: *Parser, eval: bool) Error!?Result {
 
             var operand = try p.expectResult(try p.unExpr(eval));
             try operand.lvalConversion(p);
+            if (operand.qt.isInvalid()) return operand;
             const scalar_qt = if (operand.qt.get(p.comp, .vector)) |vec| vec.elem else operand.qt;
             if (!scalar_qt.isInt(p.comp) and !scalar_qt.isFloat(p.comp))
                 try p.err(tok, .invalid_argument_un, .{operand.qt});
@@ -9186,6 +9204,7 @@ fn unExpr(p: *Parser, eval: bool) Error!?Result {
 
             var operand = try p.expectResult(try p.unExpr(eval));
             try operand.lvalConversion(p);
+            if (operand.qt.isInvalid()) return operand;
             try operand.usualUnaryConversion(p, tok);
 
             const scalar_qt = if (operand.qt.get(p.comp, .vector)) |vec| vec.elem else operand.qt;
@@ -10065,8 +10084,11 @@ fn callExpr(p: *Parser, lhs: Result) Error!Result {
 
         if (arg_count >= typed_params_len) {
             if (call_expr.shouldPromoteVarArg(arg_count)) switch (arg.qt.base(p.comp).type) {
-                .int => |int_ty| if (int_ty == .int) try arg.castToInt(p, arg.qt.promoteInt(p.comp), param_tok),
-                .float => |float_ty| if (float_ty == .double) try arg.castToFloat(p, .double),
+                .int, .bool, .@"enum" => try arg.castToInt(p, arg.qt.promoteInt(p.comp), param_tok),
+                .float => |float_ty| switch (float_ty) {
+                    .float, .fp16 => try arg.castToFloat(p, .double),
+                    else => {},
+                },
                 else => {},
             };
 

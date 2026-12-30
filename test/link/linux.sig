@@ -764,6 +764,429 @@ pub fn addCases(ctx: *LinkContext) void {
         const run = case.addRunArtifact(exe);
         run.expectStdErrEqual("arr_size: 25\n");
     }
+
+    if (ctx.includeTest("linker_script_layout")) |case| case: {
+        // The newer linker does not read linker scripts, and libc startup code is not needed here.
+        if (ctx.use_new_linker or ctx.link_libc) break :case;
+
+        const exe = case.addExecutable(.{
+            .name = "test",
+            .pic = false,
+            .sig_source_bytes =
+            \\extern const absolute: u8;
+            \\extern const table_start: [2]u32;
+            \\extern const table_end: u8;
+            \\extern const provided: u8;
+            \\extern const zero_start: u8;
+            \\extern const zero_end: u8;
+            \\export var zero: u32 = 0;
+            \\export const kept: u32 linksection(".table.b") = 2;
+            \\export const first: u32 linksection(".table.a") = 1;
+            \\// Wins over the PROVIDE of the script.
+            \\export var not_provided: u32 = 7;
+            \\pub fn main() void {
+            \\    const zero_address = @intFromPtr(&zero);
+            \\    std.debug.print("{x} {d} {d} {d} {x} {d} {}\n", .{
+            \\        @intFromPtr(&absolute),
+            \\        @as(*const volatile [2]u32, &table_start)[0],
+            \\        @as(*const volatile [2]u32, &table_start)[1],
+            \\        @intFromPtr(&table_end) - @intFromPtr(&table_start),
+            \\        @intFromPtr(&provided) - @intFromPtr(&table_start),
+            \\        not_provided,
+            \\        zero_address >= @intFromPtr(&zero_start) and zero_address < @intFromPtr(&zero_end),
+            \\    });
+            \\}
+            \\const std = @import("std");
+            \\
+            ,
+        });
+        exe.linkage = .static;
+        exe.setLinkerScript(ctx.b.addWriteFiles().add("layout.ld",
+            \\ENTRY(_start)
+            \\BASE = 32M;
+            \\SECTIONS
+            \\{
+            \\    absolute = 0x1230 + 4;
+            \\    . = BASE;
+            \\    .table : ALIGN(4K) {
+            \\        table_start = .;
+            \\        KEEP(*(SORT_BY_NAME(.table.*)))
+            \\        table_end = .;
+            \\    }
+            \\    PROVIDE(provided = table_start + 0x20);
+            \\    PROVIDE(not_provided = 0);
+            \\    .rodata : { *(.rodata .rodata.*) }
+            \\    .text : ALIGN(CONSTANT(MAXPAGESIZE)) { *(.text .text.*) }
+            \\    . = ALIGN(CONSTANT(MAXPAGESIZE));
+            \\    .tdata : { *(.tdata .tdata.*) }
+            \\    .tbss : { *(.tbss .tbss.*) }
+            \\    .data : { *(.data .data.*) }
+            \\    .bss : {
+            \\        zero_start = .;
+            \\        *(.bss .bss.*) *(COMMON)
+            \\        zero_end = .;
+            \\    }
+            \\    ASSERT(table_end - table_start == 8, "the table has two entries")
+            \\    /DISCARD/ : { *(.comment) }
+            \\}
+            \\
+        ));
+        const run = case.addRunArtifact(exe);
+        run.expectStdErrEqual("1234 1 2 8 20 7 true\n");
+    }
+
+    if (ctx.includeTest("linker_script_assert")) |case| case: {
+        if (ctx.use_new_linker or ctx.use_lld or ctx.link_libc) break :case;
+
+        const exe = case.addExecutable(.{
+            .name = "test",
+            .pic = false,
+            .sig_source_bytes =
+            \\pub fn main() void {}
+            \\
+            ,
+        });
+        exe.linkage = .static;
+        exe.setLinkerScript(ctx.b.addWriteFiles().add("assert.ld",
+            \\ASSERT(1 > 2, "one is not enough")
+            \\
+        ));
+        case.expectLinkErrors(exe, .{ .contains = "line 1: assertion failed: one is not enough" });
+    }
+
+    if (ctx.includeTest("version_script")) |case| case: {
+        if (ctx.use_new_linker or !ctx.link_libc) break :case;
+
+        const lib = case.addLibrary(.dynamic, .{
+            .name = "lib",
+            .sig_source_bytes =
+            \\export fn public_function() u32 {
+            \\    return hidden_function() + 1;
+            \\}
+            \\export fn hidden_function() u32 {
+            \\    return 41;
+            \\}
+            \\
+            ,
+        });
+        lib.setVersionScript(ctx.b.addWriteFiles().add("lib.map",
+            \\LIB_1.0 { global: public_*; local: *; };
+            \\
+        ));
+
+        const exe = case.addExecutable(.{
+            .name = "test",
+            .sig_source_bytes =
+            \\extern fn public_function() u32;
+            \\// Would be a duplicate of an exported symbol of the library otherwise, and be called from it.
+            \\export fn hidden_function() u32 {
+            \\    return 0;
+            \\}
+            \\pub fn main() void {
+            \\    std.debug.print("{d} {d}\n", .{ public_function(), hidden_function() });
+            \\}
+            \\const std = @import("std");
+            \\
+            ,
+        });
+        exe.linkage = .dynamic;
+        exe.rdynamic = true;
+        exe.root_module.linkLibrary(lib);
+        const run = case.addRunArtifact(exe);
+        run.expectStdErrEqual("42 0\n");
+    }
+
+    // The options below are only in the linker that replaces LLD, and in LLD.
+    if (ctx.includeTest("wrap")) |case| case: {
+        if (ctx.use_new_linker or ctx.link_libc) break :case;
+        const obj = case.addObject(.{
+            .name = "obj",
+            .sig_source_bytes =
+            \\export fn value() u32 {
+            \\    return 1;
+            \\}
+            \\
+            ,
+        });
+        const exe = case.addLinkCommand("test", &.{ source(ctx,
+            \\extern fn value() u32;
+            \\extern fn __real_value() u32;
+            \\export fn __wrap_value() u32 {
+            \\    return __real_value() + 10;
+            \\}
+            \\pub fn main() void {
+            \\    std.debug.print("{d}\n", .{value()});
+            \\}
+            \\const std = @import("std");
+            \\
+        ), obj.getEmittedBin() }, &.{"--wrap=value"});
+        case.addRunFile(exe).expectStdErrEqual("11\n");
+    }
+
+    if (ctx.includeTest("defsym")) |case| case: {
+        if (ctx.use_new_linker or ctx.link_libc) break :case;
+        const exe = case.addLinkCommand("test", &.{source(ctx,
+            \\extern const answer: u8;
+            \\extern fn other_name() u32;
+            \\export fn value() u32 {
+            \\    return 7;
+            \\}
+            \\pub fn main() void {
+            \\    std.debug.print("{x} {d}\n", .{ @intFromPtr(&answer), other_name() });
+            \\}
+            \\const std = @import("std");
+            \\
+        )}, &.{ "-fno-PIE", "--defsym=answer=0x1230+4", "--defsym=other_name=value" });
+        case.addRunFile(exe).expectStdErrEqual("1234 7\n");
+    }
+
+    if (ctx.includeTest("identical_code")) |case| case: {
+        // Assembly needs LLVM.
+        if (ctx.use_new_linker or ctx.link_libc or !ctx.use_llvm) break :case;
+        const obj = case.addObject(.{
+            .name = "obj",
+            // Never called. `first` and `second` refer to equal functions, `third` to another one.
+            .asm_source_bytes =
+            \\.section .text.leaf_a,"ax"
+            \\.globl leaf_a
+            \\leaf_a: .long 1
+            \\.section .text.leaf_b,"ax"
+            \\.globl leaf_b
+            \\leaf_b: .long 1
+            \\.section .text.leaf_c,"ax"
+            \\.globl leaf_c
+            \\leaf_c: .long 2
+            \\.section .text.first,"ax"
+            \\.globl first
+            \\first: .long leaf_a - .
+            \\.section .text.second,"ax"
+            \\.globl second
+            \\second: .long leaf_b - .
+            \\.section .text.third,"ax"
+            \\.globl third
+            \\third: .long leaf_c - .
+            \\
+            ,
+        });
+        const main_source = source(ctx,
+            \\extern const leaf_a: u8;
+            \\extern const leaf_b: u8;
+            \\extern const leaf_c: u8;
+            \\extern const first: u8;
+            \\extern const second: u8;
+            \\extern const third: u8;
+            \\fn address(p: *const u8) usize {
+            \\    return @as(*const volatile usize, &@intFromPtr(p)).*;
+            \\}
+            \\pub fn main() void {
+            \\    std.debug.print("{} {} {} {}\n", .{
+            \\        address(&leaf_a) == address(&leaf_b),
+            \\        address(&leaf_a) == address(&leaf_c),
+            \\        address(&first) == address(&second),
+            \\        address(&first) == address(&third),
+            \\    });
+            \\}
+            \\const std = @import("std");
+            \\
+        );
+        const all = case.addLinkCommand("all", &.{ main_source, obj.getEmittedBin() }, &.{"--icf=all"});
+        case.addRunFile(all).expectStdErrEqual("true false true false\n");
+        // The program uses the addresses.
+        const safe = case.addLinkCommand("safe", &.{ main_source, obj.getEmittedBin() }, &.{"--icf=safe"});
+        case.addRunFile(safe).expectStdErrEqual("false false false false\n");
+        const none = case.addLinkCommand("none", &.{ main_source, obj.getEmittedBin() }, &.{"--icf=none"});
+        case.addRunFile(none).expectStdErrEqual("false false false false\n");
+    }
+
+    if (ctx.includeTest("build_id")) |case| case: {
+        if (ctx.use_new_linker) break :case;
+        const exe = case.addLinkCommand("test", &.{source(ctx, hello)}, &.{"--build-id=0x0123456789abcdef"});
+        case.checkElf(exe, &.{ "build-id", "0123456789abcdef" });
+        case.addRunFile(exe).expectStdErrEqual("hello\n");
+    }
+
+    if (ctx.includeTest("emit_relocs")) |case| case: {
+        // The self-hosted code generator does not keep all relocations.
+        if (ctx.use_new_linker or ctx.use_lld or !ctx.use_llvm) break :case;
+        const exe = case.addLinkCommand("test", &.{source(ctx, hello)}, &.{"--emit-relocs"});
+        case.checkElf(exe, &.{"relocs"});
+        case.addRunFile(exe).expectStdErrEqual("hello\n");
+    }
+
+    if (ctx.includeTest("zlib_debug_sections")) |case| case: {
+        if (ctx.use_new_linker or ctx.use_lld) break :case;
+        const exe = case.addLinkCommand("test", &.{source(ctx, hello)}, &.{ "-fno-strip", "--compress-debug-sections=zlib" });
+        case.checkElf(exe, &.{ "zlib", ".debug_info" });
+        case.addRunFile(exe).expectStdErrEqual("hello\n");
+    }
+
+    if (ctx.includeTest("thin_archive")) |case| case: {
+        if (ctx.use_new_linker or ctx.link_libc) break :case;
+        const obj = case.addObject(.{
+            .name = "obj",
+            .sig_source_bytes =
+            \\export fn value() u32 {
+            \\    return 5;
+            \\}
+            \\
+            ,
+        });
+        const make = case.addElfTool("thin");
+        const archive = make.addOutputFileArg2("libthin.a", .{ .make_absolute = true });
+        make.addFileArg2(obj.getEmittedBin(), .{ .make_absolute = true });
+        const exe = case.addLinkCommand("test", &.{ source(ctx,
+            \\extern fn value() u32;
+            \\pub fn main() void {
+            \\    std.debug.print("{d}\n", .{value()});
+            \\}
+            \\const std = @import("std");
+            \\
+        ), archive }, &.{});
+        case.addRunFile(exe).expectStdErrEqual("5\n");
+    }
+
+    if (ctx.includeTest("linker_script_firmware")) |case| case: {
+        // LLD has no `FILL`.
+        if (ctx.use_new_linker or ctx.use_lld or ctx.link_libc) break :case;
+        const exe = case.addExecutable(.{
+            .name = "test",
+            .pic = false,
+            .sig_source_bytes =
+            \\extern const table_start: [16]u8;
+            \\extern const table_end: u8;
+            \\extern const rom_start: u8;
+            \\extern const rom_size: u8;
+            \\export const one: [2]u8 linksection(".table.a") = .{ 1, 2 };
+            \\export const two: [2]u8 linksection(".table.b") = .{ 3, 4 };
+            \\pub fn main() void {
+            \\    const table: *const volatile [16]u8 = &table_start;
+            \\    const bytes: [16]u8 = table.*;
+            \\    std.debug.print("{x} {d} {x} {x}\n", .{
+            \\        @as([]const u8, &bytes),
+            \\        @intFromPtr(&table_end) - @intFromPtr(&table_start),
+            \\        @intFromPtr(&rom_start),
+            \\        @intFromPtr(&rom_size),
+            \\    });
+            \\}
+            \\const std = @import("std");
+            \\
+            ,
+        });
+        exe.linkage = .static;
+        const files = ctx.b.addWriteFiles();
+        _ = files.add("regions.ld",
+            \\MEMORY
+            \\{
+            \\    rom (rx) : ORIGIN = 32M, LENGTH = 32M
+            \\    ram (rw!x) : ORIGIN = 64M, LENGTH = 32M
+            \\}
+            \\
+        );
+        exe.setLinkerScript(files.add("firmware.ld",
+            \\INCLUDE regions.ld
+            \\ENTRY(_start)
+            \\PHDRS
+            \\{
+            \\    code PT_LOAD FILEHDR PHDRS FLAGS(5);
+            \\    data PT_LOAD FLAGS(6);
+            \\    tls PT_TLS;
+            \\    stack PT_GNU_STACK FLAGS(6);
+            \\}
+            \\rom_start = ORIGIN(rom);
+            \\rom_size = LENGTH(rom);
+            \\SECTIONS
+            \\{
+            \\    .table (ORIGIN(rom) + SIZEOF_HEADERS) : ALIGN(16) SUBALIGN(4) {
+            \\        table_start = .;
+            \\        KEEP(*(.table.a))
+            \\        KEEP(*(.table.b))
+            \\        . = table_start + 12;
+            \\        FILL(0xaabbccdd)
+            \\        . = table_start + 16;
+            \\        table_end = .;
+            \\    } > rom :code =0xee
+            \\    .rodata : { *(.rodata .rodata.*) } > rom
+            \\    .eh_frame : { *(.eh_frame) } > rom
+            \\    .text : { *(.text .text.*) } > rom
+            \\    .tdata : { *(.tdata .tdata.*) } > ram :data :tls
+            \\    .tbss : { *(.tbss .tbss.*) } > ram :data :tls
+            \\    .data : { *(.data .data.*) } > ram :data
+            \\    .bss : { *(.bss .bss.*) *(COMMON) } > ram :data
+            \\}
+            \\
+        ));
+        const run = case.addRunArtifact(exe);
+        run.expectStdErrEqual("0102eeee0304eeeeeeeeeeeeaabbccdd 16 2000000 2000000\n");
+    }
+
+    if (ctx.includeTest("linker_script_region_full")) |case| case: {
+        if (ctx.use_new_linker or ctx.use_lld or ctx.link_libc) break :case;
+        const exe = case.addExecutable(.{
+            .name = "test",
+            .pic = false,
+            .sig_source_bytes = hello,
+        });
+        exe.linkage = .static;
+        exe.setLinkerScript(ctx.b.addWriteFiles().add("full.ld",
+            \\MEMORY { tiny : ORIGIN = 32M, LENGTH = 16 }
+            \\SECTIONS { .text : { *(.text .text.*) } > tiny }
+            \\
+        ));
+        case.expectLinkErrors(exe, .{ .contains = "line 2: .text does not fit into the memory region tiny" });
+    }
+
+    if (ctx.includeTest("linker_script_far_call")) |case| case: {
+        if (ctx.use_new_linker or ctx.link_libc) break :case;
+        const exe = case.addExecutable(.{
+            .name = "test",
+            .pic = false,
+            .sig_source_bytes =
+            \\noinline fn far(x: u32) linksection(".far") callconv(.c) u32 {
+            \\    return x * 2 + near(x);
+            \\}
+            \\noinline fn near(x: u32) callconv(.c) u32 {
+            \\    return x + 1;
+            \\}
+            \\var input: u32 = 10;
+            \\pub fn main() void {
+            \\    std.debug.print("{d}\n", .{far(@as(*volatile u32, &input).*)});
+            \\}
+            \\const std = @import("std");
+            \\
+            ,
+        });
+        exe.linkage = .static;
+        exe.setLinkerScript(ctx.b.addWriteFiles().add("far.ld",
+            \\SECTIONS
+            \\{
+            \\    . = 32M;
+            \\    .rodata : { *(.rodata .rodata.*) }
+            \\    .text : ALIGN(CONSTANT(MAXPAGESIZE)) { *(.text .text.*) }
+            \\    . = ALIGN(CONSTANT(MAXPAGESIZE));
+            \\    .tdata : { *(.tdata .tdata.*) }
+            \\    .tbss : { *(.tbss .tbss.*) }
+            \\    .data : { *(.data .data.*) }
+            \\    .bss : { *(.bss .bss.*) *(COMMON) }
+            \\    . = 512M;
+            \\    .far : { *(.far) }
+            \\}
+            \\
+        ));
+        const run = case.addRunArtifact(exe);
+        run.expectStdErrEqual("31\n");
+    }
+}
+
+const hello =
+    \\pub fn main() void {
+    \\    std.debug.print("hello\n", .{});
+    \\}
+    \\const std = @import("std");
+    \\
+;
+
+fn source(ctx: *LinkContext, bytes: []const u8) std.Build.LazyPath {
+    return ctx.b.addWriteFiles().add("main.sig", bytes);
 }
 
 const LinkContext = @import("../tests.sig").LinkContext;

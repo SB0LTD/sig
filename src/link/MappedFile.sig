@@ -32,8 +32,18 @@ io_err: ?IoError,
 /// If locked, modifying the node layout is not allowed.
 /// Modifying node content is always allowed.
 nodes_lock: std.debug.SafetyLock = .{},
+/// Whether nodes may be moved together to get rid of unused space. The linker sets it after `map`,
+/// if it writes the file only once: room to grow is of no use then. See `compact`.
+compacts: bool = false,
+/// The size of the root node from which `maybeCompact` looks at the unused space again.
+compact_limit: u64 = compact_slack,
+/// How long the file is. After `compact` that can be more than the size of the root node.
+file_len: u64 = 0,
 
 pub const growth_factor = 4;
+
+/// With `compacts`, more unused space than half of the used space and this much is given up.
+const compact_slack = 16 * 1024 * 1024;
 
 pub const IoError = Io.UnexpectedError || error{
     DiskQuota,
@@ -201,6 +211,8 @@ pub fn map(
         .fallocate_insert_range_unsupported = false,
         .fallocate_punch_hole_unsupported = false,
     };
+
+    mf.file_len = size;
 
     const root_location: Node.Location = l: {
         if (std.math.cast(u32, size)) |small_size| {
@@ -767,6 +779,7 @@ pub const Node = extern struct {
         ) Error!void {
             _, const current_size = ni.location(mf).resolve(mf);
             if (current_size >= min_size) return;
+            try mf.maybeCompact(gpa);
             const new_size = ni.alignment(mf).forward(min_size +| min_size / growth_factor);
             try mf.growNode(gpa, ni, new_size, .{
                 .exact_size = false,
@@ -787,10 +800,13 @@ pub const Node = extern struct {
             switch (std.math.order(size, old_size)) {
                 .lt => try mf.shrinkLeafNode(gpa, ni, size),
                 .eq => {}, // `old_size` must be well-aligned, so `size` is too
-                .gt => try mf.growNode(gpa, ni, size, .{
-                    .exact_size = true,
-                    .move_footers = false, // irrelevant, since we have no footers
-                }),
+                .gt => {
+                    try mf.maybeCompact(gpa);
+                    try mf.growNode(gpa, ni, size, .{
+                        .exact_size = true,
+                        .move_footers = false, // irrelevant, since we have no footers
+                    });
+                },
             }
             mf.updateWriters();
         }
@@ -806,6 +822,7 @@ pub const Node = extern struct {
             mf: *MappedFile,
             new_alignment: Alignment,
         ) Error!void {
+            try mf.maybeCompact(gpa);
             try mf.realignNode(gpa, ni, new_alignment);
             mf.updateWriters();
         }
@@ -861,29 +878,30 @@ pub const Node = extern struct {
             data: []const []const u8,
             splat: usize,
         ) Io.Writer.Error!usize {
-            const pattern = data[data.len - 1];
-            const splat_len = pattern.len * splat;
-            const start_len = interface.end;
             assert(data.len != 0);
-            for (data) |bytes| {
-                try growingRebase(interface, interface.end, bytes.len + splat_len + 1);
+            const pattern = data[data.len - 1];
+            const start_len = interface.end;
+            // Grow once, by what is written and no more.
+            var total_len: usize = pattern.len * splat;
+            for (data[0 .. data.len - 1]) |bytes| total_len += bytes.len;
+            try growingRebase(interface, interface.end, total_len);
+            for (data[0 .. data.len - 1]) |bytes| {
                 @memcpy(interface.buffer[interface.end..][0..bytes.len], bytes);
                 interface.end += bytes.len;
             }
-            if (splat == 0) {
-                interface.end -= pattern.len;
-            } else switch (pattern.len) {
+            switch (pattern.len) {
                 0 => {},
                 1 => {
-                    @memset(interface.buffer[interface.end..][0 .. splat - 1], pattern[0]);
-                    interface.end += splat - 1;
+                    @memset(interface.buffer[interface.end..][0..splat], pattern[0]);
+                    interface.end += splat;
                 },
-                else => for (0..splat - 1) |_| {
+                else => for (0..splat) |_| {
                     @memcpy(interface.buffer[interface.end..][0..pattern.len], pattern);
                     interface.end += pattern.len;
                 },
             }
-            return interface.end - start_len;
+            assert(interface.end - start_len == total_len);
+            return total_len;
         }
 
         fn sendFile(
@@ -968,6 +986,8 @@ fn addNode(mf: *MappedFile, gpa: Allocator, opts: struct {
 
     const trace = tracy.trace(@src());
     defer trace.end();
+
+    try mf.maybeCompact(gpa);
 
     try mf.nodes.ensureUnusedCapacity(gpa, 1);
     try mf.large.ensureUnusedCapacity(gpa, 2);
@@ -1112,13 +1132,7 @@ fn shrinkLeafNode(
             };
             return error.MappedFileIo;
         };
-        mf.memory_map.file.setLength(mf.io, new_size) catch |err| switch (err) {
-            error.Canceled => |e| return e,
-            else => |e| {
-                mf.io_err = e;
-                return error.MappedFileIo;
-            },
-        };
+        try mf.setFileLength(new_size);
         try mf.ensureTotalCapacityPrecise(@intCast(new_size));
         try ni.setLocation(gpa, mf, old_offset, new_size);
         return;
@@ -1207,6 +1221,42 @@ fn shrinkLeafNode(
     }
 }
 
+/// The new size of a node that has to have room for at least `min_size` bytes of children.
+///
+/// The room to grow is a part of the *old* size, so that it exists once. When a node grows by a
+/// quarter, the nodes around it grow by the same number of bytes, and have no reason to take a
+/// quarter more each.
+fn grownSize(mf: *const MappedFile, ni: Node.Index, min_size: u64) u64 {
+    _, const old_size = ni.location(mf).resolve(mf);
+    return ni.alignment(mf).forward(@max(min_size, old_size +| old_size / growth_factor));
+}
+
+/// Makes the file at least `new_len` bytes long.
+fn growFile(mf: *MappedFile, new_len: u64) Error!void {
+    if (new_len <= mf.file_len) return;
+    mf.memory_map.write(mf.io) catch |err| {
+        mf.io_err = switch (err) {
+            error.Canceled => |e| return e,
+            error.WouldBlock => error.Unexpected, // file was not opened as non-blocking
+            error.NotOpenForWriting => error.Unexpected, // we definitely opened the file for writing
+            else => |e| e,
+        };
+        return error.MappedFileIo;
+    };
+    try mf.setFileLength(new_len);
+}
+
+fn setFileLength(mf: *MappedFile, new_len: u64) Error!void {
+    mf.memory_map.file.setLength(mf.io, new_len) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        else => |e| {
+            mf.io_err = e;
+            return error.MappedFileIo;
+        },
+    };
+    mf.file_len = new_len;
+}
+
 const GrowOptions = struct {
     /// If `true`, the node size must be set to exactly the given size.
     ///
@@ -1251,22 +1301,7 @@ fn growNode(
             return;
         }
 
-        mf.memory_map.write(mf.io) catch |err| {
-            mf.io_err = switch (err) {
-                error.Canceled => |e| return e,
-                error.WouldBlock => error.Unexpected, // file was not opened as non-blocking
-                error.NotOpenForWriting => error.Unexpected, // we definitely opened the file for writing
-                else => |e| e,
-            };
-            return error.MappedFileIo;
-        };
-        mf.memory_map.file.setLength(mf.io, new_size) catch |err| switch (err) {
-            error.Canceled => |e| return e,
-            else => |e| {
-                mf.io_err = e;
-                return error.MappedFileIo;
-            },
-        };
+        try mf.growFile(new_size);
         try mf.ensureTotalCapacityPrecise(@intCast(new_size));
         try ni.setLocation(gpa, mf, old_offset, new_size);
         if (grow_options.move_footers) {
@@ -1464,9 +1499,7 @@ fn growNode(
                         if (old_size + available_size < new_size) {
                             _, const old_parent_size: u64 = parent_ni.location(mf).resolve(mf);
                             const min_parent_size = old_parent_size + (new_size - old_size - available_size);
-                            const new_parent_size = parent_ni.alignment(mf).forward(
-                                min_parent_size +| min_parent_size / growth_factor,
-                            );
+                            const new_parent_size = mf.grownSize(parent_ni, min_parent_size);
                             try mf.growNode(gpa, parent_ni, new_parent_size, .{
                                 .exact_size = false,
                                 .move_footers = true,
@@ -1798,9 +1831,7 @@ fn growFloatingNodeWithAlignment(
             }
 
             // Grow the parent and move to the end of the parent.
-            const new_parent_size = parent_ni.alignment(mf).forward(
-                min_parent_size +| min_parent_size / growth_factor,
-            );
+            const new_parent_size = mf.grownSize(parent_ni, min_parent_size);
             try mf.growNode(gpa, parent_ni, new_parent_size, .{
                 .exact_size = false,
                 .move_footers = true,
@@ -2013,13 +2044,7 @@ fn growNodeViaInsertRange(
     // If we happen to be inserting at the very end of the file, we need to resize the file instead
     // of using `FALLOCATE_FL_INSERT_RANGE`.
     if (range_file_offset == Node.Index.root.location(mf).resolve(mf)[1]) {
-        mf.memory_map.file.setLength(mf.io, range_file_offset + range_size) catch |err| switch (err) {
-            error.Canceled => |e| return e,
-            else => |e| {
-                mf.io_err = e;
-                return error.MappedFileIo;
-            },
-        };
+        try mf.growFile(range_file_offset + range_size);
     } else {
         while (true) switch (linux.errno(linux.fallocate(
             mf.memory_map.file.handle,
@@ -2027,7 +2052,10 @@ fn growNodeViaInsertRange(
             @intCast(range_file_offset),
             @intCast(range_size),
         ))) {
-            .SUCCESS => break,
+            .SUCCESS => {
+                mf.file_len += range_size;
+                break;
+            },
             .INTR => continue,
             .NOSYS, .OPNOTSUPP => {
                 // After all that setup work, it turns out the operation is actually unsupported!
@@ -2134,9 +2162,7 @@ fn ensureAdditionalHeaderCapacity(
         // This node has only headers and footers.
         const min_parent_size = headers_size + extra_capacity + footers_size;
         if (parent_size < min_parent_size) {
-            const new_parent_size = parent_ni.alignment(mf).forward(
-                min_parent_size +| min_parent_size / growth_factor,
-            );
+            const new_parent_size = mf.grownSize(parent_ni, min_parent_size);
             try mf.growNode(gpa, parent_ni, new_parent_size, .{
                 .exact_size = false,
                 .move_footers = true,
@@ -2219,9 +2245,7 @@ fn ensureAdditionalHeaderCapacity(
     // we're moving there of course).
     const min_parent_size = dest_offset + moving_size + footers_size;
     if (parent_size < min_parent_size) {
-        const new_parent_size = parent_ni.alignment(mf).forward(
-            min_parent_size +| min_parent_size / growth_factor,
-        );
+        const new_parent_size = mf.grownSize(parent_ni, min_parent_size);
         try mf.growNode(gpa, parent_ni, new_parent_size, .{
             .exact_size = false,
             .move_footers = true,
@@ -2399,6 +2423,300 @@ fn realignNode(
     }
 
     ni.get(mf).flags.alignment = new_align;
+}
+
+/// Compacts, if `compacts` is set and too much of the file is unused.
+///
+/// Nodes that grow leave their old place behind, and only a neighbor can make use of it. This puts
+/// a bound on what that adds up to: a file that grows by a constant factor between two calls that
+/// do something is copied a constant number of times altogether.
+fn maybeCompact(mf: *MappedFile, gpa: Allocator) Error!void {
+    if (!mf.compacts) return;
+    _, const old_size = Node.Index.root.location(mf).resolve(mf);
+    if (old_size <= mf.compact_limit) return;
+
+    var plan: Plan = try .init(gpa, mf, true);
+    defer plan.deinit(gpa);
+    const used = plan.sizes[@backingInt(Node.Index.root)];
+    const limit = used +| used / 2 +| compact_slack;
+    const new_size = if (old_size > limit) new_size: {
+        try mf.applyPlan(gpa, &plan);
+        break :new_size used;
+    } else old_size;
+    // Looking at every node costs something too: do it again only when the file has grown a bit.
+    mf.compact_limit = @max(limit, new_size +| new_size / 8);
+}
+
+/// Moves all nodes together, so that nothing but the alignment of the next node is between two of
+/// them, and nothing but its own alignment at the end of each. Their order stays the same, and so
+/// does the size of leaf nodes: shrink those first where they have room to grow.
+///
+/// Every node whose offset or size changes is reported in `updates` like after any other change.
+/// Invalidates all slices.
+///
+/// `truncate` says whether the file is to be cut to its new size.
+pub fn compact(mf: *MappedFile, gpa: Allocator, truncate: bool) Error!void {
+    {
+        var plan: Plan = try .init(gpa, mf, false);
+        defer plan.deinit(gpa);
+        try mf.applyPlan(gpa, &plan);
+    }
+    _, const size = Node.Index.root.location(mf).resolve(mf);
+    if (!truncate or (mf.file_len == size and mf.memory_map.memory.len == size)) return;
+
+    mf.memory_map.write(mf.io) catch |err| {
+        mf.io_err = switch (err) {
+            error.Canceled => |e| return e,
+            error.WouldBlock => error.Unexpected, // file was not opened as non-blocking
+            error.NotOpenForWriting => error.Unexpected, // we definitely opened the file for writing
+            else => |e| e,
+        };
+        return error.MappedFileIo;
+    };
+    // Windows does not cut a file that is mapped.
+    mf.unmap();
+    try mf.setFileLength(size);
+    try mf.ensureTotalCapacityPrecise(@intCast(size));
+    mf.updateWriters();
+}
+
+/// Gives up what the leaf node `ni` has after its first `used_size` bytes, if `compacts` is set.
+/// To be called when its content is complete.
+pub fn trim(mf: *MappedFile, gpa: Allocator, ni: Node.Index, used_size: u64) Error!void {
+    if (!mf.compacts) return;
+    _, const old_size = ni.location(mf).resolve(mf);
+    const new_size = ni.alignment(mf).forward(used_size);
+    if (new_size < old_size) try ni.resizeLeaf(gpa, mf, new_size);
+}
+
+/// A new layout for all nodes, in their present order.
+const Plan = struct {
+    /// Indexed by node, relative to the parent.
+    offsets: []u64,
+    /// Indexed by node.
+    sizes: []u64,
+    /// Whether nodes that contain leaf nodes get some room for more.
+    room: bool,
+
+    fn init(gpa: Allocator, mf: *const MappedFile, room: bool) Allocator.Error!Plan {
+        const offsets = try gpa.alloc(u64, mf.nodes.items.len);
+        errdefer gpa.free(offsets);
+        const sizes = try gpa.alloc(u64, mf.nodes.items.len);
+        errdefer comptime unreachable;
+        var plan: Plan = .{ .offsets = offsets, .sizes = sizes, .room = room };
+        offsets[@backingInt(Node.Index.root)] = 0;
+        plan.place(mf, .root);
+        return plan;
+    }
+
+    fn deinit(plan: *Plan, gpa: Allocator) void {
+        gpa.free(plan.offsets);
+        gpa.free(plan.sizes);
+        plan.* = undefined;
+    }
+
+    /// Sets the size of `ni`, and the offsets and sizes of everything in it.
+    fn place(plan: *Plan, mf: *const MappedFile, ni: Node.Index) void {
+        if (ni.first(mf) == .none) {
+            _, plan.sizes[@backingInt(ni)] = ni.location(mf).resolve(mf);
+            return;
+        }
+        var end: u64 = 0;
+        var footers_size: u64 = 0;
+        var has_floating_leaf = false;
+        var child_oni = ni.first(mf);
+        while (child_oni.unwrap()) |child_ni| : (child_oni = child_ni.next(mf)) {
+            plan.place(mf, child_ni);
+            const size = plan.sizes[@backingInt(child_ni)];
+            switch (child_ni.position(mf)) {
+                .header => {
+                    plan.offsets[@backingInt(child_ni)] = end;
+                    end += size;
+                },
+                .floating => {
+                    const offset = child_ni.alignment(mf).forward(end);
+                    plan.offsets[@backingInt(child_ni)] = offset;
+                    end = offset + size;
+                    if (child_ni.first(mf) == .none) has_floating_leaf = true;
+                },
+                .footer => {
+                    // Relative to the first footer until the size of `ni` is known.
+                    plan.offsets[@backingInt(child_ni)] = footers_size;
+                    footers_size += size;
+                },
+            }
+        }
+        if (plan.room and has_floating_leaf) end += end / 8;
+        const size = ni.alignment(mf).forward(end + footers_size);
+        plan.sizes[@backingInt(ni)] = size;
+
+        var footer_oni = ni.firstFooter(mf);
+        while (footer_oni.unwrap()) |footer_ni| : (footer_oni = footer_ni.next(mf)) {
+            plan.offsets[@backingInt(footer_ni)] += size - footers_size;
+        }
+    }
+};
+
+/// Bytes that move together. The offsets are relative to the start of the file.
+const Piece = struct {
+    old: u64,
+    new: u64,
+    len: u64,
+
+    fn append(pieces: *std.ArrayList(Piece), gpa: Allocator, piece: Piece) Allocator.Error!void {
+        if (piece.len == 0) return;
+        if (pieces.items.len > 0) {
+            const last = &pieces.items[pieces.items.len - 1];
+            if (last.old + last.len == piece.old and last.new + last.len == piece.new) {
+                last.len += piece.len;
+                return;
+            }
+        }
+        try pieces.append(gpa, piece);
+    }
+};
+
+fn applyPlan(mf: *MappedFile, gpa: Allocator, plan: *const Plan) Error!void {
+    mf.nodes_lock.assertUnlocked();
+
+    const trace = tracy.trace(@src());
+    defer trace.end();
+
+    _, const old_size = Node.Index.root.location(mf).resolve(mf);
+    const new_size = plan.sizes[@backingInt(Node.Index.root)];
+    if (new_size > old_size) {
+        // Only the room to grow can need more than there is.
+        assert(plan.room);
+        try mf.growFile(new_size);
+        try mf.ensureTotalCapacityPrecise(@intCast(new_size));
+    }
+
+    var pieces: std.ArrayList(Piece) = .empty;
+    defer pieces.deinit(gpa);
+    try mf.collectPieces(gpa, plan, &pieces, .root, 0, 0);
+
+    // The order of the pieces does not change. So those that move down never reach one that moves
+    // up, and it is enough to begin with the first of the former and with the last of the latter.
+    const memory = mf.memory_map.memory;
+    for (pieces.items) |piece| {
+        if (piece.new < piece.old) @memmove(
+            memory[@intCast(piece.new)..][0..@intCast(piece.len)],
+            memory[@intCast(piece.old)..][0..@intCast(piece.len)],
+        );
+    }
+    var piece_index = pieces.items.len;
+    while (piece_index > 0) {
+        piece_index -= 1;
+        const piece = pieces.items[piece_index];
+        if (piece.new > piece.old) @memmove(
+            memory[@intCast(piece.new)..][0..@intCast(piece.len)],
+            memory[@intCast(piece.old)..][0..@intCast(piece.len)],
+        );
+    }
+    var end: u64 = 0;
+    for (pieces.items) |piece| {
+        if (piece.new > end) try mf.zeroRange(end, piece.new - end);
+        end = piece.new + piece.len;
+    }
+    const zero_end = @max(old_size, new_size);
+    if (zero_end > end) try mf.zeroRange(end, zero_end - end);
+
+    try Node.Index.root.setLocation(gpa, mf, 0, new_size);
+    try mf.applyPlanToChildren(gpa, plan, .root);
+    mf.updateWriters();
+}
+
+fn collectPieces(
+    mf: *const MappedFile,
+    gpa: Allocator,
+    plan: *const Plan,
+    pieces: *std.ArrayList(Piece),
+    ni: Node.Index,
+    old_file_offset: u64,
+    new_file_offset: u64,
+) Allocator.Error!void {
+    _, const old_size = ni.location(mf).resolve(mf);
+    const new_size = plan.sizes[@backingInt(ni)];
+    if (ni.first(mf) == .none) {
+        assert(old_size == new_size);
+        return Piece.append(pieces, gpa, .{ .old = old_file_offset, .new = new_file_offset, .len = old_size });
+    }
+    var old_end: u64 = 0;
+    var new_end: u64 = 0;
+    var child_oni = ni.first(mf);
+    while (child_oni.unwrap()) |child_ni| : (child_oni = child_ni.next(mf)) {
+        const old_child_offset, const old_child_size = child_ni.location(mf).resolve(mf);
+        const new_child_offset = plan.offsets[@backingInt(child_ni)];
+        // Padding can have a meaning, for example in debug information. The linker writes it again
+        // where it learns that a node has moved, but it does not when only the parent has.
+        if (old_child_offset - old_end == new_child_offset - new_end) try Piece.append(pieces, gpa, .{
+            .old = old_file_offset + old_end,
+            .new = new_file_offset + new_end,
+            .len = old_child_offset - old_end,
+        });
+        try mf.collectPieces(
+            gpa,
+            plan,
+            pieces,
+            child_ni,
+            old_file_offset + old_child_offset,
+            new_file_offset + new_child_offset,
+        );
+        old_end = old_child_offset + old_child_size;
+        new_end = new_child_offset + plan.sizes[@backingInt(child_ni)];
+    }
+    if (old_size - old_end == new_size - new_end) try Piece.append(pieces, gpa, .{
+        .old = old_file_offset + old_end,
+        .new = new_file_offset + new_end,
+        .len = old_size - old_end,
+    });
+}
+
+fn applyPlanToChildren(
+    mf: *MappedFile,
+    gpa: Allocator,
+    plan: *const Plan,
+    ni: Node.Index,
+) Allocator.Error!void {
+    var child_oni = ni.first(mf);
+    while (child_oni.unwrap()) |child_ni| : (child_oni = child_ni.next(mf)) {
+        try child_ni.setLocation(
+            gpa,
+            mf,
+            plan.offsets[@backingInt(child_ni)],
+            plan.sizes[@backingInt(child_ni)],
+        );
+        try mf.applyPlanToChildren(gpa, plan, child_ni);
+    }
+}
+
+/// Fills the space between the nodes in `ni`, and after the last one, with copies of `pattern`.
+/// They start at multiples of its length within `ni`. Leaf nodes stay as they are.
+pub fn fillPadding(mf: *MappedFile, ni: Node.Index, pattern: []const u8) void {
+    if (ni.first(mf) == .none) return;
+    const bytes = ni.slice(mf);
+    var end: u64 = 0;
+    var child_oni = ni.first(mf);
+    while (child_oni.unwrap()) |child_ni| : (child_oni = child_ni.next(mf)) {
+        const child_offset, const child_size = child_ni.location(mf).resolve(mf);
+        fillBytes(bytes[0..@intCast(child_offset)], end, pattern);
+        end = child_offset + child_size;
+        mf.fillPadding(child_ni, pattern);
+    }
+    fillBytes(bytes, end, pattern);
+}
+
+/// Like `fillPadding`, for what is after the first `content_size` bytes of a leaf node.
+pub fn fillLeafPadding(mf: *MappedFile, ni: Node.Index, content_size: u64, pattern: []const u8) void {
+    assert(ni.first(mf) == .none);
+    fillBytes(ni.slice(mf), content_size, pattern);
+}
+
+fn fillBytes(bytes: []u8, start: u64, pattern: []const u8) void {
+    var offset: usize = @intCast(std.mem.alignForward(u64, start, pattern.len));
+    while (offset + pattern.len <= bytes.len) : (offset += pattern.len) {
+        @memcpy(bytes[offset..][0..pattern.len], pattern);
+    }
 }
 
 fn updateWriters(mf: *const MappedFile) void {
@@ -2669,6 +2987,97 @@ fn verifyNode(mf: *MappedFile, parent_ni: Node.Index) void {
     }
 }
 
+test "compact" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    var tmp_file = try tmp_dir.dir.createFile(io, "test.mf", .{ .read = true });
+    defer tmp_file.close(io);
+
+    var mf: MappedFile = .init;
+    defer mf.deinit(gpa);
+    try mf.map(gpa, io, tmp_file);
+
+    // Two sections whose parts are added in turn, and something at the end of the file.
+    const header_ni = try Node.Index.root.addOnlyHeaderChild(gpa, &mf, .{ .size = 20 });
+    @memset(header_ni.slice(&mf), 0x11);
+    const footer_ni = try Node.Index.root.addOnlyFooterChild(gpa, &mf, .{ .size = 12 });
+    @memset(footer_ni.slice(&mf), 0x22);
+    var sections: [2]Node.Index = undefined;
+    for (&sections) |*ni| ni.* = try Node.Index.root.addFloatingChild(gpa, &mf, .{ .alignment = .@"64" });
+    var parts: [2][500]Node.Index = undefined;
+    for (0..500) |i| for (sections, 0..) |section_ni, k| {
+        const part_ni = try section_ni.addFloatingChild(gpa, &mf, .{ .alignment = .@"16" });
+        parts[k][i] = part_ni;
+        try part_ni.resizeLeaf(gpa, &mf, 16 * (1 + i % 5));
+        @memset(part_ni.slice(&mf), @truncate(2 * i + k));
+    };
+    mf.verify();
+
+    try mf.compact(gpa, true);
+    mf.verify();
+    try std.testing.expectEqual((try tmp_file.stat(io)).size, Node.Index.root.location(&mf).resolve(&mf)[1]);
+    try std.testing.expectEqual(mf.memory_map.memory.len, Node.Index.root.location(&mf).resolve(&mf)[1]);
+    for (header_ni.sliceConst(&mf)) |byte| try std.testing.expectEqual(0x11, byte);
+    for (footer_ni.sliceConst(&mf)) |byte| try std.testing.expectEqual(0x22, byte);
+    for (sections, 0..) |section_ni, k| {
+        for (parts[k], 0..) |part_ni, i| {
+            for (part_ni.sliceConst(&mf)) |byte| try std.testing.expectEqual(@as(u8, @truncate(2 * i + k)), byte);
+        }
+        var offset: u64 = 0;
+        var part_oni = section_ni.first(&mf);
+        while (part_oni.unwrap()) |part_ni| : (part_oni = part_ni.next(&mf)) {
+            const part_offset, const part_size = part_ni.location(&mf).resolve(&mf);
+            try std.testing.expectEqual(offset, part_offset);
+            offset += part_size;
+        }
+        try std.testing.expectEqual(Alignment.@"64".forward(offset), section_ni.location(&mf).resolve(&mf)[1]);
+    }
+
+    // It goes on from there.
+    try parts[0][0].resizeLeaf(gpa, &mf, 4096);
+    try sections[1].ensureMinimumSize(gpa, &mf, 100_000);
+    mf.verify();
+    for (parts[1][499].sliceConst(&mf)) |byte| try std.testing.expectEqual(@as(u8, @truncate(2 * 499 + 1)), byte);
+
+    mf.fillPadding(sections[1], &.{ 0xcc, 0xcd });
+    const section = sections[1].sliceConst(&mf);
+    try std.testing.expectEqualSlices(u8, &.{ 0xcc, 0xcd }, section[section.len - 2 ..]);
+}
+
+test "unused space is bounded" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    var tmp_file = try tmp_dir.dir.createFile(io, "test.mf", .{ .read = true });
+    defer tmp_file.close(io);
+
+    var mf: MappedFile = .init;
+    defer mf.deinit(gpa);
+    try mf.map(gpa, io, tmp_file);
+    mf.compacts = true;
+
+    // Tables between which others are, so that no one finds its old place again.
+    var tables: [6]Node.Index = undefined;
+    for (&tables) |*ni| ni.* = try Node.Index.root.addFloatingChild(gpa, &mf, .{ .alignment = .@"16" });
+    const step = 128 * 1024;
+    for (1..100) |i| for (tables, 0..) |ni, k| {
+        try ni.resizeLeaf(gpa, &mf, i * step);
+        ni.slice(&mf)[(i - 1) * step] = @intCast(i + k);
+        const used = (i * tables.len) * step;
+        _, const size = Node.Index.root.location(&mf).resolve(&mf);
+        try std.testing.expect(size <= 2 * used + 4 * compact_slack);
+    };
+    mf.verify();
+    for (tables, 0..) |ni, k| for (1..100) |i| {
+        try std.testing.expectEqual(i + k, ni.sliceConst(&mf)[(i - 1) * step]);
+    };
+}
+
 test "fuzz node operations" {
     try std.testing.fuzz({}, fuzzOneNodeOperations, .{});
 }
@@ -2735,7 +3144,7 @@ fn fuzzOneNodeOperations(_: void, smith: *std.testing.Smith) anyerror!void {
         .rangeAtMost(u64, min_nonzero_size, max_size, 1),
     };
 
-    while (!smith.eos()) switch (smith.value(enum { add, resize, realign })) {
+    while (!smith.eos()) switch (smith.value(enum { add, resize, realign, compact })) {
         .add => {
             const parent_ni = nodes.keys()[smith.index(nodes.count())];
 
@@ -2852,6 +3261,13 @@ fn fuzzOneNodeOperations(_: void, smith: *std.testing.Smith) anyerror!void {
                     @memmove(slice[slice.len - 4 ..][0..4], slice[old_size - 4 ..][0..4]);
                 }
             }
+        },
+        .compact => if (smith.value(bool)) {
+            try mf.compact(gpa, smith.value(bool));
+        } else {
+            var plan: Plan = try .init(gpa, &mf, true);
+            defer plan.deinit(gpa);
+            try mf.applyPlan(gpa, &plan);
         },
     };
 

@@ -38,6 +38,10 @@ dupes: std.array_hash_map.Auto(SymbolResolver.Index, std.ArrayList(File.Index)) 
 dupes_mutex: std.Io.Mutex = .init,
 
 dyld_info_cmd: macho.dyld_info_command = .{},
+/// These two instead of `dyld_info_cmd` if `uses_chained_fixups`.
+chained_fixups_cmd: macho.linkedit_data_command = .{ .cmd = .DYLD_CHAINED_FIXUPS },
+exports_trie_cmd: macho.linkedit_data_command = .{ .cmd = .DYLD_EXPORTS_TRIE },
+uses_chained_fixups: bool = false,
 symtab_cmd: macho.symtab_command = .{},
 dysymtab_cmd: macho.dysymtab_command = .{},
 function_starts_cmd: macho.linkedit_data_command = .{ .cmd = .FUNCTION_STARTS },
@@ -75,6 +79,7 @@ rebase_section: Rebase = .{},
 bind_section: Bind = .{},
 weak_bind_section: WeakBind = .{},
 lazy_bind_section: LazyBind = .{},
+chained_fixups: Chained = .{},
 export_trie: ExportTrie = .{},
 unwind_info: UnwindInfo = .{},
 data_in_code: DataInCode = .{},
@@ -136,6 +141,7 @@ no_implicit_dylibs: bool = false,
 force_load_objc: bool = true,
 /// Whether local symbols should be discarded from the symbol table.
 discard_local_symbols: bool = false,
+options: Options = .{},
 
 /// Hot-code swapping state.
 hot_state: if (is_hot_update_compatible) HotUpdateState else struct {} = .{},
@@ -208,8 +214,13 @@ pub fn createEmpty(
         .lib_directories = options.lib_directories,
         .force_load_objc = options.force_load_objc,
         .discard_local_symbols = options.discard_local_symbols,
+        .options = options.darwin,
     };
     errdefer self.base.destroy();
+    if (options.darwin.platform_version) |version| {
+        if (version.min) |min| self.platform.version = @fromBackingInt(min);
+        if (version.sdk) |sdk| self.sdk_version = @fromBackingInt(sdk);
+    }
 
     const io = comp.io;
 
@@ -322,6 +333,7 @@ pub fn deinit(self: *MachO) void {
     self.bind_section.deinit(gpa);
     self.weak_bind_section.deinit(gpa);
     self.lazy_bind_section.deinit(gpa);
+    self.chained_fixups.deinit(gpa);
     self.export_trie.deinit(gpa);
     self.unwind_info.deinit(gpa);
     self.data_in_code.deinit(gpa);
@@ -381,6 +393,8 @@ pub fn flush(
     // --verbose-link
     if (comp.verbose_link) try self.dumpArgv(comp);
 
+    try self.checkOptions();
+
     if (self.getZigObject()) |zo| try zo.flush(self, tid);
     if (self.base.isStaticLib()) return relocatable.flushStaticLib(self, comp);
     if (self.base.isObject()) return relocatable.flushObject(self, comp);
@@ -389,6 +403,8 @@ pub fn flush(
         self.classifyInputFile(input) catch |err|
             diags.addParseError(input.path(), "failed to read input file: {t}", .{err});
     }
+    if (self.options.bundle_loader) |path| self.addBundleLoader(path) catch |err|
+        diags.addParseError(path, "failed to read the program that loads the bundle: {t}", .{err});
 
     try self.parseInputFiles();
     self.parseDependentDylibs() catch |err| {
@@ -409,6 +425,7 @@ pub fn flush(
         const object = self.getInternalObject().?;
         try object.init(gpa);
         try object.initSymbols(self);
+        try object.addCreatedSections(self);
     }
 
     try self.resolveSymbols();
@@ -417,6 +434,10 @@ pub fn flush(
         error.AlreadyReported => |e| return e,
         else => |e| return diags.fail("failed to deduplicate literals: {s}", .{@errorName(e)}),
     };
+
+    self.getInternalObject().?.resolveAliases(self);
+    if (diags.hasErrors()) return error.AlreadyReported;
+    if (self.options.restrictsExports()) self.restrictExports();
 
     if (self.base.gc_sections) {
         try dead_strip.gcAtoms(self);
@@ -430,12 +451,23 @@ pub fn flush(
     self.markImportsAndExports();
     self.deadStripDylibs();
 
-    for (self.dylibs.items, 1..) |index, ord| {
-        const dylib = self.getFile(index).?.dylib;
-        dylib.ordinal = @intCast(ord);
+    {
+        var ordinal: u16 = 0;
+        for (self.dylibs.items) |index| {
+            const dylib = self.getFile(index).?.dylib;
+            if (dylib.executable) {
+                dylib.ordinal = @bitCast(@as(i16, macho.BIND_SPECIAL_DYLIB_MAIN_EXECUTABLE));
+            } else {
+                ordinal += 1;
+                dylib.ordinal = ordinal;
+            }
+        }
     }
 
     self.claimUnresolved();
+
+    self.uses_chained_fixups = self.options.fixup_chains orelse
+        (Chained.isDefault(self.platform) and Chained.isPossible(self));
 
     self.scanRelocs() catch |err| switch (err) {
         error.HasUndefinedSymbols => return error.AlreadyReported,
@@ -446,6 +478,7 @@ pub fn flush(
     try self.initSyntheticSections();
     try self.sortSections();
     try self.addAtomsToSections();
+    if (self.options.order.items.len != 0) try self.orderAtoms();
     try self.calcSectionSizes();
 
     try self.generateUnwindInfo();
@@ -473,6 +506,10 @@ pub fn flush(
     try self.writeSectionsAndUpdateLinkeditSizes();
 
     try self.writeSectionsToFile();
+    if (self.uses_chained_fixups) self.chained_fixups.writePointers(self) catch |err| switch (err) {
+        error.OutOfMemory, error.AlreadyReported => |e| return e,
+        else => |e| return diags.fail("failed to write the chained fixups: {t}", .{e}),
+    };
     try self.allocateLinkeditSegment();
     self.writeLinkeditSectionsToFile() catch |err| switch (err) {
         error.OutOfMemory, error.AlreadyReported => |e| return e,
@@ -525,6 +562,111 @@ pub fn flush(
             else => |e| return diags.fail("failed to invalidate kernel cache: {t}", .{e}),
         };
     }
+
+    if (self.options.map) |path| map.write(self, path) catch |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+        else => |e| return diags.fail("failed to write the map {s}: {t}", .{ path, e }),
+    };
+}
+
+/// Refuses options that do not fit the output.
+fn checkOptions(self: *MachO) link.Error!void {
+    const diags = &self.base.comp.link_diags;
+    const options = &self.options;
+    if (options.platform_version) |version| if (version.platform) |platform| {
+        if (platform != self.platform.toApplePlatform()) {
+            return diags.fail("the platform in the linker options is {t}, but the target is {t}", .{
+                platform, self.platform.toApplePlatform(),
+            });
+        }
+    };
+    if (options.bundle and !self.base.isDynLib()) return diags.fail("a bundle has to be a dynamic library", .{});
+    if (options.bundle and self.install_name != null) return diags.fail("a bundle has no install name", .{});
+    if (options.bundle_loader != null and !options.bundle) return diags.fail("-bundle_loader needs -bundle", .{});
+    if (self.base.isRelocatable() or self.base.isStaticLib()) {
+        const unsupported: []const u8 = if (options.sections.items.len != 0)
+            "-sectcreate"
+        else if (options.aliases.items.len != 0)
+            "-alias"
+        else if (options.restrictsExports())
+            "a list of exported symbols"
+        else if (options.order.items.len != 0)
+            "-order_file"
+        else if (options.map != null)
+            "-map"
+        else
+            return;
+        return diags.fail("{s} is not supported for object files and static libraries", .{unsupported});
+    }
+}
+
+/// The program that loads a bundle is like a library that has no load command.
+fn addBundleLoader(self: *MachO, path: Path) !void {
+    const io = self.base.comp.io;
+    const file = try path.root_dir.handle.openFile(io, path.sub_path, .{});
+    const handle = try self.addFileHandle(file);
+    const offset = if (try self.parseFatFile(file, path)) |arch| arch.offset else 0;
+    const header = try readMachHeader(io, file, offset);
+    if (header.magic != macho.MH_MAGIC_64 or header.filetype != macho.MH_EXECUTE) return error.NotAnExecutable;
+    const index = try self.addDylib(.{ .path = path }, true, handle, offset);
+    self.getFile(index).?.dylib.executable = true;
+}
+
+/// Hides the symbols that the lists of the command line do not let out.
+fn restrictExports(self: *MachO) void {
+    if (self.getZigObject()) |zo| zo.asFile().restrictExports(self);
+    for (self.objects.items) |index| self.getFile(index).?.restrictExports(self);
+    if (self.getInternalObject()) |obj| obj.asFile().restrictExports(self);
+}
+
+/// Places what the order file names first in its sections. Our own code has its place already.
+fn orderAtoms(self: *MachO) !void {
+    const gpa = self.base.comp.gpa;
+    const arch_prefix = switch (self.getTarget().cpu.arch) {
+        .aarch64 => "arm64:",
+        .x86_64 => "x86_64:",
+        else => unreachable,
+    };
+
+    var ranks: std.array_hash_map.String(void) = .empty;
+    defer ranks.deinit(gpa);
+    for (self.options.order.items) |line| {
+        const name = mem.cutPrefix(u8, line, arch_prefix) orelse line;
+        try ranks.put(gpa, name, {});
+    }
+
+    var atom_ranks: std.array_hash_map.Auto(Ref, usize) = .empty;
+    defer atom_ranks.deinit(gpa);
+    var qualified: std.ArrayList(u8) = .empty;
+    defer qualified.deinit(gpa);
+    for (self.objects.items) |index| {
+        const object = self.getFile(index).?.object;
+        for (object.symbols.items) |sym| {
+            if (sym.name.len == 0) continue;
+            const atom = sym.getAtom(self) orelse continue;
+            if (!atom.isAlive() or atom.file != index) continue;
+            const name = sym.getName(self);
+            // Names of local symbols may be limited to an object file: `file.o:_name`.
+            qualified.clearRetainingCapacity();
+            try qualified.print(gpa, "{s}:{s}", .{ fs.path.basename(object.path), name });
+            const rank = @min(
+                ranks.getIndex(name) orelse std.math.maxInt(usize),
+                ranks.getIndex(qualified.items) orelse std.math.maxInt(usize),
+            );
+            if (rank == std.math.maxInt(usize)) continue;
+            const gop = try atom_ranks.getOrPut(gpa, .{ .index = atom.atom_index, .file = index });
+            gop.value_ptr.* = if (gop.found_existing) @min(gop.value_ptr.*, rank) else rank;
+        }
+    }
+    if (atom_ranks.count() == 0) return;
+
+    const lessThan = struct {
+        fn lessThan(all: *const std.array_hash_map.Auto(Ref, usize), lhs: Ref, rhs: Ref) bool {
+            const none = std.math.maxInt(usize);
+            return (all.get(lhs) orelse none) < (all.get(rhs) orelse none);
+        }
+    }.lessThan;
+    for (self.sections.items(.atoms)) |*atoms| mem.sort(Ref, atoms.items, &atom_ranks, lessThan);
 }
 
 /// --verbose-link output
@@ -869,7 +1011,7 @@ fn addArchive(self: *MachO, lib: link.Input.Object, handle: File.HandleIndex, fa
         self.files.set(index, .{ .object = unpacked });
         const object = &self.files.items(.data)[index].object;
         object.index = index;
-        object.alive = lib.must_link; // TODO: or self.options.all_load;
+        object.alive = lib.must_link;
         object.hidden = lib.hidden;
         try self.objects.append(gpa, index);
     }
@@ -1555,13 +1697,20 @@ fn initSyntheticSections(self: *MachO) !void {
                 else => 0,
             },
         });
-        self.stubs_helper_sect_index = try self.addSection("__TEXT", "__stub_helper", .{
-            .flags = macho.S_ATTR_PURE_INSTRUCTIONS | macho.S_ATTR_SOME_INSTRUCTIONS,
-        });
-        self.la_symbol_ptr_sect_index = try self.addSection("__DATA", "__la_symbol_ptr", .{
-            .flags = macho.S_LAZY_SYMBOL_POINTERS,
-            .reserved1 = @intCast(self.stubs.symbols.items.len + self.got.symbols.items.len),
-        });
+        if (!self.uses_chained_fixups) {
+            self.stubs_helper_sect_index = try self.addSection("__TEXT", "__stub_helper", .{
+                .flags = macho.S_ATTR_PURE_INSTRUCTIONS | macho.S_ATTR_SOME_INSTRUCTIONS,
+            });
+        }
+        // With chained fixups nothing is bound lazily, and the pointers never change after that.
+        self.la_symbol_ptr_sect_index = try self.addSection(
+            if (self.uses_chained_fixups) "__DATA_CONST" else "__DATA",
+            "__la_symbol_ptr",
+            .{
+                .flags = if (self.uses_chained_fixups) macho.S_NON_LAZY_SYMBOL_POINTERS else macho.S_LAZY_SYMBOL_POINTERS,
+                .reserved1 = @intCast(self.stubs.symbols.items.len + self.got.symbols.items.len),
+            },
+        );
     }
 
     if (self.objc_stubs.symbols.items.len > 0) {
@@ -1576,16 +1725,21 @@ fn initSyntheticSections(self: *MachO) !void {
         });
     }
 
+    if (self.getZigObject()) |zo| zo.collectUnwindInfo(self) catch |err| switch (err) {
+        error.OutOfMemory, error.AlreadyReported => |e| return e,
+        else => |e| return self.base.comp.link_diags.fail("failed to read our own functions: {t}", .{e}),
+    };
+
     const needs_unwind_info = for (self.objects.items) |index| {
         if (self.getFile(index).?.object.hasUnwindRecords()) break true;
-    } else false;
+    } else if (self.getZigObject()) |zo| zo.hasUnwindRecords() else false;
     if (needs_unwind_info) {
         self.unwind_info_sect_index = try self.addSection("__TEXT", "__unwind_info", .{});
     }
 
     const needs_eh_frame = for (self.objects.items) |index| {
         if (self.getFile(index).?.object.hasEhFrameRecords()) break true;
-    } else false;
+    } else if (self.getZigObject()) |zo| zo.hasEhFrameRecords() else false;
     if (needs_eh_frame) {
         assert(needs_unwind_info);
         self.eh_frame_sect_index = try self.addSection("__TEXT", "__eh_frame", .{
@@ -1622,14 +1776,20 @@ fn initSyntheticSections(self: *MachO) !void {
                     });
                 }
             } else if (eatPrefix(name, "section$start$")) |actual_name| {
-                const sep = mem.findScalar(u8, actual_name, '$').?; // TODO error rather than a panic
+                const sep = mem.findScalar(u8, actual_name, '$') orelse {
+                    self.base.comp.link_diags.addError("symbol '{s}' has no section name: expected SEGMENT$SECTION", .{name});
+                    continue;
+                };
                 const segname = actual_name[0..sep]; // TODO check segname is valid
                 const sectname = actual_name[sep + 1 ..]; // TODO check sectname is valid
                 if (self.getSectionByName(segname, sectname) == null) {
                     _ = try self.addSection(segname, sectname, .{});
                 }
             } else if (eatPrefix(name, "section$end$")) |actual_name| {
-                const sep = mem.findScalar(u8, actual_name, '$').?; // TODO error rather than a panic
+                const sep = mem.findScalar(u8, actual_name, '$') orelse {
+                    self.base.comp.link_diags.addError("symbol '{s}' has no section name: expected SEGMENT$SECTION", .{name});
+                    continue;
+                };
                 const segname = actual_name[0..sep]; // TODO check segname is valid
                 const sectname = actual_name[sep + 1 ..]; // TODO check sectname is valid
                 if (self.getSectionByName(segname, sectname) == null) {
@@ -1650,16 +1810,16 @@ fn getSegmentProt(segname: []const u8) macho.vm_prot_t {
 fn getSegmentRank(segname: []const u8) u8 {
     if (mem.eql(u8, segname, "__PAGEZERO")) return 0x0;
     if (mem.eql(u8, segname, "__LINKEDIT")) return 0xf;
-    // By address, see `initMetadata`: dyld wants the load commands in this order.
-    if (mem.eql(u8, segname, "__TEXT_ZIG")) return 0xa;
+    // The code of the `ZigObject` comes right behind the rest of the code (and the stubs), so that
+    // calls between them stay in reach however much data the program has.
+    if (mem.eql(u8, segname, "__TEXT_ZIG")) return 0x2;
     if (mem.eql(u8, segname, "__CONST_ZIG")) return 0xb;
     if (mem.eql(u8, segname, "__DATA_ZIG")) return 0xc;
     if (mem.eql(u8, segname, "__BSS_ZIG")) return 0xd;
-    if (mem.find(u8, segname, "ZIG")) |_| return 0xe;
     if (mem.startsWith(u8, segname, "__TEXT")) return 0x1;
-    if (mem.startsWith(u8, segname, "__DATA_CONST")) return 0x2;
-    if (mem.startsWith(u8, segname, "__DATA")) return 0x3;
-    return 0x4;
+    if (mem.startsWith(u8, segname, "__DATA_CONST")) return 0x3;
+    if (mem.startsWith(u8, segname, "__DATA")) return 0x4;
+    return 0x5;
 }
 
 fn segmentLessThan(ctx: void, lhs: []const u8, rhs: []const u8) bool {
@@ -1748,6 +1908,7 @@ pub fn sortSections(self: *MachO) !void {
     }
 
     for (&[_]*?u8{
+        &self.text_sect_index,
         &self.data_sect_index,
         &self.got_sect_index,
         &self.zig_text_sect_index,
@@ -1864,6 +2025,8 @@ fn calcSectionSizes(self: *MachO) !void {
                 createThunksWorker(self, @as(u8, @intCast(i)));
             }
         }
+
+        if (self.requiresThunks()) try self.createZigThunks();
 
         // At this point, we can also calculate most of the symtab and data-in-code linkedit section sizes
         if (self.getZigObject()) |zo| {
@@ -2111,17 +2274,55 @@ fn allocateSections(self: *MachO) !void {
 
     const page_size = self.getPageSize();
     const slice = self.sections.slice();
-    const last_index = for (0..slice.items(.header).len) |i| {
-        if (self.isZigSection(@intCast(i))) break i;
-    } else slice.items(.header).len;
 
-    for (slice.items(.header)[0..last_index], slice.items(.segment_id)[0..last_index]) |*header, curr_seg_id| {
+    // The offset of a thread-local variable counts from the start of the first of these sections,
+    // and dyld aligns only that start: every one of them must keep the strictest alignment.
+    {
+        var tls_align: u32 = 0;
+        for (slice.items(.header)) |header| {
+            if (isThreadLocalSection(header)) tls_align = @max(tls_align, header.@"align");
+        }
+        for (slice.items(.header)) |*header| {
+            if (isThreadLocalSection(header.*)) header.@"align" = tls_align;
+        }
+    }
+
+    // dyld wants the segments in the same order in the file as in memory. The sections are sorted
+    // by segment already, so that each segment simply follows the one before it. The addresses of
+    // the segments of the `ZigObject` are free to change up to this point, since everything that
+    // refers to them is a relocation; their contents however are in the file by now.
+    for (
+        slice.items(.header),
+        slice.items(.segment_id),
+        0..,
+    ) |*header, curr_seg_id, sect_id| {
+        const alignment = try self.alignPow(header.@"align");
+
+        if (self.isZigSection(@intCast(sect_id))) {
+            // The only section of its segment.
+            const seg = &self.segments.items[curr_seg_id];
+            vmaddr = mem.alignForward(u64, vmaddr, @max(page_size, alignment));
+            header.addr = vmaddr;
+            seg.vmaddr = vmaddr;
+            seg.vmsize = header.size;
+            vmaddr += header.size;
+
+            if (!header.isZerofill()) {
+                fileoff = mem.alignForward(u32, fileoff, page_size);
+                if (header.offset < fileoff) try self.moveZigSectionToEnd(header, fileoff);
+                seg.fileoff = header.offset;
+                seg.filesize = header.size;
+                fileoff = try self.cast(u32, header.offset + header.size);
+            }
+
+            prev_seg_id = curr_seg_id;
+            continue;
+        }
+
         if (prev_seg_id != curr_seg_id) {
             vmaddr = mem.alignForward(u64, vmaddr, page_size);
             fileoff = mem.alignForward(u32, fileoff, page_size);
         }
-
-        const alignment = try self.alignPow(header.@"align");
 
         vmaddr = mem.alignForward(u64, vmaddr, alignment);
         header.addr = vmaddr;
@@ -2130,51 +2331,46 @@ fn allocateSections(self: *MachO) !void {
         if (!header.isZerofill()) {
             fileoff = mem.alignForward(u32, fileoff, alignment);
             header.offset = fileoff;
-            fileoff += @intCast(header.size);
+            fileoff = try self.cast(u32, @as(u64, fileoff) + header.size);
         }
 
         prev_seg_id = curr_seg_id;
     }
+}
 
-    // dyld wants the segments in the same order in the file as in memory. The ones of the
-    // `ZigObject` grew wherever there was space: move those that come too early to the end.
-    fileoff = mem.alignForward(u32, fileoff, page_size);
-    for (slice.items(.header)[last_index..], slice.items(.segment_id)[last_index..]) |*header, seg_id| {
-        if (header.isZerofill()) continue;
-        if (header.offset < fileoff) {
-            const existing_size = header.size;
+fn isThreadLocalSection(header: macho.section_64) bool {
+    return switch (header.type()) {
+        macho.S_THREAD_LOCAL_REGULAR, macho.S_THREAD_LOCAL_ZEROFILL => true,
+        else => false,
+    };
+}
 
-            // Must move the entire section.
-            var end: u64 = fileoff;
-            for (slice.items(.header)) |other| {
-                if (!other.isZerofill()) end = @max(end, other.offset + other.size);
-            }
-            for (self.segments.items) |seg| end = @max(end, seg.fileoff + seg.filesize);
-            const new_offset = try self.cast(u32, mem.alignForward(u64, end, page_size));
-            try self.base.file.?.setLength(self.base.comp.io, new_offset + existing_size);
-
-            log.debug("moving '{s},{s}' from 0x{x} to 0x{x}", .{
-                header.segName(),
-                header.sectName(),
-                header.offset,
-                new_offset,
-            });
-
-            try self.copyRangeAllZeroOut(header.offset, new_offset, existing_size);
-
-            header.offset = new_offset;
-            self.segments.items[seg_id].fileoff = new_offset;
-        }
-        fileoff = try self.cast(u32, mem.alignForward(u64, header.offset + header.size, page_size));
+/// A section of the `ZigObject` grew wherever there was space in the file. Moves one that comes
+/// before `min_offset` behind everything that has a place already.
+fn moveZigSectionToEnd(self: *MachO, header: *macho.section_64, min_offset: u32) !void {
+    var end: u64 = min_offset;
+    for (self.sections.items(.header)) |other| {
+        if (!other.isZerofill()) end = @max(end, other.offset + other.size);
     }
+    for (self.segments.items) |seg| end = @max(end, seg.fileoff + seg.filesize);
+    const new_offset = try self.cast(u32, mem.alignForward(u64, end, self.getPageSize()));
+    try self.base.file.?.setLength(self.base.comp.io, new_offset + header.size);
+
+    log.debug("moving '{s},{s}' from 0x{x} to 0x{x}", .{
+        header.segName(),
+        header.sectName(),
+        header.offset,
+        new_offset,
+    });
+
+    try self.copyRangeAllZeroOut(header.offset, new_offset, header.size);
+    header.offset = new_offset;
 }
 
 /// We allocate segments in a separate step to also consider segments that have no sections.
+/// The segments of the `ZigObject` have their place already, see `allocateSections`.
 fn allocateSegments(self: *MachO) void {
     const first_index = if (self.pagezero_seg_index) |index| index + 1 else 0;
-    const last_index = for (0..self.segments.items.len) |i| {
-        if (self.isZigSegment(@intCast(i))) break i;
-    } else self.segments.items.len;
 
     var vmaddr: u64 = if (self.pagezero_seg_index) |index|
         self.segments.items[index].vmaddr + self.segments.items[index].vmsize
@@ -2186,9 +2382,17 @@ fn allocateSegments(self: *MachO) void {
     const slice = self.sections.slice();
 
     var next_sect_id: u8 = 0;
-    for (self.segments.items[first_index..last_index], first_index..last_index) |*seg, seg_id| {
-        seg.vmaddr = vmaddr;
-        seg.fileoff = fileoff;
+    for (self.segments.items[first_index..], first_index..) |*seg, seg_id| {
+        if (!self.isZigSegment(@intCast(seg_id))) {
+            seg.vmaddr = vmaddr;
+            seg.fileoff = fileoff;
+        }
+
+        // The header and the load commands are part of __TEXT, even when it has no sections.
+        if (seg_id == self.text_seg_index.?) {
+            vmaddr += self.header_size.?;
+            fileoff += self.header_size.?;
+        }
 
         while (next_sect_id < slice.items(.header).len) : (next_sect_id += 1) {
             const header = slice.items(.header)[next_sect_id];
@@ -2202,8 +2406,10 @@ fn allocateSegments(self: *MachO) void {
             }
         }
 
-        seg.vmsize = vmaddr - seg.vmaddr;
-        seg.filesize = fileoff - seg.fileoff;
+        if (!self.isZigSegment(@intCast(seg_id))) {
+            seg.vmsize = vmaddr - seg.vmaddr;
+            seg.filesize = fileoff - seg.fileoff;
+        }
 
         vmaddr = mem.alignForward(u64, vmaddr, page_size);
         fileoff = mem.alignForward(u64, fileoff, page_size);
@@ -2237,7 +2443,7 @@ fn allocateSyntheticSymbols(self: *MachO) void {
                 }
             } else if (mem.startsWith(u8, name, "section$start$")) {
                 const actual_name = name["section$start$".len..];
-                const sep = mem.findScalar(u8, actual_name, '$').?; // TODO error rather than a panic
+                const sep = mem.findScalar(u8, actual_name, '$') orelse continue; // already reported
                 const segname = actual_name[0..sep];
                 const sectname = actual_name[sep + 1 ..];
                 if (self.getSectionByName(segname, sectname)) |sect_id| {
@@ -2247,7 +2453,7 @@ fn allocateSyntheticSymbols(self: *MachO) void {
                 }
             } else if (mem.startsWith(u8, name, "section$end$")) {
                 const actual_name = name["section$end$".len..];
-                const sep = mem.findScalar(u8, actual_name, '$').?; // TODO error rather than a panic
+                const sep = mem.findScalar(u8, actual_name, '$') orelse continue; // already reported
                 const segname = actual_name[0..sep];
                 const sectname = actual_name[sep + 1 ..];
                 if (self.getSectionByName(segname, sectname)) |sect_id| {
@@ -2285,8 +2491,18 @@ fn allocateLinkeditSegment(self: *MachO) !void {
     seg.fileoff = mem.alignForward(u64, fileoff, page_size);
 
     var off = try self.cast(u32, seg.fileoff);
-    // DYLD_INFO_ONLY
-    {
+    if (self.uses_chained_fixups) {
+        // DYLD_CHAINED_FIXUPS
+        self.chained_fixups_cmd.dataoff = off;
+        self.chained_fixups_cmd.datasize = try self.cast(u32, self.chained_fixups.buffer.items.len);
+        off += self.chained_fixups_cmd.datasize;
+        // DYLD_EXPORTS_TRIE
+        self.exports_trie_cmd.dataoff = off;
+        self.exports_trie_cmd.datasize = self.dyld_info_cmd.export_size;
+        off += self.exports_trie_cmd.datasize;
+        off = mem.alignForward(u32, off, @alignOf(u64));
+    } else {
+        // DYLD_INFO_ONLY
         const cmd = &self.dyld_info_cmd;
         cmd.rebase_off = off;
         off += cmd.rebase_size;
@@ -2405,6 +2621,7 @@ fn writeSectionsAndUpdateLinkeditSizes(self: *MachO) !void {
         updateLinkeditSizeWorker(self, .rebase);
         updateLinkeditSizeWorker(self, .bind);
         updateLinkeditSizeWorker(self, .weak_bind);
+        if (self.uses_chained_fixups) updateLinkeditSizeWorker(self, .chained_fixups);
         updateLinkeditSizeWorker(self, .export_trie);
         updateLinkeditSizeWorker(self, .data_in_code);
 
@@ -2446,8 +2663,18 @@ fn writeThunkWorker(self: *MachO, thunk: Thunk) void {
 
     const doWork = struct {
         fn doWork(th: Thunk, buffer: []u8, macho_file: *MachO) !void {
-            const off = try macho_file.cast(usize, th.value);
             const size = th.size();
+            if (macho_file.isZigSection(th.out_n_sect)) {
+                // The contents of these are in the file only.
+                const gpa = macho_file.base.comp.gpa;
+                const code = try gpa.alloc(u8, size);
+                defer gpa.free(code);
+                var stream: Writer = .fixed(code);
+                try th.write(macho_file, &stream);
+                const header = macho_file.sections.items(.header)[th.out_n_sect];
+                return macho_file.pwriteAll(code, header.offset + th.value);
+            }
+            const off = try macho_file.cast(usize, th.value);
             var stream: Writer = .fixed(buffer[off..][0..size]);
             try th.write(macho_file, &stream);
         }
@@ -2523,6 +2750,7 @@ fn updateLazyBindSizeWorker(self: *MachO) void {
     const doWork = struct {
         fn doWork(macho_file: *MachO) !void {
             try macho_file.lazy_bind_section.updateSize(macho_file);
+            if (macho_file.uses_chained_fixups) return;
             const sect_id = macho_file.stubs_helper_sect_index.?;
             const out = &macho_file.sections.items(.out)[sect_id];
             var stream: Writer = .fixed(out.items);
@@ -2537,6 +2765,7 @@ pub fn updateLinkeditSizeWorker(self: *MachO, tag: enum {
     rebase,
     bind,
     weak_bind,
+    chained_fixups,
     export_trie,
     data_in_code,
 }) void {
@@ -2545,6 +2774,7 @@ pub fn updateLinkeditSizeWorker(self: *MachO, tag: enum {
         .rebase => self.rebase_section.updateSize(self),
         .bind => self.bind_section.updateSize(self),
         .weak_bind => self.weak_bind_section.updateSize(self),
+        .chained_fixups => self.chained_fixups.updateSize(self),
         .export_trie => self.export_trie.updateSize(self),
         .data_in_code => self.data_in_code.updateSize(self),
     };
@@ -2576,6 +2806,15 @@ fn writeDyldInfo(self: *MachO) !void {
     defer tracy.end();
 
     const gpa = self.base.comp.gpa;
+    if (self.uses_chained_fixups) {
+        try self.pwriteAll(self.chained_fixups.buffer.items, self.chained_fixups_cmd.dataoff);
+        const trie_buffer = try gpa.alloc(u8, self.exports_trie_cmd.datasize);
+        defer gpa.free(trie_buffer);
+        @memset(trie_buffer, 0);
+        var trie_writer: Writer = .fixed(trie_buffer);
+        try self.export_trie.write(&trie_writer);
+        return self.pwriteAll(trie_buffer, self.exports_trie_cmd.dataoff);
+    }
     const base_off = self.getLinkeditSegment().fileoff;
     const cmd = self.dyld_info_cmd;
     var needed_size: u32 = 0;
@@ -2748,7 +2987,10 @@ fn writeLoadCommands(self: *MachO) !struct { usize, usize, u64 } {
     {
         const slice = self.sections.slice();
         var sect_id: usize = 0;
-        for (self.segments.items) |seg| {
+        for (self.segments.items) |segment| {
+            // Whole pages, as Apple's linker writes them. The next segment starts at a page anyway.
+            var seg = segment;
+            seg.vmsize = mem.alignForward(u64, seg.vmsize, self.getPageSize());
             try writer.writeStruct(seg, .little);
             for (slice.items(.header)[sect_id..][0..seg.nsects]) |header| {
                 try writer.writeStruct(header, .little);
@@ -2758,8 +3000,14 @@ fn writeLoadCommands(self: *MachO) !struct { usize, usize, u64 } {
         ncmds += self.segments.items.len;
     }
 
-    try writer.writeStruct(self.dyld_info_cmd, .little);
-    ncmds += 1;
+    if (self.uses_chained_fixups) {
+        try writer.writeStruct(self.chained_fixups_cmd, .little);
+        try writer.writeStruct(self.exports_trie_cmd, .little);
+        ncmds += 2;
+    } else {
+        try writer.writeStruct(self.dyld_info_cmd, .little);
+        ncmds += 1;
+    }
     try writer.writeStruct(self.function_starts_cmd, .little);
     ncmds += 1;
     try writer.writeStruct(self.data_in_code_cmd, .little);
@@ -2787,7 +3035,7 @@ fn writeLoadCommands(self: *MachO) !struct { usize, usize, u64 } {
         }
     }
 
-    if (self.base.isDynLib()) {
+    if (self.base.isDynLib() and !self.options.bundle) {
         try load_commands.writeDylibIdLC(self, &writer);
         ncmds += 1;
     }
@@ -2826,6 +3074,7 @@ fn writeLoadCommands(self: *MachO) !struct { usize, usize, u64 } {
 
     for (self.dylibs.items) |index| {
         const dylib = self.getFile(index).?.dylib;
+        if (dylib.executable) continue;
         assert(dylib.isAlive(self));
         const dylib_id = dylib.id.?;
         try load_commands.writeDylibLC(.{
@@ -2861,7 +3110,7 @@ fn writeHeader(self: *MachO, ncmds: usize, sizeofcmds: usize) !void {
 
     // Only set MH_NOUNDEFS if we're not allowing undefined symbols via dynamic lookup.
     // When dynamic_lookup is enabled, undefined symbols are resolved at runtime by dyld.
-    if (self.undefined_treatment != .dynamic_lookup) {
+    if (self.undefined_treatment != .dynamic_lookup and self.options.dynamic_lookup.count() == 0) {
         header.flags |= macho.MH_NOUNDEFS;
     }
 
@@ -2882,7 +3131,7 @@ fn writeHeader(self: *MachO, ncmds: usize, sizeofcmds: usize) !void {
     }
 
     if (self.base.isDynLib()) {
-        header.filetype = macho.MH_DYLIB;
+        header.filetype = if (self.options.bundle) macho.MH_BUNDLE else macho.MH_DYLIB;
     } else {
         header.filetype = macho.MH_EXECUTE;
         header.flags |= macho.MH_PIE;
@@ -2997,7 +3246,7 @@ pub fn updateExports(
 }
 
 pub fn freeNav(self: *MachO, nav: InternPool.Nav.Index) void {
-    return self.getZigObject().?.freeNav(nav);
+    return self.getZigObject().?.freeNav(self, nav);
 }
 
 pub fn navSymbol(self: *MachO, nav: InternPool.Nav.Index) link.Error!link.File.SymbolId {
@@ -3226,18 +3475,13 @@ fn initMetadata(self: *MachO, options: InitMetadataOptions) !void {
     const io = comp.io;
 
     if (!self.base.isRelocatable()) {
-        const base_vmaddr = blk: {
-            const pagezero_size = self.pagezero_size orelse default_pagezero_size;
-            break :blk mem.alignBackward(u64, pagezero_size, self.getPageSize());
-        };
-
+        // `allocateSections` assigns the addresses of these segments once their sizes are final.
         {
             const filesize = options.program_code_size_hint;
             const off = try self.findFreeSpace(filesize, self.getPageSize());
             self.zig_text_seg_index = try self.addSegment("__TEXT_ZIG", .{
                 .fileoff = off,
                 .filesize = filesize,
-                .vmaddr = base_vmaddr + 0x4000000,
                 .vmsize = filesize,
                 .prot = .{ .READ = true, .EXEC = true },
             });
@@ -3249,7 +3493,6 @@ fn initMetadata(self: *MachO, options: InitMetadataOptions) !void {
             self.zig_const_seg_index = try self.addSegment("__CONST_ZIG", .{
                 .fileoff = off,
                 .filesize = filesize,
-                .vmaddr = base_vmaddr + 0xc000000,
                 .vmsize = filesize,
                 .prot = .{ .READ = true, .WRITE = true },
             });
@@ -3261,7 +3504,6 @@ fn initMetadata(self: *MachO, options: InitMetadataOptions) !void {
             self.zig_data_seg_index = try self.addSegment("__DATA_ZIG", .{
                 .fileoff = off,
                 .filesize = filesize,
-                .vmaddr = base_vmaddr + 0x10000000,
                 .vmsize = filesize,
                 .prot = .{ .READ = true, .WRITE = true },
             });
@@ -3270,7 +3512,6 @@ fn initMetadata(self: *MachO, options: InitMetadataOptions) !void {
         {
             const memsize: u64 = 1024;
             self.zig_bss_seg_index = try self.addSegment("__BSS_ZIG", .{
-                .vmaddr = base_vmaddr + 0x14000000,
                 .vmsize = memsize,
                 .prot = .{ .READ = true, .WRITE = true },
             });
@@ -3397,7 +3638,6 @@ pub fn growSection(self: *MachO, sect_index: u8, needed_size: u64) !void {
 }
 
 fn growSectionNonRelocatable(self: *MachO, sect_index: u8, needed_size: u64) !void {
-    const diags = &self.base.comp.link_diags;
     const sect = &self.sections.items(.header)[sect_index];
 
     const seg_id = self.sections.items(.segment_id)[sect_index];
@@ -3434,17 +3674,7 @@ fn growSectionNonRelocatable(self: *MachO, sect_index: u8, needed_size: u64) !vo
     sect.size = needed_size;
     seg.fileoff = sect.offset;
 
-    const mem_capacity = self.allocatedSizeVirtual(seg.vmaddr);
-    if (needed_size > mem_capacity) {
-        var err = try diags.addErrorWithNotes(2);
-        try err.addMsg("fatal linker error: cannot expand segment seg({d})({s}) in virtual memory", .{
-            seg_id,
-            seg.segName(),
-        });
-        err.addNote("TODO: emit relocations to memory locations in self-hosted backends", .{});
-        err.addNote("as a workaround, try increasing pre-allocated virtual memory of each segment", .{});
-    }
-
+    // `allocateSections` gives the segment its address once all sizes are final.
     seg.vmsize = needed_size;
 }
 
@@ -3536,8 +3766,7 @@ pub inline fn getPageSize(self: MachO) u16 {
 
 pub fn requiresCodeSig(self: MachO) bool {
     if (self.entitlements) |_| return true;
-    // TODO: enable once we support this linker option
-    // if (self.options.adhoc_codesign) |cs| return cs;
+    if (self.options.adhoc_codesign) |sign| return sign;
     const target = self.getTarget();
     return switch (target.cpu.arch) {
         .aarch64 => switch (target.os.tag) {
@@ -3589,6 +3818,9 @@ pub fn isDebugSection(self: MachO, sect_id: u8) bool {
         self.debug_str_sect_index,
         self.debug_aranges_sect_index,
         self.debug_line_sect_index,
+        self.debug_line_str_sect_index,
+        self.debug_loclists_sect_index,
+        self.debug_rnglists_sect_index,
     }) |maybe_index| {
         if (maybe_index) |index| {
             if (index == sect_id) return true;
@@ -4255,6 +4487,8 @@ const supported_platforms = [_]SupportedPlatforms{
 // zig fmt: on
 
 pub fn setDarwinSdkVersion(self: *MachO, version: link.DarwinSdkVersion) link.Error!void {
+    // An explicit one wins.
+    if (self.options.platform_version) |explicit| if (explicit.sdk != null) return;
     self.sdk_version = version;
 }
 
@@ -5142,9 +5376,167 @@ fn createThunks(macho_file: *MachO, sect_id: u8) !void {
 
         // Scan relocs in the group and create trampolines for any unreachable callsite
         try scanThunkRelocs(thunk_index, gpa, atoms[start..i], macho_file);
-        thunk.value = advanceSection(header, thunk.size(), .@"4");
+        thunk.value = advanceSection(header, thunk.size(), Thunk.alignment);
 
         log.debug("thunk({d}) : {f}", .{ thunk_index, thunk.fmt(macho_file) });
+    }
+}
+
+/// The code of the `ZigObject` has its place in the file already. If the program is so large that some
+/// of its calls may be out of reach, a thunk comes behind every `max_allowed_distance` of it, for
+/// which the code behind it moves.
+fn createZigThunks(macho_file: *MachO) !void {
+    const zo = macho_file.getZigObject() orelse return;
+    const sect_id = macho_file.zig_text_sect_index.?;
+    const comp = macho_file.base.comp;
+    const gpa = comp.gpa;
+
+    // Not all sections have their final size yet: be generous. A superfluous thunk does not hurt.
+    var span: u64 = 0;
+    for (macho_file.sections.items(.header)) |header| {
+        if (mem.startsWith(u8, header.segName(), "__TEXT")) span += header.size + macho_file.getPageSize();
+    }
+    // Three instructions each for the stub and its helper.
+    span += macho_file.stubs.symbols.items.len * 24;
+    span += macho_file.objc_stubs.size(macho_file);
+    if (span + span / 2 < max_allowed_distance) return;
+
+    var atoms: std.ArrayList(*Atom) = .empty;
+    defer atoms.deinit(gpa);
+    for (zo.getAtoms()) |atom_index| {
+        const atom = zo.getAtom(atom_index) orelse continue;
+        if (atom.isAlive() and atom.out_n_sect == sect_id) try atoms.append(gpa, atom);
+    }
+    if (atoms.items.len == 0) return;
+    mem.sort(*Atom, atoms.items, {}, struct {
+        fn lessThan(_: void, lhs: *Atom, rhs: *Atom) bool {
+            return lhs.value < rhs.value;
+        }
+    }.lessThan);
+
+    const Group = struct {
+        /// The atoms of the group.
+        start: usize,
+        end: usize,
+        thunk: Thunk.Index,
+        /// How far the atoms move.
+        shift: u64,
+    };
+    var groups: std.ArrayList(Group) = .empty;
+    defer groups.deinit(gpa);
+
+    const old_size = macho_file.sections.items(.header)[sect_id].size;
+    const section_alignment = Atom.Alignment.fromLog2Units(@intCast(macho_file.sections.items(.header)[sect_id].@"align"));
+    var shift: u64 = 0;
+    var needed_size: u64 = 0;
+    var start: usize = 0;
+    while (start < atoms.items.len) {
+        const group_start = atoms.items[start].value;
+        var end = start + 1;
+        while (end < atoms.items.len and
+            atoms.items[end].value + atoms.items[end].size - group_start < max_allowed_distance) end += 1;
+
+        const thunk_index = try macho_file.addThunk();
+        try macho_file.sections.items(.thunks)[sect_id].append(gpa, thunk_index);
+        const thunk = macho_file.getThunk(thunk_index);
+        thunk.out_n_sect = sect_id;
+        for (atoms.items[start..end]) |atom| {
+            for (atom.getRelocs(macho_file)) |rel| {
+                if (rel.type != .branch) continue;
+                if (isNear(atom, rel, macho_file)) continue;
+                try thunk.symbols.put(gpa, rel.getTargetSymbolRef(atom.*, macho_file), {});
+            }
+            atom.addExtra(.{ .thunk = thunk_index }, macho_file);
+        }
+
+        // Everything behind the last group is free.
+        const code_end = if (end < atoms.items.len)
+            atoms.items[end - 1].value + atoms.items[end - 1].size
+        else
+            old_size;
+        thunk.value = Thunk.alignment.forward(code_end + shift);
+        try groups.append(gpa, .{ .start = start, .end = end, .thunk = thunk_index, .shift = shift });
+        log.debug("thunk({d}) : {f}", .{ thunk_index, thunk.fmt(macho_file) });
+
+        needed_size = if (thunk.size() > 0) thunk.value + thunk.size() else code_end + shift;
+        if (end < atoms.items.len) {
+            const next = atoms.items[end].value;
+            if (needed_size > next + shift) shift = section_alignment.forward(needed_size - next);
+        }
+        start = end;
+    }
+
+    if (needed_size > old_size) macho_file.growSection(sect_id, needed_size) catch |err|
+        return comp.link_diags.fail("failed to make space for thunks: {t}", .{err});
+
+    // From the last to the first, since they move towards the end.
+    const file_offset = macho_file.sections.items(.header)[sect_id].offset;
+    var i = groups.items.len;
+    while (i > 0) {
+        i -= 1;
+        const group = groups.items[i];
+        if (group.shift == 0) continue;
+        const group_atoms = atoms.items[group.start..group.end];
+        const last = group_atoms[group_atoms.len - 1];
+        const from = file_offset + group_atoms[0].value;
+        macho_file.moveTowardsEnd(from, from + group.shift, last.value + last.size - group_atoms[0].value) catch |err|
+            return comp.link_diags.fail("failed to make space for thunks: {t}", .{err});
+        for (group_atoms) |atom| atom.value += group.shift;
+    }
+
+    // `isNear` left enough room for the thunks between a call and its target, unless there is
+    // something unusual, such as a single function with more than all other calls reach.
+    for (groups.items) |group| {
+        const thunk = macho_file.getThunk(group.thunk);
+        for (atoms.items[group.start..group.end]) |atom| {
+            for (atom.getRelocs(macho_file)) |rel| {
+                if (rel.type != .branch) continue;
+                const source = atom.value + rel.offset - atom.off;
+                const target_ref = rel.getTargetSymbolRef(atom.*, macho_file);
+                const reaches = if (thunk.symbols.getIndex(target_ref) != null)
+                    thunk.value + thunk.size() - source <= max_distance
+                else
+                    isReachable(atom, rel, macho_file);
+                if (!reaches) return comp.link_diags.fail(
+                    "a call in {s} does not reach {s}: calls reach {d} MiB, the code has {d} MiB",
+                    .{
+                        atom.getName(macho_file),
+                        target_ref.getSymbol(macho_file).?.getName(macho_file),
+                        max_distance / (1024 * 1024),
+                        needed_size / (1024 * 1024),
+                    },
+                );
+            }
+        }
+    }
+}
+
+/// Whether the call reaches its target even if thunks come between them.
+fn isNear(atom: *const Atom, rel: Relocation, macho_file: *MachO) bool {
+    const target = rel.getTargetSymbol(atom.*, macho_file);
+    if (target.getSectionFlags().stubs or target.getSectionFlags().objc_stubs) return false;
+    const target_atom = target.getAtom(macho_file) orelse return false;
+    if (target_atom.out_n_sect != atom.out_n_sect) return false;
+    const source = atom.value + rel.offset - atom.off;
+    const destination = target_atom.value + target.value;
+    const distance = if (source < destination) destination - source else source - destination;
+    return distance < max_allowed_distance;
+}
+
+/// Moves a part of the file. The two places may overlap.
+fn moveTowardsEnd(self: *MachO, old_offset: u64, new_offset: u64, size: u64) !void {
+    assert(new_offset >= old_offset);
+    const comp = self.base.comp;
+    const file = self.base.file.?;
+    const buffer = try comp.gpa.alloc(u8, @intCast(@min(size, 1024 * 1024)));
+    defer comp.gpa.free(buffer);
+    var left = size;
+    while (left > 0) {
+        const chunk = buffer[0..@intCast(@min(left, buffer.len))];
+        left -= chunk.len;
+        const amt = try file.readPositionalAll(comp.io, chunk, old_offset + left);
+        if (amt != chunk.len) return error.UnexpectedEndOfFile;
+        try self.pwriteAll(chunk, new_offset + left);
     }
 }
 
@@ -5272,6 +5664,7 @@ const eh_frame = @import("MachO/eh_frame.sig");
 const fat = @import("MachO/fat.sig");
 const link = @import("../link.sig");
 const load_commands = @import("MachO/load_commands.sig");
+const map = @import("MachO/map.sig");
 const relocatable = @import("MachO/relocatable.sig");
 const tapi = @import("tapi.sig");
 const target_util = @import("../target.sig");
@@ -5286,6 +5679,8 @@ const Compilation = @import("../Compilation.sig");
 const DataInCode = synthetic.DataInCode;
 const Directory = Cache.Directory;
 const Dylib = @import("MachO/Dylib.sig");
+const Options = @import("MachO/options.sig").Options;
+const Chained = @import("MachO/dyld_info/Chained.sig");
 const ExportTrie = @import("MachO/dyld_info/Trie.sig");
 const Path = Cache.Path;
 const File = @import("MachO/file.sig").File;
@@ -5309,3 +5704,13 @@ const Value = @import("../Value.sig");
 const UnwindInfo = @import("MachO/UnwindInfo.sig");
 const WeakBind = bind.WeakBind;
 const ZigObject = @import("MachO/ZigObject.sig");
+
+test {
+    _ = @import("MachO/section_spec.sig");
+    _ = @import("MachO/dyld_info/Rebase.sig");
+    _ = @import("MachO/dyld_info/Chained.sig");
+    _ = @import("MachO/dyld_info/Trie.sig");
+    _ = @import("MachO/dyld_info/bind.sig");
+    _ = @import("MachO/zig_unwind.sig");
+    _ = @import("MachO/options.sig");
+}

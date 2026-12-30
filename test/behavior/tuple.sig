@@ -8,7 +8,6 @@ const expectEqual = std.testing.expectEqual;
 
 test "tuple concatenation" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
@@ -45,7 +44,6 @@ test "tuple multiplication" {
 }
 
 test "more tuple concatenation" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
@@ -204,9 +202,7 @@ test "initializing anon struct with explicit type" {
 }
 
 test "fieldParentPtr of tuple" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     var x: u32 = 0;
@@ -216,9 +212,7 @@ test "fieldParentPtr of tuple" {
 }
 
 test "fieldParentPtr of anon struct" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     var x: u32 = 0;
@@ -260,7 +254,6 @@ test "initializing anon struct with mixed comptime-runtime fields" {
 }
 
 test "tuple in tuple passed to generic function" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     const S = struct {
         fn pair(x: f32, y: f32) @Tuple(&.{ f32, f32 }) {
@@ -278,7 +271,6 @@ test "tuple in tuple passed to generic function" {
 
 test "coerce tuple to tuple" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const T = @Tuple(&.{u8});
@@ -291,7 +283,6 @@ test "coerce tuple to tuple" {
 }
 
 test "tuple type with void field" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const T = @Tuple(&.{void});
@@ -316,7 +307,6 @@ test "zero sized struct in tuple handled correctly" {
 }
 
 test "tuple type with void field and a runtime field" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
 
     const T = @Tuple(&.{ usize, void });
     var t: T = .{ 5, {} };
@@ -326,7 +316,6 @@ test "tuple type with void field and a runtime field" {
 
 test "branching inside tuple literal" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
@@ -340,9 +329,7 @@ test "branching inside tuple literal" {
 }
 
 test "tuple initialized with a runtime known value" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const E = union(enum) { e: []const u8 };
@@ -354,9 +341,7 @@ test "tuple initialized with a runtime known value" {
 }
 
 test "tuple of struct concatenation and coercion to array" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const StructWithDefault = struct { value: f32 = 42 };
@@ -369,7 +354,6 @@ test "tuple of struct concatenation and coercion to array" {
 }
 
 test "nested runtime conditionals in tuple initializer" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
@@ -405,7 +389,6 @@ test "sentinel slice in tuple" {
 
 test "tuple pointer is indexable" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct { u32, bool };
@@ -428,7 +411,6 @@ test "tuple pointer is indexable" {
 
 test "coerce anon tuple to tuple" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     var x: u8 = 1;
@@ -462,9 +444,7 @@ test "anon tuple field referencing comptime var isn't comptime" {
 }
 
 test "tuple with runtime value coerced into a slice with a sentinel" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -537,8 +517,6 @@ test "comptime fields in tuple can be initialized" {
 }
 
 test "empty struct in tuple" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const T = struct { struct {} };
@@ -549,8 +527,6 @@ test "empty struct in tuple" {
 }
 
 test "empty union in tuple" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const T = struct { union {} };

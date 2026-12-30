@@ -33,9 +33,7 @@ pub const Args = union(enum) {
         ref_index: u32,
         size_index: ?u32 = null,
     },
-    alias: struct {
-        alias: Value,
-    },
+    alias: []const u8,
     alignment: ?u32,
     alloc_align: struct {
         position: u32,
@@ -98,9 +96,7 @@ pub const Args = union(enum) {
     format_arg: u32,
     gnu_inline,
     hot,
-    ifunc: struct {
-        resolver: Value,
-    },
+    ifunc: []const u8,
     interrupt,
     interrupt_handler,
     jitintrinsic,
@@ -215,18 +211,7 @@ pub const Args = union(enum) {
     target_clones: struct {
         options: []const Value,
     },
-    tls_model: struct {
-        model: enum {
-            @"global-dynamic",
-            @"local-dynamic",
-            @"initial-exec",
-            @"local-exec",
-
-            const opts = struct {
-                const enum_kind = .string;
-            };
-        },
-    },
+    tls_model: TlsModel,
     transparent_union,
     unavailable: ?[]const u8,
     unsafe_indexable,
@@ -242,9 +227,7 @@ pub const Args = union(enum) {
     },
     warning: []const u8,
     weak,
-    weakref: struct {
-        target: ?Value = null,
-    },
+    weakref: ?[]const u8,
     zero_call_used_regs: struct {
         choice: enum {
             skip,
@@ -262,9 +245,11 @@ pub const Args = union(enum) {
             };
         },
     },
-    asm_label: struct {
-        name: Value,
-    },
+    asm_label: []const u8,
+    /// WebAssembly: where a function comes from, and what the module calls it outside.
+    import_module: []const u8,
+    import_name: []const u8,
+    export_name: []const u8,
     unaligned,
     // TODO cannot be combined with weak or selectany
     internal_linkage,
@@ -303,6 +288,8 @@ pub const Args = union(enum) {
         priority: u32 = 0,
     },
     optnone,
+
+    pub const TlsModel = enum { @"global-dynamic", @"local-dynamic", @"initial-exec", @"local-exec" };
 
     pub const Visibility = enum {
         default,
@@ -380,6 +367,7 @@ pub const Namespaced = union(enum) {
         dllexport,
         dllimport,
         @"error",
+        export_name,
         externally_visible, // Not supported by Clang
         fallthrough,
         fastcall,
@@ -389,6 +377,8 @@ pub const Namespaced = union(enum) {
         gnu_inline,
         hot,
         ifunc,
+        import_module,
+        import_name,
         interrupt_handler, // Not supported by Clang
         interrupt,
         leaf,
@@ -396,6 +386,7 @@ pub const Namespaced = union(enum) {
         may_alias,
         mode,
         ms_abi,
+        naked,
         no_address_safety_analysis,
         no_icf,
         no_instrument_function,

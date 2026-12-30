@@ -270,9 +270,545 @@ pub fn addCases(ctx: *LinkContext) void {
             });
             exe_reloc_err.root_module.addObject(abs);
             case.expectLinkErrors(exe_reloc_err, .{
-                .contains = "error: absolute symbol 'foo' targeted by invalid relocation type: /?/",
+                .contains = "error: symbol foo is out of reach for /?/",
             });
         }
+    }
+
+    // The stack is walked through functions of both compilers, with what each says about them.
+    if (ctx.includeTest("unwind")) |case| {
+        const obj = case.addObject(.{
+            .name = "obj",
+            .use_llvm = true,
+            .use_lld = true,
+            .c_source_bytes =
+            \\unsigned long long through_c(unsigned long long (*f)(void)) {
+            \\    volatile char room[200];
+            \\    room[0] = 1;
+            \\    return f() + room[0];
+            \\}
+            ,
+        });
+        const exe = case.addExecutable(.{
+            .name = "test",
+            .sig_source_bytes =
+            \\const std = @import("std");
+            \\extern fn through_c(f: *const fn () callconv(.c) u64) u64;
+            \\fn capture() callconv(.c) u64 {
+            \\    var addresses: [32]usize = undefined;
+            \\    const trace = std.debug.captureCurrentStackTrace(.{}, &addresses);
+            \\    const begin = @intFromPtr(&outer);
+            \\    for (trace.return_addresses) |address| {
+            \\        if (address > begin and address < begin + 0x400) return 1;
+            \\    }
+            \\    return 0;
+            \\}
+            \\noinline fn outer(n: u64) u64 {
+            \\    return through_c(&capture) + n;
+            \\}
+            \\pub fn main() u8 {
+            \\    return @intFromBool(outer(41) != 43);
+            \\}
+            ,
+        });
+        exe.root_module.addObject(obj);
+
+        const run = case.addRunArtifact(exe);
+        run.addCheck(.{ .expect_term = .{ .exited = 0 } });
+    }
+
+    // C keeps values in xmm6 to xmm15 during a call.
+    if (ctx.target.result.cpu.arch == .x86_64) if (ctx.includeTest("vector-registers")) |case| {
+        const obj = case.addObject(.{
+            .name = "obj",
+            .use_llvm = true, // TODO: .globl not supported on self-hosted
+            .use_lld = true,
+            .asm_source_bytes =
+            \\.text
+            \\.globl vectors_after_call
+            \\vectors_after_call:
+            \\    subq $200, %rsp
+            \\    movaps %xmm6, 32(%rsp)
+            \\    movaps %xmm7, 48(%rsp)
+            \\    movaps %xmm8, 64(%rsp)
+            \\    movaps %xmm9, 80(%rsp)
+            \\    movaps %xmm10, 96(%rsp)
+            \\    movaps %xmm11, 112(%rsp)
+            \\    movaps %xmm12, 128(%rsp)
+            \\    movaps %xmm13, 144(%rsp)
+            \\    movaps %xmm14, 160(%rsp)
+            \\    movaps %xmm15, 176(%rsp)
+            \\    pcmpeqd %xmm6, %xmm6
+            \\    pcmpeqd %xmm7, %xmm7
+            \\    pcmpeqd %xmm8, %xmm8
+            \\    pcmpeqd %xmm9, %xmm9
+            \\    pcmpeqd %xmm10, %xmm10
+            \\    pcmpeqd %xmm11, %xmm11
+            \\    pcmpeqd %xmm12, %xmm12
+            \\    pcmpeqd %xmm13, %xmm13
+            \\    pcmpeqd %xmm14, %xmm14
+            \\    pcmpeqd %xmm15, %xmm15
+            \\    callq *%rcx
+            \\    pcmpeqd %xmm0, %xmm0
+            \\    pand %xmm6, %xmm0
+            \\    pand %xmm7, %xmm0
+            \\    pand %xmm8, %xmm0
+            \\    pand %xmm9, %xmm0
+            \\    pand %xmm10, %xmm0
+            \\    pand %xmm11, %xmm0
+            \\    pand %xmm12, %xmm0
+            \\    pand %xmm13, %xmm0
+            \\    pand %xmm14, %xmm0
+            \\    pand %xmm15, %xmm0
+            \\    pmovmskb %xmm0, %eax
+            \\    movaps 32(%rsp), %xmm6
+            \\    movaps 48(%rsp), %xmm7
+            \\    movaps 64(%rsp), %xmm8
+            \\    movaps 80(%rsp), %xmm9
+            \\    movaps 96(%rsp), %xmm10
+            \\    movaps 112(%rsp), %xmm11
+            \\    movaps 128(%rsp), %xmm12
+            \\    movaps 144(%rsp), %xmm13
+            \\    movaps 160(%rsp), %xmm14
+            \\    movaps 176(%rsp), %xmm15
+            \\    addq $200, %rsp
+            \\    retq
+            \\
+            ,
+        });
+        const exe = case.addExecutable(.{
+            .name = "test",
+            .sig_source_bytes =
+            \\extern fn vectors_after_call(f: *const fn () callconv(.c) void) u32;
+            \\var count: u32 = 0;
+            \\noinline fn clear() void {
+            \\    asm volatile (
+            \\        \\pxor %%xmm6, %%xmm6
+            \\        \\pxor %%xmm7, %%xmm7
+            \\        \\pxor %%xmm8, %%xmm8
+            \\        \\pxor %%xmm9, %%xmm9
+            \\        \\pxor %%xmm10, %%xmm10
+            \\        \\pxor %%xmm11, %%xmm11
+            \\        \\pxor %%xmm12, %%xmm12
+            \\        \\pxor %%xmm13, %%xmm13
+            \\        \\pxor %%xmm14, %%xmm14
+            \\        \\pxor %%xmm15, %%xmm15
+            \\        :
+            \\        :
+            \\        : .{ .xmm6 = true, .xmm7 = true, .xmm8 = true, .xmm9 = true, .xmm10 = true, .xmm11 = true, .xmm12 = true, .xmm13 = true, .xmm14 = true, .xmm15 = true });
+            \\    count += 1;
+            \\}
+            \\fn nothing() callconv(.c) void {}
+            \\fn direct() callconv(.c) void {
+            \\    asm volatile ("pxor %%xmm7, %%xmm7"
+            \\        :
+            \\        :
+            \\        : .{ .xmm7 = true });
+            \\}
+            \\fn indirect() callconv(.c) void {
+            \\    if (count == 0) clear();
+            \\}
+            \\pub fn main() u8 {
+            \\    if (vectors_after_call(&nothing) != 0xffff) return 1;
+            \\    if (vectors_after_call(&direct) != 0xffff) return 2;
+            \\    if (vectors_after_call(&indirect) != 0xffff) return 3;
+            \\    return @intFromBool(count != 1);
+            \\}
+            ,
+        });
+        exe.root_module.addObject(obj);
+
+        const run = case.addRunArtifact(exe);
+        run.addCheck(.{ .expect_term = .{ .exited = 0 } });
+    };
+
+    // Directives, sections sorted by what follows the `$`, and data that several objects define.
+    if (ctx.includeTest("c-objects")) |case| {
+        const first = case.addObject(.{
+            .name = "first",
+            .use_llvm = true, // TODO: .globl not supported on self-hosted
+            .use_lld = true,
+            .asm_source_bytes =
+            \\.section .drectve,"yn"
+            \\.ascii " /ALTERNATENAME:missing=fallback"
+            \\.data
+            \\.globl fallback
+            \\fallback:
+            \\.long 99
+            \\.section .list$b,"dr"
+            \\.p2align 2
+            \\.long 2
+            \\
+            ,
+        });
+        const second = case.addObject(.{
+            .name = "second",
+            .use_llvm = true, // TODO: .globl not supported on self-hosted
+            .use_lld = true,
+            .asm_source_bytes =
+            \\.section .list$a,"dr"
+            \\.p2align 2
+            \\.globl list_start
+            \\list_start:
+            \\.long 1
+            \\
+            ,
+        });
+        const third = case.addObject(.{
+            .name = "third",
+            .use_llvm = true,
+            .use_lld = true,
+            .c_source_bytes =
+            \\__declspec(selectany) int shared = 3;
+            \\int *third_shared(void) { return &shared; }
+            ,
+        });
+        const fourth = case.addObject(.{
+            .name = "fourth",
+            .use_llvm = true,
+            .use_lld = true,
+            .c_source_bytes =
+            \\__declspec(selectany) int shared = 3;
+            \\int *fourth_shared(void) { return &shared; }
+            ,
+        });
+        const exe = case.addExecutable(.{
+            .name = "test",
+            .sig_source_bytes =
+            \\extern var missing: u32;
+            \\extern const list_start: [2]u32;
+            \\extern fn third_shared() *c_int;
+            \\extern fn fourth_shared() *c_int;
+            \\pub fn main() u8 {
+            \\    if (missing != 99) return 1;
+            \\    if (list_start[0] != 1 or list_start[1] != 2) return 2;
+            \\    if (third_shared() != fourth_shared()) return 3;
+            \\    if (third_shared().* != 3) return 4;
+            \\    return 0;
+            \\}
+            ,
+        });
+        for ([_]*std.Build.Step.Compile{ first, second, third, fourth }) |obj| exe.root_module.addObject(obj);
+
+        const run = case.addRunArtifact(exe);
+        run.addCheck(.{ .expect_term = .{ .exited = 0 } });
+    }
+
+    // Those of a C object get their memory from the same directory.
+    if (ctx.target.result.abi == .msvc) if (ctx.includeTest("c-threadlocal")) |case| {
+        const obj = case.addObject(.{
+            .name = "obj",
+            .use_llvm = true,
+            .use_lld = true,
+            .c_source_bytes =
+            \\__declspec(thread) int c_value = 5;
+            \\int next_value(void) { c_value = c_value + 1; return c_value; }
+            ,
+        });
+        const exe = case.addExecutable(.{
+            .name = "test",
+            .sig_source_bytes =
+            \\const std = @import("std");
+            \\extern fn next_value() c_int;
+            \\threadlocal var ours: u64 = 0x1234;
+            \\var result: u8 = 9;
+            \\fn check() void {
+            \\    result = if (ours != 0x1234) 1 else if (next_value() != 6) 2 else 0;
+            \\    ours = 1;
+            \\}
+            \\pub fn main() !u8 {
+            \\    check();
+            \\    if (result != 0) return result;
+            \\    const thread = try std.Thread.spawn(.{}, check, .{});
+            \\    thread.join();
+            \\    return result;
+            \\}
+            ,
+        });
+        exe.root_module.addObject(obj);
+
+        const run = case.addRunArtifact(exe);
+        run.addCheck(.{ .expect_term = .{ .exited = 0 } });
+    };
+
+    if (!ctx.use_lld) if (ctx.includeTest("definition-file")) |case| {
+        const files = ctx.b.addWriteFiles();
+        const lib = case.addLibrary(.dynamic, .{
+            .name = "lib",
+            .sig_source_bytes =
+            \\export fn original() u32 {
+            \\    return 40;
+            \\}
+            \\export fn numbered() u32 {
+            \\    return 2;
+            \\}
+            \\export fn again() u32 {
+            \\    return 1;
+            \\}
+            \\export fn hidden() u32 {
+            \\    return 3;
+            \\}
+            ,
+        });
+        lib.win32_module_definition = files.add("lib.def",
+            \\EXPORTS
+            \\renamed=original
+            \\numbered @7 NONAME
+            \\again == renamed
+            \\hidden PRIVATE
+            \\ticks=KERNEL32.GetTickCount
+            \\
+        );
+        const exe = case.addExecutable(.{
+            .name = "test",
+            .sig_source_bytes =
+            \\extern fn renamed() u32;
+            \\extern fn again() u32;
+            \\extern "kernel32" fn GetModuleHandleA(name: [*:0]const u8) callconv(.winapi) ?*anyopaque;
+            \\extern "kernel32" fn GetProcAddress(module: *anyopaque, name: [*:0]const u8) callconv(.winapi) ?*const anyopaque;
+            \\pub fn main() u8 {
+            \\    if (renamed() != 40) return 1;
+            \\    const lib = GetModuleHandleA("definition-file-lib.dll") orelse return 2;
+            \\    const address = GetProcAddress(lib, @ptrFromInt(7)) orelse return 3;
+            \\    const numbered: *const fn () callconv(.c) u32 = @ptrCast(@alignCast(address));
+            \\    if (numbered() != 2) return 4;
+            \\    if (GetProcAddress(lib, "ticks") == null) return 5;
+            \\    if (GetProcAddress(lib, "hidden") == null) return 6;
+            \\    // The import library leads to the other function.
+            \\    if (again() != 40) return 7;
+            \\    return 0;
+            \\}
+            ,
+        });
+        exe.root_module.linkLibrary(lib);
+
+        const run = case.addRunArtifact(exe);
+        run.addCheck(.{ .expect_term = .{ .exited = 0 } });
+    };
+
+    // LLD does not take the option from an object file.
+    if (!ctx.use_lld) if (ctx.includeTest("delay-load")) |case| {
+        const lib = case.addLibrary(.dynamic, .{
+            .name = "lib",
+            .sig_source_bytes =
+            \\export fn sum(a: u32, b: u32, c: u32, d: u32, e: u32) u32 {
+            \\    return a + 2 * b + 3 * c + 4 * d + 5 * e;
+            \\}
+            \\export fn half(x: f64) f64 {
+            \\    return x / 2;
+            \\}
+            ,
+        });
+        const obj = case.addObject(.{
+            .name = "obj",
+            .use_llvm = true, // TODO: sections not supported on self-hosted
+            .use_lld = true,
+            .asm_source_bytes =
+            \\.section .drectve,"yn"
+            \\.ascii " /DELAYLOAD:delay-load-lib.dll"
+            \\
+            ,
+        });
+        const exe = case.addExecutable(.{
+            .name = "test",
+            .sig_source_bytes =
+            \\extern fn sum(a: u32, b: u32, c: u32, d: u32, e: u32) u32;
+            \\extern fn half(x: f64) f64;
+            \\extern const __ImageBase: u8;
+            \\extern "kernel32" fn GetModuleHandleA(name: [*:0]const u8) callconv(.winapi) ?*anyopaque;
+            \\extern "kernel32" fn LoadLibraryA(name: [*:0]const u8) callconv(.winapi) ?*anyopaque;
+            \\extern "kernel32" fn GetProcAddress(module: *anyopaque, name: [*:0]const u8) callconv(.winapi) ?*const anyopaque;
+            \\const Descriptor = extern struct {
+            \\    attributes: u32,
+            \\    name: u32,
+            \\    handle: u32,
+            \\    slots: u32,
+            \\    names: u32,
+            \\    bound: u32,
+            \\    unload: u32,
+            \\    timestamp: u32,
+            \\};
+            \\var calls: u32 = 0;
+            \\// What the C library has for this.
+            \\export fn __delayLoadHelper2(descriptor: *const Descriptor, slot: *?*const anyopaque) callconv(.winapi) ?*const anyopaque {
+            \\    calls += 1;
+            \\    const base = @intFromPtr(&__ImageBase);
+            \\    const index = (@intFromPtr(slot) - (base + descriptor.slots)) / 8;
+            \\    const names: [*]const u64 = @ptrFromInt(base + descriptor.names);
+            \\    const lib = LoadLibraryA(@ptrFromInt(base + descriptor.name)) orelse return null;
+            \\    slot.* = GetProcAddress(lib, @ptrFromInt(base + @as(usize, @intCast(names[index])) + 2));
+            \\    return slot.*;
+            \\}
+            \\pub fn main() u8 {
+            \\    if (GetModuleHandleA("delay-load-lib.dll") != null) return 1;
+            \\    // The arguments have to survive the helper.
+            \\    if (sum(1, 2, 3, 4, 5) != 55) return 2;
+            \\    if (GetModuleHandleA("delay-load-lib.dll") == null) return 3;
+            \\    if (half(5) != 2.5) return 4;
+            \\    if (sum(5, 4, 3, 2, 1) != 35 or half(3) != 1.5) return 5;
+            \\    return @intFromBool(calls != 2);
+            \\}
+            ,
+        });
+        exe.root_module.addObject(obj);
+        exe.root_module.linkLibrary(lib);
+
+        const run = case.addRunArtifact(exe);
+        run.addCheck(.{ .expect_term = .{ .exited = 0 } });
+    };
+
+    // Equal functions are one in a program without debug information.
+    if (!ctx.use_lld) if (ctx.includeTest("identical-functions")) |case| {
+        const obj = case.addObject(.{
+            .name = "obj",
+            .use_llvm = true,
+            .use_lld = true,
+            .strip = true,
+            .c_source_bytes =
+            \\int first(int x) { return x * 3 + 1; }
+            \\int second(int x) { return x * 3 + 1; }
+            \\int third(int x) { return x * 5 + 1; }
+            \\void *address(int which) {
+            \\  return which == 0 ? (void *)first : which == 1 ? (void *)second : (void *)third;
+            \\}
+            ,
+            .c_source_flags = &.{ "-O1", "-ffunction-sections" },
+        });
+        const exe = case.addExecutable(.{
+            .name = "test",
+            .strip = true,
+            .sig_source_bytes =
+            \\extern fn first(x: c_int) c_int;
+            \\extern fn second(x: c_int) c_int;
+            \\extern fn third(x: c_int) c_int;
+            \\extern fn address(which: c_int) *anyopaque;
+            \\pub fn main() u8 {
+            \\    if (first(2) != 7 or second(3) != 10 or third(2) != 11) return 1;
+            \\    if (address(0) != address(1)) return 2;
+            \\    return @intFromBool(address(0) == address(2));
+            \\}
+            ,
+        });
+        exe.root_module.addObject(obj);
+
+        const run = case.addRunArtifact(exe);
+        run.addCheck(.{ .expect_term = .{ .exited = 0 } });
+    };
+
+    if (ctx.includeTest("uefi")) |case| {
+        const image = case.addExecutable(.{
+            .name = "image",
+            .sig_source_bytes =
+            \\pub fn main() void {}
+            ,
+        });
+        image.root_module.resolved_target = ctx.b.resolveTargetQuery(.{
+            .cpu_arch = ctx.target.result.cpu.arch,
+            .os_tag = .uefi,
+        });
+        image.root_module.link_libc = false;
+        // No firmware here: another program reads what the firmware would.
+        const check = case.addExecutable(.{
+            .name = "check",
+            .sig_source_bytes =
+            \\const std = @import("std");
+            \\const builtin = @import("builtin");
+            \\fn read(comptime T: type, bytes: []const u8, at: usize) T {
+            \\    return std.mem.readInt(T, bytes[at..][0..@sizeOf(T)], .little);
+            \\}
+            \\pub fn main(init: std.process.Init) !void {
+            \\    const arena = init.arena.allocator();
+            \\    const args = try init.minimal.args.toSlice(arena);
+            \\    const file = try std.Io.Dir.cwd().readFileAlloc(init.io, args[1], arena, .unlimited);
+            \\    const signature = read(u32, file, 0x3c);
+            \\    if (!std.mem.eql(u8, file[signature..][0..4], "PE\x00\x00")) return error.Signature;
+            \\    const header = file[signature + 4 ..];
+            \\    const machine: u16 = if (builtin.cpu.arch == .aarch64) 0xaa64 else 0x8664;
+            \\    if (read(u16, header, 0) != machine) return error.Machine;
+            \\    const optional = header[20..];
+            \\    if (read(u16, optional, 0) != 0x20b) return error.Magic;
+            \\    if (read(u16, optional, 68) != 10) return error.Subsystem;
+            \\    // Nobody loads libraries for it.
+            \\    if (read(u32, optional, 112 + 8) != 0) return error.Imports;
+            \\    const entry = read(u32, optional, 16);
+            \\    const table = optional[read(u16, header, 16)..];
+            \\    for (0..read(u16, header, 2)) |i| {
+            \\        const section = table[40 * i ..][0..40];
+            \\        const start = read(u32, section, 12);
+            \\        const size = read(u32, section, 16);
+            \\        if (@as(u64, read(u32, section, 20)) + size > file.len) return error.SectionOutsideFile;
+            \\        if (entry < start or entry - start >= size) continue;
+            \\        if (read(u32, section, 36) & 0x2000_0000 == 0) return error.EntryNotExecutable;
+            \\        return;
+            \\    }
+            \\    return error.Entry;
+            \\}
+            ,
+        });
+        const run = case.addRunArtifact(check);
+        run.addArtifactArg(image);
+        run.addCheck(.{ .expect_term = .{ .exited = 0 } });
+    }
+
+    // More relocations in a section than its header can count, and thousands of functions.
+    if (ctx.includeTest("large-program")) |case| {
+        const exe = case.addExecutable(.{
+            .name = "test",
+            .sig_source_bytes =
+            \\const Function = *const fn (x: u32) callconv(.c) u32;
+            \\fn Numbered(comptime n: u32) type {
+            \\    return struct {
+            \\        fn call(x: u32) callconv(.c) u32 {
+            \\            return x *% (n | 1) +% n;
+            \\        }
+            \\    };
+            \\}
+            \\const different: [2000]Function = blk: {
+            \\    @setEvalBranchQuota(1_000_000);
+            \\    var table: [2000]Function = undefined;
+            \\    for (&table, 0..) |*function, i| function.* = &Numbered(i).call;
+            \\    break :blk table;
+            \\};
+            \\var functions: [70_000]Function = blk: {
+            \\    @setEvalBranchQuota(1_000_000);
+            \\    var table: [70_000]Function = undefined;
+            \\    for (&table, 0..) |*function, i| function.* = different[i % different.len];
+            \\    break :blk table;
+            \\};
+            \\var bytes: [4 << 20]u8 = @splat(7);
+            \\pub fn main() u8 {
+            \\    for (&functions, 0..) |function, i| {
+            \\        const n: u32 = @intCast(i % different.len);
+            \\        if (function(9) != 9 *% (n | 1) +% n) return 1;
+            \\    }
+            \\    for (&bytes) |byte| if (byte != 7) return 2;
+            \\    return 0;
+            \\}
+            ,
+        });
+        const run = case.addRunArtifact(exe);
+        run.addCheck(.{ .expect_term = .{ .exited = 0 } });
+    }
+
+    if (ctx.includeTest("resources")) |case| {
+        const files = ctx.b.addWriteFiles();
+        const exe = case.addExecutable(.{
+            .name = "test",
+            .sig_source_bytes =
+            \\extern "kernel32" fn FindResourceA(module: ?*anyopaque, name: usize, kind: usize) callconv(.winapi) ?*anyopaque;
+            \\extern "kernel32" fn SizeofResource(module: ?*anyopaque, resource: *anyopaque) callconv(.winapi) u32;
+            \\pub fn main() u8 {
+            \\    const rcdata = 10;
+            \\    if (FindResourceA(null, 2, rcdata) != null) return 1;
+            \\    const resource = FindResourceA(null, 1, rcdata) orelse return 2;
+            \\    return @intFromBool(SizeofResource(null, resource) != 5);
+            \\}
+            ,
+        });
+        exe.root_module.addWin32ResourceFile(.{ .file = files.add("a.rc", "1 RCDATA { \"hello\" }\n") });
+
+        const run = case.addRunArtifact(exe);
+        run.addCheck(.{ .expect_term = .{ .exited = 0 } });
     }
 
     if (ctx.includeTest("explicit-extern-lib-name")) |case| {

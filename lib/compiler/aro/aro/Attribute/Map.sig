@@ -47,6 +47,27 @@ const Repr = struct {
         unsequenced,
         reproducible,
         unused,
+        used,
+        @"noinline",
+        naked,
+        returns_twice,
+        common,
+        nocommon,
+        dllexport,
+        dllimport,
+        retain,
+        optnone,
+        alias,
+        ifunc,
+        asm_label,
+        import_module,
+        import_name,
+        export_name,
+        weakref,
+        weakref_null,
+        constructor,
+        destructor,
+        tls_model,
     };
 };
 
@@ -89,6 +110,16 @@ pub fn put(map: *Map, gpa: mem.Allocator, attribute: Attribute) !Ref {
         .unsequenced,
         .reproducible,
         .unused,
+        .used,
+        .@"noinline",
+        .naked,
+        .returns_twice,
+        .common,
+        .nocommon,
+        .dllexport,
+        .dllimport,
+        .retain,
+        .optnone,
         => |_, tag| repr.tag = @field(Repr.Tag, @tagName(tag)),
         .alignment => |opt_value| if (opt_value) |value| {
             repr.tag = .alignment;
@@ -172,6 +203,30 @@ pub fn put(map: *Map, gpa: mem.Allocator, attribute: Attribute) !Ref {
             try map.extra.append(gpa, attribute.tok);
             try map.putString(gpa, name);
         },
+        inline .alias, .ifunc, .asm_label, .import_module, .import_name, .export_name => |name, tag| {
+            repr.tag = @field(Repr.Tag, @tagName(tag));
+            repr.data = @intCast(map.extra.items.len);
+            try map.extra.append(gpa, attribute.tok);
+            try map.putString(gpa, name);
+        },
+        .weakref => |opt_name| if (opt_name) |name| {
+            repr.tag = .weakref;
+            repr.data = @intCast(map.extra.items.len);
+            try map.extra.append(gpa, attribute.tok);
+            try map.putString(gpa, name);
+        } else {
+            repr.tag = .weakref_null;
+        },
+        inline .constructor, .destructor => |args, tag| {
+            repr.tag = @field(Repr.Tag, @tagName(tag));
+            repr.data = @intCast(map.extra.items.len);
+            try map.extra.appendSlice(gpa, &.{ attribute.tok, args.priority });
+        },
+        .tls_model => |model| {
+            repr.tag = .tls_model;
+            repr.data = @intCast(map.extra.items.len);
+            try map.extra.appendSlice(gpa, &.{ attribute.tok, @backingInt(model) });
+        },
         else => @panic("TODO"),
     }
 
@@ -205,6 +260,16 @@ pub fn get(map: *const Map, ref: Ref) Attribute {
         .unsequenced,
         .reproducible,
         .unused,
+        .used,
+        .@"noinline",
+        .naked,
+        .returns_twice,
+        .common,
+        .nocommon,
+        .dllexport,
+        .dllimport,
+        .retain,
+        .optnone,
         => |tag| res.args = @field(Attribute.Args, @tagName(tag)),
         .alignment_null => res.args = .{ .alignment = null },
         .alignment => {
@@ -269,6 +334,25 @@ pub fn get(map: *const Map, ref: Ref) Attribute {
             res.tok = map.extra.items[repr.data];
             const name, _ = map.getString(repr.data + 1);
             res.args = .{ .section = name };
+        },
+        inline .alias, .ifunc, .asm_label, .import_module, .import_name, .export_name => |tag| {
+            res.tok = map.extra.items[repr.data];
+            const name, _ = map.getString(repr.data + 1);
+            res.args = @unionInit(Attribute.Args, @tagName(tag), name);
+        },
+        .weakref => {
+            res.tok = map.extra.items[repr.data];
+            const name, _ = map.getString(repr.data + 1);
+            res.args = .{ .weakref = name };
+        },
+        .weakref_null => res.args = .{ .weakref = null },
+        inline .constructor, .destructor => |tag| {
+            res.tok = map.extra.items[repr.data];
+            res.args = @unionInit(Attribute.Args, @tagName(tag), .{ .priority = @intCast(map.extra.items[repr.data + 1]) });
+        },
+        .tls_model => {
+            res.tok = map.extra.items[repr.data];
+            res.args = .{ .tls_model = @fromBackingInt(@intCast(map.extra.items[repr.data + 1])) };
         },
     }
     return res;

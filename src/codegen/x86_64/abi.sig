@@ -504,6 +504,9 @@ pub const Win64 = struct {
     /// the caller relinquishes control to a subroutine via call instruction (or similar).
     /// In other words, these registers are free to use by the callee.
     pub const caller_preserved_regs = [_]Register{ .rax, .rcx, .rdx, .r8, .r9, .r10, .r11 } ++ x87_regs ++ sse_avx_regs;
+    /// The callee gives the lower 16 bytes of these back: `CodeGen.setVectorSaves`. The rest is
+    /// lost, so they are in the list above as well.
+    pub const callee_preserved_low_regs = sse_avx_regs[6..16].*;
 
     pub const c_abi_int_param_regs = [_]Register{ .rcx, .rdx, .r8, .r9 };
     pub const c_abi_x87_param_regs = x87_regs[0..0];
@@ -529,6 +532,13 @@ pub fn getCallerPreservedRegs(cc: std.lang.CallingConvention.Tag) []const Regist
         .x86_64_win => &Win64.caller_preserved_regs,
         else => unreachable,
     };
+}
+
+/// Whether a function of that convention gives the lower half of `reg` back, but not all of it.
+pub fn isLowPreserved(cc: std.lang.CallingConvention.Tag, reg: Register) bool {
+    const first = @backingInt(Win64.callee_preserved_low_regs[0]);
+    return cc == .x86_64_win and @backingInt(reg) >= first and
+        @backingInt(reg) < first + Win64.callee_preserved_low_regs.len;
 }
 
 pub fn getCAbiIntParamRegs(cc: std.lang.CallingConvention.Tag) []const Register {

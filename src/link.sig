@@ -31,6 +31,9 @@ pub const MappedFile = @import("link/MappedFile.sig");
 pub const Queue = @import("link/Queue.sig");
 
 pub const aarch64 = @import("link/aarch64.sig");
+pub const arm = @import("link/arm.sig");
+pub const mips = @import("link/mips.sig");
+pub const avr = @import("link/avr.sig");
 pub const loongarch = @import("link/loongarch.sig");
 
 pub const Error = Allocator.Error || Io.Cancelable || error{
@@ -408,6 +411,8 @@ pub const File = struct {
     allow_shlib_undefined: bool,
     stack_size: u64,
     post_prelink: bool = false,
+    /// Hash of the assembly outside of functions that the output has (link/global_asm.sig).
+    global_asm: ?u64 = null,
 
     /// Prevents other processes from clobbering files in the output directory
     /// of this linking operation.
@@ -475,6 +480,8 @@ pub const File = struct {
         /// __wrap_symbol. If it wishes to call the system function, it should call
         /// __real_symbol.
         symbol_wrap_set: std.array_hash_map.String(void),
+        /// `--defsym`: `symbol=expression`, the latter as in linker scripts.
+        defsyms: []const []const u8,
 
         compatibility_version: ?std.SemanticVersion,
 
@@ -502,6 +509,8 @@ pub const File = struct {
         /// Force load all members of static archives that implement an
         /// Objective-C class or category
         force_load_objc: bool,
+        /// Further options of Apple's linker.
+        darwin: DarwinOptions,
         /// Whether local symbols should be discarded from the symbol table.
         discard_local_symbols: bool,
 
@@ -513,6 +522,8 @@ pub const File = struct {
         pdb_out_path: ?[]const u8,
         /// .def file to specify when linking
         module_definition_file: ?[]const u8,
+
+        pub const DarwinOptions = @import("link/MachO/options.sig").Options;
 
         pub const Entry = union(enum) {
             default,
@@ -783,6 +794,7 @@ pub const File = struct {
         dwarf: *Dwarf.WipNav,
         eh_frame: *Dwarf2.WipFunc,
         dwarf2: *Dwarf2.WipFunc.Debug,
+        code_view: *CodeView.WipFunc,
         none,
     };
     pub const UpdateDebugInfoError = Dwarf.UpdateError;
@@ -1037,6 +1049,7 @@ pub const File = struct {
             return;
         }
         assert(base.post_prelink);
+        try @import("link/global_asm.sig").add(base, arena);
         switch (base.tag) {
             .llvm => {},
             .plan9 => unreachable,
@@ -1438,12 +1451,11 @@ pub const File = struct {
                 // Both `.sb0` and `.spork8` are raw bare-machine-code linkers.
                 // The native SB0 target (`aarch64-sb0`) uses the SB0 linker,
                 // which emits the SB0X/SB0K container with its bounded segment
-                // layout and reset-vector-first placement; every other raw
-                // target uses the general spork8 raw linker, which emits flat
-                // machine code for any architecture with a corresponding
-                // backend. The two share the `.raw` object format but differ in
-                // container contract, so we disambiguate on the SB0 OS tag here.
-                .raw => if (target.os.tag == .sb0) .sb0 else .spork8,
+                // layout and reset-vector-first placement; spork8 has a linker
+                // of its own that emits flat machine code. Everything else is
+                // linked as ELF, and the ELF linker then writes only the loaded
+                // contents.
+                .raw => if (target.os.tag == .sb0) .sb0 else if (target.cpu.arch == .spork8) .spork8 else .elf,
             };
         }
 
@@ -1533,6 +1545,7 @@ pub const File = struct {
     pub const Wasm = @import("link/Wasm.sig");
     pub const Dwarf = @import("link/Dwarf.sig");
     pub const Dwarf2 = @import("link/Dwarf2.sig");
+    pub const CodeView = @import("link/CodeView.sig");
 };
 
 pub const PrelinkTask = union(enum) {

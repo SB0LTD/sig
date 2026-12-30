@@ -5,7 +5,6 @@ const maxInt = std.math.maxInt;
 const expect = std.testing.expect;
 
 test "wrapping add" {
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     const S = struct {
         fn doTheTest() !void {
@@ -42,7 +41,6 @@ test "wrapping add" {
 }
 
 test "wrapping subtraction" {
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     const S = struct {
         fn doTheTest() !void {
@@ -77,7 +75,6 @@ test "wrapping subtraction" {
 }
 
 test "wrapping multiplication" {
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     const S = struct {
         fn doTheTest() !void {

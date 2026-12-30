@@ -20,8 +20,11 @@ const Type = @import("../../Type.sig");
 const Value = @import("../../Value.sig");
 
 const abi = @import("abi.sig");
+const assembler = @import("../assembler.sig");
 const bits = @import("bits.sig");
 const encoder = @import("encoder.sig");
+const stack_protector = @import("../stack_protector.sig");
+const codegen_coverage = @import("../coverage.sig");
 
 const Condition = bits.Condition;
 const Immediate = bits.Immediate;
@@ -129,11 +132,16 @@ mir_strings: std.HashMapUnmanaged(
 ) = .empty,
 mir_locals: std.ArrayList(Mir.Local) = .empty,
 mir_table: std.ArrayList(Mir.Inst.Index) = .empty,
+mir_coverage: std.ArrayList(Mir.Inst.Index) = .empty,
+/// Whether to count for `-ffuzz`.
+coverage: bool = false,
 
 /// The value is an offset into the `Function` `code` from the beginning.
 /// To perform the reloc, write 32-bit signed little-endian integer
 /// which is a relative jump, based on the address following the reloc.
 epilogue_relocs: std.ArrayList(Mir.Inst.Index) = .empty,
+/// Where the stack protector keeps its value, above everything else in the frame.
+stack_guard: ?FrameIndex = null,
 
 reused_operands: std.bit_set.Static(Air.Liveness.bpi - 1) = undefined,
 inst_tracking: InstTrackingMap = .empty,
@@ -1034,6 +1042,7 @@ pub fn generate(
         function.mir_locals.deinit(gpa);
         function.mir_extra.deinit(gpa);
         function.mir_table.deinit(gpa);
+        function.mir_coverage.deinit(gpa);
     }
     try function.inst_tracking.ensureTotalCapacity(gpa, Temp.Index.max);
     for (0..Temp.Index.max) |temp_index| {
@@ -1054,6 +1063,7 @@ pub fn generate(
     );
 
     const fn_info = zcu.typeToFunc(fn_type).?;
+    function.coverage = codegen_coverage.enabled(mod, &func, fn_info.cc, ip);
     var call_info = try function.resolveCallingConventionValues(fn_info, &.{}, .args_frame);
     defer call_info.deinit(&function);
 
@@ -1099,7 +1109,10 @@ pub fn generate(
         );
     }
 
-    if (!(Zcu.have_optimizer and try @import("opt.sig").generate(&function, &func, &call_info))) function.gen(&file.zir.?, func_zir.inst, &func, call_info.air_arg_count) catch |err| switch (err) {
+    const optimized = Zcu.have_optimizer and try @import("opt.sig").generate(&function, &func, &call_info);
+    if (Zcu.have_optimizer and !optimized and @import("../opt.sig").unheard(zcu, mod, &func, air.*))
+        return function.fail("-fsanitize-thread without LLVM: atomic operations in a function that cannot be translated: {s}", .{@import("../opt.sig").why});
+    if (!optimized) function.gen(&file.zir.?, func_zir.inst, &func, call_info.air_arg_count) catch |err| switch (err) {
         error.OutOfRegisters => return function.fail("ran out of registers (Zig compiler bug)", .{}),
         else => |e| return e,
     };
@@ -1110,6 +1123,7 @@ pub fn generate(
     try function.mir_string_bytes.shrinkToLen(gpa);
     try function.mir_locals.shrinkToLen(gpa);
     try function.mir_table.shrinkToLen(gpa);
+    try function.mir_coverage.shrinkToLen(gpa);
 
     return .{
         .instructions = function.mir_instructions.toOwnedSlice(),
@@ -1117,6 +1131,7 @@ pub fn generate(
         .string_bytes = function.mir_string_bytes.toOwnedSliceAssert(),
         .locals = function.mir_locals.toOwnedSliceAssert(),
         .table = function.mir_table.toOwnedSliceAssert(),
+        .coverage = function.mir_coverage.toOwnedSliceAssert(),
         .frame_locs = function.frame_locs.toOwnedSlice(),
     };
 }
@@ -1166,6 +1181,7 @@ pub fn generateLazy(
         function.mir_locals.deinit(gpa);
         function.mir_extra.deinit(gpa);
         function.mir_table.deinit(gpa);
+        function.mir_coverage.deinit(gpa);
     }
     try function.inst_tracking.ensureTotalCapacity(gpa, Temp.Index.max);
     for (0..Temp.Index.max) |temp_index| {
@@ -1252,6 +1268,8 @@ fn formatWipMir(data: FormatWipMirData, w: *Writer) Writer.Error!void {
             .pseudo_dbg_leave_block_none,
             .pseudo_dbg_end_none,
             .pseudo_dbg_var_args_none,
+            .pseudo_raw_bytes,
+            .pseudo_jmp_extern_func,
             .pseudo_dead_none,
             => {},
             .pseudo_dbg_line_stmt_line_column,
@@ -1816,7 +1834,7 @@ pub fn asmRegisterRegisterRegister(
     });
 }
 
-fn asmRegisterRegisterRegisterRegister(
+pub fn asmRegisterRegisterRegisterRegister(
     self: *CodeGen,
     tag: Mir.Inst.FixedTag,
     reg1: Register,
@@ -1929,7 +1947,7 @@ fn asmRegisterRegisterMemoryRegister(
     });
 }
 
-fn asmMemory(self: *CodeGen, tag: Mir.Inst.FixedTag, m: Memory) !void {
+pub fn asmMemory(self: *CodeGen, tag: Mir.Inst.FixedTag, m: Memory) !void {
     _ = try self.addInst(.{
         .tag = tag[1],
         .ops = .m,
@@ -2129,10 +2147,24 @@ fn gen(
         try self.asmRegisterRegister(.{ ._, .mov }, .rbp, .rsp);
         try self.asmPseudoRegister(.pseudo_cfi_def_cfa_register_r, .rbp);
         const backpatch_push_callee_preserved_regs = try self.asmPlaceholder();
+        const backpatch_save_vectors = if (fn_info.cc == .x86_64_win) try self.asmVectorPlaceholders() else null;
         const backpatch_frame_align = try self.asmPlaceholder();
         const backpatch_frame_align_extra = try self.asmPlaceholder();
         const backpatch_stack_alloc = try self.asmPlaceholder();
         const backpatch_stack_alloc_extra = try self.asmPlaceholder();
+
+        if (stack_protector.needed(zcu, self.mod, self.air)) {
+            // The register is no argument and no result in any convention. In `auto` it belongs to
+            // the caller, so it counts as used and is saved.
+            if (fn_info.cc == .auto) self.register_manager.getRegAssumeFree(.r11, null);
+            const slot = try self.allocFrameIndex(.init(.{ .size = 8, .alignment = .@"8" }));
+            self.stack_guard = slot;
+            try self.loadStackGuard();
+            try self.asmMemoryRegister(.{ ._, .mov }, .{
+                .base = .{ .frame = slot },
+                .mod = .{ .rm = .{ .size = .qword } },
+            }, .r11);
+        }
 
         switch (self.ret_mcv.long) {
             .none, .unreach => {},
@@ -2220,12 +2252,41 @@ fn gen(
                     .column = func.rbrace_column,
                 } },
             });
+            const backpatch_restore_vectors = if (fn_info.cc == .x86_64_win) try self.asmVectorPlaceholders() else null;
+            if (self.stack_guard) |slot| {
+                const saved: Memory = .{ .base = .{ .frame = slot }, .mod = .{ .rm = .{ .size = .qword } } };
+                try self.loadStackGuard();
+                try self.asmRegisterMemory(.{ ._, .sub }, .r11, saved);
+                const intact = try self.asmJccReloc(.z, undefined);
+                const call_frame_align = &self.frame_allocs.items(.abi_align)[@backingInt(FrameIndex.call_frame)];
+                call_frame_align.* = call_frame_align.max(.@"16");
+                const failure = stack_protector.failure(self.target);
+                const windows = self.target.os.tag == .windows;
+                const argument: Register = if (windows) .rcx else .rdi;
+                switch (failure.argument) {
+                    .none => {},
+                    .value => try self.asmRegisterMemory(.{ ._, .mov }, argument, saved),
+                    .text => {
+                        // An empty string.
+                        try self.asmMemoryImmediate(.{ ._, .mov }, saved, .u(0));
+                        try self.asmRegisterMemory(.{ ._, .lea }, argument, saved);
+                    },
+                }
+                if (windows) {
+                    // The callee may use 32 bytes above the return address.
+                    const call_frame_size = &self.frame_allocs.items(.abi_size)[@backingInt(FrameIndex.call_frame)];
+                    call_frame_size.* = @max(call_frame_size.*, 32);
+                }
+                try self.asmImmediate(.{ ._, .call }, .{ .extern_func = try self.addString(failure.name) });
+                self.performReloc(intact);
+            }
             const backpatch_stack_dealloc = try self.asmPlaceholder();
             const backpatch_pop_callee_preserved_regs = try self.asmPlaceholder();
             try self.asmRegister(.{ ._, .pop }, .rbp);
             try self.asmPseudoRegisterImmediate(.pseudo_cfi_def_cfa_ri_s, .rsp, .s(8));
             try self.asmOpOnly(.{ ._, .ret });
             break :epilogue .{
+                .backpatch_restore_vectors = backpatch_restore_vectors,
                 .backpatch_stack_dealloc = backpatch_stack_dealloc,
                 .backpatch_pop_callee_preserved_regs = backpatch_pop_callee_preserved_regs,
             };
@@ -2235,6 +2296,12 @@ fn gen(
         const need_frame_align = frame_layout.stack_mask != std.math.maxInt(u32);
         const need_stack_adjust = frame_layout.stack_adjust > 0;
         const need_save_reg = frame_layout.save_reg_list.count() > 0;
+        if (frame_layout.saved_vectors != 0) {
+            const pushed: u32 = @intCast(frame_layout.save_reg_list.size(self.target));
+            try self.setVectorSaves(backpatch_save_vectors.?, pushed, frame_layout.saved_vectors);
+            if (epilogue) |e|
+                try self.setVectorRestores(e.backpatch_restore_vectors.?, pushed, frame_layout.saved_vectors);
+        }
         if (need_frame_align) {
             const page_align = @as(u32, std.math.maxInt(u32)) << 12;
             self.mir_instructions.set(backpatch_frame_align, .{
@@ -2299,7 +2366,7 @@ fn gen(
                 });
             }
         }
-        if (epilogue) |e| if (need_frame_align or need_stack_adjust) {
+        if (epilogue) |e| if (need_frame_align or need_stack_adjust or frame_layout.saved_vectors != 0) {
             self.mir_instructions.set(e.backpatch_stack_dealloc, switch (-frame_layout.save_reg_list.size(self.target)) {
                 0 => .{
                     .tag = .mov,
@@ -2338,6 +2405,79 @@ fn gen(
             });
         }
     } else try self.genMainBody(zir, func_zir_inst, func.comptime_args, air_arg_count);
+}
+
+/// Room for `setVectorSaves` or `setVectorRestores`.
+pub fn asmVectorPlaceholders(self: *CodeGen) !Mir.Inst.Index {
+    const first = try self.asmPlaceholder();
+    for (abi.Win64.callee_preserved_low_regs) |_| _ = try self.asmPlaceholder();
+    return first;
+}
+
+/// How far the stack pointer goes down for the vector registers `regs`, a set of their numbers,
+/// after `pushed` bytes of other registers. A multiple of 16, so that nothing else has to change.
+pub fn vectorSaveSize(pushed: u32, regs: u16) u32 {
+    if (regs == 0) return 0;
+    const padding: u32 = if (pushed % 16 != 0) 16 else 0;
+    return 16 * @as(u32, @popCount(regs)) + padding;
+}
+
+/// Windows wants the lower halves of xmm6 to xmm15 back from a function. They are saved right
+/// below the registers that are pushed, whose place `link/Coff/unwind.sig` knows: it reads these
+/// instructions.
+pub fn setVectorSaves(self: *CodeGen, first: Mir.Inst.Index, pushed: u32, regs: u16) !void {
+    self.mir_instructions.set(first, .{
+        .tag = .sub,
+        .ops = .ri_s,
+        .data = .{ .ri = .{
+            .r1 = .rsp,
+            .i = vectorSaveSize(pushed, regs),
+        } },
+    });
+    try self.setVectorMoves(first + 1, pushed, regs, .mr);
+}
+
+/// Goes before what sets the stack pointer back.
+pub fn setVectorRestores(self: *CodeGen, first: Mir.Inst.Index, pushed: u32, regs: u16) !void {
+    try self.setVectorMoves(first, pushed, regs, .rm);
+}
+
+fn setVectorMoves(self: *CodeGen, first: Mir.Inst.Index, pushed: u32, regs: u16, ops: Mir.Inst.Ops) !void {
+    var disp: i32 = -@as(i32, @intCast(std.mem.alignForward(u32, pushed, 16)));
+    var index = first;
+    for (abi.Win64.callee_preserved_low_regs) |reg| {
+        if ((regs >> @intCast(reg.enc())) & 1 == 0) continue;
+        disp -= 16;
+        self.mir_instructions.set(index, .{
+            .tag = .mova,
+            .ops = ops,
+            .data = .{ .rx = .{
+                .fixes = ._ps,
+                .r1 = reg.to128(),
+                .payload = try self.addExtra(Mir.Memory.encode(.{
+                    .base = .{ .reg = .rbp },
+                    .mod = .{ .rm = .{
+                        .size = .xword,
+                        .disp = disp,
+                    } },
+                })),
+            } },
+        });
+        index += 1;
+    }
+}
+
+fn loadStackGuard(self: *CodeGen) !void {
+    try self.asmRegisterMemory(.{ ._, .mov }, .r11, switch (stack_protector.guard(self.target)) {
+        .thread => |offset| .{
+            .base = .{ .reg = .fs },
+            .mod = .{ .rm = .{ .size = .qword, .disp = offset } },
+        },
+        .symbol => |name| .{
+            .base = .{ .extern_func = try self.addString(name) },
+            .mod = .{ .rm = .{ .size = .qword } },
+        },
+    });
 }
 
 fn genMainBody(
@@ -2397,7 +2537,24 @@ fn genMainBody(
         if (fn_info.is_var_args) try cg.asmPseudo(.pseudo_dbg_var_args_none);
     }
 
+    try cg.coveragePoint();
     try cg.genBody(main_body[air_arg_count..]);
+}
+
+/// Counts that this place has been reached.
+fn coveragePoint(cg: *CodeGen) InnerError!void {
+    if (!cg.coverage) return;
+    try cg.spillEflagsIfOccupied();
+    const counters = (try cg.register_manager.allocReg(null, abi.RegisterClass.gp)).to64();
+    try cg.asmRegisterMemory(.{ ._, .lea }, counters, .{
+        .base = .{ .extern_func = try cg.addString(codegen_coverage.counters_name) },
+    });
+    const number = cg.mir_coverage.items.len;
+    try cg.mir_coverage.append(cg.gpa, @intCast(cg.mir_instructions.len));
+    try cg.asmMemoryImmediate(.{ .@"lock _", .add }, .{
+        .base = .{ .reg = counters },
+        .mod = .{ .rm = .{ .size = .byte, .disp = @intCast(number) } },
+    }, .u(1));
 }
 
 fn checkInvariantsAfterAirInst(cg: *CodeGen) void {
@@ -175415,6 +175572,8 @@ const FrameLayout = struct {
     stack_mask: u32,
     stack_adjust: u32,
     save_reg_list: Mir.RegisterList,
+    /// See `setVectorSaves`.
+    saved_vectors: u16,
 };
 
 fn setFrameLoc(
@@ -175448,11 +175607,17 @@ fn computeFrameLayout(self: *CodeGen, cc: std.lang.CallingConvention.Tag) !Frame
     {
         const SortContext = struct {
             frame_align: @TypeOf(frame_align),
+            stack_guard: ?FrameIndex,
             pub fn lessThan(context: @This(), lhs: FrameIndex, rhs: FrameIndex) bool {
+                // The last one is the highest: what runs over the end of any other finds it.
+                if (context.stack_guard) |guard| {
+                    if (lhs == guard) return false;
+                    if (rhs == guard) return true;
+                }
                 return context.frame_align[@backingInt(lhs)].compare(.gt, context.frame_align[@backingInt(rhs)]);
             }
         };
-        const sort_context = SortContext{ .frame_align = frame_align };
+        const sort_context = SortContext{ .frame_align = frame_align, .stack_guard = self.stack_guard };
         std.mem.sort(FrameIndex, stack_frame_order, sort_context, SortContext.lessThan);
     }
 
@@ -175471,6 +175636,12 @@ fn computeFrameLayout(self: *CodeGen, cc: std.lang.CallingConvention.Tag) !Frame
             save_reg_list.push(callee_preserved_regs, reg);
         }
     }
+    var saved_vectors: u16 = 0;
+    if (cc == .x86_64_win) for (abi.Win64.callee_preserved_low_regs) |reg| {
+        if (self.register_manager.isRegAllocated(reg)) saved_vectors |= @as(u16, 1) << @intCast(reg.enc());
+    };
+    const saved_size = save_reg_list.size(self.target);
+    const vectors_size: i32 = @intCast(vectorSaveSize(@intCast(saved_size), saved_vectors));
 
     var rbp_offset: i32 = 0;
     self.setFrameLoc(.base_ptr, .rbp, &rbp_offset, false);
@@ -175479,7 +175650,7 @@ fn computeFrameLayout(self: *CodeGen, cc: std.lang.CallingConvention.Tag) !Frame
     const stack_frame_align_offset = if (need_align_stack)
         0
     else
-        save_reg_list.size(self.target) + frame_offset[@backingInt(FrameIndex.args_frame)];
+        saved_size + vectors_size + frame_offset[@backingInt(FrameIndex.args_frame)];
 
     var rsp_offset: i32 = 0;
     self.setFrameLoc(.call_frame, .rsp, &rsp_offset, true);
@@ -175495,6 +175666,7 @@ fn computeFrameLayout(self: *CodeGen, cc: std.lang.CallingConvention.Tag) !Frame
         .stack_mask = @as(u32, std.math.maxInt(u32)) << @intCast(if (need_align_stack) @backingInt(needed_align) else 0),
         .stack_adjust = @intCast(rsp_offset - frame_offset[@backingInt(FrameIndex.call_frame)]),
         .save_reg_list = save_reg_list,
+        .saved_vectors = saved_vectors,
     };
 }
 
@@ -175779,8 +175951,11 @@ pub fn spillEflagsIfOccupied(self: *CodeGen) !void {
 
 pub fn spillCallerPreservedRegs(self: *CodeGen, cc: std.lang.CallingConvention.Tag, ignore_reg: Register) !void {
     switch (cc) {
-        inline .auto, .x86_64_sysv, .x86_64_win => |tag| inline for (comptime abi.getCallerPreservedRegs(tag)) |reg|
-            if (reg != ignore_reg) try self.register_manager.getKnownReg(reg, null),
+        inline .auto, .x86_64_sysv, .x86_64_win => |tag| inline for (comptime abi.getCallerPreservedRegs(tag)) |reg| {
+            // This function does not have to save what the callee gives back.
+            const is_kept = (comptime abi.isLowPreserved(tag, reg)) and self.register_manager.isKnownRegFree(reg);
+            if (reg != ignore_reg and !is_kept) try self.register_manager.getKnownReg(reg, null);
+        },
         else => unreachable,
     }
 }
@@ -178293,6 +178468,7 @@ fn genTry(
     const state = try self.saveState();
 
     for (liveness_cond_br.else_deaths) |death| try self.processDeath(death, .{});
+    try self.coveragePoint();
     try self.genBodyBlock(body);
     try self.restoreState(state, &.{}, .{
         .emit_instructions = false,
@@ -178365,6 +178541,7 @@ fn airCondBr(self: *CodeGen, inst: Air.Inst.Index) !void {
     const reloc = try self.genCondBrMir(cond_ty, cond);
 
     for (liveness_cond_br.then_deaths) |death| try self.processDeath(death, .{});
+    if (cond_br.branch_hints.then_cov == .poi) try self.coveragePoint();
     try self.genBodyBlock(then_body);
     try self.restoreState(state, &.{}, .{
         .emit_instructions = false,
@@ -178376,6 +178553,7 @@ fn airCondBr(self: *CodeGen, inst: Air.Inst.Index) !void {
     if (reloc) |r| self.performReloc(r);
 
     for (liveness_cond_br.else_deaths) |death| try self.processDeath(death, .{});
+    if (cond_br.branch_hints.else_cov == .poi) try self.coveragePoint();
     try self.genBodyBlock(else_body);
     try self.restoreState(state, &.{}, .{
         .emit_instructions = false,
@@ -179004,7 +179182,7 @@ fn airSwitchDispatch(self: *CodeGen, inst: Air.Inst.Index) !void {
 fn performReloc(self: *CodeGen, reloc: Mir.Inst.Index) void {
     const next_inst: u32 = @intCast(self.mir_instructions.len);
     switch (self.mir_instructions.items(.tag)[reloc]) {
-        .j => {},
+        .j, .call => {},
         .pseudo => switch (self.mir_instructions.items(.ops)[reloc]) {
             .pseudo_j_z_and_np_inst, .pseudo_j_nz_or_p_inst => {},
             else => unreachable,
@@ -179290,6 +179468,7 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
     const clobbers_ty = clobbers_val.typeOf(zcu);
     var clobbers_bigint_buf: Value.BigIntSpace = undefined;
     const clobbers_bigint = clobbers_val.toBigInt(&clobbers_bigint_buf, zcu);
+    var clobbered: RegisterManager.RegisterBitSet = .empty;
     for (0..clobbers_ty.structFieldCount(zcu)) |field_index| {
         assert(clobbers_ty.fieldType(field_index, zcu).toIntern() == .bool_type);
         const limb_bits = @bitSizeOf(std.math.big.Limb);
@@ -179315,8 +179494,10 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
         {
             try self.spillEflagsIfOccupied();
         } else {
-            try self.register_manager.getReg(parseRegName(clobber) orelse
-                return self.fail("invalid clobber: '{s}'", .{clobber}), null);
+            const reg = parseRegName(clobber) orelse
+                return self.fail("invalid clobber: '{s}'", .{clobber});
+            try self.register_manager.getReg(reg, null);
+            if (RegisterManager.indexOfRegIntoTracked(reg)) |tracked_index| clobbered.set(tracked_index);
         }
     }
 
@@ -179354,7 +179535,13 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
     }
 
     const asm_source = unwrapped_asm.source;
-    var line_it = std.mem.tokenizeAny(u8, asm_source, "\n\r;");
+    const is_whole = if (assembler.have) assembler.isWhole(asm_source) else false;
+    if (assembler.have) if (is_whole) {
+        if (std.mem.find(u8, asm_source, ".cfi_") != null)
+            return self.fail("inline assembly with unwind information next to directives like '.macro' or '.section'", .{});
+        try self.asmText(asm_source, args, &arg_map, clobbered);
+    };
+    var line_it = std.mem.tokenizeAny(u8, if (is_whole) "" else asm_source, "\n\r;");
     next_line: while (line_it.next()) |line| {
         var mnem_it = std.mem.tokenizeAny(u8, line, " \t");
         var prefix: encoder.Instruction.Prefix = .none;
@@ -179430,6 +179617,10 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
         ) orelse if (mnem_size.size != .none) {
             mnem_size = .init(null);
             continue;
+        } else if (assembler.have) {
+            // Not an instruction of this backend, or data: the assembler knows more of them.
+            try self.asmLine(prefix, line, mnem_str, args, &arg_map, clobbered);
+            continue :next_line;
         } else return self.fail("invalid mnemonic: '{s}'", .{mnem_str});
         fixed_mnem_size: {
             const fixed_mnem_size: Memory.Size = switch (mnem_tag) {
@@ -179746,6 +179937,10 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
             ) orelse continue };
         } else {
             assert(prefix != .none); // no combination of fixes produced a known mnemonic
+            if (assembler.have) {
+                try self.asmLine(prefix, line, mnem_str, args, &arg_map, clobbered);
+                continue :next_line;
+            }
             return self.fail("invalid prefix for mnemonic: '{s} {s}'", .{
                 @tagName(prefix), mnem_name,
             });
@@ -179807,7 +180002,10 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
             .@".cfi_escape" => error.InvalidInstruction,
             else => unreachable,
         } else self.asmOps(mnem_fixed_tag, ops)) catch |err| switch (err) {
-            error.InvalidInstruction => return self.fail("invalid instruction: '{s} {s} {s} {s} {s}'", .{
+            error.InvalidInstruction => if (assembler.have and prefix != .directive and !hasLabel(&ops)) {
+                try self.asmLine(prefix, line, mnem_str, args, &arg_map, clobbered);
+                continue :next_line;
+            } else return self.fail("invalid instruction: '{s} {s} {s} {s} {s}'", .{
                 mnem_str,
                 @tagName(ops[0]),
                 @tagName(ops[1]),
@@ -179819,8 +180017,9 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
     }
 
     var label_it = labels.iterator();
-    while (label_it.next()) |label| if (label.value_ptr.pending_relocs.items.len > 0)
-        return self.fail("undefined label: '{s}'", .{label.key_ptr.*});
+    while (label_it.next()) |label| for (label.value_ptr.pending_relocs.items) |reloc|
+        if (!try self.externReloc(reloc, label.key_ptr.*))
+            return self.fail("undefined label: '{s}'", .{label.key_ptr.*});
 
     it = unwrapped_asm.iterateOutputs();
     while (it.next()) |out| {
@@ -179849,6 +180048,189 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
     for (outputs) |output| if (output != .none) try self.feed(&bt, output);
     for (inputs) |input| try self.feed(&bt, input);
     return self.finishAirResult(inst, result);
+}
+
+fn hasLabel(ops: *const [4]Operand) bool {
+    for (ops) |*op| switch (op.*) {
+        .inst => return true,
+        .mem => |*m| if (m.base == .rip_inst) return true,
+        else => {},
+    };
+    return false;
+}
+
+/// The instruction of inline assembly at `reloc` refers to a name that is no label of it: one of
+/// another function or object file.
+fn externReloc(self: *CodeGen, reloc: Mir.Inst.Index, name: []const u8) !bool {
+    if (name[0] == '.' or std.ascii.isDigit(name[0])) return false;
+    // Names in assembly are those of the object file.
+    const symbol = if (self.target.ofmt == .macho) (std.mem.cutPrefix(u8, name, "_") orelse return false) else name;
+    const tag = &self.mir_instructions.items(.tag)[reloc];
+    const ops = &self.mir_instructions.items(.ops)[reloc];
+    const data = &self.mir_instructions.items(.data)[reloc];
+    switch (tag.*) {
+        .j => {
+            if (ops.* != .inst or data.inst.fixes != ._mp) return false;
+            tag.* = .pseudo;
+            ops.* = .pseudo_jmp_extern_func;
+            data.* = .{ .extern_func = try self.addString(symbol) };
+        },
+        .call => {
+            if (ops.* != .inst) return false;
+            ops.* = .extern_func;
+            data.* = .{ .extern_func = try self.addString(symbol) };
+        },
+        else => return false,
+    }
+    return true;
+}
+
+/// One line of inline assembly from `mnemonic` on, which is part of `line`.
+fn asmLine(
+    self: *CodeGen,
+    prefix: encoder.Instruction.Prefix,
+    line: []const u8,
+    mnemonic: []const u8,
+    args: []const MCValue,
+    arg_map: *const std.hash_map.String(u8),
+    clobbered: RegisterManager.RegisterBitSet,
+) !void {
+    const text = line[@intFromPtr(mnemonic.ptr) - @intFromPtr(line.ptr) ..];
+    switch (prefix) {
+        .none, .directive => return self.asmText(text, args, arg_map, clobbered),
+        else => {},
+    }
+    const prefixed = try self.gpa.print("{s} {s}", .{ @tagName(prefix), text });
+    defer self.gpa.free(prefixed);
+    return self.asmText(prefixed, args, arg_map, clobbered);
+}
+
+/// Inline assembly that zpm's assembler turns into bytes. Its operands have their places already;
+/// the registers of `clobbered` cannot help to reach them.
+fn asmText(
+    self: *CodeGen,
+    text: []const u8,
+    args: []const MCValue,
+    arg_map: *const std.hash_map.String(u8),
+    clobbered: RegisterManager.RegisterBitSet,
+) !void {
+    const gpa = self.gpa;
+    var operands: std.ArrayList(assembler.lib.inline_asm.Operand) = .empty;
+    defer operands.deinit(gpa);
+    var locks: std.ArrayList(RegisterManager.RegisterLock) = .empty;
+    defer {
+        for (locks.items) |lock| self.register_manager.unlockReg(lock);
+        locks.deinit(gpa);
+    }
+    try operands.ensureTotalCapacity(gpa, arg_map.count());
+    try locks.ensureTotalCapacity(gpa, arg_map.count());
+    var arg_it = arg_map.iterator();
+    while (arg_it.next()) |arg| {
+        const name = arg.key_ptr.*;
+        if (!mentions(text, name)) continue;
+        const mcv = args[arg.value_ptr.*];
+        operands.appendAssumeCapacity(.{ .name = name, .value = switch (mcv) {
+            .immediate => |imm| .{ .imm = @bitCast(imm) },
+            .register => |reg| .{ .reg = asmRegName(reg) },
+            .memory => |addr| .{ .mem = .{ .disp = @bitCast(addr) } },
+            .indirect => |reg_off| .{ .mem = .{ .base = asmRegName(reg_off.reg.to64()), .disp = reg_off.off } },
+            .load_frame => mem: {
+                // Where the frame is gets known later, so its address goes through a register.
+                var free = abi.RegisterClass.gp;
+                free.setIntersection(clobbered.complement());
+                const reg = self.register_manager.tryAllocReg(null, free) orelse
+                    return self.fail("ran out of registers lowering inline asm", .{});
+                locks.appendAssumeCapacity(self.register_manager.lockRegAssumeUnused(reg));
+                try self.genSetReg(reg.to64(), .usize, mcv.address(), .{});
+                break :mem .{ .mem = .{ .base = asmRegName(reg.to64()) } };
+            },
+            else => return self.fail("the operand '{s}' has no place that '{s}' can use", .{ name, text }),
+        } });
+    }
+
+    const target = assembler.targetOf(self.target) orelse
+        return self.fail("unable to assemble: '{s}'", .{text});
+    var message: assembler.Message = .{};
+    var code = assembler.inlined(gpa, text, operands.items, target, &message) catch |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+        error.Refused => return self.fail("unable to assemble '{s}': {s}", .{
+            std.mem.trim(u8, text, &std.ascii.whitespace), message.text(),
+        }),
+    };
+    defer code.deinit(gpa);
+    if (code.out.sections.len == 0) return;
+
+    const bytes = code.out.sections[0].bytes;
+    var start: usize = 0;
+    for (code.out.relocsOf(0)) |reloc| {
+        // Calls and jumps to other functions; other uses of names need an operand.
+        const at: usize = @intCast(reloc.offset);
+        const name: []const u8 = name: {
+            if (reloc.special != .none or reloc.minus != null or reloc.addend != -4) break :name "";
+            if (reloc.kind != @backingInt(std.elf.R_X86_64.PLT32) or at <= start) break :name "";
+            if (bytes[at - 1] != 0xe8 and bytes[at - 1] != 0xe9) break :name "";
+            const symbol = switch (reloc.target) {
+                .symbol => |index| &code.out.symbols[index],
+                else => break :name "",
+            };
+            if (symbol.place != .undefined) break :name "";
+            break :name if (self.target.ofmt == .macho) (std.mem.cutPrefix(u8, symbol.name, "_") orelse "") else symbol.name;
+        };
+        if (name.len == 0 or name[0] == '.') return self.fail("unsupported use of a symbol in inline assembly: '{s}'", .{
+            std.mem.trim(u8, text, &std.ascii.whitespace),
+        });
+        try self.asmRawBytes(bytes[start .. at - 1]);
+        const func = try self.addString(name);
+        if (bytes[at - 1] == 0xe8) {
+            try self.asmImmediate(.{ ._, .call }, .{ .extern_func = func });
+        } else _ = try self.addInst(.{
+            .tag = .pseudo,
+            .ops = .pseudo_jmp_extern_func,
+            .data = .{ .extern_func = func },
+        });
+        start = at + 4;
+    }
+    try self.asmRawBytes(bytes[start..]);
+}
+
+fn asmRawBytes(self: *CodeGen, bytes: []const u8) !void {
+    if (bytes.len == 0) return;
+    const payload: u32 = @intCast(self.mir_extra.items.len);
+    const words = try self.mir_extra.addManyAsSlice(self.gpa, @divCeil(bytes.len, 4));
+    @memset(words, 0);
+    @memcpy(std.mem.sliceAsBytes(words)[0..bytes.len], bytes);
+    _ = try self.addInst(.{
+        .tag = .pseudo,
+        .ops = .pseudo_raw_bytes,
+        .data = .{ .bytes = .{ .payload = payload, .len = @intCast(bytes.len) } },
+    });
+}
+
+/// Whether `text` uses the operand `name`: `%[name]` or `%[name:modifier]`.
+fn mentions(text: []const u8, name: []const u8) bool {
+    var pos: usize = 0;
+    while (std.mem.findPos(u8, text, pos, "%[")) |at| {
+        pos = at + "%[".len;
+        const rest = text[pos..];
+        if (rest.len > name.len and std.mem.startsWith(u8, rest, name) and
+            (rest[name.len] == ']' or rest[name.len] == ':')) return true;
+    }
+    return false;
+}
+
+/// As the assembler writes it.
+fn asmRegName(reg: Register) []const u8 {
+    return switch (reg) {
+        .st0 => "st(0)",
+        .st1 => "st(1)",
+        .st2 => "st(2)",
+        .st3 => "st(3)",
+        .st4 => "st(4)",
+        .st5 => "st(5)",
+        .st6 => "st(6)",
+        .st7 => "st(7)",
+        else => @tagName(reg),
+    };
 }
 
 const MoveStrategy = union(enum) {
@@ -193617,7 +193999,9 @@ fn select(
                     inline .x86_64_sysv, .x86_64_win, .auto => |_, tag| inline for (comptime abi.getCallerPreservedRegs(tag)) |reg| skip: {
                         if (reg == err_ret_trace_reg) break :skip;
                         const tracked_index = RegisterManager.indexOfKnownRegIntoTracked(reg) orelse break :skip;
-                        try cg.register_manager.getRegIndex(tracked_index, null);
+                        // This function does not have to save what the callee gives back.
+                        if (!(comptime abi.isLowPreserved(tag, reg)) or !cg.register_manager.isRegIndexFree(tracked_index))
+                            try cg.register_manager.getRegIndex(tracked_index, null);
                         assert(cg.register_manager.lockRegIndexAssumeUnused(tracked_index).tracked_index == tracked_index);
                     },
                 }

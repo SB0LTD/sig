@@ -1,0 +1,71 @@
+# The linker for macOS with programs built without LLVM: built and read back on Linux, run on a Mac.
+name: macOS linker
+on:
+  pull_request:
+    paths: &paths
+      - 'src/link/MachO.sig'
+      - 'src/link/MachO/**'
+      - 'src/link/Dwarf.sig'
+      - 'src/link.sig'
+      - 'src/codegen/**'
+      - 'src/opt/**'
+      - 'test/link/macho/**'
+      - 'ci/build-sb0-codegen.sh'
+      - 'ci/fetch-zpm.sh'
+      - 'ci/zpm.commit'
+      - 'ci/test-macho.sh'
+      - 'ci/bootstrap.env'
+      - 'ci/install-bootstrap.sh'
+      - '.github/workflows/macho.yml'
+  push:
+    branches: [master]
+    paths: *paths
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: macho-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the Sig bootstrap
+        run: bash ci/install-bootstrap.sh "$RUNNER_TEMP/toolchain"
+      - name: Test the reader of the outputs
+        run: '"$SIG" test test/link/macho/check.sig'
+      - name: Build the compiler without LLVM
+        env:
+          SIG_DEV: full # programs for x86-64 too, and the checker for this machine
+        run: bash ci/build-sb0-codegen.sh "$SIG" "$RUNNER_TEMP/compiler/bin/sig" "$RUNNER_TEMP/compiler-cache"
+      - name: Build the programs and read them back
+        run: bash ci/test-macho.sh build "$RUNNER_TEMP/compiler/bin/sig" "$RUNNER_TEMP/programs"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: ${{ !cancelled() }}
+        with:
+          name: macho-programs
+          path: |
+            ${{ runner.temp }}/programs/aarch64
+            ${{ runner.temp }}/programs/x86_64
+          retention-days: 3
+  run:
+    needs: build
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [aarch64, x86_64] # The machines are ARM64, with Rosetta for the other one
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: ci
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: macho-programs
+          path: programs
+      - name: Run the programs
+        run: bash ci/test-macho.sh run programs/${{ matrix.arch }}

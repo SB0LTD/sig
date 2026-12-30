@@ -1,4 +1,5 @@
-#if !__mcffpu__
+/* As the compiler has it: LLVM and Sig use 64 bits on every one of these. */
+#if __LDBL_MANT_DIG__ == 64
 
 #define FLT_EVAL_METHOD 2
 

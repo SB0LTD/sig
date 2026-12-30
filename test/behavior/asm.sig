@@ -7,6 +7,9 @@ const is_x86_64_linux = builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux
 
 comptime {
     if (builtin.sig_backend != .stage2_arm and
+        // The assembly is an object file of its own there, and cannot give another name to a
+        // function of this one. The test below is skipped too.
+        builtin.sig_backend != .stage2_x86_64 and
         !(builtin.sig_backend == .stage2_c and builtin.os.tag == .windows) and // MSVC doesn't support inline assembly
         is_x86_64_linux)
     {
@@ -28,7 +31,6 @@ comptime {
 test "module level assembly" {
     if (builtin.sig_backend == .stage2_wasm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_x86_64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     if (builtin.sig_backend == .stage2_c and builtin.os.tag == .windows) return error.SkipZigTest; // MSVC doesn't support inline assembly
@@ -61,10 +63,8 @@ test "discarded volatile asm register output" {
 test "output constraint modifiers" {
     if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_wasm) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     if (builtin.sig_backend == .stage2_c and builtin.os.tag == .windows) return error.SkipZigTest; // MSVC doesn't support inline assembly
 
@@ -83,10 +83,8 @@ test "output constraint modifiers" {
 test "alternative constraints" {
     if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_wasm) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     if (builtin.sig_backend == .stage2_c and builtin.os.tag == .windows) return error.SkipZigTest; // MSVC doesn't support inline assembly
 
@@ -100,9 +98,7 @@ test "alternative constraints" {
 
 test "sized integer/float in asm input" {
     if (builtin.sig_backend == .stage2_wasm) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     if (builtin.sig_backend == .stage2_c and builtin.os.tag == .windows) return error.SkipZigTest; // MSVC doesn't support inline assembly
 
@@ -142,9 +138,7 @@ test "sized integer/float in asm input" {
 
 test "struct/array/union types as input values" {
     if (builtin.sig_backend == .stage2_wasm) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     if (builtin.sig_backend == .stage2_c and builtin.os.tag == .windows) return error.SkipZigTest; // MSVC doesn't support inline assembly
 
@@ -244,7 +238,6 @@ test "bitpack output types (x86_64)" {
 
 test "abi register aliases as clobbers (RISC-V)" {
     if (!builtin.target.cpu.arch.isRiscv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     // Verify that ABI alias names are accepted as clobbers for RISC-V.
     asm volatile ("" ::: .{ .ra = true, .sp = true, .gp = true, .tp = true });

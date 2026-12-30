@@ -72,10 +72,12 @@ pub fn debugTombstoneValue(self: Atom, target: Symbol, elf_file: *Elf) ?u64 {
     if (target.mergeSubsection(elf_file)) |msub| {
         if (msub.alive) return null;
     }
-    if (target.atom(elf_file)) |atom_ptr| {
-        if (atom_ptr.alive) return null;
-    }
     const atom_name = self.name(elf_file);
+    if (target.atom(elf_file)) |atom_ptr| {
+        // Only one function describes code that several share, but all their lines have it.
+        const is_folded = target.flags.folded and !mem.eql(u8, atom_name, ".debug_line");
+        if (atom_ptr.alive and !is_folded) return null;
+    }
     if (!mem.startsWith(u8, atom_name, ".debug")) return null;
     return if (mem.eql(u8, atom_name, ".debug_loc") or mem.eql(u8, atom_name, ".debug_ranges")) 1 else 0;
 }
@@ -87,6 +89,15 @@ pub fn file(self: Atom, elf_file: *Elf) ?File {
 pub fn thunk(self: Atom, elf_file: *Elf) *Thunk {
     const extras = self.extra(elf_file);
     return elf_file.thunk(extras.thunk);
+}
+
+/// Where a branch to the symbol goes if it does not reach it. Null: there is no thunk for it.
+pub fn thunkAddress(self: Atom, elf_file: *Elf, target: Elf.Ref) ?i64 {
+    const index = self.extra(elf_file).thunk;
+    if (index >= elf_file.thunks.items.len) return null;
+    const th = elf_file.thunks.items[index];
+    if (th.output_section_index != self.output_section_index or !th.symbols.contains(target)) return null;
+    return th.targetAddress(target, elf_file);
 }
 
 pub fn inputShdr(self: Atom, elf_file: *Elf) elf.Elf64.Shdr {
@@ -350,7 +361,11 @@ pub fn scanRelocs(self: Atom, elf_file: *Elf, code: ?[]const u8, undefs: anytype
                 error.RelocFailure => has_reloc_errors = true,
                 else => |e| return e,
             },
-            .riscv64, .riscv64be => riscv.scanReloc(self, elf_file, rel, symbol, code, &it) catch |err| switch (err) {
+            .riscv32, .riscv32be, .riscv64, .riscv64be => riscv.scanReloc(self, elf_file, rel, symbol, code, &it) catch |err| switch (err) {
+                error.RelocFailure => has_reloc_errors = true,
+                else => |e| return e,
+            },
+            .x86, .arm, .thumb => small.scanReloc(self, elf_file, rel, symbol, &it) catch |err| switch (err) {
                 error.RelocFailure => has_reloc_errors = true,
                 else => |e| return e,
             },
@@ -454,6 +469,7 @@ const RelocAction = enum {
 };
 
 fn pcRelocAction(symbol: *const Symbol, elf_file: *Elf) RelocAction {
+    if (isUndefinedWeak(symbol, elf_file)) return .none;
     // Sig fmt: off
     const table: [3][4]RelocAction = .{
         //  Abs       Local   Import data  Import func
@@ -525,6 +541,59 @@ fn reportUnhandledRelocError(self: Atom, rel: elf.Elf64.Rela, elf_file: *Elf) Re
     });
     err.addNote("in {f}:{s}", .{ self.file(elf_file).?.fmtPath(), self.name(elf_file) });
     return error.RelocFailure;
+}
+
+fn reportOutOfRange(self: Atom, rel: elf.Elf64.Rela, target: *const Symbol, elf_file: *Elf) error{OutOfMemory}!void {
+    return self.reportValueError("out of range", rel, target, elf_file);
+}
+
+fn reportMisaligned(self: Atom, rel: elf.Elf64.Rela, target: *const Symbol, elf_file: *Elf) error{OutOfMemory}!void {
+    return self.reportValueError("not aligned as the instruction needs it", rel, target, elf_file);
+}
+
+fn reportValueError(
+    self: Atom,
+    comptime problem: []const u8,
+    rel: elf.Elf64.Rela,
+    target: *const Symbol,
+    elf_file: *Elf,
+) error{OutOfMemory}!void {
+    const diags = &elf_file.base.comp.link_diags;
+    var err = try diags.addErrorWithNotes(2);
+    try err.addMsg("relocation {f} against symbol '{s}' is " ++ problem, .{
+        relocation.fmtRelocType(rel.info.type, elf_file.getTarget().cpu.arch),
+        target.name(elf_file),
+    });
+    err.addNote("in {f}:{s} at offset 0x{x}", .{ self.file(elf_file).?.fmtPath(), self.name(elf_file), rel.offset });
+    err.addNote("the address of the symbol is 0x{x}, the address of the relocation is 0x{x}", .{
+        @as(u64, @bitCast(target.address(.{}, elf_file))),
+        @as(u64, @bitCast(self.address(elf_file) + @as(i64, @intCast(rel.offset)))),
+    });
+}
+
+fn reportRelaxError(self: Atom, rel: elf.Elf64.Rela, target: *const Symbol, elf_file: *Elf) error{OutOfMemory}!void {
+    const diags = &elf_file.base.comp.link_diags;
+    var err = try diags.addErrorWithNotes(1);
+    try err.addMsg("relocation {f} against symbol '{s}' is on instructions that the linker does not know", .{
+        relocation.fmtRelocType(rel.info.type, elf_file.getTarget().cpu.arch),
+        target.name(elf_file),
+    });
+    err.addNote("in {f}:{s} at offset 0x{x}", .{ self.file(elf_file).?.fmtPath(), self.name(elf_file), rel.offset });
+}
+
+/// The value of a relocation in the type that the instruction has for it.
+fn fit(comptime T: type, value: i64) error{Overflow}!T {
+    return math.cast(T, value) orelse error.Overflow;
+}
+
+/// Data can hold signed and unsigned values.
+fn fitEither(comptime U: type, value: i64) error{Overflow}!U {
+    if (math.cast(U, value)) |x| return x;
+    return @bitCast(math.cast(@Int(.signed, @bitSizeOf(U)), value) orelse return error.Overflow);
+}
+
+fn isUndefinedWeak(symbol: *const Symbol, elf_file: *Elf) bool {
+    return !symbol.flags.import and !symbol.flags.has_plt and symbol.elfSym(elf_file).shndx == elf.SHN_UNDEF;
 }
 
 fn reportTextRelocError(
@@ -667,20 +736,52 @@ pub fn resolveRelocsAlloc(self: Atom, elf_file: *Elf, code: []u8) RelocError!voi
                 error.RelocFailure,
                 error.RelaxFailure,
                 => has_reloc_errors = true,
+                error.Overflow => {
+                    try self.reportOutOfRange(rel, target, elf_file);
+                    has_reloc_errors = true;
+                },
                 else => |e| return e,
             },
             .aarch64, .aarch64be => aarch64.resolveRelocAlloc(self, elf_file, rel, target, args, &it, code) catch |err| switch (err) {
                 error.RelocFailure,
                 error.RelaxFailure,
+                => has_reloc_errors = true,
                 error.UnexpectedRemainder,
                 error.DivisionByZero,
-                => has_reloc_errors = true,
+                => {
+                    try self.reportMisaligned(rel, target, elf_file);
+                    has_reloc_errors = true;
+                },
+                error.Overflow => {
+                    try self.reportOutOfRange(rel, target, elf_file);
+                    has_reloc_errors = true;
+                },
                 else => |e| return e,
             },
-            .riscv64, .riscv64be => riscv.resolveRelocAlloc(self, elf_file, rel, target, args, &it, code) catch |err| switch (err) {
+            .riscv32, .riscv32be, .riscv64, .riscv64be => riscv.resolveRelocAlloc(self, elf_file, rel, target, args, &it, code) catch |err| switch (err) {
                 error.RelocFailure,
                 error.RelaxFailure,
                 => has_reloc_errors = true,
+                error.Overflow => {
+                    try self.reportOutOfRange(rel, target, elf_file);
+                    has_reloc_errors = true;
+                },
+                else => |e| return e,
+            },
+            .x86, .arm, .thumb => small.resolveRelocAlloc(self, elf_file, rel, target, args, &it, code) catch |err| switch (err) {
+                error.RelocFailure => has_reloc_errors = true,
+                error.RelaxFailure => {
+                    try self.reportRelaxError(rel, target, elf_file);
+                    has_reloc_errors = true;
+                },
+                error.RelocationMisaligned => {
+                    try self.reportMisaligned(rel, target, elf_file);
+                    has_reloc_errors = true;
+                },
+                error.Overflow, error.RelocationOverflow => {
+                    try self.reportOutOfRange(rel, target, elf_file);
+                    has_reloc_errors = true;
+                },
                 else => |e| return e,
             },
             else => return error.UnsupportedCpuArch,
@@ -722,7 +823,7 @@ fn resolveDynAbsReloc(
         .copyrel,
         .cplt,
         .none,
-        => mem.writeInt(i64, code[r_offset..][0..8], S + A, .little),
+        => applyDynamicReloc(elf_file, S + A, code, r_offset),
 
         .dyn_copyrel => {
             if (is_writeable or elf_file.z_nocopyreloc) {
@@ -733,9 +834,9 @@ fn resolveDynAbsReloc(
                     .addend = A,
                     .target = target,
                 });
-                applyDynamicReloc(A, code, r_offset);
+                applyDynamicReloc(elf_file, A, code, r_offset);
             } else {
-                mem.writeInt(i64, code[r_offset..][0..8], S + A, .little);
+                applyDynamicReloc(elf_file, S + A, code, r_offset);
             }
         },
 
@@ -748,9 +849,9 @@ fn resolveDynAbsReloc(
                     .addend = A,
                     .target = target,
                 });
-                applyDynamicReloc(A, code, r_offset);
+                applyDynamicReloc(elf_file, A, code, r_offset);
             } else {
-                mem.writeInt(i64, code[r_offset..][0..8], S + A, .little);
+                applyDynamicReloc(elf_file, S + A, code, r_offset);
             }
         },
 
@@ -762,7 +863,7 @@ fn resolveDynAbsReloc(
                 .addend = A,
                 .target = target,
             });
-            applyDynamicReloc(A, code, r_offset);
+            applyDynamicReloc(elf_file, A, code, r_offset);
         },
 
         .baserel => {
@@ -772,7 +873,7 @@ fn resolveDynAbsReloc(
                 .addend = S + A,
                 .target = target,
             });
-            applyDynamicReloc(S + A, code, r_offset);
+            applyDynamicReloc(elf_file, S + A, code, r_offset);
         },
 
         .ifunc => {
@@ -783,13 +884,17 @@ fn resolveDynAbsReloc(
                 .addend = S_ + A,
                 .target = target,
             });
-            applyDynamicReloc(S_ + A, code, r_offset);
+            applyDynamicReloc(elf_file, S_ + A, code, r_offset);
         },
     }
 }
 
-fn applyDynamicReloc(value: i64, code: []u8, r_offset: usize) void {
-    mem.writeInt(i64, code[r_offset..][0..8], value, .little);
+/// Writes a pointer. Dynamic linkers whose relocations have no addends take them from here.
+fn applyDynamicReloc(elf_file: *const Elf, value: i64, code: []u8, r_offset: usize) void {
+    switch (elf_file.ptr_width) {
+        .p32 => mem.writeInt(u32, code[r_offset..][0..4], @truncate(@as(u64, @bitCast(value))), .little),
+        .p64 => mem.writeInt(i64, code[r_offset..][0..8], value, .little),
+    }
 }
 
 pub fn resolveRelocsNonAlloc(self: Atom, elf_file: *Elf, code: []u8, undefs: anytype) !void {
@@ -858,14 +963,34 @@ pub fn resolveRelocsNonAlloc(self: Atom, elf_file: *Elf, code: []u8, undefs: any
         switch (cpu_arch) {
             .x86_64 => x86_64.resolveRelocNonAlloc(self, elf_file, rel, target, args, code[r_offset..]) catch |err| switch (err) {
                 error.RelocFailure => has_reloc_errors = true,
+                error.Overflow => {
+                    try self.reportOutOfRange(rel, target, elf_file);
+                    has_reloc_errors = true;
+                },
                 else => |e| return e,
             },
             .aarch64, .aarch64be => aarch64.resolveRelocNonAlloc(self, elf_file, rel, target, args, code[r_offset..]) catch |err| switch (err) {
                 error.RelocFailure => has_reloc_errors = true,
+                error.Overflow => {
+                    try self.reportOutOfRange(rel, target, elf_file);
+                    has_reloc_errors = true;
+                },
                 else => |e| return e,
             },
-            .riscv64, .riscv64be => riscv.resolveRelocNonAlloc(self, elf_file, rel, target, args, code[r_offset..]) catch |err| switch (err) {
+            .riscv32, .riscv32be, .riscv64, .riscv64be => riscv.resolveRelocNonAlloc(self, elf_file, rel, target, args, code[r_offset..]) catch |err| switch (err) {
                 error.RelocFailure => has_reloc_errors = true,
+                error.Overflow => {
+                    try self.reportOutOfRange(rel, target, elf_file);
+                    has_reloc_errors = true;
+                },
+                else => |e| return e,
+            },
+            .x86, .arm, .thumb => small.resolveRelocNonAlloc(self, elf_file, rel, target, args, code, r_offset) catch |err| switch (err) {
+                error.RelocFailure => has_reloc_errors = true,
+                error.Overflow, error.RelocationOverflow, error.RelocationMisaligned => {
+                    try self.reportOutOfRange(rel, target, elf_file);
+                    has_reloc_errors = true;
+                },
                 else => |e| return e,
             },
             else => return error.UnsupportedCpuArch,
@@ -964,9 +1089,25 @@ const x86_64 = struct {
                 try atom.scanReloc(symbol, rel, absRelocAction(symbol, elf_file), elf_file);
             },
 
-            .GOT32,
+            .@"8",
+            .@"16",
+            => {
+                try atom.scanReloc(symbol, rel, absRelocAction(symbol, elf_file), elf_file);
+            },
+
+            .PC8,
+            .PC16,
+            => {
+                try atom.scanReloc(symbol, rel, pcRelocAction(symbol, elf_file), elf_file);
+            },
+
+            // The table itself, not an entry of it.
             .GOTPC32,
             .GOTPC64,
+            => elf_file.got.flags.needs_got_base = true,
+
+            .GOT32,
+            .GOT64,
             .GOTPCREL,
             .GOTPCREL64,
             .GOTPCRELX,
@@ -978,6 +1119,7 @@ const x86_64 = struct {
             .PLT32,
             .PLTOFF64,
             => {
+                if (r_type == .PLTOFF64) elf_file.got.flags.needs_got_base = true;
                 if (symbol.flags.import) {
                     symbol.flags.needs_plt = true;
                 }
@@ -1038,7 +1180,11 @@ const x86_64 = struct {
                 if (is_dyn_lib) try atom.reportPicError(symbol, rel, elf_file);
             },
 
-            .GOTOFF64,
+            .GOTOFF64 => {
+                elf_file.got.flags.needs_got_base = true;
+                try atom.scanReloc(symbol, rel, pcRelocAction(symbol, elf_file), elf_file);
+            },
+
             .DTPOFF32,
             .DTPOFF64,
             .SIZE32,
@@ -1081,53 +1227,61 @@ const x86_64 = struct {
                 );
             },
 
-            .PLT32 => mem.writeInt(i32, code[r_offset..][0..4], @as(i32, @intCast(S + A - P)), .little),
-            .PC32 => mem.writeInt(i32, code[r_offset..][0..4], @as(i32, @intCast(S + A - P)), .little),
+            .PLT32 => mem.writeInt(i32, code[r_offset..][0..4], try fit(i32, S + A - P), .little),
+            .PC32 => mem.writeInt(i32, code[r_offset..][0..4], try fit(i32, S + A - P), .little),
             .PC64 => mem.writeInt(i64, code[r_offset..][0..8], S + A - P, .little),
 
-            .GOTPCREL => mem.writeInt(i32, code[r_offset..][0..4], @as(i32, @intCast(G + GOT + A - P)), .little),
-            .GOTPC32 => mem.writeInt(i32, code[r_offset..][0..4], @as(i32, @intCast(GOT + A - P)), .little),
+            .GOTPCREL => mem.writeInt(i32, code[r_offset..][0..4], try fit(i32, G + GOT + A - P), .little),
+            .GOTPC32 => mem.writeInt(i32, code[r_offset..][0..4], try fit(i32, GOT + A - P), .little),
             .GOTPC64 => mem.writeInt(i64, code[r_offset..][0..8], GOT + A - P, .little),
 
             .GOTPCRELX => {
                 if (!target.flags.import and !target.isIFunc(elf_file) and !target.isAbs(elf_file)) blk: {
+                    if (x86_64.gotOperand(elf_file, S + A + 4)) |value| {
+                        if (x86_64.relaxGotOperand(code[r_offset - 2 ..], null, value)) |_| return else |_| {}
+                    }
+                    if (math.cast(i32, S + A - P) == null) break :blk;
                     x86_64.relaxGotpcrelx(code[r_offset - 2 ..], t) catch break :blk;
-                    mem.writeInt(i32, code[r_offset..][0..4], @as(i32, @intCast(S + A - P)), .little);
+                    mem.writeInt(i32, code[r_offset..][0..4], try fit(i32, S + A - P), .little);
                     return;
                 }
-                mem.writeInt(i32, code[r_offset..][0..4], @as(i32, @intCast(G + GOT + A - P)), .little);
+                mem.writeInt(i32, code[r_offset..][0..4], try fit(i32, G + GOT + A - P), .little);
             },
 
             .REX_GOTPCRELX => {
                 if (!target.flags.import and !target.isIFunc(elf_file) and !target.isAbs(elf_file)) blk: {
+                    if (x86_64.gotOperand(elf_file, S + A + 4)) |value| {
+                        if (x86_64.relaxGotOperand(code[r_offset - 2 ..], &code[r_offset - 3], value)) |_| return else |_| {}
+                    }
+                    if (math.cast(i32, S + A - P) == null) break :blk;
                     x86_64.relaxRexGotpcrelx(code[r_offset - 3 ..], t) catch break :blk;
-                    mem.writeInt(i32, code[r_offset..][0..4], @as(i32, @intCast(S + A - P)), .little);
+                    mem.writeInt(i32, code[r_offset..][0..4], try fit(i32, S + A - P), .little);
                     return;
                 }
-                mem.writeInt(i32, code[r_offset..][0..4], @as(i32, @intCast(G + GOT + A - P)), .little);
+                mem.writeInt(i32, code[r_offset..][0..4], try fit(i32, G + GOT + A - P), .little);
             },
 
-            .@"32" => mem.writeInt(u32, code[r_offset..][0..4], @as(u32, @truncate(@as(u64, @intCast(S + A)))), .little),
-            .@"32S" => mem.writeInt(i32, code[r_offset..][0..4], @as(i32, @truncate(S + A)), .little),
+            .@"32" => mem.writeInt(u32, code[r_offset..][0..4], try fit(u32, S + A), .little),
+            .@"32S" => mem.writeInt(i32, code[r_offset..][0..4], try fit(i32, S + A), .little),
 
-            .TPOFF32 => mem.writeInt(i32, code[r_offset..][0..4], @as(i32, @truncate(S + A - TP)), .little),
+            .TPOFF32 => mem.writeInt(i32, code[r_offset..][0..4], try fit(i32, S + A - TP), .little),
             .TPOFF64 => mem.writeInt(i64, code[r_offset..][0..8], S + A - TP, .little),
 
-            .DTPOFF32 => mem.writeInt(i32, code[r_offset..][0..4], @as(i32, @truncate(S + A - DTP)), .little),
+            .DTPOFF32 => mem.writeInt(i32, code[r_offset..][0..4], try fit(i32, S + A - DTP), .little),
             .DTPOFF64 => mem.writeInt(i64, code[r_offset..][0..8], S + A - DTP, .little),
 
             .TLSGD => {
                 if (target.flags.has_tlsgd) {
                     const S_ = target.tlsGdAddress(elf_file);
-                    mem.writeInt(i32, code[r_offset..][0..4], @as(i32, @intCast(S_ + A - P)), .little);
+                    mem.writeInt(i32, code[r_offset..][0..4], try fit(i32, S_ + A - P), .little);
                 } else if (target.flags.has_gottp) {
                     const S_ = target.gotTpAddress(elf_file);
-                    try x86_64.relaxTlsGdToIe(atom, &.{ rel, it.next().? }, @intCast(S_ - P), elf_file, code, r_offset);
+                    try x86_64.relaxTlsGdToIe(atom, &.{ rel, it.next().? }, try fit(i32, S_ - P), elf_file, code, r_offset);
                 } else {
                     try x86_64.relaxTlsGdToLe(
                         atom,
                         &.{ rel, it.next().? },
-                        @as(i32, @intCast(S - TP)),
+                        try fit(i32, S - TP),
                         elf_file,
                         code,
                         r_offset,
@@ -1139,12 +1293,12 @@ const x86_64 = struct {
                 if (elf_file.got.tlsld_index) |entry_index| {
                     const tlsld_entry = elf_file.got.entries.items[entry_index];
                     const S_ = tlsld_entry.address(elf_file);
-                    mem.writeInt(i32, code[r_offset..][0..4], @as(i32, @intCast(S_ + A - P)), .little);
+                    mem.writeInt(i32, code[r_offset..][0..4], try fit(i32, S_ + A - P), .little);
                 } else {
                     try x86_64.relaxTlsLdToLe(
                         atom,
                         &.{ rel, it.next().? },
-                        @as(i32, @intCast(TP - elf_file.tlsAddress())),
+                        try fit(i32, TP - elf_file.tlsAddress()),
                         elf_file,
                         code,
                         r_offset,
@@ -1155,7 +1309,7 @@ const x86_64 = struct {
             .GOTPC32_TLSDESC => {
                 if (target.flags.has_tlsdesc) {
                     const S_ = target.tlsDescAddress(elf_file);
-                    mem.writeInt(i32, code[r_offset..][0..4], @as(i32, @intCast(S_ + A - P)), .little);
+                    mem.writeInt(i32, code[r_offset..][0..4], try fit(i32, S_ + A - P), .little);
                 } else {
                     x86_64.relaxGotPcTlsDesc(code[r_offset - 3 ..], t) catch {
                         var err = try diags.addErrorWithNotes(1);
@@ -1167,7 +1321,7 @@ const x86_64 = struct {
                         });
                         return error.RelaxFailure;
                     };
-                    mem.writeInt(i32, code[r_offset..][0..4], @as(i32, @intCast(S - TP)), .little);
+                    mem.writeInt(i32, code[r_offset..][0..4], try fit(i32, S - TP), .little);
                 }
             },
 
@@ -1179,14 +1333,30 @@ const x86_64 = struct {
             .GOTTPOFF => {
                 if (target.flags.has_gottp) {
                     const S_ = target.gotTpAddress(elf_file);
-                    mem.writeInt(i32, code[r_offset..][0..4], @as(i32, @intCast(S_ + A - P)), .little);
+                    mem.writeInt(i32, code[r_offset..][0..4], try fit(i32, S_ + A - P), .little);
                 } else {
                     x86_64.relaxGotTpOff(code[r_offset - 3 ..], t);
-                    mem.writeInt(i32, code[r_offset..][0..4], @as(i32, @intCast(S - TP)), .little);
+                    mem.writeInt(i32, code[r_offset..][0..4], try fit(i32, S - TP), .little);
                 }
             },
 
-            .GOT32 => mem.writeInt(i32, code[r_offset..][0..4], @as(i32, @intCast(G + A)), .little),
+            .@"8" => mem.writeInt(u8, code[r_offset..][0..1], try fitEither(u8, S + A), .little),
+            .@"16" => mem.writeInt(u16, code[r_offset..][0..2], try fitEither(u16, S + A), .little),
+            .PC8 => mem.writeInt(i8, code[r_offset..][0..1], try fit(i8, S + A - P), .little),
+            .PC16 => mem.writeInt(i16, code[r_offset..][0..2], try fit(i16, S + A - P), .little),
+            .GOTPCREL64 => mem.writeInt(i64, code[r_offset..][0..8], G + GOT + A - P, .little),
+            .GOT64 => mem.writeInt(i64, code[r_offset..][0..8], G + A, .little),
+            .GOTOFF64, .PLTOFF64 => mem.writeInt(i64, code[r_offset..][0..8], S + A - GOT, .little),
+            .SIZE32 => {
+                const size: i64 = @intCast(target.elfSym(elf_file).size);
+                mem.writeInt(u32, code[r_offset..][0..4], try fitEither(u32, size + A), .little);
+            },
+            .SIZE64 => {
+                const size: i64 = @intCast(target.elfSym(elf_file).size);
+                mem.writeInt(i64, code[r_offset..][0..8], size + A, .little);
+            },
+
+            .GOT32 => mem.writeInt(i32, code[r_offset..][0..4], try fit(i32, G + A), .little),
 
             else => try atom.reportUnhandledRelocError(rel, elf_file),
         }
@@ -1203,24 +1373,29 @@ const x86_64 = struct {
         dev.checkAny(&.{ .llvm_backend, .x86_64_backend });
         const r_type: elf.R_X86_64 = @fromBackingInt(@intCast(rel.info.type));
 
-        _, const A, const S, const GOT, _, _, const DTP = args;
+        const P, const A, const S, const GOT, _, _, const DTP = args;
 
         var writer: Writer = .fixed(code);
 
         switch (r_type) {
             .NONE => unreachable,
-            .@"8" => try writer.writeInt(u8, @as(u8, @bitCast(@as(i8, @intCast(S + A)))), .little),
-            .@"16" => try writer.writeInt(u16, @as(u16, @bitCast(@as(i16, @intCast(S + A)))), .little),
-            .@"32" => try writer.writeInt(u32, @as(u32, @bitCast(@as(i32, @intCast(S + A)))), .little),
-            .@"32S" => try writer.writeInt(i32, @as(i32, @intCast(S + A)), .little),
+            .@"8" => try writer.writeInt(u8, try fitEither(u8, S + A), .little),
+            .@"16" => try writer.writeInt(u16, try fitEither(u16, S + A), .little),
+            .@"32" => if (atom.debugTombstoneValue(target.*, elf_file)) |value|
+                try writer.writeInt(u32, @truncate(value), .little)
+            else
+                try writer.writeInt(u32, try fitEither(u32, S + A), .little),
+            .@"32S" => try writer.writeInt(i32, try fit(i32, S + A), .little),
             .@"64" => if (atom.debugTombstoneValue(target.*, elf_file)) |value|
                 try writer.writeInt(u64, value, .little)
             else
                 try writer.writeInt(i64, S + A, .little),
             .DTPOFF32 => if (atom.debugTombstoneValue(target.*, elf_file)) |value|
-                try writer.writeInt(u64, value, .little)
+                try writer.writeInt(u32, @truncate(value), .little)
             else
-                try writer.writeInt(i32, @as(i32, @intCast(S + A - DTP)), .little),
+                try writer.writeInt(i32, try fit(i32, S + A - DTP), .little),
+            .PC32, .PLT32 => try writer.writeInt(i32, try fit(i32, S + A - P), .little),
+            .PC64 => try writer.writeInt(i64, S + A - P, .little),
             .DTPOFF64 => if (atom.debugTombstoneValue(target.*, elf_file)) |value|
                 try writer.writeInt(u64, value, .little)
             else
@@ -1229,7 +1404,7 @@ const x86_64 = struct {
             .GOTPC64 => try writer.writeInt(i64, GOT + A, .little),
             .SIZE32 => {
                 const size = @as(i64, @intCast(target.elfSym(elf_file).size));
-                try writer.writeInt(u32, @bitCast(@as(i32, @intCast(size + A))), .little);
+                try writer.writeInt(u32, try fitEither(u32, size + A), .little);
             },
             .SIZE64 => {
                 const size = @as(i64, @intCast(target.elfSym(elf_file).size));
@@ -1242,6 +1417,12 @@ const x86_64 = struct {
     fn relaxGotpcrelx(code: []u8, t: *const std.Target) !void {
         dev.checkAny(&.{ .llvm_backend, .x86_64_backend });
         const old_inst = disassemble(code) orelse return error.RelaxFailure;
+        if (old_inst.encoding.mnemonic == .mov) {
+            // The operands stay: `mov` with 0x8b is `lea` with 0x8d.
+            if (code[0] != 0x8b) return error.RelaxFailure;
+            code[0] = 0x8d;
+            return;
+        }
         const inst: Instruction = switch (old_inst.encoding.mnemonic) {
             .call => try .new(old_inst.prefix, .call, &.{
                 // TODO: hack to force imm32s in the assembler
@@ -1271,6 +1452,35 @@ const x86_64 = struct {
         }
     }
 
+    /// Replaces the operand of `test` and of arithmetic, which is the GOT entry, by the address of the
+    /// symbol itself. Only for programs with a fixed address below 2 GiB. `code` starts at the opcode;
+    /// `rex` is the prefix before it, if there is one.
+    fn relaxGotOperand(code: []u8, rex: ?*u8, value: i32) error{RelaxFailure}!void {
+        const opcode = code[0];
+        const mod_rm = code[1];
+        // disp32(%rip)
+        if (mod_rm & 0xc7 != 0x05) return error.RelaxFailure;
+        const register = (mod_rm >> 3) & 7;
+        if (opcode == 0x85) {
+            // test %reg, x@GOTPCREL(%rip) => test $x, %reg
+            code[0] = 0xf7;
+            code[1] = 0xc0 | register;
+        } else if (opcode & 0xc7 == 0x03) {
+            // add x@GOTPCREL(%rip), %reg => add $x, %reg, and the same for or, adc, sbb, and, sub, xor, cmp
+            code[0] = 0x81;
+            code[1] = 0xc0 | (opcode & 0x38) | register;
+        } else return error.RelaxFailure;
+        // The register moves from the `reg` field to the `rm` field.
+        if (rex) |prefix| prefix.* = (prefix.* & ~@as(u8, 0b101)) | ((prefix.* & 0b100) >> 2);
+        mem.writeInt(i32, code[2..6], value, .little);
+    }
+
+    /// The value for `relaxGotOperand`.
+    fn gotOperand(elf_file: *Elf, address_: i64) ?i32 {
+        if (elf_file.isEffectivelyDynLib() or elf_file.base.comp.config.pie) return null;
+        return math.cast(i32, address_);
+    }
+
     fn relaxTlsGdToIe(
         self: Atom,
         rels: []const elf.Elf64.Rela,
@@ -1286,6 +1496,8 @@ const x86_64 = struct {
         switch (rel) {
             .PC32,
             .PLT32,
+            .GOTPCREL,
+            .GOTPCRELX,
             => {
                 var insts = [_]u8{
                     0x64, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0, // movq %fs:0,%rax
@@ -1365,8 +1577,33 @@ const x86_64 = struct {
         }
     }
 
+    /// add x@GOTTPOFF(%rip), %reg
+    fn isGotTpAdd(code: []const u8) bool {
+        return code[0] & 0xf8 == 0x48 and code[1] == 0x03 and code[2] & 0xc7 == 0x05;
+    }
+
+    test relaxGotOperand {
+        // addq x@GOTPCREL(%rip), %r9 => addq $0x1234, %r9
+        var code = [_]u8{ 0x4c, 0x03, 0x0d, 0, 0, 0, 0 };
+        try std.testing.expect(isGotTpAdd(&code));
+        try relaxGotOperand(code[1..], &code[0], 0x1234);
+        try std.testing.expectEqualSlices(u8, &.{ 0x49, 0x81, 0xc1, 0x34, 0x12, 0, 0 }, &code);
+        // cmpl x@GOTPCREL(%rip), %ebx => cmpl $1, %ebx
+        var compare = [_]u8{ 0x3b, 0x1d, 0, 0, 0, 0 };
+        try relaxGotOperand(&compare, null, 1);
+        try std.testing.expectEqualSlices(u8, &.{ 0x81, 0xfb, 1, 0, 0, 0 }, &compare);
+        // testq %rax, x@GOTPCREL(%rip) => testq $1, %rax
+        var test_code = [_]u8{ 0x48, 0x85, 0x05, 0, 0, 0, 0 };
+        try relaxGotOperand(test_code[1..], &test_code[0], 1);
+        try std.testing.expectEqualSlices(u8, &.{ 0x48, 0xf7, 0xc0, 1, 0, 0, 0 }, &test_code);
+        // A load is no operand.
+        var load = [_]u8{ 0x8b, 0x05, 0, 0, 0, 0 };
+        try std.testing.expectError(error.RelaxFailure, relaxGotOperand(&load, null, 1));
+    }
+
     fn canRelaxGotTpOff(code: []const u8, t: *const std.Target) bool {
         dev.checkAny(&.{ .llvm_backend, .x86_64_backend });
+        if (isGotTpAdd(code)) return true;
         const old_inst = disassemble(code) orelse return false;
         switch (old_inst.encoding.mnemonic) {
             .mov => {
@@ -1385,6 +1622,7 @@ const x86_64 = struct {
 
     fn relaxGotTpOff(code: []u8, t: *const std.Target) void {
         dev.checkAny(&.{ .llvm_backend, .x86_64_backend });
+        if (isGotTpAdd(code)) return relaxGotOperand(code[1..], &code[0], 0) catch unreachable;
         const old_inst = disassemble(code).?;
         switch (old_inst.encoding.mnemonic) {
             .mov => {
@@ -1515,6 +1753,7 @@ const aarch64 = struct {
             },
             .CALL26,
             .JUMP26,
+            .CONDBR19,
             => {
                 if (symbol.flags.import) {
                     symbol.flags.needs_plt = true;
@@ -1545,18 +1784,31 @@ const aarch64 = struct {
                     symbol.flags.needs_tlsdesc = true;
                 }
             },
-            .ADD_ABS_LO12_NC,
+            .PREL32,
+            .PREL64,
             .ADR_PREL_LO21,
-            .CONDBR19,
+            => {
+                try atom.scanReloc(symbol, rel, pcRelocAction(symbol, elf_file), elf_file);
+            },
+            .ADD_ABS_LO12_NC,
             .LDST128_ABS_LO12_NC,
             .LDST16_ABS_LO12_NC,
             .LDST32_ABS_LO12_NC,
             .LDST64_ABS_LO12_NC,
             .LDST8_ABS_LO12_NC,
-            .PREL32,
-            .PREL64,
             => {},
-            else => try atom.reportUnhandledRelocError(rel, elf_file),
+            else => switch (more.scan(r_type)) {
+                .unknown => try atom.reportUnhandledRelocError(rel, elf_file),
+                .none => {},
+                .absolute => try atom.scanReloc(symbol, rel, absRelocAction(symbol, elf_file), elf_file),
+                .pc_relative => try atom.scanReloc(symbol, rel, pcRelocAction(symbol, elf_file), elf_file),
+                .got => symbol.flags.needs_got = true,
+                .plt => if (symbol.flags.import) {
+                    symbol.flags.needs_plt = true;
+                },
+                .local_exec => if (is_dyn_lib) try atom.reportPicError(symbol, rel, elf_file),
+                .local_dynamic => elf_file.got.flags.needs_tlsld = true,
+            },
         }
     }
 
@@ -1578,8 +1830,23 @@ const aarch64 = struct {
         const code = code_buffer[r_offset..][0..4];
         const file_ptr = atom.file(elf_file).?;
 
-        const P, const A, const S, const GOT, const G, const TP, const DTP = args;
-        _ = DTP;
+        const P, const A, const target_address, const GOT, const G, const TP, const DTP = args;
+        // Code that is far from address zero cannot reach it. References to undefined weak symbols
+        // that are relative to the instruction give the place itself instead, and branches do
+        // nothing.
+        const S = switch (r_type) {
+            .CALL26,
+            .JUMP26,
+            .CONDBR19,
+            .TSTBR14,
+            => if (isUndefinedWeak(target, elf_file)) P - A + 4 else target_address,
+            .ADR_PREL_LO21,
+            .ADR_PREL_PG_HI21,
+            .ADR_PREL_PG_HI21_NC,
+            .LD_PREL_LO19,
+            => if (isUndefinedWeak(target, elf_file)) P - A else target_address,
+            else => target_address,
+        };
 
         switch (r_type) {
             .NONE => unreachable,
@@ -1597,15 +1864,18 @@ const aarch64 = struct {
             .JUMP26,
             => {
                 const disp: i28 = math.cast(i28, S + A - P) orelse blk: {
-                    const th = atom.thunk(elf_file);
+                    // A thunk is for a symbol, not for a place near it.
+                    if (file_ptr != .object or A != 0) return error.Overflow;
                     const target_index = file_ptr.resolveSymbol(rel.info.sym, elf_file);
-                    const S_ = th.targetAddress(target_index, elf_file);
+                    const S_ = atom.thunkAddress(elf_file, target_index) orelse return error.Overflow;
                     break :blk math.cast(i28, S_ + A - P) orelse return error.Overflow;
                 };
+                if (disp & 3 != 0) return error.UnexpectedRemainder;
                 util.writeBranchImm(disp, code);
             },
             .CONDBR19 => {
-                const value = math.cast(i19, S + A - P) orelse return error.Overflow;
+                const value = math.cast(i21, S + A - P) orelse return error.Overflow;
+                if (value & 3 != 0) return error.UnexpectedRemainder;
                 util.writeCondBrImm(value, code);
             },
             .PREL32 => {
@@ -1638,11 +1908,11 @@ const aarch64 = struct {
             },
             .LD64_GOT_LO12_NC => {
                 assert(target.flags.has_got);
-                const taddr = @as(u64, @intCast(G + GOT + A));
-                util.writeLoadStoreRegInst(@divExact(@as(u12, @truncate(taddr)), 8), code);
+                const taddr = @as(u64, @bitCast(G + GOT + A));
+                util.writeLoadStoreRegInst(try math.divExact(u12, @truncate(taddr), 8), code);
             },
             .ADD_ABS_LO12_NC => {
-                const taddr = @as(u64, @intCast(S + A));
+                const taddr = @as(u64, @bitCast(S + A));
                 util.writeAddImmInst(@truncate(taddr), code);
             },
             .LDST8_ABS_LO12_NC,
@@ -1652,13 +1922,13 @@ const aarch64 = struct {
             .LDST128_ABS_LO12_NC,
             => {
                 // TODO: NC means no overflow check
-                const taddr = @as(u64, @intCast(S + A));
+                const taddr = @as(u64, @bitCast(S + A));
                 const off: u12 = switch (r_type) {
                     .LDST8_ABS_LO12_NC => @truncate(taddr),
-                    .LDST16_ABS_LO12_NC => @divExact(@as(u12, @truncate(taddr)), 2),
-                    .LDST32_ABS_LO12_NC => @divExact(@as(u12, @truncate(taddr)), 4),
-                    .LDST64_ABS_LO12_NC => @divExact(@as(u12, @truncate(taddr)), 8),
-                    .LDST128_ABS_LO12_NC => @divExact(@as(u12, @truncate(taddr)), 16),
+                    .LDST16_ABS_LO12_NC => try math.divExact(u12, @truncate(taddr), 2),
+                    .LDST32_ABS_LO12_NC => try math.divExact(u12, @truncate(taddr), 4),
+                    .LDST64_ABS_LO12_NC => try math.divExact(u12, @truncate(taddr), 8),
+                    .LDST128_ABS_LO12_NC => try math.divExact(u12, @truncate(taddr), 16),
                     else => unreachable,
                 };
                 util.writeLoadStoreRegInst(off, code);
@@ -1732,7 +2002,31 @@ const aarch64 = struct {
                 const value: u16 = @bitCast(@as(i16, @truncate(S + A - TP)));
                 util.encoding.Instruction.movk(.x0, value, .{}).write(code);
             },
-            else => try atom.reportUnhandledRelocError(rel, elf_file),
+            .LD64_GOTPAGE_LO15 => try more.apply(r_type, .{
+                .absolute = S + A,
+                .relative = S + A - P,
+                .got_entry = G + GOT + A,
+                .got = GOT,
+                .P = P,
+                .tp_relative = S + A - TP,
+                .dtp_relative = S + A - DTP,
+            }, code_buffer[r_offset..]),
+            else => if (more.scan(r_type) == .unknown)
+                try atom.reportUnhandledRelocError(rel, elf_file)
+            else
+                try more.apply(r_type, .{
+                    .absolute = S + A,
+                    .relative = S + A - P,
+                    .got_entry = G + GOT + A,
+                    .got = GOT,
+                    .P = P,
+                    .tp_relative = S + A - TP,
+                    .dtp_relative = S + A - DTP,
+                    .module = if (elf_file.got.tlsld_index) |index|
+                        elf_file.got.entries.items[index].address(elf_file)
+                    else
+                        0,
+                }, code_buffer[r_offset..]),
         }
     }
 
@@ -1747,12 +2041,21 @@ const aarch64 = struct {
         dev.checkAny(&.{ .llvm_backend, .aarch64_backend });
         const r_type: elf.R_AARCH64 = @fromBackingInt(@intCast(rel.info.type));
 
-        _, const A, const S, _, _, _, _ = args;
+        const P, const A, const S, _, _, _, const DTP = args;
 
         var writer: Writer = .fixed(code);
         switch (r_type) {
             .NONE => unreachable,
-            .ABS32 => try writer.writeInt(i32, @as(i32, @intCast(S + A)), .little),
+            .ABS32 => if (atom.debugTombstoneValue(target.*, elf_file)) |value|
+                try writer.writeInt(u32, @truncate(value), .little)
+            else
+                try writer.writeInt(u32, try fitEither(u32, S + A), .little),
+            .PREL32 => try writer.writeInt(i32, try fit(i32, S + A - P), .little),
+            .PREL64 => try writer.writeInt(i64, S + A - P, .little),
+            .TLS_DTPREL => if (atom.debugTombstoneValue(target.*, elf_file)) |value|
+                try writer.writeInt(u64, value, .little)
+            else
+                try writer.writeInt(i64, S + A - DTP, .little),
             .ABS64 => if (atom.debugTombstoneValue(target.*, elf_file)) |value|
                 try writer.writeInt(u64, value, .little)
             else
@@ -1762,7 +2065,253 @@ const aarch64 = struct {
     }
 
     const util = @import("../aarch64.sig");
+    const more = @import("aarch64_relocs.sig");
 };
+
+/// 32-bit processors: x86 and ARM.
+const small = struct {
+    fn scanReloc(
+        atom: Atom,
+        elf_file: *Elf,
+        rel: elf.Elf64.Rela,
+        symbol: *Symbol,
+        it: *RelocsIterator,
+    ) !void {
+        const is_x86 = elf_file.getTarget().cpu.arch == .x86;
+        const kind = if (is_x86)
+            x86.scan(@fromBackingInt(@intCast(rel.info.type)))
+        else
+            arm.scan(@fromBackingInt(@intCast(rel.info.type)));
+        const is_dyn_lib = elf_file.isEffectivelyDynLib();
+        // The offset of a thread local from the thread pointer is known.
+        const is_local_exec = elf_file.base.isStatic() or (!is_dyn_lib and !symbol.flags.import);
+        switch (kind) {
+            // These count from the table.
+            .got,
+            .got_base,
+            .got_offset,
+            .tls_general_dynamic,
+            .tls_local_dynamic,
+            .tls_initial_exec,
+            .tls_descriptor,
+            => elf_file.got.flags.needs_got_base = true,
+            else => {},
+        }
+
+        switch (kind) {
+            .unknown => try atom.reportUnhandledRelocError(rel, elf_file),
+            .none, .got_base => {},
+            .pointer => try atom.scanReloc(symbol, rel, dynAbsRelocAction(symbol, elf_file), elf_file),
+            .absolute => try atom.scanReloc(symbol, rel, absRelocAction(symbol, elf_file), elf_file),
+            .pc_relative, .got_offset => try atom.scanReloc(symbol, rel, pcRelocAction(symbol, elf_file), elf_file),
+            .got => symbol.flags.needs_got = true,
+            .plt => if (symbol.flags.import) {
+                symbol.flags.needs_plt = true;
+            },
+            .tls_general_dynamic => if (is_x86 and is_local_exec) {
+                // The next relocation is on the call that goes away.
+                it.skip(1);
+            } else if (is_x86 and !is_dyn_lib) {
+                symbol.flags.needs_gottp = true;
+                it.skip(1);
+            } else {
+                symbol.flags.needs_tlsgd = true;
+            },
+            .tls_local_dynamic => if (is_x86 and !is_dyn_lib) {
+                it.skip(1);
+            } else {
+                elf_file.got.flags.needs_tlsld = true;
+            },
+            .tls_initial_exec => symbol.flags.needs_gottp = true,
+            .tls_initial_exec_absolute => {
+                symbol.flags.needs_gottp = true;
+                if (outputType(elf_file) != 2) try atom.reportPicError(symbol, rel, elf_file);
+            },
+            .tls_local_exec => if (is_dyn_lib) try atom.reportPicError(symbol, rel, elf_file),
+            .tls_descriptor => if (!is_local_exec) {
+                symbol.flags.needs_tlsdesc = true;
+            },
+        }
+    }
+
+    fn values(elf_file: *Elf, target: *const Symbol, args: ResolveArgs) x86.Values {
+        const P, const A, const S, const GOT, const G, const TP, const DTP = args;
+        return .{
+            .S = S,
+            .A = A,
+            .P = P,
+            .GOT = GOT,
+            .got_entry = G + GOT,
+            .TP = TP,
+            .DTP = DTP,
+            .size = @intCast(target.elfSym(elf_file).size),
+        };
+    }
+
+    fn resolveRelocAlloc(
+        atom: Atom,
+        elf_file: *Elf,
+        rel: elf.Elf64.Rela,
+        target: *const Symbol,
+        args: ResolveArgs,
+        it: *RelocsIterator,
+        code: []u8,
+    ) (arm.Error || RelocError)!void {
+        const at = math.cast(usize, rel.offset) orelse return error.Overflow;
+        const v = values(elf_file, target, args);
+        if (elf_file.getTarget().cpu.arch == .x86) {
+            const r_type: elf.R_386 = @fromBackingInt(@intCast(rel.info.type));
+            if (x86.scan(r_type) == .unknown) return atom.reportUnhandledRelocError(rel, elf_file);
+            return resolveX86(atom, elf_file, rel, r_type, target, v, it, code, at);
+        }
+        const r_type: elf.R_ARM = @fromBackingInt(@intCast(rel.info.type));
+        if (arm.scan(r_type) == .unknown) return atom.reportUnhandledRelocError(rel, elf_file);
+        return resolveArm(atom, elf_file, rel, r_type, target, v, code, at);
+    }
+
+    fn resolveX86(
+        atom: Atom,
+        elf_file: *Elf,
+        rel: elf.Elf64.Rela,
+        r_type: elf.R_386,
+        target: *const Symbol,
+        v: x86.Values,
+        it: *RelocsIterator,
+        code: []u8,
+        at: usize,
+    ) RelocError!void {
+        switch (r_type) {
+            .@"32" => try atom.resolveDynAbsReloc(target, rel, dynAbsRelocAction(target, elf_file), elf_file, code, at),
+            .GOT32, .GOT32X => {
+                if (r_type == .GOT32X and
+                    !target.flags.import and
+                    !target.isIFunc(elf_file) and
+                    !target.isAbs(elf_file) and
+                    !isUndefinedWeak(target, elf_file) and
+                    x86.relaxGot(v, code, at)) return;
+                // Without a register the instruction has the address of the entry in it.
+                if (outputType(elf_file) != 2 and !x86.hasBase(code, at)) return atom.reportPicError(target, rel, elf_file);
+                try x86.apply(r_type, v, code, at);
+            },
+            .TLS_GD => if (target.flags.has_tlsgd) {
+                try put(code, at, target.tlsGdAddress(elf_file) + v.A - v.GOT);
+            } else {
+                _ = it.next();
+                if (target.flags.has_gottp)
+                    try x86.relaxGdToIe(code, at, target.gotTpAddress(elf_file) - v.GOT)
+                else
+                    try x86.relaxGdToLe(code, at, v.S - v.TP);
+            },
+            .TLS_LDM => if (elf_file.got.tlsld_index) |index| {
+                try put(code, at, elf_file.got.entries.items[index].address(elf_file) + v.A - v.GOT);
+            } else {
+                _ = it.next();
+                try x86.relaxLdToLe(code, at, v.TP - elf_file.tlsAddress());
+            },
+            .TLS_GOTIE, .TLS_IE => {
+                var with_entry = v;
+                with_entry.got_entry = target.gotTpAddress(elf_file);
+                try x86.apply(r_type, with_entry, code, at);
+            },
+            .TLS_GOTDESC => if (target.flags.has_tlsdesc)
+                try put(code, at, target.tlsDescAddress(elf_file) + v.A - v.GOT)
+            else
+                try x86.relaxDescToLe(code, at, v.S + v.A - v.TP),
+            .TLS_DESC_CALL => if (!target.flags.has_tlsdesc) try x86.relaxDescCall(code, at),
+            else => try x86.apply(r_type, v, code, at),
+        }
+    }
+
+    fn resolveArm(
+        atom: Atom,
+        elf_file: *Elf,
+        rel: elf.Elf64.Rela,
+        r_type: elf.R_ARM,
+        target: *const Symbol,
+        v: arm.Values,
+        code: []u8,
+        at: usize,
+    ) (arm.Error || RelocError)!void {
+        const nowhere = isUndefinedWeak(target, elf_file);
+        var with_entry = v;
+        switch (r_type) {
+            .ABS32, .TARGET1 => return atom.resolveDynAbsReloc(
+                target,
+                rel,
+                dynAbsRelocAction(target, elf_file),
+                elf_file,
+                code,
+                at,
+            ),
+            .TLS_GD32 => with_entry.got_entry = target.tlsGdAddress(elf_file),
+            .TLS_LDM32 => with_entry.got_entry = elf_file.got.entries.items[elf_file.got.tlsld_index.?].address(elf_file),
+            .TLS_IE32 => with_entry.got_entry = target.gotTpAddress(elf_file),
+            else => if (arm.scan(r_type) == .plt and !nowhere) {
+                with_entry.S = armTarget(target, elf_file, arm.fromThumb(r_type));
+                if (!arm.reaches(r_type, with_entry.S + v.A, v.P)) {
+                    // A thunk is for a symbol, not for a place near it.
+                    if (v.A != arm.branchAddend(r_type)) return error.Overflow;
+                    const symbol_ref = atom.file(elf_file).?.resolveSymbol(rel.info.sym, elf_file);
+                    with_entry.S = arm.Thunk.of(elf_file.getTarget()).entry(
+                        atom.thunkAddress(elf_file, symbol_ref) orelse return error.Overflow,
+                        arm.fromThumb(r_type),
+                    );
+                }
+            },
+        }
+        return arm.apply(r_type, with_entry, code, at, nowhere);
+    }
+
+    fn resolveRelocNonAlloc(
+        atom: Atom,
+        elf_file: *Elf,
+        rel: elf.Elf64.Rela,
+        target: *const Symbol,
+        args: ResolveArgs,
+        code: []u8,
+        at: usize,
+    ) !void {
+        const v = values(elf_file, target, args);
+        const tombstone = atom.debugTombstoneValue(target.*, elf_file);
+        if (elf_file.getTarget().cpu.arch == .x86) {
+            const r_type: elf.R_386 = @fromBackingInt(@intCast(rel.info.type));
+            return switch (r_type) {
+                .@"32", .TLS_LDO_32 => if (tombstone) |value|
+                    put(code, at, @bitCast(value))
+                else
+                    x86.apply(r_type, v, code, at),
+                .@"16", .@"8", .PC32, .PC16, .PC8, .GOTPC, .GOTOFF, .SIZE32 => x86.apply(r_type, v, code, at),
+                else => atom.reportUnhandledRelocError(rel, elf_file),
+            };
+        }
+        const r_type: elf.R_ARM = @fromBackingInt(@intCast(rel.info.type));
+        return switch (r_type) {
+            .ABS32, .TLS_LDO32 => if (tombstone) |value|
+                put(code, at, @bitCast(value))
+            else
+                arm.apply(r_type, v, code, at, false),
+            .ABS32_NOI, .ABS16, .ABS8, .REL32, .REL32_NOI, .PREL31 => arm.apply(r_type, v, code, at, false),
+            else => atom.reportUnhandledRelocError(rel, elf_file),
+        };
+    }
+
+    fn put(code: []u8, at: usize, value: i64) error{Overflow}!void {
+        if (at > code.len or code.len - at < 4) return error.Overflow;
+        mem.writeInt(u32, code[at..][0..4], @truncate(@as(u64, @bitCast(value))), .little);
+    }
+
+    const x86 = @import("x86.sig");
+};
+
+/// The target of a branch on ARM, with the lowest bit set if it is Thumb code. Only functions say so;
+/// a branch to another symbol does not change the instruction set.
+pub fn armTarget(target: *const Symbol, elf_file: *Elf, from_thumb: bool) i64 {
+    const address_ = target.address(.{}, elf_file);
+    if (target.flags.has_plt or target.type(elf_file) == elf.STT.FUNC) return address_;
+    return if (from_thumb) address_ | 1 else address_;
+}
+
+const arm = @import("arm.sig");
 
 const riscv = struct {
     fn scanReloc(
@@ -1780,21 +2329,28 @@ const riscv = struct {
         const r_type: elf.R_RISCV = @fromBackingInt(@intCast(rel.info.type));
 
         switch (r_type) {
-            .@"32" => try atom.scanReloc(symbol, rel, absRelocAction(symbol, elf_file), elf_file),
-            .@"64" => try atom.scanReloc(symbol, rel, dynAbsRelocAction(symbol, elf_file), elf_file),
+            .@"32" => try atom.scanReloc(symbol, rel, if (elf_file.ptr_width == .p32)
+                dynAbsRelocAction(symbol, elf_file)
+            else
+                absRelocAction(symbol, elf_file), elf_file),
+            .@"64" => if (elf_file.ptr_width == .p32)
+                try atom.reportUnhandledRelocError(rel, elf_file)
+            else
+                try atom.scanReloc(symbol, rel, dynAbsRelocAction(symbol, elf_file), elf_file),
             .HI20 => try atom.scanReloc(symbol, rel, absRelocAction(symbol, elf_file), elf_file),
 
             .CALL_PLT => if (symbol.flags.import) {
                 symbol.flags.needs_plt = true;
             },
             .GOT_HI20 => symbol.flags.needs_got = true,
+            .PCREL_HI20 => try atom.scanReloc(symbol, rel, pcRelocAction(symbol, elf_file), elf_file),
 
             .TPREL_HI20,
             .TPREL_LO12_I,
             .TPREL_LO12_S,
             .TPREL_ADD,
+            => if (elf_file.isEffectivelyDynLib()) try atom.reportPicError(symbol, rel, elf_file),
 
-            .PCREL_HI20,
             .PCREL_LO12_I,
             .PCREL_LO12_S,
             .LO12_I,
@@ -1806,7 +2362,21 @@ const riscv = struct {
             .SET_ULEB128,
             => {},
 
-            else => try atom.reportUnhandledRelocError(rel, elf_file),
+            else => switch (more.scan(r_type)) {
+                .unknown => try atom.reportUnhandledRelocError(rel, elf_file),
+                .none => {},
+                .absolute => try atom.scanReloc(symbol, rel, absRelocAction(symbol, elf_file), elf_file),
+                .pc_relative => try atom.scanReloc(symbol, rel, pcRelocAction(symbol, elf_file), elf_file),
+                .got => symbol.flags.needs_got = true,
+                .plt => if (symbol.flags.import) {
+                    symbol.flags.needs_plt = true;
+                },
+                .initial_exec => symbol.flags.needs_gottp = true,
+                .general_dynamic => symbol.flags.needs_tlsgd = true,
+                .descriptor => if (elf_file.isEffectivelyDynLib() or symbol.flags.import) {
+                    symbol.flags.needs_tlsdesc = true;
+                },
+            },
         }
     }
 
@@ -1825,13 +2395,16 @@ const riscv = struct {
         const r_offset = std.math.cast(usize, rel.offset) orelse return error.Overflow;
 
         const P, const A, const S, const GOT, const G, const TP, const DTP = args;
-        _ = TP;
         _ = DTP;
 
+        const is_small = elf_file.ptr_width == .p32;
         switch (r_type) {
             .NONE => unreachable,
 
-            .@"32" => mem.writeInt(u32, code[r_offset..][0..4], @as(u32, @truncate(@as(u64, @intCast(S + A)))), .little),
+            .@"32" => if (is_small)
+                try atom.resolveDynAbsReloc(target, rel, dynAbsRelocAction(target, elf_file), elf_file, code, r_offset)
+            else
+                mem.writeInt(u32, code[r_offset..][0..4], try fitEither(u32, S + A), .little),
 
             .@"64" => {
                 try atom.resolveDynAbsReloc(
@@ -1848,42 +2421,37 @@ const riscv = struct {
             .SUB32 => riscv_util.writeAddend(i32, .sub, code[r_offset..][0..4], S + A),
 
             .HI20 => {
-                const value: u32 = @bitCast(math.cast(i32, S + A) orelse return error.Overflow);
+                const value: u32 = @bitCast(try distance(is_small, S + A));
                 riscv_util.writeInstU(code[r_offset..][0..4], value);
             },
 
             .GOT_HI20 => {
                 assert(target.flags.has_got);
-                const disp: u32 = @bitCast(math.cast(i32, G + GOT + A - P) orelse return error.Overflow);
+                const disp: u32 = @bitCast(try distance(is_small, G + GOT + A - P));
                 riscv_util.writeInstU(code[r_offset..][0..4], disp);
             },
 
             .CALL_PLT => {
                 // TODO: relax
-                const disp: u32 = @bitCast(math.cast(i32, S + A - P) orelse return error.Overflow);
+                const disp: u32 = @bitCast(try distance(is_small, S + A - P));
                 riscv_util.writeInstU(code[r_offset..][0..4], disp); // auipc
                 riscv_util.writeInstI(code[r_offset + 4 ..][0..4], disp); // jalr
             },
 
             .PCREL_HI20 => {
-                const disp: u32 = @bitCast(math.cast(i32, S + A - P) orelse return error.Overflow);
+                const disp: u32 = @bitCast(try distance(is_small, S + A - P));
                 riscv_util.writeInstU(code[r_offset..][0..4], disp);
             },
 
             .PCREL_LO12_I,
             .PCREL_LO12_S,
             => {
-                assert(A == 0); // according to the spec
-                // We need to find the paired reloc for this relocation.
+                // The symbol is at the instruction with the high bits, and the addend says nothing.
                 const file_ptr = atom.file(elf_file).?;
                 const atom_addr = atom.address(elf_file);
-                const pos = it.pos;
-                const pair = while (it.prev()) |pair| {
-                    if (S == atom_addr + @as(i64, @intCast(pair.offset))) break pair;
-                } else {
-                    // TODO: implement searching forward
+                const pair = findHi20(it.relocs, S - atom_addr) orelse {
                     var err = try diags.addErrorWithNotes(1);
-                    try err.addMsg("TODO: find HI20 paired reloc scanning forward", .{});
+                    try err.addMsg("relocation {s} without the relocation for the high bits", .{@tagName(r_type)});
                     err.addNote("in {f}:{s} at offset 0x{x}", .{
                         atom.file(elf_file).?.fmtPath(),
                         atom.name(elf_file),
@@ -1891,7 +2459,6 @@ const riscv = struct {
                     });
                     return error.RelocFailure;
                 };
-                it.pos = pos;
                 const target_ref_ = file_ptr.resolveSymbol(pair.info.sym, elf_file);
                 const target_ = elf_file.symbol(target_ref_).?;
                 const S_ = target_.address(.{}, elf_file);
@@ -1899,8 +2466,10 @@ const riscv = struct {
                 const P_ = atom_addr + @as(i64, @intCast(pair.offset));
                 const G_ = target_.gotAddress(elf_file) - GOT;
                 const disp = switch (@as(elf.R_RISCV, @fromBackingInt(@intCast(pair.info.type)))) {
-                    .PCREL_HI20 => math.cast(i32, S_ + A_ - P_) orelse return error.Overflow,
-                    .GOT_HI20 => math.cast(i32, G_ + GOT + A_ - P_) orelse return error.Overflow,
+                    .PCREL_HI20 => try distance(is_small, S_ + A_ - P_),
+                    .GOT_HI20 => try distance(is_small, G_ + GOT + A_ - P_),
+                    .TLS_GOT_HI20 => try distance(is_small, target_.gotTpAddress(elf_file) + A_ - P_),
+                    .TLS_GD_HI20 => try distance(is_small, target_.tlsGdAddress(elf_file) + A_ - P_),
                     else => unreachable,
                 };
                 relocs_log.debug("      [{x} => {x}]", .{ P_, disp + P_ });
@@ -1914,7 +2483,7 @@ const riscv = struct {
             .LO12_I,
             .LO12_S,
             => {
-                const disp: u32 = @bitCast(math.cast(i32, S + A) orelse return error.Overflow);
+                const disp: u32 = @bitCast(try distance(is_small, S + A));
                 switch (r_type) {
                     .LO12_I => riscv_util.writeInstI(code[r_offset..][0..4], disp),
                     .LO12_S => riscv_util.writeInstS(code[r_offset..][0..4], disp),
@@ -1923,16 +2492,14 @@ const riscv = struct {
             },
 
             .TPREL_HI20 => {
-                const target_addr: u32 = @intCast(target.address(.{}, elf_file));
-                const val: i32 = @intCast(S + A - target_addr);
+                const val = try fit(i32, S + A - TP);
                 riscv_util.writeInstU(code[r_offset..][0..4], @bitCast(val));
             },
 
             .TPREL_LO12_I,
             .TPREL_LO12_S,
             => {
-                const target_addr: u32 = @intCast(target.address(.{}, elf_file));
-                const val: i32 = @intCast(S + A - target_addr);
+                const val = try fit(i32, S + A - TP);
                 switch (r_type) {
                     .TPREL_LO12_I => riscv_util.writeInstI(code[r_offset..][0..4], @bitCast(val)),
                     .TPREL_LO12_S => riscv_util.writeInstS(code[r_offset..][0..4], @bitCast(val)),
@@ -1944,7 +2511,51 @@ const riscv = struct {
                 // TODO: annotates an ADD instruction that can be removed when TPREL is relaxed
             },
 
-            else => try atom.reportUnhandledRelocError(rel, elf_file),
+            .SET_ULEB128 => riscv_util.writeSetUleb(code[r_offset..], S + A),
+            .SUB_ULEB128 => riscv_util.writeSubUleb(code[r_offset..], S + A),
+
+            .TLSDESC_HI20,
+            .TLSDESC_LOAD_LO12,
+            .TLSDESC_ADD_LO12,
+            .TLSDESC_CALL,
+            => {
+                const atom_addr = atom.address(elf_file);
+                const first = if (r_type == .TLSDESC_HI20) rel else findHi20(it.relocs, S - atom_addr) orelse {
+                    try atom.reportRelaxError(rel, target, elf_file);
+                    return error.RelocFailure;
+                };
+                const ref_ = atom.file(elf_file).?.resolveSymbol(first.info.sym, elf_file);
+                const variable = elf_file.symbol(ref_).?;
+                const inst = code[r_offset..][0..4];
+                if (variable.flags.has_tlsdesc) {
+                    const from = atom_addr + @as(i64, @intCast(first.offset));
+                    try more.applyDescriptor(r_type, variable.tlsDescAddress(elf_file) + first.addend - from, inst);
+                } else {
+                    try more.relaxDescriptor(r_type, variable.address(.{}, elf_file) + first.addend - TP, inst);
+                }
+            },
+
+            else => if (more.scan(r_type) == .unknown)
+                try atom.reportUnhandledRelocError(rel, elf_file)
+            else
+                more.apply(r_type, .{
+                    .absolute = S + A,
+                    .relative = if (is_small) try distance(true, S + A - P) else S + A - P,
+                    .got_relative = got: {
+                        const x = A - P + switch (r_type) {
+                            .TLS_GOT_HI20 => target.gotTpAddress(elf_file),
+                            .TLS_GD_HI20 => target.tlsGdAddress(elf_file),
+                            else => G + GOT,
+                        };
+                        break :got if (is_small) try distance(true, x) else x;
+                    },
+                }, code[r_offset..]) catch |err| switch (err) {
+                    error.Overflow => |e| return e,
+                    error.UnexpectedRemainder => {
+                        try atom.reportMisaligned(rel, target, elf_file);
+                        return error.RelocFailure;
+                    },
+                },
         }
     }
 
@@ -1959,14 +2570,18 @@ const riscv = struct {
         dev.checkAny(&.{ .llvm_backend, .riscv64_backend });
         const r_type: elf.R_RISCV = @fromBackingInt(@intCast(rel.info.type));
 
-        _, const A, const S, const GOT, _, _, const DTP = args;
-        _ = GOT;
-        _ = DTP;
+        _, const A, const S, _, _, _, const DTP = args;
 
         switch (r_type) {
             .NONE => unreachable,
 
-            .@"32" => mem.writeInt(i32, code[0..4], @intCast(S + A), .little),
+            .@"32" => if (atom.debugTombstoneValue(target.*, elf_file)) |value|
+                mem.writeInt(u32, code[0..4], @truncate(value), .little)
+            else
+                mem.writeInt(u32, code[0..4], try fitEither(u32, S + A), .little),
+            // The dynamic thread vector of RISC-V points 0x800 bytes into the block.
+            .TLS_DTPREL64 => mem.writeInt(i64, code[0..8], S + A - DTP - 0x800, .little),
+            .TLS_DTPREL32 => mem.writeInt(i32, code[0..4], try fit(i32, S + A - DTP - 0x800), .little),
             .@"64" => if (atom.debugTombstoneValue(target.*, elf_file)) |value|
                 mem.writeInt(u64, code[0..8], value, .little)
             else
@@ -1988,13 +2603,38 @@ const riscv = struct {
             .SUB6 => riscv_util.writeSetSub6(.sub, code[0..1], S + A),
 
             .SET_ULEB128 => riscv_util.writeSetUleb(code, S + A),
-            .SUB_ULEB128 => riscv_util.writeSubUleb(code, S - A),
+            .SUB_ULEB128 => riscv_util.writeSubUleb(code, S + A),
 
             else => try atom.reportUnhandledRelocError(rel, elf_file),
         }
     }
 
+    /// What an instruction with the upper 20 bits and one with the lower 12 make: of 32 bits, and
+    /// a processor of 32 bits forgets what is above.
+    fn distance(is_small: bool, value: i64) error{Overflow}!i32 {
+        if (is_small) return @truncate(value);
+        _ = math.cast(i32, value + 0x800) orelse return error.Overflow;
+        return math.cast(i32, value) orelse error.Overflow;
+    }
+
+    /// Relocations are sorted by offset.
+    fn findHi20(list: []const elf.Elf64.Rela, at: i64) ?elf.Elf64.Rela {
+        const wanted = math.cast(u64, at) orelse return null;
+        var low: usize = 0;
+        var high = list.len;
+        while (low < high) {
+            const middle = (low + high) / 2;
+            if (list[middle].offset < wanted) low = middle + 1 else high = middle;
+        }
+        for (list[low..]) |rel| {
+            if (rel.offset != wanted) return null;
+            if (more.isHi20(@fromBackingInt(@intCast(rel.info.type)))) return rel;
+        }
+        return null;
+    }
+
     const riscv_util = @import("../riscv.sig");
+    const more = @import("riscv64.sig");
 };
 
 const ResolveArgs = struct { i64, i64, i64, i64, i64, i64, i64 };

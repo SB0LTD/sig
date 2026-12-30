@@ -13,6 +13,7 @@ const Allocator = mem.Allocator;
 const Elf = @import("../Elf.sig");
 const File = @import("file.sig").File;
 const Symbol = @import("Symbol.sig");
+const class32 = @import("class32.sig");
 const Diags = @import("../../link.sig").Diags;
 
 path: Path,
@@ -84,6 +85,8 @@ pub const Parsed = struct {
     symbols: []const Parsed.Symbol,
 
     verstrings: []const u32,
+    /// Names of the shared objects that this one needs, as offsets in `strtab`.
+    needed: []const u32,
 
     const Symbol = struct {
         mangled_name: u32,
@@ -96,6 +99,7 @@ pub const Parsed = struct {
         gpa.free(p.versyms);
         gpa.free(p.symbols);
         gpa.free(p.verstrings);
+        gpa.free(p.needed);
         p.* = undefined;
     }
 
@@ -118,13 +122,17 @@ pub fn parseHeader(
     stat: Stat,
     target: *const std.Target,
 ) !Header {
-    var ehdr: elf.Elf64.Ehdr = undefined;
-    {
-        const buf = mem.asBytes(&ehdr);
+    const small = class32.isSmall(target);
+    const ehdr = ehdr: {
+        var buffer: [@sizeOf(elf.Elf64.Ehdr)]u8 = undefined;
+        const buf = buffer[0..class32.size(elf.Elf64.Ehdr, small)];
         const amt = try file.readPositionalAll(io, buf, 0);
         if (amt != buf.len) return error.UnexpectedEndOfFile;
-    }
+        break :ehdr class32.read(elf.Elf64.Ehdr, buf, small);
+    };
     if (!mem.eql(u8, ehdr.ident.magic[0..4], "\x7fELF")) return error.BadMagic;
+    if (ehdr.ident.class != @as(elf.CLASS, if (small) .@"32" else .@"64"))
+        return diags.failParse(file_path, "it is not for a {s}-bit target", .{if (small) "32" else "64"});
     if (ehdr.ident.version != 1) return error.BadElfVersion;
     if (ehdr.type != elf.ET.DYN) return error.NotSharedObject;
 
@@ -134,13 +142,8 @@ pub fn parseHeader(
     const shoff = std.math.cast(usize, ehdr.shoff) orelse return error.Overflow;
     const shnum = std.math.cast(u32, ehdr.shnum) orelse return error.Overflow;
 
-    const sections = try gpa.alloc(elf.Elf64.Shdr, shnum);
+    const sections = try readTable(elf.Elf64.Shdr, gpa, io, file, shoff, shnum, small);
     errdefer gpa.free(sections);
-    {
-        const buf = mem.sliceAsBytes(sections);
-        const amt = try file.readPositionalAll(io, buf, shoff);
-        if (amt != buf.len) return error.UnexpectedEndOfFile;
-    }
 
     var dynsym_sect_index: ?u32 = null;
     var dynamic_sect_index: ?u32 = null;
@@ -159,13 +162,7 @@ pub fn parseHeader(
 
     const dynamic_table: []elf.Elf64.Dyn = if (dynamic_sect_index) |index| dt: {
         const shdr = sections[index];
-        const n = std.math.cast(usize, shdr.size / @sizeOf(elf.Elf64.Dyn)) orelse return error.Overflow;
-        const dynamic_table = try gpa.alloc(elf.Elf64.Dyn, n);
-        errdefer gpa.free(dynamic_table);
-        const buf = mem.sliceAsBytes(dynamic_table);
-        const amt = try file.readPositionalAll(io, buf, shdr.offset);
-        if (amt != buf.len) return error.UnexpectedEndOfFile;
-        break :dt dynamic_table;
+        break :dt try readTable(elf.Elf64.Dyn, gpa, io, file, shdr.offset, shdr.size / class32.size(elf.Elf64.Dyn, small), small);
     } else &.{};
     errdefer gpa.free(dynamic_table);
 
@@ -208,22 +205,40 @@ pub fn parseHeader(
     };
 }
 
+/// `n` structures of 32-bit or 64-bit ELF. Caller owns the memory.
+fn readTable(
+    comptime T: type,
+    gpa: Allocator,
+    io: Io,
+    file: Io.File,
+    offset: u64,
+    n: u64,
+    small: class32.Small,
+) ![]T {
+    if (small) {
+        const raw = try Elf.preadAllAlloc(gpa, io, file, offset, n * class32.size(T, true));
+        defer gpa.free(raw);
+        return class32.readAll(T, gpa, raw, true);
+    }
+    const table = try gpa.alloc(T, std.math.cast(usize, n) orelse return error.Overflow);
+    errdefer gpa.free(table);
+    const buf = mem.sliceAsBytes(table);
+    const amt = try file.readPositionalAll(io, buf, offset);
+    if (amt != buf.len) return error.UnexpectedEndOfFile;
+    return table;
+}
+
 pub fn parse(
     gpa: Allocator,
     io: Io,
     /// Moves resources from header. Caller may unconditionally deinit.
     header: *Header,
     file: Io.File,
+    small: class32.Small,
 ) !Parsed {
     const symtab = if (header.dynsym_sect_index) |index| st: {
         const shdr = header.sections[index];
-        const n = std.math.cast(usize, shdr.size / @sizeOf(elf.Elf64.Sym)) orelse return error.Overflow;
-        const symtab = try gpa.alloc(elf.Elf64.Sym, n);
-        errdefer gpa.free(symtab);
-        const buf = mem.sliceAsBytes(symtab);
-        const amt = try file.readPositionalAll(io, buf, shdr.offset);
-        if (amt != buf.len) return error.UnexpectedEndOfFile;
-        break :st symtab;
+        break :st try readTable(elf.Elf64.Sym, gpa, io, file, shdr.offset, shdr.size / class32.size(elf.Elf64.Sym, small), small);
     } else &.{};
     defer gpa.free(symtab);
 
@@ -278,6 +293,8 @@ pub fn parse(
     defer strtab.deinit(gpa);
 
     for (symtab, 0..) |sym, i| {
+        // The first entry of every symbol table is empty.
+        if (i == 0) continue;
         const ver: elf.Versym = if (versyms.len == 0 or sym.shndx == elf.SHN_UNDEF)
             .GLOBAL
         else
@@ -312,6 +329,15 @@ pub fn parse(
         });
     }
 
+    var needed: std.ArrayList(u32) = .empty;
+    defer needed.deinit(gpa);
+    for (header.dynamic_table) |entry| {
+        if (entry.tag.dt == .NULL) break;
+        if (entry.tag.dt != .NEEDED) continue;
+        if (entry.val >= strtab.items.len) return error.BadStringTableIndex;
+        try needed.append(gpa, @intCast(entry.val));
+    }
+
     const sections = header.sections;
     header.sections = &.{};
     errdefer gpa.free(sections);
@@ -321,6 +347,7 @@ pub fn parse(
     try nonlocal_versyms.shrinkToLen(gpa);
     try nonlocal_symbols.shrinkToLen(gpa);
     try verstrings.shrinkToLen(gpa);
+    try needed.shrinkToLen(gpa);
 
     return .{
         .sections = sections,
@@ -331,6 +358,7 @@ pub fn parse(
         .versyms = nonlocal_versyms.toOwnedSliceAssert(),
         .symbols = nonlocal_symbols.toOwnedSliceAssert(),
         .verstrings = verstrings.toOwnedSliceAssert(),
+        .needed = needed.toOwnedSliceAssert(),
     };
 }
 
@@ -383,7 +411,24 @@ pub fn markImportExports(self: *SharedObject, elf_file: *Elf) void {
         const ref_sym = elf_file.symbol(ref) orelse continue;
         const ref_file = ref_sym.file(elf_file).?;
         const vis = ref_sym.elfSym(elf_file).other.visibility;
-        if (ref_file != .shared_object and vis != .HIDDEN) ref_sym.flags.@"export" = true;
+        if (ref_file != .shared_object and vis != .HIDDEN and vis != .INTERNAL) ref_sym.flags.@"export" = true;
+    }
+}
+
+/// `--no-allow-shlib-undefined`: reports symbols that this shared object needs and nothing defines.
+/// Without the shared objects that it needs itself nothing can be said about them.
+pub fn reportUndefined(self: *SharedObject, elf_file: *Elf) !void {
+    for (self.parsed.needed) |off| {
+        if (!elf_file.shared_objects.contains(self.getString(off))) return;
+    }
+    const diags = &elf_file.base.comp.link_diags;
+    for (self.parsed.symtab, 0..) |esym, i| {
+        if (esym.shndx != elf.SHN_UNDEF or esym.info.bind != elf.STB.GLOBAL) continue;
+        if (elf_file.symbol(self.resolveSymbol(@intCast(i), elf_file)) != null) continue;
+        var err = try diags.addErrorWithNotes(2);
+        try err.addMsg("undefined symbol: {s}", .{self.symbols.items[i].name(elf_file)});
+        err.addNote("referenced by {f}", .{@as(Path, self.path)});
+        err.addNote("shared libraries may have undefined symbols with -fallow-shlib-undefined", .{});
     }
 }
 

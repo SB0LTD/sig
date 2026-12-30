@@ -17,6 +17,20 @@ const Type = @import("../Type.sig");
 const Value = @import("../Value.sig");
 const X86 = @import("x86_64/opt.sig");
 const Arm = @import("aarch64/opt.sig");
+const Riscv = @import("riscv64/opt.sig");
+const Arm32 = @import("arm/opt.sig");
+const X86_32 = @import("x86/opt.sig");
+const Bpf = @import("bpf/opt.sig");
+const coverage = @import("coverage.sig");
+const stack_protector = @import("stack_protector.sig");
+const Loong = @import("loongarch/opt.sig");
+const Z = @import("s390x/opt.sig");
+const Mips = @import("mips/opt.sig");
+const Ppc = @import("powerpc/opt.sig");
+const Sparc = @import("sparc64/opt.sig");
+const M68k = @import("m68k/opt.sig");
+const Avr = @import("avr/opt.sig");
+const Wasm = @import("wasm/opt.sig");
 const log = std.log.scoped(.opt);
 
 const ir = opt.ir;
@@ -38,9 +52,32 @@ pub const Ctx = struct {
     fn_type: Type,
     can: Can,
     arch: Arch,
+    /// For inline assembly and naked functions; null: they are refused.
+    registers: ?*const AsmRegisters = null,
+    /// How `VaList` finds arguments that a function's type does not name; null: `@cVaArg` and the
+    /// others are refused. For functions that take such arguments see `Conv.va`.
+    va_list: ?VaList = null,
+    /// The register (`ir.Loc.gp`), or another place its generator knows, in which the processor
+    /// takes the target of an indirect tail call; null: it has no tail calls.
+    tail: ?u32 = null,
+    /// The function's variables stay in memory, for the debug information (`Build.vars`).
+    vars: bool = false,
+    /// The same function as `func`, where a backend cannot do all that `func` asks for: only for
+    /// the names of its arguments.
+    named: ?*const InternPool.Key.Func = null,
+    /// Whose code this is; for the names of its arguments.
+    func: ?*const InternPool.Key.Func = null,
+    /// Address spaces besides `generic` that are the same memory, reached the same way.
+    spaces: []const std.lang.AddressSpace = &.{},
+    /// Where the address of the error return trace travels; null: programs with traces are refused.
+    trace: ?Trace = null,
 
     /// What takes one or two instructions.
     pub const Can = bitpack struct {
+        /// Vectors of 16 bytes in registers at all.
+        vec: bool = true,
+        /// Without `vec`: registers of 16 bytes at least for copies.
+        quads: bool = false,
         /// Vectors of 32 bytes.
         wide: bool = false,
         /// Products of vectors of 32-bit integers.
@@ -53,8 +90,28 @@ pub const Ctx = struct {
         clz: bool = false,
         ctz: bool = false,
         popcnt: bool = false,
+        /// Trailing zeros of a value that is not zero.
+        bsf: bool = true,
+        bswap: bool = true,
+        sqrt: bool = true,
+        /// f32 and f64 in registers of their own. Without them they are bits like the other
+        /// floats, and the library computes with them.
+        float: bool = true,
+        /// The same for f64 alone, where the processor only has registers for f32.
+        double: bool = true,
+        /// Loads and stores of floats at any address. Without it those that may be at none of the
+        /// multiples of 4 are done with integers.
+        loose_float: bool = true,
+        /// A load or store has to be at a multiple of its size: others are done in parts.
+        strict: bool = false,
+        /// No instruction changes memory in one step that others see, but for one that takes a
+        /// lock: compiler_rt's functions do it, and store what they protect as well.
+        locks: bool = false,
+        /// The processor has an older way of generating code that knows f16 better: such
+        /// functions are left to it.
+        half: bool = false,
     };
-    pub const Arch = union(enum) { x86_64: X86.Abi, aarch64: *Arm.Abi };
+    pub const Arch = union(enum) { x86_64: X86.Abi, aarch64: *Arm.Abi, riscv64: Riscv.Abi, x86, bpf: Bpf.Abi, arm: Arm32.Abi, loongarch64: Loong.Abi, s390x: Z.Abi, mips: Mips.Abi, ppc: Ppc.Abi, sparc64: Sparc.Abi, avr: Avr.Abi, m68k: M68k.Abi, wasm: Wasm.Abi };
 
     fn typeOf(cx: *const Ctx, ref: Air.Inst.Ref) Type {
         return cx.air.typeOf(ref, &cx.pt.zcu.intern_pool);
@@ -67,15 +124,28 @@ pub const Ctx = struct {
 /// Where a convention puts everything.
 pub const Conv = struct {
     /// null: takes no place.
-    args: [48]?Passed = @splat(null),
+    args: [Build.max_args]?Passed = @splat(null),
     ret: Ret = .{ .value = .{} },
     stack: u32 = 0,
     stack_align: u32 = 1,
+    /// Variable arguments: this register tells the callee how many vector registers hold some.
+    told: ?struct { loc: u32, n: u32 } = null,
+    /// Bytes of the stack arguments that the function takes off itself; see `ir.Call.pop`.
+    pop: u32 = 0,
+    /// Of a function with variable arguments: where they are when it begins.
+    va: ?VarArgs = null,
+    trace: ?Trace = null,
 
     pub const Ret = union(enum) {
         value: Passed,
         /// In memory: where its address comes in, and where the callee gives it back.
-        memory: struct { in: u32, out: u32 = none },
+        memory: struct {
+            in: u32,
+            out: u32 = none,
+            /// Nobody passes an address: the processor moves the value from a slot of the function
+            /// to one of its caller, and `in` and `out` stand for the way it goes.
+            own: bool = false,
+        },
     };
 };
 pub const Passed = struct {
@@ -85,14 +155,136 @@ pub const Passed = struct {
     /// Small integers fill 32 bits.
     extend: bool = false,
 };
+/// A function with the compiler's own convention gets the address of the error return trace in
+/// a register that none of its arguments uses.
+pub const Trace = struct {
+    /// `ir.Loc.gp`.
+    loc: u32,
+    /// The function that is called gives it back there. Not needed for a register that calls keep:
+    /// that one stays as it is anyway.
+    back: bool = false,
+};
+/// The parts of `std.lang.VaList`, and what `@cVaArg` does with them.
+pub const VaList = struct {
+    kind: Kind,
+    /// An argument begins at a multiple of its alignment, or of this where that is less.
+    max_align: u8 = 16,
+
+    pub const Kind = enum {
+        /// The address of the next argument. Each takes whole registers' worth of memory.
+        pointer,
+        /// Offsets of the next general and vector register in an area that the function has
+        /// stored them in, the next argument on the stack, the area.
+        x86_64_sysv,
+        /// The next argument on the stack, the ends of the areas of general and of vector
+        /// registers, and how far before each the next one is.
+        aapcs64,
+        /// How many general and floating registers are used up, the next argument on the stack, and
+        /// the caller's room for registers: r2 is 16 bytes into it, f0 128. Smaller arguments
+        /// stand at the end of their 8 bytes.
+        s390x,
+        /// PowerPC of 32 bits: how many general (of 8) and floating registers (of 8) are used up, a
+        /// byte each, the next argument on the stack, and where the function stored them: r3 to r10,
+        /// then f1 to f8. 64 bits are in an odd register and the next, structures anywhere.
+        powerpc,
+    };
+};
+/// What a function with variable arguments finds, filled in by the processor's `convention`.
+pub const VarArgs = struct {
+    /// From the frame's address (`frame`, imm 1) to the first argument on the stack.
+    stack: u32,
+    /// How many bytes of the arguments on the stack belong to those with a name.
+    named: u32,
+    gp: Bank = .{},
+    sse: Bank = .{},
+    home: Home = .none,
+    /// The parameter (`ir.Loc`) that has their address: the caller puts them in memory of its own.
+    area: u32 = none,
+
+    pub const Bank = struct {
+        /// The registers that arguments come in, in their order; those from `used` on have no name.
+        regs: []const u8 = &.{},
+        used: u32 = 0,
+    };
+    /// Where registers with variable arguments go, for `VaList.Kind.pointer`. The front end
+    /// stores them for the other kinds.
+    pub const Home = enum {
+        /// None comes in a register.
+        none,
+        /// The caller left them room: they are the first of the arguments on the stack.
+        stack,
+        /// The processor's prologue stores all of `gp` right below the arguments on the stack:
+        /// `frame` with imm 2 is where they begin (`Config.varargs` of the processor).
+        prologue,
+    };
+};
 /// How a function of the library is called; `second`: where the upper half of its result is.
-pub const Library = struct { cc: std.lang.CallingConvention.Tag, second: u8, stack: u32 };
+pub const Library = struct { cc: std.lang.CallingConvention.Tag, first: u8 = 0, second: u8, stack: u32 };
 /// What a call may change.
 pub const Clobbers = struct { gp: u32, sse: u32 };
+/// The registers of a processor as inline assembly names them.
+pub const AsmRegisters = struct {
+    /// Its place (`ir.Loc`), or null for a name that is no register code keeps values in.
+    find: *const fn (name: []const u8) ?u32,
+    /// Adds a register the text destroys, where it can be more than one of `find`'s, or none of
+    /// them.
+    lose: ?*const fn (lost: *Clobbers, name: []const u8) void = null,
+    /// Those a constraint without a name may get, the preferred first.
+    gp: []const u8,
+    /// Registers for addresses, where they are of another kind: "a" asks for one, and memory is
+    /// only reached with those.
+    addresses: []const u8 = &.{},
+    sse: []const u8 = &.{},
+    /// Letters besides "r" for any of `gp`.
+    general: []const u8 = "",
+    /// Those of `gp` that have a name for 8 bits.
+    bytes: u32 = 0xffff_ffff,
+    /// What finds no register, or asks for memory, may lie on the stack: `Loc.stack`.
+    stack: bool = false,
+    /// The processor knows `reg.mem`: operands in memory.
+    memory: bool = false,
+    /// The processor stores what has `reg.save`: more than two outputs.
+    saves: bool = false,
+    /// There are no registers for floats: they are in `gp`, those of 64 bits in an even one and
+    /// the next.
+    soft: bool = false,
+    /// Registers of 8 bits: finds as many one after the other as the value has bytes, marks them in
+    /// `used` and gives back the first; "m" asks for a pointer to memory. A value goes by its first
+    /// register everywhere.
+    pick: ?*const fn (c: []const u8, bytes: u32, used: *Clobbers) ?u32 = null,
+};
+/// Inline assembly: a call whose arguments and results are in registers. The processor writes
+/// its text where the call would be; no other instruction belongs to it.
+pub const Assembly = struct {
+    /// Of the function being generated: `Air.unwrapAsm` has the text and the names.
+    inst: Air.Inst.Index,
+    /// Of the outputs, then of the inputs, in order.
+    places: []const Place,
+    /// A register the text does not touch: the address `reg.save` counts from. Or none.
+    save_at: u32 = none,
+
+    pub const Place = union(enum) {
+        /// `ir.Loc`, and what the register holds.
+        reg: struct {
+            loc: u32,
+            ty: Ty,
+            /// The register holds an address, and the operand is the memory there.
+            mem: bool = false,
+            /// An output that calls have no room for: right after the text the processor stores
+            /// it this far behind `save_at`.
+            save: ?u32 = null,
+        },
+        imm: i64,
+        /// A symbol, by its number, and how far behind it.
+        sym: struct { id: u32, off: i64 },
+    };
+};
 pub const Piece = struct { loc: u32, off: u32, ty: Ty };
 pub const Pieces = struct {
     p: [40]Piece = undefined,
     n: usize = 0,
+    /// Big-endian, and what does not fill its register lies there as in memory: at the upper end.
+    left: bool = false,
     pub fn add(x: *Pieces, loc: u32, off: u64, ty: Ty) Error!void {
         if (x.n == x.p.len) return no("large argument");
         x.p[x.n] = .{ .loc = loc, .off = @intCast(off), .ty = ty };
@@ -100,13 +292,50 @@ pub const Pieces = struct {
     }
 };
 
+/// What a processor without another way of generating code asks of `Air.Legalize`: vectors in
+/// loops over their elements, checks and packed fields written out. `start` and `drive` need no
+/// `wants` then, in any mode of optimization; `why` says what could not be translated.
+pub const legalize: Air.Legalize.Features = blk: {
+    var set = Air.Legalize.all_features;
+    for ([_]Air.Legalize.Feature{
+        .soft_f16,             .soft_f32,              .soft_f64,           .soft_f80,
+        .soft_f128,            .expand_loop_switch_br, .expand_try,         .expand_try_ptr,
+        .expand_is_err,        .expand_slice_elem_ptr, .expand_slice_elem_val, .expand_ptr_elem_val,
+        .expand_array_to_slice, .expand_byte_swap,
+    }) |x| set.remove(x);
+    break :blk set;
+};
+
 /// Whether functions of this module are optimized at all.
 pub fn wants(pt: Zcu.PerThread, mod: *const Module, func: *const InternPool.Key.Func, airs: usize) bool {
     const comp = pt.zcu.comp;
-    if (comp.config.any_error_tracing or !Inliner.usable(mod) or airs > 40_000) return false;
+    // The other ways of generating code announce nothing to ThreadSanitizer.
+    if (!mod.sanitize_thread and (!Inliner.usable(mod) or airs > 40_000)) return false;
     if (comp.environ_map.get("SIG_OPTIMIZER")) |x| if (!wanted(x, pt, func)) return false;
     return true;
 }
+
+/// Whether a function that was not translated must not go another way: ThreadSanitizer would not
+/// hear of its atomic operations, and call what they protect a data race.
+pub fn unheard(zcu: *const Zcu, mod: *const Module, func: *const InternPool.Key.Func, air: Air) bool {
+    if (!mod.sanitize_thread or func.analysisUnordered(&zcu.intern_pool).disable_instrumentation) return false;
+    for (air.instructions.items(.tag)) |tag| switch (tag) {
+        .atomic_load,
+        .atomic_store_unordered,
+        .atomic_store_monotonic,
+        .atomic_store_release,
+        .atomic_store_seq_cst,
+        .atomic_rmw,
+        .cmpxchg_weak,
+        .cmpxchg_strong,
+        => return true,
+        else => {},
+    };
+    return false;
+}
+
+/// Bytes of memory for each instruction there may be.
+const per_inst = 276;
 
 /// Runs `job.attempt(mem, insts)` with more memory until it is enough. Whether it worked.
 pub fn drive(cx: *const Ctx, func: *const InternPool.Key.Func, job: anytype) std.mem.Allocator.Error!bool {
@@ -115,7 +344,7 @@ pub fn drive(cx: *const Ctx, func: *const InternPool.Key.Func, job: anytype) std
     var insts: u32 = @intCast(cx.air.instructions.len * 6 + 1000);
     if (zcu.inliner != null) insts += Inliner.max_growth;
     for (0..3) |_| {
-        const size = @as(usize, insts) * 260 + (1 << 16);
+        const size = @as(usize, insts) * per_inst + (1 << 16);
         const mem = try cx.gpa.alignedAlloc(u8, .@"16", size);
         defer cx.gpa.free(mem);
         job.attempt(mem, insts) catch |e| switch (e) {
@@ -132,8 +361,20 @@ pub fn drive(cx: *const Ctx, func: *const InternPool.Key.Func, job: anytype) std
         log.debug("optimized: {s}", .{names});
         return true;
     }
+    why = "too large";
     log.debug("not optimized: {s} (too large)", .{names});
     return false;
+}
+
+/// `drive` with the variables of unoptimized code in memory, for debuggers. A frame may have no room
+/// for them all: then the function has its code without. `cx` is what `job` has too.
+pub fn driveVars(cx: *Ctx, func: *const InternPool.Key.Func, job: anytype) std.mem.Allocator.Error!bool {
+    cx.named = func;
+    cx.vars = cx.mod.optimize_mode == .debug and !cx.mod.strip;
+    if (try drive(cx, func, job)) return true;
+    if (!cx.vars) return false;
+    cx.vars = false;
+    return drive(cx, func, job);
 }
 
 /// SIG_OPTIMIZER: `off`, or `a-b`: only functions whose name hashes into that range of 0-999.
@@ -157,21 +398,45 @@ pub fn no(reason: []const u8) error{Unsupported} {
 pub fn start(cg: *const Ctx, s: *ir.Scratch, f: *ir.Func, insts: u32) Error!Build {
     const cc = cg.fn_type.fnCallingConvention(cg.pt.zcu);
     if (!speaks(cg, cc)) return no("calling convention");
-    if (cg.pt.zcu.typeToFunc(cg.fn_type).?.is_var_args) return no("variable arguments");
+    if (cg.pt.zcu.typeToFunc(cg.fn_type).?.is_var_args) {
+        // The list is of the kind that C has here.
+        const c = cg.target.cCallingConvention() orelse return no("variable arguments");
+        if (cg.va_list == null or std.meta.activeTag(c) != std.meta.activeTag(cc)) return no("variable arguments");
+    }
     const airs = cg.air.instructions.len;
     f.* = try .init(s, .{ .insts = insts, .blocks = insts / 4, .extra = insts, .slots = insts / 4 });
+    // With and without debug information alike: it must not decide what fits.
+    f.places = try s.take(ir.Place, insts);
+    f.big = cg.target.cpu.arch.endian() == .big;
+    f.scopes = try s.take(ir.Scope, insts / 4);
     var b: Build = .{
         .cg = cg,
         .f = f,
         .val = try s.fill(u32, airs, none),
         .target = try s.fill(Build.Target, airs, .{ .block = none, .slot = none }),
         .leaves = try s.take(V, insts),
+        .scratch = s,
         .syms = try s.take(Sym, airs + 1024),
         .switches = try s.take(Build.Case, insts / 8),
         .cc = cc,
         .call_align = 8,
+        .ptr = switch (cg.target.ptrBitWidth()) {
+            16 => .i16,
+            32 => .i32,
+            else => .i64,
+        },
+        .vars = if (cg.vars and cc != .naked) try s.take(Build.Var, airs + 256) else &.{},
     };
+    f.strict = cg.can.strict;
+    if (cg.func) |func| {
+        const ip = &cg.pt.zcu.intern_pool;
+        b.counts = coverage.enabled(cg.mod, func, cc, ip);
+        b.watched = cg.mod.sanitize_thread and cc != .naked and !func.analysisUnordered(ip).disable_instrumentation;
+    }
+    // The passes have to know too.
+    if (@hasField(ir.Func, "ptr")) f.ptr = b.ptr else if (b.ptr != .i64) return no("addresses of less than 64 bits");
     why = "?";
+    if (b.watched) f.threads = try b.threadLibrary();
     try b.run();
     return b;
 }
@@ -179,8 +444,27 @@ pub fn start(cg: *const Ctx, s: *ir.Scratch, f: *ir.Func, insts: u32) Error!Buil
 fn speaks(cg: *const Ctx, cc: std.lang.CallingConvention.Tag) bool {
     return switch (cc) {
         .auto => true,
+        .naked => cg.registers != null,
         .x86_64_sysv, .x86_64_win => cg.arch == .x86_64,
         .aarch64_aapcs, .aarch64_aapcs_darwin, .aarch64_aapcs_win => cg.arch == .aarch64,
+        .riscv64_lp64 => cg.arch == .riscv64 and cg.target.ptrBitWidth() == 64,
+        .riscv32_ilp32 => cg.arch == .riscv64 and cg.target.ptrBitWidth() == 32,
+        .arm_aapcs, .arm_aapcs_vfp => cg.arch == .arm,
+        // An ordinary function to a microcontroller: the processor itself saves registers.
+        .arm_interrupt => cg.arch == .arm and cg.target.cpu.has(.arm, .mclass),
+        .x86_sysv, .x86_win, .x86_mingw, .x86_stdcall, .x86_fastcall, .x86_thiscall, .x86_thiscall_mingw => cg.arch == .x86,
+        .bpf_std => cg.arch == .bpf,
+        .loongarch64_lp64 => cg.arch == .loongarch64,
+        .s390x_sysv => cg.arch == .s390x,
+        .mips_o32 => cg.arch == .mips and cg.target.cpu.arch.isMips32(),
+        .mips64_n64 => cg.arch == .mips and cg.target.cpu.arch.isMips64(),
+        .powerpc64_elf_v2 => cg.arch == .ppc and cg.arch.ppc.long,
+        .powerpc_sysv => cg.arch == .ppc and !cg.arch.ppc.long,
+        .sparc64_sysv => cg.arch == .sparc64 and cg.arch.sparc64.model == .v9,
+        .sparc_sysv => cg.arch == .sparc64 and cg.arch.sparc64.model != .v9,
+        .avr_gnu, .avr_signal, .avr_interrupt => cg.arch == .avr,
+        .m68k_gnu, .m68k_sysv, .m68k_rtd => cg.arch == .m68k,
+        .wasm_mvp => cg.arch == .wasm,
         else => false,
     };
 }
@@ -205,11 +489,11 @@ pub const Inliner = struct {
         /// For the backend: `run` with what it knows.
         pub const Job = struct {
             in: *Inliner,
-            nav: InternPool.Nav.Index,
+            func: InternPool.Index,
             mem: []align(16) u8,
             insts: u32,
             pub fn run(x: Job, cx: *const Ctx) Error!void {
-                return x.in.keep(cx, x.nav, x.mem, x.insts);
+                return x.in.keep(cx, x.func, x.mem, x.insts);
             }
         };
     };
@@ -225,6 +509,8 @@ pub const Inliner = struct {
             gpa.free(k.*.body.blocks);
             gpa.free(k.*.body.extra);
             gpa.free(k.*.body.slots);
+            gpa.free(k.*.body.places);
+            gpa.free(k.*.body.scopes);
             gpa.free(k.*.syms);
             gpa.destroy(k.*);
         }
@@ -250,24 +536,45 @@ pub const Inliner = struct {
         defer liveness.deinit(gpa);
         const target = &mod.resolved_target.result;
         const insts: u32 = @intCast(air.instructions.len * 6 + 1000);
-        const mem = try gpa.alignedAlloc(u8, .@"16", @as(usize, insts) * 260 + (1 << 16));
+        const mem = try gpa.alignedAlloc(u8, .@"16", @as(usize, insts) * per_inst + (1 << 16));
         defer gpa.free(mem);
-        const x: Kept.Job = .{ .in = in, .nav = func.owner_nav, .mem = mem, .insts = insts };
+        const x: Kept.Job = .{ .in = in, .func = func_index, .mem = mem, .insts = insts };
         (switch (target.cpu.arch) {
             .x86_64 => X86.summarize(pt, func_index, air, liveness, x),
             .aarch64 => Arm.summarize(pt, func_index, air, liveness, x),
-            else => return,
+            .riscv32, .riscv64 => Riscv.summarize(pt, func_index, air, liveness, x),
+            .arm, .thumb => Arm32.summarize(pt, func_index, air, liveness, x),
+            .x86 => X86_32.summarize(pt, func_index, air, liveness, x),
+            .bpfel => Bpf.summarize(pt, func_index, air, liveness, x),
+            .loongarch64 => Loong.summarize(pt, func_index, air, liveness, x),
+            .s390x => Z.summarize(pt, func_index, air, liveness, x),
+            .sparc64 => Sparc.summarize(pt, func_index, air, liveness, x),
+            .m68k => M68k.summarize(pt, func_index, air, liveness, x),
+            .wasm32, .wasm64 => Wasm.summarize(pt, func_index, air, liveness, x),
+            .powerpc, .powerpcle, .powerpc64, .powerpc64le => Ppc.summarize(pt, func_index, air, liveness, x),
+            else => |arch| if (arch.isMips()) Mips.summarize(pt, func_index, air, liveness, x) else return,
         }) catch |e| switch (e) {
             error.OutOfMemory => |y| return y,
             error.NoSpace, error.Unsupported => {},
         };
     }
-    pub fn keep(in: *Inliner, cg: *const Ctx, nav: InternPool.Nav.Index, mem: []align(16) u8, insts: u32) Error!void {
+    pub fn keep(in: *Inliner, cg: *const Ctx, func: InternPool.Index, mem: []align(16) u8, insts: u32) Error!void {
         const gpa = cg.gpa;
+        const info = cg.pt.zcu.funcInfo(func);
+        // Its array must not end up in the frame of a caller that has no guard value.
+        if (stack_protector.needed(cg.pt.zcu, cg.mod, cg.air)) return no("a guard value");
+        // Nor its code in a function that announces or counts what it does.
+        if ((cg.mod.sanitize_thread or cg.mod.fuzz) and info.analysisUnordered(&cg.pt.zcu.intern_pool).disable_instrumentation) return no("no instrumentation");
+        var named = cg.*;
+        named.func = &info;
         var s: ir.Scratch = .{ .mem = mem };
         var f: ir.Func = undefined;
-        const b = try start(cg, &s, &f, insts);
+        const b = try start(&named, &s, &f, insts);
+        // The caller announces the accesses of the copy.
+        f.threads = null;
         if (f.n > 1200) return;
+        // Its operands are part of this function's AIR.
+        for (b.syms[0..b.nsym]) |x| if (x == .assembly) return no("inline assembly");
         const k = try gpa.create(Kept);
         errdefer gpa.destroy(k);
         const i = try gpa.dupe(ir.Inst, f.insts[0..f.n]);
@@ -278,6 +585,10 @@ pub const Inliner = struct {
         errdefer gpa.free(x);
         const sl = try gpa.dupe(ir.Slot, f.slots[0..f.ns]);
         errdefer gpa.free(sl);
+        const pl = try gpa.dupe(ir.Place, f.places[0..f.np]);
+        errdefer gpa.free(pl);
+        const sc = try gpa.dupe(ir.Scope, f.scopes[0..f.nsc]);
+        errdefer gpa.free(sc);
         const sy = try gpa.dupe(Sym, b.syms[0..b.nsym]);
         errdefer gpa.free(sy);
         try opt.optimize(&f, &s, .{});
@@ -291,17 +602,27 @@ pub const Inliner = struct {
             };
         }
         if (cost > 120) return no("large");
-        k.* = .{ .body = .{ .insts = i, .blocks = bl, .extra = x, .slots = sl }, .syms = sy, .cost = cost, .call_align = b.call_align, .mod = cg.mod };
+        k.* = .{ .body = .{
+            .insts = i,
+            .blocks = bl,
+            .extra = x,
+            .slots = sl,
+            .func = if (cg.mod.strip) none else @backingInt(func),
+            .places = pl,
+            .scopes = sc,
+        }, .syms = sy, .cost = cost, .call_align = b.call_align, .mod = cg.mod };
         const io = cg.pt.zcu.comp.io;
         in.lock.lockUncancelable(io);
         defer in.lock.unlock(io);
-        try in.bodies.putNoClobber(gpa, nav, k);
+        try in.bodies.putNoClobber(gpa, cg.pt.zcu.funcInfo(func).owner_nav, k);
     }
 
     const Call = struct { v: V, depth: u8, again: u8 };
 
     pub fn run(in: *const Inliner, b: *Build, self: InternPool.Nav.Index, s: *ir.Scratch) Error!void {
         if (!b.f.has_call) return;
+        // Code that must not call the libraries of the sanitizers would get what does.
+        if ((b.cg.mod.sanitize_thread and !b.watched) or (b.cg.mod.fuzz and !b.counts)) return;
         const f = b.f;
         const mark = s.pos;
         defer s.pos = mark;
@@ -365,10 +686,11 @@ pub const Inliner = struct {
     }
 
     pub fn usable(mod: *const Module) bool {
-        return mod.optimize_mode != .debug and !mod.fuzz and !mod.valgrind and mod.patchable_function_entry == 0;
+        return mod.optimize_mode != .debug and !mod.valgrind and mod.patchable_function_entry == 0;
     }
     fn alike(x: *const Module, y: *const Module) bool {
-        return x.optimize_mode == y.optimize_mode and x.resolved_target.result.cpu.features.eql(y.resolved_target.result.cpu.features);
+        return x.optimize_mode == y.optimize_mode and x.fuzz == y.fuzz and x.sanitize_thread == y.sanitize_thread and
+            x.resolved_target.result.cpu.features.eql(y.resolved_target.result.cpu.features);
     }
 };
 
@@ -383,6 +705,20 @@ pub const Sym = union(enum) {
     lazy_code: InternPool.Index,
     /// This thread's own copy of a variable. "Called": finding it takes registers.
     tls: InternPool.Nav.Index,
+    /// "Called": the instruction that stops for a debugger.
+    breakpoint,
+    /// "Called": its text.
+    assembly: *const Assembly,
+    /// "Called", x86-64 only: `lock cmpxchg16b [rdi]`.
+    cas16,
+    /// "Called": adds one to the next counter of the fuzzer (coverage.sig). It changes no register
+    /// that the optimizer uses. Every copy of it has a counter of its own.
+    count,
+    /// "Called": the first register for a result gets the guard value (stack_protector.sig), and no
+    /// other one changes.
+    guard,
+    /// "Called", x86-64 and ARM64 only: what `std.atomic.spinLoopHint` is there. It changes nothing.
+    pause,
 };
 
 /// The parts of a value: each a piece of at most a register, at its place in memory.
@@ -390,8 +726,32 @@ pub const Flat = struct {
     n: usize = 0,
     off: [max]u32 = undefined,
     ty: [max]Ty = undefined,
+    /// Integers, or their upper halves, that have fewer bytes in memory than a register: how many.
+    /// As values their upper bits repeat the sign or are zero. 0: all of it is in memory.
+    cut: [max]u8 = @splat(0),
+    /// Those of them that have a sign.
+    signed: u8 = 0,
     const max = 8;
 
+    /// What part `k` is in memory; `.void` where that is no type.
+    pub fn stored(x: *const Flat, k: usize) Ty {
+        return if (x.isCut(k)) Ty.int(x.cut[k]) else x.ty[k];
+    }
+    /// Bytes of part `k` in memory.
+    fn bytes(x: *const Flat, k: usize) u32 {
+        return if (x.isCut(k)) x.cut[k] else x.ty[k].size();
+    }
+    fn isCut(x: *const Flat, k: usize) bool {
+        return x.cut[k] != 0;
+    }
+    /// Whether each part has a type in memory.
+    fn plain(x: *const Flat) bool {
+        for (0..x.n) |k| if (x.stored(k) == .void) return false;
+        return true;
+    }
+    fn isSigned(x: *const Flat, k: usize) bool {
+        return (x.signed >> @intCast(k)) & 1 != 0;
+    }
     fn add(x: *Flat, off: u64, ty: Ty) bool {
         if (x.n == max) return false;
         x.off[x.n] = @intCast(off);
@@ -406,27 +766,82 @@ pub const Build = struct {
     f: *ir.Func,
     cur: B = 0,
     done: bool = false,
+    /// Where the source is now: `ir.Func.places`.
     loc: u32 = 0,
+    /// The function inlined by the front end that it is in: `ir.Func.scopes`.
+    scope: u32 = 0,
+    /// Those around it without a scope: they stand where they are called.
     inlined: u32 = 0,
     val: []u32,
     target: []Target,
     leaves: []V,
+    /// For what has to live as long as the function; it is only taken from while building.
+    scratch: *ir.Scratch,
     nleaf: u32 = 0,
     syms: []Sym,
     nsym: u32 = 0,
     switches: []Case,
     nswitch: usize = 0,
-    args: [48][]const V = undefined,
+    args: [max_args][]const V = undefined,
     nargs: usize = 0,
     next_arg: usize = 0,
     ret: Conv.Ret = .{ .value = .{} },
     ret_ptr: V = none,
+    /// `Conv.pop` of this function.
+    pop: u32 = 0,
+    /// The function that is called now is one of the compiler's library.
+    of_library: bool = false,
     cc: std.lang.CallingConvention,
     call_align: u32,
+    /// Of a function with variable arguments, and the slot where their registers are.
+    va: ?VarArgs = null,
+    va_area: u32 = none,
+    /// `VarArgs.area` as this function got it.
+    va_given: V = none,
+    /// WebAssembly: the type of the function that is called next.
+    callee: u32 = none,
+    /// The address of the error return trace, when this function has one.
+    trace: V = none,
+    /// The register it goes back in.
+    trace_back: u32 = none,
+    /// Bytes of this function's arguments on the stack.
+    stack_in: u32 = 0,
+    /// Solana's loader: the function that the next `invoke` calls, when that is known.
+    known: ?InternPool.Nav.Index = null,
+    /// The type of an address, and of `usize`.
+    ptr: Ty,
+    /// With `Ctx.vars`: the arguments and variables of the function, but not of what is inlined.
+    vars: []Var = &.{},
+    nvar: usize = 0,
+    /// What `read` and `write` get may be at any address, whatever its type says.
+    rough: bool = false,
+    /// With `Can.strict`: at what multiple it is at least; 0: as its type says.
+    near: u32 = 0,
+    /// `-ffuzz`: see `point`.
+    counts: bool = false,
+    /// `-fsanitize-thread`: atomic operations are done by its library, which hears of all accesses.
+    watched: bool = false,
+    /// The slot with the guard value, in a function that has one.
+    guard: u32 = none,
+
+    pub const Var = struct {
+        /// Empty: it has none. Of the function's AIR or its file's ZIR.
+        name: []const u8,
+        arg: bool,
+        ty: Type,
+        at: union(enum) {
+            slot: u32,
+            /// The slot has its address.
+            pointer: u32,
+            known: Value,
+        },
+    };
 
     /// Of a block: where it ends and the slot of its result. Of a loop: its start.
     const Target = struct { block: B, slot: u32 };
-    const Case = struct { x: u64, to: B };
+    /// Everything from `lo` to `hi`, both included and without sign.
+    const Case = struct { lo: u64, hi: u64, to: B };
+    const max_args = 48;
     const Num = struct { bits: u32, signed: bool };
 
     // Small helpers.
@@ -442,7 +857,7 @@ pub const Build = struct {
     fn bin(b: *Build, op: ir.Op, ty: Ty, x: V, y: V) Error!V {
         return b.add(.{ .op = op, .ty = ty, .a = x, .b = y });
     }
-    fn imm(b: *Build, op: ir.Op, ty: Ty, x: V, y: i64) Error!V {
+    pub fn imm(b: *Build, op: ir.Op, ty: Ty, x: V, y: i64) Error!V {
         return b.bin(op, ty, x, try b.con(ty, y));
     }
     fn un(b: *Build, op: ir.Op, ty: Ty, x: V) Error!V {
@@ -487,8 +902,23 @@ pub const Build = struct {
         if (lg > 7) return no("alignment");
         return b.f.newSlot(@intCast(@max(size, 1)), @intCast(lg));
     }
+    /// The same for a value: nothing but this function sees where it is.
+    fn slotOf(b: *Build, ty: Type) Error!u32 {
+        return b.slotFor(b.tySize(ty), b.tyAlign(ty).min(.fromByteUnits(128)));
+    }
+    /// The address of new memory of its own.
+    fn fresh(b: *Build, size: u64, al: InternPool.Alignment) Error!V {
+        // The library takes large integers in pieces of 64 bits; their types may end earlier.
+        const room = if (b.ptr != .i64 and size > 8) std.mem.alignForward(u64, size, 8) else size;
+        if (al.toLog2Units() <= 7) return b.slotAddr(try b.slotFor(room, al));
+        // More than frames promise: round up inside a larger one.
+        const n: i64 = @intCast(al.toByteUnits().?);
+        if (n > 1 << 16) return no("alignment");
+        const p = try b.slotAddr(try b.slotFor(room + @as(u64, @intCast(n)), .@"16"));
+        return b.imm(.@"and", b.ptr, try b.imm(.add, b.ptr, p, n - 1), -n);
+    }
     fn slotAddr(b: *Build, s: u32) Error!V {
-        return b.add(.{ .op = .slot, .ty = .i64, .aux = s });
+        return b.add(.{ .op = .slot, .ty = b.ptr, .aux = s });
     }
     pub fn tyAlign(b: *Build, ty: Type) InternPool.Alignment {
         return ty.abiAlignment(b.cg.pt.zcu);
@@ -507,10 +937,10 @@ pub const Build = struct {
                 i.next = none;
                 return b.add(i);
             },
-            .add => if (b.f.constOf(d.b)) |x| return b.imm(.add, .i64, d.a, x + off),
+            .add => if (b.f.constOf(d.b)) |x| return b.imm(.add, b.ptr, d.a, x + off),
             else => {},
         }
-        return b.imm(.add, .i64, p, off);
+        return b.imm(.add, b.ptr, p, off);
     }
     fn load(b: *Build, ty: Ty, p: V, off: i64) Error!V {
         return b.add(.{ .op = .load, .ty = ty, .a = p, .imm = off });
@@ -519,9 +949,9 @@ pub const Build = struct {
         _ = try b.add(.{ .op = .store, .ty = ty, .a = p, .imm = off, .c = x });
     }
     fn symbol(b: *Build, x: Sym, off: i64) Error!V {
-        return b.add(.{ .op = .sym, .ty = .i64, .aux = try b.number(x), .imm = off });
+        return b.add(.{ .op = .sym, .ty = b.ptr, .aux = try b.number(x), .imm = off });
     }
-    fn number(b: *Build, x: Sym) Error!u32 {
+    pub fn number(b: *Build, x: Sym) Error!u32 {
         for (b.syms[0..b.nsym], 0..) |y, i| {
             if (std.meta.activeTag(x) != std.meta.activeTag(y)) continue;
             if (switch (x) {
@@ -531,6 +961,8 @@ pub const Build = struct {
                 .lazy => |n| n == y.lazy,
                 .lazy_code => |n| n == y.lazy_code,
                 .tls => |n| n == y.tls,
+                .breakpoint, .cas16, .count, .guard, .pause => true,
+                .assembly => |n| n == y.assembly,
             }) return @intCast(i);
         }
         if (b.nsym == b.syms.len) return error.NoSpace;
@@ -541,7 +973,7 @@ pub const Build = struct {
 
     // Types.
 
-    fn num(b: *Build, ty: Type) Num {
+    pub fn num(b: *Build, ty: Type) Num {
         const zcu = b.cg.pt.zcu;
         return switch (ty.zigTypeTag(zcu)) {
             .bool => .{ .bits = 1, .signed = false },
@@ -564,14 +996,36 @@ pub const Build = struct {
     /// An integer, or a type that is one in memory. Above 64 bits it has two parts.
     fn wholeInt(b: *Build, ty: Type, off: u64, out: *Flat) bool {
         const size = ty.abiSize(b.cg.pt.zcu);
-        if (size == 16) return out.add(off, .i64) and out.add(off + 8, .i64);
-        const t = Ty.int(if (size > 8) 3 else @intCast(size));
-        return t != .void and out.add(off, t);
+        if (size == 16) return out.add(off + b.halfAt(0), .i64) and out.add(off + b.halfAt(1), .i64);
+        if (size > 16) return false;
+        // Where integers have the alignment of a register of 32 bits or less, they may end anywhere.
+        var cut: u8 = 0;
+        if (size > 8) {
+            cut = @intCast(size - 8);
+            if (!out.add(if (b.f.big) off + cut else off, .i64) or !out.add(if (b.f.big) off else off + 8, .i64)) return false;
+        } else {
+            const whole: u32 = @intCast(std.math.ceilPowerOfTwoAssert(u64, size));
+            if (whole != size) cut = @intCast(size);
+            if (!out.add(off, Ty.int(whole))) return false;
+        }
+        if (cut == 0) return true;
+        out.cut[out.n - 1] = cut;
+        if (b.num(ty).signed) out.signed |= @as(u8, 1) << @intCast(out.n - 1);
+        return true;
+    }
+    /// Where in 16 bytes of memory the lower (0) and the upper half (1) of an integer is.
+    fn halfAt(b: *Build, k: usize) u32 {
+        return if ((k != 0) != b.f.big) 8 else 0;
+    }
+    /// The same for piece `k`, from the lowest, of an integer of `size` bytes.
+    fn limbAt(b: *Build, size: u64, k: usize) i64 {
+        return @intCast(if (b.f.big) size - 8 * (k + 1) else 8 * k);
     }
     fn wide(b: *Build, ty: Type) bool {
         const zcu = b.cg.pt.zcu;
         if (!ty.hasRuntimeBits(zcu)) return false;
-        return ty.abiSize(zcu) == 16 and switch (ty.zigTypeTag(zcu)) {
+        const size = ty.abiSize(zcu);
+        return size > 8 and size <= 16 and switch (ty.zigTypeTag(zcu)) {
             .int, .@"enum" => true,
             .@"struct", .@"union" => ty.containerLayout(zcu) == .@"bitpack",
             else => false,
@@ -586,13 +1040,18 @@ pub const Build = struct {
                 return b.wholeInt(ty, off, out);
             },
             .float => return switch (ty.floatBits(b.cg.target)) {
-                32 => out.add(off, .f32),
-                64 => out.add(off, .f64),
+                32 => out.add(off, if (b.cg.can.float) .f32 else .i32),
+                64 => out.add(off, if (b.cg.can.float and b.cg.can.double) .f64 else .i64),
+                // Bits that only the library computes with.
+                16 => out.add(off, .i16),
+                // Without a type in C it is a structure of these two, on every processor.
+                80 => if (b.f.big and std.sig.target.compilerRtFloatAbi(b.cg.target, 80) == .hard) out.add(off + 2, .i64) and out.add(off, .i16) else out.add(off, .i64) and out.add(off + 8, .i16),
+                128 => out.add(off + b.halfAt(0), .i64) and out.add(off + b.halfAt(1), .i64),
                 else => false,
             },
             .pointer => {
-                if (!out.add(off, .i64)) return false;
-                return !ty.isSlice(zcu) or out.add(off + 8, .i64);
+                if (!out.add(off, b.ptr)) return false;
+                return !ty.isSlice(zcu) or out.add(off + b.ptr.size(), b.ptr);
             },
             .optional => {
                 const child = ty.optionalChild(zcu);
@@ -632,30 +1091,51 @@ pub const Build = struct {
             },
         }
     }
-    /// A vector whose elements lie in memory as an array's do.
+    /// f16, f80 and f128, and the others where the processor has none: no instruction here
+    /// computes with them.
+    fn oddFloat(b: *Build, ty: Type) bool {
+        if (!ty.isRuntimeFloat()) return false;
+        const n = ty.floatBits(b.cg.target);
+        return (n != 32 and n != 64) or !b.cg.can.float or (n == 64 and !b.cg.can.double);
+    }
+    /// An integer of more than 128 bits: in memory, and the library computes with it.
+    fn big(b: *Build, ty: Type) bool {
+        const zcu = b.cg.pt.zcu;
+        if (!ty.hasRuntimeBits(zcu)) return false;
+        return switch (ty.zigTypeTag(zcu)) {
+            .int, .@"enum" => true,
+            .@"struct", .@"union" => ty.containerLayout(zcu) == .@"bitpack",
+            else => false,
+        } and ty.intInfo(zcu).bits > 128;
+    }
+    fn bigNum(b: *Build, ty: Type) Error!Num {
+        const n = b.num(ty);
+        return if (n.bits > 4096) no("integer above 4096 bits") else n;
+    }
+    /// A vector whose elements lie in memory as an array's do. One of `bool` has a bit for each,
+    /// but in WebAssembly a byte.
     fn likeArray(b: *Build, ty: Type) bool {
         const zcu = b.cg.pt.zcu;
         const child = ty.childType(zcu);
-        return switch (child.zigTypeTag(zcu)) {
-            .int => child.intInfo(zcu).bits == child.abiSize(zcu) * 8,
-            .float => child.floatBits(b.cg.target) != 80,
-            .pointer => true,
-            else => false,
-        };
+        return !b.ofBits(ty) and child.abiSize(zcu) * ty.vectorLen(zcu) <= ty.abiSize(zcu);
+    }
+    fn ofBits(b: *Build, ty: Type) bool {
+        return b.cg.arch != .wasm and ty.childType(b.cg.pt.zcu).toIntern() == .bool_type;
     }
     fn vecTy(b: *Build, ty: Type) ?Ty {
+        if (!b.cg.can.vec) return null;
         const zcu = b.cg.pt.zcu;
         const child = ty.childType(zcu);
         const e: Ty = switch (child.zigTypeTag(zcu)) {
             .int => if (child.intInfo(zcu).bits == child.abiSize(zcu) * 8) Ty.int(@intCast(@min(child.abiSize(zcu), 16))) else .void,
             .float => switch (child.floatBits(b.cg.target)) {
-                32 => .f32,
-                64 => .f64,
+                32 => if (b.cg.can.float) .f32 else .void,
+                64 => if (b.cg.can.float and b.cg.can.double) .f64 else .void,
                 else => .void,
             },
             else => .void,
         };
-        if (e == .void) return null;
+        if (e == .void or !b.cg.can.vec) return null;
         const size = @as(u64, e.size()) * ty.vectorLen(zcu);
         if (size != ty.abiSize(zcu)) return null;
         if (size == 32 and !b.cg.can.wide) return null;
@@ -707,7 +1187,7 @@ pub const Build = struct {
     fn constant(b: *Build, val: Value, ty: Type) Error![]const V {
         const at = b.nleaf;
         const x = b.flat(ty) orelse {
-            if (val.isUndef(b.cg.pt.zcu)) return b.keep(&.{try b.slotAddr(try b.slotFor(b.tySize(ty), b.tyAlign(ty)))});
+            if (val.isUndef(b.cg.pt.zcu)) return b.keep(&.{try b.fresh(b.tySize(ty), b.tyAlign(ty))});
             return b.keep(&.{try b.symbol(.{ .uav = try b.uavOf(val, ty) }, 0)});
         };
         try b.parts(val, ty);
@@ -729,7 +1209,16 @@ pub const Build = struct {
         }
         if (b.wide(ty)) return b.wideConst(val);
         switch (ty.zigTypeTag(zcu)) {
-            .float => {
+            .float => if (b.oddFloat(ty)) {
+                const w: u128 = switch (ty.floatBits(b.cg.target)) {
+                    16 => @as(u16, @bitCast(val.toFloat(f16, zcu))),
+                    32 => @as(u32, @bitCast(val.toFloat(f32, zcu))),
+                    64 => @as(u64, @bitCast(val.toFloat(f64, zcu))),
+                    80 => @as(u80, @bitCast(val.toFloat(f80, zcu))),
+                    else => @bitCast(val.toFloat(f128, zcu)),
+                };
+                for (x.ty[0..x.n], 0..) |t, k| _ = try b.keep(&.{try b.con(t, @bitCast(@as(u64, @truncate(w >> @intCast(64 * k)))))});
+            } else {
                 const r: i64 = if (x.ty[0] == .f32) @as(u32, @bitCast(val.toFloat(f32, zcu))) else @bitCast(val.toFloat(f64, zcu));
                 _ = try b.keep(&.{try b.con(x.ty[0], r)});
             },
@@ -800,11 +1289,46 @@ pub const Build = struct {
         _ = try b.keep(&.{ try b.con(.i64, @bitCast(@as(u64, @truncate(w)))), try b.con(.i64, @bitCast(@as(u64, @truncate(w >> 64)))) });
     }
     fn simple(b: *Build, val: Value, t: Ty) Error!void {
+        const zcu = b.cg.pt.zcu;
+        // More than an address has: `lowerValue` has no number for these.
+        if (t.size() > b.ptr.size() and !t.isVec()) {
+            if (val.isUndef(zcu)) {
+                _ = try b.keep(&.{try b.con(t, 0)});
+                return;
+            }
+            const x: u64 = if (t == .f64) @bitCast(val.toFloat(f64, zcu)) else if (t == .f32) @as(u32, @bitCast(val.toFloat(f32, zcu))) else try b.bitsOf(val);
+            _ = try b.keep(&.{try b.con(t, @bitCast(x))});
+            return;
+        }
         switch (try codegen.lowerValue(b.cg.pt, val, b.cg.target)) {
             .immediate => |x| _ = try b.keep(&.{try b.con(t, @bitCast(x))}),
             .undef => _ = try b.keep(&.{try b.con(t, 0)}),
             else => return no("constant"),
         }
+    }
+    /// The bits of a constant of up to 8 bytes that is no float in a register for floats.
+    fn bitsOf(b: *Build, val: Value) Error!u64 {
+        const zcu = b.cg.pt.zcu;
+        const ty = val.typeOf(zcu);
+        if (!ty.isAbiInt(zcu)) {
+            const size: usize = @intCast(ty.abiSize(zcu));
+            if (size == 0 or size > 8) return no("constant");
+            var bytes: [8]u8 = @splat(0);
+            // Big-endian: the last byte is the lowest.
+            val.writeToMemory(zcu, bytes[if (b.f.big) 8 - size else 0..][0..size]) catch return no("constant");
+            return std.mem.readInt(u64, &bytes, b.cg.target.cpu.arch.endian());
+        }
+        var space: Value.BigIntSpace = undefined;
+        const y = val.toBigInt(&space, zcu);
+        return if (y.positive) y.toInt(u64) catch return no("constant") else @bitCast(y.toInt(i64) catch return no("constant"));
+    }
+    /// The number of a constant integer or enum of type `t`, with its sign.
+    fn numberOf(b: *Build, val: Value, t: Ty) Error!i64 {
+        if (t.size() > b.ptr.size()) return ir.signExtend(@bitCast(try b.bitsOf(val)), t.bits());
+        return switch (try codegen.lowerValue(b.cg.pt, val, b.cg.target)) {
+            .immediate => |x| ir.signExtend(@bitCast(x), t.bits()),
+            else => no("constant number"),
+        };
     }
     fn pointer(b: *Build, val: Value, off0: i64) Error!V {
         const pt = b.cg.pt;
@@ -813,12 +1337,12 @@ pub const Build = struct {
         var v = val;
         var off = off0;
         while (true) {
-            if (v.isUndef(zcu)) return b.con(.i64, 0);
+            if (v.isUndef(zcu)) return b.con(b.ptr, 0);
             const key = ip.indexToKey(v.toIntern());
             const p = switch (key) {
                 .ptr => |p| p,
                 .opt => |o| {
-                    if (o.val == .none) return b.con(.i64, 0);
+                    if (o.val == .none) return b.con(b.ptr, 0);
                     v = .fromInterned(o.val);
                     continue;
                 },
@@ -826,18 +1350,18 @@ pub const Build = struct {
             };
             off += @bitCast(p.byte_offset);
             switch (p.base_addr) {
-                .int => return b.con(.i64, off),
+                .int => return b.con(b.ptr, off),
                 .nav => |nav| {
                     const n = ip.getNav(nav);
                     const nty: Type = .fromInterned(n.resolved.?.type);
                     if (nty.isRuntimeFnOrHasRuntimeBits(zcu) or n.getExtern(ip) != null) return b.symbol(.{ .nav = nav }, off);
                     const al = zcu.navAlignment(nav);
-                    return b.con(.i64, @as(i64, @bitCast(al.forward(0xaaaa_aaaa_aaaa_aaa0))) + off);
+                    return b.con(b.ptr, @as(i64, @bitCast(al.forward(0xaaaa_aaaa_aaaa_aaa0))) + off);
                 },
                 .uav => |uav| {
                     if (Value.fromInterned(uav.val).typeOf(zcu).isRuntimeFnOrHasRuntimeBits(zcu)) return b.symbol(.{ .uav = uav }, off);
                     const al = Type.fromInterned(uav.orig_ty).ptrAlignment(zcu);
-                    return b.con(.i64, @as(i64, @bitCast(al.forward(0xaaaa_aaaa_aaaa_aaa0))) + off);
+                    return b.con(b.ptr, @as(i64, @bitCast(al.forward(0xaaaa_aaaa_aaaa_aaa0))) + off);
                 },
                 .eu_payload => |x| {
                     v = .fromInterned(x);
@@ -848,7 +1372,7 @@ pub const Build = struct {
                     v = .fromInterned(field.base);
                     const t = v.typeOf(zcu).childType(zcu);
                     if (t.isSlice(zcu)) {
-                        off += if (field.index == Value.slice_len_index) 8 else 0;
+                        off += if (field.index == Value.slice_len_index) b.ptr.size() else 0;
                     } else off += @intCast(t.structFieldOffset(@intCast(field.index), zcu));
                 },
                 .arr_elem => |e| {
@@ -860,57 +1384,178 @@ pub const Build = struct {
         }
     }
 
+    /// With `Can.strict`: how much of what is `off` behind `p` one load or store can take at most.
+    fn step(b: *Build, p: V, off: i64) u32 {
+        // As many as the widest vector has.
+        if (!b.cg.can.strict) return 32;
+        const i = &b.f.insts[p];
+        const known = switch (i.op) {
+            .slot, .sym => i.imm,
+            .add => b.f.constOf(i.b) orelse 0,
+            else => 0,
+        };
+        const x: u64 = @bitCast(known | off);
+        const n: u32 = if (x == 0) 16 else @as(u32, 1) << @intCast(@min(4, @ctz(x)));
+        return if (b.near == 0) n else @min(n, b.near);
+    }
+    /// A load of an integer at any address, in parts of `n` bytes.
+    fn loadParts(b: *Build, t: Ty, p: V, off: i64, n: u32, flags: ir.Flags) Error!V {
+        const part = Ty.int(n);
+        var r: V = none;
+        var k: u32 = 0;
+        while (k < t.size()) : (k += n) {
+            const x = try b.resize(try b.add(.{ .op = .load, .ty = part, .a = p, .imm = off + k, .flags = flags }), part, false, t);
+            const up = 8 * (if (b.f.big) t.size() - n - k else k);
+            const y = if (up == 0) x else try b.imm(.shl, t, x, up);
+            r = if (r == none) y else try b.bin(.@"or", t, r, y);
+        }
+        return r;
+    }
+    fn storeParts(b: *Build, t: Ty, p: V, off: i64, n: u32, v: V, flags: ir.Flags) Error!void {
+        const part = Ty.int(n);
+        var k: u32 = 0;
+        while (k < t.size()) : (k += n) {
+            const down = 8 * (if (b.f.big) t.size() - n - k else k);
+            const x = if (down == 0) v else try b.imm(.shr, t, v, down);
+            _ = try b.add(.{ .op = .store, .ty = part, .a = p, .imm = off + k, .c = try b.resize(x, t, false, part), .flags = flags });
+        }
+    }
+    /// The integer of `n` bytes there, in a wider type.
+    fn loadCut(b: *Build, t: Ty, p: V, off: i64, n: u32, signed: bool, flags: ir.Flags) Error!V {
+        var r: V = none;
+        var k: u32 = 0;
+        while (k < n) {
+            const size = b.pieceOf(p, off + k, n - k);
+            const up = if (b.f.big) n - k - size else k;
+            const part = Ty.int(size);
+            var x = try b.add(.{ .op = .load, .ty = part, .a = p, .imm = off + k, .flags = flags });
+            x = try b.resize(x, part, signed and up + size == n, t);
+            if (up != 0) x = try b.imm(.shl, t, x, 8 * up);
+            r = if (r == none) x else try b.bin(.@"or", t, r, x);
+            k += size;
+        }
+        return r;
+    }
+    /// The lower `n` bytes of `v`.
+    fn storeCut(b: *Build, t: Ty, p: V, off: i64, n: u32, v: V, flags: ir.Flags) Error!void {
+        var k: u32 = 0;
+        while (k < n) {
+            const size = b.pieceOf(p, off + k, n - k);
+            const down = if (b.f.big) n - k - size else k;
+            const x = if (down == 0) v else try b.imm(.shr, t, v, 8 * down);
+            _ = try b.add(.{ .op = .store, .ty = Ty.int(size), .a = p, .imm = off + k, .c = try b.resize(x, t, false, Ty.int(size)), .flags = flags });
+            k += size;
+        }
+    }
+    fn pieceOf(b: *Build, p: V, off: i64, left: u32) u32 {
+        return @min(8, b.step(p, off), std.math.floorPowerOfTwo(u32, left));
+    }
+    /// Of an integer.
+    fn loadAny(b: *Build, t: Ty, p: V, off: i64, flags: ir.Flags) Error!V {
+        const n = b.step(p, off);
+        if (n < t.size()) return b.loadParts(t, p, off, n, flags);
+        return b.add(.{ .op = .load, .ty = t, .a = p, .imm = off, .flags = flags });
+    }
+    fn storeAny(b: *Build, t: Ty, p: V, off: i64, v: V, flags: ir.Flags) Error!void {
+        const n = b.step(p, off);
+        if (n < t.size()) return b.storeParts(t, p, off, n, v, flags);
+        _ = try b.add(.{ .op = .store, .ty = t, .a = p, .imm = off, .c = v, .flags = flags });
+    }
+
+    /// Whether a part of type `t` has to go through memory as an integer.
+    fn asBits(b: *Build, ty: Type, t: Ty, off: i64) bool {
+        if (b.cg.can.loose_float or !t.isFloat()) return false;
+        return b.rough or off & 3 != 0 or b.tyAlign(ty).compareStrict(.lt, .@"4");
+    }
+    /// The pointer promises less than a float's load needs.
+    fn isRough(b: *Build, pty: Type) bool {
+        return !b.cg.can.loose_float and pty.ptrAlignment(b.cg.pt.zcu).compareStrict(.lt, .@"4");
+    }
+    /// Says so for what follows, until `near` is 0 again.
+    fn setNear(b: *Build, pty: Type) void {
+        if (!b.cg.can.strict) return;
+        const zcu = b.cg.pt.zcu;
+        const al = pty.ptrAlignment(zcu);
+        const own: InternPool.Alignment = if (pty.ptrInfo(zcu).packed_offset.host_size == 0) pty.childType(zcu).abiAlignment(zcu) else .@"16";
+        if (al.compareStrict(.lt, own)) b.near = @intCast(@min(16, al.toByteUnits() orelse 1));
+    }
     /// Writes a value to memory.
     fn write(b: *Build, ty: Type, p: V, off: i64, x: []const V, vol: bool) Error!void {
         if (b.flat(ty)) |fl| {
-            for (x, fl.off[0..fl.n], fl.ty[0..fl.n]) |v, o, t| {
-                _ = try b.add(.{ .op = .store, .ty = t, .a = p, .imm = off + o, .c = v, .flags = .{ .@"volatile" = vol } });
+            for (x, fl.off[0..fl.n], fl.ty[0..fl.n], 0..) |v0, o, t0, k| {
+                var v = v0;
+                var t = t0;
+                if (fl.isCut(k)) {
+                    try b.storeCut(t, p, off + o, fl.cut[k], v, .{ .@"volatile" = vol });
+                    continue;
+                }
+                if (b.asBits(ty, t, off + o) or (t.isFloat() and b.step(p, off + o) < t.size())) {
+                    t = Ty.int(t.size());
+                    v = try b.conv(.bitcast, t, t0, v);
+                }
+                try b.storeAny(t, p, off + o, v, .{ .@"volatile" = vol });
             }
             return;
         }
-        if (vol) return no("volatile");
-        try b.copy(p, off, x[0], 0, b.tySize(ty));
+        try b.move(p, off, x[0], 0, b.tySize(ty), b.multiple(ty), .{ .@"volatile" = vol });
     }
     fn read(b: *Build, ty: Type, p: V, off: i64, vol: bool) Error![]const V {
         const fl = b.flat(ty) orelse {
-            if (vol) return no("volatile");
-            const to = try b.slotAddr(try b.slotFor(b.tySize(ty), b.tyAlign(ty)));
-            try b.copy(to, 0, p, off, b.tySize(ty));
+            const to = try b.fresh(b.tySize(ty), b.tyAlign(ty));
+            try b.move(to, 0, p, off, b.tySize(ty), b.multiple(ty), .{ .@"volatile" = vol });
             return b.keep(&.{to});
         };
         var vs: [Flat.max]V = undefined;
-        for (vs[0..fl.n], fl.off[0..fl.n], fl.ty[0..fl.n]) |*v, o, t| {
-            v.* = try b.add(.{ .op = .load, .ty = t, .a = p, .imm = off + o, .flags = .{ .@"volatile" = vol } });
+        for (vs[0..fl.n], fl.off[0..fl.n], fl.ty[0..fl.n], 0..) |*v, o, t, k| {
+            if (fl.isCut(k)) {
+                v.* = try b.loadCut(t, p, off + o, fl.cut[k], fl.isSigned(k), .{ .@"volatile" = vol });
+                continue;
+            }
+            const bits = b.asBits(ty, t, off + o) or (t.isFloat() and b.step(p, off + o) < t.size());
+            const it = if (bits) Ty.int(t.size()) else t;
+            v.* = try b.loadAny(it, p, off + o, .{ .@"volatile" = vol });
+            if (bits) v.* = try b.conv(.bitcast, t, it, v.*);
         }
         return b.keep(vs[0..fl.n]);
     }
-    fn copy(b: *Build, to: V, toff: i64, from: V, foff: i64, size: u64) Error!void {
+    /// What the address of a `ty` is a multiple of at least.
+    fn multiple(b: *Build, ty: Type) u32 {
+        const n: u32 = @intCast(@min(16, b.tyAlign(ty).toByteUnits() orelse 1));
+        return if (b.near == 0) n else @min(n, b.near);
+    }
+    /// Both are at multiples of `al`.
+    fn copy(b: *Build, to: V, toff: i64, from: V, foff: i64, size: u64, al: u32) Error!void {
+        return b.move(to, toff, from, foff, size, al, .{});
+    }
+    fn move(b: *Build, to: V, toff: i64, from: V, foff: i64, size: u64, al: u32, flags: ir.Flags) Error!void {
         if (size > 128) {
-            _ = try b.libcall("memcpy", &.{ try b.plus(to, toff), try b.plus(from, foff), try b.con(.i64, @intCast(size)) });
+            _ = try b.libcall("memcpy", &.{ try b.plus(to, toff), try b.plus(from, foff), try b.con(b.ptr, @intCast(size)) });
             return;
         }
+        // What one load can take.
+        const most = if (b.cg.can.strict) @min(al, b.step(to, toff), b.step(from, foff)) else 16;
         // Read all, then write: the places may be the same.
-        var vs: [20]V = undefined;
-        var ts: [20]Ty = undefined;
+        var vs: [128]V = undefined;
+        var ts: [128]Ty = undefined;
         var n: usize = 0;
         var at: u64 = 0;
         while (at < size) : (n += 1) {
             const left = size - at;
-            const t: Ty = if (left >= 16 and size > 32) .v2i64 else if (left >= 8) .i64 else if (left >= 4) .i32 else if (left >= 2) .i16 else .i8;
+            const t: Ty = if (left >= 16 and size > 32 and (b.cg.can.vec or (b.cg.can.quads and most >= 16 and !flags.@"volatile"))) .v2i64 else if (left >= 8 and most >= 8) .i64 else if (left >= 4 and most >= 4) .i32 else if (left >= 2 and most >= 2) .i16 else .i8;
             ts[n] = t;
-            vs[n] = try b.load(t, from, foff + @as(i64, @intCast(at)));
+            vs[n] = try b.add(.{ .op = .load, .ty = t, .a = from, .imm = foff + @as(i64, @intCast(at)), .flags = flags });
             at += t.size();
         }
         at = 0;
         for (vs[0..n], ts[0..n]) |v, t| {
-            try b.store(t, to, toff + @as(i64, @intCast(at)), v);
+            _ = try b.add(.{ .op = .store, .ty = t, .a = to, .imm = toff + @as(i64, @intCast(at)), .c = v, .flags = flags });
             at += t.size();
         }
     }
     /// The value somewhere in memory.
     fn inMemory(b: *Build, ty: Type, x: []const V) Error!V {
         if (b.flat(ty) == null) return x[0];
-        const p = try b.slotAddr(try b.slotFor(b.tySize(ty), b.tyAlign(ty)));
+        const p = try b.fresh(b.tySize(ty), b.tyAlign(ty));
         try b.write(ty, p, 0, x, false);
         return p;
     }
@@ -921,85 +1566,182 @@ pub const Build = struct {
     pub fn onStack(b: *Build, ty: Type, at: u32) Error!Pieces {
         const size = b.tySize(ty);
         var r: Pieces = .{};
-        if (b.flat(ty)) |fl| {
-            for (fl.off[0..fl.n], fl.ty[0..fl.n]) |o, t| try r.add(ir.Loc.stack(at + o), o, t);
+        const flat_ = b.flat(ty);
+        if (flat_ != null and flat_.?.plain()) {
+            const fl = &flat_.?;
+            for (fl.off[0..fl.n], 0..) |o, k| try r.add(ir.Loc.stack(at + o), o, fl.stored(k));
         } else {
             var o: u32 = 0;
             while (o < size) {
                 const left = size - o;
-                const t: Ty = if (left >= 16) .v2i64 else if (left >= 8) .i64 else if (left >= 4) .i32 else if (left >= 2) .i16 else .i8;
+                const t: Ty = if (left >= 16 and b.cg.can.vec) .v2i64 else if (left >= 8) .i64 else if (left >= 4) .i32 else if (left >= 2) .i16 else .i8;
                 try r.add(ir.Loc.stack(at + o), o, t);
                 o += t.size();
             }
         }
         return r;
     }
-    fn convention(b: *Build, info: InternPool.Key.FuncType, call_: bool, out: *Conv) Error!void {
+    /// `more`: the types of the variable arguments of a call.
+    fn convention(b: *Build, info: InternPool.Key.FuncType, more: []const Type, call_: bool, out: *Conv) Error!void {
         out.* = .{};
-        if (info.param_types.len > out.args.len) return no("many arguments");
+        // Nothing but inline assembly, which knows where everything is.
+        if (info.cc == .naked) return;
+        if (info.param_types.len + more.len > out.args.len) return no("many arguments");
         switch (b.cg.arch) {
-            .x86_64 => |x| try x.convention(b, info, call_, out),
-            .aarch64 => |x| try x.convention(b, info, out),
+            .x86_64 => |x| try x.convention(b, info, more, call_, out),
+            .aarch64 => |x| try x.convention(b, info, more, out),
+            inline .riscv64, .loongarch64, .s390x, .mips, .ppc, .sparc64, .avr, .wasm => |x| try x.convention(b, info, more, out),
+            .arm => |x| try x.convention(b, info, more, out),
+            .x86 => try X86_32.convention(b, info, more, call_, out),
+            .m68k => |x| try x.convention(b, info, more, call_, out),
+            .bpf => |x| if (more.len != 0) return no("variable arguments") else try x.convention(b, info, out),
         }
+        // An f80 that C has no type for is a structure, whose last bytes begin a register.
+        if (b.f.big and info.cc != .auto) {
+            if (b.isPair80(.fromInterned(info.return_type))) if (out.ret == .value) {
+                out.ret.value.pieces.left = true;
+            };
+            const own = info.param_types.get(&b.cg.pt.zcu.intern_pool);
+            for (own, out.args[0..own.len]) |t, *x| if (x.*) |*y| if (b.isPair80(.fromInterned(t))) {
+                y.pieces.left = true;
+            };
+            for (more, out.args[own.len..][0..more.len]) |t, *x| if (x.*) |*y| if (b.isPair80(t)) {
+                y.pieces.left = true;
+            };
+        }
+        if (info.cc == .auto and b.cg.pt.zcu.comp.config.any_error_tracing) {
+            out.trace = b.cg.trace orelse return no("error return trace");
+        }
+    }
+    fn isPair80(b: *Build, ty: Type) bool {
+        return ty.isRuntimeFloat() and ty.floatBits(b.cg.target) == 80 and std.sig.target.compilerRtFloatAbi(b.cg.target, 80) == .soft;
+    }
+    /// The one piece is a general register that holds the whole value.
+    fn oneWord(b: *Build, ty: Type, ps: *const Pieces) bool {
+        const w = ps.p[0].ty;
+        return w == .i64 or (w == .i32 and b.tySize(ty) <= 4) or (w == .i16 and b.tySize(ty) <= 2);
+    }
+    /// Every part has its own piece, and there is an f16 that fills the register of a float: with
+    /// ones above it on RISC-V and LoongArch, from the top on z/Architecture.
+    fn boxed(b: *Build, fl: *const Flat, ps: *const Pieces) bool {
+        if ((b.cg.arch != .riscv64 and b.cg.arch != .loongarch64 and b.cg.arch != .s390x) or fl.n != ps.n) return false;
+        var some = false;
+        for (ps.p[0..ps.n], fl.off[0..fl.n], fl.ty[0..fl.n]) |p, o, t| {
+            if (p.off != o) return false;
+            if (p.ty == .f32 and t == .i16) {
+                some = true;
+            } else if (p.ty.isSse() != t.isSse() or (t.isSse() and p.ty != t)) return false;
+        }
+        return some;
     }
     /// A value as the pieces want it.
     fn split(b: *Build, ty: Type, x: []const V, ps: *const Pieces, room: []V, extend: bool) Error!void {
         const out = room[0..ps.n];
         if (b.flat(ty)) |fl| {
+            if (b.boxed(&fl, ps)) {
+                for (x, out, fl.ty[0..fl.n], ps.p[0..ps.n]) |v, *o, t, p| o.* = if (p.ty == .f32 and t == .i16)
+                    try b.conv(.bitcast, .f32, .i32, if (b.cg.arch == .s390x)
+                        try b.imm(.shl, .i32, try b.resize(v, .i16, false, .i32), 16)
+                    else
+                        try b.imm(.@"or", .i32, try b.resize(v, .i16, false, .i32), -0x1_0000))
+                else
+                    v;
+                return;
+            }
             const direct = fl.n == ps.n and for (ps.p[0..ps.n], fl.off[0..fl.n], fl.ty[0..fl.n]) |p, o, t| {
                 if (p.off != o or p.ty.isSse() != t.isSse() or (t.isSse() and p.ty != t)) break false;
             } else true;
             if (direct) {
-                for (x, out, fl.ty[0..fl.n]) |v, *o, t| {
-                    o.* = v;
+                for (x, out, fl.ty[0..fl.n], 0..) |v, *o, t, k| {
+                    o.* = if (fl.isCut(k)) try b.resize(v, t, false, ps.p[k].ty) else v;
+                    if (ps.left and !t.isSse() and t.size() < ps.p[k].ty.size()) {
+                        const w = ps.p[k].ty;
+                        o.* = try b.imm(.shl, w, try b.resize(v, t, false, w), w.bits() - t.bits());
+                        continue;
+                    }
                     if (extend and fl.n == 1 and (t == .i8 or t == .i16)) o.* = try b.resize(v, t, b.num(ty).signed, .i32);
+                    // Every value has one type there, the caller's and the function's the same.
+                    if (b.cg.arch == .wasm and !t.isSse() and t.size() < ps.p[k].ty.size()) {
+                        o.* = try b.resize(v, t, fl.n == 1 and b.num(ty).signed, ps.p[k].ty);
+                        continue;
+                    }
+                    // Whole registers there.
+                    if (extend and fl.n == 1 and (b.cg.arch == .bpf or b.cg.arch == .s390x or ((b.cg.arch == .sparc64 or b.cg.arch == .ppc) and b.ptr == .i64)) and t.size() < 8 and !t.isSse()) o.* = try b.resize(v, t, b.num(ty).signed, .i64);
                 }
                 return;
             }
-            if (ps.n == 1 and ps.p[0].ty == .i64) {
+            if (ps.n == 1 and b.oneWord(ty, ps)) {
+                const w = ps.p[0].ty;
                 var r: V = none;
-                for (x, fl.off[0..fl.n], fl.ty[0..fl.n]) |v, o, t| {
+                for (x, fl.off[0..fl.n], fl.ty[0..fl.n], 0..) |v, o, t, k| {
                     const it = Ty.int(t.size());
                     var y = if (t.isSse()) try b.conv(.bitcast, it, t, v) else v;
-                    y = try b.resize(y, it, false, .i64);
-                    if (o != 0) y = try b.imm(.shl, .i64, y, o * 8);
-                    r = if (r == none) y else try b.bin(.@"or", .i64, r, y);
+                    if (fl.isCut(k) and fl.n != 1) y = try b.imm(.@"and", it, y, ones(8 * fl.bytes(k)));
+                    y = try b.resize(y, it, false, w);
+                    const up = if (b.f.big) (if (ps.left) w.size() else b.tySize(ty)) - o - fl.bytes(k) else o;
+                    if (up != 0) y = try b.imm(.shl, w, y, @intCast(up * 8));
+                    r = if (r == none) y else try b.bin(.@"or", w, r, y);
                 }
                 out[0] = r;
                 return;
             }
         }
-        if (ps.n != 0 and @as(ir.Loc, @bitCast(ps.p[0].loc)).kind == .stack) {
+        const last = if (ps.n == 0) 0 else ps.p[ps.n - 1].off + ps.p[ps.n - 1].ty.size();
+        if (ps.n != 0 and @as(ir.Loc, @bitCast(ps.p[0].loc)).kind == .stack and b.flat(ty) == null and last <= b.tySize(ty) and
+            (!b.cg.can.strict or b.multiple(ty) >= ps.p[0].ty.size()))
+        {
             for (ps.p[0..ps.n], out) |p, *o| o.* = try b.load(p.ty, x[0], p.off);
             return;
         }
         // Through memory, where whole registers can be read.
-        const t = try b.slotAddr(try b.slotFor(std.mem.alignForward(u64, b.tySize(ty), 8), b.tyAlign(ty).max(.@"8")));
+        const t = try b.fresh(std.mem.alignForward(u64, b.tySize(ty), 8), b.tyAlign(ty).max(.@"8"));
         try b.write(ty, t, 0, x, false);
         for (ps.p[0..ps.n], out) |p, *o| o.* = try b.load(p.ty, t, p.off);
     }
     fn join(b: *Build, ty: Type, vs: []const V, ps: *const Pieces) Error![]const V {
         const fl = b.flat(ty);
         if (fl) |g| {
+            if (b.boxed(&g, ps)) {
+                var bits: [Flat.max]V = undefined;
+                for (vs, ps.p[0..ps.n], g.ty[0..g.n], bits[0..g.n]) |v, p, t, *o| o.* = if (p.ty == t)
+                    v
+                else if (p.ty == .f32) f16: {
+                    const w = try b.conv(.bitcast, .i32, .f32, v);
+                    break :f16 try b.conv(.trunc, t, .i32, if (b.cg.arch == .s390x) try b.imm(.shr, .i32, w, 16) else w);
+                }
+                else
+                    try b.conv(.trunc, t, p.ty, v);
+                return b.keep(bits[0..g.n]);
+            }
             const direct = g.n == ps.n and for (ps.p[0..ps.n], g.off[0..g.n], g.ty[0..g.n]) |p, o, t| {
                 if (p.off != o or p.ty.isSse() != t.isSse() or (t.isSse() and p.ty != t)) break false;
             } else true;
             var r: [Flat.max]V = undefined;
             if (direct) {
-                for (vs, ps.p[0..ps.n], g.ty[0..g.n], r[0..g.n]) |v, p, t, *o| o.* = if (p.ty == t) v else try b.conv(.trunc, t, p.ty, v);
+                for (vs, ps.p[0..ps.n], g.ty[0..g.n], r[0..g.n], 0..) |v, p, t, *o, k| o.* = if (p.ty == t)
+                    v
+                else if (ps.left)
+                    try b.conv(.trunc, t, p.ty, try b.imm(.shr, p.ty, v, p.ty.bits() - t.bits()))
+                else if (g.isCut(k))
+                    try b.resize(v, p.ty, g.isSigned(k), t)
+                else
+                    try b.conv(.trunc, t, p.ty, v);
                 return b.keep(r[0..g.n]);
             }
-            if (ps.n == 1 and ps.p[0].ty == .i64) {
-                for (g.off[0..g.n], g.ty[0..g.n], r[0..g.n]) |o, t, *d| {
+            if (ps.n == 1 and b.oneWord(ty, ps)) {
+                const w = ps.p[0].ty;
+                for (g.off[0..g.n], g.ty[0..g.n], r[0..g.n], 0..) |o, t, *d, k| {
                     const it = Ty.int(t.size());
-                    const y = if (o != 0) try b.imm(.shr, .i64, vs[0], o * 8) else vs[0];
-                    d.* = try b.resize(y, .i64, false, it);
+                    const up = if (b.f.big) (if (ps.left) w.size() else b.tySize(ty)) - o - g.bytes(k) else o;
+                    const y = if (up != 0) try b.imm(.shr, w, vs[0], @intCast(up * 8)) else vs[0];
+                    d.* = try b.resize(y, w, false, it);
+                    if (g.isCut(k)) d.* = try b.wrap(d.*, it, .{ .bits = 8 * g.bytes(k), .signed = g.isSigned(k) });
                     if (t.isSse()) d.* = try b.conv(.bitcast, t, it, d.*);
                 }
                 return b.keep(r[0..g.n]);
             }
         }
-        const t = try b.slotAddr(try b.slotFor(std.mem.alignForward(u64, b.tySize(ty), 8), b.tyAlign(ty).max(.@"8")));
+        const t = try b.fresh(std.mem.alignForward(u64, b.tySize(ty), 8), b.tyAlign(ty).max(.@"8"));
         for (vs, ps.p[0..ps.n]) |v, p| try b.store(p.ty, t, p.off, v);
         if (fl == null) return b.keep(&.{t});
         return b.read(ty, t, 0, false);
@@ -1008,10 +1750,7 @@ pub const Build = struct {
     fn emitCall(b: *Build, cc: std.lang.CallingConvention.Tag, sym: u32, reg: V, vals: []const V, locs: []const u32, stack: u32, ret: []const Piece) Error![2]V {
         const n: u32 = @intCast(vals.len);
         const at = try b.f.newExtra(ir.Call.words + 2 * n);
-        const c = switch (b.cg.arch) {
-            .x86_64 => X86.clobbers(cc),
-            .aarch64 => Arm.clobbers(),
-        };
+        const c = b.clobbersOf(cc);
         const rty: Ty = if (ret.len == 0) .void else ret[0].ty;
         const v = try b.add(.{ .op = .call, .ty = rty, .a = reg, .aux = sym, .info = at });
         b.f.call(v).* = .{
@@ -1030,31 +1769,99 @@ pub const Build = struct {
         const second = if (ret.len > 1) try b.add(.{ .op = .callres, .ty = ret[1].ty, .a = v }) else none;
         return .{ v, second };
     }
+    fn libraryPlaces(b: *Build, locs: []u32) Library {
+        return switch (b.cg.arch) {
+            .x86_64 => |x| x.library(locs),
+            .aarch64 => Arm.library(locs),
+            .riscv64 => Riscv.library(b.cg.target, locs),
+            .arm => Arm32.library(locs),
+            .x86 => X86_32.library(b.cg.target, locs),
+            .m68k => M68k.library(b.cg.target, locs),
+            .bpf => Bpf.library(locs),
+            .loongarch64 => Loong.library(locs),
+            .s390x => Z.library(locs),
+            .mips => |x| x.library(locs),
+            .ppc => Ppc.library(b.cg.target, locs),
+            .sparc64 => Sparc.library(b.cg.target, locs),
+            .avr => Avr.library(locs),
+            .wasm => Wasm.library(locs),
+        };
+    }
+    fn clobbersOf(b: *Build, cc: std.lang.CallingConvention.Tag) Clobbers {
+        return switch (b.cg.arch) {
+            .x86_64 => X86.clobbers(cc),
+            .aarch64 => Arm.clobbers(),
+            inline .riscv64, .loongarch64, .s390x, .mips, .ppc, .sparc64, .avr => |x| x.clobbers(),
+            // Nothing is in registers.
+            .wasm => .{ .gp = 0, .sse = 0 },
+            .arm => Arm32.clobbers(),
+            .x86 => X86_32.clobbers(),
+            .m68k => |x| x.clobbers(cc),
+            .bpf => Bpf.clobbers(),
+        };
+    }
     fn libcall(b: *Build, name: []const u8, vals: []const V) Error!V {
+        if (b.cg.arch == .wasm) for ([_][]const u8{ "memcpy", "memmove", "memset" }, [_]ir.Op{ .memcpy, .memmove, .memset }) |x, op| {
+            // An instruction, or the generator calls the function itself.
+            if (!std.mem.eql(u8, name, x)) continue;
+            const y = if (op == .memset) try b.resize(vals[1], .i32, false, .i8) else vals[1];
+            _ = try b.add(.{ .op = op, .a = vals[0], .b = y, .c = vals[2] });
+            return vals[0];
+        };
         return (try b.libcall2(name, vals, false))[0];
     }
     fn libcall2(b: *Build, name: []const u8, vals: []const V, two: bool) Error![2]V {
-        const s = try b.symbol(.{ .name = name }, 0);
-        const id = b.f.insts[s].aux;
-        b.f.remove(s);
+        const id = try b.number(.{ .name = name });
         b.call_align = @max(b.call_align, 16);
         var locs: [4]u32 = undefined;
-        const c = switch (b.cg.arch) {
-            .x86_64 => |x| x.library(locs[0..vals.len]),
-            .aarch64 => Arm.library(locs[0..vals.len]),
-        };
-        const ret = [2]Piece{ .{ .loc = ir.Loc.gp(0), .off = 0, .ty = .i64 }, .{ .loc = ir.Loc.gp(c.second), .off = 8, .ty = .i64 } };
+        const c = b.libraryPlaces(locs[0..vals.len]);
+        const ret = [2]Piece{ .{ .loc = ir.Loc.gp(c.first), .off = 0, .ty = b.ptr }, .{ .loc = ir.Loc.gp(c.second), .off = 8, .ty = b.ptr } };
         return b.emitCall(c.cc, id, none, vals, locs[0..vals.len], c.stack, ret[0..if (two) 2 else 1]);
+    }
+
+    /// C's int.
+    fn cInt(b: *Build) Ty {
+        return if (b.ptr == .i16) .i16 else .i32;
     }
 
     fn threadLocal(b: *Build, nav: InternPool.Nav.Index) Error!V {
         const s = try b.symbol(.{ .tls = nav }, 0);
-        if (b.cg.arch == .aarch64) {
-            if (!@import("aarch64.sig").hasLocalExecTls(b.cg.target) or
-                b.cg.pt.zcu.intern_pool.getNav(nav).getExtern(&b.cg.pt.zcu.intern_pool) != null)
+        if (b.cg.arch != .x86_64) {
+            // The processor adds what it needs to the symbol.
+            if (b.cg.arch == .aarch64 and (!@import("aarch64.sig").hasLocalExecTls(b.cg.target) or
+                b.cg.pt.zcu.intern_pool.getNav(nav).getExtern(&b.cg.pt.zcu.intern_pool) != null))
                 return no("thread-local variable");
+            if ((b.cg.arch == .riscv64 and Riscv.threadPair(b.cg.pt.zcu)) or
+                (b.cg.arch == .mips and Mips.threadPair(b.cg.pt.zcu)) or
+                (b.cg.arch == .arm and Arm32.hasThreadPointer(b.cg.target) and Arm32.threadPair(b.cg.pt.zcu)))
+            {
+                // The symbol is the pair of module and distance that C's function wants.
+                return b.libcall("__tls_get_addr", &.{s});
+            }
+            if (b.cg.arch == .arm and !Arm32.hasThreadPointer(b.cg.target)) return no("thread-local variable");
+            if (b.cg.arch == .m68k) {
+                // Two functions of C's library that give back an address, in a0.
+                const both = M68k.threadLocal(b.cg.pt.zcu, nav) == .thread_pair;
+                const id = try b.number(.{ .name = if (both) "__tls_get_addr" else "__m68k_read_tp" });
+                var locs: [1]u32 = undefined;
+                const c = M68k.library(b.cg.target, &locs);
+                const n = @intFromBool(both);
+                const p = (try b.emitCall(c.cc, id, none, (&[1]V{s})[0..n], locs[0..n], if (both) c.stack else 0, &.{.{ .loc = ir.Loc.gp(8), .off = 0, .ty = b.ptr }}))[0];
+                return if (both) p else b.bin(.add, b.ptr, p, s);
+            }
+            if (b.cg.arch == .x86) {
+                const how = X86_32.threadLocal(b.cg.target, b.cg.pt.zcu, nav) orelse return no("thread-local variable");
+                if (how == .tls_gd) {
+                    // A call of C's function, with its own registers.
+                    const id = b.f.insts[s].aux;
+                    b.f.remove(s);
+                    b.call_align = @max(b.call_align, 16);
+                    return (try b.emitCall(.x86_sysv, id, none, &.{}, &.{}, 0, &.{.{ .loc = ir.Loc.gp(0), .off = 0, .ty = b.ptr }}))[0];
+                }
+            }
             return s;
         }
+        if (b.cg.arch == .bpf) return no("thread-local variable");
         // The linker finds the variable with rax and rdi, or by a call of the system's convention.
         const id = b.f.insts[s].aux;
         b.f.remove(s);
@@ -1069,36 +1876,117 @@ pub const Build = struct {
     }
     fn tagName(b: *Build, i: Air.Inst.Index, ref: Air.Inst.Ref) Error!void {
         const ty = b.cg.typeOf(ref);
+        if (b.wide(ty) or b.big(ty)) return b.wideTagName(i, ref);
         const t = try b.one(ty);
+        if (b.cg.arch == .wasm) {
+            // The function gives the number of the name in a table of slices.
+            const w: Ty = if (t.size() > 4) .i64 else .i32;
+            const v = try b.resize(try b.get1(ref), t, b.num(ty).signed, w);
+            const names = try b.symbol(.{ .lazy_code = ty.toIntern() }, 0);
+            const n = (try b.emitCall(.auto, b.f.insts[names].aux, none, &.{v}, &.{ir.Loc.gp(0)}, 0, &.{.{ .loc = ir.Loc.gp(0), .off = 0, .ty = .i32 }}))[0];
+            return b.set(i, &try b.sliceAt(names, try b.resize(n, .i32, false, b.ptr)));
+        }
         const x = try b.resize(try b.get1(ref), t, b.num(ty).signed, .i64);
         const s = try b.symbol(.{ .lazy_code = ty.toIntern() }, 0);
         const id = b.f.insts[s].aux;
         b.f.remove(s);
         b.call_align = @max(b.call_align, 16);
-        if (b.cg.arch != .x86_64) return no("tag name");
+        if (b.cg.arch == .x86) {
+            const at = X86_32.name_places;
+            return b.set(i, &try b.emitCall(.auto, id, none, &.{x}, &.{at.in}, at.stack, &.{
+                .{ .loc = at.ptr, .off = 0, .ty = b.ptr },
+                .{ .loc = at.len, .off = b.ptr.size(), .ty = b.ptr },
+            }));
+        }
+        if (b.cg.arch == .arm) {
+            const at = Arm32.name_places;
+            return b.set(i, &try b.emitCall(.auto, id, none, &.{x}, &.{at.in}, 0, &.{
+                .{ .loc = at.ptr, .off = 0, .ty = b.ptr },
+                .{ .loc = at.len, .off = b.ptr.size(), .ty = b.ptr },
+            }));
+        }
         var locs: [1]u32 = undefined;
-        const out = X86.nameRegs(&locs);
+        const out = switch (b.cg.arch) {
+            .x86_64 => X86.nameRegs(&locs),
+            .riscv64 => Riscv.nameRegs(&locs),
+            .loongarch64 => Loong.nameRegs(&locs),
+            .s390x => Z.nameRegs(&locs),
+            .mips => Mips.nameRegs(&locs),
+            .ppc => Ppc.nameRegs(&locs),
+            .sparc64 => Sparc.nameRegs(&locs),
+            .avr => Avr.nameRegs(&locs),
+            .m68k => M68k.nameRegs(&locs),
+            else => return no("tag name"),
+        };
         const r = try b.emitCall(.auto, id, none, &.{x}, &locs, 0, &.{
-            .{ .loc = out[0], .off = 0, .ty = .i64 },
-            .{ .loc = out[1], .off = 8, .ty = .i64 },
+            .{ .loc = out[0], .off = 0, .ty = b.ptr },
+            .{ .loc = out[1], .off = b.ptr.size(), .ty = b.ptr },
         });
         try b.set(i, &r);
+    }
+    /// The name of a value of more than 64 bits, which is one of the enum: compared one by one.
+    fn wideTagName(b: *Build, i: Air.Inst.Index, ref: Air.Inst.Ref) Error!void {
+        const pt = b.cg.pt;
+        const zcu = pt.zcu;
+        const ip = &zcu.intern_pool;
+        const ty = b.cg.typeOf(ref);
+        const x = try b.get(ref);
+        const first = b.nleaf;
+        var r: [2]V = .{ none, none };
+        for (0..ty.enumFieldCount(zcu)) |k| {
+            const name = ty.enumFieldName(k, zcu);
+            const len = name.length(ip);
+            const text_ty = try pt.arrayType(.{ .len = len, .sentinel = .zero_u8, .child = .u8_type });
+            const text = try pt.intern(.{ .aggregate = .{
+                .ty = text_ty.toIntern(),
+                .storage = .{ .bytes = name.toString() },
+            } });
+            const at = try b.symbol(.{ .uav = try b.uavOf(.fromInterned(text), text_ty) }, 0);
+            const size = try b.con(b.ptr, len);
+            if (k == 0) {
+                r = .{ at, size };
+                continue;
+            }
+            const same = try b.wideTest(.eq, ty, x, try b.constant(try pt.enumValueFieldIndex(ty, @intCast(k)), ty));
+            b.nleaf = first;
+            r = .{ try b.sel(b.ptr, same, at, r[0]), try b.sel(b.ptr, same, size, r[1]) };
+        }
+        if (r[0] == none) r = .{ try b.con(b.ptr, 0), try b.con(b.ptr, 0) };
+        try b.set(i, &r);
+    }
+    /// Slice number `n` of a table.
+    fn sliceAt(b: *Build, slices: V, n: V) Error![2]V {
+        const size = b.ptr.size();
+        const at = try b.bin(.add, b.ptr, slices, try b.imm(.shl, b.ptr, n, @ctz(2 * size)));
+        return .{ try b.load(b.ptr, at, 0), try b.load(b.ptr, at, size) };
     }
     /// Whether an enum's value is one of those with a name.
     fn named(b: *Build, ref: Air.Inst.Ref) Error!V {
         const zcu = b.cg.pt.zcu;
         const ty = b.cg.typeOf(ref);
-        const t = try b.one(ty);
         const n = ty.enumFieldCount(zcu);
-        if (n == 0 or n > 256) return no("large enum");
-        var xs: [256]i64 = undefined;
-        for (xs[0..n], 0..) |*x, k| x.* = switch (try codegen.lowerValue(b.cg.pt, try b.cg.pt.enumValueFieldIndex(ty, @intCast(k)), b.cg.target)) {
-            .immediate => |y| @bitCast(y),
-            else => return no("enum value"),
+        if (n == 0) return b.con(.i8, 0);
+        if (b.wide(ty) or b.big(ty)) {
+            const v = try b.get(ref);
+            const first = b.nleaf;
+            var any: V = none;
+            for (0..n) |k| {
+                const same = try b.wideTest(.eq, ty, v, try b.constant(try b.cg.pt.enumValueFieldIndex(ty, @intCast(k)), ty));
+                b.nleaf = first;
+                any = if (any == none) same else try b.bin(.@"or", .i8, any, same);
+            }
+            return any;
+        }
+        const t = try b.one(ty);
+        var few: [256]i64 = undefined;
+        const xs = if (n <= few.len) few[0..n] else try b.scratch.take(i64, n);
+        for (xs, 0..) |*x, k| x.* = try b.numberOf(try b.cg.pt.enumValueFieldIndex(ty, @intCast(k)), t);
+        if (!b.num(ty).signed) for (xs) |*x| {
+            x.* = ir.zeroExtend(x.*, t.bits());
         };
         std.mem.sortUnstable(i64, xs[0..n], {}, std.sort.asc(i64));
         const span = @as(u64, @bitCast(xs[n - 1] -% xs[0]));
-        if (span >= 64 and span != n - 1) return no("enum with gaps");
+        if (span >= 64 and span != n - 1) return b.among(t, try b.get1(ref), xs);
         const x = try b.imm(.sub, .i64, try b.resize(try b.get1(ref), t, b.num(ty).signed, .i64), xs[0]);
         if (span == n - 1) return b.cmp(.ule, .i64, x, try b.con(.i64, @bitCast(span)));
         var mask: u64 = 0;
@@ -1107,7 +1995,37 @@ pub const Build = struct {
         return b.bin(.@"and", .i8, try b.cmp(.ule, .i64, x, try b.con(.i64, @bitCast(span))), try b.resize(bit, .i64, false, .i8));
     }
 
-    fn call(b: *Build, at: Air.Inst.Index, alone: bool) Error!void {
+    /// Whether `x` is one of the constants.
+    fn among(b: *Build, t: Ty, x: V, xs: []const i64) Error!V {
+        if (xs.len == 0) return b.con(.i8, 0);
+        const s = try b.f.newSlot(1, 0);
+        const yes = try b.newBlock();
+        const nope = try b.newBlock();
+        const end = try b.newBlock();
+        const cs = try b.scratch.take(Case, xs.len);
+        for (cs, xs) |*c, y| {
+            const n: u64 = @bitCast(ir.zeroExtend(y, t.bits()));
+            c.* = .{ .lo = n, .hi = n, .to = yes };
+        }
+        try b.tree(t, x, runs(cs), nope);
+        for ([_]B{ yes, nope }, [_]i64{ 1, 0 }) |at, r| {
+            b.enter(at);
+            try b.store(.i8, try b.slotAddr(s), 0, try b.con(.i8, r));
+            try b.goto(end);
+        }
+        b.enter(end);
+        return b.load(.i8, try b.slotAddr(s), 0);
+    }
+    fn errorIn(b: *Build, set_ty: Type, ref: Air.Inst.Ref) Error!V {
+        const zcu = b.cg.pt.zcu;
+        const ip = &zcu.intern_pool;
+        const names = set_ty.errorSetNames(zcu).get(ip);
+        const xs = try b.scratch.take(i64, names.len);
+        for (xs, names) |*x, name| x.* = ip.getErrorValueIfExists(name).?;
+        return b.among(try b.one(b.cg.typeOf(ref)), try b.get1(ref), xs);
+    }
+
+    fn call(b: *Build, at: Air.Inst.Index, kind: enum { normal, alone, tail }) Error!void {
         const cg = b.cg;
         const zcu = cg.pt.zcu;
         const ip = &zcu.intern_pool;
@@ -1115,37 +2033,13 @@ pub const Build = struct {
         const callee_ty = cg.typeOf(c.callee);
         const fn_ty = if (callee_ty.zigTypeTag(zcu) == .pointer) callee_ty.childType(zcu) else callee_ty;
         const info = zcu.typeToFunc(fn_ty).?;
-        if (info.is_var_args) return no("variable arguments");
         if (!speaks(cg, info.cc)) return no("calling convention");
-        var cv: Conv = undefined;
-        try b.convention(info, true, &cv);
-        var vals: [64]V = undefined;
-        var locs: [64]u32 = undefined;
-        var n: usize = 0;
-        const ret_ty: Type = .fromInterned(info.return_type);
-        var ret_mem: V = none;
-        if (cv.ret == .memory) {
-            ret_mem = try b.slotAddr(try b.slotFor(b.tySize(ret_ty), b.tyAlign(ret_ty)));
-            vals[0] = ret_mem;
-            locs[0] = cv.ret.memory.in;
-            n = 1;
-        }
-        for (c.args, 0..) |a, k| {
-            const ty = cg.typeOf(a);
-            if (!ty.hasRuntimeBits(zcu)) continue;
-            const m = &(cv.args[k] orelse return no("argument place"));
-            const ps = &m.pieces;
-            if (n + ps.n > vals.len) return no("many arguments");
-            if (m.by_ref) {
-                const x = try b.get(a);
-                if (info.cc != .auto and b.flat(ty) == null) {
-                    // Another language's function may write to it.
-                    vals[n] = try b.slotAddr(try b.slotFor(b.tySize(ty), b.tyAlign(ty)));
-                    try b.copy(vals[n], 0, x[0], 0, b.tySize(ty));
-                } else vals[n] = try b.inMemory(ty, x);
-            } else try b.split(ty, try b.get(a), ps, vals[n..], m.extend);
-            for (ps.p[0..ps.n], locs[n..][0..ps.n]) |p, *l| l.* = p.loc;
-            n += ps.n;
+        if (c.args.len > max_args) return no("many arguments");
+        var types: [max_args]Type = undefined;
+        var vals: [max_args][]const V = undefined;
+        for (c.args, types[0..c.args.len], vals[0..c.args.len]) |a, *t, *x| {
+            t.* = cg.typeOf(a);
+            x.* = if (t.hasRuntimeBits(zcu)) try b.get(a) else &.{};
         }
         var target: V = none;
         var sym: u32 = none;
@@ -1163,29 +2057,254 @@ pub const Build = struct {
                     .@"extern" => |x| x.owner_nav,
                     else => break :known,
                 };
+                if (cg.arch == .bpf) b.known = nav;
+                // Called as something it is not: only the table of functions takes that, and
+                // compares the types when the program runs.
+                if (cg.arch == .wasm and ip.getNav(nav).resolved.?.type != fn_ty.toIntern()) break :known;
                 const s = try b.symbol(.{ .nav = nav }, 0);
                 sym = b.f.insts[s].aux;
                 b.f.remove(s);
             }
         }
         if (sym == none) target = try b.get1(c.callee);
+        if (cg.arch == .wasm) b.callee = @backingInt(fn_ty.toIntern());
+        if (kind == .tail) b.known = null;
+        if (kind == .tail) return b.jumpTo(info, sym, target, types[0..c.args.len], vals[0..c.args.len]);
+        if (try b.invoke(info, sym, target, types[0..c.args.len], vals[0..c.args.len], kind == .alone)) |r| return b.set(at, r);
+        _ = try b.add(.{ .op = .unreach });
+        b.done = true;
+    }
+
+    /// Ends the function with a jump to another one, in place of a call and a return.
+    fn jumpTo(b: *Build, info: InternPool.Key.FuncType, sym: u32, target: V, types: []const Type, args: []const []const V) Error!void {
+        const zcu = b.cg.pt.zcu;
+        const last = b.cg.tail orelse return no("a call that must be a tail call");
+        if (info.is_var_args or b.va != null) return no("a tail call with variable arguments");
+        if (std.meta.activeTag(info.cc) != std.meta.activeTag(zcu.typeToFunc(b.cg.fn_type).?.cc)) return no("a tail call of another convention");
+        var cv: Conv = undefined;
+        try b.convention(info, &.{}, true, &cv);
+        // 32-bit x86: a call's address may stand behind the arguments; a jump's does not.
+        const room: u32 = if (b.cg.arch == .x86) 4 else 0;
+        if (cv.stack > b.stack_in + room) return no("a tail call with more arguments on the stack than its caller got");
+        var out: [160]V = undefined;
+        var locs: [160]u32 = undefined;
+        var n: usize = 0;
+        // What a register of its own brings back is there already.
+        if (cv.ret == .memory and !cv.ret.memory.own) {
+            if (b.ret_ptr == none) return no("the result of a tail call");
+            out[0] = b.ret_ptr;
+            locs[0] = cv.ret.memory.in;
+            n = 1;
+        }
+        for (types, args, 0..) |ty, x, k| {
+            if (!ty.hasRuntimeBits(zcu)) continue;
+            const m = &(cv.args[k] orelse return no("argument place"));
+            const ps = &m.pieces;
+            if (n + ps.n + 2 > out.len) return no("many arguments");
+            if (m.by_ref) {
+                // This function's memory is gone by then; what it got itself is still there.
+                if (b.flat(ty) != null or b.f.insts[x[0]].op != .param) return no("an argument of a tail call in its caller's memory");
+                out[n] = x[0];
+            } else try b.split(ty, x, ps, out[n..], m.extend);
+            for (ps.p[0..ps.n], locs[n..][0..ps.n]) |p, *l| l.* = p.loc;
+            n += ps.n;
+        }
+        // In a register that calls keep it is there already.
+        if (cv.trace) |x| if (x.back and b.trace != none) {
+            out[n] = b.trace;
+            locs[n] = x.loc;
+            n += 1;
+        };
+        if (sym == none) {
+            out[n] = target;
+            locs[n] = last;
+            n += 1;
+        }
+        try b.checkGuard();
+        const at = try b.f.newExtra(@intCast(1 + 2 * n));
+        b.f.extra[at] = @intCast(n);
+        for (out[0..n], locs[0..n], 0..) |v, l, i| {
+            b.f.extra[at + 1 + 2 * i] = v;
+            b.f.extra[at + 2 + 2 * i] = l;
+        }
+        _ = try b.add(.{ .op = .ret, .aux = at, .info = if (sym == none) b.callee else sym, .imm = if (sym == none) 2 else 1 });
+        b.done = true;
+    }
+
+    /// Calls a function of type `info`, whose arguments are `vals` in the form of `get`. The
+    /// result in the same form, or null when it does not return.
+    fn invoke(b: *Build, info: InternPool.Key.FuncType, sym: u32, target: V, types: []const Type, args: []const []const V, alone: bool) Error!?[]const V {
+        const zcu = b.cg.pt.zcu;
+        const named_args = info.param_types.len;
+        var cv: Conv = undefined;
+        try b.convention(info, if (info.is_var_args) types[named_args..] else &.{}, true, &cv);
+        var vals: [160]V = undefined;
+        var locs: [160]u32 = undefined;
+        var n: usize = 0;
+        const ret_ty: Type = .fromInterned(info.return_type);
+        var ret_mem: V = none;
+        if (cv.ret == .memory) {
+            ret_mem = try b.fresh(b.tySize(ret_ty), b.tyAlign(ret_ty));
+            vals[0] = ret_mem;
+            locs[0] = cv.ret.memory.in;
+            n = 1;
+        }
+        for (types, args, 0..) |ty, x, k| {
+            if (!ty.hasRuntimeBits(zcu)) continue;
+            const m = &(cv.args[k] orelse return no("argument place"));
+            const ps = &m.pieces;
+            if (n + ps.n > vals.len) return no("many arguments");
+            if (m.by_ref) {
+                if (info.cc != .auto and b.flat(ty) == null) {
+                    // Another language's function may write to it.
+                    vals[n] = try b.fresh(b.tySize(ty), b.tyAlign(ty));
+                    try b.copy(vals[n], 0, x[0], 0, b.tySize(ty), b.multiple(ty));
+                } else vals[n] = try b.inMemory(ty, x);
+            } else try b.split(ty, x, ps, vals[n..], m.extend);
+            for (ps.p[0..ps.n], locs[n..][0..ps.n]) |p, *l| l.* = p.loc;
+            n += ps.n;
+        }
+        if (b.known) |nav| {
+            b.known = null;
+            try Bpf.system(b, nav, info, &cv, vals[0..n]);
+        }
+        if (cv.va) |x| if (x.area != none) {
+            const at = if (cv.stack == 0) try b.con(b.ptr, 0) else try b.fresh(cv.stack, .@"16");
+            var k: usize = 0;
+            for (0..n) |j| {
+                const l: ir.Loc = @bitCast(locs[j]);
+                if (l.kind == .stack) {
+                    try b.store(b.f.typeOf(vals[j]), at, l.n, vals[j]);
+                    continue;
+                }
+                vals[k] = vals[j];
+                locs[k] = locs[j];
+                k += 1;
+            }
+            if (k == vals.len) return no("many arguments");
+            vals[k] = at;
+            locs[k] = x.area;
+            n = k + 1;
+            cv.stack = 0;
+        };
+        if (cv.told) |x| {
+            if (n == vals.len) return no("many arguments");
+            vals[n] = try b.con(.i64, x.n);
+            locs[n] = x.loc;
+            n += 1;
+        }
+        const trace: ?Trace = if (b.trace != none) cv.trace else null;
+        if (trace) |x| {
+            if (n == vals.len) return no("many arguments");
+            vals[n] = b.trace;
+            locs[n] = x.loc;
+            n += 1;
+        }
         b.call_align = @max(b.call_align, cv.stack_align);
         const rp: Pieces = if (ret_mem != none) .{} else cv.ret.value.pieces;
         if (rp.n > 2) return no("return place");
         const r = try b.emitCall(info.cc, sym, target, vals[0..n], locs[0..n], cv.stack, rp.p[0..rp.n]);
+        if (cv.pop != 0) b.f.call(r[0]).pop = cv.pop;
+        if (sym == none and b.callee != none) b.f.call(r[0]).gp_clobber = b.callee;
+        if (trace) |x| b.f.call(r[0]).gp_clobber |= @as(u32, 1) << @intCast(@as(ir.Loc, @bitCast(x.loc)).n);
         // Tells the inliner to leave it.
         if (alone or ret_ty.isNoReturn(zcu)) b.f.call(r[0]).noreturn_ = 1;
-        if (ret_ty.isNoReturn(zcu)) {
-            _ = try b.add(.{ .op = .unreach });
-            b.done = true;
-            return;
-        }
+        if (ret_ty.isNoReturn(zcu)) return null;
         if (ret_mem != none) {
-            if (b.flat(ret_ty) == null) return b.set(at, &.{ret_mem});
-            return b.set(at, try b.read(ret_ty, ret_mem, 0, false));
+            if (b.flat(ret_ty) == null) return try b.keep(&.{ret_mem});
+            return try b.read(ret_ty, ret_mem, 0, false);
         }
-        if (!ret_ty.hasRuntimeBits(zcu)) return b.set(at, &.{});
-        try b.set(at, try b.join(ret_ty, r[0..rp.n], &rp));
+        if (!ret_ty.hasRuntimeBits(zcu)) return @as([]const V, &.{});
+        return try b.join(ret_ty, r[0..rp.n], &rp);
+    }
+    /// A function of the library by its types, called as the system's C functions are.
+    fn library(b: *Build, name: []const u8, cc: std.lang.CallingConvention, ret: Type, types: []const Type, args: []const []const V) Error![]const V {
+        const pt = b.cg.pt;
+        if (!speaks(b.cg, cc)) return no("calling convention of the library");
+        var ps: [8]InternPool.Index = undefined;
+        for (types, ps[0..types.len]) |t, *p| p.* = t.toIntern();
+        const ty = try pt.funcType(.{ .param_types = ps[0..types.len], .return_type = ret.toIntern(), .cc = cc });
+        const s = try b.symbol(.{ .name = name }, 0);
+        const id = b.f.insts[s].aux;
+        b.f.remove(s);
+        b.of_library = true;
+        defer b.of_library = false;
+        return (try b.invoke(pt.zcu.typeToFunc(ty).?, id, none, types, args, false)).?;
+    }
+    /// One of the functions `Air.Legalize` knows.
+    fn runtime(b: *Build, func: Air.CompilerRtFunc, types: []const Type, args: []const []const V) Error![]const V {
+        const target = b.cg.target;
+        var ts: [4]Type = undefined;
+        var one_: [4][1]V = undefined;
+        var xs: [4][]const V = undefined;
+        for (types, args, ts[0..types.len], one_[0..types.len], xs[0..types.len]) |ty, x, *t, *o, *y| {
+            t.* = b.plainBits(ty);
+            y.* = x;
+            if (t.toIntern() != ty.toIntern() and b.cg.can.float and x.len == 1 and !b.oddFloat(ty)) {
+                const from = try b.one(ty);
+                o[0] = try b.conv(.bitcast, Ty.int(from.size()), from, x[0]);
+                y.* = o;
+            }
+        }
+        if (b.cg.arch == .avr and @backingInt(func) >= @backingInt(Air.CompilerRtFunc.__eqhf2) and @backingInt(func) <= @backingInt(Air.CompilerRtFunc.__getf2)) {
+            // A comparison gives back 8 bits there, as avr-gcc's library does.
+            const r = try b.library(func.name(target), func.@"callconv"(target), .i8, ts[0..types.len], xs[0..types.len]);
+            return b.keep(&.{try b.resize(r[0], .i8, true, .i32)});
+        }
+        const ret = func.returnType();
+        const plain = b.plainBits(ret);
+        const r = try b.library(libraryName(func, target), func.@"callconv"(target), plain, ts[0..types.len], xs[0..types.len]);
+        if (plain.toIntern() == ret.toIntern() or b.oddFloat(ret)) return r;
+        const to = try b.one(ret);
+        return b.keep(&.{try b.conv(.bitcast, to, Ty.int(to.size()), r[0])});
+    }
+    /// On PowerPC, `tf` is the older pair of f64: the functions for f128 have `kf` in its place.
+    fn libraryName(func: Air.CompilerRtFunc, target: *const std.Target) []const u8 {
+        if (!target.cpu.arch.isPowerpc()) return func.name(target);
+        @setEvalBranchQuota(100_000);
+        switch (func) {
+            inline else => |f| {
+                const n = @tagName(f);
+                const at = comptime if (std.mem.startsWith(u8, n, "__")) std.mem.indexOf(u8, n, "tf") else null;
+                return comptime if (at) |k| n[0..k] ++ "kf" ++ n[k + 2 ..] else n;
+            },
+        }
+    }
+    /// The type the library's functions have for a float that C has no type for.
+    fn plainBits(b: *Build, ty: Type) Type {
+        if (!ty.isRuntimeFloat()) return ty;
+        const n = ty.floatBits(b.cg.target);
+        const soft = std.sig.target.compilerRtFloatAbi(b.cg.target, n) == .soft;
+        // ARM64 Windows and macOS: a structure of two integers. An integer goes the same way there.
+        if (n == 128 and soft and b.cg.arch == .aarch64) return .u128;
+        if (n == 80 or n == 128 or !soft) return ty;
+        return switch (n) {
+            16 => .u16,
+            32 => .u32,
+            else => .u64,
+        };
+    }
+    const Limb = union(enum) { p: V, u32: V, u64: V, size: V, n: u32 };
+    /// One of compiler_rt's functions for integers in memory: addresses and small numbers.
+    fn limbs(b: *Build, name: []const u8, ret: Type, args: []const Limb) Error![]const V {
+        var types: [8]Type = undefined;
+        var vals: [8][1]V = undefined;
+        var list: [8][]const V = undefined;
+        for (args, types[0..args.len], vals[0..args.len], list[0..args.len]) |a, *t, *v, *l| {
+            t.* = switch (a) {
+                .p => .ptr_usize,
+                .size => .usize,
+                .u32, .n => .u32,
+                .u64 => .u64,
+            };
+            v[0] = switch (a) {
+                .p, .u32, .u64, .size => |x| x,
+                .n => |x| try b.con(.i32, @as(i32, @bitCast(x))),
+            };
+            l.* = v;
+        }
+        const cc = b.cg.target.cCallingConvention() orelse return no("calling convention of the library");
+        return b.library(name, cc, ret, types[0..args.len], list[0..args.len]);
     }
 
     fn finish(b: *Build, ty: Type, x: []const V, from: V) Error!void {
@@ -1196,7 +2315,7 @@ pub const Build = struct {
             .memory => |m| {
                 if (from == none) try b.write(ty, b.ret_ptr, 0, x, false);
                 out[0] = b.ret_ptr;
-                if (m.out != none) try ps.add(m.out, 0, .i64);
+                if (m.out != none) try ps.add(m.out, 0, b.ptr);
             },
             .value => |*m| {
                 ps = m.pieces;
@@ -1204,6 +2323,12 @@ pub const Build = struct {
                 try b.split(ty, y, &ps, &out, m.extend);
             },
         };
+        if (b.trace_back != none and b.trace != none) {
+            if (ps.n == out.len) return no("return place");
+            out[ps.n] = b.trace;
+            try ps.add(b.trace_back, 0, b.ptr);
+        }
+        try b.checkGuard();
         const at = try b.f.newExtra(@intCast(1 + 2 * ps.n));
         b.f.extra[at] = @intCast(ps.n);
         for (out[0..ps.n], ps.p[0..ps.n], 0..) |v, p, i| {
@@ -1214,15 +2339,162 @@ pub const Build = struct {
         b.done = true;
     }
 
+    // Guards, counters and announcements.
+
+    /// `-fstack-protector`: a value between the variables and the return address.
+    fn setGuard(b: *Build) Error!void {
+        const size = b.ptr.size();
+        const s = try b.f.newSlot(size, @intCast(@ctz(size)));
+        b.f.slots[s].keep = true;
+        b.f.slots[s].top = true;
+        const x = try b.guardValue();
+        _ = try b.add(.{ .op = .store, .ty = b.ptr, .a = try b.slotAddr(s), .c = x, .flags = .{ .@"volatile" = true } });
+        b.guard = s;
+    }
+    fn guardValue(b: *Build) Error!V {
+        const own = b.cg.arch == .x86_64 or b.cg.arch == .aarch64;
+        switch (stack_protector.guard(b.cg.target)) {
+            .thread => if (!own and b.cg.arch != .x86) return no("a guard value"),
+            .symbol => |name| if (!own) {
+                const p = try b.symbol(.{ .name = name }, 0);
+                return b.add(.{ .op = .load, .ty = b.ptr, .a = p, .flags = .{ .@"volatile" = true } });
+            },
+        }
+        // Its instructions keep the value in no other register.
+        const to = ir.Loc.gp(0);
+        const v = (try b.emitCall(.auto, try b.number(.guard), none, &.{}, &.{}, 0, &.{.{ .loc = to, .off = 0, .ty = b.ptr }}))[0];
+        b.f.call(v).gp_clobber = 1;
+        b.f.call(v).sse_clobber = 0;
+        return v;
+    }
+    /// In front of every return.
+    fn checkGuard(b: *Build) Error!void {
+        if (b.guard == none) return;
+        const p = try b.slotAddr(b.guard);
+        const was = try b.add(.{ .op = .load, .ty = b.ptr, .a = p, .flags = .{ .@"volatile" = true } });
+        const bad = try b.newBlock();
+        const good = try b.newBlock();
+        try b.branch(try b.cmp(.ne, b.ptr, was, try b.guardValue()), bad, good, 1);
+        b.enter(bad);
+        const failure = stack_protector.failure(b.cg.target);
+        const cc = b.cg.target.cCallingConvention() orelse return no("calling convention of the library");
+        switch (failure.argument) {
+            .none => _ = try b.library(failure.name, cc, .void, &.{}, &.{}),
+            .value => _ = try b.library(failure.name, cc, .void, &.{.usize}, &.{&.{was}}),
+            .text => {
+                // An empty string.
+                const text = try b.fresh(8, .@"8");
+                try b.store(b.ptr, text, 0, try b.con(b.ptr, 0));
+                _ = try b.library(failure.name, cc, .void, &.{.ptr_usize}, &.{&.{text}});
+            },
+        }
+        _ = try b.add(.{ .op = .unreach });
+        b.enter(good);
+    }
+
+    /// `-ffuzz`: counts that this place has been reached.
+    fn point(b: *Build) Error!void {
+        if (!b.counts) return;
+        const v = (try b.emitCall(.auto, try b.number(.count), none, &.{}, &.{}, 0, &.{}))[0];
+        b.f.call(v).gp_clobber = 0;
+        b.f.call(v).sse_clobber = 0;
+    }
+
+    /// The functions of ThreadSanitizer's library that `opt.sanitize` calls.
+    fn threadLibrary(b: *Build) Error!*const ir.Threads {
+        const t = &(try b.scratch.take(ir.Threads, 1))[0];
+        var locs: [2]u32 = undefined;
+        const c = b.libraryPlaces(&locs);
+        const k = b.clobbersOf(c.cc);
+        b.call_align = @max(b.call_align, 16);
+        t.* = .{
+            .read = undefined,
+            .write = undefined,
+            .read_range = try b.number(.{ .name = "__tsan_read_range" }),
+            .write_range = try b.number(.{ .name = "__tsan_write_range" }),
+            .entry = try b.number(.{ .name = "__tsan_func_entry" }),
+            .exit = try b.number(.{ .name = "__tsan_func_exit" }),
+            .args = locs,
+            .gp_clobber = k.gp,
+            .sse_clobber = k.sse,
+            .stack = c.stack,
+        };
+        const reads = [_][]const u8{ "__tsan_read1", "__tsan_unaligned_read2", "__tsan_unaligned_read4", "__tsan_unaligned_read8", "__tsan_unaligned_read16" };
+        const writes = [_][]const u8{ "__tsan_write1", "__tsan_unaligned_write2", "__tsan_unaligned_write4", "__tsan_unaligned_write8", "__tsan_unaligned_write16" };
+        for (reads, &t.read) |name, *x| x.* = try b.number(.{ .name = name });
+        for (writes, &t.write) |name, *x| x.* = try b.number(.{ .name = name });
+        return t;
+    }
+    const Watched = enum { load, store, exchange, fetch_add, fetch_and, fetch_or, fetch_xor, fetch_nand, compare_exchange_val };
+    /// An atomic operation of `size` bytes at `p`, done by that library.
+    fn atomWatched(b: *Build, what: Watched, size: u32, p: V, vals: []const []const V, orders: []const std.lang.AtomicOrder) Error![]const V {
+        const ty: Type = switch (size) {
+            1 => .u8,
+            2 => .u16,
+            4 => .u32,
+            8 => .u64,
+            16 => .u128,
+            else => return no("the size of an atomic operation"),
+        };
+        const name: []const u8 = switch (what) {
+            inline else => |w| switch (size) {
+                1 => "__tsan_atomic8_" ++ @tagName(w),
+                2 => "__tsan_atomic16_" ++ @tagName(w),
+                4 => "__tsan_atomic32_" ++ @tagName(w),
+                8 => "__tsan_atomic64_" ++ @tagName(w),
+                else => "__tsan_atomic128_" ++ @tagName(w),
+            },
+        };
+        var types: [5]Type = undefined;
+        var args: [5][]const V = undefined;
+        types[0] = .ptr_usize;
+        args[0] = try b.keep(&.{p});
+        for (vals, 1..) |x, k| {
+            types[k] = ty;
+            args[k] = x;
+        }
+        for (orders, 1 + vals.len..) |x, k| {
+            types[k] = .i32;
+            // The numbers of C.
+            args[k] = try b.keep(&.{try b.con(.i32, switch (x) {
+                .unordered, .monotonic => 0,
+                .acquire => 2,
+                .release => 3,
+                .acq_rel => 4,
+                .seq_cst => 5,
+            })});
+        }
+        const n = 1 + vals.len + orders.len;
+        const cc = b.cg.target.cCallingConvention() orelse return no("calling convention of the library");
+        return b.library(name, cc, if (what == .store) .void else ty, types[0..n], args[0..n]);
+    }
+    /// What an exchange that fails may promise, which is never that others see a store.
+    fn failing(order: std.lang.AtomicOrder) std.lang.AtomicOrder {
+        return switch (order) {
+            .unordered, .monotonic, .release => .monotonic,
+            .acquire, .acq_rel => .acquire,
+            .seq_cst => .seq_cst,
+        };
+    }
+
     fn run(b: *Build) Error!void {
         const cg = b.cg;
         const zcu = cg.pt.zcu;
         b.cur = try b.newBlock();
         const info = zcu.typeToFunc(cg.fn_type).?;
         var cv: Conv = undefined;
-        try b.convention(info, false, &cv);
+        try b.convention(info, &.{}, false, &cv);
         b.ret = cv.ret;
-        if (cv.ret == .memory) b.ret_ptr = try b.add(.{ .op = .param, .ty = .i64, .aux = cv.ret.memory.in });
+        b.pop = cv.pop;
+        b.stack_in = cv.stack;
+        if (cv.ret == .memory and cv.ret.memory.own) {
+            const ret_ty: Type = .fromInterned(info.return_type);
+            b.ret_ptr = try b.slotAddr(try b.slotOf(ret_ty));
+        } else if (cv.ret == .memory) b.ret_ptr = try b.add(.{ .op = .param, .ty = b.ptr, .aux = cv.ret.memory.in });
+        if (cv.trace) |x| {
+            b.trace = try b.add(.{ .op = .param, .ty = b.ptr, .aux = x.loc });
+            if (x.back) b.trace_back = x.loc;
+        }
         // All parameters now, as they arrive: their registers are free afterwards.
         const types = info.param_types.get(&zcu.intern_pool);
         var params: [64]V = undefined;
@@ -1233,6 +2505,8 @@ pub const Build = struct {
             for (ps.p[0..ps.n], params[n..][0..ps.n]) |p, *v| v.* = try b.add(.{ .op = .param, .ty = p.ty, .aux = p.loc });
             n += ps.n;
         };
+        if (info.is_var_args) try b.keepVarArgs(cv.va orelse return no("variable arguments"));
+        if (b.cc != .naked and stack_protector.needed(zcu, cg.mod, cg.air)) try b.setGuard();
         n = 0;
         for (cv.args[0..types.len], types) |*m, pty| if (m.*) |*x| {
             const ty: Type = .fromInterned(pty);
@@ -1243,6 +2517,8 @@ pub const Build = struct {
             else if (b.flat(ty) == null) try b.keep(vs) else try b.read(ty, vs[0], 0, false);
             b.nargs += 1;
         };
+        if (b.vars.len != 0) try b.nameArguments(info);
+        try b.point();
         try b.body(cg.air.getMainBody());
         if (!b.done) _ = try b.add(.{ .op = .unreach });
         // Blocks that nothing ended (no way leads there).
@@ -1252,6 +2528,354 @@ pub const Build = struct {
             b.cur = @intCast(i);
             _ = try b.add(.{ .op = .unreach });
         }
+    }
+
+    // Debug information.
+
+    fn nameArguments(b: *Build, info: InternPool.Key.FuncType) Error!void {
+        const zcu = b.cg.pt.zcu;
+        const ip = &zcu.intern_pool;
+        const func = b.cg.func orelse b.cg.named orelse return;
+        const at = func.zir_body_inst.resolveFull(ip) orelse return;
+        const zir = zcu.fileByIndex(at.file).zir orelse return;
+        const fixed: []const InternPool.Index = if (func.comptime_args.len != 0) func.comptime_args.get(ip) else &.{};
+        var typed: usize = 0;
+        var given: usize = 0;
+        for (zir.getParamBody(at.inst), 0..) |p, k| {
+            const name = switch (zir.getParamName(p) orelse break) {
+                .empty => "",
+                else => |x| zir.nullTerminatedString(x),
+            };
+            if (k < fixed.len and fixed[k] != .none) {
+                try b.addVar(.{ .name = name, .arg = true, .ty = .fromInterned(ip.typeOf(fixed[k])), .at = .{ .known = .fromInterned(fixed[k]) } });
+                continue;
+            }
+            const ty: Type = .fromInterned(info.param_types.get(ip)[typed]);
+            typed += 1;
+            if (try ty.onePossibleValue(b.cg.pt)) |x| {
+                try b.addVar(.{ .name = name, .arg = true, .ty = ty, .at = .{ .known = x } });
+                continue;
+            }
+            if (!ty.hasRuntimeBits(zcu)) continue;
+            if (given == b.nargs) return no("argument place");
+            try b.nameValue(name, true, ty, b.args[given]);
+            given += 1;
+        }
+    }
+    /// A copy that stays, whatever happens to the value.
+    fn nameValue(b: *Build, name: []const u8, arg: bool, ty: Type, x: []const V) Error!void {
+        const slot = try b.slotOf(ty);
+        b.f.slots[slot].keep = true;
+        try b.write(ty, try b.slotAddr(slot), 0, x, false);
+        try b.addVar(.{ .name = name, .arg = arg, .ty = ty, .at = .{ .slot = slot } });
+    }
+    fn nameVar(b: *Build, tag: Air.Inst.Tag, operand: Air.Inst.Ref, text: Air.NullTerminatedString) Error!void {
+        if (b.vars.len == 0 or b.inlined != 0) return;
+        const zcu = b.cg.pt.zcu;
+        const name: []const u8 = text.toSlice(b.cg.air);
+        const arg = tag == .dbg_arg_inline;
+        // A variable has a name; only an argument may lack one.
+        if (name.len == 0 and !arg) return;
+        const oty = b.cg.typeOf(operand);
+        if (tag != .dbg_var_ptr) {
+            if (operand.toInterned()) |x| return b.addVar(.{ .name = name, .arg = arg, .ty = oty, .at = .{ .known = .fromInterned(x) } });
+            if (!oty.hasRuntimeBits(zcu)) return;
+            return b.nameValue(name, arg, oty, try b.get(operand));
+        }
+        const ty = oty.childType(zcu);
+        if (!ty.hasRuntimeBits(zcu)) return;
+        const p = try b.get1(operand);
+        const d = &b.f.insts[p];
+        if (d.op == .slot and d.imm == 0) {
+            b.f.slots[d.aux].keep = true;
+            return b.addVar(.{ .name = name, .arg = false, .ty = ty, .at = .{ .slot = d.aux } });
+        }
+        const slot = try b.slotFor(b.ptr.size(), .fromByteUnits(b.ptr.size()));
+        b.f.slots[slot].keep = true;
+        try b.store(b.ptr, try b.slotAddr(slot), 0, p);
+        try b.addVar(.{ .name = name, .arg = false, .ty = ty, .at = .{ .pointer = slot } });
+    }
+    fn addVar(b: *Build, x: Var) Error!void {
+        if (b.nvar == b.vars.len) return error.NoSpace;
+        b.vars[b.nvar] = x;
+        b.nvar += 1;
+    }
+
+    // Variable arguments.
+
+    /// Stores the registers that may hold some, before anything else needs them.
+    fn keepVarArgs(b: *Build, va: VarArgs) Error!void {
+        b.va = va;
+        if (va.area != none) {
+            b.va_given = try b.add(.{ .op = .param, .ty = b.ptr, .aux = va.area });
+            return;
+        }
+        const kind = b.cg.va_list.?.kind;
+        if (kind == .s390x or (kind == .pointer and va.home != .stack)) return;
+        const w: i64 = b.ptr.size();
+        // Parameters stand together at the start.
+        var gp: [8]V = undefined;
+        var sse: [8]V = undefined;
+        if (va.gp.regs.len > gp.len or va.sse.regs.len > sse.len) return no("variable arguments");
+        for (va.gp.regs[va.gp.used..], gp[va.gp.used..va.gp.regs.len]) |g, *v| v.* = try b.add(.{ .op = .param, .ty = b.ptr, .aux = ir.Loc.gp(g) });
+        if (kind == .pointer) {
+            const at = try b.frame(1);
+            for (gp[va.gp.used..va.gp.regs.len], va.gp.used..) |v, k| try b.store(b.ptr, at, va.stack + w * @as(i64, @intCast(k)), v);
+            return;
+        }
+        if (kind == .powerpc) {
+            // The caller says in a bit of the conditions whether there are floats. Storing what is
+            // none does no harm, and nobody reads it.
+            for (va.sse.regs[va.sse.used..], sse[va.sse.used..va.sse.regs.len]) |g, *v| v.* = try b.add(.{ .op = .param, .ty = .f64, .aux = ir.Loc.sse(g) });
+            b.va_area = try b.f.newSlot(@intCast(4 * va.gp.regs.len + 8 * va.sse.regs.len), 3);
+            const at = try b.slotAddr(b.va_area);
+            for (gp[va.gp.used..va.gp.regs.len], va.gp.used..) |v, k| try b.store(.i32, at, @intCast(4 * k), v);
+            for (sse[va.sse.used..va.sse.regs.len], va.sse.used..) |v, k| try b.store(.f64, at, @intCast(4 * va.gp.regs.len + 8 * k), v);
+            return;
+        }
+        for (va.sse.regs[va.sse.used..], sse[va.sse.used..va.sse.regs.len]) |g, *v| v.* = try b.add(.{ .op = .param, .ty = .v2i64, .aux = ir.Loc.sse(g) });
+        // x86-64: the caller says how many vector registers it used at most.
+        const told = if (kind == .x86_64_sysv and va.sse.used < va.sse.regs.len) try b.add(.{ .op = .param, .ty = .i8, .aux = ir.Loc.gp(0) }) else none;
+        const first: i64 = @intCast(8 * va.gp.regs.len);
+        b.va_area = try b.f.newSlot(@intCast(first + 16 * @as(i64, @intCast(va.sse.regs.len))), 4);
+        const at = try b.slotAddr(b.va_area);
+        for (gp[va.gp.used..va.gp.regs.len], va.gp.used..) |v, k| try b.store(b.ptr, at, @intCast(8 * k), v);
+        var end: B = none;
+        if (told != none) {
+            const some = try b.newBlock();
+            end = try b.newBlock();
+            try b.branch(try b.cmp(.ne, .i8, told, try b.con(.i8, 0)), some, end, 0);
+            b.enter(some);
+        }
+        for (sse[va.sse.used..va.sse.regs.len], va.sse.used..) |v, k| try b.store(.v2i64, at, first + @as(i64, @intCast(16 * k)), v);
+        if (end != none) {
+            try b.goto(end);
+            b.enter(end);
+        }
+    }
+    fn frame(b: *Build, what: i64) Error!V {
+        return b.add(.{ .op = .frame, .ty = b.ptr, .imm = what });
+    }
+    fn vaStart(b: *Build, i: Air.Inst.Index, ty: Type) Error!void {
+        const va = b.va orelse return no("variable arguments");
+        const kind = b.cg.va_list.?.kind;
+        const fl = b.flat(ty) orelse return no("list of variable arguments");
+        if (fl.n != @as(usize, switch (kind) {
+            .pointer => 1,
+            .x86_64_sysv, .s390x => 4,
+            .aapcs64, .powerpc => 5,
+        })) return no("list of variable arguments");
+        if (b.va_given != none) return b.set(i, &.{b.va_given});
+        const w = b.ptr.size();
+        if (kind == .pointer and va.home == .prologue) {
+            const from = if (va.gp.used < va.gp.regs.len) w * va.gp.used else w * @as(u32, @intCast(va.gp.regs.len)) + va.named;
+            return b.set(i, &.{try b.plus(try b.frame(2), from)});
+        }
+        const stack = try b.plus(try b.frame(1), va.stack + va.named);
+        if (kind == .pointer) return b.set(i, &.{stack});
+        if (kind == .s390x) return b.set(i, &.{ try b.con(.i64, va.gp.used), try b.con(.i64, va.sse.used), stack, try b.frame(2) });
+        const gp: i64 = @intCast(8 * va.gp.regs.len);
+        const sse: i64 = @intCast(16 * va.sse.regs.len);
+        const at = try b.slotAddr(b.va_area);
+        if (kind == .powerpc) return b.set(i, &.{
+            try b.con(.i8, va.gp.used),
+            try b.con(.i8, va.sse.used),
+            try b.con(.i16, 0),
+            stack,
+            at,
+        });
+        if (kind == .x86_64_sysv) return b.set(i, &.{
+            try b.con(.i32, 8 * va.gp.used),
+            try b.con(.i32, gp + 16 * va.sse.used),
+            stack,
+            at,
+        });
+        try b.set(i, &.{
+            stack,
+            try b.plus(at, gp),
+            try b.plus(at, gp + sse),
+            try b.con(.i32, 8 * @as(i64, va.gp.used) - gp),
+            try b.con(.i32, 16 * @as(i64, va.sse.used) - sse),
+        });
+    }
+    /// The next `size` bytes of the arguments on the stack; their address is in memory at `off`.
+    fn nextOnStack(b: *Build, list: V, off: i64, size: u64, al: u64) Error!V {
+        // AVR's stack knows no alignment.
+        const w: u32 = switch (b.cg.arch) {
+            .avr => 1,
+            .wasm => 4,
+            else => b.ptr.size(),
+        };
+        const n: i64 = @intCast(@min(al, b.cg.va_list.?.max_align));
+        var p = try b.load(b.ptr, list, off);
+        if (n > w) p = try b.imm(.@"and", b.ptr, try b.imm(.add, b.ptr, p, n - 1), -n);
+        try b.store(b.ptr, list, off, try b.plus(p, @intCast(std.mem.alignForward(u64, size, w))));
+        return p;
+    }
+    /// The next argument of a list, which is `at` in memory.
+    fn vaArg(b: *Build, i: Air.Inst.Index, at: V, ty: Type) Error!void {
+        const pt = b.cg.pt;
+        const zcu = pt.zcu;
+        const kind = (b.cg.va_list orelse return no("variable arguments")).kind;
+        if (!ty.hasRuntimeBits(zcu)) return b.set(i, &.{});
+        // C passes a smaller float as a `double`.
+        const short = b.cg.target.cTypeBitSize(.double) == 32;
+        const narrow = ty.isRuntimeFloat() and ty.floatBits(b.cg.target) < @as(u16, if (short) 32 else 64);
+        const pty: Type = if (!narrow) ty else if (short) .f32 else .f64;
+        const cc = b.cg.target.cCallingConvention() orelse return no("variable arguments");
+        if (!speaks(b.cg, cc)) return no("calling convention");
+        // Where it would be if it were the only one.
+        const alone = try pt.funcType(.{ .param_types = &.{}, .return_type = .void_type, .cc = cc, .is_var_args = true });
+        var cv: Conv = undefined;
+        try b.convention(zcu.typeToFunc(alone).?, &.{pty}, true, &cv);
+        const m = &(cv.args[0] orelse return no("argument place"));
+        const w = b.ptr.size();
+        const size = if (m.by_ref) w else b.tySize(pty);
+        const al = if (m.by_ref) w else b.tyAlign(pty).toByteUnits().?;
+        const ps = m.pieces.p[0..m.pieces.n];
+        var gp: u32 = 0;
+        var sse: u32 = 0;
+        var stack = false;
+        for (ps) |p| switch (@as(ir.Loc, @bitCast(p.loc)).kind) {
+            .gp => gp += 1,
+            .sse => {
+                sse += 1;
+                if (p.ty.size() > 16) return no("variable argument in a wide register");
+            },
+            .stack => stack = true,
+        };
+        var p: V = undefined;
+        if (kind == .pointer) {
+            p = try b.nextOnStack(at, 0, size, al);
+        } else if (kind == .s390x) {
+            const float = sse != 0;
+            const s = try b.f.newSlot(8, 3);
+            const in = try b.newBlock();
+            const over = try b.newBlock();
+            const end = try b.newBlock();
+            const used = try b.load(.i64, at, if (float) 8 else 0);
+            try b.branch(try b.cmp(.ult, .i64, used, try b.con(.i64, if (float) 4 else 5)), in, over, 2);
+            b.enter(in);
+            try b.store(.i64, at, if (float) 8 else 0, try b.imm(.add, .i64, used, 1));
+            const there = try b.bin(.add, .i64, try b.load(.i64, at, 24), try b.imm(.shl, .i64, used, 3));
+            // A small float stands at the front of its register.
+            try b.store(.i64, try b.slotAddr(s), 0, try b.plus(there, if (float) 128 else @intCast(16 + 8 - size)));
+            try b.goto(end);
+            b.enter(over);
+            const next = try b.load(.i64, at, 16);
+            try b.store(.i64, at, 16, try b.imm(.add, .i64, next, 8));
+            try b.store(.i64, try b.slotAddr(s), 0, try b.plus(next, @intCast(8 - size)));
+            try b.goto(end);
+            b.enter(end);
+            p = try b.load(.i64, try b.slotAddr(s), 0);
+        } else if (kind == .powerpc) {
+            // An f64 in a register for it, two general registers, or one.
+            const float = sse != 0;
+            const twin = !float and size == 8;
+            const s = try b.f.newSlot(4, 2);
+            const in = try b.newBlock();
+            const over = try b.newBlock();
+            const end = try b.newBlock();
+            const which: i64 = @intFromBool(float);
+            var used = try b.resize(try b.load(.i8, at, which), .i8, false, .i32);
+            if (twin) {
+                used = try b.imm(.@"and", .i32, try b.imm(.add, .i32, used, 1), -2);
+                // Once two did not fit, the last one is not used either.
+                try b.store(.i8, at, which, try b.resize(used, .i32, false, .i8));
+            }
+            try b.branch(try b.cmp(.ult, .i32, used, try b.con(.i32, 8)), in, over, 2);
+            b.enter(in);
+            try b.store(.i8, at, which, try b.resize(try b.imm(.add, .i32, used, if (twin) 2 else 1), .i32, false, .i8));
+            const there = try b.bin(.add, .i32, try b.load(.i32, at, 8), try b.imm(.shl, .i32, used, if (float) 3 else 2));
+            try b.store(.i32, try b.slotAddr(s), 0, if (float) try b.plus(there, 4 * 8) else there);
+            try b.goto(end);
+            b.enter(over);
+            try b.store(.i32, try b.slotAddr(s), 0, try b.nextOnStack(at, 4, size, al));
+            try b.goto(end);
+            b.enter(end);
+            p = try b.load(.i32, try b.slotAddr(s), 0);
+        } else if (stack) {
+            p = try b.nextOnStack(at, if (kind == .aapcs64) 0 else 8, size, al);
+        } else {
+            const s = try b.f.newSlot(8, 3);
+            const in = try b.newBlock();
+            const over = try b.newBlock();
+            const end = try b.newBlock();
+            // Where the registers of either kind are.
+            var g: V = none;
+            var h: V = none;
+            if (kind == .x86_64_sysv) {
+                const go = if (gp != 0) try b.load(.i32, at, 0) else none;
+                const ho = if (sse != 0) try b.load(.i32, at, 4) else none;
+                var fits: V = none;
+                if (gp != 0) fits = try b.cmp(.ule, .i32, go, try b.con(.i32, 6 * 8 - 8 * @as(i64, gp)));
+                if (sse != 0) {
+                    const too = try b.cmp(.ule, .i32, ho, try b.con(.i32, 6 * 8 + 8 * 16 - 16 * @as(i64, sse)));
+                    fits = if (fits == none) too else try b.bin(.@"and", .i8, fits, too);
+                }
+                try b.branch(fits, in, over, 2);
+                b.enter(in);
+                const area = try b.load(b.ptr, at, 16);
+                if (gp != 0) {
+                    g = try b.bin(.add, b.ptr, area, try b.resize(go, .i32, false, b.ptr));
+                    try b.store(.i32, at, 0, try b.imm(.add, .i32, go, 8 * gp));
+                }
+                if (sse != 0) {
+                    h = try b.bin(.add, b.ptr, area, try b.resize(ho, .i32, false, b.ptr));
+                    try b.store(.i32, at, 4, try b.imm(.add, .i32, ho, 16 * sse));
+                }
+            } else {
+                if (gp != 0 and sse != 0) return no("variable argument");
+                const off: i64 = if (sse != 0) 28 else 24;
+                var o = try b.load(.i32, at, off);
+                const try_ = try b.newBlock();
+                const zero = try b.con(.i32, 0);
+                try b.branch(try b.cmp(.slt, .i32, o, zero), try_, over, 2);
+                b.enter(try_);
+                if (gp != 0 and !m.by_ref and al == 16) o = try b.imm(.@"and", .i32, try b.imm(.add, .i32, o, 15), -16);
+                // Once none is left, none ever is: the list says so from here on.
+                const next = try b.imm(.add, .i32, o, if (sse != 0) 16 * sse else 8 * gp);
+                try b.store(.i32, at, off, next);
+                try b.branch(try b.cmp(.sle, .i32, next, zero), in, over, 2);
+                b.enter(in);
+                const q = try b.bin(.add, b.ptr, try b.load(b.ptr, at, if (sse != 0) 16 else 8), try b.resize(o, .i32, true, b.ptr));
+                if (sse != 0) h = q else g = q;
+            }
+            const whole = if (sse == 0) g else if (gp == 0 and sse == 1) h else blk: {
+                // Its pieces are not next to each other there.
+                const t = try b.fresh(std.mem.alignForward(u64, size, 8), b.tyAlign(pty).max(.@"8"));
+                var gn: i64 = 0;
+                var hn: i64 = 0;
+                for (ps) |x| {
+                    const reg = @as(ir.Loc, @bitCast(x.loc)).kind == .gp;
+                    const v = if (reg) try b.load(x.ty, g, gn) else try b.load(x.ty, h, hn);
+                    if (reg) gn += 8 else hn += 16;
+                    try b.store(x.ty, t, x.off, v);
+                }
+                break :blk t;
+            };
+            try b.store(b.ptr, try b.slotAddr(s), 0, whole);
+            try b.goto(end);
+            b.enter(over);
+            try b.store(b.ptr, try b.slotAddr(s), 0, try b.nextOnStack(at, if (kind == .aapcs64) 0 else 8, size, al));
+            try b.goto(end);
+            b.enter(end);
+            p = try b.load(b.ptr, try b.slotAddr(s), 0);
+        }
+        if (m.by_ref) p = try b.load(b.ptr, p, 0);
+        // Big-endian: a number fills its place, so it is at the end; others may be at the start.
+        // On s390x the address above is that of the end.
+        const end: i64 = if (b.f.big and kind != .s390x and !m.by_ref and size < w and !m.pieces.left) @intCast(w - size) else 0;
+        // It may be where a value of its type is nowhere else.
+        const loose_ = kind == .pointer and b.cg.can.strict and !m.by_ref and al > b.cg.va_list.?.max_align;
+        if (loose_) b.near = b.cg.va_list.?.max_align;
+        defer if (loose_) {
+            b.near = 0;
+        };
+        const x = try b.read(pty, p, end, false);
+        if (!narrow) return b.set(i, x);
+        if (b.oddFloat(ty) or b.oddFloat(pty)) return b.set(i, try b.floatResize(ty, pty, x));
+        try b.set(i, &.{try b.conv(.fptrunc, try b.one(ty), .f64, x[0])});
     }
 
     fn body(b: *Build, insts: []const Air.Inst.Index) Error!void {
@@ -1273,7 +2897,7 @@ pub const Build = struct {
         const zcu = b.cg.pt.zcu;
         const end = try b.newBlock();
         const value = ty.hasRuntimeBits(zcu);
-        const s = if (value) try b.slotFor(b.tySize(ty), b.tyAlign(ty)) else none;
+        const s = if (value) try b.slotOf(ty) else none;
         b.target[@backingInt(i)] = .{ .block = end, .slot = s };
         try b.body(insts);
         b.enter(end);
@@ -1317,14 +2941,15 @@ pub const Build = struct {
         if (t.isVec()) return no("vector overflow");
         const n = b.num(ty);
         if (t != .i64 and (op == .mul or n.bits != t.bits())) {
-            const wx = try b.resize(x, t, n.signed, .i64);
-            const wy = try b.resize(y, t, n.signed, .i64);
-            const w = try b.bin(op, .i64, wx, wy);
-            const r = try b.wrap(try b.conv(.trunc, t, .i64, w), t, n);
-            return .{ .r = r, .o = try b.cmp(.ne, .i64, try b.resize(r, t, n.signed, .i64), w) };
+            // No more than it takes where registers have 8 bits.
+            const wt: Ty = if (b.ptr != .i16) .i64 else if (op == .mul) Ty.int(2 * t.size()) else t;
+            const wx = try b.resize(x, t, n.signed, wt);
+            const wy = try b.resize(y, t, n.signed, wt);
+            const w = try b.bin(op, wt, wx, wy);
+            const r = try b.wrap(try b.resize(w, wt, false, t), t, n);
+            return .{ .r = r, .o = try b.cmp(.ne, wt, try b.resize(r, t, n.signed, wt), w) };
         }
-        if (n.bits != t.bits()) {
-            if (op == .mul) return no("wide odd multiplication");
+        if (n.bits != t.bits() and op != .mul) {
             const w = try b.bin(op, t, x, y);
             const r = try b.wrap(w, t, n);
             return .{ .r = r, .o = try b.cmp(.ne, t, r, w) };
@@ -1333,7 +2958,10 @@ pub const Build = struct {
         if (op == .mul) {
             const hi = try b.bin(if (n.signed) .mulhs else .mulhu, t, x, y);
             const want = if (n.signed) try b.imm(.sar, t, r, 63) else try b.con(t, 0);
-            return .{ .r = r, .o = try b.cmp(.ne, t, hi, want) };
+            const o = try b.cmp(.ne, t, hi, want);
+            if (n.bits == t.bits()) return .{ .r = r, .o = o };
+            const w = try b.wrap(r, t, n);
+            return .{ .r = w, .o = try b.bin(.@"or", .i8, o, try b.cmp(.ne, t, w, r)) };
         }
         if (!n.signed) return .{ .r = r, .o = if (op == .add) try b.cmp(.ult, t, r, x) else try b.cmp(.ult, t, x, y) };
         const p = try b.bin(.xor, t, x, if (op == .add) r else y);
@@ -1356,6 +2984,14 @@ pub const Build = struct {
             const r = try b.wideOp(op, try b.pair(d.lhs), try b.pair(d.rhs));
             return b.set(i, &if (may_wrap) try b.wrapWide(r, b.num(ty)) else r);
         }
+        if (b.oddFloat(ty)) return b.set(i, try b.floatOp(switch (fop) {
+            .fadd => .__addhf3,
+            .fsub => .__subhf3,
+            .fmul => .__mulhf3,
+            .fdiv => .__divhf3,
+            else => return no("float operation"),
+        }, ty, &.{ try b.get(d.lhs), try b.get(d.rhs) }));
+        if (b.big(ty)) return b.bigArith(i, op, ty, try b.get1(d.lhs), try b.get1(d.rhs));
         const t = try b.one(ty);
         const x = try b.get1(d.lhs);
         const y = try b.get1(d.rhs);
@@ -1375,6 +3011,10 @@ pub const Build = struct {
             const r = try b.wideShift(if (left) .shl else if (n.signed) .sar else .shr, try b.pair(d.lhs), try b.amount(d.rhs));
             return b.set(i, &if (left) try b.wrapWide(r, n) else r);
         }
+        if (b.big(ty)) {
+            const n = try b.bigNum(ty);
+            return b.set(i, &.{try b.bigShift(if (left) .shl else if (n.signed) .sar else .shr, ty, n, try b.get1(d.lhs), try b.amount(d.rhs))});
+        }
         const t = try b.one(ty);
         const st = try b.one(b.cg.typeOf(d.rhs));
         if (t.isVec() or st.isVec()) return no("vector shift");
@@ -1387,24 +3027,29 @@ pub const Build = struct {
     fn compare(b: *Build, i: Air.Inst.Index, op: std.math.CompareOperator) Error!void {
         const d = b.cg.air.instructions.items(.data)[@backingInt(i)].bin_op;
         const ty = b.cg.typeOf(d.lhs);
-        const fl = b.flat(ty) orelse return no("comparison");
+        if (b.oddFloat(ty)) return b.set(i, &.{try b.floatCompare(op, ty, try b.get(d.lhs), try b.get(d.rhs))});
+        if (b.big(ty)) {
+            // Whether they are the same can be said of any size.
+            const n = if ((op == .eq or op == .neq) and !b.loose(ty)) b.num(ty) else try b.bigNum(ty);
+            return b.set(i, &.{try b.bigCompare(op, n, try b.get1(d.lhs), try b.get1(d.rhs))});
+        }
+        const fl = b.flat(ty) orelse {
+            if (ty.zigTypeTag(b.cg.pt.zcu) != .optional) return no("comparison");
+            const c = ty.optionalChild(b.cg.pt.zcu);
+            if (!b.big(c)) return no("comparison");
+            // Both empty, or both full with equal contents.
+            const off: i64 = @intCast(b.tySize(c));
+            const p = try b.get1(d.lhs);
+            const q = try b.get1(d.rhs);
+            const full = try b.load(.i8, p, off);
+            const same = try b.cmp(.eq, .i8, full, try b.load(.i8, q, off));
+            const inside = try b.bigCompare(.eq, try b.bigNum(c), p, q);
+            const r = try b.bin(.@"and", .i8, same, try b.bin(.@"or", .i8, try b.cmp(.eq, .i8, full, try b.con(.i8, 0)), inside));
+            return b.set(i, &.{if (op == .eq) r else try b.imm(.xor, .i8, r, 1)});
+        };
         if (fl.n == 0) return b.set(i, &.{try b.con(.i8, @intFromBool(op == .eq or op == .gte or op == .lte))});
         if (b.wide(ty)) {
-            const n = b.num(ty);
-            var p = try b.pair(d.lhs);
-            var q = try b.pair(d.rhs);
-            if (b.loose(ty)) {
-                p = try b.wrapWide(p, n);
-                q = try b.wrapWide(q, n);
-            }
-            return b.set(i, &.{switch (op) {
-                .eq => try b.wideEq(.eq, p, q),
-                .neq => try b.wideEq(.ne, p, q),
-                .lt => try b.wideLess(n.signed, p, q),
-                .gt => try b.wideLess(n.signed, q, p),
-                .lte => try b.imm(.xor, .i8, try b.wideLess(n.signed, q, p), 1),
-                .gte => try b.imm(.xor, .i8, try b.wideLess(n.signed, p, q), 1),
-            }});
+            return b.set(i, &.{try b.wideTest(op, ty, try b.get(d.lhs), try b.get(d.rhs))});
         }
         const zcu = b.cg.pt.zcu;
         if (ty.zigTypeTag(zcu) == .optional and !ty.optionalReprIsPayload(zcu)) {
@@ -1417,9 +3062,12 @@ pub const Build = struct {
             const inside = if (last == 0) none else if (b.wide(c)) blk: {
                 const n = b.num(c);
                 break :blk try b.wideEq(.eq, try b.wrapWide(p[0..2].*, n), try b.wrapWide(q[0..2].*, n));
-            } else blk: {
+            } else if (b.oddFloat(c)) try b.floatCompare(.eq, c, p[0..last], q[0..last]) else blk: {
                 const t = fl.ty[0];
-                if (last != 1 or !t.isInt()) return no("comparison");
+                if (last != 1) return no("comparison");
+                if (t.isFloat()) break :blk try b.add(.{ .op = .fcmp, .ty = t, .cc = .eq, .a = p[0], .b = q[0] });
+                // A float that is computed with elsewhere is no integer to compare.
+                if (!t.isInt() or c.isRuntimeFloat()) return no("comparison");
                 const n = b.num(c);
                 break :blk try b.cmp(.eq, t, try b.wrap(p[0], t, n), try b.wrap(q[0], t, n));
             };
@@ -1544,8 +3192,638 @@ pub const Build = struct {
         return .{ .r = r, .o = try b.cmp(.slt, .i64, try b.bin(.@"and", .i64, p, q), zero) };
     }
     fn wideDivide(b: *Build, name: []const u8, x: [2]V, y: [2]V) Error![2]V {
-        if (b.cg.target.os.tag == .windows) return no("wide division");
-        return b.libcall2(name, &.{ x[0], x[1], y[0], y[1] }, true);
+        const cc = b.cg.target.cCallingConvention() orelse return no("calling convention of the library");
+        const ty: Type = if (name[2] == 'u') .u128 else .i128;
+        return (try b.library(name, cc, ty, &.{ ty, ty }, &.{ &x, &y }))[0..2].*;
+    }
+
+    // Integers of more than 128 bits, by their addresses.
+
+    /// The common operations that take few instructions for a whole number of 64-bit pieces.
+    fn bigArith(b: *Build, i: Air.Inst.Index, op: ir.Op, ty: Type, x: V, y: V) Error!void {
+        const n = try b.bigNum(ty);
+        if (n.bits % 64 == 0 and n.bits <= (if (op == .mul) @as(u32, 256) else 512)) {
+            const k = n.bits / 64;
+            var p: [8]V = undefined;
+            var q: [8]V = undefined;
+            var r: [8]V = undefined;
+            for (p[0..k], q[0..k], 0..) |*u, *v, j| {
+                u.* = try b.load(.i64, x, b.limbAt(b.tySize(ty), j));
+                v.* = try b.load(.i64, y, b.limbAt(b.tySize(ty), j));
+            }
+            switch (op) {
+                .@"and", .@"or", .xor => for (p[0..k], q[0..k], r[0..k]) |u, v, *w| {
+                    w.* = try b.bin(op, .i64, u, v);
+                },
+                .add, .sub => {
+                    var c: V = none;
+                    for (p[0..k], q[0..k], r[0..k]) |u, v, *w| {
+                        w.* = try b.bin(op, .i64, u, v);
+                        var o = if (op == .add) try b.cmp(.ult, .i64, w.*, u) else try b.cmp(.ult, .i64, u, v);
+                        if (c != none) {
+                            const in = try b.resize(c, .i8, false, .i64);
+                            const w2 = try b.bin(op, .i64, w.*, in);
+                            const o2 = if (op == .add) try b.cmp(.ult, .i64, w2, w.*) else try b.cmp(.ult, .i64, w.*, in);
+                            o = try b.bin(.@"or", .i8, o, o2);
+                            w.* = w2;
+                        }
+                        c = o;
+                    }
+                },
+                .mul => {
+                    for (r[0..k]) |*w| w.* = try b.con(.i64, 0);
+                    for (0..k) |j| {
+                        var c = try b.con(.i64, 0);
+                        for (0..k - j) |m| {
+                            const lo = try b.bin(.mul, .i64, p[j], q[m]);
+                            const s1 = try b.bin(.add, .i64, r[j + m], lo);
+                            const s2 = try b.bin(.add, .i64, s1, c);
+                            if (j + m + 1 < k) {
+                                const c1 = try b.resize(try b.cmp(.ult, .i64, s1, lo), .i8, false, .i64);
+                                const c2 = try b.resize(try b.cmp(.ult, .i64, s2, c), .i8, false, .i64);
+                                c = try b.bin(.add, .i64, try b.bin(.mulhu, .i64, p[j], q[m]), try b.bin(.add, .i64, c1, c2));
+                            }
+                            r[j + m] = s2;
+                        }
+                    }
+                },
+                else => return no("wide operation"),
+            }
+            const to = try b.fresh(b.tySize(ty), b.tyAlign(ty));
+            for (r[0..k], 0..) |w, j| try b.store(.i64, to, b.limbAt(b.tySize(ty), j), w);
+            return b.set(i, &.{to});
+        }
+        try b.set(i, &.{try b.bigBin(switch (op) {
+            .add => "__addei4",
+            .sub => "__subei4",
+            .mul => "__mulei4",
+            .@"and" => "__andei4",
+            .@"or" => "__orei4",
+            .xor => "__xorei4",
+            else => return no("wide operation"),
+        }, ty, n, x, y)});
+    }
+    /// What the library leaves alone: the memory of the integer at `r` above its last piece of 64
+    /// bits. Others read all of it, so it repeats the sign or is zero.
+    fn filled(b: *Build, ty: Type, n: Num, r: V) Error!V {
+        const k = (n.bits + 63) / 64;
+        const all: u32 = @intCast(b.tySize(ty) / 8);
+        if (k >= all) return r;
+        const x = if (n.signed) try b.imm(.sar, .i64, try b.load(.i64, r, b.limbAt(b.tySize(ty), k - 1)), 63) else try b.con(.i64, 0);
+        for (k..all) |j| try b.store(.i64, r, b.limbAt(b.tySize(ty), j), x);
+        return r;
+    }
+    fn bigBin(b: *Build, name: []const u8, ty: Type, n: Num, x: V, y: V) Error!V {
+        const r = try b.fresh(b.tySize(ty), b.tyAlign(ty));
+        _ = try b.limbs(name, .void, &.{ .{ .p = r }, .{ .p = x }, .{ .p = y }, .{ .n = n.bits }, .{ .n = @intFromBool(n.signed) } });
+        return b.filled(ty, n, r);
+    }
+    fn bigUn(b: *Build, name: []const u8, ty: Type, n: Num, x: V) Error!V {
+        const r = try b.fresh(b.tySize(ty), b.tyAlign(ty));
+        _ = try b.limbs(name, .void, &.{ .{ .p = r }, .{ .p = x }, .{ .n = n.bits }, .{ .n = @intFromBool(n.signed) } });
+        return b.filled(ty, n, r);
+    }
+    fn bigShift(b: *Build, op: ir.Op, ty: Type, n: Num, x: V, by: V) Error!V {
+        const r = try b.fresh(b.tySize(ty), b.tyAlign(ty));
+        _ = try b.limbs(if (op == .shl) "__shlei4" else if (op == .sar) "__ashrei4" else "__lshrei4", .void, &.{
+            .{ .p = r }, .{ .p = x }, .{ .u32 = try b.resize(by, .i64, false, .i32) }, .{ .n = n.bits }, .{ .n = @intFromBool(n.signed) },
+        });
+        return b.filled(ty, n, r);
+    }
+    fn bigCompare(b: *Build, op: std.math.CompareOperator, n: Num, x: V, y: V) Error!V {
+        // Behind what the ABI size may add there.
+        if ((op == .eq or op == .neq) and n.bits % 64 == 0 and n.bits <= 512 and (!b.f.big or n.bits % 128 == 0)) {
+            var d: V = none;
+            for (0..n.bits / 64) |j| {
+                const w = try b.bin(.xor, .i64, try b.load(.i64, x, @intCast(8 * j)), try b.load(.i64, y, @intCast(8 * j)));
+                d = if (d == none) w else try b.bin(.@"or", .i64, d, w);
+            }
+            return b.cmp(if (op == .eq) .eq else .ne, .i64, d, try b.con(.i64, 0));
+        }
+        if (n.bits > 4096) {
+            const size = (n.bits + 7) / 8;
+            // Big-endian: the integer is at the end of its place.
+            const at: i64 = if (b.f.big) @as(i64, std.sig.target.intByteSize(b.cg.target, @intCast(n.bits))) - size else 0;
+            const int = b.cInt();
+            const r = try b.limbs("memcmp", if (int == .i16) .i16 else .i32, &.{ .{ .p = try b.plus(x, at) }, .{ .p = try b.plus(y, at) }, .{ .size = try b.con(b.ptr, size) } });
+            return b.cmp(if (op == .eq) .eq else .ne, int, r[0], try b.con(int, 0));
+        }
+        const r = try b.limbs("__cmpei4", .u32, &.{ .{ .p = x }, .{ .p = y }, .{ .n = n.bits }, .{ .n = @intFromBool(n.signed) }, .{ .n = @backingInt(op) } });
+        return b.cmp(.ne, .i32, r[0], try b.con(.i32, 0));
+    }
+    /// Another integer as one of more than 128 bits.
+    fn bigFrom(b: *Build, to: Type, from: Type, x: []const V) Error!V {
+        const n = try b.bigNum(to);
+        const r = try b.fresh(b.tySize(to), b.tyAlign(to));
+        const head = [_]Limb{ .{ .p = r }, .{ .n = n.bits }, .{ .n = @intFromBool(n.signed) } };
+        if (b.big(from)) {
+            const m = try b.bigNum(from);
+            _ = try b.limbs("__resizeei4", .void, &(head ++ [_]Limb{ .{ .p = x[0] }, .{ .n = m.bits }, .{ .n = @intFromBool(m.signed) } }));
+            return b.filled(to, n, r);
+        }
+        const zero = try b.con(.i64, 0);
+        var lo = zero;
+        var hi = zero;
+        var m: Num = .{ .bits = 64, .signed = false };
+        if (b.wide(from)) {
+            m = b.num(from);
+            lo = x[0];
+            hi = x[1];
+        } else if (x.len != 0) {
+            const t = try b.one(from);
+            if (!t.isInt()) return no("vector cast");
+            m = .{ .bits = 64, .signed = b.num(from).signed };
+            lo = try b.resize(x[0], t, m.signed, .i64);
+        }
+        _ = try b.limbs("__resize128ei4", .void, &(head ++ [_]Limb{ .{ .u64 = lo }, .{ .u64 = hi }, .{ .n = m.bits }, .{ .n = @intFromBool(m.signed) } }));
+        return b.filled(to, n, r);
+    }
+    fn bigSwap(b: *Build, ty: Type, x: V) Error!V {
+        const n = try b.bigNum(ty);
+        const k = (n.bits + 63) / 64;
+        const r = try b.fresh(b.tySize(ty), b.tyAlign(ty));
+        const size = b.tySize(ty);
+        for (0..k) |j| try b.store(.i64, r, b.limbAt(size, k - 1 - j), try b.swapBytes(.i64, try b.load(.i64, x, b.limbAt(size, j))));
+        if (n.bits == 64 * k) return r;
+        // What was above the integer is below it now.
+        const by = try b.con(.i64, 64 * k - n.bits);
+        return b.bigShift(if (n.signed) .sar else .shr, ty, .{ .bits = 64 * k, .signed = n.signed }, r, by);
+    }
+
+    // Floats the processor cannot compute with, and what it cannot compute of the others.
+
+    /// The place of a type among the functions of one operation.
+    fn floatIndex(b: *Build, ty: Type) u32 {
+        return switch (ty.floatBits(b.cg.target)) {
+            16 => 0,
+            32 => 1,
+            64 => 2,
+            80 => 3,
+            else => 4,
+        };
+    }
+    /// `base`: the f16 function of the operation. Every operand has type `ty`, and so has the result.
+    fn floatOp(b: *Build, base: Air.CompilerRtFunc, ty: Type, args: []const []const V) Error![]const V {
+        if (!ty.isRuntimeFloat()) return no("vector operation");
+        if (b.cg.can.half and ty.floatBits(b.cg.target) == 16) return no("f16");
+        const types: [3]Type = @splat(ty);
+        return b.runtime(rtAt(base, b.floatIndex(ty)), types[0..args.len], args);
+    }
+    fn rtAt(base: Air.CompilerRtFunc, k: u32) Air.CompilerRtFunc {
+        return @fromBackingInt(@intCast(@backingInt(base) + k));
+    }
+    fn floatCompare(b: *Build, op: std.math.CompareOperator, ty: Type, x: []const V, y: []const V) Error!V {
+        const target = b.cg.target;
+        if (b.cg.can.half and ty.floatBits(target) == 16) return no("f16");
+        const k = b.floatIndex(ty);
+        const zero = try b.con(.i32, 0);
+        const eabi = target.cpu.arch.isArm() and target.os.tag != .windows and target.os.tag != .uefi;
+        if (eabi and (k == 1 or k == 2)) {
+            const r = try b.runtime(rtAt(switch (op) {
+                .eq, .neq => .__aeabi_fcmpeq,
+                .lt => .__aeabi_fcmplt,
+                .lte => .__aeabi_fcmple,
+                .gt => .__aeabi_fcmpgt,
+                .gte => .__aeabi_fcmpge,
+            }, k - 1), &.{ ty, ty }, &.{ x, y });
+            return b.cmp(if (op == .neq) .eq else .ne, .i32, r[0], zero);
+        }
+        const base: Air.CompilerRtFunc, const cc: ir.Cc = switch (op) {
+            .eq => .{ .__eqhf2, .eq },
+            .neq => .{ .__nehf2, .ne },
+            .lt => .{ .__lthf2, .slt },
+            .lte => .{ .__lehf2, .sle },
+            .gt => .{ .__gthf2, .sgt },
+            .gte => .{ .__gehf2, .sge },
+        };
+        const r = try b.runtime(rtAt(base, k), &.{ ty, ty }, &.{ x, y });
+        return b.cmp(cc, .i32, r[0], zero);
+    }
+    /// The part of a float in bits that has its sign, the last, with other bits there.
+    fn onSign(b: *Build, ty: Type, x: []const V, op: ir.Op) Error![]const V {
+        const t = b.flat(ty).?.ty[x.len - 1];
+        const sign: i64 = @bitCast(@as(u64, 1) << @intCast(t.bits() - 1));
+        const r = try b.keep(x);
+        r[x.len - 1] = try b.imm(op, t, x[x.len - 1], if (op == .@"and") ~sign else sign);
+        return r;
+    }
+    fn floatResize(b: *Build, to: Type, from: Type, x: []const V) Error![]const V {
+        const target = b.cg.target;
+        const m = from.floatBits(target);
+        const n = to.floatBits(target);
+        if (m == n) return x;
+        if (b.cg.can.half and (m == 16 or n == 16)) return no("f16");
+        const func: Air.CompilerRtFunc = switch (m) {
+            16 => switch (n) {
+                32 => .__extendhfsf2,
+                64 => .__extendhfdf2,
+                80 => .__extendhfxf2,
+                else => .__extendhftf2,
+            },
+            32 => switch (n) {
+                16 => .__truncsfhf2,
+                64 => .__extendsfdf2,
+                80 => .__extendsfxf2,
+                else => .__extendsftf2,
+            },
+            64 => switch (n) {
+                16 => .__truncdfhf2,
+                32 => .__truncdfsf2,
+                80 => .__extenddfxf2,
+                else => .__extenddftf2,
+            },
+            80 => switch (n) {
+                16 => .__truncxfhf2,
+                32 => .__truncxfsf2,
+                64 => .__truncxfdf2,
+                else => .__extendxftf2,
+            },
+            else => switch (n) {
+                16 => .__trunctfhf2,
+                32 => .__trunctfsf2,
+                64 => .__trunctfdf2,
+                else => .__trunctfxf2,
+            },
+        };
+        return b.runtime(func, &.{from}, &.{x});
+    }
+    /// The step of the library's conversions for an integer: of 32, 64 or 128 bits, or null in memory.
+    fn conversion(b: *Build, bits: u32) ?struct { off: u32, bits: u32 } {
+        const target = b.cg.target;
+        if (bits <= 32) return .{ .off = 0, .bits = 32 };
+        if (bits <= 64) return .{ .off = 5, .bits = 64 };
+        if (bits <= 128 and !(target.cpu.arch == .x86_64 and target.os.tag == .windows)) return .{ .off = 10, .bits = 128 };
+        return null;
+    }
+    fn libInt(b: *Build, to: Type, from: Type, x: []const V) Error![]const V {
+        if (b.cg.can.half and from.floatBits(b.cg.target) == 16) return no("f16");
+        const n = b.num(to);
+        const base = rtAt(if (n.signed) .__fixhfsi else .__fixunshfsi, b.floatIndex(from));
+        if (b.conversion(n.bits)) |c| {
+            const r = try b.runtime(rtAt(base, c.off), &.{from}, &.{x});
+            if (c.bits == 128) return b.keep(&try b.wrapWide(r[0..2].*, n));
+            return b.keep(&.{try b.resize(r[0], Ty.int(@intCast(c.bits / 8)), false, try b.one(to))});
+        }
+        const func = rtAt(base, 15);
+        const p = try b.fresh(b.tySize(to), b.tyAlign(to));
+        _ = try b.runtime(func, &.{ .ptr_usize, .usize, from }, &.{ &.{p}, &.{try b.con(b.ptr, n.bits)}, x });
+        if (b.flat(to) == null) return b.keep(&.{p});
+        const r = try b.read(to, p, 0, false);
+        return b.keep(&try b.wrapWide(r[0..2].*, n));
+    }
+    fn libFloat(b: *Build, to: Type, from: Type, x: []const V) Error![]const V {
+        if (b.cg.can.half and to.floatBits(b.cg.target) == 16) return no("f16");
+        const n = b.num(from);
+        const base = rtAt(if (n.signed) .__floatsihf else .__floatunsihf, b.floatIndex(to));
+        if (b.conversion(n.bits)) |c| {
+            const ty: Type = switch (c.bits) {
+                32 => if (n.signed) .i32 else .u32,
+                64 => if (n.signed) .i64 else .u64,
+                else => if (n.signed) .i128 else .u128,
+            };
+            const y = if (c.bits == 128) x else &[1]V{try b.resize(x[0], try b.one(from), n.signed, Ty.int(@intCast(c.bits / 8)))};
+            const func = rtAt(base, c.off);
+            // On 32-bit x86 these two take the integer where an f128 goes: aligned on the stack.
+            if (b.cg.target.cpu.arch == .x86 and (func == .__floattitf or func == .__floatuntitf))
+                return b.runtime(func, &.{.f128}, &.{try b.read(.f128, try b.inMemory(ty, y), 0, false)});
+            return b.runtime(func, &.{ty}, &.{y});
+        }
+        return b.runtime(rtAt(base, 15), &.{ .ptr_usize, .usize }, &.{ &.{try b.inMemory(from, x)}, &.{try b.con(b.ptr, n.bits)} });
+    }
+    /// A function of one number.
+    fn floatFn(b: *Build, i: Air.Inst.Index, base: Air.CompilerRtFunc, ref: Air.Inst.Ref) Error!void {
+        try b.set(i, try b.floatOp(base, b.cg.typeOf(ref), &.{try b.get(ref)}));
+    }
+
+    // Vectors of `bool`: a bit for each.
+
+    fn bitAt(b: *Build, ty: Type, p: V, index: Air.Inst.Ref) Error!struct { p: V, k: V } {
+        const lane = try b.get1(index);
+        // As `generateSymbol` writes them: big-endian the first one last.
+        const x = if (b.f.big) try b.bin(.sub, b.ptr, try b.con(b.ptr, ty.vectorLen(b.cg.pt.zcu) - 1), lane) else lane;
+        return .{
+            .p = try b.bin(.add, b.ptr, p, try b.imm(.shr, b.ptr, x, 3)),
+            .k = try b.resize(try b.imm(.@"and", b.ptr, x, 7), b.ptr, false, .i32),
+        };
+    }
+    fn readBit(b: *Build, ty: Type, p: V, index: Air.Inst.Ref) Error!V {
+        const w = try b.bitAt(ty, p, index);
+        const x = try b.resize(try b.load(.i8, w.p, 0), .i8, false, .i32);
+        return b.resize(try b.imm(.@"and", .i32, try b.bin(.shr, .i32, x, w.k), 1), .i32, false, .i8);
+    }
+    fn writeBit(b: *Build, ty: Type, p: V, index: Air.Inst.Ref, x: V) Error!void {
+        const w = try b.bitAt(ty, p, index);
+        const old = try b.resize(try b.load(.i8, w.p, 0), .i8, false, .i32);
+        const others = try b.bin(.@"and", .i32, old, try b.un(.not, .i32, try b.bin(.shl, .i32, try b.con(.i32, 1), w.k)));
+        const new = try b.bin(.@"or", .i32, others, try b.bin(.shl, .i32, try b.resize(x, .i8, false, .i32), w.k));
+        try b.store(.i8, w.p, 0, try b.resize(new, .i32, false, .i8));
+    }
+
+    /// Which bit a pointer to an element of a vector of `bool` means; the pointer itself is
+    /// the vector's.
+    fn bitOf(b: *Build, pty: Type) Error!?u32 {
+        const info = pty.ptrInfo(b.cg.pt.zcu);
+        if (info.flags.vector_index == .none or info.child != .bool_type or b.cg.arch == .wasm) return null;
+        if (!b.isPlain(info.flags.address_space)) return no("packed pointer");
+        const k = @backingInt(info.flags.vector_index);
+        // As in `bitAt`.
+        return if (b.f.big) info.packed_offset.host_size - 1 - k else k;
+    }
+    fn loadBit(b: *Build, p: V, k: u32, vol: bool) Error!V {
+        const x = try b.add(.{ .op = .load, .ty = .i8, .a = p, .imm = k / 8, .flags = .{ .@"volatile" = vol } });
+        return b.resize(try b.imm(.@"and", .i32, try b.imm(.shr, .i32, try b.resize(x, .i8, false, .i32), k % 8), 1), .i32, false, .i8);
+    }
+    fn storeBit(b: *Build, p: V, k: u32, x: V, vol: bool) Error!void {
+        const old = try b.add(.{ .op = .load, .ty = .i8, .a = p, .imm = k / 8, .flags = .{ .@"volatile" = vol } });
+        const others = try b.imm(.@"and", .i32, try b.resize(old, .i8, false, .i32), 0xff & ~(@as(i64, 1) << @intCast(k % 8)));
+        const new = try b.bin(.@"or", .i32, others, try b.imm(.shl, .i32, try b.resize(x, .i8, false, .i32), k % 8));
+        _ = try b.add(.{ .op = .store, .ty = .i8, .a = p, .imm = k / 8, .c = try b.resize(new, .i32, false, .i8), .flags = .{ .@"volatile" = vol } });
+    }
+
+    // Inline assembly.
+
+    fn assembly(b: *Build, i: Air.Inst.Index) Error!void {
+        const cg = b.cg;
+        const zcu = cg.pt.zcu;
+        const ip = &zcu.intern_pool;
+        const x = cg.air.unwrapAsm(i);
+        const total = x.outputs.len + x.inputs.len;
+        if (cg.arch == .wasm) return b.assemblyOfLocals(i);
+        const regs = cg.registers orelse {
+            // Loops that wait for an atomic variable are full of this one.
+            const hint = switch (b.cg.arch) {
+                .x86_64 => "pause",
+                .aarch64 => "isb",
+                else => return no("inline assembly"),
+            };
+            if (total != 0 or !std.mem.eql(u8, x.source, hint)) return no("inline assembly");
+            const v = (try b.emitCall(.auto, try b.number(.pause), none, &.{}, &.{}, 0, &.{}))[0];
+            b.f.call(v).gp_clobber = 0;
+            b.f.call(v).sse_clobber = 0;
+            return;
+        };
+        if (total > 32) return no("operands of inline assembly");
+        const places = try b.scratch.take(Assembly.Place, total);
+        // Registers with a name first: the others must not get them.
+        var used: Clobbers = .{ .gp = 0, .sse = 0 };
+        var lost: Clobbers = .{ .gp = 0, .sse = 0 };
+        const val: Value = .fromInterned(x.clobbers);
+        const names = val.typeOf(zcu);
+        var space: Value.BigIntSpace = undefined;
+        const set_ = val.toBigInt(&space, zcu);
+        for (0..names.structFieldCount(zcu)) |k| {
+            const limb = @bitSizeOf(std.math.big.Limb);
+            if (k / limb >= set_.limbs.len or (set_.limbs[k / limb] >> @intCast(k % limb)) & 1 == 0) continue;
+            const name = names.structFieldName(k, zcu).toSlice(ip).?;
+            if (regs.lose) |lose| lose(&lost, name) else markReg(&lost, regs.find(name) orelse continue);
+        }
+        used = lost;
+        for (0..2) |inputs| {
+            var it = if (inputs == 1) x.iterateInputs() else x.iterateOutputs();
+            while (it.next()) |o| {
+                if (inBraces(o.constraint)) |name| {
+                    const loc = regs.find(name) orelse return no("register of inline assembly");
+                    const oty = if (inputs == 1) cg.typeOf(o.operand) else if (o.operand == .none) cg.typeOfIndex(i) else cg.typeOf(o.operand).childType(zcu);
+                    try markAll(regs, &used, loc, @intCast(@min(8, b.tySize(oty))));
+                }
+            }
+        }
+        // Two outputs are results, as calls have them; the processor stores the others.
+        var ret: [2]Piece = undefined;
+        var ret_op: [2]Air.Inst.Ref = undefined;
+        var n: usize = 0;
+        var room: usize = 2;
+        var it = x.iterateOutputs();
+        while (it.next()) |o| if (o.operand == .none) {
+            room = 1;
+        };
+        const Saved = struct { op: Air.Inst.Ref, ty: Ty, off: u32 };
+        var saved: [32]Saved = undefined;
+        var ns: u32 = 0;
+        // Of the inputs, and of outputs that are also read.
+        var vals: [34]V = undefined;
+        var locs: [34]u32 = undefined;
+        var m: usize = 0;
+        it = x.iterateOutputs();
+        while (it.next()) |o| {
+            const c = std.mem.trimStart(u8, o.constraint, "=+&");
+            if (o.constraint.len == 0 or (o.constraint[0] != '=' and o.constraint[0] != '+')) return no("constraint of inline assembly");
+            if (std.mem.eql(u8, c, "m")) {
+                if (!regs.memory or o.operand == .none) return no("memory operand of inline assembly");
+                const loc = if (regs.pick) |pick| pick("m", b.ptr.size(), &used) orelse return no("registers for inline assembly") else try pickReg(regs, addressLetter(regs), &used);
+                try b.plainPointer(cg.typeOf(o.operand));
+                places[o.index] = .{ .reg = .{ .loc = loc, .ty = b.ptr, .mem = true } };
+                vals[m] = try b.get1(o.operand);
+                locs[m] = loc;
+                try markAll(regs, &lost, loc, b.ptr.size());
+                m += 1;
+                continue;
+            }
+            const ty = if (o.operand == .none) cg.typeOfIndex(i) else cg.typeOf(o.operand).childType(zcu);
+            const t = try b.one(ty);
+            if (t == .i64 and b.ptr == .i32) return no("a value of 64 bits in inline assembly");
+            const loc = if (inBraces(o.constraint)) |name| regs.find(name).? else if (regs.pick) |pick| pick(c, t.size(), &used) orelse return no("registers for inline assembly") else if (regs.soft and t == .f64) try pickPair(regs, c, &used) else try pickReg(regs, if (t == .i8 and (std.mem.eql(u8, c, "r") or std.mem.eql(u8, c, "rm"))) "q" else c, &used);
+            if (isSseLoc(loc) != (t.isSse() and !regs.soft)) return no("register of inline assembly");
+            places[o.index] = .{ .reg = .{ .loc = loc, .ty = t } };
+            try markAll(regs, &lost, loc, t.size());
+            if (regs.soft and t == .f64) markReg(&lost, try nextReg(loc));
+            if (o.constraint[0] == '+') {
+                if (o.operand == .none) return no("constraint of inline assembly");
+                vals[m] = try b.load(t, try b.get1(o.operand), 0);
+                locs[m] = loc;
+                m += 1;
+            }
+            if (o.operand == .none or n < room) {
+                if (o.operand != .none) try b.plainPointer(cg.typeOf(o.operand));
+                ret[n] = .{ .loc = loc, .off = 0, .ty = t };
+                ret_op[n] = o.operand;
+                n += 1;
+                if (o.operand == .none) room = 2;
+                continue;
+            }
+            if (!regs.saves) return no("more than two outputs of inline assembly");
+            try b.plainPointer(cg.typeOf(o.operand));
+            saved[ns] = .{ .op = o.operand, .ty = t, .off = ns * 32 };
+            places[o.index].reg.save = ns * 32;
+            ns += 1;
+        }
+        var stack: u32 = 0;
+        it = x.iterateInputs();
+        while (it.next()) |o| {
+            const place = &places[x.outputs.len + o.index];
+            const c = o.constraint;
+            // One register's worth may lie on the stack instead of taking a register for its address.
+            const own = regs.stack and if (b.flat(cg.typeOf(o.operand))) |x_| x_.n == 1 and x_.ty[0] != .i64 else false;
+            if (std.mem.eql(u8, c, "m") and !own) {
+                if (!regs.memory) return no("memory operand of inline assembly");
+                const loc = if (regs.pick) |pick| pick("m", b.ptr.size(), &used) orelse return no("registers for inline assembly") else try pickReg(regs, addressLetter(regs), &used);
+                place.* = .{ .reg = .{ .loc = loc, .ty = b.ptr, .mem = true } };
+                vals[m] = try b.inMemory(cg.typeOf(o.operand), try b.get(o.operand));
+                locs[m] = loc;
+                try markAll(regs, &lost, loc, b.ptr.size());
+                m += 1;
+                continue;
+            }
+            const v = try b.get1(o.operand);
+            const t = b.f.typeOf(v);
+            const known = b.f.insts[v];
+            if (inBraces(c) == null and c.len != 0) switch (c[0]) {
+                // The letters of processors for their constants too; the assembler knows which ones fit.
+                'i', 'n', 's', 'S', 'X', 'I', 'J', 'K', 'L', 'M', 'N', 'O' => {
+                    if (known.op == .iconst) {
+                        place.* = .{ .imm = known.imm };
+                        continue;
+                    }
+                    if (known.op == .sym) {
+                        place.* = .{ .sym = .{ .id = known.aux, .off = known.imm } };
+                        continue;
+                    }
+                    if (c[0] != 'X') return no("constant operand of inline assembly");
+                },
+                else => {},
+            };
+            if (t == .i64 and b.ptr == .i32) return no("a value of 64 bits in inline assembly");
+            const loc = if (inBraces(c)) |name|
+                regs.find(name).?
+            else if (std.fmt.parseInt(usize, c, 10) catch null) |k| blk: {
+                if (k >= x.outputs.len) return no("constraint of inline assembly");
+                if (places[k].reg.mem) return no("constraint of inline assembly");
+                break :blk places[k].reg.loc;
+            } else if (regs.stack and (std.mem.eql(u8, c, "m") or std.mem.eql(u8, c, "rm") or std.mem.eql(u8, c, "g"))) blk: {
+                // A register, unless memory is asked for or none is left.
+                if (c[0] != 'm') if (pickReg(regs, if (t == .i8) "q" else if (t.isSse()) "x" else "r", &used) catch null) |free| break :blk free;
+                stack = std.mem.alignForward(u32, stack, @min(t.size(), 16));
+                defer stack += std.mem.alignForward(u32, t.size(), 4);
+                break :blk ir.Loc.stack(stack);
+            } else if (regs.pick) |pick| pick(c, t.size(), &used) orelse return no("registers for inline assembly") else if (regs.soft and t == .f64) try pickPair(regs, c, &used) else try pickReg(regs, if (t.isSse() and !regs.soft and orMemory(c)) "f" else if (std.mem.eql(u8, c, "X") or std.mem.eql(u8, c, "r")) (if (t == .i8) "q" else "r") else c, &used);
+            const on_stack = @as(ir.Loc, @bitCast(loc)).kind == .stack;
+            if (!on_stack and isSseLoc(loc) != (t.isSse() and !regs.soft)) return no("register of inline assembly");
+            place.* = .{ .reg = .{ .loc = loc, .ty = t } };
+            vals[m] = v;
+            locs[m] = loc;
+            // The function's prologue saves what a call changes: this writes the register too.
+            if (!on_stack) try markAll(regs, &lost, loc, t.size());
+            if (regs.soft and t == .f64) markReg(&lost, try nextReg(loc));
+            m += 1;
+        }
+        const a = &(try b.scratch.take(Assembly, 1))[0];
+        a.* = .{ .inst = i, .places = places };
+        var room_at: V = none;
+        if (ns != 0) {
+            room_at = try b.slotAddr(try b.slotFor(ns * 32, .@"16"));
+            a.save_at = try pickReg(regs, addressLetter(regs), &used);
+            vals[m] = room_at;
+            locs[m] = a.save_at;
+            markReg(&lost, a.save_at);
+            m += 1;
+        }
+        const id = try b.number(.{ .assembly = a });
+        const r = try b.emitCall(.auto, id, none, vals[0..m], locs[0..m], stack, ret[0..n]);
+        const c = b.f.call(r[0]);
+        c.gp_clobber = lost.gp;
+        c.sse_clobber = lost.sse;
+        try b.set(i, &.{});
+        for (r[0..n], ret_op[0..n], ret[0..n]) |v, op, p| {
+            if (op == .none) try b.set(i, &.{v}) else try b.store(p.ty, try b.get1(op), 0, v);
+        }
+        for (saved[0..ns]) |s| try b.store(s.ty, try b.get1(s.op), 0, try b.load(s.ty, room_at, s.off));
+    }
+    /// WebAssembly has no registers: what the text names are variables. They are arguments and
+    /// the result of the "call", in order.
+    fn assemblyOfLocals(b: *Build, i: Air.Inst.Index) Error!void {
+        const cg = b.cg;
+        const x = cg.air.unwrapAsm(i);
+        if (x.outputs.len > 1 or x.inputs.len > 32) return no("operands of inline assembly");
+        const places = try b.scratch.take(Assembly.Place, x.outputs.len + x.inputs.len);
+        var ret: [1]Piece = undefined;
+        var it = x.iterateOutputs();
+        while (it.next()) |o| {
+            if (o.operand != .none or !std.mem.eql(u8, o.constraint, "=r")) return no("constraint of inline assembly");
+            ret[0] = .{ .loc = ir.Loc.gp(0), .off = 0, .ty = try b.one(cg.typeOfIndex(i)) };
+            places[o.index] = .{ .reg = .{ .loc = ret[0].loc, .ty = ret[0].ty } };
+        }
+        var vals: [32]V = undefined;
+        var locs: [32]u32 = undefined;
+        it = x.iterateInputs();
+        while (it.next()) |o| {
+            if (!std.mem.eql(u8, o.constraint, "r")) return no("constraint of inline assembly");
+            var v = try b.get1(o.operand);
+            const t = b.f.typeOf(v);
+            if (t == .i8 or t == .i16) v = try b.resize(v, t, b.num(cg.typeOf(o.operand)).signed, .i32);
+            vals[o.index] = v;
+            locs[o.index] = ir.Loc.gp(o.index);
+            places[x.outputs.len + o.index] = .{ .reg = .{ .loc = locs[o.index], .ty = b.f.typeOf(v) } };
+        }
+        const a = &(try b.scratch.take(Assembly, 1))[0];
+        a.* = .{ .inst = i, .places = places };
+        const r = try b.emitCall(.auto, try b.number(.{ .assembly = a }), none, vals[0..x.inputs.len], locs[0..x.inputs.len], 0, ret[0..x.outputs.len]);
+        try b.set(i, if (x.outputs.len == 0) &.{} else &.{r[0]});
+    }
+    fn isSseLoc(loc: u32) bool {
+        return @as(ir.Loc, @bitCast(loc)).kind == .sse;
+    }
+    fn markReg(x: *Clobbers, loc: u32) void {
+        const l: ir.Loc = @bitCast(loc);
+        const m = @as(u32, 1) << @intCast(l.n);
+        if (l.kind == .sse) x.sse |= m else x.gp |= m;
+    }
+    /// `loc` for a value of so many bytes.
+    fn markAll(regs: *const AsmRegisters, x: *Clobbers, loc: u32, bytes: u32) Error!void {
+        if (regs.pick == null) return markReg(x, loc);
+        const l: ir.Loc = @bitCast(loc);
+        if (l.n + bytes > 32) return no("register of inline assembly");
+        for (0..bytes) |k| markReg(x, ir.Loc.gp(@intCast(l.n + k)));
+    }
+    /// The register a constraint names.
+    fn inBraces(c0: []const u8) ?[]const u8 {
+        const c = std.mem.trimStart(u8, c0, "=+&");
+        if (c.len < 3 or c[0] != '{' or c[c.len - 1] != '}') return null;
+        return c[1 .. c.len - 1];
+    }
+    /// "rm" and the like: any place will do, so a float takes a register for floats.
+    fn orMemory(c: []const u8) bool {
+        for ([_][]const u8{ "rm", "mr", "r,m", "m,r", "g" }) |x| if (std.mem.eql(u8, c, x)) return true;
+        return false;
+    }
+    /// Two general registers for a float of 64 bits; the lower one is the result.
+    fn pickPair(regs: *const AsmRegisters, c: []const u8, used: *Clobbers) Error!u32 {
+        if (!orMemory(c) and !std.mem.eql(u8, c, "r") and !std.mem.eql(u8, c, "X")) return no("constraint of inline assembly");
+        for (regs.gp) |k| {
+            if (k % 2 != 0 or std.mem.indexOfScalar(u8, regs.gp, k + 1) == null) continue;
+            const m = @as(u32, 3) << @intCast(k);
+            if (used.gp & m != 0) continue;
+            used.gp |= m;
+            return ir.Loc.gp(k);
+        }
+        return no("registers for inline assembly");
+    }
+    fn nextReg(loc: u32) Error!u32 {
+        const l: ir.Loc = @bitCast(loc);
+        if (l.kind != .gp or l.n % 2 != 0) return no("register of inline assembly");
+        return ir.Loc.gp(l.n + 1);
+    }
+    /// For a register that holds an address.
+    fn addressLetter(regs: *const AsmRegisters) []const u8 {
+        return if (regs.addresses.len != 0) "a" else "r";
+    }
+    fn pickReg(regs: *const AsmRegisters, c: []const u8, used: *Clobbers) Error!u32 {
+        for ([_][]const u8{ "rm", "mr", "r,m", "m,r" }) |either_| if (std.mem.eql(u8, c, either_)) return pickReg(regs, "r", used);
+        if (c.len != 1) return no("constraint of inline assembly");
+        const address = c[0] == 'a' and regs.addresses.len != 0;
+        const float = if (address) false else switch (c[0]) {
+            'r', 'q', 'g' => false,
+            'f', 'w', 'x' => true,
+            else => |letter| if (std.mem.findScalar(u8, regs.general, letter) != null) false else return no("constraint of inline assembly"),
+        };
+        for (if (address) regs.addresses else if (float) regs.sse else regs.gp) |k| {
+            const m = @as(u32, 1) << @intCast(k);
+            if ((if (float) used.sse else used.gp) & m != 0) continue;
+            if (c[0] == 'q' and regs.bytes & m == 0) continue;
+            const loc = if (float) ir.Loc.sse(k) else ir.Loc.gp(k);
+            markReg(used, loc);
+            return loc;
+        }
+        return no("registers for inline assembly");
     }
 
     // What other threads see.
@@ -1562,6 +3840,120 @@ pub const Build = struct {
     fn rebit(b: *Build, x: V, from: Ty, to: Ty) Error!V {
         return if (from == to) x else b.conv(.bitcast, to, from, x);
     }
+    /// Whether it takes 16 bytes, which no operation of the IR changes at once.
+    fn atomWide(b: *Build, ty: Type) Error!bool {
+        if (!b.wide(ty)) return false;
+        if (b.cg.arch != .x86_64 and b.cg.arch != .wasm and b.ptr != .i64) return no("wide atomic");
+        return true;
+    }
+    /// compiler_rt's functions for 16 bytes, on processors without an instruction in use here:
+    /// the older backends call the same, so both see one lock.
+    fn atomLibrary(b: *Build, name: []const u8, ret: Type, types: []const Type, args: []const []const V) Error![]const V {
+        const cc = b.cg.target.cCallingConvention() orelse return no("calling convention of the library");
+        return b.library(name, cc, ret, types, args);
+    }
+    /// The instruction `x`, which others see as one step, or what the library has for it.
+    fn step1(b: *Build, x: ir.Inst) Error!V {
+        const n = x.ty.size();
+        // Larger ones go to the library anyway: `ir.Halves`.
+        if (!b.cg.can.locks or n > b.ptr.size()) return b.add(x);
+        const ty: Type = switch (n) {
+            1 => .u8,
+            2 => .u16,
+            else => .u32,
+        };
+        const p = [1]V{x.a};
+        const v = [1]V{x.c};
+        const order = [1]V{try b.con(.i32, strongest)};
+        switch (x.op) {
+            .store => {
+                _ = try b.atomLibrary(sized("__atomic_store_", n), .void, &.{ .ptr_usize, ty, .i32 }, &.{ &p, &v, &order });
+                return none;
+            },
+            .swap => return (try b.atomLibrary(sized("__atomic_exchange_", n), ty, &.{ .ptr_usize, ty, .i32 }, &.{ &p, &v, &order }))[0],
+            .fetchadd => return (try b.atomLibrary(sized("__atomic_fetch_add_", n), ty, &.{ .ptr_usize, ty, .i32 }, &.{ &p, &v, &order }))[0],
+            .cas => {
+                const at = [1]V{try b.slotAddr(try b.slotFor(n, .@"8"))};
+                try b.store(x.ty, at[0], 0, x.c);
+                const new = [1]V{x.b};
+                _ = try b.atomLibrary(sized("__atomic_compare_exchange_", n), .i32, &.{ .ptr_usize, .ptr_usize, ty, .i32, .i32 }, &.{ &p, &at, &new, &order, &order });
+                // What was expected, or what was there instead.
+                return b.load(x.ty, at[0], 0);
+            },
+            else => return no("atomic operation"),
+        }
+    }
+    fn sized(comptime what: []const u8, n: u32) []const u8 {
+        return switch (n) {
+            1 => what ++ "1",
+            2 => what ++ "2",
+            else => what ++ "4",
+        };
+    }
+    /// The number the library has for `seq_cst`.
+    const strongest = 5;
+    /// What was at `p`; it is `new` now if that was `want`.
+    fn cas16(b: *Build, p: V, want: [2]V, new: [2]V, orders: [2]std.lang.AtomicOrder) Error![2]V {
+        if (b.watched) return (try b.atomWatched(.compare_exchange_val, 16, p, &.{ &want, &new }, &orders))[0..2].*;
+        if (b.cg.arch == .x86_64) {
+            // rdi; rdx:rax; rcx:rbx.
+            const r = try b.emitCall(.auto, try b.number(.cas16), none, &.{ p, want[0], want[1], new[0], new[1] }, &.{
+                ir.Loc.gp(7), ir.Loc.gp(0), ir.Loc.gp(2), ir.Loc.gp(3), ir.Loc.gp(1),
+            }, 0, &.{ .{ .loc = ir.Loc.gp(0), .off = 0, .ty = .i64 }, .{ .loc = ir.Loc.gp(2), .off = 8, .ty = .i64 } });
+            const c = b.f.call(r[0]);
+            // rbx is written, too, so that the function saves it.
+            c.gp_clobber = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 7);
+            c.sse_clobber = 0;
+            return r;
+        }
+        const at = try b.slotAddr(try b.slotFor(16, .@"16"));
+        for (want, 0..) |w, k| try b.store(.i64, at, b.halfAt(k), w);
+        const order = try b.con(.i32, strongest);
+        _ = try b.atomLibrary("__atomic_compare_exchange_16", .i32, &.{ .ptr_usize, .ptr_usize, .u128, .i32, .i32 }, &.{ &.{p}, &.{at}, &new, &.{order}, &.{order} });
+        return .{ try b.load(.i64, at, b.halfAt(0)), try b.load(.i64, at, b.halfAt(1)) };
+    }
+    fn load16(b: *Build, p: V, order: std.lang.AtomicOrder) Error![2]V {
+        if (b.watched) return (try b.atomWatched(.load, 16, p, &.{}, &.{order}))[0..2].*;
+        if (b.cg.arch == .x86_64) {
+            const zero: [2]V = @splat(try b.con(.i64, 0));
+            return b.cas16(p, zero, zero, .{ order, order });
+        }
+        return (try b.atomLibrary("__atomic_load_16", .u128, &.{ .ptr_usize, .i32 }, &.{ &.{p}, &.{try b.con(.i32, strongest)} }))[0..2].*;
+    }
+    /// Replaces the 16 bytes at `p` by what `op` makes of them and `x`; what was there.
+    fn rmw16(b: *Build, op: std.lang.AtomicRmwOp, p: V, x: [2]V, n: Num, order: std.lang.AtomicOrder) Error![2]V {
+        const at = try b.slotAddr(try b.slotFor(16, .@"16"));
+        if (b.watched) {
+            for (try b.load16(p, .monotonic), 0..) |w, k| try b.store(.i64, at, b.halfAt(k), w);
+        } else {
+            // Two loads that may not belong together: the first exchange fails then.
+            for (0..2) |k| try b.store(.i64, at, @intCast(8 * k), try b.add(.{ .op = .load, .ty = .i64, .a = p, .imm = @intCast(8 * k), .flags = .{ .@"volatile" = true } }));
+        }
+        const head = try b.newBlock();
+        const end = try b.newBlock();
+        try b.goto(head);
+        b.enter(head);
+        const old: [2]V = .{ try b.load(.i64, at, b.halfAt(0)), try b.load(.i64, at, b.halfAt(1)) };
+        const new: [2]V = switch (op) {
+            .Xchg => x,
+            .And => try b.wideOp(.@"and", old, x),
+            .Or => try b.wideOp(.@"or", old, x),
+            .Xor => try b.wideOp(.xor, old, x),
+            .Nand => blk: {
+                const both = try b.wideOp(.@"and", old, x);
+                break :blk try b.wrapWide(.{ try b.un(.not, .i64, both[0]), try b.un(.not, .i64, both[1]) }, n);
+            },
+            .Add => try b.wrapWide(try b.wideOp(.add, old, x), n),
+            .Sub => try b.wrapWide(try b.wideOp(.sub, old, x), n),
+            .Max => try b.selWide(try b.wideLess(n.signed, old, x), x, old),
+            .Min => try b.selWide(try b.wideLess(n.signed, old, x), old, x),
+        };
+        const was = try b.cas16(p, old, new, .{ order, failing(order) });
+        for (was, 0..) |w, k| try b.store(.i64, at, b.halfAt(k), w);
+        try b.branch(try b.wideEq(.eq, was, old), end, head, 2);
+        b.enter(end);
+        return .{ try b.load(.i64, at, b.halfAt(0)), try b.load(.i64, at, b.halfAt(1)) };
+    }
     fn atomicStore(b: *Build, i: Air.Inst.Index, order: std.lang.AtomicOrder) Error!void {
         const d = b.cg.air.instructions.items(.data)[@backingInt(i)].bin_op;
         const zcu = b.cg.pt.zcu;
@@ -1569,16 +3961,34 @@ pub const Build = struct {
         const ty = b.cg.typeOf(d.rhs);
         try b.plainPointer(b.cg.typeOf(d.lhs));
         if (!ty.hasRuntimeBits(zcu)) return;
+        if (try b.atomWide(ty)) {
+            const to = try b.get1(d.lhs);
+            const v = try b.pair(d.rhs);
+            if (b.watched) {
+                _ = try b.atomWatched(.store, 16, to, &.{&v}, &.{order});
+            } else if (b.cg.arch == .x86_64) {
+                _ = try b.rmw16(.Xchg, to, v, b.num(ty), order);
+            } else _ = try b.atomLibrary("__atomic_store_16", .void, &.{ .ptr_usize, .u128, .i32 }, &.{ &.{to}, &v, &.{try b.con(.i32, strongest)} });
+            return;
+        }
         const t = try b.atom(ty);
         const p = try b.get1(d.lhs);
         const x = try b.rebit(try b.get1(d.rhs), try b.one(ty), t);
-        if (order == .seq_cst and b.cg.arch == .x86_64) {
+        if (b.watched) {
+            _ = try b.atomWatched(.store, t.size(), p, &.{&.{x}}, &.{order});
+            return;
+        }
+        if (order == .seq_cst and (b.cg.arch == .x86_64 or b.cg.arch == .x86)) {
             _ = try b.add(.{ .op = .swap, .ty = t, .a = p, .c = x, .flags = .{ .ordered = true } });
             return;
         }
-        const ordered = order == .release or order == .seq_cst;
+        const ordered = order == .release or order == .seq_cst or b.inHalves(t);
         if (ordered) try b.fence(false);
-        _ = try b.add(.{ .op = .store, .ty = t, .a = p, .c = x, .flags = .{ .@"volatile" = true, .ordered = ordered } });
+        _ = try b.step1(.{ .op = .store, .ty = t, .a = p, .c = x, .flags = .{ .@"volatile" = true, .ordered = ordered } });
+    }
+    /// Two loads or stores, unless it is said that nobody may see one without the other.
+    fn inHalves(b: *Build, t: Ty) bool {
+        return t.size() > (if (b.cg.arch == .avr) @as(u32, 1) else b.ptr.size());
     }
     fn strict(order: std.lang.AtomicOrder) bool {
         return order != .unordered and order != .monotonic;
@@ -1589,22 +3999,44 @@ pub const Build = struct {
         const ty = b.cg.typeOf(e.operand);
         try b.plainPointer(b.cg.typeOf(d.operand));
         if (!ty.hasRuntimeBits(b.cg.pt.zcu)) return b.set(i, &.{});
+        if (try b.atomWide(ty)) return b.set(i, &try b.rmw16(e.op(), try b.get1(d.operand), try b.pair(e.operand), b.num(ty), e.ordering()));
         const vt = try b.one(ty);
         const t = try b.atom(ty);
         const p = try b.get1(d.operand);
         const x = try b.get1(e.operand);
         const op = e.op();
         const flags: ir.Flags = .{ .ordered = strict(e.ordering()) };
-        if (op == .Xchg) return b.set(i, &.{try b.rebit(try b.add(.{ .op = .swap, .ty = t, .a = p, .c = try b.rebit(x, vt, t), .flags = flags }), t, vt)});
+        if (b.watched) {
+            const n = b.num(ty);
+            const whole = !vt.isFloat() and !b.oddFloat(ty);
+            const what: ?Watched = switch (op) {
+                .Xchg => .exchange,
+                .And => if (whole) .fetch_and else null,
+                .Or => if (whole) .fetch_or else null,
+                .Xor => if (whole) .fetch_xor else null,
+                .Nand => if (whole and n.bits == t.bits()) .fetch_nand else null,
+                .Add, .Sub => if (whole and n.bits == t.bits()) .fetch_add else null,
+                .Max, .Min => null,
+            };
+            if (what) |w| {
+                const y = if (op == .Sub) try b.un(.neg, t, x) else try b.rebit(x, vt, t);
+                const was = (try b.atomWatched(w, t.size(), p, &.{&.{y}}, &.{e.ordering()}))[0];
+                return b.set(i, &.{try b.rebit(was, t, vt)});
+            }
+        }
+        if (op == .Xchg) return b.set(i, &.{try b.rebit(try b.step1(.{ .op = .swap, .ty = t, .a = p, .c = try b.rebit(x, vt, t), .flags = flags }), t, vt)});
         const n = b.num(ty);
-        if (!vt.isFloat() and (op == .Add or op == .Sub)) {
-            if (n.bits != t.bits()) return no("odd atomic");
+        const lib = b.oddFloat(ty);
+        if (!vt.isFloat() and !lib and n.bits == t.bits() and (op == .Add or op == .Sub)) {
             const y = if (op == .Add) x else try b.un(.neg, t, x);
-            return b.set(i, &.{try b.add(.{ .op = .fetchadd, .ty = t, .a = p, .c = y, .flags = flags })});
+            return b.set(i, &.{try b.step1(.{ .op = .fetchadd, .ty = t, .a = p, .c = y, .flags = flags })});
         }
         // Again until nobody was in between.
         const s = try b.slotFor(t.size(), .@"8");
-        try b.store(t, try b.slotAddr(s), 0, try b.add(.{ .op = .load, .ty = t, .a = p, .flags = .{ .@"volatile" = true } }));
+        try b.store(t, try b.slotAddr(s), 0, if (b.watched)
+            (try b.atomWatched(.load, t.size(), p, &.{}, &.{.monotonic}))[0]
+        else
+            try b.add(.{ .op = .load, .ty = t, .a = p, .flags = .{ .@"volatile" = true, .ordered = b.inHalves(t) } }));
         const head = try b.newBlock();
         const end = try b.newBlock();
         try b.goto(head);
@@ -1616,13 +4048,20 @@ pub const Build = struct {
             .Or => try b.bin(.@"or", t, o, x),
             .Xor => try b.bin(.xor, t, o, x),
             .Nand => try b.wrap(try b.un(.not, t, try b.bin(.@"and", t, o, x)), t, n),
-            .Add => try b.bin(.fadd, vt, o, x),
-            .Sub => try b.bin(.fsub, vt, o, x),
-            .Max => try b.larger(true, vt, n.signed, o, x),
-            .Min => try b.larger(false, vt, n.signed, o, x),
+            .Add, .Sub => if (lib)
+                (try b.floatOp(if (op == .Add) .__addhf3 else .__subhf3, ty, &.{ &.{o}, &.{x} }))[0]
+            else if (vt.isFloat())
+                try b.bin(if (op == .Add) .fadd else .fsub, vt, o, x)
+            else
+                try b.wrap(try b.bin(if (op == .Add) .add else .sub, t, o, x), t, n),
+            .Max, .Min => if (lib) (try b.floatOp(if (op == .Max) .__fmaxh else .__fminh, ty, &.{ &.{o}, &.{x} }))[0] else try b.larger(op == .Max, vt, n.signed, o, x),
             .Xchg => unreachable,
         };
-        const was = try b.add(.{ .op = .cas, .ty = t, .a = p, .b = try b.rebit(new, vt, t), .c = old, .flags = flags });
+        const next = try b.rebit(new, vt, t);
+        const was = if (b.watched)
+            (try b.atomWatched(.compare_exchange_val, t.size(), p, &.{ &.{old}, &.{next} }, &.{ e.ordering(), failing(e.ordering()) }))[0]
+        else
+            try b.step1(.{ .op = .cas, .ty = t, .a = p, .b = next, .c = old, .flags = flags });
         try b.store(t, try b.slotAddr(s), 0, was);
         try b.branch(try b.cmp(.eq, t, was, old), end, head, 2);
         b.enter(end);
@@ -1634,11 +4073,19 @@ pub const Build = struct {
         const ty = b.cg.typeOf(e.expected_value);
         try b.plainPointer(b.cg.typeOf(e.ptr));
         if (!ty.hasRuntimeBits(b.cg.pt.zcu)) return no("empty atomic");
+        if (try b.atomWide(ty)) {
+            const want = try b.pair(e.expected_value);
+            const was = try b.cas16(try b.get1(e.ptr), want, try b.pair(e.new_value), .{ e.successOrder(), e.failureOrder() });
+            return b.set(i, &.{ was[0], was[1], try b.wideEq(.ne, was, want) });
+        }
         const vt = try b.one(ty);
         const t = try b.atom(ty);
         const want = try b.rebit(try b.get1(e.expected_value), vt, t);
         const new = try b.rebit(try b.get1(e.new_value), vt, t);
-        const was = try b.add(.{ .op = .cas, .ty = t, .a = try b.get1(e.ptr), .b = new, .c = want, .flags = .{ .ordered = strict(e.successOrder()) or strict(e.failureOrder()) } });
+        const was = if (b.watched)
+            (try b.atomWatched(.compare_exchange_val, t.size(), try b.get1(e.ptr), &.{ &.{want}, &.{new} }, &.{ e.successOrder(), e.failureOrder() }))[0]
+        else
+            try b.step1(.{ .op = .cas, .ty = t, .a = try b.get1(e.ptr), .b = new, .c = want, .flags = .{ .ordered = strict(e.successOrder()) or strict(e.failureOrder()) } });
         const failed = try b.cmp(.ne, t, was, want);
         if (d.ty.optionalReprIsPayload(b.cg.pt.zcu)) return b.set(i, &.{try b.sel(t, failed, was, try b.con(t, 0))});
         try b.set(i, &.{ try b.rebit(was, t, vt), failed });
@@ -1660,12 +4107,46 @@ pub const Build = struct {
             const w = try b.wideDivide("__divti3", p, q);
             return b.set(i, &try b.wideOp(.sub, w, .{ try b.resize(adjust, .i8, false, .i64), none2[0] }));
         }
+        if (b.oddFloat(ty)) {
+            const p = try b.get(d.lhs);
+            const q = try b.get(d.rhs);
+            if (kind == .div or kind == .floor) {
+                const w = try b.floatOp(.__divhf3, ty, &.{ p, q });
+                return b.set(i, try b.floatOp(if (kind == .div) .__trunch else .__floorh, ty, &.{w}));
+            }
+            const r = try b.floatOp(.__fmodh, ty, &.{ p, q });
+            if (kind == .rem) return b.set(i, r);
+            // The divisor's sign on the remainder: negative when they differ.
+            const last = r.len - 1;
+            const st = b.flat(ty).?.ty[last];
+            const sign = try b.imm(.@"and", st, q[last], @bitCast(@as(u64, 1) << @intCast(st.bits() - 1)));
+            const turned = try b.keep(r);
+            turned[last] = try b.bin(.xor, st, r[last], sign);
+            const zero = try b.con(st, 0);
+            const nil: [2]V = .{ if (last == 0) zero else try b.con(.i64, 0), zero };
+            const adjust = try b.floatCompare(.lt, ty, turned, nil[0..r.len]);
+            return b.set(i, try b.either(b.flat(ty).?, adjust, try b.floatOp(.__addhf3, ty, &.{ r, q }), r));
+        }
+        if (b.big(ty)) return b.set(i, &.{try b.bigBin(switch (kind) {
+            .div => "__divtruncei4",
+            .floor => "__divfloorei4",
+            .rem => "__remei4",
+            .mod => "__floormodei4",
+        }, ty, try b.bigNum(ty), try b.get1(d.lhs), try b.get1(d.rhs))});
         const t = try b.one(ty);
         const x = try b.get1(d.lhs);
         const y = try b.get1(d.rhs);
         if (t.isFloat()) {
-            if (kind == .rem or kind == .mod) return no("float remainder");
-            return b.set(i, &.{try b.round(t, try b.bin(.fdiv, t, x, y), if (kind == .div) 3 else 1)});
+            if (kind == .rem or kind == .mod) {
+                const r = (try b.floatOp(.__fmodh, ty, &.{ &.{x}, &.{y} }))[0];
+                if (kind == .rem) return b.set(i, &.{r});
+                const it = Ty.int(t.size());
+                const differ = try b.bin(.xor, it, try b.conv(.bitcast, it, t, r), try b.conv(.bitcast, it, t, y));
+                const some = try b.add(.{ .op = .fcmp, .ty = t, .cc = .ne, .a = r, .b = try b.con(t, 0) });
+                const adjust = try b.bin(.@"and", .i8, some, try b.cmp(.slt, it, differ, try b.con(it, 0)));
+                return b.set(i, &.{try b.sel(t, adjust, try b.bin(.fadd, t, r, y), r)});
+            }
+            return b.set(i, &.{try b.round(ty, t, try b.bin(.fdiv, t, x, y), if (kind == .div) 3 else 1)});
         }
         if (t.isVec()) return no("vector division");
         const n = b.num(ty);
@@ -1680,8 +4161,18 @@ pub const Build = struct {
         try b.set(i, &.{try b.bin(.sub, t, q, try b.resize(adjust, .i8, false, t))});
     }
 
-    fn round(b: *Build, t: Ty, x: V, mode: i64) Error!V {
-        if (!b.cg.can.round) return no("rounding");
+    /// The parts of one value or the other.
+    fn either(b: *Build, fl: Flat, c: V, x: []const V, y: []const V) Error![]const V {
+        var r: [Flat.max]V = undefined;
+        for (r[0..fl.n], fl.ty[0..fl.n], x, y) |*z, t, p, q| z.* = try b.sel(t, c, p, q);
+        return b.keep(r[0..fl.n]);
+    }
+
+    fn round(b: *Build, ty: Type, t: Ty, x: V, mode: i64) Error!V {
+        if (!b.cg.can.round) {
+            const base: Air.CompilerRtFunc = if (mode == 1) .__floorh else if (mode == 2) .__ceilh else .__trunch;
+            return (try b.floatOp(base, ty, &.{&.{x}}))[0];
+        }
         return b.add(.{ .op = .fround, .ty = t, .a = x, .imm = mode });
     }
 
@@ -1694,6 +4185,8 @@ pub const Build = struct {
             const less = try b.wideLess(b.num(ty).signed, p, q);
             return b.set(i, &if (max) try b.selWide(less, q, p) else try b.selWide(less, p, q));
         }
+        if (b.oddFloat(ty)) return b.set(i, try b.floatOp(if (max) .__fmaxh else .__fminh, ty, &.{ try b.get(d.lhs), try b.get(d.rhs) }));
+        if (b.big(ty)) return b.set(i, &.{try b.bigBin(if (max) "__maxei4" else "__minei4", ty, try b.bigNum(ty), try b.get1(d.lhs), try b.get1(d.rhs))});
         const t = try b.one(ty);
         if (t.isVec()) return no("vector minimum");
         try b.set(i, &.{try b.larger(max, t, b.num(ty).signed, try b.get1(d.lhs), try b.get1(d.rhs))});
@@ -1727,6 +4220,11 @@ pub const Build = struct {
             };
             return b.set(i, &try b.selWide(r.o, lim, r.r));
         }
+        if (b.big(ty)) return b.set(i, &.{try b.bigBin(switch (op) {
+            .add => "__addsatei4",
+            .sub => "__subsatei4",
+            else => "__mulsatei4",
+        }, ty, try b.bigNum(ty), try b.get1(d.lhs), try b.get1(d.rhs))});
         const t = try b.one(ty);
         const x = try b.get1(d.lhs);
         const y = try b.get1(d.rhs);
@@ -1744,16 +4242,49 @@ pub const Build = struct {
         try b.set(i, &.{try b.sel(t, r.o, lim, r.r)});
     }
 
+    /// A shift amount of more than 64 bits as one of 64: more than any width is as good as the most.
+    fn amountOf(b: *Build, ref: Air.Inst.Ref) Error!V {
+        const ty = b.cg.typeOf(ref);
+        const x = try b.get(ref);
+        var lo = x[0];
+        var more: V = undefined;
+        if (b.big(ty)) {
+            const size = b.tySize(ty);
+            if (b.f.big and size % 8 != 0) return no("shift amount");
+            lo = try b.load(.i64, x[0], b.limbAt(size, 0));
+            more = try b.load(.i64, x[0], b.limbAt(size, 1));
+            var at: u32 = 16;
+            while (at < size) : (at += 8) {
+                // Its memory may end in the middle.
+                const y = if (at + 8 <= size) try b.load(.i64, x[0], b.limbAt(size, at / 8)) else try b.loadCut(.i64, x[0], at, @intCast(size - at), false, .{});
+                more = try b.bin(.@"or", .i64, more, y);
+            }
+        } else more = x[1];
+        return b.sel(.i64, try b.cmp(.ne, .i64, more, try b.con(.i64, 0)), try b.con(.i64, 1 << 32), lo);
+    }
     fn shiftSaturate(b: *Build, i: Air.Inst.Index) Error!void {
         const d = b.cg.air.instructions.items(.data)[@backingInt(i)].bin_op;
         const ty = b.cg.typeOf(d.lhs);
+        const by = b.cg.typeOf(d.rhs);
+        const long = b.wide(by) or b.big(by);
+        if (b.wide(ty) or b.big(ty)) {
+            const n = try b.bigNum(ty);
+            const m = b.num(by);
+            if (m.signed) return no("signed shift");
+            const k = if (long) try b.amountOf(d.rhs) else try b.amount(d.rhs);
+            const r = try b.fresh(b.tySize(ty), b.tyAlign(ty));
+            _ = try b.limbs("__shlsatei4", .void, &.{
+                .{ .p = r }, .{ .p = try b.inMemory(ty, try b.get(d.lhs)) }, .{ .u64 = k }, .{ .n = n.bits }, .{ .n = @intFromBool(n.signed) },
+            });
+            return b.set(i, if (b.wide(ty)) try b.read(ty, r, 0, false) else &.{try b.filled(ty, n, r)});
+        }
         const t = try b.one(ty);
-        const st = try b.one(b.cg.typeOf(d.rhs));
+        const st: Ty = if (long) .i64 else try b.one(by);
         if (t.isVec()) return no("vector saturation");
         const n = b.num(ty);
-        if (b.num(b.cg.typeOf(d.rhs)).signed) return no("signed shift");
+        if (b.num(by).signed) return no("signed shift");
         const x = try b.get1(d.lhs);
-        const full = try b.get1(d.rhs);
+        const full = if (long) try b.amountOf(d.rhs) else try b.get1(d.rhs);
         // The amount may be anything here: from the width on, only zero stays.
         const far = try b.cmp(.uge, st, full, try b.con(st, n.bits));
         const y = try b.imm(.@"and", t, try b.resize(full, st, false, t), t.bits() - 1);
@@ -1766,11 +4297,52 @@ pub const Build = struct {
         try b.set(i, &.{try b.sel(t, over, lim, w)});
     }
 
-    /// Leading zeros of a 64-bit value that is not zero, or of any with the instruction.
+    // Counts of a 64-bit value, all of them right for zero.
+
+    fn ones64(b: *Build, x: V) Error!V {
+        if (b.cg.can.popcnt) return b.un(.popcnt, .i64, x);
+        // Pairs, then fours, then bytes; the product adds the bytes at the top.
+        const c1: i64 = 0x5555555555555555;
+        const c2: i64 = 0x3333333333333333;
+        const c4: i64 = 0x0f0f0f0f0f0f0f0f;
+        const p = try b.bin(.sub, .i64, x, try b.imm(.@"and", .i64, try b.imm(.shr, .i64, x, 1), c1));
+        const q = try b.bin(.add, .i64, try b.imm(.@"and", .i64, p, c2), try b.imm(.@"and", .i64, try b.imm(.shr, .i64, p, 2), c2));
+        const r = try b.imm(.@"and", .i64, try b.bin(.add, .i64, q, try b.imm(.shr, .i64, q, 4)), c4);
+        return b.imm(.shr, .i64, try b.imm(.mul, .i64, r, 0x0101010101010101), 56);
+    }
+    fn lead64(b: *Build, x0: V) Error!V {
+        if (b.cg.can.clz) return b.un(.clz, .i64, x0);
+        // Every bit below the highest set: what is left over is above it.
+        var x = x0;
+        for ([_]i64{ 1, 2, 4, 8, 16, 32 }) |k| x = try b.bin(.@"or", .i64, x, try b.imm(.shr, .i64, x, k));
+        return b.ones64(try b.un(.not, .i64, x));
+    }
+    fn trail64(b: *Build, x: V, not_zero: bool) Error!V {
+        if (b.cg.can.ctz or (not_zero and b.cg.can.bsf)) return b.un(.ctz, .i64, x);
+        if (!b.cg.can.bsf) return b.ones64(try b.bin(.@"and", .i64, try b.un(.not, .i64, x), try b.imm(.sub, .i64, x, 1)));
+        return b.sel(.i64, try b.cmp(.eq, .i64, x, try b.con(.i64, 0)), try b.con(.i64, 64), try b.un(.ctz, .i64, x));
+    }
+    fn swapBytes(b: *Build, t: Ty, x0: V) Error!V {
+        if (b.cg.can.bswap) return b.un(.bswap, t, x0);
+        var x = x0;
+        const masks = [_]u64{ 0x00ff00ff00ff00ff, 0x0000ffff0000ffff };
+        for (masks, [_]i64{ 8, 16 }) |m, k| {
+            const hi = try b.imm(.@"and", t, try b.imm(.shr, t, x, k), @bitCast(m));
+            const lo = try b.imm(.shl, t, try b.imm(.@"and", t, x, @bitCast(m)), k);
+            x = try b.bin(.@"or", t, hi, lo);
+        }
+        if (t == .i32) return x;
+        return b.bin(.@"or", t, try b.imm(.shl, t, x, 32), try b.imm(.shr, t, x, 32));
+    }
+
     fn countBits(b: *Build, i: Air.Inst.Index, op: ir.Op) Error!void {
         const d = b.cg.air.instructions.items(.data)[@backingInt(i)].ty_op;
         const ty = b.cg.typeOf(d.operand);
         if (b.wide(ty)) return b.countWide(i, op);
+        if (b.big(ty)) {
+            const r = try b.limbs(if (op == .clz) "__clzei4" else if (op == .ctz) "__ctzei4" else "__popcountei4", .u32, &.{ .{ .p = try b.get1(d.operand) }, .{ .n = (try b.bigNum(ty)).bits } });
+            return b.set(i, &.{try b.resize(r[0], .i32, false, try b.one(d.ty))});
+        }
         const t = try b.one(ty);
         if (t.isVec()) return no("vector bit count");
         const rt = try b.one(d.ty);
@@ -1779,17 +4351,12 @@ pub const Build = struct {
         var x = try b.resize(try b.get1(d.operand), t, false, .i64);
         if (n.signed and n.bits < 64) x = try b.imm(.@"and", .i64, x, ones(n.bits));
         const r = switch (op) {
-            .clz => if (b.cg.can.clz)
-                try b.imm(.sub, .i64, try b.un(.clz, .i64, x), 64 - @as(i64, n.bits))
-            else
-                return no("leading zeros"),
+            .clz => if (n.bits == 64) try b.lead64(x) else try b.imm(.sub, .i64, try b.lead64(x), 64 - @as(i64, n.bits)),
             .ctz => if (n.bits < 64)
-                try b.un(.ctz, .i64, try b.imm(.@"or", .i64, x, @bitCast(@as(u64, 1) << @intCast(n.bits))))
-            else if (b.cg.can.ctz)
-                try b.un(.ctz, .i64, x)
+                try b.trail64(try b.imm(.@"or", .i64, x, @bitCast(@as(u64, 1) << @intCast(n.bits))), true)
             else
-                try b.sel(.i64, try b.cmp(.eq, .i64, x, try b.con(.i64, 0)), try b.con(.i64, 64), try b.un(.ctz, .i64, x)),
-            else => if (b.cg.can.popcnt) try b.un(.popcnt, .i64, x) else return no("bit count"),
+                try b.trail64(x, false),
+            else => try b.ones64(x),
         };
         try b.set(i, &.{try b.resize(r, .i64, false, rt)});
     }
@@ -1802,27 +4369,22 @@ pub const Build = struct {
         const hi = if (n.signed) try b.wrap(x[1], .i64, .{ .bits = n.bits - 64, .signed = false }) else x[1];
         const r = switch (op) {
             .clz => blk: {
-                if (!b.cg.can.clz) return no("leading zeros");
-                const low = try b.imm(.add, .i64, try b.un(.clz, .i64, x[0]), 64);
-                const all = try b.sel(.i64, try b.cmp(.eq, .i64, hi, zero), low, try b.un(.clz, .i64, hi));
+                const low = try b.imm(.add, .i64, try b.lead64(x[0]), 64);
+                const all = try b.sel(.i64, try b.cmp(.eq, .i64, hi, zero), low, try b.lead64(hi));
                 break :blk try b.imm(.sub, .i64, all, 128 - @as(i64, n.bits));
             },
             .ctz => blk: {
-                if (!b.cg.can.ctz) return no("trailing zeros");
                 const top = if (n.bits < 128) try b.imm(.@"or", .i64, hi, @bitCast(@as(u64, 1) << @intCast(n.bits - 64))) else hi;
-                const high = try b.imm(.add, .i64, try b.un(.ctz, .i64, top), 64);
-                break :blk try b.sel(.i64, try b.cmp(.eq, .i64, x[0], zero), high, try b.un(.ctz, .i64, x[0]));
+                const high = try b.imm(.add, .i64, try b.trail64(top, n.bits < 128), 64);
+                break :blk try b.sel(.i64, try b.cmp(.eq, .i64, x[0], zero), high, try b.trail64(x[0], false));
             },
-            else => blk: {
-                if (!b.cg.can.popcnt) return no("bit count");
-                break :blk try b.bin(.add, .i64, try b.un(.popcnt, .i64, x[0]), try b.un(.popcnt, .i64, hi));
-            },
+            else => try b.bin(.add, .i64, try b.ones64(x[0]), try b.ones64(hi)),
         };
         try b.set(i, &.{try b.resize(r, .i64, false, try b.one(d.ty))});
     }
     /// The bits of a 64-bit value from the other end.
     fn reverse(b: *Build, x0: V) Error!V {
-        var x = try b.un(.bswap, .i64, x0);
+        var x = try b.swapBytes(.i64, x0);
         for ([_]u6{ 4, 2, 1 }, [_]u64{ 0x0f0f0f0f0f0f0f0f, 0x3333333333333333, 0x5555555555555555 }) |k, m| {
             const hi = try b.imm(.@"and", .i64, try b.imm(.shr, .i64, x, k), @bitCast(m));
             const lo = try b.imm(.shl, .i64, try b.imm(.@"and", .i64, x, @bitCast(m)), k);
@@ -1835,6 +4397,11 @@ pub const Build = struct {
         const d = b.cg.air.instructions.items(.data)[@backingInt(i)].ty_op;
         const from = b.cg.typeOf(d.operand);
         if (!d.ty.hasRuntimeBits(b.cg.pt.zcu)) return b.set(i, &.{});
+        if (b.big(d.ty)) return b.set(i, &.{try b.bigFrom(d.ty, from, if (from.hasRuntimeBits(b.cg.pt.zcu)) try b.get(d.operand) else &.{})});
+        if (b.wide(d.ty) and b.big(from)) {
+            const p = try b.get1(d.operand);
+            return b.set(i, &try b.wrapWide(.{ try b.load(.i64, p, b.limbAt(b.tySize(from), 0)), try b.load(.i64, p, b.limbAt(b.tySize(from), 1)) }, b.num(d.ty)));
+        }
         if (b.wide(d.ty)) {
             const zero = try b.con(.i64, 0);
             if (!from.hasRuntimeBits(b.cg.pt.zcu)) return b.set(i, &.{ zero, zero });
@@ -1862,9 +4429,9 @@ pub const Build = struct {
     }
     /// An integer above 128 bits lives in memory; taking its low part is all that is known about it.
     fn lowPart(b: *Build, i: Air.Inst.Index, from: Type, ref: Air.Inst.Ref, narrow: bool, to: Type) Error!void {
-        if (from.zigTypeTag(b.cg.pt.zcu) != .int) return no("wide integer");
+        if (!b.big(from)) return no("vector cast");
         const t = try b.one(to);
-        const r = try b.load(t, (try b.get(ref))[0], 0);
+        const r = try b.load(t, (try b.get(ref))[0], if (b.f.big) @intCast(b.tySize(from) - t.size()) else 0);
         try b.set(i, &.{if (narrow) try b.wrap(r, t, b.num(to)) else r});
     }
 
@@ -1876,7 +4443,7 @@ pub const Build = struct {
         if (!to.hasRuntimeBits(zcu)) return b.set(i, &.{});
         const a = b.flat(from);
         const c = b.flat(to);
-        if (a != null and c != null and a.?.n == c.?.n) same: {
+        if (a != null and c != null and a.?.n == c.?.n and std.mem.eql(u8, &a.?.cut, &c.?.cut)) same: {
             var r: [Flat.max]V = undefined;
             for (x, a.?.ty[0..x.len], c.?.ty[0..x.len], a.?.off[0..x.len], c.?.off[0..x.len], r[0..x.len]) |v, f1, t, o1, o2, *y| {
                 if (f1.size() != t.size() or o1 != o2) break :same;
@@ -1895,19 +4462,42 @@ pub const Build = struct {
             return b.set(i, r[0..x.len]);
         }
         if (from.zigTypeTag(zcu) == .error_union and to.zigTypeTag(zcu) == .error_union) return b.set(i, x);
-        if (from.abiSize(zcu) != to.abiSize(zcu)) return no("bit cast");
+        // The parts of an f80 lie elsewhere than those of a big-endian integer of 80 bits.
+        if (b.f.big) for ([_]Type{ from, to }, [_]Type{ to, from }, 0..) |t, other, k| {
+            if (!t.isRuntimeFloat() or t.floatBits(b.cg.target) != 80) continue;
+            if (!b.wide(other)) return no("bit cast");
+            if (k == 1) return b.set(i, &.{ x[0], try b.conv(.trunc, .i16, .i64, x[1]) });
+            return b.set(i, &try b.wrapWide(.{ x[0], try b.conv(.zext, .i64, .i16, x[1]) }, b.num(to)));
+        };
+        // The same bits in memory, the first of them in the same place.
         for ([_]Type{ from, to }) |t| switch (t.zigTypeTag(zcu)) {
-            .int, .@"enum" => if (t.intInfo(zcu).bits != t.abiSize(zcu) * 8) return no("bit cast"),
-            .vector, .array => {
-                const e = t.childType(zcu);
-                if (e.bitSize(zcu) != e.abiSize(zcu) * 8) return no("bit cast");
+            .int, .@"enum", .bool, .float, .pointer => {},
+            .vector => {
+                const c1 = t.childType(zcu);
+                if (!b.ofBits(t) and c1.bitSize(zcu) != c1.abiSize(zcu) * 8) return no("bit cast");
             },
-            .@"struct", .@"union" => if (t.containerLayout(zcu) == .@"bitpack" and t.bitSize(zcu) != t.abiSize(zcu) * 8) return no("bit cast"),
-            .float => if (t.floatBits(b.cg.target) == 80) return no("bit cast"),
-            .pointer => {},
+            .array => {
+                const c1 = t.childType(zcu);
+                if (c1.bitSize(zcu) != c1.abiSize(zcu) * 8) return no("bit cast");
+            },
+            .@"struct", .@"union" => if (t.containerLayout(zcu) != .@"bitpack" and from.abiSize(zcu) != to.abiSize(zcu)) return no("bit cast"),
             else => return no("bit cast"),
         };
-        try b.set(i, try b.read(to, try b.inMemory(from, x), 0, false));
+        const p = try b.fresh(@max(from.abiSize(zcu), to.abiSize(zcu)), b.tyAlign(from).max(b.tyAlign(to)));
+        try b.write(from, p, 0, x, false);
+        if (b.big(to)) {
+            const n = try b.bigNum(to);
+            if (n.bits % 64 != 0) _ = try b.limbs("__resizeei4", .void, &.{ .{ .p = p }, .{ .n = n.bits }, .{ .n = @intFromBool(n.signed) }, .{ .p = p }, .{ .n = n.bits }, .{ .n = @intFromBool(n.signed) } });
+            _ = try b.filled(to, n, p);
+        }
+        if (c == null) return b.set(i, &.{p});
+        const r = try b.read(to, p, 0, false);
+        if (b.wide(to)) return b.set(i, &try b.wrapWide(r[0..2].*, b.num(to)));
+        switch (to.zigTypeTag(zcu)) {
+            .int, .@"enum", .bool => try b.set(i, &.{try b.wrap(r[0], c.?.ty[0], b.num(to))}),
+            .@"struct", .@"union" => try b.set(i, if (to.containerLayout(zcu) == .@"bitpack") &.{try b.wrap(r[0], c.?.ty[0], b.num(to))} else r),
+            else => try b.set(i, r),
+        }
     }
 
     /// base + index * size: what a load or store can hold of it.
@@ -1916,19 +4506,75 @@ pub const Build = struct {
         const x = try b.get1(index);
         if (b.f.constOf(x)) |k| return .{ .a = p, .o = k *% @as(i64, @intCast(size)) };
         if (size == 1 or size == 2 or size == 4 or size == 8) return .{ .a = p, .i = x, .s = @intCast(@ctz(size)) };
-        return .{ .a = p, .i = try b.imm(.mul, .i64, x, @intCast(size)) };
+        return .{ .a = p, .i = try b.imm(.mul, b.ptr, x, @intCast(size)) };
     }
     fn addrOf(b: *Build, p: Place) Error!V {
         if (p.i == none) return b.plus(p.a, p.o);
-        const x = if (p.s == 0) p.i else try b.imm(.shl, .i64, p.i, p.s);
-        return b.plus(try b.bin(.add, .i64, p.a, x), p.o);
+        const x = if (p.s == 0) p.i else try b.imm(.shl, b.ptr, p.i, p.s);
+        return b.plus(try b.bin(.add, b.ptr, p.a, x), p.o);
     }
     fn readElement(b: *Build, i: Air.Inst.Index, ty: Type, p: Place, vol: bool) Error!void {
         if (!ty.hasRuntimeBits(b.cg.pt.zcu)) return b.set(i, &.{});
-        if (b.flat(ty)) |fl| if (fl.n == 1) {
+        if (b.flat(ty)) |fl| if (fl.n == 1 and !fl.isCut(0) and !b.asBits(ty, fl.ty[0], p.o + fl.off[0]) and b.step(p.a, p.o + fl.off[0]) >= fl.ty[0].size()) {
             return b.set(i, &.{try b.add(.{ .op = .load, .ty = fl.ty[0], .a = p.a, .b = p.i, .scale = p.s, .imm = p.o + fl.off[0], .flags = .{ .@"volatile" = vol } })});
         };
         try b.set(i, try b.read(ty, try b.addrOf(p), 0, vol));
+    }
+
+    /// AVR: which 64 KB of the program memory such a pointer points into, or null.
+    fn flashOf(b: *Build, pty: Type) ?u8 {
+        if (b.cg.arch != .avr) return null;
+        return switch (pty.ptrInfo(b.cg.pt.zcu).flags.address_space) {
+            .flash => 0,
+            .flash1 => 1,
+            .flash2 => 2,
+            .flash3 => 3,
+            .flash4 => 4,
+            .flash5 => 5,
+            else => null,
+        };
+    }
+    /// The processor writes these "functions" (avr/opt.sig): the address is in Z, and the result ends
+    /// in r25 or is r24.
+    pub const flash_names = names: {
+        var t: [6][4][]const u8 = undefined;
+        for (0..6) |k| {
+            for (0..4) |lg| t[k][lg] = "\x00flash" ++ [2]u8{ @intCast('0' + k), @intCast('0' + (1 << lg)) };
+        }
+        break :names t;
+    };
+    fn loadFlash(b: *Build, space: u8, t: Ty, p: V) Error!V {
+        const lg = @ctz(t.size());
+        const id = try b.number(.{ .name = flash_names[space][lg] });
+        const at: u8 = ([4]u8{ 24, 24, 22, 18 })[lg];
+        const r = (try b.emitCall(.auto, id, none, &.{p}, &.{ir.Loc.gp(30)}, 0, &.{.{ .loc = ir.Loc.gp(at), .off = 0, .ty = t }}))[0];
+        const own = ((@as(u32, 1) << @intCast(t.size())) - 1) << @intCast(at);
+        // Z moves on, and r0 passes bytes.
+        b.f.call(r).gp_clobber = 0xc000_0001 | own;
+        b.f.call(r).sse_clobber = 0;
+        return r;
+    }
+    fn readFlash(b: *Build, ty: Type, space: u8, p: V, vol: bool) Error![]const V {
+        const size = b.tySize(ty);
+        const fl = b.flat(ty);
+        if (fl) |x| if (x.n == 1 and !x.isCut(0)) return b.keep(&.{try b.loadFlash(space, x.ty[0], p)});
+        const to = try b.fresh(size, b.tyAlign(ty));
+        try b.copyFlash(space, to, p, size);
+        if (fl == null) return b.keep(&.{to});
+        return b.read(ty, to, 0, vol);
+    }
+    fn copyFlash(b: *Build, space: u8, to: V, from: V, size: u64) Error!void {
+        if (size > 16 and space == 0) {
+            _ = try b.libcall("__sig_flash_copy", &.{ to, from, try b.con(b.ptr, @intCast(size)) });
+            return;
+        }
+        if (size > 256) return no("a copy from this part of the program memory");
+        var at: u32 = 0;
+        while (at < size) {
+            const t = Ty.int(@intCast(@min(4, std.math.floorPowerOfTwo(u64, size - at))));
+            try b.store(t, to, at, try b.loadFlash(space, t, try b.plus(from, at)));
+            at += t.size();
+        }
     }
 
     /// How far behind the pointer its value lies: one to a vector's element points at the
@@ -1943,15 +4589,18 @@ pub const Build = struct {
             },
             else => |x| @backingInt(x),
         };
-        if (info.flags.address_space != .generic) return no("address space");
+        if (!b.isPlain(info.flags.address_space)) return no("address space");
         const child: Type = .fromInterned(info.child);
         if (!b.likeArray(try b.cg.pt.vectorType(.{ .len = info.packed_offset.host_size, .child = info.child }))) return no("packed pointer");
         return @intCast(k * child.abiSize(zcu));
     }
+    fn isPlain(b: *Build, space: std.lang.AddressSpace) bool {
+        return space == .generic or std.mem.findScalar(std.lang.AddressSpace, b.cg.spaces, space) != null;
+    }
     fn plainPointer(b: *Build, ty: Type) Error!void {
         const info = ty.ptrInfo(b.cg.pt.zcu);
         if (info.packed_offset.host_size != 0 or info.flags.vector_index != .none) return no("packed pointer");
-        if (info.flags.address_space != .generic) return no("address space");
+        if (!b.isPlain(info.flags.address_space)) return no("address space");
     }
 
     fn fieldPtr(b: *Build, i: Air.Inst.Index, to: Type, ref: Air.Inst.Ref, index: u32) Error!void {
@@ -1969,11 +4618,11 @@ pub const Build = struct {
         const ty = b.cg.typeOf(ref);
         if (ty.isSlice(zcu)) {
             const n = (try b.get(ref))[1];
-            return if (size == 1) n else b.imm(.mul, .i64, n, @intCast(size));
+            return if (size == 1) n else b.imm(.mul, b.ptr, n, @intCast(size));
         }
         const c = ty.childType(zcu);
         if (c.zigTypeTag(zcu) != .array) return no("length");
-        return b.con(.i64, @intCast(c.arrayLen(zcu) * size));
+        return b.con(b.ptr, @intCast(c.arrayLen(zcu) * size));
     }
 
     fn setMemory(b: *Build, i: Air.Inst.Index, safe: bool) Error!void {
@@ -1985,12 +4634,14 @@ pub const Build = struct {
         const size = ety.abiSize(zcu);
         const p = try b.slicePtr(d.lhs);
         const n = try b.byteLen(d.lhs, size);
+        b.setNear(if (b.cg.typeOf(d.lhs).isSlice(zcu)) b.cg.typeOf(d.lhs).slicePtrFieldType(zcu) else b.cg.typeOf(d.lhs));
+        defer b.near = 0;
         if (b.isUndef(d.rhs)) {
             if (!safe) return;
-            _ = try b.libcall("memset", &.{ p, try b.con(.i32, 0xaa), n });
+            _ = try b.libcall("memset", &.{ p, try b.con(b.cInt(), 0xaa), n });
             return;
         }
-        const fl = b.flat(ety) orelse return no("memset of a large element");
+        const fl = b.flat(ety) orelse return b.repeat(ety, p, n, try b.get(d.rhs));
         const x = try b.get(d.rhs);
         // Every byte the same?
         var byte: ?u8 = null;
@@ -2009,37 +4660,41 @@ pub const Build = struct {
             const c = b.f.constOf(n);
             if (c != null and c.? <= 128) {
                 const w = try b.con(.i64, @bitCast(@as(u64, byte.?) *% 0x0101010101010101));
+                const most = if (b.cg.can.strict) @min(b.step(p, 0), b.multiple(ety)) else 16;
                 var at: i64 = 0;
                 while (at < c.?) {
                     const left = c.? - at;
-                    const t: Ty = if (left >= 8) .i64 else if (left >= 4) .i32 else if (left >= 2) .i16 else .i8;
+                    const t: Ty = if (left >= 8 and most >= 8) .i64 else if (left >= 4 and most >= 4) .i32 else if (left >= 2 and most >= 2) .i16 else .i8;
                     try b.store(t, p, at, if (t == .i64) w else try b.con(t, b.f.insts[w].imm));
                     at += t.size();
                 }
                 return;
             }
-            _ = try b.libcall("memset", &.{ p, try b.con(.i32, byte.?), n });
+            _ = try b.libcall("memset", &.{ p, try b.con(b.cInt(), byte.?), n });
             return;
         }
         if (size == 1) {
-            const w = try b.resize(if (fl.ty[0] == .i8) x[0] else return no("memset"), .i8, false, .i32);
+            const w = try b.resize(if (fl.ty[0] == .i8) x[0] else return no("memset"), .i8, false, b.cInt());
             _ = try b.libcall("memset", &.{ p, w, n });
             return;
         }
-        // One element after the other.
+        try b.repeat(ety, p, n, x);
+    }
+    /// One element after the other, in `n` bytes.
+    fn repeat(b: *Build, ety: Type, p: V, n: V, x: []const V) Error!void {
         const s = try b.f.newSlot(8, 3);
         const head = try b.newBlock();
         const in = try b.newBlock();
         const end = try b.newBlock();
-        try b.store(.i64, try b.slotAddr(s), 0, p);
-        const stop = try b.bin(.add, .i64, p, n);
+        try b.store(b.ptr, try b.slotAddr(s), 0, p);
+        const stop = try b.bin(.add, b.ptr, p, n);
         try b.goto(head);
         b.enter(head);
-        const at = try b.load(.i64, try b.slotAddr(s), 0);
-        try b.branch(try b.cmp(.ne, .i64, at, stop), in, end, 2);
+        const at = try b.load(b.ptr, try b.slotAddr(s), 0);
+        try b.branch(try b.cmp(.ne, b.ptr, at, stop), in, end, 2);
         b.enter(in);
         try b.write(ety, at, 0, x, false);
-        try b.store(.i64, try b.slotAddr(s), 0, try b.imm(.add, .i64, at, @intCast(size)));
+        try b.store(b.ptr, try b.slotAddr(s), 0, try b.imm(.add, b.ptr, at, @intCast(b.tySize(ety))));
         try b.goto(head);
         b.enter(end);
     }
@@ -2047,65 +4702,152 @@ pub const Build = struct {
     // Switches.
 
     fn caseLess(_: void, x: Case, y: Case) bool {
-        return x.x < y.x;
+        return x.lo < y.lo;
     }
+    /// Sorted, and neighbours that go to the same place joined.
+    fn runs(cs: []Case) []Case {
+        std.mem.sortUnstable(Case, cs, {}, caseLess);
+        var n: usize = 0;
+        for (cs) |c| {
+            if (n > 0 and cs[n - 1].to == c.to and cs[n - 1].hi +% 1 == c.lo) {
+                cs[n - 1].hi = c.hi;
+                continue;
+            }
+            cs[n] = c;
+            n += 1;
+        }
+        return cs[0..n];
+    }
+    fn addCase(b: *Build, t: Ty, lo: i64, hi: i64, to: B) Error!void {
+        if (b.switches.len - b.nswitch < 2) return error.NoSpace;
+        const x: u64 = @bitCast(ir.zeroExtend(lo, t.bits()));
+        const y: u64 = @bitCast(ir.zeroExtend(hi, t.bits()));
+        if (x <= y) {
+            b.switches[b.nswitch] = .{ .lo = x, .hi = y, .to = to };
+            b.nswitch += 1;
+            return;
+        }
+        // From below zero to above: without sign that is both ends.
+        b.switches[b.nswitch] = .{ .lo = 0, .hi = y, .to = to };
+        b.switches[b.nswitch + 1] = .{ .lo = x, .hi = @bitCast(ir.zeroExtend(-1, t.bits())), .to = to };
+        b.nswitch += 2;
+    }
+    /// Branches on `x`; `cs` are what `runs` gives.
     fn tree(b: *Build, t: Ty, x: V, cs: []const Case, other: B) Error!void {
+        if (cs.len > 2 and try b.inSet(t, x, cs, other)) return;
         if (cs.len <= 3) {
             for (cs) |c| {
                 const on = try b.newBlock();
-                try b.branch(try b.cmp(.eq, t, x, try b.con(t, @bitCast(c.x))), c.to, on, 0);
+                const c_ = if (c.lo == c.hi)
+                    try b.cmp(.eq, t, x, try b.con(t, @bitCast(c.lo)))
+                else
+                    try b.cmp(.ule, t, try b.minus(t, x, c.lo), try b.con(t, @bitCast(c.hi - c.lo)));
+                try b.branch(c_, c.to, on, 0);
                 b.enter(on);
             }
             return b.goto(other);
         }
+        if (cs.len > 4 and try b.table(t, x, cs, other)) return;
         const mid = cs.len / 2;
         const lo = try b.newBlock();
         const hi = try b.newBlock();
-        try b.branch(try b.cmp(.ult, t, x, try b.con(t, @bitCast(cs[mid].x))), lo, hi, 0);
+        try b.branch(try b.cmp(.ult, t, x, try b.con(t, @bitCast(cs[mid].lo))), lo, hi, 0);
         b.enter(lo);
         try b.tree(t, x, cs[0..mid], other);
         b.enter(hi);
         try b.tree(t, x, cs[mid..], other);
     }
-    fn constItem(b: *Build, ref: Air.Inst.Ref, t: Ty) Error!i64 {
-        const v = ref.toInterned() orelse return no("switch item");
-        return switch (try codegen.lowerValue(b.cg.pt, .fromInterned(v), b.cg.target)) {
-            .immediate => |x| ir.signExtend(@bitCast(x), t.bits()),
-            else => no("switch item"),
-        };
+    fn minus(b: *Build, t: Ty, x: V, n: u64) Error!V {
+        return if (n == 0) x else b.imm(.sub, t, x, @bitCast(n));
     }
-    fn switchOn(b: *Build, i: Air.Inst.Index, x: V, ty: Type) Error!void {
+    /// One place for all of `cs`, close together: a bit for each value.
+    fn inSet(b: *Build, t: Ty, x: V, cs: []const Case, other: B) Error!bool {
+        const lo = cs[0].lo;
+        const span = cs[cs.len - 1].hi - lo;
+        if (span >= b.ptr.bits() or t.size() > b.ptr.size()) return false;
+        var set_: u64 = 0;
+        for (cs) |c| {
+            if (c.to != cs[0].to) return false;
+            // Never all 64: then there would be one run.
+            set_ |= ((@as(u64, 1) << @intCast(c.hi - c.lo + 1)) - 1) << @intCast(c.lo - lo);
+        }
+        const at = try b.minus(t, x, lo);
+        const near = try b.newBlock();
+        try b.branch(try b.cmp(.ule, t, at, try b.con(t, @bitCast(span))), near, other, 0);
+        b.enter(near);
+        const bits = try b.bin(.shr, b.ptr, try b.con(b.ptr, @bitCast(set_)), try b.resize(at, t, false, b.ptr));
+        try b.branch(try b.cmp(.ne, b.ptr, try b.imm(.@"and", b.ptr, bits, 1), try b.con(b.ptr, 0)), cs[0].to, other, 0);
+        return true;
+    }
+    /// `cs` as one jump, if they are close enough together.
+    fn table(b: *Build, t: Ty, x: V, cs: []const Case, other: B) Error!bool {
+        const lo = cs[0].lo;
+        const span = cs[cs.len - 1].hi - lo;
+        if (span >= 1024 or t.size() > b.ptr.size()) return false;
+        var n: u64 = 0;
+        for (cs) |c| n += c.hi - c.lo + 1;
+        if (span + 1 > 8 * n) return false;
+        const count_: u32 = @intCast(span + 1);
+        const at = try b.f.newExtra(2 + @as(u32, @intCast(cs.len)) + 1 + count_);
+        const ex = b.f.extra[at..];
+        // The successors, each once.
+        ex[2] = other;
+        var ns: u32 = 1;
+        for (cs) |c| {
+            if (std.mem.indexOfScalar(u32, ex[2..][0..ns], c.to) != null) continue;
+            ex[2 + ns] = c.to;
+            ns += 1;
+        }
+        ex[0] = ns;
+        ex[1] = count_;
+        const list = ex[2 + ns ..][0..count_];
+        @memset(list, 0);
+        for (cs) |c| {
+            const k: u32 = @intCast(std.mem.indexOfScalar(u32, ex[2..][0..ns], c.to).?);
+            @memset(list[@intCast(c.lo - lo)..@intCast(c.hi - lo + 1)], k);
+        }
+        // Compared first: the index has to be right in all of its bits.
+        const index = try b.resize(try b.minus(t, x, lo), t, false, b.ptr);
+        _ = try b.add(.{ .op = .table, .ty = b.ptr, .a = index, .aux = at });
+        b.done = true;
+        return true;
+    }
+    fn constItem(b: *Build, ref: Air.Inst.Ref, t: Ty) Error!i64 {
+        return b.numberOf(.fromInterned(ref.toInterned() orelse return no("switch item")), t);
+    }
+    fn switchOn(b: *Build, i: Air.Inst.Index, x: []const V, ty: Type) Error!void {
         const sw = b.cg.air.unwrapSwitch(i);
-        const t = try b.one(ty);
-        if (!t.isInt()) return no("switch");
-        const signed = b.num(ty).signed;
-        const other = try b.newBlock();
         const first = b.nswitch;
         defer b.nswitch = first;
         const base = b.f.nb;
         for (0..sw.cases_len) |_| _ = try b.newBlock();
+        const other = try b.newBlock();
         var it = sw.iterateCases();
-        while (it.next()) |c| {
-            const to: B = @intCast(base + c.idx);
-            for (c.items) |item| {
-                if (b.nswitch == b.switches.len) return error.NoSpace;
-                b.switches[b.nswitch] = .{ .x = @bitCast(ir.zeroExtend(try b.constItem(item, t), t.bits())), .to = to };
-                b.nswitch += 1;
+        if (b.wide(ty) or b.big(ty)) {
+            while (it.next()) |c| {
+                const to: B = @intCast(base + c.idx);
+                for (c.items) |item| try b.onCase(try b.wideTest(.eq, ty, x, try b.get(item)), to);
+                for (c.ranges) |r| {
+                    const above = try b.wideTest(.gte, ty, x, try b.get(r[0]));
+                    const below = try b.wideTest(.lte, ty, x, try b.get(r[1]));
+                    try b.onCase(try b.bin(.@"and", .i8, above, below), to);
+                }
             }
-            for (c.ranges) |r| {
-                const lo = try b.con(t, try b.constItem(r[0], t));
-                const hi = try b.con(t, try b.constItem(r[1], t));
-                const two = try b.newBlock();
-                const on = try b.newBlock();
-                try b.branch(try b.cmp(if (signed) .sge else .uge, t, x, lo), two, on, 0);
-                b.enter(two);
-                try b.branch(try b.cmp(if (signed) .sle else .ule, t, x, hi), to, on, 0);
-                b.enter(on);
+            try b.goto(other);
+        } else {
+            const t = try b.one(ty);
+            if (!t.isInt() or x.len != 1) return no("switch");
+            while (it.next()) |c| {
+                const to: B = @intCast(base + c.idx);
+                for (c.items) |item| {
+                    const n = try b.constItem(item, t);
+                    try b.addCase(t, n, n, to);
+                }
+                for (c.ranges) |r| try b.addCase(t, try b.constItem(r[0], t), try b.constItem(r[1], t), to);
             }
+            const v = if (b.loose(ty)) try b.wrap(x[0], t, b.num(ty)) else x[0];
+            try b.tree(t, v, runs(b.switches[first..b.nswitch]), other);
         }
-        const cs = b.switches[first..b.nswitch];
-        std.mem.sortUnstable(Case, cs, {}, caseLess);
-        try b.tree(t, x, cs, other);
         it = sw.iterateCases();
         while (it.next()) |c| {
             b.enter(@intCast(base + c.idx));
@@ -2114,6 +4856,30 @@ pub const Build = struct {
         b.enter(other);
         try b.body(it.elseBody());
         b.done = true;
+    }
+    fn onCase(b: *Build, c: V, to: B) Error!void {
+        const on = try b.newBlock();
+        try b.branch(c, to, on, 0);
+        b.enter(on);
+    }
+    /// A comparison of integers above 64 bits.
+    fn wideTest(b: *Build, op: std.math.CompareOperator, ty: Type, x: []const V, y: []const V) Error!V {
+        if (b.big(ty)) return b.bigCompare(op, try b.bigNum(ty), x[0], y[0]);
+        const n = b.num(ty);
+        var p = x[0..2].*;
+        var q = y[0..2].*;
+        if (b.loose(ty)) {
+            p = try b.wrapWide(p, n);
+            q = try b.wrapWide(q, n);
+        }
+        return switch (op) {
+            .eq => b.wideEq(.eq, p, q),
+            .neq => b.wideEq(.ne, p, q),
+            .lt => b.wideLess(n.signed, p, q),
+            .gt => b.wideLess(n.signed, q, p),
+            .lte => b.imm(.xor, .i8, try b.wideLess(n.signed, q, p), 1),
+            .gte => b.imm(.xor, .i8, try b.wideLess(n.signed, p, q), 1),
+        };
     }
 
     fn errPart(b: *Build, ref: Air.Inst.Ref) Error!struct { v: V, t: Ty } {
@@ -2155,7 +4921,12 @@ pub const Build = struct {
         const data = cg.air.instructions.items(.data)[@backingInt(i)];
         switch (tag) {
             .arg => {
-                if (b.next_arg == b.nargs) return no("argument place");
+                if (b.next_arg == b.nargs) {
+                    // Nothing says where they are in a naked function: only its assembly knows.
+                    if (zcu.typeToFunc(cg.fn_type).?.cc != .naked) return no("argument place");
+                    try b.set(i, &.{});
+                    return;
+                }
                 try b.set(i, b.args[b.next_arg]);
                 b.next_arg += 1;
             },
@@ -2173,11 +4944,11 @@ pub const Build = struct {
             .bit_and => try b.arith(i, .@"and", .nop, false, false),
             .bit_or => try b.arith(i, .@"or", .nop, false, false),
             .xor => try b.arith(i, .xor, .nop, false, false),
-            .div_trunc => try b.divide(i, .div),
-            .div_exact => if (b.isFloat(cg.typeOf(data.bin_op.lhs))) try b.arith(i, .sdiv, .fdiv, false, false) else try b.divide(i, .div),
-            .div_floor => try b.divide(i, .floor),
-            .rem => try b.divide(i, .rem),
-            .mod => try b.divide(i, .mod),
+            .div_trunc, .div_trunc_optimized => try b.divide(i, .div),
+            .div_exact, .div_exact_optimized => if (b.isFloat(cg.typeOf(data.bin_op.lhs))) try b.arith(i, .sdiv, .fdiv, tag == .div_exact_optimized, false) else try b.divide(i, .div),
+            .div_floor, .div_floor_optimized => try b.divide(i, .floor),
+            .rem, .rem_optimized => try b.divide(i, .rem),
+            .mod, .mod_optimized => try b.divide(i, .mod),
             .min => try b.minMax(i, false),
             .max => try b.minMax(i, true),
             .add_sat => try b.saturate(i, .add),
@@ -2204,6 +4975,29 @@ pub const Build = struct {
                     }, ty, p, try b.pair(e.rhs));
                     return b.set(i, &.{ r.r[0], r.r[1], r.o });
                 }
+                if (b.big(ty)) {
+                    const n = try b.bigNum(ty);
+                    const to = data.ty_pl.ty;
+                    const r = try b.fresh(b.tySize(to), b.tyAlign(to));
+                    const p = try b.get1(e.lhs);
+                    const o = if (tag == .shl_with_overflow) blk: {
+                        const k = try b.amount(e.rhs);
+                        const w = try b.bigShift(.shl, ty, n, p, k);
+                        try b.copy(r, @intCast(to.structFieldOffset(0, zcu)), w, 0, b.tySize(ty), b.multiple(ty));
+                        break :blk try b.bigCompare(.neq, n, try b.bigShift(if (n.signed) .sar else .shr, ty, n, w, k), p);
+                    } else blk: {
+                        const flag = try b.fresh(4, .@"4");
+                        _ = try b.limbs(switch (tag) {
+                            .add_with_overflow => if (n.signed) "__addoei4" else "__uaddoei4",
+                            .sub_with_overflow => if (n.signed) "__suboei4" else "__usuboei4",
+                            else => if (n.signed) "__muloei4" else "__umuloei4",
+                        }, .void, &.{ .{ .p = try b.plus(r, @intCast(to.structFieldOffset(0, zcu))) }, .{ .p = p }, .{ .p = try b.get1(e.rhs) }, .{ .n = n.bits }, .{ .p = flag } });
+                        _ = try b.filled(ty, n, try b.plus(r, @intCast(to.structFieldOffset(0, zcu))));
+                        break :blk try b.cmp(.ne, .i32, try b.load(.i32, flag, 0), try b.con(.i32, 0));
+                    };
+                    try b.store(.i8, r, @intCast(to.structFieldOffset(1, zcu)), o);
+                    return b.set(i, &.{r});
+                }
                 const x = try b.get1(e.lhs);
                 var r: Over = undefined;
                 if (tag == .shl_with_overflow) {
@@ -2229,8 +5023,8 @@ pub const Build = struct {
                 var x = try b.element(p, e.rhs, size);
                 if (tag == .ptr_sub) {
                     if (x.i == none) x.o = -x.o else {
-                        const y = if (x.s == 0) x.i else try b.imm(.shl, .i64, x.i, x.s);
-                        return b.set(i, &.{try b.bin(.sub, .i64, p, y)});
+                        const y = if (x.s == 0) x.i else try b.imm(.shl, b.ptr, x.i, x.s);
+                        return b.set(i, &.{try b.bin(.sub, b.ptr, p, y)});
                     }
                 }
                 try b.set(i, &.{try b.addrOf(x)});
@@ -2238,7 +5032,7 @@ pub const Build = struct {
             .alloc, .ret_ptr => {
                 if (tag == .ret_ptr and b.ret_ptr != none) return b.set(i, &.{b.ret_ptr});
                 const c = data.ty.childType(zcu);
-                try b.set(i, &.{try b.slotAddr(try b.slotFor(c.abiSize(zcu), data.ty.ptrAlignment(zcu)))});
+                try b.set(i, &.{try b.fresh(c.abiSize(zcu), data.ty.ptrAlignment(zcu))});
             },
             .not => {
                 const ty = cg.typeOf(data.ty_op.operand);
@@ -2246,6 +5040,7 @@ pub const Build = struct {
                     const x = try b.pair(data.ty_op.operand);
                     return b.set(i, &try b.wrapWide(.{ try b.un(.not, .i64, x[0]), try b.un(.not, .i64, x[1]) }, b.num(ty)));
                 }
+                if (b.big(ty)) return b.set(i, &.{try b.bigUn("__notei4", ty, try b.bigNum(ty), try b.get1(data.ty_op.operand))});
                 const t = try b.one(ty);
                 if (t.isVec()) return no("vector not");
                 const x = try b.get1(data.ty_op.operand);
@@ -2257,6 +5052,25 @@ pub const Build = struct {
                 // Any value will do, but it must be one of the type.
                 const ty = cg.typeOf(data.un_op);
                 const x = try b.get(data.un_op);
+                if (ty.zigTypeTag(zcu) == .vector) {
+                    const e = ty.childType(zcu);
+                    const size = e.abiSize(zcu);
+                    if (e.toIntern() == .bool_type or !e.isAbiInt(zcu) or e.intInfo(zcu).bits == size * 8) return b.set(i, x);
+                    if (!b.likeArray(ty)) return no("freeze of a vector");
+                    // One by one in memory.
+                    const t = try b.fresh(b.tySize(ty), b.tyAlign(ty));
+                    try b.write(ty, t, 0, x, false);
+                    for (0..ty.vectorLen(zcu)) |k| {
+                        const at: i64 = @intCast(k * size);
+                        const y = try b.read(e, t, at, false);
+                        if (b.wide(e)) {
+                            try b.write(e, t, at, &try b.wrapWide(y[0..2].*, b.num(e)), false);
+                        } else if (b.flat(e)) |fe| {
+                            try b.write(e, t, at, &.{try b.wrap(y[0], fe.ty[0], b.num(e))}, false);
+                        } else return no("freeze of a vector");
+                    }
+                    return b.set(i, if (b.flat(ty) == null) &.{t} else try b.read(ty, t, 0, false));
+                }
                 const fl = b.flat(ty) orelse return b.set(i, x);
                 if (b.wide(ty)) return b.set(i, &try b.wrapWide(x[0..2].*, b.num(ty)));
                 if (fl.n == 1 and fl.ty[0].isInt()) return b.set(i, &.{try b.wrap(x[0], fl.ty[0], b.num(ty))});
@@ -2273,8 +5087,15 @@ pub const Build = struct {
             },
             .dbg_inline_block => {
                 const x = cg.air.unwrapDbgBlock(i);
-                b.inlined += 1;
-                defer b.inlined -= 1;
+                const loc = b.loc;
+                const scope = b.scope;
+                const inner = if (cg.mod.strip or b.inlined > 0) null else b.f.newScope(.{ .parent = scope, .loc = loc, .func = @backingInt(x.func) });
+                if (inner) |to| b.scope = to else b.inlined += 1;
+                defer {
+                    if (inner == null) b.inlined -= 1;
+                    b.scope = scope;
+                    b.loc = loc;
+                }
                 try b.block(i, x.ty, x.body);
             },
             .loop => {
@@ -2296,33 +5117,53 @@ pub const Build = struct {
                 }
                 try b.goto(t.block);
             },
-            .switch_br => try b.switchOn(i, try b.get1(data.pl_op.operand), cg.typeOf(data.pl_op.operand)),
+            .switch_br => try b.switchOn(i, try b.get(data.pl_op.operand), cg.typeOf(data.pl_op.operand)),
             .loop_switch_br => {
                 const ty = cg.typeOf(data.pl_op.operand);
-                const t = try b.one(ty);
-                const s = try b.f.newSlot(8, 3);
+                const s = try b.slotOf(ty);
                 const head = try b.newBlock();
                 b.target[@backingInt(i)] = .{ .block = head, .slot = s };
-                try b.store(t, try b.slotAddr(s), 0, try b.get1(data.pl_op.operand));
+                try b.write(ty, try b.slotAddr(s), 0, try b.get(data.pl_op.operand), false);
                 try b.goto(head);
                 b.enter(head);
-                try b.switchOn(i, try b.load(t, try b.slotAddr(s), 0), ty);
+                try b.switchOn(i, try b.read(ty, try b.slotAddr(s), 0, false), ty);
             },
             .switch_dispatch => {
                 const t = b.target[@backingInt(data.br.block_inst)];
-                try b.store(try b.one(cg.typeOf(data.br.operand)), try b.slotAddr(t.slot), 0, try b.get1(data.br.operand));
+                try b.write(cg.typeOf(data.br.operand), try b.slotAddr(t.slot), 0, try b.get(data.br.operand), false);
                 try b.goto(t.block);
             },
             .trap => {
                 _ = try b.add(.{ .op = .trap });
                 b.done = true;
             },
+            .breakpoint => {
+                try b.set(i, &.{});
+                // It has no instruction for this that a program goes on after.
+                if (cg.arch == .wasm) return;
+                const r = try b.emitCall(.auto, try b.number(.breakpoint), none, &.{}, &.{}, 0, &.{});
+                b.f.call(r[0]).gp_clobber = 0;
+                b.f.call(r[0]).sse_clobber = 0;
+            },
+            .assembly => try b.assembly(i),
+            .legalize_compiler_rt_call => {
+                const x = cg.air.unwrapCompilerRtCall(i);
+                if (x.args.len > 4) return no("many arguments");
+                var types: [4]Type = undefined;
+                var vals: [4][]const V = undefined;
+                for (x.args, types[0..x.args.len], vals[0..x.args.len]) |a, *t, *v| {
+                    t.* = cg.typeOf(a);
+                    v.* = try b.get(a);
+                    if (cg.can.half and t.isRuntimeFloat() and t.floatBits(cg.target) == 16) return no("f16");
+                }
+                try b.set(i, try b.runtime(x.func, types[0..x.args.len], vals[0..x.args.len]));
+            },
             .unreach => {
                 _ = try b.add(.{ .op = .unreach });
                 b.done = true;
             },
-            .call, .call_never_tail => try b.call(i, false),
-            .call_never_inline => try b.call(i, true),
+            .call, .call_never_tail => try b.call(i, .normal),
+            .call_never_inline => try b.call(i, .alone),
             .clz => try b.countBits(i, .clz),
             .ctz => try b.countBits(i, .ctz),
             .popcount => try b.countBits(i, .popcnt),
@@ -2331,20 +5172,21 @@ pub const Build = struct {
                 const n = b.num(ty);
                 if (b.wide(ty)) {
                     const x = try b.pair(data.ty_op.operand);
-                    const w: [2]V = .{ try b.un(.bswap, .i64, x[1]), try b.un(.bswap, .i64, x[0]) };
+                    const w: [2]V = .{ try b.swapBytes(.i64, x[1]), try b.swapBytes(.i64, x[0]) };
                     if (n.bits == 128) return b.set(i, &w);
                     return b.set(i, &try b.wideShift(if (n.signed) .sar else .shr, w, try b.con(.i64, 128 - @as(i64, n.bits))));
                 }
+                if (b.big(ty)) return b.set(i, &.{try b.bigSwap(ty, try b.get1(data.ty_op.operand))});
                 const t = try b.one(ty);
                 if (t.isVec()) return no("byte swap");
                 const x = try b.get1(data.ty_op.operand);
                 if (n.bits != t.bits()) {
-                    const w = try b.un(.bswap, .i64, try b.resize(x, t, false, .i64));
+                    const w = try b.swapBytes(.i64, try b.resize(x, t, false, .i64));
                     return b.set(i, &.{try b.resize(try b.imm(if (n.signed) .sar else .shr, .i64, w, 64 - @as(i64, n.bits)), .i64, false, t)});
                 }
                 if (t == .i8) return b.set(i, &.{x});
-                if (t != .i16) return b.set(i, &.{try b.un(.bswap, t, x)});
-                const w = try b.un(.bswap, .i32, try b.resize(x, .i16, false, .i32));
+                if (t != .i16) return b.set(i, &.{try b.swapBytes(t, x)});
+                const w = try b.swapBytes(.i32, try b.resize(x, .i16, false, .i32));
                 try b.set(i, &.{try b.resize(try b.imm(.shr, .i32, w, 16), .i32, false, .i16)});
             },
             .bit_reverse => {
@@ -2356,6 +5198,7 @@ pub const Build = struct {
                     const w: [2]V = .{ try b.reverse(x[1]), try b.reverse(x[0]) };
                     return b.set(i, &try b.wideShift(down, w, try b.con(.i64, 128 - @as(i64, n.bits))));
                 }
+                if (b.big(ty)) return b.set(i, &.{try b.bigUn("__bitreverseei4", ty, try b.bigNum(ty), try b.get1(data.ty_op.operand))});
                 const t = try b.one(ty);
                 if (t.isVec()) return no("bit reversal");
                 const w = try b.reverse(try b.resize(try b.get1(data.ty_op.operand), t, false, .i64));
@@ -2363,8 +5206,22 @@ pub const Build = struct {
             },
             .tag_name => try b.tagName(i, data.un_op),
             .is_named_enum_value => try b.set(i, &.{try b.named(data.un_op)}),
+            .error_set_has_value => try b.set(i, &.{try b.errorIn(data.ty_op.ty, data.ty_op.operand)}),
+            .cmp_lte_errors_len => {
+                // How many errors there are stands in front of their names.
+                const t = try b.one(cg.typeOf(data.un_op));
+                if (cg.arch == .wasm) {
+                    // "Called", the table gives how many there are with the one that is none.
+                    const id = try b.number(.{ .lazy = .anyerror_type });
+                    const all = (try b.emitCall(.auto, id, none, &.{}, &.{}, 0, &.{.{ .loc = ir.Loc.gp(0), .off = 0, .ty = .i32 }}))[0];
+                    return b.set(i, &.{try b.cmp(.ult, .i32, try b.resize(try b.get1(data.un_op), t, false, .i32), all)});
+                }
+                const n = try b.load(.i32, try b.symbol(.{ .lazy = .anyerror_type }, 0), 0);
+                try b.set(i, &.{try b.cmp(.ule, .i32, try b.resize(try b.get1(data.un_op), t, false, .i32), n)});
+            },
             .legalize_vec_elem_val => {
                 const ty = cg.typeOf(data.bin_op.lhs);
+                if (b.ofBits(ty)) return b.set(i, &.{try b.readBit(ty, try b.inMemory(ty, try b.get(data.bin_op.lhs)), data.bin_op.rhs)});
                 if (!b.likeArray(ty)) return no("vector element");
                 const ety = ty.childType(zcu);
                 try b.readElement(i, ety, try b.element(try b.inMemory(ty, try b.get(data.bin_op.lhs)), data.bin_op.rhs, ety.abiSize(zcu)), false);
@@ -2373,31 +5230,39 @@ pub const Build = struct {
                 try b.set(i, &.{});
                 const pty = cg.typeOf(data.pl_op.operand);
                 const ty = pty.childType(zcu);
-                if (!b.likeArray(ty) or pty.isVolatilePtr(zcu)) return no("vector element");
                 const e = cg.air.extraData(Air.Bin, data.pl_op.payload).data;
+                if (b.isUndef(e.rhs)) return;
+                if (b.ofBits(ty) and !pty.isVolatilePtr(zcu)) return b.writeBit(ty, try b.get1(data.pl_op.operand), e.lhs, try b.get1(e.rhs));
+                if (!b.likeArray(ty) or pty.isVolatilePtr(zcu)) return no("vector element");
                 const ety = ty.childType(zcu);
                 const p = try b.addrOf(try b.element(try b.get1(data.pl_op.operand), e.lhs, ety.abiSize(zcu)));
                 try b.write(ety, p, 0, try b.get(e.rhs), false);
             },
-            .ret_addr => try b.set(i, &.{try b.add(.{ .op = .frame, .ty = .i64, .imm = 0 })}),
-            .frame_addr => try b.set(i, &.{try b.add(.{ .op = .frame, .ty = .i64, .imm = 1 })}),
+            .ret_addr => try b.set(i, &.{try b.add(.{ .op = .frame, .ty = b.ptr, .imm = 0 })}),
+            .frame_addr => try b.set(i, &.{try b.add(.{ .op = .frame, .ty = b.ptr, .imm = 1 })}),
             .error_name => {
                 // Where each name begins, by number; each ends with a zero byte.
                 const t = try b.one(cg.typeOf(data.un_op));
                 const p = try b.symbol(.{ .lazy = .anyerror_type }, 0);
-                const at = try b.resize(try b.get1(data.un_op), t, false, .i64);
-                const from = try b.resize(try b.add(.{ .op = .load, .ty = .i32, .a = p, .b = at, .scale = 2, .imm = 0 }), .i32, false, .i64);
-                const to = try b.resize(try b.add(.{ .op = .load, .ty = .i32, .a = p, .b = at, .scale = 2, .imm = 4 }), .i32, false, .i64);
-                try b.set(i, &.{ try b.bin(.add, .i64, p, from), try b.imm(.sub, .i64, try b.bin(.sub, .i64, to, from), 1) });
+                const at = try b.resize(try b.get1(data.un_op), t, false, b.ptr);
+                if (cg.arch == .wasm) return b.set(i, &try b.sliceAt(p, at));
+                const from = try b.resize(try b.add(.{ .op = .load, .ty = .i32, .a = p, .b = at, .scale = 2, .imm = 0 }), .i32, false, b.ptr);
+                const to = try b.resize(try b.add(.{ .op = .load, .ty = .i32, .a = p, .b = at, .scale = 2, .imm = 4 }), .i32, false, b.ptr);
+                try b.set(i, &.{ try b.bin(.add, b.ptr, p, from), try b.imm(.sub, b.ptr, try b.bin(.sub, b.ptr, to, from), 1) });
             },
             .atomic_load => {
                 const pty = cg.typeOf(data.atomic_load.ptr);
                 try b.plainPointer(pty);
                 const ty = pty.childType(zcu);
                 if (!ty.hasRuntimeBits(zcu)) return b.set(i, &.{});
+                if (try b.atomWide(ty)) return b.set(i, &try b.load16(try b.get1(data.atomic_load.ptr), data.atomic_load.order));
                 const t = try b.atom(ty);
+                if (b.watched) {
+                    const w = (try b.atomWatched(.load, t.size(), try b.get1(data.atomic_load.ptr), &.{}, &.{data.atomic_load.order}))[0];
+                    return b.set(i, &.{try b.rebit(w, t, try b.one(ty))});
+                }
                 const ordered = switch (data.atomic_load.order) {
-                    .unordered, .monotonic => false,
+                    .unordered, .monotonic => b.inHalves(t),
                     else => true,
                 };
                 const x = try b.add(.{ .op = .load, .ty = t, .a = try b.get1(data.atomic_load.ptr), .flags = .{ .@"volatile" = true, .ordered = ordered } });
@@ -2410,16 +5275,31 @@ pub const Build = struct {
             .atomic_store_seq_cst => try b.atomicStore(i, .seq_cst),
             .atomic_rmw => try b.atomicRmw(i),
             .cmpxchg_weak, .cmpxchg_strong => try b.compareSwap(i),
+            .round => try b.floatFn(i, .__roundh, data.un_op),
+            .sin => try b.floatFn(i, .__sinh, data.un_op),
+            .cos => try b.floatFn(i, .__cosh, data.un_op),
+            .tan => try b.floatFn(i, .__tanh, data.un_op),
+            .exp => try b.floatFn(i, .__exph, data.un_op),
+            .exp2 => try b.floatFn(i, .__exp2h, data.un_op),
+            .log => try b.floatFn(i, .__logh, data.un_op),
+            .log2 => try b.floatFn(i, .__log2h, data.un_op),
+            .log10 => try b.floatFn(i, .__log10h, data.un_op),
             .sqrt => {
-                const t = try b.one(cg.typeOf(data.un_op));
+                const ty = cg.typeOf(data.un_op);
+                if (b.oddFloat(ty) or (!cg.can.sqrt and ty.isRuntimeFloat())) return b.floatFn(i, .__sqrth, data.un_op);
+                const t = try b.one(ty);
                 try b.set(i, &.{try b.un(.fsqrt, t, try b.get1(data.un_op))});
             },
             .floor, .ceil, .trunc_float => {
-                const t = try b.one(cg.typeOf(data.un_op));
-                try b.set(i, &.{try b.round(t, try b.get1(data.un_op), if (tag == .floor) 1 else if (tag == .ceil) 2 else 3)});
+                const ty = cg.typeOf(data.un_op);
+                if (b.oddFloat(ty)) return b.floatFn(i, if (tag == .floor) .__floorh else if (tag == .ceil) .__ceilh else .__trunch, data.un_op);
+                const t = try b.one(ty);
+                try b.set(i, &.{try b.round(ty, t, try b.get1(data.un_op), if (tag == .floor) 1 else if (tag == .ceil) 2 else 3)});
             },
             .neg, .neg_optimized => {
-                const t = try b.one(cg.typeOf(data.un_op));
+                const ty = cg.typeOf(data.un_op);
+                if (b.oddFloat(ty)) return b.set(i, try b.onSign(ty, try b.get(data.un_op), .xor));
+                const t = try b.one(ty);
                 if (t.isVec()) return no("vector negation");
                 try b.set(i, &.{try b.un(.fneg, t, try b.get1(data.un_op))});
             },
@@ -2429,6 +5309,8 @@ pub const Build = struct {
                     const x = try b.pair(data.ty_op.operand);
                     return b.set(i, &try b.selWide(try b.negative(x), try b.negWide(x), x));
                 }
+                if (b.oddFloat(ty)) return b.set(i, try b.onSign(ty, try b.get(data.ty_op.operand), .@"and"));
+                if (b.big(ty)) return b.set(i, &.{try b.bigUn("__absei4", ty, try b.bigNum(ty), try b.get1(data.ty_op.operand))});
                 const t = try b.one(ty);
                 if (t.isVec()) return no("vector absolute value");
                 const x = try b.get1(data.ty_op.operand);
@@ -2451,8 +5333,10 @@ pub const Build = struct {
                 const usual = h.true == .likely or h.false == .unlikely or h.false == .cold;
                 try b.branch(try b.get1(x.condition), t, e, if (rare) 1 else if (usual) 2 else 0);
                 b.enter(t);
+                if (h.then_cov == .poi) try b.point();
                 try b.body(x.then_body);
                 b.enter(e);
+                if (h.else_cov == .poi) try b.point();
                 try b.body(x.else_body);
                 b.done = true;
             },
@@ -2463,6 +5347,7 @@ pub const Build = struct {
                 const ok = try b.newBlock();
                 try b.branch(try b.cmp(.ne, e.t, e.v, try b.con(e.t, 0)), bad, ok, 1);
                 b.enter(bad);
+                try b.point();
                 try b.body(x.else_body);
                 b.enter(ok);
                 const ty = cg.typeOf(x.error_union);
@@ -2480,14 +5365,17 @@ pub const Build = struct {
                 const ok = try b.newBlock();
                 try b.branch(try b.cmp(.ne, et, e, try b.con(et, 0)), bad, ok, 1);
                 b.enter(bad);
+                try b.point();
                 try b.body(x.else_body);
                 b.enter(ok);
                 try b.set(i, &.{try b.plus(at, @intCast(codegen.errUnionPayloadOffset(p, zcu)))});
             },
             .dbg_stmt => if (b.inlined == 0) {
-                b.loc = ((@as(u32, @min(data.dbg_stmt.line, (1 << 20) - 2)) + 1) << 12) | @min(data.dbg_stmt.column, 4095);
+                const at: ir.Place = .{ .line = data.dbg_stmt.line, .column = data.dbg_stmt.column, .scope = b.scope };
+                if (b.loc == 0 or !std.meta.eql(b.f.places[b.loc - 1], at)) b.loc = b.f.newPlace(at) orelse b.loc;
             },
-            .dbg_empty_stmt, .dbg_var_ptr, .dbg_var_val, .dbg_arg_inline, .prefetch => {},
+            .dbg_empty_stmt, .prefetch => {},
+            .dbg_var_ptr, .dbg_var_val, .dbg_arg_inline => try b.nameVar(tag, data.pl_op.operand, @fromBackingInt(@intCast(data.pl_op.payload))),
             .is_null => try b.isNull(i, data.un_op, false, .eq),
             .is_non_null => try b.isNull(i, data.un_op, false, .ne),
             .is_null_ptr => try b.isNull(i, data.un_op, true, .eq),
@@ -2504,38 +5392,64 @@ pub const Build = struct {
             },
             .load => {
                 const pty = cg.typeOf(data.ty_op.operand);
+                if (b.flashOf(pty)) |space| if (data.ty_op.ty.hasRuntimeBits(zcu)) {
+                    const info = pty.ptrInfo(zcu);
+                    if (info.packed_offset.host_size != 0 or info.flags.vector_index != .none) return no("packed pointer");
+                    return b.set(i, try b.readFlash(data.ty_op.ty, space, try b.get1(data.ty_op.operand), pty.isVolatilePtr(zcu)));
+                };
+                if (try b.bitOf(pty)) |k| return b.set(i, &.{try b.loadBit(try b.get1(data.ty_op.operand), k, pty.isVolatilePtr(zcu))});
                 const off = try b.within(pty);
                 if (!data.ty_op.ty.hasRuntimeBits(zcu)) return b.set(i, &.{});
+                b.rough = b.isRough(pty);
+                b.setNear(pty);
+                defer {
+                    b.rough = false;
+                    b.near = 0;
+                }
                 try b.set(i, try b.read(data.ty_op.ty, try b.get1(data.ty_op.operand), off, pty.isVolatilePtr(zcu)));
             },
             .store, .store_safe => {
                 try b.set(i, &.{});
                 const pty = cg.typeOf(data.bin_op.lhs);
+                if (try b.bitOf(pty)) |k| {
+                    if (!b.isUndef(data.bin_op.rhs)) try b.storeBit(try b.get1(data.bin_op.lhs), k, try b.get1(data.bin_op.rhs), pty.isVolatilePtr(zcu));
+                    return;
+                }
                 const off = try b.within(pty);
                 const ty = cg.typeOf(data.bin_op.rhs);
                 if (!ty.hasRuntimeBits(zcu)) return;
                 const p = try b.plus(try b.get1(data.bin_op.lhs), off);
                 if (b.isUndef(data.bin_op.rhs)) {
-                    if (tag == .store_safe) _ = try b.libcall("memset", &.{ p, try b.con(.i32, 0xaa), try b.con(.i64, @intCast(ty.abiSize(zcu))) });
+                    if (tag == .store_safe) _ = try b.libcall("memset", &.{ p, try b.con(b.cInt(), 0xaa), try b.con(b.ptr, @intCast(ty.abiSize(zcu))) });
                     return;
                 }
-                try b.write(ty, p, 0, try b.get(data.bin_op.rhs), pty.isVolatilePtr(zcu));
+                const x = try b.get(data.bin_op.rhs);
+                b.rough = b.isRough(pty);
+                b.setNear(pty);
+                defer {
+                    b.rough = false;
+                    b.near = 0;
+                }
+                try b.write(ty, p, 0, x, pty.isVolatilePtr(zcu));
             },
             .ret => try b.finish(cg.typeOf(data.un_op), try b.get(data.un_op), none),
             .ret_safe => {
                 const ty = cg.typeOf(data.un_op);
                 if (!b.isUndef(data.un_op) or !ty.hasRuntimeBits(zcu)) return b.finish(ty, try b.get(data.un_op), none);
                 // Seen as such by whoever reads it.
-                const p = if (b.ret_ptr != none) b.ret_ptr else try b.slotAddr(try b.slotFor(ty.abiSize(zcu), b.tyAlign(ty)));
-                _ = try b.libcall("memset", &.{ p, try b.con(.i32, 0xaa), try b.con(.i64, @intCast(ty.abiSize(zcu))) });
+                const p = if (b.ret_ptr != none) b.ret_ptr else try b.fresh(ty.abiSize(zcu), b.tyAlign(ty));
+                _ = try b.libcall("memset", &.{ p, try b.con(b.cInt(), 0xaa), try b.con(b.ptr, @intCast(ty.abiSize(zcu))) });
                 try b.finish(ty, &.{}, p);
             },
             .ret_load => try b.finish(cg.typeOf(data.un_op).childType(zcu), &.{}, try b.get1(data.un_op)),
             .fptrunc, .fpext => {
                 const from = cg.typeOf(data.ty_op.operand);
-                const t = try b.one(data.ty_op.ty);
+                const to = data.ty_op.ty;
+                if (!to.isRuntimeFloat()) return no("vector conversion");
+                if (b.oddFloat(from) or b.oddFloat(to)) return b.set(i, try b.floatResize(to, from, try b.get(data.ty_op.operand)));
+                const t = try b.one(to);
                 const ft = try b.one(from);
-                if (t.isVec() or ft == t) return no("float cast");
+                if (ft == t) return b.set(i, try b.get(data.ty_op.operand));
                 try b.set(i, &.{try b.conv(if (tag == .fptrunc) .fptrunc else .fpext, t, ft, try b.get1(data.ty_op.operand))});
             },
             .int_cast => try b.intCast(i, false),
@@ -2556,7 +5470,7 @@ pub const Build = struct {
                 const from = cg.typeOf(data.ty_op.operand);
                 const x = try b.get(data.ty_op.operand);
                 const fl = b.flat(to) orelse {
-                    const p = try b.slotAddr(try b.slotFor(to.abiSize(zcu), b.tyAlign(to)));
+                    const p = try b.fresh(to.abiSize(zcu), b.tyAlign(to));
                     try b.write(from, p, 0, x, false);
                     if (!to.optionalReprIsPayload(zcu)) try b.store(.i8, p, @intCast(from.abiSize(zcu)), try b.con(.i8, 1));
                     return b.set(i, &.{p});
@@ -2597,7 +5511,7 @@ pub const Build = struct {
                 const good = tag == .wrap_errunion_payload;
                 const e = if (good) try b.con(et, 0) else x[0];
                 const fl = b.flat(to) orelse {
-                    const m = try b.slotAddr(try b.slotFor(to.abiSize(zcu), b.tyAlign(to)));
+                    const m = try b.fresh(to.abiSize(zcu), b.tyAlign(to));
                     if (good) try b.write(p, m, @intCast(codegen.errUnionPayloadOffset(p, zcu)), x, false);
                     try b.store(et, m, @intCast(codegen.errUnionErrorOffset(p, zcu)), e);
                     return b.set(i, &.{m});
@@ -2650,18 +5564,34 @@ pub const Build = struct {
             },
             .slice_len => try b.set(i, &.{(try b.get(data.ty_op.operand))[1]}),
             .slice_ptr => try b.set(i, &.{(try b.get(data.ty_op.operand))[0]}),
-            .ptr_slice_len_ptr => try b.set(i, &.{try b.plus(try b.get1(data.ty_op.operand), 8)}),
+            .ptr_slice_len_ptr => try b.set(i, &.{try b.plus(try b.get1(data.ty_op.operand), b.ptr.size())}),
             .ptr_slice_ptr_ptr => try b.set(i, &.{try b.get1(data.ty_op.operand)}),
             .slice_elem_val, .ptr_elem_val => {
                 const pty = cg.typeOf(data.bin_op.lhs);
                 const ety = pty.indexableElem(zcu);
                 if (!ety.hasRuntimeBits(zcu)) return b.set(i, &.{});
+                if (b.flashOf(if (pty.isSlice(zcu)) pty.slicePtrFieldType(zcu) else pty)) |space| {
+                    const at = try b.addrOf(try b.element(try b.slicePtr(data.bin_op.lhs), data.bin_op.rhs, ety.abiSize(zcu)));
+                    return b.set(i, try b.readFlash(ety, space, at, pty.isVolatilePtr(zcu)));
+                }
+                b.rough = b.isRough(pty);
+                const one_ = if (pty.isSlice(zcu)) pty.slicePtrFieldType(zcu) else pty;
+                if (one_.childType(zcu).toIntern() == ety.toIntern()) b.setNear(one_) else if (cg.can.strict) {
+                    // A pointer to an array.
+                    const al = one_.ptrAlignment(zcu);
+                    if (al.compareStrict(.lt, ety.abiAlignment(zcu))) b.near = @intCast(al.toByteUnits() orelse 1);
+                }
+                defer {
+                    b.rough = false;
+                    b.near = 0;
+                }
                 try b.readElement(i, ety, try b.element(try b.slicePtr(data.bin_op.lhs), data.bin_op.rhs, ety.abiSize(zcu)), pty.isVolatilePtr(zcu));
             },
             .slice_elem_ptr, .ptr_elem_ptr => {
                 const e = cg.air.extraData(Air.Bin, data.ty_pl.payload).data;
                 const pty = cg.typeOf(e.lhs);
-                if (data.ty_pl.ty.ptrInfo(zcu).flags.vector_index != .none) return no("packed pointer");
+                // Its type says which element: the pointer stays the vector's.
+                if (data.ty_pl.ty.ptrInfo(zcu).flags.vector_index != .none) return b.set(i, &.{try b.slicePtr(e.lhs)});
                 const ety = pty.indexableElem(zcu);
                 try b.set(i, &.{try b.addrOf(try b.element(try b.slicePtr(e.lhs), e.rhs, ety.abiSize(zcu)))});
             },
@@ -2671,6 +5601,7 @@ pub const Build = struct {
                 if (!ety.hasRuntimeBits(zcu)) return b.set(i, &.{});
                 const x = try b.get(data.bin_op.lhs);
                 if (ty.zigTypeTag(zcu) == .vector) {
+                    if (b.ofBits(ty)) return b.set(i, &.{try b.readBit(ty, try b.inMemory(ty, x), data.bin_op.rhs)});
                     if (!b.likeArray(ty)) return no("vector element");
                     if (b.vecTy(ty)) |t| if (t.elem().size() >= 4) if (b.f.constOf(try b.get1(data.bin_op.rhs))) |k| return b.set(i, &.{try b.add(.{ .op = .extract, .ty = t.elem(), .from = t, .a = x[0], .imm = k })});
                 }
@@ -2679,13 +5610,16 @@ pub const Build = struct {
             .array_to_slice => {
                 const p = try b.get1(data.ty_op.operand);
                 const n = cg.typeOf(data.ty_op.operand).childType(zcu).arrayLen(zcu);
-                try b.set(i, &.{ p, try b.con(.i64, @intCast(n)) });
+                try b.set(i, &.{ p, try b.con(b.ptr, @intCast(n)) });
             },
             .int_from_float, .int_from_float_optimized => {
                 const to = data.ty_op.ty;
+                const from = cg.typeOf(data.ty_op.operand);
+                if (!from.isRuntimeFloat()) return no("vector conversion");
+                if (!to.hasRuntimeBits(zcu)) return b.set(i, &.{});
+                if (b.oddFloat(from) or b.wide(to) or b.big(to)) return b.set(i, try b.libInt(to, from, try b.get(data.ty_op.operand)));
                 const t = try b.one(to);
-                const ft = try b.one(cg.typeOf(data.ty_op.operand));
-                if (t.isVec()) return no("vector conversion");
+                const ft = try b.one(from);
                 const n = b.num(to);
                 const x = try b.get1(data.ty_op.operand);
                 if (n.bits == 64 and !n.signed) {
@@ -2701,9 +5635,17 @@ pub const Build = struct {
             },
             .float_from_int => {
                 const from = cg.typeOf(data.ty_op.operand);
-                const t = try b.one(data.ty_op.ty);
+                const to = data.ty_op.ty;
+                if (!to.isRuntimeFloat()) return no("vector conversion");
+                if (!from.hasRuntimeBits(zcu)) {
+                    const fl = b.flat(to).?;
+                    var r: [Flat.max]V = undefined;
+                    for (r[0..fl.n], fl.ty[0..fl.n]) |*v, t| v.* = try b.con(t, 0);
+                    return b.set(i, r[0..fl.n]);
+                }
+                if (b.oddFloat(to) or b.wide(from) or b.big(from)) return b.set(i, try b.libFloat(to, from, try b.get(data.ty_op.operand)));
+                const t = try b.one(to);
                 const ft = try b.one(from);
-                if (t.isVec()) return no("vector conversion");
                 const n = b.num(from);
                 const x = try b.get1(data.ty_op.operand);
                 if (n.bits == 64 and !n.signed) {
@@ -2746,8 +5688,12 @@ pub const Build = struct {
                 const e = cg.air.extraData(Air.Bin, data.pl_op.payload).data;
                 const c = cg.typeOf(data.pl_op.operand);
                 if (c.zigTypeTag(zcu) != .bool) return no("vector select");
-                const t = try b.one(cg.typeOf(e.lhs));
-                try b.set(i, &.{try b.sel(t, try b.get1(data.pl_op.operand), try b.get1(e.lhs), try b.get1(e.rhs))});
+                const on = try b.get1(data.pl_op.operand);
+                const x = try b.get(e.lhs);
+                const y = try b.get(e.rhs);
+                const fl = b.flat(cg.typeOf(e.lhs)) orelse return b.set(i, &.{try b.sel(b.ptr, on, x[0], y[0])});
+                for (fl.ty[0..fl.n]) |t| if (t.isVec()) return no("vector select");
+                try b.set(i, try b.either(fl, on, x, y));
             },
             .memset => try b.setMemory(i, false),
             .memset_safe => try b.setMemory(i, true),
@@ -2759,7 +5705,24 @@ pub const Build = struct {
                 const from = try b.slicePtr(data.bin_op.rhs);
                 const lref = if (cg.typeOf(data.bin_op.lhs).isSlice(zcu) or cg.typeOf(data.bin_op.lhs).ptrSize(zcu) == .one) data.bin_op.lhs else data.bin_op.rhs;
                 const n = try b.byteLen(lref, size);
-                if (b.f.constOf(n)) |k| if (k <= 128) return b.copy(to, 0, from, 0, @intCast(k));
+                for ([_]Air.Inst.Ref{ data.bin_op.lhs, data.bin_op.rhs }, 0..) |x, side| {
+                    const pty = cg.typeOf(x);
+                    const space = b.flashOf(if (pty.isSlice(zcu)) pty.slicePtrFieldType(zcu) else pty) orelse continue;
+                    if (side == 0) return no("a store to the program memory");
+                    if (b.f.constOf(n)) |k| return b.copyFlash(space, to, from, @intCast(k));
+                    if (space != 0) return no("a copy from this part of the program memory");
+                    _ = try b.libcall("__sig_flash_copy", &.{ to, from, n });
+                    return;
+                }
+                if (b.f.constOf(n)) |k| if (k <= 128) {
+                    var al: InternPool.Alignment = .@"16";
+                    for ([_]Air.Inst.Ref{ data.bin_op.lhs, data.bin_op.rhs }) |x| {
+                        const pty = cg.typeOf(x);
+                        const one_ = if (pty.isSlice(zcu)) pty.slicePtrFieldType(zcu) else pty;
+                        al = al.min(one_.ptrAlignment(zcu));
+                    }
+                    return b.copy(to, 0, from, 0, @intCast(k), @intCast(al.toByteUnits() orelse 1));
+                };
                 _ = try b.libcall(if (tag == .memcpy) "memcpy" else "memmove", &.{ to, from, n });
             },
             .aggregate_init => {
@@ -2780,7 +5743,7 @@ pub const Build = struct {
                         }
                         return b.set(i, r[0..k]);
                     }
-                    const p = try b.slotAddr(try b.slotFor(ty.abiSize(zcu), b.tyAlign(ty)));
+                    const p = try b.fresh(ty.abiSize(zcu), b.tyAlign(ty));
                     for (elems, 0..) |e, j| {
                         if (ty.structFieldIsComptime(j, zcu) or b.isUndef(e)) continue;
                         const ety = cg.typeOf(e);
@@ -2791,12 +5754,26 @@ pub const Build = struct {
                 }
                 switch (ty.zigTypeTag(zcu)) {
                     .array => {},
-                    .vector => if (!b.likeArray(ty)) return no("vector"),
+                    .vector => if (b.ofBits(ty)) {
+                        const p = try b.fresh(b.tySize(ty), b.tyAlign(ty));
+                        var at: usize = 0;
+                        while (at < n) : (at += 8) {
+                            var w = try b.con(.i32, 0);
+                            for (at..@min(n, at + 8), 0..) |lane, k| {
+                                const e = elems[if (b.f.big) n - 1 - lane else lane];
+                                if (b.isUndef(e)) continue;
+                                const x = try b.resize(try b.get1(e), .i8, false, .i32);
+                                w = try b.bin(.@"or", .i32, w, try b.imm(.shl, .i32, x, @intCast(k)));
+                            }
+                            try b.store(.i8, p, @intCast(at / 8), try b.resize(w, .i32, false, .i8));
+                        }
+                        return b.set(i, &.{p});
+                    } else if (!b.likeArray(ty)) return no("vector"),
                     else => return no("packed value"),
                 }
                 const ety = ty.childType(zcu);
                 const size = ety.abiSize(zcu);
-                const p = try b.slotAddr(try b.slotFor(ty.abiSize(zcu), b.tyAlign(ty)));
+                const p = try b.fresh(ty.abiSize(zcu), b.tyAlign(ty));
                 for (elems, 0..) |e, j| if (!b.isUndef(e)) try b.write(ety, p, @intCast(j * size), try b.get(e), false);
                 if (ty.zigTypeTag(zcu) == .vector) return b.set(i, try b.read(ty, p, 0, false));
                 if (ty.sentinel(zcu)) |x| try b.write(ety, p, @intCast(n * size), try b.constant(x, ety), false);
@@ -2810,7 +5787,7 @@ pub const Build = struct {
                 const tag_ty = ty.unionTagTypeRuntime(zcu);
                 const t = if (l.tag_size > 0) try b.constant(try cg.pt.enumValueFieldIndex(tag_ty.?, e.field_index), tag_ty.?) else &.{};
                 if (b.flat(ty) != null) return b.set(i, t);
-                const p = try b.slotAddr(try b.slotFor(ty.abiSize(zcu), b.tyAlign(ty)));
+                const p = try b.fresh(ty.abiSize(zcu), b.tyAlign(ty));
                 if (l.tag_size > 0) try b.write(tag_ty.?, p, @intCast(l.tagOffset()), t, false);
                 const x = cg.typeOf(e.init);
                 if (x.hasRuntimeBits(zcu) and !b.isUndef(e.init)) try b.write(x, p, @intCast(l.payloadOffset()), try b.get(e.init), false);
@@ -2818,8 +5795,9 @@ pub const Build = struct {
             },
             .mul_add => {
                 const e = cg.air.extraData(Air.Bin, data.pl_op.payload).data;
-                const t = try b.one(cg.typeOf(e.lhs));
-                if (!cg.can.fma) return no("fused multiplication");
+                const ty = cg.typeOf(e.lhs);
+                if (b.oddFloat(ty) or !cg.can.fma) return b.set(i, try b.floatOp(.__fmah, ty, &.{ try b.get(e.lhs), try b.get(e.rhs), try b.get(data.pl_op.operand) }));
+                const t = try b.one(ty);
                 try b.set(i, &.{try b.add(.{ .op = .fma, .ty = t, .a = try b.get1(e.lhs), .b = try b.get1(e.rhs), .c = try b.get1(data.pl_op.operand) })});
             },
             .field_parent_ptr => {
@@ -2829,8 +5807,30 @@ pub const Build = struct {
             },
             .runtime_nav_ptr => {
                 const nav = zcu.intern_pool.getNav(data.ty_nav.nav);
-                if (nav.resolved.?.@"threadlocal" and zcu.comp.config.any_non_single_threaded) return b.set(i, &.{try b.threadLocal(data.ty_nav.nav)});
+                if (nav.resolved.?.@"threadlocal" and (if (cg.arch == .wasm) Wasm.hasThreads(cg) else zcu.comp.config.any_non_single_threaded)) return b.set(i, &.{try b.threadLocal(data.ty_nav.nav)});
                 try b.set(i, &.{try b.symbol(.{ .nav = data.ty_nav.nav }, 0)});
+            },
+            .err_return_trace => {
+                if (b.trace == none) return no("error return trace");
+                try b.set(i, &.{b.trace});
+            },
+            .set_err_return_trace => {
+                // At the start of a function that gets none.
+                try b.set(i, &.{});
+                b.trace = try b.get1(data.un_op);
+            },
+            .save_err_return_trace_index => try b.set(i, &.{if (b.trace == none)
+                try b.con(b.ptr, 0)
+            else
+                try b.load(b.ptr, b.trace, @intCast(data.ty_pl.ty.structFieldOffset(data.ty_pl.payload, zcu)))}),
+            .c_va_start => try b.vaStart(i, data.ty),
+            .c_va_arg => try b.vaArg(i, try b.get1(data.ty_op.operand), data.ty_op.ty),
+            .c_va_copy => try b.set(i, try b.read(data.ty_op.ty, try b.get1(data.ty_op.operand), 0, false)),
+            .c_va_end => try b.set(i, &.{}),
+            .call_always_tail => try b.call(i, .tail),
+            .addrspace_cast => {
+                for ([_]Type{ data.ty_op.ty, cg.typeOf(data.ty_op.operand) }) |ty| if (!b.isPlain(ty.scalarType(zcu).ptrAddressSpace(zcu))) return no("address space");
+                try b.set(i, try b.get(data.ty_op.operand));
             },
             else => return no(@tagName(tag)),
         }

@@ -320,6 +320,8 @@ resolved_references: ?std.array_hash_map.Auto(AnalUnit, ?ResolvedReference),
 
 test_filters: []const []const u8,
 test_functions: std.array_hash_map.Auto(InternPool.Nav.Index, void),
+/// What `-ffuzz` counts, without LLVM. Allocated into `gpa`.
+fuzz_points: std.ArrayList(@import("codegen/coverage.sig").Point),
 
 global_assembly: std.array_hash_map.Auto(AnalUnit, []u8),
 
@@ -3146,6 +3148,7 @@ pub fn deinit(zcu: *Zcu) void {
         if (zcu.resolved_references) |*r| r.deinit(gpa);
 
         zcu.test_functions.deinit(gpa);
+        zcu.fuzz_points.deinit(gpa);
 
         for (zcu.global_assembly.values()) |s| gpa.free(s);
         zcu.global_assembly.deinit(gpa);
@@ -4279,8 +4282,9 @@ pub const Feature = enum {
 };
 
 pub fn backendSupportsFeature(zcu: *const Zcu, comptime feature: Feature) bool {
-    const backend = std.sig.compilerBackend(&zcu.root_mod.resolved_target.result, zcu.comp.config.use_llvm);
-    return target_util.backendSupportsFeature(backend, feature);
+    const target = &zcu.root_mod.resolved_target.result;
+    const backend = std.sig.compilerBackend(target, zcu.comp.config.use_llvm);
+    return target_util.backendSupportsFeature(backend, feature) and !target_util.lacksOptimizer(target, backend, feature);
 }
 
 pub const AtomicPtrAlignmentError = error{
@@ -4961,7 +4965,9 @@ pub fn callconvSupported(zcu: *Zcu, cc: std.lang.CallingConvention) union(enum) 
         .stage2_arm => {
             dev.check(.arm_backend);
             break :ok switch (cc) {
-                .arm_aapcs => |opts| opts.incoming_stack_alignment == null,
+                .arm_aapcs, .arm_aapcs_vfp => |opts| opts.incoming_stack_alignment == null,
+                // To a microcontroller an ordinary function; elsewhere it needs another return.
+                .arm_interrupt => |opts| opts.incoming_stack_alignment == null and target.cpu.has(.arm, .mclass),
                 .naked => true,
                 else => false,
             };
@@ -4986,8 +4992,12 @@ pub fn callconvSupported(zcu: *Zcu, cc: std.lang.CallingConvention) union(enum) 
                 .x86_sysv,
                 .x86_win,
                 .x86_mingw,
-                => |opts| opts.incoming_stack_alignment == null and opts.register_params == 0,
-                .naked => true,
+                .x86_stdcall,
+                .x86_fastcall,
+                .x86_thiscall,
+                .x86_thiscall_mingw,
+                .naked,
+                => true, // incoming stack alignment supported
                 else => false,
             };
         },
@@ -4995,20 +5005,14 @@ pub fn callconvSupported(zcu: *Zcu, cc: std.lang.CallingConvention) union(enum) 
             dev.check(.powerpc_backend);
             break :ok switch (target.cpu.arch) {
                 .powerpc, .powerpcle => switch (cc) {
-                    .powerpc_sysv,
-                    .powerpc_sysv_altivec,
-                    .powerpc_aix,
-                    .powerpc_aix_altivec,
-                    .naked,
-                    => true,
+                    .powerpc_sysv => |opts| opts.incoming_stack_alignment == null,
+                    .naked => true,
                     else => false,
                 },
                 .powerpc64, .powerpc64le => switch (cc) {
-                    .powerpc64_elf,
-                    .powerpc64_elf_altivec,
-                    .powerpc64_elf_v2,
-                    .naked,
-                    => true,
+                    // Not the older ABI, where the address of a function is that of a descriptor.
+                    .powerpc64_elf_v2 => |opts| opts.incoming_stack_alignment == null,
+                    .naked => true,
                     else => false,
                 },
                 else => unreachable,
@@ -5017,7 +5021,7 @@ pub fn callconvSupported(zcu: *Zcu, cc: std.lang.CallingConvention) union(enum) 
         .stage2_riscv64 => {
             dev.check(.riscv64_backend);
             break :ok switch (cc) {
-                .riscv64_lp64 => |opts| opts.incoming_stack_alignment == null,
+                .riscv64_lp64, .riscv32_ilp32 => |opts| opts.incoming_stack_alignment == null,
                 .naked => true,
                 else => false,
             };
@@ -5025,7 +5029,8 @@ pub fn callconvSupported(zcu: *Zcu, cc: std.lang.CallingConvention) union(enum) 
         .stage2_sparc64 => {
             dev.check(.sparc64_backend);
             break :ok switch (cc) {
-                .sparc64_sysv => |opts| opts.incoming_stack_alignment == null,
+                .sparc64_sysv => |opts| target.cpu.arch == .sparc64 and opts.incoming_stack_alignment == null,
+                .sparc_sysv => |opts| target.cpu.arch == .sparc and opts.incoming_stack_alignment == null,
                 .naked => true,
                 else => false,
             };
@@ -5039,10 +5044,49 @@ pub fn callconvSupported(zcu: *Zcu, cc: std.lang.CallingConvention) union(enum) 
                 else => false,
             };
         },
+        .stage2_bpf => {
+            dev.check(.bpf_backend);
+            break :ok switch (cc) {
+                .bpf_std => |opts| opts.incoming_stack_alignment == null,
+                else => false,
+            };
+        },
         .stage2_loongarch => {
             dev.check(.loongarch_backend);
             break :ok switch (cc) {
                 .loongarch64_lp64, .loongarch32_ilp32, .naked => true,
+                else => false,
+            };
+        },
+        .stage2_s390x => {
+            dev.check(.s390x_backend);
+            break :ok switch (cc) {
+                .s390x_sysv => |opts| opts.incoming_stack_alignment == null,
+                .naked => true,
+                else => false,
+            };
+        },
+        .stage2_avr => {
+            dev.check(.avr_backend);
+            break :ok switch (cc) {
+                // `avr_builtin` is what the library's own helpers use: nobody can write one but in assembly.
+                .avr_gnu, .avr_signal, .avr_interrupt, .naked => true,
+                else => false,
+            };
+        },
+        .stage2_m68k => {
+            dev.check(.m68k_backend);
+            break :ok switch (cc) {
+                .m68k_gnu, .m68k_sysv, .m68k_rtd => |opts| opts.incoming_stack_alignment == null,
+                .naked => true,
+                else => false,
+            };
+        },
+        .stage2_mips => {
+            dev.check(.mips_backend);
+            break :ok switch (cc) {
+                .mips_o32, .mips64_n64 => |opts| opts.incoming_stack_alignment == null,
+                .naked => true,
                 else => false,
             };
         },

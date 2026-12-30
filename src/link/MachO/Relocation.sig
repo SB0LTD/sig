@@ -10,6 +10,11 @@ meta: bitpack struct {
     symbolnum: u24,
 },
 
+/// Whether the place has an address when the program runs, and not a distance between two.
+pub fn isPointer(rel: Relocation) bool {
+    return rel.type == .unsigned and rel.meta.length == 3 and !rel.meta.has_subtractor;
+}
+
 pub fn getTargetSymbolRef(rel: Relocation, atom: Atom, macho_file: *MachO) MachO.Ref {
     assert(rel.tag == .@"extern");
     return atom.getFile(macho_file).getSymbolRef(rel.target, macho_file);

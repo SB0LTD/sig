@@ -7,10 +7,69 @@ uav_relocs: []const Reloc.Uav,
 lazy_relocs: []const Reloc.Lazy,
 global_relocs: []const Reloc.Global,
 literal_relocs: []const Reloc.Literal,
+/// The labels of the instructions that count for `-ffuzz`, the last instruction first.
+coverage: []const u32 = &.{},
 /// Heap-owned name strings referenced by some `global_relocs` (inline-asm
 /// symbol branches / symbol-address materializations). Freed by `deinit`.
 /// Other `global_relocs` names are static string literals and are not owned.
 owned_reloc_names: []const [*:0]const u8 = &.{},
+/// Where source positions change, from the last to the first, like `body`.
+marks: []const Mark = &.{},
+/// The names of variables in `marks`.
+mark_names: []const u8 = &.{},
+
+pub const Mark = struct {
+    /// How many instructions of the body follow.
+    label: u32,
+    what: union(enum) {
+        /// Counted from the declaration of the function it is in.
+        stmt: struct { line: u32, column: u32 },
+        enter_inline: InternPool.Index,
+        leave_inline,
+        enter_block,
+        leave_block,
+        /// An argument or variable that is there from here to the end of its block.
+        variable: struct { arg: bool, name: Name, type: InternPool.Index, place: Place },
+        /// More arguments without names.
+        var_args,
+    },
+
+    pub const Name = struct {
+        start: u32,
+        len: u32,
+
+        pub const none: Name = .{ .start = std.math.maxInt(u32), .len = 0 };
+    };
+    pub const Place = union(enum) {
+        memory: Memory,
+        /// Memory holds its address.
+        pointer: Memory,
+        value: InternPool.Index,
+        /// Where this instruction put it. Only while instructions are selected.
+        alloc: @import("../../Air.sig").Inst.Index,
+        /// It has no place, or none that is sure.
+        unknown,
+
+        /// After the prologue neither register changes.
+        pub const Memory = struct {
+            base: enum { fp, sp },
+            offset: i32,
+
+            /// As DWARF counts registers.
+            fn register(m: Memory) u32 {
+                return switch (m.base) {
+                    .fp => 29,
+                    .sp => 31,
+                };
+            }
+        };
+    };
+
+    fn nameOf(mir: *const Mir, name: Name) ?[]const u8 {
+        if (name.start == Name.none.start) return null;
+        return mir.mark_names[name.start..][0..name.len];
+    }
+};
 
 pub const Reloc = struct {
     label: u32,
@@ -34,6 +93,8 @@ pub const Reloc = struct {
     pub const Global = struct {
         name: [*:0]const u8,
         reloc: Reloc,
+        /// A variable that may be in another file: its address is in a table.
+        indirect: bool = false,
     };
 
     pub const Literal = struct {
@@ -51,8 +112,11 @@ pub fn deinit(mir: *Mir, gpa: std.mem.Allocator) void {
     gpa.free(mir.lazy_relocs);
     gpa.free(mir.global_relocs);
     gpa.free(mir.literal_relocs);
+    gpa.free(mir.coverage);
     for (mir.owned_reloc_names) |name| gpa.free(std.mem.span(name));
     gpa.free(mir.owned_reloc_names);
+    gpa.free(mir.marks);
+    gpa.free(mir.mark_names);
     mir.* = undefined;
 }
 
@@ -61,11 +125,25 @@ pub fn emit(
     lf: *link.File,
     pt: Zcu.PerThread,
     func_index: InternPool.Index,
+    atom_id: link.File.AtomId,
+    w: *std.Io.Writer,
+    debug_output: link.File.DebugInfoOutput,
+) link.EmitError!void {
+    mir.emitAll(lf, pt, func_index, atom_id, w, debug_output) catch |err| switch (err) {
+        error.AlreadyReported, error.Canceled, error.OutOfMemory, error.WriteFailed => |e| return e,
+        else => return pt.zcu.codegenFail(pt.zcu.funcInfo(func_index).owner_nav, "emit MIR failed: {s}", .{@errorName(err)}),
+    };
+}
+
+fn emitAll(
+    mir: Mir,
+    lf: *link.File,
+    pt: Zcu.PerThread,
+    func_index: InternPool.Index,
     atom_index: link.File.AtomId,
     w: *std.Io.Writer,
     debug_output: link.File.DebugInfoOutput,
 ) !void {
-    _ = debug_output;
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
     const func = zcu.funcInfo(func_index);
@@ -91,6 +169,126 @@ pub fn emit(
     emitInstructionsBackward(w, mir.body) catch unreachable;
     const body_end: u32 = @intCast(w.end);
     emitInstructionsBackward(w, mir.epilogue) catch unreachable;
+    switch (debug_output) {
+        .code_view => |wip| {
+            wip.setPrologueEnd(Instruction.size * mir.prologue.len);
+            var it = std.mem.reverseIterator(mir.marks);
+            while (it.next()) |mark| {
+                const pc = body_end - Instruction.size * mark.label;
+                switch (mark.what) {
+                    .stmt => |x| try wip.setLine(pc, x.line, x.column, true),
+                    .enter_inline => |callee| try wip.enterInlineFunc(pc, callee),
+                    .leave_inline => try wip.leaveInlineFunc(pc),
+                    .enter_block => try wip.enterBlock(pc),
+                    .leave_block => try wip.leaveBlock(pc),
+                    .variable => |x| switch (x.place) {
+                        .value => |value| try wip.addConstant(Mark.nameOf(&mir, x.name), value),
+                        else => try wip.addVariable(Mark.nameOf(&mir, x.name), x.type, switch (x.place) {
+                            .memory => |m| .{ .memory = .{ .reg = m.register(), .offset = m.offset } },
+                            .pointer => |m| .{ .pointer = .{ .reg = m.register(), .offset = m.offset } },
+                            .value, .alloc, .unknown => .unknown,
+                        }),
+                    },
+                    .var_args => {},
+                }
+            }
+            if (mir.epilogue.len > 0) try wip.setLine(body_end, func.rbrace_line, func.rbrace_column, true);
+        },
+        inline .dwarf, .dwarf2 => |dwarf, tag| {
+            const Loc = switch (tag) {
+                .dwarf => link.File.Dwarf.Loc,
+                .dwarf2 => link.File.Dwarf2.Loc,
+                .code_view, .eh_frame, .none => comptime unreachable,
+            };
+            var line = func.lbrace_line;
+            var column = func.lbrace_column;
+            var last: usize = 0;
+            var current = func_index;
+            var callers: std.ArrayList(InternPool.Index) = .empty;
+            defer callers.deinit(zcu.gpa);
+            try dwarf.setPrologueEnd();
+            var it = std.mem.reverseIterator(mir.marks);
+            while (it.next()) |mark| {
+                const pc = body_end - Instruction.size * mark.label;
+                const moved = switch (mark.what) {
+                    .stmt => |x| {
+                        if (x.column != column) try dwarf.setColumn(x.column);
+                        try dwarf.advanceLineAndPc(@as(i33, x.line) - line, pc - last, false);
+                        line = x.line;
+                        column = x.column;
+                        last = pc;
+                        continue;
+                    },
+                    .enter_inline => |callee| moved: {
+                        try callers.append(zcu.gpa, current);
+                        current = callee;
+                        break :moved try dwarf.enterInlineFunc(callee, pc, line, column);
+                    },
+                    .leave_inline => moved: {
+                        current = callers.pop().?;
+                        break :moved try dwarf.leaveInlineFunc(current, pc);
+                    },
+                    .enter_block => {
+                        try dwarf.enterBlock(pc);
+                        continue;
+                    },
+                    .leave_block => {
+                        try dwarf.leaveBlock(pc);
+                        continue;
+                    },
+                    .variable => |x| {
+                        const name = Mark.nameOf(&mir, x.name);
+                        var base: Loc = undefined;
+                        var offset: Loc = undefined;
+                        var address: Loc = undefined;
+                        switch (x.place) {
+                            .memory, .pointer => |m| {
+                                base = .{ .breg = m.register() };
+                                offset = .{ .consts = m.offset };
+                                address = .{ .plus = .{ &base, &offset } };
+                            },
+                            .value, .alloc, .unknown => {},
+                        }
+                        switch (x.place) {
+                            .value => |value| try dwarf.genLocalConstDebugInfo(
+                                if (x.arg) .comptime_arg else .local_const,
+                                name,
+                                .fromInterned(value),
+                            ),
+                            else => try dwarf.genLocalVarDebugInfo(
+                                if (x.arg) .arg else .local_var,
+                                name,
+                                .fromInterned(x.type),
+                                switch (x.place) {
+                                    .memory => address,
+                                    .pointer => .{ .deref = &address },
+                                    .value, .alloc, .unknown => .empty,
+                                },
+                            ),
+                        }
+                        continue;
+                    },
+                    .var_args => {
+                        try dwarf.genVarArgsDebugInfo();
+                        continue;
+                    },
+                };
+                // Lines count from the declaration; an incremental line table starts again there.
+                if (moved) {
+                    line = 0;
+                    column = 0;
+                }
+            }
+            if (mir.epilogue.len > 0) {
+                try dwarf.setEpilogueBegin();
+                if (func.rbrace_column != column) try dwarf.setColumn(func.rbrace_column);
+                try dwarf.advanceLineAndPc(@as(i33, func.rbrace_line) - line, body_end - last, false);
+                last = body_end;
+            }
+            try dwarf.advanceLineAndPc(0, w.end - last, true);
+        },
+        .eh_frame, .none => {},
+    }
     w.splatByteAll(0, Instruction.size * literals_align_gap) catch unreachable;
     w.writeAll(@ptrCast(mir.literals)) catch unreachable;
     mir_log.debug("", .{});
@@ -146,21 +344,32 @@ pub fn emit(
         lf,
         zcu,
         atom_index,
-        if (lf.cast(.elf)) |ef|
-            @fromBackingInt(@intCast(try ef.getGlobalSymbol(std.mem.span(global_reloc.name), null)))
-        else if (lf.cast(.macho)) |mf|
-            @fromBackingInt(@intCast(try mf.getGlobalSymbol(std.mem.span(global_reloc.name), null)))
-        else if (lf.cast(.sb0)) |sb0|
-            try sb0.getGlobalSymbol(std.mem.span(global_reloc.name), null)
-        else if (lf.cast(.coff)) |coff|
-            @bitCast(try coff.globalSymbol(.{ .name = std.mem.span(global_reloc.name) }))
-        else
-            return zcu.codegenFail(func.owner_nav, "external symbols unimplemented for {t}", .{lf.tag}),
+        try globalSymbol(lf, zcu, func.owner_nav, std.mem.span(global_reloc.name)),
         mir.body[global_reloc.reloc.label],
         body_end - Instruction.size * (1 + global_reloc.reloc.label),
         global_reloc.reloc.addend,
-        .direct,
+        if (global_reloc.indirect) .got_load else .direct,
     );
+    const coverage_base = zcu.fuzz_points.items.len;
+    for (0..mir.coverage.len) |number| {
+        // `adrp`, `add`, then the counting
+        const label = mir.coverage[mir.coverage.len - 1 - number];
+        const counters = try globalSymbol(lf, zcu, func.owner_nav, codegen_coverage.counters_name);
+        for ([_]u32{ label + 4, label + 3 }) |address_label| try emitReloc(
+            lf,
+            zcu,
+            atom_index,
+            counters,
+            mir.body[address_label],
+            body_end - Instruction.size * (1 + address_label),
+            coverage_base + number,
+            .direct,
+        );
+        codegen_coverage.add(zcu, func.owner_nav, body_end - Instruction.size * label) catch |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            error.TooManyPoints => return zcu.codegenFail(func.owner_nav, "too much code for the counters of the fuzzer", .{}),
+        };
+    }
     const literal_reloc_offset: i19 = @intCast(mir.epilogue.len + literals_align_gap);
     for (mir.literal_relocs) |literal_reloc| {
         var instruction = mir.body[literal_reloc.label];
@@ -169,6 +378,19 @@ pub fn emit(
             w.buffered()[body_end - Instruction.size * (1 + literal_reloc.label) ..][0..Instruction.size],
         );
     }
+}
+
+fn globalSymbol(lf: *link.File, zcu: *Zcu, owner_nav: InternPool.Nav.Index, name: [:0]const u8) !link.File.SymbolId {
+    return if (lf.cast(.elf)) |ef|
+        @fromBackingInt(@intCast(try ef.getGlobalSymbol(name, null)))
+    else if (lf.cast(.macho)) |mf|
+        @fromBackingInt(@intCast(try mf.getGlobalSymbol(name, null)))
+    else if (lf.cast(.sb0)) |sb0|
+        try sb0.getGlobalSymbol(name, null)
+    else if (lf.cast(.coff)) |coff|
+        @bitCast(try coff.globalSymbol(.{ .name = name }))
+    else
+        return zcu.codegenFail(owner_nav, "external symbols unimplemented for {t}", .{lf.tag});
 }
 
 fn navSymbol(lf: *link.File, ip: *const InternPool, nav: InternPool.Nav.Index, instruction: Instruction) !link.File.SymbolId {
@@ -477,6 +699,7 @@ const Instruction = @import("encoding.sig").Instruction;
 const InternPool = @import("../../InternPool.sig");
 const link = @import("../../link.sig");
 const Mir = @This();
+const codegen_coverage = @import("../coverage.sig");
 const std = @import("std");
 const target_util = @import("../../target.sig");
 const Zcu = @import("../../Zcu.sig");

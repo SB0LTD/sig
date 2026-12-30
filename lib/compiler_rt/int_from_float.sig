@@ -47,9 +47,15 @@ comptime {
     } else if (compiler_rt.want_sparc64_abi) {
         symbol(&_Qp_qtoi, "_Qp_qtoi");
         symbol(&_Qp_qtox, "_Qp_qtox");
+        // What the compiler itself calls.
+        symbol(&__fixtfsi, "__fixtfsi");
+        symbol(&__fixtfdi, "__fixtfdi");
     } else if (compiler_rt.want_sparc32_abi) {
         symbol(&__fixtfsi, "_Q_qtoi");
         symbol(&__fixtfdi, "_Q_qtoll");
+        // What the compiler itself calls.
+        symbol(&__fixtfsi, "__fixtfsi");
+        symbol(&__fixtfdi, "__fixtfdi");
     } else {
         symbol(&__fixtfsi, "__fixtfsi");
         symbol(&__fixtfdi, "__fixtfdi");
@@ -310,9 +316,15 @@ comptime {
     } else if (compiler_rt.want_sparc64_abi) {
         symbol(&_Qp_qtoui, "_Qp_qtoui");
         symbol(&_Qp_qtoux, "_Qp_qtoux");
+        // What the compiler itself calls.
+        symbol(&__fixunstfsi, "__fixunstfsi");
+        symbol(&__fixunstfdi, "__fixunstfdi");
     } else if (compiler_rt.want_sparc32_abi) {
         symbol(&__fixunstfsi, "_Q_qtou");
         symbol(&__fixunstfdi, "_Q_qtoull");
+        // What the compiler itself calls.
+        symbol(&__fixunstfsi, "__fixunstfsi");
+        symbol(&__fixunstfdi, "__fixunstfdi");
     } else {
         symbol(&__fixunstfsi, "__fixunstfsi");
         symbol(&__fixunstfdi, "__fixunstfdi");
@@ -586,7 +598,7 @@ inline fn bigIntFromFloat(comptime signedness: std.lang.Signedness, result: []u3
         0 => return,
         inline 1...4 => |limbs_len| {
             const I = @Int(signedness, 32 * limbs_len);
-            const low_to_high: [limbs_len]u32 = @bitCast(@as(I, @intFromFloat(a)));
+            const low_to_high: [limbs_len]u32 = @bitCast(intFromFloat(I, a)); // `@intFromFloat` may be a call of this
             result[0..limbs_len].* = switch (endian) {
                 .little => low_to_high,
                 .big => switch (limbs_len) {

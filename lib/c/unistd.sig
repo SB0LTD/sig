@@ -193,7 +193,11 @@ fn linkatLinux(old_fd: c_int, old: [*:0]const c_char, new_fd: c_int, new: [*:0]c
 }
 
 fn pipeLinux(fd: *[2]c_int) callconv(.c) c_int {
-    return errno(linux.pipe(@ptrCast(fd)));
+    // On some processors the caller's numbers are less aligned than the system's.
+    var ends: [2]i32 = undefined;
+    const r = errno(linux.pipe(&ends));
+    if (r == 0) fd.* = ends;
+    return r;
 }
 
 fn renameatLinux(old_fd: c_int, old: [*:0]const c_char, new_fd: c_int, new: [*:0]const c_char) callconv(.c) c_int {

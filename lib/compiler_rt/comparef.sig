@@ -84,6 +84,15 @@ comptime {
         symbol(&_Qp_fle, "_Qp_fle");
         symbol(&_Qp_fgt, "_Qp_fgt");
         symbol(&_Qp_fge, "_Qp_fge");
+        // What the compiler itself calls.
+        symbol(&__cmptf2, "__cmptf2");
+        symbol(&__cmptf2, "__eqtf2");
+        symbol(&__cmptf2, "__netf2");
+        symbol(&__cmptf2, "__lttf2");
+        symbol(&__cmptf2, "__letf2");
+        symbol(&__getf2, "__gttf2");
+        symbol(&__getf2, "__getf2");
+        symbol(&__unordtf2, "__unordtf2");
     } else if (compiler_rt.want_sparc32_abi) {
         symbol(&_Q_cmp, "_Q_cmp");
         symbol(&_Q_feq, "_Q_feq");
@@ -92,6 +101,15 @@ comptime {
         symbol(&_Q_fle, "_Q_fle");
         symbol(&_Q_fgt, "_Q_fgt");
         symbol(&_Q_fge, "_Q_fge");
+        // What the compiler itself calls.
+        symbol(&__cmptf2, "__cmptf2");
+        symbol(&__cmptf2, "__eqtf2");
+        symbol(&__cmptf2, "__netf2");
+        symbol(&__cmptf2, "__lttf2");
+        symbol(&__cmptf2, "__letf2");
+        symbol(&__getf2, "__gttf2");
+        symbol(&__getf2, "__getf2");
+        symbol(&__unordtf2, "__unordtf2");
     } else {
         symbol(&__cmptf2, "__cmptf2");
         symbol(&__cmptf2, "__eqtf2");

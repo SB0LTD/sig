@@ -42,6 +42,7 @@ const dev = @import("dev.sig");
 const Module = @import("Module.sig");
 const libllvm = @import("codegen/llvm/lib.sig");
 const CabirGen = @import("CabirGen.sig");
+const listing = @import("listing.sig");
 const debugLogScopeEnabled = @import("main.sig").debugLogScopeEnabled;
 
 pub const Config = @import("Compilation/Config.sig");
@@ -1492,6 +1493,8 @@ pub const CreateOptions = struct {
     framework_directories: []const Cache.Directory = &.{},
     rpath_list: []const []const u8 = &[0][]const u8{},
     symbol_wrap_set: std.array_hash_map.String(void) = .empty,
+    /// `symbol=expression`
+    linker_defsyms: []const []const u8 = &.{},
     c_source_files: []const CSourceFile = &.{},
     rc_source_files: []const RcSourceFile = &.{},
     manifest_file: ?[]const u8 = null,
@@ -1592,6 +1595,8 @@ pub const CreateOptions = struct {
     dead_strip_dylibs: bool = false,
     /// (Darwin) Force load all members of static archives that implement an Objective-C class or category
     force_load_objc: bool = false,
+    /// (Darwin) Further options of the linker for Mach-O
+    darwin: link.File.OpenOptions.DarwinOptions = .{},
     /// Whether local symbols should be discarded from the symbol table.
     discard_local_symbols: bool = false,
     /// (Windows) PDB source path prefix to instruct the linker how to resolve relative
@@ -1765,8 +1770,9 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             // On-chain Solana sBPF programs must not pull in compiler_rt: the
             // soft-float helpers (e.g. `__negxf2`) fail to lower for BPF, and the
             // runtime provides no such symbols. Default compiler_rt off for solana.
+            // Without LLVM it is part of the program instead, which keeps only what it calls.
             const want = options.want_compiler_rt orelse
-                (is_exe_or_dyn_lib and target.os.tag != .solana);
+                (is_exe_or_dyn_lib and (target.os.tag != .solana or !use_llvm));
             if (!want) break :s .none;
             const need_llvm = switch (target_util.canBuildLibCompilerRt(target)) {
                 .no => break :s .none, // impossible to build
@@ -1781,7 +1787,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
                 // every output mode, not just objects, or else soft-float
                 // libcalls (e.g. `__cmptf2`/`__cmpxf2` for f80/f128) would be
                 // reported as undefined symbols with no object to satisfy them.
-                if (output_mode == .Obj or target.os.tag == .sb0) break :s .zcu;
+                if (output_mode == .Obj or target.os.tag == .sb0 or (target.os.tag == .solana and !use_llvm)) break :s .zcu;
             }
             if (need_llvm and !build_options.have_llvm) break :s .none; // impossible to build without llvm
             if (is_exe_or_dyn_lib) break :s .lib;
@@ -2109,6 +2115,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
 
                 .test_filters = options.test_filters,
                 .test_functions = .empty,
+                .fuzz_points = .empty,
 
                 .global_assembly = .empty,
 
@@ -2241,6 +2248,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             .lib_directories = options.lib_directories,
             .rpath_list = options.rpath_list,
             .symbol_wrap_set = options.symbol_wrap_set,
+            .defsyms = options.linker_defsyms,
             .repro = options.linker_repro orelse (options.root_mod.optimize_mode != .debug),
             .allow_shlib_undefined = options.linker_allow_shlib_undefined,
             .bind_global_refs_locally = options.linker_bind_global_refs_locally orelse false,
@@ -2286,6 +2294,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             .headerpad_max_install_names = options.headerpad_max_install_names,
             .dead_strip_dylibs = options.dead_strip_dylibs,
             .force_load_objc = options.force_load_objc,
+            .darwin = options.darwin,
             .discard_local_symbols = options.discard_local_symbols,
             .pdb_source_path = options.pdb_source_path,
             .pdb_out_path = options.pdb_out_path,
@@ -2528,11 +2537,11 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             if (comp.wantBuildLibUnwindFromSource()) {
                 comp.oneshot_queued_jobs.libunwind = true;
             }
-            if (build_options.have_llvm and is_exe_or_dyn_lib and comp.config.link_libcpp) {
+            if (canCompileC(target) and is_exe_or_dyn_lib and comp.config.link_libcpp) {
                 comp.oneshot_queued_jobs.libcxx = true;
                 comp.oneshot_queued_jobs.libcxxabi = true;
             }
-            if (build_options.have_llvm and is_exe_or_dyn_lib and comp.config.any_sanitize_thread) {
+            if (canCompileC(target) and is_exe_or_dyn_lib and comp.config.any_sanitize_thread) {
                 comp.oneshot_queued_jobs.libtsan = true;
             }
 
@@ -2673,6 +2682,15 @@ pub fn clearMiscFailures(comp: *Compilation) void {
 
 pub fn getTarget(comp: *const Compilation) *const Target {
     return &comp.root_mod.resolved_target.result;
+}
+
+/// Whether this compiler can turn C, C++ and assembly sources into objects for `target`. The C
+/// libraries and runtimes that are built from source ask this; it is the one place to change when
+/// that no longer takes clang.
+pub fn canCompileC(target: *const Target) bool {
+    if (build_options.have_llvm) return true;
+    if (!have_cfront) return false;
+    return @import("cfront/cfront.sig").supports(target);
 }
 
 /// Only legal to call when cache mode is incremental and a link file is present.
@@ -3038,6 +3056,8 @@ pub fn update(comp: *Compilation, main_progress_node: std.Progress.Node) UpdateE
                 // at which point we must populate it with the list of test functions that
                 // have been discovered and not filtered out.
                 try pt.populateTestFunctions();
+                // In the same way, now that all machine code has been written.
+                if (comp.config.any_fuzz and zcu.llvm_object == null) try pt.populateFuzzPoints();
             }
 
             link.updateErrorData(pt);
@@ -3389,6 +3409,33 @@ fn flush(comp: *Compilation, arena: Allocator) (Io.Cancelable || Allocator.Error
             error.AlreadyReported => return,
         };
     }
+    if (comp.emit_asm) |raw| if (comp.zcu != null and !comp.config.use_llvm) {
+        comp.emitListing(arena, try comp.resolveEmitPathFlush(arena, .artifact, raw)) catch |err| switch (err) {
+            error.Canceled, error.OutOfMemory => |e| return e,
+            else => |e| comp.link_diags.addError("unable to write the assembly listing: {t}", .{e}),
+        };
+    };
+}
+
+/// `-femit-asm` of the self-hosted backends, from the file that has just been linked.
+fn emitListing(comp: *Compilation, arena: Allocator, path: Cache.Path) !void {
+    const io = comp.io;
+    const arch = comp.getTarget().cpu.arch;
+    const lf = comp.bin_file orelse
+        return comp.link_diags.addError("-femit-asm lists the emitted binary with this backend: do not disable it", .{});
+    if (lf.tag == .sb0) return; // That linker has written it.
+    if (!listing.supports(arch))
+        return comp.link_diags.addError("-femit-asm is not implemented for {t} by this backend", .{arch});
+    const object = try lf.emit.root_dir.handle.readFileAlloc(io, lf.emit.sub_path, arena, .unlimited);
+    const file = try path.root_dir.handle.createFile(io, path.sub_path, .{});
+    defer file.close(io);
+    var buffer: [4096]u8 = undefined;
+    var file_writer = file.writer(io, &buffer);
+    listing.write(arena, arch, object, &file_writer.interface) catch |err| switch (err) {
+        error.WriteFailed => return file_writer.err.?,
+        else => |e| return e,
+    };
+    file_writer.interface.flush() catch return file_writer.err.?;
 }
 
 /// This function is called by the frontend before flush(). It communicates that
@@ -3537,6 +3584,7 @@ fn addNonIncrementalStuffToCacheManifest(comp: *Compilation, man: *Cache.Manifes
     const opts = comp.cache_use.whole.lf_open_opts;
 
     try man.addInputPathOptional(opts.linker_script, .{});
+    if (opts.linker_script) |path| try link.File.Elf.ScriptFiles.addInputs(man, comp.gpa, comp.io, path);
     try man.addInputPathOptional(opts.version_script, .{});
     man.hash.add(opts.allow_undefined_version);
     man.hash.addOptional(opts.enable_new_dtags);
@@ -3553,6 +3601,7 @@ fn addNonIncrementalStuffToCacheManifest(comp: *Compilation, man: *Cache.Manifes
     }
     man.hash.addListOfBytes(opts.rpath_list);
     man.hash.addListOfBytes(opts.symbol_wrap_set.keys());
+    man.hash.addListOfBytes(opts.defsyms);
     if (comp.config.link_libc) {
         LibCInstallation.addToHash(comp.libc_installation, &man.hash, target.abi);
         man.hash.addOptionalBytes(target.dynamic_linker.get());
@@ -3601,6 +3650,7 @@ fn addNonIncrementalStuffToCacheManifest(comp: *Compilation, man: *Cache.Manifes
     man.hash.add(opts.headerpad_max_install_names);
     man.hash.add(opts.dead_strip_dylibs);
     man.hash.add(opts.force_load_objc);
+    try opts.darwin.hash(man);
     man.hash.add(opts.discard_local_symbols);
     man.hash.addOptional(opts.compatibility_version);
     man.hash.addOptionalBytes(opts.install_name);
@@ -5408,18 +5458,96 @@ fn reportRetryableWin32ResourceError(
     }
 }
 
+/// Whether this compiler was built with what C without Clang needs: zpm's optimizer (module
+/// `sig_opt`) and assembler (module `sig_asm`).
+const have_cfront = Zcu.have_optimizer and @hasDecl(build_options, "have_assembler") and build_options.have_assembler;
+
+/// One C or assembly file, in this process. `args`: the source and Clang's options.
+fn compileWithoutClang(
+    comp: *Compilation,
+    arena: Allocator,
+    c_object: *CObject,
+    ext: FileExt,
+    args: []const []const u8,
+) error{ OutOfMemory, AlreadyReported }!void {
+    if (!have_cfront) unreachable;
+    const cfront = @import("cfront/cfront.sig");
+    const gpa = comp.gpa;
+    const mod = c_object.src.owner;
+    // This one has no runtime for either; `full` traps too.
+    if (mod.sanitize_thread) return comp.failCObj(c_object, "-fsanitize-thread needs Clang for C files", .{});
+    if (mod.fuzz) return comp.failCObj(c_object, "-ffuzz needs Clang for C files", .{});
+    // In front, so that the flags of the file can switch it off.
+    const undefined_traps: []const []const u8 = if (mod.sanitize_c != .off) &.{"-fsanitize=undefined"} else &.{};
+    var job: cfront.Job = .{
+        .gpa = gpa,
+        .arena = arena,
+        .io = comp.io,
+        .environ_map = comp.environ_map,
+        .target = &mod.resolved_target.result,
+        .lib_dir = comp.dirs.sig_lib.path orelse "",
+        .language = switch (ext) {
+            .c => .c,
+            .assembly => .assembly,
+            .assembly_with_cpp => .assembly_with_cpp,
+            .cpp => .cpp,
+            else => return comp.failCObj(c_object, "'{t}' files need Clang", .{ext}),
+        },
+        .args = try std.mem.concat(arena, []const u8, &.{ undefined_traps, args }),
+    };
+    const failed = if (cfront.compile(&job)) |_| false else |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+        error.Failed => true,
+    };
+    if (comp.clang_passthrough_mode) {
+        for (job.messages.items) |m| {
+            if (m.line != 0) std.debug.print("{s}:{d}:{d}: ", .{ m.path, m.line, m.column });
+            std.debug.print("{t}: {s}\n", .{ m.kind, m.text });
+        }
+        if (failed) std.process.exit(1);
+        switch (comp.clang_preprocessor_mode) {
+            .stdout, .version => std.process.exit(0),
+            else => return,
+        }
+    }
+    if (!failed) return;
+
+    const bundle = make: {
+        const made = try gpa.create(CObject.Diag.Bundle);
+        made.* = .{};
+        errdefer made.destroy(gpa);
+        const diags = try gpa.alloc(CObject.Diag, job.messages.items.len);
+        @memset(diags, .{});
+        made.diags = diags;
+        for (diags, job.messages.items, 1..) |*to, m, file| {
+            // Clang's numbers.
+            to.level = switch (m.kind) {
+                .note => 1,
+                .warning => 2,
+                .@"error" => 3,
+            };
+            to.msg = try gpa.dupe(u8, m.text);
+            try made.file_names.ensureUnusedCapacity(gpa, 1);
+            made.file_names.putAssumeCapacity(@intCast(file), try gpa.dupe(u8, if (m.path.len != 0) m.path else c_object.src.src_path));
+            to.src_loc = .{ .file = @intCast(file), .line = m.line, .column = m.column };
+        }
+        break :make made;
+    };
+    return comp.failCObjWithOwnedDiagBundle(c_object, bundle);
+}
+
 fn updateCObject(
     comp: *Compilation,
     c_object: *CObject,
     c_obj_prog_node: std.Progress.Node,
 ) (Allocator.Error || Io.Cancelable || error{AlreadyReported})!void {
-    if (comp.config.c_frontend == .aro) {
-        return comp.failCObj(c_object, "aro does not support compiling C objects yet", .{});
-    }
-    if (!build_options.have_llvm) {
+    const without_clang = comp.config.c_frontend == .aro;
+    if (without_clang) {
+        if (!have_cfront) return comp.failCObj(c_object, "this compiler was built without its own C compiler (zpm's optimizer and assembler)", .{});
+    } else if (!build_options.have_llvm) {
         return comp.failCObj(c_object, "clang not available: compiler built without LLVM extensions", .{});
     }
-    const self_exe_path = comp.self_exe_path orelse
+    const self_exe_path = comp.self_exe_path orelse if (without_clang) "sig" else
         return comp.failCObj(c_object, "clang compilation disabled", .{});
 
     const tracy_trace = trace(@src());
@@ -5442,6 +5570,7 @@ fn updateCObject(
     var man = comp.obtainCObjectCacheManifest(c_object.src.owner);
     defer man.deinit();
 
+    man.hash.add(comp.config.c_frontend);
     man.hash.add(comp.clang_preprocessor_mode);
     man.hash.addOptionalBytes(comp.emit_asm);
     man.hash.addOptionalBytes(comp.emit_llvm_ir);
@@ -5525,7 +5654,7 @@ fn updateCObject(
         // that we could "tail call" clang by doing an execve, and any use of
         // the caching system would actually be problematic since the user is
         // presumably doing their own caching by using dep file flags.
-        if (std.process.can_replace and direct_o and
+        if (std.process.can_replace and direct_o and !without_clang and
             comp.disable_c_depfile and comp.clang_passthrough_mode)
         {
             try comp.addCCArgs(arena, &argv, ext, null, c_object.src.owner);
@@ -5575,7 +5704,7 @@ fn updateCObject(
         };
         defer zig_cache_tmp_dir.close(io);
 
-        const out_diag_path = if (comp.clang_passthrough_mode or !ext.clangSupportsDiagnostics())
+        const out_diag_path = if (comp.clang_passthrough_mode or without_clang or !ext.clangSupportsDiagnostics())
             null
         else
             try arena.print("{s}.diag", .{out_obj_path});
@@ -5621,7 +5750,10 @@ fn updateCObject(
             error.FileNotFound => {}, // the file wasn't created due to an error we reported
             else => log.warn("failed to delete {q}: {t}", .{ dep_file_path, err }),
         };
-        if (std.process.can_spawn) {
+        if (without_clang) {
+            // The first two are this program and `clang`.
+            try comp.compileWithoutClang(arena, c_object, ext, argv.items[2..]);
+        } else if (std.process.can_spawn) {
             var diags: EvalZigLlvmProcessDiagnostics = undefined;
             const result = comp.evalZigLlvmProcess(arena, &diags, argv.items) catch |err| switch (err) {
                 else => |e| return e,
@@ -7262,8 +7394,8 @@ test "classifyFileExt" {
     try std.testing.expectEqual(FileExt.shared_library, classifyFileExt("foo.so.1.2.3.4"));
     try std.testing.expectEqual(FileExt.shared_library, classifyFileExt("foo.so.1.2.3.dev4"));
     try std.testing.expectEqual(FileExt.static_library, classifyFileExt("foo.so.1.a"));
-    try std.testing.expectEqual(FileExt.sig, classifyFileExt("foo.sig"));
-    try std.testing.expectEqual(FileExt.sig, classifyFileExt("foo.sig"));
+    try std.testing.expectEqual(FileExt.Sig, classifyFileExt("foo.sig"));
+    try std.testing.expectEqual(FileExt.Sig, classifyFileExt("foo.sig"));
 }
 
 fn get_libc_crt_file(comp: *Compilation, arena: Allocator, basename: []const u8) !Cache.Path {
@@ -7513,6 +7645,46 @@ fn buildOutputFromZig(
     out.* = crt_file;
 
     try comp.queuePrelinkTaskMode(crt_file.full_object_path, false, &config);
+}
+
+/// Like `build_crt_file`, from a file of the library directory written in Sig.
+pub fn buildCrtFileFromSig(
+    comp: *Compilation,
+    src_basename: []const u8,
+    root_name: []const u8,
+    /// `.Obj`, or `.Lib` for a static library.
+    output_mode: std.lang.OutputMode,
+    misc_task_tag: MiscTask,
+    prog_node: std.Progress.Node,
+) SubUpdateError!void {
+    const gpa = comp.gpa;
+    const io = comp.io;
+    const target = comp.getTarget();
+    const basename = try std.sig.binNameAlloc(gpa, .{
+        .root_name = root_name,
+        .cpu_arch = target.cpu.arch,
+        .os_tag = target.os.tag,
+        .ofmt = target.ofmt,
+        .abi = target.abi,
+        .output_mode = output_mode,
+    });
+
+    var out: ?CrtFile = null;
+    try comp.buildOutputFromZig(
+        src_basename,
+        root_name,
+        output_mode,
+        .static,
+        misc_task_tag,
+        prog_node,
+        .{ .allow_lto = false },
+        &out,
+    );
+
+    comp.mutex.lockUncancelable(io);
+    defer comp.mutex.unlock(io);
+    try comp.crt_files.ensureUnusedCapacity(gpa, 1);
+    comp.crt_files.putAssumeCapacityNoClobber(basename, out.?);
 }
 
 pub const CrtFileOptions = struct {

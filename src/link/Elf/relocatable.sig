@@ -9,8 +9,11 @@ const state_log = std.log.scoped(.link_state);
 
 const build_options = @import("build_options");
 
+const class32 = @import("class32.sig");
 const eh_frame = @import("eh_frame.sig");
+const finish = @import("finish.sig");
 const link = @import("../../link.sig");
+const relocation = @import("relocation.sig");
 const Archive = @import("Archive.sig");
 const Compilation = @import("../../Compilation.sig");
 const Elf = @import("../Elf.sig");
@@ -44,6 +47,7 @@ pub fn flushStaticLib(elf_file: *Elf, comp: *Compilation) !void {
             elf_file.zigObjectPtr(),
             elf_file.files,
         );
+        elf_file.nameSections();
         try zig_object.addAtomsToRelaSections(elf_file);
         try elf_file.updateMergeSectionSizes();
         try updateSectionSizes(elf_file);
@@ -91,7 +95,7 @@ pub fn flushStaticLib(elf_file: *Elf, comp: *Compilation) !void {
     // Update file offsets of contributing objects.
     const total_size: usize = blk: {
         var pos: usize = elf.ARMAG.len;
-        pos += @sizeOf(elf.ar_hdr) + ar_symtab.size(.p64);
+        pos += @sizeOf(elf.ar_hdr) + ar_symtab.size(elf_file.ptr_width);
         pos = mem.alignForward(usize, pos, 2);
 
         if (ar_strtab.size() > 0) {
@@ -126,7 +130,7 @@ pub fn flushStaticLib(elf_file: *Elf, comp: *Compilation) !void {
     try writer.writeAll(elf.ARMAG);
 
     // Write symtab
-    try ar_symtab.write(.p64, elf_file, &writer);
+    try ar_symtab.write(elf_file.ptr_width, elf_file, &writer);
     if (!mem.isAligned(writer.end, 2)) try writer.writeByte(0);
 
     // Write strtab
@@ -175,6 +179,7 @@ pub fn flushObject(elf_file: *Elf, comp: *Compilation) !void {
         elf_file.zigObjectPtr(),
         elf_file.files,
     );
+    elf_file.nameSections();
     if (elf_file.zigObjectPtr()) |zig_object| {
         try zig_object.addAtomsToRelaSections(elf_file);
     }
@@ -194,6 +199,7 @@ pub fn flushObject(elf_file: *Elf, comp: *Compilation) !void {
     try elf_file.writeMergeSections();
     try writeSyntheticSections(elf_file);
     try elf_file.writeShdrTable();
+    try finish.run(elf_file);
     try elf_file.writeElfHeader();
 
     if (diags.hasErrors()) return error.AlreadyReported;
@@ -243,9 +249,10 @@ fn initSections(elf_file: *Elf) !void {
                     .addralign = elf_file.ptrWidthBytes(),
                 });
         }
-        elf_file.section_indexes.eh_frame_rela = elf_file.sectionByName(".rela.eh_frame") orelse
+        const eh_frame_rela_name = if (elf_file.implicitAddends()) ".rel.eh_frame" else ".rela.eh_frame";
+        elf_file.section_indexes.eh_frame_rela = elf_file.sectionByName(eh_frame_rela_name) orelse
             try elf_file.addRelaShdr(
-                try elf_file.insertShString(".rela.eh_frame"),
+                try elf_file.insertShString(eh_frame_rela_name),
                 elf_file.section_indexes.eh_frame.?,
             );
     }
@@ -288,7 +295,7 @@ fn updateSectionSizes(elf_file: *Elf) !void {
 
     for (slice.items(.shdr), 0..) |*shdr, shndx| {
         const atom_list = slice.items(.atom_list)[shndx];
-        if (shdr.type != .RELA) continue;
+        if (shdr.type != .RELA and shdr.type != .REL) continue;
         if (@as(u32, @intCast(shndx)) == elf_file.section_indexes.eh_frame) continue;
         for (atom_list.items) |ref| {
             const atom_ptr = elf_file.atom(ref) orelse continue;
@@ -383,7 +390,7 @@ fn writeSyntheticSections(elf_file: *Elf) !void {
     };
 
     for (slice.items(.shdr), slice.items(.atom_list), 0..) |shdr, atom_list, shndx| {
-        if (shdr.type != .RELA) continue;
+        if (shdr.type != .RELA and shdr.type != .REL) continue;
         if (atom_list.items.len == 0) continue;
         if (@as(u32, @intCast(shndx)) == elf_file.section_indexes.eh_frame) continue;
 
@@ -408,7 +415,7 @@ fn writeSyntheticSections(elf_file: *Elf) !void {
             shdr.offset + shdr.size,
         });
 
-        try elf_file.base.file.?.writePositionalAll(io, @ptrCast(relocs.items), shdr.offset);
+        try writeRelocs(elf_file, shdr, relocs.items);
     }
 
     if (elf_file.section_indexes.eh_frame) |shndx| {
@@ -446,12 +453,40 @@ fn writeSyntheticSections(elf_file: *Elf) !void {
             shdr.offset,
             shdr.offset + shdr.size,
         });
-        try elf_file.base.file.?.writePositionalAll(io, @ptrCast(relocs.items), shdr.offset);
+        try writeRelocs(elf_file, shdr, relocs.items);
     }
 
     try writeGroups(elf_file);
     try elf_file.writeSymtab();
     try elf_file.writeShStrtab();
+}
+
+/// Writes a relocation section. `SHT_REL` has no room for addends: they go into the contents of the
+/// section that is relocated, which are in the file already.
+fn writeRelocs(elf_file: *Elf, shdr: elf.Elf64.Shdr, relocs: []const elf.Elf64.Rela) !void {
+    const gpa = elf_file.base.comp.gpa;
+    const diags = &elf_file.base.comp.link_diags;
+    const target_shdr = elf_file.sections.items(.shdr)[shdr.info];
+    if (shdr.type == .REL and target_shdr.type != .NOBITS) {
+        const contents = try gpa.alloc(u8, try elf_file.cast(usize, target_shdr.size));
+        defer gpa.free(contents);
+        try finish.readAll(elf_file, contents, target_shdr.offset);
+        const cpu_arch = elf_file.getTarget().cpu.arch;
+        for (relocs) |rel| {
+            relocation.writeAddend(cpu_arch, rel.info.type, contents, @intCast(rel.offset), rel.addend) catch
+                return diags.fail("the addend 0x{x} of the relocation {f} at offset 0x{x} of {s} does not fit in its instruction", .{
+                    rel.addend,
+                    relocation.fmtRelocType(rel.info.type, cpu_arch),
+                    rel.offset,
+                    elf_file.getShString(target_shdr.name),
+                });
+        }
+        try elf_file.pwriteAll(contents, target_shdr.offset);
+    }
+    var buffer: std.Io.Writer.Allocating = try .initCapacity(gpa, @intCast(shdr.size));
+    defer buffer.deinit();
+    try class32.writeRelocs(&buffer.writer, relocs, elf_file.ptr_width == .p32, shdr.type == .REL);
+    try elf_file.pwriteAll(buffer.written(), shdr.offset);
 }
 
 fn writeGroups(elf_file: *Elf) !void {

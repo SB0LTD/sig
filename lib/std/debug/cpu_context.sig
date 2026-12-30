@@ -530,7 +530,9 @@ const Arm = struct {
         // "error: asm-specifier for input or output variable conflicts with asm clobber list"
         var r0_out: usize = undefined;
         asm volatile (
-            \\ str r0, [r0, #-4]
+            \\ str r0, [r0]
+            \\ adds r0, #4
+            \\ // r0 is now &ctx.r[1]
             \\ stm r0!, {r1-r7}
             \\ // r0 is now &ctx.r[8]
             \\ mov r1, r8
@@ -549,8 +551,8 @@ const Arm = struct {
             \\ mov r2, r15
             \\ stm r0!, {r1-r2}
             : [r0_out] "={r0}" (r0_out),
-            : [r] "{r0}" (&ctx.r[1]),
-            : .{ .r1 = true, .r2 = true, .memory = true });
+            : [r] "{r0}" (&ctx.r[0]),
+            : .{ .r1 = true, .r2 = true, .cpsr = true, .memory = true });
         return ctx;
     }
 
@@ -994,10 +996,11 @@ const M68k = extern struct {
         switch (register_num) {
             0...7 => return @ptrCast(&ctx.d[register_num]),
             8...15 => return @ptrCast(&ctx.a[register_num - 8]),
-            26 => return @ptrCast(&ctx.pc),
+            // 24 is where tables for the unwinder have the return address.
+            24, 26 => return @ptrCast(&ctx.pc),
 
             16...23 => return error.UnsupportedRegister, // fp0 - fp7
-            24...25 => return error.UnsupportedRegister, // Return columns in GCC...?
+            25 => return error.UnsupportedRegister,
 
             else => return error.InvalidRegister,
         }

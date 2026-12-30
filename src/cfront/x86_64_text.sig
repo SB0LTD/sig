@@ -1,0 +1,648 @@
+//! A finished function for x86-64 as assembly text (AT&T), with its unwind directives.
+//!
+//! Every function has a frame pointer: `push rbp; mov rbp, rsp`, the saved registers, those of
+//! the vector registers Windows wants back, and the frame.
+
+const std = @import("std");
+const opt = @import("sig_opt");
+const ir = opt.ir;
+const Ty = ir.Ty;
+const emit = opt.emit;
+const Lower = @import("Lower.sig");
+const Module = @import("Module.sig");
+const machine = @import("machine.sig");
+const Error = Module.Error;
+
+const Text = struct {
+    l: *Lower,
+    m: *Module,
+    number: u32,
+    avx: bool,
+    avx2: bool,
+    bmi: bool,
+    dynamic: bool,
+    extra: u32,
+    saved_sse: u32,
+    frame: emit.Frame = undefined,
+    loc: u32 = 0,
+    /// A jump may go behind the last instruction; a return address must not.
+    open: bool = true,
+
+    fn p(t: *Text, comptime fmt: []const u8, args: anytype) Error!void {
+        return t.m.print(fmt, args);
+    }
+    fn cfi(t: *Text, comptime fmt: []const u8, args: anytype) Error!void {
+        if (t.m.hasCfi()) try t.m.print(fmt, args);
+    }
+    fn seh(t: *Text, comptime fmt: []const u8, args: anytype) Error!void {
+        if (t.m.format == .coff) try t.m.print(fmt, args);
+    }
+
+    pub fn guardBegin(t: *Text) Error!void {
+        const x = t.l.pads orelse return error.Unsupported;
+        return x.mark(t.m, t.number, false);
+    }
+    pub fn guardEnd(t: *Text, action: u32, pad: ir.B) Error!void {
+        const x = t.l.pads orelse return error.Unsupported;
+        try x.mark(t.m, t.number, true);
+        return x.calls.append(t.m.gpa, .{ action, pad });
+    }
+
+    /// The frame is found from rbp when rsp says nothing.
+    fn byFrame(t: *const Text) bool {
+        return t.dynamic or t.frame.realign != 0;
+    }
+    /// Where vector register number `i` of the saved ones is, from rbp. Tables want multiples of
+    /// 16 from where they start counting, which is rsp or, with `byFrame`, rbp - 240.
+    fn vectorAt(t: *const Text, i: u32) i32 {
+        const pushed: i32 = 8 * @as(i32, @popCount(t.frame.saved_gp));
+        if (t.byFrame()) return -up16(pushed) - 16 * @as(i32, @intCast(i + 1));
+        const size: i32 = @intCast(t.frame.size);
+        return -pushed - @as(i32, @intCast(t.extra)) - size + up16(size) + 16 * @as(i32, @intCast(i));
+    }
+
+    pub fn begin(t: *Text, fr: emit.Frame) Error!void {
+        t.frame = fr;
+        const windows = t.m.format == .coff;
+        try t.p("\tpushq %rbp\n", .{});
+        try t.cfi("\t.cfi_def_cfa_offset 16\n\t.cfi_offset %rbp, -16\n", .{});
+        try t.seh("\t.seh_pushreg %rbp\n", .{});
+        try t.p("\tmovq %rsp, %rbp\n", .{});
+        try t.cfi("\t.cfi_def_cfa_register %rbp\n", .{});
+        if (t.byFrame()) try t.seh("\t.seh_stackalloc 240\n\t.seh_setframe %rbp, 240\n", .{});
+        var k: i32 = 0;
+        for (0..16) |n| if ((fr.saved_gp >> @intCast(n)) & 1 != 0) {
+            const name = gp(@intCast(n), .i64);
+            k += 1;
+            try t.p("\tpushq {s}\n", .{name});
+            try t.cfi("\t.cfi_offset {s}, {d}\n", .{ name, -16 - 8 * k });
+            if (t.byFrame()) try t.seh("\t.seh_savereg {s}, {d}\n", .{ name, 240 - 8 * k }) else try t.seh("\t.seh_pushreg {s}\n", .{name});
+        };
+        const total = t.extra + fr.size;
+        if (total != 0) {
+            if (!windows or total <= 4096) {
+                try t.p("\tsubq ${d}, %rsp\n", .{total});
+            } else if (total <= 5 * 4096) {
+                // Windows gives the stack out page by page.
+                for (0..total / 4096) |_| try t.p("\tsubq $4096, %rsp\n\torq $0, (%rsp)\n", .{});
+                if (total % 4096 != 0) try t.p("\tsubq ${d}, %rsp\n", .{total % 4096});
+            } else {
+                try t.p("\tleaq -{d}(%rsp), %r11\n1:\tsubq $4096, %rsp\n\torq $0, (%rsp)\n\tcmpq %r11, %rsp\n\tja 1b\n\tmovq %r11, %rsp\n", .{total});
+            }
+            if (!t.byFrame()) try t.seh("\t.seh_stackalloc {d}\n", .{total});
+        }
+        if (fr.realign != 0) try t.p("\tandq $-{d}, %rsp\n", .{fr.realign});
+        var i: u32 = 0;
+        for (0..16) |n| if ((t.saved_sse >> @intCast(n)) & 1 != 0) {
+            const off = t.vectorAt(i);
+            i += 1;
+            try t.p("\tmovups %xmm{d}, {d}(%rbp)\n", .{ n, off });
+            const from: i32 = if (t.byFrame()) 240 else 8 * @as(i32, @popCount(fr.saved_gp)) + @as(i32, @intCast(total));
+            try t.seh("\t.seh_savexmm %xmm{d}, {d}\n", .{ n, off + from });
+        };
+        try t.seh("\t.seh_endprologue\n", .{});
+    }
+
+    /// The end of the function. `m.imm` 2: it goes on at the address in `m.a`, with the caller's stack.
+    fn leave(t: *Text, m: emit.M) Error!void {
+        var i: u32 = 0;
+        for (0..16) |n| if ((t.saved_sse >> @intCast(n)) & 1 != 0) {
+            try t.p("\tmovups {d}(%rbp), %xmm{d}\n", .{ t.vectorAt(i), n });
+            i += 1;
+        };
+        const n: i32 = @popCount(t.frame.saved_gp);
+        const total = t.extra + t.frame.size;
+        // Windows recognizes a function's end by its form: from rbp only if the tables name it.
+        if (t.m.format == .coff and !t.byFrame()) {
+            if (total != 0) try t.p("\taddq ${d}, %rsp\n", .{total});
+        } else if (t.byFrame() or total != 0) try t.p("\tleaq {d}(%rbp), %rsp\n", .{-8 * n});
+        var k: u8 = 16;
+        while (k > 0) {
+            k -= 1;
+            if ((t.frame.saved_gp >> @intCast(k)) & 1 != 0) try t.p("\tpopq {s}\n", .{gp(k, .i64)});
+        }
+        try t.cfi("\t.cfi_remember_state\n", .{});
+        try t.p("\tpopq %rbp\n", .{});
+        try t.cfi("\t.cfi_def_cfa %rsp, 8\n", .{});
+        if (m.imm == 2) try t.p("\tjmpq *%{s}\n", .{gp(m.a, .i64)}) else try t.p("\tretq\n", .{});
+        // Code of other blocks may follow: the frame is there again.
+        try t.cfi("\t.cfi_restore_state\n", .{});
+    }
+
+    fn block(t: *Text, b: u32) Error!void {
+        try t.p("{s}BB{d}_{d}", .{ if (t.m.format == .macho) "L" else ".L", t.number, b });
+    }
+    pub fn label(t: *Text, b: ir.B) Error!void {
+        try t.block(b);
+        try t.p(":\n", .{});
+        t.open = true;
+    }
+    fn jump(t: *Text, name: []const u8, b: u32) Error!void {
+        try t.p("\t{s} ", .{name});
+        try t.block(b);
+        try t.p("\n", .{});
+    }
+
+    fn mem(t: *Text, x: emit.Mem) Error!void {
+        if (x.disp != 0) try t.p("{d}", .{x.disp});
+        try t.p("({s}", .{gp(x.base, .i64)});
+        if (x.index != 0xff) try t.p(",{s},{d}", .{ gp(x.index, .i64), @as(u32, 1) << @intCast(x.scale) });
+        try t.p(")", .{});
+    }
+    fn arg(t: *Text, b: emit.Arg, ty: Ty) Error!void {
+        switch (b) {
+            .reg => |x| try t.p("{f}", .{Reg{ .n = x, .ty = ty }}),
+            .imm => |x| try t.p("${d}", .{ir.signExtend(x, ty.bits())}),
+            .mem => |x| try t.mem(x),
+            .none => return error.Unsupported,
+        }
+    }
+    /// op b, d
+    fn two(t: *Text, name: []const u8, b: emit.Arg, from: Ty, d: u8, ty: Ty) Error!void {
+        try t.p("\t{s} ", .{name});
+        try t.arg(b, from);
+        try t.p(", {f}\n", .{Reg{ .n = d, .ty = ty }});
+    }
+    /// With the letter for the width.
+    fn sized(t: *Text, name: []const u8, b: emit.Arg, d: u8, ty: Ty) Error!void {
+        try t.p("\t{s}{c} ", .{ name, letter(ty) });
+        try t.arg(b, ty);
+        try t.p(", {s}\n", .{gp(d, ty)});
+    }
+    fn one(t: *Text, name: []const u8, d: u8, ty: Ty) Error!void {
+        try t.p("\t{s}{c} {s}\n", .{ name, letter(ty), gp(d, ty) });
+    }
+    fn v(t: *const Text) []const u8 {
+        return if (t.avx) "v" else "";
+    }
+    /// d <- a op b; without AVX a is d.
+    fn three(t: *Text, name: []const u8, m: *const emit.M, ty: Ty) Error!void {
+        if (!t.avx and m.a != m.d) return error.Unsupported;
+        try t.p("\t{s}{s} ", .{ t.v(), name });
+        try t.arg(m.b, ty);
+        if (t.avx) try t.p(", {f}", .{Reg{ .n = m.a, .ty = ty }});
+        try t.p(", {f}\n", .{Reg{ .n = m.d, .ty = ty }});
+    }
+    fn fl(t: *Text, comptime name: []const u8, m: *const emit.M) Error!void {
+        try t.three(switch (m.ty) {
+            .f32 => name ++ "ss",
+            .f64 => name ++ "sd",
+            .v2f64, .v4f64 => name ++ "pd",
+            else => name ++ "ps",
+        }, m, m.ty);
+    }
+    fn ints(t: *Text, comptime name: []const u8, m: *const emit.M) Error!void {
+        try t.three(switch (m.ty.elem()) {
+            .i8 => name ++ "b",
+            .i16 => name ++ "w",
+            .i32 => name ++ "d",
+            else => name ++ "q",
+        }, m, m.ty);
+    }
+    /// A float operation with one operand.
+    fn alone(t: *Text, comptime name: []const u8, imm: ?i64, m: *const emit.M) Error!void {
+        const whole = switch (m.ty) {
+            .f32 => name ++ "ss",
+            .f64 => name ++ "sd",
+            .v2f64, .v4f64 => name ++ "pd",
+            else => name ++ "ps",
+        };
+        try t.p("\t{s}{s} ", .{ t.v(), whole });
+        if (imm) |x| try t.p("${d}, ", .{x});
+        try t.arg(m.b, m.ty);
+        if (t.avx and !m.ty.isVec()) {
+            if (m.b != .reg) return error.Unsupported;
+            try t.p(", {f}", .{Reg{ .n = m.b.reg, .ty = m.ty }});
+        }
+        try t.p(", {f}\n", .{Reg{ .n = m.d, .ty = m.ty }});
+    }
+
+    pub fn inst(t: *Text, m: emit.M) Error!void {
+        if (m.loc != t.loc and m.loc != 0 and t.m.o.debug_lines) {
+            t.loc = m.loc;
+            const at = t.l.locs.items[m.loc - 1];
+            try t.p("\t.loc {d} {d} 0\n", .{ try t.m.fileNumber(at.file), at.line });
+        }
+        const ty = m.ty;
+        t.open = switch (m.op) {
+            .jmp, .ret, .ud2 => false,
+            else => true,
+        };
+        switch (m.op) {
+            // Nobody asks for tables or masks here (`Options`).
+            .jump_table, .jump_entry, .vmins, .vmaxs, .vminu, .vmaxu, .vcmpeq, .vcmpgt, .vcmp, .vandn, .vblend => return error.Unsupported,
+            .mov => {
+                if (m.b == .imm) {
+                    const x = m.b.imm;
+                    if (ty != .i64 or (x >= 0 and x <= std.math.maxInt(u32))) {
+                        // The whole register: constants of any narrow type.
+                        return t.p("\tmovl ${d}, {s}\n", .{ @as(u32, @truncate(@as(u64, @bitCast(x)))), gp(m.d, .i32) });
+                    }
+                    const short = x == @as(i32, @truncate(x));
+                    return t.p("\t{s} ${d}, {s}\n", .{ if (short) "movq" else "movabsq", x, gp(m.d, .i64) });
+                }
+                try t.sized("mov", m.b, m.d, ty);
+            },
+            .store => {
+                try t.p("\tmov{c} ", .{letter(ty)});
+                if (m.a == 0xff) try t.p("${d}", .{ir.signExtend(m.imm, ty.bits())}) else try t.p("{s}", .{gp(m.a, ty)});
+                try t.p(", ", .{});
+                try t.mem(m.b.mem);
+                try t.p("\n", .{});
+            },
+            .lea => try t.sized("lea", m.b, m.d, if (ty == .i32) .i32 else .i64),
+            .lea_sym => {
+                const s = &t.m.syms.items[m.aux];
+                switch (s.kind) {
+                    .direct => try t.p("\tleaq {s}(%rip), {s}\n", .{ s.text, gp(m.d, .i64) }),
+                    .indirect => try t.p("\tmovq {s}{s}(%rip), {s}\n", .{ s.text, if (t.m.format == .coff) "" else "@GOTPCREL", gp(m.d, .i64) }),
+                    .blob => return error.Unsupported,
+                }
+            },
+            .movzx => if (m.from == .i32) try t.sized("mov", m.b, m.d, .i32) else try t.two(if (m.from == .i8) "movzbl" else "movzwl", m.b, m.from, m.d, .i32),
+            .movsx => {
+                const wide = ty == .i64;
+                if (ty.size() < 4) return t.two("movsbw", m.b, m.from, m.d, ty);
+                try t.two(switch (m.from) {
+                    .i8 => if (wide) "movsbq" else "movsbl",
+                    .i16 => if (wide) "movswq" else "movswl",
+                    else => "movslq",
+                }, m.b, m.from, m.d, ty);
+            },
+            .add => try t.sized("add", m.b, m.d, ty),
+            .sub => try t.sized("sub", m.b, m.d, ty),
+            .@"and" => try t.sized("and", m.b, m.d, ty),
+            .@"or" => try t.sized("or", m.b, m.d, ty),
+            .xor => try t.sized("xor", m.b, m.d, ty),
+            .imul => try t.sized("imul", m.b, m.d, ty),
+            .imul3 => {
+                try t.p("\timul{c} ${d}, ", .{ letter(ty), ir.signExtend(m.imm, ty.bits()) });
+                try t.arg(m.b, ty);
+                try t.p(", {s}\n", .{gp(m.d, ty)});
+            },
+            .cmp => try t.sized("cmp", m.b, m.a, ty),
+            .@"test" => {
+                if (m.b == .mem) {
+                    // This instruction has its memory on the other side.
+                    try t.p("\ttest{c} {s}, ", .{ letter(ty), gp(m.a, ty) });
+                    try t.mem(m.b.mem);
+                    return t.p("\n", .{});
+                }
+                try t.sized("test", m.b, m.a, ty);
+            },
+            .shl, .shr, .sar => {
+                const name = @tagName(m.op);
+                if (m.b == .imm) try t.p("\t{s}{c} ${d}, {s}\n", .{ name, letter(ty), m.b.imm & 63, gp(m.d, ty) }) else try t.p("\t{s}{c} %cl, {s}\n", .{ name, letter(ty), gp(m.d, ty) });
+            },
+            .shlx, .shrx, .sarx => {
+                if (m.b != .reg) return error.Unsupported;
+                try t.p("\t{s}{c} {s}, {s}, {s}\n", .{ @tagName(m.op), letter(ty), gp(m.b.reg, ty), gp(m.a, ty), gp(m.d, ty) });
+            },
+            .neg => try t.one("neg", m.d, ty),
+            .not => try t.one("not", m.d, ty),
+            .bswap => try t.one("bswap", m.d, ty),
+            .mul_hi => try t.one("mul", m.a, ty),
+            .imul_hi => try t.one("imul", m.a, ty),
+            .cdq => try t.p("\t{s}\n", .{if (ty == .i64) "cqto" else "cltd"}),
+            .div => try t.one("div", m.a, ty),
+            .idiv => try t.one("idiv", m.a, ty),
+            .lzcnt => try t.sized("lzcnt", m.b, m.d, ty),
+            .tzcnt => try t.sized(if (t.bmi) "tzcnt" else "bsf", m.b, m.d, ty),
+            .popcnt => try t.sized("popcnt", m.b, m.d, ty),
+            .setcc => {
+                const d = gp(m.d, .i8);
+                if (m.float and m.cc == .eq) return t.p("\tsete {s}\n\tsetnp %r10b\n\tandb %r10b, {s}\n", .{ d, d });
+                if (m.float and m.cc == .ne) return t.p("\tsetne {s}\n\tsetp %r10b\n\torb %r10b, {s}\n", .{ d, d });
+                try t.p("\tset{s} {s}\n", .{ cond(m.cc), d });
+            },
+            .cmov => {
+                if (m.b != .reg) return error.Unsupported;
+                const w: Ty = if (ty == .i64) .i64 else .i32;
+                const c = letter(w);
+                const d = gp(m.d, w);
+                const x = gp(m.b.reg, w);
+                if (m.float and m.cc == .eq) {
+                    const s = gp(opt.regalloc.scratch_gp, w);
+                    return t.p("\tmov{c} {s}, {s}\n\tcmovne{c} {s}, {s}\n\tcmovp{c} {s}, {s}\n\tmov{c} {s}, {s}\n", .{ c, x, s, c, d, s, c, d, s, c, s, d });
+                }
+                if (m.float and m.cc == .ne) return t.p("\tcmovne{c} {s}, {s}\n\tcmovp{c} {s}, {s}\n", .{ c, x, d, c, x, d });
+                try t.p("\tcmov{s}{c} {s}, {s}\n", .{ cond(m.cc), c, x, d });
+            },
+            .xchg_mem, .xadd_mem, .cas_mem => {
+                const name = switch (m.op) {
+                    .xchg_mem => "xchg",
+                    .xadd_mem => "lock xadd",
+                    else => "lock cmpxchg",
+                };
+                try t.p("\t{s}{c} {s}, ", .{ name, letter(ty), gp(if (m.op == .cas_mem) m.a else m.d, ty) });
+                try t.mem(m.b.mem);
+                try t.p("\n", .{});
+            },
+            .mfence => try t.p("\tmfence\n", .{}),
+            .xchg => try t.p("\txchgq {s}, {s}\n", .{ gp(m.a, .i64), gp(m.d, .i64) }),
+            .jmp => try t.jump("jmp", m.aux),
+            .jcc => {
+                if (m.float and m.cc == .eq) {
+                    try t.p("\tjp 1f\n", .{});
+                    try t.jump("je", m.aux);
+                    return t.p("1:\n", .{});
+                }
+                if (m.float and m.cc == .ne) {
+                    try t.jump("jne", m.aux);
+                    return t.jump("jp", m.aux);
+                }
+                try t.jump(switch (m.cc) {
+                    inline else => |c| "j" ++ comptime cond(c),
+                }, m.aux);
+            },
+            .call_sym => {
+                const s = &t.m.syms.items[m.aux];
+                switch (s.kind) {
+                    .direct => try t.p("\tcallq {s}{s}\n", .{ s.text, if (t.m.format == .elf) "@PLT" else "" }),
+                    .indirect => try t.p("\tcallq *{s}{s}(%rip)\n", .{ s.text, if (t.m.format == .coff) "" else "@GOTPCREL" }),
+                    .blob => try writeBlob(t.m, s.text, t.l.f.out_args),
+                }
+            },
+            .call_reg => try t.p("\tcallq *{s}\n", .{gp(m.a, .i64)}),
+            .ret => try t.leave(m),
+            .ud2 => try t.p("\tud2\n", .{}),
+            .fmov => try t.two(if (t.avx) "vmovaps" else "movaps", m.b, ty, m.d, ty),
+            .fload => try t.two(t.move(ty), m.b, ty, m.d, ty),
+            .fstore => {
+                try t.p("\t{s} {f}, ", .{ t.move(ty), Reg{ .n = m.a, .ty = ty } });
+                try t.mem(m.b.mem);
+                try t.p("\n", .{});
+            },
+            .gp_to_sse => {
+                const wide = ty == .i64;
+                try t.p("\t{s}{s} ", .{ t.v(), if (wide) "movq" else "movd" });
+                try t.arg(m.b, if (wide) .i64 else .i32);
+                try t.p(", {f}\n", .{Reg{ .n = m.d, .ty = .v4f32 }});
+            },
+            .sse_to_gp => {
+                const wide = ty.size() == 8;
+                try t.p("\t{s}{s} {f}, {s}\n", .{ t.v(), if (wide) "movq" else "movd", Reg{ .n = m.a, .ty = .v4f32 }, gp(m.d, if (wide) .i64 else .i32) });
+            },
+            .fadd => try t.fl("add", &m),
+            .fsub => try t.fl("sub", &m),
+            .fmul => try t.fl("mul", &m),
+            .fdiv => try t.fl("div", &m),
+            .fmin => try t.fl("min", &m),
+            .fmax => try t.fl("max", &m),
+            .fand, .fxor => {
+                // There is no scalar form.
+                const w: Ty = if (ty.size() == 32) .v8f32 else .v4f32;
+                try t.three(if (m.op == .fand) "andps" else "xorps", &m, w);
+            },
+            .fsqrt => try t.alone("sqrt", null, &m),
+            .fround => try t.alone("round", m.imm, &m),
+            .fma213 => {
+                try t.p("\tvfmadd213{s} ", .{switch (ty) {
+                    .f32 => "ss",
+                    .f64 => "sd",
+                    .v2f64, .v4f64 => "pd",
+                    else => "ps",
+                }});
+                try t.arg(m.b, ty);
+                try t.p(", {f}, {f}\n", .{ Reg{ .n = m.a, .ty = ty }, Reg{ .n = m.d, .ty = ty } });
+            },
+            .fcmp => try t.p2(if (ty == .f32) "ucomiss" else "ucomisd", m.b, m.a, ty),
+            .cvt_int_float => {
+                const name = if (ty == .f32) "cvtsi2ss" else "cvtsi2sd";
+                try t.p("\t{s}{s}{c} ", .{ t.v(), name, letter(m.from) });
+                try t.arg(m.b, m.from);
+                const d: Reg = .{ .n = m.d, .ty = ty };
+                if (t.avx) try t.p(", {f}", .{d});
+                try t.p(", {f}\n", .{d});
+            },
+            .cvt_float_int => {
+                try t.p("\t{s}{s} ", .{ t.v(), if (m.from == .f32) "cvttss2si" else "cvttsd2si" });
+                try t.arg(m.b, m.from);
+                try t.p(", {s}\n", .{gp(m.d, ty)});
+            },
+            .cvt_float => {
+                if (m.b != .reg) return error.Unsupported;
+                const x: Reg = .{ .n = m.b.reg, .ty = m.from };
+                try t.p("\t{s}{s} {f}", .{ t.v(), if (ty == .f64) "cvtss2sd" else "cvtsd2ss", x });
+                if (t.avx) try t.p(", {f}", .{x});
+                try t.p(", {f}\n", .{Reg{ .n = m.d, .ty = ty }});
+            },
+            .vadd => try t.ints("padd", &m),
+            .vsub => try t.ints("psub", &m),
+            .vmul => try t.ints("pmull", &m),
+            .vand => try t.three("pand", &m, ty),
+            .vor => try t.three("por", &m, ty),
+            .vxor => try t.three("pxor", &m, ty),
+            .splat => {
+                if (m.b != .reg) return error.Unsupported;
+                const x: Reg = .{ .n = m.b.reg, .ty = .v4f32 };
+                const d: Reg = .{ .n = m.d, .ty = ty };
+                const wide: ?[]const u8 = switch (ty) {
+                    .v8f32 => "vbroadcastss",
+                    .v4f64 => "vbroadcastsd",
+                    .v8i32 => "vpbroadcastd",
+                    .v4i64 => "vpbroadcastq",
+                    .v16i8, .v32i8 => "vpbroadcastb",
+                    .v8i16, .v16i16 => "vpbroadcastw",
+                    else => null,
+                };
+                if (wide) |name| {
+                    if (!t.avx2) return error.Unsupported;
+                    return t.p("\t{s} {f}, {f}\n", .{ name, x, d });
+                }
+                const how: u32 = if (ty == .v4f32 or ty == .v4i32) 0 else 0x44;
+                try t.p("\t{s}pshufd ${d}, {f}, {f}\n", .{ t.v(), how, x, d });
+            },
+            .extract_half => try t.p("\tvextractf128 $1, {f}, {f}\n", .{ Reg{ .n = m.a, .ty = .v8f32 }, Reg{ .n = m.d, .ty = .v4f32 } }),
+            .shuffle => {
+                if (m.b != .reg) return error.Unsupported;
+                try t.p("\t{s}pshufd ${d}, {f}, {f}\n", .{ t.v(), m.imm & 255, Reg{ .n = m.b.reg, .ty = .v4f32 }, Reg{ .n = m.d, .ty = .v4f32 } });
+            },
+            .zero => {
+                const d: Reg = .{ .n = m.d, .ty = .v4f32 };
+                if (t.avx) try t.p("\tvxorps {f}, {f}, {f}\n", .{ d, d, d }) else try t.p("\txorps {f}, {f}\n", .{ d, d });
+            },
+            .vshl, .vshr, .vsar => return error.Unsupported,
+        }
+    }
+    /// op b, a
+    fn p2(t: *Text, name: []const u8, b: emit.Arg, a: u8, ty: Ty) Error!void {
+        try t.p("\t{s}{s} ", .{ t.v(), name });
+        try t.arg(b, ty);
+        try t.p(", {f}\n", .{Reg{ .n = a, .ty = ty }});
+    }
+    fn move(t: *const Text, ty: Ty) []const u8 {
+        if (ty.isVec()) return if (t.avx) "vmovups" else "movups";
+        if (ty == .f32) return if (t.avx) "vmovss" else "movss";
+        return if (t.avx) "vmovsd" else "movsd";
+    }
+};
+
+fn up16(x: i32) i32 {
+    return (x + 15) & -16;
+}
+fn letter(ty: Ty) u8 {
+    return switch (ty.size()) {
+        1 => 'b',
+        2 => 'w',
+        4 => 'l',
+        else => 'q',
+    };
+}
+fn cond(cc: ir.Cc) []const u8 {
+    return switch (cc) {
+        .eq => "e",
+        .ne => "ne",
+        .slt => "l",
+        .sle => "le",
+        .sgt => "g",
+        .sge => "ge",
+        .ult => "b",
+        .ule => "be",
+        .ugt => "a",
+        .uge => "ae",
+    };
+}
+fn gp(n: u8, ty: Ty) []const u8 {
+    const names = [4][16][]const u8{
+        .{ "%al", "%cl", "%dl", "%bl", "%spl", "%bpl", "%sil", "%dil", "%r8b", "%r9b", "%r10b", "%r11b", "%r12b", "%r13b", "%r14b", "%r15b" },
+        .{ "%ax", "%cx", "%dx", "%bx", "%sp", "%bp", "%si", "%di", "%r8w", "%r9w", "%r10w", "%r11w", "%r12w", "%r13w", "%r14w", "%r15w" },
+        .{ "%eax", "%ecx", "%edx", "%ebx", "%esp", "%ebp", "%esi", "%edi", "%r8d", "%r9d", "%r10d", "%r11d", "%r12d", "%r13d", "%r14d", "%r15d" },
+        .{ "%rax", "%rcx", "%rdx", "%rbx", "%rsp", "%rbp", "%rsi", "%rdi", "%r8", "%r9", "%r10", "%r11", "%r12", "%r13", "%r14", "%r15" },
+    };
+    return names[
+        switch (ty.size()) {
+            1 => @as(usize, 0),
+            2 => 1,
+            4 => 2,
+            else => 3,
+        }
+    ][n & 15];
+}
+const Reg = struct {
+    n: u8,
+    ty: Ty,
+    pub fn format(r: Reg, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (r.n < 16) return w.writeAll(gp(r.n, r.ty));
+        try w.print("%{s}{d}", .{ if (r.ty.size() == 32) "ymm" else "xmm", r.n - 16 });
+    }
+};
+
+/// A blob, with the size of the arguments its function passes on the stack where it asks for it.
+pub fn writeBlob(m: *Module, text: []const u8, out_args: u32) Error!void {
+    var rest = text;
+    while (std.mem.find(u8, rest, "@OUT@")) |i| {
+        try m.print("{s}{d}", .{ rest[0..i], out_args });
+        rest = rest[i + "@OUT@".len ..];
+    }
+    try m.print("{s}", .{rest});
+}
+
+/// The lines before the code of a function and the labels around it; `end` closes it.
+pub const Around = struct {
+    name: []const u8,
+    first: []const u8,
+    last: []const u8,
+
+    pub fn begin(l: *Lower) Error!Around {
+        const m = l.m;
+        const g = l.g;
+        const name = try m.quoted(g.link);
+        try enter(l, name);
+        const x: Around = .{ .name = name, .first = try m.localLabel("func_begin"), .last = try m.localLabel("func_end") };
+        const al: u32 = @max(g.alignment, @as(u32, if (!machine.isX86(m.arch)) 4 else if (m.o.small) 1 else 16));
+        // Between functions only what fills the gap: `.p2align` of a code section uses nops.
+        try m.alignTo(al);
+        switch (m.format) {
+            .elf => try m.print("\t.type {s},{c}function\n", .{ name, m.sigil() }),
+            .coff => try m.print("\t.def {s}\n\t.scl {d}\n\t.type 32\n\t.endef\n", .{ name, @as(u32, if (g.isLocal()) 3 else 2) }),
+            .macho => {},
+        }
+        // -export goes to another section and comes back.
+        try m.linkage(g, name);
+        if (m.format == .coff and g.dllexport) try m.section(g.section orelse "", .text, m.o.function_sections, g.link);
+        if (m.arch == .thumb) try m.print("\t.thumb_func\n", .{});
+        try m.print("{s}:\n{s}:\n", .{ name, x.first });
+        if (l.ehabi != .none) try m.print("\t.fnstart\n", .{});
+        if (m.hasSeh()) try m.print("\t.seh_proc {s}\n", .{name}) else if (m.hasCfi()) try m.print("\t.cfi_startproc\n", .{});
+        if (l.pads) |p| {
+            p.first = x.first;
+            p.last = x.last;
+            try m.print("{s}", .{p.head});
+        }
+        if (l.first_loc != 0) {
+            const s = l.locs.items[l.first_loc - 1];
+            try m.print("\t.loc {d} {d} 0\n", .{ try m.fileNumber(s.file), s.line });
+        }
+        return x;
+    }
+    /// The section of the function.
+    fn enter(l: *Lower, name: []const u8) Error!void {
+        const m = l.m;
+        const g = l.g;
+        if (g.selectany and m.format == .coff) {
+            try m.print("\t.section .text${s},\"xr\",discard,{s}\n", .{ g.link, name });
+        } else try m.section(g.section orelse "", .text, m.o.function_sections, g.link);
+    }
+    pub fn end(x: Around, l: *Lower) Error!void {
+        const m = l.m;
+        if (l.pads) |p| if (m.format == .coff) {
+            // The table follows what the unwinder knows of the function.
+            try m.print("\t.seh_handlerdata\n", .{});
+            try p.table(p.ctx, p);
+            try enter(l, x.name);
+        };
+        if (m.hasSeh()) try m.print("\t.seh_endproc\n", .{}) else if (m.hasCfi()) try m.print("\t.cfi_endproc\n", .{});
+        try m.print("{s}:\n", .{x.last});
+        if (m.format == .elf) try m.print("\t.size {s}, {s}-{s}\n", .{ x.name, x.last, x.name });
+        if (m.o.debug_lines) try m.ranges.append(m.gpa, .{ .name = l.g.name, .start = x.first, .end = x.last, .external = !l.g.isLocal() });
+        if (l.ehabi != .none) {
+            if (l.ehabi == .ends) try m.print("\t.cantunwind\n", .{});
+            // The table follows what the unwinder does with the registers, in one section.
+            if (l.pads) |p| {
+                try m.print("\t.personality __gxx_personality_v0\n\t.handlerdata\n", .{});
+                try p.table(p.ctx, p);
+            }
+            try m.print("\t.fnend\n", .{});
+        } else if (l.pads) |p| if (m.format != .coff) try p.table(p.ctx, p);
+    }
+};
+
+pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
+    const m = l.m;
+    const f = l.f;
+    // What this function must give back is the matter of its own convention.
+    const win = l.abi == .win64;
+    const saved_gp: u32 = if (win) 0xf0c8 else 0xf008;
+    const saved_sse: u32 = if (win) 0xffc0 else 0;
+    var conf: emit.Config = .{
+        .regs = .{ .saved_gp = saved_gp, .saved_sse = saved_sse, .bmi2 = m.features.bmi2, .avx = m.features.avx },
+        .feat = m.features,
+        .in_align = 16,
+        .call_align = 16,
+        .dynamic = l.dynamic,
+    };
+    try opt.select.run(f, s, conf.feat);
+    var r = try opt.regalloc.run(f, s, conf.regs);
+    r.used_gp |= l.touched_gp & saved_gp;
+    r.used_sse |= l.touched_sse & saved_sse;
+    const vectors = r.used_sse & saved_sse;
+    if (vectors != 0) conf.extra = 16 * @as(u32, @popCount(vectors)) + 16;
+
+    const x: Around = try .begin(l);
+    m.number += 1;
+    var t: Text = .{
+        .l = l,
+        .m = m,
+        .number = m.number,
+        .avx = m.features.avx,
+        .avx2 = m.features.avx2,
+        .bmi = m.features.bmi,
+        .dynamic = l.dynamic,
+        .extra = conf.extra,
+        .saved_sse = vectors,
+    };
+    _ = try emit.run(f, s, conf, &r, &t);
+    if (t.open) try m.print("\tud2\n", .{});
+    try x.end(l);
+}

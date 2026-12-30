@@ -55,9 +55,12 @@ pub fn libCxxNeedsLibUnwind(target: *const std.Target) bool {
         .watchos,
         .tvos,
         .visionos,
-        .freestanding,
-        .wasi, // Wasm/WASI currently doesn't offer support for libunwind, so don't link it.
         => false,
+
+        // Without exceptions of the engine there is nothing for libunwind to do on WebAssembly.
+        .freestanding,
+        .wasi,
+        => target.cpu.has(.wasm, .exception_handling),
 
         .windows => target.abi.isGnu(),
         else => true,
@@ -183,7 +186,7 @@ pub fn hasValgrindSupport(target: *const std.Target, backend: std.lang.CompilerB
             else => false,
         },
         .riscv64 => switch (target.os.tag) {
-            .linux => backend != .stage2_riscv64, // Insufficient inline assembly support in self-hosted.
+            .linux => true,
             else => false,
         },
         .s390x => switch (target.os.tag) {
@@ -376,7 +379,8 @@ pub fn selfHostedBackendIsAsRobustAsLlvm(target: *const std.Target) bool {
 
 pub fn supportsStackProbing(target: *const std.Target, backend: std.lang.CompilerBackend) bool {
     return switch (backend) {
-        .stage2_aarch64, .stage2_x86_64 => true,
+        .stage2_aarch64, .stage2_arm, .stage2_x86, .stage2_x86_64, .stage2_riscv64 => true,
+        .stage2_loongarch => @import("codegen/loongarch.sig").optimizes(target),
         .stage2_llvm => target.os.tag != .windows and target.os.tag != .uefi and (target.cpu.arch.isX86()),
         else => false,
     };
@@ -393,6 +397,38 @@ pub fn supportsStackProtector(target: *const std.Target, backend: std.lang.Compi
     }
     return switch (backend) {
         .stage2_llvm => true,
+        // See codegen/stack_protector.sig.
+        .stage2_x86_64, .stage2_aarch64 => switch (target.cpu.arch) {
+            .x86_64, .aarch64 => switch (target.os.tag) {
+                .linux, .windows, .freebsd, .netbsd, .openbsd, .macos => target.ptrBitWidth() == 64,
+                else => false,
+            },
+            else => false,
+        },
+        .stage2_riscv64, .stage2_loongarch, .stage2_arm => !lacksOptimizer(target, backend, .panic_fn) and switch (target.os.tag) {
+            // Android has its own place for the value on RISC-V.
+            .linux => !(target.abi.isAndroid() and target.cpu.arch.isRiscv()),
+            .freebsd, .netbsd, .openbsd => true,
+            else => false,
+        },
+        .stage2_x86 => switch (target.os.tag) {
+            .linux, .freebsd, .netbsd, .openbsd => true,
+            // Microsoft's check takes the value in ecx and has a name of its own.
+            .windows => target.abi != .msvc,
+            else => false,
+        },
+        else => false,
+    };
+}
+
+/// Whether the backend calls ThreadSanitizer's library, which only knows processors of 64 bits.
+pub fn supportsThreadSanitizer(target: *const std.Target, backend: std.lang.CompilerBackend) bool {
+    if (backend == .stage2_llvm) return true;
+    if (!@import("Zcu.sig").have_optimizer or target.ptrBitWidth() != 64) return false;
+    return switch (backend) {
+        .stage2_x86_64, .stage2_aarch64 => target.ofmt == .elf or target.ofmt == .macho,
+        .stage2_riscv64 => target.ofmt == .elf,
+        .stage2_loongarch => target.ofmt == .elf and target.cpu.arch == .loongarch64,
         else => false,
     };
 }
@@ -498,7 +534,13 @@ pub fn canBuildLibCompilerRt(target: *const std.Target) enum { no, yes, llvm_onl
         else => {},
     }
     return switch (std.sig.compilerBackend(target, false)) {
-        .stage2_aarch64, .stage2_wasm, .stage2_x86_64, .stage2_loongarch => .yes,
+        .stage2_aarch64, .stage2_arm, .stage2_wasm, .stage2_x86_64, .stage2_loongarch, .stage2_riscv64, .stage2_x86, .stage2_bpf => .yes,
+        .stage2_s390x => if (@import("codegen/s390x.sig").optimizes(target)) .yes else .llvm_only,
+        .stage2_mips => if (@import("codegen/mips.sig").optimizes(target)) .yes else .llvm_only,
+        .stage2_avr => if (@import("codegen/avr.sig").optimizes(target)) .yes else .llvm_only,
+        .stage2_m68k => if (@import("codegen/m68k.sig").optimizes(target)) .yes else .llvm_only,
+        .stage2_powerpc => if (@import("codegen/powerpc.sig").optimizes(target)) .yes else .llvm_only,
+        .stage2_sparc64 => if (@import("codegen/sparc64.sig").optimizes(target)) .yes else .llvm_only,
         else => .llvm_only,
     };
 }
@@ -518,6 +560,14 @@ pub fn canBuildLibUbsanRt(target: *const std.Target) enum { no, yes, llvm_only, 
     return switch (std.sig.compilerBackend(target, false)) {
         .stage2_wasm => .yes,
         .stage2_x86_64 => .yes,
+        .stage2_riscv64 => .yes,
+        .stage2_loongarch => if (@import("codegen/loongarch.sig").optimizes(target)) .yes else .llvm_only,
+        .stage2_s390x => if (@import("codegen/s390x.sig").optimizes(target)) .yes else .llvm_only,
+        .stage2_mips => if (@import("codegen/mips.sig").optimizes(target)) .yes else .llvm_only,
+        .stage2_avr => if (@import("codegen/avr.sig").optimizes(target)) .yes else .llvm_only,
+        .stage2_m68k => if (@import("codegen/m68k.sig").optimizes(target)) .yes else .llvm_only,
+        .stage2_powerpc => if (@import("codegen/powerpc.sig").optimizes(target)) .yes else .llvm_only,
+        .stage2_sparc64 => if (@import("codegen/sparc64.sig").optimizes(target)) .yes else .llvm_only,
         else => .llvm_only,
     };
 }
@@ -799,6 +849,9 @@ pub fn defaultFunctionAlignment(target: *const std.Target) Alignment {
         .x86c16,
         .x86_64,
         => .@"16",
+        // Assembly there may hold doublewords (`_start`).
+        .mips64, .mips64el, .mips64n8, .mips64n8el, .mips64r6, .mips64r6el,
+        => .@"8",
         .loongarch32,
         .loongarch64,
         => .@"32",
@@ -814,8 +867,9 @@ pub fn minFunctionAlignment(target: *const std.Target) Alignment {
         .riscv64,
         .riscv64be,
         => if (target.cpu.hasAny(.riscv, &.{ .c, .zca })) .@"2" else .@"4",
-        .thumb,
-        .thumbeb,
+        // Without the long instructions constants stand behind the code, where 4 bytes are read
+        // from a multiple of 4.
+        .thumb, .thumbeb => if (target.cpu.hasAny(.arm, &.{ .v7, .thumb2 })) .@"2" else .@"4",
         .csky,
         .m68k,
         .msp430,
@@ -907,6 +961,16 @@ pub fn supportsTailCall(target: *const std.Target, backend: std.lang.CompilerBac
             return @import("codegen/llvm.sig").supportsTailCall(target);
         },
         .stage2_c => return true,
+        // codegen/riscv64/opt.sig, codegen/arm/opt.sig, codegen/x86/opt.sig
+        .stage2_riscv64, .stage2_arm, .stage2_x86 => return @import("Zcu.sig").have_optimizer,
+        .stage2_loongarch => return @import("codegen/loongarch.sig").optimizes(target),
+        .stage2_s390x => return @import("codegen/s390x.sig").optimizes(target),
+        .stage2_mips => return @import("codegen/mips.sig").optimizes(target),
+        .stage2_m68k => return @import("codegen/m68k.sig").optimizes(target),
+        .stage2_powerpc => return @import("codegen/powerpc.sig").optimizes(target),
+        .stage2_sparc64 => return @import("codegen/sparc64.sig").optimizes(target),
+        // codegen/wasm/opt.sig
+        .stage2_wasm => return @import("Zcu.sig").have_optimizer and target.cpu.has(.wasm, .tail_call),
         else => return false,
     }
 }
@@ -916,8 +980,18 @@ pub fn supportsThreads(target: *const std.Target, backend: std.lang.CompilerBack
         // Thread-local variables are at fixed offsets from TPIDR_EL0 (local-exec).
         // Other targets have no TLS model here.
         .stage2_aarch64 => @import("codegen/aarch64.sig").hasThreadLocal(target),
-        .stage2_loongarch => false,
+        .stage2_bpf, .stage2_avr => false,
+        .stage2_loongarch => @import("codegen/loongarch.sig").optimizes(target),
+        .stage2_arm => armThreadPointer(target),
         else => true,
+    };
+}
+
+/// Whether the processor has a register for the thread pointer, and the system keeps one there.
+pub fn armThreadPointer(target: *const std.Target) bool {
+    return switch (target.os.tag) {
+        .linux, .freebsd, .netbsd, .openbsd => target.cpu.has(.arm, .v6k) and !target.cpu.has(.arm, .mclass),
+        else => false,
     };
 }
 
@@ -972,32 +1046,54 @@ pub fn fnCallConvAllowsZigTypes(cc: std.lang.CallingConvention) bool {
     };
 }
 
+/// Whether `backendSupportsFeature` is about the optimizer (codegen/opt.sig), and this target is
+/// one of the few of the same backend that do not have it.
+pub fn lacksOptimizer(target: *const std.Target, backend: std.lang.CompilerBackend, comptime feature: Feature) bool {
+    return switch (feature) {
+        .panic_fn, .error_return_trace, .is_named_enum_value, .error_set_has_value => backend == .stage2_loongarch and
+            !@import("codegen/loongarch.sig").optimizes(target),
+        .field_reordering, .separate_thread => false,
+    };
+}
+
 pub inline fn backendSupportsFeature(backend: std.lang.CompilerBackend, comptime feature: Feature) bool {
     return switch (feature) {
         .panic_fn => switch (backend) {
             .stage2_aarch64,
+            .stage2_arm,
+            .stage2_bpf,
             .stage2_c,
             .stage2_llvm,
+            .stage2_x86,
             .stage2_x86_64,
             .stage2_riscv64,
+            .stage2_loongarch,
+            .stage2_s390x,
+            .stage2_mips,
+            .stage2_avr,
+            .stage2_m68k,
+            .stage2_powerpc,
+            .stage2_sparc64,
             .stage2_wasm,
             => true,
             else => false,
         },
         .error_return_trace => switch (backend) {
-            .stage2_llvm, .stage2_x86_64 => true,
+            // A processor that only has the optimizer (codegen/opt.sig) belongs here once it fills
+            // in `Ctx.trace`.
+            .stage2_llvm, .stage2_x86_64, .stage2_aarch64, .stage2_arm, .stage2_riscv64, .stage2_loongarch, .stage2_x86, .stage2_s390x, .stage2_mips, .stage2_m68k, .stage2_powerpc, .stage2_sparc64 => true,
             else => false,
         },
         .is_named_enum_value => switch (backend) {
-            .stage2_llvm, .stage2_x86_64, .stage2_wasm => true,
+            .stage2_llvm, .stage2_arm, .stage2_x86_64, .stage2_wasm, .stage2_riscv64, .stage2_x86, .stage2_loongarch, .stage2_s390x, .stage2_mips, .stage2_m68k, .stage2_avr, .stage2_powerpc, .stage2_sparc64 => true,
             else => false,
         },
         .error_set_has_value => switch (backend) {
-            .stage2_llvm, .stage2_wasm, .stage2_x86_64 => true,
+            .stage2_llvm, .stage2_arm, .stage2_wasm, .stage2_x86_64, .stage2_riscv64, .stage2_x86, .stage2_loongarch, .stage2_s390x, .stage2_mips, .stage2_m68k, .stage2_avr, .stage2_powerpc, .stage2_sparc64 => true,
             else => false,
         },
         .field_reordering => switch (backend) {
-            .stage2_aarch64, .stage2_c, .stage2_llvm, .stage2_loongarch, .stage2_x86_64, .stage2_wasm => true,
+            .stage2_aarch64, .stage2_arm, .stage2_c, .stage2_llvm, .stage2_loongarch, .stage2_x86_64, .stage2_wasm, .stage2_riscv64, .stage2_x86, .stage2_bpf, .stage2_s390x, .stage2_mips, .stage2_m68k, .stage2_avr, .stage2_powerpc, .stage2_sparc64 => true,
             else => false,
         },
         .separate_thread => switch (backend) {

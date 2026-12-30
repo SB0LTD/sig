@@ -460,7 +460,9 @@ pub fn flush(self: *ZigObject, elf_file: *Elf, tid: Zcu.PerThread.Id) !void {
                     for (entry.external_relocs.items) |reloc| {
                         const target_sym = self.symbol(@backingInt(reloc.target_sym));
                         const r_offset = entry_off + reloc.source_off;
-                        const r_addend: i64 = @intCast(reloc.target_off);
+                        var r_addend: i64 = @intCast(reloc.target_off);
+                        // RISC-V's distances into a thread's block begin that far in.
+                        if (target_sym.flags.is_tls and cpu_arch.isRiscv()) r_addend += 0x800;
                         const r_type = relocation.dwarf.externalRelocType(target_sym.*, sect_index, dwarf.address_size, cpu_arch);
                         atom_ptr.addRelocAssumeCapacity(.{
                             .offset = r_offset,
@@ -559,6 +561,22 @@ fn newSymbolWithAtom(self: *ZigObject, allocator: Allocator, name_off: u32) !Sym
     return sym_index;
 }
 
+/// A name for the instruction at `offset` of the function `sym_index`: on RISC-V the lower half
+/// of an address relative to the program counter refers to the instruction with the upper half.
+pub fn newLabel(self: *ZigObject, allocator: Allocator, sym_index: Symbol.Index, offset: u32) !Symbol.Index {
+    const name_off = try self.addString(allocator, ".Lpcrel_hi");
+    const label_index = try self.newLocalSymbol(allocator, name_off);
+    const function = self.symbol(sym_index);
+    const label = self.symbol(label_index);
+    label.ref = function.ref;
+    label.value = offset;
+    self.symtab.items(.shndx)[label.esym_index] = function.ref.index;
+    const esym = &self.symtab.items(.elf_sym)[label.esym_index];
+    esym.shndx = SHN_ATOM;
+    esym.value = offset;
+    return label_index;
+}
+
 /// TODO actually create fake input shdrs and return that instead.
 pub fn inputShdr(self: *ZigObject, atom_index: Atom.Index, elf_file: *Elf) elf.Elf64.Shdr {
     const atom_ptr = self.atom(atom_index) orelse return Elf.null_shdr;
@@ -615,7 +633,9 @@ pub fn claimUnresolved(self: *ZigObject, elf_file: *Elf) void {
         const is_import = blk: {
             if (!elf_file.isEffectivelyDynLib()) break :blk false;
             const vis = esym.other.visibility;
-            if (vis == .HIDDEN) break :blk false;
+            if (vis == .HIDDEN or vis == .INTERNAL) break :blk false;
+            // `-z defs`: the undefined symbol is reported instead of imported.
+            if (elf_file.z_defs and esym.info.bind != elf.STB.WEAK) break :blk false;
             break :blk true;
         };
 
@@ -692,14 +712,14 @@ pub fn markImportsExports(self: *ZigObject, elf_file: *Elf) void {
         const file = sym.file(elf_file).?;
         if (sym.version_index == elf.Versym.LOCAL) continue;
         const vis = sym.elfSym(elf_file).other.visibility;
-        if (vis == .HIDDEN) continue;
-        if (file == .shared_object and !sym.isAbs(elf_file)) {
+        if (vis == .HIDDEN or vis == .INTERNAL) continue;
+        if (file == .shared_object) {
             sym.flags.import = true;
             continue;
         }
         if (file.index() == self.index) {
             sym.flags.@"export" = true;
-            if (elf_file.isEffectivelyDynLib() and vis != .PROTECTED) {
+            if (elf_file.isEffectivelyDynLib() and vis != .PROTECTED and !elf_file.opts.bind_globals_locally) {
                 sym.flags.import = true;
             }
         }
@@ -803,8 +823,8 @@ pub fn initRelaSections(self: *ZigObject, elf_file: *Elf) !void {
         const out_shndx = atom_ptr.output_section_index;
         const out_shdr = elf_file.sections.items(.shdr)[out_shndx];
         if (out_shdr.type == .NOBITS) continue;
-        const rela_sect_name = try gpa.printSentinel(".rela{s}", .{
-            elf_file.getShString(out_shdr.name),
+        const rela_sect_name = try gpa.printSentinel("{s}{s}", .{
+            if (elf_file.implicitAddends()) ".rel" else ".rela", elf_file.getShString(out_shdr.name),
         }, 0);
         defer gpa.free(rela_sect_name);
         _ = elf_file.sectionByName(rela_sect_name) orelse
@@ -824,8 +844,8 @@ pub fn addAtomsToRelaSections(self: *ZigObject, elf_file: *Elf) !void {
         const out_shndx = atom_ptr.output_section_index;
         const out_shdr = elf_file.sections.items(.shdr)[out_shndx];
         if (out_shdr.type == .NOBITS) continue;
-        const rela_sect_name = try gpa.printSentinel(".rela{s}", .{
-            elf_file.getShString(out_shdr.name),
+        const rela_sect_name = try gpa.printSentinel("{s}{s}", .{
+            if (elf_file.implicitAddends()) ".rel" else ".rela", elf_file.getShString(out_shdr.name),
         }, 0);
         defer gpa.free(rela_sect_name);
         const out_rela_shndx = elf_file.sectionByName(rela_sect_name).?;
@@ -845,7 +865,9 @@ pub fn updateSymtabSize(self: *ZigObject, elf_file: *Elf) !void {
         assert(name.len > 0);
         const esym = local.elfSym(elf_file);
         switch (esym.info.type) {
-            .SECTION, .NOTYPE => continue,
+            .SECTION => continue,
+            // Labels of instructions: relocations that stay in the file refer to them.
+            .NOTYPE => if (!elf_file.base.isRelocatable() or !elf_file.getTarget().cpu.arch.isRiscv()) continue,
             else => {},
         }
         local.flags.output_symtab = true;
@@ -1955,11 +1977,12 @@ pub fn getGlobalSymbol(self: *ZigObject, elf_file: *Elf, name: []const u8, lib_n
 const max_trampoline_len = 12;
 
 fn trampolineSize(cpu_arch: std.Target.Cpu.Arch) u64 {
-    const len = switch (cpu_arch) {
+    const len: u64 = switch (cpu_arch) {
         .x86_64 => 5, // jmp rel32
+        .riscv32, .riscv64 => 8, // auipc t1; jr t1
         else => @panic("TODO implement trampoline size for this CPU arch"),
     };
-    comptime assert(len <= max_trampoline_len);
+    assert(len <= max_trampoline_len);
     return len;
 }
 
@@ -1973,6 +1996,7 @@ fn writeTrampoline(tr_sym: Symbol, target: Symbol, elf_file: *Elf) !void {
     var buf: [max_trampoline_len]u8 = undefined;
     const out = switch (elf_file.getTarget().cpu.arch) {
         .x86_64 => try x86_64.writeTrampolineCode(source_addr, target_addr, &buf),
+        .riscv32, .riscv64 => try riscv64.writeTrampolineCode(source_addr, target_addr, &buf),
         else => @panic("TODO implement write trampoline for this CPU arch"),
     };
     try elf_file.base.file.?.writePositionalAll(io, out, fileoff);
@@ -2389,6 +2413,20 @@ const x86_64 = struct {
         mem.writeInt(i32, bytes[1..][0..4], @intCast(disp), .little);
         @memcpy(buf[0..bytes.len], &bytes);
         return buf[0..bytes.len];
+    }
+};
+
+const riscv64 = struct {
+    fn writeTrampolineCode(source_addr: i64, target_addr: i64, buf: *[max_trampoline_len]u8) ![]u8 {
+        dev.checkAny(&.{ .llvm_backend, .riscv64_backend });
+        const util = @import("../riscv.sig");
+        const disp: u32 = @bitCast(std.math.cast(i32, target_addr - source_addr) orelse return error.Overflow);
+        const code = buf[0..8];
+        mem.writeInt(u32, code[0..4], 0x0000_0317, .little); // auipc t1, 0
+        mem.writeInt(u32, code[4..8], 0x0003_0067, .little); // jr t1
+        util.writeInstU(code[0..4], disp);
+        util.writeInstI(code[4..8], disp);
+        return code;
     }
 };
 

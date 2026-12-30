@@ -1,3 +1,4 @@
+pub const Attribute = @import("aro/Attribute.sig");
 pub const CodeGen = @import("aro/CodeGen.sig");
 pub const Compilation = @import("aro/Compilation.sig");
 pub const Diagnostics = @import("aro/Diagnostics.sig");

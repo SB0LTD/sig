@@ -12,6 +12,8 @@ extra: []const u32,
 string_bytes: []const u8,
 locals: []const Local,
 table: []const Inst.Index,
+/// The instructions that count for `-ffuzz`, in order. Their address lacks the number of the first.
+coverage: []const Inst.Index = &.{},
 /// Optional data which, when present, can be used to accelerate encoding speed.
 memoized_encodings: []const u0 = &.{},
 frame_locs: std.MultiArrayList(FrameLoc).Slice,
@@ -1519,6 +1521,13 @@ pub const Inst = struct {
         /// Uses `bytes` payload.
         pseudo_cfi_escape_bytes,
 
+        /// Machine code from zpm's assembler.
+        /// Uses `bytes` payload.
+        pseudo_raw_bytes,
+        /// Jump to a function of another object file, without a call.
+        /// Uses `extern_func` payload.
+        pseudo_jmp_extern_func,
+
         /// End of prologue.
         /// Uses `none` payload.
         pseudo_dbg_prologue_end_none,
@@ -1962,6 +1971,7 @@ pub fn deinit(mir: *Mir, gpa: std.mem.Allocator) void {
     gpa.free(mir.string_bytes);
     gpa.free(mir.locals);
     gpa.free(mir.table);
+    gpa.free(mir.coverage);
     gpa.free(mir.memoized_encodings);
     mir.frame_locs.deinit(gpa);
     mir.* = undefined;
@@ -1994,6 +2004,7 @@ pub fn emit(
         .bin_file = lf,
         .pt = pt,
         .atom_id = atom_id,
+        .func_index = func_index,
         .debug_output = debug_output,
         .w = w,
 
@@ -2003,7 +2014,7 @@ pub fn emit(
             .is_stmt = switch (debug_output) {
                 .dwarf => |dwarf| dwarf.dwarf.debug_line.header.default_is_stmt,
                 .dwarf2 => |dwarf| dwarf.wip_func.dwarf.debug_line.header.default_is_stmt,
-                .eh_frame, .none => undefined,
+                .code_view, .eh_frame, .none => undefined,
             },
         },
         .prev_di_pc = 0,
@@ -2045,6 +2056,7 @@ pub fn emitLazy(
         .bin_file = lf,
         .pt = pt,
         .atom_id = atom_id,
+        .func_index = .none,
         .debug_output = debug_output,
         .w = w,
 

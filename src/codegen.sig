@@ -32,11 +32,16 @@ fn devFeatureForBackend(backend: std.lang.CompilerBackend) dev.Feature {
         .other, .stage1 => unreachable,
         .stage2_aarch64 => .aarch64_backend,
         .stage2_arm => .arm_backend,
+        .stage2_bpf => .bpf_backend,
         .stage2_c => .c_backend,
         .stage2_llvm => .llvm_backend,
         .stage2_loongarch => .loongarch_backend,
-        .stage2_powerpc => unreachable,
+        .stage2_powerpc => .powerpc_backend,
         .stage2_riscv64 => .riscv64_backend,
+        .stage2_s390x => .s390x_backend,
+        .stage2_mips => .mips_backend,
+        .stage2_avr => .avr_backend,
+        .stage2_m68k => .m68k_backend,
         .stage2_sparc64 => .sparc64_backend,
         .zsf_spork8 => .spork8_backend,
         .stage2_spirv => .spirv_backend,
@@ -51,17 +56,23 @@ fn importBackend(comptime backend: std.lang.CompilerBackend) type {
     return switch (backend) {
         .other, .stage1 => unreachable,
         .stage2_aarch64 => aarch64,
-        .stage2_arm => unreachable,
+        .stage2_arm => @import("codegen/arm/CodeGen.sig"),
+        .stage2_bpf => @import("codegen/bpf.sig"),
         .stage2_c => @import("codegen/c.sig"),
         .stage2_llvm => @import("codegen/llvm.sig"),
         .stage2_loongarch => loongarch,
-        .stage2_powerpc => unreachable,
+        .stage2_powerpc => @import("codegen/powerpc.sig"),
         .stage2_riscv64 => @import("codegen/riscv64/CodeGen.sig"),
-        .stage2_sparc64 => @import("codegen/sparc64/CodeGen.sig"),
+        .stage2_s390x => @import("codegen/s390x.sig"),
+        .stage2_mips => @import("codegen/mips.sig"),
+        .stage2_avr => @import("codegen/avr.sig"),
+        .stage2_m68k => @import("codegen/m68k.sig"),
+        .stage2_sparc64 => @import("codegen/sparc64.sig"),
         .stage2_spirv => @import("codegen/spirv/CodeGen.sig"),
         .zsf_spork8 => @import("codegen/spork8/CodeGen.sig"),
         .stage2_wasm => @import("codegen/wasm/CodeGen.sig"),
-        .stage2_x86, .stage2_x86_64 => @import("codegen/x86_64/CodeGen.sig"),
+        .stage2_x86 => @import("codegen/x86/CodeGen.sig"),
+        .stage2_x86_64 => @import("codegen/x86_64/CodeGen.sig"),
         _ => unreachable,
     };
 }
@@ -79,9 +90,16 @@ pub fn legalizeFeatures(pt: Zcu.PerThread, nav_index: InternPool.Nav.Index) ?*co
         .stage2_wasm,
         .stage2_x86_64,
         .stage2_aarch64,
+        .stage2_arm,
+        .stage2_bpf,
         .stage2_loongarch,
         .stage2_x86,
         .stage2_riscv64,
+        .stage2_powerpc,
+        .stage2_s390x,
+        .stage2_mips,
+        .stage2_avr,
+        .stage2_m68k,
         .stage2_sparc64,
         .zsf_spork8,
         .stage2_spirv,
@@ -99,7 +117,8 @@ pub fn wantsLiveness(pt: Zcu.PerThread, nav_index: InternPool.Nav.Index) bool {
     const target = &zcu.navFileScope(nav_index).mod.?.resolved_target.result;
     return switch (std.sig.compilerBackend(target, zcu.comp.config.use_llvm)) {
         else => true,
-        .stage2_aarch64, .stage2_loongarch => false,
+        .stage2_aarch64 => false,
+        .stage2_loongarch => @import("codegen/loongarch.sig").optimizes(target),
     };
 }
 
@@ -108,9 +127,17 @@ pub fn wantsLiveness(pt: Zcu.PerThread, nav_index: InternPool.Nav.Index) bool {
 /// union of all MIR types. The active tag is known from the backend in use; see `AnyMir.tag`.
 pub const AnyMir = union {
     aarch64: if (dev.env.supports(.aarch64_backend)) @import("codegen/aarch64/Mir.sig") else noreturn,
+    arm: if (dev.env.supports(.arm_backend)) @import("codegen/arm/Mir.sig") else noreturn,
+    bpf: if (dev.env.supports(.bpf_backend)) @import("codegen/bpf/Mir.sig") else noreturn,
     loongarch: if (dev.env.supports(.loongarch_backend)) @import("codegen/loongarch/Mir.sig") else noreturn,
+    powerpc: if (dev.env.supports(.powerpc_backend)) @import("codegen/powerpc/Mir.sig") else noreturn,
     riscv64: if (dev.env.supports(.riscv64_backend)) @import("codegen/riscv64/Mir.sig") else noreturn,
+    s390x: if (dev.env.supports(.s390x_backend)) @import("codegen/s390x/Mir.sig") else noreturn,
+    avr: if (dev.env.supports(.avr_backend)) @import("codegen/avr/Mir.sig") else noreturn,
+    m68k: if (dev.env.supports(.m68k_backend)) @import("codegen/m68k/Mir.sig") else noreturn,
+    mips: if (dev.env.supports(.mips_backend)) @import("codegen/mips/Mir.sig") else noreturn,
     sparc64: if (dev.env.supports(.sparc64_backend)) @import("codegen/sparc64/Mir.sig") else noreturn,
+    x86: if (dev.env.supports(.x86_backend)) @import("codegen/x86/Mir.sig") else noreturn,
     x86_64: if (dev.env.supports(.x86_64_backend)) @import("codegen/x86_64/Mir.sig") else noreturn,
     wasm: if (dev.env.supports(.wasm_backend)) @import("codegen/wasm/Mir.sig") else noreturn,
     c: if (dev.env.supports(.c_backend)) @import("codegen/c.sig").Mir else noreturn,
@@ -120,9 +147,17 @@ pub const AnyMir = union {
     pub inline fn tag(comptime backend: std.lang.CompilerBackend) []const u8 {
         return switch (backend) {
             .stage2_aarch64 => "aarch64",
+            .stage2_arm => "arm",
+            .stage2_bpf => "bpf",
             .stage2_loongarch => "loongarch",
+            .stage2_powerpc => "powerpc",
             .stage2_riscv64 => "riscv64",
+            .stage2_s390x => "s390x",
+            .stage2_mips => "mips",
+            .stage2_avr => "avr",
+            .stage2_m68k => "m68k",
             .stage2_sparc64 => "sparc64",
+            .stage2_x86 => "x86",
             .stage2_x86_64 => "x86_64",
             .stage2_wasm => "wasm",
             .stage2_c => "c",
@@ -138,9 +173,17 @@ pub const AnyMir = union {
         switch (backend) {
             else => unreachable,
             inline .stage2_aarch64,
+            .stage2_arm,
+            .stage2_bpf,
             .stage2_loongarch,
             .stage2_riscv64,
+            .stage2_powerpc,
+            .stage2_s390x,
+            .stage2_mips,
+            .stage2_avr,
+            .stage2_m68k,
             .stage2_sparc64,
+            .stage2_x86,
             .stage2_x86_64,
             .stage2_wasm,
             .stage2_c,
@@ -169,9 +212,17 @@ pub fn generateFunction(
     switch (std.sig.compilerBackend(target, false)) {
         else => unreachable,
         inline .stage2_aarch64,
+        .stage2_arm,
+        .stage2_bpf,
         .stage2_loongarch,
         .stage2_riscv64,
+        .stage2_powerpc,
+        .stage2_s390x,
+        .stage2_mips,
+        .stage2_avr,
+        .stage2_m68k,
         .stage2_sparc64,
+        .stage2_x86,
         .stage2_x86_64,
         .stage2_wasm,
         .stage2_c,
@@ -214,9 +265,17 @@ pub fn emitFunction(
     switch (std.sig.compilerBackend(target, zcu.comp.config.use_llvm)) {
         else => unreachable,
         inline .stage2_aarch64,
+        .stage2_arm,
+        .stage2_bpf,
         .stage2_loongarch,
         .stage2_riscv64,
+        .stage2_powerpc,
+        .stage2_s390x,
+        .stage2_mips,
+        .stage2_avr,
+        .stage2_m68k,
         .stage2_sparc64,
+        .stage2_x86,
         .stage2_x86_64,
         => |backend| {
             dev.check(devFeatureForBackend(backend));
@@ -241,7 +300,7 @@ pub fn generateLazyFunction(
         zcu.getTarget();
     switch (std.sig.compilerBackend(target, zcu.comp.config.use_llvm)) {
         else => unreachable,
-        inline .stage2_riscv64, .stage2_x86_64 => |backend| {
+        inline .stage2_arm, .stage2_avr, .stage2_loongarch, .stage2_m68k, .stage2_mips, .stage2_powerpc, .stage2_sparc64, .stage2_riscv64, .stage2_s390x, .stage2_x86, .stage2_x86_64 => |backend| {
             dev.check(devFeatureForBackend(backend));
             return importBackend(backend).generateLazy(lf, pt, lazy_sym, atom_id, w, debug_output);
         },
@@ -445,7 +504,12 @@ pub fn generateSymbol(
             .f32 => |f32_val| try w.writeInt(u32, @bitCast(f32_val), endian),
             .f64 => |f64_val| try w.writeInt(u64, @bitCast(f64_val), endian),
             .f80 => |f80_val| {
-                try w.writeInt(u80, @bitCast(f80_val), endian);
+                const bits: u80 = @bitCast(f80_val);
+                if (std.sig.target.compilerRtFloatAbi(target, 80) == .soft) {
+                    // The structure that compiler_rt has for it, the same for both byte orders.
+                    try w.writeInt(u64, @truncate(bits), endian);
+                    try w.writeInt(u16, @truncate(bits >> 64), endian);
+                } else try w.writeInt(u80, bits, endian);
                 try w.splatByteAll(0, abi_size - 10);
             },
             .f128 => |f128_val| switch (Type.fromInterned(float.ty).floatBits(target)) {
@@ -1234,5 +1298,7 @@ pub fn flattenType(items_buf: []FlattenedItem, ty: Type, zcu: *Zcu, opts: struct
 
 test {
     _ = aarch64;
+    _ = @import("codegen/assembler.sig");
+    _ = @import("link/global_asm.sig");
     _ = loongarch;
 }

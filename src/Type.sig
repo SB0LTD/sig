@@ -1050,12 +1050,14 @@ pub fn abiAlignment(ty: Type, zcu: *const Zcu) Alignment {
             .c_ulonglong => cTypeAlign(target, .ulonglong),
             .c_longdouble => cTypeAlign(target, .longdouble),
 
+            // C on M68k aligns nothing to more than 2 bytes. The integers of this language do not follow
+            // it there, and floats are aligned like them.
             .f16 => .fromByteUnits(std.sig.target.intAlignment(target, 16)), // repr: u16
-            .f32 => if (target.cTypeBitSize(.float) == 32)
+            .f32 => if (target.cTypeBitSize(.float) == 32 and target.cpu.arch != .m68k)
                 cTypeAlign(target, .float) // abi: c_float,
             else
                 .fromByteUnits(std.sig.target.intAlignment(target, 32)), // repr: u32,
-            .f64 => if (target.cTypeBitSize(.double) == 64)
+            .f64 => if (target.cTypeBitSize(.double) == 64 and target.cpu.arch != .m68k)
                 cTypeAlign(target, .double) // abi: c_double,
             else
                 .fromByteUnits(std.sig.target.intAlignment(target, 64)), // repr: u64,
@@ -1168,7 +1170,21 @@ pub fn abiSize(ty: Type, zcu: *const Zcu) u64 {
                     .soft => vec.len * elem_ty.abiSize(zcu),
                 },
                 .stage2_c, .stage2_wasm => vec.len * elem_ty.abiSize(zcu),
-                .stage2_x86_64, .stage2_aarch64 => switch (elem_ty.toIntern()) {
+                // Without LLVM: elements as in an array.
+                .stage2_x86_64,
+                .stage2_aarch64,
+                .stage2_riscv64,
+                .stage2_loongarch,
+                .stage2_arm,
+                .stage2_x86,
+                .stage2_s390x,
+                .stage2_mips,
+                .stage2_avr,
+                .stage2_m68k,
+                .stage2_powerpc,
+                .stage2_sparc64,
+                .other,
+                => switch (elem_ty.toIntern()) {
                     .bool_type => @divCeil(vec.len, 8),
                     else => vec.len * elem_ty.abiSize(zcu),
                 },

@@ -35,6 +35,10 @@ pub const Env = enum {
     cbe,
 
     /// - sema
+    /// - `zig build-* -fno-llvm -target sbf-solana-solana`
+    @"bpf-solana",
+
+    /// - sema
     /// - `zig build-* -fincremental -fllvm -flld --listen=-`
     llvm,
 
@@ -110,9 +114,14 @@ pub const Env = enum {
                 .x86_backend,
                 .powerpc_backend,
                 .riscv64_backend,
+                .s390x_backend,
+                .mips_backend,
+                .avr_backend,
+                .m68k_backend,
                 .sparc64_backend,
                 .spirv_backend,
                 .loongarch_backend,
+                .bpf_backend,
                 .spork8_backend,
                 .lld_linker,
                 .llvm_linker,
@@ -210,6 +219,15 @@ pub const Env = enum {
                 => true,
                 else => Env.sema.supports(feature),
             },
+            .@"bpf-solana" => switch (feature) {
+                .stdio_listen,
+                .incremental,
+                .legalize,
+                .bpf_backend,
+                .elf2_linker,
+                => true,
+                else => Env.sema.supports(feature),
+            },
             .@"loongarch-linux" => switch (feature) {
                 .stdio_listen,
                 .incremental,
@@ -222,8 +240,9 @@ pub const Env = enum {
             .@"powerpc-linux" => switch (feature) {
                 .stdio_listen,
                 .incremental,
-                .x86_64_backend,
-                .elf_linker,
+                .legalize,
+                .powerpc_backend,
+                .elf2_linker,
                 => true,
                 else => Env.sema.supports(feature),
             },
@@ -338,9 +357,14 @@ pub const Feature = enum {
     x86_backend,
     powerpc_backend,
     riscv64_backend,
+    s390x_backend,
+    mips_backend,
+    avr_backend,
+    m68k_backend,
     sparc64_backend,
     spirv_backend,
     loongarch_backend,
+    bpf_backend,
     spork8_backend,
 
     lld_linker,

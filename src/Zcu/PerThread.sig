@@ -368,7 +368,8 @@ fn inlines(pt: Zcu.PerThread, nav: InternPool.Nav.Index) bool {
     if (comp.time_report != null) return false;
     const mod = zcu.navFileScope(nav).mod.?;
     switch (std.sig.compilerBackend(&mod.resolved_target.result, false)) {
-        .stage2_x86_64, .stage2_aarch64 => {},
+        .stage2_x86_64, .stage2_aarch64, .stage2_riscv64, .stage2_x86, .stage2_arm, .stage2_bpf, .stage2_s390x, .stage2_mips, .stage2_m68k, .stage2_avr, .stage2_powerpc, .stage2_sparc64, .stage2_wasm => {},
+        .stage2_loongarch => if (mod.resolved_target.result.cpu.arch != .loongarch64) return false,
         else => return false,
     }
     if (comp.environ_map.get("SIG_OPTIMIZER")) |x| if (std.mem.eql(u8, x, "off") or std.mem.eql(u8, x, "alone")) return false;
@@ -3913,6 +3914,66 @@ pub fn populateTestFunctions(pt: Zcu.PerThread) Allocator.Error!void {
     }
     // The linker thread is not running, so we actually need to dispatch this task directly.
     @import("../link.sig").linkTestFunctionsNav(pt, test_fns_nav_index);
+}
+
+/// Gives `builtin.fuzz_points` its value, see codegen/coverage.sig. If the test runner has not
+/// referenced it, there is nothing to do.
+pub fn populateFuzzPoints(pt: Zcu.PerThread) Allocator.Error!void {
+    const zcu = pt.zcu;
+    const comp = zcu.comp;
+    const gpa = comp.gpa;
+    const io = comp.io;
+    const ip = &zcu.intern_pool;
+
+    const builtin_mod = zcu.builtin_modules.get(zcu.root_mod.getBuiltinOptions(comp.config).hash()).?;
+    const builtin_file_index = zcu.module_roots.get(builtin_mod).?.unwrap().?;
+    const builtin_root_type = zcu.fileRootType(builtin_file_index);
+    if (builtin_root_type == .none) return;
+    const builtin_namespace = Type.fromInterned(builtin_root_type).getNamespace(zcu).unwrap().?;
+    const nav_index = zcu.namespacePtr(builtin_namespace).pub_decls.getKeyAdapted(
+        try ip.getOrPutString(gpa, io, pt.tid, "fuzz_points", .no_embedded_nulls),
+        Zcu.Namespace.NameAdapter{ .zcu = zcu },
+    ).?;
+    const nav = ip.getNav(nav_index);
+    if (zcu.failed_analysis.contains(.wrap(.{ .nav_val = nav_index })) or
+        zcu.transitive_failed_analysis.contains(.wrap(.{ .nav_val = nav_index })) or
+        nav.resolved == null or
+        nav.resolved.?.value == .none) return;
+
+    const slice_ty: Type = .fromInterned(nav.resolved.?.type);
+    const point_ty = slice_ty.slicePtrFieldType(zcu).childType(zcu);
+    const points = zcu.fuzz_points.items;
+
+    const values = try gpa.alloc(InternPool.Index, points.len);
+    defer gpa.free(values);
+    for (values, points) |*value, point| value.* = try pt.intern(.{ .ptr = .{
+        .ty = point_ty.toIntern(),
+        .base_addr = .{ .nav = point.function },
+        .byte_offset = point.offset,
+    } });
+    const array_ty = try pt.arrayType(.{
+        .len = values.len,
+        .child = point_ty.toIntern(),
+        .sentinel = .none,
+    });
+    const array: InternPool.Key.Ptr.BaseAddr.Uav = .{
+        .orig_ty = (try pt.singleConstPtrType(array_ty)).toIntern(),
+        .val = (try pt.aggregateValue(array_ty, values)).toIntern(),
+    };
+
+    var resolved = nav.resolved.?;
+    resolved.value = try pt.intern(.{ .slice = .{
+        .ty = slice_ty.toIntern(),
+        .ptr = try pt.intern(.{ .ptr = .{
+            .ty = slice_ty.slicePtrFieldType(zcu).toIntern(),
+            .base_addr = .{ .uav = array },
+            .byte_offset = 0,
+        } }),
+        .len = (try pt.intValue(Type.usize, values.len)).toIntern(),
+    } });
+    ip.resolveNav(io, nav_index, resolved);
+    // The linker thread is not running, as for `populateTestFunctions`.
+    @import("../link.sig").linkTestFunctionsNav(pt, nav_index);
 }
 
 /// Stores an error in `pt.zcu.failed_files` for this file, and sets the file

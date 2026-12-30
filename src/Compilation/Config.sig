@@ -404,15 +404,22 @@ pub fn resolve(options: Options) ResolveError!Config {
         }
 
         if (options.any_sanitize_thread) {
-            // Thread sanitization instrumentation requires the LLVM backend.
-            if (options.use_llvm == false) return error.SanitizeThreadRequiresLlvmBackend;
-            break :b true;
+            if (!target_util.supportsThreadSanitizer(target, std.sig.compilerBackend(target, false))) {
+                if (options.use_llvm == false) return error.SanitizeThreadRequiresLlvmBackend;
+                break :b true;
+            }
+            break :b options.use_llvm orelse use_lib_llvm;
         }
 
         if (options.any_fuzz) {
-            // Fuzzing instrumentation requires the LLVM backend.
-            if (options.use_llvm == false) return error.FuzzRequiresLlvmBackend;
-            break :b true;
+            // Our own backends count for the test runner (codegen/coverage.sig).
+            const without_llvm = options.is_test and !options.san_cov_trace_pc_guard and
+                @import("../codegen/coverage.sig").supported(target, std.sig.compilerBackend(target, false));
+            if (!without_llvm) {
+                if (options.use_llvm == false) return error.FuzzRequiresLlvmBackend;
+                break :b true;
+            }
+            break :b options.use_llvm orelse use_lib_llvm;
         }
 
         if (options.use_llvm) |x| break :b x;
@@ -533,12 +540,22 @@ pub fn resolve(options: Options) ResolveError!Config {
             break :b false;
         }
 
+        // Only the older ELF linker has the relocations of RISC-V.
+        if (target.cpu.arch.isRiscv() and target.ofmt == .elf) {
+            if (options.use_new_linker == true) return error.NewLinkerIncompatibleObjectFormat;
+            break :b false;
+        }
+
         if (options.use_new_linker) |x| break :b x;
 
         if (target_util.preferNewLinkerOverLld(target)) break :b true;
 
         // Legacy ELF linker does not support LoongArch
         if (target.cpu.arch.isLoongarch() and target.ofmt == .elf) break :b true;
+        // nor 32-bit x86, nor AVR, nor 32-bit ARM, nor s390x, nor MIPS, nor PowerPC, nor SPARC,
+        // nor M68k.
+        const cpu_arch = target.cpu.arch;
+        if ((cpu_arch == .x86 or cpu_arch == .avr or cpu_arch == .s390x or cpu_arch.isSparc() or cpu_arch == .m68k or cpu_arch.isPowerpc() or cpu_arch.isArm() or cpu_arch.isMips()) and target.ofmt == .elf) break :b true;
 
         break :b options.incremental;
     };
@@ -623,7 +640,8 @@ pub fn resolve(options: Options) ResolveError!Config {
         };
     };
 
-    const backend_supports_error_tracing = target_util.backendSupportsFeature(backend, .error_return_trace);
+    const backend_supports_error_tracing = target_util.backendSupportsFeature(backend, .error_return_trace) and
+        !target_util.lacksOptimizer(target, backend, .error_return_trace);
 
     const root_error_tracing = b: {
         if (options.root_error_tracing) |x| break :b x;

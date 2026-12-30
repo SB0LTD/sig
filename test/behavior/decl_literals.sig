@@ -35,7 +35,6 @@ test "decl literal with pointer" {
 test "call decl literal with optional" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
 
     const S = struct {
         x: u32,

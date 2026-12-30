@@ -9,8 +9,15 @@ pub const ModuleDefinition = struct {
     exports: std.ArrayList(Export) = .empty,
     name: ?[]const u8 = null,
     base_address: usize = 0,
+    heap_reserve: ?u64 = null,
+    heap_commit: ?u64 = null,
+    stack_reserve: ?u64 = null,
+    stack_commit: ?u64 = null,
+    version: ?Version = null,
     arena: std.heap.ArenaAllocator,
     type: ModuleDefinitionType,
+
+    pub const Version = struct { major: u16, minor: u16 };
 
     pub const Export = struct {
         /// This may lack mangling, such as underscore prefixing and stdcall suffixing.
@@ -34,7 +41,11 @@ pub const ModuleDefinition = struct {
     /// Modifies `exports` such that import library generation will
     /// behave as expected. Based on LLVM's dlltool driver.
     pub fn fixupForImportLibraryGeneration(self: *ModuleDefinition, machine_type: std.coff.IMAGE.FILE.MACHINE) void {
-        const kill_at = true;
+        self.fixupForImportLibrary(machine_type, true);
+    }
+
+    /// `kill_at`: the DLL exports `foo` where the program calls `foo@4`.
+    pub fn fixupForImportLibrary(self: *ModuleDefinition, machine_type: std.coff.IMAGE.FILE.MACHINE, kill_at: bool) void {
         for (self.exports.items) |*e| {
             // If ExtName is set (if the "ExtName = Name" syntax was used), overwrite
             // Name with ExtName and clear ExtName. When only creating an import
@@ -89,7 +100,6 @@ pub const Diagnostics = struct {
         expected_token,
         expected_integer,
         unknown_statement,
-        unimplemented,
     };
 
     fn formatToken(ctx: TokenFormatContext, writer: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -124,9 +134,6 @@ pub const Diagnostics = struct {
             },
             .expected_integer => {
                 return writer.print("expected integer, got '{f}'", .{self.fmtToken(source)});
-            },
-            .unimplemented => {
-                return writer.print("support for '{f}' has not yet been implemented", .{self.fmtToken(source)});
             },
             .unknown_statement => {
                 return writer.print("unknown/invalid statement syntax beginning with '{f}'", .{self.fmtToken(source)});
@@ -523,7 +530,7 @@ pub const Parser = struct {
                         else
                             try arena.dupe(u8, name_tok.slice(self.tokenizer.source));
 
-                        const ext_name: ?[]const u8 = if (ext_name_tok) |ext_name| if (name_needs_underscore)
+                        const ext_name: ?[]const u8 = if (ext_name_tok) |ext_name| if (ext_name_needs_underscore)
                             try std.mem.concat(arena, u8, &.{ "_", ext_name.slice(self.tokenizer.source) })
                         else
                             try arena.dupe(u8, ext_name.slice(self.tokenizer.source)) else null;
@@ -541,10 +548,23 @@ pub const Parser = struct {
                         });
                     }
                 },
-                .keyword_heapsize,
-                .keyword_stacksize,
-                .keyword_version,
-                => return self.unimplemented(tok),
+                .keyword_heapsize, .keyword_stacksize => {
+                    const reserve = try self.expectInteger(u64);
+                    var commit: ?u64 = null;
+                    const comma = try self.lookaheadToken();
+                    if (comma.tag == .comma) {
+                        self.commitLookahead();
+                        commit = try self.expectInteger(u64);
+                    }
+                    if (tok.tag == .keyword_heapsize) {
+                        module.heap_reserve = reserve;
+                        module.heap_commit = commit;
+                    } else {
+                        module.stack_reserve = reserve;
+                        module.stack_commit = commit;
+                    }
+                },
+                .keyword_version => module.version = try self.expectVersion(),
                 else => {
                     self.diagnostics.* = .{
                         .err = .unknown_statement,
@@ -597,9 +617,20 @@ pub const Parser = struct {
         return error.ParseError;
     }
 
-    fn unimplemented(self: *Parser, tok: Token) Error {
+    /// `major[.minor]`
+    fn expectVersion(self: *Parser) Error!ModuleDefinition.Version {
+        const tok = try self.nextToken();
+        blk: {
+            if (tok.tag != .identifier) break :blk;
+            const major, const minor = std.mem.cutScalar(u8, tok.slice(self.tokenizer.source), '.') orelse
+                .{ tok.slice(self.tokenizer.source), "0" };
+            return .{
+                .major = std.fmt.parseUnsigned(u16, major, 10) catch break :blk,
+                .minor = std.fmt.parseUnsigned(u16, minor, 10) catch break :blk,
+            };
+        }
         self.diagnostics.* = .{
-            .err = .unimplemented,
+            .err = .expected_integer,
             .token = tok,
         };
         return error.ParseError;
@@ -1064,13 +1095,33 @@ fn testParse(
     }
 }
 
+test "sizes and version" {
+    var diagnostics: Diagnostics = undefined;
+    const module = try parse(std.testing.allocator,
+        \\LIBRARY foo
+        \\VERSION 2.5
+        \\HEAPSIZE 0x10000, 4096
+        \\STACKSIZE 8388608
+        \\EXPORTS
+        \\ bar
+    , .AMD64, .mingw, &diagnostics);
+    defer module.deinit();
+    try std.testing.expectEqual(ModuleDefinition.Version{ .major = 2, .minor = 5 }, module.version.?);
+    try std.testing.expectEqual(0x10000, module.heap_reserve.?);
+    try std.testing.expectEqual(4096, module.heap_commit.?);
+    try std.testing.expectEqual(8388608, module.stack_reserve.?);
+    try std.testing.expectEqual(null, module.stack_commit);
+    try std.testing.expectEqual(1, module.exports.items.len);
+}
+
 test "parse errors" {
     for (&[_]std.coff.IMAGE.FILE.MACHINE{ .AMD64, .I386, .ARMNT, .ARM64 }) |machine_type| {
         try testParseErrorMsg("invalid byte '\\x00'", machine_type, "LIBRARY \x00");
         try testParseErrorMsg("unfinished quoted identifier at '<eof>', expected closing '\"'", machine_type, "LIBRARY \"foo");
         try testParseErrorMsg("expected '=', got 'foo'", machine_type, "LIBRARY foo BASE foo");
         try testParseErrorMsg("expected integer, got 'foo'", machine_type, "EXPORTS foo @ foo");
-        try testParseErrorMsg("support for 'HEAPSIZE' has not yet been implemented", machine_type, "HEAPSIZE");
+        try testParseErrorMsg("expected integer, got '<eof>'", machine_type, "HEAPSIZE");
+        try testParseErrorMsg("expected integer, got 'x.1'", machine_type, "VERSION x.1");
         try testParseErrorMsg("unknown/invalid statement syntax beginning with 'LIB'", machine_type, "LIB");
     }
 }

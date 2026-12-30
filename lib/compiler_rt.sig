@@ -23,7 +23,10 @@ pub const std_options_debug_io: std.Io = if (builtin.is_test)
 else
     unreachable;
 
-pub inline fn symbol(comptime func: *const anyopaque, comptime name: []const u8) void {
+/// Functions of AVR are in the program memory.
+const Function = if (builtin.cpu.arch == .avr) *addrspace(.flash) const anyopaque else *const anyopaque;
+
+pub inline fn symbol(comptime func: Function, comptime name: []const u8) void {
     // The function shouldn't be exported at all when testing compiler_rt.
     // Instead, we just need to reference the function so that it's compiled.
     if (!builtin.is_test) @export(func, .{
@@ -141,6 +144,7 @@ comptime {
     _ = @import("compiler_rt/os_version_check.sig");
     _ = @import("compiler_rt/emutls.sig");
     _ = @import("compiler_rt/arm.sig");
+    if (own_avr) _ = @import("compiler_rt/avr.sig");
     _ = @import("compiler_rt/aulldiv.sig");
     _ = @import("compiler_rt/aullrem.sig");
     _ = @import("compiler_rt/clear_cache.sig");
@@ -226,6 +230,10 @@ pub const want_aeabi = builtin.target.cpu.arch.isArm() and switch (builtin.targe
     .windows, .uefi => false,
     else => true,
 };
+
+/// Then compiler_rt/avr.sig has the products and the divisions with the rest, whose arguments and
+/// results are not those of C.
+pub const own_avr = builtin.cpu.arch == .avr and sig_backend == .stage2_avr;
 
 /// These functions are required on Windows on ARM. They are provided by MSVC libc, but in libc-less
 /// builds or when linking MinGW libc they are our responsibility.

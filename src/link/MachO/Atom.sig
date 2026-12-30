@@ -90,7 +90,11 @@ pub fn getUnwindRecords(self: Atom, macho_file: *MachO) []const UnwindInfo.Recor
 }
 
 pub fn markUnwindRecordsDead(self: Atom, macho_file: *MachO) void {
-    const object = self.getFile(macho_file).object;
+    const object = switch (self.getFile(macho_file)) {
+        .dylib => unreachable,
+        .zig_object, .internal => return,
+        .object => |x| x,
+    };
     for (self.getUnwindRecords(macho_file)) |cu_index| {
         const cu = object.getUnwindRecord(cu_index);
         cu.alive = false;
@@ -109,8 +113,11 @@ pub fn setAlive(self: *Atom, alive: bool) void {
     _ = self.alive.swap(alive, .seq_cst);
 }
 
-pub fn getThunk(self: Atom, macho_file: *MachO) *Thunk {
+/// The thunk may be the one of another group, since 0 is the index of the first one: only a target
+/// that it lists can be reached through it.
+pub fn getThunk(self: Atom, macho_file: *MachO) ?*Thunk {
     const extra = self.getExtra(macho_file);
+    if (extra.thunk >= macho_file.thunks.items.len) return null;
     return macho_file.getThunk(extra.thunk);
 }
 
@@ -228,7 +235,7 @@ pub fn capacity(self: Atom, macho_file: *MachO) u64 {
     const next_addr = if (zo.getAtom(self.next_index)) |next|
         next.getAddress(macho_file)
     else
-        std.math.maxInt(u32);
+        std.math.maxInt(u64);
     return next_addr - self.getAddress(macho_file);
 }
 
@@ -249,6 +256,15 @@ pub fn allocate(self: *Atom, macho_file: *MachO) !void {
     const free_list = &macho_file.sections.items(.free_list)[self.out_n_sect];
     const last_atom_index = &macho_file.sections.items(.last_atom_index)[self.out_n_sect];
     const new_atom_ideal_capacity = MachO.padToIdeal(self.size);
+
+    if (last_atom_index.* == self.atom_index) {
+        // Nothing comes behind it, so it can stay and the section grows.
+        self.value = self.alignment.forward(self.value);
+        try macho_file.growSection(self.out_n_sect, self.value + self.size);
+        sect.@"align" = @max(sect.@"align", self.alignment.toLog2Units());
+        self.setAlive(true);
+        return;
+    }
 
     // We use these to indicate our intention to update metadata, placing the new atom,
     // and possibly removing a free list node.
@@ -370,7 +386,7 @@ pub fn shrink(self: *Atom, macho_file: *MachO) void {
 }
 
 pub fn grow(self: *Atom, macho_file: *MachO) !void {
-    if (!self.alignment.check(self.value) or self.size > self.capacity(macho_file))
+    if (!self.alignment.check(self.value) or self.next_index == 0 or self.size > self.capacity(macho_file))
         try self.allocate(macho_file);
 }
 
@@ -431,7 +447,7 @@ pub fn free(self: *Atom, macho_file: *MachO) void {
     // TODO figure out how to free input section mappind in ZigModule
     // const zig_object = macho_file.zigObjectPtr().?
     // assert(zig_object.atoms.swapRemove(self.atom_index));
-    self.* = .{};
+    self.* = .{ .alive = AtomicBool.init(false) };
 }
 
 pub fn addReloc(self: *Atom, macho_file: *MachO, reloc: Relocation) !void {
@@ -517,7 +533,7 @@ pub fn scanRelocs(self: Atom, macho_file: *MachO) !void {
             },
 
             .unsigned => {
-                if (rel.meta.length == 3) { // TODO this really should check if this is pointer width
+                if (rel.isPointer()) {
                     if (rel.tag == .@"extern") {
                         const symbol = rel.getTargetSymbol(self, macho_file);
                         if (symbol.isTlvInit(macho_file)) {
@@ -615,6 +631,24 @@ pub fn resolveRelocs(self: Atom, macho_file: *MachO, buffer: []u8) !void {
                     has_error = true;
                 },
                 error.RelaxFailUnexpectedInstruction => has_error = true,
+                error.Overflow => {
+                    const target = switch (rel.tag) {
+                        .@"extern" => rel.getTargetSymbol(self, macho_file).getName(macho_file),
+                        .local => rel.getTargetAtom(self, macho_file).getName(macho_file),
+                    };
+                    try macho_file.reportParseError2(
+                        file.getIndex(),
+                        "{s}: 0x{x}: 0x{x}: relocation out of range: type {f}, target {s}",
+                        .{
+                            name,
+                            self.getAddress(macho_file),
+                            rel.offset,
+                            rel.fmtPretty(macho_file.getTarget().cpu.arch),
+                            target,
+                        },
+                    );
+                    has_error = true;
+                },
                 else => |e| return e,
             }
         };
@@ -707,7 +741,7 @@ fn resolveRelocInner(
             assert(rel.tag == .@"extern");
             assert(rel.meta.length == 2);
             assert(rel.meta.pcrel);
-            try writer.writeInt(i32, @intCast(G + A - P), .little);
+            try writer.writeInt(i32, try pcRel32(G + A - P), .little);
         },
 
         .branch => {
@@ -716,11 +750,13 @@ fn resolveRelocInner(
             assert(rel.tag == .@"extern");
 
             switch (cpu_arch) {
-                .x86_64 => try writer.writeInt(i32, @intCast(S + A - P), .little),
+                .x86_64 => try writer.writeInt(i32, try pcRel32(S + A - P), .little),
                 .aarch64 => {
                     const disp: i28 = math.cast(i28, S + A - P) orelse blk: {
-                        const thunk = self.getThunk(macho_file);
-                        const S_: i64 = @intCast(thunk.getTargetAddress(rel.getTargetSymbolRef(self, macho_file), macho_file));
+                        const thunk = self.getThunk(macho_file) orelse return error.Overflow;
+                        const target_ref = rel.getTargetSymbolRef(self, macho_file);
+                        if (!thunk.symbols.contains(target_ref)) return error.Overflow;
+                        const S_: i64 = @intCast(thunk.getTargetAddress(target_ref, macho_file));
                         break :blk math.cast(i28, S_ + A - P) orelse return error.Overflow;
                     };
                     aarch64.writeBranchImm(disp, code[rel_offset..][0..4]);
@@ -734,10 +770,10 @@ fn resolveRelocInner(
             assert(rel.meta.length == 2);
             assert(rel.meta.pcrel);
             if (rel.getTargetSymbol(self, macho_file).getSectionFlags().has_got) {
-                try writer.writeInt(i32, @intCast(G + A - P), .little);
+                try writer.writeInt(i32, try pcRel32(G + A - P), .little);
             } else {
                 try x86_64.relaxGotLoad(self, code[rel_offset - 3 ..], rel, macho_file);
-                try writer.writeInt(i32, @intCast(S + A - P), .little);
+                try writer.writeInt(i32, try pcRel32(S + A - P), .little);
             }
         },
 
@@ -748,17 +784,17 @@ fn resolveRelocInner(
             const sym = rel.getTargetSymbol(self, macho_file);
             if (sym.getSectionFlags().tlv_ptr) {
                 const S_: i64 = @intCast(sym.getTlvPtrAddress(macho_file));
-                try writer.writeInt(i32, @intCast(S_ + A - P), .little);
+                try writer.writeInt(i32, try pcRel32(S_ + A - P), .little);
             } else {
                 try x86_64.relaxTlv(code[rel_offset - 3 ..], t);
-                try writer.writeInt(i32, @intCast(S + A - P), .little);
+                try writer.writeInt(i32, try pcRel32(S + A - P), .little);
             }
         },
 
         .signed, .signed1, .signed2, .signed4 => {
             assert(rel.meta.length == 2);
             assert(rel.meta.pcrel);
-            try writer.writeInt(i32, @intCast(S + A - P), .little);
+            try writer.writeInt(i32, try pcRel32(S + A - P), .little);
         },
 
         .page,
@@ -851,6 +887,10 @@ fn resolveRelocInner(
     }
 }
 
+fn pcRel32(disp: i64) error{Overflow}!i32 {
+    return math.cast(i32, disp) orelse error.Overflow;
+}
+
 const x86_64 = struct {
     fn relaxGotLoad(self: Atom, code: []u8, rel: Relocation, macho_file: *MachO) ResolveError!void {
         dev.checkAny(&.{ .llvm_backend, .x86_64_backend });
@@ -916,18 +956,21 @@ pub fn calcNumRelocs(self: Atom, macho_file: *MachO) u32 {
             var nreloc: u32 = 0;
             for (relocs) |rel| {
                 nreloc += 1;
-                switch (rel.type) {
-                    .page, .pageoff => if (rel.addend > 0) {
-                        nreloc += 1;
-                    },
-                    else => {},
-                }
+                if (needsAddendReloc(rel, rel.addend)) nreloc += 1;
             }
             return nreloc;
         },
         .x86_64 => return @intCast(relocs.len),
         else => unreachable,
     }
+}
+
+/// The instructions of ARM64 have no space for an addend, it is a relocation of its own.
+fn needsAddendReloc(rel: Relocation, addend: i64) bool {
+    return switch (rel.type) {
+        .page, .pageoff, .branch => rel.tag == .@"extern" and addend != 0,
+        else => false,
+    };
 }
 
 pub fn writeRelocs(self: Atom, macho_file: *MachO, code: []u8, buffer: []macho.relocation_info) error{ AlreadyReported, OutOfMemory }!void {
@@ -983,7 +1026,7 @@ pub fn writeRelocs(self: Atom, macho_file: *MachO, code: []u8, buffer: []macho.r
                     0, 1 => unreachable,
                     2 => mem.writeInt(i32, code[rel_offset..][0..4], @truncate(addend), .little),
                     3 => mem.writeInt(i64, code[rel_offset..][0..8], addend, .little),
-                } else if (addend > 0) {
+                } else if (needsAddendReloc(rel, addend)) {
                     buffer[i] = .{
                         .r_address = r_address,
                         .r_symbolnum = @bitCast(try macho_file.cast(i24, addend)),
@@ -993,6 +1036,10 @@ pub fn writeRelocs(self: Atom, macho_file: *MachO, code: []u8, buffer: []macho.r
                         .r_type = @backingInt(macho.reloc_type_arm64.ARM64_RELOC_ADDEND),
                     };
                     i += 1;
+                } else if (addend != 0 and rel.type != .subtractor) {
+                    return macho_file.base.comp.link_diags.fail("{s}: relocation {f} cannot have an addend", .{
+                        self.getName(macho_file), rel.fmtPretty(cpu_arch),
+                    });
                 }
 
                 const r_type: macho.reloc_type_arm64 = switch (rel.type) {

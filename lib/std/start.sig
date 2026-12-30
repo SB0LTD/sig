@@ -14,7 +14,20 @@ const root = @import("root");
 
 const start_sym_name = if (native_arch.isMips()) "__start" else "_start";
 
+/// Starts ThreadSanitizer's library before anything calls it. LLVM adds this by itself.
+const thread_sanitizer = struct {
+    extern fn __tsan_init() callconv(.c) void;
+    const init: *const fn () callconv(.c) void linksection(if (builtin.object_format == .macho)
+        "__DATA,__mod_init_func,mod_init_funcs"
+    else
+        ".init_array") = &__tsan_init;
+};
+
 comptime {
+    if (builtin.sanitize_thread and builtin.sig_backend != .stage2_llvm and builtin.output_mode == .Exe) {
+        @export(&thread_sanitizer.init, .{ .name = "__sig_tsan_init", .visibility = .hidden });
+    }
+
     // No matter what, we import the root file, so that any export, test, comptime
     // decls there get run.
     _ = root;
@@ -75,6 +88,8 @@ comptime {
                 // case it's not required to provide an entrypoint such as main.
                 if (!@hasDecl(root, start_sym_name) and @hasDecl(root, "main"))
                     @export(&wasm_freestanding_start, .{ .name = start_sym_name });
+            } else if (native_arch == .avr and builtin.sig_backend == .stage2_avr and builtin.output_mode == .Exe) {
+                if (!@hasDecl(root, start_sym_name) and @hasDecl(root, "main")) _ = @import("start_avr.sig");
             },
             .other,
             .sb0,
@@ -189,7 +204,7 @@ fn _start() callconv(.naked) noreturn {
             .csky => ".cfi_undefined lr",
             .hexagon => ".cfi_undefined r31",
             .kvx => ".cfi_undefined r14",
-            .loongarch32, .loongarch64 => if (builtin.zig_backend == .stage2_loongarch)
+            .loongarch32, .loongarch64 => if (builtin.zig_backend == .stage2_loongarch and native_arch == .loongarch32)
                 ""
             else
                 ".cfi_undefined 1",
@@ -217,10 +232,7 @@ fn _start() callconv(.naked) noreturn {
             => ".cfi_undefined $ra",
             .or1k => ".cfi_undefined 9",
             .powerpc, .powerpcle, .powerpc64, .powerpc64le => ".cfi_undefined lr",
-            .riscv32, .riscv32be, .riscv64, .riscv64be => if (builtin.zig_backend == .stage2_riscv64)
-                ""
-            else
-                ".cfi_undefined ra",
+            .riscv32, .riscv32be, .riscv64, .riscv64be => ".cfi_undefined ra",
             .s390x => ".cfi_undefined %%r14",
             .sh, .sheb => ".cfi_undefined pr",
             .sparc, .sparc64 => ".cfi_undefined %%i7",
@@ -231,7 +243,7 @@ fn _start() callconv(.naked) noreturn {
         });
 
     // Move this to the riscv prong below when this is resolved: https://github.com/ziglang/Sig/issues/20918
-    if (builtin.cpu.arch.isRiscv() and builtin.zig_backend != .stage2_riscv64) asm volatile (
+    if (builtin.cpu.arch.isRiscv()) asm volatile (
         \\ .weak __global_pointer$
         \\ .hidden __global_pointer$
         \\ .option push
@@ -245,7 +257,7 @@ fn _start() callconv(.naked) noreturn {
     // kernel is usually good about upholding the ABI guarantees, the same cannot be said of dynamic
     // linkers; musl's ldso, for example, opts to not align the stack when invoking the dynamic
     // linker explicitly.
-    if (builtin.zig_backend == .stage2_loongarch) {
+    if (builtin.zig_backend == .stage2_loongarch and native_arch == .loongarch32) {
         // TODO: need "X" constraint support
         asm volatile (switch (native_arch) {
                 .loongarch32 =>
@@ -254,13 +266,6 @@ fn _start() callconv(.naked) noreturn {
                 \\ move $a0, $sp
                 \\ srli.w $sp, $sp, 4
                 \\ slli.w $sp, $sp, 4
-                \\ jirl $ra, %[posixCallMainAndExit], 0
-                ,
-                .loongarch64 =>
-                \\ move $fp, $zero
-                \\ move $ra, $zero
-                \\ move $a0, $sp
-                \\ bstrins.d $sp, $zero, 3, 0
                 \\ jirl $ra, %[posixCallMainAndExit], 0
                 ,
                 else => unreachable,

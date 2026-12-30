@@ -141,7 +141,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                             });
                             try emit.dbgAdvancePCAndLine(emit.prev_di_line, emit.prev_di_column);
                         },
-                        .eh_frame, .none => {},
+                        .code_view, .eh_frame, .none => {},
                     }
                 },
                 .pseudo_dbg_line_column => try emit.dbgAdvancePCAndLine(
@@ -157,7 +157,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                             });
                             try emit.dbgAdvancePCAndLine(emit.prev_di_line, emit.prev_di_column);
                         },
-                        .eh_frame, .none => {},
+                        .code_view, .eh_frame, .none => {},
                     }
                 },
                 .pseudo_dead => {},
@@ -213,7 +213,7 @@ fn dbgAdvancePCAndLine(emit: *Emit, line: u32, column: u32) Error!void {
             emit.prev_di_column = column;
             emit.prev_di_pc = emit.w.end;
         },
-        .eh_frame, .none => {},
+        .code_view, .eh_frame, .none => {},
     }
 }
 

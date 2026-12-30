@@ -174,6 +174,12 @@ pub const Inst = struct {
         enum_tag_name_table_ref,
         /// Lowers to a `call` instruction, using `intrinsic`.
         call_intrinsic,
+        /// The three calls in place of a call and a return, for processors with tail calls.
+        ///
+        /// Data as for `call_nav`, `call_indirect` and `call_intrinsic`.
+        return_call_nav,
+        return_call_indirect,
+        return_call_intrinsic,
         /// Pops a value from the stack, and discards it.
         ///
         /// Uses `tag` (no additional data).
@@ -201,6 +207,19 @@ pub const Inst = struct {
         ///
         /// Uses `tag` (no additional data).
         global_set_sp,
+        /// The address of a thread-local variable: `__tls_base` plus the offset of the variable in
+        /// the thread-local data.
+        ///
+        /// Uses `nav_index`.
+        nav_tls_addr,
+        /// Pushes the stack pointer global.
+        ///
+        /// Uses `tag` (no additional data).
+        global_get_sp,
+        /// Instructions that need nothing from the linker, encoded already (opt.sig).
+        ///
+        /// Uses `payload`: the number of bytes, then the bytes, four in each element.
+        raw,
         /// Loads a 32-bit integer from memory (data section) onto the stack
         /// Pops the value from the stack which represents the offset into memory.
         ///
@@ -992,9 +1011,47 @@ pub const Intrinsic = enum(u32) {
     tanf,
     tanf128,
     truncf128,
+    memcmp,
     memcpy,
     memmove,
     memset,
+    __atomic_compare_exchange_16,
+    __atomic_load_16,
+    __atomic_store_16,
+    __absei4,
+    __addei4,
+    __addoei4,
+    __addsatei4,
+    __andei4,
+    __ashrei4,
+    __bitreverseei4,
+    __clzei4,
+    __cmpei4,
+    __ctzei4,
+    __divfloorei4,
+    __divtruncei4,
+    __floormodei4,
+    __lshrei4,
+    __maxei4,
+    __minei4,
+    __mulei4,
+    __muloei4,
+    __mulsatei4,
+    __notei4,
+    __orei4,
+    __popcountei4,
+    __remei4,
+    __resize128ei4,
+    __resizeei4,
+    __shlei4,
+    __shlsatei4,
+    __subei4,
+    __suboei4,
+    __subsatei4,
+    __uaddoei4,
+    __umuloei4,
+    __usuboei4,
+    __xorei4,
     __addo_limb64,
     __subo_limb64,
     __cmp_limb64,

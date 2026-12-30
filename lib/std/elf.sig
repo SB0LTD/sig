@@ -980,6 +980,14 @@ pub const SHT = enum(Word) {
 
     /// Unwind information
     pub const X86_64_UNWIND: SHT = @fromBackingInt(@intCast(0x70000001));
+    pub const ARM_EXIDX: SHT = @fromBackingInt(@intCast(0x70000001));
+    pub const ARM_ATTRIBUTES: SHT = @fromBackingInt(@intCast(0x70000003));
+    /// The registers that the code uses
+    pub const MIPS_REGINFO: SHT = @fromBackingInt(@intCast(0x70000006));
+    pub const MIPS_OPTIONS: SHT = @fromBackingInt(@intCast(0x7000000d));
+    /// Debug information
+    pub const MIPS_DWARF: SHT = @fromBackingInt(@intCast(0x7000001e));
+    pub const MIPS_ABIFLAGS: SHT = @fromBackingInt(@intCast(0x7000002a));
 
     /// Start of application-specific
     pub const LOUSER: SHT = @fromBackingInt(@intCast(0x80000000));
@@ -2598,6 +2606,505 @@ pub const R_BPF = enum(u32) {
     _,
 };
 
+/// Relocations of M68k.
+pub const R_68K = enum(u32) {
+    NONE = 0,
+    /// S + A
+    @"32" = 1,
+    @"16" = 2,
+    @"8" = 3,
+    /// S + A - P
+    PC32 = 4,
+    PC16 = 5,
+    PC8 = 6,
+    /// The distance to the symbol's place in the global offset table; for `_GLOBAL_OFFSET_TABLE_`
+    /// to the table itself.
+    GOT32 = 7,
+    GOT16 = 8,
+    GOT8 = 9,
+    /// Where in the table it is, from the table's beginning.
+    GOT32O = 10,
+    GOT16O = 11,
+    GOT8O = 12,
+    /// L + A - P
+    PLT32 = 13,
+    PLT16 = 14,
+    PLT8 = 15,
+    /// L + A - GOT
+    PLT32O = 16,
+    PLT16O = 17,
+    PLT8O = 18,
+    COPY = 19,
+    GLOB_DAT = 20,
+    JMP_SLOT = 21,
+    /// B + A
+    RELATIVE = 22,
+    GNU_VTINHERIT = 23,
+    GNU_VTENTRY = 24,
+    // Where in the table the entry for a thread-local variable is, or its distance (LDO, LE).
+    TLS_GD32 = 25,
+    TLS_GD16 = 26,
+    TLS_GD8 = 27,
+    TLS_LDM32 = 28,
+    TLS_LDM16 = 29,
+    TLS_LDM8 = 30,
+    TLS_LDO32 = 31,
+    TLS_LDO16 = 32,
+    TLS_LDO8 = 33,
+    TLS_IE32 = 34,
+    TLS_IE16 = 35,
+    TLS_IE8 = 36,
+    TLS_LE32 = 37,
+    TLS_LE16 = 38,
+    TLS_LE8 = 39,
+    TLS_DTPMOD32 = 40,
+    TLS_DTPREL32 = 41,
+    TLS_TPREL32 = 42,
+    _,
+};
+
+/// Relocations of AVR.
+pub const R_AVR = enum(u32) {
+    NONE = 0,
+    @"32" = 1,
+    /// `brbs` and `brbc`; from behind the instruction, as 13_PCREL is.
+    @"7_PCREL" = 2,
+    @"13_PCREL" = 3,
+    @"16" = 4,
+    /// A word address (half of a byte address), as `_PM` and `_GS` have it too.
+    @"16_PM" = 5,
+    /// `LDI`: the 8 bits that `ldi` and its relatives keep in two halves.
+    LO8_LDI = 6,
+    HI8_LDI = 7,
+    HH8_LDI = 8,
+    LO8_LDI_NEG = 9,
+    HI8_LDI_NEG = 10,
+    HH8_LDI_NEG = 11,
+    LO8_LDI_PM = 12,
+    HI8_LDI_PM = 13,
+    HH8_LDI_PM = 14,
+    LO8_LDI_PM_NEG = 15,
+    HI8_LDI_PM_NEG = 16,
+    HH8_LDI_PM_NEG = 17,
+    /// `call` and `jmp`: 22 bits.
+    CALL = 18,
+    LDI = 19,
+    /// The distance of `ldd` and `std`.
+    @"6" = 20,
+    @"6_ADIW" = 21,
+    MS8_LDI = 22,
+    MS8_LDI_NEG = 23,
+    /// `GS`: over a jump in the first 128 KB if the function is behind them.
+    LO8_LDI_GS = 24,
+    HI8_LDI_GS = 25,
+    @"8" = 26,
+    @"8_LO8" = 27,
+    @"8_HI8" = 28,
+    @"8_HLO8" = 29,
+    /// The distance of two places that relaxation may change: the field has it already.
+    DIFF8 = 30,
+    DIFF16 = 31,
+    DIFF32 = 32,
+    LDS_STS_16 = 33,
+    PORT6 = 34,
+    PORT5 = 35,
+    @"32_PCREL" = 36,
+    _,
+};
+
+/// Relocations of 32-bit ARM ("ELF for the Arm Architecture"). `THM_` are those of Thumb code.
+pub const R_ARM = enum(u32) {
+    NONE = 0,
+    PC24 = 1,
+    ABS32 = 2,
+    REL32 = 3,
+    LDR_PC_G0 = 4,
+    ABS16 = 5,
+    ABS12 = 6,
+    THM_ABS5 = 7,
+    ABS8 = 8,
+    SBREL32 = 9,
+    THM_CALL = 10,
+    THM_PC8 = 11,
+    BREL_ADJ = 12,
+    TLS_DESC = 13,
+    TLS_DTPMOD32 = 17,
+    TLS_DTPOFF32 = 18,
+    TLS_TPOFF32 = 19,
+    COPY = 20,
+    GLOB_DAT = 21,
+    JUMP_SLOT = 22,
+    RELATIVE = 23,
+    GOTOFF32 = 24,
+    BASE_PREL = 25,
+    GOT_BREL = 26,
+    PLT32 = 27,
+    CALL = 28,
+    JUMP24 = 29,
+    THM_JUMP24 = 30,
+    BASE_ABS = 31,
+    TARGET1 = 38,
+    SBREL31 = 39,
+    V4BX = 40,
+    TARGET2 = 41,
+    PREL31 = 42,
+    MOVW_ABS_NC = 43,
+    MOVT_ABS = 44,
+    MOVW_PREL_NC = 45,
+    MOVT_PREL = 46,
+    THM_MOVW_ABS_NC = 47,
+    THM_MOVT_ABS = 48,
+    THM_MOVW_PREL_NC = 49,
+    THM_MOVT_PREL = 50,
+    THM_JUMP19 = 51,
+    THM_JUMP6 = 52,
+    THM_ALU_PREL_11_0 = 53,
+    THM_PC12 = 54,
+    ABS32_NOI = 55,
+    REL32_NOI = 56,
+    TLS_GOTDESC = 90,
+    TLS_CALL = 91,
+    TLS_DESCSEQ = 92,
+    THM_TLS_CALL = 93,
+    PLT32_ABS = 94,
+    GOT_ABS = 95,
+    GOT_PREL = 96,
+    GOT_BREL12 = 97,
+    GOTOFF12 = 98,
+    THM_JUMP11 = 102,
+    THM_JUMP8 = 103,
+    TLS_GD32 = 104,
+    TLS_LDM32 = 105,
+    TLS_LDO32 = 106,
+    TLS_IE32 = 107,
+    TLS_LE32 = 108,
+    TLS_LDO12 = 109,
+    TLS_LE12 = 110,
+    TLS_IE12GP = 111,
+    IRELATIVE = 160,
+    _,
+};
+
+/// MIPS relocations (System V ABI, MIPS Supplement; for 64 bits the 64-bit ELF Object File
+/// Specification, in which one entry holds up to three: `first | second << 8 | third << 16`).
+/// S: the symbol, A: the addend, P: the place, GP: `_gp`, which `$gp` holds.
+pub const R_MIPS = enum(u32) {
+    /// No reloc
+    NONE = 0,
+    /// S + A
+    @"16" = 1,
+    /// S + A
+    @"32" = 2,
+    /// S + A minus where the symbol was before loading; with symbol 0, the load address + A
+    REL32 = 3,
+    /// (S + A) >> 2, in a jump
+    @"26" = 4,
+    /// Upper half of S + A, rounded for the signed lower one
+    HI16 = 5,
+    /// Lower half of S + A
+    LO16 = 6,
+    /// S + A - GP
+    GPREL16 = 7,
+    /// As GPREL16, for a constant
+    LITERAL = 8,
+    /// The symbol's GOT entry from GP; for a local symbol, that of its page
+    GOT16 = 9,
+    /// (S + A - P) >> 2, in a branch
+    PC16 = 10,
+    /// The GOT entry of the function from GP
+    CALL16 = 11,
+    /// S + A - GP
+    GPREL32 = 12,
+    /// S + A, a shift distance
+    SHIFT5 = 16,
+    /// S + A, a shift distance of six bits
+    SHIFT6 = 17,
+    /// S + A
+    @"64" = 18,
+    /// The GOT entry of S + A from GP
+    GOT_DISP = 19,
+    /// The GOT entry of the page of S + A from GP
+    GOT_PAGE = 20,
+    /// S + A in that page
+    GOT_OFST = 21,
+    /// Upper half of GOT_DISP
+    GOT_HI16 = 22,
+    /// Lower half of GOT_DISP
+    GOT_LO16 = 23,
+    /// S - A
+    SUB = 24,
+    /// Third quarter of S + A
+    HIGHER = 28,
+    /// Uppermost quarter of S + A
+    HIGHEST = 29,
+    /// Upper half of CALL16
+    CALL_HI16 = 30,
+    /// Lower half of CALL16
+    CALL_LO16 = 31,
+    /// The jalr that calls the symbol: a hint
+    JALR = 37,
+    /// Module of the thread-local symbol
+    TLS_DTPMOD32 = 38,
+    /// Offset in its module's block - 0x8000
+    TLS_DTPREL32 = 39,
+    /// Module of the thread-local symbol
+    TLS_DTPMOD64 = 40,
+    /// Offset in its module's block - 0x8000
+    TLS_DTPREL64 = 41,
+    /// The GOT's module and offset of the symbol from GP
+    TLS_GD = 42,
+    /// The GOT's module entry of this module from GP
+    TLS_LDM = 43,
+    /// Upper half of the offset in the module's block
+    TLS_DTPREL_HI16 = 44,
+    /// Lower half of the offset in the module's block
+    TLS_DTPREL_LO16 = 45,
+    /// The GOT's offset from the thread pointer, from GP
+    TLS_GOTTPREL = 46,
+    /// Offset from the thread pointer
+    TLS_TPREL32 = 47,
+    /// Offset from the thread pointer
+    TLS_TPREL64 = 48,
+    /// Upper half of the offset from the thread pointer
+    TLS_TPREL_HI16 = 49,
+    /// Lower half of the offset from the thread pointer
+    TLS_TPREL_LO16 = 50,
+    /// The address of the symbol, in the GOT
+    GLOB_DAT = 51,
+    /// (S + A - P) >> 2, release 6
+    PC21_S2 = 60,
+    /// (S + A - P) >> 2, release 6
+    PC26_S2 = 61,
+    /// (S + A - (P & ~7)) >> 3, release 6
+    PC18_S3 = 62,
+    /// (S + A - P) >> 2, release 6
+    PC19_S2 = 63,
+    /// Upper half of S + A - P, release 6
+    PCHI16 = 64,
+    /// Lower half of S + A - P, release 6
+    PCLO16 = 65,
+    /// Copy the symbol at runtime
+    COPY = 126,
+    /// The address of the symbol, for the PLT
+    JUMP_SLOT = 127,
+    /// S + A - P
+    PC32 = 248,
+    /// (S + A - P) >> 2
+    GNU_REL16_S2 = 250,
+
+    /// 64 bits: GPREL32 of 64.
+    GPREL32_64 = 0x00120c,
+    /// 64 bits: REL32 of 64, the load address + A.
+    REL32_64 = 0x001203,
+    /// 64 bits: the upper half of -(S + A - GP).
+    GPREL16_SUB_HI16 = 0x051807,
+    /// 64 bits: the lower half of -(S + A - GP).
+    GPREL16_SUB_LO16 = 0x061807,
+    _,
+};
+
+/// IBM Z relocations (ELF ABI s390x Supplement).
+/// S: the symbol, A: the addend, P: the place, GOT: the global offset table.
+pub const R_390 = enum(u32) {
+    /// No reloc
+    NONE = 0,
+    /// S + A
+    @"8" = 1,
+    /// S + A, in the 12 bits of a displacement
+    @"12" = 2,
+    /// S + A
+    @"16" = 3,
+    /// S + A
+    @"32" = 4,
+    /// S + A - P
+    PC32 = 5,
+    /// Offset of the symbol's GOT entry from the GOT, in 12 bits
+    GOT12 = 6,
+    /// Offset of the symbol's GOT entry from the GOT
+    GOT32 = 7,
+    /// The symbol's PLT entry + A - P
+    PLT32 = 8,
+    /// Copy the symbol at runtime
+    COPY = 9,
+    /// The address of the symbol, in the GOT
+    GLOB_DAT = 10,
+    /// The address of the symbol, for the PLT
+    JMP_SLOT = 11,
+    /// Base address + A
+    RELATIVE = 12,
+    /// S + A - GOT
+    GOTOFF32 = 13,
+    /// GOT + A - P
+    GOTPC = 14,
+    /// Offset of the symbol's GOT entry from the GOT
+    GOT16 = 15,
+    /// S + A - P
+    PC16 = 16,
+    /// (S + A - P) / 2
+    PC16DBL = 17,
+    /// (the symbol's PLT entry + A - P) / 2
+    PLT16DBL = 18,
+    /// (S + A - P) / 2
+    PC32DBL = 19,
+    /// (the symbol's PLT entry + A - P) / 2
+    PLT32DBL = 20,
+    /// (GOT + A - P) / 2
+    GOTPCDBL = 21,
+    /// S + A
+    @"64" = 22,
+    /// S + A - P
+    PC64 = 23,
+    /// Offset of the symbol's GOT entry from the GOT
+    GOT64 = 24,
+    /// The symbol's PLT entry + A - P
+    PLT64 = 25,
+    /// (address of the symbol's GOT entry + A - P) / 2
+    GOTENT = 26,
+    /// S + A - GOT
+    GOTOFF16 = 27,
+    /// S + A - GOT
+    GOTOFF64 = 28,
+    /// As `GOT12`, and the entry may be that of the PLT
+    GOTPLT12 = 29,
+    /// As `GOT16`, and the entry may be that of the PLT
+    GOTPLT16 = 30,
+    /// As `GOT32`, and the entry may be that of the PLT
+    GOTPLT32 = 31,
+    /// As `GOT64`, and the entry may be that of the PLT
+    GOTPLT64 = 32,
+    /// As `GOTENT`, and the entry may be that of the PLT
+    GOTPLTENT = 33,
+    /// The symbol's PLT entry + A - GOT
+    PLTOFF16 = 34,
+    /// The symbol's PLT entry + A - GOT
+    PLTOFF32 = 35,
+    /// The symbol's PLT entry + A - GOT
+    PLTOFF64 = 36,
+    /// Marks the load of an offset from the GOT
+    TLS_LOAD = 37,
+    /// Marks the call of the general dynamic model
+    TLS_GDCALL = 38,
+    /// Marks the call of the local dynamic model
+    TLS_LDCALL = 39,
+    /// Offset from the GOT of the module and the offset of the symbol
+    TLS_GD32 = 40,
+    /// Offset from the GOT of the module and the offset of the symbol
+    TLS_GD64 = 41,
+    /// Offset from the GOT of the symbol's offset from the thread pointer, in 12 bits
+    TLS_GOTIE12 = 42,
+    /// Offset from the GOT of the symbol's offset from the thread pointer
+    TLS_GOTIE32 = 43,
+    /// Offset from the GOT of the symbol's offset from the thread pointer
+    TLS_GOTIE64 = 44,
+    /// Offset from the GOT of the module
+    TLS_LDM32 = 45,
+    /// Offset from the GOT of the module
+    TLS_LDM64 = 46,
+    /// Address of the GOT entry of the symbol's offset from the thread pointer
+    TLS_IE32 = 47,
+    /// Address of the GOT entry of the symbol's offset from the thread pointer
+    TLS_IE64 = 48,
+    /// (address of the GOT entry of the symbol's offset from the thread pointer + A - P) / 2
+    TLS_IEENT = 49,
+    /// The symbol's offset from the thread pointer
+    TLS_LE32 = 50,
+    /// The symbol's offset from the thread pointer
+    TLS_LE64 = 51,
+    /// The symbol's offset in the TLS block of its module
+    TLS_LDO32 = 52,
+    /// The symbol's offset in the TLS block of its module
+    TLS_LDO64 = 53,
+    /// The number of the module
+    TLS_DTPMOD = 54,
+    /// The symbol's offset in the TLS block of its module
+    TLS_DTPOFF = 55,
+    /// The symbol's offset from the thread pointer
+    TLS_TPOFF = 56,
+    /// S + A, in the 20 bits of a long displacement
+    @"20" = 57,
+    /// Offset of the symbol's GOT entry from the GOT, in a long displacement
+    GOT20 = 58,
+    /// As `GOT20`, and the entry may be that of the PLT
+    GOTPLT20 = 59,
+    /// As `TLS_GOTIE12`, in a long displacement
+    TLS_GOTIE20 = 60,
+    /// The result of calling the address base + A
+    IRELATIVE = 61,
+    /// (S + A - P) / 2, in 12 bits
+    PC12DBL = 62,
+    /// (the symbol's PLT entry + A - P) / 2, in 12 bits
+    PLT12DBL = 63,
+    /// (S + A - P) / 2, in 24 bits
+    PC24DBL = 64,
+    /// (the symbol's PLT entry + A - P) / 2, in 24 bits
+    PLT24DBL = 65,
+    _,
+};
+
+/// Intel i386 relocations (System V ABI, Intel386 supplement).
+/// S: the symbol, A: the addend, P: the place, GOT: the global offset table.
+pub const R_386 = enum(u32) {
+    /// No reloc
+    NONE = 0,
+    /// S + A
+    @"32" = 1,
+    /// S + A - P
+    PC32 = 2,
+    /// Offset of the symbol's GOT entry from the GOT
+    GOT32 = 3,
+    /// The symbol's PLT entry + A - P
+    PLT32 = 4,
+    /// Copy the symbol at runtime
+    COPY = 5,
+    /// Create GOT entry
+    GLOB_DAT = 6,
+    /// Create PLT entry
+    JMP_SLOT = 7,
+    /// Adjust by program base
+    RELATIVE = 8,
+    /// S + A - GOT
+    GOTOFF = 9,
+    /// GOT + A - P
+    GOTPC = 10,
+    @"32PLT" = 11,
+    /// Negated offset in the static TLS block, for the dynamic linker
+    TLS_TPOFF = 14,
+    /// Address of the GOT entry with the offset in the static TLS block
+    TLS_IE = 15,
+    /// Offset from the GOT of the entry with the offset in the static TLS block
+    TLS_GOTIE = 16,
+    /// Offset from the thread pointer
+    TLS_LE = 17,
+    TLS_GD = 18,
+    TLS_LDM = 19,
+    /// 16 bit S + A
+    @"16" = 20,
+    /// 16 bit S + A - P
+    PC16 = 21,
+    /// 8 bit S + A
+    @"8" = 22,
+    /// 8 bit S + A - P
+    PC8 = 23,
+    /// Offset in the module's TLS block
+    TLS_LDO_32 = 32,
+    TLS_IE_32 = 33,
+    TLS_LE_32 = 34,
+    /// ID of the module that contains the symbol
+    TLS_DTPMOD32 = 35,
+    TLS_DTPOFF32 = 36,
+    TLS_TPOFF32 = 37,
+    /// Size of the symbol + A
+    SIZE32 = 38,
+    TLS_GOTDESC = 39,
+    TLS_DESC_CALL = 40,
+    TLS_DESC = 41,
+    /// Adjust indirectly by program base
+    IRELATIVE = 42,
+    /// GOT32 whose instruction may be changed by the linker
+    GOT32X = 43,
+    _,
+};
+
 /// AMD x86-64 relocations.
 pub const R_X86_64 = enum(u32) {
     /// No reloc
@@ -2815,6 +3322,10 @@ pub const R_AARCH64 = enum(u32) {
     LD64_GOT_LO12_NC = 312,
     /// GOT-page-rel. GOT off. LD/ST 14:3
     LD64_GOTPAGE_LO15 = 313,
+    /// PC-relative 32-bit, may go through a PLT entry.
+    PLT32 = 314,
+    /// PC-relative 32-bit offset of a GOT entry.
+    GOTPCREL32 = 315,
     /// PC-relative ADR imm. 20:0.
     TLSGD_ADR_PREL21 = 512,
     /// page-rel. ADRP imm. 32:12.
@@ -3023,6 +3534,74 @@ pub const R_RISCV = enum(u32) {
     _,
 };
 
+/// 32-bit PowerPC relocations.
+pub const R_PPC = enum(u32) {
+    NONE = 0,
+    ADDR32 = 1,
+    ADDR24 = 2,
+    ADDR16 = 3,
+    ADDR16_LO = 4,
+    ADDR16_HI = 5,
+    ADDR16_HA = 6,
+    ADDR14 = 7,
+    ADDR14_BRTAKEN = 8,
+    ADDR14_BRNTAKEN = 9,
+    REL24 = 10,
+    REL14 = 11,
+    REL14_BRTAKEN = 12,
+    REL14_BRNTAKEN = 13,
+    GOT16 = 14,
+    GOT16_LO = 15,
+    GOT16_HI = 16,
+    GOT16_HA = 17,
+    PLTREL24 = 18,
+    COPY = 19,
+    GLOB_DAT = 20,
+    JMP_SLOT = 21,
+    RELATIVE = 22,
+    LOCAL24PC = 23,
+    UADDR32 = 24,
+    UADDR16 = 25,
+    REL32 = 26,
+    PLT32 = 27,
+    PLTREL32 = 28,
+    PLT16_LO = 29,
+    PLT16_HI = 30,
+    PLT16_HA = 31,
+    TLS = 67,
+    DTPMOD32 = 68,
+    TPREL16 = 69,
+    TPREL16_LO = 70,
+    TPREL16_HI = 71,
+    TPREL16_HA = 72,
+    TPREL32 = 73,
+    DTPREL16 = 74,
+    DTPREL16_LO = 75,
+    DTPREL16_HI = 76,
+    DTPREL16_HA = 77,
+    DTPREL32 = 78,
+    GOT_TLSGD16 = 79,
+    GOT_TLSGD16_LO = 80,
+    GOT_TLSGD16_HI = 81,
+    GOT_TLSGD16_HA = 82,
+    GOT_TLSLD16 = 83,
+    GOT_TLSLD16_LO = 84,
+    GOT_TLSLD16_HI = 85,
+    GOT_TLSLD16_HA = 86,
+    GOT_TPREL16 = 87,
+    GOT_TPREL16_LO = 88,
+    GOT_TPREL16_HI = 89,
+    GOT_TPREL16_HA = 90,
+    TLSGD = 95,
+    TLSLD = 96,
+    IRELATIVE = 248,
+    REL16 = 249,
+    REL16_LO = 250,
+    REL16_HI = 251,
+    REL16_HA = 252,
+    _,
+};
+
 /// PowerPC64 relocations.
 pub const R_PPC64 = enum(u32) {
     NONE = 0,
@@ -3056,6 +3635,7 @@ pub const R_PPC64 = enum(u32) {
     ADDR16_HIGHERA = 40,
     ADDR16_HIGHEST = 41,
     ADDR16_HIGHESTA = 42,
+    UADDR64 = 43,
     REL64 = 44,
     TOC16 = 47,
     TOC16_LO = 48,

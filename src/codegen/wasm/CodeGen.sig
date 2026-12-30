@@ -622,7 +622,7 @@ fn addCallIntrinsic(cg: *CodeGen, intrinsic: Mir.Intrinsic) error{OutOfMemory}!v
 
 /// Appends entries to `mir_extra` based on the type of `extra`.
 /// Returns the index into `mir_extra`
-fn addExtra(cg: *CodeGen, extra: anytype) error{OutOfMemory}!u32 {
+pub fn addExtra(cg: *CodeGen, extra: anytype) error{OutOfMemory}!u32 {
     const field_count = @typeInfo(@TypeOf(extra)).@"struct".field_names.len;
     try cg.mir_extra.ensureUnusedCapacity(cg.gpa, field_count * 2);
     return cg.addExtraAssumeCapacity(extra);
@@ -654,6 +654,11 @@ fn addExtraAssumeCapacity(cg: *CodeGen, extra: anytype) error{OutOfMemory}!u32 {
     return result;
 }
 
+/// The type of a memory address, and of everything that is passed as one.
+pub fn addressValtype(target: *const std.Target) std.wasm.Valtype {
+    return if (target.ptrBitWidth() == 64) .i64 else .i32;
+}
+
 /// For `std.lang.CallingConvention.auto`.
 pub fn typeToValtype(ty: Type, zcu: *const Zcu, target: *const std.Target) std.wasm.Valtype {
     return switch (ty.zigTypeTag(zcu)) {
@@ -661,23 +666,27 @@ pub fn typeToValtype(ty: Type, zcu: *const Zcu, target: *const std.Target) std.w
             16 => .i32, // stored/loaded as u16
             32 => .f32,
             64 => .f64,
-            80, 128 => .i32,
+            80, 128 => addressValtype(target),
             else => unreachable,
         },
         .int, .@"enum" => switch (ty.intInfo(zcu).bits) {
             0...32 => .i32,
             33...64 => .i64,
-            else => .i32,
+            else => addressValtype(target),
         },
         .vector => switch (CodeGen.determineSimdStoreStrategy(ty, zcu, target)) {
             .direct => .v128,
-            .unrolled => .i32,
+            .unrolled => addressValtype(target),
         },
         .@"union", .@"struct" => switch (ty.containerLayout(zcu)) {
             .@"bitpack" => typeToValtype(ty.backingIntType(zcu), zcu, target),
-            .auto, .@"extern" => .i32,
+            .auto, .@"extern" => addressValtype(target),
         },
-        else => .i32, // all represented as reference/immediate
+        .array, .pointer, .@"fn", .@"anyframe", .frame => addressValtype(target),
+        // The address of the value, or a pointer that may be null, or the number of an error.
+        .optional => if (ty.isPtrLikeOptional(zcu) or isByRef(ty, zcu, target)) addressValtype(target) else .i32,
+        .error_union => if (isByRef(ty, zcu, target)) addressValtype(target) else .i32,
+        else => .i32, // immediate
     };
 }
 
@@ -784,22 +793,7 @@ fn emitWValue(cg: *CodeGen, value: WValue) InnerError!void {
             const zcu = cg.zcu;
             const ip = &zcu.intern_pool;
             assert(!ip.isFunctionType(ip.typeOf(uav.ip_index)));
-            const gop = try cg.mir_uavs.getOrPut(cg.gpa, uav.ip_index);
-            const this_align: Alignment = a: {
-                if (uav.orig_ptr_ty == .none) break :a .none;
-                const ptr_type = ip.indexToKey(uav.orig_ptr_ty).ptr_type;
-                const this_align = ptr_type.flags.alignment;
-                if (this_align == .none) break :a .none;
-                const abi_align = Type.fromInterned(ptr_type.child).abiAlignment(zcu);
-                if (this_align.compare(.lte, abi_align)) break :a .none;
-                break :a this_align;
-            };
-            if (!gop.found_existing or
-                gop.value_ptr.* == .none or
-                (this_align != .none and this_align.compare(.gt, gop.value_ptr.*)))
-            {
-                gop.value_ptr.* = this_align;
-            }
+            try cg.useUav(uav.ip_index, uav.orig_ptr_ty);
             if (uav.offset == 0) {
                 try cg.addInst(.{
                     .tag = .uav_ref,
@@ -819,6 +813,27 @@ fn emitWValue(cg: *CodeGen, value: WValue) InnerError!void {
             try cg.emitWValue(cg.bottom_stack_value);
             _ = try cg.offsetPointer(.stack, stack_offset.value);
         },
+    }
+}
+
+/// The function refers to this value by an address of type `orig_ptr_ty`, or `.none`.
+pub fn useUav(cg: *CodeGen, val: InternPool.Index, orig_ptr_ty: InternPool.Index) error{OutOfMemory}!void {
+    const zcu = cg.zcu;
+    const gop = try cg.mir_uavs.getOrPut(cg.gpa, val);
+    const this_align: Alignment = a: {
+        if (orig_ptr_ty == .none) break :a .none;
+        const ptr_type = zcu.intern_pool.indexToKey(orig_ptr_ty).ptr_type;
+        const this_align = ptr_type.flags.alignment;
+        if (this_align == .none) break :a .none;
+        const abi_align = Type.fromInterned(ptr_type.child).abiAlignment(zcu);
+        if (this_align.compare(.lte, abi_align)) break :a .none;
+        break :a this_align;
+    };
+    if (!gop.found_existing or
+        gop.value_ptr.* == .none or
+        (this_align != .none and this_align.compare(.gt, gop.value_ptr.*)))
+    {
+        gop.value_ptr.* = this_align;
     }
 }
 
@@ -929,6 +944,22 @@ pub fn generate(
     defer code_gen.deinit();
 
     try code_gen.mir_func_tys.putNoClobber(gpa, fn_ty.toIntern(), {});
+
+    if (Zcu.have_optimizer) if (try @import("opt.sig").generate(&code_gen, pt, &cg)) {
+        try code_gen.mir_extra.shrinkToLen(gpa);
+        try code_gen.mir_locals.shrinkToLen(gpa);
+        return .{
+            .instructions = code_gen.mir_instructions.toOwnedSlice(),
+            .extra = code_gen.mir_extra.toOwnedSliceAssert(),
+            .locals = code_gen.mir_locals.toOwnedSliceAssert(),
+            // The code has its own.
+            .prologue = .none,
+            .uavs = code_gen.mir_uavs.move(),
+            .indirect_function_set = code_gen.mir_indirect_function_set.move(),
+            .func_tys = code_gen.mir_func_tys.move(),
+            .error_name_table_ref_count = code_gen.error_name_table_ref_count,
+        };
+    };
 
     return generateInner(&code_gen, any_returns) catch |err| switch (err) {
         error.AlreadyReported,
@@ -1226,7 +1257,7 @@ fn emitMemoryCopy(cg: *CodeGen, dst: WValue, src: WValue, len: WValue) !void {
         //
         // So explicitly avoid using `memory.copy` in the `len == 0` case. Lovely design.
         try cg.emitWValue(len);
-        try cg.addTag(.i32_eqz);
+        try cg.addTag(if (cg.ptr_size == .wasm64) .i64_eqz else .i32_eqz);
         try cg.addLabel(.br_if, 0);
     }
 
@@ -1272,7 +1303,7 @@ fn ptrSize(cg: *const CodeGen) u16 {
 
 /// For a given `Type`, will return true when the type will be passed
 /// by reference, rather than by value
-fn isByRef(ty: Type, zcu: *const Zcu, target: *const std.Target) bool {
+pub fn isByRef(ty: Type, zcu: *const Zcu, target: *const std.Target) bool {
     switch (ty.zigTypeTag(zcu)) {
         .type,
         .comptime_int,
@@ -2084,7 +2115,7 @@ fn airRetLoad(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
 }
 
 fn airCall(cg: *CodeGen, inst: Air.Inst.Index, modifier: std.lang.CallModifier) InnerError!void {
-    if (modifier == .always_tail) return cg.fail("TODO implement tail calls for wasm", .{});
+    if (modifier == .always_tail) return cg.fail("this tail call needs optimization (ReleaseFast or ReleaseSmall) and arguments that are not in the memory of the calling function", .{});
     const call = cg.air.unwrapCall(inst);
     const args = call.args;
     const ty = cg.typeOf(call.callee);
@@ -2129,10 +2160,7 @@ fn airCall(cg: *CodeGen, inst: Air.Inst.Index, modifier: std.lang.CallModifier) 
             const arg_ty = cg.typeOf(arg);
             if (!arg_ty.hasRuntimeBits(zcu)) continue;
 
-            const arg_size = std.math.cast(u32, arg_ty.abiSize(zcu)) orelse {
-                return cg.fail("argument type {f} too large for wasm varargs buffer", .{arg_ty.fmt(zcu)});
-            };
-            const arg_align = arg_ty.abiAlignment(zcu);
+            const arg_size, const arg_align = try cg.variableArg(arg_ty);
 
             varargs_align = varargs_align.max(arg_align);
             varargs_size = @intCast(arg_align.forward(varargs_size));
@@ -2149,13 +2177,14 @@ fn airCall(cg: *CodeGen, inst: Air.Inst.Index, modifier: std.lang.CallModifier) 
             if (!arg_ty.hasRuntimeBits(zcu)) continue;
 
             const arg_val = try cg.resolveInst(arg);
-            const arg_size = std.math.cast(u32, arg_ty.abiSize(zcu)) orelse {
-                return cg.fail("argument type {f} too large for wasm varargs buffer", .{arg_ty.fmt(zcu)});
-            };
-            const arg_align = arg_ty.abiAlignment(zcu);
+            const arg_size, const arg_align = try cg.variableArg(arg_ty);
 
             offset = @intCast(arg_align.forward(offset));
-            try cg.store(buffer, arg_val, arg_ty, .{ .offset = offset });
+            if (abi.classifyType(arg_ty, zcu, cg.target) == .indirect) {
+                const copy = try cg.allocStack(arg_ty);
+                try cg.store(copy, arg_val, arg_ty, .{});
+                try cg.store(buffer, copy, .usize, .{ .offset = offset });
+            } else try cg.store(buffer, arg_val, arg_ty, .{ .offset = offset });
             offset += arg_size;
         }
 
@@ -2261,6 +2290,20 @@ fn airVaCopy(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
     return cg.finishAir(inst, result, &.{ty_op.operand});
 }
 
+/// The size and alignment of an argument without a name in memory. As in C, a structure is there as
+/// its address, and nothing takes less than 4 bytes.
+fn variableArg(cg: *CodeGen, ty: Type) !struct { u32, Alignment } {
+    const zcu = cg.zcu;
+    if (abi.classifyType(ty, zcu, cg.target) == .indirect) {
+        const size: u32 = @divExact(cg.target.ptrBitWidth(), 8);
+        return .{ size, .fromByteUnits(size) };
+    }
+    const size = std.math.cast(u32, ty.abiSize(zcu)) orelse {
+        return cg.fail("argument type {f} too large for wasm varargs buffer", .{ty.fmt(zcu)});
+    };
+    return .{ std.mem.alignForward(u32, size, 4), ty.abiAlignment(zcu).max(.@"4") };
+}
+
 fn airVaArg(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
     const zcu = cg.zcu;
     const ty_op = cg.air.instructions.items(.data)[@backingInt(inst)].ty_op;
@@ -2275,8 +2318,8 @@ fn airVaArg(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
     const is_f32_va_arg = ty.toIntern() == .f32_type;
     const load_ty: Type = if (is_f32_va_arg) Type.f64 else ty;
 
-    const abi_size: u32 = @intCast(load_ty.abiSize(zcu));
-    const abi_align: u32 = @intCast(load_ty.abiAlignment(zcu).toByteUnits().?);
+    const abi_size, const alignment = try cg.variableArg(load_ty);
+    const abi_align: u32 = @intCast(alignment.toByteUnits().?);
 
     var arg_ptr = try cg.allocLocal(.usize);
     defer arg_ptr.free(cg);
@@ -2323,6 +2366,12 @@ fn airVaArg(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
         const result_local = try cg.allocLocal(Type.f32);
         try cg.addLocal(.local_set, result_local.local);
         break :result result_local;
+    } else if (abi.classifyType(ty, zcu, cg.target) == .indirect) result: {
+        var place = try cg.allocLocal(.usize);
+        defer place.free(cg);
+        _ = try cg.load(arg_ptr, .usize, .{});
+        try cg.addLocal(.local_set, place.local);
+        break :result try cg.load(place, ty, .{});
     } else try cg.load(arg_ptr, ty, .{});
 
     return cg.finishAir(inst, result, &.{ty_op.operand});
@@ -7388,7 +7437,11 @@ fn airErrorName(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
     // Lowers to a i32.const or i64.const with the error table memory address.
     cg.error_name_table_ref_count += 1;
     try cg.addTag(.error_name_table_ref);
-    try cg.emitScaledPointerOffset(operand, abi_size, .add);
+    if (cg.ptr_size == .wasm64) {
+        try cg.emitWValue(operand);
+        try cg.addTag(.i64_extend_i32_u);
+        try cg.emitScaledPointerOffset(.stack, abi_size, .add);
+    } else try cg.emitScaledPointerOffset(operand, abi_size, .add);
 
     return cg.finishAir(inst, .stack, &.{un_op});
 }
@@ -7566,7 +7619,8 @@ fn airTagName(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
     try cg.addInst(.{ .tag = .enum_tag_name_table_ref, .data = .{ .ip_index = enum_ty.toIntern() } });
     try cg.emitWValue(operand);
     try cg.addInst(.{ .tag = .call_tag_index, .data = .{ .ip_index = enum_ty.toIntern() } });
-    try cg.emitScaledPointerOffset(.stack, 8, .add);
+    if (cg.ptr_size == .wasm64) try cg.addTag(.i64_extend_i32_u);
+    try cg.emitScaledPointerOffset(.stack, Type.slice_const_u8_sentinel_0.abiSize(cg.zcu), .add);
 
     return cg.finishAir(inst, .stack, &.{un_op});
 }
@@ -8020,14 +8074,22 @@ fn airFrameAddress(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
 fn airRuntimeNavPtr(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
     const ty_nav = cg.air.instructions.items(.data)[@backingInt(inst)].ty_nav;
     const mod = cg.zcu.navFileScope(cg.owner_nav).mod.?;
-    if (mod.single_threaded) {
+    const config = &cg.zcu.comp.config;
+    // Without atomics and bulk memory there is no second thread, whatever the module allows.
+    const can_thread = !mod.single_threaded and
+        mod.resolved_target.result.cpu.hasAll(.wasm, &.{ .atomics, .bulk_memory });
+    const is_obj = config.output_mode == .Obj or
+        (config.output_mode == .Lib and config.link_mode == .static);
+    // An object does not know what it becomes a part of.
+    if (!can_thread or (!config.shared_memory and !is_obj)) {
         const result: WValue = .{ .nav_ref = .{
             .nav_index = ty_nav.nav,
             .offset = 0,
         } };
         return cg.finishAir(inst, result, &.{});
     }
-    return cg.fail("TODO: thread-local variables", .{});
+    try cg.addInst(.{ .tag = .nav_tls_addr, .data = .{ .nav_index = ty_nav.nav } });
+    return cg.finishAir(inst, .stack, &.{});
 }
 
 fn airAsm(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {

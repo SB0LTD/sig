@@ -22,7 +22,6 @@ const qnan_f128: f128 = math.nan(f128);
 const snan_f128: f128 = math.snan(f128);
 
 test "nan memory equality" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_c) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 

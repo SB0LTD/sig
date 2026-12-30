@@ -26,10 +26,8 @@ const runner_threaded_io: Io = Io.Threaded.global_single_threaded.io();
 /// the test runner will communicate with the build runner via `std.sig.Server`.
 const need_simple = switch (builtin.zig_backend) {
     .stage2_aarch64 => builtin.os.tag == .sb0,
-    .stage2_loongarch,
-    .stage2_powerpc,
-    .stage2_riscv64,
-    => true,
+    .stage2_bpf => true,
+    .stage2_loongarch => builtin.cpu.arch == .loongarch32,
     else => false,
 };
 
@@ -65,7 +63,8 @@ pub fn main(init: std.process.Init.Minimal) void {
 
     if (builtin.fuzz) {
         const cache_dir = opt_cache_dir orelse @panic("missing --cache-dir=[path] argument");
-        fuzz_abi.fuzzer_init(.fromSlice(cache_dir));
+        const points = builtin.fuzz_points;
+        fuzz_abi.fuzzer_init(.fromSlice(cache_dir), points.ptr, points.len);
     }
 
     if (listen) {

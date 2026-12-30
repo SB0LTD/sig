@@ -31,10 +31,12 @@ extra_index: u32 = 0,
 
 pub fn isAbs(symbol: Symbol, elf_file: *Elf) bool {
     const file_ptr = symbol.file(elf_file).?;
-    if (file_ptr == .shared_object) return symbol.elfSym(elf_file).shndx == elf.SHN_ABS;
+    // An absolute symbol of a shared library can stand for one of another library: libc of illumos has
+    // `dl_iterate_phdr` as an absolute zero with the note that the dynamic linker has the function.
+    if (file_ptr == .shared_object) return false;
     return !symbol.flags.import and symbol.atom(elf_file) == null and
         symbol.mergeSubsection(elf_file) == null and symbol.outputShndx(elf_file) == null and
-        file_ptr != .linker_defined;
+        (file_ptr != .linker_defined or symbol.flags.is_absolute);
 }
 
 pub fn outputShndx(symbol: Symbol, elf_file: *Elf) ?u32 {
@@ -194,7 +196,7 @@ pub fn gotPltAddress(symbol: Symbol, elf_file: *Elf) i64 {
     if (!symbol.flags.has_plt) return 0;
     const extras = symbol.extra(elf_file);
     const shdr = elf_file.sections.items(.shdr)[elf_file.section_indexes.got_plt.?];
-    return @intCast(shdr.addr + extras.plt * 8 + GotPltSection.preamble_size);
+    return @intCast(shdr.addr + extras.plt * elf_file.ptrWidthBytes() + GotPltSection.preambleSize(elf_file));
 }
 
 pub fn copyRelAddress(symbol: Symbol, elf_file: *Elf) i64 {
@@ -236,6 +238,7 @@ pub fn dsoAlignment(symbol: Symbol, elf_file: *Elf) !u64 {
     assert(file_ptr == .shared_object);
     const shared_object = file_ptr.shared_object;
     const esym = symbol.elfSym(elf_file);
+    if (esym.shndx >= shared_object.parsed.sections.len) return 16; // in another library
     const shdr = shared_object.parsed.sections[esym.shndx];
     const alignment = @max(1, shdr.addralign);
     return if (esym.value == 0)
@@ -295,7 +298,8 @@ pub fn setOutputSym(symbol: Symbol, elf_file: *Elf, out: *elf.Elf64.Sym) void {
         if (elf_file.base.isRelocatable() and esym.shndx == elf.SHN_COMMON) break :blk elf.SHN_COMMON;
         if (symbol.mergeSubsection(elf_file)) |msub| break :blk @intCast(msub.mergeSection(elf_file).output_section_index);
         if (symbol.atom(elf_file) == null and file_ptr != .linker_defined) break :blk elf.SHN_ABS;
-        break :blk @intCast(symbol.outputShndx(elf_file) orelse elf.SHN_UNDEF);
+        break :blk @intCast(symbol.outputShndx(elf_file) orelse
+            if (symbol.flags.is_absolute) @as(u32, elf.SHN_ABS) else elf.SHN_UNDEF);
     };
     const st_value = blk: {
         if (symbol.flags.has_copy_rel) break :blk symbol.address(.{}, elf_file);
@@ -336,9 +340,10 @@ const Format = struct {
             @backingInt(elf.VER_NDX.LOCAL), @backingInt(elf.VER_NDX.GLOBAL) => {},
             else => {
                 const file_ptr = symbol.file(elf_file).?;
-                assert(file_ptr == .shared_object);
-                const shared_object = file_ptr.shared_object;
-                try writer.print("@{s}", .{shared_object.versionString(symbol.version_index)});
+                switch (file_ptr) {
+                    .shared_object => |so| try writer.print("@{s}", .{so.versionString(symbol.version_index)}),
+                    else => try writer.print("@{d}", .{symbol.version_index.VERSION}),
+                }
             },
         }
     }
@@ -436,6 +441,12 @@ pub const Flags = bitpack struct {
 
     /// Whether the symbol is a merge subsection.
     merge_subsection: bool = false,
+
+    /// Whether the linker script gives the symbol a value that is not an address of the image.
+    is_absolute: bool = false,
+
+    /// Whether the code of the symbol was replaced by an identical copy.
+    folded: bool = false,
 
     /// ZigObject specific flags
     /// Whether the symbol has a trampoline.

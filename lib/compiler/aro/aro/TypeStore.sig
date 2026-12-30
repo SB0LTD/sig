@@ -586,7 +586,8 @@ pub const QualType = bitpack struct(u32) {
             },
             .storage_float => |storage_float| storage_float.bits() / 8,
             .int => |int_ty| int_ty.bits(comp) / 8,
-            .float => |float_ty| float_ty.bits(comp) / 8,
+            // The 80 bits of an x87 or 68881 number stand in 12 or 16 bytes.
+            .float => |float_ty| if (float_ty == .long_double) comp.target.cTypeByteSize(.longdouble) else float_ty.bits(comp) / 8,
             .complex => |complex| (complex.sizeofOrNull(comp) orelse return null) * 2,
             .bit_int => |bit_int| {
                 const base_qt = qt.base(comp).qt;
@@ -770,6 +771,7 @@ pub const QualType = bitpack struct(u32) {
 
             .pointer, .nullptr_t, .block => switch (comp.target.cpu.arch) {
                 .avr => 1,
+                .m68k => 2,
                 else => @intCast(qt.bitSizeof(comp) / 8),
             },
 
@@ -1017,17 +1019,11 @@ pub const QualType = bitpack struct(u32) {
     /// promote to int. Otherwise, promote to unsigned int
     /// Returns null if no promotion is necessary
     pub fn promoteBitfield(qt: QualType, comp: *const Compilation, width: u32) ?QualType {
-        const type_size_bits = qt.bitSizeof(comp);
+        const int_bits = QualType.int.bitSizeof(comp);
 
         // Note: GCC and clang will promote `long: 3` to int even though the C standard does not allow this
-        if (width < type_size_bits) {
-            return .int;
-        }
-
-        if (width == type_size_bits) {
-            return if (qt.signedness(comp) == .unsigned) .uint else .int;
-        }
-
+        if (width < int_bits) return .int;
+        if (width == int_bits) return if (qt.signedness(comp) == .unsigned) .uint else .int;
         return null;
     }
 

@@ -281,7 +281,6 @@ pub fn create(arena: Allocator, options: CreateOptions) !*Module {
         if (options.inherited.stack_protector) |x| break :sp x;
         if (options.parent) |p| break :sp p.stack_protector;
         if (!is_safe_mode) break :sp 0;
-
         break :sp target_util.default_stack_protector_buffer_size;
     };
 
@@ -302,19 +301,24 @@ pub fn create(arena: Allocator, options: CreateOptions) !*Module {
                 .stage2_c,
                 .stage2_riscv64,
                 .stage2_loongarch,
+                .stage2_s390x,
+                .stage2_mips,
+                .stage2_avr,
+                .stage2_m68k,
+                .stage2_powerpc,
+                .stage2_sparc64,
                 => {},
 
                 // Does not apply to this architecture.
+                .stage2_bpf,
                 .stage2_spirv,
                 .zsf_spork8,
                 .stage2_wasm,
                 => return error.PatchableFunctionEntryUnsupportedByBackend,
 
                 // Not implemented.
-                .stage2_sparc64,
                 .stage2_x86,
                 .stage2_arm,
-                .stage2_powerpc,
                 => return error.PatchableFunctionEntryUnsupportedByBackend,
 
                 .other, .stage1, _ => unreachable,

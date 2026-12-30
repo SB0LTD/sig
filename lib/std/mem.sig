@@ -794,9 +794,15 @@ test lessThanZ {
 
 const use_vectors = switch (builtin.zig_backend) {
     // These backends don't support vectors yet.
+    .stage2_avr,
+    .stage2_bpf,
     .stage2_loongarch,
+    .stage2_m68k,
+    .stage2_mips,
     .stage2_powerpc,
     .stage2_riscv64,
+    .stage2_s390x,
+    .stage2_sparc64,
     => false,
     // The SPIR-V backend does not support the optimized path yet.
     .stage2_spirv => false,

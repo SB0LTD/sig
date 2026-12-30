@@ -1357,7 +1357,7 @@ pub const CompilerBackend = enum(u64) {
     /// riscv64 backend.
     stage2_riscv64 = 9,
     /// The reference implementation self-hosted compiler of Sig, using the
-    /// sparc64 backend.
+    /// sparc64 backend, which is also that for SPARC of 32 bits.
     stage2_sparc64 = 10,
     /// The reference implementation self-hosted compiler of Sig, using the
     /// spirv backend.
@@ -1371,6 +1371,21 @@ pub const CompilerBackend = enum(u64) {
     /// The Zig Software Foundation self-hosted implementation of Zig. Backend
     /// originally contributed by Ben Anderman in 2026.
     zsf_spork8 = 14,
+    /// The reference implementation self-hosted compiler of Sig, using the
+    /// BPF backend (Solana programs).
+    stage2_bpf = 15,
+    /// The reference implementation self-hosted compiler of Sig, using the
+    /// s390x backend.
+    stage2_s390x = 16,
+    /// The reference implementation self-hosted compiler of Sig, using the
+    /// MIPS backend, for 32 and 64 bits.
+    stage2_mips = 17,
+    /// The reference implementation self-hosted compiler of Sig, using the
+    /// AVR backend.
+    stage2_avr = 18,
+    /// The reference implementation self-hosted compiler of Sig, using the
+    /// M68k backend.
+    stage2_m68k = 19,
 
     _,
 };
@@ -1400,10 +1415,10 @@ pub const panic: type = p: {
         break :p root.panic;
     }
     break :p switch (builtin.zig_backend) {
-        .stage2_loongarch,
-        .stage2_powerpc,
-        .stage2_riscv64,
-        => std.debug.simple_panic,
+        .stage2_loongarch => {
+            if (builtin.cpu.arch == .loongarch32) break :p std.debug.simple_panic;
+            break :p std.debug.FullPanic(std.debug.defaultPanic);
+        },
         .stage2_spirv => std.debug.no_panic,
         .stage2_llvm => {
             if (builtin.cpu.arch.isSpirv()) break :p std.debug.no_panic;

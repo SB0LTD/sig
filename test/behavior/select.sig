@@ -4,9 +4,7 @@ const mem = std.mem;
 const expect = std.testing.expect;
 
 test "@select vectors" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try comptime selectVectors();
@@ -55,9 +53,7 @@ fn testSelectVectors(comptime T: type) !void {
 }
 
 test "@select arrays" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try comptime selectArrays();
@@ -92,7 +88,6 @@ fn testSelectArrays(comptime T: type) !void {
 }
 
 test "@select compare result (f16, f32, f64)" {
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     const S = struct {
         fn doTheTest() !void {
@@ -108,7 +103,6 @@ test "@select compare result (f16, f32, f64)" {
 
 test "@select compare result (f80, f128)" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest; // SPIR-V does not have f80 or f128.
-    if (builtin.sig_backend == .stage2_riscv64) return error.SkipZigTest;
 
     const S = struct {
         fn doTheTest() !void {

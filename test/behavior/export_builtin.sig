@@ -3,7 +3,6 @@ const std = @import("std");
 const expect = std.testing.expect;
 
 test "exporting enum value" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -17,7 +16,6 @@ test "exporting enum value" {
 }
 
 test "exporting using namespace access" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -33,7 +31,6 @@ test "exporting using namespace access" {
 }
 
 test "exporting comptime-known value" {
-    if (builtin.sig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_c) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 

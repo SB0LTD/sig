@@ -258,6 +258,74 @@ pub const SystemDefinesMode = enum {
     include_system_defines,
 };
 
+/// Those that both sizes of PowerPC have.
+fn powerpcMacros(w: *Io.Writer, target: anytype) !void {
+    const cpu = &target.cpu;
+    if (cpu.arch.endian() == .big) {
+        try w.writeAll("#define _BIG_ENDIAN 1\n");
+    } else {
+        try w.writeAll("#define _LITTLE_ENDIAN 1\n");
+    }
+    if (target.abi.float() == .soft or !cpu.has(.powerpc, .fpu)) {
+        try w.writeAll("#define _SOFT_FLOAT 1\n");
+        try w.writeAll("#define __NO_FPRS__ 1\n");
+    }
+    if (target.cTypeBitSize(.longdouble) == 128) {
+        try w.writeAll("#define __LONG_DOUBLE_128__ 1\n");
+        try w.writeAll("#define __LONGDOUBLE128 1\n");
+    }
+    if (cpu.has(.powerpc, .fsqrt)) try w.writeAll("#define _ARCH_PPCSQ 1\n");
+    if (cpu.has(.powerpc, .fres)) try w.writeAll("#define _ARCH_PPCGR 1\n");
+    if (cpu.has(.powerpc, .fcpsgn)) try w.writeAll("#define _ARCH_PWR5X 1\n");
+    if (cpu.has(.powerpc, .fprnd)) try w.writeAll("#define _ARCH_PWR5 1\n");
+    if (cpu.has(.powerpc, .cmpb)) try w.writeAll("#define _ARCH_PWR6 1\n");
+    if (cpu.has(.powerpc, .popcntd)) try w.writeAll("#define _ARCH_PWR7 1\n");
+    if (cpu.has(.powerpc, .direct_move)) try w.writeAll("#define _ARCH_PWR8 1\n");
+    if (cpu.has(.powerpc, .isa_v30_instructions)) try w.writeAll("#define _ARCH_PWR9 1\n");
+    if (cpu.has(.powerpc, .isa_v31_instructions)) try w.writeAll("#define _ARCH_PWR10 1\n");
+}
+
+/// The device by the name its headers know, and what it has.
+fn avrMacros(w: *Io.Writer, cpu: *const std.Target.Cpu) !void {
+    const has = std.Target.avr.featureSetHas;
+    const set = cpu.features;
+    const name = cpu.model.name;
+    if (std.mem.startsWith(u8, name, "at")) {
+        // ATmega328P, ATtiny85, ATxmega128A1, AT90CAN128
+        try w.writeAll("#define __AVR_AT");
+        var rest = name[2..];
+        for ([_][]const u8{ "mega", "tiny", "xmega" }) |x| if (std.mem.startsWith(u8, rest, x)) {
+            try w.writeAll(x);
+            rest = rest[x.len..];
+            break;
+        };
+        for (rest) |c| try w.writeByte(std.ascii.toUpper(c));
+        try w.writeAll("__ 1\n");
+        try w.print("#define __AVR_DEVICE_NAME__ {s}\n", .{name});
+    }
+    const F = std.Target.avr.Feature;
+    const arch: u32 = for ([_]struct { F, u32 }{
+        .{ .avrtiny, 100 }, .{ .xmega, 106 }, .{ .xmega4, 104 }, .{ .xmega2, 102 },
+        .{ .xmega3, 103 },  .{ .avr6, 6 },    .{ .avr51, 51 },   .{ .avr5, 5 },
+        .{ .avr4, 4 },      .{ .avr35, 35 },  .{ .avr31, 31 },   .{ .avr3, 3 },
+        .{ .avr25, 25 },    .{ .avr2, 2 },
+    }) |x| {
+        if (has(set, x[0])) break x[1];
+    } else 1;
+    try w.print("#define __AVR_ARCH__ {d}\n", .{arch});
+    if (arch > 100) try w.writeAll("#define __AVR_XMEGA__ 1\n");
+    if (arch == 100) try w.writeAll("#define __AVR_TINY__ 1\n");
+    if (has(set, .mul)) try w.writeAll("#define __AVR_ENHANCED__ 1\n#define __AVR_HAVE_MUL__ 1\n");
+    if (has(set, .movw)) try w.writeAll("#define __AVR_HAVE_MOVW__ 1\n");
+    if (has(set, .lpmx)) try w.writeAll("#define __AVR_HAVE_LPMX__ 1\n");
+    if (has(set, .elpm)) try w.writeAll("#define __AVR_HAVE_ELPM__ 1\n#define __AVR_HAVE_RAMPZ__ 1\n");
+    if (has(set, .elpmx)) try w.writeAll("#define __AVR_HAVE_ELPMX__ 1\n");
+    if (has(set, .jmpcall)) try w.writeAll("#define __AVR_MEGA__ 1\n#define __AVR_HAVE_JMP_CALL__ 1\n");
+    if (has(set, .eijmpcall)) try w.writeAll("#define __AVR_HAVE_EIJMP_EICALL__ 1\n#define __AVR_3_BYTE_PC__ 1\n") else try w.writeAll("#define __AVR_2_BYTE_PC__ 1\n");
+    const byte_stack = has(set, .smallstack);
+    try w.writeAll(if (byte_stack) "#define __AVR_HAVE_8BIT_SP__ 1\n" else "#define __AVR_HAVE_16BIT_SP__ 1\n");
+    try w.print("#define __AVR_SFR_OFFSET__ 0x{s}\n", .{if (arch >= 100) "0" else "20"});
+}
 fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
     const define = struct {
         fn define(_w: *Io.Writer, name: []const u8) !void {
@@ -814,6 +882,8 @@ fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
                 const spfpset: u8 = if (target.defaultMipsFpMode() == .fpxx) 16 else 32;
                 try w.print("#define _MIPS_SPFPSET {d}\n", .{spfpset});
             }
+            try define(w, if (target.abi.float() == .soft) "__mips_soft_float" else "__mips_hard_float");
+            if (target.mipsAbi() != .o32 or comp.code_gen_options.pic_level != .none) try define(w, "__mips_abicalls");
             if (target.cpu.has(.mips, .nan2008)) try define(w, "__mips_nan2008");
             if (target.cpu.has(.mips, .abs2008)) try define(w, "__mips_abs2008");
             if (target.cpu.has(.mips, .dspr3)) {
@@ -843,7 +913,11 @@ fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
             try define(w, "__ppc__");
             try define(w, "__PPC__");
             try define(w, "_ARCH_PPC");
-            try w.print("#define _CALL_ELF {d}\n", .{target.ppcElfVersion()});
+            try define(w, "__powerpc");
+            try define(w, "__PPC");
+            // The convention of System V; `_CALL_ELF` is for 64 bits.
+            try define(w, "_CALL_SYSV");
+            try powerpcMacros(w, target);
         },
         .powerpc64,
         .powerpc64le,
@@ -859,6 +933,8 @@ fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
             try define(w, "_ARCH_PPC");
             try define(w, "_ARCH_PPC64");
             try w.print("#define _CALL_ELF {d}\n", .{target.ppcElfVersion()});
+            try define(w, "_CALL_LINUX");
+            try powerpcMacros(w, target);
         },
         .sparc64 => {
             try defineStd(w, "sparc", is_gnu);
@@ -869,11 +945,18 @@ fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
                 try define(w, "__sparc_v9__");
                 try define(w, "__sparcv9__");
             }
+            if (target.cTypeBitSize(.longdouble) == 128) {
+                try w.writeAll("#define __LONG_DOUBLE_128__ 1\n");
+            }
         },
         .sparc => {
             try defineStd(w, "sparc", is_gnu);
             if (target.os.tag == .illumos) {
                 try define(w, "__sparcv8");
+            }
+            try define(w, if (target.cpu.has(.sparc, .v9)) "__sparc_v9__" else "__sparc_v8__");
+            if (target.cTypeBitSize(.longdouble) == 128) {
+                try w.writeAll("#define __LONG_DOUBLE_128__ 1\n");
             }
         },
         .arm, .armeb, .thumb, .thumbeb => |arch| {
@@ -1180,6 +1263,25 @@ fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
             try w.print("#define __ARM_SIZEOF_MINIMAL_ENUM {d}\n", .{min_enum_size});
             try w.print("#define __ARM_SIZEOF_WCHAR_T {d}\n", .{comp.type_store.wchar.sizeof(comp)});
         },
+        .m68k => {
+            try define(w, "__m68k__");
+            try defineStd(w, "mc68000", is_gnu);
+            const has = std.Target.m68k.featureSetHas;
+            const set = target.cpu.features;
+            inline for (.{ .{ .isa_68060, "mc68060" }, .{ .isa_68040, "mc68040" }, .{ .isa_68030, "mc68030" }, .{ .isa_68020, "mc68020" }, .{ .isa_68010, "mc68010" } }) |x| {
+                if (has(set, x[0])) {
+                    try defineStd(w, x[1], is_gnu);
+                    break;
+                }
+            }
+            if (has(set, .isa_68881) or has(set, .isa_68882)) try define(w, "__HAVE_68881__");
+        },
+        .avr => {
+            if (is_gnu) try define(w, "AVR");
+            try define(w, "__AVR");
+            try define(w, "__AVR__");
+            try avrMacros(w, &target.cpu);
+        },
         .msp430 => {
             try define(w, "MSP430");
             try define(w, "__MSP430__");
@@ -1203,10 +1305,39 @@ fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
                 try w.print("#define __wasm_{s}__ 1\n", .{feature.name});
             }
         },
+        .loongarch32, .loongarch64 => {
+            try define(w, "__loongarch__");
+            try w.print("#define __loongarch_grlen {d}\n", .{ptr_width});
+            if (target.cpu.arch == .loongarch64) {
+                try define(w, "__loongarch64");
+                try define(w, "__loongarch_lp64");
+                try w.writeAll("#define __loongarch_arch \"la64v1.0\"\n#define __loongarch_tune \"loongarch64\"\n");
+            }
+            // By the convention for calls, as Clang.
+            const width: u8 = switch (target.abi.float()) {
+                .soft => 0,
+                .hard32 => 32,
+                .hard => if (target.cpu.has(.loongarch, .d)) 64 else if (target.cpu.has(.loongarch, .f)) 32 else 0,
+            };
+            try w.print("#define __loongarch_frlen {d}\n", .{width});
+            try define(w, if (width == 0) "__loongarch_soft_float" else "__loongarch_hard_float");
+            if (width == 64) try define(w, "__loongarch_double_float") else if (width == 32) try define(w, "__loongarch_single_float");
+            const lasx = target.cpu.has(.loongarch, .lasx);
+            const lsx = lasx or target.cpu.has(.loongarch, .lsx);
+            if (lsx) try define(w, "__loongarch_sx");
+            if (lasx) try define(w, "__loongarch_asx");
+            if (lsx) try w.print("#define __loongarch_simd_width {d}\n", .{@as(u16, if (lasx) 256 else 128)});
+        },
         .s390x => {
             try define(w, "__s390__");
             try define(w, "__s390x__");
             try define(w, "__zarch__");
+            // By what the compiler may use, as others do.
+            const arch: u8 = if (target.cpu.has(.s390x, .minste3)) 13 else if (target.cpu.has(.s390x, .vx)) 11 else if (target.cpu.has(.s390x, .te)) 10 else if (target.cpu.has(.s390x, .distops)) 9 else 8;
+            try w.print("#define __ARCH__ {d}\n", .{arch});
+            if (target.cTypeBitSize(.longdouble) == 128) {
+                try w.writeAll("#define __LONG_DOUBLE_128__ 1\n");
+            }
 
             if (target.cpu.has(.s390x, .te)) {
                 try define(w, "__HTM__");
@@ -1278,6 +1409,13 @@ fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
         .elf => try define(w, "__ELF__"),
         .macho => try define(w, "__MACH__"),
         else => {},
+    }
+    // What stands before the name of a C function in assembly.
+    const underscore = target.ofmt == .macho or (target.ofmt == .coff and target.cpu.arch == .x86);
+    try w.writeAll(if (underscore) "#define __USER_LABEL_PREFIX__ _\n" else "#define __USER_LABEL_PREFIX__\n");
+    switch (target.cpu.arch) {
+        .m68k, .avr, .wasm32, .wasm64 => {},
+        else => try w.writeAll("#define __REGISTER_PREFIX__\n"),
     }
 
     if (target.os.tag.isDarwin()) {

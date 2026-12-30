@@ -37,6 +37,8 @@ pub const DynamicSection = struct {
         if (elf_file.z_now) {
             flags |= elf.DF_BIND_NOW;
         }
+        if (elf_file.z_origin) flags |= elf.DF_ORIGIN;
+        if (elf_file.opts.bind_globals_locally and elf_file.isEffectivelyDynLib()) flags |= elf.DF_SYMBOLIC;
         for (elf_file.got.entries.items) |entry| switch (entry.tag) {
             .gottp => {
                 flags |= elf.DF_STATIC_TLS;
@@ -60,9 +62,8 @@ pub const DynamicSection = struct {
         if (elf_file.base.isExe() and comp.config.pie) {
             flags_1 |= elf.DF_1_PIE;
         }
-        // if (elf_file.z_nodlopen) {
-        //     flags_1 |= elf.DF_1_NOOPEN;
-        // }
+        if (elf_file.z_nodelete) flags_1 |= elf.DF_1_NODELETE;
+        if (elf_file.z_origin) flags_1 |= elf.DF_1_ORIGIN;
         return if (flags_1 > 0) flags_1 else null;
     }
 
@@ -79,7 +80,7 @@ pub const DynamicSection = struct {
         if (elf_file.section_indexes.rela_dyn != null) nentries += 3; // RELA
         if (elf_file.section_indexes.rela_plt != null) nentries += 3; // JMPREL
         if (elf_file.section_indexes.got_plt != null) nentries += 1; // PLTGOT
-        nentries += 1; // HASH
+        if (elf_file.section_indexes.hash != null) nentries += 1; // HASH
         if (elf_file.section_indexes.gnu_hash != null) nentries += 1; // GNU_HASH
         if (elf_file.has_text_reloc) nentries += 1; // TEXTREL
         nentries += 1; // SYMTAB
@@ -88,148 +89,157 @@ pub const DynamicSection = struct {
         nentries += 1; // STRSZ
         if (elf_file.section_indexes.versym != null) nentries += 1; // VERSYM
         if (elf_file.section_indexes.verneed != null) nentries += 2; // VERNEED
+        if (elf_file.section_indexes.verdef != null) nentries += 2; // VERDEF
         if (dt.getFlags(elf_file) != null) nentries += 1; // FLAGS
         if (dt.getFlags1(elf_file) != null) nentries += 1; // FLAGS_1
         if (!elf_file.isEffectivelyDynLib()) nentries += 1; // DEBUG
         nentries += 1; // NULL
-        return nentries * @sizeOf(elf.Elf64.Dyn);
+        return nentries * class32.size(elf.Elf64.Dyn, elf_file.ptr_width == .p32);
     }
 
     pub fn write(dt: DynamicSection, elf_file: *Elf, writer: *std.Io.Writer) !void {
+        const small = elf_file.ptr_width == .p32;
         const shdrs = elf_file.sections.items(.shdr);
 
         // NEEDED
         for (dt.needed.items) |off| {
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .NEEDED }, .val = off }), .little);
+            try class32.write(elf.Elf64.Dyn, writer, .{ .tag = .{ .dt = .NEEDED }, .val = off }, small);
         }
 
         if (dt.soname) |off| {
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .SONAME }, .val = off }), .little);
+            try class32.write(elf.Elf64.Dyn, writer, .{ .tag = .{ .dt = .SONAME }, .val = off }, small);
         }
 
-        // RUNPATH
-        // TODO add option in Options to revert to old RPATH tag
+        // RUNPATH, or RPATH with `--disable-new-dtags`
         if (dt.rpath > 0) {
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .RUNPATH }, .val = dt.rpath }), .little);
+            const tag: elf.DT = if (elf_file.opts.new_dtags) .RUNPATH else .RPATH;
+            try class32.write(elf.Elf64.Dyn, writer, .{ .tag = .{ .dt = tag }, .val = dt.rpath }, small);
         }
 
         // INIT
         if (elf_file.sectionByName(".init")) |shndx| {
             const addr = shdrs[shndx].addr;
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .INIT }, .val = addr }), .little);
+            try class32.write(elf.Elf64.Dyn, writer, .{ .tag = .{ .dt = .INIT }, .val = addr }, small);
         }
 
         // FINI
         if (elf_file.sectionByName(".fini")) |shndx| {
             const addr = shdrs[shndx].addr;
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .FINI }, .val = addr }), .little);
+            try class32.write(elf.Elf64.Dyn, writer, .{ .tag = .{ .dt = .FINI }, .val = addr }, small);
         }
 
         // PREINIT_ARRAY
         if (elf_file.sectionByName(".preinit_array")) |shndx| {
             const shdr = shdrs[shndx];
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .PREINIT_ARRAY }, .val = shdr.addr }), .little);
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .PREINIT_ARRAYSZ }, .val = shdr.size }), .little);
+            try class32.write(elf.Elf64.Dyn, writer, .{ .tag = .{ .dt = .PREINIT_ARRAY }, .val = shdr.addr }, small);
+            try class32.write(elf.Elf64.Dyn, writer, .{ .tag = .{ .dt = .PREINIT_ARRAYSZ }, .val = shdr.size }, small);
         }
 
         // INIT_ARRAY
         if (elf_file.sectionByName(".init_array")) |shndx| {
             const shdr = shdrs[shndx];
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .INIT_ARRAY }, .val = shdr.addr }), .little);
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .INIT_ARRAYSZ }, .val = shdr.size }), .little);
+            try class32.write(elf.Elf64.Dyn, writer, .{ .tag = .{ .dt = .INIT_ARRAY }, .val = shdr.addr }, small);
+            try class32.write(elf.Elf64.Dyn, writer, .{ .tag = .{ .dt = .INIT_ARRAYSZ }, .val = shdr.size }, small);
         }
 
         // FINI_ARRAY
         if (elf_file.sectionByName(".fini_array")) |shndx| {
             const shdr = shdrs[shndx];
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .FINI_ARRAY }, .val = shdr.addr }), .little);
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .FINI_ARRAYSZ }, .val = shdr.size }), .little);
+            try class32.write(elf.Elf64.Dyn, writer, .{ .tag = .{ .dt = .FINI_ARRAY }, .val = shdr.addr }, small);
+            try class32.write(elf.Elf64.Dyn, writer, .{ .tag = .{ .dt = .FINI_ARRAYSZ }, .val = shdr.size }, small);
         }
 
         // RELA
         if (elf_file.section_indexes.rela_dyn) |shndx| {
             const shdr = shdrs[shndx];
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .RELA }, .val = shdr.addr }), .little);
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .RELASZ }, .val = shdr.size }), .little);
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .RELAENT }, .val = shdr.entsize }), .little);
+            const tags: [3]elf.DT = if (shdr.type == .REL) .{ .REL, .RELSZ, .RELENT } else .{ .RELA, .RELASZ, .RELAENT };
+            try class32.write(elf.Elf64.Dyn, writer, .{ .tag = .{ .dt = tags[0] }, .val = shdr.addr }, small);
+            try class32.write(elf.Elf64.Dyn, writer, .{ .tag = .{ .dt = tags[1] }, .val = shdr.size }, small);
+            try class32.write(elf.Elf64.Dyn, writer, .{ .tag = .{ .dt = tags[2] }, .val = shdr.entsize }, small);
         }
 
         // JMPREL
         if (elf_file.section_indexes.rela_plt) |shndx| {
             const shdr = shdrs[shndx];
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .JMPREL }, .val = shdr.addr }), .little);
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .PLTRELSZ }, .val = shdr.size }), .little);
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .PLTREL }, .val = elf.DT_RELA }), .little);
+            try class32.write(elf.Elf64.Dyn, writer, .{ .tag = .{ .dt = .JMPREL }, .val = shdr.addr }, small);
+            try class32.write(elf.Elf64.Dyn, writer, .{ .tag = .{ .dt = .PLTRELSZ }, .val = shdr.size }, small);
+            try class32.write(elf.Elf64.Dyn, writer, .{ .tag = .{ .dt = .PLTREL }, .val = if (shdr.type == .REL) elf.DT_REL else elf.DT_RELA }, small);
         }
 
         // PLTGOT
         if (elf_file.section_indexes.got_plt) |shndx| {
             const addr = shdrs[shndx].addr;
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .PLTGOT }, .val = addr }), .little);
+            try class32.write(elf.Elf64.Dyn, writer, .{ .tag = .{ .dt = .PLTGOT }, .val = addr }, small);
         }
 
-        {
-            assert(elf_file.section_indexes.hash != null);
-            const addr = shdrs[elf_file.section_indexes.hash.?].addr;
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .HASH }, .val = addr }), .little);
+        if (elf_file.section_indexes.hash) |shndx| {
+            const addr = shdrs[shndx].addr;
+            try class32.write(elf.Elf64.Dyn, writer, .{ .tag = .{ .dt = .HASH }, .val = addr }, small);
         }
 
         if (elf_file.section_indexes.gnu_hash) |shndx| {
             const addr = shdrs[shndx].addr;
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .GNU_HASH }, .val = addr }), .little);
+            try class32.write(elf.Elf64.Dyn, writer, .{ .tag = .{ .dt = .GNU_HASH }, .val = addr }, small);
         }
 
         // TEXTREL
         if (elf_file.has_text_reloc) {
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .TEXTREL }, .val = 0 }), .little);
+            try class32.write(elf.Elf64.Dyn, writer, .{ .tag = .{ .dt = .TEXTREL }, .val = 0 }, small);
         }
 
         // SYMTAB + SYMENT
         {
             assert(elf_file.section_indexes.dynsymtab != null);
             const shdr = shdrs[elf_file.section_indexes.dynsymtab.?];
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .SYMTAB }, .val = shdr.addr }), .little);
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .SYMENT }, .val = shdr.entsize }), .little);
+            try class32.write(elf.Elf64.Dyn, writer, .{ .tag = .{ .dt = .SYMTAB }, .val = shdr.addr }, small);
+            try class32.write(elf.Elf64.Dyn, writer, .{ .tag = .{ .dt = .SYMENT }, .val = shdr.entsize }, small);
         }
 
         // STRTAB + STRSZ
         {
             assert(elf_file.section_indexes.dynstrtab != null);
             const shdr = shdrs[elf_file.section_indexes.dynstrtab.?];
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .STRTAB }, .val = shdr.addr }), .little);
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .STRSZ }, .val = shdr.size }), .little);
+            try class32.write(elf.Elf64.Dyn, writer, .{ .tag = .{ .dt = .STRTAB }, .val = shdr.addr }, small);
+            try class32.write(elf.Elf64.Dyn, writer, .{ .tag = .{ .dt = .STRSZ }, .val = shdr.size }, small);
         }
 
         // VERSYM
         if (elf_file.section_indexes.versym) |shndx| {
             const addr = shdrs[shndx].addr;
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .VERSYM }, .val = addr }), .little);
+            try class32.write(elf.Elf64.Dyn, writer, .{ .tag = .{ .dt = .VERSYM }, .val = addr }, small);
         }
 
         // VERNEED + VERNEEDNUM
         if (elf_file.section_indexes.verneed) |shndx| {
             const addr = shdrs[shndx].addr;
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .VERNEED }, .val = addr }), .little);
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{
+            try class32.write(elf.Elf64.Dyn, writer, .{ .tag = .{ .dt = .VERNEED }, .val = addr }, small);
+            try class32.write(elf.Elf64.Dyn, writer, .{
                 .tag = .{ .dt = .VERNEEDNUM },
                 .val = elf_file.verneed.verneed.items.len,
-            }), .little);
+            }, small);
+        }
+
+        // VERDEF + VERDEFNUM
+        if (elf_file.section_indexes.verdef) |shndx| {
+            const addr = shdrs[shndx].addr;
+            try class32.write(elf.Elf64.Dyn, writer, .{ .tag = .{ .dt = .VERDEF }, .val = addr }, small);
+            try class32.write(elf.Elf64.Dyn, writer, .{ .tag = .{ .dt = .VERDEFNUM }, .val = elf_file.verdef.count() }, small);
         }
 
         // FLAGS
         if (dt.getFlags(elf_file)) |flags| {
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .FLAGS }, .val = flags }), .little);
+            try class32.write(elf.Elf64.Dyn, writer, .{ .tag = .{ .dt = .FLAGS }, .val = flags }, small);
         }
         // FLAGS_1
         if (dt.getFlags1(elf_file)) |flags_1| {
-            try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .FLAGS_1 }, .val = flags_1 }), .little);
+            try class32.write(elf.Elf64.Dyn, writer, .{ .tag = .{ .dt = .FLAGS_1 }, .val = flags_1 }, small);
         }
 
         // DEBUG
-        if (!elf_file.isEffectivelyDynLib()) try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .DEBUG }, .val = 0 }), .little);
+        if (!elf_file.isEffectivelyDynLib()) try class32.write(elf.Elf64.Dyn, writer, .{ .tag = .{ .dt = .DEBUG }, .val = 0 }, small);
 
         // NULL
-        try writer.writeStruct(@as(elf.Elf64.Dyn, .{ .tag = .{ .dt = .NULL }, .val = 0 }), .little);
+        try class32.write(elf.Elf64.Dyn, writer, .{ .tag = .{ .dt = .NULL }, .val = 0 }, small);
     }
 };
 
@@ -244,6 +254,8 @@ pub const GotSection = struct {
     const Flags = bitpack struct {
         needs_rela: bool = false,
         needs_tlsld: bool = false,
+        /// Code uses the address of the table itself.
+        needs_got_base: bool = false,
     };
 
     const Tag = enum {
@@ -401,7 +413,10 @@ pub const GotSection = struct {
                         try writeInt(0, elf_file, writer);
                     } else {
                         try writeInt(if (is_dyn_lib) @as(i64, 0) else 1, elf_file, writer);
-                        const offset = symbol.?.address(.{}, elf_file) - elf_file.dtpAddress();
+                        // The function that adds it to the module's block expects it that much
+                        // lower on RISC-V.
+                        const bias: i64 = if (elf_file.getTarget().cpu.arch.isRiscv()) 0x800 else 0;
+                        const offset = symbol.?.address(.{}, elf_file) - elf_file.dtpAddress() - bias;
                         try writeInt(offset, elf_file, writer);
                     }
                 },
@@ -497,7 +512,7 @@ pub const GotSection = struct {
                             .target = symbol,
                         });
                         elf_file.addRelaDynAssumeCapacity(.{
-                            .offset = offset + 8,
+                            .offset = offset + elf_file.archPtrWidthBytes(),
                             .sym = extra.?.dynamic,
                             .type = relocation.encode(.dtpoff, cpu_arch),
                             .target = symbol,
@@ -661,7 +676,10 @@ pub const PltSection = struct {
     pub fn preambleSize(cpu_arch: std.Target.Cpu.Arch) usize {
         return switch (cpu_arch) {
             .x86_64 => 32,
+            .x86 => x86.plt_preamble_size,
+            .arm, .thumb => arm.plt_preamble_size,
             .aarch64 => 8 * @sizeOf(u32),
+            .riscv32, .riscv32be, .riscv64, .riscv64be => riscv64.plt_preamble_size,
             else => @panic("TODO implement preambleSize for this cpu arch"),
         };
     }
@@ -669,7 +687,10 @@ pub const PltSection = struct {
     pub fn entrySize(cpu_arch: std.Target.Cpu.Arch) usize {
         return switch (cpu_arch) {
             .x86_64 => 16,
+            .x86 => x86.plt_entry_size,
+            .arm, .thumb => arm.plt_entry_size,
             .aarch64 => 4 * @sizeOf(u32),
+            .riscv32, .riscv32be, .riscv64, .riscv64be => riscv64.plt_entry_size,
             else => @panic("TODO implement entrySize for this cpu arch"),
         };
     }
@@ -679,6 +700,42 @@ pub const PltSection = struct {
         switch (cpu_arch) {
             .x86_64 => try x86_64.write(plt, elf_file, writer),
             .aarch64 => try aarch64.write(plt, elf_file, writer),
+            .riscv32, .riscv32be, .riscv64, .riscv64be => {
+                const shdrs = elf_file.sections.items(.shdr);
+                const plt_addr: i64 = @intCast(shdrs[elf_file.section_indexes.plt.?].addr);
+                const got_plt_addr: i64 = @intCast(shdrs[elf_file.section_indexes.got_plt.?].addr);
+                for (try riscv64.pltPreamble(got_plt_addr - plt_addr, elf_file.ptr_width == .p32)) |inst| try writer.writeInt(u32, inst, .little);
+                for (plt.symbols.items) |ref| {
+                    const sym = elf_file.symbol(ref).?;
+                    const disp = @as(i64, @intCast(sym.gotPltAddress(elf_file))) - @as(i64, @intCast(sym.pltAddress(elf_file)));
+                    for (try riscv64.pltEntry(disp, elf_file.ptr_width == .p32)) |inst| try writer.writeInt(u32, inst, .little);
+                }
+            },
+            .x86 => {
+                const pic = usesGotRegister(elf_file);
+                const got = elf_file.gotAddress();
+                try writer.writeAll(&x86.pltPreamble(try class32.wrap(got), pic));
+                for (plt.symbols.items, 0..) |ref, i| {
+                    const slot = elf_file.symbol(ref).?.gotPltAddress(elf_file);
+                    try writer.writeAll(&x86.pltEntry(
+                        try class32.wrap(if (pic) slot - got else slot),
+                        pic,
+                        @intCast(i),
+                        @intCast(x86.plt_preamble_size + i * x86.plt_entry_size),
+                    ));
+                }
+            },
+            .arm, .thumb => {
+                const shdrs = elf_file.sections.items(.shdr);
+                const plt_addr: i64 = @intCast(shdrs[elf_file.section_indexes.plt.?].addr);
+                const got_plt_addr: i64 = @intCast(shdrs[elf_file.section_indexes.got_plt.?].addr);
+                for (arm.pltPreamble(got_plt_addr - plt_addr)) |word| try writer.writeInt(u32, word, .little);
+                for (plt.symbols.items) |ref| {
+                    const sym = elf_file.symbol(ref).?;
+                    const disp = sym.gotPltAddress(elf_file) - sym.pltAddress(elf_file);
+                    for (arm.pltEntry(disp)) |word| try writer.writeInt(u32, word, .little);
+                }
+            },
             else => return error.UnsupportedCpuArch,
         }
     }
@@ -856,11 +913,13 @@ pub const PltSection = struct {
 };
 
 pub const GotPltSection = struct {
-    pub const preamble_size = 24;
+    pub fn preambleSize(elf_file: *const Elf) usize {
+        return 3 * @as(usize, elf_file.ptrWidthBytes());
+    }
 
     pub fn size(got_plt: GotPltSection, elf_file: *Elf) usize {
         _ = got_plt;
-        return preamble_size + elf_file.plt.symbols.items.len * 8;
+        return preambleSize(elf_file) + elf_file.plt.symbols.items.len * elf_file.ptrWidthBytes();
     }
 
     pub fn write(got_plt: GotPltSection, elf_file: *Elf, writer: *std.Io.Writer) !void {
@@ -868,17 +927,20 @@ pub const GotPltSection = struct {
         {
             // [0]: _DYNAMIC
             const symbol = elf_file.linkerDefinedPtr().?.dynamicSymbol(elf_file).?;
-            try writer.writeInt(u64, @intCast(symbol.address(.{}, elf_file)), .little);
+            try writeInt(symbol.address(.{}, elf_file), elf_file, writer);
         }
         // [1]: 0x0
         // [2]: 0x0
-        try writer.writeInt(u64, 0x0, .little);
-        try writer.writeInt(u64, 0x0, .little);
+        try writeInt(0, elf_file, writer);
+        try writeInt(0, elf_file, writer);
         if (elf_file.section_indexes.plt) |shndx| {
-            const plt_addr = elf_file.sections.items(.shdr)[shndx].addr;
-            for (0..elf_file.plt.symbols.items.len) |_| {
-                // [N]: .plt
-                try writer.writeInt(u64, plt_addr, .little);
+            const plt_addr: i64 = @intCast(elf_file.sections.items(.shdr)[shndx].addr);
+            for (elf_file.plt.symbols.items) |ref| {
+                // [N]: .plt, or the second instruction of the entry
+                try writeInt(if (elf_file.getTarget().cpu.arch == .x86)
+                    elf_file.symbol(ref).?.pltAddress(elf_file) + x86.plt_lazy_offset
+                else
+                    plt_addr, elf_file, writer);
             }
         }
     }
@@ -909,7 +971,10 @@ pub const PltGotSection = struct {
     pub fn entrySize(cpu_arch: std.Target.Cpu.Arch) usize {
         return switch (cpu_arch) {
             .x86_64 => 16,
+            .x86 => x86.plt_got_entry_size,
+            .arm, .thumb => arm.plt_entry_size,
             .aarch64 => 4 * @sizeOf(u32),
+            .riscv32, .riscv32be, .riscv64, .riscv64be => riscv64.plt_entry_size,
             else => @panic("TODO implement PltGotSection.entrySize for this arch"),
         };
     }
@@ -919,6 +984,24 @@ pub const PltGotSection = struct {
         switch (cpu_arch) {
             .x86_64 => try x86_64.write(plt_got, elf_file, writer),
             .aarch64 => try aarch64.write(plt_got, elf_file, writer),
+            .riscv32, .riscv32be, .riscv64, .riscv64be => for (plt_got.symbols.items) |ref| {
+                const sym = elf_file.symbol(ref).?;
+                const disp = @as(i64, @intCast(sym.gotAddress(elf_file))) - @as(i64, @intCast(sym.pltGotAddress(elf_file)));
+                for (try riscv64.pltEntry(disp, elf_file.ptr_width == .p32)) |inst| try writer.writeInt(u32, inst, .little);
+            },
+            .x86 => {
+                const pic = usesGotRegister(elf_file);
+                const got = elf_file.gotAddress();
+                for (plt_got.symbols.items) |ref| {
+                    const slot = elf_file.symbol(ref).?.gotAddress(elf_file);
+                    try writer.writeAll(&x86.pltGotEntry(try class32.wrap(if (pic) slot - got else slot), pic));
+                }
+            },
+            .arm, .thumb => for (plt_got.symbols.items) |ref| {
+                const sym = elf_file.symbol(ref).?;
+                const disp = sym.gotAddress(elf_file) - sym.pltGotAddress(elf_file);
+                for (arm.pltEntry(disp)) |word| try writer.writeInt(u32, word, .little);
+            },
             else => return error.UnsupportedCpuArch,
         }
     }
@@ -944,7 +1027,7 @@ pub const PltGotSection = struct {
                 .other = .{ .visibility = .DEFAULT },
                 .shndx = @intCast(elf_file.section_indexes.plt_got.?),
                 .value = @intCast(sym.pltGotAddress(elf_file)),
-                .size = 16,
+                .size = entrySize(elf_file.getTarget().cpu.arch),
             };
         }
     }
@@ -1081,6 +1164,8 @@ pub const DynsymSection = struct {
         ref: Elf.Ref,
         /// Offset into .dynstrtab
         off: u32,
+        /// `GnuHashSection.hasher` of the name.
+        hash: u32,
     };
 
     pub fn deinit(dynsym: *DynsymSection, allocator: Allocator) void {
@@ -1094,8 +1179,15 @@ pub const DynsymSection = struct {
         const sym = elf_file.symbol(ref).?;
         sym.flags.has_dynamic = true;
         sym.addExtra(.{ .dynamic = index }, elf_file);
-        const off = try elf_file.insertDynString(sym.name(elf_file));
-        try dynsym.entries.append(gpa, .{ .ref = ref, .off = off });
+        const name = sym.name(elf_file);
+        // Versions are kept in their own sections.
+        const base_name = if (versions.VersionedName.parse(name)) |versioned| versioned.base else name;
+        const off = try elf_file.insertDynString(base_name);
+        try dynsym.entries.append(gpa, .{
+            .ref = ref,
+            .off = off,
+            .hash = GnuHashSection.hasher(elf_file.getDynString(off)),
+        });
     }
 
     pub fn sort(dynsym: *DynsymSection, elf_file: *Elf) void {
@@ -1108,10 +1200,9 @@ pub const DynsymSection = struct {
                     return rhs_sym.flags.@"export";
                 }
 
-                // TODO cache hash values
                 const nbuckets = ctx.gnu_hash.num_buckets;
-                const lhs_hash = GnuHashSection.hasher(lhs_sym.name(ctx)) % nbuckets;
-                const rhs_hash = GnuHashSection.hasher(rhs_sym.name(ctx)) % nbuckets;
+                const lhs_hash = lhs.hash % nbuckets;
+                const rhs_hash = rhs.hash % nbuckets;
 
                 if (lhs_hash == rhs_hash)
                     return lhs_sym.extra(ctx).dynamic < rhs_sym.extra(ctx).dynamic;
@@ -1137,8 +1228,8 @@ pub const DynsymSection = struct {
         }
     }
 
-    pub fn size(dynsym: DynsymSection) usize {
-        return dynsym.count() * @sizeOf(elf.Elf64.Sym);
+    pub fn size(dynsym: DynsymSection, elf_file: *const Elf) usize {
+        return dynsym.count() * class32.size(elf.Elf64.Sym, elf_file.ptr_width == .p32);
     }
 
     pub fn count(dynsym: DynsymSection) u32 {
@@ -1146,13 +1237,14 @@ pub const DynsymSection = struct {
     }
 
     pub fn write(dynsym: DynsymSection, elf_file: *Elf, writer: *std.Io.Writer) !void {
-        try writer.writeStruct(Elf.null_sym, .little);
+        const small = elf_file.ptr_width == .p32;
+        try class32.write(elf.Elf64.Sym, writer, Elf.null_sym, small);
         for (dynsym.entries.items) |entry| {
             const sym = elf_file.symbol(entry.ref).?;
             var out_sym: elf.Elf64.Sym = Elf.null_sym;
             sym.setOutputSym(elf_file, &out_sym);
             out_sym.name = entry.off;
-            try writer.writeStruct(out_sym, .little);
+            try class32.write(elf.Elf64.Sym, writer, out_sym, small);
         }
     }
 };
@@ -1165,8 +1257,6 @@ pub const HashSection = struct {
     }
 
     pub fn generate(hs: *HashSection, elf_file: *Elf) !void {
-        if (elf_file.dynsym.count() == 1) return;
-
         const comp = elf_file.base.comp;
         const gpa = comp.gpa;
         const nsyms = elf_file.dynsym.count();
@@ -1216,6 +1306,8 @@ pub const GnuHashSection = struct {
     num_buckets: u32 = 0,
     num_bloom: u32 = 1,
     num_exports: u32 = 0,
+    /// The size of a word of the filter: that of an address.
+    word_bits: u32 = 64,
 
     pub const load_factor = 8;
     pub const header_size = 16;
@@ -1236,14 +1328,15 @@ pub const GnuHashSection = struct {
 
     pub fn calcSize(hash: *GnuHashSection, elf_file: *Elf) !void {
         hash.num_exports = @as(u32, @intCast(getExports(elf_file).len));
+        hash.word_bits = @as(u32, elf_file.ptrWidthBytes()) * 8;
         if (hash.num_exports > 0) {
             const num_bits = hash.num_exports * 12;
-            hash.num_bloom = @as(u32, @intCast(bitCeil(@divTrunc(num_bits, 64))));
+            hash.num_bloom = @as(u32, @intCast(bitCeil(@divTrunc(num_bits, hash.word_bits))));
         }
     }
 
     pub fn size(hash: GnuHashSection) usize {
-        return header_size + hash.num_bloom * 8 + hash.num_buckets * 4 + hash.num_exports * 4;
+        return header_size + hash.num_bloom * (hash.word_bits / 8) + hash.num_buckets * 4 + hash.num_exports * 4;
     }
 
     pub fn write(hash: GnuHashSection, elf_file: *Elf, writer: *std.Io.Writer) !void {
@@ -1268,16 +1361,19 @@ pub const GnuHashSection = struct {
         @memset(bloom, 0);
 
         for (exports, 0..) |entry, i| {
-            const sym = elf_file.symbol(entry.ref).?;
-            const h = hasher(sym.name(elf_file));
+            const h = entry.hash;
             hashes[i] = h;
             indices[i] = h % hash.num_buckets;
-            const idx = @divTrunc(h, 64) % hash.num_bloom;
-            bloom[idx] |= @as(u64, 1) << @as(u6, @intCast(h % 64));
-            bloom[idx] |= @as(u64, 1) << @as(u6, @intCast((h >> bloom_shift) % 64));
+            const idx = @divTrunc(h, hash.word_bits) % hash.num_bloom;
+            bloom[idx] |= @as(u64, 1) << @as(u6, @intCast(h % hash.word_bits));
+            bloom[idx] |= @as(u64, 1) << @as(u6, @intCast((h >> bloom_shift) % hash.word_bits));
         }
 
-        try writer.writeSliceEndian(u64, bloom, .little);
+        if (hash.word_bits == 32) {
+            for (bloom) |word| try writer.writeInt(u32, @intCast(word), .little);
+        } else {
+            try writer.writeSliceEndian(u64, bloom, .little);
+        }
 
         // Fill in the hash bucket indices
         const buckets = try gpa.alloc(u32, hash.num_buckets);
@@ -1365,7 +1461,7 @@ pub const VerneedSection = struct {
 
         for (dynsyms, 1..) |entry, i| {
             const symbol = elf_file.symbol(entry.ref).?;
-            if (symbol.flags.import and symbol.version_index.VERSION > elf.Versym.GLOBAL.VERSION) {
+            if (Elf.needsVersion(symbol, elf_file)) {
                 const shared_object = symbol.file(elf_file).?.shared_object;
                 verneed.appendAssumeCapacity(.{
                     .index = i,
@@ -1376,6 +1472,11 @@ pub const VerneedSection = struct {
         }
 
         mem.sort(VersionedSymbol, verneed.items, elf_file, VersionedSymbol.lessThan);
+
+        if (elf_file.version_script) |script| {
+            // Versions that this file defines come first.
+            vern.index.VERSION = @intCast(VersionScript.first_version_index + script.versions.items.len);
+        }
 
         var last = verneed.items[0];
         var last_verneed = try vern.addVerneed(last.soname(elf_file), elf_file);
@@ -1488,11 +1589,11 @@ pub const GroupSection = struct {
         for (members) |shndx| {
             const shdr = object.shdrs.items[shndx];
             switch (shdr.type) {
-                .RELA => {
+                .REL, .RELA => {
                     const atom_index = object.atoms_indexes.items[shdr.info];
                     const atom = object.atom(atom_index).?;
                     const rela_shndx = for (elf_file.sections.items(.shdr), 0..) |rela_shdr, rela_shndx| {
-                        if (rela_shdr.type == .RELA and
+                        if (rela_shdr.type == shdr.type and
                             atom.output_section_index == rela_shdr.info)
                             break rela_shndx;
                     } else unreachable;
@@ -1508,13 +1609,18 @@ pub const GroupSection = struct {
     }
 };
 
+/// Position-independent code of 32-bit x86 has the address of the global offset table in `%ebx`.
+fn usesGotRegister(elf_file: *Elf) bool {
+    return elf_file.isEffectivelyDynLib() or elf_file.base.comp.config.pie;
+}
+
 fn writeInt(value: anytype, elf_file: *Elf, writer: *std.Io.Writer) !void {
     const entry_size = elf_file.archPtrWidthBytes();
     const target = elf_file.getTarget();
     const endian = target.cpu.arch.endian();
     switch (entry_size) {
         2 => try writer.writeInt(i16, @intCast(value), endian),
-        4 => try writer.writeInt(i32, @intCast(value), endian),
+        4 => try writer.writeInt(u32, try class32.wrap(value), endian),
         8 => try writer.writeInt(i64, value, endian),
         else => unreachable,
     }
@@ -1536,3 +1642,9 @@ const Elf = @import("../Elf.sig");
 const File = @import("file.sig").File;
 const SharedObject = @import("SharedObject.sig");
 const Symbol = @import("Symbol.sig");
+const VersionScript = @import("VersionScript.sig");
+const arm = @import("arm.sig");
+const class32 = @import("class32.sig");
+const riscv64 = @import("riscv64.sig");
+const x86 = @import("x86.sig");
+const versions = @import("versions.sig");

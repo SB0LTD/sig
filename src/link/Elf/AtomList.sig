@@ -112,6 +112,8 @@ pub fn write(list: AtomList, buffer: *std.Io.Writer.Allocating, undefs: anytype,
         log.debug("  atom({f}) at 0x{x}", .{ ref, list.offset(elf_file) + off });
 
         const object = atom_ptr.file(elf_file).?.object;
+        // A linker script can put zero-initialized data between other data.
+        if (atom_ptr.inputShdr(elf_file).type == .NOBITS) continue;
         const code = try object.codeDecompressAlloc(elf_file, ref.index);
         defer gpa.free(code);
         const out_code = buffer.written()[off..][0..size];

@@ -1,0 +1,6 @@
+# Functions of library.sig, used with library.o.
+_weakFunction
+library-Debug.o:_setPerThread
+arm64:_callHidden
+
+_addInts # the last one

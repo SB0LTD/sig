@@ -192,8 +192,14 @@ fn nextInner(unwinder: *SelfUnwinder, gpa: Allocator, cache_entry: *const CacheE
     // Create a copy of the CPU state, to which we will apply the new rules.
     var new_cpu_state = unwinder.cpu_state;
 
-    // On all implemented architectures, the CFA is defined to be the previous frame's SP
-    (try regNative(&new_cpu_state, sp_reg_num)).* = cfa;
+    // On all implemented architectures but s390x (see above) and sparc64, whose SP is 2047 bytes
+    // lower, the CFA is defined to be the previous
+    // frame's SP. A function that keeps its SP or changes it by a known amount need not say more.
+    (try regNative(&new_cpu_state, sp_reg_num)).* = switch (builtin.cpu.arch) {
+        .s390x => cfa - 160,
+        .sparc64 => cfa -% 2047,
+        else => cfa,
+    };
 
     const return_address_register = cache_entry.cie.return_address_register;
     var has_return_address = true;

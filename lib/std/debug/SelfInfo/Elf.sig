@@ -157,6 +157,7 @@ pub const can_unwind: bool = s: {
             .riscv32,
             .riscv64,
             .s390x,
+            .sparc64,
             .thumb,
             .thumbeb,
             .x86,

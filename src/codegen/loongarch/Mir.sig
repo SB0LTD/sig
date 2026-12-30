@@ -10,6 +10,11 @@ uav_relocs: []const Reloc.Uav,
 lazy_relocs: []const Reloc.Lazy,
 global_relocs: []const Reloc.Global,
 internal_relocs: []const Reloc.Internal,
+/// Finished code of the optimizer (opt.sig) instead of all that.
+code: ?Code = null,
+
+/// Without the optimizer's module nothing is ever put there.
+const Code = if (Zcu.have_optimizer) @import("opt.sig").Code else noreturn;
 
 pub const Reloc = struct {
     label: u32,
@@ -44,6 +49,11 @@ pub const Reloc = struct {
 };
 
 pub fn deinit(mir: *Mir, gpa: std.mem.Allocator) void {
+    if (Zcu.have_optimizer) if (mir.code) |*c| {
+        c.deinit(gpa);
+        mir.* = undefined;
+        return;
+    };
     assert(mir.body.ptr + mir.body.len == mir.prologue.ptr);
     assert(mir.prologue.ptr + mir.prologue.len == mir.epilogue.ptr);
     gpa.free(mir.body.ptr[0 .. mir.body.len + mir.prologue.len + mir.epilogue.len]);
@@ -64,10 +74,39 @@ pub fn emit(
     w: *std.Io.Writer,
     debug_output: link.File.DebugInfoOutput,
 ) !void {
-    _ = debug_output;
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
     const func = zcu.funcInfo(func_index);
+    if (Zcu.have_optimizer) if (mir.code) |*c| {
+        const start = w.end;
+        try c.emit(lf, pt, atom_index, w);
+        for (c.points) |at| @import("../coverage.sig").add(zcu, func.owner_nav, at) catch |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            error.TooManyPoints => return zcu.codegenFail(func.owner_nav, "too much code for the counters of the fuzzer", .{}),
+        };
+        switch (debug_output) {
+            .eh_frame => |d| try c.unwinding(d),
+            .dwarf2 => |dw| {
+                try c.unwinding(&dw.wip_func);
+                try c.vars.describe(dw, zcu.typeToFunc(.fromInterned(func.ty)).?.is_var_args);
+                var line = func.lbrace_line;
+                var column = func.lbrace_column;
+                var pc: usize = 0;
+                try dw.setPrologueEnd();
+                for (c.lines) |x| {
+                    if (x.column != column) try dw.setColumn(x.column);
+                    try dw.advanceLineAndPc(@as(i33, x.line) - @as(i33, line), x.at - pc, false);
+                    line = x.line;
+                    column = x.column;
+                    pc = x.at;
+                }
+                try dw.advanceLineAndPc(@as(i33, func.rbrace_line) - @as(i33, line), w.end - start - pc, false);
+            },
+            // No linker for this processor asks for the older tables.
+            .dwarf, .code_view, .none => {},
+        }
+        return;
+    };
     const nav = ip.getNav(func.owner_nav);
     mir_log.debug("{f}:", .{nav.fqn.fmt(ip)});
 

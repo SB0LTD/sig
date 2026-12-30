@@ -6,6 +6,7 @@ const assert = std.safety.assert;
 const log = std.log.scoped(.link);
 
 const codegen = @import("../codegen.sig");
+const arm_attributes = @import("../codegen/arm/attributes.sig");
 const Compilation = @import("../Compilation.sig");
 const Dwarf = @import("Dwarf2.sig");
 const InternPool = @import("../InternPool.sig");
@@ -177,6 +178,10 @@ plt: std.array_hash_map.Auto(Symbol.Global.Index, void),
 plt_first_reloc: Reloc.Index,
 /// The `.eh_frame_hdr` section contains zero or more symbol relocations starting at this index.
 eh_frame_hdr_first_reloc: Reloc.Index,
+/// ARM: whether `.ARM.exidx` and `.ARM.extab` are kept, see `finishArmUnwind`.
+arm_unwinds: bool,
+/// The program header for the former.
+arm_exidx_phndx: u32,
 
 needed: std.array_hash_map.Auto(Section.Merge.Entry.Ref(.dynstr), void),
 inputs: std.ArrayList(Input),
@@ -206,6 +211,10 @@ lazy: std.EnumArray(link.File.LazySymbol.Kind, struct {
 pending_uavs: std.ArrayList(Node.UavMapIndex),
 relocs: std.ArrayList(Reloc),
 got_relocs: std.array_hash_map.Auto(Reloc.Index, void),
+/// MIPS, 32 bits: `_gp_disp`, which stands for the distance to `_gp`. `.null` in object files.
+mips_gp_disp: Symbol.Id,
+/// `_GLOBAL_OFFSET_TABLE_`, or null in object files. Relocations of the 68000 family treat it apart.
+got_symbol: Symbol.Id,
 /// Set of relocations which must be re-applied if the size of the TLS segment changes.
 tls_size_relocs: std.array_hash_map.Auto(Reloc.Index, void),
 /// Index matches the index into `shdrs`. Like `shdrs`, this map excludes `SHN_UNDEF`.
@@ -1284,7 +1293,7 @@ const Section = struct {
                         const none_reloc_type = MachineRelocType.none(elf).unwrap(elf);
                         assert(rela_info.type != none_reloc_type); // bug: `index` is in the free-list
                     }
-                    const unsigned: class.ElfN().Addr = @intCast(new_addend);
+                    const unsigned: class.ElfN().Addr = @truncate(new_addend); // it may be negative
                     elf.targetStore(&relas[@backingInt(index)].addend, @bitCast(unsigned));
                 },
             }
@@ -1788,6 +1797,8 @@ const DebugFunc = struct {
     },
     debug_info_first_reloc: Reloc.Index,
     debug_line_first_reloc: Reloc.Index,
+    /// Of a Thumb function: a symbol without the bit that says so, as debuggers want addresses.
+    code: Symbol.LocalIndex = .null,
 
     fn ptr(fi: Dwarf.Func.Index, elf: *const Elf) *DebugFunc {
         return &elf.debug_funcs.items[@backingInt(fi)];
@@ -1805,10 +1816,17 @@ const MachineRelocType = union {
     AARCH64: std.elf.R_AARCH64,
     LARCH: std.elf.R_LARCH,
     PPC64: std.elf.R_PPC64,
+    PPC: std.elf.R_PPC,
     RISCV: std.elf.R_RISCV,
     SPARC: std.elf.R_SPARC,
     X86_64: std.elf.R_X86_64,
+    @"386": std.elf.R_386,
+    S390: std.elf.R_390,
+    MIPS: std.elf.R_MIPS,
+    ARM: std.elf.R_ARM,
     BPF: std.elf.R_BPF,
+    AVR: std.elf.R_AVR,
+    @"68K": std.elf.R_68K,
 
     const Format = struct {
         rt: MachineRelocType,
@@ -1819,10 +1837,23 @@ const MachineRelocType = union {
                 .AARCH64 => try w.print("R_AARCH64_{t}", .{f.rt.AARCH64}),
                 .LOONGARCH => try w.print("R_LARCH_{t}", .{f.rt.LARCH}),
                 .PPC64 => try w.print("R_PPC64_{t}", .{f.rt.PPC64}),
+                .PPC => try w.print("R_PPC_{t}", .{f.rt.PPC}),
                 .RISCV => try w.print("R_RISCV_{t}", .{f.rt.RISCV}),
-                .SPARCV9 => try w.print("R_SPARC_{t}", .{f.rt.SPARC}),
+                .SPARCV9, .SPARC => try w.print("R_SPARC_{t}", .{f.rt.SPARC}),
                 .X86_64 => try w.print("R_X86_64_{t}", .{f.rt.X86_64}),
+                .@"386" => try w.print("R_386_{t}", .{f.rt.@"386"}),
+                .S390 => try w.print("R_390_{t}", .{f.rt.S390}),
+                .MIPS => if (std.enums.tagName(std.elf.R_MIPS, f.rt.MIPS)) |name|
+                    try w.print("R_MIPS_{s}", .{name})
+                else
+                    try w.print("R_MIPS_({x})", .{@backingInt(f.rt.MIPS)}),
+                .ARM => try w.print("R_ARM_{t}", .{f.rt.ARM}),
                 .BPF => try w.print("R_BPF_{t}", .{f.rt.BPF}),
+                .AVR => try w.print("R_AVR_{t}", .{f.rt.AVR}),
+                .@"68K" => if (std.enums.tagName(std.elf.R_68K, f.rt.@"68K")) |name|
+                    try w.print("R_68K_{s}", .{name})
+                else
+                    try w.print("R_68K_({x})", .{@backingInt(f.rt.@"68K")}),
             }
         }
     };
@@ -1836,10 +1867,17 @@ const MachineRelocType = union {
             .AARCH64 => .{ .AARCH64 = .NONE },
             .LOONGARCH => .{ .LARCH = .NONE },
             .PPC64 => .{ .PPC64 = .NONE },
+            .PPC => .{ .PPC = .NONE },
+            .@"68K" => .{ .@"68K" = .NONE },
             .RISCV => .{ .RISCV = .NONE },
-            .SPARCV9 => .{ .SPARC = .NONE },
+            .SPARCV9, .SPARC => .{ .SPARC = .NONE },
             .X86_64 => .{ .X86_64 = .NONE },
+            .@"386" => .{ .@"386" = .NONE },
+            .S390 => .{ .S390 = .NONE },
+            .MIPS => .{ .MIPS = .NONE },
+            .ARM => .{ .ARM = .NONE },
             .BPF => .{ .BPF = .NONE },
+            .AVR => .{ .AVR = .NONE },
         };
     }
     fn copy(elf: *const Elf) MachineRelocType {
@@ -1847,12 +1885,19 @@ const MachineRelocType = union {
             .AARCH64 => .{ .AARCH64 = .COPY },
             .LOONGARCH => .{ .LARCH = .COPY },
             .PPC64 => .{ .PPC64 = .COPY },
+            .PPC => .{ .PPC = .COPY },
+            .@"68K" => .{ .@"68K" = .COPY },
             .RISCV => .{ .RISCV = .COPY },
-            .SPARCV9 => .{ .SPARC = .COPY },
+            .SPARCV9, .SPARC => .{ .SPARC = .COPY },
             .X86_64 => .{ .X86_64 = .COPY },
+            .@"386" => .{ .@"386" = .COPY },
+            .S390 => .{ .S390 = .COPY },
+            .MIPS => .{ .MIPS = .COPY },
+            .ARM => .{ .ARM = .COPY },
             // sBPF has no COPY relocation: on-chain programs import no shared-library
             // data, so copy relocations are never produced.
             .BPF => unreachable,
+            .AVR => unreachable, // nothing there loads programs
         };
     }
     fn relative(elf: *const Elf) MachineRelocType {
@@ -1860,13 +1905,23 @@ const MachineRelocType = union {
             .AARCH64 => .{ .AARCH64 = .RELATIVE },
             .LOONGARCH => .{ .LARCH = .RELATIVE },
             .PPC64 => .{ .PPC64 = .RELATIVE },
+            .PPC => .{ .PPC = .RELATIVE },
+            .@"68K" => .{ .@"68K" = .RELATIVE },
             .RISCV => .{ .RISCV = .RELATIVE },
-            .SPARCV9 => .{ .SPARC = .RELATIVE },
+            .SPARCV9, .SPARC => .{ .SPARC = .RELATIVE },
             .X86_64 => .{ .X86_64 = .RELATIVE },
+            .@"386" => .{ .@"386" = .RELATIVE },
+            .S390 => .{ .S390 = .RELATIVE },
+            .MIPS => .{ .MIPS = switch (elf.identClass()) {
+                .NONE, _ => unreachable,
+                .@"32" => .REL32,
+                .@"64" => .REL32_64,
+            } },
+            .ARM => .{ .ARM = .RELATIVE },
             // sBPF has no base-relative dynamic relocation: the deployed artifact is
             // static and relocation-free (FEAT-001 PC2/PC3), so every absolute
             // address is resolved at link time rather than left for the loader.
-            .BPF => unreachable,
+            .BPF, .AVR => unreachable,
         };
     }
     fn jumpSlot(elf: *const Elf) MachineRelocType {
@@ -1874,11 +1929,17 @@ const MachineRelocType = union {
             .AARCH64 => .{ .AARCH64 = .JUMP_SLOT },
             .LOONGARCH => .{ .LARCH = .JUMP_SLOT },
             .PPC64 => .{ .PPC64 = .JMP_SLOT },
+            .PPC => .{ .PPC = .JMP_SLOT },
+            .@"68K" => .{ .@"68K" = .JMP_SLOT },
             .RISCV => .{ .RISCV = .JUMP_SLOT },
-            .SPARCV9 => .{ .SPARC = .JMP_SLOT },
+            .SPARCV9, .SPARC => .{ .SPARC = .JMP_SLOT },
             .X86_64 => .{ .X86_64 = .JUMP_SLOT },
+            .@"386" => .{ .@"386" = .JMP_SLOT },
+            .S390 => .{ .S390 = .JMP_SLOT },
+            .MIPS => .{ .MIPS = .JUMP_SLOT },
+            .ARM => .{ .ARM = .JUMP_SLOT },
             // No PLT on sBPF.
-            .BPF => unreachable,
+            .BPF, .AVR => unreachable,
         };
     }
     fn globDat(elf: *const Elf) MachineRelocType {
@@ -1890,15 +1951,22 @@ const MachineRelocType = union {
                 .@"64" => .@"64",
             } },
             .PPC64 => .{ .PPC64 = .GLOB_DAT },
+            .PPC => .{ .PPC = .GLOB_DAT },
+            .@"68K" => .{ .@"68K" = .GLOB_DAT },
             .RISCV => .{ .RISCV = switch (elf.identClass()) {
                 .NONE, _ => unreachable,
                 .@"32" => .@"32",
                 .@"64" => .@"64",
             } },
-            .SPARCV9 => .{ .SPARC = .GLOB_DAT },
+            .SPARCV9, .SPARC => .{ .SPARC = .GLOB_DAT },
             .X86_64 => .{ .X86_64 = .GLOB_DAT },
+            .@"386" => .{ .@"386" = .GLOB_DAT },
+            .S390 => .{ .S390 = .GLOB_DAT },
+            // Not `REL32` with a symbol: that needs a part of the GOT in the order of the symbols.
+            .MIPS => .{ .MIPS = .JUMP_SLOT },
+            .ARM => .{ .ARM = .GLOB_DAT },
             // No GOT on sBPF.
-            .BPF => unreachable,
+            .BPF, .AVR => unreachable,
         };
     }
     fn dtpMod(elf: *const Elf) MachineRelocType {
@@ -1914,19 +1982,29 @@ const MachineRelocType = union {
                 .@"64" => .TLS_DTPMOD64,
             } },
             .PPC64 => .{ .PPC64 = .DTPMOD64 },
+            .PPC => .{ .PPC = .DTPMOD32 },
+            .@"68K" => .{ .@"68K" = .TLS_DTPMOD32 },
             .RISCV => .{ .RISCV = switch (elf.identClass()) {
                 .NONE, _ => unreachable,
                 .@"32" => .TLS_DTPMOD32,
                 .@"64" => .TLS_DTPMOD64,
             } },
-            .SPARCV9 => .{ .SPARC = switch (elf.identClass()) {
+            .SPARCV9, .SPARC => .{ .SPARC = switch (elf.identClass()) {
                 .NONE, _ => unreachable,
                 .@"32" => .TLS_DTPMOD32,
                 .@"64" => .TLS_DTPMOD64,
             } },
             .X86_64 => .{ .X86_64 = .DTPMOD64 },
+            .@"386" => .{ .@"386" = .TLS_DTPMOD32 },
+            .S390 => .{ .S390 = .TLS_DTPMOD },
+            .MIPS => .{ .MIPS = switch (elf.identClass()) {
+                .NONE, _ => unreachable,
+                .@"32" => .TLS_DTPMOD32,
+                .@"64" => .TLS_DTPMOD64,
+            } },
+            .ARM => .{ .ARM = .TLS_DTPMOD32 },
             // No TLS on sBPF: on-chain code is single-threaded.
-            .BPF => unreachable,
+            .BPF, .AVR => unreachable,
         };
     }
     fn dtpOff(elf: *const Elf) MachineRelocType {
@@ -1942,19 +2020,29 @@ const MachineRelocType = union {
                 .@"64" => .TLS_DTPREL64,
             } },
             .PPC64 => .{ .PPC64 = .DTPREL64 },
+            .PPC => .{ .PPC = .DTPREL32 },
+            .@"68K" => .{ .@"68K" = .TLS_DTPREL32 },
             .RISCV => .{ .RISCV = switch (elf.identClass()) {
                 .NONE, _ => unreachable,
                 .@"32" => .TLS_DTPREL32,
                 .@"64" => .TLS_DTPREL64,
             } },
-            .SPARCV9 => .{ .SPARC = switch (elf.identClass()) {
+            .SPARCV9, .SPARC => .{ .SPARC = switch (elf.identClass()) {
                 .NONE, _ => unreachable,
                 .@"32" => .TLS_DTPOFF32,
                 .@"64" => .TLS_DTPOFF64,
             } },
             .X86_64 => .{ .X86_64 = .DTPOFF64 },
+            .@"386" => .{ .@"386" = .TLS_DTPOFF32 },
+            .S390 => .{ .S390 = .TLS_DTPOFF },
+            .MIPS => .{ .MIPS = switch (elf.identClass()) {
+                .NONE, _ => unreachable,
+                .@"32" => .TLS_DTPREL32,
+                .@"64" => .TLS_DTPREL64,
+            } },
+            .ARM => .{ .ARM = .TLS_DTPOFF32 },
             // No TLS on sBPF.
-            .BPF => unreachable,
+            .BPF, .AVR => unreachable,
         };
     }
     fn tpOff(elf: *const Elf) MachineRelocType {
@@ -1970,19 +2058,29 @@ const MachineRelocType = union {
                 .@"64" => .TLS_TPREL64,
             } },
             .PPC64 => .{ .PPC64 = .TPREL64 },
+            .PPC => .{ .PPC = .TPREL32 },
+            .@"68K" => .{ .@"68K" = .TLS_TPREL32 },
             .RISCV => .{ .RISCV = switch (elf.identClass()) {
                 .NONE, _ => unreachable,
                 .@"32" => .TLS_TPREL32,
                 .@"64" => .TLS_TPREL64,
             } },
-            .SPARCV9 => .{ .SPARC = switch (elf.identClass()) {
+            .SPARCV9, .SPARC => .{ .SPARC = switch (elf.identClass()) {
                 .NONE, _ => unreachable,
                 .@"32" => .TLS_TPOFF32,
                 .@"64" => .TLS_TPOFF64,
             } },
             .X86_64 => .{ .X86_64 = .TPOFF64 },
+            .@"386" => .{ .@"386" = .TLS_TPOFF },
+            .S390 => .{ .S390 = .TLS_TPOFF },
+            .MIPS => .{ .MIPS = switch (elf.identClass()) {
+                .NONE, _ => unreachable,
+                .@"32" => .TLS_TPREL32,
+                .@"64" => .TLS_TPREL64,
+            } },
+            .ARM => .{ .ARM = .TLS_TPOFF32 },
             // No TLS on sBPF.
-            .BPF => unreachable,
+            .BPF, .AVR => unreachable,
         };
     }
     pub fn absAddr(elf: *const Elf) MachineRelocType {
@@ -1997,12 +2095,18 @@ const MachineRelocType = union {
             .AARCH64 => .{ .AARCH64 = .P32_ABS32 },
             .LOONGARCH => .{ .LARCH = .@"32" },
             .PPC64 => .{ .PPC64 = .ADDR32 },
+            .PPC => .{ .PPC = .ADDR32 },
+            .@"68K" => .{ .@"68K" = .@"32" },
             .RISCV => .{ .RISCV = .@"32" },
-            .SPARCV9 => .{ .SPARC = .@"32" },
+            .SPARCV9, .SPARC => .{ .SPARC = .@"32" },
             .X86_64 => .{ .X86_64 = .@"32" },
-            // sBPF spells the 32-bit absolute reloc `R_SBF_64_32` (value 10);
-            // there is no separate `ABS32` type (FEAT-001 PC2).
-            .BPF => .{ .BPF = .@"64_32" },
+            .@"386" => .{ .@"386" = .@"32" },
+            .S390 => .{ .S390 = .@"32" },
+            .MIPS => .{ .MIPS = .@"32" },
+            .ARM => .{ .ARM = .ABS32 },
+            // `R_SBF_64_32` is for the second half of an instruction.
+            .BPF => .{ .BPF = bpf_abs32 },
+            .AVR => .{ .AVR = .@"32" },
         };
     }
     pub fn abs64(elf: *const Elf) MachineRelocType {
@@ -2011,8 +2115,11 @@ const MachineRelocType = union {
             .LOONGARCH => .{ .LARCH = .@"64" },
             .PPC64 => .{ .PPC64 = .ADDR64 },
             .RISCV => .{ .RISCV = .@"64" },
-            .SPARCV9 => .{ .SPARC = .@"64" },
+            .SPARCV9, .SPARC => .{ .SPARC = .@"64" },
             .X86_64 => .{ .X86_64 = .@"64" },
+            .S390 => .{ .S390 = .@"64" },
+            .MIPS => .{ .MIPS = .@"64" },
+            .@"386", .ARM, .PPC, .AVR, .@"68K" => unreachable,
             .BPF => .{ .BPF = .@"64_ABS64" },
         };
     }
@@ -2021,12 +2128,19 @@ const MachineRelocType = union {
             .AARCH64 => .{ .AARCH64 = .PREL32 },
             .LOONGARCH => .{ .LARCH = .@"32_PCREL" },
             .PPC64 => .{ .PPC64 = .REL32 },
+            .PPC => .{ .PPC = .REL32 },
+            .@"68K" => .{ .@"68K" = .PC32 },
             .RISCV => .{ .RISCV = .@"32_PCREL" },
-            .SPARCV9 => .{ .SPARC = .DISP32 },
+            .SPARCV9, .SPARC => .{ .SPARC = .DISP32 },
             .X86_64 => .{ .X86_64 = .PC32 },
+            .@"386" => .{ .@"386" = .PC32 },
+            .S390 => .{ .S390 = .PC32 },
+            .MIPS => .{ .MIPS = .PC32 },
+            .ARM => .{ .ARM = .REL32 },
             // sBPF has no PC-relative data relocation; addresses go through the
             // `lddw` pair (R_SBF_64_64) resolved at link time.
             .BPF => unreachable,
+            .AVR => .{ .AVR = .@"32_PCREL" },
         };
     }
     pub fn rel64(elf: *const Elf) MachineRelocType {
@@ -2035,10 +2149,12 @@ const MachineRelocType = union {
             .LOONGARCH => unreachable,
             .PPC64 => .{ .PPC64 = .REL64 },
             .RISCV => unreachable,
-            .SPARCV9 => .{ .SPARC = .DISP64 },
+            .SPARCV9, .SPARC => .{ .SPARC = .DISP64 },
             .X86_64 => .{ .X86_64 = .PC64 },
+            .S390 => .{ .S390 = .PC64 },
+            .@"386", .ARM, .MIPS, .PPC, .@"68K" => unreachable,
             // No PC-relative data relocation on sBPF.
-            .BPF => unreachable,
+            .BPF, .AVR => unreachable,
         };
     }
     fn size32(elf: *const Elf) ?MachineRelocType {
@@ -2046,12 +2162,19 @@ const MachineRelocType = union {
             .AARCH64,
             .LOONGARCH,
             .PPC64,
+            .PPC,
             .RISCV,
+            .ARM,
+            .S390,
+            .MIPS,
             .BPF,
+            .AVR,
+            .@"68K",
             => null,
 
-            .SPARCV9 => .{ .SPARC = .SIZE32 },
+            .SPARCV9, .SPARC => .{ .SPARC = .SIZE32 },
             .X86_64 => .{ .X86_64 = .SIZE32 },
+            .@"386" => .{ .@"386" = .SIZE32 },
         };
     }
     fn size64(elf: *const Elf) ?MachineRelocType {
@@ -2059,11 +2182,18 @@ const MachineRelocType = union {
             .AARCH64,
             .LOONGARCH,
             .PPC64,
+            .PPC,
             .RISCV,
+            .@"386",
+            .ARM,
+            .S390,
+            .MIPS,
             .BPF,
+            .AVR,
+            .@"68K",
             => null,
 
-            .SPARCV9 => .{ .SPARC = .SIZE64 },
+            .SPARCV9, .SPARC => .{ .SPARC = .SIZE64 },
             .X86_64 => .{ .X86_64 = .SIZE64 },
         };
     }
@@ -2073,10 +2203,17 @@ const MachineRelocType = union {
             .AARCH64 => .{ .AARCH64 = @fromBackingInt(int) },
             .LOONGARCH => .{ .LARCH = @fromBackingInt(int) },
             .PPC64 => .{ .PPC64 = @fromBackingInt(int) },
+            .PPC => .{ .PPC = @fromBackingInt(int) },
             .RISCV => .{ .RISCV = @fromBackingInt(int) },
-            .SPARCV9 => .{ .SPARC = @fromBackingInt(int) },
+            .SPARCV9, .SPARC => .{ .SPARC = @fromBackingInt(int) },
             .X86_64 => .{ .X86_64 = @fromBackingInt(int) },
+            .@"386" => .{ .@"386" = @fromBackingInt(int) },
+            .S390 => .{ .S390 = @fromBackingInt(int) },
+            .MIPS => .{ .MIPS = @fromBackingInt(int) },
+            .ARM => .{ .ARM = @fromBackingInt(int) },
             .BPF => .{ .BPF = @fromBackingInt(int) },
+            .AVR => .{ .AVR = @fromBackingInt(int) },
+            .@"68K" => .{ .@"68K" = @fromBackingInt(int) },
         };
     }
     fn unwrap(rt: MachineRelocType, elf: *const Elf) u32 {
@@ -2084,10 +2221,17 @@ const MachineRelocType = union {
             .AARCH64 => @backingInt(rt.AARCH64),
             .LOONGARCH => @backingInt(rt.LARCH),
             .PPC64 => @backingInt(rt.PPC64),
+            .PPC => @backingInt(rt.PPC),
             .RISCV => @backingInt(rt.RISCV),
-            .SPARCV9 => @backingInt(rt.SPARC),
+            .SPARCV9, .SPARC => @backingInt(rt.SPARC),
             .X86_64 => @backingInt(rt.X86_64),
+            .@"386" => @backingInt(rt.@"386"),
+            .S390 => @backingInt(rt.S390),
+            .MIPS => @backingInt(rt.MIPS),
+            .ARM => @backingInt(rt.ARM),
             .BPF => @backingInt(rt.BPF),
+            .AVR => @backingInt(rt.AVR),
+            .@"68K" => @backingInt(rt.@"68K"),
         };
     }
 };
@@ -2295,6 +2439,10 @@ const Reloc = struct {
         action: bitpack union {
             simple: Reloc.Type.Simple,
             special: Reloc.Type.Special,
+            /// With `target == .ppc`.
+            ppc: Reloc.Type.Ppc,
+            /// With `target == .avr`: `std.elf.R_AVR`.
+            avr: bitpack struct(u13) { kind: u8, _: u5 = 0 },
         },
 
         /// If a relocation is "special", indicates that using the value `.@"special"`.
@@ -2348,7 +2496,112 @@ const Reloc = struct {
             gotrel_tlsgd,
             /// Offset from the GOT base to the GOT entry with key `.{ .tlsgd0 = target_symbol }`.
             gotoff_tlsgd,
+
+            /// PowerPC: what is computed is in the `action.ppc` field too.
+            ppc,
+
+            /// AVR: `finalizeAvr` applies it, when it lays out the final file.
+            avr,
         };
+
+        /// PowerPC takes any of the usual values apart into halves of 32 bits, of which the lower
+        /// one is a number with a sign. An offset in the field of an instruction leaves the bits
+        /// around it alone.
+        const Ppc = bitpack struct(u13) {
+            of: enum(u4) {
+                /// The symbol, and how far it is.
+                abs,
+                rel,
+                /// From the base of the table of contents, 0x8000 into the GOT.
+                toc,
+                /// The GOT entries, from the same place; 32 bits: from the start of the GOT.
+                got,
+                got_tpoff,
+                got_tlsgd,
+                tpoff,
+                dtpoff,
+                /// A jump, over the PLT if it has to be, and behind a function's instructions that
+                /// find the table of contents.
+                branch,
+            },
+            part: enum(u4) { whole, lo, hi, ha, high, higha, higher, highera, highest, highesta } = .whole,
+            /// 16 bits; the same but the lower two; the offset of `bc`, and of `b`.
+            field: enum(u3) { half, ds, b14, b24 } = .half,
+            _: u2 = 0,
+
+            fn value(x: Ppc, elf: *const Elf, reloc_target: Reloc.Target, addend: u64, place: u64) u64 {
+                const S = struct {
+                    fn entry(e: *const Elf, key: GotKey) u64 {
+                        const offset = e.got.getIndex(key).? * e.targetPtrSize();
+                        return switch (e.identClass()) {
+                            .NONE, _ => unreachable,
+                            .@"32" => offset,
+                            .@"64" => offset -% ppc_toc_bias,
+                        };
+                    }
+                };
+                return switch (x.of) {
+                    .abs => reloc_target.value(elf),
+                    .rel => reloc_target.value(elf) -% place,
+                    .toc => reloc_target.value(elf) -% elf.shndx.got.vaddr(elf) -% ppc_toc_bias,
+                    .got => S.entry(elf, .{ .symbol = reloc_target.symbol }),
+                    .got_tpoff => S.entry(elf, .{ .tpoff = reloc_target.symbol }),
+                    .got_tlsgd => S.entry(elf, .{ .tlsgd0 = reloc_target.symbol }),
+                    .tpoff => elf.tpOffset(reloc_target.value(elf)),
+                    .dtpoff => reloc_target.value(elf) -% elf.dtpBias(),
+                    .branch => {
+                        if (reloc_target.pltEntry(elf)) |entry| return entry.targetAddr(elf) +% addend -% place;
+                        const to = reloc_target.value(elf);
+                        // Nobody defines this weak function: go on.
+                        if (to == 0) return 4;
+                        return to +% elf.ppcLocalEntry(reloc_target) +% addend -% place;
+                    },
+                } +% addend;
+            }
+
+            fn write(x: Ppc, val: u64, long: bool, dest_slice: []u8, target_endian: std.lang.Endian) error{ RelocationMisaligned, RelocationOverflow }!void {
+                // Addresses of 32 bits are taken modulo 2^32.
+                const signed: i64 = if (long) @bitCast(val) else @as(i32, @bitCast(@as(u32, @truncate(val))));
+                const part: i64 = switch (x.part) {
+                    .whole, .lo => signed,
+                    .hi, .high => signed >> 16,
+                    .ha, .higha => (signed +% 0x8000) >> 16,
+                    .higher => signed >> 32,
+                    .highera => (signed +% 0x8000) >> 32,
+                    .highest => signed >> 48,
+                    .highesta => (signed +% 0x8000) >> 48,
+                };
+                switch (x.part) {
+                    // Both halves together reach as far as 32 bits with a sign.
+                    .hi, .ha => if (long and std.math.cast(i16, part) == null) return error.RelocationOverflow,
+                    .whole => switch (x.field) {
+                        .half, .ds, .b14 => if (std.math.cast(i16, part) == null) return error.RelocationOverflow,
+                        .b24 => if (std.math.cast(i26, part) == null) return error.RelocationOverflow,
+                    },
+                    else => {},
+                }
+                if (x.field != .half and part & 3 != 0) return error.RelocationMisaligned;
+                const bits: u64 = @bitCast(part);
+                switch (x.field) {
+                    .half, .ds => {
+                        const mask: u16 = if (x.field == .ds) 3 else 0;
+                        const old = std.mem.readInt(u16, dest_slice[0..2], target_endian);
+                        std.mem.writeInt(u16, dest_slice[0..2], (old & mask) | (@as(u16, @truncate(bits)) & ~mask), target_endian);
+                    },
+                    .b14, .b24 => {
+                        const mask: u32 = if (x.field == .b14) 0xfffc else 0x3ff_fffc;
+                        const old = std.mem.readInt(u32, dest_slice[0..4], target_endian);
+                        std.mem.writeInt(u32, dest_slice[0..4], (old & ~mask) | (@as(u32, @truncate(bits)) & mask), target_endian);
+                    },
+                }
+            }
+        };
+        fn avrType(kind: std.elf.R_AVR) Reloc.Type {
+            return .{ .target = .avr, .action = .{ .avr = .{ .kind = @intCast(@backingInt(kind)) } } };
+        }
+        fn ppcType(x: Ppc) Reloc.Type {
+            return .{ .target = .ppc, .action = .{ .ppc = x } };
+        }
 
         /// For a "simple" relocation, after the initial value is computed according to
         /// `Reloc.Type.Target`, a `Reloc.Type.Simple` value communicates how to shift, truncate,
@@ -2381,6 +2634,7 @@ const Reloc = struct {
                 @"32",
                 @"64",
 
+                @"16[11:0]",
                 @"32[4:0]",
                 @"32[5:0]",
                 @"32[6:0]",
@@ -2427,6 +2681,7 @@ const Reloc = struct {
             /// error is emitted if not), similar to the behavior of `@shrExact`.
             shift: enum(u5) {
                 @"0",
+                @"1_exact",
                 @"2_exact",
                 @"10",
                 @"12",
@@ -2447,6 +2702,7 @@ const Reloc = struct {
             ) error{ RelocationMisaligned, RelocationOverflow }!void {
                 const shift: u6, const shift_exact: bool = switch (s.shift) {
                     .@"0" => .{ 0, false },
+                    .@"1_exact" => .{ 1, true },
                     .@"2_exact" => .{ 2, true },
                     .@"10" => .{ 10, false },
                     .@"12" => .{ 12, false },
@@ -2466,6 +2722,7 @@ const Reloc = struct {
                     .@"16" => .{ 16, 15, 0 },
                     .@"32" => .{ 32, 31, 0 },
                     .@"64" => .{ 64, 63, 0 },
+                    .@"16[11:0]"  => .{ 16, 11,  0 },
                     .@"32[4:0]"   => .{ 32,  4,  0 },
                     .@"32[5:0]"   => .{ 32,  5,  0 },
                     .@"32[6:0]"   => .{ 32,  6,  0 },
@@ -2540,6 +2797,7 @@ const Reloc = struct {
             larch_got_pcala_hi20,
             larch_got_pcala64_lo20,
             larch_got_pcala64_hi12,
+            larch_got_tpoff_pcala_hi20,
 
             sparc_olo10,
             sparc_hix22,
@@ -2555,6 +2813,98 @@ const Reloc = struct {
             /// following slot's imm field (bytes [12..16)); the opcode/registers in
             /// bytes [0..4) and [8..12) are left untouched (FEAT-001 PC2).
             sbf_lddw,
+            /// sBPF: the imm field of a call of a function of this program, see `sbf_call`.
+            sbf_call,
+
+            // One for each of `link.arm.Kind`, with its name.
+            arm_branch,
+            arm_thumb_branch,
+            arm_thumb_jump19,
+            arm_thumb_jump11,
+            arm_thumb_jump8,
+            arm_movw,
+            arm_movt,
+            arm_movw_pc,
+            arm_movt_pc,
+            arm_thumb_movw,
+            arm_thumb_movt,
+            arm_thumb_movw_pc,
+            arm_thumb_movt_pc,
+            arm_prel31,
+
+            /// `R_386_GOTOFF`: the offset of the symbol from the start of the GOT.
+            i386_gotoff,
+            /// `R_386_GOT32` and `R_386_GOT32X`: the offset of the GOT entry of the symbol from the
+            /// start of the GOT or, if the instruction has no base register, its address.
+            i386_got32,
+
+            /// `R_390_GOT20` and `R_390_GOTPLT20`: the offset of the GOT entry of the symbol from
+            /// the start of the GOT, in a displacement of 20 bits.
+            s390_got20,
+            /// `R_390_TLS_GOTIE20`: the same for the entry with the offset from the thread pointer.
+            s390_gotie20,
+            /// `R_390_GOTOFF64`: the offset of the symbol from the start of the GOT.
+            s390_gotoff64,
+
+            // One for each of `link.mips.Kind`, with its name.
+            mips_jump26,
+            mips_hi16,
+            mips_lo16,
+            mips_higher,
+            mips_highest,
+            mips_pc16,
+            mips_pc21,
+            mips_pc26,
+            mips_pc19,
+            mips_pc18,
+            mips_pchi16,
+            mips_pclo16,
+            mips_gprel16,
+            mips_gprel32,
+            mips_gprel64,
+            mips_gpneg_hi,
+            mips_gpneg_lo,
+            mips_gpdisp_hi,
+            mips_gpdisp_lo,
+            mips_got,
+            mips_got_hi,
+            mips_got_lo,
+            mips_got_sum,
+            mips_got_tprel,
+            mips_got_gd,
+            mips_ofst,
+            mips_tprel_hi,
+            mips_tprel_lo,
+            mips_dtprel_hi,
+            mips_dtprel_lo,
+
+            fn fromMips(kind: link.mips.Kind) Special {
+                return switch (kind) {
+                    inline else => |k| @field(Special, "mips_" ++ @tagName(k)),
+                };
+            }
+            fn toMips(s: Special) ?link.mips.Kind {
+                return switch (s) {
+                    inline else => |x| comptime if (std.mem.startsWith(u8, @tagName(x), "mips_"))
+                        @field(link.mips.Kind, @tagName(x)["mips_".len..])
+                    else
+                        null,
+                };
+            }
+
+            fn fromArm(kind: link.arm.Kind) Special {
+                return switch (kind) {
+                    inline else => |k| @field(Special, "arm_" ++ @tagName(k)),
+                };
+            }
+            fn toArm(s: Special) ?link.arm.Kind {
+                return switch (s) {
+                    inline else => |x| comptime if (std.mem.startsWith(u8, @tagName(x), "arm_"))
+                        @field(link.arm.Kind, @tagName(x)["arm_".len..])
+                    else
+                        null,
+                };
+            }
 
             fn applyInner(
                 s: Reloc.Type.Special,
@@ -2564,8 +2914,73 @@ const Reloc = struct {
                 dest_vaddr: u64,
                 dest_slice: []u8,
             ) error{ RelocationMisaligned, RelocationOverflow }!void {
+                if (s.toArm()) |kind| {
+                    const plt_entry = if (kind.calls()) reloc_target.pltEntry(elf) else null;
+                    const address = if (plt_entry) |x| address: {
+                        const code = x.targetAddr(elf);
+                        // `bl` can change to ARM code, as which the entry is made; jumps cannot.
+                        const jumps = switch (kind) {
+                            .thumb_branch => dest_slice[3] & 0x40 == 0,
+                            .thumb_jump19 => true,
+                            else => false,
+                        };
+                        break :address if (jumps) (code - arm_plt_way_in) | 1 else code;
+                    } else reloc_target.value(elf);
+                    return link.arm.apply(kind, dest_slice, address +% reloc_addend.unsigned, dest_vaddr, address == 0);
+                }
+                if (s.toMips()) |kind| {
+                    const a = reloc_addend.unsigned;
+                    const gp = elf.shndx.got.vaddr(elf) +% link.mips.gp_offset;
+                    const address: u64 = switch (kind.base()) {
+                        .call => if (reloc_target.pltEntry(elf)) |x| x.targetAddr(elf) else reloc_target.value(elf),
+                        .address, .from_gp, .to_gp, .tprel, .dtprel => reloc_target.value(elf),
+                        .gp, .got, .got_sum, .got_tprel, .got_gd, .addend => 0, // not needed
+                    };
+                    return link.mips.apply(kind, dest_slice, switch (kind.base()) {
+                        .address, .call => address +% a,
+                        .from_gp => address +% a -% gp,
+                        .to_gp => gp -% (address +% a),
+                        .gp => gp +% a,
+                        .addend => a,
+                        .got => elf.mipsGotOffset(.{ .symbol = reloc_target.symbol }),
+                        .got_sum => sum: {
+                            const key: GotKey = .{ .sum = .{ .target = reloc_target, .addend = reloc_addend.signed } };
+                            // Nothing else updates it when the target moves.
+                            elf.updateGotEntry(elf.got.getIndex(key).?);
+                            break :sum elf.mipsGotOffset(key);
+                        },
+                        .got_tprel => elf.mipsGotOffset(.{ .tpoff = reloc_target.symbol }),
+                        .got_gd => elf.mipsGotOffset(.{ .tlsgd0 = reloc_target.symbol }),
+                        .tprel => elf.tpOffset(address) +% a,
+                        .dtprel => address +% a -% link.mips.dtp_offset,
+                    }, dest_vaddr, address == 0, elf.identClass() == .@"64", elf.targetEndian());
+                }
                 switch (s) {
+                    else => unreachable, // above
                     .none => unreachable,
+                    .i386_gotoff => {
+                        const val = reloc_target.value(elf) +% reloc_addend.unsigned -% elf.shndx.got.vaddr(elf);
+                        std.mem.writeInt(u32, dest_slice[0..4], @truncate(val), .little);
+                    },
+                    .s390_gotoff64 => {
+                        const val = reloc_target.value(elf) +% reloc_addend.unsigned -% elf.shndx.got.vaddr(elf);
+                        std.mem.writeInt(u64, dest_slice[0..8], val, .big);
+                    },
+                    .s390_got20, .s390_gotie20 => {
+                        const index = switch (s) {
+                            .s390_got20 => elf.got.getIndex(.{ .symbol = reloc_target.symbol }).?,
+                            else => elf.got.getIndex(.{ .tpoff = reloc_target.symbol }).?,
+                        };
+                        const val: i64 = @bitCast((index * elf.targetPtrSize()) +% reloc_addend.unsigned);
+                        const disp = std.math.cast(i20, val) orelse return error.RelocationOverflow;
+                        const bits: u20 = @bitCast(disp);
+                        // The base register, the low 12 bits, the high 8 bits, and the opcode.
+                        const old = std.mem.readInt(u32, dest_slice[0..4], .big);
+                        std.mem.writeInt(u32, dest_slice[0..4], (old & 0xf000_00ff) |
+                            (@as(u32, @as(u12, @truncate(bits))) << 16) |
+                            (@as(u32, bits >> 12) << 8), .big);
+                    },
+                    .i386_got32 => unreachable, // needs the byte before it, see `Reloc.applyInner`
                     .larch_pcala_hi20 => {
                         const val = reloc_target.value(elf) +% reloc_addend.unsigned;
                         const inst: *align(1) link.loongarch.J20 = @ptrCast(dest_slice[0..4]);
@@ -2657,9 +3072,13 @@ const Reloc = struct {
                         }
                     },
 
-                    .larch_got_pcala_hi20 => {
+                    .larch_got_pcala_hi20, .larch_got_tpoff_pcala_hi20 => {
                         const got_vaddr = elf.shndx.got.vaddr(elf);
-                        const got_offset = elf.got.getIndex(.{ .symbol = reloc_target.symbol }).? * elf.targetPtrSize();
+                        const got_index = if (s == .larch_got_pcala_hi20)
+                            elf.got.getIndex(.{ .symbol = reloc_target.symbol }).?
+                        else
+                            elf.got.getIndex(.{ .tpoff = reloc_target.symbol }).?;
+                        const got_offset = got_index * elf.targetPtrSize();
                         const val = got_vaddr +% got_offset +% reloc_addend.unsigned;
                         const inst: *align(1) link.loongarch.J20 = @ptrCast(dest_slice[0..4]);
                         elf.targetStore(inst, .{
@@ -2734,6 +3153,10 @@ const Reloc = struct {
                     .sbf_lddw => {
                         const val = reloc_target.value(elf) +% reloc_addend.unsigned;
                         bpfLddwSplit(val, dest_slice, elf.targetEndian());
+                    },
+                    .sbf_call => {
+                        const val = reloc_target.value(elf) +% reloc_addend.unsigned;
+                        std.mem.writeInt(i32, dest_slice[4..8], try bpfCallImm(val, dest_vaddr), elf.targetEndian());
                     },
                     .sparc_wdisp16, .sparc_wdisp10 => {
                         const target_vaddr = if (reloc_target.pltEntry(elf)) |plt_entry|
@@ -2816,7 +3239,14 @@ const Reloc = struct {
             }
         };
 
-        fn needsGotEntry(t: Reloc.Type) ?enum { symbol, tpoff, tlsgd } {
+        /// The lower 12 bits of an address, which are the same wherever the output is loaded. (The
+        /// rest comes from an instruction that knows its own address, or is refused by itself.)
+        fn isPageOffset(t: Reloc.Type, elf: *const Elf) bool {
+            const action = t.action.simple;
+            return elf.ehdrMachine() == .LOONGARCH and action.dest == .@"32[21:10]" and action.shift == .@"0";
+        }
+
+        fn needsGotEntry(t: Reloc.Type) ?enum { symbol, sum, tpoff, tlsgd } {
             return switch (t.target) {
                 .abs,
                 .rel,
@@ -2831,6 +3261,14 @@ const Reloc = struct {
                 .gotabs_tpoff, .gotrel_tpoff, .gotoff_tpoff => .tpoff,
                 .gotabs_tlsgd, .gotrel_tlsgd, .gotoff_tlsgd => .tlsgd,
 
+                .avr => null,
+                .ppc => switch (t.action.ppc.of) {
+                    .got => .symbol,
+                    .got_tpoff => .tpoff,
+                    .got_tlsgd => .tlsgd,
+                    .abs, .rel, .toc, .tpoff, .dtpoff, .branch => null,
+                },
+
                 .special => switch (t.action.special) {
                     .none => unreachable,
 
@@ -2840,7 +3278,29 @@ const Reloc = struct {
                     .larch_b21,
                     .larch_b26,
                     .larch_call36,
+                    .arm_branch,
+                    .arm_thumb_branch,
+                    .arm_thumb_jump19,
+                    .arm_thumb_jump11,
+                    .arm_thumb_jump8,
+                    .arm_movw_pc,
+                    .arm_movt_pc,
+                    .arm_thumb_movw_pc,
+                    .arm_thumb_movt_pc,
+                    .arm_prel31,
+                    .arm_movw,
+                    .arm_movt,
+                    .arm_thumb_movw,
+                    .arm_thumb_movt,
                     .sbf_lddw,
+                    .i386_gotoff,
+                    .s390_gotoff64,
+                    .mips_jump26, .mips_hi16, .mips_lo16, .mips_higher, .mips_highest, .mips_pc16,
+                    .mips_pc21, .mips_pc26, .mips_pc19, .mips_pc18, .mips_pchi16, .mips_pclo16,
+                    .mips_gprel16, .mips_gprel32, .mips_gprel64, .mips_gpneg_hi, .mips_gpneg_lo,
+                    .mips_gpdisp_hi, .mips_gpdisp_lo, .mips_ofst, .mips_tprel_hi, .mips_tprel_lo,
+                    .mips_dtprel_hi, .mips_dtprel_lo,
+                    .sbf_call,
                     .sparc_olo10,
                     .sparc_hix22,
                     .sparc_le_hix22,
@@ -2853,7 +3313,17 @@ const Reloc = struct {
                     .larch_got_pcala64_hi12,
                     .sparc_got_op_lox10,
                     .sparc_got_op_hix22,
+                    .i386_got32,
+                    .s390_got20,
+                    .mips_got,
+                    .mips_got_hi,
+                    .mips_got_lo,
                     => .symbol,
+
+                    .mips_got_sum => .sum,
+                    .mips_got_gd => .tlsgd,
+
+                    .larch_got_tpoff_pcala_hi20, .s390_gotie20, .mips_got_tprel => .tpoff,
                 },
             };
         }
@@ -2882,6 +3352,9 @@ const Reloc = struct {
                 .gotoff_tlsgd,
                 => false,
 
+                .ppc => t.action.ppc.of == .toc,
+                .avr => false,
+
                 .special => switch (t.action.special) {
                     .none => unreachable,
 
@@ -2891,7 +3364,27 @@ const Reloc = struct {
                     .larch_b21,
                     .larch_b26,
                     .larch_call36,
+                    .arm_branch,
+                    .arm_thumb_branch,
+                    .arm_thumb_jump19,
+                    .arm_thumb_jump11,
+                    .arm_thumb_jump8,
+                    .arm_movw_pc,
+                    .arm_movt_pc,
+                    .arm_thumb_movw_pc,
+                    .arm_thumb_movt_pc,
+                    .arm_prel31,
+                    .arm_movw,
+                    .arm_movt,
+                    .arm_thumb_movw,
+                    .arm_thumb_movt,
                     .sbf_lddw,
+                    .sbf_call,
+                    .mips_jump26, .mips_hi16, .mips_lo16, .mips_higher, .mips_highest, .mips_pc16,
+                    .mips_pc21, .mips_pc26, .mips_pc19, .mips_pc18, .mips_pchi16, .mips_pclo16,
+                    .mips_got, .mips_got_hi, .mips_got_lo, .mips_got_sum, .mips_got_tprel,
+                    .mips_got_gd, .mips_ofst, .mips_tprel_hi, .mips_tprel_lo, .mips_dtprel_hi,
+                    .mips_dtprel_lo,
                     .sparc_olo10,
                     .sparc_hix22,
                     .sparc_le_hix22,
@@ -2902,9 +3395,17 @@ const Reloc = struct {
                     .larch_got_pcala_hi20,
                     .larch_got_pcala64_lo20,
                     .larch_got_pcala64_hi12,
+                    .larch_got_tpoff_pcala_hi20,
                     .sparc_got_op_lox10,
                     .sparc_got_op_hix22,
+                    .i386_gotoff,
+                    .i386_got32,
+                    .s390_gotoff64,
+                    .mips_gprel16, .mips_gprel32, .mips_gprel64, .mips_gpneg_hi, .mips_gpneg_lo,
+                    .mips_gpdisp_hi, .mips_gpdisp_lo,
                     => true,
+
+                    .s390_got20, .s390_gotie20 => false,
                 },
             };
         }
@@ -2913,11 +3414,13 @@ const Reloc = struct {
             // sBPF has no TLS at all (single-threaded on-chain code), so no
             // relocation can depend on a TLS block size. Return false before
             // consulting targetTlsVariant (which is `unreachable` for BPF).
-            if (elf.ehdrMachine() == .BPF) return false;
+            if (elf.ehdrMachine() == .BPF or elf.ehdrMachine() == .AVR) return false;
             return switch (elf.targetTlsVariant()) {
                 // In TLS variant I, the executable's TLS block starts at a fixed offset from the
                 // thread pointer, so everything is fine...
-                .I_original, .I_modified => false,
+                // (on ARM it depends on the block's alignment, which changes with its contents)
+                .I_original => elf.ehdrMachine() == .ARM and t.target == .tpoff,
+                .I_modified => false,
                 // ...but in variant II, the executable's TLS block *ends* at a fixed offset from
                 // the thread pointer, so the offset from the thread pointer to the *start* of the
                 // TLS block depends on the size of the block, and we need that offset to resolve
@@ -2941,6 +3444,8 @@ const Reloc = struct {
                     => false,
 
                     .tpoff => true,
+                    .ppc => unreachable, // variant I
+                    .avr => unreachable, // see above
 
                     .special => switch (t.action.special) {
                         .none => unreachable,
@@ -2953,10 +3458,37 @@ const Reloc = struct {
                         .larch_b21,
                         .larch_b26,
                         .larch_call36,
+                        .arm_branch,
+                        .arm_thumb_branch,
+                        .arm_thumb_jump19,
+                        .arm_thumb_jump11,
+                        .arm_thumb_jump8,
+                        .arm_movw_pc,
+                        .arm_movt_pc,
+                        .arm_thumb_movw_pc,
+                        .arm_thumb_movt_pc,
+                        .arm_prel31,
+                        .arm_movw,
+                        .arm_movt,
+                        .arm_thumb_movw,
+                        .arm_thumb_movt,
                         .sbf_lddw,
+                        .i386_gotoff,
+                        .i386_got32,
+                        .s390_got20,
+                        .s390_gotie20,
+                        .s390_gotoff64,
+                        .sbf_call,
+                        .mips_jump26, .mips_hi16, .mips_lo16, .mips_higher, .mips_highest,
+                        .mips_pc16, .mips_pc21, .mips_pc26, .mips_pc19, .mips_pc18, .mips_pchi16,
+                        .mips_pclo16, .mips_gprel16, .mips_gprel32, .mips_gprel64, .mips_gpneg_hi,
+                        .mips_gpneg_lo, .mips_gpdisp_hi, .mips_gpdisp_lo, .mips_got, .mips_got_hi,
+                        .mips_got_lo, .mips_got_sum, .mips_got_tprel, .mips_got_gd, .mips_ofst,
+                        .mips_tprel_hi, .mips_tprel_lo, .mips_dtprel_hi, .mips_dtprel_lo,
                         .larch_got_pcala_hi20,
                         .larch_got_pcala64_lo20,
                         .larch_got_pcala64_hi12,
+                        .larch_got_tpoff_pcala_hi20,
 
                         .sparc_olo10,
                         .sparc_hix22,
@@ -3128,6 +3660,9 @@ const Reloc = struct {
                     .tpoff,
                     => return,
 
+                    .ppc => if (reloc.bits.type.action.ppc.of == .abs) .illegal else return,
+                    .avr => .illegal,
+
                     .abs,
                     .pltabs,
                     .gotabs_symbol,
@@ -3135,7 +3670,7 @@ const Reloc = struct {
                     .gotabs_tlsgd,
                     => switch (reloc.bits.type.action.simple.dest.isAddr(elf)) {
                         true => .relative,
-                        false => .illegal,
+                        false => if (reloc.bits.type.isPageOffset(elf)) return else .illegal,
                     },
 
                     .special => switch (reloc.bits.type.action.special) {
@@ -3147,19 +3682,46 @@ const Reloc = struct {
                         .larch_b21,
                         .larch_b26,
                         .larch_call36,
+                        .arm_branch,
+                        .arm_thumb_branch,
+                        .arm_thumb_jump19,
+                        .arm_thumb_jump11,
+                        .arm_thumb_jump8,
+                        .arm_movw_pc,
+                        .arm_movt_pc,
+                        .arm_thumb_movw_pc,
+                        .arm_thumb_movt_pc,
+                        .arm_prel31,
                         .sbf_lddw,
+                        .i386_gotoff,
+                        .i386_got32,
+                        .s390_got20,
+                        .s390_gotie20,
+                        .s390_gotoff64,
+                        .sbf_call,
                         .sparc_wdisp10,
                         .sparc_wdisp16,
                         .sparc_le_hix22,
                         .larch_got_pcala_hi20,
                         .larch_got_pcala64_lo20,
                         .larch_got_pcala64_hi12,
+                        .larch_got_tpoff_pcala_hi20,
                         .sparc_got_op_lox10,
                         .sparc_got_op_hix22,
+                        .mips_pc16, .mips_pc21, .mips_pc26, .mips_pc19, .mips_pc18, .mips_pchi16,
+                        .mips_pclo16, .mips_gprel16, .mips_gprel32, .mips_gprel64, .mips_gpneg_hi,
+                        .mips_gpneg_lo, .mips_gpdisp_hi, .mips_gpdisp_lo, .mips_got, .mips_got_hi,
+                        .mips_got_lo, .mips_got_sum, .mips_got_tprel, .mips_got_gd, .mips_ofst,
+                        .mips_tprel_hi, .mips_tprel_lo, .mips_dtprel_hi, .mips_dtprel_lo,
                         => return,
 
                         .sparc_olo10,
                         .sparc_hix22,
+                        .arm_movw,
+                        .arm_movt,
+                        .arm_thumb_movw,
+                        .arm_thumb_movt,
+                        .mips_jump26, .mips_hi16, .mips_lo16, .mips_higher, .mips_highest,
                         => .illegal,
                     },
                 },
@@ -3173,7 +3735,7 @@ const Reloc = struct {
                     .gotabs_tlsgd,
                     => switch (reloc.bits.type.action.simple.dest.isAddr(elf)) {
                         true => .relative,
-                        false => .illegal,
+                        false => if (reloc.bits.type.isPageOffset(elf)) return else .illegal,
                     },
                     // ...although PC-relative PLT/GOT relocations don't even need that that!
                     .pltrel,
@@ -3186,6 +3748,11 @@ const Reloc = struct {
                     => return,
                     // PC-relative relocations are not valid dynamic relocations.
                     .rel => .illegal,
+                    .avr => .illegal,
+                    .ppc => switch (reloc.bits.type.action.ppc.of) {
+                        .got, .got_tpoff, .got_tlsgd, .branch => return,
+                        .abs, .rel, .toc, .tpoff, .dtpoff => .illegal,
+                    },
                     // On the few targets supporting size relocations, they are valid at runtime.
                     .size => switch (reloc.bits.type.action.simple.dest) {
                         .@"32" => .size32,
@@ -3210,17 +3777,31 @@ const Reloc = struct {
                     .special => switch (reloc.bits.type.action.special) {
                         .none => unreachable,
 
+                        // The PLT is not position-independent (before release 6).
+                        .mips_jump26, .mips_pc16, .mips_pc21, .mips_pc26,
+                        => if (elf.ehdrType() == .EXEC) return else .illegal,
+
                         .larch_b21,
                         .larch_b26,
                         .larch_call36,
+                        .arm_branch,
+                        .arm_thumb_branch,
+                        .arm_thumb_jump19,
                         .sbf_lddw,
+                        .i386_got32,
+                        .s390_got20,
+                        .s390_gotie20,
+                        .sbf_call,
                         .sparc_wdisp10,
                         .sparc_wdisp16,
                         .larch_got_pcala_hi20,
                         .larch_got_pcala64_lo20,
                         .larch_got_pcala64_hi12,
+                        .larch_got_tpoff_pcala_hi20,
                         .sparc_got_op_lox10,
                         .sparc_got_op_hix22,
+                        .mips_got, .mips_got_hi, .mips_got_lo, .mips_got_sum, .mips_got_tprel,
+                        .mips_got_gd, .mips_gpdisp_hi, .mips_gpdisp_lo, .mips_ofst,
                         => return,
 
                         .larch_pcala_hi20,
@@ -3229,6 +3810,23 @@ const Reloc = struct {
                         .sparc_olo10,
                         .sparc_hix22,
                         .sparc_le_hix22,
+                        .arm_thumb_jump11,
+                        .arm_thumb_jump8,
+                        .arm_movw_pc,
+                        .arm_movt_pc,
+                        .arm_thumb_movw_pc,
+                        .arm_thumb_movt_pc,
+                        .arm_prel31,
+                        .arm_movw,
+                        .arm_movt,
+                        .arm_thumb_movw,
+                        .arm_thumb_movt,
+                        .i386_gotoff,
+                        .s390_gotoff64,
+                        .mips_hi16, .mips_lo16, .mips_higher, .mips_highest, .mips_pc19,
+                        .mips_pc18, .mips_pchi16, .mips_pclo16, .mips_gprel16, .mips_gprel32,
+                        .mips_gprel64, .mips_gpneg_hi, .mips_gpneg_lo, .mips_tprel_hi,
+                        .mips_tprel_lo, .mips_dtprel_hi, .mips_dtprel_lo,
                         => .illegal,
                     },
                 },
@@ -3277,7 +3875,12 @@ const Reloc = struct {
                     return;
                 },
                 .relative => .relative(elf),
-                .abs_addr => .absAddr(elf),
+                .abs_addr => if (elf.ehdrMachine() != .MIPS)
+                    .absAddr(elf)
+                else if (reloc.addend.signed == 0)
+                    .globDat(elf) // see there
+                else
+                    continue :rel .illegal,
                 .dtp_off => .dtpOff(elf),
                 .tp_off => .tpOff(elf),
                 .size32 => MachineRelocType.size32(elf) orelse continue :rel .illegal,
@@ -3385,21 +3988,8 @@ const Reloc = struct {
                 const plt_entry = reloc_target.pltEntry(elf) orelse continue :type .rel;
                 break :type plt_entry.targetAddr(elf) +% reloc.addend.unsigned -% dest_vaddr;
             },
-            .dtpoff => reloc_target.value(elf) +% reloc.addend.unsigned,
-            .tpoff => switch (elf.targetTlsVariant()) {
-                .I_original => |tls| tls.tcb_size +% reloc_target.value(elf) +% reloc.addend.unsigned,
-                .I_modified => |tls| 0 -% tls.tp_off +% reloc_target.value(elf) +% reloc.addend.unsigned,
-                .II => {
-                    const tls_phndx = elf.getNode(elf.ni.tls.unwrap().?).segment;
-                    const tls_size: u64 = switch (elf.phdrSlice()) {
-                        inline else => |phdr| tls_size: {
-                            assert(elf.targetLoad(&phdr[tls_phndx].type) == .TLS);
-                            break :tls_size elf.targetLoad(&phdr[tls_phndx].memsz);
-                        },
-                    };
-                    break :type reloc_target.value(elf) +% reloc.addend.unsigned -% tls_size;
-                },
-            },
+            .dtpoff => reloc_target.value(elf) -% elf.dtpBias() +% reloc.addend.unsigned,
+            .tpoff => elf.tpOffset(reloc_target.value(elf)) +% reloc.addend.unsigned,
             .size => switch (reloc.target()) {
                 .symbol => |target_sym_id| target_sym_id.size(elf),
                 .section, .node => 0, // uses a section symbol which always have a size of 0
@@ -3448,7 +4038,36 @@ const Reloc = struct {
                 break :type got_offset +% reloc.addend.unsigned;
             },
 
-            .special => return reloc.bits.type.action.special.applyInner(
+            .avr => {
+                // What a section for the debugger says about another one of them is final already.
+                if (reloc.bits.type.action.avr.kind == @backingInt(std.elf.R_AVR.@"32"))
+                    std.mem.writeInt(u32, dest_slice[0..4], @truncate(reloc_target.value(elf) +% reloc.addend.unsigned), .little);
+                return;
+            },
+            .ppc => {
+                const how = reloc.bits.type.action.ppc;
+                if (how.of == .branch and how.field == .b24 and elf.ehdrMachine() == .PPC64)
+                    try elf.ppcRestoreToc(dest_slice, reloc_target.pltEntry(elf) != null);
+                return how.write(how.value(elf, reloc_target, reloc.addend.unsigned, dest_vaddr), elf.identClass() == .@"64", dest_slice, elf.targetEndian());
+            },
+
+            .special => if (reloc.bits.type.action.special == .i386_got32) {
+                const got_vaddr = elf.shndx.got.vaddr(elf);
+                const got_offset = elf.got.getIndex(.{ .symbol = reloc.target_payload.symbol }).? * elf.targetPtrSize();
+                const val = got_offset +% reloc.addend.unsigned;
+                // Mode 0 with register 5 is an address without a base register. Such code is not
+                // position-independent, so there is nothing right to write in a PIE or a DSO.
+                const absolute = reloc.offset > 0 and
+                    reloc.node.slice(&elf.mf)[@intCast(reloc.offset - 1)] & 0xc7 == 0x05;
+                if (absolute and elf.ehdrType() != .EXEC) return error.RelocationOverflow;
+                std.mem.writeInt(
+                    u32,
+                    dest_slice[0..4],
+                    @truncate(if (absolute) got_vaddr +% val else val),
+                    .little,
+                );
+                return;
+            } else return reloc.bits.type.action.special.applyInner(
                 elf,
                 reloc_target,
                 reloc.addend,
@@ -3475,10 +4094,18 @@ const Reloc = struct {
                     .@"32" => assert(reloc.bits.type.action.simple.dest == .@"32"),
                     .@"64" => assert(reloc.bits.type.action.simple.dest == .@"64"),
                 }
-                assert(reloc.bits.type.action.simple.cast == .unsigned);
                 assert(reloc.bits.type.action.simple.shift == .@"0");
                 elf.shndx.rela_dyn.relaSetOffset(elf, rela_index, dest_vaddr);
-                elf.shndx.rela_dyn.relaSetAddend(elf, rela_index, target_value);
+                elf.shndx.rela_dyn.relaSetAddend(elf, rela_index, switch (reloc.bits.type.action.simple.cast) {
+                    .unsigned => target_value,
+                    // Addresses are taken modulo 2^32 for 32-bit x86.
+                    .trunc => switch (elf.identClass()) {
+                        .NONE, _ => unreachable,
+                        .@"32" => @as(u32, @truncate(target_value)),
+                        .@"64" => target_value,
+                    },
+                    .signed => unreachable,
+                });
                 return;
             },
         };
@@ -3535,6 +4162,9 @@ const GotKey = union(enum) {
 
     /// Value is the section virtual address.
     section: Section.Index,
+
+    /// Value is the address of the target, which is not a global symbol, with the addend (MIPS).
+    sum: struct { target: Reloc.Target, addend: i64 },
 
     /// Value is the signed offset of the given symbol from the TLS pointer.
     tpoff: Symbol.Id,
@@ -3722,7 +4352,7 @@ fn ensureDynsymHashCapacity(elf: *Elf, max_dynsym_count: u32) Error!void {
                 if (nbucket >= min_buckets) {
                     // We don't need to add any buckets, but we still need to make sure the section is large
                     // enough to fit `max_dynsym_count` chains.
-                    const need_size = @sizeOf(info.Header()) + (nbucket + max_dynsym_count) * 4;
+                    const need_size = @sizeOf(info.Header()) + (nbucket + max_dynsym_count) * @sizeOf(info.Int());
                     try elf.shndx.hash.node(elf).ensureMinimumSize(gpa, &elf.mf, need_size);
                     return;
                 }
@@ -3734,7 +4364,7 @@ fn ensureDynsymHashCapacity(elf: *Elf, max_dynsym_count: u32) Error!void {
             const new_nbucket = min_buckets * 2;
 
             {
-                const need_size = @sizeOf(info.Header()) + (new_nbucket + max_dynsym_count) * 4;
+                const need_size = @sizeOf(info.Header()) + (new_nbucket + max_dynsym_count) * @sizeOf(info.Int());
                 try elf.shndx.hash.node(elf).ensureMinimumSize(gpa, &elf.mf, need_size);
             }
 
@@ -3876,6 +4506,8 @@ const AddLocalSymbolOptions = struct {
     size: u64,
     type: std.elf.STT,
     shndx: Section.Index,
+    /// The upper bits of `st_other`: the processor's.
+    other: u5 = 0,
 };
 fn addLocalSymbol(elf: *Elf, opts: AddLocalSymbolOptions) Error!Symbol.LocalIndex {
     const gpa = elf.base.comp.gpa;
@@ -3976,7 +4608,7 @@ fn addLocalSymbol(elf: *Elf, opts: AddLocalSymbolOptions) Error!Symbol.LocalInde
                 .value = @intCast(opts.value),
                 .size = @intCast(opts.size),
                 .info = .{ .type = opts.type, .bind = .LOCAL },
-                .other = .{ .visibility = .DEFAULT },
+                .other = .{ .visibility = .DEFAULT, .unused = opts.other },
                 .shndx = shndx,
             };
             if (elf.targetEndian() != std.lang.Endian.native) {
@@ -4160,6 +4792,7 @@ fn addGlobalSymbol(elf: *Elf, opts: Symbol.Global.AddOptions) (error{
                 .type = opts.type,
                 .shndx = opts.shndx,
                 .is_common = false,
+                .other = opts.other,
             });
             force_apply_relocs = true;
         } else switch (opts.bind) {
@@ -4173,6 +4806,7 @@ fn addGlobalSymbol(elf: *Elf, opts: Symbol.Global.AddOptions) (error{
                         .type = opts.type,
                         .shndx = opts.shndx,
                         .is_common = false,
+                        .other = opts.other,
                     });
                     force_apply_relocs = true;
                 } else {
@@ -4187,6 +4821,7 @@ fn addGlobalSymbol(elf: *Elf, opts: Symbol.Global.AddOptions) (error{
                         .type = opts.type,
                         .shndx = opts.shndx,
                         .is_common = false,
+                        .other = opts.other,
                     });
                     force_apply_relocs = true;
                 },
@@ -4302,6 +4937,7 @@ fn addGlobalSymbol(elf: *Elf, opts: Symbol.Global.AddOptions) (error{
             .type = opts.type,
             .shndx = opts.shndx,
             .is_common = false,
+            .other = opts.other,
         });
     }
 
@@ -4717,7 +5353,8 @@ fn updateGlobalDynamic(elf: *Elf, orig_gsi: Symbol.Global.Index, force_apply_rel
         },
         .canonical_plt => {
             const old_sym_val = gsi.id().value(elf);
-            const plt_entry_addr = gsi.pltEntry(elf).?.targetAddr(elf);
+            const plt_entry_addr = gsi.pltEntry(elf).?.targetAddr(elf) +
+                @as(u64, if (elf.ehdrMachine() == .PPC64) ppc_plt_canonical else 0);
             if (old_sym_val != plt_entry_addr) {
                 switch (elf.symPtr(gsi.ptr(elf).symtab_index)) {
                     inline else => |sym| {
@@ -4812,6 +5449,7 @@ fn setGlobalSymbolValue(elf: *Elf, gsi: Symbol.Global.Index, new: struct {
     type: ?std.elf.STT,
     shndx: Section.Index,
     is_common: bool,
+    other: u5 = 0,
 }) Error!void {
     const shndx = try new.shndx.toSection(elf);
     const global_ptr = gsi.ptr(elf);
@@ -4849,6 +5487,7 @@ fn setGlobalSymbolValue(elf: *Elf, gsi: Symbol.Global.Index, new: struct {
             elf.targetStore(&sym.value, @intCast(new.value));
             if (new.size) |size| elf.targetStore(&sym.size, @intCast(size));
             elf.targetStore(&sym.shndx, shndx);
+            elf.targetStore(&sym.other, .{ .visibility = elf.targetLoad(&sym.other).visibility, .unused = new.other });
             switch (elf.shndx.symtab_shndx) {
                 .UNDEF => assert(shndx != std.elf.SHN_XINDEX),
                 else => |symtab_shndx| elf.targetStore(
@@ -4947,7 +5586,7 @@ fn mergeGlobalSymbolVisibility(
     switch (elf.symPtr(gsi.ptr(elf).symtab_index)) {
         inline else => |sym| elf.targetStore(
             &sym.other,
-            .{ .visibility = new_visibility },
+            .{ .visibility = new_visibility, .unused = elf.targetLoad(&sym.other).unused },
         ),
     }
 
@@ -5446,6 +6085,8 @@ const Symbol = struct {
             bind: Symbol.Global.Bind,
             visibility: std.elf.STV,
             shndx: Section.Index,
+            /// The upper bits of `st_other`: the processor's.
+            other: u5 = 0,
         };
     };
 
@@ -5806,7 +6447,7 @@ fn lazySymbolInner(elf: *Elf, lazy: link.File.LazySymbol) Error!link.File.Symbol
     const comp = elf.base.comp;
     const gpa = comp.gpa;
 
-    try elf.nodes.ensureUnusedCapacity(gpa, 2); // parent_ni, node
+    try elf.nodes.ensureUnusedCapacity(gpa, 3); // range, range end, node
     try elf.lazy.getPtr(lazy.kind).map.ensureUnusedCapacity(gpa, 1);
 
     const gop = elf.lazy.getPtr(lazy.kind).map.getOrPutAssumeCapacity(lazy.ty);
@@ -5824,7 +6465,7 @@ fn lazySymbolInner(elf: *Elf, lazy: link.File.LazySymbol) Error!link.File.Symbol
                     .small => target_util.minFunctionAlignment(target),
                 });
             },
-            .const_data => .@"1",
+            .const_data => elf.dataAlign(.@"1"),
         };
         const parent_ni = switch (lazy.kind) {
             .code => try Zav.Range.getOrCreate(elf, shndx_ni, .compile_unit_ranges, alignment),
@@ -5834,6 +6475,9 @@ fn lazySymbolInner(elf: *Elf, lazy: link.File.LazySymbol) Error!link.File.Symbol
         const node = elf.addNodeAssumeCapacity(
             try parent_ni.addFloatingChild(gpa, &elf.mf, .{
                 .alignment = alignment,
+                // At the start of its parent it would otherwise count as in place already, and
+                // its symbol would keep the value 0.
+                .moved = true,
             }),
             switch (lazy.kind) {
                 .code => .{ .lazy_code = @fromBackingInt(@intCast(gop.index)) },
@@ -5936,7 +6580,8 @@ pub fn addReloc(
         error.MappedFileIo => return diags.fail("failed to write output file: {t}", .{elf.mf.io_err.?}),
         error.UnknownRelocation => unreachable, // codegen bug
         error.NonStaticRelocation => unreachable, // codegen bug
-        error.UnimplementedRelocation => unreachable, // codegen bug (asking Elf2 for a relocation it does not support)
+        // Inline assembly can ask for any.
+        error.UnimplementedRelocation => return diags.fail("relocation type '{f}' is not supported for this symbol", .{@"type".fmt(elf)}),
     };
 }
 pub fn navSymbol(elf: *Elf, nav_index: InternPool.Nav.Index) link.Error!link.File.SymbolId {
@@ -5960,6 +6605,7 @@ pub fn navSymbol(elf: *Elf, nav_index: InternPool.Nav.Index) link.Error!link.Fil
     return nmi.zav(elf).symbol().id().toTypeErased();
 }
 pub fn relocSymAddr(elf: *Elf, reloc_info: link.File.RelocInfo) link.Error!void {
+    const target: Symbol.Id = .fromTypeErased(reloc_info.target);
     try elf.addReloc(
         switch (reloc_info.parent) {
             .none => unreachable,
@@ -5967,9 +6613,14 @@ pub fn relocSymAddr(elf: *Elf, reloc_info: link.File.RelocInfo) link.Error!void 
             .debug_output => |debug_output| debug_output.dwarf2.info_writer.node,
         },
         reloc_info.offset,
-        .{ .symbol = .fromTypeErased(reloc_info.target) },
+        .{ .symbol = target },
         reloc_info.addend,
-        .absAddr(elf),
+        // Pointers have half the size of what the file's format calls an address, and those to
+        // functions count words.
+        if (elf.ehdrMachine() == .AVR)
+            .{ .AVR = if (target.index(elf).type(elf) == .FUNC) .@"16_PM" else .@"16" }
+        else
+            .absAddr(elf),
     );
 }
 pub fn uavSymbol(
@@ -6042,6 +6693,32 @@ fn create(
     const machine = EhdrMachine.fromElf(target.toElfMachine()) orelse {
         std.debug.panic("TODO(Elf2): add support for target machine '{t}'", .{target.toElfMachine()});
     };
+    if (machine == .ARM and @"type" != .REL and comp.config.link_mode == .dynamic and target.cpu.has(.arm, .mclass)) {
+        // The table of linked functions is ARM code.
+        return comp.link_diags.fail("microcontrollers have no dynamic linking", .{});
+    }
+    if (machine == .AVR and @"type" != .REL) {
+        if (comp.config.link_mode == .dynamic) return comp.link_diags.fail("AVR has no dynamic linking", .{});
+        if (comp.config.incremental) return comp.link_diags.fail("AVR: only object files can be updated incrementally, not programs", .{});
+        if (target.cpu.arch.endian() != std.lang.Endian.native) return comp.link_diags.fail("AVR: no programs on a big-endian computer, only object files", .{});
+    }
+    if (machine == .MIPS and target.abi.isN32()) {
+        return comp.link_diags.fail("MIPS: the ABI N32 is not supported without LLD", .{});
+    }
+    if (machine == .MIPS and comp.config.incremental and
+        (@"type" != .EXEC or comp.config.link_mode == .dynamic))
+    {
+        // `finishRel` and `finishMipsInfo`.
+        return comp.link_diags.fail("MIPS: only static executables can be updated incrementally, not outputs with relocations", .{});
+    }
+    if (hasRel(machine, @"type") and comp.config.incremental and
+        (@"type" != .EXEC or comp.config.link_mode == .dynamic))
+    {
+        // `finishRel` turns the relocation sections into their final form, which is not updatable.
+        return comp.link_diags.fail("32-bit {s}: only static executables can be updated incrementally, not outputs with relocations", .{
+            if (machine == .ARM) "ARM" else "x86",
+        });
+    }
     const maybe_interp = switch (comp.config.link_mode) {
         .static => null,
         .dynamic => switch (comp.config.output_mode) {
@@ -6160,6 +6837,8 @@ fn create(
         .plt = .empty,
         .plt_first_reloc = .none,
         .eh_frame_hdr_first_reloc = .none,
+        .arm_unwinds = false,
+        .arm_exidx_phndx = 0,
         .needed = .empty,
         .inputs = .empty,
         .input_pending_index = 0,
@@ -6177,6 +6856,8 @@ fn create(
         .pending_uavs = .empty,
         .relocs = .empty,
         .got_relocs = .empty,
+        .mips_gp_disp = .null,
+        .got_symbol = .null,
         .tls_size_relocs = .empty,
         .section_by_name = .empty,
         .changed_symtab_index = .empty,
@@ -6222,6 +6903,7 @@ fn create(
     });
     elf.base.file = file;
     try elf.mf.map(comp.gpa, io, file);
+    elf.mf.compacts = !comp.config.incremental and !options.enable_link_snapshots;
 
     try elf.initHeaders(arena, class, data, osabi, @"type", machine, maybe_interp);
     return elf;
@@ -6311,9 +6993,15 @@ fn initHeaders(
     // sole exception: it is ET_DYN yet emits no GOT/PLT (design §4.4), so the
     // scaffold is suppressed ONLY for the BPF machine. All other targets —
     // including non-dynamic static executables — keep the original behavior.
-    const emit_got_plt = @"type" != .REL and machine != .BPF;
-    const have_eh_frame = machine == .X86_64 and comp.config.any_unwind_tables;
-    const have_self_hosted_debug_info = machine == .X86_64 and switch (comp.config.debug_format) {
+    // AVR has none either: `finalizeAvr` makes the program.
+    const emit_got_plt = @"type" != .REL and machine != .BPF and machine != .AVR;
+    const have_arm_attributes = @"type" == .REL and machine == .ARM and arm_attributes.have;
+    elf.arm_unwinds = @"type" != .REL and armUnwinds(comp);
+    // Not a linked program of Solana: `finalizeBpfSolanaObject` keeps nothing for debuggers.
+    const described = machine.debugArch(@"type") != null;
+    const have_eh_frame = described and !machine.onlyDebugFrame() and comp.config.any_unwind_tables;
+    const have_debug_frame = machine.onlyDebugFrame() or !comp.config.any_unwind_tables;
+    const have_self_hosted_debug_info = described and switch (comp.config.debug_format) {
         .strip => false,
         .dwarf => comp.zcu != null and !comp.config.use_llvm,
         .code_view, .nsdi => unreachable,
@@ -6335,6 +7023,8 @@ fn initHeaders(
     const node_block_align = elf.mf.flags.block_size;
 
     const plt: PltInfo = .fromMachine(machine);
+    // Its entries only know how to jump to a function that is known.
+    if (machine == .PPC64 or machine == .PPC or machine == .@"68K" or machine == .SPARC) elf.options.z_now = true;
 
     const shnum: u32 = shnum: {
         var shnum: u32 = 1; // reserved ("null") shdr
@@ -6349,6 +7039,7 @@ fn initHeaders(
         shnum += @intFromBool(comp.config.any_non_single_threaded); // .tdata
         shnum += @intFromBool(comp.config.any_non_single_threaded); // .tbss
         shnum += 1; // .data.rel.ro
+        if (have_arm_attributes) shnum += 1; // .ARM.attributes
         if (have_dynamic) {
             shnum += 1; // .dynamic
             shnum += 1; // .dynstr
@@ -6367,7 +7058,7 @@ fn initHeaders(
         if (have_self_hosted_debug_info) {
             shnum += 1; // .debug_abbrev
             shnum += 1; // .debug_addr
-            shnum += @intFromBool(!comp.config.any_unwind_tables); // .debug_frame
+            shnum += @intFromBool(have_debug_frame); // .debug_frame
             shnum += 1; // .debug_info
             shnum += 1; // .debug_line
             shnum += 1; // .debug_line_str
@@ -6404,6 +7095,7 @@ fn initHeaders(
         relro: u32,
         gnu_eh_frame: u32,
         gnu_stack: u32,
+        arm_exidx: u32,
     }, const phnum: u32 = ph: {
         switch (@"type") {
             .REL => break :ph .{ undefined, 0 },
@@ -6460,6 +7152,10 @@ fn initHeaders(
                     defer phnum += 1;
                     break :phndx phnum;
                 },
+                .arm_exidx = if (elf.arm_unwinds) phndx: {
+                    defer phnum += 1;
+                    break :phndx phnum;
+                } else undefined,
             },
             // (I don't actually want the trailing comma below, but a `zig fmt` bug forces it.)
             phnum,
@@ -6477,7 +7173,7 @@ fn initHeaders(
         @as(usize, if (is_archive) 3 else 0) + // .archive, .archive_header, .archive_elf_member_header
         3 + // `.elf`, `.ehdr`, and `.shdr` nodes
         (shnum - 1 - nobits_shnum) + // -1 because the SHN_UNDEF shdr does not have a `.section` node
-        (phnum -| 1) + // -1 because the GNU_STACK phdr does not have a `.segment` node
+        (phnum -| 1 -| @intFromBool(elf.arm_unwinds)) + // the phdrs GNU_STACK and ARM_EXIDX do not have a `.segment` node
         expected_merge_sections_len +
         @intFromBool(have_eh_frame and @"type" != .REL); // eh_frame_footer
 
@@ -6631,6 +7327,10 @@ fn initHeaders(
         }
 
         elf.phdrs[phndx.gnu_stack] = .none;
+        if (elf.arm_unwinds) {
+            elf.phdrs[phndx.arm_exidx] = .none;
+            elf.arm_exidx_phndx = phndx.arm_exidx;
+        }
     } else {
         elf.ni.rodata = elf.ni.elf;
         elf.ni.text = elf.ni.elf;
@@ -6664,7 +7364,7 @@ fn initHeaders(
                 .abiversion = 0,
             };
             ehdr.type = @"type".toElf();
-            ehdr.machine = machine.toElf();
+            ehdr.machine = if (machine == .SPARC and sparcPlus(comp)) .SPARC32PLUS else machine.toElf();
             ehdr.version = 1;
             ehdr.entry = 0;
             ehdr.phoff = 0;
@@ -6690,10 +7390,20 @@ fn initHeaders(
                         .le_data = false,
                     },
                 } },
-                .X86_64 => .{ .int = 0 },
+                // The registers have 64 bits, but for those that a window keeps.
+                .SPARC => .{ .int = if (sparcPlus(comp)) 0x100 else 0 },
+                .X86_64, .@"386", .S390 => .{ .int = 0 },
+                // Version 5 of the EABI, and how floats are passed.
+                .ARM => .{ .int = @as(u32, 0x0500_0000) | @as(u32, if (comp.getTarget().abi.float() == .soft) 0x200 else 0x400) },
+                .MIPS => .{ .int = link.mips.flags(comp.getTarget(), comp.config.pic or @"type" == .DYN) },
                 // sBPFv3 reference objects carry e_flags == 0x3 (FEAT-001 PC3).
                 .BPF => .{ .int = 0x3 },
-                .PPC64, .RISCV => @panic(@tagName(machine)),
+                .AVR => .{ .int = link.avr.flags(&comp.getTarget().cpu) },
+                // The ABI with local entries (ELFv2).
+                .PPC64 => .{ .int = 2 },
+                // None of the flags is for a 68020 or later.
+                .PPC, .@"68K" => .{ .int = 0 },
+                .RISCV => @panic(@tagName(machine)),
             };
             ehdr.ehsize = @sizeOf(ElfN.Ehdr);
             ehdr.phentsize = @sizeOf(ElfN.Phdr);
@@ -6859,6 +7569,18 @@ fn initHeaders(
                     .@"align" = 1,
                 };
 
+                // `finishArmUnwind` fills it in.
+                if (elf.arm_unwinds) phdr[phndx.arm_exidx] = .{
+                    .type = .NULL,
+                    .offset = 0,
+                    .vaddr = 0,
+                    .paddr = 0,
+                    .filesz = 0,
+                    .memsz = 0,
+                    .flags = .{ .R = true },
+                    .@"align" = 4,
+                };
+
                 if (target_endian != std.lang.Endian.native) {
                     std.mem.byteSwapAllElements(ElfN.Phdr, phdr);
                 }
@@ -6964,6 +7686,17 @@ fn initHeaders(
         .node_tag = null,
     });
 
+    if (have_arm_attributes) {
+        var buf: arm_attributes.Buffer = undefined;
+        const contents = arm_attributes.contents(&comp.root_mod.resolved_target.result, &buf);
+        const attributes_shndx = try elf.addSection(elf.ni.elf, .{
+            .name = ".ARM.attributes",
+            .type = std.elf.SHT.ARM_ATTRIBUTES,
+            .size = contents.len,
+            .node_tag = .custom,
+        });
+        @memcpy(attributes_shndx.node(elf).slice(&elf.mf)[0..contents.len], contents);
+    }
     if (@"type" != .REL) {
         // sBPF (Solana) emits a static, relocation-free ET_DYN with no GOT/PLT
         // and no dynamic sections (design §4.4 / FEAT-001 PC3: the artifact has
@@ -6979,11 +7712,12 @@ fn initHeaders(
             .type = .PROGBITS,
             // Reserve space for the reserved words, populated later.
             .size = switch (machine) {
-                .AARCH64, .PPC64, .RISCV => @panic(@tagName(machine)),
-                .X86_64 => 3 * elf.targetPtrSize(),
-                .LOONGARCH, .SPARCV9 => elf.targetPtrSize(),
+                .AARCH64, .RISCV => @panic(@tagName(machine)),
+                .X86_64, .@"386", .PPC, .@"68K" => 3 * elf.targetPtrSize(),
+                .LOONGARCH, .SPARCV9, .SPARC, .ARM, .S390, .PPC64 => elf.targetPtrSize(),
+                .MIPS => 2 * elf.targetPtrSize(),
                 // sBPF has no GOT (unreachable: BPF never enters this block).
-                .BPF => unreachable,
+                .BPF, .AVR => unreachable,
             },
             .flags = .{ .WRITE = true, .ALLOC = true },
             .addralign = addr_align,
@@ -7122,7 +7856,7 @@ fn initHeaders(
                 inline else => |ct_class| @sizeOf(ct_class.ElfN().Rela),
             };
             elf.shndx.rela_dyn = try elf.addSection(elf.ni.rodata, .{
-                .name = ".rela.dyn",
+                .name = if (elf.outputsRel()) ".rel.dyn" else ".rela.dyn", // see `finishRel`
                 .type = .RELA,
                 .flags = .{ .ALLOC = true },
                 .link = elf.shndx.dynsym.toSectionIndex().?,
@@ -7132,7 +7866,7 @@ fn initHeaders(
                 .node_tag = .custom,
             });
             elf.shndx.rela_plt = try elf.addSection(elf.ni.rodata, .{
-                .name = ".rela.plt",
+                .name = if (elf.outputsRel()) ".rel.plt" else ".rela.plt",
                 .type = .RELA,
                 .flags = .{ .ALLOC = true, .INFO_LINK = true },
                 .link = elf.shndx.dynsym.toSectionIndex().?,
@@ -7244,7 +7978,9 @@ fn initHeaders(
 
             switch (machine) {
                 // sBPF has no PLT (static, relocation-free artifact).
-                .AARCH64, .PPC64, .RISCV, .BPF => @panic(@tagName(machine)),
+                .AARCH64, .RISCV, .BPF, .AVR => @panic(@tagName(machine)),
+                // The first entry stays empty: `DF_BIND_NOW` leaves nothing to resolve later.
+                .PPC64, .PPC, .@"68K" => {},
                 .X86_64 => {
                     elf.section_first_target_reloc.putAssumeCapacityNoClobber(elf.shndx.got_plt, .none);
                     const plt_ni = elf.shndx.plt.node(elf);
@@ -7345,7 +8081,96 @@ fn initHeaders(
                         error.UnimplementedRelocation => unreachable,
                     };
                 },
-                .SPARCV9 => {},
+                .SPARCV9, .SPARC => {},
+                // The dynamic loader binds all functions before anything runs. Nothing comes here.
+                .MIPS => for (0..4) |i| {
+                    const code = elf.shndx.plt.node(elf).slice(&elf.mf)[4 * i ..][0..4];
+                    std.mem.writeInt(u32, code, 0x0000000d, elf.targetEndian()); // break
+                },
+                .S390 => {
+                    elf.section_first_target_reloc.putAssumeCapacityNoClobber(elf.shndx.got_plt, .none);
+                    const plt_ni = elf.shndx.plt.node(elf);
+                    // An entry comes here with the offset of its relocation in r1. The resolver takes
+                    // the link map and that offset from the save area of the caller.
+                    @memcpy(plt_ni.slice(&elf.mf)[0..32], &[32]u8{
+                        0xe3, 0x10, 0xf0, 0x38, 0x00, 0x24, // stg  %r1,56(%r15)
+                        0xc0, 0x10, 0x00, 0x00, 0x00, 0x00, // larl %r1,.got.plt
+                        0xd2, 0x07, 0xf0, 0x30, 0x10, 0x08, // mvc  48(8,%r15),8(%r1)
+                        0xe3, 0x10, 0x10, 0x10, 0x00, 0x04, // lg   %r1,16(%r1)
+                        0x07, 0xf1, //                         br   %r1
+                        0x07, 0x00, 0x07, 0x00, 0x07, 0x00, // nopr
+                    });
+                    elf.plt_first_reloc = @fromBackingInt(@intCast(elf.relocs.items.len));
+                    try elf.ensureUnusedRelocCapacity(plt_ni, 1);
+                    elf.addRelocAssumeCapacity(
+                        plt_ni,
+                        8,
+                        .{ .section = elf.shndx.got_plt },
+                        2,
+                        .{ .S390 = .PC32DBL },
+                    ) catch |err| switch (err) {
+                        else => |e| return e,
+                        error.UnknownRelocation => unreachable,
+                        error.NonStaticRelocation => unreachable,
+                        error.UnimplementedRelocation => unreachable,
+                    };
+                },
+                .ARM => {
+                    elf.section_first_target_reloc.putAssumeCapacityNoClobber(elf.shndx.got_plt, .none);
+                    const plt_ni = elf.shndx.plt.node(elf);
+                    // The entry that was called has the address of its slot in ip.
+                    for ([5]u32{
+                        0xe52d_e004, // str lr, [sp, #-4]!
+                        0xe59f_e004, // ldr lr, [pc, #4]
+                        0xe08f_e00e, // add lr, pc, lr
+                        0xe5be_f008, // ldr pc, [lr, #8]!
+                        0, // .word .got.plt - .
+                    }, 0..) |word, k| {
+                        std.mem.writeInt(u32, plt_ni.slice(&elf.mf)[4 * k ..][0..4], word, .little);
+                    }
+                    elf.plt_first_reloc = @fromBackingInt(@intCast(elf.relocs.items.len));
+                    try elf.ensureUnusedRelocCapacity(plt_ni, 1);
+                    elf.addRelocAssumeCapacity(
+                        plt_ni,
+                        16,
+                        .{ .section = elf.shndx.got_plt },
+                        0,
+                        .{ .ARM = .REL32 },
+                    ) catch |err| switch (err) {
+                        else => |e| return e,
+                        error.UnknownRelocation => unreachable,
+                        error.NonStaticRelocation => unreachable,
+                        error.UnimplementedRelocation => unreachable,
+                    };
+                },
+                .@"386" => {
+                    elf.section_first_target_reloc.putAssumeCapacityNoClobber(elf.shndx.got_plt, .none);
+                    const plt_ni = elf.shndx.plt.node(elf);
+                    // Position-independent code has the address of the GOT in ebx when it comes here.
+                    @memcpy(plt_ni.slice(&elf.mf)[0..16], if (@"type" == .DYN) &[16]u8{
+                        0xff, 0xb3, 0x00, 0x00, 0x00, 0x00, // push 0x0(%ebx)
+                        0xff, 0xa3, 0x00, 0x00, 0x00, 0x00, // jmp *0x0(%ebx)
+                        0x0f, 0x1f, 0x40, 0x00, // nopl 0x0(%eax)
+                    } else &[16]u8{
+                        0xff, 0x35, 0x00, 0x00, 0x00, 0x00, // push 0x0
+                        0xff, 0x25, 0x00, 0x00, 0x00, 0x00, // jmp *0x0
+                        0x0f, 0x1f, 0x40, 0x00, // nopl 0x0(%eax)
+                    });
+                    elf.plt_first_reloc = @fromBackingInt(@intCast(elf.relocs.items.len));
+                    try elf.ensureUnusedRelocCapacity(plt_ni, 2);
+                    for ([2]u8{ 2, 8 }, [2]i64{ 4, 8 }) |offset, addend| elf.addRelocAssumeCapacity(
+                        plt_ni,
+                        offset,
+                        .{ .section = elf.shndx.got_plt },
+                        addend,
+                        .{ .@"386" = if (@"type" == .DYN) .GOTOFF else .@"32" },
+                    ) catch |err| switch (err) {
+                        else => |e| return e,
+                        error.UnknownRelocation => unreachable,
+                        error.NonStaticRelocation => unreachable,
+                        error.UnimplementedRelocation => unreachable,
+                    };
+                },
             }
         }
         if (have_eh_frame) {
@@ -7400,12 +8225,19 @@ fn initHeaders(
 
         // Populate reserved GOT words.
         switch (machine) {
-            .AARCH64, .PPC64, .RISCV => @panic(@tagName(machine)),
+            .AARCH64, .RISCV => @panic(@tagName(machine)),
+            .PPC64 => {
+                // for `TOC`; the word is the address of the table of contents, see `updateGotEntry`
+                elf.section_first_target_reloc.putAssumeCapacityNoClobber(elf.shndx.got, .none);
+                try elf.got.ensureUnusedCapacity(gpa, 1);
+                elf.got.putAssumeCapacityNoClobber(.{ .reserved = 0 }, .none);
+                elf.updateGotEntry(0);
+            },
             // sBPF has no GOT, so there are no reserved words to populate (the .got
             // section was created with size 0 above).
-            .BPF => {},
-            .X86_64 => {
-                // used by `GOTPC64`/`GOTPC32` in `addRelocAssumeCapacity`
+            .BPF, .AVR => {},
+            .X86_64, .@"386", .PPC, .@"68K" => {
+                // used by `GOTPC64`/`GOTPC32`/`GOTPC` in `addRelocAssumeCapacity`
                 elf.section_first_target_reloc.putAssumeCapacityNoClobber(elf.shndx.got, .none);
 
                 try elf.got.ensureUnusedCapacity(gpa, 3);
@@ -7416,7 +8248,15 @@ fn initHeaders(
                 elf.got.putAssumeCapacityNoClobber(.{ .reserved = 1 }, .none);
                 elf.got.putAssumeCapacityNoClobber(.{ .reserved = 2 }, .none);
             },
-            .LOONGARCH, .SPARCV9 => {
+            .MIPS => {
+                // For the dynamic loader. The highest bit of the second says that it is one too.
+                try elf.got.ensureUnusedCapacity(gpa, 2);
+                elf.got.putAssumeCapacityNoClobber(.{ .reserved = 0 }, .none);
+                elf.got.putAssumeCapacityNoClobber(.{ .reserved = 1 }, .none);
+            },
+            .LOONGARCH, .SPARCV9, .SPARC, .ARM, .S390 => {
+                // for `BASE_PREL`, `GOTPC` and `GOTPCDBL` in `addRelocAssumeCapacity`
+                if (machine == .ARM or machine == .S390) elf.section_first_target_reloc.putAssumeCapacityNoClobber(elf.shndx.got, .none);
                 try elf.got.ensureUnusedCapacity(gpa, 1);
                 elf.got.putAssumeCapacityNoClobber(switch (have_dynamic) {
                     true => .{ .section = elf.shndx.dynamic },
@@ -7483,21 +8323,27 @@ fn initHeaders(
                 error.UndefinedDefaultVersion => unreachable, // not a versioned symbol
                 else => |e| return e,
             };
-            _ = elf.addGlobalSymbol(.{
+            const got_symbol = elf.addGlobalSymbol(.{
                 .node = .wrap(elf.shndx.got.node(elf)),
                 .name = "_GLOBAL_OFFSET_TABLE_",
                 .value = switch (machine) {
                     .AARCH64,
                     .LOONGARCH,
                     .PPC64,
+                    .PPC,
                     .RISCV,
-                    .SPARCV9,
+                    .SPARCV9, .SPARC,
+                    // `GOTPC` and `GOT32` below agree with this, and those of ARM.
+                    .@"386",
+                    .ARM,
+                    .S390,
+                    .MIPS,
+                    .@"68K",
                     => elf.shndx.got.vaddr(elf),
                     // sBPF never reaches here (have_dynamic is false).
-                    .BPF => unreachable,
+                    .BPF, .AVR => unreachable,
 
                     //.QDSP6,
-                    //.@"386",
                     .X86_64,
                     => elf.shndx.got_plt.vaddr(elf),
                 },
@@ -7512,7 +8358,45 @@ fn initHeaders(
                 error.UndefinedDefaultVersion => unreachable, // not a versioned symbol
                 else => |e| return e,
             };
+            elf.got_symbol = got_symbol.id();
         }
+        if (machine == .MIPS) {
+            for ([_][]const u8{ "_gp", "__gnu_local_gp", "_gp_disp" }) |name| {
+                // The last one has no address: see `addRelocAssumeCapacity`.
+                const disp = name.len == "_gp_disp".len;
+                const gsi = elf.addGlobalSymbol(.{
+                    .node = if (disp) .none else .wrap(elf.shndx.got.node(elf)),
+                    .name = name,
+                    .value = if (disp) 0 else elf.shndx.got.vaddr(elf) + link.mips.gp_offset,
+                    .size = 0,
+                    .type = .NOTYPE,
+                    .bind = .strong,
+                    .visibility = .HIDDEN,
+                    .shndx = if (disp) .ABS else elf.shndx.got,
+                }) catch |err| switch (err) {
+                    error.MultipleDefinitions => unreachable, // no inputs are processed yet
+                    error.MultipleDefaultVersions => unreachable, // not a versioned symbol
+                    error.UndefinedDefaultVersion => unreachable, // not a versioned symbol
+                    else => |e| return e,
+                };
+                if (disp) elf.mips_gp_disp = gsi.id();
+            }
+        }
+        if (machine == .PPC64) _ = elf.addGlobalSymbol(.{
+            .node = .wrap(elf.shndx.got.node(elf)),
+            .name = ".TOC.",
+            .value = elf.shndx.got.vaddr(elf) + ppc_toc_bias,
+            .size = 0,
+            .type = .NOTYPE,
+            .bind = .strong,
+            .visibility = .HIDDEN,
+            .shndx = elf.shndx.got,
+        }) catch |err| switch (err) {
+            error.MultipleDefinitions => unreachable, // no inputs are processed yet
+            error.MultipleDefaultVersions => unreachable, // not a versioned symbol
+            error.UndefinedDefaultVersion => unreachable, // not a versioned symbol
+            else => |e| return e,
+        };
         _ = elf.addGlobalSymbol(.{
             .node = .none,
             .name = "__init_array_start",
@@ -7657,7 +8541,7 @@ fn initHeaders(
             .node_align = elf.mf.flags.block_size,
             .node_tag = .custom,
         });
-        if (!comp.config.any_unwind_tables) elf.shndx.debug_frame = try elf.addSection(elf.ni.elf, .{
+        if (have_debug_frame) elf.shndx.debug_frame = try elf.addSection(elf.ni.elf, .{
             .name = ".debug_frame",
             .addralign = addr_align,
             .node_align = elf.mf.flags.block_size,
@@ -7721,7 +8605,7 @@ fn initHeaders(
                 continue :entry .disabled,
             .Obj => continue :entry .disabled,
         },
-        .enabled => continue :entry .{ .named = "_start" },
+        .enabled => continue :entry .{ .named = if (elf.ehdrMachine() == .MIPS) "__start" else "_start" },
         .disabled => .none,
         .named => |sym_name| .wrap(elf.addGlobalSymbol(.{
             .node = .none,
@@ -7750,10 +8634,10 @@ fn initHeaders(
     }
 
     if (have_dynamic) elf.dynamic = .{
-        .flags = if (elf.options.z_now) @backingInt(std.elf.DT.Flags{ .BIND_NOW = true }) else 0,
+        .flags = if (elf.options.z_now or machine == .MIPS) @backingInt(std.elf.DT.Flags{ .BIND_NOW = true }) else 0,
         .flags_1 = flags_1: {
             var flags_1: u32 = 0;
-            if (elf.options.z_now) flags_1 |= @backingInt(std.elf.DT.Flags1{ .NOW = true });
+            if (elf.options.z_now or machine == .MIPS) flags_1 |= @backingInt(std.elf.DT.Flags1{ .NOW = true });
             if (comp.config.output_mode == .Exe and comp.config.pie) flags_1 |= @backingInt(std.elf.DT.Flags1{ .PIE = true });
             break :flags_1 flags_1;
         },
@@ -7884,7 +8768,11 @@ fn getNodeVAddr(elf: *const Elf, ni: MappedFile.Node.Index) u64 {
         .debug_rnglists_module,
         .debug_str_offsets,
         => elf.computeNodeVAddr(ni),
-        inline .nav, .uav, .lazy_code, .lazy_const_data => |mi| mi.zav(elf).symbol().id().value(elf),
+        // Where the bytes are: without the bit that a Thumb function's symbol has.
+        inline .nav, .uav, .lazy_code, .lazy_const_data => |mi| node: {
+            const id = mi.zav(elf).symbol().id();
+            break :node id.value(elf) & ~@as(u64, elf.thumbBit(id));
+        },
     };
 }
 
@@ -8039,7 +8927,9 @@ pub fn resetNodeRelocs(elf: *Elf, ni: MappedFile.Node.Index) void {
             if (reloc.node != ni) {
                 for (opts.skip_nodes) |skip_node| {
                     if (reloc.node.toOptional() == skip_node) break;
-                } else break;
+                } else if (elf.getNode(reloc.node) != .debug_rnglists_compile_unit) break;
+                // The first symbol in a section adds a range to the compilation unit, and that may
+                // happen between two relocations of the node that refers to it.
                 continue;
             }
             const ri: Reloc.Index = @fromBackingInt(@intCast(reloc_index));
@@ -8066,7 +8956,9 @@ fn applyNodeRelocs(
             if (reloc.node != node) {
                 for (opts.skip_nodes) |skip_node| {
                     if (reloc.node.toOptional() == skip_node) break;
-                } else break;
+                } else if (elf.getNode(reloc.node) != .debug_rnglists_compile_unit) break;
+                // The first symbol in a section adds a range to the compilation unit, and that may
+                // happen between two relocations of the node that refers to it.
                 continue;
             }
             reloc.apply(elf);
@@ -8096,10 +8988,19 @@ const EhdrMachine = enum(u16) {
     AARCH64 = @backingInt(std.elf.EM.AARCH64),
     LOONGARCH = @backingInt(std.elf.EM.LOONGARCH),
     PPC64 = @backingInt(std.elf.EM.PPC64),
+    PPC = @backingInt(std.elf.EM.PPC),
     RISCV = @backingInt(std.elf.EM.RISCV),
     SPARCV9 = @backingInt(std.elf.EM.SPARCV9),
+    /// 32 bits. Files for V9 processors have another number, see `sparcPlus`.
+    SPARC = @backingInt(std.elf.EM.SPARC),
     X86_64 = @backingInt(std.elf.EM.X86_64),
+    @"386" = @backingInt(std.elf.EM.@"386"),
+    ARM = @backingInt(std.elf.EM.ARM),
+    S390 = @backingInt(std.elf.EM.S390),
+    MIPS = @backingInt(std.elf.EM.MIPS),
     BPF = @backingInt(std.elf.EM.BPF),
+    AVR = @backingInt(std.elf.EM.AVR),
+    @"68K" = @backingInt(std.elf.EM.@"68K"),
 
     fn toElf(m: EhdrMachine) std.elf.EM {
         return @bitCast(m);
@@ -8107,6 +9008,30 @@ const EhdrMachine = enum(u16) {
     /// Returns `null` if `m` is not a supported ELF machine architecture.
     fn fromElf(m: std.elf.EM) ?EhdrMachine {
         return std.enums.fromInt(EhdrMachine, @backingInt(m));
+    }
+    /// `null` if the code generator for `m` does not describe its frames and source positions yet.
+    fn debugArch(m: EhdrMachine, file: EhdrType) ?std.Target.Cpu.Arch {
+        return switch (m) {
+            .X86_64 => .x86_64,
+            .@"386" => .x86,
+            .S390 => .s390x,
+            .MIPS => .mips, // the tables are the same for all of them
+            // Either order of bytes: the tables are the same.
+            .PPC64 => .powerpc64,
+            .PPC => .powerpc,
+            .SPARCV9 => .sparc64,
+            .SPARC => .sparc,
+            .AVR => .avr,
+            .@"68K" => .m68k,
+            .LOONGARCH => .loongarch64,
+            .ARM => .arm,
+            .BPF => if (file == .REL) .bpfel else null,
+            else => null,
+        };
+    }
+    /// See `Dwarf.frameFormat`.
+    fn onlyDebugFrame(m: EhdrMachine) bool {
+        return m == .ARM or m == .BPF;
     }
 };
 /// Like `std.elf.ET`, but only includes the types of ELF file we can produce, so that we can use
@@ -8119,6 +9044,10 @@ const EhdrType = enum(u16) {
         return @bitCast(t);
     }
 };
+/// SPARC of 32 bits: whether the program needs a V9 processor.
+fn sparcPlus(comp: *const Compilation) bool {
+    return comp.getTarget().cpu.has(.sparc, .v9);
+}
 fn ehdrMachine(elf: *const Elf) EhdrMachine {
     // We used to get this value from `elf.ni.ehdr`, but it turns out this function is called often
     // enough to see measurable performance gains from memoizing its result on `Elf`.
@@ -8137,18 +9066,31 @@ fn baseLoadableSegmentVAddr(elf: *const Elf) u64 {
         .EXEC => switch (elf.ehdrMachine()) {
             .AARCH64 => 0x200000,
             .LOONGARCH => 0x10000,
-            .PPC64 => 0x10000000,
+            .PPC64, .PPC => 0x10000000,
             .RISCV => 0x10000,
             .SPARCV9 => 0x100000,
+            .SPARC => 0x10000,
             .X86_64 => 0x200000,
+            .@"386" => 0x400000,
+            .ARM => 0x10000,
+            .S390 => 0x1000000,
+            .MIPS => 0x400000,
             // sBPF deploys as ET_DYN (base 0); .text lives at the fixed high VA
             // 0x100000000 in the Solana contract (FEAT-001 PC3). EXEC output is
             // not produced for sBPF, but keep the arm consistent.
             .BPF => 0x100000000,
+            // Not the final addresses: see `finalizeAvr`.
+            .AVR => 0x10000,
+            .@"68K" => 0x80000000,
         },
     };
 }
 
+/// The address of a Thumb function has its lowest bit set.
+fn thumbBit(elf: *const Elf, symbol: Symbol.Id) u1 {
+    if (elf.ehdrMachine() != .ARM or !elf.base.comp.getTarget().cpu.arch.isThumb()) return 0;
+    return @intFromBool(symbol.index(elf).type(elf) == .FUNC);
+}
 fn targetPtrSize(elf: *const Elf) u8 {
     return elf.identClass().size();
 }
@@ -8159,24 +9101,24 @@ fn targetPageAlign(elf: *const Elf) Alignment {
     return .fromByteUnits(switch (elf.ehdrMachine()) {
         .AARCH64 => 0x10000,
         .LOONGARCH => 0x10000,
-        .PPC64 => 0x10000,
+        .PPC64, .PPC => 0x10000,
         .RISCV => 0x1000,
         .SPARCV9 => 0x100000,
-        .X86_64 => 0x1000,
+        .SPARC => 0x10000,
+        .X86_64, .@"386", .S390 => 0x1000,
+        // Some kernels have pages of 64 KiB.
+        .ARM => 0x10000,
+        .MIPS => 0x10000,
         // sBPF segments are mapped by the Solana loader with 8-byte alignment, not
         // OS page granularity (FEAT-001 PC3: both LOAD segments have p_align 0x8).
         .BPF => 0x8,
+        .AVR => 0x8,
+        .@"68K" => 0x2000,
 
-        //.@"68K" => 0x2000,
         //.AMDGPU => 0x10000,
         //.ARC_COMPACT2 => 0x2000,
-        //.AVR => 0x1,
-        //.MIPS => 0x10000,
         //.MSP430 => 0x4,
-        //.PPC => 0x10000,
         //.QDSP6 => 0x10000,
-        //.SPARC => 0x10000,
-        //.SPARC32PLUS => 0x10000,
     });
 }
 fn targetEndian(elf: *const Elf) std.lang.Endian {
@@ -8194,13 +9136,49 @@ fn targetTlsVariant(elf: *const Elf) union(enum) {
 } {
     return switch (elf.ehdrMachine()) {
         .AARCH64 => .{ .I_original = .{ .tcb_size = 2 * elf.targetPtrSize() } },
-        .LOONGARCH => .{ .I_original = .{ .tcb_size = elf.targetPtrSize() } },
-        .PPC64 => .{ .I_modified = .{ .tp_off = 0x7000 } },
+        .LOONGARCH => .{ .I_modified = .{ .tp_off = 0 } },
+        .PPC64, .PPC, .@"68K" => .{ .I_modified = .{ .tp_off = 0x7000 } },
         .RISCV => .{ .I_modified = .{ .tp_off = 0 } },
-        .SPARCV9 => .II,
-        .X86_64 => .II,
+        .SPARCV9, .SPARC => .II,
+        .X86_64, .@"386", .S390 => .II,
+        .MIPS => .{ .I_modified = .{ .tp_off = link.mips.tp_offset } },
+        .ARM => .{ .I_original = .{ .tcb_size = 2 * elf.targetPtrSize() } },
         // sBPF has no TLS: on-chain code is single-threaded.
-        .BPF => unreachable,
+        .BPF, .AVR => unreachable,
+    };
+}
+
+/// Whether relocations keep their addends in the bytes that they change, see `finishRel`.
+fn outputsRel(elf: *const Elf) bool {
+    return switch (elf.ehdrMachine()) {
+        .MIPS => elf.identClass() == .@"32",
+        else => |machine| hasRel(machine, elf.ehdrType()),
+    };
+}
+/// From `_gp` to an entry of the GOT.
+fn mipsGotOffset(elf: *const Elf, key: GotKey) u64 {
+    return @as(u64, elf.got.getIndex(key).?) * elf.targetPtrSize() -% link.mips.gp_offset;
+}
+
+/// From the thread pointer to `value` bytes into the executable's TLS block.
+fn tpOffset(elf: *const Elf, value: u64) u64 {
+    switch (elf.targetTlsVariant()) {
+        .I_original => |tls| if (elf.ehdrMachine() != .ARM) return tls.tcb_size +% value,
+        .I_modified => |tls| return value -% tls.tp_off,
+        .II => {},
+    }
+    const tls_phndx = elf.getNode(elf.ni.tls.unwrap().?).segment;
+    const size: u64, const alignment: u64 = switch (elf.phdrSlice()) {
+        inline else => |phdr| tls: {
+            assert(elf.targetLoad(&phdr[tls_phndx].type) == .TLS);
+            break :tls .{ elf.targetLoad(&phdr[tls_phndx].memsz), elf.targetLoad(&phdr[tls_phndx].@"align") };
+        },
+    };
+    return switch (elf.targetTlsVariant()) {
+        // The block comes after two words, at the next multiple of its alignment.
+        .I_original => |tls| std.mem.alignForward(u64, tls.tcb_size, @max(alignment, 1)) +% value,
+        .I_modified => unreachable,
+        .II => value -% size,
     };
 }
 
@@ -8226,7 +9204,9 @@ const PltEntry = enum(u32) {
         if (plt.plt_sec) |plt_sec| {
             return elf.shndx.plt_sec.vaddr(elf) +% @backingInt(plt_entry) * plt_sec.entry_size;
         } else {
-            return elf.shndx.plt.vaddr(elf) +% (plt.header_entries + @backingInt(plt_entry)) * plt.entry_size;
+            // On ARM, an entry begins with the way into it for jumps from Thumb code.
+            const skip: u8 = if (elf.ehdrMachine() == .ARM) arm_plt_way_in else 0;
+            return elf.shndx.plt.vaddr(elf) +% (plt.header_entries + @backingInt(plt_entry)) * plt.entry_size + skip;
         }
     }
 
@@ -8272,7 +9252,7 @@ const PltInfo = struct {
             // a zeroed no-PLT descriptor (rather than panicking) lets the BPF
             // non-dynamic path proceed. No .plt/.got.plt content is ever emitted
             // for BPF because have_dynamic is false (design §4.4).
-            .BPF => .{
+            .BPF, .AVR => .{
                 .got_plt = null,
                 .plt_sec = null,
                 .@"align" = .@"8",
@@ -8286,7 +9266,30 @@ const PltInfo = struct {
                 .entry_size = 16,
                 .header_entries = 2,
             },
-            .PPC64, .RISCV => @panic(@tagName(machine)),
+            // See `writePpcPltEntry`.
+            .PPC64 => .{
+                .got_plt = .{ .header_entries = 2 },
+                .plt_sec = null,
+                .@"align" = .@"16",
+                .entry_size = 48,
+                .header_entries = 1,
+            },
+            .PPC => .{
+                .got_plt = .{ .header_entries = 3 },
+                .plt_sec = null,
+                .@"align" = .@"16",
+                .entry_size = 32,
+                .header_entries = 1,
+            },
+            // See `writeM68kPltEntry`.
+            .@"68K" => .{
+                .got_plt = .{ .header_entries = 3 },
+                .plt_sec = null,
+                .@"align" = .@"8",
+                .entry_size = 8,
+                .header_entries = 1,
+            },
+            .RISCV => @panic(@tagName(machine)),
             .LOONGARCH => .{
                 .got_plt = .{ .header_entries = 2 },
                 .plt_sec = null,
@@ -8300,6 +9303,43 @@ const PltInfo = struct {
                 .@"align" = .fromByteUnits(256),
                 .entry_size = 32,
                 .header_entries = 4,
+            },
+            // The dynamic loader writes them. One is three instructions; here there is room for what
+            // stands behind the jump at its end.
+            .SPARC => .{
+                .got_plt = null,
+                .plt_sec = null,
+                .@"align" = .@"16",
+                .entry_size = 16,
+                .header_entries = 3,
+            },
+            .ARM => .{
+                .got_plt = .{ .header_entries = 3 },
+                .plt_sec = null,
+                .@"align" = .@"4",
+                .entry_size = 20,
+                .header_entries = 1,
+            },
+            .@"386" => .{
+                .got_plt = .{ .header_entries = 3 },
+                .plt_sec = null,
+                .@"align" = .@"16",
+                .entry_size = 16,
+                .header_entries = 1,
+            },
+            .S390 => .{
+                .got_plt = .{ .header_entries = 3 },
+                .plt_sec = null,
+                .@"align" = .@"16",
+                .entry_size = 32,
+                .header_entries = 1,
+            },
+            .MIPS => .{
+                .got_plt = .{ .header_entries = 2 },
+                .plt_sec = null,
+                .@"align" = .@"16",
+                .entry_size = 16,
+                .header_entries = 1,
             },
             .X86_64 => .{
                 .got_plt = .{ .header_entries = 3 },
@@ -8335,8 +9375,9 @@ const DynsymHashInfo = enum(u32) {
 };
 fn targetDynsymHashInfo(elf: *const Elf) DynsymHashInfo {
     return switch (elf.ehdrMachine()) {
+        // Alpha would need this too.
+        .S390 => .@"8",
         else => .@"4",
-        // TODO: Alpha and S390x will need to use either `."@4"` or `.@"8"` depending on `elf.identClass()`.
     };
 }
 fn targetLoad(elf: *const Elf, ptr: anytype) @typeInfo(@TypeOf(ptr)).pointer.child {
@@ -8348,7 +9389,7 @@ fn targetLoad(elf: *const Elf, ptr: anytype) @typeInfo(@TypeOf(ptr)).pointer.chi
         .int => std.mem.toNative(Child, ptr.*, elf.targetEndian()),
         .@"enum" => |@"enum"| @fromBackingInt(elf.targetLoad(@as(*align(alignment) const @"enum".tag_type, @ptrCast(ptr)))),
         .@"struct" => |@"struct"| @bitCast(
-            elf.targetLoad(@as(*align(alignment) @"struct".backing_integer.?, @ptrCast(ptr))),
+            elf.targetLoad(@as(*align(alignment) const @"struct".backing_integer.?, @ptrCast(ptr))),
         ),
     };
 }
@@ -8557,6 +9598,8 @@ fn mapInputSection(elf: *Elf, opts: struct {
                     if (std.mem.startsWith(u8, opts.name, ".data.")) break :name ".data";
                     if (std.mem.startsWith(u8, opts.name, ".tdata.")) break :name ".tdata";
                     if (std.mem.startsWith(u8, opts.name, ".gcc_except_table.")) break :name ".gcc_except_table";
+                    if (std.mem.startsWith(u8, opts.name, ".ARM.exidx.")) break :name ".ARM.exidx";
+                    if (std.mem.startsWith(u8, opts.name, ".ARM.extab.")) break :name ".ARM.extab";
                     if (std.mem.eql(u8, opts.name, ".bss")) break :name ".bss";
                     if (std.mem.startsWith(u8, opts.name, ".bss.")) break :name ".bss";
                     if (std.mem.eql(u8, opts.name, ".tbss")) break :name ".tbss";
@@ -8716,6 +9759,33 @@ fn navMapIndex(elf: *Elf, zcu: *Zcu, nav_index: InternPool.Nav.Index) Error!Node
 
                 }
             }
+            // AVR: constants that stay in the program memory, by which 64 KB of it.
+            const flash: ?[]const u8 = switch (nav.resolved.?.@"addrspace") {
+                .flash => if (is_code) null else ".progmem.data",
+                .flash1 => ".progmem1.data",
+                .flash2 => ".progmem2.data",
+                .flash3 => ".progmem3.data",
+                .flash4 => ".progmem4.data",
+                .flash5 => ".progmem5.data",
+                else => null,
+            };
+            if (flash) |name| if (elf.mapInputSection(.{
+                .name = name,
+                .flags = .{ .ALLOC = true },
+                .entsize = 0,
+                .type = .PROGBITS,
+            })) |shndx| {
+                break :section shndx;
+            } else |err| switch (err) {
+                else => |e| return e,
+                error.StripSection,
+                error.TlsSectionUnavailable,
+                error.UnsupportedSectionFlags,
+                error.SectionTypeConflict,
+                error.SectionFlagsConflict,
+                error.UnsupportedNobitsSection,
+                => return elf.base.comp.link_diags.fail("the section {q} holds something else than constants", .{name}),
+            };
             if (elf.base.comp.config.any_non_single_threaded and nav.resolved.?.@"threadlocal") {
                 break :section elf.shndx.tdata;
             } else if (!nav.resolved.?.@"const") {
@@ -8739,10 +9809,10 @@ fn navMapIndex(elf: *Elf, zcu: *Zcu, nav_index: InternPool.Nav.Index) Error!Node
                     }.maxStrict(Type.fromInterned(nav.resolved.?.type).abiAlignment(zcu)),
                 });
             },
-            else => switch (nav.resolved.?.@"align") {
+            else => elf.dataAlign(switch (nav.resolved.?.@"align") {
                 .none => .fromIp(Type.fromInterned(nav.resolved.?.type).abiAlignment(zcu)),
                 else => |a| .fromIp(a),
-            },
+            }),
         };
         const parent_ni = if (is_code)
             try Zav.Range.getOrCreate(elf, shndx_ni, .compile_unit_ranges, alignment)
@@ -8751,6 +9821,7 @@ fn navMapIndex(elf: *Elf, zcu: *Zcu, nav_index: InternPool.Nav.Index) Error!Node
         try shndx.ensureAligned(elf, alignment);
         const node = elf.addNodeAssumeCapacity(try parent_ni.addFloatingChild(gpa, &elf.mf, .{
             .alignment = alignment,
+            .moved = true, // as in `lazySymbolInner`
         }), .{ .nav = nmi });
         nav_gop.value_ptr.* = .{
             .first_symbol = .null,
@@ -8768,6 +9839,11 @@ fn navMapIndex(elf: *Elf, zcu: *Zcu, nav_index: InternPool.Nav.Index) Error!Node
     return nmi;
 }
 
+/// The alignment of a symbol for data. `larl` of s390x only forms even addresses, so that its ABI
+/// aligns every symbol to at least 2 bytes.
+fn dataAlign(elf: *const Elf, alignment: Alignment) Alignment {
+    return if (elf.ehdrMachine() == .S390) alignment.max(.@"2") else alignment;
+}
 fn uavMapIndex(
     elf: *Elf,
     uav_val: InternPool.Index,
@@ -8781,10 +9857,10 @@ fn uavMapIndex(
     try elf.pending_uavs.ensureUnusedCapacity(gpa, 1);
 
     const abi_align = Value.fromInterned(uav_val).typeOf(zcu).abiAlignment(zcu);
-    const resolved_align: Alignment = switch (uav_align) {
+    const resolved_align = elf.dataAlign(switch (uav_align) {
         .none => .fromIp(abi_align),
         else => |a| .fromIp(a.maxStrict(abi_align)),
-    };
+    });
 
     const uav_gop = elf.uavs.getOrPutAssumeCapacity(uav_val);
     const umi: Node.UavMapIndex = @fromBackingInt(@intCast(uav_gop.index));
@@ -9105,7 +10181,7 @@ fn loadObject(
             const ehdr = try r.peekStruct(ElfN.Ehdr, target_endian);
 
             if (ehdr.type != .REL) return diags.failParse(path, "unsupported object type", .{});
-            if (ehdr.machine != elf.ehdrMachine().toElf())
+            if (ehdr.machine != elf.ehdrMachine().toElf() and !(ehdr.machine == .SPARC32PLUS and elf.ehdrMachine() == .SPARC and sparcPlus(elf.base.comp)))
                 return diags.failParse(path, "bad machine", .{});
             if (ehdr.shoff == 0) return diags.failParse(path, "missing section headers", .{});
             try fr.seekTo(fl.offset + ehdr.shoff);
@@ -9206,6 +10282,27 @@ fn loadObject(
                 for (sections[1..]) |*section| {
                     if (section.shdr.name >= shstrtab.len) continue;
                     const name = std.mem.sliceTo(shstrtab[section.shdr.name..], 0);
+
+                    // The unwinder's index, and what the object needs of the processor
+                    // (`SHT.X86_64_UNWIND` has the same number as the former).
+                    if (elf.ehdrMachine() == .ARM) {
+                        if (section.shdr.type == std.elf.SHT.ARM_ATTRIBUTES) continue;
+                        const index = section.shdr.type == std.elf.SHT.ARM_EXIDX;
+                        if (index or std.mem.startsWith(u8, name, ".ARM.extab")) {
+                            if (!elf.arm_unwinds) continue;
+                            if (index) {
+                                section.shdr.type = .PROGBITS;
+                                section.shdr.flags.shf.LINK_ORDER = false;
+                                // Keeps its pairs of words in step where there is room between two of them.
+                                section.shdr.addralign = 8;
+                            }
+                        }
+                    }
+                    if (elf.ehdrMachine() == .MIPS) switch (section.shdr.type) {
+                        .MIPS_REGINFO, .MIPS_OPTIONS, .MIPS_ABIFLAGS => continue,
+                        .MIPS_DWARF => section.shdr.type = .PROGBITS,
+                        else => if (std.mem.eql(u8, name, ".pdr") or std.mem.eql(u8, name, ".gnu.attributes")) continue,
+                    };
 
                     switch (section.shdr.type) {
                         .NULL,
@@ -9868,6 +10965,7 @@ fn loadObject(
                                 .size = input_symbol.size,
                                 .type = sym_type,
                                 .shndx = output_shndx,
+                                .other = input_symbol.other.unused,
                             });
                             symbol.* = .{ .symbol = lsi.id() };
                         },
@@ -9885,6 +10983,7 @@ fn loadObject(
                                 },
                                 .visibility = input_symbol.other.visibility,
                                 .shndx = output_shndx,
+                                .other = input_symbol.other.unused,
                             }) catch |err| switch (err) {
                                 error.MultipleDefinitions => return diags.failParse(
                                     path,
@@ -9962,11 +11061,68 @@ fn loadObject(
                             .{ rel_sec.shdr.size, rel_sec.shdr.entsize },
                         );
                         try elf.ensureUnusedRelocCapacity(loc_node, relnum);
+                        // These keep the addends in the bytes that are relocated.
+                        const in_place = sht == .REL and switch (elf.ehdrMachine()) {
+                            .@"386", .ARM, .MIPS => true,
+                            else => false,
+                        };
+                        const mips32 = elf.ehdrMachine() == .MIPS and ElfN == std.elf.Elf32;
+                        if (in_place and elf.ehdrMachine() == .MIPS and !mips32) return diags.failParse(
+                            path,
+                            "relocations without addends in an object of 64-bit MIPS",
+                            .{},
+                        );
+                        if (in_place and loc_sec.shdr.flags.shf.COMPRESSED) return diags.failParse(
+                            path,
+                            "relocations without addends in the compressed section {q}",
+                            .{std.mem.sliceTo(shstrtab[loc_sec.shdr.name..], 0)},
+                        );
+                        const loc_bytes = try gpa.alloc(u8, if (in_place) @intCast(loc_sec.shdr.size) else 0);
+                        defer gpa.free(loc_bytes);
+                        if (in_place) {
+                            try fr.seekTo(fl.offset + loc_sec.shdr.offset);
+                            try r.readSliceAll(loc_bytes);
+                        }
+                        // Those of MIPS depend on others of the section.
+                        const mips_entries = try gpa.alloc(link.mips.Entry, if (mips32) relnum else 0);
+                        defer gpa.free(mips_entries);
+                        if (mips32) {
+                            try fr.seekTo(fl.offset + rel_sec.shdr.offset);
+                            for (mips_entries) |*entry| {
+                                const rel = try r.peekStruct(Rel, target_endian);
+                                try r.discardAll64(rel_sec.shdr.entsize);
+                                const sym: u32 = rel.info.sym;
+                                entry.* = .{
+                                    .kind = @fromBackingInt(@as(u32, rel.info.type)),
+                                    .symbol = sym,
+                                    .local = sym == 0 or sym > symmap.items.len or switch (symmap.items[sym - 1]) {
+                                        .symbol => |symbol| symbol.kind == .local,
+                                        .input_section => true,
+                                    },
+                                    .at = rel.offset -% loc_sec.shdr.addr,
+                                    .addend = rel.addend,
+                                };
+                            }
+                            if (!try link.mips.complete(gpa, mips_entries, if (in_place) loc_bytes else null, target_endian))
+                                return diags.failParse(path, "relocation outside of its section", .{});
+                        }
                         try fr.seekTo(fl.offset + rel_sec.shdr.offset);
-                        for (0..relnum) |_| {
-                            const rel = try r.peekStruct(Rel, target_endian);
+                        for (0..relnum) |rel_index| {
+                            var rel = try r.peekStruct(Rel, target_endian);
                             try r.discardAll64(rel_sec.shdr.entsize);
+                            if (ElfN == std.elf.Elf64 and elf.ehdrMachine() == .MIPS and target_endian == .little)
+                                rel.info = @bitCast(link.mips.unswapInfo(@bitCast(rel.info)));
                             if (rel.info.sym == 0) continue;
+                            const rel_addend: i64 = if (mips32) mips_entries[rel_index].addend else if (in_place) implicit: {
+                                const at = rel.offset -% loc_sec.shdr.addr;
+                                const number: u32 = @intCast(rel.info.type);
+                                const known = if (elf.ehdrMachine() == .ARM)
+                                    link.arm.implicitAddend(@fromBackingInt(number), loc_bytes, at)
+                                else
+                                    implicitAddend386(@fromBackingInt(number), loc_bytes, at);
+                                break :implicit known orelse
+                                    return diags.failParse(path, "relocation outside of its section", .{});
+                            } else rel.addend;
                             const si = rel.info.sym - 1;
                             if (si > symmap.items.len) return diags.failParse(
                                 path,
@@ -9983,7 +11139,7 @@ fn loadObject(
                                         );
                                         continue;
                                     },
-                                    else => .{ .{ .symbol = symbol }, rel.addend },
+                                    else => .{ .{ .symbol = symbol }, rel_addend },
                                 },
                                 .input_section => |input_shndx| switch (sections[input_shndx].placement) {
                                     .none => {
@@ -10001,26 +11157,29 @@ fn loadObject(
                                     },
                                     .progbits => |isi| .{
                                         .{ .node = isi.ptr(elf).node },
-                                        rel.addend,
+                                        rel_addend,
                                     },
                                     .merge => |merge| .{
                                         .{ .node = merge.index.ptr(elf).node },
-                                        @bitCast(merge.map.get(std.math.cast(u32, rel.addend) orelse {
+                                        @bitCast(merge.map.get(std.math.cast(u32, rel_addend) orelse {
                                             diags.addParseError(
                                                 path,
                                                 "unsupported addend {d} for merge section",
-                                                .{rel.addend},
+                                                .{rel_addend},
                                             );
                                             continue;
                                         })),
                                     },
                                     .nobits => |nobits| .{
                                         .{ .section = nobits.shndx },
-                                        @as(i64, @bitCast(nobits.offset)) +% rel.addend,
+                                        @as(i64, @bitCast(nobits.offset)) +% rel_addend,
                                     },
                                 },
                             };
-                            const rt: MachineRelocType = .wrap(rel.info.type, elf);
+                            const rt: MachineRelocType = .wrap(
+                                if (mips32) @backingInt(mips_entries[rel_index].kind) else rel.info.type,
+                                elf,
+                            );
                             elf.addRelocAssumeCapacity(
                                 loc_node,
                                 rel.offset - loc_sec.shdr.addr,
@@ -10053,6 +11212,28 @@ fn loadObject(
             if (input_has_tbss) try elf.ni.tls.unwrap().?.resized(gpa, &elf.mf);
         },
     }
+}
+/// The addend of a relocation in an `SHT.REL` section, or null when it is not inside `bytes`.
+fn implicitAddend386(kind: std.elf.R_386, bytes: []const u8, at: u64) ?i64 {
+    const size: usize = switch (kind) {
+        .NONE => return 0,
+        .@"8", .PC8 => 1,
+        .@"16", .PC16 => 2,
+        else => 4,
+    };
+    if (at > bytes.len or bytes.len - at < size) return null;
+    const x = bytes[@intCast(at)..];
+    return switch (size) {
+        1 => @as(i8, @bitCast(x[0])),
+        2 => std.mem.readInt(i16, x[0..2], .little),
+        else => std.mem.readInt(i32, x[0..4], .little),
+    };
+}
+test implicitAddend386 {
+    const bytes = [_]u8{ 0xe8, 0xfc, 0xff, 0xff, 0xff, 0x80 };
+    try std.testing.expectEqual(-4, implicitAddend386(.PC32, &bytes, 1).?);
+    try std.testing.expectEqual(-128, implicitAddend386(.PC8, &bytes, 5).?);
+    try std.testing.expectEqual(null, implicitAddend386(.@"32", &bytes, 3));
 }
 /// This function may resize the archive header, so therefore invalidates `member_ar_hdr`.
 fn populateArchiveMemberName(elf: *Elf, member_ar_hdr: *std.elf.ar_hdr, member_name: []const u8) Error!void {
@@ -10121,7 +11302,7 @@ fn loadDso(
             const ElfN = class.ElfN();
             const ehdr = try r.peekStruct(ElfN.Ehdr, target_endian);
             if (ehdr.type != .DYN) return diags.failParse(path, "unsupported dso type", .{});
-            if (ehdr.machine != elf.ehdrMachine().toElf())
+            if (ehdr.machine != elf.ehdrMachine().toElf() and !(ehdr.machine == .SPARC32PLUS and elf.ehdrMachine() == .SPARC and sparcPlus(elf.base.comp)))
                 return diags.failParse(path, "bad machine", .{});
             if (ehdr.shoff == 0) return diags.failParse(path, "missing section headers", .{});
             try fr.seekTo(ehdr.shoff);
@@ -10367,7 +11548,8 @@ fn loadDso(
                 }
 
                 if (sym.shndx == std.elf.SHN_UNDEF) continue;
-                if (sym.shndx >= shnum) continue;
+                // Libraries of illumos have absolute symbols for functions of other libraries.
+                if (sym.shndx >= shnum and sym.shndx != std.elf.SHN_ABS) continue;
 
                 if (sym.name >= dynstr.len) {
                     return diags.failParse(path, "bad symbol name string", .{});
@@ -10385,7 +11567,7 @@ fn loadDso(
 
                 // We need to guess the worst-case alignment of the symbol. Yes, I know this seems
                 // insane---refer to the doc comment on `DsoGlobals.Symbol.alignment`.
-                const sym_align: Alignment = switch (sym.value) {
+                const sym_align: Alignment = if (sym.shndx == std.elf.SHN_ABS) .@"16" else switch (sym.value) {
                     0 => section_aligns[sym.shndx],
                     else => section_aligns[sym.shndx].min(@fromBackingInt(@intCast(@ctz(sym.value)))),
                 };
@@ -10772,7 +11954,7 @@ fn prelinkInner(elf: *Elf) Error!void {
         }
         switch (elf.shndx.eh_frame) {
             .UNDEF => {},
-            else => |eh_frame_shndx| {
+            else => |eh_frame_shndx| if (elf.ehdrMachine().debugArch(elf.ehdrType()) != null) {
                 const eh_frame_ni = eh_frame_shndx.node(elf);
                 elf.dwarf.frame.eh_cie_ni = .wrap(elf.addNodeAssumeCapacity(
                     try eh_frame_ni.addHeaderChildAfter(gpa, &elf.mf, after: {
@@ -10922,10 +12104,7 @@ fn prelinkInner(elf: *Elf) Error!void {
             defer efc_nw.deinit();
             const first_ri = elf.relocs.items.len;
             defer assert(first_ri == elf.relocs.items.len);
-            elf.dwarf.genCie(&efc_nw.interface, switch (elf.ehdrMachine()) {
-                else => unreachable,
-                .X86_64 => .x86_64,
-            }, .eh_frame) catch |err| switch (err) {
+            elf.dwarf.genCie(&efc_nw.interface, elf.ehdrMachine().debugArch(elf.ehdrType()).?, .eh_frame) catch |err| switch (err) {
                 else => |e| return e,
                 error.WriteFailed => return efc_nw.err.?,
             };
@@ -10937,10 +12116,7 @@ fn prelinkInner(elf: *Elf) Error!void {
             defer dfc_nw.deinit();
             const first_ri = elf.relocs.items.len;
             defer assert(first_ri == elf.relocs.items.len);
-            elf.dwarf.genCie(&dfc_nw.interface, switch (elf.ehdrMachine()) {
-                else => unreachable,
-                .X86_64 => .x86_64,
-            }, .debug_frame) catch |err| switch (err) {
+            elf.dwarf.genCie(&dfc_nw.interface, elf.ehdrMachine().debugArch(elf.ehdrType()).?, .debug_frame) catch |err| switch (err) {
                 else => |e| return e,
                 error.WriteFailed => return dfc_nw.err.?,
             };
@@ -11009,8 +12185,8 @@ pub fn zcuFilesReady(elf: *Elf, zcu: *const Zcu) link.Error!void {
 }
 fn updateModules(elf: *Elf, zcu: *const Zcu) Error!void {
     const gpa = zcu.gpa;
-    try elf.nodes.ensureUnusedCapacity(gpa, 4 * elf.dwarf.modules.len);
     for (elf.dwarf.modules, 0..) |*module, module_index| if (module.alive) {
+        try elf.nodes.ensureUnusedCapacity(gpa, 4);
         const mi: Dwarf.Module.Index = @fromBackingInt(@intCast(module_index));
         switch (elf.shndx.debug_info) {
             .UNDEF => {},
@@ -11141,8 +12317,10 @@ fn prepareDynamic(elf: *Elf) Error!void {
         @as(usize, @intFromBool(elf.shndx.fini_array != .UNDEF)) * 2 +
         @as(usize, @intFromBool(elf.shndx.preinit_array != .UNDEF)) * 2 +
         @as(usize, @intFromBool(use_plt)) * 4 +
+        @as(usize, if (elf.ehdrMachine() == .MIPS) (if (use_plt) 6 else 7) else 0) +
         @as(usize, @intFromBool(elf.verneed.count() > 0)) * 2 +
         @intFromBool(comp.config.output_mode == .Exe) +
+        @intFromBool(elf.ehdrMachine() == .PPC) +
         @intFromBool(elf.textrel_count > 0) + 12;
 
     const dynamic_size = dynamic_len * 2 * elf.targetPtrSize();
@@ -11173,6 +12351,8 @@ fn flushDynamic(elf: *Elf) void {
             const dynamic_entries: [][2]ElfN.Addr = @ptrCast(@alignCast(dynamic_slice));
 
             var dynamic_index: usize = 0;
+
+            const rel = elf.outputsRel(); // `finishRel` has run already
 
             for (
                 dynamic_entries[dynamic_index..][0..elf.needed.count()],
@@ -11230,7 +12410,7 @@ fn flushDynamic(elf: *Elf) void {
             if (use_plt) {
                 // The `DT.PLTGOT` entry usually points to `.got.plt`, but on targets where that
                 // section does not exist it instead points to `.plt`.
-                const pltgot_shndx: Section.Index = switch (elf.targetPltInfo().got_plt != null) {
+                const pltgot_shndx: Section.Index = if (elf.ehdrMachine() == .MIPS) elf.shndx.got else switch (elf.targetPltInfo().got_plt != null) {
                     true => elf.shndx.got_plt,
                     false => elf.shndx.plt,
                 };
@@ -11238,9 +12418,32 @@ fn flushDynamic(elf: *Elf) void {
                     .{ @backingInt(std.elf.DT.JMPREL), @intCast(elf.shndx.rela_plt.vaddr(elf)) },
                     .{ @backingInt(std.elf.DT.PLTGOT), @intCast(pltgot_shndx.vaddr(elf)) },
                     .{ @backingInt(std.elf.DT.PLTRELSZ), @intCast(elf.shndx.rela_plt.size(elf)) },
-                    .{ @backingInt(std.elf.DT.PLTREL), @backingInt(std.elf.DT.RELA) },
+                    .{ @backingInt(std.elf.DT.PLTREL), if (rel) @backingInt(std.elf.DT.REL) else @backingInt(std.elf.DT.RELA) },
                 };
                 dynamic_index += 4;
+            }
+            if (elf.ehdrMachine() == .MIPS) {
+                if (!use_plt) {
+                    dynamic_entries[dynamic_index] = .{ @backingInt(std.elf.DT.PLTGOT), @intCast(elf.shndx.got.vaddr(elf)) };
+                    dynamic_index += 1;
+                }
+                // Only the reserved words of the GOT are for the dynamic loader. All others have
+                // relocations if they need them, and none is for a symbol by its position.
+                const symbols: u32 = @intCast(@divExact(elf.shndx.dynsym.size(elf), @sizeOf(ElfN.Sym)));
+                dynamic_entries[dynamic_index..][0..6].* = .{
+                    .{ std.elf.DT_MIPS_RLD_VERSION, 1 },
+                    .{ std.elf.DT_MIPS_FLAGS, 2 }, // RHF_NOTPOT
+                    .{ std.elf.DT_MIPS_BASE_ADDRESS, @intCast(elf.baseLoadableSegmentVAddr()) },
+                    .{ std.elf.DT_MIPS_LOCAL_GOTNO, 2 },
+                    .{ std.elf.DT_MIPS_SYMTABNO, symbols },
+                    .{ std.elf.DT_MIPS_GOTSYM, symbols },
+                };
+                dynamic_index += 6;
+            }
+            if (elf.ehdrMachine() == .PPC) {
+                // Says that the PLT is not code for the loader to write.
+                dynamic_entries[dynamic_index] = .{ std.elf.DT_PPC_GOT, @intCast(elf.shndx.got.vaddr(elf)) };
+                dynamic_index += 1;
             }
             if (elf.verneed.count() > 0) {
                 dynamic_entries[dynamic_index..][0..2].* = .{
@@ -11264,9 +12467,12 @@ fn flushDynamic(elf: *Elf) void {
             }
 
             dynamic_entries[dynamic_index..][0..10].* = .{
-                .{ @backingInt(std.elf.DT.RELA), @intCast(elf.shndx.rela_dyn.vaddr(elf)) },
-                .{ @backingInt(std.elf.DT.RELASZ), @intCast(elf.shndx.rela_dyn.size(elf)) },
-                .{ @backingInt(std.elf.DT.RELAENT), @sizeOf(ElfN.Rela) },
+                .{ if (rel) @backingInt(std.elf.DT.REL) else @backingInt(std.elf.DT.RELA), @intCast(elf.shndx.rela_dyn.vaddr(elf)) },
+                .{ if (rel) @backingInt(std.elf.DT.RELSZ) else @backingInt(std.elf.DT.RELASZ), @intCast(elf.shndx.rela_dyn.size(elf)) },
+                if (rel)
+                    .{ @backingInt(std.elf.DT.RELENT), @sizeOf(ElfN.Rel) }
+                else
+                    .{ @backingInt(std.elf.DT.RELAENT), @sizeOf(ElfN.Rela) },
                 .{ @backingInt(std.elf.DT.SYMTAB), @intCast(elf.shndx.dynsym.vaddr(elf)) },
                 .{ @backingInt(std.elf.DT.SYMENT), @sizeOf(ElfN.Sym) },
                 .{ @backingInt(std.elf.DT.STRTAB), @intCast(elf.shndx.dynstr.vaddr(elf)) },
@@ -11310,7 +12516,10 @@ fn addSection(elf: *Elf, segment_ni: MappedFile.Node.Index, opts: struct {
     }
     const gpa = elf.base.comp.gpa;
     if (opts.type != .NOBITS) {
-        try elf.nodes.ensureUnusedCapacity(gpa, 1);
+        // A relocation section can be created while a caller is between reserving nodes and adding
+        // them. The node of the section must not use up that reservation, which is at most 16.
+        const reserved = @min(elf.nodes.capacity - elf.nodes.len, 16);
+        try elf.nodes.ensureUnusedCapacity(gpa, reserved + 1);
     }
     try elf.shdrs.ensureUnusedCapacity(gpa, 1);
 
@@ -11413,7 +12622,10 @@ fn ensureUnusedRelocCapacity(elf: *Elf, node: MappedFile.Node.Index, len: usize)
                 var bfa: std.heap.BufferFirstAllocator = .init(&bfa_buf, gpa);
                 const allocator = bfa.allocator();
 
-                const rela_name = try allocator.print(".rela{s}", .{shndx.name(elf).slice(elf)});
+                const rela_name = try allocator.print("{s}{s}", .{
+                    if (elf.outputsRel()) ".rel" else ".rela", // see `finishRel`
+                    shndx.name(elf).slice(elf),
+                });
                 defer allocator.free(rela_name);
 
                 assert(elf.section_by_name.count() == elf.shdrs.items.len);
@@ -11448,7 +12660,7 @@ fn ensureUnusedRelocCapacity(elf: *Elf, node: MappedFile.Node.Index, len: usize)
             // (design §4.4). Only the symbol/node reloc arrays (reserved
             // above) are used; the BPF reloc apply path writes section contents
             // directly.
-            if (elf.ehdrMachine() == .BPF) return;
+            if (elf.ehdrMachine() == .BPF or elf.ehdrMachine() == .AVR) return;
 
             const new_got_entries = len * 2; // at worst, every reloc is a new TLSGD
             try elf.got.ensureUnusedCapacity(gpa, new_got_entries);
@@ -11570,6 +12782,9 @@ fn addRelocAssumeCapacity(
                 .TLS_LE64_LO20 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.tpoff, .{ .dest = .@"32[24:5]",  .cast = .trunc,    .shift = .@"32" })),
                 .TLS_LE64_HI12 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.tpoff, .{ .dest = .@"32[21:10]", .cast = .unsigned, .shift = .@"52" })),
 
+                .TLS_IE_PC_LO12 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotabs_tpoff, .{ .dest = .@"32[21:10]", .cast = .trunc, .shift = .@"0" })),
+                .TLS_IE_PC_HI20 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .special(.larch_got_tpoff_pcala_hi20)),
+
                 .GOT_PC_LO12   => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotabs_symbol, .{ .dest = .@"32[21:10]", .cast = .trunc, .shift = .@"0" })),
                 .GOT_PC_HI20   => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .special(.larch_got_pcala_hi20)),
                 .GOT64_PC_LO20 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .special(.larch_got_pcala64_lo20)),
@@ -11582,8 +12797,168 @@ fn addRelocAssumeCapacity(
             },
             .PPC64 => switch (@"type".PPC64) {
                 .NONE => {},
+                // These mark instructions for a change of the TLS model, which is not made.
+                .TLS, .TLSGD, .TLSLD => {},
                 _ => return error.UnknownRelocation,
+                .COPY, .GLOB_DAT, .JMP_SLOT, .RELATIVE, .DTPMOD64 => return error.NonStaticRelocation,
                 else => return error.UnimplementedRelocation,
+                .ADDR32 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.abs, .{ .dest = .@"32", .cast = .unsigned, .shift = .@"0" })),
+                .ADDR64 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.abs, .{ .dest = .@"64", .cast = .unsigned, .shift = .@"0" })),
+                .UADDR64 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.abs, .{ .dest = .@"64", .cast = .unsigned, .shift = .@"0" })),
+                .REL32 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.rel, .{ .dest = .@"32", .cast = .signed, .shift = .@"0" })),
+                .REL64 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.rel, .{ .dest = .@"64", .cast = .signed, .shift = .@"0" })),
+                .TPREL64 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.tpoff, .{ .dest = .@"64", .cast = .unsigned, .shift = .@"0" })),
+                .DTPREL64 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.dtpoff, .{ .dest = .@"64", .cast = .unsigned, .shift = .@"0" })),
+                .ADDR16 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .abs })),
+                .ADDR16_LO => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .abs, .part = .lo })),
+                .ADDR16_HI => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .abs, .part = .hi })),
+                .ADDR16_HA => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .abs, .part = .ha })),
+                .REL16 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .rel })),
+                .REL16_LO => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .rel, .part = .lo })),
+                .REL16_HI => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .rel, .part = .hi })),
+                .REL16_HA => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .rel, .part = .ha })),
+                .GOT16 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .got })),
+                .GOT16_LO => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .got, .part = .lo })),
+                .GOT16_HI => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .got, .part = .hi })),
+                .GOT16_HA => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .got, .part = .ha })),
+                .TPREL16 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .tpoff })),
+                .TPREL16_LO => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .tpoff, .part = .lo })),
+                .TPREL16_HI => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .tpoff, .part = .hi })),
+                .TPREL16_HA => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .tpoff, .part = .ha })),
+                .DTPREL16 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .dtpoff })),
+                .DTPREL16_LO => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .dtpoff, .part = .lo })),
+                .DTPREL16_HI => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .dtpoff, .part = .hi })),
+                .DTPREL16_HA => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .dtpoff, .part = .ha })),
+                .GOT_TLSGD16 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .got_tlsgd })),
+                .GOT_TLSGD16_LO => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .got_tlsgd, .part = .lo })),
+                .GOT_TLSGD16_HI => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .got_tlsgd, .part = .hi })),
+                .GOT_TLSGD16_HA => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .got_tlsgd, .part = .ha })),
+                .GOT_TLSLD16 => try elf.addRelocAssumeCapacityInner(node, offset, .null, .{ .signed = addend }, .ppcType(.{ .of = .got_tlsgd })),
+                .GOT_TLSLD16_LO => try elf.addRelocAssumeCapacityInner(node, offset, .null, .{ .signed = addend }, .ppcType(.{ .of = .got_tlsgd, .part = .lo })),
+                .GOT_TLSLD16_HI => try elf.addRelocAssumeCapacityInner(node, offset, .null, .{ .signed = addend }, .ppcType(.{ .of = .got_tlsgd, .part = .hi })),
+                .GOT_TLSLD16_HA => try elf.addRelocAssumeCapacityInner(node, offset, .null, .{ .signed = addend }, .ppcType(.{ .of = .got_tlsgd, .part = .ha })),
+                .TOC16 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .toc })),
+                .TOC16_LO => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .toc, .part = .lo })),
+                .TOC16_HI => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .toc, .part = .hi })),
+                .TOC16_HA => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .toc, .part = .ha })),
+                .ADDR16_DS => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .abs, .field = .ds })),
+                .ADDR16_LO_DS => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .abs, .part = .lo, .field = .ds })),
+                .GOT16_DS => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .got, .field = .ds })),
+                .GOT16_LO_DS => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .got, .part = .lo, .field = .ds })),
+                .TOC16_DS => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .toc, .field = .ds })),
+                .TOC16_LO_DS => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .toc, .part = .lo, .field = .ds })),
+                .TPREL16_DS => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .tpoff, .field = .ds })),
+                .TPREL16_LO_DS => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .tpoff, .part = .lo, .field = .ds })),
+                .DTPREL16_DS => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .dtpoff, .field = .ds })),
+                .DTPREL16_LO_DS => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .dtpoff, .part = .lo, .field = .ds })),
+                .GOT_TPREL16_DS => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .got_tpoff, .field = .ds })),
+                .GOT_TPREL16_LO_DS => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .got_tpoff, .part = .lo, .field = .ds })),
+                .GOT_TPREL16_HI => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .got_tpoff, .part = .hi })),
+                .GOT_TPREL16_HA => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .got_tpoff, .part = .ha })),
+                .ADDR16_HIGHER => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .abs, .part = .higher })),
+                .ADDR16_HIGHERA => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .abs, .part = .highera })),
+                .ADDR16_HIGHEST => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .abs, .part = .highest })),
+                .ADDR16_HIGHESTA => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .abs, .part = .highesta })),
+                .TPREL16_HIGHER => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .tpoff, .part = .higher })),
+                .TPREL16_HIGHERA => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .tpoff, .part = .highera })),
+                .TPREL16_HIGHEST => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .tpoff, .part = .highest })),
+                .TPREL16_HIGHESTA => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .tpoff, .part = .highesta })),
+                .ADDR16_HIGH => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .abs, .part = .high })),
+                .ADDR16_HIGHA => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .abs, .part = .higha })),
+                .TOC => try elf.addRelocAssumeCapacityInner(node, offset, .{ .section = elf.shndx.got }, .{ .signed = addend + ppc_toc_bias }, .simple(.abs, .{ .dest = .@"64", .cast = .unsigned, .shift = .@"0" })),
+                .REL24 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .branch, .field = .b24 })),
+                .REL14 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .branch, .field = .b14 })),
+                .ADDR14 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .abs, .field = .b14 })),
+            },
+            .PPC => switch (@"type".PPC) {
+                .NONE => {},
+                .TLS, .TLSGD, .TLSLD => {},
+                _ => return error.UnknownRelocation,
+                .COPY, .GLOB_DAT, .JMP_SLOT, .RELATIVE, .DTPMOD32 => return error.NonStaticRelocation,
+                else => return error.UnimplementedRelocation,
+                .ADDR32 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.abs, .{ .dest = .@"32", .cast = .trunc, .shift = .@"0" })),
+                .REL32 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.rel, .{ .dest = .@"32", .cast = .trunc, .shift = .@"0" })),
+                .TPREL32 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.tpoff, .{ .dest = .@"32", .cast = .trunc, .shift = .@"0" })),
+                .DTPREL32 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.dtpoff, .{ .dest = .@"32", .cast = .trunc, .shift = .@"0" })),
+                .ADDR16 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .abs })),
+                .ADDR16_LO => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .abs, .part = .lo })),
+                .ADDR16_HI => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .abs, .part = .hi })),
+                .ADDR16_HA => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .abs, .part = .ha })),
+                .REL16 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .rel })),
+                .REL16_LO => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .rel, .part = .lo })),
+                .REL16_HI => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .rel, .part = .hi })),
+                .REL16_HA => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .rel, .part = .ha })),
+                .GOT16 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .got })),
+                .GOT16_LO => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .got, .part = .lo })),
+                .GOT16_HI => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .got, .part = .hi })),
+                .GOT16_HA => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .got, .part = .ha })),
+                .TPREL16 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .tpoff })),
+                .TPREL16_LO => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .tpoff, .part = .lo })),
+                .TPREL16_HI => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .tpoff, .part = .hi })),
+                .TPREL16_HA => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .tpoff, .part = .ha })),
+                .DTPREL16 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .dtpoff })),
+                .DTPREL16_LO => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .dtpoff, .part = .lo })),
+                .DTPREL16_HI => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .dtpoff, .part = .hi })),
+                .DTPREL16_HA => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .dtpoff, .part = .ha })),
+                .GOT_TLSGD16 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .got_tlsgd })),
+                .GOT_TLSGD16_LO => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .got_tlsgd, .part = .lo })),
+                .GOT_TLSGD16_HI => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .got_tlsgd, .part = .hi })),
+                .GOT_TLSGD16_HA => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .got_tlsgd, .part = .ha })),
+                .GOT_TLSLD16 => try elf.addRelocAssumeCapacityInner(node, offset, .null, .{ .signed = addend }, .ppcType(.{ .of = .got_tlsgd })),
+                .GOT_TLSLD16_LO => try elf.addRelocAssumeCapacityInner(node, offset, .null, .{ .signed = addend }, .ppcType(.{ .of = .got_tlsgd, .part = .lo })),
+                .GOT_TLSLD16_HI => try elf.addRelocAssumeCapacityInner(node, offset, .null, .{ .signed = addend }, .ppcType(.{ .of = .got_tlsgd, .part = .hi })),
+                .GOT_TLSLD16_HA => try elf.addRelocAssumeCapacityInner(node, offset, .null, .{ .signed = addend }, .ppcType(.{ .of = .got_tlsgd, .part = .ha })),
+                .GOT_TPREL16 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .got_tpoff })),
+                .GOT_TPREL16_LO => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .got_tpoff, .part = .lo })),
+                .GOT_TPREL16_HI => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .got_tpoff, .part = .hi })),
+                .GOT_TPREL16_HA => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .got_tpoff, .part = .ha })),
+                .REL24 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .branch, .field = .b24 })),
+                .PLTREL24 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = 0 }, .ppcType(.{ .of = .branch, .field = .b24 })),
+                .LOCAL24PC => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .rel, .field = .b24 })),
+                .REL14 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .branch, .field = .b14 })),
+                .ADDR14 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .ppcType(.{ .of = .abs, .field = .b14 })),
+            },
+            .@"68K" => {
+                // Of the table itself this is the distance, not that of an entry with its address.
+                const table = elf.got_symbol != Symbol.Id.null and target == .symbol and target.symbol == elf.got_symbol;
+                switch (@"type".@"68K") {
+                    // The last two are hints about virtual tables.
+                    .NONE, .GNU_VTINHERIT, .GNU_VTENTRY => {},
+                    _ => return error.UnknownRelocation,
+                    .COPY, .GLOB_DAT, .JMP_SLOT, .RELATIVE, .TLS_DTPMOD32, .TLS_DTPREL32, .TLS_TPREL32 => return error.NonStaticRelocation,
+                    // From the table to an entry of the PLT: no compiler asks for it.
+                    .PLT32O, .PLT16O, .PLT8O => return error.UnimplementedRelocation,
+                    .@"32" => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.abs, .{ .dest = .@"32", .cast = .trunc, .shift = .@"0" })),
+                    .@"16" => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.abs, .{ .dest = .@"16", .cast = .signed, .shift = .@"0" })),
+                    .@"8" => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.abs, .{ .dest = .@"8", .cast = .signed, .shift = .@"0" })),
+                    .PC32 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.rel, .{ .dest = .@"32", .cast = .trunc, .shift = .@"0" })),
+                    .PC16 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.rel, .{ .dest = .@"16", .cast = .signed, .shift = .@"0" })),
+                    .PC8 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.rel, .{ .dest = .@"8", .cast = .signed, .shift = .@"0" })),
+                    .PLT32 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.pltrel, .{ .dest = .@"32", .cast = .trunc, .shift = .@"0" })),
+                    .PLT16 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.pltrel, .{ .dest = .@"16", .cast = .signed, .shift = .@"0" })),
+                    .PLT8 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.pltrel, .{ .dest = .@"8", .cast = .signed, .shift = .@"0" })),
+                    .GOT32 => if (table) try elf.addRelocAssumeCapacityInner(node, offset, .{ .section = elf.shndx.got }, .{ .signed = addend }, .simple(.rel, .{ .dest = .@"32", .cast = .trunc, .shift = .@"0" })) else try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotrel_symbol, .{ .dest = .@"32", .cast = .trunc, .shift = .@"0" })),
+                    .GOT16 => if (table) try elf.addRelocAssumeCapacityInner(node, offset, .{ .section = elf.shndx.got }, .{ .signed = addend }, .simple(.rel, .{ .dest = .@"16", .cast = .signed, .shift = .@"0" })) else try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotrel_symbol, .{ .dest = .@"16", .cast = .signed, .shift = .@"0" })),
+                    .GOT8 => if (table) try elf.addRelocAssumeCapacityInner(node, offset, .{ .section = elf.shndx.got }, .{ .signed = addend }, .simple(.rel, .{ .dest = .@"8", .cast = .signed, .shift = .@"0" })) else try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotrel_symbol, .{ .dest = .@"8", .cast = .signed, .shift = .@"0" })),
+                    .GOT32O => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotoff_symbol, .{ .dest = .@"32", .cast = .trunc, .shift = .@"0" })),
+                    .GOT16O => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotoff_symbol, .{ .dest = .@"16", .cast = .signed, .shift = .@"0" })),
+                    .GOT8O => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotoff_symbol, .{ .dest = .@"8", .cast = .signed, .shift = .@"0" })),
+                    .TLS_GD32 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotoff_tlsgd, .{ .dest = .@"32", .cast = .trunc, .shift = .@"0" })),
+                    .TLS_GD16 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotoff_tlsgd, .{ .dest = .@"16", .cast = .signed, .shift = .@"0" })),
+                    .TLS_GD8 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotoff_tlsgd, .{ .dest = .@"8", .cast = .signed, .shift = .@"0" })),
+                    .TLS_LDM32 => try elf.addRelocAssumeCapacityInner(node, offset, .null, .{ .signed = addend }, .simple(.gotoff_tlsgd, .{ .dest = .@"32", .cast = .trunc, .shift = .@"0" })),
+                    .TLS_LDM16 => try elf.addRelocAssumeCapacityInner(node, offset, .null, .{ .signed = addend }, .simple(.gotoff_tlsgd, .{ .dest = .@"16", .cast = .signed, .shift = .@"0" })),
+                    .TLS_LDM8 => try elf.addRelocAssumeCapacityInner(node, offset, .null, .{ .signed = addend }, .simple(.gotoff_tlsgd, .{ .dest = .@"8", .cast = .signed, .shift = .@"0" })),
+                    .TLS_LDO32 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.dtpoff, .{ .dest = .@"32", .cast = .trunc, .shift = .@"0" })),
+                    .TLS_LDO16 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.dtpoff, .{ .dest = .@"16", .cast = .signed, .shift = .@"0" })),
+                    .TLS_LDO8 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.dtpoff, .{ .dest = .@"8", .cast = .signed, .shift = .@"0" })),
+                    .TLS_IE32 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotoff_tpoff, .{ .dest = .@"32", .cast = .trunc, .shift = .@"0" })),
+                    .TLS_IE16 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotoff_tpoff, .{ .dest = .@"16", .cast = .signed, .shift = .@"0" })),
+                    .TLS_IE8 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotoff_tpoff, .{ .dest = .@"8", .cast = .signed, .shift = .@"0" })),
+                    .TLS_LE32 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.tpoff, .{ .dest = .@"32", .cast = .trunc, .shift = .@"0" })),
+                    .TLS_LE16 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.tpoff, .{ .dest = .@"16", .cast = .signed, .shift = .@"0" })),
+                    .TLS_LE8 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.tpoff, .{ .dest = .@"8", .cast = .signed, .shift = .@"0" })),
+                }
             },
             .RISCV => switch (@"type".RISCV) {
                 .NONE => {},
@@ -11591,7 +12966,7 @@ fn addRelocAssumeCapacity(
                 else => return error.UnimplementedRelocation,
             },
             // For SPARC, only the 8 lower bits represent the type. See the `R_SPARC_OLO10` prong below for more info.
-            .SPARCV9 => switch (@as(std.elf.R_SPARC, @fromBackingInt(@as(u8, @truncate(@backingInt(@"type".SPARC)))))) {
+            .SPARCV9, .SPARC => switch (@as(std.elf.R_SPARC, @fromBackingInt(@as(u8, @truncate(@backingInt(@"type".SPARC)))))) {
                 .NONE => {},
                 _ => return error.UnknownRelocation,
 
@@ -11665,7 +13040,7 @@ fn addRelocAssumeCapacity(
                 .WDISP19          => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.pltrel, .{ .dest = .@"32[18:0]", .cast = .signed,   .shift = .@"2_exact" })),
                 .WDISP22          => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.pltrel, .{ .dest = .@"32[21:0]", .cast = .signed,   .shift = .@"2_exact" })),
                 .WDISP30, .WPLT30 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.pltrel, .{ .dest = .@"32[29:0]", .cast = .signed,   .shift = .@"2_exact" })),
-                .PC22             => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.rel,    .{ .dest = .@"32[21:0]", .cast = .unsigned, .shift = .@"10" })),
+                .PC22             => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.rel,    .{ .dest = .@"32[21:0]", .cast = .signed,   .shift = .@"10" })),
                 .PC_LM22          => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.rel,    .{ .dest = .@"32[21:0]", .cast = .trunc,    .shift = .@"10" })),
                 .PC_HH22          => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.rel,    .{ .dest = .@"32[21:0]", .cast = .unsigned, .shift = .@"42" })),
                 .HI22             => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.abs,    .{ .dest = .@"32[21:0]", .cast = .unsigned, .shift = .@"10" })),
@@ -11832,6 +13207,207 @@ fn addRelocAssumeCapacity(
                 .GOTPC64 => try elf.addRelocAssumeCapacityInner(node, offset, .{ .section = elf.shndx.got }, .{ .signed = addend }, .simple(.rel, .{ .dest = .@"64", .cast = .signed, .shift = .@"0" })),
                 .GOTPC32 => try elf.addRelocAssumeCapacityInner(node, offset, .{ .section = elf.shndx.got }, .{ .signed = addend }, .simple(.rel, .{ .dest = .@"32", .cast = .signed, .shift = .@"0" })),
             },
+            // Addresses are taken modulo 2^32, as the processor does.
+            .@"386" => switch (@"type".@"386") {
+                .NONE => {},
+                _ => return error.UnknownRelocation,
+                .COPY,
+                .GLOB_DAT,
+                .JMP_SLOT,
+                .RELATIVE,
+                .IRELATIVE,
+                .TLS_TPOFF,
+                .TLS_DTPMOD32,
+                .TLS_DTPOFF32,
+                .TLS_TPOFF32,
+                => return error.NonStaticRelocation,
+                // `TLS_LE_32` and `TLS_IE_32` are the old forms with the opposite sign.
+                .@"32PLT",
+                .TLS_LE_32,
+                .TLS_IE_32,
+                .TLS_GOTDESC,
+                .TLS_DESC_CALL,
+                .TLS_DESC,
+                => return error.UnimplementedRelocation,
+                .@"32" => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.abs, .{ .dest = .@"32", .cast = .trunc, .shift = .@"0" })),
+                .@"16" => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.abs, .{ .dest = .@"16", .cast = .unsigned, .shift = .@"0" })),
+                .@"8" => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.abs, .{ .dest = .@"8", .cast = .unsigned, .shift = .@"0" })),
+                .PC32 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.rel, .{ .dest = .@"32", .cast = .trunc, .shift = .@"0" })),
+                .PC16 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.rel, .{ .dest = .@"16", .cast = .signed, .shift = .@"0" })),
+                .PC8 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.rel, .{ .dest = .@"8", .cast = .signed, .shift = .@"0" })),
+                .PLT32 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.pltrel, .{ .dest = .@"32", .cast = .trunc, .shift = .@"0" })),
+                .SIZE32 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.size, .{ .dest = .@"32", .cast = .unsigned, .shift = .@"0" })),
+                .GOT32, .GOT32X => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .special(.i386_got32)),
+                .GOTOFF => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .special(.i386_gotoff)),
+                .GOTPC => try elf.addRelocAssumeCapacityInner(node, offset, .{ .section = elf.shndx.got }, .{ .signed = addend }, .simple(.rel, .{ .dest = .@"32", .cast = .trunc, .shift = .@"0" })),
+                .TLS_LE => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.tpoff, .{ .dest = .@"32", .cast = .signed, .shift = .@"0" })),
+                .TLS_IE => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotabs_tpoff, .{ .dest = .@"32", .cast = .unsigned, .shift = .@"0" })),
+                .TLS_GOTIE => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotoff_tpoff, .{ .dest = .@"32", .cast = .signed, .shift = .@"0" })),
+                .TLS_GD => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotoff_tlsgd, .{ .dest = .@"32", .cast = .signed, .shift = .@"0" })),
+                .TLS_LDM => try elf.addRelocAssumeCapacityInner(node, offset, .null, .{ .signed = addend }, .simple(.gotoff_tlsgd, .{ .dest = .@"32", .cast = .signed, .shift = .@"0" })),
+                .TLS_LDO_32 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.dtpoff, .{ .dest = .@"32", .cast = .unsigned, .shift = .@"0" })),
+            },
+            .MIPS => {
+                const a: Reloc.Addend = .{ .signed = addend };
+                const cast = @as(@FieldType(Reloc.Type.Simple, "cast"), if (elf.identClass() == .@"32") .trunc else .unsigned);
+                if (elf.mips_gp_disp != Symbol.Id.null and target == .symbol and target.symbol == elf.mips_gp_disp) switch (@"type".MIPS) {
+                    .HI16 => return elf.addRelocAssumeCapacityInner(node, offset, target, a, .special(.mips_gpdisp_hi)),
+                    .LO16 => return elf.addRelocAssumeCapacityInner(node, offset, target, a, .special(.mips_gpdisp_lo)),
+                    else => return error.UnimplementedRelocation,
+                };
+                const local = switch (target) {
+                    .symbol => |id| id.kind == .local,
+                    .section, .node => true,
+                };
+                switch (@"type".MIPS) {
+                    // `JALR` marks a call that could be a direct one.
+                    .NONE, .JALR => {},
+                    .COPY,
+                    .GLOB_DAT,
+                    .JUMP_SLOT,
+                    .REL32,
+                    .REL32_64,
+                    .TLS_DTPMOD32,
+                    .TLS_DTPMOD64,
+                    => return error.NonStaticRelocation,
+                    .@"32" => try elf.addRelocAssumeCapacityInner(node, offset, target, a, .simple(.abs, .{ .dest = .@"32", .cast = cast, .shift = .@"0" })),
+                    .@"64" => try elf.addRelocAssumeCapacityInner(node, offset, target, a, .simple(.abs, .{ .dest = .@"64", .cast = .unsigned, .shift = .@"0" })),
+                    .PC32 => try elf.addRelocAssumeCapacityInner(node, offset, target, a, .simple(.rel, .{ .dest = .@"32", .cast = if (cast == .trunc) .trunc else .signed, .shift = .@"0" })),
+                    .TLS_DTPREL32 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend - link.mips.dtp_offset }, .simple(.dtpoff, .{ .dest = .@"32", .cast = .trunc, .shift = .@"0" })),
+                    .TLS_DTPREL64 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend - link.mips.dtp_offset }, .simple(.dtpoff, .{ .dest = .@"64", .cast = .trunc, .shift = .@"0" })),
+                    .TLS_TPREL32 => try elf.addRelocAssumeCapacityInner(node, offset, target, a, .simple(.tpoff, .{ .dest = .@"32", .cast = .trunc, .shift = .@"0" })),
+                    .TLS_TPREL64 => try elf.addRelocAssumeCapacityInner(node, offset, target, a, .simple(.tpoff, .{ .dest = .@"64", .cast = .trunc, .shift = .@"0" })),
+                    .GOT_PAGE => if (local) {
+                        const page = (addend +% 0x8000) & ~@as(i64, 0xffff);
+                        try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = page }, .special(.mips_got_sum));
+                    } else {
+                        // Somebody else may define it: the entry has its address, and `GOT_OFST` the rest.
+                        if (std.math.cast(i16, addend) == null) return error.UnimplementedRelocation;
+                        try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = 0 }, .special(.mips_got));
+                    },
+                    .GOT_OFST => {
+                        if (!local and std.math.cast(i16, addend) == null) return error.UnimplementedRelocation;
+                        try elf.addRelocAssumeCapacityInner(node, offset, target, a, .special(.mips_ofst));
+                    },
+                    .GOT_DISP, .CALL16 => if (addend == 0 and target == .symbol)
+                        try elf.addRelocAssumeCapacityInner(node, offset, target, a, .special(.mips_got))
+                    else if (local)
+                        try elf.addRelocAssumeCapacityInner(node, offset, target, a, .special(.mips_got_sum))
+                    else
+                        return error.UnimplementedRelocation,
+                    .GOT_HI16, .GOT_LO16, .CALL_HI16, .CALL_LO16, .TLS_GD, .TLS_GOTTPREL => |kind| {
+                        if (addend != 0 or target != .symbol) return error.UnimplementedRelocation;
+                        try elf.addRelocAssumeCapacityInner(node, offset, target, a, .special(.fromMips(link.mips.kind(kind).?)));
+                    },
+                    .TLS_LDM => try elf.addRelocAssumeCapacityInner(node, offset, .null, .{ .signed = 0 }, .special(.mips_got_gd)),
+                    // `link.mips.complete` replaces it: what it means depends on the `LO16` behind it.
+                    .GOT16 => return error.UnimplementedRelocation,
+                    _ => return error.UnknownRelocation,
+                    else => |kind| try elf.addRelocAssumeCapacityInner(node, offset, target, a, .special(.fromMips(
+                        link.mips.kind(kind) orelse return error.UnimplementedRelocation,
+                    ))),
+                }
+            },
+            .S390 => switch (@"type".S390) {
+                .NONE => {},
+                // These mark instructions for a change of the TLS model, which is not made.
+                .TLS_LOAD, .TLS_GDCALL, .TLS_LDCALL => {},
+                _ => return error.UnknownRelocation,
+                .COPY,
+                .GLOB_DAT,
+                .JMP_SLOT,
+                .RELATIVE,
+                .IRELATIVE,
+                .TLS_DTPMOD,
+                .TLS_DTPOFF,
+                .TLS_TPOFF,
+                => return error.NonStaticRelocation,
+                .@"20",
+                .GOTOFF16,
+                .GOTOFF32,
+                .PLTOFF16,
+                .PLTOFF32,
+                .PLTOFF64,
+                .PC12DBL,
+                .PLT12DBL,
+                .PC24DBL,
+                .PLT24DBL,
+                => return error.UnimplementedRelocation,
+                .@"8" => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.abs, .{ .dest = .@"8", .cast = .unsigned, .shift = .@"0" })),
+                .@"12" => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.abs, .{ .dest = .@"16[11:0]", .cast = .unsigned, .shift = .@"0" })),
+                .@"16" => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.abs, .{ .dest = .@"16", .cast = .unsigned, .shift = .@"0" })),
+                .@"32" => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.abs, .{ .dest = .@"32", .cast = .unsigned, .shift = .@"0" })),
+                .@"64" => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.abs, .{ .dest = .@"64", .cast = .unsigned, .shift = .@"0" })),
+                .PC16 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.rel, .{ .dest = .@"16", .cast = .signed, .shift = .@"0" })),
+                .PC32 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.rel, .{ .dest = .@"32", .cast = .signed, .shift = .@"0" })),
+                .PC64 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.rel, .{ .dest = .@"64", .cast = .signed, .shift = .@"0" })),
+                .PC16DBL => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.rel, .{ .dest = .@"16", .cast = .signed, .shift = .@"1_exact" })),
+                .PC32DBL => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.rel, .{ .dest = .@"32", .cast = .signed, .shift = .@"1_exact" })),
+                .PLT32 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.pltrel, .{ .dest = .@"32", .cast = .signed, .shift = .@"0" })),
+                .PLT64 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.pltrel, .{ .dest = .@"64", .cast = .signed, .shift = .@"0" })),
+                .PLT16DBL => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.pltrel, .{ .dest = .@"16", .cast = .signed, .shift = .@"1_exact" })),
+                .PLT32DBL => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.pltrel, .{ .dest = .@"32", .cast = .signed, .shift = .@"1_exact" })),
+                .GOTPC => try elf.addRelocAssumeCapacityInner(node, offset, .{ .section = elf.shndx.got }, .{ .signed = addend }, .simple(.rel, .{ .dest = .@"64", .cast = .signed, .shift = .@"0" })),
+                .GOTPCDBL => try elf.addRelocAssumeCapacityInner(node, offset, .{ .section = elf.shndx.got }, .{ .signed = addend }, .simple(.rel, .{ .dest = .@"32", .cast = .signed, .shift = .@"1_exact" })),
+                .GOT12, .GOTPLT12 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotoff_symbol, .{ .dest = .@"16[11:0]", .cast = .unsigned, .shift = .@"0" })),
+                .GOT16, .GOTPLT16 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotoff_symbol, .{ .dest = .@"16", .cast = .signed, .shift = .@"0" })),
+                .GOT32, .GOTPLT32 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotoff_symbol, .{ .dest = .@"32", .cast = .signed, .shift = .@"0" })),
+                .GOT64, .GOTPLT64 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotoff_symbol, .{ .dest = .@"64", .cast = .signed, .shift = .@"0" })),
+                .GOTENT, .GOTPLTENT => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotrel_symbol, .{ .dest = .@"32", .cast = .signed, .shift = .@"1_exact" })),
+                .TLS_GD32 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotoff_tlsgd, .{ .dest = .@"32", .cast = .signed, .shift = .@"0" })),
+                .TLS_GD64 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotoff_tlsgd, .{ .dest = .@"64", .cast = .signed, .shift = .@"0" })),
+                .TLS_LDM32 => try elf.addRelocAssumeCapacityInner(node, offset, .null, .{ .signed = addend }, .simple(.gotoff_tlsgd, .{ .dest = .@"32", .cast = .signed, .shift = .@"0" })),
+                .TLS_LDM64 => try elf.addRelocAssumeCapacityInner(node, offset, .null, .{ .signed = addend }, .simple(.gotoff_tlsgd, .{ .dest = .@"64", .cast = .signed, .shift = .@"0" })),
+                .TLS_GOTIE12 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotoff_tpoff, .{ .dest = .@"16[11:0]", .cast = .unsigned, .shift = .@"0" })),
+                .TLS_GOTIE32 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotoff_tpoff, .{ .dest = .@"32", .cast = .signed, .shift = .@"0" })),
+                .TLS_GOTIE64 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotoff_tpoff, .{ .dest = .@"64", .cast = .signed, .shift = .@"0" })),
+                .TLS_IE32 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotabs_tpoff, .{ .dest = .@"32", .cast = .unsigned, .shift = .@"0" })),
+                .TLS_IE64 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotabs_tpoff, .{ .dest = .@"64", .cast = .unsigned, .shift = .@"0" })),
+                .TLS_IEENT => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotrel_tpoff, .{ .dest = .@"32", .cast = .signed, .shift = .@"1_exact" })),
+                .TLS_LE32 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.tpoff, .{ .dest = .@"32", .cast = .signed, .shift = .@"0" })),
+                .TLS_LE64 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.tpoff, .{ .dest = .@"64", .cast = .signed, .shift = .@"0" })),
+                .TLS_LDO32 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.dtpoff, .{ .dest = .@"32", .cast = .unsigned, .shift = .@"0" })),
+                .TLS_LDO64 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.dtpoff, .{ .dest = .@"64", .cast = .unsigned, .shift = .@"0" })),
+                .GOT20, .GOTPLT20 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .special(.s390_got20)),
+                .TLS_GOTIE20 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .special(.s390_gotie20)),
+                .GOTOFF64 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .special(.s390_gotoff64)),
+            },
+            // Addresses are taken modulo 2^32, as the processor does. A Thumb function's has its
+            // lowest bit set, as symbols have it.
+            .ARM => rel_type: switch (@"type".ARM) {
+                // `V4BX` marks a `bx` for processors that have none.
+                .NONE, .V4BX => {},
+                _ => return error.UnknownRelocation,
+                .COPY,
+                .GLOB_DAT,
+                .JUMP_SLOT,
+                .RELATIVE,
+                .IRELATIVE,
+                .TLS_DTPMOD32,
+                .TLS_DTPOFF32,
+                .TLS_TPOFF32,
+                => return error.NonStaticRelocation,
+                // An entry of `.init_array`; and one of the unwinder's tables, on Linux.
+                .TARGET1, .ABS32_NOI => continue :rel_type .ABS32,
+                .TARGET2 => continue :rel_type .GOT_PREL,
+                .REL32_NOI => continue :rel_type .REL32,
+                .ABS32 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.abs, .{ .dest = .@"32", .cast = .trunc, .shift = .@"0" })),
+                .ABS16 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.abs, .{ .dest = .@"16", .cast = .unsigned, .shift = .@"0" })),
+                .ABS8 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.abs, .{ .dest = .@"8", .cast = .unsigned, .shift = .@"0" })),
+                .REL32 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.rel, .{ .dest = .@"32", .cast = .trunc, .shift = .@"0" })),
+                .BASE_PREL => try elf.addRelocAssumeCapacityInner(node, offset, .{ .section = elf.shndx.got }, .{ .signed = addend }, .simple(.rel, .{ .dest = .@"32", .cast = .trunc, .shift = .@"0" })),
+                .GOT_BREL => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotoff_symbol, .{ .dest = .@"32", .cast = .trunc, .shift = .@"0" })),
+                .GOT_PREL => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotrel_symbol, .{ .dest = .@"32", .cast = .trunc, .shift = .@"0" })),
+                .TLS_GD32 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotrel_tlsgd, .{ .dest = .@"32", .cast = .trunc, .shift = .@"0" })),
+                .TLS_LDM32 => try elf.addRelocAssumeCapacityInner(node, offset, .null, .{ .signed = addend }, .simple(.gotrel_tlsgd, .{ .dest = .@"32", .cast = .trunc, .shift = .@"0" })),
+                .TLS_LDO32 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.dtpoff, .{ .dest = .@"32", .cast = .trunc, .shift = .@"0" })),
+                .TLS_IE32 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.gotrel_tpoff, .{ .dest = .@"32", .cast = .trunc, .shift = .@"0" })),
+                .TLS_LE32 => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.tpoff, .{ .dest = .@"32", .cast = .trunc, .shift = .@"0" })),
+                else => |x| {
+                    const kind = link.arm.kind(x) orelse return error.UnimplementedRelocation;
+                    try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .special(.fromArm(kind)));
+                },
+            },
             // sBPF (Solana) produces a static, relocation-free ET_DYN: because
             // the output has no `.dynamic` section, classifySymbolValue returns
             // `.static` for every symbol, so each R_SBF_* reloc is resolved to
@@ -11850,7 +13426,16 @@ fn addRelocAssumeCapacity(
                 .@"64_ABS64" => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.abs, .{ .dest = .@"64", .cast = .unsigned, .shift = .@"0" })),
                 // 32-bit value written into a single instruction's imm field.
                 .@"64_32" => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.abs, .{ .dest = .@"32", .cast = .unsigned, .shift = .@"0" })),
-                _ => return error.UnknownRelocation,
+                _ => {
+                    if (@"type".BPF == bpf_abs32)
+                        return elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.abs, .{ .dest = .@"32", .cast = .unsigned, .shift = .@"0" }));
+                    if (@"type".BPF != sbf_call) return error.UnknownRelocation;
+                    try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .special(.sbf_call));
+                },
+            },
+            .AVR => switch (link.avr.size(@"type".AVR) orelse return error.UnimplementedRelocation) {
+                0 => {},
+                else => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .avrType(@"type".AVR)),
             },
         },
     }
@@ -11889,6 +13474,11 @@ fn addRelocAssumeCapacityInner(
         // about TLS symbols being dynamic.)
         const want_static_value: bool = switch (@"type".target) {
             .rel, .abs => true,
+            .avr => true,
+            .ppc => switch (@"type".action.ppc.of) {
+                .abs, .rel, .toc => true,
+                .got, .got_tpoff, .got_tlsgd, .tpoff, .dtpoff, .branch => false,
+            },
 
             .pltrel,
             .pltabs,
@@ -11915,25 +13505,55 @@ fn addRelocAssumeCapacityInner(
 
                 .sparc_olo10,
                 .sparc_hix22,
+                .arm_thumb_jump11,
+                .arm_thumb_jump8,
+                .arm_movw_pc,
+                .arm_movt_pc,
+                .arm_thumb_movw_pc,
+                .arm_thumb_movt_pc,
+                .arm_prel31,
+                .arm_movw,
+                .arm_movt,
+                .arm_thumb_movw,
+                .arm_thumb_movt,
+                .i386_gotoff,
+                .s390_gotoff64,
+                .mips_hi16, .mips_lo16, .mips_higher, .mips_highest, .mips_pc19, .mips_pc18,
+                .mips_pchi16, .mips_pclo16, .mips_gprel16, .mips_gprel32, .mips_gprel64,
+                .mips_gpneg_hi, .mips_gpneg_lo,
                 => true,
 
                 .larch_b21,
                 .larch_b26,
                 .larch_call36,
+                .arm_branch,
+                .arm_thumb_branch,
+                .arm_thumb_jump19,
                 .larch_got_pcala_hi20,
                 .larch_got_pcala64_lo20,
                 .larch_got_pcala64_hi12,
+                .larch_got_tpoff_pcala_hi20,
 
                 .sparc_le_hix22,
                 .sbf_lddw,
+                .i386_got32,
+                .s390_got20,
+                .s390_gotie20,
+                .sbf_call,
                 .sparc_wdisp10,
                 .sparc_wdisp16,
                 .sparc_got_op_lox10,
                 .sparc_got_op_hix22,
+                .mips_jump26, .mips_pc16, .mips_pc21, .mips_pc26, .mips_gpdisp_hi, .mips_gpdisp_lo,
+                .mips_got, .mips_got_hi, .mips_got_lo, .mips_got_sum, .mips_got_tprel,
+                .mips_got_gd, .mips_ofst, .mips_tprel_hi, .mips_tprel_lo, .mips_dtprel_hi,
+                .mips_dtprel_lo,
                 => false,
             },
         };
         if (!want_static_value) break :request_static_target;
+        // Entries of the PLT only work in programs at fixed addresses, and so does this.
+        if (elf.ehdrMachine() == .MIPS and elf.ehdrType() != .EXEC) break :request_static_target;
 
         if (!gsi.ptr(elf).status.want_static_value) {
             gsi.ptr(elf).status.want_static_value = true;
@@ -11945,6 +13565,12 @@ fn addRelocAssumeCapacityInner(
         const new_index: usize, const new_len: u32 = switch (got_kind) {
             .symbol => new: {
                 const gop = try elf.got.getOrPut(gpa, .{ .symbol = target.symbol });
+                if (gop.found_existing) break :new .{ 0, 0 };
+                gop.value_ptr.* = .none;
+                break :new .{ gop.index, 1 };
+            },
+            .sum => new: {
+                const gop = try elf.got.getOrPut(gpa, .{ .sum = .{ .target = target, .addend = addend.signed } });
                 if (gop.found_existing) break :new .{ 0, 0 };
                 gop.value_ptr.* = .none;
                 break :new .{ gop.index, 1 };
@@ -11961,7 +13587,7 @@ fn addRelocAssumeCapacityInner(
                 if (gop.found_existing) break :new .{ 0, 0 };
                 gop.value_ptr.* = .none;
                 elf.got.putAssumeCapacityNoClobber(.{ .tlsgd1 = target.symbol }, .none);
-                break :new .{ gop.index, 1 };
+                break :new .{ gop.index, 2 };
             },
         };
 
@@ -12025,7 +13651,24 @@ fn updateGotEntry(elf: *Elf, got_index: usize) void {
             addend: i64,
         },
     } = switch (elf.got.keys()[got_index]) {
-        .reserved => .{ .unsigned = 0 },
+        .reserved => |i| .{ .unsigned = if (elf.ehdrMachine() == .MIPS and i == 1)
+            @as(u64, 1) << @intCast(@as(u8, 8) * elf.targetPtrSize() - 1)
+        else if (elf.ehdrMachine() == .PPC64 and i == 0)
+            elf.shndx.got.vaddr(elf) +% ppc_toc_bias
+        else
+            0 },
+        .sum => |sum| switch (sum.target.classifyValue(elf)) {
+            .static => .{ .unsigned = value: {
+                const value = sum.target.value(elf) +% @as(u64, @bitCast(sum.addend));
+                break :value if (elf.targetPtrSize() == 4) @as(u32, @truncate(value)) else value;
+            } },
+            .static_relative => .{ .reloc = .{
+                .type = .relative(elf),
+                .dynsym_index = 0,
+                .addend = @bitCast(sum.target.value(elf) +% @as(u64, @bitCast(sum.addend))),
+            } },
+            .dynamic => unreachable, // not for global symbols
+        },
         .symbol => |sym| switch (sym.classifyValue(elf)) {
             .static => .{ .unsigned = sym.value(elf) },
             .static_relative => .{ .reloc = .{
@@ -12047,15 +13690,7 @@ fn updateGotEntry(elf: *Elf, got_index: usize) void {
         .tpoff => |symbol| val: {
             // Only the executable's per-module TLS block is at a known offset from the TLS pointer.
             if (elf.base.comp.config.output_mode == .Exe and symbol.classifyValue(elf) != .dynamic) {
-                const tls_phndx = elf.getNode(elf.ni.tls.unwrap().?).segment;
-                const tls_size: u64 = switch (elf.phdrSlice()) {
-                    inline else => |phdr| tls_size: {
-                        assert(elf.targetLoad(&phdr[tls_phndx].type) == .TLS);
-                        break :tls_size elf.targetLoad(&phdr[tls_phndx].memsz);
-                    },
-                };
-                const sym_value = symbol.value(elf);
-                break :val .{ .signed = @bitCast(sym_value -% tls_size) };
+                break :val .{ .signed = @bitCast(elf.tpOffset(symbol.value(elf))) };
             }
             switch (symbol.unwrap()) {
                 .global => |gsi| if (gsi.dynsymIndex(elf)) |dynsym_index| {
@@ -12095,9 +13730,10 @@ fn updateGotEntry(elf: *Elf, got_index: usize) void {
             } },
         },
         .tlsgd1 => |sym| switch (sym) {
+            // The block of the module: the distances that are added to its address have the bias.
             .null => .{ .unsigned = 0 },
             else => switch (sym.classifyValue(elf)) {
-                .static => .{ .unsigned = sym.value(elf) },
+                .static => .{ .signed = @bitCast(sym.value(elf) -% if (elf.ehdrMachine() == .MIPS) link.mips.dtp_offset else elf.dtpBias()) },
                 .static_relative => unreachable, // TLS variables should be in TLS sections, which do not return `.static_relative`
                 .dynamic => .{ .reloc = .{
                     .type = .dtpOff(elf),
@@ -12189,7 +13825,7 @@ fn updateNavInner(elf: *Elf, pt: Zcu.PerThread, nav_index: InternPool.Nav.Index)
     const mod = zcu.fileByIndex(nav.srcInst(ip).resolveFile(ip)).mod.?;
     switch (ip.indexToKey(nav.resolved.?.value)) {
         .@"extern" => {
-            if (mod.strip or elf.ehdrMachine() != .X86_64) return;
+            if (mod.strip or elf.ehdrMachine().debugArch(elf.ehdrType()) == null) return;
             const gi = try elf.dwarf.getGlobal(nav_index);
             const debug_info_ni = gi.ptr(&elf.dwarf).debug_info_ni.unwrap().?;
             try debug_info_ni.nextMoved(gpa, &elf.mf);
@@ -12226,7 +13862,7 @@ fn updateNavInner(elf: *Elf, pt: Zcu.PerThread, nav_index: InternPool.Nav.Index)
                 }
             }
 
-            if (mod.strip or elf.ehdrMachine() != .X86_64) break :runtime;
+            if (mod.strip or elf.ehdrMachine().debugArch(elf.ehdrType()) == null) break :runtime;
             const gi = try elf.dwarf.getGlobal(nav_index);
             const debug_info_ni = gi.ptr(&elf.dwarf).debug_info_ni.unwrap().?;
             try debug_info_ni.nextMoved(gpa, &elf.mf);
@@ -12234,13 +13870,10 @@ fn updateNavInner(elf: *Elf, pt: Zcu.PerThread, nav_index: InternPool.Nav.Index)
             debug_info_ni.writer(gpa, &elf.mf, &di_nw);
             defer di_nw.deinit();
             elf.resetNodeRelocs(debug_info_ni);
-            try elf.dwarf.updateGlobal(pt, &di_nw, switch (elf.ehdrMachine()) {
-                else => unreachable,
-                .X86_64 => .x86_64,
-            }, lsi.id().toTypeErased(), nav_index);
+            try elf.dwarf.updateGlobal(pt, &di_nw, elf.ehdrMachine().debugArch(elf.ehdrType()).?, lsi.id().toTypeErased(), nav_index);
             gi.ptr(&elf.dwarf).debug_info_size = di_nw.interface.end;
         } else {
-            if (mod.strip or elf.ehdrMachine() != .X86_64) return;
+            if (mod.strip or elf.ehdrMachine().debugArch(elf.ehdrType()) == null) return;
             try elf.dwarf.updateComptimeGlobal(pt, nav_index);
         },
     }
@@ -12436,10 +14069,10 @@ fn updateFuncInner(
         defer nw.deinit();
         var debug_output_buf: Dwarf.WipFunc.Debug = undefined;
         const debug_output: link.File.DebugInfoOutput, const dwarf_fi = debug_output: {
-            if (elf.ehdrMachine() != .X86_64) break :debug_output .{ .none, undefined };
+            if (elf.ehdrMachine().debugArch(elf.ehdrType()) == null) break :debug_output .{ .none, undefined };
             const dwarf = &elf.dwarf;
             const mod = zcu.fileByIndex(nav.srcInst(ip).resolveFile(ip)).mod.?;
-            if (mod.strip and mod.unwind_tables == .none) break :debug_output .{ .none, undefined };
+            if (mod.strip and dwarf.frameFormat(mod) == .debug_frame) break :debug_output .{ .none, undefined };
 
             try elf.nodes.ensureUnusedCapacity(gpa, 4);
             const dwarf_fi = try dwarf.getFunc(func.owner_nav);
@@ -12449,15 +14082,23 @@ fn updateFuncInner(
                 .dwarf = dwarf,
                 .module = dwarf.getModule(mod),
                 .func = dwarf_fi,
-                .func_si = lsi.id().toTypeErased(),
+                .func_si = code: {
+                    if (elf.thumbBit(lsi.id()) == 0) break :code lsi.id().toTypeErased();
+                    if (DebugFunc.ptr(dwarf_fi, elf).code == .null) DebugFunc.ptr(dwarf_fi, elf).code = try elf.addLocalSymbol(.{
+                        .node = .wrap(ni),
+                        .name = "",
+                        .value = elf.getNodeVAddr(ni),
+                        .size = 0,
+                        .type = .NOTYPE,
+                        .shndx = elf.getNodeShndx(ni),
+                    });
+                    break :code DebugFunc.ptr(dwarf_fi, elf).code.id().toTypeErased();
+                },
                 .cfi = .{
                     .loc = 0,
                     .cfa = dwarf.frame.header.initial_instructions[0].def_cfa,
                 },
-                .frame_format = switch (mod.unwind_tables) {
-                    .none => .debug_frame,
-                    .sync, .async => .eh_frame,
-                },
+                .frame_format = dwarf.frameFormat(mod),
                 .fde_writer = undefined,
                 .frame_func_length = undefined,
             };
@@ -12519,12 +14160,12 @@ fn updateFuncInner(
             break :debug_output .{ .{ .dwarf2 = debug }, dwarf_fi };
         };
         defer switch (debug_output) {
-            .dwarf => unreachable,
+            .dwarf, .code_view => unreachable,
             inline .eh_frame, .dwarf2 => |dwarf| dwarf.deinit(),
             .none => {},
         };
         switch (debug_output) {
-            .dwarf => unreachable,
+            .dwarf, .code_view => unreachable,
             .eh_frame => |wip_func| {
                 const dwarf_func = dwarf_fi.ptr(&elf.dwarf);
                 elf.resetNodeRelocs(dwarf_func.fde_ni.unwrap().?);
@@ -12559,7 +14200,7 @@ fn updateFuncInner(
             inline else => |sym| elf.targetStore(&sym.size, @intCast(func_length)),
         }
         switch (debug_output) {
-            .dwarf => unreachable,
+            .dwarf, .code_view => unreachable,
             .eh_frame => |wip_func| wip_func.finishFde(func_length),
             .dwarf2 => |debug| {
                 const dwarf_func = dwarf_fi.ptr(&elf.dwarf);
@@ -12595,6 +14236,8 @@ fn updateFuncInner(
             .none => {},
         }
     }
+
+    try elf.mf.trim(gpa, ni, lsi.id().size(elf));
 
     // The NAV's node is done---now generate any UAVs or lazy code/data which the NAV needs.
     try elf.genPending(pt);
@@ -12678,7 +14321,11 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
     const flush_prog_node = prog_node.start("ELF Flush", 0);
     defer flush_prog_node.end();
 
-    if (comp.config.output_mode == .Exe and elf.unknown_globals.count() > 0) {
+    // Of a Solana program only what it uses is kept: `bpfImage` says what is missing there.
+    const bpf_image = elf.ehdrMachine() == .BPF and !comp.config.use_llvm;
+    // The same goes for a program for AVR: `finalizeAvr`.
+    const avr_image = elf.ehdrMachine() == .AVR and elf.ehdrType() != .REL;
+    if (comp.config.output_mode == .Exe and elf.unknown_globals.count() > 0 and !bpf_image and !avr_image) {
         for (elf.unknown_globals.keys()) |gsi| {
             diags.addError("undefined global symbol {q}", .{gsi.rawName(elf).slice(elf)});
         }
@@ -12695,6 +14342,8 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
     try elf.prepareDynamic();
     try elf.updateSegmentLoadAddresses();
     while (try elf.idle()) {}
+    // What `bpfImage` makes is another file anyway.
+    if (elf.mf.compacts and elf.ehdrMachine() != .BPF and !avr_image) try elf.compact();
 
     assert(elf.input_pending_index == elf.inputs.items.len);
     assert(elf.input_section_pending_index == elf.input_sections.items.len);
@@ -12736,6 +14385,9 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
         );
     }
 
+    if (elf.arm_unwinds) try elf.finishArmUnwind();
+    if (elf.outputsRel()) elf.finishRel();
+    if (elf.ehdrMachine() == .MIPS and elf.identClass() == .@"64" and elf.targetEndian() == .little) elf.finishMipsInfo();
     elf.flushDynamic();
 
     const entry_addr: u64 = entry: {
@@ -12776,10 +14428,17 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
     // flushed is relocation-free and correct in content, but its multi-segment,
     // page-aligned layout is rejected by the loader's strict header parser. Rewrite
     // the output into the SIMD-0189 shape (BPF only; no other target is touched).
-    if (bpf_solana) {
-        elf.finalizeBpfSolanaObject(bpf_entry_vaddr) catch |err|
-            return diags.fail("sBPF SIMD-0189 program-header finalization failed: {t}", .{err});
+    if (bpf_solana and (comp.config.use_llvm or elf.ehdrType() != .REL)) {
+        elf.finalizeBpfSolanaObject(bpf_entry_vaddr) catch |err| switch (err) {
+            error.AlreadyReported => |e| return e,
+            else => |e| return diags.fail("sBPF SIMD-0189 program-header finalization failed: {t}", .{e}),
+        };
     }
+
+    if (avr_image) elf.finalizeAvr() catch |err| switch (err) {
+        error.AlreadyReported, error.OutOfMemory => |e| return e,
+        else => |e| return diags.fail("AVR: the program was not written: {t}", .{e}),
+    };
 
     if (elf.options.enable_link_snapshots) {
         elf.dumpStderr() catch |err| switch (err) {
@@ -12830,18 +14489,24 @@ fn finalizeBpfSolanaObject(elf: *Elf, entry_vaddr: u64) !void {
         }
     }.f;
 
+    // Without LLVM both segments are made function by function, already at their addresses.
+    const own: ?BpfImage = if (comp.config.use_llvm) null else try elf.bpfImage();
+
     // Read the generic layout's section geometry while still mapped.
     const rodata_vaddr = Section.Index.rodata.vaddr(elf);
-    const rodata_size = Section.Index.rodata.size(elf);
+    const rodata_size: u64 = if (own) |x| x.rodata.len else Section.Index.rodata.size(elf);
     const text_vaddr = Section.Index.text.vaddr(elf);
-    const text_size = Section.Index.text.size(elf);
 
     // Copy the section bytes out before we rebuild the file.
-    const rodata_src = Section.Index.rodata.node(elf).slice(&elf.mf)[0..@intCast(rodata_size)];
-    const text_src = Section.Index.text.node(elf).slice(&elf.mf)[0..@intCast(text_size)];
-    const rodata_copy = try gpa.dupe(u8, rodata_src);
+    const rodata_copy = if (own) |x| x.rodata else try gpa.dupe(
+        u8,
+        Section.Index.rodata.node(elf).slice(&elf.mf)[0..@intCast(rodata_size)],
+    );
     defer gpa.free(rodata_copy);
-    const text_copy = try gpa.dupe(u8, text_src);
+    const text_copy = if (own) |x| x.text else try gpa.dupe(
+        u8,
+        Section.Index.text.node(elf).slice(&elf.mf)[0..@intCast(Section.Index.text.size(elf))],
+    );
     defer gpa.free(text_copy);
 
     // Rebase absolute rodata pointers to the loader's rodata VA (0).
@@ -12865,7 +14530,7 @@ fn finalizeBpfSolanaObject(elf: *Elf, entry_vaddr: u64) !void {
     // this shape before it is rewritten, so a reloc offset that does not land on a
     // real `lddw` pair is a hard linker-internal error rather than silent
     // corruption.
-    if (rodata_size > 0) {
+    if (own == null and rodata_size > 0) {
         for (elf.relocs.items) |*reloc| {
             // Only `.sbf_lddw` (R_SBF_64_64) relocations carry an rodata pointer in
             // an lddw pair. Everything else (ABS64 data, 64_32 call targets) is
@@ -12940,7 +14605,7 @@ fn finalizeBpfSolanaObject(elf: *Elf, entry_vaddr: u64) !void {
         // e_entry must fall within the bytecode segment: the generic layout put
         // `entrypoint` at `entry_vaddr` within `.text` (base `text_vaddr`);
         // relocate it onto the SIMD-0189 code VA base.
-        .entry = text_vaddr_base + (entry_vaddr - text_vaddr),
+        .entry = text_vaddr_base + (if (own) |x| x.entry else entry_vaddr - text_vaddr),
         .phoff = phoff,
         .shoff = 0,
         .flags = .{ .int = 0x3 }, // sBPFv3 (FEAT-001 PC3)
@@ -12994,6 +14659,858 @@ fn finalizeBpfSolanaObject(elf: *Elf, entry_vaddr: u64) !void {
     const out_file = elf.base.file.?;
     try out_file.writePositionalAll(io, buf, 0);
     try out_file.setLength(io, total_len);
+}
+
+/// The two segments of a Solana program, with every address in them final.
+const BpfImage = struct {
+    rodata: []u8,
+    text: []u8,
+    /// In `text`.
+    entry: u64,
+
+    const text_base = 1 << 32;
+    /// Address 0 stays unused: a pointer to a constant there would be null.
+    const rodata_start = 8;
+
+    /// A function or a constant.
+    const Piece = struct {
+        bytes: []const u8,
+        /// In the file as the linker laid it out.
+        vaddr: u64,
+        code: bool,
+        /// In its segment.
+        at: u64,
+
+        fn address(p: Piece) u64 {
+            return p.at + @as(u64, if (p.code) text_base else 0);
+        }
+    };
+};
+
+/// Collects what the entry point needs (without one: what every exported function needs) and puts
+/// it together. The code of functions nobody calls stays out, and with it their errors: a function
+/// that has no translation is a call of one that does not exist (`codegen/bpf.sig`).
+fn bpfImage(elf: *Elf) !BpfImage {
+    const comp = elf.base.comp;
+    const gpa = comp.gpa;
+    const diags = &comp.link_diags;
+
+    // The relocations of a node.
+    var first: std.AutoHashMapUnmanaged(MappedFile.Node.Index, usize) = .empty;
+    defer first.deinit(gpa);
+    const next = try gpa.alloc(usize, elf.relocs.items.len);
+    defer gpa.free(next);
+    const end = std.math.maxInt(usize);
+    for (elf.relocs.items, next, 0..) |*reloc, *n, i| {
+        n.* = end;
+        if (reloc.bits.deleted) continue;
+        const gop = try first.getOrPut(gpa, reloc.node);
+        if (gop.found_existing) n.* = gop.value_ptr.*;
+        gop.value_ptr.* = i;
+    }
+
+    var pieces: std.array_hash_map.Auto(MappedFile.Node.Index, BpfImage.Piece) = .empty;
+    defer pieces.deinit(gpa);
+    var missing: std.array_hash_map.Auto(Symbol.Id, void) = .empty;
+    defer missing.deinit(gpa);
+    var failed = false;
+
+    const entry_ni: ?MappedFile.Node.Index = entry: {
+        const gsi = (elf.entry_gsi.unwrap() orelse break :entry null).resolveAlias(elf);
+        if (!gsi.defined(elf)) break :entry null;
+        const ni = gsi.ptr(elf).symtab_index.ptr(elf).node.unwrap() orelse break :entry null;
+        try pieces.put(gpa, ni, elf.bpfPiece(ni) orelse
+            return diags.fail("entry point symbol {q} is not a function", .{gsi.name(elf)}));
+        break :entry ni;
+    };
+    if (entry_ni == null) for (0..elf.globals.items.len) |i| {
+        const gsi: Symbol.Global.Index = @fromBackingInt(@intCast(i));
+        // The library's own functions are weak.
+        if (gsi.ptr(elf).status.bind == .weak or !gsi.defined(elf)) continue;
+        const ni = gsi.ptr(elf).symtab_index.ptr(elf).node.unwrap() orelse continue;
+        if (elf.bpfPiece(ni)) |p| try pieces.put(gpa, ni, p);
+    };
+
+    // `pieces` grows on the way.
+    var k: usize = 0;
+    while (k < pieces.count()) : (k += 1) {
+        var i = first.get(pieces.keys()[k]) orelse end;
+        while (i != end) : (i = next[i]) {
+            const reloc_target = elf.relocs.items[i].target();
+            const ni = elf.bpfTargetNode(reloc_target) orelse {
+                failed = true;
+                const id = switch (reloc_target) {
+                    .symbol => |x| x,
+                    .section, .node => {
+                        diags.addError("unsupported reference to a section, in {q}", .{elf.bpfName(pieces.keys()[k])});
+                        continue;
+                    },
+                };
+                if ((try missing.getOrPut(gpa, id)).found_existing) continue;
+                diags.addError("{s} {q}, used by {q}", .{
+                    if (id.resolveAlias(elf).index(elf).shndx(elf) == .UNDEF)
+                        "undefined symbol"
+                    else
+                        "a Solana program has no writable data:",
+                    elf.bpfSymbolName(id),
+                    elf.bpfName(pieces.keys()[k]),
+                });
+                continue;
+            };
+            if (pieces.contains(ni)) continue;
+            const piece = elf.bpfPiece(ni) orelse {
+                failed = true;
+                if (reloc_target == .symbol and (try missing.getOrPut(gpa, reloc_target.symbol)).found_existing) continue;
+                diags.addError("a Solana program has no writable data: {q}, used by {q}", .{
+                    if (reloc_target == .symbol) elf.bpfSymbolName(reloc_target.symbol) else elf.bpfName(ni),
+                    elf.bpfName(pieces.keys()[k]),
+                });
+                continue;
+            };
+            try pieces.put(gpa, ni, piece);
+        }
+    }
+    if (failed) return error.AlreadyReported;
+
+    var text_size: u64 = 0;
+    var rodata_size: u64 = BpfImage.rodata_start;
+    for (pieces.keys(), pieces.values()) |ni, *p| {
+        if (p.code) {
+            if (p.bytes.len % 8 != 0) return error.SbpfCodeNotInstructions;
+            p.at = text_size;
+            text_size += p.bytes.len;
+        } else {
+            p.at = std.mem.alignForward(u64, rodata_size, ni.alignment(&elf.mf).toByteUnits());
+            rodata_size = p.at + p.bytes.len;
+        }
+    }
+    if (rodata_size == BpfImage.rodata_start) rodata_size = 0;
+
+    const text = try gpa.alloc(u8, @intCast(text_size));
+    errdefer gpa.free(text);
+    const rodata = try gpa.alloc(u8, @intCast(rodata_size));
+    errdefer gpa.free(rodata);
+    @memset(rodata, 0);
+
+    for (pieces.keys(), pieces.values()) |piece_ni, p| {
+        const out = (if (p.code) text else rodata)[@intCast(p.at)..][0..p.bytes.len];
+        @memcpy(out, p.bytes);
+        var i = first.get(piece_ni) orelse end;
+        while (i != end) : (i = next[i]) {
+            const reloc = &elf.relocs.items[i];
+            const reloc_target = reloc.target();
+            const to = pieces.get(elf.bpfTargetNode(reloc_target).?).?;
+            const val = (reloc_target.value(elf) -% to.vaddr) +% to.address() +% reloc.addend.unsigned;
+            const need: u64, const kind: enum { lddw, call, address } = switch (reloc.bits.type.target) {
+                .special => switch (reloc.bits.type.action.special) {
+                    .sbf_lddw => .{ 16, .lddw },
+                    .sbf_call => .{ 8, .call },
+                    else => return error.UnsupportedSbpfRelocation,
+                },
+                .abs => switch (reloc.bits.type.action.simple.dest) {
+                    .@"64" => .{ 8, .address },
+                    else => return error.UnsupportedSbpfRelocation,
+                },
+                else => return error.UnsupportedSbpfRelocation,
+            };
+            if (reloc.offset > out.len or out.len - reloc.offset < need) return error.SbpfRelocationOutOfBounds;
+            const dest = out[@intCast(reloc.offset)..];
+            switch (kind) {
+                .lddw => {
+                    if (dest[0] != 0x18 or dest[8] != 0) return error.SbpfRodataRelocNotLddw;
+                    bpfLddwSplit(val, dest, .little);
+                },
+                .call => {
+                    if (!to.code or dest[0] != 0x85) return error.SbpfCallNotOfFunction;
+                    std.mem.writeInt(i32, dest[4..8], try bpfCallImm(val, p.address() + reloc.offset), .little);
+                },
+                .address => std.mem.writeInt(u64, dest[0..8], val, .little),
+            }
+        }
+    }
+    return .{ .rodata = rodata, .text = text, .entry = if (entry_ni) |ni| pieces.get(ni).?.at else 0 };
+}
+/// The code or constant at this node, or null if it is something else.
+fn bpfPiece(elf: *Elf, ni: MappedFile.Node.Index) ?BpfImage.Piece {
+    const bytes = ni.slice(&elf.mf);
+    const size: u64 = switch (elf.getNode(ni)) {
+        .input_section => |isi| isi.ptr(elf).size,
+        .merge_section => bytes.len,
+        inline .nav, .uav, .lazy_code, .lazy_const_data => |mi| mi.zav(elf).symbol().id().size(elf),
+        else => return null,
+    };
+    const shndx = elf.getNodeShndx(ni);
+    const flags = shndx.flags(elf);
+    if (!flags.ALLOC) return null;
+    if (flags.WRITE and !flags.EXECINSTR and
+        !std.mem.startsWith(u8, shndx.name(elf).slice(elf), ".data.rel.ro")) return null;
+    return .{
+        .bytes = bytes[0..@intCast(size)],
+        .vaddr = elf.getNodeVAddr(ni),
+        .code = flags.EXECINSTR,
+        .at = 0,
+    };
+}
+fn bpfTargetNode(elf: *const Elf, reloc_target: Reloc.Target) ?MappedFile.Node.Index {
+    return switch (reloc_target) {
+        .symbol => |id| id.resolveAlias(elf).index(elf).ptr(elf).node.unwrap(),
+        .section => null,
+        .node => |ni| ni,
+    };
+}
+fn bpfSymbolName(elf: *const Elf, id: Symbol.Id) []const u8 {
+    const name: Section.Merge.Entry.Ref(.strtab) = @fromBackingInt(switch (elf.symPtr(id.index(elf))) {
+        inline else => |sym| elf.targetLoad(&sym.name),
+    });
+    return name.slice(elf);
+}
+fn bpfName(elf: *const Elf, ni: MappedFile.Node.Index) []const u8 {
+    return switch (elf.getNode(ni)) {
+        inline .nav, .uav, .lazy_code, .lazy_const_data => |mi| elf.bpfSymbolName(mi.zav(elf).symbol().id()),
+        else => "an input file",
+    };
+}
+
+/// A piece of a program for AVR: a function, a constant or a variable.
+const AvrPiece = struct {
+    bytes: []const u8,
+    /// In the file as the linker laid it out.
+    vaddr: u64,
+    where: Where,
+    alignment: u64,
+    /// Where it goes: as `link.avr` counts, data behind `link.avr.ram`.
+    at: u64 = undefined,
+
+    /// Its number in the file; 0 for the rare ones.
+    fn section(p: *const AvrPiece) u16 {
+        return switch (p.where) {
+            .data => 2,
+            .zero, .noinit => 3,
+            .eeprom, .fuse, .lock => 0,
+            else => 1,
+        };
+    }
+
+    const Where = enum {
+        /// A table of vectors of the program's own.
+        vectors,
+        flash,
+        flash1,
+        flash2,
+        flash3,
+        flash4,
+        flash5,
+        code,
+        /// RAM that the start of the program copies from behind the code, clears, or leaves alone.
+        data,
+        zero,
+        noinit,
+        eeprom,
+        fuse,
+        lock,
+
+        fn isRam(w: Where) bool {
+            return w == .data or w == .zero or w == .noinit;
+        }
+        /// Kept though nobody refers to it.
+        fn isRoot(w: Where) bool {
+            return switch (w) {
+                .vectors, .eeprom, .fuse, .lock => true,
+                else => false,
+            };
+        }
+        /// Those of the last three.
+        fn base(w: Where) u32 {
+            return switch (w) {
+                .eeprom => 0x81_0000,
+                .fuse => 0x82_0000,
+                .lock => 0x83_0000,
+                else => unreachable,
+            };
+        }
+    };
+};
+/// What a relocation of AVR refers to.
+const AvrTarget = union(enum) {
+    /// How far behind the start of what is at the node.
+    node: struct { ni: MappedFile.Node.Index, off: u64 },
+    /// Variables of input files that begin as zeros.
+    bss: u64,
+    /// A symbol that `finalizeAvr` defines.
+    own: AvrOwn,
+    absolute: u64,
+    undefined: Symbol.Id,
+    /// A section that does not belong to the program.
+    other,
+};
+/// By their names. What starts a program needs them (lib/std/start_avr.sig, or that of avr-libc).
+const AvrOwn = enum {
+    __data_start,
+    __data_end,
+    __data_load_start,
+    __data_load_end,
+    __bss_start,
+    __bss_end,
+    __heap_start,
+    /// The last address of the RAM.
+    __stack,
+};
+
+fn avrTarget(elf: *const Elf, reloc_target: Reloc.Target) AvrTarget {
+    const id = switch (reloc_target) {
+        .node => |ni| return .{ .node = .{ .ni = ni, .off = 0 } },
+        .section => return .other,
+        .symbol => |x| x.resolveAlias(elf),
+    };
+    const si = id.index(elf);
+    if (si.ptr(elf).node.unwrap()) |ni| return .{ .node = .{ .ni = ni, .off = id.value(elf) -% elf.getNodeVAddr(ni) } };
+    const shndx = si.shndx(elf);
+    if (shndx == .UNDEF) {
+        if (std.meta.stringToEnum(AvrOwn, elf.bpfSymbolName(id))) |x| return .{ .own = x };
+        switch (id.unwrap()) {
+            .local => {},
+            .global => |gsi| if (gsi.ptr(elf).status.bind == .weak) return .{ .absolute = 0 },
+        }
+        return .{ .undefined = id };
+    }
+    if (shndx == elf.shndx.bss) return .{ .bss = id.value(elf) -% shndx.vaddr(elf) };
+    if (shndx == .ABS) return .{ .absolute = id.value(elf) };
+    return .other;
+}
+/// What is at this node, or null if it does not belong to the program.
+fn avrPiece(elf: *Elf, ni: MappedFile.Node.Index, has_relocs: bool) ?AvrPiece {
+    const bytes = ni.slice(&elf.mf);
+    const size: u64 = switch (elf.getNode(ni)) {
+        .input_section => |isi| isi.ptr(elf).size,
+        .merge_section => bytes.len,
+        inline .nav, .uav, .lazy_code, .lazy_const_data => |mi| mi.zav(elf).symbol().id().size(elf),
+        else => return null,
+    };
+    const shndx = elf.getNodeShndx(ni);
+    const flags = shndx.flags(elf);
+    if (!flags.ALLOC) return null;
+    const name = shndx.name(elf).slice(elf);
+    const is = struct {
+        fn f(x: []const u8, part: []const u8) bool {
+            return std.mem.startsWith(u8, x, part) and (x.len == part.len or x[part.len] == '.');
+        }
+    }.f;
+    const own = bytes[0..@intCast(size)];
+    const where: AvrPiece.Where = if (is(name, ".vectors"))
+        .vectors
+    else if (is(name, ".progmem"))
+        .flash
+    else if (is(name, ".progmem1"))
+        .flash1
+    else if (is(name, ".progmem2"))
+        .flash2
+    else if (is(name, ".progmem3"))
+        .flash3
+    else if (is(name, ".progmem4"))
+        .flash4
+    else if (is(name, ".progmem5"))
+        .flash5
+    else if (is(name, ".eeprom"))
+        .eeprom
+    else if (is(name, ".fuse"))
+        .fuse
+    else if (is(name, ".lock"))
+        .lock
+    else if (is(name, ".noinit"))
+        .noinit
+    else if (flags.EXECINSTR)
+        .code
+    else data: {
+        if (has_relocs) break :data .data;
+        // Room in the program memory only for what is not zero.
+        const undef = switch (elf.getNode(ni)) {
+            .nav => |nmi| undef: {
+                const ip = &elf.base.comp.zcu.?.intern_pool;
+                break :undef ip.isUndef(ip.getNav(nmi.nav(elf)).resolved.?.value);
+            },
+            else => false,
+        };
+        break :data if (undef or std.mem.allEqual(u8, own, 0)) .zero else .data;
+    };
+    return .{
+        .bytes = own,
+        .vaddr = elf.getNodeVAddr(ni),
+        .where = where,
+        .alignment = @max(ni.alignment(&elf.mf).toByteUnits(), @as(u64, if (where == .code or where == .vectors) 2 else 1)),
+    };
+}
+/// The number of `__vector_1` and the like, as handlers of interrupts are called.
+fn avrVector(name: []const u8) ?u32 {
+    const prefix = "__vector_";
+    if (!std.mem.startsWith(u8, name, prefix) or name.len == prefix.len or !std.ascii.isDigit(name[prefix.len])) return null;
+    const n = std.fmt.parseInt(u32, name[prefix.len..], 10) catch return null;
+    return if (n == 0 or n > 255) null else n;
+}
+
+/// Writes the program for AVR. As for Solana, only what it uses is in it: what the entry point, the
+/// handlers of interrupts and a table of vectors refer to. From address 0 of the program memory on:
+///
+///   the vectors: a jump to the entry point, and one to each `__vector_N`; missing ones start the
+///   program again. Or the section ".vectors", if the program has one.
+///   jumps to functions that pointers cannot reach
+///   constants of the address space `.flash`
+///   functions, and between them the constants of `.flash1` to `.flash5` in their 64 KB
+///   the first values of the variables, which `_start` copies to the RAM
+fn finalizeAvr(elf: *Elf) !void {
+    const comp = elf.base.comp;
+    const gpa = comp.gpa;
+    const diags = &comp.link_diags;
+    const target = comp.getTarget();
+    const cpu = &target.cpu;
+    const avr = link.avr;
+
+    // The relocations of a node.
+    var first: std.AutoHashMapUnmanaged(MappedFile.Node.Index, usize) = .empty;
+    defer first.deinit(gpa);
+    const next = try gpa.alloc(usize, elf.relocs.items.len);
+    defer gpa.free(next);
+    const end = std.math.maxInt(usize);
+    for (elf.relocs.items, next, 0..) |*reloc, *n, i| {
+        n.* = end;
+        if (reloc.bits.deleted) continue;
+        const gop = try first.getOrPut(gpa, reloc.node);
+        if (gop.found_existing) n.* = gop.value_ptr.*;
+        gop.value_ptr.* = i;
+    }
+
+    var pieces: std.array_hash_map.Auto(MappedFile.Node.Index, AvrPiece) = .empty;
+    defer pieces.deinit(gpa);
+    const entry: ?AvrTarget = entry: {
+        const gsi = (elf.entry_gsi.unwrap() orelse break :entry null).resolveAlias(elf);
+        const to = elf.avrTarget(.{ .symbol = gsi.id() });
+        if (to != .node) return diags.fail("entry point symbol {q} is not a function", .{gsi.name(elf)});
+        const piece = elf.avrPiece(to.node.ni, first.contains(to.node.ni));
+        if (piece == null or piece.?.where != .code) return diags.fail("entry point symbol {q} is not a function", .{gsi.name(elf)});
+        try pieces.put(gpa, to.node.ni, piece.?);
+        break :entry to;
+    };
+    var handlers: [256]?AvrTarget = @splat(null);
+    var nvectors: u32 = 1;
+    var own_vectors = false;
+    for (0..elf.globals.items.len) |i| {
+        const gsi: Symbol.Global.Index = @fromBackingInt(@intCast(i));
+        if (!gsi.defined(elf)) continue;
+        const to = elf.avrTarget(.{ .symbol = gsi.id() });
+        if (to != .node or pieces.contains(to.node.ni)) continue;
+        const piece = elf.avrPiece(to.node.ni, first.contains(to.node.ni)) orelse continue;
+        const handler = if (piece.where == .code) avrVector(gsi.name(elf)) else null;
+        // Without an entry point nobody says what is needed: everything with a name for others.
+        const all = entry == null and gsi.ptr(elf).status.bind != .weak;
+        if (handler == null and !piece.where.isRoot() and !all) continue;
+        try pieces.put(gpa, to.node.ni, piece);
+        if (handler) |n| {
+            handlers[n] = to;
+            nvectors = @max(nvectors, n + 1);
+        }
+    }
+    // Those without a name for others.
+    for (elf.navs.values()) |*zav| {
+        const ni = zav.symbol().id().index(elf).ptr(elf).node.unwrap() orelse continue;
+        if (pieces.contains(ni)) continue;
+        const piece = elf.avrPiece(ni, first.contains(ni)) orelse continue;
+        if (piece.where.isRoot()) try pieces.put(gpa, ni, piece);
+    }
+    for (elf.input_sections.items) |*input| {
+        const ni = input.node;
+        if (pieces.contains(ni)) continue;
+        const piece = elf.avrPiece(ni, first.contains(ni)) orelse continue;
+        if (piece.where.isRoot()) try pieces.put(gpa, ni, piece);
+    }
+
+    // `pieces` grows on the way.
+    var missing: std.array_hash_map.Auto(Symbol.Id, void) = .empty;
+    defer missing.deinit(gpa);
+    var failed = false;
+    var k: usize = 0;
+    while (k < pieces.count()) : (k += 1) {
+        const user = pieces.keys()[k];
+        if (pieces.values()[k].where == .vectors) own_vectors = true;
+        var i = first.get(user) orelse end;
+        while (i != end) : (i = next[i]) switch (elf.avrTarget(elf.relocs.items[i].target())) {
+            .bss, .own, .absolute => {},
+            .node => |to| {
+                if (pieces.contains(to.ni)) continue;
+                try pieces.put(gpa, to.ni, elf.avrPiece(to.ni, first.contains(to.ni)) orelse {
+                    failed = true;
+                    diags.addError("reference to something that is not part of the program, in {q}", .{elf.bpfName(user)});
+                    continue;
+                });
+            },
+            .undefined => |id| {
+                failed = true;
+                if ((try missing.getOrPut(gpa, id)).found_existing) continue;
+                diags.addError("undefined symbol {q}, used by {q}", .{ elf.bpfSymbolName(id), elf.bpfName(user) });
+            },
+            .other => {
+                failed = true;
+                diags.addError("unsupported reference to a section, in {q}", .{elf.bpfName(user)});
+            },
+        };
+    }
+    if (failed) return error.AlreadyReported;
+    if (own_vectors or (entry == null and nvectors == 1)) nvectors = 0;
+
+    // Addresses.
+    const long_jumps = cpu.has(.avr, .jmpcall);
+    const vector_size: u32 = if (long_jumps) 4 else 2;
+    var order: std.ArrayList(u32) = .empty;
+    defer order.deinit(gpa);
+    try order.ensureTotalCapacity(gpa, pieces.count());
+    for (std.enums.values(AvrPiece.Where)) |where| {
+        for (pieces.values(), 0..) |*p, i| if (p.where == where) order.appendAssumeCapacity(@intCast(i));
+    }
+    // Which functions pointers refer to, if some of them may be out of reach: the place of a jump.
+    var stubs: std.array_hash_map.Auto(u64, AvrTarget) = .empty;
+    defer stubs.deinit(gpa);
+    var total: u64 = @as(u64, nvectors) * vector_size;
+    for (pieces.values()) |*p| if (@backingInt(p.where) <= @backingInt(AvrPiece.Where.data)) {
+        total += p.bytes.len + p.alignment;
+    };
+    const has_far_constants = for (pieces.values()) |*p| {
+        switch (p.where) {
+            .flash1, .flash2, .flash3, .flash4, .flash5 => break true,
+            else => {},
+        }
+    } else false;
+    if (total > avr.near or has_far_constants) for (pieces.keys()) |ni| {
+        var i = first.get(ni) orelse end;
+        while (i != end) : (i = next[i]) {
+            const reloc = &elf.relocs.items[i];
+            const kind = avrKind(reloc) orelse continue;
+            if (!avr.isPointer(kind)) continue;
+            const to = elf.avrTarget(reloc.target());
+            if (to != .node) continue;
+            try stubs.put(gpa, stubKey(to.node.ni, to.node.off +% reloc.addend.unsigned), to);
+        }
+    };
+
+    var at: u64 = @as(u64, nvectors) * vector_size;
+    var cursor: usize = 0;
+    const list = order.items;
+    const values = pieces.values();
+    while (cursor < list.len and values[list[cursor]].where == .vectors) : (cursor += 1) {
+        const p = &values[list[cursor]];
+        if (cursor != 0) return diags.fail("more than one table of vectors", .{});
+        p.at = 0;
+        at = std.mem.alignForward(u64, p.bytes.len, 2);
+    }
+    const stubs_at = at;
+    at += 4 * stubs.count();
+    while (cursor < list.len and values[list[cursor]].where == .flash) : (cursor += 1) {
+        const p = &values[list[cursor]];
+        at = std.mem.alignForward(u64, at, p.alignment);
+        p.at = at;
+        at += p.bytes.len;
+    }
+    if (at > 0x1_0000) return diags.fail("the constants in the address space 'flash' do not fit into the first 64 KB: {d} bytes too many", .{at - 0x1_0000});
+    // Functions, as many as there is room for before each part of the memory with constants.
+    const far_first = cursor;
+    while (cursor < list.len and values[list[cursor]].where != .code) : (cursor += 1) {
+        if (@backingInt(values[list[cursor]].where) > @backingInt(AvrPiece.Where.code)) break;
+    }
+    const far_constants = list[far_first..cursor];
+    var code_cursor = cursor;
+    var banks: [6]u64 = @splat(0);
+    for (far_constants) |i| {
+        const p = &values[i];
+        banks[@backingInt(p.where) - @backingInt(AvrPiece.Where.flash)] += p.bytes.len + p.alignment;
+    }
+    var far_cursor: usize = 0;
+    for (1..banks.len) |bank| {
+        if (banks[bank] == 0) continue;
+        const start: u64 = @as(u64, bank) << 16;
+        while (code_cursor < list.len and values[list[code_cursor]].where == .code) : (code_cursor += 1) {
+            const p = &values[list[code_cursor]];
+            const a = std.mem.alignForward(u64, at, p.alignment);
+            if (a + p.bytes.len > start) break;
+            p.at = a;
+            at = a + p.bytes.len;
+        }
+        at = @max(at, start);
+        while (far_cursor < far_constants.len) : (far_cursor += 1) {
+            const p = &values[far_constants[far_cursor]];
+            if (@backingInt(p.where) - @backingInt(AvrPiece.Where.flash) != bank) break;
+            at = std.mem.alignForward(u64, at, p.alignment);
+            p.at = at;
+            at += p.bytes.len;
+        }
+        if (at > start + 0x1_0000) return diags.fail("the constants in the address space 'flash{d}' do not fit into their 64 KB", .{bank});
+    }
+    while (code_cursor < list.len and values[list[code_cursor]].where == .code) : (code_cursor += 1) {
+        const p = &values[list[code_cursor]];
+        at = std.mem.alignForward(u64, at, p.alignment);
+        p.at = at;
+        at += p.bytes.len;
+    }
+    const text_size = std.mem.alignForward(u64, at, 2);
+
+    const device = cpu.model.name;
+    const memory = avr.memory(device);
+    const ram_start: u64 = avr.ram + @as(u64, if (memory) |m| m.start else elf.avrNumber("__DATA_REGION_ORIGIN__") orelse 0);
+    var ram_at = ram_start;
+    cursor = code_cursor;
+    var ends: [3]u64 = undefined;
+    for ([_]AvrPiece.Where{ .data, .zero, .noinit }, &ends) |where, *e| {
+        while (cursor < list.len and values[list[cursor]].where == where) : (cursor += 1) {
+            const p = &values[list[cursor]];
+            ram_at = std.mem.alignForward(u64, ram_at, p.alignment);
+            p.at = ram_at;
+            ram_at += p.bytes.len;
+        }
+        // Behind Sig's variables without a value those of the input files.
+        if (where == .zero) ram_at += elf.shndx.bss.size(elf);
+        e.* = ram_at;
+    }
+    const data_end, const bss_end, const ram_end = ends;
+    const bss_at = bss_end - elf.shndx.bss.size(elf);
+    var extra: [3]u32 = @splat(0);
+    while (cursor < list.len) : (cursor += 1) {
+        const p = &values[list[cursor]];
+        const x = &extra[@backingInt(p.where) - @backingInt(AvrPiece.Where.eeprom)];
+        x.* = @intCast(std.mem.alignForward(u64, x.*, p.alignment));
+        p.at = p.where.base() + x.*;
+        x.* += @intCast(p.bytes.len);
+    }
+
+    const ram_size: ?u64 = if (memory) |m| m.size else elf.avrNumber("__DATA_REGION_LENGTH__");
+    var needs_ram = ram_end != ram_start;
+    var needs_size = false;
+    for (pieces.keys()) |ni| {
+        var i = first.get(ni) orelse end;
+        while (i != end) : (i = next[i]) switch (elf.avrTarget(elf.relocs.items[i].target())) {
+            .own => |x| {
+                if (x == .__stack) needs_size = true;
+                if (x != .__data_load_start and x != .__data_load_end) needs_ram = true;
+            },
+            else => {},
+        };
+    }
+    if (memory == null and ((needs_ram and elf.avrNumber("__DATA_REGION_ORIGIN__") == null) or (needs_size and ram_size == null)))
+        return diags.fail("where the RAM of {q} is and how large it is are not known: name the device with -mcpu, or define the absolute symbols __DATA_REGION_ORIGIN__ and __DATA_REGION_LENGTH__", .{device});
+    if (ram_size) |n| if (ram_end - ram_start > n) return diags.fail("the variables do not fit into the RAM of {q}: {d} bytes of {d}", .{ device, ram_end - ram_start, n });
+    if (ram_end > avr.ram + 0x1_0000) return diags.fail("the variables do not fit into the RAM", .{});
+
+    const place: AvrPlaces = .{
+        .elf = elf,
+        .pieces = &pieces,
+        .bss = bss_at,
+        .own = .init(.{
+            .__data_start = ram_start,
+            .__data_end = data_end,
+            .__data_load_start = text_size,
+            .__data_load_end = text_size + (data_end - ram_start),
+            .__bss_start = data_end,
+            .__bss_end = bss_end,
+            .__heap_start = ram_end,
+            .__stack = ram_start + (ram_size orelse 1) - 1,
+        }),
+    };
+
+    // Contents.
+    const text = try gpa.alloc(u8, @intCast(text_size));
+    defer gpa.free(text);
+    @memset(text, 0xff); // as the memory is without a program
+    const data = try gpa.alloc(u8, @intCast(data_end - ram_start));
+    defer gpa.free(data);
+    @memset(data, 0);
+    var others: [3][]u8 = @splat(&.{});
+    defer for (others) |x| gpa.free(x);
+    for (&others, extra) |*x, n| {
+        x.* = try gpa.alloc(u8, n);
+        @memset(x.*, 0xff);
+    }
+    // Relative jumps go around in 8 KB, which is all that a processor without `jmp` has.
+    const wraps = !long_jumps;
+    if (wraps and text_size + data.len > 0x2000) return diags.fail("the program does not fit into the 8 KB of {q}: {d} bytes", .{ device, text_size + data.len });
+    for (0..nvectors) |n| {
+        const from = n * vector_size;
+        const to = if (n == 0) entry else handlers[n];
+        try avrJump(text[from..][0..vector_size], from, if (to) |x| place.of(x).? else 0, wraps);
+    }
+    for (stubs.keys(), stubs.values(), 0..) |key, to, n| {
+        const from = stubs_at + 4 * n;
+        const off = @as(u32, @truncate(key));
+        try avrJump(text[@intCast(from)..][0..4], from, place.of(.{ .node = .{ .ni = to.node.ni, .off = off } }).?, false);
+    }
+    for (pieces.keys(), pieces.values()) |ni, *p| {
+        const out: []u8 = (switch (p.where) {
+            .zero, .noinit => continue,
+            .data => data[@intCast(p.at - ram_start)..],
+            .eeprom, .fuse, .lock => others[@backingInt(p.where) - @backingInt(AvrPiece.Where.eeprom)][@intCast(p.at - p.where.base())..],
+            else => text[@intCast(p.at)..],
+        })[0..p.bytes.len];
+        @memcpy(out, p.bytes);
+        var i = first.get(ni) orelse end;
+        while (i != end) : (i = next[i]) {
+            const reloc = &elf.relocs.items[i];
+            const kind = avrKind(reloc) orelse return error.UnsupportedAvrRelocation;
+            const to = elf.avrTarget(reloc.target());
+            var val: i64 = @bitCast(place.of(to).? +% reloc.addend.unsigned);
+            if (avr.isPointer(kind) and val >= avr.near and to == .node) {
+                const n = stubs.getIndex(stubKey(to.node.ni, to.node.off +% reloc.addend.unsigned)).?;
+                val = @intCast(stubs_at + 4 * n);
+            }
+            if (reloc.offset > out.len or out.len - reloc.offset < avr.size(kind).?) return error.AvrRelocationOutOfBounds;
+            avr.apply(kind, val, @intCast(p.at + reloc.offset), wraps, out[@intCast(reloc.offset)..]) catch |err| switch (err) {
+                error.UnimplementedRelocation => return error.UnsupportedAvrRelocation,
+                else => {
+                    failed = true;
+                    diags.addError("relocation R_AVR_{t} in {q}: {s}", .{ kind, elf.bpfName(ni), switch (err) {
+                        error.RelocationOverflow => "the value does not fit",
+                        else => "an odd address in the program memory",
+                    } });
+                },
+            };
+        }
+    }
+    if (failed) return error.AlreadyReported;
+
+    // The file.
+    var sections: std.ArrayList(avr.Section) = .empty;
+    defer sections.deinit(gpa);
+    try sections.append(gpa, .{ .name = ".text", .kind = .code, .addr = 0, .load = 0, .bytes = text, .size = @intCast(text.len) });
+    try sections.append(gpa, .{ .name = ".data", .kind = .data, .addr = @intCast(ram_start), .load = @intCast(text_size), .bytes = data, .size = @intCast(data.len) });
+    try sections.append(gpa, .{ .name = ".bss", .kind = .zero, .addr = @intCast(data_end), .load = @intCast(data_end), .bytes = &.{}, .size = @intCast(ram_end - data_end) });
+    for (others, [_][]const u8{ ".eeprom", ".fuse", ".lock" }, [_]AvrPiece.Where{ .eeprom, .fuse, .lock }) |bytes, name, where| {
+        if (bytes.len != 0) try sections.append(gpa, .{ .name = name, .kind = .data, .addr = where.base(), .load = where.base(), .bytes = bytes, .size = @intCast(bytes.len) });
+    }
+    const loaded = sections.items.len;
+    defer for (sections.items[loaded..]) |x| gpa.free(x.bytes);
+    for (0..elf.shdrs.items.len) |i| {
+        const shndx: Section.Index = @fromBackingInt(@intCast(i + 1));
+        if (shndx.flags(elf).ALLOC) continue;
+        const name = shndx.name(elf).slice(elf);
+        if (!std.mem.startsWith(u8, name, ".debug_")) continue;
+        const bytes = shndx.node(elf).slice(&elf.mf)[0..@intCast(shndx.size(elf))];
+        if (bytes.len == 0) continue;
+        try sections.ensureUnusedCapacity(gpa, 1);
+        sections.appendAssumeCapacity(.{ .name = name, .kind = .debug, .bytes = try gpa.dupe(u8, bytes), .size = @intCast(bytes.len) });
+    }
+    if (sections.items.len != loaded) for (elf.relocs.items) |*reloc| {
+        // The others are final: places in sections for the debugger.
+        if (reloc.bits.deleted) continue;
+        if ((avrKind(reloc) orelse continue) != .@"32") continue;
+        switch (elf.getNode(reloc.node)) {
+            .nav, .uav, .lazy_code, .lazy_const_data => continue,
+            else => {},
+        }
+        const shndx = elf.getNodeShndx(reloc.node);
+        if (shndx.flags(elf).ALLOC) continue;
+        const name = shndx.name(elf).slice(elf);
+        const bytes = for (sections.items[loaded..]) |x| {
+            if (std.mem.eql(u8, x.name, name)) break x.bytes;
+        } else continue;
+        const to = elf.avrTarget(reloc.target());
+        const val: u64 = switch (to) {
+            .other => continue,
+            // All of the code.
+            .node => |x| if (elf.getNode(x.ni) == .compile_unit_range)
+                0
+            else if (elf.getNode(x.ni) == .zav_range_end)
+                text_size
+            else if (pieces.contains(x.ni))
+                place.of(to).? +% reloc.addend.unsigned
+            else if (elf.avrPiece(x.ni, true) != null)
+                // What the program does not use. No code is there.
+                0xffff_ffff
+            else
+                continue,
+            .undefined => 0,
+            .bss, .own, .absolute => place.of(to).? +% reloc.addend.unsigned,
+        };
+        const in = elf.getNodeVAddr(reloc.node) +% reloc.offset -% shndx.vaddr(elf);
+        if (in > bytes.len or bytes.len - in < 4) return error.AvrRelocationOutOfBounds;
+        std.mem.writeInt(u32, bytes[@intCast(in)..][0..4], @truncate(val), .little);
+    };
+
+    var symbols: std.ArrayList(avr.Symbol) = .empty;
+    defer symbols.deinit(gpa);
+    if (!comp.root_mod.strip) {
+        for (pieces.keys(), pieces.values()) |ni, *p| switch (elf.getNode(ni)) {
+            .nav, .uav, .lazy_code, .lazy_const_data => try symbols.append(gpa, .{
+                .name = elf.bpfName(ni),
+                .value = @intCast(p.at),
+                .size = @intCast(p.bytes.len),
+                .code = p.where == .code,
+                .section = p.section(),
+            }),
+            else => {},
+        };
+        for (0..elf.globals.items.len) |i| {
+            const gsi: Symbol.Global.Index = @fromBackingInt(@intCast(i));
+            if (!gsi.defined(elf)) continue;
+            const to = elf.avrTarget(.{ .symbol = gsi.id() });
+            if (to != .node) continue;
+            const p = pieces.getPtr(to.node.ni) orelse continue;
+            try symbols.append(gpa, .{
+                .name = gsi.name(elf),
+                .value = @intCast(place.of(to).?),
+                .size = @intCast(gsi.id().size(elf)),
+                .code = p.where == .code,
+                .section = p.section(),
+                .global = true,
+            });
+        }
+        for (std.enums.values(AvrOwn)) |x| try symbols.append(gpa, .{
+            .name = @tagName(x),
+            .value = @intCast(place.own.get(x)),
+            .global = true,
+        });
+        // In a file the others come first.
+        std.mem.sort(avr.Symbol, symbols.items, {}, avr.Symbol.before);
+    }
+    const file = try avr.writeFile(gpa, .{
+        .sections = sections.items,
+        .symbols = symbols.items,
+        .entry = if (entry) |x| @intCast(place.of(x).?) else 0,
+        .flags = avr.flags(cpu),
+    });
+    defer gpa.free(file);
+
+    // See `finalizeBpfSolanaObject`.
+    elf.mf.unmap();
+    const out_file = elf.base.file.?;
+    try out_file.writePositionalAll(comp.io, file, 0);
+    try out_file.setLength(comp.io, file.len);
+}
+const AvrPlaces = struct {
+    elf: *const Elf,
+    pieces: *const std.array_hash_map.Auto(MappedFile.Node.Index, AvrPiece),
+    bss: u64,
+    own: std.enums.EnumArray(AvrOwn, u64),
+
+    /// Null: nothing of the program.
+    fn of(x: *const AvrPlaces, to: AvrTarget) ?u64 {
+        return switch (to) {
+            .node => |n| (x.pieces.getPtr(n.ni) orelse return null).at +% n.off,
+            .bss => |off| x.bss +% off,
+            .own => |o| x.own.get(o),
+            .absolute => |v| v,
+            .undefined, .other => null,
+        };
+    }
+};
+fn stubKey(ni: MappedFile.Node.Index, off: u64) u64 {
+    return (@as(u64, @backingInt(ni)) << 32) | @as(u32, @truncate(off));
+}
+fn avrKind(reloc: *const Reloc) ?std.elf.R_AVR {
+    return if (reloc.bits.type.target == .avr) @fromBackingInt(@as(u32, reloc.bits.type.action.avr.kind)) else null;
+}
+/// rjmp or jmp at `from`.
+fn avrJump(dest: []u8, from: u64, to: u64, wraps: bool) link.avr.Error!void {
+    std.mem.writeInt(u16, dest[0..2], if (dest.len == 2) 0xc000 else 0x940c, .little);
+    try link.avr.apply(if (dest.len == 2) .@"13_PCREL" else .CALL, @intCast(to), @intCast(from), wraps, dest);
+}
+/// The value of an absolute symbol.
+fn avrNumber(elf: *const Elf, name: []const u8) ?u64 {
+    const gsi = elf.globalByName(.{ .name = name, .version = null }) orelse return null;
+    const to = elf.avrTarget(.{ .symbol = gsi.id() });
+    return if (to == .absolute and gsi.defined(elf)) to.absolute else null;
 }
 
 pub fn idle(elf: *Elf) link.Error!bool {
@@ -13617,6 +16134,14 @@ fn flushMoved(elf: *Elf, ni: MappedFile.Node.Index) std.mem.Allocator.Error!void
                     rela_dyn_shndx.relaAdjustOffset(elf, rela_index, old_addr, addr);
                 }
                 for (elf.got_relocs.keys()) |ri| ri.ptr(elf).apply(elf);
+                if (elf.ehdrMachine() == .@"386") {
+                    // Position-independent entries of the PLT are relative to the GOT.
+                    for (0..elf.plt.count()) |plt_index| elf.writeI386PltEntry(@intCast(plt_index));
+                } else if (elf.ehdrMachine() == .PPC64) {
+                    // So are these, and the first word is an address in it.
+                    elf.updateGotEntry(elf.got.getIndex(.{ .reserved = 0 }).?);
+                    for (0..elf.plt.count()) |plt_index| elf.writePpcPltEntry(@intCast(plt_index));
+                }
             } else if (shndx == elf.shndx.got_plt) {
                 elf.flushMovedPltSection(.got_plt, old_addr, addr);
             } else if (shndx == elf.shndx.plt) {
@@ -13675,7 +16200,7 @@ fn flushMoved(elf: *Elf, ni: MappedFile.Node.Index) std.mem.Allocator.Error!void
             var symbol_it = zav.first_symbol;
             while (symbol_it != Symbol.Id.null) : ({
                 symbol_it = symbol_it.index(elf).ptr(elf).next_sibling;
-            }) symbol_it.flushMoved(elf, new_addr);
+            }) symbol_it.flushMoved(elf, new_addr | elf.thumbBit(symbol_it));
 
             elf.applyNodeRelocs(ni, .{
                 .first_reloc = zav.first_reloc,
@@ -13788,6 +16313,75 @@ fn flushMoved(elf: *Elf, ni: MappedFile.Node.Index) std.mem.Allocator.Error!void
     try ni.childrenMoved(elf.base.comp.gpa, &elf.mf);
 }
 
+/// Takes the unused space out of a file that is not going to be updated. All sizes have to be known.
+fn compact(elf: *Elf) Error!void {
+    const gpa = elf.base.comp.gpa;
+    const padding = elf.codePadding();
+
+    for (0..elf.nodes.len) |node_index| {
+        const ni: MappedFile.Node.Index = @fromBackingInt(@intCast(node_index));
+        const node = elf.getNode(ni);
+        // Only leaf nodes have a size that is not that of what is in them.
+        if (node == .deleted or ni.first(&elf.mf) != .none) continue;
+        const used_size: u64 = switch (node) {
+            .shdr => switch (elf.ehdrPtr()) {
+                inline else => |ehdr| (elf.shdrs.items.len + 1) * @as(u64, elf.targetLoad(&ehdr.shentsize)),
+            },
+            .custom_section => |shndx| shndx.size(elf),
+            .merge_section => |msi| msi.ptr(elf).free_list.items[0],
+            inline .nav, .uav, .lazy_code, .lazy_const_data => |mi| mi.zav(elf).symbol().id().size(elf),
+            .debug_abbrev => elf.dwarf.debug_abbrev.size(),
+            .debug_addr => elf.dwarf.debug_addr.size(&elf.dwarf),
+            .debug_str_offsets => elf.dwarf.debug_str_offsets.size(&elf.dwarf),
+            .eh_frame_cie => elf.dwarf.frame.eh_cie_size,
+            .debug_frame_cie => elf.dwarf.frame.debug_cie_size,
+            .eh_frame_fde, .debug_frame_fde => |fi| fi.ptr(&elf.dwarf).fde_size,
+            .debug_info_header => elf.dwarf.debug_info.header_size,
+            .debug_info_module_header => |mi| mi.ptr(&elf.dwarf).debug_info_header_size,
+            .debug_info_qualified_type => |qti| qti.ptr(&elf.dwarf).debug_info_size,
+            .debug_info_const => |cpi| Dwarf.Const.ptr(cpi, &elf.dwarf).debug_info_size,
+            inline .debug_info_global,
+            .debug_info_func,
+            .debug_info_decl,
+            => |i| i.ptr(&elf.dwarf).debug_info_size,
+            .debug_line_header => elf.dwarf.debug_line.header_size,
+            .debug_line_func => |fi| fi.ptr(&elf.dwarf).debug_line_size,
+            .debug_rnglists_header => elf.dwarf.debug_rnglists.header_size,
+            .debug_rnglists_compile_unit => elf.dwarf.debug_rnglists.compileUnitSize(),
+            .debug_rnglists_module => |mi| Dwarf.Rnglists.moduleSize(&elf.dwarf, mi),
+            else => continue,
+        };
+        // Nothing is known about nodes that never got any content.
+        if (used_size > 0) try elf.mf.trim(gpa, ni, used_size);
+        switch (node) {
+            .nav, .lazy_code => if (used_size > 0 and padding.len > 0 and elf.getNodeShndx(ni).flags(elf).EXECINSTR)
+                elf.mf.fillLeafPadding(ni, used_size, padding),
+            // The size of the section depends on where in it these are, see `flushResized`.
+            .merge_section, .debug_abbrev, .debug_addr, .debug_str_offsets => try ni.resized(gpa, &elf.mf),
+            else => {},
+        }
+    }
+
+    try elf.mf.compact(gpa, true);
+    try elf.assignSegmentLoadAddresses(true);
+    while (try elf.idle()) {}
+
+    if (padding.len > 0) elf.mf.fillPadding(Section.Index.text.node(elf), padding);
+}
+
+/// The bytes between functions, or nothing to keep zeroes there. They are never executed, unless
+/// something is wrong.
+fn codePadding(elf: *const Elf) []const u8 {
+    return switch (elf.ehdrMachine()) {
+        .X86_64, .@"386" => &.{0xcc}, // int3
+        .AARCH64 => &.{ 0x00, 0x00, 0x3e, 0xd4 }, // brk #0xf000
+        .LOONGARCH => &.{ 0x00, 0x00, 0x2a, 0x00 }, // break 0
+        .RISCV => &.{ 0x73, 0x00, 0x10, 0x00 }, // ebreak
+        .@"68K" => &.{ 0x4a, 0xfc }, // illegal
+        else => &.{},
+    };
+}
+
 /// If any loadable segments have invalid virtual addresses, assigns them new valid addresses and
 /// queues the necessary idle tasks (e.g. re-applying relocations targeting those segments).
 ///
@@ -13796,6 +16390,11 @@ fn flushMoved(elf: *Elf, ni: MappedFile.Node.Index) std.mem.Allocator.Error!void
 /// cannot be called from `idle` as this function does not have the required idempotency guarantee
 /// so calling it non-deterministically it would lead to unreproducible output files.
 fn updateSegmentLoadAddresses(elf: *Elf) std.mem.Allocator.Error!void {
+    return elf.assignSegmentLoadAddresses(false);
+}
+
+/// If `final`, all segments get new addresses, without room to grow between them.
+fn assignSegmentLoadAddresses(elf: *Elf, final: bool) std.mem.Allocator.Error!void {
     if (elf.ehdrType() == .REL) return;
 
     const page_align = elf.targetPageAlign();
@@ -13877,7 +16476,7 @@ fn updateSegmentLoadAddresses(elf: *Elf) std.mem.Allocator.Error!void {
                 else => {},
             };
 
-            if (vaddrs_valid) {
+            if (vaddrs_valid and !final) {
                 @branchHint(.likely);
                 return;
             }
@@ -13903,7 +16502,7 @@ fn updateSegmentLoadAddresses(elf: *Elf) std.mem.Allocator.Error!void {
             // TODO: we might want to decrease this multiplier, or even omit it entirely, in cases
             // where the virtual address space is constrained; for instance, 32-bit targets, or
             // targets where short PC-relative relocations between segments are common.
-            const reserve_size_multiplier = 4;
+            const reserve_size_multiplier: u64 = if (final) 1 else 4;
 
             first_free_vaddr = elf.baseLoadableSegmentVAddr();
             var preferred_vaddr = first_free_vaddr;
@@ -13916,7 +16515,7 @@ fn updateSegmentLoadAddresses(elf: *Elf) std.mem.Allocator.Error!void {
 
                 // If the existing address is valid, then don't do anything.
                 const ph_vaddr: u64 = elf.targetLoad(&phdr[phndx].vaddr);
-                if (ph_vaddr >= first_free_vaddr and
+                if (!final and ph_vaddr >= first_free_vaddr and
                     ph_vaddr % ph_align.toByteUnits() == ph_offset % ph_align.toByteUnits())
                 {
                     // The current virtual address is already valid, so just stay put. Perhaps the
@@ -13928,13 +16527,13 @@ fn updateSegmentLoadAddresses(elf: *Elf) std.mem.Allocator.Error!void {
 
                 // Otherwise, put ourselves at a new address just after the previous segment.
                 const new_vaddr = ph_align.forward(preferred_vaddr) + ph_offset % ph_align.toByteUnits();
-                assert(new_vaddr != ph_vaddr); // `ph_vaddr` was not valid
-
-                elf.targetStore(&phdr[phndx].vaddr, @intCast(new_vaddr));
-                elf.targetStore(&phdr[phndx].paddr, @intCast(new_vaddr));
-                const segment_ni = elf.phdrs[phndx].unwrap().?;
-                try segment_ni.childrenMoved(gpa, &elf.mf);
-                if (segment_ni == elf.ni.data) elf.bss_moved = true;
+                if (new_vaddr != ph_vaddr) {
+                    elf.targetStore(&phdr[phndx].vaddr, @intCast(new_vaddr));
+                    elf.targetStore(&phdr[phndx].paddr, @intCast(new_vaddr));
+                    const segment_ni = elf.phdrs[phndx].unwrap().?;
+                    try segment_ni.childrenMoved(gpa, &elf.mf);
+                    if (segment_ni == elf.ni.data) elf.bss_moved = true;
+                } else assert(final); // otherwise `ph_vaddr` was not valid
 
                 first_free_vaddr = page_align.forward(new_vaddr + ph_memsz);
                 preferred_vaddr = page_align.forward(new_vaddr + ph_memsz * reserve_size_multiplier);
@@ -14030,7 +16629,7 @@ fn flushResized(elf: *Elf, ni: MappedFile.Node.Index) std.mem.Allocator.Error!vo
                             reloc.ptr(elf).apply(elf);
                         }
                         for (elf.got.keys(), 0..) |got_key, got_index| switch (got_key) {
-                            .reserved, .symbol, .section, .tlsgd0, .tlsgd1 => {
+                            .reserved, .symbol, .section, .sum, .tlsgd0, .tlsgd1 => {
                                 @branchHint(.likely);
                                 continue;
                             },
@@ -14397,7 +16996,72 @@ fn ensurePltEntry(elf: *Elf, gsi: Symbol.Global.Index) Error!bool {
 
     switch (elf.ehdrMachine()) {
         // sBPF has no PLT (static, relocation-free artifact), so this is never reached.
-        .AARCH64, .PPC64, .RISCV, .BPF => |machine| @panic(@tagName(machine)),
+        .AARCH64, .RISCV, .BPF, .AVR => |machine| @panic(@tagName(machine)),
+        .ARM => {
+            const plt_shdr = elf.shdrPtr(elf.shndx.plt).@"32";
+            const old_size = 20 * (1 + @backingInt(plt_entry));
+            assert(elf.targetLoad(&plt_shdr.size) == old_size);
+            elf.targetStore(&plt_shdr.size, old_size + 20);
+            const got_plt_shdr = elf.shdrPtr(elf.shndx.got_plt).@"32";
+            assert(elf.targetLoad(&got_plt_shdr.size) == got_plt_offset);
+            elf.targetStore(&got_plt_shdr.size, @intCast(got_plt_offset + 4));
+            elf.writeArmPltEntry(@backingInt(plt_entry));
+        },
+        .PPC64, .PPC, .@"68K" => |machine| {
+            switch (elf.shdrPtr(elf.shndx.plt)) {
+                inline else => |shdr| {
+                    const old_size = plt.entry_size * (plt.header_entries + @as(u32, @backingInt(plt_entry)));
+                    assert(elf.targetLoad(&shdr.size) == old_size);
+                    elf.targetStore(&shdr.size, old_size + plt.entry_size);
+                },
+            }
+            switch (elf.shdrPtr(elf.shndx.got_plt)) {
+                inline else => |shdr| {
+                    assert(elf.targetLoad(&shdr.size) == got_plt_offset);
+                    elf.targetStore(&shdr.size, @intCast(got_plt_offset + elf.targetPtrSize()));
+                },
+            }
+            if (machine == .@"68K")
+                elf.writeM68kPltEntry(@backingInt(plt_entry))
+            else
+                elf.writePpcPltEntry(@backingInt(plt_entry));
+        },
+        .@"386" => {
+            const plt_shdr = elf.shdrPtr(elf.shndx.plt).@"32";
+            const old_size = 16 * (1 + @backingInt(plt_entry));
+            assert(elf.targetLoad(&plt_shdr.size) == old_size);
+            elf.targetStore(&plt_shdr.size, old_size + 16);
+            const got_plt_shdr = elf.shdrPtr(elf.shndx.got_plt).@"32";
+            assert(elf.targetLoad(&got_plt_shdr.size) == got_plt_offset);
+            elf.targetStore(&got_plt_shdr.size, @intCast(got_plt_offset + 4));
+            elf.writeI386PltEntry(@backingInt(plt_entry));
+        },
+        .S390 => {
+            const plt_shdr = elf.shdrPtr(elf.shndx.plt).@"64";
+            const old_size = 32 * (1 + @as(u64, @backingInt(plt_entry)));
+            assert(elf.targetLoad(&plt_shdr.size) == old_size);
+            elf.targetStore(&plt_shdr.size, old_size + 32);
+            const got_plt_shdr = elf.shdrPtr(elf.shndx.got_plt).@"64";
+            assert(elf.targetLoad(&got_plt_shdr.size) == got_plt_offset);
+            elf.targetStore(&got_plt_shdr.size, got_plt_offset + 8);
+            elf.writeS390PltEntry(@backingInt(plt_entry));
+        },
+        .MIPS => {
+            switch (elf.shdrPtr(elf.shndx.plt)) {
+                inline else => |plt_shdr| {
+                    const old_size = 16 * (1 + @as(u32, @backingInt(plt_entry)));
+                    assert(elf.targetLoad(&plt_shdr.size) == old_size);
+                    elf.targetStore(&plt_shdr.size, old_size + 16);
+                },
+            }
+            switch (elf.shdrPtr(elf.shndx.got_plt)) {
+                inline else => |got_plt_shdr| {
+                    assert(elf.targetLoad(&got_plt_shdr.size) == got_plt_offset);
+                    elf.targetStore(&got_plt_shdr.size, @intCast(got_plt_offset + elf.targetPtrSize()));
+                },
+            }
+            elf.writeMipsPltEntry(@backingInt(plt_entry));
+        },
         .X86_64 => {
             const plt_ni = elf.shndx.plt.node(elf);
             const plt_addr = plt_addr: switch (elf.shdrPtr(elf.shndx.plt)) {
@@ -14514,6 +17178,19 @@ fn ensurePltEntry(elf: *Elf, gsi: Symbol.Global.Index) Error!bool {
                 .b22_31 = elf.targetLoad(inst1).b22_31,
             });
         },
+        .SPARC => {
+            const shdr = elf.shdrPtr(elf.shndx.plt).@"32";
+            assert(elf.targetLoad(&shdr.size) == got_plt_offset);
+            elf.targetStore(&shdr.size, @intCast(got_plt_offset + 16));
+            const entry = elf.shndx.plt.node(elf).slice(&elf.mf)[@intCast(got_plt_offset)..][0..16];
+            // The loader leaves the first as it is and makes the next two a jump.
+            for ([4]u32{
+                0x0300_0000 | (@as(u32, @truncate(got_plt_offset)) & 0x3f_ffff), // sethi (. - .plt), %g1
+                0x91d0_2001, // ta 1
+                0x0100_0000, // nop
+                0x0100_0000, // nop
+            }, 0..) |inst, k| std.mem.writeInt(u32, entry[4 * k ..][0..4], inst, elf.targetEndian());
+        },
         .SPARCV9 => {
             // add a .PLT entry, writing the template
             const plt_ni = elf.shndx.plt.node(elf);
@@ -14555,6 +17232,416 @@ fn ensurePltEntry(elf: *Elf, gsi: Symbol.Global.Index) Error!bool {
 
     return true;
 }
+/// Writes one entry of `.plt` and its word in `.got.plt`, from the current addresses of `.plt`,
+/// `.got.plt` and `.got`: to be called for each entry again whenever one of them moves.
+fn writeI386PltEntry(elf: *Elf, index: u32) void {
+    const entry_offset = 16 * (1 + index);
+    const slot_offset = 4 * (3 + index);
+    const slot_addr = elf.shndx.got_plt.vaddr(elf) + slot_offset;
+    const pic = elf.ehdrType() == .DYN;
+    const entry = elf.shndx.plt.node(elf).slice(&elf.mf)[entry_offset..][0..16];
+    // jmp *slot, or jmp *slot(%ebx) where ebx holds the address of the GOT
+    entry[0..2].* = .{ 0xff, if (pic) 0xa3 else 0x25 };
+    std.mem.writeInt(
+        u32,
+        entry[2..6],
+        @truncate(if (pic) slot_addr -% elf.shndx.got.vaddr(elf) else slot_addr),
+        .little,
+    );
+    // push the offset of the relocation, in the final table (see `finishRel`)
+    entry[6] = 0x68;
+    std.mem.writeInt(u32, entry[7..11], index * @sizeOf(std.elf.Elf32.Rel), .little);
+    // jmp to the first entry
+    entry[11] = 0xe9;
+    std.mem.writeInt(i32, entry[12..16], -@as(i32, @intCast(entry_offset + 16)), .little);
+    // Until the function is resolved, its slot leads to the push.
+    std.mem.writeInt(
+        u32,
+        elf.shndx.got_plt.node(elf).slice(&elf.mf)[slot_offset..][0..4],
+        @truncate(elf.shndx.plt.vaddr(elf) + entry_offset + 6),
+        .little,
+    );
+}
+/// Writes one entry of `.plt` and its word in `.got.plt`, from the current addresses of both: to be
+/// called for each entry again whenever one of them moves.
+fn writeS390PltEntry(elf: *Elf, index: u32) void {
+    const entry_offset = 32 * (1 + @as(u64, index));
+    const slot_offset = 8 * (3 + @as(u64, index));
+    const entry_addr = elf.shndx.plt.vaddr(elf) +% entry_offset;
+    const slot_addr = elf.shndx.got_plt.vaddr(elf) +% slot_offset;
+    const entry = elf.shndx.plt.node(elf).slice(&elf.mf)[@intCast(entry_offset)..][0..32];
+    entry.* = .{
+        0xc0, 0x10, 0x00, 0x00, 0x00, 0x00, // larl %r1,slot
+        0xe3, 0x10, 0x10, 0x00, 0x00, 0x04, // lg   %r1,0(%r1)
+        0x07, 0xf1, //                         br   %r1
+        0x0d, 0x10, //                         basr %r1,%r0
+        0xe3, 0x10, 0x10, 0x0c, 0x00, 0x14, // lgf  %r1,12(%r1)
+        0xc0, 0xf4, 0x00, 0x00, 0x00, 0x00, // jg   the first entry
+        0x00, 0x00, 0x00, 0x00, //             offset of the relocation
+    };
+    // Both sections are aligned. An image larger than 4 GiB fails where the calls are relocated.
+    std.mem.writeInt(u32, entry[2..6], @truncate((slot_addr -% entry_addr) >> 1), .big);
+    std.mem.writeInt(u32, entry[24..28], @truncate((0 -% (entry_offset + 22)) >> 1), .big);
+    std.mem.writeInt(u32, entry[28..32], index * @sizeOf(std.elf.Elf64.Rela), .big);
+    // Until the function is resolved, its slot leads to the `basr`.
+    std.mem.writeInt(
+        u64,
+        elf.shndx.got_plt.node(elf).slice(&elf.mf)[@intCast(slot_offset)..][0..8],
+        entry_addr +% 14,
+        .big,
+    );
+}
+/// Writes one entry of `.plt`, from the current addresses of it and of its word in `.got.plt`,
+/// which the dynamic loader fills before the program starts.
+fn writeMipsPltEntry(elf: *Elf, index: u32) void {
+    const entry_offset = 16 * (1 + @as(u64, index));
+    const slot = elf.shndx.got_plt.vaddr(elf) + elf.targetPtrSize() * (2 + @as(u64, index));
+    const bytes = elf.shndx.plt.node(elf).slice(&elf.mf)[@intCast(entry_offset)..][0..16];
+    const code = link.mips.pltEntry(
+        slot,
+        elf.shndx.plt.vaddr(elf) + entry_offset,
+        elf.identClass() == .@"64",
+        link.mips.release6(elf.base.comp.getTarget()),
+        elf.ehdrType() == .EXEC,
+    );
+    for (code, 0..) |word, i| std.mem.writeInt(u32, bytes[4 * i ..][0..4], word, elf.targetEndian());
+}
+/// The bytes of an entry of the PLT of ARM that come before its ARM code.
+const arm_plt_way_in = 4;
+/// Writes one entry of `.plt` and its word in `.got.plt`, from the current addresses of both: to be
+/// called for each entry again whenever one of them moves.
+fn writeArmPltEntry(elf: *Elf, index: u32) void {
+    const entry_offset = 20 * (1 + index);
+    const slot_offset = 4 * (3 + index);
+    const plt_addr = elf.shndx.plt.vaddr(elf);
+    const slot_addr = elf.shndx.got_plt.vaddr(elf) + slot_offset;
+    const entry = elf.shndx.plt.node(elf).slice(&elf.mf)[entry_offset..][0..20];
+    std.mem.writeInt(u16, entry[0..2], 0x4778, .little); // bx pc: to the next word, as ARM code
+    std.mem.writeInt(u16, entry[2..4], 0x46c0, .little); // nop
+    std.mem.writeInt(u32, entry[4..8], 0xe59f_c004, .little); // ldr ip, [pc, #4]
+    std.mem.writeInt(u32, entry[8..12], 0xe08f_c00c, .little); // add ip, pc, ip
+    std.mem.writeInt(u32, entry[12..16], 0xe59c_f000, .little); // ldr pc, [ip]
+    std.mem.writeInt(u32, entry[16..20], @truncate(slot_addr -% (plt_addr + entry_offset + 16)), .little);
+    // Until the function is resolved, its slot leads to the first entry.
+    std.mem.writeInt(
+        u32,
+        elf.shndx.got_plt.node(elf).slice(&elf.mf)[slot_offset..][0..4],
+        @truncate(plt_addr),
+        .little,
+    );
+}
+/// Whether the relocations in the output end up in the form `Rel`, see `finishRel`. For MIPS that
+/// depends on the class too: `outputsRel`.
+fn hasRel(machine: EhdrMachine, @"type": EhdrType) bool {
+    return switch (machine) {
+        .@"386" => true,
+        // Object files may have either form, and the addends of `movw` do not all fit in it.
+        .ARM => @"type" != .REL,
+        else => false,
+    };
+}
+/// Writes one entry of `.plt`, from the current addresses of it and of its word in `.got.plt`,
+/// which the dynamic loader fills before the program starts.
+fn writeM68kPltEntry(elf: *Elf, index: u32) void {
+    const plt = elf.targetPltInfo();
+    const entry_offset = plt.entry_size * (plt.header_entries + @as(u64, index));
+    const slot = elf.shndx.got_plt.vaddr(elf) + 4 * (plt.got_plt.?.header_entries + @as(u64, index));
+    const entry = elf.shndx.plt.node(elf).slice(&elf.mf)[@intCast(entry_offset)..][0..8];
+    // jmp ([slot,%pc]): the address counts from the second word
+    entry[0..4].* = .{ 0x4e, 0xfb, 0x01, 0x71 };
+    std.mem.writeInt(u32, entry[4..8], @truncate(slot -% (elf.shndx.plt.vaddr(elf) + entry_offset + 2)), .big);
+}
+/// How far the table of contents of 64-bit PowerPC, which r2 has, is behind the start of the GOT.
+const ppc_toc_bias = 0x8000;
+/// Like `writeS390PltEntry`, for PowerPC. All addresses in `.got.plt` are there before the
+/// program runs, so the entries only fetch them.
+fn writePpcPltEntry(elf: *Elf, index: u32) void {
+    const plt = elf.targetPltInfo();
+    const entry_offset = plt.entry_size * (plt.header_entries + @as(u64, index));
+    const slot_offset = elf.targetPtrSize() * (plt.got_plt.?.header_entries + @as(u64, index));
+    const entry_addr = elf.shndx.plt.vaddr(elf) +% entry_offset;
+    const slot_addr = elf.shndx.got_plt.vaddr(elf) +% slot_offset;
+    // An image larger than 2 GiB fails where its code finds data.
+    const S = struct {
+        fn ha(x: u64) u32 {
+            return @as(u16, @truncate((x +% 0x8000) >> 16));
+        }
+        fn lo(x: u64) u32 {
+            return @as(u16, @truncate(x));
+        }
+    };
+    const words: [12]u32 = if (elf.ehdrMachine() == .PPC64) words: {
+        const from_toc = slot_addr -% elf.shndx.got.vaddr(elf) -% ppc_toc_bias;
+        const from_here = slot_addr -% (entry_addr +% ppc_plt_canonical);
+        break :words .{
+            0xf841_0018, // std r2,24(r1)
+            0x3d82_0000 | S.ha(from_toc), // addis r12,r2,slot@ha
+            0xe98c_0000 | S.lo(from_toc), // ld r12,slot@l(r12)
+            0x7d89_03a6, // mtctr r12
+            0x4e80_0420, // bctr
+            0x6000_0000, // nop
+            0x6000_0000,
+            0x6000_0000,
+            // The function's address for who takes it, called with that address in r12.
+            0x3d8c_0000 | S.ha(from_here), // addis r12,r12,slot@ha
+            0xe98c_0000 | S.lo(from_here), // ld r12,slot@l(r12)
+            0x7d89_03a6, // mtctr r12
+            0x4e80_0420, // bctr
+        };
+    } else words: {
+        const from_here = slot_addr -% (entry_addr +% 8);
+        break :words .{
+            0x7c08_02a6, // mflr r0
+            0x429f_0005, // bcl 20,31,.+4
+            0x7d68_02a6, // mflr r11
+            0x7c08_03a6, // mtlr r0
+            0x3d6b_0000 | S.ha(from_here), // addis r11,r11,slot@ha
+            0x816b_0000 | S.lo(from_here), // lwz r11,slot@l(r11)
+            0x7d69_03a6, // mtctr r11
+            0x4e80_0420, // bctr
+            0,
+            0,
+            0,
+            0,
+        };
+    };
+    const entry = elf.shndx.plt.node(elf).slice(&elf.mf)[@intCast(entry_offset)..][0..plt.entry_size];
+    for (words[0 .. plt.entry_size / 4], 0..) |word, i| std.mem.writeInt(u32, entry[4 * i ..][0..4], word, elf.targetEndian());
+}
+/// Where in an entry of the PLT of 64-bit PowerPC the function is called by its address.
+const ppc_plt_canonical = 32;
+
+/// The instructions at the start of a function of 64-bit PowerPC that find its table of contents,
+/// for a call from this module, whose table it is.
+fn ppcLocalEntry(elf: *const Elf, target: Reloc.Target) u64 {
+    if (elf.ehdrMachine() != .PPC64) return 0;
+    const sym_id = switch (target) {
+        .symbol => |sym_id| sym_id.resolveAlias(elf),
+        .section, .node => return 0,
+    };
+    const bits: u3 = switch (elf.symPtr(sym_id.index(elf))) {
+        inline else => |sym| @truncate(elf.targetLoad(&sym.other).unused >> 2),
+    };
+    return switch (bits) {
+        // 1: it does not need r2, and may change it.
+        0, 1, 7 => 0,
+        else => @as(u64, 1) << bits,
+    };
+}
+/// Says of the code in `atom` whether it begins with these two instructions.
+pub fn setPpcLocalEntry(elf: *Elf, atom: link.File.AtomId, has: bool) void {
+    // 8 bytes.
+    const other: u5 = if (has) 3 << 2 else 0;
+    const zav = switch (elf.getNode(Node.fromAtom(atom))) {
+        else => unreachable,
+        inline .nav, .uav, .lazy_code, .lazy_const_data => |mi| mi.zav(elf),
+    };
+    // The symbol and the names it is exported by.
+    var it: Symbol.Id = zav.symbol().id();
+    while (it != Symbol.Id.null) : (it = it.index(elf).ptr(elf).next_sibling) {
+        const changed = switch (elf.symPtr(it.index(elf))) {
+            inline else => |sym| changed: {
+                const old = elf.targetLoad(&sym.other);
+                if (old.unused == other) break :changed false;
+                elf.targetStore(&sym.other, .{ .visibility = old.visibility, .unused = other });
+                break :changed true;
+            },
+        };
+        if (!changed) continue;
+        switch (it.unwrap()) {
+            .local => {},
+            .global => |gsi| if (gsi.ownedDynsymIndex(elf)) |dynsym_index| switch (elf.dynsymPtr(dynsym_index)) {
+                inline else => |sym| elf.targetStore(&sym.other, .{ .visibility = elf.targetLoad(&sym.other).visibility, .unused = other }),
+            },
+        }
+        it.applyTargetRelocs(elf);
+        switch (it.unwrap()) {
+            .local => {},
+            .global => |gsi| if (gsi.findAliaser(elf)) |alias_gsi| alias_gsi.id().applyTargetRelocs(elf),
+        }
+    }
+}
+/// A function of another module leaves its own table of contents in r2. Behind a call over the
+/// PLT, which keeps the caller's, there has to be a `nop` in place of the instruction that gets it
+/// back.
+fn ppcRestoreToc(elf: *const Elf, code: []u8, over_plt: bool) error{RelocationOverflow}!void {
+    const endian = elf.targetEndian();
+    const nop = 0x6000_0000;
+    const restore = 0xe841_0018; // ld r2,24(r1)
+    // A jump that does not come back: the caller's caller gets its table back.
+    if (std.mem.readInt(u32, code[0..4], endian) & 1 == 0) return;
+    const next = if (code.len >= 8) std.mem.readInt(u32, code[4..8], endian) else 0;
+    if (over_plt) {
+        if (next == restore) return;
+        if (next != nop) return error.RelocationOverflow;
+        std.mem.writeInt(u32, code[4..8], restore, endian);
+    } else if (next == restore) std.mem.writeInt(u32, code[4..8], nop, endian);
+}
+/// What `__tls_get_addr` adds to an offset in a module's TLS block.
+fn dtpBias(elf: *const Elf) u64 {
+    return switch (elf.ehdrMachine()) {
+        .PPC64, .PPC, .@"68K" => 0x8000,
+        else => 0,
+    };
+}
+/// The relocations of 32-bit x86, ARM and 32-bit MIPS are of the form `Rel`, with the addend in the place that is
+/// relocated: the dynamic loader of glibc requires it for the PLT, and the tools that read object
+/// files of x86 expect it. The linker keeps addends in tables of the form `Rela`, as for all
+/// machines, and this function turns those into the final form. It is called once, when all
+/// addresses are final.
+fn finishRel(elf: *Elf) void {
+    const Rela = std.elf.Elf32.Rela;
+    const Rel = std.elf.Elf32.Rel;
+    comptime assert(@sizeOf(Rel) == 8);
+    const R = std.elf.R_386;
+    const mips = elf.ehdrMachine() == .MIPS;
+    const arm = elf.ehdrMachine() == .ARM;
+
+    for (1..1 + elf.shdrs.items.len) |shndx_usize| {
+        const rela_shndx: Section.Index = @fromBackingInt(@intCast(shndx_usize));
+        const shdr = elf.shdrPtr(rela_shndx).@"32";
+        if (elf.targetLoad(&shdr.type) != .RELA) continue;
+        const old_size: usize = @intCast(elf.targetLoad(&shdr.size));
+        const bytes = rela_shndx.node(elf).slice(&elf.mf)[0..old_size];
+        const count = @divExact(old_size, @sizeOf(Rela));
+
+        // The section that the offsets are in. The addresses of an image say it, one by one.
+        const is_object = elf.ehdrType() == .REL;
+        var target_shndx: Section.Index = if (is_object)
+            @fromBackingInt(@intCast(elf.targetLoad(&shdr.info)))
+        else
+            .UNDEF;
+
+        var out: usize = 0;
+        for (0..count) |i| {
+            const rela = std.mem.bytesToValue(Rela, bytes[i * @sizeOf(Rela) ..][0..@sizeOf(Rela)]);
+            const info = elf.targetLoad(&rela.info);
+            var rel: Rel = .{ .offset = rela.offset, .info = rela.info };
+            if (mips) {
+                const kind: std.elf.R_MIPS = @fromBackingInt(@as(u32, info.type));
+                switch (kind) {
+                    .NONE => continue, // a free entry, which no code uses
+                    .JUMP_SLOT, .COPY => {},
+                    else => {
+                        const place = elf.relPlace(is_object, &target_shndx, elf.targetLoad(&rela.offset));
+                        if (!link.mips.putImplicitAddend(kind, place, elf.targetLoad(&rela.addend), elf.targetEndian()))
+                            elf.base.comp.link_diags.addError("the addend {d} does not fit into its place (R_MIPS_{d})", .{
+                                elf.targetLoad(&rela.addend), info.type,
+                            });
+                    },
+                }
+                bytes[out..][0..@sizeOf(Rel)].* = std.mem.asBytes(&rel).*;
+                out += @sizeOf(Rel);
+                continue;
+            }
+            // What ARM puts into a loaded file has names of the same meaning.
+            const @"type": R = if (arm) switch (@as(std.elf.R_ARM, @fromBackingInt(@as(u8, info.type)))) {
+                .NONE => .NONE,
+                .JUMP_SLOT => .JMP_SLOT,
+                .GLOB_DAT => .GLOB_DAT,
+                .COPY => .COPY,
+                // RELATIVE, ABS32 and those of thread-local variables: a word with the addend
+                else => .@"32",
+            } else @fromBackingInt(@as(u8, info.type));
+            switch (@"type") {
+                .NONE => {
+                    if (rela_shndx != elf.shndx.rela_plt) continue; // a free entry
+                    // The offsets of the relocations of the PLT are in its code, so they stay. The
+                    // dynamic loader accepts this one, which has no symbol: it only relocates the
+                    // unused slot.
+                    elf.targetStore(&rel.offset, @intCast(elf.shndx.got_plt.vaddr(elf) + 4 * (3 + i)));
+                    elf.targetStore(&rel.info, .{
+                        .type = @intCast(if (arm) @backingInt(std.elf.R_ARM.JUMP_SLOT) else @backingInt(R.JMP_SLOT)),
+                        .sym = 0,
+                    });
+                },
+                // These have no addend, and the slots of the PLT have contents of their own.
+                .JMP_SLOT, .GLOB_DAT, .COPY, .TLS_DESC_CALL => {},
+                else => {
+                    const place = elf.relPlace(is_object, &target_shndx, elf.targetLoad(&rela.offset));
+                    const addend: u32 = @bitCast(elf.targetLoad(&rela.addend));
+                    switch (@"type") {
+                        .@"8", .PC8 => place[0] = @truncate(addend),
+                        .@"16", .PC16 => std.mem.writeInt(u16, place[0..2], @truncate(addend), .little),
+                        else => std.mem.writeInt(u32, place[0..4], addend, .little),
+                    }
+                },
+            }
+            // The new entries are shorter, so this never reaches an entry that is still to be read.
+            bytes[out..][0..@sizeOf(Rel)].* = std.mem.asBytes(&rel).*;
+            out += @sizeOf(Rel);
+        }
+        @memset(bytes[out..], 0);
+        elf.targetStore(&shdr.type, .REL);
+        elf.targetStore(&shdr.entsize, @sizeOf(Rel));
+        elf.targetStore(&shdr.size, @intCast(out));
+    }
+}
+/// The bytes that a relocation changes. `shndx`: the section of the one before it.
+fn relPlace(elf: *Elf, is_object: bool, shndx: *Section.Index, offset: u32) []u8 {
+    if (!is_object and !elf.i386SectionHolds(shndx.*, offset)) {
+        shndx.* = for (1..1 + elf.shdrs.items.len) |other| {
+            const other_shndx: Section.Index = @fromBackingInt(@intCast(other));
+            if (elf.i386SectionHolds(other_shndx, offset)) break other_shndx;
+        } else unreachable; // every dynamic relocation is in the contents of a section
+    }
+    const section_addr: u32 = if (is_object) 0 else @intCast(shndx.vaddr(elf));
+    return shndx.node(elf).slice(&elf.mf)[offset - section_addr ..];
+}
+/// Little-endian 64-bit MIPS has a field `r_info` of its own form, see `link.mips.swapInfo`. The
+/// linker has it as all machines do until all addresses are final. It is called once.
+fn finishMipsInfo(elf: *Elf) void {
+    for (1..1 + elf.shdrs.items.len) |shndx_usize| {
+        const shndx: Section.Index = @fromBackingInt(@intCast(shndx_usize));
+        const shdr = elf.shdrPtr(shndx).@"64";
+        if (elf.targetLoad(&shdr.type) != .RELA) continue;
+        const bytes = shndx.node(elf).slice(&elf.mf)[0..@intCast(elf.targetLoad(&shdr.size))];
+        var at: usize = 0;
+        while (at < bytes.len) : (at += @sizeOf(std.elf.Elf64.Rela)) {
+            const info = bytes[at + @offsetOf(std.elf.Elf64.Rela, "info") ..][0..8];
+            std.mem.writeInt(u64, info, link.mips.swapInfo(std.mem.readInt(u64, info, .little)), .little);
+        }
+    }
+}
+/// ARM: whether the program can unwind its stack, and so gets the tables for it. An incremental
+/// link moves functions after the tables are sorted, so there are none then.
+fn armUnwinds(comp: *const Compilation) bool {
+    const arch = comp.getTarget().cpu.arch;
+    if (!arch.isArm() or arch.endian() == .big or comp.config.incremental) return false;
+    return comp.config.any_unwind_tables or comp.config.link_libunwind or comp.config.link_libcpp;
+}
+/// ARM: the unwinder searches `.ARM.exidx` by halves, and finds it through a segment. It is called
+/// once, when all addresses are final. What is empty between two input sections becomes entries for
+/// addresses before all code.
+fn finishArmUnwind(elf: *Elf) Error!void {
+    const shndx: Section.Index = for (1..1 + elf.shdrs.items.len) |i| {
+        const shndx: Section.Index = @fromBackingInt(@intCast(i));
+        if (std.mem.eql(u8, shndx.name(elf).slice(elf), ".ARM.exidx")) break shndx;
+    } else return;
+    const shdr = elf.shdrPtr(shndx).@"32";
+    const size = elf.targetLoad(&shdr.size) / 8 * 8;
+    if (size == 0) return;
+    const addr = elf.targetLoad(&shdr.addr);
+    try @import("Elf/arm.sig").sortUnwindTable(elf.base.comp.gpa, shndx.node(elf).slice(&elf.mf)[0..size], addr);
+    elf.targetStore(&shdr.size, size);
+    elf.targetStore(&shdr.type, std.elf.SHT.ARM_EXIDX);
+    elf.targetStore(&shdr.link, @backingInt(Section.Index.text));
+    const phdr = &elf.phdrSlice().@"32"[elf.arm_exidx_phndx];
+    elf.targetStore(&phdr.type, @import("Elf/segments.sig").PT_ARM_EXIDX);
+    elf.targetStore(&phdr.offset, elf.targetLoad(&shdr.offset));
+    elf.targetStore(&phdr.vaddr, addr);
+    elf.targetStore(&phdr.paddr, addr);
+    elf.targetStore(&phdr.filesz, size);
+    elf.targetStore(&phdr.memsz, size);
+}
+/// Whether the address is in the contents of the section (of an image, not of an object file).
+fn i386SectionHolds(elf: *const Elf, shndx: Section.Index, addr: u32) bool {
+    if (shndx == .UNDEF) return false;
+    const shdr = elf.shdrPtr(shndx).@"32";
+    if (!elf.targetLoad(&shdr.flags).shf.ALLOC or elf.targetLoad(&shdr.type) == .NOBITS) return false;
+    const start = elf.targetLoad(&shdr.addr);
+    return addr >= start and addr - start < elf.targetLoad(&shdr.size);
+}
 fn flushMovedPltSection(elf: *Elf, which: enum { plt, plt_sec, got_plt }, old_addr: u64, addr: u64) void {
     const target_endian = elf.targetEndian();
 
@@ -14585,7 +17672,52 @@ fn flushMovedPltSection(elf: *Elf, which: enum { plt, plt_sec, got_plt }, old_ad
 
     switch (elf.ehdrMachine()) {
         // sBPF has no PLT (static, relocation-free artifact), so this is never reached.
-        .AARCH64, .PPC64, .RISCV, .BPF => |machine| @panic(@tagName(machine)),
+        .AARCH64, .RISCV, .BPF, .AVR => |machine| @panic(@tagName(machine)),
+        .ARM => {
+            if (which == .got_plt) for (0..elf.plt.count()) |plt_index| {
+                const plt_entry: PltEntry = @fromBackingInt(@intCast(plt_index));
+                if (plt_entry.isDead(elf)) continue;
+                elf.shndx.rela_plt.relaAdjustOffset(elf, plt_entry.rela(), old_addr, addr);
+            };
+            for (0..elf.plt.count()) |plt_index| elf.writeArmPltEntry(@intCast(plt_index));
+        },
+        .PPC64, .PPC, .@"68K" => |machine| {
+            if (which == .got_plt) for (0..elf.plt.count()) |plt_index| {
+                const plt_entry: PltEntry = @fromBackingInt(@intCast(plt_index));
+                if (plt_entry.isDead(elf)) continue;
+                elf.shndx.rela_plt.relaAdjustOffset(elf, plt_entry.rela(), old_addr, addr);
+            };
+            for (0..elf.plt.count()) |plt_index| {
+                if (machine == .@"68K")
+                    elf.writeM68kPltEntry(@intCast(plt_index))
+                else
+                    elf.writePpcPltEntry(@intCast(plt_index));
+            }
+        },
+        .@"386" => {
+            if (which == .got_plt) for (0..elf.plt.count()) |plt_index| {
+                const plt_entry: PltEntry = @fromBackingInt(@intCast(plt_index));
+                if (plt_entry.isDead(elf)) continue;
+                elf.shndx.rela_plt.relaAdjustOffset(elf, plt_entry.rela(), old_addr, addr);
+            };
+            for (0..elf.plt.count()) |plt_index| elf.writeI386PltEntry(@intCast(plt_index));
+        },
+        .S390 => {
+            if (which == .got_plt) for (0..elf.plt.count()) |plt_index| {
+                const plt_entry: PltEntry = @fromBackingInt(@intCast(plt_index));
+                if (plt_entry.isDead(elf)) continue;
+                elf.shndx.rela_plt.relaAdjustOffset(elf, plt_entry.rela(), old_addr, addr);
+            };
+            for (0..elf.plt.count()) |plt_index| elf.writeS390PltEntry(@intCast(plt_index));
+        },
+        .MIPS => {
+            if (which == .got_plt) for (0..elf.plt.count()) |plt_index| {
+                const plt_entry: PltEntry = @fromBackingInt(@intCast(plt_index));
+                if (plt_entry.isDead(elf)) continue;
+                elf.shndx.rela_plt.relaAdjustOffset(elf, plt_entry.rela(), old_addr, addr);
+            };
+            for (0..elf.plt.count()) |plt_index| elf.writeMipsPltEntry(@intCast(plt_index));
+        },
         .X86_64 => {
             switch (which) {
                 .plt => return,
@@ -14699,7 +17831,7 @@ fn flushMovedPltSection(elf: *Elf, which: enum { plt, plt_sec, got_plt }, old_ad
                 },
             }
         },
-        .SPARCV9 => switch (which) {
+        .SPARCV9, .SPARC => switch (which) {
             .plt => {
                 // Update the offsets of the relocation entries in `.rela.plt`.
                 const rela_plt_shndx = elf.shndx.rela_plt;
@@ -14752,12 +17884,13 @@ fn updateExportInner(elf: *Elf, export_index: Zcu.Export.Index) Error!void {
     // Initialize the global symbol with the same values that the local one currently has. If the
     // NAV/UAV is updated, then `updateNavInner` or `genUav` will update the global symbol sizes,
     // and `flushMoved` will update their values.
-    const cur_value: u64, const cur_size: u64, const @"type": std.elf.STT, const shndx: Section.Index = switch (elf.symPtr(exported_zav.symbol().index())) {
+    const cur_value: u64, const cur_size: u64, const @"type": std.elf.STT, const shndx: Section.Index, const other: u5 = switch (elf.symPtr(exported_zav.symbol().index())) {
         inline else => |exported_sym| .{
             elf.targetLoad(&exported_sym.value),
             elf.targetLoad(&exported_sym.size),
             elf.targetLoad(&exported_sym.info).type,
             .fromSection(elf.targetLoad(&exported_sym.shndx)),
+            elf.targetLoad(&exported_sym.other).unused,
         },
     };
 
@@ -14778,6 +17911,7 @@ fn updateExportInner(elf: *Elf, export_index: Zcu.Export.Index) Error!void {
             .protected => .PROTECTED,
         },
         .shndx = shndx,
+        .other = other,
     }) catch |err| switch (err) {
         error.MultipleDefinitions => {
             // HACK: because we currently don't/can't delete these exports, we would typically
@@ -14994,6 +18128,72 @@ fn bpfRebaseRodataLddwAt(text: []u8, i: usize, rodata_vaddr: u64, rodata_size: u
     std.mem.writeInt(u32, text[i + 12 ..][0..4], @truncate(rebased >> 32), .little);
 }
 
+/// How the compiler's own code asks for a call of a function of this program: the imm field
+/// counts instructions from the one after the call. The numbers of `R_BPF` are for files; this one
+/// is in none.
+pub const sbf_call: std.elf.R_BPF = @fromBackingInt(0xffff_ff01);
+/// 32 bits of data, which only tables for debuggers have.
+const bpf_abs32: std.elf.R_BPF = @fromBackingInt(3);
+
+fn bpfCallImm(function: u64, at: u64) error{ RelocationMisaligned, RelocationOverflow }!i32 {
+    const bytes: i64 = @bitCast(function -% (at +% 8));
+    if (@mod(bytes, 8) != 0) return error.RelocationMisaligned;
+    return std.math.cast(i32, @divExact(bytes, 8)) orelse error.RelocationOverflow;
+}
+
+test "fields of s390x instructions" {
+    const Simple = Reloc.Type.Simple;
+    // brasl %r14: half the distance, which is even
+    var call = [6]u8{ 0xc0, 0xe5, 0, 0, 0, 0 };
+    const half: Simple = .{ .dest = .@"32", .cast = .signed, .shift = .@"1_exact" };
+    try half.write(@bitCast(@as(i64, -4)), call[2..], .big);
+    try std.testing.expectEqualSlices(u8, &.{ 0xc0, 0xe5, 0xff, 0xff, 0xff, 0xfe }, &call);
+    try std.testing.expectError(error.RelocationMisaligned, half.write(3, call[2..], .big));
+    try std.testing.expectError(error.RelocationOverflow, half.write(1 << 32, call[2..], .big));
+    // A displacement of 12 bits leaves the base register.
+    var place = [2]u8{ 0xc0, 0x00 };
+    const disp: Simple = .{ .dest = .@"16[11:0]", .cast = .unsigned, .shift = .@"0" };
+    try disp.write(0x123, &place, .big);
+    try std.testing.expectEqualSlices(u8, &.{ 0xc1, 0x23 }, &place);
+    try std.testing.expectError(error.RelocationOverflow, disp.write(0x1000, &place, .big));
+}
+
+test "fields of PowerPC instructions" {
+    const Ppc = Reloc.Type.Ppc;
+    const ha: Ppc = .{ .of = .toc, .part = .ha };
+    const lo: Ppc = .{ .of = .toc, .part = .lo, .field = .ds };
+    const call: Ppc = .{ .of = .branch, .field = .b24 };
+    // The lower half has a sign, which the upper one makes up for.
+    var half = [2]u8{ 0, 0 };
+    try ha.write(0x1_9000, true, &half, .big);
+    try std.testing.expectEqualSlices(u8, &.{ 0x00, 0x02 }, &half);
+    // The lower two bits are the instruction's.
+    half = .{ 0x02, 0x00 };
+    try lo.write(0x1_9004, true, &half, .little);
+    try std.testing.expectEqualSlices(u8, &.{ 0x06, 0x90 }, &half);
+    try std.testing.expectError(error.RelocationMisaligned, lo.write(0x1_9002, true, &half, .little));
+    try std.testing.expectError(error.RelocationOverflow, ha.write(0x8000_0000, true, &half, .little));
+    // 32 bits: addresses wrap.
+    try ha.write(0x8000_0000, false, &half, .big);
+    try std.testing.expectEqualSlices(u8, &.{ 0x80, 0x00 }, &half);
+    // bl .-4
+    var insn = [4]u8{ 0x48, 0x00, 0x00, 0x01 };
+    try call.write(@bitCast(@as(i64, -4)), true, &insn, .big);
+    try std.testing.expectEqualSlices(u8, &.{ 0x4b, 0xff, 0xff, 0xfd }, &insn);
+    try std.testing.expectError(error.RelocationOverflow, call.write(1 << 25, true, &insn, .big));
+}
+
+test "sBPF calls count instructions from the next one" {
+    const testing = std.testing;
+    const base: u64 = 1 << 32;
+    try testing.expectEqual(@as(i32, 0), try bpfCallImm(base + 8, base));
+    try testing.expectEqual(@as(i32, -1), try bpfCallImm(base + 64, base + 64));
+    try testing.expectEqual(@as(i32, -9), try bpfCallImm(base, base + 64));
+    try testing.expectEqual(@as(i32, 99), try bpfCallImm(base + 800, base));
+    try testing.expectError(error.RelocationMisaligned, bpfCallImm(base + 4, base));
+    try testing.expectError(error.RelocationOverflow, bpfCallImm(base + (1 << 36), base));
+}
+
 test "sBPF rodata lddw rebase only touches real lddw pairs in the rodata window" {
     const testing = std.testing;
     const rodata_vaddr: u64 = 0x1_0000; // generic layout rodata base
@@ -15064,7 +18264,8 @@ test "EhdrMachine.fromElf(.BPF) resolves to .BPF (no panic seam for EM_BPF)" {
     try testing.expectEqual(EhdrMachine.BPF, m);
     try testing.expectEqual(std.elf.EM.BPF, m.toElf());
     // A machine we deliberately do not support still returns null.
-    try testing.expect(EhdrMachine.fromElf(std.elf.EM.@"68K") == null);
+    try testing.expect(EhdrMachine.fromElf(std.elf.EM.MSP430) == null);
+    try testing.expectEqual(EhdrMachine.@"68K", EhdrMachine.fromElf(std.elf.EM.@"68K").?);
 }
 
 test "R_BPF_64_64 lddw split matches the PC2-measured byte layout" {

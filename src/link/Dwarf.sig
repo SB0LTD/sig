@@ -59,8 +59,6 @@ pub const UpdateError = error{
     Io.File.ReadPositionalError ||
     Io.File.WritePositionalError;
 
-pub const RelocError = Io.File.PWriteError;
-
 pub const AddressSize = enum(u8) {
     @"32" = 4,
     @"64" = 8,
@@ -128,9 +126,17 @@ const DebugFrame = struct {
                     1 + uleb128Bytes(Register.rsp.dwarfNum()) + sleb128Bytes(-1) +
                     1 + uleb128Bytes(1);
             },
+            .riscv32, .riscv64 => len: {
+                dev.checkAny(&.{ .llvm_backend, .riscv64_backend });
+                break :len uleb128Bytes(1) + sleb128Bytes(dwarf.debug_frame.header.data_alignment_factor) +
+                    uleb128Bytes(dwarf.debug_frame.header.return_address_register) +
+                    1 + uleb128Bytes(riscv_sp) + uleb128Bytes(0);
+            },
             else => unreachable,
         });
     }
+    /// The stack pointer of RISC-V, as DWARF numbers registers.
+    const riscv_sp = 2;
 
     fn trailerBytes(dwarf: *Dwarf) u32 {
         return @intCast(switch (dwarf.debug_frame.header.format) {
@@ -509,8 +515,56 @@ pub const Section = struct {
         }
     }
 
-    fn resolveRelocs(sec: *Section, dwarf: *Dwarf) RelocError!void {
-        for (sec.units.items) |*unit| try unit.resolveRelocs(sec, dwarf);
+    /// Calls `context.fixup` with a `Fixup` for every value in this section that is not known before
+    /// everything has its place.
+    fn forEachFixup(sec: *Section, dwarf: *Dwarf, context: anytype) !void {
+        for (sec.units.items) |*unit| {
+            for (unit.cross_unit_relocs.items) |reloc| try context.fixup(.{
+                .off = unit.off + reloc.source_off,
+                .size = dwarf.sectionOffsetBytes(),
+                .target = .{ .offset = sec.targetOffset(dwarf, reloc.target_unit, reloc.target_entry) + reloc.target_off },
+            });
+            for (unit.cross_section_relocs.items) |reloc| try context.fixup(.{
+                .off = unit.off + reloc.source_off,
+                .size = dwarf.sectionOffsetBytes(),
+                .target = .{ .offset = dwarf.getSection(reloc.target_sec)
+                    .targetOffset(dwarf, reloc.target_unit, reloc.target_entry) + reloc.target_off },
+            });
+            for (unit.entries.items) |*entry| {
+                const entry_off = unit.off + unit.header_len + entry.off;
+                for (entry.cross_entry_relocs.items) |reloc| try context.fixup(.{
+                    .off = entry_off + reloc.source_off,
+                    .size = dwarf.sectionOffsetBytes(),
+                    .target = .{ .offset = unit.off + (if (reloc.target_entry.unwrap()) |target_entry|
+                        unit.header_len + unit.getEntry(target_entry).assertNonEmpty(unit, sec, dwarf).off
+                    else
+                        0) + reloc.target_off },
+                });
+                for (entry.cross_unit_relocs.items) |reloc| try context.fixup(.{
+                    .off = entry_off + reloc.source_off,
+                    .size = dwarf.sectionOffsetBytes(),
+                    .target = .{ .offset = sec.targetOffset(dwarf, reloc.target_unit, reloc.target_entry) + reloc.target_off },
+                });
+                for (entry.cross_section_relocs.items) |reloc| try context.fixup(.{
+                    .off = entry_off + reloc.source_off,
+                    .size = dwarf.sectionOffsetBytes(),
+                    .target = .{ .offset = dwarf.getSection(reloc.target_sec)
+                        .targetOffset(dwarf, reloc.target_unit, reloc.target_entry) + reloc.target_off },
+                });
+                for (entry.external_relocs.items) |reloc| try context.fixup(.{
+                    .off = entry_off + reloc.source_off,
+                    .size = @backingInt(dwarf.address_size),
+                    .target = .{ .symbol = .{ .id = reloc.target_sym, .addend = reloc.target_off } },
+                });
+            }
+        }
+    }
+
+    fn targetOffset(sec: *Section, dwarf: *Dwarf, unit: Unit.Index, target_entry: Entry.Index.Optional) u64 {
+        const unit_ptr = sec.getUnit(unit);
+        const entry = target_entry.unwrap() orelse return unit_ptr.off;
+        return @as(u64, unit_ptr.off) + unit_ptr.header_len +
+            unit_ptr.getEntry(entry).assertNonEmpty(unit_ptr, sec, dwarf).off;
     }
 
     fn padUnitToIdeal(sec: *Section, actual_size: anytype) @TypeOf(actual_size) {
@@ -776,36 +830,6 @@ const Unit = struct {
         assert(tw.end == len);
         try dwarf.getFile().?.writePositionalAll(io, trailer_aw.written(), sec.off(dwarf) + start);
     }
-
-    fn resolveRelocs(unit: *Unit, sec: *Section, dwarf: *Dwarf) RelocError!void {
-        const unit_off = sec.off(dwarf) + unit.off;
-        for (unit.cross_unit_relocs.items) |reloc| {
-            const target_unit = sec.getUnit(reloc.target_unit);
-            try dwarf.resolveReloc(
-                unit_off + reloc.source_off,
-                target_unit.off + (if (reloc.target_entry.unwrap()) |target_entry|
-                    target_unit.header_len + target_unit.getEntry(target_entry).assertNonEmpty(target_unit, sec, dwarf).off
-                else
-                    0) + reloc.target_off,
-                dwarf.sectionOffsetBytes(),
-            );
-        }
-        for (unit.cross_section_relocs.items) |reloc| {
-            const target_sec = switch (reloc.target_sec) {
-                inline else => |target_sec| &@field(dwarf, @tagName(target_sec)).section,
-            };
-            const target_unit = target_sec.getUnit(reloc.target_unit);
-            try dwarf.resolveReloc(
-                unit_off + reloc.source_off,
-                target_unit.off + (if (reloc.target_entry.unwrap()) |target_entry|
-                    target_unit.header_len + target_unit.getEntry(target_entry).assertNonEmpty(target_unit, sec, dwarf).off
-                else
-                    0) + reloc.target_off,
-                dwarf.sectionOffsetBytes(),
-            );
-        }
-        for (unit.entries.items) |*entry| try entry.resolveRelocs(unit, sec, dwarf);
-    }
 };
 
 /// An indivisible entry within a `Unit` containing section-specific data.
@@ -1050,81 +1074,6 @@ const Entry = struct {
             }
         }
         @panic("missing dwarf relocation target");
-    }
-
-    fn resolveRelocs(entry: *Entry, unit: *Unit, sec: *Section, dwarf: *Dwarf) RelocError!void {
-        const entry_off = sec.off(dwarf) + unit.off + unit.header_len + entry.off;
-        for (entry.cross_entry_relocs.items) |reloc| {
-            try dwarf.resolveReloc(
-                entry_off + reloc.source_off,
-                unit.off + unit.header_len + unit.getEntry(reloc.target_entry).assertNonEmpty(unit, sec, dwarf).off + reloc.target_off,
-                dwarf.sectionOffsetBytes(),
-            );
-        }
-        for (entry.cross_unit_relocs.items) |reloc| {
-            const target_unit = sec.getUnit(reloc.target_unit);
-            try dwarf.resolveReloc(
-                entry_off + reloc.source_off,
-                target_unit.off + (if (reloc.target_entry.unwrap()) |target_entry|
-                    target_unit.header_len + target_unit.getEntry(target_entry).assertNonEmpty(target_unit, sec, dwarf).off
-                else
-                    0) + reloc.target_off,
-                dwarf.sectionOffsetBytes(),
-            );
-        }
-        for (entry.cross_section_relocs.items) |reloc| {
-            const target_sec = switch (reloc.target_sec) {
-                inline else => |target_sec| &@field(dwarf, @tagName(target_sec)).section,
-            };
-            const target_unit = target_sec.getUnit(reloc.target_unit);
-            try dwarf.resolveReloc(
-                entry_off + reloc.source_off,
-                target_unit.off + (if (reloc.target_entry.unwrap()) |target_entry|
-                    target_unit.header_len + target_unit.getEntry(target_entry).assertNonEmpty(target_unit, sec, dwarf).off
-                else
-                    0) + reloc.target_off,
-                dwarf.sectionOffsetBytes(),
-            );
-        }
-        if (sec == &dwarf.debug_frame.section) switch (DebugFrame.format(dwarf)) {
-            .none, .debug_frame => {},
-            .eh_frame => return if (dwarf.bin_file.cast(.elf)) |elf_file| {
-                const zo = elf_file.zigObjectPtr().?;
-                const shndx = zo.symbol(sec.index).atom(elf_file).?.output_section_index;
-                const entry_addr: i64 = @intCast(entry_off - sec.off(dwarf) + elf_file.shdrs.items[shndx].addr);
-                for (entry.external_relocs.items) |reloc| {
-                    const symbol = zo.symbol(reloc.target_sym);
-                    try dwarf.resolveReloc(
-                        entry_off + reloc.source_off,
-                        @bitCast((symbol.address(.{}, elf_file) + @as(i64, @intCast(reloc.target_off))) -
-                            (entry_addr + reloc.source_off + 4)),
-                        4,
-                    );
-                }
-            } else unreachable,
-        };
-        if (dwarf.bin_file.cast(.elf)) |elf_file| {
-            const zo = elf_file.zigObjectPtr().?;
-            for (entry.external_relocs.items) |reloc| {
-                const symbol = zo.symbol(reloc.target_sym);
-                try dwarf.resolveReloc(
-                    entry_off + reloc.source_off,
-                    @bitCast(symbol.address(.{}, elf_file) + @as(i64, @intCast(reloc.target_off)) -
-                        if (symbol.flags.is_tls) elf_file.dtpAddress() else 0),
-                    @backingInt(dwarf.address_size),
-                );
-            }
-        } else if (dwarf.bin_file.cast(.macho)) |macho_file| {
-            const zo = macho_file.getZigObject().?;
-            for (entry.external_relocs.items) |reloc| {
-                const ref = zo.getSymbolRef(reloc.target_sym, macho_file);
-                try dwarf.resolveReloc(
-                    entry_off + reloc.source_off,
-                    ref.getSymbol(macho_file).?.getAddress(.{}, macho_file) + @as(i64, @intCast(reloc.target_off)),
-                    @backingInt(dwarf.address_size),
-                );
-            }
-        }
     }
 };
 
@@ -2345,6 +2294,13 @@ pub fn init(lf: *link.File, format: DW.Format) Dwarf {
                         .{ .offset = .{ .reg = Register.rip.dwarfNum(), .off = -8 } },
                     },
                 };
+            } else if ((target.cpu.arch == .riscv64 or target.cpu.arch == .riscv32) and target.ofmt == .elf) .{
+                .format = .eh_frame,
+                .code_alignment_factor = 1,
+                .data_alignment_factor = if (target.cpu.arch.isRiscv64()) -8 else -4,
+                // The return address is still in ra, as the caller left it.
+                .return_address_register = 1,
+                .initial_instructions = &.{.{ .def_cfa = .{ .reg = DebugFrame.riscv_sp, .off = 0 } }},
             } else .{
                 .format = .none,
                 .code_alignment_factor = undefined,
@@ -2357,7 +2313,7 @@ pub fn init(lf: *link.File, format: DW.Format) Dwarf {
         .debug_info = .{ .section = Section.init },
         .debug_line = .{
             .header = switch (target.cpu.arch) {
-                .x86_64, .aarch64 => .{
+                .x86_64, .aarch64, .riscv32, .riscv64 => .{
                     .minimum_instruction_length = 1,
                     .maximum_operations_per_instruction = 1,
                     .default_is_stmt = true,
@@ -2849,8 +2805,10 @@ fn initWipNavInner(
             const addr: Loc = .{ .addr_reloc = sym_index };
             const loc: Loc = if (decl.is_threadlocal) loc: {
                 const target = zcu.comp.root_mod.resolved_target.result;
+                // In Mach-O this is the address of the descriptor, which is an ordinary address.
+                if (dwarf.bin_file.cast(.macho) != null) break :loc .{ .form_tls_address = &addr };
                 break :loc switch (target.cpu.arch) {
-                    .x86_64 => .{ .form_tls_address = &addr },
+                    .x86_64, .riscv32, .riscv64 => .{ .form_tls_address = &addr },
                     else => .empty,
                 };
             } else addr;
@@ -4852,6 +4810,36 @@ fn flushWriterError(dwarf: *Dwarf, pt: Zcu.PerThread) (UpdateError || Writer.Err
                         try unit.writeTrailer(&dwarf.debug_frame.section, dwarf);
                     }
                 },
+                .riscv32, .riscv64 => {
+                    dev.checkAny(&.{ .llvm_backend, .riscv64_backend });
+                    const header = &dwarf.debug_frame.header;
+                    for (dwarf.debug_frame.section.units.items) |*unit| {
+                        header_aw.clearRetainingCapacity();
+                        try header_aw.ensureTotalCapacity(unit.header_len);
+                        const unit_len = unit.header_len - dwarf.unitLengthBytes();
+                        switch (dwarf.format) {
+                            .@"32" => hw.writeInt(u32, @intCast(unit_len), dwarf.endian) catch unreachable,
+                            .@"64" => {
+                                hw.writeInt(u32, std.math.maxInt(u32), dwarf.endian) catch unreachable;
+                                hw.writeInt(u64, unit_len, dwarf.endian) catch unreachable;
+                            },
+                        }
+                        hw.splatByteAll(0, 4) catch unreachable;
+                        hw.writeByte(1) catch unreachable;
+                        hw.writeAll("zR\x00") catch unreachable;
+                        hw.writeUleb128(header.code_alignment_factor) catch unreachable;
+                        hw.writeSleb128(header.data_alignment_factor) catch unreachable;
+                        hw.writeUleb128(header.return_address_register) catch unreachable;
+                        hw.writeUleb128(1) catch unreachable;
+                        hw.writeByte(@bitCast(@as(DW.EH.PE, .{ .type = .sdata4, .rel = .pcrel }))) catch unreachable;
+                        hw.writeByte(DW.CFA.def_cfa) catch unreachable;
+                        hw.writeUleb128(@as(u8, DebugFrame.riscv_sp)) catch unreachable;
+                        hw.writeUleb128(@as(u8, 0)) catch unreachable;
+                        hw.splatByteAll(DW.CFA.nop, unit.header_len - hw.end) catch unreachable;
+                        try unit.replaceHeader(&dwarf.debug_frame.section, dwarf, header_aw.written());
+                        try unit.writeTrailer(&dwarf.debug_frame.section, dwarf);
+                    }
+                },
                 else => unreachable,
             },
         }
@@ -5108,18 +5096,73 @@ fn flushWriterError(dwarf: *Dwarf, pt: Zcu.PerThread) (UpdateError || Writer.Err
     assert(!dwarf.debug_str.section.dirty);
 }
 
-pub fn resolveRelocs(dwarf: *Dwarf) RelocError!void {
-    for ([_]*Section{
-        &dwarf.debug_abbrev.section,
-        &dwarf.debug_aranges.section,
-        &dwarf.debug_frame.section,
-        &dwarf.debug_info.section,
-        &dwarf.debug_line.section,
-        &dwarf.debug_line_str.section,
-        &dwarf.debug_loclists.section,
-        &dwarf.debug_rnglists.section,
-        &dwarf.debug_str.section,
-    }) |sec| try sec.resolveRelocs(dwarf);
+/// A value in a debug section that is not known before everything has its place.
+pub const Fixup = struct {
+    /// Offset within the section.
+    off: u64,
+    /// In bytes.
+    size: u32,
+    target: union(enum) {
+        /// Offset within the same or another debug section.
+        offset: u64,
+        /// The address of a symbol of the program.
+        symbol: struct { id: link.File.SymbolId, addend: u64 },
+    },
+};
+
+/// The debug sections of a Mach-O file. It has no `.debug_frame`.
+pub const macho_sections = [_]Section.Index{
+    .debug_abbrev,
+    .debug_aranges,
+    .debug_info,
+    .debug_line,
+    .debug_line_str,
+    .debug_loclists,
+    .debug_rnglists,
+    .debug_str,
+};
+
+fn getSection(dwarf: *Dwarf, index: Section.Index) *Section {
+    return switch (index) {
+        inline else => |tag| &@field(dwarf, @tagName(tag)).section,
+    };
+}
+
+/// The index of the section in the file that has the debug sections.
+pub fn getSectionIndex(dwarf: *Dwarf, index: Section.Index) u32 {
+    return dwarf.getSection(index).index;
+}
+
+/// How many places of the section have the address of a symbol.
+pub fn countAddresses(dwarf: *Dwarf, index: Section.Index) u32 {
+    var count: usize = 0;
+    for (dwarf.getSection(index).units.items) |*unit| {
+        for (unit.entries.items) |*entry| count += entry.external_relocs.items.len;
+    }
+    return @intCast(count);
+}
+
+/// Completes `contents`, which is all of the section. `context.address` gives the value for the
+/// address of a symbol.
+pub fn applyFixups(dwarf: *Dwarf, index: Section.Index, contents: []u8, context: anytype) !void {
+    const Context = struct {
+        dwarf: *Dwarf,
+        contents: []u8,
+        inner: @TypeOf(context),
+
+        fn fixup(ctx: @This(), fix: Fixup) !void {
+            const value: u64 = switch (fix.target) {
+                .offset => |offset| offset,
+                .symbol => try ctx.inner.address(fix),
+            };
+            ctx.dwarf.writeInt(ctx.contents[@intCast(fix.off)..][0..fix.size], value);
+        }
+    };
+    try dwarf.getSection(index).forEachFixup(dwarf, @as(Context, .{
+        .dwarf = dwarf,
+        .contents = contents,
+        .inner = context,
+    }));
 }
 
 fn DeclValEnum(comptime T: type) type {
@@ -6412,14 +6455,6 @@ fn writeInt(dwarf: *Dwarf, buf: []u8, int: u64) void {
         ),
         else => unreachable,
     }
-}
-
-fn resolveReloc(dwarf: *Dwarf, source: u64, target: u64, size: u32) RelocError!void {
-    const comp = dwarf.bin_file.comp;
-    const io = comp.io;
-    var buf: [8]u8 = undefined;
-    dwarf.writeInt(buf[0..size], target);
-    try dwarf.getFile().?.writePositionalAll(io, buf[0..size], source);
 }
 
 fn unitLengthBytes(dwarf: *Dwarf) u32 {
