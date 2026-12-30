@@ -62,7 +62,11 @@ pub const semver: @import("std").SemanticVersion = .{ .major = ${ZIG_VERSION%%.*
 pub const dev: enum { full, bootstrap, ast_gen, sema, cbe, @"aarch64-linux", @"powerpc-linux", @"riscv64-linux", spirv, wasm, @"x86_64-linux" } = .@"${SIG_DEV:-aarch64-linux}";
 EOF
 cd "$ROOT"
-"$BOOTSTRAP" build-exe --stack 62914560 --Sig-lib-dir "$ROOT/lib" -mcpu=baseline -OReleaseFast -fllvm -flld \
+# With every processor LLVM takes more memory than the machines of GitHub have; the bootstrap's own
+# generator takes half of that.
+backend=(-fllvm -flld)
+if [[ "${SIG_DEV:-}" == full ]]; then backend=(-target "$(uname -m)-linux-musl" -fstrip -fno-llvm -fno-lld); fi
+"$BOOTSTRAP" build-exe --stack 62914560 --Sig-lib-dir "$ROOT/lib" -mcpu=baseline -OReleaseFast "${backend[@]}" \
   --dep build_options --dep aro --dep std --dep sig_opt --dep sig_archive --dep sig_pdb --dep sig_asm --dep sig_cxx -Mroot=src/main.sig \
   "-Mbuild_options=$OPTIONS" -Maro=lib/compiler/aro/aro.sig \
   "-Msig_opt=$ZPM_DIR/src/opt/opt.sig" "-Msig_archive=$ZPM_DIR/src/archive/archive.sig" "-Msig_pdb=$ZPM_DIR/src/pdb/pdb.sig" --dep opt=sig_opt "-Msig_asm=$ZPM_DIR/src/assembler/assembler.sig" --dep opt=sig_opt --dep assembler=sig_asm "-Msig_cxx=$ZPM_DIR/src/cxx/cxx.sig" "-Mstd=$ROOT/lib/std/std.sig" --cache-dir "$CACHE/objects" -lc "-femit-bin=$OUTPUT"

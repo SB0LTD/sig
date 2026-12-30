@@ -2274,7 +2274,10 @@ pub const Build = struct {
     fn plainBits(b: *Build, ty: Type) Type {
         if (!ty.isRuntimeFloat()) return ty;
         const n = ty.floatBits(b.cg.target);
-        if (n == 80 or n == 128 or std.sig.target.compilerRtFloatAbi(b.cg.target, n) == .hard) return ty;
+        const soft = std.sig.target.compilerRtFloatAbi(b.cg.target, n) == .soft;
+        // ARM64 Windows and macOS: a structure of two integers. An integer goes the same way there.
+        if (n == 128 and soft and b.cg.arch == .aarch64) return .u128;
+        if (n == 80 or n == 128 or !soft) return ty;
         return switch (n) {
             16 => .u16,
             32 => .u32,
