@@ -930,16 +930,10 @@ pub fn Generic(comptime W: type, comptime algorithm: Algorithm(W)) type {
             for (&table, 0..) |*e, i| {
                 var crc: I = i;
                 if (algorithm.reflect_input) {
-                    var j: usize = 0;
-                    while (j < 8) : (j += 1) {
-                        crc = (crc >> 1) ^ ((crc & 1) * poly);
-                    }
+                    for (0..8) |_| crc = (crc >> 1) ^ ((crc & 1) * poly);
                 } else {
                     crc <<= @bitSizeOf(I) - 8;
-                    var j: usize = 0;
-                    while (j < 8) : (j += 1) {
-                        crc = (crc << 1) ^ (((crc >> (@bitSizeOf(I) - 1)) & 1) * poly);
-                    }
+                    for (0..8) |_| crc = (crc << 1) ^ (((crc >> (@bitSizeOf(I) - 1)) & 1) * poly);
                 }
                 e.* = crc;
             }
