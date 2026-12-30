@@ -3072,7 +3072,7 @@ pub fn update(comp: *Compilation, main_progress_node: std.Progress.Node) UpdateE
         assert(comp.file_system_inputs != null);
         comp.createDepFile(depfile_path, lf.emit) catch |err|
             comp.setMiscFailure(.link_depfile, "writing linker dependency file failed: {t}", .{err});
-    }
+    };
 
     if (comp.anyErrors()) {
         // Skip flushing and keep source files loaded for error reporting.
@@ -3328,7 +3328,7 @@ fn flush(comp: *Compilation, arena: Allocator) (Io.Cancelable || Allocator.Error
                 comp.mutex.lockUncancelable(io);
                 defer comp.mutex.unlock(io);
                 comp.time_report.?.stats.real_ns_llvm_emit = ns;
-            }
+            };
 
             const llvm_context, const llvm_module = libllvm.loadGeneratedBitcode(
                 comp,
@@ -3402,7 +3402,7 @@ fn flush(comp: *Compilation, arena: Allocator) (Io.Cancelable || Allocator.Error
             comp.mutex.lockUncancelable(io);
             defer comp.mutex.unlock(io);
             comp.time_report.?.stats.real_ns_link_flush = ns;
-        }
+        };
         // This is needed before reading the error flags.
         lf.flush(arena, tid, comp.link_prog_node) catch |err| switch (err) {
             error.Canceled, error.OutOfMemory => |e| return e,
@@ -4323,7 +4323,7 @@ pub fn getAllErrorsAlloc(comp: *Compilation) Allocator.Error!ErrorBundle {
                 @panic("referenced transitive analysis errors, but none actually emitted");
             }
         }
-    }
+    };
 
     return bundle.toOwnedBundle(compile_log_text);
 }
@@ -4424,7 +4424,7 @@ fn performAllTheWork(
         // Regardless of errors, `comp.zcu` needs to update its generation number.
         defer if (comp.config.incremental) {
             zcu.generation += 1;
-        }
+        };
         const active = zcu.acquire();
         defer active.release();
         try active.pt.update(main_progress_node, &decl_work_timer);
@@ -7248,7 +7248,7 @@ pub const FileExt = enum {
         var init: []const struct { []const u8, FileExt } = &.{};
         for (std.enums.values(FileExt)) |file_ext| if (file_ext.toLang()) |lang| {
             init = init ++ .{.{ lang, file_ext }};
-        }
+        };
         break :init init;
     });
 };

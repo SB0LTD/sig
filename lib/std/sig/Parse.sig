@@ -1755,11 +1755,11 @@ const PrecClass = struct {
             if (order[i][j] == .eq) order[i][k] = order[j][k];
             // X < Y = Z ==> X < Z         X > Y = Z ==> X > Z
             if (order[j][k] == .eq) order[i][k] = order[i][j];
-        }
+        };
         for (0..Group.num_distinct) |i| for (0..Group.num_distinct) |j| {
             if (i == j) order[i][j] = .eq;
             if (order[i][j] == null and order[j][i] != null) order[i][j] = order[j][i].?.inverted();
-        }
+        };
     }
 };
 

@@ -2174,7 +2174,7 @@ pub const Object = struct {
                     .value = try o.builder.string(lib_name),
                 } }, &o.builder);
             }
-        }
+        };
 
         const cc_info = toLlvmCallConv(fn_info.cc, target).?;
 

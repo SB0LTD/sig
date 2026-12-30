@@ -1829,7 +1829,7 @@ fn worker(t: *Threaded) void {
     }
     defer if (is_windows) {
         windows.CloseHandle(thread.handle);
-    }
+    };
 
     {
         var head = t.worker_threads.load(.monotonic);
@@ -15505,17 +15505,17 @@ fn spawnPosix(t: *Threaded, options: process.SpawnOptions) process.SpawnError!Sp
     const stdin_pipe = if (options.stdin == .pipe) try pipe2(pipe_flags) else undefined;
     errdefer if (options.stdin == .pipe) {
         destroyPipe(stdin_pipe);
-    }
+    };
 
     const stdout_pipe = if (options.stdout == .pipe) try pipe2(pipe_flags) else undefined;
     errdefer if (options.stdout == .pipe) {
         destroyPipe(stdout_pipe);
-    }
+    };
 
     const stderr_pipe = if (options.stderr == .pipe) try pipe2(pipe_flags) else undefined;
     errdefer if (options.stderr == .pipe) {
         destroyPipe(stderr_pipe);
-    }
+    };
 
     const any_ignore = (options.stdin == .ignore or options.stdout == .ignore or options.stderr == .ignore);
     const dev_null_fd = if (any_ignore) try getDevNullFd(t) else undefined;
@@ -17543,7 +17543,7 @@ pub fn posixExecveat(
         }
         if (path) |p| if (dir == posix.AT.FDCWD or Dir.path.isAbsoluteZ(p)) {
             break :err posix.errno(posix.system.execve(p, argv, env_block.slice.ptr));
-        }
+        };
         const exe: posix.fd_t = if (path) |p| exe: {
             var flags: posix.O = .{};
             if (@hasField(posix.O, "CLOEXEC")) flags.CLOEXEC = true;
@@ -17683,17 +17683,17 @@ fn spawnDarwin(
     const stdin_pipe = if (stdin == .pipe) try pipe2(pipe_flags) else undefined;
     errdefer if (stdin == .pipe) {
         destroyPipe(stdin_pipe);
-    }
+    };
 
     const stdout_pipe = if (stdout == .pipe) try pipe2(pipe_flags) else undefined;
     errdefer if (stdout == .pipe) {
         destroyPipe(stdout_pipe);
-    }
+    };
 
     const stderr_pipe = if (stderr == .pipe) try pipe2(pipe_flags) else undefined;
     errdefer if (stderr == .pipe) {
         destroyPipe(stderr_pipe);
-    }
+    };
 
     const any_ignore = (stdin == .ignore or stdout == .ignore or stderr == .ignore);
     const dev_null_fd = if (any_ignore) try t.getDevNullFd() else undefined;
@@ -19148,7 +19148,7 @@ pub fn pipe2(flags: posix.O) PipeError![2]posix.fd_t {
             .SUCCESS => {},
             else => |err| return posix.unexpectedErrno(err),
         }
-    }
+    };
 
     const new_flags: u32 = f: {
         var new_flags = flags;
@@ -19163,7 +19163,7 @@ pub fn pipe2(flags: posix.O) PipeError![2]posix.fd_t {
             .INVAL => |err| return errnoBug(err),
             else => |err| return posix.unexpectedErrno(err),
         }
-    }
+    };
 
     return fds;
 }

@@ -2639,7 +2639,7 @@ fn writeSectionsAndUpdateLinkeditSizes(self: *MachO) !void {
         }
         if (self.requiresThunks()) for (self.thunks.items) |th| {
             Thunk.writeSymtab(th, self, self);
-        }
+        };
     }
 
     if (diags.hasErrors()) return error.AlreadyReported;
@@ -2924,7 +2924,7 @@ fn calcSymtabSize(self: *MachO) !void {
         th.calcSymtabSize(self);
         nlocals += th.output_symtab_ctx.nlocals;
         strsize += th.output_symtab_ctx.strsize;
-    }
+    };
 
     for (files.items) |index| {
         const file = self.getFile(index).?;
@@ -3626,7 +3626,7 @@ fn initMetadata(self: *MachO, options: InitMetadataOptions) !void {
             .flags = macho.S_ATTR_DEBUG,
         });
         try dwarf.initMetadata();
-    }
+    };
 }
 
 pub fn growSection(self: *MachO, sect_index: u8, needed_size: u64) !void {

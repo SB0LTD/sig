@@ -181,7 +181,7 @@ pub fn main(init: std.process.Init.Minimal) anyerror!void {
         std.heap.smp_allocator;
     defer if (use_safe_allocator) {
         _ = safe_allocator.deinit();
-    }
+    };
     var io_impl: IoImpl = undefined;
     switch (build_options.io_mode) {
         .threaded => io_impl = .init(root_gpa, .{

@@ -1156,7 +1156,7 @@ pub fn flattenType(items_buf: []FlattenedItem, ty: Type, zcu: *Zcu, opts: struct
                 elem_offset += elem_size;
             }) for (items_buf[items_index..][0..elem_items.len], elem_items) |*item, elem_item| {
                 item.* = .{ .offset = elem_offset + elem_item.offset, .type = elem_item.type };
-            }
+            };
             return items_buf[0..@intCast(items_len)];
         },
         .vector_type => |vector_type| {

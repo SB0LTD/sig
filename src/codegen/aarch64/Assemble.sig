@@ -1110,7 +1110,7 @@ const matchers = matchers: {
                 if (std.mem.eql(u8, field_name, "symbols")) continue;
                 if (std.mem.eql(u8, field_name, "encode")) continue;
                 @compileError("unexpected field '" ++ field_name ++ "'");
-            }
+            };
             if (@hasField(@TypeOf(instruction), "requires")) _ = zonCast(
                 []const std.Target.aarch64.Feature,
                 instruction.requires,
@@ -1469,7 +1469,7 @@ const SymbolSpec = union(enum) {
                 if (arrangement_spec.elem_size) |elem_size| if (arrangement.elemSize() != elem_size) {
                     log.debug("invalid arrangement: {q}", .{token});
                     return null;
-                }
+                };
                 if (!arrangement_spec.allow_double and arrangement.elemSize() == .double) {
                     log.debug("invalid arrangement: {q}", .{token});
                     return null;
@@ -1502,15 +1502,15 @@ const SymbolSpec = union(enum) {
                 if (imm_spec.multiple_of) |multiple_of| if (@rem(imm, multiple_of) != 0) {
                     log.debug("invalid immediate usage: \"{f}\"", .{std.sig.fmtString(token)});
                     return null;
-                }
+                };
                 if (imm_spec.min_valid) |min_valid| if (imm < min_valid) {
                     log.debug("out of range immediate: \"{f}\"", .{std.sig.fmtString(token)});
                     return null;
-                }
+                };
                 if (imm_spec.max_valid) |max_valid| if (imm > max_valid) {
                     log.debug("out of range immediate: \"{f}\"", .{std.sig.fmtString(token)});
                     return null;
-                }
+                };
                 return switch (imm_spec.adjust) {
                     .none => imm,
                     .neg_wrap => -%imm,
@@ -1582,7 +1582,7 @@ const SymbolSpec = union(enum) {
                 if (extend_spec.size) |size| if (extend.sf() != size) {
                     log.debug("invalid extend: {q}", .{token});
                     return null;
-                }
+                };
                 return extend;
             },
             .ls_extend => |ls_extend_spec| {

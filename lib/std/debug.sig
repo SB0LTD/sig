@@ -575,7 +575,7 @@ pub fn defaultPanic(msg: []const u8, first_trace_addr: ?usize) noreturn {
                     writer.writeAll("error return context:\n") catch break :trace;
                     writeErrorReturnTrace(t, &stderr) catch break :trace;
                     writer.writeAll("\nstack trace:\n") catch break :trace;
-                }
+                };
                 writeCurrentStackTrace(.{
                     .first_address = first_trace_addr orelse @returnAddress(),
                     .allow_unsafe_unwind = true, // we're crashing anyway, give it our all!

@@ -1613,7 +1613,7 @@ pub fn doPrelinkTask(comp: *Compilation, task: PrelinkTask) void {
         comp.mutex.lockUncancelable(io);
         defer comp.mutex.unlock(io);
         comp.time_report.?.stats.cpu_ns_link += ns;
-    }
+    };
 
     switch (task) {
         .load_explicitly_provided => {

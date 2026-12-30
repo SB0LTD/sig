@@ -920,7 +920,7 @@ pub const InstTracking = struct {
             } else {
                 remaining_regs[remaining_regs_len] = tracked_reg;
                 remaining_regs_len += 1;
-            }
+            };
             assert(found_reg);
             if (tracking.long == .none) tracking.long = tracking.short;
             tracking.short = switch (remaining_regs_len) {
@@ -2391,7 +2391,7 @@ fn gen(
                     } },
                 },
             });
-        }
+        };
         if (need_save_reg) {
             self.mir_instructions.set(backpatch_push_callee_preserved_regs, .{
                 .tag = .pseudo,
@@ -172985,7 +172985,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     if (op.index != orig_r.index) continue;
                     op.* = res[0];
                     break;
-                }
+                };
                 try res[0].finish(inst, &.{un_op}, &ops, cg);
             },
             .error_set_has_value => |air_tag| {
@@ -174716,7 +174716,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 };
 
                 var res = try cg.tempInit(ty_nav.ty, .{ .lea_nav = ty_nav.nav });
-                if (is_threadlocal) while (try res.toRegClass(true, .general_purpose, cg)) {}
+                if (is_threadlocal) while (try res.toRegClass(true, .general_purpose, cg)) {};
                 try res.finish(inst, &.{}, &.{}, cg);
             },
             .c_va_arg => try cg.airVaArg(inst),
@@ -175882,7 +175882,7 @@ fn restoreState(self: *CodeGen, state: State, deaths: []const Air.Inst.Index, co
     defer if (!opts.update_tracking) {
         for (reg_locks.items) |lock| self.register_manager.unlockReg(lock);
         reg_locks.deinit(allocator);
-    }
+    };
 
     for (
         0..,
@@ -175919,7 +175919,7 @@ fn restoreState(self: *CodeGen, state: State, deaths: []const Air.Inst.Index, co
     if (opts.update_tracking) if (self.eflags_inst) |inst| {
         self.eflags_inst = null;
         try self.inst_tracking.getPtr(inst).?.trackSpill(self, inst);
-    }
+    };
 
     if (opts.update_tracking and std.debug.runtime_safety) {
         assert(self.eflags_inst == null);
@@ -177977,7 +177977,7 @@ fn genCall(cg: *CodeGen, info: union(enum) {
             for (regs) |reg| if (reg != .none) {
                 try cg.register_manager.getReg(reg, null);
                 reg_locks.appendAssumeCapacity(cg.register_manager.lockReg(reg));
-            }
+            };
         },
         .elementwise_gpr, .elementwise_sse => |regs_frame_addr| {
             const src_mem: Memory = if (src_arg.isBase()) try src_arg.mem(cg, .{ .size = .dword }) else .{
@@ -178811,7 +178811,7 @@ fn lowerSwitchBr(
                 .@"unreachable", .backward => {},
                 .forward => |*else_relocs| else_relocs.deinit(cg.gpa),
             }
-        }
+        };
         var cases_it = switch_br.iterateCases();
         const state = try cg.saveState();
         while (cases_it.next()) |case| {
@@ -178864,7 +178864,7 @@ fn lowerSwitchBr(
             }
             for (cg.mir_table.items[table_start..][0..table_len]) |*entry| if (entry.* == else_reloc_marker) {
                 entry.* = @intCast(cg.mir_instructions.len);
-            }
+            };
 
             try cg.genBodyBlock(else_body);
             try cg.restoreState(state, &.{}, .{
@@ -179362,7 +179362,7 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
         if (arg_mcv.getReg()) |reg| if (RegisterManager.indexOfRegIntoTracked(reg)) |tracked_index| {
             try self.register_manager.getRegIndex(tracked_index, maybe_inst);
             _ = self.register_manager.lockRegIndexAssumeUnused(tracked_index);
-        }
+        };
         if (!std.mem.eql(u8, out.name, "_"))
             arg_map.putAssumeCapacityNoClobber(out.name, @intCast(args_len));
         args[args_len] = arg_mcv;
@@ -179455,7 +179455,7 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
         } else return self.fail("invalid constraint: '{s}'", .{in.constraint});
         if (arg_mcv.getReg()) |reg| if (RegisterManager.indexOfRegIntoTracked(reg)) |_| {
             _ = self.register_manager.lockReg(reg);
-        }
+        };
         if (!std.mem.eql(u8, in.name, "_"))
             arg_map.putAssumeCapacityNoClobber(in.name, @intCast(args_len));
         args[args_len] = arg_mcv;
@@ -183797,7 +183797,7 @@ fn splitType(self: *CodeGen, comptime parts_len: usize, ty: Type) ![parts_len]Ty
         const abi_size = ty.abiSize(zcu);
         if (abi_size == parts_size) return parts;
         if (classes[classes.len - 1] == .float and abi_size > parts_size and abi_size <= parts_size + 4) return parts;
-    }
+    };
     return self.fail("TODO implement splitType({d}, {f})", .{ parts_len, ty.fmt(zcu) });
 }
 
@@ -192476,7 +192476,7 @@ const Select = struct {
                     var index: u6 = 0;
                     while (index < of_bytes) : (index += size_bytes) for (0..size_bytes) |byte_off| {
                         elems[index + byte_off] = @as(u4, @truncate(byte_off));
-                    }
+                    };
                     return .{ try cg.tempMemFromValue(.fromInterned(try pt.intern(.{ .aggregate = .{
                         .ty = spec.type.toIntern(),
                         .storage = .{ .bytes = try zcu.intern_pool.getOrPutString(zcu.gpa, io, pt.tid, elems, .maybe_embedded_nulls) },
@@ -192503,7 +192503,7 @@ const Select = struct {
                         }
                     }) for (0..to_bytes) |byte_off| {
                         elems[to_index + byte_off] = @as(u4, @truncate(from_index + byte_off));
-                    }
+                    };
                     return .{ try cg.tempMemFromValue(.fromInterned(try pt.intern(.{ .aggregate = .{
                         .ty = spec.type.toIntern(),
                         .storage = .{ .bytes = try zcu.intern_pool.getOrPutString(zcu.gpa, io, pt.tid, elems, .maybe_embedded_nulls) },
@@ -192584,7 +192584,7 @@ const Select = struct {
                             .reverse => len - 1 - from_index,
                         }));
                         to_index += bytes_spec.smear;
-                    }
+                    };
                     return .{ try cg.tempMemFromValue(.fromInterned(try pt.intern(.{ .aggregate = .{
                         .ty = spec.type.toIntern(),
                         .storage = .{ .bytes = try zcu.intern_pool.getOrPutString(zcu.gpa, io, pt.tid, elems, .maybe_embedded_nulls) },

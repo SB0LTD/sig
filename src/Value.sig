@@ -2359,7 +2359,7 @@ pub fn pointerDerivation(ptr_val: Value, arena: Allocator, zcu: *Zcu, opt_sema: 
                 } else break, // pointer spans multiple fields
             },
         }
-    }
+    };
 
     if (cur_offset == 0) compatible: {
         // We allow silently doing some "coercible" pointer things.

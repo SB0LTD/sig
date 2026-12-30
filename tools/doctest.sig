@@ -595,7 +595,7 @@ fn printOutput(
             }
             if (!code.just_check_syntax) if (opt_SIG_LIB_DIR) |SIG_LIB_DIR| {
                 try build_args.appendSlice(arena, &.{ "--Sig-lib-dir", SIG_LIB_DIR });
-            }
+            };
 
             try shell_out.print("$ Sig build-obj {s}.sig ", .{code_name});
 

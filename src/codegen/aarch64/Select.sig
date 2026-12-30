@@ -7675,7 +7675,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                     const elem_part_vi = try elem_part_it.only(isel);
                     try elem_vi.value.copy(isel, elem_ty, elem_part_vi.?);
                     break :unused;
-                }
+                };
                 // One load into one register only when the element is one value: an element its
                 // uses split into parts (the payload and flag of a `?u16`) is defined part by part
                 // through memory, or `defReg` defines nothing and every part reads a stale slot.
@@ -9432,7 +9432,7 @@ pub fn verify(isel: *Select, check_values: bool) void {
     if (check_values) for (isel.values.items) |value| if (value.refs != 0) {
         isel.dumpValues(.only_referenced);
         unreachable;
-    }
+    };
 }
 
 ///           Stack Frame Layout
@@ -9798,7 +9798,7 @@ pub fn layout(
                 },
             ));
             save_index += 1;
-        }
+        };
 
         try isel.emit(.add(.fp, .sp, .{ .immediate = frame_record_offset }));
         const scratch_reg: Register = if (isel.stack_align == .@"16")
@@ -15516,7 +15516,7 @@ fn dumpValuesInner(isel: *Select, which: WhichValues) !void {
                     try stderr.print("{s}%{d}", .{ if (first) " <- " else ", ", @backingInt(aii) });
                 }
                 first = false;
-            }
+            };
             if (reverse_live_registers.get(vi)) |ra| {
                 try stderr.print("{s}{t}", .{ if (first) " <- " else ", ", ra });
                 first = false;
@@ -15564,7 +15564,7 @@ fn dumpValuesInner(isel: *Select, which: WhichValues) !void {
                 root_entry.value + 1,
             );
             if (part_index == 0) break;
-        }
+        };
     }
     try stderr.print("# End {s} Value Dump: {f}\n\n", .{ @typeName(Select), nav.fqn.fmt(ip) });
 }

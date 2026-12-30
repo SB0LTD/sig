@@ -2115,10 +2115,14 @@ const MachineRelocType = union {
                 .@"32" => .TLS_DESC32,
                 .@"64" => .TLS_DESC64,
             } },
-            .PPC64 => unreachable,
             .RISCV => .{ .RISCV = .TLSDESC },
-            .SPARCV9 => unreachable,
             .X86_64 => .{ .X86_64 = .TLSDESC },
+            .@"386" => .{ .@"386" = .TLS_DESC },
+            .ARM => .{ .ARM = .TLS_DESC },
+            // Their psABIs have no TLS descriptors.
+            .PPC64, .PPC, .@"68K", .SPARCV9, .SPARC, .S390, .MIPS => unreachable,
+            // No TLS on sBPF.
+            .BPF, .AVR => unreachable,
         };
     }
     pub fn absAddr(elf: *const Elf) MachineRelocType {
@@ -11583,10 +11587,10 @@ fn loadDso(
                 }
                 if (opt_verdef) |verdef| if (verdef.sh.link != dynstr_shndx) {
                     return diags.failParse(path, "SHT.GNU_VERDEF section does not link to the dynamic string table section", .{});
-                }
+                };
                 if (opt_versym) |versym| if (versym.sh.link != dynsym.shndx) {
                     return diags.failParse(path, "SHT.GNU_VERSYM section does not link to the dynamic symbol table section", .{});
-                }
+                };
 
                 break :shdr .{
                     .dynamic = dynamic.sh,
@@ -12387,7 +12391,7 @@ pub fn zcuFilesReady(elf: *Elf, zcu: *const Zcu) link.Error!void {
                 ),
             },
         };
-    }
+    };
     try elf.updateSegmentLoadAddresses();
 }
 fn updateModules(elf: *Elf, zcu: *const Zcu) Error!void {
@@ -12452,7 +12456,7 @@ fn updateModules(elf: *Elf, zcu: *const Zcu) Error!void {
                 ));
             },
         }
-    }
+    };
     if (elf.dwarf.debug_rnglists.header_ni.unwrap()) |debug_rnglists_header_ni| {
         try debug_rnglists_header_ni.nextMoved(gpa, &elf.mf);
         var drh_nw: MappedFile.Node.Writer = undefined;
@@ -14148,7 +14152,7 @@ fn updateContainerTypeInner(
         if (lazy.value.pending_index <= lmi) continue;
         // This type has changed on this incremental update, so update the lazy code/data.
         try elf.genLazy(pt, .{ .kind = lazy.key, .index = @intCast(lmi) });
-    }
+    };
 }
 
 pub fn addConst(
@@ -16044,7 +16048,7 @@ fn genPending(elf: *Elf, pt: Zcu.PerThread) link.Error!void {
     while (lazy_it.next()) |lazy| while (lazy.value.map.count() - lazy.value.pending_index > 0) {
         try elf.genLazy(pt, .{ .kind = lazy.key, .index = lazy.value.pending_index });
         lazy.value.pending_index += 1;
-    }
+    };
     const gpa = elf.base.comp.gpa;
     while (elf.dwarf.pending_decl.instance != .none) {
         const pending = elf.dwarf.pending_decl;
@@ -16574,7 +16578,7 @@ fn compact(elf: *Elf) Error!void {
                 inline else => |ehdr| (elf.shdrs.items.len + 1) * @as(u64, elf.targetLoad(&ehdr.shentsize)),
             },
             .custom_section => |shndx| shndx.size(elf),
-            .merge_section => |msi| msi.ptr(elf).free_list.items[0],
+            .merge_section => |msi| msi.ptr(elf).free_offset,
             inline .nav, .uav, .lazy_code, .lazy_const_data => |mi| mi.zav(elf).symbol().id().size(elf),
             .debug_abbrev => elf.dwarf.debug_abbrev.size(),
             .debug_addr => elf.dwarf.debug_addr.size(&elf.dwarf),
