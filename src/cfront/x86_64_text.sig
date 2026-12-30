@@ -103,7 +103,8 @@ const Text = struct {
         try t.seh("\t.seh_endprologue\n", .{});
     }
 
-    fn leave(t: *Text) Error!void {
+    /// The end of the function. `m.imm` 2: it goes on at the address in `m.a`, with the caller's stack.
+    fn leave(t: *Text, m: as.M) Error!void {
         var i: u32 = 0;
         for (0..16) |n| if ((t.saved_sse >> @intCast(n)) & 1 != 0) {
             try t.p("\tmovups {d}(%rbp), %xmm{d}\n", .{ t.vectorAt(i), n });
@@ -123,7 +124,7 @@ const Text = struct {
         try t.cfi("\t.cfi_remember_state\n", .{});
         try t.p("\tpopq %rbp\n", .{});
         try t.cfi("\t.cfi_def_cfa %rsp, 8\n", .{});
-        try t.p("\tretq\n", .{});
+        if (m.imm == 2) try t.p("\tjmpq *%{s}\n", .{gp(m.a, .i64)}) else try t.p("\tretq\n", .{});
         // Code of other blocks may follow: the frame is there again.
         try t.cfi("\t.cfi_restore_state\n", .{});
     }
@@ -363,7 +364,7 @@ const Text = struct {
                 }
             },
             .call_reg => try t.p("\tcallq *{s}\n", .{gp(m.a, .i64)}),
-            .ret => try t.leave(),
+            .ret => try t.leave(m),
             .ud2 => try t.p("\tud2\n", .{}),
             .fmov => try t.two(if (t.avx) "vmovaps" else "movaps", m.b, ty, m.d, ty),
             .fload => try t.two(t.move(ty), m.b, ty, m.d, ty),

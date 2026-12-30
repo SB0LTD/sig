@@ -155,9 +155,9 @@ const Text = struct {
                 try t.cfi("\t.cfi_def_cfa sp, 0\n\t.cfi_restore x30\n\t.cfi_restore x29\n", .{});
                 if (t.home) try t.p("\tadd sp, sp, #64\n\t.seh_stackalloc 64\n", .{});
             },
-            .ret => {
+            .ret, .br => {
                 try t.seh("\t.seh_endepilogue\n", .{});
-                try t.p("\tret\n", .{});
+                if (m.op == .br) try t.p("\tbr x{d}\n", .{m.a}) else try t.p("\tret\n", .{});
                 // Code of other blocks may follow: the frame is there again.
                 try t.cfi("\t.cfi_restore_state\n", .{});
                 t.phase = .body;
@@ -193,7 +193,7 @@ const Text = struct {
             return t.epilogue(m);
         }
         t.open = switch (m.op) {
-            .b, .ret, .brk => false,
+            .b, .ret, .br, .brk => false,
             else => true,
         };
         switch (m.op) {
