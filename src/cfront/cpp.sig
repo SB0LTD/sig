@@ -955,7 +955,9 @@ const Backend = struct {
         if (from.selectany and c.format == .elf and from.section == null) try b.group(l, start);
         if (l.m.debug) |*d| {
             const r = c.ranges.items[ranges];
-            try d.function(l, r.start, r.end, if (l.dynamic) machine.base(c.arch) else null);
+            // These registers have the same number in DWARF.
+            const keeps: ?u32 = if (!l.dynamic) null else if (machine.base(c.arch)) |reg| reg else null;
+            try d.function(l, r.start, r.end, keeps);
         }
     }
     /// Puts the line of its place in the source into every instruction, as the printers want it.
