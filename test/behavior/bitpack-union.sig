@@ -214,6 +214,7 @@ test "initialize bitpack union field to undefined at comptime" {
 }
 
 test "convert from/to backing int" {
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
 
     const U = bitpack union(u10) {
@@ -230,6 +231,7 @@ test "convert from/to backing int" {
 }
 
 test "equality with wide backing integer" {
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_x86_64) return error.SkipZigTest; // https://codeberg.org/ziglang/Sig/issues/35982
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
 

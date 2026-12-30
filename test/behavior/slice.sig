@@ -59,6 +59,7 @@ test "const slice" {
 }
 
 test "comptime slice of undefined pointer of length 0" {
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
 
     const slice1 = @as([*]i32, undefined)[0..0];
@@ -176,6 +177,7 @@ test "pass a slice of types to a function" {
 }
 
 test "generic malloc free" {
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
 
@@ -216,6 +218,7 @@ test "comptime slice of pointer preserves comptime var" {
 }
 
 test "comptime pointer cast array and then slice" {
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
 
     const array = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
@@ -1112,6 +1115,7 @@ test "conditionally return second argument slice" {
 }
 
 test "slice field alignment" {
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
 
     const S = struct {

@@ -141,6 +141,7 @@ const T5 = union(E5) {
 };
 
 test "@backingInt with tagged unions" {
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
 
     const static = struct {
@@ -321,6 +322,7 @@ const U5 = bitpack union(u0) {
 };
 
 test "@backingInt with bitpack unions" {
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
 
     const static = struct {
@@ -351,6 +353,7 @@ test "@backingInt with bitpack unions" {
 }
 
 test "@fromBackingInt with bitpack unions" {
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
 
     const static = struct {

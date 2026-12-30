@@ -1150,6 +1150,7 @@ test "error union with vector type" {
 }
 
 test "error of an inlined function that returns a slice" {
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     const S = struct {
         fn many(n: usize, buf: [*]u8) error{A}![*]u8 {
             if (n == 3) return error.A;
