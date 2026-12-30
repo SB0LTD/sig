@@ -1535,6 +1535,26 @@ test "assembly with the preprocessor: comments that start with #" {
     try testing.expect(starts(u8, try testCompile(&c, text, .assembly_with_cpp, &.{"-c"}), "\x7fELF"));
 }
 
+test "assembly with the preprocessor: what stands before the names of C" {
+    const text =
+        \\#define JOIN2(a, b) a ## b
+        \\#define JOIN(a, b) JOIN2(a, b)
+        \\#define NAME JOIN(__USER_LABEL_PREFIX__, get_context)
+        \\.globl NAME
+        \\NAME:
+        \\    ret
+        \\
+    ;
+    inline for (.{ .{ "x86_64-linux-gnu", false }, .{ "x86_64-windows-gnu", false }, .{ "x86-windows-gnu", true } }) |x| {
+        var c: Case = try .init(x[0]);
+        defer c.deinit();
+        const object = try testCompile(&c, text, .assembly_with_cpp, &.{"-c"});
+        try testing.expect(std.mem.indexOf(u8, object, "get_context") != null);
+        try testing.expectEqual(x[1], std.mem.indexOf(u8, object, "_get_context") != null);
+        try testing.expect(std.mem.indexOf(u8, object, "PREFIX") == null);
+    }
+}
+
 test "errors have a place" {
     var c: Case = try .init("x86_64-linux-gnu");
     defer c.deinit();

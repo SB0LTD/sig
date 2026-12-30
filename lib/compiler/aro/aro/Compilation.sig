@@ -1387,6 +1387,13 @@ fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
         .macho => try define(w, "__MACH__"),
         else => {},
     }
+    // What stands before the name of a C function in assembly.
+    const underscore = target.ofmt == .macho or (target.ofmt == .coff and target.cpu.arch == .x86);
+    try w.writeAll(if (underscore) "#define __USER_LABEL_PREFIX__ _\n" else "#define __USER_LABEL_PREFIX__\n");
+    switch (target.cpu.arch) {
+        .m68k, .avr, .wasm32, .wasm64 => {},
+        else => try w.writeAll("#define __REGISTER_PREFIX__\n"),
+    }
 
     if (target.os.tag.isDarwin()) {
         try w.writeAll(
