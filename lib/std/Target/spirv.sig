@@ -180,7 +180,11 @@ pub const Feature = enum {
     SPV_KHR_fragment_shader_barycentric,
     SPV_KHR_fragment_shading_rate,
     SPV_KHR_integer_dot_product,
+    SPV_KHR_linkonce_odr,
+    SPV_KHR_maximal_reconvergence,
     SPV_KHR_multiview,
+    SPV_KHR_no_integer_wrap_decoration,
+    SPV_KHR_non_semantic_info,
     SPV_KHR_opacity_micromap,
     SPV_KHR_post_depth_coverage,
     SPV_KHR_quad_control,
@@ -188,12 +192,16 @@ pub const Feature = enum {
     SPV_KHR_ray_query,
     SPV_KHR_ray_tracing,
     SPV_KHR_ray_tracing_position_fetch,
+    SPV_KHR_relaxed_extended_instruction,
     SPV_KHR_shader_atomic_counter_ops,
     SPV_KHR_shader_ballot,
     SPV_KHR_shader_clock,
     SPV_KHR_shader_draw_parameters,
+    SPV_KHR_storage_buffer_storage_class,
     SPV_KHR_subgroup_rotate,
+    SPV_KHR_subgroup_uniform_control_flow,
     SPV_KHR_subgroup_vote,
+    SPV_KHR_terminate_invocation,
     SPV_KHR_uniform_group_instructions,
     SPV_KHR_untyped_pointers,
     SPV_KHR_variable_pointers,
@@ -433,7 +441,6 @@ pub const all_features = blk: {
         .llvm_name = null,
         .description = "Enable demote_to_helper_invocation capability",
         .dependencies = featureSet(&[_]Feature{
-            .SPV_EXT_demote_to_helper_invocation,
             .v1_6,
         }),
     };
@@ -441,7 +448,6 @@ pub const all_features = blk: {
         .llvm_name = null,
         .description = "Enable denorm_flush_to_zero capability",
         .dependencies = featureSet(&[_]Feature{
-            .SPV_KHR_float_controls,
             .v1_4,
         }),
     };
@@ -449,7 +455,6 @@ pub const all_features = blk: {
         .llvm_name = null,
         .description = "Enable denorm_preserve capability",
         .dependencies = featureSet(&[_]Feature{
-            .SPV_KHR_float_controls,
             .v1_4,
         }),
     };
@@ -475,7 +480,6 @@ pub const all_features = blk: {
         .llvm_name = null,
         .description = "Enable device_group capability",
         .dependencies = featureSet(&[_]Feature{
-            .SPV_KHR_device_group,
             .v1_3,
         }),
     };
@@ -483,7 +487,6 @@ pub const all_features = blk: {
         .llvm_name = null,
         .description = "Enable dot_product capability",
         .dependencies = featureSet(&[_]Feature{
-            .SPV_KHR_integer_dot_product,
             .v1_6,
         }),
     };
@@ -492,7 +495,6 @@ pub const all_features = blk: {
         .description = "Enable dot_product_input4x8bit capability",
         .dependencies = featureSet(&[_]Feature{
             .int8,
-            .SPV_KHR_integer_dot_product,
             .v1_6,
         }),
     };
@@ -500,7 +502,6 @@ pub const all_features = blk: {
         .llvm_name = null,
         .description = "Enable dot_product_input4x8bit_packed capability",
         .dependencies = featureSet(&[_]Feature{
-            .SPV_KHR_integer_dot_product,
             .v1_6,
         }),
     };
@@ -508,7 +509,6 @@ pub const all_features = blk: {
         .llvm_name = null,
         .description = "Enable dot_product_input_all capability",
         .dependencies = featureSet(&[_]Feature{
-            .SPV_KHR_integer_dot_product,
             .v1_6,
         }),
     };
@@ -516,7 +516,6 @@ pub const all_features = blk: {
         .llvm_name = null,
         .description = "Enable draw_parameters capability",
         .dependencies = featureSet(&[_]Feature{
-            .SPV_KHR_shader_draw_parameters,
             .v1_3,
         }),
     };
@@ -820,7 +819,6 @@ pub const all_features = blk: {
         .description = "Enable input_attachment_array_dynamic_indexing capability",
         .dependencies = featureSet(&[_]Feature{
             .input_attachment,
-            .SPV_EXT_descriptor_indexing,
             .v1_5,
         }),
     };
@@ -895,7 +893,6 @@ pub const all_features = blk: {
         .llvm_name = null,
         .description = "Enable multi_view capability",
         .dependencies = featureSet(&[_]Feature{
-            .SPV_KHR_multiview,
             .v1_3,
         }),
     };
@@ -986,7 +983,6 @@ pub const all_features = blk: {
         .llvm_name = null,
         .description = "Enable ray_tracing_opacity_micromap_khr capability",
         .dependencies = featureSet(&[_]Feature{
-            .SPV_EXT_opacity_micromap,
             .SPV_KHR_opacity_micromap,
         }),
     };
@@ -1002,7 +998,6 @@ pub const all_features = blk: {
         .description = "Enable ray_traversal_primitive_culling_khr capability",
         .dependencies = featureSet(&[_]Feature{
             .SPV_KHR_ray_query,
-            .SPV_KHR_ray_tracing,
         }),
     };
     result[@backingInt(Feature.replicated_composites_ext)] = .{
@@ -1016,7 +1011,6 @@ pub const all_features = blk: {
         .llvm_name = null,
         .description = "Enable rounding_mode_rte capability",
         .dependencies = featureSet(&[_]Feature{
-            .SPV_KHR_float_controls,
             .v1_4,
         }),
     };
@@ -1024,7 +1018,6 @@ pub const all_features = blk: {
         .llvm_name = null,
         .description = "Enable rounding_mode_rtz capability",
         .dependencies = featureSet(&[_]Feature{
-            .SPV_KHR_float_controls,
             .v1_4,
         }),
     };
@@ -1032,7 +1025,6 @@ pub const all_features = blk: {
         .llvm_name = null,
         .description = "Enable runtime_descriptor_array capability",
         .dependencies = featureSet(&[_]Feature{
-            .SPV_EXT_descriptor_indexing,
             .v1_5,
         }),
     };
@@ -1113,7 +1105,6 @@ pub const all_features = blk: {
         .llvm_name = null,
         .description = "Enable shader_non_uniform capability",
         .dependencies = featureSet(&[_]Feature{
-            .SPV_EXT_descriptor_indexing,
             .v1_5,
         }),
     };
@@ -1136,7 +1127,6 @@ pub const all_features = blk: {
         .llvm_name = null,
         .description = "Enable signed_zero_inf_nan_preserve capability",
         .dependencies = featureSet(&[_]Feature{
-            .SPV_KHR_float_controls,
             .v1_4,
         }),
     };
@@ -1160,7 +1150,9 @@ pub const all_features = blk: {
     result[@backingInt(Feature.SPV_EXT_cooperative_matrix_maintenance1)] = .{
         .llvm_name = null,
         .description = "Enable SPV_EXT_cooperative_matrix_maintenance1 extension",
-        .dependencies = featureSet(&[_]Feature{}),
+        .dependencies = featureSet(&[_]Feature{
+            .SPV_KHR_cooperative_matrix,
+        }),
     };
     result[@backingInt(Feature.SPV_EXT_demote_to_helper_invocation)] = .{
         .llvm_name = null,
@@ -1170,7 +1162,9 @@ pub const all_features = blk: {
     result[@backingInt(Feature.SPV_EXT_descriptor_heap)] = .{
         .llvm_name = null,
         .description = "Enable SPV_EXT_descriptor_heap extension",
-        .dependencies = featureSet(&[_]Feature{}),
+        .dependencies = featureSet(&[_]Feature{
+            .SPV_KHR_untyped_pointers,
+        }),
     };
     result[@backingInt(Feature.SPV_EXT_descriptor_indexing)] = .{
         .llvm_name = null,
@@ -1200,22 +1194,31 @@ pub const all_features = blk: {
     result[@backingInt(Feature.SPV_EXT_long_vector)] = .{
         .llvm_name = null,
         .description = "Enable SPV_EXT_long_vector extension",
-        .dependencies = featureSet(&[_]Feature{}),
+        .dependencies = featureSet(&[_]Feature{
+            .v1_3,
+        }),
     };
     result[@backingInt(Feature.SPV_EXT_mesh_shader)] = .{
         .llvm_name = null,
         .description = "Enable SPV_EXT_mesh_shader extension",
-        .dependencies = featureSet(&[_]Feature{}),
+        .dependencies = featureSet(&[_]Feature{
+            .v1_4,
+        }),
     };
     result[@backingInt(Feature.SPV_EXT_ocp_microscaling_types)] = .{
         .llvm_name = null,
         .description = "Enable SPV_EXT_ocp_microscaling_types extension",
-        .dependencies = featureSet(&[_]Feature{}),
+        .dependencies = featureSet(&[_]Feature{
+            .SPV_EXT_float8,
+        }),
     };
     result[@backingInt(Feature.SPV_EXT_opacity_micromap)] = .{
         .llvm_name = null,
         .description = "Enable SPV_EXT_opacity_micromap extension",
-        .dependencies = featureSet(&[_]Feature{}),
+        .dependencies = featureSet(&[_]Feature{
+            .SPV_KHR_ray_query,
+            .v1_4,
+        }),
     };
     result[@backingInt(Feature.SPV_EXT_optnone)] = .{
         .llvm_name = null,
@@ -1235,7 +1238,9 @@ pub const all_features = blk: {
     result[@backingInt(Feature.SPV_EXT_shader_atomic_float16_add)] = .{
         .llvm_name = null,
         .description = "Enable SPV_EXT_shader_atomic_float16_add extension",
-        .dependencies = featureSet(&[_]Feature{}),
+        .dependencies = featureSet(&[_]Feature{
+            .SPV_EXT_shader_atomic_float_add,
+        }),
     };
     result[@backingInt(Feature.SPV_EXT_shader_atomic_float_add)] = .{
         .llvm_name = null,
@@ -1255,7 +1260,9 @@ pub const all_features = blk: {
     result[@backingInt(Feature.SPV_EXT_shader_invocation_reorder)] = .{
         .llvm_name = null,
         .description = "Enable SPV_EXT_shader_invocation_reorder extension",
-        .dependencies = featureSet(&[_]Feature{}),
+        .dependencies = featureSet(&[_]Feature{
+            .SPV_KHR_ray_tracing,
+        }),
     };
     result[@backingInt(Feature.SPV_EXT_shader_stencil_export)] = .{
         .llvm_name = null,
@@ -1265,7 +1272,9 @@ pub const all_features = blk: {
     result[@backingInt(Feature.SPV_EXT_shader_subgroup_partitioned)] = .{
         .llvm_name = null,
         .description = "Enable SPV_EXT_shader_subgroup_partitioned extension",
-        .dependencies = featureSet(&[_]Feature{}),
+        .dependencies = featureSet(&[_]Feature{
+            .v1_3,
+        }),
     };
     result[@backingInt(Feature.SPV_EXT_shader_tile_image)] = .{
         .llvm_name = null,
@@ -1290,12 +1299,16 @@ pub const all_features = blk: {
     result[@backingInt(Feature.SPV_KHR_8bit_storage)] = .{
         .llvm_name = null,
         .description = "Enable SPV_KHR_8bit_storage extension",
-        .dependencies = featureSet(&[_]Feature{}),
+        .dependencies = featureSet(&[_]Feature{
+            .SPV_KHR_storage_buffer_storage_class,
+        }),
     };
     result[@backingInt(Feature.SPV_KHR_abort)] = .{
         .llvm_name = null,
         .description = "Enable SPV_KHR_abort extension",
-        .dependencies = featureSet(&[_]Feature{}),
+        .dependencies = featureSet(&[_]Feature{
+            .SPV_KHR_constant_data,
+        }),
     };
     result[@backingInt(Feature.SPV_KHR_bfloat16)] = .{
         .llvm_name = null,
@@ -1320,7 +1333,9 @@ pub const all_features = blk: {
     result[@backingInt(Feature.SPV_KHR_cooperative_matrix)] = .{
         .llvm_name = null,
         .description = "Enable SPV_KHR_cooperative_matrix extension",
-        .dependencies = featureSet(&[_]Feature{}),
+        .dependencies = featureSet(&[_]Feature{
+            .v1_3,
+        }),
     };
     result[@backingInt(Feature.SPV_KHR_device_group)] = .{
         .llvm_name = null,
@@ -1340,7 +1355,9 @@ pub const all_features = blk: {
     result[@backingInt(Feature.SPV_KHR_float_controls2)] = .{
         .llvm_name = null,
         .description = "Enable SPV_KHR_float_controls2 extension",
-        .dependencies = featureSet(&[_]Feature{}),
+        .dependencies = featureSet(&[_]Feature{
+            .v1_2,
+        }),
     };
     result[@backingInt(Feature.SPV_KHR_fma)] = .{
         .llvm_name = null,
@@ -1362,15 +1379,38 @@ pub const all_features = blk: {
         .description = "Enable SPV_KHR_integer_dot_product extension",
         .dependencies = featureSet(&[_]Feature{}),
     };
+    result[@backingInt(Feature.SPV_KHR_linkonce_odr)] = .{
+        .llvm_name = null,
+        .description = "Enable SPV_KHR_linkonce_odr extension",
+        .dependencies = featureSet(&[_]Feature{}),
+    };
+    result[@backingInt(Feature.SPV_KHR_maximal_reconvergence)] = .{
+        .llvm_name = null,
+        .description = "Enable SPV_KHR_maximal_reconvergence extension",
+        .dependencies = featureSet(&[_]Feature{}),
+    };
     result[@backingInt(Feature.SPV_KHR_multiview)] = .{
         .llvm_name = null,
         .description = "Enable SPV_KHR_multiview extension",
         .dependencies = featureSet(&[_]Feature{}),
     };
+    result[@backingInt(Feature.SPV_KHR_no_integer_wrap_decoration)] = .{
+        .llvm_name = null,
+        .description = "Enable SPV_KHR_no_integer_wrap_decoration extension",
+        .dependencies = featureSet(&[_]Feature{}),
+    };
+    result[@backingInt(Feature.SPV_KHR_non_semantic_info)] = .{
+        .llvm_name = null,
+        .description = "Enable SPV_KHR_non_semantic_info extension",
+        .dependencies = featureSet(&[_]Feature{}),
+    };
     result[@backingInt(Feature.SPV_KHR_opacity_micromap)] = .{
         .llvm_name = null,
         .description = "Enable SPV_KHR_opacity_micromap extension",
-        .dependencies = featureSet(&[_]Feature{}),
+        .dependencies = featureSet(&[_]Feature{
+            .SPV_KHR_ray_query,
+            .v1_4,
+        }),
     };
     result[@backingInt(Feature.SPV_KHR_post_depth_coverage)] = .{
         .llvm_name = null,
@@ -1380,12 +1420,17 @@ pub const all_features = blk: {
     result[@backingInt(Feature.SPV_KHR_quad_control)] = .{
         .llvm_name = null,
         .description = "Enable SPV_KHR_quad_control extension",
-        .dependencies = featureSet(&[_]Feature{}),
+        .dependencies = featureSet(&[_]Feature{
+            .SPV_KHR_maximal_reconvergence,
+            .v1_3,
+        }),
     };
     result[@backingInt(Feature.SPV_KHR_ray_cull_mask)] = .{
         .llvm_name = null,
         .description = "Enable SPV_KHR_ray_cull_mask extension",
-        .dependencies = featureSet(&[_]Feature{}),
+        .dependencies = featureSet(&[_]Feature{
+            .SPV_KHR_ray_tracing,
+        }),
     };
     result[@backingInt(Feature.SPV_KHR_ray_query)] = .{
         .llvm_name = null,
@@ -1395,12 +1440,23 @@ pub const all_features = blk: {
     result[@backingInt(Feature.SPV_KHR_ray_tracing)] = .{
         .llvm_name = null,
         .description = "Enable SPV_KHR_ray_tracing extension",
-        .dependencies = featureSet(&[_]Feature{}),
+        .dependencies = featureSet(&[_]Feature{
+            .v1_4,
+        }),
     };
     result[@backingInt(Feature.SPV_KHR_ray_tracing_position_fetch)] = .{
         .llvm_name = null,
         .description = "Enable SPV_KHR_ray_tracing_position_fetch extension",
-        .dependencies = featureSet(&[_]Feature{}),
+        .dependencies = featureSet(&[_]Feature{
+            .SPV_KHR_ray_tracing,
+        }),
+    };
+    result[@backingInt(Feature.SPV_KHR_relaxed_extended_instruction)] = .{
+        .llvm_name = null,
+        .description = "Enable SPV_KHR_relaxed_extended_instruction extension",
+        .dependencies = featureSet(&[_]Feature{
+            .SPV_KHR_non_semantic_info,
+        }),
     };
     result[@backingInt(Feature.SPV_KHR_shader_atomic_counter_ops)] = .{
         .llvm_name = null,
@@ -1422,14 +1478,33 @@ pub const all_features = blk: {
         .description = "Enable SPV_KHR_shader_draw_parameters extension",
         .dependencies = featureSet(&[_]Feature{}),
     };
+    result[@backingInt(Feature.SPV_KHR_storage_buffer_storage_class)] = .{
+        .llvm_name = null,
+        .description = "Enable SPV_KHR_storage_buffer_storage_class extension",
+        .dependencies = featureSet(&[_]Feature{}),
+    };
     result[@backingInt(Feature.SPV_KHR_subgroup_rotate)] = .{
         .llvm_name = null,
         .description = "Enable SPV_KHR_subgroup_rotate extension",
-        .dependencies = featureSet(&[_]Feature{}),
+        .dependencies = featureSet(&[_]Feature{
+            .v1_3,
+        }),
+    };
+    result[@backingInt(Feature.SPV_KHR_subgroup_uniform_control_flow)] = .{
+        .llvm_name = null,
+        .description = "Enable SPV_KHR_subgroup_uniform_control_flow extension",
+        .dependencies = featureSet(&[_]Feature{
+            .v1_3,
+        }),
     };
     result[@backingInt(Feature.SPV_KHR_subgroup_vote)] = .{
         .llvm_name = null,
         .description = "Enable SPV_KHR_subgroup_vote extension",
+        .dependencies = featureSet(&[_]Feature{}),
+    };
+    result[@backingInt(Feature.SPV_KHR_terminate_invocation)] = .{
+        .llvm_name = null,
+        .description = "Enable SPV_KHR_terminate_invocation extension",
         .dependencies = featureSet(&[_]Feature{}),
     };
     result[@backingInt(Feature.SPV_KHR_uniform_group_instructions)] = .{
@@ -1445,17 +1520,23 @@ pub const all_features = blk: {
     result[@backingInt(Feature.SPV_KHR_variable_pointers)] = .{
         .llvm_name = null,
         .description = "Enable SPV_KHR_variable_pointers extension",
-        .dependencies = featureSet(&[_]Feature{}),
+        .dependencies = featureSet(&[_]Feature{
+            .SPV_KHR_storage_buffer_storage_class,
+        }),
     };
     result[@backingInt(Feature.SPV_KHR_vulkan_memory_model)] = .{
         .llvm_name = null,
         .description = "Enable SPV_KHR_vulkan_memory_model extension",
-        .dependencies = featureSet(&[_]Feature{}),
+        .dependencies = featureSet(&[_]Feature{
+            .v1_3,
+        }),
     };
     result[@backingInt(Feature.SPV_KHR_workgroup_memory_explicit_layout)] = .{
         .llvm_name = null,
         .description = "Enable SPV_KHR_workgroup_memory_explicit_layout extension",
-        .dependencies = featureSet(&[_]Feature{}),
+        .dependencies = featureSet(&[_]Feature{
+            .v1_4,
+        }),
     };
     result[@backingInt(Feature.stencil_export_ext)] = .{
         .llvm_name = null,
@@ -1468,7 +1549,6 @@ pub const all_features = blk: {
         .llvm_name = null,
         .description = "Enable storage_buffer16bit_access capability",
         .dependencies = featureSet(&[_]Feature{
-            .SPV_KHR_16bit_storage,
             .v1_3,
         }),
     };
@@ -1476,7 +1556,6 @@ pub const all_features = blk: {
         .llvm_name = null,
         .description = "Enable storage_buffer8bit_access capability",
         .dependencies = featureSet(&[_]Feature{
-            .SPV_KHR_8bit_storage,
             .v1_5,
         }),
     };
@@ -1528,7 +1607,6 @@ pub const all_features = blk: {
         .llvm_name = null,
         .description = "Enable storage_input_output16 capability",
         .dependencies = featureSet(&[_]Feature{
-            .SPV_KHR_16bit_storage,
             .v1_3,
         }),
     };
@@ -1536,7 +1614,6 @@ pub const all_features = blk: {
         .llvm_name = null,
         .description = "Enable storage_push_constant16 capability",
         .dependencies = featureSet(&[_]Feature{
-            .SPV_KHR_16bit_storage,
             .v1_3,
         }),
     };
@@ -1544,7 +1621,6 @@ pub const all_features = blk: {
         .llvm_name = null,
         .description = "Enable storage_push_constant8 capability",
         .dependencies = featureSet(&[_]Feature{
-            .SPV_KHR_8bit_storage,
             .v1_5,
         }),
     };
@@ -1553,7 +1629,6 @@ pub const all_features = blk: {
         .description = "Enable storage_texel_buffer_array_dynamic_indexing capability",
         .dependencies = featureSet(&[_]Feature{
             .image_buffer,
-            .SPV_EXT_descriptor_indexing,
             .v1_5,
         }),
     };
@@ -1663,7 +1738,6 @@ pub const all_features = blk: {
         .description = "Enable uniform_texel_buffer_array_dynamic_indexing capability",
         .dependencies = featureSet(&[_]Feature{
             .sampled_buffer,
-            .SPV_EXT_descriptor_indexing,
             .v1_5,
         }),
     };
@@ -1698,6 +1772,12 @@ pub const all_features = blk: {
         .llvm_name = null,
         .description = "Enable v1_3 extension",
         .dependencies = featureSet(&[_]Feature{
+            .SPV_KHR_16bit_storage,
+            .SPV_KHR_device_group,
+            .SPV_KHR_multiview,
+            .SPV_KHR_shader_draw_parameters,
+            .SPV_KHR_storage_buffer_storage_class,
+            .SPV_KHR_variable_pointers,
             .v1_2,
         }),
     };
@@ -1705,6 +1785,8 @@ pub const all_features = blk: {
         .llvm_name = null,
         .description = "Enable v1_4 extension",
         .dependencies = featureSet(&[_]Feature{
+            .SPV_KHR_float_controls,
+            .SPV_KHR_no_integer_wrap_decoration,
             .v1_3,
         }),
     };
@@ -1712,6 +1794,9 @@ pub const all_features = blk: {
         .llvm_name = null,
         .description = "Enable v1_5 extension",
         .dependencies = featureSet(&[_]Feature{
+            .SPV_EXT_descriptor_indexing,
+            .SPV_KHR_8bit_storage,
+            .SPV_KHR_vulkan_memory_model,
             .v1_4,
         }),
     };
@@ -1719,6 +1804,8 @@ pub const all_features = blk: {
         .llvm_name = null,
         .description = "Enable v1_6 extension",
         .dependencies = featureSet(&[_]Feature{
+            .SPV_KHR_integer_dot_product,
+            .SPV_KHR_terminate_invocation,
             .v1_5,
         }),
     };
@@ -1733,7 +1820,6 @@ pub const all_features = blk: {
         .llvm_name = null,
         .description = "Enable variable_pointers_storage_buffer capability",
         .dependencies = featureSet(&[_]Feature{
-            .SPV_KHR_variable_pointers,
             .v1_3,
         }),
     };
@@ -1746,7 +1832,6 @@ pub const all_features = blk: {
         .llvm_name = null,
         .description = "Enable vulkan_memory_model capability",
         .dependencies = featureSet(&[_]Feature{
-            .SPV_KHR_vulkan_memory_model,
             .v1_5,
         }),
     };
@@ -1754,7 +1839,6 @@ pub const all_features = blk: {
         .llvm_name = null,
         .description = "Enable vulkan_memory_model_device_scope capability",
         .dependencies = featureSet(&[_]Feature{
-            .SPV_KHR_vulkan_memory_model,
             .v1_5,
         }),
     };
@@ -1810,9 +1894,7 @@ pub const cpu = struct {
     pub const opengl_v4_6: CpuModel = .{
         .name = "opengl_v4_6",
         .llvm_name = null,
-        .features = featureSet(&[_]Feature{
-            .v1_4,
-        }),
+        .features = featureSet(&[_]Feature{}),
     };
     pub const v1_0: CpuModel = .{
         .name = "v1_0",

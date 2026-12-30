@@ -330,7 +330,7 @@ pub const Header = extern struct {
     pub fn setPath(w: *Header, prefix: []const u8, sub_path: []const u8) error{NameTooLong}!void {
         const max_prefix = w.prefix.len;
         const max_name = w.name.len;
-        const sep = std.fs.path.sep_posix;
+        const sep = Io.Dir.path.sep_posix;
 
         if (prefix.len + sub_path.len > max_name + max_prefix or prefix.len > max_prefix)
             return error.NameTooLong;
@@ -470,8 +470,8 @@ test "write files" {
         .{ .path = repeatString(11, "e123456789"), .content = "e" },
     };
 
-    var file_name_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    var link_name_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var file_name_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+    var link_name_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
 
     // with root
     {

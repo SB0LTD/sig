@@ -1207,7 +1207,6 @@ const bit_field_1 = BitFieldOfEnums{
 };
 
 test "bit field access with enum fields" {
-    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     var data = bit_field_1;
@@ -1299,8 +1298,6 @@ test "switch on an extern enum with negative value" {
 }
 
 test "switch on an enum with small signed tag type" {
-    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-
     const E = enum(i3) {
         y = -2,
         z = -1,
@@ -1343,8 +1340,6 @@ test "enum tag from a local variable" {
 }
 
 test "auto-numbered enum with signed tag type" {
-    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-
     const E = enum(i32) { a, b };
 
     try expect(@as(i32, 0) == @backingInt(E.a));

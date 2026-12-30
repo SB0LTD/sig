@@ -5,7 +5,7 @@
 
 const E = enum(i32) { neg = -1, pos = 1 };
 
-export fn intSwitch() void {
+export fn intSwitch() callconv(.{ .spirv_kernel = .{ .x = 1, .y = 1, .z = 1 } }) void {
     var x: i32 = -1;
     _ = &x;
     var y: i32 = switch (x) {
@@ -15,7 +15,7 @@ export fn intSwitch() void {
     _ = &y;
 }
 
-export fn intLoopSwitch() void {
+export fn intLoopSwitch() callconv(.{ .spirv_kernel = .{ .x = 1, .y = 1, .z = 1 } }) void {
     var x: i32 = -1;
     _ = &x;
     blk: switch (x) {
@@ -24,7 +24,7 @@ export fn intLoopSwitch() void {
     }
 }
 
-export fn enumSwitch() void {
+export fn enumSwitch() callconv(.{ .spirv_kernel = .{ .x = 1, .y = 1, .z = 1 } }) void {
     var e: E = .neg;
     _ = &e;
     var y: i32 = switch (e) {
@@ -34,7 +34,7 @@ export fn enumSwitch() void {
     _ = &y;
 }
 
-export fn enumLoopSwitch() void {
+export fn enumLoopSwitch() callconv(.{ .spirv_kernel = .{ .x = 1, .y = 1, .z = 1 } }) void {
     var e: E = .neg;
     _ = &e;
     blk: switch (e) {
@@ -44,18 +44,18 @@ export fn enumLoopSwitch() void {
 }
 #}
 
-#sig build-obj {
+#sig build-exe {
 --name test
--target spirv64-opencl -fno-llvm
+-target spirv64-opencl -ofmt=spirv -fno-llvm
 -Mroot=test.sig
 #}
 #update
-#check errors
+#check spirv-val "opencl2.1"
 
-#sig build-obj {
+#sig build-exe {
 --name test
--target spirv64-vulkan -fno-llvm
+-target spirv64-vulkan -ofmt=spirv -fno-llvm
 -Mroot=test.sig
 #}
 #update
-#check errors
+#check spirv-val "vulkan1.0"

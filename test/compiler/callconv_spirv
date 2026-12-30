@@ -1,7 +1,7 @@
 #require no-matrix
-#sig build-obj {
+#sig build-exe {
 --name test
--target spirv32-vulkan -mcpu vulkan_v1_2+mesh_shading_ext -fno-llvm
+-target spirv32-vulkan -mcpu vulkan_v1_2+mesh_shading_ext -ofmt=spirv -fno-llvm
 -Mroot=test.sig
 #}
 
@@ -24,4 +24,4 @@ export fn mesh() callconv(.{ .spirv_mesh = .{
 }
 #}
 #update
-#check errors
+#check spirv-val "vulkan1.2"

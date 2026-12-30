@@ -165,7 +165,6 @@ fn warnMsg(p: *Parse, msg: Ast.Error) Error!void {
         .expected_token,
         .expected_block,
         .expected_block_or_assignment,
-        .expected_block_or_expr,
         .expected_block_or_field,
         .expected_expr,
         .expected_expr_or_assignment,
@@ -951,16 +950,9 @@ fn expectContainerField(p: *Parse) !Node.Index {
 }
 
 fn expectStatement(p: *Parse, is_block_level: bool) Error!Node.Index {
-    if (p.eatToken(.keyword_comptime)) |comptime_token| {
-        const opt_block_expr = try p.parseBlockExpr();
-        if (opt_block_expr) |block_expr| {
-            return p.addNode(.{
-                .tag = .@"comptime",
-                .main_token = comptime_token,
-                .data = .{ .node = block_expr },
-            });
-        }
+    if (try p.parseNestingStatement()) |statement| return statement;
 
+    if (p.eatToken(.keyword_comptime)) |comptime_token| {
         if (is_block_level) {
             return p.expectVarAssignStatement(comptime_token);
         } else {
@@ -979,33 +971,16 @@ fn expectStatement(p: *Parse, is_block_level: bool) Error!Node.Index {
     }
 
     switch (p.tokenTag(p.tok_i)) {
-        .keyword_nosuspend => {
-            return p.addNode(.{
-                .tag = .@"nosuspend",
-                .main_token = p.nextToken(),
-                .data = .{ .node = try p.expectBlockExprStatement() },
-            });
-        },
-        .keyword_suspend => {
-            const token = p.nextToken();
-            const block_expr = try p.expectBlockExprStatement();
-            return p.addNode(.{
-                .tag = .@"suspend",
-                .main_token = token,
-                .data = .{ .node = block_expr },
-            });
-        },
         .keyword_defer => if (is_block_level) return p.addNode(.{
             .tag = .@"defer",
             .main_token = p.nextToken(),
-            .data = .{ .node = try p.expectBlockExprStatement() },
+            .data = .{ .node = try p.expectStatement(false) },
         }),
         .keyword_errdefer => if (is_block_level) return p.addNode(.{
             .tag = .@"errdefer",
             .main_token = p.nextToken(),
-            .data = .{ .node = try p.expectBlockExprStatement() },
+            .data = .{ .node = try p.expectStatement(false) },
         }),
-        .keyword_if => return p.expectIfStatement(),
         .keyword_enum, .keyword_struct, .keyword_union => {
             const identifier = p.tok_i + 1;
             if (try p.parseCStyleContainer()) {
@@ -1020,8 +995,6 @@ fn expectStatement(p: *Parse, is_block_level: bool) Error!Node.Index {
         else => {},
     }
 
-    if (try p.parseLabeledStatement()) |labeled_statement| return labeled_statement;
-
     if (is_block_level) {
         return p.expectVarAssignStatement(null);
     } else {
@@ -1029,6 +1002,69 @@ fn expectStatement(p: *Parse, is_block_level: bool) Error!Node.Index {
         try p.expectSemicolon(.expected_semi_after_stmt, true);
         return assign;
     }
+}
+
+fn parseNestingStatement(p: *Parse) Error!?Node.Index {
+    switch (p.tokenTag(p.tok_i)) {
+        .keyword_nosuspend => {
+            return try p.addNode(.{
+                .tag = .@"nosuspend",
+                .main_token = p.nextToken(),
+                .data = .{ .node = try p.expectStatement(false) },
+            });
+        },
+        .keyword_suspend => {
+            return try p.addNode(.{
+                .tag = .@"suspend",
+                .main_token = p.nextToken(),
+                .data = .{ .node = try p.expectStatement(false) },
+            });
+        },
+        else => {},
+    }
+
+    if (p.eatToken(.keyword_comptime)) |comptime_token| {
+        if (try p.parseIfForWhileBlockSwitchStatement()) |statement| {
+            return try p.addNode(.{
+                .tag = .@"comptime",
+                .main_token = comptime_token,
+                .data = .{ .node = statement },
+            });
+        } else {
+            p.tok_i -= 1; // Un-eat the comptime token
+            return null;
+        }
+    } else {
+        return try p.parseIfForWhileBlockSwitchStatement();
+    }
+}
+
+fn parseIfForWhileBlockSwitchStatement(p: *Parse) Error!?Node.Index {
+    if (p.tokenTag(p.tok_i) == .keyword_if) return try p.expectIfStatement();
+
+    const opt_label_token = p.parseBlockLabel();
+
+    if (try p.parseBlock()) |block| return block;
+    if (try p.parseLoopStatement()) |loop_stmt| return loop_stmt;
+    if (try p.parseSwitchExpr(opt_label_token != null)) |switch_expr| return switch_expr;
+
+    const label_token = opt_label_token orelse return null;
+
+    const after_colon = p.tok_i;
+    // Don't bother trying to give a better error message if recovery is disabled.
+    // This avoids a possible stack overflow in e.g. parseTypeExpr() when fuzzing.
+    if (p.recover) {
+        if (try p.parseTypeExpr()) |_| {
+            const a = try p.parseByteAlign();
+            const b = try p.parseAddrSpace();
+            const c = try p.parseLinkSection();
+            const d = if (p.eatToken(.equal) == null) null else try p.expectExpr();
+            if (a != null or b != null or c != null or d != null) {
+                return p.failMsg(.{ .tag = .expected_var_const, .token = label_token });
+            }
+        }
+    }
+    return p.failMsg(.{ .tag = .expected_labelable, .token = after_colon });
 }
 
 fn expectVarAssignStatement(p: *Parse, comptime_token: ?TokenIndex) !Node.Index {
@@ -1144,9 +1180,9 @@ fn expectVarAssignStatement(p: *Parse, comptime_token: ?TokenIndex) !Node.Index 
 /// If a parse error occurs, reports an error, but then finds the next statement
 /// and returns that one instead. If a parse error occurs but there is no following
 /// statement, returns null.
-fn expectStatementRecoverable(p: *Parse) Error!?Node.Index {
+fn expectBlockStatementRecoverable(p: *Parse) Error!?Node.Index {
     while (true) {
-        return p.expectStatement(true) catch |err| switch (err) {
+        const statement = p.expectStatement(true) catch |err| switch (err) {
             error.OutOfMemory => |e| return e,
             error.ParseError => {
                 p.findNextStmt(); // Try to skip to the next statement.
@@ -1157,6 +1193,13 @@ fn expectStatementRecoverable(p: *Parse) Error!?Node.Index {
                 }
             },
         };
+        // Handle now redundant semicolon after some statements, allowing
+        // for automated upgrade through parsing -> sig fmt.
+        // TODO remove this hack after Sig 0.18.0
+        if (p.recover) {
+            _ = p.eatToken(.semicolon);
+        }
+        return statement;
     }
 }
 
@@ -1167,16 +1210,16 @@ fn expectIfStatement(p: *Parse) !Node.Index {
     _ = try p.expectToken(.r_paren);
     _ = try p.parsePtrPayload();
 
-    // TODO propose to change the syntax so that semicolons are always required
-    // inside if statements, even if there is an `else`.
     var else_required = false;
     const then_expr = blk: {
-        const block_expr = try p.parseBlockExpr();
-        if (block_expr) |block| break :blk block;
+        if (try p.parseNestingStatement()) |statement| break :blk statement;
         const assign_expr = try p.parseAssignExpr() orelse {
             return p.fail(.expected_block_or_assignment);
         };
         if (p.eatToken(.semicolon)) |_| {
+            if (p.tokenTag(p.tok_i) == .keyword_else) {
+                return p.fail(.dangling_else);
+            }
             return p.addNode(.{
                 .tag = .if_simple,
                 .main_token = if_token,
@@ -1203,7 +1246,7 @@ fn expectIfStatement(p: *Parse) !Node.Index {
         });
     };
     _ = try p.parsePayload();
-    const else_expr = try p.expectStatement(false);
+    const else_expr = try p.expectElseStatement();
     return p.addNode(.{
         .tag = .@"if",
         .main_token = if_token,
@@ -1217,30 +1260,26 @@ fn expectIfStatement(p: *Parse) !Node.Index {
     });
 }
 
-fn parseLabeledStatement(p: *Parse) !?Node.Index {
-    const opt_label_token = p.parseBlockLabel();
-
-    if (try p.parseBlock()) |block| return block;
-    if (try p.parseLoopStatement()) |loop_stmt| return loop_stmt;
-    if (try p.parseSwitchExpr(opt_label_token != null)) |switch_expr| return switch_expr;
-
-    const label_token = opt_label_token orelse return null;
-
-    const after_colon = p.tok_i;
-    // Don't bother trying to give a better error message if recovery is disabled.
-    // This avoids a possible stack overflow in e.g. parseTypeExpr() when fuzzing.
-    if (p.recover) {
-        if (try p.parseTypeExpr()) |_| {
-            const a = try p.parseByteAlign();
-            const b = try p.parseAddrSpace();
-            const c = try p.parseLinkSection();
-            const d = if (p.eatToken(.equal) == null) null else try p.expectExpr();
-            if (a != null or b != null or c != null or d != null) {
-                return p.failMsg(.{ .tag = .expected_var_const, .token = label_token });
-            }
+fn expectElseStatement(p: *Parse) !Node.Index {
+    if (try p.parseNestingStatement()) |statement| return statement;
+    const comptime_token = p.eatToken(.keyword_comptime);
+    const assign = try p.expectAssignExpr();
+    if (p.tokenTag(p.tok_i) != .keyword_else) {
+        try p.expectSemicolon(.expected_semi_after_stmt, true);
+        if (p.tokenTag(p.tok_i) == .keyword_else) {
+            return p.fail(.dangling_else);
         }
     }
-    return p.failMsg(.{ .tag = .expected_labelable, .token = after_colon });
+    if (p.nodeTag(assign) != .assign_destructure) {
+        if (comptime_token) |token| {
+            return p.addNode(.{
+                .tag = .@"comptime",
+                .main_token = token,
+                .data = .{ .node = assign },
+            });
+        }
+    }
+    return assign;
 }
 
 fn parseLoopStatement(p: *Parse) !?Node.Index {
@@ -1265,12 +1304,14 @@ fn parseForStatement(p: *Parse) !?Node.Index {
     var else_required = false;
     var seen_semicolon = false;
     const then_expr = blk: {
-        const block_expr = try p.parseBlockExpr();
-        if (block_expr) |block| break :blk block;
+        if (try p.parseNestingStatement()) |statement| break :blk statement;
         const assign_expr = try p.parseAssignExpr() orelse {
             return p.fail(.expected_block_or_assignment);
         };
         if (p.eatToken(.semicolon)) |_| {
+            if (p.tokenTag(p.tok_i) == .keyword_else) {
+                return p.fail(.dangling_else);
+            }
             seen_semicolon = true;
             break :blk assign_expr;
         }
@@ -1280,7 +1321,7 @@ fn parseForStatement(p: *Parse) !?Node.Index {
     var has_else = false;
     if (!seen_semicolon and p.eatToken(.keyword_else) != null) {
         try p.scratch.append(p.gpa, then_expr);
-        const else_stmt = try p.expectStatement(false);
+        const else_stmt = try p.expectElseStatement();
         try p.scratch.append(p.gpa, else_stmt);
         has_else = true;
     } else if (inputs == 1) {
@@ -1315,16 +1356,16 @@ fn parseWhileStatement(p: *Parse) !?Node.Index {
     _ = try p.parsePtrPayload();
     const cont_expr = try p.parseWhileContinueExpr();
 
-    // TODO propose to change the syntax so that semicolons are always required
-    // inside while statements, even if there is an `else`.
     var else_required = false;
     const then_expr = blk: {
-        const block_expr = try p.parseBlockExpr();
-        if (block_expr) |block| break :blk block;
+        if (try p.parseNestingStatement()) |statement| break :blk statement;
         const assign_expr = try p.parseAssignExpr() orelse {
             return p.fail(.expected_block_or_assignment);
         };
         if (p.eatToken(.semicolon)) |_| {
+            if (p.tokenTag(p.tok_i) == .keyword_else) {
+                return p.fail(.dangling_else);
+            }
             if (cont_expr == null) {
                 return try p.addNode(.{
                     .tag = .while_simple,
@@ -1379,7 +1420,7 @@ fn parseWhileStatement(p: *Parse) !?Node.Index {
         }
     };
     _ = try p.parsePayload();
-    const else_expr = try p.expectStatement(false);
+    const else_expr = try p.expectElseStatement();
     return try p.addNode(.{
         .tag = .@"while",
         .main_token = while_token,
@@ -1392,21 +1433,6 @@ fn parseWhileStatement(p: *Parse) !?Node.Index {
             }),
         } },
     });
-}
-
-fn parseBlockExprStatement(p: *Parse) !?Node.Index {
-    const block_expr = try p.parseBlockExpr();
-    if (block_expr) |expr| return expr;
-    const assign_expr = try p.parseAssignExpr();
-    if (assign_expr) |expr| {
-        try p.expectSemicolon(.expected_semi_after_stmt, true);
-        return expr;
-    }
-    return null;
-}
-
-fn expectBlockExprStatement(p: *Parse) !Node.Index {
-    return try p.parseBlockExprStatement() orelse return p.fail(.expected_block_or_expr);
 }
 
 fn parseBlockExpr(p: *Parse) Error!?Node.Index {
@@ -2302,7 +2328,7 @@ fn parseBlock(p: *Parse) !?Node.Index {
     defer p.scratch.shrinkRetainingCapacity(scratch_top);
     while (true) {
         if (p.tokenTag(p.tok_i) == .r_brace) break;
-        const statement = try p.expectStatementRecoverable() orelse break;
+        const statement = try p.expectBlockStatementRecoverable() orelse break;
         try p.scratch.append(p.gpa, statement);
     }
     _ = try p.expectToken(.r_brace);

@@ -200,26 +200,25 @@ fn strndup(str: [*]const c_char, n: usize) callconv(.c) ?[*:0]c_char {
     return @ptrCast(d);
 }
 
-fn strtok_r(noalias maybe_str: ?[*:0]c_char, noalias values: [*:0]const c_char, noalias state: *?[*:0]c_char) callconv(.c) ?[*:0]c_char {
-    const str = if (maybe_str) |str|
-        str
-    else if (state.*) |state_str|
-        state_str
-    else
+fn strtok_r(
+    noalias optional_string: ?[*:0]c_char,
+    noalias values: [*:0]const c_char,
+    noalias iterator: *?[*:0]c_char,
+) callconv(.c) ?[*:0]c_char {
+    const start = if (optional_string) |s| s else if (iterator.*) |s| s else return null;
+    const end = start + strspn(start, values);
+    if (end[0] == 0) {
+        iterator.* = null;
         return null;
-
-    const str_bytes = std.mem.span(@as([*:0]u8, @ptrCast(str)));
-    const values_bytes = std.mem.span(@as([*:0]const u8, @ptrCast(values)));
-    const tok_start = std.mem.findNone(u8, str_bytes, values_bytes) orelse return null;
-
-    if (std.mem.findAnyPos(u8, str_bytes, tok_start, values_bytes)) |tok_end| {
-        str[tok_end] = 0;
-        state.* = str[tok_end + 1 ..];
-    } else {
-        state.* = str[str_bytes.len..];
     }
-
-    return str[tok_start..];
+    const it = end + std.c.strcspn(end, values);
+    if (it[0] != 0) {
+        it[0] = 0;
+        iterator.* = it + 1;
+    } else {
+        iterator.* = null;
+    }
+    return end;
 }
 
 fn stpcpy(noalias dst: [*]c_char, noalias src: [*:0]const c_char) callconv(.c) [*]c_char {
@@ -256,21 +255,16 @@ fn memmem(haystack: *const anyopaque, haystack_len: usize, needle: *const anyopa
     return @constCast(haystack_bytes[std.mem.find(u8, haystack_bytes[0..haystack_len], needle_bytes[0..needle_len]) orelse return null ..]);
 }
 
-fn strsep(maybe_str: *?[*:0]c_char, values: [*:0]const c_char) callconv(.c) ?[*]c_char {
-    if (maybe_str.*) |str| {
-        const values_bytes = std.mem.span(@as([*:0]const u8, @ptrCast(values)));
-        const str_bytes = std.mem.span(@as([*:0]u8, @ptrCast(str)));
-        const found = std.mem.findAny(u8, str_bytes, values_bytes) orelse {
-            maybe_str.* = null;
-            return str;
-        };
-
-        str[found] = 0;
-        maybe_str.* = str[found + 1 ..];
-        return str;
+fn strsep(string_pointer: *?[*:0]c_char, values: [*:0]const c_char) callconv(.c) ?[*]c_char {
+    const string = string_pointer.* orelse return null;
+    const span = std.c.strcspn(string, values);
+    if (string[span] == 0) {
+        string_pointer.* = null;
+        return string;
     }
-
-    return null;
+    string[span] = 0;
+    string_pointer.* = string + span + 1;
+    return string;
 }
 
 fn strlcat(dst: [*:0]c_char, src: [*:0]const c_char, dst_total_len: usize) callconv(.c) usize {
@@ -317,7 +311,10 @@ fn strchrnul(char_string: [*:0]const c_char, signed_large_char: c_int) callconv(
 }
 
 fn strcasestr(haystack: [*:0]const c_char, needle: [*:0]const c_char) callconv(.c) ?[*:0]c_char {
-    return @constCast(haystack[std.ascii.findIgnoreCase(std.mem.span(@as([*:0]const u8, @ptrCast(haystack))), std.mem.span(@as([*:0]const u8, @ptrCast(needle)))) orelse return null ..]);
+    return @constCast(haystack[std.ascii.findIgnoreCase(
+        std.mem.span(@as([*:0]const u8, @ptrCast(haystack))),
+        std.mem.span(@as([*:0]const u8, @ptrCast(needle))),
+    ) orelse return null ..]);
 }
 
 fn mempcpy(noalias dst: *anyopaque, noalias src: *const anyopaque, len: usize) callconv(.c) *anyopaque {

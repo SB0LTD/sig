@@ -6,7 +6,7 @@ never writes to master and never starts a release.
 
 | File | What it does |
 |---|---|
-| `fetch_upstream.sh` | Asks Codeberg for upstream's newest commit and gets it with its history from GitHub |
+| `fetch_upstream.sh` | Asks Codeberg for upstream's newest commits and gets the newest one that GitHub has, with its history, from there |
 | `review_branch.sh` | Goes on with the review branch, or starts again from master when master is as far |
 | `integrate.py` | Merges the waiting commits, in Sig's names |
 | `manifest.json` | The last upstream commit that is in this tree |

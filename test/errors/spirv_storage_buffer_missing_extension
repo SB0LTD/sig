@@ -1,0 +1,19 @@
+#write test.sig {
+comptime {
+    _ = *addrspace(.storage_buffer) u32;
+}
+comptime {
+    _ = @Pointer(.one, .{ .@"addrspace" = .storage_buffer }, u32, null);
+}
+#}
+
+#sig build-obj {
+--name test -fno-emit-bin
+-target spirv32-vulkan -mcpu vulkan_v1_0 -fno-llvm
+-Mroot=test.sig
+#}
+#update
+#check errors {
+test.sig:2:21: error: address space "storage_buffer" is not supported on "spirv"
+test.sig:5:25: error: address space "storage_buffer" is not supported on "spirv"
+#}

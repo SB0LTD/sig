@@ -3551,6 +3551,20 @@ test cutScalarLast {
     try testing.expectEqualStrings(" d", after);
 }
 
+/// Returns slice of `haystack` before and after first occurence of any element
+/// of `values`, or `null` if not found.
+pub fn cutAny(comptime T: type, haystack: []const T, values: []const T) ?struct { []const T, []const T } {
+    const index = findAny(T, haystack, values) orelse return null;
+    return .{ haystack[0..index], haystack[index + 1 ..] };
+}
+
+test cutAny {
+    try testing.expectEqual(null, cutAny(u8, "a b c", "B"));
+    const before, const after = cutAny(u8, "a b c", "Bb") orelse return error.TestFailed;
+    try testing.expectEqualStrings("a ", before);
+    try testing.expectEqualStrings(" c", after);
+}
+
 /// Delimiter type for tokenization and splitting operations.
 pub const DelimiterType = enum { sequence, any, scalar };
 

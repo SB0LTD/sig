@@ -45,7 +45,7 @@ pub fn addTarget(libc: *const Libc, target: std.Build.ResolvedTarget) void {
     } else false;
     if (!want_debug) return;
 
-    const triple_txt = target.query.sigTriple(libc.b.allocator) catch @panic("OOM");
+    const triple_txt = libc.b.allocator.print("{f}", .{std.fmt.alt(&target.query, .printZigTriple)}) catch @panic("OOM");
 
     if (libc.options.test_target_filters.len > 0) {
         for (libc.options.test_target_filters) |filter| {

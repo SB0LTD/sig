@@ -719,10 +719,12 @@ pub fn run(f: *Fetch) RunError!void {
             .unavailable => unreachable,
         }
 
-        runResourceFromGlobalCache(f, expected_hash, &resource_buffer) catch |err| switch (err) {
+        if (runResourceFromGlobalCache(f, expected_hash, &resource_buffer)) |_| {
+            return;
+        } else |err| switch (err) {
             else => |e| return e,
             error.FileNotFound => {},
-        };
+        }
     } else if (job_queue.read_only) {
         try eb.addRootErrorMessage(.{
             .msg = try eb.addString("dependency is missing hash field"),
@@ -762,7 +764,10 @@ fn runResourceFromGlobalCache(
         var resource: Resource = .{ .file = file.reader(io, resource_buffer) };
         return f.runResource(cached_tarball_sub_path, &resource, expected_hash, true);
     } else |err| switch (err) {
-        error.FileNotFound => log.debug("FileNotFound: {f}", .{cached_tarball_path}),
+        error.FileNotFound => |e| {
+            log.debug("FileNotFound: {f}", .{cached_tarball_path});
+            return e;
+        },
         error.Canceled => |e| return e,
         else => |e| {
             try eb.addRootErrorMessage(.{

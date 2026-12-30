@@ -3,6 +3,103 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Token = std.sig.Token;
 
+test "zig fmt: migrate remove semicolons" {
+    try testTransform(
+        \\test {
+        \\    if (true) if (true) {
+        \\        f();
+        \\    };
+        \\    if (true) if (true) {
+        \\        f();
+        \\    } else {
+        \\        f();
+        \\    };
+        \\    if (true) if (true)
+        \\        if (true) f() else f()
+        \\    else {
+        \\        f();
+        \\    };
+        \\    if (true) return if (true) {
+        \\        f();
+        \\    } else {
+        \\        f();
+        \\    };
+        \\    const x = if (true) {
+        \\        f();
+        \\    } else {
+        \\        f();
+        \\    };
+        \\    x = if (true) {
+        \\        f();
+        \\    } else {
+        \\        f();
+        \\    };
+        \\    comptime if (true) {
+        \\        f();
+        \\    };
+        \\    defer if (true) {
+        \\        f();
+        \\    };
+        \\    errdefer if (true) {
+        \\        f();
+        \\    };
+        \\    suspend if (true) {
+        \\        f();
+        \\    };
+        \\    nosuspend if (true) {
+        \\        f();
+        \\    };
+        \\}
+    ,
+        \\test {
+        \\    if (true) if (true) {
+        \\        f();
+        \\    }
+        \\    if (true) if (true) {
+        \\        f();
+        \\    } else {
+        \\        f();
+        \\    }
+        \\    if (true) if (true)
+        \\        if (true) f() else f()
+        \\    else {
+        \\        f();
+        \\    }
+        \\    if (true) return if (true) {
+        \\        f();
+        \\    } else {
+        \\        f();
+        \\    };
+        \\    const x = if (true) {
+        \\        f();
+        \\    } else {
+        \\        f();
+        \\    };
+        \\    x = if (true) {
+        \\        f();
+        \\    } else {
+        \\        f();
+        \\    };
+        \\    comptime if (true) {
+        \\        f();
+        \\    }
+        \\    defer if (true) {
+        \\        f();
+        \\    }
+        \\    errdefer if (true) {
+        \\        f();
+        \\    }
+        \\    suspend if (true) {
+        \\        f();
+        \\    }
+        \\    nosuspend if (true) {
+        \\        f();
+        \\    }
+        \\}
+        \\
+    );
+}
+
 test "zig fmt: remove extra whitespace at start and end of file with comment between" {
     try testTransform(
         \\
@@ -3681,7 +3778,7 @@ test "zig fmt: for if" {
         \\
         \\    for (a) |x| if (x) {
         \\        f(x);
-        \\    };
+        \\    }
         \\
         \\    for (a) |x|
         \\        if (x)
@@ -3690,7 +3787,7 @@ test "zig fmt: for if" {
         \\    for (a) |x|
         \\        if (x) {
         \\            f(x);
-        \\        };
+        \\        }
         \\}
         \\
     );
@@ -3706,7 +3803,7 @@ test "zig fmt: if for" {
         \\
         \\    if (a) for (x) |x| {
         \\        f(x);
-        \\    };
+        \\    }
         \\
         \\    if (a)
         \\        for (x) |x|
@@ -3715,7 +3812,7 @@ test "zig fmt: if for" {
         \\    if (a)
         \\        for (x) |x| {
         \\            f(x);
-        \\        };
+        \\        }
         \\}
         \\
     );
@@ -3731,7 +3828,7 @@ test "zig fmt: while if" {
         \\
         \\    while (a) if (x) {
         \\        f(x);
-        \\    };
+        \\    }
         \\
         \\    while (a)
         \\        if (x)
@@ -3740,7 +3837,7 @@ test "zig fmt: while if" {
         \\    while (a)
         \\        if (x) {
         \\            f(x);
-        \\        };
+        \\        }
         \\}
         \\
     );
@@ -3756,7 +3853,7 @@ test "zig fmt: if while" {
         \\
         \\    if (a) while (x) : (cont) {
         \\        f(x);
-        \\    };
+        \\    }
         \\
         \\    if (a)
         \\        while (x) : (cont)
@@ -3765,7 +3862,7 @@ test "zig fmt: if while" {
         \\    if (a)
         \\        while (x) : (cont) {
         \\            f(x);
-        \\        };
+        \\        }
         \\}
         \\
     );
@@ -3781,7 +3878,7 @@ test "zig fmt: while for" {
         \\
         \\    while (a) for (x) |x| {
         \\        f(x);
-        \\    };
+        \\    }
         \\
         \\    while (a)
         \\        for (x) |x|
@@ -3790,7 +3887,7 @@ test "zig fmt: while for" {
         \\    while (a)
         \\        for (x) |x| {
         \\            f(x);
-        \\        };
+        \\        }
         \\}
         \\
     );
@@ -3806,7 +3903,7 @@ test "zig fmt: for while" {
         \\
         \\    for (a) |a| while (x) |x| {
         \\        f(x);
-        \\    };
+        \\    }
         \\
         \\    for (a) |a|
         \\        while (x) |x|
@@ -3815,7 +3912,7 @@ test "zig fmt: for while" {
         \\    for (a) |a|
         \\        while (x) |x| {
         \\            f(x);
-        \\        };
+        \\        }
         \\}
         \\
     );
@@ -4519,6 +4616,13 @@ test "zig fmt: else comptime expr" {
         \\}
         \\comptime {
         \\    for ("") |_| {} else comptime foo();
+        \\}
+        \\comptime {
+        \\    if (true) {
+        \\        foo();
+        \\    } else comptime {
+        \\        foo();
+        \\    }
         \\}
         \\
     );
@@ -7378,8 +7482,8 @@ test "recovery: missing block after suspend" {
         \\    nosuspend;
         \\}
     , &[_]Error{
-        .expected_block_or_expr,
-        .expected_block_or_expr,
+        .expected_expr_or_assignment,
+        .expected_expr_or_assignment,
     });
 }
 

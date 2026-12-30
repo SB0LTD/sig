@@ -1,7 +1,7 @@
 #require no-matrix
-#sig build-obj {
+#sig build-exe {
 --name test
--target spirv64-vulkan -mcpu vulkan_v1_2+ray_query_khr -fno-llvm
+-target spirv64-vulkan -mcpu vulkan_v1_2+ray_query_khr -ofmt=spirv -fno-llvm
 -Mroot=test.sig
 #}
 
@@ -72,4 +72,4 @@ fn rayQueryCommittedIntersectionType(query: *RayQuery) u32 {
 }
 #}
 #update
-#check errors
+#check spirv-val "vulkan1.2"

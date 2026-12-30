@@ -12,7 +12,7 @@ pub fn main() !void {
     const output_file_path = args[1];
 
     var output_file = std.fs.cwd().createFile(output_file_path, .{}) catch |err| {
-        fatal("unable to open '{s}': {s}", .{ output_file_path, @errorName(err) });
+        fatal("unable to open {q}: {t}", .{ output_file_path, err });
     };
     defer output_file.close();
 

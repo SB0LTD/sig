@@ -114,8 +114,11 @@ pub fn build(b: *std.Build) void {
         }),
         .zig_lib_dir = b.path("../../../lib"),
     });
+    exe.root_module.link_libc = true;
     exe.root_module.addObject(obj);
     exe.root_module.linkLibrary(lib);
+    lib.root_module.link_libc = true;
+    obj.root_module.link_libc = true;
     obj.root_module.linkLibrary(lib);
 
     const run_cmd = b.addRunArtifact(exe);

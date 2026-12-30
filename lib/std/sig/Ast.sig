@@ -357,11 +357,6 @@ pub fn renderError(tree: Ast, parse_error: Error, w: *Writer) Writer.Error!void 
                 tree.tokenTag(parse_error.token + @intFromBool(parse_error.token_is_prev)).symbol(),
             });
         },
-        .expected_block_or_expr => {
-            return w.print("expected block or expression, found '{s}'", .{
-                tree.tokenTag(parse_error.token + @intFromBool(parse_error.token_is_prev)).symbol(),
-            });
-        },
         .expected_block_or_field => {
             return w.print("expected block or field, found '{s}'", .{
                 tree.tokenTag(parse_error.token + @intFromBool(parse_error.token_is_prev)).symbol(),
@@ -528,6 +523,9 @@ pub fn renderError(tree: Ast, parse_error: Error, w: *Writer) Writer.Error!void 
         },
         .expected_initializer => {
             return w.writeAll("expected field initializer");
+        },
+        .dangling_else => {
+            return w.writeAll("dangling else statement");
         },
         .mismatched_binary_op_whitespace => {
             return w.print("binary operator '{s}' has whitespace on one side, but not the other", .{tree.tokenTag(parse_error.token).lexeme().?});
@@ -2881,7 +2879,6 @@ pub const Error = struct {
         decl_between_fields,
         expected_block,
         expected_block_or_assignment,
-        expected_block_or_expr,
         expected_block_or_field,
         expected_container_members,
         expected_expr,
@@ -2924,6 +2921,7 @@ pub const Error = struct {
         expected_comma_after_for_operand,
         expected_comma_after_capture,
         expected_initializer,
+        dangling_else,
         mismatched_binary_op_whitespace,
         invalid_ampersand_ampersand,
         c_style_container,

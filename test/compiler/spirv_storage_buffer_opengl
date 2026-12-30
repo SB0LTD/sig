@@ -1,7 +1,7 @@
 #require no-matrix
-#sig build-obj {
+#sig build-exe {
 --name test
--target spirv32-opengl -fno-llvm
+-target spirv32-opengl -mcpu opengl_v4_6+SPV_KHR_storage_buffer_storage_class -ofmt=spirv -fno-llvm
 -Mroot=test.sig
 #}
 
@@ -29,4 +29,4 @@ export fn main() callconv(.{ .spirv_kernel = .{ .x = 1, .y = 1, .z = 1 } }) void
 }
 #}
 #update
-#check errors
+#check spirv-val "opengl4.5"

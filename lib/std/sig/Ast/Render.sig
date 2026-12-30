@@ -323,10 +323,16 @@ fn renderExpressions(r: *Render, expressions: []const Ast.Node.Index, space: Spa
     }
 }
 
-fn renderExpression(r: *Render, node: Ast.Node.Index, space: Space) Error!void {
+fn renderExpression(r: *Render, node: Ast.Node.Index, _space: Space) Error!void {
     const tree = r.tree;
     const ais = r.ais;
     const gpa = r.gpa;
+
+    const space = if (_space == .maybe_remove_semicolon and
+        !migrateMaybeRemoveSemicolon(tree.nodeTag(node)))
+        .semicolon
+    else
+        _space;
 
     if (r.fixups.replace_nodes_with_string.get(node)) |replacement| {
         try ais.writeAll(replacement);
@@ -379,8 +385,8 @@ fn renderExpression(r: *Render, node: Ast.Node.Index, space: Space) Error!void {
             }
 
             switch (space) {
-                .none, .space, .newline, .maybe_space, .skip => {},
-                .semicolon => if (next_token_tag == .semicolon)
+                .none, .space, .newline, .maybe_space, .skip, .remove_semicolon => {},
+                .semicolon, .maybe_remove_semicolon => if (next_token_tag == .semicolon)
                     try renderTokenOverrideSpaceMode(r, next_token, .newline, .semicolon),
                 .comma => if (next_token_tag == .comma)
                     try renderTokenOverrideSpaceMode(r, next_token, .newline, .comma),
@@ -417,7 +423,7 @@ fn renderExpression(r: *Render, node: Ast.Node.Index, space: Space) Error!void {
             const main_token = tree.nodeMainToken(node);
             const item = tree.nodeData(node).node;
             try renderToken(r, main_token, .maybe_space);
-            return renderExpression(r, item, space);
+            return renderExpression(r, item, migrateRemoveSemicolon(tree.nodeTag(item), space));
         },
 
         .@"catch" => {
@@ -1540,14 +1546,14 @@ fn renderThenElse(
         if (indent_else_expr) {
             try ais.pushIndent(gpa, .normal);
             try renderToken(r, last_else_token, .newline);
-            try renderExpression(r, else_expr, space);
+            try renderExpression(r, else_expr, migrateRemoveSemicolon(tree.nodeTag(else_expr), space));
             ais.popIndent();
         } else {
             try renderToken(r, last_else_token, .space);
-            try renderExpression(r, else_expr, space);
+            try renderExpression(r, else_expr, migrateRemoveSemicolon(tree.nodeTag(else_expr), space));
         }
     } else {
-        try renderExpression(r, then_expr, space);
+        try renderExpression(r, then_expr, migrateRemoveSemicolon(tree.nodeTag(then_expr), space));
         if (indent_then_expr) ais.popIndent();
     }
 }
@@ -1736,7 +1742,7 @@ fn renderBuiltinCall(
                 error.InvalidLiteral => break :f,
             };
             defer r.gpa.free(imported_string);
-            const new_string = try std.fs.path.resolvePosix(r.gpa, &.{ prefix, imported_string });
+            const new_string = try std.Io.Dir.path.resolvePosix(r.gpa, &.{ prefix, imported_string });
             defer r.gpa.free(new_string);
 
             try renderToken(r, builtin_token + 1, .none); // (
@@ -2100,7 +2106,13 @@ fn finishRenderBlock(
             .aligned_var_decl,
             => try renderVarDecl(r, tree.fullVarDecl(stmt).?, false, .semicolon),
 
-            else => try renderExpression(r, stmt, .semicolon),
+            else => {
+                if (migrateMaybeRemoveSemicolon(tree.nodeTag(stmt))) {
+                    try renderExpression(r, stmt, .maybe_remove_semicolon);
+                } else {
+                    try renderExpression(r, stmt, .semicolon);
+                }
+            },
         }
         ais.popSpace();
     }
@@ -2930,6 +2942,12 @@ const Space = enum {
     /// Additionally consume the next token if it is a semicolon.
     /// In either case, a newline will be inserted afterwards.
     semicolon,
+    /// Indicates that the space terminates a statement and may no longer need a semicolon.
+    /// This tag exists for a grammar migration and should be removed after Zig 0.18.0.
+    maybe_remove_semicolon,
+    /// Consume but do not render the next token if it is a semicolon.
+    /// This tag exists for a grammar migration and should be removed after Zig 0.18.0.
+    remove_semicolon,
     /// If the next token is not a multiline string literal, this acts as .space,
     /// otherwise this acts as .none.
     maybe_space,
@@ -2995,8 +3013,16 @@ fn renderSpace(r: *Render, token_index: Ast.TokenIndex, lexeme_len: usize, space
             try ais.writeByte(' ');
         },
 
-        .semicolon => if (next_token_tag == .semicolon) {
+        .semicolon,
+        .maybe_remove_semicolon,
+        => if (next_token_tag == .semicolon) {
             try renderToken(r, token_index + 1, .newline);
+        } else if (!comment) {
+            try ais.insertNewline();
+        },
+
+        .remove_semicolon => if (next_token_tag == .semicolon) {
+            try renderSpace(r, token_index + 1, 1, .newline);
         } else if (!comment) {
             try ais.insertNewline();
         },
@@ -3020,10 +3046,10 @@ fn renderOnlySpace(r: *Render, space: Space) Error!void {
     switch (space) {
         .none => {},
         .space, .maybe_space => try ais.writeByte(' '),
-        .newline => try ais.insertNewline(),
+        .newline, .remove_semicolon => try ais.insertNewline(),
         .comma, .comma_maybe_space => try ais.writeAll(",\n"),
         .comma_space => try ais.writeAll(", "),
-        .semicolon => try ais.writeAll(";\n"),
+        .semicolon, .maybe_remove_semicolon => try ais.writeAll(";\n"),
         .skip => unreachable,
     }
 }
@@ -3456,6 +3482,30 @@ fn nodeIsIfForWhileSwitch(tag: Ast.Node.Tag) bool {
         .while_cont,
         .@"switch",
         .switch_comma,
+        => true,
+        else => false,
+    };
+}
+
+/// TODO remove this migration code after 0.18.0.
+fn migrateRemoveSemicolon(tag: Ast.Node.Tag, space: Space) Space {
+    if (nodeIsBlock(tag) and space == .maybe_remove_semicolon) {
+        return .remove_semicolon;
+    }
+    return space;
+}
+
+/// Corresponds to the new NestingStatement in the grammar
+/// TODO remove this migration code after 0.18.0.
+fn migrateMaybeRemoveSemicolon(tag: Ast.Node.Tag) bool {
+    if (nodeIsBlock(tag)) return true;
+    if (nodeIsIfForWhileSwitch(tag)) return true;
+    return switch (tag) {
+        .@"defer",
+        .@"errdefer",
+        .@"nosuspend",
+        .@"suspend",
+        .@"comptime",
         => true,
         else => false,
     };

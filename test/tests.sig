@@ -4455,7 +4455,7 @@ pub fn addModuleTests(b: *std.Build, options: ModuleTestOptions) *Step {
             },
         };
         const resolved_target = b.resolveTargetQuery(test_target.target);
-        const triple_txt = resolved_target.query.zigTriple(b.allocator) catch @panic("OOM");
+        const triple_txt = b.allocator.print("{f}", .{std.fmt.alt(&resolved_target.query, .printZigTriple)}) catch @panic("OOM");
         addOneModuleTest(b, step, test_target, &resolved_target, triple_txt, options);
 
         return step;
@@ -4507,7 +4507,7 @@ pub fn addModuleTests(b: *std.Build, options: ModuleTestOptions) *Step {
         if (options.skip_llvm and would_use_llvm) continue;
         if (options.skip_cbe and target.ofmt == .c) continue;
 
-        const triple_txt = resolved_target.query.zigTriple(b.allocator) catch @panic("OOM");
+        const triple_txt = b.allocator.print("{f}", .{std.fmt.alt(&resolved_target.query, .printZigTriple)}) catch @panic("OOM");
 
         if (options.test_target_filters.len > 0) {
             for (options.test_target_filters) |filter| {
@@ -4828,7 +4828,7 @@ pub fn addCAbiTests(b: *std.Build, options: CAbiTestOptions) *Step {
         if (options.skip_linux and c_abi_target.target.os_tag == .linux) continue;
 
         const resolved_target = b.resolveTargetQuery(c_abi_target.target);
-        const triple_txt = resolved_target.query.zigTriple(b.allocator) catch @panic("OOM");
+        const triple_txt = b.allocator.print("{f}", .{std.fmt.alt(&resolved_target.query, .printZigTriple)}) catch @panic("OOM");
         const target = &resolved_target.result;
 
         if (options.skip_non_native and !std.sig.target.isNative(&resolved_target.query, &resolved_target.result, &b.graph.host.result))
@@ -4938,7 +4938,7 @@ pub fn addLinkTests(b: *std.Build, options: LinkTestOptions) *Step {
         if (options.skip_darwin and target.os.tag.isDarwin()) continue;
         if (options.skip_linux and target.os.tag == .linux) continue;
 
-        const triple_txt = resolved_target.query.zigTriple(b.allocator) catch @panic("OOM");
+        const triple_txt = b.allocator.print("{f}", .{std.fmt.alt(&resolved_target.query, .printZigTriple)}) catch @panic("OOM");
 
         if (options.test_target_filters.len > 0) {
             for (options.test_target_filters) |filter| {
@@ -4970,8 +4970,8 @@ pub fn addLinkTests(b: *std.Build, options: LinkTestOptions) *Step {
                 .optimize = optimize_mode,
                 .target = resolved_target,
 
-                .target_desc = b.allocator.print("{s}-{t}{s}{s}{s}{s}", .{
-                    target.zigTriple(b.allocator) catch @panic("OOM"),
+                .target_desc = b.allocator.print("{f}-{t}{s}{s}{s}{s}", .{
+                    std.fmt.alt(target, .printZigTriple),
                     optimize_mode,
                     if (link_target.use_llvm) "-llvm" else "",
                     if (link_target.use_lld) "-lld" else "",
@@ -5017,6 +5017,7 @@ pub const RunnerOptions = struct {
     llvm_has_xtensa: bool,
     gdb: ?[]const u8,
     lldb: ?[]const u8,
+    spirv_val: ?[]const u8,
 };
 pub fn addRunnerTests(
     b: *std.Build,
@@ -5133,6 +5134,7 @@ pub fn addRunnerTests(
 
             if (options.gdb) |gdb| run.addFileArg2(b.graph.cwdRelativePath(gdb), .{ .prefix = "--gdb=" });
             if (options.lldb) |lldb| run.addFileArg2(b.graph.cwdRelativePath(lldb), .{ .prefix = "--lldb=" });
+            if (options.spirv_val) |spirv_val| run.addFileArg2(b.graph.cwdRelativePath(spirv_val), .{ .prefix = "--spirv-val=" });
 
             tests_step.dependOn(&run.step);
         }

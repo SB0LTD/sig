@@ -598,7 +598,7 @@ pub const TmpDir = struct {
     const sub_path_len = std.base64.url_safe.Encoder.calcSize(random_bytes_count);
 
     /// Deprecated.
-    pub const parent_dir_path: []const u8 = ".sig-cache" ++ std.fs.path.sep_str ++ "tmp";
+    pub const parent_dir_path: []const u8 = ".sig-cache" ++ Io.Dir.path.sep_str ++ "tmp";
 
     pub fn cleanup(self: *TmpDir) void {
         self.dir.close(io);

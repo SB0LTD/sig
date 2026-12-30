@@ -663,7 +663,7 @@ test parse {
         try std.testing.expect(query.cpu_arch == null);
         try std.testing.expect(query.isNative());
 
-        const text = try query.zigTriple(std.testing.allocator);
+        const text = try std.testing.allocator.print("{f}", .{std.fmt.alt(&query, .printZigTriple)});
         defer std.testing.allocator.free(text);
         try std.testing.expectEqualSlices(u8, "native", text);
     }
@@ -745,7 +745,7 @@ test parse {
         try std.testing.expect(target.cpu.hasAll(.x86, &.{ .mmx, .@"387" }));
         try std.testing.expect(!target.cpu.hasAll(.x86, &.{ .mmx, .@"387", .sse }));
 
-        const text = try query.zigTriple(std.testing.allocator);
+        const text = try std.testing.allocator.print("{f}", .{std.fmt.alt(&query, .printZigTriple)});
         defer std.testing.allocator.free(text);
         try std.testing.expectEqualSlices(u8, "x86_64-linux-gnu", text);
     }
@@ -764,7 +764,7 @@ test parse {
         try std.testing.expect(target.cpu.model == &Target.arm.cpu.armv7a);
         try std.testing.expect(target.cpu.has(.arm, .no_unaligned_access));
 
-        const text = try query.zigTriple(std.testing.allocator);
+        const text = try std.testing.allocator.print("{f}", .{std.fmt.alt(&query, .printZigTriple)});
         defer std.testing.allocator.free(text);
         try std.testing.expectEqualSlices(u8, "arm-linux-musl", text);
     }
@@ -790,7 +790,7 @@ test parse {
         try std.testing.expect(target.os.version_range.linux.glibc.patch == 0);
         try std.testing.expect(target.abi == .gnu);
 
-        const text = try query.zigTriple(std.testing.allocator);
+        const text = try std.testing.allocator.print("{f}", .{std.fmt.alt(&query, .printZigTriple)});
         defer std.testing.allocator.free(text);
         try std.testing.expectEqualSlices(u8, "aarch64-linux.3.10...4.4.1-gnu.2.27", text);
     }
@@ -815,7 +815,7 @@ test parse {
         try std.testing.expect(target.os.version_range.linux.musl.patch == 4);
         try std.testing.expect(target.abi == .musl);
 
-        const text = try query.zigTriple(std.testing.allocator);
+        const text = try std.testing.allocator.print("{f}", .{std.fmt.alt(&query, .printZigTriple)});
         defer std.testing.allocator.free(text);
         try std.testing.expectEqualSlices(u8, "riscv64-linux.5.10...6.12-musl.1.2.4", text);
     }
@@ -838,7 +838,7 @@ test parse {
         try std.testing.expect(target.os.version_range.linux.android == 30);
         try std.testing.expect(target.abi == .android);
 
-        const text = try query.zigTriple(std.testing.allocator);
+        const text = try std.testing.allocator.print("{f}", .{std.fmt.alt(&query, .printZigTriple)});
         defer std.testing.allocator.free(text);
         try std.testing.expectEqualSlices(u8, "aarch64-linux.3.10...4.4.1-android.30", text);
     }
@@ -856,7 +856,7 @@ test parse {
         try std.testing.expect(target.os.version_range.windows.max == .win8);
         try std.testing.expect(target.abi == .msvc);
 
-        const text = try query.zigTriple(std.testing.allocator);
+        const text = try std.testing.allocator.print("{f}", .{std.fmt.alt(&query, .printZigTriple)});
         defer std.testing.allocator.free(text);
         try std.testing.expectEqualSlices(u8, "x86-windows.xp...win8-msvc", text);
     }

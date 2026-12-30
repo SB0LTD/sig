@@ -339,8 +339,8 @@ test "run test cases" {
 }
 
 fn testCase(case: Case) !void {
-    var file_name_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    var link_name_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var file_name_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+    var link_name_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
 
     var br: std.Io.Reader = .fixed(case.data);
     var it: tar.Iterator = .init(&br, .{

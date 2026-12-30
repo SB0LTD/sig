@@ -88,7 +88,6 @@ test "optional error equality" {
 }
 
 test "optional with zero-bit type" {
-    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
         fn doTheTest(comptime ZeroBit: type, comptime zero_bit: ZeroBit) !void {

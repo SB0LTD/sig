@@ -5,10 +5,12 @@
 #   fetch_upstream.sh <last integrated commit> <its unix time>
 #
 # Codeberg's git service answers from a CI runner with HTTP 504 or stalls, whatever the number of
-# retries, but its web API works. So Codeberg, the canonical repository, only names its newest commit,
+# retries, but its web API works. So Codeberg, the canonical repository, only names its newest commits,
 # and GitHub sends it: for a commit named by its hash it looks in every copy of Zig there, and the hash
 # proves the content. The branch of Zig's own mirror on GitHub ended on 2026-12-09, with a commit that
 # is not upstream's. It is only the start for Codeberg's git service, should GitHub not have the commit.
+# A commit takes a while to appear in some copy on GitHub: then the newest one before it that GitHub
+# has will do, and the rest waits for the next run.
 #
 # The history is cut by date. A date can cut upstream's main line in the middle
 # without an error, so the line is followed back to the last integrated commit,
@@ -20,7 +22,7 @@ cursor_time="$2"
 mirror="${SIG_SYNC_MIRROR:-https://github.com/ziglang/zig.git}"
 canonical="${SIG_SYNC_UPSTREAM:-https://codeberg.org/ziglang/zig.git}"
 # Empty: do not ask.
-api="${SIG_SYNC_API-https://codeberg.org/api/v1/repos/ziglang/zig/branches/master}"
+api="${SIG_SYNC_API-https://codeberg.org/api/v1/repos/ziglang/zig/commits?sha=master&limit=50&stat=false&verification=false&files=false}"
 ref=refs/remotes/upstream/master
 day=86400
 
@@ -57,13 +59,44 @@ restart() {
   if [ -s "$first_shallow" ]; then cp "$first_shallow" "$shallow"; else rm -f "$shallow"; fi
 }
 
-tip=
+# The main line, from the newest commit back.
+tips=()
 if [ -n "$api" ]; then
-  tip="$(curl -fsS --max-time 60 --retry 3 "$api" | jq -er '.commit.id | select(test("^[0-9a-f]{40}$"))')" || {
-    tip=
-    echo "::warning::$api did not name upstream's newest commit"
+  names="$(curl -fsS --max-time 60 --retry 3 "$api" | jq -er '
+    (map({key: .sha, value: .parents[0].sha}) | from_entries) as $parent
+    | .[0].sha | recurse($parent[.] // empty) | select(test("^[0-9a-f]{40}$"))')" || {
+    names=
+    echo "::warning::$api did not name upstream's newest commits"
   }
+  for name in $names; do
+    tips+=("$name")
+    [ "$name" != "$cursor" ] || break
+  done
 fi
+
+# Only a commit that GitHub does not have is a reason to take an older one. That answer is final, so
+# it is not asked again.
+fetch_named() {
+  local name errors status
+  errors="$(mktemp)"
+  for name in ${tips[@]+"${tips[@]}"}; do
+    status=0
+    git "${net[@]}" fetch --quiet --no-tags "${window[@]}" "$mirror" "+$name:$ref" 2>"$errors" || status=$?
+    if [ "$status" != 0 ] && ! grep -q 'not our ref' "$errors"; then
+      cat "$errors" >&2
+      status=0
+      retry git "${net[@]}" fetch --quiet --no-tags "${window[@]}" "$mirror" "+$name:$ref" || status=$?
+      [ "$status" = 0 ] || break
+    fi
+    if [ "$status" = 0 ]; then
+      rm -f "$errors"
+      return 0
+    fi
+    echo "::warning::GitHub does not have $name yet"
+  done
+  rm -f "$errors"
+  return 1
+}
 
 have=false
 canonical_answers=true
@@ -76,11 +109,8 @@ for days in 365 0; do
     echo "GitHub: from $days days before the last integrated commit"
     window=(--shallow-since="$((cursor_time - days * day))")
   fi
-  if [ -n "$tip" ] && ! retry git "${net[@]}" fetch --quiet --no-tags "${window[@]}" "$mirror" "+$tip:$ref"; then
-    echo "::warning::GitHub does not have $tip yet"
-    tip=
-  fi
-  if [ -z "$tip" ]; then
+  if ! fetch_named; then
+    tips=()
     retry git "${net[@]}" fetch --quiet --no-tags "${window[@]}" "$mirror" "+master:$ref" || true
     # No date or depth here: the mirror's commits are present, so this is smaller.
     if [ "$canonical_answers" = true ] && git rev-parse -q --verify "$ref" >/dev/null &&

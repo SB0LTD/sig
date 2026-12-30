@@ -70,6 +70,7 @@ stage3-debug/bin/zig build install test docs \
   -Denable-llvm \
   -Dno-lib \
   -Denable-superhtml \
+  -Dspirv-val="$(which spirv-val)" \
   -Dspirv-test-executor="$SPIRV_TEST_EXECUTOR_OUT/bin/zig-spirv-test-executor" \
   -Dspirv-test-driver=lavapipe \
   -Dlldb="$HOME/deps/lldb-zig/Debug-0b868287c0/bin/lldb" \

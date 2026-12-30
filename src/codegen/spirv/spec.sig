@@ -2826,12 +2826,10 @@ pub const Opcode = enum(u16) {
             .void => return 0,
             else => unreachable,
         };
-
         var total: usize = 0;
-        inline for (info.field_names, info.field_types) |field_name, field_type| {
-            total += operandSize(field_type, @field(ops, field_name));
+        inline for (info.field_names, info.field_types) |name, ty| {
+            total += operandSize(ty, @field(ops, name));
         }
-
         return total;
     }
 
@@ -2851,17 +2849,15 @@ pub const Opcode = enum(u16) {
                 .pointer => |info| blk: {
                     assert(info.size == .slice);
                     var total: usize = 0;
-                    for (operand) |item| {
-                        total += operandSize(info.child, item);
-                    }
+                    for (operand) |item| total += operandSize(info.child, item);
                     break :blk total;
                 },
                 .@"struct" => |struct_info| {
                     if (struct_info.layout == .@"bitpack") return 1;
                     var total: usize = 0;
-                    inline for (struct_info.field_names, struct_info.field_types) |field_name, field_type| {
-                        switch (@typeInfo(field_type)) {
-                            .optional => |info| if (@field(operand, field_name)) |child| {
+                    inline for (struct_info.field_names, struct_info.field_types) |name, ty| {
+                        switch (@typeInfo(ty)) {
+                            .optional => |info| if (@field(operand, name)) |child| {
                                 total += operandsSize(info.child, child);
                             },
                             .bool, .int => {},
@@ -3211,102 +3207,6 @@ pub const OpenClOpcode = enum(u16) {
     }
 };
 
-pub const ShaderDebugInfoOpCode = enum(u16) {
-    DebugInfoNone = 0,
-    DebugCompilationUnit = 1,
-    DebugTypeBasic = 2,
-    DebugTypePointer = 3,
-    DebugTypeQualifier = 4,
-    DebugTypeArray = 5,
-    DebugTypeVector = 6,
-    DebugTypedef = 7,
-    DebugTypeFunction = 8,
-    DebugTypeEnum = 9,
-    DebugTypeComposite = 10,
-    DebugTypeMember = 11,
-    DebugTypeInheritance = 12,
-    DebugTypePtrToMember = 13,
-    DebugTypeTemplate = 14,
-    DebugTypeTemplateParameter = 15,
-    DebugTypeTemplateTemplateParameter = 16,
-    DebugTypeTemplateParameterPack = 17,
-    DebugGlobalVariable = 18,
-    DebugFunctionDeclaration = 19,
-    DebugFunction = 20,
-    DebugLexicalBlock = 21,
-    DebugLexicalBlockDiscriminator = 22,
-    DebugScope = 23,
-    DebugNoScope = 24,
-    DebugInlinedAt = 25,
-    DebugLocalVariable = 26,
-    DebugInlinedVariable = 27,
-    DebugDeclare = 28,
-    DebugValue = 29,
-    DebugOperation = 30,
-    DebugExpression = 31,
-    DebugMacroDef = 32,
-    DebugMacroUndef = 33,
-    DebugImportedEntity = 34,
-    DebugSource = 35,
-    DebugFunctionDefinition = 101,
-    DebugSourceContinued = 102,
-    DebugLine = 103,
-    DebugNoLine = 104,
-    DebugBuildIdentifier = 105,
-    DebugStoragePath = 106,
-    DebugEntryPoint = 107,
-    DebugTypeMatrix = 108,
-
-    pub fn operands(opcode: ShaderDebugInfoOpCode) []const Operand {
-        return switch (opcode) {
-            .DebugInfoNone => &.{},
-            .DebugCompilationUnit => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref } },
-            .DebugTypeBasic => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref } },
-            .DebugTypePointer => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref } },
-            .DebugTypeQualifier => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref } },
-            .DebugTypeArray => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref, .quantifier = .variadic } },
-            .DebugTypeVector => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref } },
-            .DebugTypedef => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref } },
-            .DebugTypeFunction => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref, .quantifier = .variadic } },
-            .DebugTypeEnum => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .pair_id_ref_id_ref, .quantifier = .variadic } },
-            .DebugTypeComposite => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref, .quantifier = .variadic } },
-            .DebugTypeMember => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref, .quantifier = .optional } },
-            .DebugTypeInheritance => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref } },
-            .DebugTypePtrToMember => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref } },
-            .DebugTypeTemplate => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref, .quantifier = .variadic } },
-            .DebugTypeTemplateParameter => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref } },
-            .DebugTypeTemplateTemplateParameter => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref } },
-            .DebugTypeTemplateParameterPack => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref, .quantifier = .variadic } },
-            .DebugGlobalVariable => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref, .quantifier = .optional } },
-            .DebugFunctionDeclaration => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref } },
-            .DebugFunction => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref, .quantifier = .optional } },
-            .DebugLexicalBlock => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref, .quantifier = .optional } },
-            .DebugLexicalBlockDiscriminator => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref } },
-            .DebugScope => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref, .quantifier = .optional } },
-            .DebugNoScope => &.{},
-            .DebugInlinedAt => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref, .quantifier = .optional } },
-            .DebugLocalVariable => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref, .quantifier = .optional } },
-            .DebugInlinedVariable => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref } },
-            .DebugDeclare => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref, .quantifier = .variadic } },
-            .DebugValue => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref, .quantifier = .variadic } },
-            .DebugOperation => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref, .quantifier = .variadic } },
-            .DebugExpression => &.{.{ .kind = .id_ref, .quantifier = .variadic }},
-            .DebugMacroDef => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref, .quantifier = .optional } },
-            .DebugMacroUndef => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref } },
-            .DebugImportedEntity => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref } },
-            .DebugSource => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref, .quantifier = .optional } },
-            .DebugFunctionDefinition => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref } },
-            .DebugSourceContinued => &.{.{ .kind = .id_ref }},
-            .DebugLine => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref } },
-            .DebugNoLine => &.{},
-            .DebugBuildIdentifier => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref } },
-            .DebugStoragePath => &.{.{ .kind = .id_ref }},
-            .DebugEntryPoint => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref } },
-            .DebugTypeMatrix => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref } },
-        };
-    }
-};
-
 pub const GlslOpcode = enum(u16) {
     Round = 1,
     RoundEven = 2,
@@ -3473,6 +3373,102 @@ pub const GlslOpcode = enum(u16) {
             .NMin => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref } },
             .NMax => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref } },
             .NClamp => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref } },
+        };
+    }
+};
+
+pub const ShaderDebugInfoOpCode = enum(u16) {
+    DebugInfoNone = 0,
+    DebugCompilationUnit = 1,
+    DebugTypeBasic = 2,
+    DebugTypePointer = 3,
+    DebugTypeQualifier = 4,
+    DebugTypeArray = 5,
+    DebugTypeVector = 6,
+    DebugTypedef = 7,
+    DebugTypeFunction = 8,
+    DebugTypeEnum = 9,
+    DebugTypeComposite = 10,
+    DebugTypeMember = 11,
+    DebugTypeInheritance = 12,
+    DebugTypePtrToMember = 13,
+    DebugTypeTemplate = 14,
+    DebugTypeTemplateParameter = 15,
+    DebugTypeTemplateTemplateParameter = 16,
+    DebugTypeTemplateParameterPack = 17,
+    DebugGlobalVariable = 18,
+    DebugFunctionDeclaration = 19,
+    DebugFunction = 20,
+    DebugLexicalBlock = 21,
+    DebugLexicalBlockDiscriminator = 22,
+    DebugScope = 23,
+    DebugNoScope = 24,
+    DebugInlinedAt = 25,
+    DebugLocalVariable = 26,
+    DebugInlinedVariable = 27,
+    DebugDeclare = 28,
+    DebugValue = 29,
+    DebugOperation = 30,
+    DebugExpression = 31,
+    DebugMacroDef = 32,
+    DebugMacroUndef = 33,
+    DebugImportedEntity = 34,
+    DebugSource = 35,
+    DebugFunctionDefinition = 101,
+    DebugSourceContinued = 102,
+    DebugLine = 103,
+    DebugNoLine = 104,
+    DebugBuildIdentifier = 105,
+    DebugStoragePath = 106,
+    DebugEntryPoint = 107,
+    DebugTypeMatrix = 108,
+
+    pub fn operands(opcode: ShaderDebugInfoOpCode) []const Operand {
+        return switch (opcode) {
+            .DebugInfoNone => &.{},
+            .DebugCompilationUnit => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref } },
+            .DebugTypeBasic => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref } },
+            .DebugTypePointer => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref } },
+            .DebugTypeQualifier => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref } },
+            .DebugTypeArray => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref, .quantifier = .variadic } },
+            .DebugTypeVector => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref } },
+            .DebugTypedef => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref } },
+            .DebugTypeFunction => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref, .quantifier = .variadic } },
+            .DebugTypeEnum => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .pair_id_ref_id_ref, .quantifier = .variadic } },
+            .DebugTypeComposite => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref, .quantifier = .variadic } },
+            .DebugTypeMember => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref, .quantifier = .optional } },
+            .DebugTypeInheritance => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref } },
+            .DebugTypePtrToMember => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref } },
+            .DebugTypeTemplate => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref, .quantifier = .variadic } },
+            .DebugTypeTemplateParameter => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref } },
+            .DebugTypeTemplateTemplateParameter => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref } },
+            .DebugTypeTemplateParameterPack => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref, .quantifier = .variadic } },
+            .DebugGlobalVariable => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref, .quantifier = .optional } },
+            .DebugFunctionDeclaration => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref } },
+            .DebugFunction => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref, .quantifier = .optional } },
+            .DebugLexicalBlock => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref, .quantifier = .optional } },
+            .DebugLexicalBlockDiscriminator => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref } },
+            .DebugScope => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref, .quantifier = .optional } },
+            .DebugNoScope => &.{},
+            .DebugInlinedAt => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref, .quantifier = .optional } },
+            .DebugLocalVariable => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref, .quantifier = .optional } },
+            .DebugInlinedVariable => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref } },
+            .DebugDeclare => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref, .quantifier = .variadic } },
+            .DebugValue => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref, .quantifier = .variadic } },
+            .DebugOperation => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref, .quantifier = .variadic } },
+            .DebugExpression => &.{.{ .kind = .id_ref, .quantifier = .variadic }},
+            .DebugMacroDef => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref, .quantifier = .optional } },
+            .DebugMacroUndef => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref } },
+            .DebugImportedEntity => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref } },
+            .DebugSource => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref, .quantifier = .optional } },
+            .DebugFunctionDefinition => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref } },
+            .DebugSourceContinued => &.{.{ .kind = .id_ref }},
+            .DebugLine => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref } },
+            .DebugNoLine => &.{},
+            .DebugBuildIdentifier => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref } },
+            .DebugStoragePath => &.{.{ .kind = .id_ref }},
+            .DebugEntryPoint => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref } },
+            .DebugTypeMatrix => &.{ .{ .kind = .id_ref }, .{ .kind = .id_ref }, .{ .kind = .id_ref } },
         };
     }
 };
@@ -4985,15 +4981,15 @@ pub const @"NonSemantic.Shader.DebugInfo.100.DebugImportedEntity" = enum(u32) {
 pub const InstructionSet = enum {
     core,
     @"OpenCL.std",
-    @"NonSemantic.Shader.DebugInfo.100",
     @"GLSL.std.450",
+    @"NonSemantic.Shader.DebugInfo.100",
 
     pub fn operands(inst_set: InstructionSet, opcode: Word) ?[]const Operand {
         return switch (inst_set) {
             .core => if (std.enums.fromInt(Opcode, opcode)) |op| op.operands() else null,
             .@"OpenCL.std" => if (std.enums.fromInt(OpenClOpcode, opcode)) |op| op.operands() else null,
-            .@"NonSemantic.Shader.DebugInfo.100" => if (std.enums.fromInt(ShaderDebugInfoOpCode, opcode)) |op| op.operands() else null,
             .@"GLSL.std.450" => if (std.enums.fromInt(GlslOpcode, opcode)) |op| op.operands() else null,
+            .@"NonSemantic.Shader.DebugInfo.100" => if (std.enums.fromInt(ShaderDebugInfoOpCode, opcode)) |op| op.operands() else null,
         };
     }
 };
@@ -5067,4 +5063,77 @@ pub const Extension = enum {
     SPV_EXT_split_barrier,
     SPV_EXT_arithmetic_fence,
     SPV_KHR_uniform_group_instructions,
+    SPV_KHR_storage_buffer_storage_class,
+    SPV_KHR_subgroup_uniform_control_flow,
+    SPV_KHR_maximal_reconvergence,
+    SPV_KHR_linkonce_odr,
+    SPV_KHR_no_integer_wrap_decoration,
+    SPV_KHR_terminate_invocation,
+    SPV_KHR_relaxed_extended_instruction,
+    SPV_KHR_non_semantic_info,
+
+    pub fn dependencies(self: Extension) []const Extension {
+        return switch (self) {
+            .SPV_EXT_ocp_microscaling_types => &.{.SPV_EXT_float8},
+            .SPV_KHR_workgroup_memory_explicit_layout => &.{.v1_4},
+            .SPV_KHR_variable_pointers => &.{.SPV_KHR_storage_buffer_storage_class},
+            .SPV_KHR_8bit_storage => &.{.SPV_KHR_storage_buffer_storage_class},
+            .SPV_KHR_ray_tracing => &.{.v1_4},
+            .SPV_KHR_quad_control => &.{ .v1_3, .SPV_KHR_maximal_reconvergence },
+            .SPV_KHR_abort => &.{.SPV_KHR_constant_data},
+            .SPV_EXT_descriptor_heap => &.{.SPV_KHR_untyped_pointers},
+            .SPV_EXT_mesh_shader => &.{.v1_4},
+            .SPV_EXT_shader_subgroup_partitioned => &.{.v1_3},
+            .SPV_KHR_ray_tracing_position_fetch => &.{ .v1_4, .SPV_KHR_ray_tracing },
+            .SPV_KHR_vulkan_memory_model => &.{.v1_3},
+            .SPV_EXT_physical_storage_buffer => &.{.v1_3},
+            .SPV_KHR_physical_storage_buffer => &.{.v1_3},
+            .SPV_KHR_opacity_micromap => &.{ .v1_4, .SPV_KHR_ray_query },
+            .SPV_EXT_opacity_micromap => &.{ .v1_4, .SPV_KHR_ray_query },
+            .SPV_EXT_shader_invocation_reorder => &.{ .v1_4, .SPV_KHR_ray_tracing, .SPV_EXT_physical_storage_buffer },
+            .SPV_EXT_long_vector => &.{.v1_3},
+            .SPV_EXT_cooperative_matrix_maintenance1 => &.{ .v1_3, .SPV_KHR_cooperative_matrix },
+            .SPV_KHR_ray_cull_mask => &.{ .v1_4, .SPV_KHR_ray_tracing },
+            .SPV_KHR_cooperative_matrix => &.{.v1_3},
+            .SPV_KHR_subgroup_rotate => &.{.v1_3},
+            .SPV_KHR_float_controls2 => &.{.v1_2},
+            .SPV_EXT_shader_atomic_float16_add => &.{.SPV_EXT_shader_atomic_float_add},
+            .SPV_KHR_subgroup_uniform_control_flow => &.{.v1_3},
+            .SPV_KHR_relaxed_extended_instruction => &.{.SPV_KHR_non_semantic_info},
+            else => &.{},
+        };
+    }
+
+    pub fn version(self: Extension) ?Version {
+        return switch (self) {
+            .v1_1 => .{ .major = 1, .minor = 1 },
+            .v1_2 => .{ .major = 1, .minor = 2 },
+            .v1_3 => .{ .major = 1, .minor = 3 },
+            .v1_4 => .{ .major = 1, .minor = 4 },
+            .v1_5 => .{ .major = 1, .minor = 5 },
+            .v1_6 => .{ .major = 1, .minor = 6 },
+            else => null,
+        };
+    }
+
+    pub fn promotedIn(self: Extension) ?Extension {
+        return switch (self) {
+            .SPV_KHR_shader_draw_parameters => .v1_3,
+            .SPV_KHR_16bit_storage => .v1_3,
+            .SPV_KHR_device_group => .v1_3,
+            .SPV_KHR_multiview => .v1_3,
+            .SPV_KHR_variable_pointers => .v1_3,
+            .SPV_KHR_8bit_storage => .v1_5,
+            .SPV_KHR_float_controls => .v1_4,
+            .SPV_EXT_descriptor_indexing => .v1_5,
+            .SPV_KHR_vulkan_memory_model => .v1_5,
+            .SPV_EXT_physical_storage_buffer => .v1_5,
+            .SPV_KHR_physical_storage_buffer => .v1_5,
+            .SPV_KHR_integer_dot_product => .v1_6,
+            .SPV_KHR_storage_buffer_storage_class => .v1_3,
+            .SPV_KHR_no_integer_wrap_decoration => .v1_4,
+            .SPV_KHR_terminate_invocation => .v1_6,
+            else => null,
+        };
+    }
 };

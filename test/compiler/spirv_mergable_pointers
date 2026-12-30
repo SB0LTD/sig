@@ -1,12 +1,12 @@
 #require no-matrix
-#sig build-obj {
+#sig build-exe {
 --name test
--target spirv64-vulkan -fno-llvm
+-target spirv64-vulkan -ofmt=spirv -fno-llvm
 -Mroot=test.sig
 #}
 
 #write test.sig {
-export fn a() void {
+export fn main() callconv(.{ .spirv_kernel = .{ .x = 1, .y = 1, .z = 1 } }) void {
     var x: *addrspace(.physical_storage_buffer) i32 = undefined;
     _ = &x;
     var y: *addrspace(.physical_storage_buffer) i32 = undefined;
@@ -19,4 +19,4 @@ export fn a() void {
 }
 #}
 #update
-#check errors
+#check spirv-val "vulkan1.0"

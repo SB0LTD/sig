@@ -108,7 +108,8 @@ comptime {
             .vita,
             => {},
 
-            else => if (!@hasDecl(root, start_sym_name)) @export(&_start, .{ .name = start_sym_name }),
+            else => if (builtin.link_mode == .static and !@hasDecl(root, start_sym_name))
+                @export(&staticNoLibcEntry, .{ .name = start_sym_name }),
         }
     }
 }
@@ -185,7 +186,7 @@ fn EfiMain(handle: uefi.Handle, system_table: *uefi.tables.SystemTable) callconv
     }
 }
 
-fn _start() callconv(.naked) noreturn {
+fn staticNoLibcEntry() callconv(.naked) noreturn {
     // TODO set Top of Stack on non x86_64-plan9
     if (native_os == .plan9 and native_arch == .x86_64) {
         // from /sys/src/libc/amd64/main9.s
@@ -520,8 +521,8 @@ fn _start() callconv(.naked) noreturn {
             .powerpc64, .powerpc64le =>
             // Set up the ToC and initial stack frame, and clear the back chain pointer.
             // r1 = SP, r2 = ToC, r31 = FP
-            \\ addis 2, 12, .TOC. - %[_start]@ha
-            \\ addi 2, 2, .TOC. - %[_start]@l
+            \\ addis 2, 12, .TOC. - %[staticNoLibcEntry]@ha
+            \\ addi 2, 2, .TOC. - %[staticNoLibcEntry]@l
             \\ mr 3, 1
             \\ clrrdi 1, 1, 4
             \\ li 0, 0
@@ -602,7 +603,7 @@ fn _start() callconv(.naked) noreturn {
             else => @compileError("unsupported arch"),
         }
         :
-        : [_start] "X" (&_start),
+        : [staticNoLibcEntry] "X" (&staticNoLibcEntry),
           [posixCallMainAndExit] "X" (&posixCallMainAndExit),
     );
 }
@@ -683,7 +684,7 @@ fn posixCallMainAndExit(argc_argv_ptr: [*]usize) callconv(.c) noreturn {
     // Apply the initial relocations as early as possible in the startup process. We cannot
     // make calls yet on some architectures (e.g. MIPS) *because* they haven't been applied yet,
     // so this must be fully inlined.
-    if (builtin.link_mode == .static and builtin.position_independent_executable) {
+    if (builtin.position_independent_executable) {
         @call(.always_inline, std.pie.relocate, .{phdrs[0..phnum]});
     }
 

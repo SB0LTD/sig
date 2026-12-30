@@ -63,6 +63,7 @@ stage3-release/bin/zig build install test docs \
   -Duse-zig-libcxx \
   -Denable-llvm \
   -Dno-lib \
+  -Dspirv-val="$(which spirv-val)" \
   -Dspirv-test-executor="$SPIRV_TEST_EXECUTOR_OUT/bin/zig-spirv-test-executor" \
   -Dspirv-test-lock-dir="$SPIRV_LOCK_DIR" \
   ${ZSF_GPU_DRIVERS:+$(printf " -Dspirv-test-driver=%s" $ZSF_GPU_DRIVERS)} \

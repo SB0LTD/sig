@@ -7,6 +7,7 @@ const expect = testing.expect;
 const expectEqual = testing.expectEqual;
 
 test "array to slice" {
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
 
     const a: u32 align(4) = 3;
@@ -21,6 +22,7 @@ test "array to slice" {
 }
 
 test "arrays" {
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     var array: [5]u32 = undefined;
@@ -983,8 +985,6 @@ test "union that needs padding bytes inside an array" {
 }
 
 test "runtime index of array of zero-bit values" {
-    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-
     var runtime: struct { array: [1]void, index: usize } = undefined;
     runtime = .{ .array = .{{}}, .index = 0 };
     const result = struct { index: usize, value: void }{

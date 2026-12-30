@@ -13,9 +13,8 @@ const testing = std.testing;
 /// This allows for memory savings if the struct or union has padding,
 /// and also improves cache usage if only some fields or just tags
 /// are needed for a computation.  The primary API for accessing fields is
-/// the `slice()` function, which computes the start pointers
-/// for the array of each field.  From the slice you can call
-/// `.items(.<field_name>)` to obtain a slice of field values.
+/// the `items` function.
+/// You can call `.items(.<field_name>)` to obtain a slice of field values.
 /// For unions you can call `.items(.tags)` or `.items(.data)`.
 pub fn MultiArrayList(comptime T: type) type {
     return struct {
@@ -74,8 +73,6 @@ pub fn MultiArrayList(comptime T: type) type {
 
         /// A MultiArrayList.Slice contains cached start pointers for each field in the list.
         /// These pointers are not normally stored to reduce the size of the list in memory.
-        /// If you are accessing multiple fields, call slice() first to compute the pointers,
-        /// and then get the field arrays from the slice.
         pub const Slice = struct {
             /// This array is indexed by the field index which can be obtained
             /// by using @intFromEnum() on the Field enum
@@ -94,15 +91,10 @@ pub fn MultiArrayList(comptime T: type) type {
             /// The returned pointer may be invalidated by various operations to this Slice.
             pub fn items(self: Slice, comptime field: Field) []FieldType(field) {
                 const F = FieldType(field);
-                if (self.capacity == 0) {
-                    return &[_]F{};
-                }
-                const byte_ptr = self.ptrs[@backingInt(field)];
-                const casted_ptr: [*]F = if (@sizeOf(F) == 0)
-                    undefined
-                else
-                    @ptrCast(@alignCast(byte_ptr));
-                return casted_ptr[0..self.len];
+                if (self.capacity == 0) return &.{};
+                const bytes = self.ptrs[@backingInt(field)];
+                const ptr: [*]F = if (@sizeOf(F) == 0) undefined else @ptrCast(@alignCast(bytes));
+                return ptr[0..self.len];
             }
 
             /// Invalidates pre-existing pointers to fields of the element at index `index`.
@@ -211,6 +203,8 @@ pub fn MultiArrayList(comptime T: type) type {
         const field_attrs = @typeInfo(Elem).@"struct".field_attrs;
         /// `sizes.bytes` is an array of @sizeOf each T field. Sorted by alignment, descending.
         /// `sizes.fields` is an array mapping from `sizes.bytes` array index to field index.
+        /// `sizes.offsets[i] * capacity` is the byte offset of the array for field `i`.
+        /// `sizes.elem_bytes` is the sum of all field sizes, excluding padding between fields.
         /// `sizes.big_align` is the overall alignment of the allocation, which equals the maximum field alignment.
         const sizes = blk: {
             const Data = struct {
@@ -238,13 +232,19 @@ pub fn MultiArrayList(comptime T: type) type {
             mem.sort(Data, &data, {}, Sort.lessThan);
             var sizes_bytes: [field_names.len]usize = undefined;
             var field_indexes: [field_names.len]usize = undefined;
+            var field_offsets: [field_names.len]usize = undefined;
+            var offset: usize = 0;
             for (data, 0..) |elem, i| {
                 sizes_bytes[i] = elem.size;
                 field_indexes[i] = elem.size_index;
+                field_offsets[elem.size_index] = offset;
+                offset += elem.size;
             }
             break :blk .{
                 .bytes = sizes_bytes,
                 .fields = field_indexes,
+                .offsets = field_offsets,
+                .elem_bytes = offset,
                 .big_align = mem.Alignment.fromByteUnits(big_align),
             };
         };
@@ -283,8 +283,6 @@ pub fn MultiArrayList(comptime T: type) type {
         }
 
         /// Compute pointers to the start of each field of the array.
-        /// If you need to access multiple fields, calling this may
-        /// be more efficient than calling `items()` multiple times.
         /// Does not invalidate element pointers.
         /// The returned Slice inherits its locked/unlocked state from this MultiArrayList.
         pub fn slice(self: Self) Slice {
@@ -294,20 +292,22 @@ pub fn MultiArrayList(comptime T: type) type {
                 .capacity = self.capacity,
                 .pointer_stability = self.pointer_stability,
             };
-            var ptr: [*]u8 = self.bytes;
-            for (sizes.bytes, sizes.fields) |field_size, i| {
-                result.ptrs[i] = ptr;
-                ptr += field_size * self.capacity;
+            inline for (sizes.offsets, 0..) |offset, i| {
+                result.ptrs[i] = self.bytes + offset * self.capacity;
             }
             return result;
         }
 
         /// Get the slice of values for a specified field.
-        /// If you need multiple fields, consider calling slice()
-        /// instead.
         /// The returned pointer may be invalidated by various operations to this MultiArrayList.
         pub fn items(self: Self, comptime field: Field) []FieldType(field) {
-            return self.slice().items(field);
+            const F = FieldType(field);
+            // Required for @alignCast. See the comment on the `bytes` field.
+            if (self.capacity == 0) return &.{};
+            const offset = sizes.offsets[@backingInt(field)];
+            const bytes = self.bytes + offset * self.capacity;
+            const ptr: [*]F = if (@sizeOf(F) == 0) undefined else @ptrCast(@alignCast(bytes));
+            return ptr[0..self.len];
         }
 
         /// Overwrite one array element with new data.
@@ -744,9 +744,7 @@ pub fn MultiArrayList(comptime T: type) type {
         }
 
         pub fn capacityInBytes(capacity: usize) usize {
-            comptime var elem_bytes: usize = 0;
-            inline for (sizes.bytes) |size| elem_bytes += size;
-            return elem_bytes * capacity;
+            return sizes.elem_bytes * capacity;
         }
 
         fn allocatedBytes(self: Self) []align(sizes.big_align.toByteUnits()) u8 {
@@ -993,6 +991,9 @@ test "ensure capacity on empty list" {
 
     var list: MultiArrayList(Foo) = .empty;
     defer list.deinit(ally);
+
+    try testing.expectEqualSlices(u32, &.{}, list.items(.a));
+    try testing.expectEqualSlices(u8, &.{}, list.items(.b));
 
     try list.ensureTotalCapacity(ally, 2);
     list.appendAssumeCapacity(.{ .a = 1, .b = 2 });

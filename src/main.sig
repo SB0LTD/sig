@@ -36,6 +36,7 @@ const Module = @import("Module.sig");
 test {
     _ = @import("codegen.sig");
     _ = @import("link/MachO.sig");
+    _ = link.LdScript;
     _ = link.MappedFile;
     _ = @import("listing.sig");
     _ = @import("codegen/x86_64/length.sig");

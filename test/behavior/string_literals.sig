@@ -82,6 +82,7 @@ test "string literal pointer sentinel" {
 }
 
 test "sentinel slice of string literal" {
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
 
     const string = "Hello!\x00World!";

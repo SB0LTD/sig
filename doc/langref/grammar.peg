@@ -76,46 +76,40 @@ ContainerField <- doc_comment? KEYWORD_comptime? (IDENTIFIER COLON)? TypeExpr By
 # *** Block Level ***
 BlockStatement
     <- Statement
-     / KEYWORD_defer BlockExprStatement
-     / KEYWORD_errdefer BlockExprStatement
-     / !StatementPrefix KEYWORD_comptime? VarAssignStatement
+     / KEYWORD_defer Statement
+     / KEYWORD_errdefer Statement
+     / !NestingStatementPrefix KEYWORD_comptime? VarAssignStatement
 
 Statement
-    <- IfStatement
-     / LabeledStatement
-     / KEYWORD_nosuspend BlockExprStatement
-     / KEYWORD_comptime BlockExpr
-     / KEYWORD_suspend BlockExprStatement
-     / !StatementPrefix KEYWORD_comptime? AssignExpr SEMICOLON
+    <- NestingStatement
+     / !NestingStatementPrefix KEYWORD_comptime? AssignExpr SEMICOLON
 
-StatementPrefix
-    <- KEYWORD_if
-     / BlockLabel? (LBRACE / KEYWORD_inline? (KEYWORD_for / KEYWORD_while) / KEYWORD_switch)
+NestingStatement
+    <- KEYWORD_comptime? IfStatement
+     / KEYWORD_comptime? BlockLabel? (Block / KEYWORD_inline? (ForStatement / WhileStatement) / SwitchExpr)
+     / KEYWORD_nosuspend Statement
+     / KEYWORD_suspend Statement
+
+NestingStatementPrefix
+    <- KEYWORD_comptime? KEYWORD_if
+     / KEYWORD_comptime? BlockLabel? (LBRACE / KEYWORD_inline? (KEYWORD_for / KEYWORD_while) / KEYWORD_switch)
      / KEYWORD_nosuspend
-     / KEYWORD_comptime BlockExprPrefix
 
 IfStatement
-    <- IfPrefix BlockExpr (KEYWORD_else Payload? Statement / !KEYWORD_else)
-     / IfPrefix !BlockExprPrefix AssignExpr (SEMICOLON / KEYWORD_else Payload? Statement)
-
-LabeledStatement <- BlockLabel? (Block / LoopStatement / SwitchExpr)
-
-LoopStatement <- KEYWORD_inline? (ForStatement / WhileStatement)
+    <- IfPrefix NestingStatement (KEYWORD_else Payload? ElseStatement / !KEYWORD_else)
+     / IfPrefix !NestingStatementPrefix AssignExpr (KEYWORD_else Payload? ElseStatement / SEMICOLON !KEYWORD_else)
 
 ForStatement
-    <- ForPrefix BlockExpr (KEYWORD_else Statement / !KEYWORD_else)
-     / ForPrefix !BlockExprPrefix AssignExpr (SEMICOLON / KEYWORD_else Statement)
+    <- ForPrefix NestingStatement (KEYWORD_else ElseStatement / !KEYWORD_else)
+     / ForPrefix !NestingStatementPrefix AssignExpr (KEYWORD_else ElseStatement / SEMICOLON !KEYWORD_else)
 
 WhileStatement
-    <- WhilePrefix BlockExpr (KEYWORD_else Payload? Statement / !KEYWORD_else)
-     / WhilePrefix !BlockExprPrefix AssignExpr (SEMICOLON / KEYWORD_else Payload? Statement)
+    <- WhilePrefix NestingStatement (KEYWORD_else Payload? ElseStatement / !KEYWORD_else)
+     / WhilePrefix !NestingStatementPrefix AssignExpr (KEYWORD_else Payload? ElseStatement / SEMICOLON !KEYWORD_else)
 
-BlockExprStatement
-    <- BlockExpr
-     / !BlockExprPrefix AssignExpr SEMICOLON
-
-BlockExprPrefix <- BlockLabel? LBRACE
-BlockExpr <- BlockLabel? Block
+ElseStatement
+    <- NestingStatement
+     / !NestingStatementPrefix KEYWORD_comptime? AssignExpr (&KEYWORD_else / SEMICOLON !KEYWORD_else)
 
 # An assignment or a destructure whose LHS are all lvalue expressions or variable declarations.
 VarAssignStatement <- (VarDeclProto / Expr) (COMMA (VarDeclProto / Expr))* EQUAL Expr SEMICOLON

@@ -174705,9 +174705,9 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             try cg.spillRegisters(&.{ .rax, .rcx });
                         },
                         .x86_64 => {
-                            // `tlv_get_addr` returns in rax, preserves other GPRs
+                            // `tlv_get_addr` takes the descriptor in rdi, returns in rax, preserves other GPRs
                             try cg.spillEflagsIfOccupied();
-                            try cg.spillRegisters(&.{.rax});
+                            try cg.spillRegisters(&.{ .rdi, .rax });
                         },
                         else => unreachable,
                     },

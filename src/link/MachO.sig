@@ -534,7 +534,7 @@ pub fn flush(
     self.getLinkeditSegment().vmsize = mem.alignForward(
         u64,
         self.getLinkeditSegment().filesize,
-        self.getPageSize(),
+        self.getSegmentAlignment(),
     );
 
     const ncmds, const sizeofcmds, const uuid_cmd_offset = self.writeLoadCommands() catch |err| switch (err) {
@@ -2161,7 +2161,7 @@ fn initSegments(self: *MachO) !void {
 
     // Add __PAGEZERO if required
     const pagezero_size = self.pagezero_size orelse default_pagezero_size;
-    const aligned_pagezero_size = mem.alignBackward(u64, pagezero_size, self.getPageSize());
+    const aligned_pagezero_size = mem.alignBackward(u64, pagezero_size, self.getSegmentAlignment());
     if (!self.base.isDynLib() and aligned_pagezero_size > 0) {
         if (aligned_pagezero_size != pagezero_size) {
             // TODO convert into a warning
@@ -2272,7 +2272,7 @@ fn allocateSections(self: *MachO) !void {
     var fileoff = header_size;
     var prev_seg_id: u8 = if (self.pagezero_seg_index) |index| index + 1 else 0;
 
-    const page_size = self.getPageSize();
+    const page_size = self.getSegmentAlignment();
     const slice = self.sections.slice();
 
     // The offset of a thread-local variable counts from the start of the first of these sections,
@@ -2353,7 +2353,7 @@ fn moveZigSectionToEnd(self: *MachO, header: *macho.section_64, min_offset: u32)
         if (!other.isZerofill()) end = @max(end, other.offset + other.size);
     }
     for (self.segments.items) |seg| end = @max(end, seg.fileoff + seg.filesize);
-    const new_offset = try self.cast(u32, mem.alignForward(u64, end, self.getPageSize()));
+    const new_offset = try self.cast(u32, mem.alignForward(u64, end, self.getSegmentAlignment()));
     try self.base.file.?.setLength(self.base.comp.io, new_offset + header.size);
 
     log.debug("moving '{s},{s}' from 0x{x} to 0x{x}", .{
@@ -2378,7 +2378,7 @@ fn allocateSegments(self: *MachO) void {
         0;
     var fileoff: u64 = 0;
 
-    const page_size = self.getPageSize();
+    const page_size = self.getSegmentAlignment();
     const slice = self.sections.slice();
 
     var next_sect_id: u8 = 0;
@@ -2485,7 +2485,7 @@ fn allocateLinkeditSegment(self: *MachO) !void {
         if (vmaddr < seg.vmaddr + seg.vmsize) vmaddr = seg.vmaddr + seg.vmsize;
     }
 
-    const page_size = self.getPageSize();
+    const page_size = self.getSegmentAlignment();
     const seg = self.getLinkeditSegment();
     seg.vmaddr = mem.alignForward(u64, vmaddr, page_size);
     seg.fileoff = mem.alignForward(u64, fileoff, page_size);
@@ -2990,7 +2990,7 @@ fn writeLoadCommands(self: *MachO) !struct { usize, usize, u64 } {
         for (self.segments.items) |segment| {
             // Whole pages, as Apple's linker writes them. The next segment starts at a page anyway.
             var seg = segment;
-            seg.vmsize = mem.alignForward(u64, seg.vmsize, self.getPageSize());
+            seg.vmsize = mem.alignForward(u64, seg.vmsize, self.getSegmentAlignment());
             try writer.writeStruct(seg, .little);
             for (slice.items(.header)[sect_id..][0..seg.nsects]) |header| {
                 try writer.writeStruct(header, .little);
@@ -3179,7 +3179,7 @@ pub fn writeCodeSignaturePadding(self: *MachO, code_sig: *CodeSignature) !void {
     const offset = mem.alignForward(u64, seg.fileoff + seg.filesize, 16);
     const needed_size = code_sig.estimateSize(offset);
     seg.filesize = offset + needed_size - seg.fileoff;
-    seg.vmsize = mem.alignForward(u64, seg.filesize, self.getPageSize());
+    seg.vmsize = mem.alignForward(u64, seg.filesize, self.getSegmentAlignment());
     log.debug("writing code signature padding from 0x{x} to 0x{x}", .{ offset, offset + needed_size });
     // Pad out the space. We need to do this to calculate valid hashes for everything in the file
     // except for code signature data.
@@ -3478,7 +3478,7 @@ fn initMetadata(self: *MachO, options: InitMetadataOptions) !void {
         // `allocateSections` assigns the addresses of these segments once their sizes are final.
         {
             const filesize = options.program_code_size_hint;
-            const off = try self.findFreeSpace(filesize, self.getPageSize());
+            const off = try self.findFreeSpace(filesize, self.getSegmentAlignment());
             self.zig_text_seg_index = try self.addSegment("__TEXT_ZIG", .{
                 .fileoff = off,
                 .filesize = filesize,
@@ -3489,7 +3489,7 @@ fn initMetadata(self: *MachO, options: InitMetadataOptions) !void {
 
         {
             const filesize: u64 = 1024;
-            const off = try self.findFreeSpace(filesize, self.getPageSize());
+            const off = try self.findFreeSpace(filesize, self.getSegmentAlignment());
             self.zig_const_seg_index = try self.addSegment("__CONST_ZIG", .{
                 .fileoff = off,
                 .filesize = filesize,
@@ -3500,7 +3500,7 @@ fn initMetadata(self: *MachO, options: InitMetadataOptions) !void {
 
         {
             const filesize: u64 = 1024;
-            const off = try self.findFreeSpace(filesize, self.getPageSize());
+            const off = try self.findFreeSpace(filesize, self.getSegmentAlignment());
             self.zig_data_seg_index = try self.addSegment("__DATA_ZIG", .{
                 .fileoff = off,
                 .filesize = filesize,
@@ -3653,7 +3653,7 @@ fn growSectionNonRelocatable(self: *MachO, sect_index: u8, needed_size: u64) !vo
             sect.size = 0;
 
             // Must move the entire section.
-            const alignment = self.getPageSize();
+            const alignment = self.getSegmentAlignment();
             const new_offset = try self.findFreeSpace(needed_size, alignment);
 
             log.debug("moving '{s},{s}' from 0x{x} to 0x{x}", .{
@@ -3762,6 +3762,13 @@ pub inline fn getPageSize(self: MachO) u16 {
         .x86_64 => 0x1000,
         else => unreachable,
     };
+}
+
+/// Where segments start, in the file and in memory. The pages of x86-64 are smaller, but Rosetta runs
+/// its programs on a system with pages of 16 KiB, where a segment without contents in the file may not
+/// share one with a segment that has some: a library crashed at its first access to such a variable.
+pub inline fn getSegmentAlignment(self: MachO) u16 {
+    return @max(self.getPageSize(), 0x4000);
 }
 
 pub fn requiresCodeSig(self: MachO) bool {
@@ -5394,7 +5401,7 @@ fn createZigThunks(macho_file: *MachO) !void {
     // Not all sections have their final size yet: be generous. A superfluous thunk does not hurt.
     var span: u64 = 0;
     for (macho_file.sections.items(.header)) |header| {
-        if (mem.startsWith(u8, header.segName(), "__TEXT")) span += header.size + macho_file.getPageSize();
+        if (mem.startsWith(u8, header.segName(), "__TEXT")) span += header.size + macho_file.getSegmentAlignment();
     }
     // Three instructions each for the stub and its helper.
     span += macho_file.stubs.symbols.items.len * 24;

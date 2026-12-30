@@ -699,19 +699,19 @@ pub const segment_command_64 = extern struct {
 
 pub const PROT = struct {
     /// [MC2] no permissions
-    pub const NONE: vm_prot_t = 0x00;
+    pub const NONE: vm_prot_t = .{};
     /// [MC2] pages can be read
-    pub const READ: vm_prot_t = 0x01;
+    pub const READ: vm_prot_t = .{ .READ = true };
     /// [MC2] pages can be written
-    pub const WRITE: vm_prot_t = 0x02;
+    pub const WRITE: vm_prot_t = .{ .WRITE = true };
     /// [MC2] pages can be executed
-    pub const EXEC: vm_prot_t = 0x04;
+    pub const EXEC: vm_prot_t = .{ .EXEC = true };
     /// When a caller finds that they cannot obtain write permission on a
     /// mapped entry, the following flag can be used. The entry will be
     /// made "needs copy" effectively copying the object (using COW),
     /// and write permission will be added to the maximum protections for
     /// the associated entry.
-    pub const COPY: vm_prot_t = 0x10;
+    pub const COPY: vm_prot_t = .{ .COPY = true };
 };
 
 /// A segment is made up of zero or more sections.  Non-MH_OBJECT files have

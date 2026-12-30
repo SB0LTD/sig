@@ -191,12 +191,20 @@ pub const Options = struct {
         m.ensureUnusedCapacity(arena, 2) catch @panic("OOM");
         switch (T) {
             Target.Query => return if (maybe_value) |v| {
-                m.putAssumeCapacity(field_name, .{ .scalar = v.zigTriple(arena) catch @panic("OOM") });
-                m.putAssumeCapacity("cpu", .{ .scalar = v.serializeCpuAlloc(arena) catch @panic("OOM") });
+                m.putAssumeCapacity(field_name, .{
+                    .scalar = arena.print("{f}", .{std.fmt.alt(&v, .printZigTriple)}) catch @panic("OOM"),
+                });
+                m.putAssumeCapacity("cpu", .{
+                    .scalar = arena.print("{f}", .{std.fmt.alt(&v, .printCpu)}) catch @panic("OOM"),
+                });
             },
             ResolvedTarget => return if (maybe_value) |v| {
-                m.putAssumeCapacity(field_name, .{ .scalar = v.query.zigTriple(arena) catch @panic("OOM") });
-                m.putAssumeCapacity("cpu", .{ .scalar = v.query.serializeCpuAlloc(arena) catch @panic("OOM") });
+                m.putAssumeCapacity(field_name, .{
+                    .scalar = arena.print("{f}", .{std.fmt.alt(&v.query, .printZigTriple)}) catch @panic("OOM"),
+                });
+                m.putAssumeCapacity("cpu", .{
+                    .scalar = arena.print("{f}", .{std.fmt.alt(&v.query, .printCpu)}) catch @panic("OOM"),
+                });
             },
             std.sig.BuildId => return if (maybe_value) |v| {
                 m.putAssumeCapacity(field_name, .{

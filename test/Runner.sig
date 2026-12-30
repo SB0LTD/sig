@@ -284,6 +284,7 @@ const Args = struct {
 
     gdb_exe: ?std.Io.File,
     lldb_exe: ?std.Io.File,
+    spirv_val_exe: ?std.Io.File,
 
     const TargetAdapter = struct {
         bytes: []const u8,
@@ -407,6 +408,7 @@ pub fn runServer(runner: *Runner) ProtocolError!void {
                     @"--libc-runtimes",
                     @"--gdb",
                     @"--lldb",
+                    @"--spirv-val",
                 };
                 var state: State = .positional;
                 const state_expected: std.enums.EnumArray(
@@ -424,6 +426,7 @@ pub fn runServer(runner: *Runner) ProtocolError!void {
                     .@"--libc-runtimes" = .dir,
                     .@"--gdb" = .file,
                     .@"--lldb" = .file,
+                    .@"--spirv-val" = .file,
                 });
                 var first_unskipped_target = true;
                 var duplicated_target = false;
@@ -487,6 +490,9 @@ pub fn runServer(runner: *Runner) ProtocolError!void {
                                     continue;
                                 } else if (std.mem.eql(u8, string, "--lldb")) {
                                     state = .@"--lldb";
+                                    continue;
+                                } else if (std.mem.eql(u8, string, "--spirv-val")) {
+                                    state = .@"--spirv-val";
                                     continue;
                                 },
                                 .@"--log" => global_log_level = std.meta.stringToEnum(
@@ -569,6 +575,8 @@ pub fn runServer(runner: *Runner) ProtocolError!void {
                                 .@"--gdb"
                             else if (std.mem.eql(u8, string, "--lldb="))
                                 .@"--lldb"
+                            else if (std.mem.eql(u8, string, "--spirv-val="))
+                                .@"--spirv-val"
                             else
                                 return runner.fail("unsupported arg prefix: {q}", .{string});
                             continue;
@@ -710,6 +718,13 @@ pub fn runServer(runner: *Runner) ProtocolError!void {
                                         .{state},
                                     );
                                     runner.args.lldb_exe = file;
+                                },
+                                .@"--spirv-val" => {
+                                    if (runner.args.spirv_val_exe != null) return runner.fail(
+                                        "\"{t}\" specified multiple times",
+                                        .{state},
+                                    );
+                                    runner.args.spirv_val_exe = file;
                                 },
                                 else => return runner.fail(
                                     "\"{t}\" expected {t}, got {t}",
@@ -2605,7 +2620,18 @@ const Compiler = struct {
         );
     }
 
-    const Check = enum { errors, stdout, exit, @"error-trace", panic, @"stack-trace", llvm, gdb, lldb };
+    const Check = enum {
+        errors,
+        stdout,
+        exit,
+        @"error-trace",
+        panic,
+        @"stack-trace",
+        llvm,
+        @"spirv-val",
+        gdb,
+        lldb,
+    };
     fn checkSuccess(
         comp: *Compiler,
         update: *const Update,
@@ -2619,6 +2645,7 @@ const Compiler = struct {
         const io = runner.io;
         const target = &comp.target.resolved;
         if (check == .errors) return; // expect no emitted file
+
         const emit_name = comp.emit_name orelse return update.fail(
             try runner.eb_wip.printString("unable to perform {t} check without emitted file", .{check}),
             &.{},
@@ -2951,6 +2978,16 @@ const Compiler = struct {
                     } },
                 }, .{});
             },
+            .@"spirv-val" => {
+                if (expected.len == 0) {
+                    return update.fail(
+                        try runner.eb_wip.addString("spirv-val check requires a target environment"),
+                        &.{},
+                    );
+                }
+                argv.appendSliceAssumeCapacity(&.{ "spirv-val", "--target-env", expected });
+                break :script .{ undefined, null, undefined };
+            },
             .gdb => {
                 const script_path = tmp_dir_path ++ std.Io.Dir.path.sep_str ++ "gdb";
                 argv.appendSliceAssumeCapacity(&.{
@@ -3017,66 +3054,77 @@ const Compiler = struct {
 
         const need_cross_libc =
             target.os.tag == .linux and config.flags.link_libc and config.flags.link_mode == .dynamic;
-        const use_executor = use_executor: switch (std.sig.system.getExternalExecutor(io, target, .{
-            .host_cpu_arch = runner.host.cpu.arch,
-            .host_os_tag = runner.host.os.tag,
-            .qemu_fixes_dl = need_cross_libc and runner.args.libc_runtimes_dir != null,
-            .link_mode = config.flags.link_mode,
-            .link_libc = config.flags.link_libc,
-        })) {
-            .bad_dl, .bad_os_or_cpu => {
-                std.log.info("skipping execution because host {q} cannot " ++
-                    "execute binaries for foreign target {q}", .{
-                    try runner.host.zigTriple(arena), comp.target.triple,
-                });
-                return;
+        const use_executor = switch (check) {
+            .errors, .llvm => unreachable,
+            .@"spirv-val" => false,
+            .stdout,
+            .exit,
+            .@"error-trace",
+            .panic,
+            .@"stack-trace",
+            .gdb,
+            .lldb,
+            => use_executor: switch (std.sig.system.getExternalExecutor(io, target, .{
+                .host_cpu_arch = runner.host.cpu.arch,
+                .host_os_tag = runner.host.os.tag,
+                .qemu_fixes_dl = need_cross_libc and runner.args.libc_runtimes_dir != null,
+                .link_mode = config.flags.link_mode,
+                .link_libc = config.flags.link_libc,
+            })) {
+                .bad_dl, .bad_os_or_cpu => {
+                    std.log.info("skipping execution because host {qf} cannot " ++
+                        "execute binaries for foreign target {q}", .{
+                        std.fmt.alt(&runner.host, .printZigTriple), comp.target.triple,
+                    });
+                    return;
+                },
+                .native => false,
+                .darling => |executor| if (runner.args.enable_darling) {
+                    argv.appendAssumeCapacity(executor);
+                    break :use_executor true;
+                } else continue :use_executor .bad_os_or_cpu,
+                .qemu => |executor| if (runner.args.enable_qemu) {
+                    argv.appendAssumeCapacity(executor);
+                    if (need_cross_libc) {
+                        argv.appendSliceAssumeCapacity(&.{ "-L", try std.Io.Dir.path.join(arena, &.{
+                            runner.dirPath(runner.args.libc_runtimes_dir orelse
+                                continue :use_executor .bad_os_or_cpu) catch |err| switch (err) {
+                                error.Canceled, error.OutOfMemory => |e| return e,
+                                else => |e| return update.fail(try runner.eb_wip.printString(
+                                    "unable to get libc runtimes path: {t}",
+                                    .{e},
+                                ), &.{}),
+                            },
+                            try if (target.isGnuLibC()) std.sig.target.glibcRuntimeTriple(
+                                arena,
+                                target.cpu.arch,
+                                target.os.tag,
+                                target.abi,
+                            ) else if (target.isMuslLibC()) std.sig.target.muslRuntimeTriple(
+                                arena,
+                                target.cpu.arch,
+                                target.abi,
+                            ) else unreachable,
+                        }) });
+                    }
+                    break :use_executor true;
+                } else continue :use_executor .bad_os_or_cpu,
+                .rosetta => if (runner.args.enable_rosetta)
+                    true
+                else
+                    continue :use_executor .bad_os_or_cpu,
+                .wine => |executor| if (runner.args.enable_wine) {
+                    if (!environ_map.contains("WINEDEBUG")) try environ_map.put("WINEDEBUG", "-all");
+                    argv.appendAssumeCapacity(executor);
+                    break :use_executor true;
+                } else continue :use_executor .bad_os_or_cpu,
+                .wasmtime => |executor| if (runner.args.enable_wasmtime) {
+                    if (!environ_map.contains("WASMTIME_BACKTRACE_DETAILS"))
+                        try environ_map.put("WASMTIME_BACKTRACE_DETAILS", "1");
+                    argv.appendSliceAssumeCapacity(&.{ executor, "--dir=.", "-Sinherit-env" });
+                    break :use_executor true;
+                } else continue :use_executor .bad_os_or_cpu,
             },
-            .native => false,
-            .darling => |executor| if (runner.args.enable_darling) {
-                argv.appendAssumeCapacity(executor);
-                break :use_executor true;
-            } else continue :use_executor .bad_os_or_cpu,
-            .qemu => |executor| if (runner.args.enable_qemu) {
-                argv.appendAssumeCapacity(executor);
-                if (need_cross_libc) {
-                    argv.appendSliceAssumeCapacity(&.{ "-L", try std.Io.Dir.path.join(arena, &.{
-                        runner.dirPath(runner.args.libc_runtimes_dir orelse
-                            continue :use_executor .bad_os_or_cpu) catch |err| switch (err) {
-                            error.Canceled, error.OutOfMemory => |e| return e,
-                            else => |e| return update.fail(try runner.eb_wip.printString(
-                                "unable to get libc runtimes path: {t}",
-                                .{e},
-                            ), &.{}),
-                        },
-                        try if (target.isGnuLibC()) std.sig.target.glibcRuntimeTriple(
-                            arena,
-                            target.cpu.arch,
-                            target.os.tag,
-                            target.abi,
-                        ) else if (target.isMuslLibC()) std.sig.target.muslRuntimeTriple(
-                            arena,
-                            target.cpu.arch,
-                            target.abi,
-                        ) else unreachable,
-                    }) });
-                }
-                break :use_executor true;
-            } else continue :use_executor .bad_os_or_cpu,
-            .rosetta => if (runner.args.enable_rosetta)
-                true
-            else
-                continue :use_executor .bad_os_or_cpu,
-            .wine => |executor| if (runner.args.enable_wine) {
-                if (!environ_map.contains("WINEDEBUG")) try environ_map.put("WINEDEBUG", "-all");
-                argv.appendAssumeCapacity(executor);
-                break :use_executor true;
-            } else continue :use_executor .bad_os_or_cpu,
-            .wasmtime => |executor| if (runner.args.enable_wasmtime) {
-                if (!environ_map.contains("WASMTIME_BACKTRACE_DETAILS"))
-                    try environ_map.put("WASMTIME_BACKTRACE_DETAILS", "1");
-                argv.appendSliceAssumeCapacity(&.{ executor, "--dir=.", "-Sinherit-env" });
-                break :use_executor true;
-            } else continue :use_executor .bad_os_or_cpu,
         };
         argv.appendAssumeCapacity(emit_path);
 
@@ -3163,6 +3211,7 @@ const Compiler = struct {
                         return;
                     } };
                 },
+                .@"spirv-val" => .{ .file = runner.args.spirv_val_exe orelse return },
             },
             .argv = argv.items,
             .cwd = .{ .dir = update.src_dir },
@@ -3170,7 +3219,7 @@ const Compiler = struct {
             .progress_node = run_prog_node,
             .inherit_files = switch (check) {
                 .errors, .llvm => unreachable,
-                .stdout, .exit, .gdb, .lldb => &.{},
+                .stdout, .exit, .gdb, .lldb, .@"spirv-val" => &.{},
                 .@"error-trace", .panic, .@"stack-trace" => &.{emit_file},
             },
         }) catch |err| if (use_executor) {
@@ -3181,8 +3230,8 @@ const Compiler = struct {
             );
             return;
         } else return update.fail(try runner.eb_wip.printString(
-            "unable to run the generated executable {q}: {t}",
-            .{ emit_path, err },
+            "unable to run {t} check for {q}: {t}",
+            .{ check, emit_path, err },
         ), &.{});
         defer {
             gpa.free(result.stdout);
@@ -3190,6 +3239,14 @@ const Compiler = struct {
         }
         switch (check) {
             .errors, .llvm => unreachable,
+            .@"spirv-val" => {
+                if (!result.term.eql(.{ .exited = 0 })) return update.fail(
+                    try runner.eb_wip.printString("SPIR-V validation on {q} failed: {f}\n{s}{s}", .{
+                        emit_path, result.term, result.stdout, result.stderr,
+                    }),
+                    &.{},
+                );
+            },
             .stdout => {
                 const expected_term: std.process.Child.Term = .{ .exited = 0 };
                 if (!result.term.eql(expected_term)) return update.fail(try runner.eb_wip.printString(
@@ -3645,6 +3702,7 @@ const ClientArgs = struct {
 
     gdb_exe: ?std.Io.File,
     lldb_exe: ?std.Io.File,
+    spirv_val_exe: ?std.Io.File,
 
     matrix: []const Target,
     targets: []const []const u8,
@@ -3674,6 +3732,7 @@ pub fn main(init: std.process.Init) (std.mem.Allocator.Error || std.Io.Cancelabl
 
         .gdb_exe = null,
         .lldb_exe = null,
+        .spirv_val_exe = null,
 
         .matrix = &.{},
         .targets = &.{},
@@ -3687,6 +3746,7 @@ pub fn main(init: std.process.Init) (std.mem.Allocator.Error || std.Io.Cancelabl
     var libc_runtimes_path_arg: ?[]const u8 = null;
     var gdb_path_arg: ?[]const u8 = null;
     var lldb_path_arg: ?[]const u8 = null;
+    var spirv_val_path_arg: ?[]const u8 = null;
     var matrix_path_arg: ?[]const u8 = null;
     var target_args: std.ArrayList([]const u8) = .empty;
     defer target_args.deinit(init.gpa);
@@ -3731,6 +3791,7 @@ pub fn main(init: std.process.Init) (std.mem.Allocator.Error || std.Io.Cancelabl
 
                     .gdb_exe = null,
                     .lldb_exe = null,
+                    .spirv_val_exe = null,
                 },
                 .host = std.sig.resolveTargetQueryOrFatal(init.io, arena, .{}),
                 .server = .{
@@ -3812,6 +3873,12 @@ pub fn main(init: std.process.Init) (std.mem.Allocator.Error || std.Io.Cancelabl
             std.mem.cutPrefix(u8, arg, "--lldb=")) |lldb_path|
         {
             lldb_path_arg = lldb_path;
+        } else if (if (std.mem.eql(u8, arg, "--spirv-val"))
+            arg_it.next() orelse return fatal("missing arg after {q}", .{arg})
+        else
+            std.mem.cutPrefix(u8, arg, "--spirv-val=")) |spirv_val_path|
+        {
+            spirv_val_path_arg = spirv_val_path;
         } else if (if (std.mem.eql(u8, arg, "--matrix"))
             arg_it.next() orelse return fatal("missing arg after {q}", .{arg})
         else
@@ -3845,7 +3912,7 @@ pub fn main(init: std.process.Init) (std.mem.Allocator.Error || std.Io.Cancelabl
 
     const cwd: std.Io.Dir = .cwd();
     var inherit_dirs: std.ArrayList(std.Io.Dir) = try .initCapacity(arena, 3);
-    var inherit_files: std.ArrayList(std.Io.File) = try .initCapacity(arena, 4);
+    var inherit_files: std.ArrayList(std.Io.File) = try .initCapacity(arena, 5);
 
     args.test_file = cwd.openFile(init.io, test_path, .{
         .allow_directory = true,
@@ -3910,6 +3977,16 @@ pub fn main(init: std.process.Init) (std.mem.Allocator.Error || std.Io.Cancelabl
         inherit_files.appendAssumeCapacity(lldb_exe);
     }
     defer if (args.lldb_exe) |lldb_exe| lldb_exe.close(init.io);
+
+    if (spirv_val_path_arg) |spirv_val_path| {
+        const spirv_val_exe = cwd.openFile(init.io, spirv_val_path, .{}) catch |err| switch (err) {
+            error.Canceled => |e| return e,
+            else => |e| return fatal("unable to open {q}: {t}", .{ spirv_val_path, e }),
+        };
+        args.spirv_val_exe = spirv_val_exe;
+        inherit_files.appendAssumeCapacity(spirv_val_exe);
+    }
+    defer if (args.spirv_val_exe) |spirv_val_exe| spirv_val_exe.close(init.io);
 
     const src_dir_path = "src_" ++ std.fmt.hex(rand_int: {
         var rand_int: u64 = undefined;
@@ -4144,6 +4221,13 @@ fn runClient(
         try argv.append(gpa, 0);
         try argv.append(gpa, @backingInt(Arg.input_file));
         try argv.appendSlice(gpa, @ptrCast(&lldb_exe.handle));
+    }
+    if (args.spirv_val_exe) |spirv_val_exe| {
+        try argv.append(gpa, @backingInt(Arg.prefix));
+        try argv.appendSlice(gpa, "--spirv-val=");
+        try argv.append(gpa, 0);
+        try argv.append(gpa, @backingInt(Arg.input_file));
+        try argv.appendSlice(gpa, @ptrCast(&spirv_val_exe.handle));
     }
 
     try client.serveMessageHeader(.{

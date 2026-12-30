@@ -1322,10 +1322,10 @@ fn appendModuleFlags(
             try zig_args.ensureUnusedCapacity(gpa, 6);
 
             zig_args.appendAssumeCapacity("-target");
-            zig_args.appendAssumeCapacity(try query.zigTriple(arena));
+            zig_args.appendAssumeCapacity(try arena.print("{f}", .{std.fmt.alt(&query, .printZigTriple)}));
 
             zig_args.appendAssumeCapacity("-mcpu");
-            zig_args.appendAssumeCapacity(try query.serializeCpuAlloc(arena));
+            zig_args.appendAssumeCapacity(try arena.print("{f}", .{std.fmt.alt(&query, .printCpu)}));
 
             if (query.dynamic_linker) |*dynamic_linker| {
                 if (dynamic_linker.get()) |dynamic_linker_path| {

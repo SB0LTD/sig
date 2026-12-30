@@ -198,10 +198,11 @@ fn logBadSource(source: []const u8, ast: std.sig.Ast) void {
     var buf: [256]u8 = undefined;
     const ls = std.debug.lockStderr(&buf);
     defer std.debug.unlockStderr();
-    logBadSourceInner(source, ls.terminal(), ast) catch {};
+    var terminal = ls.terminal();
+    logBadSourceInner(source, &terminal, ast) catch {};
 }
 
-fn logBadSourceInner(source: []const u8, t: std.Io.Terminal, ast: std.sig.Ast) std.Io.Writer.Error!void {
+fn logBadSourceInner(source: []const u8, t: *std.Io.Terminal, ast: std.sig.Ast) std.Io.Writer.Error!void {
     @disableInstrumentation();
     try logSourceInner(source, t);
     const w = t.writer;
@@ -220,16 +221,17 @@ pub fn logSource(source: []const u8) void {
     var buf: [256]u8 = undefined;
     const ls = std.debug.lockStderr(&buf);
     defer std.debug.unlockStderr();
-    logSourceInner(source, ls.terminal()) catch {};
+    var terminal = ls.terminal();
+    logSourceInner(source, &terminal) catch {};
 }
 
-fn logSourceInner(source: []const u8, t: std.Io.Terminal) std.Io.Writer.Error!void {
+fn logSourceInner(source: []const u8, t: *std.Io.Terminal) std.Io.Writer.Error!void {
     @disableInstrumentation();
     const w = t.writer;
 
-    t.setColor(.dim) catch {};
+    try t.updateStyle(.{ .weight = .dim });
     try w.writeAll("=== Source ===\n");
-    t.setColor(.reset) catch {};
+    try t.setStyle(.reset);
 
     var line: usize = 1;
     try w.print("{: >5} ", .{line});
@@ -240,19 +242,19 @@ fn logSourceInner(source: []const u8, t: std.Io.Terminal) std.Io.Writer.Error!vo
             try w.print("\n{: >5} ", .{line});
         },
         '\r' => {
-            t.setColor(.cyan) catch {};
+            try t.updateStyle(.{ .color = .cyan });
             try w.writeAll("\\r");
-            t.setColor(.reset) catch {};
+            try t.setStyle(.reset);
         },
         '\t' => {
-            t.setColor(.cyan) catch {};
+            try t.updateStyle(.{ .color = .cyan });
             try w.writeAll("\\t");
-            t.setColor(.reset) catch {};
+            try t.setStyle(.reset);
         },
         else => {
-            t.setColor(.cyan) catch {};
+            try t.updateStyle(.{ .color = .cyan });
             try w.print("\\x{x:0>2}", .{c});
-            t.setColor(.reset) catch {};
+            try t.setStyle(.reset);
         },
     };
     try w.writeByte('\n');

@@ -1116,7 +1116,7 @@ pub fn alignBuffer(
     alignment: std.fmt.Alignment,
     fill: u8,
 ) Error!void {
-    const padding = if (buffer.len < width) width - buffer.len else 0;
+    const padding = width -| buffer.len;
     if (padding == 0) {
         @branchHint(.likely);
         return w.writeAll(buffer);
@@ -1177,8 +1177,14 @@ pub fn printValue(
 
     switch (fmt.len) {
         1 => switch (fmt[0]) {
-            '*' => return w.printAddress(value),
-            'f' => return value.format(w),
+            '*' => {
+                optionsForbidden(options);
+                return w.printAddress(value);
+            },
+            'f' => {
+                optionsForbidden(options);
+                return value.format(w);
+            },
             'd' => switch (@typeInfo(T)) {
                 .float, .comptime_float => return printFloat(w, value, options.toNumber(.decimal, .lower)),
                 .int, .comptime_int => return printInt(w, value, 10, .lower, options),
@@ -1188,7 +1194,10 @@ pub fn printValue(
                 else => invalidFmtError(fmt, value),
             },
             'c' => return w.printAsciiChar(value, options),
-            'u' => return w.printUnicodeCodepoint(value),
+            'u' => {
+                optionsForbidden(options);
+                return w.printUnicodeCodepoint(value);
+            },
             'b' => switch (@typeInfo(T)) {
                 .int, .comptime_int => return printInt(w, value, 2, .lower, options),
                 .@"enum" => return printInt(w, @backingInt(value), 2, .lower, options),
@@ -1210,19 +1219,19 @@ pub fn printValue(
                 .@"struct" => return value.formatNumber(w, options.toNumber(.hex, .lower)),
                 .pointer => |info| switch (info.size) {
                     .one, .slice => {
-                        const slice: []const u8 = value;
                         optionsForbidden(options);
+                        const slice: []const u8 = value;
                         return printHex(w, slice, .lower);
                     },
                     .many, .c => {
-                        const slice: [:0]const u8 = std.mem.span(value);
                         optionsForbidden(options);
+                        const slice: [:0]const u8 = std.mem.span(value);
                         return printHex(w, slice, .lower);
                     },
                 },
                 .array => {
-                    const slice: []const u8 = &value;
                     optionsForbidden(options);
+                    const slice: []const u8 = &value;
                     return printHex(w, slice, .lower);
                 },
                 .vector => return printVector(w, fmt, options, value, max_depth),
@@ -1235,19 +1244,19 @@ pub fn printValue(
                 .@"struct" => return value.formatNumber(w, options.toNumber(.hex, .upper)),
                 .pointer => |info| switch (info.size) {
                     .one, .slice => {
-                        const slice: []const u8 = value;
                         optionsForbidden(options);
+                        const slice: []const u8 = value;
                         return printHex(w, slice, .upper);
                     },
                     .many, .c => {
-                        const slice: [:0]const u8 = std.mem.span(value);
                         optionsForbidden(options);
+                        const slice: [:0]const u8 = std.mem.span(value);
                         return printHex(w, slice, .upper);
                     },
                 },
                 .array => {
-                    const slice: []const u8 = &value;
                     optionsForbidden(options);
+                    const slice: []const u8 = &value;
                     return printHex(w, slice, .upper);
                 },
                 .vector => return printVector(w, fmt, options, value, max_depth),
@@ -1280,7 +1289,10 @@ pub fn printValue(
             },
             'B' => switch (@typeInfo(T)) {
                 .int, .comptime_int => return w.printByteSize(value, .decimal, options),
-                .@"struct" => return value.formatByteSize(w, .decimal),
+                .@"struct" => {
+                    optionsForbidden(options);
+                    return value.formatByteSize(w, .decimal);
+                },
                 else => invalidFmtError(fmt, value),
             },
             'e' => switch (@typeInfo(T)) {
@@ -1304,13 +1316,17 @@ pub fn printValue(
             'B' => switch (fmt[1]) {
                 'i' => switch (@typeInfo(T)) {
                     .int, .comptime_int => return w.printByteSize(value, .binary, options),
-                    .@"struct" => return value.formatByteSize(w, .binary),
+                    .@"struct" => {
+                        optionsForbidden(options);
+                        return value.formatByteSize(w, .binary);
+                    },
                     else => invalidFmtError(fmt, value),
                 },
                 else => {},
             },
             'q' => switch (fmt[1]) {
                 'f' => {
+                    optionsForbidden(options);
                     try w.writeByte('"');
                     var buffer: [64]u8 = undefined;
                     var escaping_writer: std.sig.StringEscapeWriter = .init(w, &buffer);
@@ -1326,19 +1342,19 @@ pub fn printValue(
         3 => if (fmt[0] == 'b' and fmt[1] == '6' and fmt[2] == '4') switch (@typeInfo(T)) {
             .pointer => |info| switch (info.size) {
                 .one, .slice => {
-                    const slice: []const u8 = value;
                     optionsForbidden(options);
+                    const slice: []const u8 = value;
                     return w.printBase64(slice);
                 },
                 .many, .c => {
-                    const slice: [:0]const u8 = std.mem.span(value);
                     optionsForbidden(options);
+                    const slice: [:0]const u8 = std.mem.span(value);
                     return w.printBase64(slice);
                 },
             },
             .array => {
-                const slice: []const u8 = &value;
                 optionsForbidden(options);
+                const slice: []const u8 = &value;
                 return w.printBase64(slice);
             },
             else => invalidFmtError(fmt, value),

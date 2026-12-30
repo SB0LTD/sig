@@ -13,7 +13,6 @@ test "int comparison elision" {
     testIntEdges(i4);
 
     // TODO: support int types > 128 bits wide in other backends
-    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     // TODO: panic: integer overflow with int types > 65528 bits wide
     // TODO: LLVM generates too many parameters for wasmtime when splitting up int > 64000 bits wide

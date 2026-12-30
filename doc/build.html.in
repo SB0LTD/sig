@@ -587,6 +587,8 @@ test<span class="sgr-32_0"> success</span>
 {#header_close#}
 {#header_close#}
 
+
+
 {#header_open|How it Works#}
 <p>Learning a little bit about how the build system is structured will make it easier to
 understand why APIs are the way they are, as well as to give you a sense of the capabilities and
@@ -617,84 +619,88 @@ parallel execution of the build pipeline and {#link|caching|The Cache System#}.<
 <pre>sig build           (the Sig compiler)
 └─ maker            (build system + package manager)
   └─ configurer    (the user's build.sig logic)</pre>
-  {#header_close#}
+{#header_close#}
 
-  {#header_open|The Cache System#}
-  <p>The cache system is a key component of the Sig toolchain, both for the compiler and for the
-  build system. The compiler uses the same cache system to cache lazily-compiled compiler_rt,
-  libc, tsan, other support libraries, and the build system itself, and the build system in turn
-  uses it to cache your build artifacts.</p>
-  <p>The cache system is built around the concept of listing <strong>input files</strong> and
-  <strong>discovered files</strong> in a <strong>cache manifest</strong> file. The cache manifest
-  file is namespaced based on the non-file inputs, such as configuration options. The manifest
-  contents include inode, size, mtime, and contents hash for each file. If any file mentioned in
-  the manifest has different inode, size, or mtime, the contents are re-hashed to check if
-  anything has changed. Finally, the output directory within the <strong>sig-cache</strong>
-  directory is determined by the hash of all content hashes.</p>
-  <p>There is a <strong>global sig cache</strong> which stores artifacts that may be freely reused
-  by any <code>zig</code> invocation, and a <strong>local sig cache</strong> per project which
-  stores artifacts that are only relevant to that specific project. For example, <code>maker</code>
-  is cached globally since it can be reused by any project, but <code>configurer</code> is cached
-  locally since it pertains to one project's <code>build.sig</code> logic specifically (see
-  {#link|Configuration Phase vs Make Phase#}).</p>
-  <p>The global sig cache path can be found by examining the output of <code>zig env</code>, and the
-  default local sig cache location is in the same directory as <code>build.sig</code>, named
-  <code>.zig-cache</code>. The environment variables <code>ZIG_GLOBAL_CACHE_DIR</code> and
-  <code>ZIG_LOCAL_CACHE_DIR</code> may be used to override these default settings.</p>
-  <p><a href="https://codeberg.org/ziglang/zig/issues/30193">Automatic sig cache garbage collection</a>
-  is not yet implemented, so it is recommended to periodically delete sig cache directories to
-  prevent them from growing too large. They should never be committed to source control.</p>
-  <p>Inside a sig cache directory, there are these subdirectories:</p>
-  <ul>
-    <li><code>h</code> - manifest files<ul>
-      <li>The list of input files and discovered files along with their metadata.</li>
-      <li>Binary format; can be converted to ZON with <code>zig cache-cat</code>.</li>
-      <li>The cache system uses advisory locks on these files to coordinate between different sig
-      processes running on the same system so that they can cooperate and reuse each other's cache
-      artifacts.</li>
-    </ul></li>
-    <li><code>o</code> - build artifacts</li>
-    <li><code>z</code> - ZIR, one per .Sig source file</li>
-    <li><code>c</code> - configurations (<code>build.sig</code> results)<ul>
-      <li>Local cache only</li>
-    </ul></li>
-    <li><code>tmp</code> - temporary files</li>
-  </ul>
+{#header_open|The Cache System#}
+<p>The cache system is a key component of the Sig toolchain, both for the compiler and for the
+build system. The compiler uses the same cache system to cache lazily-compiled compiler_rt,
+libc, tsan, other support libraries, and the build system itself, and the build system in turn
+uses it to cache your build artifacts.</p>
+<p>The cache system is built around the concept of listing <strong>input files</strong> and
+<strong>discovered files</strong> in a <strong>cache manifest</strong> file. The cache manifest
+file is namespaced based on the non-file inputs, such as configuration options. The manifest
+contents include inode, size, mtime, and contents hash for each file. If any file mentioned in
+the manifest has different inode, size, or mtime, the contents are re-hashed to check if
+anything has changed. Finally, the output directory within the <strong>sig-cache</strong>
+directory is determined by the hash of all content hashes.</p>
+<p>There is a <strong>global sig cache</strong> which stores artifacts that may be freely reused
+by any <code>zig</code> invocation, and a <strong>local sig cache</strong> per project which
+stores artifacts that are only relevant to that specific project. For example, <code>maker</code>
+is cached globally since it can be reused by any project, but <code>configurer</code> is cached
+locally since it pertains to one project's <code>build.sig</code> logic specifically (see
+{#link|Configuration Phase vs Make Phase#}).</p>
+<p>The global sig cache path can be found by examining the output of <code>zig env</code>, and the
+default local sig cache location is in the same directory as <code>build.sig</code>, named
+<code>.zig-cache</code>. The environment variables <code>ZIG_GLOBAL_CACHE_DIR</code> and
+<code>ZIG_LOCAL_CACHE_DIR</code> may be used to override these default settings.</p>
+<p><a href="https://codeberg.org/ziglang/zig/issues/30193">Automatic sig cache garbage collection</a>
+is not yet implemented, so it is recommended to periodically delete sig cache directories to
+prevent them from growing too large. They should never be committed to source control.</p>
+<p>Inside a sig cache directory, there are these subdirectories:</p>
+<ul>
+<li><code>h</code> - manifest files<ul>
+<li>The list of input files and discovered files along with their metadata.</li>
+<li>Binary format; can be converted to ZON with <code>zig cache-cat</code>.</li>
+<li>The cache system uses advisory locks on these files to coordinate between different sig
+processes running on the same system so that they can cooperate and reuse each other's cache
+artifacts.</li>
+</ul></li>
+<li><code>o</code> - build artifacts</li>
+<li><code>z</code> - ZIR, one per .Sig source file</li>
+<li><code>tmp</code> - temporary files</li>
+<li>Local only:<ul>
+<li><code>c</code> - configurations (<code>build.sig</code> results)</li>
+</ul></li>
+<li>Global only:<ul>
+<li><code>p</code> - {#link|Package Storage#}</li>
+</ul></li>
+</ul>
+{#see_also|30193#}
 
-  {#header_open|Cache Poisoning#}
-  <p>Depending on what options you pass to <code>zig build</code> there may be a configuration
-  cache hit, in which case the configuration phase will be skipped.</p>
-  <p>The cache system is <em>sound and complete</em>, in the sense that there are no known false
-  positives. Other than to save space, it is never necessary to delete sig-cache directories.
-  However, false positives can be introduced by incorrect use of the build system API, for example
-  by {#link|Walking a directory during configuration#} while neglecting to call the appropriate
-  APIs to inform the build system about the additional file system dependencies.
-  Likewise, accessing the network or collecting user input from <code>build.sig</code> introduces
-  the possibility of false positives. We call configurations which expose the danger of false
-  positives <strong>poisoned</strong>. If the cache is poisoned, it means that the
-  {#link|configuration phase|Configuration Phase vs Make Phase#} had side
-  effects, or otherwise did something that could not be tracked by the cache system.</p>
-  <p>There is an escape hatch for such cases, both for the user of <code>zig build</code>, as well
-  as for the maintainer of <code>build.sig</code>.</p>
-  <p>As a maintainer of <code>build.sig</code>, when it is known that the current configuration is not
-  cacheable, it is appropriate to call {#syntax#}b.graph.poisonCache(){#endsyntax#}. This
-  explicitly marks the cache as poisoned, causing the maker process to delete the build
-  configuration file upon ingesting it since it cannot be reused.</p>
-  <p>As a user of <code>zig build</code>, one can work around unfortunate
-  <code>build.sig</code> logic which both introduces cache poisoning and neglects to declare it with
-  these command line options:</p>
-  <pre>  --cache-poison[=mode]        Override configuration caching behavior
+{#header_open|Cache Poisoning#}
+<p>Depending on what options you pass to <code>zig build</code> there may be a configuration
+cache hit, in which case the configuration phase will be skipped.</p>
+<p>The cache system is <em>sound and complete</em>, in the sense that there are no known false
+positives. Other than to save space, it is never necessary to delete sig-cache directories.
+However, false positives can be introduced by incorrect use of the build system API, for example
+by {#link|Walking a directory during configuration#} while neglecting to call the appropriate
+APIs to inform the build system about the additional file system dependencies.
+Likewise, accessing the network or collecting user input from <code>build.sig</code> introduces
+the possibility of false positives. We call configurations which expose the danger of false
+positives <strong>poisoned</strong>. If the cache is poisoned, it means that the
+{#link|configuration phase|Configuration Phase vs Make Phase#} had side
+effects, or otherwise did something that could not be tracked by the cache system.</p>
+<p>There is an escape hatch for such cases, both for the user of <code>zig build</code>, as well
+as for the maintainer of <code>build.sig</code>.</p>
+<p>As a maintainer of <code>build.sig</code>, when it is known that the current configuration is not
+cacheable, it is appropriate to call {#syntax#}b.graph.poisonCache(){#endsyntax#}. This
+explicitly marks the cache as poisoned, causing the maker process to delete the build
+configuration file upon ingesting it since it cannot be reused.</p>
+<p>As a user of <code>zig build</code>, one can work around unfortunate
+<code>build.sig</code> logic which both introduces cache poisoning and neglects to declare it with
+these command line options:</p>
+<pre>  --cache-poison[=mode]        Override configuration caching behavior
     pure                     (default) Avoid false positive cache hits
     poisoned                 Don't cache the configuration
     disallowed               Panics when cache would be poisoned
     ignored                  A little poison never hurt anybody</pre>
-  <p>In particular, by passing <code>--cache-poison=poisoned</code>, one can opt out entirely of
-  caching the build configuration, giving up the possibility of skipping configuration phase and
-  thereby avoiding any cache related bugs within the <code>build.sig</code> logic.</p>
-  <p>The preferred alternative to doing uncacheable things inside <code>build.sig</code> logic is to
-  {#link|Compiling a Tool from Source and Running It#}.</p>
-  {#header_close#}
-  {#header_close#}
+<p>In particular, by passing <code>--cache-poison=poisoned</code>, one can opt out entirely of
+caching the build configuration, giving up the possibility of skipping configuration phase and
+thereby avoiding any cache related bugs within the <code>build.sig</code> logic.</p>
+<p>The preferred alternative to doing uncacheable things inside <code>build.sig</code> logic is to
+{#link|Compiling a Tool from Source and Running It#}.</p>
+{#header_close#}
+{#header_close#}
 
 
   {#header_open|Preferred Optimization Mode#}
@@ -733,11 +739,8 @@ parallel execution of the build pipeline and {#link|caching|The Cache System#}.<
   <figure><figcaption class="shell-cap">Shell</figcaption><pre><samp><span class="sgr-0_1">/home/andy/dev/awebo/build.sig:152:37</span>: <span class="sgr-0_2">0x15643b7 in setupServer (build.sig)</span>
     const translate_c = b.dependency(&quot;translate_c&quot;, .{});
                                     <span class="sgr-32_0">^</span></samp></pre></figure>
-  <p>Open issues related to this:</p>
-  <ul>
-    <li><a href="https://codeberg.org/ziglang/zig/issues/36181">confusion around .preferred_optimize_mode, -Drelease, --release #36181</a></li>
-  </ul>
-  {#header_close#}
+{#see_also|36181#}
+{#header_close#}
 
 {#header_open|System Integration#}
 <p>Zig generally avoids introducing dependencies on the host computer running the build. When
@@ -931,25 +934,51 @@ update-protocol<span class="sgr-32m"> success</span>
 {#header_close#}
 
 {#header_open|Mutating Temporary Files#}
-<p>TODO document std.Build.addTempFiles</p>
-<p>TODO document std.Build.addMutateFiles</p>
-<p>TODO document std.Build.tmpPath</p>
+<p>The typical way to create a {#link|WriteFile#} step is via
+{#syntax#}std.Build.addWriteFiles{#endsyntax#}. In this mode, the step integrates with
+{#link|The Cache System#}. After the step completes, all files written to its <code>o</code>
+directory are assumed to be read-only. In subsequent builds, different inputs result in different
+<code>o</code> directories.</p>
+<p>Sometimes, it may be necessary to set up your build graph such that some steps mutate files in
+place. For example, perhaps you are testing a program that operates on a directory of files, such as
+<code>zig fmt</code> or <code>zig init</code>. In such cases, it is necessary to have access to a
+temporary directory that can be mutated during these steps.</p>
+<p>{#syntax#}std.Build.addTempFiles{#endsyntax#} creates a {#link|WriteFile#} step in
+{#syntax#}tmp{#endsyntax#} mode. The directory will be placed inside <code>tmp</code> rather than
+<code>o</code>, and caching will be skipped. During the
+{#link|make phase|Configuration Phase vs Make Phase#}, the step will always do all the file system
+operations, and on successful build completion, the directory will be deleted along with all other
+temporary directories. The directory is therefore eligible to be used for mutations by other
+steps.</p>
+<p>If an empty temporary directory suffices, the helper function
+{#syntax#}std.Build.tmpPath{#endsyntax#} may be used which returns the
+{#syntax#}std.Build.LazyPath{#endsyntax#} for the temporary directory.</p>
+<p>Although {#link|WriteFile#} steps in {#syntax#}tmp{#endsyntax#} mode themselves cannot be cached,
+steps that depend on their results are considered to have a dependency only on the input
+dependencies of the {#link|WriteFile#} step, and therefore the {#link|Cache Poisoning#} is prevented
+from spreading.</p>
+<p>Finally, {#syntax#}std.Build.addMutateFiles{#endsyntax#} creates {#link|WriteFile#}
+steps in a third mode, which accepts the {#syntax#}LazyPath{#endsyntax#} directory in which files
+are mutated. This is an escape hatch that may lead to confusion if not used carefully. For example,
+perhaps the data you are working with is extremely large and must therefore be persisted as both an
+input and an output across multiple builds.</p>
+{#see_also|38173#}
 {#header_close#}
 {#header_close#}
 
-  {#header_open|Interacting with Other Languages#}
-  <p>Although pure Zig projects have no need for creating or linking to C libraries, they are
-  useful for projects that interact with other programming languages.</p>
+{#header_open|Interacting with Other Languages#}
+<p>Although pure Zig projects have no need for creating or linking to C libraries, they are
+useful for projects that interact with other programming languages.</p>
 
-  {#header_open|Static Library#}
-  <p>This build script creates a static library from Zig code, and then also an executable from
-  other Zig code that consumes it.</p>
-  {#code|simple-static-library/fizzbuzz.sig#}
-  {#code|simple-static-library/demo.sig#}
-  {#code|simple-static-library/build.sig#}
+{#header_open|Static Library#}
+<p>This build script creates a static library from Zig code, and then also an executable from
+other Zig code that consumes it.</p>
+{#code|simple-static-library/fizzbuzz.sig#}
+{#code|simple-static-library/demo.sig#}
+{#code|simple-static-library/build.sig#}
 
-  <p>In this case, only the static library ends up being installed:</p>
-  <pre><code>zig-out/
+<p>In this case, only the static library ends up being installed:</p>
+<pre><code>zig-out/
 └── lib
   └── libfizzbuzz.a</code></pre>
   <p>However, if you look closely, the build script contains an option to also install the demo.
@@ -959,25 +988,25 @@ update-protocol<span class="sgr-32m"> success</span>
 │   └── demo
 └── lib
   └── libfizzbuzz.a</code></pre>
-  <p>Note that despite the unconditional call to <code>addExecutable</code>, the build system in
-  fact does not waste any time building the <code>demo</code> executable unless it is requested
-  with <code>-Denable-demo</code>, because the build system is based on a Directed Acyclic Graph
-  with dependency edges.</p>
-  {#header_close#}
+<p>Note that despite the unconditional call to <code>addExecutable</code>, the build system in
+fact does not waste any time building the <code>demo</code> executable unless it is requested
+with <code>-Denable-demo</code>, because the build system is based on a Directed Acyclic Graph
+with dependency edges.</p>
+{#header_close#}
 
-  {#header_open|Dynamic Library#}
-  <p>Here we keep all the files the same from the {#link|Static Library#} example, except
-  the <code>build.sig</code> file is changed.</p>
-  {#code|dynamic-library/build.sig#}
-  <p>Output:</p>
+{#header_open|Dynamic Library#}
+<p>Here we keep all the files the same from the {#link|Static Library#} example, except
+the <code>build.sig</code> file is changed.</p>
+{#code|dynamic-library/build.sig#}
+<p>Output:</p>
 <pre><code>zig-out
 └── lib
   ├── libfizzbuzz.so -&gt; libfizzbuzz.so.1
   ├── libfizzbuzz.so.1 -&gt; libfizzbuzz.so.1.2.3
   └── libfizzbuzz.so.1.2.3</code></pre>
-  <p>As in the static library example, to make an executable link against it, use code like this:
-  {#syntax#}exe.linkLibrary(libfizzbuzz);{#endsyntax#}</p>
-  {#header_close#}
+<p>As in the static library example, to make an executable link against it, use code like this:
+{#syntax#}exe.linkLibrary(libfizzbuzz);{#endsyntax#}</p>
+{#header_close#}
 
   {#header_open|Depending on a Library#}
   <p>There are two ways to satisfy library dependencies:</p>
@@ -1042,29 +1071,26 @@ update-protocol<span class="sgr-32m"> success</span>
 <figure><figcaption class="shell-cap">Shell</figcaption><pre><samp>$ <kbd>zig fetch --save git+https://github.com/andrewrk/mime</kbd>
 <span class="sgr-32_1">info</span>: <span class="sgr-0_0">resolved to commit 4535b74bd5fcaa03e22f2f25af164a4c6253af00</span>
 </samp></pre></figure>
-  {#code|add-dependency/fetched.diff#}
-  <p>Once the dependency is declared in the manifest file, it can be
-  <strong>instantiated</strong> from <code>build.sig</code> by providing the <em>package options</em>.</p>
-  {#code|add-dependency/build.sig.diff#}
-  <p>By calling the {#syntax#}dependency{#endsyntax#} function, we are creating a <strong>Package Instance</strong>,
-  or receiving an already-made one.</p>
-  <p>It is possible, due to an ancestor in the dependency tree using {#link|Canonical Package Configuration Options#},
-  to receive a Package Instance whose options differ from our requested ones.</p>
-  <p>In this code snippet, we depend on the "mime" module exposed by the package. Full list of things
-  that can be exposed:</p>
-  <ul>
-    <li>Modules</li>
-    <li>{#link|Compile#} steps</li>
-    <li>Named lazy paths</li>
-    <li>{#link|WriteFile#} steps</li>
-    <li>All the files of the package are always available to access as lazy paths.</li>
-  </ul>
-  <p>See the {#syntax#}std.Build.Dependency{#endsyntax#} API documentation for precise details.</p>
-  <p>Open issues related to this:</p>
-  <ul>
-    <li><a href="https://codeberg.org/ziglang/zig/issues/37889">make sig fetch be able to install package by name from global cache #37889</a></li>
-  </ul>
-  {#header_close#}
+{#code|add-dependency/fetched.diff#}
+<p>Once the dependency is declared in the manifest file, it can be
+<strong>instantiated</strong> from <code>build.sig</code> by providing the <em>package options</em>.</p>
+{#code|add-dependency/build.sig.diff#}
+<p>By calling the {#syntax#}dependency{#endsyntax#} function, we are creating a <strong>Package Instance</strong>,
+or receiving an already-made one.</p>
+<p>It is possible, due to an ancestor in the dependency tree using {#link|Canonical Package Configuration Options#},
+to receive a Package Instance whose options differ from our requested ones.</p>
+<p>In this code snippet, we depend on the "mime" module exposed by the package. Full list of things
+that can be exposed:</p>
+<ul>
+<li>Modules</li>
+<li>{#link|Compile#} steps</li>
+<li>Named lazy paths</li>
+<li>{#link|WriteFile#} steps</li>
+<li>All the files of the package are always available to access as lazy paths.</li>
+</ul>
+<p>See the {#syntax#}std.Build.Dependency{#endsyntax#} API documentation for precise details.</p>
+{#see_also|37889#}
+{#header_close#}
 
   {#header_open|Running a Tool from a Dependency#}
   <p>TODO</p>
@@ -1084,17 +1110,13 @@ update-protocol<span class="sgr-32m"> success</span>
   <p>{#link|Importing a Lazy Dependency#} is possible.</p>
   {#header_close#}
 
-  {#header_open|Importing a Lazy Dependency#}
-  <p>{#link|Importing Configuration Logic#} is also possible for {#link|Lazy Dependencies#} via
-  the {#syntax#}std.Build.lazyImport{#endsyntax#} function.</p>
-  {#code|lazy-import/build.sig.zon#}
-  {#code|lazy-import/build.sig#}
-  <p>Open issues related to this:</p>
-  <ul>
-    <li><a href="https://codeberg.org/ziglang/zig/issues/37879">add std.Build.lazyImportStep #37879</a></li>
-    <li><a href="https://codeberg.org/ziglang/zig/issues/37880">make std.Build.lazyImport O(1) #37880</a></li>
-  </ul>
-  {#header_close#}
+{#header_open|Importing a Lazy Dependency#}
+<p>{#link|Importing Configuration Logic#} is also possible for {#link|Lazy Dependencies#} via
+the {#syntax#}std.Build.lazyImport{#endsyntax#} function.</p>
+{#code|lazy-import/build.sig.zon#}
+{#code|lazy-import/build.sig#}
+{#see_also|37879|37880#}
+{#header_close#}
 
   {#header_open|Package Storage#}
   <p>Fetched packages are stored locally in the <code>zig-pkg</code> directory of the project root
@@ -1187,19 +1209,15 @@ nasm<span class="sgr-0_2"> nasm-3.0.1-B_NnpQpTAAA25UxvqONakXtmj-a78PGe3xfgyDFget
 └─ zlib<span class="sgr-0_2"> zlib-1.3.1-ZZQ7ldENAAA7qJjUXP6E6xnRuV-jDL9dyoJFc_eb3zQ6</span> (selected: zlib-2.0.0+1.3.2-ZZQ7lTERAAAVMpRUpMKNUAri9uNfXQfv1jq9x1XvxQ-N)
   └─ zlib<span class="sgr-0_2"> zlib-1.3.2-__8AANXpEADvBXGMSfhczMTZVAA-TkkE4ecoohAR7s3p</span>
 </samp></pre></figure>
-  <p>Here we observe that the {#link|Lazy Dependencies#} <code>mbedtls</code> and
-  <code>openssl</code> were not yet needed and therefore have not been fetched.</p>
-  <p>We also see that there was a {#link|Version Conflict|Version Conflicts#}, which was
-  {#link|resolved via selection|Conflict Resolution via Selection#}. <code>nasm</code> requested
-  <code>zlib</code> <code>1.3.1</code>, but received <code>2.0.0+1.3.2</code> instead, because
-  the root package declared a direct dependency on <code>zlib</code>, as you can see in
-  <code>build.sig.zon</code> above.</p>
-  <p>Open issues related to this:</p>
-  <ul>
-    <li><a href="https://codeberg.org/ziglang/zig/issues/37884">make --print-tree point out unversioned packages #37884</a></li>
-    <li><a href="https://codeberg.org/ziglang/zig/issues/37885">additional tooling like --print-tree but is based on Configuration and shows package instances #37885</a></li>
-  </ul>
-  {#header_close#}
+<p>Here we observe that the {#link|Lazy Dependencies#} <code>mbedtls</code> and
+<code>openssl</code> were not yet needed and therefore have not been fetched.</p>
+<p>We also see that there was a {#link|Version Conflict|Version Conflicts#}, which was
+{#link|resolved via selection|Conflict Resolution via Selection#}. <code>nasm</code> requested
+<code>zlib</code> <code>1.3.1</code>, but received <code>2.0.0+1.3.2</code> instead, because
+the root package declared a direct dependency on <code>zlib</code>, as you can see in
+<code>build.sig.zon</code> above.</p>
+{#see_also|37884|37885#}
+{#header_close#}
 
   {#header_open|Lazy Dependencies#}
   <p>All dependencies must be declared in the {#link|Manifest File#} but that does not mean they
@@ -1709,27 +1727,21 @@ $ tree sig-out
 
 {#header_close#}
 
-  {#header_open|Step Reference#}
-  {#header_open|Archive#}
-  <p><a href="./std/#std.Build.Step.Archive">API Documentation</a></p>
-  <p>Creates a tar or zip archive.</p>
-  <p>Currently supported formats:</p>
-  <ul>
-    <li>.tar</li>
-    <li>.tar.gz</li>
-  </ul>
-  <p>Usage examples:</p>
-  <ul>
-    <li>{#link|Dealing With One or More Generated Files#}</li>
-  </ul>
-  <p>Open issues related to this:</p>
-  <ul>
-    <li><a href="https://codeberg.org/ziglang/zig/issues/37536">add zip compression support to std #37536</a></li>
-    <li><a href="https://codeberg.org/ziglang/zig/issues/37881">add xz compression to std #37881</a></li>
-    <li><a href="https://codeberg.org/ziglang/zig/issues/37882">add zstd compression to std #37882</a></li>
-    <li><a href="https://codeberg.org/ziglang/zig/issues/37883">Archive step feature completion #37883</a></li>
-  </ul>
-  {#header_close#}
+{#header_open|Step Reference#}
+{#header_open|Archive#}
+<p><a href="./std/#std.Build.Step.Archive">API Documentation</a></p>
+<p>Creates a tar or zip archive.</p>
+<p>Currently supported formats:</p>
+<ul>
+<li>.tar</li>
+<li>.tar.gz</li>
+</ul>
+<p>Usage examples:</p>
+<ul>
+<li>{#link|Dealing With One or More Generated Files#}</li>
+</ul>
+{#see_also|37536|37881|37882|37883#}
+{#header_close#}
 
   {#header_open|Compile#}
   <p><a href="./std/#std.Build.Step.Compile">API Documentation</a></p>
@@ -1887,18 +1899,15 @@ $ tree sig-out
   <p>May also include {#link|paths|Top Level Field: paths#} and {#link|version|Top Level Field: version#}
   which provides those values in the case that the package lacks a <code>build.sig.zon</code> file.</p>
 
-  {#header_open|url#}
-  <p>String. </p>
-  <p>When updating this field to a new URL, be sure to delete the corresponding
-  <code>hash</code>, otherwise you are communicating that you expect to find the old hash at
-  the new URL. If the contents of a URL change this will result in a hash mismatch
-  which will prevent sig from using it.</p>
-  <p>TODO document path-based URLs</p>
-  <p>Open issues related to this:</p>
-  <ul>
-    <li><a href="https://codeberg.org/ziglang/zig/issues/37886">url-less dependencies #37886</a></li>
-  </ul>
-  {#header_close#}
+{#header_open|url#}
+<p>String. </p>
+<p>When updating this field to a new URL, be sure to delete the corresponding
+<code>hash</code>, otherwise you are communicating that you expect to find the old hash at
+the new URL. If the contents of a URL change this will result in a hash mismatch
+which will prevent sig from using it.</p>
+<p>TODO document path-based URLs</p>
+{#see_also|37886#}
+{#header_close#}
 
   {#header_open|hash#}
   <p>String.</p>
@@ -1923,31 +1932,27 @@ $ tree sig-out
   makes the dependency only get fetched if it is actually used.</p>
   {#header_close#}
 
-  {#header_open|unversioned#}
-  <p>List. Required.</p>
-  <p>Specifies a set of packages in the dependency subtree that are exempt from the default rule that
-  prevents a package from being instantiated multiple times with different options.</p>
-  <p>Example:</p>
-  <pre><code>.unversioned = .{
+{#header_open|unversioned#}
+<p>List. Required.</p>
+<p>Specifies a set of packages in the dependency subtree that are exempt from the default rule that
+prevents a package from being instantiated multiple times with different options.</p>
+<p>Example:</p>
+<pre><code>.unversioned = .{
   "foo.bar",
   "baz",
 },</code></pre>
-  <p>Open issues related to this:</p>
-  <ul>
-    <li><a href="https://codeberg.org/ziglang/zig/issues/37888">invalid package path errors: attach them to manifest AST nodes #37888</a></li>
-  </ul>
-  {#header_close#}
-  {#header_close#}
+{#see_also|37888#}
+{#header_close#}
+{#header_close#}
 
-  {#header_open|Top Level Field: paths#}
-  <p>List. Required.</p>
-  <p>Specifies the set of files and directories that are included in this package.
-  Paths are relative to the build root. Use the empty string (<code>&quot;&quot;</code>) to refer to
-  the build root itself.</p>
-  <p>Only files included in the package are used to compute a package&#39;s <code>hash</code>.</p>
-  {#header_close#}
-  {#header_close#}
-
+{#header_open|Top Level Field: paths#}
+<p>List. Required.</p>
+<p>Specifies the set of files and directories that are included in this package.
+Paths are relative to the build root. Use the empty string (<code>&quot;&quot;</code>) to refer to
+the build root itself.</p>
+<p>Only files included in the package are used to compute a package&#39;s <code>hash</code>.</p>
+{#header_close#}
+{#header_close#}
 </main>
 </body>
 </html>

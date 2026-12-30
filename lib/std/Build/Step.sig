@@ -134,11 +134,11 @@ pub fn dump(step: *Step, t: *std.Io.Terminal) void {
     } else {
         const field = "debug_stack_frames_count";
         comptime assert(@hasField(Build.Graph, field));
-        t.setColor(.yellow) catch {};
+        t.updateStyle(.{ .color = .yellow }) catch {};
         w.print("name: {q}. no stack trace collected for this step, see std.Build.Graph." ++ field ++ "\n", .{
             step.name,
         }) catch {};
-        t.setColor(.reset) catch {};
+        t.setStyle(.reset) catch {};
     }
 }
 
