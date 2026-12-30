@@ -6,7 +6,8 @@ never writes to master and never starts a release.
 
 | File | What it does |
 |---|---|
-| `fetch_upstream.sh` | Gets upstream's history from the GitHub mirror, then the newest commits from Codeberg |
+| `fetch_upstream.sh` | Asks Codeberg for upstream's newest commit and gets it with its history from GitHub |
+| `review_branch.sh` | Goes on with the review branch, or starts again from master when master is as far |
 | `integrate.py` | Merges the waiting commits, in Sig's names |
 | `manifest.json` | The last upstream commit that is in this tree |
 | `test_integrate.py` | Tests of both, on made-up histories |
@@ -19,7 +20,8 @@ repository's README. They reach master when the review branch is merged.
 Open a pull request from `sig-sync/upstream` to master yourself: checks do not
 run on a pull request that a workflow opens. The code merged without a conflict,
 which does not mean that it compiles, so wait for the checks. Use a merge commit.
-The next sync starts again from master.
+The next sync starts again from master, also when the commits reached it through
+another branch.
 
 Whether the bootstrap compiler has to be rebuilt, and when to release, is decided
 after the merge.

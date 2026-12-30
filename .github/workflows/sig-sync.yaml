@@ -35,34 +35,24 @@ jobs:
           ref: master
           fetch-depth: 1
 
-      - name: Continue the review branch, or start it from master
+      - name: Fetch upstream
         run: |
           set -euo pipefail
           git config user.name  "sig-sync[bot]"
           git config user.email "sig-sync@users.noreply.github.com"
-          manifest=tools/sig_sync/manifest.json
           # The tools of master run, also on an older review branch.
           cp -r tools/sig_sync "$RUNNER_TEMP/tools"
           cp ci/normalize-sovereign.sh "$RUNNER_TEMP/tools/"
-          on_master="$(jq -er .last_integrated_commit "$manifest")"
-          if git fetch --quiet --depth=1 origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"; then
-            on_branch="$(git show "origin/$BRANCH:$manifest" | jq -er .last_integrated_commit)"
-            if [ "$on_branch" = "$on_master" ]; then
-              echo "The review branch was merged: starting again from master"
-            else
-              echo "Continuing the review branch at upstream $on_branch"
-              git switch --quiet --detach "origin/$BRANCH"
-            fi
-          fi
-          echo "START=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
-
-      - name: Fetch upstream
-        run: |
-          set -euo pipefail
           manifest=tools/sig_sync/manifest.json
           bash "$RUNNER_TEMP/tools/fetch_upstream.sh" \
             "$(jq -er '.last_integrated_commit | select(test("^[0-9a-f]{40}$"))' "$manifest")" \
             "$(jq -er .last_integration_timestamp "$manifest")"
+
+      - name: Continue the review branch, or start it from master
+        run: |
+          set -euo pipefail
+          bash "$RUNNER_TEMP/tools/review_branch.sh" "$BRANCH"
+          echo "START=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
 
       - name: Integrate the waiting commits
         id: integrate
