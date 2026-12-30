@@ -210,10 +210,16 @@ class Case(unittest.TestCase):
         subprocess.run(["git", "update-ref", "refs/heads/of-a-fork", newest], cwd=full, check=True)
         named = os.path.join(self.tmp.name, "api.json")
         with open(named, "w") as f:
-            json.dump({"commit": {"id": newest}}, f)
+            json.dump([{"sha": newest, "parents": [{"sha": cursor}]}, {"sha": cursor, "parents": []}], f)
+        # A commit that no copy on GitHub has yet: the one before it is taken.
+        early = os.path.join(self.tmp.name, "early.json")
+        with open(early, "w") as f:
+            json.dump([{"sha": "1" * 40, "parents": [{"sha": newest}, {"sha": "2" * 40}]}, {"sha": "2" * 40, "parents": [{"sha": cursor}]},
+                       {"sha": newest, "parents": [{"sha": cursor}]}, {"sha": cursor, "parents": []}], f)
         nothing = url(os.path.join(self.tmp.name, "nothing"))
         script = os.path.join(HERE, "fetch_upstream.sh").replace("\\", "/")
         for case in ({"SIG_SYNC_MIRROR": url(full), "SIG_SYNC_UPSTREAM": nothing, "SIG_SYNC_API": url(named)},
+                     {"SIG_SYNC_MIRROR": url(full), "SIG_SYNC_UPSTREAM": nothing, "SIG_SYNC_API": url(early)},
                      {"SIG_SYNC_MIRROR": url(mirror), "SIG_SYNC_UPSTREAM": url(source), "SIG_SYNC_API": ""}):
             run = subprocess.run([shutil.which("bash"), script, cursor, str(int(time.time()))], cwd=self.dir, env=dict(os.environ, **case), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8")
             self.assertEqual(run.returncode, 0, run.stdout)
