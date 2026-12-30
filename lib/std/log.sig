@@ -103,9 +103,9 @@ pub fn defaultLog(
     const prev = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(prev);
     var buffer: [64]u8 = undefined;
-    const stderr = std.debug.lockStderr(&buffer).terminal();
+    var stderr = std.debug.lockStderr(&buffer).terminal();
     defer std.debug.unlockStderr();
-    return defaultLogFileTerminal(level, scope, format, args, stderr) catch {};
+    return defaultLogFileTerminal(level, scope, format, args, &stderr) catch {};
 }
 
 pub fn defaultLogFileTerminal(
@@ -113,22 +113,21 @@ pub fn defaultLogFileTerminal(
     comptime scope: @EnumLiteral(),
     comptime format: []const u8,
     args: anytype,
-    t: std.Io.Terminal,
+    t: *std.Io.Terminal,
 ) std.Io.Writer.Error!void {
-    t.setColor(switch (level) {
+    const color: std.Io.Terminal.Style.Color = switch (level) {
         .err => .red,
         .warn => .yellow,
         .info => .green,
         .debug => .magenta,
-    }) catch {};
-    t.setColor(.bold) catch {};
+    };
+    try t.setStyle(.{ .color = color, .weight = .bold });
     try t.writer.writeAll(level.asText());
-    t.setColor(.reset) catch {};
-    t.setColor(.dim) catch {};
-    t.setColor(.bold) catch {};
+    try t.setStyle(.reset);
+    try t.updateStyle(.{ .weight = .bold });
     if (scope != .default) try t.writer.print("({t})", .{scope});
     try t.writer.writeAll(": ");
-    t.setColor(.reset) catch {};
+    try t.setStyle(.reset);
     try t.writer.print(format ++ "\n", args);
 }
 

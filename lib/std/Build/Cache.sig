@@ -115,7 +115,7 @@ fn resolveAppendPath(cache: *const Cache, contents: *std.ArrayList(u8), path: Pa
     const cwd = cache.cwd;
     const path_start = contents.items.len;
 
-    const resolved_path = try std.fs.path.resolveAlloc(gpa, &.{
+    const resolved_path = try Io.Dir.path.resolveAlloc(gpa, &.{
         path.root_dir.path orelse cwd,
         path.subPathOrDot(),
     });
@@ -124,10 +124,10 @@ fn resolveAppendPath(cache: *const Cache, contents: *std.ArrayList(u8), path: Pa
     for (cache.prefixes(), 0..) |prefix, i| {
         const pp = prefix.path orelse continue;
         contents.shrinkRetainingCapacity(path_start);
-        try std.fs.path.relativeAppend(gpa, contents, cwd, null, pp, resolved_path);
+        try Io.Dir.path.relativeAppend(gpa, contents, cwd, null, pp, resolved_path);
         const relative = contents.items[path_start..];
 
-        var component_iterator: std.fs.path.NativeComponentIterator = .init(relative);
+        var component_iterator: Io.Dir.path.NativeComponentIterator = .init(relative);
         if (component_iterator.root() != null) continue;
         const first_component = component_iterator.first();
         if (first_component != null and mem.eql(u8, first_component.?.name, "..")) continue;
@@ -2502,7 +2502,7 @@ test "cache file and then recall it" {
 
     try tmp.dir.writeFile(io, .{ .sub_path = temp_file, .data = "Hello, world!\n" });
     const tmp_directory: Directory = .{
-        .path = try std.fs.path.join(testing.allocator, &.{std.testing.TmpDir.parent_dir_path}),
+        .path = try Io.Dir.path.join(testing.allocator, &.{std.testing.TmpDir.parent_dir_path}),
         .handle = tmp.dir,
     };
     defer testing.allocator.free(tmp_directory.path.?);
@@ -2581,7 +2581,7 @@ test "check that changing a file causes cache miss" {
 
     try tmp.dir.writeFile(io, .{ .sub_path = temp_file, .data = original_temp_file_contents });
     const tmp_directory: Directory = .{
-        .path = try std.fs.path.join(testing.allocator, &.{std.testing.TmpDir.parent_dir_path}),
+        .path = try Io.Dir.path.join(testing.allocator, &.{std.testing.TmpDir.parent_dir_path}),
         .handle = tmp.dir,
     };
     defer testing.allocator.free(tmp_directory.path.?);
@@ -2668,7 +2668,7 @@ test "changed metadata of input file but same digest causes hit" {
 
     try tmp.dir.writeFile(io, .{ .sub_path = input_file_name, .data = input_file_contents });
     const tmp_directory: Directory = .{
-        .path = try std.fs.path.join(gpa, &.{std.testing.TmpDir.parent_dir_path}),
+        .path = try Io.Dir.path.join(gpa, &.{std.testing.TmpDir.parent_dir_path}),
         .handle = tmp.dir,
     };
     defer gpa.free(tmp_directory.path.?);
@@ -2804,7 +2804,7 @@ test "Manifest with files added after initial hash" {
     try tmp.dir.writeFile(io, .{ .sub_path = temp_file1, .data = "Hello, world!\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = temp_file2, .data = "Hello world the second!\n" });
     const tmp_directory: Directory = .{
-        .path = try std.fs.path.join(testing.allocator, &.{std.testing.TmpDir.parent_dir_path}),
+        .path = try Io.Dir.path.join(testing.allocator, &.{std.testing.TmpDir.parent_dir_path}),
         .handle = tmp.dir,
     };
     defer testing.allocator.free(tmp_directory.path.?);

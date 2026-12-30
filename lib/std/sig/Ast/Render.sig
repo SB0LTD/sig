@@ -1742,7 +1742,7 @@ fn renderBuiltinCall(
                 error.InvalidLiteral => break :f,
             };
             defer r.gpa.free(imported_string);
-            const new_string = try std.fs.path.resolvePosix(r.gpa, &.{ prefix, imported_string });
+            const new_string = try std.Io.Dir.path.resolvePosix(r.gpa, &.{ prefix, imported_string });
             defer r.gpa.free(new_string);
 
             try renderToken(r, builtin_token + 1, .none); // (

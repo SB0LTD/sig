@@ -85,7 +85,7 @@ pub const DebugInfoSearchPaths = struct {
             .global_debug = &.{
                 "/usr/lib/debug",
             },
-            .exe_dir = std.fs.path.dirname(exe_path) orelse ".",
+            .exe_dir = Io.Dir.path.dirname(exe_path) orelse ".",
         };
         @compileError("std.Options.elf_debug_info_search_paths must be provided");
     }

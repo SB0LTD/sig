@@ -637,7 +637,7 @@ fn resolveAbiAndDynamicLinker(
                         // Separate path and args.
                         const path_end = mem.findAny(u8, path_maybe_args, &.{ ' ', '\t', 0 }) orelse path_maybe_args.len;
                         const unvalidated_path = path_maybe_args[0..path_end];
-                        if (!fs.path.isAbsolute(unvalidated_path)) break :failure .invalid_executable;
+                        if (!Io.Dir.path.isAbsolute(unvalidated_path)) break :failure .invalid_executable;
                         @memcpy(file_name_buffer[0..unvalidated_path.len], unvalidated_path);
                         file_name = file_name_buffer[0..unvalidated_path.len];
                         following_shebang = true;
@@ -797,7 +797,7 @@ fn detectAbiAndDynamicLinkerFromFile(
 
                 // Use it to determine ABI.
                 for (ld_info_list) |ld_info| {
-                    if (std.mem.endsWith(u8, interp.get().?, fs.path.basename(ld_info.ld.get().?))) {
+                    if (std.mem.endsWith(u8, interp.get().?, Io.Dir.path.basename(ld_info.ld.get().?))) {
                         result.abi = ld_info.abi;
                         if (look_for_ld) result.dynamic_linker = interp;
                         got_abi = true;
@@ -895,7 +895,7 @@ fn detectAbiAndDynamicLinkerFromFile(
 
             // There is no `DT.RUNPATH` so we try to find `libc.so.6` inside the same directory as
             // the dynamic linker.
-            if (fs.path.dirname(real_dl_path)) |rpath| {
+            if (Io.Dir.path.dirname(real_dl_path)) |rpath| {
                 if (glibc.verFromRPath(io, rpath)) |ver| {
                     result.native_glibc_version = ver;
                     return result;
@@ -908,7 +908,7 @@ fn detectAbiAndDynamicLinkerFromFile(
             // Before glibc 2.34, the dynamic linker was installed as `ld-X.Y.so`, so the version
             // may be present in its file name.
             result.native_glibc_version = glibc.verFromLinkName(
-                fs.path.basename(real_dl_path),
+                Io.Dir.path.basename(real_dl_path),
                 "ld-",
             ) catch |err| switch (err) {
                 error.UnrecognizedGnuLibCFileName,

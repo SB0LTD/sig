@@ -3072,9 +3072,9 @@ const Compiler = struct {
                 .link_libc = config.flags.link_libc,
             })) {
                 .bad_dl, .bad_os_or_cpu => {
-                    std.log.info("skipping execution because host {q} cannot " ++
+                    std.log.info("skipping execution because host {qf} cannot " ++
                         "execute binaries for foreign target {q}", .{
-                        try runner.host.zigTriple(arena), comp.target.triple,
+                        std.fmt.alt(&runner.host, .printZigTriple), comp.target.triple,
                     });
                     return;
                 },

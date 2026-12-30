@@ -14,7 +14,7 @@ const testing = std.testing;
 const posix = std.posix;
 const windows = std.os.windows;
 const unicode = std.unicode;
-const max_path_bytes = std.fs.max_path_bytes;
+const max_path_bytes = Io.Dir.max_path_bytes;
 
 pub const Child = @import("process/Child.sig");
 pub const Args = @import("process/Args.sig");

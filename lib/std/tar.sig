@@ -796,7 +796,7 @@ fn extractInner(
 fn createDirAndFile(io: Io, dir: Io.Dir, file_name: []const u8, permissions: Io.File.Permissions) !Io.File {
     const fs_file = dir.createFile(io, file_name, .{ .exclusive = true, .permissions = permissions }) catch |err| {
         if (err == error.FileNotFound) {
-            if (std.fs.path.dirname(file_name)) |dir_name| {
+            if (Io.Dir.path.dirname(file_name)) |dir_name| {
                 try dir.createDirPath(io, dir_name);
                 return try dir.createFile(io, file_name, .{ .exclusive = true, .permissions = permissions });
             }
@@ -810,7 +810,7 @@ fn createDirAndFile(io: Io, dir: Io.Dir, file_name: []const u8, permissions: Io.
 fn createDirAndSymlink(io: Io, dir: Io.Dir, link_name: []const u8, file_name: []const u8) !void {
     dir.symLink(io, link_name, file_name, .{}) catch |err| {
         if (err == error.FileNotFound) {
-            if (std.fs.path.dirname(file_name)) |dir_name| {
+            if (Io.Dir.path.dirname(file_name)) |dir_name| {
                 try dir.createDirPath(io, dir_name);
                 return try dir.symLink(io, link_name, file_name, .{});
             }
@@ -1083,8 +1083,8 @@ test Iterator {
     var reader: Io.Reader = .fixed(data);
 
     // User provided buffers to the iterator
-    var file_name_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    var link_name_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var file_name_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+    var link_name_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     // Create iterator
     var it: Iterator = .init(&reader, .{
         .file_name_buffer = &file_name_buffer,
@@ -1171,9 +1171,9 @@ test extract {
 }
 
 fn normalizePath(bytes: []u8) []u8 {
-    const canonical_sep = std.fs.path.sep_posix;
-    if (std.fs.path.sep == canonical_sep) return bytes;
-    mem.replaceScalar(u8, bytes, std.fs.path.sep, canonical_sep);
+    const canonical_sep = Io.Dir.path.sep_posix;
+    if (Io.Dir.path.sep == canonical_sep) return bytes;
+    mem.replaceScalar(u8, bytes, Io.Dir.path.sep, canonical_sep);
     return bytes;
 }
 

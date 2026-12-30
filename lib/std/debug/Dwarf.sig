@@ -222,7 +222,7 @@ pub const CompileUnit = struct {
                 const file_entry = &slc.files[file_index];
                 if (file_entry.dir_index >= slc.directories.len) return bad();
                 const dir_name = slc.directories[file_entry.dir_index].path;
-                const file_name = try std.fs.path.join(text_arena, &.{ dir_name, file_entry.path });
+                const file_name = try Io.Dir.path.join(text_arena, &.{ dir_name, file_entry.path });
                 return .{ .line = entry.line, .column = entry.column, .file_name = file_name };
             }
         };

@@ -2091,19 +2091,19 @@ const PrintPkgTree = struct {
         try w.writeAll(dep_name);
 
         const pkg_hash = opt_pkg_hash orelse {
-            try terminal.setColor(.red);
+            try terminal.updateStyle(.{ .color = .red });
             try w.writeAll(" (missing hash)\n");
-            try terminal.setColor(.reset);
+            try terminal.setStyle(.reset);
             return;
         };
-        try terminal.setColor(.dim);
+        try terminal.updateStyle(.{ .weight = .dim });
         try w.print(" {s}", .{pkg_hash.toSlice()});
-        try terminal.setColor(.reset);
+        try terminal.setStyle(.reset);
 
         const child_fetch = ppt.job_queue.table.get(opt_selected_hash orelse pkg_hash) orelse {
-            try terminal.setColor(.red);
+            try terminal.updateStyle(.{ .color = .red });
             try w.writeAll(" (fetch failed)\n");
-            try terminal.setColor(.reset);
+            try terminal.setStyle(.reset);
             return;
         };
 
@@ -2117,9 +2117,9 @@ const PrintPkgTree = struct {
                         try w.print(" (selected: {s})", .{selected_hash.toSlice()});
                     },
                     .gt => {
-                        try terminal.setColor(.red);
+                        try terminal.updateStyle(.{ .color = .red });
                         try w.print(" (selected: {s})", .{selected_hash.toSlice()});
-                        try terminal.setColor(.reset);
+                        try terminal.setStyle(.reset);
                     },
                 }
             }
@@ -2128,9 +2128,9 @@ const PrintPkgTree = struct {
         switch (child_fetch.lazy_status) {
             .eager, .available => {},
             .unavailable => {
-                try terminal.setColor(.yellow);
+                try terminal.updateStyle(.{ .color = .yellow });
                 try w.writeAll(" (not fetched)\n");
-                try terminal.setColor(.reset);
+                try terminal.setStyle(.reset);
                 return;
             },
         }
@@ -2141,9 +2141,9 @@ const PrintPkgTree = struct {
 
         const project_id: Package.ProjectId = .init(child_fetch.manifest.name, child_fetch.manifest.id);
         if (ppt.fork_set.getKeyPtrAdapted(project_id, @as(Fetch.JobQueue.Fork.Adapter, .{}))) |fork| {
-            try terminal.setColor(.yellow);
+            try terminal.updateStyle(.{ .color = .yellow });
             try w.print(" (fork: {f})", .{fork.path});
-            try terminal.setColor(.reset);
+            try terminal.setStyle(.reset);
         }
 
         try w.writeByte('\n');
@@ -2788,13 +2788,11 @@ fn cmdLibC(gpa: Allocator, graph: *Graph, args: []const []const u8) !void {
             libc_installation,
             environ_map,
         ) catch |err| {
-            const zig_target = try target.zigTriple(arena);
-            fatal("unable to detect libc for target {s}: {t}", .{ zig_target, err });
+            fatal("unable to detect libc for target {f}: {t}", .{ std.fmt.alt(&target, .printZigTriple), err });
         };
 
         if (libc_dirs.libc_include_dir_list.len == 0) {
-            const zig_target = try target.zigTriple(arena);
-            fatal("no include dirs detected for target {s}", .{zig_target});
+            fatal("no include dirs detected for target {f}", .{std.fmt.alt(&target, .printZigTriple)});
         }
 
         for (libc_dirs.libc_include_dir_list) |include_dir| {
@@ -3207,7 +3205,7 @@ fn makeSteps(
                 first = false;
             }
             if (!first) w.writeByte(')') catch {};
-            try t.setColor(.reset);
+            try t.setStyle(.reset);
         }
 
         w.writeByte('\n') catch {};
@@ -3221,10 +3219,7 @@ fn makeSteps(
         var print_node: PrintNode = .{ .parent = null };
         if (maker.initial_steps.count() == 0) {
             print_node.last = true;
-            printTreeStep(maker, c.default_step, &t, &print_node, &step_stack_copy) catch |err| switch (err) {
-                error.Canceled => |e| return e,
-                else => {},
-            };
+            printTreeStep(maker, c.default_step, &t, &print_node, &step_stack_copy) catch {};
         } else {
             const last_index = if (maker.summary == .all) top_level_steps.count() else blk: {
                 var i: usize = maker.initial_steps.count();
@@ -3243,10 +3238,7 @@ fn makeSteps(
             };
             for (maker.initial_steps.keys(), 0..) |step_index, i| {
                 print_node.last = i + 1 == last_index;
-                printTreeStep(maker, step_index, &t, &print_node, &step_stack_copy) catch |err| switch (err) {
-                    error.Canceled => |e| return e,
-                    else => {},
-                };
+                printTreeStep(maker, step_index, &t, &print_node, &step_stack_copy) catch {};
             }
         }
         w.writeByte('\n') catch {};
@@ -3414,7 +3406,6 @@ fn makeStep(
         defer io.unlockStderr();
         var terminal = stderr.terminal();
         printErrorMessages(maker, step_index, .{}, &terminal, maker.error_style, maker.multiline_errors) catch |err| switch (err) {
-            error.Canceled => |e| return e,
             error.WriteFailed => switch (stderr.file_writer.err.?) {
                 error.Canceled => |e| return e,
                 else => {},
@@ -3480,7 +3471,7 @@ fn printTreeStep(
     if (skip) return;
     try parent_node.printPrefixedChild(writer, stderr.mode);
 
-    if (!first) try stderr.setColor(.dim);
+    if (!first) try stderr.updateStyle(.{ .weight = .dim });
 
     // dep_prefix omitted here because it is redundant with the tree.
     try writer.writeAll(conf_step.name.slice(c));
@@ -3519,7 +3510,7 @@ fn printTreeStep(
         } else {
             try writer.print(" (+{d} more reused dependencies)\n", .{deps.len});
         }
-        try stderr.setColor(.reset);
+        try stderr.setStyle(.reset);
     }
 }
 
@@ -3532,33 +3523,33 @@ fn printStepStatus(maker: *Maker, step_index: Configuration.Step.Index, stderr: 
         .precheck_done => unreachable,
 
         .dependency_failure => {
-            try stderr.setColor(.dim);
+            try stderr.updateStyle(.{ .weight = .dim });
             try writer.writeAll(" transitive failure\n");
-            try stderr.setColor(.reset);
+            try stderr.setStyle(.reset);
         },
 
         .dependency_skipped => {
-            try stderr.setColor(.dim);
+            try stderr.updateStyle(.{ .weight = .dim });
             try writer.writeAll(" transitive skip\n");
-            try stderr.setColor(.reset);
+            try stderr.setStyle(.reset);
         },
 
         .success => {
             cs: {
                 switch (s.result_cache_status) {
                     .hit => {
-                        try stderr.setColor(.green);
+                        try stderr.updateStyle(.{ .color = .green });
                         try writer.writeAll(" cached");
                         break :cs;
                     },
                     .incomplete_manifest => {
                         // Common case: first-time cache miss, print nothing.
-                        try stderr.setColor(.green);
+                        try stderr.updateStyle(.{ .color = .green });
                     },
                     .invalid_manifest => {
-                        try stderr.setColor(.blue);
+                        try stderr.updateStyle(.{ .color = .blue });
                         try writer.writeAll(" invalid_manifest");
-                        try stderr.setColor(.green);
+                        try stderr.updateStyle(.{ .color = .green });
                     },
                     .path_created,
                     .path_deleted,
@@ -3566,9 +3557,9 @@ fn printStepStatus(maker: *Maker, step_index: Configuration.Step.Index, stderr: 
                     .metadata_changed,
                     .contents_changed,
                     => |path, tag| {
-                        try stderr.setColor(.blue);
+                        try stderr.updateStyle(.{ .color = .blue });
                         try writer.print(" {t}: {s}", .{ tag, path });
-                        try stderr.setColor(.green);
+                        try stderr.updateStyle(.{ .color = .green });
                     },
                 }
                 if (s.test_results.test_count > 0) {
@@ -3576,21 +3567,21 @@ fn printStepStatus(maker: *Maker, step_index: Configuration.Step.Index, stderr: 
                     assert(s.test_results.test_count == pass_count + s.test_results.skip_count);
                     try writer.print(" {d} pass", .{pass_count});
                     if (s.test_results.skip_count > 0) {
-                        try stderr.setColor(.reset);
+                        try stderr.setStyle(.reset);
                         try writer.writeAll(", ");
-                        try stderr.setColor(.yellow);
+                        try stderr.updateStyle(.{ .color = .yellow });
                         try writer.print("{d} skip", .{s.test_results.skip_count});
                     }
-                    try stderr.setColor(.reset);
+                    try stderr.setStyle(.reset);
                     try writer.print(" ({d} total)", .{s.test_results.test_count});
                 } else {
                     try writer.writeAll(" success");
                 }
             }
 
-            try stderr.setColor(.reset);
+            try stderr.setStyle(.reset);
             if (s.result_duration_ns) |ns| {
-                try stderr.setColor(.dim);
+                try stderr.updateStyle(.{ .weight = .dim });
                 if (ns >= std.time.ns_per_min) {
                     try writer.print(" {d}m", .{ns / std.time.ns_per_min});
                 } else if (ns >= std.time.ns_per_s) {
@@ -3602,11 +3593,11 @@ fn printStepStatus(maker: *Maker, step_index: Configuration.Step.Index, stderr: 
                 } else {
                     try writer.print(" {d}ns", .{ns});
                 }
-                try stderr.setColor(.reset);
+                try stderr.setStyle(.reset);
             }
             if (s.result_peak_rss != 0) {
                 const rss = s.result_peak_rss;
-                try stderr.setColor(.dim);
+                try stderr.updateStyle(.{ .weight = .dim });
                 if (rss >= 1000_000_000) {
                     try writer.print(" MaxRSS:{d}G", .{rss / 1000_000_000});
                 } else if (rss >= 1000_000) {
@@ -3616,29 +3607,29 @@ fn printStepStatus(maker: *Maker, step_index: Configuration.Step.Index, stderr: 
                 } else {
                     try writer.print(" MaxRSS:{d}B", .{rss});
                 }
-                try stderr.setColor(.reset);
+                try stderr.setStyle(.reset);
             }
             try writer.writeAll("\n");
         },
         .skipped => {
-            try stderr.setColor(.yellow);
+            try stderr.updateStyle(.{ .color = .yellow });
             try writer.writeAll(" skipped\n");
-            try stderr.setColor(.reset);
+            try stderr.setStyle(.reset);
         },
         .skipped_oom => {
             const c = &maker.scanned_config.configuration;
             const max_rss = step_index.ptr(c).max_rss.toBytes();
-            try stderr.setColor(.yellow);
+            try stderr.updateStyle(.{ .color = .yellow });
             try writer.writeAll(" skipped (not enough memory)");
-            try stderr.setColor(.dim);
+            try stderr.updateStyle(.{ .weight = .dim });
             try writer.print(" upper bound of {d} exceeded runner limit ({d})\n", .{
                 max_rss, maker.available_rss,
             });
-            try stderr.setColor(.reset);
+            try stderr.setStyle(.reset);
         },
         .failure => {
             try printStepFailure(maker, step_index, stderr, false);
-            try stderr.setColor(.reset);
+            try stderr.setStyle(.reset);
         },
     }
 }
@@ -3652,44 +3643,44 @@ fn printStepFailure(
     const w = stderr.writer;
     const s = maker.stepByIndex(step_index);
     if (s.result_error_bundle.errorMessageCount() > 0) {
-        try stderr.setColor(.red);
+        try stderr.updateStyle(.{ .color = .red });
         try w.print(" {d} errors\n", .{
             s.result_error_bundle.errorMessageCount(),
         });
     } else if (!s.test_results.isSuccess()) {
         // These first values include all of the test "statuses". Every test is either passsed,
         // skipped, failed, crashed, or timed out.
-        try stderr.setColor(.green);
+        try stderr.updateStyle(.{ .color = .green });
         try w.print(" {d} pass", .{s.test_results.passCount()});
-        try stderr.setColor(.reset);
-        if (dim) try stderr.setColor(.dim);
+        try stderr.setStyle(.reset);
+        if (dim) try stderr.updateStyle(.{ .weight = .dim });
         if (s.test_results.skip_count > 0) {
             try w.writeAll(", ");
-            try stderr.setColor(.yellow);
+            try stderr.updateStyle(.{ .color = .yellow });
             try w.print("{d} skip", .{s.test_results.skip_count});
-            try stderr.setColor(.reset);
-            if (dim) try stderr.setColor(.dim);
+            try stderr.setStyle(.reset);
+            if (dim) try stderr.updateStyle(.{ .weight = .dim });
         }
         if (s.test_results.fail_count > 0) {
             try w.writeAll(", ");
-            try stderr.setColor(.red);
+            try stderr.updateStyle(.{ .color = .red });
             try w.print("{d} fail", .{s.test_results.fail_count});
-            try stderr.setColor(.reset);
-            if (dim) try stderr.setColor(.dim);
+            try stderr.setStyle(.reset);
+            if (dim) try stderr.updateStyle(.{ .weight = .dim });
         }
         if (s.test_results.crash_count > 0) {
             try w.writeAll(", ");
-            try stderr.setColor(.red);
+            try stderr.updateStyle(.{ .color = .red });
             try w.print("{d} crash", .{s.test_results.crash_count});
-            try stderr.setColor(.reset);
-            if (dim) try stderr.setColor(.dim);
+            try stderr.setStyle(.reset);
+            if (dim) try stderr.updateStyle(.{ .weight = .dim });
         }
         if (s.test_results.timeout_count > 0) {
             try w.writeAll(", ");
-            try stderr.setColor(.red);
+            try stderr.updateStyle(.{ .color = .red });
             try w.print("{d} timeout", .{s.test_results.timeout_count});
-            try stderr.setColor(.reset);
-            if (dim) try stderr.setColor(.dim);
+            try stderr.setStyle(.reset);
+            if (dim) try stderr.updateStyle(.{ .weight = .dim });
         }
         try w.print(" ({d} total)", .{s.test_results.test_count});
 
@@ -3699,10 +3690,10 @@ fn printStepFailure(
         //   2 pass, 1 skip, 2 fail (5 total); 2 leaks
         if (s.test_results.leak_count > 0) {
             try w.writeAll("; ");
-            try stderr.setColor(.red);
+            try stderr.updateStyle(.{ .color = .red });
             try w.print("{d} leaks", .{s.test_results.leak_count});
-            try stderr.setColor(.reset);
-            if (dim) try stderr.setColor(.dim);
+            try stderr.setStyle(.reset);
+            if (dim) try stderr.updateStyle(.{ .weight = .dim });
         }
 
         // It's usually not helpful to know how many error logs there were because they tend to
@@ -3716,19 +3707,19 @@ fn printStepFailure(
         };
         if (show_err_logs) {
             try w.writeAll("; ");
-            try stderr.setColor(.red);
+            try stderr.updateStyle(.{ .color = .red });
             try w.print("{d} error logs", .{s.test_results.log_err_count});
-            try stderr.setColor(.reset);
-            if (dim) try stderr.setColor(.dim);
+            try stderr.setStyle(.reset);
+            if (dim) try stderr.updateStyle(.{ .weight = .dim });
         }
 
         try w.writeAll("\n");
     } else if (s.result_error_msgs.items.len > 0) {
-        try stderr.setColor(.red);
+        try stderr.updateStyle(.{ .color = .red });
         try w.writeAll(" failure\n");
     } else {
         assert(s.result_stderr.len > 0);
-        try stderr.setColor(.yellow);
+        try stderr.updateStyle(.{ .color = .yellow });
         try w.writeAll(" stderr\n");
     }
 }
@@ -3863,7 +3854,7 @@ pub fn printErrorMessages(
         }
 
         // Now, `step_stack` has the subtree that we want to print, in reverse order.
-        try stderr.setColor(.dim);
+        try stderr.updateStyle(.{ .weight = .dim });
         var indent: usize = 0;
         while (step_stack.pop()) |step_index| : (indent += 1) {
             if (indent > 0) {
@@ -3879,13 +3870,13 @@ pub fn printErrorMessages(
                 try writer.writeAll("\n");
             }
         }
-        try stderr.setColor(.reset);
+        try stderr.setStyle(.reset);
     } else {
         // Just print the failing step itself.
-        try stderr.setColor(.dim);
+        try stderr.updateStyle(.{ .weight = .dim });
         try writer.writeAll(failing_step_index.ptr(c).name.slice(c));
         try printStepFailure(maker, failing_step_index, stderr, true);
-        try stderr.setColor(.reset);
+        try stderr.setStyle(.reset);
     }
 
     const failing_step = maker.stepByIndex(failing_step_index);
@@ -3900,9 +3891,9 @@ pub fn printErrorMessages(
     try failing_step.result_error_bundle.renderToTerminal(options, stderr);
 
     for (failing_step.result_error_msgs.items) |msg| {
-        try stderr.setColor(.red);
+        try stderr.updateStyle(.{ .color = .red });
         try writer.writeAll("error:");
-        try stderr.setColor(.reset);
+        try stderr.setStyle(.reset);
         if (mem.findScalar(u8, msg, '\n') == null) {
             try writer.print(" {s}\n", .{msg});
         } else switch (multiline_errors) {
@@ -3920,18 +3911,18 @@ pub fn printErrorMessages(
 
     if (error_style.verboseContext()) {
         if (failing_step.result_failed_command) |cmd_str| {
-            try stderr.setColor(.red);
+            try stderr.updateStyle(.{ .color = .red });
             try writer.writeAll("failed command: ");
-            try stderr.setColor(.reset);
+            try stderr.setStyle(.reset);
             try writer.writeAll(cmd_str);
             try writer.writeByte('\n');
         }
     }
 
     if (failing_step.result_oom) {
-        try stderr.setColor(.red);
+        try stderr.updateStyle(.{ .color = .red });
         try writer.writeAll("error information missing due to allocation failure");
-        try stderr.setColor(.reset);
+        try stderr.setStyle(.reset);
         try writer.writeByte('\n');
     }
 

@@ -2827,7 +2827,7 @@ pub const Win32PathType = enum {
 pub fn getWin32PathType(comptime T: type, path: []const T) Win32PathType {
     if (path.len < 1) return .relative;
 
-    const windows_path = std.fs.path.PathType.windows;
+    const windows_path = std.Io.Dir.path.PathType.windows;
     if (windows_path.isSep(T, path[0])) {
         // \x
         if (path.len < 2 or !windows_path.isSep(T, path[1])) return .rooted;
