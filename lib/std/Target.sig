@@ -4027,10 +4027,7 @@ pub fn cTypeAlignment(target: *const Target, c_type: CType) ?u16 {
             },
             else => {},
         },
-        .m68k => switch (c_type) {
-            .int, .uint, .long, .ulong => return 2,
-            else => {},
-        },
+        .m68k => return if (c_type == .char) 1 else 2,
         .wasm32, .wasm64 => switch (target.os.tag) {
             .emscripten => switch (c_type) {
                 .longdouble => return 8,

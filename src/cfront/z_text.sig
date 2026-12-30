@@ -129,7 +129,12 @@ fn Text(comptime A: type) type {
 
         const Mark = struct {
             at: u32,
-            what: union(enum) { block: ir.B, frame: UnwindOp },
+            what: union(enum) {
+                block: ir.B,
+                frame: UnwindOp,
+                /// Before a call that an exception may leave; behind it: action and landing pad.
+                guard: ?[2]u32,
+            },
         };
 
         l: *Lower,
@@ -164,6 +169,15 @@ fn Text(comptime A: type) type {
         }
         pub fn frame(t: *Self, op: UnwindOp) Error!void {
             if (t.m.hasCfi()) try t.marks.append(t.l.arena, .{ .at = t.here(), .what = .{ .frame = op } });
+        }
+        /// A call that an exception may leave: from here ...
+        pub fn guardBegin(t: *Self) Error!void {
+            if (t.l.pads == null) return error.Unsupported;
+            try t.marks.append(t.l.arena, .{ .at = t.here(), .what = .{ .guard = null } });
+        }
+        /// ... to here.
+        pub fn guardEnd(t: *Self, action: u32, pad: ir.B) Error!void {
+            try t.marks.append(t.l.arena, .{ .at = t.here(), .what = .{ .guard = .{ action, pad } } });
         }
 
         fn isBlob(t: *Self, m: *const M) bool {
@@ -267,6 +281,11 @@ fn Text(comptime A: type) type {
                         open = true;
                     },
                     .frame => |op| try t.unwind(op),
+                    .guard => |g| {
+                        const x = t.l.pads orelse return error.Unsupported;
+                        try x.mark(t.m, t.number, g != null);
+                        if (g) |c| try x.calls.append(t.m.gpa, c);
+                    },
                 };
                 if (aimed[k]) {
                     try t.p(".LI{d}_{d}:\n", .{ t.number, k });

@@ -223,7 +223,7 @@ pub fn ppc(cpu: *const std.Target.Cpu) Module.Ppc {
         .p9 = cpu.has(.powerpc, .isa_v30_instructions),
     };
 }
-fn z(cpu: *const std.Target.Cpu) Module.Z {
+pub fn z(cpu: *const std.Target.Cpu) Module.Z {
     if (cpu.arch != .s390x) return .{};
     return .{
         .distinct_ops = cpu.has(.s390x, .distops),
@@ -231,9 +231,12 @@ fn z(cpu: *const std.Target.Cpu) Module.Z {
         .miscellaneous_extensions_3 = cpu.has(.s390x, .minste3),
     };
 }
-fn sparc(cpu: *const std.Target.Cpu) Module.Sparc {
+pub fn sparc(cpu: *const std.Target.Cpu) Module.Sparc {
     if (cpu.arch != .sparc64) return .{};
     return .{ .popc = cpu.has(.sparc, .popc), .fmaf = cpu.has(.sparc, .fmaf), .vis3 = cpu.has(.sparc, .vis3) };
+}
+pub fn m68k(cpu: *const std.Target.Cpu) Module.M68k {
+    return .{ .round = cpu.arch == .m68k and cpu.hasAny(.m68k, &.{ .isa_68040, .isa_68060 }) };
 }
 fn avr(cpu: *const std.Target.Cpu) Module.Avr {
     if (cpu.arch != .avr) return .{};
@@ -307,8 +310,6 @@ pub fn compile(job: *Job) Error!void {
     if (x.version) return writeOut(job, null, "Sig C compiler (Aro " ++ aro.version_str ++ ")\n");
     if (missing(job.target)) |what| return job.fail("C for this target needs Clang: {s}", .{what});
     if (job.language == .cpp) {
-        const a = archOf(job.target);
-        if (a == .s390x or a == .sparc64 or a == .m68k or a == .avr) return job.fail("C++ for this target needs Clang", .{});
         return @import("cpp.sig").compile(job, &x);
     }
     const source = x.source orelse return job.fail("no input file", .{});
@@ -733,7 +734,7 @@ fn generate(job: *Job, x: *Flags, comp: *aro.Compilation, tree: *const aro.Tree,
             .ppc = ppc(&x.cpu),
             .z = z(&x.cpu),
             .sparc = sparc(&x.cpu),
-            .m68k = .{ .round = x.cpu.arch == .m68k and x.cpu.hasAny(.m68k, &.{ .isa_68040, .isa_68060 }) },
+            .m68k = m68k(&x.cpu),
             .avr = avr(&x.cpu),
             .in_order = t.cpu.arch == .loongarch64 and x.cpu.has(.loongarch, .ld_seq_sa),
             .features = features(&x.cpu),

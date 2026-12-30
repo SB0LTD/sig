@@ -21,6 +21,8 @@ const x86 = @import("x86_text.sig");
 const risc = @import("risc_text.sig");
 const arm = @import("arm_text.sig");
 const more_text = @import("more_text.sig");
+const z_text = @import("z_text.sig");
+const m68k_text = @import("m68k_text.sig");
 const machine = @import("machine.sig");
 
 const eql = std.mem.eql;
@@ -62,6 +64,9 @@ fn targetOf(t: *const std.Target) ?cxx.target.Target {
         .powerpc => .powerpc,
         .powerpc64 => .powerpc64,
         .powerpc64le => .powerpc64le,
+        .s390x => .s390x,
+        .sparc64 => .sparc64,
+        .m68k => .m68k,
         else => return null,
     };
     // Windows on x86 has rules of its own for methods, names and exceptions.
@@ -270,6 +275,23 @@ fn processor(job: *Job, x: *const cfront.Flags, s: *Setup) Error!void {
             .{ .isa_v31_instructions, "_ARCH_PWR10" },
         }) |p| if (cpu.has(.powerpc, p[0])) try s.text.print(arena, define, .{p[1]});
         for ([_][]const u8{ "1", "2", "4", "8" }) |n| if (cpu.arch != .powerpc or n[0] != '8') try s.text.print(arena, "#define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_{s} 1\n", .{n});
+    } else if (cpu.arch == .s390x) {
+        const version: u32 = if (cpu.has(.s390x, .minste3)) 13 else if (cpu.has(.s390x, .vx)) 11 else if (cpu.has(.s390x, .te)) 10 else if (cpu.has(.s390x, .distops)) 9 else 8;
+        try s.text.print(arena, "#define __ARCH__ {d}\n#define __LONG_DOUBLE_128__ 1\n", .{version});
+        if (cpu.has(.s390x, .te)) try s.text.print(arena, define, .{"__HTM__"});
+        if (cpu.has(.s390x, .vx)) try s.text.print(arena, define, .{"__VX__"});
+        for ([_][]const u8{ "1", "2", "4", "8" }) |n| try s.text.print(arena, "#define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_{s} 1\n", .{n});
+    } else if (cpu.arch == .sparc64) {
+        try s.text.print(arena, define, .{"__LONG_DOUBLE_128__"});
+        for ([_][]const u8{ "1", "2", "4", "8" }) |n| try s.text.print(arena, "#define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_{s} 1\n", .{n});
+    } else if (cpu.arch == .m68k) {
+        const F = std.Target.m68k.Feature;
+        const Pair = struct { F, []const u8 };
+        for ([_]Pair{ .{ .isa_68060, "mc68060" }, .{ .isa_68040, "mc68040" }, .{ .isa_68030, "mc68030" }, .{ .isa_68020, "mc68020" } }) |p| if (cpu.has(.m68k, p[0])) {
+            try s.text.print(arena, "#define {s} 1\n#define __{s} 1\n#define __{s}__ 1\n", .{ p[1], p[1], p[1] });
+            break;
+        };
+        for ([_][]const u8{ "1", "2", "4" }) |n| try s.text.print(arena, "#define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_{s} 1\n", .{n});
     } else if (cpu.arch == .loongarch64) {
         try s.text.appendSlice(arena, "#define __loongarch_frlen 64\n#define __loongarch_hard_float 1\n#define __loongarch_double_float 1\n");
     } else if (cpu.arch == .x86_64 or cpu.arch == .x86) {
@@ -371,6 +393,8 @@ fn whole(job: *Job, x: *cfront.Flags) Error!void {
     var arena: std.heap.ArenaAllocator = .init(job.gpa);
     defer arena.deinit();
     var s = try setup(job, x);
+    // Its unwinder has no registers of this processor.
+    if (target.arch == .m68k and s.o.exceptions and x.emit != .preprocessed) return job.fail("exceptions are not supported on m68k: compile this C++ with -fno-exceptions", .{});
     const text = blk: {
         const buffer = try arena.allocator().alloc(u8, 1 << 17);
         var w: Io.Writer = .fixed(buffer);
@@ -566,6 +590,9 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
         .riscv = cfront.riscv(&x.cpu),
         .mips = cfront.mips(&x.cpu),
         .ppc = cfront.ppc(&x.cpu),
+        .z = cfront.z(&x.cpu),
+        .sparc = cfront.sparc(&x.cpu),
+        .m68k = cfront.m68k(&x.cpu),
         .in_order = t.cpu.arch == .loongarch64 and x.cpu.has(.loongarch, .ld_seq_sa),
         .o = o.*,
         .main_path = in.source,
@@ -865,6 +892,8 @@ const Backend = struct {
             .riscv64, .riscv32, .loongarch64 => try risc.write(&to, s),
             .arm, .thumb => try arm.write(&to, s),
             .mips, .mipsel, .mips64, .mips64el, .powerpc, .powerpc64, .powerpc64le => try more_text.write(&to, s),
+            .s390x, .sparc64 => try z_text.write(&to, s),
+            .m68k => try m68k_text.write(&to, s),
             else => return error.Unsupported,
         }
         if (from.selectany and c.format == .elf and from.section == null) try b.group(l, start);
@@ -987,7 +1016,7 @@ const test_source =
 
 /// The other processors of C++.
 const others = [_][]const u8{ "x86-linux-musl", "arm-linux-gnueabihf", "arm-linux-musleabi", "thumb-linux-musleabihf", "riscv64-linux-musl", "riscv32-linux-musl", "loongarch64-linux-musl" } ++ linked;
-const linked = [_][]const u8{ "mipsel-linux-musl", "mips64el-linux-musl", "powerpc64le-linux-musl", "mips-linux-musl", "mips64-linux-musl", "powerpc-linux-musl", "powerpc64-linux-musl" };
+const linked = [_][]const u8{ "mipsel-linux-musl", "mips64el-linux-musl", "powerpc64le-linux-musl", "mips-linux-musl", "mips64-linux-musl", "powerpc-linux-musl", "powerpc64-linux-musl", "s390x-linux-musl", "sparc64-linux-gnu" };
 
 test "C++ as text" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -1054,11 +1083,53 @@ test "C++ of 32 bits and more as objects" {
 test "C++ that needs Clang" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    for ([_][]const u8{ "x86-windows-gnu", "sparc64-linux-gnu", "s390x-linux-musl" }) |triple| {
+    for ([_][]const u8{ "x86-windows-gnu", "sparc-linux-gnu", "wasm32-freestanding" }) |triple| {
         const query: std.Target.Query = try .parse(.{ .arch_os_abi = triple });
         var diags: std.sig.system.ResolveTargetDiagnostics = .none;
         const target = try std.sig.system.resolveTargetQuery(std.testing.io, arena.allocator(), query, &diags);
         try std.testing.expect(targetOf(&target) == null);
+    }
+}
+
+test "C++ without exceptions on M68k" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{ "-O0", "-O2" }) |level| {
+        const small = try testText(arena.allocator(), test_source, "m68k-linux-musl", &.{ level, "-DNUMBER=3", "-fno-exceptions" });
+        try std.testing.expect(starts(u8, small, "\x7fELF\x01\x02"));
+        const wide = try testText(arena.allocator(), test_no_long, "m68k-linux-musl", &.{ level, "-isystem", "lib/include", "-fno-exceptions" });
+        try std.testing.expect(starts(u8, wide, "\x7fELF\x01\x02"));
+    }
+}
+
+/// As `test_wide`, without arithmetic of `long double`.
+const test_no_long =
+    \\#include <stdarg.h>
+    \\struct V { long long n; V(long long x) : n(x) {} V(const V &o) : n(o.n) {} ~V(); virtual long long at(int k) const { return n / k; } int plain(int k) { return (int)n + k; } };
+    \\V::~V() {}
+    \\thread_local int here = 3;
+    \\long long sum(int count, ...) { va_list a; va_start(a, count); long long s = 0; double d = 0; while (count-- > 0) { s += va_arg(a, long long); d += va_arg(a, double); } va_end(a); return s + (long long)d; }
+    \\int member(V &v, int (V::*f)(int), long long (V::*g)(int) const) { return (v.*f)(1) + (int)(v.*g)(2); }
+    \\int use(int n) { char *p = (char *)__builtin_alloca(n); p[0] = 1; V v(n); int r = member(v, &V::plain, &V::at) + here++ + p[0]; return r + (int)sum(2, 5LL, 1.5, 6LL, 2.5); }
+;
+
+test "numbers and bit-fields of C++ in memory, the highest byte first" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const source =
+        \\extern const int number; const int number = 0x01020304;
+        \\struct F { unsigned a : 4, b : 12, c : 16; }; extern const F fields; const F fields = {0xa, 0xbcd, 0x1234};
+        \\extern const double real; const double real = 1.0;
+        \\extern const wchar_t wide[2]; const wchar_t wide[2] = L"A";
+    ;
+    const Case = struct { []const u8, bool };
+    for ([_]Case{ .{ "mips-linux-musl", true }, .{ "powerpc64-linux-musl", true }, .{ "s390x-linux-musl", true }, .{ "sparc64-linux-gnu", true }, .{ "riscv64-linux-musl", false } }) |c| {
+        const bytes = try testText(arena.allocator(), source, c[0], &.{"-O2"});
+        const parts: [4][]const u8 = if (c[1])
+            .{ "\x01\x02\x03\x04", "\xab\xcd\x12\x34", "\x3f\xf0\x00\x00\x00\x00\x00\x00", "\x00\x00\x00\x41\x00\x00\x00\x00" }
+        else
+            .{ "\x04\x03\x02\x01", "\xda\xbc\x34\x12", "\x00\x00\x00\x00\x00\x00\xf0\x3f", "\x41\x00\x00\x00\x00\x00\x00\x00" };
+        for (parts) |part| try std.testing.expect(std.mem.find(u8, bytes, part) != null);
     }
 }
 
@@ -1134,6 +1205,8 @@ test "exceptions as text" {
         .{ "mips64el-linux-musl", &dwarf },
         .{ "powerpc64le-linux-musl", &dwarf },
         .{ "powerpc-linux-musl", &dwarf },
+        .{ "s390x-linux-musl", &dwarf },
+        .{ "sparc64-linux-gnu", &dwarf },
         .{ "arm-linux-gnueabihf", &ehabi },
         .{ "thumb-linux-gnueabihf", &ehabi },
     }) |x| for ([_][]const u8{ "-O0", "-O2" }) |level| {
