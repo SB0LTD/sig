@@ -7,6 +7,7 @@
 const std = @import("std");
 const opt = @import("sig_opt");
 const front = @import("../opt.sig");
+const debug_vars = @import("../debug_vars.sig");
 const Air = @import("../../Air.sig");
 const Zcu = @import("../../Zcu.sig");
 const InternPool = @import("../../InternPool.sig");
@@ -76,7 +77,7 @@ pub fn generate(pt: Zcu.PerThread, func_index: InternPool.Index, air: *const Air
     var cx = context(pt, mod, func.ty, air.*, liveness);
     cx.func = &func;
     var out: ?Mir = null;
-    return if (try front.drive(&cx, &func, Job{ .cx = &cx, .func = &func, .out = &out })) out.? else null;
+    return if (try front.driveVars(&cx, &func, Job{ .cx = &cx, .func = &func, .out = &out })) out.? else null;
 }
 
 /// For `front.Inliner`: a function that is not being generated yet.
@@ -466,10 +467,13 @@ const Job = struct {
             return e;
         };
         try sink.code.finish();
+        var vars = try debug_vars.collect(cx.gpa, &f, b.vars[0..b.nvar]);
+        errdefer vars.deinit(cx.gpa);
         j.out.* = try finish(cx, f.places, j.func.owner_nav, &sink, if (cc == .naked) null else .{
             .saved = @intCast(frame.saved_gp),
             .body = if (labels[0] == none) 0 else labels[0],
         });
+        j.out.*.?.vars = vars;
     }
 };
 

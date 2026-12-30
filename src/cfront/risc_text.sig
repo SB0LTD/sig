@@ -91,12 +91,6 @@ fn Text(comptime A: type) type {
         body: bool = false,
         /// See `inst`.
         ended: bool = false,
-        /// LoongArch's saved registers, before the frame pointer is there, and what its way out
-        /// has left on the stack.
-        saves: [33]struct { reg: u8, off: i64 } = undefined,
-        nsaves: usize = 0,
-        left: i64 = 0,
-        leaving: bool = false,
         loc: u32 = 0,
 
         fn p(t: *Self, comptime fmt: []const u8, args: anytype) Error!void {
@@ -127,10 +121,7 @@ fn Text(comptime A: type) type {
             try t.marks.append(t.l.arena, .{ .at = t.here(), .what = .{ .guard = .{ action, pad } } });
         }
         pub fn frame(t: *Self, op: opt.riscv64.Unwind.Op) Error!void {
-            try t.mark(t.here(), op);
-        }
-        fn mark(t: *Self, at: u32, op: opt.riscv64.Unwind.Op) Error!void {
-            if (t.m.hasCfi()) try t.marks.append(t.l.arena, .{ .at = at, .what = .{ .frame = op } });
+            if (t.m.hasCfi()) try t.marks.append(t.l.arena, .{ .at = t.here(), .what = .{ .frame = op } });
         }
 
         pub fn inst(t: *Self, m0: M) Error!void {
@@ -147,43 +138,7 @@ fn Text(comptime A: type) type {
                     if (m.a == A.sp and (A.isSum(m.op) or m.imm >= t.l.f.out_args)) m.a = own;
                 }
             }
-            if (A == Loong) try t.follow(&m);
             try t.push(m);
-            if (A == Loong and t.leaving and A.ends(m.op)) {
-                t.leaving = false;
-                try t.frame(.recall);
-            }
-        }
-
-        /// LoongArch's backend does not say what its prologue and its way out do.
-        fn follow(t: *Self, m: *const M) Error!void {
-            if (A != Loong) return;
-            const above: i64 = if (t.l.va.on) 64 else 0;
-            // Behind this instruction.
-            const behind = t.here() + 1;
-            if (!t.body) {
-                switch (m.op) {
-                    // Those of a variadic function's arguments come before the room is made.
-                    .st_d, .fst_d => if (m.b < 4 or m.b > 11) {
-                        if (t.nsaves == t.saves.len) return error.Unsupported;
-                        t.saves[t.nsaves] = .{ .reg = m.b, .off = m.imm };
-                        t.nsaves += 1;
-                    },
-                    .addi_d => if (m.d == A.fp) {
-                        t.left = m.imm + above;
-                        try t.mark(behind, .{ .cfa = .{ .reg = A.fp, .off = above } });
-                        for (t.saves[0..t.nsaves]) |x| try t.mark(behind, .{ .saved = .{ .reg = x.reg, .off = x.off - t.left } });
-                    },
-                    else => {},
-                }
-                return;
-            }
-            if (m.op == .ld_d and m.d == A.fp and m.a == A.sp) {
-                t.leaving = true;
-                try t.frame(.remember);
-                try t.frame(.{ .cfa = .{ .reg = A.sp, .off = t.left } });
-            }
-            if (t.leaving and m.op == .addi_d and m.d == A.sp) try t.mark(behind, .{ .cfa = .{ .reg = A.sp, .off = 0 } });
         }
 
         fn sizeOf(t: *Self, m: *const M) u32 {

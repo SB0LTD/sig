@@ -5,6 +5,8 @@ const link = @import("../../link.sig");
 const InternPool = @import("../../InternPool.sig");
 const Type = @import("../../Type.sig");
 const Zcu = @import("../../Zcu.sig");
+const debug_vars = @import("../debug_vars.sig");
+const Dwarf2 = link.File.Dwarf2;
 
 const Mir = @This();
 
@@ -12,6 +14,20 @@ code: []const u8,
 refs: []const Ref,
 /// The other instruction set.
 thumb: bool,
+/// What follows is for debuggers; exceptions and unwinding have tables of their own there.
+///
+/// By `at`, without what the source does not say.
+lines: []const Line = &.{},
+/// How the frame is undone, by places in the code.
+frame: []const Unwind = &.{},
+/// Whether `frame` says that, if only that there is none.
+framed: bool = false,
+vars: debug_vars.Vars = .{},
+
+/// Without the optimizer's module nothing is ever put there.
+const Unwind = if (Zcu.have_optimizer) @import("sig_opt").arm32.Unwind else noreturn;
+/// The code from here on comes from there. Lines are relative to the function's declaration.
+pub const Line = struct { at: u32, line: u32, column: u32 };
 
 /// What the linker writes. S: the target, A: the addend, P: the place.
 pub const Ref = struct {
@@ -56,6 +72,9 @@ pub fn deinit(mir: *Mir, gpa: std.mem.Allocator) void {
     free(gpa, mir.refs);
     gpa.free(mir.refs);
     gpa.free(mir.code);
+    gpa.free(mir.lines);
+    gpa.free(mir.frame);
+    mir.vars.deinit(gpa);
     mir.* = undefined;
 }
 /// The names of `refs`.
@@ -75,14 +94,69 @@ pub fn emit(
     w: *std.Io.Writer,
     debug_output: link.File.DebugInfoOutput,
 ) link.EmitError!void {
-    // There are no tables for debuggers yet.
-    _ = debug_output;
     const zcu = pt.zcu;
-    const nav = zcu.funcInfo(func_index).owner_nav;
-    return mir.put(lf, pt, atom_id, w) catch |err| switch (err) {
+    const func = zcu.funcInfo(func_index);
+    mir.put(lf, pt, atom_id, w) catch |err| switch (err) {
         error.OutOfMemory, error.AlreadyReported, error.Canceled, error.WriteFailed => |e| return e,
-        error.Unsupported => return zcu.codegenFail(nav, "32-bit ARM cannot be linked as {t} yet", .{lf.tag}),
+        error.Unsupported => return zcu.codegenFail(func.owner_nav, "32-bit ARM cannot be linked as {t} yet", .{lf.tag}),
     };
+    switch (debug_output) {
+        .dwarf2 => |d| {
+            try mir.unwinding(&d.wip_func);
+            try mir.vars.describe(d, zcu.typeToFunc(.fromInterned(func.ty)).?.is_var_args);
+            try mir.positions(d, func.lbrace_line, func.lbrace_column);
+        },
+        // The linker does not ask for `eh_frame` on this processor, nor for the older tables.
+        .eh_frame, .dwarf, .code_view, .none => {},
+    }
+}
+
+/// How a caller's registers are found from any place in the code.
+fn unwinding(mir: *const Mir, d: *Dwarf2.WipFunc) link.Error!void {
+    if (!Zcu.have_optimizer) return;
+    if (!mir.framed) return d.genCfa(0, .{ .undefined = Dwarf2.arm.lr });
+    // The table's writer does not go back to the old state itself.
+    const Cfa = struct { reg: u8 = Dwarf2.arm.sp, off: i64 = 0 };
+    var now: Cfa = .{};
+    var before = now;
+    for (mir.frame) |x| {
+        // Behind the last return there is nothing to say.
+        if (x.at >= mir.code.len) break;
+        switch (x.op) {
+            .cfa => |r| {
+                now = .{ .reg = r.reg, .off = r.off };
+                try d.genCfa(x.at, .{ .def_cfa = .{ .reg = now.reg, .off = now.off } });
+            },
+            .saved => |r| try d.genCfa(x.at, .{ .offset = .{ .reg = r.reg, .off = r.off } }),
+            .restored => |g| try d.genCfa(x.at, .{ .restore = g }),
+            .remember => {
+                before = now;
+                try d.genCfa(x.at, .remember_state);
+            },
+            .recall => {
+                now = before;
+                try d.genCfa(x.at, .restore_state);
+                try d.genCfa(x.at, .{ .def_cfa = .{ .reg = now.reg, .off = now.off } });
+            },
+        }
+    }
+}
+
+/// The line table. It begins at the function's opening brace.
+fn positions(mir: *const Mir, d: *Dwarf2.WipFunc.Debug, first_line: u32, first_column: u32) link.Error!void {
+    var line = first_line;
+    var column = first_column;
+    var at: u32 = 0;
+    for (mir.lines, 0..) |x, k| {
+        // What the prologue does has no place of its own.
+        if (k == 0) try d.setPrologueEnd();
+        if (x.column != column) try d.setColumn(x.column);
+        try d.advanceLineAndPc(@as(i33, x.line) - line, x.at - at, false);
+        line = x.line;
+        column = x.column;
+        at = x.at;
+    }
+    try d.advanceLineAndPc(0, mir.code.len - at, true);
 }
 
 /// Writes the code and gives the linker its relocations.

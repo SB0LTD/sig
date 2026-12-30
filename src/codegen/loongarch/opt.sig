@@ -5,6 +5,8 @@
 const std = @import("std");
 const opt = @import("sig_opt");
 const front = @import("../opt.sig");
+const debug_vars = @import("../debug_vars.sig");
+const Dwarf2 = link.File.Dwarf2;
 const codegen = @import("../../codegen.sig");
 const Air = @import("../../Air.sig");
 const Zcu = @import("../../Zcu.sig");
@@ -44,7 +46,13 @@ pub const Code = struct {
     names: []const u8,
     /// Where the code behind each counting for `-ffuzz` is.
     points: []const u32 = &.{},
+    /// How the frame is undone, by places in the code.
+    frame: []const Frame = &.{},
+    naked: bool = false,
+    /// For debuggers.
+    vars: debug_vars.Vars = .{},
 
+    pub const Frame = struct { at: u32, op: loong.Unwind.Op };
     pub const Reloc = struct { at: u32, kind: text.Kind, target: Target, off: i64 = 0, count: bool = false };
     pub const Target = union(enum) {
         nav: InternPool.Nav.Index,
@@ -60,7 +68,39 @@ pub const Code = struct {
         gpa.free(c.lines);
         gpa.free(c.names);
         gpa.free(c.points);
+        gpa.free(c.frame);
+        c.vars.deinit(gpa);
         c.* = undefined;
+    }
+
+    /// How a caller's registers are found from any place in the code.
+    pub fn unwinding(c: *const Code, d: *Dwarf2.WipFunc) link.Error!void {
+        if (c.naked) return d.genCfa(0, .{ .undefined = Dwarf2.loongarch.ra });
+        // The table's writer does not go back to the old state itself.
+        const Cfa = struct { reg: u8 = Dwarf2.loongarch.sp, off: i64 = 0 };
+        var now: Cfa = .{};
+        var before = now;
+        for (c.frame) |x| {
+            // Behind the last return there is nothing to say.
+            if (x.at >= c.bytes.len) break;
+            switch (x.op) {
+                .cfa => |r| {
+                    now = .{ .reg = r.reg, .off = r.off };
+                    try d.genCfa(x.at, .{ .def_cfa = .{ .reg = now.reg, .off = now.off } });
+                },
+                .saved => |r| try d.genCfa(x.at, .{ .offset = .{ .reg = r.reg, .off = r.off } }),
+                .restored => |g| try d.genCfa(x.at, .{ .restore = g }),
+                .remember => {
+                    before = now;
+                    try d.genCfa(x.at, .remember_state);
+                },
+                .recall => {
+                    now = before;
+                    try d.genCfa(x.at, .restore_state);
+                    try d.genCfa(x.at, .{ .def_cfa = .{ .reg = now.reg, .off = now.off } });
+                },
+            }
+        }
     }
 
     /// Writes the function `atom_index` and tells the linker where its addresses go.
@@ -147,7 +187,7 @@ pub fn generate(lf: *link.File, pt: Zcu.PerThread, func_index: InternPool.Index,
     cx.func = &func;
     var out: Code = undefined;
     front.why = "too large";
-    if (try front.drive(&cx, &func, Job{ .cx = &cx, .func = &func, .out = &out })) return out;
+    if (try front.driveVars(&cx, &func, Job{ .cx = &cx, .func = &func, .out = &out })) return out;
     return zcu.codegenFail(func.owner_nav, "LoongArch without LLVM: not supported: {s}", .{front.why});
 }
 
@@ -415,10 +455,13 @@ const Job = struct {
         const labels = try gpa.alloc(u32, @as(usize, f.nb) * 3 + 1000);
         defer gpa.free(labels);
         @memset(labels, none);
+        const unwind = try gpa.alloc(loong.Unwind, room);
+        defer gpa.free(unwind);
         var sink: loong.Code = .{
             .m = list,
             .at = at,
             .size = size,
+            .unwind = unwind,
             .labels = labels,
             .bytes = &.{},
             .refs = &.{},
@@ -438,7 +481,11 @@ const Job = struct {
             .probe = cx.mod.stack_check,
         }, &sink);
         front.why = "a far jump";
+        var vars = try debug_vars.collect(gpa, &f, b.vars[0..b.nvar]);
+        errdefer vars.deinit(gpa);
         j.out.* = try finish(cx, f.places, &sink, syms, texts);
+        j.out.vars = vars;
+        j.out.naked = cc == .naked;
     }
 };
 
@@ -678,7 +725,10 @@ fn finish(cx: *const front.Ctx, places: []const ir.Place, p: *loong.Code, syms: 
     errdefer gpa.free(names);
     const counted = try points.toOwnedSlice(gpa);
     errdefer gpa.free(counted);
-    return .{ .bytes = own, .relocs = relocs, .names = names, .points = counted, .lines = try lines.toOwnedSlice(gpa) };
+    const frame = try gpa.alloc(Code.Frame, p.nu);
+    errdefer gpa.free(frame);
+    for (frame, p.unwind[0..p.nu]) |*to, x| to.* = .{ .at = p.at[x.at], .op = x.op };
+    return .{ .bytes = own, .relocs = relocs, .names = names, .frame = frame, .points = counted, .lines = try lines.toOwnedSlice(gpa) };
 }
 
 /// Code the compiler makes from a type: the function that names the values of an enum. It takes

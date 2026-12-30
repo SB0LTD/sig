@@ -62,6 +62,9 @@ pub const Ctx = struct {
     tail: ?u32 = null,
     /// The function's variables stay in memory, for the debug information (`Build.vars`).
     vars: bool = false,
+    /// The same function as `func`, where a backend cannot do all that `func` asks for: only for
+    /// the names of its arguments.
+    named: ?*const InternPool.Key.Func = null,
     /// Whose code this is; for the names of its arguments.
     func: ?*const InternPool.Key.Func = null,
     /// Address spaces besides `generic` that are the same memory, reached the same way.
@@ -361,6 +364,17 @@ pub fn drive(cx: *const Ctx, func: *const InternPool.Key.Func, job: anytype) std
     why = "too large";
     log.debug("not optimized: {s} (too large)", .{names});
     return false;
+}
+
+/// `drive` with the variables of unoptimized code in memory, for debuggers. A frame may have no room
+/// for them all: then the function has its code without. `cx` is what `job` has too.
+pub fn driveVars(cx: *Ctx, func: *const InternPool.Key.Func, job: anytype) std.mem.Allocator.Error!bool {
+    cx.named = func;
+    cx.vars = cx.mod.optimize_mode == .debug and !cx.mod.strip;
+    if (try drive(cx, func, job)) return true;
+    if (!cx.vars) return false;
+    cx.vars = false;
+    return drive(cx, func, job);
 }
 
 /// SIG_OPTIMIZER: `off`, or `a-b`: only functions whose name hashes into that range of 0-999.
@@ -2518,7 +2532,7 @@ pub const Build = struct {
     fn nameArguments(b: *Build, info: InternPool.Key.FuncType) Error!void {
         const zcu = b.cg.pt.zcu;
         const ip = &zcu.intern_pool;
-        const func = b.cg.func orelse return;
+        const func = b.cg.func orelse b.cg.named orelse return;
         const at = func.zir_body_inst.resolveFull(ip) orelse return;
         const zir = zcu.fileByIndex(at.file).zir orelse return;
         const fixed: []const InternPool.Index = if (func.comptime_args.len != 0) func.comptime_args.get(ip) else &.{};

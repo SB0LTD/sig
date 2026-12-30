@@ -12,6 +12,7 @@ const std = @import("std");
 const elf = std.elf;
 const opt = @import("sig_opt");
 const front = @import("../opt.sig");
+const debug_vars = @import("../debug_vars.sig");
 const assembler = @import("../assembler.sig");
 const codegen = @import("../../codegen.sig");
 const Air = @import("../../Air.sig");
@@ -128,10 +129,10 @@ pub fn generate(lf: *link.File, pt: Zcu.PerThread, func_index: InternPool.Index,
     const mod = zcu.navFileScope(func.owner_nav).mod.?;
     if (lf.cast(.elf2) == null) return zcu.codegenFail(func.owner_nav, "PowerPC without LLVM: the linker {t} is not supported", .{lf.tag});
     if (missing(mod)) |x| return zcu.codegenFail(func.owner_nav, "PowerPC without LLVM: {s} not supported", .{x});
-    const cx = context(pt, mod, func.ty, air.*, liveness.*.?);
+    var cx = context(pt, mod, func.ty, air.*, liveness.*.?);
     var out: Mir = undefined;
     front.why = "too large";
-    if (try front.drive(&cx, &func, Job{ .cx = &cx, .func = &func, .out = &out })) return out;
+    if (try front.driveVars(&cx, &func, Job{ .cx = &cx, .func = &func, .out = &out })) return out;
     return zcu.codegenFail(func.owner_nav, "PowerPC without LLVM: not supported: {s}", .{front.why});
 }
 
@@ -601,7 +602,10 @@ const Job = struct {
         conf.naked = naked;
         try ppc.generate(&f, &s, conf, &sink);
         front.why = "a far jump, or a place far behind a symbol";
+        var vars = try debug_vars.collect(cx.gpa, &f, b.vars[0..b.nvar]);
+        errdefer vars.deinit(cx.gpa);
         j.out.* = try finish(cx, f.places, &sink, syms, texts, naked, toc);
+        j.out.vars = vars;
     }
 };
 

@@ -53,10 +53,8 @@ ret_qt: QualType,
 cur: B = 0,
 loc: u32 = 0,
 locs: std.ArrayList(Source) = .empty,
-/// From cpp.sig: one more than the index in `locs` of the line the function begins at; and, set by
-/// the printer when `dynamic`, how far below the frame pointer its slots begin.
+/// From cpp.sig: one more than the index in `locs` of the line the function begins at.
 first_loc: u32 = 0,
-below: ?i64 = null,
 
 locals: std.AutoHashMapUnmanaged(Node.Index, Local) = .empty,
 /// Lengths of arrays of variable length, by the expression that gave them.

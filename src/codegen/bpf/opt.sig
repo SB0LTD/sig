@@ -4,6 +4,7 @@
 const std = @import("std");
 const opt = @import("sig_opt");
 const front = @import("../opt.sig");
+const debug_vars = @import("../debug_vars.sig");
 const Air = @import("../../Air.sig");
 const Zcu = @import("../../Zcu.sig");
 const InternPool = @import("../../InternPool.sig");
@@ -37,9 +38,9 @@ pub fn generate(pt: Zcu.PerThread, func_index: InternPool.Index, air: *const Air
     const zcu = pt.zcu;
     const func = zcu.funcInfo(func_index);
     const mod = zcu.navFileScope(func.owner_nav).mod.?;
-    const cx = context(pt, mod, func.ty, air.*, liveness);
+    var cx = context(pt, mod, func.ty, air.*, liveness);
     var out: ?Mir = null;
-    if (try front.drive(&cx, &func, Job{ .cx = &cx, .func = &func, .out = &out, .inlined = zcu.inliner != null })) return out.?;
+    if (try front.driveVars(&cx, &func, Job{ .cx = &cx, .func = &func, .out = &out, .inlined = zcu.inliner != null })) return out.?;
     // What was copied into it may have been too much for one frame.
     if (zcu.inliner != null and
         try front.drive(&cx, &func, Job{ .cx = &cx, .func = &func, .out = &out, .inlined = false })) return out.?;
@@ -186,17 +187,22 @@ const Job = struct {
         const labels = try gpa.alloc(u32, @as(usize, f.nb) * 3 + 1000);
         defer gpa.free(labels);
         @memset(labels, none);
-        var sink: bpf.Words = .{ .w = words, .labels = labels, .jumps = jumps, .refs = refs };
+        const lines = try gpa.alloc(bpf.Words.Line, if (cx.mod.strip) 0 else room);
+        defer gpa.free(lines);
+        var sink: bpf.Words = .{ .w = words, .labels = labels, .jumps = jumps, .refs = refs, .lines = lines };
         var conf: bpf.Config = .solana;
         conf.why = &front.why;
         try bpf.generate(&f, &s, conf, &sink);
         front.why = "a far jump";
         try sink.finish();
-        j.out.* = try finish(cx, &sink, b.syms[0..b.nsym]);
+        var vars = try debug_vars.collect(cx.gpa, &f, b.vars[0..b.nvar]);
+        errdefer vars.deinit(cx.gpa);
+        j.out.* = try finish(cx, f.places, &sink, b.syms[0..b.nsym]);
+        j.out.*.?.vars = vars;
     }
 };
 
-fn finish(cx: *const front.Ctx, p: *bpf.Words, syms: []const front.Sym) Error!Mir {
+fn finish(cx: *const front.Ctx, places: []const ir.Place, p: *bpf.Words, syms: []const front.Sym) Error!Mir {
     const gpa = cx.gpa;
     const ip = &cx.pt.zcu.intern_pool;
     var relocs: std.ArrayList(Mir.Reloc) = .empty;
@@ -242,5 +248,11 @@ fn finish(cx: *const front.Ctx, p: *bpf.Words, syms: []const front.Sym) Error!Mi
     errdefer gpa.free(code);
     @memcpy(code[0..p.n], p.w[0..p.n]);
     if (!ends) code[p.n] = 0x95;
-    return .{ .code = code, .relocs = try relocs.toOwnedSlice(gpa) };
+    const lines = try gpa.alloc(Mir.Line, p.nl);
+    errdefer gpa.free(lines);
+    for (lines, p.lines[0..p.nl]) |*to, x| {
+        const place = places[x.loc - 1];
+        to.* = .{ .at = x.at, .line = place.line, .column = place.column };
+    }
+    return .{ .code = code, .relocs = try relocs.toOwnedSlice(gpa), .lines = lines };
 }

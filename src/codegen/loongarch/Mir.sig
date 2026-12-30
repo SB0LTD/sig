@@ -85,7 +85,10 @@ pub fn emit(
             error.TooManyPoints => return zcu.codegenFail(func.owner_nav, "too much code for the counters of the fuzzer", .{}),
         };
         switch (debug_output) {
-            inline .dwarf, .dwarf2 => |dw| {
+            .eh_frame => |d| try c.unwinding(d),
+            .dwarf2 => |dw| {
+                try c.unwinding(&dw.wip_func);
+                try c.vars.describe(dw, zcu.typeToFunc(.fromInterned(func.ty)).?.is_var_args);
                 var line = func.lbrace_line;
                 var column = func.lbrace_column;
                 var pc: usize = 0;
@@ -99,7 +102,8 @@ pub fn emit(
                 }
                 try dw.advanceLineAndPc(@as(i33, func.rbrace_line) - @as(i33, line), w.end - start - pc, false);
             },
-            else => {},
+            // No linker for this processor asks for the older tables.
+            .dwarf, .code_view, .none => {},
         }
         return;
     };

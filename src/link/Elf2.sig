@@ -1797,6 +1797,8 @@ const DebugFunc = struct {
     },
     debug_info_first_reloc: Reloc.Index,
     debug_line_first_reloc: Reloc.Index,
+    /// Of a Thumb function: a symbol without the bit that says so, as debuggers want addresses.
+    code: Symbol.LocalIndex = .null,
 
     fn ptr(fi: Dwarf.Func.Index, elf: *const Elf) *DebugFunc {
         return &elf.debug_funcs.items[@backingInt(fi)];
@@ -2102,9 +2104,8 @@ const MachineRelocType = union {
             .S390 => .{ .S390 = .@"32" },
             .MIPS => .{ .MIPS = .@"32" },
             .ARM => .{ .ARM = .ABS32 },
-            // sBPF spells the 32-bit absolute reloc `R_SBF_64_32` (value 10);
-            // there is no separate `ABS32` type (FEAT-001 PC2).
-            .BPF => .{ .BPF = .@"64_32" },
+            // `R_SBF_64_32` is for the second half of an instruction.
+            .BPF => .{ .BPF = bpf_abs32 },
             .AVR => .{ .AVR = .@"32" },
         };
     }
@@ -6995,10 +6996,12 @@ fn initHeaders(
     // AVR has none either: `finalizeAvr` makes the program.
     const emit_got_plt = @"type" != .REL and machine != .BPF and machine != .AVR;
     const have_arm_attributes = @"type" == .REL and machine == .ARM and arm_attributes.have;
-    // LoongArch: only the tables of its input files, Sig writes none for its own functions yet.
-    const have_eh_frame = (machine.debugArch() != null or machine == .LOONGARCH) and comp.config.any_unwind_tables;
     elf.arm_unwinds = @"type" != .REL and armUnwinds(comp);
-    const have_self_hosted_debug_info = machine.debugArch() != null and switch (comp.config.debug_format) {
+    // Not a linked program of Solana: `finalizeBpfSolanaObject` keeps nothing for debuggers.
+    const described = machine.debugArch(@"type") != null;
+    const have_eh_frame = described and !machine.onlyDebugFrame() and comp.config.any_unwind_tables;
+    const have_debug_frame = machine.onlyDebugFrame() or !comp.config.any_unwind_tables;
+    const have_self_hosted_debug_info = described and switch (comp.config.debug_format) {
         .strip => false,
         .dwarf => comp.zcu != null and !comp.config.use_llvm,
         .code_view, .nsdi => unreachable,
@@ -7055,7 +7058,7 @@ fn initHeaders(
         if (have_self_hosted_debug_info) {
             shnum += 1; // .debug_abbrev
             shnum += 1; // .debug_addr
-            shnum += @intFromBool(!comp.config.any_unwind_tables); // .debug_frame
+            shnum += @intFromBool(have_debug_frame); // .debug_frame
             shnum += 1; // .debug_info
             shnum += 1; // .debug_line
             shnum += 1; // .debug_line_str
@@ -8538,7 +8541,7 @@ fn initHeaders(
             .node_align = elf.mf.flags.block_size,
             .node_tag = .custom,
         });
-        if (!comp.config.any_unwind_tables) elf.shndx.debug_frame = try elf.addSection(elf.ni.elf, .{
+        if (have_debug_frame) elf.shndx.debug_frame = try elf.addSection(elf.ni.elf, .{
             .name = ".debug_frame",
             .addralign = addr_align,
             .node_align = elf.mf.flags.block_size,
@@ -9007,7 +9010,7 @@ const EhdrMachine = enum(u16) {
         return std.enums.fromInt(EhdrMachine, @backingInt(m));
     }
     /// `null` if the code generator for `m` does not describe its frames and source positions yet.
-    fn debugArch(m: EhdrMachine) ?std.Target.Cpu.Arch {
+    fn debugArch(m: EhdrMachine, file: EhdrType) ?std.Target.Cpu.Arch {
         return switch (m) {
             .X86_64 => .x86_64,
             .@"386" => .x86,
@@ -9020,8 +9023,15 @@ const EhdrMachine = enum(u16) {
             .SPARC => .sparc,
             .AVR => .avr,
             .@"68K" => .m68k,
+            .LOONGARCH => .loongarch64,
+            .ARM => .arm,
+            .BPF => if (file == .REL) .bpfel else null,
             else => null,
         };
+    }
+    /// See `Dwarf.frameFormat`.
+    fn onlyDebugFrame(m: EhdrMachine) bool {
+        return m == .ARM or m == .BPF;
     }
 };
 /// Like `std.elf.ET`, but only includes the types of ELF file we can produce, so that we can use
@@ -11944,7 +11954,7 @@ fn prelinkInner(elf: *Elf) Error!void {
         }
         switch (elf.shndx.eh_frame) {
             .UNDEF => {},
-            else => |eh_frame_shndx| if (elf.ehdrMachine().debugArch() != null) {
+            else => |eh_frame_shndx| if (elf.ehdrMachine().debugArch(elf.ehdrType()) != null) {
                 const eh_frame_ni = eh_frame_shndx.node(elf);
                 elf.dwarf.frame.eh_cie_ni = .wrap(elf.addNodeAssumeCapacity(
                     try eh_frame_ni.addHeaderChildAfter(gpa, &elf.mf, after: {
@@ -12094,7 +12104,7 @@ fn prelinkInner(elf: *Elf) Error!void {
             defer efc_nw.deinit();
             const first_ri = elf.relocs.items.len;
             defer assert(first_ri == elf.relocs.items.len);
-            elf.dwarf.genCie(&efc_nw.interface, elf.ehdrMachine().debugArch().?, .eh_frame) catch |err| switch (err) {
+            elf.dwarf.genCie(&efc_nw.interface, elf.ehdrMachine().debugArch(elf.ehdrType()).?, .eh_frame) catch |err| switch (err) {
                 else => |e| return e,
                 error.WriteFailed => return efc_nw.err.?,
             };
@@ -12106,7 +12116,7 @@ fn prelinkInner(elf: *Elf) Error!void {
             defer dfc_nw.deinit();
             const first_ri = elf.relocs.items.len;
             defer assert(first_ri == elf.relocs.items.len);
-            elf.dwarf.genCie(&dfc_nw.interface, elf.ehdrMachine().debugArch().?, .debug_frame) catch |err| switch (err) {
+            elf.dwarf.genCie(&dfc_nw.interface, elf.ehdrMachine().debugArch(elf.ehdrType()).?, .debug_frame) catch |err| switch (err) {
                 else => |e| return e,
                 error.WriteFailed => return dfc_nw.err.?,
             };
@@ -13417,6 +13427,8 @@ fn addRelocAssumeCapacity(
                 // 32-bit value written into a single instruction's imm field.
                 .@"64_32" => try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.abs, .{ .dest = .@"32", .cast = .unsigned, .shift = .@"0" })),
                 _ => {
+                    if (@"type".BPF == bpf_abs32)
+                        return elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .simple(.abs, .{ .dest = .@"32", .cast = .unsigned, .shift = .@"0" }));
                     if (@"type".BPF != sbf_call) return error.UnknownRelocation;
                     try elf.addRelocAssumeCapacityInner(node, offset, target, .{ .signed = addend }, .special(.sbf_call));
                 },
@@ -13813,7 +13825,7 @@ fn updateNavInner(elf: *Elf, pt: Zcu.PerThread, nav_index: InternPool.Nav.Index)
     const mod = zcu.fileByIndex(nav.srcInst(ip).resolveFile(ip)).mod.?;
     switch (ip.indexToKey(nav.resolved.?.value)) {
         .@"extern" => {
-            if (mod.strip or elf.ehdrMachine().debugArch() == null) return;
+            if (mod.strip or elf.ehdrMachine().debugArch(elf.ehdrType()) == null) return;
             const gi = try elf.dwarf.getGlobal(nav_index);
             const debug_info_ni = gi.ptr(&elf.dwarf).debug_info_ni.unwrap().?;
             try debug_info_ni.nextMoved(gpa, &elf.mf);
@@ -13850,7 +13862,7 @@ fn updateNavInner(elf: *Elf, pt: Zcu.PerThread, nav_index: InternPool.Nav.Index)
                 }
             }
 
-            if (mod.strip or elf.ehdrMachine().debugArch() == null) break :runtime;
+            if (mod.strip or elf.ehdrMachine().debugArch(elf.ehdrType()) == null) break :runtime;
             const gi = try elf.dwarf.getGlobal(nav_index);
             const debug_info_ni = gi.ptr(&elf.dwarf).debug_info_ni.unwrap().?;
             try debug_info_ni.nextMoved(gpa, &elf.mf);
@@ -13858,10 +13870,10 @@ fn updateNavInner(elf: *Elf, pt: Zcu.PerThread, nav_index: InternPool.Nav.Index)
             debug_info_ni.writer(gpa, &elf.mf, &di_nw);
             defer di_nw.deinit();
             elf.resetNodeRelocs(debug_info_ni);
-            try elf.dwarf.updateGlobal(pt, &di_nw, elf.ehdrMachine().debugArch().?, lsi.id().toTypeErased(), nav_index);
+            try elf.dwarf.updateGlobal(pt, &di_nw, elf.ehdrMachine().debugArch(elf.ehdrType()).?, lsi.id().toTypeErased(), nav_index);
             gi.ptr(&elf.dwarf).debug_info_size = di_nw.interface.end;
         } else {
-            if (mod.strip or elf.ehdrMachine().debugArch() == null) return;
+            if (mod.strip or elf.ehdrMachine().debugArch(elf.ehdrType()) == null) return;
             try elf.dwarf.updateComptimeGlobal(pt, nav_index);
         },
     }
@@ -14057,10 +14069,10 @@ fn updateFuncInner(
         defer nw.deinit();
         var debug_output_buf: Dwarf.WipFunc.Debug = undefined;
         const debug_output: link.File.DebugInfoOutput, const dwarf_fi = debug_output: {
-            if (elf.ehdrMachine().debugArch() == null) break :debug_output .{ .none, undefined };
+            if (elf.ehdrMachine().debugArch(elf.ehdrType()) == null) break :debug_output .{ .none, undefined };
             const dwarf = &elf.dwarf;
             const mod = zcu.fileByIndex(nav.srcInst(ip).resolveFile(ip)).mod.?;
-            if (mod.strip and mod.unwind_tables == .none) break :debug_output .{ .none, undefined };
+            if (mod.strip and dwarf.frameFormat(mod) == .debug_frame) break :debug_output .{ .none, undefined };
 
             try elf.nodes.ensureUnusedCapacity(gpa, 4);
             const dwarf_fi = try dwarf.getFunc(func.owner_nav);
@@ -14070,15 +14082,23 @@ fn updateFuncInner(
                 .dwarf = dwarf,
                 .module = dwarf.getModule(mod),
                 .func = dwarf_fi,
-                .func_si = lsi.id().toTypeErased(),
+                .func_si = code: {
+                    if (elf.thumbBit(lsi.id()) == 0) break :code lsi.id().toTypeErased();
+                    if (DebugFunc.ptr(dwarf_fi, elf).code == .null) DebugFunc.ptr(dwarf_fi, elf).code = try elf.addLocalSymbol(.{
+                        .node = .wrap(ni),
+                        .name = "",
+                        .value = elf.getNodeVAddr(ni),
+                        .size = 0,
+                        .type = .NOTYPE,
+                        .shndx = elf.getNodeShndx(ni),
+                    });
+                    break :code DebugFunc.ptr(dwarf_fi, elf).code.id().toTypeErased();
+                },
                 .cfi = .{
                     .loc = 0,
                     .cfa = dwarf.frame.header.initial_instructions[0].def_cfa,
                 },
-                .frame_format = switch (mod.unwind_tables) {
-                    .none => .debug_frame,
-                    .sync, .async => .eh_frame,
-                },
+                .frame_format = dwarf.frameFormat(mod),
                 .fde_writer = undefined,
                 .frame_func_length = undefined,
             };
@@ -18112,6 +18132,8 @@ fn bpfRebaseRodataLddwAt(text: []u8, i: usize, rodata_vaddr: u64, rodata_size: u
 /// counts instructions from the one after the call. The numbers of `R_BPF` are for files; this one
 /// is in none.
 pub const sbf_call: std.elf.R_BPF = @fromBackingInt(0xffff_ff01);
+/// 32 bits of data, which only tables for debuggers have.
+const bpf_abs32: std.elf.R_BPF = @fromBackingInt(3);
 
 fn bpfCallImm(function: u64, at: u64) error{ RelocationMisaligned, RelocationOverflow }!i32 {
     const bytes: i64 = @bitCast(function -% (at +% 8));

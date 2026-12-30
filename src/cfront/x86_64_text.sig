@@ -642,8 +642,7 @@ pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
         .extra = conf.extra,
         .saved_sse = vectors,
     };
-    const frame = try emit.run(f, s, conf, &r, &t);
-    if (l.dynamic) l.below = @as(i64, frame.size) + conf.extra + 8 * @as(i64, @popCount(frame.saved_gp));
+    _ = try emit.run(f, s, conf, &r, &t);
     if (t.open) try m.print("\tud2\n", .{});
     try x.end(l);
 }

@@ -955,7 +955,7 @@ const Backend = struct {
         if (from.selectany and c.format == .elf and from.section == null) try b.group(l, start);
         if (l.m.debug) |*d| {
             const r = c.ranges.items[ranges];
-            try d.function(l, r.start, r.end, to.below);
+            try d.function(l, r.start, r.end, if (l.dynamic) machine.base(c.arch) else null);
         }
     }
     /// Puts the line of its place in the source into every instruction, as the printers want it.
@@ -1287,7 +1287,6 @@ test "exceptions as objects" {
     }
     for (others) |triple| for ([_][]const u8{ "-O0", "-O2" }) |level| for ([_][]const u8{ "-fno-PIC", "-fPIC" }) |pic| {
         _ = try testText(arena.allocator(), test_exceptions, triple, &.{ level, pic });
-        // Lines only: where variables are is not said on these processors.
         _ = try testText(arena.allocator(), test_debug, triple, &.{ level, pic, "-g" });
     };
 }

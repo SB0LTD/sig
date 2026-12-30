@@ -8,6 +8,7 @@
 const std = @import("std");
 const opt = @import("sig_opt");
 const front = @import("../opt.sig");
+const debug_vars = @import("../debug_vars.sig");
 const target_util = @import("../../target.sig");
 const Air = @import("../../Air.sig");
 const Zcu = @import("../../Zcu.sig");
@@ -149,7 +150,7 @@ pub fn generate(pt: Zcu.PerThread, func_index: InternPool.Index, air: *const Air
     var cx = context(pt, mod, func.ty, air.*, liveness);
     cx.func = &func;
     var out: ?Mir = null;
-    return if (try front.drive(&cx, &func, Job{ .cx = &cx, .func = &func, .out = &out })) out.? else null;
+    return if (try front.driveVars(&cx, &func, Job{ .cx = &cx, .func = &func, .out = &out })) out.? else null;
 }
 
 /// For `front.Inliner`: a function that is not being generated yet.
@@ -677,13 +678,18 @@ const Job = struct {
             .sym_bytes = How.absolute.size(&cpu),
             .each = sizes,
             .each_call = calls,
+            .unwind = if (cx.mod.strip) &.{} else try arena.alloc(arm32.Unwind, room),
+            .lines = if (cx.mod.strip) &.{} else try arena.alloc(arm32.Words.Line, room),
         };
         @memset(words.long, 0);
         front.why = "an operation, a jump or a frame that the processor has no instructions for";
         try arm32.generate(&f, &s, conf, &words);
         front.why = "a far jump";
         try words.finish();
-        j.out.* = try finish(cx, &cpu, &words, syms, texts, aligned);
+        var vars = try debug_vars.collect(cx.gpa, &f, b.vars[0..b.nvar]);
+        errdefer vars.deinit(cx.gpa);
+        j.out.* = try finish(cx, &cpu, f.places, &words, syms, texts, aligned, !naked);
+        j.out.*.?.vars = vars;
     }
 };
 
@@ -1099,7 +1105,7 @@ fn threadLocal(cpu: *const Cpu, b: []u8, d: u8) Holes {
     return .{ .h = .{ .{ .at = 12, .kind = .tls }, undefined }, .n = 1 };
 }
 
-fn finish(cx: *const front.Ctx, cpu: *const Cpu, w: *arm32.Words, syms: []const front.Sym, texts: []const ?text_asm.Code, aligned: bool) Error!Mir {
+fn finish(cx: *const front.Ctx, cpu: *const Cpu, places: []const ir.Place, w: *arm32.Words, syms: []const front.Sym, texts: []const ?text_asm.Code, aligned: bool, framed: bool) Error!Mir {
     const gpa = cx.gpa;
     var refs: std.ArrayList(Mir.Ref) = .empty;
     errdefer {
@@ -1157,7 +1163,15 @@ fn finish(cx: *const front.Ctx, cpu: *const Cpu, w: *arm32.Words, syms: []const 
     }
     const code = try gpa.dupe(u8, w.b[0..w.n]);
     errdefer gpa.free(code);
-    return .{ .code = code, .refs = try refs.toOwnedSlice(gpa), .thumb = cpu.thumb };
+    const lines = try gpa.alloc(Mir.Line, w.nl);
+    errdefer gpa.free(lines);
+    for (lines, w.lines[0..w.nl]) |*to, x| {
+        const place = places[x.loc - 1];
+        to.* = .{ .at = x.at, .line = place.line, .column = place.column };
+    }
+    const frame = try gpa.dupe(arm32.Unwind, w.unwind[0..w.nu]);
+    errdefer gpa.free(frame);
+    return .{ .code = code, .refs = try refs.toOwnedSlice(gpa), .thumb = cpu.thumb, .lines = lines, .frame = frame, .framed = framed };
 }
 fn targetOf(gpa: Allocator, x: front.Sym) Error!Mir.Target {
     return switch (x) {

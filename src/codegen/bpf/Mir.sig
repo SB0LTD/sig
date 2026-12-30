@@ -7,10 +7,16 @@ const InternPool = @import("../../InternPool.sig");
 const Type = @import("../../Type.sig");
 const Zcu = @import("../../Zcu.sig");
 const link = @import("../../link.sig");
+const debug_vars = @import("../debug_vars.sig");
 
 code: []const u64,
 relocs: []const Reloc,
+/// For debuggers, by `at`, without what the source does not say.
+lines: []const Line = &.{},
+vars: debug_vars.Vars = .{},
 
+/// The instructions from here on come from there. Lines are relative to the function's declaration.
+pub const Line = struct { at: u32, line: u32, column: u32 };
 pub const Reloc = struct {
     /// The instruction.
     at: u32,
@@ -40,6 +46,8 @@ pub fn deinit(mir: *Mir, gpa: std.mem.Allocator) void {
     for (mir.relocs) |r| if (r.target == .name) gpa.free(r.target.name);
     gpa.free(mir.relocs);
     gpa.free(mir.code);
+    gpa.free(mir.lines);
+    mir.vars.deinit(gpa);
     mir.* = undefined;
 }
 
@@ -61,7 +69,7 @@ pub fn emit(
     func_index: InternPool.Index,
     atom: link.File.AtomId,
     w: *std.Io.Writer,
-    _: link.File.DebugInfoOutput,
+    debug_output: link.File.DebugInfoOutput,
 ) link.EmitError!void {
     const zcu = pt.zcu;
     const elf = lf.cast(.elf2) orelse
@@ -80,4 +88,31 @@ pub fn emit(
             .call => link.File.Elf2.sbf_call,
         } });
     }
+    const func = zcu.funcInfo(func_index);
+    switch (debug_output) {
+        // The machine itself keeps where a function was called and the registers: the frame has
+        // nothing to say about them.
+        .dwarf2 => |d| {
+            try mir.vars.describe(d, zcu.typeToFunc(.fromInterned(func.ty)).?.is_var_args);
+            try mir.positions(d, func.lbrace_line, func.lbrace_column);
+        },
+        .eh_frame, .dwarf, .code_view, .none => {},
+    }
+}
+
+/// The line table. It begins at the function's opening brace.
+fn positions(mir: *const Mir, d: *link.File.Dwarf2.WipFunc.Debug, first_line: u32, first_column: u32) link.Error!void {
+    var line = first_line;
+    var column = first_column;
+    var at: u32 = 0;
+    for (mir.lines, 0..) |x, k| {
+        // What the prologue does has no place of its own.
+        if (k == 0) try d.setPrologueEnd();
+        if (x.column != column) try d.setColumn(x.column);
+        try d.advanceLineAndPc(@as(i33, x.line) - line, 8 * (x.at - at), false);
+        line = x.line;
+        column = x.column;
+        at = x.at;
+    }
+    try d.advanceLineAndPc(0, 8 * (mir.code.len - at), true);
 }

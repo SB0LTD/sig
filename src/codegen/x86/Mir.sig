@@ -6,6 +6,7 @@ const InternPool = @import("../../InternPool.sig");
 const Type = @import("../../Type.sig");
 const Zcu = @import("../../Zcu.sig");
 const Dwarf2 = link.File.Dwarf2;
+const debug_vars = @import("../debug_vars.sig");
 
 const Mir = @This();
 
@@ -15,6 +16,8 @@ refs: []const Ref,
 steps: []const Step = &.{},
 /// Null for a function without one.
 frame: ?Frame = null,
+/// For debuggers.
+vars: debug_vars.Vars = .{},
 
 /// What debuggers and unwinders are told about a place in the code.
 pub const Step = struct {
@@ -82,6 +85,7 @@ pub fn deinit(mir: *Mir, gpa: std.mem.Allocator) void {
     free(gpa, mir.refs);
     gpa.free(mir.refs);
     gpa.free(mir.steps);
+    mir.vars.deinit(gpa);
     gpa.free(mir.code);
     mir.* = undefined;
 }
@@ -112,6 +116,7 @@ pub fn emit(
         .eh_frame => |d| try mir.unwinding(d),
         .dwarf2 => |d| {
             try mir.unwinding(&d.wip_func);
+            try mir.vars.describe(d, zcu.typeToFunc(.fromInterned(func.ty)).?.is_var_args);
             try mir.positions(d, func.lbrace_line, func.lbrace_column);
         },
         // No linker for this processor asks for the older tables.

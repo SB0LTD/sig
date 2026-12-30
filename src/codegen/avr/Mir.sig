@@ -6,6 +6,7 @@ const InternPool = @import("../../InternPool.sig");
 const Type = @import("../../Type.sig");
 const Zcu = @import("../../Zcu.sig");
 const Dwarf2 = link.File.Dwarf2;
+const debug_vars = @import("../debug_vars.sig");
 
 const Mir = @This();
 
@@ -19,6 +20,8 @@ frame: []const Unwind,
 names: []const u8,
 /// Nobody knows its frame: callers end there.
 naked: bool,
+/// For debuggers.
+vars: debug_vars.Vars = .{},
 
 /// Without the optimizer's module nothing is ever put there.
 const Unwind = if (Zcu.have_optimizer) @import("sig_opt").avr.Unwind else noreturn;
@@ -40,6 +43,7 @@ pub fn deinit(mir: *Mir, gpa: std.mem.Allocator) void {
     gpa.free(mir.lines);
     gpa.free(mir.frame);
     gpa.free(mir.names);
+    mir.vars.deinit(gpa);
     mir.* = undefined;
 }
 
@@ -58,6 +62,7 @@ pub fn emit(
         .eh_frame => |d| try mir.unwinding(d),
         .dwarf2 => |d| {
             try mir.unwinding(&d.wip_func);
+            try mir.vars.describe(d, pt.zcu.typeToFunc(.fromInterned(func.ty)).?.is_var_args);
             try mir.positions(d, func.lbrace_line, func.lbrace_column);
         },
         // No linker for this processor asks for the older tables.
