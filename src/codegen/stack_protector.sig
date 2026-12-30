@@ -61,10 +61,34 @@ pub fn isVariable(name: []const u8) bool {
 
 pub fn needed(zcu: *const Zcu, mod: *const Module, air: Air) bool {
     if (mod.stack_protector == 0) return false;
-    for (air.instructions.items(.tag), air.instructions.items(.data)) |tag, data| switch (tag) {
-        .alloc, .ret_ptr => if (holdsArray(data.ty.childType(zcu), mod.stack_protector, zcu)) return true,
-        else => {},
-    };
+    return inBody(zcu, mod.stack_protector, &air, air.getMainBody());
+}
+
+/// Only what stands in a body counts: the list of instructions also keeps those that Sema gave up,
+/// and nothing of them is defined.
+fn inBody(zcu: *const Zcu, min_size: u32, air: *const Air, body: []const Air.Inst.Index) bool {
+    const tags = air.instructions.items(.tag);
+    const datas = air.instructions.items(.data);
+    for (body) |inst| {
+        const found = switch (tags[@backingInt(inst)]) {
+            .alloc, .ret_ptr => holdsArray(datas[@backingInt(inst)].ty.childType(zcu), min_size, zcu),
+            .block, .loop => inBody(zcu, min_size, air, air.unwrapBlock(inst).body),
+            .dbg_inline_block => inBody(zcu, min_size, air, air.unwrapDbgBlock(inst).body),
+            .@"try", .try_cold => inBody(zcu, min_size, air, air.unwrapTry(inst).else_body),
+            .try_ptr, .try_ptr_cold => inBody(zcu, min_size, air, air.unwrapTryPtr(inst).else_body),
+            .cond_br => found: {
+                const x = air.unwrapCondBr(inst);
+                break :found inBody(zcu, min_size, air, x.then_body) or inBody(zcu, min_size, air, x.else_body);
+            },
+            .switch_br, .loop_switch_br => found: {
+                var it = air.unwrapSwitch(inst).iterateCases();
+                while (it.next()) |case| if (inBody(zcu, min_size, air, case.body)) break :found true;
+                break :found inBody(zcu, min_size, air, it.elseBody());
+            },
+            else => false,
+        };
+        if (found) return true;
+    }
     return false;
 }
 
