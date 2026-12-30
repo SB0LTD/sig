@@ -17,6 +17,7 @@ const Visibility = Attribute.Args.Visibility;
 const Data = @import("Data.sig");
 const Lower = @import("Lower.sig");
 const machine = @import("machine.sig");
+const wasm_text = @import("wasm_text.sig");
 
 const Module = @This();
 
@@ -43,6 +44,8 @@ pub const Options = struct {
     wrapv: bool = false,
     builtins: bool = true,
     strict_align: bool = false,
+    /// `main` is where the program starts.
+    hosted: bool = true,
     visibility: Visibility = .default,
     /// `inline` as before C99: a definition for all files unless it says `extern` too.
     gnu_inline: bool = false,
@@ -62,6 +65,8 @@ pub const Arm = struct {
     fma: bool = false,
     round: bool = false,
     blx: bool = true,
+    /// Nothing is made for it, but vectors travel in its registers.
+    neon: bool = false,
 };
 /// What a RISC-V processor has.
 pub const RiscV = struct { m: bool = true, a: bool = true, f: bool = true, d: bool = true, zba: bool = false, zbb: bool = false, zbs: bool = false };
@@ -88,6 +93,30 @@ pub const Avr = struct {
     low_first: bool = false,
     rampz: bool = false,
 };
+/// What an engine for WebAssembly knows; see `opt.wasm.Config`.
+pub const Wasm = struct {
+    sign_ext: bool = false,
+    sat_convert: bool = false,
+    bulk_memory: bool = false,
+    len0: bool = false,
+    simd: bool = false,
+    atomics: bool = false,
+    /// There may be more than the table of functions.
+    reference_types: bool = false,
+    /// All of them by name, for the linker.
+    features: []const []const u8 = &.{},
+};
+/// WebAssembly: the type of a function, with which it is defined, called and linked.
+pub const Signature = struct {
+    params: []const Val,
+    ret: ?Val = null,
+    /// The last parameter points at what is behind `...`.
+    variadic: bool = false,
+    /// This file defines it.
+    here: bool = false,
+
+    pub const Val = opt.wasm.as.Val;
+};
 /// What a PowerPC processor has; see `opt.ppc64.Config`.
 pub const Ppc = struct {
     fsqrt: bool = false,
@@ -99,6 +128,8 @@ pub const Ppc = struct {
     part: bool = false,
     ldbrx: bool = false,
     p9: bool = false,
+    /// As `Arm.neon`.
+    altivec: bool = false,
 };
 
 /// What `aux` of a symbol or of a call names.
@@ -151,6 +182,10 @@ pub const Global = struct {
     interrupt: bool = false,
     visibility: ?Visibility = null,
     section: ?[]const u8 = null,
+    /// WebAssembly: names outside of the module.
+    import_module: ?[]const u8 = null,
+    import_name: ?[]const u8 = null,
+    export_name: ?[]const u8 = null,
     alias: ?[]const u8 = null,
     weakref: ?[]const u8 = null,
     ifunc: ?[]const u8 = null,
@@ -194,6 +229,13 @@ z: Z = .{},
 sparc: Sparc = .{},
 m68k: M68k = .{},
 avr: Avr = .{},
+wasm: Wasm = .{},
+/// WebAssembly: of the functions that are called or defined, by the name of the assembler.
+signatures: std.array_hash_map.String(Signature) = .empty,
+/// And of those that are called by their address: the number is their place in here.
+indirect: std.ArrayList(Signature) = .empty,
+/// What of a function the backend does not know.
+why: ?[]const u8 = null,
 /// LoongArch: two loads of one place stay in order.
 in_order: bool = false,
 o: Options,
@@ -244,14 +286,21 @@ pub fn deinit(m: *Module) void {
     m.statics.deinit(gpa);
     m.statics_queue.deinit(gpa);
     m.files.deinit(gpa);
+    m.signatures.deinit(gpa);
+    m.indirect.deinit(gpa);
     m.ranges.deinit(gpa);
     m.gpa.free(m.mem);
 }
 
 /// Unwind information as `.cfi_` directives. Windows has its own (none on x86), and so has 32-bit
-/// ARM: `Lower.ehabi`.
+/// ARM: `Lower.ehabi`. Of WebAssembly only the engine knows the frames.
 pub fn hasCfi(m: *const Module) bool {
-    return m.o.unwind_tables and m.format != .coff and !machine.isArm32(m.arch);
+    return m.o.unwind_tables and m.format != .coff and !machine.isArm32(m.arch) and !machine.isWasm(m.arch);
+}
+/// Whether there is more than one thread. WebAssembly has them only with two of its features;
+/// without them a thread-local variable is one like the others.
+pub fn hasThreads(m: *const Module) bool {
+    return !machine.isWasm(m.arch) or (m.wasm.atomics and m.wasm.bulk_memory);
 }
 /// Windows' unwind information.
 pub fn hasSeh(m: *const Module) bool {
@@ -352,9 +401,27 @@ pub fn symNamed(m: *Module, link: []const u8, indirect: bool) Error!u32 {
 pub fn library(m: *Module, name: []const u8) Error!u32 {
     if (m.globals.get(name)) |g| {
         if (g.isDefined()) m.need(g) catch return error.OutOfMemory;
+        if (machine.isWasm(m.arch)) try Lower.declared(m, g, false);
         return m.symNamed(g.link, false);
     }
     return m.symNamed(try m.linkName(name), false);
+}
+/// WebAssembly: the type of a function, if none is known yet.
+pub fn sign(m: *Module, name: []const u8, s: Signature) Error!void {
+    if (m.signatures.contains(name)) return;
+    var own = s;
+    own.params = try m.arena.dupe(Signature.Val, s.params);
+    try m.signatures.put(m.gpa, name, own);
+}
+/// The number of the type for calls through an address.
+pub fn typeNumber(m: *Module, s: Signature) Error!u32 {
+    for (m.indirect.items, 0..) |*x, i| {
+        if (std.mem.eql(Signature.Val, x.params, s.params) and std.meta.eql(x.ret, s.ret)) return @intCast(i);
+    }
+    var own = s;
+    own.params = try m.arena.dupe(Signature.Val, s.params);
+    try m.indirect.append(m.gpa, own);
+    return @intCast(m.indirect.items.len - 1);
 }
 pub fn blob(m: *Module, text: []const u8) Error!u32 {
     return m.addSym(.{ .kind = .blob, .text = text });
@@ -362,7 +429,8 @@ pub fn blob(m: *Module, text: []const u8) Error!u32 {
 
 /// Whether the address must come from a table: the thing may be in another file of the program.
 fn isIndirect(m: *const Module, g: *const Global) bool {
-    if (g.isLocal()) return false;
+    // The linker of WebAssembly makes one module.
+    if (g.isLocal() or machine.isWasm(m.arch)) return false;
     const vis = g.visibility orelse m.o.visibility;
     const hidden = vis != .default;
     switch (m.format) {
@@ -381,7 +449,7 @@ pub fn symOf(m: *Module, g: *Global) Error!u32 {
     try m.need(g);
     if (g.weakref) |to| {
         const name = try m.linkName(to);
-        return m.symNamed(name, m.format != .coff);
+        return m.symNamed(name, m.format != .coff and !machine.isWasm(m.arch));
     }
     if (g.dllimport and !g.isDefined() and m.format == .coff) return m.symNamed(try m.fmtText("__imp_{s}", .{g.link}), true);
     return m.symNamed(g.link, m.isIndirect(g));
@@ -389,6 +457,7 @@ pub fn symOf(m: *Module, g: *Global) Error!u32 {
 /// The same for a call: the linker makes a jump where one is needed.
 pub fn calleeOf(m: *Module, g: *Global) Error!u32 {
     try m.need(g);
+    if (machine.isWasm(m.arch)) try Lower.declared(m, g, false);
     if (g.weakref) |to| return m.symNamed(try m.linkName(to), false);
     if (g.dllimport and !g.isDefined() and m.format == .coff) return m.symOf(g);
     return m.symNamed(g.link, false);
@@ -480,6 +549,10 @@ pub fn declare(m: *Module, node: Node.Index) Error!*Global {
             if (f.static) g.static = true;
             if (f.@"inline") g.any_inline = true else g.any_plain = true;
             if (f.@"extern") g.any_extern = true;
+            // What a function without a definition is called with matters more than elsewhere.
+            if (machine.isWasm(m.arch) and g.def == null) if (g.qt.get(m.comp, .func)) |t| if (t.kind == .old_style) {
+                g.qt = qt;
+            };
             if (f.body != null) {
                 g.extern_def = f.@"inline" and f.@"extern";
                 g.def = node;
@@ -489,7 +562,7 @@ pub fn declare(m: *Module, node: Node.Index) Error!*Global {
         },
         .variable => |v| {
             if (v.storage_class == .static) g.static = true;
-            if (v.thread_local) g.thread_local = true;
+            if (v.thread_local and m.hasThreads()) g.thread_local = true;
             if (v.initializer != null) {
                 g.def = node;
                 g.tentative = false;
@@ -506,6 +579,10 @@ pub fn declare(m: *Module, node: Node.Index) Error!*Global {
     }
     try m.addAttributes(g, node);
     if (m.format == .coff and m.arch == .x86 and g.kind == .function and !g.labelled) g.link = try m.decorated(g);
+    // The library has to know which of the two ways the program begins; see `finishWasm` too.
+    if (machine.isWasm(m.arch) and m.o.hosted and g.kind == .function and !g.labelled and std.mem.eql(u8, name, "main")) if (qt.get(m.comp, .func)) |t| {
+        if (t.params.len == 2) g.link = "__main_argc_argv";
+    };
     return g;
 }
 
@@ -541,6 +618,13 @@ fn addAttributes(m: *Module, g: *Global, node: Node.Index) Error!void {
             .visibility => |v| g.visibility = v,
             .section => |s| g.section = try m.arena.dupe(u8, s),
             .alias => |s| g.alias = try m.arena.dupe(u8, s),
+            .import_module => |s| g.import_module = try m.arena.dupe(u8, s),
+            .import_name => |s| g.import_name = try m.arena.dupe(u8, s),
+            .export_name => |s| {
+                g.export_name = try m.arena.dupe(u8, s);
+                // Somebody outside calls it.
+                g.used = true;
+            },
             .ifunc => |s| g.ifunc = try m.arena.dupe(u8, s),
             .weakref => |s| {
                 g.weak = true;
@@ -583,6 +667,7 @@ fn addAttributes(m: *Module, g: *Global, node: Node.Index) Error!void {
 
 /// What the assembler has to know before anything else.
 pub fn header(m: *Module) Error!void {
+    if (machine.isWasm(m.arch)) try wasm_text.header(m);
     if (m.arch.isMips()) try m.print("\t{s}\n\t.nan {s}\n", .{ if (m.o.pic or m.o.pie) ".abicalls" else ".option pic0", if (m.mips.nan2008) "2008" else "legacy" });
 }
 pub fn run(m: *Module) Error!void {
@@ -634,7 +719,15 @@ pub fn run(m: *Module) Error!void {
         try m.writeBytes(c.bytes);
     }
     for (m.globals.values()) |g| try m.finish(g);
+    if (machine.isWasm(m.arch)) {
+        for (m.globals.values()) |g| {
+            if (g.kind == .function) {
+                try m.finishWasm(g);
+            } else if (g.used and g.needed and g.def != null) try m.print("\t.no_dead_strip {s}\n", .{try m.quoted(g.link)});
+        }
+    }
     if (m.o.debug_lines) try m.debugEnd();
+    if (machine.isWasm(m.arch)) return wasm_text.end(m);
     switch (m.format) {
         .elf => try m.print("\t.section .note.GNU-stack,\"\",{c}progbits\n", .{m.sigil()}),
         .macho => try m.print("\t.subsections_via_symbols\n", .{}),
@@ -667,7 +760,50 @@ fn finish(m: *Module, g: *Global) Error!void {
     }
     if (g.def != null or !g.needed) return;
     if (g.weak) try m.print("\t{s} {s}\n", .{ weakReference(m), name });
-    if (g.visibility) |v| if (v != .default and m.format == .elf) try m.print("\t.{t} {s}\n", .{ v, name });
+    if (g.visibility) |v| if (m.isShown(v) and m.format == .elf) try m.print("\t.{t} {s}\n", .{ v, name });
+}
+/// WebAssembly: what the linker wants to know about functions besides.
+fn finishWasm(m: *Module, g: *Global) Error!void {
+    const name = try m.quoted(g.link);
+    if (g.weakref != null) {
+        if (g.needed) try Lower.declared(m, g, true);
+        return;
+    }
+    if (g.alias != null or g.ifunc != null) {
+        if (g.ifunc != null) return m.fail(g.tok, "ifunc is not known on WebAssembly", .{});
+        // It has the type of the other one.
+        if (m.signatures.getPtr(name)) |s| s.here = true;
+    } else if (g.def == null) {
+        if (!g.needed) return;
+        // One whose address is taken without a call, and one that never had a prototype.
+        try Lower.declared(m, g, true);
+        if (g.import_module) |x| {
+            try m.print("\t.import_module {s}, ", .{name});
+            try m.writeText(x);
+            try m.print("\n", .{});
+        }
+        if (g.import_name) |x| {
+            try m.print("\t.import_name {s}, ", .{name});
+            try m.writeText(x);
+            try m.print("\n", .{});
+        }
+        return;
+    } else if (!g.needed) return;
+    if (g.used) try m.print("\t.no_dead_strip {s}\n", .{name});
+    if (g.export_name) |x| {
+        try m.print("\t.export_name {s}, ", .{name});
+        try m.writeText(x);
+        try m.print("\n", .{});
+    }
+    if (g.def == null or !m.o.hosted or !std.mem.eql(u8, g.link, "main")) return;
+    // Under this name the library looks for a `main` without parameters.
+    const t = m.signatures.get(name) orelse return;
+    if (t.params.len != 0 or t.ret == null or t.ret.? != .i32) return;
+    try m.print("\t.globl __main_void\n\t.hidden __main_void\n\t.type __main_void,@function\n\t.set __main_void, main\n", .{});
+}
+/// Whether a directive says it. WebAssembly has no name for `protected`, which hides nothing.
+fn isShown(m: *const Module, v: Visibility) bool {
+    return v != .default and !(v == .protected and machine.isWasm(m.arch));
 }
 fn weakReference(m: *const Module) []const u8 {
     return if (m.format == .macho) ".weak_reference" else ".weak";
@@ -681,7 +817,7 @@ pub fn linkage(m: *Module, g: *const Global, name: []const u8) Error!void {
     switch (m.format) {
         .elf => {
             try m.print("\t.{s} {s}\n", .{ if (weak) "weak" else "globl", name });
-            if (vis != .default) try m.print("\t.{t} {s}\n", .{ vis, name });
+            if (m.isShown(vis)) try m.print("\t.{t} {s}\n", .{ vis, name });
         },
         .macho => {
             try m.print("\t.globl {s}\n", .{name});
@@ -821,7 +957,7 @@ fn object(m: *Module, x0: Object) Error!void {
     const empty = data.isZero();
     if (x.thread_local and m.format == .macho) return m.threadLocalMachO(x, &data);
     if (x.g) |g| {
-        const common = g.common orelse m.o.common;
+        const common = (g.common orelse m.o.common) and !machine.isWasm(m.arch);
         if (g.tentative and common and !g.static and !g.weak and x.section == null and !x.thread_local and m.format != .macho) {
             if (m.format == .elf) if (g.visibility) |v| if (v != .default) try m.print("\t.{t} {s}\n", .{ v, name });
             // COFF gives the alignment as a power of two.
@@ -1020,7 +1156,7 @@ pub fn staticOf(m: *Module, node: Node.Index, name: []const u8, qt: QualType, in
         .qt = qt,
         .init = init,
         .node = node,
-        .thread_local = thread_local,
+        .thread_local = thread_local and m.hasThreads(),
         .alignment = qt.alignof(m.comp),
         .section = null,
         .is_const = m.isConst(qt),
@@ -1040,10 +1176,12 @@ pub fn staticOf(m: *Module, node: Node.Index, name: []const u8, qt: QualType, in
 pub fn constructors(m: *Module, g: *const Global) Error!void {
     inline for (.{ "constructor", "destructor" }) |which| if (@field(g, which)) |priority| {
         const first = which[0] == 'c';
-        const name = try m.quoted(g.link);
+        const wasm_ = machine.isWasm(m.arch);
+        const name = if (wasm_ and !first) try m.atExit(g) else try m.quoted(g.link);
+        if (wasm_) if (g.qt.get(m.comp, .func)) |t| if (t.params.len != 0) return m.fail(g.tok, "a constructor or destructor with parameters on WebAssembly", .{});
         switch (m.format) {
             .elf => {
-                const base = if (first) "init_array" else "fini_array";
+                const base = if (first or wasm_) "init_array" else "fini_array";
                 if (priority == 65535)
                     try m.print("\t.section .{s},\"aw\",{c}{s}\n", .{ base, m.sigil(), base })
                 else
@@ -1064,6 +1202,23 @@ pub fn constructors(m: *Module, g: *const Global) Error!void {
         if (m.arch == .avr) return m.fail(g.tok, "constructor and destructor functions are not supported on this processor", .{});
         try m.print("\t.p2align {d}\n\t{s} {s}\n", .{ @as(u32, if (m.arch.is64()) 3 else 2), m.pointerData(), name });
     };
+}
+
+/// WebAssembly has no list of functions for the end of the program. The function given back is one
+/// for its start, and asks the library to call `g` at the end.
+fn atExit(m: *Module, g: *const Global) Error![]const u8 {
+    const w: []const u8 = if (m.arch.is64()) "i64" else "i32";
+    const ptr: Signature.Val = if (m.arch.is64()) .i64 else .i32;
+    const name = try m.quoted(g.link);
+    const at_end = try m.quoted(try m.fmtText("{s}.at_end", .{g.link}));
+    const at_start = try m.quoted(try m.fmtText("{s}.at_start", .{g.link}));
+    const ask = m.syms.items[try m.library("__cxa_atexit")].text;
+    try m.sign(ask, .{ .params = &.{ ptr, ptr, ptr }, .ret = .i32 });
+    const gives = if (m.signatures.get(name)) |s| s.ret != null else false;
+    try m.section("", .text, m.o.function_sections, at_start);
+    try m.print("\t.type {s},@function\n{s}:\n\t.functype {s} ({s}) -> ()\n\tcall {s}\n{s}\tend_function\n", .{ at_end, at_end, at_end, w, name, if (gives) "\tdrop\n" else "" });
+    try m.print("\t.hidden __dso_handle\n\t.type {s},@function\n{s}:\n\t.functype {s} () -> ()\n\t{s}.const {s}\n\t{s}.const 0\n\t{s}.const __dso_handle\n\tcall {s}\n\tdrop\n\tend_function\n", .{ at_start, at_start, at_start, w, at_end, w, w, ask });
+    return at_start;
 }
 
 // Source lines.

@@ -619,6 +619,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
             .first = machine.first(c.arch),
             .clobbers = .{ .gp = k.gp, .sse = k.sse },
             .stack_align = machine.stackAlign(c.arch),
+            .vectors = c.arm.neon or c.ppc.altivec or c.features.avx,
             .extends = machine.extends(c.arch),
             .extends_zero = machine.extendsZero(c.arch),
             .has_base = machine.base(c.arch) != null,
