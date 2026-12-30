@@ -1305,6 +1305,29 @@ fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
                 try w.print("#define __wasm_{s}__ 1\n", .{feature.name});
             }
         },
+        .loongarch32, .loongarch64 => {
+            try define(w, "__loongarch__");
+            try w.print("#define __loongarch_grlen {d}\n", .{ptr_width});
+            if (target.cpu.arch == .loongarch64) {
+                try define(w, "__loongarch64");
+                try define(w, "__loongarch_lp64");
+                try w.writeAll("#define __loongarch_arch \"la64v1.0\"\n#define __loongarch_tune \"loongarch64\"\n");
+            }
+            // By the convention for calls, as Clang.
+            const width: u8 = switch (target.abi.float()) {
+                .soft => 0,
+                .hard32 => 32,
+                .hard => if (target.cpu.has(.loongarch, .d)) 64 else if (target.cpu.has(.loongarch, .f)) 32 else 0,
+            };
+            try w.print("#define __loongarch_frlen {d}\n", .{width});
+            try define(w, if (width == 0) "__loongarch_soft_float" else "__loongarch_hard_float");
+            if (width == 64) try define(w, "__loongarch_double_float") else if (width == 32) try define(w, "__loongarch_single_float");
+            const lasx = target.cpu.has(.loongarch, .lasx);
+            const lsx = lasx or target.cpu.has(.loongarch, .lsx);
+            if (lsx) try define(w, "__loongarch_sx");
+            if (lasx) try define(w, "__loongarch_asx");
+            if (lsx) try w.print("#define __loongarch_simd_width {d}\n", .{@as(u16, if (lasx) 256 else 128)});
+        },
         .s390x => {
             try define(w, "__s390__");
             try define(w, "__s390x__");
