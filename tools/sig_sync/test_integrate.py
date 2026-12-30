@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests of integrate.py and fetch_upstream.sh on small made-up histories.
+"""Tests of integrate.py, fetch_upstream.sh and review_branch.sh on small made-up histories.
 
   python3 tools/sig_sync/test_integrate.py
 """
@@ -181,12 +181,69 @@ class Case(unittest.TestCase):
         add("old date", now - 200 * day)
         add("new", now + day)
         url = "file://" + ("" if source.startswith("/") else "/") + source.replace("\\", "/")
-        env = dict(os.environ, SIG_SYNC_MIRROR=url, SIG_SYNC_UPSTREAM=url)
+        env = dict(os.environ, SIG_SYNC_MIRROR=url, SIG_SYNC_UPSTREAM=url, SIG_SYNC_API="")
         script = os.path.join(HERE, "fetch_upstream.sh").replace("\\", "/")
         run = subprocess.run([shutil.which("bash"), script, cursor, str(now)], cwd=self.dir, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8")
         self.assertEqual(run.returncode, 0, run.stdout)
         self.assertIn("from 365 days", run.stdout)
         self.assertIn("2 commits waiting", run.stdout)
+
+    def test_fetch_when_the_mirror_is_older_than_the_last_integrated_commit(self):
+        def url(path):
+            return "file://" + ("" if path.startswith("/") else "/") + path.replace("\\", "/")
+
+        source, mirror = (os.path.join(self.tmp.name, x) for x in ("source", "mirror"))
+        subprocess.run(["git", "init", "-q", "-b", "master", source], check=True)
+
+        def add(name):
+            subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "-q", "--allow-empty", "-m", name], cwd=source, check=True)
+            return subprocess.run(["git", "rev-parse", "HEAD"], cwd=source, check=True, stdout=subprocess.PIPE, encoding="utf-8").stdout.strip()
+
+        add("root")
+        subprocess.run(["git", "clone", "-q", "--bare", source, mirror], check=True)
+        cursor = add("cursor")
+        newest = add("new")
+        # GitHub's copy knows the newest commit, but not on its branch.
+        full = os.path.join(self.tmp.name, "full")
+        subprocess.run(["git", "clone", "-q", "--bare", source, full], check=True)
+        subprocess.run(["git", "update-ref", "refs/heads/master", "master~2"], cwd=full, check=True)
+        subprocess.run(["git", "update-ref", "refs/heads/of-a-fork", newest], cwd=full, check=True)
+        named = os.path.join(self.tmp.name, "api.json")
+        with open(named, "w") as f:
+            json.dump({"commit": {"id": newest}}, f)
+        nothing = url(os.path.join(self.tmp.name, "nothing"))
+        script = os.path.join(HERE, "fetch_upstream.sh").replace("\\", "/")
+        for case in ({"SIG_SYNC_MIRROR": url(full), "SIG_SYNC_UPSTREAM": nothing, "SIG_SYNC_API": url(named)},
+                     {"SIG_SYNC_MIRROR": url(mirror), "SIG_SYNC_UPSTREAM": url(source), "SIG_SYNC_API": ""}):
+            run = subprocess.run([shutil.which("bash"), script, cursor, str(int(time.time()))], cwd=self.dir, env=dict(os.environ, **case), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8")
+            self.assertEqual(run.returncode, 0, run.stdout)
+            self.assertIn("1 commits waiting", run.stdout)
+            self.git("update-ref", "-d", "refs/remotes/upstream/master")
+
+    def test_review_branch_goes_on_only_when_it_is_further_than_master(self):
+        upstream = [self.cursor]
+        for name in ("one", "two", "three"):
+            self.commit({"src/%s.zig" % name: "// %s\n" % name}, name)
+            upstream.append(self.git("rev-parse", "HEAD"))
+        self.git("update-ref", "refs/remotes/upstream/master", "upstream")
+        self.git("remote", "add", "origin", "file://" + ("" if self.dir.startswith("/") else "/") + self.dir.replace("\\", "/"))
+        script = os.path.join(HERE, "review_branch.sh").replace("\\", "/")
+
+        def at(branch, position):
+            self.git("checkout", "-q", "-B", branch, "sig")
+            self.commit({MANIFEST: json.dumps({"last_integrated_commit": upstream[position], "last_integration_timestamp": 1}), "position": branch}, branch)
+
+        def decide():
+            self.git("checkout", "-q", "main")
+            run = subprocess.run([shutil.which("bash"), script, "review"], cwd=self.dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8")
+            self.assertEqual(run.returncode, 0, run.stdout)
+            return self.read("position"), run.stdout
+
+        at("main", 2)
+        self.assertEqual(decide()[0], "main")  # no review branch
+        for position, expected in ((3, "review"), (2, "main"), (1, "main")):
+            at("review", position)
+            self.assertEqual(decide()[0], expected, position)
 
 
 if __name__ == "__main__":
