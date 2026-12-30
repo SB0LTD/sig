@@ -9111,6 +9111,7 @@ fn unExpr(p: *Parser, eval: bool) Error!?Result {
 
             var operand = try p.expectResult(try p.unExpr(eval));
             try operand.lvalConversion(p);
+            if (operand.qt.isInvalid()) return operand;
             const scalar_qt = if (operand.qt.get(p.comp, .vector)) |vec| vec.elem else operand.qt;
             if (!scalar_qt.isInt(p.comp) and !scalar_qt.isFloat(p.comp))
                 try p.err(tok, .invalid_argument_un, .{operand.qt});
@@ -9124,6 +9125,7 @@ fn unExpr(p: *Parser, eval: bool) Error!?Result {
 
             var operand = try p.expectResult(try p.unExpr(eval));
             try operand.lvalConversion(p);
+            if (operand.qt.isInvalid()) return operand;
             const scalar_qt = if (operand.qt.get(p.comp, .vector)) |vec| vec.elem else operand.qt;
             if (!scalar_qt.isInt(p.comp) and !scalar_qt.isFloat(p.comp))
                 try p.err(tok, .invalid_argument_un, .{operand.qt});
@@ -9202,6 +9204,7 @@ fn unExpr(p: *Parser, eval: bool) Error!?Result {
 
             var operand = try p.expectResult(try p.unExpr(eval));
             try operand.lvalConversion(p);
+            if (operand.qt.isInvalid()) return operand;
             try operand.usualUnaryConversion(p, tok);
 
             const scalar_qt = if (operand.qt.get(p.comp, .vector)) |vec| vec.elem else operand.qt;

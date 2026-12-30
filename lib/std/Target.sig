@@ -3718,7 +3718,8 @@ pub fn cTypeByteSize(t: *const Target, c_type: CType) ?u16 {
         .longdouble => switch (cTypeBitSize(t, c_type) orelse return null) {
             32 => 4,
             64 => 8,
-            80 => @intCast(std.mem.alignForward(usize, 10, cTypeAlignment(t, c_type).?)),
+            // Aligned to 2 bytes at most on the 68k, where it has 12 of them.
+            80 => if (t.cpu.arch == .m68k) 12 else @intCast(std.mem.alignForward(usize, 10, cTypeAlignment(t, c_type).?)),
             128 => 16,
             else => unreachable,
         },

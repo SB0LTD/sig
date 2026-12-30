@@ -586,7 +586,8 @@ pub const QualType = bitpack struct(u32) {
             },
             .storage_float => |storage_float| storage_float.bits() / 8,
             .int => |int_ty| int_ty.bits(comp) / 8,
-            .float => |float_ty| float_ty.bits(comp) / 8,
+            // The 80 bits of an x87 or 68881 number stand in 12 or 16 bytes.
+            .float => |float_ty| if (float_ty == .long_double) comp.target.cTypeByteSize(.longdouble) else float_ty.bits(comp) / 8,
             .complex => |complex| (complex.sizeofOrNull(comp) orelse return null) * 2,
             .bit_int => |bit_int| {
                 const base_qt = qt.base(comp).qt;
