@@ -1050,12 +1050,14 @@ pub fn abiAlignment(ty: Type, zcu: *const Zcu) Alignment {
             .c_ulonglong => cTypeAlign(target, .ulonglong),
             .c_longdouble => cTypeAlign(target, .longdouble),
 
+            // C on M68k aligns nothing to more than 2 bytes. The integers of this language do not follow
+            // it there, and floats are aligned like them.
             .f16 => .fromByteUnits(std.sig.target.intAlignment(target, 16)), // repr: u16
-            .f32 => if (target.cTypeBitSize(.float) == 32)
+            .f32 => if (target.cTypeBitSize(.float) == 32 and target.cpu.arch != .m68k)
                 cTypeAlign(target, .float) // abi: c_float,
             else
                 .fromByteUnits(std.sig.target.intAlignment(target, 32)), // repr: u32,
-            .f64 => if (target.cTypeBitSize(.double) == 64)
+            .f64 => if (target.cTypeBitSize(.double) == 64 and target.cpu.arch != .m68k)
                 cTypeAlign(target, .double) // abi: c_double,
             else
                 .fromByteUnits(std.sig.target.intAlignment(target, 64)), // repr: u64,
