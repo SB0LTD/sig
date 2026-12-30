@@ -1372,7 +1372,8 @@ pub const Build = struct {
 
     /// With `Can.strict`: how much of what is `off` behind `p` one load or store can take at most.
     fn step(b: *Build, p: V, off: i64) u32 {
-        if (!b.cg.can.strict) return 16;
+        // As many as the widest vector has.
+        if (!b.cg.can.strict) return 32;
         const i = &b.f.insts[p];
         const known = switch (i.op) {
             .slot, .sym => i.imm,
