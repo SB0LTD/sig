@@ -1,12 +1,12 @@
-//! A finished function for z/Architecture (s390x) or SPARC V9 as assembly text, with its unwind
-//! directives.
+//! A finished function for z/Architecture (s390x) or SPARC, of 64 bits (V9) and of 32 (V8 and V8+),
+//! as assembly text with its unwind directives.
 //!
 //! As in more_text.sig: what names nothing is written as the bytes it is, a jump that may not reach
 //! becomes a longer one here, and where a function moves its stack pointer, a register keeps the
 //! place its variables are at (`machine.base`).
 //!
 //! On SPARC the instruction behind a jump runs before the jump is taken; the optimizer says what
-//! stands there. Its stack pointer is `as.bias` below the stack.
+//! stands there. With 64 bits its stack pointer is `as.bias` below the stack.
 
 const std = @import("std");
 const opt = @import("sig_opt");
@@ -22,7 +22,6 @@ const Error = Module.Error;
 
 /// What stands at the bottom of a frame before the arguments of the functions it calls.
 const z_area = 160;
-const sparc_area = 176;
 
 const Z = struct {
     const cpu = opt.s390x;
@@ -56,7 +55,7 @@ const Z = struct {
     }
     /// What it says about the stack pointer said about `own`, but for the arguments of calls, which
     /// end at `args`.
-    fn turn(m: *M, own: u8, args: u32) Error!void {
+    fn turn(m: *M, own: u8, args: u32, _: Module.Sparc) Error!void {
         const f = as.info(m.op).f;
         switch (f) {
             .mem, .multi => {
@@ -109,7 +108,8 @@ const Sparc = struct {
         const b = before orelse return false;
         return b.op == .ba or (b.op == .jmpl and b.d == as.g0);
     }
-    fn turn(m: *M, own: u8, args: u32) Error!void {
+    fn turn(m: *M, own: u8, args: u32, x: Module.Sparc) Error!void {
+        const conf: cpu.Config = .{ .model = x.model };
         const store = switch (m.op) {
             .stb, .sth, .stw, .stx, .st, .std, .stha_le, .stwa_le, .stxa_le => true,
             else => false,
@@ -117,7 +117,7 @@ const Sparc = struct {
         if (as.info(m.op).f == .sethi or m.op == .nop) return;
         if (m.d == sp and !store) return error.Unsupported;
         if (m.b == sp) m.b = own;
-        if (m.a == sp and (m.b != as.constant or m.imm < 0 or m.imm >= as.bias + sparc_area + @as(i64, args))) m.a = own;
+        if (m.a == sp and (m.b != as.constant or m.imm < 0 or m.imm >= conf.bias() + conf.area() + @as(i64, args))) m.a = own;
     }
 };
 
@@ -191,7 +191,7 @@ fn Text(comptime A: type) type {
             }
             if (t.body and t.l.dynamic and !t.ended and !A.isPseudo(m.op)) {
                 // What is not an argument of a call, but a variable, is found from `base`.
-                try A.turn(&m, machine.base(t.m.arch).?, t.l.f.out_args);
+                try A.turn(&m, machine.base(t.m.arch).?, t.l.f.out_args, t.m.sparc);
             }
             if (t.isBlob(&m)) {
                 if (t.l.dynamic and std.mem.eql(u8, t.m.syms.items[m.aux].text, machine.endStack(t.m.arch))) t.ended = true;
@@ -391,8 +391,11 @@ fn Text(comptime A: type) type {
             switch (m.op) {
                 .ba => try t.p("\tba ", .{}),
                 .ba_a => try t.p("\tba,a ", .{}),
+                .bicc => try t.p("\tb{s} ", .{whole[m.c & 15]}),
+                .bicc_a => try t.p("\tb{s},a ", .{whole[m.c & 15]}),
+                .fbfcc_a => try t.p("\tfb{s},a ", .{float[m.c & 15]}),
                 .bpcc => try t.p("\tb{s},pt %{s}, ", .{ whole[m.c & 15], if (m.cc == .xcc) "xcc" else "icc" }),
-                .fbcc => try t.p("\tfb{s} ", .{float[m.c & 15]}),
+                .fbcc, .fbfcc => try t.p("\tfb{s} ", .{float[m.c & 15]}),
                 .bpr => try t.p("\tbr{s},pt %{s}, ", .{ zero[m.c & 7], sparcName(m.a) }),
                 else => return error.Unsupported,
             }
@@ -449,13 +452,23 @@ fn Text(comptime A: type) type {
             }
             const to = if (direct) s.text else "_GLOBAL_OFFSET_TABLE_";
             const off = if (direct) x else 0;
-            try t.p("\trd %pc, %g5\n\tsethi %pc22({s}", .{to});
+            const model = t.m.sparc.model;
+            // V8 says where it is only to a call, which counts from itself as well.
+            try t.p("{s}\tsethi %pc22({s}", .{ if (model == .v8) "\tmov %o7, %g5\n\tcall .+8\n" else "\trd %pc, %g5\n", to });
             try t.plus(off + 4);
             try t.p("), %{s}\n\tor %{s}, %pc10({s}", .{ d, d, to });
             try t.plus(off + 8);
-            try t.p("), %{s}\n\tsra %{s}, 0, %{s}\n\tadd %{s}, %g5, %{s}\n", .{ d, d, d, d, d });
+            try t.p("), %{s}\n", .{d});
+            switch (model) {
+                .v9 => try t.p("\tsra %{s}, 0, %{s}\n\tadd %{s}, %g5, %{s}\n", .{ d, d, d, d }),
+                .v8plus => try t.p("\tadd %{s}, %g5, %{s}\n", .{ d, d }),
+                .v8 => {
+                    if (m.d == A.as.o7) return error.Unsupported;
+                    try t.p("\tadd %{s}, %o7, %{s}\n\tmov %g5, %o7\n", .{ d, d });
+                },
+            }
             if (direct) return;
-            try t.p("\tsethi %got22({s}), %g5\n\tor %g5, %got10({s}), %g5\n\tldx [%{s}+%g5], %{s}\n", .{ s.text, s.text, d, d });
+            try t.p("\tsethi %got22({s}), %g5\n\tor %g5, %got10({s}), %g5\n\t{s} [%{s}+%g5], %{s}\n", .{ s.text, s.text, if (model == .v9) "ldx" else "ld", d, d });
             var buf: [A.cpu.Code.behind_max]M = undefined;
             for (A.cpu.Code.behind(m.d, x, &buf)) |*i| try t.word(i);
         }
@@ -498,12 +511,21 @@ pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
         return body(Z, l, s, conf, r);
     }
     const conf: Sparc.cpu.Config = .{
+        .model = m.sparc.model,
+        .leon = m.sparc.leon,
+        // Also for a long double.
+        .structure = m.sparc.model != .v9 and l.ret.kind == .pointer,
         .popc = m.sparc.popc,
         .fmaf = m.sparc.fmaf,
         .vis3 = m.sparc.vis3,
         .frame = true,
         .varargs = l.va.on,
     };
+    if (m.sparc.model == .v8 and !m.sparc.leon) try locked(l);
+    if (m.sparc.model != .v9) {
+        try opt.split64.run(f, s);
+        try opt.split64.simple(f, s);
+    }
     try Sparc.cpu.select(f, s, conf);
     const T = Sparc.cpu.Target;
     const own = [_]u8{comptime machine.base(.sparc64).?};
@@ -512,6 +534,76 @@ pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
     free.saved_gp = 0;
     const r = if (l.dynamic) try opt.regalloc.For(more.Without(T, &own)).run(f, s, free) else try opt.regalloc.For(T).run(f, s, free);
     return body(Sparc, l, s, conf, r);
+}
+
+/// V8 can only exchange a word, or set a byte. What several threads change goes through the library,
+/// and so does what they store: it has locks. (Numbers of 64 bits: see `machine.halvesOf`.)
+fn locked(l: *Lower) Error!void {
+    const f = l.f;
+    const c = machine.clobbers(l.m.arch, l.m.abi);
+    const at = opt.ir.Loc.gp;
+    for (f.rpo[0..f.nr]) |b| {
+        var v = f.blocks[b].first;
+        while (v != none) {
+            const i = f.insts[v];
+            defer v = i.next;
+            const change = i.op == .swap or i.op == .fetchadd or i.op == .cas;
+            if (!change and !(i.op == .store and i.flags.ordered)) continue;
+            if (i.ty.size() > 4) continue;
+            if (!i.ty.isInt()) return error.Unsupported;
+            const n = i.ty.size();
+            const strong = try f.before(v, .{ .op = .iconst, .ty = .i32, .imm = 5 });
+            var args: [5]ir.V = undefined;
+            // Its address may have more than one part.
+            args[0] = if ((i.b == none and i.imm == 0) or i.op == .cas) i.a else try f.before(v, if (i.b == none)
+                .{ .op = .add, .ty = .i32, .a = i.a, .imm = i.imm }
+            else
+                .{ .op = .lea, .ty = .i32, .a = i.a, .b = i.b, .scale = i.scale, .imm = i.imm });
+            var expected: ir.V = none;
+            if (i.op == .cas) {
+                if (i.imm != 0) return error.Unsupported;
+                expected = try f.before(v, .{ .op = .slot, .ty = .i32, .aux = try f.newSlot(8, 3) });
+                _ = try f.before(v, .{ .op = .store, .ty = i.ty, .a = expected, .c = i.c });
+                args[1] = expected;
+            }
+            const new = if (i.op == .cas) i.b else i.c;
+            const wide = if (n == 4) new else try f.before(v, .{ .op = .zext, .ty = .i32, .from = i.ty, .a = new });
+            args[if (i.op == .cas) 2 else 1] = wide;
+            const count: u32 = if (i.op == .cas) 5 else 3;
+            for (args[count - @as(u32, if (i.op == .cas) 2 else 1) .. count]) |*x| x.* = strong;
+            const base = switch (i.op) {
+                .swap => "__atomic_exchange",
+                .fetchadd => "__atomic_fetch_add",
+                .cas => "__atomic_compare_exchange",
+                else => "__atomic_store",
+            };
+            const name = try l.m.fmtText("{s}_{d}", .{ base, n });
+            const info = try f.newExtra(ir.Call.words + 2 * count);
+            const back = i.op == .swap or i.op == .fetchadd;
+            f.extra[info..][0..ir.Call.words].* = .{ c.gp, c.sse, if (back) at(8) else none, none, 0, 0, 0, count };
+            for (args[0..count], 0..) |x, k| f.extra[info + ir.Call.words + 2 * k ..][0..2].* = .{ x, at(@intCast(8 + k)) };
+            const call: ir.Inst = .{ .op = .call, .ty = if (back) i.ty else .void, .aux = try l.m.library(name), .info = info, .loc = i.loc };
+            f.has_call = true;
+            if (i.op != .cas) {
+                setTo(f, v, call);
+                continue;
+            }
+            // Either it was as expected, or the function has written what it found.
+            _ = try f.before(v, call);
+            setTo(f, v, .{ .op = .load, .ty = i.ty, .a = expected, .loc = i.loc });
+        }
+    }
+    l.touched_gp |= c.gp;
+    l.touched_sse |= c.sse;
+}
+/// Another instruction at the same place.
+fn setTo(f: *ir.Func, v: ir.V, to: ir.Inst) void {
+    const i = &f.insts[v];
+    const old = i.*;
+    i.* = to;
+    i.block = old.block;
+    i.prev = old.prev;
+    i.next = old.next;
 }
 
 fn body(comptime A: type, l: *Lower, s: *ir.Scratch, conf: A.cpu.Config, r0: opt.regalloc.Result) Error!void {

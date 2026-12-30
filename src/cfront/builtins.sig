@@ -285,7 +285,7 @@ fn own(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Error
         if (level < 0 or level > 64) return l.no(node, "this level");
         const ret = name[0] == 'r';
         if (ret and level == 0) return .{ .v = try l.add(.{ .op = .frame, .ty = l.ptr, .imm = 0 }) };
-        if (level != 0 and (l.m.arch.isMips() or l.m.arch == .sparc64 or l.m.arch == .avr)) return l.no(node, "the frame of a caller on this processor");
+        if (level != 0 and (l.m.arch.isMips() or l.m.arch.isSparc() or l.m.arch == .avr)) return l.no(node, "the frame of a caller on this processor");
         var p = try l.add(.{ .op = .frame, .ty = l.ptr, .imm = 1 });
         // The frame pointer the caller had and the return address: at the frame pointer and behind
         // it, or, on RISC-V and LoongArch, below it the other way round.
@@ -299,7 +299,7 @@ fn own(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Error
         return .{ .v = if (ret) try l.load(l.ptr, .{ .p = p, .off = if (below) -w else link }, false) else p };
     }
     if (eql(u8, name, "dwarf_cfa") and l.m.arch == .avr) return l.no(node, "this builtin on this processor");
-    if (eql(u8, name, "dwarf_cfa")) return .{ .v = try l.binc(.add, l.ptr, try l.add(.{ .op = .frame, .ty = l.ptr, .imm = 1 }), if (l.m.arch.isPpc() or l.m.arch == .sparc64) 0 else l.stackArguments(l.va.on)) };
+    if (eql(u8, name, "dwarf_cfa")) return .{ .v = try l.binc(.add, l.ptr, try l.add(.{ .op = .frame, .ty = l.ptr, .imm = 1 }), if (l.m.arch.isPpc() or l.m.arch.isSparc()) 0 else l.stackArguments(l.va.on)) };
     if (eql(u8, name, "eh_return_data_regno")) {
         const n = l.intConst(args[0]) orelse return l.no(node, name);
         if (n != 0 and n != 1) return try number(l, qt, -1);
@@ -784,13 +784,13 @@ fn vaArg(l: *Lower, node: Node.Index, list: Node.Index, qt: QualType) Error!Valu
                 for (t.leaves) |x| if (x.size == 16 and x.kind != .int) {
                     alignment = 16;
                 };
-            } else if (!by_ref and l.m.arch != .m68k and l.m.arch != .avr and t.alignment >= 2 * w and (abi != .elfv2 or t.aggregate)) alignment = 2 * w;
+            } else if (!by_ref and l.m.arch != .m68k and l.m.arch != .avr and l.m.arch != .sparc and t.alignment >= 2 * w and (abi != .elfv2 or t.aggregate)) alignment = 2 * w;
             var cur = try l.load(l.ptr, p, false);
             if (alignment > w) cur = try l.binc(.@"and", l.ptr, try l.binc(.add, l.ptr, cur, alignment - 1), -@as(i64, alignment));
             const size = if (by_ref) w else std.mem.alignForward(u32, t.size, w);
             try l.store(l.ptr, p, try l.binc(.add, l.ptr, cur, size), false);
             if (by_ref) cur = try l.load(l.ptr, .{ .p = cur }, false);
-            return private(l, plain, .{ .p = cur, .off = if (l.isBig() and !by_ref) cabi.State.inset(abi, t) else 0 });
+            return private(l, plain, .{ .p = cur, .off = if (l.isBig() and !by_ref) cabi.State.inset(abi, t) else 0, .loose = if (l.m.arch == .sparc and !by_ref and t.size > w) 4 else 0 });
         },
         .s390x => {
             const by_ref = pass.kind == .pointer;
@@ -1039,6 +1039,8 @@ fn atomic(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Er
     }
     if (ends(u8, name, "_lock_free")) {
         const n = l.intConst(args[0]) orelse return l.no(node, "a size that is not constant");
+        // Without an instruction for it the library has locks.
+        if (l.m.arch == .sparc and l.m.sparc.model == .v8 and !l.m.sparc.leon) return number(l, qt, 0);
         // With registers of 32 bits only x86 has an instruction for twice as many.
         return number(l, qt, @intFromBool(n == 1 or n == 2 or n == 4 or (n == 8 and (l.ptr == .i64 or l.m.arch == .x86))));
     }

@@ -66,6 +66,8 @@ fn targetOf(t: *const std.Target) ?cxx.target.Target {
         .powerpc64le => .powerpc64le,
         .s390x => .s390x,
         .sparc64 => .sparc64,
+        // Another one of V8 would change nothing at once that several threads share.
+        .sparc => if (t.cpu.hasAny(.sparc, &.{ .v9, .hasleoncasa })) .sparc else return null,
         .m68k => .m68k,
         else => return null,
     };
@@ -281,9 +283,11 @@ fn processor(job: *Job, x: *const cfront.Flags, s: *Setup) Error!void {
         if (cpu.has(.s390x, .te)) try s.text.print(arena, define, .{"__HTM__"});
         if (cpu.has(.s390x, .vx)) try s.text.print(arena, define, .{"__VX__"});
         for ([_][]const u8{ "1", "2", "4", "8" }) |n| try s.text.print(arena, "#define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_{s} 1\n", .{n});
-    } else if (cpu.arch == .sparc64) {
+    } else if (cpu.arch.isSparc()) {
+        const wide = cpu.arch == .sparc64;
         try s.text.print(arena, define, .{"__LONG_DOUBLE_128__"});
-        for ([_][]const u8{ "1", "2", "4", "8" }) |n| try s.text.print(arena, "#define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_{s} 1\n", .{n});
+        if (!wide) try s.text.print(arena, define, .{if (cpu.has(.sparc, .v9)) "__sparc_v9__" else "__sparc_v8__"});
+        for ([_][]const u8{ "1", "2", "4", "8" }) |n| if (wide or n[0] != '8') try s.text.print(arena, "#define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_{s} 1\n", .{n});
     } else if (cpu.arch == .m68k) {
         const F = std.Target.m68k.Feature;
         const Pair = struct { F, []const u8 };
@@ -860,6 +864,7 @@ const Backend = struct {
             .ptr = l.ptr,
             .pops = l.pops,
             .ehabi = b.ehabi,
+            .ret = l.ret,
             .ret_qt = undefined,
             .va = .{ .on = l.va.on },
             .dynamic = l.dynamic,
@@ -892,7 +897,7 @@ const Backend = struct {
             .riscv64, .riscv32, .loongarch64 => try risc.write(&to, s),
             .arm, .thumb => try arm.write(&to, s),
             .mips, .mipsel, .mips64, .mips64el, .powerpc, .powerpc64, .powerpc64le => try more_text.write(&to, s),
-            .s390x, .sparc64 => try z_text.write(&to, s),
+            .s390x, .sparc64, .sparc => try z_text.write(&to, s),
             .m68k => try m68k_text.write(&to, s),
             else => return error.Unsupported,
         }
@@ -1016,7 +1021,7 @@ const test_source =
 
 /// The other processors of C++.
 const others = [_][]const u8{ "x86-linux-musl", "arm-linux-gnueabihf", "arm-linux-musleabi", "thumb-linux-musleabihf", "riscv64-linux-musl", "riscv32-linux-musl", "loongarch64-linux-musl" } ++ linked;
-const linked = [_][]const u8{ "mipsel-linux-musl", "mips64el-linux-musl", "powerpc64le-linux-musl", "mips-linux-musl", "mips64-linux-musl", "powerpc-linux-musl", "powerpc64-linux-musl", "s390x-linux-musl", "sparc64-linux-gnu" };
+const linked = [_][]const u8{ "mipsel-linux-musl", "mips64el-linux-musl", "powerpc64le-linux-musl", "mips-linux-musl", "mips64-linux-musl", "powerpc-linux-musl", "powerpc64-linux-musl", "s390x-linux-musl", "sparc64-linux-gnu", "sparc-linux-gnu" };
 
 test "C++ as text" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -1083,7 +1088,7 @@ test "C++ of 32 bits and more as objects" {
 test "C++ that needs Clang" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    for ([_][]const u8{ "x86-windows-gnu", "sparc-linux-gnu", "wasm32-freestanding" }) |triple| {
+    for ([_][]const u8{ "x86-windows-gnu", "avr-freestanding", "wasm32-freestanding" }) |triple| {
         const query: std.Target.Query = try .parse(.{ .arch_os_abi = triple });
         var diags: std.sig.system.ResolveTargetDiagnostics = .none;
         const target = try std.sig.system.resolveTargetQuery(std.testing.io, arena.allocator(), query, &diags);
@@ -1123,7 +1128,7 @@ test "numbers and bit-fields of C++ in memory, the highest byte first" {
         \\extern const wchar_t wide[2]; const wchar_t wide[2] = L"A";
     ;
     const Case = struct { []const u8, bool };
-    for ([_]Case{ .{ "mips-linux-musl", true }, .{ "powerpc64-linux-musl", true }, .{ "s390x-linux-musl", true }, .{ "sparc64-linux-gnu", true }, .{ "riscv64-linux-musl", false } }) |c| {
+    for ([_]Case{ .{ "mips-linux-musl", true }, .{ "powerpc64-linux-musl", true }, .{ "s390x-linux-musl", true }, .{ "sparc64-linux-gnu", true }, .{ "sparc-linux-gnu", true }, .{ "riscv64-linux-musl", false } }) |c| {
         const bytes = try testText(arena.allocator(), source, c[0], &.{"-O2"});
         const parts: [4][]const u8 = if (c[1])
             .{ "\x01\x02\x03\x04", "\xab\xcd\x12\x34", "\x3f\xf0\x00\x00\x00\x00\x00\x00", "\x00\x00\x00\x41\x00\x00\x00\x00" }
@@ -1207,6 +1212,7 @@ test "exceptions as text" {
         .{ "powerpc-linux-musl", &dwarf },
         .{ "s390x-linux-musl", &dwarf },
         .{ "sparc64-linux-gnu", &dwarf },
+        .{ "sparc-linux-gnu", &dwarf },
         .{ "arm-linux-gnueabihf", &ehabi },
         .{ "thumb-linux-gnueabihf", &ehabi },
     }) |x| for ([_][]const u8{ "-O0", "-O2" }) |level| {

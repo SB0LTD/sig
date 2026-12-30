@@ -316,7 +316,7 @@ fn attempt(m: *Module, g: *Module.Global, insts: u32, full: bool) Error!void {
         .riscv64, .riscv32, .loongarch64 => try risc.write(&l, &s),
         .arm, .thumb => try arm.write(&l, &s),
         .mips, .mipsel, .mips64, .mips64el, .powerpc, .powerpc64, .powerpc64le => try more.write(&l, &s),
-        .s390x, .sparc64 => try z_text.write(&l, &s),
+        .s390x, .sparc64, .sparc => try z_text.write(&l, &s),
         .m68k => try m68k.write(&l, &s),
         .avr => try avr.write(&l, &s),
         else => unreachable, // `missing` in cfront.sig refused it
@@ -777,6 +777,11 @@ pub fn abiType(l: *Lower, qt: QualType) Error!cabi.Type {
             return l.m.fail(l.g.tok, "not supported yet: vectors of {d} bytes as arguments or results on this processor", .{t.size});
         },
         .complex => {
+            // Integers and floats of 128 bits have rules of their own there.
+            if (l.m.arch == .sparc) {
+                const part = l.complexOf(qt) orelse return error.Unsupported;
+                if (part.rep != .flt) return l.m.fail(l.g.tok, "not supported: complex numbers other than of float and double as arguments or results on this processor", .{});
+            }
             t.aggregate = true;
             t.complex = true;
         },
@@ -883,7 +888,7 @@ fn naturalAlign(comp: *const aro.Compilation, qt: QualType) u32 {
 pub fn abiRep(l: *Lower, rep: Rep, size: u64) Error!cabi.Type {
     if (rep == .quad and l.m.arch.isPpc()) return l.m.fail(l.g.tok, "not supported yet: long double of 128 bits as an argument or result, or arithmetic with it, on PowerPC", .{});
     if (rep == .x87 and !machine.isX86(l.m.arch)) return l.noLong();
-    if (rep == .half and (l.m.arch == .s390x or l.m.arch == .sparc64 or l.m.arch == .m68k or l.m.arch == .avr)) return l.m.fail(l.g.tok, "not supported: _Float16 as an argument or result, or arithmetic with it, on this processor", .{});
+    if (rep == .half and (l.m.arch == .s390x or l.m.arch.isSparc() or l.m.arch == .m68k or l.m.arch == .avr)) return l.m.fail(l.g.tok, "not supported: _Float16 as an argument or result, or arithmetic with it, on this processor", .{});
     const leaf = try l.arena.alloc(cabi.Leaf, 1);
     // A long double of 80 bits: 12 bytes with an alignment of 4 where registers have 32 bits.
     const long: u32 = if (l.ptr == .i64) 16 else 12;
@@ -933,6 +938,7 @@ pub fn stackArguments(l: *const Lower, variadic: bool) i64 {
         .s390x => 160,
         // Without the 2047 bytes that its stack pointer is away.
         .sparc64 => 176,
+        .sparc => 92,
         .m68k => 8,
         // `frame` counts from there: see `incoming`.
         .avr => 0,
@@ -1107,6 +1113,7 @@ fn saveRegisters(l: *Lower, s: *const cabi.State) Error!void {
         .s390x => {},
         // Here too, where the words of the first arguments would be.
         .sparc64 => l.va.stack = @as(i64, 8 * s.gp) - 48,
+        .sparc => l.va.stack = @as(i64, 4 * s.gp) - 24,
         // No argument of theirs is in a register, on AVR none of a variadic function.
         .x86, .m68k, .avr => {},
         else => unreachable, // `missing` in cfront.sig refused it
@@ -1132,7 +1139,7 @@ fn returnValue(l: *Lower, x: Value) Error!void {
             if (machine.isX86(l.m.arch) or l.abi == .win_arm64) {
                 parts[0] = .{ p, Loc.gp(0) };
                 np = 1;
-            } else if (l.m.arch.isMips() or l.m.arch.isPpc() or l.m.arch == .sparc64) {
+            } else if (l.m.arch.isMips() or l.m.arch.isPpc() or l.m.arch.isSparc()) {
                 parts[0] = .{ p, Loc.gp(if (l.m.arch.isMips()) 2 else if (l.m.arch.isPpc()) 3 else 8) };
                 np = 1;
             } else if (l.m.arch == .m68k) {
@@ -2203,7 +2210,13 @@ fn complexArith(l: *Lower, node: Node.Index, op: Tag, c: Complex, x: Ref, y: Ref
             var args: [4]Arg = undefined;
             const t = try l.abiRep(c.rep, 0);
             for ([_]Value{ a[0], a[1], b[0], b[1] }, 0..) |v, i| args[i] = .{ .x = v, .qt = null, .t = t };
-            return l.call(.{ .sym = try l.m.library(name) }, l.m.abi, false, .mem, try l.abiType(node.qt(l.tree)), &args, false, null);
+            // For the library it is a structure.
+            const back = if (l.m.arch != .sparc) try l.abiType(node.qt(l.tree)) else blk: {
+                var x_ = try l.abiRep(.mem, @intCast(2 * c.size));
+                x_.aggregate = true;
+                break :blk x_;
+            };
+            return l.call(.{ .sym = try l.m.library(name) }, l.m.abi, false, .mem, back, &args, false, null);
         },
         else => return l.no(node, "this operation on complex numbers"),
     }

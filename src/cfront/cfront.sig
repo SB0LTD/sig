@@ -112,6 +112,15 @@ fn missing(target: *const std.Target) ?[]const u8 {
             if (!elf) return other;
             if (target.ptrBitWidth() != 64) return "pointers of 32 bits on a processor of 64";
         },
+        .sparc => {
+            if (!elf) return other;
+            if (!cpu.has(.sparc, .fpu)) return "a processor without floats";
+            if (!cpu.has(.sparc, .v8) or cpu.has(.sparc, .soft_mul_div)) return "a processor before V8 (-mcpu=v8, leon3, v9 or one like them)";
+            if (cpu.hasAny(.sparc, &.{
+                .insertnopload, .fixallfdivsqrt, .no_fmuls,   .fix_tn0009,
+                .fix_tn0010,    .fix_tn0011,     .fix_tn0012, .fix_tn0013,
+            })) return "a processor whose faults the compiler has to work around";
+        },
         .m68k => {
             if (!elf) return other;
             if (!cpu.has(.m68k, .isa_68020)) return "a processor before the 68020";
@@ -149,6 +158,7 @@ pub fn archOf(target: *const std.Target) sig_asm.Arch {
         .powerpc64le => .powerpc64le,
         .s390x => .s390x,
         .sparc64 => .sparc64,
+        .sparc => .sparc,
         .m68k => .m68k,
         .avr => .avr,
         else => .aarch64,
@@ -167,6 +177,7 @@ pub fn abiOf(target: *const std.Target) opt.cabi.Abi {
         .powerpc64, .powerpc64le => .elfv2,
         .s390x => .s390x,
         .sparc64 => .sparcv9,
+        .sparc => .sparcv8,
         .m68k => .m68k,
         .avr => .avr,
         .arm, .thumb => if (target.abi.float() == .soft) .aapcs else .aapcs_vfp,
@@ -232,8 +243,16 @@ pub fn z(cpu: *const std.Target.Cpu) Module.Z {
     };
 }
 pub fn sparc(cpu: *const std.Target.Cpu) Module.Sparc {
-    if (cpu.arch != .sparc64) return .{};
-    return .{ .popc = cpu.has(.sparc, .popc), .fmaf = cpu.has(.sparc, .fmaf), .vis3 = cpu.has(.sparc, .vis3) };
+    if (!cpu.arch.isSparc()) return .{};
+    const wide = cpu.arch == .sparc64;
+    const v9 = wide or cpu.has(.sparc, .v9);
+    return .{
+        .model = if (wide) .v9 else if (v9) .v8plus else .v8,
+        .leon = cpu.has(.sparc, .hasleoncasa),
+        .popc = v9 and cpu.has(.sparc, .popc),
+        .fmaf = v9 and cpu.has(.sparc, .fmaf),
+        .vis3 = v9 and cpu.has(.sparc, .vis3),
+    };
 }
 pub fn m68k(cpu: *const std.Target.Cpu) Module.M68k {
     return .{ .round = cpu.arch == .m68k and cpu.hasAny(.m68k, &.{ .isa_68040, .isa_68060 }) };
@@ -270,7 +289,7 @@ fn strict(cpu: *const std.Target.Cpu) bool {
         .arm, .thumb => cpu.has(.arm, .no_unaligned_access),
         .mips, .mipsel, .mips64, .mips64el => mips(cpu).release != 6,
         .mipsr6, .mipsr6el, .mips64r6, .mips64r6el => false,
-        .sparc64 => true,
+        .sparc64, .sparc => true,
         else => false,
     };
 }
@@ -806,6 +825,7 @@ pub fn assembleTo(job: *Job, x: *const Flags, text: []const u8, path: ?[]const u
             else => .elf,
         },
         .release6 = mips(&x.cpu).release == 6,
+        .v8plus = x.cpu.arch == .sparc and x.cpu.has(.sparc, .v9),
     };
     var diag: sig_asm.Diag = .{};
     var size: usize = @max(sig_asm.memoryFor(text.len), 1 << 16);
@@ -984,6 +1004,8 @@ test "C to an object, for every format" {
         .{ "powerpc64le-linux-musl", "\x7fELF\x02\x01" },
         .{ "s390x-linux-musl", "\x7fELF\x02\x02" },
         .{ "sparc64-linux-gnu", "\x7fELF\x02\x02" },
+        .{ "sparc-linux-gnu", "\x7fELF\x01\x02" },
+        .{ "sparc-freestanding-none", "\x7fELF\x01\x02" },
         .{ "m68k-linux-musl", "\x7fELF\x01\x02" },
         .{ "avr-freestanding-none", "\x7fELF\x01\x01" },
     }) |t| {
@@ -1056,7 +1078,7 @@ const wide_source =
     \\
 ;
 const all_elf = .{ "x86_64-linux-musl", "aarch64-linux-musl", "x86-linux-musl", "riscv64-linux-musl", "riscv32-linux-musl", "loongarch64-linux-musl", "arm-linux-musleabihf", "arm-linux-musleabi", "thumb-linux-musleabihf" } ++ more_elf;
-const more_elf = .{ "mips-linux-musl", "mipsel-linux-musl", "mips64-linux-musl", "mips64el-linux-musl", "powerpc-linux-musl", "powerpc64-linux-musl", "powerpc64le-linux-musl", "s390x-linux-musl", "sparc64-linux-gnu", "m68k-linux-musl" };
+const more_elf = .{ "mips-linux-musl", "mipsel-linux-musl", "mips64-linux-musl", "mips64el-linux-musl", "powerpc-linux-musl", "powerpc64-linux-musl", "powerpc64le-linux-musl", "s390x-linux-musl", "sparc64-linux-gnu", "sparc-linux-gnu", "sparc-freestanding-none", "m68k-linux-musl" };
 
 test "C to an object: all of the language, on every processor" {
     inline for (all_elf ++ .{ "x86-windows-gnu", "x86_64-windows-gnu" }) |triple| {
@@ -1194,6 +1216,7 @@ test "inline assembly, on every processor" {
         .{ "s390x-linux-musl", "double f(double a, long *p, long b) { double r; __asm__(\"sqdbr %0, %1\" : \"=f\"(r) : \"f\"(a)); __asm__(\"stg %1, %0\" : \"=m\"(*p) : \"r\"(b)); return r; }\n" },
         .{ "sparc64-linux-gnu", "long f(long n, long a) { register long g1 __asm__(\"g1\") = n; register long o0 __asm__(\"o0\") = a; __asm__ __volatile__(\"ta 0x6d\" : \"+r\"(o0) : \"r\"(g1) : \"memory\", \"cc\"); return o0; }\n" },
         .{ "sparc64-linux-gnu", "long f(long *p, long b) { long r; __asm__(\"ldx %1, %0\" : \"=r\"(r) : \"m\"(*p)); __asm__(\"add %1, %2, %0\" : \"=r\"(r) : \"r\"(r), \"r\"(b)); return r; }\n" },
+        .{ "sparc-linux-gnu", "int f(int n, int a) { register int g1 __asm__(\"g1\") = n; register int o0 __asm__(\"o0\") = a; __asm__ __volatile__(\"ta 0x10\" : \"+r\"(o0) : \"r\"(g1) : \"memory\", \"cc\"); return o0; }\n" },
         .{ "powerpc64le-linux-musl", "int f(volatile int *p, int v) { int r; __asm__ __volatile__(\"1: lwarx %0,0,%1; stwcx. %2,0,%1; bne- 1b; isync\" : \"=&r\"(r) : \"r\"(p), \"r\"(v) : \"cc\", \"memory\"); return r; }\n" },
         .{ "m68k-linux-musl", "int f(int n, int a) { register int d0 __asm__(\"d0\") = n; register int d1 __asm__(\"d1\") = a; __asm__ __volatile__(\"trap #0\" : \"+r\"(d0) : \"r\"(d1) : \"memory\"); return d0; }\n" },
         .{ "m68k-linux-musl", "double f(double a) { double r; __asm__(\"fsqrt.x %1,%0\" : \"=f\"(r) : \"f\"(a)); return r; }\n" },
@@ -1248,6 +1271,7 @@ test "big and little endian: constants, literals and bit-fields" {
         .{ "mips64-linux-musl", "\x01\x02\x03\x04\x05\x06\x07\x08", "\x12\x34\x56\x78", "\x00\x41\x00\x00" },
         .{ "s390x-linux-musl", "\x01\x02\x03\x04\x05\x06\x07\x08", "\x12\x34\x56\x78", "\x00\x41\x00\x00" },
         .{ "sparc64-linux-gnu", "\x01\x02\x03\x04\x05\x06\x07\x08", "\x12\x34\x56\x78", "\x00\x41\x00\x00" },
+        .{ "sparc-linux-gnu", "\x01\x02\x03\x04\x05\x06\x07\x08", "\x12\x34\x56\x78", "\x00\x41\x00\x00" },
         .{ "mipsel-linux-musl", "\x08\x07\x06\x05\x04\x03\x02\x01", "\x41\x23\x78\x56", "\x41\x00\x00\x00" },
     }) |t| {
         var c: Case = try .init(t[0]);
@@ -1275,13 +1299,16 @@ test "z/Architecture and SPARC: calls, addresses, long floats, results in pieces
     inline for (.{
         .{ "s390x-linux-musl", "brasl %r14, get@PLT", "bytes@GOTENT", "__addtf3", "tls_gdcall:theirs" },
         .{ "sparc64-linux-gnu", "call get@plt", "%got22(bytes)", "_Qp_uxtoq", "%tgd_call(theirs)" },
+        .{ "sparc-linux-gnu", "call get@plt", "%got22(bytes)", "__addtf3", "%tgd_call(theirs)" },
+        // V8: its place in the program from a call.
+        .{ "sparc-freestanding-none", "call get@plt", "call .+8", "__addtf3", "%tgd_call(theirs)" },
     }) |t| {
         for ([_][]const u8{ "-O0", "-O2" }) |level| {
             var c: Case = try .init(t[0]);
             defer c.deinit();
             const text = try testCompile(&c, source, .c, &.{ level, "-S", "-fPIC" });
             inline for (.{ t[1], t[2], t[4] }) |x| try testing.expect(std.mem.find(u8, text, x) != null);
-            if (t[0][1] == '3') try testing.expect(std.mem.find(u8, text, t[3]) != null) else try testing.expect(std.mem.find(u8, text, "_Qp_mul") != null);
+            if (t[3][1] == '_') try testing.expect(std.mem.find(u8, text, t[3]) != null) else try testing.expect(std.mem.find(u8, text, "_Qp_mul") != null);
             _ = try testCompile(&c, source, .c, &.{ level, "-c", "-fPIC" });
             _ = try testCompile(&c, source, .c, &.{ level, "-c" });
         }

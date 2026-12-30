@@ -954,6 +954,10 @@ fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
             if (target.os.tag == .illumos) {
                 try define(w, "__sparcv8");
             }
+            try define(w, if (target.cpu.has(.sparc, .v9)) "__sparc_v9__" else "__sparc_v8__");
+            if (target.cTypeBitSize(.longdouble) == 128) {
+                try w.writeAll("#define __LONG_DOUBLE_128__ 1\n");
+            }
         },
         .arm, .armeb, .thumb, .thumbeb => |arch| {
             try define(w, "__arm__");
