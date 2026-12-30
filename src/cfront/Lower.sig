@@ -87,6 +87,8 @@ touched_gp: u32 = 0,
 touched_sse: u32 = 0,
 /// Of a C++ function that an exception may leave or be caught in.
 pads: ?*Pads = null,
+/// WebAssembly: the blob that gives a landing pad of C++ its exception.
+pad_symbol: u32 = none,
 /// ARM: what its unwinder is told about the function. A function that says nothing would share what
 /// is said of the one before it, so without tables the unwinder ends there.
 ehabi: enum { none, ends, tables } = .none,

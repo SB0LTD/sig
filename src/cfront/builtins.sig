@@ -218,6 +218,17 @@ fn engine(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Er
     const w = &l.m.wasm;
     var text: []const u8 = "";
     var args = x.args;
+    if (eql(u8, name, "throw")) {
+        // What the engine catches with the tag of the same number.
+        const tag = l.intConst(args[0]) orelse -1;
+        if (tag != 0 and tag != 1) return l.no(node, "another tag than 0 of C++ and 1 of longjmp");
+        const p = switch (try l.expr(args[1])) {
+            .v => |v| v,
+            else => return l.no(node, name),
+        };
+        _ = try l.blob(if (tag == 0) "\tthrow __cpp_exception\n" else "\tthrow __c_longjmp\n", &.{.{ p, Loc.gp(0) }}, .{ .noreturn_ = true });
+        return .none;
+    }
     if (is(name, &.{ "memory_size", "memory_grow" })) {
         if ((l.intConst(args[0]) orelse -1) != 0) return l.no(node, "another memory than the first");
         args = args[1..];

@@ -280,7 +280,7 @@ fn avr(cpu: *const std.Target.Cpu) Module.Avr {
         .rampz = cpu.has(.avr, .elpm),
     };
 }
-fn wasm(arena: Allocator, cpu: *const std.Target.Cpu) Allocator.Error!Module.Wasm {
+pub fn wasm(arena: Allocator, cpu: *const std.Target.Cpu) Allocator.Error!Module.Wasm {
     if (!cpu.arch.isWasm()) return .{};
     var names: std.ArrayList([]const u8) = .empty;
     for (cpu.arch.allFeaturesList()) |x| {
@@ -351,6 +351,8 @@ pub const Flags = struct {
     dep_target: ?[]const u8 = null,
     cpu: std.Target.Cpu,
     freestanding: bool = false,
+    /// WebAssembly: exceptions by the engine's own instructions.
+    wasm_exceptions: bool = false,
     version: bool = false,
     o: Module.Options = .{},
 };
@@ -359,8 +361,9 @@ pub fn compile(job: *Job) Error!void {
     var x: Flags = .{ .cpu = job.target.cpu };
     x.o.strict_align = strict(&x.cpu);
     // There they would take memory of the program, and nobody unwinds it.
-    if (x.cpu.arch == .avr or x.cpu.arch.isWasm()) x.o.unwind_tables = false;
+    if (x.cpu.arch == .avr) x.o.unwind_tables = false;
     try flags(job, &x);
+    if (x.cpu.arch.isWasm()) x.o.unwind_tables = false;
     if (x.version) return writeOut(job, null, "Sig C compiler (Aro " ++ aro.version_str ++ ")\n");
     if (missing(job.target)) |what| return job.fail("C for this target needs Clang: {s}", .{what});
     if (job.language == .cpp) {
@@ -468,6 +471,8 @@ fn flags(job: *Job, x: *Flags) Error!void {
             // The processor comes with the target.
             continue;
         }
+        // Exceptions that only newer engines have, and longjmp by exceptions.
+        if (eql(u8, arg, "-mllvm") and i + 1 < args.len and x.cpu.arch.isWasm() and any(args[i + 1], &.{ "-wasm-use-legacy-eh=false", "-wasm-use-legacy-eh=0", "-wasm-enable-exnref", "-wasm-enable-sjlj", "-wasm-enable-sjlj=true", "-enable-emscripten-cxx-exceptions", "-enable-emscripten-sjlj" })) return job.fail("'-mllvm {s}' is not supported without Clang", .{args[i + 1]});
         if (eql(u8, arg, "-target") or eql(u8, arg, "-x") or any(arg, &two_words)) {
             i += 1;
             continue;
@@ -565,6 +570,13 @@ fn codeFlag(job: *Job, x: *Flags, arg: []const u8) Error!void {
         // One of them is enough, and `-fno-asynchronous-unwind-tables -funwind-tables` keeps them.
         if (on or !eql(u8, base, "exceptions")) o.unwind_tables = on;
         if (on or eql(u8, base, "unwind-tables")) o.unwind_asked = on;
+    } else if (eql(u8, base, "wasm-exceptions") and x.cpu.arch.isWasm()) {
+        x.wasm_exceptions = on;
+        if (!on) return;
+        const known = x.cpu.arch.allFeaturesList();
+        x.cpu.features.addFeature(@backingInt(std.Target.wasm.Feature.exception_handling));
+        x.cpu.features.populateDependencies(known);
+        try x.aro.append(job.arena, "-D__WASM_EXCEPTIONS__=1");
     } else if (eql(u8, base, "wrapv") or eql(u8, base, "strict-overflow")) {
         o.wrapv = on == eql(u8, base, "wrapv");
     } else if (eql(u8, base, "builtin")) {
@@ -1375,6 +1387,23 @@ test "C to text: WebAssembly" {
         _ = try testCompile(&c, wasm_source, .c, &.{ level, "-c", "-g" });
         const small = try testCompile(&c, "int main(void) { return 3; }\n", .c, &.{ level, "-S" });
         try testing.expect(std.mem.find(u8, small, "\t.set __main_void, main\n") != null);
+    }
+}
+test "C for WebAssembly: an exception" {
+    const source =
+        \\void out(void *p) { __builtin_wasm_throw(0, p); }
+        \\#ifdef __WASM_EXCEPTIONS__
+        \\int on(int a) { if (a) __builtin_wasm_throw(1, 0); return 1; }
+        \\#endif
+        \\
+    ;
+    for ([_][]const u8{ "-O0", "-O2" }) |level| {
+        var c: Case = try .init("wasm32-wasi-musl");
+        defer c.deinit();
+        const text = try testCompile(&c, source, .c, &.{ level, "-S", "-fexceptions", "-fwasm-exceptions" });
+        for ([_][]const u8{ "\tthrow __cpp_exception\n", "\tthrow __c_longjmp\n", "\t.tagtype __cpp_exception i32\n", "\t.tagtype __c_longjmp i32\n", "\t.ascii \"exception-handling\"\n" }) |x| try testing.expect(std.mem.find(u8, text, x) != null);
+        try testing.expect(std.mem.find(u8, text, ".cfi_") == null);
+        _ = try testCompile(&c, source, .c, &.{ level, "-c", "-fwasm-exceptions" });
     }
 }
 test "C for WebAssembly: what is refused, by name" {

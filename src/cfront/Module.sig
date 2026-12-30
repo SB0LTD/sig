@@ -230,6 +230,8 @@ sparc: Sparc = .{},
 m68k: M68k = .{},
 avr: Avr = .{},
 wasm: Wasm = .{},
+/// The kinds of exceptions this file throws or catches: their tags have to be named.
+tags: struct { cpp: bool = false, longjmp: bool = false } = .{},
 /// WebAssembly: of the functions that are called or defined, by the name of the assembler.
 signatures: std.array_hash_map.String(Signature) = .empty,
 /// And of those that are called by their address: the number is their place in here.
