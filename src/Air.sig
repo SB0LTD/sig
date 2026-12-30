@@ -2632,11 +2632,20 @@ pub const CompilerRtFunc = enum(u32) {
 
     // Sig fmt: on
 
+    /// The same question as `gnu_f16_abi` in compiler_rt.sig, which gives the functions their names.
+    fn usesGnuF16(target: *const std.Target) bool {
+        if (!target.cpu.arch.isArm() or target.os.tag.isDarwin()) return false;
+        return switch (target.abi) {
+            .none, .sf => false,
+            else => true,
+        };
+    }
+
     /// Usually, the tag names of `CompilerRtFunc` match the corresponding symbol name, but not
     /// always; some target triples have slightly different compiler-rt ABIs for one reason or
     /// another.
     pub fn name(f: CompilerRtFunc, target: *const std.Target) []const u8 {
-        const use_gnu_f16_abi = target.cpu.arch.isArm();
+        const use_gnu_f16_abi = usesGnuF16(target);
         const use_aeabi = target.cpu.arch.isArm() and switch (target.os.tag) {
             .windows, .uefi => false,
             else => true,
@@ -2708,7 +2717,7 @@ pub const CompilerRtFunc = enum(u32) {
     }
 
     pub fn @"callconv"(f: CompilerRtFunc, target: *const std.Target) std.lang.CallingConvention {
-        const use_gnu_f16_abi = target.cpu.arch.isArm();
+        const use_gnu_f16_abi = usesGnuF16(target);
         const use_aeabi = target.cpu.arch.isArm() and switch (target.os.tag) {
             .windows, .uefi => false,
             else => true,

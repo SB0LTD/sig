@@ -4140,6 +4140,8 @@ pub fn cMaxIntAlignment(target: *const Target) u16 {
         .z80,
         => 1,
 
+        // As its C ABI: nothing is aligned to more than 2 bytes.
+        .m68k,
         .msp430,
         .x86_16,
         => 2,
@@ -4168,7 +4170,6 @@ pub fn cMaxIntAlignment(target: *const Target) u16 {
         .hppa,
         .lanai,
         .loongarch32,
-        .m68k,
         .m88k,
         .mips,
         .mipsel,

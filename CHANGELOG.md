@@ -16,6 +16,18 @@ Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both
 - Programs for ARM64 Linux, Windows and macOS build without LLVM and LLD (`-fno-llvm -fno-lld`),
   with threads and thread-local variables. Before, this backend made programs only for SB0.
 - ARM64 programs built without LLVM copy and compare memory in blocks, no longer byte by byte.
+- Without LLVM and LLD, optimized and Debug programs for Linux on x86, ARM and Thumb, RISC-V (32 and
+  64 bits), LoongArch, PowerPC, MIPS, s390x, SPARC and 68000, for WebAssembly, AVR and Solana, and for
+  32-bit Windows. Debuggers see their lines and variables.
+- C and C++ files compile without Clang (`-fno-llvm`), with a front end of our own: C through Aro, C++ in
+  zpm (`src/cxx`). It builds musl, libc++, libc++abi and libunwind. The same C++ programs, with
+  exceptions, threads, `std::format`, `<regex>`, `<filesystem>` and `<ranges>`, print the same on 15
+  processors. What C++ is missing is in zpm's `docs/CXX.md`; the ABI of Microsoft is.
+- An assembler of our own for `.s` and `.S` files, inline and global assembly.
+- `ar` and import libraries are written without LLVM, linker scripts are read without LLD, and Windows
+  programs built without LLVM have a PDB.
+- `-fstack-protector` works without LLVM in Sig code. C and C++ code compiled without Clang has no such
+  check yet. Undefined behavior in C stops the program in the safe modes, as it does with Clang.
 
 ### Fixed
 - On Windows the compiler could stop with `INVALID_PARAMETER`, about once in 1000
@@ -73,6 +85,8 @@ Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both
   is stored, and `bitpack` values that started out undefined compare by their own bits.
 - ARM64 without LLVM: float `@mod` could overwrite values that live across it, and gave wrong results for `f16`; `<<|` by 32 or 64 bits and more did not saturate, and shift amounts of more than 64 bits did not compile; `@cVaArg` of `f16` and `f32` read the wrong bits; a 16-byte union without a tag and a one-element vector of `f128` crashed the compiler.
 - Windows without LLVM: `@mod` of `f128`, and of vectors of `f80`, passed wrong arguments.
+- ARM without an ABI name in the target (`arm-freestanding-none`): converting between `f16` and `f32` asked for
+  functions that compiler_rt has under other names, and the program did not link.
 - Without LLVM, a function on x86-64 that ends in `unreachable` could crash the compiler.
 - Windows: several exports with one name crashed the linker. The strong one now
   wins over the weak ones, as elsewhere.
