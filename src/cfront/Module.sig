@@ -75,7 +75,7 @@ pub const Z = struct {
     miscellaneous_extensions_3: bool = false,
 };
 /// What a SPARC processor has; see `opt.sparc64.Config`.
-pub const Sparc = struct { popc: bool = false, fmaf: bool = false, vis3: bool = false };
+pub const Sparc = struct { model: opt.sparc64.Model = .v9, leon: bool = false, popc: bool = false, fmaf: bool = false, vis3: bool = false };
 /// What a processor of the 68000's family has: operations that round to 32 or 64 bits.
 pub const M68k = struct { round: bool = false };
 /// What an AVR device has; see `opt.avr.Config`.

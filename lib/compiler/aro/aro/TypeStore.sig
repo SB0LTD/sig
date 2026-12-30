@@ -770,6 +770,7 @@ pub const QualType = bitpack struct(u32) {
 
             .pointer, .nullptr_t, .block => switch (comp.target.cpu.arch) {
                 .avr => 1,
+                .m68k => 2,
                 else => @intCast(qt.bitSizeof(comp) / 8),
             },
 
