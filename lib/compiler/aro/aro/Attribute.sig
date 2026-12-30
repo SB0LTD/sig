@@ -246,6 +246,10 @@ pub const Args = union(enum) {
         },
     },
     asm_label: []const u8,
+    /// WebAssembly: where a function comes from, and what the module calls it outside.
+    import_module: []const u8,
+    import_name: []const u8,
+    export_name: []const u8,
     unaligned,
     // TODO cannot be combined with weak or selectany
     internal_linkage,
@@ -363,6 +367,7 @@ pub const Namespaced = union(enum) {
         dllexport,
         dllimport,
         @"error",
+        export_name,
         externally_visible, // Not supported by Clang
         fallthrough,
         fastcall,
@@ -372,6 +377,8 @@ pub const Namespaced = union(enum) {
         gnu_inline,
         hot,
         ifunc,
+        import_module,
+        import_name,
         interrupt_handler, // Not supported by Clang
         interrupt,
         leaf,

@@ -471,6 +471,9 @@ pub fn applyDeclAttrsExtra(
                 .unused => try wip.applyUnused(),
                 .alias => try wip.applyString(.alias),
                 .ifunc => try wip.applyString(.ifunc),
+                .import_module => try wip.applyString(.import_module),
+                .import_name => try wip.applyString(.import_name),
+                .export_name => try wip.applyString(.export_name),
                 .weakref => {
                     if (try wip.checkTarget(&.{ .function, .variable })) continue;
                     if (try wip.argCountMinMax(0, 1)) continue;
@@ -1078,7 +1081,7 @@ fn applySection(wip: *Wip) !void {
     try wip.add(.{ .section = section_name });
 }
 
-/// alias and ifunc: the name of another symbol.
+/// The name of another symbol, or of something outside of the module.
 fn applyString(wip: *Wip, comptime tag: Attribute.Tag) !void {
     if (try wip.checkTarget(&.{ .function, .variable })) return;
     if (try wip.argCount(1)) return;

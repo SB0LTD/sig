@@ -60,6 +60,9 @@ const Repr = struct {
         alias,
         ifunc,
         asm_label,
+        import_module,
+        import_name,
+        export_name,
         weakref,
         weakref_null,
         constructor,
@@ -200,7 +203,7 @@ pub fn put(map: *Map, gpa: mem.Allocator, attribute: Attribute) !Ref {
             try map.extra.append(gpa, attribute.tok);
             try map.putString(gpa, name);
         },
-        inline .alias, .ifunc, .asm_label => |name, tag| {
+        inline .alias, .ifunc, .asm_label, .import_module, .import_name, .export_name => |name, tag| {
             repr.tag = @field(Repr.Tag, @tagName(tag));
             repr.data = @intCast(map.extra.items.len);
             try map.extra.append(gpa, attribute.tok);
@@ -332,7 +335,7 @@ pub fn get(map: *const Map, ref: Ref) Attribute {
             const name, _ = map.getString(repr.data + 1);
             res.args = .{ .section = name };
         },
-        inline .alias, .ifunc, .asm_label => |tag| {
+        inline .alias, .ifunc, .asm_label, .import_module, .import_name, .export_name => |tag| {
             res.tok = map.extra.items[repr.data];
             const name, _ = map.getString(repr.data + 1);
             res.args = @unionInit(Attribute.Args, @tagName(tag), name);
