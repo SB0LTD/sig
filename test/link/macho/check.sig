@@ -87,6 +87,8 @@ const Checker = struct {
 
     header: macho.mach_header_64 = .{},
     page_size: u64 = 0,
+    /// Of both processors: Rosetta runs programs for x86-64, whose pages are smaller, on pages of 16 KiB.
+    segment_alignment: u64 = 0x4000,
     segments: std.ArrayList(macho.segment_command_64) = .empty,
     sections: std.ArrayList(macho.section_64) = .empty,
     /// For every section, the index of its segment.
@@ -301,9 +303,9 @@ const Checker = struct {
     fn checkSegments(c: *Checker) Error!void {
         for (c.segments.items, 0..) |seg, i| {
             const name = seg.segName();
-            if (seg.vmaddr % c.page_size != 0) c.fail("segment {s} at 0x{x} is not at a page", .{ name, seg.vmaddr });
-            if (seg.vmsize % c.page_size != 0) c.fail("the size 0x{x} of segment {s} is not in pages", .{ seg.vmsize, name });
-            if (seg.filesize != 0 and seg.fileoff % c.page_size != 0) c.fail("segment {s} at offset 0x{x} is not at a page", .{ name, seg.fileoff });
+            if (seg.vmaddr % c.segment_alignment != 0) c.fail("segment {s} at 0x{x} is not at a page", .{ name, seg.vmaddr });
+            if (seg.vmsize % c.segment_alignment != 0) c.fail("the size 0x{x} of segment {s} is not in pages", .{ seg.vmsize, name });
+            if (seg.filesize != 0 and seg.fileoff % c.segment_alignment != 0) c.fail("segment {s} at offset 0x{x} is not at a page", .{ name, seg.fileoff });
             if (seg.filesize > seg.vmsize) c.fail("segment {s} has more contents than memory: 0x{x}, 0x{x}", .{ name, seg.filesize, seg.vmsize });
             if (c.range(seg.fileoff, seg.filesize) == null) return c.broken("segment {s} ends after the file", .{name});
             if (seg.initprot.WRITE and seg.initprot.EXEC) c.fail("segment {s} is writable and executable", .{name});
@@ -1111,7 +1113,7 @@ const TestImage = struct {
         const bytes = try arena.alloc(u8, 0x3000);
         @memset(bytes, 0);
         @memcpy(bytes[0x2000..][0..8], &image.rebase);
-        var c: Checker = .{ .arena = arena, .name = "test", .bytes = bytes, .page_size = 0x1000 };
+        var c: Checker = .{ .arena = arena, .name = "test", .bytes = bytes, .page_size = 0x1000, .segment_alignment = 0x1000 };
         // Counts as well, without the messages.
         c.failures = 1000;
         try c.segments.appendSlice(arena, &image.segments);
