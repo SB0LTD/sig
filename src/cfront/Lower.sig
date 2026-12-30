@@ -34,6 +34,7 @@ const more = @import("more_text.sig");
 const z_text = @import("z_text.sig");
 const m68k = @import("m68k_text.sig");
 const avr = @import("avr_text.sig");
+const wasm = @import("wasm_text.sig");
 pub const Error = Module.Error;
 
 const Lower = @This();
@@ -221,6 +222,7 @@ pub fn function(m: *Module, g: *Module.Global) Error!void {
     const body = m.bodyTokens(g.def.?);
     var insts: u32 = @max(4000, @as(u32, @min(body[1] - body[0], 1 << 20)) * 8);
     var full = m.o.optimize;
+    m.why = null;
     while (true) {
         const size = @as(usize, insts) * 260 + (1 << 16);
         if (m.mem.len < size) {
@@ -237,7 +239,10 @@ pub fn function(m: *Module, g: *Module.Global) Error!void {
             },
             error.Unsupported => {
                 undo(m, text, files);
-                if (!full) return m.fail(g.tok, "the code generator cannot compile '{s}' yet", .{g.name});
+                if (!full) return if (m.why) |x|
+                    m.fail(g.tok, "not supported on this processor, in '{s}': {s}", .{ g.name, x })
+                else
+                    m.fail(g.tok, "the code generator cannot compile '{s}' yet", .{g.name});
                 // An optimization led to something the last step cannot write.
                 full = false;
                 continue;
@@ -279,11 +284,13 @@ fn attempt(m: *Module, g: *Module.Global, insts: u32, full: bool) Error!void {
     f.ptr = l.ptr;
     f.big = m.arch.isBig();
     var halves_: ir.Halves = .{};
-    if (l.ptr == .i32) {
+    // WebAssembly has numbers of 64 bits whatever its addresses have.
+    if (l.ptr == .i32 and !machine.isWasm(m.arch)) {
         halves_ = try machine.halvesOf(m);
         f.halves = &halves_;
     }
     l.cur = try f.newBlock();
+    if (l.volatile_locals and machine.isWasm(m.arch)) return m.fail(g.tok, "not supported yet: setjmp and other functions that return twice, which on WebAssembly need its exceptions, in '{s}'", .{g.name});
     if (g.naked) return l.nakedFunction();
     try l.parameters(fn_ty);
     try l.stmt(node.body.?);
@@ -298,10 +305,14 @@ fn attempt(m: *Module, g: *Module.Global, insts: u32, full: bool) Error!void {
     if (l.dynamic and machine.base(m.arch) != null) try l.endStacks();
 
     if (full) {
+        const simd = m.wasm.simd;
         try opt.optimize(&f, &s, .{
-            .bytes = if (m.o.small or !(m.arch == .x86_64 or m.arch == .aarch64)) 0 else if (m.features.avx2) 32 else 16,
-            .mul32 = m.arch == .aarch64 or m.features.sse41,
-            .small = m.arch == .aarch64 or m.features.avx2,
+            .bytes = if (m.o.small or !(m.arch == .x86_64 or m.arch == .aarch64 or simd)) 0 else if (m.features.avx2) 32 else 16,
+            .mul32 = m.arch == .aarch64 or m.features.sse41 or simd,
+            .small = m.arch == .aarch64 or m.features.avx2 or simd,
+            .tables = machine.isWasm(m.arch),
+            .masks = simd,
+            .cmp64 = simd,
         });
     } else {
         try opt.cfg.analyze(&f, &s);
@@ -319,6 +330,7 @@ fn attempt(m: *Module, g: *Module.Global, insts: u32, full: bool) Error!void {
         .s390x, .sparc64, .sparc => try z_text.write(&l, &s),
         .m68k => try m68k.write(&l, &s),
         .avr => try avr.write(&l, &s),
+        .wasm32, .wasm64 => try wasm.write(&l, &s),
         else => unreachable, // `missing` in cfront.sig refused it
     }
     try m.constructors(g);
@@ -406,7 +418,15 @@ fn nakedFunction(l: *Lower) Error!void {
     try m.linkage(l.g, name);
     try m.alignTo(if (machine.isX86(m.arch)) 16 else 4);
     if (m.format == .elf) try m.print("\t.type {s},{c}function\n", .{ name, m.sigil() });
-    try m.print("{s}:\n{s}", .{ name, out.items });
+    try m.print("{s}:\n", .{name});
+    const own = machine.isWasm(m.arch);
+    if (own) {
+        try declared(m, l.g, true);
+        const x = m.signatures.getPtr(name).?;
+        x.here = true;
+        try wasm.functype(m, name, x);
+    }
+    try m.print("{s}{s}", .{ out.items, if (own) "\tend_function\n" else "" });
     if (m.format == .elf) try m.print("\t.size {s}, .-{s}\n", .{ name, name });
 }
 
@@ -580,6 +600,10 @@ fn placed(l: *const Lower, qt: QualType, r: Ref) Ref {
     return x;
 }
 
+/// Eight bytes are one access.
+fn hasEights(l: *const Lower) bool {
+    return l.ptr == .i64 or machine.isWasm(l.m.arch);
+}
 fn copyFar(l: *Lower, to: Ref, from: Ref, size: u64) Error!void {
     _ = try l.callNamed("memcpy", .none, &.{ .{ .v = try l.addr(to) }, .{ .v = try l.addr(from) }, .{ .v = try l.con(l.ptr, @intCast(size)) } }, &.{ l.ptrRep(), l.ptrRep(), l.ptrRep() });
 }
@@ -593,7 +617,7 @@ pub fn copy(l: *Lower, to: Ref, from: Ref, size: u64) Error!void {
     if (size > 20 * most) return l.copyFar(to, from, size);
     while (off < size) : (n += 1) {
         const left = @min(size - off, most);
-        const w: u32 = if (left >= 8 and l.ptr == .i64) 8 else if (left >= 4) 4 else if (left >= 2) 2 else 1;
+        const w: u32 = if (left >= 8 and l.hasEights()) 8 else if (left >= 4) 4 else if (left >= 2) 2 else 1;
         vals[n] = .{ .ty = .int(w), .off = @intCast(off), .v = try l.load(.int(w), at(from, @intCast(off)), false) };
         off += w;
     }
@@ -607,7 +631,7 @@ pub fn clear(l: *Lower, to: Ref, size: u64) Error!void {
     var off: u64 = 0;
     while (off < size) {
         const left = size - off;
-        const w: u32 = if (left >= 8 and l.ptr == .i64) 8 else if (left >= 4) 4 else if (left >= 2) 2 else 1;
+        const w: u32 = if (left >= 8 and l.hasEights()) 8 else if (left >= 4) 4 else if (left >= 2) 2 else 1;
         try l.store(.int(w), at(to, @intCast(off)), try l.con(.int(w), 0), false);
         off += w;
     }
@@ -792,7 +816,50 @@ pub fn abiType(l: *Lower, qt: QualType) Error!cabi.Type {
     if (list.items.len == 0) try list.append(l.arena, .{ .off = 0, .size = @min(t.size, 8), .kind = .int });
     t.leaves = list.items;
     t.single = l.m.arch == .s390x and isSingle(l.comp, qt);
+    if (machine.isWasm(l.m.arch)) if (l.onlyScalar(qt)) |q| {
+        if (q.is(l.comp, .vector)) return l.m.fail(l.g.tok, "not supported yet: a struct with a vector as an argument or result on this processor", .{});
+        t.leaves = (try l.abiRep(l.repOf(q), q.sizeofOrNull(l.comp) orelse 0)).leaves;
+        t.single = true;
+    };
     return t;
+}
+/// WebAssembly: the one number or pointer that all of a record consists of, also inside of others
+/// and of arrays with one element.
+fn onlyScalar(l: *const Lower, qt: QualType) ?QualType {
+    const comp = l.comp;
+    switch (qt.base(comp).type) {
+        .@"struct", .@"union" => |r| {
+            var only: ?QualType = null;
+            for (r.fields) |x| {
+                if (x.bit_width.unpack()) |w| {
+                    if (w == 0 or x.name_tok == 0) continue;
+                } else if (x.qt.get(comp, .array)) |a| switch (a.len) {
+                    .fixed, .static => {},
+                    // As many elements as there is memory.
+                    else => return null,
+                };
+                // Of a bit-field all of its type counts.
+                if (x.bit_width.unpack() == null and (x.qt.sizeofOrNull(comp) orelse return null) == 0) continue;
+                if (only != null) return null;
+                only = l.onlyScalar(x.qt) orelse return null;
+            }
+            const q = only orelse return null;
+            return if (q.sizeofOrNull(comp) == qt.sizeofOrNull(comp)) q else null;
+        },
+        .array => |a| {
+            const n = switch (a.len) {
+                .fixed, .static => |x| x,
+                else => return null,
+            };
+            return if (n == 1) l.onlyScalar(a.elem) else null;
+        },
+        .atomic => |a| return l.onlyScalar(a),
+        .vector => return qt,
+        else => {
+            const rep = l.repOf(qt);
+            return if (rep == .none or rep == .mem) null else qt;
+        },
+    }
 }
 /// A struct whose only field is a float, or such a struct, of the same size.
 fn isSingle(comp: *const aro.Compilation, qt: QualType) bool {
@@ -888,7 +955,7 @@ fn naturalAlign(comp: *const aro.Compilation, qt: QualType) u32 {
 pub fn abiRep(l: *Lower, rep: Rep, size: u64) Error!cabi.Type {
     if (rep == .quad and l.m.arch.isPpc()) return l.m.fail(l.g.tok, "not supported yet: long double of 128 bits as an argument or result, or arithmetic with it, on PowerPC", .{});
     if (rep == .x87 and !machine.isX86(l.m.arch)) return l.noLong();
-    if (rep == .half and (l.m.arch == .s390x or l.m.arch.isSparc() or l.m.arch == .m68k or l.m.arch == .avr)) return l.m.fail(l.g.tok, "not supported: _Float16 as an argument or result, or arithmetic with it, on this processor", .{});
+    if (rep == .half and (l.m.arch == .s390x or l.m.arch.isSparc() or l.m.arch == .m68k or l.m.arch == .avr or machine.isWasm(l.m.arch))) return l.m.fail(l.g.tok, "not supported: _Float16 as an argument or result, or arithmetic with it, on this processor", .{});
     const leaf = try l.arena.alloc(cabi.Leaf, 1);
     // A long double of 80 bits: 12 bytes with an alignment of 4 where registers have 32 bits.
     const long: u32 = if (l.ptr == .i64) 16 else 12;
@@ -942,6 +1009,8 @@ pub fn stackArguments(l: *const Lower, variadic: bool) i64 {
         .m68k => 8,
         // `frame` counts from there: see `incoming`.
         .avr => 0,
+        // See `vaStack`.
+        .wasm32, .wasm64 => 0,
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -990,7 +1059,9 @@ fn parameters(l: *Lower, fn_ty: aro.Type.Func) Error!void {
                     const ty = if (how == .plain) partType(part.size, x.kind == .sse) else l.ptr;
                     // A narrow one is at the end of its word on the stack.
                     const back = if (l.isBig() and !l.widens() and x.kind == .stack and !part.image and ty.size() < w) w - ty.size() else 0;
-                    var v = try l.add(.{ .op = .param, .ty = ty, .aux = shifted(part.loc, shift + back) });
+                    // WebAssembly counts parameters, whatever they are.
+                    const place = if (machine.isWasm(l.m.arch)) Loc.gp(x.n) else shifted(part.loc, shift + back);
+                    var v = try l.add(.{ .op = .param, .ty = ty, .aux = place });
                     if (how == .low) v = try l.binc(.shl, ty, v, 8 * (w - part.size));
                     // A few bytes too many of an odd size stay inside the slot.
                     try l.store(ty, at(try l.slotRef(slot), part.off), v, l.volatile_locals);
@@ -1116,11 +1187,18 @@ fn saveRegisters(l: *Lower, s: *const cabi.State) Error!void {
         .sparc => l.va.stack = @as(i64, 4 * s.gp) - 24,
         // No argument of theirs is in a register, on AVR none of a variadic function.
         .x86, .m68k, .avr => {},
+        // The caller has them in memory of its own, and says where in one more parameter.
+        .wasm32, .wasm64 => {
+            l.va.area = try l.newSlot(8, 8);
+            const v = try l.add(.{ .op = .param, .ty = l.ptr, .aux = Loc.gp(s.gp) });
+            try l.store(l.ptr, try l.slotRef(l.va.area), v, false);
+        },
         else => unreachable, // `missing` in cfront.sig refused it
     }
 }
 /// The address of the first unnamed argument on the stack.
 pub fn vaStack(l: *Lower) Error!V {
+    if (machine.isWasm(l.m.arch)) return l.load(l.ptr, try l.slotRef(l.va.area), false);
     const fp = try l.incoming();
     // On win64 the saved registers are the first 32 bytes of the arguments.
     return l.binc(.add, l.ptr, fp, l.stackArguments(true) + l.va.stack);
@@ -1160,7 +1238,7 @@ fn returnValue(l: *Lower, x: Value) Error!void {
         .parts => {
             np = n;
             const size: u32 = @intCast(l.ret_qt.sizeof(l.comp));
-            for (l.ret.slice(), 0..) |part, i| parts[i] = .{ try l.partOf(x, l.ret_qt, part, size, i), part.loc };
+            for (l.ret.slice(), 0..) |part, i| parts[i] = .{ try l.partOf(x, l.ret_qt, part, size, i), if (machine.isWasm(l.m.arch)) Loc.gp(0) else part.loc };
             // A pointer comes back in %d0 and in %a0: compilers do not agree on where to look.
             if (l.m.arch == .m68k and np == 1 and l.ret_qt.is(l.comp, .pointer)) {
                 parts[1] = .{ parts[0][0], Loc.gp(8) };
@@ -1296,7 +1374,8 @@ fn rawCall(l: *Lower, sym: u32, target: V, args: []const [2]u32, o: Blob) Error!
     var gp = o.gp;
     var sse = o.sse;
     // A result's register is written too.
-    for (o.ret) |r| if (r.loc != none) {
+    // WebAssembly has none: `gp` is the type of the function there.
+    if (!machine.isWasm(l.m.arch)) for (o.ret) |r| if (r.loc != none) {
         const x: Loc = @bitCast(r.loc);
         if (x.kind == .gp) {
             gp |= @as(u32, 1) << @intCast(x.n);
@@ -1321,6 +1400,7 @@ pub const Arg = struct { x: Value, qt: ?QualType, t: cabi.Type, named: bool = tr
 
 /// `vararg`: of a variadic function or one without a prototype.
 pub fn call(l: *Lower, target: Target, abi: cabi.Abi, vararg: bool, rep: Rep, rt: cabi.Type, args: []const Arg, noreturn_: bool, into: ?Ref) Error!Value {
+    if (machine.isWasm(l.m.arch)) return l.callWasm(target, vararg, rep, rt, args, noreturn_, into);
     var s = l.newState(abi, vararg);
     const r = s.ret(rt);
     const w = l.word();
@@ -1417,7 +1497,7 @@ pub fn call(l: *Lower, target: Target, abi: cabi.Abi, vararg: bool, rep: Rep, rt
     var v = try l.rawCall(sym, tgt, list.items, o);
     switch (r.kind) {
         .ignore, .stack => return .none,
-        .pointer => return .{ .at = dst },
+        .pointer => return if (rep == .wide) l.readRep(rep, dst, false) else .{ .at = dst },
         .x87 => {
             _ = try l.x87Blob(if (r.n == 2) "\tfstpt (%rcx)\n\tfstpt 16(%rcx)\n" else "\tfstpt (%rcx)\n", &.{.{ try l.addr(dst), Loc.gp(1) }}, .{});
             return .{ .at = dst };
@@ -1451,10 +1531,170 @@ fn pushMemory(l: *Lower, list: *std.ArrayList([2]u32), from: Ref, size: u32, off
     var o: u32 = 0;
     while (o < size) {
         const left = size - o;
-        const n: u32 = if (left >= 8 and l.ptr == .i64) 8 else if (left >= 4) 4 else if (left >= 2) 2 else 1;
+        const n: u32 = if (left >= 8 and l.hasEights()) 8 else if (left >= 4) 4 else if (left >= 2) 2 else 1;
         try list.append(l.arena, .{ try l.load(.int(n), at(from, o), false), Loc.stack(off + o) });
         o += n;
     }
+}
+
+// WebAssembly: parameters have types and no places.
+
+const Val = Module.Signature.Val;
+
+fn partVal(part: cabi.Part) Val {
+    const float = @as(Loc, @bitCast(part.loc)).kind == .sse;
+    return if (part.size <= 4) (if (float) .f32 else .i32) else if (float) .f64 else .i64;
+}
+fn ptrVal(l: *const Lower) Val {
+    return if (l.ptr == .i64) .i64 else .i32;
+}
+/// The type of a function: a pointer to memory for the result where one is needed, the parameters
+/// in order, a pointer to what is behind `...`. The same as in `parameters` and `callWasm`.
+fn signature(l: *Lower, fn_ty: aro.Type.Func) Error!Module.Signature {
+    const variadic = fn_ty.kind == .variadic;
+    var s: cabi.State = .init(l.m.abi, variadic);
+    var list: std.ArrayList(Val) = .empty;
+    const r = s.ret(try l.abiType(fn_ty.return_type));
+    if (r.kind == .pointer) try list.append(l.arena, l.ptrVal());
+    for (fn_ty.params) |x| {
+        const p = s.arg(try l.abiType(x.qt), true);
+        for (p.slice()) |part| try list.append(l.arena, partVal(part));
+    }
+    if (variadic) try list.append(l.arena, l.ptrVal());
+    return .{ .params = list.items, .ret = if (r.kind == .parts) partVal(r.parts[0]) else null, .variadic = variadic };
+}
+/// Notes the type of a function if it is not known yet. Without a prototype or a definition the
+/// first call decides, unless `all`.
+pub fn declared(m: *Module, g: *Module.Global, all: bool) Error!void {
+    if (g.kind != .function) return;
+    const fn_ty = g.qt.get(m.comp, .func) orelse return;
+    if (!all and fn_ty.kind == .old_style and g.def == null) return;
+    const name = try m.quoted(if (g.weakref) |to| try m.linkName(to) else g.link);
+    if (m.signatures.contains(name)) return;
+    var l: Lower = .{
+        .m = m,
+        .tree = m.tree,
+        .comp = m.comp,
+        .arena = m.arena,
+        .f = undefined,
+        .g = g,
+        .abi = m.abi,
+        .ptr = .int(machine.word(m.arch)),
+        .ret_qt = fn_ty.return_type,
+    };
+    try m.sign(name, try l.signature(fn_ty));
+}
+
+/// One part of an argument as a value.
+fn partWasm(l: *Lower, a: *const Arg, p: *const cabi.Pass, index: usize) Error!V {
+    if (p.kind != .pointer) return l.partOf(a.x, a.qt, p.parts[index], a.t.size, index);
+    // The callee may write there.
+    const c = try l.temp(a.t.size, @min(16, a.t.alignment));
+    switch (a.x) {
+        .at => |from| try l.copy(c, from, a.t.size),
+        else => return error.Unsupported,
+    }
+    return l.addr(c);
+}
+fn callWasm(l: *Lower, target: Target, vararg: bool, rep: Rep, rt: cabi.Type, args: []const Arg, noreturn_: bool, into: ?Ref) Error!Value {
+    const m = l.m;
+    const gpa = l.arena;
+    var s: cabi.State = .init(m.abi, vararg);
+    const r = s.ret(rt);
+    var list: std.ArrayList([2]u32) = .empty;
+    var vals: std.ArrayList(Val) = .empty;
+    var dst: Ref = undefined;
+    if (r.kind == .pointer or (r.kind == .parts and rep != .int and rep != .flt)) {
+        dst = into orelse try l.temp(@max(16, rt.size), @min(16, rt.alignment));
+    }
+    if (r.kind == .pointer) {
+        try list.append(gpa, .{ try l.addr(dst), Loc.gp(0) });
+        try vals.append(gpa, l.ptrVal());
+    }
+    // Of the arguments behind `...`: where they are in the memory for them.
+    var behind: std.ArrayList(struct { off: u32, v: V }) = .empty;
+    var size: u32 = 0;
+    for (args) |*a| {
+        if (a.named or !vararg) {
+            const p = s.arg(a.t, true);
+            for (p.slice(), 0..) |part, i| {
+                const v = try l.partWasm(a, &p, i);
+                try list.append(gpa, .{ v, Loc.gp(@intCast(list.items.len)) });
+                try vals.append(gpa, partVal(part));
+            }
+            continue;
+        }
+        var own: cabi.State = .init(m.abi, true);
+        const p = own.arg(a.t, false);
+        if (p.n == 0) continue;
+        // As `vaArg` in builtins.sig looks for it.
+        const by_ref = p.kind == .pointer;
+        size = std.mem.alignForward(u32, size, @max(4, if (by_ref) l.word() else a.t.alignment));
+        for (p.slice(), 0..) |part, i| try behind.append(gpa, .{ .off = size + part.off, .v = try l.partWasm(a, &p, i) });
+        size += std.mem.alignForward(u32, if (by_ref) l.word() else a.t.size, 4);
+    }
+    if (vararg) {
+        const area = if (size == 0) try l.con(l.ptr, 0) else blk: {
+            const t = try l.temp(size, 16);
+            for (behind.items) |x| try l.store(l.f.typeOf(x.v), at(t, x.off), x.v, false);
+            break :blk try l.addr(t);
+        };
+        try list.append(gpa, .{ area, Loc.gp(@intCast(list.items.len)) });
+        try vals.append(gpa, l.ptrVal());
+    }
+    var own: Module.Signature = .{ .params = vals.items, .ret = if (r.kind == .parts) partVal(r.parts[0]) else null, .variadic = vararg };
+    var o: Blob = .{ .noreturn_ = noreturn_ };
+    var tgt: V = none;
+    var sym: u32 = none;
+    switch (target) {
+        .ptr => |x| {
+            tgt = x;
+            o.gp = try m.typeNumber(own);
+        },
+        .sym => |x| {
+            sym = x;
+            const name = m.syms.items[x].text;
+            if (m.signatures.get(name)) |known| try l.fit(name, &known, &own, &list) else try m.sign(name, own);
+        },
+    }
+    if (own.ret) |v| o.ret[0] = .{ .loc = Loc.gp(0), .ty = if (r.kind != .parts) switch (v) {
+        .i32 => .i32,
+        .i64 => .i64,
+        .f32 => .f32,
+        .f64 => .f64,
+        .v128 => return error.Unsupported,
+    } else switch (rep) {
+        .int => |x| x.ty,
+        .flt => |x| x,
+        else => partType(r.parts[0].size, @as(Loc, @bitCast(r.parts[0].loc)).kind == .sse),
+    } };
+    const v = (try l.rawCall(sym, tgt, list.items, o))[0];
+    switch (r.kind) {
+        .pointer => {},
+        .parts => switch (rep) {
+            .int, .flt => return .{ .v = v },
+            // It is all of the record.
+            else => try l.store(l.f.typeOf(v), dst, v, false),
+        },
+        else => return .none,
+    }
+    return if (rep == .wide) l.readRep(rep, dst, false) else .{ .at = dst };
+}
+/// The engine refuses a call with other types than the function has. C allows other numbers of
+/// arguments where no prototype says how many.
+fn fit(l: *Lower, name: []const u8, known: *const Module.Signature, own: *Module.Signature, list: *std.ArrayList([2]u32)) Error!void {
+    const n = @min(own.params.len, known.params.len);
+    if (own.variadic != known.variadic or !std.mem.eql(Val, own.params[0..n], known.params[0..n]) or (own.ret != null and !std.meta.eql(own.ret, known.ret)))
+        return l.m.fail(l.g.tok, "'{s}' calls '{s}' with other types than it has; WebAssembly needs the same ones", .{ l.g.name, name });
+    own.ret = known.ret;
+    list.shrinkRetainingCapacity(n);
+    for (known.params[n..], n..) |v, k| try list.append(l.arena, .{ switch (v) {
+        .i32 => try l.con(.i32, 0),
+        .i64 => try l.con(.i64, 0),
+        .f32 => try l.floatCon(.f32, 0),
+        .f64 => try l.floatCon(.f64, 0),
+        .v128 => return error.Unsupported,
+    }, Loc.gp(@intCast(k)) });
 }
 
 /// ARM: three or four floats come back in as many registers, two of which the IR can name; PowerPC:

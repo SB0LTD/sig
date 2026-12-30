@@ -213,6 +213,49 @@ fn effects(l: *Lower, args: []const Node.Index) Error!void {
     };
 }
 
+/// `__builtin_wasm_*`: one instruction each.
+fn engine(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Error!Value {
+    const w = &l.m.wasm;
+    var text: []const u8 = "";
+    var args = x.args;
+    if (is(name, &.{ "memory_size", "memory_grow" })) {
+        if ((l.intConst(args[0]) orelse -1) != 0) return l.no(node, "another memory than the first");
+        args = args[1..];
+        text = if (name[7] == 's') "memory.size 0" else "memory.grow 0";
+    } else if (std.mem.cutPrefix(u8, name, "memory_atomic_")) |rest| {
+        if (!w.atomics) return l.no(node, "this builtin without the feature atomics");
+        const eight = eql(u8, rest, "wait64");
+        text = try l.m.fmtText("memory.atomic.{s} 0:p2align={d}", .{ rest, @as(u32, if (eight) 3 else 2) });
+    } else if (std.mem.cutPrefix(u8, name, "tls_")) |rest| {
+        // Without threads there is nothing to set up.
+        if (!l.m.hasThreads()) return number(l, x.qt, @intFromBool(eql(u8, rest, "align")));
+        text = try l.m.fmtText("global.get __tls_{s}", .{rest});
+    } else if (is(name, &.{ "min_f32", "min_f64", "max_f32", "max_f64" })) {
+        text = try l.m.fmtText("{s}.{s}", .{ name[4..], name[0..3] });
+    } else if (std.mem.cutPrefix(u8, name, "trunc_")) |rest0| {
+        const rest = std.mem.cutPrefix(u8, rest0, "saturate_") orelse rest0;
+        const sat = rest.len != rest0.len;
+        // `s_i32_f64`
+        if (rest.len != 9 or rest[1] != '_' or rest[5] != '_') return l.no(node, name);
+        if (sat and !w.sat_convert) return l.no(node, "this builtin without the feature nontrapping-fptoint");
+        text = try l.m.fmtText("{s}.trunc_{s}{s}_{c}", .{ rest[2..5], if (sat) "sat_" else "", rest[6..9], rest[0] });
+    } else return l.m.fail(node.tok(l.tree), "not supported yet: __builtin_wasm_{s}", .{name});
+    var list: [3][2]u32 = undefined;
+    if (args.len > list.len) return l.no(node, name);
+    // They have the types of the parameters already.
+    for (args, list[0..args.len], 0..) |a, *to, i| to.* = .{ switch (try l.expr(a)) {
+        .v => |v| v,
+        else => return l.no(node, name),
+    }, Loc.gp(@intCast(i)) };
+    const rep = l.repOf(x.qt);
+    const v = (try l.blob(try l.m.fmtText("\t{s}\n", .{text}), list[0..args.len], .{ .ret = .{ .{ .loc = Loc.gp(0), .ty = switch (rep) {
+        .int => |i| i.ty,
+        .flt => |t| t,
+        else => return l.no(node, name),
+    } }, .{} } }))[0];
+    return .{ .v = v };
+}
+
 fn number(l: *Lower, qt: QualType, x: i64) Error!Value {
     const r = l.repOf(qt);
     if (r == .none) return .none;
@@ -285,7 +328,7 @@ fn own(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Error
         if (level < 0 or level > 64) return l.no(node, "this level");
         const ret = name[0] == 'r';
         if (ret and level == 0) return .{ .v = try l.add(.{ .op = .frame, .ty = l.ptr, .imm = 0 }) };
-        if (level != 0 and (l.m.arch.isMips() or l.m.arch.isSparc() or l.m.arch == .avr)) return l.no(node, "the frame of a caller on this processor");
+        if (level != 0 and (l.m.arch.isMips() or l.m.arch.isSparc() or l.m.arch == .avr or machine.isWasm(l.m.arch))) return l.no(node, "the frame of a caller on this processor");
         var p = try l.add(.{ .op = .frame, .ty = l.ptr, .imm = 1 });
         // The frame pointer the caller had and the return address: at the frame pointer and behind
         // it, or, on RISC-V and LoongArch, below it the other way round.
@@ -298,7 +341,7 @@ fn own(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Error
         for (0..@intCast(level)) |_| p = try l.load(l.ptr, .{ .p = p, .off = if (below) -2 * w else 0 }, false);
         return .{ .v = if (ret) try l.load(l.ptr, .{ .p = p, .off = if (below) -w else link }, false) else p };
     }
-    if (eql(u8, name, "dwarf_cfa") and l.m.arch == .avr) return l.no(node, "this builtin on this processor");
+    if (eql(u8, name, "dwarf_cfa") and (l.m.arch == .avr or machine.isWasm(l.m.arch))) return l.no(node, "this builtin on this processor");
     if (eql(u8, name, "dwarf_cfa")) return .{ .v = try l.binc(.add, l.ptr, try l.add(.{ .op = .frame, .ty = l.ptr, .imm = 1 }), if (l.m.arch.isPpc() or l.m.arch.isSparc()) 0 else l.stackArguments(l.va.on)) };
     if (eql(u8, name, "eh_return_data_regno")) {
         const n = l.intConst(args[0]) orelse return l.no(node, name);
@@ -307,7 +350,7 @@ fn own(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Error
         return try number(l, qt, if (l.m.arch == .x86) 2 * n else machine.first(l.m.arch) + n);
     }
     if (eql(u8, name, "__clear_cache")) {
-        if (!machine.isX86(l.m.arch)) return try external(l, "__builtin___clear_cache", "__clear_cache", x, 2);
+        if (!machine.isX86(l.m.arch) and !machine.isWasm(l.m.arch)) return try external(l, "__builtin___clear_cache", "__clear_cache", x, 2);
         try effects(l, args);
         return .none;
     }
@@ -315,6 +358,7 @@ fn own(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Error
         _ = try l.blob("\tpause\n", &.{}, .{});
         return .none;
     }
+    if (machine.isWasm(l.m.arch)) if (std.mem.cutPrefix(u8, name, "wasm_")) |rest| return try engine(l, node, x, rest);
     if (is(name, &.{ "va_start", "c23_va_start" })) {
         try vaStart(l, node, args[0]);
         return .none;
@@ -777,17 +821,21 @@ fn vaArg(l: *Lower, node: Node.Index, list: Node.Index, qt: QualType) Error!Valu
         // One pointer over words, the first of which came in registers.
         else => {
             // AVR has no gaps between them.
-            const w: u32 = if (l.m.arch == .avr) 1 else l.word();
+            const wasm = machine.isWasm(l.m.arch);
+            const w: u32 = if (l.m.arch == .avr) 1 else if (wasm) 4 else l.word();
             const by_ref = pass.kind == .pointer;
             var alignment: u32 = w;
-            if (l.m.arch == .x86) {
+            if (wasm) {
+                // As `callWasm` puts it there.
+                alignment = @max(4, if (by_ref) l.word() else t.alignment);
+            } else if (l.m.arch == .x86) {
                 for (t.leaves) |x| if (x.size == 16 and x.kind != .int) {
                     alignment = 16;
                 };
             } else if (!by_ref and l.m.arch != .m68k and l.m.arch != .avr and l.m.arch != .sparc and t.alignment >= 2 * w and (abi != .elfv2 or t.aggregate)) alignment = 2 * w;
             var cur = try l.load(l.ptr, p, false);
             if (alignment > w) cur = try l.binc(.@"and", l.ptr, try l.binc(.add, l.ptr, cur, alignment - 1), -@as(i64, alignment));
-            const size = if (by_ref) w else std.mem.alignForward(u32, t.size, w);
+            const size = if (by_ref) l.word() else std.mem.alignForward(u32, t.size, w);
             try l.store(l.ptr, p, try l.binc(.add, l.ptr, cur, size), false);
             if (by_ref) cur = try l.load(l.ptr, .{ .p = cur }, false);
             return private(l, plain, .{ .p = cur, .off = if (l.isBig() and !by_ref) cabi.State.inset(abi, t) else 0, .loose = if (l.m.arch == .sparc and !by_ref and t.size > w) 4 else 0 });
@@ -1042,7 +1090,7 @@ fn atomic(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Er
         // Without an instruction for it the library has locks.
         if (l.m.arch == .sparc and l.m.sparc.model == .v8 and !l.m.sparc.leon) return number(l, qt, 0);
         // With registers of 32 bits only x86 has an instruction for twice as many.
-        return number(l, qt, @intFromBool(n == 1 or n == 2 or n == 4 or (n == 8 and (l.ptr == .i64 or l.m.arch == .x86))));
+        return number(l, qt, @intFromBool(n == 1 or n == 2 or n == 4 or (n == 8 and (l.ptr == .i64 or l.m.arch == .x86 or machine.isWasm(l.m.arch)))));
     }
     if (args.len == 0) return l.no(node, name);
 

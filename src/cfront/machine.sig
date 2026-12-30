@@ -49,6 +49,10 @@ pub fn isX86(a: Arch) bool {
 pub fn isArm32(a: Arch) bool {
     return a == .arm or a == .thumb;
 }
+/// No registers: a function counts its parameters and variables, and instructions have a stack.
+pub fn isWasm(a: Arch) bool {
+    return a == .wasm32 or a == .wasm64;
+}
 pub fn isRiscV(a: Arch) bool {
     return a == .riscv32 or a == .riscv64;
 }
@@ -98,6 +102,8 @@ pub fn framePointer(a: Arch) u8 {
         .sparc64, .sparc => 30,
         .m68k => 14,
         .avr => 28,
+        // No register; this is none of the others.
+        .wasm32, .wasm64 => 31,
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -105,8 +111,8 @@ pub fn framePointer(a: Arch) u8 {
 /// place their variables are at; the backends that ask for it here know no such functions.
 pub fn base(a: Arch) ?u8 {
     return switch (a) {
-        // The backends of the last two find the variables from the frame pointer.
-        .x86_64, .aarch64, .m68k, .avr => null,
+        // The backends of the last ones find the variables without it.
+        .x86_64, .aarch64, .m68k, .avr, .wasm32, .wasm64 => null,
         .x86 => 6,
         .arm, .thumb => 8,
         .riscv64, .riscv32 => 9,
@@ -138,6 +144,7 @@ pub fn clobbers(a: Arch, abi: cabi.Abi) Clobbers {
         .sparc64, .sparc => .{ .gp = 0xbf3e, .sse = 0xffff },
         .m68k => .{ .gp = 0x0303, .sse = 0x03 },
         .avr => .{ .gp = opt.avr.call_clobber, .sse = 0 },
+        .wasm32, .wasm64 => .{ .gp = 0, .sse = 0 },
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -158,6 +165,7 @@ pub fn saved(a: Arch) Clobbers {
         .m68k => .{ .gp = 0x3cfc, .sse = 0xfc },
         // Without Y, the frame pointer.
         .avr => .{ .gp = opt.avr.call_saved & 0x0fff_ffff, .sse = 0 },
+        .wasm32, .wasm64 => .{ .gp = 0, .sse = 0 },
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -182,6 +190,8 @@ pub fn setStack(a: Arch) []const u8 {
         .m68k => "\tmove.l %d0, %sp\n",
         // An interrupt between the two halves would write anywhere. They are the same addresses on XMEGA.
         .avr => avr_set,
+        // From the operand stack.
+        .wasm32, .wasm64 => "\tglobal.set __stack_pointer\n",
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -199,6 +209,7 @@ pub fn getStack(a: Arch) []const u8 {
         .sparc64, .sparc => "\tmov %sp, %o0\n",
         .m68k => "\tmove.l %sp, %d0\n",
         .avr => "\tin r24, 0x3d\n\tin r25, 0x3e\n",
+        .wasm32, .wasm64 => "\tglobal.get __stack_pointer\n",
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -206,7 +217,7 @@ pub fn getStack(a: Arch) []const u8 {
 /// this text: what follows is the function's end.
 pub fn endStack(a: Arch) []const u8 {
     return switch (a) {
-        .x86_64, .aarch64, .m68k, .avr => "",
+        .x86_64, .aarch64, .m68k, .avr, .wasm32, .wasm64 => "",
         .x86 => "\tmovl %esi, %esp\n",
         .arm, .thumb => "\tmov sp, r8\n",
         .riscv64, .riscv32 => "\tmv sp, s1\n",
@@ -247,6 +258,9 @@ pub fn allocate(a: Arch, windows: bool) []const u8 {
         .m68k => "\tsub.l %d0, %sp\n\tmove.l %sp, %d0\n\tadd.l #@OUT@, %d0\n",
         // The stack pointer names the byte below the last one. No arguments lie there: see avr_text.sig.
         .avr => "\tcom r25\n\tneg r24\n\tsbci r25, 255\n\tin r0, 0x3d\n\tadd r24, r0\n\tin r0, 0x3e\n\tadc r25, r0\n" ++ avr_set ++ "\tadiw r24, 1\n",
+        // The size is on the operand stack already: its negative, and the stack pointer added.
+        .wasm32 => "\ti32.const -1\n\ti32.xor\n\ti32.const 1\n\ti32.add\n\tglobal.get __stack_pointer\n\ti32.add\n\tglobal.set __stack_pointer\n\tglobal.get __stack_pointer\n",
+        .wasm64 => "\ti64.const -1\n\ti64.xor\n\ti64.const 1\n\ti64.add\n\tglobal.get __stack_pointer\n\ti64.add\n\tglobal.set __stack_pointer\n\tglobal.get __stack_pointer\n",
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -264,6 +278,8 @@ pub fn breakpoint(a: Arch) []const u8 {
         .sparc64, .sparc => "\tta 1\n",
         .m68k => "\ttrap #15\n",
         .avr => "\tbreak\n",
+        // What comes behind it is not reached, so it may want anything from the operand stack.
+        .wasm32, .wasm64 => "\tunreachable\n",
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -403,6 +419,11 @@ pub fn threadLocal(m: *Module, name: []const u8, model: Model) Error!Tls {
             if (local) return .{ .changed = all, .text = try m.fmtText("{s}\tadd.l #{s}@TPOFF, %d0\n", .{ thread, name }) };
             if (!dynamic) return .{ .changed = all, .text = try m.fmtText("{s}" ++ table ++ "\tadd.l ({s}@GOTTPOFF,%a1), %d0\n", .{ thread, name }) };
             return .{ .changed = all, .text = try m.fmtText(table ++ "\tlea ({s}@TLSGD,%a1), %a0\n\tmove.l %a0, -(%sp)\n\tbsr.l __tls_get_addr@PLTPC\n\taddq.l #4, %sp\n\tmove.l %a0, %d0\n", .{name}) };
+        },
+        .wasm32, .wasm64 => {
+            // One module: nobody else has variables of a thread.
+            const w = if (m.arch == .wasm64) "i64" else "i32";
+            return .{ .text = try m.fmtText("\tglobal.get __tls_base\n\t{s}.const {s}@TLSREL\n\t{s}.add\n", .{ w, name, w }) };
         },
         // One thread, no convention for more.
         .avr => return error.Unsupported,
@@ -581,6 +602,8 @@ test "roles do not collide" {
     for (std.enums.values(Arch)) |a| {
         // No C for these yet.
         if (a == .powerpcle) continue;
+        // No registers at all.
+        if (isWasm(a)) continue;
         const abi: cabi.Abi = if (a == .x86_64) .sysv else .aapcs64;
         const c = clobbers(a, abi);
         const s = saved(a);

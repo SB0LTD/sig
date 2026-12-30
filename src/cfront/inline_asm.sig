@@ -16,6 +16,7 @@ const Module = @import("Module.sig");
 const Data = @import("Data.sig");
 const machine = @import("machine.sig");
 const z_text = @import("z_text.sig");
+const wasm_text = @import("wasm_text.sig");
 const Error = Lower.Error;
 const Operand = sig_asm.inline_asm.Operand;
 
@@ -279,6 +280,8 @@ fn general(l: *const Lower) u32 {
         .m68k => 0x3dfd,
         // Without r0, r1 and Y.
         .avr => 0xcfff_fffc,
+        // Only a sign that it may be a value.
+        .wasm32, .wasm64 => 0xffff_ffff,
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -515,6 +518,7 @@ pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
         return;
     }
     if (count > 30) return l.no(node, "more than 30 operands");
+    if (machine.isWasm(m.arch)) return stackMachine(l, node, a, template);
     const items = try l.arena.alloc(Item, count);
     var s: State = .{};
     var st_clobbers: u32 = 0;
@@ -801,6 +805,117 @@ pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
         };
         _ = try l.set(it.lval, try valueOf(l, it, ty, v));
     }
+}
+
+/// WebAssembly: every operand is a local of its own, which is what `%0` stands for. The values come
+/// from the operand stack and go back there; see `with_locals` in wasm_text.sig.
+fn stackMachine(l: *Lower, node: Node.Index, a: Node.AsmStmt, template: []const u8) Error!void {
+    const m = l.m;
+    const tree = l.tree;
+    for (a.clobbers) |c| {
+        const text = try m.stringText(c);
+        if ((named(l, text) orelse return m.fail(c.tok(tree), "unknown register '{s}'", .{text})) != .nothing) return l.no(node, "this clobber");
+    }
+    const outs = a.outputs.len;
+    if (outs > 2) return l.no(node, "asm with more than two outputs");
+    const items = try l.arena.alloc(Item, outs + a.inputs.len);
+    const ops = try l.arena.alloc(Operand, items.len);
+    var locals: std.Io.Writer.Allocating = .init(l.arena);
+    var before: std.Io.Writer.Allocating = .init(l.arena);
+    const args = try l.arena.alloc([2]u32, 2 * items.len);
+    // Behind each other from the end: the last one is on top of the stack.
+    var pushed: std.ArrayList(u32) = .empty;
+    var numbers: [30]u32 = @splat(0);
+    var next: u32 = 0;
+    var o: Lower.Blob = .{};
+    locals.writer.writeAll(wasm_text.with_locals) catch return error.OutOfMemory;
+    for (items, ops, 0..) |*it, *op, i| {
+        const out = i < outs;
+        const x = if (out) a.outputs[i] else a.inputs[i - outs];
+        const qt = x.expr.qt(tree);
+        it.* = .{
+            .node = x.expr,
+            .name = if (x.name == 0) "" else tree.tokSlice(x.name),
+            .want = try parse(l, x.constraint),
+            .qt = qt.unqualified(),
+            .size = std.math.cast(u32, qt.sizeofOrNull(l.comp) orelse 8) orelse return error.Unsupported,
+            .out = out,
+        };
+        const w = &it.want;
+        if (!out and w.imm) if (try value(l, it, w)) |v| {
+            op.* = .{ .name = it.name, .value = v };
+            continue;
+        };
+        if (w.tied) |t| {
+            if (out or t >= outs) return l.no(x.expr, "this constraint");
+        } else if (w.gp == 0) return l.no(x.expr, if (w.mem) "an operand in memory" else "an operand that must be a constant");
+        const rep = l.repOf(it.qt);
+        const ty: Ty = switch (rep) {
+            .int => |k| k.ty,
+            .flt => |k| k,
+            else => return l.no(x.expr, "an operand of this type"),
+        };
+        const kind: []const u8 = switch (ty) {
+            .f32 => "f32",
+            .f64 => "f64",
+            .i64 => "i64",
+            else => if (ty.isInt() and ty.size() <= 4) "i32" else return l.no(x.expr, "an operand of this type"),
+        };
+        const number = if (w.tied) |t| numbers[t] else blk: {
+            locals.writer.print("{s}{s}", .{ if (next == 0) "" else " ", kind }) catch return error.OutOfMemory;
+            next += 1;
+            break :blk next - 1;
+        };
+        if (w.tied) |t| {
+            const other = l.repOf(items[t].qt);
+            const same = switch (other) {
+                .int => |k| rep == .int and (k.ty.size() > 4) == (ty.size() > 4),
+                .flt => |k| k == ty,
+                else => false,
+            };
+            if (!same) return l.no(x.expr, "an input of another type than its output");
+        }
+        numbers[i] = number;
+        op.* = .{ .name = it.name, .value = .{ .reg = try m.fmtText("@L{d}@", .{number}) } };
+        if (out) {
+            it.lval = try l.lval(x.expr);
+            o.ret[i] = .{ .ty = ty, .loc = Loc.gp(@intCast(i)) };
+            if (!w.both) continue;
+        }
+        const v = switch (if (out) try l.get(it.lval) else try l.expr(x.expr)) {
+            .v => |v| if (rep == .int) try l.extended(v, signedInt(l, it.qt)) else v,
+            else => return error.Unsupported,
+        };
+        args[pushed.items.len] = .{ v, Loc.gp(@intCast(pushed.items.len)) };
+        try pushed.append(l.arena, number);
+    }
+    var k = pushed.items.len;
+    while (k > 0) {
+        k -= 1;
+        before.writer.print("\tlocal.set @L{d}@\n", .{pushed.items[k]}) catch return error.OutOfMemory;
+    }
+    m.number += 1;
+    var diag: sig_asm.Diag = .{};
+    var room: usize = 4 * template.len + 1024;
+    const text = while (true) {
+        const buf = try l.arena.alloc(u8, room);
+        break sig_asm.inline_asm.expand(template, ops, .{
+            .target = m.asmTarget(),
+            .style = .gcc,
+            .unique = m.number,
+        }, buf, &diag) catch |e| switch (e) {
+            error.NoSpace => {
+                if (room > 1 << 26) return error.Unsupported;
+                room *= 4;
+                continue;
+            },
+            else => return m.fail(node.tok(tree), "asm: {s}", .{diag.message()}),
+        };
+    };
+    var after: std.Io.Writer.Allocating = .init(l.arena);
+    for (0..outs) |i| after.writer.print("\tlocal.get @L{d}@\n", .{numbers[i]}) catch return error.OutOfMemory;
+    const r = try l.blob(try std.fmt.allocPrint(l.arena, "{s}\n{s}{s}\n{s}", .{ locals.written(), before.written(), text, after.written() }), args[0..pushed.items.len], o);
+    for (items[0..outs], 0..) |*it, i| _ = try l.set(it.lval, .{ .v = r[i] });
 }
 
 fn signedInt(l: *const Lower, qt: QualType) bool {

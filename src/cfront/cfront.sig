@@ -133,6 +133,11 @@ fn missing(target: *const std.Target) ?[]const u8 {
             // All floats are calls of the library.
             return null;
         },
+        .wasm32, .wasm64 => {
+            if (target.ofmt != .wasm) return other;
+            if (target.ptrBitWidth() != @as(u16, if (cpu.arch == .wasm64) 64 else 32)) return "pointers of 32 bits on a processor of 64";
+            return null;
+        },
         else => return "this processor",
     }
     if (cpu.arch != .arm and cpu.arch != .thumb and target.abi.float() == .soft) return "floats that are passed in general registers";
@@ -161,6 +166,8 @@ pub fn archOf(target: *const std.Target) sig_asm.Arch {
         .sparc => .sparc,
         .m68k => .m68k,
         .avr => .avr,
+        .wasm32 => .wasm32,
+        .wasm64 => .wasm64,
         else => .aarch64,
     };
 }
@@ -180,6 +187,8 @@ pub fn abiOf(target: *const std.Target) opt.cabi.Abi {
         .sparc => .sparcv8,
         .m68k => .m68k,
         .avr => .avr,
+        .wasm32 => .wasm32,
+        .wasm64 => .wasm64,
         .arm, .thumb => if (target.abi.float() == .soft) .aapcs else .aapcs_vfp,
         else => if (target.os.tag.isDarwin()) .apple_arm64 else if (windows) .win_arm64 else .aapcs64,
     };
@@ -269,6 +278,30 @@ fn avr(cpu: *const std.Target.Cpu) Module.Avr {
         .rampz = cpu.has(.avr, .elpm),
     };
 }
+fn wasm(arena: Allocator, cpu: *const std.Target.Cpu) Allocator.Error!Module.Wasm {
+    if (!cpu.arch.isWasm()) return .{};
+    var names: std.ArrayList([]const u8) = .empty;
+    for (cpu.arch.allFeaturesList()) |x| {
+        if (!cpu.features.isEnabled(x.index)) continue;
+        // Those without such a name are no features of an object.
+        try names.append(arena, x.llvm_name orelse continue);
+    }
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn less(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.less);
+    return .{
+        .sign_ext = cpu.has(.wasm, .sign_ext),
+        .sat_convert = cpu.has(.wasm, .nontrapping_fptoint),
+        .bulk_memory = cpu.hasAny(.wasm, &.{ .bulk_memory, .bulk_memory_opt }),
+        .len0 = cpu.has(.wasm, .nontrapping_bulk_memory_len0),
+        .simd = cpu.has(.wasm, .simd128),
+        .atomics = cpu.has(.wasm, .atomics),
+        .reference_types = cpu.has(.wasm, .reference_types),
+        .features = names.items,
+    };
+}
 /// Which of avr-gcc's architectures; what the name does not say is told from the features.
 fn avrArch(cpu: *const std.Target.Cpu) u32 {
     const F = std.Target.avr.Feature;
@@ -324,7 +357,7 @@ pub fn compile(job: *Job) Error!void {
     var x: Flags = .{ .cpu = job.target.cpu };
     x.o.strict_align = strict(&x.cpu);
     // There they would take memory of the program, and nobody unwinds it.
-    if (x.cpu.arch == .avr) x.o.unwind_tables = false;
+    if (x.cpu.arch == .avr or x.cpu.arch.isWasm()) x.o.unwind_tables = false;
     try flags(job, &x);
     if (x.version) return writeOut(job, null, "Sig C compiler (Aro " ++ aro.version_str ++ ")\n");
     if (missing(job.target)) |what| return job.fail("C for this target needs Clang: {s}", .{what});
@@ -385,7 +418,7 @@ const without_effect = [_][]const u8{
     "cf-protection=none", "ffp-", "objc-", "pascal-strings", "constant-cfstrings", "minimize-whitespace", "keep-system-includes", "memory-profile",
 };
 const without_effect_machine = [_][]const u8{
-    "exec-model=", "save-restore", "no-save-restore", "backchain", "no-backchain", "tune=", "arch=", "cpu=", "abi=", "float-abi=", "fpu=", "red-zone", "no-red-zone", "stack", "relax", "no-relax", "implicit-float", "no-implicit-float",
+    "exec-model=", "thread-model", "save-restore", "no-save-restore", "backchain", "no-backchain", "tune=", "arch=", "cpu=", "abi=", "float-abi=", "fpu=", "red-zone", "no-red-zone", "stack", "relax", "no-relax", "implicit-float", "no-implicit-float",
     "windows", "unicode", "console", "dll", "threads", "omit-leaf-frame-pointer", "no-omit-leaf-frame-pointer", "macosx-version-min=", "macos-version-min=",
     "strict-align", "no-strict-align", "unaligned-access", "no-unaligned-access", "32", "64", "thumb", "arm", "no-thumb", "cmodel=", "crc", "tls-", "fix-", "no-fix-",
     "outline", "no-outline", "implicit-it", "little-endian", "fpmath=", "ms-bitfields", "no-ms-bitfields", "sve-vector-bits=", "retpoline", "speculative-load-hardening", "seses", "lvi-",
@@ -721,10 +754,11 @@ fn generate(job: *Job, x: *Flags, comp: *aro.Compilation, tree: *const aro.Tree,
     o.pic = comp.code_gen_options.pic_level != .none;
     o.pie = comp.code_gen_options.is_pie;
     // One program at one address.
-    if (t.cpu.arch == .avr) {
+    if (t.cpu.arch == .avr or t.cpu.arch.isWasm()) {
         o.pic = false;
         o.pie = false;
     }
+    o.hosted = !x.freestanding;
     o.common = comp.code_gen_options.common;
     o.visibility = comp.langopts.default_symbol_visibility;
     o.debug_lines = comp.code_gen_options.debug == .dwarf;
@@ -755,6 +789,7 @@ fn generate(job: *Job, x: *Flags, comp: *aro.Compilation, tree: *const aro.Tree,
             .sparc = sparc(&x.cpu),
             .m68k = m68k(&x.cpu),
             .avr = avr(&x.cpu),
+            .wasm = try wasm(arena.allocator(), &x.cpu),
             .in_order = t.cpu.arch == .loongarch64 and x.cpu.has(.loongarch, .ld_seq_sa),
             .features = features(&x.cpu),
             .lse = x.cpu.arch == .aarch64 and x.cpu.has(.aarch64, .lse),
@@ -1008,6 +1043,9 @@ test "C to an object, for every format" {
         .{ "sparc-freestanding-none", "\x7fELF\x01\x02" },
         .{ "m68k-linux-musl", "\x7fELF\x01\x02" },
         .{ "avr-freestanding-none", "\x7fELF\x01\x01" },
+        .{ "wasm32-wasi-musl", "\x00asm\x01\x00\x00\x00" },
+        .{ "wasm32-freestanding-none", "\x00asm\x01\x00\x00\x00" },
+        .{ "wasm64-freestanding-none", "\x00asm\x01\x00\x00\x00" },
     }) |t| {
         inline for (.{ "-O0", "-O2" }) |level| {
             var c: Case = try .init(t[0]);
@@ -1081,7 +1119,7 @@ const all_elf = .{ "x86_64-linux-musl", "aarch64-linux-musl", "x86-linux-musl", 
 const more_elf = .{ "mips-linux-musl", "mipsel-linux-musl", "mips64-linux-musl", "mips64el-linux-musl", "powerpc-linux-musl", "powerpc64-linux-musl", "powerpc64le-linux-musl", "s390x-linux-musl", "sparc64-linux-gnu", "sparc-linux-gnu", "sparc-freestanding-none", "m68k-linux-musl" };
 
 test "C to an object: all of the language, on every processor" {
-    inline for (all_elf ++ .{ "x86-windows-gnu", "x86_64-windows-gnu" }) |triple| {
+    inline for (all_elf ++ .{ "x86-windows-gnu", "x86_64-windows-gnu", "wasm32-wasi-musl", "wasm64-freestanding-none" }) |triple| {
         for ([_][]const []const u8{ &.{ "-O0", "-c", "-g" }, &.{ "-O2", "-c" }, &.{ "-O2", "-c", "-fPIC", "-fsanitize=undefined" } }) |args| {
             var c: Case = try .init(triple);
             defer c.deinit();
@@ -1165,7 +1203,7 @@ const switch_source =
     \\
 ;
 test "C to an object: a large switch in a loop" {
-    inline for (all_elf) |triple| {
+    inline for (all_elf ++ .{"wasm32-wasi-musl"}) |triple| {
         for ([_][]const u8{ "-O0", "-O2" }) |level| {
             var c: Case = try .init(triple);
             defer c.deinit();
@@ -1234,10 +1272,102 @@ test "what stands in the way of a target" {
         defer c.deinit();
         try testing.expect(supports(&c.target));
     }
-    inline for (.{ "x86_64-linux-gnux32", "wasm32-wasi-musl", "aarch64_be-linux-musl" }) |triple| {
+    inline for (.{ "wasm32-wasi-musl", "wasm32-freestanding-none", "wasm64-freestanding-none" }) |triple| {
+        var c: Case = try .init(triple);
+        defer c.deinit();
+        try testing.expect(supports(&c.target));
+    }
+    inline for (.{ "x86_64-linux-gnux32", "aarch64_be-linux-musl" }) |triple| {
         var c: Case = try .init(triple);
         defer c.deinit();
         try testing.expect(!supports(&c.target));
+    }
+}
+
+/// Names outside of the module, functions by address, variable arguments, both kinds of `main`.
+const wasm_source =
+    \\typedef __builtin_va_list va_list;
+    \\struct one { double x; };
+    \\struct two { int a, b; };
+    \\__attribute__((import_module("env"), import_name("write"))) int out(int, const char *, long long);
+    \\extern int print(const char *, ...);
+    \\extern void *memcpy(void *, const void *, unsigned long);
+    \\typedef int (*op)(int, int);
+    \\static int plus(int a, int b) { return a + b; }
+    \\static int less(int a, int b) { return a - b; }
+    \\op const ops[] = { plus, less };
+    \\__attribute__((export_name("run"))) int start(int i, int a) { return ops[i & 1](a, 2); }
+    \\struct one half(struct one v) { v.x *= 0.5; return v; }
+    \\struct two turn(struct two v) { return (struct two){ v.b, v.a }; }
+    \\int all(int n, ...) {
+    \\    va_list ap;
+    \\    int s = 0;
+    \\    __builtin_va_start(ap, n);
+    \\    while (n--) s += __builtin_va_arg(ap, int) + (int)__builtin_va_arg(ap, double) + __builtin_va_arg(ap, struct two).b;
+    \\    __builtin_va_end(ap);
+    \\    return s;
+    \\}
+    \\unsigned long more(unsigned long n) { return __builtin_wasm_memory_grow(0, n) + __builtin_wasm_memory_size(0); }
+    \\long double wide(long double a, int n) { return a * n; }
+    \\int asked(int a, int b) { int r; __asm__("local.get %1\\n\\tlocal.get %2\\n\\ti32.add\\n\\tlocal.set %0" : "=r"(r) : "r"(a), "r"(b)); return r; }
+    \\static int count;
+    \\__attribute__((constructor(50))) static void before(void) { count = 1; }
+    \\__attribute__((destructor)) static void after(void) { print("%d", count); }
+    \\int main(int argc, char **argv) { return out(1, argv[0], 5) + print("%d %f %lld", argc, 1.5, 7LL) + print("none"); }
+    \\
+;
+test "C to text: WebAssembly" {
+    for ([_][]const u8{ "-O0", "-O2" }) |level| {
+        var c: Case = try .init("wasm32-wasi-musl");
+        defer c.deinit();
+        const text = try testCompile(&c, wasm_source, .c, &.{ level, "-S" });
+        for ([_][]const u8{
+            "\t.functype start (i32, i32) -> (i32)\n",
+            "\t.functype half (f64) -> (f64)\n",
+            "\t.functype turn (i32, i32) -> ()\n",
+            "\t.functype all (i32, i32) -> (i32)\n",
+            "\t.functype wide (i32, i64, i64, i32) -> ()\n",
+            "\t.functype out (i32, i32, i64) -> (i32)\n",
+            "\t.functype print (i32, i32) -> (i32)\n",
+            "\t.functype __main_argc_argv (i32, i32) -> (i32)\n",
+            "\t.import_module out, \"env\"\n",
+            "\t.import_name out, \"write\"\n",
+            "\t.export_name start, \"run\"\n",
+            "\tcall_indirect ",
+            "\tmemory.grow 0\n",
+            "\tcall __cxa_atexit\n",
+            "\tcall __multf3\n",
+            ".custom_section.target_features",
+        }) |x| if (std.mem.find(u8, text, x) == null) {
+            std.debug.print("{s}\n{s}: not in it: {s}\n", .{ text, level, x });
+            return error.TestUnexpectedResult;
+        };
+        _ = try testCompile(&c, wasm_source, .c, &.{ level, "-c", "-g" });
+        const small = try testCompile(&c, "int main(void) { return 3; }\n", .c, &.{ level, "-S" });
+        try testing.expect(std.mem.find(u8, small, "\t.set __main_void, main\n") != null);
+    }
+}
+test "C for WebAssembly: what is refused, by name" {
+    inline for (.{
+        .{ "typedef int jmp_buf[8]; extern int again(jmp_buf) __attribute__((returns_twice)); extern void g(void); int f(void) { jmp_buf b; int n = 1; if (again(b)) return n; g(); return 0; }\n", "return twice" },
+        .{ "extern int g(int); int f(void) { return ((int (*)(int))g)(1); }\nint h(void) { return __builtin_return_address(1) != 0; }\n", "frame of a caller" },
+        .{ "int f(int a) { int r; __asm__(\"\" : \"=m\"(r) : \"r\"(a)); return r; }\n", "in memory" },
+        .{ "extern int g(); int f(void) { return g(1); }\nint h(void) { return g(1.5); }\n", "with other types" },
+    }) |t| {
+        var c: Case = try .init("wasm32-wasi-musl");
+        defer c.deinit();
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.c", .data = t[0] });
+        const in = try std.fmt.allocPrint(c.arena.allocator(), ".sig-cache/tmp/{s}/a.c", .{&tmp.sub_path});
+        const out = try std.fmt.allocPrint(c.arena.allocator(), ".sig-cache/tmp/{s}/out", .{&tmp.sub_path});
+        var j = c.job(.c, &.{ in, "-std=gnu11", "-O2", "-c", "-o", out });
+        try testing.expectError(error.Failed, compile(&j));
+        var found = false;
+        for (j.messages.items) |m| if (m.kind == .@"error" and std.mem.find(u8, m.text, t[1]) != null) {
+            found = true;
+        };
+        try testing.expect(found);
     }
 }
 
