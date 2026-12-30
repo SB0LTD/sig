@@ -208,6 +208,7 @@ pub fn arm(cpu: *const std.Target.Cpu) Module.Arm {
         .vfp3 = cpu.hasAny(.arm, &.{ .vfp3d16sp, .vfp4d16sp, .fp_armv8d16sp }),
         .fma = cpu.hasAny(.arm, &.{ .vfp4d16sp, .fp_armv8d16sp }),
         .round = cpu.has(.arm, .fp_armv8d16sp),
+        .neon = cpu.has(.arm, .neon),
     };
 }
 pub fn riscv(cpu: *const std.Target.Cpu) Module.RiscV {
@@ -241,6 +242,7 @@ pub fn ppc(cpu: *const std.Target.Cpu) Module.Ppc {
         .part = cpu.hasAny(.powerpc, &.{ .isa_v207_instructions, .partword_atomics }),
         .ldbrx = wide and (v206 or cpu.has(.powerpc, .ldbrx)),
         .p9 = cpu.has(.powerpc, .isa_v30_instructions),
+        .altivec = cpu.has(.powerpc, .altivec),
     };
 }
 pub fn z(cpu: *const std.Target.Cpu) Module.Z {
@@ -1124,6 +1126,34 @@ test "C to an object: all of the language, on every processor" {
             var c: Case = try .init(triple);
             defer c.deinit();
             _ = testCompile(&c, wide_source, .c, args) catch |e| {
+                std.debug.print("{s}: {s}\n", .{ triple, args[0] });
+                return e;
+            };
+        }
+    }
+}
+
+test "C to an object: vectors as arguments and results, on every processor" {
+    const source =
+        \\typedef char v32 __attribute__((vector_size(32)));
+        \\typedef unsigned char v8 __attribute__((vector_size(8)));
+        \\typedef float f2 __attribute__((vector_size(8)));
+        \\typedef long long w32 __attribute__((vector_size(32)));
+        \\typedef double d32 __attribute__((vector_size(32)));
+        \\extern v32 far(v32, int, v32, f2);
+        \\extern v8 near(int, v8, v8);
+        \\v32 pass(v32 a, int n, v32 b, f2 c) { return far(b, n + 1, a, c) + b; }
+        \\v8 little(v8 a, v8 b) { return near(a[1], b, a) + a; }
+        \\w32 longs(w32 a, w32 b) { return a - b; }
+        \\d32 doubles(d32 a, int n) { a[1] += n; return a; }
+        \\v32 (*through)(v32, int, v32, f2) = pass;
+        \\int all(v32 x, f2 y) { return through(x, 3, x, y)[31] + (int)doubles((d32)x, 2)[1]; }
+    ;
+    inline for (all_elf ++ .{ "x86-windows-gnu", "x86_64-windows-gnu" }) |triple| {
+        for ([_][]const []const u8{ &.{ "-O0", "-c" }, &.{ "-O2", "-c", "-fPIC" } }) |args| {
+            var c: Case = try .init(triple);
+            defer c.deinit();
+            _ = testCompile(&c, source, .c, args) catch |e| {
                 std.debug.print("{s}: {s}\n", .{ triple, args[0] });
                 return e;
             };

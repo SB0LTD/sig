@@ -787,6 +787,27 @@ fn isVariable(l: *const Lower, qt: QualType) bool {
 // How types are passed.
 
 pub fn abiType(l: *Lower, qt: QualType) Error!cabi.Type {
+    return l.abiTypeOf(qt, false);
+}
+/// Vectors that come back have other places than those that are passed.
+pub fn abiResult(l: *Lower, qt: QualType) Error!cabi.Type {
+    return l.abiTypeOf(qt, true);
+}
+/// By the same rule as in C++: `more_calls.vector` in @zpm/cxx.
+fn abiVector(l: *Lower, qt: QualType, size: u32, alignment: u32, is_result: bool) Error!cabi.Type {
+    const v = l.vectorOf(qt) orelse return error.Unsupported;
+    const leaf = try l.arena.create([1]cabi.Leaf);
+    return cabi.vector(l.m.abi, .{
+        .size = size,
+        .alignment = alignment,
+        .count = std.math.cast(u32, v.len) orelse 0,
+        .element = @intCast(v.size),
+        .float = v.elem.is(l.comp, .float),
+        .result = is_result,
+        .registers = l.m.arm.neon or l.m.ppc.altivec or l.m.features.avx,
+    }, leaf) catch return l.m.fail(l.g.tok, "not supported yet: vectors of {d} bytes as arguments or results on this processor", .{size});
+}
+fn abiTypeOf(l: *Lower, qt: QualType, is_result: bool) Error!cabi.Type {
     const rep = l.repOf(qt);
     if (rep != .mem) return l.abiRep(rep, qt.sizeofOrNull(l.comp) orelse 0);
     var list: std.ArrayList(cabi.Leaf) = .empty;
@@ -797,9 +818,7 @@ pub fn abiType(l: *Lower, qt: QualType) Error!cabi.Type {
         .has_union = hasUnion(l.comp, qt),
     };
     switch (qt.base(l.comp).type) {
-        .vector => if (!machine.hasVectors(l.m.arch) or (l.m.arch == .x86 and t.size != 16)) {
-            return l.m.fail(l.g.tok, "not supported yet: vectors of {d} bytes as arguments or results on this processor", .{t.size});
-        },
+        .vector => if (l.m.arch != .x86_64 and l.m.arch != .aarch64) return l.abiVector(qt, t.size, t.alignment, is_result),
         .complex => {
             // Integers and floats of 128 bits have rules of their own there.
             if (l.m.arch == .sparc) {
@@ -816,6 +835,7 @@ pub fn abiType(l: *Lower, qt: QualType) Error!cabi.Type {
     if (list.items.len == 0) try list.append(l.arena, .{ .off = 0, .size = @min(t.size, 8), .kind = .int });
     t.leaves = list.items;
     t.single = l.m.arch == .s390x and isSingle(l.comp, qt);
+    if (cabi.vectorStruct(l.m.abi, t)) return l.m.fail(l.g.tok, "not supported yet: a struct of vectors as an argument or result on this processor", .{});
     if (machine.isWasm(l.m.arch)) if (l.onlyScalar(qt)) |q| {
         if (q.is(l.comp, .vector)) return l.m.fail(l.g.tok, "not supported yet: a struct with a vector as an argument or result on this processor", .{});
         t.leaves = (try l.abiRep(l.repOf(q), q.sizeofOrNull(l.comp) orelse 0)).leaves;
@@ -928,7 +948,8 @@ fn leaves(l: *Lower, list: *std.ArrayList(cabi.Leaf), unaligned: *bool, off: u32
             try l.leaves(list, unaligned, off, c, deep);
             try l.leaves(list, unaligned, off + size, c, deep);
         },
-        .vector => try list.append(l.arena, .{ .off = off, .size = @intCast(qt.sizeof(comp)), .kind = .vector, .deep = deep }),
+        // Those of a few bytes travel as an integer.
+        .vector => try list.append(l.arena, .{ .off = off, .size = @intCast(qt.sizeof(comp)), .kind = if (qt.sizeof(comp) <= 4) .int else .vector, .deep = deep }),
         .atomic => |a| try l.leaves(list, unaligned, off, a, deep),
         else => {
             const t = try l.abiRep(l.repOf(qt), qt.sizeofOrNull(comp) orelse 0);
@@ -1021,7 +1042,7 @@ fn parameters(l: *Lower, fn_ty: aro.Type.Func) Error!void {
     // Windows on ARM64: only here does the IR's own count begin at the saved registers.
     const shift: u32 = if (l.abi == .win_arm64 and variadic) 64 else 0;
     const w = l.word();
-    l.ret = s.ret(try l.abiType(l.ret_qt));
+    l.ret = s.ret(try l.abiResult(l.ret_qt));
     if (l.ret.kind == .pointer) {
         l.ret_slot = try l.newSlot(8, 8);
         const p = try l.add(.{ .op = .param, .ty = l.ptr, .aux = l.ret.parts[0].loc });
@@ -1057,11 +1078,12 @@ fn parameters(l: *Lower, fn_ty: aro.Type.Func) Error!void {
                     }
                     const how = l.wordOf(part);
                     const ty = if (how == .plain) partType(part.size, x.kind == .sse) else l.ptr;
-                    // A narrow one is at the end of its word on the stack.
-                    const back = if (l.isBig() and !l.widens() and x.kind == .stack and !part.image and ty.size() < w) w - ty.size() else 0;
+                    // A narrow one is at the end of its word on the stack, and the processors load words.
+                    const narrow = l.isBig() and !l.widens() and x.kind == .stack and !part.image and ty.size() < w;
                     // WebAssembly counts parameters, whatever they are.
-                    const place = if (machine.isWasm(l.m.arch)) Loc.gp(x.n) else shifted(part.loc, shift + back);
-                    var v = try l.add(.{ .op = .param, .ty = ty, .aux = place });
+                    const place = if (machine.isWasm(l.m.arch)) Loc.gp(x.n) else shifted(part.loc, shift);
+                    var v = try l.add(.{ .op = .param, .ty = if (narrow) l.ptr else ty, .aux = place });
+                    if (narrow) v = try l.conv(.trunc, ty, l.ptr, v);
                     if (how == .low) v = try l.binc(.shl, ty, v, 8 * (w - part.size));
                     // A few bytes too many of an odd size stay inside the slot.
                     try l.store(ty, at(try l.slotRef(slot), part.off), v, l.volatile_locals);
@@ -1554,7 +1576,7 @@ fn signature(l: *Lower, fn_ty: aro.Type.Func) Error!Module.Signature {
     const variadic = fn_ty.kind == .variadic;
     var s: cabi.State = .init(l.m.abi, variadic);
     var list: std.ArrayList(Val) = .empty;
-    const r = s.ret(try l.abiType(fn_ty.return_type));
+    const r = s.ret(try l.abiResult(fn_ty.return_type));
     if (r.kind == .pointer) try list.append(l.arena, l.ptrVal());
     for (fn_ty.params) |x| {
         const p = s.arg(try l.abiType(x.qt), true);
@@ -1702,7 +1724,7 @@ fn fit(l: *Lower, name: []const u8, known: *const Module.Signature, own: *Module
 fn callManyFloats(l: *Lower, sym: u32, tgt: V, r: *const cabi.Pass, rt: cabi.Type, args: []const [2]u32, o0: Blob, dst: Ref) Error!Value {
     const size = r.parts[0].size;
     if (l.m.arch.isPpc()) return l.callFloatsPpc(sym, tgt, r, args, o0, dst);
-    if (l.m.arch == .sparc64) return l.callManySparc(sym, tgt, r, rt.size, args, o0, dst);
+    if (l.m.arch == .sparc64 or l.m.arch == .sparc) return l.callManySparc(sym, tgt, r, rt.size, args, o0, dst);
     const wide = l.m.arch == .aarch64;
     var text: std.ArrayList(u8) = .empty;
     var list: std.ArrayList([2]u32) = .empty;
@@ -1720,7 +1742,10 @@ fn callManyFloats(l: *Lower, sym: u32, tgt: V, r: *const cabi.Pass, rt: cabi.Typ
         // Another function gives r4 back; nothing else may be in it.
         o.gp |= 1 << 4;
         try list.append(l.arena, .{ try l.addr(t), Loc.gp(4) });
-        try text.print(l.arena, "\tvstmia r4, {{d0-d{d}}}\n", .{(rt.size + 7) / 8 - 1});
+        if (@as(Loc, @bitCast(r.parts[0].loc)).kind == .gp) {
+            // The elements of a vector.
+            for (r.slice()) |part| try text.print(l.arena, "\t{s} r{d}, [r4, #{d}]\n", .{ if (part.size == 1) "strb" else if (part.size == 2) "strh" else "str", @as(Loc, @bitCast(part.loc)).n, part.off });
+        } else try text.print(l.arena, "\tvstmia r4, {{d0-d{d}}}\n", .{(rt.size + 7) / 8 - 1});
         _ = try l.blob(text.items, list.items, o);
         try l.copy(dst, t, rt.size);
         return .{ .at = dst };
@@ -1746,25 +1771,29 @@ fn callFloatsPpc(l: *Lower, sym: u32, tgt: V, r: *const cabi.Pass, args: []const
     var text: std.ArrayList(u8) = .empty;
     var list: std.ArrayList([2]u32) = .empty;
     try list.appendSlice(l.arena, args);
-    if (sym != none) {
+    const wide = l.word() == 8;
+    if (wide and sym != none) {
         try text.print(l.arena, "\tbl {s}\n\tnop\n", .{l.m.syms.items[sym].text});
     } else {
         // The function may have another table of contents.
-        try list.append(l.arena, .{ tgt, Loc.gp(12) });
-        try text.appendSlice(l.arena, "\tstd 2, 24(1)\n\tmtctr 12\n\tbctrl\n\tld 2, 24(1)\n");
+        const p = if (sym != none) try l.add(.{ .op = .sym, .ty = l.ptr, .aux = sym }) else tgt;
+        try list.append(l.arena, .{ p, Loc.gp(12) });
+        try text.appendSlice(l.arena, if (wide) "\tstd 2, 24(1)\n\tmtctr 12\n\tbctrl\n\tld 2, 24(1)\n" else "\tmtctr 12\n\tbctrl\n");
     }
     // Another function gives r28 back; nothing else may be in it.
     o.gp |= 1 << 28;
     try list.append(l.arena, .{ try l.addr(dst), Loc.gp(28) });
     for (r.slice()) |part| {
         const loc: Loc = @bitCast(part.loc);
-        try text.print(l.arena, "\t{s} {d}, {d}(28)\n", .{ if (part.size == 4) "stfs" else "stfd", loc.n, part.off });
+        if (loc.kind == .gp and part.size == 8) {
+            try text.print(l.arena, "\tstw {d}, {d}(28)\n\tstw {d}, {d}(28)\n", .{ loc.n, part.off, loc.n + 1, part.off + 4 });
+        } else try text.print(l.arena, "\t{s} {d}, {d}(28)\n", .{ if (loc.kind == .gp) @as([]const u8, if (part.size == 1) "stb" else if (part.size == 2) "sth" else "stw") else if (part.size == 4) "stfs" else "stfd", loc.n, part.off });
     }
     _ = try l.blob(text.items, list.items, o);
     return .{ .at = dst };
 }
 
-/// Up to four words of a struct, and floats besides.
+/// Up to four words of a struct, and floats besides, or the elements of a vector.
 fn callManySparc(l: *Lower, sym: u32, tgt: V, r: *const cabi.Pass, size: u32, args: []const [2]u32, o0: Blob, dst: Ref) Error!Value {
     var o = o0;
     var text: std.ArrayList(u8) = .empty;
@@ -1783,8 +1812,12 @@ fn callManySparc(l: *Lower, sym: u32, tgt: V, r: *const cabi.Pass, size: u32, ar
     try list.append(l.arena, .{ try l.addr(t), Loc.gp(23) });
     for (r.slice()) |part| {
         const loc: Loc = @bitCast(part.loc);
-        if (loc.kind == .gp) {
-            try text.print(l.arena, "\tstx %{s}, [%l7+{d}]\n", .{ z_text.sparcName(loc.n), part.off });
+        if (loc.kind == .gp and part.size == 8 and l.word() == 4) {
+            try text.print(l.arena, "\tst %{s}, [%l7+{d}]\n\tst %{s}, [%l7+{d}]\n", .{ z_text.sparcName(loc.n), part.off, z_text.sparcName(loc.n + 1), part.off + 4 });
+        } else if (loc.kind == .gp) {
+            // An element is the lower end of its register.
+            const store_: []const u8 = if (part.image or part.size == 8) "stx" else if (part.size == 1) "stb" else if (part.size == 2) "sth" else "st";
+            try text.print(l.arena, "\t{s} %{s}, [%l7+{d}]\n", .{ store_, z_text.sparcName(loc.n), part.off });
         } else if (part.size == 8) {
             try text.print(l.arena, "\tstd %f{d}, [%l7+{d}]\n", .{ 2 * loc.n, part.off });
         } else {
@@ -1881,7 +1914,7 @@ fn callExpr(l: *Lower, node: Node.Index, c: Node.Call, into: ?Ref) Error!Value {
     const noreturn_ = if (g) |x| x.noreturn_ else false;
     // Without parameters in its declaration a function may be variadic: there the caller says how
     // many vector registers are in use, or on PowerPC whether any, or has room for its words. Elsewhere it is called as what it most likely is.
-    return l.call(target, abi, if (l.m.arch == .x86_64 or l.m.arch.isPpc()) fn_ty.kind != .normal else fn_ty.kind == .variadic, l.repOf(c.qt), try l.abiType(c.qt), args, noreturn_, into);
+    return l.call(target, abi, if (l.m.arch == .x86_64 or l.m.arch.isPpc()) fn_ty.kind != .normal else fn_ty.kind == .variadic, l.repOf(c.qt), try l.abiResult(c.qt), args, noreturn_, into);
 }
 
 // Constants.
@@ -3403,7 +3436,7 @@ fn clean(l: *Lower, c: Cleanup) Error!void {
             const p = try l.addr(try l.localRef(l.locals.get(x.variable).?));
             const args = [_]Arg{.{ .x = .{ .v = p }, .qt = null, .t = try l.abiRep(l.ptrRep(), 0) }};
             const sym = try l.m.calleeOf(g);
-            _ = try l.call(.{ .sym = sym }, try abiOf(l.m, fn_ty, g.tok), false, l.repOf(fn_ty.return_type), try l.abiType(fn_ty.return_type), &args, false, null);
+            _ = try l.call(.{ .sym = sym }, try abiOf(l.m, fn_ty, g.tok), false, l.repOf(fn_ty.return_type), try l.abiResult(fn_ty.return_type), &args, false, null);
         },
     }
 }

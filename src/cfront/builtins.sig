@@ -81,7 +81,7 @@ fn external(l: *Lower, name: []const u8, to: []const u8, x: Node.BuiltinCall, co
         const qt = n.qt(l.tree);
         a.* = .{ .x = try l.expr(n), .qt = qt, .t = try l.abiType(qt), .named = i < fn_ty.params.len };
     }
-    return l.call(.{ .sym = try l.m.library(to) }, l.m.abi, fn_ty.kind == .variadic, l.repOf(x.qt), try l.abiType(x.qt), args, false, null);
+    return l.call(.{ .sym = try l.m.library(to) }, l.m.abi, fn_ty.kind == .variadic, l.repOf(x.qt), try l.abiResult(x.qt), args, false, null);
 }
 
 /// With the size of the object behind the other arguments: the function without the check where the
@@ -802,6 +802,7 @@ fn vaStart(l: *Lower, node: Node.Index, list: Node.Index) Error!void {
 
 fn vaArg(l: *Lower, node: Node.Index, list: Node.Index, qt: QualType) Error!Value {
     const t = try l.abiType(qt);
+    if (!cabi.vectorInRow(l.m.abi, t)) return l.no(node, "va_arg for a vector of this kind on this processor");
     const p = try listOf(l, list);
     if (t.size == 0) return if (l.repOf(qt) == .none) .none else .{ .at = try l.temp(1, 1) };
     const abi = l.m.abi;

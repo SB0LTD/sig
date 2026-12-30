@@ -65,6 +65,8 @@ pub const Arm = struct {
     fma: bool = false,
     round: bool = false,
     blx: bool = true,
+    /// Nothing is made for it, but vectors travel in its registers.
+    neon: bool = false,
 };
 /// What a RISC-V processor has.
 pub const RiscV = struct { m: bool = true, a: bool = true, f: bool = true, d: bool = true, zba: bool = false, zbb: bool = false, zbs: bool = false };
@@ -126,6 +128,8 @@ pub const Ppc = struct {
     part: bool = false,
     ldbrx: bool = false,
     p9: bool = false,
+    /// As `Arm.neon`.
+    altivec: bool = false,
 };
 
 /// What `aux` of a symbol or of a call names.
