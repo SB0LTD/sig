@@ -9,11 +9,31 @@ if [[ "${1:-}" == run && $# == 2 ]]; then
   cd "$2"
   chmod +x ./*-Debug ./*-ReleaseFast # artifacts of GitHub lose this
   status=0 count=0
+  # Where a program crashed. The system writes its report a moment later.
+  crash() {
+    local report="" i
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+      report="$(ls -t "$HOME/Library/Logs/DiagnosticReports/$1"-*.ips 2>/dev/null | head -1 || true)"
+      [[ -z $report ]] || break
+      sleep 1
+    done
+    [[ -n $report ]] || { echo "no crash report"; return 0; }
+    python3 - "$report" <<'END' || true
+import json, sys
+text = open(sys.argv[1]).read()
+r = json.loads(text[text.index("\n") + 1:])
+print(r.get("exception"), r.get("vmRegionInfo", ""))
+images = r["usedImages"]
+for f in r["threads"][r.get("faultingThread", 0)]["frames"][:20]:
+    print("  ", images[f["imageIndex"]].get("name"), hex(f["imageOffset"]), f.get("symbol", ""))
+END
+  }
   one() {
     local code=0
     "$@" >"$1.log" 2>&1 || code=$?
     echo "== $*: exit $code"
     [[ $code == 0 ]] || { tail -c 1500 "$1.log"; status=1; }
+    [[ $code -lt 128 ]] || crash "$(basename "$1")"
     count=$((count + 1))
   }
   for mode in Debug ReleaseFast; do

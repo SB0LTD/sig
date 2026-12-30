@@ -51,17 +51,24 @@ fn inThread(ok: *bool) void {
 const unwinder = struct {
     const Context = opaque {};
     extern "c" fn _Unwind_Backtrace(callback: *const fn (*Context, ?*anyopaque) callconv(.c) c_int, argument: ?*anyopaque) c_int;
-    extern "c" fn _Unwind_GetRegionStart(context: *Context) usize;
+    extern "c" fn _Unwind_GetIP(context: *Context) usize;
 
     const Found = struct { level: [depth]bool = @splat(false), main: bool = false, count: u32 = 0 };
     const depth = 3;
+    const max_function_size = 0x2000;
 
     fn visit(context: *Context, argument: ?*anyopaque) callconv(.c) c_int {
         const found: *Found = @ptrCast(@alignCast(argument.?));
-        const start = _Unwind_GetRegionStart(context);
-        for (&found.level, levels) |*level, function| {
-            if (start == @intFromPtr(function)) level.* = true;
+        // Not `_Unwind_GetRegionStart`: neighbors that unwind alike share one entry of `__unwind_info`.
+        // The address belongs to the last of these functions that starts before it.
+        const address = _Unwind_GetIP(context);
+        var nearest: ?usize = null;
+        for (levels, 0..) |function, i| {
+            const start = @intFromPtr(function);
+            if (start >= address or address - start > max_function_size) continue;
+            if (nearest == null or start > @intFromPtr(levels[nearest.?])) nearest = i;
         }
+        if (nearest) |i| found.level[i] = true;
         found.count += 1;
         return 0;
     }
