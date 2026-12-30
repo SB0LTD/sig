@@ -178,6 +178,10 @@ plt: std.array_hash_map.Auto(Symbol.Global.Index, void),
 plt_first_reloc: Reloc.Index,
 /// The `.eh_frame_hdr` section contains zero or more symbol relocations starting at this index.
 eh_frame_hdr_first_reloc: Reloc.Index,
+/// ARM: whether `.ARM.exidx` and `.ARM.extab` are kept, see `finishArmUnwind`.
+arm_unwinds: bool,
+/// The program header for the former.
+arm_exidx_phndx: u32,
 
 needed: std.array_hash_map.Auto(Section.Merge.Entry.Ref(.dynstr), void),
 inputs: std.ArrayList(Input),
@@ -6832,6 +6836,8 @@ fn create(
         .plt = .empty,
         .plt_first_reloc = .none,
         .eh_frame_hdr_first_reloc = .none,
+        .arm_unwinds = false,
+        .arm_exidx_phndx = 0,
         .needed = .empty,
         .inputs = .empty,
         .input_pending_index = 0,
@@ -6989,7 +6995,9 @@ fn initHeaders(
     // AVR has none either: `finalizeAvr` makes the program.
     const emit_got_plt = @"type" != .REL and machine != .BPF and machine != .AVR;
     const have_arm_attributes = @"type" == .REL and machine == .ARM and arm_attributes.have;
-    const have_eh_frame = machine.debugArch() != null and comp.config.any_unwind_tables;
+    // LoongArch: only the tables of its input files, Sig writes none for its own functions yet.
+    const have_eh_frame = (machine.debugArch() != null or machine == .LOONGARCH) and comp.config.any_unwind_tables;
+    elf.arm_unwinds = @"type" != .REL and armUnwinds(comp);
     const have_self_hosted_debug_info = machine.debugArch() != null and switch (comp.config.debug_format) {
         .strip => false,
         .dwarf => comp.zcu != null and !comp.config.use_llvm,
@@ -7084,6 +7092,7 @@ fn initHeaders(
         relro: u32,
         gnu_eh_frame: u32,
         gnu_stack: u32,
+        arm_exidx: u32,
     }, const phnum: u32 = ph: {
         switch (@"type") {
             .REL => break :ph .{ undefined, 0 },
@@ -7140,6 +7149,10 @@ fn initHeaders(
                     defer phnum += 1;
                     break :phndx phnum;
                 },
+                .arm_exidx = if (elf.arm_unwinds) phndx: {
+                    defer phnum += 1;
+                    break :phndx phnum;
+                } else undefined,
             },
             // (I don't actually want the trailing comma below, but a `zig fmt` bug forces it.)
             phnum,
@@ -7157,7 +7170,7 @@ fn initHeaders(
         @as(usize, if (is_archive) 3 else 0) + // .archive, .archive_header, .archive_elf_member_header
         3 + // `.elf`, `.ehdr`, and `.shdr` nodes
         (shnum - 1 - nobits_shnum) + // -1 because the SHN_UNDEF shdr does not have a `.section` node
-        (phnum -| 1) + // -1 because the GNU_STACK phdr does not have a `.segment` node
+        (phnum -| 1 -| @intFromBool(elf.arm_unwinds)) + // the phdrs GNU_STACK and ARM_EXIDX do not have a `.segment` node
         expected_merge_sections_len +
         @intFromBool(have_eh_frame and @"type" != .REL); // eh_frame_footer
 
@@ -7311,6 +7324,10 @@ fn initHeaders(
         }
 
         elf.phdrs[phndx.gnu_stack] = .none;
+        if (elf.arm_unwinds) {
+            elf.phdrs[phndx.arm_exidx] = .none;
+            elf.arm_exidx_phndx = phndx.arm_exidx;
+        }
     } else {
         elf.ni.rodata = elf.ni.elf;
         elf.ni.text = elf.ni.elf;
@@ -7547,6 +7564,18 @@ fn initHeaders(
                     .memsz = @intCast(elf.options.stack_size orelse 0),
                     .flags = .{ .R = true, .W = true },
                     .@"align" = 1,
+                };
+
+                // `finishArmUnwind` fills it in.
+                if (elf.arm_unwinds) phdr[phndx.arm_exidx] = .{
+                    .type = .NULL,
+                    .offset = 0,
+                    .vaddr = 0,
+                    .paddr = 0,
+                    .filesz = 0,
+                    .memsz = 0,
+                    .flags = .{ .R = true },
+                    .@"align" = 4,
                 };
 
                 if (target_endian != std.lang.Endian.native) {
@@ -9559,6 +9588,8 @@ fn mapInputSection(elf: *Elf, opts: struct {
                     if (std.mem.startsWith(u8, opts.name, ".data.")) break :name ".data";
                     if (std.mem.startsWith(u8, opts.name, ".tdata.")) break :name ".tdata";
                     if (std.mem.startsWith(u8, opts.name, ".gcc_except_table.")) break :name ".gcc_except_table";
+                    if (std.mem.startsWith(u8, opts.name, ".ARM.exidx.")) break :name ".ARM.exidx";
+                    if (std.mem.startsWith(u8, opts.name, ".ARM.extab.")) break :name ".ARM.extab";
                     if (std.mem.eql(u8, opts.name, ".bss")) break :name ".bss";
                     if (std.mem.startsWith(u8, opts.name, ".bss.")) break :name ".bss";
                     if (std.mem.eql(u8, opts.name, ".tbss")) break :name ".tbss";
@@ -10242,10 +10273,21 @@ fn loadObject(
                     if (section.shdr.name >= shstrtab.len) continue;
                     const name = std.mem.sliceTo(shstrtab[section.shdr.name..], 0);
 
-                    // The unwinder's index, and what the object needs of the processor. Nothing
-                    // here unwinds with the former (`SHT.X86_64_UNWIND` has the same number).
-                    if (elf.ehdrMachine() == .ARM and (section.shdr.type == std.elf.SHT.ARM_EXIDX or
-                        section.shdr.type == std.elf.SHT.ARM_ATTRIBUTES or std.mem.startsWith(u8, name, ".ARM.extab"))) continue;
+                    // The unwinder's index, and what the object needs of the processor
+                    // (`SHT.X86_64_UNWIND` has the same number as the former).
+                    if (elf.ehdrMachine() == .ARM) {
+                        if (section.shdr.type == std.elf.SHT.ARM_ATTRIBUTES) continue;
+                        const index = section.shdr.type == std.elf.SHT.ARM_EXIDX;
+                        if (index or std.mem.startsWith(u8, name, ".ARM.extab")) {
+                            if (!elf.arm_unwinds) continue;
+                            if (index) {
+                                section.shdr.type = .PROGBITS;
+                                section.shdr.flags.shf.LINK_ORDER = false;
+                                // Keeps its pairs of words in step where there is room between two of them.
+                                section.shdr.addralign = 8;
+                            }
+                        }
+                    }
                     if (elf.ehdrMachine() == .MIPS) switch (section.shdr.type) {
                         .MIPS_REGINFO, .MIPS_OPTIONS, .MIPS_ABIFLAGS => continue,
                         .MIPS_DWARF => section.shdr.type = .PROGBITS,
@@ -11902,7 +11944,7 @@ fn prelinkInner(elf: *Elf) Error!void {
         }
         switch (elf.shndx.eh_frame) {
             .UNDEF => {},
-            else => |eh_frame_shndx| {
+            else => |eh_frame_shndx| if (elf.ehdrMachine().debugArch() != null) {
                 const eh_frame_ni = eh_frame_shndx.node(elf);
                 elf.dwarf.frame.eh_cie_ni = .wrap(elf.addNodeAssumeCapacity(
                     try eh_frame_ni.addHeaderChildAfter(gpa, &elf.mf, after: {
@@ -14323,6 +14365,7 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
         );
     }
 
+    if (elf.arm_unwinds) try elf.finishArmUnwind();
     if (elf.outputsRel()) elf.finishRel();
     if (elf.ehdrMachine() == .MIPS and elf.identClass() == .@"64" and elf.targetEndian() == .little) elf.finishMipsInfo();
     elf.flushDynamic();
@@ -17539,6 +17582,37 @@ fn finishMipsInfo(elf: *Elf) void {
             std.mem.writeInt(u64, info, link.mips.swapInfo(std.mem.readInt(u64, info, .little)), .little);
         }
     }
+}
+/// ARM: whether the program can unwind its stack, and so gets the tables for it. An incremental
+/// link moves functions after the tables are sorted, so there are none then.
+fn armUnwinds(comp: *const Compilation) bool {
+    const arch = comp.getTarget().cpu.arch;
+    if (!arch.isArm() or arch.endian() == .big or comp.config.incremental) return false;
+    return comp.config.any_unwind_tables or comp.config.link_libunwind or comp.config.link_libcpp;
+}
+/// ARM: the unwinder searches `.ARM.exidx` by halves, and finds it through a segment. It is called
+/// once, when all addresses are final. What is empty between two input sections becomes entries for
+/// addresses before all code.
+fn finishArmUnwind(elf: *Elf) Error!void {
+    const shndx: Section.Index = for (1..1 + elf.shdrs.items.len) |i| {
+        const shndx: Section.Index = @fromBackingInt(@intCast(i));
+        if (std.mem.eql(u8, shndx.name(elf).slice(elf), ".ARM.exidx")) break shndx;
+    } else return;
+    const shdr = elf.shdrPtr(shndx).@"32";
+    const size = elf.targetLoad(&shdr.size) / 8 * 8;
+    if (size == 0) return;
+    const addr = elf.targetLoad(&shdr.addr);
+    try @import("Elf/arm.sig").sortUnwindTable(elf.base.comp.gpa, shndx.node(elf).slice(&elf.mf)[0..size], addr);
+    elf.targetStore(&shdr.size, size);
+    elf.targetStore(&shdr.type, std.elf.SHT.ARM_EXIDX);
+    elf.targetStore(&shdr.link, @backingInt(Section.Index.text));
+    const phdr = &elf.phdrSlice().@"32"[elf.arm_exidx_phndx];
+    elf.targetStore(&phdr.type, @import("Elf/segments.sig").PT_ARM_EXIDX);
+    elf.targetStore(&phdr.offset, elf.targetLoad(&shdr.offset));
+    elf.targetStore(&phdr.vaddr, addr);
+    elf.targetStore(&phdr.paddr, addr);
+    elf.targetStore(&phdr.filesz, size);
+    elf.targetStore(&phdr.memsz, size);
 }
 /// Whether the address is in the contents of the section (of an image, not of an object file).
 fn i386SectionHolds(elf: *const Elf, shndx: Section.Index, addr: u32) bool {
