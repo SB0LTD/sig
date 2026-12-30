@@ -62,6 +62,10 @@ const Item = struct {
     value: V = ir.none,
     imm: ?Operand.Value = null,
     x87: ?Lower.Ref = null,
+    /// 128 bits in two float registers of s390x: `reg` and the second one after it.
+    pair: bool = false,
+    /// Memory that no register has the address of: so far above the stack pointer.
+    pushed: ?u32 = null,
 };
 
 const x86_gp = [_][]const u8{ "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15" };
@@ -176,6 +180,11 @@ fn named(l: *Lower, name0: []const u8) ?Named {
     while (name.len != 0 and (name[0] == '%' or name[0] == '#')) name = name[1..];
     for ([_][]const u8{ "memory", "cc", "flags", "dirflag", "fpsr", "fpcr", "mxcsr", "redzone", "vl", "vtype", "vxsat", "fflags", "frm", "fcsr" }) |x| if (eql(u8, name, x)) return .nothing;
     if (l.m.arch != .x86_64 and l.m.arch != .aarch64) {
+        // Nothing lives in the vector registers of RISC-V.
+        if (l.m.arch == .riscv64 or l.m.arch == .riscv32) {
+            if (eql(u8, name, "vxrm") or eql(u8, name, "vcsr")) return .nothing;
+            if (name.len > 1 and name[0] == 'v') if (std.fmt.parseInt(u32, name[1..], 10)) |n| return if (n < 32) .nothing else null else |_| {};
+        }
         if (l.m.arch == .loongarch64 and std.mem.startsWith(u8, name, "$fcc")) return .nothing;
         if (l.m.arch.isMips()) {
             if (name.len > 0 and name[0] == '$') {
@@ -622,6 +631,17 @@ pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
         // Floats go where they are at home if there is a choice.
         const vec = it.want.sse != 0 and (it.want.gp == 0 or rep == .flt);
         if ((!vec and it.size > @as(u32, if (m.arch == .avr) 8 else machine.word(m.arch))) or it.size > @as(u32, if (machine.hasVectors(m.arch)) 16 else 8)) {
+            if (m.arch == .s390x and it.size == 16 and it.want.sse != 0) {
+                const taken = s.in[1] | s.out[1] | s.clobber[1];
+                it.reg = for ([_]u32{ 0, 4, 5, 8, 9, 12, 13 }) |n| {
+                    if (taken & (@as(u32, 5) << @intCast(n)) == 0) break Loc.sse(n);
+                } else return l.no(it.node, "asm with more operands than registers");
+                it.pair = true;
+                const own = @as(u32, 5) << @intCast(@as(Loc, @bitCast(it.reg.?)).n);
+                if (it.out) s.out[1] |= own;
+                if (!it.out or it.want.both) s.in[1] |= own;
+                continue;
+            }
             if (!it.want.mem) return l.no(it.node, "an operand of more than one register");
             it.mem = true;
             continue;
@@ -645,6 +665,7 @@ pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
     var after: std.ArrayList(u8) = .empty;
     var pushed: [2]?Lower.Ref = .{ null, null };
     var left: u32 = 0;
+    var above: u32 = 0;
     for (items) |*it| {
         if (it.imm != null) continue;
         if (it.mem) {
@@ -654,7 +675,14 @@ pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
                 break :blk try l.inMemory(it.qt, try l.expr(it.node));
             };
             // On AVR only two pairs are addresses.
-            const loc = (if (m.arch == .avr) s.pickSpan(0x4400_0000, 2) else s.pick(.{ general(l), 0 })) orelse return l.no(it.node, "asm with more operands than registers");
+            const loc = (if (m.arch == .avr) s.pickSpan(0x4400_0000, 2) else s.pick(.{ general(l), 0 })) orelse {
+                // A system call of 6 arguments has a value in every register of the 386.
+                if (m.arch != .x86 or it.out or it.size != 4) return l.no(it.node, "asm with more operands than registers");
+                it.pushed = above;
+                try args.append(l.arena, .{ try l.load(.i32, r, false), Loc.stack(above) });
+                above += 4;
+                continue;
+            };
             s.in[0] |= State.span(m.arch, loc, l.word());
             it.reg = loc;
             try args.append(l.arena, .{ try l.addr(r), loc });
@@ -683,6 +711,21 @@ pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
         }
         if (it.out and !it.want.both) continue;
         const v = if (it.out) try l.get(it.lval) else try l.expr(it.node);
+        if (it.pair or (it.want.tied != null and items[it.want.tied.?].pair)) {
+            if (it.size != 16) return l.no(it.node, "this constraint");
+            if (it.want.tied) |t| {
+                it.pair = true;
+                it.reg = items[t].reg;
+            }
+            const n = @as(Loc, @bitCast(it.reg.?)).n;
+            s.in[1] |= @as(u32, 5) << @intCast(n);
+            const from = s.pick(.{ general(l), 0 }) orelse return l.no(it.node, "asm with more operands than registers");
+            s.in[0] |= State.bit(from);
+            try args.append(l.arena, .{ try l.addr(try l.inMemory(it.qt, v)), from });
+            const name = try regName(l, from);
+            try before.print(l.arena, "\tld %f{d}, 0(%{s})\n\tld %f{d}, 8(%{s})\n", .{ n, name, n + 2, name });
+            continue;
+        }
         const loc = if (it.want.tied) |t| blk: {
             const to = &items[t];
             if (to.mem) {
@@ -716,7 +759,7 @@ pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
     };
 
     // What comes out: two in registers the code generator knows, the others through memory.
-    var o: Lower.Blob = .{ .gp = s.clobber[0] | s.out[0], .sse = s.clobber[1] | s.out[1] };
+    var o: Lower.Blob = .{ .gp = s.clobber[0] | s.out[0], .sse = s.clobber[1] | s.out[1], .stack = std.mem.alignForward(u32, above, 16) };
     var nret: usize = 0;
     const outs = items[0..a.outputs.len];
     const kept = try l.arena.alloc(?Lower.Ref, outs.len);
@@ -734,7 +777,7 @@ pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
         const loc = it.reg.?;
         const vec = State.index(loc) == 1;
         const ty = regType(it.size, vec);
-        if (nret < 2 and !it.want.wide and !passing(l, loc)) {
+        if (nret < 2 and !it.want.wide and !it.pair and !passing(l, loc)) {
             o.ret[nret] = .{ .ty = ty, .loc = loc };
             nret += 1;
             continue;
@@ -744,7 +787,8 @@ pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
         const t = try l.temp(16, 16);
         k.* = t;
         try args.append(l.arena, .{ try l.addr(t), p });
-        try after.appendSlice(l.arena, try storeText(l, loc, it.size, p, 0));
+        try after.appendSlice(l.arena, try storeText(l, loc, if (it.pair) 8 else it.size, p, 0));
+        if (it.pair) try after.appendSlice(l.arena, try storeText(l, Loc.sse(@as(Loc, @bitCast(loc)).n + 2), 8, p, 8));
         if (it.want.wide) try after.appendSlice(l.arena, try storeText(l, Loc.gp(2), 4, p, 4));
     }
 
@@ -752,7 +796,7 @@ pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
     for (ops, items) |*to, *it| {
         const st = if (it.want.tied) |t| items[t].want.st else it.want.st;
         to.* = .{ .name = it.name, .size = @intCast(@min(it.size, 16)), .value = if (it.imm) |x| x else if (it.mem)
-            .{ .mem = .{ .base = try regName(l, it.reg.?) } }
+            .{ .mem = if (it.pushed) |off| .{ .base = "esp", .disp = off } else .{ .base = try regName(l, it.reg.?) } }
         else if (st) |n|
             .{ .reg = if (n == 0) "st" else "st(1)" }
         else
@@ -788,7 +832,7 @@ pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
             _ = try l.set(it.lval, try l.convert(.{ .at = t }, .x87, l.repOf(it.qt)));
             continue;
         }
-        if (it.want.wide) {
+        if (it.want.wide or it.pair) {
             _ = try l.set(it.lval, try l.read(it.qt, k.?));
             continue;
         }
