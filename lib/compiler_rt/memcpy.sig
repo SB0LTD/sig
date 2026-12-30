@@ -6,7 +6,7 @@ const builtin = @import("builtin");
 
 comptime {
     if (builtin.object_format != .c) {
-        symbol(if (builtin.mode == .small or builtin.zig_backend == .stage2_aarch64) &memcpySmall else &memcpyFast, "memcpy");
+        symbol(if (builtin.mode == .small) &memcpySmall else &memcpyFast, "memcpy");
     }
 }
 

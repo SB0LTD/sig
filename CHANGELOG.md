@@ -13,11 +13,28 @@ Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both
   values in registers, repeated work removed, loops over arrays on vectors. LLVM
   stays the default. `SIG_OPTIMIZER=off` in the environment turns it off. It also
   covers atomics, integers up to 128 bits and thread-local variables.
+- Programs for ARM64 Linux, Windows and macOS build without LLVM and LLD (`-fno-llvm -fno-lld`),
+  with threads and thread-local variables. Before, this backend made programs only for SB0.
+- ARM64 programs built without LLVM copy and compare memory in blocks, no longer byte by byte.
 
 ### Fixed
 - On Windows the compiler could stop with `INVALID_PARAMETER`, about once in 1000
   compilations, when several ran at once. Windows returns it for a valid call that opens
   a cache file. `std.Io` now repeats the call.
+- Windows programs could crash on processors without AVX when built with `-fno-lld`: object files did not
+  say how their constants must be aligned, and the linker took 1 byte.
+- With `-fno-lld`, `-femit-bin=DIR/program.exe` failed for Windows: the import library's path had `DIR` twice.
+- Current macOS versions did not start programs built without LLVM ("vm address out of order"): the
+  linker listed the segments in another order than their addresses.
+- Without LLVM and LLD on macOS, a variable that only holds a pointer to another one started as null, and
+  variables aligned to more than 16 bytes could miss their alignment.
+- With `-fno-lld`, large Windows programs could reserve so much address space that Windows refused to
+  start them.
+- With `-fno-lld`, thread local variables of Windows programs could miss their alignment, and every
+  thread got a block of 64 KB for them. The block has the size and alignment they need now.
+- The aarch64 backend read a field of an extern variable from the wrong address.
+- The aarch64 backend passed a struct that starts with an integer and goes on with floats, such as
+  `{ i64, f64 }`, in the wrong registers. C functions got wrong values.
 - Byte swaps of odd-sized integers used a shift amount of the wrong type inside the
   compiler, which a compiler built with checks rejected.
 - The aarch64 backend (SB0) accepts asm inputs that share an output's register
@@ -39,6 +56,8 @@ Sig follows [Semantic Versioning](https://semver.org/). Release tags encode both
 - ARM64 without LLVM, wrong results: shifts of 65 to 128 bit integers, `@abs` of them
   and `@errorName` could give both halves of the result the same register when registers
   ran out, and `@mod` of `f80` and `f128` with operands of different signs was wrong.
+- ARM64 without LLVM, programs with debug information: a struct of floats passed as an argument, such as
+  `{ f64, f64 }`, had wrong values after the first.
 - ARM64 without LLVM, compiler crashes and refusals: checked addition of integers above
   128 bits, `f128` in an array argument, tuples of one 16-byte union, comparing optional
   errors and `?void`, `switch` on a pointer or on the smallest `i64`, unions without

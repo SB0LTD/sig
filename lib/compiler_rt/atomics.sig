@@ -534,7 +534,7 @@ fn __atomic_fetch_umin_16(ptr: *u128, val: u128, model: i32) callconv(.c) u128 {
     return fetch_op_N(u128, .Min, ptr, val, model);
 }
 
-// 16-byte atomics of the native aarch64-sb0 backend, which calls compiler_rt for every 128-bit atomic
+// 16-byte atomics of the native aarch64 backend, which calls compiler_rt for every 128-bit atomic
 // (the `_16` functions above, behind the address-hashed spinlocks) and needs three more: signed
 // maximum and minimum, and a compare-exchange that writes Sig's `?u128` result (null on success,
 // the value found otherwise) instead of returning a C status.
@@ -553,7 +553,7 @@ fn __sb0_atomic_cmpxchg_16(ptr: *u128, result: ?*?u128, expected: u128, desired:
 }
 
 comptime {
-    if (supports_atomic_ops and builtin.object_format != .c and builtin.os.tag == .sb0) {
+    if (supports_atomic_ops and builtin.sig_backend == .stage2_aarch64) {
         symbol(&__sb0_atomic_fetch_max_16, "__sb0_atomic_fetch_max_16");
         symbol(&__sb0_atomic_fetch_min_16, "__sb0_atomic_fetch_min_16");
         symbol(&__sb0_atomic_cmpxchg_16, "__sb0_atomic_cmpxchg_16");

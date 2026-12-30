@@ -13,6 +13,7 @@ const Type = @import("../../Type.sig");
 const link = @import("../../link.sig");
 const Mir = @import("Mir.sig");
 const Select = @import("Select.sig");
+const isIndirect = @import("../aarch64.sig").isIndirect;
 const Instruction = @import("encoding.sig").Instruction;
 
 const ir = opt.ir;
@@ -165,7 +166,7 @@ const Job = struct {
         defer gpa.free(each);
         for (each, b.syms[0..b.nsym]) |*n, x| n.* = switch (x) {
             .tls => 3,
-            .nav => |nav| if (external(zcu, nav)) 3 else 2,
+            .nav => |nav| if (isIndirect(cx.target, &zcu.intern_pool, nav)) 3 else 2,
             else => 2,
         };
         front.why = "ARM64";
@@ -177,16 +178,13 @@ const Job = struct {
         try arm64.generate(&f, &s, .{
             .lse = cx.target.cpu.has(.aarch64, .lse),
             .frame = !cx.mod.strip or !cx.mod.omit_frame_pointer,
+            .probe = cx.target.os.tag == .windows,
         }, &sink);
         front.why = "a far jump";
         try sink.finish();
         j.out.* = try finish(cx, &sink, b.syms[0..b.nsym]);
     }
 };
-
-fn external(zcu: *Zcu, nav: InternPool.Nav.Index) bool {
-    return zcu.intern_pool.getNav(nav).getExtern(&zcu.intern_pool) != null;
-}
 
 /// `Mir` keeps the instructions of the body from the last to the first.
 fn finish(cx: *const front.Ctx, p: *arm64.Words, syms: []const front.Sym) Error!Mir {
@@ -235,7 +233,7 @@ fn finish(cx: *const front.Ctx, p: *arm64.Words, syms: []const front.Sym) Error!
         } else {
             w[0] = 0x9000_0000 | d; // adrp
             w[1] = 0x9100_0000 | (d << 5) | d;
-            if (sym == .nav and external(cx.pt.zcu, sym.nav)) {
+            if (sym == .nav and isIndirect(cx.target, &cx.pt.zcu.intern_pool, sym.nav)) {
                 w[1] = 0xf940_0000 | (d << 5) | d; // ldr d, [d]
                 if (off < 0 or off > 4095) return no("offset from a symbol");
                 if (off != 0) w[2] = arm64.as.encode(.{ .op = .add_imm, .d = r.m.d, .a = r.m.d, .imm = off }, 0) catch return no("offset from a symbol");

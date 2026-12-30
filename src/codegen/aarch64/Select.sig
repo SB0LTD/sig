@@ -514,6 +514,7 @@ pub fn analyze(isel: *Select, air_body: []const Air.Inst.Index) !void {
 
             try isel.analyzeUse(air_call.callee);
             var param_it: CallAbiIterator = .init;
+            if (func_info.is_var_args and isel.target.os.tag == .windows) param_it.windows_var_args = .caller;
             for (args, 0..) |arg, arg_index| {
                 const restore_values_len = isel.values.items.len;
                 defer isel.values.shrinkRetainingCapacity(restore_values_len);
@@ -1166,6 +1167,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         try call.finishReturn(isel);
 
                         try call.prepareCallee(isel);
+                        try call.softFloatReturn(isel, bits);
                         try isel.global_relocs.append(gpa, .{
                             .name = switch (air_tag) {
                                 else => unreachable,
@@ -1189,6 +1191,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             .reloc = .{ .label = @intCast(isel.instructions.items.len) },
                         });
                         try isel.emit(.bl(0));
+                        try call.softFloatParams(isel, bits, 2, .r0);
                         try call.finishCallee(isel);
 
                         try call.prepareParams(isel);
@@ -1608,6 +1611,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         try call.finishReturn(isel);
 
                         try call.prepareCallee(isel);
+                        try call.softFloatReturn(isel, bits);
                         try isel.global_relocs.append(gpa, .{
                             .name = switch (bits) {
                                 else => unreachable,
@@ -1620,6 +1624,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             .reloc = .{ .label = @intCast(isel.instructions.items.len) },
                         });
                         try isel.emit(.bl(0));
+                        try call.softFloatParams(isel, bits, 2, .r0);
                         try call.finishCallee(isel);
 
                         try call.prepareParams(isel);
@@ -2087,6 +2092,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         try call.finishReturn(isel);
 
                         try call.prepareCallee(isel);
+                        try call.softFloatReturn(isel, bits);
                         try isel.global_relocs.append(gpa, .{
                             .name = switch (bits) {
                                 else => unreachable,
@@ -2099,6 +2105,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             .reloc = .{ .label = @intCast(isel.instructions.items.len) },
                         });
                         try isel.emit(.bl(0));
+                        try call.softFloatParams(isel, bits, 2, .r0);
                         try call.finishCallee(isel);
 
                         try call.prepareParams(isel);
@@ -2338,6 +2345,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         switch (air_tag) {
                             else => unreachable,
                             .div_trunc, .div_trunc_optimized => {
+                                try call.softFloatReturn(isel, bits);
                                 try isel.global_relocs.append(gpa, .{
                                     .name = switch (bits) {
                                         else => unreachable,
@@ -2350,8 +2358,10 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                                     .reloc = .{ .label = @intCast(isel.instructions.items.len) },
                                 });
                                 try isel.emit(.bl(0));
+                                try call.softFloatParams(isel, bits, 1, .r0);
                             },
                             .div_floor, .div_floor_optimized => {
+                                try call.softFloatReturn(isel, bits);
                                 try isel.global_relocs.append(gpa, .{
                                     .name = switch (bits) {
                                         else => unreachable,
@@ -2364,9 +2374,11 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                                     .reloc = .{ .label = @intCast(isel.instructions.items.len) },
                                 });
                                 try isel.emit(.bl(0));
+                                try call.softFloatParams(isel, bits, 1, .r0);
                             },
                             .div_exact, .div_exact_optimized => {},
                         }
+                        try call.softFloatReturn(isel, bits);
                         try isel.global_relocs.append(gpa, .{
                             .name = switch (bits) {
                                 else => unreachable,
@@ -2379,6 +2391,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             .reloc = .{ .label = @intCast(isel.instructions.items.len) },
                         });
                         try isel.emit(.bl(0));
+                        try call.softFloatParams(isel, bits, 2, .r0);
                         try call.finishCallee(isel);
 
                         try call.prepareParams(isel);
@@ -2601,6 +2614,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                                 }
                                 try call.finishReturn(isel);
                                 const skip_label = isel.instructions.items.len;
+                                try call.softFloatReturn(isel, bits);
                                 try isel.global_relocs.append(gpa, .{
                                     .name = switch (bits) {
                                         else => unreachable,
@@ -2613,6 +2627,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                                     .reloc = .{ .label = @intCast(isel.instructions.items.len) },
                                 });
                                 try isel.emit(.bl(0));
+                                try call.softFloatParams(isel, bits, 2, .r0);
                                 const rhs_vi = try isel.use(bin_op.rhs);
                                 switch (bits) {
                                     else => unreachable,
@@ -2689,6 +2704,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                     }
 
                     try call.prepareCallee(isel);
+                    try call.softFloatReturn(isel, bits);
                     try isel.global_relocs.append(gpa, .{
                         .name = switch (bits) {
                             else => unreachable,
@@ -2701,6 +2717,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         .reloc = .{ .label = @intCast(isel.instructions.items.len) },
                     });
                     try isel.emit(.bl(0));
+                    try call.softFloatParams(isel, bits, 2, .r0);
                     try call.finishCallee(isel);
 
                     try call.prepareParams(isel);
@@ -2896,6 +2913,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         try call.finishReturn(isel);
 
                         try call.prepareCallee(isel);
+                        try call.softFloatReturn(isel, bits);
                         try isel.global_relocs.append(gpa, .{
                             .name = switch (air_tag) {
                                 else => unreachable,
@@ -2919,6 +2937,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             .reloc = .{ .label = @intCast(isel.instructions.items.len) },
                         });
                         try isel.emit(.bl(0));
+                        try call.softFloatParams(isel, bits, 2, .r0);
                         try call.finishCallee(isel);
 
                         try call.prepareParams(isel);
@@ -3230,6 +3249,11 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                 as.operands.deinit(gpa);
             }
 
+            // The symbols among the operands that are not extern, by the address of their name in `as`:
+            // a declaration of this program is linked by itself, since its name may not be exported.
+            var symbol_navs: std.AutoHashMapUnmanaged([*]const u8, InternPool.Nav.Index) = .empty;
+            defer symbol_navs.deinit(gpa);
+
             var pointer_outputs: [16]struct { ptr: Air.Inst.Ref, ra: Register.Alias, size: u64 } = undefined;
             var pointer_outputs_len: usize = 0;
             // Every output register stays reserved until the asm is emitted: the asm writes it, so no
@@ -3397,7 +3421,9 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         if (operand_gop.found_existing) return isel.fail("duplicate input name: '{s}'", .{name});
                         operand_gop.value_ptr.* = .{ .register = if (input_size > 4) input_ra.x() else input_ra.w() };
                     }
-                } else if (std.mem.eql(u8, constraint, "S")) {
+                } else if (std.mem.eql(u8, constraint, "S") or
+                    (std.mem.eql(u8, constraint, "X") and isel.asmSymbolNav(input.operand) != null))
+                {
                     // "S" is an absolute symbolic-address constraint: the operand
                     // is the compile-time address of a symbol (e.g. `&func`).
                     // Register it as a symbolic operand so `%[name]` substitutes
@@ -3406,19 +3432,10 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                     // `adrp x0, %[main]` -> `adrp x0, <name>` (a page relocation).
                     // The referenced value must be a comptime-known pointer to a
                     // nav; otherwise there is no symbol to name.
-                    const sym_name: []const u8 = name: {
-                        const val_ip = input.operand.toInternedAllowNone() orelse
-                            return isel.fail("'S' asm operand is not comptime-known", .{});
-                        const nav = switch (ip.indexToKey(val_ip)) {
-                            inline .@"extern", .func => |func| func.owner_nav,
-                            .ptr => |ptr| switch (ptr.base_addr) {
-                                .nav => |nav| nav,
-                                else => return isel.fail("'S' asm operand is not the address of a symbol", .{}),
-                            },
-                            else => return isel.fail("'S' asm operand is not the address of a symbol", .{}),
-                        };
-                        break :name try gpa.dupe(u8, ip.getNav(nav).name.toSlice(ip));
-                    };
+                    // "X" takes any operand, so also a symbol.
+                    const nav = isel.asmSymbolNav(input.operand) orelse
+                        return isel.fail("'S' asm operand is not the address of a symbol", .{});
+                    const sym_name: []const u8 = try gpa.dupe(u8, ip.getNav(nav).name.toSlice(ip));
                     // No register is materialized for a symbolic operand; the
                     // finalize pass skips "S", so this slot is never read.
                     input_mats[index] = undefined;
@@ -3426,8 +3443,27 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         const operand_gop = try as.operands.getOrPut(gpa, name);
                         if (operand_gop.found_existing) return isel.fail("duplicate input name: '{s}'", .{name});
                         operand_gop.value_ptr.* = .{ .symbol = sym_name };
+                        // An extern symbol is known by its name only.
+                        if (ip.getNav(nav).getExtern(ip) == null)
+                            try symbol_navs.put(gpa, sym_name.ptr, nav);
+                    } else gpa.free(sym_name);
+                } else if (std.mem.eql(u8, constraint, "i")) {
+                    const val_ip = input.operand.toInternedAllowNone() orelse
+                        return isel.fail("'i' asm operand is not comptime-known", .{});
+                    const input_ty = isel.air.typeOf(input.operand, ip);
+                    if (!input_ty.isAbiInt(zcu) or input_ty.intInfo(zcu).bits > 64)
+                        return isel.fail("invalid input type for constraint 'i': '{f}'", .{isel.fmtType(input_ty)});
+                    const val: Constant = .fromInterned(val_ip);
+                    input_mats[index] = undefined;
+                    if (!std.mem.eql(u8, name, "_")) {
+                        const operand_gop = try as.operands.getOrPut(gpa, name);
+                        if (operand_gop.found_existing) return isel.fail("duplicate input name: '{s}'", .{name});
+                        operand_gop.value_ptr.* = .{ .immediate = switch (input_ty.intInfo(zcu).signedness) {
+                            .signed => val.toSignedInt(zcu),
+                            .unsigned => val.toUnsignedInt(zcu),
+                        } };
                     }
-                } else if (std.mem.eql(u8, constraint, "r")) {
+                } else if (std.mem.eql(u8, constraint, "r") or std.mem.eql(u8, constraint, "X")) {
                     const input_vi = try isel.use(input.operand);
                     input_mats[index] = try input_vi.matReg(isel);
                     if (!std.mem.eql(u8, name, "_")) {
@@ -3787,6 +3823,13 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
             for (pending_symbols[0..pending_symbols_len], 0..) |p, i| {
                 if (sym_branch_local[i]) continue;
                 const final_index = asm_start + (asm_len - 1 - p.slot);
+                if (symbol_navs.get(p.branch.name.ptr)) |nav| {
+                    try isel.nav_relocs.append(gpa, .{
+                        .nav = nav,
+                        .reloc = .{ .label = @intCast(final_index) },
+                    });
+                    continue;
+                }
                 const name = try gpa.dupeSentinel(u8, p.branch.name, 0);
                 try isel.owned_reloc_names.append(gpa, name.ptr);
                 try isel.global_relocs.append(gpa, .{
@@ -3802,6 +3845,13 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
             for (pending_refs[0..pending_refs_len], 0..) |p, i| {
                 if (sym_ref_local[i]) continue;
                 const final_index = asm_start + (asm_len - 1 - p.slot);
+                if (symbol_navs.get(p.ref.name.ptr)) |nav| {
+                    try isel.nav_relocs.append(gpa, .{
+                        .nav = nav,
+                        .reloc = .{ .label = @intCast(final_index) },
+                    });
+                    continue;
+                }
                 const name = try gpa.dupeSentinel(u8, p.ref.name, 0);
                 try isel.owned_reloc_names.append(gpa, name.ptr);
                 try isel.global_relocs.append(gpa, .{
@@ -3827,11 +3877,17 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                     if (isel.live_registers.get(input_mats[index].ra) == .allocating)
                         return isel.fail("asm input register '{s}' is also clobbered or used by another input; make it an output instead", .{constraint});
                     try input_mats[index].vi.liveOut(isel, input_mats[index].ra);
-                } else if (std.mem.eql(u8, constraint, "r") or tiedOutput(constraint) != null) {
-                    try input_mats[index].finish(isel);
-                } else if (std.mem.eql(u8, constraint, "S")) {
+                } else if (std.mem.eql(u8, constraint, "S") or
+                    (std.mem.eql(u8, constraint, "X") and isel.asmSymbolNav(input.operand) != null))
+                {
                     // Symbolic-address operand: no register was materialized;
                     // the name is substituted textually and relocated.
+                } else if (std.mem.eql(u8, constraint, "i")) {
+                    // Substituted as text.
+                } else if (std.mem.eql(u8, constraint, "r") or std.mem.eql(u8, constraint, "X") or
+                    tiedOutput(constraint) != null)
+                {
+                    try input_mats[index].finish(isel);
                 } else if (std.mem.eql(u8, name, "_")) {
                     try input_mats[index].vi.mat(isel);
                 } else unreachable;
@@ -4681,6 +4737,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                 ret_addr_vi.hint(isel).?,
             );
             var param_it: CallAbiIterator = .init;
+            if (func_info.is_var_args and isel.target.os.tag == .windows) param_it.windows_var_args = .caller;
             for (args, 0..) |arg, arg_index| {
                 const param_ty = isel.air.typeOf(arg, ip);
                 const param_vi = param_vi: {
@@ -5107,6 +5164,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         try call.finishReturn(isel);
 
                         try call.prepareCallee(isel);
+                        try call.softFloatReturn(isel, bits);
                         try isel.global_relocs.append(gpa, .{
                             .name = switch (air_tag) {
                                 else => unreachable,
@@ -5154,6 +5212,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             .reloc = .{ .label = @intCast(isel.instructions.items.len) },
                         });
                         try isel.emit(.bl(0));
+                        try call.softFloatParams(isel, bits, 1, .r0);
                         try call.finishCallee(isel);
 
                         try call.prepareParams(isel);
@@ -5199,6 +5258,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                 try call.finishReturn(isel);
 
                 try call.prepareCallee(isel);
+                try call.softFloatReturn(isel, bits);
                 try isel.global_relocs.append(gpa, .{
                     .name = switch (air_tag) {
                         else => unreachable,
@@ -5270,6 +5330,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                     .reloc = .{ .label = @intCast(isel.instructions.items.len) },
                 });
                 try isel.emit(.bl(0));
+                try call.softFloatParams(isel, bits, 1, .r0);
                 try call.finishCallee(isel);
 
                 try call.prepareParams(isel);
@@ -6557,6 +6618,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         try call.finishReturn(isel);
 
                         try call.prepareCallee(isel);
+                        try call.softFloatReturn(isel, dst_bits);
                         try isel.global_relocs.append(gpa, .{
                             .name = switch (dst_bits) {
                                 else => unreachable,
@@ -6599,6 +6661,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             .reloc = .{ .label = @intCast(isel.instructions.items.len) },
                         });
                         try isel.emit(.bl(0));
+                        try call.softFloatParams(isel, src_bits, 1, .r0);
                         try call.finishCallee(isel);
 
                         try call.prepareParams(isel);
@@ -7981,6 +8044,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             .reloc = .{ .label = @intCast(isel.instructions.items.len) },
                         });
                         try isel.emit(.bl(0));
+                        try call.softFloatParams(isel, src_bits, 1, .r0);
                         try call.finishCallee(isel);
 
                         try call.prepareParams(isel);
@@ -8027,6 +8091,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             .reloc = .{ .label = @intCast(isel.instructions.items.len) },
                         });
                         try isel.emit(.bl(0));
+                        try call.softFloatParams(isel, src_bits, 1, .r2);
                         try call.finishCallee(isel);
                         try call.prepareParams(isel);
                         const src_vi = try isel.use(ty_op.operand);
@@ -8103,6 +8168,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         try call.finishReturn(isel);
 
                         try call.prepareCallee(isel);
+                        try call.softFloatReturn(isel, dst_bits);
                         try isel.global_relocs.append(gpa, .{
                             .name = switch (src_int_info.bits) {
                                 else => unreachable,
@@ -8196,6 +8262,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         } else try call.returnLiveIn(isel, dst_vi.value, .v0);
                         try call.finishReturn(isel);
                         try call.prepareCallee(isel);
+                        try call.softFloatReturn(isel, dst_bits);
                         try isel.global_relocs.append(gpa, .{
                             .name = switch (src_int_info.signedness) {
                                 .signed => switch (dst_bits) {
@@ -8784,6 +8851,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         try call.finishReturn(isel);
 
                         try call.prepareCallee(isel);
+                        try call.softFloatReturn(isel, bits);
                         try isel.global_relocs.append(gpa, .{
                             .name = switch (bits) {
                                 else => unreachable,
@@ -8796,6 +8864,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             .reloc = .{ .label = @intCast(isel.instructions.items.len) },
                         });
                         try isel.emit(.bl(0));
+                        try call.softFloatParams(isel, bits, 3, .r0);
                         try call.finishCallee(isel);
 
                         try call.prepareParams(isel);
@@ -8896,11 +8965,15 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                 if (nav.resolved.?.@"threadlocal" and zcu.comp.config.any_non_single_threaded and
                     ZigType.fromInterned(nav.resolved.?.type).hasRuntimeBits(zcu))
                 {
-                    // Local-exec TLS: the thread pointer (TPIDR_EL0) holds the start of this
-                    // thread's TLS block, and the variable lies at a link-time constant offset
-                    // inside it. Emitted backward: mrs, add #hi12, lsl #12, add #lo12.
-                    if (isel.target.os.tag != .sb0)
-                        return isel.fail("threadlocal variables are only supported on aarch64-sb0 by this backend", .{});
+                    if (!codegen.aarch64.hasThreadLocal(isel.target) or nav.getExtern(ip) != null)
+                        return isel.fail("TODO: this thread-local variable without LLVM", .{});
+                    if (isel.target.os.tag.isDarwin()) {
+                        try isel.threadLocalDescriptor(ty_nav.nav, ptr_ra);
+                        break :unused;
+                    }
+                    // The variable lies at a link-time constant offset from the thread pointer (TPIDR_EL0),
+                    // or on Windows from the block of this module. Emitted backward: that base,
+                    // add #hi12, lsl #12, add #lo12.
                     try isel.nav_relocs.append(gpa, .{
                         .nav = ty_nav.nav,
                         .reloc = .{ .label = @intCast(isel.instructions.items.len) },
@@ -8911,7 +8984,30 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                         .reloc = .{ .label = @intCast(isel.instructions.items.len) },
                     });
                     try isel.emit(.add(ptr_ra.x(), ptr_ra.x(), .{ .shifted_immediate = .{ .immediate = 0, .lsl = .@"12" } }));
-                    try isel.emit(.mrs(ptr_ra.x(), .tpidr_el0));
+                    if (isel.target.os.tag != .windows) try isel.emit(.mrs(ptr_ra.x(), .tpidr_el0)) else {
+                        // The block of this module, from the array in the thread environment block:
+                        // ldr ptr, [x18, #0x58]; adrp/ldr index, _tls_index; ldr ptr, [ptr, index, uxtw #3].
+                        const ptr_lock = isel.lockRegIfFree(ptr_ra);
+                        defer ptr_lock.unlock(isel);
+                        const index_ra = try isel.allocIntReg();
+                        defer isel.freeReg(index_ra);
+                        try isel.emit(.ldr(ptr_ra.x(), .{ .extended_register = .{
+                            .base = ptr_ra.x(),
+                            .index = index_ra.w(),
+                            .extend = .{ .uxtw = 3 },
+                        } }));
+                        try isel.global_relocs.append(gpa, .{
+                            .name = "_tls_index",
+                            .reloc = .{ .label = @intCast(isel.instructions.items.len) },
+                        });
+                        try isel.emit(.ldr(index_ra.w(), .{ .unsigned_offset = .{ .base = index_ra.x(), .offset = 0 } }));
+                        try isel.global_relocs.append(gpa, .{
+                            .name = "_tls_index",
+                            .reloc = .{ .label = @intCast(isel.instructions.items.len) },
+                        });
+                        try isel.emit(.adrp(index_ra.x(), 0));
+                        try isel.emit(.ldr(ptr_ra.x(), .{ .unsigned_offset = .{ .base = .x18, .offset = 0x58 } }));
+                    }
                 } else if (nav.getExtern(ip) != null or // also of an opaque type, which has no size
                     ZigType.fromInterned(nav.resolved.?.type).isRuntimeFnOrHasRuntimeBits(zcu)) switch (true) {
                     false => {
@@ -8926,7 +9022,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                             .nav = ty_nav.nav,
                             .reloc = .{ .label = @intCast(isel.instructions.items.len) },
                         });
-                        if (ip.getNav(ty_nav.nav).getExtern(ip)) |_|
+                        if (codegen.aarch64.isIndirect(isel.target, ip, ty_nav.nav))
                             try isel.emit(.ldr(ptr_ra.x(), .{ .unsigned_offset = .{ .base = ptr_ra.x(), .offset = 0 } }))
                         else
                             try isel.emit(.add(ptr_ra.x(), ptr_ra.x(), .{ .immediate = 0 }));
@@ -8953,7 +9049,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
             const passed_vi = switch (param_vi.?.parent(isel)) {
                 .unallocated => param_vi.?,
                 .stack_slot, .value, .constant => unreachable,
-                .address => |address_vi| address_vi,
+                .address => return isel.fail("{f} as a variable argument is not supported by this backend", .{isel.fmtType(ty)}),
             };
             const passed_is_vector = passed_vi.isVector(isel);
             // Arguments on the stack take whole 8 byte slots.
@@ -9293,7 +9389,9 @@ pub fn verify(isel: *Select, check_values: bool) void {
 pub fn layout(
     isel: *Select,
     incoming: CallAbiIterator,
-    is_sysv_var_args: bool,
+    /// All registers for arguments, for a variadic function.
+    save_all_gr: bool,
+    save_all_vr: bool,
     saved_gra_len: u7,
     saved_vra_len: u7,
     mod: *const Module,
@@ -9381,7 +9479,7 @@ pub fn layout(
 
         // incoming vr arguments
         save_ra = if (mod.strip) incoming.nsrn else CallAbiIterator.nsrn_start;
-        while (save_ra != if (is_sysv_var_args) CallAbiIterator.nsrn_end else incoming.nsrn) : (save_ra = @fromBackingInt(@intCast(@backingInt(save_ra) + 1))) {
+        while (save_ra != if (save_all_vr) CallAbiIterator.nsrn_end else incoming.nsrn) : (save_ra = @fromBackingInt(@intCast(@backingInt(save_ra) + 1))) {
             saves_size = std.mem.alignForward(u10, saves_size, 16);
             saves_buf[saves_len] = .{
                 .class = .vector,
@@ -9436,7 +9534,7 @@ pub fn layout(
             1 => saves_size += 8,
         }
         save_ra = if (mod.strip) incoming.ngrn else CallAbiIterator.ngrn_start;
-        while (save_ra != if (is_sysv_var_args) CallAbiIterator.ngrn_end else incoming.ngrn) : (save_ra = @fromBackingInt(@intCast(@backingInt(save_ra) + 1))) {
+        while (save_ra != if (save_all_gr) CallAbiIterator.ngrn_end else incoming.ngrn) : (save_ra = @fromBackingInt(@intCast(@backingInt(save_ra) + 1))) {
             saves_size = std.mem.alignForward(u10, saves_size, 8);
             saves_buf[saves_len] = .{
                 .class = .integer,
@@ -9507,7 +9605,8 @@ pub fn layout(
             .ip0;
         const stack_size_lo: u12 = @truncate(stack_size >> 0);
         const stack_size_hi: u12 = @truncate(stack_size >> 12);
-        if (mod.stack_check) {
+        // Windows grows the stack only by touching one page after the other.
+        if (mod.stack_check or isel.target.os.tag == .windows) {
             if (stack_size_hi > 2) {
                 try isel.movImmediate(.ip1, stack_size_hi);
                 const loop_label = isel.instructions.items.len;
@@ -10155,7 +10254,7 @@ fn emitLiteral(isel: *Select, bytes: []const u8) !void {
     }
 }
 
-fn fail(isel: *Select, comptime format: []const u8, args: anytype) codegen.Error {
+pub fn fail(isel: *Select, comptime format: []const u8, args: anytype) codegen.Error {
     @branchHint(.cold);
     return isel.pt.zcu.codegenFail(isel.nav_index, format, args);
 }
@@ -10753,6 +10852,19 @@ fn movImmediate(isel: *Select, dst_reg: Register, src_imm: u64) !void {
         });
     }
     assert(remaining_parts == 0);
+}
+
+/// The declaration whose address an asm operand is, or null when it is something else.
+fn asmSymbolNav(isel: *Select, operand: Air.Inst.Ref) ?InternPool.Nav.Index {
+    const ip = &isel.pt.zcu.intern_pool;
+    return switch (ip.indexToKey(operand.toInternedAllowNone() orelse return null)) {
+        inline .@"extern", .func => |func| func.owner_nav,
+        .ptr => |ptr| switch (ptr.base_addr) {
+            .nav => |nav| if (ptr.byte_offset == 0) nav else null,
+            else => null,
+        },
+        else => null,
+    };
 }
 
 /// The number of the output whose register an asm input shares (`"0"`), or null for other constraints.
@@ -11455,6 +11567,7 @@ fn cmp(
                 .reloc = .{ .label = @intCast(isel.instructions.items.len) },
             });
             try isel.emit(.bl(0));
+            try call.softFloatParams(isel, bits, 2, .r0);
             try call.finishCallee(isel);
 
             try call.prepareParams(isel);
@@ -11495,6 +11608,38 @@ fn addressFrom(isel: *Select, ptr_ra: Register.Alias, base_ra: Register.Alias, o
 /// takes one or two immediate adds (`#lo12` and `#hi12, lsl #12`); a larger one (a field deep
 /// in a large struct, an element of a large array) is materialized in a register first, `dst`
 /// itself when it is not the base. `base` may be `sp`.
+/// Darwin finds a thread-local variable with a function: its address is in the descriptor of the
+/// variable, which it takes and answers in x0. It keeps the other registers, except for these.
+fn threadLocalDescriptor(isel: *Select, nav: InternPool.Nav.Index, ptr_ra: Register.Alias) !void {
+    const gpa = isel.pt.zcu.gpa;
+    const saved = [_]Register{ .x0, .lr, .x9, .x15, .x16, .x17 };
+    const area: comptime_int = 8 * @as(comptime_int, saved.len);
+    // Emitted backward.
+    try isel.emit(.ldp(saved[0], saved[1], .{ .post_index = .{ .base = .sp, .index = area } }));
+    try isel.emit(.ldp(saved[2], saved[3], .{ .signed_offset = .{ .base = .sp, .offset = 16 } }));
+    try isel.emit(.ldp(saved[4], saved[5], .{ .signed_offset = .{ .base = .sp, .offset = 32 } }));
+    for (saved, 0..) |reg, index| {
+        if (reg.alias != ptr_ra) continue;
+        try isel.emit(.str(.x0, .{ .unsigned_offset = .{ .base = .sp, .offset = @intCast(8 * index) } }));
+        break;
+    } else try isel.emit(.orr(ptr_ra.x(), .xzr, .{ .register = .x0 }));
+    try isel.emit(.blr(.x16));
+    try isel.emit(.ldr(.x16, .{ .base = .x0 }));
+    try isel.nav_relocs.append(gpa, .{
+        .nav = nav,
+        .reloc = .{ .label = @intCast(isel.instructions.items.len) },
+    });
+    try isel.emit(.ldr(.x0, .{ .unsigned_offset = .{ .base = .x0, .offset = 0 } }));
+    try isel.nav_relocs.append(gpa, .{
+        .nav = nav,
+        .reloc = .{ .label = @intCast(isel.instructions.items.len) },
+    });
+    try isel.emit(.adrp(.x0, 0));
+    try isel.emit(.stp(saved[4], saved[5], .{ .signed_offset = .{ .base = .sp, .offset = 32 } }));
+    try isel.emit(.stp(saved[2], saved[3], .{ .signed_offset = .{ .base = .sp, .offset = 16 } }));
+    try isel.emit(.stp(saved[0], saved[1], .{ .pre_index = .{ .base = .sp, .index = -area } }));
+}
+
 fn addOffset(isel: *Select, op: enum { add, sub }, dst_ra: Register.Alias, base_ra: Register.Alias, offset: u64) !void {
     if (std.math.cast(u24, offset)) |small| {
         const lo12: u12 = @truncate(small >> 0);
@@ -12862,6 +13007,15 @@ pub const Value = struct {
             expected_live_registers: *const LiveRegisters = &.initFill(.free),
         };
 
+        /// How much of a value too large for one register to ask for, to have it split. An optional
+        /// splits at the end of its payload: its flag has the padding with it.
+        fn splitSize(isel: *Select, ty: ZigType, whole: u64) u64 {
+            const zcu = isel.pt.zcu;
+            if (ty.zigTypeTag(zcu) == .optional and !ty.optionalReprIsPayload(zcu) and ty.abiSize(zcu) == whole)
+                return @min(whole - 1, ty.optionalChild(zcu).abiSize(zcu));
+            return whole - 1;
+        }
+
         fn load(
             vi: Value.Index,
             isel: *Select,
@@ -12880,7 +13034,7 @@ pub const Value = struct {
                 const part_is_vector = part_vi.isVector(isel);
                 if (part_size > @as(@TypeOf(part_size), if (part_is_vector) 16 else 8)) {
                     if (!opts.split) return false;
-                    var subpart_it = root_vi.field(root_ty, opts.offset - root_offset, part_size - 1);
+                    var subpart_it = root_vi.field(root_ty, opts.offset - root_offset, splitSize(isel, root_ty, part_size));
                     _ = subpart_it.next(isel) catch |err| switch (err) {
                         error.OutOfMemory, error.AlreadyReported => |e| return e,
                         error.Canceled => |e| return e,
@@ -12977,7 +13131,7 @@ pub const Value = struct {
                 const part_is_vector = part_vi.isVector(isel);
                 if (part_size > @as(@TypeOf(part_size), if (part_is_vector) 16 else 8)) {
                     if (!opts.split) return;
-                    var subpart_it = root_vi.field(root_ty, opts.offset - root_offset, part_size - 1);
+                    var subpart_it = root_vi.field(root_ty, opts.offset - root_offset, splitSize(isel, root_ty, part_size));
                     _ = subpart_it.next(isel) catch |err| switch (err) {
                         error.OutOfMemory, error.AlreadyReported => |e| return e,
                         error.Canceled => |e| return e,
@@ -14591,14 +14745,20 @@ pub const Value = struct {
                                                 try isel.emit(.adr(mat.ra.x(), 0));
                                             },
                                             true => {
+                                                // The address of an extern symbol is loaded from the GOT, so an
+                                                // offset from it is added afterwards. Emitted backward.
+                                                const indirect = codegen.aarch64.isIndirect(isel.target, ip, nav);
+                                                if (indirect and ptr.byte_offset != 0)
+                                                    try isel.addOffset(.add, mat.ra, mat.ra, ptr.byte_offset);
+                                                const addend = if (indirect) 0 else ptr.byte_offset;
                                                 try isel.nav_relocs.append(zcu.gpa, .{
                                                     .nav = nav,
                                                     .reloc = .{
                                                         .label = @intCast(isel.instructions.items.len),
-                                                        .addend = ptr.byte_offset,
+                                                        .addend = addend,
                                                     },
                                                 });
-                                                if (ip.getNav(nav).getExtern(ip)) |_|
+                                                if (indirect)
                                                     try isel.emit(.ldr(mat.ra.x(), .{ .unsigned_offset = .{ .base = mat.ra.x(), .offset = 0 } }))
                                                 else
                                                     try isel.emit(.add(mat.ra.x(), mat.ra.x(), .{ .immediate = 0 }));
@@ -14606,7 +14766,7 @@ pub const Value = struct {
                                                     .nav = nav,
                                                     .reloc = .{
                                                         .label = @intCast(isel.instructions.items.len),
-                                                        .addend = ptr.byte_offset,
+                                                        .addend = addend,
                                                     },
                                                 });
                                                 try isel.emit(.adrp(mat.ra.x(), 0));
@@ -14874,7 +15034,8 @@ pub const Value = struct {
                             // indirectly and never reach per-chunk materialization here.
                             var buffer: [Value.max_parts * 8]u8 = @splat(0);
                             if (ZigType.fromInterned(constant_key.typeOf()).abiSize(zcu) <= buffer.len and
-                                try isel.writeToMemory(.fromInterned(constant), &buffer))
+                                (try isel.writeToMemory(.fromInterned(constant), &buffer) or
+                                    try isel.writeFields(constant_key, &buffer, offset, size)))
                             {
                                 constant_key = if (mat.ra.isVector()) .{ .float = switch (size) {
                                     else => unreachable,
@@ -15093,6 +15254,37 @@ fn hasRepeatedByteRepr(isel: *Select, constant: Constant) error{OutOfMemory}!?u8
     defer zcu.gpa.free(byte_buffer);
     return if (try isel.writeToMemory(constant, byte_buffer) and
         std.mem.allEqual(u8, byte_buffer[1..], byte_buffer[0])) byte_buffer[0] else null;
+}
+
+/// Writes the fields of a constant struct that `size` bytes at `offset` touch, when another one has
+/// no bytes yet, such as a pointer.
+fn writeFields(isel: *Select, key: InternPool.Key, buffer: []u8, offset: u64, size: u64) !bool {
+    const zcu = isel.pt.zcu;
+    const ip = &zcu.intern_pool;
+    const aggregate = switch (key) {
+        .aggregate => |aggregate| aggregate,
+        else => return false,
+    };
+    const loaded_struct = switch (ip.indexToKey(aggregate.ty)) {
+        .struct_type => ip.loadStructType(aggregate.ty),
+        else => return false,
+    };
+    if (loaded_struct.layout == .@"bitpack") return false;
+    @memset(buffer, 0);
+    var field_it = loaded_struct.iterateRuntimeOrder(ip);
+    while (field_it.next()) |field_index| {
+        if (loaded_struct.field_is_comptime_bits.get(ip, field_index)) continue;
+        const field_offset = loaded_struct.field_offsets.get(ip)[field_index];
+        const field_size = ZigType.fromInterned(loaded_struct.field_types.get(ip)[field_index]).abiSize(zcu);
+        if (field_size == 0 or field_offset >= offset + size or field_offset + field_size <= offset) continue;
+        const field = switch (aggregate.storage) {
+            .bytes => unreachable,
+            .elems => |elems| elems[field_index],
+            .repeated_elem => |repeated_elem| repeated_elem,
+        };
+        if (!try isel.writeToMemory(.fromInterned(field), buffer[@intCast(field_offset)..][0..@intCast(field_size)])) return false;
+    }
+    return true;
 }
 
 fn writeToMemory(isel: *Select, constant: Constant, buffer: []u8) error{OutOfMemory}!bool {
@@ -15872,8 +16064,40 @@ const call = struct {
         };
     }
     fn finishCallee(_: *Select) !void {}
+    /// Whether compiler_rt takes and returns a float of `bits` bits as two integers. The code around a
+    /// call has it in vector registers in either case: it moves right before and after the `bl`, where
+    /// the parameter registers hold nothing else.
+    fn isSoftFloat(isel: *const Select, bits: u16) bool {
+        return bits == 128 and std.sig.target.compilerRtFloatAbi(isel.target, bits) == .soft;
+    }
+    /// Emitted before the `bl`, so it executes after it.
+    fn softFloatReturn(isel: *Select, bits: u16) !void {
+        if (!isSoftFloat(isel, bits)) return;
+        try isel.emit(.fmov(Register.Alias.v0.@"d[]"(1), .{ .register = .x1 }));
+        try isel.emit(.fmov(Register.Alias.v0.d(), .{ .register = .x0 }));
+    }
+    /// Emitted after the `bl`, so it executes before it. `first_ra` gets the low half of the first one.
+    fn softFloatParams(isel: *Select, bits: u16, count: u5, first_ra: Register.Alias) !void {
+        if (!isSoftFloat(isel, bits)) return;
+        for (0..count) |index| {
+            const vec_ra: Register.Alias = @fromBackingInt(@intCast(@backingInt(Register.Alias.v0) + index));
+            const lo_ra: Register.Alias = @fromBackingInt(@intCast(@backingInt(first_ra) + 2 * index));
+            const hi_ra: Register.Alias = @fromBackingInt(@intCast(@backingInt(first_ra) + 2 * index + 1));
+            try isel.emit(.fmov(hi_ra.x(), .{ .register = vec_ra.@"d[]"(1) }));
+            try isel.emit(.fmov(lo_ra.x(), .{ .register = vec_ra.d() }));
+        }
+    }
     fn prepareParams(_: *Select) !void {}
     fn paramLiveOut(isel: *Select, vi: Value.Index, ra: Register.Alias) !void {
+        if (!ra.isVector()) {
+            var part_it = vi.parts(isel);
+            if (part_it.only()) |part_vi| {
+                // A float in a general register, as Windows passes it to a variadic function.
+                if (part_vi.isVector(isel)) return paramRegion(isel, vi, 0, vi.size(isel), .unsigned, ra);
+            } else while (part_it.next()) |part_vi| {
+                if (part_vi.isVector(isel)) return paramRegion(isel, vi, 0, vi.size(isel), .unsigned, ra);
+            }
+        }
         isel.freeReg(ra);
         try vi.liveOut(isel, ra);
         const live_vi = isel.live_registers.getPtr(ra);
@@ -15932,6 +16156,17 @@ pub const CallAbiIterator = struct {
     nsrn: Register.Alias,
     /// next stacked argument address
     nsaa: u24,
+    /// Windows passes every argument of a variadic function, floats too, as if all were on the stack,
+    /// with the first 64 bytes in x0 to x7.
+    windows_var_args: enum {
+        no,
+        /// A call: those registers, then the stack.
+        caller,
+        /// The function itself, which has stored x0 to x7 below the stack arguments: all in memory.
+        callee,
+    } = .no,
+    /// A value has its first half in x7 and the other half on the stack.
+    halves_apart: bool = false,
 
     pub const ngrn_start: Register.Alias = .r0;
     pub const ngrn_end: Register.Alias = .r8;
@@ -16219,10 +16454,12 @@ pub const CallAbiIterator = struct {
             .memoized_call,
             => unreachable, // values, not types
         }
+        if (it.halves_apart) return isel.fail("a variable argument that is half in a register is not supported by this backend", .{});
         return wip_vi.ref(isel);
     }
 
     pub fn nonSysvVarArg(it: *CallAbiIterator, isel: *Select, ty: ZigType) !?Value.Index {
+        if (it.windows_var_args != .no) return it.param(isel, ty);
         const ngrn = it.ngrn;
         defer it.ngrn = ngrn;
         it.ngrn = ngrn_end;
@@ -16318,7 +16555,7 @@ pub const CallAbiIterator = struct {
             if (loaded_struct.field_is_comptime_bits.get(ip, field_index)) continue;
             if (loaded_struct.field_aligns.getOrNone(ip, field_index) != .none) return null;
             if (!ZigType.fromInterned(field_ty).hasRuntimeBits(zcu)) continue;
-            const fdt = homogeneousAggregateBaseType(zcu, field_ty);
+            const fdt = homogeneousAggregateBaseType(zcu, field_ty) orelse return null;
             if (common_fdt == null) common_fdt = fdt else if (fdt != common_fdt) return null;
         }
         return common_fdt;
@@ -16328,7 +16565,8 @@ pub const CallAbiIterator = struct {
         var common_fdt: ?FundamentalDataType = null;
         for (tuple_type.values.get(ip), tuple_type.types.get(ip)) |field_val, field_ty| {
             if (field_val != .none) continue;
-            const fdt = homogeneousAggregateBaseType(zcu, field_ty);
+            if (!ZigType.fromInterned(field_ty).hasRuntimeBits(zcu)) continue;
+            const fdt = homogeneousAggregateBaseType(zcu, field_ty) orelse return null;
             if (common_fdt == null) common_fdt = fdt else if (fdt != common_fdt) return null;
         }
         return common_fdt;
@@ -16384,6 +16622,7 @@ pub const CallAbiIterator = struct {
         // which placed the whole value at NSAA but advanced NSAA by only that part: the next stack argument
         // overlapped the value's second half.
         if (@backingInt(it.ngrn) + part_sizes.len > @backingInt(ngrn_end)) {
+            if (it.windows_var_args == .caller and it.ngrn != ngrn_end) it.halves_apart = true;
             it.ngrn = ngrn_end;
             return it.stack(isel, wip_vi);
         }
@@ -16392,8 +16631,18 @@ pub const CallAbiIterator = struct {
             it.integer(isel, wip_vi.addPart(isel, 8 * part_index, part_size));
     }
 
+    /// A float, or a struct or vector of them, that goes in general registers.
+    fn general(it: *CallAbiIterator, isel: *Select, wip_vi: Value.Index) void {
+        switch (wip_vi.size(isel)) {
+            0...8 => it.integer(isel, wip_vi),
+            9...16 => |size| it.integers(isel, wip_vi, .{ 8, size - 8 }),
+            else => it.indirect(isel, wip_vi),
+        }
+    }
+
     fn vector(it: *CallAbiIterator, isel: *Select, wip_vi: Value.Index) void {
         assert(wip_vi.size(isel) <= 16);
+        if (it.windows_var_args == .caller) return it.general(isel, wip_vi);
         const natural_alignment = wip_vi.alignment(isel);
         assert(natural_alignment.order(.@"16").compare(.lte));
         wip_vi.setAlignment(isel, natural_alignment.maxStrict(.@"8"));
@@ -16412,6 +16661,8 @@ pub const CallAbiIterator = struct {
     ) void {
         const fdt_log2_size = fdt.log2Size();
         assert(wip_vi.size(isel) == @shlExact(@as(u9, parts_len), fdt_log2_size));
+        if (it.windows_var_args == .caller or (it.windows_var_args == .callee and wip_vi.size(isel) > 16))
+            return it.general(isel, wip_vi);
         const natural_alignment = wip_vi.alignment(isel);
         assert(natural_alignment.order(.@"16").compare(.lte));
         wip_vi.setAlignment(isel, natural_alignment.maxStrict(.@"8"));

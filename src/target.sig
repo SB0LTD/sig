@@ -913,9 +913,9 @@ pub fn supportsTailCall(target: *const std.Target, backend: std.lang.CompilerBac
 
 pub fn supportsThreads(target: *const std.Target, backend: std.lang.CompilerBackend) bool {
     return switch (backend) {
-        // SB0 threads keep thread-local variables in a TLS block at TPIDR_EL0
-        // (local-exec, laid out by the SB0 linker). Other targets have no TLS model here.
-        .stage2_aarch64 => target.os.tag == .sb0,
+        // Thread-local variables are at fixed offsets from TPIDR_EL0 (local-exec).
+        // Other targets have no TLS model here.
+        .stage2_aarch64 => @import("codegen/aarch64.sig").hasThreadLocal(target),
         .stage2_loongarch => false,
         else => true,
     };

@@ -1223,6 +1223,7 @@ pub const Reloc = extern struct {
             assert(!reloc.flags.recover_addend);
             switch (target_machine) {
                 else => |machine| @panic(@tagName(machine)),
+                .ARM64 => try reloc.storeArm64(coff, loc_slice, reloc.addend),
                 .AMD64 => switch (reloc.type.AMD64) {
                     else => |kind| @panic(@tagName(kind)),
                     .ABSOLUTE => {},
@@ -1295,6 +1296,7 @@ pub const Reloc = extern struct {
             reloc.flags.recover_addend = false;
             reloc.addend = switch (target_machine) {
                 else => |machine| @panic(@tagName(machine)),
+                .ARM64 => loadArm64(reloc.type.ARM64, loc_slice),
                 .AMD64 => switch (reloc.type.AMD64) {
                     else => |kind| @panic(@tagName(kind)),
                     .ABSOLUTE => 0,
@@ -1354,6 +1356,14 @@ pub const Reloc = extern struct {
         if (is_abs) {
             switch (target_machine) {
                 else => |machine| @panic(@tagName(machine)),
+                .ARM64 => switch (reloc.type.ARM64) {
+                    else => |kind| return coff.base.comp.link_diags.fail(
+                        "absolute symbol '{s}' targeted by invalid relocation type: {t}",
+                        .{ target_sym.gmi.name(coff).toSlice(coff), kind },
+                    ),
+                    .ABSOLUTE => {},
+                    .ADDR64, .ADDR32 => try reloc.storeArm64(coff, loc_slice, @bitCast(target_rva)),
+                },
                 .AMD64 => switch (reloc.type.AMD64) {
                     // TODO: Could wait to report these later, in reportUndefs -> reportRelocErrs,
                     //       so that this function doesn't return an err
@@ -1398,6 +1408,33 @@ pub const Reloc = extern struct {
         } else {
             switch (target_machine) {
                 else => |machine| @panic(@tagName(machine)),
+                .ARM64 => {
+                    const place: i64 = @intCast(loc_sym.rva + reloc.offset);
+                    const rva: i64 = @bitCast(target_rva);
+                    try reloc.storeArm64(coff, loc_slice, switch (reloc.type.ARM64) {
+                        else => |kind| @panic(@tagName(kind)),
+                        .ABSOLUTE => 0,
+                        .ADDR64, .ADDR32 => rva + @as(i64, @intCast(coff.optionalHeaderField(.image_base))),
+                        .ADDR32NB => rva,
+                        .REL32 => rva - (place + 4),
+                        .BRANCH26, .BRANCH19, .BRANCH14, .REL21 => rva - place,
+                        // The image base is a multiple of the page size.
+                        .PAGEBASE_REL21 => (rva >> 12) - (place >> 12),
+                        .PAGEOFFSET_12A, .PAGEOFFSET_12L => rva & 0xfff,
+                        .SECREL,
+                        .SECREL_LOW12A,
+                        .SECREL_HIGH12A,
+                        .SECREL_LOW12L,
+                        => offset: {
+                            const offset = @as(i64, @intCast(coff.computeSymbolSectionOffset(target_sym, .pseudo))) + reloc.addend;
+                            break :offset switch (reloc.type.ARM64) {
+                                .SECREL => offset,
+                                .SECREL_HIGH12A => offset >> 12,
+                                else => offset & 0xfff,
+                            };
+                        },
+                    });
+                },
                 .AMD64 => switch (reloc.type.AMD64) {
                     else => |kind| @panic(@tagName(kind)),
                     .ABSOLUTE => {},
@@ -1506,6 +1543,74 @@ pub const Reloc = extern struct {
         }
     }
 
+    /// The bits of the instruction at an ARM64 relocation that hold its value.
+    const Arm64Field = struct {
+        mask: u32,
+        /// How many low bits of the value are not stored, and have to be zero.
+        scale: u4 = 0,
+        signed: bool = false,
+
+        fn of(kind: std.coff.IMAGE.REL.ARM64, instruction: u32) ?Arm64Field {
+            return switch (kind) {
+                else => null,
+                .BRANCH26 => .{ .mask = 0x03ff_ffff, .scale = 2, .signed = true },
+                .BRANCH19 => .{ .mask = 0x00ff_ffe0, .scale = 2, .signed = true },
+                .BRANCH14 => .{ .mask = 0x0007_ffe0, .scale = 2, .signed = true },
+                .PAGEBASE_REL21, .REL21 => .{ .mask = 0x60ff_ffe0, .signed = true },
+                .PAGEOFFSET_12A, .SECREL_LOW12A, .SECREL_HIGH12A => .{ .mask = 0x003f_fc00 },
+                .PAGEOFFSET_12L, .SECREL_LOW12L => .{
+                    .mask = 0x003f_fc00,
+                    // The access size; with the V bit and the high opc bit it is 16 bytes.
+                    .scale = @intCast((instruction >> 30) + @as(u32, if (instruction & 0x0480_0000 == 0x0480_0000) 4 else 0)),
+                },
+            };
+        }
+    };
+
+    /// The addend that an input file keeps in the place of the relocation.
+    fn loadArm64(kind: std.coff.IMAGE.REL.ARM64, loc: []const u8) i64 {
+        switch (kind) {
+            .ABSOLUTE => return 0,
+            .ADDR64 => return std.mem.readInt(i64, loc[0..8], .little),
+            .ADDR32, .ADDR32NB, .REL32, .SECREL => return std.mem.readInt(i32, loc[0..4], .little),
+            else => {},
+        }
+        const instruction = std.mem.readInt(u32, loc[0..4], .little);
+        const field = Arm64Field.of(kind, instruction) orelse @panic(@tagName(kind));
+        const bits: u32 = switch (kind) {
+            .PAGEBASE_REL21, .REL21 => ((instruction >> 3) & 0x1f_fffc) | ((instruction >> 29) & 3),
+            else => (instruction & field.mask) >> @intCast(@ctz(field.mask)),
+        };
+        const len: u5 = @intCast(@popCount(field.mask));
+        const value: i64 = if (field.signed) @as(i32, @bitCast(bits << @intCast(32 - @as(u6, len)))) >> @intCast(32 - @as(u6, len)) else bits;
+        return value << field.scale;
+    }
+
+    fn storeArm64(reloc: *const Reloc, coff: *Coff, loc: []u8, value: i64) !void {
+        const kind = reloc.type.ARM64;
+        switch (kind) {
+            .ABSOLUTE => return,
+            .ADDR64 => return std.mem.writeInt(i64, loc[0..8], value, .little),
+            .ADDR32, .ADDR32NB, .SECREL => return std.mem.writeInt(u32, loc[0..4], @intCast(value), .little),
+            .REL32 => return std.mem.writeInt(i32, loc[0..4], @intCast(value), .little),
+            else => {},
+        }
+        const instruction = std.mem.readInt(u32, loc[0..4], .little);
+        const field = Arm64Field.of(kind, instruction) orelse @panic(@tagName(kind));
+        const len: u6 = @popCount(field.mask);
+        const stored = value >> field.scale;
+        const low: i64 = if (field.signed) -(@as(i64, 1) << (len - 1)) else 0;
+        if (stored << field.scale != value or stored < low or stored >= low + (@as(i64, 1) << len))
+            return coff.base.comp.link_diags.fail("relocation {t} of '{s}' out of range: 0x{x}", .{
+                kind, reloc.target.get(coff).gmi.name(coff).toSlice(coff), value,
+            });
+        const bits: u32 = @truncate(@as(u64, @bitCast(stored)));
+        std.mem.writeInt(u32, loc[0..4], (instruction & ~field.mask) | (field.mask & switch (kind) {
+            .PAGEBASE_REL21, .REL21 => ((bits & 3) << 29) | (((bits >> 2) & 0x7_ffff) << 5),
+            else => bits << @intCast(@ctz(field.mask)),
+        }), .little);
+    }
+
     pub fn delete(reloc: *Reloc, coff: *Coff) void {
         log.debug("deleteReloc({d})", .{reloc - coff.relocs.items.ptr});
         if (reloc.sri != .none) {
@@ -1589,7 +1694,7 @@ fn create(
         else => return error.UnsupportedCOFFArchitecture,
     };
     const section_align: Alignment = switch (machine) {
-        .AMD64, .I386 => @fromBackingInt(@intCast(12)),
+        .AMD64, .I386, .ARM64 => @fromBackingInt(@intCast(12)),
         .SH3, .SH3DSP, .SH4, .SH5 => @fromBackingInt(@intCast(12)),
         .MIPS16, .MIPSFPU, .MIPSFPU16, .WCEMIPSV2 => @fromBackingInt(@intCast(12)),
         .POWERPC, .POWERPCFP => @fromBackingInt(@intCast(12)),
@@ -1953,7 +2058,8 @@ fn initHeaders(
             .number_of_symbols = 0,
             .size_of_optional_header = optional_header_size + data_directories_size,
             .flags = .{
-                .RELOCS_STRIPPED = is_image,
+                // Windows does not load ARM64 programs that cannot move: `flushBaseRelocs`.
+                .RELOCS_STRIPPED = is_image and machine != .ARM64,
                 .EXECUTABLE_IMAGE = is_image,
                 .DEBUG_STRIPPED = true,
                 .@"32BIT_MACHINE" = magic == .PE32,
@@ -2929,7 +3035,11 @@ fn navSection(
     return (try coff.objectSectionMapIndex(
         (try coff.getOrPutOptionalString(nav_resolved.@"linksection".toSlice(ip))).unwrap() orelse default,
         switch (nav_resolved.@"linksection") {
-            .none => coff.mf.flags.block_size,
+            // Every thread gets a copy of the thread locals: no more padding than they need.
+            .none => if (default != .@".tls$") coff.mf.flags.block_size else switch (nav_resolved.@"align") {
+                .none => .fromIp(Type.fromInterned(ip.typeOf(nav_resolved.value)).abiAlignment(zcu)),
+                else => |a| .fromIp(a),
+            },
             else => switch (nav_resolved.@"align") {
                 .none => .fromIp(Type.fromInterned(ip.typeOf(nav_resolved.value)).abiAlignment(zcu)),
                 else => |a| .fromIp(a),
@@ -2989,6 +3099,7 @@ pub fn relocSymAddr(coff: *Coff, reloc_info: link.File.RelocInfo) link.Error!voi
         switch (coff.targetLoad(&coff.headerPtr().machine)) {
             else => unreachable,
             .AMD64 => .{ .AMD64 = .ADDR64 },
+            .ARM64 => .{ .ARM64 = .ADDR64 },
             .I386 => .{ .I386 = .DIR32 },
         },
     );
@@ -3641,6 +3752,16 @@ fn objectSectionMapIndex(
     if (alignment.compare(.gt, old_alignment)) {
         log.debug("realignObject({s}) {d}->{d}", .{ name.toSlice(coff), old_alignment.toByteUnits(), alignment.toByteUnits() });
         try sym.ni.unwrap().?.realign(gpa, &coff.mf, alignment);
+    }
+
+    // The sections follow each other without gaps: the size of each has to suit those after it.
+    {
+        var strictest: Alignment = .@"1";
+        var it = parent_ni.last(&coff.mf);
+        while (it.unwrap()) |ni| : (it = ni.prev(&coff.mf)) {
+            strictest = strictest.max(ni.alignment(&coff.mf));
+            if (strictest.compare(.gt, ni.alignment(&coff.mf))) try ni.realign(gpa, &coff.mf, strictest);
+        }
     }
 
     try coff.verifyParentSectionAttributes(
@@ -4697,7 +4818,7 @@ fn loadObject(
 
         section.parent_si = (try coff.objectSectionMapIndex(
             section.name,
-            .fromByteUnits(section.header.flags.ALIGN.toByteUnits() orelse 1),
+            .fromByteUnits(section.header.flags.ALIGN.toByteUnits() orelse default_section_align),
             .fromFlags(section.header.flags),
         )).symbol(coff);
     }
@@ -4710,7 +4831,7 @@ fn loadObject(
     for (sections) |*section| {
         if (section.parent_si == .null) continue;
 
-        const alignment: Alignment = .fromByteUnits(section.header.flags.ALIGN.toByteUnits() orelse 1);
+        const alignment: Alignment = .fromByteUnits(section.header.flags.ALIGN.toByteUnits() orelse default_section_align);
         const ni = try section.parent_si.node(coff).addFloatingChild(gpa, &coff.mf, .{
             .size = alignment.forward(section.header.size_of_raw_data),
             .alignment = alignment,
@@ -5703,7 +5824,7 @@ pub fn updateErrorData(coff: *Coff, pt: Zcu.PerThread) !void {
     };
 }
 
-fn flushImplib(coff: *const Coff, implib_file: []const u8) !void {
+fn flushImplib(coff: *const Coff, implib_path: std.Build.Cache.Path) !void {
     // Emitting implibs is only valid for images
 
     const comp = coff.base.comp;
@@ -5760,13 +5881,7 @@ fn flushImplib(coff: *const Coff, implib_file: []const u8) !void {
     };
     defer members.deinit();
 
-    const lib_sub_path = try std.fs.path.join(gpa, &.{
-        std.fs.path.dirname(coff.base.emit.sub_path) orelse "",
-        implib_file,
-    });
-    defer gpa.free(lib_sub_path);
-
-    const lib_final_file = try coff.base.emit.root_dir.handle.createFile(io, lib_sub_path, .{ .truncate = true });
+    const lib_final_file = try implib_path.root_dir.handle.createFile(io, implib_path.sub_path, .{ .truncate = true });
     defer lib_final_file.close(io);
     var buffer: [1024]u8 = undefined;
     var file_writer = lib_final_file.writer(io, &buffer);
@@ -5923,7 +6038,6 @@ pub fn flush(
     tid: Zcu.PerThread.Id,
     prog_node: std.Progress.Node,
 ) link.Error!void {
-    _ = arena;
     _ = tid;
     const sub_prog_node = prog_node.start("COFF Flush", 0);
     defer sub_prog_node.end();
@@ -5956,9 +6070,22 @@ pub fn flush(
     if (coff.isImage())
         try coff.reportUndefs();
 
-    if (comp.emit_implib) |implib_file|
-        coff.flushImplib(implib_file) catch |err|
-            return comp.link_diags.fail("flushing implib '{s}' failed: {t}", .{ implib_file, err });
+    if (coff.isImage() and coff.targetLoad(&coff.headerPtr().machine) == .ARM64)
+        coff.flushBaseRelocs() catch |err| switch (err) {
+            else => |e| return e,
+            error.MappedFileIo => return comp.link_diags.fail(
+                "linker failed to write base relocations: {t}",
+                .{coff.mf.io_err.?},
+            ),
+        };
+
+    if (coff.isImage()) coff.flushTlsAlignment() else if (coff.hasCoffHeader()) coff.flushSectionAlignments();
+
+    if (comp.emit_implib) |raw_emit_path| {
+        const implib_path = try comp.resolveEmitPathFlush(arena, .artifact, raw_emit_path);
+        coff.flushImplib(implib_path) catch |err|
+            return comp.link_diags.fail("flushing implib '{f}' failed: {t}", .{ implib_path, err });
+    }
 
     coff.mf.flush() catch |err| switch (err) {
         error.Canceled => |e| return e,
@@ -5968,6 +6095,119 @@ pub fn flush(
     if (coff.options.enable_link_snapshots)
         coff.dumpStderr() catch |err|
             return comp.link_diags.fail("dumping link snapshot failed: {t}", .{err});
+}
+
+/// A section of an object file without an alignment has this one.
+const default_section_align = 16;
+
+/// Tells the linker that reads this object file the strictest alignment within each section.
+fn flushSectionAlignments(coff: *Coff) void {
+    for (coff.section_table.values(), coff.sectionTableSlice()) |section, *header| {
+        var flags = coff.targetLoad(&header.flags);
+        const alignment = coff.contentAlignment(section.si.node(coff));
+        flags.ALIGN = .fromByteUnits(@intCast(@min(alignment.toByteUnits(), 8192)));
+        coff.targetStore(&header.flags, flags);
+    }
+}
+
+/// Windows aligns the memory of a thread's variables as the TLS directory says.
+fn flushTlsAlignment(coff: *Coff) void {
+    const directory_si = coff.getDefinedGlobal("_tls_used").unwrap() orelse return;
+    const template_si = coff.pseudo_section_table.get(.@".tls") orelse return;
+    const sym = directory_si.get(coff);
+    const ni = sym.ni.unwrap() orelse return;
+    const alignment = coff.contentAlignment(template_si.node(coff)).toByteUnits();
+    const flags: std.coff.SectionHeader.Flags = .{ .ALIGN = .fromByteUnits(@intCast(@min(alignment, 8192))) };
+    const directory = ni.slice(&coff.mf)[@intCast(sym.rva - coff.computeNodeRva(ni))..];
+    // `Characteristics` is the last field of the directory.
+    const offset: usize = switch (coff.targetLoad(&coff.optionalHeaderStandardPtr().magic)) {
+        _ => unreachable,
+        .PE32 => 20,
+        .@"PE32+" => 36,
+    };
+    std.mem.writeInt(u32, directory[offset..][0..4], @bitCast(flags), coff.targetEndian());
+}
+
+fn contentAlignment(coff: *Coff, parent_ni: MappedFile.Node.Index) Alignment {
+    var alignment: Alignment = .@"1";
+    var it = parent_ni.first(&coff.mf);
+    while (it.unwrap()) |ni| : (it = ni.next(&coff.mf)) alignment = alignment.max(switch (coff.getNode(ni)) {
+        // These are aligned to pages, whatever is in them.
+        .pseudo_section, .object_section => coff.contentAlignment(ni),
+        else => ni.alignment(&coff.mf),
+    });
+    return alignment;
+}
+
+/// Writes the `.reloc` section: where the image holds absolute addresses, for a loader that puts it
+/// elsewhere. Everything else has its final address by now, and the section comes after it.
+fn flushBaseRelocs(coff: *Coff) !void {
+    const gpa = coff.base.comp.gpa;
+    const name = try coff.getOrPutString(".reloc");
+    const si = if (coff.section_table.getPtr(name)) |section| section.si else si: {
+        const si = try coff.addSection(name, .{
+            .CNT_INITIALIZED_DATA = true,
+            .MEM_DISCARDABLE = true,
+            .MEM_READ = true,
+        });
+        // One more section header can move the others.
+        while (try coff.idle()) {}
+        break :si si;
+    };
+
+    var rvas: std.ArrayList(u32) = .empty;
+    defer rvas.deinit(gpa);
+    for (coff.relocs.items) |*reloc| {
+        if (reloc.flags.free or reloc.type.ARM64 != .ADDR64) continue;
+        const loc = reloc.loc.get(coff);
+        if (loc.ni == .none or reloc.target.get(coff).ni == .none) continue;
+        try rvas.append(gpa, @intCast(loc.rva + reloc.offset));
+    }
+    std.mem.sortUnstable(u32, rvas.items, {}, std.sort.asc(u32));
+
+    const Block = std.coff.BaseRelocationDirectoryEntry;
+    const Entry = std.coff.BaseRelocation;
+    // A block per page of 4 KB, padded to a multiple of 4 bytes.
+    var size: usize = 0;
+    var start: usize = 0;
+    while (start < rvas.items.len) {
+        const end = pageEnd(rvas.items, start);
+        size += @sizeOf(Block) + std.mem.alignForward(usize, (end - start) * @sizeOf(Entry), 4);
+        start = end;
+    }
+    const ni = si.node(coff);
+    try ni.resizeLeaf(gpa, &coff.mf, ni.alignment(&coff.mf).forward(size));
+    while (try coff.idle()) {}
+
+    const bytes = ni.slice(&coff.mf);
+    @memset(bytes, 0);
+    var at: usize = 0;
+    start = 0;
+    while (start < rvas.items.len) {
+        const end = pageEnd(rvas.items, start);
+        const page = rvas.items[start] & ~@as(u32, 0xfff);
+        const block_size = @sizeOf(Block) + std.mem.alignForward(usize, (end - start) * @sizeOf(Entry), 4);
+        std.mem.writeInt(u32, bytes[at..][0..4], page, .little);
+        std.mem.writeInt(u32, bytes[at + 4 ..][0..4], @intCast(block_size), .little);
+        for (rvas.items[start..end], 0..) |rva, i| std.mem.writeInt(
+            u16,
+            bytes[at + @sizeOf(Block) + i * @sizeOf(Entry) ..][0..2],
+            @bitCast(Entry{ .offset = @intCast(rva - page), .type = .DIR64 }),
+            .little,
+        );
+        at += block_size;
+        start = end;
+    }
+    const directory = coff.dataDirectoryPtr(.BASERELOC);
+    coff.targetStore(&directory.virtual_address, if (size == 0) 0 else si.get(coff).rva);
+    coff.targetStore(&directory.size, @intCast(size));
+}
+
+/// The end of the run of `rvas` in the same page as the one at `start`.
+fn pageEnd(rvas: []const u32, start: usize) usize {
+    var end = start + 1;
+    while (end < rvas.len and rvas[end] >> 12 == rvas[start] >> 12) end += 1;
+    return end;
 }
 
 /// Runs a single "resolution" task.
@@ -6236,6 +6476,8 @@ fn genUav(
                 )) {
                     return;
                 }
+                // Needed before with a smaller alignment.
+                try si.get(coff).ni.unwrap().?.realign(gpa, &coff.mf, .fromIp(uav_align));
                 si.deleteLocationRelocs(coff);
             },
         }
@@ -6709,6 +6951,27 @@ fn flushGlobal(coff: *Coff, gmi: Node.GlobalMapIndex) !bool {
                         .{ .AMD64 = .REL32 },
                     );
                 },
+                .ARM64 => {
+                    const init = [_]u32{
+                        std.mem.nativeToLittle(u32, 0x9000_0010), // adrp x16, 0
+                        std.mem.nativeToLittle(u32, 0xf940_0210), // ldr x16, [x16]
+                        std.mem.nativeToLittle(u32, 0xd61f_0200), // br x16
+                    };
+                    const ni = try parent_sym.ni.unwrap().?.addFloatingChild(gpa, &coff.mf, .{
+                        .alignment = alignment,
+                        .size = alignment.forward(@sizeOf(@TypeOf(init))),
+                    });
+                    @memcpy(ni.slice(&coff.mf)[0..@sizeOf(@TypeOf(init))], std.mem.sliceAsBytes(&init));
+                    sym.ni = .wrap(ni);
+                    sym.extra.size = @sizeOf(@TypeOf(init));
+                    for ([_]std.coff.IMAGE.REL.ARM64{ .PAGEBASE_REL21, .PAGEOFFSET_12L }, 0..) |kind, index| try coff.addReloc(
+                        si,
+                        4 * index,
+                        gop.value_ptr.import_address_table_si,
+                        .{ .known = iat_offset },
+                        .{ .ARM64 = kind },
+                    );
+                },
             }
             coff.nodes.appendAssumeCapacity(.{ .import_thunk = gmi });
         },
@@ -6781,6 +7044,7 @@ fn flushSpecialSymbol(coff: *Coff, pending: SpecialSymbol) !SpecialSymbol {
                     switch (machine) {
                         else => |tag| @panic(@tagName(tag)),
                         .AMD64 => .{ .AMD64 = .ADDR32NB },
+                        .ARM64 => .{ .ARM64 = .ADDR32NB },
                         .I386 => .{ .I386 = .DIR32NB },
                     },
                 );
@@ -6821,6 +7085,7 @@ fn flushSpecialSymbol(coff: *Coff, pending: SpecialSymbol) !SpecialSymbol {
                     switch (machine) {
                         else => |tag| @panic(@tagName(tag)),
                         .AMD64 => .{ .AMD64 = .ADDR32NB },
+                        .ARM64 => .{ .ARM64 = .ADDR32NB },
                         .I386 => .{ .I386 = .DIR32NB },
                     },
                 );
@@ -7182,9 +7447,12 @@ fn flushResized(coff: *Coff, ni: MappedFile.Node.Index) !void {
             const section = &coff.sectionTableSlice()[section_index];
             coff.targetStore(&section.size_of_raw_data, @intCast(size));
             if (coff.isImage() and size > coff.targetLoad(&section.virtual_size)) {
+                // Room to grow saves moving the sections after this one, but Windows does not start
+                // images near 2 GB: a large section gets a fixed amount of it.
+                const spare = @min(size * 3, 64 * 1024 * 1024);
                 const virtual_size = std.mem.alignForward(
                     u32,
-                    @intCast(size * 4),
+                    @intCast(size + spare),
                     coff.optionalHeaderField(.section_alignment),
                 );
                 coff.targetStore(&section.virtual_size, virtual_size);
@@ -7622,6 +7890,7 @@ fn updateExportInner(
             switch (machine) {
                 else => |tag| @panic(@tagName(tag)),
                 .AMD64 => .{ .AMD64 = .ADDR32NB },
+                .ARM64 => .{ .ARM64 = .ADDR32NB },
                 .I386 => .{ .I386 = .DIR32NB },
             },
         );

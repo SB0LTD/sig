@@ -8,6 +8,8 @@ pub const Operand = union(enum) {
     /// `bl %[sym]` becomes `bl <name>` and `adrp x0, %[sym]` becomes
     /// `adrp x0, <name>`, which the symbol-branch / symbol-ref paths relocate.
     symbol: []const u8,
+    /// A constant (the `"i"` constraint), substituted as its decimal digits.
+    immediate: i128,
 };
 
 pub fn nextInstruction(as: *Assemble) !?Instruction {
@@ -294,6 +296,7 @@ fn parseImmExpr(as: *Assemble) ?u64 {
             e.skipWs();
             return switch (e.s[0]) {
                 0, '\n', ';', ',' => true,
+                '/' => e.s[1] == '/',
                 else => false,
             };
         }
@@ -653,14 +656,26 @@ pub fn nextLine(as: *Assemble) !Line {
                     ' ', '\t', '\r', ',' => as.source = as.source[1..],
                     else => break,
                 };
-                if (as.source[0] == '#') {
-                    as.source = as.source[1..];
-                    if (parseImmExpr(as)) |imm| {
-                        if (encodeMovWide(reg, imm)) |inst| {
-                            return .{ .instruction = inst };
-                        }
-                    }
+                const marked = as.source[0] == '#';
+                if (marked) as.source = as.source[1..];
+                const operand_token = as.source;
+                const imm: ?u64 = switch (as.source[0]) {
+                    '%' => imm: {
+                        const token = as.rawSourceToken();
+                        if (token.len < 4) break :imm null;
+                        const operand = as.operands.get(token[2 .. token.len - 1]) orelse break :imm null;
+                        break :imm switch (operand) {
+                            .immediate => |value| @truncate(@as(u128, @bitCast(value))),
+                            .register, .symbol => null,
+                        };
+                    },
+                    '0'...'9', '-' => parseImmExpr(as),
+                    else => if (marked) parseImmExpr(as) else null,
+                };
+                if (imm) |value| {
+                    if (encodeMovWide(reg, value)) |inst| return .{ .instruction = inst };
                 }
+                as.source = operand_token;
             }
         }
         as.source = line_start;
@@ -688,6 +703,8 @@ pub fn nextLine(as: *Assemble) !Line {
                         .forward = ref.forward,
                     } };
                 }
+                // `.` is the address of the instruction itself.
+                if (is_adr and std.mem.eql(u8, sym_tok, ".")) return .{ .instruction = .adr(reg, 0) };
                 as.source = sym_probe;
                 const named = as.rawSourceToken();
                 if (as.resolveSymbolName(named)) |name| return .{ .symbol_ref = .{
@@ -715,6 +732,7 @@ pub fn nextLine(as: *Assemble) !Line {
                     ' ', '\t', '\r', ',' => as.source = as.source[1..],
                     else => break,
                 };
+                if (as.source[0] == '#' and as.source[1] == ':') as.source = as.source[1..];
                 const lo12_prefix = ":lo12:";
                 if (std.mem.startsWith(u8, std.mem.span(as.source), lo12_prefix)) {
                     as.source = as.source[lo12_prefix.len..];
@@ -729,6 +747,33 @@ pub fn nextLine(as: *Assemble) !Line {
         }
         as.source = line_start;
     }
+
+    // Sign and zero extensions are aliases of `sbfm` and `ubfm`. The source is a W register.
+    inline for (.{
+        .{ "sxtb", true, 7 },  .{ "sxth", true, 15 },  .{ "sxtw", true, 31 },
+        .{ "uxtb", false, 7 }, .{ "uxth", false, 15 }, .{ "uxtw", false, 31 },
+    }) |extension| if (eqlIgnoreCase(mnemonic, extension[0])) {
+        var dbuf: [16]u8 = undefined;
+        const dreg = aarch64.encoding.Register.parse(as.rawToken(&dbuf));
+        var nbuf: [16]u8 = undefined;
+        const nreg = aarch64.encoding.Register.parse(as.rawToken(&nbuf));
+        if (dreg != null and nreg != null and dreg.?.format == .general and nreg.?.format == .general and
+            nreg.?.format.general == .word)
+        {
+            const size = dreg.?.format.general;
+            const n = if (size == .word) nreg.? else nreg.?.alias.x();
+            const bits: Instruction.DataProcessingImmediate.Bitmask = .{
+                .N = switch (size) {
+                    .word => .word,
+                    .doubleword => .doubleword,
+                },
+                .immr = 0,
+                .imms = extension[2],
+            };
+            return .{ .instruction = if (extension[1]) .sbfm(dreg.?, n, bits) else .ubfm(dreg.?, n, bits) };
+        }
+        as.source = line_start;
+    };
 
     // `cmp <Rn>, <Rm>` / `cmp <Rn>, #<imm>` (and `cmn`) are the flag-setting
     // aliases of `subs`/`adds` with the zero register as destination:
@@ -791,6 +836,63 @@ pub fn nextLine(as: *Assemble) !Line {
         }
         as.source = line_start;
     }
+
+    // `lsl`/`lsr`/`asr` by a constant are aliases of `ubfm`/`sbfm`, and `add`/`sub` of a multiple
+    // of 4096 shifts its constant, as GNU as does. Other operands are left to the patterns.
+    const operands = as.source;
+    const Wide = enum { lsl, lsr, asr, add, adds, sub, subs };
+    if (wide: {
+        var lower: [4]u8 = undefined;
+        if (mnemonic.len > lower.len) break :wide null;
+        for (lower[0..mnemonic.len], mnemonic) |*to, from| to.* = std.ascii.toLower(from);
+        break :wide std.meta.stringToEnum(Wide, lower[0..mnemonic.len]);
+    }) |op| wide: {
+        const skip = struct {
+            fn separators(x: *Assemble) void {
+                while (true) switch (x.source[0]) {
+                    ' ', '\t', '\r', ',' => x.source = x.source[1..],
+                    else => return,
+                };
+            }
+        }.separators;
+        var dbuf: [16]u8 = undefined;
+        const d = aarch64.encoding.Register.parse(as.rawToken(&dbuf)) orelse break :wide;
+        skip(as);
+        var nbuf: [16]u8 = undefined;
+        const n = aarch64.encoding.Register.parse(as.rawToken(&nbuf)) orelse break :wide;
+        if (d.format != .general or n.format != .general or d.format.general != n.format.general) break :wide;
+        skip(as);
+        if (as.source[0] == '#') as.source = as.source[1..] else if (!std.ascii.isDigit(as.source[0])) break :wide;
+        const imm = parseImmExpr(as) orelse break :wide;
+        switch (op) {
+            .lsl, .lsr, .asr => {
+                const last: u6 = switch (d.format.general) {
+                    .word => 31,
+                    .doubleword => 63,
+                };
+                if (imm > last) break :wide;
+                const amount: u6 = @intCast(imm);
+                const bitmask: aarch64.encoding.Instruction.DataProcessingImmediate.Bitmask = .{
+                    .N = d.format.general,
+                    .immr = if (op == .lsl) (0 -% amount) & last else amount,
+                    .imms = if (op == .lsl) last - amount else last,
+                };
+                return .{ .instruction = if (op == .asr) .sbfm(d, n, bitmask) else .ubfm(d, n, bitmask) };
+            },
+            .add, .adds, .sub, .subs => {
+                if (imm <= 0xfff or imm & 0xfff != 0 or imm >> 12 > 0xfff) break :wide;
+                const high: u12 = @intCast(imm >> 12);
+                return .{ .instruction = switch (op) {
+                    .add => .add(d, n, .{ .shifted_immediate = .{ .immediate = high, .lsl = .@"12" } }),
+                    .adds => .adds(d, n, .{ .shifted_immediate = .{ .immediate = high, .lsl = .@"12" } }),
+                    .sub => .sub(d, n, .{ .shifted_immediate = .{ .immediate = high, .lsl = .@"12" } }),
+                    .subs => .subs(d, n, .{ .shifted_immediate = .{ .immediate = high, .lsl = .@"12" } }),
+                    .lsl, .lsr, .asr => unreachable,
+                } };
+            },
+        }
+    }
+    as.source = operands;
 
     const BranchShape = enum { none, b, bl, b_cond, reg_label, reg_bit_label };
     var shape: BranchShape = .none;
@@ -1032,6 +1134,7 @@ const matchers = matchers: {
                 var token_buf: [token_buf_len]u8 = undefined;
                 const pattern_token = comptime pattern_as.nextToken(&ct_token_buf, .{ .placeholders = true }) catch |err|
                     @compileError(@errorName(err) ++ " while parsing '" ++ instruction.pattern ++ "'");
+                const token_start = as.source;
                 const source_token = try as.nextToken(&token_buf, .{ .operands = true });
                 log.debug("\"{f}\" -> \"{f}\"", .{
                     std.sig.fmtString(pattern_token),
@@ -1073,6 +1176,15 @@ const matchers = matchers: {
                     } else if (symbol_ptr.* != symbol_value) {
                         log.debug("'{s}' not matched...", .{instruction.pattern});
                         return null;
+                    }
+                } else if (comptime std.mem.eql(u8, pattern_token, "#")) {
+                    // The `#` before an immediate is optional.
+                    if (!std.mem.eql(u8, source_token, "#")) {
+                        if (source_token.len == 0) return null;
+                        switch (source_token[0]) {
+                            '0'...'9', '+', '-' => as.source = token_start,
+                            else => return null,
+                        }
                     }
                 } else if (!toUpperEqlAssertUpper(source_token, pattern_token)) {
                     log.debug("'{s}' not matched...", .{instruction.pattern});
@@ -1129,7 +1241,7 @@ fn resolveSymbolName(as: *Assemble, tok: []const u8) ?[]const u8 {
         const operand = as.operands.get(op_name) orelse return null;
         return switch (operand) {
             .symbol => |name| name,
-            .register => null,
+            .register, .immediate => null,
         };
     }
     if (std.ascii.isAlphabetic(tok[0]) or tok[0] == '_' or tok[0] == '.') {
@@ -1141,7 +1253,7 @@ fn resolveSymbolName(as: *Assemble, tok: []const u8) ?[]const u8 {
     return null;
 }
 
-const token_buf_len = "v31.b[15]".len;
+const token_buf_len = "-170141183460469231731687303715884105728".len;
 fn nextToken(as: *Assemble, buf: *[token_buf_len]u8, comptime opts: struct {
     operands: bool = false,
     placeholders: bool = false,
@@ -1150,6 +1262,10 @@ fn nextToken(as: *Assemble, buf: *[token_buf_len]u8, comptime opts: struct {
     while (true) c: switch (as.source[0]) {
         0 => return as.source[0..0],
         '\t', '\n' + 1...'\r', ' ' => as.source = as.source[1..],
+        // A comment reaches to the end of the line.
+        '/' => if (as.source[1] == '/') {
+            while (as.source[0] != 0 and as.source[0] != '\n') as.source = as.source[1..];
+        } else continue :c invalid_syntax,
         '\n', '!', '#', ',', ';', '[', ']' => {
             defer as.source = as.source[1..];
             return as.source[0..1];
@@ -1182,7 +1298,7 @@ fn nextToken(as: *Assemble, buf: *[token_buf_len]u8, comptime opts: struct {
             else switch (operand) {
                 // Only register operands accept a size modifier; a symbolic
                 // address operand has no register form to reinterpret.
-                .symbol => continue :c invalid_syntax,
+                .symbol, .immediate => continue :c invalid_syntax,
                 .register => |reg| if (std.mem.eql(u8, modifier, "w"))
                     .{ .register = reg.alias.w() }
                 else if (std.mem.eql(u8, modifier, "x"))
@@ -1212,6 +1328,10 @@ fn nextToken(as: *Assemble, buf: *[token_buf_len]u8, comptime opts: struct {
                     if (name.len > buf.len) return error.InvalidSyntax;
                     @memcpy(buf[0..name.len], name);
                     return buf[0..name.len];
+                },
+                .immediate => |value| {
+                    as.source = as.source[index + 1 ..];
+                    return std.mem.print(buf, "{d}", .{value}) catch unreachable;
                 },
             }
         } else continue :c invalid_syntax,
