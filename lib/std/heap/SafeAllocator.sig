@@ -848,7 +848,7 @@ fn checkFreed(s: *SafeAllocator, footer: *AllocFooter) void {
             formatStackTrace(footer.allocTrace(s)),
             formatStackTrace(footer.freeTrace(s)),
         });
-    };
+    }
 }
 
 const FormatMemory = struct {
@@ -1442,7 +1442,7 @@ const fuzz_probs = struct {
         const byte = splat orelse return;
         for (bytes) |*b| if (b.* != byte) {
             panic("SafeAllocator corrupted allocation data at *{x}", .{@intFromPtr(b)});
-        };
+        }
     }
 };
 

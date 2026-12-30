@@ -356,7 +356,7 @@ pub const Map = struct {
             const kv = m.array_hash_map.pop().?;
             gpa.free(kv.key);
             gpa.free(kv.value);
-        };
+        }
         for (other.array_hash_map.keys(), other.array_hash_map.values()) |key, value| {
             try m.put(key, value);
         }
@@ -445,7 +445,7 @@ pub const Map = struct {
             var max_chars_needed: usize = "\x00".len;
             if (options.zig_progress_handle) |handle| if (handle != std.os.windows.INVALID_HANDLE_VALUE) {
                 max_chars_needed += std.fmt.count("ZIG_PROGRESS={d}\x00", .{@intFromPtr(handle)});
-            };
+            }
             for (map.keys(), map.values()) |key, value| {
                 if (options.zig_progress_handle != null and eqlKeys(key, "ZIG_PROGRESS")) continue;
                 max_chars_needed += key.len + "=".len + value.len + "\x00".len;
@@ -468,7 +468,7 @@ pub const Map = struct {
             i += value.len;
             block[i] = 0;
             i += 1;
-        };
+        }
         for (map.keys(), map.values()) |key, value| {
             if (options.zig_progress_handle != null and eqlKeys(key, "ZIG_PROGRESS")) continue;
             i += try unicode.wtf8ToWtf16Le(block[i..], key);
@@ -812,7 +812,7 @@ pub fn createWindowsBlock(
         var needed_len: usize = "\x00".len;
         if (options.zig_progress_handle) |handle| if (handle != std.os.windows.INVALID_HANDLE_VALUE) {
             needed_len += std.fmt.count("ZIG_PROGRESS={d}\x00", .{@intFromPtr(handle)});
-        };
+        }
         var i: usize = 0;
         while (existing_block[i] != 0) {
             const start = i;
@@ -842,7 +842,7 @@ pub fn createWindowsBlock(
         i += value.len;
         block[i] = 0;
         i += 1;
-    };
+    }
     for (ranges[0..ranges_len]) |range| {
         const range_len = range.end - range.start;
         @memcpy(block[i..][0..range_len], existing_block[range.start..range.end]);

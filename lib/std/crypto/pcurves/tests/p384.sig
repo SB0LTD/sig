@@ -198,7 +198,7 @@ test "p384 multiplication with edge case scalars" {
         for (s) |byte| for (0..8) |i| {
             q = q.dbl();
             if ((byte >> @intCast(7 - i)) & 1 != 0) q = q.add(P384.basePoint);
-        };
+        }
         for ([_]P384{ P384.basePoint, p3 }, [_]P384{ q, q.dbl().add(q) }) |p, expected| {
             if (x % n == 0) {
                 try testing.expectError(error.IdentityElement, p.mul(s, .big));

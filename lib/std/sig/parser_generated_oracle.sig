@@ -29,15 +29,12 @@ const Def = enum {
     defContainerField,
     defBlockStatement,
     defStatement,
-    defStatementPrefix,
+    defNestingStatement,
+    defNestingStatementPrefix,
     defIfStatement,
-    defLabeledStatement,
-    defLoopStatement,
     defForStatement,
     defWhileStatement,
-    defBlockExprStatement,
-    defBlockExprPrefix,
-    defBlockExpr,
+    defElseStatement,
     defVarAssignStatement,
     defAssignExpr,
     defSingleAssignExpr,
@@ -306,7 +303,7 @@ const Def = enum {
 const Parser = struct {
     source: []const u8,
     i: usize,
-    depths: [288]u8,
+    depths: [285]u8,
     pub fn parseRoot(p: *Parser) Error!bool {
         const def_index = @backingInt(Def.defRoot);
         if (p.depths[def_index] > max_depth) return error.MaxDepth;
@@ -594,13 +591,13 @@ const Parser = struct {
             const pos_0 = p.i;
             if (try p.parseStatement()) break :blk_0 true;
             p.i = pos_0;
-            if (try p.parseKEYWORD_defer() and try p.parseBlockExprStatement()) break :blk_0 true;
+            if (try p.parseKEYWORD_defer() and try p.parseStatement()) break :blk_0 true;
             p.i = pos_0;
-            if (try p.parseKEYWORD_errdefer() and try p.parseBlockExprStatement()) break :blk_0 true;
+            if (try p.parseKEYWORD_errdefer() and try p.parseStatement()) break :blk_0 true;
             p.i = pos_0;
             if (blk_1: {
                 const pos_1 = p.i;
-                const match_1 = try p.parseStatementPrefix();
+                const match_1 = try p.parseNestingStatementPrefix();
                 p.i = pos_1;
                 break :blk_1 !match_1;
             } and (try p.parseKEYWORD_comptime() or true) and try p.parseVarAssignStatement()) break :blk_0 true;
@@ -615,19 +612,11 @@ const Parser = struct {
         defer p.depths[def_index] -= 1;
         return blk_0: {
             const pos_0 = p.i;
-            if (try p.parseIfStatement()) break :blk_0 true;
-            p.i = pos_0;
-            if (try p.parseLabeledStatement()) break :blk_0 true;
-            p.i = pos_0;
-            if (try p.parseKEYWORD_nosuspend() and try p.parseBlockExprStatement()) break :blk_0 true;
-            p.i = pos_0;
-            if (try p.parseKEYWORD_comptime() and try p.parseBlockExpr()) break :blk_0 true;
-            p.i = pos_0;
-            if (try p.parseKEYWORD_suspend() and try p.parseBlockExprStatement()) break :blk_0 true;
+            if (try p.parseNestingStatement()) break :blk_0 true;
             p.i = pos_0;
             if (blk_1: {
                 const pos_1 = p.i;
-                const match_1 = try p.parseStatementPrefix();
+                const match_1 = try p.parseNestingStatementPrefix();
                 p.i = pos_1;
                 break :blk_1 !match_1;
             } and (try p.parseKEYWORD_comptime() or true) and try p.parseAssignExpr() and try p.parseSEMICOLON()) break :blk_0 true;
@@ -635,16 +624,50 @@ const Parser = struct {
             break :blk_0 false;
         };
     }
-    pub fn parseStatementPrefix(p: *Parser) Error!bool {
-        const def_index = @backingInt(Def.defStatementPrefix);
+    pub fn parseNestingStatement(p: *Parser) Error!bool {
+        const def_index = @backingInt(Def.defNestingStatement);
         if (p.depths[def_index] > max_depth) return error.MaxDepth;
         p.depths[def_index] += 1;
         defer p.depths[def_index] -= 1;
         return blk_0: {
             const pos_0 = p.i;
-            if (try p.parseKEYWORD_if()) break :blk_0 true;
+            if ((try p.parseKEYWORD_comptime() or true) and try p.parseIfStatement()) break :blk_0 true;
             p.i = pos_0;
-            if ((try p.parseBlockLabel() or true) and blk_2: {
+            if ((try p.parseKEYWORD_comptime() or true) and (try p.parseBlockLabel() or true) and blk_2: {
+                const pos_2 = p.i;
+                if (try p.parseBlock()) break :blk_2 true;
+                p.i = pos_2;
+                if ((try p.parseKEYWORD_inline() or true) and blk_4: {
+                    const pos_4 = p.i;
+                    if (try p.parseForStatement()) break :blk_4 true;
+                    p.i = pos_4;
+                    if (try p.parseWhileStatement()) break :blk_4 true;
+                    p.i = pos_4;
+                    break :blk_4 false;
+                }) break :blk_2 true;
+                p.i = pos_2;
+                if (try p.parseSwitchExpr()) break :blk_2 true;
+                p.i = pos_2;
+                break :blk_2 false;
+            }) break :blk_0 true;
+            p.i = pos_0;
+            if (try p.parseKEYWORD_nosuspend() and try p.parseStatement()) break :blk_0 true;
+            p.i = pos_0;
+            if (try p.parseKEYWORD_suspend() and try p.parseStatement()) break :blk_0 true;
+            p.i = pos_0;
+            break :blk_0 false;
+        };
+    }
+    pub fn parseNestingStatementPrefix(p: *Parser) Error!bool {
+        const def_index = @backingInt(Def.defNestingStatementPrefix);
+        if (p.depths[def_index] > max_depth) return error.MaxDepth;
+        p.depths[def_index] += 1;
+        defer p.depths[def_index] -= 1;
+        return blk_0: {
+            const pos_0 = p.i;
+            if ((try p.parseKEYWORD_comptime() or true) and try p.parseKEYWORD_if()) break :blk_0 true;
+            p.i = pos_0;
+            if ((try p.parseKEYWORD_comptime() or true) and (try p.parseBlockLabel() or true) and blk_2: {
                 const pos_2 = p.i;
                 if (try p.parseLBRACE()) break :blk_2 true;
                 p.i = pos_2;
@@ -664,8 +687,6 @@ const Parser = struct {
             p.i = pos_0;
             if (try p.parseKEYWORD_nosuspend()) break :blk_0 true;
             p.i = pos_0;
-            if (try p.parseKEYWORD_comptime() and try p.parseBlockExprPrefix()) break :blk_0 true;
-            p.i = pos_0;
             break :blk_0 false;
         };
     }
@@ -676,9 +697,9 @@ const Parser = struct {
         defer p.depths[def_index] -= 1;
         return blk_0: {
             const pos_0 = p.i;
-            if (try p.parseIfPrefix() and try p.parseBlockExpr() and blk_2: {
+            if (try p.parseIfPrefix() and try p.parseNestingStatement() and blk_2: {
                 const pos_2 = p.i;
-                if (try p.parseKEYWORD_else() and (try p.parsePayload() or true) and try p.parseStatement()) break :blk_2 true;
+                if (try p.parseKEYWORD_else() and (try p.parsePayload() or true) and try p.parseElseStatement()) break :blk_2 true;
                 p.i = pos_2;
                 if (blk_3: {
                     const pos_3 = p.i;
@@ -692,54 +713,19 @@ const Parser = struct {
             p.i = pos_0;
             if (try p.parseIfPrefix() and blk_1: {
                 const pos_1 = p.i;
-                const match_1 = try p.parseBlockExprPrefix();
+                const match_1 = try p.parseNestingStatementPrefix();
                 p.i = pos_1;
                 break :blk_1 !match_1;
             } and try p.parseAssignExpr() and blk_2: {
                 const pos_2 = p.i;
-                if (try p.parseSEMICOLON()) break :blk_2 true;
+                if (try p.parseKEYWORD_else() and (try p.parsePayload() or true) and try p.parseElseStatement()) break :blk_2 true;
                 p.i = pos_2;
-                if (try p.parseKEYWORD_else() and (try p.parsePayload() or true) and try p.parseStatement()) break :blk_2 true;
-                p.i = pos_2;
-                break :blk_2 false;
-            }) break :blk_0 true;
-            p.i = pos_0;
-            break :blk_0 false;
-        };
-    }
-    pub fn parseLabeledStatement(p: *Parser) Error!bool {
-        const def_index = @backingInt(Def.defLabeledStatement);
-        if (p.depths[def_index] > max_depth) return error.MaxDepth;
-        p.depths[def_index] += 1;
-        defer p.depths[def_index] -= 1;
-        return blk_0: {
-            const pos_0 = p.i;
-            if ((try p.parseBlockLabel() or true) and blk_2: {
-                const pos_2 = p.i;
-                if (try p.parseBlock()) break :blk_2 true;
-                p.i = pos_2;
-                if (try p.parseLoopStatement()) break :blk_2 true;
-                p.i = pos_2;
-                if (try p.parseSwitchExpr()) break :blk_2 true;
-                p.i = pos_2;
-                break :blk_2 false;
-            }) break :blk_0 true;
-            p.i = pos_0;
-            break :blk_0 false;
-        };
-    }
-    pub fn parseLoopStatement(p: *Parser) Error!bool {
-        const def_index = @backingInt(Def.defLoopStatement);
-        if (p.depths[def_index] > max_depth) return error.MaxDepth;
-        p.depths[def_index] += 1;
-        defer p.depths[def_index] -= 1;
-        return blk_0: {
-            const pos_0 = p.i;
-            if ((try p.parseKEYWORD_inline() or true) and blk_2: {
-                const pos_2 = p.i;
-                if (try p.parseForStatement()) break :blk_2 true;
-                p.i = pos_2;
-                if (try p.parseWhileStatement()) break :blk_2 true;
+                if (try p.parseSEMICOLON() and blk_3: {
+                    const pos_3 = p.i;
+                    const match_3 = try p.parseKEYWORD_else();
+                    p.i = pos_3;
+                    break :blk_3 !match_3;
+                }) break :blk_2 true;
                 p.i = pos_2;
                 break :blk_2 false;
             }) break :blk_0 true;
@@ -754,9 +740,9 @@ const Parser = struct {
         defer p.depths[def_index] -= 1;
         return blk_0: {
             const pos_0 = p.i;
-            if (try p.parseForPrefix() and try p.parseBlockExpr() and blk_2: {
+            if (try p.parseForPrefix() and try p.parseNestingStatement() and blk_2: {
                 const pos_2 = p.i;
-                if (try p.parseKEYWORD_else() and try p.parseStatement()) break :blk_2 true;
+                if (try p.parseKEYWORD_else() and try p.parseElseStatement()) break :blk_2 true;
                 p.i = pos_2;
                 if (blk_3: {
                     const pos_3 = p.i;
@@ -770,14 +756,19 @@ const Parser = struct {
             p.i = pos_0;
             if (try p.parseForPrefix() and blk_1: {
                 const pos_1 = p.i;
-                const match_1 = try p.parseBlockExprPrefix();
+                const match_1 = try p.parseNestingStatementPrefix();
                 p.i = pos_1;
                 break :blk_1 !match_1;
             } and try p.parseAssignExpr() and blk_2: {
                 const pos_2 = p.i;
-                if (try p.parseSEMICOLON()) break :blk_2 true;
+                if (try p.parseKEYWORD_else() and try p.parseElseStatement()) break :blk_2 true;
                 p.i = pos_2;
-                if (try p.parseKEYWORD_else() and try p.parseStatement()) break :blk_2 true;
+                if (try p.parseSEMICOLON() and blk_3: {
+                    const pos_3 = p.i;
+                    const match_3 = try p.parseKEYWORD_else();
+                    p.i = pos_3;
+                    break :blk_3 !match_3;
+                }) break :blk_2 true;
                 p.i = pos_2;
                 break :blk_2 false;
             }) break :blk_0 true;
@@ -792,9 +783,9 @@ const Parser = struct {
         defer p.depths[def_index] -= 1;
         return blk_0: {
             const pos_0 = p.i;
-            if (try p.parseWhilePrefix() and try p.parseBlockExpr() and blk_2: {
+            if (try p.parseWhilePrefix() and try p.parseNestingStatement() and blk_2: {
                 const pos_2 = p.i;
-                if (try p.parseKEYWORD_else() and (try p.parsePayload() or true) and try p.parseStatement()) break :blk_2 true;
+                if (try p.parseKEYWORD_else() and (try p.parsePayload() or true) and try p.parseElseStatement()) break :blk_2 true;
                 p.i = pos_2;
                 if (blk_3: {
                     const pos_3 = p.i;
@@ -808,14 +799,19 @@ const Parser = struct {
             p.i = pos_0;
             if (try p.parseWhilePrefix() and blk_1: {
                 const pos_1 = p.i;
-                const match_1 = try p.parseBlockExprPrefix();
+                const match_1 = try p.parseNestingStatementPrefix();
                 p.i = pos_1;
                 break :blk_1 !match_1;
             } and try p.parseAssignExpr() and blk_2: {
                 const pos_2 = p.i;
-                if (try p.parseSEMICOLON()) break :blk_2 true;
+                if (try p.parseKEYWORD_else() and (try p.parsePayload() or true) and try p.parseElseStatement()) break :blk_2 true;
                 p.i = pos_2;
-                if (try p.parseKEYWORD_else() and (try p.parsePayload() or true) and try p.parseStatement()) break :blk_2 true;
+                if (try p.parseSEMICOLON() and blk_3: {
+                    const pos_3 = p.i;
+                    const match_3 = try p.parseKEYWORD_else();
+                    p.i = pos_3;
+                    break :blk_3 !match_3;
+                }) break :blk_2 true;
                 p.i = pos_2;
                 break :blk_2 false;
             }) break :blk_0 true;
@@ -823,45 +819,38 @@ const Parser = struct {
             break :blk_0 false;
         };
     }
-    pub fn parseBlockExprStatement(p: *Parser) Error!bool {
-        const def_index = @backingInt(Def.defBlockExprStatement);
+    pub fn parseElseStatement(p: *Parser) Error!bool {
+        const def_index = @backingInt(Def.defElseStatement);
         if (p.depths[def_index] > max_depth) return error.MaxDepth;
         p.depths[def_index] += 1;
         defer p.depths[def_index] -= 1;
         return blk_0: {
             const pos_0 = p.i;
-            if (try p.parseBlockExpr()) break :blk_0 true;
+            if (try p.parseNestingStatement()) break :blk_0 true;
             p.i = pos_0;
             if (blk_1: {
                 const pos_1 = p.i;
-                const match_1 = try p.parseBlockExprPrefix();
+                const match_1 = try p.parseNestingStatementPrefix();
                 p.i = pos_1;
                 break :blk_1 !match_1;
-            } and try p.parseAssignExpr() and try p.parseSEMICOLON()) break :blk_0 true;
-            p.i = pos_0;
-            break :blk_0 false;
-        };
-    }
-    pub fn parseBlockExprPrefix(p: *Parser) Error!bool {
-        const def_index = @backingInt(Def.defBlockExprPrefix);
-        if (p.depths[def_index] > max_depth) return error.MaxDepth;
-        p.depths[def_index] += 1;
-        defer p.depths[def_index] -= 1;
-        return blk_0: {
-            const pos_0 = p.i;
-            if ((try p.parseBlockLabel() or true) and try p.parseLBRACE()) break :blk_0 true;
-            p.i = pos_0;
-            break :blk_0 false;
-        };
-    }
-    pub fn parseBlockExpr(p: *Parser) Error!bool {
-        const def_index = @backingInt(Def.defBlockExpr);
-        if (p.depths[def_index] > max_depth) return error.MaxDepth;
-        p.depths[def_index] += 1;
-        defer p.depths[def_index] -= 1;
-        return blk_0: {
-            const pos_0 = p.i;
-            if ((try p.parseBlockLabel() or true) and try p.parseBlock()) break :blk_0 true;
+            } and (try p.parseKEYWORD_comptime() or true) and try p.parseAssignExpr() and blk_2: {
+                const pos_2 = p.i;
+                if (blk_3: {
+                    const pos_3 = p.i;
+                    const match_3 = try p.parseKEYWORD_else();
+                    p.i = pos_3;
+                    break :blk_3 match_3;
+                }) break :blk_2 true;
+                p.i = pos_2;
+                if (try p.parseSEMICOLON() and blk_3: {
+                    const pos_3 = p.i;
+                    const match_3 = try p.parseKEYWORD_else();
+                    p.i = pos_3;
+                    break :blk_3 !match_3;
+                }) break :blk_2 true;
+                p.i = pos_2;
+                break :blk_2 false;
+            }) break :blk_0 true;
             p.i = pos_0;
             break :blk_0 false;
         };

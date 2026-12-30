@@ -1427,7 +1427,7 @@ const Fuzzer = struct {
                 .copy = .{ .order_i = order_i },
             };
             i.* = data.order[order_i];
-        };
+        }
 
         const skip = f.run(data.uid_slices.entries.len);
         if (!skip and f.isFresh()) {

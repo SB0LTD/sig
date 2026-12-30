@@ -381,7 +381,7 @@ fn allocSlow(
     defer if (cur_new_node) |node| {
         node.next = null; // optimize for empty free list
         arena.pushFreeList(node, node);
-    };
+    }
 
     retry: while (true) {
         const first_node: ?*Node, const prev_size: usize = first_node: {

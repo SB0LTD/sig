@@ -5074,7 +5074,7 @@ pub fn getSwitchBlock(zir: *const Zir, switch_inst: Inst.Index) UnwrappedSwitchB
     }
     if (multi_case_ranges_lens) |ranges_lens| for (ranges_lens) |ranges_len| {
         total_items_len += 2 * ranges_len;
-    };
+    }
     const item_infos: []const Inst.SwitchBlock.ItemInfo =
         @ptrCast(zir.extra[extra_index..][0..total_items_len]);
     extra_index += item_infos.len;

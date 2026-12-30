@@ -397,7 +397,7 @@ fn enqueueConnection(
         error.Canceled => |e| return e,
         else => |e| e, // other errors go in the result queue
     };
-    errdefer if (result) |s| s.close(io) else |_| {};
+    errdefer if (result) |s| s.close(io) else |_| {}
     queue.putOne(io, result) catch |err| switch (err) {
         error.Canceled => |e| return e,
         error.Closed => unreachable, // `queue` must not be closed

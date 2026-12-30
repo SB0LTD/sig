@@ -5968,7 +5968,7 @@ pub const Function = struct {
                             const index_ty = index.typeOfWip(wip);
                             if (!index_ty.isVector(wip.builder)) continue;
                             return index_ty.changeScalarAssumeCapacity(base_ty, wip.builder);
-                        };
+                        }
                         return base_ty;
                     },
                     .insertelement => wip.extraData(InsertElement, instruction.data).val.typeOfWip(wip),
@@ -6161,7 +6161,7 @@ pub const Function = struct {
                             const index_ty = index.typeOf(function_index, builder);
                             if (!index_ty.isVector(builder)) continue;
                             return index_ty.changeScalarAssumeCapacity(base_ty, builder);
-                        };
+                        }
                         return base_ty;
                     },
                     .insertelement => function.extraData(InsertElement, instruction.data)
@@ -8804,7 +8804,7 @@ pub const Constant = enum(u32) {
                             const index_ty = index.typeOf(builder);
                             if (!index_ty.isVector(builder)) continue;
                             return index_ty.changeScalarAssumeCapacity(base_ty, builder);
-                        };
+                        }
                         return base_ty;
                     },
                     .add,

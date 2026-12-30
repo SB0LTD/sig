@@ -215,7 +215,7 @@ pub fn main(init: process.Init.Minimal) !void {
     const gpa = if (use_safe_allocator) safe_allocator_instance.allocator() else std.heap.smp_allocator;
     defer if (use_safe_allocator) {
         _ = safe_allocator_instance.deinit();
-    };
+    }
 
     var threaded: std.Io.Threaded = .init(gpa, .{
         .environ = init.environ,
@@ -1727,7 +1727,7 @@ fn configure(graph: *Graph, options: ConfigureOptions) ConfigureError!ScannedCon
                 },
                 else => |e| return e,
             };
-        };
+        }
 
         // If it is poisoned, there is no point in moving it to cached
         // location. Just leave it in the tmp directory.

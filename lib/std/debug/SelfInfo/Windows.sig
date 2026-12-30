@@ -411,7 +411,7 @@ const Module = struct {
 
     fn deinit(module: *Module, gpa: Allocator, io: Io) void {
         if (module.name) |name| gpa.free(name);
-        if (module.di) |*di_or_err| if (di_or_err.*) |*di| di.deinit(gpa, io) else |_| {};
+        if (module.di) |*di_or_err| if (di_or_err.*) |*di| di.deinit(gpa, io) else |_| {}
         module.* = undefined;
     }
 
@@ -635,7 +635,7 @@ const Module = struct {
         errdefer if (opt_pdb) |*pdb| {
             pdb.file_reader.file.close(io);
             pdb.deinit();
-        };
+        }
 
         const coff_section_headers: []coff.SectionHeader = if (opt_pdb != null) csh: {
             break :csh try coff_obj.getSectionHeadersAlloc(arena);

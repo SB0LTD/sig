@@ -114,7 +114,7 @@ pub fn Inverter(comptime modulus: comptime_int, comptime words: comptime_int) ty
                 if (reduce) c[r] += @as(i128, m_limbs[i]) *% md[r];
                 if (i > 0) out[r][i - 1] = @intCast(c[r] & m62);
                 c[r] >>= 62;
-            };
+            }
             inline for (0..2) |r| out[r][n - 1] = @intCast(c[r]);
             return out;
         }
@@ -145,7 +145,7 @@ pub fn Inverter(comptime modulus: comptime_int, comptime words: comptime_int) ty
                 var p: Matrix = undefined;
                 inline for (0..2) |i| inline for (0..2) |j| {
                     p[i][j] = h[i][0] *% t[0][j] + h[i][1] *% t[1][j];
-                };
+                }
                 t = p;
             }
             return .{ zeta, t };

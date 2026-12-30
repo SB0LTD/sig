@@ -5389,7 +5389,7 @@ fn dumpValuesInner(isel: *Select, which: WhichValues) !void {
                     try stderr.print("{s}%{d}", .{ if (first) " <- " else ", ", @backingInt(aii) });
                 }
                 first = false;
-            };
+            }
             if (reverse_live_registers.get(vi)) |ra| {
                 try stderr.print("{s}{t}", .{ if (first) " <- " else ", ", ra });
                 first = false;
@@ -5408,7 +5408,7 @@ fn dumpValuesInner(isel: *Select, which: WhichValues) !void {
                 root_entry.value + 1,
             );
             if (part_index == 0) break;
-        };
+        }
     }
     try stderr.print("# End LA ISelect Value Dump: {f}\n", .{nav.fqn.fmt(ip)});
 }
@@ -5444,7 +5444,7 @@ fn printValueAndParts(isel: *Select, writer: *std.Io.Writer, target_vi: Value.In
                 root_entry.value + 1,
             );
             if (part_index == 0) break;
-        };
+        }
 
         if (roots.count() != 0)
             try writer.writeByte('\n');
@@ -6006,7 +6006,7 @@ fn loadReg(
                 if ((small_off & 0b11) == 0) {
                     return isel.emit(.@"ldox4.w"(dst, base, @intCast(@divExact(small_off, 4))));
                 }
-            };
+            }
         },
         8 => {
             if (std.math.cast(i12, offset)) |small_off| return isel.emit(.@"ld.d"(dst, base, small_off));

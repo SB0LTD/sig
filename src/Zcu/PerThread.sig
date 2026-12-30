@@ -166,7 +166,7 @@ pub fn update(
             comp.mutex.lockUncancelable(io);
             defer comp.mutex.unlock(io);
             comp.time_report.?.stats.real_ns_files = ns;
-        };
+        }
 
         var astgen_group: Io.Group = .init;
         defer astgen_group.cancel(io);

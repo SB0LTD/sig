@@ -6409,7 +6409,7 @@ pub fn deinit(ip: *InternPool, gpa: Allocator, io: Io) void {
                 namespace.comptime_decls.deinit(gpa);
                 namespace.test_decls.deinit(gpa);
             }
-        };
+        }
         const maps = local.getMutableMaps(gpa, io);
         if (maps.mutate.len > 0) for (maps.view().items(.@"0")) |*map| map.deinit(gpa);
         local.mutate.arena.promote(gpa).deinit();

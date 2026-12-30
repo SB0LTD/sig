@@ -76,7 +76,7 @@ pub fn make(
                 for (exclude_extensions) |ext| man.hash.addBytes(ext.slice(conf));
                 if (include_extensions) |includes| for (includes) |inc| {
                     man.hash.addBytes(inc.slice(conf));
-                };
+                }
 
                 const src_lazy_path = conf_dir.src_path.get(conf);
                 const need_derived_inputs = try step.addDirectoryWatchInput(maker, src_lazy_path);

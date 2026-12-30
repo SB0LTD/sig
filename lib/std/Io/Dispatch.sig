@@ -4189,17 +4189,17 @@ fn spawn(ev: *Evented, options: process.SpawnOptions) process.SpawnError!Spawned
     const stdin_pipe = if (options.stdin == .pipe) try pipe2(pipe_flags) else undefined;
     errdefer if (options.stdin == .pipe) {
         destroyPipe(stdin_pipe);
-    };
+    }
 
     const stdout_pipe = if (options.stdout == .pipe) try pipe2(pipe_flags) else undefined;
     errdefer if (options.stdout == .pipe) {
         destroyPipe(stdout_pipe);
-    };
+    }
 
     const stderr_pipe = if (options.stderr == .pipe) try pipe2(pipe_flags) else undefined;
     errdefer if (options.stderr == .pipe) {
         destroyPipe(stderr_pipe);
-    };
+    }
 
     const any_ignore =
         options.stdin == .ignore or options.stdout == .ignore or options.stderr == .ignore;

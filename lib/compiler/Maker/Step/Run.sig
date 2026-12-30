@@ -1087,7 +1087,7 @@ const FuzzTestRunner = struct {
             errdefer for (instances[0..id]) |*spawned| {
                 spawned.child.kill(io);
                 spawned.progress_node.end();
-            };
+            }
             instance.child = try process.spawn(io, spawn_options);
             instance.progress_node = progress_node.start("starting fuzzer", 0);
         }
@@ -1609,7 +1609,7 @@ fn evalZigTest(
                 step.result_peak_rss,
                 child.resource_usage_statistics.getMaxRss() orelse 0,
             );
-        };
+        }
 
         switch (try waitZigTest(
             graph.arena,
@@ -1904,7 +1904,7 @@ fn evalGeneric(
         if (stderr_is_diagnostic) {
             try step.setResultStderr(maker.gpa, bytes);
         }
-    };
+    }
 
     step.result_peak_rss = child.resource_usage_statistics.getMaxRss() orelse 0;
 

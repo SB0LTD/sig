@@ -205,7 +205,7 @@ pub fn StaticMap(comptime Enum: type) type {
                 const tag: Enum = @fromBackingInt(@intCast(f_value));
                 static_key_pairs[i] = .{ encoded, tag };
                 enum_to_oid.set(tag, encoded);
-            };
+            }
 
             const oid_to_enum = std.StaticStringMap(Enum).initComptime(static_key_pairs);
             if (oid_to_enum.values().len != enum_info.field_names.len) @compileError(error_msg);

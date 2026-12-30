@@ -1281,7 +1281,7 @@ pub const Manifest = struct {
             defer if (!input_path.request_handle) opened_dir.close(io) else {
                 input_path.handle = .{ .dir = opened_dir };
                 input_path.have_handle = true;
-            };
+            }
 
             assert(!stat_path_ok);
             const actual_stat = opened_dir.stat(io) catch |err| switch (err) {
@@ -1323,7 +1323,7 @@ pub const Manifest = struct {
             defer if (!input_path.request_handle) opened_file.close(io) else {
                 input_path.handle = .{ .file = opened_file };
                 input_path.have_handle = true;
-            };
+            }
 
             assert(!stat_path_ok);
             const actual_stat = opened_file.stat(io) catch |err| switch (err) {
@@ -1467,7 +1467,7 @@ pub const Manifest = struct {
             defer if (!input_path.request_handle) opened_dir.close(io) else {
                 input_path.handle = .{ .dir = opened_dir };
                 input_path.have_handle = true;
-            };
+            }
 
             const actual_stat = opened_dir.stat(io) catch |err| switch (err) {
                 error.Canceled => |e| return e,
@@ -1515,7 +1515,7 @@ pub const Manifest = struct {
             defer if (!input_path.request_handle) opened_file.close(io) else {
                 input_path.handle = .{ .file = opened_file };
                 input_path.have_handle = true;
-            };
+            }
 
             const actual_stat = opened_file.stat(io) catch |err| switch (err) {
                 error.Canceled => |e| return e,

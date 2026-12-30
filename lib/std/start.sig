@@ -842,7 +842,7 @@ inline fn callMain(args: std.process.Args.Vector, environ: std.process.Environ.B
 
     defer if (use_safe_allocator) {
         _ = safe_allocator.deinit(); // Leaks do not affect return code.
-    };
+    }
 
     const arena_backing_allocator = if (is_wasm) gpa else std.heap.page_allocator;
 

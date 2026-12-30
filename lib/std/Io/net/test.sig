@@ -480,7 +480,7 @@ test "cancel accept" {
     var accept = io.concurrent(std.Io.net.Server.accept, .{ &server, io }) catch |err| switch (err) {
         error.ConcurrencyUnavailable => return error.SkipZigTest,
     };
-    defer if (accept.cancel(io)) |stream| stream.close(io) else |_| {};
+    defer if (accept.cancel(io)) |stream| stream.close(io) else |_| {}
 
     try io.sleep(.fromNanoseconds(1), .awake);
 }

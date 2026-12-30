@@ -177,7 +177,7 @@ fn mainServer(init: std.process.Init.Minimal) !void {
                 var gpa_instance: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
                 defer if (gpa_instance.deinit() != 0) {
                     @panic("internal test runner memory leak");
-                };
+                }
                 const gpa = gpa_instance.allocator();
                 var io_instance: Io.Threaded = .init(gpa, .{
                     .argv0 = .init(init.args),

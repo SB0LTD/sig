@@ -6,7 +6,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var gpa_state: std.heap.DebugAllocator(.{ .safety = true }) = .{};
     defer if (gpa_state.deinit() != .ok) {
         @panic("found memory leaks");
-    };
+    }
     const gpa = gpa_state.allocator();
 
     var threaded: Io.Threaded = .init(gpa, .{

@@ -5083,7 +5083,7 @@ fn airAssembly(cg: *CodeGen, inst: Air.Inst.Index) !?Id {
                 var i: usize = 0;
                 errdefer for (notes[0..i]) |*note| {
                     note.deinit(zcu.gpa);
-                };
+                }
 
                 while (i < ass.errors.items.len) : (i += 1) {
                     notes[i] = try Zcu.ErrorMsg.init(zcu.gpa, src_loc, "{s}", .{ass.errors.items[i].msg});

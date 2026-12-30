@@ -4833,7 +4833,7 @@ fn airSwitchBr(f: *Function, inst: Air.Inst.Index, is_dispatch_loop: bool) !void
 
     defer if (is_dispatch_loop) {
         assert(f.loop_switch_conds.remove(inst));
-    };
+    }
 
     const liveness = try f.liveness.getSwitchBr(gpa, inst, switch_br.cases_len + 1);
     defer gpa.free(liveness.deaths);

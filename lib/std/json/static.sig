@@ -235,7 +235,7 @@ pub fn innerParse(
     errdefer if (options.diagnostics) |diag| {
         source.saveDiagnostics();
         diag.recordContext(@typeName(T));
-    };
+    }
     switch (@typeInfo(T)) {
         .bool => {
             return switch (try source.next()) {

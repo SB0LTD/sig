@@ -661,7 +661,7 @@ fn genBodyDebugScope(
         self.file = old_file;
         self.inlined_at = old_inlined_at;
         self.base_line = old_base_line;
-    };
+    }
 
     const old_scope = self.scope;
     defer self.scope = old_scope;
@@ -2088,7 +2088,7 @@ fn airSwitchBr(self: *FuncGen, inst: Air.Inst.Index, is_dispatch_loop: bool) Tod
     }
     defer if (is_dispatch_loop) {
         assert(self.switch_dispatch_info.remove(inst));
-    };
+    }
 
     // Generate the initial dispatch.
     // If this is a simple `switch_br`, this is the only dispatch.

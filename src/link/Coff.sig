@@ -5730,7 +5730,7 @@ pub fn prelink(coff: *Coff, prog_node: std.Progress.Node) link.Error!void {
                 };
 
                 break :lib;
-            };
+            }
 
             return comp.link_diags.failParse(
                 lib.ioi.path(coff),
@@ -5833,7 +5833,7 @@ pub fn updateContainerType(
         if (lazy.value.pending_index <= lmi) continue;
         // This type has changed on this incremental update, so update the lazy code/data.
         try coff.genLazy(pt, .{ .kind = lazy.key, .index = @intCast(lmi) });
-    };
+    }
 }
 
 pub fn uavSymbol(
@@ -6918,7 +6918,7 @@ fn genPending(coff: *Coff, pt: Zcu.PerThread) Error!void {
     while (lazy_it.next()) |lazy| while (lazy.value.pending_index < lazy.value.map.count()) {
         try coff.genLazy(pt, .{ .kind = lazy.key, .index = lazy.value.pending_index });
         lazy.value.pending_index += 1;
-    };
+    }
 }
 
 fn genUav(

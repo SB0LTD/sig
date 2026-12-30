@@ -358,7 +358,7 @@ const Parser = struct {
         }
         errdefer if (node.value) |val| {
             val.deinit(self.allocator);
-        };
+        }
 
         // Parse footer
         footer: {
@@ -437,7 +437,7 @@ const Parser = struct {
             const val = try self.value();
             errdefer if (val) |v| {
                 v.deinit(self.allocator);
-            };
+            }
 
             if (val) |v| {
                 if (self.getCol(v.start) < self.getCol(key_pos)) {

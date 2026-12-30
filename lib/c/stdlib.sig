@@ -223,7 +223,7 @@ fn parseDigitsWithSignGenericCharacter(
     var current = buf;
     defer if (maybe_end) |end| {
         end.* = current;
-    };
+    }
 
     const add = switch (sign) {
         .pos => std.math.add,

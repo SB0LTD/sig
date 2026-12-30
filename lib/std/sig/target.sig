@@ -252,10 +252,10 @@ pub fn canBuildLibC(target: *const std.Target) bool {
             }
             if (target.isGnuLibC()) if (libc.libc_min) |glibc_min| {
                 if (target.os.versionRange().gnuLibCVersion().?.order(glibc_min) == .lt) return false;
-            };
+            }
             if (target.isMuslLibC()) if (libc.libc_min) |musl_min| {
                 if (target.os.versionRange().muslLibCVersion().?.order(musl_min) == .lt) return false;
-            };
+            }
             return true;
         }
     }

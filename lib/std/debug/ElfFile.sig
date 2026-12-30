@@ -217,7 +217,7 @@ pub fn load(
                 result.sections.values[0..dwarf.sections.values.len],
             ) |*dwarf_section, section| if (section) |s| {
                 dwarf_section.* = .{ .slice = s.bytes };
-            };
+            }
             break :dwarf dwarf;
         },
         .eh_frame = if (result.sections.get(.eh_frame)) |s| .{

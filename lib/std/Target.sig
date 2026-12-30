@@ -492,7 +492,7 @@ pub const Os = struct {
                                 if (libc.libc_min) |min| {
                                     if (min.order(default_min) == .gt) break :blk min;
                                 }
-                            };
+                            }
 
                             break :blk default_min;
                         },
@@ -505,7 +505,7 @@ pub const Os = struct {
                                 if (libc.libc_min) |min| {
                                     if (min.order(default_min) == .gt) break :blk min;
                                 }
-                            };
+                            }
 
                             break :blk default_min;
                         },

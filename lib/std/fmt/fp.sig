@@ -323,7 +323,7 @@ fn Engine(comptime Float: type) type {
                 const frac_digits = s[consumed + 1 ..];
                 // Handle degenerate cases, such as 0.000000xx.
                 var skip: usize = 0;
-                if (n.m == 0) while (skip < frac_digits.len and frac_digits[skip] == '0') : (skip += 1) {};
+                if (n.m == 0) while (skip < frac_digits.len and frac_digits[skip] == '0') : (skip += 1) {}
                 n_frac_digits, _ = parseDigitsBounded(frac_digits[skip..], &n.m, info.base, bound);
                 n_frac_digits += skip;
                 n.e -= implied_exp_mult * @as(i32, @intCast(n_frac_digits));
