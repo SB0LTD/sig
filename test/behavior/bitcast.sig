@@ -606,6 +606,37 @@ test "@bitCast deeply nested arrays to scalar" {
     try comptime static.doTheTest(src);
 }
 
+test "@bitCast between nested arrays" {
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
+
+    const static = struct {
+        fn doTheTest(src: [2][1][3][5]u4) !void {
+            const arr: [10][4]u3 = @bitCast(src);
+            try expect(std.mem.eql(u3, &arr[0], &.{ 1, 2, 5, 7 }));
+            try expect(std.mem.eql(u3, &arr[1], &.{ 0, 0, 5, 6 }));
+            try expect(std.mem.eql(u3, &arr[2], &.{ 6, 7, 3, 7 }));
+            try expect(std.mem.eql(u3, &arr[3], &.{ 1, 0, 3, 5 }));
+            try expect(std.mem.eql(u3, &arr[4], &.{ 7, 4, 3, 0 }));
+            try expect(std.mem.eql(u3, &arr[5], &.{ 0, 4, 0, 0 }));
+            try expect(std.mem.eql(u3, &arr[6], &.{ 4, 6, 7, 7 }));
+            try expect(std.mem.eql(u3, &arr[7], &.{ 6, 6, 7, 5 }));
+            try expect(std.mem.eql(u3, &arr[8], &.{ 5, 6, 6, 1 }));
+            try expect(std.mem.eql(u3, &arr[9], &.{ 7, 0, 2, 4 }));
+        }
+    };
+    const src: [2][1][3][5]u4 = .{ .{.{
+        .{ 0x1, 0x5, 0xF, 0x0, 0x4 },
+        .{ 0xD, 0xE, 0xF, 0xE, 0x1 },
+        .{ 0xC, 0xA, 0x7, 0xE, 0x0 },
+    }}, .{.{
+        .{ 0x0, 0x2, 0x0, 0x4, 0xF },
+        .{ 0xF, 0x6, 0xF, 0xB, 0x5 },
+        .{ 0xB, 0x3, 0x7, 0x8, 0x8 },
+    }} };
+    try static.doTheTest(src);
+    try comptime static.doTheTest(src);
+}
+
 test "@bitCast between float and vector" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
@@ -660,6 +691,72 @@ test "@bitCast to vectors of f80 and f128" {
                 try expect(f[0] == 1.0 + 0x1p-112);
                 try expect(f[1] == -2.5);
             }
+        }
+    };
+    try static.doTheTest();
+    try comptime static.doTheTest();
+}
+
+test "@bitCast between float and array" {
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
+
+    const static = struct {
+        fn doTheTest() !void {
+            {
+                var a: [5]u16 = undefined;
+                a = .{ 0xf5c3, 0x5c28, 0xc28f, 0xc8f5, 0x4000 };
+                const f: f80 = @bitCast(a);
+                try expect(f == 3.14);
+            }
+            {
+                var f: f80 = undefined;
+                f = 3.14;
+                const a: [5]u16 = @bitCast(f);
+                try expect(std.mem.eql(u16, &a, &.{ 0xf5c3, 0x5c28, 0xc28f, 0xc8f5, 0x4000 }));
+            }
+            {
+                var a: [4]u32 = undefined;
+                a = .{ 0x51eb851f, 0xeb851eb8, 0x851eb851, 0x400191eb };
+                const f: f128 = @bitCast(a);
+                try expect(f == 6.28);
+            }
+            {
+                var f: f128 = undefined;
+                f = 6.28;
+                const a: [4]u32 = @bitCast(f);
+                try expect(std.mem.eql(u32, &a, &.{ 0x51eb851f, 0xeb851eb8, 0x851eb851, 0x400191eb }));
+            }
+        }
+    };
+    try static.doTheTest();
+    try comptime static.doTheTest();
+}
+
+test "@bitCast between types with different @sizeOf" {
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
+
+    const static = struct {
+        fn doTheTest() !void {
+            var a: [3]u8 = undefined;
+            a = .{ 0xf5, 0x5c, 0x28 };
+            const u: u24 = @bitCast(a);
+            try expect(u == 0x285cf5);
+            const i: i24 = @bitCast(a);
+            try expect(i == 0x285cf5);
+            const v: @Vector(3, u8) = @bitCast(u);
+            try expect(v[0] == 0xf5);
+            try expect(v[1] == 0x5c);
+            try expect(v[2] == 0x28);
+            const u_again: u24 = @bitCast(v);
+            try expect(u_again == 0x285cf5);
+            const i_again: i24 = @bitCast(v);
+            try expect(i_again == 0x285cf5);
+            const a_from_u: [3]u8 = @bitCast(u);
+            try expect(std.mem.eql(u8, &a, &a_from_u));
+            const a_from_i: [3]u8 = @bitCast(i);
+            try expect(std.mem.eql(u8, &a, &a_from_i));
+            const a_from_v: [3]u8 = @bitCast(v);
+            try expect(std.mem.eql(u8, &a, &a_from_v));
         }
     };
     try static.doTheTest();

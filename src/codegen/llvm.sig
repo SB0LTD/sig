@@ -43,7 +43,7 @@ pub fn legalizeFeatures(target: *const std.Target) ?*const Air.Legalize.Features
             .expand_int_from_float_safe = true,
             .expand_int_from_float_optimized_safe = true,
 
-            .scalarize_bit_cast_array = true,
+            .scalarize_bit_cast_array = endian != .little,
             // LLVM's `bitcast` on vectors places element 0 in the least significant bits on
             // little-endian targets, which matches our semantics; but it does the opposite on
             // big-endian targets, so in that case we need to scalarize.
