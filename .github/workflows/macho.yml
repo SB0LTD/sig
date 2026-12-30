@@ -37,6 +37,8 @@ jobs:
       - name: Test the reader of the outputs
         run: '"$SIG" test test/link/macho/check.sig'
       - name: Build the compiler without LLVM
+        env:
+          SIG_DEV: full # programs for x86-64 too, and the checker for this machine
         run: bash ci/build-sb0-codegen.sh "$SIG" "$RUNNER_TEMP/compiler/bin/sig" "$RUNNER_TEMP/compiler-cache"
       - name: Build the programs and read them back
         run: bash ci/test-macho.sh build "$RUNNER_TEMP/compiler/bin/sig" "$RUNNER_TEMP/programs"

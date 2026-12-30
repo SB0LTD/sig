@@ -2,6 +2,7 @@
 # Build a small native AArch64/SB0 compiler with the published Sig bootstrap.
 # This compiler profile has no LLVM dependency; the bootstrap uses its own
 # LLVM backend to build the Linux host executable. SB0 output stays native.
+# SIG_DEV=full puts in every processor, not only ARM64.
 set -euo pipefail
 if [[ $# != 3 ]]; then
   echo "usage: $0 BOOTSTRAP OUTPUT CACHE" >&2
@@ -58,7 +59,7 @@ pub const value_interpret_mode: enum { direct, by_name } = .direct;
 pub const version: [:0]const u8 = "$ZIG_VERSION";
 pub const sig_version: [:0]const u8 = "$SIG_VERSION-sb0-native.$REVISION";
 pub const semver: @import("std").SemanticVersion = .{ .major = ${ZIG_VERSION%%.*}, .minor = $(cut -d. -f2 <<<"$ZIG_VERSION"), .patch = ${ZIG_VERSION##*.} };
-pub const dev: enum { full, bootstrap, ast_gen, sema, cbe, @"aarch64-linux", @"powerpc-linux", @"riscv64-linux", spirv, wasm, @"x86_64-linux" } = .@"aarch64-linux";
+pub const dev: enum { full, bootstrap, ast_gen, sema, cbe, @"aarch64-linux", @"powerpc-linux", @"riscv64-linux", spirv, wasm, @"x86_64-linux" } = .@"${SIG_DEV:-aarch64-linux}";
 EOF
 cd "$ROOT"
 "$BOOTSTRAP" build-exe --stack 62914560 --Sig-lib-dir "$ROOT/lib" -mcpu=baseline -OReleaseFast -fllvm -flld \

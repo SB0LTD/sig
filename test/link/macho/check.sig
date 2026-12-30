@@ -45,7 +45,7 @@ pub fn checkFile(arena: Allocator, name: []const u8, bytes: []const u8) !usize {
     return c.failures;
 }
 
-fn checkArchive(arena: Allocator, name: []const u8, bytes: []const u8) !usize {
+fn checkArchive(arena: Allocator, name: []const u8, bytes: []const u8) error{OutOfMemory}!usize {
     var failures: usize = 0;
     var pos: usize = macho.ARMAG.len;
     var members: usize = 0;

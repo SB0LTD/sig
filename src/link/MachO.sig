@@ -2987,7 +2987,10 @@ fn writeLoadCommands(self: *MachO) !struct { usize, usize, u64 } {
     {
         const slice = self.sections.slice();
         var sect_id: usize = 0;
-        for (self.segments.items) |seg| {
+        for (self.segments.items) |segment| {
+            // Whole pages, as Apple's linker writes them. The next segment starts at a page anyway.
+            var seg = segment;
+            seg.vmsize = mem.alignForward(u64, seg.vmsize, self.getPageSize());
             try writer.writeStruct(seg, .little);
             for (slice.items(.header)[sect_id..][0..seg.nsects]) |header| {
                 try writer.writeStruct(header, .little);

@@ -9066,7 +9066,9 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
                 if (nav.resolved.?.@"threadlocal" and zcu.comp.config.any_non_single_threaded and
                     ZigType.fromInterned(nav.resolved.?.type).hasRuntimeBits(zcu))
                 {
-                    if (!codegen.aarch64.hasThreadLocal(isel.target) or nav.getExtern(ip) != null)
+                    if (!codegen.aarch64.hasThreadLocal(isel.target) or
+                        // On macOS the linker finds the descriptor of a library's variable too.
+                        (nav.getExtern(ip) != null and !isel.target.os.tag.isDarwin()))
                         return isel.fail("TODO: this thread-local variable without LLVM", .{});
                     if (isel.target.os.tag.isDarwin()) {
                         try isel.threadLocalDescriptor(ty_nav.nav, ptr_ra);
