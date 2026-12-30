@@ -550,6 +550,8 @@ fn flags(job: *Job, x: *Flags) Error!void {
     if (job.language == .assembly_with_cpp) try x.aro.append(arena, "-D__ASSEMBLER__=1");
     const triple = job.target.zigTriple(arena) catch return error.OutOfMemory;
     try x.aro.appendSlice(arena, &.{ "-target", triple });
+    // AVR has no usual processor, and Aro takes no target without one.
+    if (job.target.cpu.arch == .avr) try x.aro.append(arena, try std.fmt.allocPrint(arena, "-mcpu={s}", .{job.target.cpu.model.name}));
     if (x.source) |s| try x.aro.append(arena, s);
     if (x.output) |s| try x.aro.appendSlice(arena, &.{ "-o", s });
 }
@@ -896,6 +898,8 @@ pub fn assembleTo(job: *Job, x: *const Flags, text: []const u8, path: ?[]const u
                 return error.Failed;
             },
         };
+        // AVR's is a number, and the assembler's own one is a guess.
+        if (job.target.cpu.arch == .avr) out.flags = 0;
         out.flags |= headerFlags(job.target);
         var room: usize = text.len + (1 << 16);
         while (true) : (room *= 2) {
@@ -1351,7 +1355,7 @@ const wasm_source =
     \\}
     \\unsigned long more(unsigned long n) { return __builtin_wasm_memory_grow(0, n) + __builtin_wasm_memory_size(0); }
     \\long double wide(long double a, int n) { return a * n; }
-    \\int asked(int a, int b) { int r; __asm__("local.get %1\\n\\tlocal.get %2\\n\\ti32.add\\n\\tlocal.set %0" : "=r"(r) : "r"(a), "r"(b)); return r; }
+    \\int asked(int a, int b) { int r; __asm__("local.get %1\n\tlocal.get %2\n\ti32.add\n\tlocal.set %0" : "=r"(r) : "r"(a), "r"(b)); return r; }
     \\static int count;
     \\__attribute__((constructor(50))) static void before(void) { count = 1; }
     \\__attribute__((destructor)) static void after(void) { print("%d", count); }

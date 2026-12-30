@@ -1140,7 +1140,11 @@ test "C++ that needs Clang" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     for ([_][]const u8{ "x86-windows-gnu", "avr-freestanding", "wasm64-freestanding" }) |triple| {
-        const query: std.Target.Query = try .parse(.{ .arch_os_abi = triple });
+        const query: std.Target.Query = try .parse(.{
+            .arch_os_abi = triple,
+            // There is no usual one.
+            .cpu_features = if (std.mem.startsWith(u8, triple, "avr-")) "atmega328p" else null,
+        });
         var diags: std.sig.system.ResolveTargetDiagnostics = .none;
         const target = try std.sig.system.resolveTargetQuery(std.testing.io, arena.allocator(), query, &diags);
         try std.testing.expect(targetOf(&target) == null);
