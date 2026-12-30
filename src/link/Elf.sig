@@ -910,6 +910,7 @@ fn flushInner(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id) !void {
         self.zigObjectPtr(),
         self.files,
     );
+    self.nameSections();
 
     try self.setDynamicSection(self.rpath_table.keys());
     self.sortDynamicSymtab();
@@ -3918,6 +3919,21 @@ pub fn addSection(self: *Elf, opts: AddSectionOpts) !u32 {
         }
     }
     return index;
+}
+
+/// `section_table` again after the sections have got new places.
+pub fn nameSections(self: *Elf) void {
+    self.section_table.clearRetainingCapacity();
+    for (self.sections.items(.shdr), 0..) |*shdr, i| if (shdr.name != 0) {
+        const gop = self.section_table.getOrPutAssumeCapacityAdapted(
+            @as([]const u8, self.getShString(shdr.name)),
+            std.hash_map.StringIndexAdapter{ .bytes = &self.shstrtab },
+        );
+        if (!gop.found_existing) {
+            gop.key_ptr.* = shdr.name;
+            gop.value_ptr.* = @intCast(i);
+        }
+    };
 }
 
 pub fn sectionByName(self: *Elf, name: [:0]const u8) ?u32 {

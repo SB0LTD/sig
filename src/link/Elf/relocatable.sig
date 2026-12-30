@@ -47,6 +47,7 @@ pub fn flushStaticLib(elf_file: *Elf, comp: *Compilation) !void {
             elf_file.zigObjectPtr(),
             elf_file.files,
         );
+        elf_file.nameSections();
         try zig_object.addAtomsToRelaSections(elf_file);
         try elf_file.updateMergeSectionSizes();
         try updateSectionSizes(elf_file);
@@ -178,6 +179,7 @@ pub fn flushObject(elf_file: *Elf, comp: *Compilation) !void {
         elf_file.zigObjectPtr(),
         elf_file.files,
     );
+    elf_file.nameSections();
     if (elf_file.zigObjectPtr()) |zig_object| {
         try zig_object.addAtomsToRelaSections(elf_file);
     }
