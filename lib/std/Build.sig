@@ -681,13 +681,10 @@ pub fn addTempFiles(b: *Build) *Step.WriteFile {
     return wf;
 }
 
-/// Creates a step for mutating temporary directories created with `addTempFiles`.
+/// Creates a step that mutates the provided directory.
 ///
-/// Consider instead `addWriteFiles` which is for creating a cached directory
-/// of files to operate on.
-///
-/// This should only be used with a `tmp_path` obtained via `addTempFiles` or
-/// `tmpPath`.
+/// Unlike `addWriteFiles`, this function can lead to build system assumptions
+/// being violated if not used carefully.
 pub fn addMutateFiles(b: *Build, tmp_path: LazyPath) *Step.WriteFile {
     const wf = addWriteFiles(b);
     wf.mode = .{ .mutate = tmp_path };

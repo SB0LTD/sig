@@ -29,7 +29,7 @@ pub const Mode = union(enum) {
     /// mutations by other steps.
     tmp,
     /// The operations will not be performed against a freshly created
-    /// directory, but instead act against a temporary directory.
+    /// directory, but instead act against the provided directory.
     mutate: std.Build.LazyPath,
 };
 
