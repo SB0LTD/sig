@@ -23,6 +23,7 @@ const arm = @import("arm_text.sig");
 const more_text = @import("more_text.sig");
 const z_text = @import("z_text.sig");
 const m68k_text = @import("m68k_text.sig");
+const wasm_text = @import("wasm_text.sig");
 const machine = @import("machine.sig");
 
 const eql = std.mem.eql;
@@ -69,8 +70,11 @@ fn targetOf(t: *const std.Target) ?cxx.target.Target {
         // Another one of V8 would change nothing at once that several threads share.
         .sparc => if (t.cpu.hasAny(.sparc, &.{ .v9, .hasleoncasa })) .sparc else return null,
         .m68k => .m68k,
+        .wasm32 => .wasm32,
         else => return null,
     };
+    // The front end only asks which macros the system has, and `processor` below writes those.
+    if (arch == .wasm32) return if (t.ofmt == .wasm) .{ .arch = arch, .os = .linux, .libc = .musl } else null;
     // Windows on x86 has rules of its own for methods, names and exceptions.
     if (arch != .x86_64 and arch != .aarch64 and (t.os.tag != .linux or t.ofmt != .elf)) return null;
     // PowerPC with the GNU library has one of 128 bits, which the front end does not know there.
@@ -188,6 +192,11 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
     }
     try s.dirs.appendSlice(arena, system.items);
     try s.dirs.appendSlice(arena, after.items);
+    // One module at one address.
+    if (x.cpu.arch.isWasm()) {
+        s.pic = false;
+        s.pie = false;
+    }
     if (own_headers) try s.dirs.append(arena, .{ .path = try std.fs.path.join(arena, &.{ job.lib_dir, "include" }), .system = true });
     if (x.cpu.arch.isMips() and (s.pic or s.pie or x.cpu.arch.isMips64())) try s.text.appendSlice(arena, "#define __mips_abicalls 1\n");
     if (!s.pic and !s.pie) try s.text.appendSlice(arena, "#undef __pic__\n#undef __PIC__\n");
@@ -296,6 +305,17 @@ fn processor(job: *Job, x: *const cfront.Flags, s: *Setup) Error!void {
             break;
         };
         for ([_][]const u8{ "1", "2", "4" }) |n| try s.text.print(arena, "#define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_{s} 1\n", .{n});
+    } else if (cpu.arch == .wasm32) {
+        for (cpu.arch.allFeaturesList()) |f| if (cpu.features.isEnabled(f.index)) try s.text.print(arena, "#define __wasm_{s}__ 1\n", .{f.name});
+        s.o.wasm_exceptions = x.wasm_exceptions;
+        if (x.wasm_exceptions) try s.text.print(arena, define, .{"__WASM_EXCEPTIONS__"});
+        switch (job.target.os.tag) {
+            .freestanding, .other => {},
+            .wasi => try s.text.appendSlice(arena, "#define __wasi__ 1\n#define _GNU_SOURCE 1\n"),
+            .emscripten => try s.text.appendSlice(arena, "#define __EMSCRIPTEN__ 1\n#define __unix 1\n#define __unix__ 1\n#define unix 1\n#define _GNU_SOURCE 1\n"),
+            else => try s.text.appendSlice(arena, "#define _GNU_SOURCE 1\n"),
+        }
+        if (cpu.has(.wasm, .atomics)) try s.text.print(arena, define, .{"_REENTRANT"});
     } else if (cpu.arch == .loongarch64) {
         try s.text.appendSlice(arena, "#define __loongarch_frlen 64\n#define __loongarch_hard_float 1\n#define __loongarch_double_float 1\n");
     } else if (cpu.arch == .x86_64 or cpu.arch == .x86) {
@@ -597,6 +617,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
         .z = cfront.z(&x.cpu),
         .sparc = cfront.sparc(&x.cpu),
         .m68k = cfront.m68k(&x.cpu),
+        .wasm = try cfront.wasm(arena.allocator(), &x.cpu),
         .in_order = t.cpu.arch == .loongarch64 and x.cpu.has(.loongarch, .ld_seq_sa),
         .o = o.*,
         .main_path = in.source,
@@ -611,6 +632,8 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
     c.paths = &lines.paths;
     // Without the tables an exception goes nowhere.
     if (s.o.exceptions) c.o.unwind_tables = true;
+    // Nothing unwinds there but the engine.
+    if (machine.isWasm(c.arch)) c.o.unwind_tables = false;
     var b: Backend = .{ .c = &c, .lines = &lines, .ehabi = if (!machine.isArm32(c.arch)) .none else if (s.o.exceptions or o.unwind_asked) .tables else .ends };
     const cpu: ?cxx.cpu.Cpu = if (c.arch == .x86_64 or c.arch == .aarch64) null else facts: {
         const k = machine.clobbers(c.arch, c.abi);
@@ -629,6 +652,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
             .ctx = &b,
             .halves = Backend.halves,
             .threadLocal = Backend.threadLocal,
+            .wasm = if (machine.isWasm(c.arch)) .{ .threads = c.hasThreads(), .sign = Backend.sign, .typeNumber = Backend.typeNumber } else null,
         };
     };
     const mem = try job.gpa.alignedAlloc(u8, .@"16", 64 << 20);
@@ -648,6 +672,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
             .strict_align = o.strict_align,
             .hidden = s.hidden,
             .debug_lines = s.debug,
+            .hosted = !x.freestanding,
         },
         .debug = if (s.debug) .{ .types = s.debug_types, .ctx = &lines, .place = Lines.place } else null,
         .features = c.features,
@@ -673,6 +698,10 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
         error.NoSpace => if (lines.no_memory) error.OutOfMemory else error.NoSpace,
         error.Unsupported => job.fail("the code generator cannot compile '{s}' yet", .{in.source}),
         error.Invalid => report(job, pp, p.u.log),
+    };
+    if (machine.isWasm(c.arch)) wasm_text.end(&c) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => job.fail("the code generator cannot compile '{s}' yet", .{in.source}),
     };
     const text = c.out.written();
     if (x.emit == .assembly) return cfront.writeOut(job, x.output, text);
@@ -797,6 +826,22 @@ const Backend = struct {
         return .{ .text = x.text, .changed = .{ .gp = x.changed.gp, .sse = x.changed.sse }, .stack = x.stack };
     }
 
+    /// WebAssembly: the types of functions, for `.functype`.
+    fn sign(ctx: *anyopaque, name: []const u8, own: cxx.cpu.Signature, here: bool) cxx.module.Error!cxx.cpu.Signature {
+        const b: *Backend = @ptrCast(@alignCast(ctx));
+        const known = b.c.signatures.getPtr(name) orelse blk: {
+            const kept = b.c.arena.dupe(u8, name) catch |e| return b.invalid(e);
+            b.c.sign(kept, .{ .params = own.params, .ret = own.ret }) catch |e| return b.invalid(e);
+            break :blk b.c.signatures.getPtr(kept).?;
+        };
+        if (here) known.here = true;
+        return .{ .params = known.params, .ret = known.ret };
+    }
+    fn typeNumber(ctx: *anyopaque, own: cxx.cpu.Signature) cxx.module.Error!u32 {
+        const b: *Backend = @ptrCast(@alignCast(ctx));
+        return b.c.typeNumber(.{ .params = own.params, .ret = own.ret }) catch |e| return b.invalid(e);
+    }
+
     pub fn object(_: *Backend, m: *cxx.module.Module, x: *const cxx.module.Object) cxx.module.Error!void {
         return m.writeObject(x);
     }
@@ -871,6 +916,7 @@ const Backend = struct {
             .dynamic = l.dynamic,
             .touched_gp = l.touched_gp,
             .touched_sse = l.touched_sse,
+            .pad_symbol = l.pad_symbol,
         };
         defer to.locs.deinit(c.gpa);
         // A function may be made again: then nothing of this one stays.
@@ -900,6 +946,10 @@ const Backend = struct {
             .mips, .mipsel, .mips64, .mips64el, .powerpc, .powerpc64, .powerpc64le => try more_text.write(&to, s),
             .s390x, .sparc64, .sparc => try z_text.write(&to, s),
             .m68k => try m68k_text.write(&to, s),
+            .wasm32 => {
+                try wasm_text.write(&to, s);
+                try cxx.landing.writeActions(l);
+            },
             else => return error.Unsupported,
         }
         if (from.selectany and c.format == .elf and from.section == null) try b.group(l, start);
@@ -1089,7 +1139,7 @@ test "C++ of 32 bits and more as objects" {
 test "C++ that needs Clang" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    for ([_][]const u8{ "x86-windows-gnu", "avr-freestanding", "wasm32-freestanding" }) |triple| {
+    for ([_][]const u8{ "x86-windows-gnu", "avr-freestanding", "wasm64-freestanding" }) |triple| {
         const query: std.Target.Query = try .parse(.{ .arch_os_abi = triple });
         var diags: std.sig.system.ResolveTargetDiagnostics = .none;
         const target = try std.sig.system.resolveTargetQuery(std.testing.io, arena.allocator(), query, &diags);
@@ -1236,4 +1286,82 @@ test "exceptions as objects" {
         // Lines only: where variables are is not said on these processors.
         _ = try testText(arena.allocator(), test_debug, triple, &.{ level, pic, "-g" });
     };
+}
+
+/// All parts of a text.
+fn expectParts(text: []const u8, parts: []const []const u8) !void {
+    for (parts) |part| if (std.mem.find(u8, text, part) == null) {
+        std.debug.print("no '{s}' in:\n{s}\n", .{ part, text });
+        return error.TestUnexpectedResult;
+    };
+}
+
+test "C++ for WebAssembly" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const more =
+        \\struct Nothing {};
+        \\struct One { float x; };
+        \\struct M { int a, b; ~M(); };
+        \\extern "C" int out(int, const char *, ...);
+        \\int first(Nothing, One o, long long n, M m) { return (int)o.x + (int)n + m.a; }
+        \\M made(int n) { return M{n, n}; }
+        \\typedef int (*op)(int, One);
+        \\int through(op f) { return f(1, One{2}) + out(1, "%d", 3); }
+        \\static M late{1, 2};
+        \\__attribute__((export_name("go"))) int go() { return made(3).a; }
+        \\__attribute__((import_module("env"), import_name("tick"))) void tick();
+        \\int main() { tick(); return go(); }
+    ;
+    for ([_][]const u8{ "-O0", "-O2" }) |level| {
+        for ([_][]const u8{ "wasm32-wasi-musl", "wasm32-freestanding" }) |triple| {
+            for ([_][]const u8{ test_wide, more }) |source| {
+                const bytes = try testText(arena.allocator(), source, triple, &.{ "-isystem", "lib/include", level });
+                try std.testing.expect(starts(u8, bytes, "\x00asm\x01\x00\x00\x00"));
+            }
+        }
+        const text = try testText(arena.allocator(), test_source, "wasm32-wasi-musl", &.{ "-S", level, "-DNUMBER=3" });
+        try expectParts(text, &.{
+            "\t.functype _Z3runR1A (i32) -> (i32)\n",
+            // The object's address comes back.
+            "\t.functype _ZN1AD2Ev (i32) -> (i32)\n",
+            "\t.functype _ZN1AD0Ev (i32) -> ()\n",
+            "\t.functype _ZdlPv (i32) -> ()\n",
+            "_ZTV1A:",
+        });
+        try expectParts(try testText(arena.allocator(), more, "wasm32-wasi-musl", &.{ "-S", level }), &.{
+            "\t.functype _Z5first7Nothing3Onex1M (f32, i64, i32) -> (i32)\n",
+            "\t.functype _Z4madei (i32, i32) -> ()\n",
+            "\t.functype out (i32, i32, i32) -> (i32)\n",
+            "\tcall_indirect ",
+            "\t.export_name _Z2gov, \"go\"\n",
+            "\t.import_name _Z4tickv, \"tick\"\n",
+            "\t.set __main_void, main\n",
+            "\tcall __cxa_atexit\n",
+        });
+    }
+}
+
+test "exceptions of WebAssembly" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const triple = "wasm32-wasi-musl";
+    for ([_][]const u8{ "-O0", "-O2" }) |level| {
+        const text = try testText(arena.allocator(), test_exceptions, triple, &.{ "-S", level, "-fwasm-exceptions" });
+        try expectParts(text, &.{
+            "\ttry\n",
+            "\tcatch __cpp_exception\n",
+            "\tthrow __cpp_exception\n",
+            "\t.tagtype __cpp_exception i32\n",
+            "GCC_except_table",
+            "\tcall _Unwind_CallPersonality\n",
+            "__wasm_lpad_context",
+            "\t.functype __cxa_throw (i32, i32, i32) -> ()\n",
+        });
+        const bytes = try testText(arena.allocator(), test_exceptions, triple, &.{ level, "-fwasm-exceptions" });
+        try std.testing.expect(starts(u8, bytes, "\x00asm\x01\x00\x00\x00"));
+        // Without the option no handler is ever entered.
+        const plain = try testText(arena.allocator(), test_exceptions, triple, &.{ "-S", level });
+        try std.testing.expect(std.mem.find(u8, plain, "\tcatch") == null and std.mem.find(u8, plain, "GCC_except_table") == null);
+    }
 }

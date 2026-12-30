@@ -54,7 +54,13 @@ const Text = struct {
 
     fn finish(t: *Text, params: usize) Error!void {
         for (t.items.items) |*i| {
-            const text = t.blobOf(i) orelse continue;
+            const text = t.blobOf(i) orelse {
+                if (i.op == .@"catch") t.m.tags.cpp = true;
+                continue;
+            };
+            // Those of `__builtin_wasm_throw` and of C++.
+            if (std.mem.eql(u8, text, "\tthrow __cpp_exception\n")) t.m.tags.cpp = true;
+            if (std.mem.eql(u8, text, "\tthrow __c_longjmp\n")) t.m.tags.longjmp = true;
             const rest = std.mem.cutPrefix(u8, text, with_locals) orelse continue;
             try t.bases.append(t.l.arena, @intCast(params + t.locals.items.len));
             var it = std.mem.tokenizeScalar(u8, rest[0 .. std.mem.findScalar(u8, rest, '\n') orelse rest.len], ' ');
@@ -114,6 +120,7 @@ const Text = struct {
             .stack_get => return t.p("\tglobal.get __stack_pointer\n", .{}),
             .stack_set => return t.p("\tglobal.set __stack_pointer\n", .{}),
             .select_t => return t.p("\tselect {t}\n", .{@as(as.Val, @fromBackingInt(@intCast(i.aux)))}),
+            .@"catch" => return t.p("\tcatch __cpp_exception\n", .{}),
             .atomic_fence => return t.p("\tatomic.fence\n", .{}),
             else => {},
         }
@@ -205,6 +212,9 @@ pub fn header(m: *Module) Error!void {
 /// The functions that others define, and what this file uses of the processor.
 pub fn end(m: *Module) Error!void {
     for (m.signatures.keys(), m.signatures.values()) |name, *s| if (!s.here) try functype(m, name, s);
+    const ptr: []const u8 = if (m.arch == .wasm64) "i64" else "i32";
+    if (m.tags.cpp) try m.print("\t.tagtype __cpp_exception {s}\n", .{ptr});
+    if (m.tags.longjmp) try m.print("\t.tagtype __c_longjmp {s}\n", .{ptr});
     const list = m.wasm.features;
     if (list.len == 0) return;
     if (list.len > 127) return error.Unsupported;
@@ -218,7 +228,8 @@ pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
     // So that there is a frame to come back from: the stack pointer is set at the end.
     if (l.dynamic) f.slots[try f.newSlot(1, 0)].keep = true;
     const name = try m.quoted(l.g.link);
-    try Lower.declared(m, l.g, true);
+    // C++ has said it already.
+    if (!m.signatures.contains(name)) try Lower.declared(m, l.g, true);
     const own = m.signatures.getPtr(name).?;
     own.here = true;
     const params = own.params;
@@ -244,6 +255,8 @@ pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
         .table64 = m.arch == .wasm64,
         .library = library,
         .stack_align = machine.stackAlign(m.arch),
+        .dynamic = l.dynamic,
+        .landing = l.pad_symbol,
         .why = &why,
     }, &t) catch |e| {
         if (e == error.Unsupported and why.len != 0) m.why = why;
