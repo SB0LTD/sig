@@ -470,6 +470,9 @@ pub fn addCxxArgs(
     try cflags.ensureUnusedCapacity(arena, 20);
     const abi_version: u2 = if (target.os.tag == .emscripten) 2 else 1;
 
+    // An engine that knows exceptions; without this option nobody catches one there.
+    if (target.cpu.has(.wasm, .exception_handling)) cflags.appendAssumeCapacity("-fwasm-exceptions");
+
     cflags.appendSliceAssumeCapacity(&.{
         try arena.print("-D_LIBCPP_ABI_VERSION={d}", .{abi_version}),
         try arena.print("-D_LIBCPP_ABI_NAMESPACE=__{d}", .{abi_version}),

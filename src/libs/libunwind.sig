@@ -105,6 +105,8 @@ pub fn buildStaticLib(comp: *Compilation, prog_node: std.Progress.Node) BuildErr
             .assembly_with_cpp => {},
             else => unreachable, // See `unwind_src_list`.
         }
+        // All there is of the library then is `Unwind-wasm.c`.
+        if (target.cpu.has(.wasm, .exception_handling)) try cflags.append(arena, "-fwasm-exceptions");
         try cflags.appendSlice(arena, &.{
             "-w", // Disable all warnings.
             "-I",

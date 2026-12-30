@@ -55,9 +55,12 @@ pub fn libCxxNeedsLibUnwind(target: *const std.Target) bool {
         .watchos,
         .tvos,
         .visionos,
-        .freestanding,
-        .wasi, // Wasm/WASI currently doesn't offer support for libunwind, so don't link it.
         => false,
+
+        // Without exceptions of the engine there is nothing for libunwind to do on WebAssembly.
+        .freestanding,
+        .wasi,
+        => target.cpu.has(.wasm, .exception_handling),
 
         .windows => target.abi.isGnu(),
         else => true,
