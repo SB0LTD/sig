@@ -7373,7 +7373,7 @@ fn lowerBlock(cg: *CodeGen, inst: Air.Inst.Index, body: []const Air.Inst.Index) 
     } else null;
     defer if (result != null) {
         _ = cg.block_results.remove(inst);
-    };
+    }
 
     const next_block = try cg.genStructuredBody(body);
     if (ty.isNoReturn(zcu)) {

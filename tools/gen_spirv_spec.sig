@@ -320,7 +320,7 @@ fn renderExtension(
         if (seen_extensions.contains(ext)) continue;
         try seen_extensions.put(arena, ext, &.{});
         try writer.print("{s},\n", .{ext});
-    };
+    }
 
     var extension_index: usize = 0;
     while (extension_index < seen_extensions.count()) : (extension_index += 1) {
