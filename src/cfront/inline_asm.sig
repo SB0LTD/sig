@@ -361,12 +361,12 @@ fn parse(l: *Lower, node: Node.Index) Error!Want {
         },
         'r', 'p' => w.gp |= general(l),
         'm', 'o', 'V' => w.mem = true,
-        'g' => {
+        'g', 'X' => {
             w.gp |= general(l);
             w.mem = true;
             w.imm = true;
         },
-        'i', 'n', 's', 'X' => w.imm = true,
+        'i', 'n', 's' => w.imm = true,
         else => |c| {
             if (x86) switch (c) {
                 'a' => w.gp |= 1 << 0,

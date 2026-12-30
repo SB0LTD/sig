@@ -77,7 +77,8 @@ fn put(d: *Data, off: u64, qt: QualType, node: Node.Index) Error!void {
     const m = d.m;
     const comp = m.comp;
     switch (node.get(m.tree)) {
-        .paren_expr => |x| return d.put(off, qt, x.operand),
+        // The value may be known here only.
+        .paren_expr => |x| if (m.tree.value_map.get(node) == null) return d.put(off, qt, x.operand),
         .generic_expr => |x| return d.put(off, qt, x.chosen),
         .generic_association_expr => |x| return d.put(off, qt, x.expr),
         .generic_default_expr => |x| return d.put(off, qt, x.expr),
