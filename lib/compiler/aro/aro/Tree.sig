@@ -2252,6 +2252,14 @@ pub const Node = union(enum) {
     }
 };
 
+/// Room for a node that is set later. If an error comes first it stays an empty declaration, so that
+/// whoever looks through all nodes finds nothing undefined.
+pub fn reserveNode(tree: *Tree) !usize {
+    const index = try tree.nodes.addOne(tree.comp.gpa);
+    try tree.setNode(.{ .empty_decl = .{ .semicolon = 0 } }, index);
+    return index;
+}
+
 pub fn addNode(tree: *Tree, node: Node) !Node.Index {
     const index = try tree.nodes.addOne(tree.comp.gpa);
     try tree.setNode(node, index);
