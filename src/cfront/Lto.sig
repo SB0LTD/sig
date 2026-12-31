@@ -264,8 +264,15 @@ fn isShared(m: *Module, g: *const Module.Global) bool {
     return !g.isLocal() and g.x86 == null and Inline.leavesOut(m, g) == 0 and Inline.isEligible(m, g);
 }
 
+/// Whether these registers are more than any call may change here. Calls count as what they may change;
+/// where a copy ends up they are looked at again.
+fn changesMore(m: *const Module, gp: u32, sse: u32) bool {
+    const c = machine.clobbers(m.arch, m.abi);
+    return ((gp & ~c.gp) | (sse & ~c.sse)) != 0;
+}
+
 fn share(m: *Module, w: *Writer, g: *const Module.Global, k: *const Inline.Fn) Error!void {
-    if (k.blobs.len != 0 or k.kept.gp | k.kept.sse != 0 or !isName(g.link)) return error.Unsupported;
+    if (k.blobs.len != 0 or changesMore(m, k.kept.gp, k.kept.sse) or !isName(g.link)) return error.Unsupported;
     const b = k.kept.body;
     // All functions are written: their memory is free.
     const insts: u32 = @intCast(2 * b.insts.len + 6000);
@@ -292,7 +299,7 @@ fn share(m: *Module, w: *Writer, g: *const Module.Global, k: *const Inline.Fn) E
     // Static functions have no name out there.
     var host: Inline.Host = .{ .m = m, .only_local = true, .x86 = m.x86_all };
     whole.run(&f, &s, k.kept.id, .{ .small = m.o.small, .growth = 3000 }, &host) catch |e| return host.failure orelse e;
-    if (host.gp | host.sse != 0) return error.Unsupported;
+    if (changesMore(m, host.gp, host.sse)) return error.Unsupported;
 
     const n: u32 = @intCast(w.links.len);
     const table = try s.fill(u32, 2 * @as(usize, n), none);
