@@ -1,0 +1,183 @@
+//! Small C functions are copied to where they are called (`opt.whole`).
+//!
+//! A callee is lowered a first time when somebody calls it, and kept as it was built. It is only
+//! made for itself when a call or its address is left in some function (`needLeft`), so a
+//! `static inline` function of a header leaves nothing behind where every call got a copy.
+//!
+//! Symbols have the same numbers in the whole file; only instructions as text are new in every
+//! function. cxx/inline.sig in zpm does the same for C++.
+
+const std = @import("std");
+const opt = @import("sig_opt");
+const ir = opt.ir;
+const whole = opt.whole;
+const machine = @import("machine.sig");
+const Lower = @import("Lower.sig");
+const Module = @import("Module.sig");
+const Error = Module.Error;
+
+const Inline = @This();
+
+/// Memory for the functions that are looked at; `Module.mem` belongs to the one being made.
+mem: []align(16) u8 = &.{},
+/// Every symbol's own number, but for text while a copy with it is made.
+same: std.ArrayList(u32) = .empty,
+changed: []const Blob = &.{},
+/// `Module.symOf` and `calleeOf` leave it to `needLeft` to say what is needed.
+later: bool = false,
+/// What symbols stand for.
+globals: std.AutoHashMapUnmanaged(u32, *Module.Global) = .empty,
+
+const Blob = struct { sym: u32, text: []const u8 };
+pub const Fn = struct { kept: whole.Kept, blobs: []const Blob };
+
+pub fn deinit(x: *Inline, gpa: std.mem.Allocator) void {
+    gpa.free(x.mem);
+    x.same.deinit(gpa);
+    x.globals.deinit(gpa);
+}
+
+/// Whether the function that runs is this one, and may be copied.
+fn isEligible(m: *const Module, g: *const Module.Global) bool {
+    if (g.kind != .function or g.def == null or g.noinline_ or g.noreturn_ or g.naked or g.interrupt or g.returns_twice) return false;
+    if (g.alias != null or g.ifunc != null or g.weakref != null) return false;
+    if (g.isLocal()) return true;
+    // The linker may take another one, or in a shared library the loader.
+    if (g.weak or g.selectany) return false;
+    return m.format != .elf or machine.isWasm(m.arch) or !m.o.pic or m.o.pie or (g.visibility orelse m.o.visibility) != .default;
+}
+
+/// Lowers `g` once, only to see whether its callers want a copy.
+fn look(m: *Module, g: *Module.Global) Error!void {
+    if (g.looked_at) return;
+    g.looked_at = true;
+    if (!isEligible(m, g)) return;
+    const body = m.bodyTokens(g.def.?);
+    const tokens = body[1] - body[0];
+    if (tokens > @as(u32, if (g.always_inline) 20_000 else 2500)) return;
+    const why = m.why;
+    defer m.why = why;
+    const insts = @max(4000, tokens * 8);
+    Lower.keepFunction(m, g, insts) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // It is called as before, and says then what is wrong with it.
+        error.Reported => m.problem = null,
+        error.NoSpace, error.Unsupported => {},
+    };
+}
+
+/// Keeps the function in `l`, which is as it was built, if a caller may want it.
+pub fn keep(l: *Lower, g: *Module.Global, s: *ir.Scratch) Error!void {
+    const m = l.m;
+    const f = l.f;
+    if (l.dynamic or l.va.on or l.volatile_locals or l.pads != null) return;
+    const wish: whole.Wish = if (g.always_inline) .always else if (g.any_inline) .hinted else .plain;
+    if (f.n > @as(u32, if (wish == .always) whole.max_always else whole.max_insts)) return;
+    var blobs: std.ArrayList(Blob) = .empty;
+    for (f.insts[0..f.n]) |*i| {
+        // It asks about its own call.
+        if (i.op == .frame) return;
+        if (i.op != .call or i.aux == ir.none) continue;
+        const y = m.syms.items[i.aux];
+        if (y.kind != .blob) continue;
+        if (!whole.isMovable(y.text)) return;
+        try blobs.append(m.arena, .{ .sym = i.aux, .text = y.text });
+    }
+    const k = try m.arena.create(Fn);
+    k.* = .{
+        .kept = .{
+            .body = undefined,
+            .cost = 0,
+            .id = numberOf(m, g),
+            .wish = wish,
+            .gp = l.touched_gp,
+            .sse = l.touched_sse,
+        },
+        .blobs = blobs.items,
+    };
+    const b = opt.inliner.body(f);
+    const insts = try m.arena.dupe(ir.Inst, b.insts);
+    const blocks = try m.arena.dupe(ir.Block, b.blocks);
+    const extra = try m.arena.dupe(u32, b.extra);
+    const slots = try m.arena.dupe(ir.Slot, b.slots);
+    if (wish != .always) {
+        try opt.optimize(f, s, .{});
+        k.kept.cost = whole.cost(f);
+        if (k.kept.cost > whole.max_cost) return;
+    }
+    k.kept.body = .{ .insts = insts, .blocks = blocks, .extra = extra, .slots = slots };
+    g.kept = k;
+}
+
+fn numberOf(m: *Module, g: *Module.Global) u32 {
+    if (g.number == ir.none) {
+        g.number = m.numbered;
+        m.numbered += 1;
+    }
+    return g.number;
+}
+
+/// Puts copies in place of the calls in `l` that are worth it.
+pub fn run(l: *Lower, g: *Module.Global, s: *ir.Scratch) Error!void {
+    if (!l.f.has_call) return;
+    var host: Host = .{ .l = l };
+    whole.run(l.f, s, numberOf(l.m, g), .{ .small = l.m.o.small }, &host) catch |e| return host.failure orelse e;
+}
+
+const Host = struct {
+    l: *Lower,
+    /// What `ir.Error` has no name for.
+    failure: ?Error = null,
+
+    pub fn find(h: *Host, sym: u32) ir.Error!?*const whole.Kept {
+        const m = h.l.m;
+        const g = m.inl.globals.get(sym) orelse return null;
+        look(m, g) catch |e| {
+            h.failure = e;
+            return error.Unsupported;
+        };
+        const k = g.kept orelse return null;
+        if (!m.o.inlining and k.kept.wish != .always) return null;
+        return &k.kept;
+    }
+    /// C has no landing pads.
+    pub fn isQuiet(_: *Host, _: u32) bool {
+        return false;
+    }
+    pub fn symbols(h: *Host, k: *const whole.Kept) ir.Error![]const u32 {
+        const m = h.l.m;
+        const x = &m.inl;
+        const of: *const Fn = @alignCast(@fieldParentPtr("kept", k));
+        return h.numbers(of, x) catch |e| {
+            h.failure = e;
+            return error.Unsupported;
+        };
+    }
+    fn numbers(h: *Host, of: *const Fn, x: *Inline) Error![]const u32 {
+        const m = h.l.m;
+        for (x.changed) |y| x.same.items[y.sym] = y.sym;
+        x.changed = &.{};
+        const known = m.syms.items.len;
+        try x.same.ensureTotalCapacity(m.gpa, known);
+        while (x.same.items.len < known) x.same.appendAssumeCapacity(@intCast(x.same.items.len));
+        x.changed = of.blobs;
+        for (of.blobs) |y| x.same.items[y.sym] = try m.blob(y.text);
+        return x.same.items;
+    }
+    pub fn took(h: *Host, k: *const whole.Kept) void {
+        h.l.touched_gp |= k.gp;
+        h.l.touched_sse |= k.sse;
+    }
+};
+
+/// What the finished function in `f` names has to be made.
+pub fn needLeft(m: *Module, f: *const ir.Func) Error!void {
+    for (f.rpo[0..f.nr]) |b| {
+        var v = f.blocks[b].first;
+        while (v != ir.none) : (v = f.insts[v].next) {
+            const i = &f.insts[v];
+            if ((i.op != .call and i.op != .sym) or i.aux == ir.none) continue;
+            if (m.inl.globals.get(i.aux)) |g| try m.need(g);
+        }
+    }
+}

@@ -408,7 +408,7 @@ const without_effect = [_][]const u8{
     "PIC",           "pic",             "PIE",           "pie",           "plt",          "ident",        "math-",       "rounding-math",
     "trapping-math", "signed-zeros",    "signaling-",    "honor-",        "fast-math",    "finite-math",  "unsafe-math", "associative-math",
     "reciprocal-math", "fp-",           "fp",            "cx-",           "strict-",      "delete-null-", "stack-protector", "stack-clash-protection",
-    "stack-check",   "inline",          "unroll-",       "vectorize",     "slp-",         "tree-",        "jump-tables", "optimize-sibling-calls",
+    "stack-check",   "unroll-",         "slp-",          "tree-",         "optimize-sibling-calls",
     "semantic-interposition", "lto",    "whole-program-vtables", "split-lto-unit", "color-", "diagnostics-", "caret-", "show-",
     "spell-checking", "message-length=", "error-limit=", "bracket-depth=", "constexpr-", "template-", "macro-backtrace-limit=", "debug-", "rtlib-", "addrsig-", "input-charset=UTF-8", "exec-charset=UTF-8",
     "file-prefix-map=", "standalone-debug", "limit-debug-info", "eliminate-", "merge-", "addrsig", "modules", "implicit-module", "module-",
@@ -566,6 +566,12 @@ fn codeFlag(job: *Job, x: *Flags, arg: []const u8) Error!void {
         o.function_sections = on;
     } else if (eql(u8, base, "data-sections")) {
         o.data_sections = on;
+    } else if (eql(u8, base, "inline") or eql(u8, base, "inline-functions")) {
+        o.inlining = on;
+    } else if (eql(u8, base, "vectorize") or eql(u8, base, "tree-vectorize")) {
+        o.vectorize = on;
+    } else if (eql(u8, base, "jump-tables")) {
+        o.jump_tables = on;
     } else if (eql(u8, base, "omit-frame-pointer")) {
         o.omit_frame_pointer = on;
     } else if (eql(u8, base, "unwind-tables") or eql(u8, base, "asynchronous-unwind-tables") or eql(u8, base, "exceptions")) {
@@ -856,6 +862,7 @@ pub fn features(cpu: *const std.Target.Cpu) opt.select.Features {
         .avx2 = cpu.has(.x86, .avx2),
         .fma = cpu.has(.x86, .fma),
         .sse41 = cpu.has(.x86, .sse4_1),
+        .sse42 = cpu.has(.x86, .sse4_2),
         .bmi2 = cpu.has(.x86, .bmi2),
         .popcnt = cpu.has(.x86, .popcnt),
         .lzcnt = cpu.has(.x86, .lzcnt),
@@ -1450,6 +1457,36 @@ test "C to assembly" {
     const text = try testCompile(&c, test_source, .c, &.{ "-O2", "-S" });
     try testing.expect(std.mem.find(u8, text, "sum:") != null);
     try testing.expect(std.mem.find(u8, text, "other") != null);
+}
+
+const inline_source =
+    \\extern int out(int);
+    \\static int half(int x) { return x >> 1; }
+    \\static inline int step(int x) { return half(x) + 3; }
+    \\__attribute__((noinline)) static int apart(int x) { return x * 5; }
+    \\__attribute__((weak)) int other(int x) { return x + 9; }
+    \\int seen(int x) { return x + 7; }
+    \\static int named(int x) { return x - 1; }
+    \\int (*const address)(int) = named;
+    \\static int down(int n) { return n <= 0 ? 0 : out(n) + down(n - 1); }
+    \\static _Thread_local int mine;
+    \\static int thread(void) { return ++mine; }
+    \\int run(int x) { return step(x) + apart(x) + other(x) + seen(x) + named(x) + thread() + down(x); }
+    \\
+;
+test "C: small functions are copied to their callers" {
+    inline for (.{ "x86_64-linux-gnu", "aarch64-linux-gnu", "riscv64-linux-musl", "x86_64-windows-gnu", "aarch64-macos" }) |triple| {
+        var c: Case = try .init(triple);
+        defer c.deinit();
+        const _u = comptime if (std.mem.find(u8, triple, "macos") != null) "_" else "";
+        const text = try testCompile(&c, inline_source, .c, &.{ "-O2", "-S" });
+        // Nobody calls these any more, and nobody outside may.
+        inline for (.{ "half:", "step:", "thread:" }) |x| try testing.expect(std.mem.find(u8, text, "\n" ++ _u ++ x) == null);
+        inline for (.{ "apart:", "other:", "seen:", "named:", "run:" }) |x| try testing.expect(std.mem.find(u8, text, "\n" ++ _u ++ x) != null);
+        const plain = try testCompile(&c, inline_source, .c, &.{ "-O2", "-S", "-fno-inline" });
+        inline for (.{ "half:", "step:" }) |x| try testing.expect(std.mem.find(u8, plain, "\n" ++ _u ++ x) != null);
+        _ = try testCompile(&c, inline_source, .c, &.{ "-O2", "-c", "-fPIC" });
+    }
 }
 
 test "big and little endian: constants, literals and bit-fields" {

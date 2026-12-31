@@ -16,6 +16,7 @@ const Attribute = aro.Attribute;
 const Visibility = Attribute.Args.Visibility;
 const Data = @import("Data.sig");
 const Lower = @import("Lower.sig");
+const Inline = @import("Inline.sig");
 const machine = @import("machine.sig");
 const wasm_text = @import("wasm_text.sig");
 
@@ -50,6 +51,11 @@ pub const Options = struct {
     /// `inline` as before C99: a definition for all files unless it says `extern` too.
     gnu_inline: bool = false,
     tls_model: ?Attribute.Args.TlsModel = null,
+    /// Without it only what says `always_inline` is copied to its callers.
+    inlining: bool = true,
+    vectorize: bool = true,
+    /// `switch` may jump through a table.
+    jump_tables: bool = true,
 };
 
 /// What a processor of ARM's 32-bit kind has.
@@ -193,6 +199,13 @@ pub const Global = struct {
     destructor: ?u32 = null,
     tls_model: ?Attribute.Args.TlsModel = null,
     alignment: u32 = 0,
+    noinline_: bool = false,
+    always_inline: bool = false,
+    /// Inline.sig: nobody has to look at it again; what callers may take a copy of.
+    looked_at: bool = false,
+    kept: ?*const Inline.Fn = null,
+    /// `Kept.id`.
+    number: u32 = opt.ir.none,
     tok: Tree.TokenIndex,
 
     /// The definition here is not the one other files see.
@@ -268,6 +281,9 @@ main_path: []const u8 = "",
 number: u32 = 0,
 problem: ?Problem = null,
 mem: []align(16) u8 = &.{},
+inl: Inline = .{},
+/// How many functions have a `Global.number`.
+numbered: u32 = 0,
 
 /// A variable of a function that lives as long as the program, or a static compound literal.
 pub const Static = struct { link: []const u8, sym: u32, qt: QualType, init: ?Node.Index, node: Node.Index, thread_local: bool, alignment: u32, section: ?[]const u8, is_const: bool, done: bool = false };
@@ -291,6 +307,7 @@ pub fn deinit(m: *Module) void {
     m.signatures.deinit(gpa);
     m.indirect.deinit(gpa);
     m.ranges.deinit(gpa);
+    m.inl.deinit(gpa);
     m.gpa.free(m.mem);
 }
 
@@ -448,7 +465,24 @@ fn isIndirect(m: *const Module, g: *const Global) bool {
     }
 }
 pub fn symOf(m: *Module, g: *Global) Error!u32 {
-    try m.need(g);
+    return m.asked(g, try m.addressOf(g));
+}
+/// `s` stands for `g`, which is needed now or when somebody still names it in the end.
+fn asked(m: *Module, g: *Global, s: u32) Error!u32 {
+    if (!m.inl.later or g.weakref != null) {
+        try m.need(g);
+        return s;
+    }
+    const e = try m.inl.globals.getOrPut(m.gpa, s);
+    if (!e.found_existing) e.value_ptr.* = g;
+    // Two declarations with one name for the linker.
+    if (e.value_ptr.* != g) {
+        try m.need(e.value_ptr.*);
+        try m.need(g);
+    }
+    return s;
+}
+fn addressOf(m: *Module, g: *Global) Error!u32 {
     if (g.weakref) |to| {
         const name = try m.linkName(to);
         return m.symNamed(name, m.format != .coff and !machine.isWasm(m.arch));
@@ -458,11 +492,13 @@ pub fn symOf(m: *Module, g: *Global) Error!u32 {
 }
 /// The same for a call: the linker makes a jump where one is needed.
 pub fn calleeOf(m: *Module, g: *Global) Error!u32 {
-    try m.need(g);
     if (machine.isWasm(m.arch)) try Lower.declared(m, g, false);
-    if (g.weakref) |to| return m.symNamed(try m.linkName(to), false);
-    if (g.dllimport and !g.isDefined() and m.format == .coff) return m.symOf(g);
-    return m.symNamed(g.link, false);
+    return m.asked(g, if (g.weakref) |to|
+        try m.symNamed(try m.linkName(to), false)
+    else if (g.dllimport and !g.isDefined() and m.format == .coff)
+        try m.addressOf(g)
+    else
+        try m.symNamed(g.link, false));
 }
 pub fn need(m: *Module, g: *Global) Error!void {
     if (g.needed) return;
@@ -646,6 +682,8 @@ fn addAttributes(m: *Module, g: *Global, node: Node.Index) Error!void {
             .dllexport => g.dllexport = true,
             .gnu_inline => g.gnu_inline = true,
             .noreturn => g.noreturn_ = true,
+            .@"noinline", .optnone => g.noinline_ = true,
+            .always_inline => g.always_inline = true,
             .returns_twice => g.returns_twice = true,
             .naked => g.naked = true,
             .interrupt, .interrupt_handler => {

@@ -24,6 +24,7 @@ const Module = @import("Module.sig");
 const Data = @import("Data.sig");
 const builtins = @import("builtins.sig");
 const inline_asm = @import("inline_asm.sig");
+const Inline = @import("Inline.sig");
 const machine = @import("machine.sig");
 const x86_64 = @import("x86_64_text.sig");
 const aarch64 = @import("aarch64_text.sig");
@@ -230,7 +231,7 @@ pub fn function(m: *Module, g: *Module.Global) Error!void {
             m.mem = &.{};
             m.mem = try m.gpa.alignedAlloc(u8, .@"16", size);
         }
-        attempt(m, g, insts, full) catch |e| switch (e) {
+        attempt(m, g, insts, full, false) catch |e| switch (e) {
             error.NoSpace => {
                 undo(m, text, files);
                 if (insts >= 1 << 24) return m.fail(g.tok, "'{s}' is too large to compile", .{g.name});
@@ -258,14 +259,29 @@ fn undo(m: *Module, text: usize, files: usize) void {
     m.files.shrinkRetainingCapacity(files);
 }
 
-fn attempt(m: *Module, g: *Module.Global, insts: u32, full: bool) Error!void {
+/// Lowers `g` for `Inline.keep`.
+pub fn keepFunction(m: *Module, g: *Module.Global, insts: u32) Error!void {
+    const size = @as(usize, insts) * 260 + (1 << 16);
+    if (m.inl.mem.len < size) {
+        m.gpa.free(m.inl.mem);
+        m.inl.mem = &.{};
+        m.inl.mem = try m.gpa.alignedAlloc(u8, .@"16", size);
+    }
+    return attempt(m, g, insts, true, true);
+}
+
+/// `keeping`: nothing is written, `Inline.keep` gets the function as it is built.
+fn attempt(m: *Module, g: *Module.Global, insts: u32, full: bool, keeping: bool) Error!void {
+    const later = m.inl.later;
+    m.inl.later = full and !g.naked;
+    defer m.inl.later = later;
     var arena_state: std.heap.ArenaAllocator = .init(m.gpa);
     defer arena_state.deinit();
     const nsyms = m.syms.items.len;
     const node = g.def.?.get(m.tree).function;
     const fn_ty = node.qt.get(m.comp, .func).?;
 
-    var s: ir.Scratch = .{ .mem = m.mem };
+    var s: ir.Scratch = .{ .mem = if (keeping) m.inl.mem else m.mem };
     var f: ir.Func = try .init(&s, .{ .insts = insts, .blocks = insts / 4, .extra = insts, .slots = insts / 4 });
     var l: Lower = .{
         .m = m,
@@ -304,16 +320,21 @@ fn attempt(m: *Module, g: *Module.Global, insts: u32, full: bool) Error!void {
     try l.closeBlocks();
     if (l.dynamic and machine.base(m.arch) != null) try l.endStacks();
 
+    if (keeping) return Inline.keep(&l, g, &s);
+    // Where setjmp returns twice every variable has to be in memory, those of a copy too.
+    if (full and !l.volatile_locals) try Inline.run(&l, g, &s);
     if (full) {
         const simd = m.wasm.simd;
+        const x86_or_arm = m.arch == .x86_64 or m.arch == .aarch64;
         try opt.optimize(&f, &s, .{
-            .bytes = if (m.o.small or !(m.arch == .x86_64 or m.arch == .aarch64 or simd)) 0 else if (m.features.avx2) 32 else 16,
+            .bytes = if (m.o.small or !m.o.vectorize or !(x86_or_arm or simd)) 0 else if (m.features.avx2) 32 else 16,
             .mul32 = m.arch == .aarch64 or m.features.sse41 or simd,
             .small = m.arch == .aarch64 or m.features.avx2 or simd,
-            .tables = machine.isWasm(m.arch),
-            .masks = simd,
-            .cmp64 = simd,
+            .tables = machine.isWasm(m.arch) or (x86_or_arm and m.o.jump_tables),
+            .masks = simd or x86_or_arm,
+            .cmp64 = simd or m.arch == .aarch64 or m.features.sse42,
         });
+        try Inline.needLeft(m, &f);
     } else {
         try opt.cfg.analyze(&f, &s);
         if (opt.cfg.tidy(&f)) try opt.cfg.analyze(&f, &s);

@@ -657,6 +657,8 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
     };
     const mem = try job.gpa.alignedAlloc(u8, .@"16", 64 << 20);
     defer job.gpa.free(mem);
+    const inlining = if (o.optimize) try job.gpa.alignedAlloc(u8, .@"16", 64 << 20) else mem[0..0];
+    defer if (o.optimize) job.gpa.free(inlining);
     var m: cxx.module.Module = cxx.module.Module.init(a, p, .{
         .o = .{
             .pic = c.o.pic,
@@ -673,6 +675,9 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
             .hidden = s.hidden,
             .debug_lines = s.debug,
             .hosted = !x.freestanding,
+            .inlining = o.inlining,
+            .vectorize = o.vectorize,
+            .jump_tables = o.jump_tables,
         },
         .debug = if (s.debug) .{ .types = s.debug_types, .ctx = &lines, .place = Lines.place } else null,
         .features = c.features,
@@ -680,6 +685,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
         .cpu = if (cpu) |*k| k else null,
         .out = &c.out.writer,
         .mem = mem,
+        .inlining = inlining,
         .path = in.source,
         .caps = scaled(cxx.module.Caps{}, in.part),
     }) catch |e| return broken(job, e);
@@ -1089,6 +1095,27 @@ test "C++ as text" {
                 return error.TestUnexpectedResult;
             }
         }
+    }
+}
+
+test "C++: small functions are copied to their callers" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const source =
+        \\int may(int);
+        \\struct Guard { int *p; ~Guard() { *p = 0; } };
+        \\template <class T> struct Box { T x; T get() const { return x; } void set(T y) { x = y; } };
+        \\__attribute__((noinline)) static int apart(int x) { return x * 5; }
+        \\// Nothing says that it does not throw.
+        \\static int plain(int x) { return x + 3; }
+        \\static int noisy(int x) { return may(x) + 1; }
+        \\int run(int n) { int k = n; Guard g{&k}; Box<int> b{n}; b.set(plain(b.get())); return b.get() + apart(n) + noisy(n); }
+    ;
+    for ([_][]const u8{ "x86_64-linux-gnu", "aarch64-linux-gnu", "riscv64-linux-musl" }) |triple| {
+        const text = try testText(arena.allocator(), source, triple, &.{ "-S", "-O2" });
+        try expectParts(text, &.{ "_Z3runi:", "_ZL5aparti:", "_ZL5noisyi:" });
+        for ([_][]const u8{ "_ZNK3BoxIiE3getEv:", "_ZN3BoxIiE3setEi:", "_ZL5plaini:", "_ZN5GuardD2Ev:" }) |x| try std.testing.expect(std.mem.find(u8, text, x) == null);
+        _ = try testText(arena.allocator(), source, triple, &.{"-O2"});
     }
 }
 

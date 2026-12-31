@@ -225,12 +225,57 @@ const Text = struct {
         }
         const ty = m.ty;
         t.open = switch (m.op) {
-            .jmp, .ret, .ud2 => false,
+            .jmp, .ret, .ud2, .jump_table, .jump_entry => false,
             else => true,
         };
         switch (m.op) {
-            // Nobody asks for tables or masks here (`Options`).
-            .jump_table, .jump_entry, .vmins, .vmaxs, .vminu, .vmaxu, .vcmpeq, .vcmpgt, .vcmp, .vandn, .vblend => return error.Unsupported,
+            .jump_table => {
+                // Every entry is a jump of five bytes: nothing among the code that is no code, and
+                // nothing for the linker.
+                const to = gp(opt.regalloc.scratch_gp, .i64);
+                const at = gp(m.a, .i64);
+                try t.p("\tleaq 1f(%rip), {s}\n\tleaq ({s},{s},4), {s}\n\taddq {s}, {s}\n\tjmpq *{s}\n1:\n", .{ to, to, at, to, at, to, to });
+            },
+            .jump_entry => {
+                try t.p("\t.byte 0xe9\n\t.long ", .{});
+                try t.block(m.aux);
+                try t.p("-.-4\n", .{});
+            },
+            .vmins, .vmaxs => {
+                const least = m.op == .vmins;
+                try t.three(switch (ty.elem()) {
+                    .i8 => if (least) "pminsb" else "pmaxsb",
+                    .i16 => if (least) "pminsw" else "pmaxsw",
+                    .i32 => if (least) "pminsd" else "pmaxsd",
+                    else => return error.Unsupported,
+                }, &m, ty);
+            },
+            .vminu, .vmaxu => {
+                const least = m.op == .vminu;
+                try t.three(switch (ty.elem()) {
+                    .i8 => if (least) "pminub" else "pmaxub",
+                    .i16 => if (least) "pminuw" else "pmaxuw",
+                    .i32 => if (least) "pminud" else "pmaxud",
+                    else => return error.Unsupported,
+                }, &m, ty);
+            },
+            .vcmpeq => try t.ints("pcmpeq", &m),
+            .vcmpgt => try t.ints("pcmpgt", &m),
+            .vandn => try t.three("pandn", &m, ty),
+            .vcmp => {
+                if (m.b != .reg or (!t.avx and m.a != m.d)) return error.Unsupported;
+                try t.p("\t{s}cmp{s} ${d}, {f}", .{ t.v(), switch (ty) {
+                    .v2f64, .v4f64 => "pd",
+                    .v4f32, .v8f32 => "ps",
+                    else => return error.Unsupported,
+                }, m.imm, Reg{ .n = m.b.reg, .ty = ty } });
+                if (t.avx) try t.p(", {f}", .{Reg{ .n = m.a, .ty = ty }});
+                try t.p(", {f}\n", .{Reg{ .n = m.d, .ty = ty }});
+            },
+            .vblend => {
+                if (m.b != .reg or !t.avx) return error.Unsupported;
+                try t.p("\tvpblendvb {f}, {f}, {f}, {f}\n", .{ Reg{ .n = @intCast(m.imm), .ty = ty }, Reg{ .n = m.b.reg, .ty = ty }, Reg{ .n = m.a, .ty = ty }, Reg{ .n = m.d, .ty = ty } });
+            },
             .mov => {
                 if (m.b == .imm) {
                     const x = m.b.imm;
@@ -462,7 +507,21 @@ const Text = struct {
                 const d: Reg = .{ .n = m.d, .ty = .v4f32 };
                 if (t.avx) try t.p("\tvxorps {f}, {f}, {f}\n", .{ d, d, d }) else try t.p("\txorps {f}, {f}\n", .{ d, d });
             },
-            .vshl, .vshr, .vsar => return error.Unsupported,
+            .vshl, .vshr, .vsar => {
+                if (m.b != .imm or (!t.avx and m.a != m.d)) return error.Unsupported;
+                try t.p("\t{s}{s}{c} ${d}, ", .{ t.v(), switch (m.op) {
+                    .vshl => "psll",
+                    .vshr => "psrl",
+                    else => "psra",
+                }, @as(u8, switch (ty.elem()) {
+                    .i16 => 'w',
+                    .i32 => 'd',
+                    .i64 => if (m.op == .vsar) return error.Unsupported else 'q',
+                    else => return error.Unsupported,
+                }), m.b.imm });
+                if (t.avx) try t.p("{f}, ", .{Reg{ .n = m.a, .ty = ty }});
+                try t.p("{f}\n", .{Reg{ .n = m.d, .ty = ty }});
+            },
         }
     }
     /// op b, a
