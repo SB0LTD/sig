@@ -579,6 +579,9 @@ fn hasLocks(cpu: *const std.Target.Cpu) bool {
 
 // One file.
 
+/// A computer of 32 bits has no room for more.
+const most_parts = if (@sizeOf(usize) == 8) 64 else 8;
+
 fn whole(job: *Job, x: *cfront.Flags) Error!void {
     const source = x.source orelse return job.fail("no input file", .{});
     var target = cpp_target.of(job.target) orelse return job.fail("{s} is not supported for this target", .{switch (job.language) {
@@ -604,15 +607,19 @@ fn whole(job: *Job, x: *cfront.Flags) Error!void {
         break :blk try std.mem.concat(arena.allocator(), u8, &.{ w.buffered(), s.text.items });
     };
     var files: Files = .{ .job = job, .arena = arena.allocator() };
+    // Tables of numbers take room by the size of the source, which is known of what was read before.
+    _ = try files.load(source);
     // Eighths of what the front end thinks is plenty.
     var part: u64 = 1;
-    while (part <= 16) {
-        const size: usize = @intCast((part << 31) / 8);
-        const mem = try Reserved.take(job.gpa, size);
+    while (part <= most_parts) {
+        var read: usize = 0;
+        for (files.known.values()) |t| read +|= if (t) |b| b.len else 0;
+        const size: usize = @as(usize, @intCast((part << 31) / 8)) +| 16 *| read;
+        const mem = Reserved.take(job.gpa, size) catch |e| if (part > 16) break else return e;
         defer Reserved.free(job.gpa, mem);
         attempt(job, x, &s, .{ .source = source, .target = target, .predefined = text, .files = &files, .part = part }, mem) catch |e| switch (e) {
             error.NoSpace => {
-                if (@import("builtin").mode == .debug and part == 16) if (@errorReturnTrace()) |t| std.debug.dumpErrorReturnTrace(t);
+                if (@import("builtin").mode == .debug and part == most_parts) if (@errorReturnTrace()) |t| std.debug.dumpErrorReturnTrace(t);
                 part *= 2;
                 continue;
             },
@@ -694,6 +701,7 @@ fn attempt(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, mem: []align(16) u
         .prefixes = s.prefixes.items,
         .embed_dirs = s.embed.items,
         .trigraphs = s.trigraphs,
+        .tables = !assembly and x.emit != .preprocessed and job.reader == null,
     }, scaled(cxx.pp.Caps{}, in.part)) catch |e| return broken(job, e);
     pp.run(in.source) catch |e| if (e == error.NoSpace) return error.NoSpace;
     if (in.files.no_memory) return error.OutOfMemory;
@@ -712,7 +720,12 @@ fn attempt(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, mem: []align(16) u
         return cfront.assembleTo(job, x, text.written(), null);
     }
 
-    var u: cxx.unit.Unit = cxx.unit.Unit.init(&a, &symbols, &log, in.target, s.o, pp.out.slice(), scaled(cxx.unit.Caps{}, in.part)) catch |e| return broken(job, e);
+    var caps = scaled(cxx.unit.Caps{}, in.part);
+    // The bytes of tables are kept with the strings.
+    var numbers: u64 = 4 * @as(u64, pp.out.len);
+    for (pp.tables.slice()) |t| numbers += 8 * @as(u64, t.count);
+    caps.strings += @intCast(@min(numbers, 1 << 31));
+    var u: cxx.unit.Unit = cxx.unit.Unit.init(&a, &symbols, &log, in.target, s.o, pp.out.slice(), caps) catch |e| return broken(job, e);
     u.warnings = &pp.warnings;
     u.lines = &pp;
     var p: cxx.parser.Parser = cxx.parser.Parser.init(&a, &u) catch |e| return broken(job, e);
@@ -902,7 +915,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
         };
     };
     // Enough for functions of 128,000 instructions at first: `writeFunction` of cxx/lower.sig.
-    const mem = try job.gpa.alignedAlloc(u8, .@"16", @intCast(in.part * (36 << 20)));
+    const mem = try job.gpa.alignedAlloc(u8, .@"16", @intCast(@min(in.part * (36 << 20), 16 * (36 << 20))));
     defer job.gpa.free(mem);
     // Without optimizing only for functions that are always copied.
     const copies = o.optimize or for (0..p.u.decls.len) |i| {
@@ -911,6 +924,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
     } else false;
     const inlining = if (copies) try Reserved.take(job.gpa, 64 << 20) else mem[0..0];
     defer if (copies) Reserved.free(job.gpa, inlining);
+    var tables = cxx.base.List([]const u8).init(a, 100_000) catch |e| return broken(job, e);
     var m: cxx.module.Module = cxx.module.Module.init(a, p, .{
         .o = .{
             .pic = c.o.pic,
@@ -975,6 +989,8 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
         .protect = c.protect,
         .out = &c.out.writer,
         .mem = mem,
+        // Text for people has them as numbers.
+        .blocks = if (x.emit == .assembly) null else &tables,
         .inlining = inlining,
         .commit = Reserved.commit,
         .lto = .{
@@ -1016,7 +1032,9 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
     if (o.general_only) try @import("driver.sig").checkGeneral(job, text);
     if (x.emit == .assembly) return cfront.writeOut(job, x.output, text);
     var types: Described = .{ .m = &m };
-    return cfront.assembleModule(job, x, text, null, if (c.isKernel()) .{ .ctx = &types, .run = Described.run } else null) catch |e| {
+    var y = x.*;
+    y.tables = tables.slice();
+    return cfront.assembleModule(job, &y, text, null, if (c.isKernel()) .{ .ctx = &types, .run = Described.run } else null) catch |e| {
         if (types.full) return error.NoSpace;
         if (e == error.Failed) s.failed = true;
         return e;

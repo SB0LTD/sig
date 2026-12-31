@@ -5271,7 +5271,15 @@ fn compileC(
             if (m.line != 0) std.debug.print("{s}:{d}:{d}: ", .{ m.path, m.line, m.column });
             std.debug.print("{t}: {s}\n", .{ m.kind, m.text });
         }
-        if (failed) std.process.exit(1);
+        if (failed) {
+            // The linker has begun the output already: an empty file is not left where an object was wanted.
+            if (comp.bin_file) |lf| remove: {
+                const dir = lf.emit.root_dir.handle;
+                const stat = dir.statFile(comp.io, lf.emit.sub_path, .{}) catch break :remove;
+                if (stat.kind == .file) dir.deleteFile(comp.io, lf.emit.sub_path) catch {};
+            }
+            std.process.exit(1);
+        }
         // Nothing was made, and that was the wish.
         for (args) |arg| if (mem.eql(u8, arg, "-###")) std.process.exit(0);
         switch (comp.clang_preprocessor_mode) {

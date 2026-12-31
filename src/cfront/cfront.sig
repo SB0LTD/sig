@@ -421,6 +421,8 @@ pub const Emit = enum { object, assembly, preprocessed };
 pub const Flags = struct {
     source: ?[]const u8 = null,
     output: ?[]const u8 = null,
+    /// What `.incbin "<n>"` in the text of the C++ compiler stands for.
+    tables: []const []const u8 = &.{},
     emit: Emit = .object,
     /// The options of driver.sig.
     dep: command.Dep = .{},
@@ -962,13 +964,17 @@ pub fn assembleModule(job: *Job, x: *const Flags, text: []const u8, path: ?[]con
         } else .kernel,
     };
     var diag: sig_asm.Diag = .{};
-    var size: usize = @max(sig_asm.memoryFor(text.len), 1 << 16);
+    var tables: Tables = .{ .list = x.tables };
+    var more_bytes: usize = 0;
+    for (x.tables) |t| more_bytes += t.len;
+    const include: ?sig_asm.Include = if (x.tables.len == 0) null else .{ .context = &tables, .open = Tables.open };
+    var size: usize = @max(sig_asm.memoryFor(text.len), 1 << 16) + more_bytes + more_bytes / 16;
     while (true) : (size *= 2) {
         if (size > 1 << 34) return job.fail("the assembly text is too large", .{});
         const mem = try gpa.alignedAlloc(u8, .@"16", size);
         defer gpa.free(mem);
         diag = .{};
-        var out = sig_asm.assemble(text, .{ .target = target, .pic = x.asm_pic and job.language.isAssembly() }, mem, &diag) catch |e| switch (e) {
+        var out = sig_asm.assemble(text, .{ .target = target, .pic = x.asm_pic and job.language.isAssembly(), .include = include }, mem, &diag) catch |e| switch (e) {
             error.NoSpace => continue,
             error.Invalid, error.Unsupported => {
                 const line = lineOf(text, diag.line);
@@ -997,12 +1003,23 @@ pub fn assembleModule(job: *Job, x: *const Flags, text: []const u8, path: ?[]con
                 sig_asm.split.take(&out, .object, &lists) catch |e| return notSplit(job, e),
                 sig_asm.split.take(&out, .dwo, &lists) catch |e| return notSplit(job, e),
             };
-            try objectTo(job, x, &parts[1], target, text.len, dwo);
-            return objectTo(job, x, &parts[0], target, text.len, x.output);
+            try objectTo(job, x, &parts[1], target, text.len + more_bytes, dwo);
+            return objectTo(job, x, &parts[0], target, text.len + more_bytes, x.output);
         }
-        return objectTo(job, x, &out, target, text.len, x.output);
+        return objectTo(job, x, &out, target, text.len + more_bytes, x.output);
     }
 }
+/// `Flags.tables` for the assembler.
+const Tables = struct {
+    list: []const []const u8,
+
+    fn open(ctx: *anyopaque, path: []const u8) ?[]const u8 {
+        const t: *const Tables = @ptrCast(@alignCast(ctx));
+        if (path.len < 3 or path[0] != '<' or path[path.len - 1] != '>') return null;
+        const n = std.fmt.parseInt(usize, path[1 .. path.len - 1], 10) catch return null;
+        return if (n < t.list.len) t.list[n] else null;
+    }
+};
 fn notSplit(job: *Job, e: sig_asm.Error) Error {
     return job.fail("'-gsplit-dwarf': the sections for the other file cannot be taken out of this object ({t})", .{e});
 }
@@ -1160,6 +1177,112 @@ test "flags: for the source, for the code, and dropped" {
     try testing.expect(any("-DA=1", j.args) and any("inc", j.args));
     try testing.expect(!any("-Wa,--noexecstack", j.args) and !any("-MMD", j.args));
     for (j.messages.items) |m| try testing.expect(m.kind != .@"error");
+}
+
+/// `head`, elements 0 to `n` as `show` writes them, and `tail`.
+fn testTable(arena: Allocator, head: []const u8, n: usize, comptime show: fn (*Io.Writer, usize) Io.Writer.Error!void, tail: []const u8) ![]const u8 {
+    var w: Io.Writer.Allocating = .init(arena);
+    try w.writer.writeAll(head);
+    for (0..n) |i| {
+        try show(&w.writer, i);
+        try w.writer.writeAll(if (i % 16 == 15) ",\n" else ", ");
+    }
+    try w.writer.writeAll(tail);
+    return w.written();
+}
+fn testBytes(arena: Allocator, comptime T: type, n: usize, comptime value: fn (usize) T) ![]const u8 {
+    const r = try arena.alloc(T, n);
+    for (r, 0..) |*x, i| x.* = value(i);
+    return std.mem.sliceAsBytes(r);
+}
+
+test "tables of a million numbers" {
+    const n = 1_000_000;
+    const F = struct {
+        fn byte(w: *Io.Writer, i: usize) Io.Writer.Error!void {
+            try w.print("0x{x:0>2}", .{byteOf(i)});
+        }
+        fn byteOf(i: usize) u8 {
+            return @truncate((i *% 2654435761) >> 7);
+        }
+        fn int(w: *Io.Writer, i: usize) Io.Writer.Error!void {
+            try w.print("{s}{d}", .{ if (i % 3 == 0) "-" else "", i * 7 });
+        }
+        fn intOf(i: usize) i32 {
+            const v: i32 = @intCast(i * 7);
+            return if (i % 3 == 0) -v else v;
+        }
+        fn real(w: *Io.Writer, i: usize) Io.Writer.Error!void {
+            try w.print("{s}{d}.{d:0>2}{s}", .{ if (i % 5 == 0) "-" else "", i % 1000, i % 100, if (i % 2 == 0) "f" else "" });
+        }
+        fn realOf(i: usize) f32 {
+            const v = @as(f64, @floatFromInt((i % 1000) * 100 + i % 100)) / 100;
+            const x: f32 = @floatCast(v);
+            return if (i % 5 == 0) -x else x;
+        }
+        // No run of plain numbers: each is read and folded.
+        fn cast(w: *Io.Writer, i: usize) Io.Writer.Error!void {
+            try w.print("(short)({d} - 300)", .{i % 1000});
+        }
+        fn castOf(i: usize) i16 {
+            return @as(i16, @intCast(i % 1000)) - 300;
+        }
+        fn three(_: usize) i32 {
+            return 3;
+        }
+    };
+    for ([_]Language{ .c, .cpp }) |language| {
+        const head = if (language == .c) "" else "extern ";
+        const Kind = struct { []const u8, enum { byte, int, real, cast, inside } };
+        for ([_]Kind{
+            .{ "const unsigned char t[] = {", .byte },
+            .{ "const int t[] = {", .int },
+            .{ "const float t[] = {", .real },
+            .{ "const short t[] = {", .cast },
+            .{ "const struct S { int n; unsigned char t[1000003]; int m; } t = { 5, {", .inside },
+        }) |k| {
+            var c: Case = try .init("x86_64-linux-musl");
+            defer c.deinit();
+            const arena = c.arena.allocator();
+            const start = try std.mem.concat(arena, u8, &.{ head, k[0] });
+            const made: [2][]const u8 = switch (k[1]) {
+                .byte => .{ try testTable(arena, start, n, F.byte, "};"), try testBytes(arena, u8, n, F.byteOf) },
+                .int => .{ try testTable(arena, start, n, F.int, "};"), try testBytes(arena, i32, n, F.intOf) },
+                .real => .{ try testTable(arena, start, n, F.real, "};"), try testBytes(arena, f32, n, F.realOf) },
+                .cast => .{ try testTable(arena, start, n, F.cast, "};"), try testBytes(arena, i16, n, F.castOf) },
+                .inside => .{ try testTable(arena, start, n, F.byte, "}, 6 };"), try std.mem.concat(arena, u8, &.{ "\x05\x00\x00\x00", try testBytes(arena, u8, n, F.byteOf), "\x00\x00\x00\x00\x06\x00\x00\x00" }) },
+            };
+            const out = try testCompile(&c, made[0], language, &.{});
+            try testing.expect(std.mem.find(u8, out, made[1]) != null);
+            // Nothing else is of that size.
+            try testing.expect(out.len < made[1].len + 10_000);
+        }
+    }
+    {
+        var c: Case = try .init("x86_64-linux-musl");
+        defer c.deinit();
+        const arena = c.arena.allocator();
+        const out = try testCompile(&c, "int t[300000] = { [0 ... 299999] = 3 };", .c, &.{});
+        try testing.expect(std.mem.find(u8, out, try testBytes(arena, i32, 300_000, F.three)) != null);
+        // Without memory for each, and in no file.
+        for ([_][]const u8{
+            "int t[1 << 28] = { [0 ... (1 << 28) - 1] = 0 };",
+            "int t[1 << 28] = { 0 };",
+        }) |source| try testing.expect((try testCompile(&c, source, .c, &.{})).len < 10_000);
+        // Zeros behind the values are only in the file.
+        const tail = try testCompile(&c, "int t[300000] = { [1999] = 3, [299998] = 0 };", .c, &.{});
+        try testing.expect(tail.len > 1_200_000 and tail.len < 1_210_000);
+    }
+    {
+        // On a processor with the highest byte first.
+        var c: Case = try .init("powerpc64-linux-musl");
+        defer c.deinit();
+        const arena = c.arena.allocator();
+        const out = try testCompile(&c, try testTable(arena, "const int t[] = {", 2000, F.int, "};"), .c, &.{});
+        const bytes = try arena.alloc(u8, 8000);
+        for (0..2000) |i| std.mem.writeInt(i32, bytes[4 * i ..][0..4], F.intOf(i), .big);
+        try testing.expect(std.mem.find(u8, out, bytes) != null);
+    }
 }
 
 test "sanitizers of the command line" {
