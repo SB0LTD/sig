@@ -24,6 +24,9 @@ const more_text = @import("more_text.sig");
 const z_text = @import("z_text.sig");
 const m68k_text = @import("m68k_text.sig");
 const wasm_text = @import("wasm_text.sig");
+const avr_text = @import("avr_text.sig");
+const bpf_text = @import("bpf_text.sig");
+const cpp_target = @import("cpp_target.sig");
 const machine = @import("machine.sig");
 const x86_vectors = @import("x86_vectors.sig");
 const sanitize = @import("sanitize.sig");
@@ -47,51 +50,6 @@ pub fn compile(job: *Job, x: *cfront.Flags) Error!void {
 }
 fn onThread(job: *Job, x: *cfront.Flags, result: *Error!void) void {
     result.* = whole(job, x);
-}
-
-/// What the machine of the front end is called; null: it knows none like it.
-fn targetOf(t: *const std.Target) ?cxx.target.Target {
-    const arch: cxx.target.Target.Arch = switch (t.cpu.arch) {
-        .x86_64 => .x86_64,
-        .aarch64 => .aarch64,
-        .x86 => .x86,
-        .arm => .arm,
-        .thumb => .thumb,
-        .riscv64 => .riscv64,
-        .riscv32 => .riscv32,
-        .loongarch64 => .loongarch64,
-        .mips, .mipsr6 => .mips,
-        .mipsel, .mipsr6el => .mipsel,
-        .mips64, .mips64r6 => .mips64,
-        .mips64el, .mips64r6el => .mips64el,
-        .powerpc => .powerpc,
-        .powerpc64 => .powerpc64,
-        .powerpc64le => .powerpc64le,
-        .s390x => .s390x,
-        .sparc64 => .sparc64,
-        // Another one of V8 would change nothing at once that several threads share.
-        .sparc => if (t.cpu.hasAny(.sparc, &.{ .v9, .hasleoncasa })) .sparc else return null,
-        .m68k => .m68k,
-        .wasm32 => .wasm32,
-        else => return null,
-    };
-    // The front end only asks which macros the system has, and `processor` below writes those.
-    if (arch == .wasm32) return if (t.ofmt == .wasm) .{ .arch = arch, .os = .linux, .libc = .musl } else null;
-    const visual = t.os.tag == .windows and t.abi == .msvc and t.ofmt == .coff;
-    // MinGW on x86 has names of its own for functions of C and unwinds with the DWARF tables.
-    if (arch != .x86_64 and arch != .aarch64 and !(arch == .x86 and visual) and (t.os.tag != .linux or t.ofmt != .elf)) return null;
-    // PowerPC with the GNU library has one of 128 bits, which the front end does not know there.
-    if (arch.isPpc() and t.cTypeBitSize(.longdouble) != 64) return null;
-    return .{
-        .arch = arch,
-        .os = switch (t.os.tag) {
-            .linux => .linux,
-            .macos => .macos,
-            .windows => if (t.abi.isGnu() or visual) .windows else return null,
-            else => return null,
-        },
-        .libc = if (visual) .msvc else if (t.abi.isMusl()) .musl else .gnu,
-    };
 }
 
 // The command line.
@@ -123,12 +81,14 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
     }
     // Apple's system library has what blocks need.
     s.o.blocks = job.target.os.tag.isDarwin() and s.o.objc;
-    s.o.msvc = job.target.os.tag == .windows and job.target.abi == .msvc;
+    s.o.msvc = (job.target.os.tag == .windows and job.target.abi == .msvc) or job.target.os.tag == .uefi;
+    // One has to ask for them, and is told that there are none.
+    if (cpp_target.neverUnwinds(job.target)) s.o.exceptions = false;
     var own_headers = true;
     var frameworks: std.ArrayList(cxx.pp.Dir) = .empty;
     var system: std.ArrayList(cxx.pp.Dir) = .empty;
     var after: std.ArrayList(cxx.pp.Dir) = .empty;
-    if (x.short_wchar and job.target.os.tag != .windows) return job.fail("'-fshort-wchar' is not supported for C++ without Clang", .{});
+    if (x.short_wchar and (cpp_target.of(job.target) orelse cxx.target.Target{}).wcharSize() != 2) return job.fail("'-fshort-wchar' is not supported for C++ without Clang", .{});
     try s.text.appendSlice(arena, x.text.items);
     if (x.freestanding) try s.text.appendSlice(arena, "#undef __STDC_HOSTED__\n#define __STDC_HOSTED__ 0\n");
     if (x.o.optimize) try s.text.appendSlice(arena, "#define __OPTIMIZE__ 1\n");
@@ -204,8 +164,8 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
     try s.dirs.appendSlice(arena, system.items);
     try s.dirs.appendSlice(arena, frameworks.items);
     try s.dirs.appendSlice(arena, after.items);
-    // One module at one address.
-    if (x.cpu.arch.isWasm()) {
+    // One program at one address, or where its loader wants it.
+    if (x.cpu.arch.isWasm() or x.cpu.arch == .avr or x.cpu.arch.isBpf()) {
         s.pic = false;
         s.pie = false;
     }
@@ -213,7 +173,9 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
     if (x.cpu.arch.isMips() and (s.pic or s.pie or x.cpu.arch.isMips64())) try s.text.appendSlice(arena, "#define __mips_abicalls 1\n");
     if (!s.pic and !s.pie) try s.text.appendSlice(arena, "#undef __pic__\n#undef __PIC__\n");
     if (s.pie) try s.text.appendSlice(arena, "#define __pie__ 2\n#define __PIE__ 2\n");
-    if (s.o.msvc and s.o.exceptions and x.cpu.arch != .x86 and x.emit != .preprocessed) {
+    // Nothing there would look at the tables that `-fexceptions` gives a program in C.
+    if (s.o.c and cpp_target.neverUnwinds(job.target)) s.o.exceptions = false;
+    if (s.o.msvc and s.o.exceptions and job.target.os.tag != .uefi and x.cpu.arch != .x86 and x.emit != .preprocessed) {
         // In front of the program's macros; the result of the preprocessor gets it when it is compiled.
         const path = try std.fs.path.join(arena, &.{ job.lib_dir, "include", "__msvc_exceptions.h" });
         try s.text.insertSlice(arena, 0, try std.fmt.allocPrint(arena, "#include \"{s}\"\n", .{path}));
@@ -354,7 +316,11 @@ fn processor(job: *Job, x: *const cfront.Flags, s: *Setup) Error!void {
             break;
         };
         for ([_][]const u8{ "1", "2", "4" }) |n| try s.text.print(arena, "#define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_{s} 1\n", .{n});
-    } else if (cpu.arch == .wasm32) {
+    } else if (cpu.arch == .avr) {
+        try cpp_target.avr(arena, &s.text, cpu);
+    } else if (cpu.arch.isBpf()) {
+        try cpp_target.bpf(arena, &s.text, job.target, cpu);
+    } else if (cpu.arch.isWasm()) {
         for (cpu.arch.allFeaturesList()) |f| if (cpu.features.isEnabled(f.index)) try s.text.print(arena, "#define __wasm_{s}__ 1\n", .{f.name});
         s.o.wasm_exceptions = x.wasm_exceptions;
         if (x.wasm_exceptions) try s.text.print(arena, define, .{"__WASM_EXCEPTIONS__"});
@@ -364,6 +330,8 @@ fn processor(job: *Job, x: *const cfront.Flags, s: *Setup) Error!void {
             .emscripten => try s.text.appendSlice(arena, "#define __EMSCRIPTEN__ 1\n#define __unix 1\n#define __unix__ 1\n#define unix 1\n#define _GNU_SOURCE 1\n"),
             else => try s.text.appendSlice(arena, "#define _GNU_SOURCE 1\n"),
         }
+        // In C the program says whether it wants more than the standard has.
+        if (s.o.c) try s.text.appendSlice(arena, "#undef _GNU_SOURCE\n");
         if (cpu.has(.wasm, .atomics)) try s.text.print(arena, define, .{"_REENTRANT"});
     } else if (cpu.arch == .loongarch64) {
         try s.text.appendSlice(arena, "#define __loongarch_frlen 64\n#define __loongarch_hard_float 1\n#define __loongarch_double_float 1\n");
@@ -402,11 +370,7 @@ fn processor(job: *Job, x: *const cfront.Flags, s: *Setup) Error!void {
         if (cpu.hasAll(.aarch64, &.{ .aes, .sha2 })) try s.text.print(arena, define, .{"__ARM_FEATURE_CRYPTO"});
         try s.text.appendSlice(arena, "#define __ARM_NEON_FP 0xE\n#define __ARM_FEATURE_NUMERIC_MAXMIN 1\n#define __ARM_FEATURE_DIRECTED_ROUNDING 1\n");
     }
-    if (job.target.os.tag == .macos) {
-        const v = job.target.os.version_range.semver.min;
-        const n = v.major * 10000 + v.minor * 100 + v.patch;
-        try s.text.print(arena, "#define __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ {d}\n#define __ENVIRONMENT_OS_VERSION_MIN_REQUIRED__ {d}\n", .{ n, n });
-    }
+    try cpp_target.system(arena, &s.text, job.target);
 }
 /// The macros of ARM's C language extensions (ACLE) that depend on the processor.
 fn armMacros(job: *Job, x: *const cfront.Flags, s: *Setup) Error!void {
@@ -497,7 +461,7 @@ const Files = struct {
 
 fn whole(job: *Job, x: *cfront.Flags) Error!void {
     const source = x.source orelse return job.fail("no input file", .{});
-    const target = targetOf(job.target) orelse return job.fail("{s} for this target needs Clang", .{switch (job.language) {
+    const target = cpp_target.of(job.target) orelse return job.fail("{s} for this target needs Clang", .{switch (job.language) {
         .objc, .objcpp => "Objective-C",
         .c => "C with blocks or -fc-front=zpm",
         else => "C++",
@@ -505,8 +469,8 @@ fn whole(job: *Job, x: *cfront.Flags) Error!void {
     var arena: std.heap.ArenaAllocator = .init(job.gpa);
     defer arena.deinit();
     var s = try setup(job, x);
-    // Its unwinder has no registers of this processor.
-    if (target.arch == .m68k and s.o.exceptions and x.emit != .preprocessed) return job.fail("exceptions are not supported on m68k: compile this C++ with -fno-exceptions", .{});
+    if (s.o.exceptions and x.emit != .preprocessed) if (cpp_target.noExceptions(job.target, x.wasm_exceptions)) |name|
+        return job.fail("exceptions are not supported on {s}: compile this with -fno-exceptions", .{name});
     const text = blk: {
         const buffer = try arena.allocator().alloc(u8, 1 << 17);
         var w: Io.Writer = .fixed(buffer);
@@ -677,6 +641,14 @@ fn dependencies(job: *Job, x: *const cfront.Flags, source: []const u8, pp: *cons
 fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Arena, p: *cxx.parser.Parser, pp: *const cxx.pp.Preprocessor) (Error || error{NoSpace})!void {
     const t = job.target;
     const o = &x.o;
+    if (t.cpu.arch.isBpf()) {
+        // What an object for the kernel has besides, its types and checks, is made from a tree of Aro.
+        if (t.os.tag != .solana and x.emit == .object) return job.fail("zpm's front end makes only assembly (-S) for the kernel's BPF yet", .{});
+        // The names of sections mean something to the kernel's loaders. Solana's linker keeps whole
+        // sections, and refuses a variable only where something uses it.
+        o.function_sections = t.os.tag == .solana;
+        o.data_sections = o.function_sections;
+    }
     var arena: std.heap.ArenaAllocator = .init(job.gpa);
     defer arena.deinit();
     // The printers of functions know the module of a C file. They ask it only for what is filled
@@ -702,6 +674,8 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
         .z = cfront.z(&x.cpu),
         .sparc = cfront.sparc(&x.cpu),
         .m68k = cfront.m68k(&x.cpu),
+        .avr = cfront.avr(&x.cpu),
+        .bpf = cfront.bpf(t, &x.cpu),
         .wasm = try cfront.wasm(arena.allocator(), &x.cpu),
         .in_order = t.cpu.arch == .loongarch64 and x.cpu.has(.loongarch, .ld_seq_sa),
         .o = o.*,
@@ -721,8 +695,8 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
     c.paths = &lines.paths;
     // Without the tables an exception goes nowhere.
     if (s.o.exceptions) c.o.unwind_tables = true;
-    // Nothing unwinds there but the engine.
-    if (machine.isWasm(c.arch)) c.o.unwind_tables = false;
+    // Nothing unwinds there, or only the engine.
+    if (machine.isWasm(c.arch) or c.arch == .avr or c.arch.isBpf()) c.o.unwind_tables = false;
     @import("protect.sig").set(&c, t) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else job.fail("-fstack-protector is not supported for this target", .{});
     var b: Backend = .{ .c = &c, .lines = &lines, .ehabi = if (!machine.isArm32(c.arch)) .none else if (s.o.exceptions or o.unwind_asked) .tables else .ends };
     const cpu: ?cxx.cpu.Cpu = if (c.arch == .x86_64 or c.arch == .aarch64) null else facts: {
@@ -740,6 +714,8 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
             .set_stack = machine.setStack(c.arch),
             .end_stack = machine.endStack(c.arch),
             .allocate = machine.allocate(c.arch, c.o.probe or c.format == .coff),
+            .area = bpf_text.hasArea(&c),
+            .kernel = c.isKernel(),
             .ctx = &b,
             .halves = Backend.halves,
             .threadLocal = Backend.threadLocal,
@@ -815,7 +791,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
         .caps = scaled(cxx.module.Caps{}, in.part),
     }) catch |e| return broken(job, e);
     b.m = &m;
-    c.owner = .{ .ctx = &b, .isOwn = Backend.isOwn };
+    c.owner = .{ .ctx = &b, .isOwn = Backend.isOwn, .isCode = Backend.isCode };
     c.header() catch return error.OutOfMemory;
     m.run(&b) catch |e| {
         if (b.no_memory or lines.no_memory) return error.OutOfMemory;
@@ -939,6 +915,13 @@ const Backend = struct {
         return g.isLocal() or !m.o.pic or m.o.pie or g.visibility != .default;
     }
 
+    fn isCode(ctx: *anyopaque, link: []const u8) bool {
+        const b: *Backend = @ptrCast(@alignCast(ctx));
+        const m = b.m orelse return false;
+        const g = m.globals.at(m.links.get(m.u.symbols.find(link) orelse return false) orelse return false);
+        return g.kind == .function;
+    }
+
     fn invalid(b: *Backend, e: Module.Error) cxx.module.Error {
         return switch (e) {
             error.OutOfMemory => {
@@ -1001,15 +984,24 @@ const Backend = struct {
         return m.writeObject(x);
     }
     pub fn function(b: *Backend, l: *cxx.lower.Lower, s: *opt.ir.Scratch) cxx.module.Error!void {
+        b.c.why = null;
+        b.c.problem = null;
+        l.m.why = null;
         return b.write(l, s) catch |e| switch (e) {
             error.OutOfMemory => {
                 b.no_memory = true;
                 return error.Invalid;
             },
-            // Only Lower.sig reports.
-            error.Reported => error.Unsupported,
+            // The front end says it, when it has tried all it can.
+            error.Reported => {
+                l.m.why = if (b.c.problem) |x| x.text else return error.Invalid;
+                return error.Unsupported;
+            },
             error.NoSpace => error.NoSpace,
-            error.Unsupported => error.Unsupported,
+            error.Unsupported => {
+                if (b.c.why) |why| l.m.why = b.c.fmtText("not supported on this processor: {s}", .{why}) catch |e2| return b.invalid(e2);
+                return error.Unsupported;
+            },
             error.Invalid => error.Invalid,
         };
     }
@@ -1106,7 +1098,9 @@ const Backend = struct {
             .mips, .mipsel, .mips64, .mips64el, .powerpc, .powerpc64, .powerpc64le => try more_text.write(&to, s),
             .s390x, .sparc64, .sparc => try z_text.write(&to, s),
             .m68k => try m68k_text.write(&to, s),
-            .wasm32 => {
+            .avr => try avr_text.write(&to, s),
+            .bpfel, .bpfeb => try bpf_text.write(&to, s),
+            .wasm32, .wasm64 => {
                 try wasm_text.write(&to, s);
                 try cxx.landing.writeActions(l);
             },
@@ -1209,6 +1203,71 @@ test "C by -fc-front=zpm" {
     try std.testing.expectEqual(@as(?Standard, null), standardOfC("c++20"));
 }
 
+test "C by -fc-front=zpm for other systems and processors" {
+    const source =
+        \\#if defined __AVR__ && (__SIZEOF_INT__ != 2 || __AVR_ARCH__ != 5 || !defined __AVR_ATmega328P__)
+        \\#error
+        \\#endif
+        \\#if defined __STDC_HOSTED__ && defined _GNU_SOURCE
+        \\#error
+        \\#endif
+        \\typedef __SIZE_TYPE__ size;
+        \\struct pair { long a; char b; };
+        \\int add(int a, int b) { return a + b; }
+        \\int other(int), number = 7, room[20];
+        \\size length(const char *s) { size n = 0; while (s[n]) n++; return n; }
+        \\long times(long a, long b) { return a * b; }
+        \\double over(double a, double b) { return a / b; }
+        \\long long wide(long long a, int n) { return a << n; }
+        \\int take(struct pair p) { return p.b + (int)p.a; }
+        \\int sum(int n) { struct pair p = { n, 3 }; int t[8]; for (int i = 0; i < 8; i++) t[i] = other(i); return t[n & 7] + take(p) + number + room[n]; }
+        \\#ifndef KERNEL
+        \\int (*const table[2])(int, int) = { add, add };
+        \\int call(int k) { return table[k & 1](k, 2); }
+        \\#endif
+        \\#ifdef __i386__
+        \\__attribute__((stdcall)) int seen(int a, short b) { return a - b; }
+        \\__attribute__((fastcall)) int quick(int a, int b, int c) { return a - b + c; }
+        \\__attribute__((dllexport)) int shown(void) { return seen(1, 2) + quick(3, 4, 5); }
+        \\#endif
+        \\#ifdef __UEFI__
+        \\size first(size a) { return a; }
+        \\#endif
+        \\
+    ;
+    const kernel =
+        \\static unsigned long (*const clock)(void) = (void *)5;
+        \\__attribute__((section("socket"))) int go(void *ctx) { return clock() & 1; }
+        \\
+    ;
+    const Want = struct { []const u8, []const []const u8 };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]Want{
+        .{ "x86_64-freebsd", &.{ "add:", "table:" } },
+        .{ "aarch64-netbsd", &.{ "add:", "table:" } },
+        .{ "x86_64-openbsd", &.{ "add:", "table:" } },
+        .{ "x86_64-freestanding", &.{ "add:", "table:" } },
+        .{ "thumb-freestanding-eabihf", &.{ "add:", "table:" } },
+        .{ "riscv32-freestanding", &.{ "add:", "table:" } },
+        .{ "x86_64-uefi", &.{ "add:", "%rcx" } },
+        .{ "aarch64-uefi", &.{ "add:", "table:" } },
+        .{ "aarch64-ios", &.{"_add:"} },
+        .{ "x86-windows-gnu", &.{ "_add:", "_seen@8", "@quick@12", "-export:shown" } },
+        .{ "avr-freestanding", &.{ "gs(add)", "__mulsi3", "__divsf3" } },
+        .{ "wasm64-freestanding", &.{ ".functype length (i64) -> (i64)", "table:" } },
+        .{ "bpfel-solana", &.{ "add:", "__divdf3" } },
+    }) |x| for ([_][]const u8{ "-O0", "-O2" }) |level| {
+        errdefer std.debug.print("{s} {s}\n", .{ x[0], level });
+        try expectParts(try testTextAs(a, .c, source, x[0], &.{ "-fc-front=zpm", "-S", level }), x[1]);
+        const bytes = try testTextAs(a, .c, source, x[0], &.{ "-fc-front=zpm", "-c", level });
+        try std.testing.expect(bytes.len != 0);
+    };
+    // The number is a part of the instruction.
+    try expectParts(try testTextAs(a, .c, kernel, "bpfel-freestanding", &.{ "-fc-front=zpm", "-S", "-O2" }), &.{ "go:", "0x0000000500000085" });
+}
+
 test "more room for everything" {
     const caps = scaled(cxx.unit.Caps{}, 16);
     try std.testing.expectEqual(2 * (cxx.unit.Caps{}).trees, caps.trees);
@@ -1237,7 +1296,8 @@ fn testSaidAs(arena: Allocator, language: cfront.Language, source: []const u8, t
     var env: std.process.Environ.Map = .init(std.testing.allocator);
     defer env.deinit();
     var diags: std.sig.system.ResolveTargetDiagnostics = .none;
-    const query: std.Target.Query = try .parse(.{ .arch_os_abi = triple });
+    // AVR has no usual one.
+    const query: std.Target.Query = try .parse(.{ .arch_os_abi = triple, .cpu_features = if (starts(u8, triple, "avr-")) "atmega328p" else null });
     var target = try std.sig.system.resolveTargetQuery(io, arena, query, &diags);
     if (std.mem.find(u8, source, "wasm_simd128.h") != null) for ([_]std.Target.wasm.Feature{ .simd128, .relaxed_simd }) |f| target.cpu.features.addFeature(@backingInt(f));
     // As processors with ARMv8 have it.
@@ -1598,15 +1658,12 @@ test "C++ of 32 bits and more as objects" {
 test "C++ that needs Clang" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    for ([_][]const u8{ "x86-windows-gnu", "avr-freestanding", "wasm64-freestanding" }) |triple| {
-        const query: std.Target.Query = try .parse(.{
-            .arch_os_abi = triple,
-            // There is no usual one.
-            .cpu_features = if (std.mem.startsWith(u8, triple, "avr-")) "atmega328p" else null,
-        });
+    // `long double` as two of `double`, and an ABI that nobody has asked for.
+    for ([_][]const u8{ "powerpc64le-linux-gnu", "x86_64-windows-itanium" }) |triple| {
+        const query: std.Target.Query = try .parse(.{ .arch_os_abi = triple });
         var diags: std.sig.system.ResolveTargetDiagnostics = .none;
         const target = try std.sig.system.resolveTargetQuery(std.testing.io, arena.allocator(), query, &diags);
-        try std.testing.expect(targetOf(&target) == null);
+        try std.testing.expect(cpp_target.of(&target) == null);
     }
 }
 

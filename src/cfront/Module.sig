@@ -350,8 +350,12 @@ known: std.AutoHashMapUnmanaged(Node.Index, void) = .empty,
 queue: std.ArrayList(*Global) = .empty,
 syms: std.ArrayList(Sym) = .empty,
 sym_index: std.StringHashMapUnmanaged(u32) = .empty,
-/// From cpp.sig, whose functions are not in `globals`: what `isOwn` of more_text.sig says of them.
-owner: ?struct { ctx: *anyopaque, isOwn: *const fn (ctx: *anyopaque, link: []const u8) bool } = null,
+/// From cpp.sig, whose functions are not in `globals`: what `isOwn` of more_text.sig says of them, and `isCode`.
+owner: ?struct {
+    ctx: *anyopaque,
+    isOwn: *const fn (ctx: *anyopaque, link: []const u8) bool,
+    isCode: *const fn (ctx: *anyopaque, link: []const u8) bool,
+} = null,
 /// Text of constants to their label.
 constants: std.StringHashMapUnmanaged(u32) = .empty,
 /// String literals and static variables inside functions: a function may be compiled twice.
@@ -506,6 +510,7 @@ pub fn pointerData(m: *const Module) []const u8 {
 pub fn isCode(m: *const Module, link0: []const u8) bool {
     if (m.arch != .avr) return false;
     const link = std.mem.trim(u8, link0, "\"");
+    if (m.owner) |x| return x.isCode(x.ctx, link);
     for (m.globals.values()) |g| if (std.mem.eql(u8, g.link, link)) return g.kind == .function;
     return false;
 }

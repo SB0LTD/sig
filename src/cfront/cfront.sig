@@ -313,7 +313,7 @@ pub fn sparc(cpu: *const std.Target.Cpu) Module.Sparc {
 pub fn m68k(cpu: *const std.Target.Cpu) Module.M68k {
     return .{ .round = cpu.arch == .m68k and cpu.hasAny(.m68k, &.{ .isa_68040, .isa_68060 }) };
 }
-fn avr(cpu: *const std.Target.Cpu) Module.Avr {
+pub fn avr(cpu: *const std.Target.Cpu) Module.Avr {
     if (cpu.arch != .avr) return .{};
     return .{
         .mul = cpu.has(.avr, .mul),
@@ -350,7 +350,7 @@ pub fn wasm(arena: Allocator, cpu: *const std.Target.Cpu) Allocator.Error!Module
     };
 }
 /// Which of avr-gcc's architectures; what the name does not say is told from the features.
-fn avrArch(cpu: *const std.Target.Cpu) u32 {
+pub fn avrArch(cpu: *const std.Target.Cpu) u32 {
     const F = std.Target.avr.Feature;
     if (std.mem.cutPrefix(u8, cpu.model.name, "avrxmega")) |n| if (std.fmt.parseInt(u32, n, 10)) |k| return 100 + k else |_| {};
     // Each contains what stands below it.
@@ -362,7 +362,7 @@ fn avrArch(cpu: *const std.Target.Cpu) u32 {
     return 2;
 }
 /// By the names of the processors: those of Solana are sbpfv0 to sbpfv3, those of the kernel v1 to v4.
-fn bpf(target: *const std.Target, cpu: *const std.Target.Cpu) Module.Bpf {
+pub fn bpf(target: *const std.Target, cpu: *const std.Target.Cpu) Module.Bpf {
     const name = cpu.model.name;
     const last = if (name.len == 0) 0 else name[name.len - 1] -% '0';
     if (target.os.tag == .solana) return .{ .solana = if (starts(u8, name, "sbpfv") and last <= 3) @intCast(last) else 3 };
