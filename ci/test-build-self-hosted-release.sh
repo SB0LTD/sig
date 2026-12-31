@@ -110,7 +110,7 @@ grep -qFx -- "-Msig_cxx=$TMP/zpm/src/cxx/cxx.sig" "$windows_args" || {
   exit 1
 }
 # What the two import, in front of the module as `--dep`.
-for pair in "-Msig_asm=$TMP/zpm/src/assembler/assembler.sig|opt=sig_opt" "-Msig_cxx=$TMP/zpm/src/cxx/cxx.sig|assembler=sig_asm"; do
+for pair in "-Msig_asm=$TMP/zpm/src/assembler/assembler.sig|opt=sig_opt" "-Msig_cxx=$TMP/zpm/src/cxx/cxx.sig|pdb=sig_pdb"; do
   grep -B1 -Fx -- "${pair%|*}" "$windows_args" | grep -qFx -- "${pair#*|}" || {
     echo "Windows release: a module is missing its import ${pair#*|}" >&2
     exit 1

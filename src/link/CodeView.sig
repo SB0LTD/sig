@@ -1220,7 +1220,7 @@ const Builder = struct {
         const node = ni.sliceConst(&b.coff.mf);
         const code = node[0..@min(size, node.len)];
         return switch (b.cpu) {
-            .x86 => null,
+            .x86, .arm => null,
             .x64 => frame.of(.x86_64, code),
             .arm64 => frame.of(.aarch64, code),
         };
