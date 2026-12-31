@@ -627,7 +627,7 @@ pub fn copy(l: *Lower, to: Ref, from: Ref, size: u64) Error!void {
 /// The type that moves a vector of 8 or 16 bytes as a whole, or each one of a record or an array of
 /// nothing else. Only what is read as it was written can stay in a register.
 pub fn vectorWord(l: *const Lower, qt: QualType) ?Ty {
-    if (l.m.arch != .aarch64 and l.m.arch != .x86_64) return null;
+    if (l.m.arch != .aarch64 and l.m.arch != .x86_64 and !l.m.wasm.simd) return null;
     switch (qt.base(l.comp).type) {
         .vector => return switch (qt.sizeofOrNull(l.comp) orelse 0) {
             8 => .f64,
@@ -844,7 +844,7 @@ fn abiVector(l: *Lower, qt: QualType, size: u32, alignment: u32, is_result: bool
         .element = @intCast(v.size),
         .float = v.elem.is(l.comp, .float),
         .result = is_result,
-        .registers = l.m.arm.neon or l.m.ppc.altivec or l.m.features.avx,
+        .registers = l.m.arm.neon or l.m.ppc.altivec or l.m.features.avx or l.m.wasm.simd,
     }, leaf) catch return l.m.fail(l.g.tok, "not supported yet: vectors of {d} bytes as arguments or results on this processor", .{size});
 }
 fn abiTypeOf(l: *Lower, qt: QualType, is_result: bool) Error!cabi.Type {
@@ -1605,6 +1605,7 @@ const Val = Module.Signature.Val;
 
 fn partVal(part: cabi.Part) Val {
     const float = @as(Loc, @bitCast(part.loc)).kind == .sse;
+    if (float and part.size == 16) return .v128;
     return if (part.size <= 4) (if (float) .f32 else .i32) else if (float) .f64 else .i64;
 }
 fn ptrVal(l: *const Lower) Val {
@@ -1724,7 +1725,7 @@ fn callWasm(l: *Lower, target: Target, vararg: bool, rep: Rep, rt: cabi.Type, ar
         .i64 => .i64,
         .f32 => .f32,
         .f64 => .f64,
-        .v128 => return error.Unsupported,
+        .v128 => .v2i64,
     } else switch (rep) {
         .int => |x| x.ty,
         .flt => |x| x,

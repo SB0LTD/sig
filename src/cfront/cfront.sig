@@ -1581,10 +1581,31 @@ test "C with arm_neon.h and arm_fp16.h: every function, and programs" {
     }
 }
 
-test "C with arm_neon.h: what is wrong is said" {
-    for (recipes_test.wrong) |x| {
-        var c: Case = try .init("aarch64-linux-gnu");
+fn withVectors(c: *Case) void {
+    for ([_]std.Target.wasm.Feature{ .simd128, .relaxed_simd }) |f| c.target.cpu.features.addFeature(@backingInt(f));
+}
+
+test "C with wasm_simd128.h: every function, and programs" {
+    inline for (.{ "wasm32-wasi-musl", "wasm64-freestanding-none" }) |triple| {
+        for ([_][]const []const u8{ &.{ "-O0", "-c" }, &.{ "-O2", "-c" } }) |args| {
+            var c: Case = try .init(triple);
+            defer c.deinit();
+            withVectors(&c);
+            const text = try Io.Dir.cwd().readFileAlloc(testing.io, "lib/include/wasm_simd128.h", c.arena.allocator(), .unlimited);
+            const made = try recipes_test.calls(c.arena.allocator(), "wasm_simd128.h", text);
+            try testing.expectEqual(330, made.count);
+            _ = try testCompile(&c, made.source, .c, args);
+            _ = try testCompile(&c, recipes_test.wasm_program, .c, args);
+        }
+    }
+}
+
+test "C with arm_neon.h and wasm_simd128.h: what is wrong is said" {
+    for (recipes_test.wrong ++ recipes_test.wasm_wrong, 0..) |x, k| {
+        const is_wasm = k >= recipes_test.wrong.len;
+        var c: Case = if (is_wasm) try .init("wasm32-wasi-musl") else try .init("aarch64-linux-gnu");
         defer c.deinit();
+        if (is_wasm) withVectors(&c);
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
         try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.c", .data = x[0] });

@@ -642,7 +642,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
             .first = machine.first(c.arch),
             .clobbers = .{ .gp = k.gp, .sse = k.sse },
             .stack_align = machine.stackAlign(c.arch),
-            .vectors = c.arm.neon or c.ppc.altivec or c.features.avx,
+            .vectors = c.arm.neon or c.ppc.altivec or c.features.avx or c.wasm.simd,
             .extends = machine.extends(c.arch),
             .extends_zero = machine.extendsZero(c.arch),
             .has_base = machine.base(c.arch) != null,
@@ -1044,7 +1044,8 @@ fn testText(arena: Allocator, source: []const u8, triple: []const u8, extra: []c
     defer env.deinit();
     var diags: std.sig.system.ResolveTargetDiagnostics = .none;
     const query: std.Target.Query = try .parse(.{ .arch_os_abi = triple });
-    const target = try std.sig.system.resolveTargetQuery(io, arena, query, &diags);
+    var target = try std.sig.system.resolveTargetQuery(io, arena, query, &diags);
+    if (std.mem.find(u8, source, "wasm_simd128.h") != null) for ([_]std.Target.wasm.Feature{ .simd128, .relaxed_simd }) |f| target.cpu.features.addFeature(@backingInt(f));
     var j: Job = .{
         .gpa = std.testing.allocator,
         .arena = arena,
@@ -1140,6 +1141,19 @@ test "C++ with arm_neon.h and arm_fp16.h: every function, and programs" {
         }
         _ = try testText(arena.allocator(), recipes_test.program, triple, &.{ "-isystem", "lib/include", level });
     };
+}
+
+test "C++ with wasm_simd128.h: every function, and programs" {
+    const recipes_test = @import("recipes_test.sig");
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const text = try Io.Dir.cwd().readFileAlloc(std.testing.io, "lib/include/wasm_simd128.h", arena.allocator(), .unlimited);
+    const made = try recipes_test.calls(arena.allocator(), "wasm_simd128.h", text);
+    for ([_][]const u8{ "-O0", "-O2" }) |level| {
+        for ([_][]const u8{ made.source, recipes_test.wasm_program }) |source| _ = try testText(arena.allocator(), source, "wasm32-wasi-musl", &.{ "-isystem", "lib/include", level });
+        const parts = try testText(arena.allocator(), recipes_test.wasm_program, "wasm32-wasi-musl", &.{ "-isystem", "lib/include", "-S", level });
+        try expectParts(parts, &.{ "f32x4.mul", "i8x16.shuffle 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7", "i8x16.bitmask", "(v128, i32, v128) -> (v128)", "v128.const 0, 0", "i32x4.mul" });
+    }
 }
 
 test "C++ of 32 bits and more as objects" {

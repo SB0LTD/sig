@@ -4,7 +4,8 @@ const std = @import("std");
 
 pub const Made = struct { source: []const u8, count: usize };
 
-/// `text`: of `arm_neon.h` or `arm_fp16.h`: a line `__neon(result, name, (arguments), "recipe")` each.
+/// `text`: of `arm_neon.h`, `arm_fp16.h` or `wasm_simd128.h`: a line `__neon(result, name, (arguments),
+/// "recipe")` each, or `__v128_function(` and the same.
 pub fn calls(arena: std.mem.Allocator, header: []const u8, text: []const u8) !Made {
     var out: std.Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
@@ -12,8 +13,9 @@ pub fn calls(arena: std.mem.Allocator, header: []const u8, text: []const u8) !Ma
     var count: usize = 0;
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| {
-        const start = "__neon(";
-        if (!std.mem.startsWith(u8, line, start)) continue;
+        const start = for ([_][]const u8{ "__neon(", "__v128_function(" }) |x| {
+            if (std.mem.startsWith(u8, line, x)) break x;
+        } else continue;
         const a = std.mem.find(u8, line, ", ") orelse return error.BadLine;
         const b = std.mem.findPos(u8, line, a + 2, ", (") orelse return error.BadLine;
         const c = std.mem.findPos(u8, line, b, "), \"") orelse return error.BadLine;
@@ -70,6 +72,31 @@ pub const program =
     \\uint64_t clock_(void) { return __arm_rsr64("cntvct_el0"); }
     \\
 ;
+
+/// The same for `wasm_simd128.h`.
+pub const wasm_program =
+    \\#include <wasm_simd128.h>
+    \\float dot(const float *a, const float *b, int n) {
+    \\    v128_t s = wasm_f32x4_const_splat(0);
+    \\    for (; n >= 4; n -= 4, a += 4, b += 4) s = wasm_f32x4_add(s, wasm_f32x4_mul(wasm_v128_load(a), wasm_v128_load(b)));
+    \\    s = wasm_f32x4_add(s, wasm_i32x4_shuffle(s, s, 2, 3, 0, 1));
+    \\    return wasm_f32x4_extract_lane(s, 0) + wasm_f32x4_extract_lane(s, 1);
+    \\}
+    \\int length(const char *p) {
+    \\    const char *q = p;
+    \\    for (;; q += 16) { uint32_t m = wasm_i8x16_bitmask(wasm_i8x16_eq(wasm_v128_load(q), wasm_i8x16_const(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))); if (m) return (int)(q - p) + __builtin_ctz(m); }
+    \\}
+    \\v128_t pass(v128_t a, int n, v128_t b) { return wasm_v128_any_true(a) ? wasm_i32x4_shl(a, n) : wasm_i16x8_make(n, 1, 2, 3, 4, 5, 6, 7); }
+    \\v128_t through(v128_t (*f)(v128_t, int, v128_t), v128_t a) { return f(a, 3, pass(a, 1, a)); }
+    \\v128_t operators(v128_t a, v128_t b) { a[1] = 7; return (a + b) * a - (b & a) + (v128_t)(a > b); }
+    \\void lanes(int64_t *p, v128_t v) { wasm_v128_store64_lane(p, wasm_v128_load32_lane(p + 2, v, 3), 1); }
+    \\
+;
+pub const wasm_wrong = [_][2][]const u8{
+    .{ "#include <wasm_simd128.h>\nint f(v128_t a, int n) { return wasm_i32x4_extract_lane(a, n); }\n", "no constant" },
+    .{ "#include <wasm_simd128.h>\nint f(v128_t a) { return wasm_i32x4_extract_lane(a, 4); }\n", "cannot hold" },
+    .{ "#include <wasm_simd128.h>\nv128_t (*f)(v128_t, v128_t) = wasm_i32x4_add;\n", "address" },
+};
 
 /// What has to be an error, each with a part of its message.
 pub const wrong = [_][2][]const u8{
