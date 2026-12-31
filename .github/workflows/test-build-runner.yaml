@@ -1,26 +1,16 @@
-# Prove both sides of a bootstrap transition: the published package remains a
-# compatible compiler/library/build-runner unit, and that verified compiler can
-# execute the current checkout's native runner before a replacement bootstrap
-# exists. Final bootstrap packaging performs the full package-level target test.
+# Prove both sides of a bootstrap transition: the published release in ci/bootstrap.env is a complete
+# compiler, library and build runner, and it can execute the native runner of this checkout.
 name: test-build-runner
 
 on:
   workflow_dispatch:
-    inputs:
-      bootstrap_tag:
-        description: 'Published bootstrap release to verify'
-        required: true
-        default: 'bootstrap-sig-v84'
 
 permissions:
   contents: read
 
 concurrency:
-  group: test-build-runner-${{ inputs.bootstrap_tag }}
+  group: test-build-runner
   cancel-in-progress: false
-
-env:
-  BOOTSTRAP_TAG: ${{ inputs.bootstrap_tag }}
 
 jobs:
   test:
@@ -28,30 +18,13 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install extraction tools
-        run: for attempt in 1 2 3 4 5; do sudo apt-get update -qq && sudo apt-get install -y -qq zstd && break; if [ "$attempt" = 5 ]; then exit 1; fi; echo "apt attempt $attempt failed; retrying"; sleep 30; done
-
-      - name: Download and verify packaged bootstrap
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: bash
+      - name: Install the published Sig
         run: |
           set -euo pipefail
-          archive=bootstrap-sig-x86_64-linux.tar.zst
-          mkdir -p /tmp/bootstrap-download /tmp/bootstrap-package
-          gh release download "${BOOTSTRAP_TAG}" \
-            --pattern "$archive" \
-            --pattern "$archive.sha256" \
-            --dir /tmp/bootstrap-download
-          (cd /tmp/bootstrap-download && sha256sum --check --strict "$archive.sha256")
-          zstd -d "/tmp/bootstrap-download/$archive" --stdout | \
-            tar -x -C /tmp/bootstrap-package
-          package=/tmp/bootstrap-package/bootstrap-sig-x86_64-linux
-          test -x "$package/bin/sig"
-          test -f "$package/lib/compiler/Maker.sig"
+          bash ci/install-bootstrap.sh "$RUNNER_TEMP/toolchain"
+          source ci/bootstrap.env
+          package="$RUNNER_TEMP/toolchain/$BOOTSTRAP_TAG-x86_64-linux"
           test -f "$package/tools/sig_build/main.sig"
-          echo "SIG=$package/bin/sig" >> "$GITHUB_ENV"
           echo "PACKAGE_SIG_LIB_DIR=$package/lib" >> "$GITHUB_ENV"
 
       - name: Prove packaged compatibility and current native runner

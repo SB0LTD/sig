@@ -11,6 +11,7 @@ const opt = @import("sig_opt");
 const Lower = @import("Lower.sig");
 const Module = @import("Module.sig");
 const builtins = @import("builtins.sig");
+const half16 = @import("half.sig");
 const checks = opt.ubsan;
 const ir = opt.ir;
 const V = ir.V;
@@ -29,6 +30,11 @@ pub fn options(m: *const Module, g: *const Module.Global) checks.Options {
     o.on = o.on.without(g.no_ubsan);
     // -fwrapv gives these a meaning.
     if (m.o.wrapv) o.on = o.on.without(.of(&.{ .signed_integer_overflow, .shift_base, .pointer_overflow }));
+    // -ftrapv is no sanitizer: no attribute leaves it out.
+    if (m.o.trap_overflow and !o.on.has(.signed_integer_overflow)) {
+        o.turn(.of(&.{.signed_integer_overflow}), true);
+        o.turnTrap(.of(&.{.signed_integer_overflow}), true);
+    }
     return o;
 }
 
@@ -55,6 +61,8 @@ pub fn typeOf(l: *Lower, qt: QualType) Error!checks.Type {
             const bits: u16 = switch (l.repOf(qt)) {
                 .x87 => 80,
                 .quad => 128,
+                // The library knows only the other kind with 16 bits.
+                .half => |k| if (k == .brain) return .other(name) else 16,
                 else => @intCast(x.bits(l.comp)),
             };
             return .float(bits, name);
@@ -269,7 +277,8 @@ pub fn conversion(l: *Lower, node: Node.Index, x: Value, rf: Rep, rt: Rep, from:
     l.at_node = node;
     const tys = [2]QualType{ from, to };
     switch (rf) {
-        .flt => |t| try checks.floatToInt(l, x.v, t, i, &tys),
+        .flt => |t| try checks.floatToInt(l, x.v, t, .{ .x = x, .rep = rf }, i, &tys),
+        .half => |k| try checks.floatToInt(l, try half16.widen(l, k, x.v), .f32, .{ .x = x, .rep = rf }, i, &tys),
         .x87, .quad => try checks.longToInt(l, .{ .x = x, .rep = rf }, i, .{ .gt = Tag.greater_than_expr, .ge = Tag.greater_than_equal_expr, .lt = Tag.less_than_expr, .minus = Tag.sub_expr }, &tys),
         else => {},
     }

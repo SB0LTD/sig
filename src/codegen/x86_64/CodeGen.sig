@@ -2139,6 +2139,7 @@ fn gen(
     for (0..self.mod.patchable_function_entry) |_| {
         try self.asmOpOnly(.{ ._, .nop });
     }
+    if (self.mod.branches().landing) try self.asmOpOnly(.{ ._64, .endbr });
 
     if (fn_info.cc != .naked) {
         try self.asmRegister(.{ ._, .push }, .rbp);
@@ -178702,7 +178703,7 @@ fn lowerSwitchBr(
     const liveness = try cg.liveness.getSwitchBr(allocator, inst, switch_br.cases_len + 1);
     defer allocator.free(liveness.deaths);
 
-    if (!zcu.comp.config.pic and cg.target.ofmt == .elf) table: {
+    if (!zcu.comp.config.pic and cg.target.ofmt == .elf and !cg.mod.branches().landing) table: {
         var prong_items: u32 = 0;
         var min: ?Value = null;
         var max: ?Value = null;

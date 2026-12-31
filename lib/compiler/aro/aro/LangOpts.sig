@@ -147,6 +147,8 @@ emulate: Compiler = .no,
 standard: Standard = .default,
 /// -fshort-enums option, makes enums only take up as much space as they need to hold all the values.
 short_enums: bool = false,
+/// `wchar_t` is `unsigned short`: -fshort-wchar.
+short_wchar: bool = false,
 dollars_in_identifiers: bool = true,
 declspec_attrs: bool = false,
 ms_extensions: bool = false,

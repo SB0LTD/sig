@@ -1011,7 +1011,21 @@ fn evalPragma(pp: *Preprocessor, name_tok: TokenWithExpansionLocs, pragma_start:
             else => |e| return e,
         };
     }
+    if (pp.isRelocatable(name, pragma_start + 1)) return pp.err(name_tok, .bpf_relocatable, .{});
     try pp.err(name_tok, .unknown_pragma, .{});
+}
+
+/// `#pragma clang attribute push(__attribute__((preserve_access_index)), ...)`: a program for BPF
+/// that ignores it would read other places than it means.
+fn isRelocatable(pp: *const Preprocessor, name: []const u8, start: Tree.TokenIndex) bool {
+    if (!pp.comp.target.cpu.arch.isBpf() or !mem.eql(u8, name, "clang")) return false;
+    var i = start;
+    while (i < pp.tokens.len) : (i += 1) {
+        const tok = pp.tokens.get(i);
+        if (tok.id == .nl or tok.id == .eof) break;
+        if (mem.eql(u8, mem.trim(u8, pp.expandedSlice(tok), "_"), "preserve_access_index")) return true;
+    }
+    return false;
 }
 
 /// Get raw token source string.
@@ -1591,6 +1605,7 @@ fn msPragmaOperator(pp: *Preprocessor, pragma_tok: TokenWithExpansionLocs, args:
         };
     }
 
+    if (pp.isRelocatable(name, pragma_start)) return pp.err(args[0], .bpf_relocatable, .{});
     try pp.err(args[0], .unknown_pragma, .{});
 }
 
@@ -1798,7 +1813,11 @@ fn handleBuiltinMacro(
                 .has_feature => features.hasFeature(pp.comp, ident_str),
                 .has_extension => features.hasExtension(pp.comp, ident_str),
 
-                .has_builtin => Builtins.fromName(pp.comp, ident_str) != null or
+                // Not those of Microsoft's compiler: only the headers of MinGW ask, which have
+                // bodies for them if the answer is no.
+                .has_builtin => if (Builtins.fromName(pp.comp, ident_str)) |found|
+                    found.language != .all_ms_languages
+                else
                     ((pp.comp.langopts.emulate == .no or pp.comp.langopts.emulate == .clang) and
                         Macro.Builtin.has_builtin_special_cases.has(ident_str)),
 

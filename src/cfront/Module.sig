@@ -46,6 +46,8 @@ pub const Options = struct {
     tsan: bool = false,
     /// -fsanitize-coverage=
     coverage: opt.coverage.Options = .{},
+    /// -ftrapv: only where a signed result does not fit.
+    trap_overflow: bool = false,
     wrapv: bool = false,
     builtins: bool = true,
     strict_align: bool = false,
@@ -55,6 +57,14 @@ pub const Options = struct {
     /// `inline` as before C99: a definition for all files unless it says `extern` too.
     gnu_inline: bool = false,
     tls_model: ?Attribute.Args.TlsModel = null,
+    /// protect.sig
+    protector: @import("protect.sig").Level = .none,
+    protector_buffer: u32 = 8,
+    /// -fstack-clash-protection, -fstack-check: large frames and `alloca` touch every page in turn.
+    probe: bool = false,
+    branches: @import("branches.sig").Branches = .{},
+    /// No register for floats or vectors may be used: kernels.
+    general_only: bool = false,
 };
 
 /// What a processor of ARM's 32-bit kind has.
@@ -121,6 +131,12 @@ pub const Signature = struct {
     here: bool = false,
 
     pub const Val = opt.wasm.as.Val;
+};
+/// Who runs BPF, and which version of it; see `opt.bpf.Config`.
+pub const Bpf = struct {
+    /// Solana: 0 to 3. Otherwise it is the Linux kernel, with version 1 to 4.
+    solana: ?u2 = null,
+    version: u3 = 1,
 };
 /// What a PowerPC processor has; see `opt.ppc64.Config`.
 pub const Ppc = struct {
@@ -190,7 +206,18 @@ pub const Global = struct {
     /// Where it says so.
     returns_nonnull: ?Tree.TokenIndex = null,
     naked: bool = false,
+    /// Never gets a stack protector.
+    unprotected: bool = false,
     interrupt: bool = false,
+    /// RISC-V: it ends with `sret`.
+    supervisor: bool = false,
+    /// AVR: an interrupt calls it, and others wait for its end.
+    signal: bool = false,
+    force_align: bool = false,
+    /// macOS: the program starts without it, if nothing here defines it.
+    weak_import: bool = false,
+    /// Names with versions: `name@@VERSION`.
+    versions: std.ArrayList([]const u8) = .empty,
     visibility: ?Visibility = null,
     section: ?[]const u8 = null,
     /// WebAssembly: names outside of the module.
@@ -243,6 +270,9 @@ sparc: Sparc = .{},
 m68k: M68k = .{},
 avr: Avr = .{},
 wasm: Wasm = .{},
+bpf: Bpf = .{},
+/// Of BPF: variables that hold the number of one of the kernel's functions; see `Lower.helper`.
+helpers: std.AutoHashMapUnmanaged(Node.Index, ?i64) = .empty,
 /// The kinds of exceptions this file throws or catches: their tags have to be named.
 tags: struct { cpp: bool = false, longjmp: bool = false } = .{},
 /// WebAssembly: of the functions that are called or defined, by the name of the assembler.
@@ -254,6 +284,8 @@ why: ?[]const u8 = null,
 /// LoongArch: two loads of one place stay in order.
 in_order: bool = false,
 o: Options,
+/// The stack protector, if there is to be one.
+protect: ?opt.protect.Source = null,
 
 out: std.Io.Writer.Allocating,
 globals: std.array_hash_map.String(*Global) = .empty,
@@ -269,6 +301,8 @@ constants: std.StringHashMapUnmanaged(u32) = .empty,
 /// String literals and static variables inside functions: a function may be compiled twice.
 strings: std.AutoHashMapUnmanaged(Node.Index, u32) = .empty,
 statics: std.AutoHashMapUnmanaged(Node.Index, *Static) = .empty,
+/// macOS: functions for the start of the program.
+starts: std.ArrayList(Start) = .empty,
 statics_queue: std.ArrayList(*Static) = .empty,
 /// Numbers of `.file`.
 files: std.array_hash_map.Auto(aro.Source.Id, void) = .empty,
@@ -302,11 +336,16 @@ pub fn deinit(m: *Module) void {
     m.statics_queue.deinit(gpa);
     m.files.deinit(gpa);
     m.signatures.deinit(gpa);
+    m.helpers.deinit(gpa);
     m.indirect.deinit(gpa);
     m.ranges.deinit(gpa);
     m.gpa.free(m.mem);
 }
 
+/// BPF for Linux, whose objects libbpf loads and the kernel checks. There is no library.
+pub fn isKernel(m: *const Module) bool {
+    return m.arch.isBpf() and m.bpf.solana == null;
+}
 /// Unwind information as `.cfi_` directives. Windows has its own (none on x86), and so has 32-bit
 /// ARM: `Lower.ehabi`. Of WebAssembly only the engine knows the frames.
 pub fn hasCfi(m: *const Module) bool {
@@ -331,6 +370,12 @@ pub fn asmTarget(m: *const Module) sig_asm.Target {
             .macho => .macho,
         },
         .release6 = m.arch.isMips() and m.mips.release == 6,
+        .bpf = if (m.bpf.solana) |v| switch (v) {
+            0 => .sbpf0,
+            1 => .sbpf1,
+            2 => .sbpf2,
+            3 => .sbpf3,
+        } else .kernel,
     };
 }
 
@@ -444,8 +489,8 @@ pub fn blob(m: *Module, text: []const u8) Error!u32 {
 
 /// Whether the address must come from a table: the thing may be in another file of the program.
 fn isIndirect(m: *const Module, g: *const Global) bool {
-    // The linker of WebAssembly makes one module.
-    if (g.isLocal() or machine.isWasm(m.arch)) return false;
+    // The linker of WebAssembly makes one module, and there is one program for BPF.
+    if (g.isLocal() or machine.isWasm(m.arch) or m.arch.isBpf()) return false;
     const vis = g.visibility orelse m.o.visibility;
     const hidden = vis != .default;
     switch (m.format) {
@@ -464,7 +509,7 @@ pub fn symOf(m: *Module, g: *Global) Error!u32 {
     try m.need(g);
     if (g.weakref) |to| {
         const name = try m.linkName(to);
-        return m.symNamed(name, m.format != .coff and !machine.isWasm(m.arch));
+        return m.symNamed(name, m.format != .coff and !machine.isWasm(m.arch) and !m.arch.isBpf());
     }
     if (g.dllimport and !g.isDefined() and m.format == .coff) return m.symNamed(try m.fmtText("__imp_{s}", .{g.link}), true);
     return m.symNamed(g.link, m.isIndirect(g));
@@ -588,7 +633,7 @@ pub fn declare(m: *Module, node: Node.Index) Error!*Global {
                 g.tentative = true;
                 g.tok = name_tok;
             }
-            if (isConst(m, qt)) g.is_const = true;
+            if (m.inRodata(qt)) g.is_const = true;
         },
         else => unreachable,
     }
@@ -622,12 +667,22 @@ pub fn isConst(m: *Module, qt: QualType) bool {
     return false;
 }
 
+/// Whether an object of this type goes where nobody writes. For the kernel also what is `volatile`:
+/// that is how a program says that it only reads what is set before it is loaded.
+fn inRodata(m: *Module, qt0: QualType) bool {
+    if (!m.isKernel()) return m.isConst(qt0);
+    var qt = qt0;
+    while (!qt.@"const") qt = (qt.get(m.comp, .array) orelse return false).elem;
+    return true;
+}
+
 fn addAttributes(m: *Module, g: *Global, node: Node.Index) Error!void {
     if (m.tree.attr_map.requestedAlignment(@as(Node.OptIndex, .pack(node)), m.comp)) |a| g.alignment = @max(g.alignment, a);
     for (m.attrs(node)) |ref| {
         const a = m.tree.attr_map.get(ref);
         switch (a.args) {
             .weak => g.weak = true,
+            .weak_import => g.weak_import = true,
             .selectany => g.selectany = true,
             .used, .retain => g.used = true,
             .visibility => |v| g.visibility = v,
@@ -673,9 +728,22 @@ fn addAttributes(m: *Module, g: *Global, node: Node.Index) Error!void {
             .no_sanitize_thread => g.no_tsan = true,
             .no_sanitize_coverage => g.no_coverage = true,
             .returns_nonnull => g.returns_nonnull = a.tok,
+            .no_stack_protector => g.unprotected = true,
             .interrupt, .interrupt_handler => {
-                if (m.arch == .m68k) return m.fail(g.tok, "functions that an interrupt calls are not supported on this processor", .{});
                 g.interrupt = true;
+            },
+            .interrupt_supervisor => {
+                g.interrupt = true;
+                g.supervisor = true;
+            },
+            .signal => {
+                if (m.arch != .avr) return m.fail(g.tok, "functions that an interrupt calls are not supported on this processor", .{});
+                g.signal = true;
+            },
+            .force_align_arg_pointer => g.force_align = true,
+            .symver => |s| {
+                if (m.format != .elf or machine.isWasm(m.arch)) return m.fail(g.tok, "versions of names are known on ELF targets only", .{});
+                try g.versions.append(m.arena, try m.arena.dupe(u8, s));
             },
             .internal_linkage => g.static = true,
             else => {},
@@ -745,6 +813,7 @@ pub fn run(m: *Module) Error!void {
         try m.print("{s}:\n", .{c.link});
         try m.writeBytes(c.bytes);
     }
+    try m.startsMac();
     for (m.globals.values()) |g| try m.finish(g);
     if (machine.isWasm(m.arch)) {
         for (m.globals.values()) |g| {
@@ -756,8 +825,9 @@ pub fn run(m: *Module) Error!void {
     try sanitize.finish(m, m.counted);
     if (m.o.debug_lines) try m.debugEnd();
     if (machine.isWasm(m.arch)) return wasm_text.end(m);
+    try @import("property.sig").note(m);
     switch (m.format) {
-        .elf => try m.print("\t.section .note.GNU-stack,\"\",{c}progbits\n", .{m.sigil()}),
+        .elf => if (!m.arch.isBpf()) try m.print("\t.section .note.GNU-stack,\"\",{c}progbits\n", .{m.sigil()}),
         .macho => try m.print("\t.subsections_via_symbols\n", .{}),
         .coff => {},
     }
@@ -773,6 +843,7 @@ pub fn stringText(m: *Module, node: Node.Index) Error![]const u8 {
 /// Aliases, and weak or hidden names that are defined elsewhere.
 fn finish(m: *Module, g: *Global) Error!void {
     const name = try m.quoted(g.link);
+    if (g.isDefined()) for (g.versions.items) |x| try m.print("\t.symver {s}, {s}\n", .{ name, x });
     if (g.weakref) |to| {
         if (g.needed) try m.print("\t{s} {s}\n", .{ weakReference(m), try m.quoted(try m.linkName(to)) });
         return;
@@ -782,12 +853,13 @@ fn finish(m: *Module, g: *Global) Error!void {
         try m.linkage(g, name);
         if (m.format == .elf) try m.print("\t.type {s},{c}{s}\n", .{ name, m.sigil(), if (g.ifunc != null) "gnu_indirect_function" else if (g.kind == .function) "function" else if (g.thread_local) "tls_object" else "object" });
         if (g.ifunc != null and m.format != .elf) return m.fail(g.tok, "ifunc is known on ELF targets only", .{});
+        if (g.ifunc != null and m.arch.isBpf()) return m.fail(g.tok, "ifunc is not known on this processor", .{});
         // The lowest bit of a function's address says Thumb: an alias has to know.
         const how = if (m.arch == .thumb and g.kind == .function and g.ifunc == null) ".thumb_set" else ".set";
         return m.print("\t{s} {s}, {s}\n", .{ how, name, try m.quoted(target) });
     }
     if (g.def != null or !g.needed) return;
-    if (g.weak) try m.print("\t{s} {s}\n", .{ weakReference(m), name });
+    if (g.weak or g.weak_import) try m.print("\t{s} {s}\n", .{ weakReference(m), name });
     if (g.visibility) |v| if (m.isShown(v) and m.format == .elf) try m.print("\t.{t} {s}\n", .{ v, name });
 }
 /// WebAssembly: what the linker wants to know about functions besides.
@@ -940,7 +1012,7 @@ fn variable(m: *Module, g: *Global) Error!void {
         .thread_local = g.thread_local,
         .alignment = @max(g.alignment, g.qt.alignof(m.comp)),
         .section = g.section,
-        .is_const = g.is_const and !g.weak,
+        .is_const = g.is_const and (!g.weak or m.isKernel()),
         .tok = g.tok,
     });
     if (g.constructor != null or g.destructor != null) return m.fail(g.tok, "constructor on a variable", .{});
@@ -977,6 +1049,7 @@ const Object = struct {
 fn object(m: *Module, x0: Object) Error!void {
     var x = x0;
     x.alignment = m.even(x.alignment);
+    if (x.thread_local and m.arch.isBpf()) return m.fail(x.tok, "thread-local variables are not supported on this processor", .{});
     const name = try m.quoted(x.link);
     var data: Data = .{ .m = m };
     defer data.deinit();
@@ -998,7 +1071,7 @@ fn object(m: *Module, x0: Object) Error!void {
         try m.print("\t.section {s}${s},\"{s}\",discard,{s}\n", .{ if (x.is_const) ".rdata" else ".data", x.link, if (x.is_const) "dr" else "dw", name });
     } else try m.section(
         x.section orelse "",
-        if (x.thread_local) (if (empty and m.format != .coff) .tbss else .tdata) else if (x.is_const) (if (data.relocs.items.len != 0) .relro else .rodata) else if (empty and x.section == null) .bss else .data,
+        if (x.thread_local) (if (empty and m.format != .coff) .tbss else .tdata) else if (x.is_const) (if (data.relocs.items.len != 0) .relro else .rodata) else if (empty and (x.section == null or (m.isKernel() and std.mem.startsWith(u8, x.section.?, ".bss")))) .bss else .data,
         m.o.data_sections,
         x.link,
     );
@@ -1088,6 +1161,11 @@ pub fn pooled(m: *Module, bytes: []const u8, alignment: u32) Error!u32 {
     const own = try m.arena.dupe(u8, bytes);
     if (m.arch.isBig()) turn(own, own.len);
     return m.constant(own, alignment);
+}
+/// The same for a long double of 80 bits.
+pub fn pooled80(m: *Module, bytes: *const [10]u8) Error!u32 {
+    if (m.arch == .m68k) return m.constant(&opt.m68k_long.bytes(bytes), 4);
+    return m.constant(&(bytes.* ++ @as([6]u8, @splat(0))), 16);
 }
 /// The bytes of a string literal, of which Aro keeps wide characters as this machine has them.
 pub fn literal(m: *Module, node: Node.Index) Error!?[]const u8 {
@@ -1187,7 +1265,7 @@ pub fn staticOf(m: *Module, node: Node.Index, name: []const u8, qt: QualType, in
         .thread_local = thread_local and m.hasThreads(),
         .alignment = qt.alignof(m.comp),
         .section = null,
-        .is_const = m.isConst(qt),
+        .is_const = m.inRodata(qt),
     };
     for (m.attrs(node)) |ref| switch (m.tree.attr_map.get(ref).args) {
         .section => |x| s.section = try m.arena.dupe(u8, x),
@@ -1202,7 +1280,7 @@ pub fn staticOf(m: *Module, node: Node.Index, name: []const u8, qt: QualType, in
 // Constructors.
 
 pub fn constructors(m: *Module, g: *const Global) Error!void {
-    inline for (.{ "constructor", "destructor" }) |which| if (@field(g, which)) |priority| {
+    inline for (.{ "constructor", "destructor" }) |which| if (@field(g, which)) |priority| one: {
         const first = which[0] == 'c';
         const wasm_ = machine.isWasm(m.arch);
         const name = if (wasm_ and !first) try m.atExit(g) else try m.quoted(g.link);
@@ -1216,8 +1294,9 @@ pub fn constructors(m: *Module, g: *const Global) Error!void {
                     try m.print("\t.section .{s}.{d:0>5},\"aw\",{c}{s}\n", .{ base, priority, m.sigil(), base });
             },
             .macho => {
-                if (!first) return m.fail(g.tok, "destructor functions are not supported for macOS yet", .{});
-                try m.print("\t.section __DATA,__mod_init_func,mod_init_funcs\n", .{});
+                // The linker does not know of priorities: they are in order within the file.
+                try m.starts.append(m.arena, .{ .name = if (first) name else try m.atExitMac(g), .priority = priority });
+                break :one;
             },
             .coff => {
                 const base = if (first) ".ctors" else ".dtors";
@@ -1227,9 +1306,35 @@ pub fn constructors(m: *Module, g: *const Global) Error!void {
                     try m.print("\t.section {s}.{d:0>5},\"dw\"\n", .{ base, 65535 - priority });
             },
         }
-        if (m.arch == .avr) return m.fail(g.tok, "constructor and destructor functions are not supported on this processor", .{});
+        if (m.arch == .avr or m.arch.isBpf()) return m.fail(g.tok, "constructor and destructor functions are not supported on this processor", .{});
         try m.print("\t.p2align {d}\n\t{s} {s}\n", .{ @as(u32, if (m.arch.is64()) 3 else 2), m.pointerData(), name });
     };
+}
+
+const Start = struct {
+    name: []const u8,
+    priority: u32,
+    fn before(_: void, a: Start, b: Start) bool {
+        return a.priority < b.priority;
+    }
+};
+fn startsMac(m: *Module) Error!void {
+    if (m.starts.items.len == 0) return;
+    std.mem.sort(Start, m.starts.items, {}, Start.before); // keeps the order of equal ones
+    try m.print("\t.section __DATA,__mod_init_func,mod_init_funcs\n\t.p2align 3\n", .{});
+    for (m.starts.items) |x| try m.print("\t{s} {s}\n", .{ m.pointerData(), x.name });
+}
+/// The same for macOS, whose loader no longer looks at a list for the end.
+fn atExitMac(m: *Module, g: *const Global) Error![]const u8 {
+    const name = try m.quoted(g.link);
+    const at_start = try m.quoted(try m.fmtText("{s}.at_start", .{g.link}));
+    try m.section("", .text, m.o.function_sections, at_start);
+    switch (m.arch) {
+        .x86_64 => try m.print("\t.p2align 4\n{s}:\n\tleaq {s}(%rip), %rdi\n\txorl %esi, %esi\n\tleaq ___dso_handle(%rip), %rdx\n\tjmp ___cxa_atexit\n", .{ at_start, name }),
+        .aarch64 => try m.print("\t.p2align 2\n{s}:\n\tadrp x0, {s}@PAGE\n\tadd x0, x0, {s}@PAGEOFF\n\tmov x1, #0\n\tadrp x2, ___dso_handle@PAGE\n\tadd x2, x2, ___dso_handle@PAGEOFF\n\tb ___cxa_atexit\n", .{ at_start, name, name }),
+        else => return m.fail(g.tok, "destructor functions are not supported on this processor", .{}),
+    }
+    return at_start;
 }
 
 /// WebAssembly has no list of functions for the end of the program. The function given back is one

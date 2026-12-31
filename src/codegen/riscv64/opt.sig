@@ -10,6 +10,7 @@ const Air = @import("../../Air.sig");
 const Zcu = @import("../../Zcu.sig");
 const InternPool = @import("../../InternPool.sig");
 const Module = @import("../../Module.sig");
+const stack_protector = @import("../stack_protector.sig");
 const Type = @import("../../Type.sig");
 const link = @import("../../link.sig");
 const floatAbi = @import("../../link/riscv.sig").floatAbi;
@@ -563,6 +564,10 @@ const Job = struct {
             switch (x) {
                 .breakpoint => m.* = if (short) 2 else 4,
                 .count => m.* = 20,
+                .guard => {
+                    var buf: [20]u8 = undefined;
+                    m.* = @intCast((stack_protector.code(cx.target, &buf) orelse return no("a guard value")).len);
+                },
                 .assembly => |a| {
                     t.* = try assemble(cx, a, short);
                     m.* = std.math.cast(u16, t.*.?.bytes.len) orelse return no("long inline assembly");
@@ -1003,7 +1008,12 @@ fn finish(cx: *const front.Ctx, f: *const ir.Func, p: *riscv.Code, syms: []const
                 try o.put(r.at + 16, .{ .op = .sb, .b = t1, .a = t0 });
                 try points.append(gpa, r.at + 20);
             },
-            .uav, .lazy, .tls, .cas16, .guard, .pause => return no("call of data"),
+            .guard => {
+                var buf: [20]u8 = undefined;
+                const guard = stack_protector.code(cx.target, &buf) orelse return no("a guard value");
+                @memcpy(o.bytes[r.at..][0..guard.len], guard);
+            },
+            .uav, .lazy, .tls, .cas16, .pause => return no("call of data"),
         }
     }
 

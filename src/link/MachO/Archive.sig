@@ -17,10 +17,12 @@ pub fn unpack(self: *Archive, macho_file: *MachO, path: Path, handle_index: File
     const offset = if (fat_arch) |ar| ar.offset else 0;
     const end_pos = if (fat_arch) |ar| offset + ar.size else (try handle.stat(io)).size;
 
-    var pos: usize = offset + macho.ARMAG.len;
+    var pos: u64 = offset + macho.ARMAG.len;
     while (true) {
         if (pos >= end_pos) break;
-        if (!mem.isAligned(pos, 2)) pos += 1;
+        if (pos % 2 != 0) pos += 1;
+        // Some tools end the archive with the padding.
+        if (pos >= end_pos) break;
 
         var hdr_buffer: [@sizeOf(macho.ar_hdr)]u8 = undefined;
         {
@@ -38,7 +40,8 @@ pub fn unpack(self: *Archive, macho_file: *MachO, path: Path, handle_index: File
 
         var hdr_size = try hdr.size();
         const name = name: {
-            const len = hdr.nameLength() orelse break :name hdr.name();
+            const len = hdr.nameLength() orelse break :name mem.trimEnd(u8, hdr.name(), " ");
+            if (len > hdr_size) return diags.failParse(path, "the name of a member is longer than the member", .{});
             hdr_size -= len;
             const buf = try arena.allocator().alloc(u8, len);
             const amt = try handle.readPositionalAll(io, buf, pos);
@@ -53,6 +56,19 @@ pub fn unpack(self: *Archive, macho_file: *MachO, path: Path, handle_index: File
             mem.eql(u8, name, macho.SYMDEF64) or
             mem.eql(u8, name, macho.SYMDEF_SORTED) or
             mem.eql(u8, name, macho.SYMDEF64_SORTED)) continue;
+
+        if (pos + hdr_size > end_pos) return diags.failParse(path, "member '{s}' ends after the archive", .{name});
+        {
+            // The tables of other archive formats and files that are no objects are not linked, like
+            // with Apple's linker.
+            var magic: [4]u8 = undefined;
+            const amt = try handle.readPositionalAll(io, magic[0..@min(magic.len, hdr_size)], pos);
+            if (amt < magic.len) continue;
+            if (mem.eql(u8, &magic, "BC\xc0\xde") or mem.eql(u8, &magic, "\xde\xc0\x17\x0b")) {
+                return diags.failParse(path, "member '{s}' is LLVM bitcode, which needs link time optimization by LLVM", .{name});
+            }
+            if (mem.readInt(u32, &magic, .little) != macho.MH_MAGIC_64) continue;
+        }
 
         const abs_path = try std.fs.path.resolvePosix(gpa, &.{
             comp.dirs.cwd,

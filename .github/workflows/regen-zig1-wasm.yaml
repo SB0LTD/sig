@@ -2,21 +2,15 @@ name: update-zig1-wasm
 
 on:
   workflow_dispatch:
-    inputs:
-      bootstrap_tag:
-        description: 'Verified Sig bootstrap release tag'
-        required: true
-        default: 'bootstrap-sig-v84'
-        type: string
 
 permissions:
   contents: write
 
-env:
-  BOOTSTRAP_TAG: ${{ inputs.bootstrap_tag }}
-
 jobs:
+  compilers:
+    uses: ./.github/workflows/compilers.yml
   regenerate:
+    needs: compilers
     runs-on: ubuntu-latest
     timeout-minutes: 180
     steps:
@@ -26,59 +20,9 @@ jobs:
           # commit on master, not the fork's complete multi-year history.
           fetch-depth: 1
 
-      - name: Obtain the verified Sig bootstrap compiler
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          for attempt in 1 2 3 4 5; do sudo apt-get update -qq && sudo apt-get install -y -qq zstd && break; if [ "$attempt" = 5 ]; then exit 1; fi; echo "apt attempt $attempt failed; retrying"; sleep 30; done
-
-          release_json=$(gh release view "$BOOTSTRAP_TAG" --json isDraft,assets)
-          jq -e '.isDraft == false' <<<"$release_json" >/dev/null
-          mkdir -p /tmp/sig-bootstrap/extracted
-
-          zstd_archive=bootstrap-sig-x86_64-linux.tar.zst
-          legacy_archive=bootstrap-sig-x86_64-linux.tar.gz
-          if jq -e --arg archive "$zstd_archive" \
-              '[.assets[].name] | index($archive) != null and index($archive + ".sha256") != null' \
-              <<<"$release_json" >/dev/null; then
-            gh release download "$BOOTSTRAP_TAG" \
-              --pattern "$zstd_archive" \
-              --pattern "$zstd_archive.sha256" \
-              --dir /tmp/sig-bootstrap
-            (cd /tmp/sig-bootstrap && sha256sum --check --strict "$zstd_archive.sha256")
-            zstd -d "/tmp/sig-bootstrap/$zstd_archive" --stdout |
-              tar -x -C /tmp/sig-bootstrap/extracted
-          elif jq -e --arg archive "$legacy_archive" \
-              '[.assets[].name] | index($archive) != null' \
-              <<<"$release_json" >/dev/null; then
-            # v41 predates sidecar checksums. GitHub records the immutable asset
-            # digest, so verify that digest before using it as the one-time
-            # bridge into the strict v42 package format.
-            expected=$(jq -er --arg archive "$legacy_archive" \
-              '.assets[] | select(.name == $archive) | .digest | select(startswith("sha256:")) | sub("^sha256:"; "")' \
-              <<<"$release_json")
-            gh release download "$BOOTSTRAP_TAG" \
-              --pattern "$legacy_archive" \
-              --dir /tmp/sig-bootstrap
-            actual=$(sha256sum "/tmp/sig-bootstrap/$legacy_archive" | cut -d' ' -f1)
-            test "$actual" = "$expected"
-            tar -xzf "/tmp/sig-bootstrap/$legacy_archive" \
-              -C /tmp/sig-bootstrap/extracted
-          else
-            echo "::error::Bootstrap $BOOTSTRAP_TAG has no verified x86_64 Linux archive"
-            exit 1
-          fi
-
-          BIN=$(find /tmp/sig-bootstrap/extracted -type f -path '*/bin/sig' -print -quit)
-          test -n "$BIN"
-          chmod +x "$BIN"
-          version_output=$("$BIN" version)
-          if [[ "$version_output" != *"sig "* && ! "$version_output" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.+-].*)?$ ]]; then
-            echo "::error::Bootstrap returned an invalid version identity: $version_output"
-            exit 1
-          fi
-          echo "SIG=$BIN" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/use-compiler
+        with:
+          platform: x86_64-linux
 
       - name: Regenerate zig1.wasm via build system
         run: |
@@ -96,7 +40,6 @@ jobs:
           echo "Memory: $(free -h | grep Mem | awk '{print $2}') RAM + $(free -h | grep Swap | awk '{print $2}') swap"
 
           rm -f stage1/zig1.wasm
-          rm -rf .sig-cache ~/.cache/Sig sig-out sig-cache .zig-cache ~/.cache/zig
 
           SIG_VER=$(sed -n 's/^const sig_version_string = "\([^"]*\)".*/\1/p' build.sig | head -1)
           ZIG_VER=$(sed -n 's/^const zig_version:.*major = \([0-9]*\), \.minor = \([0-9]*\), \.patch = \([0-9]*\).*/\1.\2.\3/p' build.sig | head -1)
@@ -126,6 +69,9 @@ jobs:
           fi
           chmod 0644 stage1/zig1.wasm
           echo "OK: valid wasm — $(du -h stage1/zig1.wasm | cut -f1)"
+
+      - name: The C bootstrap can start from it
+        run: bash ci/prove-wasm-bootstrap.sh
 
       - name: Commit
         run: |

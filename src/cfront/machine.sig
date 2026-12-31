@@ -39,7 +39,7 @@ pub fn stackAlign(a: Arch) u32 {
     return switch (a) {
         .avr => 1,
         .m68k => 4,
-        .sparc => 8,
+        .sparc, .bpfel, .bpfeb => 8,
         else => 16,
     };
 }
@@ -85,6 +85,7 @@ pub fn first(a: Arch) u8 {
         .s390x => 2,
         .sparc64, .sparc => 8,
         .avr => 24,
+        .bpfel, .bpfeb => 1,
         else => 0,
     };
 }
@@ -102,6 +103,8 @@ pub fn framePointer(a: Arch) u8 {
         .sparc64, .sparc => 30,
         .m68k => 14,
         .avr => 28,
+        // It only reads that one, which nobody has to save.
+        .bpfel, .bpfeb => 10,
         // No register; this is none of the others.
         .wasm32, .wasm64 => 31,
         else => unreachable, // `missing` in cfront.sig refused it
@@ -113,6 +116,8 @@ pub fn base(a: Arch) ?u8 {
     return switch (a) {
         // The backends of the last ones find the variables without it.
         .x86_64, .aarch64, .m68k, .avr, .wasm32, .wasm64 => null,
+        // Its frames do not grow.
+        .bpfel, .bpfeb => null,
         .x86 => 6,
         .arm, .thumb => 8,
         .riscv64, .riscv32 => 9,
@@ -144,6 +149,7 @@ pub fn clobbers(a: Arch, abi: cabi.Abi) Clobbers {
         .sparc64, .sparc => .{ .gp = 0xbf3e, .sse = 0xffff },
         .m68k => .{ .gp = 0x0303, .sse = 0x03 },
         .avr => .{ .gp = opt.avr.call_clobber, .sse = 0 },
+        .bpfel, .bpfeb => .{ .gp = opt.bpf.clobbers, .sse = 0 },
         .wasm32, .wasm64 => .{ .gp = 0, .sse = 0 },
         else => unreachable, // `missing` in cfront.sig refused it
     };
@@ -165,6 +171,8 @@ pub fn saved(a: Arch) Clobbers {
         .m68k => .{ .gp = 0x3cfc, .sse = 0xfc },
         // Without Y, the frame pointer.
         .avr => .{ .gp = opt.avr.call_saved & 0x0fff_ffff, .sse = 0 },
+        // The call itself does it.
+        .bpfel, .bpfeb => .{ .gp = 0, .sse = 0 },
         .wasm32, .wasm64 => .{ .gp = 0, .sse = 0 },
         else => unreachable, // `missing` in cfront.sig refused it
     };
@@ -192,6 +200,8 @@ pub fn setStack(a: Arch) []const u8 {
         .avr => avr_set,
         // From the operand stack.
         .wasm32, .wasm64 => "\tglobal.set __stack_pointer\n",
+        // Refused before: see `Lower.stackPointer`.
+        .bpfel, .bpfeb => "",
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -210,6 +220,7 @@ pub fn getStack(a: Arch) []const u8 {
         .m68k => "\tmove.l %sp, %d0\n",
         .avr => "\tin r24, 0x3d\n\tin r25, 0x3e\n",
         .wasm32, .wasm64 => "\tglobal.get __stack_pointer\n",
+        .bpfel, .bpfeb => "",
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -217,7 +228,7 @@ pub fn getStack(a: Arch) []const u8 {
 /// this text: what follows is the function's end.
 pub fn endStack(a: Arch) []const u8 {
     return switch (a) {
-        .x86_64, .aarch64, .m68k, .avr, .wasm32, .wasm64 => "",
+        .x86_64, .aarch64, .m68k, .avr, .wasm32, .wasm64, .bpfel, .bpfeb => "",
         .x86 => "\tmovl %esi, %esp\n",
         .arm, .thumb => "\tmov sp, r8\n",
         .riscv64, .riscv32 => "\tmv sp, s1\n",
@@ -233,12 +244,28 @@ pub fn endStack(a: Arch) []const u8 {
 /// As many bytes as the first register says, a multiple of `stackAlign`. The arguments of later calls lie
 /// below, so the memory starts above them: `@OUT@` is their size, which is known only when the
 /// function is written.
-pub fn allocate(a: Arch, windows: bool) []const u8 {
+/// `probe`: every page in order is touched, which a full stack needs to be noticed.
+pub fn allocate(a: Arch, probe: bool) []const u8 {
+    if (probe) switch (a) {
+        .arm, .thumb => return "1:\tcmp r0, #4096\n\tblo 2f\n\tsub sp, sp, #4096\n\tstr r0, [sp]\n\tsub r0, r0, #4096\n\tb 1b\n2:\tsub sp, sp, r0\n\tadd r0, sp, #@OUT@\n",
+        .riscv64, .riscv32 => return "\tlui t0, 1\n1:\tbltu a0, t0, 2f\n\tsub sp, sp, t0\n\tsb a0, 0(sp)\n\tsub a0, a0, t0\n\tj 1b\n2:\tsub sp, sp, a0\n\taddi a0, sp, @OUT@\n",
+        .loongarch64 => return "\tlu12i.w $t6, 1\n1:\tbltu $a0, $t6, 2f\n\tsub.d $sp, $sp, $t6\n\tst.b $a0, $sp, 0\n\tsub.d $a0, $a0, $t6\n\tb 1b\n2:\tsub.d $sp, $sp, $a0\n\taddi.d $a0, $sp, @OUT@\n",
+        .mips, .mipsel => return "\tli $15, 4096\n1:\tsltu $24, $4, $15\n\tbnez $24, 2f\n\tsubu $sp, $sp, $15\n\tsb $4, 0($sp)\n\tsubu $4, $4, $15\n\tb 1b\n2:\tsubu $sp, $sp, $4\n\taddiu $4, $sp, @OUT@\n",
+        .mips64, .mips64el => return "\tli $15, 4096\n1:\tsltu $24, $4, $15\n\tbnez $24, 2f\n\tdsubu $sp, $sp, $15\n\tsb $4, 0($sp)\n\tdsubu $4, $4, $15\n\tb 1b\n2:\tdsubu $sp, $sp, $4\n\tdaddiu $4, $sp, @OUT@\n",
+        .powerpc => return "\tlwz 0, 0(1)\n1:\tcmplwi 3, 4096\n\tblt 2f\n\tstwu 0, -4096(1)\n\taddi 3, 3, -4096\n\tb 1b\n2:\tneg 3, 3\n\tstwux 0, 1, 3\n\taddi 3, 1, @OUT@\n",
+        .powerpc64, .powerpc64le => return "\tld 0, 0(1)\n1:\tcmpldi 3, 4096\n\tblt 2f\n\tstdu 0, -4096(1)\n\taddi 3, 3, -4096\n\tb 1b\n2:\tneg 3, 3\n\tstdux 0, 1, 3\n\taddi 3, 1, @OUT@\n",
+        .s390x => return "\tlg %r0, 0(%r15)\n1:\tclgfi %r2, 4096\n\tjl 2f\n\taghi %r15, -4096\n\tstg %r0, 0(%r15)\n\taghi %r2, -4096\n\tj 1b\n2:\tsgr %r15, %r2\n\tstg %r0, 0(%r15)\n\tla %r2, @OUT@+160(%r15)\n",
+        .sparc64 => return "1:\tsubcc %o0, 4095, %g0\n\tbleu %xcc, 2f\n\tnop\n\tadd %sp, -4096, %sp\n\tldub [%sp+2047], %g0\n\tadd %o0, -4096, %o0\n\tba 1b\n\tnop\n2:\tsub %sp, %o0, %sp\n\tadd %sp, @OUT@+2223, %o0\n",
+        .sparc => return "1:\tsubcc %o0, 4095, %g0\n\tbleu 2f\n\tnop\n\tadd %sp, -4096, %sp\n\tldub [%sp], %g0\n\tadd %o0, -4096, %o0\n\tba 1b\n\tnop\n2:\tsub %sp, %o0, %sp\n\tadd %sp, @OUT@+96, %o0\n",
+        .m68k => return "1:\tcmp.l #4096, %d0\n\tbcs 2f\n\tlea -4096(%sp), %sp\n\ttst.b (%sp)\n\tsub.l #4096, %d0\n\tbra 1b\n2:\tsub.l %d0, %sp\n\tmove.l %sp, %d0\n\tadd.l #@OUT@, %d0\n",
+        // The others below, and AVR and WebAssembly, which have no pages.
+        else => {},
+    };
     return switch (a) {
         // Every page in order: Windows gives the stack out that way, and elsewhere a guard page may be there.
         .x86_64 => "1:\tcmpq $4096, %rax\n\tjb 2f\n\tsubq $4096, %rsp\n\torq $0, (%rsp)\n\tsubq $4096, %rax\n\tjmp 1b\n2:\tsubq %rax, %rsp\n\tleaq @OUT@(%rsp), %rax\n",
         .x86 => "1:\tcmpl $4096, %eax\n\tjb 2f\n\tsubl $4096, %esp\n\torl $0, (%esp)\n\tsubl $4096, %eax\n\tjmp 1b\n2:\tsubl %eax, %esp\n\tleal @OUT@(%esp), %eax\n",
-        .aarch64 => if (windows)
+        .aarch64 => if (probe)
             "1:\tcmp x0, #4096\n\tb.lo 2f\n\tsub sp, sp, #4096\n\tldr xzr, [sp]\n\tsub x0, x0, #4096\n\tb 1b\n2:\tsub sp, sp, x0\n\tadd x0, sp, #@OUT@\n"
         else
             "\tsub sp, sp, x0\n\tadd x0, sp, #@OUT@\n",
@@ -261,6 +288,7 @@ pub fn allocate(a: Arch, windows: bool) []const u8 {
         // The size is on the operand stack already: its negative, and the stack pointer added.
         .wasm32 => "\ti32.const -1\n\ti32.xor\n\ti32.const 1\n\ti32.add\n\tglobal.get __stack_pointer\n\ti32.add\n\tglobal.set __stack_pointer\n\tglobal.get __stack_pointer\n",
         .wasm64 => "\ti64.const -1\n\ti64.xor\n\ti64.const 1\n\ti64.add\n\tglobal.get __stack_pointer\n\ti64.add\n\tglobal.set __stack_pointer\n\tglobal.get __stack_pointer\n",
+        .bpfel, .bpfeb => "",
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -280,6 +308,8 @@ pub fn breakpoint(a: Arch) []const u8 {
         .avr => "\tbreak\n",
         // What comes behind it is not reached, so it may want anything from the operand stack.
         .wasm32, .wasm64 => "\tunreachable\n",
+        // None; see `breakpoint` in builtins.sig.
+        .bpfel, .bpfeb => "",
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -294,22 +324,6 @@ pub const Tls = struct {
     stack: u32 = 0,
 };
 
-/// The address the thread's variables are found from (ELF), where the processor has one to tell.
-pub fn threadPointer(arch: Arch) ?[]const u8 {
-    return switch (arch) {
-        .x86_64 => "\tmovq %fs:0, %rax\n",
-        .x86 => "\tmovl %gs:0, %eax\n",
-        .aarch64 => "\tmrs x0, tpidr_el0\n",
-        .riscv64, .riscv32 => "\tmv a0, tp\n",
-        .loongarch64 => "\tmove $a0, $tp\n",
-        .mips, .mipsel, .mips64, .mips64el => "\trdhwr $4, $29\n",
-        .powerpc64, .powerpc64le => "\tmr 3, 13\n",
-        .powerpc => "\tmr 3, 2\n",
-        .s390x => "\tear %r2, %a0\n\tsllg %r2, %r2, 32\n\tear %r2, %a1\n",
-        .sparc, .sparc64 => "\tmov %g7, %o0\n",
-        else => null,
-    };
-}
 /// The address of the thread-local `name` (quoted where needed).
 pub fn threadLocal(m: *Module, name: []const u8, model: Model) Error!Tls {
     const all = clobbers(m.arch, m.abi);
@@ -443,6 +457,10 @@ pub fn threadLocal(m: *Module, name: []const u8, model: Model) Error!Tls {
         },
         // One thread, no convention for more.
         .avr => return error.Unsupported,
+        .bpfel, .bpfeb => {
+            m.why = "thread-local variables";
+            return error.Unsupported;
+        },
         else => unreachable, // `missing` in cfront.sig refused it
     }
 }

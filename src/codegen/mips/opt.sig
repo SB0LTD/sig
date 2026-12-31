@@ -667,6 +667,7 @@ const Job = struct {
             .varargs = if (!zcu.typeToFunc(cx.fn_type).?.is_var_args) .no else if (abi.wide) .above else .home,
             .gp = if (!pic) .none else if (abi.wide) .kept else .lost,
             .naked = cc == .naked,
+            .probe = cx.mod.stack_check,
         }, &sink);
         front.why = "a far jump";
         var vars = try debug_vars.collect(cx.gpa, &f, b.vars[0..b.nvar]);
