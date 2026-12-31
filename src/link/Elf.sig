@@ -4907,6 +4907,7 @@ test {
     _ = @import("Elf/Script.sig");
     _ = @import("Elf/VersionScript.sig");
     _ = @import("Elf/aarch64_relocs.sig");
+    _ = @import("Elf2/aarch64.sig");
     _ = @import("Elf/arm.sig");
     _ = @import("Elf/class32.sig");
     _ = @import("Elf/icf.sig");

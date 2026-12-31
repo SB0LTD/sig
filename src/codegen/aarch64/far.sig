@@ -114,7 +114,7 @@ fn retarget(word: u32, offset: u32, at: u32, called: bool) ?u32 {
     return if (distance < 1 << 18) 0x5800_0000 | (distance << 5) | (word & 31) else null; // ldr d, there
 }
 
-fn addReloc(lf: *link.File, gpa: std.mem.Allocator, atom_id: link.File.AtomId, offset: u32, symbol: link.File.SymbolId, addend: u64, r_type: std.elf.R_AARCH64) !void {
+pub fn addReloc(lf: *link.File, gpa: std.mem.Allocator, atom_id: link.File.AtomId, offset: u32, symbol: link.File.SymbolId, addend: u64, r_type: std.elf.R_AARCH64) !void {
     if (lf.cast(.elf)) |ef| {
         const zo = ef.zigObjectPtr().?;
         const atom = zo.symbol(@backingInt(atom_id)).atom(ef).?;

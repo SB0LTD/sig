@@ -296,11 +296,6 @@ fn emitAll(
     w.writeAll(@ptrCast(mir.literals)) catch unreachable;
     mir_log.debug("", .{});
 
-    // These instructions have no relocations of the newer ELF linker yet: without this, their
-    // addresses would silently stay zero.
-    if (lf.cast(.elf2) != null and mir.nav_relocs.len + mir.uav_relocs.len + mir.lazy_relocs.len + mir.global_relocs.len != 0)
-        return zcu.codegenFail(func.owner_nav, "ARM64 needs the older ELF linker: use -fno-new-linker, without -fincremental", .{});
-
     // The other code models.
     var far: Far = .{
         .gpa = zcu.gpa,
@@ -360,6 +355,8 @@ fn emitAll(
         if (lf.cast(.elf)) |ef|
             @fromBackingInt(@intCast(ef.zigObjectPtr().?.getOrCreateMetadataForLazySymbol(ef, pt, lazy_reloc.symbol) catch |err|
                 return zcu.codegenFail(func.owner_nav, "{s} creating lazy symbol", .{@errorName(err)})))
+        else if (lf.cast(.elf2)) |elf|
+            try elf.lazySymbol(lazy_reloc.symbol)
         else if (lf.cast(.macho)) |mf|
             @fromBackingInt(@intCast(mf.getZigObject().?.getOrCreateMetadataForLazySymbol(mf, pt, lazy_reloc.symbol) catch |err|
                 return zcu.codegenFail(func.owner_nav, "{s} creating lazy symbol", .{@errorName(err)})))
@@ -420,6 +417,8 @@ fn emitAll(
 fn globalSymbol(lf: *link.File, zcu: *Zcu, owner_nav: InternPool.Nav.Index, name: [:0]const u8) !link.File.SymbolId {
     return if (lf.cast(.elf)) |ef|
         @fromBackingInt(@intCast(try ef.getGlobalSymbol(name, null)))
+    else if (lf.cast(.elf2)) |elf|
+        try elf.externSymbol(.{ .name = name, .lib_name = null, .type = .NOTYPE })
     else if (lf.cast(.macho)) |mf|
         @fromBackingInt(@intCast(try mf.getGlobalSymbol(name, null)))
     else if (lf.cast(.sb0)) |sb0|
@@ -467,9 +466,6 @@ fn emitDescriptorReloc(
     instruction: Instruction,
     offset: u32,
 ) !void {
-    const ef = lf.cast(.elf) orelse return error.UnsupportedLinker;
-    const zo = ef.zigObjectPtr().?;
-    const atom = zo.symbol(@backingInt(atom_index)).atom(ef).?;
     const r_type: std.elf.R_AARCH64 = switch (instruction.decode()) {
         else => unreachable,
         .data_processing_immediate => |decoded| switch (decoded.decode()) {
@@ -480,11 +476,7 @@ fn emitDescriptorReloc(
         .load_store => .TLSDESC_LD64_LO12,
         .branch_exception_generating_system => .TLSDESC_CALL,
     };
-    try atom.addReloc(zcu.gpa, .{
-        .offset = offset,
-        .info = .{ .type = @intCast(@backingInt(r_type)), .sym = @intCast(@backingInt(sym_index)) },
-        .addend = 0,
-    }, zo);
+    try Far.addReloc(lf, zcu.gpa, atom_index, offset, sym_index, 0, r_type);
 }
 
 fn emitReloc(
@@ -530,9 +522,7 @@ fn emitReloc(
     );
     switch (instruction.decode()) {
         else => unreachable,
-        .data_processing_immediate => |decoded| if (lf.cast(.elf)) |ef| {
-            const zo = ef.zigObjectPtr().?;
-            const atom = zo.symbol(@backingInt(atom_index)).atom(ef).?;
+        .data_processing_immediate => |decoded| if (lf.cast(.elf) != null or lf.cast(.elf2) != null) {
             const r_type: std.elf.R_AARCH64 = switch (decoded.decode()) {
                 else => unreachable,
                 .pc_relative_addressing => |pc_relative_addressing| switch (pc_relative_addressing.group.op) {
@@ -558,11 +548,7 @@ fn emitReloc(
                     .sub => unreachable,
                 },
             };
-            try atom.addReloc(gpa, .{
-                .offset = offset,
-                .info = .{ .type = @intCast(@backingInt(r_type)), .sym = @intCast(@backingInt(sym_index)) },
-                .addend = @bitCast(addend),
-            }, zo);
+            try Far.addReloc(lf, gpa, atom_index, offset, sym_index, addend, r_type);
         } else if (lf.cast(.macho)) |mf| {
             const zo = mf.getZigObject().?;
             const atom = zo.symbols.items[@backingInt(atom_index)].getAtom(mf).?;
@@ -628,18 +614,12 @@ fn emitReloc(
             };
             try sb0.addReloc(atom_index, offset, sym_index, @bitCast(addend), kind_sb0);
         },
-        .branch_exception_generating_system => |decoded| if (lf.cast(.elf)) |ef| {
-            const zo = ef.zigObjectPtr().?;
-            const atom = zo.symbol(@backingInt(atom_index)).atom(ef).?;
+        .branch_exception_generating_system => |decoded| if (lf.cast(.elf) != null or lf.cast(.elf2) != null) {
             const r_type: std.elf.R_AARCH64 = switch (decoded.decode().unconditional_branch_immediate.group.op) {
                 .b => .JUMP26,
                 .bl => .CALL26,
             };
-            try atom.addReloc(gpa, .{
-                .offset = offset,
-                .info = .{ .type = @intCast(@backingInt(r_type)), .sym = @intCast(@backingInt(sym_index)) },
-                .addend = @bitCast(addend),
-            }, zo);
+            try Far.addReloc(lf, gpa, atom_index, offset, sym_index, addend, r_type);
         } else if (lf.cast(.macho)) |mf| {
             const zo = mf.getZigObject().?;
             const atom = zo.symbols.items[@backingInt(atom_index)].getAtom(mf).?;
@@ -659,9 +639,7 @@ fn emitReloc(
         } else if (lf.cast(.sb0)) |sb0| {
             try sb0.addReloc(atom_index, offset, sym_index, @bitCast(addend), .branch26);
         },
-        .load_store => |decoded| if (lf.cast(.elf)) |ef| {
-            const zo = ef.zigObjectPtr().?;
-            const atom = zo.symbol(@backingInt(atom_index)).atom(ef).?;
+        .load_store => |decoded| if (lf.cast(.elf) != null or lf.cast(.elf2) != null) {
             const r_type: std.elf.R_AARCH64 = switch (decoded.decode().register_unsigned_immediate.decode()) {
                 .integer => |integer| switch (integer.decode()) {
                     .unallocated, .prfm => unreachable,
@@ -701,11 +679,7 @@ fn emitReloc(
                     .got_load, .tprel => unreachable,
                 },
             };
-            try atom.addReloc(gpa, .{
-                .offset = offset,
-                .info = .{ .type = @intCast(@backingInt(r_type)), .sym = @intCast(@backingInt(sym_index)) },
-                .addend = @bitCast(addend),
-            }, zo);
+            try Far.addReloc(lf, gpa, atom_index, offset, sym_index, addend, r_type);
         } else if (lf.cast(.macho)) |mf| {
             const zo = mf.getZigObject().?;
             const atom = zo.symbols.items[@backingInt(atom_index)].getAtom(mf).?;
