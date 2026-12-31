@@ -4973,8 +4973,10 @@ pub fn callconvSupported(zcu: *Zcu, cc: std.lang.CallingConvention) union(enum) 
                     else => false,
                 },
                 .powerpc64, .powerpc64le => switch (cc) {
-                    // Not the older ABI, where the address of a function is that of a descriptor.
-                    .powerpc64_elf_v2 => |opts| opts.incoming_stack_alignment == null,
+                    // Each target has one of the two: in the older one the address of a function is that
+                    // of a description.
+                    .powerpc64_elf_v2 => |opts| opts.incoming_stack_alignment == null and !target_util.isElfv1(target),
+                    .powerpc64_elf => |opts| opts.incoming_stack_alignment == null and target_util.isElfv1(target),
                     .naked => true,
                     else => false,
                 },

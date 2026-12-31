@@ -653,13 +653,15 @@ pub const Around = struct {
     name: []const u8,
     first: []const u8,
     last: []const u8,
+    /// PowerPC, ELFv1: the name is that of a description of the function.
+    described: bool = false,
 
     pub fn begin(l: *Function) Error!Around {
         const m = l.m;
         const g = l.g;
         const name = try m.quoted(g.link);
         try enter(l, name);
-        const x: Around = .{ .name = name, .first = try m.localLabel("func_begin"), .last = try m.localLabel("func_end") };
+        const x: Around = .{ .name = name, .first = try m.localLabel("func_begin"), .last = try m.localLabel("func_end"), .described = m.ppc.elfv1 };
         const al: u32 = @max(g.alignment, @as(u32, if (m.arch.isBpf()) 8 else if (!machine.isX86(m.arch)) 4 else if (m.o.small) 1 else 16));
         // Between functions only what fills the gap: `.p2align` of a code section uses nops.
         try m.alignTo(al);
@@ -672,7 +674,13 @@ pub const Around = struct {
         try m.linkage(g, name);
         if (m.format == .coff and g.dllexport) try m.section(g.section orelse "", .text, m.o.function_sections, g.link);
         if (m.arch == .thumb) try m.print("\t.thumb_func\n", .{});
-        try m.print("{s}:\n{s}:\n", .{ name, x.first });
+        if (x.described) {
+            // In the group of the function, if it is in one: the two stay or go together.
+            if (g.selectany and g.section == null) {
+                try m.print("\t.section .opd,\"awG\",@progbits,{s},comdat\n", .{name});
+            } else try m.print("\t.section .opd,\"aw\",@progbits\n", .{});
+            try m.print("\t.p2align 3\n{s}:\n\t.quad {s}, .TOC.@tocbase, 0\n\t.previous\n{s}:\n", .{ name, x.first, x.first });
+        } else try m.print("{s}:\n{s}:\n", .{ name, x.first });
         if (l.ehabi != .none) try m.print("\t.fnstart\n", .{});
         if (m.hasSeh()) try m.print("\t.seh_proc {s}\n", .{name}) else if (m.hasCfi()) try m.print("\t.cfi_startproc\n", .{});
         if (l.pads) |p| {
@@ -703,7 +711,7 @@ pub const Around = struct {
         };
         if (m.hasSeh()) try m.print("\t.seh_endproc\n", .{}) else if (m.hasCfi()) try m.print("\t.cfi_endproc\n", .{});
         try m.print("{s}:\n", .{x.last});
-        if (m.format == .elf) try m.print("\t.size {s}, {s}-{s}\n", .{ x.name, x.last, x.name });
+        if (m.format == .elf) try m.print("\t.size {s}, {s}-{s}\n", .{ x.name, x.last, if (x.described) x.first else x.name });
         if (m.o.debug_lines) try m.ranges.append(m.gpa, .{ .start = x.first, .end = x.last });
         if (l.ehabi != .none) {
             if (l.ehabi == .ends) try m.print("\t.cantunwind\n", .{});

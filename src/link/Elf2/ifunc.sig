@@ -9,7 +9,9 @@ pub const size = 32;
 /// False if the processor's ABI has no such functions, or its stub is not known here.
 pub fn supports(target: *const std.Target) bool {
     return switch (target.cpu.arch) {
-        .x86_64, .x86, .s390x, .sparc64, .powerpc, .powerpcle, .powerpc64, .powerpc64le => true,
+        .x86_64, .x86, .s390x, .sparc64, .powerpc, .powerpcle, .powerpc64le => true,
+        // The stub is for functions whose address is that of their code.
+        .powerpc64 => if (target.cCallingConvention()) |c| c == .powerpc64_elf_v2 else false,
         .aarch64, .aarch64be, .riscv64, .riscv64be, .loongarch64 => target.ptrBitWidth() == 64,
         .riscv32, .riscv32be => true,
         // Those without ARM code cannot run the stub.

@@ -607,6 +607,12 @@ pub fn supportsIntWidth(target: *const std.Target, bits: u16) bool {
     return true;
 }
 
+/// 64-bit PowerPC, the first ABI: the address of a function is that of a description of it, in `.opd`.
+pub fn isElfv1(target: *const std.Target) bool {
+    if (target.cpu.arch != .powerpc64) return false;
+    return if (target.cCallingConvention()) |c| c != .powerpc64_elf_v2 else false;
+}
+
 pub fn llvmMachineAbi(target: *const std.Target) ?[:0]const u8 {
     return switch (target.cpu.arch) {
         .aarch64, .aarch64be => if (target.abi.float() == .soft)
