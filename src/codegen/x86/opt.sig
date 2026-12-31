@@ -623,7 +623,7 @@ const Sink = struct {
         if (comptime !have_assembler) return s.refuse("inline assembly (this compiler was built without zpm's assembler)");
         const zasm = @import("sig_asm");
         const inline_asm = zasm.inline_asm;
-        const ops = try s.arena.alloc(inline_asm.Operand, a.places.len);
+        const ops = try s.arena.alloc(inline_asm.Operand, text.outputs.len + text.inputs.len);
         for ([_]usize{ 0, text.outputs.len }, 0..) |first, inputs| {
             var it = if (inputs == 1) text.iterateInputs() else text.iterateOutputs();
             while (it.next()) |o| {

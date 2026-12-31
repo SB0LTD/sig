@@ -798,6 +798,12 @@ fn assemble(cx: *const front.Ctx, a: *const front.Assembly, short: bool) Error!t
             }
         }
     }
+    // The second registers of integers of 64 bits.
+    for (a.places[n..]) |p| if (p == .reg) if (p.reg.save) |off| {
+        if (nt == tail.len) return no("outputs of inline assembly");
+        tail[nt] = .{ .op = .sw, .b = number(p.reg.loc), .a = number(a.save_at), .imm = off };
+        nt += 1;
+    };
     const cpu = &cx.target.cpu;
     var c = text.assemble(gpa, x.source, operands[0..n], .{
         .c = short,

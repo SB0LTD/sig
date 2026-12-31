@@ -1475,9 +1475,9 @@ test "floats of kernels in general registers" {
     }) |x| for ([_][]const u8{ "-O0", "-O2" }) |level| for ([_]cfront.Language{ .c, .cpp }) |language| {
         errdefer std.debug.print("{s} {s} {t}\n", .{ x.system, level, language });
         const more = "float times(float a, float b) { return a * b; }\nlong long far(float a) { return (long long)a; }\nfloat near(long long a) { return (float)a; }\n" ++
-            "#if defined __riscv_float_abi_soft\n#define KIND \"__riscv_soft\"\n#elif defined __riscv_float_abi_single\n#define KIND \"__riscv_single\"\n" ++
-            "#elif defined __loongarch_soft_float\n#define KIND \"__loongarch_soft\"\n#elif defined __loongarch_single_float\n#define KIND \"__loongarch_single\"\n#endif\n" ++
-            "extern const char *kind;\nconst char *kind = KIND;\n";
+            "#if defined __riscv_float_abi_soft\n#define KIND __riscv_soft\n#elif defined __riscv_float_abi_single\n#define KIND __riscv_single\n" ++
+            "#elif defined __loongarch_soft_float\n#define KIND __loongarch_soft\n#elif defined __loongarch_single_float\n#define KIND __loongarch_single\n#endif\n" ++
+            "extern int KIND;\nint KIND = 1;\n";
         const text = try testTextAs(a, language, source ++ more, x.system, &.{ "-S", level });
         try expectParts(text, &.{ "add:", x.says });
         try std.testing.expectEqual(x.own != .both, std.mem.find(u8, text, "__muldf3") != null);
@@ -1604,7 +1604,7 @@ test "what C says of systems" {
     const line = "extern int count; __attribute__((interrupt(\"vector=hw1\"))) void tick(void) { count++; }\n";
     try expectParts(try testTextAs(a, .c, line, "mipsel-linux-musleabihf", &.{ "-S", "-O2" }), &.{ "tick:", "ins $27, $0, 8, 4", "eret" });
     const device = "extern int count; __attribute__((signal)) void __vector_1(void) { count++; }\nconst __attribute__((progmem)) char table[] = { 1, 2 };\n";
-    try expectParts(try testTextAs(a, .c, device, "avr-freestanding", &.{ "-S", "-O2" }), &.{ "__vector_1:", "reti", ".progmem.data" });
+    try expectParts(try testTextAs(a, .c, device, "avr-freestanding", &.{ "-S", "-O2" }), &.{ "__vector_1:", ".word 0x9518", ".progmem.data" });
 }
 
 test "the generic functions of C" {

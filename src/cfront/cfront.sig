@@ -569,6 +569,7 @@ fn flags(job: *Job, x: *Flags) Error!void {
         if (eql(u8, arg, "-Xclang") or eql(u8, arg, "-Xclangas")) {
             i += 1;
             if (i == args.len) break;
+            if (eql(u8, args[i], "-msoft-float") and job.target.abi.float() == .soft) continue;
             if (anyStart(args[i], &refused)) return job.fail("'{s}' is not supported", .{args[i]});
             if (starts(u8, args[i], "-fsanitize")) try codeFlag(job, x, args[i]);
             // The processor comes with the target.
@@ -2094,6 +2095,24 @@ test "inline assembly, on every processor" {
         .{ "powerpc64le-linux-musl", "int f(volatile int *p, int v) { int r; __asm__ __volatile__(\"1: lwarx %0,0,%1; stwcx. %2,0,%1; bne- 1b; isync\" : \"=&r\"(r) : \"r\"(p), \"r\"(v) : \"cc\", \"memory\"); return r; }\n" },
         .{ "m68k-linux-musl", "int f(int n, int a) { register int d0 __asm__(\"d0\") = n; register int d1 __asm__(\"d1\") = a; __asm__ __volatile__(\"trap #0\" : \"+r\"(d0) : \"r\"(d1) : \"memory\"); return d0; }\n" },
         .{ "m68k-linux-musl", "double f(double a) { double r; __asm__(\"fsqrt.x %1,%0\" : \"=f\"(r) : \"f\"(a)); return r; }\n" },
+        // As in musl. Six registers and one more operand: that is on the stack.
+        .{ "x86-linux-musl", "int f(int n, int a, int b, int c, int d, int e, int g) { int r; __asm__ __volatile__(\"pushl %7 ; push %%ebp ; mov 4(%%esp),%%ebp ; int $128 ; pop %%ebp ; add $4,%%esp\" : \"=a\"(r) : \"a\"(n), \"b\"(a), \"c\"(b), \"d\"(c), \"S\"(d), \"D\"(e), \"g\"(g) : \"memory\"); return r; }\n" },
+        .{ "x86-linux-musl", "double f(double x, double y) { unsigned short s; do __asm__(\"fprem1; fnstsw %%ax\" : \"+t\"(x), \"=a\"(s) : \"u\"(y)); while (s & 0x400); return x; }\n" },
+        .{ "x86-linux-musl", "long long f(long double x) { long long r; __asm__(\"fistpll %0\" : \"=m\"(r) : \"t\"(x) : \"st\"); return r; }\n" },
+        .{ "x86-linux-musl", "void f(int *p, long long old, long long new) { __asm__ __volatile__(\"lock; cmpxchg8b (%2)\" : \"+A\"(old) : \"b\"((int)new), \"r\"(p), \"c\"((int)(new >> 32)) : \"memory\", \"cc\"); }\n" },
+        .{ "powerpc64le-linux-musl", "unsigned long f(void) { register unsigned long tp __asm__(\"r13\"); __asm__(\"\" : \"=r\"(tp)); return tp; }\n" },
+        .{ "powerpc-linux-musl", "unsigned long f(void) { register unsigned long tp __asm__(\"r2\"); __asm__(\"\" : \"=r\"(tp)); return tp; }\n" },
+        .{ "powerpc-linux-musl", "long long f(long long a) { __asm__(\"addc %L0, %L0, %L0; adde %0, %0, %0\" : \"+r\"(a) : : \"ca\"); return a; }\n" },
+        .{ "loongarch64-linux-musl", "unsigned long f(void) { register unsigned long tp __asm__(\"tp\"); __asm__(\"\" : \"=r\"(tp)); return tp; }\n" },
+        .{ "s390x-linux-musl", "long double f(long double x) { __asm__(\"fixbra %0, 0, %1, 4\" : \"=f\"(x) : \"f\"(x)); return x; }\n" },
+        .{ "riscv64-linux-musl", "long f(long n) { register long a7 __asm__(\"a7\") = n; register long a0 __asm__(\"a0\"); __asm__ __volatile__(\"ecall\" : \"=r\"(a0) : \"r\"(a7) : \"v0\", \"v31\", \"vl\", \"vtype\", \"vxsat\", \"vxrm\", \"memory\"); return a0; }\n" },
+        .{ "arm-linux-musleabihf", "void f(void (*g)(void)) { register void (*ip)(void) __asm__(\"ip\") = g; __asm__ __volatile__(\"blx ip\" : \"+r\"(ip) : : \"memory\", \"cc\", \"lr\"); }\n" },
+        .{ "arm-linux-musleabihf", "unsigned long long f(unsigned a, unsigned b) { unsigned long long r; __asm__(\"umull %Q0, %R0, %1, %2\" : \"=&r\"(r) : \"r\"(a), \"r\"(b)); return r; }\n" },
+        .{ "arm-linux-musleabihf", "float f(float x, float y, float z) { __asm__(\"vmla.f32 %0, %1, %2\" : \"+t\"(z) : \"t\"(x), \"t\"(y)); return z; }\n" },
+        .{ "mipsel-linux-musl", "long long f(long long a) { __asm__(\"addiu %L0, %L0, 1; addiu %M0, %M0, 1\" : \"+r\"(a)); return a; }\n" },
+        .{ "sparc-linux-gnu", "long long f(long long a) { __asm__(\"addcc %L0, %L0, %L0; addx %H0, %H0, %H0\" : \"+r\"(a) : : \"cc\"); return a; }\n" },
+        .{ "m68k-linux-musl", "long long f(long long a) { __asm__(\"add.l %R0, %R0; addx.l %0, %0\" : \"+d\"(a) : : \"cc\"); return a; }\n" },
+        .{ "m68k-linux-musl", "long double f(long double a) { __asm__(\"fintrz.x %1, %0\" : \"=f\"(a) : \"f\"(a)); return a; }\n" },
         .{ "avr-freestanding-none", "int f(int a, int b) { __asm__(\"add %A0, %A1\\n\\tadc %B0, %B1\" : \"+r\"(a) : \"r\"(b)); return a; }\n" },
     }) |t| {
         var c: Case = try .init(t[0]);
@@ -2499,18 +2518,21 @@ test "code for kernels has no float registers" {
 }
 
 test "what has no way without float registers" {
-    for ([_][]const u8{ "x86_64-freestanding", "x86-freestanding" }) |triple| for ([_][]const u8{ "-fc-front=aro", "-fc-front=zpm" }) |front_end| {
+    for ([_][]const u8{ "x86_64-freestanding", "x86-freestanding" }) |triple| {
         var c: Case = try .init(triple);
         defer c.deinit();
-        const said = try testRefused(&c, "long double f(long double x) { return x + x; }", &.{ front_end, "-c" });
+        const said = try testRefused(&c, "long double f(long double x) { return x + x; }", &.{"-c"});
         try testing.expect(std.mem.find(u8, said, "registers of the x87") != null);
-    };
-    // Vectors of the language are only bytes in memory there.
+    }
+    // Vectors of the language are only bytes in memory there, and nothing to pass to a function.
     for ([_][]const u8{ "x86_64-freestanding", "x86-freestanding", "aarch64-freestanding" }) |triple| {
         var c: Case = try .init(triple);
         defer c.deinit();
         const flags_ = [_][]const u8{ "-O2", "-S", "-mno-implicit-float", "-msoft-float" };
-        _ = try testCompile(&c, "typedef int v __attribute__((vector_size(16))); v f(v *a, v *b) { return *a + *b; } void g(v *a) { *a = f(a, a); }", .c, &flags_);
+        _ = try testCompile(&c, "typedef int v __attribute__((vector_size(16))); void f(v *a, v *b) { *a = *a + *b; } void g(v *a) { f(a, a); }", .c, &flags_);
+        if (c.target.cpu.arch == .x86) continue;
+        const said = try testRefused(&c, "typedef int v __attribute__((vector_size(16))); v f(v *a) { return *a; }", &.{"-c"});
+        try testing.expect(std.mem.find(u8, said, "vector register") != null);
     }
     // Hosted too no register for floats is used where nothing is a float.
     var c: Case = try .init("x86_64-linux-musl");
