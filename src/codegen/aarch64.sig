@@ -5,7 +5,8 @@ pub const encoding = @import("aarch64/encoding.sig");
 pub const Mir = @import("aarch64/Mir.sig");
 pub const Select = @import("aarch64/Select.sig");
 
-pub fn legalizeFeatures(_: *const std.Target) *const Air.Legalize.Features {
+pub fn legalizeFeatures(target: *const std.Target) *const Air.Legalize.Features {
+    if (Zcu.have_optimizer and general_only.needed(target)) return &@import("opt.sig").legalize;
     return &all_features;
 }
 
@@ -73,6 +74,7 @@ pub fn keepsVectors(zcu: *Zcu, nav: InternPool.Nav.Index) bool {
     if (!Zcu.have_optimizer) return false;
     if (zcu.comp.environ_map.get("SIG_OPTIMIZER")) |x| if (std.mem.eql(u8, x, "off")) return false;
     const mod = zcu.navFileScope(nav).mod.?;
+    if (general_only.needed(&mod.resolved_target.result)) return false;
     return mod.sanitize_thread or zcu.coverage.guards != null or @import("opt.sig").Inliner.usable(mod);
 }
 pub const vector_features: *const Air.Legalize.Features = features: {
@@ -283,6 +285,8 @@ pub fn generate(
         if (@import("shell.sig").refusal(zcu, &mod.resolved_target.result, func.ty)) |what|
             return zcu.codegenFail(func.owner_nav, "not supported: {s}", .{what});
     }
+    /// Why the optimizer did not translate a function that may only use general registers.
+    var refused: []const u8 = "";
     var split: ?Air = null;
     defer if (split) |*x| x.deinit(gpa);
     const air = air: {
@@ -290,6 +294,15 @@ pub fn generate(
         const opt = @import("aarch64/opt.sig");
         const front = @import("opt.sig");
         const jumps = front.mustJump(whole);
+        if (general_only.needed(&zcu.navFileScope(func.owner_nav).mod.?.resolved_target.result)) {
+            // In every mode: it is what knows how to work without the other registers.
+            if (try opt.generate(pt, func_index, whole)) |mir| return mir;
+            if (jumps) return zcu.codegenFail(func.owner_nav, "this tail call cannot be made here: {s}", .{front.why});
+            refused = front.why;
+            split = .{ .instructions = (try whole.instructions.toMultiArrayList().clone(gpa)).slice(), .extra = try whole.extra.clone(gpa) };
+            try split.?.legalize(pt, &all_features);
+            break :air &split.?;
+        }
         if (!keepsVectors(zcu, func.owner_nav)) {
             if (!jumps) break :air whole;
             split = .{ .instructions = (try whole.instructions.toMultiArrayList().clone(gpa)).slice(), .extra = try whole.extra.clone(gpa) };
@@ -315,6 +328,7 @@ pub fn generate(
     isel.wants_marks = !mod.strip;
     const is_sysv = !isel.target.os.tag.isDarwin() and isel.target.os.tag != .windows;
     const is_sysv_var_args = is_sysv and func_type.is_var_args;
+    const saves_vectors = is_sysv_var_args and !isel.only_general;
     const is_windows_var_args = isel.target.os.tag == .windows and func_type.is_var_args;
 
     const air_main_body = air.getMainBody();
@@ -349,7 +363,7 @@ pub fn generate(
     const saved_gra_len = @backingInt(saved_gra_end) - @backingInt(saved_gra_start);
 
     const saved_vra_start = if (mod.strip) param_it.nsrn else Select.CallAbiIterator.nsrn_start;
-    const saved_vra_end = if (is_sysv_var_args) Select.CallAbiIterator.nsrn_end else param_it.nsrn;
+    const saved_vra_end = if (saves_vectors) Select.CallAbiIterator.nsrn_end else param_it.nsrn;
     const saved_vra_len = @backingInt(saved_vra_end) - @backingInt(saved_vra_start);
 
     const frame_record = 2;
@@ -369,7 +383,7 @@ pub fn generate(
         .__gr_top = gr_top,
         .__vr_top = vr_top,
         .__gr_offs = @as(i32, @backingInt(Select.CallAbiIterator.ngrn_end) - @backingInt(param_it.ngrn)) * -8,
-        .__vr_offs = @as(i32, @backingInt(Select.CallAbiIterator.nsrn_end) - @backingInt(param_it.nsrn)) * -16,
+        .__vr_offs = if (isel.only_general) 0 else @as(i32, @backingInt(Select.CallAbiIterator.nsrn_end) - @backingInt(param_it.nsrn)) * -16,
     } } else .{ .other = stack_var_args };
 
     // translate arg locations from caller-based to callee-based
@@ -500,7 +514,9 @@ pub fn generate(
     const epilogue = if (func_type.cc == .naked)
         prologue
     else
-        try isel.layout(param_it, is_sysv_var_args or is_windows_var_args, is_sysv_var_args, saved_gra_len, saved_vra_len, mod);
+        try isel.layout(param_it, is_sysv_var_args or is_windows_var_args, saves_vectors, saved_gra_len, saved_vra_len, mod);
+
+    if (isel.uses_vectors) return zcu.codegenFail(func.owner_nav, general_only.what, .{ ip.getNav(func.owner_nav).fqn.fmt(ip), refused });
 
     try isel.instructions.shrinkToLen(gpa);
     try isel.literals.shrinkToLen(gpa);
@@ -541,6 +557,7 @@ test {
 
 const Air = @import("../Air.sig");
 const assert = std.safety.assert;
+const general_only = @import("general_only.sig");
 const InternPool = @import("../InternPool.sig");
 const link = @import("../link.sig");
 const stack_protector = @import("stack_protector.sig");

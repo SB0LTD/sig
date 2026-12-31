@@ -301,7 +301,7 @@ fn write(cg: *CodeGen, cx: *const front.Ctx, func: *const InternPool.Key.Func, c
     const saved_sse: u32 = if (cc == .x86_64_win and !general) low_sse else 0;
     const avx = cg.hasFeature(.avx);
     const conf: emit.Config = .{
-        .regs = .{ .saved_gp = saved, .saved_sse = saved_sse, .bmi2 = cg.hasFeature(.bmi2), .avx = avx },
+        .regs = .{ .saved_gp = saved, .saved_sse = saved_sse, .bmi2 = cg.hasFeature(.bmi2), .avx = avx, .general = general },
         .feat = .{
             .avx = avx,
             .avx2 = cg.hasFeature(.avx2),

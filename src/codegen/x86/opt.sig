@@ -8,6 +8,7 @@ const std = @import("std");
 const shell = @import("../shell.sig");
 const opt = @import("sig_opt");
 const front = @import("../opt.sig");
+const general_only = @import("../general_only.sig");
 const debug_lines = @import("../debug_lines.sig");
 const debug_vars = @import("../debug_vars.sig");
 const Air = @import("../../Air.sig");
@@ -35,6 +36,7 @@ const have_assembler = @hasDecl(build_options, "have_assembler") and build_optio
 
 fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air: Air, liveness: Air.Liveness) front.Ctx {
     const cpu = &mod.resolved_target.result.cpu;
+    const vectors = !general_only.needed(&mod.resolved_target.result);
     return .{
         .gpa = pt.zcu.gpa,
         .pt = pt,
@@ -44,7 +46,11 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
         .target = &mod.resolved_target.result,
         .fn_type = .fromInterned(func_ty),
         .can = .{
-            .round = cpu.has(.x86, .sse4_1),
+            .vec = vectors,
+            .float = vectors,
+            .double = vectors,
+            .sqrt = vectors,
+            .round = vectors and cpu.has(.x86, .sse4_1),
             .popcnt = cpu.has(.x86, .popcnt),
             .clz = cpu.has(.x86, .lzcnt),
             .ctz = cpu.has(.x86, .bmi),
@@ -76,7 +82,7 @@ pub fn generate(pt: Zcu.PerThread, func_index: InternPool.Index, air: *const Air
         front.why = what;
         return null;
     }
-    if (!mod.resolved_target.result.cpu.has(.x86, .sse2)) {
+    if (!mod.resolved_target.result.cpu.has(.x86, .sse2) and !general_only.needed(&mod.resolved_target.result)) {
         front.why = "a processor without SSE2";
         return null;
     }
@@ -314,7 +320,12 @@ fn cBack(b: *front.Build, r: *const Rules, ty: Type) Error!?front.Conv.Ret {
     const size = b.tySize(ty);
     var p: front.Passed = .{ .extend = true };
     switch (ty.zigTypeTag(zcu)) {
-        .float => switch (ty.floatBits(target)) {
+        // The integer of its bits.
+        .float => if (general_only.needed(target)) switch (ty.floatBits(target)) {
+            16, 32 => try p.pieces.add(eax, 0, .i32),
+            64 => try p.pieces.add(eax, 0, .i64),
+            else => return null,
+        } else switch (ty.floatBits(target)) {
             16 => try p.pieces.add(xmm0, 0, .f32),
             32 => try p.pieces.add(x86.top, 0, .f32),
             64 => try p.pieces.add(x86.top, 0, .f64),
@@ -465,8 +476,11 @@ const Job = struct {
         const landing = mod.branches().landing;
         // `x86.generate` writes it with the frame, which this one has not.
         if (landing and cc == .naked) try sink.code.bytes(&.{ 0xf3, 0x0f, 0x1e, 0xfb }); // endbr32
+        const general = general_only.needed(cx.target);
+        if (general and opt.softfloat.hasFloats(&f)) return no("a value in a vector register");
         const conf: x86.Config = .{
-            .sse41 = cpu.has(.x86, .sse4_1),
+            .general = general,
+            .sse41 = cpu.has(.x86, .sse4_1) and !general,
             .popcnt = cpu.has(.x86, .popcnt),
             .lzcnt = cpu.has(.x86, .lzcnt),
             .bmi = cpu.has(.x86, .bmi),
