@@ -246,7 +246,11 @@ pub fn wrap(zcu: *Zcu, target: *const std.Target, fn_ty: InternPool.Index, mir: 
     @field(mir, name) = all;
     inline for (.{ "refs", "relocs", "lines", "steps" }) |list| if (@hasField(Mir, list)) {
         // The memory is the `Mir`'s own.
-        for (@constCast(@field(mir, list))) |*x| x.at += shell.n;
+        for (@constCast(@field(mir, list))) |*x| {
+            x.at += shell.n;
+            // RISC-V: where the other half of the address is.
+            if (@hasField(@TypeOf(x.*), "hi")) x.hi += shell.n;
+        }
     };
     if (@hasField(Mir, "points")) for (@constCast(mir.points)) |*x| {
         x.* += shell.n;
@@ -415,7 +419,7 @@ fn riscvInterrupt(s: *Shell, o: Riscv) void {
     const ints = riscv_ints[0..if (o.few) 10 else riscv_ints.len];
     // A place for fcsr, and the floats behind it at a multiple of 8.
     const floats_at = std.mem.alignForward(u32, @intCast(ints.len * word + 4), 8);
-    const size = std.mem.alignForward(u32, floats_at + riscv_floats.len * o.float, 16);
+    const size = std.mem.alignForward(u32, floats_at + @as(u32, riscv_floats.len) * o.float, 16);
     s.word(riscvStack(-@as(i32, @intCast(size))));
     for (ints, 0..) |r, i| s.word(riscvStore(0x23, f3, r, @as(u32, @intCast(i)) * word));
     if (o.float != 0) {
@@ -442,7 +446,7 @@ fn riscvPreserveMost(s: *Shell, wide: bool) void {
     const word: u32 = if (wide) 8 else 4;
     const f3: u32 = if (wide) 3 else 2;
     const kept = [_]u5{ 1, 6, 7, 28, 29, 30, 31 };
-    const size = std.mem.alignForward(u32, kept.len * word, 16);
+    const size = std.mem.alignForward(u32, @as(u32, kept.len) * word, 16);
     s.word(riscvStack(-@as(i32, @intCast(size))));
     for (kept, 0..) |r, i| s.word(riscvStore(0x23, f3, r, @as(u32, @intCast(i)) * word));
     s.call = s.n;
