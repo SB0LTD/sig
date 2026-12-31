@@ -12,5 +12,6 @@ pub const mem2reg = opt.mem2reg;
 pub const simplify = opt.simplify;
 pub const testing = opt.testing;
 pub const optimize = opt.optimize;
+pub const x86_lower = opt.x86_lower;
 pub const avr_asm = opt.avr_asm;
 pub const m68k_asm = opt.m68k_asm;

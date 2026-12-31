@@ -65,15 +65,8 @@ pub fn target(m: *Module, g: *Module.Global, options: []const aro.Value) Error!v
 }
 /// A feature as `target` calls it.
 fn spelled(l: *Lower, f: x86.Feature) Error![]const u8 {
-    const name = try l.arena.dupe(u8, @tagName(f));
-    if (std.mem.startsWith(u8, name, "sse4_") or std.mem.startsWith(u8, name, "avx10_")) {
-        for (name) |*c| if (c.* == '_') {
-            c.* = '.';
-        };
-    } else for (name) |*c| if (c.* == '_') {
-        c.* = '-';
-    };
-    return name;
+    var buf: [96]u8 = undefined;
+    return l.arena.dupe(u8, x86.spelled(@tagName(f), &buf));
 }
 /// A function that must be put in place, and needs more than its caller has.
 pub fn checkInline(l: *Lower, node: Node.Index, g: *const Module.Global) Error!void {
@@ -373,7 +366,10 @@ pub fn library(l: *Lower, node: Node.Index, name: []const u8, c: Node.Call) Erro
     return try run(l, node, c.args, c.qt, x86.library(name) orelse return null);
 }
 fn run(l: *Lower, node: Node.Index, args: []const Node.Index, qt: QualType, b: *const x86.Builtin) Error!Value {
-    if (!x86.allows(l.m.x86, b.needs)) return l.m.fail(node.tok(l.tree), "'__builtin_ia32_{s}' needs target feature {s}", .{ b.name, b.needs });
+    if (!x86.allows(l.m.x86, b.needs)) {
+        var buf: [96]u8 = undefined;
+        return l.m.fail(node.tok(l.tree), "'__builtin_ia32_{s}' needs target feature {s}", .{ b.name, x86.spelled(b.needs, &buf) });
+    }
     var list: [10]V = undefined;
     var known: [10]?i64 = undefined;
     if (args.len > list.len) return l.no(node, b.name);

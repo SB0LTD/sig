@@ -25,6 +25,7 @@ const z_text = @import("z_text.sig");
 const m68k_text = @import("m68k_text.sig");
 const wasm_text = @import("wasm_text.sig");
 const machine = @import("machine.sig");
+const x86_vectors = @import("x86_vectors.sig");
 
 const eql = std.mem.eql;
 const starts = std.mem.startsWith;
@@ -319,13 +320,26 @@ fn processor(job: *Job, x: *const cfront.Flags, s: *Setup) Error!void {
     } else if (cpu.arch == .loongarch64) {
         try s.text.appendSlice(arena, "#define __loongarch_frlen 64\n#define __loongarch_hard_float 1\n#define __loongarch_double_float 1\n");
     } else if (cpu.arch == .x86_64 or cpu.arch == .x86) {
-        const F = std.Target.x86.Feature;
-        const Pair = struct { F, []const u8 };
-        for ([_]Pair{
-            .{ .sse3, "__SSE3__" },     .{ .ssse3, "__SSSE3__" },   .{ .sse4_1, "__SSE4_1__" }, .{ .sse4_2, "__SSE4_2__" },
-            .{ .avx, "__AVX__" },       .{ .avx2, "__AVX2__" },     .{ .fma, "__FMA__" },       .{ .bmi, "__BMI__" },
-            .{ .bmi2, "__BMI2__" },     .{ .popcnt, "__POPCNT__" }, .{ .lzcnt, "__LZCNT__" },   .{ .cx16, "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_16" },
-        }) |p| if (cpu.has(.x86, p[0]) and (p[0] != .cx16 or cpu.arch == .x86_64)) try s.text.print(arena, define, .{p[1]});
+        s.o.x86 = true;
+        // The macro is the name in capitals. What every processor here has is there already.
+        const names = "sse3 ssse3 sse4_1 sse4_2 sse4a avx avx2 fma f16c fma4 xop bmi bmi2 popcnt lzcnt aes vaes pclmul vpclmulqdq gfni sha sha512 sm3 sm4 " ++
+            "adx rdrnd rdseed rdpid rdpru fsgsbase xsave xsaveopt xsavec xsaves rtm prfchw tbm lwp mwaitx movbe pku clflushopt clwb wbnoinvd clzero " ++
+            "avx512f avx512cd avx512bw avx512dq avx512vl avx512vpopcntdq avx512vnni avx512bf16 avx512fp16 avx512bitalg avx512vbmi avx512vbmi2 avx512ifma avx512vp2intersect " ++
+            "avxvnni avxvnniint8 avxvnniint16 avxifma avxneconvert cmpccxadd raoint shstk sgx prefetchi kl widekl cldemote waitpkg movdiri movdir64b pconfig ptwrite " ++
+            "invpcid enqcmd hreset serialize tsxldtrk uintr usermsr crc32 amx_tile amx_int8 amx_bf16 amx_fp16 amx_complex";
+        var it = std.mem.tokenizeScalar(u8, names, ' ');
+        while (it.next()) |name| {
+            const f = std.meta.stringToEnum(std.Target.x86.Feature, name) orelse continue;
+            if (!cpu.has(.x86, f)) continue;
+            var buf: [32]u8 = undefined;
+            try s.text.print(arena, "#define __{s}__ 1\n", .{std.ascii.upperString(&buf, name)});
+        }
+        for ([_][]const u8{ "10_1", "10_2" }) |v| {
+            const f: std.Target.x86.Feature = if (v[3] == '1') .avx10_1 else .avx10_2;
+            if (cpu.has(.x86, f)) try s.text.print(arena, "#define __AVX{s}__ 1\n#define __AVX{s}_512__ 1\n", .{ v, v });
+        }
+        if (cpu.has(.x86, .avx512vl)) try s.text.print(arena, define, .{"__EVEX256__"});
+        if (cpu.arch == .x86_64 and cpu.has(.x86, .cx16)) try s.text.print(arena, define, .{"__GCC_HAVE_SYNC_COMPARE_AND_SWAP_16"});
     } else {
         if (cpu.has(.aarch64, .lse)) try s.text.print(arena, define, .{"__ARM_FEATURE_ATOMICS"});
         if (cpu.has(.aarch64, .crc)) try s.text.print(arena, define, .{"__ARM_FEATURE_CRC32"});
@@ -676,6 +690,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
         },
         .debug = if (s.debug) .{ .types = s.debug_types, .ctx = &lines, .place = Lines.place } else null,
         .features = c.features,
+        .x86 = x86_vectors.ofCpu(&x.cpu),
         .lse = c.lse,
         .cpu = if (cpu) |*k| k else null,
         .out = &c.out.writer,
@@ -861,6 +876,8 @@ const Backend = struct {
     fn write(b: *Backend, l: *cxx.lower.Lower, s: *opt.ir.Scratch) (Module.Error || error{Invalid})!void {
         const c = b.c;
         const from = l.g;
+        // A function may say itself what the processor has.
+        c.features = l.m.features;
         // Both have the same numbers for symbols.
         for (l.m.syms.items[c.syms.items.len..l.m.syms.len]) |y| {
             _ = try c.addSym(.{
