@@ -1,4 +1,4 @@
-# Language tests of the native ARM64 backend on Linux, Windows and macOS, without LLVM: built once, run
+# Language tests of the native ARM64 backend on Linux, Windows and macOS: built once, run
 # on machines of each system.
 name: ARM64 systems
 on:
@@ -34,7 +34,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install the Sig bootstrap
         run: bash ci/install-bootstrap.sh "$RUNNER_TEMP/toolchain"
-      - name: Build the compiler without LLVM
+      - name: Build the compiler
         run: bash ci/build-sb0-codegen.sh "$SIG" "$RUNNER_TEMP/compiler/bin/sig" "$RUNNER_TEMP/compiler-cache"
       - name: Build the tests
         run: bash ci/test-arm64-systems.sh build "$RUNNER_TEMP/compiler/bin/sig" "$RUNNER_TEMP/tests"

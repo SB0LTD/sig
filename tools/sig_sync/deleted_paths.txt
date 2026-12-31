@@ -11,6 +11,10 @@ src/codegen/llvm/
 src/zig_llvm*
 src/zig_clang_*
 src/link/Lld.sig
+src/codegen/arm/abi.sig
+src/codegen/loongarch/abi.sig
+src/codegen/mips/abi.sig
+src/codegen/s390x/abi.sig
 lib/std/sig/llvm.sig
 lib/std/sig/llvm/
 test/llvm/

@@ -859,7 +859,7 @@ pub fn generate(
     return mir;
 }
 
-const only64 = "32-bit RISC-V without LLVM needs a compiler with zpm's optimizer, and SIG_OPTIMIZER not 'off'";
+const only64 = "32-bit RISC-V needs a compiler with zpm's optimizer, and SIG_OPTIMIZER not 'off'";
 
 fn optimizes(zcu: *const Zcu) bool {
     const x = zcu.comp.environ_map.get("SIG_OPTIMIZER") orelse return true;

@@ -1,4 +1,4 @@
-//! C without Clang: Aro reads the file, Lower.sig makes functions of the optimizer from it,
+//! C: Aro reads the file, Lower.sig makes functions of the optimizer from it,
 //! zpm's assembler makes the object. One call compiles one file, in this process: there is no
 //! global state, and nothing in here ends the program.
 //!
@@ -451,7 +451,7 @@ pub fn compile(job: *Job) Error!void {
     if (x.verbose or x.dry) try command.describe(job, &x);
     if (x.dry) return;
     if (x.o.emulated_tls and job.target.ofmt != .elf) return job.fail("-femulated-tls is for ELF files only", .{});
-    if (missing(job.target)) |what| return job.fail("C for this target needs Clang: {s}", .{what});
+    if (missing(job.target)) |what| return job.fail("C is not supported for this target: {s}", .{what});
     const source = x.source orelse return job.fail("no input file", .{});
     // Aro reads no blocks, and no Objective-C.
     if (job.language == .cpp or job.language == .objc or job.language == .objcpp or (job.language == .c and (x.zpm_front or hasBlocks(job.args)))) {
@@ -575,17 +575,17 @@ fn flags(job: *Job, x: *Flags) Error!void {
         }
         // That is this target's convention anyway.
         if (eql(u8, arg, "-msoft-float") and job.target.abi.float() == .soft) continue;
-        if (anyStart(arg, &refused)) return job.fail("'{s}' is not supported without Clang", .{arg});
+        if (anyStart(arg, &refused)) return job.fail("'{s}' is not supported", .{arg});
         if (eql(u8, arg, "-Xclang") or eql(u8, arg, "-Xclangas")) {
             i += 1;
             if (i == args.len) break;
-            if (anyStart(args[i], &refused)) return job.fail("'{s}' is not supported without Clang", .{args[i]});
+            if (anyStart(args[i], &refused)) return job.fail("'{s}' is not supported", .{args[i]});
             if (starts(u8, args[i], "-fsanitize")) try codeFlag(job, x, args[i]);
             // The processor comes with the target.
             continue;
         }
         // Exceptions that only newer engines have, and longjmp by exceptions.
-        if (eql(u8, arg, "-mllvm") and i + 1 < args.len and x.cpu.arch.isWasm() and any(args[i + 1], &.{ "-wasm-use-legacy-eh=false", "-wasm-use-legacy-eh=0", "-wasm-enable-exnref", "-wasm-enable-sjlj", "-wasm-enable-sjlj=true", "-enable-emscripten-cxx-exceptions", "-enable-emscripten-sjlj" })) return job.fail("'-mllvm {s}' is not supported without Clang", .{args[i + 1]});
+        if (eql(u8, arg, "-mllvm") and i + 1 < args.len and x.cpu.arch.isWasm() and any(args[i + 1], &.{ "-wasm-use-legacy-eh=false", "-wasm-use-legacy-eh=0", "-wasm-enable-exnref", "-wasm-enable-sjlj", "-wasm-enable-sjlj=true", "-enable-emscripten-cxx-exceptions", "-enable-emscripten-sjlj" })) return job.fail("'-mllvm {s}' is not supported", .{args[i + 1]});
         if (eql(u8, arg, "-target") or eql(u8, arg, "-x") or any(arg, &two_words)) {
             i += 1;
             continue;
@@ -779,11 +779,11 @@ fn debugFlag(job: *Job, x: *Flags, arg: []const u8) Error!void {
         x.compress = if (any(how, &.{ "z", "z=zlib", "z=zlib-gabi", "z=zlib-gnu" })) .zlib else if (eql(u8, how, "z=zstd")) .zstd else if (eql(u8, how, "z=none")) .none else return job.fail("expected 'none', 'zlib' or 'zstd' in '{s}'", .{arg});
         return;
     }
-    if (eql(u8, how, "dwarf64")) return job.fail("'{s}' is not supported without Clang: places in DWARF have 32 bits", .{arg});
+    if (eql(u8, how, "dwarf64")) return job.fail("'{s}' is not supported: places in DWARF have 32 bits", .{arg});
     // What reads the older ones reads that too.
     const old = any(how, &.{ "dwarf-2", "dwarf-3" });
     if (old) try job.messages.append(job.arena, .{ .kind = .warning, .text = try std.fmt.allocPrint(job.arena, "'{s}': this compiler writes DWARF 4 instead", .{arg}) });
-    if (eql(u8, how, "embed-source")) return job.fail("'{s}' is not supported without Clang", .{arg});
+    if (eql(u8, how, "embed-source")) return job.fail("'{s}' is not supported", .{arg});
     if (any(how, &.{ "1", "gdb1", "mlt", "line-tables-only", "line-directives-only" })) {
         o.debug_lines = true;
         o.debug_types = false;

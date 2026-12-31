@@ -1,4 +1,4 @@
-//! Release builds without LLVM: a function's AIR in the form of zpm's optimizer (`sig_opt`),
+//! Release builds: a function's AIR in the form of zpm's optimizer (`sig_opt`),
 //! for every processor that has one. The backend gives what depends on the processor through
 //! `Ctx` and writes the machine code (x86_64/opt.sig, aarch64/opt.sig).
 //!

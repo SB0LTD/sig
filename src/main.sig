@@ -2951,7 +2951,7 @@ fn buildOutputType(
                     } else if (mem.eql(u8, z_arg, "nocopyreloc")) {
                         linker_z_nocopyreloc = true;
                     } else if (mem.eql(u8, z_arg, "noexecstack")) {
-                        // noexecstack is the default when linking with LLD
+                        // noexecstack is the default
                     } else if (mem.eql(u8, z_arg, "now")) {
                         linker_z_now = true;
                     } else if (mem.eql(u8, z_arg, "lazy")) {
@@ -4220,7 +4220,7 @@ fn createModule(
                 for (create_module.llvm_m_args.items) |llvm_m_arg| {
                     if (mem.cutPrefix(u8, llvm_m_arg, "mno-")) |llvm_name| {
                         const zig_name = llvm_to_zig_name.get(llvm_name) orelse {
-                            fatal("target architecture {t} has no LLVM CPU feature named {q}", .{
+                            fatal("target architecture {t} has no CPU feature named {q}", .{
                                 cpu_arch, llvm_name,
                             });
                         };
@@ -4228,7 +4228,7 @@ fn createModule(
                         try mcpu_buffer.appendSlice(gpa, zig_name);
                     } else if (mem.cutPrefix(u8, llvm_m_arg, "m")) |llvm_name| {
                         const zig_name = llvm_to_zig_name.get(llvm_name) orelse {
-                            fatal("target architecture {t} has no LLVM CPU feature named {q}", .{
+                            fatal("target architecture {t} has no CPU feature named {q}", .{
                                 cpu_arch, llvm_name,
                             });
                         };

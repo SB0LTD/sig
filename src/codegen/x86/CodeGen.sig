@@ -25,10 +25,10 @@ pub fn generate(
     const zcu = pt.zcu;
     const nav = zcu.funcInfo(func_index).owner_nav;
     if (comptime !Zcu.have_optimizer) {
-        return zcu.codegenFail(nav, "this compiler was built without zpm's optimizer, which 32-bit x86 needs when LLVM is not used", .{});
+        return zcu.codegenFail(nav, "this compiler was built without zpm's optimizer, which 32-bit x86 needs", .{});
     } else {
         if (try @import("opt.sig").generate(pt, func_index, air, liveness.*.?)) |mir| return mir;
-        return zcu.codegenFail(nav, "32-bit x86 without LLVM: '{f}' cannot be translated: {s}", .{
+        return zcu.codegenFail(nav, "32-bit x86: '{f}' cannot be translated: {s}", .{
             zcu.intern_pool.getNav(nav).fqn.fmt(&zcu.intern_pool), @import("../opt.sig").why,
         });
     }
@@ -45,9 +45,9 @@ pub fn generateLazy(
     _ = debug_output;
     const zcu = pt.zcu;
     if (comptime !Zcu.have_optimizer) {
-        return zcu.codegenFailType(lazy_sym.ty, "this compiler was built without zpm's optimizer, which 32-bit x86 needs when LLVM is not used", .{});
+        return zcu.codegenFailType(lazy_sym.ty, "this compiler was built without zpm's optimizer, which 32-bit x86 needs", .{});
     } else return @import("opt.sig").emitLazy(lf, pt, lazy_sym, atom_id, w) catch |e| switch (e) {
-        error.Unsupported => return zcu.codegenFailType(lazy_sym.ty, "32-bit x86 without LLVM: no names for '{f}'", .{Type.fromInterned(lazy_sym.ty).fmt(zcu)}),
+        error.Unsupported => return zcu.codegenFailType(lazy_sym.ty, "32-bit x86: no names for '{f}'", .{Type.fromInterned(lazy_sym.ty).fmt(zcu)}),
         else => |x| return x,
     };
 }

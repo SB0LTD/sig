@@ -108,7 +108,7 @@ pub fn normalize(job: *Job, x: *Flags) Error!void {
         } else if (eql(u8, arg, "-MV")) {
             x.dep.nmake = true;
         } else if (eql(u8, arg, "-MG") or eql(u8, arg, "--print-missing-file-dependencies")) {
-            return job.fail("'{s}' is not supported without Clang: every header has to be there", .{arg});
+            return job.fail("'{s}' is not supported: every header has to be there", .{arg});
         } else if (try word(job, args, &i, "-MJ")) |_| {
             try warn(job, "'-MJ' has no effect: no compilation database is written", .{});
         } else if (eql(u8, arg, "-fsyntax-only")) {
@@ -124,7 +124,7 @@ pub fn normalize(job: *Job, x: *Flags) Error!void {
             strict = !starts(u8, name, "gnu");
             try out.append(arena, try std.mem.concat(arena, u8, &.{ "-std=", name }));
         } else if (starts(u8, arg, "-traditional")) {
-            return job.fail("'{s}' is not supported without Clang", .{arg});
+            return job.fail("'{s}' is not supported", .{arg});
         } else if (eql(u8, arg, "-Ofast")) {
             fast = true;
             try out.append(arena, "-O3");

@@ -304,7 +304,7 @@ pub fn generate(
         if (split.?.instructions.len != whole.instructions.len) if (try opt.generate(pt, func_index, &split.?)) |mir| return mir;
         if (jumps) return zcu.codegenFail(func.owner_nav, "this tail call cannot be made here: {s}", .{front.why});
         if (front.unheard(zcu, zcu.navFileScope(func.owner_nav).mod.?, &func, split.?))
-            return zcu.codegenFail(func.owner_nav, "-fsanitize-thread without LLVM: atomic operations in a function that cannot be translated: {s}", .{front.why});
+            return zcu.codegenFail(func.owner_nav, "-fsanitize-thread: atomic operations in a function that cannot be translated: {s}", .{front.why});
         break :air &split.?;
     };
 

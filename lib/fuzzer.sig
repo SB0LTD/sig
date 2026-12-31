@@ -58,7 +58,7 @@ fn bitsetUsizes(elems: usize) usize {
 const Executable = struct {
     /// Tracks the hit count for each pc as updated by the test's instrumentation.
     pc_counters: []u8,
-    /// Counters of C and C++ next to Sig code compiled without LLVM: after each run they are copied
+    /// Counters of C and C++ next to Sig code: after each run they are copied
     /// to the end of `pc_counters`. Empty when `pc_counters` is all there is.
     section: []u8,
 
@@ -204,7 +204,7 @@ const Executable = struct {
         self.cache_f = cache_dir.createDirPathOpen(io, "f", .{}) catch |e|
             panic("failed to open directory 'f': {t}", .{e});
 
-        // C and C++ code, and all code made by LLVM, counts in a section of its own.
+        // C and C++ code counts in a section of its own.
         const section_counters = sectionOf(u8, "__sancov_cntrs");
         const section_pcs = sectionOf(usize, "__sancov_pcs1");
         if (section_counters.len != section_pcs.len) panic(
@@ -2176,7 +2176,7 @@ const Fuzzer = struct {
     }
 };
 
-/// Code generated without LLVM counts here: src/codegen/coverage.sig in the compiler, which also has
+/// Sig code counts here: src/codegen/coverage.sig in the compiler, which also has
 /// the length.
 export var fuzzer_pc_counters: [1 << 22]u8 = @splat(0);
 

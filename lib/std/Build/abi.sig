@@ -160,7 +160,7 @@ pub const fuzz = struct {
         };
     };
 
-    /// `points` are the addresses that `fuzzer_pc_counters` counts for (code generated without LLVM);
+    /// `points` are the addresses that `fuzzer_pc_counters` counts for (Sig code);
     /// if there are none, the library finds counters and addresses in the sections that LLVM makes.
     pub extern fn fuzzer_init(cache_dir_path: Slice, points: [*]const *const anyopaque, points_len: usize) void;
     /// `fuzzer_init` must be called first.

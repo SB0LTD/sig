@@ -40,7 +40,7 @@ echo "sbpf-solana: compiling entrypoint probe to a loadable .so ..."
   -target sbf-solana-solana \
   -OReleaseSmall \
   -fstrip \
-  ${SBPF_SIG_FLAGS:--fno-llvm} \
+  ${SBPF_SIG_FLAGS:-} \
   --Sig-lib-dir "$ROOT/lib" \
   --cache-dir "$TMP/cache" \
   --global-cache-dir "$TMP/global-cache" \

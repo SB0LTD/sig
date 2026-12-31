@@ -1020,7 +1020,7 @@ const disasm = struct {
         }
     };
 
-    /// murmur3_32 (seed 0) copied VERBATIM from src/codegen/llvm.sig so the
+    /// murmur3_32 (seed 0) as in zpm and src/codegen/bpf, so the
     /// static-syscall hashes computed here match the immediates sig's own
     /// codegen emits. Do NOT alter the constants or the mix sequence.
     fn murmur3_32(key: []const u8) u32 {
@@ -1981,7 +1981,7 @@ const usage =
 
 test "murmur3_32 reference immediates" {
     // Pins the from-scratch murmur3_32 against the Solana static-syscall registry
-    // reference immediates (SIMD-0178; same vectors as src/codegen/llvm.sig's
+    // reference immediates (SIMD-0178; the vectors of the code generator's
     // pinning test). These are the 32-bit keys an sBPF `call` immediate carries.
     const expect = std.testing.expectEqual;
     try expect(@as(u32, 0x207559bd), disasm.murmur3_32("sol_log_"));

@@ -6112,7 +6112,7 @@ fn addCommonCCArgs(
                 // LLVM doesn't distinguish between Solaris and illumos, but the illumos GCC fork
                 // defines this macro.
                 .illumos => try argv.append(arena, "-D__illumos__"),
-                // Homebrew targets without LLVM support; use communities's preferred macros.
+                // Homebrew targets; use communities's preferred macros.
                 .@"3ds" => try argv.append(arena, "-D__3DS__"),
                 .wiiu => try argv.append(arena, "-D__WIIU__"),
                 .@"switch" => try argv.append(arena, "-D__SWITCH__"),
@@ -6369,7 +6369,7 @@ pub fn addCCArgs(
     }
 
     if (target.cpu.arch == .hexagon) {
-        try argv.append(arena, "-G0"); // Unsupported by LLD.
+        try argv.append(arena, "-G0"); // The linker has no small data.
     }
 
     if (target_util.clangSupportsFloatAbiArg(target)) |style| switch (style) {
@@ -6799,7 +6799,7 @@ pub const FileExt = enum {
         };
     }
 
-    /// The value accepted by "Sig clang -x <lang>" and passed to "clang -x <lang>".
+    /// The value accepted by "sig cc -x <lang>".
     pub fn toLang(ext: FileExt) ?[]const u8 {
         return switch (ext) {
             else => null,
@@ -6816,7 +6816,7 @@ pub const FileExt = enum {
         };
     }
 
-    /// Supported languages for "Sig clang -x <lang>".
+    /// Supported languages for "sig cc -x <lang>".
     /// Loosely based on llvm-project/clang/include/clang/Driver/Types.def
     pub const from_lang = std.StaticStringMap(FileExt).initComptime(init: {
         var init: []const struct { []const u8, FileExt } = &.{};
@@ -6979,11 +6979,6 @@ fn get_libc_crt_file(comp: *Compilation, arena: Allocator, basename: []const u8)
         const full_path = try fs.path.join(arena, &[_][]const u8{ crt_dir_path, basename });
         return Cache.Path.initCwd(full_path);
     };
-}
-
-pub fn crtFileAsString(comp: *Compilation, arena: Allocator, basename: []const u8) ![]const u8 {
-    const path = try get_libc_crt_file(comp, arena, basename);
-    return path.toString(arena);
 }
 
 fn crtFilePath(crt_files: *std.StringHashMapUnmanaged(CrtFile), basename: []const u8) Allocator.Error!?Cache.Path {
@@ -7434,39 +7429,6 @@ pub fn toCrtFile(comp: *Compilation) Allocator.Error!CrtFile {
     };
 }
 
-pub fn getCrtPaths(
-    comp: *Compilation,
-    arena: Allocator,
-) error{ OutOfMemory, LibCInstallationMissingCcDir, LibCInstallationMissingCrtDir }!LibCInstallation.CrtPaths {
-    const target = &comp.root_mod.resolved_target.result;
-    return getCrtPathsInner(arena, target, comp.config, comp.libc_installation, &comp.crt_files);
-}
-
-fn getCrtPathsInner(
-    arena: Allocator,
-    target: *const std.Target,
-    config: Config,
-    libc_installation: ?*const LibCInstallation,
-    crt_files: *std.StringHashMapUnmanaged(CrtFile),
-) error{ OutOfMemory, LibCInstallationMissingCcDir, LibCInstallationMissingCrtDir }!LibCInstallation.CrtPaths {
-    const basenames = LibCInstallation.CrtBasenames.get(.{
-        .target = target,
-        .link_libc = config.link_libc,
-        .output_mode = config.output_mode,
-        .link_mode = config.link_mode,
-        .pie = config.pie,
-    });
-    if (libc_installation) |lci| return lci.resolveCrtPaths(arena, basenames, target);
-
-    return .{
-        .crt0 = if (basenames.crt0) |basename| try crtFilePath(crt_files, basename) else null,
-        .crti = if (basenames.crti) |basename| try crtFilePath(crt_files, basename) else null,
-        .crtbegin = if (basenames.crtbegin) |basename| try crtFilePath(crt_files, basename) else null,
-        .crtend = if (basenames.crtend) |basename| try crtFilePath(crt_files, basename) else null,
-        .crtn = if (basenames.crtn) |basename| try crtFilePath(crt_files, basename) else null,
-    };
-}
-
 pub fn addLinkLib(comp: *Compilation, lib_name: []const u8) !void {
     // Avoid deadlocking on building import libs such as kernel32.lib
     // This can happen when the user uses `build-exe foo.obj -lkernel32` and
@@ -7505,4 +7467,3 @@ pub fn compilerRtOptMode(comp: Compilation) std.lang.Optimize {
 pub fn compilerRtStrip(comp: Compilation) bool {
     return comp.root_mod.strip;
 }
-

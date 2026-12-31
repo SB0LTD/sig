@@ -114,7 +114,7 @@ fn writeReleaseHighlights(w: *std.Io.Writer) std.Io.Writer.Error!void {
         \\## 0.4.1 — Self-Hosted SB0 Linking
         \\
         \\Sig gained a pure-Sig, self-hosted linker for the native SB0 target.
-        \\Compiling `aarch64-sb0` with `-ofmt=raw -fno-llvm` emits a complete SB0X
+        \\Compiling `aarch64-sb0` with `-ofmt=raw` emits a complete SB0X
         \\image directly — no LLD, no ELF/PE intermediate.
         \\
         \\## 0.4.0 — Sovereign

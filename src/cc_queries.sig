@@ -81,7 +81,7 @@ pub fn main(arena: Allocator, io: Io, environ_map: *const std.process.Environ.Ma
             try q.print("Available CPUs for this target:\n\n", .{});
             for (q.target.cpu.arch.allCpuModels()) |model| if (model.llvm_name) |n| try q.print("\t{s}\n", .{n});
         } else if (mem.startsWith(u8, name, "print-") or mem.eql(u8, name, "dumpspecs") or mem.eql(u8, name, "dumpfullversion")) {
-            std.process.fatal("'{s}' is not supported without Clang", .{arg});
+            std.process.fatal("'{s}' is not supported", .{arg});
         } else continue;
         answered = true;
     }

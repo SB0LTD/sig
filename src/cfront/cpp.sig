@@ -1,4 +1,4 @@
-//! C++ without Clang: zpm's front end (module `sig_cxx`) reads the file and makes functions of the
+//! C++: zpm's front end (module `sig_cxx`) reads the file and makes functions of the
 //! optimizer, the printers of C write them, zpm's assembler makes the object. cfront.sig has read
 //! the options that C has too; this file reads those about headers, macros and the language.
 //!
@@ -88,7 +88,7 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
     var frameworks: std.ArrayList(cxx.pp.Dir) = .empty;
     var system: std.ArrayList(cxx.pp.Dir) = .empty;
     var after: std.ArrayList(cxx.pp.Dir) = .empty;
-    if (x.short_wchar and (cpp_target.of(job.target) orelse cxx.target.Target{}).wcharSize() != 2) return job.fail("'-fshort-wchar' is not supported for C++ without Clang", .{});
+    if (x.short_wchar and (cpp_target.of(job.target) orelse cxx.target.Target{}).wcharSize() != 2) return job.fail("'-fshort-wchar' is not supported for C++", .{});
     try s.text.appendSlice(arena, x.text.items);
     if (x.freestanding) try s.text.appendSlice(arena, "#undef __STDC_HOSTED__\n#define __STDC_HOSTED__ 0\n");
     if (x.o.optimize) try s.text.appendSlice(arena, "#define __OPTIMIZE__ 1\n");
@@ -119,9 +119,9 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
         } else if (value(args, &i, "-include")) |file| {
             try s.text.print(arena, "#include \"{s}\"\n", .{file});
         } else if (cfront.anyStart(arg, &.{ "-imacros", "-iprefix", "-iwithprefix" })) {
-            return job.fail("'{s}' is not supported for C++ without Clang", .{arg});
+            return job.fail("'{s}' is not supported for C++", .{arg});
         } else if (value(args, &i, "-iframeworkwithsysroot")) |dir| {
-            return job.fail("'-iframeworkwithsysroot {s}' is not supported without Clang", .{dir});
+            return job.fail("'-iframeworkwithsysroot {s}' is not supported", .{dir});
         } else if (value(args, &i, "-iframework")) |dir| {
             try frameworks.append(arena, .{ .path = dir, .system = true, .framework = true });
         } else if (value(args, &i, "-isysroot")) |_| {
@@ -159,7 +159,7 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
             } else if (s.o.objc and cfront.anyStart(name, &.{ "gnu-runtime", "gnustep", "objc-runtime=", "objc-gc" }) and !starts(u8, name, "objc-runtime=macosx")) {
                 return job.fail("'{s}' is not supported: Objective-C has only Apple's runtime here", .{arg});
             } else try switch_(&s, name, true);
-        } else if (starts(u8, arg, "-dM") or starts(u8, arg, "-dD") or starts(u8, arg, "-dN")) return job.fail("'{s}' is not supported for C++ without Clang", .{arg});
+        } else if (starts(u8, arg, "-dM") or starts(u8, arg, "-dD") or starts(u8, arg, "-dN")) return job.fail("'{s}' is not supported for C++", .{arg});
     }
     try s.dirs.appendSlice(arena, system.items);
     try s.dirs.appendSlice(arena, frameworks.items);
@@ -461,7 +461,7 @@ const Files = struct {
 
 fn whole(job: *Job, x: *cfront.Flags) Error!void {
     const source = x.source orelse return job.fail("no input file", .{});
-    const target = cpp_target.of(job.target) orelse return job.fail("{s} for this target needs Clang", .{switch (job.language) {
+    const target = cpp_target.of(job.target) orelse return job.fail("{s} is not supported for this target", .{switch (job.language) {
         .objc, .objcpp => "Objective-C",
         .c => "C with blocks or -fc-front=zpm",
         else => "C++",
@@ -1655,7 +1655,7 @@ test "C++ of 32 bits and more as objects" {
     }
 }
 
-test "C++ that needs Clang" {
+test "C++ that is not supported" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     // `long double` as two of `double`, and an ABI that nobody has asked for.

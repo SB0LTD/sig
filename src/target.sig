@@ -94,12 +94,6 @@ pub fn requiresPicForDynamicLink(target: *const std.Target, output_mode: std.lan
     };
 }
 
-pub fn picLevel(target: *const std.Target) u32 {
-    // MIPS always uses PIC level 1; other platforms vary in their default PIC levels, but they
-    // support both level 1 and 2, in which case we prefer 2.
-    return if (target.cpu.arch.isMips()) 1 else 2;
-}
-
 /// This is not whether the target supports Position Independent Code, but whether the -fPIC
 /// C compiler argument is valid to Clang.
 pub fn supports_fpic(target: *const std.Target) bool {
@@ -329,20 +323,6 @@ pub fn clangSupportsStackProtector(target: *const std.Target) bool {
     };
 }
 
-/// Returns true if `@returnAddress()` is supported by the target and has a
-/// reasonably performant implementation for the requested optimization mode.
-pub fn supportsReturnAddress(target: *const std.Target, optimize: std.lang.Optimize) bool {
-    return switch (target.cpu.arch) {
-        // Emscripten currently implements `emscripten_return_address()` by calling
-        // out into JavaScript and parsing a stack trace, which introduces significant
-        // overhead that we would prefer to avoid in release builds.
-        .wasm32, .wasm64 => target.os.tag == .emscripten and optimize == .debug,
-        .bpfel, .bpfeb => false,
-        .spirv32, .spirv64 => false,
-        else => true,
-    };
-}
-
 pub const CompilerRtClassification = enum { none, only_compiler_rt, only_libunwind, both };
 
 pub fn classifyCompilerRtLibName(name: []const u8) CompilerRtClassification {
@@ -506,15 +486,6 @@ pub fn clangMightShellOutForAssembly(target: *const std.Target) bool {
     return target.cpu.arch.isNvptx() or target.cpu.arch == .xcore;
 }
 
-/// Each backend architecture in Clang has a different codepath which may or may not
-/// support an -mcpu flag.
-pub fn clangAssemblerSupportsMcpuArg(target: *const std.Target) bool {
-    return switch (target.cpu.arch) {
-        .arm, .armeb, .thumb, .thumbeb => true,
-        else => false,
-    };
-}
-
 /// Some experimental or poorly-maintained LLVM targets do not properly process CPU models in their
 /// Clang driver code. For these, we should omit the `-Xclang -target-cpu -Xclang <model>` flags.
 pub fn clangSupportsTargetCpuArg(target: *const std.Target) bool {
@@ -569,26 +540,6 @@ pub fn clangSupportsFloatAbiArg(target: *const std.Target) ?enum {
         .s390x,
         => .@"-msoft-float, -mhard-float",
         else => null,
-    };
-}
-
-pub fn clangSupportsNoImplicitFloatArg(target: *const std.Target) bool {
-    return switch (target.cpu.arch) {
-        .aarch64,
-        .aarch64be,
-        .arm,
-        .armeb,
-        .thumb,
-        .thumbeb,
-        .riscv32,
-        .riscv32be,
-        .riscv64,
-        .riscv64be,
-        .x86,
-        .x86c16,
-        .x86_64,
-        => true,
-        else => false,
     };
 }
 
@@ -881,46 +832,6 @@ pub fn armThreadPointer(target: *const std.Target) bool {
     return switch (target.os.tag) {
         .linux, .freebsd, .netbsd => target.cpu.has(.arm, .v6k) and !target.cpu.has(.arm, .mclass),
         else => false,
-    };
-}
-
-pub fn libcFloatPrefix(float_bits: u16) []const u8 {
-    return switch (float_bits) {
-        16, 80 => "__",
-        32, 64, 128 => "",
-        else => unreachable,
-    };
-}
-
-pub fn libcFloatSuffix(float_bits: u16) []const u8 {
-    return switch (float_bits) {
-        16 => "h", // Non-standard
-        32 => "f",
-        64 => "",
-        80 => "x", // Non-standard
-        128 => "f128",
-        else => unreachable,
-    };
-}
-
-pub fn compilerRtFloatAbbrev(target: *const std.Target, float_bits: u16) []const u8 {
-    return switch (float_bits) {
-        16 => "h",
-        32 => "s",
-        64 => "d",
-        80 => "x",
-        128 => if (target.cpu.arch.isPowerpc()) "k" else "t",
-        else => unreachable,
-    };
-}
-
-pub fn compilerRtIntAbbrev(bits: u16) []const u8 {
-    return switch (bits) {
-        16 => "h",
-        32 => "s",
-        64 => "d",
-        128 => "t",
-        else => unreachable,
     };
 }
 

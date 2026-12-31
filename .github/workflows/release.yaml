@@ -407,7 +407,7 @@ jobs:
 
           Four host toolchains, one allocator-free native SB0K compiler
           runner, and one Solana sBPF on-chain program (.so) — all built by
-          Sig itself, without LLVM. The runner is boot-verified on system QEMU and
+          Sig itself. The runner is boot-verified on system QEMU and
           emits SB0X in-guest; the sBPF program is a loadable ELF .so for
           sbf-solana-solana whose ELF layout and SIMD-0178 static-syscall
           encoding are byte-verified in CI. Exact build inputs:

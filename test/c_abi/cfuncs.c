@@ -413,7 +413,7 @@ void c_test_longdouble(void) {
 #ifndef __loongarch__
 #ifndef __mips__
 #ifndef ZIG_PPC64
-// Without Clang these have a convention only here; see have_bool_vectors in main.sig.
+// These have a convention only here; see have_bool_vectors in main.sig.
 #if !(defined(__i386__) && defined(_WIN32)) && (defined(__clang__) || (defined(__x86_64__) && !defined(_WIN32)))
 
 typedef bool Vector_2_bool __attribute__((ext_vector_type(2)));

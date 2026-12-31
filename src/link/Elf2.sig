@@ -7282,7 +7282,7 @@ fn create(
     }
     if (machine == .BPF and comp.config.incremental) return comp.link_diags.fail("BPF: files cannot be updated incrementally", .{});
     if (machine == .MIPS and target.abi.isN32()) {
-        return comp.link_diags.fail("MIPS: the ABI N32 is not supported without LLD", .{});
+        return comp.link_diags.fail("MIPS: the ABI N32 is not supported", .{});
     }
     if (machine == .MIPS and comp.config.incremental and
         (@"type" != .EXEC or comp.config.link_mode == .dynamic))

@@ -2955,15 +2955,6 @@ pub fn countObjectInputs(inputs: []const Input) usize {
     return count;
 }
 
-/// Returns the first input of type object or archive.
-pub fn firstObjectInput(inputs: []const Input) ?Input.Object {
-    for (inputs) |input| switch (input) {
-        .object, .archive => |obj| return obj,
-        .res, .dso, .tbd => continue,
-    };
-    return null;
-}
-
 pub const DarwinSdkVersion = bitpack struct(u32) {
     patch: u8,
     minor: u8,
