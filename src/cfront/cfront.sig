@@ -407,7 +407,7 @@ const for_aro = [_][]const u8{
 const without_effect = [_][]const u8{
     "PIC",           "pic",             "PIE",           "pie",           "plt",          "ident",        "math-",       "rounding-math",
     "trapping-math", "signed-zeros",    "signaling-",    "honor-",        "fast-math",    "finite-math",  "unsafe-math", "associative-math",
-    "reciprocal-math", "fp-",           "fp",            "cx-",           "strict-",      "delete-null-", "stack-protector", "stack-clash-protection",
+    "reciprocal-math", "fp-",           "fp",            "cx-",           "strict-",      "delete-null-", "stack-clash-protection",
     "stack-check",   "inline",          "unroll-",       "vectorize",     "slp-",         "tree-",        "jump-tables", "optimize-sibling-calls",
     "semantic-interposition", "lto",    "whole-program-vtables", "split-lto-unit", "color-", "diagnostics-", "caret-", "show-",
     "spell-checking", "message-length=", "error-limit=", "bracket-depth=", "constexpr-", "template-", "macro-backtrace-limit=", "debug-", "rtlib-", "addrsig-", "input-charset=UTF-8", "exec-charset=UTF-8",
@@ -460,6 +460,9 @@ fn flags(job: *Job, x: *Flags) Error!void {
             if (x.source != null) return job.fail("more than one input file: '{s}'", .{arg});
             x.source = arg;
             continue;
+        }
+        if (cut(u8, if (eql(u8, arg, "--param") and i + 1 < args.len) args[i + 1] else cut(u8, arg, "--param=") orelse "", "ssp-buffer-size=")) |n| {
+            x.o.protector_buffer = std.fmt.parseInt(u32, n, 10) catch return job.fail("'{s}' is no size for --param ssp-buffer-size", .{n});
         }
         // That is this target's convention anyway.
         if (eql(u8, arg, "-msoft-float") and job.target.abi.float() == .soft) continue;
@@ -545,6 +548,7 @@ fn flags(job: *Job, x: *Flags) Error!void {
     if (!headers and job.language == .c and !any("-nostdinc", args)) try x.aro.appendSlice(arena, &.{ "-isystem", aro_headers });
     if (headers or !any("-nostdinc", args)) try x.aro.appendSlice(arena, &.{ "-idirafter", own_headers });
     if (!any("-nostdinc", args)) try x.aro.append(arena, "-nostdinc");
+    if (x.o.protector.macro()) |k| try x.aro.append(arena, try std.fmt.allocPrint(arena, "-D{s}={s}", .{ k[0], k[1] }));
     // Without it Aro refuses -C.
     if (x.emit == .preprocessed) try x.aro.append(arena, "-E");
     if (job.language == .assembly_with_cpp) try x.aro.append(arena, "-D__ASSEMBLER__=1");
@@ -568,6 +572,12 @@ fn codeFlag(job: *Job, x: *Flags, arg: []const u8) Error!void {
         o.data_sections = on;
     } else if (eql(u8, base, "omit-frame-pointer")) {
         o.omit_frame_pointer = on;
+    } else if (eql(u8, base, "stack-protector")) {
+        o.protector = if (on) .basic else .none;
+    } else if (on and eql(u8, base, "stack-protector-strong")) {
+        o.protector = .strong;
+    } else if (on and eql(u8, base, "stack-protector-all")) {
+        o.protector = .all;
     } else if (eql(u8, base, "unwind-tables") or eql(u8, base, "asynchronous-unwind-tables") or eql(u8, base, "exceptions")) {
         // One of them is enough, and `-fno-asynchronous-unwind-tables -funwind-tables` keeps them.
         if (on or !eql(u8, base, "exceptions")) o.unwind_tables = on;
@@ -814,6 +824,7 @@ fn generate(job: *Job, x: *Flags, comp: *aro.Compilation, tree: *const aro.Tree,
             .out = .init(job.gpa),
         };
         defer m.deinit();
+        @import("protect.sig").set(&m, t) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else job.fail("-fstack-protector is not supported for this target", .{});
         m.run() catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Reported => {
@@ -1030,6 +1041,76 @@ const test_source =
     \\}
     \\
 ;
+
+test "stack protector: which functions, and where the value is" {
+    const source =
+        \\extern void fill(void *);
+        \\int text(void) { char b[16]; fill(b); return b[3]; }
+        \\int numbers(int n) { int b[2]; b[n] = n; return b[n - 1]; }
+        \\int given(void) { int x; fill(&x); return x; }
+        \\int none(int a, int b) { return a * b; }
+        \\__attribute__((no_stack_protector)) int not(void) { char b[16]; fill(b); return b[3]; }
+        \\
+    ;
+    inline for (.{
+        .{ "x86_64-linux-gnu", "%fs:40", "__stack_chk_fail" },
+        .{ "x86-linux-gnu", "%gs:20", "__stack_chk_fail" },
+        .{ "aarch64-linux-gnu", "__stack_chk_guard", "__stack_chk_fail" },
+        .{ "aarch64-linux-android", "tpidr_el0", "__stack_chk_fail" },
+        .{ "arm-linux-gnueabihf", "__stack_chk_guard", "__stack_chk_fail" },
+        .{ "riscv64-linux-musl", "__stack_chk_guard", "__stack_chk_fail" },
+        .{ "loongarch64-linux-musl", "__stack_chk_guard", "__stack_chk_fail" },
+        .{ "mips-linux-musl", "__stack_chk_guard", "__stack_chk_fail" },
+        .{ "powerpc-linux-musl", "-28680(2)", "__stack_chk_fail" },
+        .{ "powerpc64le-linux-musl", "-28688(13)", "__stack_chk_fail" },
+        .{ "s390x-linux-musl", "40(%r2)", "__stack_chk_fail" },
+        .{ "sparc64-linux-gnu", "[%g7+40]", "__stack_chk_fail" },
+        .{ "m68k-linux-musl", "__stack_chk_guard", "__stack_chk_fail" },
+        .{ "wasm32-wasi-musl", "__stack_chk_guard", "__stack_chk_fail" },
+        .{ "x86_64-windows-msvc", "__security_cookie", "__security_check_cookie" },
+        .{ "x86-windows-msvc", "___security_cookie", "@__security_check_cookie@4" },
+        .{ "aarch64-windows-msvc", "__security_cookie", "__security_check_cookie" },
+        .{ "x86_64-windows-gnu", "__stack_chk_guard", "__stack_chk_fail" },
+        .{ "x86_64-openbsd", "__guard_local", "__stack_smash_handler" },
+        .{ "aarch64-macos-none", "___stack_chk_guard", "___stack_chk_fail" },
+    }) |t| for ([_][]const u8{ "-O0", "-O2" }) |level| {
+        var c: Case = try .init(t[0]);
+        defer c.deinit();
+        const off = try testCompile(&c, source, .c, &.{ level, "-S", "-fno-stack-protector" });
+        try testing.expect(std.mem.find(u8, off, t[1]) == null and std.mem.find(u8, off, t[2]) == null);
+        const strong = try testCompile(&c, source, .c, &.{ level, "-S", "-fstack-protector-strong" });
+        const basic = try testCompile(&c, source, .c, &.{ level, "-S", "-fstack-protector" });
+        const every = try testCompile(&c, source, .c, &.{ level, "-S", "-fstack-protector-all" });
+        // One call for each function that has the value.
+        try testing.expect(std.mem.find(u8, basic, t[1]) != null and std.mem.find(u8, basic, t[2]) != null);
+        try testing.expect(std.mem.count(u8, basic, t[2]) < std.mem.count(u8, strong, t[2]));
+        try testing.expect(std.mem.count(u8, strong, t[2]) < std.mem.count(u8, every, t[2]));
+        _ = try testCompile(&c, source, .c, &.{ level, "-c", "-fPIC", "-fstack-protector-strong" });
+    };
+}
+
+test "stack protector: the size that counts, and alloca" {
+    const source =
+        \\extern void fill(void *);
+        \\#if __SSP__ != 1
+        \\#error
+        \\#endif
+        \\int text(void) { char b[6]; fill(b); return b[3]; }
+        \\
+    ;
+    var c: Case = try .init("x86_64-linux-gnu");
+    defer c.deinit();
+    const no = try testCompile(&c, source, .c, &.{ "-S", "-fstack-protector" });
+    try testing.expect(std.mem.find(u8, no, "__stack_chk_fail") == null);
+    const yes = try testCompile(&c, source, .c, &.{ "-S", "-fstack-protector", "--param", "ssp-buffer-size=4" });
+    try testing.expect(std.mem.find(u8, yes, "__stack_chk_fail") != null);
+    inline for (.{ "x86_64-linux-gnu", "riscv64-linux-musl", "powerpc64le-linux-musl", "s390x-linux-musl" }) |triple| {
+        var d: Case = try .init(triple);
+        defer d.deinit();
+        const text = try testCompile(&d, "extern void fill(void *);\nvoid f(int n) { fill(__builtin_alloca(n)); }\n", .c, &.{ "-O2", "-S", "-fstack-protector" });
+        try testing.expect(std.mem.find(u8, text, "__stack_chk_fail") != null);
+    }
+}
 
 test "C to an object, for every format" {
     inline for (.{

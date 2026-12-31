@@ -50,6 +50,9 @@ pub const Options = struct {
     /// `inline` as before C99: a definition for all files unless it says `extern` too.
     gnu_inline: bool = false,
     tls_model: ?Attribute.Args.TlsModel = null,
+    /// protect.sig
+    protector: @import("protect.sig").Level = .none,
+    protector_buffer: u32 = 8,
 };
 
 /// What a processor of ARM's 32-bit kind has.
@@ -179,6 +182,8 @@ pub const Global = struct {
     labelled: bool = false,
     returns_twice: bool = false,
     naked: bool = false,
+    /// Never gets a stack protector.
+    unprotected: bool = false,
     interrupt: bool = false,
     visibility: ?Visibility = null,
     section: ?[]const u8 = null,
@@ -241,6 +246,8 @@ why: ?[]const u8 = null,
 /// LoongArch: two loads of one place stay in order.
 in_order: bool = false,
 o: Options,
+/// The stack protector, if there is to be one.
+protect: ?opt.protect.Source = null,
 
 out: std.Io.Writer.Allocating,
 globals: std.array_hash_map.String(*Global) = .empty,
@@ -648,6 +655,7 @@ fn addAttributes(m: *Module, g: *Global, node: Node.Index) Error!void {
             .noreturn => g.noreturn_ = true,
             .returns_twice => g.returns_twice = true,
             .naked => g.naked = true,
+            .no_stack_protector => g.unprotected = true,
             .interrupt, .interrupt_handler => {
                 if (m.arch == .m68k) return m.fail(g.tok, "functions that an interrupt calls are not supported on this processor", .{});
                 g.interrupt = true;

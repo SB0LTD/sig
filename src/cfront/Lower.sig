@@ -302,7 +302,14 @@ fn attempt(m: *Module, g: *Module.Global, insts: u32, full: bool) Error!void {
     }
     try l.finishGotos();
     try l.closeBlocks();
-    if (l.dynamic and machine.base(m.arch) != null) try l.endStacks();
+    const last = if (l.dynamic and machine.base(m.arch) != null) try l.endStacks() else none;
+    var canary: ir.Canary = undefined;
+    if (m.protect) |*x| if (!g.unprotected) {
+        canary = try x.canary(m);
+        canary.dynamic = l.dynamic;
+        canary.last = last;
+        f.canary = &canary;
+    };
 
     if (full) {
         const simd = m.wasm.simd;
@@ -319,6 +326,7 @@ fn attempt(m: *Module, g: *Module.Global, insts: u32, full: bool) Error!void {
         if (opt.cfg.tidy(&f)) try opt.cfg.analyze(&f, &s);
         try opt.mem2reg.run(&f, &s);
         _ = try opt.simplify.dce(&f, &s);
+        if (f.canary) |c| _ = try opt.protect.run(&f, &s, c);
     }
     switch (m.arch) {
         .x86_64 => try x86_64.write(&l, &s),
@@ -353,7 +361,7 @@ fn closeBlocks(l: *Lower) Error!void {
 }
 
 /// `alloca` moved the stack pointer: every return puts it back first.
-fn endStacks(l: *Lower) Error!void {
+fn endStacks(l: *Lower) Error!u32 {
     const sym = try l.m.blob(machine.endStack(l.m.arch));
     for (0..l.f.nb) |b| {
         const t = l.f.blocks[b].last;
@@ -362,6 +370,7 @@ fn endStacks(l: *Lower) Error!void {
         l.f.extra[info..][0..ir.Call.words].* = .{ 0, 0, none, none, 0, 0, 0, 0 };
         _ = try l.f.before(t, .{ .op = .call, .aux = sym, .info = info, .loc = l.f.insts[t].loc });
     }
+    return sym;
 }
 
 /// `setjmp` and its like return twice: found by name, as compilers do, or by attribute.
@@ -530,6 +539,25 @@ fn objectSlot(l: *Lower, size: u64, alignment: u32) Error!u32 {
     l.f.slots[s].log2_align = @intCast(std.math.log2_int(u32, alignment));
     return s;
 }
+/// For the stack protector: what of this type a program may run over the end of.
+fn marked(l: *Lower, slot: u32, qt: QualType) u32 {
+    if (l.m.protect) |*x| l.f.slots[slot].holds = holds(l.comp, x, qt);
+    return slot;
+}
+fn holds(comp: *const aro.Compilation, x: *const opt.protect.Source, qt: QualType) opt.protect.Holds {
+    return switch (qt.base(comp).type) {
+        .array => |a| x.array(qt.sizeofOrNull(comp) orelse 0, switch (a.elem.base(comp).type) {
+            .int => |i| i == .char or i == .schar or i == .uchar,
+            else => false,
+        }),
+        .@"struct", .@"union" => |r| {
+            var all: opt.protect.Holds = .value;
+            for (r.fields) |f| all = opt.protect.worse(all, holds(comp, x, f.qt));
+            return all;
+        },
+        else => .value,
+    };
+}
 pub fn slotRef(l: *Lower, slot: u32) Error!Ref {
     return .{ .p = try l.add(.{ .op = .slot, .ty = l.ptr, .aux = slot }) };
 }
@@ -537,7 +565,7 @@ pub fn temp(l: *Lower, size: u64, alignment: u32) Error!Ref {
     return l.slotRef(try l.newSlot(size, @max(8, alignment)));
 }
 pub fn tempFor(l: *Lower, qt: QualType) Error!Ref {
-    return l.temp(qt.sizeof(l.comp), @min(16, qt.alignof(l.comp)));
+    return l.slotRef(l.marked(try l.newSlot(qt.sizeof(l.comp), @max(8, @min(16, qt.alignof(l.comp)))), qt));
 }
 pub fn at(r: Ref, off: i64) Ref {
     return .{ .p = r.p, .off = r.off + off, .loose = r.loose };
@@ -1064,7 +1092,7 @@ fn parameters(l: *Lower, fn_ty: aro.Type.Func) Error!void {
             },
             .stack => .{ .caller = l.stackArguments(variadic) + @as(Loc, @bitCast(pass.parts[0].loc)).n + if (l.isBig()) cabi.State.inset(l.abi, t) else 0 },
             .parts => blk: {
-                const slot = try l.newSlot(@max(16, t.size + 7), @max(8, @min(128, qt.alignof(l.comp))));
+                const slot = l.marked(try l.newSlot(@max(16, t.size + 7), @max(8, @min(128, qt.alignof(l.comp)))), qt);
                 for (pass.slice()) |part| {
                     const x: Loc = @bitCast(part.loc);
                     if (x.kind == .stack and part.size > w) {
@@ -2627,7 +2655,7 @@ pub fn lval(l: *Lower, node: Node.Index) Error!LVal {
                 if (x.thread_local) return .{ .ref = .{ .p = try l.threadLocal(s.link, true, true, null, null) }, .qt = qt };
                 return .{ .ref = .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = s.sym }) }, .qt = qt };
             }
-            const slot = try l.objectSlot(qt.sizeof(l.comp), @max(@min(8, machine.stackAlign(l.m.arch)), qt.alignof(l.comp)));
+            const slot = l.marked(try l.objectSlot(qt.sizeof(l.comp), @max(@min(8, machine.stackAlign(l.m.arch)), qt.alignof(l.comp))), qt);
             try l.initialize(try l.slotRef(slot), qt, x.initializer);
             return .{ .ref = try l.slotRef(slot), .qt = qt };
         },
@@ -3745,7 +3773,7 @@ fn declareLocal(l: *Lower, node: Node.Index, x: Node.Variable) Error!Local {
     if (alignment > 128) return l.no(node, "local variables aligned to more than 128 bytes");
     if (l.m.arch == .avr and alignment > 1) return l.no(node, "local variables with an alignment on this processor");
     const good: u32 = if (size >= 8) @min(8, machine.stackAlign(l.m.arch)) else 1;
-    const s: Local = .{ .slot = try l.objectSlot(size, @max(good, alignment)) };
+    const s: Local = .{ .slot = l.marked(try l.objectSlot(size, @max(good, alignment)), qt) };
     try l.locals.put(l.arena, node, s);
     return s;
 }

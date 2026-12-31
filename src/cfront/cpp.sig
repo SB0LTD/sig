@@ -127,6 +127,7 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
     if (x.freestanding) try s.text.appendSlice(arena, "#undef __STDC_HOSTED__\n#define __STDC_HOSTED__ 0\n");
     if (x.o.optimize) try s.text.appendSlice(arena, "#define __OPTIMIZE__ 1\n");
     if (x.o.small) try s.text.appendSlice(arena, "#define __OPTIMIZE_SIZE__ 1\n");
+    if (x.o.protector.macro()) |k| try s.text.print(arena, "#define {s} {s}\n", .{ k[0], k[1] });
     try processor(job, x, &s);
     const args = job.args;
     var i: usize = 0;
@@ -634,6 +635,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
     if (s.o.exceptions) c.o.unwind_tables = true;
     // Nothing unwinds there but the engine.
     if (machine.isWasm(c.arch)) c.o.unwind_tables = false;
+    @import("protect.sig").set(&c, t) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else job.fail("-fstack-protector is not supported for this target", .{});
     var b: Backend = .{ .c = &c, .lines = &lines, .ehabi = if (!machine.isArm32(c.arch)) .none else if (s.o.exceptions or o.unwind_asked) .tables else .ends };
     const cpu: ?cxx.cpu.Cpu = if (c.arch == .x86_64 or c.arch == .aarch64) null else facts: {
         const k = machine.clobbers(c.arch, c.abi);
@@ -678,6 +680,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
         .features = c.features,
         .lse = c.lse,
         .cpu = if (cpu) |*k| k else null,
+        .protect = c.protect,
         .out = &c.out.writer,
         .mem = mem,
         .path = in.source,
