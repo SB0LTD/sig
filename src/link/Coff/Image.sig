@@ -88,14 +88,22 @@ pub fn loadInput(image: *Image, comp: *Compilation, input: link.Input) link.Erro
 /// The library itself, instead of its import library.
 fn addLibrary(image: *Image, comp: *Compilation, path: Path, bytes: []const u8) link.Error!void {
     const arena = image.arena_state.allocator();
-    const machine = machineOf(comp).?;
-    const library = dll.read(arena, bytes) catch |err| switch (err) {
+    addLibraryHints(arena, &image.import_hints, machineOf(comp).?, bytes) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
         error.InvalidLibrary => return comp.link_diags.failParse(path, "damaged dynamic library", .{}),
+        error.OtherMachine => return comp.link_diags.failParse(path, "the dynamic library is for another processor", .{}),
     };
-    if (library.machine != @backingInt(machine))
-        return comp.link_diags.failParse(path, "the dynamic library is for another processor", .{});
-    for (library.exports) |e| try image.import_hints.append(arena, .{
+}
+
+pub fn addLibraryHints(
+    arena: Allocator,
+    hints: *std.ArrayList(Linker.ImportHint),
+    machine: Linker.Machine,
+    bytes: []const u8,
+) error{ OutOfMemory, InvalidLibrary, OtherMachine }!void {
+    const library = try dll.read(arena, bytes);
+    if (library.machine != @backingInt(machine)) return error.OtherMachine;
+    for (library.exports) |e| try hints.append(arena, .{
         .symbol = if (machine == .x86) try arena.print("_{s}", .{e.name}) else e.name,
         .name = e.name,
         .library = library.name,
@@ -449,30 +457,56 @@ fn readDefinitions(
         error.OutOfMemory, error.Canceled => |e| return e,
         else => |e| return diags.fail("unable to read '{s}': {t}", .{ path, e }),
     };
-    var problem: def.Diagnostics = undefined;
-    const machine = comp.root_mod.resolved_target.result.toCoffMachine();
-    // The memory is that of `arena`.
-    const module = def.parse(arena, source, machine, .mingw, &problem) catch |err| switch (err) {
+    var problem: []const u8 = "";
+    const found = applyDefinitions(arena, source, link_options, .{
+        .image_base = options.image_base != null,
+        .stack = options.stack_size != null,
+        .version = comp.version != null,
+    }, &problem) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
-        error.ParseError => {
+        error.ParseError => return diags.fail("{s}: {s}", .{ path, problem }),
+    };
+    try image.exports.appendSlice(arena, found);
+}
+
+/// What the command line says is more important than what the file says.
+pub const Given = struct { image_base: bool, stack: bool, version: bool };
+
+/// Changes `o` to what a module definition file says, and returns its exports. `problem` gets the
+/// text for `error.ParseError`. `arena` keeps everything.
+pub fn applyDefinitions(
+    arena: Allocator,
+    source: [:0]const u8,
+    o: *Linker.Options,
+    given: Given,
+    problem: *[]const u8,
+) error{ OutOfMemory, ParseError }![]const Linker.Export {
+    var diagnostics: def.Diagnostics = undefined;
+    const machine: std.coff.IMAGE.FILE.MACHINE = @fromBackingInt(@backingInt(o.machine));
+    // The memory is that of `arena`.
+    const module = def.parse(arena, source, machine, .mingw, &diagnostics) catch |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+        error.ParseError => |e| {
             var text: Io.Writer.Allocating = .init(arena);
-            problem.writeMsg(&text.writer, source) catch return error.OutOfMemory;
-            return diags.fail("{s}: {s}", .{ path, text.written() });
+            diagnostics.writeMsg(&text.writer, source) catch return error.OutOfMemory;
+            problem.* = text.written();
+            return e;
         },
     };
-    if (module.name) |name| link_options.name = name;
-    if (options.image_base == null and module.base_address != 0) link_options.image_base = module.base_address;
-    if (options.stack_size == null) if (module.stack_reserve) |size| {
-        link_options.stack_reserve = size;
+    if (module.name) |name| o.name = name;
+    if (!given.image_base and module.base_address != 0) o.image_base = module.base_address;
+    if (!given.stack) if (module.stack_reserve) |size| {
+        o.stack_reserve = size;
     };
-    if (module.stack_commit) |size| link_options.stack_commit = size;
-    if (module.heap_reserve) |size| link_options.heap_reserve = size;
-    if (module.heap_commit) |size| link_options.heap_commit = size;
-    if (comp.version == null) if (module.version) |version| {
-        link_options.version_major = version.major;
-        link_options.version_minor = version.minor;
+    if (module.stack_commit) |size| o.stack_commit = size;
+    if (module.heap_reserve) |size| o.heap_reserve = size;
+    if (module.heap_commit) |size| o.heap_commit = size;
+    if (!given.version) if (module.version) |version| {
+        o.version_major = version.major;
+        o.version_minor = version.minor;
     };
-    for (module.exports.items) |e| {
+    const found = try arena.alloc(Linker.Export, module.exports.items.len);
+    for (module.exports.items, found) |e, *entry| {
         const symbol = e.name;
         const name = e.export_as orelse plain: {
             const decorated = e.ext_name orelse break :plain if (machine == .I386)
@@ -482,7 +516,7 @@ fn readDefinitions(
             break :plain if (machine == .I386) std.mem.cutPrefix(u8, decorated, "_") orelse decorated else decorated;
         };
         const is_forward = e.ext_name != null and Linker.Export.isForward(name, symbol);
-        try image.exports.append(arena, .{
+        entry.* = .{
             .name = name,
             .symbol = symbol,
             .forward = if (is_forward) symbol else null,
@@ -492,8 +526,9 @@ fn readDefinitions(
             .constant = e.type == .CONST,
             .private = e.private,
             .import_name = e.import_name,
-        });
+        };
     }
+    return found;
 }
 
 /// The import library for what `linker` exports, for programs that use `name`.
