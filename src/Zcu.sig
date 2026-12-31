@@ -474,6 +474,7 @@ pub const StdLangDecl = enum {
     AddressSpace,
     CallingConvention,
     returnError,
+    emulatedTls,
     StackTrace,
     SourceLocation,
     CallModifier,
@@ -554,7 +555,7 @@ pub const StdLangDecl = enum {
     /// Determines what kind of validation will be done to the decl's value.
     pub fn kind(decl: StdLangDecl) enum { type, func, string } {
         return switch (decl) {
-            .returnError => .func,
+            .returnError, .emulatedTls => .func,
 
             .StackTrace,
             .CallingConvention,

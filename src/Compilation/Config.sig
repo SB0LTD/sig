@@ -26,6 +26,8 @@ any_unwind_tables: bool,
 /// also take into account the default setting, making this value true if and
 /// only if any Module has single_threaded set to false.
 any_non_single_threaded: bool,
+/// Sema calls `__emutls_get_address` for thread-local variables; see `hasTls`.
+emulated_tls: bool,
 /// This is true if and only if any Module has error_tracing set to true.
 /// Function types and function calling convention depend on this global value,
 /// however, other kinds of error tracing are omitted depending on the
@@ -183,6 +185,12 @@ pub const ResolveError = error{
     LinkerLacksTargetSupport,
     RawOutputLacksTargetSupport,
 };
+
+/// Whether thread-local variables are something that code generators and linkers know. Otherwise
+/// they are ordinary ones: there is one thread, or they only say what each thread starts with.
+pub fn hasTls(config: *const Config) bool {
+    return config.any_non_single_threaded and !config.emulated_tls;
+}
 
 pub fn resolve(options: Options) ResolveError!Config {
     const target = &options.resolved_target.result;
@@ -686,6 +694,7 @@ pub fn resolve(options: Options) ResolveError!Config {
         .any_unwind_tables = options.any_unwind_tables,
         .any_c_source_files = options.any_c_source_files,
         .any_non_single_threaded = options.any_non_single_threaded,
+        .emulated_tls = target_util.useEmulatedTls(target) and backend != .stage2_llvm and backend != .stage2_c,
         .any_error_tracing = any_error_tracing,
         .any_sanitize_thread = options.any_sanitize_thread,
         .any_sanitize_c = options.any_sanitize_c,

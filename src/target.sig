@@ -972,11 +972,10 @@ pub fn supportsTailCall(target: *const std.Target, backend: std.lang.CompilerBac
 }
 
 pub fn supportsThreads(target: *const std.Target, backend: std.lang.CompilerBackend) bool {
-    // Nobody sets up thread-local variables of the usual kind there, and only LLVM and C compilers
-    // call the functions that stand for them.
-    if (useEmulatedTls(target)) switch (backend) {
-        .stage2_llvm, .stage2_c => {},
-        else => return false,
+    // Sema calls a function for the address then, so no backend sees such variables.
+    if (useEmulatedTls(target)) return switch (backend) {
+        .stage2_bpf, .stage2_avr => false,
+        else => true,
     };
     return switch (backend) {
         // See `hasLocalExecTls` and `hasTlsDescriptor` there.

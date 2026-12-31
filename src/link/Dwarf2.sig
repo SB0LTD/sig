@@ -2949,7 +2949,9 @@ fn updateGlobalInner(
         .@"export" => nav.name,
     }.toSlice(ip));
     const addr: Loc = .{ .addr_sym = .{ .si = si } };
-    const loc: Loc = if (nav_threadlocal) switch (arch) {
+    const emulated_tls = zcu.comp.config.any_non_single_threaded and zcu.comp.config.emulated_tls;
+    // A function finds it, which no debugger calls.
+    const loc: Loc = if (nav_threadlocal and emulated_tls) .empty else if (nav_threadlocal) switch (arch) {
         .x86_64, .x86, .m68k, .s390x, .sparc64, .sparc, .powerpc, .powerpcle, .powerpc64, .powerpc64le,
         .mips, .mipsel, .mipsf32, .mipsf32el, .mipsf64, .mipsf64el,
         .mipsf64n8, .mipsf64n8el, .mipsn8, .mipsn8el, .mipsr6, .mipsr6el,

@@ -360,11 +360,13 @@ pub const Flags = struct {
 pub fn compile(job: *Job) Error!void {
     var x: Flags = .{ .cpu = job.target.cpu };
     x.o.strict_align = strict(&x.cpu);
+    x.o.emulated_tls = @import("../target.sig").useEmulatedTls(job.target);
     // There they would take memory of the program, and nobody unwinds it.
     if (x.cpu.arch == .avr) x.o.unwind_tables = false;
     try flags(job, &x);
     if (x.cpu.arch.isWasm()) x.o.unwind_tables = false;
     if (x.version) return writeOut(job, null, "Sig C compiler (Aro " ++ aro.version_str ++ ")\n");
+    if (x.o.emulated_tls and job.target.ofmt != .elf) return job.fail("-femulated-tls is for ELF files only", .{});
     if (missing(job.target)) |what| return job.fail("C for this target needs Clang: {s}", .{what});
     if (job.language == .cpp) {
         return @import("cpp.sig").compile(job, &x);
@@ -417,7 +419,7 @@ const without_effect = [_][]const u8{
     "char8_t",       "coroutines",      "gnu-keywords",  "gnu-inline-asm", "asm",         "integrated-",  "verbose-asm", "temp-file",
     "reorder-",      "align-",          "gcse",          "ipa-",          "code-hoisting", "schedule-",   "cse-",        "caller-saves",
     "peephole",      "ivopts",          "web",           "split-",        "move-",        "partial-",     "prefetch-",   "crossjumping",
-    "use-line-directives", "use-init-array", "force-", "emulated-tls", "double-square-bracket-attributes", "experimental-", "clang-abi-compat=",
+    "use-line-directives", "use-init-array", "force-", "double-square-bracket-attributes", "experimental-", "clang-abi-compat=",
     "visibility-",   "xray-",           "profile-",      "coverage-",     "test-coverage", "leading-underscore", "record-", "stack-usage", "stack-size-section",
     "trigraphs",     "std",             "max-",          "single-precision-constant", "excess-precision=", "unit-at-a-time", "toplevel-reorder", "openmp",
     "cf-protection=none", "ffp-", "objc-", "pascal-strings", "constant-cfstrings", "minimize-whitespace", "keep-system-includes", "memory-profile",
@@ -587,6 +589,8 @@ fn codeFlag(job: *Job, x: *Flags, arg: []const u8) Error!void {
         o.builtins = false;
     } else if (eql(u8, base, "gnu89-inline")) {
         o.gnu_inline = on;
+    } else if (eql(u8, base, "emulated-tls")) {
+        o.emulated_tls = on;
     } else if (cut(u8, base, "tls-model=")) |model| {
         o.tls_model = std.meta.stringToEnum(aro.Attribute.Args.TlsModel, model) orelse return job.fail("unknown model in '{s}'", .{arg});
     } else if (cut(u8, base, "sanitize=")) |list| {
@@ -1504,6 +1508,26 @@ test "z/Architecture and SPARC: calls, addresses, long floats, results in pieces
             if (t[3][1] == '_') try testing.expect(std.mem.find(u8, text, t[3]) != null) else try testing.expect(std.mem.find(u8, text, "_Qp_mul") != null);
             _ = try testCompile(&c, source, .c, &.{ level, "-c", "-fPIC" });
             _ = try testCompile(&c, source, .c, &.{ level, "-c" });
+        }
+    }
+}
+
+test "C: thread-local variables where a function finds them" {
+    const source =
+        \\_Thread_local int mine = 5;
+        \\static _Thread_local char zeros[20];
+        \\extern _Thread_local int theirs;
+        \\int *place(void) { static _Thread_local long own = 7; own++; mine++; zeros[own]++; return &theirs; }
+        \\
+    ;
+    inline for (.{ "x86_64-openbsd-none", "aarch64-openbsd-none", "arm-linux-androideabi", "aarch64-linux-ohos" }) |triple| {
+        for ([_][]const u8{ "-O0", "-O2" }) |level| {
+            var c: Case = try .init(triple);
+            defer c.deinit();
+            const text = try testCompile(&c, source, .c, &.{ level, "-S", "-fPIC", "-femulated-tls" });
+            for ([_][]const u8{ "__emutls_get_address", "__emutls_v.mine:", "__emutls_t.mine:", "__emutls_v.zeros:", "__emutls_v.theirs" }) |x| try testing.expect(std.mem.find(u8, text, x) != null);
+            for ([_][]const u8{ "__emutls_t.zeros", "__emutls_v.theirs:", "tls_object" }) |x| try testing.expect(std.mem.find(u8, text, x) == null);
+            _ = try testCompile(&c, source, .c, &.{ level, "-c", "-fPIC", "-femulated-tls" });
         }
     }
 }

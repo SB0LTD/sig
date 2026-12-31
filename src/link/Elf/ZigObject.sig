@@ -1111,7 +1111,7 @@ pub fn getOrCreateMetadataForNav(self: *ZigObject, zcu: *Zcu, nav_index: InternP
     if (!gop.found_existing) {
         const symbol_index = try self.newSymbolWithAtom(gpa, 0);
         const sym = self.symbol(symbol_index);
-        if (ip.getNav(nav_index).resolved.?.@"threadlocal" and zcu.comp.config.any_non_single_threaded) {
+        if (ip.getNav(nav_index).resolved.?.@"threadlocal" and zcu.comp.config.hasTls()) {
             sym.flags.is_tls = true;
         }
         gop.value_ptr.* = .{ .symbol_index = symbol_index };
@@ -1262,7 +1262,7 @@ fn getNavShdrIndex(
         return osec;
     }
     const has_relocs = self.symbol(sym_index).atom(elf_file).?.relocs(elf_file).len > 0;
-    if (nav.resolved.?.@"threadlocal" and elf_file.base.comp.config.any_non_single_threaded) {
+    if (nav.resolved.?.@"threadlocal" and elf_file.base.comp.config.hasTls()) {
         const is_bss = !has_relocs and for (code) |byte| {
             if (byte != 0) break false;
         } else true;
@@ -1651,12 +1651,14 @@ pub fn updateNav(
     switch (ip.indexToKey(nav.resolved.?.value)) {
         else => {},
         .@"extern" => |@"extern"| {
+            // The program refers to another symbol instead, see `Sema.emulatedTls`.
+            if (nav.resolved.?.@"threadlocal" and zcu.comp.config.any_non_single_threaded and zcu.comp.config.emulated_tls) return;
             const sym_index = try self.getGlobalSymbol(
                 elf_file,
                 nav.name.toSlice(ip),
                 @"extern".lib_name.toSlice(ip),
             );
-            if (nav.resolved.?.@"threadlocal" and elf_file.base.comp.config.any_non_single_threaded) {
+            if (nav.resolved.?.@"threadlocal" and elf_file.base.comp.config.hasTls()) {
                 self.symbol(sym_index).flags.is_tls = true;
             }
             if (self.dwarf) |*dwarf| {

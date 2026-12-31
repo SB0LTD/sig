@@ -5705,6 +5705,17 @@ pub fn analyzeExportSelfNav(
         else => orig_nav,
     };
 
+    if (ip.getNav(export_nav).resolved.?.@"threadlocal" and zcu.comp.config.any_non_single_threaded and zcu.comp.config.emulated_tls) {
+        // What other files refer to.
+        const about = try sema.emulatedTls(block, src, export_nav);
+        try sema.exports.append(gpa, .{
+            .opts = .{ .name = try ip.getOrPutStringFmt(gpa, zcu.comp.io, pt.tid, "__emutls_v.{s}", .{name.toSlice(ip)}, .no_embedded_nulls) },
+            .src = src,
+            .exported = .{ .nav = ip.indexToKey(about.toIntern()).ptr.base_addr.nav },
+        });
+        return;
+    }
+
     try sema.exports.append(gpa, .{
         .opts = .{ .name = name },
         .src = src,
@@ -31466,6 +31477,12 @@ fn analyzeNavRefInner(sema: *Sema, block: *Block, src: LazySrcLoc, orig_nav_inde
         },
     });
 
+    if (nav_resolved.@"threadlocal" and zcu.comp.config.any_non_single_threaded and zcu.comp.config.emulated_tls and
+        !block.isComptime() and !block.is_typeof)
+    {
+        return sema.emulatedTlsRef(block, src, nav_index, ptr_ty);
+    }
+
     if (is_runtime) {
         // This pointer is runtime-known; we need to emit an AIR instruction to create it.
         return block.addInst(.{
@@ -31486,6 +31503,104 @@ fn analyzeNavRefInner(sema: *Sema, block: *Block, src: LazySrcLoc, orig_nav_inde
         .base_addr = .{ .nav = nav_index },
         .byte_offset = 0,
     } })));
+}
+
+/// The address of thread-local variable `nav_index` on a system where a function of compiler-rt finds
+/// it. `ptr_ty` is the type of the result.
+fn emulatedTlsRef(sema: *Sema, block: *Block, src: LazySrcLoc, nav_index: InternPool.Nav.Index, ptr_ty: Type) CompileError!Air.Inst.Ref {
+    const pt = sema.pt;
+    const zcu = pt.zcu;
+    const gpa = zcu.gpa;
+    const ip = &zcu.intern_pool;
+
+    const any_ptr_ty = try pt.singleMutPtrType(.anyopaque);
+    const about = try pt.getCoerced(try sema.emulatedTls(block, src, nav_index), any_ptr_ty);
+    const cc = zcu.getTarget().cCallingConvention() orelse
+        return sema.fail(block, src, "thread-local variables need a calling convention of C", .{});
+    const fn_ty = try pt.funcType(.{
+        .param_types = &.{any_ptr_ty.toIntern()},
+        .return_type = any_ptr_ty.toIntern(),
+        .cc = cc,
+    });
+    const func = try pt.getExtern(.{
+        .name = try ip.getOrPutString(gpa, zcu.comp.io, pt.tid, "__emutls_get_address", .no_embedded_nulls),
+        .ty = fn_ty.toIntern(),
+        .lib_name = .none,
+        .is_const = true,
+        .is_threadlocal = false,
+        .linkage = .strong,
+        .visibility = .default,
+        .is_dll_import = false,
+        .relocation = .any,
+        .decoration = null,
+        .alignment = .none,
+        .@"addrspace" = target_util.defaultAddressSpace(zcu.getTarget(), .function),
+        // This is just for source locations.
+        .zir_index = ip.getNav(zcu.funcInfo(try sema.getStdLangValue(src, .emulatedTls)).owner_nav).srcInst(ip),
+        .owner_nav = undefined, // ignored by `getExtern`
+        .source = .builtin,
+    });
+    try sema.air_extra.ensureUnusedCapacity(gpa, @typeInfo(Air.Call).@"struct".field_names.len + 1);
+    const call = try block.addInst(.{
+        .tag = .call,
+        .data = .{ .pl_op = .{
+            .operand = Air.internedToRef(func),
+            .payload = sema.addExtraAssumeCapacity(Air.Call{ .args_len = 1 }),
+        } },
+    });
+    sema.appendRefsAssumeCapacity(&.{Air.internedToRef(about.toIntern())});
+    return block.addTyOp(.ptr_cast, ptr_ty, call);
+}
+
+/// The address of what `__emutls_get_address` wants to know about thread-local variable `nav_index`:
+/// `std.lang.emulatedTls`, or of a variable of another object file the symbol that C uses too.
+fn emulatedTls(sema: *Sema, block: *Block, src: LazySrcLoc, nav_index: InternPool.Nav.Index) CompileError!Value {
+    const pt = sema.pt;
+    const zcu = pt.zcu;
+    const ip = &zcu.intern_pool;
+    const nav = ip.getNav(nav_index);
+    const resolved = nav.resolved.?;
+    if (resolved.is_extern_decl) {
+        // Four words, all of which belong to that file.
+        const about_ty = try pt.arrayType(.{ .len = 4, .child = .usize_type });
+        var key = ip.indexToKey(resolved.value).@"extern";
+        key.name = try ip.getOrPutStringFmt(zcu.gpa, zcu.comp.io, pt.tid, "__emutls_v.{s}", .{key.name.toSlice(ip)}, .no_embedded_nulls);
+        key.ty = about_ty.toIntern();
+        key.is_const = false;
+        key.is_threadlocal = false;
+        key.alignment = .none;
+        key.owner_nav = undefined; // ignored by `getExtern`
+        const about = try pt.getExtern(key);
+        return .fromInterned(try pt.intern(.{ .ptr = .{
+            .ty = (try pt.singleMutPtrType(about_ty)).toIntern(),
+            .base_addr = .{ .nav = ip.indexToKey(about).@"extern".owner_nav },
+            .byte_offset = 0,
+        } }));
+    }
+    const ty: Type = .fromInterned(resolved.type);
+    const first = try pt.intern(.{ .ptr = .{
+        .ty = (try pt.singleConstPtrType(.anyopaque)).toIntern(),
+        .base_addr = .{ .nav = nav_index },
+        .byte_offset = 0,
+    } });
+    const builtin_fn = Air.internedToRef(try sema.getStdLangValue(src, .emulatedTls));
+    const result = try sema.analyzeCall(
+        block,
+        builtin_fn,
+        sema.typeOf(builtin_fn),
+        src,
+        src,
+        .compile_time,
+        false,
+        .{ .resolved = .{ .src = src, .args = &.{
+            Air.internedToRef(first),
+            Air.internedToRef((try pt.intValue(.usize, ty.abiSize(zcu))).toIntern()),
+            Air.internedToRef((try pt.intValue(.usize, zcu.navAlignment(nav_index).toByteUnits().?)).toIntern()),
+        } } },
+        null,
+        .call,
+    );
+    return sema.resolveValue(result).?;
 }
 
 fn maybeQueueFuncBodyAnalysis(sema: *Sema, block: *Block, src: LazySrcLoc, nav_index: InternPool.Nav.Index) !void {
@@ -35718,6 +35833,13 @@ fn getExpectedBuiltinFnType(sema: *Sema, decl: Zcu.StdLangDecl) CompileError!Typ
             .param_types = &.{},
             .return_type = .void_type,
             .is_noinline = true,
+        }),
+
+        // `fn (comptime *const anyopaque, comptime usize, comptime usize) *anyopaque`
+        .emulatedTls => try pt.funcType(.{
+            .param_types = &.{ (try pt.singleConstPtrType(.anyopaque)).toIntern(), .usize_type, .usize_type },
+            .comptime_bits = 0b111,
+            .return_type = (try pt.singleMutPtrType(.anyopaque)).toIntern(),
         }),
 
         // `fn ([]const u8, ?usize) noreturn`

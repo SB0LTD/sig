@@ -9740,8 +9740,7 @@ fn verneedSlice(elf: *const Elf) []VerneedEntry {
 
 fn navType(elf: *const Elf, nav_resolved: InternPool.Nav.Resolved) std.elf.STT {
     const comp = elf.base.comp;
-    const any_non_single_threaded = comp.config.any_non_single_threaded;
-    return if (any_non_single_threaded and nav_resolved.@"threadlocal")
+    return if (comp.config.hasTls() and nav_resolved.@"threadlocal")
         .TLS
     else if (comp.zcu.?.intern_pool.isFunctionType(nav_resolved.type))
         .FUNC
@@ -9951,7 +9950,7 @@ fn navMapIndex(elf: *Elf, zcu: *Zcu, nav_index: InternPool.Nav.Index) Error!Node
                         .ALLOC = true,
                         .EXECINSTR = is_code,
                         .WRITE = !nav.resolved.?.@"const",
-                        .TLS = elf.base.comp.config.any_non_single_threaded and
+                        .TLS = elf.base.comp.config.hasTls() and
                             nav.resolved.?.@"threadlocal",
                     },
                     .entsize = 0,
@@ -9997,7 +9996,7 @@ fn navMapIndex(elf: *Elf, zcu: *Zcu, nav_index: InternPool.Nav.Index) Error!Node
                 error.UnsupportedNobitsSection,
                 => return elf.base.comp.link_diags.fail("the section {q} holds something else than constants", .{name}),
             };
-            if (elf.base.comp.config.any_non_single_threaded and nav.resolved.?.@"threadlocal") {
+            if (elf.base.comp.config.hasTls() and nav.resolved.?.@"threadlocal") {
                 break :section elf.shndx.tdata;
             } else if (!nav.resolved.?.@"const") {
                 break :section .data;
