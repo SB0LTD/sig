@@ -320,4 +320,19 @@ test "values of 64 bits, in two registers of 32 (MIPS)" {
         : [in] "r" (x),
     );
     try expectEqual(@as(u32, if (builtin.target.cpu.arch == .mips) 0x1122_3344 else 0x5566_7788), first);
+
+test "an input that is where the output is" {
+    if (builtin.sig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn same(comptime T: type, x: T) T {
+            return asm (""
+                : [ret] "=r" (-> T),
+                : [x] "0" (x),
+            );
+        }
+    };
+    try expect(S.same(u8, 200) == 200);
+    try expect(S.same(u32, 0x8765_4321) == 0x8765_4321);
+    try expect(S.same(usize, 77) == 77);
 }
