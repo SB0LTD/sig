@@ -291,6 +291,8 @@ const Reader = struct {
                 .regparm2 => .regparm2,
                 .regparm3 => .regparm3,
                 .aapcs => .arm_aapcs,
+                // For who calls them they are like others: they only keep more registers.
+                .vector_pcs, .sve_pcs => .default,
             },
         } }, ty);
     }
