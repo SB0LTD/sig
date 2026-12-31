@@ -3143,6 +3143,48 @@ test "C with arm_neon.h and arm_fp16.h: every function, and programs" {
     }
 }
 
+test "C with arm_sve.h: every function, and programs" {
+    for ([_]struct { []const u8, []const u8, usize }{ .{ "aarch64-linux-gnu", "-O0", 1 }, .{ "aarch64-linux-gnu", "-O2", 1 }, .{ "aarch64-macos-none", "-O2", 8 } }) |x| {
+        for ([_]struct { []const u8, usize }{ .{ "arm_sve.h", 7728 }, .{ "arm_neon_sve_bridge.h", 36 } }) |h| {
+            var c: Case = try .init(x[0]);
+            defer c.deinit();
+            const arena = c.arena.allocator();
+            const text = try Io.Dir.cwd().readFileAlloc(testing.io, try std.fmt.allocPrint(arena, "lib/include/{s}", .{h[0]}), arena, .unlimited);
+            const made = try recipes_test.callsScalable(arena, h[0], text, 0, x[2]);
+            try testing.expectEqual(h[1] / x[2], made.count);
+            _ = try testCompile(&c, made.source, .c, &.{ x[1], "-c" });
+        }
+        var c: Case = try .init(x[0]);
+        defer c.deinit();
+        _ = try testCompile(&c, recipes_test.program_sve, .c, &.{ x[1], "-c" });
+        _ = try testCompile(&c, recipes_test.program_sized, .c, &.{ x[1], "-c", "-msve-vector-bits=512" });
+    }
+}
+
+test "C with arm_sve.h: what is wrong is said, and the processor's macros" {
+    for (recipes_test.wrong_sve) |x| {
+        var c: Case = try .init("aarch64-linux-gnu");
+        defer c.deinit();
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.c", .data = x[0] });
+        const in = try std.fmt.allocPrint(c.arena.allocator(), ".sig-cache/tmp/{s}/a.c", .{&tmp.sub_path});
+        var j = c.job(.c, &.{ in, "-c", "-o", "never" });
+        try testing.expectError(error.Failed, compile(&j));
+        for (j.messages.items) |m| {
+            if (std.mem.find(u8, m.text, x[1]) != null) break;
+        } else return error.WrongMessage;
+    }
+    var c: Case = try .init("aarch64-linux-gnu");
+    defer c.deinit();
+    _ = try testCompile(&c, "#ifdef __ARM_FEATURE_SVE\n#error \"no\"\n#endif\nint f(void) { return 1; }\n", .c, &.{"-c"});
+    var d: Case = try .init("aarch64-linux-gnu");
+    defer d.deinit();
+    d.target.cpu.features.addFeature(@backingInt(std.Target.aarch64.Feature.sve2));
+    d.target.cpu.features.populateDependencies(d.target.cpu.arch.allFeaturesList());
+    _ = try testCompile(&d, "#if !__ARM_FEATURE_SVE || !__ARM_FEATURE_SVE2 || defined __ARM_FEATURE_SVE2p1\n#error \"no\"\n#endif\nint f(void) { return 1; }\n", .c, &.{"-c"});
+}
+
 /// NEON as processors with ARMv7 have it, or with ARMv8.
 fn addNeon(target: *std.Target, v8: bool) void {
     for ([_]std.Target.arm.Feature{ .neon, .vfp4 }) |f| target.cpu.features.addFeature(@backingInt(f));
@@ -3218,9 +3260,7 @@ test "C with arm_neon.h and wasm_simd128.h: what is wrong is said" {
 
 test "C: headers of vectors that are not done say so, and no macro promises them" {
     inline for (.{
-        .{ "aarch64-linux-gnu", "arm_sve.h", "not supported yet", "__ARM_FEATURE_SVE" },
         .{ "aarch64-linux-gnu", "arm_sme.h", "not supported yet", "__ARM_FEATURE_SME" },
-        .{ "aarch64-linux-gnu", "arm_neon_sve_bridge.h", "not supported yet", "__ARM_FEATURE_SVE2" },
         .{ "riscv64-linux-musl", "riscv_vector.h", "not supported yet", "__riscv_v_intrinsic" },
         .{ "loongarch64-linux-musl", "lsxintrin.h", "not supported yet", "__loongarch_sx" },
         .{ "loongarch64-linux-musl", "lasxintrin.h", "not supported yet", "__loongarch_asx" },
