@@ -8,7 +8,7 @@ pub fn note(m: *Module) Module.Error!void {
     const b = m.o.branches;
     if (m.format != .elf) return;
     const x86 = machine.isX86(m.arch);
-    const what = @as(u32, @intFromBool(b.landing)) | (if (x86) @as(u32, @intFromBool(b.shadow)) << 1 else @as(u32, @intFromBool(b.sign != .none)) << 1);
+    const what = b.property();
     if (what == 0) return;
     const wide = machine.word(m.arch) == 8;
     // Sizes of the name and of what follows it, NT_GNU_PROPERTY_TYPE_0, "GNU"; then the property.

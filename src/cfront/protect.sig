@@ -61,9 +61,8 @@ pub fn set(m: *Module, target: *const std.Target) Module.Error!void {
         .gp_clobber = c.gp,
         .sse_clobber = c.sse,
     };
-    if (x.argument == .value and m.arch == .x86) {
-        // The only one that takes its argument in ecx.
-        x.fail.link = "@__security_check_cookie@4";
+    if (canary.fastFailure(target)) |name| {
+        x.fail.link = name;
         x.loc = Loc.gp(1);
     } else {
         var s: cabi.State = if (m.arch == .loongarch64) .loongarch(m.abi) else .init(m.abi, false);

@@ -406,6 +406,7 @@ pub fn supportsStackProtector(target: *const std.Target, backend: std.lang.Compi
             else => false,
         },
         .stage2_riscv64, .stage2_loongarch, .stage2_arm => !lacksOptimizer(target, backend, .panic_fn) and switch (target.os.tag) {
+            // There is no Android for RV32: nothing says where the value would be.
             .linux => !(target.cpu.arch == .riscv32 and target.abi.isAndroid()),
             .freebsd, .netbsd, .openbsd => true,
             else => false,
@@ -415,11 +416,10 @@ pub fn supportsStackProtector(target: *const std.Target, backend: std.lang.Compi
             else => false,
         },
         .stage2_x86 => switch (target.os.tag) {
-            .linux, .freebsd, .netbsd, .openbsd => true,
-            // Microsoft's check takes the value in ecx and has a name of its own.
-            .windows => target.abi != .msvc,
+            .linux, .freebsd, .netbsd, .openbsd, .windows => true,
             else => false,
         },
+        // Also WebAssembly, whose return addresses are where no program can write.
         else => false,
     };
 }
