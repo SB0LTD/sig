@@ -50,6 +50,8 @@ pub const Options = struct {
     /// `inline` as before C99: a definition for all files unless it says `extern` too.
     gnu_inline: bool = false,
     tls_model: ?Attribute.Args.TlsModel = null,
+    /// No register for floats or vectors may be used: kernels.
+    general_only: bool = false,
 };
 
 /// What a processor of ARM's 32-bit kind has.

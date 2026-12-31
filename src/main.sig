@@ -379,7 +379,7 @@ fn mainArgs(
         },
         .clang, .@"-cc1", .@"-cc1as" => {
             dev.check(.clang_command);
-            return process.exit(try clangMain(arena, args));
+            return process.exit(try clangOrQueries(arena, io, environ_map, args));
         },
         .@"ld.lld", .@"lld-link", .@"wasm-ld" => {
             dev.check(.lld_linker);
@@ -2093,6 +2093,8 @@ fn buildOutputType(
                 assembly,
                 preprocessor,
                 version,
+                /// -fsyntax-only
+                check,
             };
             var c_out_mode: ?COutMode = null;
             var out_path: ?[]const u8 = null;
@@ -2118,8 +2120,13 @@ fn buildOutputType(
                             out_path = it.only_arg;
                         }
                     },
-                    .c, .r => c_out_mode = .object, // -c or -r
-                    .asm_only => c_out_mode = .assembly, // -S
+                    // -c or -r, -S; -fsyntax-only is stronger.
+                    .c, .r => if (c_out_mode != .check) {
+                        c_out_mode = .object;
+                    },
+                    .asm_only => if (c_out_mode != .check) {
+                        c_out_mode = .assembly;
+                    },
                     .preprocess_only => c_out_mode = .preprocessor, // -E
                     .version => {
                         c_out_mode = .version; // --version
@@ -2143,9 +2150,21 @@ fn buildOutputType(
                             .search_strategy = lib_search_strategy,
                             .allow_so_scripts = allow_so_scripts,
                         })) continue;
+                        if (mem.eql(u8, it.other_args[0], "-fsyntax-only")) {
+                            c_out_mode = .check;
+                            disable_c_depfile = true;
+                        }
                         try cc_argv.appendSlice(arena, it.other_args);
                     },
-                    .positional => switch (file_ext orelse Compilation.classifyFileExt(mem.sliceTo(it.only_arg, 0))) {
+                    .positional => if (file_ext == null and mem.eql(u8, it.only_arg, "-")) {
+                        // Standard input without `-x`: the language is that of the command, as in
+                        // `cc -dM -E - </dev/null`.
+                        try create_module.c_source_files.append(arena, .{
+                            .owner = undefined,
+                            .src_path = it.only_arg,
+                            .ext = if (arg_mode == .cpp) .cpp else .c,
+                        });
+                    } else switch (file_ext orelse Compilation.classifyFileExt(mem.sliceTo(it.only_arg, 0))) {
                         .assembly, .assembly_with_cpp, .c, .cpp, .ll, .bc, .h, .hpp, .hm, .hmm, .m, .mm => {
                             try create_module.c_source_files.append(arena, .{
                                 // Populated after module creation.
@@ -2259,7 +2278,7 @@ fn buildOutputType(
                     .ignore => {},
                     .driver_punt => {
                         // Never mind what we're doing, just pass the args directly. For example --help.
-                        return process.exit(try clangMain(arena, all_args));
+                        return process.exit(try clangOrQueries(arena, io, environ_map, all_args));
                     },
                     .pic => create_module.opts.pic = true,
                     .no_pic => create_module.opts.pic = false,
@@ -2343,6 +2362,14 @@ fn buildOutputType(
                     .wp => {
                         var split_it = mem.splitScalar(u8, it.only_arg, ',');
                         while (split_it.next()) |preprocessor_arg| {
+                            // Macros and directories are options of the compiler too.
+                            if (mem.startsWith(u8, preprocessor_arg, "-D") or mem.startsWith(u8, preprocessor_arg, "-U") or
+                                mem.startsWith(u8, preprocessor_arg, "-I") or mem.eql(u8, preprocessor_arg, "-P") or
+                                mem.eql(u8, preprocessor_arg, "-C") or mem.eql(u8, preprocessor_arg, "-undef"))
+                            {
+                                try cc_argv.append(arena, preprocessor_arg);
+                                continue;
+                            }
                             if (preprocessor_arg.len >= 3 and
                                 preprocessor_arg[0] == '-' and
                                 preprocessor_arg[2] != '-')
@@ -3204,10 +3231,14 @@ fn buildOutputType(
             }
 
             // precompiled header syntax: "zig cc -x c-header test.h -o test.pch"
-            const emit_pch = if (file_ext) |fe| switch (fe) {
-                .h, .hpp, .hm, .hmm => c_out_mode == null,
+            // and "sig cc -c test.h -o test.h.gch", as GCC has it.
+            const emit_pch = switch (file_ext orelse named: {
+                const files = create_module.c_source_files.items;
+                break :named if (files.len == 1) files[0].ext orelse Compilation.classifyFileExt(files[0].src_path) else .unknown;
+            }) {
+                .h, .hpp, .hm, .hmm => c_out_mode == null or c_out_mode == .object,
                 else => false,
-            } else false;
+            };
             if (emit_pch) c_out_mode = .preprocessor;
 
             switch (c_out_mode orelse .link) {
@@ -3263,7 +3294,7 @@ fn buildOutputType(
                     // An error message is generated when there is more than 1 C source file.
                     if (create_module.c_source_files.items.len != 1) {
                         // For example `zig cc` and no args should print the "no input files" message.
-                        return process.exit(try clangMain(arena, all_args));
+                        return process.exit(try clangOrQueries(arena, io, environ_map, all_args));
                     }
                     if (emit_pch) {
                         emit_bin = if (out_path) |p| .{ .yes = p } else .yes_default_path;
@@ -3279,6 +3310,16 @@ fn buildOutputType(
                             clang_preprocessor_mode = .stdout;
                         }
                     }
+                },
+                .check => {
+                    create_module.opts.output_mode = .Obj;
+                    emit_bin = .no;
+                    if (create_module.c_source_files.items.len == 0) {
+                        return process.exit(try clangOrQueries(arena, io, environ_map, all_args));
+                    }
+                    // This process ends behind the first one.
+                    if (create_module.c_source_files.items.len != 1) fatal("-fsyntax-only takes one file at a time", .{});
+                    clang_preprocessor_mode = .check;
                 },
                 .version => {
                     // We can't allow control flow to reach the simpler logic
@@ -3301,7 +3342,7 @@ fn buildOutputType(
             {
                 // For example `zig cc` and no args should print the "no input files" message.
                 // There could be other reasons to punt to clang, for example, --help.
-                return process.exit(try clangMain(arena, all_args));
+                return process.exit(try clangOrQueries(arena, io, environ_map, all_args));
             }
         },
     }
@@ -5820,6 +5861,12 @@ fn argsCopyZ(alloc: Allocator, args: []const []const u8) ![:null]?[*:0]u8 {
     return argv;
 }
 
+/// The whole command line for Clang, or in a compiler without it the answer to what it asks.
+fn clangOrQueries(arena: Allocator, io: Io, environ_map: *const process.Environ.Map, args: []const []const u8) error{OutOfMemory}!u8 {
+    if (!build_options.have_llvm) return @import("cc_queries.sig").main(arena, io, environ_map, args);
+    return clangMain(arena, args);
+}
+
 pub fn clangMain(alloc: Allocator, args: []const []const u8) error{OutOfMemory}!u8 {
     if (!build_options.have_llvm)
         fatal("`zig cc` and `zig c++` unavailable: compiler built without LLVM extensions", .{});
@@ -6068,9 +6115,7 @@ pub const ClangArgIterator = struct {
             },
             .remaining_args_joined => {
                 const prefix_len = clang_arg.matchStartsWith(arg);
-                if (prefix_len != 0) {
-                    @panic("TODO");
-                }
+                if (prefix_len != 0) fatal("{q} is not supported", .{arg});
             },
             .multi_arg => |num_args| if (clang_arg.matchEql(arg) > 0) {
                 // Example `-sectcreate <arg1> <arg2> <arg3>`.

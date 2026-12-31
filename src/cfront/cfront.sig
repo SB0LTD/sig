@@ -15,6 +15,7 @@ const opt = @import("sig_opt");
 const sig_asm = @import("sig_asm");
 const Module = @import("Module.sig");
 const machine = @import("machine.sig");
+const command = @import("driver.sig");
 
 const eql = std.mem.eql;
 const starts = std.mem.startsWith;
@@ -43,6 +44,8 @@ pub const Job = struct {
     language: Language,
     /// The source and Clang's options, without the program's name.
     args: []const []const u8,
+    /// What the user calls the output, where `-o` names a file of the cache: for rules of make.
+    named: ?[]const u8 = null,
     messages: std.ArrayList(Message) = .empty,
 
     pub fn fail(job: *Job, comptime fmt: []const u8, args: anytype) error{ OutOfMemory, Failed } {
@@ -348,7 +351,20 @@ pub const Flags = struct {
     source: ?[]const u8 = null,
     output: ?[]const u8 = null,
     emit: Emit = .object,
-    dep_target: ?[]const u8 = null,
+    /// The options of driver.sig.
+    dep: command.Dep = .{},
+    /// Look for errors only; as a precompiled header, write which file it is.
+    check: bool = false,
+    header: bool = false,
+    verbose: bool = false,
+    /// Show what would be done.
+    dry: bool = false,
+    short_wchar: bool = false,
+    /// Lines in front of the source, behind the macros of the target; and those for the assembler.
+    text: std.ArrayList(u8) = .empty,
+    asm_text: std.ArrayList(u8) = .empty,
+    /// Assembly is written for a shared library or a movable program.
+    asm_pic: bool = false,
     cpu: std.Target.Cpu,
     freestanding: bool = false,
     /// WebAssembly: exceptions by the engine's own instructions.
@@ -362,14 +378,22 @@ pub fn compile(job: *Job) Error!void {
     x.o.strict_align = strict(&x.cpu);
     // There they would take memory of the program, and nobody unwinds it.
     if (x.cpu.arch == .avr) x.o.unwind_tables = false;
+    try command.normalize(job, &x);
     try flags(job, &x);
     if (x.cpu.arch.isWasm()) x.o.unwind_tables = false;
-    if (x.version) return writeOut(job, null, "Sig C compiler (Aro " ++ aro.version_str ++ ")\n");
-    if (missing(job.target)) |what| return job.fail("C for this target needs Clang: {s}", .{what});
-    if (job.language == .cpp) {
-        return @import("cpp.sig").compile(job, &x);
+    if (x.version) {
+        const triple = std.sig.llvm.Builder.tripleForTarget(job.arena, job.target) catch return error.OutOfMemory;
+        return writeOut(job, null, try @import("version.sig").text(job.arena, job.target, triple, job.lib_dir));
     }
+    if (x.verbose or x.dry) try command.describe(job, &x);
+    if (x.dry) return;
+    if (missing(job.target)) |what| return job.fail("C for this target needs Clang: {s}", .{what});
     const source = x.source orelse return job.fail("no input file", .{});
+    if (job.language == .cpp) {
+        try @import("cpp.sig").compile(job, &x);
+        if (x.header) try command.writeHeader(job, &x, source);
+        return;
+    }
     if (job.language == .assembly) {
         const text = Io.Dir.cwd().readFileAlloc(job.io, source, job.gpa, .unlimited) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -379,7 +403,8 @@ pub fn compile(job: *Job) Error!void {
         if (x.emit != .object) return writeOut(job, x.output, text);
         return assembleTo(job, &x, text, source);
     }
-    return front(job, &x);
+    try front(job, &x);
+    if (x.header) try command.writeHeader(job, &x, source);
 }
 
 // The command line.
@@ -389,10 +414,8 @@ pub const two_words = [_][]const u8{ "--param", "-Xpreprocessor", "-Xassembler",
 /// Things that would be missing in the program if they were dropped.
 const refused = [_][]const u8{
     "-fopenmp",          "-fpatchable-function-entry=", "-fsanitize-coverage", "-finstrument-functions",
-    "-fsplit-stack",     "-include-pch",                "-emit-pch",           "-emit-llvm",
-    "-fcf-protection=b", "-fcf-protection=f",           "-mbranch-protection=b", "-mbranch-protection=s",
-    "-msoft-float",      "-mgeneral-regs-only",         "-fshort-wchar",       "-mlong-double-",
-    "-fpack-struct",     "-mcmodel=large",              "-mcmodel=medium",     "-fdirect-access-external-data",
+    "-fsplit-stack",     "-emit-llvm",                  "-msoft-float",        "-mgeneral-regs-only",
+    "-mlong-double-",    "-mcmodel=large",              "-mcmodel=medium",     "-fdirect-access-external-data",
 };
 /// Options of Aro, by how they start.
 const for_aro = [_][]const u8{
@@ -431,9 +454,9 @@ const without_effect_machine = [_][]const u8{
     "zarch", "no-packed-stack", "hard-dfp", "no-hard-dfp", "v8plus", "hard-quad-float", "soft-quad-float", "no-faster-structs",
     "prefer-vector-width=", "branch-protection=none", "sign-return-address=none", "execute-only", "no-execute-only", "global-merge", "no-global-merge", "harden-sls=none", "small-data-limit=", "default-build-version", "linker-version=",
 };
-const for_aro_exact = [_][]const u8{ "-w", "-P", "-C", "-CC", "-MD", "-M", "-MV", "-g", "-g0", "-gcodeview", "-gdwarf", "-gdwarf-2", "-gdwarf-3", "-gdwarf-4", "-gdwarf-5", "-gdwarf32", "-gdwarf64", "-nostdinc" };
+const for_aro_exact = [_][]const u8{ "-w", "-P", "-C", "-CC", "-g", "-g0", "-gcodeview", "-gdwarf", "-gdwarf-2", "-gdwarf-3", "-gdwarf-4", "-gdwarf-5", "-gdwarf32", "-gdwarf64", "-nostdinc" };
 /// With a path in the same or in the next argument.
-const with_path = [_][]const u8{ "-isystem", "-iquote", "-idirafter", "-iframework", "-isysroot", "-include", "-imacros", "-F", "-MF" };
+const with_path = [_][]const u8{ "-isystem", "-iquote", "-idirafter", "-iframework", "-isysroot", "-include", "-imacros", "-F" };
 
 pub fn any(arg: []const u8, list: []const []const u8) bool {
     for (list) |s| if (eql(u8, arg, s)) return true;
@@ -485,14 +508,6 @@ fn flags(job: *Job, x: *Flags) Error!void {
             x.emit = .assembly;
         } else if (eql(u8, arg, "-E")) {
             x.emit = .preprocessed;
-        } else if (eql(u8, arg, "-MMD")) {
-            try x.aro.append(arena, "-MD");
-        } else if (eql(u8, arg, "-MM")) {
-            try x.aro.append(arena, "-M");
-            x.emit = .preprocessed;
-        } else if (eql(u8, arg, "-MT") or eql(u8, arg, "-MQ")) {
-            i += 1;
-            if (i < args.len) x.dep_target = args[i];
         } else if (starts(u8, arg, "-o")) {
             if (arg.len > 2) {
                 x.output = arg[2..];
@@ -524,8 +539,8 @@ fn flags(job: *Job, x: *Flags) Error!void {
         } else if (eql(u8, arg, "-Wall") or eql(u8, arg, "-Wextra")) {
             // Clang's sets of warnings; Aro shows its own.
         } else if (any(arg, &for_aro_exact) or anyStart(arg, &for_aro)) {
-            // -Wa, -Wp and -Wl are for other programs.
-            if (starts(u8, arg, "-Wa,") or starts(u8, arg, "-Wp,") or starts(u8, arg, "-Wl,")) continue;
+            // For the linker.
+            if (starts(u8, arg, "-Wl,")) continue;
             // A name behind it may be an argument of its own.
             const alone = eql(u8, arg, "-D") or eql(u8, arg, "-U") or eql(u8, arg, "-I");
             try x.aro.append(arena, arg);
@@ -534,7 +549,9 @@ fn flags(job: *Job, x: *Flags) Error!void {
                 if (i == args.len) return job.fail("expected a name behind {s}", .{arg});
                 try x.aro.append(arena, args[i]);
             }
-            if (eql(u8, arg, "-M")) x.emit = .preprocessed;
+            // Which file has which is said by the last one.
+            if (any(arg, &.{ "-fPIC", "-fpic", "-fPIE", "-fpie" })) x.asm_pic = true;
+            if (any(arg, &.{ "-fno-PIC", "-fno-pic", "-fno-PIE", "-fno-pie" })) x.asm_pic = false;
         } else if (starts(u8, arg, "-f")) {
             try codeFlag(job, x, arg);
         } else if (starts(u8, arg, "-m")) {
@@ -542,6 +559,8 @@ fn flags(job: *Job, x: *Flags) Error!void {
         }
         // The rest is about messages, or about linking.
     }
+    if (x.dep.on) try x.aro.append(arena, if (x.dep.alone) "-M" else "-MD");
+    if (x.dep.alone) x.emit = .preprocessed;
     if (!headers and job.language == .c and !any("-nostdinc", args)) try x.aro.appendSlice(arena, &.{ "-isystem", aro_headers });
     if (headers or !any("-nostdinc", args)) try x.aro.appendSlice(arena, &.{ "-idirafter", own_headers });
     if (!any("-nostdinc", args)) try x.aro.append(arena, "-nostdinc");
@@ -613,6 +632,7 @@ fn machineFlag(job: *Job, x: *Flags, arg: []const u8) Error!void {
     if (eql(u8, arg, "-mno-strict-align") or eql(u8, arg, "-munaligned-access")) x.o.strict_align = false;
     const off = starts(u8, arg, "-mno-");
     const name = if (off) arg[5..] else arg[2..];
+    if (eql(u8, name, "abicalls")) x.asm_pic = !off;
     for (job.target.cpu.arch.allFeaturesList(), 0..) |feature, i| {
         if (!eql(u8, feature.llvm_name orelse continue, name)) continue;
         if (off) x.cpu.features.removeFeature(@intCast(i)) else x.cpu.features.addFeature(@intCast(i));
@@ -679,6 +699,7 @@ fn read(job: *Job, x: *Flags, d: *aro.Driver, tc: *aro.Toolchain) !void {
     const gpa = job.gpa;
     const comp = d.comp;
     comp.langopts.asm_source = job.language == .assembly_with_cpp;
+    comp.langopts.short_wchar = x.short_wchar;
     const macros = macros: {
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(gpa);
@@ -686,6 +707,7 @@ fn read(job: *Job, x: *Flags, d: *aro.Driver, tc: *aro.Toolchain) !void {
             // Aro would forget the operating system, which decides about the sizes of types.
             try buf.appendSlice(gpa, "#undef __STDC_HOSTED__\n#define __STDC_HOSTED__ 0\n");
         }
+        try buf.appendSlice(gpa, x.text.items);
         var none: [64]u8 = undefined;
         var nowhere: Io.Writer.Discarding = .init(&none);
         if (try d.parseArgs(&nowhere.writer, &buf, x.aro.items)) return error.Failed;
@@ -719,10 +741,7 @@ fn read(job: *Job, x: *Flags, d: *aro.Driver, tc: *aro.Toolchain) !void {
     var name_buf: [std.fs.max_name_bytes]u8 = undefined;
     var dep = try d.initDepFile(source, &name_buf);
     defer if (dep) |*f| f.deinit(gpa);
-    if (dep) |*f| {
-        pp.dep_file = f;
-        if (x.dep_target) |t| f.target = t;
-    }
+    if (dep) |*f| pp.dep_file = f;
     if (comp.langopts.ms_extensions) comp.ms_cwd_source_id = source.id;
     const is_c = job.language == .c;
     const dump = d.debug_dump_letters.getPreprocessorDumpMode();
@@ -742,13 +761,12 @@ fn read(job: *Job, x: *Flags, d: *aro.Driver, tc: *aro.Toolchain) !void {
         .implicit_includes = d.implicit_includes.items,
     });
     if (dep) |*f| {
-        var text: Io.Writer.Allocating = .init(gpa);
-        defer text.deinit();
-        try f.write(&text.writer);
-        var path_buf: [std.fs.max_name_bytes]u8 = undefined;
-        try writeOut(job, try d.getDepFileName(source, &path_buf), text.written());
+        var files: std.ArrayList([]const u8) = .empty;
+        defer files.deinit(gpa);
+        for (f.deps.keys(), 0..) |path, k| if (k == 0 or x.dep.system or !ofSystem(comp, path)) try files.append(gpa, path);
+        try command.writeRule(job, x, source.path, files.items);
         // -M: only the list.
-        if (d.dependencies.m and !d.dependencies.md) return;
+        if (x.dep.alone) return;
     }
     if (d.diagnostics.errors != 0) return error.Failed;
     if (!is_c or x.emit == .preprocessed) {
@@ -761,7 +779,15 @@ fn read(job: *Job, x: *Flags, d: *aro.Driver, tc: *aro.Toolchain) !void {
     var tree = try pp.parse();
     defer tree.deinit();
     if (d.diagnostics.errors != 0) return error.Failed;
+    if (x.check or x.header) return;
     try generate(job, x, comp, &tree, source.path);
+}
+
+/// Whether the file was found in a directory of system headers.
+fn ofSystem(comp: *const aro.Compilation, path: []const u8) bool {
+    for (comp.source_aliases.items) |*s| if (s.kind != .user and eql(u8, s.path, path)) return true;
+    for (comp.sources.values()) |*s| if (eql(u8, s.path, path)) return s.kind != .user;
+    return false;
 }
 
 fn generate(job: *Job, x: *Flags, comp: *aro.Compilation, tree: *const aro.Tree, path: []const u8) Error!void {
@@ -807,7 +833,7 @@ fn generate(job: *Job, x: *Flags, comp: *aro.Compilation, tree: *const aro.Tree,
             .avr = avr(&x.cpu),
             .wasm = try wasm(arena.allocator(), &x.cpu),
             .in_order = t.cpu.arch == .loongarch64 and x.cpu.has(.loongarch, .ld_seq_sa),
-            .features = features(&x.cpu),
+            .features = without(features(&x.cpu), o.general_only),
             .lse = x.cpu.arch == .aarch64 and x.cpu.has(.aarch64, .lse),
             .o = o.*,
             .main_path = path,
@@ -831,6 +857,7 @@ fn generate(job: *Job, x: *Flags, comp: *aro.Compilation, tree: *const aro.Tree,
             error.NoSpace, error.Unsupported => return job.fail("the code generator cannot compile '{s}' yet", .{path}),
         };
         const text = m.out.written();
+        if (o.general_only) try command.checkGeneral(job, text);
         if (x.emit == .assembly) return writeOut(job, x.output, text);
         return assembleTo(job, x, text, null) catch |e| {
             // Better no lines than no program.
@@ -863,11 +890,32 @@ pub fn features(cpu: *const std.Target.Cpu) opt.select.Features {
     };
 }
 
+/// `general`: no float and no vector registers.
+pub fn without(f: opt.select.Features, general: bool) opt.select.Features {
+    var r = f;
+    if (general) {
+        r.avx = false;
+        r.avx2 = false;
+        r.fma = false;
+        r.sse41 = false;
+    }
+    return r;
+}
+
 // The object.
 
 /// `path`: of the text, or null if its lines are not those of a file.
 pub fn assembleTo(job: *Job, x: *const Flags, text: []const u8, path: ?[]const u8) Error!void {
     const gpa = job.gpa;
+    if (x.check or x.header) return;
+    if (x.asm_text.items.len != 0 and job.language != .c and job.language != .cpp) {
+        // The first line gets them, so that the numbers of the others stay.
+        const both = try std.mem.concat(gpa, u8, &.{ x.asm_text.items, text });
+        defer gpa.free(both);
+        var y = x.*;
+        y.asm_text = .empty;
+        return assembleTo(job, &y, both, path);
+    }
     const target: sig_asm.Target = .{
         .arch = archOf(job.target),
         .format = switch (job.target.ofmt) {
@@ -885,7 +933,7 @@ pub fn assembleTo(job: *Job, x: *const Flags, text: []const u8, path: ?[]const u
         const mem = try gpa.alignedAlloc(u8, .@"16", size);
         defer gpa.free(mem);
         diag = .{};
-        var out = sig_asm.assemble(text, .{ .target = target }, mem, &diag) catch |e| switch (e) {
+        var out = sig_asm.assemble(text, .{ .target = target, .pic = x.asm_pic and job.language != .c and job.language != .cpp }, mem, &diag) catch |e| switch (e) {
             error.NoSpace => continue,
             error.Invalid, error.Unsupported => {
                 const line = lineOf(text, diag.line);
@@ -970,6 +1018,18 @@ const Case = struct {
     }
 };
 
+/// `testCompile` for a source with an error: nothing is printed.
+fn testFails(c: *Case, source: []const u8, extra: []const []const u8) !void {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const arena = c.arena.allocator();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.c", .data = source });
+    const in = try std.fmt.allocPrint(arena, ".sig-cache/tmp/{s}/a.c", .{&tmp.sub_path});
+    const out = try std.fmt.allocPrint(arena, ".sig-cache/tmp/{s}/out", .{&tmp.sub_path});
+    var j = c.job(.c, try std.mem.concat(arena, []const u8, &.{ &.{in}, extra, &.{ "-o", out } }));
+    return compile(&j);
+}
+
 /// The object or text made from `source`.
 fn testCompile(c: *Case, source: []const u8, language: Language, extra: []const []const u8) ![]const u8 {
     var tmp = testing.tmpDir(.{});
@@ -997,6 +1057,7 @@ test "flags: for Aro, for this compiler, and dropped" {
         "-o",          "a.o",                      "-ftls-model=initial-exec",
     });
     var x: Flags = .{ .cpu = c.target.cpu };
+    try command.normalize(&j, &x);
     try flags(&j, &x);
     try testing.expectEqualStrings("a.c", x.source.?);
     try testing.expectEqualStrings("a.o", x.output.?);
@@ -1434,11 +1495,60 @@ test "C for WebAssembly: what is refused, by name" {
     }
 }
 
+test "assembly for a shared library: what -fPIC and -Wa,--defsym mean" {
+    var c: Case = try .init("mips-linux-gnu");
+    defer c.deinit();
+    const source = "\t.set noreorder\n\t.cpload $25\n\t.set reorder\n\tli $2, SIZE\n\tla $4, other\n";
+    // R_MIPS_HI16 of _gp_disp, and not of `other`.
+    const o = try testCompile(&c, source, .assembly_with_cpp, &.{ "-c", "-fPIC", "-Wa,--defsym,SIZE=12" });
+    try testing.expect(std.mem.find(u8, o, "_gp_disp") != null and std.mem.find(u8, o, "\x24\x02\x00\x0c") != null);
+}
+
+test "rules of make, errors only, and precompiled headers" {
+    var c: Case = try .init("x86_64-linux-musl");
+    defer c.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const arena = c.arena.allocator();
+    const dir = try std.fmt.allocPrint(arena, ".sig-cache/tmp/{s}", .{&tmp.sub_path});
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.h", .data = "typedef wchar_like wide;\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.c", .data = "#include \"a.h\"\nint size[sizeof(wide) == 2 && sizeof(L\"a\") == 4 ? 1 : -1];\n#if !defined(__STRICT_ANSI__) || !defined(__FAST_MATH__)\n#error\n#endif\nstruct { char a; int b; } packed_;\nint more[sizeof packed_ == 6 ? 1 : -1];\n" });
+    const in = try std.fmt.allocPrint(arena, "{s}/a.c", .{dir});
+    const rule = try std.fmt.allocPrint(arena, "{s}/a.d", .{dir});
+    var j = c.job(.c, &.{ in, "-Dwchar_like=__WCHAR_TYPE__", "-fsyntax-only", "-MMD", "-MP", "-MF", rule, "-fshort-wchar", "-ffast-math", "-std=c99", "-fpack-struct=2" });
+    j.named = "dir/a b.o";
+    try compile(&j);
+    const text = try tmp.dir.readFileAlloc(testing.io, "a.d", arena, .unlimited);
+    try testing.expect(starts(u8, text, "dir/a\\ b.o: \\\n  "));
+    try testing.expect(std.mem.endsWith(u8, text, "a.h:\n"));
+
+    const header = try std.fmt.allocPrint(arena, "{s}/a.h", .{dir});
+    const pch = try std.fmt.allocPrint(arena, "{s}/a.pch", .{dir});
+    var h = c.job(.c, &.{ header, "-Dwchar_like=int", "-Xclang", "-emit-pch", "-o", pch });
+    try compile(&h);
+    try testing.expect(starts(u8, try tmp.dir.readFileAlloc(testing.io, "a.pch", arena, .unlimited), "#include \""));
+}
+
+test "code for kernels has no float registers" {
+    const source = "struct s { long v[6]; }; int sum(int n, ...) { __builtin_va_list ap; __builtin_va_start(ap, n); int r = __builtin_va_arg(ap, int); __builtin_va_end(ap); return r; }\nvoid copy(struct s *a, struct s *b) { struct s t = *a; *a = *b; *b = t; }\nvoid clear(struct s *a) { *a = (struct s){ 0 }; }\n";
+    inline for (.{ .{ "x86_64-freestanding-none", "-mno-sse" }, .{ "aarch64-freestanding-none", "-mgeneral-regs-only" } }) |t| {
+        for ([_][]const u8{ "-O0", "-O2" }) |level| {
+            var c: Case = try .init(t[0]);
+            defer c.deinit();
+            _ = try testCompile(&c, source, .c, &.{ level, "-c", t[1] });
+        }
+        var c: Case = try .init(t[0]);
+        defer c.deinit();
+        try testing.expectError(error.Failed, testFails(&c, "double twice(double x) { return x + x; }", &.{ "-c", t[1] }));
+    }
+}
+
 test "flags nobody knows have a warning" {
     var c: Case = try .init("x86_64-linux-musl");
     defer c.deinit();
     var j = c.job(.c, &.{ "a.c", "-fno-such-thing", "-mno-such-thing", "-fno-plt", "-Wall" });
     var x: Flags = .{ .cpu = c.target.cpu };
+    try command.normalize(&j, &x);
     try flags(&j, &x);
     try testing.expectEqual(2, j.messages.items.len);
     for (j.messages.items) |m| try testing.expect(m.kind == .warning);

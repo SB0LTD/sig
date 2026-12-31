@@ -2387,7 +2387,7 @@ pub fn set(ts: *TypeStore, gpa: std.mem.Allocator, ty: Type, index: usize) !void
 pub fn initNamedTypes(ts: *TypeStore, comp: *Compilation) !void {
     const os = comp.target.os.tag;
     const arch = comp.target.cpu.arch;
-    ts.wchar = switch (os) {
+    ts.wchar = if (comp.langopts.short_wchar) .ushort else switch (os) {
         .openbsd, .netbsd => .int,
         .ps4, .ps5 => .ushort,
         .uefi => .ushort,
