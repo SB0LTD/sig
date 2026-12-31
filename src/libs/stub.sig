@@ -23,7 +23,7 @@ pub fn available(comp: *const Compilation) bool {
 /// `e_flags` that other linkers compare before they accept the file; null if we do not know them.
 fn elfFlags(target: *const std.Target) ?u32 {
     return switch (target.cpu.arch) {
-        .aarch64, .aarch64be, .x86, .x86_64, .s390x, .powerpc, .powerpcle, .sparc, .sparc64 => 0,
+        .aarch64, .aarch64be, .x86, .x86_64, .s390x, .powerpc, .powerpcle, .sparc, .sparc64, .m68k => 0,
         .arm, .armeb, .thumb, .thumbeb => 0x0500_0000 | @as(u32, if (isSoftFloat(target.abi)) 0x200 else 0x400),
         .powerpc64, .powerpc64le => if (@import("../target.sig").isElfv1(target)) 1 else 2,
         .riscv32, .riscv64 => flags: {
@@ -42,6 +42,8 @@ fn elfFlags(target: *const std.Target) ?u32 {
             2
         else
             3),
+        // The ABI N32 is a file of 32 bits for a processor of 64.
+        .mips, .mipsel, .mips64, .mips64el => if (target.abi.isN32()) null else @import("../link/mips.sig").flags(target, true),
         else => null,
     };
 }
