@@ -17433,6 +17433,7 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
         return error.AlreadyReported;
     }
 
+    try elf.prepareUnwindTable();
     try elf.prepareDynamic();
     try elf.updateSegmentLoadAddresses();
     while (try elf.idle()) {}
@@ -17490,6 +17491,7 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
 
     if (elf.textrel_count > 0 and (!elf.options.z_notext or comp.getTarget().os.tag == .openbsd)) elf.reportTextRelocations();
     if (elf.arm_unwinds) try elf.finishArmUnwind();
+    try elf.finishUnwindTable();
     elf.finishPhdrs();
     try elf.finishGnuHash();
     if (elf.outputsRel()) if (elf.ehdrMachine() == .BPF) elf.finishBpfRel() else elf.finishRel();
@@ -21037,6 +21039,39 @@ fn finishArmUnwind(elf: *Elf) Error!void {
     elf.targetStore(&phdr.paddr, addr);
     elf.targetStore(&phdr.filesz, size);
     elf.targetStore(&phdr.memsz, size);
+}
+/// `.eh_frame` as it is now.
+fn unwindTableInput(elf: *Elf) ?unwind.Table.Input {
+    if (elf.shndx.eh_frame_hdr == .UNDEF or !elf.mf.compacts) return null;
+    const shndx = elf.shndx.eh_frame;
+    return .{
+        .bytes = shndx.node(elf).slice(&elf.mf)[0..@intCast(shndx.size(elf))],
+        .address = shndx.vaddr(elf),
+        .endian = elf.targetEndian(),
+        .pointer_size = elf.targetPtrSize(),
+        .fixed = elf.ehdrType() == .EXEC,
+    };
+}
+/// Makes room for the table in `.eh_frame_hdr`. Without one, unwinders read all of `.eh_frame`.
+fn prepareUnwindTable(elf: *Elf) Error!void {
+    if (elf.shndx.eh_frame_hdr == .UNDEF or !elf.mf.compacts) return;
+    // The contents of all sections are needed.
+    while (try elf.idle()) {}
+    const functions = unwind.Table.count(&elf.unwindTableInput().?) orelse return;
+    const size = unwind.Table.size(functions);
+    const shndx = elf.shndx.eh_frame_hdr;
+    try shndx.node(elf).resizeLeaf(elf.base.comp.gpa, &elf.mf, size);
+    shndx.setSize(elf, size);
+}
+/// All addresses are final.
+fn finishUnwindTable(elf: *Elf) Error!void {
+    const input = elf.unwindTableInput() orelse return;
+    const shndx = elf.shndx.eh_frame_hdr;
+    const size: usize = @intCast(shndx.size(elf));
+    if (size < unwind.Table.header_size) return;
+    const table = shndx.node(elf).slice(&elf.mf)[0..size];
+    // What is behind the header stays unused if there is no table.
+    if (!try unwind.Table.write(elf.base.comp.gpa, &input, table, shndx.vaddr(elf))) @memset(table[@sizeOf(Dwarf.EhFrameHdr)..], 0);
 }
 /// Notes tell a kernel what a program is. They are in few output sections; these are enough.
 const note_phnum = 4;
