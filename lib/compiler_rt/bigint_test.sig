@@ -22,26 +22,32 @@ fn limb(comptime T: type, v: T, k: usize) u64 {
     return @truncate(@as(u1024, @bitCast(wide)) >> @intCast(64 * k));
 }
 
-/// As the helpers read it: the limbs of the type come first, the highest of them in front on a
-/// big-endian processor.
+/// As the helpers read it: the lowest limb first, or on a big-endian processor last in the bytes
+/// that a value of the type takes.
 fn toLimbs(comptime T: type, v: T) Limbs {
-    const n = count(@typeInfo(T).int.bits);
+    const size = room(@typeInfo(T).int.bits);
     var out: Limbs = undefined;
-    for (&out, 0..) |*x, k| x.* = limb(T, v, if (big and k < n) n - 1 - k else k);
+    for (&out, 0..) |*x, k| x.* = limb(T, v, if (big and k < size) size - 1 - k else k);
     return out;
+}
+
+/// Limbs of a value in memory with what the alignment adds.
+fn room(bits: u16) usize {
+    return @max(count(bits), std.sig.target.intByteSize(&@import("builtin").target, bits) / 8);
 }
 
 /// Where the highest limb is.
 fn top(bits: u16) usize {
-    return if (big) 0 else count(bits) - 1;
+    return if (big) room(bits) - count(bits) else count(bits) - 1;
 }
 
 /// The helper wrote the value `expected` including the extension of its top limb.
 fn expectLimbs(comptime T: type, expected: T, actual: Limbs) !void {
     const bits = @typeInfo(T).int.bits;
     const n = count(bits);
+    const first = if (big) top(bits) else 0;
     const want = toLimbs(T, expected);
-    try testing.expectEqualSlices(u64, want[0..n], actual[0..n]);
+    try testing.expectEqualSlices(u64, want[first..][0..n], actual[first..][0..n]);
 }
 
 fn random(comptime T: type, rng: std.Random, index: usize) T {

@@ -807,6 +807,8 @@ fn report(job: *Job, pp: *const cxx.pp.Preprocessor, log: *const cxx.base.Log) E
 /// Errors, warnings and notes for the user.
 fn tell(job: *Job, pp: *const cxx.pp.Preprocessor, log: *const cxx.base.Log) error{OutOfMemory}!void {
     for (log.list.slice()) |m| {
+        // Nobody can do anything about the headers of the system.
+        if (m.severity == .warning and (pp.warnings.first.silent or (if (pp.fileAt(m.loc)) |f| f.system else false))) continue;
         var text: Io.Writer.Allocating = .init(job.arena);
         cxx.base.Log.write(m, pp.symbols, &text.writer) catch return error.OutOfMemory;
         const at = pp.where(m.loc);
