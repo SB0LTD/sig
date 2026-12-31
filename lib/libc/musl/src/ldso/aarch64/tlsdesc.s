@@ -6,6 +6,7 @@
 .hidden __tlsdesc_static
 .type __tlsdesc_static,@function
 __tlsdesc_static:
+	hint #34 // bti c
 	ldr x0,[x0,#8]
 	ret
 
@@ -19,6 +20,7 @@ __tlsdesc_static:
 .hidden __tlsdesc_dynamic
 .type __tlsdesc_dynamic,@function
 __tlsdesc_dynamic:
+	hint #34 // bti c
 	stp x1,x2,[sp,#-16]!
 	mrs x1,tpidr_el0      // tp
 	ldr x0,[x0,#8]        // p
@@ -29,3 +31,15 @@ __tlsdesc_dynamic:
 	add x0,x1,x2          // dtv[p->modidx] + p->off - tp
 	ldp x1,x2,[sp],#16
 	ret
+
+/* Indirect branches to this object reach only instructions that allow it. */
+.section .note.gnu.property,"a",%note
+	.p2align 3
+	.long 4
+	.long 16
+	.long 5
+	.asciz "GNU"
+	.long 0xc0000000
+	.long 4
+	.long 3
+	.long 0

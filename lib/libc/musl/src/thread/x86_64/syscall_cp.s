@@ -10,6 +10,7 @@
 .hidden __syscall_cp_asm
 .type   __syscall_cp_asm,@function
 __syscall_cp_asm:
+	endbr64
 
 __cp_begin:
 	mov (%rdi),%eax
@@ -29,3 +30,15 @@ __cp_end:
 	ret
 __cp_cancel:
 	jmp __cancel
+
+/* Indirect branches to this object reach only instructions that allow it. */
+.section .note.gnu.property,"a",@note
+	.p2align 3
+	.long 4
+	.long 16
+	.long 5
+	.asciz "GNU"
+	.long 0xc0000002
+	.long 4
+	.long 1
+	.long 0
