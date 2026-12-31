@@ -1452,6 +1452,31 @@ test "C to assembly" {
     try testing.expect(std.mem.find(u8, text, "other") != null);
 }
 
+test "C for Visual C++: the functions it knows itself" {
+    const source =
+        \\long _InterlockedExchangeAdd(long volatile *, long);
+        \\void *_InterlockedCompareExchangePointer(void *volatile *, void *, void *);
+        \\unsigned char _BitScanReverse(unsigned long *, unsigned long);
+        \\unsigned char _interlockedbittestandset(long volatile *, long);
+        \\unsigned int _rotl(unsigned int, int);
+        \\void _ReadWriteBarrier(void);
+        \\long add(long volatile *p) { return _InterlockedExchangeAdd(p, 3) + _InterlockedIncrement(p) + _InterlockedOr(p, 8); }
+        \\void *swap(void *volatile *p, void *a, void *b) { return _InterlockedCompareExchangePointer(p, a, b); }
+        \\unsigned long high(unsigned long x) { unsigned long n; return _BitScanReverse(&n, x) ? n : 32; }
+        \\int lock(long volatile *p) { _ReadWriteBarrier(); return _interlockedbittestandset(p, 40); }
+        \\unsigned turn(unsigned x) { return _rotl(x, 5); }
+        \\
+    ;
+    for ([_][]const u8{ "x86_64-windows-msvc", "x86-windows-msvc", "aarch64-windows-msvc" }) |triple| {
+        errdefer std.debug.print("for {s}\n", .{triple});
+        var c: Case = try .init(triple);
+        defer c.deinit();
+        const text = try testCompile(&c, source, .c, &.{ "-O2", "-S" });
+        try testing.expect(std.mem.find(u8, text, "Interlocked") == null);
+        try testing.expect(std.mem.find(u8, text, "interlockedbit") == null and std.mem.find(u8, text, "BitScan") == null and std.mem.find(u8, text, "Barrier") == null);
+    }
+}
+
 test "big and little endian: constants, literals and bit-fields" {
     const source =
         \\long long wide = 0x0102030405060708;

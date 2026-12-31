@@ -14,6 +14,7 @@ const QualType = aro.QualType;
 const Lower = @import("Lower.sig");
 const Module = @import("Module.sig");
 const machine = @import("machine.sig");
+const ms_intrinsics = @import("ms_intrinsics.sig");
 const Error = Lower.Error;
 const Value = Lower.Value;
 const Rep = Lower.Rep;
@@ -34,6 +35,7 @@ pub fn call(l: *Lower, node: Node.Index, x: Node.BuiltinCall) Error!Value {
     }
     if (eql(u8, name, "__debugbreak")) return breakpoint(l);
     if (eql(u8, name, "alloca") or eql(u8, name, "_alloca")) return (try own(l, node, x, "alloca")).?;
+    if (try ms_intrinsics.code(l, name, node, x.args, x.qt)) |v| return v;
     if (starts(u8, name, "__") or starts(u8, name, "_Interlocked")) return l.no(node, name);
     // A function of the library that the program did not declare.
     if (try simple(l, name, x.args)) |v| return v;
@@ -47,6 +49,7 @@ pub fn library(l: *Lower, name: []const u8, node: Node.Index, c: Node.Call) Erro
         return .{ .v = try l.allocate(n, 16) };
     }
     if (starts(u8, name, "__builtin_")) return l.no(node, name);
+    if (l.comp.target.abi == .msvc) if (try ms_intrinsics.code(l, name, node, c.args, node.qt(l.tree))) |v| return v;
     return simple(l, name, c.args);
 }
 
@@ -272,7 +275,7 @@ fn number(l: *Lower, qt: QualType, x: i64) Error!Value {
     if (r == .none) return .none;
     return l.convert(.{ .v = try l.con(.i64, x) }, .{ .int = .{ .ty = .i64, .bits = 64, .signed = true } }, r);
 }
-fn result(l: *Lower, qt: QualType, x: V, ty: Ty) Error!Value {
+pub fn result(l: *Lower, qt: QualType, x: V, ty: Ty) Error!Value {
     return l.convert(.{ .v = x }, .{ .int = .{ .ty = ty, .bits = @intCast(ty.bits()), .signed = false } }, l.repOf(qt));
 }
 
@@ -493,12 +496,12 @@ fn classify(l: *Lower, qt: QualType) i64 {
 }
 
 /// Zeros above the highest 1; for 0 anything.
-fn leading(l: *Lower, t: Ty, v: V) Error!V {
+pub fn leading(l: *Lower, t: Ty, v: V) Error!V {
     if (l.m.arch != .x86_64 or l.m.features.lzcnt) return l.un(.clz, t, v);
     const text = if (t == .i64) "\tbsrq %rcx, %rax\n\txorq $63, %rax\n" else "\tbsrl %ecx, %eax\n\txorl $31, %eax\n";
     return (try l.blob(text, &.{.{ v, Loc.gp(1) }}, .{ .ret = .{ .{ .ty = t, .loc = Loc.gp(0) }, .{} } }))[0];
 }
-fn ones(l: *Lower, t: Ty, v: V) Error!V {
+pub fn ones(l: *Lower, t: Ty, v: V) Error!V {
     if (l.m.arch != .x86_64 or l.m.features.popcnt) return l.un(.popcnt, t, v);
     // Sums of 2, of 4 and of 8 bits next to each other; the product adds the bytes at the top.
     const pairs = try l.con(t, 0x5555_5555_5555_5555);
@@ -1036,7 +1039,7 @@ fn operand(l: *Lower, node: Node.Index, qt: QualType, t: Ty) Error!V {
     return l.toBits(qt, t, v);
 }
 
-const Rmw = enum { swap, add, sub, @"and", @"or", xor, nand };
+pub const Rmw = enum { swap, add, sub, @"and", @"or", xor, nand };
 
 fn combine(l: *Lower, op: Rmw, t: Ty, a: V, b: V) Error!V {
     return switch (op) {
@@ -1050,7 +1053,7 @@ fn combine(l: *Lower, op: Rmw, t: Ty, a: V, b: V) Error!V {
     };
 }
 /// Gives the old value.
-fn modify(l: *Lower, op: Rmw, t: Ty, p: V, v: V) Error!V {
+pub fn modify(l: *Lower, op: Rmw, t: Ty, p: V, v: V) Error!V {
     switch (op) {
         .swap => return l.add(.{ .op = .swap, .ty = t, .a = p, .c = v, .flags = .{ .ordered = true } }),
         .add => return l.add(.{ .op = .fetchadd, .ty = t, .a = p, .c = v, .flags = .{ .ordered = true } }),
