@@ -15,6 +15,7 @@ const opt = @import("sig_opt");
 const sig_asm = @import("sig_asm");
 const Module = @import("Module.sig");
 const machine = @import("machine.sig");
+const sanitize = @import("sanitize.sig");
 const command = @import("driver.sig");
 const bpf_object = @import("bpf_object.sig");
 
@@ -394,6 +395,7 @@ pub const Flags = struct {
 pub fn compile(job: *Job) Error!void {
     var x: Flags = .{ .cpu = job.target.cpu };
     x.o.strict_align = strict(&x.cpu);
+    x.o.emulated_tls = @import("../target.sig").useEmulatedTls(job.target);
     // There they would take memory of the program, and nobody unwinds it.
     if (x.cpu.arch == .avr) x.o.unwind_tables = false;
     try command.normalize(job, &x);
@@ -405,6 +407,7 @@ pub fn compile(job: *Job) Error!void {
     }
     if (x.verbose or x.dry) try command.describe(job, &x);
     if (x.dry) return;
+    if (x.o.emulated_tls and job.target.ofmt != .elf) return job.fail("-femulated-tls is for ELF files only", .{});
     if (missing(job.target)) |what| return job.fail("C for this target needs Clang: {s}", .{what});
     const source = x.source orelse return job.fail("no input file", .{});
     if (job.language == .cpp) {
@@ -431,9 +434,9 @@ pub fn compile(job: *Job) Error!void {
 pub const two_words = [_][]const u8{ "--param", "-Xpreprocessor", "-Xassembler", "-Xlinker", "-mllvm", "--serialize-diagnostics", "-arch", "-z", "-T", "-u" };
 /// Things that would be missing in the program if they were dropped.
 const refused = [_][]const u8{
-    "-fopenmp",          "-fpatchable-function-entry=", "-fsanitize-coverage", "-finstrument-functions",
-    "-fsplit-stack",     "-emit-llvm",                  "-msoft-float",
-    "-mlong-double-",    "-mcmodel=large",              "-mcmodel=medium",     "-fdirect-access-external-data",
+    "-fopenmp",          "-fpatchable-function-entry=", "-fxray-instrument",   "-finstrument-functions",
+    "-fsplit-stack",     "-emit-llvm",                  "-msoft-float",        "-fmemory-profile",
+    "-mlong-double-",    "-fdirect-access-external-data",
 };
 /// Options of Aro, by how they start.
 const for_aro = [_][]const u8{
@@ -453,12 +456,12 @@ const without_effect = [_][]const u8{
     "semantic-interposition", "lto",    "whole-program-vtables", "split-lto-unit", "color-", "diagnostics-", "caret-", "show-",
     "spell-checking", "message-length=", "error-limit=", "bracket-depth=", "constexpr-", "template-", "macro-backtrace-limit=", "debug-", "rtlib-", "addrsig-", "input-charset=UTF-8", "exec-charset=UTF-8",
     "file-prefix-map=", "standalone-debug", "limit-debug-info", "eliminate-", "merge-", "addrsig", "modules", "implicit-module", "module-",
-    "cxx-exceptions", "rtti",           "asynchronous-", "zero-initialized-in-bss", "keep-", "lax-vector-", "strict", "sanitize-trap", "sanitize-recover",
-    "sanitize-minimal-runtime", "ms-compatibility", "ms-volatile", "autolink", "threadsafe-statics", "sized-deallocation", "aligned-allocation",
+    "cxx-exceptions", "rtti",           "asynchronous-", "zero-initialized-in-bss", "keep-", "lax-vector-", "strict", 
+    "ms-compatibility", "ms-volatile", "autolink", "threadsafe-statics", "sized-deallocation", "aligned-allocation",
     "char8_t",       "coroutines",      "gnu-keywords",  "gnu-inline-asm", "asm",         "integrated-",  "verbose-asm", "temp-file",
     "reorder-",      "align-",          "gcse",          "ipa-",          "code-hoisting", "schedule-",   "cse-",        "caller-saves",
     "peephole",      "ivopts",          "web",           "split-",        "move-",        "partial-",     "prefetch-",   "crossjumping",
-    "use-line-directives", "use-init-array", "force-", "emulated-tls", "double-square-bracket-attributes", "experimental-", "clang-abi-compat=",
+    "use-line-directives", "use-init-array", "force-", "double-square-bracket-attributes", "experimental-", "clang-abi-compat=",
     "visibility-",   "xray-",           "profile-",      "coverage-",     "test-coverage", "leading-underscore", "record-", "stack-usage", "stack-size-section",
     "trigraphs",     "std",             "max-",          "single-precision-constant", "excess-precision=", "unit-at-a-time", "toplevel-reorder", "openmp",
     "ffp-", "objc-", "pascal-strings", "constant-cfstrings", "minimize-whitespace", "keep-system-includes", "memory-profile",
@@ -466,7 +469,7 @@ const without_effect = [_][]const u8{
 const without_effect_machine = [_][]const u8{
     "exec-model=", "thread-model", "save-restore", "no-save-restore", "backchain", "no-backchain", "tune=", "arch=", "cpu=", "abi=", "float-abi=", "fpu=", "red-zone", "no-red-zone", "stack", "relax", "no-relax", "implicit-float", "no-implicit-float",
     "windows", "unicode", "console", "dll", "threads", "omit-leaf-frame-pointer", "no-omit-leaf-frame-pointer", "macosx-version-min=", "macos-version-min=",
-    "strict-align", "no-strict-align", "unaligned-access", "no-unaligned-access", "32", "64", "thumb", "arm", "no-thumb", "cmodel=", "crc", "tls-", "fix-", "no-fix-",
+    "strict-align", "no-strict-align", "unaligned-access", "no-unaligned-access", "32", "64", "thumb", "arm", "no-thumb", "crc", "tls-", "fix-", "no-fix-",
     "outline", "no-outline", "implicit-it", "little-endian", "fpmath=", "ms-bitfields", "no-ms-bitfields", "sve-vector-bits=", "retpoline", "speculative-load-hardening", "seses", "lvi-",
     "abicalls", "no-abicalls", "fp32", "fp64", "fpxx", "hard-float", "nan=", "odd-spreg", "no-odd-spreg", "no-mips16", "no-micromips", "gpopt", "no-gpopt", "no-shared", "long-double-64", "secure-plt", "no-altivec", "no-vsx",
     "zarch", "no-packed-stack", "hard-dfp", "no-hard-dfp", "v8plus", "hard-quad-float", "soft-quad-float", "no-faster-structs",
@@ -512,6 +515,7 @@ fn flags(job: *Job, x: *Flags) Error!void {
             i += 1;
             if (i == args.len) break;
             if (anyStart(args[i], &refused)) return job.fail("'{s}' is not supported without Clang", .{args[i]});
+            if (starts(u8, args[i], "-fsanitize")) try codeFlag(job, x, args[i]);
             // The processor comes with the target.
             continue;
         }
@@ -558,8 +562,7 @@ fn flags(job: *Job, x: *Flags) Error!void {
         } else if (eql(u8, arg, "-fhosted")) {
             x.freestanding = false;
         } else if (eql(u8, arg, "-Wall") or eql(u8, arg, "-Wextra")) {
-            // Clang's sets of warnings; Aro shows its own, the C++ front end has them.
-            if (job.language == .cpp) try x.aro.append(arena, arg);
+            // Clang's sets of warnings; Aro shows its own, and C++ has them in cpp.sig.
         } else if (any(arg, &for_aro_exact) or anyStart(arg, &for_aro)) {
             // For the linker.
             if (starts(u8, arg, "-Wl,")) continue;
@@ -586,6 +589,7 @@ fn flags(job: *Job, x: *Flags) Error!void {
     if (!headers and job.language == .c and !any("-nostdinc", args)) try x.aro.appendSlice(arena, &.{ "-isystem", aro_headers });
     if (headers or !any("-nostdinc", args)) try x.aro.appendSlice(arena, &.{ "-idirafter", own_headers });
     if (!any("-nostdinc", args)) try x.aro.append(arena, "-nostdinc");
+    if (x.o.tsan) try x.aro.append(arena, "-D__SANITIZE_THREAD__=1");
     if (x.o.protector.macro()) |k| try x.aro.append(arena, try std.fmt.allocPrint(arena, "-D{s}={s}", .{ k[0], k[1] }));
     var room: [2][2][]const u8 = undefined;
     for (x.o.branches.macros(x.cpu.arch, &room)) |k| try x.aro.append(arena, try std.fmt.allocPrint(arena, "-D{s}={s}", .{ k[0], k[1] }));
@@ -655,20 +659,12 @@ fn codeFlag(job: *Job, x: *Flags, arg: []const u8) Error!void {
         o.builtins = false;
     } else if (eql(u8, base, "gnu89-inline")) {
         o.gnu_inline = on;
+    } else if (eql(u8, base, "emulated-tls")) {
+        o.emulated_tls = on;
     } else if (cut(u8, base, "tls-model=")) |model| {
         o.tls_model = std.meta.stringToEnum(aro.Attribute.Args.TlsModel, model) orelse return job.fail("unknown model in '{s}'", .{arg});
-    } else if (cut(u8, base, "sanitize=")) |list| {
-        var it = std.mem.splitScalar(u8, list, ',');
-        while (it.next()) |s| {
-            if (eql(u8, s, "undefined")) {
-                o.trap_undefined = on;
-            } else if (off and any(s, &.{ "all", "shift", "signed-integer-overflow", "integer-divide-by-zero", "unreachable", "vla-bound" })) {
-                // There is one switch for all of them.
-                o.trap_undefined = false;
-            } else if (on and any(s, &.{ "address", "thread", "memory", "fuzzer", "fuzzer-no-link", "leak", "cfi", "kcfi", "shadow-call-stack", "safe-stack" })) {
-                return job.fail("'-fsanitize={s}' is not supported", .{s});
-            }
-        }
+    } else if (try sanitize.flag(job, x, arg, base, on)) {
+        // It knows.
     } else if (!anyStart(base, &without_effect)) try dropped(job, arg);
 }
 fn dropped(job: *Job, arg: []const u8) Error!void {
@@ -677,6 +673,10 @@ fn dropped(job: *Job, arg: []const u8) Error!void {
 
 /// `-mavx2` and the like for one file; the others are part of the target already.
 fn machineFlag(job: *Job, x: *Flags, arg: []const u8) Error!void {
+    if (cut(u8, arg, "-mcmodel=")) |name| {
+        x.o.code_model = std.meta.stringToEnum(std.lang.CodeModel, name) orelse return job.fail("unknown code model in '{s}'", .{arg});
+        return;
+    }
     if (try branchFlag(job, x, arg)) return;
     if (eql(u8, arg, "-mstrict-align") or eql(u8, arg, "-mno-unaligned-access")) x.o.strict_align = true;
     if (eql(u8, arg, "-mno-strict-align") or eql(u8, arg, "-munaligned-access")) x.o.strict_align = false;
@@ -689,6 +689,32 @@ fn machineFlag(job: *Job, x: *Flags, arg: []const u8) Error!void {
         break;
     } else if (!anyStart(arg[2..], &without_effect_machine)) try dropped(job, arg);
     if (!off) x.cpu.features.populateDependencies(job.target.cpu.arch.allFeaturesList());
+}
+
+/// An error for a code model that would not be obeyed. After it is known where the code will be.
+pub fn checkModel(job: *Job, o: *const Module.Options) Error!void {
+    const model = o.code_model;
+    const arch = job.target.cpu.arch;
+    const what = @import("../codegen/code_model.sig").refusal(job.target, model, o.pic or o.pie) orelse if (arch.isMips() or arch.isPowerpc() or arch.isSparc() or arch == .avr or arch == .s390x) switch (model) {
+        .default, .small, .medium => return,
+        else => "this code model",
+    } else switch (arch) {
+        // Addresses are relative to the code there, everywhere.
+        .riscv32, .riscv64 => switch (model) {
+            .default, .small, .medium, .medlow, .medany => return,
+            else => "this code model",
+        },
+        .loongarch64, .loongarch32 => switch (model) {
+            .default, .small, .normal, .medium => return,
+            else => "this code model",
+        },
+        .m68k => switch (model) {
+            .default, .small, .medium, .large => return,
+            else => "this code model",
+        },
+        else => return,
+    };
+    return job.fail("'-mcmodel={t}': {s} is not supported", .{ model, what });
 }
 
 // Aro.
@@ -765,6 +791,7 @@ fn read(job: *Job, x: *Flags, d: *aro.Driver, tc: *aro.Toolchain) !void {
         errdefer gpa.free(text);
         break :macros try comp.addSourceFromOwnedBuffer("<command line>", text, .user);
     };
+    comp.langopts.thread_sanitizer = x.o.tsan;
     if (d.inputs.items.len != 1) return job.fail("expected one input file", .{});
     const source = d.inputs.items[0];
     // Exactly the target of this compilation, whatever its name says.
@@ -850,6 +877,7 @@ fn generate(job: *Job, x: *Flags, comp: *aro.Compilation, tree: *const aro.Tree,
         o.pic = false;
         o.pie = false;
     }
+    try checkModel(job, o);
     o.hosted = !x.freestanding;
     o.common = comp.code_gen_options.common;
     if (t.cpu.arch.isBpf()) {
@@ -1166,11 +1194,155 @@ test "flags: for Aro, for this compiler, and dropped" {
     try flags(&j, &x);
     try testing.expectEqualStrings("a.c", x.source.?);
     try testing.expectEqualStrings("a.o", x.output.?);
-    try testing.expect(x.o.optimize and x.o.wrapv and x.o.function_sections and !x.o.trap_undefined and !x.o.small);
+    try testing.expect(x.o.optimize and x.o.wrapv and x.o.function_sections and x.o.ubsan.on.empty() and !x.o.small);
     try testing.expect(x.o.tls_model.? == .@"initial-exec");
     try testing.expect(x.cpu.has(.x86, .avx2) and x.cpu.has(.x86, .avx));
     try testing.expect(any("-DA=1", x.aro.items) and any("inc", x.aro.items) and any("-MD", x.aro.items));
     try testing.expect(!any("-Wa,--noexecstack", x.aro.items) and !any("x86_64-unknown-linux-musl", x.aro.items));
+}
+
+test "sanitizers of the command line" {
+    const Check = opt.ubsan.Check;
+    const Wanted = struct { args: []const []const u8, fails: bool = false, on: []const Check = &.{}, off: []const Check = &.{}, trap: bool = false, stop: bool = false, tsan: bool = false, counters: bool = false, guards: bool = false };
+    const cases = [_]Wanted{
+        .{ .args = &.{ "-fsanitize=undefined", "-fno-sanitize=function,vptr,alignment" }, .on = &.{ .null, .shift_base, .signed_integer_overflow }, .off = &.{ .alignment, .unsigned_integer_overflow } },
+        .{ .args = &.{ "-fsanitize=undefined", "-fsanitize-trap=undefined" }, .on = &.{.null}, .trap = true },
+        .{ .args = &.{ "-fsanitize=undefined", "-fno-sanitize-recover=all" }, .on = &.{.null}, .stop = true },
+        .{ .args = &.{ "-fsanitize=undefined,unsigned-integer-overflow", "-fno-sanitize=undefined" }, .on = &.{.unsigned_integer_overflow}, .off = &.{.null} },
+        .{ .args = &.{ "-fsanitize=thread", "-fsanitize=fuzzer-no-link" }, .tsan = true, .counters = true },
+        .{ .args = &.{ "-fsanitize=thread,undefined", "-fno-sanitize=all" }, .off = &.{.null} },
+        .{ .args = &.{"-fsanitize-coverage=trace-pc-guard,trace-cmp"}, .guards = true },
+        .{ .args = &.{"-fsanitize-coverage=edge"}, .guards = true },
+        .{ .args = &.{"-fsanitize-coverage=stack-depth"}, .fails = true },
+        .{ .args = &.{"-fsanitize=address"}, .fails = true },
+        .{ .args = &.{"-fsanitize=vptr"}, .fails = true },
+        .{ .args = &.{"-fsanitize=undefinde"}, .fails = true },
+        .{ .args = &.{"-fsanitize-minimal-runtime"}, .fails = true },
+        .{ .args = &.{"-fno-sanitize=address"} },
+    };
+    for (cases) |k| {
+        var c: Case = try .init("x86_64-linux-gnu");
+        defer c.deinit();
+        var j = c.job(.c, k.args);
+        var x: Flags = .{ .cpu = c.target.cpu };
+        if (k.fails) {
+            try testing.expectError(error.Failed, flags(&j, &x));
+            continue;
+        }
+        try flags(&j, &x);
+        try testing.expectEqual(0, j.messages.items.len);
+        for (k.on) |y| try testing.expect(x.o.ubsan.on.has(y));
+        for (k.off) |y| try testing.expect(!x.o.ubsan.on.has(y));
+        try testing.expectEqual(k.trap, x.o.ubsan.trap.has(.null));
+        try testing.expectEqual(k.stop, x.o.ubsan.stop.has(.null));
+        try testing.expectEqual(k.tsan, x.o.tsan);
+        try testing.expectEqual(k.counters, x.o.coverage.counters);
+        try testing.expectEqual(k.guards, x.o.coverage.guards);
+    }
+}
+
+const undefined_source =
+    \\struct s { int a, b; };
+    \\enum e { one = 1 };
+    \\extern void full(char *) __attribute__((nonnull));
+    \\int sum(int a, int b) { return a + b; }
+    \\int quotient(int a, int b) { return a / b; }
+    \\int left(int a, int n) { return a << n; }
+    \\int pick(int k) { static int t[4]; return t[k]; }
+    \\int member(struct s *p) { return p->b; }
+    \\_Bool truth(_Bool *p) { return *p; }
+    \\int whole(double d) { return (int)d; }
+    \\int opposite(int a) { return -a; }
+    \\int *next(int *p, long n) { return p + n; }
+    \\int array(int n) { char v[n]; return sizeof v; }
+    \\void never(void) { __builtin_unreachable(); }
+    \\void give(char *p) { full(p); }
+    \\int zeros(unsigned x) { return __builtin_clz(x); }
+    \\__attribute__((no_sanitize("signed-integer-overflow"))) int plain(int a, int b) { return a * b; }
+    \\
+;
+test "C to text: reports of what is undefined" {
+    for ([_][]const u8{ "x86_64-linux-musl", "aarch64-macos-none", "arm-linux-musleabihf", "s390x-linux-musl" }) |triple| for ([_][]const u8{ "-O0", "-O2" }) |level| {
+        var c: Case = try .init(triple);
+        defer c.deinit();
+        const text = try testCompile(&c, undefined_source, .c, &.{ level, "-S", "-fsanitize=undefined" });
+        for ([_][]const u8{
+            "add_overflow",       "divrem_overflow", "shift_out_of_bounds",    "out_of_bounds",       "type_mismatch_v1", "load_invalid_value", "float_cast_overflow", "negate_overflow",
+            "pointer_overflow",   "vla_bound_not_positive", "builtin_unreachable", "nonnull_arg", "invalid_builtin",
+        }) |name| {
+            const full = try std.fmt.allocPrint(c.arena.allocator(), "__ubsan_handle_{s}", .{name});
+            testing.expect(std.mem.find(u8, text, full) != null) catch |e| {
+                std.debug.print("{s} {s}: no {s}\n", .{ triple, level, name });
+                return e;
+            };
+        }
+        try testing.expect(std.mem.find(u8, text, "mul_overflow") == null and std.mem.find(u8, text, "_abort") == null);
+        const stops = try testCompile(&c, undefined_source, .c, &.{ level, "-S", "-fsanitize=undefined", "-fno-sanitize-recover=all" });
+        try testing.expect(std.mem.find(u8, stops, "__ubsan_handle_add_overflow_abort") != null);
+        const traps = try testCompile(&c, undefined_source, .c, &.{ level, "-S", "-fsanitize=undefined", "-fsanitize-trap=undefined" });
+        try testing.expect(std.mem.find(u8, traps, "__ubsan") == null);
+    };
+}
+test "C to text: null for functions of the C library" {
+    const has = struct {
+        fn reports(source: []const u8, flag: []const u8) !bool {
+            var c: Case = try .init("x86_64-linux-musl");
+            defer c.deinit();
+            const all = try std.fmt.allocPrint(c.arena.allocator(), "typedef __SIZE_TYPE__ n; extern void *memcpy(void *, const void *, n); extern void *memset(void *, int, n); extern n strlen(const char *);\nchar b[80];\n{s}\n", .{source});
+            return std.mem.find(u8, try testCompile(&c, all, .c, &.{ "-O0", "-S", "-fsanitize=undefined", flag }), "nonnull_arg") != null;
+        }
+    }.reports;
+    const none = "-fno-omit-frame-pointer";
+    try testing.expect(try has("void f(char *p) { memcpy(p, b, 8); }", none));
+    try testing.expect(try has("void f(char *p) { memcpy(b, p, 80); }", none));
+    try testing.expect(try has("void f(char *p, n k) { memcpy(b, p, k); }", none));
+    try testing.expect(try has("void f(char *p) { memset(p, 0, 8); }", none));
+    try testing.expect(try has("n f(char *p) { return strlen(p); }", none));
+    try testing.expect(try has("void f(char *p) { __builtin_memcpy(p, b, 80); }", none));
+    // What has no bytes, what is there, another function, and other meanings of the names.
+    try testing.expect(!try has("void f(char *p) { memcpy(p, b, 0); }", none));
+    try testing.expect(!try has("char d[80]; void f(void) { memcpy(d, b, 8); memcpy(d, b, 80); }", none));
+    try testing.expect(!try has("n f(char *p) { return strlen(p); }", "-fno-builtin"));
+    try testing.expect(!try has("n strlen(const char *p) { return 0; } n f(char *p) { return strlen(p); }", none));
+}
+test "C to an object: sanitizers and coverage" {
+    const source = "extern void *memcpy(void *, const void *, unsigned long); extern int out(int); int g; struct s { char c[40]; };\nint f(int *p, struct s *a, struct s *b) { *a = *b; memcpy(p, a, 8); if (*p == 7) g++; __atomic_fetch_add(&g, 1, 5); switch (*p) { case 1: return out(3); case 9: return 2; } return *p; }\n__attribute__((no_sanitize(\"thread\", \"coverage\"))) int h(int *p) { return *p; }\n";
+    inline for (.{ "x86_64-linux-gnu", "aarch64-linux-gnu", "x86_64-macos-none", "aarch64-macos-none", "riscv64-linux-gnu", "loongarch64-linux-gnu" }) |triple| for ([_][]const u8{ "-O0", "-O2" }) |level| {
+        var c: Case = try .init(triple);
+        defer c.deinit();
+        const threads = try testCompile(&c, source, .c, &.{ level, "-S", "-fsanitize=thread" });
+        for ([_][]const u8{ "__tsan_init", "__tsan_func_entry", "__tsan_func_exit", "__tsan_unaligned_read4", "__tsan_atomic32_fetch_add" }) |x| try testing.expect(std.mem.find(u8, threads, x) != null);
+        _ = try testCompile(&c, source, .c, &.{ level, "-c", "-fsanitize=thread,undefined" });
+        const fuzz = try testCompile(&c, source, .c, &.{ level, "-S", "-fsanitize=fuzzer-no-link" });
+        try testing.expect(std.mem.find(u8, fuzz, "__sancov_cntrs") != null and std.mem.find(u8, fuzz, "__sancov_pcs1") != null);
+        _ = try testCompile(&c, source, .c, &.{ level, "-c", "-fsanitize=fuzzer-no-link" });
+        const guard = try testCompile(&c, source, .c, &.{ level, "-S", "-fsanitize-coverage=trace-pc-guard,trace-cmp" });
+        for ([_][]const u8{ "__sanitizer_cov_trace_pc_guard_init", "__sancov_guards", "__sanitizer_cov_trace_const_cmp4", "__sanitizer_cov_trace_switch" }) |x| try testing.expect(std.mem.find(u8, guard, x) != null);
+        _ = try testCompile(&c, source, .c, &.{ level, "-c", "-fsanitize-coverage=trace-pc-guard,trace-cmp" });
+    };
+}
+
+test "code models of x86-64 and ARM64" {
+    const Row = struct { []const u8, []const u8, ?[]const u8 };
+    inline for ([_]Row{
+        .{ "x86_64-linux-musl", "-mcmodel=large", "callq *%r10" },
+        .{ "x86_64-linux-musl", "-mcmodel=medium", "movabsq $counter, %" },
+        .{ "x86_64-linux-musl", "-mcmodel=kernel", "counter(%rip)" },
+        .{ "x86_64-linux-musl", "-mcmodel=tiny", null },
+        .{ "x86_64-windows-gnu", "-mcmodel=large", null },
+        .{ "aarch64-linux-musl", "-mcmodel=large", "#:abs_g3:counter" },
+        .{ "aarch64-linux-musl", "-mcmodel=tiny", "\tadr x" },
+        .{ "aarch64-linux-musl", "-mcmodel=kernel", null },
+    }) |row| {
+        var c: Case = try .init(row[0]);
+        defer c.deinit();
+        if (testCompile(&c, "extern int other(int);\nint counter;\nint f(int n) { counter += n; return other(n) + 1; }\n", .c, &.{ "-S", "-O1", "-fno-pic", row[1] })) |text| {
+            try testing.expect(row[2] != null and std.mem.indexOf(u8, text, row[2] orelse "") != null);
+        } else |err| {
+            try testing.expect(row[2] == null);
+            try testing.expectEqual(error.Failed, err);
+        }
+    }
 }
 
 test "flags: what would be missing is refused" {
@@ -1978,15 +2150,15 @@ test "builtins that are no functions" {
         \\typedef int i4 __attribute__((vector_size(16)));
         \\typedef unsigned char b3 __attribute__((vector_size(8)));
         \\unsigned r(unsigned a) { return __builtin_bitreverse32(a) + __builtin_bitreverse8(a) + __builtin_bitreverse16(a) + (unsigned)__builtin_bitreverse64(a); }
-        \\f4 v(f4 a, f4 b) { return __builtin_elementwise_max(__builtin_elementwise_sqrt(a), __builtin_elementwise_abs(b)); }
-        \\i4 s(i4 a, i4 b) { return __builtin_elementwise_add_sat(a, b) - __builtin_elementwise_min(a, b); }
-        \\int t(i4 a) { return __builtin_reduce_add(a) + __builtin_reduce_max(a) + __builtin_reduce_xor(a); }
+        \\void v(f4 *a, f4 *b) { *a = __builtin_elementwise_max(__builtin_elementwise_sqrt(*a), __builtin_elementwise_abs(*b)); }
+        \\void s(i4 *a, i4 *b) { *a = __builtin_elementwise_add_sat(*a, *b) - __builtin_elementwise_min(*a, *b); }
+        \\int t(i4 *a) { return __builtin_reduce_add(*a) + __builtin_reduce_max(*a) + __builtin_reduce_xor(*a); }
         \\b3 u(b3 a) { return ~a; }
         \\double p(double a, int n) { return __builtin_powi(a, n); }
         \\int k(double a, float b) { return __builtin_isfpclass(a, 0x207) + __builtin_isfpclass(b, 0x264) + __builtin_issignaling(a); }
         \\int m(void) { return __builtin_flt_rounds(); }
         \\_Bool o(long long a, unsigned b, short *q) { return __builtin_mul_overflow(a, b, q); }
-        \\_Complex int c(_Complex int a, _Complex int b) { return a / b; }
+        \\void c(_Complex int *a, _Complex int *b) { *a = *a / *b; }
         \\int far(void) { _Alignas(4096) char page[4096]; page[1] = 2; char *volatile q = page; return ((unsigned long)q & 4095) + q[1]; }
     , &all_elf, "-Wall");
     try testEverywhere(
@@ -2248,6 +2420,26 @@ test "z/Architecture and SPARC: calls, addresses, long floats, results in pieces
             if (t[3][1] == '_') try testing.expect(std.mem.find(u8, text, t[3]) != null) else try testing.expect(std.mem.find(u8, text, "_Qp_mul") != null);
             _ = try testCompile(&c, source, .c, &.{ level, "-c", "-fPIC" });
             _ = try testCompile(&c, source, .c, &.{ level, "-c" });
+        }
+    }
+}
+
+test "C: thread-local variables where a function finds them" {
+    const source =
+        \\_Thread_local int mine = 5;
+        \\static _Thread_local char zeros[20];
+        \\extern _Thread_local int theirs;
+        \\int *place(void) { static _Thread_local long own = 7; own++; mine++; zeros[own]++; return &theirs; }
+        \\
+    ;
+    inline for (.{ "x86_64-openbsd-none", "aarch64-openbsd-none", "arm-linux-android", "aarch64-linux-ohos" }) |triple| {
+        for ([_][]const u8{ "-O0", "-O2" }) |level| {
+            var c: Case = try .init(triple);
+            defer c.deinit();
+            const text = try testCompile(&c, source, .c, &.{ level, "-S", "-fPIC", "-femulated-tls" });
+            for ([_][]const u8{ "__emutls_get_address", "__emutls_v.mine:", "__emutls_t.mine:", "__emutls_v.zeros:", "__emutls_v.theirs" }) |x| try testing.expect(std.mem.find(u8, text, x) != null);
+            for ([_][]const u8{ "__emutls_t.zeros", "__emutls_v.theirs:", "tls_object" }) |x| try testing.expect(std.mem.find(u8, text, x) == null);
+            _ = try testCompile(&c, source, .c, &.{ level, "-c", "-fPIC", "-femulated-tls" });
         }
     }
 }

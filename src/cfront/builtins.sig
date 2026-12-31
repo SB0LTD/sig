@@ -14,6 +14,7 @@ const QualType = aro.QualType;
 const Lower = @import("Lower.sig");
 const Module = @import("Module.sig");
 const machine = @import("machine.sig");
+const ubsan = @import("ubsan.sig");
 const big_atomics = @import("big_atomics.sig");
 const more_builtins = @import("more_builtins.sig");
 const msvc = @import("msvc.sig");
@@ -48,7 +49,7 @@ pub fn call(l: *Lower, node: Node.Index, x: Node.BuiltinCall) Error!Value {
     if (try msvc.call(l, name, x.args, x.qt)) |v| return v;
     if (starts(u8, name, "__") or starts(u8, name, "_Interlocked")) return l.no(node, name);
     // A function of the library that the program did not declare.
-    if (try simple(l, name, x.args)) |v| return v;
+    if (try simple(l, .{ .name = name }, x.args)) |v| return v;
     return external(l, name, name, x, x.args.len);
 }
 
@@ -62,11 +63,13 @@ pub fn library(l: *Lower, name: []const u8, node: Node.Index, c: Node.Call) Erro
     if (try vectors.library(l, node, name, c)) |v| return v;
     if (l.m.format == .coff) if (try msvc.call(l, name, c.args, c.qt)) |v| return v;
     if (l.m.isKernel() and c.args.len == 3 and (eql(u8, name, "memcmp") or eql(u8, name, "bcmp"))) return .{ .v = try compared(l, node, c.args) };
-    return simple(l, name, c.args);
+    const params: []const aro.Type.Func.Param = if (c.callee.qt(l.tree).get(l.comp, .pointer)) |p| if (p.child.get(l.comp, .func)) |f| f.params else &.{} else &.{};
+    return simple(l, .{ .name = name, .callee = c.callee, .params = params }, c.args);
 }
 
 /// Copies whose size is known and small.
-fn simple(l: *Lower, name: []const u8, args: []const Node.Index) Error!?Value {
+fn simple(l: *Lower, to: ubsan.Called, args: []const Node.Index) Error!?Value {
+    const name = to.name.?;
     if (args.len != 3) return null;
     const copy = eql(u8, name, "memcpy") or eql(u8, name, "memmove");
     if (!copy and !eql(u8, name, "memset")) return null;
@@ -83,6 +86,7 @@ fn simple(l: *Lower, name: []const u8, args: []const Node.Index) Error!?Value {
         if (eql(u8, name, "memmove") and l.m.o.strict_align and n > @min(64, 20 * least)) return null;
         const d = (try l.expr(args[0])).v;
         const s = (try l.expr(args[1])).v;
+        try ubsan.arguments(l, to, args, &[_]Value{ .{ .v = d }, .{ .v = s } });
         // Everything is read before anything is written, so the two may overlap.
         // Of the places it is mostly known only what `char` needs.
         try l.copy(.{ .p = d, .loose = to_loose }, .{ .p = s, .loose = from_loose }, @intCast(n));
@@ -91,15 +95,16 @@ fn simple(l: *Lower, name: []const u8, args: []const Node.Index) Error!?Value {
     const byte = l.intConst(args[1]) orelse return null;
     if ((byte != 0 and !kernel) or !l.isPure(args[1])) return null;
     const d = (try l.expr(args[0])).v;
-    const to: Ref = .{ .p = d, .loose = to_loose };
+    try ubsan.arguments(l, to, args, &[_]Value{.{ .v = d }});
+    const at: Ref = .{ .p = d, .loose = to_loose };
     if (byte & 0xff == 0) {
-        try l.clear(to, @intCast(n));
+        try l.clear(at, @intCast(n));
         return .{ .v = d };
     }
     var off: i64 = 0;
     while (off < n) {
         const w: u32 = if (n - off >= 8) 8 else if (n - off >= 4) 4 else if (n - off >= 2) 2 else 1;
-        try l.store(.int(w), Lower.at(to, off), try l.con(.int(w), (byte & 0xff) *% 0x0101_0101_0101_0101), false);
+        try l.store(.int(w), Lower.at(at, off), try l.con(.int(w), (byte & 0xff) *% 0x0101_0101_0101_0101), false);
         off += w;
     }
     return .{ .v = d };
@@ -163,6 +168,8 @@ fn external(l: *Lower, name: []const u8, to: []const u8, x: Node.BuiltinCall, co
         const qt = n.qt(l.tree);
         a.* = .{ .x = try l.expr(n), .qt = qt, .t = try l.abiType(qt), .named = i < fn_ty.params.len };
     }
+    const plain = std.mem.cutPrefix(u8, to, "__") orelse to;
+    try ubsan.arguments(l, .{ .name = std.mem.cutSuffix(u8, plain, "_chk") orelse plain }, x.args[0..count], args);
     return l.call(.{ .sym = try l.m.library(to) }, l.m.abi, fn_ty.kind == .variadic, l.repOf(x.qt), try l.abiResult(x.qt), args, false, null);
 }
 
@@ -177,7 +184,7 @@ fn checked(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8, b
             const n: ?i64 = if (starts(u8, plain, "mem") and args.len == 3) l.intConst(args[2]) else null;
             if (n == null or n.? < 0 or n.? > size) return external(l, name, base, x, x.args.len);
         }
-        if (try simple(l, plain, args)) |v| return v;
+        if (try simple(l, .{ .name = plain }, args)) |v| return v;
         return external(l, name, plain, x, args.len);
     }
     if (ends(u8, plain, "printf")) return external(l, name, base, x, x.args.len);
@@ -213,6 +220,11 @@ fn objectSize(l: *Lower, node: Node.Index, kind: i64) i64 {
     const r = pointee(l, node, 0) orelse return if (kind & 2 != 0) 0 else -1;
     const left = if (kind & 1 != 0) r.part -| r.part_off else r.size -| r.off;
     return if (r.off < 0 or r.part_off < 0 or left < 0) 0 else left;
+}
+/// How many bytes the object still has from `node`, an lvalue, on; null: nobody knows.
+pub fn bytesAt(l: *Lower, node: Node.Index) ?u64 {
+    const r = placeOf(l, node, 0) orelse return null;
+    return if (r.off < 0) 0 else @intCast(@max(0, r.size -| r.off));
 }
 fn entire(l: *Lower, qt: QualType) ?Room {
     if (qt.is(l.comp, .func)) return null;
@@ -398,7 +410,8 @@ fn own(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Error
         return v;
     }
     if (eql(u8, name, "unreachable")) {
-        if (l.m.o.trap_undefined) try l.stop(.trap) else try l.stop(.unreach);
+        l.at_node = node;
+        try opt.ubsan.never(l, .@"unreachable");
         return .none;
     }
     if (eql(u8, name, "trap") or eql(u8, name, "verbose_trap")) {
@@ -406,9 +419,32 @@ fn own(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Error
         return .none;
     }
     if (eql(u8, name, "debugtrap")) return try breakpoint(l);
+    if (eql(u8, name, "assume") and opt.ubsan.on(l, .builtin) and l.isPure(args[0])) {
+        const v = try l.truth(try l.expr(args[0]), l.repOf(args[0].qt(l.tree)));
+        l.at_node = node;
+        try opt.ubsan.assumption(l, try l.binc(.xor, .i8, v, 1));
+        return .none;
+    }
     if (is(name, &.{ "assume", "assume_separate_storage", "assume_dereferenceable" })) return .none;
-    if (is(name, &.{ "prefetch", "va_end", "ms_va_end" })) {
+    if (is(name, &.{ "va_end", "ms_va_end" })) {
         try effects(l, args);
+        return .none;
+    }
+    if (eql(u8, name, "prefetch")) {
+        const p = switch (try l.expr(args[0])) {
+            .v => |v| v,
+            else => return l.no(node, name),
+        };
+        try effects(l, args[1..]);
+        // V8 has no such instruction.
+        if (l.m.arch == .sparc and l.m.sparc.model == .v8) return .none;
+        const locality = if (args.len > 2) l.intConst(args[2]) orelse 3 else 3;
+        var buffer: [80]u8 = undefined;
+        const line = (opt.prefetch.line(&buffer, l.m.arch, .{
+            .write = args.len > 1 and (l.intConst(args[1]) orelse 0) == 1,
+            .locality = @intCast(std.math.clamp(locality, 0, 3)),
+        }) catch unreachable) orelse return .none;
+        _ = try l.blob(line[1], &.{.{ p, Loc.gp(line[0]) }}, .{});
         return .none;
     }
     if (eql(u8, name, "constant_p")) return try number(l, qt, 0);
@@ -418,7 +454,11 @@ fn own(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Error
     }
     if (eql(u8, name, "classify_type")) return try number(l, qt, classify(l, args[0].qt(l.tree)));
     if (is(name, &.{ "offsetof", "bitoffsetof" })) {
+        // No object is there, and none is used.
+        const before = l.san;
+        l.san.on = .none;
         const r = try l.lval(args[0]);
+        l.san = before;
         const bytes = try l.addr(r.ref);
         if (name[0] == 'o') return try result(l, qt, bytes, l.ptr);
         return try result(l, qt, try l.binc(.add, l.ptr, try l.binc(.shl, l.ptr, bytes, 3), if (r.bits) |b| (if (l.isBig() and b.unit != .void) b.unit.bits() - b.shift - b.width else b.shift) else 0), l.ptr);
@@ -528,6 +568,10 @@ fn own(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Error
         // Narrow ones: extended with zeros whatever the sign says.
         if (from.ty.size() < 4) v = try l.conv(.zext, .i32, from.ty, v);
         if (from.bits < t.bits() and from.signed) v = try l.binc(.@"and", t, v, (@as(i64, 1) << @intCast(from.bits)) -% 1);
+        if (which < 2 and args.len == 1) {
+            l.at_node = node;
+            try opt.ubsan.zeros(l, if (which == 0) .clz else .ctz, v);
+        }
         const r = switch (which) {
             0 => try l.binc(.sub, t, try leading(l, t, v), t.bits() - from.bits),
             1 => try l.un(.ctz, t, v),
@@ -579,7 +623,7 @@ fn own(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Error
 
     if (is(name, &.{ "memcpy", "memmove", "memset", "memcpy_inline", "memset_inline" })) {
         const plain = if (starts(u8, name, "memset")) "memset" else if (starts(u8, name, "memcpy")) "memcpy" else "memmove";
-        if (try simple(l, plain, args)) |v| return if (l.repOf(qt) == .none) .none else v;
+        if (try simple(l, .{ .name = plain }, args)) |v| return if (l.repOf(qt) == .none) .none else v;
         if (plain.len != name.len) return try external(l, try std.fmt.allocPrint(l.arena, "__builtin_{s}", .{plain}), plain, x, args.len);
         return null;
     }

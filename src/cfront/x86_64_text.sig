@@ -231,7 +231,7 @@ const Text = struct {
         };
         switch (m.op) {
             // Nobody asks for tables or masks here (`Options`).
-            .jump_table, .jump_entry, .vmins, .vmaxs, .vminu, .vmaxu, .vcmpeq, .vcmpgt, .vcmp, .vandn, .vblend => return error.Unsupported,
+            .jump_table, .jump_entry, .vmins, .vmaxs, .vminu, .vmaxu, .vcmpeq, .vcmpgt, .vcmp, .vandn, .vblend, .vbits, .vpack => return error.Unsupported,
             .mov => {
                 if (m.b == .imm) {
                     const x = m.b.imm;
@@ -254,8 +254,9 @@ const Text = struct {
             .lea => try t.sized("lea", m.b, m.d, if (ty == .i32) .i32 else .i64),
             .lea_sym => {
                 const s = &t.m.syms.items[m.aux];
+                const far = t.m.o.code_model == .medium or t.m.o.code_model == .large;
                 switch (s.kind) {
-                    .direct => try t.p("\tleaq {s}(%rip), {s}\n", .{ s.text, gp(m.d, .i64) }),
+                    .direct => if (far) try t.p("\tmovabsq ${s}, {s}\n", .{ s.text, gp(m.d, .i64) }) else try t.p("\tleaq {s}(%rip), {s}\n", .{ s.text, gp(m.d, .i64) }),
                     .indirect => try t.p("\tmovq {s}{s}(%rip), {s}\n", .{ s.text, if (t.m.format == .coff) "" else "@GOTPCREL", gp(m.d, .i64) }),
                     .blob => return error.Unsupported,
                 }
@@ -359,7 +360,10 @@ const Text = struct {
             .call_sym => {
                 const s = &t.m.syms.items[m.aux];
                 switch (s.kind) {
-                    .direct => try t.p("\tcallq {s}{s}\n", .{ s.text, if (t.m.format == .elf) "@PLT" else "" }),
+                    .direct => if (t.m.o.code_model == .large)
+                        try t.p("\tmovabsq ${s}, {s}\n\tcallq *{s}\n", .{ s.text, gp(opt.regalloc.scratch_gp, .i64), gp(opt.regalloc.scratch_gp, .i64) })
+                    else
+                        try t.p("\tcallq {s}{s}\n", .{ s.text, if (t.m.format == .elf) "@PLT" else "" }),
                     .indirect => try t.p("\tcallq *{s}{s}(%rip)\n", .{ s.text, if (t.m.format == .coff) "" else "@GOTPCREL" }),
                     .blob => try writeBlob(t.m, s.text, t.l.f.out_args),
                 }

@@ -1,8 +1,5 @@
 #skip wasm32-wasi-none-baseline-whole-llvm-debug
 #skip wasm32-wasi-none-baseline-whole-selfhosted-debug
-#skip x86_64-linux-musl-baseline-whole-selfhosted-debug
-#skip x86_64-macos-none-baseline-whole-selfhosted-debug
-#skip x86_64-windows-gnu-baseline-whole-selfhosted-debug
 
 #sig build-exe {
 --name test

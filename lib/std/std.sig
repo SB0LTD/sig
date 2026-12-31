@@ -186,8 +186,11 @@ pub const Options = struct {
     /// switch expression, possibly introduce a new error in the error set, and
     /// send a patch to Sig.
     unexpected_error_tracing: bool = @import("builtin").mode == .debug and switch (@import("builtin").zig_backend) {
-        .stage2_llvm, .stage2_x86_64 => true,
-        else => false,
+        // `debug.defaultPanic` prints nothing for these either.
+        .stage2_aarch64 => @import("builtin").os.tag != .sb0,
+        .stage2_loongarch => @import("builtin").cpu.arch != .loongarch32,
+        .stage2_avr, .stage2_bpf, .stage2_c, .stage2_spirv => false,
+        else => true,
     },
 
     /// TODO This is a separate decl instead of a field as a workaround around

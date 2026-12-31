@@ -6,6 +6,15 @@ pt: Zcu.PerThread,
 atom_id: link.File.AtomId,
 /// `.none` for what is generated for a type.
 func_index: InternPool.Index,
+/// How far away things may be.
+reach: enum {
+    /// Everything is within 2 GB, or in the lowest or highest 2 GB.
+    near,
+    /// The functions are. (`-mcmodel=medium`)
+    near_code,
+    /// Nothing is. (`-mcmodel=large`)
+    far,
+} = .near,
 debug_output: link.File.DebugInfoOutput,
 w: *std.Io.Writer,
 
@@ -24,6 +33,12 @@ pub const Error = Lower.Error || codegen.Error || std.Io.Writer.Error || error{
 pub fn emitMir(emit: *Emit) Error!void {
     const comp = emit.bin_file.comp;
     const gpa = comp.gpa;
+    const mod = if (emit.func_index == .none) comp.root_mod else emit.pt.zcu.navFileScope(emit.pt.zcu.funcInfo(emit.func_index).owner_nav).mod.?;
+    emit.reach = if (emit.bin_file.cast(.elf) == null and emit.bin_file.cast(.elf2) == null) .near else switch (mod.code_model) {
+        .medium => .near_code,
+        .large => .far,
+        else => .near,
+    };
     // One more for the end: a jump to code that is never reached can go there.
     try emit.code_offset_mapping.resize(gpa, emit.lower.mir.instructions.len + 1);
     emit.relocs.clearRetainingCapacity();
@@ -175,7 +190,12 @@ pub fn emitMir(emit: *Emit) Error!void {
                 .inst, .table => {},
                 .symbol => |target| {
                     switch (lowered_inst.encoding.mnemonic) {
-                        .call => {
+                        .call => if (emit.reach == .far) {
+                            // No argument is there.
+                            try emit.loadFar(.r10, target, reloc.off);
+                            try emit.encodeInst(try .new(.none, .call, &.{.{ .reg = .r10 }}, emit.lower.target), &.{});
+                            continue :lowered_inst;
+                        } else {
                             reloc.target = .{ .branch = target };
                             if (target.is_dll_import and emit.bin_file.cast(.coff) != null) {
                                 try emit.encodeInst(try .new(.none, .call, &.{
@@ -188,7 +208,18 @@ pub fn emitMir(emit: *Emit) Error!void {
                         },
                         else => {},
                     }
-                    if (emit.bin_file.cast(.elf) != null or emit.bin_file.cast(.elf2) != null) {
+                    if (emit.reach != .near) {
+                        const to = lowered_inst.ops[0].reg.to64();
+                        try emit.loadFar(to, target, reloc.off);
+                        switch (lowered_inst.encoding.mnemonic) {
+                            .lea => {},
+                            .mov => try emit.encodeInst(try .new(.none, .mov, &.{
+                                lowered_inst.ops[0],
+                                .{ .mem = .initSib(lowered_inst.ops[reloc.op_index].mem.sib.ptr_size, .{ .base = .{ .reg = to } }) },
+                            }, emit.lower.target), &.{}),
+                            else => unreachable,
+                        }
+                    } else if (emit.bin_file.cast(.elf) != null or emit.bin_file.cast(.elf2) != null) {
                         if (!comp.config.pic) switch (lowered_inst.encoding.mnemonic) {
                             .lea => try emit.encodeInst(try .new(.none, .mov, &.{
                                 lowered_inst.ops[0],
@@ -293,7 +324,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                     });
                     continue :lowered_inst;
                 },
-                .branch, .tls => unreachable,
+                .branch, .tls, .far => unreachable,
                 .tlv => |target| {
                     if (emit.bin_file.cast(.elf) != null or emit.bin_file.cast(.elf2) != null) {
                         // TODO handle extern TLS vars, i.e., emit GD model
@@ -719,6 +750,14 @@ pub fn emitMir(emit: *Emit) Error!void {
                 .pseudo_jmp_extern_func => {
                     // A call with another opcode.
                     const start = emit.w.end;
+                    if (emit.reach == .far) {
+                        try emit.loadFar(.r10, .{
+                            .symbol = try emit.functionSymbol(mir_inst.data.extern_func.toSlice(&emit.lower.mir).?),
+                            .is_extern = true,
+                        }, 0);
+                        try emit.encodeInst(try .new(.none, .jmp, &.{.{ .reg = .r10 }}, emit.lower.target), &.{});
+                        continue;
+                    }
                     try emit.encodeInst(try .new(.none, .call, &.{
                         .{ .imm = .s(0) },
                     }, emit.lower.target), &.{.{
@@ -820,6 +859,8 @@ const RelocInfo = struct {
         symbol: Symbol,
         tlv: Symbol,
         tls: link.File.SymbolId,
+        /// All 64 bits of the address, in an ELF file.
+        far: Symbol,
 
         const Symbol = struct {
             symbol: link.File.SymbolId,
@@ -841,6 +882,15 @@ fn functionSymbol(emit: *Emit, name: []const u8) Error!link.File.SymbolId {
     } else if (emit.bin_file.cast(.coff)) |coff| {
         return @fromBackingInt(@intCast(@backingInt(try coff.globalSymbol(.{ .name = name }))));
     } else return emit.fail("external symbol unimplemented for {s}", .{@tagName(emit.bin_file.tag)});
+}
+
+/// `movabs reg, symbol + off`
+fn loadFar(emit: *Emit, reg: bits.Register, target: RelocInfo.Target.Symbol, off: i32) Error!void {
+    try emit.encodeInst(try .new(.none, .mov, &.{
+        .{ .reg = reg },
+        // Too large for any shorter form; the relocation replaces it.
+        .{ .imm = .u(std.math.maxInt(u63)) },
+    }, emit.lower.target), &.{.{ .op_index = 1, .off = off, .target = .{ .far = target } }});
 }
 
 fn encodeInst(emit: *Emit, lowered_inst: Instruction, reloc_info: []const RelocInfo) Error!void {
@@ -973,6 +1023,21 @@ fn encodeInst(emit: *Emit, lowered_inst: Instruction, reloc_info: []const RelocI
         ) else return emit.fail("TODO implement {s} reloc for {s}", .{
             @tagName(reloc.target), @tagName(emit.bin_file.tag),
         }),
+        .far => |target| if (emit.bin_file.cast(.elf)) |elf_file| {
+            const zo = elf_file.zigObjectPtr().?;
+            const atom = zo.symbol(@backingInt(emit.atom_id)).atom(elf_file).?;
+            try atom.addReloc(gpa, .{
+                .offset = end_offset - 8,
+                .info = .{ .type = @intCast(@backingInt(std.elf.R_X86_64.@"64")), .sym = @intCast(@backingInt(target.symbol)) },
+                .addend = reloc.off,
+            }, zo);
+        } else if (emit.bin_file.cast(.elf2)) |elf| try elf.addAtomReloc(
+            emit.atom_id,
+            end_offset - 8,
+            target.symbol,
+            reloc.off,
+            .{ .X86_64 = .@"64" },
+        ) else unreachable,
         .tls => |target_symbol| if (emit.bin_file.cast(.elf)) |elf_file| {
             const zo = elf_file.zigObjectPtr().?;
             const atom = zo.symbol(@backingInt(emit.atom_id)).atom(elf_file).?;

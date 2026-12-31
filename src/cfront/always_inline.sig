@@ -21,6 +21,7 @@ const Lower = @import("Lower.sig");
 const Module = @import("Module.sig");
 const machine = @import("machine.sig");
 const vectors = @import("x86_vectors.sig");
+const ubsan = @import("ubsan.sig");
 const Error = Lower.Error;
 const Value = Lower.Value;
 const Ref = Lower.Ref;
@@ -150,6 +151,7 @@ fn build(m: *Module, g: *Module.Global, insts: u32) Error!?*const Kept {
         .ret_qt = fn_ty.return_type,
         .body = node.body.?,
         .inlined = true,
+        .san = ubsan.options(m, g),
     };
     f.ptr = l.ptr;
     var halves: ir.Halves = .{};
@@ -265,6 +267,9 @@ pub fn returnValue(l: *Lower, x: Value) Error!void {
 pub fn call(l: *Lower, node: Node.Index, c: Node.Call, g: *Module.Global, into: ?Ref) Error!?Value {
     if (!g.always_inline or !machine.isX86(l.m.arch)) return null;
     try vectors.checkInline(l, node, g);
+    // What the sanitizers leave out they leave out of a whole function.
+    if (l.m.o.tsan and g.no_tsan != l.g.no_tsan) return null;
+    if (l.m.o.coverage.places() and g.no_coverage != l.g.no_coverage) return null;
     const def = (g.def orelse return null).get(l.tree).function;
     const fn_ty = def.qt.get(l.comp, .func) orelse return null;
     if (fn_ty.params.len != c.args.len) return null;
@@ -284,6 +289,8 @@ pub fn call(l: *Lower, node: Node.Index, c: Node.Call, g: *Module.Global, into: 
             a.* = .{ .at = t };
         }
     }
+    l.at_node = node;
+    try ubsan.arguments(l, .{ .callee = c.callee, .params = fn_ty.params, .name = null }, c.args, args);
     var list: std.ArrayList([2]u32) = .empty;
     var dst: Ref = undefined;
     if (k.ret == .pointer) {

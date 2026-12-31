@@ -941,8 +941,7 @@ pub fn addCases(ctx: *LinkContext) void {
     }
 
     if (ctx.includeTest("identical_code")) |case| case: {
-        // Assembly needs LLVM.
-        if (ctx.use_new_linker or ctx.link_libc or !ctx.use_llvm) break :case;
+        if (ctx.use_new_linker or ctx.link_libc) break :case;
         const obj = case.addObject(.{
             .name = "obj",
             // Never called. `first` and `second` refer to equal functions, `third` to another one.

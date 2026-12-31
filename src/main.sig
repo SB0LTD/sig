@@ -359,10 +359,10 @@ fn mainArgs(
         .dlltool, .ranlib, .lib, .ar => {
             dev.check(.ar_command);
             const own_ar = @import("ar.sig");
-            // SIG_AR=sig chooses our own tools in a compiler that also has LLVM's.
+            // SIG_AR=llvm chooses LLVM's tools in a compiler that still has them.
             if (own_ar.have) {
                 const choice = environ_map.get("SIG_AR") orelse "";
-                if (!build_options.have_llvm or mem.eql(u8, choice, "sig"))
+                if (!build_options.have_llvm or !mem.eql(u8, choice, "llvm"))
                     return process.exit(try own_ar.main(arena, io, environ_map, args[1..]));
             }
             return process.exit(try llvmArMain(arena, args));
@@ -625,12 +625,9 @@ const compile_usage =
     \\  --libc [file]                    Provide a file which specifies libc paths
     \\  -x [language]                    Treat subsequent input files as having type <language>
     \\  --error-limit [num]              Set the maximum amount of distinct error values
-    \\  -fllvm                           Force using LLVM as the codegen backend
-    \\  -fno-llvm                        Prevent using LLVM as the codegen backend
-    \\  -flibllvm                        Force using the LLVM API in the codegen backend
-    \\  -fno-libllvm                     Prevent using the LLVM API in the codegen backend
-    \\  -fclang                          Force using Clang as the C/C++ compilation backend
-    \\  -fno-clang                       Prevent using Clang as the C/C++ compilation backend
+    \\  -fllvm, -flibllvm, -fclang       Use LLVM or Clang (only in a compiler that was built with them)
+    \\  -fno-llvm, -fno-libllvm,
+    \\  -fno-clang                       (default) Sig's own code generators and C/C++ compiler
     \\  -fPIE                            Force-enable Position Independent Executable
     \\  -fno-PIE                         Force-disable Position Independent Executable
     \\  -flto                            Force-enable Link Time Optimization (requires LLVM extensions)
@@ -665,8 +662,8 @@ const compile_usage =
     \\    plan9                   Plan 9 from Bell Labs object format
     \\    spirv                   Standard, Portable Intermediate Representation V (SPIR-V)
     \\    wasm                    WebAssembly
-    \\    hex  (planned feature)  Intel IHEX
-    \\    raw  (planned feature)  Dump machine code directly
+    \\    hex                     A program as Intel HEX, for programmers of flash memory
+    \\    raw                     A program as the bytes that it puts into memory
     \\  -mcpu [cpu]               Specify target CPU and feature set
     \\  -mcmodel=[model]          Limit range of code and data virtual addresses
     \\    default
@@ -753,7 +750,7 @@ const compile_usage =
     \\  --force_undefined [name]       Specify the symbol must be defined for the link to succeed
     \\  -fsoname[=name]                Override the default SONAME value
     \\  -fno-soname                    Disable emitting a SONAME
-    \\  -flld                          Force using LLD as the linker
+    \\  -flld                          Use LLD as the linker (only in a compiler that was built with it)
     \\  -fno-lld                       Prevent using LLD as the linker
     \\  -fcompiler-rt                  Always include compiler-rt symbols in output
     \\  -fno-compiler-rt               Prevent including compiler-rt symbols in output
@@ -3538,6 +3535,7 @@ fn buildOutputType(
     create_module.opts.emit_llvm_ir = emit_llvm_ir != .no;
     create_module.opts.emit_llvm_bc = emit_llvm_bc != .no;
     create_module.opts.emit_bin = emit_bin != .no;
+    create_module.opts.any_linker_scripts = linker_script != null or version_script != null or linker_defsyms.items.len != 0;
     create_module.opts.any_c_source_files = create_module.c_source_files.items.len != 0;
 
     const main_mod = try createModule(gpa, arena, io, &create_module, 0, null, color, environ_map);
@@ -3630,9 +3628,23 @@ fn buildOutputType(
         };
     }
 
+    // On macOS and WebAssembly linkers take out every function by itself anyway, and so do ours from
+    // the code of the same compilation.
+    if (target.ofmt == .coff and !create_module.resolved_options.use_llvm and create_module.resolved_options.have_zcu and
+        (create_module.opts.function_sections == true or create_module.opts.data_sections == true) and
+        switch (create_module.resolved_options.output_mode) {
+            .Exe => false,
+            .Lib => create_module.resolved_options.link_mode == .static,
+            .Obj => true,
+        })
+        fatal("-ffunction-sections and -fdata-sections are not supported for object files of Sig code in the format COFF", .{});
+
     if (linker_defsyms.items.len != 0 and !(target.ofmt == .coff and !create_module.resolved_options.use_lld) and
         (target.ofmt != .elf or create_module.resolved_options.use_new_linker))
         fatal("this linker does not support --defsym", .{});
+    if ((linker_script != null or version_script != null) and
+        (target.ofmt == .elf and create_module.resolved_options.use_new_linker))
+        fatal("this linker does not support linker scripts and version scripts yet", .{});
 
     if (target.ofmt != .coff) {
         if (manifest_file != null) {
@@ -3687,7 +3699,7 @@ fn buildOutputType(
                     .root_name = root_name,
                     .cpu_arch = target.cpu.arch,
                     .os_tag = target.os.tag,
-                    .ofmt = target.ofmt,
+                    .ofmt = create_module.resolved_options.image.format(target),
                     .abi = target.abi,
                     .output_mode = create_module.resolved_options.output_mode,
                     .link_mode = create_module.resolved_options.link_mode,
@@ -4345,7 +4357,9 @@ fn createModule(
         }
 
         const target_query = std.sig.parseTargetQueryOrReportFatalError(arena, target_parse_options);
-        const target = std.sig.resolveTargetQueryOrFatal(io, arena, target_query);
+        var target = std.sig.resolveTargetQueryOrFatal(io, arena, target_query);
+        const image: Compilation.Config.Image = .take(&target);
+        if (parent == null) create_module.opts.image = image;
         break :t .{
             .result = target,
             .is_native_os = target_query.isNativeOs(),
@@ -4553,11 +4567,11 @@ fn createModule(
             error.ThreadsRequireSharedMemory => fatal("threads require shared memory", .{}),
             error.EmittingLlvmModuleRequiresLlvmBackend => fatal("emitting an LLVM module requires using the LLVM backend", .{}),
             error.LlvmLacksTargetSupport => fatal("LLVM lacks support for the specified target", .{}),
-            error.ZigLacksTargetSupport => fatal("compiler backend unavailable for the specified target", .{}),
+            error.ZigLacksTargetSupport => fatal("Sig does not generate code for {t}: only LLVM did, which is no longer part of Sig", .{target.cpu.arch}),
             error.EmittingBinaryRequiresLlvmLibrary => fatal("producing machine code via LLVM requires using the LLVM library", .{}),
             error.LldIncompatibleObjectFormat => fatal("using LLD to link {s} files is unsupported", .{@tagName(target.ofmt)}),
             error.LldIncompatibleWithSelfHostedBackend => fatal("self-hosted backends do not support linking with LLD", .{}),
-            error.LtoRequiresLld => fatal("LTO requires using LLD", .{}),
+            error.LtoRequiresLld => fatal("link-time optimization of this compiler requires LLVM and LLD", .{}),
             error.SanitizeThreadRequiresLibCpp => fatal("thread sanitization is (for now) implemented in C++, so it requires linking libc++", .{}),
             error.LibCRequiresLibUnwind => fatal("libc of the specified target requires linking libunwind", .{}),
             error.LibCppRequiresLibUnwind => fatal("libc++ requires linking libunwind", .{}),
@@ -4575,12 +4589,12 @@ fn createModule(
             error.DynamicLibraryPrecludesPie => fatal("dynamic libraries cannot be position independent executables", .{}),
             error.TargetRequiresPie => fatal("the specified target requires position independent executables", .{}),
             error.SanitizeThreadRequiresPie => fatal("thread sanitization requires position independent executables", .{}),
-            error.SanitizeThreadRequiresLlvmBackend => fatal("thread sanitization of this target requires the LLVM backend", .{}),
-            error.FuzzRequiresLlvmBackend => fatal("fuzzing requires the LLVM backend, except for the tests of an x86_64, aarch64, riscv64 or loongarch64 target", .{}),
+            error.SanitizeThreadUnsupportedByBackend => fatal("thread sanitization is not implemented for {t}-{t}", .{ target.cpu.arch, target.os.tag }),
+            error.FuzzUnsupportedByBackend => fatal("-ffuzz needs an x86_64, aarch64, riscv64 or loongarch64 target, and -fsanitize-coverage-trace-pc-guard one with ELF or Mach-O files", .{}),
             error.BackendLacksErrorTracing => fatal("the selected backend has not yet implemented error return tracing", .{}),
-            error.LlvmLibraryUnavailable => fatal("zig was compiled without LLVM libraries", .{}),
-            error.LldUnavailable => fatal("zig was compiled without LLD libraries", .{}),
-            error.ClangUnavailable => fatal("zig was compiled without Clang libraries", .{}),
+            error.LlvmLibraryUnavailable => fatal("LLVM is no longer part of Sig: -fllvm, -flibllvm and LLVM IR or bitcode as output are not available", .{}),
+            error.LldUnavailable => fatal("LLD is no longer part of Sig: -flld is not available", .{}),
+            error.ClangUnavailable => fatal("Clang is no longer part of Sig: -fclang is not available", .{}),
             error.DllExportFnsRequiresWindows => fatal("only Windows OS targets support DLLs", .{}),
             error.NewLinkerIncompatibleWithLld => fatal("using the new linker is incompatible with using lld", .{}),
             error.NewLinkerIncompatibleObjectFormat => fatal("no new linker available for '{t}' files", .{target.ofmt}),
@@ -4588,7 +4602,10 @@ fn createModule(
             error.Sb0RequiresSb0Abi => fatal("Sb0 backend requires sb0 ABI", .{}),
             error.Sb0RequiresNativeObjectFormat => fatal("Sb0 backend requires native object format", .{}),
             error.Sb0RequiresSelfHostedBackend => fatal("Sb0 targets are served by the self-hosted backend; -fllvm is not supported", .{}),
-            error.LegalizeAllRequiresLlvm => fatal("'-flegalize-all' requires the LLVM backend", .{}),
+            error.OldLinkerLacksTargetSupport => fatal("-fno-new-linker is not available for {t}", .{target.cpu.arch}),
+            error.LinkerLacksTargetSupport => fatal("Sig does not link programs for {t}: only LLVM's linker did, which is no longer part of Sig", .{target.cpu.arch}),
+            error.ImageOfObject => fatal("-ofmt={t} is for programs: object files and static libraries still have relocations", .{create_module.opts.image}),
+            error.ImageIncremental => fatal("-ofmt={t} is not available with -fincremental", .{create_module.opts.image}),
         };
     }
 
@@ -5900,7 +5917,7 @@ fn clangOrQueries(arena: Allocator, io: Io, environ_map: *const process.Environ.
 
 pub fn clangMain(alloc: Allocator, args: []const []const u8) error{OutOfMemory}!u8 {
     if (!build_options.have_llvm)
-        fatal("`zig cc` and `zig c++` unavailable: compiler built without LLVM extensions", .{});
+        fatal("this use of `sig cc` and `sig c++` needs Clang, which is no longer part of Sig", .{});
 
     var arena_instance = std.heap.ArenaAllocator.init(alloc);
     defer arena_instance.deinit();
@@ -5914,7 +5931,7 @@ pub fn clangMain(alloc: Allocator, args: []const []const u8) error{OutOfMemory}!
 
 pub fn llvmArMain(alloc: Allocator, args: []const []const u8) error{OutOfMemory}!u8 {
     if (!build_options.have_llvm)
-        fatal("`sig ar`, `sig dlltool`, `sig ranlib`, and `sig lib` unavailable: compiler built without LLVM and without zpm's archive library", .{});
+        fatal("`sig ar`, `sig dlltool`, `sig ranlib`, and `sig lib` unavailable: this compiler was built without zpm's archive library", .{});
 
     var arena_instance = std.heap.ArenaAllocator.init(alloc);
     defer arena_instance.deinit();
@@ -5937,7 +5954,7 @@ pub fn lldMain(
     can_exit_early: bool,
 ) error{OutOfMemory}!u8 {
     if (!build_options.have_llvm)
-        fatal("`zig {s}` unavailable: compiler built without LLVM extensions", .{args[0]});
+        fatal("`sig {s}` is LLD, which is no longer part of Sig: use `sig cc`, or `sig build-exe` and `sig build-lib` with object files", .{args[0]});
 
     // Print a warning if lld is called multiple times in the same process,
     // since it may misbehave

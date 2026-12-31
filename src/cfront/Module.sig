@@ -20,6 +20,7 @@ const recipes = @import("recipes.sig");
 const machine = @import("machine.sig");
 const wasm_text = @import("wasm_text.sig");
 const inlining = @import("always_inline.sig");
+const sanitize = @import("sanitize.sig");
 
 const Module = @This();
 
@@ -41,8 +42,12 @@ pub const Options = struct {
     /// The command line names them: ARM, where C has none otherwise.
     unwind_asked: bool = false,
     debug_lines: bool = false,
-    /// -fsanitize=undefined with traps.
-    trap_undefined: bool = false,
+    /// -fsanitize=undefined
+    ubsan: opt.ubsan.Options = .{},
+    /// -fsanitize=thread
+    tsan: bool = false,
+    /// -fsanitize-coverage=
+    coverage: opt.coverage.Options = .{},
     /// -ftrapv: only where a signed result does not fit.
     trap_overflow: bool = false,
     wrapv: bool = false,
@@ -51,9 +56,13 @@ pub const Options = struct {
     /// `main` is where the program starts.
     hosted: bool = true,
     visibility: Visibility = .default,
+    /// How far away variables and functions may be: `cfront.checkModel`.
+    code_model: std.lang.CodeModel = .default,
     /// `inline` as before C99: a definition for all files unless it says `extern` too.
     gnu_inline: bool = false,
     tls_model: ?Attribute.Args.TlsModel = null,
+    /// -femulated-tls, and systems without another way: see `emulated_prefix`.
+    emulated_tls: bool = false,
     /// protect.sig
     protector: @import("protect.sig").Level = .none,
     protector_buffer: u32 = 8,
@@ -63,6 +72,15 @@ pub const Options = struct {
     /// No register for floats or vectors may be used: kernels.
     general_only: bool = false,
 };
+
+/// The system knows no thread-local variables: `__emutls_get_address` of compiler-rt finds those of
+/// a thread, and what it gets has the name of the variable behind this. It is four words: size and
+/// alignment, one of the function's, and the address of the first contents, or zero.
+const emulated_prefix = "__emutls_v.";
+fn threadLink(m: *Module, link: []const u8) Error![]const u8 {
+    if (!m.o.emulated_tls or std.mem.startsWith(u8, link, emulated_prefix)) return link;
+    return m.fmtText(emulated_prefix ++ "{s}", .{link});
+}
 
 /// What a processor of ARM's 32-bit kind has.
 pub const Arm = struct {
@@ -198,6 +216,12 @@ pub const Global = struct {
     /// `asm("name")` gives the whole name of the assembler.
     labelled: bool = false,
     returns_twice: bool = false,
+    /// Checks its `no_sanitize` attributes leave out.
+    no_ubsan: opt.ubsan.Set = .{},
+    no_tsan: bool = false,
+    no_coverage: bool = false,
+    /// Where it says so.
+    returns_nonnull: ?Tree.TokenIndex = null,
     naked: bool = false,
     /// Never gets a stack protector.
     unprotected: bool = false,
@@ -249,6 +273,8 @@ pub const Global = struct {
 
 pub const Problem = struct { tok: Tree.TokenIndex, text: []const u8 };
 
+/// Some function has places that coverage counts.
+counted: bool = false,
 gpa: Allocator,
 /// Lives as long as the module.
 arena: Allocator,
@@ -640,6 +666,7 @@ pub fn declare(m: *Module, node: Node.Index) Error!*Global {
         else => unreachable,
     }
     try m.addAttributes(g, node);
+    if (g.thread_local) g.link = try m.threadLink(g.link);
     if (m.format == .coff and m.arch == .x86 and g.kind == .function and !g.labelled) g.link = try m.decorated(g);
     // The library has to know which of the two ways the program begins; see `finishWasm` too.
     if (machine.isWasm(m.arch) and m.o.hosted and g.kind == .function and !g.labelled and std.mem.eql(u8, name, "main")) if (qt.get(m.comp, .func)) |t| {
@@ -718,6 +745,18 @@ fn addAttributes(m: *Module, g: *Global, node: Node.Index) Error!void {
             .noreturn => g.noreturn_ = true,
             .returns_twice => g.returns_twice = true,
             .naked => g.naked = true,
+            .no_sanitize => |name| {
+                if (std.mem.eql(u8, name, "thread") or std.mem.eql(u8, name, "all")) g.no_tsan = true;
+                if (std.mem.eql(u8, name, "coverage") or std.mem.eql(u8, name, "all")) g.no_coverage = true;
+                switch (opt.ubsan.named(name)) {
+                    .set => |s| g.no_ubsan = g.no_ubsan.with(s),
+                    else => {},
+                }
+            },
+            .no_sanitize_undefined => g.no_ubsan = .all,
+            .no_sanitize_thread => g.no_tsan = true,
+            .no_sanitize_coverage => g.no_coverage = true,
+            .returns_nonnull => g.returns_nonnull = a.tok,
             .no_stack_protector => g.unprotected = true,
             .always_inline => g.always_inline = true,
             .target => |t| try @import("x86_vectors.sig").target(m, g, t.options),
@@ -814,6 +853,7 @@ pub fn run(m: *Module) Error!void {
             } else if (g.used and g.needed and g.def != null) try m.print("\t.no_dead_strip {s}\n", .{try m.quoted(g.link)});
         }
     }
+    try sanitize.finish(m, m.counted);
     if (m.o.debug_lines) try m.debugEnd();
     if (machine.isWasm(m.arch)) return wasm_text.end(m);
     try @import("property.sig").note(m);
@@ -842,7 +882,7 @@ fn finish(m: *Module, g: *Global) Error!void {
     if (g.alias orelse g.ifunc) |to| {
         const target = if (m.globals.get(to)) |t| t.link else try m.linkName(to);
         try m.linkage(g, name);
-        if (m.format == .elf) try m.print("\t.type {s},{c}{s}\n", .{ name, m.sigil(), if (g.ifunc != null) "gnu_indirect_function" else if (g.kind == .function) "function" else if (g.thread_local) "tls_object" else "object" });
+        if (m.format == .elf) try m.print("\t.type {s},{c}{s}\n", .{ name, m.sigil(), if (g.ifunc != null) "gnu_indirect_function" else if (g.kind == .function) "function" else if (g.thread_local and !m.o.emulated_tls) "tls_object" else "object" });
         if (g.ifunc != null and m.format != .elf) return m.fail(g.tok, "ifunc is known on ELF targets only", .{});
         if (g.ifunc != null and m.arch.isBpf()) return m.fail(g.tok, "ifunc is not known on this processor", .{});
         // The lowest bit of a function's address says Thumb: an alias has to know.
@@ -1047,6 +1087,7 @@ fn object(m: *Module, x0: Object) Error!void {
     try data.build(x.qt, x.init);
     const size = data.bytes.items.len;
     const empty = data.isZero();
+    if (x.thread_local and m.o.emulated_tls) return m.threadLocalEmulated(x, &data);
     if (x.thread_local and m.format == .macho) return m.threadLocalMachO(x, &data);
     if (x.g) |g| {
         const common = (g.common orelse m.o.common) and !machine.isWasm(m.arch);
@@ -1191,6 +1232,28 @@ fn floatBytes(m: *Module, to: []u8, x: f128, qt: QualType) bool {
     return true;
 }
 
+/// What `__emutls_get_address` wants to know, and before it what the variable begins with.
+fn threadLocalEmulated(m: *Module, x: Object, data: *Data) Error!void {
+    const name = try m.quoted(x.link);
+    const size = data.bytes.items.len;
+    const empty = data.isZero();
+    const from = try m.quoted(try m.fmtText("__emutls_t.{s}", .{x.link[emulated_prefix.len..]}));
+    if (!empty) {
+        try m.section(x.section orelse "", if (data.relocs.items.len != 0) .relro else .rodata, m.o.data_sections, x.link);
+        try m.alignTo(x.alignment);
+        if (m.format == .elf) try m.print("\t.type {s},{c}object\n\t.size {s}, {d}\n", .{ from, m.sigil(), from, size });
+        try m.print("{s}:\n", .{from});
+        try data.write();
+    }
+    if (x.g) |g| try m.linkage(g, name);
+    const word = m.pointerData();
+    const bytes: u32 = if (m.arch.is64()) 8 else 4;
+    try m.section("", .data, m.o.data_sections, x.link);
+    try m.alignTo(bytes);
+    if (m.format == .elf) try m.print("\t.type {s},{c}object\n\t.size {s}, {d}\n", .{ name, m.sigil(), name, 4 * bytes });
+    try m.print("{s}:\n\t{s} {d}\n\t{s} {d}\n\t{s} 0\n\t{s} {s}\n", .{ name, word, size, word, @max(1, x.alignment), word, word, if (empty) "0" else from });
+}
+
 fn threadLocalMachO(m: *Module, x: Object, data: *Data) Error!void {
     const name = try m.quoted(x.link);
     const init = try m.quoted(try m.fmtText("{s}$tlv$init", .{x.link}));
@@ -1245,7 +1308,8 @@ pub fn string(m: *Module, node: Node.Index) Error!u32 {
 pub fn staticOf(m: *Module, node: Node.Index, name: []const u8, qt: QualType, init: ?Node.Index, thread_local: bool) Error!*Static {
     if (m.statics.get(node)) |s| return s;
     m.number += 1;
-    const link = try m.fmtText("{s}{s}.{d}", .{ if (m.underscore()) "_" else "", name, m.number });
+    var link: []const u8 = try m.fmtText("{s}{s}.{d}", .{ if (m.underscore()) "_" else "", name, m.number });
+    if (thread_local and m.hasThreads()) link = try m.threadLink(link);
     const s = try m.arena.create(Static);
     s.* = .{
         .link = link,

@@ -7,6 +7,7 @@
 //! somebody else may have compiled through $t9 all the same, because those want it there.
 
 const std = @import("std");
+const shell = @import("../shell.sig");
 const elf = std.elf;
 const opt = @import("sig_opt");
 const front = @import("../opt.sig");
@@ -108,11 +109,16 @@ pub fn generate(lf: *link.File, pt: Zcu.PerThread, func_index: InternPool.Index,
     const func = zcu.funcInfo(func_index);
     const mod = zcu.navFileScope(func.owner_nav).mod.?;
     if (lf.cast(.elf2) == null) return zcu.codegenFail(func.owner_nav, "MIPS without LLVM: the linker {t} is not supported", .{lf.tag});
+    if (shell.refusal(zcu, &mod.resolved_target.result, func.ty)) |x| return zcu.codegenFail(func.owner_nav, "not supported: {s}", .{x});
     if (missing(mod)) |x| return zcu.codegenFail(func.owner_nav, "MIPS without LLVM: {s} not supported", .{x});
     var cx = context(pt, mod, func.ty, air.*, liveness.*.?);
     var out: Mir = undefined;
     front.why = "too large";
-    if (try front.driveVars(&cx, &func, Job{ .cx = &cx, .func = &func, .out = &out })) return out;
+    if (try front.driveVars(&cx, &func, Job{ .cx = &cx, .func = &func, .out = &out })) {
+        errdefer out.deinit(zcu.gpa);
+        try shell.wrap(zcu, mod, func.ty, &out);
+        return out;
+    }
     return zcu.codegenFail(func.owner_nav, "MIPS without LLVM: not supported: {s}", .{front.why});
 }
 
@@ -1005,7 +1011,7 @@ fn dataOf(sym: front.Sym) ?Mir.Target {
         .uav => |x| .{ .uav = x },
         .lazy => |x| .{ .lazy = .{ .kind = .const_data, .ty = x } },
         .lazy_code => |x| .{ .lazy = .{ .kind = .code, .ty = x } },
-        .name, .breakpoint, .assembly, .cas16, .count, .guard, .pause => null,
+        .name, .breakpoint, .assembly, .cas16, .count, .guard, .pause, .prefetch => null,
     };
 }
 
@@ -1079,7 +1085,7 @@ fn finish(cx: *const front.Ctx, self: InternPool.Nav.Index, places: []const ir.P
                     .self => .{ .nav = self },
                 }, x.off + @as(i64, if (x.target == .self) r.at else 0));
             },
-            .uav, .lazy, .tls, .cas16, .count, .guard, .pause => return no("call of data"),
+            .uav, .lazy, .tls, .cas16, .count, .guard, .pause, .prefetch => return no("call of data"),
         }
     }
 

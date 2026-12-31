@@ -2829,7 +2829,7 @@ fn recordSpec(p: *Parser) Error!QualType {
     defer p.wip_attrs.restore(attr_state);
     try p.attributeSpecifier();
 
-    const reserved_index = try p.tree.nodes.addOne(gpa);
+    const reserved_index = try p.tree.reserveNode();
     const record_decl: Tree.Node.Index = @fromBackingInt(@intCast(reserved_index));
 
     const maybe_ident = try p.eatIdentifier();
@@ -3373,7 +3373,7 @@ fn enumSpec(p: *Parser) Error!QualType {
         }
     } else null;
 
-    const reserved_index = try p.tree.nodes.addOne(gpa);
+    const reserved_index = try p.tree.reserveNode();
     const enum_decl: Tree.Node.Index = @fromBackingInt(@intCast(reserved_index));
 
     const l_brace = p.eatToken(.l_brace) orelse {

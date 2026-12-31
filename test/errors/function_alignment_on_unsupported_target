@@ -4,7 +4,7 @@ export fn entry() align(64) void {}
 
 #sig build-obj {
 --name test -fno-emit-bin
--target nvptx-cuda -fllvm
+-target nvptx-cuda
 -Mroot=test.sig
 #}
 #update
@@ -14,7 +14,7 @@ test.sig:1:25: error: target does not support function alignment greater than 1
 
 #sig build-obj {
 --name test -fno-emit-bin
--target nvptx64-cuda -fllvm
+-target nvptx64-cuda
 -Mroot=test.sig
 #}
 #update

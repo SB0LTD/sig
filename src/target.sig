@@ -1,4 +1,3 @@
-const builtin = @import("builtin");
 const std = @import("std");
 const assert = std.safety.assert;
 
@@ -212,8 +211,7 @@ pub fn hasValgrindSupport(target: *const std.Target, backend: std.lang.CompilerB
 }
 
 /// The set of targets that LLVM has non-experimental support for.
-/// Used to select between LLVM backend and self-hosted backend when compiling in
-/// release modes.
+/// Only asked for `-fllvm`.
 pub fn hasLlvmSupport(target: *const std.Target, ofmt: std.Target.ObjectFormat) bool {
     switch (ofmt) {
         // LLVM does not support these object formats:
@@ -328,14 +326,42 @@ pub fn hasLldSupport(ofmt: std.Target.ObjectFormat) bool {
     };
 }
 
-pub fn preferNewLinkerOverLld(target: *const std.Target) bool {
-    return switch (target.ofmt) {
-        .elf => switch (target.cpu.arch) {
-            // Elf2 is more complete than LLD on these targets.
-            .sparc64 => true,
-            else => false,
-        },
-        else => false,
+/// Which of the two ELF linkers know the relocations of a processor.
+pub const ElfLinkers = enum {
+    /// Neither.
+    none,
+    /// Only `link/Elf.sig`.
+    old,
+    /// Only `link/Elf2.sig`.
+    new,
+    /// Both; the older one is the default, because it has all options.
+    both,
+    /// Both; the newer one is the default, except with linker scripts.
+    prefer_new,
+};
+
+pub fn elfLinkers(target: *const std.Target) ElfLinkers {
+    return switch (target.cpu.arch) {
+        .x86_64, .aarch64, .aarch64be => .both,
+        .x86, .arm, .thumb => .prefer_new,
+        .riscv32, .riscv64, .riscv32be, .riscv64be => .old,
+        .armeb,
+        .thumbeb,
+        .loongarch32,
+        .loongarch64,
+        .avr,
+        .m68k,
+        .s390x,
+        .sparc,
+        .sparc64,
+        .powerpc,
+        .powerpcle,
+        .powerpc64,
+        .powerpc64le,
+        .bpfel,
+        .bpfeb,
+        => .new,
+        else => |arch| if (arch.isMips()) .new else .none,
     };
 }
 
@@ -345,36 +371,6 @@ pub fn hasNewLinker(ofmt: std.Target.ObjectFormat) bool {
         .elf, .macho => true,
         else => false,
     };
-}
-
-/// The set of targets that our own self-hosted backends have robust support for.
-/// Used to select between LLVM backend and self-hosted backend when compiling in
-/// debug mode. A given target should only return true here if it is passing greater
-/// than or equal to the number of behavior tests as the respective LLVM backend.
-pub fn selfHostedBackendIsAsRobustAsLlvm(target: *const std.Target) bool {
-    if (comptime builtin.cpu.arch.endian() == .big) return false; // https://github.com/ziglang/zig/issues/25961
-    if (target.cpu.arch.isSpirv()) return true;
-    if (target.cpu.arch == .x86_64 and target.ptrBitWidth() == 64) {
-        if (target.os.tag == .illumos) {
-            // https://github.com/ziglang/zig/issues/25699
-            return false;
-        }
-        // Self-hosted linker needs work: https://github.com/ziglang/zig/issues/24341
-        switch (target.os.tag) {
-            .dragonfly,
-            .freebsd,
-            .netbsd,
-            .openbsd,
-            => return false,
-            else => {},
-        }
-        return switch (target.ofmt) {
-            .elf => true,
-            .macho => false, // https://codeberg.org/ziglang/zig/issues/35267
-            else => false,
-        };
-    }
-    return false;
 }
 
 pub fn supportsStackProbing(target: *const std.Target, backend: std.lang.CompilerBackend) bool {
@@ -432,6 +428,12 @@ pub fn supportsThreadSanitizer(target: *const std.Target, backend: std.lang.Comp
         .stage2_x86_64, .stage2_aarch64 => target.ofmt == .elf or target.ofmt == .macho,
         .stage2_riscv64 => target.ofmt == .elf,
         .stage2_loongarch => target.ofmt == .elf and target.cpu.arch == .loongarch64,
+        // lib/libtsan has the layout of memory and the assembly for these too, on Linux.
+        .stage2_powerpc => target.ofmt == .elf and target.cpu.arch == .powerpc64le and target.os.tag == .linux and
+            @import("codegen/powerpc.sig").optimizes(target),
+        .stage2_s390x => target.ofmt == .elf and target.os.tag == .linux and @import("codegen/s390x.sig").optimizes(target),
+        .stage2_mips => target.ofmt == .elf and target.cpu.arch == .mips64el and target.os.tag == .linux and
+            @import("codegen/mips.sig").optimizes(target),
         else => false,
     };
 }
@@ -561,9 +563,9 @@ pub fn canBuildLibUbsanRt(target: *const std.Target) enum { no, yes, llvm_only, 
     // Sig, so `-fsanitize-c` checks of C code there trap instead of calling the runtime.
     if (target.os.tag == .sb0) return .no;
     return switch (std.sig.compilerBackend(target, false)) {
-        .stage2_wasm => .yes,
-        .stage2_x86_64 => .yes,
-        .stage2_riscv64 => .yes,
+        .stage2_wasm, .stage2_x86_64, .stage2_x86, .stage2_aarch64, .stage2_arm, .stage2_riscv64 => .yes,
+        // A program in the kernel has nowhere to write a message to.
+        .stage2_bpf => .no,
         .stage2_loongarch => if (@import("codegen/loongarch.sig").optimizes(target)) .yes else .llvm_only,
         .stage2_s390x => if (@import("codegen/s390x.sig").optimizes(target)) .yes else .llvm_only,
         .stage2_mips => if (@import("codegen/mips.sig").optimizes(target)) .yes else .llvm_only,
@@ -964,8 +966,9 @@ pub fn supportsTailCall(target: *const std.Target, backend: std.lang.CompilerBac
             return @import("codegen/llvm.sig").supportsTailCall(target);
         },
         .stage2_c => return true,
-        // codegen/riscv64/opt.sig, codegen/arm/opt.sig, codegen/x86/opt.sig
-        .stage2_riscv64, .stage2_arm, .stage2_x86 => return @import("Zcu.sig").have_optimizer,
+        // On x86-64 and ARM64 a function with such a call is optimized in every mode, see `mustJump`
+        // in codegen/opt.sig.
+        .stage2_x86_64, .stage2_aarch64, .stage2_riscv64, .stage2_arm, .stage2_x86 => return @import("Zcu.sig").have_optimizer,
         .stage2_loongarch => return @import("codegen/loongarch.sig").optimizes(target),
         .stage2_s390x => return @import("codegen/s390x.sig").optimizes(target),
         .stage2_mips => return @import("codegen/mips.sig").optimizes(target),
@@ -979,9 +982,13 @@ pub fn supportsTailCall(target: *const std.Target, backend: std.lang.CompilerBac
 }
 
 pub fn supportsThreads(target: *const std.Target, backend: std.lang.CompilerBackend) bool {
+    // Sema calls a function for the address then, so no backend sees such variables.
+    if (useEmulatedTls(target)) return switch (backend) {
+        .stage2_bpf, .stage2_avr => false,
+        else => true,
+    };
     return switch (backend) {
-        // Thread-local variables are at fixed offsets from TPIDR_EL0 (local-exec).
-        // Other targets have no TLS model here.
+        // See `hasLocalExecTls` and `hasTlsDescriptor` there.
         .stage2_aarch64 => @import("codegen/aarch64.sig").hasThreadLocal(target),
         .stage2_bpf, .stage2_avr => false,
         .stage2_loongarch => @import("codegen/loongarch.sig").optimizes(target),
@@ -993,7 +1000,7 @@ pub fn supportsThreads(target: *const std.Target, backend: std.lang.CompilerBack
 /// Whether the processor has a register for the thread pointer, and the system keeps one there.
 pub fn armThreadPointer(target: *const std.Target) bool {
     return switch (target.os.tag) {
-        .linux, .freebsd, .netbsd, .openbsd => target.cpu.has(.arm, .v6k) and !target.cpu.has(.arm, .mclass),
+        .linux, .freebsd, .netbsd => target.cpu.has(.arm, .v6k) and !target.cpu.has(.arm, .mclass),
         else => false,
     };
 }
@@ -1112,9 +1119,9 @@ pub inline fn backendSupportsFeature(backend: std.lang.CompilerBackend, comptime
 }
 
 fn testTarget(arch: std.Target.Cpu.Arch, os_tag: std.Target.Os.Tag, abi: std.Target.Abi) std.Target {
-    const os = std.Target.Os.defaultVersionRange(os_tag, arch, abi);
+    const os = os_tag.defaultVersionRange(arch, abi);
     return .{
-        .cpu = std.Target.Cpu.baseline(arch, os),
+        .cpu = std.Target.Cpu.baseline(arch, os, abi).?,
         .os = os,
         .abi = abi,
         .ofmt = std.Target.ObjectFormat.default(os_tag, arch),

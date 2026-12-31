@@ -50,7 +50,6 @@ fn testTruncate(comptime S: type, a: S, comptime D: type, expected: D) !void {
 }
 
 test "@truncate > 128 bits" {
-
     try testTruncate(u140, 0, u128, 0);
     try testTruncate(u140, maxInt(u140), u128, maxInt(u128));
     try testTruncate(u140, 1 << 139, u128, 0);
@@ -86,7 +85,6 @@ test "@truncate > 128 bits" {
 }
 
 test "truncate on vectors" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {

@@ -79,7 +79,6 @@ test "return inner function which references comptime variable of outer function
 
 test "discard the result of a function that returns a struct" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
         fn entry() void {
@@ -100,7 +99,6 @@ test "discard the result of a function that returns a struct" {
 }
 
 test "inline function call that calls optional function pointer, return pointer at callsite interacts correctly with callsite return type" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -175,14 +173,12 @@ fn fComplexCallconvRet(x: u32) callconv(blk: {
 
 test "function with complex callconv and return type expressions" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     try expect(fComplexCallconvRet(3).x == 9);
 }
 
 test "pass by non-copying value" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     try expect(addPointCoords(Point{ .x = 1, .y = 2 }) == 3);
 }
@@ -198,7 +194,6 @@ fn addPointCoords(pt: Point) i32 {
 
 test "pass by non-copying value through var arg" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     try expect((try addPointCoordsVar(Point{ .x = 1, .y = 2 })) == 3);
 }
@@ -210,7 +205,6 @@ fn addPointCoordsVar(pt: anytype) !i32 {
 
 test "pass by non-copying value as method" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     var pt = Point2{ .x = 1, .y = 2 };
     try expect(pt.addPointCoords() == 3);
@@ -227,7 +221,6 @@ const Point2 = struct {
 
 test "pass by non-copying value as method, which is generic" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     var pt = Point3{ .x = 1, .y = 2 };
     try expect(pt.addPointCoords(i32) == 3);
@@ -244,8 +237,6 @@ const Point3 = struct {
 };
 
 test "pass by non-copying value as method, at comptime" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     comptime {
         var pt = Point2{ .x = 1, .y = 2 };
         try expect(pt.addPointCoords() == 3);
@@ -253,7 +244,6 @@ test "pass by non-copying value as method, at comptime" {
 }
 
 test "implicit cast fn call result to optional in field result" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -279,7 +269,6 @@ test "implicit cast fn call result to optional in field result" {
 }
 
 test "void parameters" {
-
     try voidFun(1, {}, 2, {});
 }
 fn voidFun(a: i32, b: void, c: i32, d: void) !void {
@@ -292,7 +281,6 @@ fn voidFun(a: i32, b: void, c: i32, d: void) !void {
 
 test "call function with empty string" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     acceptsString("");
 }
@@ -302,7 +290,6 @@ fn acceptsString(foo: []u8) void {
 }
 
 test "function pointers" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const fns = [_]*const @TypeOf(fn1){
@@ -339,7 +326,6 @@ fn numberLiteralArg(a: anytype) !void {
 
 test "function call with anon list literal" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
         fn doTheTest() !void {
@@ -358,7 +344,6 @@ test "function call with anon list literal" {
 
 test "function call with anon list literal - 2D" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
         fn doTheTest() !void {
@@ -406,7 +391,6 @@ test "function with inferred error set but returning no error" {
 }
 
 test "import passed byref to function in return type" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -439,7 +423,6 @@ test "implicit cast function to function ptr" {
 }
 
 test "method call with optional and error union first param" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -458,7 +441,6 @@ test "method call with optional and error union first param" {
 }
 
 test "method call with optional pointer first param" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -475,7 +457,6 @@ test "method call with optional pointer first param" {
 }
 
 test "using @ptrCast on function pointers" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -790,4 +771,37 @@ fn testComptimeOnlyFn(x: u32, y: u32) [2]u8 {
     const xa: [x]u8 = .{1};
     const ya: [y]u8 = .{2};
     return xa ++ ya;
+}
+
+test "a calling convention that keeps most registers" {
+    const cc: std.lang.CallingConvention = switch (builtin.cpu.arch) {
+        .x86_64 => .{ .x86_64_preserve_most = .{} },
+        .aarch64 => .{ .aarch64_preserve_most = .{} },
+        .riscv64 => .{ .riscv64_preserve_most = .{} },
+        .riscv32 => .{ .riscv32_preserve_most = .{} },
+        else => return error.SkipZigTest,
+    };
+    if (builtin.zig_backend == .stage2_c or builtin.zig_backend == .stage2_llvm) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn mix(a: u32, b: u32) u32 {
+            var x = a;
+            for (0..b) |i| x = x *% 31 +% @as(u32, @truncate(i));
+            return x;
+        }
+        noinline fn kept(a: u32, b: u32) callconv(cc) u32 {
+            return mix(a, b) +% mix(b, a);
+        }
+        noinline fn far(p: *u32, x: f64) callconv(cc) void {
+            p.* = mix(@intFromFloat(x), 3);
+        }
+    };
+    var a: u32 = 7;
+    _ = &a;
+    try expect(S.kept(a, 9) == S.mix(7, 9) +% S.mix(9, 7));
+    const p: *const fn (u32, u32) callconv(cc) u32 = &S.kept;
+    try expect(p(a, 2) == S.mix(7, 2) +% S.mix(2, 7));
+    var out: u32 = 0;
+    S.far(&out, 5.0);
+    try expect(out == S.mix(5, 3));
 }

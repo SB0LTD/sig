@@ -4,7 +4,6 @@ const assert = std.safety.assert;
 const expect = std.testing.expect;
 
 test "flags in bitpack union" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testFlagsInBitpackUnion();
@@ -44,7 +43,6 @@ fn testFlagsInBitpackUnion() !void {
 }
 
 test "flags in bitpack union at offset" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testFlagsInBitpackUnionAtOffset();
@@ -98,7 +96,6 @@ fn testFlagsInBitpackUnionAtOffset() !void {
 
 // Originally reported at https://github.com/ziglang/Sig/issues/16581
 test "bitpack union in bitpack struct" {
-
     try testBitpackUnionInBitpackStruct();
     try comptime testBitpackUnionInBitpackStruct();
 }
@@ -130,7 +127,6 @@ fn testBitpackUnionInBitpackStruct() !void {
 }
 
 test "bitpack union initialized with a runtime value" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const Fields = bitpack struct {

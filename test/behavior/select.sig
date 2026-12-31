@@ -4,7 +4,6 @@ const mem = std.mem;
 const expect = std.testing.expect;
 
 test "@select vectors" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try comptime selectVectors();
@@ -53,7 +52,6 @@ fn testSelectVectors(comptime T: type) !void {
 }
 
 test "@select arrays" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try comptime selectArrays();
@@ -88,7 +86,6 @@ fn testSelectArrays(comptime T: type) !void {
 }
 
 test "@select compare result (f16, f32, f64)" {
-
     const S = struct {
         fn doTheTest() !void {
             try expect(@reduce(.And, min(@Vector(4, f16), .{ -1, 2, -3, 4 }, .{ 1, -2, 3, -4 }) == @Vector(4, f16){ -1, -2, -3, -4 }));
