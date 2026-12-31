@@ -95,7 +95,9 @@ pub const Abi = struct {
         var next: Next = .{};
         const ret: Type = .fromInterned(info.return_type);
         if (ret.hasRuntimeBits(zcu)) {
-            if (words(b, ret)) |fl| {
+            // C gives every struct back in memory.
+            const fl0 = if (extend and aggregate(zcu, ret)) null else words(b, ret);
+            if (fl0) |fl| {
                 var r: front.Passed = .{ .extend = extend };
                 for (fl.off[0..fl.n], fl.ty[0..fl.n], 0..) |o, t, i| try r.pieces.add(ir.Loc.gp(@intCast(i)), o, piece(t));
                 out.ret = .{ .value = r };
@@ -105,7 +107,13 @@ pub const Abi = struct {
             const ty: Type = .fromInterned(t);
             if (!ty.hasRuntimeBits(zcu)) continue;
             var r: front.Passed = .{ .extend = extend };
-            if (words(b, ty)) |fl| {
+            const fl0 = words(b, ty);
+            if (extend and aggregate(zcu, ty) and ty.abiSize(zcu) <= 16) {
+                // In C its bytes are one or two words, whatever its fields are.
+                const fl = fl0 orelse return no("this struct as an argument of a C function");
+                for (fl.off[0..fl.n], 0..) |off, k| if (off != 8 * k) return no("this struct as an argument of a C function");
+            }
+            if (fl0) |fl| {
                 for (fl.off[0..fl.n], fl.ty[0..fl.n]) |off, x| try r.pieces.add(place(&next), off, piece(x));
             } else {
                 r.by_ref = true;
@@ -123,6 +131,12 @@ pub const Abi = struct {
                 for (x.pieces.p[0..x.pieces.n]) |*p| shift(&p.loc);
             };
         }
+    }
+    fn aggregate(zcu: *Zcu, ty: Type) bool {
+        return switch (ty.zigTypeTag(zcu)) {
+            .@"struct", .@"union" => ty.containerLayout(zcu) != .@"bitpack",
+            else => false,
+        };
     }
     const Next = struct { n: u32 = 0 };
     fn shift(at: *u32) void {

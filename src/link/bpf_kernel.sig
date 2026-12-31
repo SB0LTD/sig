@@ -139,6 +139,10 @@ pub fn write(comp: *Compilation, state: *const State, pieces: []Piece, others: [
 
     // Symbols: the local ones first.
     var symbols: std.ArrayList(bpf.Object.Symbol) = .empty;
+    // The address of a function that others do not see is a place in this section for libbpf: it
+    // takes no local symbol of a function there.
+    const text_symbol = 0;
+    if (sections.getIndex(".text")) |k| try symbols.append(arena, .{ .name = "", .section = @intCast(k), .kind = .section, .bind = .local });
     for ([_]bool{ true, false }) |local| for (pieces) |*p| {
         const visible = p.exported != .no or (p.code and !std.mem.eql(u8, p.section, ".text"));
         if (visible == local) continue;
@@ -166,6 +170,8 @@ pub fn write(comp: *Compilation, state: *const State, pieces: []Piece, others: [
     for (refs) |r| {
         const from = &pieces[r.from];
         const place = from.bytes[@intCast(r.at)..];
+        var addend = r.addend;
+        var by_section = false;
         switch (r.to) {
             .piece => |k| {
                 const to = &pieces[k];
@@ -196,6 +202,9 @@ pub fn write(comp: *Compilation, state: *const State, pieces: []Piece, others: [
                     diags.addError("eBPF: {q} uses the address of {q}, which is a program and no function (it has a section of its own)", .{ from.name, to.name });
                     failed = true;
                     continue;
+                } else if (to.code) {
+                    by_section = true;
+                    addend += @intCast(to.at);
                 } else if (std.mem.eql(u8, to.section, maps) and r.addend != 0) {
                     diags.addError("eBPF: {q} looks into the map {q}, which only has an address as a whole", .{ from.name, to.name });
                     failed = true;
@@ -212,7 +221,7 @@ pub fn write(comp: *Compilation, state: *const State, pieces: []Piece, others: [
                 }
             },
         }
-        if (!bpf.putImplicitAddend(r.kind, place, r.addend, endian)) {
+        if (!bpf.putImplicitAddend(r.kind, place, addend, endian)) {
             diags.addError("eBPF: {q} has an address out of reach", .{from.name});
             failed = true;
             continue;
@@ -221,7 +230,7 @@ pub fn write(comp: *Compilation, state: *const State, pieces: []Piece, others: [
             .section = from.section_index,
             .at = from.at + r.at,
             .symbol = switch (r.to) {
-                .piece => |k| pieces[k].symbol,
+                .piece => |k| if (by_section) text_symbol else pieces[k].symbol,
                 .other => |k| first_other + k,
             },
             .kind = r.kind,

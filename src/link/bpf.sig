@@ -342,7 +342,8 @@ pub const Object = struct {
         section: ?u16,
         value: u64 = 0,
         size: u64 = 0,
-        kind: enum(u4) { none = 0, data = 1, code = 2 } = .none,
+        /// `section`: the section itself; it has no name.
+        kind: enum(u4) { none = 0, data = 1, code = 2, section = 3 } = .none,
         bind: enum(u4) { local = 0, global = 1, weak = 2 },
     };
     /// Its addend is in the section's bytes.
