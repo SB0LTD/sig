@@ -238,7 +238,7 @@ fn parse(arena: Allocator, io: Io, args: []const []const u8, command: *Command) 
             break :known std.meta.stringToEnum(Name, lower);
         } else null;
         if (known) |id| {
-            try command.apply(arena, arg, id, value);
+            try apply(command, arena, arg, id, value);
         } else if (mem.eql(u8, name, "?")) {
             command.help = true;
         } else if (arg[0] == '/' and exists(io, arg)) {

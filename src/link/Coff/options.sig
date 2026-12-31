@@ -476,12 +476,12 @@ pub const Options = struct {
             const inline_value: ?[]const u8 = if (equals) |at| text[at + 1 ..] else null;
             if (mem.eql(u8, name, "Map")) {
                 options.map = inline_value orelse args.nextOrFatal();
-                io.random(@ptrCast(&options.nonce));
+                io.random(mem.asBytes(&options.nonce));
                 return true;
             }
             if (mem.eql(u8, name, "output-def")) {
                 options.output_def = inline_value orelse args.nextOrFatal();
-                io.random(@ptrCast(&options.nonce));
+                io.random(mem.asBytes(&options.nonce));
                 return true;
             }
             for (without_effect) |entry| if (mem.eql(u8, name, entry[0])) {
@@ -505,7 +505,7 @@ pub const Options = struct {
         const id = find(name) orelse {
             if (!std.ascii.eqlIgnoreCase(name, "map") or arg[0] != '/' or value.len == 0) return false;
             options.map = value;
-            io.random(@ptrCast(&options.nonce));
+            io.random(mem.asBytes(&options.nonce));
             return true;
         };
         // With `-` and without a value it could be an option of another tool, `-driver` for example.
