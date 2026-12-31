@@ -129,7 +129,7 @@ test withLinkerCode {
 
 fn testTarget(arch: std.Target.Cpu.Arch) std.Target {
     return .{
-        .cpu = .{ .arch = arch, .model = &std.Target.x86.cpu.generic, .features = .empty },
+        .cpu = .{ .arch = arch, .model = &std.Target.x86.cpu.x86_64, .features = .empty },
         .os = .{ .tag = .linux, .version_range = .{ .none = {} } },
         .abi = .none,
         .ofmt = .elf,

@@ -16783,8 +16783,8 @@ fn runScript(elf: *Elf, arena: std.mem.Allocator) Error!?ScriptImage {
     while (try elf.idle()) {}
     return if (by_script) result else null;
 }
-/// `PT_GNU_STACK` and `PT_GNU_EH_FRAME`
-const script_special_headers = 2;
+/// `PT_GNU_STACK`, `PT_GNU_EH_FRAME` and `PT_GNU_PROPERTY`
+const script_special_headers = 3;
 
 /// Everything that is loaded, in parts that can be anywhere.
 fn listPieces(

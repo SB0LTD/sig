@@ -143,7 +143,7 @@ fn check(
 ) error{AlreadyReported}!void {
     const diags = &comp.link_diags;
     switch (comp.getTarget().cpu.arch) {
-        .aarch64, .aarch64_be => |arch| return diags.fail("the new linker does not support {t}, try -fno-new-linker", .{arch}),
+        .aarch64, .aarch64be => |arch| return diags.fail("the new linker does not support {t}, try -fno-new-linker", .{arch}),
         .riscv32be, .riscv64be => |arch| return diags.fail("no linker supports {t}", .{arch}),
         // Their relocations are not written as the objects have them.
         .riscv32, .riscv64, .loongarch32, .loongarch64 => |arch| if (options.emit_relocs and kind != .REL)
@@ -211,7 +211,7 @@ fn check(
 /// Where another linker can help.
 fn hint(comp: *Compilation) []const u8 {
     return switch (comp.getTarget().cpu.arch) {
-        .x86_64, .aarch64, .aarch64_be, .riscv32, .riscv64, .x86, .arm, .thumb => ", try -fno-new-linker",
+        .x86_64, .aarch64, .aarch64be, .riscv32, .riscv64, .x86, .arm, .thumb => ", try -fno-new-linker",
         else => "",
     };
 }
