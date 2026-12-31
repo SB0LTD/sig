@@ -16,7 +16,13 @@ pub const Section = struct {
         contents: []const u8,
     },
 
-    pub const Link = enum { none, symtab, strtab };
+    pub const Link = union(enum) {
+        none,
+        symtab,
+        strtab,
+        /// Its number, from 1.
+        section: u32,
+    };
 };
 
 pub const File = struct {
@@ -84,6 +90,7 @@ fn writeClass(comptime ElfN: type, gpa: Allocator, file: File) Allocator.Error![
                 .none => 0,
                 .symtab => indexOf(file.sections, .SYMTAB),
                 .strtab => indexOf(file.sections, .STRTAB),
+                .section => |number| number,
             },
             .info = section.info,
             .addralign = @intCast(section.alignment),
@@ -131,7 +138,8 @@ fn writeClass(comptime ElfN: type, gpa: Allocator, file: File) Allocator.Error![
 }
 
 fn indexOf(sections: []const Section, @"type": elf.SHT) u32 {
-    for (sections, 1..) |*section, i| if (section.type == @"type") return @intCast(i);
+    // `.dynstr` has the same type as `.strtab`.
+    for (sections, 1..) |*section, i| if (section.type == @"type" and !section.flags.ALLOC) return @intCast(i);
     return 0;
 }
 
