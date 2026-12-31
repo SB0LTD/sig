@@ -24,9 +24,12 @@ pub fn suggestVectorLengthForCpu(comptime T: type, comptime cpu: std.Target.Cpu)
         } else if (cpu.arch.isArm()) {
             if (cpu.has(.arm, .neon)) break :blk 128;
         } else if (cpu.arch.isAarch64()) {
-            // Comparisons and shifts of vectors go through memory element by element there, which is
-            // slower than the scalar code callers have.
-            if (builtin.zig_backend == .stage2_aarch64) return null;
+            if (builtin.zig_backend == .stage2_aarch64) {
+                // Without optimization comparisons and shifts of vectors go through memory element by
+                // element, which is slower than the scalar code callers have.
+                if (builtin.optimize == .debug or !cpu.has(.aarch64, .neon)) return null;
+                break :blk 128;
+            }
             // NVIDIA Grace supports 128-bit SVE
             // AWS Graviton3 supports 256-bit SVE
             // Fujitsu A64FX supports 512-bit SVE

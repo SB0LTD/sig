@@ -1760,3 +1760,79 @@ test "concat" {
     try S.doTheTest();
     try comptime S.doTheTest();
 }
+
+test "comparisons, choices, reductions and shifts of every lane size" {
+    const S = struct {
+        fn testInt(comptime T: type) !void {
+            const len = 16 / @sizeOf(T);
+            const V = @Vector(len, T);
+            const Shift = @Vector(len, std.math.Log2Int(T));
+            const min = std.math.minInt(T);
+            const max = std.math.maxInt(T);
+            var a: [len]T = undefined;
+            var b: [len]T = undefined;
+            for (&a, &b, 0..) |*x, *y, i| {
+                x.* = switch (i % 4) {
+                    0 => min,
+                    1 => max,
+                    2 => @intCast(i),
+                    else => max / 2 + 1,
+                };
+                y.* = switch (i % 3) {
+                    0 => x.*,
+                    1 => max / 2,
+                    else => min + 1,
+                };
+            }
+            _ = .{ &a, &b };
+            const va: V = a;
+            const vb: V = b;
+            const less = va < vb;
+            const equal = va == vb;
+            const picked: [len]T = @select(T, less, va, vb);
+            const is_less: [len]bool = less;
+            const is_equal: [len]bool = equal;
+            const not_less: [len]bool = va >= vb;
+            const not_equal: [len]bool = va != vb;
+            const right: [len]T = va >> @as(Shift, @splat(3));
+            const left: [len]T = va << @as(Shift, @splat(3));
+            var any = false;
+            var all = true;
+            var sum: T = 0;
+            var least: T = max;
+            var greatest: T = min;
+            var bits: @Int(.unsigned, len) = 0;
+            for (a, b, 0..) |x, y, i| {
+                try expect(is_less[i] == (x < y));
+                try expect(is_equal[i] == (x == y));
+                try expect(not_less[i] == (x >= y));
+                try expect(not_equal[i] == (x != y));
+                try expect(picked[i] == @min(x, y));
+                try expect(right[i] == x >> 3);
+                try expect(left[i] == x << 3);
+                any = any or x < y;
+                all = all and x == y;
+                sum +%= x;
+                least = @min(least, x);
+                greatest = @max(greatest, x);
+                if (x == y) bits |= @as(@Int(.unsigned, len), 1) << @intCast(i);
+            }
+            try expect(@reduce(.Or, less) == any);
+            try expect(@reduce(.And, equal) == all);
+            try expect(@reduce(.Add, va) == sum);
+            try expect(@reduce(.Min, va) == least);
+            try expect(@reduce(.Max, va) == greatest);
+            if (builtin.cpu.arch.endian() == .little) {
+                try expect(@as(@Int(.unsigned, len), @bitCast(equal)) == bits);
+            }
+            try expect(std.simd.firstTrue(equal).? == @ctz(bits));
+        }
+
+        fn doTheTest() !void {
+            inline for (.{ u8, i8, u16, i16, u32, i32, u64, i64 }) |T| try testInt(T);
+        }
+    };
+    if (builtin.sig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.sig_backend == .stage2_llvm and builtin.os.tag == .vulkan) return error.SkipZigTest;
+    try S.doTheTest();
+}
