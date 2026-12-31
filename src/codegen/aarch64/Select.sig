@@ -10463,7 +10463,7 @@ fn atomicIntCmpxchg(isel: *Select, inst: Air.Inst.Index, optional_ty: ZigType, c
     try address.finish(isel);
 }
 
-fn emit(isel: *Select, instruction: codegen.aarch64.encoding.Instruction) !void {
+pub fn emit(isel: *Select, instruction: codegen.aarch64.encoding.Instruction) !void {
     wip_mir_log.debug("  | {f}", .{instruction});
     try isel.instructions.append(isel.pt.zcu.gpa, instruction);
 }

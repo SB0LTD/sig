@@ -67,7 +67,7 @@ pub const Branches = struct {
             new = b.*;
             new.sign = if (eql(u8, value, "none")) .none else if (eql(u8, value, "non-leaf")) .stored else if (eql(u8, value, "all")) .all else return error.Value;
         } else return false;
-        const arm64 = target.cpu.arch == .aarch64 or target.cpu.arch == .aarch64_be;
+        const arm64 = target.cpu.arch == .aarch64 or target.cpu.arch == .aarch64be;
         if ((new.landing or new.sign != .none) and !arm64) return error.Processor;
         if (new.sign != .none and target.ofmt != .elf) return error.Format;
         if (arm64) b.* = new;

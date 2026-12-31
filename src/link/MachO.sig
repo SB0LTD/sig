@@ -1300,7 +1300,7 @@ fn addAutoLinkedLibraries(self: *MachO) !void {
         const index = self.objects.items[i];
         // The list does not move, only the objects do.
         for (self.getFile(index).?.object.linker_options.items) |command| {
-            var it = linker_options.Iterator.init(command) catch {
+            var it = auto_link.Iterator.init(command) catch {
                 try self.reportParseError2(index, "invalid linker option", .{});
                 break;
             };
@@ -1395,7 +1395,7 @@ fn canAccess(io: Io, path: []const u8) error{Canceled}!bool {
     return true;
 }
 
-fn addAutoLinkedLibrary(self: *MachO, full_path: []const u8, option: linker_options.Option.Library) !void {
+fn addAutoLinkedLibrary(self: *MachO, full_path: []const u8, option: auto_link.Option.Library) !void {
     const comp = self.base.comp;
     const io = comp.io;
 
@@ -6022,7 +6022,7 @@ const eh_frame = @import("MachO/eh_frame.sig");
 const fat = @import("MachO/fat.sig");
 const link = @import("../link.sig");
 const ignored_options = @import("ignored_options.sig");
-const linker_options = @import("MachO/linker_options.sig");
+const auto_link = @import("MachO/linker_options.sig");
 const load_commands = @import("MachO/load_commands.sig");
 const map = @import("MachO/map.sig");
 const relocatable = @import("MachO/relocatable.sig");

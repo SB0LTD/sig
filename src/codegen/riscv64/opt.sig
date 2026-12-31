@@ -1009,8 +1009,8 @@ fn finish(cx: *const front.Ctx, f: *const ir.Func, p: *riscv.Code, syms: []const
             },
             .guard => {
                 var buf: [20]u8 = undefined;
-                const text = stack_protector.code(cx.target, &buf) orelse return no("a guard value");
-                @memcpy(o.bytes[r.at..][0..text.len], text);
+                const guard = stack_protector.code(cx.target, &buf) orelse return no("a guard value");
+                @memcpy(o.bytes[r.at..][0..guard.len], guard);
             },
             .uav, .lazy, .tls, .cas16, .pause => return no("call of data"),
         }
