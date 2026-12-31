@@ -130,7 +130,6 @@ fn missing(target: *const std.Target) ?[]const u8 {
         },
         .powerpc, .powerpc64, .powerpc64le => {
             if (!elf) return other;
-            if (!cpu.has(.powerpc, .fpu)) return "a processor without floats";
             if (cpu.arch != .powerpc) {
                 if (target.ptrBitWidth() != 64) return "pointers of 32 bits on a processor of 64";
                 const c = target.cCallingConvention() orelse return "this system";
@@ -143,7 +142,6 @@ fn missing(target: *const std.Target) ?[]const u8 {
         },
         .sparc => {
             if (!elf) return other;
-            if (!cpu.has(.sparc, .fpu)) return "a processor without floats";
             if (!cpu.has(.sparc, .v8) or cpu.has(.sparc, .soft_mul_div)) return "a processor before V8 (-mcpu=v8, leon3, v9 or one like them)";
             if (cpu.hasAny(.sparc, &.{
                 .insertnopload, .fixallfdivsqrt, .no_fmuls,   .fix_tn0009,
@@ -153,7 +151,6 @@ fn missing(target: *const std.Target) ?[]const u8 {
         .m68k => {
             if (!elf) return other;
             if (!cpu.has(.m68k, .isa_68020)) return "a processor before the 68020";
-            if (!cpu.hasAny(.m68k, &.{ .isa_68881, .isa_68882 })) return "a processor without floats";
         },
         .avr => {
             if (!elf) return other;
@@ -2543,10 +2540,11 @@ test "code for kernels has no float registers" {
 }
 
 test "what has no way without float registers" {
-    for ([_][]const u8{ "x86_64-freestanding", "x86-freestanding" }) |triple| {
-        var c: Case = try .init(triple);
+    // Where only the options forbid the x87, the library wants it: as an argument it is on its stack.
+    {
+        var c: Case = try .init("x86_64-linux-musl");
         defer c.deinit();
-        const said = try testRefused(&c, "long double f(long double x) { return x + x; }", &.{"-c"});
+        const said = try testRefused(&c, "long double f(long double x) { return x + x; }", &.{ "-c", "-mgeneral-regs-only" });
         try testing.expect(std.mem.find(u8, said, "registers of the x87") != null);
     }
     // Vectors of the language are only bytes there, and travel as numbers of the same size do.

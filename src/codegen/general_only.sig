@@ -12,7 +12,10 @@ pub fn needed(target: *const std.Target) bool {
         .x86_64 => target.abi.float() == .soft or !target.cpu.has(.x86, .sse2),
         .x86 => target.abi.float() == .soft,
         .aarch64, .aarch64be => target.abi.float() == .soft or !target.cpu.has(.aarch64, .fp_armv8),
-        .mips, .mipsel, .mipsr6, .mipsr6el, .mips64, .mips64el, .mips64r6, .mips64r6el => target.abi.float() == .soft,
+        .mips, .mipsel, .mipsr6, .mipsr6el, .mips64, .mips64el, .mips64r6, .mips64r6el, .s390x => target.abi.float() == .soft,
+        .powerpc, .powerpc64, .powerpc64le => target.abi.float() == .soft or !target.cpu.has(.powerpc, .fpu),
+        .sparc, .sparc64 => target.abi.float() == .soft or !target.cpu.has(.sparc, .fpu),
+        .m68k => target.abi.float() == .soft or !target.cpu.hasAny(.m68k, &.{ .isa_68881, .isa_68882 }),
         else => false,
     };
 }
@@ -75,10 +78,11 @@ test needed {
         try t.expect(needed(&query(arch, .sf)));
         try t.expect(!needed(&query(arch, .none)));
     }
-    for ([_]std.Target.Cpu.Arch{ .mips, .mipsel, .mips64, .mips64el }) |arch| {
+    for ([_]std.Target.Cpu.Arch{ .mips, .mipsel, .mips64, .mips64el, .powerpc64, .powerpc64le, .sparc64, .s390x }) |arch| {
         try t.expect(needed(&query(arch, .sf)));
         try t.expect(!needed(&query(arch, .none)));
     }
+    for ([_]std.Target.Cpu.Arch{ .powerpc, .sparc, .m68k }) |arch| try t.expect(needed(&query(arch, .sf)));
     for ([_]std.Target.Cpu.Arch{ .riscv64, .riscv32, .loongarch64 }) |arch| {
         try t.expectEqual(0, passed(&query(arch, .sf)));
         try t.expectEqual(8, passed(&query(arch, .none)));
