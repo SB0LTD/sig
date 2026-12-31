@@ -293,7 +293,15 @@ fn compressSection(elf_file: *Elf, shdr: elf.Elf64.Shdr) !?[]u8 {
     try readAll(elf_file, contents, shdr.offset);
 
     const endian = elf_file.getTarget().cpu.arch.endian();
-    const bytes = compress(gpa, contents, shdr.addralign, elf_file.ptr_width == .p64, endian) catch return error.OutOfMemory;
+    const comp = elf_file.base.comp;
+    const bytes = compress(gpa, comp.io, contents, switch (elf_file.opts.compress_debug_sections) {
+        .none => unreachable,
+        .zlib => .ZLIB,
+        .zstd => .ZSTD,
+    }, shdr.addralign, elf_file.ptr_width == .p64, endian) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+        else => |e| return e,
+    };
     if (bytes.len + @alignOf(elf.Elf64.Chdr) > contents.len) {
         gpa.free(bytes);
         return null;
@@ -301,22 +309,34 @@ fn compressSection(elf_file: *Elf, shdr: elf.Elf64.Shdr) !?[]u8 {
     return bytes;
 }
 
-fn compress(gpa: Allocator, contents: []const u8, addralign: u64, is_64: bool, endian: std.lang.Endian) ![]u8 {
+fn compress(
+    gpa: Allocator,
+    io: std.Io,
+    contents: []const u8,
+    kind: elf.COMPRESS,
+    addralign: u64,
+    is_64: bool,
+    endian: std.lang.Endian,
+) (std.Io.Writer.Error || Allocator.Error || std.Io.Cancelable)![]u8 {
     var aw: std.Io.Writer.Allocating = try .initCapacity(gpa, contents.len / 2 + 64);
     defer aw.deinit();
     if (is_64) {
         try aw.writer.writeStruct(@as(elf.Elf64.Chdr, .{
-            .type = .ZLIB,
+            .type = kind,
             .reserved = 0,
             .size = contents.len,
             .addralign = @max(addralign, 1),
         }), endian);
     } else {
         try aw.writer.writeStruct(@as(elf.Elf32.Chdr, .{
-            .type = .ZLIB,
+            .type = kind,
             .size = @intCast(contents.len),
             .addralign = @intCast(@max(addralign, 1)),
         }), endian);
+    }
+    if (kind == .ZSTD) {
+        try compressZstd(gpa, io, &aw.writer, contents);
+        return aw.toOwnedSlice();
     }
     const window = try gpa.alloc(u8, std.compress.flate.max_window_len);
     defer gpa.free(window);
@@ -326,6 +346,45 @@ fn compress(gpa: Allocator, contents: []const u8, addralign: u64, is_64: bool, e
     try compressor.writer.writeAll(contents);
     try compressor.finish();
     return aw.toOwnedSlice();
+}
+
+const Zstd = std.compress.zstd.Compress;
+
+/// Pieces of the contents become frames of their own, made at the same time.
+fn compressZstd(gpa: Allocator, io: std.Io, w: *std.Io.Writer, contents: []const u8) !void {
+    const Frame = struct {
+        input: []const u8,
+        output: std.Io.Writer.Allocating,
+        failed: bool = false,
+
+        fn run(frame: *@This(), allocator: Allocator) void {
+            const compressor = allocator.create(Zstd) catch {
+                frame.failed = true;
+                return;
+            };
+            defer allocator.destroy(compressor);
+            compressor.writeFrame(&frame.output.writer, frame.input) catch {
+                frame.failed = true;
+            };
+        }
+    };
+    const frames = try gpa.alloc(Frame, @max(1, std.math.divCeil(usize, contents.len, Zstd.frame_len_max) catch unreachable));
+    defer gpa.free(frames);
+    for (frames, 0..) |*frame, i| {
+        const start = i * Zstd.frame_len_max;
+        frame.* = .{
+            .input = contents[start..@min(start + Zstd.frame_len_max, contents.len)],
+            .output = .init(gpa),
+        };
+    }
+    defer for (frames) |*frame| frame.output.deinit();
+    var group: std.Io.Group = .init;
+    for (frames) |*frame| group.async(io, Frame.run, .{ frame, gpa });
+    try group.await(io);
+    for (frames) |*frame| {
+        if (frame.failed) return error.OutOfMemory;
+        try w.writeAll(frame.output.written());
+    }
 }
 
 fn addRelaSections(elf_file: *Elf) !void {
@@ -521,20 +580,31 @@ test buildIdSize {
 
 test compress {
     const gpa = std.testing.allocator;
-    const contents: [10000]u8 = @splat('x');
-    const bytes = try compress(gpa, &contents, 1, true, .little);
-    defer gpa.free(bytes);
-    try std.testing.expect(bytes.len < 200);
-    try std.testing.expectEqual(@as(u32, 1), mem.readInt(u32, bytes[0..4], .little));
-    try std.testing.expectEqual(@as(u64, contents.len), mem.readInt(u64, bytes[8..16], .little));
+    const contents: [3_000_000]u8 = @splat('x');
+    for ([_]elf.COMPRESS{ .ZLIB, .ZSTD }) |kind| {
+        const bytes = try compress(gpa, std.testing.io, &contents, kind, 1, true, .little);
+        defer gpa.free(bytes);
+        try std.testing.expect(bytes.len < 20_000);
+        try std.testing.expectEqual(@as(u32, @backingInt(kind)), mem.readInt(u32, bytes[0..4], .little));
+        try std.testing.expectEqual(@as(u64, contents.len), mem.readInt(u64, bytes[8..16], .little));
 
-    var reader: std.Io.Reader = .fixed(bytes[@sizeOf(elf.Elf64.Chdr)..]);
-    var window: [std.compress.flate.max_window_len]u8 = undefined;
-    var decompress: std.compress.flate.Decompress = .init(&reader, .zlib, &window);
-    var result: std.Io.Writer.Allocating = .init(gpa);
-    defer result.deinit();
-    _ = try decompress.reader.streamRemaining(&result.writer);
-    try std.testing.expectEqualSlices(u8, &contents, result.written());
+        var reader: std.Io.Reader = .fixed(bytes[@sizeOf(elf.Elf64.Chdr)..]);
+        var result: std.Io.Writer.Allocating = .init(gpa);
+        defer result.deinit();
+        switch (kind) {
+            .ZLIB => {
+                var window: [std.compress.flate.max_window_len]u8 = undefined;
+                var decompress: std.compress.flate.Decompress = .init(&reader, .zlib, &window);
+                _ = try decompress.reader.streamRemaining(&result.writer);
+            },
+            .ZSTD => {
+                var decompress: std.compress.zstd.Decompress = .init(&reader, &.{}, .{});
+                _ = try decompress.reader.streamRemaining(&result.writer);
+            },
+            else => unreachable,
+        }
+        try std.testing.expectEqualSlices(u8, &contents, result.written());
+    }
 }
 
 const std = @import("std");

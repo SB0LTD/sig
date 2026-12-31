@@ -807,7 +807,7 @@ pub fn flush(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id, prog_node: std
     defer sub_prog_node.end();
 
     return flushInner(self, arena, tid) catch |err| switch (err) {
-        error.OutOfMemory, error.AlreadyReported => |e| return e,
+        error.OutOfMemory, error.AlreadyReported, error.Canceled => |e| return e,
         else => |e| return diags.fail("ELF flush failed: {t}", .{e}),
     };
 }
@@ -3352,7 +3352,7 @@ fn setPhdrRange(self: *Elf, index: u16, offset: u64, addr: u64, filesz: u64, mem
 fn writeAtoms(self: *Elf) !void {
     const gpa = self.base.comp.gpa;
 
-    var undefs: std.array_hash_map.Auto(SymbolResolver.Index, std.ArrayList(Ref)) = .empty;
+    var undefs: AtomList.Undefs = .empty;
     defer {
         for (undefs.values()) |*refs| refs.deinit(gpa);
         undefs.deinit(gpa);
@@ -3363,7 +3363,7 @@ fn writeAtoms(self: *Elf) !void {
 
     const slice = self.sections.slice();
     var has_reloc_errors = false;
-    for (slice.items(.shdr), slice.items(.atom_list_2)) |shdr, atom_list| {
+    for (slice.items(.shdr), slice.items(.atom_list_2)) |shdr, *atom_list| {
         if (shdr.type == .NOBITS) continue;
         if (atom_list.atoms.keys().len == 0) continue;
         atom_list.write(&buffer, &undefs, self) catch |err| switch (err) {
