@@ -477,6 +477,11 @@ pub fn isObject(bytes: []const u8) bool {
         !(get32(bytes, 0) == 0 and get32(bytes, 4) == 32);
 }
 
+/// Whether the file is a `.res` file.
+pub fn isResources(bytes: []const u8) bool {
+    return bytes.len >= 32 and get32(bytes, 0) == 0 and get32(bytes, 4) == 32;
+}
+
 /// Makes one object of `inputs`. Messages are in `linker`, which the caller has the memory for.
 pub fn run(arena: Allocator, linker: *Linker, machine: Machine, name: []const u8, is_mingw: bool, inputs: []const Input) Linker.Error![]u8 {
     linker.* = try .init(arena, .{

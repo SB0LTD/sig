@@ -18,6 +18,7 @@ pub const Linker = @import("Linker.sig");
 const decorate = @import("decorate.sig");
 pub const dll = @import("dll.sig");
 const Merge = @import("Merge.sig");
+const archive_file = @import("../archive.sig");
 const Pdb = @import("Pdb.sig");
 
 arena_state: std.heap.ArenaAllocator,
@@ -39,6 +40,13 @@ pub fn wants(comp: *const Compilation, options: *const link.File.OpenOptions) bo
     }
     if (comp.config.incremental or options.enable_link_snapshots) return false;
     return machineOf(comp) != null;
+}
+
+/// Whether the file is a static library that is written as a whole at the end. One that changes in
+/// place between updates grows with every member instead.
+pub fn wantsLibrary(comp: *const Compilation, options: *const link.File.OpenOptions) bool {
+    return archive_file.have and comp.config.output_mode == .Lib and comp.config.link_mode == .static and
+        !comp.config.incremental and !options.enable_link_snapshots;
 }
 
 fn machineOf(comp: *const Compilation) ?Linker.Machine {
@@ -444,6 +452,73 @@ fn allInputs(image: *Image, comp: *Compilation, object: ?[]const u8) link.Error!
         try all.append(arena, .{ .path = path, .bytes = bytes });
     }
     return all.items;
+}
+
+/// Writes a static library of `object`, which has the Sig code and gets the name `object_name`, and
+/// the inputs.
+pub fn finishLibrary(image: *Image, base: *link.File, object: ?[]const u8, object_name: []const u8) link.Error!void {
+    if (!archive_file.have) unreachable; // see `wantsLibrary`
+    const comp = base.comp;
+    const io = comp.io;
+    const diags = &comp.link_diags;
+    const arena = image.arena_state.allocator();
+    const inputs = try image.allInputs(comp, object);
+    const target = &comp.root_mod.resolved_target.result;
+    const machine = @backingInt(target.toCoffMachine());
+
+    const items = try arena.alloc(archive_file.Item, inputs.len);
+    for (inputs, items, 0..) |input, *item, i| {
+        const is_code = object != null and i == 0;
+        // Like Microsoft's librarian: a linker expects objects.
+        const data = if (Merge.isResources(input.bytes)) try image.convertResources(comp, input) else input.bytes;
+        const found = archive_file.lib.symbols.coffMachine(data) orelse
+            return diags.fail("{s}: not an object file for Windows", .{input.path});
+        if (found != machine)
+            return diags.fail("{s}: machine mismatch: expected {t}, found 0x{x}", .{ input.path, target.toCoffMachine(), found });
+        // Import objects and those of `/bigobj` start with 0 and 0xffff.
+        const time_at: usize = if (std.mem.startsWith(u8, data, "\x00\x00\xff\xff")) 8 else 4;
+        item.* = .{
+            .name = if (is_code) object_name else input.path,
+            .date = if (is_code) 0 else std.mem.readInt(u32, data[time_at..][0..4], .little),
+            .mode = 0,
+            .data = data,
+        };
+    }
+
+    var failure: archive_file.Failure = .{};
+    const writer = archive_file.plan(arena, items, .{ .format = .coff }, &failure) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        if (failure.member) |member| return diags.fail("{s}: {s}", .{ items[member].name, archive_file.describe(err) });
+        return diags.fail("unable to make the static library: {s}", .{archive_file.describe(err)});
+    };
+    writeArchive(base.file.?, io, writer) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        else => |e| return diags.fail("failed to write output file: {t}", .{e}),
+    };
+}
+
+fn writeArchive(file: Io.File, io: Io, writer: archive_file.lib.Writer) !void {
+    try file.setLength(io, writer.total);
+    var buffer: [16 * 1024]u8 = undefined;
+    var file_writer = file.writer(io, &buffer);
+    writer.write(&file_writer.interface) catch return file_writer.err.?;
+    file_writer.interface.flush() catch return file_writer.err.?;
+}
+
+fn convertResources(image: *Image, comp: *Compilation, input: Linker.Input) link.Error![]const u8 {
+    const diags = &comp.link_diags;
+    const arena = image.arena_state.allocator();
+    const target = &comp.root_mod.resolved_target.result;
+    const machine = machineOf(comp) orelse
+        return diags.fail("{s}: no resources for {t}", .{ input.path, target.cpu.arch });
+    const linker = try arena.create(Linker);
+    return Merge.run(arena, linker, machine, input.path, target.isMinGW(), &.{input}) catch |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+        error.LinkFailure => {
+            for (linker.errors.items) |text| diags.addError("{s}", .{text});
+            return error.AlreadyReported;
+        },
+    };
 }
 
 /// Makes one object file of `object`, which has the Sig code, and the inputs.
