@@ -311,13 +311,13 @@ fn attempt(m: *Module, g: *Module.Global, insts: u32, full: bool, keeping: bool)
     const fn_ty = node.qt.get(m.comp, .func).?;
     // One that is only looked at is made in the middle of its caller, which may have features of its own.
     const features = m.features;
-    const set = m.x86;
+    const outer = m.x86;
     defer {
         m.features = features;
-        m.x86 = set;
+        m.x86 = outer;
     }
     const own = g.x86 orelse m.x86_all;
-    if (own.bits != set.bits) {
+    if (own.bits != outer.bits) {
         m.x86 = own;
         m.features = own.generator();
     }

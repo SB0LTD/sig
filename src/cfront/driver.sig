@@ -259,11 +259,11 @@ pub fn checkGeneral(job: *Job, text: []const u8) Error!void {
             continue;
         }
         // What the assembler's text has no name for.
-        const word = if (job.target.cpu.arch == .aarch64) cut(u8, line, "\t.inst ") else null;
-        if (line.len < 2 or (line[1] == '.' and word == null)) continue;
+        const raw = if (job.target.cpu.arch == .aarch64) cut(u8, line, "\t.inst ") else null;
+        if (line.len < 2 or (line[1] == '.' and raw == null)) continue;
         const found = switch (job.target.cpu.arch) {
             .x86_64, .x86 => std.mem.find(u8, line, "%xmm") != null or std.mem.find(u8, line, "%ymm") != null or std.mem.find(u8, line, "%st") != null or starts(u8, line, "\tfld") or starts(u8, line, "\tfst"),
-            else => if (word) |w| vectorWord(std.fmt.parseInt(u32, std.mem.trim(u8, w, " "), 0) catch 0) else vectorRegister(line),
+            else => if (raw) |w| vectorWord(std.fmt.parseInt(u32, std.mem.trim(u8, w, " "), 0) catch 0) else vectorRegister(line),
         };
         if (found) return job.fail("'{s}' needs a float or vector register, and the options allow only general ones: {s}", .{ name, std.mem.trim(u8, line, "\t ") });
     }

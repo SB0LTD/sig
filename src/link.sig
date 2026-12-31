@@ -126,14 +126,19 @@ pub const Diags = struct {
             comptime format: []const u8,
             args: anytype,
         ) Allocator.Error!void {
-            const gpa = err.diags.gpa;
-            const err_msg = &err.diags.msgs.items[err.index];
-            err_msg.msg = try gpa.print(format, args);
+            const diags = err.diags;
+            const msg = try diags.gpa.print(format, args);
+            // Another thread that adds an error can move `msgs`.
+            diags.mutex.lockUncancelable(diags.io);
+            defer diags.mutex.unlock(diags.io);
+            diags.msgs.items[err.index].msg = msg;
         }
 
         pub fn addNote(err: *ErrorWithNotes, comptime format: []const u8, args: anytype) void {
             const gpa = err.diags.gpa;
             const msg = gpa.print(format, args) catch return err.diags.setAllocFailure();
+            err.diags.mutex.lockUncancelable(err.diags.io);
+            defer err.diags.mutex.unlock(err.diags.io);
             const err_msg = &err.diags.msgs.items[err.index];
             assert(err.note_slot < err_msg.notes.len);
             err_msg.notes[err.note_slot] = .{ .msg = msg };

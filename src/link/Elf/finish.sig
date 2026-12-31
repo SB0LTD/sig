@@ -108,16 +108,34 @@ pub fn buildIdSize(build_id: std.sig.BuildId) usize {
     };
 }
 
+/// What the Sig code of this program promises in `.note.gnu.property`: what all of its files have.
+pub fn promisesOfSigCode(comp: *const Compilation) u32 {
+    const zcu = comp.zcu.?;
+    var all: u32 = std.math.maxInt(u32);
+    for (zcu.alive_files.keys()) |index| {
+        const file = zcu.fileByIndex(index);
+        // These have no code, and their modules no options.
+        if (file.is_builtin) continue;
+        all &= if (file.mod) |mod| mod.branches().property() else 0;
+    }
+    return if (all == std.math.maxInt(u32)) 0 else all;
+}
+
 pub const build_id_header_size = @sizeOf(elf.Elf64.Nhdr) + 4;
 
 /// Hashes the finished file and stores the result in `.note.gnu.build-id`. While the file is hashed
 /// the note holds zeroes, so the same input always gives the same ID.
 pub fn writeBuildId(elf_file: *Elf) !void {
     const shndx = elf_file.section_indexes.build_id orelse return;
-    const comp = elf_file.base.comp;
-    const build_id = elf_file.base.build_id;
+    try writeBuildIdAt(&elf_file.base, elf_file.sections.items(.shdr)[shndx].offset);
+}
+
+/// `offset`: the place of the note in the file.
+pub fn writeBuildIdAt(base: *link.File, offset: u64) !void {
+    const comp = base.comp;
+    const file = base.file.?;
+    const build_id = base.build_id;
     const id_size = buildIdSize(build_id);
-    const offset = elf_file.sections.items(.shdr)[shndx].offset;
 
     var note: [build_id_header_size + 32]u8 = @splat(0);
     var writer: std.Io.Writer = .fixed(&note);
@@ -125,10 +143,10 @@ pub fn writeBuildId(elf_file: *Elf) !void {
         .namesz = 4,
         .descsz = @intCast(id_size),
         .type = elf.NT_GNU_BUILD_ID,
-    }), elf_file.getTarget().cpu.arch.endian()) catch unreachable;
+    }), comp.getTarget().cpu.arch.endian()) catch unreachable;
     writer.writeAll("GNU\x00") catch unreachable;
     const id = note[build_id_header_size..][0..id_size];
-    try elf_file.pwriteAll(note[0 .. build_id_header_size + id_size], offset);
+    try file.writePositionalAll(comp.io, note[0 .. build_id_header_size + id_size], offset);
 
     switch (build_id) {
         .none => unreachable,
@@ -141,31 +159,31 @@ pub fn writeBuildId(elf_file: *Elf) !void {
         },
         .fast => {
             var hasher: std.hash.XxHash3 = .init(0);
-            try hashFile(elf_file, &hasher);
+            try hashFile(base, &hasher);
             mem.writeInt(u64, id[0..8], hasher.final(), .little);
         },
         .md5 => {
             var hasher: std.crypto.hash.Md5 = .init(.{});
-            try hashFile(elf_file, &hasher);
+            try hashFile(base, &hasher);
             hasher.final(id[0..16]);
         },
         .sha1 => {
             var hasher: std.crypto.hash.Sha1 = .init(.{});
-            try hashFile(elf_file, &hasher);
+            try hashFile(base, &hasher);
             hasher.final(id[0..20]);
         },
     }
-    try elf_file.pwriteAll(id, offset + build_id_header_size);
+    try file.writePositionalAll(comp.io, id, offset + build_id_header_size);
 }
 
-fn hashFile(elf_file: *Elf, hasher: anytype) !void {
-    const comp = elf_file.base.comp;
+fn hashFile(base: *link.File, hasher: anytype) !void {
+    const comp = base.comp;
     const gpa = comp.gpa;
     const buffer = try gpa.alloc(u8, 1024 * 1024);
     defer gpa.free(buffer);
     var offset: u64 = 0;
     while (true) {
-        const amt = elf_file.base.file.?.readPositionalAll(comp.io, buffer, offset) catch |err|
+        const amt = base.file.?.readPositionalAll(comp.io, buffer, offset) catch |err|
             return comp.link_diags.fail("failed to read the output file: {t}", .{err});
         hasher.update(buffer[0..amt]);
         if (amt < buffer.len) return;
@@ -293,7 +311,15 @@ fn compressSection(elf_file: *Elf, shdr: elf.Elf64.Shdr) !?[]u8 {
     try readAll(elf_file, contents, shdr.offset);
 
     const endian = elf_file.getTarget().cpu.arch.endian();
-    const bytes = compress(gpa, contents, shdr.addralign, elf_file.ptr_width == .p64, endian) catch return error.OutOfMemory;
+    const comp = elf_file.base.comp;
+    const bytes = compress(gpa, comp.io, contents, switch (elf_file.opts.compress_debug_sections) {
+        .none => unreachable,
+        .zlib => .ZLIB,
+        .zstd => .ZSTD,
+    }, shdr.addralign, elf_file.ptr_width == .p64, endian) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+        else => |e| return e,
+    };
     if (bytes.len + @alignOf(elf.Elf64.Chdr) > contents.len) {
         gpa.free(bytes);
         return null;
@@ -301,22 +327,34 @@ fn compressSection(elf_file: *Elf, shdr: elf.Elf64.Shdr) !?[]u8 {
     return bytes;
 }
 
-fn compress(gpa: Allocator, contents: []const u8, addralign: u64, is_64: bool, endian: std.lang.Endian) ![]u8 {
+pub fn compress(
+    gpa: Allocator,
+    io: std.Io,
+    contents: []const u8,
+    kind: elf.COMPRESS,
+    addralign: u64,
+    is_64: bool,
+    endian: std.lang.Endian,
+) (std.Io.Writer.Error || Allocator.Error || std.Io.Cancelable)![]u8 {
     var aw: std.Io.Writer.Allocating = try .initCapacity(gpa, contents.len / 2 + 64);
     defer aw.deinit();
     if (is_64) {
         try aw.writer.writeStruct(@as(elf.Elf64.Chdr, .{
-            .type = .ZLIB,
+            .type = kind,
             .reserved = 0,
             .size = contents.len,
             .addralign = @max(addralign, 1),
         }), endian);
     } else {
         try aw.writer.writeStruct(@as(elf.Elf32.Chdr, .{
-            .type = .ZLIB,
+            .type = kind,
             .size = @intCast(contents.len),
             .addralign = @intCast(@max(addralign, 1)),
         }), endian);
+    }
+    if (kind == .ZSTD) {
+        try compressZstd(gpa, io, &aw.writer, contents);
+        return aw.toOwnedSlice();
     }
     const window = try gpa.alloc(u8, std.compress.flate.max_window_len);
     defer gpa.free(window);
@@ -326,6 +364,45 @@ fn compress(gpa: Allocator, contents: []const u8, addralign: u64, is_64: bool, e
     try compressor.writer.writeAll(contents);
     try compressor.finish();
     return aw.toOwnedSlice();
+}
+
+const Zstd = std.compress.zstd.Compress;
+
+/// Pieces of the contents become frames of their own, made at the same time.
+fn compressZstd(gpa: Allocator, io: std.Io, w: *std.Io.Writer, contents: []const u8) !void {
+    const Frame = struct {
+        input: []const u8,
+        output: std.Io.Writer.Allocating,
+        failed: bool = false,
+
+        fn run(frame: *@This(), allocator: Allocator) void {
+            const compressor = allocator.create(Zstd) catch {
+                frame.failed = true;
+                return;
+            };
+            defer allocator.destroy(compressor);
+            compressor.writeFrame(&frame.output.writer, frame.input) catch {
+                frame.failed = true;
+            };
+        }
+    };
+    const frames = try gpa.alloc(Frame, @max(1, std.math.divCeil(usize, contents.len, Zstd.frame_len_max) catch unreachable));
+    defer gpa.free(frames);
+    for (frames, 0..) |*frame, i| {
+        const start = i * Zstd.frame_len_max;
+        frame.* = .{
+            .input = contents[start..@min(start + Zstd.frame_len_max, contents.len)],
+            .output = .init(gpa),
+        };
+    }
+    defer for (frames) |*frame| frame.output.deinit();
+    var group: std.Io.Group = .init;
+    for (frames) |*frame| group.async(io, Frame.run, .{ frame, gpa });
+    try group.await(io);
+    for (frames) |*frame| {
+        if (frame.failed) return error.OutOfMemory;
+        try w.writeAll(frame.output.written());
+    }
 }
 
 fn addRelaSections(elf_file: *Elf) !void {
@@ -521,20 +598,31 @@ test buildIdSize {
 
 test compress {
     const gpa = std.testing.allocator;
-    const contents: [10000]u8 = @splat('x');
-    const bytes = try compress(gpa, &contents, 1, true, .little);
-    defer gpa.free(bytes);
-    try std.testing.expect(bytes.len < 200);
-    try std.testing.expectEqual(@as(u32, 1), mem.readInt(u32, bytes[0..4], .little));
-    try std.testing.expectEqual(@as(u64, contents.len), mem.readInt(u64, bytes[8..16], .little));
+    const contents: [3_000_000]u8 = @splat('x');
+    for ([_]elf.COMPRESS{ .ZLIB, .ZSTD }) |kind| {
+        const bytes = try compress(gpa, std.testing.io, &contents, kind, 1, true, .little);
+        defer gpa.free(bytes);
+        try std.testing.expect(bytes.len < 20_000);
+        try std.testing.expectEqual(@as(u32, @backingInt(kind)), mem.readInt(u32, bytes[0..4], .little));
+        try std.testing.expectEqual(@as(u64, contents.len), mem.readInt(u64, bytes[8..16], .little));
 
-    var reader: std.Io.Reader = .fixed(bytes[@sizeOf(elf.Elf64.Chdr)..]);
-    var window: [std.compress.flate.max_window_len]u8 = undefined;
-    var decompress: std.compress.flate.Decompress = .init(&reader, .zlib, &window);
-    var result: std.Io.Writer.Allocating = .init(gpa);
-    defer result.deinit();
-    _ = try decompress.reader.streamRemaining(&result.writer);
-    try std.testing.expectEqualSlices(u8, &contents, result.written());
+        var reader: std.Io.Reader = .fixed(bytes[@sizeOf(elf.Elf64.Chdr)..]);
+        var result: std.Io.Writer.Allocating = .init(gpa);
+        defer result.deinit();
+        switch (kind) {
+            .ZLIB => {
+                var window: [std.compress.flate.max_window_len]u8 = undefined;
+                var decompress: std.compress.flate.Decompress = .init(&reader, .zlib, &window);
+                _ = try decompress.reader.streamRemaining(&result.writer);
+            },
+            .ZSTD => {
+                var decompress: std.compress.zstd.Decompress = .init(&reader, &.{}, .{});
+                _ = try decompress.reader.streamRemaining(&result.writer);
+            },
+            else => unreachable,
+        }
+        try std.testing.expectEqualSlices(u8, &contents, result.written());
+    }
 }
 
 const std = @import("std");
@@ -545,5 +633,7 @@ const Allocator = mem.Allocator;
 
 const Atom = @import("Atom.sig");
 const class32 = @import("class32.sig");
+const Compilation = @import("../../Compilation.sig");
 const Elf = @import("../Elf.sig");
+const link = @import("../../link.sig");
 const eh_frame = @import("eh_frame.sig");

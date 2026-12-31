@@ -440,7 +440,7 @@ pub fn general(l: *Lower, node: Node.Index, args: []const Node.Index, qt: QualTy
         var bit: u32 = 0;
         if (name[4] == 's') {
             bit = x86.cpuBit(text) orelse return l.m.fail(node.tok(l.tree), "invalid cpu feature string for builtin: \"{s}\"", .{text});
-            word = if (bit < 32) .{ .name = "__cpu_model", .off = 12 } else .{ .name = "__cpu_features2", .off = 4 * (@as(i64, bit) / 32 - 1) };
+            word = if (bit < 32) .{ .name = "__cpu_model", .off = 12 } else .{ .name = "__cpu_features2", .off = 4 * (@as(i64, bit / 32) - 1) };
         } else if (!eql(u8, text, "intel") and !eql(u8, text, "amd")) return l.m.fail(node.tok(l.tree), "not supported yet: __builtin_cpu_is with another name than \"intel\" or \"amd\"", .{});
         // Nobody has to ask before: it answers at once the second time.
         _ = try l.callNamed("__cpu_indicator_init", l.intRep(), &.{}, &.{});

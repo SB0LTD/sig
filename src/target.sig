@@ -336,6 +336,8 @@ pub const ElfLinkers = enum {
     new,
     /// Both; the older one is the default, because it has all options.
     both,
+    /// Both; the older one is always the default, because only it takes Sig code.
+    prefer_old,
     /// Both; the newer one is the default, except with linker scripts.
     prefer_new,
 };
@@ -344,7 +346,8 @@ pub fn elfLinkers(target: *const std.Target) ElfLinkers {
     return switch (target.cpu.arch) {
         .x86_64, .aarch64, .aarch64be => .both,
         .x86, .arm, .thumb => .prefer_new,
-        .riscv32, .riscv64, .riscv32be, .riscv64be => .old,
+        .riscv32, .riscv64 => .prefer_old,
+        .riscv32be, .riscv64be => .old,
         .armeb,
         .thumbeb,
         .loongarch32,

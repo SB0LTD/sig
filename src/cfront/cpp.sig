@@ -342,7 +342,8 @@ fn processor(job: *Job, x: *const cfront.Flags, s: *Setup) Error!void {
             const f = std.meta.stringToEnum(std.Target.x86.Feature, name) orelse continue;
             if (!cpu.has(.x86, f)) continue;
             var buf: [32]u8 = undefined;
-            try s.text.print(arena, "#define __{s}__ 1\n", .{std.ascii.upperString(&buf, name)});
+            std.ascii.upperString(buf[0..name.len], name);
+            try s.text.print(arena, "#define __{s}__ 1\n", .{buf[0..name.len]});
         }
         for ([_][]const u8{ "10_1", "10_2" }) |v| {
             const f: std.Target.x86.Feature = if (v[3] == '1') .avx10_1 else .avx10_2;
@@ -359,7 +360,7 @@ fn processor(job: *Job, x: *const cfront.Flags, s: *Setup) Error!void {
             .{ .fullfp16, "FP16_VECTOR_ARITHMETIC" }, .{ .fp16fml, "FP16_FML" }, .{ .sha3, "SHA3" }, .{ .sha3, "SHA512" },
             .{ .sm4, "SM3" },            .{ .sm4, "SM4" },      .{ .complxnum, "COMPLEX" }, .{ .jsconv, "JCVT" },
             .{ .fptoint, "FRINT" },
-        }) |x| if (cpu.has(.aarch64, x[0])) try s.text.print(arena, "#define __ARM_FEATURE_{s} 1\n", .{x[1]});
+        }) |f| if (cpu.has(.aarch64, f[0])) try s.text.print(arena, "#define __ARM_FEATURE_{s} 1\n", .{f[1]});
         if (cpu.hasAll(.aarch64, &.{ .aes, .sha2 })) try s.text.print(arena, define, .{"__ARM_FEATURE_CRYPTO"});
         try s.text.appendSlice(arena, "#define __ARM_NEON_FP 0xE\n#define __ARM_FEATURE_NUMERIC_MAXMIN 1\n#define __ARM_FEATURE_DIRECTED_ROUNDING 1\n");
     }
