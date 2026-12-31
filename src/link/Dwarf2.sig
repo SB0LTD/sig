@@ -4096,7 +4096,11 @@ fn updateConstInner(
             const zir = &zcu.fileByIndex(resolved_src_inst.file).zir.?;
             const decl = zir.getDeclaration(resolved_src_inst.inst);
             const is_empty = func_type.param_types.len == 0 and !func_type.is_var_args;
-            const parent_ty: Type = .fromInterned(ip.namespacePtr(nav.analysis.?.namespace).owner_type);
+            // An instance of a generic function is in no namespace, what it was made of is.
+            const parent_ty: Type = .fromInterned(ip.namespacePtr(switch (func.generic_owner) {
+                else => |owner| ip.getNav(zcu.funcInfo(owner).owner_nav),
+                .none => nav,
+            }.analysis.?.namespace).owner_type);
             if (func.generic_owner != .none or parent_ty.getCaptures(zcu).len > 0) {
                 try dwarf.abbrevCode(
                     di_nw,

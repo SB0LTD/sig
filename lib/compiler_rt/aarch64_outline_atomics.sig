@@ -83,7 +83,7 @@ fn Function(comptime op: Op, comptime bytes: u5, comptime order: Order) type {
 }
 
 comptime {
-    @setEvalBranchQuota(20_000);
+    @setEvalBranchQuota(200_000);
     for ([_]u5{ 1, 2, 4, 8, 16 }) |bytes| for (std.enums.values(Order)) |order| for (std.enums.values(Op)) |op| {
         if (bytes == 16 and op != .cas) continue;
         symbol(&Function(op, bytes, order).call, std.fmt.comptimePrint("__aarch64_{t}{d}_{t}", .{ op, bytes, order }));
