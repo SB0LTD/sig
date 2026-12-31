@@ -2521,6 +2521,18 @@ pub fn trim(mf: *MappedFile, gpa: Allocator, ni: Node.Index, used_size: u64) Err
     if (new_size < old_size) try ni.resizeLeaf(gpa, mf, new_size);
 }
 
+/// Lets `ni` be at a multiple of only `alignment`, or of what its children need. While a file grows,
+/// large nodes are at blocks of the file system, which can move without a copy; in the finished file
+/// that is lost space. To be called before `trim`, and before `compact`, which moves the nodes.
+pub fn relax(mf: *MappedFile, ni: Node.Index, alignment: Alignment) void {
+    assert(mf.compacts);
+    var least = alignment;
+    var child_oni = ni.first(mf);
+    while (child_oni.unwrap()) |child_ni| : (child_oni = child_ni.next(mf)) least = least.max(child_ni.alignment(mf));
+    const flags = &ni.get(mf).flags;
+    if (least.compare(.lt, flags.alignment)) flags.alignment = least;
+}
+
 /// Takes everything out of the leaf node `ni` and lets it be anywhere, if `compacts` is set. The
 /// nodes after it do not move: `compact` has to follow before any other change of the layout.
 pub fn empty(mf: *MappedFile, gpa: Allocator, ni: Node.Index) Error!void {

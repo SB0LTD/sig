@@ -2687,6 +2687,20 @@ test "assembly for a shared library: what -fPIC and -Wa,--defsym mean" {
     try testing.expect(std.mem.find(u8, o, "_gp_disp") != null and std.mem.find(u8, o, "\x24\x02\x00\x0c") != null);
 }
 
+test "bytes that were copied are not read as one number where that needs an aligned address" {
+    const source = "int f(const char *p) { int x; __builtin_memcpy(&x, p, 4); return x; }\n";
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "mips-linux-musleabihf", ".long 0x8c820000" },
+        .{ "sparc64-linux-gnu", ".long 0xf0462000" },
+        .{ "riscv64-linux-musl", "lw a0, 0(a0)" },
+    }) |t| {
+        var c: Case = try .init(t[0]);
+        defer c.deinit();
+        const text = try testCompile(&c, source, .c, &.{ "-S", "-O2" });
+        try testing.expect(std.mem.find(u8, text, t[1]) == null);
+    }
+}
+
 test "rules of make, errors only, and precompiled headers" {
     var c: Case = try .init("x86_64-linux-musl");
     defer c.deinit();
@@ -3024,7 +3038,7 @@ test "C: thread-local variables where a function finds them" {
 
 test "MIPS and PowerPC: where the table of addresses comes from" {
     inline for (.{
-        .{ "mips-linux-musl", ".cpload $25" },
+        .{ "mips-linux-musl", "%hi(_gp_disp+" },
         .{ "mips64-linux-musl", "%gp_rel(sum)" },
         .{ "powerpc64le-linux-musl", ".localentry sum, 8" },
         .{ "powerpc-linux-musl", "other@plt" },

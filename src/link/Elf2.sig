@@ -19663,11 +19663,17 @@ pub fn idle(elf: *Elf) link.Error!bool {
                     .static, .static_relative => {
                         // Since the symbol value is statically known, we definitely aren't emitting
                         // any relocation targeting it (we might have `R_*_RELATIVE` relocs but they
-                        // don't care about the dynsym index). The only exception is a copy reloc
+                        // don't care about the dynsym index). One exception is a copy reloc, which
                         // could exist (and be the *reason* the symbol value is statically known).
                         if (elf.copied_globals.get(gsi)) |copied| {
                             const dynsym_index = gsi.dynsymIndex(elf).?;
                             elf.shndx.rela_dyn.relaUpdateSym(elf, copied.rela_index, dynsym_index);
+                        }
+                        // The same goes for a function of a library whose address is that of its
+                        // PLT entry.
+                        if (gsi.pltEntry(elf)) |plt_entry| {
+                            if (gsi.dynsymIndex(elf)) |dynsym_index| if (!plt_entry.isDead(elf))
+                                elf.shndx.rela_plt.relaUpdateSym(elf, plt_entry.rela(), dynsym_index);
                         }
                     },
                     .dynamic => {
@@ -20396,6 +20402,20 @@ fn flushMoved(elf: *Elf, ni: MappedFile.Node.Index) std.mem.Allocator.Error!void
 fn compact(elf: *Elf) Error!void {
     const gpa = elf.base.comp.gpa;
     const padding = elf.codePadding();
+
+    for (1..1 + elf.shdrs.items.len) |i| {
+        const shndx: Section.Index = @fromBackingInt(@intCast(i));
+        const ni = shndx.ptr(elf).node.unwrap() orelse continue;
+        const alignment: Alignment = switch (elf.shdrPtr(shndx)) {
+            inline else => |shdr| .fromByteUnits(@max(1, elf.targetLoad(&shdr.addralign))),
+        };
+        elf.mf.relax(ni, alignment);
+        // Of a program the segments are at pages.
+        if (elf.ehdrType() == .REL) if (ni.parent(&elf.mf).unwrap()) |parent_ni| {
+            elf.mf.relax(parent_ni, .@"1");
+        };
+    }
+    if (elf.ehdrType() == .REL) elf.mf.relax(.root, .@"1");
 
     for (0..elf.nodes.len) |node_index| {
         const ni: MappedFile.Node.Index = @fromBackingInt(@intCast(node_index));

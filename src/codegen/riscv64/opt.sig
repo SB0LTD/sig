@@ -223,7 +223,7 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
         .target = target,
         .fn_type = .fromInterned(func_ty),
         // What takes the Zbb extension is a few more instructions without it.
-        .can = .{ .vec = false, .round = float, .fma = float, .sqrt = float, .float = float, .double = double, .clz = true, .ctz = true, .popcnt = true },
+        .can = .{ .strict = @import("../../cfront/cfront.sig").strict(&target.cpu), .vec = false, .round = float, .fma = float, .sqrt = float, .float = float, .double = double, .clz = true, .ctz = true, .popcnt = true },
         .arch = .{ .riscv64 = abi },
         .registers = if (few) &few_registers else &registers,
         .va_list = .{ .kind = .pointer, .max_align = if (abi.word == 8) 16 else if (few) 4 else 8 },
