@@ -11,6 +11,10 @@
 #ifndef __ARM_SME_H
 #define __ARM_SME_H
 
+#error "arm_sme.h: the matrix extension of ARM is not supported yet"
+/* The declarations of Clang, for whoever writes ours. */
+#if 0
+
 #if !defined(__LITTLE_ENDIAN__)
 #error "Big endian is currently not supported for arm_sme.h"
 #endif
@@ -3750,4 +3754,5 @@ svmfloat8x4_t svluti6_zt_mf8_x4(uint64_t, svuint8x3_t);
 
 #undef __ai
 
+#endif /* 0 */
 #endif /* __ARM_SME_H */

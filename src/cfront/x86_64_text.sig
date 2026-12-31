@@ -372,6 +372,10 @@ const Text = struct {
             .ret => try t.leave(m),
             .ud2 => try t.p("\tud2\n", .{}),
             .endbr => try t.p("\tendbr64\n", .{}),
+            .bytes => {
+                var buf: [400]u8 = undefined;
+                try t.p("{s}", .{try opt.x86_vector.text(m.bytes.?.slice(), &buf)});
+            },
             .fmov => try t.two(if (t.avx) "vmovaps" else "movaps", m.b, ty, m.d, ty),
             .fload => try t.two(t.move(ty), m.b, ty, m.d, ty),
             .fstore => {

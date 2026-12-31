@@ -16,8 +16,10 @@ const Attribute = aro.Attribute;
 const Visibility = Attribute.Args.Visibility;
 const Data = @import("Data.sig");
 const Lower = @import("Lower.sig");
+const recipes = @import("recipes.sig");
 const machine = @import("machine.sig");
 const wasm_text = @import("wasm_text.sig");
+const inlining = @import("always_inline.sig");
 const sanitize = @import("sanitize.sig");
 
 const Module = @This();
@@ -93,7 +95,7 @@ pub const Arm = struct {
     fma: bool = false,
     round: bool = false,
     blx: bool = true,
-    /// Nothing is made for it, but vectors travel in its registers.
+    /// Vectors travel in its registers, and the functions of `arm_neon.h` are its instructions.
     neon: bool = false,
 };
 /// What a RISC-V processor has.
@@ -179,6 +181,8 @@ pub const Sym = struct {
         /// Instructions to put where a call would be.
         blob,
     };
+    /// Of a blob: other functions use it too.
+    keep: bool = false,
 };
 
 pub const Global = struct {
@@ -231,6 +235,13 @@ pub const Global = struct {
     weak_import: bool = false,
     /// Names with versions: `name@@VERSION`.
     versions: std.ArrayList([]const u8) = .empty,
+    always_inline: bool = false,
+    /// x86: what `target("...")` makes of the features of the command line, and its text.
+    x86: ?opt.x86_lower.Set = null,
+    x86_text: []const u8 = "",
+    /// x86: the body of a function that is put in place; see always_inline.sig.
+    kept: ?*const inlining.Kept = null,
+    keeping: enum { no, now, never } = .no,
     visibility: ?Visibility = null,
     section: ?[]const u8 = null,
     /// WebAssembly: names outside of the module.
@@ -273,6 +284,9 @@ arch: Arch,
 format: Format,
 abi: opt.cabi.Abi,
 features: opt.select.Features,
+/// x86: the features of the function at hand, and those of the command line.
+x86: opt.x86_lower.Set = .{},
+x86_all: opt.x86_lower.Set = .{},
 lse: bool = false,
 arm: Arm = .{},
 riscv: RiscV = .{},
@@ -519,6 +533,7 @@ fn isIndirect(m: *const Module, g: *const Global) bool {
     }
 }
 pub fn symOf(m: *Module, g: *Global) Error!u32 {
+    if (recipes.of(g) != null) return m.fail(g.tok, "'{s}' has no address: it is no function but instructions", .{g.name});
     try m.need(g);
     if (g.weakref) |to| {
         const name = try m.linkName(to);
@@ -743,6 +758,8 @@ fn addAttributes(m: *Module, g: *Global, node: Node.Index) Error!void {
             .no_sanitize_coverage => g.no_coverage = true,
             .returns_nonnull => g.returns_nonnull = a.tok,
             .no_stack_protector => g.unprotected = true,
+            .always_inline => g.always_inline = true,
+            .target => |t| try @import("x86_vectors.sig").target(m, g, t.options),
             .interrupt, .interrupt_handler => {
                 g.interrupt = true;
             },
