@@ -113,6 +113,9 @@ shndx: struct {
     symtab_shndx: Section.Index,
     /// The stubs and the words of `ifuncs`, and their relocations if there are no dynamic ones.
     iplt: Section.Index,
+    /// MIPS: a word for debuggers, the first two words of a GOT, and one for each symbol that has to
+    /// be looked up, see `finishMipsGot`. `.UNDEF` if nothing is dynamic.
+    mips_got: Section.Index,
     igot: Section.Index,
     rela_iplt: Section.Index,
 },
@@ -237,6 +240,8 @@ placed_bss: ?u64,
 paddings: std.array_hash_map.Auto(MappedFile.Node.Index, riscv.Padding),
 /// MIPS: `_gp`, if a linker script defines it.
 mips_gp: ?u64,
+/// MIPS: the first symbol of `.dynsym` that has a word in `shndx.mips_got`; all behind it have one too.
+mips_first_symbol: u32,
 /// The names of `input_sections`, with a zero after each.
 input_section_names: std.ArrayList(u8),
 /// For `--emit-relocs`: how the inputs call the types of `relocs`, or `Reloc.no_raw_type`.
@@ -2107,8 +2112,9 @@ const MachineRelocType = union {
             .X86_64 => .{ .X86_64 = .GLOB_DAT },
             .@"386" => .{ .@"386" = .GLOB_DAT },
             .S390 => .{ .S390 = .GLOB_DAT },
-            // Not `REL32` with a symbol: that needs a part of the GOT in the order of the symbols.
-            .MIPS => .{ .MIPS = .JUMP_SLOT },
+            // Relative if there is no symbol. Otherwise glibc takes the address from the word that the
+            // symbol has in `shndx.mips_got`.
+            .MIPS => .relative(elf),
             .ARM => .{ .ARM = .GLOB_DAT },
             // No GOT on sBPF.
             .BPF, .AVR => unreachable,
@@ -4369,12 +4375,10 @@ const Reloc = struct {
                     return;
                 },
                 .relative => .relative(elf),
-                .abs_addr => if (elf.ehdrMachine() != .MIPS)
-                    .absAddr(elf)
-                else if (reloc.addend.signed == 0)
+                .abs_addr => if (elf.ehdrMachine() == .MIPS)
                     .globDat(elf) // see there
                 else
-                    continue :rel .illegal,
+                    .absAddr(elf),
                 .dtp_off => .dtpOff(elf),
                 .tp_off => .tpOff(elf),
                 .size32 => MachineRelocType.size32(elf) orelse continue :rel .illegal,
@@ -5966,6 +5970,14 @@ fn updateGlobalDynamic(elf: *Elf, orig_gsi: Symbol.Global.Index, force_apply_rel
             }
         },
         .canonical_plt => {
+            // `STO_MIPS_PLT`: without it the address would be one that only this file may use, and
+            // the libraries would not take it for that of the function.
+            if (elf.ehdrMachine() == .MIPS) switch (elf.dynsymPtr(new_dynsym_index)) {
+                inline else => |dynsym| elf.targetStore(&dynsym.other, .{
+                    .visibility = elf.targetLoad(&dynsym.other).visibility,
+                    .unused = 8 >> 3,
+                }),
+            };
             const old_sym_val = gsi.id().value(elf);
             const plt_entry_addr = gsi.pltEntry(elf).?.targetAddr(elf) +
                 @as(u64, if (elf.ehdrMachine() == .PPC64) ppc_plt_canonical else 0);
@@ -7414,6 +7426,7 @@ fn create(
             .hash = .UNDEF,
             .gnu_hash = .UNDEF,
             .iplt = .UNDEF,
+            .mips_got = .UNDEF,
             .igot = .UNDEF,
             .rela_iplt = .UNDEF,
             .tdata = .UNDEF,
@@ -7488,6 +7501,7 @@ fn create(
         .paddings = .empty,
         .placed_bss = null,
         .mips_gp = null,
+        .mips_first_symbol = 0,
         .raw_reloc_types = .empty,
         .section_symbols = .empty,
         .symbol_numbers = &.{},
@@ -13773,7 +13787,12 @@ fn prepareDynamic(elf: *Elf) Error!void {
         @as(usize, @intFromBool(elf.shndx.fini_array != .UNDEF)) * 2 +
         @as(usize, @intFromBool(elf.shndx.preinit_array != .UNDEF)) * 2 +
         @as(usize, @intFromBool(use_plt)) * 4 +
-        @as(usize, if (elf.ehdrMachine() == .MIPS) (if (use_plt) 6 else 7) else 0) +
+        @as(usize, if (elf.ehdrMachine() != .MIPS)
+            0
+        else if (use_plt)
+            7 + @as(usize, @intFromBool(comp.config.output_mode == .Exe)) + @intFromBool(elf.ehdrType() == .EXEC)
+        else
+            7) +
         @as(usize, @intFromBool(elf.verneed.count() > 0)) * 2 +
         @intFromBool(comp.config.output_mode == .Exe) +
         @intFromBool(elf.ehdrMachine() == .PPC) +
@@ -13788,6 +13807,17 @@ fn prepareDynamic(elf: *Elf) Error!void {
         switch (elf.shdrPtr(elf.shndx.gnu_hash)) {
             inline else => |shdr| elf.targetStore(&shdr.size, @intCast(layout.size())),
         }
+    }
+
+    if (use_plt and elf.ehdrMachine() == .MIPS) {
+        if (elf.shndx.mips_got == .UNDEF) elf.shndx.mips_got = try elf.addOwnSection(
+            elf.ni.data_rel_ro,
+            ".got.symbols",
+            .{ .ALLOC = true, .WRITE = true },
+            .fromByteUnits(elf.targetPtrSize()),
+        );
+        // Which symbols need a word is not known yet. The first of them has none.
+        try elf.setOwnSectionSize(elf.shndx.mips_got, (2 + @as(u64, elf.versymSlice().len)) * elf.targetPtrSize());
     }
 
     try elf.shndx.dynamic.node(elf).resizeLeaf(comp.gpa, &elf.mf, dynamic_size);
@@ -13835,26 +13865,51 @@ fn finishGnuHash(elf: *Elf) Error!void {
     }.lessThan);
     assert(entries[0].index == 0);
 
-    const new_indexes = try gpa.alloc(u32, count);
-    defer gpa.free(new_indexes);
+    const order = try gpa.alloc(u32, count);
+    defer gpa.free(order);
     const hashes = try gpa.alloc(u32, hashed);
     defer gpa.free(hashes);
-    for (entries, 0..) |*entry, i| {
-        new_indexes[entry.index] = @intCast(i);
+    for (entries, order, 0..) |*entry, *old, i| {
+        old.* = entry.index;
         if (i >= count - hashed) hashes[i - (count - hashed)] = entry.hash;
     }
+    try elf.orderDynsym(order);
+
+    // The other table has the numbers from before.
+    if (elf.shndx.hash != elf.shndx.gnu_hash) elf.fillDynsymHash();
+
+    layout.write(
+        elf.shndx.gnu_hash.node(elf).slice(&elf.mf)[0..@intCast(layout.size())],
+        hashes,
+        count - hashed,
+        elf.targetEndian(),
+    );
+    switch (elf.shdrPtr(elf.shndx.gnu_hash)) {
+        inline else => |shdr| elf.targetStore(&shdr.size, @intCast(layout.size())),
+    }
+}
+/// Gives the symbols of `.dynsym` new numbers: `order[i]` is the old one of what becomes symbol `i`.
+/// The hash tables have to be written afterwards.
+fn orderDynsym(elf: *Elf, order: []const u32) Error!void {
+    const gpa = elf.base.comp.gpa;
+    const versym = elf.versymSlice();
+    const count = order.len;
+    assert(versym.len == count and order[0] == 0);
+    const new_indexes = try gpa.alloc(u32, count);
+    defer gpa.free(new_indexes);
+    for (order, 0..) |old, i| new_indexes[old] = @intCast(i);
     const old_versym = try gpa.dupe(std.elf.Versym, versym);
     defer gpa.free(old_versym);
-    for (entries, versym) |*entry, *version| version.* = old_versym[entry.index];
+    for (order, versym) |old, *version| version.* = old_versym[old];
     switch (elf.shdrPtr(elf.shndx.dynsym)) {
         inline else => |_, class| {
             const Sym = class.ElfN().Sym;
             const symbols: []Sym = @ptrCast(@alignCast(
-                elf.shndx.dynsym.node(elf).slice(&elf.mf)[0 .. @as(usize, count) * @sizeOf(Sym)],
+                elf.shndx.dynsym.node(elf).slice(&elf.mf)[0 .. count * @sizeOf(Sym)],
             ));
             const old_symbols = try gpa.dupe(Sym, symbols);
             defer gpa.free(old_symbols);
-            for (entries, symbols) |*entry, *symbol| symbol.* = old_symbols[entry.index];
+            for (order, symbols) |old, *symbol| symbol.* = old_symbols[old];
             for ([_]Section.Index{ elf.shndx.rela_dyn, elf.shndx.rela_plt }) |shndx| {
                 const Rela = class.ElfN().Rela;
                 const relas: []Rela = @ptrCast(@alignCast(
@@ -13871,18 +13926,68 @@ fn finishGnuHash(elf: *Elf) Error!void {
     for (elf.globals.items) |*global| {
         if (global.dynsym_index != 0) global.dynsym_index = new_indexes[global.dynsym_index];
     }
+}
 
-    // The other table has the numbers from before.
-    if (elf.shndx.hash != elf.shndx.gnu_hash) elf.fillDynsymHash();
+/// On MIPS the dynamic loader knows the addresses of other files by a part of the GOT: one word for each
+/// of the last symbols of `.dynsym`, in their order. A relocation (`REL32`) with a symbol takes the
+/// address from there. That part is a table of its own here, because `$gp` and the code only need the
+/// entries of `.got`, which are in the order in which they were asked for and have relocations.
+fn finishMipsGot(elf: *Elf) Error!void {
+    if (elf.shndx.mips_got == .UNDEF) return;
+    const gpa = elf.base.comp.gpa;
+    const count: u32 = @intCast(elf.versymSlice().len);
+    const looked_up = try gpa.alloc(bool, count);
+    defer gpa.free(looked_up);
+    looked_up[0] = false;
+    for (looked_up[1..], 1..) |*found, i| found.* = switch (elf.dynsymPtr(@intCast(i))) {
+        inline else => |sym| elf.targetLoad(&sym.shndx) == std.elf.SHN_UNDEF and elf.targetLoad(&sym.info).type != .TLS,
+    };
+    switch (elf.identClass()) {
+        .NONE, _ => unreachable,
+        inline else => |class| {
+            const Rela = class.ElfN().Rela;
+            const relas: []Rela = @ptrCast(@alignCast(
+                elf.shndx.rela_dyn.node(elf).slice(&elf.mf)[0..@intCast(elf.shndx.rela_dyn.size(elf))],
+            ));
+            for (relas) |*rela| {
+                const info = elf.targetLoad(&rela.info);
+                if (info.sym == 0) continue;
+                switch (@as(std.elf.R_MIPS, @fromBackingInt(@as(u32, info.type)))) {
+                    .REL32, .REL32_64 => looked_up[info.sym] = true,
+                    else => {},
+                }
+            }
+        },
+    }
 
-    layout.write(
-        elf.shndx.gnu_hash.node(elf).slice(&elf.mf)[0..@intCast(layout.size())],
-        hashes,
-        count - hashed,
-        elf.targetEndian(),
-    );
-    switch (elf.shdrPtr(elf.shndx.gnu_hash)) {
-        inline else => |shdr| elf.targetStore(&shdr.size, @intCast(layout.size())),
+    const order = try gpa.alloc(u32, count);
+    defer gpa.free(order);
+    var n: u32 = 0;
+    for ([_]bool{ false, true }) |last| {
+        if (last) elf.mips_first_symbol = n;
+        for (looked_up, 0..) |found, i| if (found == last) {
+            order[n] = @intCast(i);
+            n += 1;
+        };
+    }
+    try elf.orderDynsym(order);
+    elf.fillDynsymHash();
+
+    const table = elf.shndx.mips_got.node(elf).slice(&elf.mf)[0..@intCast(elf.shndx.mips_got.size(elf))];
+    @memset(table, 0);
+    const endian = elf.targetEndian();
+    switch (elf.shdrPtr(elf.shndx.dynsym)) {
+        inline else => |_, class| {
+            const Addr = class.ElfN().Addr;
+            const size = @sizeOf(Addr);
+            // The second word of a GOT is for the loader, not an address, if its highest bit is set.
+            std.mem.writeInt(Addr, table[2 * size ..][0..size], @as(Addr, 1) << (8 * size - 1), endian);
+            for (elf.mips_first_symbol..count, 3..) |i, at| {
+                const sym = @field(elf.dynsymPtr(@intCast(i)), @tagName(class));
+                if (elf.targetLoad(&sym.shndx) == std.elf.SHN_UNDEF) continue;
+                std.mem.writeInt(Addr, table[at * size ..][0..size], elf.targetLoad(&sym.value), endian);
+            }
+        },
     }
 }
 
@@ -13971,25 +14076,43 @@ fn flushDynamic(elf: *Elf) void {
             if (use_plt) {
                 // The `DT.PLTGOT` entry usually points to `.got.plt`, but on targets where that
                 // section does not exist it instead points to `.plt`.
-                const pltgot_shndx: Section.Index = if (elf.ehdrMachine() == .MIPS) elf.shndx.got else switch (elf.targetPltInfo().got_plt != null) {
+                const pltgot_shndx: Section.Index = switch (elf.targetPltInfo().got_plt != null) {
                     true => elf.shndx.got_plt,
                     false => elf.shndx.plt,
                 };
+                const mips = elf.ehdrMachine() == .MIPS;
+                const pltgot = if (mips) elf.shndx.mips_got.vaddr(elf) + elf.targetPtrSize() else pltgot_shndx.vaddr(elf);
                 dynamic_entries[dynamic_index..][0..4].* = .{
                     .{ @backingInt(std.elf.DT.JMPREL), @intCast(elf.shndx.rela_plt.vaddr(elf)) },
-                    .{ @backingInt(std.elf.DT.PLTGOT), @intCast(pltgot_shndx.vaddr(elf)) },
+                    .{ @backingInt(std.elf.DT.PLTGOT), @intCast(pltgot) },
                     .{ @backingInt(std.elf.DT.PLTRELSZ), @intCast(elf.shndx.rela_plt.size(elf)) },
                     .{ @backingInt(std.elf.DT.PLTREL), if (rel) @backingInt(std.elf.DT.REL) else @backingInt(std.elf.DT.RELA) },
                 };
                 dynamic_index += 4;
+                if (mips) {
+                    dynamic_entries[dynamic_index] = .{ std.elf.DT_MIPS_PLTGOT, @intCast(pltgot_shndx.vaddr(elf)) };
+                    dynamic_index += 1;
+                    // Where debuggers find the list of the loaded files; other machines have `DT_DEBUG`.
+                    const list = elf.shndx.mips_got.vaddr(elf);
+                    if (elf.ehdrType() == .EXEC) {
+                        dynamic_entries[dynamic_index] = .{ std.elf.DT_MIPS_RLD_MAP, @intCast(list) };
+                        dynamic_index += 1;
+                    }
+                    if (comp.config.output_mode == .Exe) {
+                        // From the entry itself.
+                        const here = elf.shndx.dynamic.vaddr(elf) + dynamic_index * @sizeOf([2]ElfN.Addr);
+                        dynamic_entries[dynamic_index] = .{ std.elf.DT_MIPS_RLD_MAP_REL, @truncate(list -% here) };
+                        dynamic_index += 1;
+                    }
+                }
             }
             if (elf.ehdrMachine() == .MIPS) {
                 if (!use_plt) {
                     dynamic_entries[dynamic_index] = .{ @backingInt(std.elf.DT.PLTGOT), @intCast(elf.shndx.got.vaddr(elf)) };
                     dynamic_index += 1;
                 }
-                // Only the reserved words of the GOT are for the dynamic loader. All others have
-                // relocations if they need them, and none is for a symbol by its position.
+                // Only the reserved words are for the dynamic loader, and those of `finishMipsGot`. All
+                // others have relocations if they need them.
                 const symbols: u32 = @intCast(@divExact(elf.shndx.dynsym.size(elf), @sizeOf(ElfN.Sym)));
                 dynamic_entries[dynamic_index..][0..6].* = .{
                     .{ std.elf.DT_MIPS_RLD_VERSION, 1 },
@@ -13997,7 +14120,7 @@ fn flushDynamic(elf: *Elf) void {
                     .{ std.elf.DT_MIPS_BASE_ADDRESS, @intCast(elf.baseLoadableSegmentVAddr()) },
                     .{ std.elf.DT_MIPS_LOCAL_GOTNO, 2 },
                     .{ std.elf.DT_MIPS_SYMTABNO, symbols },
-                    .{ std.elf.DT_MIPS_GOTSYM, symbols },
+                    .{ std.elf.DT_MIPS_GOTSYM, if (use_plt) elf.mips_first_symbol else symbols },
                 };
                 dynamic_index += 6;
             }
@@ -18189,6 +18312,7 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
     try elf.finishIfuncs();
     elf.finishPhdrs();
     try elf.finishGnuHash();
+    try elf.finishMipsGot();
     if (elf.outputsRel()) if (elf.ehdrMachine() == .BPF) elf.finishBpfRel() else elf.finishRel();
     if (elf.ehdrMachine() == .MIPS and elf.identClass() == .@"64" and elf.targetEndian() == .little) elf.finishMipsInfo();
     elf.flushDynamic();
