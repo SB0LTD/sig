@@ -8,6 +8,7 @@
 const std = @import("std");
 const opt = @import("sig_opt");
 const front = @import("../opt.sig");
+const debug_lines = @import("../debug_lines.sig");
 const debug_vars = @import("../debug_vars.sig");
 const target_util = @import("../../target.sig");
 const Air = @import("../../Air.sig");
@@ -688,7 +689,7 @@ const Job = struct {
         try words.finish();
         var vars = try debug_vars.collect(cx.gpa, &f, b.vars[0..b.nvar]);
         errdefer vars.deinit(cx.gpa);
-        j.out.* = try finish(cx, &cpu, f.places, &words, syms, texts, aligned, !naked);
+        j.out.* = try finish(cx, &cpu, &f, &words, syms, texts, aligned, !naked);
         j.out.*.?.vars = vars;
     }
 };
@@ -1105,7 +1106,7 @@ fn threadLocal(cpu: *const Cpu, b: []u8, d: u8) Holes {
     return .{ .h = .{ .{ .at = 12, .kind = .tls }, undefined }, .n = 1 };
 }
 
-fn finish(cx: *const front.Ctx, cpu: *const Cpu, places: []const ir.Place, w: *arm32.Words, syms: []const front.Sym, texts: []const ?text_asm.Code, aligned: bool, framed: bool) Error!Mir {
+fn finish(cx: *const front.Ctx, cpu: *const Cpu, func: *const ir.Func, w: *arm32.Words, syms: []const front.Sym, texts: []const ?text_asm.Code, aligned: bool, framed: bool) Error!Mir {
     const gpa = cx.gpa;
     var refs: std.ArrayList(Mir.Ref) = .empty;
     errdefer {
@@ -1163,12 +1164,11 @@ fn finish(cx: *const front.Ctx, cpu: *const Cpu, places: []const ir.Place, w: *a
     }
     const code = try gpa.dupe(u8, w.b[0..w.n]);
     errdefer gpa.free(code);
-    const lines = try gpa.alloc(Mir.Line, w.nl);
+    var marks: debug_lines.Marks = .{};
+    defer marks.deinit(gpa);
+    for (w.lines[0..w.nl]) |x| try marks.step(gpa, func, x.at, x.loc);
+    const lines = try marks.finish(gpa, func, @intCast(code.len));
     errdefer gpa.free(lines);
-    for (lines, w.lines[0..w.nl]) |*to, x| {
-        const place = places[x.loc - 1];
-        to.* = .{ .at = x.at, .line = place.line, .column = place.column };
-    }
     const frame = try gpa.dupe(arm32.Unwind, w.unwind[0..w.nu]);
     errdefer gpa.free(frame);
     return .{ .code = code, .refs = try refs.toOwnedSlice(gpa), .thumb = cpu.thumb, .lines = lines, .frame = frame, .framed = framed };

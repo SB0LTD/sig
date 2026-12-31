@@ -10,6 +10,7 @@ const std = @import("std");
 const elf = std.elf;
 const opt = @import("sig_opt");
 const front = @import("../opt.sig");
+const debug_lines = @import("../debug_lines.sig");
 const debug_vars = @import("../debug_vars.sig");
 const assembler = @import("../assembler.sig");
 const codegen = @import("../../codegen.sig");
@@ -671,7 +672,7 @@ const Job = struct {
         front.why = "a far jump";
         var vars = try debug_vars.collect(cx.gpa, &f, b.vars[0..b.nvar]);
         errdefer vars.deinit(cx.gpa);
-        j.out.* = try finish(cx, j.func.owner_nav, f.places, &sink, syms, texts, cc == .naked);
+        j.out.* = try finish(cx, j.func.owner_nav, &f, &sink, syms, texts, cc == .naked);
         j.out.vars = vars;
     }
 };
@@ -1008,7 +1009,7 @@ fn dataOf(sym: front.Sym) ?Mir.Target {
     };
 }
 
-fn finish(cx: *const front.Ctx, self: InternPool.Nav.Index, places: []const ir.Place, p: *mips.Code, syms: []const front.Sym, texts: []const ?Text, naked: bool) Error!Mir {
+fn finish(cx: *const front.Ctx, self: InternPool.Nav.Index, func: *const ir.Func, p: *mips.Code, syms: []const front.Sym, texts: []const ?Text, naked: bool) Error!Mir {
     const gpa = cx.gpa;
     // As much as it can be: a branch around a long jump is the most.
     var most: usize = 0;
@@ -1082,16 +1083,11 @@ fn finish(cx: *const front.Ctx, self: InternPool.Nav.Index, places: []const ir.P
         }
     }
 
-    var lines: std.ArrayList(Mir.Line) = .empty;
-    defer lines.deinit(gpa);
-    if (!cx.mod.strip) {
-        var last: u32 = 0;
-        for (p.m[0..p.n], p.at[0..p.n]) |m, at| if (m.loc != last and m.loc != 0) {
-            last = m.loc;
-            const x = places[last - 1];
-            try lines.append(gpa, .{ .at = at, .line = x.line, .column = x.column });
-        };
-    }
+    var marks: debug_lines.Marks = .{};
+    defer marks.deinit(gpa);
+    if (!cx.mod.strip) for (p.m[0..p.n], p.at[0..p.n]) |m, at| try marks.step(gpa, func, at, m.loc);
+    const lines = try marks.finish(gpa, func, @intCast(o.bytes.len));
+    errdefer gpa.free(lines);
     const frame = try gpa.alloc(mips.Unwind, p.nu);
     errdefer gpa.free(frame);
     for (frame, p.unwind[0..p.nu]) |*to, x| to.* = .{ .at = p.at[x.at], .op = x.op };
@@ -1101,7 +1097,7 @@ fn finish(cx: *const front.Ctx, self: InternPool.Nav.Index, places: []const ir.P
     errdefer gpa.free(relocs);
     const names = try o.names.toOwnedSlice(gpa);
     errdefer gpa.free(names);
-    return .{ .bytes = own, .relocs = relocs, .names = names, .frame = frame, .naked = naked, .lines = try lines.toOwnedSlice(gpa) };
+    return .{ .bytes = own, .relocs = relocs, .names = names, .frame = frame, .naked = naked, .lines = lines };
 }
 
 /// Code the compiler makes from a type: the function that names the values of an enum. It takes

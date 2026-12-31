@@ -7,6 +7,7 @@ const InternPool = @import("../../InternPool.sig");
 const Type = @import("../../Type.sig");
 const Zcu = @import("../../Zcu.sig");
 const Dwarf2 = link.File.Dwarf2;
+const debug_lines = @import("../debug_lines.sig");
 const debug_vars = @import("../debug_vars.sig");
 
 const Mir = @This();
@@ -37,8 +38,7 @@ pub const Target = union(enum) {
     lazy: link.File.LazySymbol,
     name: Name,
 };
-/// The code from here on comes from there. Lines are relative to the function's declaration.
-pub const Line = struct { at: u32, line: u32, column: u32 };
+pub const Line = debug_lines.Line;
 
 pub fn deinit(mir: *Mir, gpa: std.mem.Allocator) void {
     gpa.free(mir.bytes);
@@ -66,7 +66,7 @@ pub fn emit(
         .dwarf2 => |d| {
             try mir.unwinding(&d.wip_func);
             try mir.vars.describe(d, pt.zcu.typeToFunc(.fromInterned(func.ty)).?.is_var_args);
-            try mir.positions(d, func.lbrace_line, func.lbrace_column);
+            try debug_lines.describe(mir.lines, d, func_index, 1, mir.bytes.len, null);
         },
         // No linker for this processor asks for the older tables.
         .dwarf, .code_view, .none => {},
@@ -111,21 +111,4 @@ fn unwinding(mir: *const Mir, d: *Dwarf2.WipFunc) link.Error!void {
             },
         }
     }
-}
-
-/// The line table. It begins at the function's opening brace.
-fn positions(mir: *const Mir, d: *Dwarf2.WipFunc.Debug, first_line: u32, first_column: u32) link.Error!void {
-    var line = first_line;
-    var column = first_column;
-    var at: u32 = 0;
-    for (mir.lines, 0..) |x, k| {
-        // What the prologue does has no place of its own.
-        if (k == 0) try d.setPrologueEnd();
-        if (x.column != column) try d.setColumn(x.column);
-        try d.advanceLineAndPc(@as(i33, x.line) - line, x.at - at, false);
-        line = x.line;
-        column = x.column;
-        at = x.at;
-    }
-    try d.advanceLineAndPc(0, mir.bytes.len - at, true);
 }

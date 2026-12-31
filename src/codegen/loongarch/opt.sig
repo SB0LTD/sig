@@ -5,6 +5,7 @@
 const std = @import("std");
 const opt = @import("sig_opt");
 const front = @import("../opt.sig");
+const debug_lines = @import("../debug_lines.sig");
 const debug_vars = @import("../debug_vars.sig");
 const Dwarf2 = link.File.Dwarf2;
 const codegen = @import("../../codegen.sig");
@@ -60,7 +61,7 @@ pub const Code = struct {
         lazy: link.File.LazySymbol,
         name: struct { at: u32, len: u32 },
     };
-    pub const Line = struct { at: u32, line: u32, column: u32 };
+    pub const Line = debug_lines.Line;
 
     pub fn deinit(c: *Code, gpa: std.mem.Allocator) void {
         gpa.free(c.bytes);
@@ -483,7 +484,7 @@ const Job = struct {
         front.why = "a far jump";
         var vars = try debug_vars.collect(gpa, &f, b.vars[0..b.nvar]);
         errdefer vars.deinit(gpa);
-        j.out.* = try finish(cx, f.places, &sink, syms, texts);
+        j.out.* = try finish(cx, &f, &sink, syms, texts);
         j.out.vars = vars;
         j.out.naked = cc == .naked;
     }
@@ -633,7 +634,7 @@ const Writer = struct {
     }
 };
 
-fn finish(cx: *const front.Ctx, places: []const ir.Place, p: *loong.Code, syms: []const front.Sym, texts: []const ?text.Code) Error!Code {
+fn finish(cx: *const front.Ctx, func: *const ir.Func, p: *loong.Code, syms: []const front.Sym, texts: []const ?text.Code) Error!Code {
     const gpa = cx.gpa;
     // As much as it can be.
     var most: usize = 0;
@@ -707,16 +708,11 @@ fn finish(cx: *const front.Ctx, places: []const ir.Place, p: *loong.Code, syms: 
         }
     }
 
-    var lines: std.ArrayList(Code.Line) = .empty;
-    defer lines.deinit(gpa);
-    if (!cx.mod.strip) {
-        var last: u32 = 0;
-        for (p.m[0..p.n], p.at[0..p.n]) |m, at| if (m.loc != last and m.loc != 0) {
-            last = m.loc;
-            const x = places[last - 1];
-            try lines.append(gpa, .{ .at = at, .line = x.line, .column = x.column });
-        };
-    }
+    var marks: debug_lines.Marks = .{};
+    defer marks.deinit(gpa);
+    if (!cx.mod.strip) for (p.m[0..p.n], p.at[0..p.n]) |m, at| try marks.step(gpa, func, at, m.loc);
+    const lines = try marks.finish(gpa, func, @intCast(o.bytes.len));
+    errdefer gpa.free(lines);
     const own = try gpa.dupe(u8, o.bytes);
     errdefer gpa.free(own);
     const relocs = try o.relocs.toOwnedSlice(gpa);
@@ -728,7 +724,7 @@ fn finish(cx: *const front.Ctx, places: []const ir.Place, p: *loong.Code, syms: 
     const frame = try gpa.alloc(Code.Frame, p.nu);
     errdefer gpa.free(frame);
     for (frame, p.unwind[0..p.nu]) |*to, x| to.* = .{ .at = p.at[x.at], .op = x.op };
-    return .{ .bytes = own, .relocs = relocs, .names = names, .frame = frame, .points = counted, .lines = try lines.toOwnedSlice(gpa) };
+    return .{ .bytes = own, .relocs = relocs, .names = names, .frame = frame, .points = counted, .lines = lines };
 }
 
 /// Code the compiler makes from a type: the function that names the values of an enum. It takes

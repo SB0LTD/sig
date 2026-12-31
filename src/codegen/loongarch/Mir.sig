@@ -89,18 +89,7 @@ pub fn emit(
             .dwarf2 => |dw| {
                 try c.unwinding(&dw.wip_func);
                 try c.vars.describe(dw, zcu.typeToFunc(.fromInterned(func.ty)).?.is_var_args);
-                var line = func.lbrace_line;
-                var column = func.lbrace_column;
-                var pc: usize = 0;
-                try dw.setPrologueEnd();
-                for (c.lines) |x| {
-                    if (x.column != column) try dw.setColumn(x.column);
-                    try dw.advanceLineAndPc(@as(i33, x.line) - @as(i33, line), x.at - pc, false);
-                    line = x.line;
-                    column = x.column;
-                    pc = x.at;
-                }
-                try dw.advanceLineAndPc(@as(i33, func.rbrace_line) - @as(i33, line), w.end - start - pc, false);
+                try @import("../debug_lines.sig").describe(c.lines, dw, func_index, 1, w.end - start, null);
             },
             // No linker for this processor asks for the older tables.
             .dwarf, .code_view, .none => {},

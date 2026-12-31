@@ -4,6 +4,7 @@
 const std = @import("std");
 const opt = @import("sig_opt");
 const front = @import("../opt.sig");
+const debug_lines = @import("../debug_lines.sig");
 const debug_vars = @import("../debug_vars.sig");
 const Air = @import("../../Air.sig");
 const Zcu = @import("../../Zcu.sig");
@@ -197,12 +198,12 @@ const Job = struct {
         try sink.finish();
         var vars = try debug_vars.collect(cx.gpa, &f, b.vars[0..b.nvar]);
         errdefer vars.deinit(cx.gpa);
-        j.out.* = try finish(cx, f.places, &sink, b.syms[0..b.nsym]);
+        j.out.* = try finish(cx, &f, &sink, b.syms[0..b.nsym]);
         j.out.*.?.vars = vars;
     }
 };
 
-fn finish(cx: *const front.Ctx, places: []const ir.Place, p: *bpf.Words, syms: []const front.Sym) Error!Mir {
+fn finish(cx: *const front.Ctx, func: *const ir.Func, p: *bpf.Words, syms: []const front.Sym) Error!Mir {
     const gpa = cx.gpa;
     const ip = &cx.pt.zcu.intern_pool;
     var relocs: std.ArrayList(Mir.Reloc) = .empty;
@@ -248,11 +249,10 @@ fn finish(cx: *const front.Ctx, places: []const ir.Place, p: *bpf.Words, syms: [
     errdefer gpa.free(code);
     @memcpy(code[0..p.n], p.w[0..p.n]);
     if (!ends) code[p.n] = 0x95;
-    const lines = try gpa.alloc(Mir.Line, p.nl);
+    var marks: debug_lines.Marks = .{};
+    defer marks.deinit(gpa);
+    for (p.lines[0..p.nl]) |x| try marks.step(gpa, func, x.at, x.loc);
+    const lines = try marks.finish(gpa, func, @intCast(code.len));
     errdefer gpa.free(lines);
-    for (lines, p.lines[0..p.nl]) |*to, x| {
-        const place = places[x.loc - 1];
-        to.* = .{ .at = x.at, .line = place.line, .column = place.column };
-    }
     return .{ .code = code, .relocs = try relocs.toOwnedSlice(gpa), .lines = lines };
 }
