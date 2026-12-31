@@ -364,7 +364,7 @@ test "next to arithmetic of floats" {
                 : .{ .x0 = true, .x19 = true, .nzcv = true });
             return x * @as(f64, @floatFromInt(sum)) + @as(f64, @floatFromInt(low)) + @as(f64, @floatFromInt(high));
         }
-        noinline fn sum(x: f32) f32 {
+        noinline fn place_and(x: f32) f32 {
             const at = asm (
                 \\  adrp %[at], %[place]
                 \\  add %[at], %[at], :lo12:%[place]
@@ -376,5 +376,5 @@ test "next to arithmetic of floats" {
     };
     try expectEqual(@as(f64, 2.5 * 7 + 3 + 0x10028), S.mix(2.5, 2));
     try expectEqual(@as(f64, 2.5 * 5 + 0 + 0x10028), S.mix(2.5, 0));
-    if (builtin.target.ofmt == .elf) try expectEqual(@as(f32, 10.5), S.sum(1.5));
+    if (builtin.target.ofmt == .elf) try expectEqual(@as(f32, 10.5), S.place_and(1.5));
 }
