@@ -1300,6 +1300,7 @@ test {
     _ = aarch64;
     _ = @import("codegen/assembler.sig");
     _ = @import("codegen/debug_places.sig");
+    _ = @import("link/Wasm/Debug.sig");
     _ = @import("link/global_asm.sig");
     _ = loongarch;
 }

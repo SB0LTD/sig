@@ -289,6 +289,8 @@ const Job = struct {
         var room: [4096]u8 = undefined;
         var sink: Sink = .{
             .cg = j.cg,
+            .f = &f,
+            .lines = !cx.mod.strip,
             .syms = b.syms[0..b.nsym],
             .params = @intCast(params.len),
             .wide = cpu.arch == .wasm64,
@@ -305,6 +307,10 @@ const Job = struct {
 /// Instructions go into `Mir` as bytes, but for those the linker has a part in.
 const Sink = struct {
     cg: *CodeGen,
+    f: *const ir.Func,
+    /// Whether anybody wants to know them, and the place of the last instruction in `f.places`.
+    lines: bool,
+    loc: u32 = 0,
     syms: []const front.Sym,
     /// How many parameters the function has: the numbers of the first locals.
     params: u32,
@@ -322,6 +328,16 @@ const Sink = struct {
     }
     pub fn inst(x: *Sink, m: M) Fail!void {
         const cg = x.cg;
+        if (x.lines and m.loc != 0 and m.loc != x.loc) {
+            x.loc = m.loc;
+            const at = x.f.places[m.loc - 1];
+            try x.flush();
+            try cg.addInst(.{ .tag = .dbg_line, .data = .{ .payload = try cg.addExtra(@as(Mir.DbgLineColumn, .{
+                .func = if (at.scope == 0) cg.func_index else @fromBackingInt(@intCast(x.f.scopes[at.scope - 1].func)),
+                .line = at.line,
+                .column = at.column,
+            })) } });
+        }
         switch (m.op) {
             .address => {
                 try x.flush();

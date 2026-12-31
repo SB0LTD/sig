@@ -4,6 +4,7 @@
 const Flush = @This();
 const Wasm = @import("../Wasm.sig");
 const Object = @import("Object.sig");
+const Debug = @import("Debug.sig");
 const Zcu = @import("../../Zcu.sig");
 const Alignment = Wasm.Alignment;
 const String = Wasm.String;
@@ -60,6 +61,9 @@ function_offsets: std.ArrayList(u32) = .empty,
 custom_sections: std.array_hash_map.Auto(String, CustomSection) = .empty,
 /// Where in the section of the same name in the output the one of an object begins.
 custom_section_offsets: std.array_hash_map.Auto(Wasm.ObjectSectionIndex, u32) = .empty,
+
+/// What is said about the program's own functions.
+debug: Debug = .{},
 
 /// Data that is exported, each with a global that holds its address.
 exported_data: ArrayList(ExportedData) = .empty,
@@ -257,6 +261,7 @@ pub fn clear(f: *Flush) void {
     f.function_offsets.clearRetainingCapacity();
     f.custom_sections.clearRetainingCapacity();
     f.custom_section_offsets.clearRetainingCapacity();
+    f.debug.clear();
     f.exported_data.clearRetainingCapacity();
     f.memory_layout_finished = false;
     f.virtual_addrs = undefined;
@@ -283,6 +288,7 @@ pub fn deinit(f: *Flush, gpa: Allocator) void {
     f.function_offsets.deinit(gpa);
     f.custom_sections.deinit(gpa);
     f.custom_section_offsets.deinit(gpa);
+    f.debug.deinit(gpa);
     f.exported_data.deinit(gpa);
     f.* = undefined;
 }
@@ -1348,7 +1354,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         const section_offset = binary_bytes.items.len - uleb128size(@intCast(wasm.functions.count()));
 
         try f.function_offsets.appendNTimes(gpa, no_offset, wasm.functions.entries.len);
-        for (wasm.functions.keys(), f.function_offsets.items) |resolution, *code_offset| switch (resolution.unpack(wasm)) {
+        for (wasm.functions.keys(), f.function_offsets.items, 0..) |resolution, *code_offset, function_number| switch (resolution.unpack(wasm)) {
             .unresolved => unreachable,
             .__wasm_apply_global_tls_relocs => {
                 const code_start = try reserveSize(gpa, binary_bytes);
@@ -1444,7 +1450,23 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
                         const body_start: u32 = @intCast(binary_bytes.items.len);
                         const relocs_start: u32 = @intCast(wasm.zcu_relocations.len);
                         defer wasm.zcu_relocations.shrinkRetainingCapacity(relocs_start);
+                        const first_line: u32 = @intCast(f.debug.lines.items.len);
+                        const described = comp.config.debug_format != .strip and
+                            !zcu.navFileScope(zcu.funcInfo(ip_index).owner_nav).mod.?.strip;
+                        f.debug.on = described;
                         try mir.lower(wasm, binary_bytes);
+                        if (described) {
+                            const body_end: u32 = @intCast(binary_bytes.items.len);
+                            try f.debug.finish(
+                                gpa,
+                                @intCast(function_number),
+                                ip_index,
+                                first_line,
+                                function_offset + uleb128size(body_end - body_start),
+                                body_start,
+                                body_end,
+                            );
+                        }
                         const relocs_len: u32 = @intCast(wasm.zcu_relocations.len - relocs_start);
                         if (is_obj) {
                             const body_len: u32 = @intCast(binary_bytes.items.len - @as(usize, body_start));
@@ -2170,6 +2192,37 @@ fn emitCustomSections(f: *Flush, wasm: *Wasm, binary_bytes: *ArrayList(u8), sect
         }
     }
 
+    // The program's own ones come last.
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const own: ?Debug.Sections = if (f.debug.functions.items.len == 0) null else own: {
+        var program: Debug.Program = .{ .zcu = comp.zcu.?, .arena = arena };
+        break :own try f.debug.write(arena, &program, .{
+            .producer = "sig " ++ build_options.version,
+            .name = comp.root_name,
+            .dir = comp.dirs.cwd,
+            .address_size = switch (comp.root_mod.resolved_target.result.cpu.arch) {
+                .wasm64 => 8,
+                else => 4,
+            },
+        });
+    };
+    var own_names: [Debug.Kind.n]String = undefined;
+    var own_offsets: [Debug.Kind.n]u32 = undefined;
+    if (own) |*x| for (&own_names, &own_offsets, x.bytes, 0..) |*name, *offset, bytes, k| {
+        name.* = try wasm.internString(Debug.Kind.name(@fromBackingInt(@intCast(k))));
+        const gop = try f.custom_sections.getOrPut(gpa, name.*);
+        if (!gop.found_existing) gop.value_ptr.* = .{
+            .size = 0,
+            .section_index = undefined,
+            .relocs_off = 0,
+            .relocs_len = 0,
+        };
+        offset.* = gop.value_ptr.size;
+        gop.value_ptr.size += @intCast(bytes.len);
+    };
+
     for (f.custom_sections.keys(), f.custom_sections.values()) |name, *section| {
         section.section_index = section_index.*;
         section_index.* += 1;
@@ -2189,7 +2242,58 @@ fn emitCustomSections(f: *Flush, wasm: *Wasm, binary_bytes: *ArrayList(u8), sect
             const relocs = wasm.object_relocations_table.get(i) orelse continue;
             try relocateCustomSection(f, wasm, name_slice, binary_bytes.items[start..], offset, relocs);
         }
+        if (own) |*x| if (mem.findScalar(String, &own_names, name)) |k| {
+            const start = binary_bytes.items.len;
+            try binary_bytes.appendSlice(gpa, x.bytes[k]);
+            try relocateOwn(f, wasm, x, @fromBackingInt(@intCast(k)), binary_bytes.items[start..], &own_names, &own_offsets);
+        };
         section.relocs_len = @intCast(f.custom_relocs.items.len - section.relocs_off);
+    }
+}
+
+/// The same for the part `code` of a section that describes the program's own functions.
+fn relocateOwn(
+    f: *Flush,
+    wasm: *Wasm,
+    sections: *const Debug.Sections,
+    kind: Debug.Kind,
+    code: []u8,
+    names: *const [Debug.Kind.n]String,
+    offsets: *const [Debug.Kind.n]u32,
+) Allocator.Error!void {
+    const comp = wasm.base.comp;
+    const is_obj = wasm.base.isRelocatable();
+    const is64 = comp.root_mod.resolved_target.result.cpu.arch == .wasm64;
+    for (sections.relocs) |r| {
+        if (r.in != kind) continue;
+        const reloc: Relocation = switch (r.to) {
+            .code => |to| reloc: {
+                const function = &f.debug.functions.items[to.function];
+                // For objects the linker that joins them adds everything.
+                const value: u32 = if (is_obj) 0 else function.offset + to.add;
+                if (is64) mem.writeInt(u64, code[r.offset..][0..8], value, .little) else mem.writeInt(u32, code[r.offset..][0..4], value, .little);
+                break :reloc .{
+                    .tag = if (is64) .function_offset_i64 else .function_offset_i32,
+                    .offset = undefined,
+                    .pointee = .{ .function = .fromOutputFunctionIndex(.fromFunctionIndex(wasm, @fromBackingInt(function.index))) },
+                    .addend = @intCast(to.add),
+                };
+            },
+            .section => |to| reloc: {
+                const value = offsets[@backingInt(to)];
+                mem.writeInt(u32, code[r.offset..][0..4], value, .little);
+                break :reloc .{
+                    .tag = .section_offset_i32,
+                    .offset = undefined,
+                    .pointee = .{ .section = @intCast(f.custom_sections.getIndex(names[@backingInt(to)]).?) },
+                    .addend = @intCast(value),
+                };
+            },
+        };
+        if (!is_obj) continue;
+        var own = reloc;
+        own.offset = offsets[@backingInt(kind)] + r.offset;
+        try f.custom_relocs.append(comp.gpa, own);
     }
 }
 
