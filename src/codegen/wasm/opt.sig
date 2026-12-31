@@ -474,6 +474,12 @@ const Sink = struct {
             k -= 1;
             try cg.addLocal(.local_set, first + @as(u32, @intCast(k)));
         }
+        // "0": it is in the output to begin with.
+        it = u.iterateInputs();
+        while (it.next()) |o| if (u.outputs.len != 0 and std.mem.eql(u8, o.constraint, "0")) {
+            try cg.addLocal(.local_get, first + @as(u32, @intCast(u.outputs.len)) + o.index);
+            try cg.addLocal(.local_set, first);
+        };
         assembly.assemble(cg, u.source, &names) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             // It has been said what is wrong with it.

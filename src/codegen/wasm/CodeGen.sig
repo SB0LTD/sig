@@ -8195,8 +8195,14 @@ fn airAsm(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
                 const operand = try cg.resolveInst(input.operand);
                 const name = input.name;
 
-                if (!mem.eql(u8, constraint, "r")) {
+                // "0": it is in the output to begin with.
+                const tied = mem.eql(u8, constraint, "0") and outputs.len == 1;
+                if (!tied and !mem.eql(u8, constraint, "r")) {
                     return cg.fail("Self-hosted wasm backend requires input constraint to be equal \"r\"", .{});
+                }
+                if (tied) {
+                    try cg.emitWValue(operand);
+                    try cg.addLocal(.local_set, result.local);
                 }
 
                 try cg.emitWValue(operand);
@@ -8211,6 +8217,13 @@ fn airAsm(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
         }
 
         try assembly.assemble(cg, unwrapped_asm.source, &local_map);
+    } else {
+        // Nothing but a barrier; the output may still be an input.
+        var it = unwrapped_asm.iterateInputs();
+        while (it.next()) |input| if (outputs.len == 1 and mem.eql(u8, input.constraint, "0")) {
+            try cg.emitWValue(try cg.resolveInst(input.operand));
+            try cg.addLocal(.local_set, result.local);
+        };
     }
 
     var bt = cg.liveness.iterateBigTomb(inst);

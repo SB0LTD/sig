@@ -277,3 +277,19 @@ test "integer constants as sse register asm inputs" {
     try S.check(i64, -1);
     try S.check(i64, -2);
 }
+
+test "an input that is where the output is" {
+    if (builtin.sig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn same(comptime T: type, x: T) T {
+            return asm (""
+                : [ret] "=r" (-> T),
+                : [x] "0" (x),
+            );
+        }
+    };
+    try expect(S.same(u8, 200) == 200);
+    try expect(S.same(u32, 0x8765_4321) == 0x8765_4321);
+    try expect(S.same(usize, 77) == 77);
+}
