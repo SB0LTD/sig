@@ -1179,7 +1179,7 @@ fn parameters(l: *Lower, fn_ty: aro.Type.Func) Error!void {
             const one = try l.abiRep(byte_rep, 1);
             for (0..n) |i| {
                 const v = try l.add(.{ .op = .param, .ty = .i8, .aux = s.arg(one, true).parts[0].loc });
-                _ = try l.set(try l.bitOf(try l.slotRef(slot), .bool, @intCast(i)), .{ .v = v });
+                _ = try l.set(try bitOf(l, try l.slotRef(slot), .bool, @intCast(i)), .{ .v = v });
             }
             if (node) |x| try l.locals.put(l.arena, x, .{ .slot = slot });
             continue;
@@ -2097,7 +2097,7 @@ fn callExpr(l: *Lower, node: Node.Index, c: Node.Call, into: ?Ref) Error!Value {
         if (l.spread(qt)) |n| {
             const from = (try l.expr(x)).at;
             const one = try l.abiRep(byte_rep, 1);
-            for (0..n) |k| try list.append(l.arena, .{ .x = try l.get(try l.bitOf(from, .bool, @intCast(k))), .qt = .bool, .t = one, .named = named });
+            for (0..n) |k| try list.append(l.arena, .{ .x = try l.get(try bitOf(l, from, .bool, @intCast(k))), .qt = .bool, .t = one, .named = named });
             continue;
         }
         const a = try list.addOne(l.arena);
@@ -2878,7 +2878,7 @@ pub fn lval(l: *Lower, node: Node.Index) Error!LVal {
             const bq = x.base.qt(l.tree);
             if (bq.is(l.comp, .vector)) {
                 const b = try l.lval(x.base);
-                if (l.vectorOf(bq).?.bits) return l.bitOf(b.ref, qt, l.intConst(x.index) orelse return l.no(node, "a variable index into a vector of bool"));
+                if (l.vectorOf(bq).?.bits) return bitOf(l, b.ref, qt, l.intConst(x.index) orelse return l.no(node, "a variable index into a vector of bool"));
                 const p = try l.pointerAdd(try l.addr(b.ref), x.index, qt, false);
                 return .{ .ref = .{ .p = p }, .qt = qt };
             }
@@ -2925,7 +2925,7 @@ pub fn lval(l: *Lower, node: Node.Index) Error!LVal {
 }
 
 /// An element of a vector of `bool`.
-fn bitOf(l: *Lower, r: Ref, qt: QualType, index: i64) Error!LVal {
+fn bitOf(_: *Lower, r: Ref, qt: QualType, index: i64) Error!LVal {
     if (index < 0) return error.Unsupported;
     return .{ .ref = at(r, @divFloor(index, 8)), .qt = qt, .bits = .{ .shift = @intCast(@mod(index, 8)), .width = 1, .unit = .i8 } };
 }
@@ -3267,7 +3267,7 @@ fn exprInto(l: *Lower, node: Node.Index, into: ?Ref) Error!Value {
             if (to.qt.is(l.comp, .atomic)) {
                 const Make = struct {
                     rhs: Node.Index,
-                    fn make(c: @This(), b: *Lower) Error!Value {
+                    pub fn make(c: @This(), b: *Lower) Error!Value {
                         return b.expr(c.rhs);
                     }
                 };
@@ -3365,7 +3365,7 @@ fn step(l: *Lower, node: Node.Index, operand: Node.Index, up: bool) Error!struct
     const Make = struct {
         node: Node.Index,
         up: bool,
-        fn make(c: @This(), b: *Lower) Error!Value {
+        pub fn make(c: @This(), b: *Lower) Error!Value {
             const x = b.assign_to.?;
             const old = try b.get(x);
             return c.next(b, x.qt, old);
@@ -3659,7 +3659,7 @@ fn fill(l: *Lower, to: Ref, qt: QualType, node: Node.Index) Error!void {
                 for (x.items) |i| switch (i.get(l.tree)) {
                     .array_filler_expr => |f| k += @intCast(f.count),
                     else => {
-                        if (i.get(l.tree) != .default_init_expr) _ = try l.set(try l.bitOf(to, elem, k), try l.expr(i));
+                        if (i.get(l.tree) != .default_init_expr) _ = try l.set(try bitOf(l, to, elem, k), try l.expr(i));
                         k += 1;
                     },
                 };

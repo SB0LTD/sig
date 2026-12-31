@@ -917,8 +917,8 @@ fn listOf(l: *Lower, node0: Node.Index, ms: bool) Error!Ref {
 fn vaStart(l: *Lower, node: Node.Index, list: Node.Index, ms: bool) Error!void {
     const va = l.va;
     if (!va.on) return l.no(node, "va_start in a function without variable arguments");
-    const own: cabi.Abi = if (ms) .win64 else l.m.abi;
-    if (l.abi != own) return l.no(node, "va_start with the calling convention of another system");
+    const wanted: cabi.Abi = if (ms) .win64 else l.m.abi;
+    if (l.abi != wanted) return l.no(node, "va_start with the calling convention of another system");
     const p = try listOf(l, list, ms);
     const stack = try l.vaStack();
     switch (l.abi) {

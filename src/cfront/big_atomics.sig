@@ -201,7 +201,7 @@ pub fn builtin(l: *Lower, node: Node.Index, name: []const u8, base: []const u8, 
         rep: Lower.Rep,
         qt: QualType,
         v: Ref,
-        fn make(c: @This(), b: *Lower) Error!Value {
+        pub fn make(c: @This(), b: *Lower) Error!Value {
             const old = try b.read(c.qt, b.assign_to.?.ref);
             return combine(b, c.op, c.rep, old, try b.read(c.qt, c.v));
         }

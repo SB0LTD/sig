@@ -1966,9 +1966,9 @@ pub const Type = union(enum) {
             const bytes: u32 = @intCast(@min(v.size(comp) orelse 1, 1 << 28));
             const target = &comp.target;
             const most: u32 = switch (target.cpu.arch) {
-                .aarch64, .aarch64_be => 16,
+                .aarch64, .aarch64be => 16,
                 .arm, .armeb, .thumb, .thumbeb => 8,
-                .s390x => if (target.cpu.has(.s390x, .vector)) 8 else 1 << 28,
+                .s390x => if (target.cpu.has(.s390x, .vx)) 8 else 1 << 28,
                 .x86, .x86_64 => if (!target.os.tag.isDarwin())
                     1 << 28
                 else if (target.cpu.has(.x86, .avx512f))

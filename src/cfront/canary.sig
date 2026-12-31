@@ -20,7 +20,7 @@ pub fn place(target: *const std.Target) Place {
         .linux => switch (target.cpu.arch) {
             .x86_64 => return .{ .thread = if (wide) 0x28 else 0x18 },
             .x86 => return .{ .thread = 0x14 },
-            .aarch64, .aarch64_be => if (android) return .{ .thread = 0x28 },
+            .aarch64, .aarch64be => if (android) return .{ .thread = 0x28 },
             // Below what the thread's variables begin at.
             .riscv64 => if (android) return .{ .thread = -0x18 },
             .powerpc64, .powerpc64le => return .{ .thread = -0x7010 },
