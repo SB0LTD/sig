@@ -1495,6 +1495,22 @@ test "functions that an interrupt calls" {
     , &.{ "riscv64-linux-musl", "riscv32-linux-musl" }, "-Wall");
 }
 
+test "variable arguments as Windows has them, on another system" {
+    try testEverywhere(
+        \\struct big { long a, b, c; };
+        \\__attribute__((ms_abi)) long sum(int n, ...) {
+        \\    __builtin_ms_va_list a, b; long r = 0;
+        \\    __builtin_ms_va_start(a, n);
+        \\    __builtin_ms_va_copy(b, a);
+        \\    while (n--) r += __builtin_va_arg(a, int);
+        \\    r += __builtin_va_arg(a, double) + __builtin_va_arg(b, struct big).c;
+        \\    __builtin_ms_va_end(a); __builtin_ms_va_end(b);
+        \\    return r;
+        \\}
+        \\long f(void) { return sum(2, 1, 2, 3.0); }
+    , &.{"x86_64-linux-musl"}, "-Wall");
+}
+
 test "attributes that make another program" {
     try testEverywhere(
         \\struct s { int a; char b; };

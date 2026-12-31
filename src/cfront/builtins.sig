@@ -317,7 +317,7 @@ fn own(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Error
     }
     if (eql(u8, name, "debugtrap")) return try breakpoint(l);
     if (is(name, &.{ "assume", "assume_separate_storage", "assume_dereferenceable" })) return .none;
-    if (is(name, &.{ "prefetch", "va_end" })) {
+    if (is(name, &.{ "prefetch", "va_end", "ms_va_end" })) {
         try effects(l, args);
         return .none;
     }
@@ -379,7 +379,16 @@ fn own(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Error
     }
     if (machine.isWasm(l.m.arch)) if (std.mem.cutPrefix(u8, name, "wasm_")) |rest| return try engine(l, node, x, rest);
     if (is(name, &.{ "va_start", "c23_va_start", "stdarg_start" })) {
-        try vaStart(l, node, args[0]);
+        try vaStart(l, node, args[0], false);
+        return .none;
+    }
+    if (starts(u8, name, "ms_va_")) {
+        if (l.m.arch != .x86_64) return l.no(node, "this builtin on this processor");
+        if (eql(u8, name, "ms_va_start") and args.len != 0) {
+            try vaStart(l, node, args[0], true);
+        } else if (eql(u8, name, "ms_va_copy") and args.len == 2) {
+            try l.copy(try listOf(l, args[0], true), try listOf(l, args[1], true), 8);
+        } else return l.no(node, name);
         return .none;
     }
     if (eql(u8, name, "va_copy")) {
@@ -389,7 +398,7 @@ fn own(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Error
             .ppc32 => 12,
             else => l.word(),
         };
-        try l.copy(try listOf(l, args[0]), try listOf(l, args[1]), size);
+        try l.copy(try listOf(l, args[0], false), try listOf(l, args[1], false), size);
         return .none;
     }
     if (eql(u8, name, "va_arg")) return try vaArg(l, node, args[0], qt);
@@ -871,8 +880,9 @@ fn isArray(abi: cabi.Abi) bool {
     return abi == .sysv or abi == .ppc32 or abi == .s390x;
 }
 /// Where the `va_list` is. It comes as an argument would: an array as a pointer, the others as
-/// their value, of which the object is wanted.
-fn listOf(l: *Lower, node0: Node.Index) Error!Ref {
+/// their value, of which the object is wanted. `ms`: `__builtin_ms_va_list`, one pointer.
+fn listOf(l: *Lower, node0: Node.Index, ms: bool) Error!Ref {
+    const array = isArray(l.m.abi) and !ms;
     var node = node0;
     while (true) switch (node.get(l.tree)) {
         .paren_expr => |x| node = x.operand,
@@ -881,22 +891,23 @@ fn listOf(l: *Lower, node0: Node.Index) Error!Ref {
             .array_to_pointer => return (try l.lval(c.operand)).ref,
             .lval_to_rval => {
                 // System V: a parameter of this type is a pointer already.
-                if (isArray(l.m.abi)) break;
+                if (array) break;
                 return (try l.lval(c.operand)).ref;
             },
             else => break,
         },
         else => break,
     };
-    if (isArray(l.m.abi) and l.repOf(node.qt(l.tree)) == .int) return .{ .p = (try l.expr(node)).v };
+    if (array and l.repOf(node.qt(l.tree)) == .int) return .{ .p = (try l.expr(node)).v };
     return (try l.lval(node)).ref;
 }
 
-fn vaStart(l: *Lower, node: Node.Index, list: Node.Index) Error!void {
+fn vaStart(l: *Lower, node: Node.Index, list: Node.Index, ms: bool) Error!void {
     const va = l.va;
     if (!va.on) return l.no(node, "va_start in a function without variable arguments");
-    if (l.abi != l.m.abi) return l.no(node, "va_start with the calling convention of another system");
-    const p = try listOf(l, list);
+    const own: cabi.Abi = if (ms) .win64 else l.m.abi;
+    if (l.abi != own) return l.no(node, "va_start with the calling convention of another system");
+    const p = try listOf(l, list, ms);
     const stack = try l.vaStack();
     switch (l.abi) {
         .sysv => {
@@ -933,9 +944,11 @@ fn vaStart(l: *Lower, node: Node.Index, list: Node.Index) Error!void {
 fn vaArg(l: *Lower, node: Node.Index, list: Node.Index, qt: QualType) Error!Value {
     const t = try l.abiType(qt);
     if (!cabi.vectorInRow(l.m.abi, t)) return l.no(node, "va_arg for a vector of this kind on this processor");
-    const p = try listOf(l, list);
+    const pointer = list.qt(l.tree).get(l.comp, .pointer);
+    const ms = l.m.abi == .sysv and pointer != null and !pointer.?.child.isInvalid() and pointer.?.child.sizeofOrNull(l.comp) == 1;
+    const p = try listOf(l, list, ms);
     if (t.size == 0) return if (l.repOf(qt) == .none) .none else .{ .at = try l.temp(1, 1) };
-    const abi = l.m.abi;
+    const abi: cabi.Abi = if (ms) .win64 else l.m.abi;
     var s = l.newState(abi, abi != .sysv and abi != .aapcs64);
     const pass = s.arg(t, abi != .apple_arm64);
     const plain = qt.unqualified();

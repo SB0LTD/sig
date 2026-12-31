@@ -8869,7 +8869,9 @@ fn builtinVaArg(p: *Parser, builtin_tok: TokenIndex) Error!Result {
     const ty = try p.expectTypeName(.r_paren);
     try p.expectClosing(l_paren, .r_paren);
 
-    if (!va_list.qt.eql(p.comp.type_store.va_list, p.comp)) {
+    // The list of functions with Windows' convention on other systems is a plain pointer.
+    const ms = p.comp.target.cpu.arch == .x86_64 and va_list.qt.eql(.char_pointer, p.comp);
+    if (!ms and !va_list.qt.eql(p.comp.type_store.va_list, p.comp)) {
         try p.err(va_list_tok, .incompatible_va_arg, .{va_list.qt});
         return error.ParsingFailed;
     }
