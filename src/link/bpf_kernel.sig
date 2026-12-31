@@ -13,7 +13,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-const Btf = @import("Btf.sig");
+const Btf = @import("../cfront/Btf.sig");
 const bpf = @import("bpf.sig");
 const link = @import("../link.sig");
 const Compilation = @import("../Compilation.sig");

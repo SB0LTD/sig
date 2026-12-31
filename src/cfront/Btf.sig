@@ -152,7 +152,8 @@ pub const Encoding = enum(u4) { unsigned = 0, signed = 1, char = 2, bool = 4 };
 pub fn int(t: *Btf, name: []const u8, size: u32, bits: u32, encoding: Encoding) Error!Id {
     var w: Words = .{ .t = t };
     defer w.deinit();
-    try w.head(try t.identifier(name), .int, 0, false, size);
+    // C has names of more than one word for these.
+    try w.head(try t.string(name), .int, 0, false, size);
     try w.put(bits | (@as(u32, @backingInt(encoding)) << 24));
     return w.add();
 }
@@ -160,7 +161,7 @@ pub fn int(t: *Btf, name: []const u8, size: u32, bits: u32, encoding: Encoding) 
 pub fn float(t: *Btf, name: []const u8, size: u32) Error!Id {
     var w: Words = .{ .t = t };
     defer w.deinit();
-    try w.head(try t.identifier(name), .float, 0, false, size);
+    try w.head(try t.string(name), .float, 0, false, size);
     return w.add();
 }
 fn modify(t: *Btf, kind: Kind, to: Id) Error!Id {
@@ -200,6 +201,14 @@ pub fn forward(t: *Btf, name: []const u8, is_union: bool) Error!Id {
     defer w.deinit();
     try w.head(try t.identifier(name), .fwd, 0, is_union, 0);
     return w.add();
+}
+
+/// The same for a number of `reserve`.
+pub fn setForward(t: *Btf, id: Id, name: []const u8, is_union: bool) Error!void {
+    var w: Words = .{ .t = t };
+    defer w.deinit();
+    try w.head(try t.identifier(name), .fwd, 0, is_union, 0);
+    return w.fill(id);
 }
 
 pub const Member = struct {

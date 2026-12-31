@@ -97,7 +97,10 @@ pub const Abi = struct {
         if (ret.hasRuntimeBits(zcu)) {
             // C gives every struct back in memory.
             const fl0 = if (extend and aggregate(zcu, ret)) null else words(b, ret);
-            if (fl0) |fl| {
+            // Nobody may look at r1 after a call in the kernel.
+            const one = b.cg.target.os.tag != .solana and !extend;
+            if (if (fl0) |fl| !one or fl.n <= 1 else false) {
+                const fl = fl0.?;
                 var r: front.Passed = .{ .extend = extend };
                 for (fl.off[0..fl.n], fl.ty[0..fl.n], 0..) |o, t, i| try r.pieces.add(ir.Loc.gp(@intCast(i)), o, piece(t));
                 out.ret = .{ .value = r };

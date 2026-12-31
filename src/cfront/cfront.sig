@@ -15,6 +15,7 @@ const opt = @import("sig_opt");
 const sig_asm = @import("sig_asm");
 const Module = @import("Module.sig");
 const machine = @import("machine.sig");
+const bpf_object = @import("bpf_object.sig");
 
 const eql = std.mem.eql;
 const starts = std.mem.startsWith;
@@ -133,6 +134,12 @@ fn missing(target: *const std.Target) ?[]const u8 {
             // All floats are calls of the library.
             return null;
         },
+        .bpfel, .bpfeb => {
+            if (!elf) return other;
+            if (target.os.tag == .solana and cpu.arch != .bpfel) return "Solana with the highest byte first";
+            // All floats are calls of the library.
+            return null;
+        },
         .wasm32, .wasm64 => {
             if (target.ofmt != .wasm) return other;
             if (target.ptrBitWidth() != @as(u16, if (cpu.arch == .wasm64) 64 else 32)) return "pointers of 32 bits on a processor of 64";
@@ -168,6 +175,8 @@ pub fn archOf(target: *const std.Target) sig_asm.Arch {
         .avr => .avr,
         .wasm32 => .wasm32,
         .wasm64 => .wasm64,
+        .bpfel => .bpfel,
+        .bpfeb => .bpfeb,
         else => .aarch64,
     };
 }
@@ -187,6 +196,7 @@ pub fn abiOf(target: *const std.Target) opt.cabi.Abi {
         .sparc => .sparcv8,
         .m68k => .m68k,
         .avr => .avr,
+        .bpfel, .bpfeb => .bpf,
         .wasm32 => .wasm32,
         .wasm64 => .wasm64,
         .arm, .thumb => if (target.abi.float() == .soft) .aapcs else .aapcs_vfp,
@@ -316,6 +326,13 @@ fn avrArch(cpu: *const std.Target.Cpu) u32 {
     }) |x| if (std.Target.avr.featureSetHas(cpu.features, x[0])) return x[1];
     return 2;
 }
+/// By the names of the processors: those of Solana are sbpfv0 to sbpfv3, those of the kernel v1 to v4.
+fn bpf(target: *const std.Target, cpu: *const std.Target.Cpu) Module.Bpf {
+    const name = cpu.model.name;
+    const last = if (name.len == 0) 0 else name[name.len - 1] -% '0';
+    if (target.os.tag == .solana) return .{ .solana = if (starts(u8, name, "sbpfv") and last <= 3) @intCast(last) else 3 };
+    return .{ .version = if (name.len == 2 and name[0] == 'v' and last >= 1 and last <= 4) @intCast(last) else 1 };
+}
 /// Whether an access has to be at a multiple of its size, or is slow where it is not.
 fn strict(cpu: *const std.Target.Cpu) bool {
     return switch (cpu.arch) {
@@ -325,6 +342,7 @@ fn strict(cpu: *const std.Target.Cpu) bool {
         .mips, .mipsel, .mips64, .mips64el => mips(cpu).release != 6,
         .mipsr6, .mipsr6el, .mips64r6, .mips64r6el => false,
         .sparc64, .sparc => true,
+        .bpfel, .bpfeb => !cpu.has(.bpf, .unaligned_access),
         else => false,
     };
 }
@@ -363,7 +381,7 @@ pub fn compile(job: *Job) Error!void {
     // There they would take memory of the program, and nobody unwinds it.
     if (x.cpu.arch == .avr) x.o.unwind_tables = false;
     try flags(job, &x);
-    if (x.cpu.arch.isWasm()) x.o.unwind_tables = false;
+    if (x.cpu.arch.isWasm() or x.cpu.arch.isBpf()) x.o.unwind_tables = false;
     if (x.version) return writeOut(job, null, "Sig C compiler (Aro " ++ aro.version_str ++ ")\n");
     if (missing(job.target)) |what| return job.fail("C for this target needs Clang: {s}", .{what});
     if (job.language == .cpp) {
@@ -776,6 +794,16 @@ fn generate(job: *Job, x: *Flags, comp: *aro.Compilation, tree: *const aro.Tree,
     }
     o.hosted = !x.freestanding;
     o.common = comp.code_gen_options.common;
+    if (t.cpu.arch.isBpf()) {
+        o.pic = false;
+        o.pie = false;
+        // Loaders know no common symbols, and the names of sections mean something to the kernel's.
+        o.common = false;
+        if (t.os.tag != .solana) {
+            o.function_sections = false;
+            o.data_sections = false;
+        }
+    }
     o.visibility = comp.langopts.default_symbol_visibility;
     o.debug_lines = comp.code_gen_options.debug == .dwarf;
     switch (comp.langopts.standard) {
@@ -805,6 +833,7 @@ fn generate(job: *Job, x: *Flags, comp: *aro.Compilation, tree: *const aro.Tree,
             .sparc = sparc(&x.cpu),
             .m68k = m68k(&x.cpu),
             .avr = avr(&x.cpu),
+            .bpf = bpf(t, &x.cpu),
             .wasm = try wasm(arena.allocator(), &x.cpu),
             .in_order = t.cpu.arch == .loongarch64 and x.cpu.has(.loongarch, .ld_seq_sa),
             .features = features(&x.cpu),
@@ -832,7 +861,7 @@ fn generate(job: *Job, x: *Flags, comp: *aro.Compilation, tree: *const aro.Tree,
         };
         const text = m.out.written();
         if (x.emit == .assembly) return writeOut(job, x.output, text);
-        return assembleTo(job, x, text, null) catch |e| {
+        return assembleModule(job, x, text, null, &m) catch |e| {
             // Better no lines than no program.
             if (e == error.Failed and o.debug_lines) {
                 o.debug_lines = false;
@@ -867,6 +896,10 @@ pub fn features(cpu: *const std.Target.Cpu) opt.select.Features {
 
 /// `path`: of the text, or null if its lines are not those of a file.
 pub fn assembleTo(job: *Job, x: *const Flags, text: []const u8, path: ?[]const u8) Error!void {
+    return assembleModule(job, x, text, path, null);
+}
+/// `module`: where the text comes from, if it was C. For the kernel its types go into the object.
+fn assembleModule(job: *Job, x: *const Flags, text: []const u8, path: ?[]const u8, module: ?*Module) Error!void {
     const gpa = job.gpa;
     const target: sig_asm.Target = .{
         .arch = archOf(job.target),
@@ -877,6 +910,12 @@ pub fn assembleTo(job: *Job, x: *const Flags, text: []const u8, path: ?[]const u
         },
         .release6 = mips(&x.cpu).release == 6,
         .v8plus = x.cpu.arch == .sparc and x.cpu.has(.sparc, .v9),
+        .bpf = if (!x.cpu.arch.isBpf()) .kernel else if (bpf(job.target, &x.cpu).solana) |v| switch (v) {
+            0 => .sbpf0,
+            1 => .sbpf1,
+            2 => .sbpf2,
+            3 => .sbpf3,
+        } else .kernel,
     };
     var diag: sig_asm.Diag = .{};
     var size: usize = @max(sig_asm.memoryFor(text.len), 1 << 16);
@@ -901,6 +940,11 @@ pub fn assembleTo(job: *Job, x: *const Flags, text: []const u8, path: ?[]const u
         // AVR's is a number, and the assembler's own one is a guess.
         if (job.target.cpu.arch == .avr) out.flags = 0;
         out.flags |= headerFlags(job.target);
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        if (module) |m| if (m.isKernel()) {
+            if (try bpf_object.complete(m, arena.allocator(), &out)) |what| return job.fail("{s}", .{what});
+        };
         var room: usize = text.len + (1 << 16);
         while (true) : (room *= 2) {
             if (room > 1 << 34) return job.fail("the object file is too large", .{});
@@ -952,6 +996,14 @@ const Case = struct {
         c.target = try std.sig.system.resolveTargetQuery(testing.io, c.arena.allocator(), query, &diags);
         return c;
     }
+    fn initBpf(comptime triple: []const u8, cpu: []const u8) !Case {
+        var c: Case = .{ .arena = .init(testing.allocator), .env = .init(testing.allocator), .target = undefined };
+        errdefer c.deinit();
+        var diags: std.sig.system.ResolveTargetDiagnostics = .none;
+        const query: std.Target.Query = try .parse(.{ .arch_os_abi = triple, .cpu_features = cpu });
+        c.target = try std.sig.system.resolveTargetQuery(testing.io, c.arena.allocator(), query, &diags);
+        return c;
+    }
     fn deinit(c: *Case) void {
         c.env.deinit();
         c.arena.deinit();
@@ -969,6 +1021,20 @@ const Case = struct {
         };
     }
 };
+
+/// What stands in the first message when `source` is refused.
+fn testRefused(c: *Case, source: []const u8, extra: []const []const u8) ![]const u8 {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const arena = c.arena.allocator();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.c", .data = source });
+    const in = try std.fmt.allocPrint(arena, ".sig-cache/tmp/{s}/a.c", .{&tmp.sub_path});
+    const out = try std.fmt.allocPrint(arena, ".sig-cache/tmp/{s}/out", .{&tmp.sub_path});
+    var j = c.job(.c, try std.mem.concat(arena, []const u8, &.{ &.{in}, extra, &.{ "-o", out } }));
+    try testing.expectError(error.Failed, compile(&j));
+    for (j.messages.items) |m| if (m.kind == .@"error") return m.text;
+    return error.TestExpectedMessage;
+}
 
 /// The object or text made from `source`.
 fn testCompile(c: *Case, source: []const u8, language: Language, extra: []const []const u8) ![]const u8 {
@@ -1234,6 +1300,161 @@ test "C to an object: AVR" {
     defer c.deinit();
     const text = try testCompile(&c, small_source, .c, &.{ "-O2", "-S" });
     for ([_][]const u8{ "gs(twice)", "\tcall more\n", "\tcall __mulsf3\n", "\t.word hidden\n" }) |x| try testing.expect(std.mem.find(u8, text, x) != null);
+}
+const bpf_source =
+    \\typedef unsigned char u8;
+    \\typedef unsigned int u32;
+    \\typedef unsigned long long u64;
+    \\struct pair { u32 a; short b; };
+    \\struct wide { u64 v[3]; };
+    \\struct bits { u32 a : 3, b : 13; long long c : 20; };
+    \\static const u32 table[] = { 3, 1, 4, 1, 5 };
+    \\static __attribute__((noinline)) struct pair turn(struct pair p) { struct pair t = { (u32)p.b, (short)p.a }; return t; }
+    \\static __attribute__((noinline)) u64 many(u64 a, u32 b, short c, u8 d, u64 e, u64 f, int g, struct pair p) { return a + b * c - d + (e ^ f) + g + p.a; }
+    \\static __attribute__((noinline)) void fill(struct wide *w, struct wide from) { for (int i = 0; i < 3; i++) w->v[i] += from.v[2 - i]; }
+    \\static __attribute__((noinline)) int pick(struct bits *b, u32 x) {
+    \\    switch (x) {
+    \\        case 0: b->a = 5; return b->b;
+    \\        case 1: return b->c;
+    \\        case 2: b->c = x; break;
+    \\        case 3 ... 5: return x * 7;
+    \\        default: return x / 10 + x % 7;
+    \\    }
+    \\    return b->a;
+    \\}
+    \\static __attribute__((noinline)) u64 all(u64 a, u32 n) {
+    \\    struct pair p = turn((struct pair){ n, 2 });
+    \\    struct wide w = { { a, n, 1 } };
+    \\    struct bits b = { 1, 2, 3 };
+    \\    fill(&w, w);
+    \\    __sync_fetch_and_add(&w.v[1], a);
+    \\    return many(a, n, p.b, p.a, w.v[0], w.v[1], pick(&b, n), p) + table[n % 5] + __builtin_bswap32(n);
+    \\}
+    \\
+;
+test "C to an object: every version of BPF for Solana" {
+    const source = bpf_source ++
+        \\extern void sol_log_(const char *, u64);
+        \\double half(double x, long double y) { return x / 3 + (double)y; }
+        \\unsigned __int128 big(unsigned __int128 a, unsigned __int128 b) { return a * b; }
+        \\int (*const through)(struct bits *, u32) = pick;
+        \\u64 entrypoint(const u8 *input) {
+        \\    char text[600];
+        \\    __builtin_memset(text, 1, sizeof text);
+        \\    sol_log_("hello", 5);
+        \\    sol_log_(text, sizeof text);
+        \\    u64 r;
+        \\    __asm__("%0 = %1\n\t%0 += 7" : "=r"(r) : "r"(input[3]));
+        \\    if (r == 9) __builtin_trap();
+        \\    return all(input[0], input[1]) + r;
+        \\}
+        \\
+    ;
+    for ([_][]const u8{ "sbpfv0", "sbpfv1", "sbpfv2", "sbpfv3" }, 0..) |cpu, version| {
+        for ([_][]const u8{ "-O0", "-O2" }) |level| {
+            var c: Case = try .initBpf("bpfel-solana", cpu);
+            defer c.deinit();
+            const object = try testCompile(&c, source, .c, &.{ level, "-c", "-g" });
+            // EM_BPF, and the version among the flags.
+            try testing.expectEqual(247, object[18]);
+            try testing.expectEqual(version, object[48]);
+            const text = try testCompile(&c, source, .c, &.{ level, "-S" });
+            for ([_][]const u8{ "\tcall sol_log_\n", "\tcall __divdf3\n", "\t.globl entrypoint\n" }) |x| try testing.expect(std.mem.find(u8, text, x) != null);
+        }
+    }
+    var c: Case = try .initBpf("bpfel-solana", "sbpfv0");
+    defer c.deinit();
+    for ([_][2][]const u8{
+        .{ "int f(int n, ...) { return n; }\n", "variable arguments" },
+        .{ "int g(char *); int f(int n) { char a[n]; return g(a); }\n", "variable length" },
+        .{ "__thread int x; int f(void) { return x; }\n", "thread-local" },
+        .{ "__attribute__((constructor)) void f(void) {}\n", "constructor" },
+        .{ "void *f(void) { return __builtin_return_address(0); }\n", "return address" },
+    }) |x| try testing.expect(std.mem.find(u8, try testRefused(&c, x[0], &.{ "-O2", "-c" }), x[1]) != null);
+}
+const kernel_source = bpf_source ++
+    \\#define SEC(name) __attribute__((section(name), used))
+    \\#define __uint(name, val) int (*name)[val]
+    \\#define __type(name, val) __typeof__(val) *name
+    \\struct value { u64 count; struct value *next; struct far_away *there; };
+    \\struct { __uint(type, 1); __uint(max_entries, 16); __type(key, u32); __type(value, struct value); } counts SEC(".maps");
+    \\static void *(*const bpf_map_lookup_elem)(void *map, const void *key) = (void *)1;
+    \\static long (*bpf_map_update_elem)(void *map, const void *key, const void *value, u64 flags) = (void *)2;
+    \\static u64 (*const bpf_ktime_get_ns)(void) = (void *)5;
+    \\static long (*const bpf_loop)(u32 n, void *f, void *ctx, u64 flags) = (void *)181;
+    \\extern int kernel_function(struct value *v, int) __attribute__((section(".ksyms"), weak));
+    \\extern u32 LINUX_KERNEL_VERSION __attribute__((section(".kconfig")));
+    \\enum color { red, green = 7 };
+    \\const volatile enum color wanted = green;
+    \\u64 seen;
+    \\static long step(u32 i, void *ctx) { *(u64 *)ctx += i; return 0; }
+    \\__attribute__((noinline)) int shared(u64 x) { if (x == 77) __builtin_trap(); return (int)x; }
+    \\int count(void *ctx) SEC("xdp");
+    \\int count(void *ctx) {
+    \\    u32 key = 0;
+    \\    u64 sum = 0;
+    \\    struct value fresh;
+    \\    __builtin_memset(&fresh, 0, sizeof fresh);
+    \\    struct value *v = bpf_map_lookup_elem(&counts, &key);
+    \\    if (!v) return (int)bpf_map_update_elem(&counts, &key, &fresh, 0);
+    \\    __sync_fetch_and_add(&v->count, 1);
+    \\    bpf_loop(4, step, &sum, 0);
+    \\    seen += bpf_ktime_get_ns() + sum;
+    \\    if (LINUX_KERNEL_VERSION > 10 && kernel_function) seen += kernel_function(v, 3);
+    \\    if (wanted == green) return shared(seen);
+    \\    return __builtin_memcmp(&fresh, v, 8) + (int)all(seen, key);
+    \\}
+    \\char license[] SEC("license") = "GPL";
+    \\
+;
+test "C to an object: every version of BPF for Linux" {
+    inline for (.{ "bpfel-freestanding-none", "bpfeb-freestanding-none" }) |triple| {
+        for ([_][]const u8{ "v1", "v2", "v3", "v4" }) |cpu| {
+            for ([_][]const u8{ "-O0", "-O2" }) |level| {
+                var c: Case = try .initBpf(triple, cpu);
+                defer c.deinit();
+                const object = try testCompile(&c, kernel_source, .c, &.{ level, "-c", "-g", "-ffunction-sections" });
+                const magic = if (c.target.cpu.arch == .bpfeb) "\xeb\x9f\x01\x00" else "\x9f\xeb\x01\x00";
+                // The types, and which function has which.
+                try testing.expectEqual(2, std.mem.count(u8, object, magic));
+                for ([_][]const u8{ "\x00counts\x00", "\x00max_entries\x00", "\x00.maps\x00", "\x00.ksyms\x00", "\x00.kconfig\x00", "\x00far_away\x00", "\x00green\x00", "\x00unsigned int\x00", "\x00bpf_throw\x00", "\x00license\x00" }) |x| {
+                    if (std.mem.find(u8, object, x) != null) continue;
+                    std.debug.print("{s} {s} {s}: no {s}\n", .{ triple, cpu, level, x[1 .. x.len - 1] });
+                    return error.TestUnexpectedResult;
+                }
+                const text = try testCompile(&c, kernel_source, .c, &.{ level, "-S" });
+                try testing.expect(std.mem.find(u8, text, "\t.section xdp,") != null);
+                // Only a call by number, never through a register.
+                const by_register: u8 = 0x8d;
+                var lines = std.mem.splitScalar(u8, text, '\n');
+                while (lines.next()) |line| if (cut(u8, line, "\t.quad 0x")) |x| if (x.len == 16) {
+                    const w = try std.fmt.parseInt(u64, x, 16);
+                    try testing.expect(@as(u8, @truncate(if (c.target.cpu.arch == .bpfeb) w >> 56 else w)) != by_register);
+                };
+            }
+        }
+    }
+}
+test "C for Linux' eBPF: what is refused" {
+    var c: Case = try .initBpf("bpfel-freestanding-none", "v3");
+    defer c.deinit();
+    const program = "int f(void *c) __attribute__((section(\"xdp\"))); ";
+    for ([_][2][]const u8{
+        .{ "double g(double x) { return x / 3; }\n", "__divdf3" },
+        .{ "struct big { char x[4000]; }; void g(struct big *a, struct big *b) { *a = *b; }\n", "4000 bytes" },
+        .{ "static int x; int *y = &x;\n", "only code can have addresses" },
+        .{ program ++ "int f(void *c) { return 0; } int g(void *c) { return f(c); }\n", "is a program" },
+        .{ "extern int x; int g(void) { return x; }\n", ".ksyms" },
+        .{ "static struct { int *a; } m __attribute__((section(\".maps\"), used)); void *g(void) { return &m; }\n", "static" },
+        .{ "struct s { int a; } __attribute__((preserve_access_index)); int g(struct s *p) { return p->a; }\n", "preserve_access_index" },
+        .{ "#pragma clang attribute push(__attribute__((preserve_access_index)), apply_to = record)\nint g;\n", "BPF_NO_PRESERVE_ACCESS_INDEX" },
+        .{ "unsigned __int128 g(unsigned long long a) { return (unsigned __int128)a << 9; }\nint h(void) { return (int)(g(5) >> 70); }\n", "64 bits" },
+    }) |x| {
+        const text = try testRefused(&c, x[0], &.{ "-O2", "-c" });
+        if (std.mem.find(u8, text, x[1]) != null) continue;
+        std.debug.print("expected '{s}': {s}\n", .{ x[1], text });
+        return error.TestUnexpectedResult;
+    }
 }
 /// Where a comparison needs its constant in a register, hundreds of them live in all of the loop.
 const switch_source =

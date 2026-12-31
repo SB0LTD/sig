@@ -2169,6 +2169,13 @@ const InitDeclarator = struct {
     asm_label: ?Node.Index = null,
 };
 
+/// What the loader or the kernel would look for.
+fn isBpfAttribute(name: []const u8) bool {
+    const word = mem.trim(u8, name, "_");
+    for ([_][]const u8{ "preserve_access_index", "preserve_static_offset", "btf_type_tag", "btf_decl_tag" }) |x| if (mem.eql(u8, word, x)) return true;
+    return false;
+}
+
 /// attribute
 ///  : attrIdentifier
 ///  | attrIdentifier '(' (expr (',' expr)*)? ')'
@@ -2192,6 +2199,8 @@ fn attribute(p: *Parser, syntax: Attribute.Syntax) Error!void {
             try p.err(first_tok, .declspec_attr_not_supported, .{name});
         } else if (opt_namespace) |namespace| {
             try p.err(first_tok, .unknown_namespaced_attribute, .{ namespace, name });
+        } else if (p.comp.target.cpu.arch.isBpf() and isBpfAttribute(name)) {
+            try p.err(first_tok, .bpf_attribute, .{name});
         } else {
             try p.err(first_tok, .unknown_attribute, .{name});
         }
