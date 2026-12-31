@@ -59,9 +59,18 @@ const Inst = union(enum) {
     other,
 };
 
-fn word(code: []const u8, i: usize) u32 {
-    return std.mem.readInt(u32, code[4 * i ..][0..4], .little);
-}
+/// The instructions of a function. They are read where they are written, and writing a table to the
+/// same file may move all of it: only the writer knows where they are now.
+const Code = struct {
+    w: *const std.Io.Writer,
+    from: usize,
+    /// How many.
+    n: usize,
+
+    fn word(code: Code, i: usize) u32 {
+        return std.mem.readInt(u32, code.w.buffered()[code.from + 4 * i ..][0..4], .little);
+    }
+};
 
 /// `big`: data has its most significant byte first.
 fn decode(w: u32, big: bool) Inst {
@@ -140,11 +149,11 @@ const Frame = struct {
     big: bool,
 
     /// The place of the jump if an epilogue begins at `i`.
-    fn epilogue(f: *const Frame, code: []const u8, i: usize) ?usize {
+    fn epilogue(f: *const Frame, code: Code, i: usize) ?usize {
         var end = i;
         while (true) : (end += 1) {
-            if (4 * end >= code.len) return null;
-            switch (decode(word(code, end), f.big)) {
+            if (end >= code.n) return null;
+            switch (decode(code.word(end), f.big)) {
                 .check, .move, .from_fp => {},
                 .access => |x| if (!x.load or x.n == 0 or x.move < 0) return null,
                 .leave => break,
@@ -160,7 +169,7 @@ const Frame = struct {
         while (k > i) {
             k -= 1;
             if (!known) return null;
-            switch (decode(word(code, k), f.big)) {
+            switch (decode(code.word(k), f.big)) {
                 .check => if (!f.signed) return null,
                 .move => |n| {
                     if (n < 0) return null;
@@ -186,9 +195,9 @@ const Frame = struct {
         return end;
     }
     /// From the stack pointer in front of instruction `i` of an epilogue.
-    fn rest(f: *const Frame, code: []const u8, i: usize, end: usize) i64 {
+    fn rest(f: *const Frame, code: Code, i: usize, end: usize) i64 {
         var n: i64 = 0;
-        for (i..end) |k| n += switch (decode(word(code, k), f.big)) {
+        for (i..end) |k| n += switch (decode(code.word(k), f.big)) {
             .move => |x| x,
             .access => |x| x.move,
             else => 0,
@@ -196,12 +205,12 @@ const Frame = struct {
         return n;
     }
 
-    fn undo(f: *const Frame, code: []const u8, i: usize, end: usize, base: u32, sink: anytype) !void {
+    fn undo(f: *const Frame, code: Code, i: usize, end: usize, base: u32, sink: anytype) !void {
         var reg = f.cfa.reg;
         var saved = f.saved;
         for (i..end) |k| {
             const at = offsetOf(base, k + 1);
-            const x = decode(word(code, k), f.big);
+            const x = decode(code.word(k), f.big);
             const moves = switch (x) {
                 .move, .from_fp => true,
                 .access => |y| y.move != 0,
@@ -248,11 +257,11 @@ fn offsetOf(base: u32, i: usize) u32 {
 }
 
 /// `base`: how many bytes are in front of `code` in the function.
-fn follow(code: []const u8, base: u32, big: bool, sink: anytype) !void {
+fn follow(code: Code, base: u32, big: bool, sink: anytype) !void {
     var f: Frame = .{ .big = big };
     var first = true;
     var prologue = true;
-    const n = code.len / 4;
+    const n = code.n;
     var i: usize = 0;
     while (i < n) {
         if (f.epilogue(code, i)) |end| {
@@ -267,7 +276,7 @@ fn follow(code: []const u8, base: u32, big: bool, sink: anytype) !void {
             continue;
         }
         const at = offsetOf(base, i + 1);
-        const inst = decode(word(code, i), big);
+        const inst = decode(code.word(i), big);
         i += 1;
         switch (inst) {
             .hint => continue,
@@ -336,16 +345,16 @@ fn Writer(comptime D: type) type {
     };
 }
 
-/// `d`: `*Dwarf2.WipFunc` or `*Dwarf2.WipFunc.Debug`. The first `shell` bytes of `code` are another
+/// `d`: `*Dwarf2.WipFunc` or `*Dwarf2.WipFunc.Debug`. `code` has written the function. Its first `shell` bytes are another
 /// function that calls the rest, see `../shell.sig`.
-pub fn describe(d: anytype, code: []const u8, shell: u32, big: bool) !void {
+pub fn describe(d: anytype, code: *const std.Io.Writer, shell: u32, big: bool) !void {
     var w: Writer(@TypeOf(d)) = .{ .d = d };
     if (shell != 0) {
         try w.step(0, .remember);
-        try follow(code[0..shell], 0, big, &w);
+        try follow(.{ .w = code, .from = 0, .n = shell / 4 }, 0, big, &w);
         try w.step(shell, .recall);
     }
-    try follow(code[shell..], shell, big, &w);
+    try follow(.{ .w = code, .from = shell, .n = (code.end - shell) / 4 }, shell, big, &w);
 }
 /// Nobody knows the frame of this function: callers end there.
 pub fn describeUnknown(d: anytype) !void {
@@ -366,7 +375,8 @@ fn expectSteps(big: bool, words: []const u32, steps: @FieldType(Expected, "steps
     var buf: [256]u8 = undefined;
     for (words, 0..) |x, i| std.mem.writeInt(u32, buf[4 * i ..][0..4], x, .little);
     var e: Expected = .{ .steps = steps };
-    try follow(buf[0 .. 4 * words.len], 0, big, &e);
+    const w: std.Io.Writer = .{ .vtable = undefined, .buffer = &buf, .end = 4 * words.len };
+    try follow(.{ .w = &w, .from = 0, .n = words.len }, 0, big, &e);
     try std.testing.expectEqual(steps.len, e.n);
 }
 

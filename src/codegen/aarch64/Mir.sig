@@ -183,7 +183,7 @@ fn emitAll(
             if (other_key or zcu.typeToFunc(.fromInterned(func.ty)).?.cc == .naked)
                 try frame.describeUnknown(dwarf)
             else
-                try frame.describe(dwarf, w.buffered(), wrapper.n, target.cpu.arch.endian() == .big);
+                try frame.describe(dwarf, w, wrapper.n, target.cpu.arch.endian() == .big);
         },
         .dwarf, .code_view, .none => {},
     }
