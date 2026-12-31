@@ -30,26 +30,24 @@ fn Hash(comptime endian: std.builtin.Endian, comptime shift_key: bool) type {
         pub const mac_length = 16;
         pub const key_length = 16;
 
-        const pc_count = if (builtin.mode != .small) 16 else 2;
+        // More powers mean fewer reductions, but these are cheap in software.
+        const pc_count = if (builtin.mode != .small and clmul != clmulSoft) 16 else 2;
         const agg_4_threshold = 22;
         const agg_8_threshold = 84;
         const agg_16_threshold = 328;
 
-        // Before the Haswell architecture, the carryless multiplication instruction was
-        // extremely slow. Even with 128-bit operands, using Karatsuba multiplication was
-        // thus faster than a schoolbook multiplication.
-        // This is no longer the case -- Modern CPUs, including ARM-based ones, have a fast
-        // carryless multiplication instruction; using 4 multiplications is now faster than
-        // 3 multiplications with extra shifts and additions.
-        const mul_algorithm = if (builtin.cpu.arch.isX86_32()) .karatsuba else .schoolbook;
+        // Karatsuba saves a multiplication, but it's only worth it in software.
+        const mul_algorithm = if (clmul == clmulSoft) .karatsuba else .schoolbook;
 
         hx: [pc_count]Precomp,
+        block_count: usize,
         acc: u128 = 0,
 
         leftover: usize = 0,
         buf: [block_length]u8 align(16) = undefined,
 
-        /// Initialize the GHASH state with a key, and a minimum number of block count.
+        /// Initialize the GHASH state with a key, and the expected number of blocks.
+        /// Hashing more blocks than expected is fine, but can be slower.
         pub fn initForBlockCount(key: *const [key_length]u8, block_count: usize) Self {
             var h = mem.readInt(u128, key[0..16], endian);
             if (shift_key) {
@@ -61,7 +59,7 @@ fn Hash(comptime endian: std.builtin.Endian, comptime shift_key: bool) type {
             hx[0] = h;
             hx[1] = reduce(clsq128(hx[0])); // h^2
 
-            if (builtin.mode != .small) {
+            if (pc_count > 2) {
                 hx[2] = reduce(clmul128(hx[1], h)); // h^3
                 hx[3] = reduce(clsq128(hx[1])); // h^4 = h^2^2
                 if (block_count >= agg_8_threshold) {
@@ -78,7 +76,7 @@ fn Hash(comptime endian: std.builtin.Endian, comptime shift_key: bool) type {
                     }
                 }
             }
-            return Self{ .hx = hx };
+            return Self{ .hx = hx, .block_count = block_count };
         }
 
         /// Initialize the GHASH state with a key.
@@ -154,43 +152,6 @@ fn Hash(comptime endian: std.builtin.Endian, comptime shift_key: bool) type {
             }
         }
 
-        /// clmulSoft128_64 is faster on platforms with no native 128-bit registers.
-        const clmulSoft = switch (builtin.cpu.arch) {
-            .wasm32, .wasm64 => clmulSoft128_64,
-            else => if (std.simd.suggestVectorLength(u128) != null) clmulSoft128 else clmulSoft128_64,
-        };
-
-        // Software carryless multiplication of two 64-bit integers using native 128-bit registers.
-        fn clmulSoft128(x_: u128, y_: u128, comptime half: Selector) u128 {
-            const x = @as(u64, @truncate(if (half == .hi or half == .hi_lo) x_ >> 64 else x_));
-            const y = @as(u64, @truncate(if (half == .hi) y_ >> 64 else y_));
-
-            const x0 = x & 0x1111111111111110;
-            const x1 = x & 0x2222222222222220;
-            const x2 = x & 0x4444444444444440;
-            const x3 = x & 0x8888888888888880;
-            const y0 = y & 0x1111111111111111;
-            const y1 = y & 0x2222222222222222;
-            const y2 = y & 0x4444444444444444;
-            const y3 = y & 0x8888888888888888;
-            const z0 = (x0 * @as(u128, y0)) ^ (x1 * @as(u128, y3)) ^ (x2 * @as(u128, y2)) ^ (x3 * @as(u128, y1));
-            const z1 = (x0 * @as(u128, y1)) ^ (x1 * @as(u128, y0)) ^ (x2 * @as(u128, y3)) ^ (x3 * @as(u128, y2));
-            const z2 = (x0 * @as(u128, y2)) ^ (x1 * @as(u128, y1)) ^ (x2 * @as(u128, y0)) ^ (x3 * @as(u128, y3));
-            const z3 = (x0 * @as(u128, y3)) ^ (x1 * @as(u128, y2)) ^ (x2 * @as(u128, y1)) ^ (x3 * @as(u128, y0));
-
-            const x0_mask = @as(u64, 0) -% (x & 1);
-            const x1_mask = @as(u64, 0) -% ((x >> 1) & 1);
-            const x2_mask = @as(u64, 0) -% ((x >> 2) & 1);
-            const x3_mask = @as(u64, 0) -% ((x >> 3) & 1);
-            const extra = (x0_mask & y) ^ (@as(u128, x1_mask & y) << 1) ^
-                (@as(u128, x2_mask & y) << 2) ^ (@as(u128, x3_mask & y) << 3);
-
-            return (z0 & 0x11111111111111111111111111111111) ^
-                (z1 & 0x22222222222222222222222222222222) ^
-                (z2 & 0x44444444444444444444444444444444) ^
-                (z3 & 0x88888888888888888888888888888888) ^ extra;
-        }
-
         // Software carryless multiplication of two 32-bit integers.
         fn clmulSoft32(x: u32, y: u32) u64 {
             const mulWide = math.mulWide;
@@ -209,10 +170,10 @@ fn Hash(comptime endian: std.builtin.Endian, comptime shift_key: bool) type {
             return (c0 & 0x1111111111111111) | (c1 & 0x2222222222222222) | (c2 & 0x4444444444444444) | (c3 & 0x8888888888888888);
         }
 
-        // Software carryless multiplication of two 128-bit integers using 64-bit registers.
-        fn clmulSoft128_64(x_: u128, y_: u128, comptime half: Selector) u128 {
-            const a = @as(u64, @truncate(if (half == .hi or half == .hi_lo) x_ >> 64 else x_));
-            const b = @as(u64, @truncate(if (half == .hi) y_ >> 64 else y_));
+        // Software carryless multiplication of two 64-bit integers.
+        fn clmulSoft(x: u128, y: u128, comptime half: Selector) u128 {
+            const a = @as(u64, @truncate(if (half == .hi or half == .hi_lo) x >> 64 else x));
+            const b = @as(u64, @truncate(if (half == .hi) y >> 64 else y));
             const a0 = @as(u32, @truncate(a));
             const a1 = @as(u32, @truncate(a >> 32));
             const b0 = @as(u32, @truncate(b));
@@ -276,25 +237,33 @@ fn Hash(comptime endian: std.builtin.Endian, comptime shift_key: bool) type {
         fn reduce(x: I256) u128 {
             const hi = x.hi ^ (x.mid >> 64);
             const lo = x.lo ^ (x.mid << 64);
-            const p64 = (((1 << 121) | (1 << 126) | (1 << 127)) >> 64);
-            const a = clmul(lo, p64, .lo);
+            const a = mulPoly(lo);
             const b = ((lo << 64) | (lo >> 64)) ^ a;
-            const c = clmul(b, p64, .lo);
+            const c = mulPoly(b);
             const d = ((b << 64) | (b >> 64)) ^ c;
             return d ^ hi;
+        }
+
+        // Multiply the low 64 bits of `a` by the constant that `reduce` needs.
+        // Only 3 bits of it are set, so shifts are faster than a software multiplication.
+        fn mulPoly(a: u128) u128 {
+            if (clmul == clmulSoft) {
+                const lo = a & math.maxInt(u64);
+                return (lo << 63) ^ (lo << 62) ^ (lo << 57);
+            }
+            return clmul(a, (1 << 63) | (1 << 62) | (1 << 57), .lo);
         }
 
         const has_pclmul = builtin.cpu.has(.x86, .pclmul);
         const has_avx = builtin.cpu.has(.x86, .avx);
         const has_armaes = builtin.cpu.has(.aarch64, .aes);
         // C backend doesn't currently support passing vectors to inline asm.
-        const clmul = if (builtin.cpu.arch == .x86_64 and builtin.zig_backend != .stage2_c and has_pclmul and has_avx) impl: {
-            break :impl clmulPclmul;
-        } else if (builtin.cpu.arch == .aarch64 and builtin.zig_backend != .stage2_c and has_armaes) impl: {
-            break :impl clmulPmull;
-        } else impl: {
-            break :impl clmulSoft;
-        };
+        const clmul = if (builtin.cpu.arch == .x86_64 and builtin.zig_backend != .stage2_c and has_pclmul and has_avx)
+            clmulPclmul
+        else if (builtin.cpu.arch == .aarch64 and builtin.zig_backend != .stage2_c and has_armaes)
+            clmulPmull
+        else
+            clmulSoft;
 
         // Process 16 byte blocks.
         fn blocks(st: *Self, msg: []const u8) void {
@@ -303,7 +272,8 @@ fn Hash(comptime endian: std.builtin.Endian, comptime shift_key: bool) type {
 
             var i: usize = 0;
 
-            if (builtin.mode != .small and msg.len >= agg_16_threshold * block_length) {
+            const agg_count = @min(msg.len / block_length, st.block_count);
+            if (pc_count > 2 and agg_count >= agg_16_threshold) {
                 // 16-blocks aggregated reduction
                 while (i + 256 <= msg.len) : (i += 256) {
                     var u = clmul128(acc ^ mem.readInt(u128, msg[i..][0..16], endian), st.hx[15 - 0]);
@@ -313,7 +283,7 @@ fn Hash(comptime endian: std.builtin.Endian, comptime shift_key: bool) type {
                     }
                     acc = reduce(u);
                 }
-            } else if (builtin.mode != .small and msg.len >= agg_8_threshold * block_length) {
+            } else if (pc_count > 2 and agg_count >= agg_8_threshold) {
                 // 8-blocks aggregated reduction
                 while (i + 128 <= msg.len) : (i += 128) {
                     var u = clmul128(acc ^ mem.readInt(u128, msg[i..][0..16], endian), st.hx[7 - 0]);
@@ -323,7 +293,7 @@ fn Hash(comptime endian: std.builtin.Endian, comptime shift_key: bool) type {
                     }
                     acc = reduce(u);
                 }
-            } else if (builtin.mode != .small and msg.len >= agg_4_threshold * block_length) {
+            } else if (pc_count > 2 and msg.len >= agg_4_threshold * block_length) {
                 // 4-blocks aggregated reduction
                 while (i + 64 <= msg.len) : (i += 64) {
                     var u = clmul128(acc ^ mem.readInt(u128, msg[i..][0..16], endian), st.hx[3 - 0]);
@@ -464,11 +434,13 @@ test "ghash2" {
         while (i < m.len) : (i += 1) {
             m[i] = @as(u8, @truncate(i % 254 + 1));
         }
-        var st = Ghash.init(&key);
-        st.update(&m);
-        var out: [16]u8 = undefined;
-        st.final(&out);
-        try htest.assertEqual(tv.hash, &out);
+        for ([_]usize{ 0, 84, math.maxInt(usize) }) |block_count| {
+            var st = Ghash.initForBlockCount(&key, block_count);
+            st.update(&m);
+            var out: [16]u8 = undefined;
+            st.final(&out);
+            try htest.assertEqual(tv.hash, &out);
+        }
     }
 }
 
