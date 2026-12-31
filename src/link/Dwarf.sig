@@ -2356,7 +2356,7 @@ pub fn init(lf: *link.File, format: DW.Format) Dwarf {
         .debug_info = .{ .section = Section.init },
         .debug_line = .{
             .header = switch (target.cpu.arch) {
-                .x86_64, .aarch64, .riscv32, .riscv64 => .{
+                .x86_64, .aarch64, .aarch64be, .riscv32, .riscv64 => .{
                     .minimum_instruction_length = 1,
                     .maximum_operations_per_instruction = 1,
                     .default_is_stmt = true,

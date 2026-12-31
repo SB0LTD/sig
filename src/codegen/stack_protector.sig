@@ -21,7 +21,7 @@ pub const mixed = canary.mixed;
 /// The register that `front.Sym.guard` leaves the value in, where instructions of the backend get it;
 /// null: it is an ordinary variable for the optimizer.
 pub fn register(target: *const std.Target) ?u8 {
-    const own = target.cpu.arch == .x86_64 or target.cpu.arch == .aarch64;
+    const own = target.cpu.arch == .x86_64 or target.cpu.arch.isAarch64();
     if (!own and guard(target) == .symbol) return null;
     return switch (target.cpu.arch) {
         .riscv64 => 10,

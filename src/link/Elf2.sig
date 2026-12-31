@@ -4588,7 +4588,9 @@ const Reloc = struct {
                     else
                         .{ .ask = .{ .value = S.entry(elf, .{ .tlsdesc0 = reloc_target.symbol }) +% a, .place = dest_vaddr } }),
                 };
-                return aarch64.apply(kind, value, dest_vaddr, elf.shndx.got.vaddr(elf), dest_slice);
+                try aarch64.apply(kind, value, dest_vaddr, elf.shndx.got.vaddr(elf), dest_slice);
+                if (elf.targetEndian() == .big) if (aarch64.dataSize(kind)) |size| std.mem.reverse(u8, dest_slice[0..size]);
+                return;
             },
             .ppc => {
                 const how = reloc_type.action.ppc;

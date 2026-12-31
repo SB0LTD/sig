@@ -22,12 +22,15 @@ pub fn suggestVectorLengthForCpu(comptime T: type, comptime cpu: std.Target.Cpu)
             if (cpu.has(.x86, .sse)) break :blk 128;
             if (cpu.hasAny(.x86, &.{ .mmx, .@"3dnow" })) break :blk 64;
         } else if (cpu.arch.isArm()) {
+            // With the most significant byte first vectors are in registers only to be copied.
+            if (cpu.arch.endian() == .big) return null;
             if (cpu.has(.arm, .neon)) break :blk 128;
         } else if (cpu.arch.isAarch64()) {
             if (builtin.zig_backend == .stage2_aarch64) {
                 // Without optimization comparisons and shifts of vectors go through memory element by
                 // element, which is slower than the scalar code callers have.
-                if (builtin.optimize == .debug or !cpu.has(.aarch64, .neon)) return null;
+                // The same with the most significant byte first.
+                if (builtin.optimize == .debug or !cpu.has(.aarch64, .neon) or cpu.arch == .aarch64be) return null;
                 break :blk 128;
             }
             // NVIDIA Grace supports 128-bit SVE

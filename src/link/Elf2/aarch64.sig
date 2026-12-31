@@ -65,6 +65,16 @@ pub fn of(r: R) ?Of {
     };
 }
 
+/// The bytes of those that are numbers in data and not part of an instruction, which `apply` writes
+/// with the least significant one first.
+pub fn dataSize(r: R) ?u4 {
+    return switch (r) {
+        .ABS16, .PREL16 => 2,
+        .ABS32 => 4,
+        else => null,
+    };
+}
+
 /// `value`: what `of` says, with the addend. `got`: the address of the GOT.
 pub fn apply(r: R, value: u64, place: u64, got: u64, code: []u8) error{ RelocationMisaligned, RelocationOverflow }!void {
     applyInner(r, @bitCast(value), @bitCast(place), @bitCast(got), code) catch |err| return switch (err) {
