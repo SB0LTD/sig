@@ -75,7 +75,7 @@ const File = struct {
     }
     /// A number of the size of an address.
     fn word(x: *const File, start: usize, off: usize) error{Invalid}!usize {
-        if (!x.wide) return x.int(u32, start + off);
+        if (!x.wide) return try x.int(u32, start + off);
         return std.math.cast(usize, try x.int(u64, start + off)) orelse error.Invalid;
     }
 };

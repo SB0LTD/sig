@@ -113,7 +113,7 @@ pub const Debug = struct {
     const Ranges = struct {
         d: *Debug,
 
-        fn add(x: Ranges, r: model.Range) Error!void {
+        pub fn add(x: Ranges, r: model.Range) Error!void {
             try x.d.ranges.append(x.d.m.arena, r);
         }
     };
