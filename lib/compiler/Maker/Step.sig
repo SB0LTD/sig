@@ -729,10 +729,8 @@ fn zigProcessUpdate(step_index: Configuration.Step.Index, maker: *Maker, zp: *Zi
                 const tr = body_r.takeStruct(std.sig.Server.Message.TimeReport, .little) catch unreachable;
                 ws.updateTimeReportCompile(.{
                     .compile_step = step_index,
-                    .use_llvm = tr.flags.use_llvm,
                     .stats = tr.stats,
                     .ns_total = @intCast(start_ts.untilNow(io, .awake).toNanoseconds()),
-                    .llvm_pass_timings_len = tr.llvm_pass_timings_len,
                     .files_len = tr.files_len,
                     .decls_len = tr.decls_len,
                     .trailing = body_r.buffered(),

@@ -39,10 +39,6 @@ pub const Env = enum {
     @"bpf-solana",
 
     /// - sema
-    /// - `zig build-* -fincremental -fllvm -flld --listen=-`
-    llvm,
-
-    /// - sema
     /// - `zig build-* -fincremental -fno-llvm -fno-lld -target loongarch(32/64)-linux --listen=-`
     @"loongarch-linux",
 
@@ -94,7 +90,6 @@ pub const Env = enum {
                 .test_command,
                 .run_command,
                 .ar_command,
-                .clang_command,
                 .fmt_command,
                 .stdio_listen,
                 .build_import_lib,
@@ -105,7 +100,6 @@ pub const Env = enum {
                 .sema,
                 .legalize,
                 .c_compiler,
-                .llvm_backend,
                 .c_backend,
                 .wasm_backend,
                 .arm_backend,
@@ -123,8 +117,6 @@ pub const Env = enum {
                 .loongarch_backend,
                 .bpf_backend,
                 .spork8_backend,
-                .lld_linker,
-                .llvm_linker,
                 .coff_linker,
                 .elf_linker,
                 .elf2_linker,
@@ -150,7 +142,6 @@ pub const Env = enum {
                 .detect_cpu_command,
                 .changelist_command,
                 .dump_zir_command,
-                .llvm_ints_command,
                 .docs_emit,
                 // Avoid dragging networking into zig2.c because it adds dependencies on some
                 // linker symbols that are annoying to satisfy while bootstrapping.
@@ -159,7 +150,6 @@ pub const Env = enum {
                 => false,
             },
             .c_source => switch (feature) {
-                .clang_command,
                 .cc_command,
                 .translate_c_command,
                 .c_compiler,
@@ -207,15 +197,6 @@ pub const Env = enum {
                 .legalize,
                 .c_backend,
                 .c_linker,
-                => true,
-                else => Env.sema.supports(feature),
-            },
-            .llvm => switch (feature) {
-                .stdio_listen,
-                .incremental,
-                .legalize,
-                .llvm_backend,
-                .lld_linker,
                 => true,
                 else => Env.sema.supports(feature),
             },
@@ -317,7 +298,6 @@ pub const Feature = enum {
     test_command,
     run_command,
     ar_command,
-    clang_command,
     cc_command,
     translate_c_command,
     fmt_command,
@@ -332,7 +312,6 @@ pub const Feature = enum {
     detect_cpu_command,
     changelist_command,
     dump_zir_command,
-    llvm_ints_command,
 
     docs_emit,
     stdio_listen,
@@ -348,7 +327,6 @@ pub const Feature = enum {
 
     c_compiler,
 
-    llvm_backend,
     c_backend,
     wasm_backend,
     arm_backend,
@@ -367,8 +345,6 @@ pub const Feature = enum {
     bpf_backend,
     spork8_backend,
 
-    lld_linker,
-    llvm_linker,
     coff_linker,
     elf_linker,
     elf2_linker,

@@ -74,24 +74,16 @@
           </tr>
           <tr>
             <th scope="row" class="tooltip">Linking
-              <span class="tooltip-content"><code>link</code> converts MIR from <code>CodeGen</code>, as well as global constants and variables from <code>Sema</code>, and places them in the output binary. MIR is converted to a finished sequence of real instruction bytes.<br><br>When using the LLVM backend, most of this work is instead deferred to the "LLVM Emit" phase.</span>
+              <span class="tooltip-content"><code>link</code> converts MIR from <code>CodeGen</code>, as well as global constants and variables from <code>Sema</code>, and places them in the output binary. MIR is converted to a finished sequence of real instruction bytes.</span>
             </th>
             <td><slot name="cpu-time-link"></slot></td>
-          </tr>
-          <tr class="llvm-only">
-            <th class="empty-cell"></th>
-            <td class="empty-cell"></td>
-            <td><slot name="real-time-llvm-emit"></slot></td>
-            <th scope="row" class="tooltip">LLVM Emit
-              <span class="tooltip-content"><b>Only applicable when using the LLVM backend.</b><br><br>Conversion of generated LLVM bitcode to an object file, including any optimization passes.<br><br>When using LLVM, this phase of compilation is typically the slowest by a significant margin. Unfortunately, the Zig compiler implementation has essentially no control over it.</span>
-            </th>
           </tr>
           <tr>
             <th class="empty-cell"></th>
             <td class="empty-cell"></td>
             <td><slot name="real-time-link-flush"></slot></td>
             <th scope="row" class="tooltip">Linker Flush
-              <span class="tooltip-content">Finalizing the emitted binary, and ensuring it is fully written to disk.<br><br>When using LLD, this phase represents the entire linker invocation. Otherwise, the amount of work performed here is dependent on details of Zig's linker implementation for the particular output format, but typically aims to be fairly minimal.</span>
+              <span class="tooltip-content">Finalizing the emitted binary, and ensuring it is fully written to disk.<br><br>The amount of work performed here is dependent on details of Zig's linker implementation for the particular output format, but typically aims to be fairly minimal.</span>
             </th>
           </tr>
         </tbody>
@@ -133,10 +125,6 @@
             reasons, so we unfortunately must template on the `id` here. -->
           <tbody id="declTableBody"></tbody>
         </table>
-      </details>
-      <details class="section llvm-only">
-        <summary>LLVM Pass Timings</summary>
-        <div><slot name="llvm-pass-timings"></slot></div>
       </details>
     </div>
     <div id="runTestReport">

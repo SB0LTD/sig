@@ -1015,7 +1015,7 @@ fn flushInner(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id) !void {
         try self.writeElfHeader();
         try finish.writeBuildId(self);
         if (self.opts.print_map) try finish.printMap(self);
-        if (self.getTarget().ofmt == .raw) try Lld.rewriteElfFileAsRaw(comp, arena, self.base.file.?);
+        if (self.getTarget().ofmt == .raw) try @import("Elf/raw.sig").rewriteElfFileAsRaw(comp, arena, self.base.file.?);
     }
 
     if (diags.hasErrors()) return error.AlreadyReported;
@@ -4915,7 +4915,6 @@ test {
     _ = @import("Elf/x86.sig");
 }
 
-const Lld = @import("Lld.sig");
 const finish = @import("Elf/finish.sig");
 const ScriptLayout = @import("Elf/ScriptLayout.sig");
 pub const ScriptFiles = @import("Elf/ScriptFiles.sig");
@@ -4954,7 +4953,7 @@ const HashSection = synthetic_sections.HashSection;
 const LinkerDefined = @import("Elf/LinkerDefined.sig");
 const Zcu = @import("../Zcu.sig");
 const Object = @import("Elf/Object.sig");
-const Options = @import("Elf/Options.sig");
+pub const Options = @import("Elf/Options.sig");
 const InternPool = @import("../InternPool.sig");
 const PltSection = synthetic_sections.PltSection;
 const PltGotSection = synthetic_sections.PltGotSection;

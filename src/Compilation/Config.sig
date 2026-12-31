@@ -763,4 +763,8 @@ const std = @import("std");
 const Module = @import("../Module.sig");
 const Config = @This();
 const target_util = @import("../target.sig");
-const build_options = @import("build_options");
+/// LLVM, LLD and Clang are not part of Sig: `use_llvm`, `use_lib_llvm` and `use_lld` are always
+/// false and `c_frontend` is always `.aro`.
+const build_options = struct {
+    const have_llvm = false;
+};

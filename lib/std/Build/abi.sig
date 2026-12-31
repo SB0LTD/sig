@@ -455,7 +455,6 @@ pub const time_report = struct {
     /// Sent after a `Step.Compile` finishes, providing the step's time report.
     ///
     /// Trailing:
-    /// * `llvm_pass_timings: [llvm_pass_timings_len]u8` (ASCII-encoded)
     /// * for each `files_len`:
     ///   * `name` (null-terminated UTF-8 string)
     /// * for each `decls_len`:
@@ -469,18 +468,11 @@ pub const time_report = struct {
 
         step_idx: u32 align(1),
 
-        flags: Flags,
         stats: Stats align(1),
         ns_total: u64 align(1),
 
-        llvm_pass_timings_len: u32 align(1),
         files_len: u32 align(1),
         decls_len: u32 align(1),
-
-        pub const Flags = bitpack struct(u8) {
-            use_llvm: bool,
-            _: u7 = 0,
-        };
 
         pub const Stats = extern struct {
             n_reachable_files: u32,
@@ -496,7 +488,6 @@ pub const time_report = struct {
 
             real_ns_files: u64,
             real_ns_decls: u64,
-            real_ns_llvm_emit: u64,
             real_ns_link_flush: u64,
 
             pub const init: Stats = .{
@@ -511,7 +502,6 @@ pub const time_report = struct {
                 .cpu_ns_link = 0,
                 .real_ns_files = 0,
                 .real_ns_decls = 0,
-                .real_ns_llvm_emit = 0,
                 .real_ns_link_flush = 0,
             };
         };

@@ -956,10 +956,6 @@ pub fn functionPointerMask(target: *const std.Target) ?u64 {
 
 pub fn supportsTailCall(target: *const std.Target, backend: std.lang.CompilerBackend) bool {
     switch (backend) {
-        .stage2_llvm => {
-            dev.check(.llvm_backend);
-            return @import("codegen/llvm.sig").supportsTailCall(target);
-        },
         .stage2_c => return true,
         // codegen/riscv64/opt.sig, codegen/arm/opt.sig, codegen/x86/opt.sig
         .stage2_riscv64, .stage2_arm, .stage2_x86 => return @import("Zcu.sig").have_optimizer,

@@ -26,7 +26,6 @@ fully_qualified_name: []const u8,
 deps: Deps = .empty,
 
 resolved_target: ResolvedTarget,
-llvm_cpu_features: ?[:0]const u8,
 optimize_mode: std.lang.Optimize,
 code_model: std.lang.CodeModel,
 single_threaded: bool,
@@ -329,91 +328,6 @@ pub fn create(arena: Allocator, options: CreateOptions) !*Module {
         break :b 0;
     };
 
-    const llvm_cpu_features: ?[:0]const u8 = b: {
-        if (!options.global.use_llvm) break :b null;
-        if (options.inherited.resolved_target == null) break :b options.parent.?.llvm_cpu_features;
-
-        // Append disabled features after enabled ones, so that their effects aren't overwritten.
-        var buf: std.ArrayList(u8) = .empty;
-        var disabled_features: std.ArrayList(u8) = .empty;
-        for (target.cpu.arch.allFeaturesList()) |feature| {
-            if (feature.llvm_name) |llvm_name| {
-                if (target.cpu.features.isEnabled(feature.index)) {
-                    try buf.ensureUnusedCapacity(arena, 2 + llvm_name.len);
-                    buf.appendAssumeCapacity('+');
-                    buf.appendSliceAssumeCapacity(llvm_name);
-                    buf.appendAssumeCapacity(',');
-                } else {
-                    try disabled_features.ensureUnusedCapacity(arena, 2 + llvm_name.len);
-                    disabled_features.appendAssumeCapacity('-');
-                    disabled_features.appendSliceAssumeCapacity(llvm_name);
-                    disabled_features.appendAssumeCapacity(',');
-                }
-            }
-        }
-        try buf.appendSlice(arena, disabled_features.items);
-
-        if (target.cpu.arch.isArm()) {
-            try buf.append(arena, if (target.cpu.arch.isThumb()) '+' else '-');
-            try buf.appendSlice(arena, "thumb-mode,");
-        }
-
-        if (target.cpu.arch == .hexagon) {
-            try buf.appendSlice(arena, "-small-data,"); // Unsupported by LLD.
-        }
-
-        if (target.cpu.arch.isMips()) {
-            try buf.append(arena, if (options.global.pic) '-' else '+');
-            try buf.appendSlice(arena, "noabicalls,");
-
-            try buf.append(arena, if (target.cpu.arch.isMipsN8()) '+' else '-');
-            try buf.appendSlice(arena, "nan2008,");
-
-            try buf.appendSlice(arena, switch (target.abi.float()) {
-                .soft => "",
-                .hard32 => if (target.cpu.arch.isMips32())
-                    "-fpxx,+single-float,+nooddspreg,"
-                else
-                    "-fpxx,+single-float,-nooddspreg,",
-                .hard64 => if (target.cpu.arch.isMipsF64())
-                    "-fpxx,+fp64,-nooddspreg,"
-                else if (target.cpu.arch.isMipsF32())
-                    "-fpxx,-fp64,+nooddspreg,"
-                else
-                    "+fpxx,+nooddspreg,",
-            });
-
-            if (!target.cpu.arch.isMipsF64()) try buf.appendSlice(arena, "-msa,");
-        }
-
-        if (target.cpu.arch.isPowerpc32()) {
-            // https://github.com/llvm/llvm-project/issues/235393
-            try buf.appendSlice(arena, "-crbits,");
-        }
-
-        if (target.cpu.arch == .s390x) {
-            try buf.append(arena, if (omit_frame_pointer) '-' else '+');
-            try buf.appendSlice(arena, "backchain,");
-        }
-
-        if (target.cpu.arch == .x86c16) {
-            try buf.appendSlice(arena, "+16bit-mode,-32bit-mode,");
-        }
-
-        if (target.cpu.arch.isXtensa()) {
-            // LLVM does not currently support specifying windowed vs call0 ABI any other way than
-            // disabling all windowed instructions altogether. That's kind of silly because a
-            // windowed core can do call0 just fine.
-            try buf.append(arena, if (target.abi == .call0) '-' else '+');
-            try buf.appendSlice(arena, "windowed,");
-        }
-
-        if (buf.items.len == 0) break :b "";
-        assert(buf.items[buf.items.len - 1] == ',');
-        buf.items[buf.items.len - 1] = 0;
-        break :b buf.items[0 .. buf.items.len - 1 :0];
-    };
-
     const mod = try arena.create(Module);
     mod.* = .{
         .root = options.paths.root,
@@ -426,7 +340,6 @@ pub fn create(arena: Allocator, options: CreateOptions) !*Module {
             .is_explicit_musl_version = resolved_target.is_explicit_musl_version,
             .is_explicit_dynamic_linker = resolved_target.is_explicit_dynamic_linker,
         },
-        .llvm_cpu_features = llvm_cpu_features,
         .optimize_mode = optimize_mode,
         .single_threaded = single_threaded,
         .error_tracing = error_tracing,
@@ -504,7 +417,6 @@ pub fn createBuiltin(arena: Allocator, opts: Builtin, dirs: *const std.sig.Direc
             .is_explicit_musl_version = false,
             .is_explicit_dynamic_linker = false,
         },
-        .llvm_cpu_features = null,
         .optimize_mode = opts.optimize_mode,
         .single_threaded = opts.single_threaded,
         .error_tracing = opts.error_tracing,

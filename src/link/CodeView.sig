@@ -572,7 +572,6 @@ fn finishImage(codeview: *CodeView, coff: *Coff, arena: Allocator) WriteError!vo
 /// An object file: symbols and lines name code by relocations.
 fn prepareObject(codeview: *CodeView, coff: *Coff, arena: Allocator) WriteError!void {
     const zcu = coff.base.comp.zcu orelse return;
-    if (zcu.llvm_object != null) return;
     // Everything that is named here needs a symbol.
     for (coff.navs.values()) |si| if (si.get(coff).ni != .none) try coff.pendingSymbolTableEntry(si);
     try settle(coff);
@@ -816,8 +815,7 @@ const Builder = struct {
 
     fn init(codeview: *CodeView, coff: *Coff, arena: Allocator, output: @FieldType(Builder, "output")) WriteError!Builder {
         const gpa = coff.base.comp.gpa;
-        // The object file of LLVM is one of the inputs.
-        const opt_zcu = if (coff.base.comp.zcu) |zcu| if (zcu.llvm_object == null) zcu else null else null;
+        const opt_zcu = coff.base.comp.zcu;
         const kept = try codeview.keptTypes(opt_zcu);
         kept.stale = true; // until `done`
         kept.clash = false;

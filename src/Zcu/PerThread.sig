@@ -2388,7 +2388,7 @@ fn analyzeFuncBody(
 
     const comp = zcu.comp;
 
-    if (comp.bin_file != null or zcu.llvm_object != null or log_air: {
+    if (comp.bin_file != null or log_air: {
         break :log_air debugLogScopeEnabled("illegal-air") or debugLogScopeEnabled("legal-air") or debugLogScopeEnabled("air");
     }) {
         zcu.codegen_prog_node.increaseEstimatedTotalItems(1);
@@ -3764,12 +3764,7 @@ pub fn processExports(pt: Zcu.PerThread) (Allocator.Error || Io.Cancelable)!void
     // implementations would have to handle that case. This early return avoids that.
     if (zcu.comp.anyErrors()) return;
 
-    if (zcu.llvm_object) |llvm_object| {
-        llvm_object.updateExports(alive_exports.items) catch |err| switch (err) {
-            else => |e| return e,
-            error.AlreadyReported => {},
-        };
-    } else if (zcu.comp.bin_file) |lf| {
+    if (zcu.comp.bin_file) |lf| {
         lf.updateExports(pt, alive_exports.items) catch |err| switch (err) {
             else => |e| return e,
             error.AlreadyReported => {},
@@ -4615,13 +4610,6 @@ pub fn runCodegen(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air) Ru
             error.OutOfMemory => comp.setAllocFailure(),
             error.AlreadyReported => {},
             error.NoLinkFile => assert(comp.bin_file == null),
-            error.BackendDoesNotProduceMir => switch (std.sig.compilerBackend(
-                &zcu.root_mod.resolved_target.result,
-                comp.config.use_llvm,
-            )) {
-                else => unreachable, // assertion failure
-                .stage2_llvm => {},
-            },
             error.Canceled => |e| return e,
         }
         return error.AlreadyReported;
@@ -4632,7 +4620,6 @@ fn runCodegenInner(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air) e
     Canceled,
     AlreadyReported,
     NoLinkFile,
-    BackendDoesNotProduceMir,
 }!codegen.AnyMir {
     const zcu = pt.zcu;
     const gpa = zcu.gpa;
@@ -4691,15 +4678,6 @@ fn runCodegenInner(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air) e
             error.OutOfMemory => |e| return e,
             else => return zcu.codegenFail(nav, "invalid liveness: {t}", .{err}),
         };
-    }
-
-    // The LLVM backend is special, because we only need to do codegen. There is no equivalent to the
-    // "emit" step because LLVM does not support incremental linking. Our linker (LLD or self-hosted)
-    // will just see the ZCU object file which LLVM ultimately emits.
-    if (zcu.llvm_object) |llvm_object| {
-        assert(zcu.pending_codegen_jobs.load(.monotonic) == 2); // only one codegen at a time (but the value is 2 because 1 is the base)
-        try llvm_object.updateFunc(pt, func_index, air, &liveness);
-        return error.BackendDoesNotProduceMir;
     }
 
     const lf = comp.bin_file orelse return error.NoLinkFile;

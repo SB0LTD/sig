@@ -44,7 +44,6 @@ const Alignment = InternPool.Alignment;
 const AnalUnit = InternPool.AnalUnit;
 const BuiltinFn = std.sig.BuiltinFn;
 const codegen = @import("codegen.sig");
-const LlvmObject = @import("codegen/llvm.sig").Object;
 const debugLogScopeEnabled = @import("main.sig").debugLogScopeEnabled;
 const dev = @import("dev.sig");
 const Zoir = std.sig.Zoir;
@@ -65,16 +64,6 @@ comptime {
 /// General-purpose allocator. Used for both temporary and long-term storage.
 gpa: Allocator,
 comp: *Compilation,
-/// If the ZCU is emitting an LLVM object (i.e. we are using the LLVM backend), then this is the
-/// `LlvmObject` we are emitting to.
-llvm_object: ?LlvmObject.Ptr,
-/// The basename of the object file which will be emitted by LLVM for the ZCU. Once it is emitted,
-/// this object file is passed to the active linker implementation as an ordinary link input.
-/// Not part of `llvm_object` because that may have been destroyed by the time the linker runs.
-///
-/// For the full path, use `Compilation.resolveEmitPath` with `kind == .temp`.
-llvm_object_basename: ?[]const u8,
-
 /// Pointer to externally managed resource.
 root_mod: *Module,
 /// Normally, `main_mod` and `root_mod` are the same. The exception is `zig test`, in which
@@ -2960,7 +2949,7 @@ pub fn init(zcu: *Zcu) void {
     zcu.initTracyPlots();
 }
 
-pub fn reset(zcu: *Zcu, arena: Allocator) Allocator.Error!void {
+pub fn reset(zcu: *Zcu) Allocator.Error!void {
     const comp = zcu.comp;
     const gpa = comp.gpa;
     const io = comp.io;
@@ -3063,34 +3052,6 @@ pub fn reset(zcu: *Zcu, arena: Allocator) Allocator.Error!void {
         defer active.release();
         try active.pt.populateModuleRootTable();
     }
-
-    assert(zcu.llvm_object == null);
-    if (comp.config.use_llvm and
-        (comp.emit_bin != null or
-            comp.emit_asm != null or
-            comp.emit_llvm_ir != null or
-            comp.emit_llvm_bc != null or
-            log_llvm_ir: {
-                break :log_llvm_ir debugLogScopeEnabled("llvm-ir") or debugLogScopeEnabled("opt-llvm-ir");
-            }))
-    {
-        dev.check(.llvm_backend);
-        const llvm_arena = if (comp.config.incremental) comp.arena else arena;
-        zcu.llvm_object = try .create(llvm_arena, zcu);
-
-        const target = zcu.getTarget();
-        if (comp.emit_bin != null) switch (target.ofmt) {
-            .llvmbc, .llvmir => {},
-            else => zcu.llvm_object_basename = try std.sig.binNameAlloc(llvm_arena, .{
-                .root_name = try std.fmt.allocPrint(llvm_arena, "{s}_zcu", .{comp.root_name}),
-                .cpu_arch = target.cpu.arch,
-                .os_tag = target.os.tag,
-                .ofmt = target.ofmt,
-                .abi = target.abi,
-                .output_mode = .Obj,
-            }),
-        };
-    }
 }
 
 pub fn deinit(zcu: *Zcu) void {
@@ -3098,7 +3059,6 @@ pub fn deinit(zcu: *Zcu) void {
     const io = comp.io;
     const gpa = zcu.gpa;
     {
-        if (zcu.llvm_object) |llvm_object| llvm_object.deinit();
         if (have_optimizer) if (zcu.inliner) |*in| in.deinit(gpa);
 
         zcu.global_zir_cache.handle.close(io);
@@ -4263,8 +4223,8 @@ pub const Feature = enum {
     /// of the fact that this pass is pure. Emit and link must be single-threaded, but are generally
     /// very fast, so that isn't a problem.
     ///
-    /// Unfortunately, some code generation implementations currently query and/or mutate linker state
-    /// or even (in the case of the LLVM backend) semantic analysis state. Such backends cannot be run
+    /// Unfortunately, some code generation implementations currently query and/or mutate linker
+    /// state. Such backends cannot be run
     /// in parallel with each other, with linking, or (potentially) with semantic analysis.
     ///
     /// Additionally, some backends continue to need the AIR in the "emit" stage, despite this pass
@@ -4883,10 +4843,7 @@ pub fn callconvSupported(zcu: *Zcu, cc: std.lang.CallingConvention) union(enum) 
         .other => unreachable,
         _ => unreachable,
 
-        .stage2_llvm => {
-            dev.check(.llvm_backend);
-            break :ok @import("codegen/llvm.sig").toLlvmCallConv(cc, target) != null;
-        },
+        .stage2_llvm => unreachable, // not part of Sig
         .stage2_c => {
             dev.check(.c_backend);
             if (target.cCallingConvention()) |default_c| {

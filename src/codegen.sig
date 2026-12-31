@@ -34,7 +34,7 @@ fn devFeatureForBackend(backend: std.lang.CompilerBackend) dev.Feature {
         .stage2_arm => .arm_backend,
         .stage2_bpf => .bpf_backend,
         .stage2_c => .c_backend,
-        .stage2_llvm => .llvm_backend,
+        .stage2_llvm => unreachable, // not part of Sig
         .stage2_loongarch => .loongarch_backend,
         .stage2_powerpc => .powerpc_backend,
         .stage2_riscv64 => .riscv64_backend,
@@ -59,7 +59,7 @@ fn importBackend(comptime backend: std.lang.CompilerBackend) type {
         .stage2_arm => @import("codegen/arm/CodeGen.sig"),
         .stage2_bpf => @import("codegen/bpf.sig"),
         .stage2_c => @import("codegen/c.sig"),
-        .stage2_llvm => @import("codegen/llvm.sig"),
+        .stage2_llvm => unreachable, // not part of Sig
         .stage2_loongarch => loongarch,
         .stage2_powerpc => @import("codegen/powerpc.sig"),
         .stage2_riscv64 => @import("codegen/riscv64/CodeGen.sig"),
@@ -85,8 +85,7 @@ pub fn legalizeFeatures(pt: Zcu.PerThread, nav_index: InternPool.Nav.Index) ?*co
     const target = &zcu.navFileScope(nav_index).mod.?.resolved_target.result;
     switch (std.sig.compilerBackend(target, zcu.comp.config.use_llvm)) {
         else => unreachable,
-        inline .stage2_llvm,
-        .stage2_c,
+        inline .stage2_c,
         .stage2_wasm,
         .stage2_x86_64,
         .stage2_aarch64,
