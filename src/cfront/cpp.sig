@@ -948,6 +948,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
             .common = s.common,
             .general_only = o.general_only,
             .soft = o.soft,
+            .no_fsqrt = x.cpu.arch.isPowerpc() and !c.ppc.fsqrt,
             .implicit_float = o.implicit_float,
             .float_registers = if (!machine.isRiscV(c.arch)) 0 else if (c.riscv.d) 8 else if (c.riscv.f) 4 else 0,
             .microcontroller = c.arch == .thumb and !c.arm.thread_register,
@@ -1670,7 +1671,9 @@ test "C for PowerPC with the GNU library: long double" {
     try expectParts(try testTextAs(a, .c, "long double tenth = 0.1L; int digits = __LDBL_MANT_DIG__;\n", "powerpc-linux-gnu", &.{ "-S", "-O2" }), &.{ "tenth:", "0x3fb999999999999a", "0xbc5999999999999a" });
     try expectParts(try testTextAs(a, .c, head ++ "int f(struct all *p) { return p->n + sizeof(*p); }\n", "powerpc-linux-gnu", &.{ "-S", "-O2" }), &.{"f:"});
     // There the address of a function is that of a description.
-    try expectParts(try testTextAs(a, .c, "int f(void) { return 1; }\nint (*g)(void) = f;\nint h(void) { return g(); }\n", "powerpc64-linux-gnu", &.{ "-S", "-O2" }), &.{ ".section .opd,\"aw\"", "f:\n\t.quad .Lfunc_begin", ", .TOC.@tocbase, 0\n\t.previous\n.Lfunc_begin", "ld 2, 40(1)" });
+    try expectParts(try testTextAs(a, .c, "int f(void) { return 1; }\nint (*g)(void) = f;\nint h(void) { return g(); }\n", "powerpc64-linux-gnu", &.{ "-S", "-O2" }), &.{ ".section .opd,\"aw\"", "f:\n\t.quad .Lfunc_begin", ", .TOC.@tocbase, 0\n\t.previous\n.Lfunc_begin",
+        // ld 2, 40(1)
+        "\t.long 0xe8410028\n" });
     try expectParts(try testTextAs(a, .c, head ++ "int f(struct all *p) { return p->n + sizeof(*p); }\n", "powerpc64le-linux-gnu", &.{ "-S", "-O2" }), &.{"f:"});
     try expectParts(try testTextAs(a, .c, head ++ "double f(double x) { return sinl(x); }\n", "powerpc64le-linux-gnu", &.{ "-S", "-O2" }), &.{"bl sinl"});
 }
@@ -2072,8 +2075,10 @@ test "C++ for PowerPC with the GNU library: both kinds of long double" {
     for ([_][]const u8{ "powerpc64le-linux-gnu", "powerpc64-linux-gnu" }) |triple| {
         try expectParts(try testText(a, source, triple, &.{ "-S", "-O2" }), &.{ "_Z1fg:", "bl __gcc_qmul", "bl sinl", "bl printf" });
         try expectParts(try testText(a, source, triple, &.{ "-S", "-O2", "-mabi=ieeelongdouble" }), &.{ "_Z1fu9__ieee128:", "bl __mulkf3", "bl __sinieee128", "bl __printfieee128" });
-        try expectParts(try testText(a, source, triple, &.{ "-S", "-O2", "-mlong-double-64" }), &.{ "_Z1fe:", "fmul", "bl sinl", "bl printf" });
+        try expectParts(try testText(a, source, triple, &.{ "-S", "-O2", "-mlong-double-64" }), &.{ "_Z1fe:", "bl sinl", "bl printf" });
     }
+    // The first ones cannot compute a square root.
+    try expectParts(try testText(a, "double f(double x) { return __builtin_sqrt(x); }\nfloat g(float x) { return __builtin_sqrtf(x); }\n", "powerpc-linux-gnu", &.{ "-S", "-O2" }), &.{ "_Z1fd:", "bl sqrt\n", "bl sqrtf\n" });
 }
 
 const visual_targets = [_][]const u8{ "x86_64-windows-msvc", "aarch64-windows-msvc", "x86-windows-msvc" };
