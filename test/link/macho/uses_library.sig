@@ -10,6 +10,7 @@ extern fn setPerThread(value: u32) void;
 extern fn timesInitialized() u32;
 extern fn callHidden() u32;
 extern fn weakFunction() u32;
+extern fn imageStart() *const u32;
 
 /// An address from the library in our own data.
 var function: *const fn (i32, i32) callconv(.c) i32 = &addInts;
@@ -36,5 +37,6 @@ pub fn main() !u8 {
     if (timesInitialized() != 1) return 9;
     if (callHidden() != 99) return 10;
     if (weakFunction() != 3) return 11;
+    if (imageStart().* != std.macho.MH_MAGIC_64) return 12;
     return 0;
 }

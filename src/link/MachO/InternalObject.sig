@@ -132,12 +132,13 @@ pub fn initSymbols(self: *InternalObject, macho_file: *MachO) !void {
             "__mh_bundle_header"
         else
             "__mh_dylib_header"), .{
-            .type = macho.N_SECT | macho.N_EXT,
+            .type = macho.N_SECT | macho.N_EXT | macho.N_PEXT,
         });
     }
 
     self.dso_handle_index = newSymbolAssumeCapacity(self, try self.addString(gpa, "___dso_handle"), .{
-        .type = macho.N_SECT | macho.N_EXT,
+        // Every image has its own: nobody may find the one of another.
+        .type = macho.N_SECT | macho.N_EXT | macho.N_PEXT,
     });
     self.dyld_private_index = newSymbolAssumeCapacity(self, try self.addString(gpa, "dyld_private"), .{
         .type = macho.N_SECT,
@@ -176,6 +177,28 @@ pub fn resolveSymbols(self: *InternalObject, macho_file: *MachO) !void {
     }
 }
 
+/// Whether the names in it can be those of a segment and a section.
+fn isBoundaryName(name: []const u8) bool {
+    var it = mem.splitScalar(u8, name, '$');
+    const is_section = mem.eql(u8, it.first(), "section");
+    _ = it.next(); // start or end
+    const segname = it.next() orelse return false;
+    if (segname.len == 0 or segname.len > 16) return false;
+    if (!is_section) return it.next() == null;
+    const sectname = it.rest();
+    return sectname.len > 0 and sectname.len <= 16;
+}
+
+test isBoundaryName {
+    const expect = std.testing.expect;
+    try expect(isBoundaryName("segment$start$__TEXT"));
+    try expect(isBoundaryName("section$end$__DATA$__data"));
+    try expect(!isBoundaryName("segment$start$"));
+    try expect(!isBoundaryName("segment$start$__TEXT$__text"));
+    try expect(!isBoundaryName("section$end$__DATA"));
+    try expect(!isBoundaryName("section$start$__DATA$__a_name_of_17_ch"));
+}
+
 pub fn resolveBoundarySymbols(self: *InternalObject, macho_file: *MachO) !void {
     const tracy = trace(@src());
     defer tracy.end();
@@ -197,6 +220,13 @@ pub fn resolveBoundarySymbols(self: *InternalObject, macho_file: *MachO) !void {
                 mem.startsWith(u8, name, "section$start$") or
                 mem.startsWith(u8, name, "section$end$"))
             {
+                if (!isBoundaryName(name)) {
+                    macho_file.base.comp.link_diags.addError(
+                        "symbol '{s}' names no segment or section: expected SEGMENT or SEGMENT$SECTION with at most 16 characters each",
+                        .{name},
+                    );
+                    continue;
+                }
                 const gop = try boundary_symbols.getOrPut(gpa, name);
                 if (!gop.found_existing) {
                     gop.value_ptr.* = .{ .index = @intCast(i), .file = index };
@@ -492,7 +522,7 @@ pub fn resolveLiterals(self: *InternalObject, lp: *MachO.LiteralPool, macho_file
         try buffer.resize(gpa, target_size);
         const section_data = try self.getSectionData(target.n_sect, macho_file);
         @memcpy(buffer.items, section_data);
-        const res = try lp.insert(gpa, header.type(), buffer.items);
+        const res = try lp.insert(gpa, header, .contents, buffer.items);
         buffer.clearRetainingCapacity();
         if (!res.found_existing) {
             res.ref.* = .{ .index = atom.getExtra(macho_file).literal_symbol_index, .file = self.index };
@@ -621,36 +651,28 @@ pub fn checkUndefs(self: InternalObject, macho_file: *MachO) !void {
 }
 
 pub fn allocateSyntheticSymbols(self: *InternalObject, macho_file: *MachO) void {
-    const text_seg = macho_file.getTextSegment();
-
-    if (self.mh_execute_header_index) |index| {
-        const ref = self.getSymbolRef(index, macho_file);
-        if (ref.getFile(macho_file)) |file| {
-            if (file.getIndex() == self.index) {
-                const sym = &self.symbols.items[index];
-                sym.value = text_seg.vmaddr;
-            }
+    const setAddress = struct {
+        fn setAddress(obj: *InternalObject, mf: *MachO, maybe_index: ?Symbol.Index, value: u64, n_sect: u8) void {
+            const index = maybe_index orelse return;
+            const file = obj.getSymbolRef(index, mf).getFile(mf) orelse return;
+            if (file.getIndex() != obj.index) return;
+            const sym = &obj.symbols.items[index];
+            sym.value = value;
+            sym.out_n_sect = n_sect;
         }
-    }
+    }.setAddress;
+
+    // The names of the image are the address of its header. It is not in any section; the symbol table
+    // needs one, and the first of `__TEXT` is what other linkers choose too.
+    const image = macho_file.getTextSegment().vmaddr;
+    const image_sect = macho_file.text_sect_index orelse 0;
+    setAddress(self, macho_file, self.mh_execute_header_index, image, image_sect);
+    setAddress(self, macho_file, self.mh_dylib_header_index, image, image_sect);
+    setAddress(self, macho_file, self.dso_handle_index, image, image_sect);
 
     if (macho_file.data_sect_index) |idx| {
-        const sect = macho_file.sections.items(.header)[idx];
-        for (&[_]?Symbol.Index{
-            self.dso_handle_index,
-            self.mh_dylib_header_index,
-            self.dyld_private_index,
-        }) |maybe_index| {
-            if (maybe_index) |index| {
-                const ref = self.getSymbolRef(index, macho_file);
-                if (ref.getFile(macho_file)) |file| {
-                    if (file.getIndex() == self.index) {
-                        const sym = &self.symbols.items[index];
-                        sym.value = sect.addr;
-                        sym.out_n_sect = idx;
-                    }
-                }
-            }
-        }
+        const addr = macho_file.sections.items(.header)[idx].addr;
+        setAddress(self, macho_file, self.dyld_private_index, addr, idx);
     }
 }
 

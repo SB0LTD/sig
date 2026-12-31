@@ -215,7 +215,15 @@ const Job = struct {
         const lines = try gpa.alloc(arm64.Words.Line, if (cx.mod.strip) 0 else room);
         defer gpa.free(lines);
         sink.lines = lines;
+        const branches = cx.mod.branches();
         try arm64.generate(&f, &s, .{
+            .landing = branches.landing,
+            .sign = switch (branches.sign) {
+                .none => .none,
+                .stored => .stored,
+                .all => .all,
+            },
+            .key_b = branches.key_b,
             .lse = cx.target.cpu.has(.aarch64, .lse),
             .frame = !cx.mod.strip or !cx.mod.omit_frame_pointer,
             .probe = cx.target.os.tag == .windows or cx.mod.stack_check,
@@ -305,7 +313,7 @@ fn finish(cx: *const front.Ctx, f: *const ir.Func, p: *arm64.Words, syms: []cons
                 switch (stack_protector.guard(cx.target)) {
                     .thread => |offset| {
                         p.w[r.at] = 0xd53b_d040; // mrs x0, tpidr_el0
-                        p.w[r.at + 1] = 0xf940_0000 | (@as(u32, @divExact(offset, 8)) << 10); // ldr x0, [x0, #offset]
+                        p.w[r.at + 1] = 0xf940_0000 | (@as(u32, @intCast(@divExact(offset, 8))) << 10); // ldr x0, [x0, #offset]
                     },
                     .symbol => |x| {
                         const indirect = cx.target.ofmt != .coff;

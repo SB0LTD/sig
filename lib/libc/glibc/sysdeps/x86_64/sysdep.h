@@ -57,6 +57,11 @@ enum cf_protection_level
 
 /* Syntactic details of assembler.  */
 
+/* The mark for the linker, and _CET_ENDBR.  */
+#ifdef __CET__
+# include <cet.h>
+#endif
+
 #ifdef _CET_ENDBR
 # define _CET_NOTRACK notrack
 #else
