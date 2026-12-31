@@ -309,7 +309,7 @@ fn write(cg: *CodeGen, cx: *const front.Ctx, func: *const InternPool.Key.Func, c
         .fix = try s.take(Sink.Fix, 2 * @as(usize, f.nb) + entries + 8),
         .avx = avx,
         .avx2 = cg.hasFeature(.avx2),
-        .addresses = !cg.pt.zcu.comp.config.pic and cg.target.ofmt == .elf,
+        .addresses = !cg.pt.zcu.comp.config.pic and cg.target.ofmt == .elf and cg.mod.code_model != .large,
         .first_entry = cg.mir_table.items.len,
         .line = .{ .line = func.rbrace_line, .column = func.rbrace_column },
         .saves = if (saved_sse == 0) null else .{ .regs = lostLow(&f), .exits = try s.take(Mir.Inst.Index, f.nb) },
@@ -645,7 +645,7 @@ const Sink = struct {
                     }, .u(1));
                 },
                 .guard => try cg.asmRegisterMemory(.{ ._, .mov }, .rax, switch (stack_protector.guard(cg.target)) {
-                    .thread => |offset| .{ .base = .{ .reg = .fs }, .mod = .{ .rm = .{ .size = .qword, .disp = offset } } },
+                    .thread => |offset| .{ .base = .{ .reg = if (cg.mod.code_model == .kernel) .gs else .fs }, .mod = .{ .rm = .{ .size = .qword, .disp = offset } } },
                     .symbol => |name| .{ .base = .{ .extern_func = try cg.addString(name) }, .mod = .{ .rm = .{ .size = .qword } } },
                 }),
                 .pause => try cg.asmOpOnly(.{ ._, .pause }),

@@ -220,7 +220,10 @@ const Text = struct {
             .bl => {
                 const s = &t.m.syms.items[m.aux];
                 switch (s.kind) {
-                    .direct => try t.p("\tbl {s}\n", .{s.text}),
+                    .direct => if (t.m.o.code_model == .large) {
+                        try t.address(16, s, 0);
+                        try t.p("\tblr x16\n", .{});
+                    } else try t.p("\tbl {s}\n", .{s.text}),
                     .indirect => {
                         try t.address(16, s, 0);
                         try t.p("\tblr x16\n", .{});
@@ -238,6 +241,22 @@ const Text = struct {
         const macho = t.m.format == .macho;
         switch (s.kind) {
             .direct => {
+                switch (t.m.o.code_model) {
+                    .tiny => {
+                        try t.p("\tadr x{d}, {s}", .{ d, s.text });
+                        try t.plus(off);
+                        return t.p("\n", .{});
+                    },
+                    .large => {
+                        for ([_][]const u8{ "g3", "g2_nc", "g1_nc", "g0_nc" }, 0..) |part, i| {
+                            try t.p("\t{s} x{d}, #:abs_{s}:{s}", .{ if (i == 0) "movz" else "movk", d, part, s.text });
+                            try t.plus(off);
+                            try t.p("\n", .{});
+                        }
+                        return;
+                    },
+                    else => {},
+                }
                 const page = if (macho) "@PAGE" else "";
                 const rest = if (macho) "@PAGEOFF" else "";
                 try t.p("\tadrp x{d}, {s}{s}", .{ d, s.text, page });

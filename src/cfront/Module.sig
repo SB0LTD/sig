@@ -47,6 +47,8 @@ pub const Options = struct {
     /// `main` is where the program starts.
     hosted: bool = true,
     visibility: Visibility = .default,
+    /// How far away variables and functions may be: `cfront.checkModel`.
+    code_model: std.lang.CodeModel = .default,
     /// `inline` as before C99: a definition for all files unless it says `extern` too.
     gnu_inline: bool = false,
     tls_model: ?Attribute.Args.TlsModel = null,

@@ -38,6 +38,10 @@ pub fn generate(pt: Zcu.PerThread, func_index: InternPool.Index, air: *const Air
     const zcu = pt.zcu;
     const func = zcu.funcInfo(func_index);
     const mod = zcu.navFileScope(func.owner_nav).mod.?;
+    if (@import("../code_model.sig").refusal(&mod.resolved_target.result, mod.code_model, zcu.comp.config.pic)) |what| {
+        front.why = what;
+        return null;
+    }
     var cx = context(pt, mod, func.ty, air.*, liveness);
     var out: ?Mir = null;
     if (try front.driveVars(&cx, &func, Job{ .cx = &cx, .func = &func, .out = &out, .inlined = zcu.inliner != null })) return out.?;

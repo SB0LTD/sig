@@ -394,7 +394,7 @@ const refused = [_][]const u8{
     "-fsplit-stack",     "-include-pch",                "-emit-pch",           "-emit-llvm",
     "-fcf-protection=b", "-fcf-protection=f",           "-mbranch-protection=b", "-mbranch-protection=s",
     "-msoft-float",      "-mgeneral-regs-only",         "-fshort-wchar",       "-mlong-double-",
-    "-fpack-struct",     "-mcmodel=large",              "-mcmodel=medium",     "-fdirect-access-external-data",
+    "-fpack-struct",     "-fdirect-access-external-data",
 };
 /// Options of Aro, by how they start.
 const for_aro = [_][]const u8{
@@ -427,7 +427,7 @@ const without_effect = [_][]const u8{
 const without_effect_machine = [_][]const u8{
     "exec-model=", "thread-model", "save-restore", "no-save-restore", "backchain", "no-backchain", "tune=", "arch=", "cpu=", "abi=", "float-abi=", "fpu=", "red-zone", "no-red-zone", "stack", "relax", "no-relax", "implicit-float", "no-implicit-float",
     "windows", "unicode", "console", "dll", "threads", "omit-leaf-frame-pointer", "no-omit-leaf-frame-pointer", "macosx-version-min=", "macos-version-min=",
-    "strict-align", "no-strict-align", "unaligned-access", "no-unaligned-access", "32", "64", "thumb", "arm", "no-thumb", "cmodel=", "crc", "tls-", "fix-", "no-fix-",
+    "strict-align", "no-strict-align", "unaligned-access", "no-unaligned-access", "32", "64", "thumb", "arm", "no-thumb", "crc", "tls-", "fix-", "no-fix-",
     "outline", "no-outline", "implicit-it", "little-endian", "fpmath=", "ms-bitfields", "no-ms-bitfields", "sve-vector-bits=", "retpoline", "speculative-load-hardening", "seses", "lvi-",
     "abicalls", "no-abicalls", "fp32", "fp64", "fpxx", "hard-float", "nan=", "odd-spreg", "no-odd-spreg", "no-mips16", "no-micromips", "gpopt", "no-gpopt", "no-shared", "long-double-64", "secure-plt", "no-altivec", "no-vsx",
     "zarch", "no-packed-stack", "hard-dfp", "no-hard-dfp", "v8plus", "hard-quad-float", "soft-quad-float", "no-faster-structs",
@@ -613,6 +613,10 @@ fn dropped(job: *Job, arg: []const u8) Error!void {
 
 /// `-mavx2` and the like for one file; the others are part of the target already.
 fn machineFlag(job: *Job, x: *Flags, arg: []const u8) Error!void {
+    if (cut(u8, arg, "-mcmodel=")) |name| {
+        x.o.code_model = std.meta.stringToEnum(std.lang.CodeModel, name) orelse return job.fail("unknown code model in '{s}'", .{arg});
+        return;
+    }
     if (eql(u8, arg, "-mstrict-align") or eql(u8, arg, "-mno-unaligned-access")) x.o.strict_align = true;
     if (eql(u8, arg, "-mno-strict-align") or eql(u8, arg, "-munaligned-access")) x.o.strict_align = false;
     const off = starts(u8, arg, "-mno-");
@@ -623,6 +627,32 @@ fn machineFlag(job: *Job, x: *Flags, arg: []const u8) Error!void {
         break;
     } else if (!anyStart(arg[2..], &without_effect_machine)) try dropped(job, arg);
     if (!off) x.cpu.features.populateDependencies(job.target.cpu.arch.allFeaturesList());
+}
+
+/// An error for a code model that would not be obeyed. After it is known where the code will be.
+pub fn checkModel(job: *Job, o: *const Module.Options) Error!void {
+    const model = o.code_model;
+    const arch = job.target.cpu.arch;
+    const what = @import("../codegen/code_model.sig").refusal(job.target, model, o.pic or o.pie) orelse if (arch.isMips() or arch.isPowerpc() or arch.isSparc() or arch == .avr or arch == .s390x) switch (model) {
+        .default, .small, .medium => return,
+        else => "this code model",
+    } else switch (arch) {
+        // Addresses are relative to the code there, everywhere.
+        .riscv32, .riscv64 => switch (model) {
+            .default, .small, .medium, .medlow, .medany => return,
+            else => "this code model",
+        },
+        .loongarch64, .loongarch32 => switch (model) {
+            .default, .small, .normal, .medium => return,
+            else => "this code model",
+        },
+        .m68k => switch (model) {
+            .default, .small, .medium, .large => return,
+            else => "this code model",
+        },
+        else => return,
+    };
+    return job.fail("'-mcmodel={t}': {s} is not supported", .{ model, what });
 }
 
 // Aro.
@@ -778,6 +808,7 @@ fn generate(job: *Job, x: *Flags, comp: *aro.Compilation, tree: *const aro.Tree,
         o.pic = false;
         o.pie = false;
     }
+    try checkModel(job, o);
     o.hosted = !x.freestanding;
     o.common = comp.code_gen_options.common;
     o.visibility = comp.langopts.default_symbol_visibility;
@@ -1009,6 +1040,29 @@ test "flags: for Aro, for this compiler, and dropped" {
     try testing.expect(x.cpu.has(.x86, .avx2) and x.cpu.has(.x86, .avx));
     try testing.expect(any("-DA=1", x.aro.items) and any("inc", x.aro.items) and any("-MD", x.aro.items));
     try testing.expect(!any("-Wa,--noexecstack", x.aro.items) and !any("x86_64-unknown-linux-musl", x.aro.items));
+}
+
+test "code models of x86-64 and ARM64" {
+    const Row = struct { []const u8, []const u8, ?[]const u8 };
+    inline for ([_]Row{
+        .{ "x86_64-linux-musl", "-mcmodel=large", "callq *%r10" },
+        .{ "x86_64-linux-musl", "-mcmodel=medium", "movabsq $counter, %" },
+        .{ "x86_64-linux-musl", "-mcmodel=kernel", "counter(%rip)" },
+        .{ "x86_64-linux-musl", "-mcmodel=tiny", null },
+        .{ "x86_64-windows-gnu", "-mcmodel=large", null },
+        .{ "aarch64-linux-musl", "-mcmodel=large", "#:abs_g3:counter" },
+        .{ "aarch64-linux-musl", "-mcmodel=tiny", "\tadr x" },
+        .{ "aarch64-linux-musl", "-mcmodel=kernel", null },
+    }) |row| {
+        var c: Case = try .init(row[0]);
+        defer c.deinit();
+        if (testCompile(&c, "extern int other(int);\nint counter;\nint f(int n) { counter += n; return other(n) + 1; }\n", .c, &.{ "-S", "-O1", "-fno-pic", row[1] })) |text| {
+            try testing.expect(row[2] != null and std.mem.indexOf(u8, text, row[2] orelse "") != null);
+        } else |err| {
+            try testing.expect(row[2] == null);
+            try testing.expectEqual(error.Failed, err);
+        }
+    }
 }
 
 test "flags: what would be missing is refused" {

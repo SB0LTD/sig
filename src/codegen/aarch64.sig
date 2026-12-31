@@ -269,6 +269,11 @@ pub fn generate(
     const named_params_len = file.zir.?.getParamBody(func_zir.inst).len;
     const func_type = ip.indexToKey(func.ty).func_type;
     assert(liveness.* == null);
+    {
+        const mod = zcu.navFileScope(func.owner_nav).mod.?;
+        if (@import("code_model.sig").refusal(&mod.resolved_target.result, mod.code_model, zcu.comp.config.pic)) |what|
+            return zcu.codegenFail(func.owner_nav, "{s} is not supported", .{what});
+    }
     var split: ?Air = null;
     defer if (split) |*x| x.deinit(gpa);
     const air = air: {
@@ -517,6 +522,7 @@ pub fn generate(
 
 test {
     _ = Assemble;
+    _ = @import("aarch64/far.sig");
     _ = @import("aarch64/assembler.sig");
 }
 

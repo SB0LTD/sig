@@ -626,6 +626,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
     defer c.deinit();
     c.o.pic = s.pic and !s.pie;
     c.o.pie = s.pie;
+    try cfront.checkModel(job, &c.o);
     c.o.visibility = if (s.hidden) .hidden else .default;
     c.o.debug_lines = s.debug;
     var lines: Lines = .{ .pp = pp, .c = &c, .arena = arena.allocator() };

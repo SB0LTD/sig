@@ -70,6 +70,10 @@ pub fn generate(pt: Zcu.PerThread, func_index: InternPool.Index, air: *const Air
     const zcu = pt.zcu;
     const func = zcu.funcInfo(func_index);
     const mod = zcu.navFileScope(func.owner_nav).mod.?;
+    if (@import("../code_model.sig").refusal(&mod.resolved_target.result, mod.code_model, zcu.comp.config.pic)) |what| {
+        front.why = what;
+        return null;
+    }
     if (!mod.resolved_target.result.cpu.has(.x86, .sse2)) {
         front.why = "a processor without SSE2";
         return null;

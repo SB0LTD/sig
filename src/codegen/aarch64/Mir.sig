@@ -298,6 +298,20 @@ fn emitAll(
     if (lf.cast(.elf2) != null and mir.nav_relocs.len + mir.uav_relocs.len + mir.lazy_relocs.len + mir.global_relocs.len != 0)
         return zcu.codegenFail(func.owner_nav, "ARM64 needs the older ELF linker: use -fno-new-linker, without -fincremental", .{});
 
+    // The other code models.
+    var far: Far = .{
+        .gpa = zcu.gpa,
+        .lf = lf,
+        .atom = atom_index,
+        .w = w,
+        .model = switch (mod.code_model) {
+            .tiny => .tiny,
+            .large => .large,
+            else => .small,
+        },
+    };
+    defer far.deinit();
+
     for (mir.nav_relocs) |nav_reloc| if (ip.getNav(nav_reloc.nav).resolved.?.@"threadlocal" and
         zcu.comp.config.any_non_single_threaded and
         @import("../aarch64.sig").hasTlsDescriptor(zcu, nav_reloc.nav)) try emitDescriptorReloc(
@@ -308,6 +322,7 @@ fn emitAll(
         mir.body[nav_reloc.reloc.label],
         body_end - Instruction.size * (1 + nav_reloc.reloc.label),
     ) else try emitReloc(
+        &far,
         lf,
         zcu,
         atom_index,
@@ -320,6 +335,7 @@ fn emitAll(
         else if (@import("../aarch64.sig").isIndirect(target, ip, nav_reloc.nav)) .got_load else .direct,
     );
     for (mir.uav_relocs) |uav_reloc| try emitReloc(
+        &far,
         lf,
         zcu,
         atom_index,
@@ -334,6 +350,7 @@ fn emitAll(
         .direct,
     );
     for (mir.lazy_relocs) |lazy_reloc| try emitReloc(
+        &far,
         lf,
         zcu,
         atom_index,
@@ -355,6 +372,7 @@ fn emitAll(
         .direct,
     );
     for (mir.global_relocs) |global_reloc| try emitReloc(
+        &far,
         lf,
         zcu,
         atom_index,
@@ -370,6 +388,7 @@ fn emitAll(
         const label = mir.coverage[mir.coverage.len - 1 - number];
         const counters = try globalSymbol(lf, zcu, func.owner_nav, codegen_coverage.counters_name);
         for ([_]u32{ label + 4, label + 3 }) |address_label| try emitReloc(
+            &far,
             lf,
             zcu,
             atom_index,
@@ -392,6 +411,7 @@ fn emitAll(
             w.buffered()[body_end - Instruction.size * (1 + literal_reloc.label) ..][0..Instruction.size],
         );
     }
+    try far.finish();
 }
 
 fn globalSymbol(lf: *link.File, zcu: *Zcu, owner_nav: InternPool.Nav.Index, name: [:0]const u8) !link.File.SymbolId {
@@ -465,6 +485,7 @@ fn emitDescriptorReloc(
 }
 
 fn emitReloc(
+    far: *Far,
     lf: *link.File,
     zcu: *Zcu,
     atom_index: link.File.AtomId,
@@ -476,6 +497,7 @@ fn emitReloc(
     /// (local-exec TLS: `add #hi12, lsl #12` then `add #lo12`); in Mach-O files, its descriptor.
     kind: enum { direct, got_load, tprel },
 ) !void {
+    if (kind != .tprel and try far.take(instruction, offset, sym_index, addend, if (kind == .got_load) .got_load else .direct)) return;
     const gpa = zcu.gpa;
     if (lf.cast(.coff)) |coff| return coff.addReloc(
         @bitCast(atom_index),
@@ -738,6 +760,7 @@ fn emitReloc(
 const Air = @import("../../Air.sig");
 const assert = std.safety.assert;
 const mir_log = std.log.scoped(.mir);
+const Far = @import("far.sig");
 const Instruction = @import("encoding.sig").Instruction;
 const InternPool = @import("../../InternPool.sig");
 const link = @import("../../link.sig");

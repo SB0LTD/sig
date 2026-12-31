@@ -1405,7 +1405,8 @@ fn updateNavCode(
     const required_alignment = switch (nav.resolved.?.@"align") {
         .none => switch (mod.optimize_mode) {
             .debug, .safe, .fast => target_util.defaultFunctionAlignment(target),
-            .small => target_util.minFunctionAlignment(target),
+            // Addresses among the code have eight bytes.
+            .small => if (mod.code_model == .large and target.cpu.arch.isAarch64()) .@"8" else target_util.minFunctionAlignment(target),
         }.maxStrict(Type.fromInterned(nav.resolved.?.type).abiAlignment(zcu)),
         else => |a| a.maxStrict(target_util.minFunctionAlignment(target)),
     };

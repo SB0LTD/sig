@@ -909,6 +909,8 @@ pub fn generate(
     const cg = zcu.funcInfo(func_index);
     const file_scope = zcu.navFileScope(cg.owner_nav);
     const target = &file_scope.mod.?.resolved_target.result;
+    if (@import("../code_model.sig").refusal(target, file_scope.mod.?.code_model, zcu.comp.config.pic)) |what|
+        return zcu.codegenFail(cg.owner_nav, "{s} is not supported", .{what});
     const fn_ty = zcu.navValue(cg.owner_nav).typeOf(zcu);
     const fn_info = zcu.typeToFunc(fn_ty).?;
     const ret_ty: Type = .fromInterned(fn_info.return_type);

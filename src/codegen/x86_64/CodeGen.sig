@@ -1086,6 +1086,9 @@ pub fn generate(
         .init(.{ .size = 0, .alignment = .@"1" }),
     );
 
+    if (@import("../code_model.sig").refusal(function.target, mod.code_model, zcu.comp.config.pic)) |what|
+        return function.fail("{s} is not supported", .{what});
+
     const fn_info = zcu.typeToFunc(fn_type).?;
     function.coverage = codegen_coverage.enabled(mod, &func, fn_info.cc, ip);
     var call_info = try function.resolveCallingConventionValues(fn_info, &.{}, .args_frame);
@@ -2516,7 +2519,7 @@ fn setVectorMoves(self: *CodeGen, first: Mir.Inst.Index, pushed: u32, regs: u16,
 fn loadStackGuard(self: *CodeGen) !void {
     try self.asmRegisterMemory(.{ ._, .mov }, .r11, switch (stack_protector.guard(self.target)) {
         .thread => |offset| .{
-            .base = .{ .reg = .fs },
+            .base = .{ .reg = if (self.mod.code_model == .kernel) .gs else .fs },
             .mod = .{ .rm = .{ .size = .qword, .disp = offset } },
         },
         .symbol => |name| .{
@@ -178768,7 +178771,7 @@ fn lowerSwitchBr(
     const liveness = try cg.liveness.getSwitchBr(allocator, inst, switch_br.cases_len + 1);
     defer allocator.free(liveness.deaths);
 
-    if (!zcu.comp.config.pic and cg.target.ofmt == .elf) table: {
+    if (!zcu.comp.config.pic and cg.target.ofmt == .elf and cg.mod.code_model != .large) table: {
         var prong_items: u32 = 0;
         var min: ?Value = null;
         var max: ?Value = null;
