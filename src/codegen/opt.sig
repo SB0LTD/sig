@@ -12,6 +12,8 @@ const codegen = @import("../codegen.sig");
 const Air = @import("../Air.sig");
 const Zcu = @import("../Zcu.sig");
 const Module = @import("../Module.sig");
+const Compilation = @import("../Compilation.sig");
+const lto_ = @import("lto.sig");
 const InternPool = @import("../InternPool.sig");
 const Type = @import("../Type.sig");
 const Value = @import("../Value.sig");
@@ -342,6 +344,12 @@ pub fn wants(pt: Zcu.PerThread, mod: *const Module, func: *const InternPool.Key.
     return true;
 }
 
+/// Passes to leave out: SIG_OPT_OFF, for whoever looks for a mistake in one (`opt.passes`).
+pub fn passesOff(comp: *const Compilation) opt.passes.Off {
+    const text = comp.environ_map.get("SIG_OPT_OFF") orelse return .{};
+    return opt.passes.parse(text) orelse std.process.fatal("SIG_OPT_OFF names a pass that is not there: '{s}'", .{text});
+}
+
 /// Whether a function that was not translated must not go another way: ThreadSanitizer would not
 /// hear of its atomic operations, and call what they protect a data race.
 pub fn unheard(zcu: *const Zcu, mod: *const Module, func: *const InternPool.Key.Func, air: Air) bool {
@@ -514,8 +522,13 @@ fn speaks(cg: *const Ctx, cc: std.lang.CallingConvention.Tag) bool {
 /// generates code: what is inlined does not depend on which thread was faster.
 pub const Inliner = struct {
     waiting: std.ArrayList(Waiting) = .empty,
+    /// How often each function is called.
+    calls: std.AutoHashMapUnmanaged(InternPool.Nav.Index, u32) = .empty,
     bodies: std.AutoHashMapUnmanaged(InternPool.Nav.Index, *const Kept) = .empty,
     lock: std.Io.Mutex = .init,
+    /// `-flto`: C's functions, and those of this program that C can name.
+    outside: lto_.Outside = .{},
+    exports: std.array_hash_map.Auto(InternPool.Nav.Index, struct { name: InternPool.NullTerminatedString, kept: ?*const Kept = null }) = .empty,
 
     pub const Waiting = struct { func: InternPool.Index, air: Air };
     pub const Kept = struct {
@@ -524,7 +537,8 @@ pub const Inliner = struct {
         /// Instructions left after optimization.
         cost: u32,
         call_align: u32,
-        mod: *const Module,
+        /// null: it is C's.
+        mod: ?*const Module,
 
         /// For the backend: `run` with what it knows.
         pub const Job = struct {
@@ -543,18 +557,44 @@ pub const Inliner = struct {
     pub fn deinit(in: *Inliner, gpa: std.mem.Allocator) void {
         for (in.waiting.items) |*w| w.air.deinit(gpa);
         in.waiting.deinit(gpa);
+        in.calls.deinit(gpa);
         var it = in.bodies.valueIterator();
-        while (it.next()) |k| {
-            gpa.free(k.*.body.insts);
-            gpa.free(k.*.body.blocks);
-            gpa.free(k.*.body.extra);
-            gpa.free(k.*.body.slots);
-            gpa.free(k.*.body.places);
-            gpa.free(k.*.body.scopes);
-            gpa.free(k.*.syms);
-            gpa.destroy(k.*);
-        }
+        while (it.next()) |k| free(gpa, k.*);
         in.bodies.deinit(gpa);
+        for (in.exports.values()) |*x| if (x.kept) |k| free(gpa, k);
+        in.exports.deinit(gpa);
+        in.outside.deinit(gpa);
+    }
+    fn free(gpa: std.mem.Allocator, k: *const Kept) void {
+        gpa.free(k.body.insts);
+        gpa.free(k.body.blocks);
+        gpa.free(k.body.extra);
+        gpa.free(k.body.slots);
+        gpa.free(k.body.places);
+        gpa.free(k.body.scopes);
+        gpa.free(k.syms);
+        gpa.destroy(k);
+    }
+
+    /// Before `summarize`: a function with one call may be larger than others and still be copied.
+    /// Where its address is taken it is made for itself too, which costs only space.
+    pub fn countCalls(in: *Inliner, zcu: *Zcu) std.mem.Allocator.Error!void {
+        const ip = &zcu.intern_pool;
+        in.calls.clearRetainingCapacity();
+        for (in.waiting.items) |*w| for (w.air.instructions.items(.tag), 0..) |tag, n| {
+            if (tag != .call and tag != .call_never_tail) continue;
+            const known = w.air.unwrapCall(@fromBackingInt(@intCast(n))).callee.toInterned() orelse continue;
+            const nav = switch (ip.indexToKey(known)) {
+                .func => |x| x.owner_nav,
+                .ptr => |p| if (p.byte_offset == 0 and p.base_addr == .nav) p.base_addr.nav else continue,
+                else => continue,
+            };
+            const e = try in.calls.getOrPutValue(zcu.gpa, nav, 0);
+            e.value_ptr.* += 1;
+        };
+    }
+    fn isOnce(in: *const Inliner, nav: InternPool.Nav.Index) bool {
+        return in.calls.get(nav) == 1 and !in.exports.contains(nav);
     }
 
     /// Keeps the function when it is one that callers may want. Runs on any thread.
@@ -564,10 +604,12 @@ pub const Inliner = struct {
         const ip = &zcu.intern_pool;
         const func = zcu.funcInfo(func_index);
         const mod = zcu.navFileScope(func.owner_nav).mod.?;
-        if (whole.instructions.len > 600 or !usable(mod)) return;
+        if (whole.instructions.len > @as(usize, if (in.isOnce(func.owner_nav)) 2400 else 600) or !usable(mod)) return;
         const fn_type: Type = .fromInterned(func.ty);
         const info = zcu.typeToFunc(fn_type).?;
-        if (info.is_noinline or info.cc != .auto or Type.fromInterned(info.return_type).isNoReturn(zcu)) return;
+        // Of functions with a convention of C only C wants copies.
+        if (info.cc != .auto and !in.exports.contains(func.owner_nav)) return;
+        if (info.is_noinline or Type.fromInterned(info.return_type).isNoReturn(zcu)) return;
         // Legalizing changes the instructions, and code generation will do it again.
         var air: Air = .{ .instructions = (try whole.instructions.toMultiArrayList().clone(gpa)).slice(), .extra = try whole.extra.clone(gpa) };
         defer air.deinit(gpa);
@@ -614,7 +656,8 @@ pub const Inliner = struct {
         f.threads = null;
         // Its variables count in the frame they end up in.
         f.canary = null;
-        if (f.n > 1200) return;
+        const once = in.isOnce(info.owner_nav);
+        if (f.n > @as(u32, if (once) 4800 else 1200)) return;
         // Its operands are part of this function's AIR.
         for (b.syms[0..b.nsym]) |x| if (x == .assembly) return no("inline assembly");
         // Between two functions nothing keeps floats away from it.
@@ -645,7 +688,7 @@ pub const Inliner = struct {
                 else => cost += 1,
             };
         }
-        if (cost > 120) return no("large");
+        if (cost > @as(u32, if (once) opt.whole.max_once else opt.whole.max_cost)) return no("large");
         k.* = .{ .body = .{
             .insts = i,
             .blocks = bl,
@@ -658,7 +701,10 @@ pub const Inliner = struct {
         const io = cg.pt.zcu.comp.io;
         in.lock.lockUncancelable(io);
         defer in.lock.unlock(io);
-        try in.bodies.putNoClobber(gpa, cg.pt.zcu.funcInfo(func).owner_nav, k);
+        const zcu = cg.pt.zcu;
+        if (zcu.typeToFunc(.fromInterned(info.ty)).?.cc != .auto) {
+            in.exports.getPtr(info.owner_nav).?.kept = k;
+        } else try in.bodies.putNoClobber(gpa, info.owner_nav, k);
     }
 
     const Call = struct { v: V, depth: u8, again: u8 };
@@ -688,15 +734,28 @@ pub const Inliner = struct {
             n += 1;
         };
         const small = b.cg.mod.optimize_mode == .small;
+        const has_c = in.outside.names.count() != 0 and !b.cg.mod.sanitize_thread and !b.cg.mod.fuzz;
+        const keys: lto_.Keys = if (has_c) lto_.keysOf(b.cg.mod) else undefined;
         const limit = f.n + max_growth - 200;
         var at: usize = 0;
         while (at < n) : (at += 1) {
             const c = list[at];
             const i = &f.insts[c.v];
-            if (i.aux == none or b.syms[i.aux] != .nav) continue;
-            const nav = b.syms[i.aux].nav;
-            const k = in.bodies.get(nav) orelse continue;
-            if (k.mod != b.cg.mod and !alike(k.mod, b.cg.mod)) continue;
+            if (i.aux == none) continue;
+            const k: *const Kept = switch (b.syms[i.aux]) {
+                .nav => |x| in.bodies.get(x) orelse k: {
+                    if (!has_c) continue;
+                    const ip = &b.cg.pt.zcu.intern_pool;
+                    const y = ip.getNav(x).getExtern(ip) orelse continue;
+                    if (y.linkage != .strong or y.is_dll_import or y.lib_name != .none) continue;
+                    break :k in.outside.find(y.name.toSlice(ip), &keys) orelse continue;
+                },
+                // C calls C.
+                .name => |x| if (has_c) in.outside.find(x, &keys) orelse continue else continue,
+                else => continue,
+            };
+            if (k.mod) |mod| if (mod != b.cg.mod and !alike(mod, b.cg.mod)) continue;
+            const is_self = b.syms[i.aux] == .nav and b.syms[i.aux].nav == self;
             var most: u32 = if (small) 8 else if (rare[i.block]) 6 else 45;
             if (!small and !rare[i.block]) {
                 // Known arguments make the copy smaller than the original.
@@ -710,9 +769,15 @@ pub const Inliner = struct {
                 };
                 most = @min(most, 110);
             }
-            const again = c.again + @intFromBool(nav == self);
+            if (c.depth == 0 and !is_self and !rare[i.block]) switch (b.syms[i.aux]) {
+                .nav => |x| if (in.isOnce(x) and opt.whole.frameOf(k.body) <= opt.whole.max_frame) {
+                    most = opt.whole.max_once;
+                },
+                else => {},
+            };
+            const again = c.again + @intFromBool(is_self);
             if (again > 2 or c.depth > 8) continue;
-            if (nav == self and k.cost > 25) continue;
+            if (is_self and k.cost > 25) continue;
             if (k.cost > most or f.n + k.body.insts.len > limit or k.syms.len > symbols.len) continue;
             if (!opt.inliner.possible(f, c.v, k.body)) continue;
             for (k.syms, symbols[0..k.syms.len]) |x, *y| y.* = try b.number(x);

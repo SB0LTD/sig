@@ -228,12 +228,83 @@ const Text = struct {
         }
         const ty = m.ty;
         t.open = switch (m.op) {
-            .jmp, .ret, .ud2 => false,
+            .jmp, .ret, .ud2, .jump_table, .jump_entry => false,
             else => true,
         };
         switch (m.op) {
-            // Nobody asks for tables or masks here (`Options`).
-            .jump_table, .jump_entry, .vmins, .vmaxs, .vminu, .vmaxu, .vcmpeq, .vcmpgt, .vcmp, .vandn, .vblend, .vbits, .vpack => return error.Unsupported,
+            .jump_table => {
+                // Every entry is a jump of five bytes: nothing among the code that is no code, and
+                // nothing for the linker.
+                const to = gp(opt.regalloc.scratch_gp, .i64);
+                const at = gp(m.a, .i64);
+                try t.p("\tleaq 1f(%rip), {s}\n\tleaq ({s},{s},4), {s}\n\taddq {s}, {s}\n\tjmpq *{s}\n1:\n", .{ to, to, at, to, at, to, to });
+            },
+            .jump_entry => {
+                try t.p("\t.byte 0xe9\n\t.long ", .{});
+                try t.block(m.aux);
+                try t.p("-.-4\n", .{});
+            },
+            .vmins, .vmaxs => {
+                const least = m.op == .vmins;
+                try t.three(switch (ty.elem()) {
+                    .i8 => if (least) "pminsb" else "pmaxsb",
+                    .i16 => if (least) "pminsw" else "pmaxsw",
+                    .i32 => if (least) "pminsd" else "pmaxsd",
+                    else => return error.Unsupported,
+                }, &m, ty);
+            },
+            .vminu, .vmaxu => {
+                const least = m.op == .vminu;
+                try t.three(switch (ty.elem()) {
+                    .i8 => if (least) "pminub" else "pmaxub",
+                    .i16 => if (least) "pminuw" else "pmaxuw",
+                    .i32 => if (least) "pminud" else "pmaxud",
+                    else => return error.Unsupported,
+                }, &m, ty);
+            },
+            .vcmpeq => try t.ints("pcmpeq", &m),
+            .vcmpgt => try t.ints("pcmpgt", &m),
+            .lengthen => {
+                if (m.b != .reg) return error.Unsupported;
+                const name: []const u8 = switch (m.from) {
+                    .i8 => switch (ty.elem()) {
+                        .i16 => "bw",
+                        .i32 => "bd",
+                        else => "bq",
+                    },
+                    .i16 => if (ty.elem() == .i32) "wd" else "wq",
+                    .i32 => "dq",
+                    else => return error.Unsupported,
+                };
+                try t.p("\t{s}pmov{s}{s} {f}, {f}\n", .{ t.v(), if (m.imm != 0) "sx" else "zx", name, Reg{ .n = m.b.reg, .ty = .v4i32 }, Reg{ .n = m.d, .ty = ty } });
+            },
+            .unpack => try t.three(switch (ty.elem()) {
+                .i8 => "punpcklbw",
+                .i16 => "punpcklwd",
+                else => "punpckldq",
+            }, &m, ty),
+            .vandn => try t.three("pandn", &m, ty),
+            .vcmp => {
+                if (m.b != .reg or (!t.avx and m.a != m.d)) return error.Unsupported;
+                try t.p("\t{s}cmp{s} ${d}, {f}", .{ t.v(), switch (ty) {
+                    .v2f64, .v4f64 => "pd",
+                    .v4f32, .v8f32 => "ps",
+                    else => return error.Unsupported,
+                }, m.imm, Reg{ .n = m.b.reg, .ty = ty } });
+                if (t.avx) try t.p(", {f}", .{Reg{ .n = m.a, .ty = ty }});
+                try t.p(", {f}\n", .{Reg{ .n = m.d, .ty = ty }});
+            },
+            .vblend => {
+                if (m.b != .reg or !t.avx) return error.Unsupported;
+                try t.p("\tvpblendvb {f}, {f}, {f}, {f}\n", .{ Reg{ .n = @intCast(m.imm), .ty = ty }, Reg{ .n = m.b.reg, .ty = ty }, Reg{ .n = m.a, .ty = ty }, Reg{ .n = m.d, .ty = ty } });
+            },
+            .vbits => try t.p("\t{s}{s} {f}, {s}\n", .{ t.v(), switch (m.from.elem()) {
+                .i8 => "pmovmskb",
+                .i32, .f32 => "movmskps",
+                .i64, .f64 => "movmskpd",
+                else => return error.Unsupported,
+            }, Reg{ .n = m.a, .ty = m.from }, gp(m.d, .i32) }),
+            .vpack => try t.three("packsswb", &m, ty),
             .mov => {
                 if (m.b == .imm) {
                     const x = m.b.imm;
@@ -297,6 +368,10 @@ const Text = struct {
             .shl, .shr, .sar => {
                 const name = @tagName(m.op);
                 if (m.b == .imm) try t.p("\t{s}{c} ${d}, {s}\n", .{ name, letter(ty), m.b.imm & 63, gp(m.d, ty) }) else try t.p("\t{s}{c} %cl, {s}\n", .{ name, letter(ty), gp(m.d, ty) });
+            },
+            .ror => {
+                if (m.b != .imm) return error.Unsupported;
+                try t.p("\tror{c} ${d}, {s}\n", .{ letter(ty), m.b.imm, gp(m.d, ty) });
             },
             .shlx, .shrx, .sarx => {
                 if (m.b != .reg) return error.Unsupported;
@@ -409,12 +484,19 @@ const Text = struct {
             .fsqrt => try t.alone("sqrt", null, &m),
             .fround => try t.alone("round", m.imm, &m),
             .fma213 => {
-                try t.p("\tvfmadd213{s} ", .{switch (ty) {
+                const form = switch (m.imm) {
+                    0 => "vfmadd213",
+                    1 => "vfnmadd213",
+                    2 => "vfmsub213",
+                    3 => "vfnmsub213",
+                    else => return error.Unsupported,
+                };
+                try t.p("\t{s}{s} ", .{ form, switch (ty) {
                     .f32 => "ss",
                     .f64 => "sd",
                     .v2f64, .v4f64 => "pd",
                     else => "ps",
-                }});
+                } });
                 try t.arg(m.b, ty);
                 try t.p(", {f}, {f}\n", .{ Reg{ .n = m.a, .ty = ty }, Reg{ .n = m.d, .ty = ty } });
             },
@@ -442,6 +524,7 @@ const Text = struct {
             .vadd => try t.ints("padd", &m),
             .vsub => try t.ints("psub", &m),
             .vmul => try t.ints("pmull", &m),
+            .vpairs => try t.three("pmaddwd", &m, ty),
             .vand => try t.three("pand", &m, ty),
             .vor => try t.three("por", &m, ty),
             .vxor => try t.three("pxor", &m, ty),
@@ -474,7 +557,21 @@ const Text = struct {
                 const d: Reg = .{ .n = m.d, .ty = .v4f32 };
                 if (t.avx) try t.p("\tvxorps {f}, {f}, {f}\n", .{ d, d, d }) else try t.p("\txorps {f}, {f}\n", .{ d, d });
             },
-            .vshl, .vshr, .vsar => return error.Unsupported,
+            .vshl, .vshr, .vsar => {
+                if (m.b != .imm or (!t.avx and m.a != m.d)) return error.Unsupported;
+                try t.p("\t{s}{s}{c} ${d}, ", .{ t.v(), switch (m.op) {
+                    .vshl => "psll",
+                    .vshr => "psrl",
+                    else => "psra",
+                }, @as(u8, switch (ty.elem()) {
+                    .i16 => 'w',
+                    .i32 => 'd',
+                    .i64 => if (m.op == .vsar) return error.Unsupported else 'q',
+                    else => return error.Unsupported,
+                }), m.b.imm });
+                if (t.avx) try t.p("{f}, ", .{Reg{ .n = m.a, .ty = ty }});
+                try t.p("{f}\n", .{Reg{ .n = m.d, .ty = ty }});
+            },
         }
     }
     /// op b, a

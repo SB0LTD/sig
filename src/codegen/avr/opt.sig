@@ -336,7 +336,7 @@ const Job = struct {
         try checkAssembly(b.syms[0..b.nsym], b.cc == .naked);
         if (zcu.inliner) |*in| try in.run(&b, j.func.owner_nav, &s);
         front.why = "optimization";
-        try opt.optimize(&f, &s, .{});
+        try opt.optimize(&f, &s, .{ .off = front.passesOff(zcu.comp) });
 
         // Only those that are called end up in the file.
         var lib: avr.Lib = .{};

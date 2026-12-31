@@ -1291,6 +1291,12 @@ pub const Inst = struct {
         /// Fused multiply-add of packed double-precision floating-point values
         /// Fused multiply-add of scalar double-precision floating-point values
         fmadd231,
+        /// Fused multiply-subtract of floating-point values
+        fmsub213,
+        /// Fused negated multiply-add of floating-point values
+        fnmadd213,
+        /// Fused negated multiply-subtract of floating-point values
+        fnmsub213,
 
         // AVX2
         /// Permute packed doubleword elements

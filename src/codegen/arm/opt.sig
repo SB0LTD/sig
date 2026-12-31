@@ -645,6 +645,7 @@ const Job = struct {
             .double = false,
             .divide = false,
             .flush = true,
+            .off = front.passesOff(zcu.comp),
         });
         try wholeEntries(&f, zcu, b.syms[0..b.nsym]);
         if (cpu.thumb1 and !naked and losesHigh(&f)) return no("inline assembly that changes r8 to r11, on this processor, in a function that is not naked");

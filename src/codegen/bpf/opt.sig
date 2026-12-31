@@ -241,7 +241,7 @@ const Job = struct {
         front.why = "BPF";
         // Divisions cost what everything costs.
         f.cheap_div = true;
-        try opt.optimize(&f, &s, .{});
+        try opt.optimize(&f, &s, .{ .off = front.passesOff(zcu.comp) });
         try opt.softfloat.run(&f, .{
             .args = .{ ir.Loc.gp(1), ir.Loc.gp(2), ir.Loc.gp(3) },
             .ret = ir.Loc.gp(0),

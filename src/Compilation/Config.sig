@@ -264,7 +264,8 @@ pub fn resolve(options: Options) ResolveError!Config {
 
     // Sig's own backends, C front end and linkers are the default for every target and mode.
     // A compiler that still has LLVM uses it for what is asked for by name: `-fllvm`, `-flld`,
-    // `-fclang`, LLVM's own output formats, and link-time optimization.
+    // `-fclang` and LLVM's own output formats. Link-time optimization is LLVM's with the first or the
+    // third of these, and `src/cfront/Lto.sig` without.
     const emits_llvm = target.ofmt == .llvmbc or target.ofmt == .llvmir or
         options.emit_llvm_ir or options.emit_llvm_bc;
     if (emits_llvm and !build_options.have_llvm) return error.LlvmLibraryUnavailable;
@@ -292,7 +293,7 @@ pub fn resolve(options: Options) ResolveError!Config {
         if (options.use_clang) |clang| {
             break :b if (clang) .clang else .aro;
         }
-        break :b if (emits_llvm or wants_lto) .clang else .aro;
+        break :b if (emits_llvm or (wants_lto and options.use_llvm == true)) .clang else .aro;
     };
 
     const link_libcpp = b: {
@@ -418,7 +419,7 @@ pub fn resolve(options: Options) ResolveError!Config {
         }
 
         // If emitting to LLVM bitcode object format, must use LLVM backend.
-        const want_llvm = options.use_llvm orelse (emits_llvm or (wants_lto and build_options.have_llvm));
+        const want_llvm = options.use_llvm orelse (emits_llvm or (wants_lto and c_frontend == .clang));
         if (emits_llvm and !want_llvm) return error.EmittingLlvmModuleRequiresLlvmBackend;
         if (want_llvm) {
             if (!target_util.hasLlvmSupport(target, target.ofmt)) return error.LlvmLacksTargetSupport;
@@ -482,7 +483,8 @@ pub fn resolve(options: Options) ResolveError!Config {
             break :b false;
         }
 
-        if (wants_lto) {
+        // Only LLVM's own form of LTO needs its linker; `src/cfront/Lto.sig` is the other one.
+        if (wants_lto and (use_llvm or c_frontend == .clang)) {
             if (options.use_lld == false) return error.LtoRequiresLld;
             break :b true;
         }
@@ -610,10 +612,8 @@ pub fn resolve(options: Options) ResolveError!Config {
 
     const lto: std.sig.LtoMode = b: {
         if (!use_lld) {
-            // Sig ld LTO support is tracked by
-            // https://github.com/ziglang/Sig/issues/8680
-            if (options.lto != null and options.lto != .none) return error.LtoRequiresLld;
-            break :b .none;
+            if (wants_lto and (use_llvm or c_frontend == .clang)) return error.LtoRequiresLld;
+            break :b options.lto orelse .none;
         }
 
         if (options.lto) |x| break :b x;
@@ -683,6 +683,9 @@ pub fn resolve(options: Options) ResolveError!Config {
         // program grows past 256 KiB. This can only be accomplished with function sections.
         if (target.cpu.arch.isXtensa()) break :b true;
 
+        // What has been copied to all its callers can go then.
+        if (lto != .none) break :b true;
+
         break :b switch (backend) {
             // LLVM uses short branches on these targets and is not capable of intelligently using
             // long branches when the output object grows big enough. So on these targets, it makes
@@ -717,7 +720,7 @@ pub fn resolve(options: Options) ResolveError!Config {
 
     const data_sections = b: {
         if (options.data_sections) |x| break :b x;
-        break :b false;
+        break :b lto != .none;
     };
 
     return .{

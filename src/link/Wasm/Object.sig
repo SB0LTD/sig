@@ -1772,6 +1772,7 @@ fn isLinkedCustomSection(name: []const u8) bool {
         .{".llvmbc"},
         .{".llvmcmd"},
         .{".llvm.lto"},
+        .{".sig_lto"},
     });
     // The hints for branches count from the first function of the module.
     return !own.has(name) and !std.mem.startsWith(u8, name, "metadata.code.");

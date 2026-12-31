@@ -434,7 +434,7 @@ const Job = struct {
         const halves = try halvesOf(&b, abi);
         f.halves = &halves;
         front.why = "optimization";
-        try opt.optimize(&f, &s, .{});
+        try opt.optimize(&f, &s, .{ .off = front.passesOff(zcu.comp) });
 
         const syms = b.syms[0..b.nsym];
         const how = try gpa.alloc(as.How, syms.len);

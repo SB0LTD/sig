@@ -264,6 +264,7 @@ const Job = struct {
             .tables = true,
             .masks = simd,
             .cmp64 = simd,
+            .off = front.passesOff(zcu.comp),
         });
         var types: [256]wasm.as.Val = undefined;
         const params = try Abi.signature(&b, zcu.typeToFunc(cx.fn_type).?, &types);

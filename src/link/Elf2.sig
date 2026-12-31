@@ -11215,6 +11215,9 @@ fn loadObject(
                     };
 
                     if (section.discarded) continue;
+                    // SHF_EXCLUDE: it is for others that read objects, as `.sig_lto` of `-flto`.
+                    if (elf.ehdrType() != .REL and !section.shdr.flags.shf.ALLOC and
+                        section.shdr.flags.shf.PROC.X86_64.EXCLUDE) continue;
                     // `crtend.o` ends the table, but there can be more of it.
                     if (elf.ehdrType() != .REL and section.shdr.size == 4 and std.mem.eql(u8, name, ".eh_frame")) continue;
                     if (section.shdr.type == .NOTE) {

@@ -63,7 +63,8 @@ pub fn start(
 ) Allocator.Error!void {
     assert(q.future == null);
     q.prelink_queue = .init(try arena.alloc(PrelinkTask, buffer_size));
-    q.zcu_queue = .init(try arena.alloc(ZcuTask, buffer_size));
+    // C may wait for all of Sig while nothing is taken from here (Compilation/Lto.sig).
+    q.zcu_queue = .init(try arena.alloc(ZcuTask, if (comp.lto_parts != null) Lto.room else buffer_size));
     if (comp.io.concurrent(runLinkTasks, .{ q, comp })) |future| {
         // We will run link tasks concurrently.
         q.future = future;
@@ -101,6 +102,7 @@ pub fn enqueueZcu(
 ) Io.Cancelable!void {
     const io = comp.io;
 
+    if (comp.lto_parts) |*x| x.count(io, Lto.room);
     if (q.future != null) {
         if (q.zcu_queue.putOne(io, task)) |_| {
             return;
@@ -227,6 +229,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
 const Compilation = @import("../Compilation.sig");
+const Lto = @import("../Compilation/Lto.sig");
 const InternPool = @import("../InternPool.sig");
 const link = @import("../link.sig");
 const PrelinkTask = link.PrelinkTask;

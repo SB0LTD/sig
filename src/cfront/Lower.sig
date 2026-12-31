@@ -26,6 +26,7 @@ const builtins = @import("builtins.sig");
 const half16 = @import("half.sig");
 const big_atomics = @import("big_atomics.sig");
 const inline_asm = @import("inline_asm.sig");
+const Inline = @import("Inline.sig");
 const recipes = @import("recipes.sig");
 const ubsan = @import("ubsan.sig");
 const interrupts = @import("interrupts.sig");
@@ -276,7 +277,7 @@ pub fn function(m: *Module, g: *Module.Global) Error!void {
             m.mem = &.{};
             m.mem = try m.gpa.alignedAlloc(u8, .@"16", size);
         }
-        attempt(m, g, insts, full, keep) catch |e| switch (e) {
+        attempt(m, g, insts, full, keep, false) catch |e| switch (e) {
             error.NoSpace => {
                 undo(m, text, files);
                 if (insts >= 1 << 24) return m.fail(g.tok, "'{s}' is too large to compile", .{g.name});
@@ -309,23 +310,36 @@ fn undo(m: *Module, text: usize, files: usize) void {
     m.files.shrinkRetainingCapacity(files);
 }
 
-fn attempt(m: *Module, g: *Module.Global, insts: u32, full: bool, keep: bool) Error!void {
+/// Lowers `g` for `Inline.keep`.
+pub fn keepFunction(m: *Module, g: *Module.Global, insts: u32) Error!void {
+    _ = try Inline.memory(m, @as(usize, insts) * 260 + (1 << 16));
+    return attempt(m, g, insts, true, false, true);
+}
+
+/// `keep`: variables stay in memory. `keeping`: nothing is written, `Inline.keep` gets the function as it is built.
+fn attempt(m: *Module, g: *Module.Global, insts: u32, full: bool, keep: bool, keeping: bool) Error!void {
+    const later = m.inl.later;
+    m.inl.later = full and !g.naked;
+    defer m.inl.later = later;
     var arena_state: std.heap.ArenaAllocator = .init(m.gpa);
     defer arena_state.deinit();
     const nsyms = m.syms.items.len;
     const node = g.def.?.get(m.tree).function;
     const fn_ty = node.qt.get(m.comp, .func).?;
+    // One that is only looked at is made in the middle of its caller, which may have features of its own.
     const features = m.features;
+    const outer = m.x86;
     defer {
         m.features = features;
-        m.x86 = m.x86_all;
+        m.x86 = outer;
     }
-    if (g.x86) |x| {
-        m.x86 = x;
-        m.features = x.generator();
+    const own = g.x86 orelse m.x86_all;
+    if (own.bits != outer.bits) {
+        m.x86 = own;
+        m.features = own.generator();
     }
 
-    var s: ir.Scratch = .{ .mem = m.mem };
+    var s: ir.Scratch = .{ .mem = if (keeping) m.inl.mem else m.mem };
     var f: ir.Func = try .init(&s, .{ .insts = insts, .blocks = insts / 4, .extra = insts, .slots = insts / 4 });
     var l: Lower = .{
         .m = m,
@@ -360,7 +374,6 @@ fn attempt(m: *Module, g: *Module.Global, insts: u32, full: bool, keep: bool) Er
     }
     try l.parameters(fn_ty);
     try l.finish(node.body.?);
-    if (full and vectors.on(&l)) try opt.x86_lower.elements(&f, &s, m.x86, m.arch == .x86_64);
     const last = if (l.dynamic and machine.base(m.arch) != null) try l.endStacks() else none;
     var canary: ir.Canary = undefined;
     if (m.protect) |*x| if (!g.unprotected) {
@@ -370,7 +383,8 @@ fn attempt(m: *Module, g: *Module.Global, insts: u32, full: bool, keep: bool) Er
         f.canary = &canary;
     };
 
-    if (m.o.debug_types) {
+    // Copies of a function do not name its variables.
+    if (m.o.debug_types and !keeping) {
         // Printers that know nothing of points would not say where these places begin.
         f.vars.wanted = m.arch == .x86_64 or m.arch == .aarch64;
         for (l.names.items) |*x| switch (l.locals.get(x.node) orelse continue) {
@@ -389,16 +403,33 @@ fn attempt(m: *Module, g: *Module.Global, insts: u32, full: bool, keep: bool) Er
     }
     // There a division costs what everything costs.
     f.cheap_div = m.arch.isBpf();
+    if (keeping) {
+        // Its variables count in the frame they end up in, and the caller announces what it does.
+        f.canary = null;
+        f.threads = null;
+        return Inline.keep(&l, g, &s);
+    }
+    // Where setjmp returns twice every variable has to be in memory, those of a copy too.
+    if (full and !l.volatile_locals) try Inline.run(&l, g, &s);
     if (full) {
+        if (vectors.on(&l)) try opt.x86_lower.elements(&f, &s, m.x86, m.arch == .x86_64);
         const simd = m.wasm.simd;
+        const x86_or_arm = m.arch == .x86_64 or m.arch == .aarch64;
         try opt.optimize(&f, &s, .{
-            .bytes = if (m.o.small or m.o.general_only or !(m.arch == .x86_64 or m.arch == .aarch64 or simd)) 0 else if (m.features.avx2) 32 else 16,
+            .bytes = if (m.o.small or m.o.general_only or !m.o.vectorize or !(x86_or_arm or simd)) 0 else if (m.features.avx2) 32 else 16,
             .mul32 = !m.o.general_only and (m.arch == .aarch64 or m.features.sse41 or simd),
             .small = !m.o.general_only and (m.arch == .aarch64 or m.features.avx2 or simd),
-            .tables = machine.isWasm(m.arch),
-            .masks = simd,
-            .cmp64 = simd,
+            .tables = machine.isWasm(m.arch) or
+                // A jump through one needs `endbr64` at every place it goes to.
+                (x86_or_arm and m.o.jump_tables and !(m.arch == .x86_64 and m.o.branches.landing)),
+            .masks = simd or x86_or_arm,
+            .cmp64 = simd or m.arch == .aarch64 or m.features.sse42,
+            .unaligned = x86_or_arm and !m.o.strict_align,
+            .widen = x86_or_arm,
+            .dot = m.arch == .x86_64,
+            .off = m.o.off,
         });
+        try Inline.needLeft(m, &f);
     } else {
         try opt.cfg.analyze(&f, &s);
         if (opt.cfg.tidy(&f)) try opt.cfg.analyze(&f, &s);
@@ -1706,7 +1737,7 @@ fn floatBit(loc: Loc) u32 {
     const n = if (loc.n >= 32) (loc.n - 32) / 2 else loc.n;
     return @as(u32, 1) << @intCast(n);
 }
-fn touch(l: *Lower, loc: u32) void {
+pub fn touch(l: *Lower, loc: u32) void {
     const x: Loc = @bitCast(loc);
     switch (x.kind) {
         .gp => l.touched_gp |= @as(u32, 1) << @intCast(x.n),
@@ -2732,6 +2763,17 @@ pub fn arith(l: *Lower, op: Tag, rep: Rep, a: Value, b: Value) Error!Value {
     }
 }
 
+/// `arith` for an operation of the source, whose operands may be products of the same expression.
+fn sourceArith(l: *Lower, op: Tag, rep: Rep, a: Value, b: Value) Error!Value {
+    if (rep == .flt and (op == .add_expr or op == .sub_expr) and l.m.o.contract != .none and
+        // `target("no-fma")` of this function.
+        (!machine.isX86(l.m.arch) or l.m.features.fma))
+    {
+        if (opt.fuse.join(l.f, if (op == .add_expr) .fadd else .fsub, rep.flt, a.v, b.v, l.m.o.contract == .all)) |i| return .{ .v = try l.add(i) };
+    }
+    return l.arith(op, rep, a, b);
+}
+
 /// Whether coverage wants to hear of these.
 fn traces(l: *const Lower, comptime what: enum { compare, divide, indirect }) bool {
     return @field(l.m.o.coverage, @tagName(what)) and !l.g.no_coverage;
@@ -3675,7 +3717,7 @@ fn binary(l: *Lower, node: Node.Index, op: Tag, x: Node.Binary) Error!Value {
 fn checkedArith(l: *Lower, node: Node.Index, qt: QualType, op: Tag, r: Rep, a: Value, b: Value) Error!Value {
     l.at_node = node;
     l.site = qt;
-    const v = try l.arith(op, r, a, b);
+    const v = try l.sourceArith(op, r, a, b);
     l.site = null;
     return v;
 }

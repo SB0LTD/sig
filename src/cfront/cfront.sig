@@ -52,6 +52,10 @@ pub const Job = struct {
     /// Where the object will be in the end, for `-gsplit-dwarf`: it says where the other file is.
     /// null: only for the linker of this compiler.
     object: ?[]const u8 = null,
+    /// `-flto`: the sections `.sig_lto` of the program's other files (Lto.sig).
+    packages: []const u8 = "",
+    /// The same from members of archives.
+    archived: []const u8 = "",
     /// What the user calls the output, where `-o` names a file of the cache: for rules of make.
     named: ?[]const u8 = null,
     messages: std.ArrayList(Message) = .empty,
@@ -231,6 +235,16 @@ pub fn arm(cpu: *const std.Target.Cpu) Module.Arm {
         .neon = v7 and single and cpu.hasAll(.arm, &.{ .neon, .fp64, .d32 }),
     };
 }
+/// Whether the processor multiplies and adds in one step, and the code generator for it knows.
+fn fuses(cpu: *const std.Target.Cpu) opt.fuse.Allowed {
+    return switch (cpu.arch) {
+        .x86_64 => if (cpu.has(.x86, .fma)) .all else .none,
+        .aarch64 => .all,
+        .riscv64 => if (cpu.has(.riscv, .d)) .add else .none,
+        .powerpc64, .powerpc64le, .s390x => .add,
+        else => .none,
+    };
+}
 pub fn riscv(cpu: *const std.Target.Cpu) Module.RiscV {
     if (cpu.arch != .riscv64 and cpu.arch != .riscv32) return .{};
     return .{
@@ -344,7 +358,7 @@ fn bpf(target: *const std.Target, cpu: *const std.Target.Cpu) Module.Bpf {
     return .{ .version = if (name.len == 2 and name[0] == 'v' and last >= 1 and last <= 4) @intCast(last) else 1 };
 }
 /// Whether an access has to be at a multiple of its size, or is slow where it is not.
-fn strict(cpu: *const std.Target.Cpu) bool {
+pub fn strict(cpu: *const std.Target.Cpu) bool {
     return switch (cpu.arch) {
         .riscv64, .riscv32 => !cpu.has(.riscv, .unaligned_access),
         .loongarch64 => !cpu.has(.loongarch, .unaligned_access),
@@ -407,6 +421,8 @@ pub const Flags = struct {
 pub fn compile(job: *Job) Error!void {
     var x: Flags = .{ .cpu = job.target.cpu };
     x.o.strict_align = strict(&x.cpu);
+    x.o.contract = fuses(&x.cpu);
+    if (job.environ_map.get("SIG_OPT_OFF")) |text| x.o.off = opt.passes.parse(text) orelse return job.fail("SIG_OPT_OFF names a pass that is not there: '{s}'", .{text});
     x.o.emulated_tls = @import("../target.sig").useEmulatedTls(job.target);
     // There they would take memory of the program, and nobody unwinds it.
     if (x.cpu.arch == .avr) x.o.unwind_tables = false;
@@ -464,12 +480,12 @@ const without_effect = [_][]const u8{
     "PIC",           "pic",             "PIE",           "pie",           "plt",          "ident",        "math-",       "rounding-math",
     "trapping-math", "signed-zeros",    "signaling-",    "honor-",        "fast-math",    "finite-math",  "unsafe-math", "associative-math",
     "reciprocal-math", "fp-",           "fp",            "cx-",           "strict-",      "delete-null-",
-    "inline",          "unroll-",       "vectorize",     "slp-",         "tree-",        "jump-tables", "optimize-sibling-calls",
-    "semantic-interposition", "lto",    "whole-program-vtables", "split-lto-unit", "color-", "diagnostics-", "caret-", "show-",
+    "unroll-",         "slp-",          "tree-",         "optimize-sibling-calls",
+    "semantic-interposition", "lto-",   "whole-program-vtables", "split-lto-unit", "color-", "diagnostics-", "caret-", "show-",
     "spell-checking", "message-length=", "error-limit=", "bracket-depth=", "constexpr-", "template-", "macro-backtrace-limit=", "debug-", "rtlib-", "addrsig-", "input-charset=UTF-8", "exec-charset=UTF-8",
     "file-prefix-map=", "standalone-debug", "limit-debug-info", "eliminate-", "merge-", "addrsig", "modules", "implicit-module", "module-",
     "cxx-exceptions", "rtti",           "asynchronous-", "zero-initialized-in-bss", "keep-", "lax-vector-", "strict", 
-    "ms-compatibility", "ms-volatile", "autolink", "threadsafe-statics", "sized-deallocation", "aligned-allocation",
+    "ms-compatibility", "msc-version=", "ms-volatile", "autolink", "threadsafe-statics", "sized-deallocation", "aligned-allocation",
     "char8_t",       "coroutines",      "gnu-keywords",  "gnu-inline-asm", "asm",         "integrated-",  "verbose-asm", "temp-file",
     "reorder-",      "align-",          "gcse",          "ipa-",          "code-hoisting", "schedule-",   "cse-",        "caller-saves",
     "peephole",      "ivopts",          "web",           "split-",        "move-",        "partial-",     "prefetch-",   "crossjumping",
@@ -645,6 +661,21 @@ fn codeFlag(job: *Job, x: *Flags, arg: []const u8) Error!void {
         o.function_sections = on;
     } else if (eql(u8, base, "data-sections")) {
         o.data_sections = on;
+    } else if (eql(u8, base, "inline") or eql(u8, base, "inline-functions")) {
+        o.inlining = on;
+    } else if (eql(u8, base, "lto") or starts(u8, base, "lto=")) {
+        o.lto = on;
+    } else if (eql(u8, base, "vectorize") or eql(u8, base, "tree-vectorize")) {
+        o.vectorize = on;
+    } else if (starts(u8, base, "fp-contract=")) {
+        const how = base["fp-contract=".len..];
+        if (off or !any(how, &.{ "on", "off", "fast", "fast-honor-pragmas" })) return job.fail("'{s}' is not known", .{arg});
+        // More than one expression is never looked at, which `fast` only allows.
+        o.contract = if (eql(u8, how, "off")) .none else fuses(&x.cpu);
+    } else if (on and starts(u8, base, "fp-model=")) {
+        o.contract = if (eql(u8, base, "fp-model=strict")) .none else fuses(&x.cpu);
+    } else if (eql(u8, base, "jump-tables")) {
+        o.jump_tables = on;
     } else if (eql(u8, base, "omit-frame-pointer")) {
         o.omit_frame_pointer = on;
     } else if (eql(u8, base, "stack-protector")) {
@@ -963,6 +994,26 @@ fn read(job: *Job, x: *Flags, d: *aro.Driver, tc: *aro.Toolchain) !void {
     try generate(job, x, comp, &tree, source.path);
 }
 
+/// `#pragma STDC FP_CONTRACT OFF` or `#pragma clang fp contract(off)` somewhere: it holds for the whole
+/// file here, which is never wrong.
+fn forbidsContract(tree: *const aro.Tree) bool {
+    const ids = tree.tokens.items(.id);
+    for (ids, 0..) |id, t| {
+        if (id != .keyword_pragma) continue;
+        var found = false;
+        var last: []const u8 = "";
+        for (t + 1..@min(t + 12, ids.len)) |k| {
+            if (ids[k] == .nl or ids[k] == .eof) break;
+            const word = tree.tokSlice(@intCast(k));
+            if (eql(u8, last, "FP_CONTRACT") and !eql(u8, word, "ON")) return true;
+            if (eql(u8, word, "contract")) found = true;
+            if (found and eql(u8, word, "off")) return true;
+            last = word;
+        }
+    }
+    return false;
+}
+
 /// Whether the file was found in a directory of system headers.
 fn ofSystem(comp: *const aro.Compilation, path: []const u8) bool {
     for (comp.source_aliases.items) |*s| if (s.kind != .user and eql(u8, s.path, path)) return true;
@@ -998,6 +1049,7 @@ fn generate(job: *Job, x: *Flags, comp: *aro.Compilation, tree: *const aro.Tree,
         }
     }
     o.visibility = comp.langopts.default_symbol_visibility;
+    if (o.contract != .none and forbidsContract(tree)) o.contract = .none;
     switch (comp.langopts.standard) {
         .c89, .gnu89, .iso9899 => o.gnu_inline = true,
         else => {},
@@ -1033,6 +1085,9 @@ fn generate(job: *Job, x: *Flags, comp: *aro.Compilation, tree: *const aro.Tree,
             .x86_all = @import("x86_vectors.sig").ofCpu(&x.cpu, o.general_only),
             .lse = x.cpu.arch == .aarch64 and x.cpu.has(.aarch64, .lse),
             .o = o.*,
+            .packages = job.packages,
+            .archived = job.archived,
+            .key = packageKey(job.target, &x.cpu, o),
             .main_path = path,
             .directory = try directory(job, arena.allocator(), o),
             .version = job.version,
@@ -1088,6 +1143,22 @@ pub fn directory(job: *Job, arena: Allocator, o: *const Module.Options) error{Ou
     };
 }
 
+/// Functions may be mixed where this is the same: the machine, and what the code may count on.
+pub fn packageKey(target: *const std.Target, cpu: *const std.Target.Cpu, o: *const Module.Options) opt.lto.Key {
+    return keyOf(target, cpu, o.strict_align, !o.ubsan.on.empty(), o.hosted);
+}
+pub fn keyOf(target: *const std.Target, cpu: *const std.Target.Cpu, strict_align: bool, trap_undefined: bool, hosted: bool) opt.lto.Key {
+    var key: opt.lto.Key = undefined;
+    const facts = [_]u8{ @intFromBool(strict_align), @intFromBool(trap_undefined), @intFromBool(hosted) };
+    const parts = [_][]const u8{ @tagName(cpu.arch), std.mem.asBytes(&cpu.features.ints), @tagName(target.os.tag), @tagName(target.abi), @tagName(target.ofmt), &facts };
+    for (0..2) |k| {
+        var h: std.hash.XxHash64 = .init(k);
+        for (parts) |p| h.update(p);
+        std.mem.writeInt(u64, key[8 * k ..][0..8], h.final(), .little);
+    }
+    return key;
+}
+
 pub fn features(cpu: *const std.Target.Cpu) opt.select.Features {
     if (cpu.arch != .x86_64 and cpu.arch != .x86) return .{};
     return .{
@@ -1095,6 +1166,7 @@ pub fn features(cpu: *const std.Target.Cpu) opt.select.Features {
         .avx2 = cpu.has(.x86, .avx2),
         .fma = cpu.has(.x86, .fma),
         .sse41 = cpu.has(.x86, .sse4_1),
+        .sse42 = cpu.has(.x86, .sse4_2),
         .bmi2 = cpu.has(.x86, .bmi2),
         .popcnt = cpu.has(.x86, .popcnt),
         .lzcnt = cpu.has(.x86, .lzcnt),
@@ -1307,6 +1379,9 @@ fn testRefused(c: *Case, source: []const u8, extra: []const []const u8) ![]const
 
 /// The object or text made from `source`.
 fn testCompile(c: *Case, source: []const u8, language: Language, extra: []const []const u8) ![]const u8 {
+    return testCompileWith(c, source, language, extra, "");
+}
+fn testCompileWith(c: *Case, source: []const u8, language: Language, extra: []const []const u8, packages: []const u8) ![]const u8 {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const arena = c.arena.allocator();
@@ -1315,6 +1390,7 @@ fn testCompile(c: *Case, source: []const u8, language: Language, extra: []const 
     const in = try std.fmt.allocPrint(arena, ".sig-cache/tmp/{s}/{s}", .{ &tmp.sub_path, name });
     const out = try std.fmt.allocPrint(arena, ".sig-cache/tmp/{s}/out", .{&tmp.sub_path});
     var j = c.job(language, try std.mem.concat(arena, []const u8, &.{ &.{in}, extra, &.{ "-o", out } }));
+    j.packages = packages;
     compile(&j) catch |e| {
         for (j.messages.items) |m| std.debug.print("{s}:{d}:{d}: {t}: {s}\n", .{ m.path, m.line, m.column, m.kind, m.text });
         return e;
@@ -2656,6 +2732,182 @@ test "C to assembly" {
     try testing.expect(std.mem.find(u8, text, "other") != null);
 }
 
+const inline_source =
+    \\extern int out(int);
+    \\static int half(int x) { return x >> 1; }
+    \\static inline int step(int x) { return half(x) + 3; }
+    \\__attribute__((noinline)) static int apart(int x) { return x * 5; }
+    \\__attribute__((weak)) int other(int x) { return x + 9; }
+    \\int seen(int x) { return x + 7; }
+    \\static int named(int x) { return x - 1; }
+    \\int (*const address)(int) = named;
+    \\static int down(int n) { return n <= 0 ? 0 : out(n) + down(n - 1); }
+    \\static _Thread_local int mine;
+    \\static int thread(void) { return ++mine; }
+    \\int run(int x) { return step(x) + apart(x) + other(x) + seen(x) + named(x) + thread() + down(x); }
+    \\
+;
+test "C: small functions are copied to their callers" {
+    inline for (.{ "x86_64-linux-gnu", "aarch64-linux-gnu", "riscv64-linux-musl", "x86_64-windows-gnu", "aarch64-macos" }) |triple| {
+        var c: Case = try .init(triple);
+        defer c.deinit();
+        const _u = comptime if (std.mem.find(u8, triple, "macos") != null) "_" else "";
+        const text = try testCompile(&c, inline_source, .c, &.{ "-O2", "-S" });
+        // Nobody calls these any more, and nobody outside may.
+        inline for (.{ "half:", "step:", "thread:" }) |x| try testing.expect(std.mem.find(u8, text, "\n" ++ _u ++ x) == null);
+        inline for (.{ "apart:", "other:", "seen:", "named:", "run:" }) |x| try testing.expect(std.mem.find(u8, text, "\n" ++ _u ++ x) != null);
+        const plain = try testCompile(&c, inline_source, .c, &.{ "-O2", "-S", "-fno-inline" });
+        inline for (.{ "half:", "step:" }) |x| try testing.expect(std.mem.find(u8, plain, "\n" ++ _u ++ x) != null);
+        _ = try testCompile(&c, inline_source, .c, &.{ "-O2", "-c", "-fPIC" });
+    }
+}
+
+test "-flto: C and C++ copy from each other, and what is in an archive stays asked for" {
+    const packages = @import("packages.sig");
+    const c_file =
+        \\int step(int x) { return x * 7 + 3; }
+        \\
+    ;
+    const cc_file =
+        \\template <class T> static inline T twice(T x) { return x + x; }
+        \\extern "C" int leap(int x) { return twice(x) + 1; }
+        \\int over(int x) { return x ^ 0x55; }
+        \\
+    ;
+    const c_user =
+        \\int leap(int), step(int);
+        \\int run(int x) { return leap(x) + step(x); }
+        \\
+    ;
+    const cc_user =
+        \\extern "C" int step(int); int over(int);
+        \\extern "C" int run(int x) { return step(x) + over(x); }
+        \\
+    ;
+    inline for (.{ "x86_64-linux-gnu", "aarch64-linux-gnu", "x86_64-windows-gnu", "aarch64-macos", "wasm32-wasi-musl" }) |triple| {
+        var c: Case = try .init(triple);
+        defer c.deinit();
+        var list: std.ArrayList(u8) = .empty;
+        defer list.deinit(testing.allocator);
+        try packages.collect(testing.allocator, &list, try testCompile(&c, c_file, .c, &.{ "-O2", "-c", "-flto" }), c.target.ofmt);
+        try packages.collect(testing.allocator, &list, try testCompile(&c, cc_file, .cpp, &.{ "-O2", "-c", "-flto" }), c.target.ofmt);
+        inline for (.{ .{ c_user, .c }, .{ cc_user, .cpp } }) |user| {
+            const text = try testCompileWith(&c, user[0], user[1], &.{ "-O2", "-S", "-flto" }, list.items);
+            for ([_][]const u8{ "call\tstep", "call step", "call leap", "callq", "bl step", "bl leap", "bl _step", "bl _leap", "call _Z4overi", "bl _Z4overi" }) |x| if (std.mem.find(u8, text, x) != null) {
+                std.debug.print("{s}\n{s}: still in it: {s}\n", .{ text, triple, x });
+                return error.TestUnexpectedResult;
+            };
+        }
+    }
+}
+
+test "C and C++: a product and a sum of one expression become one step" {
+    const source =
+        \\double one(double a, double b, double c) { return a * b + c; }
+        \\
+    ;
+    const less =
+        \\double two(double a, double b, double c) { return c - a * b; }
+        \\
+    ;
+    const apart =
+        \\double three(double a, double b, double c) { double p = a * b; p += c; return p; }
+        \\
+    ;
+    const never = "#pragma STDC FP_CONTRACT OFF\n" ++ source;
+    inline for (.{ .c, .cpp }) |language| {
+        var c: Case = try .init("x86_64-linux-gnu");
+        defer c.deinit();
+        const known = c.target.cpu.arch.allFeaturesList();
+        try testing.expect(std.mem.find(u8, try testCompile(&c, source, language, &.{ "-O2", "-S" }), "vfmadd") == null);
+        c.target.cpu.features.addFeature(@backingInt(std.Target.x86.Feature.fma));
+        c.target.cpu.features.populateDependencies(known);
+        try testing.expect(std.mem.find(u8, try testCompile(&c, source, language, &.{ "-O2", "-S" }), "vfmadd213sd") != null);
+        try testing.expect(std.mem.find(u8, try testCompile(&c, less, language, &.{ "-O2", "-S" }), "vfnmadd213sd") != null);
+        _ = try testCompile(&c, less, language, &.{ "-O2", "-c" });
+        inline for (.{ .{ apart, "-O2" }, .{ source, "-ffp-contract=off" }, .{ never, "-O2" } }) |t| {
+            try testing.expect(std.mem.find(u8, try testCompile(&c, t[0], language, &.{ "-O2", "-S", t[1] }), "213sd") == null);
+        }
+    }
+}
+
+test "C: functions of other files are copied with -flto" {
+    const packages = @import("packages.sig");
+    const other =
+        \\extern int puts(const char *);
+        \\int counter;
+        \\static int hidden;
+        \\static int half(int x) { return x >> 1; }
+        \\int step(int x) { return half(x) + 3; }
+        \\int say(void) { return puts("hello from over there") + counter; }
+        \\int secret(void) { return ++hidden; }
+        \\__attribute__((noinline)) int apart(int x) { return x * 5; }
+        \\__attribute__((weak)) int loose(int x) { return x + 9; }
+        \\
+    ;
+    const user =
+        \\int step(int), say(void), secret(void), apart(int), loose(int);
+        \\int run(int x) { return step(x) + say() + secret() + apart(x) + loose(x); }
+        \\
+    ;
+    inline for (.{ "x86_64-linux-gnu", "aarch64-linux-gnu", "riscv64-linux-musl", "x86-linux-musl", "mips-linux-musl", "x86_64-windows-gnu", "aarch64-macos" }) |triple| {
+        var c: Case = try .init(triple);
+        defer c.deinit();
+        const object = try testCompile(&c, other, .c, &.{ "-O2", "-c", "-flto" });
+        var list: std.ArrayList(u8) = .empty;
+        defer list.deinit(testing.allocator);
+        try packages.collect(testing.allocator, &list, object, c.target.ofmt);
+        try testing.expect(list.items.len != 0);
+        const text = try testCompileWith(&c, user, .c, &.{ "-O2", "-S", "-flto=thin" }, list.items);
+        for ([_][]const u8{ "secret", "apart", "loose", "puts", "counter" }) |x| if (std.mem.find(u8, text, x) == null) {
+            std.debug.print("{s}\n{s}: not in it: {s}\n", .{ text, triple, x });
+            return error.TestUnexpectedResult;
+        };
+        for ([_][]const u8{ "step", "say", "half" }) |x| if (std.mem.find(u8, text, x) != null) {
+            std.debug.print("{s}\n{s}: still in it: {s}\n", .{ text, triple, x });
+            return error.TestUnexpectedResult;
+        };
+        // Two files that have the same function: nobody knows whose it will be.
+        try list.appendSlice(testing.allocator, try c.arena.allocator().dupe(u8, list.items));
+        const twice = try testCompileWith(&c, user, .c, &.{ "-O2", "-S", "-flto" }, list.items);
+        try testing.expect(std.mem.find(u8, twice, "step") != null);
+        // Another processor's are left alone.
+        const stranger = try c.arena.allocator().dupe(u8, list.items);
+        stranger[20] ^= 1;
+        std.mem.writeInt(u64, stranger[12..20], std.hash.XxHash64.hash(0, stranger[20..][0..std.mem.readInt(u32, stranger[8..12], .little)]), .little);
+        const apart = try testCompileWith(&c, user, .c, &.{ "-O2", "-S" }, stranger[0 .. stranger.len / 2]);
+        try testing.expect(std.mem.find(u8, apart, "step") != null and std.mem.find(u8, apart, "sig_lto") == null);
+        // And damaged ones are an error.
+        list.items[30] ^= 1;
+        try testing.expectError(error.Failed, testCompileWith(&c, user, .c, &.{ "-O2", "-S" }, list.items));
+    }
+}
+
+test "C for Visual C++: the functions it knows itself" {
+    const source =
+        \\long _InterlockedExchangeAdd(long volatile *, long);
+        \\void *_InterlockedCompareExchangePointer(void *volatile *, void *, void *);
+        \\unsigned char _BitScanReverse(unsigned long *, unsigned long);
+        \\unsigned char _interlockedbittestandset(long volatile *, long);
+        \\unsigned int _rotl(unsigned int, int);
+        \\void _ReadWriteBarrier(void);
+        \\long add(long volatile *p) { return _InterlockedExchangeAdd(p, 3) + _InterlockedIncrement(p) + _InterlockedOr(p, 8); }
+        \\void *swap(void *volatile *p, void *a, void *b) { return _InterlockedCompareExchangePointer(p, a, b); }
+        \\unsigned long high(unsigned long x) { unsigned long n; return _BitScanReverse(&n, x) ? n : 32; }
+        \\int lock(long volatile *p) { _ReadWriteBarrier(); return _interlockedbittestandset(p, 40); }
+        \\unsigned turn(unsigned x) { return _rotl(x, 5); }
+        \\
+    ;
+    for ([_][]const u8{ "x86_64-windows-msvc", "x86-windows-msvc", "aarch64-windows-msvc" }) |triple| {
+        errdefer std.debug.print("for {s}\n", .{triple});
+        var c: Case = try .init(triple);
+        defer c.deinit();
+        const text = try testCompile(&c, source, .c, &.{ "-O2", "-S" });
+        try testing.expect(std.mem.find(u8, text, "Interlocked") == null);
+        try testing.expect(std.mem.find(u8, text, "interlockedbit") == null and std.mem.find(u8, text, "BitScan") == null and std.mem.find(u8, text, "Barrier") == null);
+    }
+}
+
 test "big and little endian: constants, literals and bit-fields" {
     const source =
         \\long long wide = 0x0102030405060708;
@@ -2901,6 +3153,10 @@ test "C: headers of vectors that are not done say so, and no macro promises them
             if (std.mem.find(u8, m.text, x[2]) != null) break;
         } else return error.WrongMessage;
     }
+}
+
+test {
+    _ = @import("packages.sig");
 }
 
 test "errors have a place" {

@@ -34,6 +34,7 @@ const Zcu = @import("Zcu.sig");
 const Sema = @import("Sema.sig");
 const InternPool = @import("InternPool.sig");
 const Cache = std.Build.Cache;
+const Lto = @import("Compilation/Lto.sig");
 const c_codegen = @import("codegen/c.sig");
 const libtsan = @import("libs/libtsan.sig");
 const Zir = std.sig.Zir;
@@ -128,6 +129,15 @@ queued_jobs: QueuedJobs,
 /// These jobs are to invoke the Clang compiler to create an object file, which
 /// gets linked with the Compilation.
 c_object_work_queue: std.Deque(*CObject),
+/// `-flto` without LLVM: what C files may copy from each other.
+c_lto: union(enum) {
+    off,
+    /// Objects are only made to see what they have.
+    collecting,
+    packages: struct { bytes: []const u8, archived: []const u8, digest: [32]u8 },
+} = .off,
+/// The same between C and Sig; null: they copy nothing from each other.
+lto_parts: ?Lto = null,
 
 /// These jobs are to invoke the RC compiler to create a compiled resource file (.res), which
 /// gets linked with the Compilation.
@@ -1970,6 +1980,8 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
         // This is shared hasher state common to Sig source and all C source files.
         cache.hash.addBytes(build_options.version);
         cache.hash.addBytes(build_options.sig_version);
+        // Other code comes out of it. The usual case keeps its caches.
+        if (options.environ_map.get("SIG_OPT_OFF")) |text| cache.hash.addBytes(text);
         cache.hash.add(builtin.zig_backend);
         cache.hash.add(options.config.pic);
         cache.hash.add(options.config.pie);
@@ -4408,6 +4420,12 @@ fn performAllTheWork(
         comp.time_report.?.stats.real_ns_decls = ns;
     }
 
+    if (comp.zcu != null and !comp.config.use_llvm and !comp.config.incremental and comp.wantsCLto()) comp.lto_parts = .{};
+    defer if (comp.lto_parts) |*x| {
+        x.deinit(comp.gpa);
+        comp.lto_parts = null;
+    };
+
     var misc_group: Io.Group = .init;
     defer misc_group.cancel(io);
 
@@ -4417,6 +4435,7 @@ fn performAllTheWork(
     misc_group.concurrent(io, dispatchPrelinkWork, .{ comp, main_progress_node }) catch |err| switch (err) {
         error.ConcurrencyUnavailable => {
             // Do it immediately so that the link queue isn't blocked
+            if (comp.lto_parts) |*x| x.sig_ready.set(io);
             dispatchPrelinkWork(comp, main_progress_node);
         },
     };
@@ -4433,6 +4452,8 @@ fn performAllTheWork(
         defer if (comp.config.incremental) {
             zcu.generation += 1;
         };
+        // Whatever happens, C goes on.
+        defer if (comp.lto_parts) |*x| x.sig_ready.set(io);
         const active = zcu.acquire();
         defer active.release();
         try active.pt.update(main_progress_node, &decl_work_timer);
@@ -4459,6 +4480,7 @@ fn dispatchPrelinkWork(comp: *Compilation, main_progress_node: std.Progress.Node
     // TODO should this function be cancelable?
     const prev_cancel_prot = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(prev_cancel_prot);
+    defer if (comp.lto_parts) |*x| x.c_ready.set(io);
 
     var prelink_group: Io.Group = .init;
     defer prelink_group.cancel(io);
@@ -4631,6 +4653,16 @@ fn dispatchPrelinkWork(comp: *Compilation, main_progress_node: std.Progress.Node
             prelink_group.async(io, buildMingwCrtFile, .{ comp, tag, main_progress_node });
         }
     }
+
+    defer switch (comp.c_lto) {
+        .packages => |p| {
+            comp.gpa.free(p.bytes);
+            comp.gpa.free(p.archived);
+            comp.c_lto = .off;
+        },
+        else => {},
+    };
+    if (comp.wantsCLto()) comp.collectCLto(main_progress_node);
 
     while (comp.c_object_work_queue.popFront()) |c_object| {
         prelink_group.async(io, workerUpdateCObject, .{
@@ -5168,6 +5200,78 @@ pub fn translateC(
     };
 }
 
+/// Whether functions are copied from one C file to another, or between C and Sig. Not into a library
+/// that others link: what a program replaces there has to be replaced everywhere.
+fn wantsCLto(comp: *const Compilation) bool {
+    if (!have_cfront or comp.config.lto == .none or comp.config.c_frontend != .aro or comp.clang_preprocessor_mode != .no) return false;
+    if (comp.config.output_mode == .Obj or (comp.config.output_mode == .Lib and comp.config.link_mode == .static)) return false;
+    var files: usize = comp.c_object_work_queue.len;
+    if (files == 0) return false;
+    if (comp.zcu != null) files += 1;
+    for (comp.link_inputs) |input| files += @intFromBool(input == .object or input == .archive);
+    return files > 1;
+}
+
+/// Makes every C object once and keeps what its section `.sig_lto` has for the others. Objects and
+/// archives of the command line have it too.
+/// Without memory, or when an object is damaged, less is copied; nothing else changes.
+fn collectCLto(comp: *Compilation, prog_node: std.Progress.Node) void {
+    if (!have_cfront) unreachable;
+    const io = comp.io;
+    const gpa = comp.gpa;
+    comp.c_lto = .collecting;
+    {
+        var group: Io.Group = .init;
+        defer group.cancel(io);
+        for (0..comp.c_object_work_queue.len) |i| {
+            group.async(io, workerUpdateCObject, .{ comp, comp.c_object_work_queue.at(i), prog_node });
+        }
+        group.await(io) catch |err| switch (err) {
+            error.Canceled => unreachable, // see swapCancelProtection in dispatchPrelinkWork
+        };
+    }
+    comp.c_lto = .off;
+    var in: Lto.Inputs = .{ .gpa = gpa, .io = io, .format = comp.getTarget().ofmt, .names = .init(gpa) };
+    defer in.deinit();
+    comp.readLtoInputs(&in) catch {
+        // Half a list of names is none.
+        in.archived.clearRetainingCapacity();
+    };
+    if (comp.lto_parts) |*x| {
+        x.c = gpa.dupe(u8, in.bytes.items) catch "";
+        x.c_ready.set(io);
+        x.sig_ready.waitUncancelable(io);
+        in.bytes.appendSlice(gpa, x.sig) catch {};
+    }
+    if (in.bytes.items.len == 0 and in.archived.items.len == 0) return;
+    var h: std.crypto.hash.sha2.Sha256 = .init(.{});
+    h.update(std.mem.asBytes(&@as(u64, in.bytes.items.len)));
+    h.update(in.bytes.items);
+    h.update(in.archived.items);
+    var digest: [32]u8 = undefined;
+    h.final(&digest);
+    const bytes = in.bytes.toOwnedSlice(gpa) catch return;
+    const archived = in.archived.toOwnedSlice(gpa) catch return gpa.free(bytes);
+    comp.c_lto = .{ .packages = .{ .bytes = bytes, .archived = archived, .digest = digest } };
+}
+fn readLtoInputs(comp: *Compilation, in: *Lto.Inputs) Allocator.Error!void {
+    for (0..comp.c_object_work_queue.len) |i| switch (comp.c_object_work_queue.at(i).status) {
+        .success => |x| try in.object(x.object_path),
+        // The second time says the same again.
+        else => in.unsure = true,
+    };
+    // What Sig exports is not known yet, and comes before what is in archives. So does what is in shared
+    // libraries in front of them.
+    var closed = comp.zcu != null;
+    for (comp.link_inputs) |input| switch (input) {
+        .object => |x| try in.object(x.path),
+        .archive => |x| if (!closed) try in.archive(x.path),
+        .res => {},
+        else => closed = true,
+    };
+    try in.finish();
+}
+
 fn workerUpdateCObject(
     comp: *Compilation,
     c_object: *CObject,
@@ -5520,6 +5624,14 @@ fn compileWithoutClang(
         .args = try std.mem.concat(arena, []const u8, &.{ sanitizers.items, args }),
         .version = .{ @intCast(build_options.semver.major), @intCast(build_options.semver.minor), @intCast(build_options.semver.patch), 0 },
         .object = object,
+        .packages = switch (comp.c_lto) {
+            .packages => |p| p.bytes,
+            else => "",
+        },
+        .archived = switch (comp.c_lto) {
+            .packages => |p| p.archived,
+            else => "",
+        },
         .named = try comp.nameOfOutput(arena, c_object.src.src_path),
     };
     const failed = if (cfront.compile(&job)) |_| false else |err| switch (err) {
@@ -5619,6 +5731,10 @@ fn updateCObject(
     man.hash.addOptionalBytes(comp.emit_asm);
     man.hash.addOptionalBytes(comp.emit_llvm_ir);
     man.hash.addOptionalBytes(comp.emit_llvm_bc);
+    switch (comp.c_lto) {
+        .packages => |*p| man.hash.addBytes(&p.digest),
+        else => {},
+    }
 
     try cache_helpers.hashCSource(&man, c_object.src);
 
@@ -6039,6 +6155,7 @@ fn updateCObject(
         },
     };
 
+    if (comp.c_lto == .collecting) return;
     try comp.queuePrelinkTasks(&.{.{ .load_object = c_object.status.success.object_path }});
 }
 
