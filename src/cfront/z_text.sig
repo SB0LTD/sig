@@ -17,6 +17,7 @@ const Module = @import("Module.sig");
 const machine = @import("machine.sig");
 const x86_64 = @import("x86_64_text.sig");
 const more = @import("more_text.sig");
+const soft = @import("soft.sig");
 const Around = x86_64.Around;
 const Error = Module.Error;
 
@@ -493,15 +494,17 @@ pub fn callText(m: *Module, name: []const u8) Error![]const u8 {
 pub fn write(l: *Function, s: *ir.Scratch) Error!void {
     const m = l.m;
     const f = l.f;
+    try soft.run(l);
     if (m.arch == .s390x) {
         const conf: Z.cpu.Config = .{
             .saved_gp = machine.saved(m.arch).gp,
-            .saved_sse = machine.saved(m.arch).sse,
+            .saved_sse = if (m.o.soft) 0 else machine.saved(m.arch).sse,
             .distinct_ops = m.z.distinct_ops,
             .load_store_on_cond = m.z.load_store_on_cond,
             .miscellaneous_extensions_3 = m.z.miscellaneous_extensions_3,
             .frame = true,
             .varargs = l.va.on,
+            .floats = !m.o.soft,
             .probe = m.o.probe,
         };
         try Z.cpu.select(f, s, conf);

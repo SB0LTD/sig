@@ -267,7 +267,9 @@ pub fn checkGeneral(job: *Job, text: []const u8) Error!void {
         const raw = switch (job.target.cpu.arch) {
             .aarch64 => cut(u8, line, "\t.inst "),
             .riscv64, .riscv32, .loongarch64 => cut(u8, line, "\t.word "),
-            .mips, .mipsel, .mipsr6, .mipsr6el, .mips64, .mips64el, .mips64r6, .mips64r6el => cut(u8, line, "\t.long 0x"),
+            .mips, .mipsel, .mipsr6, .mipsr6el, .mips64, .mips64el, .mips64r6, .mips64r6el, .powerpc, .powerpc64, .powerpc64le, .sparc, .sparc64 => cut(u8, line, "\t.long 0x"),
+            // Each line is one instruction.
+            .s390x => cut(u8, line, "\t.short 0x"),
             else => null,
         };
         if (line.len < 2 or (line[1] == '.' and raw == null)) continue;
@@ -279,6 +281,15 @@ pub fn checkGeneral(job: *Job, text: []const u8) Error!void {
             // are the texts that a front end wrote.
             .riscv64, .riscv32, .loongarch64 => raw == null and ((line[1] == 'f' and !starts(u8, line, "\tfence")) or starts(u8, line, "\tmovgr2f") or starts(u8, line, "\tmovfr2") or starts(u8, line, "\tmovfcsr")),
             .mips, .mipsel, .mipsr6, .mipsr6el, .mips64, .mips64el, .mips64r6, .mips64r6el => if (raw) |w| mipsFloat(std.fmt.parseInt(u32, std.mem.trim(u8, w, " "), 16) catch 0) else numbered(line, "$f"),
+            .powerpc, .powerpc64, .powerpc64le => if (raw) |w|
+                ppcFloat(std.fmt.parseInt(u32, std.mem.trim(u8, w, " "), 16) catch 0)
+            else for ([_][]const u8{ "\tf", "\tlf", "\tstf", "\txs", "\txv", "\txx", "\tlxv", "\tstxv", "\tlxs", "\tstxs", "\tmtvsr", "\tmfvsr" }) |x| {
+                if (starts(u8, line, x)) break true;
+            } else false,
+            .sparc, .sparc64 => if (raw) |w| sparcFloat(std.fmt.parseInt(u32, std.mem.trim(u8, w, " "), 16) catch 0) else numbered(line, "%f"),
+            .s390x => if (raw) |w| zFloat(std.fmt.parseInt(u8, w[0..@min(2, w.len)], 16) catch 0) else numbered(line, "%f"),
+            // Its own instructions are words that say nothing one by one.
+            .m68k => starts(u8, line, "\tf"),
             else => if (raw) |w| vectorWord(std.fmt.parseInt(u32, std.mem.trim(u8, w, " "), 0) catch 0) else vectorRegister(line),
         };
         if (found) return job.fail("'{s}' needs a float or vector register, and the options allow only general ones: {s}", .{ name, std.mem.trim(u8, line, "\t ") });
@@ -292,6 +303,35 @@ fn vectorWord(w: u32) bool {
 fn mipsFloat(w: u32) bool {
     return switch (w >> 26) {
         0x11, 0x13, 0x31, 0x35, 0x39, 0x3d => true,
+        else => false,
+    };
+}
+/// Of PowerPC: the operations of floats and vectors, loads and stores of them, also with an index,
+/// and moves between the two kinds of registers.
+fn ppcFloat(w: u32) bool {
+    return switch (w >> 26) {
+        4, 48...55, 57, 59, 60, 61, 63 => true,
+        31 => switch ((w >> 1) & 0x3ff) {
+            51, 115, 179, 211, 243, 535, 567, 599, 631, 663, 695, 727, 759, 855, 887, 983 => true,
+            else => false,
+        },
+        else => false,
+    };
+}
+/// Of SPARC: jumps by the conditions of floats, operations of them, and their loads and stores.
+fn sparcFloat(w: u32) bool {
+    const op3 = (w >> 19) & 0x3f;
+    return switch (w >> 30) {
+        0 => (w >> 22) & 7 == 5 or (w >> 22) & 7 == 6,
+        2 => op3 == 0x34 or op3 == 0x35,
+        3 => (op3 >= 0x20 and op3 < 0x28) or (op3 >= 0x30 and op3 < 0x38),
+        else => false,
+    };
+}
+/// Of z/Architecture, by the first byte of an instruction.
+fn zFloat(first: u8) bool {
+    return switch (first) {
+        0x20...0x3f, 0x60, 0x67...0x70, 0x78...0x7f, 0xb3, 0xe7, 0xed => true,
         else => false,
     };
 }
