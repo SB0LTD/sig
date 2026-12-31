@@ -8,6 +8,7 @@ const log = std.log.scoped(.link);
 const codegen = @import("../codegen.sig");
 const aarch64 = @import("Elf2/aarch64.sig");
 const arm_attributes = @import("../codegen/arm/attributes.sig");
+const arm32 = @import("Elf2/arm.sig");
 const Archives = @import("Elf2/Archives.sig");
 const Libraries = @import("Elf2/Libraries.sig");
 const gnu_hash = @import("Elf2/gnu_hash.sig");
@@ -238,6 +239,10 @@ placed: std.array_hash_map.Auto(MappedFile.Node.Index, u64),
 placed_bss: ?u64,
 /// The input sections that are shorter than in their files.
 paddings: std.array_hash_map.Auto(MappedFile.Node.Index, riscv.Padding),
+/// ARM with the most significant byte first: what is in the code of the input sections.
+/// In an object: what is in our own functions, for which `arm_symbols` has a symbol each.
+arm_marks: std.array_hash_map.Auto(MappedFile.Node.Index, std.ArrayList(arm32.Mark)),
+arm_symbols: std.ArrayList(Symbol.LocalIndex),
 /// MIPS: `_gp`, if a linker script defines it.
 mips_gp: ?u64,
 /// MIPS: the first symbol of `.dynsym` that has a word in `shndx.mips_got`; all behind it have one too.
@@ -816,6 +821,13 @@ const Input = struct {
                 else => |e| return e,
             };
             if (padding) |p| p.copy(original, section.node.slice(&elf.mf)[0..@intCast(section.size)]);
+            if (elf.turnsArmCode() and shndx.flags(elf).EXECINSTR) {
+                const marks = elf.arm_marks.getPtr(section.node) orelse return diags.fail(
+                    "the object \"{f}{f}\" does not say which bytes of its section {q} are instructions ($a, $t and $d)",
+                    .{ input.path.fmtEscapeString(), fmtMemberString(input.member), section.sectionName(elf) },
+                );
+                arm32.turn(section.node.slice(&elf.mf)[0..@intCast(section.size)], marks.items);
+            }
             if (elf.foldsIdentical() and shndx.flags(elf).EXECINSTR) {
                 const code = section.node.slice(&elf.mf)[0..@intCast(section.size)];
                 for (&section.hash, 0..) |*hash, seed| hash.* = std.hash.Wyhash.hash(seed, code);
@@ -3229,7 +3241,7 @@ const Reloc = struct {
                         };
                         break :address if (jumps) (code - arm_plt_way_in) | 1 else code;
                     } else reloc_target.value(elf);
-                    try link.arm.apply(kind, dest_slice, goes_to +% reloc_addend.unsigned, dest_vaddr, goes_to == 0);
+                    try link.arm.apply(kind, dest_slice, goes_to +% reloc_addend.unsigned, dest_vaddr, goes_to == 0, elf.targetEndian());
                     return null;
                 }
                 if (s.toMips()) |kind| {
@@ -7506,6 +7518,8 @@ fn create(
         .script_symbols = .empty,
         .placed = .empty,
         .paddings = .empty,
+        .arm_marks = .empty,
+        .arm_symbols = .empty,
         .placed_bss = null,
         .mips_gp = null,
         .mips_first_symbol = 0,
@@ -7626,6 +7640,9 @@ pub fn deinit(elf: *Elf) void {
     elf.placed.deinit(gpa);
     for (elf.paddings.values()) |*padding| padding.deinit(gpa);
     elf.paddings.deinit(gpa);
+    for (elf.arm_marks.values()) |*marks| marks.deinit(gpa);
+    elf.arm_marks.deinit(gpa);
+    elf.arm_symbols.deinit(gpa);
     elf.raw_reloc_types.deinit(gpa);
     elf.section_symbols.deinit(gpa);
     gpa.free(elf.symbol_numbers);
@@ -8183,7 +8200,8 @@ fn initHeaders(
                 .SPARC => .{ .int = if (sparcPlus(comp)) 0x100 else 0 },
                 .X86_64, .@"386", .S390 => .{ .int = 0 },
                 // Version 5 of the EABI, and how floats are passed.
-                .ARM => .{ .int = @as(u32, 0x0500_0000) | @as(u32, if (comp.getTarget().abi.float() == .soft) 0x200 else 0x400) },
+                .ARM => .{ .int = @as(u32, 0x0500_0000) | @as(u32, if (comp.getTarget().abi.float() == .soft) 0x200 else 0x400) |
+                    @as(u32, if (comp.getTarget().cpu.arch.endian() == .big and @"type" != .REL) arm32.be8 else 0) },
                 .MIPS => .{ .int = link.mips.flags(comp.getTarget(), comp.config.pic or @"type" == .DYN) },
                 // sBPFv3 reference objects carry e_flags == 0x3 (FEAT-001 PC3).
                 .BPF => .{ .int = link.bpf.flags(comp.getTarget()) },
@@ -8894,7 +8912,7 @@ fn initHeaders(
                         0xe5be_f008, // ldr pc, [lr, #8]!
                         0, // .word .got.plt - .
                     }, 0..) |word, k| {
-                        std.mem.writeInt(u32, plt_ni.slice(&elf.mf)[4 * k ..][0..4], word, .little);
+                        std.mem.writeInt(u32, plt_ni.slice(&elf.mf)[4 * k ..][0..4], word, .little); // also in a big-endian program
                     }
                     elf.plt_first_reloc = @fromBackingInt(@intCast(elf.relocs.items.len));
                     try elf.ensureUnusedRelocCapacity(plt_ni, 1);
@@ -9888,6 +9906,50 @@ fn baseLoadableSegmentVAddr(elf: *const Elf) u64 {
     };
 }
 
+/// Whether the instructions of objects have another order of bytes than those of the output.
+fn turnsArmCode(elf: *const Elf) bool {
+    return elf.ehdrMachine() == .ARM and elf.targetEndian() == .big and elf.ehdrType() != .REL;
+}
+/// Whether our own functions have the most significant byte of an instruction first. They have to
+/// say what they consist of then: `clearArmMarks`, `addArmMark`.
+pub fn isBigArmObject(elf: *const Elf) bool {
+    return elf.ehdrMachine() == .ARM and elf.targetEndian() == .big and elf.ehdrType() == .REL;
+}
+pub fn clearArmMarks(elf: *Elf, atom: link.File.AtomId) void {
+    if (elf.arm_marks.getPtr(Node.fromAtom(atom))) |marks| marks.clearRetainingCapacity();
+}
+pub fn addArmMark(elf: *Elf, atom: link.File.AtomId, at: u64, kind: arm32.Kind) std.mem.Allocator.Error!void {
+    const gpa = elf.base.comp.gpa;
+    const marks = try elf.arm_marks.getOrPut(gpa, Node.fromAtom(atom));
+    if (!marks.found_existing) marks.value_ptr.* = .empty;
+    try marks.value_ptr.append(gpa, .{ .at = at, .kind = kind });
+}
+/// The symbols of `arm_marks`. Their values are not known yet: `finishArmMarks`.
+fn addArmMarks(elf: *Elf) Error!void {
+    if (!elf.isBigArmObject()) return;
+    if (elf.arm_symbols.items.len != 0) return elf.base.comp.link_diags.fail("objects for big-endian ARM are not supported with incremental compilation", .{});
+    for (elf.arm_marks.keys(), elf.arm_marks.values()) |node, marks| for (marks.items) |x| {
+        const symbol = try elf.addLocalSymbol(.{
+            .node = .none,
+            .name = x.kind.symbol(),
+            .value = 0,
+            .size = 0,
+            .type = .NOTYPE,
+            .shndx = elf.getNodeShndx(node),
+        });
+        try elf.arm_symbols.append(elf.base.comp.gpa, symbol);
+    };
+}
+fn finishArmMarks(elf: *Elf) void {
+    if (!elf.isBigArmObject()) return;
+    var n: usize = 0;
+    for (elf.arm_marks.keys(), elf.arm_marks.values()) |node, marks| for (marks.items) |x| {
+        switch (elf.symPtr(elf.arm_symbols.items[n].index())) {
+            inline else => |sym| elf.targetStore(&sym.value, @intCast(elf.getNodeVAddr(node) + x.at)),
+        }
+        n += 1;
+    };
+}
 /// The address of a Thumb function has its lowest bit set.
 fn thumbBit(elf: *const Elf, symbol: Symbol.Id) u1 {
     if (elf.ehdrMachine() != .ARM or !elf.base.comp.getTarget().cpu.arch.isThumb()) return 0;
@@ -11994,6 +12056,17 @@ fn loadObject(
                     defer symbol_trace.end();
                     symbol_trace.addText(name);
 
+                    if (elf.turnsArmCode() and input_symbol.info.bind == .LOCAL) if (arm32.mark(name)) |kind| {
+                        switch (sections[input_shndx].placement) {
+                            .progbits => |isi| {
+                                const marks = try elf.arm_marks.getOrPut(gpa, isi.ptr(elf).node);
+                                if (!marks.found_existing) marks.value_ptr.* = .empty;
+                                try marks.value_ptr.append(gpa, .{ .at = input_symbol.value, .kind = kind });
+                            },
+                            else => {},
+                        }
+                    };
+
                     const sym_type: std.elf.STT = switch (input_symbol.info.type) {
                         .NOTYPE, .OBJECT, .FUNC, .TLS => |t| t,
                         .SECTION => switch (input_symbol.shndx) {
@@ -12373,7 +12446,7 @@ fn loadObject(
                                 const known = if (elf.ehdrMachine() == .BPF)
                                     link.bpf.implicitAddend(@fromBackingInt(number), loc_bytes, at, target_endian)
                                 else if (elf.ehdrMachine() == .ARM)
-                                    link.arm.implicitAddend(@fromBackingInt(number), loc_bytes, at)
+                                    link.arm.implicitAddend(@fromBackingInt(number), loc_bytes, at, target_endian)
                                 else
                                     implicitAddend386(@fromBackingInt(number), loc_bytes, at);
                                 break :implicit known orelse
@@ -16347,10 +16420,7 @@ fn fillInitPadding(elf: *Elf) void {
         .S390 => &.{ 0x07, 0x07 },
         .@"68K" => &.{ 0x4e, 0x71 },
         .RISCV => &.{ 0x01, 0x00 }, // pieces only have an odd size with compressed instructions
-        .ARM => if (!elf.base.comp.getTarget().cpu.arch.isThumb()) &.{} else switch (elf.targetEndian()) {
-            .little => &.{ 0x00, 0xbf },
-            .big => &.{ 0xbf, 0x00 },
-        },
+        .ARM => if (!elf.base.comp.getTarget().cpu.arch.isThumb()) &.{} else &.{ 0x00, 0xbf },
         // All instructions have 4 bytes, and so do the pieces.
         else => &.{},
     };
@@ -18253,6 +18323,7 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
     }
 
     try elf.addDescriptors();
+    try elf.addArmMarks();
     try elf.prepareUnwindTable();
     try elf.prepareDynamic();
     try elf.updateSegmentLoadAddresses();
@@ -18285,6 +18356,7 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
 
     try elf.finishDescriptors();
     try elf.finishIslands();
+    elf.finishArmMarks();
     const overflowed_reloc_count = elf.overflowed_reloc_count + elf.dwarf.overflowed_reloc_count;
     if (overflowed_reloc_count > 0) diags.addError("failed to apply {d} relocations: overflow", .{
         overflowed_reloc_count,
@@ -21637,13 +21709,13 @@ fn writeArmPltEntry(elf: *Elf, index: u32) void {
     std.mem.writeInt(u32, entry[4..8], 0xe59f_c004, .little); // ldr ip, [pc, #4]
     std.mem.writeInt(u32, entry[8..12], 0xe08f_c00c, .little); // add ip, pc, ip
     std.mem.writeInt(u32, entry[12..16], 0xe59c_f000, .little); // ldr pc, [ip]
-    std.mem.writeInt(u32, entry[16..20], @truncate(slot_addr -% (plt_addr + entry_offset + 16)), .little);
+    std.mem.writeInt(u32, entry[16..20], @truncate(slot_addr -% (plt_addr + entry_offset + 16)), elf.targetEndian());
     // Until the function is resolved, its slot leads to the first entry.
     std.mem.writeInt(
         u32,
         elf.shndx.got_plt.node(elf).slice(&elf.mf)[slot_offset..][0..4],
         @truncate(plt_addr),
-        .little,
+        elf.targetEndian(),
     );
 }
 /// Whether the relocations in the output end up in the form `Rel`, see `finishRel`. For MIPS that
@@ -22032,7 +22104,7 @@ fn finishRel(elf: *Elf) void {
                     switch (@"type") {
                         .@"8", .PC8 => place[0] = @truncate(addend),
                         .@"16", .PC16 => std.mem.writeInt(u16, place[0..2], @truncate(addend), .little),
-                        else => std.mem.writeInt(u32, place[0..4], addend, .little),
+                        else => std.mem.writeInt(u32, place[0..4], addend, elf.targetEndian()),
                     }
                 },
             }
@@ -22076,7 +22148,7 @@ fn finishMipsInfo(elf: *Elf) void {
 /// link moves functions after the tables are sorted, so there are none then.
 fn armUnwinds(comp: *const Compilation) bool {
     const arch = comp.getTarget().cpu.arch;
-    if (!arch.isArm() or arch.endian() == .big or comp.config.incremental) return false;
+    if (!arch.isArm() or comp.config.incremental) return false;
     return comp.config.any_unwind_tables or comp.config.link_libunwind or comp.config.link_libcpp;
 }
 /// ARM: the unwinder searches `.ARM.exidx` by halves, and finds it through a segment. It is called
@@ -22088,7 +22160,7 @@ fn finishArmUnwind(elf: *Elf) Error!void {
     const size = elf.targetLoad(&shdr.size) / 8 * 8;
     if (size == 0) return;
     const addr = elf.targetLoad(&shdr.addr);
-    try @import("Elf/arm.sig").sortUnwindTable(elf.base.comp.gpa, shndx.node(elf).slice(&elf.mf)[0..size], addr);
+    try @import("Elf/arm.sig").sortUnwindTable(elf.base.comp.gpa, shndx.node(elf).slice(&elf.mf)[0..size], addr, elf.targetEndian());
     elf.targetStore(&shdr.size, size);
     elf.targetStore(&shdr.type, std.elf.SHT.ARM_EXIDX);
     elf.targetStore(&shdr.link, @backingInt(Section.Index.text));
@@ -23018,6 +23090,7 @@ fn allocNobitsSpace(
 }
 
 test {
+    _ = arm32;
     _ = Archives;
     _ = Libraries;
     _ = Options;

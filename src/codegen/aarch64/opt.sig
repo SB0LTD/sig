@@ -314,7 +314,12 @@ pub const Abi = struct {
             .stack_slot => |s| {
                 // A number is at the end of its eight bytes, a structure at the start.
                 const size = b.tySize(ty);
-                const before: u32 = if (b.f.big and size < 8 and !isAggregate(b, ty)) @intCast(8 - size) else 0;
+                const before: u32 = if (b.f.big and size < 8 and !isAggregate(b, ty)) @intCast(8 - @max(4, size)) else 0;
+                if (b.f.big and size < 4 and !isAggregate(b, ty)) {
+                    // Extended to four bytes.
+                    try r.pieces.add(ir.Loc.stack(@intCast(s.offset + before)), 0, .i32);
+                    return r;
+                }
                 r.pieces = try b.onStack(ty, @intCast(s.offset + before));
                 r.pieces.left = b.f.big and isAggregate(b, ty);
             },

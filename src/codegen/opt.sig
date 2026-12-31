@@ -638,7 +638,7 @@ pub const Inliner = struct {
             .x86_64 => X86.summarize(pt, func_index, air, liveness, x),
             .aarch64, .aarch64be => Arm.summarize(pt, func_index, air, liveness, x),
             .riscv32, .riscv64 => Riscv.summarize(pt, func_index, air, liveness, x),
-            .arm, .thumb => Arm32.summarize(pt, func_index, air, liveness, x),
+            .arm, .armeb, .thumb, .thumbeb => Arm32.summarize(pt, func_index, air, liveness, x),
             .x86 => X86_32.summarize(pt, func_index, air, liveness, x),
             .bpfel, .bpfeb => Bpf.summarize(pt, func_index, air, liveness, x),
             .loongarch64 => Loong.summarize(pt, func_index, air, liveness, x),
@@ -1785,10 +1785,10 @@ pub const Build = struct {
         return some;
     }
     /// Whether piece `k` is an f16 at the lower end of its register, which is not the end that memory
-    /// starts with. ARM64 with the most significant byte first.
+    /// starts with. ARM and ARM64 with the most significant byte first.
     fn isHalf(b: *Build, ty: Type, ps: *const Pieces, k: usize) bool {
         const p = &ps.p[k];
-        if (!b.f.big or b.cg.arch != .aarch64 or p.ty != .f32 or @as(ir.Loc, @bitCast(p.loc)).kind != .sse) return false;
+        if (!b.f.big or (b.cg.arch != .aarch64 and b.cg.arch != .arm) or p.ty != .f32 or @as(ir.Loc, @bitCast(p.loc)).kind != .sse) return false;
         const to: u64 = if (k + 1 < ps.n) ps.p[k + 1].off else b.tySize(ty);
         return to - p.off == 2;
     }
@@ -1817,7 +1817,8 @@ pub const Build = struct {
                         o.* = try b.imm(.shl, w, try b.resize(v, t, false, w), w.bits() - t.bits());
                         continue;
                     }
-                    if (extend and fl.n == 1 and (t == .i8 or t == .i16)) o.* = try b.resize(v, t, b.num(ty).signed, .i32);
+                    // A structure of one part is no number.
+                    if (extend and !ps.left and fl.n == 1 and (t == .i8 or t == .i16)) o.* = try b.resize(v, t, b.num(ty).signed, .i32);
                     // Every value has one type there, the caller's and the function's the same.
                     if (b.cg.arch == .wasm and !t.isSse() and t.size() < ps.p[k].ty.size()) {
                         o.* = try b.resize(v, t, fl.n == 1 and b.num(ty).signed, ps.p[k].ty);
