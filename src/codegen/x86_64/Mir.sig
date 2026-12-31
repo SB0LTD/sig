@@ -1744,9 +1744,9 @@ pub const Inst = struct {
             assert(@sizeOf(Data) == 8);
         }
         const Mnemonic = @import("Encoding.sig").Mnemonic;
-        if (@typeInfo(Mnemonic).@"enum".field_names.len != 978 or
+        if (@typeInfo(Mnemonic).@"enum".field_names.len != 990 or
             @typeInfo(Fixes).@"enum".field_names.len != 231 or
-            @typeInfo(Tag).@"enum".field_names.len != 251)
+            @typeInfo(Tag).@"enum".field_names.len != 254)
         {
             const cond_src = (struct {
                 fn src() std.lang.SourceLocation {

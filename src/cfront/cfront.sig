@@ -1029,11 +1029,11 @@ fn generate(job: *Job, x: *Flags, comp: *aro.Compilation, tree: *const aro.Tree,
 
 /// Functions may be mixed where this is the same: the machine, and what the code may count on.
 pub fn packageKey(target: *const std.Target, cpu: *const std.Target.Cpu, o: *const Module.Options) opt.lto.Key {
-    return keyOf(target, cpu, o.strict_align, o.trap_undefined, o.hosted);
+    return keyOf(target, cpu, o.strict_align, o.trap_overflow, o.hosted);
 }
-pub fn keyOf(target: *const std.Target, cpu: *const std.Target.Cpu, strict_align: bool, trap_undefined: bool, hosted: bool) opt.lto.Key {
+pub fn keyOf(target: *const std.Target, cpu: *const std.Target.Cpu, strict_align: bool, trap_overflow: bool, hosted: bool) opt.lto.Key {
     var key: opt.lto.Key = undefined;
-    const facts = [_]u8{ @intFromBool(strict_align), @intFromBool(trap_undefined), @intFromBool(hosted) };
+    const facts = [_]u8{ @intFromBool(strict_align), @intFromBool(trap_overflow), @intFromBool(hosted) };
     const parts = [_][]const u8{ @tagName(cpu.arch), std.mem.asBytes(&cpu.features.ints), @tagName(target.os.tag), @tagName(target.abi), @tagName(target.ofmt), &facts };
     for (0..2) |k| {
         var h: std.hash.XxHash64 = .init(k);
