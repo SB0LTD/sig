@@ -167,6 +167,8 @@ pub const Bpf = struct {
 };
 /// What a PowerPC processor has; see `opt.ppc64.Config`.
 pub const Ppc = struct {
+    /// Functions have descriptions, in `.opd`.
+    elfv1: bool = false,
     fsqrt: bool = false,
     fprnd: bool = false,
     fpcvt: bool = false,

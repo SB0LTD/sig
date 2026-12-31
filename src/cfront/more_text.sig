@@ -588,6 +588,7 @@ pub fn write(l: *Function, s: *ir.Scratch) Error!void {
                 .part = x.part,
                 .ldbrx = x.ldbrx,
                 .p9 = x.p9,
+                .elfv1 = x.elfv1,
                 .frame = true,
                 .probe = m.o.probe,
             };
@@ -618,7 +619,7 @@ fn body(comptime A: type, l: *Function, s: *ir.Scratch, conf: A.cpu.Config, r0: 
     m.number += 1;
     var t: Text(A) = .{ .l = l, .m = m, .number = m.number, .table = table };
     try A.cpu.run(f, s, conf, &r, &t);
-    if (A == Ppc and m.arch.is64() and t.wantsTable()) {
+    if (A == Ppc and m.arch.is64() and !x.described and t.wantsTable()) {
         // Callers with the same table of contents come in behind these two.
         try m.print("\taddis 2, 12, .TOC.-{s}@ha\n\taddi 2, 2, .TOC.-{s}@l\n\t.localentry {s}, 8\n", .{ x.name, x.name, x.name });
     }

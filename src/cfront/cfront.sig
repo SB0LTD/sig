@@ -133,8 +133,7 @@ fn missing(target: *const std.Target) ?[]const u8 {
             if (!cpu.has(.powerpc, .fpu)) return "a processor without floats";
             if (cpu.arch != .powerpc) {
                 if (target.ptrBitWidth() != 64) return "pointers of 32 bits on a processor of 64";
-                const c = target.cCallingConvention() orelse return "this system";
-                if (c != .powerpc64_elf_v2) return "the ELFv1 ABI (function descriptors)";
+                if (target.cCallingConvention() == null) return "this system";
             }
         },
         .s390x, .sparc64 => {
@@ -229,7 +228,7 @@ pub fn abiOf(target: *const std.Target) opt.cabi.Abi {
         .mips, .mipsel, .mipsr6, .mipsr6el => .o32,
         .mips64, .mips64el, .mips64r6, .mips64r6el => .n64,
         .powerpc => .ppc32,
-        .powerpc64, .powerpc64le => .elfv2,
+        .powerpc64, .powerpc64le => if (isElfv1(target)) .elfv1 else .elfv2,
         .s390x => .s390x,
         .sparc64 => .sparcv9,
         .sparc => .sparcv8,
@@ -291,11 +290,13 @@ pub fn mips(cpu: *const std.Target.Cpu) Module.Mips {
     if (cpu.arch.isMipsR6() or cpu.hasAny(.mips, &.{ .mips32r6, .mips64r6 })) return .{ .release = 6, .nan2008 = true };
     return .{ .release = if (cpu.hasAny(.mips, &.{ .mips32r2, .mips64r2 })) 2 else 1, .nan2008 = cpu.has(.mips, .nan2008) };
 }
-pub fn ppc(cpu: *const std.Target.Cpu) Module.Ppc {
+pub const isElfv1 = @import("../target.sig").isElfv1;
+pub fn ppc(target: *const std.Target, cpu: *const std.Target.Cpu) Module.Ppc {
     if (!cpu.arch.isPowerpc()) return .{};
     const wide = cpu.arch != .powerpc;
     const v206 = cpu.has(.powerpc, .isa_v206_instructions);
     return .{
+        .elfv1 = isElfv1(target),
         .fsqrt = cpu.has(.powerpc, .fsqrt),
         .fprnd = cpu.has(.powerpc, .fprnd),
         .fpcvt = cpu.has(.powerpc, .fpcvt),
@@ -430,6 +431,9 @@ pub const Flags = struct {
     /// Show what would be done.
     dry: bool = false,
     short_wchar: bool = false,
+    /// PowerPC: `long double` is one of IEEE's when it has 128 bits, and how many it has. 0: as the system has it.
+    ieee_long_double: bool = false,
+    long_double: u8 = 0,
     /// Lines in front of the source, behind the macros of the target; and those for the assembler.
     text: std.ArrayList(u8) = .empty,
     asm_text: std.ArrayList(u8) = .empty,
@@ -562,6 +566,17 @@ fn flags(job: *Job, x: *Flags) Error!void {
         }
         if (cut(u8, if (eql(u8, arg, "--param") and i + 1 < args.len) args[i + 1] else cut(u8, arg, "--param=") orelse "", "ssp-buffer-size=")) |n| {
             x.o.protector_buffer = std.fmt.parseInt(u32, n, 10) catch return job.fail("'{s}' is no size for --param ssp-buffer-size", .{n});
+        }
+        if (cut(u8, arg, "-mlong-double-")) |bits| {
+            const n = std.fmt.parseInt(u8, bits, 10) catch return job.fail("'{s}' is not supported", .{arg});
+            const ppc_bits = job.target.cpu.arch.isPowerpc() and (n == 64 or n == 128);
+            if (!ppc_bits and job.target.cTypeBitSize(.longdouble) != n) return job.fail("'{s}' is not supported", .{arg});
+            x.long_double = if (ppc_bits) n else 0;
+            continue;
+        }
+        if (job.target.cpu.arch.isPowerpc() and any(arg, &.{ "-mabi=ieeelongdouble", "-mabi=ibmlongdouble" })) {
+            x.ieee_long_double = arg[7] == 'e';
+            continue;
         }
         // That is this target's convention anyway.
         if (eql(u8, arg, "-msoft-float") and job.target.abi.float() == .soft) continue;
@@ -1469,6 +1484,7 @@ test "C to an object, for every format" {
         .{ "powerpc-linux-musl", "\x7fELF\x01\x02" },
         .{ "powerpc64-linux-musl", "\x7fELF\x02\x02" },
         .{ "powerpc64le-linux-musl", "\x7fELF\x02\x01" },
+        .{ "powerpc64-linux-gnu", "\x7fELF\x02\x02" },
         .{ "s390x-linux-musl", "\x7fELF\x02\x02" },
         .{ "sparc64-linux-gnu", "\x7fELF\x02\x02" },
         .{ "sparc-linux-gnu", "\x7fELF\x01\x02" },

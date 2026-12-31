@@ -587,8 +587,8 @@ fn whole(job: *Job, x: *cfront.Flags) Error!void {
         .assembly_with_cpp => "assembly with a preprocessor",
         else => "C++",
     }});
-    // The names of functions in C++ say which `long double` they have, and the front end knows one only.
-    if ((job.language == .cpp or job.language == .objcpp) and target.arch.isPpc() and target.longDoubleBits() == 128) return job.fail("C++ is not supported for this target: 'long double' of 128 bits on PowerPC", .{});
+    if (x.long_double != 0) target.long_double = x.long_double;
+    target.ieee_long_double = x.ieee_long_double;
     if (x.short_wchar) target.short_wchar = true;
     target.locks = hasLocks(&x.cpu);
     var arena: std.heap.ArenaAllocator = .init(job.gpa);
@@ -849,7 +849,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
         .riscv = cfront.riscv(&x.cpu),
         .loong = cfront.loong(&x.cpu),
         .mips = cfront.mips(&x.cpu),
-        .ppc = cfront.ppc(&x.cpu),
+        .ppc = cfront.ppc(t, &x.cpu),
         .z = cfront.z(&x.cpu),
         .sparc = cfront.sparc(&x.cpu),
         .m68k = cfront.m68k(&x.cpu),
@@ -1661,7 +1661,7 @@ test "the generic functions of C" {
     , "x86_64-linux-musl", &.{ "-c", "-isystem", "lib/include", "-isystem", include ++ "x86_64-linux-musl", "-isystem", include ++ "generic-musl" });
 }
 
-test "C for PowerPC with the GNU library: declarations with long double, but no arithmetic" {
+test "C for PowerPC with the GNU library: long double" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1669,12 +1669,10 @@ test "C for PowerPC with the GNU library: declarations with long double, but no 
     // Two of `double`: 0.1L is not the first of them alone.
     try expectParts(try testTextAs(a, .c, "long double tenth = 0.1L; int digits = __LDBL_MANT_DIG__;\n", "powerpc-linux-gnu", &.{ "-S", "-O2" }), &.{ "tenth:", "0x3fb999999999999a", "0xbc5999999999999a" });
     try expectParts(try testTextAs(a, .c, head ++ "int f(struct all *p) { return p->n + sizeof(*p); }\n", "powerpc-linux-gnu", &.{ "-S", "-O2" }), &.{"f:"});
-    std.debug.print("one error is expected here: ", .{});
-    // There the address of a function is that of a description, which neither the code nor the linker has.
-    try std.testing.expectError(error.Failed, testTextAs(a, .c, "int f(void) { return 1; }\n", "powerpc64-linux-gnu", &.{ "-S", "-O2" }));
+    // There the address of a function is that of a description.
+    try expectParts(try testTextAs(a, .c, "int f(void) { return 1; }\nint (*g)(void) = f;\nint h(void) { return g(); }\n", "powerpc64-linux-gnu", &.{ "-S", "-O2" }), &.{ ".section .opd,\"aw\"", "f:\n\t.quad .Lfunc_begin", ", .TOC.@tocbase, 0\n\t.previous\n.Lfunc_begin", "ld 2, 40(1)" });
     try expectParts(try testTextAs(a, .c, head ++ "int f(struct all *p) { return p->n + sizeof(*p); }\n", "powerpc64le-linux-gnu", &.{ "-S", "-O2" }), &.{"f:"});
-    std.debug.print("one error is expected here: ", .{});
-    try std.testing.expectError(error.Failed, testTextAs(a, .c, head ++ "double f(double x) { return sinl(x); }\n", "powerpc64le-linux-gnu", &.{ "-S", "-O2" }));
+    try expectParts(try testTextAs(a, .c, head ++ "double f(double x) { return sinl(x); }\n", "powerpc64le-linux-gnu", &.{ "-S", "-O2" }), &.{"bl sinl"});
 }
 
 test "more room for everything" {
@@ -2066,11 +2064,16 @@ test "C++ of 32 bits and more as objects" {
     }
 }
 
-test "C++ that is not supported" {
+test "C++ for PowerPC with the GNU library: both kinds of long double" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    std.debug.print("one error is expected here: ", .{});
-    try std.testing.expectError(error.Failed, testText(arena.allocator(), "int a;\n", "powerpc64le-linux-gnu", &.{"-S"}));
+    const a = arena.allocator();
+    const source = "extern \"C\" long double sinl(long double);\nlong double f(long double x) { return __builtin_sinl(x) * x; }\nint g(long double x) { return __builtin_printf(\"%Lg\", x); }\n";
+    for ([_][]const u8{ "powerpc64le-linux-gnu", "powerpc64-linux-gnu" }) |triple| {
+        try expectParts(try testText(a, source, triple, &.{ "-S", "-O2" }), &.{ "_Z1fg:", "bl __gcc_qmul", "bl sinl", "bl printf" });
+        try expectParts(try testText(a, source, triple, &.{ "-S", "-O2", "-mabi=ieeelongdouble" }), &.{ "_Z1fu9__ieee128:", "bl __mulkf3", "bl __sinieee128", "bl __printfieee128" });
+        try expectParts(try testText(a, source, triple, &.{ "-S", "-O2", "-mlong-double-64" }), &.{ "_Z1fe:", "fmul", "bl sinl", "bl printf" });
+    }
 }
 
 const visual_targets = [_][]const u8{ "x86_64-windows-msvc", "aarch64-windows-msvc", "x86-windows-msvc" };

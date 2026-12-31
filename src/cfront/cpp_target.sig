@@ -44,6 +44,7 @@ pub fn of(t: *const std.Target) ?Target {
     // Without a unit for floats x86 has no such type: 0 is then the usual one.
     const long_double = t.cTypeBitSize(.longdouble) orelse 0;
     var r: Target = .{ .arch = arch, .libc = if (t.abi.isMusl()) .musl else .gnu, .long_double = @intCast(long_double) };
+    r.elfv1 = @import("cfront.sig").isElfv1(t);
     switch (t.os.tag) {
         .windows, .uefi => {
             if (t.ofmt != .coff) return null;
