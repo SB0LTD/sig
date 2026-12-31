@@ -1,0 +1,25 @@
+# Puts a compiler that compilers.yml built into the checkout, where it finds this checkout's `lib` and
+# `tools/sig_build`, and sets SIG for the steps that follow.
+name: use-compiler
+description: A Sig compiler built from this checkout by compilers.yml
+inputs:
+  platform:
+    description: x86_64-linux, aarch64-linux, aarch64-macos, x86_64-windows or aarch64-windows
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      with:
+        name: compiler-${{ inputs.platform }}
+        path: .sig-cache/compiler/bin
+    - shell: bash
+      run: |
+        set -euo pipefail
+        directory="$PWD"
+        if command -v cygpath >/dev/null; then directory="$(cygpath -m "$directory")"; fi
+        compiler="$directory/.sig-cache/compiler/bin/sig"
+        if [ -f "$compiler.exe" ]; then compiler="$compiler.exe"; fi
+        chmod +x "$compiler"
+        "$compiler" version
+        echo "SIG=$compiler" >> "$GITHUB_ENV"

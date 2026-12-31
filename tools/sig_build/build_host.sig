@@ -383,7 +383,7 @@ pub fn main(init: std.process.Init) !void {
     ctx.cache = &cache;
 
     // Allocate the compile module's Content_Hash_Cache on the stack and wire it
-    // into Build_Context for use by engineStepFn / engineCppStepFn.
+    // into Build_Context for use by the compile steps.
     var compile_cache: compile.Content_Hash_Cache = .{};
     ctx.compile_cache = &compile_cache;
 

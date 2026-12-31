@@ -1,6 +1,6 @@
 # One kernel source compiled for every CPU feature level of the runner's
 # architecture, linked into one executable that picks a level at startup
-# (doc/build-cpu-levels.md). The verified Sig release compiles this checkout's
+# (doc/build-cpu-levels.md). A compiler built from this checkout compiles its
 # build runner and lib/sig; the fixture then proves on each host OS that every
 # usable level gives identical results, that the level objects define only
 # their own entry points, and (Linux, under emulated older processors) that no
@@ -17,6 +17,9 @@ on:
       - 'ci/fixtures/cpu-levels/**'
       - 'ci/bootstrap.env'
       - 'ci/install-bootstrap.sh'
+      - 'ci/build-compiler.sh'
+      - '.github/actions/use-compiler/**'
+      - '.github/workflows/compilers.yml'
       - '.github/workflows/cpu-levels.yml'
   workflow_dispatch:
 permissions:
@@ -25,21 +28,26 @@ concurrency:
   group: cpu-levels-${{ github.ref }}
   cancel-in-progress: false
 jobs:
+  compilers:
+    uses: ./.github/workflows/compilers.yml
+    with:
+      platforms: '["aarch64-macos", "x86_64-windows"]'
   fixture:
+    needs: compilers
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-latest
-          - runner: macos-latest
-          - runner: windows-latest
+          - { runner: ubuntu-latest, platform: x86_64-linux }
+          - { runner: macos-latest, platform: aarch64-macos }
+          - { runner: windows-latest, platform: x86_64-windows }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install the Sig bootstrap
-        shell: bash
-        run: bash ci/install-bootstrap.sh "$RUNNER_TEMP/toolchain"
+      - uses: ./.github/actions/use-compiler
+        with:
+          platform: ${{ matrix.platform }}
       - name: Install QEMU user-mode emulation
         if: runner.os == 'Linux'
         run: |
