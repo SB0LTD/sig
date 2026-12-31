@@ -357,6 +357,7 @@ fn attempt(m: *Module, g: *Module.Global, insts: u32, full: bool, keep: bool, ke
         .san = ubsan.options(m, g),
     };
     f.ptr = l.ptr;
+    f.apart = false;
     f.big = m.arch.isBig();
     var halves_: ir.Halves = .{};
     // WebAssembly has numbers of 64 bits whatever its addresses have.

@@ -1925,6 +1925,9 @@ const small_source =
     \\    return b->a;
     \\}
     \\void __vector_1(void) { hidden++; }
+    \\
+;
+const avr_source = small_source ++
     \\unsigned char status(void) { unsigned char r; __asm__ __volatile__("in %0, %1\n\tcli" : "=r"(r) : "I"(0x3f) : "memory"); return r; }
     \\
 ;
@@ -1933,7 +1936,7 @@ const debug_source =
     \\enum color { red, green = 7, blue = -2 };
     \\extern enum color last; enum color last = green;
     \\static int table[3] = { 1, 2, 3 };
-    \\static int sum(const node *list, int limit) {
+    \\__attribute__((noinline)) static int sum(const node *list, int limit) {
     \\    static int calls;
     \\    int total = ++calls;
     \\    for (int i = 0; i < limit; i++) {
@@ -2078,14 +2081,14 @@ test "C to an object: AVR" {
     for ([_][]const []const u8{ &.{ "-O0", "-c", "-g" }, &.{ "-O2", "-c" }, &.{ "-Os", "-c", "-fPIC" } }) |args| {
         var c: Case = try .init("avr-freestanding-none");
         defer c.deinit();
-        const object = try testCompile(&c, small_source, .c, args);
+        const object = try testCompile(&c, avr_source, .c, args);
         // EM_AVR, and avr5 among the flags.
         try testing.expectEqual(83, object[18]);
         try testing.expectEqual(5, object[36]);
     }
     var c: Case = try .init("avr-freestanding-none");
     defer c.deinit();
-    const text = try testCompile(&c, small_source, .c, &.{ "-O2", "-S" });
+    const text = try testCompile(&c, avr_source, .c, &.{ "-O2", "-S" });
     for ([_][]const u8{ "gs(twice)", "\tcall more\n", "\tcall __mulsf3\n", "\t.word hidden\n" }) |x| try testing.expect(std.mem.find(u8, text, x) != null);
 }
 const bpf_source =

@@ -287,6 +287,7 @@ fn share(m: *Module, w: *Writer, g: *const Module.Global, k: *const Inline.Fn) E
     f.ns = @intCast(b.slots.len);
     f.ptr = .int(machine.word(m.arch));
     f.big = m.arch.isBig();
+    f.apart = false;
     f.has_call = true;
     // Static functions have no name out there.
     var host: Inline.Host = .{ .m = m, .only_local = true, .x86 = m.x86_all };
