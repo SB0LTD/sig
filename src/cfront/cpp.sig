@@ -127,6 +127,9 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
     if (x.freestanding) try s.text.appendSlice(arena, "#undef __STDC_HOSTED__\n#define __STDC_HOSTED__ 0\n");
     if (x.o.optimize) try s.text.appendSlice(arena, "#define __OPTIMIZE__ 1\n");
     if (x.o.small) try s.text.appendSlice(arena, "#define __OPTIMIZE_SIZE__ 1\n");
+    if (x.o.protector.macro()) |k| try s.text.print(arena, "#define {s} {s}\n", .{ k[0], k[1] });
+    var room: [2][2][]const u8 = undefined;
+    for (x.o.branches.macros(x.cpu.arch, &room)) |k| try s.text.print(arena, "#define {s} {s}\n", .{ k[0], k[1] });
     try processor(job, x, &s);
     const args = job.args;
     var i: usize = 0;
@@ -645,6 +648,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
     if (s.o.exceptions) c.o.unwind_tables = true;
     // Nothing unwinds there but the engine.
     if (machine.isWasm(c.arch)) c.o.unwind_tables = false;
+    @import("protect.sig").set(&c, t) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else job.fail("-fstack-protector is not supported for this target", .{});
     var b: Backend = .{ .c = &c, .lines = &lines, .ehabi = if (!machine.isArm32(c.arch)) .none else if (s.o.exceptions or o.unwind_asked) .tables else .ends };
     const cpu: ?cxx.cpu.Cpu = if (c.arch == .x86_64 or c.arch == .aarch64) null else facts: {
         const k = machine.clobbers(c.arch, c.abi);
@@ -659,7 +663,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
             .has_base = machine.base(c.arch) != null,
             .get_stack = machine.getStack(c.arch),
             .end_stack = machine.endStack(c.arch),
-            .allocate = machine.allocate(c.arch, false),
+            .allocate = machine.allocate(c.arch, c.o.probe or c.format == .coff),
             .ctx = &b,
             .halves = Backend.halves,
             .threadLocal = Backend.threadLocal,
@@ -672,6 +676,8 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
         .o = .{
             .pic = c.o.pic,
             .pie = c.o.pie,
+            .probe = c.o.probe,
+            .signed_returns = c.o.branches.sign != .none,
             .optimize = o.optimize,
             .small = o.small,
             .function_sections = o.function_sections,
@@ -689,6 +695,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
         .features = c.features,
         .lse = c.lse,
         .cpu = if (cpu) |*k| k else null,
+        .protect = c.protect,
         .out = &c.out.writer,
         .mem = mem,
         .path = in.source,
@@ -710,6 +717,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
         error.Unsupported => job.fail("the code generator cannot compile '{s}' yet", .{in.source}),
         error.Invalid => report(job, pp, p.u.log),
     };
+    @import("property.sig").note(&c) catch return error.OutOfMemory;
     if (machine.isWasm(c.arch)) wasm_text.end(&c) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         else => job.fail("the code generator cannot compile '{s}' yet", .{in.source}),
@@ -1187,12 +1195,14 @@ test "C++ without exceptions on M68k" {
     for ([_][]const u8{ "-O0", "-O2" }) |level| {
         const small = try testText(arena.allocator(), test_source, "m68k-linux-musl", &.{ level, "-DNUMBER=3", "-fno-exceptions" });
         try std.testing.expect(starts(u8, small, "\x7fELF\x01\x02"));
+        const long = try testText(arena.allocator(), "long double f(long double a, int b) { return a * b + 1; } bool g(long double a, long double b) { return a < b; } int h(long double a) { return (int)a; }\n", "m68k-linux-musl", &.{ level, "-S", "-fno-exceptions" });
+        for ([_][]const u8{ "\tfmul.x (%a1), %fp0\n", "\tfsolt %d0\n", "\tfintrz.x (%a1), %fp0\n" }) |x| try std.testing.expect(std.mem.find(u8, long, x) != null);
         const wide = try testText(arena.allocator(), test_no_long, "m68k-linux-musl", &.{ level, "-isystem", "lib/include", "-fno-exceptions" });
         try std.testing.expect(starts(u8, wide, "\x7fELF\x01\x02"));
     }
 }
 
-/// As `test_wide`, without arithmetic of `long double`.
+/// As `test_wide`, for a processor without exceptions here.
 const test_no_long =
     \\#include <stdarg.h>
     \\struct V { long long n; V(long long x) : n(x) {} V(const V &o) : n(o.n) {} ~V(); virtual long long at(int k) const { return n / k; } int plain(int k) { return (int)n + k; } };

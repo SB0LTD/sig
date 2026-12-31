@@ -267,6 +267,15 @@ fn engine(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Er
     return .{ .v = v };
 }
 
+/// A return address without the signature ARM64 may have put into it.
+fn unsigned(l: *Lower, v: V) Error!V {
+    if (l.m.o.branches.sign == .none) return v;
+    // It is between bit 48 and the top, but for bit 55, which says what all of them were: programs
+    // have addresses of 48 bits.
+    const above: i64 = -1 << 48;
+    const top = try l.binc(.sar, .i64, try l.binc(.shl, .i64, v, 8), 63);
+    return l.bin(.@"or", .i64, try l.binc(.@"and", .i64, v, ~above), try l.binc(.@"and", .i64, top, above));
+}
 fn number(l: *Lower, qt: QualType, x: i64) Error!Value {
     const r = l.repOf(qt);
     if (r == .none) return .none;
@@ -338,7 +347,7 @@ fn own(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Error
         const level = l.intConst(args[0]) orelse return l.no(node, "a level that is not constant");
         if (level < 0 or level > 64) return l.no(node, "this level");
         const ret = name[0] == 'r';
-        if (ret and level == 0) return .{ .v = try l.add(.{ .op = .frame, .ty = l.ptr, .imm = 0 }) };
+        if (ret and level == 0) return .{ .v = try unsigned(l, try l.add(.{ .op = .frame, .ty = l.ptr, .imm = 0 })) };
         if (level != 0 and (l.m.arch.isMips() or l.m.arch.isSparc() or l.m.arch == .avr or machine.isWasm(l.m.arch))) return l.no(node, "the frame of a caller on this processor");
         var p = try l.add(.{ .op = .frame, .ty = l.ptr, .imm = 1 });
         // The frame pointer the caller had and the return address: at the frame pointer and behind
@@ -350,7 +359,7 @@ fn own(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Error
         const link = if (l.m.arch.isPpc() and w == 8) 16 else if (l.m.arch == .s390x) 112 else w;
         const below = machine.isRiscV(l.m.arch) or l.m.arch == .loongarch64;
         for (0..@intCast(level)) |_| p = try l.load(l.ptr, .{ .p = p, .off = if (below) -2 * w else 0 }, false);
-        return .{ .v = if (ret) try l.load(l.ptr, .{ .p = p, .off = if (below) -w else link }, false) else p };
+        return .{ .v = if (ret) try unsigned(l, try l.load(l.ptr, .{ .p = p, .off = if (below) -w else link }, false)) else p };
     }
     if (eql(u8, name, "dwarf_cfa") and (l.m.arch == .avr or machine.isWasm(l.m.arch))) return l.no(node, "this builtin on this processor");
     if (eql(u8, name, "dwarf_cfa")) return .{ .v = try l.binc(.add, l.ptr, try l.add(.{ .op = .frame, .ty = l.ptr, .imm = 1 }), if (l.m.arch.isPpc() or l.m.arch.isSparc()) 0 else l.stackArguments(l.va.on)) };
@@ -589,7 +598,10 @@ fn floatConstant(l: *Lower, rep: Rep, x: f128) Error!Value {
     };
     switch (rep) {
         .flt => |t| return .{ .v = try l.floatCon(t, if (t == .f32) @as(u32, @bitCast(@as(f32, @floatCast(x)))) else @bitCast(@as(f64, @floatCast(x)))) },
-        .x87 => std.mem.writeInt(u80, b[0..10], @bitCast(@as(f80, @floatCast(x))), .little),
+        .x87 => {
+            std.mem.writeInt(u80, b[0..10], @bitCast(@as(f80, @floatCast(x))), .little);
+            return .{ .at = .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.pooled80(b[0..10]) }) } };
+        },
         .quad => std.mem.writeInt(u128, &b, @bitCast(x), .little),
         else => return error.Unsupported,
     }
@@ -648,7 +660,7 @@ fn floats(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Er
         };
         switch (r) {
             .flt => |t| return .{ .v = try l.floatCon(t, if (t == .f32) 0x7fa0_0000 else 0x7ff4_0000_0000_0000) },
-            .x87 => return .{ .at = .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.constant(&.{ 0, 0, 0, 0, 0, 0, 0, 0xa0, 0xff, 0x7f, 0, 0, 0, 0, 0, 0 }, 16) }) } },
+            .x87 => return .{ .at = .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.pooled80(&.{ 0, 0, 0, 0, 0, 0, 0, 0xa0, 0xff, 0x7f }) }) } },
             .quad => return .{ .at = .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.pooled(&.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0xff, 0x7f }, 16) }) } },
             else => return l.no(node, name),
         }

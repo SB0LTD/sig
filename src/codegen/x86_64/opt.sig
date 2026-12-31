@@ -258,11 +258,13 @@ fn write(cg: *CodeGen, cx: *const front.Ctx, func: *const InternPool.Key.Func, c
     var b = try front.start(cx, &s, &f, insts);
     const cc = b.cc;
     if (cg.pt.zcu.inliner) |*in| try in.run(&b, func.owner_nav, &s);
+    const branches = cg.mod.branches();
     try opt.optimize(&f, &s, .{
         .bytes = if (cg.mod.optimize_mode == .small) 0 else if (cg.hasFeature(.avx2)) 32 else 16,
         .mul32 = cg.hasFeature(.sse4_1),
         .small = cg.hasFeature(.avx2),
-        .tables = true,
+        // Jumps through tables would need marks at their targets too.
+        .tables = !branches.landing,
         .masks = true,
         .cmp64 = cg.hasFeature(.sse4_2),
     });
@@ -285,7 +287,8 @@ fn write(cg: *CodeGen, cx: *const front.Ctx, func: *const InternPool.Key.Func, c
             .bmi = cg.hasFeature(.bmi),
         },
         .in_align = @intCast(call_info.stack_align.toByteUnits().?),
-        .call_align = b.call_align,
+        .call_align = b.callAlign(),
+        .landing = branches.landing,
     };
     front.why = "selection";
     try opt.select.run(&f, &s, conf.feat);
@@ -441,6 +444,7 @@ const Sink = struct {
     pub fn begin(s: *Sink, fr: emit.Frame) !void {
         const cg = s.cg;
         s.frame = fr;
+        if (cg.mod.branches().landing) try cg.asmOpOnly(.{ ._64, .endbr });
         try cg.asmRegister(.{ ._, .push }, .rbp);
         try cg.asmPseudoImmediate(.pseudo_cfi_adjust_cfa_offset_i_s, .s(8));
         try cg.asmPseudoRegisterImmediate(.pseudo_cfi_rel_offset_ri_s, .rbp, .s(0));
@@ -688,6 +692,7 @@ const Sink = struct {
                 try cg.asmPseudoRegisterImmediate(.pseudo_cfi_def_cfa_ri_s, .rbp, .s(16));
             },
             .ud2 => try cg.asmOpOnly(.{ ._2, .ud }),
+            .endbr => try cg.asmOpOnly(.{ ._64, .endbr }),
             .fmov => try cg.asmRegisterRegister(if (s.avx) .{ .v_ps, .mova } else .{ ._ps, .mova }, r(m.d, ty), r(m.b.reg, ty)),
             .fload => try cg.asmRegisterMemory(if (ty.isVec()) (if (s.avx) .{ .v_ps, .movu } else .{ ._ps, .movu }) else s.fl(.mov, ty), r(m.d, ty), mem(m.b.mem, ty)),
             .fstore => try cg.asmMemoryRegister(if (ty.isVec()) (if (s.avx) .{ .v_ps, .movu } else .{ ._ps, .movu }) else s.fl(.mov, ty), mem(m.b.mem, ty), r(m.a, ty)),

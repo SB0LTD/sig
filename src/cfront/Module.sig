@@ -50,6 +50,12 @@ pub const Options = struct {
     /// `inline` as before C99: a definition for all files unless it says `extern` too.
     gnu_inline: bool = false,
     tls_model: ?Attribute.Args.TlsModel = null,
+    /// protect.sig
+    protector: @import("protect.sig").Level = .none,
+    protector_buffer: u32 = 8,
+    /// -fstack-clash-protection, -fstack-check: large frames and `alloca` touch every page in turn.
+    probe: bool = false,
+    branches: @import("branches.sig").Branches = .{},
 };
 
 /// What a processor of ARM's 32-bit kind has.
@@ -179,6 +185,8 @@ pub const Global = struct {
     labelled: bool = false,
     returns_twice: bool = false,
     naked: bool = false,
+    /// Never gets a stack protector.
+    unprotected: bool = false,
     interrupt: bool = false,
     visibility: ?Visibility = null,
     section: ?[]const u8 = null,
@@ -241,6 +249,8 @@ why: ?[]const u8 = null,
 /// LoongArch: two loads of one place stay in order.
 in_order: bool = false,
 o: Options,
+/// The stack protector, if there is to be one.
+protect: ?opt.protect.Source = null,
 
 out: std.Io.Writer.Allocating,
 globals: std.array_hash_map.String(*Global) = .empty,
@@ -648,6 +658,7 @@ fn addAttributes(m: *Module, g: *Global, node: Node.Index) Error!void {
             .noreturn => g.noreturn_ = true,
             .returns_twice => g.returns_twice = true,
             .naked => g.naked = true,
+            .no_stack_protector => g.unprotected = true,
             .interrupt, .interrupt_handler => {
                 if (m.arch == .m68k) return m.fail(g.tok, "functions that an interrupt calls are not supported on this processor", .{});
                 g.interrupt = true;
@@ -730,6 +741,7 @@ pub fn run(m: *Module) Error!void {
     }
     if (m.o.debug_lines) try m.debugEnd();
     if (machine.isWasm(m.arch)) return wasm_text.end(m);
+    try @import("property.sig").note(m);
     switch (m.format) {
         .elf => try m.print("\t.section .note.GNU-stack,\"\",{c}progbits\n", .{m.sigil()}),
         .macho => try m.print("\t.subsections_via_symbols\n", .{}),
@@ -1062,6 +1074,11 @@ pub fn pooled(m: *Module, bytes: []const u8, alignment: u32) Error!u32 {
     const own = try m.arena.dupe(u8, bytes);
     if (m.arch.isBig()) turn(own, own.len);
     return m.constant(own, alignment);
+}
+/// The same for a long double of 80 bits.
+pub fn pooled80(m: *Module, bytes: *const [10]u8) Error!u32 {
+    if (m.arch == .m68k) return m.constant(&opt.m68k_long.bytes(bytes), 4);
+    return m.constant(&(bytes.* ++ @as([6]u8, @splat(0))), 16);
 }
 /// The bytes of a string literal, of which Aro keeps wide characters as this machine has them.
 pub fn literal(m: *Module, node: Node.Index) Error!?[]const u8 {

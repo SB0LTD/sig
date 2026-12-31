@@ -390,7 +390,6 @@ pub const two_words = [_][]const u8{ "--param", "-Xpreprocessor", "-Xassembler",
 const refused = [_][]const u8{
     "-fopenmp",          "-fpatchable-function-entry=", "-fsanitize-coverage", "-finstrument-functions",
     "-fsplit-stack",     "-include-pch",                "-emit-pch",           "-emit-llvm",
-    "-fcf-protection=b", "-fcf-protection=f",           "-mbranch-protection=b", "-mbranch-protection=s",
     "-msoft-float",      "-mgeneral-regs-only",         "-fshort-wchar",       "-mlong-double-",
     "-fpack-struct",     "-mcmodel=large",              "-mcmodel=medium",     "-fdirect-access-external-data",
 };
@@ -407,8 +406,8 @@ const for_aro = [_][]const u8{
 const without_effect = [_][]const u8{
     "PIC",           "pic",             "PIE",           "pie",           "plt",          "ident",        "math-",       "rounding-math",
     "trapping-math", "signed-zeros",    "signaling-",    "honor-",        "fast-math",    "finite-math",  "unsafe-math", "associative-math",
-    "reciprocal-math", "fp-",           "fp",            "cx-",           "strict-",      "delete-null-", "stack-protector", "stack-clash-protection",
-    "stack-check",   "inline",          "unroll-",       "vectorize",     "slp-",         "tree-",        "jump-tables", "optimize-sibling-calls",
+    "reciprocal-math", "fp-",           "fp",            "cx-",           "strict-",      "delete-null-",
+    "inline",          "unroll-",       "vectorize",     "slp-",         "tree-",        "jump-tables", "optimize-sibling-calls",
     "semantic-interposition", "lto",    "whole-program-vtables", "split-lto-unit", "color-", "diagnostics-", "caret-", "show-",
     "spell-checking", "message-length=", "error-limit=", "bracket-depth=", "constexpr-", "template-", "macro-backtrace-limit=", "debug-", "rtlib-", "addrsig-", "input-charset=UTF-8", "exec-charset=UTF-8",
     "file-prefix-map=", "standalone-debug", "limit-debug-info", "eliminate-", "merge-", "addrsig", "modules", "implicit-module", "module-",
@@ -420,7 +419,7 @@ const without_effect = [_][]const u8{
     "use-line-directives", "use-init-array", "force-", "emulated-tls", "double-square-bracket-attributes", "experimental-", "clang-abi-compat=",
     "visibility-",   "xray-",           "profile-",      "coverage-",     "test-coverage", "leading-underscore", "record-", "stack-usage", "stack-size-section",
     "trigraphs",     "std",             "max-",          "single-precision-constant", "excess-precision=", "unit-at-a-time", "toplevel-reorder", "openmp",
-    "cf-protection=none", "ffp-", "objc-", "pascal-strings", "constant-cfstrings", "minimize-whitespace", "keep-system-includes", "memory-profile",
+    "ffp-", "objc-", "pascal-strings", "constant-cfstrings", "minimize-whitespace", "keep-system-includes", "memory-profile",
 };
 const without_effect_machine = [_][]const u8{
     "exec-model=", "thread-model", "save-restore", "no-save-restore", "backchain", "no-backchain", "tune=", "arch=", "cpu=", "abi=", "float-abi=", "fpu=", "red-zone", "no-red-zone", "stack", "relax", "no-relax", "implicit-float", "no-implicit-float",
@@ -429,7 +428,7 @@ const without_effect_machine = [_][]const u8{
     "outline", "no-outline", "implicit-it", "little-endian", "fpmath=", "ms-bitfields", "no-ms-bitfields", "sve-vector-bits=", "retpoline", "speculative-load-hardening", "seses", "lvi-",
     "abicalls", "no-abicalls", "fp32", "fp64", "fpxx", "hard-float", "nan=", "odd-spreg", "no-odd-spreg", "no-mips16", "no-micromips", "gpopt", "no-gpopt", "no-shared", "long-double-64", "secure-plt", "no-altivec", "no-vsx",
     "zarch", "no-packed-stack", "hard-dfp", "no-hard-dfp", "v8plus", "hard-quad-float", "soft-quad-float", "no-faster-structs",
-    "prefer-vector-width=", "branch-protection=none", "sign-return-address=none", "execute-only", "no-execute-only", "global-merge", "no-global-merge", "harden-sls=none", "small-data-limit=", "default-build-version", "linker-version=",
+    "prefer-vector-width=", "execute-only", "no-execute-only", "global-merge", "no-global-merge", "harden-sls=none", "small-data-limit=", "default-build-version", "linker-version=",
 };
 const for_aro_exact = [_][]const u8{ "-w", "-P", "-C", "-CC", "-MD", "-M", "-MV", "-g", "-g0", "-gcodeview", "-gdwarf", "-gdwarf-2", "-gdwarf-3", "-gdwarf-4", "-gdwarf-5", "-gdwarf32", "-gdwarf64", "-nostdinc" };
 /// With a path in the same or in the next argument.
@@ -460,6 +459,9 @@ fn flags(job: *Job, x: *Flags) Error!void {
             if (x.source != null) return job.fail("more than one input file: '{s}'", .{arg});
             x.source = arg;
             continue;
+        }
+        if (cut(u8, if (eql(u8, arg, "--param") and i + 1 < args.len) args[i + 1] else cut(u8, arg, "--param=") orelse "", "ssp-buffer-size=")) |n| {
+            x.o.protector_buffer = std.fmt.parseInt(u32, n, 10) catch return job.fail("'{s}' is no size for --param ssp-buffer-size", .{n});
         }
         // That is this target's convention anyway.
         if (eql(u8, arg, "-msoft-float") and job.target.abi.float() == .soft) continue;
@@ -545,6 +547,9 @@ fn flags(job: *Job, x: *Flags) Error!void {
     if (!headers and job.language == .c and !any("-nostdinc", args)) try x.aro.appendSlice(arena, &.{ "-isystem", aro_headers });
     if (headers or !any("-nostdinc", args)) try x.aro.appendSlice(arena, &.{ "-idirafter", own_headers });
     if (!any("-nostdinc", args)) try x.aro.append(arena, "-nostdinc");
+    if (x.o.protector.macro()) |k| try x.aro.append(arena, try std.fmt.allocPrint(arena, "-D{s}={s}", .{ k[0], k[1] }));
+    var room: [2][2][]const u8 = undefined;
+    for (x.o.branches.macros(x.cpu.arch, &room)) |k| try x.aro.append(arena, try std.fmt.allocPrint(arena, "-D{s}={s}", .{ k[0], k[1] }));
     // Without it Aro refuses -C.
     if (x.emit == .preprocessed) try x.aro.append(arena, "-E");
     if (job.language == .assembly_with_cpp) try x.aro.append(arena, "-D__ASSEMBLER__=1");
@@ -556,7 +561,17 @@ fn flags(job: *Job, x: *Flags) Error!void {
     if (x.output) |s| try x.aro.appendSlice(arena, &.{ "-o", s });
 }
 
+/// The options of branches.sig: whether `arg` is one.
+fn branchFlag(job: *Job, x: *Flags, arg: []const u8) Error!bool {
+    return x.o.branches.read(job.target, arg) catch |e| switch (e) {
+        error.Value => job.fail("unknown or unsupported protection in '{s}'", .{arg}),
+        error.Processor => job.fail("'{s}' is not possible on {t}: the processor has nothing like it", .{ arg, job.target.cpu.arch }),
+        error.Format => job.fail("'{s}': signed return addresses are supported in ELF objects only", .{arg}),
+    };
+}
+
 fn codeFlag(job: *Job, x: *Flags, arg: []const u8) Error!void {
+    if (try branchFlag(job, x, arg)) return;
     const name = arg[2..];
     const off = starts(u8, name, "no-");
     const base = if (off) name[3..] else name;
@@ -568,6 +583,15 @@ fn codeFlag(job: *Job, x: *Flags, arg: []const u8) Error!void {
         o.data_sections = on;
     } else if (eql(u8, base, "omit-frame-pointer")) {
         o.omit_frame_pointer = on;
+    } else if (eql(u8, base, "stack-protector")) {
+        o.protector = if (on) .basic else .none;
+    } else if (on and eql(u8, base, "stack-protector-strong")) {
+        o.protector = .strong;
+    } else if (on and eql(u8, base, "stack-protector-all")) {
+        o.protector = .all;
+    } else if (eql(u8, base, "stack-clash-protection") or eql(u8, base, "stack-check")) {
+        if (on and (x.cpu.arch.isWasm() or x.cpu.arch == .avr)) return dropped(job, arg);
+        o.probe = on;
     } else if (eql(u8, base, "unwind-tables") or eql(u8, base, "asynchronous-unwind-tables") or eql(u8, base, "exceptions")) {
         // One of them is enough, and `-fno-asynchronous-unwind-tables -funwind-tables` keeps them.
         if (on or !eql(u8, base, "exceptions")) o.unwind_tables = on;
@@ -598,7 +622,7 @@ fn codeFlag(job: *Job, x: *Flags, arg: []const u8) Error!void {
                 // There is one switch for all of them.
                 o.trap_undefined = false;
             } else if (on and any(s, &.{ "address", "thread", "memory", "fuzzer", "fuzzer-no-link", "leak", "cfi", "kcfi", "shadow-call-stack", "safe-stack" })) {
-                return job.fail("'-fsanitize={s}' is not supported without Clang", .{s});
+                return job.fail("'-fsanitize={s}' is not supported", .{s});
             }
         }
     } else if (!anyStart(base, &without_effect)) try dropped(job, arg);
@@ -609,6 +633,7 @@ fn dropped(job: *Job, arg: []const u8) Error!void {
 
 /// `-mavx2` and the like for one file; the others are part of the target already.
 fn machineFlag(job: *Job, x: *Flags, arg: []const u8) Error!void {
+    if (try branchFlag(job, x, arg)) return;
     if (eql(u8, arg, "-mstrict-align") or eql(u8, arg, "-mno-unaligned-access")) x.o.strict_align = true;
     if (eql(u8, arg, "-mno-strict-align") or eql(u8, arg, "-munaligned-access")) x.o.strict_align = false;
     const off = starts(u8, arg, "-mno-");
@@ -814,6 +839,7 @@ fn generate(job: *Job, x: *Flags, comp: *aro.Compilation, tree: *const aro.Tree,
             .out = .init(job.gpa),
         };
         defer m.deinit();
+        @import("protect.sig").set(&m, t) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else job.fail("-fstack-protector is not supported for this target", .{});
         m.run() catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Reported => {
@@ -1010,7 +1036,7 @@ test "flags: for Aro, for this compiler, and dropped" {
 test "flags: what would be missing is refused" {
     var c: Case = try .init("aarch64-linux-gnu");
     defer c.deinit();
-    for ([_][]const u8{ "-fopenmp", "-fsanitize=address", "-emit-llvm" }) |flag| {
+    for ([_][]const u8{ "-fopenmp", "-fsanitize=address", "-emit-llvm", "-fsanitize=safe-stack", "-fsanitize=shadow-call-stack", "-fcf-protection=full", "-mbranch-protection=gcs" }) |flag| {
         var j = c.job(.c, &.{ "a.c", flag });
         try testing.expectError(error.Failed, compile(&j));
         try testing.expectEqual(1, j.messages.items.len);
@@ -1030,6 +1056,135 @@ const test_source =
     \\}
     \\
 ;
+
+test "stack protector: which functions, and where the value is" {
+    const source =
+        \\extern void fill(void *);
+        \\int text(void) { char b[16]; fill(b); return b[3]; }
+        \\int numbers(int n) { int b[2]; b[n] = n; return b[n - 1]; }
+        \\int given(void) { int x; fill(&x); return x; }
+        \\int none(int a, int b) { return a * b; }
+        \\__attribute__((no_stack_protector)) int not(void) { char b[16]; fill(b); return b[3]; }
+        \\
+    ;
+    inline for (.{
+        .{ "x86_64-linux-gnu", "%fs:40", "__stack_chk_fail" },
+        .{ "x86-linux-gnu", "%gs:20", "__stack_chk_fail" },
+        .{ "aarch64-linux-gnu", "__stack_chk_guard", "__stack_chk_fail" },
+        .{ "aarch64-linux-android", "tpidr_el0", "__stack_chk_fail" },
+        .{ "arm-linux-gnueabihf", "__stack_chk_guard", "__stack_chk_fail" },
+        .{ "riscv64-linux-musl", "__stack_chk_guard", "__stack_chk_fail" },
+        .{ "loongarch64-linux-musl", "__stack_chk_guard", "__stack_chk_fail" },
+        .{ "mips-linux-musl", "__stack_chk_guard", "__stack_chk_fail" },
+        .{ "powerpc-linux-musl", "-28680(2)", "__stack_chk_fail" },
+        .{ "powerpc64le-linux-musl", "-28688(13)", "__stack_chk_fail" },
+        .{ "s390x-linux-musl", "40(%r2)", "__stack_chk_fail" },
+        .{ "sparc64-linux-gnu", "[%g7+40]", "__stack_chk_fail" },
+        .{ "m68k-linux-musl", "__stack_chk_guard", "__stack_chk_fail" },
+        .{ "wasm32-wasi-musl", "__stack_chk_guard", "__stack_chk_fail" },
+        .{ "x86_64-windows-msvc", "__security_cookie", "__security_check_cookie" },
+        .{ "x86-windows-msvc", "___security_cookie", "@__security_check_cookie@4" },
+        .{ "aarch64-windows-msvc", "__security_cookie", "__security_check_cookie" },
+        .{ "x86_64-windows-gnu", "__stack_chk_guard", "__stack_chk_fail" },
+        .{ "x86_64-openbsd", "__guard_local", "__stack_smash_handler" },
+        .{ "aarch64-macos-none", "___stack_chk_guard", "___stack_chk_fail" },
+    }) |t| for ([_][]const u8{ "-O0", "-O2" }) |level| {
+        var c: Case = try .init(t[0]);
+        defer c.deinit();
+        const off = try testCompile(&c, source, .c, &.{ level, "-S", "-fno-stack-protector" });
+        try testing.expect(std.mem.find(u8, off, t[1]) == null and std.mem.find(u8, off, t[2]) == null);
+        const strong = try testCompile(&c, source, .c, &.{ level, "-S", "-fstack-protector-strong" });
+        const basic = try testCompile(&c, source, .c, &.{ level, "-S", "-fstack-protector" });
+        const every = try testCompile(&c, source, .c, &.{ level, "-S", "-fstack-protector-all" });
+        // One call for each function that has the value.
+        try testing.expect(std.mem.find(u8, basic, t[1]) != null and std.mem.find(u8, basic, t[2]) != null);
+        try testing.expect(std.mem.count(u8, basic, t[2]) < std.mem.count(u8, strong, t[2]));
+        try testing.expect(std.mem.count(u8, strong, t[2]) < std.mem.count(u8, every, t[2]));
+        _ = try testCompile(&c, source, .c, &.{ level, "-c", "-fPIC", "-fstack-protector-strong" });
+    };
+}
+
+test {
+    _ = @import("branches.sig");
+    _ = @import("canary.sig");
+}
+
+test "targets of indirect branches are marked, and return addresses signed" {
+    const source =
+        \\typedef int jmp_buf[64];
+        \\extern int setjmp(jmp_buf);
+        \\extern int fill(void *);
+        \\int leaf(int a) { return a * 3; }
+        \\int again(jmp_buf b) { if (setjmp(b)) return 1; return fill(b); }
+        \\void *whose(void) { return __builtin_return_address(0); }
+        \\
+    ;
+    inline for (.{
+        // The instruction in words of the text, how often, and the property.
+        .{ "x86_64-linux-gnu", "-fcf-protection", "\tendbr64\n", 5, "\t.long 0xc0000002\n\t.long 4\n\t.long 3\n" },
+        .{ "x86-linux-gnu", "-fcf-protection=branch", "\t.byte 0xf3, 0x0f, 0x1e, 0xfb\n", 5, "\t.long 0xc0000002\n\t.long 4\n\t.long 1\n" },
+        .{ "x86_64-windows-gnu", "-fcf-protection=full", "\tendbr64\n", 5, "" },
+        .{ "aarch64-linux-gnu", "-mbranch-protection=bti", "\t.inst 0xd503245f\n", 3, "\t.long 0xc0000000\n\t.long 4\n\t.long 1\n" },
+        .{ "aarch64-linux-gnu", "-mbranch-protection=standard", "\t.inst 0xd503233f\n\t.cfi_negate_ra_state\n", 3, "\t.long 0xc0000000\n\t.long 4\n\t.long 3\n" },
+        .{ "aarch64-linux-gnu", "-mbranch-protection=pac-ret+b-key", "\t.inst 0xd503237f\n\t.cfi_negate_ra_state\n", 3, "\t.long 0xc0000000\n\t.long 4\n\t.long 2\n" },
+        .{ "aarch64-windows-gnu", "-mbranch-protection=bti", "\t.inst 0xd503245f\n\t.seh_nop\n", 3, "" },
+        .{ "aarch64-macos-none", "-mbranch-protection=bti", "\t.inst 0xd503249f\n", 2, "" },
+    }) |t| for ([_][]const u8{ "-O0", "-O2" }) |level| {
+        var c: Case = try .init(t[0]);
+        defer c.deinit();
+        const off = try testCompile(&c, source, .c, &.{ level, "-S" });
+        try testing.expectEqual(0, std.mem.count(u8, off, t[2]));
+        try testing.expect(std.mem.find(u8, off, "gnu.property") == null);
+        const on = try testCompile(&c, source, .c, &.{ level, "-S", t[1] });
+        // One for each function; the calls of a function that calls setjmp are all followed by one.
+        try testing.expectEqual(t[3], std.mem.count(u8, on, t[2]));
+        try testing.expect(std.mem.find(u8, on, t[4]) != null);
+        _ = try testCompile(&c, source, .c, &.{ level, "-c", t[1] });
+    };
+}
+
+test "stack protector: the size that counts, and alloca" {
+    const source =
+        \\extern void fill(void *);
+        \\#if __SSP__ != 1
+        \\#error
+        \\#endif
+        \\int text(void) { char b[6]; fill(b); return b[3]; }
+        \\
+    ;
+    var c: Case = try .init("x86_64-linux-gnu");
+    defer c.deinit();
+    const no = try testCompile(&c, source, .c, &.{ "-S", "-fstack-protector" });
+    try testing.expect(std.mem.find(u8, no, "__stack_chk_fail") == null);
+    const yes = try testCompile(&c, source, .c, &.{ "-S", "-fstack-protector", "--param", "ssp-buffer-size=4" });
+    try testing.expect(std.mem.find(u8, yes, "__stack_chk_fail") != null);
+    inline for (.{ "x86_64-linux-gnu", "riscv64-linux-musl", "powerpc64le-linux-musl", "s390x-linux-musl" }) |triple| {
+        var d: Case = try .init(triple);
+        defer d.deinit();
+        const text = try testCompile(&d, "extern void fill(void *);\nvoid f(int n) { fill(__builtin_alloca(n)); }\n", .c, &.{ "-O2", "-S", "-fstack-protector" });
+        try testing.expect(std.mem.find(u8, text, "__stack_chk_fail") != null);
+    }
+}
+
+test "large frames and alloca touch every page, if asked" {
+    const source =
+        \\extern void fill(void *);
+        \\void middle(void) { char b[9000]; fill(b); }
+        \\void large(void) { char b[70000]; fill(b); }
+        \\void open(int n) { fill(__builtin_alloca(n)); }
+        \\
+    ;
+    inline for (all_elf) |triple| {
+        var sizes: [2]usize = undefined;
+        for (&sizes, [_][]const []const u8{ &.{ "-O2", "-c" }, &.{ "-O2", "-c", "-fstack-clash-protection" } }) |*size, args| {
+            var c: Case = try .init(triple);
+            defer c.deinit();
+            size.* = (try testCompile(&c, source, .c, args)).len;
+        }
+        // x86 always does it.
+        if (std.mem.startsWith(u8, triple, "x86-")) try testing.expect(sizes[1] == sizes[0]) else try testing.expect(sizes[1] > sizes[0]);
+    }
+}
 
 test "C to an object, for every format" {
     inline for (.{
@@ -1282,6 +1437,30 @@ test "C to text: M68k reaches the outside through tables where the program may m
     defer c.deinit();
     const text = try testCompile(&c, source, .c, &.{ "-O2", "-S", "-fPIC" });
     for ([_][]const u8{ "\tbsr.l out@PLTPC\n", "far@GOTPC" }) |x| try testing.expect(std.mem.find(u8, text, x) != null);
+}
+
+test "long double on M68k is that of the 68881" {
+    const source =
+        \\typedef long double L;
+        \\L k = -1.5L; char size[sizeof(L) == 12 ? 1 : -1]; L other(int, L);
+        \\L f(L a, L b) { return a * b + other(1, a) / 3; }
+        \\int less(L a, L b) { return a < b; } int same(L a, L b) { return a == b; }
+        \\unsigned long long big(L a) { return (unsigned long long)a; } int cut(L a) { return (int)a; }
+        \\L of(unsigned long long a, double b) { return (L)a - b; } float narrow(L a) { return -a; }
+        \\_Complex long double times(_Complex long double a, _Complex long double b) { return a * b; }
+        \\
+    ;
+    for ([_][]const u8{ "-O0", "-O2" }) |level| {
+        var c: Case = try .init("m68k-linux-musl");
+        defer c.deinit();
+        const text = try testCompile(&c, source, .c, &.{ level, "-S" });
+        for ([_][]const u8{ "\tfmul.x (%a1), %fp0\n", "\tfdiv.x (%a1), %fp0\n", "\tfsolt %d0\n", "\tfseq %d0\n", "\tfintrz.x (%a1), %fp0\n", "\tfmove.x (%a0), %fp0\n", "__mulxc3" }) |x|
+            try testing.expect(std.mem.find(u8, text, x) != null);
+        // The exponent, 16 bits of nothing, the digits.
+        try testing.expect(std.mem.find(u8, text, "0xbfff0000c0000000") != null);
+        const object = try testCompile(&c, source, .c, &.{ level, "-c" });
+        try testing.expect(std.mem.startsWith(u8, object, "\x7fELF\x01\x02"));
+    }
 }
 
 test "inline assembly, on every processor" {

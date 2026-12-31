@@ -233,12 +233,28 @@ pub fn endStack(a: Arch) []const u8 {
 /// As many bytes as the first register says, a multiple of `stackAlign`. The arguments of later calls lie
 /// below, so the memory starts above them: `@OUT@` is their size, which is known only when the
 /// function is written.
-pub fn allocate(a: Arch, windows: bool) []const u8 {
+/// `probe`: every page in order is touched, which a full stack needs to be noticed.
+pub fn allocate(a: Arch, probe: bool) []const u8 {
+    if (probe) switch (a) {
+        .arm, .thumb => return "1:\tcmp r0, #4096\n\tblo 2f\n\tsub sp, sp, #4096\n\tstr r0, [sp]\n\tsub r0, r0, #4096\n\tb 1b\n2:\tsub sp, sp, r0\n\tadd r0, sp, #@OUT@\n",
+        .riscv64, .riscv32 => return "\tlui t0, 1\n1:\tbltu a0, t0, 2f\n\tsub sp, sp, t0\n\tsb a0, 0(sp)\n\tsub a0, a0, t0\n\tj 1b\n2:\tsub sp, sp, a0\n\taddi a0, sp, @OUT@\n",
+        .loongarch64 => return "\tlu12i.w $t6, 1\n1:\tbltu $a0, $t6, 2f\n\tsub.d $sp, $sp, $t6\n\tst.b $a0, $sp, 0\n\tsub.d $a0, $a0, $t6\n\tb 1b\n2:\tsub.d $sp, $sp, $a0\n\taddi.d $a0, $sp, @OUT@\n",
+        .mips, .mipsel => return "\tli $15, 4096\n1:\tsltu $24, $4, $15\n\tbnez $24, 2f\n\tsubu $sp, $sp, $15\n\tsb $4, 0($sp)\n\tsubu $4, $4, $15\n\tb 1b\n2:\tsubu $sp, $sp, $4\n\taddiu $4, $sp, @OUT@\n",
+        .mips64, .mips64el => return "\tli $15, 4096\n1:\tsltu $24, $4, $15\n\tbnez $24, 2f\n\tdsubu $sp, $sp, $15\n\tsb $4, 0($sp)\n\tdsubu $4, $4, $15\n\tb 1b\n2:\tdsubu $sp, $sp, $4\n\tdaddiu $4, $sp, @OUT@\n",
+        .powerpc => return "\tlwz 0, 0(1)\n1:\tcmplwi 3, 4096\n\tblt 2f\n\tstwu 0, -4096(1)\n\taddi 3, 3, -4096\n\tb 1b\n2:\tneg 3, 3\n\tstwux 0, 1, 3\n\taddi 3, 1, @OUT@\n",
+        .powerpc64, .powerpc64le => return "\tld 0, 0(1)\n1:\tcmpldi 3, 4096\n\tblt 2f\n\tstdu 0, -4096(1)\n\taddi 3, 3, -4096\n\tb 1b\n2:\tneg 3, 3\n\tstdux 0, 1, 3\n\taddi 3, 1, @OUT@\n",
+        .s390x => return "\tlg %r0, 0(%r15)\n1:\tclgfi %r2, 4096\n\tjl 2f\n\taghi %r15, -4096\n\tstg %r0, 0(%r15)\n\taghi %r2, -4096\n\tj 1b\n2:\tsgr %r15, %r2\n\tstg %r0, 0(%r15)\n\tla %r2, @OUT@+160(%r15)\n",
+        .sparc64 => return "1:\tsubcc %o0, 4095, %g0\n\tbleu %xcc, 2f\n\tnop\n\tadd %sp, -4096, %sp\n\tldub [%sp+2047], %g0\n\tadd %o0, -4096, %o0\n\tba 1b\n\tnop\n2:\tsub %sp, %o0, %sp\n\tadd %sp, @OUT@+2223, %o0\n",
+        .sparc => return "1:\tsubcc %o0, 4095, %g0\n\tbleu 2f\n\tnop\n\tadd %sp, -4096, %sp\n\tldub [%sp], %g0\n\tadd %o0, -4096, %o0\n\tba 1b\n\tnop\n2:\tsub %sp, %o0, %sp\n\tadd %sp, @OUT@+96, %o0\n",
+        .m68k => return "1:\tcmp.l #4096, %d0\n\tbcs 2f\n\tlea -4096(%sp), %sp\n\ttst.b (%sp)\n\tsub.l #4096, %d0\n\tbra 1b\n2:\tsub.l %d0, %sp\n\tmove.l %sp, %d0\n\tadd.l #@OUT@, %d0\n",
+        // The others below, and AVR and WebAssembly, which have no pages.
+        else => {},
+    };
     return switch (a) {
         // Every page in order: Windows gives the stack out that way, and elsewhere a guard page may be there.
         .x86_64 => "1:\tcmpq $4096, %rax\n\tjb 2f\n\tsubq $4096, %rsp\n\torq $0, (%rsp)\n\tsubq $4096, %rax\n\tjmp 1b\n2:\tsubq %rax, %rsp\n\tleaq @OUT@(%rsp), %rax\n",
         .x86 => "1:\tcmpl $4096, %eax\n\tjb 2f\n\tsubl $4096, %esp\n\torl $0, (%esp)\n\tsubl $4096, %eax\n\tjmp 1b\n2:\tsubl %eax, %esp\n\tleal @OUT@(%esp), %eax\n",
-        .aarch64 => if (windows)
+        .aarch64 => if (probe)
             "1:\tcmp x0, #4096\n\tb.lo 2f\n\tsub sp, sp, #4096\n\tldr xzr, [sp]\n\tsub x0, x0, #4096\n\tb 1b\n2:\tsub sp, sp, x0\n\tadd x0, sp, #@OUT@\n"
         else
             "\tsub sp, sp, x0\n\tadd x0, sp, #@OUT@\n",

@@ -688,6 +688,16 @@ const compile_usage =
     \\  -fno-stack-check          Disable stack probing in safe builds
     \\  -fstack-protector         Enable stack protection in unsafe builds
     \\  -fno-stack-protector      Disable stack protection in safe builds
+    \\  -fcf-protection[=mode]    Mark the targets of indirect branches on x86
+    \\    full                    (Default) Work with a shadow stack too
+    \\    branch                  Only mark the targets
+    \\    return                  Only work with a shadow stack
+    \\    none                    Neither
+    \\  -mbranch-protection=[mode] Protect branches on ARM64
+    \\    standard                Mark the targets of indirect branches, sign return addresses
+    \\    bti                     Only mark the targets
+    \\    pac-ret[+leaf][+b-key]  Only sign return addresses
+    \\    none                    Neither
     \\  -fvalgrind                Include valgrind client requests in release builds
     \\  -fno-valgrind             Omit valgrind client requests in debug builds
     \\  -fsanitize-c[=mode]       Enable C undefined behavior detection in unsafe builds
@@ -1664,6 +1674,10 @@ fn buildOutputType(
                         mod_opts.stack_protector = Compilation.default_stack_protector_buffer_size;
                     } else if (mem.eql(u8, arg, "-fno-stack-protector")) {
                         mod_opts.stack_protector = 0;
+                    } else if (mem.eql(u8, arg, "-fcf-protection") or mem.eql(u8, arg, "-fno-cf-protection") or
+                        mem.startsWith(u8, arg, "-fcf-protection=") or mem.startsWith(u8, arg, "-mbranch-protection="))
+                    {
+                        mod_opts.protect_branches = arg;
                     } else if (mem.eql(u8, arg, "-mred-zone")) {
                         mod_opts.red_zone = true;
                     } else if (mem.eql(u8, arg, "-mno-red-zone")) {
@@ -4557,6 +4571,8 @@ fn createModule(
         error.OutOfMemory => |e| return e,
     };
     cli_mod.resolved = mod;
+    if (mod.whyNoBranches(create_module.resolved_options)) |why|
+        fatal("unable to create module {q}: {s}: {s}", .{ name, mod.protect_branches, why });
 
     for (create_module.c_source_files.items[cli_mod.c_source_files_start..cli_mod.c_source_files_end]) |*item| item.owner = mod;
 
