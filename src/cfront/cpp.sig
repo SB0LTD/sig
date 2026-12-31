@@ -737,6 +737,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
             .extends_zero = machine.extendsZero(c.arch),
             .has_base = machine.base(c.arch) != null,
             .get_stack = machine.getStack(c.arch),
+            .set_stack = machine.setStack(c.arch),
             .end_stack = machine.endStack(c.arch),
             .allocate = machine.allocate(c.arch, c.o.probe or c.format == .coff),
             .ctx = &b,
@@ -1053,6 +1054,7 @@ const Backend = struct {
             },
             .section = from.section,
             .alignment = from.alignment,
+            .force_align = if (from.what == .function) if (l.u.linkageOf(from.decl)) |k| k.force_align else false else false,
             .tok = 0,
         };
         var to: Lower = .{
@@ -1062,7 +1064,7 @@ const Backend = struct {
             .arena = arena.allocator(),
             .f = l.f,
             .g = &g,
-            .abi = l.abi,
+            .abi = l.foreign orelse l.abi,
             .ptr = l.ptr,
             .pops = l.pops,
             .ehabi = b.ehabi,
@@ -1070,6 +1072,8 @@ const Backend = struct {
             .ret_qt = undefined,
             .va = .{ .on = l.va.on },
             .dynamic = l.dynamic or cxx.landing.byFrame(l),
+            // After `setjmp` the function goes on at another place: `endbr64`.
+            .volatile_locals = l.volatile_locals,
             .touched_gp = l.touched_gp,
             .touched_sse = l.touched_sse,
             .pad_symbol = l.pad_symbol,
