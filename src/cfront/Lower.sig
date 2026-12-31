@@ -2276,7 +2276,9 @@ fn callQuad(l: *Lower, name: []const u8, rep: Rep, xs: []const Value, reps: []co
 pub fn callNamed(l: *Lower, name: []const u8, rep: Rep, xs: []const Value, reps: []const Rep) Error!Value {
     if (l.m.arch == .sparc64) if (sparc_quad.get(name)) |own| return l.callQuad(own, rep, xs, reps);
     var args: [6]Arg = undefined;
-    for (xs, reps, 0..) |x, r, i| args[i] = .{ .x = x, .qt = null, .t = try l.abiRep(r, 0) };
+    // A float of 128 bits is a struct of two integers to compiler_rt then, which nothing aligns to 16.
+    const loose = l.m.o.soft and l.m.arch == .x86;
+    for (xs, reps, 0..) |x, r, i| args[i] = .{ .x = x, .qt = null, .t = if (loose and r == .quad) try l.abiRep(.mem, 16) else try l.abiRep(r, 0) };
     return l.call(.{ .sym = try l.m.library(name) }, l.m.abi, false, rep, try l.abiRep(rep, 0), args[0..xs.len], false, null);
 }
 
