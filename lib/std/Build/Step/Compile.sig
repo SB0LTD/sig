@@ -653,20 +653,14 @@ pub fn producesPdbFile(compile: *Compile) bool {
         else => return false,
     }
     if (target.ofmt == .c) return false;
-    if (compile.use_llvm == false) return false;
+    // A program with DWARF has it in the file itself.
+    if (compile.root_module.dwarf_format != null) return false;
     if (compile.root_module.strip == true or
         (compile.root_module.strip == null and compile.root_module.optimize == .small))
     {
         return false;
     }
     return compile.isDynamicLibrary() or compile.kind == .exe or compile.kind == .@"test";
-}
-
-pub fn producesCompilerRtDynLib(compile: *Compile) bool {
-    if (compile.rootModuleTarget().ofmt != .coff) return false;
-    if (compile.bundle_compiler_rt orelse (compile.kind == .exe or compile.isDynamicLibrary()))
-        return compile.use_llvm == false;
-    return false;
 }
 
 pub fn producesImplib(compile: *Compile) bool {

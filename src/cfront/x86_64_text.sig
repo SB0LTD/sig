@@ -296,6 +296,13 @@ const Text = struct {
                 if (m.b != .reg or !t.avx) return error.Unsupported;
                 try t.p("\tvpblendvb {f}, {f}, {f}, {f}\n", .{ Reg{ .n = @intCast(m.imm), .ty = ty }, Reg{ .n = m.b.reg, .ty = ty }, Reg{ .n = m.a, .ty = ty }, Reg{ .n = m.d, .ty = ty } });
             },
+            .vbits => try t.p("\t{s}{s} {f}, {s}\n", .{ t.v(), switch (m.from.elem()) {
+                .i8 => "pmovmskb",
+                .i32, .f32 => "movmskps",
+                .i64, .f64 => "movmskpd",
+                else => return error.Unsupported,
+            }, Reg{ .n = m.a, .ty = m.from }, gp(m.d, .i32) }),
+            .vpack => try t.three("packsswb", &m, ty),
             .mov => {
                 if (m.b == .imm) {
                     const x = m.b.imm;
@@ -318,8 +325,9 @@ const Text = struct {
             .lea => try t.sized("lea", m.b, m.d, if (ty == .i32) .i32 else .i64),
             .lea_sym => {
                 const s = &t.m.syms.items[m.aux];
+                const far = t.m.o.code_model == .medium or t.m.o.code_model == .large;
                 switch (s.kind) {
-                    .direct => try t.p("\tleaq {s}(%rip), {s}\n", .{ s.text, gp(m.d, .i64) }),
+                    .direct => if (far) try t.p("\tmovabsq ${s}, {s}\n", .{ s.text, gp(m.d, .i64) }) else try t.p("\tleaq {s}(%rip), {s}\n", .{ s.text, gp(m.d, .i64) }),
                     .indirect => try t.p("\tmovq {s}{s}(%rip), {s}\n", .{ s.text, if (t.m.format == .coff) "" else "@GOTPCREL", gp(m.d, .i64) }),
                     .blob => return error.Unsupported,
                 }
@@ -427,7 +435,10 @@ const Text = struct {
             .call_sym => {
                 const s = &t.m.syms.items[m.aux];
                 switch (s.kind) {
-                    .direct => try t.p("\tcallq {s}{s}\n", .{ s.text, if (t.m.format == .elf) "@PLT" else "" }),
+                    .direct => if (t.m.o.code_model == .large)
+                        try t.p("\tmovabsq ${s}, {s}\n\tcallq *{s}\n", .{ s.text, gp(opt.regalloc.scratch_gp, .i64), gp(opt.regalloc.scratch_gp, .i64) })
+                    else
+                        try t.p("\tcallq {s}{s}\n", .{ s.text, if (t.m.format == .elf) "@PLT" else "" }),
                     .indirect => try t.p("\tcallq *{s}{s}(%rip)\n", .{ s.text, if (t.m.format == .coff) "" else "@GOTPCREL" }),
                     .blob => try writeBlob(t.m, s.text, t.l.f.out_args),
                 }

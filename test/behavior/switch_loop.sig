@@ -5,7 +5,6 @@ const expect = std.testing.expect;
 
 test "simple switch loop" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
         fn doTheTest() !void {
@@ -27,7 +26,6 @@ test "simple switch loop" {
 
 test "switch loop with ranges" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
         fn doTheTest() !void {
@@ -46,7 +44,6 @@ test "switch loop with ranges" {
 
 test "switch loop on enum" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
         const E = enum { a, b, c };
@@ -68,7 +65,6 @@ test "switch loop on enum" {
 
 test "switch loop with error set" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
         const E = error{ Foo, Bar, Baz };
@@ -90,7 +86,6 @@ test "switch loop with error set" {
 
 test "switch loop on tagged union" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
         const U = union(enum) {
@@ -119,7 +114,6 @@ test "switch loop on tagged union" {
 }
 
 test "switch loop dispatching instructions" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest; // TODO
 
     const S = struct {
@@ -168,7 +162,6 @@ test "switch loop dispatching instructions" {
 
 test "switch loop with pointer capture" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
         const U = union(enum) {
@@ -233,7 +226,6 @@ test "switch loop on larger than pointer integer" {
 
 test "switch loop on non-exhaustive enum" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
         const E = enum(u8) { a, b, c, _ };
@@ -254,7 +246,6 @@ test "switch loop on non-exhaustive enum" {
 }
 
 test "switch loop with discarded tag capture" {
-
     const S = struct {
         const U = union(enum) {
             a: u32,

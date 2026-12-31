@@ -54,7 +54,7 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
 pub fn generate(cg: *CodeGen, pt: Zcu.PerThread, func: *const InternPool.Key.Func) CodeGen.Error!bool {
     const zcu = pt.zcu;
     const mod = zcu.navFileScope(func.owner_nav).mod.?;
-    if (!front.wants(pt, mod, func, cg.air.instructions.len)) return false;
+    if (!front.wants(pt, mod, func, &cg.air)) return false;
     var cx = context(pt, mod, func.ty, cg.air, cg.liveness);
     cx.func = func;
     var failed: ?CodeGen.Error = null;

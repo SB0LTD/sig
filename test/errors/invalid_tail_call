@@ -1,6 +1,6 @@
 #sig build-obj {
 --name test -fno-emit-bin
--target x86_64-linux -fllvm
+-target x86_64-linux
 -Mroot=test.sig
 #}
 

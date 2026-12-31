@@ -46,7 +46,6 @@ var global_with_err: anyerror!u32 = error.SomeError;
 
 test "unwrap mutable global var" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     if (global_with_val) |v| {
         try expect(v == 0);
@@ -96,7 +95,6 @@ test "const result loc, runtime if cond, else unreachable" {
 
 test "if copies its payload" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
         fn doTheTest() !void {
@@ -130,7 +128,6 @@ test "if prongs cast to expected type instead of peer type resolution" {
 }
 
 test "if peer expressions inferred optional type" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     var self: []const u8 = "abcdef";
@@ -148,7 +145,6 @@ test "if peer expressions inferred optional type" {
 
 test "if-else expression with runtime condition result location is inferred optional" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const A = struct { b: u64, c: u64 };
     var d: bool = true;

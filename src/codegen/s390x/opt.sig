@@ -662,7 +662,7 @@ fn dataOf(sym: front.Sym) ?Mir.Target {
         .uav => |x| .{ .uav = x },
         .lazy => |x| .{ .lazy = .{ .kind = .const_data, .ty = x } },
         .lazy_code => |x| .{ .lazy = .{ .kind = .code, .ty = x } },
-        .name, .breakpoint, .assembly, .cas16, .count, .guard, .pause => null,
+        .name, .breakpoint, .assembly, .cas16, .count, .guard, .pause, .prefetch => null,
     };
 }
 
@@ -724,7 +724,7 @@ fn finish(cx: *const front.Ctx, places: []const ir.Place, p: *z.Code, syms: []co
                 const text = stack_protector.code(cx.target, &buf) orelse return no("a guard value");
                 @memcpy(o.bytes[r.at..][0..text.len], text);
             },
-            .uav, .lazy, .tls, .cas16, .count, .pause => return no("call of data"),
+            .uav, .lazy, .tls, .cas16, .count, .pause, .prefetch => return no("call of data"),
         }
     }
 

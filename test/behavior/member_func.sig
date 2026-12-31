@@ -27,7 +27,6 @@ const HasFuncs = struct {
 };
 
 test "standard field calls" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try expect(HasFuncs.one(0) == 1);
@@ -69,7 +68,6 @@ test "standard field calls" {
 }
 
 test "@field field calls" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try expect(@field(HasFuncs, "one")(0) == 1);

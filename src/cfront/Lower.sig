@@ -2997,6 +2997,10 @@ fn declRef(l: *Lower, node: Node.Index, decl: Node.Index) Error!Ref {
 fn threadLocal(l: *Lower, link: []const u8, defined: bool, local: bool, model0: ?aro.Attribute.Args.TlsModel, g: ?*Module.Global) Error!V {
     const m = l.m;
     if (g) |x| try m.need(x);
+    if (m.o.emulated_tls) {
+        const about = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = if (g) |x| try m.symOf(x) else try m.symNamed(link, false) });
+        return (try l.callNamed("__emutls_get_address", l.ptrRep(), &.{.{ .v = about }}, &.{l.ptrRep()})).v;
+    }
     const shared = m.o.pic and !m.o.pie;
     const model = model0 orelse (m.o.tls_model orelse @as(aro.Attribute.Args.TlsModel, if (shared) .@"global-dynamic" else if (defined or local) .@"local-exec" else .@"initial-exec"));
     const t = try machine.threadLocal(m, try m.quoted(link), model);

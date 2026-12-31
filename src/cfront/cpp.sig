@@ -607,6 +607,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
     defer c.deinit();
     c.o.pic = s.pic and !s.pie;
     c.o.pie = s.pie;
+    try cfront.checkModel(job, &c.o);
     c.o.visibility = if (s.hidden) .hidden else .default;
     c.o.debug_lines = s.debug;
     var lines: Lines = .{ .pp = pp, .c = &c, .arena = arena.allocator() };
@@ -674,6 +675,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
             .jump_tables = o.jump_tables and !(x.cpu.arch == .x86_64 and o.branches.landing),
             .off = o.off,
             .contract = if (pp.no_contract) .none else o.contract,
+            .emulated_tls = o.emulated_tls,
         },
         .debug = if (s.debug) .{ .types = s.debug_types, .ctx = &lines, .place = Lines.place } else null,
         .features = c.features,
@@ -1094,6 +1096,7 @@ fn testSaid(arena: Allocator, source: []const u8, triple: []const u8, extra: []c
         return e;
     };
     if (said) |parts| {
+        if (parts.len != j.messages.items.len) for (j.messages.items) |m| std.debug.print("{t}: {s}\n", .{ m.kind, m.text });
         try std.testing.expectEqual(parts.len, j.messages.items.len);
         for (parts, j.messages.items) |part, m| try std.testing.expect(m.kind == .warning and m.line != 0 and std.mem.find(u8, m.text, part) != null);
     }
@@ -1315,6 +1318,24 @@ const test_wide =
     \\int use(int n) { char *p = (char *)__builtin_alloca(n); p[0] = 1; V *list = new V[3]{1, 2, 3}; int r = member(list[1], &V::plain, &V::at, nullptr) + here++ + p[0]; delete[] list; return r + (int)sum(2, 5LL, 1.5, 6LL, 2.5) + (int)pass(once(), 2.0L).n; }
     \\int counter; int count() { return __atomic_add_fetch(&counter, 1, __ATOMIC_SEQ_CST); }
 ;
+
+test "C++: thread_local variables where a function finds them" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const source =
+        \\thread_local int first = 3;
+        \\inline thread_local int second = 4;
+        \\extern thread_local int third;
+        \\int sum() { static thread_local int inside; return first++ + second++ + third + inside++; }
+    ;
+    for ([_][]const u8{ "-O0", "-O2" }) |level| {
+        const text = try testText(arena.allocator(), source, "aarch64-linux-gnu", &.{ level, "-S", "-femulated-tls" });
+        for ([_][]const u8{ "__emutls_get_address", "__emutls_v.first:", "__emutls_t.second:" }) |x| try std.testing.expect(std.mem.find(u8, text, x) != null);
+        try std.testing.expect(std.mem.find(u8, text, "__emutls_v.third:") == null);
+        try std.testing.expect(std.mem.find(u8, text, "tls_object") == null);
+        try std.testing.expect(std.mem.find(u8, text, "tpidr_el0") == null);
+    }
+}
 
 test "C++ of 32 bits and more as objects" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);

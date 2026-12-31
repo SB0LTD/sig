@@ -108,7 +108,6 @@ test "@Pointer on @typeInfo round-trips sentinels" {
 }
 
 test "Type.Opaque" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const Opaque = opaque {};
@@ -125,7 +124,6 @@ fn add(a: i32, b: i32) i32 {
 }
 
 test "Type.Struct" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const A = @Struct(.auto, null, &.{ "x", "y" }, &.{ u8, u32 }, &@splat(.{}));
@@ -385,7 +383,6 @@ test "empty struct assigned to reified struct field" {
 }
 
 test "struct field names sliced at comptime from larger string" {
-
     const text =
         \\f1
         \\f2

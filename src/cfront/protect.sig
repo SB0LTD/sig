@@ -77,7 +77,7 @@ pub fn set(m: *Module, target: *const std.Target) Module.Error!void {
 /// The word at `off` from the thread pointer, in the first register.
 fn thread(m: *Module, off: i32) Module.Error![]const u8 {
     return switch (m.arch) {
-        .x86_64 => m.fmtText("\tmovq %fs:{d}, %rax\n", .{off}),
+        .x86_64 => m.fmtText("\tmovq %{s}:{d}, %rax\n", .{ if (m.o.code_model == .kernel) "gs" else "fs", off }),
         .x86 => m.fmtText("\tmovl %gs:{d}, %eax\n", .{off}),
         .aarch64 => m.fmtText("\tmrs x0, tpidr_el0\n\t{s} x0, [x0, #{d}]\n", .{ if (off < 0) "ldur" else "ldr", off }),
         .riscv64 => m.fmtText("\tld a0, {d}(tp)\n", .{off}),

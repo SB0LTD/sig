@@ -5,6 +5,7 @@
 //! a compile error (CodeGen.sig).
 
 const std = @import("std");
+const shell = @import("../shell.sig");
 const opt = @import("sig_opt");
 const front = @import("../opt.sig");
 const debug_vars = @import("../debug_vars.sig");
@@ -70,14 +71,25 @@ pub fn generate(pt: Zcu.PerThread, func_index: InternPool.Index, air: *const Air
     const zcu = pt.zcu;
     const func = zcu.funcInfo(func_index);
     const mod = zcu.navFileScope(func.owner_nav).mod.?;
+    if (@import("../code_model.sig").refusal(&mod.resolved_target.result, mod.code_model, zcu.comp.config.pic)) |what| {
+        front.why = what;
+        return null;
+    }
     if (!mod.resolved_target.result.cpu.has(.x86, .sse2)) {
         front.why = "a processor without SSE2";
         return null;
     }
-    var cx = context(pt, mod, func.ty, air.*, liveness);
+    if (shell.refusal(zcu, &mod.resolved_target.result, func.ty)) |x| {
+        front.why = x;
+        return null;
+    }
+    var cx = context(pt, mod, try shell.insideType(pt, &mod.resolved_target.result, func.ty), air.*, liveness);
     cx.func = &func;
     var out: ?Mir = null;
-    return if (try front.driveVars(&cx, &func, Job{ .cx = &cx, .func = &func, .out = &out })) out.? else null;
+    if (!try front.driveVars(&cx, &func, Job{ .cx = &cx, .func = &func, .out = &out })) return null;
+    errdefer out.?.deinit(zcu.gpa);
+    try shell.wrap(zcu, mod, func.ty, &out.?);
+    return out.?;
 }
 
 /// For `front.Inliner`: a function that is not being generated yet.
@@ -751,7 +763,7 @@ fn finish(cx: *const front.Ctx, places: []const ir.Place, owner: InternPool.Nav.
             .name => |name| x.target = if (name[0] == '@') .{ .raw = try gpa.dupe(u8, name) } else .{ .name = try gpa.dupe(u8, name) },
             .lazy => |ty| x.target = .{ .lazy = .{ .kind = .const_data, .ty = ty } },
             .lazy_code => |ty| x.target = .{ .lazy = .{ .kind = .code, .ty = ty } },
-            .breakpoint, .assembly, .cas16, .count, .guard, .pause => return no("address of an instruction"),
+            .breakpoint, .assembly, .cas16, .count, .guard, .pause, .prefetch => return no("address of an instruction"),
         } else switch (s.more.items[r.sym - s.syms.len]) {
             .raw => |name| x.target = .{ .raw = try gpa.dupe(u8, name) },
             .own => |o| {
