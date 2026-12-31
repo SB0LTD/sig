@@ -4969,6 +4969,11 @@ fn ensureDynsymHashCapacity(elf: *Elf, max_dynsym_count: u32) Error!void {
             if (elf.targetEndian() != std.lang.Endian.native) {
                 std.mem.byteSwap(info.Header(), header);
             }
+            // The section grew by the new buckets; what follows it is placed by this size.
+            const size = @sizeOf(info.Header()) + (new_nbucket + cur_dynsym_count) * @sizeOf(info.Int());
+            switch (elf.shdrPtr(elf.shndx.hash)) {
+                inline else => |shdr| elf.targetStore(&shdr.size, @intCast(size)),
+            }
         },
     }
     elf.fillDynsymHash();
@@ -21974,7 +21979,9 @@ fn unwindTableInput(elf: *Elf) ?unwind.Table.Input {
     if (elf.shndx.eh_frame_hdr == .UNDEF or !elf.mf.compacts) return null;
     const shndx = elf.shndx.eh_frame;
     return .{
-        .bytes = shndx.node(elf).slice(&elf.mf)[0..@intCast(shndx.size(elf))],
+        // The header only has the size of what files brought when all is in its place
+        // (`setInputSectionSizes`); behind the last entry are zeroes.
+        .bytes = shndx.node(elf).slice(&elf.mf),
         .address = shndx.vaddr(elf),
         .endian = elf.targetEndian(),
         .pointer_size = elf.targetPtrSize(),
