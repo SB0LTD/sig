@@ -407,8 +407,8 @@ const for_aro = [_][]const u8{
 const without_effect = [_][]const u8{
     "PIC",           "pic",             "PIE",           "pie",           "plt",          "ident",        "math-",       "rounding-math",
     "trapping-math", "signed-zeros",    "signaling-",    "honor-",        "fast-math",    "finite-math",  "unsafe-math", "associative-math",
-    "reciprocal-math", "fp-",           "fp",            "cx-",           "strict-",      "delete-null-", "stack-clash-protection",
-    "stack-check",   "inline",          "unroll-",       "vectorize",     "slp-",         "tree-",        "jump-tables", "optimize-sibling-calls",
+    "reciprocal-math", "fp-",           "fp",            "cx-",           "strict-",      "delete-null-",
+    "inline",          "unroll-",       "vectorize",     "slp-",         "tree-",        "jump-tables", "optimize-sibling-calls",
     "semantic-interposition", "lto",    "whole-program-vtables", "split-lto-unit", "color-", "diagnostics-", "caret-", "show-",
     "spell-checking", "message-length=", "error-limit=", "bracket-depth=", "constexpr-", "template-", "macro-backtrace-limit=", "debug-", "rtlib-", "addrsig-", "input-charset=UTF-8", "exec-charset=UTF-8",
     "file-prefix-map=", "standalone-debug", "limit-debug-info", "eliminate-", "merge-", "addrsig", "modules", "implicit-module", "module-",
@@ -578,6 +578,9 @@ fn codeFlag(job: *Job, x: *Flags, arg: []const u8) Error!void {
         o.protector = .strong;
     } else if (on and eql(u8, base, "stack-protector-all")) {
         o.protector = .all;
+    } else if (eql(u8, base, "stack-clash-protection") or eql(u8, base, "stack-check")) {
+        if (on and (x.cpu.arch.isWasm() or x.cpu.arch == .avr)) return dropped(job, arg);
+        o.probe = on;
     } else if (eql(u8, base, "unwind-tables") or eql(u8, base, "asynchronous-unwind-tables") or eql(u8, base, "exceptions")) {
         // One of them is enough, and `-fno-asynchronous-unwind-tables -funwind-tables` keeps them.
         if (on or !eql(u8, base, "exceptions")) o.unwind_tables = on;
@@ -1109,6 +1112,26 @@ test "stack protector: the size that counts, and alloca" {
         defer d.deinit();
         const text = try testCompile(&d, "extern void fill(void *);\nvoid f(int n) { fill(__builtin_alloca(n)); }\n", .c, &.{ "-O2", "-S", "-fstack-protector" });
         try testing.expect(std.mem.find(u8, text, "__stack_chk_fail") != null);
+    }
+}
+
+test "large frames and alloca touch every page, if asked" {
+    const source =
+        \\extern void fill(void *);
+        \\void middle(void) { char b[9000]; fill(b); }
+        \\void large(void) { char b[70000]; fill(b); }
+        \\void open(int n) { fill(__builtin_alloca(n)); }
+        \\
+    ;
+    inline for (all_elf) |triple| {
+        var sizes: [2]usize = undefined;
+        for (&sizes, [_][]const []const u8{ &.{ "-O2", "-c" }, &.{ "-O2", "-c", "-fstack-clash-protection" } }) |*size, args| {
+            var c: Case = try .init(triple);
+            defer c.deinit();
+            size.* = (try testCompile(&c, source, .c, args)).len;
+        }
+        // x86 always does it.
+        if (std.mem.startsWith(u8, triple, "x86-")) try testing.expect(sizes[1] == sizes[0]) else try testing.expect(sizes[1] > sizes[0]);
     }
 }
 

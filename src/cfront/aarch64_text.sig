@@ -278,7 +278,7 @@ pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
     const conf: arm64.Config = .{
         .lse = m.lse,
         .frame = true,
-        .probe = m.format == .coff,
+        .probe = m.o.probe or m.format == .coff,
         .dynamic = l.dynamic,
     };
     try arm64.select(f, s);

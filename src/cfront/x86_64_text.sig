@@ -80,10 +80,10 @@ const Text = struct {
         };
         const total = t.extra + fr.size;
         if (total != 0) {
-            if (!windows or total <= 4096) {
+            if (!(windows or t.m.o.probe) or total <= 4096) {
                 try t.p("\tsubq ${d}, %rsp\n", .{total});
             } else if (total <= 5 * 4096) {
-                // Windows gives the stack out page by page.
+                // Windows gives the stack out page by page, and elsewhere that is asked for.
                 for (0..total / 4096) |_| try t.p("\tsubq $4096, %rsp\n\torq $0, (%rsp)\n", .{});
                 if (total % 4096 != 0) try t.p("\tsubq ${d}, %rsp\n", .{total % 4096});
             } else {

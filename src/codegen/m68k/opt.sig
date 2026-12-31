@@ -492,6 +492,7 @@ const Job = struct {
             .naked = cc == .naked,
             .how = how,
             .refused = &refused,
+            .probe = cx.mod.stack_check,
         };
         if (cc != .auto) {
             // d2-d7, a2-a5 and fp2-fp7.

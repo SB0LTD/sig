@@ -3819,7 +3819,7 @@ pub fn allocate(l: *Lower, size: V, alignment: u32) Error!V {
     const al: i64 = @max(unit, alignment);
     const more_ = try l.binc(.add, l.ptr, size, unit - 1 + al);
     const n = if (unit == 1) more_ else try l.binc(.@"and", l.ptr, more_, -unit);
-    const text = machine.allocate(l.m.arch, l.m.format == .coff);
+    const text = machine.allocate(l.m.arch, l.m.o.probe or l.m.format == .coff);
     const p = (try l.blob(text, &.{.{ n, l.reg(0) }}, .{ .ret = .{ .{ .ty = l.ptr, .loc = l.reg(0) }, .{} } }))[0];
     if (al == 1) return p;
     return l.binc(.@"and", l.ptr, try l.binc(.add, l.ptr, p, al - 1), -al);

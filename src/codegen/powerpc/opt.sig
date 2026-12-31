@@ -605,6 +605,7 @@ const Job = struct {
         var conf = configOf(cx.target);
         conf.frame = !naked and !cx.mod.omit_frame_pointer;
         conf.naked = naked;
+        conf.probe = cx.mod.stack_check;
         try ppc.generate(&f, &s, conf, &sink);
         front.why = "a far jump, or a place far behind a symbol";
         var vars = try debug_vars.collect(cx.gpa, &f, b.vars[0..b.nvar]);

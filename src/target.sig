@@ -380,7 +380,7 @@ pub fn selfHostedBackendIsAsRobustAsLlvm(target: *const std.Target) bool {
 pub fn supportsStackProbing(target: *const std.Target, backend: std.lang.CompilerBackend) bool {
     return switch (backend) {
         .stage2_aarch64, .stage2_arm, .stage2_x86, .stage2_x86_64, .stage2_riscv64 => true,
-        .stage2_loongarch => @import("codegen/loongarch.sig").optimizes(target),
+        .stage2_loongarch, .stage2_mips, .stage2_m68k, .stage2_powerpc, .stage2_s390x, .stage2_sparc64 => supportsTailCall(target, backend),
         .stage2_llvm => target.os.tag != .windows and target.os.tag != .uefi and (target.cpu.arch.isX86()),
         else => false,
     };

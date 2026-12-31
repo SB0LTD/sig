@@ -389,6 +389,7 @@ const Job = struct {
             .frame = cc != .naked and !cx.mod.omit_frame_pointer,
             .varargs = zcu.typeToFunc(cx.fn_type).?.is_var_args,
             .naked = cc == .naked,
+            .probe = cx.mod.stack_check,
         }, &sink);
         front.why = "a far jump";
         var vars = try debug_vars.collect(cx.gpa, &f, b.vars[0..b.nvar]);

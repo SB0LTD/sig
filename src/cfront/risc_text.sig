@@ -321,7 +321,7 @@ fn Dynamic(comptime T: type, comptime own: u8) type {
 pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
     if (l.m.arch == .loongarch64) {
         try opt.loongarch64.select(l.f, s);
-        return body(Loong, l, s, .{ .in_order = l.m.in_order, .frame = true, .varargs = l.va.on });
+        return body(Loong, l, s, .{ .in_order = l.m.in_order, .frame = true, .varargs = l.va.on, .probe = l.m.o.probe });
     }
     const m = l.m;
     const f = l.f;
@@ -344,6 +344,7 @@ pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
         .c = false,
         .frame = true,
         .varargs = l.va.on,
+        .probe = l.m.o.probe,
     });
 }
 

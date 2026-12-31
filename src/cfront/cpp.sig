@@ -650,7 +650,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
             .has_base = machine.base(c.arch) != null,
             .get_stack = machine.getStack(c.arch),
             .end_stack = machine.endStack(c.arch),
-            .allocate = machine.allocate(c.arch, false),
+            .allocate = machine.allocate(c.arch, c.o.probe or c.format == .coff),
             .ctx = &b,
             .halves = Backend.halves,
             .threadLocal = Backend.threadLocal,
@@ -663,6 +663,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
         .o = .{
             .pic = c.o.pic,
             .pie = c.o.pie,
+            .probe = c.o.probe,
             .optimize = o.optimize,
             .small = o.small,
             .function_sections = o.function_sections,

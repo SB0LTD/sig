@@ -254,8 +254,7 @@ pub fn create(arena: Allocator, options: CreateOptions) !*Module {
             break :sp 0;
         }
 
-        if (options.global.any_c_source_files and !target_util.clangSupportsStackProtector(target))
-        {
+        if (options.global.any_c_source_files and !target_util.clangSupportsStackProtector(target)) {
             if (options.inherited.stack_protector) |x| {
                 if (x > 0) return error.StackProtectorUnsupportedByTarget;
             }

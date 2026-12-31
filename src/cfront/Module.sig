@@ -53,6 +53,8 @@ pub const Options = struct {
     /// protect.sig
     protector: @import("protect.sig").Level = .none,
     protector_buffer: u32 = 8,
+    /// -fstack-clash-protection, -fstack-check: large frames and `alloca` touch every page in turn.
+    probe: bool = false,
 };
 
 /// What a processor of ARM's 32-bit kind has.
