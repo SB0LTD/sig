@@ -420,6 +420,9 @@ pub const Flags = struct {
     /// WebAssembly: exceptions by the engine's own instructions.
     wasm_exceptions: bool = false,
     version: bool = false,
+    /// `-fc-front=zpm`, or SIG_C_FRONT=zpm around the compiler: plain C is read by zpm's front end, as C++
+    /// is, and not by Aro. For tests, until it reads all of C.
+    zpm_front: bool = false,
     /// What `-gcodeview` and `-gdwarf` say.
     codeview: ?bool = null,
     /// `-gsplit-dwarf`: the entries in a file next to the object, or in sections that linkers drop.
@@ -434,6 +437,7 @@ pub fn compile(job: *Job) Error!void {
     x.o.strict_align = strict(&x.cpu);
     x.o.contract = fuses(&x.cpu);
     if (job.environ_map.get("SIG_OPT_OFF")) |text| x.o.off = opt.passes.parse(text) orelse return job.fail("SIG_OPT_OFF names a pass that is not there: '{s}'", .{text});
+    if (job.environ_map.get("SIG_C_FRONT")) |name| x.zpm_front = try frontNamed(job, name);
     x.o.emulated_tls = @import("../target.sig").useEmulatedTls(job.target);
     // There they would take memory of the program, and nobody unwinds it.
     if (x.cpu.arch == .avr) x.o.unwind_tables = false;
@@ -450,7 +454,7 @@ pub fn compile(job: *Job) Error!void {
     if (missing(job.target)) |what| return job.fail("C for this target needs Clang: {s}", .{what});
     const source = x.source orelse return job.fail("no input file", .{});
     // Aro reads no blocks, and no Objective-C.
-    if (job.language == .cpp or job.language == .objc or job.language == .objcpp or (job.language == .c and hasBlocks(job.args))) {
+    if (job.language == .cpp or job.language == .objc or job.language == .objcpp or (job.language == .c and (x.zpm_front or hasBlocks(job.args)))) {
         try @import("cpp.sig").compile(job, &x);
         if (x.header) try command.writeHeader(job, &x, source);
         return;
@@ -469,6 +473,12 @@ pub fn compile(job: *Job) Error!void {
 }
 
 // The command line.
+
+fn frontNamed(job: *Job, name: []const u8) Error!bool {
+    if (eql(u8, name, "zpm")) return true;
+    if (eql(u8, name, "aro")) return false;
+    return job.fail("there is no front end '{s}' for C: zpm or aro", .{name});
+}
 
 fn hasBlocks(args: []const []const u8) bool {
     var on = false;
@@ -730,6 +740,8 @@ fn codeFlag(job: *Job, x: *Flags, arg: []const u8) Error!void {
         o.builtins = on and !x.freestanding;
     } else if (off and starts(u8, base, "builtin-")) {
         o.builtins = false;
+    } else if (on and starts(u8, base, "c-front=")) {
+        x.zpm_front = try frontNamed(job, base["c-front=".len..]);
     } else if (eql(u8, base, "gnu89-inline")) {
         o.gnu_inline = on;
     } else if (eql(u8, base, "emulated-tls")) {

@@ -117,7 +117,7 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
     switch (job.language) {
         .objc => s.o = .{ .c = true, .objc = true, .standard = 17, .rtti = false },
         .objcpp => s.o.objc = true,
-        // One with blocks, which Aro does not have.
+        // One with blocks, which Aro does not have, or by -fc-front=zpm.
         .c => s.o = .{ .c = true, .standard = 17, .exceptions = false, .rtti = false },
         else => {},
     }
@@ -140,6 +140,7 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
     var room: [2][2][]const u8 = undefined;
     for (x.o.branches.macros(x.cpu.arch, &room)) |k| try s.text.print(arena, "#define {s} {s}\n", .{ k[0], k[1] });
     try processor(job, x, &s);
+    s.o.gnu_inline = s.o.c and x.o.gnu_inline;
     const args = job.args;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -175,7 +176,14 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
         } else if (value(args, &i, "-U")) |macro| {
             try s.text.print(arena, "#undef {s}\n", .{macro});
         } else if (cut(u8, arg, "-std=")) |name| {
-            s.o.standard = (if (s.o.c) standardOfC(name) else standard(name)) orelse return job.fail("'{s}' is not supported: {s} is the oldest", .{ arg, if (s.o.c) "C99" else "C++17" });
+            if (s.o.c) {
+                const x_ = standardOfC(name) orelse return job.fail("'{s}' is no standard of C", .{arg});
+                s.o.standard = x_[0];
+                s.o.old = x_[1];
+            } else s.o.standard = standard(name) orelse return job.fail("'{s}' is not supported: C++17 is the oldest", .{arg});
+        } else if (eql(u8, arg, "-ansi") and s.o.c) {
+            s.o.standard = 11;
+            s.o.old = .c90;
         } else if (eql(u8, arg, "-w") or starts(u8, arg, "-W")) {
             // A name that is not known is one of Clang's other warnings.
             _ = s.o.warnings.flag(arg);
@@ -262,11 +270,16 @@ fn standard(name: []const u8) ?u8 {
     for ([_]Year{ .{ "17", 17 }, .{ "1z", 17 }, .{ "20", 20 }, .{ "2a", 20 }, .{ "23", 23 }, .{ "2b", 23 }, .{ "26", 26 }, .{ "2c", 26 } }) |y| if (eql(u8, year, y[0])) return y[1];
     return null;
 }
-/// C99 is read as C11, which has all of it.
-fn standardOfC(name: []const u8) ?u8 {
-    const year = cut(u8, name, "gnu") orelse cut(u8, name, "c") orelse return null;
-    const Year = struct { []const u8, u8 };
-    for ([_]Year{ .{ "99", 11 }, .{ "9x", 11 }, .{ "11", 11 }, .{ "1x", 11 }, .{ "17", 17 }, .{ "18", 17 }, .{ "23", 23 }, .{ "2x", 23 } }) |y| if (eql(u8, year, y[0])) return y[1];
+/// C90 and C99 are read as C11 with what they have besides it.
+const Standard = struct { u8, @FieldType(cxx.features.Options, "old") };
+fn standardOfC(name: []const u8) ?Standard {
+    const year = cut(u8, name, "gnu") orelse cut(u8, name, "iso9899:") orelse cut(u8, name, "c") orelse return null;
+    const Year = struct { []const u8, Standard };
+    for ([_]Year{
+        .{ "89", .{ 11, .c90 } },  .{ "90", .{ 11, .c90 } },  .{ "1990", .{ 11, .c90 } }, .{ "199409", .{ 11, .c90 } }, .{ "99", .{ 11, .c99 } },   .{ "9x", .{ 11, .c99 } },
+        .{ "1999", .{ 11, .c99 } }, .{ "11", .{ 11, .no } },   .{ "1x", .{ 11, .no } },    .{ "2011", .{ 11, .no } },    .{ "17", .{ 17, .no } },    .{ "18", .{ 17, .no } },
+        .{ "2017", .{ 17, .no } },  .{ "2018", .{ 17, .no } }, .{ "23", .{ 23, .no } },    .{ "2x", .{ 23, .no } },      .{ "2024", .{ 23, .no } },
+    }) |y| if (eql(u8, year, y[0])) return y[1];
     return null;
 }
 /// The macros that say what the processor and the system have besides the basics.
@@ -486,7 +499,7 @@ fn whole(job: *Job, x: *cfront.Flags) Error!void {
     const source = x.source orelse return job.fail("no input file", .{});
     const target = targetOf(job.target) orelse return job.fail("{s} for this target needs Clang", .{switch (job.language) {
         .objc, .objcpp => "Objective-C",
-        .c => "C with blocks",
+        .c => "C with blocks or -fc-front=zpm",
         else => "C++",
     }});
     var arena: std.heap.ArenaAllocator = .init(job.gpa);
@@ -1170,6 +1183,25 @@ test "standards" {
     try std.testing.expectEqual(@as(?u8, 26), standard("c++26"));
     try std.testing.expectEqual(@as(?u8, 20), standard("gnu++2a"));
     try std.testing.expectEqual(@as(?u8, null), standard("c++14"));
+}
+
+test "C by -fc-front=zpm" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const text = try testTextAs(arena.allocator(), .c,
+        \\#ifdef __STDC_VERSION__
+        \\#error
+        \\#endif
+        \\#ifdef __cplusplus
+        \\#error
+        \\#endif
+        \\int one();
+        \\main(a, b) char **b; { return one(a, 2.0) + undeclared(b); }
+        \\
+    , "x86_64-linux-gnu", &.{ "-fc-front=zpm", "-std=gnu89", "-S", "-O1" });
+    for ([_][]const u8{ "main:", "call", "one", "undeclared" }) |part| try std.testing.expect(std.mem.find(u8, text, part) != null);
+    try std.testing.expectEqual(Standard{ 11, .c99 }, standardOfC("gnu99").?);
+    try std.testing.expectEqual(@as(?Standard, null), standardOfC("c++20"));
 }
 
 test "more room for everything" {
