@@ -133,6 +133,8 @@ mir_strings: std.HashMapUnmanaged(
 mir_locals: std.ArrayList(Mir.Local) = .empty,
 mir_table: std.ArrayList(Mir.Inst.Index) = .empty,
 mir_coverage: std.ArrayList(Mir.Inst.Index) = .empty,
+/// From opt.sig, which is the last thing that can fail when there is one.
+mir_places: @FieldType(Mir, "places") = .{},
 /// Whether to count for `-ffuzz`.
 coverage: bool = false,
 
@@ -1110,6 +1112,7 @@ pub fn generate(
     }
 
     const optimized = Zcu.have_optimizer and try @import("opt.sig").generate(&function, &func, &call_info);
+    errdefer function.mir_places.deinit(gpa);
     if (Zcu.have_optimizer and !optimized and @import("../opt.sig").unheard(zcu, mod, &func, air.*))
         return function.fail("-fsanitize-thread without LLVM: atomic operations in a function that cannot be translated: {s}", .{@import("../opt.sig").why});
     if (!optimized) function.gen(&file.zir.?, func_zir.inst, &func, call_info.air_arg_count) catch |err| switch (err) {
@@ -1132,6 +1135,7 @@ pub fn generate(
         .locals = function.mir_locals.toOwnedSliceAssert(),
         .table = function.mir_table.toOwnedSliceAssert(),
         .coverage = function.mir_coverage.toOwnedSliceAssert(),
+        .places = function.mir_places,
         .frame_locs = function.frame_locs.toOwnedSlice(),
     };
 }

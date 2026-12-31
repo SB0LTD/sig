@@ -15,6 +15,7 @@ const Lower = @import("Lower.sig");
 const abi = @import("abi.sig");
 const stack_protector = @import("../stack_protector.sig");
 const coverage = @import("../coverage.sig");
+const debug_places = @import("../debug_places.sig");
 const bits = @import("bits.sig");
 const Register = bits.Register;
 
@@ -36,6 +37,7 @@ fn context(cg: *CodeGen, call_info: *const CodeGen.CallMCValues) front.Ctx {
         .mod = cg.mod,
         .target = cg.target,
         .fn_type = cg.fn_type,
+        .follows = cg.mod.optimize_mode != .debug,
         .can = .{
             .wide = cg.hasFeature(.avx2),
             .mul32 = cg.hasFeature(.sse4_1),
@@ -310,8 +312,11 @@ fn write(cg: *CodeGen, cx: *const front.Ctx, func: *const InternPool.Key.Func, c
         .line = .{ .line = func.rbrace_line, .column = func.rbrace_column },
         .saves = if (saved_sse == 0) null else .{ .regs = lostLow(&f), .exits = try s.take(Mir.Inst.Index, f.nb) },
     };
+    defer sink.points.deinit(cg.gpa);
     _ = try emit.run(&f, &s, conf, &r, &sink);
     try sink.patch();
+    // The last thing that can fail.
+    if (b.follow) cg.mir_places = try debug_places.collect(cg.gpa, cg.pt.zcu, &f, b.vars[0..b.nvar], sink.points.items);
 }
 
 /// Machine instructions to Mir.
@@ -339,6 +344,8 @@ const Sink = struct {
         n: usize = 0,
     },
     scope: u32 = 0,
+    /// Those of `ir.Func.vars`. They are no instructions: these are the same without them.
+    points: std.ArrayList(debug_places.Places.Point) = .empty,
 
     const Fix = struct { inst: Mir.Inst.Index, to: B };
     const Tag = Mir.Inst.FixedTag;
@@ -462,6 +469,9 @@ const Sink = struct {
     }
     pub fn label(s: *Sink, b: B) !void {
         s.labels[b] = @intCast(s.cg.mir_instructions.len);
+    }
+    pub fn point(s: *Sink, _: u32, less: bool) !void {
+        try s.points.append(s.cg.gpa, .{ .at = @intCast(s.cg.mir_instructions.len), .less = less });
     }
     fn jump(s: *Sink, i: Mir.Inst.Index, to: B) !void {
         if (s.nfix == s.fix.len) return error.NoSpace;

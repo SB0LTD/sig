@@ -16,6 +16,7 @@ const Select = @import("Select.sig");
 const isIndirect = @import("../aarch64.sig").isIndirect;
 const stack_protector = @import("../stack_protector.sig");
 const coverage = @import("../coverage.sig");
+const debug_places = @import("../debug_places.sig");
 const Instruction = @import("encoding.sig").Instruction;
 
 const ir = opt.ir;
@@ -34,6 +35,7 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
         .mod = mod,
         .target = &mod.resolved_target.result,
         .fn_type = .fromInterned(func_ty),
+        .follows = mod.optimize_mode != .debug,
         .can = .{ .mul32 = true, .small = true, .round = true, .fma = true, .clz = true, .ctz = true, .popcnt = true, .half = true },
         .arch = .{ .aarch64 = abi },
         .tail = ir.Loc.gp(30),
@@ -211,6 +213,9 @@ const Job = struct {
         const lines = try gpa.alloc(arm64.Words.Line, if (cx.mod.strip) 0 else room);
         defer gpa.free(lines);
         sink.lines = lines;
+        const points = try gpa.alloc(arm64.Words.Point, if (b.follow) room else 0);
+        defer gpa.free(points);
+        sink.points = points;
         try arm64.generate(&f, &s, .{
             .lse = cx.target.cpu.has(.aarch64, .lse),
             .frame = !cx.mod.strip or !cx.mod.omit_frame_pointer,
@@ -220,7 +225,18 @@ const Job = struct {
         }, &sink);
         front.why = "a far jump";
         try sink.finish();
-        j.out.* = try finish(cx, &f, &sink, b.syms[0..b.nsym]);
+        var mir = try finish(cx, &f, &sink, b.syms[0..b.nsym]);
+        if (b.follow) {
+            errdefer mir.deinit(gpa);
+            // More than there is room for: only what stays in one place is shown.
+            if (sink.np > points.len) f.vars.locations = &.{};
+            const told = points[0..@min(sink.np, points.len)];
+            const kept = try gpa.alloc(debug_places.Places.Point, told.len);
+            defer gpa.free(kept);
+            for (told, kept) |x, *y| y.* = .{ .at = x.at, .less = x.less };
+            mir.places = try debug_places.collect(gpa, zcu, &f, b.vars[0..b.nvar], kept);
+        }
+        j.out.* = mir;
     }
 };
 

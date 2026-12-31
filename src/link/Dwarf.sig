@@ -824,7 +824,7 @@ const Unit = struct {
         } else if (sec == &dwarf.debug_rnglists.section) fill: {
             tw.writeByte(DW.RLE.end_of_list) catch unreachable;
             break :fill DW.RLE.end_of_list;
-        } else unreachable;
+        } else if (sec == &dwarf.debug_loclists.section) DW.LLE.end_of_list else unreachable;
         assert(tw.end == unit.trailer_len);
         tw.splatByteAll(fill_byte, len - unit.trailer_len) catch unreachable;
         assert(tw.end == len);
@@ -958,6 +958,13 @@ const Entry = struct {
                 assert(fw.end == extended_op_bytes + op_len_bytes);
                 if (len > 2) fw.writeByte(DW.LNE.padding) catch unreachable;
             },
+        } else if (sec == &dwarf.debug_loclists.section) {
+            // Every list is found by its own offset; what an entry leaves behind looks like empty ones.
+            comptime assert(DW.LLE.end_of_list == 0);
+            const zeros = try dwarf.gpa.alloc(u8, len);
+            defer dwarf.gpa.free(zeros);
+            @memset(zeros, 0);
+            return dwarf.getFile().?.writePositionalAll(io, zeros, sec.off(dwarf) + unit.off + unit.header_len + start);
         } else assert(!sec.pad_entries_to_ideal and len == 0);
         assert(fw.end <= len);
         try dwarf.getFile().?.writePositionalAll(io, fw.buffered(), sec.off(dwarf) + unit.off + unit.header_len + start);
@@ -1519,6 +1526,35 @@ pub const WipNav = struct {
         if (opt_name) |name| try wip_nav.strp(name);
         try wip_nav.refType(ty);
         try wip_nav.infoExprLoc(loc);
+        wip_nav.any_children = true;
+    }
+
+    /// The same for a variable that moves. `list`: the entries of a list of locations whose
+    /// addresses count from the start of the function, and its end.
+    pub fn genLocalVarLocations(wip_nav: *WipNav, tag: LocalVarTag, name: []const u8, ty: Type, list: []const u8) UpdateError!void {
+        wip_nav.genLocalVarLocationsWriterError(tag, name, ty, list) catch |err| switch (err) {
+            error.WriteFailed => return error.OutOfMemory,
+            else => |e| return e,
+        };
+    }
+    fn genLocalVarLocationsWriterError(wip_nav: *WipNav, tag: LocalVarTag, name: []const u8, ty: Type, list: []const u8) (UpdateError || Writer.Error)!void {
+        assert(wip_nav.func != .none);
+        const dwarf = wip_nav.dwarf;
+        const llw = &wip_nav.debug_loclists.writer;
+        try wip_nav.abbrevCode(switch (tag) {
+            .arg => .arg_locations,
+            .local_var => .local_var_locations,
+        });
+        try wip_nav.strp(name);
+        try wip_nav.refType(ty);
+        try wip_nav.infoSectionOffset(.debug_loclists, wip_nav.unit, wip_nav.entry, @intCast(llw.end));
+        try llw.writeByte(DW.LLE.base_address);
+        try wip_nav.externalReloc(&dwarf.debug_loclists.section, .{
+            .source_off = @intCast(llw.end),
+            .target_sym = wip_nav.func_sym_index,
+        });
+        try llw.splatByteAll(0, @backingInt(dwarf.address_size));
+        try llw.writeAll(list);
         wip_nav.any_children = true;
     }
 
@@ -5055,6 +5091,28 @@ fn flushWriterError(dwarf: *Dwarf, pt: Zcu.PerThread) (UpdateError || Writer.Err
         dwarf.debug_line_str.section.dirty = false;
     }
     if (dwarf.debug_loclists.section.dirty) {
+        for (dwarf.debug_loclists.section.units.items) |*unit| {
+            header_aw.clearRetainingCapacity();
+            try header_aw.ensureTotalCapacity(unit.header_len);
+            const unit_len = (if (unit.next.unwrap()) |next_unit|
+                dwarf.debug_loclists.section.getUnit(next_unit).off
+            else
+                dwarf.debug_loclists.section.len) - unit.off - dwarf.unitLengthBytes();
+            switch (dwarf.format) {
+                .@"32" => hw.writeInt(u32, @intCast(unit_len), dwarf.endian) catch unreachable,
+                .@"64" => {
+                    hw.writeInt(u32, std.math.maxInt(u32), dwarf.endian) catch unreachable;
+                    hw.writeInt(u64, unit_len, dwarf.endian) catch unreachable;
+                },
+            }
+            hw.writeInt(u16, 5, dwarf.endian) catch unreachable;
+            hw.writeByte(@backingInt(dwarf.address_size)) catch unreachable;
+            hw.writeByte(0) catch unreachable;
+            // Lists are not counted: each is found by its offset in the section.
+            hw.writeInt(u32, 0, dwarf.endian) catch unreachable;
+            try unit.replaceHeader(&dwarf.debug_loclists.section, dwarf, header_aw.written());
+            try unit.writeTrailer(&dwarf.debug_loclists.section, dwarf);
+        }
         dwarf.debug_loclists.section.dirty = false;
     }
     if (dwarf.debug_rnglists.section.dirty) {
@@ -5323,6 +5381,8 @@ const AbbrevCode = enum {
     comptime_value_field_comptime_state,
     comptime_value_elem_runtime_bits,
     comptime_value_elem_comptime_state,
+    arg_locations,
+    local_var_locations,
 
     const decl_bytes = uleb128Bytes(@backingInt(AbbrevCode.decl_instance_extern_func));
     comptime {
@@ -6213,6 +6273,22 @@ const AbbrevCode = enum {
                 .{ .name, .strp },
                 .{ .type, .ref_addr },
                 .{ .location, .exprloc },
+            },
+        },
+        .arg_locations = .{
+            .tag = .formal_parameter,
+            .attrs = &.{
+                .{ .name, .strp },
+                .{ .type, .ref_addr },
+                .{ .location, .sec_offset },
+            },
+        },
+        .local_var_locations = .{
+            .tag = .variable,
+            .attrs = &.{
+                .{ .name, .strp },
+                .{ .type, .ref_addr },
+                .{ .location, .sec_offset },
             },
         },
         .unnamed_arg = .{

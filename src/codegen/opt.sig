@@ -62,6 +62,8 @@ pub const Ctx = struct {
     tail: ?u32 = null,
     /// The function's variables stay in memory, for the debug information (`Build.vars`).
     vars: bool = false,
+    /// The generator can say where the variables of optimized code are (debug_places.sig).
+    follows: bool = false,
     /// The same function as `func`, where a backend cannot do all that `func` asks for: only for
     /// the names of its arguments.
     named: ?*const InternPool.Key.Func = null,
@@ -425,7 +427,10 @@ pub fn start(cg: *const Ctx, s: *ir.Scratch, f: *ir.Func, insts: u32) Error!Buil
             32 => .i32,
             else => .i64,
         },
-        .vars = if (cg.vars and cc != .naked) try s.take(Build.Var, airs + 256) else &.{},
+        .vars = if ((cg.vars or cg.follows) and cc != .naked) try s.take(Build.Var, airs + 256) else &.{},
+        // With and without debug information alike, as above.
+        .said = if (cg.follows and cc != .naked) try s.take(opt.variables.Said, airs + 256) else &.{},
+        .follow = cg.follows and !cg.vars and !cg.mod.strip,
     };
     f.strict = cg.can.strict;
     if (cg.func) |func| {
@@ -567,6 +572,8 @@ pub const Inliner = struct {
         if ((cg.mod.sanitize_thread or cg.mod.fuzz) and info.analysisUnordered(&cg.pt.zcu.intern_pool).disable_instrumentation) return no("no instrumentation");
         var named = cg.*;
         named.func = &info;
+        // Only the function that the copy is in shows its variables.
+        named.follows = false;
         var s: ir.Scratch = .{ .mem = mem };
         var f: ir.Func = undefined;
         const b = try start(&named, &s, &f, insts);
@@ -813,6 +820,13 @@ pub const Build = struct {
     /// With `Ctx.vars`: the arguments and variables of the function, but not of what is inlined.
     vars: []Var = &.{},
     nvar: usize = 0,
+    /// The variables stay where they are and the optimizer says where that is, which is all that
+    /// happens for `vars` then.
+    follow: bool = false,
+    said: []opt.variables.Said = &.{},
+    nsaid: usize = 0,
+    /// Variables without a slot so far.
+    loose_vars: u32 = 0,
     /// What `read` and `write` get may be at any address, whatever its type says.
     rough: bool = false,
     /// With `Can.strict`: at what multiple it is at least; 0: as its type says.
@@ -2517,7 +2531,7 @@ pub const Build = struct {
             else if (b.flat(ty) == null) try b.keep(vs) else try b.read(ty, vs[0], 0, false);
             b.nargs += 1;
         };
-        if (b.vars.len != 0) try b.nameArguments(info);
+        if (b.follow or (b.vars.len != 0 and b.cg.vars)) try b.nameArguments(info);
         try b.point();
         try b.body(cg.air.getMainBody());
         if (!b.done) _ = try b.add(.{ .op = .unreach });
@@ -2528,6 +2542,7 @@ pub const Build = struct {
             b.cur = @intCast(i);
             _ = try b.add(.{ .op = .unreach });
         }
+        if (b.follow) b.finishVars();
     }
 
     // Debug information.
@@ -2557,10 +2572,69 @@ pub const Build = struct {
                 continue;
             }
             if (!ty.hasRuntimeBits(zcu)) continue;
-            if (given == b.nargs) return no("argument place");
-            try b.nameValue(name, true, ty, b.args[given]);
+            if (given == b.nargs) {
+                if (b.follow) return;
+                return no("argument place");
+            }
+            if (b.follow) b.followValue(name, true, ty, b.args[given]) else try b.nameValue(name, true, ty, b.args[given]);
             given += 1;
         }
+    }
+
+    // The same for optimized code. Nothing here may add an instruction or fail: the code is the same
+    // with debug information and without.
+
+    /// The value `x` has a name from here on.
+    fn followValue(b: *Build, name: []const u8, arg: bool, ty: Type, x: []const V) void {
+        const fl = b.flat(ty) orelse {
+            // It is in memory, and this is its address.
+            if (x.len == 1) b.followPointer(name, arg, ty, x[0]);
+            return;
+        };
+        if (x.len != fl.n) return;
+        const mark = b.nsaid;
+        for (x, fl.off[0..fl.n], 0..) |v, off, k| if (!b.say(off, fl.bytes(k), v)) {
+            b.nsaid = mark;
+            return;
+        };
+        b.addLoose(name, arg, ty, false);
+    }
+    /// The variable is at the address `p`.
+    fn followPointer(b: *Build, name: []const u8, arg: bool, ty: Type, p: V) void {
+        const d = &b.f.insts[p];
+        if (d.op == .slot and d.imm == 0) {
+            b.f.slots[d.aux].name = 1;
+            b.addVar(.{ .name = name, .arg = arg, .ty = ty, .at = .{ .slot = d.aux } }) catch {};
+            return;
+        }
+        if (b.say(0, b.ptr.size(), p)) b.addLoose(name, arg, ty, true);
+    }
+    fn addLoose(b: *Build, name: []const u8, arg: bool, ty: Type, behind: bool) void {
+        const n = opt.variables.no_memory + b.loose_vars;
+        b.loose_vars += 1;
+        b.addVar(.{ .name = name, .arg = arg, .ty = ty, .at = if (behind) .{ .pointer = n } else .{ .slot = n } }) catch {};
+    }
+    fn say(b: *Build, off: u32, size: u32, v: V) bool {
+        if (b.nsaid == b.said.len) return false;
+        const last = b.f.blocks[b.cur].last;
+        b.said[b.nsaid] = .{
+            .slot = opt.variables.no_memory + b.loose_vars,
+            .off = off,
+            .size = size,
+            // At the start of a block: `finishVars` knows its first instruction.
+            .at = if (last == none) b.cur else last,
+            .behind = last != none,
+            .value = v,
+        };
+        b.nsaid += 1;
+        return true;
+    }
+    fn finishVars(b: *Build) void {
+        for (b.said[0..b.nsaid]) |*x| {
+            if (!x.behind) x.at = b.f.blocks[x.at].first;
+        }
+        b.f.vars.said = b.said[0..b.nsaid];
+        b.f.vars.wanted = true;
     }
     /// A copy that stays, whatever happens to the value.
     fn nameValue(b: *Build, name: []const u8, arg: bool, ty: Type, x: []const V) Error!void {
@@ -2570,7 +2644,8 @@ pub const Build = struct {
         try b.addVar(.{ .name = name, .arg = arg, .ty = ty, .at = .{ .slot = slot } });
     }
     fn nameVar(b: *Build, tag: Air.Inst.Tag, operand: Air.Inst.Ref, text: Air.NullTerminatedString) Error!void {
-        if (b.vars.len == 0 or b.inlined != 0) return;
+        if (b.follow) return b.followVar(tag, operand, text);
+        if (b.vars.len == 0 or !b.cg.vars or b.inlined != 0) return;
         const zcu = b.cg.pt.zcu;
         const name: []const u8 = text.toSlice(b.cg.air);
         const arg = tag == .dbg_arg_inline;
@@ -2594,6 +2669,26 @@ pub const Build = struct {
         b.f.slots[slot].keep = true;
         try b.store(b.ptr, try b.slotAddr(slot), 0, p);
         try b.addVar(.{ .name = name, .arg = false, .ty = ty, .at = .{ .pointer = slot } });
+    }
+    fn followVar(b: *Build, tag: Air.Inst.Tag, operand: Air.Inst.Ref, text: Air.NullTerminatedString) void {
+        // Copies of other functions have no places of their own.
+        if (b.inlined != 0 or b.scope != 0) return;
+        const zcu = b.cg.pt.zcu;
+        const name: []const u8 = text.toSlice(b.cg.air);
+        const arg = tag == .dbg_arg_inline;
+        if (name.len == 0 and !arg) return;
+        const oty = b.cg.typeOf(operand);
+        const ty = if (tag == .dbg_var_ptr) oty.childType(zcu) else oty;
+        if (operand.toInterned()) |x| {
+            if (tag != .dbg_var_ptr) b.addVar(.{ .name = name, .arg = arg, .ty = ty, .at = .{ .known = .fromInterned(x) } }) catch {};
+            return;
+        }
+        if (!ty.hasRuntimeBits(zcu)) return;
+        const at = b.val[@backingInt(operand.toIndex().?)];
+        if (at == none) return;
+        const x = b.leaves[at..][0..b.count(oty)];
+        if (tag != .dbg_var_ptr) return b.followValue(name, arg, ty, x);
+        if (x.len == 1) b.followPointer(name, arg, ty, x[0]);
     }
     fn addVar(b: *Build, x: Var) Error!void {
         if (b.nvar == b.vars.len) return error.NoSpace;

@@ -65,10 +65,13 @@ const Func = struct {
     items: []const Item,
     /// The names of its variables.
     text: []const u8,
+    /// Of `Item.moving`.
+    parts: []const Part,
 
     fn deinit(func: Func, gpa: Allocator) void {
         gpa.free(func.items);
         gpa.free(func.text);
+        gpa.free(func.parts);
     }
 };
 
@@ -83,10 +86,23 @@ const Item = union(enum) {
     variable: struct { name: Name, type: InternPool.Index, reg: u32, offset: i32, by_address: bool = false },
     number: struct { name: Name, type: InternPool.Index, value: Number },
     constant: struct { name: Name, value: InternPool.Index },
+    /// One that is now here and now there: `n` of the parts from `first` on.
+    moving: struct { name: Name, type: InternPool.Index, arg: bool, by_address: bool, first: u32, n: u32 },
 
     const Name = struct { start: u32, len: u32 };
 };
 pub const Number = union(enum) { u: u64, i: i64 };
+
+/// Between two places in the code `size` bytes of a variable from `off` on are there; `whole`: these
+/// are all. Registers have DWARF's numbers.
+pub const Part = struct {
+    start: u32,
+    end: u32,
+    off: u32,
+    size: u32,
+    whole: bool,
+    at: union(enum) { reg: u32, memory: struct { reg: u32, offset: i32 } },
+};
 
 /// Where a variable is while its function runs.
 pub const Loc = union(enum) {
@@ -266,6 +282,8 @@ pub const WipFunc = struct {
     gpa: Allocator,
     items: std.ArrayList(Item) = .empty,
     text: std.ArrayList(u8) = .empty,
+    /// For `addMoving`.
+    parts: std.ArrayList(Part) = .empty,
     prologue_end: u32 = 0,
     /// How many inlined calls are open.
     depth: u32 = 0,
@@ -273,6 +291,7 @@ pub const WipFunc = struct {
     fn deinit(w: *WipFunc) void {
         w.items.deinit(w.gpa);
         w.text.deinit(w.gpa);
+        w.parts.deinit(w.gpa);
     }
     /// From `pc` on the code belongs to this line. Lines count from the declaration of the
     /// function, inlined or not, that is being generated; columns count from 0.
@@ -311,6 +330,13 @@ pub const WipFunc = struct {
             .unknown => return,
         });
     }
+    /// Its parts are those in `parts` from `first` on. `by_address`: they are of its address.
+    pub fn addMoving(w: *WipFunc, opt_name: ?[]const u8, ty: InternPool.Index, arg: bool, by_address: bool, first: usize) Allocator.Error!void {
+        const n = w.parts.items.len - first;
+        if (n == 0) return;
+        const name = try w.addName(opt_name orelse return);
+        try w.items.append(w.gpa, .{ .moving = .{ .name = name, .type = ty, .arg = arg, .by_address = by_address, .first = @intCast(first), .n = @intCast(n) } });
+    }
     pub fn addConstant(w: *WipFunc, opt_name: ?[]const u8, value: InternPool.Index) Allocator.Error!void {
         const name = try w.addName(opt_name orelse return);
         try w.items.append(w.gpa, .{ .constant = .{ .name = name, .value = value } });
@@ -327,6 +353,7 @@ pub fn startFunc(codeview: *CodeView, zcu: *const Zcu, func_index: InternPool.In
     const w = &codeview.wip;
     w.items.clearRetainingCapacity();
     w.text.clearRetainingCapacity();
+    w.parts.clearRetainingCapacity();
     w.prologue_end = 0;
     w.depth = 0;
     const func = zcu.funcInfo(func_index);
@@ -341,6 +368,8 @@ pub fn finishFunc(codeview: *CodeView, zcu: *const Zcu, func_index: InternPool.I
     const items = try gpa.dupe(Item, w.items.items);
     errdefer gpa.free(items);
     const text = try gpa.dupe(u8, w.text.items);
+    errdefer gpa.free(text);
+    const parts = try gpa.dupe(Part, w.parts.items);
     const gop = codeview.funcs.getOrPutAssumeCapacity(zcu.funcInfo(func_index).owner_nav);
     if (gop.found_existing) gop.value_ptr.deinit(gpa);
     gop.value_ptr.* = .{
@@ -349,6 +378,7 @@ pub fn finishFunc(codeview: *CodeView, zcu: *const Zcu, func_index: InternPool.I
         .prologue_end = w.prologue_end,
         .items = items,
         .text = text,
+        .parts = parts,
     };
 }
 /// The function is not described: it failed, or its module has no debug information.
@@ -1168,6 +1198,7 @@ const Builder = struct {
                 try b.fix(&b.symbol_fixes, at, cv.block_offset_at, si);
             },
             .leave_block => if (shown[i]) try b.symbol(&b.symbols, cv.end, .{cv.S.end}),
+            .moving => |x| try b.moving(func, x, si, where),
             else => try b.variable(func, items[i]),
         };
         i = 0;
@@ -1248,7 +1279,7 @@ const Builder = struct {
                 if (item == .leave_inline and items[first] != .enter_inline) return error.Internal;
                 if (item == .leave_block and items[first] != .enter_block) return error.Internal;
             },
-            .variable, .number, .constant => if (depth == 0) for (open.items) |block| {
+            .variable, .number, .constant, .moving => if (depth == 0) for (open.items) |block| {
                 shown[block] = true;
             },
             .line => {},
@@ -1337,6 +1368,39 @@ const Builder = struct {
         return inlinee;
     }
 
+    fn moving(b: *Builder, func: *const Func, x: @FieldType(Item, "moving"), si: Coff.Symbol.Index, where: Place) WriteError!void {
+        const ty: Type = .fromInterned(x.type);
+        if (!b.hasBits(ty)) return;
+        var index = try b.useWhole(ty);
+        if (x.by_address) index = try b.addType(cv.reference, .{ index, @as(u8, @intCast(Type.ptrAbiSize(b.zcu.?.getTarget()))) });
+        try b.symbol(&b.symbols, cv.local, .{ index, @as(u16, if (x.arg) cv.Local.param else 0), nameIn(func, x.name) });
+        for (func.parts[x.first..][0..x.n]) |*p| {
+            const reg = (switch (p.at) {
+                .reg => |r| b.cpu.part(r, p.size),
+                .memory => |m| b.cpu.register(m.reg),
+            }) orelse continue;
+            var start = p.start;
+            while (start < p.end) {
+                // The length has 16 bits.
+                const len: u16 = @intCast(@min(p.end - start, 0xf000));
+                const range: cv.Range = .{ .offset = where.offset + start, .segment = where.section, .len = len };
+                const at = b.symbols.items.len;
+                switch (p.at) {
+                    .reg => if (p.whole)
+                        try b.symbol(&b.symbols, cv.defrangeRegister, .{ reg, range })
+                    else
+                        try b.symbol(&b.symbols, cv.defrangeSubfieldRegister, .{ reg, @as(u12, @intCast(p.off)), range }),
+                    .memory => |m| if (p.whole)
+                        try b.symbol(&b.symbols, cv.defrangeRegisterRel, .{ reg, m.offset, range })
+                    else
+                        try b.symbol(&b.symbols, cv.defrangeRegisterRelPart, .{ reg, @as(u12, @intCast(p.off)), m.offset, range }),
+                }
+                // The place of the code comes behind the register, its flags and one number more.
+                try b.fix(&b.symbol_fixes, at, if (p.at == .reg and p.whole) 8 else 12, si);
+                start += len;
+            }
+        }
+    }
     fn variable(b: *Builder, func: *const Func, item: Item) WriteError!void {
         const zcu = b.zcu.?;
         switch (item) {

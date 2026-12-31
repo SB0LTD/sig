@@ -17,6 +17,8 @@ owned_reloc_names: []const [*:0]const u8 = &.{},
 marks: []const Mark = &.{},
 /// The names of variables in `marks`.
 mark_names: []const u8 = &.{},
+/// Where variables are in optimized code. Points count the instructions of the body in front of them.
+places: @import("../debug_places.sig").Places = .{},
 
 pub const Mark = struct {
     /// How many instructions of the body follow.
@@ -117,6 +119,7 @@ pub fn deinit(mir: *Mir, gpa: std.mem.Allocator) void {
     gpa.free(mir.owned_reloc_names);
     gpa.free(mir.marks);
     gpa.free(mir.mark_names);
+    mir.places.deinit(gpa);
     mir.* = undefined;
 }
 
@@ -169,6 +172,18 @@ fn emitAll(
     emitInstructionsBackward(w, mir.body) catch unreachable;
     const body_end: u32 = @intCast(w.end);
     emitInstructionsBackward(w, mir.epilogue) catch unreachable;
+    if (mir.places.vars.len != 0) {
+        const starts = try zcu.gpa.alloc(u32, mir.places.points.len);
+        defer zcu.gpa.free(starts);
+        for (mir.places.points, starts) |p, *start| start.* = body_end - Instruction.size * (@as(u32, @intCast(mir.body.len)) - p.at) - @intFromBool(p.less);
+        const endian = target.cpu.arch.endian();
+        switch (debug_output) {
+            .dwarf => |dwarf| try mir.places.describe(zcu.gpa, link.File.Dwarf.Loc, dwarf, starts, endian),
+            .dwarf2 => |dwarf| try mir.places.describe(zcu.gpa, link.File.Dwarf2.Loc, dwarf, starts, endian),
+            .code_view => |wip| try mir.places.describeCodeView(wip, starts),
+            .eh_frame, .none => {},
+        }
+    }
     switch (debug_output) {
         .code_view => |wip| {
             wip.setPrologueEnd(Instruction.size * mir.prologue.len);

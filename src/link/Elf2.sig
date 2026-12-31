@@ -72,6 +72,7 @@ shndx: struct {
     debug_frame: Section.Index,
     debug_info: Section.Index,
     debug_line: Section.Index,
+    debug_loclists: Section.Index,
     debug_rnglists: Section.Index,
     debug_str_offsets: Section.Index,
     bss: Section.Index,
@@ -330,6 +331,8 @@ const Node = union(enum) {
     debug_info_footer,
     debug_line_header,
     debug_line_func: Dwarf.Func.Index,
+    debug_loclists_header,
+    debug_loclists_func: Dwarf.Func.Index,
     debug_rnglists_header,
     debug_rnglists_compile_unit,
     debug_rnglists_module: Dwarf.Module.Index,
@@ -431,6 +434,7 @@ const Node = union(enum) {
                 .debug_info_header,
                 .debug_info_footer,
                 .debug_line_header,
+                .debug_loclists_header,
                 .debug_rnglists_header,
                 .debug_rnglists_compile_unit,
                 .debug_str_offsets,
@@ -518,7 +522,7 @@ const Node = union(enum) {
                     const ip = &elf.base.comp.zcu.?.intern_pool;
                     try w.print("{qf}", .{ip.getNav(gi.nav(&elf.dwarf)).fqn.fmt(ip)});
                 },
-                .eh_frame_fde, .debug_frame_fde, .debug_info_func, .debug_line_func => |fi| {
+                .eh_frame_fde, .debug_frame_fde, .debug_info_func, .debug_line_func, .debug_loclists_func => |fi| {
                     const ip = &elf.base.comp.zcu.?.intern_pool;
                     try w.print("{qf}", .{ip.getNav(fi.nav(&elf.dwarf)).fqn.fmt(ip)});
                 },
@@ -1817,6 +1821,7 @@ const DebugFunc = struct {
     },
     debug_info_first_reloc: Reloc.Index,
     debug_line_first_reloc: Reloc.Index,
+    debug_loclists_first_target_reloc: Reloc.Index = .none,
     /// Of a Thumb function: a symbol without the bit that says so, as debuggers want addresses.
     code: Symbol.LocalIndex = .null,
 
@@ -2421,6 +2426,7 @@ const Reloc = struct {
                     .debug_info_const => |cpi| &DebugConst.ptr(cpi, elf).debug_info_first_target_reloc,
                     .debug_info_global => |gi| &DebugGlobal.ptr(gi, elf).debug_info_first_target_reloc,
                     .debug_line_header => &elf.debug_line_header_first_target_reloc,
+                    .debug_loclists_func => |fi| &DebugFunc.ptr(fi, elf).debug_loclists_first_target_reloc,
                     .debug_rnglists_header => &elf.debug_rnglists_header_first_target_reloc,
                     .debug_str_offsets => &elf.debug_str_offsets_first_target_reloc,
                 },
@@ -6624,6 +6630,8 @@ pub fn symbolForAtom(elf: *Elf, atom: link.File.AtomId) link.File.SymbolId {
         .debug_info_footer,
         .debug_line_header,
         .debug_line_func,
+        .debug_loclists_header,
+        .debug_loclists_func,
         .debug_rnglists_header,
         .debug_rnglists_compile_unit,
         .debug_rnglists_module,
@@ -6986,6 +6994,7 @@ fn create(
             .debug_frame = .UNDEF,
             .debug_info = .UNDEF,
             .debug_line = .UNDEF,
+            .debug_loclists = .UNDEF,
             .debug_rnglists = .UNDEF,
             .debug_str_offsets = .UNDEF,
             .bss = .UNDEF,
@@ -7195,6 +7204,11 @@ fn initHeaders(
     // Not a linked program of Solana: `finalizeBpfSolanaObject` keeps nothing for debuggers.
     const described = machine.debugArch(@"type") != null;
     const have_eh_frame = described and !machine.onlyDebugFrame() and comp.config.any_unwind_tables;
+    // Only these processors have places for the variables of optimized code.
+    const have_loclists = switch (machine) {
+        .X86_64, .AARCH64 => true,
+        else => false,
+    };
     const have_debug_frame = machine.onlyDebugFrame() or !comp.config.any_unwind_tables;
     const have_self_hosted_debug_info = described and switch (comp.config.debug_format) {
         .strip => false,
@@ -7257,6 +7271,7 @@ fn initHeaders(
             shnum += 1; // .debug_info
             shnum += 1; // .debug_line
             shnum += 1; // .debug_line_str
+            shnum += @intFromBool(have_loclists); // .debug_loclists
             shnum += 1; // .debug_rnglists
             shnum += 1; // .debug_str
             shnum += 1; // .debug_str_offsets
@@ -8776,6 +8791,11 @@ fn initHeaders(
         });
         elf.debug_line_str_msi =
             try Section.Merge.getOrCreateAssumeCapacity(debug_line_str_shndx, .strtab, .@"1", elf);
+        if (have_loclists) elf.shndx.debug_loclists = try elf.addSection(elf.ni.elf, .{
+            .name = ".debug_loclists",
+            .node_align = elf.mf.flags.block_size,
+            .node_tag = .custom,
+        });
         elf.shndx.debug_rnglists = try elf.addSection(elf.ni.elf, .{
             .name = ".debug_rnglists",
             .node_align = elf.mf.flags.block_size,
@@ -8933,6 +8953,7 @@ fn getNodeShndx(elf: *const Elf, ni: MappedFile.Node.Index) Section.Index {
         .debug_info_footer,
         => elf.shndx.debug_info,
         .debug_line_header, .debug_line_func => elf.shndx.debug_line,
+        .debug_loclists_header, .debug_loclists_func => elf.shndx.debug_loclists,
         .debug_rnglists_header,
         .debug_rnglists_module,
         .debug_rnglists_compile_unit,
@@ -8974,6 +8995,8 @@ fn getNodeVAddr(elf: *const Elf, ni: MappedFile.Node.Index) u64 {
         .debug_info_footer,
         .debug_line_header,
         .debug_line_func,
+        .debug_loclists_header,
+        .debug_loclists_func,
         .debug_rnglists_header,
         .debug_rnglists_compile_unit,
         .debug_rnglists_module,
@@ -9033,6 +9056,8 @@ fn computeNodeVAddr(elf: *const Elf, ni: MappedFile.Node.Index) u64 {
             .debug_info_footer,
             .debug_line_header,
             .debug_line_func,
+            .debug_loclists_header,
+            .debug_loclists_func,
             .debug_rnglists_header,
             .debug_rnglists_compile_unit,
             .debug_rnglists_module,
@@ -9087,6 +9112,8 @@ pub fn resetNodeRelocs(elf: *Elf, ni: MappedFile.Node.Index) void {
         .debug_info_module_header,
         .debug_info_qualified_type,
         .debug_info_footer,
+        .debug_loclists_header,
+        .debug_loclists_func,
         .debug_rnglists_header,
         .debug_rnglists_compile_unit,
         .debug_rnglists_module,
@@ -12134,7 +12161,7 @@ fn prelinkInner(elf: *Elf) Error!void {
             elf.input_pending_index += 1;
         }
 
-        try elf.nodes.ensureUnusedCapacity(gpa, 10);
+        try elf.nodes.ensureUnusedCapacity(gpa, 11);
         switch (elf.shndx.debug_abbrev) {
             .UNDEF => {},
             else => |debug_abbrev_shndx| {
@@ -12247,6 +12274,27 @@ fn prelinkInner(elf: *Elf) Error!void {
                     }),
                     .debug_line_header,
                 ));
+            },
+        }
+        switch (elf.shndx.debug_loclists) {
+            .UNDEF => {},
+            else => |debug_loclists_shndx| {
+                const debug_loclists_ni = debug_loclists_shndx.node(elf);
+                const header_ni = elf.addNodeAssumeCapacity(
+                    try debug_loclists_ni.addHeaderChildAfter(gpa, &elf.mf, debug_loclists_ni.last(&elf.mf), .{
+                        .enable_next_moved = true,
+                        .moved = true,
+                        .next_moved = true,
+                    }),
+                    .debug_loclists_header,
+                );
+                elf.dwarf.debug_loclists.header_ni = .wrap(header_ni);
+                var dlh_nw: MappedFile.Node.Writer = undefined;
+                header_ni.writer(gpa, &elf.mf, &dlh_nw);
+                defer dlh_nw.deinit();
+                elf.dwarf.genDebugLoclistsHeader(&dlh_nw.interface) catch |err| switch (err) {
+                    error.WriteFailed => return dlh_nw.err.?,
+                };
             },
         }
         switch (elf.shndx.debug_rnglists) {
@@ -14308,7 +14356,7 @@ fn updateFuncInner(
             const mod = zcu.fileByIndex(nav.srcInst(ip).resolveFile(ip)).mod.?;
             if (mod.strip and dwarf.frameFormat(mod) == .debug_frame) break :debug_output .{ .none, undefined };
 
-            try elf.nodes.ensureUnusedCapacity(gpa, 4);
+            try elf.nodes.ensureUnusedCapacity(gpa, 5);
             const dwarf_fi = try dwarf.getFunc(func.owner_nav);
 
             const wip_func = &debug_output_buf.wip_func;
@@ -14391,6 +14439,18 @@ fn updateFuncInner(
                 };
             debug_line_ni.writer(gpa, &elf.mf, &debug.line_writer);
 
+            if (mod.optimize_mode != .debug and dwarf_func.debug_loclists_ni == .none) switch (elf.shndx.debug_loclists) {
+                .UNDEF => {},
+                else => |debug_loclists_shndx| dwarf_func.debug_loclists_ni = .wrap(elf.addNodeAssumeCapacity(
+                    try debug_loclists_shndx.node(elf).addFloatingChild(gpa, &elf.mf, .{
+                        .enable_next_moved = true,
+                        .moved = true,
+                        .next_moved = true,
+                    }),
+                    .{ .debug_loclists_func = dwarf_fi },
+                )),
+            };
+
             break :debug_output .{ .{ .dwarf2 = debug }, dwarf_fi };
         };
         defer switch (debug_output) {
@@ -14440,6 +14500,14 @@ fn updateFuncInner(
                 const dwarf_func = dwarf_fi.ptr(&elf.dwarf);
                 try debug.finishDebugInfo(func_length);
                 dwarf_func.debug_line_size = debug.line_writer.interface.end;
+                if (dwarf_func.debug_loclists_ni.unwrap()) |debug_loclists_ni| {
+                    try debug_loclists_ni.nextMoved(gpa, &elf.mf);
+                    var dl_nw: MappedFile.Node.Writer = undefined;
+                    debug_loclists_ni.writer(gpa, &elf.mf, &dl_nw);
+                    defer dl_nw.deinit();
+                    dl_nw.interface.writeAll(debug.locations.written()) catch return dl_nw.err.?;
+                    dwarf_func.debug_loclists_size = dl_nw.interface.end;
+                }
                 const dwarf_module = debug.wip_func.module.ptr(debug.wip_func.dwarf);
                 {
                     const debug_rnglists_ni = dwarf_module.debug_rnglists_ni.unwrap().?;
@@ -15987,6 +16055,7 @@ fn startIdleProgress(
         .debug_addr, .debug_rnglists_header => "address info",
         .debug_info_header, .debug_info_footer => "debug info",
         .debug_line_header => "line info",
+        .debug_loclists_header => "location info",
         .debug_info_module,
         .debug_info_module_header,
         .debug_rnglists_module,
@@ -16010,7 +16079,7 @@ fn startIdleProgress(
                 ip.getNav(gi.nav(&elf.dwarf)).fqn.fmt(ip),
             }) catch &name;
         },
-        .eh_frame_fde, .debug_frame_fde, .debug_info_func, .debug_line_func => |fi, tag| {
+        .eh_frame_fde, .debug_frame_fde, .debug_info_func, .debug_line_func, .debug_loclists_func => |fi, tag| {
             const ip = &elf.base.comp.zcu.?.intern_pool;
             break :name std.mem.print(&name, "{s} info for {f}", .{
                 switch (tag) {
@@ -16018,6 +16087,7 @@ fn startIdleProgress(
                     .eh_frame_fde, .debug_frame_fde => "unwind",
                     .debug_info_func => "debug",
                     .debug_line_func => "line",
+                    .debug_loclists_func => "location",
                 },
                 ip.getNav(fi.nav(&elf.dwarf)).fqn.fmt(ip),
             }) catch &name;
@@ -16538,6 +16608,8 @@ fn flushMoved(elf: *Elf, ni: MappedFile.Node.Index) std.mem.Allocator.Error!void
                 fi.ptr(&elf.dwarf).debug_info_ni,
             },
         }),
+        .debug_loclists_header => {},
+        .debug_loclists_func => |fi| elf.applyNodeTargetRelocs(ni, DebugFunc.ptr(fi, elf).debug_loclists_first_target_reloc),
         .debug_rnglists_header => elf.applyNodeTargetRelocs(ni, elf
             .debug_rnglists_header_first_target_reloc),
         .debug_rnglists_compile_unit => {
@@ -16596,6 +16668,8 @@ fn compact(elf: *Elf) Error!void {
             => |i| i.ptr(&elf.dwarf).debug_info_size,
             .debug_line_header => elf.dwarf.debug_line.header_size,
             .debug_line_func => |fi| fi.ptr(&elf.dwarf).debug_line_size,
+            .debug_loclists_header => elf.dwarf.debug_loclists.header_size,
+            .debug_loclists_func => |fi| fi.ptr(&elf.dwarf).debug_loclists_size,
             .debug_rnglists_header => elf.dwarf.debug_rnglists.header_size,
             .debug_rnglists_compile_unit => elf.dwarf.debug_rnglists.compileUnitSize(),
             .debug_rnglists_module => |mi| Dwarf.Rnglists.moduleSize(&elf.dwarf, mi),
@@ -16933,6 +17007,8 @@ fn flushResized(elf: *Elf, ni: MappedFile.Node.Index) std.mem.Allocator.Error!vo
         .debug_info_footer,
         .debug_line_header,
         .debug_line_func,
+        .debug_loclists_header,
+        .debug_loclists_func,
         .debug_rnglists_header,
         .debug_rnglists_compile_unit,
         .debug_rnglists_module,
@@ -17136,6 +17212,31 @@ fn flushPadding(elf: *Elf, ni: MappedFile.Node.Index) link.Error!void {
                 );
             } else {
                 const header_ni = elf.dwarf.debug_line.header_ni.unwrap().?;
+                const header_offset, const header_size = header_ni.location(&elf.mf).resolve(&elf.mf);
+                if (header_size > 0)
+                    elf.dwarf.updateUnitLength(header_ni.slice(&elf.mf), end_offset - header_offset);
+                shndx.setSize(elf, end_offset);
+            }
+        },
+        .debug_loclists_header, .debug_loclists_func => {
+            const shndx = elf.shndx.debug_loclists;
+            const offset, _ = ni.location(&elf.mf).resolve(&elf.mf);
+            const end_offset = offset + switch (node) {
+                else => unreachable,
+                .debug_loclists_header => elf.dwarf.debug_loclists.header_size,
+                .debug_loclists_func => |fi| fi.ptr(&elf.dwarf).debug_loclists_size,
+            };
+            if (ni.next(&elf.mf).unwrap()) |next_sibling_ni| {
+                const next_offset, _ = next_sibling_ni.location(&elf.mf).resolve(&elf.mf);
+                // Zeros are empty lists here too.
+                comptime assert(std.dwarf.LLE.end_of_list == std.dwarf.RLE.end_of_list);
+                try elf.dwarf.genDebugRnglistsPadding(
+                    &elf.mf,
+                    shndx.node(elf).fileLocation(&elf.mf, false).offset + end_offset,
+                    next_offset - end_offset,
+                );
+            } else {
+                const header_ni = elf.dwarf.debug_loclists.header_ni.unwrap().?;
                 const header_offset, const header_size = header_ni.location(&elf.mf).resolve(&elf.mf);
                 if (header_size > 0)
                     elf.dwarf.updateUnitLength(header_ni.slice(&elf.mf), end_offset - header_offset);

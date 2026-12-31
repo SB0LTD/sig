@@ -735,6 +735,18 @@ pub fn emitMir(emit: *Emit) Error!void {
         }
     }
     emit.code_offset_mapping.items[emit.lower.mir.instructions.len] = @intCast(emit.w.end);
+    const places = &emit.lower.mir.places;
+    if (places.vars.len != 0) {
+        const starts = try gpa.alloc(u32, places.points.len);
+        defer gpa.free(starts);
+        for (places.points, starts) |p, *start| start.* = emit.code_offset_mapping.items[p.at] - @intFromBool(p.less);
+        switch (emit.debug_output) {
+            .dwarf => |dwarf| try places.describe(gpa, link.File.Dwarf.Loc, dwarf, starts, .little),
+            .dwarf2 => |dwarf| try places.describe(gpa, link.File.Dwarf2.Loc, dwarf, starts, .little),
+            .code_view => |wip| try places.describeCodeView(wip, starts),
+            .eh_frame, .none => {},
+        }
+    }
     for (emit.lower.mir.coverage) |mir_index| @import("../coverage.sig").add(
         emit.pt.zcu,
         emit.pt.zcu.funcInfo(emit.func_index).owner_nav,

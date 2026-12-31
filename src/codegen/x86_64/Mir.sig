@@ -14,6 +14,8 @@ locals: []const Local,
 table: []const Inst.Index,
 /// The instructions that count for `-ffuzz`, in order. Their address lacks the number of the first.
 coverage: []const Inst.Index = &.{},
+/// Where variables are in optimized code. A point is in front of the instruction with that index.
+places: @import("../debug_places.sig").Places = .{},
 /// Optional data which, when present, can be used to accelerate encoding speed.
 memoized_encodings: []const u0 = &.{},
 frame_locs: std.MultiArrayList(FrameLoc).Slice,
@@ -1972,6 +1974,7 @@ pub fn deinit(mir: *Mir, gpa: std.mem.Allocator) void {
     gpa.free(mir.locals);
     gpa.free(mir.table);
     gpa.free(mir.coverage);
+    mir.places.deinit(gpa);
     gpa.free(mir.memoized_encodings);
     mir.frame_locs.deinit(gpa);
     mir.* = undefined;
