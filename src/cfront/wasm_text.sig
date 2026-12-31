@@ -155,6 +155,14 @@ const Text = struct {
             .f32 => try t.p("\t{s} {s}\n", .{ name, number(f32, u32, @truncate(@as(u64, @bitCast(i.imm))), &digits) }),
             .f64 => try t.p("\t{s} {s}\n", .{ name, number(f64, u64, @bitCast(i.imm), &digits) }),
             .v128 => try t.p("\t{s} {d}, {d}\n", .{ name, i.imm, i.high }),
+            .lanes => {
+                try t.p("\t{s} ", .{name});
+                for (0..16) |k| {
+                    const half: u64 = @bitCast(if (k < 8) i.imm else i.high);
+                    try t.p("{s}{d}", .{ if (k == 0) "" else ", ", (half >> @intCast(8 * (k % 8))) & 0xff });
+                }
+                try t.p("\n", .{});
+            },
             .memory => try t.p("\t{s} 0\n", .{name}),
             .memories => try t.p("\t{s} 0, 0\n", .{name}),
             .valtypes => return error.Unsupported,

@@ -109,6 +109,9 @@ resolver: SymbolResolver = .{},
 has_text_reloc: bool = false,
 num_ifunc_dynrelocs: usize = 0,
 
+/// What the code of all inputs promises, see `property`.
+promises: u32 = 0,
+
 /// List of range extension thunks.
 thunks: std.ArrayList(Thunk) = .empty,
 
@@ -141,6 +144,7 @@ const SectionIndexes = struct {
     verneed: ?u32 = null,
     verdef: ?u32 = null,
     build_id: ?u32 = null,
+    property: ?u32 = null,
 
     shstrtab: ?u32 = null,
     strtab: ?u32 = null,
@@ -198,11 +202,14 @@ const ProgramHeaderIndexes = struct {
     tls: OptionalProgramHeaderIndex = .none,
     /// PT.NOTE: the allocated note sections, which tell the kernels of the BSDs what the program is.
     note: OptionalProgramHeaderIndex = .none,
+    /// PT.GNU_PROPERTY: `.note.gnu.property` by itself. It has another alignment than the notes.
+    gnu_property: OptionalProgramHeaderIndex = .none,
     /// PT.GNU_RELRO
     gnu_relro: OptionalProgramHeaderIndex = .none,
     openbsd_mutable: OptionalProgramHeaderIndex = .none,
     openbsd_randomize: OptionalProgramHeaderIndex = .none,
     openbsd_syscalls: OptionalProgramHeaderIndex = .none,
+    openbsd_nobtcfi: OptionalProgramHeaderIndex = .none,
     /// The table of unwind information of 32-bit ARM.
     arm_exidx: OptionalProgramHeaderIndex = .none,
 };
@@ -807,7 +814,7 @@ pub fn flush(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id, prog_node: std
     defer sub_prog_node.end();
 
     return flushInner(self, arena, tid) catch |err| switch (err) {
-        error.OutOfMemory, error.AlreadyReported => |e| return e,
+        error.OutOfMemory, error.AlreadyReported, error.Canceled => |e| return e,
         else => |e| return diags.fail("ELF flush failed: {t}", .{e}),
     };
 }
@@ -1542,6 +1549,9 @@ pub fn initOutputSection(self: *Elf, args: struct {
                     break :tt elf.SHT.INIT_ARRAY;
                 if (mem.eql(u8, args.name, ".fini_array") or mem.startsWith(u8, args.name, ".fini_array."))
                     break :tt elf.SHT.FINI_ARRAY;
+                // Assembly often leaves out the type, and kernels only look at notes.
+                if (args_flags.ALLOC and mem.startsWith(u8, args.name, ".note."))
+                    break :tt elf.SHT.NOTE;
                 break :tt args_type;
             },
             else => break :tt args_type,
@@ -2019,6 +2029,46 @@ fn initOutputSections(self: *Elf) !void {
     }
 }
 
+/// `.note.gnu.property`, if all inputs promise something.
+pub fn initPropertySection(self: *Elf) !void {
+    const target = self.getTarget();
+    self.promises = if (self.zigObjectPtr() == null and self.objects.items.len == 0) 0 else promises: {
+        var all: u32 = if (self.zigObjectPtr() != null) finish.promisesOfSigCode(self.base.comp) else std.math.maxInt(u32);
+        for (self.objects.items) |index| all &= self.file(index).?.object.promises;
+        break :promises all;
+    };
+    if (self.promises != 0 and self.section_indexes.property == null and !self.scriptDiscards(property.name)) {
+        const index = try self.addSection(.{
+            .name = try self.insertShString(property.name),
+            .type = shtInt(.NOTE),
+            .flags = shfInt(.{ .ALLOC = true }),
+            .addralign = property.alignment(target),
+        });
+        self.section_indexes.property = index;
+        self.sections.items(.shdr)[index].size = property.sizeOf(target);
+    }
+}
+
+pub fn writePropertySection(self: *Elf) !void {
+    const shndx = self.section_indexes.property orelse return;
+    const target = self.getTarget();
+    const unmarked = switch (target.cpu.arch) {
+        // Their tables have marks if all inputs do, see `protectsPlt`.
+        .x86, .x86_64 => false,
+        // Thunks jump to functions that only expect calls.
+        .aarch64, .aarch64be => for (self.thunks.items) |*th| {
+            if (th.symbols.count() != 0) break true;
+        } else false,
+        else => self.plt.symbols.items.len + self.plt_got.symbols.items.len != 0,
+    };
+    var buffer: [property.max_size]u8 = undefined;
+    try self.pwriteAll(property.write(
+        target,
+        property.withLinkerCode(target, self.promises, unmarked),
+        &buffer,
+    ), self.sections.items(.shdr)[shndx].offset);
+}
+
 fn initSyntheticSections(self: *Elf) !void {
     const comp = self.base.comp;
     const target = self.getTarget();
@@ -2052,6 +2102,8 @@ fn initSyntheticSections(self: *Elf) !void {
         self.section_indexes.build_id = index;
         self.sections.items(.shdr)[index].size = finish.build_id_header_size + finish.buildIdSize(self.base.build_id);
     }
+
+    try self.initPropertySection();
 
     if (needs_eh_frame) {
         if (self.section_indexes.eh_frame == null) {
@@ -2302,7 +2354,7 @@ pub fn initShStrtab(self: *Elf) !void {
 }
 
 pub fn initSpecialPhdrs(self: *Elf) !void {
-    comptime assert(max_number_of_special_phdrs == 11);
+    comptime assert(max_number_of_special_phdrs == 13);
 
     if (self.section_indexes.interp != null and self.phdr_indexes.interp == .none) {
         self.phdr_indexes.interp = (try self.addPhdr(.{
@@ -2343,9 +2395,12 @@ pub fn initSpecialPhdrs(self: *Elf) !void {
         })).toOptional();
     }
 
-    for (self.sections.items(.shdr)) |shdr| {
+    if (self.section_indexes.property != null and self.phdr_indexes.gnu_property == .none) {
+        self.phdr_indexes.gnu_property = (try self.addPhdr(.{ .type = .GNU_PROPERTY, .flags = .{ .R = true } })).toOptional();
+    }
+    for (self.sections.items(.shdr), 0..) |shdr, shndx| {
         if (!shdr.flags.shf.ALLOC) continue;
-        if (shdr.type == .NOTE and self.phdr_indexes.note == .none) {
+        if (shdr.type == .NOTE and self.section_indexes.property != @as(u32, @intCast(shndx)) and self.phdr_indexes.note == .none) {
             self.phdr_indexes.note = (try self.addPhdr(.{ .type = .NOTE, .flags = .{ .R = true } })).toOptional();
         }
         if (self.opts.relro and self.phdr_indexes.gnu_relro == .none and self.isRelroShdr(shdr)) {
@@ -2365,6 +2420,12 @@ pub fn initSpecialPhdrs(self: *Elf) !void {
         const name, const pt, const flags, const index = entry;
         if (index.* != .none or self.sectionByName(name) == null) continue;
         index.* = (try self.addPhdr(.{ .type = pt, .flags = flags })).toOptional();
+    }
+    if (segments.openbsd.needsNoBtcfi(self.getTarget()) and self.phdr_indexes.openbsd_nobtcfi == .none) {
+        self.phdr_indexes.openbsd_nobtcfi = (try self.addPhdr(.{
+            .type = segments.openbsd.PT_NOBTCFI,
+            .flags = .{ .X = true },
+        })).toOptional();
     }
 }
 
@@ -2584,7 +2645,7 @@ fn shdrRank(shdr: elf.Elf64.Shdr, shstrtab: []const u8) u8 {
 
     switch (shdr.type) {
         .NULL => return 0,
-        .NOTE => return if (flags.ALLOC) 2 else 0xfa,
+        .NOTE => return if (!flags.ALLOC) 0xfa else if (mem.eql(u8, name, property.name)) 3 else 2,
         .DYNSYM => return 3,
         .HASH => return 4,
         .GNU_HASH => return 4,
@@ -3272,13 +3333,19 @@ fn allocateSpecialPhdrs(self: *Elf) void {
         self.setPhdrRange(index, shdr.offset, shdr.addr, if (shdr.type == .NOBITS) 0 else shdr.size, shdr.size);
     }
 
+    if (self.phdr_indexes.gnu_property.int()) |index| {
+        const shdr = slice.items(.shdr)[self.section_indexes.property.?];
+        self.phdrs.items[index].@"align" = @max(1, shdr.addralign);
+        self.setPhdrRange(index, shdr.offset, shdr.addr, shdr.size, shdr.size);
+    }
+
     // The notes are neighbours. Notes with different alignments are padded differently, so one program
     // header can only describe the ones that share the alignment of the first.
     if (self.phdr_indexes.note.int()) |index| {
         var first: ?elf.Elf64.Shdr = null;
         var end_offset: u64 = 0;
-        for (slice.items(.shdr)) |shdr| {
-            if (shdr.type != .NOTE or !shdr.flags.shf.ALLOC) continue;
+        for (slice.items(.shdr), 0..) |shdr, shndx| {
+            if (shdr.type != .NOTE or !shdr.flags.shf.ALLOC or self.section_indexes.property == @as(u32, @intCast(shndx))) continue;
             if (first == null) first = shdr;
             if (shdr.addralign != first.?.addralign) break;
             end_offset = shdr.offset + shdr.size;
@@ -3354,7 +3421,7 @@ fn setPhdrRange(self: *Elf, index: u16, offset: u64, addr: u64, filesz: u64, mem
 fn writeAtoms(self: *Elf) !void {
     const gpa = self.base.comp.gpa;
 
-    var undefs: std.array_hash_map.Auto(SymbolResolver.Index, std.ArrayList(Ref)) = .empty;
+    var undefs: AtomList.Undefs = .empty;
     defer {
         for (undefs.values()) |*refs| refs.deinit(gpa);
         undefs.deinit(gpa);
@@ -3365,7 +3432,7 @@ fn writeAtoms(self: *Elf) !void {
 
     const slice = self.sections.slice();
     var has_reloc_errors = false;
-    for (slice.items(.shdr), slice.items(.atom_list_2)) |shdr, atom_list| {
+    for (slice.items(.shdr), slice.items(.atom_list_2)) |shdr, *atom_list| {
         if (shdr.type == .NOBITS) continue;
         if (atom_list.atoms.keys().len == 0) continue;
         atom_list.write(&buffer, &undefs, self) catch |err| switch (err) {
@@ -3571,6 +3638,8 @@ fn writeSyntheticSections(self: *Elf) !void {
         assert(buffer.written().len == sh_size - existing_size);
         try self.pwriteAll(buffer.written(), shdr.offset + existing_size);
     }
+
+    try self.writePropertySection();
 
     if (self.section_indexes.eh_frame_hdr) |shndx| {
         const shdr = slice.items(.shdr)[shndx];
@@ -4520,9 +4589,10 @@ pub fn getTarget(self: *const Elf) *const std.Target {
 }
 
 /// Whether the entries of `.plt` are for programs where indirect branches only reach instructions that
-/// allow it (`-fcf-protection`, `-mbranch-protection`). Those of x86-64 always are.
+/// allow it (`-fcf-protection`, `-mbranch-protection` for all inputs). Those of x86-64 always are.
+/// Known since `initPropertySection`, before anything has a size.
 pub fn protectsPlt(self: *const Elf) bool {
-    return self.base.comp.root_mod.branches().landing;
+    return property.hasLandings(self.getTarget(), self.promises);
 }
 
 pub fn requiresThunks(self: Elf) bool {
@@ -4539,7 +4609,7 @@ pub fn requiresThunks(self: Elf) bool {
 /// Bump these numbers when adding or deleting a Zig specific pre-allocated segment, or adding
 /// more special-purpose program headers.
 const max_number_of_object_segments = 9;
-const max_number_of_special_phdrs = 11;
+const max_number_of_special_phdrs = 13;
 
 const default_entry_addr = 0x8000000;
 
@@ -4910,6 +4980,7 @@ test {
     _ = ScriptLayout;
     _ = finish;
     _ = riscv64;
+    _ = property;
     _ = segments;
     _ = versions;
     _ = @import("Elf/Script.sig");
@@ -4923,6 +4994,8 @@ test {
     _ = @import("Elf/ScriptFiles.sig");
     _ = @import("Elf/glob.sig");
     _ = @import("Elf/x86.sig");
+    _ = @import("Elf2/Archives.sig");
+    _ = @import("Elf2/Options.sig");
 }
 
 const Lld = @import("Lld.sig");
@@ -4930,6 +5003,7 @@ const finish = @import("Elf/finish.sig");
 const ScriptLayout = @import("Elf/ScriptLayout.sig");
 pub const ScriptFiles = @import("Elf/ScriptFiles.sig");
 const gc = @import("Elf/gc.sig");
+const property = @import("Elf/property.sig");
 const icf = @import("Elf/icf.sig");
 const musl = @import("../libs/musl.sig");
 const link = @import("../link.sig");

@@ -746,29 +746,10 @@ const Unit = struct {
         const len: usize = @intCast(end - start);
         assert(len >= unit.trailer_len);
         if (sec == &dwarf.debug_line.section) {
-            var buf: [1 + uleb128Bytes(std.math.maxInt(u32)) + 1]u8 = undefined;
-            var fw: Writer = .fixed(&buf);
-            fw.writeByte(DW.LNS.extended_op) catch unreachable;
-            const extended_op_bytes = fw.end;
-            var op_len_bytes: u5 = 1;
-            while (true) switch (std.math.order(len - extended_op_bytes - op_len_bytes, @as(u32, 1) << (7 * op_len_bytes))) {
-                .lt => break fw.writeUleb128(len - extended_op_bytes - op_len_bytes) catch unreachable,
-                .eq => {
-                    // no length will ever work, so undercount and futz with the leb encoding to make up the missing byte
-                    op_len_bytes += 1;
-                    std.leb.writeExtended(
-                        fw.writableSlice(op_len_bytes) catch unreachable,
-                        .unsigned,
-                        len - extended_op_bytes - op_len_bytes,
-                    );
-                    break;
-                },
-                .gt => op_len_bytes += 1,
-            };
-            assert(fw.end == extended_op_bytes + op_len_bytes);
-            fw.writeByte(DW.LNE.padding) catch unreachable;
-            assert(fw.end >= unit.trailer_len and fw.end <= len);
-            return dwarf.getFile().?.writePositionalAll(io, fw.buffered(), sec.off(dwarf) + start);
+            var buf: [line_padding_max]u8 = undefined;
+            const padding = linePadding(&buf, @intCast(len));
+            assert(padding.len >= unit.trailer_len and padding.len <= len);
+            return dwarf.getFile().?.writePositionalAll(io, padding, sec.off(dwarf) + start);
         }
         var trailer_aw: Writer.Allocating = try .initCapacity(dwarf.gpa, len);
         defer trailer_aw.deinit();
@@ -831,6 +812,53 @@ const Unit = struct {
         try dwarf.getFile().?.writePositionalAll(io, trailer_aw.written(), sec.off(dwarf) + start);
     }
 };
+
+const line_padding_max = 1 + uleb128Bytes(std.math.maxInt(u32)) + 1;
+
+/// The start of `len` bytes of a line number program that do nothing. What follows it up to `len`
+/// belongs to the operation and can be anything.
+fn linePadding(buffer: *[line_padding_max]u8, len: u32) []const u8 {
+    var fw: Writer = .fixed(buffer);
+    switch (len) {
+        // Nothing reads the basic blocks. An extended operation has at least three bytes: gdb and
+        // LLVM do not accept one of length zero.
+        0, 1, 2 => fw.splatByteAll(DW.LNS.set_basic_block, len) catch unreachable,
+        else => {
+            fw.writeByte(DW.LNS.extended_op) catch unreachable;
+            var length_size: u5 = 1;
+            // A length that needs one byte more than its own size allows gets a longer encoding.
+            while (length_size < 5 and len - 1 - length_size >= @as(u64, 1) << (7 * @as(u6, length_size))) length_size += 1;
+            std.leb.writeExtended(
+                fw.writableSlice(length_size) catch unreachable,
+                .unsigned,
+                len - 1 - length_size,
+            );
+            fw.writeByte(DW.LNE.ZIG_padding) catch unreachable;
+        },
+    }
+    return fw.buffered();
+}
+
+test linePadding {
+    // 128 to 131 and 16385 to 16389 are where the length gets one byte longer.
+    for ([_]u32{ 0, 1, 2, 3, 4, 128, 129, 130, 131, 132, 16384, 16385, 16386, 16387, 16388, 16389, 1 << 28, std.math.maxInt(u32) }) |len| {
+        var buffer: [line_padding_max]u8 = undefined;
+        const padding = linePadding(&buffer, len);
+        try std.testing.expect(padding.len <= len);
+        if (len < 3) {
+            for (padding) |byte| try std.testing.expectEqual(DW.LNS.set_basic_block, byte);
+            try std.testing.expectEqual(@as(usize, len), padding.len);
+            continue;
+        }
+        var reader: std.Io.Reader = .fixed(padding);
+        try std.testing.expectEqual(DW.LNS.extended_op, try reader.takeByte());
+        const op_len = try reader.takeLeb128(u64);
+        // The operation ends exactly where the next one starts.
+        try std.testing.expectEqual(@as(u64, len), reader.seek + op_len);
+        const op = try reader.takeByte();
+        try std.testing.expect(op >= DW.LNE.lo_user and op <= DW.LNE.hi_user);
+    }
+}
 
 /// An indivisible entry within a `Unit` containing section-specific data.
 const Entry = struct {
@@ -934,30 +962,9 @@ const Entry = struct {
                 };
                 assert(fw.end == abbrev_code_bytes + block_len_bytes);
             },
-        } else if (sec == &dwarf.debug_line.section) switch (len) {
-            0 => {},
-            1 => fw.writeByte(DW.LNS.const_add_pc) catch unreachable,
-            else => {
-                fw.writeByte(DW.LNS.extended_op) catch unreachable;
-                const extended_op_bytes = fw.end;
-                var op_len_bytes: u5 = 1;
-                while (true) switch (std.math.order(len - extended_op_bytes - op_len_bytes, @as(u32, 1) << (7 * op_len_bytes))) {
-                    .lt => break fw.writeUleb128(len - extended_op_bytes - op_len_bytes) catch unreachable,
-                    .eq => {
-                        // no length will ever work, so undercount and futz with the leb encoding to make up the missing byte
-                        op_len_bytes += 1;
-                        std.leb.writeExtended(
-                            fw.writableSlice(op_len_bytes) catch unreachable,
-                            .unsigned,
-                            len - extended_op_bytes - op_len_bytes,
-                        );
-                        break;
-                    },
-                    .gt => op_len_bytes += 1,
-                };
-                assert(fw.end == extended_op_bytes + op_len_bytes);
-                if (len > 2) fw.writeByte(DW.LNE.padding) catch unreachable;
-            },
+        } else if (sec == &dwarf.debug_line.section) {
+            var line_buf: [line_padding_max]u8 = undefined;
+            fw.writeAll(linePadding(&line_buf, len)) catch unreachable;
         } else if (sec == &dwarf.debug_loclists.section) {
             // Every list is found by its own offset; what an entry leaves behind looks like empty ones.
             comptime assert(DW.LLE.end_of_list == 0);

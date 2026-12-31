@@ -228,7 +228,7 @@ pub fn arm(cpu: *const std.Target.Cpu) Module.Arm {
         .vfp3 = cpu.hasAny(.arm, &.{ .vfp3d16sp, .vfp4d16sp, .fp_armv8d16sp }),
         .fma = cpu.hasAny(.arm, &.{ .vfp4d16sp, .fp_armv8d16sp }),
         .round = cpu.has(.arm, .fp_armv8d16sp),
-        .neon = cpu.has(.arm, .neon),
+        .neon = v7 and single and cpu.hasAll(.arm, &.{ .neon, .fp64, .d32 }),
     };
 }
 pub fn riscv(cpu: *const std.Target.Cpu) Module.RiscV {
@@ -580,8 +580,7 @@ fn flags(job: *Job, x: *Flags) Error!void {
         } else if (eql(u8, arg, "-fhosted")) {
             x.freestanding = false;
         } else if (eql(u8, arg, "-Wall") or eql(u8, arg, "-Wextra")) {
-            // Clang's sets of warnings; Aro shows its own, the C++ front end has them.
-            if (job.language == .cpp) try x.aro.append(arena, arg);
+            // Clang's sets of warnings; Aro shows its own, and C++ has them in cpp.sig.
         } else if (starts(u8, arg, "-g")) {
             try debugFlag(job, x, arg);
         } else if (any(arg, &for_aro_exact) or anyStart(arg, &for_aro)) {
@@ -1030,6 +1029,8 @@ fn generate(job: *Job, x: *Flags, comp: *aro.Compilation, tree: *const aro.Tree,
             .wasm = try wasm(arena.allocator(), &x.cpu),
             .in_order = t.cpu.arch == .loongarch64 and x.cpu.has(.loongarch, .ld_seq_sa),
             .features = without(features(&x.cpu), o.general_only),
+            .x86 = @import("x86_vectors.sig").ofCpu(&x.cpu, o.general_only),
+            .x86_all = @import("x86_vectors.sig").ofCpu(&x.cpu, o.general_only),
             .lse = x.cpu.arch == .aarch64 and x.cpu.has(.aarch64, .lse),
             .o = o.*,
             .main_path = path,
@@ -2331,7 +2332,9 @@ test "vectors: their size and alignment, of bool, and by the number of elements"
     , &.{"x86_64-linux-musl"}, "-Wall");
     var c: Case = try .init("x86_64-linux-musl");
     defer c.deinit();
-    try testing.expectError(error.Failed, testFails(&c, "typedef int v __attribute__((vector_size(32))); v f(v a) { return a; }", &.{ "-c", "-mavx2" }));
+    try testing.expectError(error.Failed, testFails(&c, "typedef int v __attribute__((vector_size(64))); v f(v a) { return a; }", &.{ "-c", "-mavx2" }));
+    try testing.expectError(error.Failed, testFails(&c, "union u { int v __attribute__((vector_size(32))); float f[8]; }; union u f(union u a) { return a; }", &.{ "-c", "-mavx2" }));
+    _ = try testCompile(&c, "typedef int v __attribute__((vector_size(32))); struct s { v a; }; v f(v a); struct s g(struct s a) { a.a = f(a.a); return a; }", .c, &.{ "-c", "-mavx2" });
 }
 
 test "inline assembly as the headers of Windows have it" {
@@ -2435,15 +2438,15 @@ test "builtins that are no functions" {
         \\typedef int i4 __attribute__((vector_size(16)));
         \\typedef unsigned char b3 __attribute__((vector_size(8)));
         \\unsigned r(unsigned a) { return __builtin_bitreverse32(a) + __builtin_bitreverse8(a) + __builtin_bitreverse16(a) + (unsigned)__builtin_bitreverse64(a); }
-        \\f4 v(f4 a, f4 b) { return __builtin_elementwise_max(__builtin_elementwise_sqrt(a), __builtin_elementwise_abs(b)); }
-        \\void s(i4 *r, i4 a, i4 b) { *r = __builtin_elementwise_add_sat(a, b) - __builtin_elementwise_min(a, b); }
-        \\int t(i4 a) { return __builtin_reduce_add(a) + __builtin_reduce_max(a) + __builtin_reduce_xor(a); }
+        \\void v(f4 *a, f4 *b) { *a = __builtin_elementwise_max(__builtin_elementwise_sqrt(*a), __builtin_elementwise_abs(*b)); }
+        \\void s(i4 *a, i4 *b) { *a = __builtin_elementwise_add_sat(*a, *b) - __builtin_elementwise_min(*a, *b); }
+        \\int t(i4 *a) { return __builtin_reduce_add(*a) + __builtin_reduce_max(*a) + __builtin_reduce_xor(*a); }
         \\b3 u(b3 a) { return ~a; }
         \\double p(double a, int n) { return __builtin_powi(a, n); }
         \\int k(double a, float b) { return __builtin_isfpclass(a, 0x207) + __builtin_isfpclass(b, 0x264) + __builtin_issignaling(a); }
         \\int m(void) { return __builtin_flt_rounds(); }
         \\_Bool o(long long a, unsigned b, short *q) { return __builtin_mul_overflow(a, b, q); }
-        \\_Complex int c(_Complex int a, _Complex int b) { return a / b; }
+        \\void c(_Complex int *a, _Complex int *b) { *a = *a / *b; }
         \\int far(void) { _Alignas(4096) char page[4096]; page[1] = 2; char *volatile q = page; return ((unsigned long)q & 4095) + q[1]; }
     , &all_elf, "-Wall");
     try testEverywhere(
@@ -2630,7 +2633,6 @@ test "code for kernels has no float registers" {
         }
         var c: Case = try .init(t[0]);
         defer c.deinit();
-        errdefer std.debug.print("{s} {s}\n", .{ t[0], t[1] });
         try testing.expectError(error.Failed, testFails(&c, "double twice(double x) { return x + x; }", &.{ "-c", t[1] }));
     }
 }
@@ -2718,7 +2720,7 @@ test "C: thread-local variables where a function finds them" {
         \\int *place(void) { static _Thread_local long own = 7; own++; mine++; zeros[own]++; return &theirs; }
         \\
     ;
-    inline for (.{ "x86_64-openbsd-none", "aarch64-openbsd-none", "arm-linux-androideabi", "aarch64-linux-ohos" }) |triple| {
+    inline for (.{ "x86_64-openbsd-none", "aarch64-openbsd-none", "arm-linux-android", "aarch64-linux-ohos" }) |triple| {
         for ([_][]const u8{ "-O0", "-O2" }) |level| {
             var c: Case = try .init(triple);
             defer c.deinit();
@@ -2778,6 +2780,126 @@ test "assembly with the preprocessor: what stands before the names of C" {
         try testing.expect(std.mem.indexOf(u8, object, "get_context") != null);
         try testing.expectEqual(x[1], std.mem.indexOf(u8, object, "_get_context") != null);
         try testing.expect(std.mem.indexOf(u8, object, "PREFIX") == null);
+    }
+}
+
+const recipes_test = @import("recipes_test.sig");
+
+test "C with arm_neon.h and arm_fp16.h: every function, and programs" {
+    inline for (.{ "aarch64-linux-gnu", "aarch64-macos-none", "aarch64-windows-gnu" }) |triple| {
+        for ([_][]const []const u8{ &.{ "-O0", "-c" }, &.{ "-O2", "-c" } }) |args| {
+            for ([_]struct { []const u8, usize }{ .{ "arm_neon.h", 4287 }, .{ "arm_fp16.h", 89 } }) |h| {
+                var c: Case = try .init(triple);
+                defer c.deinit();
+                const arena = c.arena.allocator();
+                const path = try std.fmt.allocPrint(arena, "lib/include/{s}", .{h[0]});
+                const text = try Io.Dir.cwd().readFileAlloc(testing.io, path, arena, .unlimited);
+                const made = try recipes_test.calls(arena, h[0], text);
+                try testing.expectEqual(h[1], made.count);
+                _ = try testCompile(&c, made.source, .c, args);
+            }
+            var c: Case = try .init(triple);
+            defer c.deinit();
+            _ = try testCompile(&c, recipes_test.program, .c, args);
+        }
+    }
+}
+
+/// NEON as processors with ARMv7 have it, or with ARMv8.
+fn addNeon(target: *std.Target, v8: bool) void {
+    for ([_]std.Target.arm.Feature{ .neon, .vfp4 }) |f| target.cpu.features.addFeature(@backingInt(f));
+    if (v8) for ([_]std.Target.arm.Feature{ .v8, .fp_armv8 }) |f| target.cpu.features.addFeature(@backingInt(f));
+    target.cpu.features.populateDependencies(target.cpu.arch.allFeaturesList());
+}
+
+test "C with arm_neon.h on 32-bit ARM: every function, and programs" {
+    inline for (.{ "arm-linux-gnueabihf", "thumb-linux-musleabihf", "arm-linux-gnueabi" }) |triple| for ([_]bool{ false, true }) |v8| {
+        for ([_][]const []const u8{ &.{ "-O0", "-c" }, &.{ "-O2", "-c" } }) |args| {
+            var c: Case = try .init(triple);
+            defer c.deinit();
+            addNeon(&c.target, v8);
+            const text = try Io.Dir.cwd().readFileAlloc(testing.io, "lib/include/arm_neon.h", c.arena.allocator(), .unlimited);
+            const made = try recipes_test.calls32(c.arena.allocator(), text, v8);
+            try testing.expectEqual(@as(usize, if (v8) 2163 else 2087), made.count);
+            _ = try testCompile(&c, made.source, .c, args);
+            _ = try testCompile(&c, recipes_test.program32, .c, args);
+        }
+    };
+    // Without NEON it says so.
+    var c: Case = try .init("arm-linux-gnueabi");
+    defer c.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.c", .data = "#include <arm_neon.h>\n" });
+    const in = try std.fmt.allocPrint(c.arena.allocator(), ".sig-cache/tmp/{s}/a.c", .{&tmp.sub_path});
+    var j = c.job(.c, &.{ in, "-c", "-o", "never" });
+    try testing.expectError(error.Failed, compile(&j));
+    for (j.messages.items) |m| {
+        if (std.mem.find(u8, m.text, "no NEON") != null) break;
+    } else return error.WrongMessage;
+}
+
+fn withVectors(c: *Case) void {
+    for ([_]std.Target.wasm.Feature{ .simd128, .relaxed_simd }) |f| c.target.cpu.features.addFeature(@backingInt(f));
+}
+
+test "C with wasm_simd128.h: every function, and programs" {
+    inline for (.{ "wasm32-wasi-musl", "wasm64-freestanding-none" }) |triple| {
+        for ([_][]const []const u8{ &.{ "-O0", "-c" }, &.{ "-O2", "-c" } }) |args| {
+            var c: Case = try .init(triple);
+            defer c.deinit();
+            withVectors(&c);
+            const text = try Io.Dir.cwd().readFileAlloc(testing.io, "lib/include/wasm_simd128.h", c.arena.allocator(), .unlimited);
+            const made = try recipes_test.calls(c.arena.allocator(), "wasm_simd128.h", text);
+            try testing.expectEqual(330, made.count);
+            _ = try testCompile(&c, made.source, .c, args);
+            _ = try testCompile(&c, recipes_test.wasm_program, .c, args);
+        }
+    }
+}
+
+test "C with arm_neon.h and wasm_simd128.h: what is wrong is said" {
+    for (recipes_test.wrong ++ recipes_test.wasm_wrong, 0..) |x, k| {
+        const is_wasm = k >= recipes_test.wrong.len;
+        var c: Case = if (is_wasm) try .init("wasm32-wasi-musl") else try .init("aarch64-linux-gnu");
+        defer c.deinit();
+        if (is_wasm) withVectors(&c);
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.c", .data = x[0] });
+        const in = try std.fmt.allocPrint(c.arena.allocator(), ".sig-cache/tmp/{s}/a.c", .{&tmp.sub_path});
+        var j = c.job(.c, &.{ in, "-c", "-o", "never" });
+        try testing.expectError(error.Failed, compile(&j));
+        for (j.messages.items) |m| {
+            if (std.mem.find(u8, m.text, x[1]) != null) break;
+        } else return error.WrongMessage;
+    }
+}
+
+test "C: headers of vectors that are not done say so, and no macro promises them" {
+    inline for (.{
+        .{ "aarch64-linux-gnu", "arm_sve.h", "not supported yet", "__ARM_FEATURE_SVE" },
+        .{ "aarch64-linux-gnu", "arm_sme.h", "not supported yet", "__ARM_FEATURE_SME" },
+        .{ "aarch64-linux-gnu", "arm_neon_sve_bridge.h", "not supported yet", "__ARM_FEATURE_SVE2" },
+        .{ "riscv64-linux-musl", "riscv_vector.h", "not supported yet", "__riscv_v_intrinsic" },
+        .{ "loongarch64-linux-musl", "lsxintrin.h", "not supported yet", "__loongarch_sx" },
+        .{ "loongarch64-linux-musl", "lasxintrin.h", "not supported yet", "__loongarch_asx" },
+        .{ "s390x-linux-musl", "vecintrin.h", "not supported yet", "__VEC__" },
+        .{ "mips64el-linux-musl", "msa.h", "not supported yet", "__mips_msa" },
+        .{ "powerpc64le-linux-musl", "altivec.h", "not enabled", "__ALTIVEC__" },
+    }) |x| {
+        var c: Case = try .init(x[0]);
+        defer c.deinit();
+        _ = try testCompile(&c, "#ifdef " ++ x[3] ++ "\n#error \"no\"\n#endif\nint f(void) { return 1; }\n", .c, &.{"-c"});
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.c", .data = "#include <" ++ x[1] ++ ">\n" });
+        const in = try std.fmt.allocPrint(c.arena.allocator(), ".sig-cache/tmp/{s}/a.c", .{&tmp.sub_path});
+        var j = c.job(.c, &.{ in, "-c", "-o", "never" });
+        try testing.expectError(error.Failed, compile(&j));
+        for (j.messages.items) |m| {
+            if (std.mem.find(u8, m.text, x[2]) != null) break;
+        } else return error.WrongMessage;
     }
 }
 

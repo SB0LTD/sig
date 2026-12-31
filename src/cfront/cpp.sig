@@ -25,6 +25,7 @@ const z_text = @import("z_text.sig");
 const m68k_text = @import("m68k_text.sig");
 const wasm_text = @import("wasm_text.sig");
 const machine = @import("machine.sig");
+const x86_vectors = @import("x86_vectors.sig");
 const sanitize = @import("sanitize.sig");
 
 const eql = std.mem.eql;
@@ -300,16 +301,39 @@ fn processor(job: *Job, x: *const cfront.Flags, s: *Setup) Error!void {
     } else if (cpu.arch == .loongarch64) {
         try s.text.appendSlice(arena, "#define __loongarch_frlen 64\n#define __loongarch_hard_float 1\n#define __loongarch_double_float 1\n");
     } else if (cpu.arch == .x86_64 or cpu.arch == .x86) {
-        const F = std.Target.x86.Feature;
-        const Pair = struct { F, []const u8 };
-        for ([_]Pair{
-            .{ .sse3, "__SSE3__" },     .{ .ssse3, "__SSSE3__" },   .{ .sse4_1, "__SSE4_1__" }, .{ .sse4_2, "__SSE4_2__" },
-            .{ .avx, "__AVX__" },       .{ .avx2, "__AVX2__" },     .{ .fma, "__FMA__" },       .{ .bmi, "__BMI__" },
-            .{ .bmi2, "__BMI2__" },     .{ .popcnt, "__POPCNT__" }, .{ .lzcnt, "__LZCNT__" },   .{ .cx16, "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_16" },
-        }) |p| if (cpu.has(.x86, p[0]) and (p[0] != .cx16 or cpu.arch == .x86_64)) try s.text.print(arena, define, .{p[1]});
+        s.o.x86 = true;
+        // The macro is the name in capitals. What every processor here has is there already.
+        const names = "sse3 ssse3 sse4_1 sse4_2 sse4a avx avx2 fma f16c fma4 xop bmi bmi2 popcnt lzcnt aes vaes pclmul vpclmulqdq gfni sha sha512 sm3 sm4 " ++
+            "adx rdrnd rdseed rdpid rdpru fsgsbase xsave xsaveopt xsavec xsaves rtm prfchw tbm lwp mwaitx movbe pku clflushopt clwb wbnoinvd clzero " ++
+            "avx512f avx512cd avx512bw avx512dq avx512vl avx512vpopcntdq avx512vnni avx512bf16 avx512fp16 avx512bitalg avx512vbmi avx512vbmi2 avx512ifma avx512vp2intersect " ++
+            "avxvnni avxvnniint8 avxvnniint16 avxifma avxneconvert cmpccxadd raoint shstk sgx prefetchi kl widekl cldemote waitpkg movdiri movdir64b pconfig ptwrite " ++
+            "invpcid enqcmd hreset serialize tsxldtrk uintr usermsr crc32 amx_tile amx_int8 amx_bf16 amx_fp16 amx_complex";
+        var it = std.mem.tokenizeScalar(u8, names, ' ');
+        while (it.next()) |name| {
+            const f = std.meta.stringToEnum(std.Target.x86.Feature, name) orelse continue;
+            if (!cpu.has(.x86, f)) continue;
+            var buf: [32]u8 = undefined;
+            std.ascii.upperString(buf[0..name.len], name);
+            try s.text.print(arena, "#define __{s}__ 1\n", .{buf[0..name.len]});
+        }
+        for ([_][]const u8{ "10_1", "10_2" }) |v| {
+            const f: std.Target.x86.Feature = if (v[3] == '1') .avx10_1 else .avx10_2;
+            if (cpu.has(.x86, f)) try s.text.print(arena, "#define __AVX{s}__ 1\n#define __AVX{s}_512__ 1\n", .{ v, v });
+        }
+        if (cpu.has(.x86, .avx512vl)) try s.text.print(arena, define, .{"__EVEX256__"});
+        if (cpu.arch == .x86_64 and cpu.has(.x86, .cx16)) try s.text.print(arena, define, .{"__GCC_HAVE_SYNC_COMPARE_AND_SWAP_16"});
     } else {
-        if (cpu.has(.aarch64, .lse)) try s.text.print(arena, define, .{"__ARM_FEATURE_ATOMICS"});
-        if (cpu.has(.aarch64, .crc)) try s.text.print(arena, define, .{"__ARM_FEATURE_CRC32"});
+        const F = std.Target.aarch64.Feature;
+        // Nothing about SVE and SME, whose functions there are not.
+        for ([_]struct { F, []const u8 }{
+            .{ .lse, "ATOMICS" },        .{ .crc, "CRC32" },    .{ .aes, "AES" },         .{ .sha2, "SHA2" },
+            .{ .dotprod, "DOTPROD" },    .{ .rdm, "QRDMX" },    .{ .i8mm, "MATMUL_INT8" }, .{ .fullfp16, "FP16_SCALAR_ARITHMETIC" },
+            .{ .fullfp16, "FP16_VECTOR_ARITHMETIC" }, .{ .fp16fml, "FP16_FML" }, .{ .sha3, "SHA3" }, .{ .sha3, "SHA512" },
+            .{ .sm4, "SM3" },            .{ .sm4, "SM4" },      .{ .complxnum, "COMPLEX" }, .{ .jsconv, "JCVT" },
+            .{ .fptoint, "FRINT" },
+        }) |f| if (cpu.has(.aarch64, f[0])) try s.text.print(arena, "#define __ARM_FEATURE_{s} 1\n", .{f[1]});
+        if (cpu.hasAll(.aarch64, &.{ .aes, .sha2 })) try s.text.print(arena, define, .{"__ARM_FEATURE_CRYPTO"});
+        try s.text.appendSlice(arena, "#define __ARM_NEON_FP 0xE\n#define __ARM_FEATURE_NUMERIC_MAXMIN 1\n#define __ARM_FEATURE_DIRECTED_ROUNDING 1\n");
     }
     if (job.target.os.tag == .macos) {
         const v = job.target.os.version_range.semver.min;
@@ -355,11 +379,23 @@ fn armMacros(job: *Job, x: *const cfront.Flags, s: *Setup) Error!void {
         .{ facts.hdiv, "__ARM_FEATURE_IDIV" },
         .{ facts.hdiv, "__ARM_ARCH_EXT_IDIV__" },
         .{ facts.fma, "__ARM_FEATURE_FMA" },
+        .{ facts.neon, "__ARM_NEON" },
+        .{ facts.neon, "__ARM_NEON__" },
+        .{ facts.neon and cpu.has(.arm, .aes), "__ARM_FEATURE_AES" },
+        .{ facts.neon and cpu.has(.arm, .sha2), "__ARM_FEATURE_SHA2" },
+        .{ facts.neon and cpu.hasAll(.arm, &.{ .aes, .sha2 }), "__ARM_FEATURE_CRYPTO" },
+        .{ facts.neon and cpu.has(.arm, .dotprod), "__ARM_FEATURE_DOTPROD" },
+        .{ facts.neon and cpu.has(.arm, .i8mm), "__ARM_FEATURE_MATMUL_INT8" },
+        .{ facts.neon and cpu.has(.arm, .v8_1a), "__ARM_FEATURE_QRDMX" },
+        .{ cpu.has(.arm, .crc), "__ARM_FEATURE_CRC32" },
+        .{ v[0] == 8 and !m_profile, "__ARM_FEATURE_NUMERIC_MAXMIN" },
+        .{ v[0] == 8 and !m_profile, "__ARM_FEATURE_DIRECTED_ROUNDING" },
         .{ !x.o.strict_align, "__ARM_FEATURE_UNALIGNED" },
         .{ facts.fpu == .none, "__SOFTFP__" },
         .{ job.target.abi.float() != .soft, "__ARM_PCS_VFP" },
     }) |p| if (p[0]) try s.text.print(arena, "#define {s} 1\n", .{p[1]});
     // Bits: 2 halves, 4 `float`, 8 `double`.
+    if (facts.neon) try s.text.print(arena, "#define __ARM_NEON_FP {d}\n", .{@as(u32, if (facts.fma) 6 else 4)});
     if (facts.fpu != .none) try s.text.print(arena, "#define __ARM_FP {d}\n", .{@as(u32, if (facts.fma) 2 else 0) + @as(u32, if (facts.fpu == .double) 12 else 4)});
 }
 
@@ -615,7 +651,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
             .first = machine.first(c.arch),
             .clobbers = .{ .gp = k.gp, .sse = k.sse },
             .stack_align = machine.stackAlign(c.arch),
-            .vectors = c.arm.neon or c.ppc.altivec or c.features.avx,
+            .vectors = c.arm.neon or c.ppc.altivec or c.features.avx or c.wasm.simd,
             .extends = machine.extends(c.arch),
             .extends_zero = machine.extendsZero(c.arch),
             .has_base = machine.base(c.arch) != null,
@@ -671,6 +707,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
             .place = Lines.place,
         } else null,
         .features = c.features,
+        .x86 = x86_vectors.ofCpu(&x.cpu, x.o.general_only),
         .lse = c.lse,
         .cpu = if (cpu) |*k| k else null,
         .protect = c.protect,
@@ -882,6 +919,8 @@ const Backend = struct {
     fn write(b: *Backend, l: *cxx.lower.Lower, s: *opt.ir.Scratch) (Module.Error || error{Invalid})!void {
         const c = b.c;
         const from = l.g;
+        // A function may say itself what the processor has.
+        c.features = l.m.features;
         // Both have the same numbers for symbols.
         for (l.m.syms.items[c.syms.items.len..l.m.syms.len]) |y| {
             _ = try c.addSym(.{
@@ -1074,7 +1113,13 @@ fn testSaid(arena: Allocator, source: []const u8, triple: []const u8, extra: []c
     defer env.deinit();
     var diags: std.sig.system.ResolveTargetDiagnostics = .none;
     const query: std.Target.Query = try .parse(.{ .arch_os_abi = triple });
-    const target = try std.sig.system.resolveTargetQuery(io, arena, query, &diags);
+    var target = try std.sig.system.resolveTargetQuery(io, arena, query, &diags);
+    if (std.mem.find(u8, source, "wasm_simd128.h") != null) for ([_]std.Target.wasm.Feature{ .simd128, .relaxed_simd }) |f| target.cpu.features.addFeature(@backingInt(f));
+    // As processors with ARMv8 have it.
+    if (std.mem.find(u8, source, "arm_neon.h") != null and target.cpu.arch.isArm()) {
+        for ([_]std.Target.arm.Feature{ .neon, .v8, .fp_armv8 }) |f| target.cpu.features.addFeature(@backingInt(f));
+        target.cpu.features.populateDependencies(target.cpu.arch.allFeaturesList());
+    }
     var j: Job = .{
         .gpa = std.testing.allocator,
         .arena = arena,
@@ -1291,6 +1336,48 @@ const test_wide =
     \\int use(int n) { char *p = (char *)__builtin_alloca(n); p[0] = 1; V *list = new V[3]{1, 2, 3}; int r = member(list[1], &V::plain, &V::at, nullptr) + here++ + p[0]; delete[] list; return r + (int)sum(2, 5LL, 1.5, 6LL, 2.5) + (int)pass(once(), 2.0L).n; }
     \\int counter; int count() { return __atomic_add_fetch(&counter, 1, __ATOMIC_SEQ_CST); }
 ;
+
+test "C++ with arm_neon.h and arm_fp16.h: every function, and programs" {
+    const recipes_test = @import("recipes_test.sig");
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{ "aarch64-linux-gnu", "aarch64-macos", "aarch64-windows-gnu" }) |triple| for ([_][]const u8{ "-O0", "-O2" }) |level| {
+        for ([_][]const u8{ "arm_neon.h", "arm_fp16.h" }) |header| {
+            const path = try std.fmt.allocPrint(arena.allocator(), "lib/include/{s}", .{header});
+            const text = try Io.Dir.cwd().readFileAlloc(std.testing.io, path, arena.allocator(), .unlimited);
+            const made = try recipes_test.calls(arena.allocator(), header, text);
+            _ = try testText(arena.allocator(), made.source, triple, &.{ "-isystem", "lib/include", level });
+        }
+        _ = try testText(arena.allocator(), recipes_test.program, triple, &.{ "-isystem", "lib/include", level });
+    };
+}
+
+test "C++ with arm_neon.h on 32-bit ARM: every function, and programs" {
+    const recipes_test = @import("recipes_test.sig");
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const text = try Io.Dir.cwd().readFileAlloc(std.testing.io, "lib/include/arm_neon.h", arena.allocator(), .unlimited);
+    const made = try recipes_test.calls32(arena.allocator(), text, true);
+    const program = try std.mem.concat(arena.allocator(), u8, &.{ "#define _Static_assert static_assert\n#define _Alignof alignof\n", recipes_test.program32 });
+    for ([_][]const u8{ "arm-linux-gnueabihf", "thumb-linux-musleabihf", "arm-linux-musleabi" }) |triple| for ([_][]const u8{ "-O0", "-O2" }) |level| {
+        for ([_][]const u8{ made.source, program }) |source| _ = try testText(arena.allocator(), source, triple, &.{ "-isystem", "lib/include", level });
+        const parts = try testText(arena.allocator(), program, triple, &.{ "-isystem", "lib/include", "-S", level });
+        try expectParts(parts, &.{"operators17__simd128_int32_t"});
+    };
+}
+
+test "C++ with wasm_simd128.h: every function, and programs" {
+    const recipes_test = @import("recipes_test.sig");
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const text = try Io.Dir.cwd().readFileAlloc(std.testing.io, "lib/include/wasm_simd128.h", arena.allocator(), .unlimited);
+    const made = try recipes_test.calls(arena.allocator(), "wasm_simd128.h", text);
+    for ([_][]const u8{ "-O0", "-O2" }) |level| {
+        for ([_][]const u8{ made.source, recipes_test.wasm_program }) |source| _ = try testText(arena.allocator(), source, "wasm32-wasi-musl", &.{ "-isystem", "lib/include", level });
+        const parts = try testText(arena.allocator(), recipes_test.wasm_program, "wasm32-wasi-musl", &.{ "-isystem", "lib/include", "-S", level });
+        try expectParts(parts, &.{ "f32x4.mul", "i8x16.shuffle 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7", "i8x16.bitmask", "(v128, i32, v128) -> (v128)", "v128.const 0, 0", "i32x4.mul" });
+    }
+}
 
 test "C++: thread_local variables where a function finds them" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);

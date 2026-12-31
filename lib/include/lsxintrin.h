@@ -3748,5 +3748,7 @@ extern __inline
 
 #define __lsx_vrepli_w(/*si10*/ _1) ((__m128i)__builtin_lsx_vrepli_w((_1)))
 
+#else
+#error "lsxintrin.h: the vector functions of LoongArch are not supported yet"
 #endif /* defined(__loongarch_sx) */
 #endif /* _LOONGSON_SXINTRIN_H */

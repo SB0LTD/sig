@@ -550,9 +550,10 @@ pub fn resolve(options: Options) ResolveError!Config {
                 break :b true;
             },
             .both => {},
+            .prefer_old => break :b options.use_new_linker orelse false,
             .prefer_new => {
                 if (options.use_new_linker) |x| break :b x;
-                // Only the older linker reads scripts.
+                // The newer linker refuses some scripts, such as those with sections for ARM.
                 break :b options.incremental or !options.any_linker_scripts;
             },
         };

@@ -2686,7 +2686,7 @@ pub fn genDebugLinePadding(
             var length_size: u6 = 1;
             while (length.len - length_size >= @as(u64, 1) << (7 * length_size)) length_size += 1;
             std.leb.writeExtended(length[0..length_size], .unsigned, length.len - length_size);
-            length[length_size] = DW.LNE.padding;
+            length[length_size] = DW.LNE.ZIG_padding;
             const rest = length[length_size + 1 ..];
             mf.zeroRange(rest.ptr - padding.ptr + file_offset, rest.len) catch |err| switch (err) {
                 else => |e| return e,

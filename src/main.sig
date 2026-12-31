@@ -3649,12 +3649,9 @@ fn buildOutputType(
         })
         fatal("-ffunction-sections and -fdata-sections are not supported for object files of Sig code in the format COFF", .{});
 
-    if (linker_defsyms.items.len != 0 and !(target.ofmt == .coff and !create_module.resolved_options.use_lld) and
-        (target.ofmt != .elf or create_module.resolved_options.use_new_linker))
+    if (linker_defsyms.items.len != 0 and target.ofmt != .elf and
+        !(target.ofmt == .coff and !create_module.resolved_options.use_lld))
         fatal("this linker does not support --defsym", .{});
-    if ((linker_script != null or version_script != null) and
-        (target.ofmt == .elf and create_module.resolved_options.use_new_linker))
-        fatal("this linker does not support linker scripts and version scripts yet", .{});
 
     if (target.ofmt != .coff) {
         if (manifest_file != null) {
