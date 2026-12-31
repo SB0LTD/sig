@@ -768,7 +768,7 @@ fn halvesOf(b: *front.Build, fpu: arm32.Fpu) Error!ir.Halves {
 /// The machine code of inline assembly, with the stores of `reg.save` behind it.
 fn textOf(cx: *const front.Ctx, arena: Allocator, a: *const front.Assembly, o: text_asm.Options, record: bool) Error!text_asm.Code {
     const text = cx.air.unwrapAsm(a.inst);
-    const ops = try arena.alloc(text_asm.Operand, a.places.len);
+    const ops = try arena.alloc(text_asm.Operand, text.outputs.len + text.inputs.len);
     for ([_]usize{ 0, text.outputs.len }, 0..) |first, inputs| {
         var it = if (inputs == 1) text.iterateInputs() else text.iterateOutputs();
         while (it.next()) |x| {

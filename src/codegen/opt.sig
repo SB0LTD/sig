@@ -273,7 +273,8 @@ pub const AsmRegisters = struct {
 pub const Assembly = struct {
     /// Of the function being generated: `Air.unwrapAsm` has the text and the names.
     inst: Air.Inst.Index,
-    /// Of the outputs, then of the inputs, in order.
+    /// Of the outputs, then of the inputs, in order. Behind those: the second registers of
+    /// integers of 64 bits, where registers have 32. They have no name in the text.
     places: []const Place,
     /// A register the text does not touch: the address `reg.save` counts from. Or none.
     save_at: u32 = none,
@@ -4163,7 +4164,10 @@ pub const Build = struct {
             return;
         };
         if (total > 32) return no("operands of inline assembly");
-        const places = try b.scratch.take(Assembly.Place, total);
+        const places = try b.scratch.take(Assembly.Place, 2 * total);
+        var np: usize = total;
+        // Outputs in two registers.
+        var paired: u32 = 0;
         // Registers with a name first: the others must not get them.
         var used: Clobbers = .{ .gp = 0, .sse = 0 };
         var lost: Clobbers = .{ .gp = 0, .sse = 0 };
@@ -4185,6 +4189,9 @@ pub const Build = struct {
                     const loc = regs.find(name) orelse return no("register of inline assembly");
                     const oty = if (inputs == 1) cg.typeOf(o.operand) else if (o.operand == .none) cg.typeOfIndex(i) else cg.typeOf(o.operand).childType(zcu);
                     try markAll(regs, &used, loc, @intCast(@min(8, b.tySize(oty))));
+                    const t = try b.one(oty);
+                    if (b.inTwo(t)) markReg(&used, try besides(regs, loc));
+                    if (regs.soft and t == .f64) markReg(&used, try nextReg(loc));
                 }
             }
         }
@@ -4201,8 +4208,8 @@ pub const Build = struct {
         var saved: [32]Saved = undefined;
         var ns: u32 = 0;
         // Of the inputs, and of outputs that are also read.
-        var vals: [34]V = undefined;
-        var locs: [34]u32 = undefined;
+        var vals: [66]V = undefined;
+        var locs: [66]u32 = undefined;
         var m: usize = 0;
         it = x.iterateOutputs();
         while (it.next()) |o| {
@@ -4221,7 +4228,27 @@ pub const Build = struct {
             }
             const ty = if (o.operand == .none) cg.typeOfIndex(i) else cg.typeOf(o.operand).childType(zcu);
             const t = try b.one(ty);
-            if (t == .i64 and b.ptr == .i32) return no("a value of 64 bits in inline assembly");
+            if (b.inTwo(t)) {
+                // The first register has what comes first in memory, and there the processor puts both.
+                if (!regs.saves) return no("a value of 64 bits in inline assembly");
+                const first = if (inBraces(o.constraint)) |name| regs.find(name).? else try pickPair(regs, c, &used);
+                const two = [2]u32{ first, try besides(regs, first) };
+                if (o.operand != .none) try b.plainPointer(cg.typeOf(o.operand)) else if (o.constraint[0] == '+') return no("constraint of inline assembly");
+                for (two, 0..) |loc, k| {
+                    const place = if (k == 0) &places[o.index] else &places[np];
+                    place.* = .{ .reg = .{ .loc = loc, .ty = .i32, .save = ns * 32 + 4 * @as(u32, @intCast(k)) } };
+                    markReg(&lost, loc);
+                    if (o.constraint[0] != '+') continue;
+                    vals[m] = try b.load(.i32, try b.get1(o.operand), @intCast(4 * k));
+                    locs[m] = loc;
+                    m += 1;
+                }
+                np += 1;
+                paired |= @as(u32, 1) << @intCast(o.index);
+                saved[ns] = .{ .op = o.operand, .ty = t, .off = ns * 32 };
+                ns += 1;
+                continue;
+            }
             const loc = if (inBraces(o.constraint)) |name| regs.find(name).? else if (regs.pick) |pick| pick(c, t.size(), &used) orelse return no("registers for inline assembly") else if (regs.soft and t == .f64) try pickPair(regs, c, &used) else try pickReg(regs, if (t == .i8 and (std.mem.eql(u8, c, "r") or std.mem.eql(u8, c, "rm"))) "q" else c, &used);
             if (isSseLoc(loc) != (t.isSse() and !regs.soft)) return no("register of inline assembly");
             places[o.index] = .{ .reg = .{ .loc = loc, .ty = t } };
@@ -4282,11 +4309,40 @@ pub const Build = struct {
                 },
                 else => {},
             };
-            if (t == .i64 and b.ptr == .i32) return no("a value of 64 bits in inline assembly");
+            if (b.inTwo(t)) {
+                const first = if (inBraces(c)) |name|
+                    regs.find(name).?
+                else if (std.fmt.parseInt(u5, c, 10) catch null) |k| blk: {
+                    if ((paired >> k) & 1 == 0) return no("constraint of inline assembly");
+                    break :blk places[k].reg.loc;
+                } else pickPair(regs, c, &used) catch |e| {
+                    if (!orMemory(c) or !regs.memory) return e;
+                    // Any place will do.
+                    const loc = try pickReg(regs, addressLetter(regs), &used);
+                    place.* = .{ .reg = .{ .loc = loc, .ty = b.ptr, .mem = true } };
+                    vals[m] = try b.inMemory(cg.typeOf(o.operand), try b.get(o.operand));
+                    locs[m] = loc;
+                    markReg(&lost, loc);
+                    m += 1;
+                    continue;
+                };
+                const two = [2]u32{ first, try besides(regs, first) };
+                for (two, 0..) |loc, k| {
+                    const upper = (k == 1) != b.f.big;
+                    vals[m] = try b.resize(if (upper) try b.imm(.shr, .i64, v, 32) else v, .i64, false, .i32);
+                    locs[m] = loc;
+                    markReg(&lost, loc);
+                    m += 1;
+                }
+                place.* = .{ .reg = .{ .loc = two[0], .ty = .i32 } };
+                places[np] = .{ .reg = .{ .loc = two[1], .ty = .i32 } };
+                np += 1;
+                continue;
+            }
             const loc = if (inBraces(c)) |name|
                 regs.find(name).?
             else if (std.fmt.parseInt(usize, c, 10) catch null) |k| blk: {
-                if (k >= x.outputs.len) return no("constraint of inline assembly");
+                if (k >= x.outputs.len or (k < 32 and (paired >> @intCast(k)) & 1 != 0)) return no("constraint of inline assembly");
                 if (places[k].reg.mem) return no("constraint of inline assembly");
                 break :blk places[k].reg.loc;
             } else if (regs.stack and (std.mem.eql(u8, c, "m") or std.mem.eql(u8, c, "rm") or std.mem.eql(u8, c, "g"))) blk: {
@@ -4307,7 +4363,7 @@ pub const Build = struct {
             m += 1;
         }
         const a = &(try b.scratch.take(Assembly, 1))[0];
-        a.* = .{ .inst = i, .places = places };
+        a.* = .{ .inst = i, .places = places[0..np] };
         var room_at: V = none;
         if (ns != 0) {
             room_at = try b.slotAddr(try b.slotFor(ns * 32, .@"16"));
@@ -4326,7 +4382,10 @@ pub const Build = struct {
         for (r[0..n], ret_op[0..n], ret[0..n]) |v, op, p| {
             if (op == .none) try b.set(i, &.{v}) else try b.store(p.ty, try b.get1(op), 0, v);
         }
-        for (saved[0..ns]) |s| try b.store(s.ty, try b.get1(s.op), 0, try b.load(s.ty, room_at, s.off));
+        for (saved[0..ns]) |s| {
+            const v = try b.load(s.ty, room_at, s.off);
+            if (s.op == .none) try b.set(i, &.{v}) else try b.store(s.ty, try b.get1(s.op), 0, v);
+        }
     }
     /// WebAssembly has no registers: what the text names are variables. They are arguments and
     /// the result of the "call", in order.
@@ -4385,9 +4444,23 @@ pub const Build = struct {
         for ([_][]const u8{ "rm", "mr", "r,m", "m,r", "g" }) |x| if (std.mem.eql(u8, c, x)) return true;
         return false;
     }
-    /// Two general registers for a float of 64 bits; the lower one is the result.
+    /// Whether a value takes two registers of 32 bits. Addresses of 32 bits alone do not say it.
+    fn inTwo(b: *const Build, t: Ty) bool {
+        return t == .i64 and b.ptr == .i32 and b.cg.arch != .x86_64 and b.cg.arch != .aarch64;
+    }
+    /// The register behind one that has the first half of a value.
+    fn besides(regs: *const AsmRegisters, loc: u32) Error!u32 {
+        const l: ir.Loc = @bitCast(loc);
+        if (l.kind == .gp and l.n < 31) {
+            const next: u8 = @intCast(l.n + 1);
+            if (std.mem.findScalar(u8, regs.gp, next) != null) return ir.Loc.gp(next);
+        }
+        return no("two registers of inline assembly from there on");
+    }
+    /// Two general registers for a value of 64 bits; the lower one is the result.
     fn pickPair(regs: *const AsmRegisters, c: []const u8, used: *Clobbers) Error!u32 {
-        if (!orMemory(c) and !std.mem.eql(u8, c, "r") and !std.mem.eql(u8, c, "X")) return no("constraint of inline assembly");
+        const letter = c.len == 1 and std.mem.findScalar(u8, regs.general, c[0]) != null;
+        if (!letter and !orMemory(c) and !std.mem.eql(u8, c, "r") and !std.mem.eql(u8, c, "X")) return no("constraint of inline assembly");
         for (regs.gp) |k| {
             if (k % 2 != 0 or std.mem.indexOfScalar(u8, regs.gp, k + 1) == null) continue;
             const m = @as(u32, 3) << @intCast(k);

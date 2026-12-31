@@ -277,3 +277,47 @@ test "integer constants as sse register asm inputs" {
     try S.check(i64, -1);
     try S.check(i64, -2);
 }
+
+test "values of 64 bits, in two registers of 32" {
+    switch (builtin.target.cpu.arch) {
+        .arm, .armeb, .thumb, .thumbeb, .x86, .mips, .mipsel, .powerpc, .powerpcle, .riscv32, .sparc, .m68k => {},
+        else => return error.SkipZigTest,
+    }
+    if (builtin.sig_backend == .stage2_c) return error.SkipZigTest;
+
+    var x: u64 = 0x1122_3344_5566_7788;
+    _ = &x;
+    // The text changes nothing: what goes in comes out, and in the same order.
+    const same = asm volatile (""
+        : [ret] "=r" (-> u64),
+        : [in] "0" (x),
+    );
+    try expectEqual(x, same);
+    var both = x;
+    var small: u32 = 7;
+    asm volatile (""
+        : [both] "+r" (both),
+          [small] "+r" (small),
+    );
+    try expectEqual(x, both);
+    try expectEqual(7, small);
+    std.mem.doNotOptimizeAway(x);
+    std.mem.doNotOptimizeAway(@as(f64, @floatFromInt(small)));
+    asm volatile (""
+        :
+        : [in] "rm" (x),
+    );
+}
+
+test "values of 64 bits, in two registers of 32 (MIPS)" {
+    if (!builtin.target.cpu.arch.isMips32()) return error.SkipZigTest;
+    if (builtin.sig_backend == .stage2_c) return error.SkipZigTest;
+
+    var x: u64 = 0x1122_3344_5566_7788;
+    _ = &x;
+    const first = asm ("move %[ret], %[in]"
+        : [ret] "=r" (-> u32),
+        : [in] "r" (x),
+    );
+    try expectEqual(@as(u32, if (builtin.target.cpu.arch == .mips) 0x1122_3344 else 0x5566_7788), first);
+}
