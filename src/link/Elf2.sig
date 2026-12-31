@@ -3208,7 +3208,7 @@ const Reloc = struct {
             ) error{ RelocationMisaligned, RelocationOverflow }!?struct { Reloc.Type, Reloc.Addend } {
                 if (s.toArm()) |kind| {
                     const plt_entry = if (kind.calls()) reloc_target.pltEntry(elf) else null;
-                    const address = if (plt_entry) |x| address: {
+                    const goes_to = if (plt_entry) |x| address: {
                         const code = x.targetAddr(elf);
                         // `bl` can change to ARM code, as which the entry is made; jumps cannot.
                         const jumps = switch (kind) {
@@ -3218,21 +3218,21 @@ const Reloc = struct {
                         };
                         break :address if (jumps) (code - arm_plt_way_in) | 1 else code;
                     } else reloc_target.value(elf);
-                    try link.arm.apply(kind, dest_slice, address +% reloc_addend.unsigned, dest_vaddr, address == 0);
+                    try link.arm.apply(kind, dest_slice, goes_to +% reloc_addend.unsigned, dest_vaddr, goes_to == 0);
                     return null;
                 }
                 if (s.toMips()) |kind| {
                     const a = reloc_addend.unsigned;
                     const gp = elf.mips_gp orelse (elf.shndx.got.vaddr(elf) +% link.mips.gp_offset);
-                    const address: u64 = switch (kind.base()) {
+                    const goes_to: u64 = switch (kind.base()) {
                         .call => if (reloc_target.pltEntry(elf)) |x| x.targetAddr(elf) else reloc_target.value(elf),
                         .address, .from_gp, .to_gp, .tprel, .dtprel => reloc_target.value(elf),
                         .gp, .got, .got_sum, .got_tprel, .got_gd, .addend => 0, // not needed
                     };
                     try link.mips.apply(kind, dest_slice, switch (kind.base()) {
-                        .address, .call => address +% a,
-                        .from_gp => address +% a -% gp,
-                        .to_gp => gp -% (address +% a),
+                        .address, .call => goes_to +% a,
+                        .from_gp => goes_to +% a -% gp,
+                        .to_gp => gp -% (goes_to +% a),
                         .gp => gp +% a,
                         .addend => a,
                         .got => elf.mipsGotOffset(.{ .symbol = reloc_target.symbol }),
@@ -3244,9 +3244,9 @@ const Reloc = struct {
                         },
                         .got_tprel => elf.mipsGotOffset(.{ .tpoff = reloc_target.symbol }),
                         .got_gd => elf.mipsGotOffset(.{ .tlsgd0 = reloc_target.symbol }),
-                        .tprel => elf.tpOffset(address) +% a,
-                        .dtprel => address +% a -% link.mips.dtp_offset,
-                    }, dest_vaddr, address == 0, elf.identClass() == .@"64", elf.targetEndian());
+                        .tprel => elf.tpOffset(goes_to) +% a,
+                        .dtprel => goes_to +% a -% link.mips.dtp_offset,
+                    }, dest_vaddr, goes_to == 0, elf.identClass() == .@"64", elf.targetEndian());
                     return null;
                 }
                 switch (s) {
@@ -12071,7 +12071,7 @@ fn loadObject(
                         },
                     };
 
-                    if (input_symbol.info.type == .GNU_IFUNC and sym_type != .GNU_IFUNC) {
+                    if (input_symbol.info.type == std.elf.STT.GNU_IFUNC and sym_type != std.elf.STT.GNU_IFUNC) {
                         if (symbol_oni == .none) return diags.failParse(path, "function {q} is chosen when the program starts (STT_GNU_IFUNC), but it has no code", .{name});
                         if (elf.base.comp.config.incremental or !ifunc.supports(elf.base.comp.getTarget())) return diags.failParse(
                             path,
@@ -20341,7 +20341,7 @@ const Island = struct {
     }
 };
 /// A call that an island can help, and where it goes.
-fn farCall(elf: *const Elf, reloc: *const Reloc) ?Island.Call {
+fn farCall(reloc: *const Reloc) ?Island.Call {
     if (reloc.bits.deleted or reloc.bits.result != .overflowed or reloc.bits.type.target != .aarch64) return null;
     switch (reloc.bits.type.aarch64Kind()) {
         .CALL26, .JUMP26 => {},
@@ -20354,7 +20354,7 @@ fn addIslands(elf: *Elf) Error!void {
     if (elf.ehdrMachine() != .AARCH64 or elf.ehdrType() == .REL or !elf.mf.compacts or elf.opts.placesSections()) return;
     if (elf.overflowed_reloc_count == 0) return;
     for (elf.relocs.items) |*reloc| {
-        if (elf.farCall(reloc) != null) break;
+        if (farCall(reloc) != null) break;
     } else return;
     const gpa = elf.base.comp.gpa;
 
@@ -20381,7 +20381,7 @@ fn addIslands(elf: *Elf) Error!void {
         var grown: MappedFile.Grown = .empty;
         defer grown.deinit(gpa);
         for (elf.relocs.items) |*reloc| {
-            const call = elf.farCall(reloc) orelse continue;
+            const call = farCall(reloc) orelse continue;
             const place = elf.getNodeVAddr(reloc.node) + reloc.offset;
             var island = &elf.islands.items[0];
             for (elf.islands.items[1..]) |*other| {
@@ -20437,7 +20437,7 @@ fn finishIslands(elf: *Elf) Error!void {
         }
     }
     for (elf.relocs.items) |*reloc| {
-        const call = elf.farCall(reloc) orelse continue;
+        const call = farCall(reloc) orelse continue;
         const place = elf.getNodeVAddr(reloc.node) + reloc.offset;
         const instruction = reloc.node.slice(&elf.mf)[@intCast(reloc.offset)..];
         for (elf.islands.items) |*island| {
