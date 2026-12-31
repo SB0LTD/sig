@@ -30,6 +30,8 @@ later: bool = false,
 globals: std.AutoHashMapUnmanaged(u32, *Module.Global) = .empty,
 /// How often the file names its static functions, but for their declarations.
 uses: std.StringHashMapUnmanaged(u32) = .empty,
+/// Data of reports in the functions that are kept.
+data: std.ArrayList(u8) = .empty,
 counted: bool = false,
 
 const Blob = struct { sym: u32, text: []const u8 };
@@ -40,6 +42,7 @@ pub const Fn = struct {
     outside: ?*const Lto.Pack = null,
     /// Its name for the linker, if it is in an archive.
     pulled: ?[]const u8 = null,
+    leaves_out: u3 = 0,
 };
 
 pub fn deinit(x: *Inline, gpa: std.mem.Allocator) void {
@@ -47,6 +50,7 @@ pub fn deinit(x: *Inline, gpa: std.mem.Allocator) void {
     x.same.deinit(gpa);
     x.globals.deinit(gpa);
     x.uses.deinit(gpa);
+    x.data.deinit(gpa);
 }
 
 /// At least `size` bytes for a function that is only looked at.
@@ -67,6 +71,16 @@ pub fn isEligible(m: *const Module, g: *const Module.Global) bool {
     // The linker may take another one, or in a shared library the loader.
     if (g.weak or g.selectany) return false;
     return m.format != .elf or machine.isWasm(m.arch) or !m.o.pic or m.o.pie or (g.visibility orelse m.o.visibility) != .default;
+}
+
+/// What this file watches or protects its functions with and `g` does not want: such code and other code
+/// are not mixed, unless one has to be copied.
+pub fn leavesOut(m: *const Module, g: *const Module.Global) u3 {
+    var r: u3 = 0;
+    if (m.o.tsan and g.no_tsan) r |= 1;
+    if (m.o.coverage.any() and g.no_coverage) r |= 2;
+    if (m.protect != null and g.unprotected) r |= 4;
+    return r;
 }
 
 /// Whether one copy is all that is needed of `g`. It only says how large the copy may be, so a name
@@ -104,12 +118,16 @@ pub fn look(m: *Module, g: *Module.Global) Error!void {
     const why = m.why;
     defer m.why = why;
     const insts = @max(4000, tokens * 8);
+    // What it writes would be taken back with the text of the caller, but others may get copies too.
+    const text = m.out.writer.end;
+    defer m.out.writer.end = text;
     Lower.keepFunction(m, g, insts) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         // It is called as before, and says then what is wrong with it.
         error.Reported => m.problem = null,
         error.NoSpace, error.Unsupported => {},
     };
+    if (g.kept != null) try m.inl.data.appendSlice(m.gpa, m.out.written()[text..]);
 }
 
 /// Keeps the function in `l`, which is as it was built, if a caller may want it.
@@ -142,6 +160,7 @@ pub fn keep(l: *Lower, g: *Module.Global, s: *ir.Scratch) Error!void {
             .sse = l.touched_sse,
         },
         .blobs = blobs.items,
+        .leaves_out = leavesOut(m, g),
     };
     const b = opt.inliner.body(f);
     const insts = try m.arena.dupe(ir.Inst, b.insts);
@@ -169,7 +188,7 @@ fn numberOf(m: *Module, g: *Module.Global) u32 {
 /// Puts copies in place of the calls in `l` that are worth it.
 pub fn run(l: *Lower, g: *Module.Global, s: *ir.Scratch) Error!void {
     if (!l.f.has_call) return;
-    var host: Host = .{ .m = l.m };
+    var host: Host = .{ .m = l.m, .leaves_out = leavesOut(l.m, g) };
     defer {
         l.touched_gp |= host.gp;
         l.touched_sse |= host.sse;
@@ -184,6 +203,7 @@ pub const Host = struct {
     sse: u32 = 0,
     /// Only functions no other file can name, and those that have to be copied.
     only_local: bool = false,
+    leaves_out: u3 = 0,
     /// What `ir.Error` has no name for.
     failure: ?Error = null,
 
@@ -199,7 +219,7 @@ pub const Host = struct {
         if (g) |x| if (h.only_local and !x.isLocal() and !x.always_inline) return null;
         if (g) |x| try look(m, x);
         const k = (if (g) |x| x.kept else null) orelse (if (h.only_local) null else try Lto.find(m, sym, g)) orelse return null;
-        if (!m.o.inlining and k.kept.wish != .always) return null;
+        if (k.kept.wish != .always and (!m.o.inlining or k.leaves_out != h.leaves_out)) return null;
         return &k.kept;
     }
     pub fn isEnd(h: *Host, sym: u32) bool {

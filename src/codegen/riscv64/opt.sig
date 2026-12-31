@@ -1000,7 +1000,8 @@ fn finish(cx: *const front.Ctx, f: *const ir.Func, p: *riscv.Code, syms: []const
             },
             .count => {
                 // Its number is added when the function is written.
-                try o.address(r.at, t0, .relative, try o.name(coverage.counters_name), @intCast(points.items.len));
+                const counters: Code.Target = if (cx.pt.zcu.coverage.counters) |x| .{ .nav = x } else try o.name(coverage.counters_name);
+                try o.address(r.at, t0, .relative, counters, @intCast(points.items.len));
                 o.relocs.items[o.relocs.items.len - 2].count = true;
                 try o.put(r.at + 8, .{ .op = .lbu, .d = t1, .a = t0 });
                 try o.put(r.at + 12, .{ .op = .addi, .d = t1, .a = t1, .imm = 1 });

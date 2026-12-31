@@ -321,6 +321,7 @@ pub fn update(
             const analysis_root_file = zcu.module_roots.get(analysis_root_mod).?.unwrap().?;
             try pt.ensureFilePopulated(analysis_root_file);
         }
+        try pt.prepareCoverage();
     }
 
     const tracy_trace = traceNamed(@src(), "sema_loop");
@@ -3983,6 +3984,79 @@ pub fn populateFuzzPoints(pt: Zcu.PerThread) Allocator.Error!void {
     ip.resolveNav(io, nav_index, resolved);
     // The linker thread is not running, as for `populateTestFunctions`.
     @import("../link.sig").linkTestFunctionsNav(pt, nav_index);
+}
+
+/// Has the arrays of codegen/coverage.sig made before any code refers to them.
+fn prepareCoverage(pt: Zcu.PerThread) (Allocator.Error || Io.Cancelable)!void {
+    const zcu = pt.zcu;
+    // That of lib/std/start.sig, which always is there.
+    const options = zcu.std_mod.getBuiltinOptions(zcu.comp.config);
+    if (!options.coverage_counters and !options.coverage_guards) return;
+    const builtin_mod = zcu.builtin_modules.get(options.hash()) orelse return;
+    const file = (zcu.module_roots.get(builtin_mod) orelse return).unwrap() orelse return;
+    try pt.ensureFilePopulated(file);
+    const state = &zcu.coverage;
+    if (options.coverage_counters) {
+        state.counters = try pt.coverageArray(file, "coverage_counters");
+        state.points = try pt.coverageArray(file, "coverage_points");
+    }
+    if (options.coverage_guards) {
+        state.guards = try pt.coverageArray(file, "coverage_guards");
+        state.guard_count = try pt.coverageArray(file, "coverage_guard_count");
+    }
+}
+fn coverageArray(pt: Zcu.PerThread, builtin_file: Zcu.File.Index, name: []const u8) (Allocator.Error || Io.Cancelable)!?InternPool.Nav.Index {
+    const zcu = pt.zcu;
+    const comp = zcu.comp;
+    const root_type = zcu.fileRootType(builtin_file);
+    if (root_type == .none) return null;
+    const namespace = Type.fromInterned(root_type).getNamespace(zcu).unwrap().?;
+    const nav = zcu.namespacePtr(namespace).pub_decls.getKeyAdapted(
+        try zcu.intern_pool.getOrPutString(comp.gpa, comp.io, pt.tid, name, .no_embedded_nulls),
+        Zcu.Namespace.NameAdapter{ .zcu = zcu },
+    ).?;
+    pt.ensureNavValUpToDate(nav, null) catch |err| switch (err) {
+        error.AnalysisFail => return null, // it is an error of the program already
+        error.OutOfMemory, error.Canceled => |e| return e,
+    };
+    return nav;
+}
+
+/// Gives those arrays the length that the machine code needs, now that all of it has been written.
+pub fn populateCoverage(pt: Zcu.PerThread) Allocator.Error!void {
+    const zcu = pt.zcu;
+    const gpa = zcu.comp.gpa;
+    const state = &zcu.coverage;
+    const guards = @min(state.used.load(.monotonic), @import("../codegen/coverage.sig").max_guards);
+    if (guards != 0) if (state.guards) |nav| if (state.guard_count) |count| {
+        const ty = try pt.arrayType(.{ .len = guards, .child = .u32_type, .sentinel = .none });
+        pt.replaceNav(nav, ty, try pt.aggregateSplatValue(ty, try pt.intValue(Type.u32, 0)));
+        pt.replaceNav(count, Type.usize, try pt.intValue(Type.usize, guards));
+    };
+    const points = zcu.fuzz_points.items;
+    if (points.len != 0) if (state.counters) |counters| if (state.points) |nav| {
+        const counters_ty = try pt.arrayType(.{ .len = points.len, .child = .u8_type, .sentinel = .none });
+        pt.replaceNav(counters, counters_ty, try pt.aggregateSplatValue(counters_ty, try pt.intValue(Type.u8, 0)));
+        const point_ty = Type.fromInterned(zcu.intern_pool.getNav(nav).resolved.?.type).childType(zcu);
+        const values = try gpa.alloc(InternPool.Index, points.len);
+        defer gpa.free(values);
+        for (values, points) |*value, point| value.* = try pt.intern(.{ .ptr = .{
+            .ty = point_ty.toIntern(),
+            .base_addr = .{ .nav = point.function },
+            .byte_offset = point.offset,
+        } });
+        const ty = try pt.arrayType(.{ .len = values.len, .child = point_ty.toIntern(), .sentinel = .none });
+        pt.replaceNav(nav, ty, try pt.aggregateValue(ty, values));
+    };
+}
+/// Another type and value for a variable, when the linker thread is not running.
+fn replaceNav(pt: Zcu.PerThread, nav: InternPool.Nav.Index, ty: Type, value: Value) void {
+    const ip = &pt.zcu.intern_pool;
+    var resolved = ip.getNav(nav).resolved.?;
+    resolved.type = ty.toIntern();
+    resolved.value = value.toIntern();
+    ip.resolveNav(pt.zcu.comp.io, nav, resolved);
+    @import("../link.sig").linkTestFunctionsNav(pt, nav);
 }
 
 /// Stores an error in `pt.zcu.failed_files` for this file, and sets the file

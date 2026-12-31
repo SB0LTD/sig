@@ -259,7 +259,7 @@ pub fn end(m: *Module) Error!void {
 }
 
 fn isShared(m: *Module, g: *const Module.Global) bool {
-    return !g.isLocal() and Inline.isEligible(m, g);
+    return !g.isLocal() and Inline.leavesOut(m, g) == 0 and Inline.isEligible(m, g);
 }
 
 fn share(m: *Module, w: *Writer, g: *const Module.Global, k: *const Inline.Fn) Error!void {
@@ -340,6 +340,8 @@ fn symbolOf(m: *Module, w: *Writer, sym: u32, is_address: bool) Error!u32 {
     }
     const link = w.links[sym];
     if (!isName(link) or w.locals.contains(link)) return error.Unsupported;
+    // Labels of this file: data of reports.
+    if (std.mem.startsWith(u8, link, if (m.format == .macho) "L" else ".L")) return error.Unsupported;
     if (m.inl.globals.get(sym)) |g| if (g.weakref != null or (g.weak and !g.isDefined()) or g.dllimport or g.thread_local) return error.Unsupported;
     return add(m, w, key, .{ .kind = if (is_address) .address else .callee, .name = link });
 }
