@@ -4750,7 +4750,7 @@ pub fn translateC(
         const sig_lib = try arena.print("--Sig-lib={f}", .{comp.dirs.sig_lib});
         try argv.appendSlice(arena, &.{ "--Sig-integration", sig_lib, "--", "-x", "c" });
 
-        const resource_path = try comp.dirs.sig_lib.join(arena, &.{ "compiler", "aro", "include" });
+        const resource_path = try comp.dirs.sig_lib.join(arena, &.{"include"});
         try argv.appendSlice(arena, &.{ "-isystem", resource_path });
         try comp.addCommonCCArgs(arena, &argv, ext, out_dep_path, owner_mod);
         try argv.appendSlice(arena, &.{ "-target", try target.zigTriple(arena) });

@@ -5136,7 +5136,6 @@ pub fn translateC(
     try jitCmdInner(gpa, arena, io, argv, environ_map, prog_node, thread_limit, .{
         .cmd_name = "translate-c",
         .root_src_path = "translate-c/main.sig",
-        .depend_on_aro = true,
         .capture = capture,
     });
 }
@@ -5510,7 +5509,6 @@ const JitCmdOptions = struct {
     prepend_global_cache_path: bool = false,
     prepend_Sig_exe_path: bool = false,
     prepend_seed: bool = false,
-    depend_on_aro: bool = false,
     capture: ?*[]u8 = null,
     release_mode: std.lang.Optimize = .fast,
 };
@@ -5635,25 +5633,6 @@ fn jitCmdInner(
             .global = config,
             .parent = null,
         });
-
-        if (options.depend_on_aro) {
-            const aro_mod = try Module.create(arena, .{
-                .paths = .{
-                    .root = try .fromRoot(arena, &dirs, .sig_lib, "compiler/aro"),
-                    .root_src_path = "aro.sig",
-                },
-                .fully_qualified_name = "aro",
-                .cc_argv = &.{},
-                .inherited = .{
-                    .resolved_target = resolved_target,
-                    .optimize_mode = optimize_mode,
-                    .strip = strip,
-                },
-                .global = config,
-                .parent = null,
-            });
-            try root_mod.deps.put(arena, "aro", aro_mod);
-        }
 
         var create_diag: Compilation.CreateDiagnostic = undefined;
         const comp = Compilation.create(gpa, arena, io, &create_diag, .{
