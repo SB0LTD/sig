@@ -145,7 +145,7 @@ pub fn normalize(job: *Job, x: *Flags) Error!void {
             // A hint for the vectorizer, and its pragmas are nothing else.
         } else if (cfront.anyStart(arg, &measures) or eql(u8, arg, "-pg") or eql(u8, arg, "-p")) {
             try warn(job, "'{s}' has no effect: the program does not count what it runs", .{arg});
-        } else if (general(job.target.cpu.arch, arg)) {
+        } else if (general(job.target, arg)) {
             x.o.general_only = true;
             if (job.target.cpu.arch != .aarch64) for (x.cpu.arch.allFeaturesList()) |f| {
                 if (cfront.anyStart(f.llvm_name orelse continue, &.{ "sse", "ssse", "avx", "fma", "f16c" })) x.cpu.features.removeFeature(f.index);
@@ -238,11 +238,12 @@ fn assembler(job: *Job, x: *Flags, words: []const []const u8) Error!void {
 }
 
 /// Whether the option leaves only the general registers.
-fn general(arch: std.Target.Cpu.Arch, arg: []const u8) bool {
+fn general(target: *const std.Target, arg: []const u8) bool {
+    const arch = target.cpu.arch;
     if (arch != .x86_64 and arch != .x86 and arch != .aarch64) return false;
     if (eql(u8, arg, "-mgeneral-regs-only")) return true;
     // Floats without SSE would travel in other registers than those of the ABI.
-    return arch == .x86_64 and cfront.any(arg, &.{ "-mno-sse", "-mno-sse2", "-msoft-float" });
+    return (arch == .x86_64 or @import("../codegen/general_only.sig").needed(target)) and cfront.any(arg, &.{ "-mno-sse", "-mno-sse2", "-msoft-float" });
 }
 
 /// Code for general registers only must not have others in it: the kernel that asks for this would
@@ -250,8 +251,12 @@ fn general(arch: std.Target.Cpu.Arch, arg: []const u8) bool {
 pub fn checkGeneral(job: *Job, text: []const u8) Error!void {
     var it = std.mem.splitScalar(u8, text, '\n');
     var name: []const u8 = "";
+    // What the program writes itself is its own matter: it may have saved them (`marks` of Module.sig).
+    var own = false;
     while (it.next()) |line| {
         if (line.len == 0) continue;
+        if (eql(u8, line, "#APP") or eql(u8, line, "#NO_APP")) own = line[1] == 'A';
+        if (own) continue;
         if (line[0] != '\t') {
             if (std.mem.findScalar(u8, line, ':')) |end| if (line[0] != '.') {
                 name = line[0..end];
@@ -262,7 +267,9 @@ pub fn checkGeneral(job: *Job, text: []const u8) Error!void {
         const raw = if (job.target.cpu.arch == .aarch64) cut(u8, line, "\t.inst ") else null;
         if (line.len < 2 or (line[1] == '.' and raw == null)) continue;
         const found = switch (job.target.cpu.arch) {
-            .x86_64, .x86 => std.mem.find(u8, line, "%xmm") != null or std.mem.find(u8, line, "%ymm") != null or std.mem.find(u8, line, "%st") != null or starts(u8, line, "\tfld") or starts(u8, line, "\tfst"),
+            .x86_64, .x86 => std.mem.find(u8, line, "%xmm") != null or std.mem.find(u8, line, "%ymm") != null or std.mem.find(u8, line, "%zmm") != null or std.mem.find(u8, line, "%mm") != null or
+                // All names that begin so are the x87's, but for those that save and load everything.
+                (starts(u8, line, "\tf") and !starts(u8, line, "\tfxsave") and !starts(u8, line, "\tfxrstor")),
             else => if (raw) |w| vectorWord(std.fmt.parseInt(u32, std.mem.trim(u8, w, " "), 0) catch 0) else vectorRegister(line),
         };
         if (found) return job.fail("'{s}' needs a float or vector register, and the options allow only general ones: {s}", .{ name, std.mem.trim(u8, line, "\t ") });
@@ -518,7 +525,10 @@ test "the processor of one file" {
         try testing.expect(x.cpu.has(.x86, .avx2) and x.o.general_only);
         try testing.expectEqual(0, job.messages.items.len);
         try checkGeneral(&job, "f:\n\tmovq %rax, %rbx\n");
-        try testing.expectError(error.Failed, checkGeneral(&job, "f:\n\tmovups %xmm0, (%rbx)\n"));
+        try checkGeneral(&job, "f:\n#APP\n\tmovups %xmm0, (%rbx)\n#NO_APP\n\tfxsave (%rdi)\n");
+        for ([_][]const u8{ "f:\n\tmovups %xmm0, (%rbx)\n", "f:\n#APP\n\tnop\n#NO_APP\n\tfildll (%rcx)\n" }) |text| {
+            try testing.expectError(error.Failed, checkGeneral(&job, text));
+        }
     }
     const target = try testTarget(a.allocator(), "aarch64-linux-musl");
     var job = testJob(a.allocator(), &target, &env, &.{ "-march=armv8.2-a+crc", "-mgeneral-regs-only" });

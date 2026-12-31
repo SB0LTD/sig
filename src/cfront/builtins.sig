@@ -1063,7 +1063,8 @@ fn vaStart(l: *Lower, node: Node.Index, list: Node.Index, ms: bool) Error!void {
             try l.store(.i64, Lower.at(p, 8), try l.binc(.add, .i64, area, 64), false);
             try l.store(.i64, Lower.at(p, 16), try l.binc(.add, .i64, area, 64 + 128), false);
             try l.store(.i32, Lower.at(p, 24), try l.con(.i32, -8 * (8 - @as(i64, @min(8, va.gp)))), false);
-            try l.store(.i32, Lower.at(p, 28), try l.con(.i32, -16 * (8 - @as(i64, @min(8, va.sse)))), false);
+            // None of the others was stored where they may not be used.
+            try l.store(.i32, Lower.at(p, 28), try l.con(.i32, if (l.m.o.general_only) 0 else -16 * (8 - @as(i64, @min(8, va.sse)))), false);
         },
         .ppc32 => {
             try l.store(.i8, p, try l.con(.i8, va.gp), false);

@@ -88,6 +88,8 @@ fn missing(target: *const std.Target) ?[]const u8 {
     const cpu = &target.cpu;
     const elf = target.ofmt == .elf;
     const other = "this object format";
+    // Floats are integers there: soft.sig.
+    const general = @import("../codegen/general_only.sig").needed(target);
     switch (cpu.arch) {
         .x86_64, .aarch64 => {
             if (!elf and target.ofmt != .coff and target.ofmt != .macho) return other;
@@ -96,7 +98,7 @@ fn missing(target: *const std.Target) ?[]const u8 {
         },
         .x86 => {
             if (!elf and target.ofmt != .coff) return other;
-            if (!cpu.has(.x86, .sse2)) return "a processor without SSE2";
+            if (!cpu.has(.x86, .sse2) and !general) return "a processor without SSE2";
         },
         .riscv64, .riscv32 => {
             if (!elf) return other;
@@ -172,7 +174,7 @@ fn missing(target: *const std.Target) ?[]const u8 {
         },
         else => return "this processor",
     }
-    if (cpu.arch != .arm and cpu.arch != .thumb and target.abi.float() == .soft) return "floats that are passed in general registers";
+    if (!general and cpu.arch != .arm and cpu.arch != .thumb and target.abi.float() == .soft) return "floats that are passed in general registers";
     return null;
 }
 
@@ -446,6 +448,7 @@ pub fn compile(job: *Job) Error!void {
     if (x.cpu.arch == .avr) x.o.unwind_tables = false;
     try command.normalize(job, &x);
     try flags(job, &x);
+    try @import("soft.sig").set(job, &x);
     if (x.cpu.arch.isWasm() or x.cpu.arch.isBpf()) x.o.unwind_tables = false;
     if (x.version) {
         const triple = std.sig.llvm.Builder.tripleForTarget(job.arena, job.target) catch return error.OutOfMemory;
@@ -850,6 +853,10 @@ fn machineFlag(job: *Job, x: *Flags, arg: []const u8) Error!void {
     if (try branchFlag(job, x, arg)) return;
     if (eql(u8, arg, "-mstrict-align") or eql(u8, arg, "-mno-unaligned-access")) x.o.strict_align = true;
     if (eql(u8, arg, "-mno-strict-align") or eql(u8, arg, "-munaligned-access")) x.o.strict_align = false;
+    if (eql(u8, arg, "-mno-implicit-float") or eql(u8, arg, "-mimplicit-float")) {
+        x.o.implicit_float = arg[2] == 'i';
+        x.o.vectorize = x.o.implicit_float;
+    }
     const off = starts(u8, arg, "-mno-");
     const name = if (off) arg[5..] else arg[2..];
     if (eql(u8, name, "abicalls")) x.asm_pic = !off;
@@ -2815,6 +2822,27 @@ test "code for kernels has no float registers" {
         defer c.deinit();
         try testing.expectError(error.Failed, testFails(&c, "double twice(double x) { return x + x; }", &.{ "-c", t[1] }));
     }
+}
+
+test "what has no way without float registers" {
+    for ([_][]const u8{ "x86_64-freestanding", "x86-freestanding" }) |triple| for ([_][]const u8{ "-fc-front=aro", "-fc-front=zpm" }) |front_end| {
+        var c: Case = try .init(triple);
+        defer c.deinit();
+        const said = try testRefused(&c, "long double f(long double x) { return x + x; }", &.{ front_end, "-c" });
+        try testing.expect(std.mem.find(u8, said, "registers of the x87") != null);
+    };
+    // Vectors of the language are only bytes in memory there.
+    for ([_][]const u8{ "x86_64-freestanding", "x86-freestanding", "aarch64-freestanding" }) |triple| {
+        var c: Case = try .init(triple);
+        defer c.deinit();
+        const flags_ = [_][]const u8{ "-O2", "-S", "-mno-implicit-float", "-msoft-float" };
+        _ = try testCompile(&c, "typedef int v __attribute__((vector_size(16))); v f(v *a, v *b) { return *a + *b; } void g(v *a) { *a = f(a, a); }", .c, &flags_);
+    }
+    // Hosted too no register for floats is used where nothing is a float.
+    var c: Case = try .init("x86_64-linux-musl");
+    defer c.deinit();
+    const text = try testCompile(&c, "struct s { long v[6]; } a, b; void f(void) { a = b; } void g(long *restrict x, long *restrict y) { for (int i = 0; i < 64; i++) x[i] += y[i]; }", .c, &.{ "-O2", "-S", "-mno-implicit-float" });
+    try testing.expect(std.mem.find(u8, text, "%xmm") == null);
 }
 
 test "flags nobody knows have a warning" {

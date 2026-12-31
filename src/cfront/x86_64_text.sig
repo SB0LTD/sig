@@ -11,6 +11,7 @@ const emit = opt.emit;
 const Lower = @import("Lower.sig");
 const Module = @import("Module.sig");
 const machine = @import("machine.sig");
+const soft = @import("soft.sig");
 const Error = Module.Error;
 
 const Text = struct {
@@ -723,8 +724,9 @@ pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
     const win = l.abi == .win64;
     const saved_gp: u32 = if (win) 0xf0c8 else 0xf008;
     const saved_sse: u32 = if (win) 0xffc0 else 0;
+    try soft.run(l);
     var conf: emit.Config = .{
-        .regs = .{ .saved_gp = saved_gp, .saved_sse = saved_sse, .bmi2 = m.features.bmi2, .avx = m.features.avx },
+        .regs = .{ .saved_gp = saved_gp, .saved_sse = saved_sse, .bmi2 = m.features.bmi2, .avx = m.features.avx, .general = m.o.general_only or soft.isGeneral(l) },
         .feat = m.features,
         .in_align = 16,
         .call_align = 16,
