@@ -1282,6 +1282,28 @@ fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
             try define(w, "__AVR__");
             try avrMacros(w, &target.cpu);
         },
+        .bpfel, .bpfeb => {
+            try define(w, "__bpf__");
+            try define(w, "__BPF__");
+            const has = std.Target.bpf.featureSetHas;
+            const set = target.cpu.features;
+            if (target.os.tag == .solana) {
+                try define(w, "__sbf__");
+                try define(w, "__SBF__");
+                try define(w, "__solana__");
+            } else {
+                // The processors of the kernel are called v1 to v4.
+                const name = target.cpu.model.name;
+                const version: u8 = if (name.len == 2 and name[0] == 'v' and name[1] >= '1' and name[1] <= '9') name[1] - '0' else 1;
+                try w.print("#define __BPF_CPU_VERSION__ {d}\n", .{version});
+                if (has(set, .alu32)) try define(w, "__BPF_FEATURE_ALU32");
+                if (version >= 2) try define(w, "__BPF_FEATURE_JMP_EXT");
+                if (version >= 3) try define(w, "__BPF_FEATURE_JMP32");
+                if (version >= 4) {
+                    for ([_][]const u8{ "__BPF_FEATURE_LDSX", "__BPF_FEATURE_MOVSX", "__BPF_FEATURE_BSWAP", "__BPF_FEATURE_SDIV_SMOD", "__BPF_FEATURE_GOTOL", "__BPF_FEATURE_ST" }) |x| try define(w, x);
+                }
+            }
+        },
         .msp430 => {
             try define(w, "MSP430");
             try define(w, "__MSP430__");

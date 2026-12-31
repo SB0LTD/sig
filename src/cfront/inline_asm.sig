@@ -46,6 +46,8 @@ const Want = struct {
     fixed: bool = false,
     /// Two registers for 64 bits: edx:eax.
     wide: bool = false,
+    /// BPF: the lower half of a register, which has a name of its own.
+    half: bool = false,
 };
 
 const Item = struct {
@@ -88,7 +90,7 @@ fn regName(l: *Lower, loc: u32) Error![]const u8 {
         .s390x => l.m.fmtText("{c}{d}", .{ @as(u8, if (gp) 'r' else 'f'), x.n }),
         .sparc64, .sparc => if (gp) z_text.sparcName(x.n) else l.m.fmtText("f{d}", .{2 * x.n}),
         .m68k => if (!gp) l.m.fmtText("fp{d}", .{x.n}) else if (x.n == 15) "sp" else l.m.fmtText("{c}{d}", .{ @as(u8, if (x.n < 8) 'd' else 'a'), x.n % 8 }),
-        .avr => l.m.fmtText("r{d}", .{x.n}),
+        .avr, .bpfel, .bpfeb => l.m.fmtText("r{d}", .{x.n}),
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -118,6 +120,7 @@ fn storeText(l: *Lower, loc: u32, size: u32, at: u32, off: u32) Error![]const u8
         .sparc64, .sparc => m.fmtText("\t{s} %{s}, [%{s}+{d}]\n", .{ if (vec) (if (size == 4) "st" else "std") else if (m.arch == .sparc64) "stx" else "st", from, to, off }),
         .m68k => m.fmtText("\t{s} %{s}, ({d},%{s})\n", .{ if (!vec) "move.l" else if (size == 4) "fmove.s" else "fmove.d", from, off, to }),
         .avr => machine.avrStore(m, @as(Loc, @bitCast(loc)).n, size, off),
+        .bpfel, .bpfeb => m.fmtText("\t*(u64 *)({s} + {d}) = {s}\n", .{ to, off, from }),
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -140,6 +143,7 @@ fn moveText(l: *Lower, to: u32, from: u32) Error![]const u8 {
         .m68k => m.fmtText("\t{s} %{s}, %{s}\n", .{ if (vec) "fmove.x" else "move.l", b, a }),
         // None of these is given out: see `passing`.
         .avr => error.Unsupported,
+        .bpfel, .bpfeb => m.fmtText("\t{s} = {s}\n", .{ a, b }),
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -157,7 +161,7 @@ fn passing(l: *const Lower, loc: u32) bool {
         .s390x => n <= 1 or n == 14,
         .sparc64, .sparc => n == 1 or (n >= 5 and n <= 7) or n == 15,
         .m68k => n == 1 or n == 9,
-        .avr => false,
+        .avr, .bpfel, .bpfeb => false,
         else => unreachable, // `missing` in cfront.sig refused it
     };
     return switch (l.m.arch) {
@@ -289,6 +293,8 @@ fn general(l: *const Lower) u32 {
         .m68k => 0x3dfd,
         // Without r0, r1 and Y.
         .avr => 0xcfff_fffc,
+        // Without r0, the result of a call, and the frame pointer.
+        .bpfel, .bpfeb => 0x03fe,
         // Only a sign that it may be a value.
         .wasm32, .wasm64 => 0xffff_ffff,
         else => unreachable, // `missing` in cfront.sig refused it
@@ -308,7 +314,7 @@ fn vectors(l: *const Lower) u32 {
         .s390x => 0xfffd,
         .sparc64, .sparc => 0x7fff,
         .m68k => 0xfd,
-        .avr => 0,
+        .avr, .bpfel, .bpfeb => 0,
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -335,6 +341,7 @@ fn letters(l: *Lower, node: Node.Index) Error!Want {
         else => return l.no(node, "this constraint"),
     };
     w.mem = a.memory;
+    w.half = l.m.arch.isBpf() and std.mem.findScalar(u8, text, 'w') != null;
     if (a.immediate) |form| {
         w.imm = true;
         w.form = form;
@@ -555,7 +562,7 @@ pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
                     .sparc64, .sparc => 14,
                     .m68k => 15,
                     // Not one of the others.
-                    .avr => 32,
+                    .avr, .bpfel, .bpfeb => 32,
                     else => unreachable, // `missing` in cfront.sig refused it
                 }) continue;
                 s.clobber[State.index(loc)] |= State.bit(loc);
@@ -803,6 +810,8 @@ pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
             .{ .mem = if (it.pushed) |off| .{ .base = "esp", .disp = off } else .{ .base = try regName(l, it.reg.?) } }
         else if (st) |n|
             .{ .reg = if (n == 0) "st" else "st(1)" }
+        else if (if (it.want.tied) |t| items[t].want.half else it.want.half)
+            .{ .reg = try m.fmtText("w{d}", .{@as(Loc, @bitCast(it.reg.?)).n}) }
         else
             .{ .reg = try sizedName(l, it.reg.?, it.size) } };
         if (m.arch == .x86 and to.size > 4 and to.value == .reg and State.index(it.reg orelse Loc.gp(0)) == 0) to.size = if (st == null) 4 else to.size;

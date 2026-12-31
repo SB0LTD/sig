@@ -14,3 +14,4 @@ pub const testing = opt.testing;
 pub const optimize = opt.optimize;
 pub const avr_asm = opt.avr_asm;
 pub const m68k_asm = opt.m68k_asm;
+pub const bpf_asm = opt.bpf_asm;

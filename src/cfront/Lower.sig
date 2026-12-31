@@ -35,6 +35,7 @@ const z_text = @import("z_text.sig");
 const m68k = @import("m68k_text.sig");
 const avr = @import("avr_text.sig");
 const wasm = @import("wasm_text.sig");
+const bpf = @import("bpf_text.sig");
 pub const Error = Module.Error;
 
 const Lower = @This();
@@ -304,6 +305,8 @@ fn attempt(m: *Module, g: *Module.Global, insts: u32, full: bool) Error!void {
     try l.closeBlocks();
     if (l.dynamic and machine.base(m.arch) != null) try l.endStacks();
 
+    // There a division costs what everything costs.
+    f.cheap_div = m.arch.isBpf();
     if (full) {
         const simd = m.wasm.simd;
         try opt.optimize(&f, &s, .{
@@ -331,6 +334,7 @@ fn attempt(m: *Module, g: *Module.Global, insts: u32, full: bool) Error!void {
         .m68k => try m68k.write(&l, &s),
         .avr => try avr.write(&l, &s),
         .wasm32, .wasm64 => try wasm.write(&l, &s),
+        .bpfel, .bpfeb => try bpf.write(&l, &s),
         else => unreachable, // `missing` in cfront.sig refused it
     }
     try m.constructors(g);
@@ -607,14 +611,16 @@ fn hasEights(l: *const Lower) bool {
 fn copyFar(l: *Lower, to: Ref, from: Ref, size: u64) Error!void {
     _ = try l.callNamed("memcpy", .none, &.{ .{ .v = try l.addr(to) }, .{ .v = try l.addr(from) }, .{ .v = try l.con(l.ptr, @intCast(size)) } }, &.{ l.ptrRep(), l.ptrRep(), l.ptrRep() });
 }
+/// The kernel has no function that copies or fills memory: up to this size it is done in place.
+pub const most_in_place = 1024;
 pub fn copy(l: *Lower, to: Ref, from: Ref, size: u64) Error!void {
-    if (size > 64) return l.copyFar(to, from, size);
+    if (size > 64) return if (l.m.isKernel()) l.copyParts(to, from, size, 64) else l.copyFar(to, from, size);
     // All reads first: the two may be the same object.
     var vals: [20]struct { ty: Ty, off: i64, v: V } = undefined;
     var n: usize = 0;
     var off: u64 = 0;
     const most: u64 = if (l.m.o.strict_align) @min(@as(u64, if (to.loose == 0) 8 else to.loose), @as(u64, if (from.loose == 0) 8 else from.loose)) else 8;
-    if (size > 20 * most) return l.copyFar(to, from, size);
+    if (size > 20 * most) return if (l.m.isKernel()) l.copyParts(to, from, size, 16 * most) else l.copyFar(to, from, size);
     while (off < size) : (n += 1) {
         const left = @min(size - off, most);
         const w: u32 = if (left >= 8 and l.hasEights()) 8 else if (left >= 4) 4 else if (left >= 2) 2 else 1;
@@ -623,8 +629,15 @@ pub fn copy(l: *Lower, to: Ref, from: Ref, size: u64) Error!void {
     }
     for (vals[0..n]) |x| try l.store(x.ty, at(to, x.off), x.v, false);
 }
+/// One part after the other. The two are the same object, or have nothing in common.
+fn copyParts(l: *Lower, to: Ref, from: Ref, size: u64, part: u64) Error!void {
+    if (size > most_in_place) return l.m.fail(l.g.tok, "not supported for the kernel: a copy of {d} bytes at once (at most {d})", .{ size, most_in_place });
+    var off: u64 = 0;
+    while (off < size) : (off += part) try l.copy(at(to, @intCast(off)), at(from, @intCast(off)), @min(part, size - off));
+}
 pub fn clear(l: *Lower, to: Ref, size: u64) Error!void {
-    if (size > 128) {
+    if (l.m.isKernel() and size > most_in_place) return l.m.fail(l.g.tok, "not supported for the kernel: clearing {d} bytes at once (at most {d})", .{ size, most_in_place });
+    if (size > 128 and !l.m.isKernel()) {
         _ = try l.callNamed("memset", .none, &.{ .{ .v = try l.addr(to) }, .{ .v = try l.con(machine.int(l.m.arch), 0) }, .{ .v = try l.con(l.ptr, @intCast(size)) } }, &.{ l.ptrRep(), l.intRep(), l.ptrRep() });
         return;
     }
@@ -1032,6 +1045,8 @@ pub fn stackArguments(l: *const Lower, variadic: bool) i64 {
         .avr => 0,
         // See `vaStack`.
         .wasm32, .wasm64 => 0,
+        // Every one of them is a parameter of its own.
+        .bpfel, .bpfeb => 0,
         else => unreachable, // `missing` in cfront.sig refused it
     };
 }
@@ -1094,13 +1109,17 @@ fn parameters(l: *Lower, fn_ty: aro.Type.Func) Error!void {
         if (node) |n| try l.locals.put(l.arena, n, local);
     }
     l.pops = s.pops();
+    if (s.stack != 0 and bpf.hasArea(l.m)) {
+        var v = l.f.blocks[0].first;
+        while (v != none and l.f.insts[v].op == .param) : (v = l.f.insts[v].next) l.f.insts[v].aux = bpf.inArea(l.f.insts[v].aux);
+    }
     if (variadic) try l.saveRegisters(&s);
     for (fn_ty.params) |p| try l.measure(p.qt);
 }
 /// The optimizer stores and loads every number on the stack as a whole word: its place is that of the
 /// word.
 fn widens(l: *const Lower) bool {
-    return l.abi == .s390x or l.abi == .sparcv9;
+    return l.abi == .s390x or l.abi == .sparcv9 or l.abi == .bpf;
 }
 /// How a part is in its register or word on the stack.
 const Word = enum {
@@ -1209,6 +1228,7 @@ fn saveRegisters(l: *Lower, s: *const cabi.State) Error!void {
         .sparc => l.va.stack = @as(i64, 4 * s.gp) - 24,
         // No argument of theirs is in a register, on AVR none of a variadic function.
         .x86, .m68k, .avr => {},
+        .bpfel, .bpfeb => return l.m.fail(l.g.tok, "a function with variable arguments ('...') is not supported on this processor", .{}),
         // The caller has them in memory of its own, and says where in one more parameter.
         .wasm32, .wasm64 => {
             l.va.area = try l.newSlot(8, 8);
@@ -1492,6 +1512,10 @@ pub fn call(l: *Lower, target: Target, abi: cabi.Abi, vararg: bool, rep: Rep, rt
 
     const c = machine.clobbers(l.m.arch, abi);
     var o: Blob = .{ .gp = c.gp, .sse = c.sse, .stack = std.mem.alignForward(u32, s.stack, abi.stackAlign()), .pop = s.pops() };
+    if (s.stack != 0 and bpf.hasArea(l.m)) {
+        for (list.items) |*x| x[1] = bpf.inArea(x[1]);
+        o.stack += 8;
+    }
     l.touched_gp |= c.gp;
     l.touched_sse |= c.sse;
     var tgt: V = none;
@@ -1898,7 +1922,12 @@ fn callExpr(l: *Lower, node: Node.Index, c: Node.Call, into: ?Ref) Error!Value {
     if (g) |x| if (l.m.o.builtins and !x.isDefined()) {
         if (try builtins.library(l, x.name, node, c)) |v| return v;
     };
-    const target: Target = if (g) |x| .{ .sym = try l.m.calleeOf(x) } else .{ .ptr = (try l.expr(callee)).v };
+    const target: Target = if (g) |x|
+        .{ .sym = try l.m.calleeOf(x) }
+    else if (try l.helper(callee)) |n|
+        .{ .ptr = try l.con(l.ptr, n) }
+    else
+        .{ .ptr = (try l.expr(callee)).v };
     const abi = try abiOf(l.m, fn_ty, node.tok(l.tree));
     const args = try l.arena.alloc(Arg, c.args.len);
     for (args, c.args, 0..) |*a, x, i| {
@@ -1915,6 +1944,72 @@ fn callExpr(l: *Lower, node: Node.Index, c: Node.Call, into: ?Ref) Error!Value {
     // Without parameters in its declaration a function may be variadic: there the caller says how
     // many vector registers are in use, or on PowerPC whether any, or has room for its words. Elsewhere it is called as what it most likely is.
     return l.call(target, abi, if (l.m.arch == .x86_64 or l.m.arch.isPpc()) fn_ty.kind != .normal else fn_ty.kind == .variadic, l.repOf(c.qt), try l.abiResult(c.qt), args, noreturn_, into);
+}
+
+/// BPF: `static long (*const bpf_ktime_get_ns)(void) = (void *)5;` is how a program names one of the
+/// system's functions, with and without the `const`. The call has to say the number itself.
+fn helper(l: *Lower, node0: Node.Index) Error!?i64 {
+    if (!l.m.arch.isBpf()) return null;
+    var node = node0;
+    const decl = while (true) switch (node.get(l.tree)) {
+        .paren_expr => |x| node = x.operand,
+        .cast => |x| switch (x.kind) {
+            .lval_to_rval, .no_op, .bitcast => node = x.operand,
+            else => return null,
+        },
+        .decl_ref_expr => |x| break x.decl,
+        else => return null,
+    };
+    if (l.m.helpers.get(decl)) |n| return n;
+    const n = try l.helperNumber(decl);
+    try l.m.helpers.put(l.m.gpa, decl, n);
+    return n;
+}
+fn helperNumber(l: *Lower, decl: Node.Index) Error!?i64 {
+    const v = switch (decl.get(l.tree)) {
+        .variable => |v| v,
+        else => return null,
+    };
+    if (v.qt.@"volatile") return null;
+    const g = try l.m.globalOf(decl);
+    if (g == null and v.storage_class != .static) return null;
+    const init = (if (g) |x| (x.def orelse return null).get(l.tree).variable.initializer else v.initializer) orelse return null;
+    if (g) |x| if (x.weak) return null;
+    const a = (try Data.address(l.m, init)) orelse return null;
+    if (a.name != null) return null;
+    if (l.m.isConst(v.qt)) return a.off;
+    if (g) |x| if (!x.static) return null;
+    // Nobody stores there if every mention of it is a read.
+    var mentions: usize = 0;
+    var reads: usize = 0;
+    for (0..l.tree.nodes.len) |i| {
+        const node: Node.Index = @fromBackingInt(@as(u32, @intCast(i)));
+        switch (l.tree.nodes.items(.tag)[i]) {
+            .decl_ref_expr => if (try l.sameVariable(node.get(l.tree).decl_ref_expr.decl, decl, g)) {
+                mentions += 1;
+            },
+            .explicit_cast, .implicit_cast => {
+                const c = node.get(l.tree).cast;
+                if (c.kind != .lval_to_rval) continue;
+                var x = c.operand;
+                while (x.get(l.tree) == .paren_expr) x = x.get(l.tree).paren_expr.operand;
+                switch (x.get(l.tree)) {
+                    .decl_ref_expr => |r| if (try l.sameVariable(r.decl, decl, g)) {
+                        reads += 1;
+                    },
+                    else => {},
+                }
+            },
+            else => {},
+        }
+    }
+    return if (mentions == reads) a.off else null;
+}
+fn sameVariable(l: *Lower, x: Node.Index, decl: Node.Index, g: ?*Module.Global) Error!bool {
+    if (x == decl) return true;
+    const y = g orelse return false;
+    if (x.get(l.tree) != .variable) return false;
+    return try l.m.globalOf(x) == y;
 }
 
 // Constants.
@@ -3778,13 +3873,18 @@ fn variable(l: *Lower, node: Node.Index, x: Node.Variable) Error!void {
     };
 }
 
+fn fixedFrame(l: *Lower) Error!void {
+    if (l.m.arch.isBpf()) return l.m.fail(l.g.tok, "alloca and arrays of variable length are not supported on this processor, whose frames do not grow", .{});
+}
 pub fn stackPointer(l: *Lower) Error!V {
+    try l.fixedFrame();
     l.dynamic = true;
     return (try l.blob(machine.getStack(l.m.arch), &.{}, .{ .ret = .{ .{ .ty = l.ptr, .loc = l.reg(0) }, .{} } }))[0];
 }
 
 /// `alloca`.
 pub fn allocate(l: *Lower, size: V, alignment: u32) Error!V {
+    try l.fixedFrame();
     l.dynamic = true;
     // What the stack pointer is a multiple of, before and afterwards.
     const unit: i64 = machine.stackAlign(l.m.arch);
