@@ -1496,6 +1496,9 @@ test "attributes that make another program" {
         \\__attribute__((destructor)) static void last(void) { gone = 1; }
         \\__attribute__((constructor(200))) static void second(void) { gone = 2; }
         \\__attribute__((constructor(101))) static void first(void) { gone = 3; }
+        \\int later(void) __attribute__((availability(macos,introduced=99.0)));
+        \\extern int maybe __attribute__((weak_import));
+        \\int ask(void) { return later ? later() : &maybe ? maybe : 0; }
     , &.{ "x86_64-macos", "aarch64-macos" }, "-Wall");
     try testEverywhere(
         \\__attribute__((symver("open@@V2"))) int open_new(void) { return 2; }

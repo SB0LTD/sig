@@ -59,6 +59,7 @@ const Repr = struct {
         optnone,
         interrupt,
         signal,
+        weak_import,
         force_align_arg_pointer,
         symver,
         alias,
@@ -126,6 +127,7 @@ pub fn put(map: *Map, gpa: mem.Allocator, attribute: Attribute) !Ref {
         .optnone,
         .interrupt,
         .signal,
+        .weak_import,
         .force_align_arg_pointer,
         => |_, tag| repr.tag = @field(Repr.Tag, @tagName(tag)),
         .alignment => |opt_value| if (opt_value) |value| {
@@ -279,6 +281,7 @@ pub fn get(map: *const Map, ref: Ref) Attribute {
         .optnone,
         .interrupt,
         .signal,
+        .weak_import,
         .force_align_arg_pointer,
         => |tag| res.args = @field(Attribute.Args, @tagName(tag)),
         .alignment_null => res.args = .{ .alignment = null },

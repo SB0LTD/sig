@@ -187,6 +187,8 @@ pub const Global = struct {
     /// AVR: an interrupt calls it, and others wait for its end.
     signal: bool = false,
     force_align: bool = false,
+    /// macOS: the program starts without it, if nothing here defines it.
+    weak_import: bool = false,
     /// Names with versions: `name@@VERSION`.
     versions: std.ArrayList([]const u8) = .empty,
     visibility: ?Visibility = null,
@@ -626,6 +628,7 @@ fn addAttributes(m: *Module, g: *Global, node: Node.Index) Error!void {
         const a = m.tree.attr_map.get(ref);
         switch (a.args) {
             .weak => g.weak = true,
+            .weak_import => g.weak_import = true,
             .selectany => g.selectany = true,
             .used, .retain => g.used = true,
             .visibility => |v| g.visibility = v,
@@ -783,7 +786,7 @@ fn finish(m: *Module, g: *Global) Error!void {
         return m.print("\t{s} {s}, {s}\n", .{ how, name, try m.quoted(target) });
     }
     if (g.def != null or !g.needed) return;
-    if (g.weak) try m.print("\t{s} {s}\n", .{ weakReference(m), name });
+    if (g.weak or g.weak_import) try m.print("\t{s} {s}\n", .{ weakReference(m), name });
     if (g.visibility) |v| if (m.isShown(v) and m.format == .elf) try m.print("\t.{t} {s}\n", .{ v, name });
 }
 /// WebAssembly: what the linker wants to know about functions besides.

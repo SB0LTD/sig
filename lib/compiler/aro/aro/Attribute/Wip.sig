@@ -476,6 +476,13 @@ pub fn applyDeclAttrsExtra(
                 .import_name => try wip.applyString(.import_name),
                 .export_name => try wip.applyString(.export_name),
                 .symver => try wip.applyString(.symver),
+                .weak_import => {
+                    if (try wip.argCount(0)) continue;
+                    switch (wip.current.node()) {
+                        .function, .variable => if (p.comp.target.os.tag.isDarwin()) try wip.add(.weak_import),
+                        else => {},
+                    }
+                },
                 // What the arguments say is for processors where it is refused.
                 .interrupt, .interrupt_handler, .signal => {
                     if (try wip.checkTarget(&.{.function})) continue;

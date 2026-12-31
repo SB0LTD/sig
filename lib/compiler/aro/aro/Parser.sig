@@ -2203,7 +2203,7 @@ fn attribute(p: *Parser, syntax: Attribute.Syntax) Error!void {
         return;
     };
     if (namespaced == .clang and namespaced.clang == .availability) {
-        return p.parseAvailabilityArgs();
+        return p.parseAvailabilityArgs(first_tok, syntax);
     }
 
     const list_buf_top = p.list_buf.items.len;
@@ -2264,9 +2264,48 @@ fn attrIdentifier(p: *Parser) !TokenIndex {
     return res;
 }
 
-fn parseAvailabilityArgs(p: *Parser) Error!void {
-    // TODO
-    if (p.eatToken(.l_paren)) |_| p.skipTo(.r_paren);
+/// Of all it says one thing changes the program: what a later system than the oldest one it has to
+/// run on introduced may be missing.
+fn parseAvailabilityArgs(p: *Parser, first_tok: TokenIndex, syntax: Attribute.Syntax) Error!void {
+    if (p.eatToken(.l_paren) == null) return;
+    const from = p.tok_i;
+    p.skipTo(.r_paren);
+    const target = p.comp.target;
+    if (!target.os.tag.isDarwin()) return;
+    const platform = p.tokSlice(from);
+    const names: []const []const u8 = switch (target.os.tag) {
+        .macos => &.{ "macos", "macosx" },
+        .ios => &.{"ios"},
+        .tvos => &.{"tvos"},
+        .watchos => &.{"watchos"},
+        .visionos => &.{ "visionos", "xros" },
+        .driverkit => &.{"driverkit"},
+        else => &.{},
+    };
+    for (names) |name| {
+        if (mem.eql(u8, platform, name)) break;
+    } else return;
+    var t = from;
+    while (t + 2 < p.tok_i) : (t += 1) {
+        if (!mem.eql(u8, p.tokSlice(t), "introduced") or p.tok_ids[t + 1] != .equal) continue;
+        // 10.15, 10_15 or 10.15.4.
+        var parts: [3]u32 = .{ 0, 0, 0 };
+        var it = mem.tokenizeAny(u8, p.tokSlice(t + 2), "._");
+        for (&parts) |*x| x.* = std.fmt.parseInt(u32, it.next() orelse break, 10) catch return;
+        const min = target.os.version_range.semver.min;
+        const old: [3]u64 = .{ min.major, min.minor, min.patch };
+        for (parts, old) |a, b| {
+            if (a < b) return;
+            if (a > b) break;
+        } else return;
+        return p.wip_attrs.attrs.append(p.comp.gpa, .{
+            .name = .{ .gnu = .weak_import },
+            .syntax = syntax,
+            .args_len = 0,
+            .args_index = @intCast(p.wip_attrs.args.items.len),
+            .tok = first_tok,
+        });
+    }
 }
 
 /// c23Attribute : '[' '[' c23AttributeList ']' ']'

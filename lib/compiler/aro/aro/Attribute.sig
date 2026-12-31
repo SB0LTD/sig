@@ -250,6 +250,7 @@ pub const Args = union(enum) {
     export_name: []const u8,
     force_align_arg_pointer,
     signal,
+    weak_import,
     unaligned,
     // TODO cannot be combined with weak or selectany
     internal_linkage,
@@ -447,6 +448,7 @@ pub const Namespaced = union(enum) {
         warn_unused,
         warning,
         weak,
+        weak_import, // macOS and the like
         weakref,
         zero_call_used_regs,
     };
