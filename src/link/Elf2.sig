@@ -117,6 +117,8 @@ shndx: struct {
 },
 /// The functions that are chosen when the program starts, in the order of their stubs.
 ifuncs: std.ArrayList(Ifunc),
+/// Jumps between the functions, for calls that do not reach as far as their targets are away.
+islands: std.ArrayList(Island),
 dynamic: struct {
     flags: u32,
     flags_1: u32,
@@ -2459,6 +2461,13 @@ const Reloc = struct {
 
         const @"null": Reloc.Target = .{ .symbol = .null };
 
+        /// Where a call goes, or null if nothing defines the function.
+        fn callAddress(t: Reloc.Target, elf: *const Elf, addend: u64) ?u64 {
+            if (t.pltEntry(elf)) |entry| return entry.targetAddr(elf) +% addend;
+            const to = t.value(elf);
+            return if (to == 0) null else to +% addend;
+        }
+
         const Tag = @typeInfo(Reloc.Target).@"union".tag_type.?;
         const Payload = Payload: {
             const info = @typeInfo(Reloc.Target).@"union";
@@ -4544,13 +4553,8 @@ const Reloc = struct {
                 const a = reloc_addend.unsigned;
                 const value: u64 = switch (reloc_type.aarch64Of()) {
                     .absolute, .relative => reloc_target.value(elf) +% a,
-                    .call => if (reloc_target.pltEntry(elf)) |entry|
-                        entry.targetAddr(elf) +% a
-                    else address: {
-                        const to = reloc_target.value(elf);
-                        // Nobody defines this weak function: go on.
-                        break :address if (to == 0) dest_vaddr +% 4 else to +% a;
-                    },
+                    // Nobody defines this weak function: go on.
+                    .call => reloc_target.callAddress(elf, a) orelse dest_vaddr +% 4,
                     .got => S.entry(elf, .{ .symbol = reloc_target.symbol }) +% a,
                     .got_tpoff => S.entry(elf, .{ .tpoff = reloc_target.symbol }) +% a,
                     .got_tlsgd, .got_module => S.entry(elf, .{ .tlsgd0 = reloc_target.symbol }) +% a,
@@ -7449,6 +7453,7 @@ fn create(
         .entry_gsi = undefined,
         .linker_symbols = .empty,
         .ifuncs = .empty,
+        .islands = .empty,
         .bpf = .{},
 
         .dwarf = .init(&elf.base, switch (comp.config.debug_format) {
@@ -7551,6 +7556,8 @@ pub fn deinit(elf: *Elf) void {
     elf.changed_symtab_index.deinit(gpa);
     elf.linker_symbols.deinit(gpa);
     elf.ifuncs.deinit(gpa);
+    for (elf.islands.items) |*island| island.calls.deinit(gpa);
+    elf.islands.deinit(gpa);
     elf.bpf.deinit(gpa);
 
     elf.dwarf.deinit();
@@ -7608,10 +7615,15 @@ fn finalPromises(elf: *Elf) u32 {
         .X86_64 => false,
         .@"386" => !elf.markedI386Plt() and elf.plt.count() != 0,
         // Only the address of a function leads to an entry indirectly.
-        .AARCH64 => !elf.markedAarch64Plt() and for (elf.plt.keys()) |gsi| {
-            if (gsi.ptr(elf).status.want_static_value) break true;
-            if (gsi.findAliaser(elf)) |alias| if (alias.ptr(elf).status.want_static_value) break true;
-        } else false,
+        .AARCH64 => unmarked: {
+            // These jump to functions that only calls reached before.
+            if (elf.islands.items.len != 0) break :unmarked true;
+            if (elf.markedAarch64Plt()) break :unmarked false;
+            break :unmarked for (elf.plt.keys()) |gsi| {
+                if (gsi.ptr(elf).status.want_static_value) break true;
+                if (gsi.findAliaser(elf)) |alias| if (alias.ptr(elf).status.want_static_value) break true;
+            } else false;
+        },
         else => elf.plt.count() != 0,
     };
     return property.withLinkerCode(elf.base.comp.getTarget(), elf.promises.?, unmarked);
@@ -17663,6 +17675,8 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
     // What `bpfImage` makes is another file anyway.
     if (elf.mf.compacts and elf.ehdrMachine() != .BPF and !avr_image) try elf.compact();
 
+    try elf.addIslands();
+
     // A script without `SECTIONS` can ask for symbols of the linker.
     if (!elf.opts.placesSections()) elf.placeLinkerSymbols();
     var script_arena: std.heap.ArenaAllocator = .init(comp.gpa);
@@ -17684,6 +17698,7 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
     elf.mf.nodes_lock.lock();
     defer elf.mf.nodes_lock.unlock();
 
+    try elf.finishIslands();
     const overflowed_reloc_count = elf.overflowed_reloc_count + elf.dwarf.overflowed_reloc_count;
     if (overflowed_reloc_count > 0) diags.addError("failed to apply {d} relocations: overflow", .{
         overflowed_reloc_count,
@@ -19906,11 +19921,141 @@ fn compact(elf: *Elf) Error!void {
     }
 
     try elf.mf.compact(gpa, true);
+    try elf.finishCompact();
+}
+fn finishCompact(elf: *Elf) Error!void {
     try elf.assignSegmentLoadAddresses(true);
     while (try elf.idle()) {}
     elf.setInputSectionSizes();
 
+    const padding = elf.codePadding();
     if (padding.len > 0) elf.mf.fillPadding(Section.Index.text.node(elf), padding);
+}
+
+/// Jumps in the midst of `.text`. To the rest of the linker it is an input section without contents.
+const Island = struct {
+    section: Input.Section.Index,
+    /// Where they go, in their order.
+    calls: std.array_hash_map.Auto(Call, void),
+
+    const Call = struct { target: Reloc.Target, addend: u64 };
+
+    /// Twice as far is what a call reaches: from everywhere there is an island on both sides, with
+    /// room for what is added to them.
+    const distance = 64 * 1024 * 1024;
+
+    fn address(island: *const Island, elf: *const Elf) u64 {
+        return island.section.ptr(elf).vaddr;
+    }
+};
+/// A call that an island can help, and where it goes.
+fn farCall(elf: *const Elf, reloc: *const Reloc) ?Island.Call {
+    if (reloc.bits.deleted or reloc.bits.result != .overflowed or reloc.bits.type.target != .aarch64) return null;
+    switch (reloc.bits.type.aarch64Kind()) {
+        .CALL26, .JUMP26 => {},
+        else => return null,
+    }
+    return .{ .target = reloc.target(), .addend = reloc.addend.unsigned };
+}
+/// ARM64: makes room for jumps to what is more than 128 MiB from a call. Few programs have any.
+fn addIslands(elf: *Elf) Error!void {
+    if (elf.ehdrMachine() != .AARCH64 or elf.ehdrType() == .REL or !elf.mf.compacts or elf.opts.placesSections()) return;
+    if (elf.overflowed_reloc_count == 0) return;
+    for (elf.relocs.items) |*reloc| {
+        if (elf.farCall(reloc) != null) break;
+    } else return;
+    const gpa = elf.base.comp.gpa;
+
+    const text_ni = Section.Index.text.node(elf);
+    if (elf.inputs.items.len == 0) return;
+    var next: u64 = Island.distance;
+    var last_ni: ?MappedFile.Node.Index = null;
+    var child_oni = text_ni.first(&elf.mf);
+    while (child_oni.unwrap()) |child_ni| {
+        child_oni = child_ni.next(&elf.mf);
+        if (child_ni.position(&elf.mf) == .footer) break;
+        // Behind all headers.
+        if (child_oni.unwrap()) |after_ni| if (after_ni.position(&elf.mf) == .header) continue;
+        last_ni = child_ni;
+        const offset, const size = child_ni.location(&elf.mf).resolve(&elf.mf);
+        if (offset + size < next) continue;
+        try elf.addIsland(text_ni, child_ni);
+        next = offset + size + Island.distance;
+    }
+    if (elf.islands.items.len == 0) try elf.addIsland(text_ni, last_ni orelse return);
+
+    // What is added moves the code, so that others can become too far.
+    for (0..16) |round| {
+        var grown: MappedFile.Grown = .empty;
+        defer grown.deinit(gpa);
+        for (elf.relocs.items) |*reloc| {
+            const call = elf.farCall(reloc) orelse continue;
+            const place = elf.getNodeVAddr(reloc.node) + reloc.offset;
+            var island = &elf.islands.items[0];
+            for (elf.islands.items[1..]) |*other| {
+                if (@abs(@as(i64, @bitCast(other.address(elf) -% place))) < @abs(@as(i64, @bitCast(island.address(elf) -% place)))) island = other;
+            }
+            const gop = try island.calls.getOrPut(gpa, call);
+            if (!gop.found_existing) try grown.put(gpa, island.section.ptr(elf).node, island.calls.count() * aarch64.thunk_size);
+        }
+        if (round != 0 and grown.count() == 0) break;
+        for (elf.islands.items) |*island| island.section.ptr(elf).size = island.calls.count() * aarch64.thunk_size;
+        try elf.mf.compactGrown(gpa, &grown, .@"16");
+        try elf.finishCompact();
+    }
+}
+fn addIsland(elf: *Elf, text_ni: MappedFile.Node.Index, after_ni: MappedFile.Node.Index) Error!void {
+    const gpa = elf.base.comp.gpa;
+    try elf.islands.ensureUnusedCapacity(gpa, 1);
+    try elf.nodes.ensureUnusedCapacity(gpa, 1);
+    try elf.input_sections.ensureUnusedCapacity(gpa, 1);
+    const name = try elf.addInputSectionName(".text.island");
+    const offset, const size = after_ni.location(&elf.mf).resolve(&elf.mf);
+    const isi: Input.Section.Index = @fromBackingInt(@intCast(elf.input_sections.items.len));
+    const ni = elf.addNodeAssumeCapacity(try text_ni.addEmptyChildAfter(gpa, &elf.mf, after_ni), .{ .input_section = isi });
+    elf.input_sections.appendAssumeCapacity(.{
+        .input = @fromBackingInt(0), // of no meaning
+        .file_location = .{ .offset = 0, .size = 0 },
+        .vaddr = Section.Index.text.vaddr(elf) + offset + size,
+        .size = 0,
+        .compression = .none,
+        .node = ni,
+        .first_symbol = .null,
+        .first_target_reloc = .none,
+        .first_reloc = .none,
+        .name = name,
+        .flags = .{ .keep = true, .zero = true },
+    });
+    // There is nothing to read.
+    assert(elf.input_section_pending_index == @backingInt(isi));
+    elf.input_section_pending_index += 1;
+    elf.islands.appendAssumeCapacity(.{ .section = isi, .calls = .empty });
+}
+/// All addresses are final: writes the jumps, and has the calls go to them.
+fn finishIslands(elf: *Elf) Error!void {
+    if (elf.islands.items.len == 0) return;
+    for (elf.islands.items) |*island| {
+        const code = island.section.ptr(elf).node.slice(&elf.mf);
+        for (island.calls.keys(), 0..) |call, i| {
+            const offset = i * aarch64.thunk_size;
+            // By now it may be close enough, or the call may do nothing.
+            const target = call.target.callAddress(elf, call.addend) orelse continue;
+            code[offset..][0..aarch64.thunk_size].* = aarch64.thunk(island.address(elf) + offset, target) catch
+                return elf.base.comp.link_diags.fail("the code is more than 4 GiB long", .{});
+        }
+    }
+    for (elf.relocs.items) |*reloc| {
+        const call = elf.farCall(reloc) orelse continue;
+        const place = elf.getNodeVAddr(reloc.node) + reloc.offset;
+        const instruction = reloc.node.slice(&elf.mf)[@intCast(reloc.offset)..];
+        for (elf.islands.items) |*island| {
+            const index = island.calls.getIndex(call) orelse continue;
+            aarch64.apply(reloc.bits.type.aarch64Kind(), island.address(elf) + index * aarch64.thunk_size, place, 0, instruction) catch continue;
+            reloc.bits.result = .ok;
+            elf.overflowed_reloc_count -= 1;
+            break;
+        }
+    }
 }
 
 /// Sections that only have parts of inputs are as long as these, which have moved together.

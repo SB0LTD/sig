@@ -188,6 +188,28 @@ pub fn pltMarkedEntry(entry: u64, slot: u64) error{ RelocationMisaligned, Reloca
     std.mem.writeInt(u32, code[20..24], nop, .little);
     return code;
 }
+/// A jump to anywhere within 4 GiB, for calls that do not reach as far: calls may change x16.
+pub const thunk_size = 16;
+pub fn thunk(place: u64, target: u64) error{ RelocationMisaligned, RelocationOverflow }![thunk_size]u8 {
+    var code: [thunk_size]u8 = undefined;
+    for ([_]u32{
+        0x9000_0010, // adrp x16, target
+        0x9100_0210, // add x16, x16, #:lo12:target
+        0xd61f_0200, // br x16
+        nop,
+    }, 0..) |word, i| std.mem.writeInt(u32, code[4 * i ..][0..4], word, .little);
+    try apply(.ADR_PREL_PG_HI21, target, place, 0, &code);
+    try apply(.ADD_ABS_LO12_NC, target, 0, 0, code[4..]);
+    return code;
+}
+
+test thunk {
+    const code = try thunk(0x1000, 0x1000_1234);
+    try std.testing.expectEqual(0x9008_0010, std.mem.readInt(u32, code[0..4], .little)); // adrp x16, .+0x10000000
+    try std.testing.expectEqual(0x9108_d210, std.mem.readInt(u32, code[4..8], .little)); // add x16, x16, #0x234
+    try std.testing.expectError(error.RelocationOverflow, thunk(0, 0x2_0000_0000));
+}
+
 fn slotAddress(code: []u8, place: u64, slot: u64) error{ RelocationMisaligned, RelocationOverflow }!void {
     try apply(.ADR_PREL_PG_HI21, slot, place, 0, code);
     try apply(.LDST64_ABS_LO12_NC, slot, 0, 0, code[4..]);
