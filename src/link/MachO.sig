@@ -142,6 +142,12 @@ force_load_objc: bool = true,
 /// Whether local symbols should be discarded from the symbol table.
 discard_local_symbols: bool = false,
 options: Options = .{},
+/// An option of the command line that only other linkers have.
+unsupported_option: ?[]const u8,
+print_map: bool,
+/// Load commands of type `LC_LINKER_OPTION` that go into an object, each of them once. They belong to
+/// the objects they are from.
+linker_options: std.ArrayList([]const u8) = .empty,
 
 /// Hot-code swapping state.
 hot_state: if (is_hot_update_compatible) HotUpdateState else struct {} = .{},
@@ -215,6 +221,8 @@ pub fn createEmpty(
         .force_load_objc = options.force_load_objc,
         .discard_local_symbols = options.discard_local_symbols,
         .options = options.darwin,
+        .unsupported_option = ignored_options.check(&options, .{ .print_map = true, .darwin = true }),
+        .print_map = options.print_map,
     };
     errdefer self.base.destroy();
     if (options.darwin.platform_version) |version| {
@@ -337,6 +345,7 @@ pub fn deinit(self: *MachO) void {
     self.export_trie.deinit(gpa);
     self.unwind_info.deinit(gpa);
     self.data_in_code.deinit(gpa);
+    self.linker_options.deinit(gpa);
 
     for (self.thunks.items) |*thunk| thunk.deinit(gpa);
     self.thunks.deinit(gpa);
@@ -366,29 +375,7 @@ pub fn flush(
     const sub_prog_node = prog_node.start("MachO Flush", 0);
     defer sub_prog_node.end();
 
-    // TODO: due to https://codeberg.org/ziglang/sig/issues/36946, we receive link inputs in a
-    // non-deterministic order. To ensure that this linker behaves deterministically, sort the
-    // inputs into a consistent order now.
-    {
-        const InputSortContext = struct {
-            fn lessThan(ctx: @This(), lhs: link.Input, rhs: link.Input) bool {
-                _ = ctx;
-                // We can't sort by full path because that could vary between runs where we still
-                // want reproducibility (e.g. the path is affected by cwd). So instead, let's sort
-                // by basename---that's good enough for our purposes since we never link two
-                // vendored libraries/objects with the same name.
-                const lhs_name = fs.path.basename(lhs.path().sub_path);
-                const rhs_name = fs.path.basename(rhs.path().sub_path);
-                return std.mem.order(u8, lhs_name, rhs_name).compare(.lt);
-            }
-        };
-        std.mem.sort(
-            link.Input,
-            self.all_inputs.items,
-            @as(InputSortContext, .{}),
-            InputSortContext.lessThan,
-        );
-    }
+    try self.sortInputs();
 
     // --verbose-link
     if (comp.verbose_link) try self.dumpArgv(comp);
@@ -400,18 +387,24 @@ pub fn flush(
     if (self.base.isObject()) return relocatable.flushObject(self, comp);
 
     for (self.all_inputs.items) |input| {
-        self.classifyInputFile(input) catch |err|
-            diags.addParseError(input.path(), "failed to read input file: {t}", .{err});
+        self.classifyInputFile(input) catch |err| switch (err) {
+            error.AlreadyReported => {},
+            else => |e| diags.addParseError(input.path(), "failed to read input file: {t}", .{e}),
+        };
     }
-    if (self.options.bundle_loader) |path| self.addBundleLoader(path) catch |err|
-        diags.addParseError(path, "failed to read the program that loads the bundle: {t}", .{err});
+    if (self.options.bundle_loader) |path| self.addBundleLoader(path) catch |err| switch (err) {
+        error.AlreadyReported => {},
+        else => |e| diags.addParseError(path, "failed to read the program that loads the bundle: {t}", .{e}),
+    };
 
     try self.parseInputFiles();
-    self.parseDependentDylibs() catch |err| {
-        switch (err) {
-            error.MissingLibraryDependencies => {},
-            else => |e| return diags.fail("failed to parse dependent libraries: {s}", .{@errorName(e)}),
-        }
+    self.addAutoLinkedLibraries() catch |err| switch (err) {
+        error.OutOfMemory, error.AlreadyReported => |e| return e,
+        else => |e| return diags.fail("failed to add the libraries that objects ask for: {t}", .{e}),
+    };
+    self.parseDependentDylibs() catch |err| switch (err) {
+        error.OutOfMemory, error.AlreadyReported => |e| return e,
+        else => |e| return diags.fail("failed to parse dependent libraries: {t}", .{e}),
     };
 
     if (diags.hasErrors()) return error.AlreadyReported;
@@ -440,7 +433,10 @@ pub fn flush(
     if (self.options.restrictsExports()) self.restrictExports();
 
     if (self.base.gc_sections) {
-        try dead_strip.gcAtoms(self);
+        dead_strip.gcAtoms(self) catch |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            error.WriteFailed => return diags.fail("cannot write the --print-gc-sections listing", .{}),
+        };
     }
 
     self.checkDuplicates() catch |err| switch (err) {
@@ -567,12 +563,53 @@ pub fn flush(
         error.OutOfMemory => |e| return e,
         else => |e| return diags.fail("failed to write the map {s}: {t}", .{ path, e }),
     };
+    if (self.print_map) map.writeToStdout(self) catch |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+        else => |e| return diags.fail("failed to print the map: {t}", .{e}),
+    };
+}
+
+/// The inputs arrive in an order that depends on what is ready first
+/// (https://codeberg.org/ziglang/sig/issues/36946), and the output must not depend on it. What the
+/// command line names comes first and in its order, which decides what symbols come from.
+fn sortInputs(self: *MachO) Allocator.Error!void {
+    const gpa = self.base.comp.gpa;
+    const explicit = self.base.comp.link_inputs;
+
+    const Ranked = struct {
+        rank: usize,
+        input: link.Input,
+
+        fn lessThan(_: void, lhs: @This(), rhs: @This()) bool {
+            if (lhs.rank != rhs.rank) return lhs.rank < rhs.rank;
+            const lhs_path = lhs.input.path().sub_path;
+            const rhs_path = rhs.input.path().sub_path;
+            // The directories can be different ones every time.
+            return switch (mem.order(u8, fs.path.basename(lhs_path), fs.path.basename(rhs_path))) {
+                .lt => true,
+                .gt => false,
+                .eq => mem.lessThan(u8, lhs_path, rhs_path),
+            };
+        }
+    };
+    const ranked = try gpa.alloc(Ranked, self.all_inputs.items.len);
+    defer gpa.free(ranked);
+    // One task adds all explicit ones, so they are in order among each other.
+    var next: usize = 0;
+    for (self.all_inputs.items, ranked) |input, *entry| {
+        const is_explicit = next < explicit.len and input.path().eql(explicit[next].path());
+        entry.* = .{ .rank = if (is_explicit) next else explicit.len, .input = input };
+        if (is_explicit) next += 1;
+    }
+    mem.sort(Ranked, ranked, {}, Ranked.lessThan);
+    for (self.all_inputs.items, ranked) |*input, entry| input.* = entry.input;
 }
 
 /// Refuses options that do not fit the output.
 fn checkOptions(self: *MachO) link.Error!void {
     const diags = &self.base.comp.link_diags;
     const options = &self.options;
+    if (self.unsupported_option) |option| return diags.fail("the Mach-O linker does not support {s}", .{option});
     if (options.platform_version) |version| if (version.platform) |platform| {
         if (platform != self.platform.toApplePlatform()) {
             return diags.fail("the platform in the linker options is {t}, but the target is {t}", .{
@@ -594,6 +631,8 @@ fn checkOptions(self: *MachO) link.Error!void {
             "-order_file"
         else if (options.map != null)
             "-map"
+        else if (self.print_map)
+            "--print-map"
         else
             return;
         return diags.fail("{s} is not supported for object files and static libraries", .{unsupported});
@@ -900,22 +939,18 @@ pub fn classifyInputFile(self: *MachO, input: link.Input) !void {
     _ = try self.addTbd(.fromLinkInput(input), true, fh);
 }
 
-fn parseFatFile(self: *MachO, file: Io.File, path: Path) !?fat.Arch {
+pub fn parseFatFile(self: *MachO, file: Io.File, path: Path) !?fat.Arch {
     const comp = self.base.comp;
-    const io = comp.io;
-    const diags = &comp.link_diags;
-    const fat_h = fat.readFatHeader(io, file) catch return null;
-    if (fat_h.magic != macho.FAT_MAGIC and fat_h.magic != macho.FAT_MAGIC_64) return null;
-    var fat_archs_buffer: [2]fat.Arch = undefined;
-    const fat_archs = try fat.parseArchs(io, file, fat_h, &fat_archs_buffer);
     const cpu_arch = self.getTarget().cpu.arch;
-    for (fat_archs) |arch| {
-        if (arch.tag == cpu_arch) return arch;
-    }
-    return diags.failParse(path, "missing arch in universal file: expected {s}", .{@tagName(cpu_arch)});
+    return fat.read(comp.io, file, cpu_arch) catch |err| switch (err) {
+        error.NotFat => return null,
+        error.MissingArch => return comp.link_diags.failParse(path, "missing arch in universal file: expected {s}", .{@tagName(cpu_arch)}),
+        error.EndOfStream => return comp.link_diags.failParse(path, "the universal file is truncated", .{}),
+        else => |e| return e,
+    };
 }
 
-pub fn readMachHeader(io: Io, file: Io.File, offset: usize) !macho.mach_header_64 {
+pub fn readMachHeader(io: Io, file: Io.File, offset: u64) !macho.mach_header_64 {
     var buffer: [@sizeOf(macho.mach_header_64)]u8 = undefined;
     const nread = try file.readPositionalAll(io, &buffer, offset);
     if (nread != buffer.len) return error.InputOutput;
@@ -923,7 +958,7 @@ pub fn readMachHeader(io: Io, file: Io.File, offset: usize) !macho.mach_header_6
     return hdr;
 }
 
-pub fn readArMagic(io: Io, file: Io.File, offset: usize, buffer: *[macho.ARMAG.len]u8) ![]const u8 {
+pub fn readArMagic(io: Io, file: Io.File, offset: u64, buffer: *[macho.ARMAG.len]u8) ![]const u8 {
     const nread = try file.readPositionalAll(io, buffer, offset);
     if (nread != buffer.len) return error.InputOutput;
     return buffer[0..macho.ARMAG.len];
@@ -1071,19 +1106,33 @@ fn addTbd(self: *MachO, lib: SystemLib, explicit: bool, handle: File.HandleIndex
 }
 
 /// According to ld64's manual, public (i.e., system) dylibs/frameworks are hoisted into the final
-/// image unless overriden by -no_implicit_dylibs.
+/// image unless overriden by -no_implicit_dylibs. What else a library re-exports counts as its own.
 fn isHoisted(self: *MachO, install_name: []const u8) bool {
-    if (self.no_implicit_dylibs) return true;
-    if (fs.path.dirname(install_name)) |dirname| {
-        if (mem.startsWith(u8, dirname, "/usr/lib")) return true;
-        if (eatPrefix(dirname, "/System/Library/Frameworks/")) |path| {
-            const basename = fs.path.basename(install_name);
-            if (mem.findScalar(u8, path, '.')) |index| {
-                if (mem.eql(u8, basename, path[0..index])) return true;
-            }
+    return !self.no_implicit_dylibs and isPublicDylib(install_name);
+}
+
+fn isPublicDylib(install_name: []const u8) bool {
+    const dirname = fs.path.dirnamePosix(install_name) orelse return false;
+    if (mem.eql(u8, dirname, "/usr/lib") or mem.eql(u8, dirname, "/usr/lib/swift")) return true;
+    if (eatPrefix(dirname, "/System/Library/Frameworks/")) |path| {
+        const basename = fs.path.basenamePosix(install_name);
+        if (mem.findScalar(u8, path, '.')) |index| {
+            if (mem.eql(u8, basename, path[0..index])) return true;
         }
     }
     return false;
+}
+
+test isPublicDylib {
+    const expect = std.testing.expect;
+    try expect(isPublicDylib("/usr/lib/libz.1.dylib"));
+    try expect(isPublicDylib("/usr/lib/swift/libswiftCore.dylib"));
+    try expect(isPublicDylib("/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit"));
+    try expect(!isPublicDylib("/usr/lib/system/libsystem_c.dylib"));
+    try expect(!isPublicDylib("/System/Library/Frameworks/ApplicationServices.framework/Versions/A/Frameworks/CoreText.framework/Versions/A/CoreText"));
+    try expect(!isPublicDylib("/System/Library/PrivateFrameworks/UIFoundation.framework/Versions/A/UIFoundation"));
+    try expect(!isPublicDylib("@rpath/libz.dylib"));
+    try expect(!isPublicDylib("libz.dylib"));
 }
 
 /// TODO delete this, libraries must be instead resolved when instantiating the compilation pipeline
@@ -1140,11 +1189,253 @@ fn accessFrameworkPath(
     return false;
 }
 
-fn parseDependentDylibs(self: *MachO) !void {
+/// Finds the library with this install name, which another library re-exports. Null if there is none;
+/// `checked_paths` says where it could have been.
+fn findDependentDylib(
+    self: *MachO,
+    arena: Allocator,
+    dylib_index: File.Index,
+    name: []const u8,
+    checked_paths: *std.ArrayList([]const u8),
+) !?[]const u8 {
+    // We will search for the dependent dylibs in the following order:
+    // 1. Basename is in search lib directories or framework directories
+    // 2. If name is an absolute path, search as-is optionally prepending a syslibroot
+    //    if specified.
+    // 3. If name is a relative path, substitute @rpath, @loader_path, @executable_path with
+    //    dependees list of rpaths, and search there.
+    // 4. Finally, just search the provided relative path directly in CWD.
+    const comp = self.base.comp;
+    const io = comp.io;
+    var test_path: std.ArrayList(u8) = .empty;
+
+    {
+        const stem = fs.path.stem(name);
+
+        // Framework
+        for (comp.framework_dirs) |dir| {
+            if (try accessFrameworkPath(arena, io, &test_path, checked_paths, dir.path orelse ".", stem)) return test_path.items;
+        }
+
+        // Library
+        const lib_name = eatPrefix(stem, "lib") orelse stem;
+        for (self.lib_directories) |lib_directory| {
+            if (try accessLibPath(arena, io, &test_path, checked_paths, lib_directory.path orelse ".", lib_name)) return test_path.items;
+        }
+    }
+
+    if (mem.startsWith(u8, name, "/")) {
+        if (comp.sysroot) |root| {
+            if (try accessDylibPath(arena, io, checked_paths, try arena.print("{s}{s}", .{ root, name }))) |path| return path;
+        }
+        return accessDylibPath(arena, io, checked_paths, name);
+    }
+
+    const loader_dir = try self.getFile(dylib_index).?.dylib.dirname(arena);
+    if (eatPrefix(name, "@rpath/")) |rest| {
+        const umbrella = self.getFile(dylib_index).?.dylib.getUmbrella(self);
+        for ([_][]const []const u8{ umbrella.rpaths.keys(), self.rpath_list }) |rpaths| for (rpaths) |rpath| {
+            const dir = try self.expandDylibPath(arena, rpath, loader_dir);
+            if (try accessDylibPath(arena, io, checked_paths, try fs.path.join(arena, &.{ dir, rest }))) |path| return path;
+        };
+        return null;
+    }
+    return accessDylibPath(arena, io, checked_paths, try self.expandDylibPath(arena, name, loader_dir));
+}
+
+/// Replaces what dyld replaces.
+fn expandDylibPath(self: *MachO, arena: Allocator, path: []const u8, loader_dir: []const u8) Allocator.Error![]const u8 {
+    if (eatPrefix(path, "@loader_path")) |rest| return arena.print("{s}{s}", .{ loader_dir, rest });
+    if (eatPrefix(path, "@executable_path")) |rest| {
+        // The program usually ends up where a program is now.
+        const output = try self.base.emit.root_dir.join(arena, &.{self.base.emit.sub_path});
+        return arena.print("{s}{s}", .{ fs.path.dirname(output) orelse ".", rest });
+    }
+    return path;
+}
+
+/// Looks for a library or, before it, its stub.
+fn accessDylibPath(
+    arena: Allocator,
+    io: Io,
+    checked_paths: *std.ArrayList([]const u8),
+    path: []const u8,
+) !?[]const u8 {
+    const without_ext = path[0 .. path.len - fs.path.extension(path).len];
+    for ([_][]const u8{
+        try arena.print("{s}.tbd", .{without_ext}),
+        path,
+        try arena.print("{s}.dylib", .{without_ext}),
+    }) |candidate| {
+        try checked_paths.append(arena, candidate);
+        Io.Dir.cwd().access(io, candidate, .{}) catch |err| switch (err) {
+            error.Canceled => |e| return e,
+            else => continue,
+        };
+        return candidate;
+    }
+    return null;
+}
+
+/// Adds the libraries that objects ask for with `LC_LINKER_OPTION`. Those that nothing refers to go
+/// away again, like the ones that nobody named on the command line.
+fn addAutoLinkedLibraries(self: *MachO) !void {
     const tracy = trace(@src());
     defer tracy.end();
 
-    if (self.dylibs.items.len == 0) return;
+    const comp = self.base.comp;
+    const gpa = comp.gpa;
+    const target = self.getTarget();
+
+    var arena_alloc: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_alloc.deinit();
+    const arena = arena_alloc.allocator();
+
+    var seen_libraries: std.array_hash_map.String(void) = .empty;
+    var seen_frameworks: std.array_hash_map.String(void) = .empty;
+
+    // This also visits the objects of archives that are added here.
+    var i: usize = 0;
+    while (i < self.objects.items.len) : (i += 1) {
+        const index = self.objects.items[i];
+        // The list does not move, only the objects do.
+        for (self.getFile(index).?.object.linker_options.items) |command| {
+            var it = linker_options.Iterator.init(command) catch {
+                try self.reportParseError2(index, "invalid linker option", .{});
+                break;
+            };
+            while (true) switch ((it.next() catch {
+                try self.reportParseError2(index, "invalid linker option", .{});
+                break;
+            }) orelse break) {
+                .library => |lib| {
+                    if (isLibSystem(target, lib.name)) continue;
+                    if (comp.config.link_libcpp and std.sig.target.isLibCxxLibName(target, lib.name)) continue;
+                    const gop = try seen_libraries.getOrPut(arena, lib.name);
+                    if (gop.found_existing) continue;
+                    gop.key_ptr.* = try arena.dupe(u8, lib.name);
+                    const path = try self.findAutoLinkedLibrary(arena, lib.name) orelse {
+                        log.warn("library '{s}' not found, which {f} asks for", .{ lib.name, self.getFile(index).?.object.fmtPath() });
+                        continue;
+                    };
+                    try self.addAutoLinkedLibrary(path, lib);
+                },
+                .framework => |lib| {
+                    const gop = try seen_frameworks.getOrPut(arena, lib.name);
+                    if (gop.found_existing) continue;
+                    gop.key_ptr.* = try arena.dupe(u8, lib.name);
+                    const path = try self.findAutoLinkedFramework(arena, lib.name) orelse {
+                        log.warn("framework '{s}' not found, which {f} asks for", .{ lib.name, self.getFile(index).?.object.fmtPath() });
+                        continue;
+                    };
+                    try self.addAutoLinkedLibrary(path, lib);
+                },
+                .unknown => |text| try self.reportParseError2(index, "unsupported linker option '{s}'", .{text}),
+            };
+        }
+    }
+
+    if (comp.link_diags.hasErrors()) return error.AlreadyReported;
+}
+
+/// Names of the library that every program has.
+fn isLibSystem(target: *const std.Target, name: []const u8) bool {
+    if (std.sig.target.isLibCLibName(target, name)) return true;
+    for ([_][]const u8{ "System", "info", "poll", "proc", "dbm" }) |other| {
+        if (mem.eql(u8, name, other)) return true;
+    }
+    return false;
+}
+
+fn findAutoLinkedLibrary(self: *MachO, arena: Allocator, name: []const u8) !?[]const u8 {
+    const io = self.base.comp.io;
+    var dirs: std.ArrayList([]const u8) = .empty;
+    for (self.lib_directories) |dir| try dirs.append(arena, dir.path orelse ".");
+    // Without a root, this would be the libraries of the machine that we run on.
+    if (self.base.comp.sysroot) |root| {
+        for ([_][]const u8{ "/usr/lib", "/usr/lib/swift", "/usr/local/lib" }) |dir| {
+            try dirs.append(arena, try arena.print("{s}{s}", .{ root, dir }));
+        }
+    }
+    for (dirs.items) |dir| {
+        for ([_][]const u8{ ".tbd", ".dylib", ".a" }) |ext| {
+            const path = try arena.print("{s}" ++ fs.path.sep_str ++ "lib{s}{s}", .{ dir, name, ext });
+            if (try canAccess(io, path)) return path;
+        }
+    }
+    return null;
+}
+
+fn findAutoLinkedFramework(self: *MachO, arena: Allocator, name: []const u8) !?[]const u8 {
+    const io = self.base.comp.io;
+    var dirs: std.ArrayList([]const u8) = .empty;
+    for (self.base.comp.framework_dirs) |dir| try dirs.append(arena, dir.path orelse ".");
+    if (self.base.comp.sysroot) |root| {
+        for ([_][]const u8{ "/System/Library/Frameworks", "/Library/Frameworks" }) |dir| {
+            try dirs.append(arena, try arena.print("{s}{s}", .{ root, dir }));
+        }
+    }
+    for (dirs.items) |dir| {
+        for ([_][]const u8{ ".tbd", "" }) |ext| {
+            const path = try arena.print(
+                "{s}" ++ fs.path.sep_str ++ "{s}.framework" ++ fs.path.sep_str ++ "{s}{s}",
+                .{ dir, name, name, ext },
+            );
+            if (try canAccess(io, path)) return path;
+        }
+    }
+    return null;
+}
+
+fn canAccess(io: Io, path: []const u8) error{Canceled}!bool {
+    Io.Dir.cwd().access(io, path, .{}) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        else => return false,
+    };
+    return true;
+}
+
+fn addAutoLinkedLibrary(self: *MachO, full_path: []const u8, option: linker_options.Option.Library) !void {
+    const comp = self.base.comp;
+    const io = comp.io;
+
+    const lib: SystemLib = .{
+        .path = Path.initCwd(full_path),
+        .needed = option.needed,
+        .weak = option.weak,
+    };
+    const file = lib.path.root_dir.handle.openFile(io, lib.path.sub_path, .{}) catch |err| {
+        comp.link_diags.addParseError(lib.path, "failed to open: {t}", .{err});
+        return;
+    };
+    const fh = try self.addFileHandle(file);
+    const fat_arch = try self.parseFatFile(file, lib.path);
+    const offset = if (fat_arch) |fa| fa.offset else 0;
+
+    if (readMachHeader(io, file, offset) catch null) |h| {
+        if (h.magic == macho.MH_MAGIC_64) {
+            if (h.filetype != macho.MH_DYLIB) return comp.link_diags.failParse(lib.path, "not a dynamic library", .{});
+            const index = try self.addDylib(lib, false, fh, offset);
+            return parseInputFileWorker(self, self.getFile(index).?);
+        }
+    }
+    var buffer: [macho.ARMAG.len]u8 = undefined;
+    if (readArMagic(io, file, offset, &buffer) catch null) |ar_magic| {
+        if (mem.eql(u8, ar_magic, macho.ARMAG)) {
+            const start = self.objects.items.len;
+            try self.addArchive(.{ .path = lib.path, .file = file, .must_link = false, .hidden = false }, fh, fat_arch);
+            for (self.objects.items[start..]) |index| parseInputFileWorker(self, self.getFile(index).?);
+            return;
+        }
+    }
+    const index = try self.addTbd(lib, false, fh);
+    parseInputFileWorker(self, self.getFile(index).?);
+}
+
+/// Finds the libraries that other libraries re-export.
+fn parseDependentDylibs(self: *MachO) !void {
+    const tracy = trace(@src());
+    defer tracy.end();
 
     const comp = self.base.comp;
     const gpa = comp.gpa;
@@ -1154,152 +1445,138 @@ fn parseDependentDylibs(self: *MachO) !void {
     defer arena_alloc.deinit();
     const arena = arena_alloc.allocator();
 
-    // TODO handle duplicate dylibs - it is not uncommon to have the same dylib loaded multiple times
-    // in which case we should track that and return File.Index immediately instead re-parsing paths.
+    // Several libraries can re-export the same one, also each other. One that counts as a part of the
+    // library that re-exports it is needed once for each of these.
+    const Loaded = struct {
+        umbrella: File.Index,
+        path: []const u8,
+    };
+    const LoadedContext = struct {
+        pub fn hash(_: @This(), key: Loaded) u32 {
+            return @truncate(Hash.hash(key.umbrella, key.path));
+        }
+        pub fn eql(_: @This(), a: Loaded, b: Loaded, _: usize) bool {
+            return a.umbrella == b.umbrella and mem.eql(u8, a.path, b.path);
+        }
+    };
+    var loaded: std.array_hash_map.Custom(Loaded, void, LoadedContext, true) = .empty;
+    defer loaded.deinit(gpa);
 
-    var has_errors = false;
+    // This also visits the libraries that are added here.
     var index: usize = 0;
     while (index < self.dylibs.items.len) : (index += 1) {
         const dylib_index = self.dylibs.items[index];
-
-        var dependents: std.ArrayList(File.Index) = try .initCapacity(gpa, self.getFile(dylib_index).?.dylib.dependents.items.len);
-        defer dependents.deinit(gpa);
-
-        const is_weak = self.getFile(dylib_index).?.dylib.weak;
+        // The list does not move, only the libraries do.
         for (self.getFile(dylib_index).?.dylib.dependents.items) |id| {
-            // We will search for the dependent dylibs in the following order:
-            // 1. Basename is in search lib directories or framework directories
-            // 2. If name is an absolute path, search as-is optionally prepending a syslibroot
-            //    if specified.
-            // 3. If name is a relative path, substitute @rpath, @loader_path, @executable_path with
-            //    dependees list of rpaths, and search there.
-            // 4. Finally, just search the provided relative path directly in CWD.
-            var test_path: std.ArrayList(u8) = .empty;
+            const umbrella_index = self.getFile(dylib_index).?.dylib.umbrella;
             var checked_paths: std.ArrayList([]const u8) = .empty;
-
-            const full_path = full_path: {
-                {
-                    const stem = fs.path.stem(id.name);
-
-                    // Framework
-                    for (comp.framework_dirs) |dir| {
-                        test_path.clearRetainingCapacity();
-                        if (try accessFrameworkPath(arena, io, &test_path, &checked_paths, dir.path orelse ".", stem)) break :full_path test_path.items;
-                    }
-
-                    // Library
-                    const lib_name = eatPrefix(stem, "lib") orelse stem;
-                    for (self.lib_directories) |lib_directory| {
-                        test_path.clearRetainingCapacity();
-                        if (try accessLibPath(arena, io, &test_path, &checked_paths, lib_directory.path orelse ".", lib_name)) break :full_path test_path.items;
-                    }
-                }
-
-                if (fs.path.isAbsolute(id.name)) {
-                    const existing_ext = fs.path.extension(id.name);
-                    const path = if (existing_ext.len > 0) id.name[0 .. id.name.len - existing_ext.len] else id.name;
-                    for (&[_][]const u8{ ".tbd", ".dylib", "" }) |ext| {
-                        test_path.clearRetainingCapacity();
-                        if (comp.sysroot) |root| {
-                            try test_path.print(arena, "{s}" ++ fs.path.sep_str ++ "{s}{s}", .{ root, path, ext });
-                        } else {
-                            try test_path.print(arena, "{s}{s}", .{ path, ext });
-                        }
-                        try checked_paths.append(arena, try arena.dupe(u8, test_path.items));
-                        Io.Dir.cwd().access(io, test_path.items, .{}) catch |err| switch (err) {
-                            error.FileNotFound => continue,
-                            else => |e| return e,
-                        };
-                        break :full_path test_path.items;
-                    }
-                }
-
-                if (eatPrefix(id.name, "@rpath/")) |path| {
-                    const dylib = self.getFile(dylib_index).?.dylib;
-                    for (self.getFile(dylib.umbrella).?.dylib.rpaths.keys()) |rpath| {
-                        const prefix = eatPrefix(rpath, "@loader_path/") orelse rpath;
-                        const rel_path = try fs.path.join(arena, &.{ prefix, path });
-                        try checked_paths.append(arena, rel_path);
-                        var buffer: [fs.max_path_bytes]u8 = undefined;
-                        // TODO don't use realpath
-                        const full_path = buffer[0 .. Io.Dir.realPathFileAbsolute(io, rel_path, &buffer) catch continue];
-                        break :full_path try arena.dupe(u8, full_path);
-                    }
-                } else if (eatPrefix(id.name, "@loader_path/")) |_| {
-                    try self.reportParseError2(dylib_index, "TODO handle install_name '{s}'", .{id.name});
-                    return error.Unhandled;
-                } else if (eatPrefix(id.name, "@executable_path/")) |_| {
-                    try self.reportParseError2(dylib_index, "TODO handle install_name '{s}'", .{id.name});
-                    return error.Unhandled;
-                }
-
-                try checked_paths.append(arena, try arena.dupe(u8, id.name));
-                var buffer: [fs.max_path_bytes]u8 = undefined;
-                // TODO don't use realpath
-                if (Io.Dir.realPathFileAbsolute(io, id.name, &buffer)) |full_path_n| {
-                    break :full_path try arena.dupe(u8, buffer[0..full_path_n]);
-                } else |_| {
-                    try self.reportMissingDependencyError(
-                        self.getFile(dylib_index).?.dylib.getUmbrella(self).index,
-                        id.name,
-                        checked_paths.items,
-                        "unable to resolve dependency",
-                        .{},
-                    );
-                    has_errors = true;
-                    continue;
-                }
+            const full_path = try self.findDependentDylib(arena, dylib_index, id.name, &checked_paths) orelse {
+                try self.reportMissingDependencyError(
+                    umbrella_index,
+                    id.name,
+                    checked_paths.items,
+                    "unable to resolve dependency",
+                    .{},
+                );
+                continue;
             };
+            const is_hoisted = self.isHoisted(id.name);
+            const gop = try loaded.getOrPut(gpa, .{
+                .umbrella = if (is_hoisted) 0 else umbrella_index,
+                .path = full_path,
+            });
+            if (gop.found_existing) continue;
+
             const lib: SystemLib = .{
                 .path = Path.initCwd(full_path),
-                .weak = is_weak,
+                .weak = self.getFile(dylib_index).?.dylib.weak,
             };
-            const file = try lib.path.root_dir.handle.openFile(io, lib.path.sub_path, .{});
+            const file = lib.path.root_dir.handle.openFile(io, lib.path.sub_path, .{}) catch |err| {
+                try self.reportDependencyError(umbrella_index, id.name, "failed to open {s}: {t}", .{ full_path, err });
+                continue;
+            };
             const fh = try self.addFileHandle(file);
             const fat_arch = try self.parseFatFile(file, lib.path);
             const offset = if (fat_arch) |fa| fa.offset else 0;
             const file_index = file_index: {
-                if (readMachHeader(io, file, offset) catch null) |h| blk: {
-                    if (h.magic != macho.MH_MAGIC_64) break :blk;
-                    switch (h.filetype) {
-                        macho.MH_DYLIB => break :file_index try self.addDylib(lib, false, fh, offset),
-                        else => break :file_index @as(File.Index, 0),
+                if (readMachHeader(io, file, offset) catch null) |h| {
+                    if (h.magic == macho.MH_MAGIC_64) {
+                        if (h.filetype != macho.MH_DYLIB) {
+                            try self.reportDependencyError(umbrella_index, id.name, "{s} is not a dynamic library", .{full_path});
+                            continue;
+                        }
+                        break :file_index try self.addDylib(lib, false, fh, offset);
                     }
                 }
                 break :file_index try self.addTbd(lib, false, fh);
             };
-            dependents.appendAssumeCapacity(file_index);
-        }
 
-        const dylib = self.getFile(dylib_index).?.dylib;
-        for (dylib.dependents.items, dependents.items) |id, file_index| {
-            if (self.getFile(file_index)) |file| {
-                const dep_dylib = file.dylib;
-                try dep_dylib.parse(self); // TODO in parallel
-                dep_dylib.hoisted = self.isHoisted(id.name);
-                dep_dylib.umbrella = dylib.umbrella;
-                if (!dep_dylib.hoisted) {
-                    const umbrella = dep_dylib.getUmbrella(self);
-                    for (dep_dylib.exports.items(.name), dep_dylib.exports.items(.flags)) |off, flags| {
-                        // TODO rethink this entire algorithm
-                        try umbrella.addExport(gpa, dep_dylib.getString(off), flags);
-                    }
-                    try umbrella.rpaths.ensureUnusedCapacity(gpa, dep_dylib.rpaths.keys().len);
-                    for (dep_dylib.rpaths.keys()) |rpath| {
-                        umbrella.rpaths.putAssumeCapacity(try gpa.dupe(u8, rpath), {});
-                    }
-                }
-            } else try self.reportDependencyError(
-                dylib.getUmbrella(self).index,
-                id.name,
-                "unable to resolve dependency",
-                .{},
-            );
-            has_errors = true;
+            const dep_dylib = self.getFile(file_index).?.dylib;
+            dep_dylib.parse(self) catch |err| switch (err) {
+                // already reported
+                error.MalformedDylib,
+                error.MalformedTbd,
+                error.InvalidMachineType,
+                error.InvalidTarget,
+                => continue,
+                else => |e| return e,
+            };
+            dep_dylib.hoisted = is_hoisted;
+            if (is_hoisted) continue;
+            dep_dylib.umbrella = umbrella_index;
+            const umbrella = dep_dylib.getUmbrella(self);
+            for (dep_dylib.exports.items(.name), dep_dylib.exports.items(.flags)) |off, flags| {
+                try umbrella.addExport(gpa, dep_dylib.getString(off), flags);
+            }
+            for (dep_dylib.rpaths.keys()) |rpath| {
+                if (umbrella.rpaths.contains(rpath)) continue;
+                const copy = try gpa.dupe(u8, rpath);
+                errdefer gpa.free(copy);
+                try umbrella.rpaths.put(gpa, copy, {});
+            }
         }
     }
 
-    if (has_errors) return error.MissingLibraryDependencies;
+    try self.addMovedDylibs();
+    for (self.dylibs.items) |dylib_index| try self.getFile(dylib_index).?.dylib.initSymbols(self);
+}
+
+/// Makes libraries of the symbols that were elsewhere on the systems that we link for.
+fn addMovedDylibs(self: *MachO) !void {
+    const gpa = self.base.comp.gpa;
+
+    // The names belong to the libraries.
+    var by_name: std.array_hash_map.String(File.Index) = .empty;
+    defer by_name.deinit(gpa);
+    for (self.dylibs.items) |index| {
+        const dylib = self.getFile(index).?.dylib;
+        if (!dylib.explicit and !dylib.hoisted) continue;
+        const gop = try by_name.getOrPut(gpa, dylib.id.?.name);
+        if (!gop.found_existing) gop.value_ptr.* = index;
+    }
+
+    const count = self.dylibs.items.len;
+    for (0..count) |i| {
+        const from_index = self.dylibs.items[i];
+        for (self.getFile(from_index).?.dylib.moved.items) |moved| {
+            const from = self.getFile(from_index).?.dylib;
+            const install_name = from.getString(moved.install_name);
+            const index = by_name.get(install_name) orelse new: {
+                const new_index = try self.addDylib(.{ .path = from.path, .weak = from.weak }, false, from.file_handle, from.offset);
+                const id: Dylib.Id = .{
+                    .name = try gpa.dupe(u8, install_name),
+                    .timestamp = 2,
+                    .current_version = moved.compatibility_version,
+                    .compatibility_version = moved.compatibility_version,
+                };
+                self.getFile(new_index).?.dylib.id = id;
+                try by_name.put(gpa, id.name, new_index);
+                break :new new_index;
+            };
+            const to = self.getFile(index).?.dylib;
+            try to.addExport(gpa, self.getFile(from_index).?.dylib.getString(moved.symbol), .{});
+        }
+    }
 }
 
 /// When resolving symbols, we approach the problem similarly to `mold`.
@@ -1488,7 +1765,7 @@ fn markImportsAndExports(self: *MachO) void {
 fn removeDuplicateDylibs(self: *MachO) Allocator.Error!void {
     const gpa = self.base.comp.gpa;
 
-    var dylib_names: std.array_hash_map.String(void) = .empty;
+    var dylib_names: std.array_hash_map.String(File.Index) = .empty;
     defer dylib_names.deinit(gpa);
     try dylib_names.ensureUnusedCapacity(gpa, self.dylibs.items.len);
 
@@ -1497,13 +1774,25 @@ fn removeDuplicateDylibs(self: *MachO) Allocator.Error!void {
         const file_index = self.dylibs.items[i];
         const dylib = self.getFile(file_index).?.dylib;
         const gop = dylib_names.getOrPutAssumeCapacity(dylib.id.?.name);
-        if (gop.found_existing) {
-            _ = self.dylibs.orderedRemove(i);
-            dylib.deinit(gpa);
-            self.files.set(file_index, .null);
-        } else {
+        if (!gop.found_existing) {
+            gop.value_ptr.* = file_index;
             i += 1;
+            continue;
         }
+        // The one that stays has what all of them were given for.
+        const first = self.getFile(gop.value_ptr.*).?.dylib;
+        first.needed = first.needed or dylib.needed;
+        first.weak = first.weak and dylib.weak;
+        first.reexport = first.reexport or dylib.reexport;
+        first.explicit = first.explicit or dylib.explicit;
+        first.hoisted = first.hoisted or dylib.hoisted;
+        for (self.dylibs.items) |other_index| {
+            const other = self.getFile(other_index).?.dylib;
+            if (other.umbrella == file_index) other.umbrella = gop.value_ptr.*;
+        }
+        _ = self.dylibs.orderedRemove(i);
+        dylib.deinit(gpa);
+        self.files.set(file_index, .null);
     }
 }
 
@@ -2180,6 +2469,15 @@ fn initSegments(self: *MachO) !void {
         if (self.getSegmentByName(segname) == null) {
             _ = try self.addSegment(segname, .{ .prot = getSegmentProt(segname) });
         }
+    }
+
+    // Code of the program that has a segment of its own
+    for (slice.items(.header)) |header| {
+        const segname = header.segName();
+        if (!header.isCode() or mem.endsWith(u8, segname, "_ZIG") or mem.startsWith(u8, segname, "__DATA")) continue;
+        const segment = &self.segments.items[self.getSegmentByName(segname).?];
+        segment.initprot = getSegmentProt("__TEXT");
+        segment.maxprot = segment.initprot;
     }
 
     // Add __LINKEDIT
@@ -4261,13 +4559,28 @@ pub const LiteralPool = struct {
         return lp.getSymbolRef(index).getSymbol(macho_file).?;
     }
 
-    pub fn insert(lp: *LiteralPool, allocator: Allocator, @"type": u8, string: []const u8) !InsertResult {
+    const Kind = enum(u32) {
+        /// The bytes of the literal, or of what it points to.
+        contents,
+        /// Which atom or symbol it points to.
+        atom,
+        symbol,
+    };
+
+    /// Literals of different sections stay apart, since programs look for them by section.
+    pub fn insert(
+        lp: *LiteralPool,
+        allocator: Allocator,
+        section: macho.section_64,
+        kind: Kind,
+        string: []const u8,
+    ) !InsertResult {
         const size: u32 = @intCast(string.len);
         try lp.data.ensureUnusedCapacity(allocator, size);
         const off: u32 = @intCast(lp.data.items.len);
         lp.data.appendSliceAssumeCapacity(string);
         const adapter = Adapter{ .lp = lp };
-        const key = Key{ .off = off, .size = size, .seed = @"type" };
+        const key = Key{ .off = off, .size = size, .seed = seed(section, kind) };
         const gop = try lp.table.getOrPutAdapted(allocator, key, adapter);
         if (!gop.found_existing) {
             try lp.keys.append(allocator, key);
@@ -4280,16 +4593,47 @@ pub const LiteralPool = struct {
         };
     }
 
+    fn seed(section: macho.section_64, kind: Kind) u64 {
+        var hasher = Hash.init(section.type());
+        hasher.update(&section.segname);
+        hasher.update(&section.sectname);
+        hasher.update(mem.asBytes(&@backingInt(kind)));
+        return hasher.final();
+    }
+
+    test insert {
+        const gpa = std.testing.allocator;
+        const cstring: macho.section_64 = .{
+            .segname = makeStaticString("__TEXT"),
+            .sectname = makeStaticString("__cstring"),
+            .flags = macho.S_CSTRING_LITERALS,
+        };
+        var methname = cstring;
+        methname.sectname = makeStaticString("__objc_methname");
+
+        var lp: LiteralPool = .{};
+        defer lp.deinit(gpa);
+        const first = try lp.insert(gpa, cstring, .contents, "init\x00");
+        try std.testing.expect(!first.found_existing);
+        const second = try lp.insert(gpa, cstring, .contents, "init\x00");
+        try std.testing.expect(second.found_existing);
+        try std.testing.expectEqual(first.index, second.index);
+        try std.testing.expect(!(try lp.insert(gpa, methname, .contents, "init\x00")).found_existing);
+        try std.testing.expect(!(try lp.insert(gpa, cstring, .atom, "init\x00")).found_existing);
+        try std.testing.expect(!(try lp.insert(gpa, cstring, .contents, "in\x00")).found_existing);
+    }
+
     const Key = struct {
         off: u32,
         size: u32,
-        seed: u8,
+        seed: u64,
 
         fn getData(key: Key, lp: *const LiteralPool) []const u8 {
             return lp.data.items[key.off..][0..key.size];
         }
 
         fn eql(key: Key, other: Key, lp: *const LiteralPool) bool {
+            if (key.seed != other.seed) return false;
             const key_data = key.getData(lp);
             const other_data = other.getData(lp);
             return mem.eql(u8, key_data, other_data);
@@ -4349,11 +4693,11 @@ pub const Platform = struct {
     version: link.DarwinSdkVersion,
 
     /// Using Apple's ld64 as our blueprint, `min_version` as well as `sdk_version` are set to
-    /// the extracted minimum platform version.
-    pub fn fromLoadCommand(lc: macho.LoadCommandIterator.LoadCommand) Platform {
+    /// the extracted minimum platform version. Null for systems that are not known.
+    pub fn fromLoadCommand(lc: macho.LoadCommandIterator.LoadCommand) ?Platform {
         switch (lc.hdr.cmd) {
             .BUILD_VERSION => {
-                const cmd = lc.cast(macho.build_version_command).?;
+                const cmd = lc.cast(macho.build_version_command) orelse return null;
                 return .{
                     .os_tag = switch (cmd.platform) {
                         .DRIVERKIT => .driverkit,
@@ -4363,7 +4707,7 @@ pub const Platform = struct {
                         .TVOS, .TVOSSIMULATOR => .tvos,
                         .VISIONOS, .VISIONOSSIMULATOR => .visionos,
                         .WATCHOS, .WATCHOSSIMULATOR => .watchos,
-                        else => @panic("TODO"),
+                        else => return null,
                     },
                     .abi = switch (cmd.platform) {
                         .IOSSIMULATOR,
@@ -4382,7 +4726,7 @@ pub const Platform = struct {
             .VERSION_MIN_WATCHOS,
             => {
                 // We can't distinguish Mac Catalyst here, but this is legacy stuff anyway.
-                const cmd = lc.cast(macho.version_min_command).?;
+                const cmd = lc.cast(macho.version_min_command) orelse return null;
                 return .{
                     .os_tag = switch (lc.hdr.cmd) {
                         .VERSION_MIN_IPHONEOS => .ios,
@@ -4465,7 +4809,14 @@ pub const Platform = struct {
     }
 
     pub fn eqlTarget(plat: Platform, other: Platform) bool {
-        return plat.os_tag == other.os_tag and plat.abi == other.abi;
+        return plat.os_tag == other.os_tag and (plat.abi == .simulator) == (other.abi == .simulator);
+    }
+
+    /// Whether programs for this platform can use a dynamic library for the other one.
+    pub fn canLink(plat: Platform, library: Platform) bool {
+        if (plat.eqlTarget(library)) return true;
+        // Both run on the kernel of the Mac, with some of its libraries; see `Dylib.TargetMatcher`.
+        return library.os_tag == .macos and (plat.os_tag == .maccatalyst or plat.abi == .simulator);
     }
 };
 
@@ -5670,6 +6021,8 @@ const dead_strip = @import("MachO/dead_strip.sig");
 const eh_frame = @import("MachO/eh_frame.sig");
 const fat = @import("MachO/fat.sig");
 const link = @import("../link.sig");
+const ignored_options = @import("ignored_options.sig");
+const linker_options = @import("MachO/linker_options.sig");
 const load_commands = @import("MachO/load_commands.sig");
 const map = @import("MachO/map.sig");
 const relocatable = @import("MachO/relocatable.sig");
@@ -5720,4 +6073,11 @@ test {
     _ = @import("MachO/dyld_info/bind.sig");
     _ = @import("MachO/zig_unwind.sig");
     _ = @import("MachO/options.sig");
+    _ = @import("MachO/fat.sig");
+    _ = @import("MachO/ld_symbols.sig");
+    _ = @import("MachO/linker_options.sig");
+    _ = @import("MachO/eh_frame.sig");
+    _ = InternalObject;
+    _ = LiteralPool;
+    _ = @import("tapi.sig");
 }

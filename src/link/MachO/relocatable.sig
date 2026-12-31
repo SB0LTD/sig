@@ -10,7 +10,9 @@ pub fn flushObject(macho_file: *MachO, comp: *Compilation) link.Error!void {
         for (macho_file.all_inputs.items) |input| switch (input) {
             .res => unreachable,
             .dso, .tbd => {},
-            .object, .archive => if (only_input == null) {
+            // Only the members that are needed become a part of the output.
+            .archive => break :one_input,
+            .object => if (only_input == null) {
                 only_input = input;
             } else {
                 break :one_input;
@@ -24,7 +26,11 @@ pub fn flushObject(macho_file: *MachO, comp: *Compilation) link.Error!void {
             return diags.fail("failed to open {f}: {s}", .{ path, @errorName(err) });
         const stat = in_file.stat(io) catch |err|
             return diags.fail("failed to stat {f}: {s}", .{ path, @errorName(err) });
-        link.File.copyRangeAll2(io, in_file, macho_file.base.file.?, 0, 0, stat.size) catch |err|
+        const part: fat.Arch = macho_file.parseFatFile(in_file, path) catch |err| switch (err) {
+            error.AlreadyReported => |e| return e,
+            else => |e| return diags.fail("failed to read {f}: {t}", .{ path, e }),
+        } orelse .{ .offset = 0, .size = stat.size };
+        link.File.copyRangeAll2(io, in_file, macho_file.base.file.?, part.offset, 0, part.size) catch |err|
             return diags.fail("failed to copy range of file {f}: {t}", .{ path, err });
         return;
     }
@@ -32,8 +38,10 @@ pub fn flushObject(macho_file: *MachO, comp: *Compilation) link.Error!void {
     for (macho_file.all_inputs.items) |input| switch (input) {
         .res => unreachable,
         .dso, .tbd => {},
-        .object, .archive => macho_file.classifyInputFile(input) catch |err|
-            diags.addParseError(input.path(), "failed to read input file: {t}", .{err}),
+        .object, .archive => macho_file.classifyInputFile(input) catch |err| switch (err) {
+            error.AlreadyReported => {},
+            else => |e| diags.addParseError(input.path(), "failed to read input file: {t}", .{e}),
+        },
     };
 
     if (diags.hasErrors()) return error.AlreadyReported;
@@ -49,6 +57,7 @@ pub fn flushObject(macho_file: *MachO, comp: *Compilation) link.Error!void {
     };
     markExports(macho_file);
     claimUnresolved(macho_file);
+    try collectLinkerOptions(macho_file);
     try initOutputSections(macho_file);
     try macho_file.sortSections();
     try macho_file.addAtomsToSections();
@@ -82,8 +91,10 @@ pub fn flushStaticLib(macho_file: *MachO, comp: *Compilation) link.Error!void {
     for (macho_file.all_inputs.items) |input| switch (input) {
         .res => unreachable,
         .dso, .tbd => {},
-        .object, .archive => macho_file.classifyInputFile(input) catch |err|
-            diags.addParseError(input.path(), "failed to read input file: {t}", .{err}),
+        .object, .archive => macho_file.classifyInputFile(input) catch |err| switch (err) {
+            error.AlreadyReported => {},
+            else => |e| diags.addParseError(input.path(), "failed to read input file: {t}", .{e}),
+        },
     };
 
     if (diags.hasErrors()) return error.AlreadyReported;
@@ -220,9 +231,24 @@ fn parseInputFilesAr(macho_file: *MachO) !void {
 
     for (macho_file.objects.items) |index| {
         macho_file.getFile(index).?.parseAr(macho_file) catch |err| switch (err) {
-            error.InvalidMachineType => {}, // already reported
+            error.InvalidMachineType, error.InvalidTarget, error.MalformedObject => {}, // already reported
             else => |e| try macho_file.reportParseError2(index, "unexpected error: parsing input file failed with error {s}", .{@errorName(e)}),
         };
+    }
+}
+
+/// The program that the object ends up in needs the libraries.
+fn collectLinkerOptions(macho_file: *MachO) error{OutOfMemory}!void {
+    const gpa = macho_file.base.comp.gpa;
+    var seen: std.array_hash_map.String(void) = .empty;
+    defer seen.deinit(gpa);
+    for (macho_file.objects.items) |index| {
+        const object = macho_file.getFile(index).?.object;
+        if (!object.alive) continue;
+        for (object.linker_options.items) |command| {
+            const gop = try seen.getOrPut(gpa, command);
+            if (!gop.found_existing) try macho_file.linker_options.append(gpa, command);
+        }
     }
 }
 
@@ -730,6 +756,13 @@ fn writeLoadCommands(macho_file: *MachO) error{ AlreadyReported, OutOfMemory }!s
         ncmds += 1;
     } else {
         load_commands.writeVersionMinLC(macho_file.platform, macho_file.sdk_version, &writer) catch |err| switch (err) {
+            error.WriteFailed => unreachable,
+        };
+        ncmds += 1;
+    }
+
+    for (macho_file.linker_options.items) |command| {
+        writer.writeAll(command) catch |err| switch (err) {
             error.WriteFailed => unreachable,
         };
         ncmds += 1;
