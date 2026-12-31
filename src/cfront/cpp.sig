@@ -192,8 +192,6 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
                 s.hidden = !eql(u8, v, "default");
             } else if (s.o.objc and cfront.anyStart(name, &.{ "gnu-runtime", "gnustep", "objc-runtime=", "objc-gc" }) and !starts(u8, name, "objc-runtime=macosx")) {
                 return job.fail("'{s}' is not supported: Objective-C has only Apple's runtime here", .{arg});
-            } else if (s.o.objc and (eql(u8, name, "objc-arc") or eql(u8, name, "objc-weak"))) {
-                return job.fail("'{s}' is not supported without Clang yet: objects are counted by the program (-fno-objc-arc)", .{arg});
             } else try switch_(&s, name, true);
         } else if (starts(u8, arg, "-g")) {
             const how = arg[2..];
@@ -234,6 +232,11 @@ fn value(args: []const []const u8, i: *usize, name: []const u8) ?[]const u8 {
 fn switch_(s: *Setup, name: []const u8, on: bool) Error!void {
     if (eql(u8, name, "exceptions") or eql(u8, name, "cxx-exceptions")) {
         s.o.exceptions = on;
+    } else if (eql(u8, name, "objc-arc")) {
+        // C has nothing to count.
+        s.o.arc = on and s.o.objc;
+    } else if (eql(u8, name, "objc-weak")) {
+        s.o.weak = on and s.o.objc;
     } else if (eql(u8, name, "objc-exceptions")) {
         if (s.o.objc) s.o.exceptions = on;
     } else if (eql(u8, name, "blocks")) {
@@ -1143,6 +1146,11 @@ test "Objective-C and blocks as text" {
         // The assembler takes it.
         _ = try testTextAs(arena.allocator(), language, source, triple, &.{"-c"});
     };
+    const counted = "@class Counter; void keep(Counter *); void hold(void); static __weak Counter *last; void run(Counter *c) { Counter *mine = c; last = mine; keep(mine); }";
+    for ([_]cfront.Language{ .objc, .objcpp }) |language| {
+        const text = try testTextAs(arena.allocator(), language, counted, "aarch64-macos", &.{ "-S", "-O2", "-fobjc-arc" });
+        for ([_][]const u8{ "_objc_retain", "_objc_release", "_objc_storeWeak" }) |part| try std.testing.expect(std.mem.find(u8, text, part) != null);
+    }
     const block = "int call(int (^f)(int)); int run(int n) { return call(^(int x) { return x + n; }); }";
     const text = try testTextAs(arena.allocator(), .c, block, "x86_64-macos", &.{ "-S", "-fblocks", "-std=gnu99" });
     try std.testing.expect(std.mem.find(u8, text, "__NSConcreteStackBlock") != null);
