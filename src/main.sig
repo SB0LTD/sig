@@ -45,6 +45,7 @@ test {
     _ = @import("link/Coff/Image.sig");
     _ = @import("cfront/Btf.sig");
     _ = @import("link/bpf.sig");
+    if (Compilation.have_cfront) _ = @import("translate_c_test.sig");
 }
 
 /// The main thread runs the same tasks when there are no more workers to give them

@@ -5632,7 +5632,7 @@ fn reportRetryableWin32ResourceError(
 
 /// Whether this compiler was built with what C without Clang needs: zpm's optimizer (module
 /// `sig_opt`) and assembler (module `sig_asm`).
-const have_cfront = Zcu.have_optimizer and @hasDecl(build_options, "have_assembler") and build_options.have_assembler;
+pub const have_cfront = Zcu.have_optimizer and @hasDecl(build_options, "have_assembler") and build_options.have_assembler;
 
 /// One C or assembly file, in this process. `args`: the source and Clang's options.
 fn compileWithoutClang(
