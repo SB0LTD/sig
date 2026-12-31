@@ -385,7 +385,7 @@ const Call = struct {
             const to = try c.arg(0);
             const from = if (k == 0) try c.arg(1) else try c.as(1, .int(@as(u32, 1) << @intCast(size)), false);
             const n = try c.as(2, l.ptr, false);
-            _ = try l.blob(try l.m.fmtText("\trep {s}{c}\n", .{ if (k == 0) "movs" else "stos", "bwlq"[size] }), &.{ .{ to, Loc.gp(7) }, .{ from, Loc.gp(if (k == 0) 6 else 0) }, .{ n, Loc.gp(1) } }, .{ .gp = 1 << 7 | 1 << 6 | 1 << 1 });
+            _ = try l.blob(try l.m.fmtText("\trep {s}{c}\n", .{ if (k == 0) "movs" else "stos", "bwlq"[size] }), &.{ .{ to, Loc.gp(7) }, .{ from, Loc.gp(if (k == 0) 6 else 0) }, .{ n, Loc.gp(1) } }, .{ .gp = (1 << 7) | (1 << 6) | (1 << 1) });
             l.touch(Loc.gp(6));
             return .none;
         };
@@ -410,7 +410,7 @@ const Call = struct {
         const reads = eql(u8, name, "_ReadStatusReg");
         if (reads or eql(u8, name, "_WriteStatusReg")) {
             const n = try c.number(0);
-            const reg = try l.m.fmtText("s{d}_{d}_c{d}_c{d}_{d}", .{ 2 | (n >> 14 & 1), n >> 11 & 7, n >> 7 & 15, n >> 3 & 15, n & 7 });
+            const reg = try l.m.fmtText("s{d}_{d}_c{d}_c{d}_{d}", .{ 2 | ((n >> 14) & 1), (n >> 11) & 7, (n >> 7) & 15, (n >> 3) & 15, n & 7 });
             if (reads) return .{ .v = (try l.blob(try l.m.fmtText("\tmrs x0, {s}\n", .{reg}), &.{}, .{ .ret = .{ .{ .ty = .i64, .loc = Loc.gp(0) }, .{} } }))[0] };
             _ = try l.blob(try l.m.fmtText("\tmsr {s}, x0\n", .{reg}), &.{.{ try c.as(1, .i64, true), Loc.gp(0) }}, .{});
             return .none;
