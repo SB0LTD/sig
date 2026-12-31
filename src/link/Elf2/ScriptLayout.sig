@@ -64,6 +64,8 @@ pub const Piece = struct {
     /// Without contents in the file.
     zero: bool,
     type: elf.SHT = .PROGBITS,
+    /// Thread-local variables. Those with `zero` take no addresses from others.
+    tls: bool = false,
     /// Keeps its name if no pattern selects it.
     keeps_name: bool = false,
 
@@ -127,6 +129,7 @@ pub const Output = struct {
     write: bool = false,
     execute: bool = false,
     zerofill: bool = false,
+    tls: bool = false,
     type: elf.SHT = .PROGBITS,
     content_alignment: u64 = 1,
     region: ?u32 = null,
@@ -142,6 +145,8 @@ pub const Output = struct {
     load_delta: u64 = 0,
 
     fn kind(output: *const Output) u8 {
+        // Both parts of the thread-local variables stay together.
+        if (output.tls) return 2;
         return kindOf(output.write, output.execute, output.zerofill);
     }
 
@@ -152,6 +157,17 @@ pub const Output = struct {
 
     pub fn takesSpace(output: *const Output) bool {
         return output.end > output.address;
+    }
+
+    /// The part of the thread-local variables that starts as zero. Each thread has its own, so the
+    /// image has none, and what follows has the same addresses.
+    pub fn isTlsZero(output: *const Output) bool {
+        return output.tls and output.zerofill;
+    }
+
+    /// It is part of a segment that is loaded.
+    pub fn isLoaded(output: *const Output) bool {
+        return output.takesSpace() and !output.isTlsZero();
     }
 
     fn contentEnd(output: *const Output) u64 {
@@ -236,7 +252,7 @@ fn addNames(arena: Allocator, names: *std.array_hash_map.String(void), expr: *co
 
 fn operands(expr: *const Expr) [3]?*const Expr {
     return switch (expr.*) {
-        .not, .complement, .negate, .log2 => |x| .{ x, null, null },
+        .not, .complement, .negate, .log2, .absolute => |x| .{ x, null, null },
         .binary => |b| .{ b.lhs, b.rhs, null },
         .conditional => |c| .{ c.condition, c.then, c.@"else" },
         .@"align" => |a| .{ a.alignment, a.value, null },
@@ -255,21 +271,29 @@ pub fn usesLocation(expr: *const Expr) bool {
     return false;
 }
 
-/// Whether the value moves together with a section.
-fn isRelative(expr: *const Expr) bool {
+/// Whether the value is an address that moves together with the program, and not only a number.
+/// `context.isRelativeSymbol(name)` says it for a symbol.
+pub fn isRelative(expr: *const Expr, context: anytype) bool {
     return switch (expr.*) {
-        .dot, .symbol => true,
-        .@"align" => |a| if (a.value) |x| isRelative(x) else true,
+        .dot => true,
+        .symbol => |name| context.isRelativeSymbol(name),
+        .@"align" => |a| if (a.value) |x| isRelative(x, context) else true,
         .section => |s| s.property == .address,
         .binary => |b| switch (b.op) {
-            .add => isRelative(b.lhs) != isRelative(b.rhs),
-            .subtract => isRelative(b.lhs) and !isRelative(b.rhs),
+            .add, .bit_and, .bit_or, .bit_xor => isRelative(b.lhs, context) or isRelative(b.rhs, context),
+            // The distance between two addresses does not move.
+            .subtract => isRelative(b.lhs, context) and !isRelative(b.rhs, context),
             else => false,
         },
-        .conditional => |c| isRelative(c.then) and isRelative(c.@"else"),
-        .max, .min => |pair| isRelative(pair[0]) and isRelative(pair[1]),
+        .conditional => |c| isRelative(c.then, context) or isRelative(c.@"else", context),
+        .max, .min => |pair| isRelative(pair[0], context) or isRelative(pair[1], context),
         else => false,
     };
+}
+
+/// For names that the script does not assign, as far as the layout knows.
+pub fn isRelativeSymbol(l: *const ScriptLayout, name: []const u8) bool {
+    return if (l.symbols.get(name)) |symbol| !symbol.absolute else true;
 }
 
 /// Before this, `references` has to have everything that the program defines of the names that the
@@ -293,7 +317,7 @@ fn declare(l: *ScriptLayout, a: Script.Assignment) Allocator.Error!void {
     if (a.isDot() or (a.provide and l.references.contains(a.name))) return;
     const gop = try l.symbols.getOrPut(l.arena, a.name);
     if (!gop.found_existing) gop.value_ptr.* = .{ .absolute = true };
-    if (isRelative(a.value)) gop.value_ptr.absolute = false;
+    if (isRelative(a.value, l)) gop.value_ptr.absolute = false;
 }
 
 const Entry = struct {
@@ -437,14 +461,14 @@ fn plan(l: *ScriptLayout) Error!void {
             if (section.isDiscard()) continue;
             try l.steps.append(arena, .{ .output = next });
             for (0..4) |kind| for (l.outputs.items[number_of_placed..], number_of_placed..) |*output, i| {
-                if (output.kind() == kind and closestKind(l.outputs.items[0..number_of_placed], output.kind()) == next)
+                if (output.kind() == kind and closestKind(l.outputs.items[0..number_of_placed], output) == next)
                     try l.steps.append(arena, .{ .output = @intCast(i) });
             };
             next += 1;
         },
     };
     for (0..4) |kind| for (l.outputs.items[number_of_placed..], number_of_placed..) |*output, i| {
-        if (output.kind() == kind and closestKind(l.outputs.items[0..number_of_placed], output.kind()) == null)
+        if (output.kind() == kind and closestKind(l.outputs.items[0..number_of_placed], output) == null)
             try l.steps.append(arena, .{ .output = @intCast(i) });
     };
     try l.assignRegions();
@@ -455,6 +479,7 @@ fn addTo(l: *const ScriptLayout, output: *Output, i: u32) void {
     const piece = &l.pieces[i];
     if (piece.write) output.write = true;
     if (piece.execute) output.execute = true;
+    if (piece.tls) output.tls = true;
     if (!piece.zero) output.zerofill = false;
     output.content_alignment = @max(output.content_alignment, piece.alignment);
 }
@@ -493,6 +518,11 @@ fn addOutput(l: *ScriptLayout, section: *const Script.OutputSection, entries: []
 
     output.zerofill = !has_data;
     for (entries) |entry| l.addTo(&output, entry.piece);
+    if (output.tls) for (entries) |entry| {
+        if (!l.pieces[entry.piece].tls) return l.fail(section.line, "{s} has thread-local variables together with something else ({s})", .{
+            section.name, l.pieces[entry.piece].name,
+        });
+    };
     if (section.no_load) output.zerofill = true;
     output.used = entries.len != 0 or has_data or moves;
     if (entries.len == 0) {
@@ -524,7 +554,15 @@ fn addOutput(l: *ScriptLayout, section: *const Script.OutputSection, entries: []
 }
 
 /// The last output section whose kind differs least.
-fn closestKind(outputs: []const Output, kind: u8) ?u32 {
+fn closestKind(outputs: []const Output, wanted: *const Output) ?u32 {
+    const kind = wanted.kind();
+    if (wanted.tls) {
+        var last: ?u32 = null;
+        for (outputs, 0..) |*output, i| {
+            if (output.used and output.tls) last = @intCast(i);
+        }
+        if (last) |i| return i;
+    }
     var best: ?u32 = null;
     var best_distance: u8 = 255;
     for (outputs, 0..) |*output, i| {
@@ -690,6 +728,7 @@ pub fn programHeaders(l: *ScriptLayout) Error![]const ProgramHeader {
             if (step != .output) continue;
             const output = &l.outputs.items[step.output];
             if (!output.takesSpace() or mem.findScalar(u32, output.headers, h) == null) continue;
+            if (output.isTlsZero() and pt != .TLS) continue;
             if (output.write) ph.flags.W = true;
             if (output.execute) ph.flags.X = true;
             if (first == null) first = output;
@@ -952,6 +991,10 @@ fn place(l: *ScriptLayout, index: u32) Error!void {
         },
     };
     output.end = @max(l.location, output.address);
+    if (output.isTlsZero()) {
+        l.location = output.address;
+        return;
+    }
 
     if (output.region) |r| {
         const region = &l.regions[r];
@@ -1018,7 +1061,7 @@ fn makeSegments(l: *ScriptLayout) Error!void {
         if (step != .output) continue;
         const output = &l.outputs.items[step.output];
         output.segment = null;
-        if (!output.takesSpace()) continue;
+        if (!output.isLoaded()) continue;
         const has_contents = !output.zerofill;
         const flags: elf.PF = .{ .R = true, .W = output.write, .X = output.execute };
         if (l.segments.items.len != 0) {
@@ -1059,7 +1102,7 @@ fn makeScriptSegments(l: *ScriptLayout) Error!void {
         for (l.steps.items) |step| {
             if (step != .output) continue;
             const output = &l.outputs.items[step.output];
-            if (!output.takesSpace() or mem.findScalar(u32, output.headers, h) == null) continue;
+            if (!output.isLoaded() or mem.findScalar(u32, output.headers, h) == null) continue;
             const line = if (output.source) |section| section.line else header.line;
             if (output.segment != null)
                 return l.fail(line, "{s} is in more than one PT_LOAD segment", .{output.name});
@@ -1088,7 +1131,7 @@ fn makeScriptSegments(l: *ScriptLayout) Error!void {
     }
     if (!l.final) return;
     for (l.outputs.items) |*output| {
-        if (!output.takesSpace() or output.segment != null) continue;
+        if (!output.isLoaded() or output.segment != null) continue;
         const line = if (output.source) |section| section.line else 0;
         return l.fail(line, "{s} is in no PT_LOAD segment of PHDRS", .{output.name});
     }
@@ -1111,7 +1154,7 @@ fn checkOverlaps(l: *ScriptLayout) Error!void {
     for ([_]bool{ false, true }) |loaded| {
         var ranges: std.ArrayList(Range) = .empty;
         for (l.outputs.items) |*output| {
-            if (!output.takesSpace()) continue;
+            if (!output.isLoaded()) continue;
             if (loaded and output.zerofill) continue;
             const line = if (output.source) |section| section.line else 0;
             if (output.end > l.options.limit)
@@ -1184,6 +1227,70 @@ test run {
     try std.testing.expectEqual(1, l.data.items.len);
     const headers = try l.programHeaders();
     for (headers) |ph| try std.testing.expectEqual(ph.address % 0x1000, ph.offset % 0x1000);
+}
+
+test "thread-local variables" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var failure: Script.Failure = .{};
+    for ([_][]const u8{
+        \\SECTIONS {
+        \\  . = 0x10000;
+        \\  .text : { *(.text) }
+        \\  .tdata : { *(.tdata .tdata.*) }
+        \\  .tbss : { *(.tbss .tbss.*) _inside = .; }
+        \\  .data : { _data = .; *(.data) }
+        \\}
+        ,
+        // Both follow what is most like them.
+        \\SECTIONS { . = 0x10000; .text : { *(.text) } .bss : { *(.bss) } }
+        ,
+    }, 0..) |source, n| {
+        const script = try Script.parse(arena, source, null, &failure);
+        var pieces = [_]Piece{
+            .{ .name = ".text", .file = null, .size = 16, .alignment = 16, .write = false, .execute = true, .zero = false },
+            .{ .name = ".tdata", .file = null, .size = 8, .alignment = 8, .write = true, .execute = false, .zero = false, .tls = true },
+            .{ .name = ".tbss", .file = null, .size = 0x100, .alignment = 1, .write = true, .execute = false, .zero = true, .tls = true },
+            .{ .name = ".data", .file = null, .size = 4, .alignment = 4, .write = true, .execute = false, .zero = false },
+        };
+        var l: ScriptLayout = .{
+            .arena = arena,
+            .script = &script,
+            .pieces = &pieces,
+            .options = .{ .page_size = 0x1000, .common_page_size = 0x1000, .ehdr_size = 64, .phdr_size = 56, .limit = 1 << 32 },
+        };
+        try l.run();
+        try std.testing.expectEqual(pieces[1].address + 8, pieces[2].address);
+        const zero = &l.outputs.items[pieces[2].output.?];
+        try std.testing.expect(zero.isTlsZero() and zero.segment == null);
+        try std.testing.expectEqual(0x100, zero.end - zero.address);
+        for (l.segments.items) |segment| try std.testing.expect(segment.end <= 0x10020);
+        if (n != 0) continue;
+        try std.testing.expectEqual(pieces[2].address, pieces[3].address);
+        try std.testing.expectEqual(pieces[3].address, l.symbols.get("_data").?.value);
+        try std.testing.expectEqual(pieces[2].address + 0x100, l.symbols.get("_inside").?.value);
+    }
+}
+
+test isRelative {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var failure: Script.Failure = .{};
+    const script = try Script.parse(arena,
+        \\a = 0x10; b = a + 4; c = start + b; d = c - start; e = ABSOLUTE(c); f = (c + 15) & ~15; g = c >> 12;
+    , null, &failure);
+    var l: ScriptLayout = .{
+        .arena = arena,
+        .script = &script,
+        .pieces = &.{},
+        .options = .{ .page_size = 0x1000, .common_page_size = 0x1000, .ehdr_size = 64, .phdr_size = 56, .limit = 1 << 32 },
+    };
+    for (script.commands) |command| try l.declare(command.assignment);
+    for ([_][]const u8{ "a", "b", "c", "d", "e", "f", "g" }, [_]bool{ false, false, true, false, false, true, false }) |name, relative| {
+        try std.testing.expectEqual(relative, l.isRelativeSymbol(name));
+    }
 }
 
 const std = @import("std");

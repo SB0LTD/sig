@@ -92,8 +92,10 @@ fn readScript(
     result.script = script;
     if (script.has_headers and !script.has_sections) return diags.failParse(path, "PHDRS needs SECTIONS", .{});
     if (script.has_sections) {
-        if (comp.config.link_mode == .dynamic or comp.config.pie)
-            return diags.failParse(path, "this linker only supports SECTIONS for static programs at fixed addresses{s}", .{hint(comp)});
+        // Their addends are in the contents (32-bit), or the headers have a layout of their own.
+        const arch = comp.getTarget().cpu.arch;
+        if ((comp.config.link_mode == .dynamic or comp.config.pie) and (arch == .x86 or arch.isMips()))
+            return diags.failParse(path, "this linker only supports SECTIONS for static programs at fixed addresses on {t}{s}", .{ arch, hint(comp) });
         if (options.emit_relocs)
             return diags.failParse(path, "this linker does not support --emit-relocs together with SECTIONS{s}", .{hint(comp)});
         if (comp.getTarget().cpu.arch.isArm())

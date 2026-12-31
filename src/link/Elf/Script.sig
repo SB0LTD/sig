@@ -219,6 +219,8 @@ pub const Expr = union(enum) {
     section: struct { property: SectionProperty, name: []const u8 },
     region: struct { property: RegionProperty, name: []const u8 },
     log2: *const Expr,
+    /// The same number, which does not move together with the program.
+    absolute: *const Expr,
     sizeof_headers,
     max_page_size,
     common_page_size,
@@ -1116,7 +1118,8 @@ const Parser = struct {
                 try p.expect(",");
                 break :result .{ .@"align" = .{ .value = try p.expression(), .alignment = try p.create(.max_page_size) } };
             },
-            .ABSOLUTE, .DATA_SEGMENT_END => (try p.expression()).*,
+            .ABSOLUTE => .{ .absolute = try p.expression() },
+            .DATA_SEGMENT_END => (try p.expression()).*,
             .ORIGIN => .{ .region = .{ .property = .origin, .name = try p.name() } },
             .LENGTH => .{ .region = .{ .property = .length, .name = try p.name() } },
             .LOG2CEIL => .{ .log2 = try p.expression() },
@@ -1231,6 +1234,7 @@ pub fn eval(expr: *const Expr, context: anytype) EvalError!u64 {
             const value = try eval(x, context);
             return if (value <= 1) 0 else 64 - @as(u64, @clz(value - 1));
         },
+        .absolute => |x| try eval(x, context),
         .sizeof_headers => context.headersSize(),
         .max_page_size => context.maxPageSize(),
         .common_page_size => context.commonPageSize(),
