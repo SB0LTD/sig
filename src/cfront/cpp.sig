@@ -571,8 +571,8 @@ fn whole(job: *Job, x: *cfront.Flags) Error!void {
     var part: u64 = 1;
     while (part <= 16) {
         const size: usize = @intCast((part << 31) / 8);
-        const mem = try job.gpa.alignedAlloc(u8, .@"16", size);
-        defer job.gpa.free(mem);
+        const mem = try Reserved.take(job.gpa, size);
+        defer Reserved.free(job.gpa, mem);
         attempt(job, x, &s, .{ .source = source, .target = target, .predefined = text, .files = &files, .part = part }, mem) catch |e| switch (e) {
             error.NoSpace => {
                 if (@import("builtin").mode == .debug and part == 16) if (@errorReturnTrace()) |t| std.debug.dumpErrorReturnTrace(t);
@@ -598,6 +598,36 @@ fn whole(job: *Job, x: *cfront.Flags) Error!void {
     return job.fail("'{s}' is too large for the C++ compiler", .{source});
 }
 
+/// Memory of which a file needs only a part, but nobody knows which. Windows counts all of it as used
+/// unless it is reserved and then committed piece by piece; with a file for every processor that is more
+/// than a computer has. Other systems do that by themselves.
+const Reserved = struct {
+    const on = @import("builtin").os.tag == .windows;
+    const windows = std.os.windows;
+
+    fn take(gpa: Allocator, size: usize) error{OutOfMemory}![]align(16) u8 {
+        if (!on) return gpa.alignedAlloc(u8, .@"16", size);
+        var at: ?*anyopaque = null;
+        var n: windows.SIZE_T = size;
+        if (windows.ntdll.NtAllocateVirtualMemory(windows.GetCurrentProcess(), @ptrCast(&at), 0, &n, .{ .RESERVE = true }, .{ .READWRITE = true }) != .SUCCESS) return error.OutOfMemory;
+        const p: [*]align(16) u8 = @ptrCast(@alignCast(at.?));
+        return p[0..size];
+    }
+    fn free(gpa: Allocator, mem: []align(16) u8) void {
+        if (!on) return gpa.free(mem);
+        var at: ?*anyopaque = mem.ptr;
+        var n: windows.SIZE_T = 0;
+        _ = windows.ntdll.NtFreeVirtualMemory(windows.GetCurrentProcess(), @ptrCast(&at), &n, .{ .RELEASE = true });
+    }
+    const commit: ?cxx.base.Commit = if (on) commitPages else null;
+    fn commitPages(mem: []u8) bool {
+        if (mem.len == 0) return true;
+        var at: ?*anyopaque = mem.ptr;
+        var n: windows.SIZE_T = mem.len;
+        return windows.ntdll.NtAllocateVirtualMemory(windows.GetCurrentProcess(), @ptrCast(&at), 0, &n, .{ .COMMIT = true }, .{ .READWRITE = true }) == .SUCCESS;
+    }
+};
+
 /// `caps` with `part` eighths of every number.
 fn scaled(caps: anytype, part: u64) @TypeOf(caps) {
     var r = caps;
@@ -611,7 +641,7 @@ fn scaled(caps: anytype, part: u64) @TypeOf(caps) {
 const Input = struct { source: []const u8, target: cxx.target.Target, predefined: []const u8, files: *Files, part: u64 };
 
 fn attempt(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, mem: []align(16) u8) (Error || error{NoSpace})!void {
-    var a: cxx.base.Arena = .{ .mem = mem };
+    var a: cxx.base.Arena = .{ .mem = mem, .commit = Reserved.commit };
     var symbols: cxx.base.Symbols = cxx.base.Symbols.init(&a, @intCast(125_000 * in.part), @intCast(in.part << 23)) catch |e| return broken(job, e);
     var log: cxx.base.Log = cxx.base.Log.init(&a, 1000) catch |e| return broken(job, e);
     const assembly = job.language == .assembly_with_cpp;
@@ -831,10 +861,11 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
             .wasm = if (machine.isWasm(c.arch)) .{ .threads = c.hasThreads(), .sign = Backend.sign, .typeNumber = Backend.typeNumber } else null,
         };
     };
-    const mem = try job.gpa.alignedAlloc(u8, .@"16", 64 << 20);
+    // Enough for functions of 128,000 instructions at first: `writeFunction` of cxx/lower.sig.
+    const mem = try job.gpa.alignedAlloc(u8, .@"16", @intCast(in.part * (36 << 20)));
     defer job.gpa.free(mem);
-    const inlining = if (o.optimize) try job.gpa.alignedAlloc(u8, .@"16", 64 << 20) else mem[0..0];
-    defer if (o.optimize) job.gpa.free(inlining);
+    const inlining = if (o.optimize) try Reserved.take(job.gpa, 64 << 20) else mem[0..0];
+    defer if (o.optimize) Reserved.free(job.gpa, inlining);
     var m: cxx.module.Module = cxx.module.Module.init(a, p, .{
         .o = .{
             .pic = c.o.pic,
@@ -893,6 +924,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
         .out = &c.out.writer,
         .mem = mem,
         .inlining = inlining,
+        .commit = Reserved.commit,
         .lto = .{
             .packages = job.packages,
             .archived = job.archived,
