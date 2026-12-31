@@ -26,6 +26,7 @@ const wasm_text = @import("wasm_text.sig");
 const avr_text = @import("avr_text.sig");
 const bpf_text = @import("bpf_text.sig");
 const cpp_target = @import("cpp_target.sig");
+const cpp_modules = @import("cpp_modules.sig");
 const machine = @import("machine.sig");
 const general_only = @import("../codegen/general_only.sig");
 const sanitize = @import("sanitize.sig");
@@ -610,6 +611,9 @@ fn whole(job: *Job, x: *cfront.Flags) Error!void {
         break :blk try std.mem.concat(arena.allocator(), u8, &.{ w.buffered(), s.text.items });
     };
     var files: Files = .{ .job = job, .arena = arena.allocator() };
+    var finder: cpp_modules.Finder = .{ .m = &x.modules, .arena = arena.allocator(), .reader = .{ .ctx = &files, .read = Files.read } };
+    const stamp = try cpp_modules.stamp(job, x, &s.o);
+    if (x.modules.only and (s.o.c or s.o.standard < 20)) return job.fail("modules need C++20: --precompile goes with -std=c++20 or later", .{});
     // Tables of numbers take room by the size of the source, which is known of what was read before.
     _ = try files.load(source);
     // Eighths of what the front end thinks is plenty.
@@ -620,7 +624,9 @@ fn whole(job: *Job, x: *cfront.Flags) Error!void {
         const size: usize = @as(usize, @intCast((part << 31) / 8)) +| 16 *| read;
         const mem = Reserved.take(job.gpa, size) catch |e| if (part > 16) break else return e;
         defer Reserved.free(job.gpa, mem);
-        attempt(job, x, &s, .{ .source = source, .target = target, .predefined = text, .files = &files, .part = part }, mem) catch |e| switch (e) {
+        const in: Input = .{ .source = source, .target = target, .predefined = text, .files = &files, .part = part, .finder = &finder, .stamp = stamp };
+        const done = if (attempt(job, x, &s, in, mem)) |_| aside(job, x, &s, in, mem) else |e| e;
+        done catch |e| switch (e) {
             error.NoSpace => {
                 if (@import("builtin").mode == .debug and part == most_parts) if (@errorReturnTrace()) |t| std.debug.dumpErrorReturnTrace(t);
                 part *= 2;
@@ -685,14 +691,12 @@ fn scaled(caps: anytype, part: u64) @TypeOf(caps) {
     return r;
 }
 
-const Input = struct { source: []const u8, target: cxx.target.Target, predefined: []const u8, files: *Files, part: u64 };
+const Input = struct { source: []const u8, target: cxx.target.Target, predefined: []const u8, files: *Files, part: u64, finder: *cpp_modules.Finder, stamp: []const u8 };
 
-fn attempt(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, mem: []align(16) u8) (Error || error{NoSpace})!void {
-    var a: cxx.base.Arena = .{ .mem = mem, .commit = Reserved.commit };
-    var symbols: cxx.base.Symbols = cxx.base.Symbols.init(&a, @intCast(125_000 * in.part), @intCast(in.part << 23)) catch |e| return broken(job, e);
-    var log: cxx.base.Log = cxx.base.Log.init(&a, 1000) catch |e| return broken(job, e);
+/// `alone`: nothing is read that is imported, and the result is text.
+fn reading(job: *const Job, x: *const cfront.Flags, s: *const Setup, in: *const Input, alone: bool) cxx.pp.Options {
     const assembly = job.language == .assembly_with_cpp;
-    var pp: cxx.pp.Preprocessor = cxx.pp.Preprocessor.init(&a, &symbols, &log, .{ .ctx = in.files, .read = Files.read }, .{
+    return .{
         .quote_dirs = s.quote.items,
         .dirs = s.dirs.items,
         .predefined = in.predefined,
@@ -704,11 +708,46 @@ fn attempt(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, mem: []align(16) u
         .prefixes = s.prefixes.items,
         .embed_dirs = s.embed.items,
         .trigraphs = s.trigraphs,
-        .tables = !assembly and x.emit != .preprocessed and job.reader == null,
-    }, scaled(cxx.pp.Caps{}, in.part)) catch |e| return broken(job, e);
+        .tables = !assembly and !alone and job.reader == null,
+        .modules = if (s.o.c or s.o.standard < 20 or job.reader != null) null else .{
+            .ctx = in.finder,
+            .find = cpp_modules.Finder.find,
+            .splice = !alone,
+            .stamp = in.stamp,
+            // The importers of a module have nothing to do with it.
+            .private = x.emit == .preprocessed or !alone,
+        },
+    };
+}
+
+/// What is written besides the object: a module file, and what the file needs of others.
+fn aside(job: *Job, x: *const cfront.Flags, s: *const Setup, in: Input, mem: []align(16) u8) (Error || error{NoSpace})!void {
+    if (!cpp_modules.writes(&x.modules) or x.emit == .preprocessed) return;
+    var a: cxx.base.Arena = .{ .mem = mem, .commit = Reserved.commit };
+    var symbols: cxx.base.Symbols = cxx.base.Symbols.init(&a, @intCast(125_000 * in.part), @intCast(in.part << 23)) catch |e| return broken(job, e);
+    var log: cxx.base.Log = cxx.base.Log.init(&a, 1000) catch |e| return broken(job, e);
+    var pp: cxx.pp.Preprocessor = cxx.pp.Preprocessor.init(&a, &symbols, &log, .{ .ctx = in.files, .read = Files.read }, reading(job, x, s, &in, true), scaled(cxx.pp.Caps{}, in.part)) catch |e| return broken(job, e);
     pp.run(in.source) catch |e| if (e == error.NoSpace) return error.NoSpace;
-    if (in.files.no_memory) return error.OutOfMemory;
+    if (in.files.no_memory or in.finder.no_memory) return error.OutOfMemory;
     if (log.errors != 0) return report(job, &pp, &log);
+    if (x.modules.deps) try cpp_modules.writeDeps(job, x, in.source, &pp);
+    if (pp.modules == null or (!x.modules.only and x.modules.output == null)) return;
+    var text: Io.Writer.Allocating = .init(job.gpa);
+    defer text.deinit();
+    preprocessed(&pp, s, &text.writer) catch return error.OutOfMemory;
+    return cpp_modules.writeModule(job, x, in.source, in.stamp, &pp, in.finder, text.written());
+}
+
+fn attempt(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, mem: []align(16) u8) (Error || error{NoSpace})!void {
+    var a: cxx.base.Arena = .{ .mem = mem, .commit = Reserved.commit };
+    var symbols: cxx.base.Symbols = cxx.base.Symbols.init(&a, @intCast(125_000 * in.part), @intCast(in.part << 23)) catch |e| return broken(job, e);
+    var log: cxx.base.Log = cxx.base.Log.init(&a, 1000) catch |e| return broken(job, e);
+    const assembly = job.language == .assembly_with_cpp;
+    var pp: cxx.pp.Preprocessor = cxx.pp.Preprocessor.init(&a, &symbols, &log, .{ .ctx = in.files, .read = Files.read }, reading(job, x, s, &in, x.emit == .preprocessed), scaled(cxx.pp.Caps{}, in.part)) catch |e| return broken(job, e);
+    pp.run(in.source) catch |e| if (e == error.NoSpace) return error.NoSpace;
+    if (in.files.no_memory or in.finder.no_memory) return error.OutOfMemory;
+    if (log.errors != 0) return report(job, &pp, &log);
+    if (x.modules.deps and x.emit == .preprocessed) try cpp_modules.writeDeps(job, x, in.source, &pp);
     if (x.dep.on) {
         try dependencies(job, x, in.source, &pp);
         if (x.dep.alone) return;
@@ -732,9 +771,10 @@ fn attempt(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, mem: []align(16) u
     u.warnings = &pp.warnings;
     u.lines = &pp;
     var p: cxx.parser.Parser = cxx.parser.Parser.init(&a, &u) catch |e| return broken(job, e);
+    if (pp.modules) |k| cxx.modules.begin(&a, &p, k) catch |e| return if (e == error.NoSpace) error.NoSpace else job.fail("the parts of the modules in '{s}' do not fit together", .{in.source});
     cxx.decl.translationUnit(&p) catch |e| if (e == error.NoSpace) return error.NoSpace;
     if (log.errors != 0) return report(job, &pp, &log);
-    if (job.reader) |r| try r.run(r.ctx, &p, &pp) else if (!x.check and !x.header) try generate(job, x, s, in, &a, &p, &pp);
+    if (job.reader) |r| try r.run(r.ctx, &p, &pp) else if (!x.check and !x.header and !x.modules.only) try generate(job, x, s, in, &a, &p, &pp);
     // Only now: with too little room everything is read once more.
     return tell(job, &pp, &log);
 }
@@ -828,7 +868,7 @@ fn dependencies(job: *Job, x: *const cfront.Flags, source: []const u8, pp: *cons
     try files.append(job.gpa, source);
     for (pp.files.slice()) |*f| {
         const path = pp.symbols.text(f.path);
-        if (!eql(u8, path, "<built-in>") and (!f.system or x.dep.system)) try files.append(job.gpa, path);
+        if (!eql(u8, path, "<built-in>") and (!f.system or x.dep.system or cpp_modules.isOwn(pp, f.src))) try files.append(job.gpa, path);
     }
     for (pp.embedded.slice()) |f| try files.append(job.gpa, pp.symbols.text(f));
     return @import("driver.sig").writeRule(job, x, source, files.items);
@@ -2192,12 +2232,16 @@ test "versions of Visual C++" {
     try std.testing.expect(visualVersion("19") == null and visualVersion("x.1") == null);
 }
 
-test "C++ without exceptions on M68k" {
+test "C++ on M68k" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     for ([_][]const u8{ "-O0", "-O2" }) |level| {
-        const small = try testText(arena.allocator(), test_source, "m68k-linux-musl", &.{ level, "-DNUMBER=3", "-fno-exceptions" });
-        try std.testing.expect(starts(u8, small, "\x7fELF\x01\x02"));
+        for ([_][]const u8{ "-fexceptions", "-fno-exceptions" }) |how| {
+            const small = try testText(arena.allocator(), test_source, "m68k-linux-musl", &.{ level, "-DNUMBER=3", how });
+            try std.testing.expect(starts(u8, small, "\x7fELF\x01\x02"));
+        }
+        const caught = try testText(arena.allocator(), "void g(int); int f(int n) { struct D { int k; ~D() { g(k); } } d{n}; try { g(n); } catch (int e) { return e; } return 0; }\n", "m68k-linux-musl", &.{ level, "-S" });
+        for ([_][]const u8{ "\t.cfi_personality 155, ", "\t.cfi_lsda 27, ", "\t.cfi_def_cfa 14, 8\n", ".gcc_except_table", "__cxa_begin_catch", "_Unwind_Resume" }) |x| try std.testing.expect(std.mem.find(u8, caught, x) != null);
         const long = try testText(arena.allocator(), "long double f(long double a, int b) { return a * b + 1; } bool g(long double a, long double b) { return a < b; } int h(long double a) { return (int)a; }\n", "m68k-linux-musl", &.{ level, "-S", "-fno-exceptions" });
         for ([_][]const u8{ "\tfmul.x (%a1), %fp0\n", "\tfsolt %d0\n", "\tfintrz.x (%a1), %fp0\n" }) |x| try std.testing.expect(std.mem.find(u8, long, x) != null);
         const wide = try testText(arena.allocator(), test_no_long, "m68k-linux-musl", &.{ level, "-isystem", "lib/include", "-fno-exceptions" });

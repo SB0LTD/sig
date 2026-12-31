@@ -89,8 +89,6 @@ pub fn neverUnwinds(t: *const std.Target) bool {
 /// Why the tables for exceptions cannot be made; null: they can.
 pub fn noExceptions(t: *const std.Target, wasm_exceptions: bool) ?[]const u8 {
     if (neverUnwinds(t)) return "this target";
-    // Its unwinder has no registers of this processor.
-    if (t.cpu.arch == .m68k) return "m68k";
     if (t.cpu.arch == .x86 and t.os.tag == .windows and t.abi.isGnu()) return "32-bit MinGW";
     if (t.cpu.arch == .wasm64 and wasm_exceptions) return "WebAssembly with 64 bits";
     return null;

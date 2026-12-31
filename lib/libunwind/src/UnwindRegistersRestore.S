@@ -1308,6 +1308,26 @@ DEFINE_LIBUNWIND_FUNCTION(_ZN9libunwind19Registers_loongarch6jumptoEv)
 
   jr      $ra
 
+#elif defined(__m68k__)
+
+//
+// void libunwind::Registers_m68k::jumpto()
+//
+// On entry:
+//  thread_state is behind the return address, at 4(%sp)
+//
+  .even
+DEFINE_LIBUNWIND_FUNCTION(_ZN9libunwind14Registers_m68k6jumptoEv)
+  move.l   4(%sp), %a0
+  fmovem.x 68(%a0), %fp0-%fp7
+  // The new pc goes below the new stack pointer, where the return address of
+  // the last call from there was, and 'rts' takes it.
+  move.l   60(%a0), %a1
+  move.l   64(%a0), -(%a1)
+  move.l   %a1, 60(%a0)
+  movem.l  (%a0), %d0-%d7/%a0-%a7
+  rts
+
 #endif
 
 #endif /* !defined(__USING_SJLJ_EXCEPTIONS__) */

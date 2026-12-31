@@ -49,6 +49,7 @@ enum {
   REGISTERS_VE,
   REGISTERS_S390X,
   REGISTERS_LOONGARCH,
+  REGISTERS_M68K,
 };
 
 #if defined(_LIBUNWIND_TARGET_I386)
@@ -5274,6 +5275,131 @@ inline const char *Registers_s390x::getRegisterName(int regNum) {
   return "unknown register";
 }
 #endif // _LIBUNWIND_TARGET_S390X
+
+#if defined(_LIBUNWIND_TARGET_M68K)
+/// Registers_m68k holds the registers of a thread on a 68020 with a 68881, or
+/// a later processor with both. The two files with assembly know the layout.
+class _LIBUNWIND_HIDDEN Registers_m68k {
+public:
+  Registers_m68k();
+  Registers_m68k(const void *registers);
+
+  typedef uint32_t reg_t;
+  typedef uint32_t link_reg_t;
+  typedef const link_reg_t &link_hardened_reg_arg_t;
+
+  bool        validRegister(int num) const;
+  uint32_t    getRegister(int num) const;
+  void        setRegister(int num, uint32_t value);
+  bool        validFloatRegister(int num) const;
+  long double getFloatRegister(int num) const;
+  void        setFloatRegister(int num, long double value);
+  bool        validVectorRegister(int num) const;
+  v128        getVectorRegister(int num) const;
+  void        setVectorRegister(int num, v128 value);
+  static const char *getRegisterName(int num);
+  void        jumpto();
+  static constexpr int lastDwarfRegNum() {
+    return _LIBUNWIND_HIGHEST_DWARF_REGISTER_M68K;
+  }
+  static int  getArch() { return REGISTERS_M68K; }
+
+  uint32_t  getSP() const         { return _registers.__r[15]; }
+  void      setSP(uint32_t value) { _registers.__r[15] = value; }
+  uint32_t  getIP() const         { return _registers.__pc; }
+  void      setIP(uint32_t value) { _registers.__pc = value; }
+
+private:
+  struct m68k_thread_state_t {
+    uint32_t __r[16];       // d0-d7, a0-a7
+    uint32_t __pc;
+    long double __fp[8];    // 12 bytes each
+  };
+
+  m68k_thread_state_t _registers;
+};
+
+inline Registers_m68k::Registers_m68k(const void *registers) {
+  static_assert((check_fit<Registers_m68k, unw_context_t>::does_fit),
+                "m68k registers do not fit into unw_context_t");
+  static_assert(sizeof(m68k_thread_state_t) == 164,
+                "the float registers are 68 bytes from the start");
+  memcpy(&_registers, registers, sizeof(_registers));
+}
+
+inline Registers_m68k::Registers_m68k() {
+  memset(&_registers, 0, sizeof(_registers));
+}
+
+inline bool Registers_m68k::validRegister(int regNum) const {
+  if (regNum == UNW_REG_IP || regNum == UNW_REG_SP || regNum == UNW_M68K_PC)
+    return true;
+  return regNum >= UNW_M68K_D0 && regNum <= UNW_M68K_SP;
+}
+
+inline uint32_t Registers_m68k::getRegister(int regNum) const {
+  if (regNum >= UNW_M68K_D0 && regNum <= UNW_M68K_SP)
+    return _registers.__r[regNum];
+  if (regNum == UNW_REG_IP || regNum == UNW_M68K_PC)
+    return _registers.__pc;
+  if (regNum == UNW_REG_SP)
+    return _registers.__r[15];
+  _LIBUNWIND_ABORT("unsupported m68k register");
+}
+
+inline void Registers_m68k::setRegister(int regNum, uint32_t value) {
+  if (regNum >= UNW_M68K_D0 && regNum <= UNW_M68K_SP)
+    _registers.__r[regNum] = value;
+  else if (regNum == UNW_REG_IP || regNum == UNW_M68K_PC)
+    _registers.__pc = value;
+  else if (regNum == UNW_REG_SP)
+    _registers.__r[15] = value;
+  else
+    _LIBUNWIND_ABORT("unsupported m68k register");
+}
+
+inline bool Registers_m68k::validFloatRegister(int regNum) const {
+  return regNum >= UNW_M68K_FP0 && regNum <= UNW_M68K_FP7;
+}
+
+inline long double Registers_m68k::getFloatRegister(int regNum) const {
+  if (!validFloatRegister(regNum))
+    _LIBUNWIND_ABORT("unsupported m68k float register");
+  return _registers.__fp[regNum - UNW_M68K_FP0];
+}
+
+inline void Registers_m68k::setFloatRegister(int regNum, long double value) {
+  if (!validFloatRegister(regNum))
+    _LIBUNWIND_ABORT("unsupported m68k float register");
+  _registers.__fp[regNum - UNW_M68K_FP0] = value;
+}
+
+inline bool Registers_m68k::validVectorRegister(int /*regNum*/) const {
+  return false;
+}
+
+inline v128 Registers_m68k::getVectorRegister(int /*regNum*/) const {
+  _LIBUNWIND_ABORT("m68k has no vector registers");
+}
+
+inline void Registers_m68k::setVectorRegister(int /*regNum*/, v128 /*value*/) {
+  _LIBUNWIND_ABORT("m68k has no vector registers");
+}
+
+inline const char *Registers_m68k::getRegisterName(int regNum) {
+  static const char *const names[] = {
+      "d0",  "d1",  "d2",  "d3",  "d4",  "d5",  "d6",  "d7",  "a0",
+      "a1",  "a2",  "a3",  "a4",  "a5",  "a6",  "sp",  "fp0", "fp1",
+      "fp2", "fp3", "fp4", "fp5", "fp6", "fp7", "pc"};
+  if (regNum == UNW_REG_IP)
+    return "pc";
+  if (regNum == UNW_REG_SP)
+    return "sp";
+  if (regNum >= UNW_M68K_D0 && regNum <= UNW_M68K_PC)
+    return names[regNum];
+  return "unknown register";
+}
+#endif // _LIBUNWIND_TARGET_M68K
 
 #if defined(_LIBUNWIND_TARGET_LOONGARCH)
 /// Registers_loongarch holds the register state of a thread in a 64-bit

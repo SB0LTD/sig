@@ -426,6 +426,7 @@ pub const Flags = struct {
     /// Look for errors only; as a precompiled header, write which file it is.
     check: bool = false,
     header: bool = false,
+    modules: @import("cpp_modules.sig").Flags = .{},
     verbose: bool = false,
     /// Show what would be done.
     dry: bool = false,
@@ -483,6 +484,7 @@ pub fn compile(job: *Job) Error!void {
         if (x.emit != .object) return writeOut(job, x.output, text);
         return assembleTo(job, &x, text, source);
     }
+    if (x.modules.only and job.language != .cpp) return job.fail("--precompile is for modules of C++", .{});
     try @import("cpp.sig").compile(job, &x);
     if (x.header) try command.writeHeader(job, &x, source);
 }
@@ -1501,6 +1503,7 @@ test "stack protector: which functions, and where the value is" {
 test {
     _ = @import("branches.sig");
     _ = @import("canary.sig");
+    _ = @import("cpp_modules.sig");
 }
 
 test "targets of indirect branches are marked, and return addresses signed" {
