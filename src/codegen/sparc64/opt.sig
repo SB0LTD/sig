@@ -14,6 +14,7 @@ const Air = @import("../../Air.sig");
 const Zcu = @import("../../Zcu.sig");
 const InternPool = @import("../../InternPool.sig");
 const Module = @import("../../Module.sig");
+const stack_protector = @import("../stack_protector.sig");
 const Type = @import("../../Type.sig");
 const link = @import("../../link.sig");
 const Mir = @import("Mir.sig");
@@ -877,6 +878,11 @@ const Sink = struct {
                 for (0..n) |k| try s.code.inst(.{ .op = .nop, .keep = true, .aux = if (k == 0) m.aux else none, .loc = m.loc });
                 s.skip = true;
             },
+            .guard => {
+                // One instruction, which `finish` writes.
+                try s.code.inst(.{ .op = .nop, .keep = true, .aux = m.aux, .loc = m.loc });
+                s.skip = true;
+            },
             .breakpoint => {
                 // ta 1
                 try s.code.inst(.{ .op = .ta, .keep = true, .imm = 1, .loc = m.loc });
@@ -1024,13 +1030,19 @@ fn finish(cx: *const front.Ctx, places: []const ir.Place, p: *z.Code, syms: []co
             .lazy_code => |x| try o.call(r.at, .{ .lazy = .{ .kind = .code, .ty = x } }),
             .name => |x| try o.call(r.at, try o.name(x, false, false)),
             // `Sink` took these.
-            .breakpoint, .assembly => return no("a call of inline assembly"),
-            .uav, .lazy, .tls, .cas16, .count, .guard, .pause => return no("call of data"),
+            .breakpoint, .assembly, .guard => return no("a call of inline assembly"),
+            .uav, .lazy, .tls, .cas16, .count, .pause => return no("call of data"),
         }
     }
 
     for (p.m[0..p.n], p.at[0..p.n]) |m, at| {
         if (m.op != .nop or m.aux == none) continue;
+        if (syms[m.aux] == .guard) {
+            var buf: [20]u8 = undefined;
+            const text = stack_protector.code(cx.target, &buf) orelse return no("a guard value");
+            @memcpy(o.bytes[at..][0..text.len], text);
+            continue;
+        }
         const t = &texts[m.aux].?;
         @memcpy(o.bytes[at..][0..t.bytes.len], t.bytes);
         for (t.fixes) |x| try o.reloc(at + x.at, x.kind, switch (x.target) {

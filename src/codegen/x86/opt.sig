@@ -554,7 +554,7 @@ const Sink = struct {
                 // mov eax, gs:[offset]
                 .thread => |offset| {
                     var x = [6]u8{ 0x65, 0xa1, 0, 0, 0, 0 };
-                    std.mem.writeInt(u32, x[2..6], offset, .little);
+                    std.mem.writeInt(i32, x[2..6], offset, .little);
                     return s.code.bytes(&x);
                 },
                 .symbol => return s.refuse("a guard value"), // the front end loads it

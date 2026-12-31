@@ -561,8 +561,6 @@ pub const Inliner = struct {
     pub fn keep(in: *Inliner, cg: *const Ctx, func: InternPool.Index, mem: []align(16) u8, insts: u32) Error!void {
         const gpa = cg.gpa;
         const info = cg.pt.zcu.funcInfo(func);
-        // Its array must not end up in the frame of a caller that has no guard value.
-        if (stack_protector.needed(cg.pt.zcu, cg.mod, cg.air)) return no("a guard value");
         // Nor its code in a function that announces or counts what it does.
         if ((cg.mod.sanitize_thread or cg.mod.fuzz) and info.analysisUnordered(&cg.pt.zcu.intern_pool).disable_instrumentation) return no("no instrumentation");
         var named = cg.*;
@@ -572,6 +570,8 @@ pub const Inliner = struct {
         const b = try start(&named, &s, &f, insts);
         // The caller announces the accesses of the copy.
         f.threads = null;
+        // Its variables count in the frame they end up in.
+        f.canary = null;
         if (f.n > 1200) return;
         // Its operands are part of this function's AIR.
         for (b.syms[0..b.nsym]) |x| if (x == .assembly) return no("inline assembly");
@@ -690,6 +690,7 @@ pub const Inliner = struct {
     }
     fn alike(x: *const Module, y: *const Module) bool {
         return x.optimize_mode == y.optimize_mode and x.fuzz == y.fuzz and x.sanitize_thread == y.sanitize_thread and
+            x.stack_protector == y.stack_protector and
             x.resolved_target.result.cpu.features.eql(y.resolved_target.result.cpu.features);
     }
 };
@@ -714,7 +715,7 @@ pub const Sym = union(enum) {
     /// "Called": adds one to the next counter of the fuzzer (coverage.sig). It changes no register
     /// that the optimizer uses. Every copy of it has a counter of its own.
     count,
-    /// "Called": the first register for a result gets the guard value (stack_protector.sig), and no
+    /// "Called": the register that `stack_protector.register` names gets the guard value (stack_protector.sig), and no
     /// other one changes.
     guard,
     /// "Called", x86-64 and ARM64 only: what `std.atomic.spinLoopHint` is there. It changes nothing.
@@ -821,8 +822,8 @@ pub const Build = struct {
     counts: bool = false,
     /// `-fsanitize-thread`: atomic operations are done by its library, which hears of all accesses.
     watched: bool = false,
-    /// The slot with the guard value, in a function that has one.
-    guard: u32 = none,
+    /// What a call of the function that finds the guard value changed needs as `call_align`.
+    guard_align: u32 = 1,
 
     pub const Var = struct {
         /// Empty: it has none. Of the function's AIR or its file's ZIR.
@@ -2120,7 +2121,6 @@ pub const Build = struct {
             locs[n] = last;
             n += 1;
         }
-        try b.checkGuard();
         const at = try b.f.newExtra(@intCast(1 + 2 * n));
         b.f.extra[at] = @intCast(n);
         for (out[0..n], locs[0..n], 0..) |v, l, i| {
@@ -2328,7 +2328,6 @@ pub const Build = struct {
             out[ps.n] = b.trace;
             try ps.add(b.trace_back, 0, b.ptr);
         }
-        try b.checkGuard();
         const at = try b.f.newExtra(@intCast(1 + 2 * ps.n));
         b.f.extra[at] = @intCast(ps.n);
         for (out[0..ps.n], ps.p[0..ps.n], 0..) |v, p, i| {
@@ -2341,55 +2340,63 @@ pub const Build = struct {
 
     // Guards, counters and announcements.
 
-    /// `-fstack-protector`: a value between the variables and the return address.
+    /// `-fstack-protector`: tells the optimizer where the value is that goes between the variables and
+    /// the return address (`opt.protect`, which decides whether there is something to protect).
     fn setGuard(b: *Build) Error!void {
-        const size = b.ptr.size();
-        const s = try b.f.newSlot(size, @intCast(@ctz(size)));
-        b.f.slots[s].keep = true;
-        b.f.slots[s].top = true;
-        const x = try b.guardValue();
-        _ = try b.add(.{ .op = .store, .ty = b.ptr, .a = try b.slotAddr(s), .c = x, .flags = .{ .@"volatile" = true } });
-        b.guard = s;
-    }
-    fn guardValue(b: *Build) Error!V {
-        const own = b.cg.arch == .x86_64 or b.cg.arch == .aarch64;
-        switch (stack_protector.guard(b.cg.target)) {
-            .thread => if (!own and b.cg.arch != .x86) return no("a guard value"),
-            .symbol => |name| if (!own) {
-                const p = try b.symbol(.{ .name = name }, 0);
-                return b.add(.{ .op = .load, .ty = b.ptr, .a = p, .flags = .{ .@"volatile" = true } });
+        const target = b.cg.target;
+        const c = &(try b.scratch.take(ir.Canary, 1))[0];
+        const failure = stack_protector.failure(target);
+        const cc = target.cCallingConvention() orelse return no("calling convention of the library");
+        if (!speaks(b.cg, cc)) return no("calling convention of the library");
+        const pt = b.cg.pt;
+        const params: []const InternPool.Index = switch (failure.argument) {
+            .none => &.{},
+            .value, .text => &.{.usize_type},
+        };
+        const ty = try pt.funcType(.{ .param_types = params, .return_type = .noreturn_type, .cc = cc });
+        var cv: Conv = undefined;
+        b.of_library = true;
+        defer b.of_library = false;
+        try b.convention(pt.zcu.typeToFunc(ty).?, &.{}, true, &cv);
+        b.guard_align = cv.stack_align;
+        const kept = b.clobbersOf(cc);
+        const place = stack_protector.guard(target);
+        c.* = .{
+            .which = .strong,
+            .from = if (stack_protector.register(target)) |r|
+                .{ .code = .{ .sym = try b.number(.guard), .ret = ir.Loc.gp(r), .gp_clobber = @as(u32, 1) << @intCast(r) } }
+            else
+                .{ .variable = try b.number(.{ .name = place.symbol }) },
+            .mixed = stack_protector.mixed(target),
+            .fail = .{
+                .sym = try b.number(.{ .name = failure.name }),
+                .argument = switch (failure.argument) {
+                    .none => .none,
+                    .value => .value,
+                    .text => .text,
+                },
+                .loc = if (failure.argument == .none) none else (cv.args[0] orelse return no("argument place")).pieces.p[0].loc,
+                .stack = cv.stack,
+                .pop = cv.pop,
+                .gp_clobber = kept.gp,
+                .sse_clobber = kept.sse,
             },
-        }
-        // Its instructions keep the value in no other register.
-        const to = ir.Loc.gp(0);
-        const v = (try b.emitCall(.auto, try b.number(.guard), none, &.{}, &.{}, 0, &.{.{ .loc = to, .off = 0, .ty = b.ptr }}))[0];
-        b.f.call(v).gp_clobber = 1;
-        b.f.call(v).sse_clobber = 0;
-        return v;
+        };
+        b.f.canary = c;
     }
-    /// In front of every return.
-    fn checkGuard(b: *Build) Error!void {
-        if (b.guard == none) return;
-        const p = try b.slotAddr(b.guard);
-        const was = try b.add(.{ .op = .load, .ty = b.ptr, .a = p, .flags = .{ .@"volatile" = true } });
-        const bad = try b.newBlock();
-        const good = try b.newBlock();
-        try b.branch(try b.cmp(.ne, b.ptr, was, try b.guardValue()), bad, good, 1);
-        b.enter(bad);
-        const failure = stack_protector.failure(b.cg.target);
-        const cc = b.cg.target.cCallingConvention() orelse return no("calling convention of the library");
-        switch (failure.argument) {
-            .none => _ = try b.library(failure.name, cc, .void, &.{}, &.{}),
-            .value => _ = try b.library(failure.name, cc, .void, &.{.usize}, &.{&.{was}}),
-            .text => {
-                // An empty string.
-                const text = try b.fresh(8, .@"8");
-                try b.store(b.ptr, text, 0, try b.con(b.ptr, 0));
-                _ = try b.library(failure.name, cc, .void, &.{.ptr_usize}, &.{&.{text}});
-            },
-        }
-        _ = try b.add(.{ .op = .unreach });
-        b.enter(good);
+    /// `call_align`, for a function that has been optimized.
+    pub fn callAlign(b: *const Build) u32 {
+        return if (b.f.canary != null) @max(b.call_align, b.guard_align) else b.call_align;
+    }
+    /// What of a variable of this type a program may run over the end of.
+    fn mark(b: *Build, p: V, ty: Type) void {
+        const x = b.f.insts[p];
+        if (b.f.canary == null or x.op != .slot) return;
+        b.f.slots[x.aux].holds = switch (stack_protector.holds(ty, b.cg.mod.stack_protector, b.cg.pt.zcu)) {
+            .value => .value,
+            .array => .array,
+            .buffer => .buffer,
+        };
     }
 
     /// `-ffuzz`: counts that this place has been reached.
@@ -2506,7 +2513,7 @@ pub const Build = struct {
             n += ps.n;
         };
         if (info.is_var_args) try b.keepVarArgs(cv.va orelse return no("variable arguments"));
-        if (b.cc != .naked and stack_protector.needed(zcu, cg.mod, cg.air)) try b.setGuard();
+        if (b.cc != .naked and cg.mod.stack_protector != 0) try b.setGuard();
         n = 0;
         for (cv.args[0..types.len], types) |*m, pty| if (m.*) |*x| {
             const ty: Type = .fromInterned(pty);
@@ -5032,7 +5039,9 @@ pub const Build = struct {
             .alloc, .ret_ptr => {
                 if (tag == .ret_ptr and b.ret_ptr != none) return b.set(i, &.{b.ret_ptr});
                 const c = data.ty.childType(zcu);
-                try b.set(i, &.{try b.fresh(c.abiSize(zcu), data.ty.ptrAlignment(zcu))});
+                const p = try b.fresh(c.abiSize(zcu), data.ty.ptrAlignment(zcu));
+                b.mark(p, c);
+                try b.set(i, &.{p});
             },
             .not => {
                 const ty = cg.typeOf(data.ty_op.operand);

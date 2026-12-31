@@ -285,7 +285,7 @@ fn write(cg: *CodeGen, cx: *const front.Ctx, func: *const InternPool.Key.Func, c
             .bmi = cg.hasFeature(.bmi),
         },
         .in_align = @intCast(call_info.stack_align.toByteUnits().?),
-        .call_align = b.call_align,
+        .call_align = b.callAlign(),
     };
     front.why = "selection";
     try opt.select.run(&f, &s, conf.feat);

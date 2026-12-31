@@ -301,7 +301,7 @@ fn finish(cx: *const front.Ctx, f: *const ir.Func, p: *arm64.Words, syms: []cons
                 switch (stack_protector.guard(cx.target)) {
                     .thread => |offset| {
                         p.w[r.at] = 0xd53b_d040; // mrs x0, tpidr_el0
-                        p.w[r.at + 1] = 0xf940_0000 | (@as(u32, @divExact(offset, 8)) << 10); // ldr x0, [x0, #offset]
+                        p.w[r.at + 1] = 0xf940_0000 | (@as(u32, @intCast(@divExact(offset, 8))) << 10); // ldr x0, [x0, #offset]
                     },
                     .symbol => |x| {
                         const indirect = cx.target.ofmt != .coff;

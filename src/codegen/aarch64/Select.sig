@@ -9514,7 +9514,7 @@ fn branchCoveragePoint(isel: *Select) !void {
 fn loadStackGuard(isel: *Select) !void {
     switch (stack_protector.guard(isel.target)) {
         .thread => |offset| {
-            try isel.emit(.ldr(.ip1, .{ .unsigned_offset = .{ .base = .ip1, .offset = offset } }));
+            try isel.emit(.ldr(.ip1, .{ .unsigned_offset = .{ .base = .ip1, .offset = @intCast(offset) } }));
             try isel.emit(.mrs(.ip1, .tpidr_el0));
         },
         .symbol => |name| {

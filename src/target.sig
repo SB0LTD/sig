@@ -406,9 +406,12 @@ pub fn supportsStackProtector(target: *const std.Target, backend: std.lang.Compi
             else => false,
         },
         .stage2_riscv64, .stage2_loongarch, .stage2_arm => !lacksOptimizer(target, backend, .panic_fn) and switch (target.os.tag) {
-            // Android has its own place for the value on RISC-V.
-            .linux => !(target.abi.isAndroid() and target.cpu.arch.isRiscv()),
+            .linux => !(target.cpu.arch == .riscv32 and target.abi.isAndroid()),
             .freebsd, .netbsd, .openbsd => true,
+            else => false,
+        },
+        .stage2_powerpc, .stage2_s390x, .stage2_sparc64, .stage2_mips, .stage2_m68k => supportsTailCall(target, backend) and switch (target.os.tag) {
+            .linux, .freebsd, .netbsd, .openbsd => true,
             else => false,
         },
         .stage2_x86 => switch (target.os.tag) {
