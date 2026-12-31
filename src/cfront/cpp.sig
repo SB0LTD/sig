@@ -865,7 +865,7 @@ fn dependencies(job: *Job, x: *const cfront.Flags, source: []const u8, pp: *cons
     try files.append(job.gpa, source);
     for (pp.files.slice()) |*f| {
         const path = pp.symbols.text(f.path);
-        if (!eql(u8, path, "<built-in>") and (!f.system or x.dep.system)) try files.append(job.gpa, path);
+        if (!eql(u8, path, "<built-in>") and (!f.system or x.dep.system or cpp_modules.isOwn(pp, f.src))) try files.append(job.gpa, path);
     }
     for (pp.embedded.slice()) |f| try files.append(job.gpa, pp.symbols.text(f));
     return @import("driver.sig").writeRule(job, x, source, files.items);

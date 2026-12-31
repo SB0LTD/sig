@@ -67,6 +67,19 @@ pub fn option(job: *Job, m: *Flags, arg: []const u8) Error!bool {
     return true;
 }
 
+/// Whether `text` is that of a module of the program: it warns as little as a header of the system, and
+/// is not one for `-MMD`.
+pub fn isOwn(pp: *const cxx.pp.Preprocessor, text: []const u8) bool {
+    const s = pp.modules orelse return false;
+    for (s.units.slice()) |*u| {
+        if (u.kind != .named) continue;
+        const name = pp.symbols.text(u.full);
+        const read = pp.loaded.at(u.file).src orelse continue;
+        if (read.ptr == text.ptr and !eql(u8, name, "std") and !eql(u8, name, "std.compat")) return true;
+    }
+    return false;
+}
+
 /// Whether there is something to write besides the object.
 pub fn writes(m: *const Flags) bool {
     return m.only or m.output != null or m.deps;
@@ -317,6 +330,9 @@ test "a program from module files" {
     // A module file is a source too.
     try p.good(&(common ++ .{ "@/m.pcm", "-S", "-O0", "-o", "@/m.s" }));
     try has(try p.read("m.s"), "_ZGIW1m:");
+    // Whoever makes the program has to know its module files, also without the headers of the system.
+    try p.good(&(common ++ .{ "@/main.cpp", "-c", "-o", "@/main.o", "-fprebuilt-module-path=@", "-MMD", "-MF", "@/main.d" }));
+    try has(try p.read("main.d"), "m-p.pcm");
     // No module files at all.
     try p.good(&(common ++ .{ "@/main.cpp", "-c", "-o", "@/main.o", "-fmodule-file=m=@/m.cppm", "-fmodule-file=m:p=@/m-p.cppm" }));
 
