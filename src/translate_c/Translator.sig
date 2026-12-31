@@ -372,6 +372,9 @@ fn prepopulateGlobalNameTable(t: *Translator) !void {
         }
     }
 
+    for (t.tree.implicit_typedefs.items) |decl| {
+        try t.global_names.put(t.gpa, t.tree.tokSlice(decl.tok(t.tree)), {});
+    }
     for (t.tree.macros.items) |macro| {
         if (!isSelfDefinedMacro(macro)) try t.global_names.put(t.gpa, macro.name, {});
     }

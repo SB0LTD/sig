@@ -70,6 +70,8 @@ pub const Job = struct {
     /// What the user calls the output, where `-o` names a file of the cache: for rules of make.
     named: ?[]const u8 = null,
     messages: std.ArrayList(Message) = .empty,
+    /// Gets the checked program instead of a generator of code: translate-c. Always with zpm's front end.
+    reader: ?@import("cpp.sig").Reader = null,
 
     pub fn fail(job: *Job, comptime fmt: []const u8, args: anytype) error{ OutOfMemory, Failed } {
         try job.messages.append(job.arena, .{ .kind = .@"error", .text = try std.fmt.allocPrint(job.arena, fmt, args) });
@@ -451,6 +453,7 @@ pub fn compile(job: *Job) Error!void {
     if (x.verbose or x.dry) try command.describe(job, &x);
     if (x.dry) return;
     if (x.o.emulated_tls and job.target.ofmt != .elf) return job.fail("-femulated-tls is for ELF files only", .{});
+    if (job.reader != null) return @import("cpp.sig").compile(job, &x);
     if (missing(job.target)) |what| return job.fail("C for this target needs Clang: {s}", .{what});
     const source = x.source orelse return job.fail("no input file", .{});
     // Aro reads no blocks, and no Objective-C.

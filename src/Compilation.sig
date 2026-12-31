@@ -5100,8 +5100,15 @@ pub fn translateC(
         break :blk out_dep_path;
     };
 
+    const by_zpm = comp.translatesByZpm(owner_mod);
+    if (by_zpm) if (try comp.translateByZpm(arena, ext, source_path, translated_path, out_dep_path, owner_mod)) |failure| return .{
+        .digest = undefined,
+        .cache_hit = false,
+        .errors = failure,
+    };
+
     var argv: std.ArrayList([]const u8) = .empty;
-    {
+    if (!by_zpm) {
         const target = &owner_mod.resolved_target.result;
         const sig_lib = try arena.print("--Sig-lib={f}", .{comp.dirs.sig_lib});
         try argv.appendSlice(arena, &.{ "--Sig-integration", sig_lib, "--", "-x", "c" });
@@ -5135,8 +5142,8 @@ pub fn translateC(
         try argv.appendSlice(arena, &.{ source_path, "-o", translated_path });
     }
 
-    var stdout: []u8 = undefined;
-    try @import("main.sig").translateC(gpa, arena, io, argv.items, environ_map, prog_node, comp.thread_limit, &stdout);
+    var stdout: []u8 = &.{};
+    if (!by_zpm) try @import("main.sig").translateC(gpa, arena, io, argv.items, environ_map, prog_node, comp.thread_limit, &stdout);
 
     if (out_dep_path) |dep_file_path| add_deps: {
         var diagnostic: Cache.Manifest.AddDiscoveredDepFileDiagnostic = undefined;
@@ -5199,6 +5206,58 @@ pub fn translateC(
         .cache_hit = false,
         .errors = ErrorBundle.empty,
     };
+}
+
+/// `-fc-front=zpm` or SIG_C_FRONT=zpm: translate-c reads C with zpm's front end, in this process, and
+/// not with Aro.
+fn translatesByZpm(comp: *const Compilation, mod: *const Module) bool {
+    if (!have_cfront) return false;
+    var name: []const u8 = comp.environ_map.get("SIG_C_FRONT") orelse "";
+    for ([_][]const []const u8{ comp.global_cc_argv, mod.cc_argv }) |list| {
+        for (list) |arg| if (mem.cutPrefix(u8, arg, "-fc-front=")) |own| {
+            name = own;
+        };
+    }
+    return mem.eql(u8, name, "zpm");
+}
+
+/// Writes `source_path` in Sig to `translated_path`. The errors of the source, if there are some.
+fn translateByZpm(
+    comp: *Compilation,
+    arena: Allocator,
+    ext: FileExt,
+    source_path: []const u8,
+    translated_path: []const u8,
+    out_dep_path: ?[]const u8,
+    mod: *Module,
+) !?ErrorBundle {
+    if (!have_cfront) unreachable;
+    const cfront = @import("cfront/cfront.sig");
+    const translate_c = @import("translate_c/translate_c.sig");
+    const gpa = comp.gpa;
+    var args: std.ArrayList([]const u8) = .empty;
+    try comp.addCommonCCArgs(arena, &args, ext, out_dep_path, mod, .aro);
+    try args.appendSlice(arena, comp.global_cc_argv);
+    try args.appendSlice(arena, mod.cc_argv);
+    try args.appendSlice(arena, &.{ "-c", source_path, "-o", translated_path });
+    var job: cfront.Job = .{
+        .gpa = gpa,
+        .arena = arena,
+        .io = comp.io,
+        .environ_map = comp.environ_map,
+        .target = &mod.resolved_target.result,
+        .lib_dir = comp.dirs.sig_lib.path orelse "",
+        .language = .c,
+        .args = args.items,
+        .version = .{ @intCast(build_options.semver.major), @intCast(build_options.semver.minor), @intCast(build_options.semver.patch), 0 },
+    };
+    const text = translate_c.translate(&job) catch |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+        error.Failed => return try translate_c.errors(gpa, &job),
+    };
+    defer gpa.free(text);
+    try Io.Dir.cwd().writeFile(comp.io, .{ .sub_path = translated_path, .data = text });
+    return null;
 }
 
 /// Whether functions are copied from one C file to another, or between C and Sig. Not into a library

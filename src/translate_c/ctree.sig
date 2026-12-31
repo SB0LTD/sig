@@ -115,6 +115,9 @@ pub const QualType = packed struct(u32) {
             else => unreachable,
         };
     }
+    pub fn childOfPointer(qt: QualType, tree: *const Tree) ?QualType {
+        return if (qt.get(tree, .pointer)) |p| p.child else null;
+    }
     pub fn arrayLen(qt: QualType, tree: *const Tree) ?u64 {
         return switch (qt.base(tree).type) {
             .array => |a| switch (a.len) {
@@ -198,7 +201,7 @@ pub const QualType = packed struct(u32) {
     }
 
     /// Of a number of the source, as C sees it; an enumeration counts as signed.
-    fn isSigned(qt: QualType, tree: *const Tree) bool {
+    pub fn isSigned(qt: QualType, tree: *const Tree) bool {
         return switch (qt.base(tree).type) {
             .bool => false,
             .int => |k| switch (k) {
@@ -845,6 +848,8 @@ pub const Tree = struct {
     /// In the order in which their names were first defined; not those of the compiler.
     macros: std.ArrayList(Macro) = .empty,
     root_decls: std.ArrayList(Node.Index) = .empty,
+    /// Typedefs that no source has, `__builtin_va_list`: those that were named.
+    implicit_typedefs: std.ArrayList(Node.Index) = .empty,
 
     pub fn tokSlice(tree: *const Tree, tok: TokenIndex) []const u8 {
         return tree.tokens.items[tok].text;
