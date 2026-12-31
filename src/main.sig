@@ -41,8 +41,8 @@ test {
     _ = link.LdScript;
     _ = link.MappedFile;
     _ = @import("listing.sig");
-    _ = @import("resinator/main.sig");
-    _ = @import("resinator/preprocess.sig");
+    if (Compilation.have_cfront) _ = @import("resinator/main.sig");
+    if (Compilation.have_cfront) _ = @import("resinator/preprocess.sig");
     _ = @import("triple.sig");
     _ = @import("codegen/x86_64/length.sig");
     _ = @import("link/Coff/Image.sig");
@@ -407,6 +407,7 @@ fn mainArgs(
         },
         .rc => {
             dev.check(.win32_resource);
+            if (!Compilation.have_cfront) fatal("`sig rc` unavailable: compiler built without zpm's C front end", .{});
             var rc_args = cmd_args;
             var override_lib_dir: ?[]const u8 = EnvVar.SIG_LIB_DIR.get(environ_map);
             if (rc_args.len != 0) if (mem.cutPrefix(u8, rc_args[0], "--Sig-lib=")) |rest| {
