@@ -74,7 +74,7 @@ pub fn plan(arena: Allocator, items: []const Item, options: Options, failure: *F
 
     const offsets = try arena.alloc(u64, items.len);
     const order = try arena.alloc(u32, defined.items.len);
-    return .init(.{
+    return lib.Writer.init(.{
         .format = options.format,
         .thin = options.thin,
         .index = options.index,
