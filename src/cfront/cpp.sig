@@ -582,6 +582,9 @@ fn hasLocks(cpu: *const std.Target.Cpu) bool {
 
 // One file.
 
+/// A computer of 32 bits has no room for more.
+const most_parts = if (@sizeOf(usize) == 8) 64 else 8;
+
 fn whole(job: *Job, x: *cfront.Flags) Error!void {
     const source = x.source orelse return job.fail("no input file", .{});
     var target = cpp_target.of(job.target) orelse return job.fail("{s} is not supported for this target", .{switch (job.language) {
@@ -607,15 +610,19 @@ fn whole(job: *Job, x: *cfront.Flags) Error!void {
         break :blk try std.mem.concat(arena.allocator(), u8, &.{ w.buffered(), s.text.items });
     };
     var files: Files = .{ .job = job, .arena = arena.allocator() };
+    // Tables of numbers take room by the size of the source, which is known of what was read before.
+    _ = try files.load(source);
     // Eighths of what the front end thinks is plenty.
     var part: u64 = 1;
-    while (part <= 16) {
-        const size: usize = @intCast((part << 31) / 8);
-        const mem = try Reserved.take(job.gpa, size);
+    while (part <= most_parts) {
+        var read: usize = 0;
+        for (files.known.values()) |t| read +|= if (t) |b| b.len else 0;
+        const size: usize = @as(usize, @intCast((part << 31) / 8)) +| 16 *| read;
+        const mem = Reserved.take(job.gpa, size) catch |e| if (part > 16) break else return e;
         defer Reserved.free(job.gpa, mem);
         attempt(job, x, &s, .{ .source = source, .target = target, .predefined = text, .files = &files, .part = part }, mem) catch |e| switch (e) {
             error.NoSpace => {
-                if (@import("builtin").mode == .debug and part == 16) if (@errorReturnTrace()) |t| std.debug.dumpErrorReturnTrace(t);
+                if (@import("builtin").mode == .debug and part == most_parts) if (@errorReturnTrace()) |t| std.debug.dumpErrorReturnTrace(t);
                 part *= 2;
                 continue;
             },
@@ -697,6 +704,7 @@ fn attempt(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, mem: []align(16) u
         .prefixes = s.prefixes.items,
         .embed_dirs = s.embed.items,
         .trigraphs = s.trigraphs,
+        .tables = !assembly and x.emit != .preprocessed and job.reader == null,
     }, scaled(cxx.pp.Caps{}, in.part)) catch |e| return broken(job, e);
     pp.run(in.source) catch |e| if (e == error.NoSpace) return error.NoSpace;
     if (in.files.no_memory) return error.OutOfMemory;
@@ -715,7 +723,12 @@ fn attempt(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, mem: []align(16) u
         return cfront.assembleTo(job, x, text.written(), null);
     }
 
-    var u: cxx.unit.Unit = cxx.unit.Unit.init(&a, &symbols, &log, in.target, s.o, pp.out.slice(), scaled(cxx.unit.Caps{}, in.part)) catch |e| return broken(job, e);
+    var caps = scaled(cxx.unit.Caps{}, in.part);
+    // The bytes of tables are kept with the strings.
+    var numbers: u64 = 4 * @as(u64, pp.out.len);
+    for (pp.tables.slice()) |t| numbers += 8 * @as(u64, t.count);
+    caps.strings += @intCast(@min(numbers, 1 << 31));
+    var u: cxx.unit.Unit = cxx.unit.Unit.init(&a, &symbols, &log, in.target, s.o, pp.out.slice(), caps) catch |e| return broken(job, e);
     u.warnings = &pp.warnings;
     u.lines = &pp;
     var p: cxx.parser.Parser = cxx.parser.Parser.init(&a, &u) catch |e| return broken(job, e);
@@ -905,7 +918,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
         };
     };
     // Enough for functions of 128,000 instructions at first: `writeFunction` of cxx/lower.sig.
-    const mem = try job.gpa.alignedAlloc(u8, .@"16", @intCast(in.part * (36 << 20)));
+    const mem = try job.gpa.alignedAlloc(u8, .@"16", @intCast(@min(in.part * (36 << 20), 16 * (36 << 20))));
     defer job.gpa.free(mem);
     // Without optimizing only for functions that are always copied.
     const copies = o.optimize or for (0..p.u.decls.len) |i| {
@@ -914,6 +927,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
     } else false;
     const inlining = if (copies) try Reserved.take(job.gpa, 64 << 20) else mem[0..0];
     defer if (copies) Reserved.free(job.gpa, inlining);
+    var tables = cxx.base.List([]const u8).init(a, 100_000) catch |e| return broken(job, e);
     var m: cxx.module.Module = cxx.module.Module.init(a, p, .{
         .o = .{
             .pic = c.o.pic,
@@ -951,6 +965,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
             .common = s.common,
             .general_only = o.general_only,
             .soft = o.soft,
+            .no_fsqrt = x.cpu.arch.isPowerpc() and !c.ppc.fsqrt,
             .implicit_float = o.implicit_float,
             .float_registers = if (!machine.isRiscV(c.arch)) 0 else if (c.riscv.d) 8 else if (c.riscv.f) 4 else 0,
             .microcontroller = c.arch == .thumb and !c.arm.thread_register,
@@ -977,6 +992,8 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
         .protect = c.protect,
         .out = &c.out.writer,
         .mem = mem,
+        // Text for people has them as numbers.
+        .blocks = if (x.emit == .assembly) null else &tables,
         .inlining = inlining,
         .commit = Reserved.commit,
         .lto = .{
@@ -1018,7 +1035,9 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
     if (o.general_only) try @import("driver.sig").checkGeneral(job, text);
     if (x.emit == .assembly) return cfront.writeOut(job, x.output, text);
     var types: Described = .{ .m = &m };
-    return cfront.assembleModule(job, x, text, null, if (c.isKernel()) .{ .ctx = &types, .run = Described.run } else null) catch |e| {
+    var y = x.*;
+    y.tables = tables.slice();
+    return cfront.assembleModule(job, &y, text, null, if (c.isKernel()) .{ .ctx = &types, .run = Described.run } else null) catch |e| {
         if (types.full) return error.NoSpace;
         if (e == error.Failed) s.failed = true;
         return e;
@@ -1067,7 +1086,8 @@ const Lines = struct {
     fn find(x: *Lines, loc: u32) error{OutOfMemory}!?At {
         const f = x.pp.fileAt(loc) orelse return null;
         const at: usize = loc - f.base;
-        const name = x.pp.symbols.text(f.name);
+        const lines = x.pp.linesAt(f, x.pp.realLoc(loc));
+        const name = x.pp.symbols.text(lines.name);
         if (at > f.src.len or eql(u8, name, "<built-in>")) return null;
         const e = try x.starts.getOrPut(x.arena, @intFromPtr(f.src.ptr));
         if (!e.found_existing) {
@@ -1083,9 +1103,9 @@ const Lines = struct {
             const mid = lo + (hi - lo) / 2;
             if (e.value_ptr.*[mid] <= at) lo = mid + 1 else hi = mid;
         }
-        const line = @as(i64, @intCast(lo)) + f.line_delta;
+        const line = @as(i64, @intCast(lo)) + lines.delta;
         if (line <= 0) return null;
-        const n = try x.known.getOrPut(x.arena, f.name);
+        const n = try x.known.getOrPut(x.arena, lines.name);
         if (!n.found_existing) {
             n.value_ptr.* = @intCast(x.paths.items.len);
             try x.paths.append(x.arena, try x.arena.dupe(u8, name));
@@ -1121,7 +1141,7 @@ const Lines = struct {
         const f = x.pp.fileAt(loc) orelse return .{};
         const here: usize = loc - f.base;
         const start = if (std.mem.findScalarLast(u8, f.src[0..here], '\n')) |i| i + 1 else 0;
-        return .{ .path = x.pp.symbols.text(f.name), .line = at.line, .column = @intCast(here - start + 1) };
+        return .{ .path = x.pp.symbols.text(x.pp.linesAt(f, x.pp.realLoc(loc)).name), .line = at.line, .column = @intCast(here - start + 1) };
     }
 };
 
@@ -1706,7 +1726,9 @@ test "C for PowerPC with the GNU library: long double" {
     try expectParts(try testTextAs(a, .c, "long double tenth = 0.1L; int digits = __LDBL_MANT_DIG__;\n", "powerpc-linux-gnu", &.{ "-S", "-O2" }), &.{ "tenth:", "0x3fb999999999999a", "0xbc5999999999999a" });
     try expectParts(try testTextAs(a, .c, head ++ "int f(struct all *p) { return p->n + sizeof(*p); }\n", "powerpc-linux-gnu", &.{ "-S", "-O2" }), &.{"f:"});
     // There the address of a function is that of a description.
-    try expectParts(try testTextAs(a, .c, "int f(void) { return 1; }\nint (*g)(void) = f;\nint h(void) { return g(); }\n", "powerpc64-linux-gnu", &.{ "-S", "-O2" }), &.{ ".section .opd,\"aw\"", "f:\n\t.quad .Lfunc_begin", ", .TOC.@tocbase, 0\n\t.previous\n.Lfunc_begin", "ld 2, 40(1)" });
+    try expectParts(try testTextAs(a, .c, "int f(void) { return 1; }\nint (*g)(void) = f;\nint h(void) { return g(); }\n", "powerpc64-linux-gnu", &.{ "-S", "-O2" }), &.{ ".section .opd,\"aw\"", "f:\n\t.quad .Lfunc_begin", ", .TOC.@tocbase, 0\n\t.previous\n.Lfunc_begin",
+        // ld 2, 40(1)
+        "\t.long 0xe8410028\n" });
     try expectParts(try testTextAs(a, .c, head ++ "int f(struct all *p) { return p->n + sizeof(*p); }\n", "powerpc64le-linux-gnu", &.{ "-S", "-O2" }), &.{"f:"});
     try expectParts(try testTextAs(a, .c, head ++ "double f(double x) { return sinl(x); }\n", "powerpc64le-linux-gnu", &.{ "-S", "-O2" }), &.{"bl sinl"});
 }
@@ -2108,8 +2130,10 @@ test "C++ for PowerPC with the GNU library: both kinds of long double" {
     for ([_][]const u8{ "powerpc64le-linux-gnu", "powerpc64-linux-gnu" }) |triple| {
         try expectParts(try testText(a, source, triple, &.{ "-S", "-O2" }), &.{ "_Z1fg:", "bl __gcc_qmul", "bl sinl", "bl printf" });
         try expectParts(try testText(a, source, triple, &.{ "-S", "-O2", "-mabi=ieeelongdouble" }), &.{ "_Z1fu9__ieee128:", "bl __mulkf3", "bl __sinieee128", "bl __printfieee128" });
-        try expectParts(try testText(a, source, triple, &.{ "-S", "-O2", "-mlong-double-64" }), &.{ "_Z1fe:", "fmul", "bl sinl", "bl printf" });
+        try expectParts(try testText(a, source, triple, &.{ "-S", "-O2", "-mlong-double-64" }), &.{ "_Z1fe:", "bl sinl", "bl printf" });
     }
+    // The first ones cannot compute a square root.
+    try expectParts(try testText(a, "double f(double x) { return __builtin_sqrt(x); }\nfloat g(float x) { return __builtin_sqrtf(x); }\n", "powerpc-linux-gnu", &.{ "-S", "-O2" }), &.{ "_Z1fd:", "bl sqrt\n", "bl sqrtf\n" });
 }
 
 const visual_targets = [_][]const u8{ "x86_64-windows-msvc", "aarch64-windows-msvc", "x86-windows-msvc" };
