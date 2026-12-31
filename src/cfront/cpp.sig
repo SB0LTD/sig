@@ -392,6 +392,7 @@ fn processor(job: *Job, x: *const cfront.Flags, s: *Setup) Error!void {
         const F = std.Target.powerpc.Feature;
         const Pair = struct { F, []const u8 };
         try s.text.appendSlice(arena, "#define __powerpc 1\n#define __PPC 1\n");
+        if (general_only.needed(job.target)) try s.text.appendSlice(arena, "#define _SOFT_FLOAT 1\n#define _SOFT_DOUBLE 1\n");
         if (cpu.arch != .powerpc) try s.text.print(arena, define, .{"_CALL_LINUX"});
         for ([_]Pair{
             .{ .fsqrt, "_ARCH_PPCSQ" },        .{ .fres, "_ARCH_PPCGR" },
@@ -405,16 +406,18 @@ fn processor(job: *Job, x: *const cfront.Flags, s: *Setup) Error!void {
         const version: u32 = if (cpu.has(.s390x, .minste3)) 13 else if (cpu.has(.s390x, .vx)) 11 else if (cpu.has(.s390x, .te)) 10 else if (cpu.has(.s390x, .distops)) 9 else 8;
         try s.text.print(arena, "#define __ARCH__ {d}\n#define __LONG_DOUBLE_128__ 1\n", .{version});
         if (cpu.has(.s390x, .te)) try s.text.print(arena, define, .{"__HTM__"});
-        if (cpu.has(.s390x, .vx)) try s.text.print(arena, define, .{"__VX__"});
+        if (cpu.has(.s390x, .vx) and !general_only.needed(job.target)) try s.text.print(arena, define, .{"__VX__"});
         for ([_][]const u8{ "1", "2", "4", "8" }) |n| try s.text.print(arena, "#define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_{s} 1\n", .{n});
     } else if (cpu.arch.isSparc()) {
         const wide = cpu.arch == .sparc64;
         try s.text.print(arena, define, .{"__LONG_DOUBLE_128__"});
+        if (general_only.needed(job.target)) try s.text.print(arena, define, .{"_SOFT_FLOAT"});
         if (!wide) try s.text.print(arena, define, .{if (cpu.has(.sparc, .v9)) "__sparc_v9__" else "__sparc_v8__"});
         if (!hasLocks(cpu)) for ([_][]const u8{ "1", "2", "4", "8" }) |n| if (wide or n[0] != '8') try s.text.print(arena, "#define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_{s} 1\n", .{n});
     } else if (cpu.arch == .m68k) {
         const F = std.Target.m68k.Feature;
         const Pair = struct { F, []const u8 };
+        if (general_only.needed(job.target)) try s.text.appendSlice(arena, "#undef __HAVE_68881__\n");
         for ([_]Pair{ .{ .isa_68060, "mc68060" }, .{ .isa_68040, "mc68040" }, .{ .isa_68030, "mc68030" }, .{ .isa_68020, "mc68020" } }) |p| if (cpu.has(.m68k, p[0])) {
             try s.text.print(arena, "#define {s} 1\n#define __{s} 1\n#define __{s}__ 1\n", .{ p[1], p[1], p[1] });
             break;
@@ -1501,7 +1504,7 @@ test "floats of kernels in general registers" {
         \\struct mixed twice(struct mixed x) { x.a += x.a; x.b++; return x; }
         \\double sum(int n, ...) { list ap; double r = 0; __builtin_va_start(ap, n); while (n--) r += __builtin_va_arg(ap, double); __builtin_va_end(ap); return r; }
         \\double call(double x) { struct mixed m = { x, 2 }; m = twice(m); to = from; return sum(3, m.a, x, 2.0) + less(1, (float)x); }
-        \\#ifndef __i386__
+        \\#if !defined __i386__ && !defined __PPC__
         \\long double same(long double x) { return x; }
         \\#endif
         \\void save(void *p) {
@@ -1513,6 +1516,10 @@ test "floats of kernels in general registers" {
         \\  __asm__ volatile("dbar 0" : : "r"(p) : "memory");
         \\#elif defined __mips__
         \\  __asm__ volatile("sync" : : "r"(p) : "memory");
+        \\#elif defined __PPC__ || defined __sparc__ || defined __m68k__
+        \\  __asm__ volatile("nop" : : "r"(p) : "memory");
+        \\#elif defined __s390x__
+        \\  __asm__ volatile("bcr 15, 0" : : "r"(p) : "memory");
         \\#else
         \\  __asm__ volatile("movups %%xmm0, (%0)" : : "r"(p) : "memory");
         \\#endif
@@ -1556,18 +1563,29 @@ test "floats of kernels in general registers" {
         .{ .system = "mipsel-linux-musleabi", .says = "__mips_soft", .own = .nothing },
         .{ .system = "mips64-linux-muslsf", .says = "__mips_soft", .own = .nothing },
         .{ .system = "mips64el-freestanding-sf", .says = "__mips_soft", .own = .nothing },
+        .{ .system = "powerpc-linux-musleabi", .says = "soft_one", .own = .nothing },
+        .{ .system = "powerpc64-linux-muslsf", .says = "soft_one", .own = .nothing },
+        .{ .system = "powerpc64le-linux-muslsf", .says = "soft_one", .own = .nothing },
+        .{ .system = "sparc-freestanding", .says = "soft_one", .own = .nothing },
+        .{ .system = "sparc-freestanding-sf baseline+v9", .says = "soft_one", .own = .nothing },
+        .{ .system = "sparc64-freestanding", .says = "soft_one", .own = .nothing },
+        .{ .system = "s390x-freestanding", .says = "soft_other", .own = .nothing },
+        .{ .system = "m68k-freestanding", .says = "soft_other", .own = .nothing },
     }) |x| for ([_][]const u8{ "-O0", "-O2" }) |level| for ([_]cfront.Language{ .c, .cpp }) |language| {
         errdefer std.debug.print("{s} {s} {t}\n", .{ x.system, level, language });
         const more = "float times(float a, float b) { return a * b; }\nlong long far(float a) { return (long long)a; }\nfloat near(long long a) { return (float)a; }\n" ++
             "#if defined __riscv_float_abi_soft\n#define KIND __riscv_soft\n#elif defined __riscv_float_abi_single\n#define KIND __riscv_single\n" ++
             "#elif defined __loongarch_soft_float\n#define KIND __loongarch_soft\n#elif defined __loongarch_single_float\n#define KIND __loongarch_single\n" ++
-            "#elif defined __mips_soft_float && !defined __mips_hard_float\n#define KIND __mips_soft\n#endif\n" ++
+            "#elif defined __mips_soft_float && !defined __mips_hard_float\n#define KIND __mips_soft\n" ++
+            "#elif defined _SOFT_FLOAT\n#define KIND soft_one\n#elif (defined __s390x__ && !defined __VX__) || (defined __m68k__ && !defined __HAVE_68881__)\n#define KIND soft_other\n#endif\n" ++
             "extern int KIND;\nint KIND = 1;\n";
-        const text = try testTextAs(a, language, source ++ more, x.system, &.{ "-S", level });
+        // There is no way up from a function on M68k.
+        const plain: []const u8 = if (starts(u8, x.system, "m68k")) "-fno-exceptions" else "-O1";
+        const text = try testTextAs(a, language, source ++ more, x.system, &.{ "-S", plain, level });
         try expectParts(text, &.{ "add:", x.says });
         try std.testing.expectEqual(x.own != .both, std.mem.find(u8, text, "__muldf3") != null);
         try std.testing.expectEqual(x.own == .nothing, std.mem.find(u8, text, "__mulsf3") != null);
-        _ = try testTextAs(a, language, source ++ more, x.system, &.{ "-c", level });
+        _ = try testTextAs(a, language, source ++ more, x.system, &.{ "-c", plain, level });
     };
     // Two doubles come back in $2 to $5 there: more than the optimizer has names for.
     const twins =
@@ -1583,6 +1601,24 @@ test "floats of kernels in general registers" {
         _ = try testTextAs(a, .c, twins, triple, &.{ "-c", "-O2" });
     };
     try expectParts(try testTextAs(a, .c, twins, "mips64-linux-muslsf", &.{ "-S", "-O2" }), &.{ "twice:", "__adddf3", "__multf3" });
+    try expectParts(try testTextAs(a, .c, twins, "sparc-freestanding", &.{ "-S", "-O2" }), &.{ "twice:", "__adddf3", "__addsf3", "__multf3" });
+    _ = try testTextAs(a, .c, twins, "sparc-freestanding", &.{ "-c", "-O2" });
+    // Long doubles of 80 bits: functions that take two registers of a struct, or words on the stack.
+    const long =
+        \\long double all(long double a, long double b) { return (a + b) * a / (a - b); }
+        \\int order(long double a, long double b) { return (a < b) + 2 * (a == b) + 4 * !a; }
+        \\long double from(int a, unsigned long long b, float c, double d) { return (long double)a + b + c + d; }
+        \\int small(long double a) { return a; }
+        \\unsigned long long large(long double a) { return a; }
+        \\double shorter(long double a) { return a; }
+        \\_Bool some(long double a) { return a; }
+        \\_Complex long double both(_Complex long double a) { return a * a; }
+        \\
+    ;
+    for ([_][]const u8{ "x86_64-freestanding", "x86-freestanding" }) |triple| for ([_][]const u8{ "-O0", "-O2" }) |level| {
+        try expectParts(try testTextAs(a, .c, long, triple, &.{ "-S", level }), &.{ "__addxf3", "__mulxf3", "__divxf3", "__ltxf2", "__floatsixf", "__floatundixf", "__extendsfxf2", "__extenddfxf2", "__fixxfsi", "__fixunsxfdi", "__truncxfdf2" });
+        _ = try testTextAs(a, .c, long, triple, &.{ "-c", level });
+    };
     // Without multiplications either, and those of 64 bits from halves.
     const product = "long times(long a, long b) { return a * b; } unsigned part(unsigned a, unsigned b) { return a / b % 10; } long long far(long long a, long long b) { return a * b; }\n";
     try expectParts(try testTextAs(a, .c, product, "riscv32-freestanding rv32i", &.{ "-S", "-O2" }), &.{ "__mulsi3", "__udivsi3", "__muldi3" });

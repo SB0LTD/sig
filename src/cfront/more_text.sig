@@ -579,6 +579,8 @@ pub fn write(l: *Function, s: *ir.Scratch) Error!void {
             const x = m.ppc;
             const conf: Ppc.cpu.Config = .{
                 .ppc32 = !m.arch.is64(),
+                .f = !m.o.soft,
+                .saved_sse = if (m.o.soft) 0 else machine.saved(m.arch).sse,
                 .fsqrt = x.fsqrt,
                 .fprnd = x.fprnd,
                 .fpcvt = x.fpcvt,

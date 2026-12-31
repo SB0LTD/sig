@@ -138,6 +138,44 @@ pub fn run(l: anytype) Error!void {
             .ret = Loc.gp(2),
             .gp_clobber = machine.clobbers(m.arch, m.abi).gp,
         },
+        .powerpc => .{
+            .args = .{ Loc.gp(3), Loc.gp(4), Loc.gp(5) },
+            .ret = Loc.gp(3),
+            .gp_clobber = machine.clobbers(m.arch, m.abi).gp,
+            .pairs = .{ Loc.gp(3), Loc.gp(4), Loc.gp(5), Loc.gp(6), Loc.gp(7), Loc.gp(8) },
+            .even = true,
+        },
+        .powerpc64, .powerpc64le => .{
+            .args = .{ Loc.gp(3), Loc.gp(4), Loc.gp(5) },
+            .ret = Loc.gp(3),
+            .gp_clobber = machine.clobbers(m.arch, m.abi).gp,
+            .extend = true,
+        },
+        // As this function names them, before its window opens.
+        .sparc => .{
+            .args = .{ Loc.gp(8), Loc.gp(9), Loc.gp(10) },
+            .ret = Loc.gp(8),
+            .gp_clobber = machine.clobbers(m.arch, m.abi).gp,
+            .pairs = .{ Loc.gp(8), Loc.gp(9), Loc.gp(10), Loc.gp(11), Loc.gp(12), Loc.gp(13) },
+        },
+        .sparc64 => .{
+            .args = .{ Loc.gp(8), Loc.gp(9), Loc.gp(10) },
+            .ret = Loc.gp(8),
+            .gp_clobber = machine.clobbers(m.arch, m.abi).gp,
+            .extend = true,
+        },
+        .s390x => .{
+            .args = .{ Loc.gp(2), Loc.gp(3), Loc.gp(4) },
+            .ret = Loc.gp(2),
+            .gp_clobber = machine.clobbers(m.arch, m.abi).gp,
+            .extend = true,
+        },
+        .m68k => .{
+            .args = @splat(opt.ir.none),
+            .ret = Loc.gp(0),
+            .gp_clobber = machine.clobbers(m.arch, m.abi).gp,
+            .stack = true,
+        },
         else => return error.Unsupported,
     };
     opt.softfloat.run(f, conv, Library{ .m = m }) catch |e| {

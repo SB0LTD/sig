@@ -742,6 +742,7 @@ pub fn write(l: *Function, s: *ir.Scratch) Error!void {
         .landing = m.o.branches.landing,
         .twice = l.volatile_locals,
     };
+    if (conf.dynamic) try opt.overalign.run(f, conf.in_align);
     try opt.select.run(f, s, conf.feat);
     var r = try opt.regalloc.run(f, s, conf.regs);
     r.used_gp |= l.touched_gp & saved_gp;

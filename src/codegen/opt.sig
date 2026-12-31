@@ -1237,6 +1237,11 @@ pub const Build = struct {
         const n = ty.floatBits(b.cg.target);
         return (n != 32 and n != 64) or !b.cg.can.float or (n == 64 and !b.cg.can.double);
     }
+    /// An integer that takes 64 bits on its way to a float or from one, and the registers for floats
+    /// of this processor have only 32. (RISC-V does it in one step all the same.)
+    fn farInt(b: *Build, n: Num) bool {
+        return b.cg.arch == .loongarch64 and !b.cg.can.double and (n.bits > 32 or (n.bits == 32 and !n.signed));
+    }
     /// An integer of more than 128 bits: in memory, and the library computes with it.
     fn big(b: *Build, ty: Type) bool {
         const zcu = b.cg.pt.zcu;
@@ -6319,7 +6324,7 @@ pub const Build = struct {
                 const from = cg.typeOf(data.ty_op.operand);
                 if (!from.isRuntimeFloat()) return no("vector conversion");
                 if (!to.hasRuntimeBits(zcu)) return b.set(i, &.{});
-                if (b.oddFloat(from) or b.wide(to) or b.big(to)) return b.set(i, try b.libInt(to, from, try b.get(data.ty_op.operand)));
+                if (b.oddFloat(from) or b.wide(to) or b.big(to) or b.farInt(b.num(to))) return b.set(i, try b.libInt(to, from, try b.get(data.ty_op.operand)));
                 const t = try b.one(to);
                 const ft = try b.one(from);
                 const n = b.num(to);
@@ -6345,7 +6350,7 @@ pub const Build = struct {
                     for (r[0..fl.n], fl.ty[0..fl.n]) |*v, t| v.* = try b.con(t, 0);
                     return b.set(i, r[0..fl.n]);
                 }
-                if (b.oddFloat(to) or b.wide(from) or b.big(from)) return b.set(i, try b.libFloat(to, from, try b.get(data.ty_op.operand)));
+                if (b.oddFloat(to) or b.wide(from) or b.big(from) or b.farInt(b.num(from))) return b.set(i, try b.libFloat(to, from, try b.get(data.ty_op.operand)));
                 const t = try b.one(to);
                 const ft = try b.one(from);
                 const n = b.num(from);

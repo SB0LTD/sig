@@ -337,3 +337,44 @@ test "values of 64 bits, in two registers of 32 (MIPS)" {
     );
     try expectEqual(@as(u32, if (builtin.target.cpu.arch == .mips) 0x1122_3344 else 0x5566_7788), first);
 }
+
+test "next to arithmetic of floats" {
+    // Without registers for floats (`-Dtarget=aarch64-linux-muslsf`) both have to go through the optimizer.
+    if (builtin.target.cpu.arch != .aarch64 or builtin.target.abi.float() != .soft) return error.SkipZigTest;
+    if (builtin.sig_backend == .stage2_c) return error.SkipZigTest;
+
+    const S = struct {
+        var place: u64 = 9;
+
+        noinline fn mix(x: f64, y: u32) f64 {
+            var low: u32 = 0;
+            var high: u64 = 0;
+            const sum = asm volatile (
+                \\  cbz %[y], 1f
+                \\  mov %[low], #3
+                \\1:
+                \\  add %[sum], %[y], #5
+                \\  mov %[high], #0x10000
+                \\  add %[high], %[high], %[k]
+                : [sum] "=r" (-> u32),
+                  [low] "+r" (low),
+                  [high] "=r" (high),
+                : [y] "r" (y),
+                  [k] "i" (@as(u16, 40)),
+                : .{ .x0 = true, .x19 = true, .nzcv = true });
+            return x * @as(f64, @floatFromInt(sum)) + @as(f64, @floatFromInt(low)) + @as(f64, @floatFromInt(high));
+        }
+        noinline fn place_and(x: f32) f32 {
+            const at = asm (
+                \\  adrp %[at], %[place]
+                \\  add %[at], %[at], :lo12:%[place]
+                : [at] "=r" (-> *u64),
+                : [place] "S" (&place),
+            );
+            return x + @as(f32, @floatFromInt(at.*));
+        }
+    };
+    try expectEqual(@as(f64, 2.5 * 7 + 3 + 0x10028), S.mix(2.5, 2));
+    try expectEqual(@as(f64, 2.5 * 5 + 0 + 0x10028), S.mix(2.5, 0));
+    if (builtin.target.ofmt == .elf) try expectEqual(@as(f32, 10.5), S.place_and(1.5));
+}

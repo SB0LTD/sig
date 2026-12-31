@@ -143,7 +143,8 @@ pub const Code = struct {
 
 fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air: Air, liveness: Air.Liveness) front.Ctx {
     const target = &mod.resolved_target.result;
-    const float = hasFloat(target);
+    // Those of 32 bits may be all the processor computes with; the library does the others then.
+    const float = target.cpu.has(.loongarch, .f);
     return .{
         .gpa = pt.zcu.gpa,
         .pt = pt,
@@ -153,8 +154,8 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
         .target = target,
         .fn_type = .fromInterned(func_ty),
         // Counting ones takes a few more instructions than the others.
-        .can = .{ .vec = false, .round = float, .fma = float, .sqrt = float, .float = float, .clz = true, .ctz = true, .popcnt = true },
-        .arch = .{ .loongarch64 = .{ .hard = target.abi.float() != .soft } },
+        .can = .{ .vec = false, .round = float, .fma = float, .sqrt = float, .float = float, .double = hasDouble(target), .clz = true, .ctz = true, .popcnt = true },
+        .arch = .{ .loongarch64 = .{ .float = floatOf(target) } },
         .registers = &registers,
         .va_list = .{ .kind = .pointer },
         // As zpm wants it: the return address, which the epilogue reads again.
@@ -162,16 +163,22 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
         .trace = .{ .loc = ir.Loc.gp(s8) },
     };
 }
-fn hasFloat(target: *const std.Target) bool {
+fn hasDouble(target: *const std.Target) bool {
     return target.cpu.has(.loongarch, .f) and target.cpu.has(.loongarch, .d);
+}
+/// Bytes of the largest float that has a register as an argument.
+fn floatOf(target: *const std.Target) u8 {
+    return switch (target.abi.float()) {
+        .soft => 0,
+        .hard32 => 4,
+        .hard64 => 8,
+    };
 }
 /// What no function can be made without, or null.
 fn missing(mod: *const Module) ?[]const u8 {
     const target = &mod.resolved_target.result;
-    // Where none is passed in registers for them the library computes with all.
-    if (target.abi.float() != .soft and target.cpu.has(.loongarch, .f) and !target.cpu.has(.loongarch, .d)) return "processors with floats of 32 bits only";
-    if (target.abi.float() == .hard64 and !hasFloat(target)) return "the lp64d convention without floats";
-    if (target.abi.float() == .hard32) return "the lp64f convention";
+    if (target.abi.float() == .hard64 and !hasDouble(target)) return "the lp64d convention without floats of 64 bits";
+    if (target.abi.float() == .hard32 and !target.cpu.has(.loongarch, .f)) return "the lp64f convention without floats";
     return switch (mod.code_model) {
         .large, .extreme => "the extreme code model",
         else => null,
@@ -202,10 +209,10 @@ pub fn summarize(pt: Zcu.PerThread, func_index: InternPool.Index, air: Air, live
     return job.run(&cx);
 }
 
-/// The calling conventions lp64s and lp64d of the psABI. The compiler's own convention is the same.
+/// The calling conventions lp64s, lp64f and lp64d of the psABI. The compiler's own convention is the same.
 pub const Abi = struct {
-    /// Floats travel in registers of their own.
-    hard: bool,
+    /// Floats of up to so many bytes travel in registers of their own.
+    float: u8,
 
     const State = struct {
         gp: u8 = 0,
@@ -219,8 +226,8 @@ pub const Abi = struct {
         size: [2]u32 = undefined,
         float: [2]bool = undefined,
 
-        fn add(x: *Parts, off: u64, size: u64, float: bool) bool {
-            if (x.n == 2 or size > 8) return false;
+        fn add(x: *Parts, off: u64, size: u64, most: u8, float: bool) bool {
+            if (x.n == 2 or size > most) return false;
             x.off[x.n] = @intCast(off);
             x.size[x.n] = @intCast(size);
             x.float[x.n] = float;
@@ -273,7 +280,7 @@ pub const Abi = struct {
             return r;
         }
         var p: Parts = .{};
-        if (x.hard and named and x.parts(b, ty, 0, &p) and p.n != 0 and (p.float[0] or (p.n == 2 and p.float[1]))) regs: {
+        if (x.float != 0 and named and x.parts(b, ty, 0, &p) and p.n != 0 and (p.float[0] or (p.n == 2 and p.float[1]))) regs: {
             var floats: u8 = 0;
             for (p.float[0..p.n]) |f| floats += @intFromBool(f);
             const ints = @as(u8, @intCast(p.n)) - floats;
@@ -334,14 +341,14 @@ pub const Abi = struct {
         const size = b.tySize(ty);
         switch (ty.zigTypeTag(zcu)) {
             .float => return switch (ty.floatBits(b.cg.target)) {
-                16, 32, 64 => out.add(off, size, true),
+                16, 32, 64 => out.add(off, size, x.float, true),
                 else => false,
             },
-            .bool, .int, .@"enum", .error_set => return out.add(off, size, false),
-            .pointer => return !ty.isSlice(zcu) and out.add(off, size, false),
+            .bool, .int, .@"enum", .error_set => return out.add(off, size, 8, false),
+            .pointer => return !ty.isSlice(zcu) and out.add(off, size, 8, false),
             .optional => return ty.optionalReprIsPayload(zcu) and x.parts(b, ty.optionalChild(zcu), off, out),
             .@"struct" => {
-                if (ty.containerLayout(zcu) == .@"bitpack") return out.add(off, size, false);
+                if (ty.containerLayout(zcu) == .@"bitpack") return out.add(off, size, 8, false);
                 for (0..ty.structFieldCount(zcu)) |i| {
                     if (ty.structFieldIsComptime(i, zcu)) continue;
                     if (!x.parts(b, ty.fieldType(i, zcu), off + ty.structFieldOffset(i, zcu), out)) return false;
@@ -361,8 +368,9 @@ pub const Abi = struct {
     }
 
     pub fn clobbers(x: Abi) front.Clobbers {
-        // ra, a0-a7, t0-t8; fa0-fa7, ft0-ft15. Without a convention for them no float is kept.
-        return .{ .gp = 0x001f_fff2, .sse = if (x.hard) 0x00ff_ffff else 0xffff_ffff };
+        // ra, a0-a7, t0-t8; fa0-fa7, ft0-ft15. Of the others lp64f only keeps the lower half, and lp64s
+        // nothing.
+        return .{ .gp = 0x001f_fff2, .sse = if (x.float == 8) 0x00ff_ffff else 0xffff_ffff };
     }
 };
 
@@ -473,7 +481,7 @@ const Job = struct {
         for (0..cx.mod.patchable_function_entry) |_| try sink.inst(.{ .op = .andi });
         const cc = cx.fn_type.fnCallingConvention(zcu);
         try loong.generate(&f, &s, .{
-            .saved_sse = if (cx.arch.loongarch64.hard) 0xff00_0000 else 0,
+            .saved_sse = if (cx.arch.loongarch64.float != 0) 0xff00_0000 else 0,
             .f = cpu.has(.loongarch, .f),
             .d = cpu.has(.loongarch, .d),
             .in_order = cpu.has(.loongarch, .ld_seq_sa),

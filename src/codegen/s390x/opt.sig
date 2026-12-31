@@ -38,8 +38,14 @@ const sp = as.sp;
 /// Keeps the address of the error return trace between functions.
 const kept = 13;
 
+/// Floats have registers.
+fn hasFloats(target: *const std.Target) bool {
+    return target.abi.float() != .soft;
+}
+
 fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air: Air, liveness: Air.Liveness) front.Ctx {
     const target = &mod.resolved_target.result;
+    const float = hasFloats(target);
     return .{
         .gpa = pt.zcu.gpa,
         .pt = pt,
@@ -50,14 +56,17 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
         .fn_type = .fromInterned(func_ty),
         .can = .{
             .vec = false,
-            .round = true,
-            .fma = true,
+            .round = float,
+            .fma = float,
+            .sqrt = float,
+            .float = float,
+            .double = float,
             .clz = true,
             .ctz = true,
             .popcnt = target.cpu.has(.s390x, .minste3),
         },
-        .arch = .{ .s390x = .{} },
-        .registers = &registers,
+        .arch = .{ .s390x = .{ .float = float } },
+        .registers = if (float) &registers else &soft_registers,
         .va_list = .{ .kind = .s390x },
         // As zpm wants it: r14, which the way out reads again.
         .tail = ir.Loc.gp(lr),
@@ -67,7 +76,6 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
 /// What no function can be made without, or null.
 fn missing(mod: *const Module) ?[]const u8 {
     const target = &mod.resolved_target.result;
-    if (target.abi.float() == .soft) return "software floating point";
     if (target.ofmt != .elf) return "this object format";
     return switch (mod.code_model) {
         .default, .small, .medium => null,
@@ -101,6 +109,9 @@ pub fn summarize(pt: Zcu.PerThread, func_index: InternPool.Index, air: Air, live
 /// The convention of the ELF ABI. The compiler's own one is the same for what fits a register;
 /// larger values travel in registers there while r2 to r5 last, and come back in r2 and r3.
 pub const Abi = struct {
+    /// Floats have registers. Without them they are numbers of the same size.
+    float: bool,
+
     const State = struct {
         gp: u8 = 0,
         fp: u8 = 0,
@@ -128,7 +139,7 @@ pub const Abi = struct {
         }
     };
 
-    pub fn convention(_: Abi, b: *front.Build, info: InternPool.Key.FuncType, more: []const Type, out: *front.Conv) Error!void {
+    pub fn convention(x: Abi, b: *front.Build, info: InternPool.Key.FuncType, more: []const Type, out: *front.Conv) Error!void {
         const zcu = b.cg.pt.zcu;
         const c = info.cc != .auto;
         var s: State = .{ .most = if (c) 5 else 4 };
@@ -150,7 +161,7 @@ pub const Abi = struct {
             .stack = area,
             .named = s.stack,
             .gp = .{ .regs = &.{ 2, 3, 4, 5, 6 }, .used = s.gp },
-            .sse = .{ .regs = &.{ 0, 2, 4, 6 }, .used = s.fp },
+            .sse = if (x.float) .{ .regs = &.{ 0, 2, 4, 6 }, .used = s.fp } else .{},
             .home = .prologue,
         };
         for (more, out.args[types.len..][0..more.len]) |ty, *o| {
@@ -178,13 +189,13 @@ pub const Abi = struct {
         const size = b.tySize(ty);
         if (c) {
             if (ty.zigTypeTag(zcu) == .vector) return no("a vector in a function of the C convention");
-            if (floatOf(b, ty)) |bits| {
+            if (b.cg.can.float) if (floatOf(b, ty)) |bits| {
                 if (bits <= 64) {
                     // An f16 is in the upper half of an f32: `Build.boxed`.
                     try r.pieces.add(s.float(), 0, if (bits <= 32) .f32 else .f64);
                     return r;
                 }
-            }
+            };
             switch (size) {
                 1, 2, 4, 8 => {
                     // As one integer, whatever is in it: the last byte is the lowest.
@@ -251,9 +262,9 @@ pub const Abi = struct {
         }
     }
 
-    pub fn clobbers(_: Abi) front.Clobbers {
+    pub fn clobbers(x: Abi) front.Clobbers {
         // r0 to r5, r14; f0 to f7.
-        return .{ .gp = 0x403f, .sse = 0x00ff };
+        return .{ .gp = 0x403f, .sse = if (x.float) 0x00ff else 0 };
     }
 };
 
@@ -268,6 +279,11 @@ pub fn nameRegs(in: *[1]u32) [2]u32 {
     return .{ ir.Loc.gp(a0), ir.Loc.gp(a0 + 1) };
 }
 
+const soft_registers: front.AsmRegisters = without: {
+    var r = registers;
+    r.sse = &.{};
+    break :without r;
+};
 const registers: front.AsmRegisters = .{
     .find = &find,
     // Never r0, which is no register in an address.
@@ -389,6 +405,7 @@ const Job = struct {
             .miscellaneous_extensions_3 = cpu.has(.s390x, .minste3),
             .frame = cc != .naked and !cx.mod.omit_frame_pointer,
             .varargs = zcu.typeToFunc(cx.fn_type).?.is_var_args,
+            .floats = cx.can.float,
             .naked = cc == .naked,
             .probe = cx.mod.stack_check,
         }, &sink);

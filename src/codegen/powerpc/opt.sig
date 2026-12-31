@@ -103,7 +103,7 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
             .popcnt = true,
         },
         .arch = .{ .ppc = .{ .long = long, .float = conf.f, .elfv1 = conf.elfv1 } },
-        .registers = &registers,
+        .registers = if (conf.f) &registers else &soft_registers,
         .va_list = if (long) .{ .kind = .pointer } else .{ .kind = .powerpc, .max_align = 8 },
         // As zpm wants it. A jump cannot give the caller its table of contents back: only where
         // there is no other one.
@@ -116,7 +116,6 @@ fn missing(mod: *const Module) ?[]const u8 {
     const target = &mod.resolved_target.result;
     if (target.ofmt != .elf) return "this object format";
     if (is64(target)) {
-        if (!hasFloats(target)) return "software floating point with 64 bits";
         if (target.cCallingConvention() == null) return "this system";
     }
     return switch (mod.code_model) {
@@ -234,6 +233,7 @@ pub const Abi = struct {
         if (isAggregate(b, ty)) {
             if (x.elfv1) return true;
             var h: Same = .{};
+            if (!x.float) return size > 16;
             // Up to eight equal floats come back in as many registers.
             if (h.of(b, ty, 0) and h.n != 0 and h.n <= 8) return false;
         }
@@ -308,12 +308,12 @@ pub const Abi = struct {
     fn elfv2(x: Abi, b: *front.Build, ty: Type, s: *State, named: bool) Error!front.Passed {
         const size = b.tySize(ty);
         const float = ty.isRuntimeFloat();
-        // Of a float's bits nothing is extended.
-        var r: front.Passed = .{ .extend = !float };
+        // Of a float's bits nothing is extended, unless it travels as a number does.
+        var r: front.Passed = .{ .extend = !float or !x.float };
         // An integer of 128 bits may begin at any word.
         if (isAggregate(b, ty) and b.tyAlign(ty).compare(.gte, .@"16")) s.gp = std.mem.alignForward(u32, s.gp, 2);
         var h: Same = .{};
-        if (named and h.of(b, ty, 0) and h.n != 0 and h.n <= @as(u32, if (x.elfv1) 1 else 8)) {
+        if (named and x.float and h.of(b, ty, 0) and h.n != 0 and h.n <= @as(u32, if (x.elfv1) 1 else 8)) {
             if (s.fp + h.n <= 13) {
                 for (0..h.n) |k| {
                     s.fp += 1;
@@ -489,6 +489,11 @@ fn halvesOf(b: *front.Build, abi: Abi) Error!ir.Halves {
     };
 }
 
+const soft_registers: front.AsmRegisters = without: {
+    var r = registers;
+    r.sse = &.{};
+    break :without r;
+};
 const registers: front.AsmRegisters = .{
     .find = &find,
     // Never r0, which is no register in an address.
