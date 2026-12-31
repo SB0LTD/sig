@@ -475,6 +475,8 @@ fn speaks(cg: *const Ctx, cc: std.lang.CallingConvention.Tag) bool {
 /// generates code: what is inlined does not depend on which thread was faster.
 pub const Inliner = struct {
     waiting: std.ArrayList(Waiting) = .empty,
+    /// How often each function is called.
+    calls: std.AutoHashMapUnmanaged(InternPool.Nav.Index, u32) = .empty,
     bodies: std.AutoHashMapUnmanaged(InternPool.Nav.Index, *const Kept) = .empty,
     lock: std.Io.Mutex = .init,
     /// `-flto`: C's functions, and those of this program that C can name.
@@ -508,6 +510,7 @@ pub const Inliner = struct {
     pub fn deinit(in: *Inliner, gpa: std.mem.Allocator) void {
         for (in.waiting.items) |*w| w.air.deinit(gpa);
         in.waiting.deinit(gpa);
+        in.calls.deinit(gpa);
         var it = in.bodies.valueIterator();
         while (it.next()) |k| free(gpa, k.*);
         in.bodies.deinit(gpa);
@@ -526,6 +529,27 @@ pub const Inliner = struct {
         gpa.destroy(k);
     }
 
+    /// Before `summarize`: a function with one call may be larger than others and still be copied.
+    /// Where its address is taken it is made for itself too, which costs only space.
+    pub fn countCalls(in: *Inliner, zcu: *Zcu) std.mem.Allocator.Error!void {
+        const ip = &zcu.intern_pool;
+        in.calls.clearRetainingCapacity();
+        for (in.waiting.items) |*w| for (w.air.instructions.items(.tag), 0..) |tag, n| {
+            if (tag != .call and tag != .call_never_tail) continue;
+            const known = w.air.unwrapCall(@fromBackingInt(@intCast(n))).callee.toInterned() orelse continue;
+            const nav = switch (ip.indexToKey(known)) {
+                .func => |x| x.owner_nav,
+                .ptr => |p| if (p.byte_offset == 0 and p.base_addr == .nav) p.base_addr.nav else continue,
+                else => continue,
+            };
+            const e = try in.calls.getOrPutValue(zcu.gpa, nav, 0);
+            e.value_ptr.* += 1;
+        };
+    }
+    fn isOnce(in: *const Inliner, nav: InternPool.Nav.Index) bool {
+        return in.calls.get(nav) == 1 and !in.exports.contains(nav);
+    }
+
     /// Keeps the function when it is one that callers may want. Runs on any thread.
     pub fn summarize(in: *Inliner, pt: Zcu.PerThread, func_index: InternPool.Index, whole: *const Air) std.mem.Allocator.Error!void {
         const zcu = pt.zcu;
@@ -533,7 +557,7 @@ pub const Inliner = struct {
         const ip = &zcu.intern_pool;
         const func = zcu.funcInfo(func_index);
         const mod = zcu.navFileScope(func.owner_nav).mod.?;
-        if (whole.instructions.len > 600 or !usable(mod)) return;
+        if (whole.instructions.len > @as(usize, if (in.isOnce(func.owner_nav)) 2400 else 600) or !usable(mod)) return;
         const fn_type: Type = .fromInterned(func.ty);
         const info = zcu.typeToFunc(fn_type).?;
         // Of functions with a convention of C only C wants copies.
@@ -583,7 +607,8 @@ pub const Inliner = struct {
         const b = try start(&named, &s, &f, insts);
         // The caller announces the accesses of the copy.
         f.threads = null;
-        if (f.n > 1200) return;
+        const once = in.isOnce(info.owner_nav);
+        if (f.n > @as(u32, if (once) 4800 else 1200)) return;
         // Its operands are part of this function's AIR.
         for (b.syms[0..b.nsym]) |x| if (x == .assembly) return no("inline assembly");
         const k = try gpa.create(Kept);
@@ -612,7 +637,7 @@ pub const Inliner = struct {
                 else => cost += 1,
             };
         }
-        if (cost > 120) return no("large");
+        if (cost > @as(u32, if (once) opt.whole.max_once else opt.whole.max_cost)) return no("large");
         k.* = .{ .body = .{
             .insts = i,
             .blocks = bl,
@@ -689,6 +714,12 @@ pub const Inliner = struct {
                 };
                 most = @min(most, 110);
             }
+            if (c.depth == 0 and !is_self and !rare[i.block]) switch (b.syms[i.aux]) {
+                .nav => |x| if (in.isOnce(x) and opt.whole.frameOf(k.body) <= opt.whole.max_frame) {
+                    most = opt.whole.max_once;
+                },
+                else => {},
+            };
             const again = c.again + @intFromBool(is_self);
             if (again > 2 or c.depth > 8) continue;
             if (is_self and k.cost > 25) continue;

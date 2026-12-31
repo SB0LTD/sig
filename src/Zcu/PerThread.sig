@@ -390,6 +390,7 @@ fn generateWaiting(pt: Zcu.PerThread) (Allocator.Error || Io.Cancelable)!void {
             try lto.take(in, pt, x.c);
         }
         defer if (comp.lto_parts) |*x| x.sig_ready.set(io);
+        try in.countCalls(zcu);
         var next: std.atomic.Value(usize) = .init(0);
         var group: Io.Group = .init;
         defer group.cancel(io);

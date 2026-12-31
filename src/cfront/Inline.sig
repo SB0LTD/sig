@@ -28,6 +28,9 @@ changed: []const Blob = &.{},
 later: bool = false,
 /// What symbols stand for.
 globals: std.AutoHashMapUnmanaged(u32, *Module.Global) = .empty,
+/// How often the file names its static functions, but for their declarations.
+uses: std.StringHashMapUnmanaged(u32) = .empty,
+counted: bool = false,
 
 const Blob = struct { sym: u32, text: []const u8 };
 pub const Fn = struct {
@@ -43,6 +46,7 @@ pub fn deinit(x: *Inline, gpa: std.mem.Allocator) void {
     gpa.free(x.mem);
     x.same.deinit(gpa);
     x.globals.deinit(gpa);
+    x.uses.deinit(gpa);
 }
 
 /// At least `size` bytes for a function that is only looked at.
@@ -65,6 +69,30 @@ pub fn isEligible(m: *const Module, g: *const Module.Global) bool {
     return m.format != .elf or machine.isWasm(m.arch) or !m.o.pic or m.o.pie or (g.visibility orelse m.o.visibility) != .default;
 }
 
+/// Whether one copy is all that is needed of `g`. It only says how large the copy may be, so a name
+/// that means something else somewhere does no harm.
+fn isOnce(m: *Module, g: *const Module.Global) Error!bool {
+    if (!g.static or g.used or g.constructor != null or g.destructor != null) return false;
+    const x = &m.inl;
+    const ids = m.tree.tokens.items(.id);
+    if (!x.counted) {
+        x.counted = true;
+        for (m.globals.values()) |y| if (y.static and y.kind == .function and y.def != null) try x.uses.put(m.gpa, y.name, 0);
+        var depth: u32 = 0;
+        for (ids, 0..) |id, t| switch (id) {
+            .l_brace => depth += 1,
+            .r_brace => depth -|= 1,
+            .identifier, .extended_identifier => {
+                // Outside of braces a name in front of a parenthesis is declared there.
+                if (depth == 0 and t + 1 < ids.len and ids[t + 1] == .l_paren) continue;
+                if (x.uses.getPtr(m.tree.tokSlice(@intCast(t)))) |n| n.* += 1;
+            },
+            else => {},
+        };
+    }
+    return x.uses.get(g.name) == 1;
+}
+
 /// Lowers `g` once, only to see whether its callers want a copy.
 pub fn look(m: *Module, g: *Module.Global) Error!void {
     if (g.looked_at) return;
@@ -72,7 +100,7 @@ pub fn look(m: *Module, g: *Module.Global) Error!void {
     if (!isEligible(m, g)) return;
     const body = m.bodyTokens(g.def.?);
     const tokens = body[1] - body[0];
-    if (tokens > @as(u32, if (g.always_inline) 20_000 else 2500)) return;
+    if (tokens > @as(u32, if (g.always_inline) 20_000 else if (try isOnce(m, g)) 8000 else 2500)) return;
     const why = m.why;
     defer m.why = why;
     const insts = @max(4000, tokens * 8);
@@ -90,7 +118,8 @@ pub fn keep(l: *Lower, g: *Module.Global, s: *ir.Scratch) Error!void {
     const f = l.f;
     if (l.dynamic or l.va.on or l.volatile_locals or l.pads != null) return;
     const wish: whole.Wish = if (g.always_inline) .always else if (g.any_inline) .hinted else .plain;
-    if (f.n > @as(u32, if (wish == .always) whole.max_always else whole.max_insts)) return;
+    const once = try isOnce(m, g);
+    if (f.n > @as(u32, if (wish == .always) whole.max_always else if (once) 4 * whole.max_insts else whole.max_insts)) return;
     var blobs: std.ArrayList(Blob) = .empty;
     for (f.insts[0..f.n]) |*i| {
         // It asks about its own call.
@@ -108,6 +137,7 @@ pub fn keep(l: *Lower, g: *Module.Global, s: *ir.Scratch) Error!void {
             .cost = 0,
             .id = numberOf(m, g),
             .wish = wish,
+            .once = once,
             .gp = l.touched_gp,
             .sse = l.touched_sse,
         },
@@ -121,7 +151,8 @@ pub fn keep(l: *Lower, g: *Module.Global, s: *ir.Scratch) Error!void {
     if (wish != .always) {
         try opt.optimize(f, s, .{});
         k.kept.cost = whole.cost(f);
-        if (k.kept.cost > whole.max_cost) return;
+        g.never_returns = whole.neverReturns(f);
+        if (k.kept.cost > @as(u32, if (once) whole.max_once else whole.max_cost)) return;
     }
     k.kept.body = .{ .insts = insts, .blocks = blocks, .extra = extra, .slots = slots };
     g.kept = k;
@@ -170,6 +201,9 @@ pub const Host = struct {
         const k = (if (g) |x| x.kept else null) orelse (if (h.only_local) null else try Lto.find(m, sym, g)) orelse return null;
         if (!m.o.inlining and k.kept.wish != .always) return null;
         return &k.kept;
+    }
+    pub fn isEnd(h: *Host, sym: u32) bool {
+        return if (h.m.inl.globals.get(sym)) |g| g.never_returns else false;
     }
     /// C has no landing pads.
     pub fn isQuiet(_: *Host, _: u32) bool {

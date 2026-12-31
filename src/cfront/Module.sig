@@ -207,6 +207,8 @@ pub const Global = struct {
     /// Inline.sig: nobody has to look at it again; what callers may take a copy of.
     looked_at: bool = false,
     kept: ?*const Inline.Fn = null,
+    /// It ends the program, or runs on.
+    never_returns: bool = false,
     /// `Kept.id`.
     number: u32 = opt.ir.none,
     tok: Tree.TokenIndex,
