@@ -10,6 +10,7 @@ const Zcu = @import("../../Zcu.sig");
 const InternPool = @import("../../InternPool.sig");
 const Module = @import("../../Module.sig");
 const Type = @import("../../Type.sig");
+const Value = @import("../../Value.sig");
 const link = @import("../../link.sig");
 const Mir = @import("Mir.sig");
 const Select = @import("Select.sig");
@@ -20,6 +21,9 @@ const coverage = @import("../coverage.sig");
 const general_only = @import("../general_only.sig");
 const debug_places = @import("../debug_places.sig");
 const Instruction = @import("encoding.sig").Instruction;
+const Register = @import("encoding.sig").Register;
+const Assemble = @import("Assemble.sig");
+const text_asm = @import("assembler.sig");
 
 const ir = opt.ir;
 const arm64 = opt.arm64;
@@ -59,6 +63,7 @@ pub fn generate(pt: Zcu.PerThread, func_index: InternPool.Index, air: *const Air
     defer abi.isel.deinit();
     var cx = context(pt, mod, func.ty, air.*, liveness, &abi);
     cx.func = &func;
+    if (mixed(&cx)) cx.registers = &registers;
     var out: ?Mir = null;
     return if (try front.drive(&cx, &func, Job{ .cx = &cx, .func = &func, .out = &out })) out.? else null;
 }
@@ -72,6 +77,144 @@ pub fn summarize(pt: Zcu.PerThread, func_index: InternPool.Index, air: Air, live
     defer abi.isel.deinit();
     const cx = context(pt, mod, func.ty, air, liveness, &abi);
     return job.run(&cx);
+}
+
+/// Inline assembly goes the other way, which reads it. But without registers for floats only the
+/// optimizer's way computes with floats: a function that has both comes here.
+fn mixed(cx: *const front.Ctx) bool {
+    const zcu = cx.pt.zcu;
+    if (cx.can.float or cx.fn_type.fnCallingConvention(zcu) == .naked) return false;
+    const tags = cx.air.instructions.items(.tag);
+    if (std.mem.findScalar(Air.Inst.Tag, tags, .assembly) == null) return false;
+    for (tags, 0..) |tag, i| switch (tag) {
+        .inferred_alloc, .inferred_alloc_comptime => {},
+        else => if (cx.air.typeOfIndex(@fromBackingInt(@intCast(i)), &zcu.intern_pool).scalarType(zcu).isRuntimeFloat()) return true,
+    };
+    return false;
+}
+
+/// Without those for floats: see `mixed`.
+const registers: front.AsmRegisters = .{
+    .find = &find,
+    // Those a call keeps last.
+    .gp = &.{ 9, 10, 11, 12, 13, 14, 15, 8, 7, 6, 5, 4, 3, 2, 1, 0, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28 },
+    .saves = true,
+};
+fn find(name: []const u8) ?u32 {
+    const r = (Register.parse(name) orelse return null).alias;
+    return switch (r) {
+        .zr, .pc => null,
+        .sp => ir.Loc.gp(31),
+        else => if (r.isVector()) ir.Loc.sse(number(r)) else ir.Loc.gp(number(r)),
+    };
+}
+
+/// Operands and changes in registers that have a purpose of their own.
+fn checkAssembly(f: *const ir.Func, syms: []const front.Sym) Error!void {
+    for (syms) |x| if (x == .assembly) for (x.assembly.places) |p| if (p == .reg) switch (@as(ir.Loc, @bitCast(p.reg.loc)).n) {
+        16, 17, 29, 31 => return no("operand of inline assembly in x16, x17, x29 or sp"),
+        else => {},
+    };
+    for (f.insts[0..f.n], 0..) |*i, v| if (i.op == .call and i.aux != none and i.aux < syms.len and syms[i.aux] == .assembly) {
+        if (f.call(@intCast(v)).gp_clobber & ((1 << 29) | (1 << 31)) != 0) return no("inline assembly that changes x29 or sp");
+    };
+}
+
+/// Inline assembly as machine code.
+const Text = struct {
+    words: []const u32 = &.{},
+    fixes: []const Fix = &.{},
+
+    const Fix = struct {
+        /// The word.
+        at: u32,
+        off: i64,
+        target: union(enum) {
+            /// Of the function's symbols.
+            sym: u32,
+            name: []const u8,
+        },
+    };
+};
+/// Outlives the call: `front.why` ends up there.
+threadlocal var message: text_asm.Message = .{};
+/// Operands that are symbols go by such names through the text.
+const prefix = "sig.operand.";
+
+fn assemble(cx: *const front.Ctx, arena: std.mem.Allocator, a: *const front.Assembly, nsym: usize) Error!Text {
+    if (comptime !text_asm.have) return no("inline assembly next to floats (this compiler was built without zpm's assembler)");
+    const zcu = cx.pt.zcu;
+    const ip = &zcu.intern_pool;
+    const x = cx.air.unwrapAsm(a.inst);
+    var lines: Assemble = .{ .source = try arena.dupeSentinel(u8, x.source, 0), .operands = .empty };
+    var n: usize = 0;
+    for (0..2) |inputs| {
+        var it = if (inputs == 1) x.iterateInputs() else x.iterateOutputs();
+        while (it.next()) |o| {
+            defer n += 1;
+            if (std.mem.eql(u8, o.name, "_")) continue;
+            const entry = try lines.operands.getOrPut(arena, o.name);
+            if (entry.found_existing) return no("two operands of inline assembly with one name");
+            entry.value_ptr.* = switch (a.places[n]) {
+                .reg => |r| reg: {
+                    const alias: Register.Alias = @fromBackingInt(@intCast(@backingInt(Register.Alias.r0) + @as(ir.Loc, @bitCast(r.loc)).n));
+                    break :reg .{ .register = if (r.ty.size() > 4) alias.x() else alias.w() };
+                },
+                .imm => |k| .{ .immediate = known: {
+                    const ty = cx.air.typeOf(o.operand, ip);
+                    const value = o.operand.toInternedAllowNone() orelse break :known k;
+                    if (!ty.isAbiInt(zcu) or ty.intInfo(zcu).bits > 64) break :known k;
+                    break :known switch (ty.intInfo(zcu).signedness) {
+                        .signed => Value.fromInterned(value).toSignedInt(zcu),
+                        .unsigned => Value.fromInterned(value).toUnsignedInt(zcu),
+                    };
+                } },
+                .sym => |s| if (s.off != 0) return no("a place behind a symbol as an operand of inline assembly") else .{ .symbol = try arena.print(prefix ++ "{d}", .{s.id}) },
+            };
+        }
+    }
+    var words: std.ArrayList(u32) = .empty;
+    var fixes: std.ArrayList(Text.Fix) = .empty;
+    // Without a text it is a barrier for the compiler.
+    if (std.mem.trim(u8, x.source, " \t\r\n;").len != 0) {
+        var code = text_asm.whole(cx.gpa, &lines, &message) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Refused => return no(message.text()),
+        };
+        defer code.deinit(cx.gpa);
+        const out = &code.out;
+        if (out.sections.len != 0) {
+            const section = &out.sections[0];
+            if (section.bytes.len % 4 != 0) return no("inline assembly that ends inside an instruction");
+            if (section.alignment > 4) return no("inline assembly that aligns what follows");
+            for (0..section.bytes.len / 4) |i| try words.append(arena, std.mem.readInt(u32, section.bytes[4 * i ..][0..4], .little));
+            for (out.relocsOf(0)) |r| {
+                if (r.minus != null or r.special != .none or r.target != .symbol) return no("relocation of inline assembly");
+                const y = &out.symbols[r.target.symbol];
+                if (y.place != .undefined) return no("inline assembly with an address of its own");
+                // The others cannot be told from the instruction later.
+                switch (@as(std.elf.R_AARCH64, @fromBackingInt(r.kind))) {
+                    .CALL26, .JUMP26, .ADR_PREL_PG_HI21, .ADR_PREL_LO21, .ADD_ABS_LO12_NC => {},
+                    else => return no("such a use of a symbol in inline assembly"),
+                }
+                try fixes.append(arena, .{ .at = @intCast(r.offset / 4), .off = r.addend, .target = target: {
+                    if (std.mem.cutPrefix(u8, y.name, prefix)) |k| if (std.fmt.parseInt(u32, k, 10) catch null) |id| if (id < nsym) break :target .{ .sym = id };
+                    break :target .{ .name = try arena.dupe(u8, y.name) };
+                } });
+            }
+        }
+    }
+    // Outputs that go to memory, behind the text.
+    for (a.places) |p| if (p == .reg) if (p.reg.save) |off| {
+        try words.append(arena, arm64.as.encode(.{
+            .op = .str,
+            .ty = p.reg.ty,
+            .d = @intCast(@as(ir.Loc, @bitCast(p.reg.loc)).n),
+            .a = @intCast(@as(ir.Loc, @bitCast(a.save_at)).n),
+            .imm = off,
+        }, off) catch return no("outputs of inline assembly"));
+    };
+    return .{ .words = words.items, .fixes = fixes.items };
 }
 
 fn number(r: anytype) u8 {
@@ -205,7 +348,12 @@ const Job = struct {
         defer gpa.free(each);
         const each_call = try gpa.alloc(u8, b.nsym);
         defer gpa.free(each_call);
-        for (each, each_call, b.syms[0..b.nsym]) |*n, *c, x| {
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const texts = try arena_state.allocator().alloc(Text, b.nsym);
+        if (cx.registers != null) try checkAssembly(&f, b.syms[0..b.nsym]);
+        for (each, each_call, b.syms[0..b.nsym], texts) |*n, *c, x, *text| {
+            text.* = if (x == .assembly) try assemble(cx, arena_state.allocator(), x.assembly, b.nsym) else .{};
             n.* = switch (x) {
                 .tls => |nav| if (hasTlsDescriptor(zcu, nav)) @import("../aarch64.sig").tlsDescriptorCode(0).len + 1 else 3,
                 .nav => |nav| if (isIndirect(cx.target, &zcu.intern_pool, nav)) 3 else 2,
@@ -214,6 +362,7 @@ const Job = struct {
             c.* = switch (x) {
                 .count => 5,
                 .guard => if (stack_protector.guard(cx.target) == .symbol and cx.target.ofmt != .coff) 3 else 2,
+                .assembly => std.math.cast(u8, text.words.len) orelse return no("a very long text of inline assembly next to floats"),
                 else => 1,
             };
         }
@@ -250,8 +399,9 @@ const Job = struct {
         }, &sink);
         front.why = "a far jump";
         try sink.finish();
+        // The texts of the program are not there yet: they may.
         if (general) for (words[0..sink.n]) |w| if (general_only.isVectorWord(w)) return no("an instruction with a vector register");
-        var mir = try finish(cx, &f, &sink, b.syms[0..b.nsym]);
+        var mir = try finish(cx, &f, &sink, b.syms[0..b.nsym], texts);
         if (b.follow) {
             errdefer mir.deinit(gpa);
             // More than there is room for: only what stays in one place is shown.
@@ -299,7 +449,7 @@ fn stmt(f: *const ir.Func, loc: u32) @FieldType(Mir.Mark, "what") {
 }
 
 /// `Mir` keeps the instructions of the body from the last to the first.
-fn finish(cx: *const front.Ctx, f: *const ir.Func, p: *arm64.Words, syms: []const front.Sym) Error!Mir {
+fn finish(cx: *const front.Ctx, f: *const ir.Func, p: *arm64.Words, syms: []const front.Sym, texts: []const Text) Error!Mir {
     const gpa = cx.gpa;
     var navs: std.ArrayList(Mir.Reloc.Nav) = .empty;
     defer navs.deinit(gpa);
@@ -318,6 +468,27 @@ fn finish(cx: *const front.Ctx, f: *const ir.Func, p: *arm64.Words, syms: []cons
     }
     for (p.refs[0..p.nr]) |r| {
         const sym = syms[r.m.aux];
+        if (sym == .assembly) {
+            const text = &texts[r.m.aux];
+            @memcpy(p.w[r.at..][0..text.words.len], text.words);
+            for (text.fixes) |fix| {
+                const reloc: Mir.Reloc = .{ .label = p.n - 1 - (r.at + fix.at), .addend = @bitCast(fix.off) };
+                switch (fix.target) {
+                    .name => |x| {
+                        try names.ensureUnusedCapacity(gpa, 1);
+                        const name = try gpa.dupeSentinel(u8, x, 0);
+                        names.appendAssumeCapacity(name.ptr);
+                        try globals.append(gpa, .{ .name = name.ptr, .reloc = reloc });
+                    },
+                    .sym => |id| switch (syms[id]) {
+                        .nav => |x| try navs.append(gpa, .{ .nav = x, .reloc = reloc }),
+                        .uav => |x| try uavs.append(gpa, .{ .uav = x, .reloc = reloc }),
+                        else => return no("such a symbol in inline assembly"),
+                    },
+                }
+            }
+            continue;
+        }
         const last = p.n - 1 - r.at;
         if (r.m.op != .sym) {
             if (sym == .breakpoint) {
