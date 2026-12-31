@@ -18,5 +18,7 @@ pub fn main(init: std.process.Init) !u8 {
     const perThread = lib.lookup(*const fn () callconv(.c) bool, "perThreadPointsToCalls") orelse return 9;
     if (!perThread()) return 10;
     if (lib.lookup(*const fn () callconv(.c) u32, "hiddenFunction") != null) return 11;
+    const imageStart = lib.lookup(*const fn () callconv(.c) *const u32, "imageStart") orelse return 12;
+    if (imageStart().* != std.macho.MH_MAGIC_64) return 13;
     return 0;
 }
