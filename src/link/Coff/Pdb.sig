@@ -21,18 +21,19 @@ pub fn imagePath(base: *const link.File, options: *const link.File.OpenOptions, 
 /// `linker` has made the image.
 pub fn write(base: *const link.File, options: *const link.File.OpenOptions, linker: *const Linker) link.Error!void {
     if (!CodeView.have_pdb) unreachable;
-    const diags = &base.comp.link_diags;
-    writeInner(base, options, linker) catch |err| switch (err) {
-        error.TooLarge, error.Internal, error.MappedFileIo => return diags.fail(
-            "linker failed to write debug information: {t}",
-            .{err},
-        ),
-        else => |e| return e,
+    const comp = base.comp;
+    var arena_state: std.heap.ArenaAllocator = .init(comp.gpa);
+    defer arena_state.deinit();
+    const dir, const path = try CodeView.pdbPath(base, options, arena_state.allocator());
+    writeTo(comp.gpa, comp.io, dir, path, linker) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled, error.AlreadyReported => |e| return e,
+        else => |e| return comp.link_diags.fail("failed to write debug information to '{s}': {t}", .{ path, e }),
     };
 }
 
-fn writeInner(base: *const link.File, options: *const link.File.OpenOptions, linker: *const Linker) CodeView.WriteError!void {
-    const gpa = base.comp.gpa;
+/// Only if `CodeView.have_pdb`.
+pub fn writeTo(gpa: Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8, linker: *const Linker) !void {
+    if (!CodeView.have_pdb) unreachable;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -62,8 +63,7 @@ fn writeInner(base: *const link.File, options: *const link.File.OpenOptions, lin
     const globals_end = out.globals.items.len;
     try out.addPublics();
 
-    const dir, const path = try CodeView.pdbPath(base, options, arena);
-    try CodeView.writeFile(base.comp, dir, path, arena, globals_end, .{
+    try CodeView.createFile(io, dir, path, arena, globals_end, .{
         .cpu = switch (linker.options.machine) {
             .x86 => .x86,
             .x86_64 => .x64,
@@ -151,6 +151,8 @@ const Output = struct {
     globals: std.ArrayList(u8) = .empty,
     modules: std.ArrayList(pdb.Module) = .empty,
     contributions: std.ArrayList(pdb.Contribution) = .empty,
+    /// Archives whose members have their types in a PDB of their own, as those of Microsoft do.
+    without_types: std.hash_map.String(void) = .empty,
 
     fn nextModule(out: *Output) error{TooLarge}!u16 {
         return std.math.cast(u16, out.modules.items.len) orelse error.TooLarge;
@@ -164,7 +166,12 @@ const Output = struct {
             .object = object.path,
         };
         out.merge(object, number, &module) catch |err| switch (err) {
-            error.Invalid, error.Unsupported => |e| CodeView.warnLeftOut(try out.arena.print("{f}", .{object.*}), e),
+            error.Invalid, error.Unsupported => |e| {
+                // Once is enough: the C runtime has hundreds of them.
+                const seen = in_archive and e == error.Unsupported and
+                    (try out.without_types.getOrPut(out.arena, object.path)).found_existing;
+                if (!seen) CodeView.warnLeftOut(try out.arena.print("{f}", .{object.*}), e);
+            },
             else => |e| return e,
         };
         try out.modules.append(out.arena, module);
