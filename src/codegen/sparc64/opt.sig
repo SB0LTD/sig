@@ -43,9 +43,15 @@ fn modelOf(target: *const std.Target) z.Model {
     return if (target.cpu.has(.sparc, .v9)) .v8plus else .v8;
 }
 
+/// Floats have registers.
+fn hasFloats(target: *const std.Target) bool {
+    return target.cpu.has(.sparc, .fpu) and target.abi.float() != .soft;
+}
+
 fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air: Air, liveness: Air.Liveness) front.Ctx {
     const target = &mod.resolved_target.result;
     const model = modelOf(target);
+    const float = hasFloats(target);
     return .{
         .gpa = pt.zcu.gpa,
         .pt = pt,
@@ -57,7 +63,10 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
         .can = .{
             .vec = false,
             .round = false,
-            .fma = model != .v8 and target.cpu.has(.sparc, .fmaf),
+            .fma = float and model != .v8 and target.cpu.has(.sparc, .fmaf),
+            .sqrt = float,
+            .float = float,
+            .double = float,
             // In a few instructions where the processor has none.
             .clz = true,
             .ctz = true,
@@ -66,8 +75,8 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
             // V8 can only exchange a word. LEON processors have V9's instruction.
             .locks = model == .v8 and !target.cpu.has(.sparc, .hasleoncasa),
         },
-        .arch = .{ .sparc64 = .{ .model = model } },
-        .registers = &registers,
+        .arch = .{ .sparc64 = .{ .model = model, .float = float } },
+        .registers = if (float) &registers else &soft_registers,
         .va_list = .{ .kind = .pointer, .max_align = if (model == .v9) 16 else 4 },
         .tail = ir.Loc.gp(z.target),
         .trace = .{ .loc = ir.Loc.gp(trace_reg) },
@@ -76,7 +85,6 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
 /// What no function can be made without, or null.
 fn missing(mod: *const Module) ?[]const u8 {
     const target = &mod.resolved_target.result;
-    if (!target.cpu.has(.sparc, .fpu) or target.abi.float() == .soft) return "software floating point";
     if (target.ofmt != .elf) return "this object format";
     if (target.cpu.arch == .sparc) {
         if (!target.cpu.has(.sparc, .v8) or target.cpu.has(.sparc, .soft_mul_div)) return "a processor before V8 (-mcpu=v8, leon3, v9 or one like them)";
@@ -127,6 +135,8 @@ pub fn summarize(pt: Zcu.PerThread, func_index: InternPool.Index, air: Air, live
 /// floating-point registers apart.
 pub const Abi = struct {
     model: z.Model,
+    /// Floats have registers. Without them they are numbers of the same size.
+    float: bool,
 
     const State = struct {
         /// Bytes of a register.
@@ -247,7 +257,7 @@ pub const Abi = struct {
                 out.pop = if (low == 0) 0x1000 else low;
             } else {
                 var r: front.Passed = .{ .extend = true };
-                if (ret.isRuntimeFloat() and size >= 4) {
+                if (b.cg.can.float and ret.isRuntimeFloat() and size >= 4) {
                     // %f0, or %f0 and %f1.
                     if (size == 4) try r.pieces.add(ir.Loc.sse(16), 0, .f32) else try r.pieces.add(ir.Loc.sse(0), 0, .f64);
                 } else try r.pieces.add(ir.Loc.gp(a0), 0, if (size > 4) .i64 else .i32);
@@ -283,7 +293,7 @@ pub const Abi = struct {
             try r.pieces.add(word(n), 0, .i32);
             at.* += 1;
         } else if (size > 4) {
-            const float = ty.isRuntimeFloat();
+            const float = b.cg.can.float and ty.isRuntimeFloat();
             if (n + 2 <= 6) {
                 try r.pieces.add(word(n), 0, if (float) .f64 else .i64);
             } else if (n >= 6 and !float) {
@@ -330,7 +340,7 @@ pub const Abi = struct {
         if (ty.abiAlignment(zcu).compare(.gte, .@"16")) at.* = std.mem.alignForward(u32, at.*, 2);
         const first = at.*;
         at.* += @intCast(std.math.divCeil(u64, size, 8) catch unreachable);
-        if (tag == .float) {
+        if (tag == .float and b.cg.can.float) {
             const bits = ty.floatBits(b.cg.target);
             switch (bits) {
                 32 => if (use == .result) {
@@ -364,7 +374,7 @@ pub const Abi = struct {
         // As in memory, floats in their own registers.
         r.pieces.left = true;
         var parts: [4]Part = @splat(.{});
-        if (use != .variable) try gather(b, ty, 0, &parts);
+        if (use != .variable and b.cg.can.float) try gather(b, ty, 0, &parts);
         for (parts[0..@intCast(at.* - first)], 0..) |x, k| {
             const n = first + @as(u32, @intCast(k));
             if (n >= 16 or !(x.double or x.first or x.second)) {
@@ -453,9 +463,9 @@ pub const Abi = struct {
         return if (fl.n == 1 and !fl.ty[0].isSse()) b.ptr else t;
     }
 
-    pub fn clobbers(_: Abi) front.Clobbers {
+    pub fn clobbers(x: Abi) front.Clobbers {
         // %g1 to %g5, %o0 to %o5, %o7; all floats.
-        return .{ .gp = 0xbf3e, .sse = 0xffff };
+        return .{ .gp = 0xbf3e, .sse = if (x.float) 0xffff else 0 };
     }
 };
 
@@ -499,8 +509,8 @@ fn halvesOf(b: *front.Build, abi: Abi) Error!ir.Halves {
         .sdiv = try s.helper("__divdi3", &two, true),
         .urem = try s.helper("__umoddi3", &two, true),
         .srem = try s.helper("__moddi3", &two, true),
-        .from_f32 = try s.helper("__fixsfdi", &.{0}, true),
-        .from_f64 = try s.helper("__fixdfdi", &.{0}, true),
+        .from_f32 = if (abi.float) try s.helper("__fixsfdi", &.{0}, true) else .{},
+        .from_f64 = if (abi.float) try s.helper("__fixdfdi", &.{0}, true) else .{},
         .load = try s.helper("__atomic_load_8", &.{ 0, 1 }, true),
         .store = try s.helper("__atomic_store_8", &value, false),
         .swap = try s.helper("__atomic_exchange_8", &value, true),
@@ -509,6 +519,11 @@ fn halvesOf(b: *front.Build, abi: Abi) Error!ir.Halves {
     };
 }
 
+const soft_registers: front.AsmRegisters = without: {
+    var r = registers;
+    r.sse = &.{};
+    break :without r;
+};
 const registers: front.AsmRegisters = .{
     .find = &find,
     // %o0 to %o4 and %g2 to %g4 first, then what a window gives.
