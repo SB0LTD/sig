@@ -211,7 +211,15 @@ const Job = struct {
         const lines = try gpa.alloc(arm64.Words.Line, if (cx.mod.strip) 0 else room);
         defer gpa.free(lines);
         sink.lines = lines;
+        const branches = cx.mod.branches();
         try arm64.generate(&f, &s, .{
+            .landing = branches.landing,
+            .sign = switch (branches.sign) {
+                .none => .none,
+                .stored => .stored,
+                .all => .all,
+            },
+            .key_b = branches.key_b,
             .lse = cx.target.cpu.has(.aarch64, .lse),
             .frame = !cx.mod.strip or !cx.mod.omit_frame_pointer,
             .probe = cx.target.os.tag == .windows or cx.mod.stack_check,

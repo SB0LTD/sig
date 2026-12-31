@@ -1286,6 +1286,7 @@ pub const cache_helpers = struct {
         hh.add(mod.unwind_tables);
         hh.add(mod.no_builtin);
         hh.add(mod.patchable_function_entry);
+        hh.addBytes(mod.protect_branches);
         hh.addListOfBytes(mod.cc_argv);
     }
 
@@ -6883,6 +6884,7 @@ pub fn addCCArgs(
         } else {
             try argv.append(arena, "-fno-stack-protector");
         }
+        if (mod.protect_branches.len != 0) try argv.append(arena, mod.protect_branches);
 
         try argv.append(arena, if (mod.no_builtin) "-fno-builtin" else "-fbuiltin");
 

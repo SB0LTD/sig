@@ -1,11 +1,9 @@
 //! `-fcf-protection` and `-mbranch-protection`: every place that an indirect branch may reach begins
 //! with an instruction that says so (`endbr64`, `bti`), and ARM64 signs return addresses. The
-//! instructions are the optimizer's; here are the options, their macros, and the note that tells the
-//! linker that this object keeps the promise.
+//! instructions are the optimizer's; here are the options and their macros. The code generators for Sig
+//! read them here too, so this file needs nothing but the standard library.
 
 const std = @import("std");
-const machine = @import("machine.sig");
-const Module = @import("Module.sig");
 const eql = std.mem.eql;
 
 pub const Branches = struct {
@@ -100,22 +98,6 @@ pub const Branches = struct {
         return room[0..n];
     }
 };
-
-/// The property of an ELF object. A linker keeps it for the program only if every object has it.
-pub fn note(m: *Module) Module.Error!void {
-    const b = m.o.branches;
-    if (m.format != .elf) return;
-    const x86 = machine.isX86(m.arch);
-    const what = @as(u32, @intFromBool(b.landing)) | (if (x86) @as(u32, @intFromBool(b.shadow)) << 1 else @as(u32, @intFromBool(b.sign != .none)) << 1);
-    if (what == 0) return;
-    const wide = machine.word(m.arch) == 8;
-    // Sizes of the name and of what follows it, NT_GNU_PROPERTY_TYPE_0, "GNU"; then the property.
-    try m.print(
-        "\t.section .note.gnu.property,\"a\",{c}note\n\t.p2align {d}\n\t.long 4\n\t.long {d}\n\t.long 5\n\t.long 0x554e47\n\t.long 0x{x}\n\t.long 4\n\t.long {d}\n",
-        .{ m.sigil(), @as(u32, if (wide) 3 else 2), @as(u32, if (wide) 16 else 12), @as(u32, if (x86) 0xc0000002 else 0xc0000000), what },
-    );
-    if (wide) try m.print("\t.long 0\n", .{});
-}
 
 fn cut(text: []const u8, start: []const u8) ?[]const u8 {
     return if (std.mem.startsWith(u8, text, start)) text[start.len..] else null;

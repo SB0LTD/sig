@@ -449,6 +449,9 @@ const Job = struct {
         const call_align: u32 = cx.target.stackAlignment();
         // The operation there is no code for.
         var refused: ir.Op = .nop;
+        const landing = mod.branches().landing;
+        // `x86.generate` writes it with the frame, which this one has not.
+        if (landing and cc == .naked) try sink.code.bytes(&.{ 0xf3, 0x0f, 0x1e, 0xfb }); // endbr32
         const conf: x86.Config = .{
             .sse41 = cpu.has(.x86, .sse4_1),
             .popcnt = cpu.has(.x86, .popcnt),
@@ -458,6 +461,7 @@ const Job = struct {
             .call_align = call_align,
             .pop = b.pop,
             .naked = cc == .naked,
+            .landing = landing,
             .how = how,
             .refused = &refused,
         };
@@ -471,6 +475,7 @@ const Job = struct {
         errdefer vars.deinit(cx.gpa);
         j.out.* = try finish(cx, f.places, j.func.owner_nav, &sink, if (cc == .naked) null else .{
             .saved = @intCast(frame.saved_gp),
+            .head = if (landing) 4 else 0,
             .body = if (labels[0] == none) 0 else labels[0],
         });
         j.out.*.?.vars = vars;

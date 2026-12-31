@@ -706,7 +706,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
         error.Unsupported => job.fail("the code generator cannot compile '{s}' yet", .{in.source}),
         error.Invalid => report(job, pp, p.u.log),
     };
-    @import("branches.sig").note(&c) catch return error.OutOfMemory;
+    @import("property.sig").note(&c) catch return error.OutOfMemory;
     if (machine.isWasm(c.arch)) wasm_text.end(&c) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         else => job.fail("the code generator cannot compile '{s}' yet", .{in.source}),

@@ -5247,7 +5247,18 @@ pub const Build = struct {
                 const p = try b.addrOf(try b.element(try b.get1(data.pl_op.operand), e.lhs, ety.abiSize(zcu)));
                 try b.write(ety, p, 0, try b.get(e.rhs), false);
             },
-            .ret_addr => try b.set(i, &.{try b.add(.{ .op = .frame, .ty = b.ptr, .imm = 0 })}),
+            .ret_addr => {
+                const x = try b.add(.{ .op = .frame, .ty = b.ptr, .imm = 0 });
+                if (cg.mod.branches().sign == .none) return b.set(i, &.{x});
+                // ARM64: the signature is above the address, whose bit 55 says what belongs there.
+                const high = try b.imm(.sar, b.ptr, try b.imm(.shl, b.ptr, x, 8), 63);
+                try b.set(i, &.{try b.bin(
+                    .@"or",
+                    b.ptr,
+                    try b.imm(.shl, b.ptr, high, 48),
+                    try b.imm(.shr, b.ptr, try b.imm(.shl, b.ptr, x, 16), 16),
+                )});
+            },
             .frame_addr => try b.set(i, &.{try b.add(.{ .op = .frame, .ty = b.ptr, .imm = 1 })}),
             .error_name => {
                 // Where each name begins, by number; each ends with a zero byte.
