@@ -4241,7 +4241,8 @@ const Reloc = struct {
                     .gotabs_tpoff,
                     .gotabs_tlsgd,
                     .gotabs_tlsdesc,
-                    => switch (reloc.bits.type.action.simple.dest.isAddr(elf)) {
+                    // (A program that is always at the same place knows these addresses.)
+                    => if (elf.ehdrType() == .EXEC) return else switch (reloc.bits.type.action.simple.dest.isAddr(elf)) {
                         true => .relative,
                         false => if (reloc.bits.type.isPageOffset(elf)) return else .illegal,
                     },
@@ -20587,6 +20588,17 @@ fn compact(elf: *Elf) Error!void {
         };
     }
     if (elf.ehdrType() == .REL) elf.mf.relax(.root, .@"1");
+    // Every thread gets a copy of this segment, so it must not have the size of a block of the file.
+    if (elf.ehdrType() != .REL) if (elf.ni.tls.unwrap()) |tls_ni| {
+        elf.mf.relax(tls_ni, switch (elf.shdrPtr(elf.shndx.tbss)) {
+            inline else => |shdr| .fromByteUnits(@max(1, elf.targetLoad(&shdr.addralign))),
+        });
+        switch (elf.phdrSlice()) {
+            inline else => |phdr| elf.targetStore(&phdr[elf.getNode(tls_ni).segment].@"align", @intCast(tls_ni.alignment(&elf.mf).toByteUnits())),
+        }
+        // The distances from the thread pointer depend on both.
+        try tls_ni.resized(gpa, &elf.mf);
+    };
 
     for (0..elf.nodes.len) |node_index| {
         const ni: MappedFile.Node.Index = @fromBackingInt(@intCast(node_index));

@@ -1535,8 +1535,8 @@ test "targets of indirect branches are marked, and return addresses signed" {
         .{ "x86-linux-gnu", "-fcf-protection=branch", "\t.byte 0xf3, 0x0f, 0x1e, 0xfb\n", 5, "\t.long 0xc0000002\n\t.long 4\n\t.long 1\n" },
         .{ "x86_64-windows-gnu", "-fcf-protection=full", "\tendbr64\n", 5, "" },
         .{ "aarch64-linux-gnu", "-mbranch-protection=bti", "\t.inst 0xd503245f\n", 3, "\t.long 0xc0000000\n\t.long 4\n\t.long 1\n" },
-        .{ "aarch64-linux-gnu", "-mbranch-protection=standard", "\t.inst 0xd503233f\n\t.cfi_negate_ra_state\n", 3, "\t.long 0xc0000000\n\t.long 4\n\t.long 3\n" },
-        .{ "aarch64-linux-gnu", "-mbranch-protection=pac-ret+b-key", "\t.inst 0xd503237f\n\t.cfi_negate_ra_state\n", 3, "\t.long 0xc0000000\n\t.long 4\n\t.long 2\n" },
+        .{ "aarch64-linux-gnu", "-mbranch-protection=standard", "\t.inst 0xd503233f\n\t.cfi_negate_ra_state\n", 2, "\t.long 0xc0000000\n\t.long 4\n\t.long 3\n" },
+        .{ "aarch64-linux-gnu", "-mbranch-protection=pac-ret+b-key", "\t.inst 0xd503237f\n\t.cfi_negate_ra_state\n", 2, "\t.long 0xc0000000\n\t.long 4\n\t.long 2\n" },
         .{ "aarch64-windows-gnu", "-mbranch-protection=bti", "\t.inst 0xd503245f\n\t.seh_nop\n", 3, "" },
         .{ "aarch64-macos-none", "-mbranch-protection=bti", "\t.inst 0xd503249f\n", 2, "" },
     }) |t| for ([_][]const u8{ "-O0", "-O2" }) |level| {
@@ -1546,7 +1546,7 @@ test "targets of indirect branches are marked, and return addresses signed" {
         try testing.expectEqual(0, std.mem.count(u8, off, t[2]));
         try testing.expect(std.mem.find(u8, off, "gnu.property") == null);
         const on = try testCompile(&c, source, .c, &.{ level, "-S", t[1] });
-        // One for each function; the calls of a function that calls setjmp are all followed by one.
+        // One for each function that stores its return address; the calls of a function that calls setjmp are all followed by one.
         try testing.expectEqual(t[3], std.mem.count(u8, on, t[2]));
         try testing.expect(std.mem.find(u8, on, t[4]) != null);
         _ = try testCompile(&c, source, .c, &.{ level, "-c", t[1] });
