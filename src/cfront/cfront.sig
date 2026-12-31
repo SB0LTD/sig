@@ -1447,6 +1447,48 @@ test "C for debuggers: a file of their own, and compressed sections" {
     try testing.expect(x.o.debug_types and x.o.dwarf == 4);
     try testing.expectEqual(.warning, j.messages.items[0].kind);
 }
+/// For tests: the code in an ELF object of 64 bits, one section after the other.
+pub fn codeOf(arena: std.mem.Allocator, object: []const u8) ![]const u8 {
+    const int = struct {
+        fn at(comptime T: type, b: []const u8, i: usize) T {
+            return std.mem.readInt(T, b[i..][0..@sizeOf(T)], .little);
+        }
+    }.at;
+    try testing.expect(std.mem.startsWith(u8, object, "\x7fELF\x02\x01"));
+    const table: usize = @intCast(int(u64, object, 0x28));
+    var code: std.ArrayList(u8) = .empty;
+    for (0..int(u16, object, 0x3c)) |i| {
+        const head = object[table + 64 * i ..][0..64];
+        // Bits that run, and nothing else: SHT_PROGBITS, SHF_EXECINSTR.
+        if (int(u32, head, 4) != 1 or int(u64, head, 8) & 4 == 0) continue;
+        try code.appendSlice(arena, object[@intCast(int(u64, head, 24))..][0..@intCast(int(u64, head, 32))]);
+    }
+    try testing.expect(code.items.len != 0);
+    return code.items;
+}
+test "C for debuggers: variables in registers, and the same code without" {
+    inline for (.{ "x86_64-linux-gnu", "aarch64-linux-gnu" }) |triple| {
+        var c: Case = try .init(triple);
+        defer c.deinit();
+        const arena = c.arena.allocator();
+        for ([_][]const u8{ "-O2", "-Os" }) |level| for ([_][]const u8{ debug_source, small_source }) |source| {
+            const plain = try codeOf(arena, try testCompile(&c, source, .c, &.{ level, "-c" }));
+            for ([_][]const u8{ "-gdwarf-4", "-gdwarf-5" }) |version| {
+                const object = try testCompile(&c, source, .c, &.{ level, "-c", version });
+                try testing.expectEqualSlices(u8, plain, try codeOf(arena, object));
+                try testing.expect(std.mem.find(u8, object, if (version[version.len - 1] == '4') ".debug_loc\x00" else ".debug_loclists\x00") != null);
+            }
+        };
+        const text = try testCompile(&c, debug_source, .c, &.{ "-O2", "-S", "-g" });
+        for ([_][]const u8{ "\n.Lvar", "\n.Ldebug_locations1:\n", "\t.long .Ldebug_locations1\n" }) |part| try testing.expect(std.mem.find(u8, text, part) != null);
+    }
+    inline for (.{ "x86_64-windows-gnu", "aarch64-windows-gnu" }) |triple| {
+        var c: Case = try .init(triple);
+        defer c.deinit();
+        const text = try testCompile(&c, debug_source, .c, &.{ "-O2", "-S", "-g", "-gcodeview" });
+        try testing.expect(std.mem.find(u8, text, "\t.cv_def_range .Lvar") != null);
+    }
+}
 test "C for debuggers: CodeView" {
     inline for (.{ "x86_64-windows-gnu", "aarch64-windows-gnu", "x86-windows-gnu", "x86_64-windows-msvc" }) |triple| {
         for ([_][]const u8{ "-O0", "-O2" }) |level| {

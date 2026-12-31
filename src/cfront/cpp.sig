@@ -962,7 +962,7 @@ const Backend = struct {
             const r = c.ranges.items[ranges];
             // These registers have the same number in DWARF.
             const keeps: ?u32 = if (!l.dynamic) null else if (machine.base(c.arch)) |reg| reg else null;
-            try d.function(l, .{ .start = r.start, .end = r.end, .keeps = keeps, .marks = to.marks.items });
+            try d.function(l, .{ .start = r.start, .end = r.end, .keeps = keeps, .marks = to.marks.items, .points = to.points.items });
         }
     }
     /// Puts the line of its place in the source into every instruction, as the printers want it.
@@ -973,11 +973,14 @@ const Backend = struct {
         var by_line: std.AutoHashMapUnmanaged(Lower.Source, u32) = .empty;
         defer by_line.deinit(gpa);
         const spots = l.m.spots.slice();
-        for (l.f.insts[0..l.f.n]) |*i| {
-            if (i.loc == 0) continue;
-            const e = try known.getOrPut(gpa, i.loc);
-            if (!e.found_existing) e.value_ptr.* = try b.lineOf(spots[i.loc - 1], to, &by_line);
-            i.loc = e.value_ptr.*;
+        const vars = &l.f.vars;
+        // With `on` the instructions have numbers for these places.
+        for (0..if (vars.on) vars.places.len else l.f.n) |i| {
+            const loc = if (vars.on) &vars.places[i] else &l.f.insts[i].loc;
+            if (loc.* == 0) continue;
+            const e = try known.getOrPut(gpa, loc.*);
+            if (!e.found_existing) e.value_ptr.* = try b.lineOf(spots[loc.* - 1], to, &by_line);
+            loc.* = e.value_ptr.*;
         }
         if (l.g.decl != cxx.base.none) to.first_loc = try b.lineOf(.{ .loc = l.u.decl(l.g.decl).loc, .block = 0 }, to, &by_line);
     }
@@ -1246,6 +1249,21 @@ test "C++ for debuggers" {
     };
 }
 
+test "C++ for debuggers: variables in registers, and the same code without" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    inline for (.{ "x86_64-linux-gnu", "aarch64-linux-gnu" }) |triple| {
+        for ([_][]const u8{ test_debug, test_exceptions }) |source| {
+            const plain = try cfront.codeOf(a, try testText(a, source, triple, &.{ "-c", "-O2" }));
+            const object = try testText(a, source, triple, &.{ "-c", "-O2", "-g" });
+            try std.testing.expectEqualSlices(u8, plain, try cfront.codeOf(a, object));
+            try std.testing.expect(std.mem.find(u8, object, ".debug_loc\x00") != null);
+        }
+    }
+    const text = try testText(a, test_debug, "x86_64-windows-gnu", &.{ "-S", "-O2", "-g", "-gcodeview" });
+    try std.testing.expect(std.mem.find(u8, text, "\t.cv_def_range .Lvar") != null);
+}
 test "C++ for debuggers as objects" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();

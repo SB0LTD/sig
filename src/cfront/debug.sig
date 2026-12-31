@@ -3,7 +3,8 @@
 //! to. zpm writes them as DWARF or, for Windows, as CodeView.
 //!
 //! A function is added when its code is written, everything else at the end. The places of variables
-//! are those the optimizer has kept in the frame.
+//! are those in the frame, or for optimized x86-64 and ARM64 what the optimizer says of them; the
+//! other processors show there only what it has kept in the frame.
 
 const std = @import("std");
 const aro = @import("aro");
@@ -20,6 +21,7 @@ const none = model.none;
 
 pub const Scope = model.Scope;
 pub const Mark = model.Mark;
+pub const Point = model.Point;
 
 /// A variable or parameter as Lower.sig finds it.
 pub const Name = struct { node: Node.Index, tok: Tree.TokenIndex, name: []const u8, qt: QualType, scope: u32, kind: enum { parameter, local, static } };
@@ -41,6 +43,9 @@ pub const Debug = struct {
     scopes: std.ArrayList(model.Scope) = .empty,
     ranges: std.ArrayList(model.Range) = .empty,
     variables: std.ArrayList(model.Variable) = .empty,
+    /// Of variables that move.
+    pieces: std.ArrayList(model.Piece) = .empty,
+    points: std.ArrayList(model.Point) = .empty,
     globals: std.ArrayList(model.Global) = .empty,
     types: std.ArrayList(model.Type) = .empty,
     members: std.ArrayList(model.Member) = .empty,
@@ -83,6 +88,8 @@ pub const Debug = struct {
                 s.n = @intCast(d.ranges.items.len - s.first);
             }
             f.scopes = @intCast(scopes.len);
+            const first_point: u32 = @intCast(d.points.items.len);
+            try d.points.appendSlice(a, l.points.items);
             for (l.names.items) |*x| {
                 var v: model.Variable = .{
                     .name = x.name,
@@ -93,7 +100,7 @@ pub const Debug = struct {
                         // One that nobody uses is not made.
                         const s = m.statics.get(x.node) orelse continue;
                         break :blk if (s.thread_local) .gone else .{ .static = s.link };
-                    } else place(l, l.locals.get(x.node) orelse continue),
+                    } else try d.place(l, l.locals.get(x.node) orelse continue, x.qt.sizeofOrNull(m.comp) orelse 0, first_point),
                 };
                 try d.at(&v, x.tok);
                 try d.variables.append(a, v);
@@ -110,7 +117,21 @@ pub const Debug = struct {
         }
     };
 
-    fn place(l: *const Lower, x: Lower.Local) model.Place {
+    const Pieces = struct {
+        d: *Debug,
+
+        pub fn add(x: Pieces, y: model.Piece) Error!void {
+            try x.d.pieces.append(x.d.m.arena, y);
+        }
+        /// Names that need quotes are left out.
+        pub fn symbol(x: Pieces, s: u32) ?[]const u8 {
+            const y = &x.d.m.syms.items[s];
+            return if (y.kind == .direct and y.text.len != 0 and y.text[0] != '"') y.text else null;
+        }
+    };
+
+    /// `size`: of the variable; `point`: the number of the first point of the function.
+    fn place(d: *Debug, l: *const Lower, x: Lower.Local, size: u64, point: u32) Error!model.Place {
         var slots = l.f.slots_at;
         var frame = l.f.frame_at;
         // `alloca` moves the stack pointer: these processors keep its old value in another register.
@@ -121,6 +142,12 @@ pub const Debug = struct {
         switch (x) {
             .slot, .pointer => |k| {
                 const s = &l.f.slots[k];
+                if (s.apart) {
+                    const first: u32 = @intCast(d.pieces.items.len);
+                    const n = try model.piecesOf(l.f, k, .{ .reg = slots.reg, .off = slots.off }, point, Pieces{ .d = d });
+                    if (n == 0) return .gone;
+                    return .{ .pieces = .{ .first = first, .n = n, .size = if (x == .slot) @intCast(@min(size, s.size)) else s.size, .behind = x == .pointer } };
+                }
                 if (slots.reg == none or !s.used) return .gone;
                 const to: model.Place.At = .{ .reg = slots.reg, .off = slots.off + s.off };
                 return if (x == .slot) .{ .memory = to } else .{ .behind = to };
@@ -335,6 +362,8 @@ pub const Debug = struct {
             .scopes = d.scopes.items,
             .ranges = d.ranges.items,
             .variables = d.variables.items,
+            .pieces = d.pieces.items,
+            .points = d.points.items,
             .globals = d.globals.items,
         };
         const w = &m.out.writer;

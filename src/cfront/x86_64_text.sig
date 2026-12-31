@@ -38,6 +38,9 @@ const Text = struct {
         if (t.m.format == .coff) try t.m.print(fmt, args);
     }
 
+    pub fn point(t: *Text, _: u32, less: bool) Error!void {
+        return t.l.point(less);
+    }
     pub fn guardBegin(t: *Text) Error!void {
         const x = t.l.pads orelse return error.Unsupported;
         return x.mark(t.m, t.number, false);

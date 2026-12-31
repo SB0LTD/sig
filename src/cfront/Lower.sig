@@ -62,6 +62,8 @@ debug_scopes: std.ArrayList(debug.Scope) = .empty,
 scope: u32 = 0,
 written: u32 = 0,
 marks: std.ArrayList(debug.Mark) = .empty,
+/// Those of `ir.Func.vars`, once they are written.
+points: std.ArrayList(debug.Point) = .empty,
 names: std.ArrayList(debug.Name) = .empty,
 
 locals: std.AutoHashMapUnmanaged(Node.Index, Local) = .empty,
@@ -324,6 +326,14 @@ fn attempt(m: *Module, g: *Module.Global, insts: u32, full: bool, keep: bool) Er
     try l.closeBlocks();
     if (l.dynamic and machine.base(m.arch) != null) try l.endStacks();
 
+    if (m.o.debug_types) {
+        // Printers that know nothing of points would not say where these places begin.
+        f.vars.wanted = m.arch == .x86_64 or m.arch == .aarch64;
+        for (l.names.items) |*x| switch (l.locals.get(x.node) orelse continue) {
+            .slot, .pointer => |k| f.slots[k].name = 1,
+            .caller => {},
+        };
+    }
     if (full) {
         const simd = m.wasm.simd;
         try opt.optimize(&f, &s, .{
@@ -3452,6 +3462,13 @@ pub fn line(l: *Lower, loc: u32) Error!void {
     const file = try m.fileNumber(s.file);
     if (m.o.codeview) return m.print("\t.cv_loc {d} {d} {d} 0\n", .{ m.ranges.items.len, file, s.line });
     try m.print("\t.loc {d} {d} 0\n", .{ file, s.line });
+}
+
+/// Of the printers: the next of the places in the code where a variable comes or goes.
+pub fn point(l: *Lower, less: bool) Error!void {
+    const label = try l.m.localLabel("var");
+    try l.m.print("{s}:\n", .{label});
+    try l.points.append(l.arena, .{ .label = label, .less = less });
 }
 
 fn openScope(l: *Lower, node: Node.Index) Error!void {
