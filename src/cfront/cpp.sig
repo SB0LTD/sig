@@ -205,6 +205,11 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
     if (x.cpu.arch.isMips() and (s.pic or s.pie or x.cpu.arch.isMips64())) try s.text.appendSlice(arena, "#define __mips_abicalls 1\n");
     if (!s.pic and !s.pie) try s.text.appendSlice(arena, "#undef __pic__\n#undef __PIC__\n");
     if (s.pie) try s.text.appendSlice(arena, "#define __pie__ 2\n#define __PIE__ 2\n");
+    if (s.o.msvc and s.o.exceptions and x.cpu.arch != .x86) {
+        // In front of the program's macros.
+        const path = try std.fs.path.join(arena, &.{ job.lib_dir, "include", "__msvc_exceptions.h" });
+        try s.text.insertSlice(arena, 0, try std.fmt.allocPrint(arena, "#include \"{s}\"\n", .{path}));
+    }
     return s;
 }
 /// The word behind the option `name`, in the same or in the next argument.
@@ -924,7 +929,7 @@ const Backend = struct {
             .ret = l.ret,
             .ret_qt = undefined,
             .va = .{ .on = l.va.on },
-            .dynamic = l.dynamic,
+            .dynamic = l.dynamic or cxx.landing.byFrame(l),
             .touched_gp = l.touched_gp,
             .touched_sse = l.touched_sse,
             .pad_symbol = l.pad_symbol,
@@ -967,7 +972,7 @@ const Backend = struct {
         if (l.m.debug) |*d| {
             const r = c.ranges.items[ranges];
             // These registers have the same number in DWARF.
-            const keeps: ?u32 = if (!l.dynamic) null else if (machine.base(c.arch)) |reg| reg else null;
+            const keeps: ?u32 = if (!to.dynamic) null else if (machine.base(c.arch)) |reg| reg else null;
             try d.function(l, r.start, r.end, keeps);
         }
     }
@@ -1345,6 +1350,24 @@ test "exceptions as text" {
             std.debug.print("no '{s}' in:\n{s}\n", .{ part, text });
             return error.TestUnexpectedResult;
         };
+    };
+}
+
+test "exceptions of Visual C++" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const more =
+        \\struct A { virtual ~A(); int a; }; struct B { B(const B &); B(); ~B(); int b; }; struct C : A, virtual B { C(); };
+        \\void may(); int both(const char *s) { try { may(); throw C(); } catch (const B &b) { return b.b; } catch (const char *p) { return *p; } catch (C c) { throw; } try { throw s; } catch (...) {} return 0; }
+        \\void never() noexcept { A a; may(); }
+    ;
+    for ([_][]const u8{ "x86_64-windows-msvc", "aarch64-windows-msvc" }) |triple| for ([_][]const u8{ "-O0", "-O2" }) |level| {
+        try expectParts(try testText(arena.allocator(), test_exceptions, triple, &.{ "-S", level }), &.{
+            "\t.seh_handler __sig_eh_personality, @unwind, @except\n", "\t.seh_handlerdata\n", "_CxxThrowException", "__sig_eh_begin", "__sig_eh_resume", "__std_terminate",
+            "\"??_R0?AUE@@@8\"@IMGREL", "\"??_R0H@8\"",
+        });
+        try expectParts(try testText(arena.allocator(), more, triple, &.{ "-S", level }), &.{ "\"??_R0PEAD@8\"", "\"??_R0PEAX@8\"@IMGREL", "\"??0B@@QEAA@AEBU0@@Z\"@IMGREL", "__sig_eh_rethrow" });
+        for ([_][]const u8{ test_exceptions, more }) |source| _ = try testText(arena.allocator(), source, triple, &.{level});
     };
 }
 
