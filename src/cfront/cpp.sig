@@ -159,6 +159,14 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
             if (job.language == .assembly_with_cpp) return job.fail("'-CC' is not supported for assembly", .{});
             s.comments = x.emit == .preprocessed;
             s.macro_comments = s.comments;
+        } else if (cut(u8, arg, "-msve-vector-bits=")) |bits| {
+            if (job.target.cpu.arch != .aarch64) continue;
+            // `scalable`, and `512+` for at least so many: nothing that is known.
+            const n = std.fmt.parseInt(u16, if (eql(u8, bits, "scalable") or std.mem.endsWith(u8, bits, "+")) "0" else bits, 10) catch 1;
+            if (n % 128 != 0 or n > 2048) return job.fail("'{s}' is no size of the vectors of SVE", .{arg});
+            s.o.sve_bits = n;
+            try s.text.appendSlice(arena, "#undef __ARM_FEATURE_SVE_BITS\n");
+            if (n != 0) try s.text.print(arena, "#define __ARM_FEATURE_SVE_BITS {d}\n", .{n});
         } else if (eql(u8, arg, "-pthread")) {
             if (job.target.os.tag != .windows) try s.text.appendSlice(arena, "#define _REENTRANT 1\n");
         } else if (cfront.anyStart(arg, &.{ "-iprefix", "-iwithprefix" })) {
@@ -2081,6 +2089,8 @@ test "C++ with arm_sve.h: every function, and programs" {
         // The names of others: "Calls to them are mangled as vendor extended types".
         const parts = try testText(arena.allocator(), "#include <arm_sve.h>\nsvint8_t f(svint8_t a, svbool_t p) { return svneg_x(p, a); }\n", "aarch64-linux-gnu", &.{ "-isystem", "lib/include", "-S", level });
         try expectParts(parts, &.{ "_Z1fu10__SVInt8_tu10__SVBool_t:", ".variant_pcs _Z1fu10__SVInt8_tu10__SVBool_t", "bl _Z1fu10__SVInt8_tu10__SVBool_t.sve" });
+        const sized = "#include <arm_sve.h>\ntypedef svfloat32_t fixed __attribute__((arm_sve_vector_bits(512)));\nfixed f(fixed a) { return a + a; }\n";
+        try expectParts(try testText(arena.allocator(), sized, "aarch64-linux-gnu", &.{ "-isystem", "lib/include", "-S", "-msve-vector-bits=512", level }), &.{"_Z1f9__SVE_VLSIu13__SVFloat32_tLj512EE:"});
     }
 }
 

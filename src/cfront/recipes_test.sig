@@ -171,12 +171,31 @@ pub const program_sve =
     \\
 ;
 
+/// With -msve-vector-bits=512.
+pub const program_sized =
+    \\#include <arm_sve.h>
+    \\#if __ARM_FEATURE_SVE_BITS != 512
+    \\#error "bits"
+    \\#endif
+    \\typedef svfloat32_t fixed __attribute__((arm_sve_vector_bits(512)));
+    \\typedef svbool_t mask __attribute__((arm_sve_vector_bits(__ARM_FEATURE_SVE_BITS)));
+    \\typedef float plain __attribute__((vector_size(64)));
+    \\struct s { fixed v[2]; mask m; };
+    \\_Static_assert(sizeof(fixed) == 64 && _Alignof(fixed) == 16 && sizeof(mask) == 8 && _Alignof(mask) == 2 && sizeof(struct s) == 144, "layout");
+    \\fixed total;
+    \\fixed add(fixed a, fixed b, mask m) { return svadd_x(m, a, b * b); }
+    \\void keep(struct s *p, svfloat32_t v) { p->v[1] = v; p->m = svcmpgt(svptrue_b32(), v, 0.0f); total += add(p->v[0], v, p->m); }
+    \\float third(fixed v, plain w) { w = v; v = svneg_x(svptrue_b32(), w); return v[3] + w[2]; }
+    \\
+;
+
 /// What has to be an error with them, each with a part of its message.
 pub const wrong_sve = [_][2][]const u8{
     .{ "#include <arm_sve.h>\nsvint32_t f(svint32_t a, int n) { return svext(a, a, n); }\n", "has to be a constant" },
     .{ "#include <arm_sve.h>\nsvint32_t f(svint32_t a) { return svext(a, a, 64); }\n", "has to be a constant" },
     .{ "#include <arm_sve.h>\nsvint32_t f(svbool_t p, svint32_t a) { return svcadd(a, a, 180); }\n", "has to be a constant" },
     .{ "#include <arm_sve.h>\nuint64_t (*f)(void) = svcntb;\n", "address" },
+    .{ "#include <arm_sve.h>\ntypedef svint8_t fixed __attribute__((arm_sve_vector_bits(256)));\n", "needs -msve-vector-bits" },
 };
 
 /// What real programs do with them.

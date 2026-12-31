@@ -3109,6 +3109,7 @@ test "C with arm_sve.h: every function, and programs" {
         var c: Case = try .init(x[0]);
         defer c.deinit();
         _ = try testCompile(&c, recipes_test.program_sve, .c, &.{ x[1], "-c" });
+        _ = try testCompile(&c, recipes_test.program_sized, .c, &.{ x[1], "-c", "-msve-vector-bits=512" });
     }
 }
 
