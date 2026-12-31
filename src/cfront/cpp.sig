@@ -509,6 +509,7 @@ fn whole(job: *Job, x: *cfront.Flags) Error!void {
         defer job.gpa.free(mem);
         attempt(job, x, &s, .{ .source = source, .target = target, .predefined = text, .files = &files, .part = part }, mem) catch |e| switch (e) {
             error.NoSpace => {
+                if (@import("builtin").mode == .debug and part == 16) if (@errorReturnTrace()) |t| std.debug.dumpErrorReturnTrace(t);
                 part *= 2;
                 continue;
             },

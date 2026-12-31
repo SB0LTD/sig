@@ -237,7 +237,9 @@ pub fn defineSymbol(
                     old_decl = prev.node;
                 }
             },
-            .def, .constexpr => if (!prev.qt.isInvalid()) {
+            .def, .constexpr => if (prev.kind == .def and isReplaceable(p, prev.node, node) and qt.eqlQualified(prev.qt, p.comp)) {
+                old_decl = prev.node;
+            } else if (!prev.qt.isInvalid()) {
                 if (qt.isInvalid()) return null;
                 try p.err(tok, .redefinition, .{p.tokSlice(tok)});
                 try p.err(prev.tok, .previous_definition, .{});
@@ -260,6 +262,17 @@ pub fn defineSymbol(
         .val = val,
     });
     return old_decl;
+}
+
+/// `extern inline` with `gnu_inline` is only for inlining: the function itself may follow it.
+fn isReplaceable(p: *Parser, previous: Node.Index, new: Node.Index) bool {
+    if (new.get(&p.tree) != .function) return false;
+    const f = switch (previous.get(&p.tree)) {
+        .function => |f| f,
+        else => return false,
+    };
+    if (!f.@"inline" or !f.@"extern") return false;
+    return p.tree.attr_map.hasAttribute(previous, .gnu_inline);
 }
 
 /// Get a pointer to the named symbol in the innermost scope.
