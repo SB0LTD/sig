@@ -1,7 +1,8 @@
 //! A finished function for x86-64 as assembly text (AT&T), with its unwind directives.
 //!
-//! Every function has a frame pointer: `push rbp; mov rbp, rsp`, the saved registers, those of
-//! the vector registers Windows wants back, and the frame.
+//! The beginning of a function: `push rbp; mov rbp, rsp`, the saved registers, those of the vector
+//! registers Windows wants back, and the frame. Without a frame pointer (`Text.bare`) the first two
+//! are not there and the frame is 8 bytes larger, if there is one or a call: so it stays aligned.
 
 const std = @import("std");
 const opt = @import("sig_opt");
@@ -25,6 +26,9 @@ const Text = struct {
     extra: u32,
     saved_sse: u32,
     frame: emit.Frame = undefined,
+    /// No frame pointer.
+    bare: bool = false,
+    has_call: bool = false,
     loc: u32 = 0,
     /// A jump may go behind the last instruction; a return address must not.
     open: bool = true,
@@ -65,10 +69,62 @@ const Text = struct {
         return -pushed - @as(i32, @intCast(t.extra)) - size + up16(size) + 16 * @as(i32, @intCast(i));
     }
 
+    fn reserve(t: *Text, total: u32) Error!void {
+        if (!(t.m.format == .coff or t.m.o.probe) or total <= 4096) {
+            try t.p("\tsubq ${d}, %rsp\n", .{total});
+        } else if (total <= 5 * 4096) {
+            // Windows gives the stack out page by page, and elsewhere that is asked for.
+            for (0..total / 4096) |_| try t.p("\tsubq $4096, %rsp\n\torq $0, (%rsp)\n", .{});
+            if (total % 4096 != 0) try t.p("\tsubq ${d}, %rsp\n", .{total % 4096});
+        } else {
+            try t.p("\tleaq -{d}(%rsp), %r11\n1:\tsubq $4096, %rsp\n\torq $0, (%rsp)\n\tcmpq %r11, %rsp\n\tja 1b\n\tmovq %r11, %rsp\n", .{total});
+        }
+    }
+    /// The bytes between the saved registers and rsp, without a frame pointer.
+    fn bareSize(t: *const Text) u32 {
+        return if (t.frame.size != 0 or t.has_call) t.frame.size + 8 else 0;
+    }
+    fn beginBare(t: *Text) Error!void {
+        var k: u32 = 0;
+        for (0..16) |n| if ((t.frame.saved_gp >> @intCast(n)) & 1 != 0) {
+            const name = gp(@intCast(n), .i64);
+            k += 1;
+            try t.p("\tpushq {s}\n", .{name});
+            try t.cfi("\t.cfi_def_cfa_offset {d}\n\t.cfi_offset {s}, -{d}\n", .{ 8 + 8 * k, name, 8 + 8 * k });
+            try t.seh("\t.seh_pushreg {s}\n", .{name});
+        };
+        const total = t.bareSize();
+        if (total != 0) {
+            try t.reserve(total);
+            try t.cfi("\t.cfi_def_cfa_offset {d}\n", .{8 + 8 * k + total});
+            try t.seh("\t.seh_stackalloc {d}\n", .{total});
+        }
+        try t.seh("\t.seh_endprologue\n", .{});
+    }
+    fn leaveBare(t: *Text) Error!void {
+        const total = t.bareSize();
+        if (total == 0 and t.frame.saved_gp == 0) return;
+        try t.cfi("\t.cfi_remember_state\n", .{});
+        var left = 8 + 8 * @as(u32, @popCount(t.frame.saved_gp));
+        if (total != 0) {
+            try t.p("\taddq ${d}, %rsp\n", .{total});
+            try t.cfi("\t.cfi_def_cfa_offset {d}\n", .{left});
+        }
+        var k: u8 = 16;
+        while (k > 0) {
+            k -= 1;
+            if ((t.frame.saved_gp >> @intCast(k)) & 1 == 0) continue;
+            try t.p("\tpopq {s}\n", .{gp(k, .i64)});
+            left -= 8;
+            try t.cfi("\t.cfi_def_cfa_offset {d}\n", .{left});
+        }
+    }
+
     pub fn begin(t: *Text, fr: emit.Frame) Error!void {
         t.frame = fr;
-        const windows = t.m.format == .coff;
         if (t.m.o.branches.landing) try t.p("\tendbr64\n", .{});
+        if (fr.realign != 0) t.bare = false;
+        if (t.bare) return t.beginBare();
         try t.p("\tpushq %rbp\n", .{});
         try t.cfi("\t.cfi_def_cfa_offset 16\n\t.cfi_offset %rbp, -16\n", .{});
         try t.seh("\t.seh_pushreg %rbp\n", .{});
@@ -85,15 +141,7 @@ const Text = struct {
         };
         const total = t.extra + fr.size;
         if (total != 0) {
-            if (!(windows or t.m.o.probe) or total <= 4096) {
-                try t.p("\tsubq ${d}, %rsp\n", .{total});
-            } else if (total <= 5 * 4096) {
-                // Windows gives the stack out page by page, and elsewhere that is asked for.
-                for (0..total / 4096) |_| try t.p("\tsubq $4096, %rsp\n\torq $0, (%rsp)\n", .{});
-                if (total % 4096 != 0) try t.p("\tsubq ${d}, %rsp\n", .{total % 4096});
-            } else {
-                try t.p("\tleaq -{d}(%rsp), %r11\n1:\tsubq $4096, %rsp\n\torq $0, (%rsp)\n\tcmpq %r11, %rsp\n\tja 1b\n\tmovq %r11, %rsp\n", .{total});
-            }
+            try t.reserve(total);
             if (!t.byFrame()) try t.seh("\t.seh_stackalloc {d}\n", .{total});
         }
         if (fr.realign != 0) try t.p("\tandq $-{d}, %rsp\n", .{fr.realign});
@@ -110,6 +158,12 @@ const Text = struct {
 
     /// The end of the function. `m.imm` 2: it goes on at the address in `m.a`, with the caller's stack.
     fn leave(t: *Text, m: emit.M) Error!void {
+        if (t.bare) {
+            try t.leaveBare();
+            if (m.imm == 2) try t.p("\tjmpq *%{s}\n", .{gp(m.a, .i64)}) else try t.p("\tretq\n", .{});
+            if (t.bareSize() != 0 or t.frame.saved_gp != 0) try t.cfi("\t.cfi_restore_state\n", .{});
+            return;
+        }
         var i: u32 = 0;
         for (0..16) |n| if ((t.saved_sse >> @intCast(n)) & 1 != 0) {
             try t.p("\tmovups {d}(%rbp), %xmm{d}\n", .{ t.vectorAt(i), n });
@@ -762,6 +816,8 @@ pub fn write(l: *Function, s: *ir.Scratch) Error!void {
         .dynamic = l.dynamic,
         .extra = conf.extra,
         .saved_sse = vectors,
+        .bare = vectors == 0 and !soft.keepsFrame(l) and !emit.namesFrame(f),
+        .has_call = emit.hasCall(f),
     };
     _ = try emit.run(f, s, conf, &r, &t);
     if (t.open) try m.print("\tud2\n", .{});

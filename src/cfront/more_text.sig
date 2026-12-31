@@ -563,7 +563,7 @@ pub fn write(l: *Function, s: *ir.Scratch) Error!void {
                 .float = !m.o.soft,
                 .stack_align = if (wide) 16 else 8,
                 .saved_sse = if (m.o.soft) 0 else machine.saved(m.arch).sse,
-                .frame = true,
+                .frame = soft.keepsFrame(l),
                 .varargs = if (!l.va.on) .no else if (wide) .above else .home,
                 .gp = if (!pic) .none else if (wide) .kept else .lost,
                 .probe = m.o.probe,
@@ -593,7 +593,7 @@ pub fn write(l: *Function, s: *ir.Scratch) Error!void {
                 .ldbrx = x.ldbrx,
                 .p9 = x.p9,
                 .elfv1 = x.elfv1,
-                .frame = true,
+                .frame = soft.keepsFrame(l),
                 .probe = m.o.probe,
             };
             try Ppc.cpu.select(f, s, conf);

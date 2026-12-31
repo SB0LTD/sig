@@ -502,7 +502,7 @@ pub fn write(l: *Function, s: *ir.Scratch) Error!void {
             .distinct_ops = m.z.distinct_ops,
             .load_store_on_cond = m.z.load_store_on_cond,
             .miscellaneous_extensions_3 = m.z.miscellaneous_extensions_3,
-            .frame = true,
+            .frame = soft.keepsFrame(l),
             .varargs = l.va.on,
             .floats = !m.o.soft,
             .probe = m.o.probe,
@@ -521,7 +521,7 @@ pub fn write(l: *Function, s: *ir.Scratch) Error!void {
         .popc = m.sparc.popc,
         .fmaf = m.sparc.fmaf,
         .vis3 = m.sparc.vis3,
-        .frame = true,
+        .frame = soft.keepsFrame(l),
         .varargs = l.va.on,
         .probe = m.o.probe,
     };

@@ -324,7 +324,7 @@ pub fn write(l: *Function, s: *ir.Scratch) Error!void {
     try soft.run(l);
     if (m.arch == .loongarch64) {
         try opt.loongarch64.select(f, s);
-        var conf: opt.loongarch64.Config = .{ .in_order = m.in_order, .frame = true, .varargs = l.va.on, .probe = m.o.probe };
+        var conf: opt.loongarch64.Config = .{ .in_order = m.in_order, .frame = soft.keepsFrame(l), .varargs = l.va.on, .probe = m.o.probe };
         conf.f = m.loong.f and !m.o.soft;
         conf.d = m.loong.d and conf.f and !m.o.soft_double;
         // Nobody has asked for them back.
@@ -348,7 +348,7 @@ pub fn write(l: *Function, s: *ir.Scratch) Error!void {
         .zbb = cpu.zbb,
         .zbs = cpu.zbs,
         .c = false,
-        .frame = true,
+        .frame = soft.keepsFrame(l),
         .varargs = l.va.on,
         .probe = m.o.probe,
     };

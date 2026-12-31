@@ -203,7 +203,7 @@ pub fn write(l: *Function, s: *ir.Scratch) Error!void {
         .float = !m.o.soft,
         .round = m.m68k.round,
         .in_align = machine.stackAlign(.m68k),
-        .frame = true,
+        .frame = soft.keepsFrame(l),
         .dynamic = l.dynamic,
         .probe = m.o.probe,
         .how = how,

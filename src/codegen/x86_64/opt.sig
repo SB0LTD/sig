@@ -339,6 +339,8 @@ fn write(cg: *CodeGen, cx: *const front.Ctx, func: *const InternPool.Key.Func, c
         .addresses = !cg.pt.zcu.comp.config.pic and cg.target.ofmt == .elf and cg.mod.code_model != .large,
         .first_entry = cg.mir_table.items.len,
         .line = .{ .line = func.rbrace_line, .column = func.rbrace_column },
+        // On Windows the tables say what every function pushes (link/Coff/unwind.sig).
+        .bare = cg.mod.omit_frame_pointer and cg.target.ofmt != .coff and !emit.hasCall(&f) and !emit.namesFrame(&f),
         .saves = if (saved_sse == 0) null else .{ .regs = lostLow(&f), .exits = try s.take(Mir.Inst.Index, f.nb) },
     };
     defer sink.points.deinit(cg.gpa);
@@ -363,6 +365,8 @@ const Sink = struct {
     first_entry: usize,
     line: struct { line: u32, column: u32 },
     frame: emit.Frame = undefined,
+    /// Nothing is on the stack but the return address: no call, no frame, no frame pointer.
+    bare: bool,
     /// The last place told, and the inlined function that is open: `ir.Func.places`, `scopes`.
     loc: u32 = 0,
     /// Vector registers to give back. Which ones is known at the end, `patch` writes the code.
@@ -478,6 +482,11 @@ const Sink = struct {
         const cg = s.cg;
         s.frame = fr;
         if (cg.mod.branches().landing) try cg.asmOpOnly(.{ ._64, .endbr });
+        s.bare = s.bare and fr.size == 0 and fr.realign == 0 and fr.saved_gp == 0 and s.saves == null;
+        if (s.bare) {
+            if (!cg.mod.strip) try cg.asmPseudo(.pseudo_dbg_prologue_end_none);
+            return;
+        }
         try cg.asmRegister(.{ ._, .push }, .rbp);
         try cg.asmPseudoImmediate(.pseudo_cfi_adjust_cfa_offset_i_s, .s(8));
         try cg.asmPseudoRegisterImmediate(.pseudo_cfi_rel_offset_ri_s, .rbp, .s(0));
@@ -497,6 +506,26 @@ const Sink = struct {
         }
         if (!cg.mod.strip) try cg.asmPseudo(.pseudo_dbg_prologue_end_none);
     }
+    /// Returns, or goes on in the function of a tail call.
+    fn end(s: *Sink, m: *const emit.M) !void {
+        const cg = s.cg;
+        switch (m.imm) {
+            0 => try cg.asmOpOnly(.{ ._, .ret }),
+            1 => {
+                // Through a register: an address is found in every kind of file.
+                const to = r(opt.regalloc.scratch_gp, .i64);
+                try cg.asmRegisterMemory(.{ ._, .lea }, to, .{
+                    .base = .{ .nav = switch (s.syms[m.aux]) {
+                        .nav => |x| x,
+                        else => return error.Unsupported,
+                    } },
+                    .mod = .{ .rm = .{ .size = .qword } },
+                });
+                try cg.asmRegister(.{ ._mp, .j }, to);
+            },
+            else => try cg.asmRegister(.{ ._mp, .j }, r(m.a, .i64)),
+        }
+    }
     pub fn label(s: *Sink, b: B) !void {
         s.labels[b] = @intCast(s.cg.mir_instructions.len);
     }
@@ -510,12 +539,12 @@ const Sink = struct {
     }
     fn patch(s: *Sink) !void {
         // A block that is never reached may be empty and last: jumps want an instruction.
-        const end = s.cg.mir_instructions.len;
+        const last = s.cg.mir_instructions.len;
         const table = s.cg.mir_table.items[s.first_entry..];
         if (for (s.fix[0..s.nfix]) |x| {
-            if (s.labels[x.to] == end) break true;
+            if (s.labels[x.to] == last) break true;
         } else for (table) |x| {
-            if (s.labels[x] == end) break true;
+            if (s.labels[x] == last) break true;
         } else false) try s.cg.asmOpOnly(.{ ._2, .ud });
         for (table) |*x| x.* = s.labels[x.*];
         const data = s.cg.mir_instructions.items(.data);
@@ -710,6 +739,7 @@ const Sink = struct {
                 try s.goScope(0);
                 if (!cg.mod.strip) _ = try cg.addInst(.{ .tag = .pseudo, .ops = .pseudo_dbg_epilogue_begin_line_column, .data = .{ .line_column = .{ .line = s.line.line, .column = s.line.column } } });
                 s.loc = 0;
+                if (s.bare) return s.end(&m);
                 const n: i32 = @popCount(s.frame.saved_gp);
                 if (s.saves) |*x| {
                     if (x.n == x.exits.len) return error.NoSpace;
@@ -726,22 +756,7 @@ const Sink = struct {
                 }
                 try cg.asmRegister(.{ ._, .pop }, .rbp);
                 try cg.asmPseudoRegisterImmediate(.pseudo_cfi_def_cfa_ri_s, .rsp, .s(8));
-                switch (m.imm) {
-                    0 => try cg.asmOpOnly(.{ ._, .ret }),
-                    1 => {
-                        // Through a register: an address is found in every kind of file.
-                        const to = r(opt.regalloc.scratch_gp, .i64);
-                        try cg.asmRegisterMemory(.{ ._, .lea }, to, .{
-                            .base = .{ .nav = switch (s.syms[m.aux]) {
-                                .nav => |x| x,
-                                else => return error.Unsupported,
-                            } },
-                            .mod = .{ .rm = .{ .size = .qword } },
-                        });
-                        try cg.asmRegister(.{ ._mp, .j }, to);
-                    },
-                    else => try cg.asmRegister(.{ ._mp, .j }, r(m.a, .i64)),
-                }
+                try s.end(&m);
                 // Code of other blocks may follow: the frame is there again.
                 try cg.asmPseudoRegisterImmediate(.pseudo_cfi_def_cfa_ri_s, .rbp, .s(16));
             },

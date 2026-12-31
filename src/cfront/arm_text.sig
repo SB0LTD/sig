@@ -13,6 +13,7 @@ const arm32 = opt.arm32;
 const as = arm32.as;
 const Function = @import("Function.sig");
 const Module = @import("Module.sig");
+const soft_ = @import("soft.sig");
 const machine = @import("machine.sig");
 const x86_64 = @import("x86_64_text.sig");
 const Around = x86_64.Around;
@@ -317,7 +318,7 @@ pub fn write(l: *Function, s: *ir.Scratch) Error!void {
             .double => .double,
         },
         .neon = cpu.neon,
-        .frame = true,
+        .frame = soft_.keepsFrame(l),
         .varargs = l.va.on,
         .probe = m.o.probe or m.format == .coff,
         .udiv = try m.library("__aeabi_uidiv"),

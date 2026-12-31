@@ -7,6 +7,7 @@ const std = @import("std");
 const opt = @import("sig_opt");
 const Loc = opt.ir.Loc;
 const Module = @import("Module.sig");
+const Function = @import("Function.sig");
 const general_only = @import("../codegen/general_only.sig");
 const cfront = @import("cfront.sig");
 const machine = @import("machine.sig");
@@ -192,4 +193,10 @@ pub fn run(l: anytype) Error!void {
 /// without floats of a program that wants to see where the others are used (-mno-implicit-float).
 pub fn isGeneral(l: anytype) bool {
     return (l.m.o.general_only or !l.m.o.implicit_float) and !opt.softfloat.hasFloats(l.f);
+}
+
+/// Whether the function has a frame pointer although nothing in it may need one. With `l.dynamic` its
+/// variables are found from it.
+pub fn keepsFrame(l: *const Function) bool {
+    return !l.m.o.omit_frame_pointer or l.dynamic;
 }

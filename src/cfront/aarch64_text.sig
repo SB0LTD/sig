@@ -320,7 +320,7 @@ pub fn write(l: *Function, s: *ir.Scratch) Error!void {
     const conf: arm64.Config = .{
         .general = general,
         .lse = m.lse,
-        .frame = true,
+        .frame = soft.keepsFrame(l),
         .probe = m.o.probe or m.format == .coff,
         .dynamic = l.dynamic,
         .landing = m.o.branches.landing,

@@ -8536,6 +8536,8 @@ fn initHeaders(
             .addralign = addr_align,
             .entsize = @intCast(addr_align.toByteUnits()),
             .node_tag = .custom,
+            // `.toc` has to be near.
+            .header = if (machine == .PPC64) .none else null,
         });
         {
             const init_plt_size = plt.entry_size * plt.header_entries;
@@ -10502,18 +10504,20 @@ fn mapInputSection(elf: *Elf, opts: struct {
             break :existing @fromBackingInt(@intCast(gop.index + 1)); // +1 to account for SHN_UDNEF
         }
         errdefer assert(elf.section_by_name.pop().?.key == name_ref);
+        // Addresses, read relative to `.TOC.` with 16 bits.
+        const near_got = elf.ehdrMachine() == .PPC64 and elf.ehdrType() != .REL and std.mem.eql(u8, name, ".toc");
         const parent_node: MappedFile.Node.Index = parent: {
             if (!opts.flags.ALLOC) break :parent elf.ni.elf;
             if (opts.flags.EXECINSTR) break :parent elf.ni.text;
             if (opts.flags.TLS) break :parent elf.ni.tls.unwrap().?;
-            // Addresses, read relative to `.TOC.` with 16 bits: near `.got`.
-            if (elf.ehdrMachine() == .PPC64 and std.mem.eql(u8, name, ".toc")) break :parent elf.ni.data_rel_ro;
+            if (near_got) break :parent elf.ni.data_rel_ro;
             if (opts.flags.WRITE) break :parent elf.ni.data;
             break :parent elf.ni.rodata;
         };
         assert(gop.index == elf.shdrs.items.len);
         return elf.addSection(parent_node, .{
             .name = name,
+            .header = if (near_got) .wrap(elf.shndx.got.node(elf)) else null,
             .type = switch (opts.type) {
                 else => unreachable,
                 .PROGBITS => .NULL, // size is 0
@@ -14202,6 +14206,8 @@ fn addSection(elf: *Elf, segment_ni: MappedFile.Node.Index, opts: struct {
     addralign: Alignment = .@"1",
     entsize: std.elf.Word = 0,
     node_align: Alignment = .@"1",
+    /// At the beginning of the segment: the first one there, or right behind another one like that.
+    header: ?MappedFile.Node.Index.Optional = null,
     /// `null` means no `MappedFile.Node` should be created.
     node_tag: ?Section.NodeTag,
 }) Error!Section.Index {
@@ -14264,12 +14270,17 @@ fn addSection(elf: *Elf, segment_ni: MappedFile.Node.Index, opts: struct {
     assert(opts.addralign.check(opts.size));
     const oni: MappedFile.Node.Index.Optional = if (opts.node_tag) |node_tag| oni: {
         assert(opts.type != .NOBITS);
-        break :oni .wrap(elf.addNodeAssumeCapacity(try parent_ni.addFloatingChild(gpa, &elf.mf, .{
+        const options: MappedFile.Node.AddOptions = .{
             .size = opts.node_align.forward(opts.size),
             .alignment = opts.addralign.max(opts.node_align),
             .resized = opts.size > 0,
             .bubbles_moved = opts.flags.ALLOC, // see handling in `flushMoved`
-        }), switch (node_tag) {
+        };
+        const place = if (elf.ehdrType() == .REL) null else opts.header;
+        break :oni .wrap(elf.addNodeAssumeCapacity(if (place) |after|
+            try parent_ni.addHeaderChildAfter(gpa, &elf.mf, after, options)
+        else
+            try parent_ni.addFloatingChild(gpa, &elf.mf, options), switch (node_tag) {
             .well_known => .{ .well_known_section = shndx },
             .custom => .{ .custom_section = shndx },
         }));
