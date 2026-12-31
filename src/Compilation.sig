@@ -128,6 +128,13 @@ queued_jobs: QueuedJobs,
 /// These jobs are to invoke the Clang compiler to create an object file, which
 /// gets linked with the Compilation.
 c_object_work_queue: std.Deque(*CObject),
+/// `-flto` without LLVM: what C files may copy from each other.
+c_lto: union(enum) {
+    off,
+    /// Objects are only made to see what they have.
+    collecting,
+    packages: struct { bytes: []const u8, digest: [32]u8 },
+} = .off,
 
 /// These jobs are to invoke the RC compiler to create a compiled resource file (.res), which
 /// gets linked with the Compilation.
@@ -4624,6 +4631,15 @@ fn dispatchPrelinkWork(comp: *Compilation, main_progress_node: std.Progress.Node
         }
     }
 
+    defer switch (comp.c_lto) {
+        .packages => |p| {
+            comp.gpa.free(p.bytes);
+            comp.c_lto = .off;
+        },
+        else => {},
+    };
+    if (comp.wantsCLto()) comp.collectCLto(main_progress_node);
+
     while (comp.c_object_work_queue.popFront()) |c_object| {
         prelink_group.async(io, workerUpdateCObject, .{
             comp, c_object, main_progress_node,
@@ -5160,6 +5176,64 @@ pub fn translateC(
     };
 }
 
+/// Whether functions are copied from one C file to another. Not into a library that others link:
+/// what a program replaces there has to be replaced everywhere.
+fn wantsCLto(comp: *const Compilation) bool {
+    if (!have_cfront or comp.config.lto == .none or comp.config.c_frontend != .aro or comp.clang_preprocessor_mode != .no) return false;
+    if (comp.config.output_mode == .Obj or (comp.config.output_mode == .Lib and comp.config.link_mode == .static)) return false;
+    var files: usize = comp.c_object_work_queue.len;
+    if (files == 0) return false;
+    for (comp.link_inputs) |input| files += @intFromBool(input == .object);
+    return files > 1;
+}
+
+/// Makes every C object once and keeps what its section `.sig_lto` has for the others. Objects of the
+/// command line have it too; those in archives do not count, since another file may come before them.
+/// Without memory, or when an object is damaged, less is copied; nothing else changes.
+fn collectCLto(comp: *Compilation, prog_node: std.Progress.Node) void {
+    const io = comp.io;
+    const gpa = comp.gpa;
+    const packages = @import("cfront/packages.sig");
+    comp.c_lto = .collecting;
+    {
+        var group: Io.Group = .init;
+        defer group.cancel(io);
+        for (0..comp.c_object_work_queue.len) |i| {
+            group.async(io, workerUpdateCObject, .{ comp, comp.c_object_work_queue.at(i), prog_node });
+        }
+        group.await(io) catch |err| switch (err) {
+            error.Canceled => unreachable, // see swapCancelProtection in dispatchPrelinkWork
+        };
+    }
+    comp.c_lto = .off;
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(gpa);
+    const format = comp.getTarget().ofmt;
+    const one = struct {
+        fn add(c: *Compilation, list: *std.ArrayList(u8), path: Cache.Path, f: std.Target.ObjectFormat) void {
+            const object = path.root_dir.handle.readFileAlloc(c.io, path.sub_path, c.gpa, .unlimited) catch return;
+            defer c.gpa.free(object);
+            const mark = list.items.len;
+            packages.collect(c.gpa, list, object, f) catch {
+                list.items.len = mark;
+            };
+        }
+    };
+    for (0..comp.c_object_work_queue.len) |i| switch (comp.c_object_work_queue.at(i).status) {
+        .success => |x| one.add(comp, &bytes, x.object_path, format),
+        // The second time says the same again.
+        else => {},
+    };
+    for (comp.link_inputs) |input| switch (input) {
+        .object => |x| one.add(comp, &bytes, x.path, format),
+        else => {},
+    };
+    if (bytes.items.len == 0) return;
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes.items, &digest, .{});
+    comp.c_lto = .{ .packages = .{ .bytes = bytes.toOwnedSlice(gpa) catch return, .digest = digest } };
+}
+
 fn workerUpdateCObject(
     comp: *Compilation,
     c_object: *CObject,
@@ -5494,6 +5568,10 @@ fn compileWithoutClang(
             else => return comp.failCObj(c_object, "'{t}' files need Clang", .{ext}),
         },
         .args = try std.mem.concat(arena, []const u8, &.{ undefined_traps, args }),
+        .packages = switch (comp.c_lto) {
+            .packages => |p| p.bytes,
+            else => "",
+        },
     };
     const failed = if (cfront.compile(&job)) |_| false else |err| switch (err) {
         error.OutOfMemory => |e| return e,
@@ -5575,6 +5653,10 @@ fn updateCObject(
     man.hash.addOptionalBytes(comp.emit_asm);
     man.hash.addOptionalBytes(comp.emit_llvm_ir);
     man.hash.addOptionalBytes(comp.emit_llvm_bc);
+    switch (comp.c_lto) {
+        .packages => |*p| man.hash.addBytes(&p.digest),
+        else => {},
+    }
 
     try cache_helpers.hashCSource(&man, c_object.src);
 
@@ -5987,6 +6069,7 @@ fn updateCObject(
         },
     };
 
+    if (comp.c_lto == .collecting) return;
     try comp.queuePrelinkTasks(&.{.{ .load_object = c_object.status.success.object_path }});
 }
 

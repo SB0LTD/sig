@@ -13,6 +13,7 @@ const ir = opt.ir;
 const whole = opt.whole;
 const machine = @import("machine.sig");
 const Lower = @import("Lower.sig");
+const Lto = @import("Lto.sig");
 const Module = @import("Module.sig");
 const Error = Module.Error;
 
@@ -29,7 +30,12 @@ later: bool = false,
 globals: std.AutoHashMapUnmanaged(u32, *Module.Global) = .empty,
 
 const Blob = struct { sym: u32, text: []const u8 };
-pub const Fn = struct { kept: whole.Kept, blobs: []const Blob };
+pub const Fn = struct {
+    kept: whole.Kept,
+    blobs: []const Blob,
+    /// From another file: its symbols.
+    outside: ?*const Lto.Pack = null,
+};
 
 pub fn deinit(x: *Inline, gpa: std.mem.Allocator) void {
     gpa.free(x.mem);
@@ -37,8 +43,18 @@ pub fn deinit(x: *Inline, gpa: std.mem.Allocator) void {
     x.globals.deinit(gpa);
 }
 
+/// At least `size` bytes for a function that is only looked at.
+pub fn memory(m: *Module, size: usize) Error![]align(16) u8 {
+    if (m.inl.mem.len < size) {
+        m.gpa.free(m.inl.mem);
+        m.inl.mem = &.{};
+        m.inl.mem = try m.gpa.alignedAlloc(u8, .@"16", size);
+    }
+    return m.inl.mem;
+}
+
 /// Whether the function that runs is this one, and may be copied.
-fn isEligible(m: *const Module, g: *const Module.Global) bool {
+pub fn isEligible(m: *const Module, g: *const Module.Global) bool {
     if (g.kind != .function or g.def == null or g.noinline_ or g.noreturn_ or g.naked or g.interrupt or g.returns_twice) return false;
     if (g.alias != null or g.ifunc != null or g.weakref != null) return false;
     if (g.isLocal()) return true;
@@ -48,7 +64,7 @@ fn isEligible(m: *const Module, g: *const Module.Global) bool {
 }
 
 /// Lowers `g` once, only to see whether its callers want a copy.
-fn look(m: *Module, g: *Module.Global) Error!void {
+pub fn look(m: *Module, g: *Module.Global) Error!void {
     if (g.looked_at) return;
     g.looked_at = true;
     if (!isEligible(m, g)) return;
@@ -120,23 +136,36 @@ fn numberOf(m: *Module, g: *Module.Global) u32 {
 /// Puts copies in place of the calls in `l` that are worth it.
 pub fn run(l: *Lower, g: *Module.Global, s: *ir.Scratch) Error!void {
     if (!l.f.has_call) return;
-    var host: Host = .{ .l = l };
+    var host: Host = .{ .m = l.m };
+    defer {
+        l.touched_gp |= host.gp;
+        l.touched_sse |= host.sse;
+    }
     whole.run(l.f, s, numberOf(l.m, g), .{ .small = l.m.o.small }, &host) catch |e| return host.failure orelse e;
 }
 
-const Host = struct {
-    l: *Lower,
+pub const Host = struct {
+    m: *Module,
+    /// Registers that text in the copies writes.
+    gp: u32 = 0,
+    sse: u32 = 0,
+    /// Only functions no other file can name, and those that have to be copied.
+    only_local: bool = false,
     /// What `ir.Error` has no name for.
     failure: ?Error = null,
 
     pub fn find(h: *Host, sym: u32) ir.Error!?*const whole.Kept {
-        const m = h.l.m;
-        const g = m.inl.globals.get(sym) orelse return null;
-        look(m, g) catch |e| {
+        return h.search(sym) catch |e| {
             h.failure = e;
             return error.Unsupported;
         };
-        const k = g.kept orelse return null;
+    }
+    fn search(h: *Host, sym: u32) Error!?*const whole.Kept {
+        const m = h.m;
+        const g = m.inl.globals.get(sym);
+        if (g) |x| if (h.only_local and !x.isLocal() and !x.always_inline) return null;
+        if (g) |x| try look(m, x);
+        const k = (if (g) |x| x.kept else null) orelse (if (h.only_local) null else try Lto.find(m, sym, g)) orelse return null;
         if (!m.o.inlining and k.kept.wish != .always) return null;
         return &k.kept;
     }
@@ -145,16 +174,15 @@ const Host = struct {
         return false;
     }
     pub fn symbols(h: *Host, k: *const whole.Kept) ir.Error![]const u32 {
-        const m = h.l.m;
-        const x = &m.inl;
+        const x = &h.m.inl;
         const of: *const Fn = @alignCast(@fieldParentPtr("kept", k));
-        return h.numbers(of, x) catch |e| {
+        return (if (of.outside != null) Lto.numbers(h.m, of) else h.numbers(of, x)) catch |e| {
             h.failure = e;
             return error.Unsupported;
         };
     }
     fn numbers(h: *Host, of: *const Fn, x: *Inline) Error![]const u32 {
-        const m = h.l.m;
+        const m = h.m;
         for (x.changed) |y| x.same.items[y.sym] = y.sym;
         x.changed = &.{};
         const known = m.syms.items.len;
@@ -165,8 +193,8 @@ const Host = struct {
         return x.same.items;
     }
     pub fn took(h: *Host, k: *const whole.Kept) void {
-        h.l.touched_gp |= k.gp;
-        h.l.touched_sse |= k.sse;
+        h.gp |= k.gp;
+        h.sse |= k.sse;
     }
 };
 

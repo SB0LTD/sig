@@ -261,12 +261,7 @@ fn undo(m: *Module, text: usize, files: usize) void {
 
 /// Lowers `g` for `Inline.keep`.
 pub fn keepFunction(m: *Module, g: *Module.Global, insts: u32) Error!void {
-    const size = @as(usize, insts) * 260 + (1 << 16);
-    if (m.inl.mem.len < size) {
-        m.gpa.free(m.inl.mem);
-        m.inl.mem = &.{};
-        m.inl.mem = try m.gpa.alignedAlloc(u8, .@"16", size);
-    }
+    _ = try Inline.memory(m, @as(usize, insts) * 260 + (1 << 16));
     return attempt(m, g, insts, true, true);
 }
 

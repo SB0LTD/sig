@@ -479,7 +479,8 @@ pub fn resolve(options: Options) ResolveError!Config {
             break :b false;
         }
 
-        if (options.lto != null and options.lto != .none) {
+        // Only LLVM's own form of LTO needs its linker; `src/cfront/Lto.sig` is the other one.
+        if (options.lto != null and options.lto != .none and (use_llvm or c_frontend == .clang)) {
             if (options.use_lld == false) return error.LtoRequiresLld;
             break :b true;
         }
@@ -607,10 +608,8 @@ pub fn resolve(options: Options) ResolveError!Config {
 
     const lto: std.sig.LtoMode = b: {
         if (!use_lld) {
-            // Sig ld LTO support is tracked by
-            // https://github.com/ziglang/Sig/issues/8680
-            if (options.lto != null and options.lto != .none) return error.LtoRequiresLld;
-            break :b .none;
+            if (options.lto != null and options.lto != .none and (use_llvm or c_frontend == .clang)) return error.LtoRequiresLld;
+            break :b options.lto orelse .none;
         }
 
         if (options.lto) |x| break :b x;
@@ -680,6 +679,9 @@ pub fn resolve(options: Options) ResolveError!Config {
         // program grows past 256 KiB. This can only be accomplished with function sections.
         if (target.cpu.arch.isXtensa()) break :b true;
 
+        // What has been copied to all its callers can go then.
+        if (lto != .none) break :b true;
+
         break :b switch (backend) {
             // LLVM uses short branches on these targets and is not capable of intelligently using
             // long branches when the output object grows big enough. So on these targets, it makes
@@ -714,7 +716,7 @@ pub fn resolve(options: Options) ResolveError!Config {
 
     const data_sections = b: {
         if (options.data_sections) |x| break :b x;
-        break :b false;
+        break :b lto != .none;
     };
 
     return .{

@@ -17,6 +17,7 @@ const Visibility = Attribute.Args.Visibility;
 const Data = @import("Data.sig");
 const Lower = @import("Lower.sig");
 const Inline = @import("Inline.sig");
+const Lto = @import("Lto.sig");
 const machine = @import("machine.sig");
 const wasm_text = @import("wasm_text.sig");
 
@@ -56,6 +57,8 @@ pub const Options = struct {
     vectorize: bool = true,
     /// `switch` may jump through a table.
     jump_tables: bool = true,
+    /// The object says what other files may copy.
+    lto: bool = false,
 };
 
 /// What a processor of ARM's 32-bit kind has.
@@ -284,6 +287,10 @@ mem: []align(16) u8 = &.{},
 inl: Inline = .{},
 /// How many functions have a `Global.number`.
 numbered: u32 = 0,
+lto: Lto = .{},
+/// Sections `.sig_lto` of other files, and whose functions may be mixed with those of this one.
+packages: []const u8 = "",
+key: opt.lto.Key = @splat(0),
 
 /// A variable of a function that lives as long as the program, or a static compound literal.
 pub const Static = struct { link: []const u8, sym: u32, qt: QualType, init: ?Node.Index, node: Node.Index, thread_local: bool, alignment: u32, section: ?[]const u8, is_const: bool, done: bool = false };
@@ -308,6 +315,7 @@ pub fn deinit(m: *Module) void {
     m.indirect.deinit(gpa);
     m.ranges.deinit(gpa);
     m.inl.deinit(gpa);
+    m.lto.deinit(gpa);
     m.gpa.free(m.mem);
 }
 
@@ -736,6 +744,7 @@ pub fn run(m: *Module) Error!void {
         const root = !g.isLocal() or g.used or g.constructor != null or g.destructor != null;
         if (root) try m.need(g);
     }
+    try Lto.open(m);
     var i: usize = 0;
     var k: usize = 0;
     while (i < m.queue.items.len or k < m.statics_queue.items.len) {
@@ -752,6 +761,7 @@ pub fn run(m: *Module) Error!void {
             try m.static(s);
         }
     }
+    if (m.o.lto) try Lto.write(m);
     if (m.pool.items.len != 0) try m.section("", .rodata, false, "");
     for (m.pool.items) |c| {
         try m.alignTo(m.even(c.alignment));

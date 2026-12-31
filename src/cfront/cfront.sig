@@ -43,6 +43,8 @@ pub const Job = struct {
     language: Language,
     /// The source and Clang's options, without the program's name.
     args: []const []const u8,
+    /// `-flto`: the sections `.sig_lto` of the program's other files (Lto.sig).
+    packages: []const u8 = "",
     messages: std.ArrayList(Message) = .empty,
 
     pub fn fail(job: *Job, comptime fmt: []const u8, args: anytype) error{ OutOfMemory, Failed } {
@@ -409,7 +411,7 @@ const without_effect = [_][]const u8{
     "trapping-math", "signed-zeros",    "signaling-",    "honor-",        "fast-math",    "finite-math",  "unsafe-math", "associative-math",
     "reciprocal-math", "fp-",           "fp",            "cx-",           "strict-",      "delete-null-", "stack-protector", "stack-clash-protection",
     "stack-check",   "unroll-",         "slp-",          "tree-",         "optimize-sibling-calls",
-    "semantic-interposition", "lto",    "whole-program-vtables", "split-lto-unit", "color-", "diagnostics-", "caret-", "show-",
+    "semantic-interposition", "lto-",   "whole-program-vtables", "split-lto-unit", "color-", "diagnostics-", "caret-", "show-",
     "spell-checking", "message-length=", "error-limit=", "bracket-depth=", "constexpr-", "template-", "macro-backtrace-limit=", "debug-", "rtlib-", "addrsig-", "input-charset=UTF-8", "exec-charset=UTF-8",
     "file-prefix-map=", "standalone-debug", "limit-debug-info", "eliminate-", "merge-", "addrsig", "modules", "implicit-module", "module-",
     "cxx-exceptions", "rtti",           "asynchronous-", "zero-initialized-in-bss", "keep-", "lax-vector-", "strict", "sanitize-trap", "sanitize-recover",
@@ -568,6 +570,8 @@ fn codeFlag(job: *Job, x: *Flags, arg: []const u8) Error!void {
         o.data_sections = on;
     } else if (eql(u8, base, "inline") or eql(u8, base, "inline-functions")) {
         o.inlining = on;
+    } else if (eql(u8, base, "lto") or starts(u8, base, "lto=")) {
+        o.lto = on;
     } else if (eql(u8, base, "vectorize") or eql(u8, base, "tree-vectorize")) {
         o.vectorize = on;
     } else if (eql(u8, base, "jump-tables")) {
@@ -816,6 +820,8 @@ fn generate(job: *Job, x: *Flags, comp: *aro.Compilation, tree: *const aro.Tree,
             .features = features(&x.cpu),
             .lse = x.cpu.arch == .aarch64 and x.cpu.has(.aarch64, .lse),
             .o = o.*,
+            .packages = job.packages,
+            .key = packageKey(job.target, &x.cpu, o),
             .main_path = path,
             .out = .init(job.gpa),
         };
@@ -853,6 +859,19 @@ fn generate(job: *Job, x: *Flags, comp: *aro.Compilation, tree: *const aro.Tree,
             return e;
         };
     }
+}
+
+/// Functions may be mixed where this is the same: the machine, and what the code may count on.
+fn packageKey(target: *const std.Target, cpu: *const std.Target.Cpu, o: *const Module.Options) opt.lto.Key {
+    var key: opt.lto.Key = undefined;
+    const facts = [_]u8{ @intFromBool(o.strict_align), @intFromBool(o.trap_undefined), @intFromBool(o.hosted) };
+    const parts = [_][]const u8{ @tagName(cpu.arch), std.mem.asBytes(&cpu.features.ints), @tagName(target.os.tag), @tagName(target.abi), @tagName(target.ofmt), &facts };
+    for (0..2) |k| {
+        var h: std.hash.XxHash64 = .init(k);
+        for (parts) |p| h.update(p);
+        std.mem.writeInt(u64, key[8 * k ..][0..8], h.final(), .little);
+    }
+    return key;
 }
 
 pub fn features(cpu: *const std.Target.Cpu) opt.select.Features {
@@ -979,6 +998,9 @@ const Case = struct {
 
 /// The object or text made from `source`.
 fn testCompile(c: *Case, source: []const u8, language: Language, extra: []const []const u8) ![]const u8 {
+    return testCompileWith(c, source, language, extra, "");
+}
+fn testCompileWith(c: *Case, source: []const u8, language: Language, extra: []const []const u8, packages: []const u8) ![]const u8 {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const arena = c.arena.allocator();
@@ -987,6 +1009,7 @@ fn testCompile(c: *Case, source: []const u8, language: Language, extra: []const 
     const in = try std.fmt.allocPrint(arena, ".sig-cache/tmp/{s}/{s}", .{ &tmp.sub_path, name });
     const out = try std.fmt.allocPrint(arena, ".sig-cache/tmp/{s}/out", .{&tmp.sub_path});
     var j = c.job(language, try std.mem.concat(arena, []const u8, &.{ &.{in}, extra, &.{ "-o", out } }));
+    j.packages = packages;
     compile(&j) catch |e| {
         for (j.messages.items) |m| std.debug.print("{s}:{d}:{d}: {t}: {s}\n", .{ m.path, m.line, m.column, m.kind, m.text });
         return e;
@@ -1489,6 +1512,58 @@ test "C: small functions are copied to their callers" {
     }
 }
 
+test "C: functions of other files are copied with -flto" {
+    const packages = @import("packages.sig");
+    const other =
+        \\extern int puts(const char *);
+        \\int counter;
+        \\static int hidden;
+        \\static int half(int x) { return x >> 1; }
+        \\int step(int x) { return half(x) + 3; }
+        \\int say(void) { return puts("hello from over there") + counter; }
+        \\int secret(void) { return ++hidden; }
+        \\__attribute__((noinline)) int apart(int x) { return x * 5; }
+        \\__attribute__((weak)) int loose(int x) { return x + 9; }
+        \\
+    ;
+    const user =
+        \\int step(int), say(void), secret(void), apart(int), loose(int);
+        \\int run(int x) { return step(x) + say() + secret() + apart(x) + loose(x); }
+        \\
+    ;
+    inline for (.{ "x86_64-linux-gnu", "aarch64-linux-gnu", "riscv64-linux-musl", "x86-linux-musl", "mips-linux-musl", "x86_64-windows-gnu", "aarch64-macos" }) |triple| {
+        var c: Case = try .init(triple);
+        defer c.deinit();
+        const object = try testCompile(&c, other, .c, &.{ "-O2", "-c", "-flto" });
+        var list: std.ArrayList(u8) = .empty;
+        defer list.deinit(testing.allocator);
+        try packages.collect(testing.allocator, &list, object, c.target.ofmt);
+        try testing.expect(list.items.len != 0);
+        const text = try testCompileWith(&c, user, .c, &.{ "-O2", "-S", "-flto=thin" }, list.items);
+        for ([_][]const u8{ "secret", "apart", "loose", "puts", "counter" }) |x| if (std.mem.find(u8, text, x) == null) {
+            std.debug.print("{s}\n{s}: not in it: {s}\n", .{ text, triple, x });
+            return error.TestUnexpectedResult;
+        };
+        for ([_][]const u8{ "step", "say", "half" }) |x| if (std.mem.find(u8, text, x) != null) {
+            std.debug.print("{s}\n{s}: still in it: {s}\n", .{ text, triple, x });
+            return error.TestUnexpectedResult;
+        };
+        // Two files that have the same function: nobody knows whose it will be.
+        try list.appendSlice(testing.allocator, try c.arena.allocator().dupe(u8, list.items));
+        const twice = try testCompileWith(&c, user, .c, &.{ "-O2", "-S", "-flto" }, list.items);
+        try testing.expect(std.mem.find(u8, twice, "step") != null);
+        // Another processor's are left alone.
+        const stranger = try c.arena.allocator().dupe(u8, list.items);
+        stranger[20] ^= 1;
+        std.mem.writeInt(u64, stranger[12..20], std.hash.XxHash64.hash(0, stranger[20..][0..std.mem.readInt(u32, stranger[8..12], .little)]), .little);
+        const apart = try testCompileWith(&c, user, .c, &.{ "-O2", "-S" }, stranger[0 .. stranger.len / 2]);
+        try testing.expect(std.mem.find(u8, apart, "step") != null and std.mem.find(u8, apart, "sig_lto") == null);
+        // And damaged ones are an error.
+        list.items[30] ^= 1;
+        try testing.expectError(error.Failed, testCompileWith(&c, user, .c, &.{ "-O2", "-S" }, list.items));
+    }
+}
+
 test "big and little endian: constants, literals and bit-fields" {
     const source =
         \\long long wide = 0x0102030405060708;
@@ -1594,6 +1669,10 @@ test "assembly with the preprocessor: what stands before the names of C" {
         try testing.expectEqual(x[1], std.mem.indexOf(u8, object, "_get_context") != null);
         try testing.expect(std.mem.indexOf(u8, object, "PREFIX") == null);
     }
+}
+
+test {
+    _ = @import("packages.sig");
 }
 
 test "errors have a place" {
