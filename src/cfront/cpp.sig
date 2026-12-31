@@ -1716,11 +1716,11 @@ const test_exceptions =
 ;
 
 const test_debug =
-    \\namespace shop { template <class T, int N> struct Box { T items[N]; int used : 3; static int made; int add(T x) { items[0] = x; return ++made; } virtual ~Box() {} };
+    \\namespace shop { template <class T, int N> struct Box { T items[N]; int used : 3; static int made; __attribute__((noinline)) int add(T x) { items[0] = x; return ++made; } virtual ~Box() {} };
     \\template <class T, int N> int Box<T, N>::made;
     \\enum class Color : unsigned char { red, green = 7 }; Color last = Color::green; }
     \\struct Pair { double a; const char *b; Pair *next; };
-    \\static int sum(const Pair &p, Pair by_value) {
+    \\__attribute__((noinline)) static int sum(const Pair &p, Pair by_value) {
     \\  int total = (int)p.a;
     \\  for (int i = 0; i < 3; i++) total += i;
     \\  return total + (int)by_value.a;
