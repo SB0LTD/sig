@@ -366,29 +366,7 @@ pub fn flush(
     const sub_prog_node = prog_node.start("MachO Flush", 0);
     defer sub_prog_node.end();
 
-    // TODO: due to https://codeberg.org/ziglang/sig/issues/36946, we receive link inputs in a
-    // non-deterministic order. To ensure that this linker behaves deterministically, sort the
-    // inputs into a consistent order now.
-    {
-        const InputSortContext = struct {
-            fn lessThan(ctx: @This(), lhs: link.Input, rhs: link.Input) bool {
-                _ = ctx;
-                // We can't sort by full path because that could vary between runs where we still
-                // want reproducibility (e.g. the path is affected by cwd). So instead, let's sort
-                // by basename---that's good enough for our purposes since we never link two
-                // vendored libraries/objects with the same name.
-                const lhs_name = fs.path.basename(lhs.path().sub_path);
-                const rhs_name = fs.path.basename(rhs.path().sub_path);
-                return std.mem.order(u8, lhs_name, rhs_name).compare(.lt);
-            }
-        };
-        std.mem.sort(
-            link.Input,
-            self.all_inputs.items,
-            @as(InputSortContext, .{}),
-            InputSortContext.lessThan,
-        );
-    }
+    try self.sortInputs();
 
     // --verbose-link
     if (comp.verbose_link) try self.dumpArgv(comp);
@@ -400,11 +378,15 @@ pub fn flush(
     if (self.base.isObject()) return relocatable.flushObject(self, comp);
 
     for (self.all_inputs.items) |input| {
-        self.classifyInputFile(input) catch |err|
-            diags.addParseError(input.path(), "failed to read input file: {t}", .{err});
+        self.classifyInputFile(input) catch |err| switch (err) {
+            error.AlreadyReported => {},
+            else => |e| diags.addParseError(input.path(), "failed to read input file: {t}", .{e}),
+        };
     }
-    if (self.options.bundle_loader) |path| self.addBundleLoader(path) catch |err|
-        diags.addParseError(path, "failed to read the program that loads the bundle: {t}", .{err});
+    if (self.options.bundle_loader) |path| self.addBundleLoader(path) catch |err| switch (err) {
+        error.AlreadyReported => {},
+        else => |e| diags.addParseError(path, "failed to read the program that loads the bundle: {t}", .{e}),
+    };
 
     try self.parseInputFiles();
     self.parseDependentDylibs() catch |err| {
@@ -567,6 +549,42 @@ pub fn flush(
         error.OutOfMemory => |e| return e,
         else => |e| return diags.fail("failed to write the map {s}: {t}", .{ path, e }),
     };
+}
+
+/// The inputs arrive in an order that depends on what is ready first
+/// (https://codeberg.org/ziglang/sig/issues/36946), and the output must not depend on it. What the
+/// command line names comes first and in its order, which decides what symbols come from.
+fn sortInputs(self: *MachO) Allocator.Error!void {
+    const gpa = self.base.comp.gpa;
+    const explicit = self.base.comp.link_inputs;
+
+    const Ranked = struct {
+        rank: usize,
+        input: link.Input,
+
+        fn lessThan(_: void, lhs: @This(), rhs: @This()) bool {
+            if (lhs.rank != rhs.rank) return lhs.rank < rhs.rank;
+            const lhs_path = lhs.input.path().sub_path;
+            const rhs_path = rhs.input.path().sub_path;
+            // The directories can be different ones every time.
+            return switch (mem.order(u8, fs.path.basename(lhs_path), fs.path.basename(rhs_path))) {
+                .lt => true,
+                .gt => false,
+                .eq => mem.lessThan(u8, lhs_path, rhs_path),
+            };
+        }
+    };
+    const ranked = try gpa.alloc(Ranked, self.all_inputs.items.len);
+    defer gpa.free(ranked);
+    // One task adds all explicit ones, so they are in order among each other.
+    var next: usize = 0;
+    for (self.all_inputs.items, ranked) |input, *entry| {
+        const is_explicit = next < explicit.len and input.path().eql(explicit[next].path());
+        entry.* = .{ .rank = if (is_explicit) next else explicit.len, .input = input };
+        if (is_explicit) next += 1;
+    }
+    mem.sort(Ranked, ranked, {}, Ranked.lessThan);
+    for (self.all_inputs.items, ranked) |*input, entry| input.* = entry.input;
 }
 
 /// Refuses options that do not fit the output.
@@ -900,22 +918,18 @@ pub fn classifyInputFile(self: *MachO, input: link.Input) !void {
     _ = try self.addTbd(.fromLinkInput(input), true, fh);
 }
 
-fn parseFatFile(self: *MachO, file: Io.File, path: Path) !?fat.Arch {
+pub fn parseFatFile(self: *MachO, file: Io.File, path: Path) !?fat.Arch {
     const comp = self.base.comp;
-    const io = comp.io;
-    const diags = &comp.link_diags;
-    const fat_h = fat.readFatHeader(io, file) catch return null;
-    if (fat_h.magic != macho.FAT_MAGIC and fat_h.magic != macho.FAT_MAGIC_64) return null;
-    var fat_archs_buffer: [2]fat.Arch = undefined;
-    const fat_archs = try fat.parseArchs(io, file, fat_h, &fat_archs_buffer);
     const cpu_arch = self.getTarget().cpu.arch;
-    for (fat_archs) |arch| {
-        if (arch.tag == cpu_arch) return arch;
-    }
-    return diags.failParse(path, "missing arch in universal file: expected {s}", .{@tagName(cpu_arch)});
+    return fat.read(comp.io, file, cpu_arch) catch |err| switch (err) {
+        error.NotFat => return null,
+        error.MissingArch => return comp.link_diags.failParse(path, "missing arch in universal file: expected {s}", .{@tagName(cpu_arch)}),
+        error.EndOfStream => return comp.link_diags.failParse(path, "the universal file is truncated", .{}),
+        else => |e| return e,
+    };
 }
 
-pub fn readMachHeader(io: Io, file: Io.File, offset: usize) !macho.mach_header_64 {
+pub fn readMachHeader(io: Io, file: Io.File, offset: u64) !macho.mach_header_64 {
     var buffer: [@sizeOf(macho.mach_header_64)]u8 = undefined;
     const nread = try file.readPositionalAll(io, &buffer, offset);
     if (nread != buffer.len) return error.InputOutput;
@@ -923,7 +937,7 @@ pub fn readMachHeader(io: Io, file: Io.File, offset: usize) !macho.mach_header_6
     return hdr;
 }
 
-pub fn readArMagic(io: Io, file: Io.File, offset: usize, buffer: *[macho.ARMAG.len]u8) ![]const u8 {
+pub fn readArMagic(io: Io, file: Io.File, offset: u64, buffer: *[macho.ARMAG.len]u8) ![]const u8 {
     const nread = try file.readPositionalAll(io, buffer, offset);
     if (nread != buffer.len) return error.InputOutput;
     return buffer[0..macho.ARMAG.len];
@@ -5720,4 +5734,5 @@ test {
     _ = @import("MachO/dyld_info/bind.sig");
     _ = @import("MachO/zig_unwind.sig");
     _ = @import("MachO/options.sig");
+    _ = @import("MachO/fat.sig");
 }

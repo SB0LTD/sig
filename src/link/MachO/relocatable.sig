@@ -10,7 +10,9 @@ pub fn flushObject(macho_file: *MachO, comp: *Compilation) link.Error!void {
         for (macho_file.all_inputs.items) |input| switch (input) {
             .res => unreachable,
             .dso, .tbd => {},
-            .object, .archive => if (only_input == null) {
+            // Only the members that are needed become a part of the output.
+            .archive => break :one_input,
+            .object => if (only_input == null) {
                 only_input = input;
             } else {
                 break :one_input;
@@ -24,7 +26,11 @@ pub fn flushObject(macho_file: *MachO, comp: *Compilation) link.Error!void {
             return diags.fail("failed to open {f}: {s}", .{ path, @errorName(err) });
         const stat = in_file.stat(io) catch |err|
             return diags.fail("failed to stat {f}: {s}", .{ path, @errorName(err) });
-        link.File.copyRangeAll2(io, in_file, macho_file.base.file.?, 0, 0, stat.size) catch |err|
+        const part: fat.Arch = macho_file.parseFatFile(in_file, path) catch |err| switch (err) {
+            error.AlreadyReported => |e| return e,
+            else => |e| return diags.fail("failed to read {f}: {t}", .{ path, e }),
+        } orelse .{ .offset = 0, .size = stat.size };
+        link.File.copyRangeAll2(io, in_file, macho_file.base.file.?, part.offset, 0, part.size) catch |err|
             return diags.fail("failed to copy range of file {f}: {t}", .{ path, err });
         return;
     }
@@ -32,8 +38,10 @@ pub fn flushObject(macho_file: *MachO, comp: *Compilation) link.Error!void {
     for (macho_file.all_inputs.items) |input| switch (input) {
         .res => unreachable,
         .dso, .tbd => {},
-        .object, .archive => macho_file.classifyInputFile(input) catch |err|
-            diags.addParseError(input.path(), "failed to read input file: {t}", .{err}),
+        .object, .archive => macho_file.classifyInputFile(input) catch |err| switch (err) {
+            error.AlreadyReported => {},
+            else => |e| diags.addParseError(input.path(), "failed to read input file: {t}", .{e}),
+        },
     };
 
     if (diags.hasErrors()) return error.AlreadyReported;
@@ -82,8 +90,10 @@ pub fn flushStaticLib(macho_file: *MachO, comp: *Compilation) link.Error!void {
     for (macho_file.all_inputs.items) |input| switch (input) {
         .res => unreachable,
         .dso, .tbd => {},
-        .object, .archive => macho_file.classifyInputFile(input) catch |err|
-            diags.addParseError(input.path(), "failed to read input file: {t}", .{err}),
+        .object, .archive => macho_file.classifyInputFile(input) catch |err| switch (err) {
+            error.AlreadyReported => {},
+            else => |e| diags.addParseError(input.path(), "failed to read input file: {t}", .{e}),
+        },
     };
 
     if (diags.hasErrors()) return error.AlreadyReported;
