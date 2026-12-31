@@ -414,7 +414,8 @@ void c_test_longdouble(void) {
 #ifndef __mips__
 #ifndef ZIG_PPC64
 // These have a convention only here; see have_bool_vectors in main.sig.
-#if !(defined(__i386__) && defined(_WIN32)) && (defined(__clang__) || (defined(__x86_64__) && !defined(_WIN32)))
+#if ((defined(__aarch64__) || defined(__riscv)) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__) || defined(__arm__) || defined(ZIG_PPC32) || defined(__s390x__) || \
+    ((defined(__i386__) || defined(__x86_64__)) && !defined(_WIN32))
 
 typedef bool Vector_2_bool __attribute__((ext_vector_type(2)));
 
