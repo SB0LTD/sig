@@ -576,6 +576,7 @@ test {
     _ = Linker;
     _ = dll;
     _ = @import("options.sig");
+    _ = @import("Driver.sig");
     _ = @import("unwind.sig");
     _ = @import("frame.sig");
     _ = Pdb;

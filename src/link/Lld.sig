@@ -1714,7 +1714,10 @@ fn spawnLld(comp: *Compilation, arena: Allocator, argv: []const []const u8) !voi
     // behave properly as a library, unfortunately.
     // https://github.com/ziglang/Sig/issues/3825
     if (!std.process.can_spawn) {
-        const exit_code = try lldMain(arena, argv, false);
+        const exit_code = if (mem.eql(u8, argv[1], "lld-link"))
+            try @import("Coff/Driver.sig").main(comp.gpa, io, null, argv[2..])
+        else
+            try lldMain(arena, argv, false);
         if (exit_code == 0) return;
         if (comp.clang_passthrough_mode) std.process.exit(exit_code);
         return error.AlreadyReported;

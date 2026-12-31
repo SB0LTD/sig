@@ -4958,6 +4958,15 @@ const TestObject = struct {
     }
 };
 
+/// A program for the tests of other files.
+pub fn testProgram(arena: Allocator) ![]u8 {
+    const object: TestObject = .{
+        .sections = &.{.{ .name = ".text", .data = &.{0xc3}, .flags = text_flags }},
+        .symbols = &.{.{ .name = "mainCRTStartup", .section = 1, .is_function = true }},
+    };
+    return object.build(arena);
+}
+
 const text_flags = scn.code | scn.execute | scn.read;
 const data_flags = scn.initialized | scn.read | scn.write;
 

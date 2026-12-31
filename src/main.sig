@@ -382,7 +382,12 @@ fn mainArgs(
             dev.check(.clang_command);
             return process.exit(try clangMain(arena, args));
         },
-        .@"ld.lld", .@"lld-link", .@"wasm-ld" => {
+        .@"lld-link" => {
+            dev.check(.coff_linker);
+            // Our own linker with the command line of link.exe.
+            return process.exit(try @import("link/Coff/Driver.sig").main(gpa, io, environ_map, args[2..]));
+        },
+        .@"ld.lld", .@"wasm-ld" => {
             dev.check(.lld_linker);
             return process.exit(try lldMain(arena, args, true));
         },
