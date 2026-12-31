@@ -9,12 +9,11 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const aro = @import("aro");
 const cxx = @import("sig_cxx");
 const opt = @import("sig_opt");
 const cfront = @import("cfront.sig");
 const Module = @import("Module.sig");
-const Lower = @import("Lower.sig");
+const Function = @import("Function.sig");
 const x86_64 = @import("x86_64_text.sig");
 const aarch64 = @import("aarch64_text.sig");
 const x86 = @import("x86_text.sig");
@@ -28,7 +27,6 @@ const avr_text = @import("avr_text.sig");
 const bpf_text = @import("bpf_text.sig");
 const cpp_target = @import("cpp_target.sig");
 const machine = @import("machine.sig");
-const x86_vectors = @import("x86_vectors.sig");
 const sanitize = @import("sanitize.sig");
 
 const eql = std.mem.eql;
@@ -753,6 +751,7 @@ fn dependencies(job: *Job, x: *const cfront.Flags, source: []const u8, pp: *cons
 fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Arena, p: *cxx.parser.Parser, pp: *const cxx.pp.Preprocessor) (Error || error{NoSpace})!void {
     const t = job.target;
     const o = &x.o;
+    o.hosted = !x.freestanding;
     if (t.cpu.arch.isBpf()) {
         // The names of sections mean something to the kernel's loaders. Solana's linker keeps whole
         // sections, and refuses a variable only where something uses it.
@@ -761,13 +760,10 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
     }
     var arena: std.heap.ArenaAllocator = .init(job.gpa);
     defer arena.deinit();
-    // The printers of functions know the module of a C file. They ask it only for what is filled
-    // in here: neither its tree nor Aro's compilation.
+    // What the printers of functions write with.
     var c: Module = .{
         .gpa = job.gpa,
         .arena = arena.allocator(),
-        .tree = undefined,
-        .comp = undefined,
         .arch = cfront.archOf(t),
         .format = switch (t.ofmt) {
             .coff => .coff,
@@ -789,9 +785,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
         .wasm = try cfront.wasm(arena.allocator(), &x.cpu),
         .in_order = t.cpu.arch == .loongarch64 and x.cpu.has(.loongarch, .ld_seq_sa),
         .o = o.*,
-        .main_path = in.source,
         .directory = try cfront.directory(job, arena.allocator(), o),
-        .version = job.version,
         .io = job.io,
         .out = .init(job.gpa),
     };
@@ -877,7 +871,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
         },
         .debug = if (s.debug) .{
             .types = o.debug_types,
-            .codeview = if (o.codeview) @import("debug.sig").cpuOf(c.arch) else null,
+            .codeview = if (o.codeview) codeviewOf(c.arch) else null,
             .producer_version = job.version,
             .files = Lines.names,
             .version = o.dwarf,
@@ -887,7 +881,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
             .place = Lines.place,
         } else null,
         .features = c.features,
-        .x86 = x86_vectors.ofCpu(&x.cpu, x.o.general_only),
+        .x86 = cfront.vectors(&x.cpu, x.o.general_only),
         .lse = c.lse,
         .cpu = if (cpu) |*k| k else null,
         .protect = c.protect,
@@ -954,6 +948,17 @@ const Described = struct {
     }
 };
 
+/// The processor as CodeView names it; null: one of which it knows nothing.
+fn codeviewOf(arch: Module.Arch) ?@import("sig_pdb").cv.Cpu {
+    return switch (arch) {
+        .x86 => .x86,
+        .x86_64 => .x64,
+        .arm, .thumb => .arm,
+        .aarch64 => .arm64,
+        else => null,
+    };
+}
+
 /// Files and lines of positions, for `.loc` and the entries of variables.
 const Lines = struct {
     pp: *const cxx.pp.Preprocessor,
@@ -966,7 +971,7 @@ const Lines = struct {
     paths: std.ArrayList([]const u8) = .empty,
     no_memory: bool = false,
 
-    const At = struct { file: aro.Source.Id, line: u32 };
+    const At = struct { file: u32, line: u32 };
 
     fn find(x: *Lines, loc: u32) error{OutOfMemory}!?At {
         const f = x.pp.fileAt(loc) orelse return null;
@@ -994,7 +999,7 @@ const Lines = struct {
             n.value_ptr.* = @intCast(x.paths.items.len);
             try x.paths.append(x.arena, try x.arena.dupe(u8, name));
         }
-        return .{ .file = @bitCast(n.value_ptr.*), .line = @intCast(line) };
+        return .{ .file = n.value_ptr.*, .line = @intCast(line) };
     }
     /// What CodeView calls the files.
     fn names(ctx: *anyopaque) []const []const u8 {
@@ -1033,7 +1038,7 @@ const Backend = struct {
     c: *Module,
     lines: *Lines,
     no_memory: bool = false,
-    ehabi: @FieldType(Lower, "ehabi") = .none,
+    ehabi: Function.Ehabi = .none,
     m: ?*const cxx.module.Module = null,
 
     /// See `isOwn` in more_text.sig.
@@ -1124,7 +1129,7 @@ const Backend = struct {
             },
             // The front end says it, when it has tried all it can.
             error.Reported => {
-                l.m.why = if (b.c.problem) |x| x.text else return error.Invalid;
+                l.m.why = b.c.problem orelse return error.Invalid;
                 return error.Unsupported;
             },
             error.NoSpace => error.NoSpace,
@@ -1162,10 +1167,7 @@ const Backend = struct {
         // Only AVR's printer asks: for the others interrupts.sig of the front end writes the entry.
         const called: cxx.attr_more.Interrupt = if (from.what != .function) .no else if (l.u.linkageOf(from.decl)) |k| k.interrupt else .no;
         var g: Module.Global = .{
-            .name = from.name,
             .link = from.link,
-            .kind = .function,
-            .qt = undefined,
             .static = from.isLocal(),
             .used = from.used,
             .weak = from.binding == .weak,
@@ -1181,21 +1183,16 @@ const Backend = struct {
             .force_align = if (from.what == .function) if (l.u.linkageOf(from.decl)) |k| k.force_align else false else false,
             .interrupt = called == .yes,
             .signal = called == .signal,
-            .tok = 0,
         };
-        var to: Lower = .{
+        var to: Function = .{
             .m = c,
-            .tree = undefined,
-            .comp = undefined,
             .arena = arena.allocator(),
             .f = l.f,
             .g = &g,
             .abi = l.foreign orelse l.abi,
-            .ptr = l.ptr,
             .pops = l.pops,
             .ehabi = b.ehabi,
             .ret = l.ret,
-            .ret_qt = undefined,
             .va = .{ .on = l.va.on },
             .dynamic = l.dynamic or cxx.landing.byFrame(l),
             // After `setjmp` the function goes on at another place: `endbr64`.
@@ -1216,7 +1213,7 @@ const Backend = struct {
         const w = &c.out.writer;
         const start = w.end;
         var table: Table = .{ .l = l };
-        var pads: Lower.Pads = .{ .head = "", .ctx = &table, .table = Table.write };
+        var pads: Function.Pads = .{ .head = "", .ctx = &table, .table = Table.write };
         defer pads.calls.deinit(c.gpa);
         if (cxx.landing.isNeeded(l)) {
             table.label = try cxx.landing.labelFor(l);
@@ -1249,11 +1246,11 @@ const Backend = struct {
         }
     }
     /// Puts the line of its place in the source into every instruction, as the printers want it.
-    fn locate(b: *Backend, l: *cxx.lower.Lower, to: *Lower) Module.Error!void {
+    fn locate(b: *Backend, l: *cxx.lower.Lower, to: *Function) Module.Error!void {
         const gpa = b.c.gpa;
         var known: std.AutoHashMapUnmanaged(u32, u32) = .empty;
         defer known.deinit(gpa);
-        var by_line: std.AutoHashMapUnmanaged(Lower.Source, u32) = .empty;
+        var by_line: std.AutoHashMapUnmanaged(Function.Source, u32) = .empty;
         defer by_line.deinit(gpa);
         const spots = l.m.spots.slice();
         const vars = &l.f.vars;
@@ -1268,10 +1265,10 @@ const Backend = struct {
         if (l.g.decl != cxx.base.none) to.first_loc = try b.lineOf(.{ .loc = l.u.decl(l.g.decl).loc, .block = 0 }, to, &by_line);
     }
     /// One more than an index in `locs`; 0: it is in no file.
-    fn lineOf(b: *Backend, spot: cxx.lower.Spot, to: *Lower, by_line: *std.AutoHashMapUnmanaged(Lower.Source, u32)) Module.Error!u32 {
+    fn lineOf(b: *Backend, spot: cxx.lower.Spot, to: *Function, by_line: *std.AutoHashMapUnmanaged(Function.Source, u32)) Module.Error!u32 {
         const gpa = b.c.gpa;
         const at = try b.lines.find(spot.loc) orelse return 0;
-        const x: Lower.Source = .{ .file = at.file, .line = at.line, .scope = spot.block };
+        const x: Function.Source = .{ .file = at.file, .line = at.line, .scope = spot.block };
         const n = try by_line.getOrPut(gpa, x);
         if (!n.found_existing) {
             errdefer _ = by_line.remove(x);
@@ -1301,7 +1298,7 @@ const Table = struct {
     l: *cxx.lower.Lower,
     label: []const u8 = "",
 
-    fn write(ctx: *anyopaque, x: *const Lower.Pads) Module.Error!void {
+    fn write(ctx: *anyopaque, x: *const Function.Pads) Module.Error!void {
         const t: *Table = @ptrCast(@alignCast(ctx));
         cxx.landing.write(t.l, t.label, x.calls.items, x.number, x.first, x.last) catch |e| return switch (e) {
             error.NoSpace => error.NoSpace,
@@ -1318,7 +1315,7 @@ test "standards" {
     try std.testing.expectEqual(@as(?u8, null), standard("c++14"));
 }
 
-test "C by -fc-front=zpm" {
+test "C as text" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const text = try testTextAs(arena.allocator(), .c,
@@ -1331,13 +1328,13 @@ test "C by -fc-front=zpm" {
         \\int one();
         \\main(a, b) char **b; { return one(a, 2.0) + undeclared(b); }
         \\
-    , "x86_64-linux-gnu", &.{ "-fc-front=zpm", "-std=gnu89", "-S", "-O1" });
+    , "x86_64-linux-gnu", &.{ "-std=gnu89", "-S", "-O1" });
     for ([_][]const u8{ "main:", "call", "one", "undeclared" }) |part| try std.testing.expect(std.mem.find(u8, text, part) != null);
     try std.testing.expectEqual(Standard{ 11, .c99 }, standardOfC("gnu99").?);
     try std.testing.expectEqual(@as(?Standard, null), standardOfC("c++20"));
 }
 
-test "C by -fc-front=zpm for other systems and processors" {
+test "C for other systems and processors" {
     const source =
         \\#if defined __AVR__ && (__SIZEOF_INT__ != 2 || __AVR_ARCH__ != 5 || !defined __AVR_ATmega328P__)
         \\#error
@@ -1394,29 +1391,28 @@ test "C by -fc-front=zpm for other systems and processors" {
         .{ "bpfel-solana", &.{ "add:", "__divdf3" } },
     }) |x| for ([_][]const u8{ "-O0", "-O2" }) |level| {
         errdefer std.debug.print("{s} {s}\n", .{ x[0], level });
-        try expectParts(try testTextAs(a, .c, source, x[0], &.{ "-fc-front=zpm", "-S", level }), x[1]);
-        const bytes = try testTextAs(a, .c, source, x[0], &.{ "-fc-front=zpm", "-c", level });
+        try expectParts(try testTextAs(a, .c, source, x[0], &.{ "-S", level }), x[1]);
+        const bytes = try testTextAs(a, .c, source, x[0], &.{ "-c", level });
         try std.testing.expect(bytes.len != 0);
     };
     // The number is a part of the instruction.
-    try expectParts(try testTextAs(a, .c, kernel, "bpfel-freestanding", &.{ "-fc-front=zpm", "-S", "-O2" }), &.{ "go:", "0x0000000500000085" });
+    try expectParts(try testTextAs(a, .c, kernel, "bpfel-freestanding", &.{ "-S", "-O2" }), &.{ "go:", "0x0000000500000085" });
 }
 
-test "the preprocessor of C and assembly by -fc-front=zpm" {
+test "the preprocessor of C and assembly" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const front = "-fc-front=zpm";
     const triple = "x86_64-linux-gnu";
     const source = "#define HERE(x) x /* gone */ + 1\n#define GONE 1\n#undef GONE\nint a = HERE(2); // says\n";
-    const all = try testTextAs(a, .c, source, triple, &.{ front, "-E", "-dM", "-DGIVEN=5" });
+    const all = try testTextAs(a, .c, source, triple, &.{ "-E", "-dM", "-DGIVEN=5" });
     try expectParts(all, &.{ "#define HERE(x) x + 1\n", "#define GIVEN 5\n", "#define __x86_64__ 1\n" });
     try std.testing.expect(std.mem.find(u8, all, "GONE") == null and std.mem.find(u8, all, "int a") == null);
-    try expectParts(try testTextAs(a, .c, source, triple, &.{ front, "-E", "-dD" }), &.{ "#define HERE(x) x + 1\n", "#undef GONE\n", "int a = 2 + 1;" });
-    const plain = try testTextAs(a, .c, source, triple, &.{ front, "-E", "-P" });
+    try expectParts(try testTextAs(a, .c, source, triple, &.{ "-E", "-dD" }), &.{ "#define HERE(x) x + 1\n", "#undef GONE\n", "int a = 2 + 1;" });
+    const plain = try testTextAs(a, .c, source, triple, &.{ "-E", "-P" });
     try std.testing.expect(std.mem.find(u8, plain, "int a = 2 + 1;") != null and std.mem.findScalar(u8, plain, '#') == null);
-    try expectParts(try testTextAs(a, .c, source, triple, &.{ front, "-E", "-C" }), &.{"// says"});
-    const bare = try testTextAs(a, .c, "__x86_64__ __STDC__ GIVEN\n", triple, &.{ front, "-E", "-P", "-undef", "-DGIVEN=7" });
+    try expectParts(try testTextAs(a, .c, source, triple, &.{ "-E", "-C" }), &.{"// says"});
+    const bare = try testTextAs(a, .c, "__x86_64__ __STDC__ GIVEN\n", triple, &.{ "-E", "-P", "-undef", "-DGIVEN=7" });
     try expectParts(bare, &.{ "__x86_64__", "7" });
     // A file for assembly: lines stay lines, and `#` may begin a comment.
     const assembly =
@@ -1431,25 +1427,24 @@ test "the preprocessor of C and assembly by -fc-front=zpm" {
         \\  ret
         \\
     ;
-    const text = try testTextAs(a, .assembly_with_cpp, assembly, triple, &.{ front, "-S" });
+    const text = try testTextAs(a, .assembly_with_cpp, assembly, triple, &.{ "-S" });
     try expectParts(text, &.{ "first", ":", "movl $1, %eax" });
     try std.testing.expect(std.mem.find(u8, text, "NOTHING") == null);
-    try std.testing.expect(starts(u8, try testTextAs(a, .assembly_with_cpp, assembly, triple, &.{ front, "-c" }), "\x7fELF"));
+    try std.testing.expect(starts(u8, try testTextAs(a, .assembly_with_cpp, assembly, triple, &.{ "-c" }), "\x7fELF"));
 }
 
-test "what C says of systems, by -fc-front=zpm" {
+test "what C says of systems" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const front = "-fc-front=zpm";
-    try expectParts(try testTextAs(a, .c, "int shared[3]; int own = 1;\n", "x86_64-linux-gnu", &.{ front, "-S", "-fcommon" }), &.{ "\t.comm shared, 12, ", "own:" });
+    try expectParts(try testTextAs(a, .c, "int shared[3]; int own = 1;\n", "x86_64-linux-gnu", &.{ "-S", "-fcommon" }), &.{ "\t.comm shared, 12, ", "own:" });
     const small = "enum e { one, two }; _Static_assert(sizeof(enum e) == 1 && sizeof(L'a') == 2, \"\"); int f(void) { return two; }\n";
-    try expectParts(try testTextAs(a, .c, small, "x86_64-linux-gnu", &.{ front, "-S", "-fshort-enums", "-fshort-wchar" }), &.{"f:"});
+    try expectParts(try testTextAs(a, .c, small, "x86_64-linux-gnu", &.{ "-S", "-fshort-enums", "-fshort-wchar" }), &.{"f:"});
     const handler = "extern int count; __attribute__((interrupt)) void tick(void *frame) { count++; }\n";
-    try expectParts(try testTextAs(a, .c, handler, "x86_64-freestanding", &.{ front, "-S", "-O2", "-mgeneral-regs-only" }), &.{ "tick:", "iretq" });
-    try expectParts(try testTextAs(a, .c, "extern int count; __attribute__((interrupt)) void tick(void) { count++; }\n", "riscv64-freestanding", &.{ front, "-S", "-O2" }), &.{ "tick:", "mret" });
+    try expectParts(try testTextAs(a, .c, handler, "x86_64-freestanding", &.{ "-S", "-O2", "-mgeneral-regs-only" }), &.{ "tick:", "iretq" });
+    try expectParts(try testTextAs(a, .c, "extern int count; __attribute__((interrupt)) void tick(void) { count++; }\n", "riscv64-freestanding", &.{ "-S", "-O2" }), &.{ "tick:", "mret" });
     const device = "extern int count; __attribute__((signal)) void __vector_1(void) { count++; }\nconst __attribute__((progmem)) char table[] = { 1, 2 };\n";
-    try expectParts(try testTextAs(a, .c, device, "avr-freestanding", &.{ front, "-S", "-O2" }), &.{ "__vector_1:", "reti", ".progmem.data" });
+    try expectParts(try testTextAs(a, .c, device, "avr-freestanding", &.{ "-S", "-O2" }), &.{ "__vector_1:", "reti", ".progmem.data" });
 }
 
 test "C for PowerPC with the GNU library: declarations with long double, but no arithmetic" {

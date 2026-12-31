@@ -7,7 +7,7 @@ const opt = @import("sig_opt");
 const ir = opt.ir;
 const arm64 = opt.arm64;
 const as = arm64.as;
-const Lower = @import("Lower.sig");
+const Function = @import("Function.sig");
 const Module = @import("Module.sig");
 const x86_64 = @import("x86_64_text.sig");
 const Around = x86_64.Around;
@@ -17,7 +17,7 @@ const sp = as.sp;
 const fp = 29;
 
 const Text = struct {
-    l: *Lower,
+    l: *Function,
     m: *Module,
     number: u32,
     /// Windows wants the registers of a variadic function right below the arguments on the stack.
@@ -303,7 +303,7 @@ fn number(n: u8) []const u8 {
     return names[n & 31];
 }
 
-pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
+pub fn write(l: *Function, s: *ir.Scratch) Error!void {
     const m = l.m;
     const f = l.f;
     const conf: arm64.Config = .{

@@ -8,13 +8,13 @@ const opt = @import("sig_opt");
 const ir = opt.ir;
 const Ty = ir.Ty;
 const emit = opt.emit;
-const Lower = @import("Lower.sig");
+const Function = @import("Function.sig");
 const Module = @import("Module.sig");
 const machine = @import("machine.sig");
 const Error = Module.Error;
 
 const Text = struct {
-    l: *Lower,
+    l: *Function,
     m: *Module,
     number: u32,
     avx: bool,
@@ -653,7 +653,7 @@ pub const Around = struct {
     first: []const u8,
     last: []const u8,
 
-    pub fn begin(l: *Lower) Error!Around {
+    pub fn begin(l: *Function) Error!Around {
         const m = l.m;
         const g = l.g;
         const name = try m.quoted(g.link);
@@ -679,20 +679,20 @@ pub const Around = struct {
             p.last = x.last;
             try m.print("{s}", .{p.head});
         }
-        // Functions have the number of their place in `ranges`, which is that in debug.sig too.
+        // Functions have the number of their place in `ranges`, which is that in the tables for debuggers too.
         if (m.o.debug_lines and m.o.codeview) try m.print("\t.cv_func_id {d}\n", .{m.ranges.items.len});
         if (l.first_loc != 0) try l.line(l.first_loc);
         return x;
     }
     /// The section of the function.
-    fn enter(l: *Lower, name: []const u8) Error!void {
+    fn enter(l: *Function, name: []const u8) Error!void {
         const m = l.m;
         const g = l.g;
         if (g.selectany and m.format == .coff) {
             try m.print("\t.section .text${s},\"xr\",discard,{s}\n", .{ g.link, name });
         } else try m.section(g.section orelse "", .text, m.o.function_sections, g.link);
     }
-    pub fn end(x: Around, l: *Lower) Error!void {
+    pub fn end(x: Around, l: *Function) Error!void {
         const m = l.m;
         if (l.pads) |p| if (m.format == .coff) {
             // The table follows what the unwinder knows of the function.
@@ -716,7 +716,7 @@ pub const Around = struct {
     }
 };
 
-pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
+pub fn write(l: *Function, s: *ir.Scratch) Error!void {
     const m = l.m;
     const f = l.f;
     // What this function must give back is the matter of its own convention.

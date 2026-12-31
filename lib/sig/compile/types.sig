@@ -26,8 +26,8 @@ pub const Capacity_Plan = struct {
     }
 
     // ── Project invariants (provable from build.sig) ──
-    /// Sig compiler modules: root, build_options, aro, sig, std, compile, sig_build
-    pub const KNOWN_MODULES: usize = 7;
+    /// Sig compiler modules: root, build_options, sig, std, compile, sig_build
+    pub const KNOWN_MODULES: usize = 6;
     /// C and C++ source files of a program
     pub const KNOWN_CPP_SOURCES: usize = 5;
     /// Static libraries of the largest link so far

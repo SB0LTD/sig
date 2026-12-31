@@ -9,7 +9,7 @@ const std = @import("std");
 const opt = @import("sig_opt");
 const ir = opt.ir;
 const none = ir.none;
-const Lower = @import("Lower.sig");
+const Function = @import("Function.sig");
 const Module = @import("Module.sig");
 const machine = @import("machine.sig");
 const x86_64 = @import("x86_64_text.sig");
@@ -83,7 +83,7 @@ fn Text(comptime A: type) type {
             },
         };
 
-        l: *Lower,
+        l: *Function,
         m: *Module,
         number: u32,
         items: std.ArrayList(M) = .empty,
@@ -317,7 +317,7 @@ fn Dynamic(comptime T: type, comptime own: u8) type {
     };
 }
 
-pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
+pub fn write(l: *Function, s: *ir.Scratch) Error!void {
     if (l.m.arch == .loongarch64) {
         try opt.loongarch64.select(l.f, s);
         return body(Loong, l, s, .{ .in_order = l.m.in_order, .frame = true, .varargs = l.va.on, .probe = l.m.o.probe });
@@ -347,7 +347,7 @@ pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
     });
 }
 
-fn body(comptime A: type, l: *Lower, s: *ir.Scratch, conf: A.cpu.Config) Error!void {
+fn body(comptime A: type, l: *Function, s: *ir.Scratch, conf: A.cpu.Config) Error!void {
     const m = l.m;
     const f = l.f;
     const saved = machine.saved(m.arch);

@@ -3,7 +3,6 @@
 //! thread-local variables).
 
 const std = @import("std");
-const aro = @import("aro");
 const opt = @import("sig_opt");
 const sig_asm = @import("sig_asm");
 const cabi = opt.cabi;
@@ -12,27 +11,13 @@ const Loc = ir.Loc;
 const none = ir.none;
 const Module = @import("Module.sig");
 const Error = Module.Error;
-const Model = aro.Attribute.Args.TlsModel;
+const Model = Module.TlsModel;
 
 pub const Arch = sig_asm.Arch;
 
 /// Bytes of a pointer and of a general register.
 pub fn word(a: Arch) u32 {
     return if (a.is64()) 8 else if (a == .avr) 2 else 4;
-}
-/// `n` registers from this one on, as a mask.
-pub fn span(from: u32, n: u32) u32 {
-    return @truncate(((@as(u64, 1) << @intCast(n)) - 1) << @intCast(from));
-}
-/// AVR: as many registers from `from` on to the memory `off` behind Z.
-pub fn avrStore(m: *Module, from: u32, size: u32, off: u32) Error![]const u8 {
-    var text: std.ArrayList(u8) = .empty;
-    for (0..size) |k| try text.print(m.arena, "\tstd Z+{d}, r{d}\n", .{ off + k, from + k });
-    return text.items;
-}
-/// C's `int`: what smaller integers become in calculations.
-pub fn int(a: Arch) ir.Ty {
-    return if (a == .avr) .i16 else .i32;
 }
 /// The most that the stack, and with it a variable, is a multiple of without more work.
 pub fn stackAlign(a: Arch) u32 {
@@ -200,7 +185,7 @@ pub fn setStack(a: Arch) []const u8 {
         .avr => avr_set,
         // From the operand stack.
         .wasm32, .wasm64 => "\tglobal.set __stack_pointer\n",
-        // Refused before: see `Lower.stackPointer`.
+        // Refused before: cpp.sig asks for none.
         .bpfel, .bpfeb => "",
         else => unreachable, // `missing` in cfront.sig refused it
     };

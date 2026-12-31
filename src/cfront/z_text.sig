@@ -12,7 +12,7 @@ const std = @import("std");
 const opt = @import("sig_opt");
 const ir = opt.ir;
 const none = ir.none;
-const Lower = @import("Lower.sig");
+const Function = @import("Function.sig");
 const Module = @import("Module.sig");
 const machine = @import("machine.sig");
 const x86_64 = @import("x86_64_text.sig");
@@ -137,7 +137,7 @@ fn Text(comptime A: type) type {
             },
         };
 
-        l: *Lower,
+        l: *Function,
         m: *Module,
         number: u32,
         items: std.ArrayList(M) = .empty,
@@ -490,7 +490,7 @@ pub fn callText(m: *Module, name: []const u8) Error![]const u8 {
     return m.fmtText("\tcall {s}{s}\n", .{ name, if (far) "@plt" else "" });
 }
 
-pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
+pub fn write(l: *Function, s: *ir.Scratch) Error!void {
     const m = l.m;
     const f = l.f;
     if (m.arch == .s390x) {
@@ -539,7 +539,7 @@ pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
 
 /// V8 can only exchange a word, or set a byte. What several threads change goes through the library,
 /// and so does what they store: it has locks. (Numbers of 64 bits: see `machine.halvesOf`.)
-fn locked(l: *Lower) Error!void {
+fn locked(l: *Function) Error!void {
     const f = l.f;
     const c = machine.clobbers(l.m.arch, l.m.abi);
     const at = opt.ir.Loc.gp;
@@ -607,7 +607,7 @@ fn setTo(f: *ir.Func, v: ir.V, to: ir.Inst) void {
     i.next = old.next;
 }
 
-fn body(comptime A: type, l: *Lower, s: *ir.Scratch, conf: A.cpu.Config, r0: opt.regalloc.Result) Error!void {
+fn body(comptime A: type, l: *Function, s: *ir.Scratch, conf: A.cpu.Config, r0: opt.regalloc.Result) Error!void {
     const m = l.m;
     const f = l.f;
     const saved = machine.saved(m.arch);

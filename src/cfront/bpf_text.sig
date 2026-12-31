@@ -10,7 +10,7 @@ const none = ir.none;
 const cpu = opt.bpf;
 const as = cpu.as;
 const Loc = ir.Loc;
-const Lower = @import("Lower.sig");
+const Function = @import("Function.sig");
 const Module = @import("Module.sig");
 const x86_64 = @import("x86_64_text.sig");
 const Around = x86_64.Around;
@@ -41,7 +41,7 @@ pub fn isProgram(m: *const Module, section: ?[]const u8) bool {
 }
 
 const Text = struct {
-    l: *Lower,
+    l: *Function,
     m: *Module,
     isa: as.Isa,
     number: u32,
@@ -103,7 +103,7 @@ const Floats = struct {
     }
 };
 
-pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
+pub fn write(l: *Function, s: *ir.Scratch) Error!void {
     const m = l.m;
     const f = l.f;
     try opt.softfloat.run(f, .{

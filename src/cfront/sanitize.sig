@@ -1,6 +1,6 @@
 //! Sanitizers and coverage for C and C++: what the command line asks for, and what a file with them
 //! needs besides its functions. The checks themselves are in the optimizer's ubsan.sig, sanitize.sig
-//! and coverage.sig, and which of them an expression of C gets is in ubsan.sig here.
+//! and coverage.sig, and which of them an expression gets is in ubsan.sig of the front end.
 
 const std = @import("std");
 const opt = @import("sig_opt");
