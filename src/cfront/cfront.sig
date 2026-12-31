@@ -2343,6 +2343,27 @@ test "builtins that are no functions" {
     try testEverywhere("int c(void) { __builtin_cpu_init(); return __builtin_cpu_supports(\"avx2\") + __builtin_cpu_is(\"amd\"); }", &.{ "x86_64-linux-musl", "x86-linux-musl" }, "-Wall");
 }
 
+test "values that wait far from the frame pointer" {
+    // More of them than there are registers, and the frame has a part whose size nobody knows.
+    try testEverywhere(
+        \\int get(int *, char *, void *);
+        \\#define N4(m, k) m(k##0) m(k##1) m(k##2) m(k##3)
+        \\#define N16(m) N4(m, a) N4(m, b) N4(m, c) N4(m, d) N4(m, e) N4(m, f) N4(m, g) N4(m, h) N4(m, i) N4(m, j)
+        \\#define SET(x) int x = __LINE__ + sizeof #x;
+        \\#define SET8(x) char x##_c = 5;
+        \\#define PTR(x) char *x##_p = far;
+        \\#define STEP(x) x += get(&v[1], x##_p, v) * x##_c; x##_c ^= x; x##_p += x;
+        \\#define SUM(x) s += x;
+        \\int f(int n) {
+        \\    char far[5000]; int v[n], s = 0;
+        \\    N16(SET) N16(SET8) N16(PTR)
+        \\    while (get(v, far, far + 9)) { N16(STEP) }
+        \\    N16(SUM)
+        \\    return s;
+        \\}
+    , &all_elf, "-Wall");
+}
+
 test "what overflows stops the program with -ftrapv" {
     try testEverywhere("int f(int a, int b) { return a * b + a - -b; } long g(long a) { return ++a; }", &all_elf, "-ftrapv");
 }
