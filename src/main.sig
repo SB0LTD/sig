@@ -3210,6 +3210,16 @@ fn buildOutputType(
             } else false;
             if (emit_pch) c_out_mode = .preprocessor;
 
+            // `-gz` is for the linker too, and it writes objects anew. A cached object would have no file
+            // next to it.
+            for (cc_argv.items) |arg| {
+                const how = mem.cutPrefix(u8, arg, "-g") orelse continue;
+                if (mem.eql(u8, how, "z") or mem.startsWith(u8, how, "z=")) {
+                    if (linker_compress_debug_sections == null)
+                        linker_compress_debug_sections = if (mem.eql(u8, how, "z")) .zlib else stringToEnum(std.sig.CompressDebugSections, how["z=".len..]) orelse .zlib;
+                } else if (mem.startsWith(u8, how, "split-dwarf") and c_out_mode == .object) disable_c_depfile = true;
+            }
+
             switch (c_out_mode orelse .link) {
                 .link => {
                     if (darwin_options.bundle) {

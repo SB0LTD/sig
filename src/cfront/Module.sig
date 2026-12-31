@@ -44,6 +44,8 @@ pub const Options = struct {
     /// As CodeView, or as DWARF of this version.
     codeview: bool = false,
     dwarf: u16 = 4,
+    /// The file for what linkers do not need, if it is not to stay in the object.
+    split: ?[]const u8 = null,
     /// -fsanitize=undefined with traps.
     trap_undefined: bool = false,
     wrapv: bool = false,

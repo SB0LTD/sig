@@ -671,6 +671,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
             .files = Lines.names,
             .version = o.dwarf,
             .directory = c.directory,
+            .split = if (o.split) |name| .{ .name = name, .directory = c.directory } else null,
             .ctx = &lines,
             .place = Lines.place,
         } else null,

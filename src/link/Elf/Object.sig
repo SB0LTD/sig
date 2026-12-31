@@ -35,6 +35,8 @@ archive: ?InArchive = null,
 path: Path,
 file_handle: File.HandleIndex,
 index: File.Index,
+/// The output is an object again: another linker leaves out what has SHF_EXCLUDE.
+keep_excluded: bool = false,
 
 header: ?elf.Elf64.Ehdr = null,
 shdrs: std.ArrayList(elf.Elf64.Shdr) = .empty,
@@ -356,6 +358,7 @@ fn initAtoms(
 
     for (shdrs, 0..) |shdr, i| {
         if (shdr.flags.shf.PROC.X86_64.EXCLUDE and
+            !self.keep_excluded and
             !shdr.flags.shf.ALLOC and
             shdr.type != elf.SHT.LLVM_ADDRSIG) continue;
 

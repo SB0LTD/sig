@@ -5469,6 +5469,8 @@ fn compileWithoutClang(
     c_object: *CObject,
     ext: FileExt,
     args: []const []const u8,
+    /// Where the object will be, if that is not the cache.
+    object: ?[]const u8,
 ) error{ OutOfMemory, AlreadyReported }!void {
     if (!have_cfront) unreachable;
     const cfront = @import("cfront/cfront.sig");
@@ -5495,6 +5497,7 @@ fn compileWithoutClang(
         },
         .args = try std.mem.concat(arena, []const u8, &.{ undefined_traps, args }),
         .version = .{ @intCast(build_options.semver.major), @intCast(build_options.semver.minor), @intCast(build_options.semver.patch), 0 },
+        .object = object,
     };
     const failed = if (cfront.compile(&job)) |_| false else |err| switch (err) {
         error.OutOfMemory => |e| return e,
@@ -5753,7 +5756,11 @@ fn updateCObject(
         };
         if (without_clang) {
             // The first two are this program and `clang`.
-            try comp.compileWithoutClang(arena, c_object, ext, argv.items[2..]);
+            const final_path: ?[]const u8 = if (!direct_o or !comp.disable_c_depfile) null else if (comp.bin_file) |lf|
+                try lf.emit.root_dir.join(arena, &.{lf.emit.sub_path})
+            else
+                null;
+            try comp.compileWithoutClang(arena, c_object, ext, argv.items[2..], final_path);
         } else if (std.process.can_spawn) {
             var diags: EvalZigLlvmProcessDiagnostics = undefined;
             const result = comp.evalZigLlvmProcess(arena, &diags, argv.items) catch |err| switch (err) {

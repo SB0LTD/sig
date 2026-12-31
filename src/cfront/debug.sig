@@ -349,6 +349,8 @@ pub const Debug = struct {
             .sigil = m.sigil(),
             .version = m.o.dwarf,
             .wasm = machine.isWasm(m.arch),
+            .split = if (m.o.split) |name| .{ .name = name, .directory = m.directory } else null,
+            .big = m.arch.isBig(),
             .shapes = try m.arena.alloc(u32, 20_000),
         }) catch error.OutOfMemory;
         const from = w.end;

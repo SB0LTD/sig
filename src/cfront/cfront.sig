@@ -15,6 +15,7 @@ const opt = @import("sig_opt");
 const sig_asm = @import("sig_asm");
 const Module = @import("Module.sig");
 const machine = @import("machine.sig");
+const compress_debug = @import("compress_debug.sig");
 
 const eql = std.mem.eql;
 const starts = std.mem.startsWith;
@@ -45,6 +46,9 @@ pub const Job = struct {
     args: []const []const u8,
     /// Of this compiler, for debuggers.
     version: [4]u16 = @splat(0),
+    /// Where the object will be in the end, for `-gsplit-dwarf`: it says where the other file is.
+    /// null: only for the linker of this compiler.
+    object: ?[]const u8 = null,
     messages: std.ArrayList(Message) = .empty,
 
     pub fn fail(job: *Job, comptime fmt: []const u8, args: anytype) error{ OutOfMemory, Failed } {
@@ -358,6 +362,10 @@ pub const Flags = struct {
     version: bool = false,
     /// What `-gcodeview` and `-gdwarf` say.
     codeview: ?bool = null,
+    /// `-gsplit-dwarf`: the entries in a file next to the object, or in sections that linkers drop.
+    split: enum { no, file, single } = .no,
+    /// `-gz`.
+    compress: compress_debug.Kind = .none,
     o: Module.Options = .{},
 };
 
@@ -440,7 +448,7 @@ const for_aro_exact = [_][]const u8{ "-w", "-P", "-C", "-CC", "-MD", "-M", "-MV"
 const without_effect_debug = [_][]const u8{
     "column-info", "strict-dwarf", "dwarf32", "pubnames", "gnu-pubnames", "record-gcc-switches", "record-command-line", "command-line", "inline-line-tables",
     "simple-template-names", "codeview-ghash", "codeview-command-line", "modules", "embed-source", "omit-unreferenced-methods", "key-instructions", "template-alias",
-    "structor-decl-linkage-names", "statement-frontiers", "variable-location-views", "as-loc-support", "as-locview-support", "internal-reset-location-views", "describe-dies", "split-dwarf", "z=none",
+    "structor-decl-linkage-names", "statement-frontiers", "variable-location-views", "as-loc-support", "as-locview-support", "internal-reset-location-views", "describe-dies",
 };
 /// With a path in the same or in the next argument.
 const with_path = [_][]const u8{ "-isystem", "-iquote", "-idirafter", "-iframework", "-isysroot", "-include", "-imacros", "-F", "-MF" };
@@ -630,9 +638,23 @@ fn debugFlag(job: *Job, x: *Flags, arg: []const u8) Error!void {
         x.codeview = false;
         return;
     }
-    if (any(how, &.{ "split-dwarf", "split-dwarf=split", "split-dwarf=single" })) return job.fail("'{s}' is not supported without Clang: what debuggers read stays in the object", .{arg});
-    if (any(how, &.{ "z", "z=zlib", "z=zstd", "z=zlib-gnu", "z=zlib-gabi" })) return job.fail("'{s}' is not supported without Clang: sections for debuggers are not compressed", .{arg});
-    if (any(how, &.{ "dwarf-2", "dwarf-3", "dwarf64" })) return job.fail("'{s}' is not supported without Clang: there are versions 4 and 5 of DWARF, with 32 bits", .{arg});
+    if (cut(u8, how, "split-dwarf")) |s| {
+        x.split = if (any(s, &.{ "", "=split" })) .file else if (eql(u8, s, "=single")) .single else return job.fail("expected 'split' or 'single' in '{s}'", .{arg});
+        return;
+    }
+    if (eql(u8, how, "no-split-dwarf")) {
+        x.split = .no;
+        return;
+    }
+    if (eql(u8, how, "z") or starts(u8, how, "z=")) {
+        // The old name of the first one was for sections with other names, which nobody writes now.
+        x.compress = if (any(how, &.{ "z", "z=zlib", "z=zlib-gabi", "z=zlib-gnu" })) .zlib else if (eql(u8, how, "z=zstd")) .zstd else if (eql(u8, how, "z=none")) .none else return job.fail("expected 'none', 'zlib' or 'zstd' in '{s}'", .{arg});
+        return;
+    }
+    if (eql(u8, how, "dwarf64")) return job.fail("'{s}' is not supported without Clang: places in DWARF have 32 bits", .{arg});
+    // What reads the older ones reads that too.
+    const old = any(how, &.{ "dwarf-2", "dwarf-3" });
+    if (old) try job.messages.append(job.arena, .{ .kind = .warning, .text = try std.fmt.allocPrint(job.arena, "'{s}': this compiler writes DWARF 4 instead", .{arg}) });
     if (eql(u8, how, "embed-source")) return job.fail("'{s}' is not supported without Clang", .{arg});
     if (any(how, &.{ "1", "gdb1", "mlt", "line-tables-only", "line-directives-only" })) {
         o.debug_lines = true;
@@ -642,7 +664,7 @@ fn debugFlag(job: *Job, x: *Flags, arg: []const u8) Error!void {
     const all = any(how, &.{ "", "2", "3", "gdb", "gdb2", "gdb3", "lldb", "dbx", "sce", "full", "used" });
     if (eql(u8, how, "codeview")) {
         x.codeview = true;
-    } else if (any(how, &.{ "dwarf", "dwarf-4", "dwarf-5" })) {
+    } else if (old or any(how, &.{ "dwarf", "dwarf-4", "dwarf-5" })) {
         x.codeview = false;
         o.dwarf = if (eql(u8, how, "dwarf-5")) 5 else 4;
     } else if (!all) {
@@ -653,8 +675,14 @@ fn debugFlag(job: *Job, x: *Flags, arg: []const u8) Error!void {
     if (all or !o.debug_lines) o.debug_types = true;
     o.debug_lines = true;
 }
-/// CodeView is for Windows, and the usual thing with Microsoft's library.
+/// CodeView is for Windows, and the usual thing with Microsoft's library. The rest is about sections of
+/// ELF.
 fn debugKind(job: *Job, x: *Flags) Error!void {
+    if (x.compress != .none and job.target.ofmt != .elf) {
+        x.compress = .none;
+        try job.messages.append(job.arena, .{ .kind = .warning, .text = "'-gz' has no effect: this object format has no compressed sections" });
+    }
+    if (x.compress == .zstd and !compress_debug.has_zstd) return job.fail("'-gz=zstd': this compiler was built with a library that cannot compress so", .{});
     if (!x.o.debug_lines) return;
     // Those that cpuOf in debug.sig knows.
     const windows = job.target.ofmt == .coff and switch (job.target.cpu.arch) {
@@ -663,6 +691,20 @@ fn debugKind(job: *Job, x: *Flags) Error!void {
     };
     x.o.codeview = x.codeview orelse (windows and job.target.abi == .msvc);
     if (x.o.codeview and !windows) return job.fail("'-gcodeview' is only for Windows", .{});
+    if (x.split == .no or !x.o.debug_types or x.emit == .preprocessed) return;
+    const why: []const u8 = if (job.target.ofmt != .elf)
+        "it is only for ELF"
+    else switch (job.target.cpu.arch) {
+        // Every distance in the code is the linker's to say.
+        .riscv64, .riscv32, .loongarch64, .avr => "the linker may still move code of this processor",
+        else => if (job.object == null) "this object goes straight to the linker" else {
+            const object = job.object.?;
+            const path = if (x.split == .single) object else try std.fmt.allocPrint(job.arena, "{s}.dwo", .{object[0 .. object.len - std.fs.path.extension(object).len]});
+            x.o.split = path;
+            return;
+        },
+    };
+    try job.messages.append(job.arena, .{ .kind = .warning, .text = try std.fmt.allocPrint(job.arena, "'-gsplit-dwarf': what debuggers read stays in the object, {s}", .{why}) });
 }
 fn dropped(job: *Job, arg: []const u8) Error!void {
     try job.messages.append(job.arena, .{ .kind = .warning, .text = try std.fmt.allocPrint(job.arena, "'{s}' is not known here and has no effect", .{arg}) });
@@ -900,6 +942,7 @@ fn generate(job: *Job, x: *Flags, comp: *aro.Compilation, tree: *const aro.Tree,
             if (e == error.Failed and o.debug_lines) {
                 o.debug_lines = false;
                 o.debug_types = false;
+                o.split = null;
                 const why = job.messages.pop().?;
                 try job.messages.append(job.arena, .{
                     .kind = .warning,
@@ -974,17 +1017,43 @@ pub fn assembleTo(job: *Job, x: *const Flags, text: []const u8, path: ?[]const u
         // AVR's is a number, and the assembler's own one is a guess.
         if (job.target.cpu.arch == .avr) out.flags = 0;
         out.flags |= headerFlags(job.target);
-        var room: usize = text.len + (1 << 16);
-        while (true) : (room *= 2) {
-            if (room > 1 << 34) return job.fail("the object file is too large", .{});
-            const buffer = try gpa.alloc(u8, room);
-            defer gpa.free(buffer);
-            const bytes = sig_asm.object.write(&out, target, buffer) catch |e| switch (e) {
-                error.NoSpace => continue,
-                error.Invalid, error.Unsupported => return job.fail("this object format cannot hold a relocation or section of the program", .{}),
+        const other = if (x.split == .file) x.o.split else null;
+        if (other) |dwo| {
+            // Copies of the lists, no more.
+            const more = try gpa.alignedAlloc(u8, .@"16", 4096 + 2 * (out.sections.len * (@sizeOf(sig_asm.Section) + 4) + out.symbols.len * @sizeOf(sig_asm.Symbol) + out.relocs.len * @sizeOf(sig_asm.Reloc)));
+            defer gpa.free(more);
+            var arena: sig_asm.Arena = .{ .buf = more };
+            const parts = .{
+                sig_asm.split.take(&out, .object, &arena) catch |e| return notSplit(job, e),
+                sig_asm.split.take(&out, .dwo, &arena) catch |e| return notSplit(job, e),
             };
-            return writeOut(job, x.output, bytes);
+            try objectTo(job, x, &parts[1], target, text.len, dwo);
+            return objectTo(job, x, &parts[0], target, text.len, x.output);
         }
+        return objectTo(job, x, &out, target, text.len, x.output);
+    }
+}
+fn notSplit(job: *Job, e: sig_asm.Error) Error {
+    return job.fail("'-gsplit-dwarf': the sections for the other file cannot be taken out of this object ({t})", .{e});
+}
+fn objectTo(job: *Job, x: *const Flags, out: *const sig_asm.Output, target: sig_asm.Target, guess: usize, path: ?[]const u8) Error!void {
+    const gpa = job.gpa;
+    var room: usize = guess + (1 << 16);
+    while (true) : (room *= 2) {
+        if (room > 1 << 34) return job.fail("the object file is too large", .{});
+        const buffer = try gpa.alloc(u8, room);
+        defer gpa.free(buffer);
+        const bytes = sig_asm.object.write(out, target, buffer) catch |e| switch (e) {
+            error.NoSpace => continue,
+            error.Invalid, error.Unsupported => return job.fail("this object format cannot hold a relocation or section of the program", .{}),
+        };
+        if (x.compress == .none) return writeOut(job, path, bytes);
+        const smaller = compress_debug.elf(gpa, bytes, x.compress) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Invalid => return job.fail("the sections for debuggers cannot be compressed", .{}),
+        };
+        defer gpa.free(smaller);
+        return writeOut(job, path, smaller);
     }
 }
 
@@ -1331,13 +1400,52 @@ test "C for debuggers" {
         }
     }
     // What is not made is an error.
-    for ([_][]const u8{ "-gsplit-dwarf", "-gz", "-gdwarf-2", "-gcodeview" }) |arg| {
+    for ([_][]const u8{ "-gsplit-dwarf=x", "-gz=x", "-gdwarf64", "-gcodeview" }) |arg| {
         var c: Case = try .init("x86_64-linux-gnu");
         defer c.deinit();
         var j = c.job(.c, &.{ "a.c", arg });
         var x: Flags = .{ .cpu = c.target.cpu };
         try testing.expectError(error.Failed, flags(&j, &x));
     }
+}
+test "C for debuggers: a file of their own, and compressed sections" {
+    _ = compress_debug;
+    for ([_][]const u8{ "-gdwarf-4", "-gdwarf-5" }) |version| {
+        for ([_][]const u8{ "-gsplit-dwarf", "-gsplit-dwarf=single" }) |how| {
+            var c: Case = try .init("x86_64-linux-gnu");
+            defer c.deinit();
+            const arena = c.arena.allocator();
+            var tmp = testing.tmpDir(.{});
+            defer tmp.cleanup();
+            try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.c", .data = debug_source });
+            const in = try std.fmt.allocPrint(arena, ".sig-cache/tmp/{s}/a.c", .{&tmp.sub_path});
+            const out = try std.fmt.allocPrint(arena, ".sig-cache/tmp/{s}/a.o", .{&tmp.sub_path});
+            var j = c.job(.c, &.{ in, "-O0", "-c", "-g", version, how, "-gz", "-o", out });
+            j.object = out;
+            try compile(&j);
+            try testing.expectEqual(0, j.messages.items.len);
+            const object = try tmp.dir.readFileAlloc(testing.io, "a.o", arena, .unlimited);
+            const alone = std.mem.eql(u8, how, "-gsplit-dwarf=single");
+            try testing.expectEqual(alone, std.mem.find(u8, object, ".debug_info.dwo") != null);
+            try testing.expect(std.mem.find(u8, object, ".debug_addr") != null);
+            const other = tmp.dir.readFileAlloc(testing.io, "a.dwo", arena, .unlimited);
+            if (alone) {
+                try testing.expectError(error.FileNotFound, other);
+            } else {
+                const dwo = try other;
+                try testing.expect(std.mem.find(u8, dwo, ".debug_info.dwo") != null);
+                try testing.expect(std.mem.find(u8, dwo, ".rela") == null);
+            }
+        }
+    }
+    // Older versions: a warning, and the usual one.
+    var c: Case = try .init("x86_64-linux-gnu");
+    defer c.deinit();
+    var j = c.job(.c, &.{ "a.c", "-gdwarf-2" });
+    var x: Flags = .{ .cpu = c.target.cpu };
+    try flags(&j, &x);
+    try testing.expect(x.o.debug_types and x.o.dwarf == 4);
+    try testing.expectEqual(.warning, j.messages.items[0].kind);
 }
 test "C for debuggers: CodeView" {
     inline for (.{ "x86_64-windows-gnu", "aarch64-windows-gnu", "x86-windows-gnu", "x86_64-windows-msvc" }) |triple| {

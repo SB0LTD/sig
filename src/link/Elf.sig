@@ -1171,6 +1171,7 @@ fn parseObject(self: *Elf, obj: link.Input.Object) !void {
         },
         .file_handle = fh,
         .index = index,
+        .keep_excluded = self.base.isRelocatable(),
     } });
     try self.objects.append(gpa, index);
 
@@ -1548,8 +1549,9 @@ pub fn initOutputSection(self: *Elf, args: struct {
     };
     const flags = blk: {
         var flags = args_flags;
+        // The contents are written as they were before.
+        flags.COMPRESSED = false;
         if (!self.base.isRelocatable()) {
-            flags.COMPRESSED = false;
             flags.GROUP = false;
             flags.OS.GNU.RETAIN = false;
         }
