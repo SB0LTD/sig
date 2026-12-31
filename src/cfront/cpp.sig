@@ -82,6 +82,8 @@ const Setup = struct {
     macro_comments: bool = false,
     common: bool = false,
     prefixes: std.ArrayList([2][]const u8) = .empty,
+    embed: std.ArrayList(cxx.pp.Dir) = .empty,
+    trigraphs: bool = false,
     /// The assembler did not take the text.
     failed: bool = false,
 };
@@ -121,6 +123,8 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
     // Files are read behind all macros of the command line, those for their macros first.
     var macros: std.ArrayList(u8) = .empty;
     var included: std.ArrayList(u8) = .empty;
+    var trigraphs: ?bool = null;
+    var strict = false;
     const args = job.args;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -132,6 +136,10 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
         }
         if (value(args, &i, "-isystem")) |dir| {
             try system.append(arena, .{ .path = dir, .system = true });
+        } else if (cut(u8, arg, "--embed-dir=") orelse value(args, &i, "--embed-dir")) |dir| {
+            try s.embed.append(arena, .{ .path = dir });
+        } else if (cfront.any(arg, &.{ "-trigraphs", "--trigraphs", "-ftrigraphs", "-fno-trigraphs" })) {
+            trigraphs = !eql(u8, arg, "-fno-trigraphs");
         } else if (value(args, &i, "-iquote")) |dir| {
             try s.quote.append(arena, .{ .path = dir });
         } else if (value(args, &i, "-idirafter")) |dir| {
@@ -171,12 +179,14 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
         } else if (value(args, &i, "-U")) |macro| {
             try s.text.print(arena, "#undef {s}\n", .{macro});
         } else if (cut(u8, arg, "-std=")) |name| {
+            strict = !starts(u8, name, "gnu");
             if (s.o.c) {
                 const x_ = standardOfC(name) orelse return job.fail("'{s}' is no standard of C", .{arg});
                 s.o.standard = x_[0];
                 s.o.old = x_[1];
             } else s.o.standard = standard(name) orelse return job.fail("'{s}' is not supported: C++17 is the oldest", .{arg});
         } else if (eql(u8, arg, "-ansi") and s.o.c) {
+            strict = true;
             s.o.standard = 11;
             s.o.old = .c90;
         } else if (eql(u8, arg, "-w") or starts(u8, arg, "-W")) {
@@ -220,6 +230,8 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
         }
     }
     if (job.language == .assembly_with_cpp and (s.dump == .definitions or s.dump == .names)) return job.fail("-dD and -dN are not supported for assembly", .{});
+    // The standard has them up to C17, and GNU C never.
+    s.trigraphs = trigraphs orelse (strict and s.o.c and s.o.standard < 23 and job.language != .assembly_with_cpp);
     try s.dirs.appendSlice(arena, system.items);
     try s.dirs.appendSlice(arena, frameworks.items);
     try s.dirs.appendSlice(arena, after.items);
@@ -683,6 +695,8 @@ fn attempt(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, mem: []align(16) u
         .comments = s.comments,
         .macro_comments = s.macro_comments,
         .prefixes = s.prefixes.items,
+        .embed_dirs = s.embed.items,
+        .trigraphs = s.trigraphs,
     }, scaled(cxx.pp.Caps{}, in.part)) catch |e| return broken(job, e);
     pp.run(in.source) catch |e| if (e == error.NoSpace) return error.NoSpace;
     if (in.files.no_memory) return error.OutOfMemory;
@@ -803,6 +817,7 @@ fn dependencies(job: *Job, x: *const cfront.Flags, source: []const u8, pp: *cons
         const path = pp.symbols.text(f.path);
         if (!eql(u8, path, "<built-in>") and (!f.system or x.dep.system)) try files.append(job.gpa, path);
     }
+    for (pp.embedded.slice()) |f| try files.append(job.gpa, pp.symbols.text(f));
     return @import("driver.sig").writeRule(job, x, source, files.items);
 }
 

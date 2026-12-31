@@ -536,7 +536,7 @@ const without_effect_debug = [_][]const u8{
     "structor-decl-linkage-names", "statement-frontiers", "variable-location-views", "as-loc-support", "as-locview-support", "internal-reset-location-views", "describe-dies",
 };
 /// With a path in the same or in the next argument.
-const with_path = [_][]const u8{ "-isystem", "-iquote", "-idirafter", "-iframework", "-isysroot", "-include", "-imacros", "-F" };
+const with_path = [_][]const u8{ "-isystem", "-iquote", "-idirafter", "-iframework", "-isysroot", "-include", "-imacros", "-F", "--embed-dir" };
 
 pub fn any(arg: []const u8, list: []const []const u8) bool {
     for (list) |s| if (eql(u8, arg, s)) return true;
