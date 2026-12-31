@@ -71,7 +71,7 @@ pub fn Map(comptime options: MapOptions) type {
     // Only then is their size known to who writes the file.
     if (options.key) |T| if (@sizeOf(T) == 0) @compileError("a key without a size");
     if (options.value) |T| if (@sizeOf(T) == 0) @compileError("a value without a size");
-    return struct {
+    return extern struct {
         type: Number(@backingInt(options.type)) = none(Number(@backingInt(options.type))),
         key: Field(options.key) = none(Field(options.key)),
         value: Field(options.value) = none(Field(options.value)),

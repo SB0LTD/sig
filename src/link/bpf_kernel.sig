@@ -153,6 +153,12 @@ pub fn write(comp: *Compilation, state: *const State, pieces: []Piece, others: [
             .bind = if (local) .local else if (p.exported == .weak) .weak else .global,
         });
     };
+    // They are found by their names.
+    var seen: std.array_hash_map.String(void) = .empty;
+    for (symbols.items) |x| if (x.bind != .local and (try seen.getOrPut(arena, x.name)).found_existing) {
+        diags.addError("eBPF: two things are called {q}", .{x.name});
+        failed = true;
+    };
     const first_other: u32 = @intCast(symbols.items.len);
     for (others) |x| try symbols.append(arena, .{ .name = x.name, .section = null, .bind = if (x.weak) .weak else .global });
 
@@ -160,7 +166,6 @@ pub fn write(comp: *Compilation, state: *const State, pieces: []Piece, others: [
     for (refs) |r| {
         const from = &pieces[r.from];
         const place = from.bytes[@intCast(r.at)..];
-        var addend = r.addend;
         switch (r.to) {
             .piece => |k| {
                 const to = &pieces[k];
@@ -171,7 +176,7 @@ pub fn write(comp: *Compilation, state: *const State, pieces: []Piece, others: [
                         continue;
                     }
                     if (to.section_index == from.section_index) {
-                        const far = @divExact(@as(i64, @intCast(to.at)) + addend - @as(i64, @intCast(from.at + r.at)), 8) - 1;
+                        const far = @divExact(@as(i64, @intCast(to.at)) + r.addend - @as(i64, @intCast(from.at + r.at)), 8) - 1;
                         std.mem.writeInt(i32, place[4..8], @intCast(far), endian);
                         continue;
                     }
@@ -181,11 +186,17 @@ pub fn write(comp: *Compilation, state: *const State, pieces: []Piece, others: [
                         failed = true;
                         continue;
                     }
+                    // Only what is meant counts there, not a place in it.
+                    if (r.addend != 0) {
+                        diags.addError("eBPF: {q} looks into {q}, which only has an address as a whole there", .{ from.name, to.name });
+                        failed = true;
+                        continue;
+                    }
                 } else if (to.code and !std.mem.eql(u8, to.section, ".text")) {
                     diags.addError("eBPF: {q} uses the address of {q}, which is a program and no function (it has a section of its own)", .{ from.name, to.name });
                     failed = true;
                     continue;
-                } else if (std.mem.eql(u8, to.section, maps) and addend != 0) {
+                } else if (std.mem.eql(u8, to.section, maps) and r.addend != 0) {
                     diags.addError("eBPF: {q} looks into the map {q}, which only has an address as a whole", .{ from.name, to.name });
                     failed = true;
                     continue;
@@ -201,8 +212,7 @@ pub fn write(comp: *Compilation, state: *const State, pieces: []Piece, others: [
                 }
             },
         }
-        if (r.kind == .@"64_ABS64") addend = 0;
-        if (!bpf.putImplicitAddend(r.kind, place, addend, endian)) {
+        if (!bpf.putImplicitAddend(r.kind, place, r.addend, endian)) {
             diags.addError("eBPF: {q} has an address out of reach", .{from.name});
             failed = true;
             continue;

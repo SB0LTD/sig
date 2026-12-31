@@ -32,7 +32,7 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
         // Not in one or two instructions, but there is nobody else to do it.
         .can = .{ .vec = false, .round = true, .fma = true, .clz = true, .ctz = true, .popcnt = true },
         .arch = .{ .bpf = .{} },
-        .registers = &registers,
+        .registers = &asm_registers,
     };
 }
 
@@ -44,7 +44,7 @@ fn config(target: *const std.Target) bpf.Config {
     return c;
 }
 
-const registers: front.AsmRegisters = .{
+const asm_registers: front.AsmRegisters = .{
     .find = &find,
     .gp = &.{ 1, 2, 3, 4, 5, 0, 6, 7, 8, 9 },
     .memory = true,
