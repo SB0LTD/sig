@@ -35,6 +35,13 @@ const cut = std.mem.cutPrefix;
 const Job = cfront.Job;
 const Error = cfront.Error;
 
+/// Somebody who reads the program. It may be called again, when there was too little room; the
+/// program is in memory only as long as it runs.
+pub const Reader = struct {
+    ctx: *anyopaque,
+    run: *const fn (ctx: *anyopaque, p: *cxx.parser.Parser, pp: *const cxx.pp.Preprocessor) error{ OutOfMemory, NoSpace }!void,
+};
+
 /// Templates are read by functions that call each other: they may need much of it.
 const stack_size = 256 << 20;
 
@@ -546,7 +553,7 @@ fn whole(job: *Job, x: *cfront.Flags) Error!void {
     const source = x.source orelse return job.fail("no input file", .{});
     var target = cpp_target.of(job.target) orelse return job.fail("{s} is not supported for this target", .{switch (job.language) {
         .objc, .objcpp => "Objective-C",
-        .c => "C",
+        .c => if (job.reader != null) "translate-c" else "C",
         .assembly_with_cpp => "assembly with a preprocessor",
         else => "C++",
     }});
@@ -557,6 +564,7 @@ fn whole(job: *Job, x: *cfront.Flags) Error!void {
     var arena: std.heap.ArenaAllocator = .init(job.gpa);
     defer arena.deinit();
     var s = try setup(job, x);
+    s.o.keep = job.reader != null;
     if (s.o.exceptions and x.emit != .preprocessed) if (cpp_target.noExceptions(job.target, x.wasm_exceptions)) |name|
         return job.fail("exceptions are not supported on {s}: compile this with -fno-exceptions", .{name});
     const text = if (s.undef) s.text.items[s.own_text..] else blk: {
@@ -647,7 +655,7 @@ fn attempt(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, mem: []align(16) u
     var p: cxx.parser.Parser = cxx.parser.Parser.init(&a, &u) catch |e| return broken(job, e);
     cxx.decl.translationUnit(&p) catch |e| if (e == error.NoSpace) return error.NoSpace;
     if (log.errors != 0) return report(job, &pp, &log);
-    if (!x.check and !x.header) try generate(job, x, s, in, &a, &p, &pp);
+    if (job.reader) |r| try r.run(r.ctx, &p, &pp) else if (!x.check and !x.header) try generate(job, x, s, in, &a, &p, &pp);
     // Only now: with too little room everything is read once more.
     return tell(job, &pp, &log);
 }

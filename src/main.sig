@@ -48,6 +48,7 @@ test {
     _ = @import("link/Coff/Image.sig");
     _ = @import("cfront/Btf.sig");
     _ = @import("link/bpf.sig");
+    if (Compilation.have_cfront) _ = @import("translate_c_test.sig");
 }
 
 /// The main thread runs the same tasks when there are no more workers to give them
@@ -5054,7 +5055,7 @@ fn cmdTranslateC(
     assert(comp.c_source_files.len == 1);
     const c_source_file = comp.c_source_files[0];
 
-    const translated_basename = try arena.print("{s}.zig", .{comp.root_name});
+    const translated_basename = try arena.print("{s}.sig", .{comp.root_name});
 
     var man: Cache.Manifest = comp.obtainCObjectCacheManifest(comp.root_mod);
     man.want_shared_lock = false;
