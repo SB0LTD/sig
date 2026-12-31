@@ -453,10 +453,17 @@ const Reader = struct {
         r.entry(i).* = made;
         return i;
     }
+    /// Of the functions that are `overloadable` there may be several: each has a number behind its name.
+    fn nameOf(r: *Reader, d: u32) Error![]const u8 {
+        const x = r.u.decl(d);
+        const name = r.text(x.name);
+        if (x.kind != .function or x.flags.c_linkage) return name;
+        return std.fmt.allocPrint(r.arena, "{s}__{d}", .{ name, d });
+    }
     fn declNode(r: *Reader, d: u32, defines: bool) Error!ctree.Entry {
         const u = r.u;
         const x = u.decl(d).*;
-        const tok = try r.token(x.loc, r.text(x.name));
+        const tok = try r.token(x.loc, try r.nameOf(d));
         const qt = try r.declared(d);
         const node: Node = switch (x.kind) {
             .alias => .{ .typedef = .{ .name_tok = tok, .qt = qt } },
@@ -758,7 +765,7 @@ const Reader = struct {
             .name => {
                 const d = u.decl(x.a).*;
                 if (d.name == none) return r.unsupported(x.loc, "an expression that needs a hidden variable", x.ty);
-                const tok = try r.token(x.loc, r.text(d.name));
+                const tok = try r.token(x.loc, try r.nameOf(x.a));
                 const qt = try r.declared(x.a);
                 return r.add(.{ .decl_ref_expr = .{ .qt = qt, .name_tok = tok, .decl = try r.nodeOf(x.a) } }, tok, qt);
             },
