@@ -292,6 +292,7 @@ test "an input that is where the output is" {
     try expect(S.same(u8, 200) == 200);
     try expect(S.same(u32, 0x8765_4321) == 0x8765_4321);
     try expect(S.same(usize, 77) == 77);
+}
 
 test "values of 64 bits, in two registers of 32" {
     switch (builtin.target.cpu.arch) {
