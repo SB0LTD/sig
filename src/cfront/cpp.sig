@@ -168,6 +168,9 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
             s.dep.system = arg[2..].len == 0 or arg[2] != 'M';
         } else if (cut(u8, arg, "-std=")) |name| {
             s.o.standard = standard(name) orelse return job.fail("'{s}' is not supported: C++17 is the oldest", .{arg});
+        } else if (eql(u8, arg, "-w") or starts(u8, arg, "-W")) {
+            // A name that is not known is one of Clang's other warnings.
+            _ = s.o.warnings.flag(arg);
         } else if (eql(u8, arg, "-nostdinc")) {
             own_headers = false;
         } else if (cut(u8, arg, "-fno-")) |name| {
@@ -493,10 +496,13 @@ fn attempt(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, mem: []align(16) u
     }
 
     var u: cxx.unit.Unit = cxx.unit.Unit.init(&a, &symbols, &log, in.target, s.o, pp.out.slice(), scaled(cxx.unit.Caps{}, in.part)) catch |e| return broken(job, e);
+    u.warnings = &pp.warnings;
     var p: cxx.parser.Parser = cxx.parser.Parser.init(&a, &u) catch |e| return broken(job, e);
     cxx.decl.translationUnit(&p) catch |e| if (e == error.NoSpace) return error.NoSpace;
     if (log.errors != 0) return report(job, &pp, &log);
-    return generate(job, x, s, in, &a, &p, &pp);
+    try generate(job, x, s, in, &a, &p, &pp);
+    // Only now: with too little room everything is read once more.
+    return tell(job, &pp, &log);
 }
 fn broken(job: *Job, e: anyerror) (Error || error{NoSpace}) {
     return if (e == error.NoSpace) error.NoSpace else job.fail("the C++ compiler cannot start: {t}", .{e});
@@ -504,6 +510,13 @@ fn broken(job: *Job, e: anyerror) (Error || error{NoSpace}) {
 
 /// What the front end has to say; there is an error in it.
 fn report(job: *Job, pp: *const cxx.pp.Preprocessor, log: *const cxx.base.Log) Error {
+    try tell(job, pp, log);
+    for (job.messages.items) |m| if (m.kind == .@"error") return error.Failed;
+    return job.fail("compilation failed", .{});
+}
+
+/// Errors, warnings and notes for the user.
+fn tell(job: *Job, pp: *const cxx.pp.Preprocessor, log: *const cxx.base.Log) error{OutOfMemory}!void {
     for (log.list.slice()) |m| {
         var text: Io.Writer.Allocating = .init(job.arena);
         cxx.base.Log.write(m, pp.symbols, &text.writer) catch return error.OutOfMemory;
@@ -520,8 +533,6 @@ fn report(job: *Job, pp: *const cxx.pp.Preprocessor, log: *const cxx.base.Log) E
             .text = text.written(),
         });
     }
-    for (job.messages.items) |m| if (m.kind == .@"error") return error.Failed;
-    return job.fail("compilation failed", .{});
 }
 
 /// The tokens as text, with lines like those of the source.
@@ -1034,6 +1045,11 @@ test "more room for everything" {
 
 /// What `source` becomes with these options, as text; the messages when it cannot.
 fn testText(arena: Allocator, source: []const u8, triple: []const u8, extra: []const []const u8) ![]const u8 {
+    return testSaid(arena, source, triple, extra, null);
+}
+
+/// `said`: a part of every message.
+fn testSaid(arena: Allocator, source: []const u8, triple: []const u8, extra: []const []const u8, said: ?[]const []const u8) ![]const u8 {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1059,9 +1075,21 @@ fn testText(arena: Allocator, source: []const u8, triple: []const u8, extra: []c
         for (j.messages.items) |m| std.debug.print("{s}:{d}:{d}: {t}: {s}\n", .{ m.path, m.line, m.column, m.kind, m.text });
         return e;
     };
+    if (said) |parts| {
+        try std.testing.expectEqual(parts.len, j.messages.items.len);
+        for (parts, j.messages.items) |part, m| try std.testing.expect(m.kind == .warning and m.line != 0 and std.mem.find(u8, m.text, part) != null);
+    }
     const list = try tmp.dir.readFileAlloc(io, "a.d", arena, .unlimited);
     try std.testing.expect(std.mem.find(u8, list, "a.cpp") != null);
     return tmp.dir.readFileAlloc(io, "out", arena, .unlimited);
+}
+
+test "C++ warnings of a file that is good" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const source = "int f(int x) { int unused = 1; if (x) return 1; }\n#warning here\n";
+    _ = try testSaid(arena.allocator(), source, "x86_64-linux-musl", &.{"-O2"}, &.{ "here", "not on every way" });
+    _ = try testSaid(arena.allocator(), source, "x86_64-linux-musl", &.{ "-O2", "-Wall", "-Wno-return-type", "-Wno-such-thing" }, &.{ "here", "'unused'" });
 }
 
 const test_source =
