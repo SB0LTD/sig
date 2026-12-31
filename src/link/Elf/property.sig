@@ -83,16 +83,15 @@ pub fn write(target: *const std.Target, promises: u32, buffer: *[max_size]u8) []
     return buffer[0..size];
 }
 
-/// What stays true with the code that the linker itself adds. `plt`: whether there are procedure
-/// linkage tables. `unmarked`: indirect jumps lead to other places without a mark.
-pub fn withLinkerCode(target: *const std.Target, promises: u32, plt: bool, unmarked: bool) u32 {
-    const breaks = unmarked or switch (target.cpu.arch) {
-        // The first entry begins with a mark. The others are only called directly, or `unmarked`.
-        .aarch64, .aarch64be => false,
-        .x86_64 => false,
-        else => plt,
-    };
-    return if (breaks) promises & ~branchTargets(target.cpu.arch) else promises;
+/// What stays true with the code that the linker itself adds. `unmarked`: whether some of its indirect
+/// jumps, or addresses of functions, lead to places without a mark.
+pub fn withLinkerCode(target: *const std.Target, promises: u32, unmarked: bool) u32 {
+    return if (unmarked) promises & ~branchTargets(target.cpu.arch) else promises;
+}
+
+/// Whether the promises say that indirect jumps only lead to marks.
+pub fn hasLandings(target: *const std.Target, promises: u32) bool {
+    return promises & branchTargets(target.cpu.arch) != 0;
 }
 
 test read {
@@ -121,10 +120,10 @@ test write {
 
 test withLinkerCode {
     const x86 = testTarget(.x86);
-    try std.testing.expectEqual(2, withLinkerCode(&x86, 3, true, false));
-    const x86_64 = testTarget(.x86_64);
-    try std.testing.expectEqual(3, withLinkerCode(&x86_64, 3, true, false));
-    try std.testing.expectEqual(2, withLinkerCode(&x86_64, 3, true, true));
+    try std.testing.expectEqual(3, withLinkerCode(&x86, 3, false));
+    try std.testing.expectEqual(2, withLinkerCode(&x86, 3, true));
+    try std.testing.expect(hasLandings(&x86, 3));
+    try std.testing.expect(!hasLandings(&x86, 2));
 }
 
 fn testTarget(arch: std.Target.Cpu.Arch) std.Target {

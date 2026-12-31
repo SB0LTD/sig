@@ -3,7 +3,6 @@ const builtin = @import("builtin");
 const expect = std.testing.expect;
 
 test "@memset on array pointers" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testMemsetArray();
@@ -30,7 +29,6 @@ fn testMemsetArray() !void {
 }
 
 test "@memset preserves array sentinel" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testMemsetArraySentinel();
@@ -51,7 +49,6 @@ fn testMemsetArraySentinel() !void {
 }
 
 test "@memset on slices" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testMemsetSlice();
@@ -84,7 +81,6 @@ fn testMemsetSlice() !void {
 }
 
 test "memset with bool element" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     var buf: [5]bool = undefined;
@@ -94,7 +90,6 @@ test "memset with bool element" {
 }
 
 test "memset with 1-byte struct element" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct { x: bool };
@@ -105,7 +100,6 @@ test "memset with 1-byte struct element" {
 }
 
 test "memset with 1-byte array element" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const A = [1]bool;
@@ -116,7 +110,6 @@ test "memset with 1-byte array element" {
 }
 
 test "memset with large array element, runtime known" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const A = [128]u64;
@@ -132,7 +125,6 @@ test "memset with large array element, runtime known" {
 }
 
 test "memset with large array element, comptime known" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const A = [128]u64;
@@ -147,7 +139,6 @@ test "memset with large array element, comptime known" {
 }
 
 test "@memset provides result type" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct { x: u32 };
@@ -163,7 +154,6 @@ test "@memset provides result type" {
 }
 
 test "zero keys with @memset" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const Keys = struct {

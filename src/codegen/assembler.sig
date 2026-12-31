@@ -66,6 +66,8 @@ pub fn targetOf(target: *const std.Target) ?lib.Target {
             .sparc => .sparc,
             .avr => .avr,
             .m68k => .m68k,
+            .bpfel => .bpfel,
+            .bpfeb => .bpfeb,
             else => return null,
         },
         .format = switch (target.ofmt) {
@@ -76,6 +78,12 @@ pub fn targetOf(target: *const std.Target) ?lib.Target {
         },
         .thumb = if (!target.cpu.arch.isArm() or target.cpu.hasAny(.arm, &.{ .v7, .thumb2 })) .all else if (target.cpu.has(.arm, .v8m)) .v8m_base else .v6,
         .v8plus = target.cpu.arch == .sparc and target.cpu.has(.sparc, .v9),
+        .bpf = if (target.os.tag != .solana) .kernel else switch (@import("../link.sig").bpf.solanaVersion(target) orelse 3) {
+            0 => .sbpf0,
+            1 => .sbpf1,
+            2 => .sbpf2,
+            3 => .sbpf3,
+        },
         .release6 = target.cpu.arch.isMipsR6() or target.cpu.hasAny(.mips, &.{ .mips32r6, .mips64r6 }),
     };
 }

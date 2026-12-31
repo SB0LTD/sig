@@ -10,6 +10,7 @@ const File = std.Io.File;
 const assert = std.safety.assert;
 const fatal = std.process.fatal;
 const Server = std.sig.Server;
+const wasm = @import("objcopy/wasm.sig");
 
 var stdin_buffer: [1024]u8 = undefined;
 var stdout_buffer: [1024]u8 = undefined;
@@ -149,6 +150,38 @@ fn cmdObjCopy(arena: Allocator, io: Io, args: []const []const u8) !void {
 
     var in: File.Reader = .initSize(input_file, io, &input_buffer, stat.size);
 
+    if (in.interface.peek(4)) |start| {
+        if (mem.eql(u8, start, wasm.magic)) {
+            if (opt_out_fmt) |ofmt| if (ofmt != .wasm) fatal("cannot write a WebAssembly module as {t}", .{ofmt});
+            if (pad_to != null) fatal("--pad-to is not supported for WebAssembly modules", .{});
+            if (only_keep_debug) fatal("--only-keep-debug is not supported for WebAssembly modules", .{});
+            if (compress_debug_sections) fatal("--compress-debug-sections is not supported for WebAssembly modules", .{});
+            if (opt_add_debuglink != null) fatal("--add-gnu-debuglink is not supported for WebAssembly modules", .{});
+            if (opt_extract != null) fatal("--extract-to is not supported for WebAssembly modules", .{});
+            if (set_section_alignment != null) fatal("sections of WebAssembly modules have no alignment", .{});
+            if (set_section_flags != null) fatal("sections of WebAssembly modules have no flags", .{});
+            try copyWasm(arena, io, input, output, stat.permissions, .{
+                .strip_debug = strip_debug,
+                .strip_all = strip_all,
+                .only_section = only_section,
+                .add_section = if (add_section) |section| .{
+                    .name = section.section_name,
+                    .contents = readWhole(arena, io, section.file_path),
+                } else null,
+            });
+            return finish(io, listen);
+        }
+        switch (mem.readInt(u32, start[0..4], .little)) {
+            std.macho.MH_MAGIC, std.macho.MH_MAGIC_64, std.macho.FAT_CIGAM, std.macho.FAT_CIGAM_64 => {
+                fatal("{s}: Mach-O files are not supported", .{input});
+            },
+            else => {},
+        }
+    } else |err| switch (err) {
+        error.ReadFailed => fatal("unable to read {s}: {t}", .{ input, in.err.? }),
+        error.EndOfStream => {},
+    }
+
     const elf_hdr = std.elf.Header.read(&in.interface) catch |err| switch (err) {
         error.ReadFailed => fatal("unable to read {s}: {t}", .{ input, in.err.? }),
         else => |e| fatal("invalid elf file: {t}", .{e}),
@@ -210,7 +243,38 @@ fn cmdObjCopy(arena: Allocator, io: Io, args: []const []const u8) !void {
     }
 
     try out.end();
+    return finish(io, listen);
+}
 
+fn readWhole(arena: Allocator, io: Io, path: []const u8) []const u8 {
+    return Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited) catch |err|
+        fatal("unable to read {s}: {t}", .{ path, err });
+}
+
+fn copyWasm(
+    arena: Allocator,
+    io: Io,
+    input: []const u8,
+    output: []const u8,
+    permissions: Io.File.Permissions,
+    options: wasm.Options,
+) !void {
+    // Input and output can be the same file, and an error leaves the output as it was.
+    const module = readWhole(arena, io, input);
+    var copied: std.Io.Writer.Allocating = .init(arena);
+    wasm.copy(module, &copied.writer, options) catch |err| switch (err) {
+        error.InvalidModule => fatal("{s}: invalid WebAssembly module", .{input}),
+        error.ObjectFile => fatal("{s}: removing sections of an object file is not supported", .{input}),
+        error.SectionNotFound => fatal("{s}: no custom section '{s}'", .{ input, options.only_section.? }),
+        error.SectionTooBig => fatal("the added section is too big", .{}),
+        error.WriteFailed => return error.OutOfMemory,
+    };
+    const file = try Io.Dir.cwd().createFile(io, output, .{ .permissions = permissions });
+    defer file.close(io);
+    try file.writeStreamingAll(io, copied.written());
+}
+
+fn finish(io: Io, listen: bool) !void {
     if (listen) {
         var stdin_reader = Io.File.stdin().reader(io, &stdin_buffer);
         var stdout_writer = Io.File.stdout().writer(io, &stdout_buffer);
@@ -804,6 +868,10 @@ fn splitOption(option: []const u8) ?SplitResult {
         };
     }
     return null;
+}
+
+test {
+    _ = wasm;
 }
 
 test "Split option" {

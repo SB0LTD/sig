@@ -4,6 +4,7 @@
 .type longjmp,%function
 _longjmp:
 longjmp:
+	hint #34 // bti c
 	// IHI0055B_aapcs64.pdf 5.1.1, 5.1.2 callee saved registers
 	ldp x19, x20, [x0,#0]
 	ldp x21, x22, [x0,#16]
@@ -20,4 +21,16 @@ longjmp:
 
 	cmp w1, 0
 	csinc w0, w1, wzr, ne
-	br x30
+	ret
+
+/* Indirect branches to this object reach only instructions that allow it. */
+.section .note.gnu.property,"a",%note
+	.p2align 3
+	.long 4
+	.long 16
+	.long 5
+	.asciz "GNU"
+	.long 0xc0000000
+	.long 4
+	.long 3
+	.long 0

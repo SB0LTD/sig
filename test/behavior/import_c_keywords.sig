@@ -27,7 +27,6 @@ extern fn @"break"() Id;
 extern fn an_alias_of_some_non_c_keyword_function() Id;
 
 test "import c keywords" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_wasm) return error.SkipZigTest;
 

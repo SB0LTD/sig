@@ -36,10 +36,7 @@ pub inline fn symbol(comptime func: Function, comptime name: []const u8) void {
     });
 }
 
-pub const test_safety = switch (sig_backend) {
-    .stage2_aarch64 => false,
-    else => builtin.is_test,
-};
+pub const test_safety = builtin.is_test;
 
 comptime {
     // Integer routines
@@ -109,6 +106,7 @@ comptime {
     symbol(&__negxf2, "__negxf2");
 
     // other
+    if (builtin.cpu.arch == .m68k) _ = @import("compiler_rt/m68k.sig");
     _ = @import("compiler_rt/powiXf2.sig");
     _ = @import("compiler_rt/mulc3.sig");
     _ = @import("compiler_rt/divc3.sig");
@@ -157,7 +155,7 @@ comptime {
 
         // macOS has these functions inside libSystem.
         if (builtin.cpu.arch.isAarch64() and !builtin.os.tag.isDarwin()) {
-            if (sig_backend != .stage2_aarch64) _ = @import("compiler_rt/aarch64_outline_atomics.sig");
+            _ = @import("compiler_rt/aarch64_outline_atomics.sig");
         }
 
         _ = @import("compiler_rt/memcpy.sig");

@@ -27,6 +27,12 @@
 
 #include <machine/asm.h>
 
+#ifdef __CET__
+#include <cet.h>
+#else
+#define _CET_ENDBR
+#endif
+
 
 	.text
 	.align 8
@@ -40,6 +46,7 @@
 	.type	_start, @function
 _start:
 	.cfi_startproc
+	_CET_ENDBR
 	.cfi_undefined %rip		/* Terminate call chain. */
 	pushq	%rbp			/* Align stack, terminate call chain. */
 	.cfi_def_cfa_offset 8

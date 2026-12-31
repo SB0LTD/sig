@@ -413,7 +413,8 @@ void c_test_longdouble(void) {
 #ifndef __loongarch__
 #ifndef __mips__
 #ifndef ZIG_PPC64
-#if !(defined(__i386__) && defined(_WIN32))
+// Without Clang these have a convention only here; see have_bool_vectors in main.sig.
+#if !(defined(__i386__) && defined(_WIN32)) && (defined(__clang__) || (defined(__x86_64__) && !defined(_WIN32)))
 
 typedef bool Vector_2_bool __attribute__((ext_vector_type(2)));
 
@@ -16724,7 +16725,7 @@ struct ByRef __attribute__((sysv_abi)) c_explict_sys_v(struct ByRef in) {
 }
 #endif
 
-#if defined __x86_64__ || defined __aarch64__ || defined __loongarch__
+#if __has_attribute(preserve_none) && (defined __x86_64__ || defined __aarch64__ || defined __loongarch__)
 int __attribute__((preserve_none)) c_preserve_none(int x) {
     return x + 1;
 }
@@ -16734,7 +16735,7 @@ void c_preserve_none_check(void) {
 }
 #endif
 
-#if defined __x86_64__ || defined __aarch64__ || defined __riscv || defined __loongarch__
+#if __has_attribute(preserve_most) && (defined __x86_64__ || defined __aarch64__ || defined __riscv || defined __loongarch__)
 int __attribute__((preserve_most)) c_preserve_most(int x) {
     return x + 1;
 }

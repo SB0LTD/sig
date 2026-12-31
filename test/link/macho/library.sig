@@ -44,6 +44,12 @@ export fn callHidden() u32 {
     return hidden();
 }
 
+/// The linker makes it: the start of the program or library that has this code.
+extern const __dso_handle: u32;
+export fn imageStart() *const u32 {
+    return &__dso_handle;
+}
+
 fn weak() callconv(.c) u32 {
     return 3;
 }

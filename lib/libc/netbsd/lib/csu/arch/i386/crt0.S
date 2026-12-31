@@ -37,12 +37,19 @@
 
 #include <machine/asm.h>
 
+#ifdef __CET__
+#include <cet.h>
+#else
+#define _CET_ENDBR
+#endif
+
 RCSID("$NetBSD: crt0.S,v 1.4 2018/11/26 17:37:45 joerg Exp $")
 
 	.hidden ___start
 
 STRONG_ALIAS(_start,__start)
 _ENTRY(__start)
+	_CET_ENDBR
 	pushl	%ebx
 	pushl	%edx
 	call	___start

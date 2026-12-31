@@ -6,7 +6,6 @@ const native_endian = builtin.target.cpu.arch.endian();
 
 test "reinterpret bytes as integer with nonzero offset" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
 
     try testReinterpretBytesAsInteger();
@@ -24,7 +23,6 @@ fn testReinterpretBytesAsInteger() !void {
 
 test "reinterpret an array over multiple elements, with no well-defined layout" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     try testReinterpretWithOffsetAndNoWellDefinedLayout();
     try comptime testReinterpretWithOffsetAndNoWellDefinedLayout();
@@ -40,7 +38,6 @@ fn testReinterpretWithOffsetAndNoWellDefinedLayout() !void {
 
 test "reinterpret bytes inside auto-layout struct as integer with nonzero offset" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
 
     try testReinterpretStructWrappedBytesAsInteger();
@@ -58,7 +55,6 @@ fn testReinterpretStructWrappedBytesAsInteger() !void {
 }
 
 test "reinterpret bytes of an array into an extern struct" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testReinterpretBytesAsExternStruct();
@@ -80,8 +76,6 @@ fn testReinterpretBytesAsExternStruct() !void {
 }
 
 test "reinterpret bytes of an extern struct (with under-aligned fields) into another" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     try testReinterpretExternStructAsExternStruct();
     try comptime testReinterpretExternStructAsExternStruct();
 }
@@ -104,8 +98,6 @@ fn testReinterpretExternStructAsExternStruct() !void {
 }
 
 test "reinterpret bytes of an extern struct into another" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     try testReinterpretOverAlignedExternStructAsExternStruct();
     try comptime testReinterpretOverAlignedExternStructAsExternStruct();
 }
@@ -130,8 +122,6 @@ fn testReinterpretOverAlignedExternStructAsExternStruct() !void {
 }
 
 test "lower reinterpreted comptime field ptr (with under-aligned fields)" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     // Test lowering a field ptr
     comptime var bytes align(2) = [_]u8{ 1, 2, 3, 4, 5, 6 };
     const S = extern struct {
@@ -150,8 +140,6 @@ test "lower reinterpreted comptime field ptr (with under-aligned fields)" {
 }
 
 test "lower reinterpreted comptime field ptr" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     // Test lowering a field ptr
     comptime var bytes align(4) = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
     const S = extern struct {
@@ -170,7 +158,6 @@ test "lower reinterpreted comptime field ptr" {
 }
 
 test "reinterpret struct field at comptime" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const numNative = comptime Bytes.init(0x12345678);
@@ -193,7 +180,6 @@ const Bytes = struct {
 };
 
 test "ptrcast of const integer has the correct object size" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const is_value = ~@as(isize, @intCast(std.math.minInt(isize)));
@@ -227,7 +213,6 @@ test "ptrcast of const integer has the correct object size" {
 }
 
 test "implicit optional pointer to optional anyopaque pointer" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     var buf: [4]u8 = "aoeu".*;
@@ -238,7 +223,6 @@ test "implicit optional pointer to optional anyopaque pointer" {
 }
 
 test "@ptrCast slice to slice" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -254,8 +238,6 @@ test "@ptrCast slice to slice" {
 }
 
 test "comptime @ptrCast a subset of an array, then write through it" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     comptime {
         var buff: [16]u8 align(4) = undefined;
         const len_bytes = @as(*u32, @ptrCast(&buff));
@@ -348,7 +330,6 @@ test "@ptrCast restructures sliced comptime-only array" {
 }
 
 test "@ptrCast slice multiplying length" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -364,7 +345,6 @@ test "@ptrCast slice multiplying length" {
 }
 
 test "@ptrCast array pointer to slice multiplying length" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -380,7 +360,6 @@ test "@ptrCast array pointer to slice multiplying length" {
 }
 
 test "@ptrCast slice dividing length" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -396,7 +375,6 @@ test "@ptrCast slice dividing length" {
 }
 
 test "@ptrCast array pointer to slice dividing length" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -412,7 +390,6 @@ test "@ptrCast array pointer to slice dividing length" {
 }
 
 test "@ptrCast slice with complex length increase" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const TwoBytes = [2]u8;
@@ -431,7 +408,6 @@ test "@ptrCast slice with complex length increase" {
 }
 
 test "@ptrCast array pointer to slice with complex length increase" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const TwoBytes = [2]u8;
@@ -450,7 +426,6 @@ test "@ptrCast array pointer to slice with complex length increase" {
 }
 
 test "@ptrCast slice with complex length decrease" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const TwoBytes = [2]u8;
@@ -469,7 +444,6 @@ test "@ptrCast slice with complex length decrease" {
 }
 
 test "@ptrCast array pointer to slice with complex length decrease" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const TwoBytes = [2]u8;
@@ -488,7 +462,6 @@ test "@ptrCast array pointer to slice with complex length decrease" {
 }
 
 test "@ptrCast slice of zero-bit type to different slice" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -506,7 +479,6 @@ test "@ptrCast slice of zero-bit type to different slice" {
 }
 
 test "@ptrCast single-item pointer to slice with length 1" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -525,7 +497,6 @@ test "@ptrCast single-item pointer to slice with length 1" {
 }
 
 test "@ptrCast single-item pointer to slice of bytes" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {

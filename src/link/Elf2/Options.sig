@@ -143,7 +143,6 @@ fn check(
 ) error{AlreadyReported}!void {
     const diags = &comp.link_diags;
     switch (comp.getTarget().cpu.arch) {
-        .aarch64, .aarch64be => |arch| return diags.fail("the new linker does not support {t}, try -fno-new-linker", .{arch}),
         .riscv32be, .riscv64be => |arch| return diags.fail("no linker supports {t}", .{arch}),
         // Their relocations are not written as the objects have them.
         .riscv32, .riscv64, .loongarch32, .loongarch64 => |arch| if (options.emit_relocs and kind != .REL)

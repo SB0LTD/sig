@@ -3,7 +3,6 @@ const builtin = @import("builtin");
 const expect = std.testing.expect;
 
 test "memmove and memset intrinsics" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testMemmoveMemset();
@@ -28,7 +27,6 @@ fn testMemmoveMemset() !void {
 }
 
 test "@memmove with both operands single-ptr-to-array, one is null-terminated" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testMemmoveBothSinglePtrArrayOneIsNullTerminated();
@@ -69,7 +67,6 @@ fn testMemmoveBothSinglePtrArrayOneIsNullTerminated() !void {
 }
 
 test "@memmove dest many pointer" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testMemmoveDestManyPtr();
@@ -108,7 +105,6 @@ fn testMemmoveDestManyPtr() !void {
 }
 
 test "@memmove slice" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testMemmoveSlice();

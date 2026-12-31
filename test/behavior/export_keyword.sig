@@ -26,8 +26,6 @@ const BitpackUnion = bitpack union {
 };
 
 test "bitpack struct, enum, union parameters in extern function" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     testBitpackStuff(&(BitpackStruct{
         .a = 1,
         .b = 2,

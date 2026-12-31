@@ -670,7 +670,7 @@ pub const PltSection = struct {
 
     pub fn size(plt: PltSection, elf_file: *Elf) usize {
         const cpu_arch = elf_file.getTarget().cpu.arch;
-        return preambleSize(cpu_arch) + plt.symbols.items.len * entrySize(cpu_arch);
+        return preambleSize(cpu_arch) + plt.symbols.items.len * entrySize(elf_file);
     }
 
     pub fn preambleSize(cpu_arch: std.Target.Cpu.Arch) usize {
@@ -684,12 +684,12 @@ pub const PltSection = struct {
         };
     }
 
-    pub fn entrySize(cpu_arch: std.Target.Cpu.Arch) usize {
-        return switch (cpu_arch) {
+    pub fn entrySize(elf_file: *const Elf) usize {
+        return switch (elf_file.getTarget().cpu.arch) {
             .x86_64 => 16,
-            .x86 => x86.plt_entry_size,
+            .x86 => if (elf_file.protectsPlt()) x86.plt_marked_entry_size else x86.plt_entry_size,
             .arm, .thumb => arm.plt_entry_size,
-            .aarch64 => 4 * @sizeOf(u32),
+            .aarch64 => if (elf_file.protectsPlt()) 6 * @sizeOf(u32) else 4 * @sizeOf(u32),
             .riscv32, .riscv32be, .riscv64, .riscv64be => riscv64.plt_entry_size,
             else => @panic("TODO implement entrySize for this cpu arch"),
         };
@@ -717,12 +717,12 @@ pub const PltSection = struct {
                 try writer.writeAll(&x86.pltPreamble(try class32.wrap(got), pic));
                 for (plt.symbols.items, 0..) |ref, i| {
                     const slot = elf_file.symbol(ref).?.gotPltAddress(elf_file);
-                    try writer.writeAll(&x86.pltEntry(
-                        try class32.wrap(if (pic) slot - got else slot),
-                        pic,
-                        @intCast(i),
-                        @intCast(x86.plt_preamble_size + i * x86.plt_entry_size),
-                    ));
+                    const at = try class32.wrap(if (pic) slot - got else slot);
+                    const start: u32 = @intCast(x86.plt_preamble_size + i * entrySize(elf_file));
+                    if (elf_file.protectsPlt())
+                        try writer.writeAll(&x86.pltMarkedEntry(at, pic, @intCast(i), start))
+                    else
+                        try writer.writeAll(&x86.pltEntry(at, pic, @intCast(i), start));
                 }
             },
             .arm, .thumb => {
@@ -784,7 +784,6 @@ pub const PltSection = struct {
     }
 
     pub fn writeSymtab(plt: PltSection, elf_file: *Elf) void {
-        const cpu_arch = elf_file.getTarget().cpu.arch;
         for (plt.symbols.items, plt.output_symtab_ctx.ilocal..) |ref, ilocal| {
             const sym = elf_file.symbol(ref).?;
             const st_name = @as(u32, @intCast(elf_file.strtab.items.len));
@@ -797,7 +796,7 @@ pub const PltSection = struct {
                 .other = .{ .visibility = .DEFAULT },
                 .shndx = @intCast(elf_file.section_indexes.plt.?),
                 .value = @intCast(sym.pltAddress(elf_file)),
-                .size = entrySize(cpu_arch),
+                .size = entrySize(elf_file),
             };
         }
     }
@@ -877,7 +876,7 @@ pub const PltSection = struct {
                 const add_off: u12 = @truncate(@as(u64, @bitCast(got_plt_addr + 16)));
 
                 const preamble = [_]util.encoding.Instruction{
-                    .hint(34), // bti c: the entries come here with an indirect jump
+                    .hint(34), // bti c: the slots lead here at first
                     .stp(.x16, .x30, .{ .pre_index = .{ .base = .sp, .index = -16 } }),
                     .adrp(.x16, pages << 12),
                     .ldr(.x17, .{ .unsigned_offset = .{ .base = .x16, .offset = ldr_off } }),
@@ -894,7 +893,8 @@ pub const PltSection = struct {
                 const sym = elf_file.symbol(ref).?;
                 const target_addr = sym.gotPltAddress(elf_file);
                 const source_addr = sym.pltAddress(elf_file);
-                const pages = try util.calcNumberOfPages(source_addr, target_addr);
+                const marked = elf_file.protectsPlt();
+                const pages = try util.calcNumberOfPages(if (marked) source_addr + 4 else source_addr, target_addr);
                 const ldr_off: u12 = @truncate(@as(u64, @bitCast(target_addr)));
                 const add_off: u12 = @truncate(@as(u64, @bitCast(target_addr)));
                 const insts = [_]util.encoding.Instruction{
@@ -904,7 +904,12 @@ pub const PltSection = struct {
                     .br(.x17),
                 };
                 comptime assert(insts.len == 4);
+                // A pointer to the function may lead here, and so may a thunk.
+                const bti: util.encoding.Instruction = .hint(34);
+                const nop: util.encoding.Instruction = .nop();
+                if (marked) try writer.writeInt(util.encoding.Instruction.Backing, @bitCast(bti), .little);
                 for (insts) |inst| try writer.writeInt(util.encoding.Instruction.Backing, @bitCast(inst), .little);
+                if (marked) try writer.writeInt(util.encoding.Instruction.Backing, @bitCast(nop), .little);
             }
         }
 
@@ -938,7 +943,7 @@ pub const GotPltSection = struct {
             for (elf_file.plt.symbols.items) |ref| {
                 // [N]: .plt, or the second instruction of the entry
                 try writeInt(if (elf_file.getTarget().cpu.arch == .x86)
-                    elf_file.symbol(ref).?.pltAddress(elf_file) + x86.plt_lazy_offset
+                    elf_file.symbol(ref).?.pltAddress(elf_file) + @as(i64, if (elf_file.protectsPlt()) x86.plt_marked_lazy_offset else x86.plt_lazy_offset)
                 else
                     plt_addr, elf_file, writer);
             }
@@ -965,13 +970,13 @@ pub const PltGotSection = struct {
     }
 
     pub fn size(plt_got: PltGotSection, elf_file: *Elf) usize {
-        return plt_got.symbols.items.len * entrySize(elf_file.getTarget().cpu.arch);
+        return plt_got.symbols.items.len * entrySize(elf_file);
     }
 
-    pub fn entrySize(cpu_arch: std.Target.Cpu.Arch) usize {
-        return switch (cpu_arch) {
+    pub fn entrySize(elf_file: *const Elf) usize {
+        return switch (elf_file.getTarget().cpu.arch) {
             .x86_64 => 16,
-            .x86 => x86.plt_got_entry_size,
+            .x86 => if (elf_file.protectsPlt()) x86.plt_got_marked_entry_size else x86.plt_got_entry_size,
             .arm, .thumb => arm.plt_entry_size,
             .aarch64 => 4 * @sizeOf(u32),
             .riscv32, .riscv32be, .riscv64, .riscv64be => riscv64.plt_entry_size,
@@ -994,7 +999,11 @@ pub const PltGotSection = struct {
                 const got = elf_file.gotAddress();
                 for (plt_got.symbols.items) |ref| {
                     const slot = elf_file.symbol(ref).?.gotAddress(elf_file);
-                    try writer.writeAll(&x86.pltGotEntry(try class32.wrap(if (pic) slot - got else slot), pic));
+                    const at = try class32.wrap(if (pic) slot - got else slot);
+                    if (elf_file.protectsPlt())
+                        try writer.writeAll(&x86.pltGotMarkedEntry(at, pic))
+                    else
+                        try writer.writeAll(&x86.pltGotEntry(at, pic));
                 }
             },
             .arm, .thumb => for (plt_got.symbols.items) |ref| {
@@ -1027,7 +1036,7 @@ pub const PltGotSection = struct {
                 .other = .{ .visibility = .DEFAULT },
                 .shndx = @intCast(elf_file.section_indexes.plt_got.?),
                 .value = @intCast(sym.pltGotAddress(elf_file)),
-                .size = entrySize(elf_file.getTarget().cpu.arch),
+                .size = entrySize(elf_file),
             };
         }
     }
@@ -1058,13 +1067,13 @@ pub const PltGotSection = struct {
                 const sym = elf_file.symbol(ref).?;
                 const target_addr = sym.gotAddress(elf_file);
                 const source_addr = sym.pltGotAddress(elf_file);
-                const pages = try util.calcNumberOfPages(source_addr, target_addr);
+                const pages = try util.calcNumberOfPages(source_addr + 4, target_addr);
                 const off: u12 = @truncate(@as(u64, @bitCast(target_addr)));
                 const insts = [_]util.encoding.Instruction{
+                    .hint(34), // bti c
                     .adrp(.x16, pages << 12),
                     .ldr(.x17, .{ .unsigned_offset = .{ .base = .x16, .offset = off } }),
                     .br(.x17),
-                    .nop(),
                 };
                 comptime assert(insts.len == 4);
                 for (insts) |inst| try writer.writeInt(util.encoding.Instruction.Backing, @bitCast(inst), .little);

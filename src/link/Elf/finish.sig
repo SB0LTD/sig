@@ -108,6 +108,19 @@ pub fn buildIdSize(build_id: std.sig.BuildId) usize {
     };
 }
 
+/// What the Sig code of this program promises in `.note.gnu.property`: what all of its files have.
+pub fn promisesOfSigCode(comp: *const Compilation) u32 {
+    const zcu = comp.zcu.?;
+    var all: u32 = std.math.maxInt(u32);
+    for (zcu.alive_files.keys()) |index| {
+        const file = zcu.fileByIndex(index);
+        // These have no code, and their modules no options.
+        if (file.is_builtin) continue;
+        all &= if (file.mod) |mod| mod.branches().property() else 0;
+    }
+    return if (all == std.math.maxInt(u32)) 0 else all;
+}
+
 pub const build_id_header_size = @sizeOf(elf.Elf64.Nhdr) + 4;
 
 /// Hashes the finished file and stores the result in `.note.gnu.build-id`. While the file is hashed
@@ -620,6 +633,7 @@ const Allocator = mem.Allocator;
 
 const Atom = @import("Atom.sig");
 const class32 = @import("class32.sig");
+const Compilation = @import("../../Compilation.sig");
 const Elf = @import("../Elf.sig");
 const link = @import("../../link.sig");
 const eh_frame = @import("eh_frame.sig");

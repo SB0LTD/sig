@@ -2811,6 +2811,8 @@ fn initWipNavInner(
             const ty: Type = nav_val.typeOf(zcu);
             const addr: Loc = .{ .addr_reloc = sym_index };
             const loc: Loc = if (decl.is_threadlocal) loc: {
+                // A function finds it, which no debugger calls.
+                if (zcu.comp.config.any_non_single_threaded and zcu.comp.config.emulated_tls) break :loc .empty;
                 const target = zcu.comp.root_mod.resolved_target.result;
                 // In Mach-O this is the address of the descriptor, which is an ordinary address.
                 if (dwarf.bin_file.cast(.macho) != null) break :loc .{ .form_tls_address = &addr };

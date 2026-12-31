@@ -362,6 +362,9 @@ pub fn mergeSymbolVisibility(self: *ZigObject, macho_file: *MachO) void {
         }
         if (sym.flags.weak_ref) {
             global.flags.weak_ref = true;
+        } else {
+            const nlist = self.symtab.items(.nlist)[sym.nlist_idx];
+            if (nlist.n_type.bits.ext and nlist.n_type.bits.type == .undf) global.flags.strong_ref = true;
         }
     }
 }

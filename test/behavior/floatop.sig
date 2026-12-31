@@ -14,7 +14,6 @@ fn epsForType(comptime T: type) T {
 }
 
 test "add f16" {
-
     try testAdd(f16);
     try comptime testAdd(f16);
 }
@@ -46,7 +45,6 @@ fn testAdd(comptime T: type) !void {
 }
 
 test "sub f16" {
-
     try testSub(f16);
     try comptime testSub(f16);
 }
@@ -78,7 +76,6 @@ fn testSub(comptime T: type) !void {
 }
 
 test "mul f16" {
-
     try testMul(f16);
     try comptime testMul(f16);
 }
@@ -111,7 +108,6 @@ fn testMul(comptime T: type) !void {
 
 test "cmp f16" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest; // Fails on anv
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     try testCmp(f16);
     try comptime testCmp(f16);
@@ -119,14 +115,12 @@ test "cmp f16" {
 
 test "cmp f32" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     try testCmp(f32);
     try comptime testCmp(f32);
 }
 
 test "cmp f64" {
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest; // Fails on lavapipe
 
     try testCmp(f64);
@@ -204,8 +198,6 @@ fn testCmp(comptime T: type) !void {
 }
 
 test "float equality result used later" {
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     var x: f32 = 1.0;
     var other = false;
     _ = .{ &x, &other };
@@ -233,7 +225,6 @@ test "float equality result used later" {
 
 test "vector cmp f16" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest; // Fails on anv
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     try testCmpVector(f16);
     try comptime testCmpVector(f16);
@@ -241,7 +232,6 @@ test "vector cmp f16" {
 
 test "vector cmp f32" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.zig_backend == .stage2_llvm and builtin.cpu.arch.isArm()) return error.SkipZigTest;
 
     try testCmpVector(f32);
@@ -249,7 +239,6 @@ test "vector cmp f32" {
 }
 
 test "vector cmp f64" {
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest; // Fails on lavapipe
 
     try testCmpVector(f64);
@@ -306,8 +295,6 @@ fn testCmpVector(comptime T: type) !void {
 }
 
 test "different sized float comparisons" {
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     try testDifferentSizedFloatComparisons();
     try comptime testDifferentSizedFloatComparisons();
 }
@@ -339,8 +326,6 @@ fn testDifferentSizedFloatComparisons() !void {
 //}
 
 test "negative f128 intFromFloat at compile-time" {
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     const a: f128 = -2;
     var b: i64 = @intFromFloat(a);
     _ = &b;
@@ -348,7 +333,6 @@ test "negative f128 intFromFloat at compile-time" {
 }
 
 test "@sqrt f16" {
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest; // Fails on nvidia
 
     try testSqrt(f16);
@@ -356,7 +340,6 @@ test "@sqrt f16" {
 }
 
 test "@sqrt f32/f64" {
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testSqrt(f32);
@@ -366,7 +349,6 @@ test "@sqrt f32/f64" {
 }
 
 test "@sqrt f80/f128/c_longdouble" {
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_wasm) return error.SkipZigTest;
 
@@ -463,14 +445,11 @@ fn testSqrtWithVectors() !void {
 }
 
 test "@sin f16" {
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     try testSin(f16);
     try comptime testSin(f16);
 }
 
 test "@sin f32/f64" {
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testSin(f32);
@@ -480,7 +459,6 @@ test "@sin f32/f64" {
 }
 
 test "@sin f80/f128/c_longdouble" {
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testSin(f80);
@@ -521,14 +499,11 @@ fn testSinWithVectors() !void {
 }
 
 test "@cos f16" {
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     try testCos(f16);
     try comptime testCos(f16);
 }
 
 test "@cos f32/f64" {
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testCos(f32);
@@ -538,7 +513,6 @@ test "@cos f32/f64" {
 }
 
 test "@cos f80/f128/c_longdouble" {
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testCos(f80);
@@ -579,7 +553,6 @@ fn testCosWithVectors() !void {
 }
 
 test "@tan f16" {
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest; // Fails on lavapipe
 
     try testTan(f16);
@@ -587,7 +560,6 @@ test "@tan f16" {
 }
 
 test "@tan f32/f64" {
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testTan(f32);
@@ -597,7 +569,6 @@ test "@tan f32/f64" {
 }
 
 test "@tan f80/f128/c_longdouble" {
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testTan(f80);
@@ -638,7 +609,6 @@ fn testTanWithVectors() !void {
 }
 
 test "@exp f16" {
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testExp(f16);
@@ -646,7 +616,6 @@ test "@exp f16" {
 }
 
 test "@exp f32/f64" {
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testExp(f32);
@@ -656,7 +625,6 @@ test "@exp f32/f64" {
 }
 
 test "@exp f80/f128/c_longdouble" {
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testExp(f80);
@@ -701,14 +669,11 @@ fn testExpWithVectors() !void {
 }
 
 test "@exp2 f16" {
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     try testExp2(f16);
     try comptime testExp2(f16);
 }
 
 test "@exp2 f32/f64" {
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testExp2(f32);
@@ -718,7 +683,6 @@ test "@exp2 f32/f64" {
 }
 
 test "@exp2 f80/f128/c_longdouble" {
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testExp2(f80);
@@ -758,14 +722,11 @@ fn testExp2WithVectors() !void {
 }
 
 test "@log f16" {
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     try testLog(f16);
     try comptime testLog(f16);
 }
 
 test "@log f32/f64" {
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testLog(f32);
@@ -775,7 +736,6 @@ test "@log f32/f64" {
 }
 
 test "@log f80/f128/c_longdouble" {
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testLog(f80);
@@ -798,7 +758,6 @@ fn testLog(comptime T: type) !void {
 }
 
 test "@log with @vectors" {
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     {
@@ -813,14 +772,11 @@ test "@log with @vectors" {
 }
 
 test "@log2 f16" {
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     try testLog2(f16);
     try comptime testLog2(f16);
 }
 
 test "@log2 f32/f64" {
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testLog2(f32);
@@ -830,7 +786,6 @@ test "@log2 f32/f64" {
 }
 
 test "@log2 f80/f128/c_longdouble" {
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testLog2(f80);
@@ -879,7 +834,6 @@ fn testLog2WithVectors() !void {
 }
 
 test "@log10 f16" {
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testLog10(f16);
@@ -887,7 +841,6 @@ test "@log10 f16" {
 }
 
 test "@log10 f32/f64" {
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testLog10(f32);
@@ -897,7 +850,6 @@ test "@log10 f32/f64" {
 }
 
 test "@log10 f80/f128/c_longdouble" {
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testLog10(f80);
@@ -937,7 +889,6 @@ fn testLog10WithVectors() !void {
 }
 
 test "@abs f16" {
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest; // Fails on lavapipe
 
     try testFabs(f16);
@@ -945,7 +896,6 @@ test "@abs f16" {
 }
 
 test "@abs f32/f64" {
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest; // Fails on lavapipe
 
     try testFabs(f32);
@@ -955,7 +905,6 @@ test "@abs f32/f64" {
 }
 
 test "@abs f80/f128/c_longdouble" {
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testFabs(f80);
@@ -1049,7 +998,6 @@ fn testFabsWithVectors() !void {
 
 test "@floor f16" {
     if (builtin.cpu.arch.isSpirv() and builtin.zig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     try testFloor(f16);
     try comptime testFloor(f16);
@@ -1057,7 +1005,6 @@ test "@floor f16" {
 
 test "@floor f32/f64" {
     if (builtin.cpu.arch.isSpirv() and builtin.zig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     try testFloor(f32);
     try comptime testFloor(f32);
@@ -1066,7 +1013,6 @@ test "@floor f32/f64" {
 }
 
 test "@floor f80/f128/c_longdouble" {
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testFloor(f80);
@@ -1126,7 +1072,6 @@ fn testFloorWithVectors() !void {
 
 test "@ceil f16" {
     if (builtin.cpu.arch.isSpirv() and builtin.zig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     try testCeil(f16);
     try comptime testCeil(f16);
@@ -1134,7 +1079,6 @@ test "@ceil f16" {
 
 test "@ceil f32/f64" {
     if (builtin.cpu.arch.isSpirv() and builtin.zig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     try testCeil(f32);
     try comptime testCeil(f32);
@@ -1143,7 +1087,6 @@ test "@ceil f32/f64" {
 }
 
 test "@ceil f80/f128/c_longdouble" {
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testCeil(f80);
@@ -1155,7 +1098,6 @@ test "@ceil f80/f128/c_longdouble" {
 }
 
 test "@ceil f80 maxInt(u64)" {
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     var x: u64 = std.math.maxInt(u64);
@@ -1213,7 +1155,6 @@ fn testCeilWithVectors() !void {
 
 test "@trunc f16" {
     if (builtin.cpu.arch.isSpirv() and builtin.zig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     try testTrunc(f16);
     try comptime testTrunc(f16);
@@ -1221,7 +1162,6 @@ test "@trunc f16" {
 
 test "@trunc f32/f64" {
     if (builtin.cpu.arch.isSpirv() and builtin.zig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     try testTrunc(f32);
     try comptime testTrunc(f32);
@@ -1230,7 +1170,6 @@ test "@trunc f32/f64" {
 }
 
 test "@trunc f80/f128/c_longdouble" {
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testTrunc(f80);
@@ -1290,7 +1229,6 @@ fn testTruncWithVectors() !void {
 
 test "neg f16" {
     if (builtin.cpu.arch.isSpirv() and builtin.zig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     try testNeg(f16);
     try comptime testNeg(f16);
@@ -1298,7 +1236,6 @@ test "neg f16" {
 
 test "neg f32/f64" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest; // Fails on nvidia
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     try testNeg(f32);
     try comptime testNeg(f32);
@@ -1307,7 +1244,6 @@ test "neg f32/f64" {
 }
 
 test "neg f80/f128/c_longdouble" {
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     try testNeg(f80);
@@ -1399,8 +1335,6 @@ test "negate f80" {
 }
 
 test "eval @setFloatMode at compile-time" {
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     const result = comptime fnWithFloatMode();
     try expect(result == 1234.0);
 }
@@ -1420,7 +1354,6 @@ test "f128 at compile time is lossy" {
 }
 
 test "comptime fixed-width float zero divided by zero produces NaN" {
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     inline for (.{ f16, f32, f64, f80, f128 }) |F| {
@@ -1430,7 +1363,6 @@ test "comptime fixed-width float zero divided by zero produces NaN" {
 
 test "comptime fixed-width float non-zero divided by zero produces signed Inf" {
     if (builtin.cpu.arch.isSpirv() and builtin.zig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     inline for (.{ f16, f32, f64, f80, f128 }) |F| {
         const pos = @as(F, 1) / @as(F, 0);
@@ -1473,38 +1405,32 @@ test "comptime inf >= runtime 1" {
     try std.testing.expect(f >= i);
 }
 test "comptime isNan(nan * 1)" {
-
     const nan_times_one = comptime std.math.nan(f64) * 1;
     try std.testing.expect(std.math.isNan(nan_times_one));
 }
 test "runtime isNan(nan * 1)" {
-
     const nan_times_one = std.math.nan(f64) * 1;
     try std.testing.expect(std.math.isNan(nan_times_one));
 }
 test "comptime isNan(nan * 0)" {
-
     const nan_times_zero = comptime std.math.nan(f64) * 0;
     try std.testing.expect(std.math.isNan(nan_times_zero));
     const zero_times_nan = 0 * comptime std.math.nan(f64);
     try std.testing.expect(std.math.isNan(zero_times_nan));
 }
 test "runtime isNan(nan * 0)" {
-
     const nan_times_zero = std.math.nan(f64) * 0;
     try std.testing.expect(std.math.isNan(nan_times_zero));
     const zero_times_nan = 0 * std.math.nan(f64);
     try std.testing.expect(std.math.isNan(zero_times_nan));
 }
 test "comptime isNan(inf * 0)" {
-
     const inf_times_zero = comptime std.math.inf(f64) * 0;
     try std.testing.expect(std.math.isNan(inf_times_zero));
     const zero_times_inf = 0 * comptime std.math.inf(f64);
     try std.testing.expect(std.math.isNan(zero_times_inf));
 }
 test "runtime isNan(inf * 0)" {
-
     const inf_times_zero = std.math.inf(f64) * 0;
     try std.testing.expect(std.math.isNan(inf_times_zero));
     const zero_times_inf = 0 * std.math.inf(f64);

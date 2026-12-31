@@ -1292,6 +1292,10 @@ fn addModule(s: *Serialize, m: *std.Build.Module) !Configuration.Module.Index {
     const c_macros = try initStringList(s, m.c_macros.items);
     const export_symbol_names = try initStringList(s, m.export_symbol_names);
 
+    // The compiler takes one of the two, and refuses it for the wrong processor.
+    if (m.cf_protection != null and m.branch_protection != null)
+        @panic("a module has cf_protection, which is for x86, and branch_protection, which is for ARM64");
+
     const module_index: Configuration.Module.Index = try wc.addExtra(Configuration.Module, .{
         .flags = .{
             .optimize = .init(m.optimize),
@@ -1323,6 +1327,8 @@ fn addModule(s: *Serialize, m: *std.Build.Module) !Configuration.Module.Index {
             .link_libcpp = .init(m.link_libcpp),
             .no_builtin = .init(m.no_builtin),
             .allow_deprecated = .init(m.allow_deprecated),
+            .cf_protection = .init(m.cf_protection),
+            .branch_protection = .init(m.branch_protection),
         },
         .owner = try s.builderToPackage(m.owner),
         .root_source_file = try s.addOptionalLazyPathEnum(m.root_source_file),

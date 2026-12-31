@@ -233,7 +233,7 @@ pub fn createEmpty(
     options: link.File.OpenOptions,
 ) !*Elf {
     const target = &comp.root_mod.resolved_target.result;
-    assert(target.ofmt == .elf or target.ofmt == .raw);
+    assert(target.ofmt == .elf);
 
     const use_llvm = comp.config.use_llvm;
     const opt_zcu = comp.zcu;
@@ -1022,7 +1022,7 @@ fn flushInner(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id) !void {
         try self.writeElfHeader();
         try finish.writeBuildId(self);
         if (self.opts.print_map) try finish.printMap(self);
-        if (self.getTarget().ofmt == .raw) try Lld.rewriteElfFileAsRaw(comp, arena, self.base.file.?);
+        if (comp.config.image != .none) try @import("Elf/image.sig").rewrite(comp, arena, self.base.file.?);
     }
 
     if (diags.hasErrors()) return error.AlreadyReported;
@@ -2030,8 +2030,8 @@ fn initOutputSections(self: *Elf) !void {
 /// `.note.gnu.property`, if all inputs promise something.
 pub fn initPropertySection(self: *Elf) !void {
     const target = self.getTarget();
-    self.promises = if (self.zigObjectPtr() != null or self.objects.items.len == 0) 0 else promises: {
-        var all: u32 = std.math.maxInt(u32);
+    self.promises = if (self.zigObjectPtr() == null and self.objects.items.len == 0) 0 else promises: {
+        var all: u32 = if (self.zigObjectPtr() != null) finish.promisesOfSigCode(self.base.comp) else std.math.maxInt(u32);
         for (self.objects.items) |index| all &= self.file(index).?.object.promises;
         break :promises all;
     };
@@ -2050,22 +2050,21 @@ pub fn initPropertySection(self: *Elf) !void {
 pub fn writePropertySection(self: *Elf) !void {
     const shndx = self.section_indexes.property orelse return;
     const target = self.getTarget();
-    // Where our own code leads to with an indirect jump: these tables have entries that are the
-    // addresses of functions, and thunks reach functions that only expect calls.
-    const unmarked = target.cpu.arch.isAarch64() and unmarked: {
-        for (self.thunks.items) |*th| if (th.symbols.count() != 0) break :unmarked true;
-        for ([_][]const Ref{ self.plt.symbols.items, self.plt_got.symbols.items }) |refs| {
-            for (refs) |ref| if (self.symbol(ref).?.flags.is_canonical) break :unmarked true;
-        }
-        break :unmarked false;
+    const unmarked = switch (target.cpu.arch) {
+        // Their tables have marks if all inputs do, see `protectsPlt`.
+        .x86, .x86_64 => false,
+        // Thunks jump to functions that only expect calls.
+        .aarch64, .aarch64be => for (self.thunks.items) |*th| {
+            if (th.symbols.count() != 0) break true;
+        } else false,
+        else => self.plt.symbols.items.len + self.plt_got.symbols.items.len != 0,
     };
     var buffer: [property.max_size]u8 = undefined;
-    try self.pwriteAll(property.write(target, property.withLinkerCode(
+    try self.pwriteAll(property.write(
         target,
-        self.promises,
-        self.plt.symbols.items.len + self.plt_got.symbols.items.len != 0,
-        unmarked,
-    ), &buffer), self.sections.items(.shdr)[shndx].offset);
+        property.withLinkerCode(target, self.promises, unmarked),
+        &buffer,
+    ), self.sections.items(.shdr)[shndx].offset);
 }
 
 fn initSyntheticSections(self: *Elf) !void {
@@ -4587,6 +4586,13 @@ pub fn getTarget(self: *const Elf) *const std.Target {
     return &self.base.comp.root_mod.resolved_target.result;
 }
 
+/// Whether the entries of `.plt` are for programs where indirect branches only reach instructions that
+/// allow it (`-fcf-protection`, `-mbranch-protection` for all inputs). Those of x86-64 always are.
+/// Known since `initPropertySection`, before anything has a size.
+pub fn protectsPlt(self: *const Elf) bool {
+    return property.hasLandings(self.getTarget(), self.promises);
+}
+
 pub fn requiresThunks(self: Elf) bool {
     return switch (self.getTarget().cpu.arch) {
         .aarch64, .aarch64be, .arm, .thumb => true,
@@ -4978,9 +4984,11 @@ test {
     _ = @import("Elf/Script.sig");
     _ = @import("Elf/VersionScript.sig");
     _ = @import("Elf/aarch64_relocs.sig");
+    _ = @import("Elf2/aarch64.sig");
     _ = @import("Elf/arm.sig");
     _ = @import("Elf/class32.sig");
     _ = @import("Elf/icf.sig");
+    _ = @import("Elf/image.sig");
     _ = @import("Elf/ScriptFiles.sig");
     _ = @import("Elf/glob.sig");
     _ = @import("Elf/x86.sig");

@@ -57,6 +57,12 @@ const Repr = struct {
         dllimport,
         retain,
         optnone,
+        interrupt,
+        signal,
+        interrupt_supervisor,
+        weak_import,
+        force_align_arg_pointer,
+        symver,
         alias,
         ifunc,
         asm_label,
@@ -68,6 +74,11 @@ const Repr = struct {
         constructor,
         destructor,
         tls_model,
+        no_sanitize,
+        no_sanitize_coverage,
+        no_sanitize_thread,
+        no_sanitize_undefined,
+        returns_nonnull,
     };
 };
 
@@ -120,6 +131,15 @@ pub fn put(map: *Map, gpa: mem.Allocator, attribute: Attribute) !Ref {
         .dllimport,
         .retain,
         .optnone,
+        .no_sanitize_coverage,
+        .no_sanitize_thread,
+        .no_sanitize_undefined,
+        .returns_nonnull,
+        .interrupt,
+        .signal,
+        .interrupt_supervisor,
+        .weak_import,
+        .force_align_arg_pointer,
         => |_, tag| repr.tag = @field(Repr.Tag, @tagName(tag)),
         .alignment => |opt_value| if (opt_value) |value| {
             repr.tag = .alignment;
@@ -203,7 +223,7 @@ pub fn put(map: *Map, gpa: mem.Allocator, attribute: Attribute) !Ref {
             try map.extra.append(gpa, attribute.tok);
             try map.putString(gpa, name);
         },
-        inline .alias, .ifunc, .asm_label, .import_module, .import_name, .export_name => |name, tag| {
+        inline .alias, .ifunc, .asm_label, .import_module, .import_name, .export_name, .no_sanitize, .symver => |name, tag| {
             repr.tag = @field(Repr.Tag, @tagName(tag));
             repr.data = @intCast(map.extra.items.len);
             try map.extra.append(gpa, attribute.tok);
@@ -270,6 +290,15 @@ pub fn get(map: *const Map, ref: Ref) Attribute {
         .dllimport,
         .retain,
         .optnone,
+        .no_sanitize_coverage,
+        .no_sanitize_thread,
+        .no_sanitize_undefined,
+        .returns_nonnull,
+        .interrupt,
+        .signal,
+        .interrupt_supervisor,
+        .weak_import,
+        .force_align_arg_pointer,
         => |tag| res.args = @field(Attribute.Args, @tagName(tag)),
         .alignment_null => res.args = .{ .alignment = null },
         .alignment => {
@@ -335,7 +364,7 @@ pub fn get(map: *const Map, ref: Ref) Attribute {
             const name, _ = map.getString(repr.data + 1);
             res.args = .{ .section = name };
         },
-        inline .alias, .ifunc, .asm_label, .import_module, .import_name, .export_name => |tag| {
+        inline .alias, .ifunc, .asm_label, .import_module, .import_name, .export_name, .no_sanitize, .symver => |tag| {
             res.tok = map.extra.items[repr.data];
             const name, _ = map.getString(repr.data + 1);
             res.args = @unionInit(Attribute.Args, @tagName(tag), name);

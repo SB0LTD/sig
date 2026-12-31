@@ -665,7 +665,7 @@ fn finish(cx: *const front.Ctx, places: []const ir.Place, p: *loong.Code, syms: 
                 .uav => |x| .{ .uav = x },
                 .lazy => |x| .{ .lazy = .{ .kind = .const_data, .ty = x } },
                 .name => |x| try o.name(x),
-                .lazy_code, .breakpoint, .assembly, .cas16, .count, .guard, .pause => return no("address of a library function"),
+                .lazy_code, .breakpoint, .assembly, .cas16, .count, .guard, .pause, .prefetch => return no("address of a library function"),
             };
             // A variable of C's library may be in another file.
             try o.address(r.at, r.m.d, if (sym == .name) .table else reach(cx, sym), to, r.m.imm);
@@ -696,14 +696,15 @@ fn finish(cx: *const front.Ctx, places: []const ir.Place, p: *loong.Code, syms: 
             },
             .count => {
                 // Its number is added when the function is written.
-                try o.address(r.at, t6, .relative, try o.name(coverage.counters_name), @intCast(points.items.len));
+                const counters: Code.Target = if (cx.pt.zcu.coverage.counters) |x| .{ .nav = x } else try o.name(coverage.counters_name);
+                try o.address(r.at, t6, .relative, counters, @intCast(points.items.len));
                 for (o.relocs.items[o.relocs.items.len - 2 ..]) |*x| x.count = true;
                 try o.put(r.at + 8, .{ .op = .ld_bu, .d = t7, .a = t6 });
                 try o.put(r.at + 12, .{ .op = .addi_d, .d = t7, .a = t7, .imm = 1 });
                 try o.put(r.at + 16, .{ .op = .st_b, .b = t7, .a = t6 });
                 try points.append(gpa, r.at + 20);
             },
-            .uav, .lazy, .tls, .cas16, .guard, .pause => return no("call of data"),
+            .uav, .lazy, .tls, .cas16, .guard, .pause, .prefetch => return no("call of data"),
         }
     }
 
