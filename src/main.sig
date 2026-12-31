@@ -3939,8 +3939,7 @@ fn buildOutputType(
         error.CreateFail => switch (create_diag) {
             .cross_libc_unavailable => {
                 // We can emit a more informative error for this.
-                const triple_name = try target.zigTriple(arena);
-                std.log.err("unable to provide libc for target {q}", .{triple_name});
+                std.log.err("unable to provide libc for target {qf}", .{std.fmt.alt(target, .printZigTriple)});
 
                 for (std.sig.target.available_libcs) |t| {
                     if (t.arch == target.cpu.arch and t.os == target.os.tag) {
@@ -6438,77 +6437,67 @@ fn warnAboutForeignBinaries(io: Io, arena: Allocator, opts: struct {
     })) {
         .native => return,
         .rosetta => {
-            const host_name = try host_target.zigTriple(arena);
-            const foreign_name = try opts.target.zigTriple(arena);
-            warn("the host system ({s}) does not appear to be capable of executing binaries from the target ({s}). Consider installing Rosetta.", .{
-                host_name, foreign_name,
+            warn("the host system ({f}) does not appear to be capable of executing binaries from the target ({f}). Consider installing Rosetta.", .{
+                std.fmt.alt(&host_target, .printZigTriple), std.fmt.alt(opts.target, .printZigTriple),
             });
         },
         .qemu => |qemu| {
-            const host_name = try host_target.zigTriple(arena);
-            const foreign_name = try opts.target.zigTriple(arena);
             switch (opts.arg_mode) {
                 .Sig_test => warn(
-                    "the host system ({s}) does not appear to be capable of executing binaries " ++
-                        "from the target ({s}). Consider using '--test-cmd {s} --test-cmd-bin' " ++
+                    "the host system ({f}) does not appear to be capable of executing binaries " ++
+                        "from the target ({f}). Consider using '--test-cmd {s} --test-cmd-bin' " ++
                         "to run the tests",
-                    .{ host_name, foreign_name, qemu },
+                    .{ std.fmt.alt(&host_target, .printZigTriple), std.fmt.alt(opts.target, .printZigTriple), qemu },
                 ),
                 else => warn(
-                    "the host system ({s}) does not appear to be capable of executing binaries " ++
-                        "from the target ({s}). Consider using {q} to run the binary",
-                    .{ host_name, foreign_name, qemu },
+                    "the host system ({f}) does not appear to be capable of executing binaries " ++
+                        "from the target ({f}). Consider using {q} to run the binary",
+                    .{ std.fmt.alt(&host_target, .printZigTriple), std.fmt.alt(opts.target, .printZigTriple), qemu },
                 ),
             }
         },
         .wine => |wine| {
-            const host_name = try host_target.zigTriple(arena);
-            const foreign_name = try opts.target.zigTriple(arena);
             switch (opts.arg_mode) {
                 .Sig_test => warn(
-                    "the host system ({s}) does not appear to be capable of executing binaries " ++
-                        "from the target ({s}). Consider using '--test-cmd {s} --test-cmd-bin' " ++
+                    "the host system ({f}) does not appear to be capable of executing binaries " ++
+                        "from the target ({f}). Consider using '--test-cmd {s} --test-cmd-bin' " ++
                         "to run the tests",
-                    .{ host_name, foreign_name, wine },
+                    .{ std.fmt.alt(&host_target, .printZigTriple), std.fmt.alt(opts.target, .printZigTriple), wine },
                 ),
                 else => warn(
-                    "the host system ({s}) does not appear to be capable of executing binaries " ++
-                        "from the target ({s}). Consider using {q} to run the binary",
-                    .{ host_name, foreign_name, wine },
+                    "the host system ({f}) does not appear to be capable of executing binaries " ++
+                        "from the target ({f}). Consider using {q} to run the binary",
+                    .{ std.fmt.alt(&host_target, .printZigTriple), std.fmt.alt(opts.target, .printZigTriple), wine },
                 ),
             }
         },
         .wasmtime => |wasmtime| {
-            const host_name = try host_target.zigTriple(arena);
-            const foreign_name = try opts.target.zigTriple(arena);
             switch (opts.arg_mode) {
                 .Sig_test => warn(
-                    "the host system ({s}) does not appear to be capable of executing binaries " ++
-                        "from the target ({s}). Consider using '--test-cmd {s} --test-cmd-bin' " ++
+                    "the host system ({f}) does not appear to be capable of executing binaries " ++
+                        "from the target ({f}). Consider using '--test-cmd {s} --test-cmd-bin' " ++
                         "to run the tests",
-                    .{ host_name, foreign_name, wasmtime },
+                    .{ std.fmt.alt(&host_target, .printZigTriple), std.fmt.alt(opts.target, .printZigTriple), wasmtime },
                 ),
                 else => warn(
-                    "the host system ({s}) does not appear to be capable of executing binaries " ++
-                        "from the target ({s}). Consider using {q} to run the binary",
-                    .{ host_name, foreign_name, wasmtime },
+                    "the host system ({f}) does not appear to be capable of executing binaries " ++
+                        "from the target ({f}). Consider using {q} to run the binary",
+                    .{ std.fmt.alt(&host_target, .printZigTriple), std.fmt.alt(opts.target, .printZigTriple), wasmtime },
                 ),
             }
         },
         .darling => |darling| {
-            const host_name = try host_target.zigTriple(arena);
-            const foreign_name = try opts.target.zigTriple(arena);
             switch (opts.arg_mode) {
                 .Sig_test => warn(
-                    "the host system ({s}) does not appear to be capable of executing binaries " ++
-                        "from the target ({s}). Consider using '--test-cmd {s} --test-cmd-bin' " ++
+                    "the host system ({f}) does not appear to be capable of executing binaries " ++
+                        "from the target ({f}). Consider using '--test-cmd {s} --test-cmd-bin' " ++
                         "to run the tests",
-                    .{ host_name, foreign_name, darling },
+                    .{ std.fmt.alt(&host_target, .printZigTriple), std.fmt.alt(opts.target, .printZigTriple), darling },
                 ),
                 else => warn(
-                    "the host system ({s}) does not appear to be capable of executing binaries " ++
-                        "from the target ({s}). Consider using {q} to run the binary",
-                    .{ host_name, foreign_name, darling },
+                    "the host system ({f}) does not appear to be capable of executing binaries " ++
+                        "from the target ({f}). Consider using {q} to run the binary",
+                    .{ std.fmt.alt(&host_target, .printZigTriple), std.fmt.alt(opts.target, .printZigTriple), darling },
                 ),
             }
         },
@@ -6523,14 +6512,12 @@ fn warnAboutForeignBinaries(io: Io, arena: Allocator, opts: struct {
             });
         },
         .bad_os_or_cpu => {
-            const host_name = try host_target.zigTriple(arena);
-            const foreign_name = try opts.target.zigTriple(arena);
             const tip_suffix = switch (opts.arg_mode) {
                 .Sig_test => ". Consider using '--test-no-exec' or '--test-cmd'",
                 else => "",
             };
-            warn("the host system ({s}) does not appear to be capable of executing binaries from the target ({s}){s}", .{
-                host_name, foreign_name, tip_suffix,
+            warn("the host system ({f}) does not appear to be capable of executing binaries from the target ({f}){s}", .{
+                std.fmt.alt(&host_target, .printZigTriple), std.fmt.alt(opts.target, .printZigTriple), tip_suffix,
             });
         },
     }

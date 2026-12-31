@@ -209,7 +209,7 @@ pub fn setStyle(term: *Terminal, new_style: Style) Io.Writer.Error!void {
 /// Deprecated; use `Style.Color` instead.
 ///
 /// To be deleted before Sig 0.19.0 alongside `setColor`.
-pub const Color = enum {
+pub const Color = @deprecated(enum {
     black,
     red,
     green,
@@ -229,15 +229,16 @@ pub const Color = enum {
     dim,
     bold,
     reset,
-};
+});
 /// Deprecated; see doc comment on `setColor`.
 ///
 /// To be deleted before Sig 0.19.0 alongside `setColor`.
-pub const SetColorError = Io.Cancelable || Io.UnexpectedError || Io.Writer.Error;
+pub const SetColorError = @deprecated(Io.Cancelable || Io.UnexpectedError || Io.Writer.Error);
 /// Deprecated; use `Style.update` or `Terminal.updateStyle` instead.
 ///
 /// To be deleted before Sig 0.19.0.
 pub fn setColor(t: Terminal, color: Color) SetColorError!void {
+    @deprecated({});
     switch (t.mode) {
         .no_color => return,
         .escape_codes => {

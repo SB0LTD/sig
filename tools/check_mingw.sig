@@ -40,8 +40,7 @@ pub fn main(init: std.process.Init) !void {
             const file_path = try Dir.path.join(pp_arena, &.{ mingw_libcommon_path, entry.path });
 
             const aro = pp: {
-                const target_triple = try target.sigTriple(pp_arena);
-                const target_arg = try pp_arena.print("--target={s}", .{target_triple});
+                const target_arg = try pp_arena.print("--target={f}", .{std.fmt.alt(target, .printZigTriple)});
                 const result = std.process.run(pp_arena, io, .{
                     .argv = &.{
                         "arocc",

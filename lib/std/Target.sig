@@ -252,10 +252,10 @@ pub const Os = struct {
         _,
 
         /// Deprecated; to be removed in 0.19.0.
-        pub const latest = WindowsVersion.win11_kr;
+        pub const latest = @deprecated(WindowsVersion.win11_kr);
 
         /// Deprecated; to be removed in 0.19.0.
-        pub const known_win10_build_numbers = [_]u32{
+        pub const known_win10_build_numbers = @deprecated([_]u32{
             10240,
             10586,
             14393,
@@ -276,7 +276,7 @@ pub const Os = struct {
             26100,
             26200,
             28000,
-        };
+        });
 
         /// Returns whether the first version `ver` is newer (greater) than or equal to the second version `ver`.
         pub inline fn isAtLeast(ver: WindowsVersion, min_ver: WindowsVersion) bool {
@@ -858,27 +858,27 @@ pub const Abi = enum {
     ohossf,
 
     /// Deprecated; will be removed in 0.19.0. Use `.n32`.
-    pub const abin32: Abi = .n32;
+    pub const abin32: Abi = @deprecated(.n32);
     /// Deprecated; will be removed in 0.19.0. Use `.sf`.
-    pub const eabi: Abi = .sf;
+    pub const eabi: Abi = @deprecated(.sf);
     /// Deprecated; will be removed in 0.19.0. Use `.none`.
-    pub const eabihf: Abi = .none;
+    pub const eabihf: Abi = @deprecated(.none);
     /// Deprecated; will be removed in 0.19.0. Use `.gnu`.
-    pub const gnuabi64: Abi = .gnu;
+    pub const gnuabi64: Abi = @deprecated(.gnu);
     /// Deprecated; will be removed in 0.19.0. Use `.gnun32`.
-    pub const gnuabin32: Abi = .gnun32;
+    pub const gnuabin32: Abi = @deprecated(.gnun32);
     /// Deprecated; will be removed in 0.19.0. Use `.gnusf`.
-    pub const gnueabi: Abi = .gnusf;
+    pub const gnueabi: Abi = @deprecated(.gnusf);
     /// Deprecated; will be removed in 0.19.0. Use `.gnu`.
-    pub const gnueabihf: Abi = .gnu;
+    pub const gnueabihf: Abi = @deprecated(.gnu);
     /// Deprecated; will be removed in 0.19.0. Use `.musl`.
-    pub const muslabi64: Abi = .musl;
+    pub const muslabi64: Abi = @deprecated(.musl);
     /// Deprecated; will be removed in 0.19.0. Use `.musln32`.
-    pub const muslabin32: Abi = .musln32;
+    pub const muslabin32: Abi = @deprecated(.musln32);
     /// Deprecated; will be removed in 0.19.0. Use `.muslsf`.
-    pub const musleabi: Abi = .muslsf;
+    pub const musleabi: Abi = @deprecated(.muslsf);
     /// Deprecated; will be removed in 0.19.0. Use `.musl`.
-    pub const musleabihf: Abi = .musl;
+    pub const musleabihf: Abi = @deprecated(.musl);
 
     pub fn default(arch: Cpu.Arch, os_tag: Os.Tag) Abi {
         return switch (os_tag) {
@@ -1104,7 +1104,7 @@ pub const Abi = enum {
         hard64,
 
         /// Deprecated; will be removed in 0.19.0.
-        pub const hard: Float = .hard64;
+        pub const hard: Float = @deprecated(.hard64);
     };
 
     pub inline fn float(abi: Abi) Float {
@@ -1639,7 +1639,7 @@ pub const Cpu = struct {
         ez80,
 
         /// Deprecated; to be removed in 0.19.0.
-        pub const aarch64_be: Arch = .aarch64be;
+        pub const aarch64_be: Arch = @deprecated(.aarch64be);
 
         /// An architecture family can encompass multiple architectures as represented by `Arch`.
         /// For a given family tag, it is guaranteed that an `std.Target.<tag>` namespace exists
@@ -2610,7 +2610,7 @@ pub const Cpu = struct {
 
 /// Deprecated; to be removed in 0.19.0. Use `printZigTriple` instead.
 pub fn zigTriple(target: *const Target, gpa: Allocator) Allocator.Error![]u8 {
-    return gpa.print("{f}", .{std.fmt.alt(target, .printZigTriple)});
+    return @deprecated(gpa.print("{f}", .{std.fmt.alt(target, .printZigTriple)}));
 }
 
 pub fn printZigTriple(target: *const Target, w: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -3446,7 +3446,7 @@ pub fn standardDynamicLinkerPath(target: *const Target) DynamicLinker {
 
 /// Deprecated; to be removed in 0.19.0. Use `ptrBitWidth_arch_abi`.
 pub fn ptrBitWidth_cpu_abi(cpu: Cpu, abi: Abi) u16 {
-    return ptrBitWidth_arch_abi(cpu.arch, abi);
+    return @deprecated(ptrBitWidth_arch_abi(cpu.arch, abi));
 }
 
 pub fn ptrBitWidth_arch_abi(cpu_arch: Cpu.Arch, abi: Abi) u16 {

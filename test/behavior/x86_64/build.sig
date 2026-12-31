@@ -162,8 +162,6 @@ pub fn build(b: *std.Build) void {
         },
     }) |query| {
         const target = b.resolveTargetQuery(query);
-        const triple = query.sigTriple(b.allocator) catch @panic("OOM");
-        const cpu = query.serializeCpuAlloc(b.allocator) catch @panic("OOM");
         for ([_][]const u8{
             "access.sig",
             "binary.sig",
@@ -183,13 +181,13 @@ pub fn build(b: *std.Build) void {
                 .root_module = test_mod,
                 .zig_lib_dir = b.path("lib"),
             });
-            test_exe.step.name = b.fmt("{s} {s}", .{ test_exe.step.name, cpu });
+            test_exe.step.name = b.fmt("{s} {f}", .{ test_exe.step.name, std.fmt.alt(&query, .printCpu) });
             if (!target.result.cpu.has(.x86, .sse2)) {
                 test_exe.bundle_compiler_rt = false;
                 test_mod.linkLibrary(compiler_rt_lib);
             }
             const test_run = b.addRunArtifact(test_exe);
-            test_run.step.name = b.fmt("{s} {s} {s}", .{ test_run.step.name, triple, cpu });
+            test_run.step.name = b.fmt("{s} {f} {f}", .{ test_run.step.name, std.fmt.alt(&query, .printZigTriple), std.fmt.alt(&query, .printCpu) });
             b.default_step.dependOn(&test_run.step);
         }
     }

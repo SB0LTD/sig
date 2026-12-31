@@ -26,7 +26,7 @@ fn buildForTarget(b: *std.Build, t: std.Target.Query) !void {
     const target_output = b.addInstallArtifact(exe, .{
         .dest_dir = .{
             .override = .{
-                .custom = try t.zigTriple(b.allocator),
+                .custom = try b.allocator.print("{f}", .{std.fmt.alt(&t, .printZigTriple)}),
             },
         },
     });

@@ -83,7 +83,7 @@ pub fn cmdTargets(
         {
             var native_obj = try root_obj.beginStructField("native", .{});
             {
-                const triple = try native_target.zigTriple(allocator);
+                const triple = try allocator.print("{f}", .{std.fmt.alt(native_target, .printZigTriple)});
                 defer allocator.free(triple);
                 try native_obj.field("triple", triple, .{});
             }

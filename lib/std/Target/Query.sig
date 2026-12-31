@@ -546,27 +546,17 @@ pub fn printCpu(query: *const Query, w: *std.Io.Writer) std.Io.Writer.Error!void
 
 /// Deprecated; use `printZigTriple` instead. Will be removed in 0.19.0.
 pub fn zigTriple(query: Query, gpa: Allocator) Allocator.Error![]u8 {
-    return gpa.print("{f}", .{std.fmt.alt(&query, .printZigTriple)});
+    return @deprecated(gpa.print("{f}", .{std.fmt.alt(&query, .printZigTriple)}));
 }
 
 /// Deprecated; use `printCpu` instead. Will be removed in 0.19.0.
 pub fn serializeCpu(query: Query, gpa: Allocator, buffer: *std.ArrayList(u8)) Allocator.Error!void {
-    try buffer.print(gpa, "{f}", .{std.fmt.alt(&query, .printCpu)});
+    try @deprecated(buffer.print(gpa, "{f}", .{std.fmt.alt(&query, .printCpu)}));
 }
 
 /// Deprecated; use `printCpu` instead. Will be removed in 0.19.0.
 pub fn serializeCpuAlloc(query: Query, gpa: Allocator) Allocator.Error![]u8 {
-    return gpa.print("{f}", .{std.fmt.alt(&query, .printCpu)});
-}
-
-/// Deprecated; use `printZigTriple` instead. Will be removed in 0.18.0.
-pub fn allocDescription(query: Query, allocator: Allocator) ![]u8 {
-    return query.zigTriple(allocator);
-}
-
-/// Deprecated; set `glibc_version` directly. Will be removed in 0.18.0.
-pub fn setGnuLibCVersion(query: *Query, major: u32, minor: u32, patch: u32) void {
-    query.glibc_version = SemanticVersion{ .major = major, .minor = minor, .patch = patch };
+    return @deprecated(gpa.print("{f}", .{std.fmt.alt(&query, .printCpu)}));
 }
 
 fn parseOs(result: *Query, diags: *ParseOptions.Diagnostics, text: []const u8) !void {
