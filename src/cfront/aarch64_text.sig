@@ -28,6 +28,7 @@ const Text = struct {
     left: u32,
     phase: enum { first, pointer, saves, frame, body, epilogue } = .first,
     open: bool = true,
+    ends: bool = false,
     loc: u32 = 0,
 
     fn p(t: *Text, comptime fmt: []const u8, args: anytype) Error!void {
@@ -43,6 +44,10 @@ const Text = struct {
         try t.p("\t.inst 0x{x:0>8}\n", .{as.encode(m, m.imm) catch return error.Unsupported});
     }
 
+    /// What follows is the end of the function.
+    pub fn leaving(t: *Text) void {
+        t.ends = true;
+    }
     pub fn point(t: *Text, _: u32, less: bool) Error!void {
         return t.l.point(less);
     }
@@ -176,6 +181,7 @@ const Text = struct {
                 try t.cfi("\t.cfi_restore_state\n", .{});
                 t.phase = .body;
                 t.open = false;
+                t.ends = false;
             },
             else => return error.Unsupported,
         }
@@ -198,14 +204,14 @@ const Text = struct {
             t.loc = m.loc;
             try t.l.line(m.loc);
         }
-        // Only the end of a function moves the stack pointer. Where it starts with loads they may
+        // The end of a function moves the stack pointer. Where it starts with loads they may
         // still count as the body: the registers are in memory until the stack pointer moves.
-        // An array of variable length moves it too, but only the end does so from the frame pointer.
-        if (m.op == .ldp_post or ((m.op == .add_imm or m.op == .sub_imm) and m.d == sp and (!t.l.dynamic or m.a == fp))) {
+        if (t.ends and (m.op == .ldp_post or ((m.op == .add_imm or m.op == .sub_imm) and m.d == sp))) {
             try t.seh("\t.seh_startepilogue\n", .{});
             t.phase = .epilogue;
             return t.epilogue(m);
         }
+        if (m.op == .ret or m.op == .br) t.ends = false;
         t.open = switch (m.op) {
             .b, .ret, .br, .brk => false,
             else => true,
