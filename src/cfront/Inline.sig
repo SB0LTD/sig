@@ -43,6 +43,8 @@ pub const Fn = struct {
     /// Its name for the linker, if it is in an archive.
     pulled: ?[]const u8 = null,
     leaves_out: u3 = 0,
+    /// What of an x86 it may use.
+    x86: opt.x86_lower.Set = .{},
 };
 
 pub fn deinit(x: *Inline, gpa: std.mem.Allocator) void {
@@ -135,6 +137,8 @@ pub fn keep(l: *Lower, g: *Module.Global, s: *ir.Scratch) Error!void {
     const m = l.m;
     const f = l.f;
     if (l.dynamic or l.va.on or l.volatile_locals or l.pads != null) return;
+    // At its end it clears the upper halves of all registers (`x86_vectors.leave`), its caller's too.
+    if (m.x86.has(.avx) and !m.x86_all.has(.avx)) return;
     const wish: whole.Wish = if (g.always_inline) .always else if (g.any_inline) .hinted else .plain;
     const once = try isOnce(m, g);
     if (f.n > @as(u32, if (wish == .always) whole.max_always else if (once) 4 * whole.max_insts else whole.max_insts)) return;
@@ -161,6 +165,7 @@ pub fn keep(l: *Lower, g: *Module.Global, s: *ir.Scratch) Error!void {
         },
         .blobs = blobs.items,
         .leaves_out = leavesOut(m, g),
+        .x86 = m.x86,
     };
     const b = opt.inliner.body(f);
     const insts = try m.arena.dupe(ir.Inst, b.insts);
@@ -188,7 +193,7 @@ fn numberOf(m: *Module, g: *Module.Global) u32 {
 /// Puts copies in place of the calls in `l` that are worth it.
 pub fn run(l: *Lower, g: *Module.Global, s: *ir.Scratch) Error!void {
     if (!l.f.has_call) return;
-    var host: Host = .{ .m = l.m, .leaves_out = leavesOut(l.m, g) };
+    var host: Host = .{ .m = l.m, .leaves_out = leavesOut(l.m, g), .x86 = l.m.x86 };
     defer {
         l.touched_gp |= host.gp;
         l.touched_sse |= host.sse;
@@ -204,6 +209,8 @@ pub const Host = struct {
     /// Only functions no other file can name, and those that have to be copied.
     only_local: bool = false,
     leaves_out: u3 = 0,
+    /// What of an x86 the caller may use: a function that needs more is called.
+    x86: opt.x86_lower.Set,
     /// What `ir.Error` has no name for.
     failure: ?Error = null,
 
@@ -220,6 +227,7 @@ pub const Host = struct {
         if (g) |x| try look(m, x);
         const k = (if (g) |x| x.kept else null) orelse (if (h.only_local) null else try Lto.find(m, sym, g)) orelse return null;
         if (k.kept.wish != .always and (!m.o.inlining or k.leaves_out != h.leaves_out)) return null;
+        if (h.x86.lacks(k.x86) != null) return null;
         return &k.kept;
     }
     pub fn isEnd(h: *Host, sym: u32) bool {

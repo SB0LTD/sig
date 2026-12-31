@@ -137,6 +137,7 @@ fn make(m: *Module, e: *const Entry) Error!?*const Inline.Fn {
         },
         .blobs = &.{},
         .outside = e.pack,
+        .x86 = m.x86_all,
         .pulled = if (e.archived) e.pack.symbols[e.body.symbol].name else null,
     };
     m.numbered += 1;
@@ -259,7 +260,8 @@ pub fn end(m: *Module) Error!void {
 }
 
 fn isShared(m: *Module, g: *const Module.Global) bool {
-    return !g.isLocal() and Inline.leavesOut(m, g) == 0 and Inline.isEligible(m, g);
+    // The key of a package says what the processor of the file has.
+    return !g.isLocal() and g.x86 == null and Inline.leavesOut(m, g) == 0 and Inline.isEligible(m, g);
 }
 
 fn share(m: *Module, w: *Writer, g: *const Module.Global, k: *const Inline.Fn) Error!void {
@@ -287,7 +289,7 @@ fn share(m: *Module, w: *Writer, g: *const Module.Global, k: *const Inline.Fn) E
     f.big = m.arch.isBig();
     f.has_call = true;
     // Static functions have no name out there.
-    var host: Inline.Host = .{ .m = m, .only_local = true };
+    var host: Inline.Host = .{ .m = m, .only_local = true, .x86 = m.x86_all };
     whole.run(&f, &s, k.kept.id, .{ .small = m.o.small, .growth = 3000 }, &host) catch |e| return host.failure orelse e;
     if (host.gp | host.sse != 0) return error.Unsupported;
 

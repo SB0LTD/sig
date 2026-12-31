@@ -19,6 +19,7 @@ const big_atomics = @import("big_atomics.sig");
 const more_builtins = @import("more_builtins.sig");
 const msvc = @import("msvc.sig");
 const ms_intrinsics = @import("ms_intrinsics.sig");
+const vectors = @import("x86_vectors.sig");
 const Error = Lower.Error;
 const Value = Lower.Value;
 const Rep = Lower.Rep;
@@ -33,6 +34,10 @@ pub fn call(l: *Lower, node: Node.Index, x: Node.BuiltinCall) Error!Value {
     if (starts(u8, name, "__atomic_") or starts(u8, name, "__sync_") or starts(u8, name, "__c11_atomic_")) return atomic(l, node, x, name);
     if (std.mem.cutPrefix(u8, name, "__builtin_")) |base| {
         if (starts(u8, base, "__") and ends(u8, base, "_chk")) return checked(l, node, x, name, base);
+        if (machine.isX86(l.m.arch)) {
+            if (std.mem.cutPrefix(u8, base, "ia32_")) |what| if (try vectors.builtin(l, node, x.args, x.qt, what)) |v| return v;
+            if (try vectors.general(l, node, x.args, x.qt, base)) |v| return v;
+        }
         if (try more_builtins.own(l, node, x, base)) |v| return v;
         if (try own(l, node, x, base)) |v| return v;
         if (@TypeOf(l.comp.builtins).fromName(l.comp, base) != null) return external(l, name, base, x, x.args.len);
@@ -58,6 +63,7 @@ pub fn library(l: *Lower, name: []const u8, node: Node.Index, c: Node.Call) Erro
     }
     if (starts(u8, name, "__builtin_")) return l.no(node, name);
     if (l.comp.target.abi == .msvc) if (try ms_intrinsics.code(l, name, node, c.args, node.qt(l.tree))) |v| return v;
+    if (try vectors.library(l, node, name, c)) |v| return v;
     if (l.m.format == .coff) if (try msvc.call(l, name, c.args, c.qt)) |v| return v;
     if (l.m.isKernel() and c.args.len == 3 and (eql(u8, name, "memcmp") or eql(u8, name, "bcmp"))) return .{ .v = try compared(l, node, c.args) };
     const params: []const aro.Type.Func.Param = if (c.callee.qt(l.tree).get(l.comp, .pointer)) |p| if (p.child.get(l.comp, .func)) |f| f.params else &.{} else &.{};

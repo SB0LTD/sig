@@ -720,6 +720,8 @@ const Sink = struct {
             },
             .ud2 => try cg.asmOpOnly(.{ ._2, .ud }),
             .endbr => try cg.asmOpOnly(.{ ._64, .endbr }),
+            // Only C has these.
+            .bytes => return error.Unsupported,
             .fmov => try cg.asmRegisterRegister(if (s.avx) .{ .v_ps, .mova } else .{ ._ps, .mova }, r(m.d, ty), r(m.b.reg, ty)),
             .fload => try cg.asmRegisterMemory(if (ty.isVec()) (if (s.avx) .{ .v_ps, .movu } else .{ ._ps, .movu }) else s.fl(.mov, ty), r(m.d, ty), mem(m.b.mem, ty)),
             .fstore => try cg.asmMemoryRegister(if (ty.isVec()) (if (s.avx) .{ .v_ps, .movu } else .{ ._ps, .movu }) else s.fl(.mov, ty), mem(m.b.mem, ty), r(m.a, ty)),

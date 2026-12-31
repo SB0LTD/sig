@@ -262,6 +262,7 @@ pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
     const conf: x86_32.Config = .{
         .saved_gp = saved,
         .sse41 = m.features.sse41,
+        .avx = m.features.avx,
         .popcnt = m.features.popcnt,
         .lzcnt = m.features.lzcnt,
         .bmi = m.features.bmi,

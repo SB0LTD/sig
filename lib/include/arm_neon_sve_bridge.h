@@ -13,6 +13,7 @@
 
 #include <arm_neon.h>
 #include <arm_sve.h>
+#if 0
 
 #ifdef __cplusplus
 extern "C" {
@@ -179,4 +180,5 @@ svbfloat16_t svdup_neonq_bf16(bfloat16x8_t);
 } // extern "C"
 #endif
 
+#endif /* 0 */
 #endif //__ARM_NEON_SVE_BRIDGE_H

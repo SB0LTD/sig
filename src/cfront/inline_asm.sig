@@ -632,6 +632,13 @@ pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
     var st_clobbers: u32 = 0;
     for (a.clobbers) |c| {
         const text = try m.stringText(c);
+        // Two double registers; what is in the upper eight does not live on behind it.
+        if (machine.isArm32(m.arch) and text.len > 1 and text[0] == 'q') if (std.fmt.parseInt(u32, text[1..], 10)) |n| {
+            if (n < 16) {
+                if (n < 8) s.clobber[1] |= @as(u32, 3) << @intCast(2 * n);
+                continue;
+            }
+        } else |_| {};
         switch (named(l, text) orelse return m.fail(c.tok(tree), "unknown register '{s}'", .{text})) {
             .nothing => {},
             .st => |n| st_clobbers |= @as(u32, 1) << n,

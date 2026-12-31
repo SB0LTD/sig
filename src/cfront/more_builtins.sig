@@ -14,6 +14,7 @@ const Module = @import("Module.sig");
 const machine = @import("machine.sig");
 const builtins = @import("builtins.sig");
 const half16 = @import("half.sig");
+const vectors = @import("x86_vectors.sig");
 const Error = Lower.Error;
 const Value = Lower.Value;
 const Rep = Lower.Rep;
@@ -72,7 +73,11 @@ pub fn own(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) E
     };
     // Those with a type of their own, for 65 to 128 bits; the others are in builtins.sig.
     if (is(name, &.{ "clzg", "ctzg", "popcountg" }) and l.repOf(args[0].qt(l.tree)) == .wide) return try wideBits(l, x, name);
-    if (eql(u8, name, "nontemporal_load")) return try l.read(qt.unqualified(), .{ .p = (try l.expr(args[0])).v });
+    if (eql(u8, name, "nontemporal_load")) {
+        const v = try l.read(qt.unqualified(), .{ .p = (try l.expr(args[0])).v });
+        // What is there may change before it is used.
+        return if (v == .at) try private(l, qt, v) else v;
+    }
     if (eql(u8, name, "nontemporal_store")) {
         const to = args[1].qt(l.tree).get(l.comp, .pointer) orelse return l.no(node, "this type here");
         const from = l.repOf(args[0].qt(l.tree));
@@ -119,7 +124,7 @@ pub fn own(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) E
     if (eql(u8, name, "stack_address")) return .{ .v = try l.stackPointer() };
     if (eql(u8, name, "setjmp")) return try setJump(l, node, args[0]);
     if (eql(u8, name, "longjmp")) return try longJump(l, node, args[0]);
-    if (is(name, &.{ "cpu_init", "cpu_supports", "cpu_is" })) return try cpu(l, node, x, name);
+    if (is(name, &.{ "cpu_init", "cpu_supports", "cpu_is" })) return l.no(node, "this builtin on this processor");
     return null;
 }
 
@@ -219,6 +224,7 @@ fn elementwise(l: *Lower, node: Node.Index, x: Node.BuiltinCall, op: []const u8)
     const qt = x.args[0].qt(l.tree);
     const c = l.vectorOf(qt) orelse return lane(l, node, op, qt, l.repOf(qt), args);
     if (c.bits) return l.no(node, "this builtin with vectors of bool");
+    if (try vectors.elementwise(l, op, qt, args)) |v| return v;
     const t = try l.temp(x.qt.sizeof(l.comp), 16);
     for (0..c.len) |i| {
         const off = @as(i64, @intCast(i)) * c.size;
@@ -230,6 +236,7 @@ fn elementwise(l: *Lower, node: Node.Index, x: Node.BuiltinCall, op: []const u8)
 }
 
 fn lane(l: *Lower, node: Node.Index, op: []const u8, qt: QualType, rep: Rep, xs: []const Value) Error!Value {
+    if (try vectors.number(l, op, rep, qt.sizeof(l.comp), xs)) |v| return v;
     if (is(op, &.{ "max", "min" })) return extreme(l, node, qt, rep, xs[0], xs[1], op[1] == 'a');
     if (rep == .int) return intLane(l, node, op, rep.int, xs);
     if (eql(u8, op, "abs")) return function(l, node, qt, rep, "fabs", xs);
@@ -318,6 +325,7 @@ fn reduce(l: *Lower, node: Node.Index, arg: Node.Index, op: []const u8) Error!Va
     const c = l.vectorOf(arg.qt(l.tree)) orelse return l.no(node, "this builtin with this type");
     if (c.bits) return l.no(node, "this builtin with vectors of bool");
     const from = (try l.expr(arg)).at;
+    if (try vectors.reduce(l, op, arg.qt(l.tree), from)) |v| return v;
     const tag: std.meta.Tag(Node) = if (eql(u8, op, "add"))
         .add_expr
     else if (eql(u8, op, "mul"))
@@ -346,7 +354,7 @@ fn reduce(l: *Lower, node: Node.Index, arg: Node.Index, op: []const u8) Error!Va
 }
 fn private(l: *Lower, qt: QualType, v: Value) Error!Value {
     const t = try l.tempFor(qt);
-    try l.copy(t, v.at, qt.sizeof(l.comp));
+    try l.copyObject(t, v.at, qt);
     return .{ .at = t };
 }
 
@@ -456,34 +464,4 @@ fn longJump(l: *Lower, node: Node.Index, arg: Node.Index) Error!Value {
     };
     _ = try l.blob(text, &.{.{ p, Loc.gp(0) }}, .{ .gp = 0b110, .noreturn_ = true });
     return .none;
-}
-
-/// What libgcc and compiler_rt number the features as, from 0.
-const cpu_features = [_][]const u8{
-    "cmov",            "mmx",        "popcnt",     "sse",             "sse2",       "sse3",         "ssse3",        "sse4.1",
-    "sse4.2",          "avx",        "avx2",       "sse4a",           "fma4",       "xop",          "fma",          "avx512f",
-    "bmi",             "bmi2",       "aes",        "pclmul",          "avx512vl",   "avx512bw",     "avx512dq",     "avx512cd",
-    "avx512er",        "avx512pf",   "avx512vbmi", "avx512ifma",      "avx5124vnniw", "avx5124fmaps", "avx512vpopcntdq", "avx512vbmi2",
-    "gfni",            "vpclmulqdq", "avx512vnni", "avx512bitalg",
-};
-fn cpu(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Error!Value {
-    if (!machine.isX86(l.m.arch)) return l.no(node, "this builtin on this processor");
-    if (eql(u8, name, "cpu_init")) {
-        _ = try l.callNamed("__cpu_indicator_init", l.intRep(), &.{}, &.{});
-        return .none;
-    }
-    const str = object(l, x.args[0]);
-    if (str.get(l.tree) != .string_literal_expr) return l.no(node, "a name that is not a string here");
-    const what = try l.m.stringText(str);
-    const model: Lower.Ref = .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.library("__cpu_model") }) };
-    if (eql(u8, name, "cpu_is")) {
-        const vendor: i64 = if (eql(u8, what, "intel")) 1 else if (eql(u8, what, "amd")) 2 else return l.no(node, "this name of a processor");
-        return l.convert(.{ .v = try l.cmpc(.eq, .i32, try l.load(.i32, model, false), vendor) }, byte, l.repOf(x.qt));
-    }
-    const n = for (cpu_features, 0..) |f, i| {
-        if (eql(u8, f, what)) break i;
-    } else return l.no(node, "this name of a feature");
-    const place: Lower.Ref = if (n < 32) Lower.at(model, 12) else .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.library("__cpu_features2") }) };
-    const bit = try l.binc(.@"and", .i32, try l.binc(.shr, .i32, try l.load(.i32, place, false), @intCast(n % 32)), 1);
-    return l.convert(.{ .v = bit }, .{ .int = .{ .ty = .i32, .bits = 32, .signed = true } }, l.repOf(x.qt));
 }
