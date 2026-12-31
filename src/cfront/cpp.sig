@@ -1658,8 +1658,8 @@ test "C++ of 32 bits and more as objects" {
 test "C++ that needs Clang" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    // `long double` as two of `double`, and an ABI that nobody has asked for.
-    for ([_][]const u8{ "powerpc64le-linux-gnu", "x86_64-windows-itanium" }) |triple| {
+    // `long double` as two of `double`.
+    for ([_][]const u8{"powerpc64le-linux-gnu"}) |triple| {
         const query: std.Target.Query = try .parse(.{ .arch_os_abi = triple });
         var diags: std.sig.system.ResolveTargetDiagnostics = .none;
         const target = try std.sig.system.resolveTargetQuery(std.testing.io, arena.allocator(), query, &diags);

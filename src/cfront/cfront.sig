@@ -172,7 +172,9 @@ fn missing(target: *const std.Target) ?[]const u8 {
         },
         else => return "this processor",
     }
-    if (cpu.arch != .arm and cpu.arch != .thumb and target.abi.float() == .soft) return "floats that are passed in general registers";
+    // Without a name for the ABI it is the processor's usual one; for MIPS that name says which.
+    const said = target.abi != .none or cpu.arch.isMips();
+    if (cpu.arch != .arm and cpu.arch != .thumb and said and target.abi.float() == .soft) return "floats that are passed in general registers";
     return null;
 }
 
