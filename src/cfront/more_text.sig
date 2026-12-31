@@ -12,7 +12,7 @@ const std = @import("std");
 const opt = @import("sig_opt");
 const ir = opt.ir;
 const none = ir.none;
-const Lower = @import("Lower.sig");
+const Function = @import("Function.sig");
 const Module = @import("Module.sig");
 const machine = @import("machine.sig");
 const x86_64 = @import("x86_64_text.sig");
@@ -150,7 +150,7 @@ fn Text(comptime A: type) type {
             },
         };
 
-        l: *Lower,
+        l: *Function,
         m: *Module,
         number: u32,
         items: std.ArrayList(M) = .empty,
@@ -520,11 +520,8 @@ fn Text(comptime A: type) type {
 
 /// A function that is compiled here and that nobody replaces: it is called by its own address.
 pub fn isOwn(m: *const Module, link: []const u8) bool {
-    if (m.owner) |x| return x.isOwn(x.ctx, link);
-    const g = m.globals.get(link) orelse return false;
-    if (g.kind != .function or g.def == null or g.weak or g.ifunc != null or !std.mem.eql(u8, g.link, link)) return false;
-    if (g.isLocal() or !m.o.pic or m.o.pie) return true;
-    return (g.visibility orelse m.o.visibility) != .default;
+    const x = m.owner orelse return false;
+    return x.isOwn(x.ctx, link);
 }
 
 /// The backend's view of the registers, with `taken` taken out as well.
@@ -544,7 +541,7 @@ pub fn Without(comptime T: type, comptime taken: []const u8) type {
 /// o32: the upper halves of the floats' registers.
 const odd = [_]u8{ 33, 35, 37, 39, 41, 43, 45, 47, 49, 51, 53, 55, 57, 59, 61, 63 };
 
-pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
+pub fn write(l: *Function, s: *ir.Scratch) Error!void {
     const m = l.m;
     const f = l.f;
     const pic = m.o.pic or m.o.pie;
@@ -597,11 +594,11 @@ pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
             const r = if (l.dynamic) try opt.regalloc.For(Without(T, &own)).run(f, s, conf) else try opt.regalloc.For(T).run(f, s, conf);
             try body(Ppc, l, s, conf, r, pic);
         },
-        else => unreachable, // Lower.sig chose this file
+        else => unreachable, // cpp.sig chose this file
     }
 }
 
-fn body(comptime A: type, l: *Lower, s: *ir.Scratch, conf: A.cpu.Config, r0: opt.regalloc.Result, table: bool) Error!void {
+fn body(comptime A: type, l: *Function, s: *ir.Scratch, conf: A.cpu.Config, r0: opt.regalloc.Result, table: bool) Error!void {
     const m = l.m;
     const f = l.f;
     const saved = machine.saved(m.arch);

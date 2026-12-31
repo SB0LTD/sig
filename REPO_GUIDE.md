@@ -63,7 +63,7 @@ no part of it is LLVM.
 | Zcu (compilation unit) | `src/Zcu.sig`, `src/Zcu/` | Per-module state |
 | Codegen backends | `src/codegen/` | One subdirectory per target architecture (see §2.1.1) |
 | Linkers | `src/link/` | Output container writers (see §2.1.2) |
-| C and C++ | `lib/compiler/aro/`, zpm's `src/cxx/` | The C and the C++ front end |
+| C and C++ | `src/cfront/`, zpm's `src/cxx/` | The compiler for C, C++ and Objective-C, and its front end |
 | Target definitions | `lib/std/Target.sig`, `lib/std/Target/Query.sig` | The `Target`, `Os`, `Abi`, `Cpu` models — this is where target triples are parsed |
 | Standard library | `lib/std/` | The full Zig `std` ported to `.sig` |
 | Sig-specific std extensions | `lib/sig/` | Fixed-capacity containers, buffer-oriented I/O, JSON/tar/zip, OS wrappers — the zero-alloc standard library additions |
@@ -172,7 +172,7 @@ The build graph is defined in `build.sig` at the repo root. It:
 
 1. Generates `config.sig` / `build_options.sig` (the `config:sig` step).
 2. Registers the repo's `std` module (`lib/std/std.sig`).
-3. Compiles the compiler itself (`src/main.sig` → `sig` binary), wiring in imports (`build_options`, `aro`, `std`).
+3. Compiles the compiler itself (`src/main.sig` → `sig` binary), wiring in imports (`build_options`, `std` and the packages of zpm).
 4. Installs the `lib/` directory.
 
 Key options: `-Dno-lib`, `-Dno-bin`, `-Dstrip`, `-Dversion-string`.

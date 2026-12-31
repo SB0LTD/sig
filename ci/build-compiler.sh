@@ -87,10 +87,9 @@ cd "$ROOT"
 # shellcheck disable=SC2086 # SIG_RELEASE_FLAGS is a list
 "$SIG" build-exe --stack 62914560 --name sig --Sig-lib-dir "$ROOT/lib" -target "$TARGET" -mcpu=baseline \
   "-O$OPTIMIZE" -fstrip -fno-llvm -fno-lld ${SIG_RELEASE_FLAGS:-} \
-  --dep build_options --dep aro --dep std --dep sig_opt --dep sig_archive --dep sig_pdb --dep sig_asm --dep sig_cxx \
+  --dep build_options --dep std --dep sig_opt --dep sig_archive --dep sig_pdb --dep sig_asm --dep sig_cxx \
   -Mroot=src/main.sig \
   "-Mbuild_options=$OPTIONS" \
-  -Maro=lib/compiler/aro/aro.sig \
   "-Msig_opt=$ZPM/src/opt/opt.sig" \
   "-Msig_archive=$ZPM/src/archive/archive.sig" \
   "-Msig_pdb=$ZPM/src/pdb/pdb.sig" \

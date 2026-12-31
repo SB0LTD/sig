@@ -38,9 +38,6 @@ fn buildWasm(step: *sig_build.Step_Context) sig_build.SigError!void {
     var root_module_buf: [sig_build.PATH_BUF_SIZE]u8 = undefined;
     const root_module = std.fmt.bufPrint(&root_module_buf, "-Mroot={s}", .{"src/main.sig"}) catch
         return error.BufferTooSmall;
-    var aro_module_buf: [sig_build.PATH_BUF_SIZE]u8 = undefined;
-    const aro_module = std.fmt.bufPrint(&aro_module_buf, "-Maro={s}", .{"lib/compiler/aro/aro.sig"}) catch
-        return error.BufferTooSmall;
     var options_module_buf: [sig_build.PATH_BUF_SIZE]u8 = undefined;
     const options_module = std.fmt.bufPrint(
         &options_module_buf,
@@ -66,13 +63,10 @@ fn buildWasm(step: *sig_build.Step_Context) sig_build.SigError!void {
     try cmd.appendArg("-OReleaseSmall");
     try cmd.appendArg("-fsingle-threaded");
     try cmd.appendArg("--dep");
-    try cmd.appendArg("aro");
-    try cmd.appendArg("--dep");
     try cmd.appendArg("build_options");
     try cmd.appendArg("--dep");
     try cmd.appendArg("std");
     try cmd.appendArg(root_module);
-    try cmd.appendArg(aro_module);
     try cmd.appendArg(options_module);
     try cmd.appendArg("-Mstd=lib/std/std.sig");
     try cmd.appendArg("-lc");

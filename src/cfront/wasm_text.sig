@@ -13,7 +13,7 @@ const ir = opt.ir;
 const none = ir.none;
 const cpu = opt.wasm;
 const as = cpu.as;
-const Lower = @import("Lower.sig");
+const Function = @import("Function.sig");
 const Module = @import("Module.sig");
 const machine = @import("machine.sig");
 const Around = @import("x86_64_text.sig").Around;
@@ -25,7 +25,7 @@ pub const with_locals = "@LOCALS@";
 const Text = struct {
     pub const Fail = Error;
 
-    l: *Lower,
+    l: *Function,
     m: *Module,
     items: std.ArrayList(as.M) = .empty,
     locals: std.ArrayList(as.Val) = .empty,
@@ -229,15 +229,14 @@ pub fn end(m: *Module) Error!void {
     for (list) |x| try m.print("\t.int8 43\n\t.int8 {d}\n\t.ascii \"{s}\"\n", .{ x.len, x });
 }
 
-pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
+pub fn write(l: *Function, s: *ir.Scratch) Error!void {
     const m = l.m;
     const f = l.f;
     // So that there is a frame to come back from: the stack pointer is set at the end.
     if (l.dynamic) f.slots[try f.newSlot(1, 0)].keep = true;
     const name = try m.quoted(l.g.link);
-    // C++ has said it already.
-    if (!m.signatures.contains(name)) try Lower.declared(m, l.g, true);
-    const own = m.signatures.getPtr(name).?;
+    // The front end has said its type.
+    const own = m.signatures.getPtr(name) orelse return error.Unsupported;
     own.here = true;
     const params = own.params;
     const type_ = own.*;

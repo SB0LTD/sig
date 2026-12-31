@@ -41,11 +41,14 @@ test {
     _ = link.LdScript;
     _ = link.MappedFile;
     _ = @import("listing.sig");
+    if (Compilation.have_cfront) _ = @import("resinator/main.sig");
+    if (Compilation.have_cfront) _ = @import("resinator/preprocess.sig");
     _ = @import("triple.sig");
     _ = @import("codegen/x86_64/length.sig");
     _ = @import("link/Coff/Image.sig");
     _ = @import("cfront/Btf.sig");
     _ = @import("link/bpf.sig");
+    if (Compilation.have_cfront) _ = @import("translate_c_test.sig");
 }
 
 /// The main thread runs the same tasks when there are no more workers to give them
@@ -403,14 +406,26 @@ fn mainArgs(
             return buildOutputType(gpa, arena, io, args, .translate_c, environ_map);
         },
         .rc => {
-            const use_server = cmd_args.len > 0 and std.mem.eql(u8, cmd_args[0], "--Sig-integration");
-            return jitCmd(gpa, arena, io, cmd_args, environ_map, .{
-                .cmd_name = "resinator",
-                .root_src_path = "resinator/main.sig",
-                .depend_on_aro = true,
-                .prepend_SIG_LIB_DIR_path = true,
-                .server = use_server,
+            dev.check(.win32_resource);
+            if (!Compilation.have_cfront) fatal("`sig rc` unavailable: compiler built without zpm's C front end", .{});
+            var rc_args = cmd_args;
+            var override_lib_dir: ?[]const u8 = EnvVar.SIG_LIB_DIR.get(environ_map);
+            if (rc_args.len != 0) if (mem.cutPrefix(u8, rc_args[0], "--Sig-lib=")) |rest| {
+                override_lib_dir = rest;
+                rc_args = rc_args[1..];
+            };
+            var dirs: std.sig.Directories = .init(arena, io, .{
+                .override_sig_lib = override_lib_dir,
+                .override_global_cache = EnvVar.SIG_GLOBAL_CACHE_DIR.get(environ_map),
+                .build_root = null,
+                .local_cache_strat = .global,
+                .preopens = preopens,
+                .self_exe_path = if (native_os == .wasi) {} else process.executablePathAlloc(io, arena) catch |err| fatal("unable to find self exe path: {t}", .{err}),
+                .environ_map = environ_map,
+                .cwd = try std.sig.getResolvedCwd(io, arena),
             });
+            defer dirs.deinit(io);
+            return @import("resinator/main.sig").main(gpa, io, environ_map, dirs.sig_lib.path orelse ".", rc_args);
         },
         .fmt => {
             dev.check(.fmt_command);
@@ -5041,7 +5056,7 @@ fn cmdTranslateC(
     assert(comp.c_source_files.len == 1);
     const c_source_file = comp.c_source_files[0];
 
-    const translated_basename = try arena.print("{s}.zig", .{comp.root_name});
+    const translated_basename = try arena.print("{s}.sig", .{comp.root_name});
 
     var man: Cache.Manifest = comp.obtainCObjectCacheManifest(comp.root_mod);
     man.want_shared_lock = false;
@@ -5069,8 +5084,6 @@ fn cmdTranslateC(
             c_source_file.src_path,
             translated_basename,
             comp.root_mod,
-            prog_node,
-            environ_map,
         );
 
         if (result.errors.errorMessageCount() != 0) {
@@ -5109,25 +5122,6 @@ fn cmdTranslateC(
         return cleanExit(io);
     }
 }
-
-pub fn translateC(
-    gpa: Allocator,
-    arena: Allocator,
-    io: Io,
-    argv: []const []const u8,
-    environ_map: *const process.Environ.Map,
-    prog_node: std.Progress.Node,
-    thread_limit: usize,
-    capture: ?*[]u8,
-) !void {
-    try jitCmdInner(gpa, arena, io, argv, environ_map, prog_node, thread_limit, .{
-        .cmd_name = "translate-c",
-        .root_src_path = "translate-c/main.sig",
-        .depend_on_aro = true,
-        .capture = capture,
-    });
-}
-
 
 const SigBuildRoot = struct {
     directory: Cache.Directory,
@@ -5497,10 +5491,7 @@ const JitCmdOptions = struct {
     prepend_global_cache_path: bool = false,
     prepend_Sig_exe_path: bool = false,
     prepend_seed: bool = false,
-    depend_on_aro: bool = false,
     capture: ?*[]u8 = null,
-    /// Send error bundles via std.sig.Server over stdout
-    server: bool = false,
     release_mode: std.lang.Optimize = .fast,
 };
 
@@ -5625,25 +5616,6 @@ fn jitCmdInner(
             .parent = null,
         });
 
-        if (options.depend_on_aro) {
-            const aro_mod = try Module.create(arena, .{
-                .paths = .{
-                    .root = try .fromRoot(arena, &dirs, .sig_lib, "compiler/aro"),
-                    .root_src_path = "aro.sig",
-                },
-                .fully_qualified_name = "aro",
-                .cc_argv = &.{},
-                .inherited = .{
-                    .resolved_target = resolved_target,
-                    .optimize_mode = optimize_mode,
-                    .strip = strip,
-                },
-                .global = config,
-                .parent = null,
-            });
-            try root_mod.deps.put(arena, "aro", aro_mod);
-        }
-
         var create_diag: Compilation.CreateDiagnostic = undefined;
         const comp = Compilation.create(gpa, arena, io, &create_diag, .{
             .dirs = dirs,
@@ -5662,28 +5634,11 @@ fn jitCmdInner(
         };
         defer comp.destroy();
 
-        if (options.server) {
-            var stdout_writer = Io.File.stdout().writer(io, &stdout_buffer);
-            var server: std.sig.Server = .{
-                .out = &stdout_writer.interface,
-                .in = undefined, // won't be receiving messages
-            };
-
-            try comp.update(root_prog_node);
-
-            var error_bundle = try comp.getAllErrorsAlloc();
-            defer error_bundle.deinit(comp.gpa);
-            if (error_bundle.errorMessageCount() > 0) {
-                try server.serveErrorBundle(.error_bundle, error_bundle);
-                process.exit(2);
-            }
-        } else {
-            const color = Color.settingFromEnvironment(environ_map);
-            updateModule(comp, color, root_prog_node) catch |err| switch (err) {
-                error.CompileErrorsReported => process.exit(2),
-                else => |e| return e,
-            };
-        }
+        const color = Color.settingFromEnvironment(environ_map);
+        updateModule(comp, color, root_prog_node) catch |err| switch (err) {
+            error.CompileErrorsReported => process.exit(2),
+            else => |e| return e,
+        };
 
         const exe_path = try dirs.global_cache.join(arena, &.{
             "o",

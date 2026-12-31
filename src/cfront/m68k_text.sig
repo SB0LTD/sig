@@ -11,7 +11,7 @@ const ir = opt.ir;
 const none = ir.none;
 const cpu = opt.m68k;
 const as = cpu.as;
-const Lower = @import("Lower.sig");
+const Function = @import("Function.sig");
 const Module = @import("Module.sig");
 const machine = @import("machine.sig");
 const x86_64 = @import("x86_64_text.sig");
@@ -36,7 +36,7 @@ const Text = struct {
         },
     };
 
-    l: *Lower,
+    l: *Function,
     m: *Module,
     number: u32,
     items: std.ArrayList(as.M) = .empty,
@@ -181,7 +181,7 @@ const Text = struct {
     }
 };
 
-pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
+pub fn write(l: *Function, s: *ir.Scratch) Error!void {
     const m = l.m;
     const f = l.f;
     const pic = m.o.pic or m.o.pie;
