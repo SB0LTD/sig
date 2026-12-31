@@ -196,8 +196,13 @@ pub fn parse(self: *Object, macho_file: *MachO) !void {
         .VERSION_MIN_IPHONEOS,
         .VERSION_MIN_TVOS,
         .VERSION_MIN_WATCHOS,
-        => if (self.platform == null) {
-            self.platform = MachO.Platform.fromLoadCommand(lc);
+        => {
+            // Objects for a Mac and Mac Catalyst name both.
+            const platform = MachO.Platform.fromLoadCommand(lc) orelse {
+                try macho_file.reportParseError2(self.index, "invalid platform: not known", .{});
+                return error.InvalidTarget;
+            };
+            if (self.platform == null or macho_file.platform.eqlTarget(platform)) self.platform = platform;
         },
         else => {},
     };
@@ -1628,6 +1633,11 @@ pub fn mergeSymbolVisibility(self: *Object, macho_file: *MachO) void {
         }
         if (sym.flags.weak_ref) {
             global.flags.weak_ref = true;
+        } else {
+            const nlist = self.symtab.items(.nlist)[i];
+            if (nlist.n_type.bits.ext and nlist.n_type.bits.type == .undf and nlist.n_type.bits.is_stab == 0) {
+                global.flags.strong_ref = true;
+            }
         }
     }
 }
@@ -1782,8 +1792,13 @@ pub fn parseAr(self: *Object, macho_file: *MachO) !void {
         .VERSION_MIN_IPHONEOS,
         .VERSION_MIN_TVOS,
         .VERSION_MIN_WATCHOS,
-        => if (self.platform == null) {
-            self.platform = MachO.Platform.fromLoadCommand(lc);
+        => {
+            // Objects for a Mac and Mac Catalyst name both.
+            const platform = MachO.Platform.fromLoadCommand(lc) orelse {
+                try macho_file.reportParseError2(self.index, "invalid platform: not known", .{});
+                return error.InvalidTarget;
+            };
+            if (self.platform == null or macho_file.platform.eqlTarget(platform)) self.platform = platform;
         },
         else => {},
     };
