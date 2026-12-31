@@ -60,6 +60,8 @@ pub fn tlsDescriptorCode(d: u5) [13]u32 {
 /// The instructions of `tlsDescriptorCode` with relocations: from the first to before the second.
 pub const tls_descriptor_relocs = [2]usize{ 2, 6 };
 
+const only_text = "a vector or a union of floats in a function of the C convention, together with something else that is not supported there: {s}";
+
 /// Thread-local variables of the program itself work.
 pub fn hasThreadLocal(target: *const std.Target) bool {
     return switch (target.ofmt) {
@@ -306,22 +308,26 @@ pub fn generate(
         const opt = @import("aarch64/opt.sig");
         const front = @import("opt.sig");
         const jumps = front.mustJump(whole);
+        // Its arguments, or those of what it calls, are where only the optimizer's way looks for them.
+        const only = opt.onlyHere(zcu, func.ty, whole);
         if (onlyOptimizer(&zcu.navFileScope(func.owner_nav).mod.?.resolved_target.result)) {
             // In every mode: it is what knows how to work without the other registers.
             split = .{ .instructions = (try whole.instructions.toMultiArrayList().clone(gpa)).slice(), .extra = try whole.extra.clone(gpa) };
             try split.?.legalize(pt, &checks);
             if (try opt.generate(pt, func_index, &split.?)) |mir| return mir;
             if (jumps) return zcu.codegenFail(func.owner_nav, "this tail call cannot be made here: {s}", .{front.why});
+            if (only) return zcu.codegenFail(func.owner_nav, only_text, .{front.why});
             if (turned) return zcu.codegenFail(func.owner_nav, "not supported for aarch64_be: {s}", .{front.why});
             refused = front.why;
             try split.?.legalize(pt, &all_features);
             break :air &split.?;
         }
         if (!keepsVectors(zcu, func.owner_nav)) {
-            if (!jumps) break :air whole;
+            if (!jumps and !only) break :air whole;
             split = .{ .instructions = (try whole.instructions.toMultiArrayList().clone(gpa)).slice(), .extra = try whole.extra.clone(gpa) };
             try split.?.legalize(pt, &checks);
             if (try opt.generate(pt, func_index, &split.?)) |mir| return mir;
+            if (!jumps) return zcu.codegenFail(func.owner_nav, only_text, .{front.why});
             return zcu.codegenFail(func.owner_nav, "this tail call cannot be made here: {s}", .{front.why});
         }
         if (try opt.generate(pt, func_index, whole)) |mir| return mir;
@@ -330,6 +336,7 @@ pub fn generate(
         // Nothing was a vector: it would be refused again.
         if (split.?.instructions.len != whole.instructions.len) if (try opt.generate(pt, func_index, &split.?)) |mir| return mir;
         if (jumps) return zcu.codegenFail(func.owner_nav, "this tail call cannot be made here: {s}", .{front.why});
+        if (only) return zcu.codegenFail(func.owner_nav, only_text, .{front.why});
         if (front.unheard(zcu, zcu.navFileScope(func.owner_nav).mod.?, &func, split.?))
             return zcu.codegenFail(func.owner_nav, "-fsanitize-thread: atomic operations in a function that cannot be translated: {s}", .{front.why});
         break :air &split.?;

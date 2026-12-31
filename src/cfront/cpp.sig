@@ -958,7 +958,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
             .clobbers = .{ .gp = k.gp, .sse = k.sse },
             .halves_kept = k.sse & machine.saved(c.arch).sse,
             .stack_align = machine.stackAlign(c.arch),
-            .vectors = c.arm.neon or c.ppc.altivec or c.features.avx or c.wasm.simd,
+            .vectors = c.arm.neon or c.ppc.altivec or c.features.avx or c.wasm.simd or (c.arch == .s390x and x.cpu.has(.s390x, .vx) and !o.general_only),
             .extends = machine.extends(c.arch),
             .extends_zero = machine.extendsZero(c.arch),
             .has_base = machine.base(c.arch) != null,

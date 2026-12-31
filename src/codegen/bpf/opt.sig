@@ -457,6 +457,6 @@ fn targetOf(gpa: std.mem.Allocator, sym: front.Sym, called: bool) Error!Mir.Relo
         .cas16 => no("an atomic operation on 128 bits"),
         .count => no("counting for a fuzzer"),
         .guard => no("a guard value"),
-        .pause, .prefetch => no("inline assembly"),
+        .pause, .prefetch, .vector => no("inline assembly"),
     };
 }

@@ -16585,6 +16585,8 @@ pub const CallAbiIterator = struct {
     } = .no,
     /// A value has its first half in x7 and the other half on the stack.
     halves_apart: bool = false,
+    /// C's functions, for the optimizer (opt.sig): a union of floats goes as a struct of them does.
+    unions: bool = false,
 
     pub const ngrn_start: Register.Alias = .r0;
     pub const ngrn_end: Register.Alias = .r8;
@@ -16728,6 +16730,10 @@ pub const CallAbiIterator = struct {
                     .@"bitpack" => continue :type_key ip.indexToKey(loaded_struct.bitpack_backing_int_type),
                 }
                 const size = wip_vi.size(isel);
+                if (it.unions) if (floatsOfUnion(zcu, ty)) |fdt| {
+                    it.vectors(isel, wip_vi, fdt, @intCast(@shrExact(size, fdt.log2Size())));
+                    break :type_key;
+                };
                 if (size <= 16 * 4) homogeneous_aggregate: {
                     const fdt = homogeneousStructBaseType(zcu, &loaded_struct) orelse break :homogeneous_aggregate;
                     const parts_len = @shrExact(size, fdt.log2Size());
@@ -16824,6 +16830,10 @@ pub const CallAbiIterator = struct {
                         .bits = @intCast(ty.bitSize(zcu)),
                     } },
                 }
+                if (it.unions) if (floatsOfUnion(zcu, ty)) |fdt| {
+                    it.vectors(isel, wip_vi, fdt, @intCast(@shrExact(wip_vi.size(isel), fdt.log2Size())));
+                    break :type_key;
+                };
                 switch (wip_vi.size(isel)) {
                     0 => unreachable,
                     1...8 => it.integer(isel, wip_vi),
@@ -16990,6 +17000,68 @@ pub const CallAbiIterator = struct {
             if (common_fdt == null) common_fdt = fdt else if (fdt != common_fdt) return null;
         }
         return common_fdt;
+    }
+
+    /// The same for a type of C with a union in it.
+    fn unionBaseType(zcu: *Zcu, ty: ZigType) ?FundamentalDataType {
+        const ip = &zcu.intern_pool;
+        var common_fdt: ?FundamentalDataType = null;
+        switch (ip.indexToKey(ty.toIntern())) {
+            .union_type => {
+                const loaded_union = ip.loadUnionType(ty.toIntern());
+                if (loaded_union.layout != .@"extern") return null;
+                for (loaded_union.field_types.get(ip)) |field_ty| {
+                    if (!ZigType.fromInterned(field_ty).hasRuntimeBits(zcu)) continue;
+                    const fdt = unionBaseType(zcu, .fromInterned(field_ty)) orelse return null;
+                    if (common_fdt == null) common_fdt = fdt else if (fdt != common_fdt) return null;
+                }
+            },
+            .struct_type => {
+                const loaded_struct = ip.loadStructType(ty.toIntern());
+                if (loaded_struct.layout != .@"extern") return null;
+                for (0.., loaded_struct.field_types.get(ip)) |field_index, field_ty| {
+                    if (loaded_struct.field_is_comptime_bits.get(ip, field_index)) continue;
+                    if (loaded_struct.field_aligns.getOrNone(ip, field_index) != .none) return null;
+                    if (!ZigType.fromInterned(field_ty).hasRuntimeBits(zcu)) continue;
+                    const fdt = unionBaseType(zcu, .fromInterned(field_ty)) orelse return null;
+                    if (common_fdt == null) common_fdt = fdt else if (fdt != common_fdt) return null;
+                }
+            },
+            .array_type => |array_type| return unionBaseType(zcu, .fromInterned(array_type.child)),
+            else => return homogeneousAggregateBaseType(zcu, ty.toIntern()),
+        }
+        return common_fdt;
+    }
+    /// What one to four floats or vectors are that AAPCS64 sees in `ty`, and `param` without `unions` does not.
+    fn floatsOfUnion(zcu: *Zcu, ty: ZigType) ?FundamentalDataType {
+        const size = ty.abiSize(zcu);
+        if (size > 16 * 4 or homogeneousAggregateBaseType(zcu, ty.toIntern()) != null) return null;
+        const fdt = unionBaseType(zcu, ty) orelse return null;
+        return if (size % fdt.size() == 0 and size / fdt.size() <= 4) fdt else null;
+    }
+    /// Whether C has a value of type `ty`, or `back` a result, elsewhere than `param` and `ret` say.
+    pub fn differs(zcu: *Zcu, ty: ZigType, back: bool) bool {
+        if (!ty.hasRuntimeBits(zcu)) return false;
+        switch (ty.zigTypeTag(zcu)) {
+            .@"struct", .@"union" => return floatsOfUnion(zcu, ty) != null,
+            .vector => {
+                const size = ty.abiSize(zcu);
+                // Each bit has a place of its own, or a wider lane.
+                if (ty.childType(zcu).zigTypeTag(zcu) == .bool) return size <= 16 and (back or size > 4);
+                return back and size < 8;
+            },
+            else => return false,
+        }
+    }
+    /// Whether that is so for any argument or the result of a function of C.
+    pub fn anyDiffers(zcu: *Zcu, func_info: *const InternPool.Key.FuncType) bool {
+        switch (func_info.cc) {
+            .auto, .naked => return false,
+            else => {},
+        }
+        if (differs(zcu, .fromInterned(func_info.return_type), true)) return true;
+        for (func_info.param_types.get(&zcu.intern_pool)) |param_type| if (differs(zcu, .fromInterned(param_type), false)) return true;
+        return false;
     }
 
     const Spec = struct {

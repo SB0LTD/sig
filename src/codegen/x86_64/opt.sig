@@ -611,7 +611,7 @@ const Sink = struct {
                     .nav => |x| .{ .nav = x },
                     .uav => |x| .{ .uav = x },
                     .lazy => |x| .{ .lazy_sym = .{ .kind = .const_data, .ty = x } },
-                    .name, .tls, .lazy_code, .breakpoint, .assembly, .cas16, .count, .guard, .pause, .prefetch => return error.Unsupported,
+                    .name, .tls, .lazy_code, .breakpoint, .assembly, .cas16, .count, .guard, .pause, .prefetch, .vector => return error.Unsupported,
                 },
                 .mod = .{ .rm = .{ .size = .qword } },
             }),
@@ -732,7 +732,7 @@ const Sink = struct {
                             3 => ._t0,
                         }, .prefetch }, at);
                 },
-                .uav, .lazy, .assembly => return error.Unsupported,
+                .uav, .lazy, .assembly, .vector => return error.Unsupported,
             },
             .call_reg => try cg.asmRegister(.{ ._, .call }, r(m.a, .i64)),
             .ret => {

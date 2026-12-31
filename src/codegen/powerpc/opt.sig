@@ -12,6 +12,7 @@ const std = @import("std");
 const elf = std.elf;
 const opt = @import("sig_opt");
 const front = @import("../opt.sig");
+const vector_calls = @import("../vector_calls.sig");
 const debug_lines = @import("../debug_lines.sig");
 const debug_vars = @import("../debug_vars.sig");
 const assembler = @import("../assembler.sig");
@@ -167,6 +168,8 @@ pub const Abi = struct {
         gp: u32 = 0,
         fp: u8 = 0,
         stack: u32 = 0,
+        /// Vector registers that arguments are in.
+        vr: u32 = 0,
     };
     fn word(x: Abi) u32 {
         return if (x.long) 8 else 4;
@@ -181,13 +184,16 @@ pub const Abi = struct {
         var s: State = .{};
         const ret: Type = .fromInterned(info.return_type);
         if (!ret.isNoReturn(zcu) and ret.hasRuntimeBits(zcu)) {
-            if (try x.inMemory(b, ret, c)) {
+            const back = if (c and vector_calls.isVector(b, ret)) try vector_calls.result(b, ret, x.cAbi()) else null;
+            if (back) |r| {
+                out.ret = .{ .value = r };
+            } else if ((c and vector_calls.isVector(b, ret)) or try x.inMemory(b, ret, c)) {
                 out.ret = .{ .memory = .{ .in = ir.Loc.gp(a0), .out = if (c) ir.Loc.gp(a0) else none } };
                 s.gp = 1;
             } else {
                 var r: State = .{};
                 out.ret = .{ .value = try x.place(b, ret, &r, c, true) };
-                if (out.ret.value.pieces.n > 2) return no("a function of the C convention that returns more than two floats");
+                if (out.ret.value.pieces.n > ir.Call.max_results) return no("a function of the C convention that returns more than eight floats");
             }
         }
         const types = info.param_types.get(&zcu.intern_pool);
@@ -243,8 +249,24 @@ pub const Abi = struct {
     fn place(x: Abi, b: *front.Build, ty: Type, s: *State, c: bool, named: bool) Error!front.Passed {
         if (!c) return x.own(b, ty, s);
         const zcu = b.cg.pt.zcu;
-        if (ty.zigTypeTag(zcu) == .vector) return no("a vector in a function of the C convention");
+        if (ty.zigTypeTag(zcu) == .vector) {
+            var t = vector_calls.start(b, x.cAbi(), false);
+            t.gp = s.gp;
+            t.sse = s.fp;
+            t.vr = s.vr;
+            t.stack = s.stack;
+            const v = try vector_calls.argument(b, ty, &t, named);
+            s.gp = t.gp;
+            s.fp = @intCast(t.sse);
+            s.vr = t.vr;
+            s.stack = t.stack;
+            return v;
+        }
         return if (x.long) x.elfv2(b, ty, s, named) else x.sysv(b, ty, s);
+    }
+
+    fn cAbi(x: Abi) vector_calls.cabi.Abi {
+        return if (!x.long) .ppc32 else if (x.elfv1) .elfv1 else .elfv2;
     }
 
     /// The compiler's own convention.
@@ -972,7 +994,7 @@ fn dataOf(sym: front.Sym) ?Mir.Target {
         .uav => |x| .{ .uav = x },
         .lazy => |x| .{ .lazy = .{ .kind = .const_data, .ty = x } },
         .lazy_code => |x| .{ .lazy = .{ .kind = .code, .ty = x } },
-        .name, .breakpoint, .assembly, .cas16, .count, .guard, .pause, .prefetch => null,
+        .name, .breakpoint, .assembly, .cas16, .count, .guard, .pause, .prefetch, .vector => null,
     };
 }
 
@@ -1050,6 +1072,7 @@ fn finish(cx: *const front.Ctx, func: *const ir.Func, p: *ppc.Code, syms: []cons
                 @memcpy(o.bytes[r.at..][0..text.len], text);
             },
             .uav, .lazy, .tls, .cas16, .count, .pause, .prefetch => return no("call of data"),
+            .vector => |x| o.word(r.at, x.word()),
         }
     }
 

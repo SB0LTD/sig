@@ -10,6 +10,7 @@ const shell = @import("../shell.sig");
 const elf = std.elf;
 const opt = @import("sig_opt");
 const front = @import("../opt.sig");
+const vector_calls = @import("../vector_calls.sig");
 const debug_lines = @import("../debug_lines.sig");
 const debug_vars = @import("../debug_vars.sig");
 const assembler = @import("../assembler.sig");
@@ -155,7 +156,7 @@ pub const Abi = struct {
         if (back) {
             if (x.float and ret.isRuntimeFloat() and ret.floatBits(b.cg.target) == 80) {
                 out.fp0 = true;
-            } else if (try x.result(b, ret, call_)) |r| {
+            } else if (if (vector_calls.isVector(b, ret)) try vector_calls.result(b, ret, .m68k) else try x.result(b, ret, call_)) |r| {
                 out.ret = .{ .value = r };
             } else out.ret = .{ .memory = .{ .in = target_loc, .out = ir.Loc.gp(a0) } };
         }
@@ -167,6 +168,13 @@ pub const Abi = struct {
             try check(b, ty);
             const size = b.tySize(ty);
             if (size > 1 << 20) return no("a large argument");
+            if (vector_calls.isVector(b, ty)) {
+                var t = vector_calls.start(b, .m68k, false);
+                t.stack = at;
+                out.args[k] = try vector_calls.argument(b, ty, &t, k < named.len);
+                at = t.stack;
+                continue;
+            }
             out.args[k] = .{};
             const ps = &out.args[k].?.pieces;
             if (size < 4 and scalar(b, ty)) {
@@ -280,7 +288,6 @@ pub const Abi = struct {
     fn check(b: *front.Build, ty: Type) Error!void {
         const zcu = b.cg.pt.zcu;
         switch (ty.zigTypeTag(zcu)) {
-            .vector => return no("a vector in a function of the C convention"),
             // Without the 68881 C has no type for it. The compiler's library is only called by code
             // that has them as Sig does.
             .float => if (ty.floatBits(b.cg.target) == 80 and !hasFloat(b.cg.target) and !b.of_library and !zcu.comp.skip_linker_dependencies)
@@ -733,7 +740,7 @@ fn dataOf(sym: front.Sym) ?Mir.Target {
         .uav => |x| .{ .uav = x },
         .lazy => |x| .{ .lazy = .{ .kind = .const_data, .ty = x } },
         .lazy_code => |x| .{ .lazy = .{ .kind = .code, .ty = x } },
-        .name, .breakpoint, .assembly, .cas16, .count, .guard, .pause, .prefetch => null,
+        .name, .breakpoint, .assembly, .cas16, .count, .guard, .pause, .prefetch, .vector => null,
     };
 }
 

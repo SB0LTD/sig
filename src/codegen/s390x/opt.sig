@@ -6,6 +6,7 @@ const std = @import("std");
 const elf = std.elf;
 const opt = @import("sig_opt");
 const front = @import("../opt.sig");
+const vector_calls = @import("../vector_calls.sig");
 const debug_lines = @import("../debug_lines.sig");
 const debug_vars = @import("../debug_vars.sig");
 const assembler = @import("../assembler.sig");
@@ -116,6 +117,10 @@ pub const Abi = struct {
         gp: u8 = 0,
         fp: u8 = 0,
         stack: u32 = 0,
+        /// Vector registers that arguments are in.
+        vr: u32 = 0,
+        /// The arguments have a name in the function's type.
+        named: bool = true,
         /// r6 belongs to the caller: a function that jumps to another at its end cannot fill it.
         most: u8,
 
@@ -145,7 +150,9 @@ pub const Abi = struct {
         var s: State = .{ .most = if (c) 5 else 4 };
         const ret: Type = .fromInterned(info.return_type);
         if (!ret.isNoReturn(zcu) and ret.hasRuntimeBits(zcu)) {
-            if (if (c) inMemory(b, ret) else b.tySize(ret) > 16) {
+            if (c and vector_calls.isVector(b, ret)) {
+                out.ret = if (try vector_calls.result(b, ret, .s390x)) |r| .{ .value = r } else .{ .memory = .{ .in = s.general() } };
+            } else if (if (c) inMemory(b, ret) else b.tySize(ret) > 16) {
                 out.ret = .{ .memory = .{ .in = s.general() } };
             } else {
                 var r: State = .{ .most = 2 };
@@ -164,6 +171,7 @@ pub const Abi = struct {
             .sse = if (x.float) .{ .regs = &.{ 0, 2, 4, 6 }, .used = s.fp } else .{},
             .home = .prologue,
         };
+        s.named = false;
         for (more, out.args[types.len..][0..more.len]) |ty, *o| {
             if (ty.hasRuntimeBits(zcu)) o.* = try place(b, ty, &s, c);
         }
@@ -188,7 +196,19 @@ pub const Abi = struct {
         const zcu = b.cg.pt.zcu;
         const size = b.tySize(ty);
         if (c) {
-            if (ty.zigTypeTag(zcu) == .vector) return no("a vector in a function of the C convention");
+            if (ty.zigTypeTag(zcu) == .vector) {
+                var t = vector_calls.start(b, .s390x, false);
+                t.gp = s.gp;
+                t.sse = s.fp;
+                t.vr = s.vr;
+                t.stack = s.stack;
+                const v = try vector_calls.argument(b, ty, &t, s.named);
+                s.gp = @intCast(t.gp);
+                s.fp = @intCast(t.sse);
+                s.vr = t.vr;
+                s.stack = t.stack;
+                return v;
+            }
             if (b.cg.can.float) if (floatOf(b, ty)) |bits| {
                 if (bits <= 64) {
                     // An f16 is in the upper half of an f32: `Build.boxed`.
@@ -361,6 +381,7 @@ const Job = struct {
                     var buf: [20]u8 = undefined;
                     m.* = @intCast((stack_protector.code(cx.target, &buf) orelse return no("a guard value")).len);
                 },
+                .vector => m.* = 6,
                 .assembly => |a| {
                     t.* = try assemble(cx, a, syms);
                     m.* = std.math.cast(u16, t.*.?.bytes.len) orelse return no("long inline assembly");
@@ -680,7 +701,7 @@ fn dataOf(sym: front.Sym) ?Mir.Target {
         .uav => |x| .{ .uav = x },
         .lazy => |x| .{ .lazy = .{ .kind = .const_data, .ty = x } },
         .lazy_code => |x| .{ .lazy = .{ .kind = .code, .ty = x } },
-        .name, .breakpoint, .assembly, .cas16, .count, .guard, .pause, .prefetch => null,
+        .name, .breakpoint, .assembly, .cas16, .count, .guard, .pause, .prefetch, .vector => null,
     };
 }
 
@@ -743,6 +764,7 @@ fn finish(cx: *const front.Ctx, func: *const ir.Func, p: *z.Code, syms: []const 
                 @memcpy(o.bytes[r.at..][0..text.len], text);
             },
             .uav, .lazy, .tls, .cas16, .count, .pause, .prefetch => return no("call of data"),
+            .vector => |x| @memcpy(o.bytes[r.at..][0..6], &(x.code(cx.target) orelse return no("a vector register"))),
         }
     }
 

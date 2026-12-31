@@ -9,6 +9,7 @@ const std = @import("std");
 const shell = @import("../shell.sig");
 const opt = @import("sig_opt");
 const front = @import("../opt.sig");
+const vector_calls = @import("../vector_calls.sig");
 const debug_lines = @import("../debug_lines.sig");
 const debug_vars = @import("../debug_vars.sig");
 const target_util = @import("../../target.sig");
@@ -359,7 +360,8 @@ pub const Abi = struct {
         // called. So do functions with variable arguments.
         const hard = info.cc == .arm_aapcs_vfp and x.fpu != .none and !info.is_var_args;
         var p: Places = .{};
-        if (ret.hasRuntimeBits(zcu)) if (try cBack(b, ret, hard)) |r| {
+        const abi: vector_calls.cabi.Abi = if (hard) .aapcs_vfp else .aapcs;
+        if (ret.hasRuntimeBits(zcu)) if (if (vector_calls.isVector(b, ret)) try vector_calls.result(b, ret, abi) else try cBack(b, ret, hard)) |r| {
             out.ret = .{ .value = r };
         } else {
             out.ret = .{ .memory = .{ .in = Loc.gp(0) } };
@@ -369,10 +371,20 @@ pub const Abi = struct {
             if (k == named.len and info.is_var_args) out.va = va(&p);
             const ty: Type = if (k < named.len) .fromInterned(named[k]) else more[k - named.len];
             if (!ty.hasRuntimeBits(zcu)) continue;
+            if (vector_calls.isVector(b, ty)) {
+                var t = vector_calls.start(b, abi, false);
+                t.gp = p.n;
+                t.free = p.s;
+                t.stack = p.at;
+                out.args[k] = try vector_calls.argument(b, ty, &t, k < named.len);
+                p.n = t.gp;
+                p.s = t.free;
+                p.at = t.stack;
+                continue;
+            }
             out.args[k] = .{ .extend = true };
             const ps = &out.args[k].?.pieces;
             const kind = ty.zigTypeTag(zcu);
-            if (kind == .vector) return no("a vector in a C call");
             if (hard and kind == .float and ty.floatBits(b.cg.target) == 16) {
                 if (p.some(1, 1)) |s| try ps.add(sreg(s), 0, .f32) else ps.* = try p.onStack(b, ty);
                 continue;
@@ -407,7 +419,6 @@ pub const Abi = struct {
         const size = b.tySize(ty);
         var r: front.Passed = .{ .extend = true };
         const kind = ty.zigTypeTag(zcu);
-        if (kind == .vector) return no("a vector as the result of a C function");
         if (hard) {
             if (kind == .float and ty.floatBits(b.cg.target) == 16) {
                 try r.pieces.add(sreg(0), 0, .f32);
@@ -1268,7 +1279,7 @@ fn targetOf(gpa: Allocator, x: front.Sym) Error!Mir.Target {
         .name => |name| .{ .name = try gpa.dupe(u8, name) },
         .lazy => |ty| .{ .lazy = .{ .kind = .const_data, .ty = ty } },
         .lazy_code => |ty| .{ .lazy = .{ .kind = .code, .ty = ty } },
-        .breakpoint, .assembly, .cas16, .count, .guard, .pause, .prefetch => no("the address of an instruction"),
+        .breakpoint, .assembly, .cas16, .count, .guard, .pause, .prefetch, .vector => no("the address of an instruction"),
     };
 }
 

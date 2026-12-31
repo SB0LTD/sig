@@ -5,6 +5,8 @@
 const std = @import("std");
 const opt = @import("sig_opt");
 const front = @import("../opt.sig");
+const vector_calls = @import("../vector_calls.sig");
+const cfront = @import("../../cfront/cfront.sig");
 const Air = @import("../../Air.sig");
 const Zcu = @import("../../Zcu.sig");
 const InternPool = @import("../../InternPool.sig");
@@ -59,7 +61,8 @@ pub fn generate(pt: Zcu.PerThread, func_index: InternPool.Index, air: *const Air
     const zcu = pt.zcu;
     const func = zcu.funcInfo(func_index);
     const mod = zcu.navFileScope(func.owner_nav).mod.?;
-    if (!mod.resolved_target.result.cpu.arch.isAarch64() or !front.wants(pt, mod, &func, air)) return null;
+    if (!mod.resolved_target.result.cpu.arch.isAarch64()) return null;
+    if (!front.wants(pt, mod, &func, air) and !(mod.patchable_function_entry == 0 and onlyHere(zcu, func.ty, air))) return null;
     var liveness: Air.Liveness = try .analyze(zcu, air.*, &zcu.intern_pool);
     defer liveness.deinit(zcu.gpa);
     var abi: Abi = .{ .isel = .forTypes(pt, air, func.owner_nav, &mod.resolved_target.result) };
@@ -71,6 +74,29 @@ pub fn generate(pt: Zcu.PerThread, func_index: InternPool.Index, air: *const Air
     } else if (mixed(&cx)) cx.registers = &registers;
     var out: ?Mir = null;
     return if (try front.drive(&cx, &func, Job{ .cx = &cx, .func = &func, .out = &out })) out.? else null;
+}
+
+/// Whether the function, or one it calls, is one of C whose arguments or result only this file has where C has
+/// them: `Select.CallAbiIterator.differs`. It comes here in every mode.
+pub fn onlyHere(zcu: *Zcu, func_ty: InternPool.Index, air: *const Air) bool {
+    const ip = &zcu.intern_pool;
+    const C = Select.CallAbiIterator;
+    const own = ip.indexToKey(func_ty).func_type;
+    if (C.anyDiffers(zcu, &own)) return true;
+    for (air.instructions.items(.tag), 0..) |tag, i| switch (tag) {
+        .call, .call_always_tail, .call_never_tail, .call_never_inline => {
+            const x = air.unwrapCall(@fromBackingInt(@intCast(i)));
+            const info = switch (ip.indexToKey(air.typeOf(x.callee, ip).toIntern())) {
+                .func_type => |t| t,
+                .ptr_type => |t| ip.indexToKey(t.child).func_type,
+                else => continue,
+            };
+            if (C.anyDiffers(zcu, &info)) return true;
+            if (info.is_var_args) for (x.args[info.param_types.len..]) |arg| if (C.differs(zcu, air.typeOf(arg, ip), false)) return true;
+        },
+        else => {},
+    };
+    return false;
 }
 
 /// For `front.Inliner`: a function that is not being generated yet.
@@ -264,10 +290,16 @@ pub const Abi = struct {
         const zcu = b.cg.pt.zcu;
         const isel = &x.isel;
         isel.values.clearRetainingCapacity();
+        const c = info.cc != .auto and info.cc != .naked;
         var it: Select.CallAbiIterator = .init;
+        it.unions = c;
         if (info.is_var_args and b.cg.target.os.tag == .windows) it.windows_var_args = .caller;
         for (info.param_types.get(&zcu.intern_pool), out.args[0..info.param_types.len]) |t, *o| {
             const ty: Type = .fromInterned(t);
+            if (c and vector_calls.isVector(b, ty) and Select.CallAbiIterator.differs(zcu, ty, false)) {
+                o.* = try vector(&it, b, ty, info.is_var_args, true);
+                continue;
+            }
             o.* = try place(isel, b, ty, (param(&it, isel, ty, false) catch |e| return failed(e)) orelse continue);
         }
         // Where the callee looks for them depends on the system.
@@ -281,18 +313,40 @@ pub const Abi = struct {
             if (!apart and !isel.only_general) out.va.?.sse = .{ .regs = all, .used = @intCast(@backingInt(it.nsrn) - @backingInt(Select.CallAbiIterator.nsrn_start)) };
         }
         for (more, out.args[info.param_types.len..][0..more.len]) |ty, *o| {
+            if (c and vector_calls.isVector(b, ty) and Select.CallAbiIterator.differs(zcu, ty, false)) {
+                o.* = try vector(&it, b, ty, true, false);
+                continue;
+            }
             const vi = (if (apart) it.nonSysvVarArg(isel, ty) else it.param(isel, ty)) catch |e| return failed(e);
             o.* = try place(isel, b, ty, vi orelse continue);
         }
         out.stack = std.mem.alignForward(u32, it.nsaa, 16);
         out.stack_align = 16;
         var ret_it: Select.CallAbiIterator = .init;
+        ret_it.unions = c;
         const ty: Type = .fromInterned(info.return_type);
+        if (c and ty.zigTypeTag(zcu) == .vector and Select.CallAbiIterator.differs(zcu, ty, true)) {
+            out.ret = if (try vector_calls.result(b, ty, cfront.abiOf(b.cg.target))) |r| .{ .value = r } else .{ .memory = .{ .in = ir.Loc.gp(8) } };
+            return;
+        }
         const r = (param(&ret_it, isel, ty, true) catch |e| return failed(e)) orelse return;
         out.ret = switch (r.parent(isel)) {
             .address => |a| .{ .memory = .{ .in = ir.Loc.gp(number(a.hint(isel).?)) } },
             else => .{ .value = try place(isel, b, ty, r) },
         };
+    }
+    /// One of the vectors that `Select` does not know.
+    fn vector(it: *Select.CallAbiIterator, b: *front.Build, ty: Type, variadic: bool, named: bool) Error!front.Passed {
+        const C = Select.CallAbiIterator;
+        var s = vector_calls.start(b, cfront.abiOf(b.cg.target), variadic);
+        s.gp = @backingInt(it.ngrn) - @backingInt(C.ngrn_start);
+        s.sse = @backingInt(it.nsrn) - @backingInt(C.nsrn_start);
+        s.stack = it.nsaa;
+        const r = try vector_calls.argument(b, ty, &s, named);
+        it.ngrn = @fromBackingInt(@intCast(@backingInt(C.ngrn_start) + s.gp));
+        it.nsrn = @fromBackingInt(@intCast(@backingInt(C.nsrn_start) + s.sse));
+        it.nsaa = @intCast(s.stack);
+        return r;
     }
     fn isAggregate(b: *front.Build, ty: Type) bool {
         const zcu = b.cg.pt.zcu;
@@ -605,7 +659,7 @@ fn finish(cx: *const front.Ctx, f: *const ir.Func, p: *arm64.Words, syms: []cons
                     names.appendAssumeCapacity(name.ptr);
                     try globals.append(gpa, .{ .name = name.ptr, .reloc = reloc });
                 },
-                .uav, .lazy, .tls, .breakpoint, .assembly, .cas16, .count, .guard, .pause, .prefetch => return no("call of data"),
+                .uav, .lazy, .tls, .breakpoint, .assembly, .cas16, .count, .guard, .pause, .prefetch, .vector => return no("call of data"),
             }
             continue;
         }
@@ -644,7 +698,7 @@ fn finish(cx: *const front.Ctx, f: *const ir.Func, p: *arm64.Words, syms: []cons
                 .nav, .tls => |x| try navs.append(gpa, .{ .nav = x, .reloc = reloc }),
                 .uav => |x| try uavs.append(gpa, .{ .uav = x, .reloc = reloc }),
                 .lazy => |x| try lazies.append(gpa, .{ .symbol = .{ .kind = .const_data, .ty = x }, .reloc = reloc }),
-                .lazy_code, .name, .breakpoint, .assembly, .cas16, .count, .guard, .pause, .prefetch => return no("address of a library function"),
+                .lazy_code, .name, .breakpoint, .assembly, .cas16, .count, .guard, .pause, .prefetch, .vector => return no("address of a library function"),
             }
         }
     }

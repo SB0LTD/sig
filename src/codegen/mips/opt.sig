@@ -11,6 +11,7 @@ const shell = @import("../shell.sig");
 const elf = std.elf;
 const opt = @import("sig_opt");
 const front = @import("../opt.sig");
+const vector_calls = @import("../vector_calls.sig");
 const debug_lines = @import("../debug_lines.sig");
 const debug_vars = @import("../debug_vars.sig");
 const assembler = @import("../assembler.sig");
@@ -186,10 +187,10 @@ pub const Abi = struct {
             out.stack = std.mem.alignForward(u32, s.stack, x.stackAlign());
             return;
         }
-        if (back and ret.zigTypeTag(zcu) == .vector) return no("a vector in a function of the C convention");
+        const abi: vector_calls.cabi.Abi = if (x.wide) .n64 else .o32;
         var s: C = .{ .hard = x.float };
         if (back) {
-            if (try x.result(b, ret)) |r| {
+            if (if (vector_calls.isVector(b, ret)) try vector_calls.result(b, ret, abi) else try x.result(b, ret)) |r| {
                 out.ret = .{ .value = r };
             } else {
                 out.ret = .{ .memory = .{ .in = general(0), .out = ir.Loc.gp(v0) } };
@@ -204,7 +205,15 @@ pub const Abi = struct {
             if (k == named.len and info.is_var_args) out.va = x.varArgs(s.at);
             const ty: Type = if (k < named.len) .fromInterned(named[k]) else more[k - named.len];
             if (!ty.hasRuntimeBits(zcu)) continue;
-            if (ty.zigTypeTag(zcu) == .vector) return no("a vector in a function of the C convention");
+            if (ty.zigTypeTag(zcu) == .vector) {
+                var t = vector_calls.start(b, abi, info.is_var_args);
+                t.gp = s.at / x.word();
+                t.sse = s.nf;
+                out.args[k] = try vector_calls.argument(b, ty, &t, k < named.len);
+                s.at = t.gp * x.word();
+                if (!x.wide) s.nf = t.sse;
+                continue;
+            }
             out.args[k] = if (x.wide) try x.n64(b, ty, &s, k < named.len) else try x.o32(b, ty, &s);
         }
         if (more.len == 0 and info.is_var_args) out.va = x.varArgs(s.at);
@@ -1012,7 +1021,7 @@ fn dataOf(sym: front.Sym) ?Mir.Target {
         .uav => |x| .{ .uav = x },
         .lazy => |x| .{ .lazy = .{ .kind = .const_data, .ty = x } },
         .lazy_code => |x| .{ .lazy = .{ .kind = .code, .ty = x } },
-        .name, .breakpoint, .assembly, .cas16, .count, .guard, .pause, .prefetch => null,
+        .name, .breakpoint, .assembly, .cas16, .count, .guard, .pause, .prefetch, .vector => null,
     };
 }
 
@@ -1086,7 +1095,7 @@ fn finish(cx: *const front.Ctx, self: InternPool.Nav.Index, func: *const ir.Func
                     .self => .{ .nav = self },
                 }, x.off + @as(i64, if (x.target == .self) r.at else 0));
             },
-            .uav, .lazy, .tls, .cas16, .count, .guard, .pause, .prefetch => return no("call of data"),
+            .uav, .lazy, .tls, .cas16, .count, .guard, .pause, .prefetch, .vector => return no("call of data"),
         }
     }
 
