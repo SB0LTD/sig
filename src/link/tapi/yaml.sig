@@ -75,7 +75,7 @@ pub const Value = union(enum) {
                 const first = list[0];
                 if (first.isCompound()) {
                     for (list, 0..) |elem, i| {
-                        try writer.writeByteNTimes(' ', args.indentation);
+                        try writer.splatByteAll(' ', args.indentation);
                         try writer.writeAll("- ");
                         try elem.stringify(writer, .{
                             .indentation = args.indentation + 2,
@@ -108,7 +108,7 @@ pub const Value = union(enum) {
                     const value = entry.value_ptr.*;
 
                     if (!args.should_inline_first_key or i != 0) {
-                        try writer.writeByteNTimes(' ', args.indentation);
+                        try writer.splatByteAll(' ', args.indentation);
                     }
                     try writer.print("{s}: ", .{key});
 
@@ -214,8 +214,8 @@ pub const Value = union(enum) {
             .float => return Value{ .float = math.lossyCast(f64, input) },
 
             .@"struct" => |info| if (info.is_tuple) {
-                var list: std.ArrayList(Value) = try .initCapacity(arena);
-                defer list.deinit();
+                var list: std.ArrayList(Value) = try .initCapacity(arena, info.field_names.len);
+                defer list.deinit(arena);
 
                 inline for (info.field_names) |field_name| {
                     if (try encode(arena, @field(input, field_name))) |value| {
@@ -225,9 +225,9 @@ pub const Value = union(enum) {
 
                 return Value{ .list = try list.toOwnedSlice(arena) };
             } else {
-                var map = Map.init(arena);
-                errdefer map.deinit();
-                try map.ensureTotalCapacity(info.field_names.len);
+                var map: Map = .empty;
+                errdefer map.deinit(arena);
+                try map.ensureTotalCapacity(arena, info.field_names.len);
 
                 inline for (info.field_names) |field_name| {
                     if (try encode(arena, @field(input, field_name))) |value| {
@@ -264,7 +264,7 @@ pub const Value = union(enum) {
                         return Value{ .string = try arena.dupe(u8, input) };
                     }
 
-                    var list: std.ArrayList(Value) = .initCapacity(input.len);
+                    var list: std.ArrayList(Value) = try .initCapacity(arena, input.len);
                     defer list.deinit(arena);
 
                     for (input) |elem| {

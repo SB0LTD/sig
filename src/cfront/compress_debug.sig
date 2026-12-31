@@ -138,7 +138,7 @@ test elf {
     const line = "    .long .Lentry, 1, 2, 3, 4, 5, 6, 7\n";
     const source = "    .text\nf:  ret\n    .section .debug_info,\"\",%progbits\n.Lentry:\n" ++ line ** 40 ++ "    .section .debug_str,\"\",%progbits\n    .byte 1\n";
     for ([_]sig_asm.Target{ .{ .arch = .aarch64, .format = .elf }, .{ .arch = .x86, .format = .elf }, .{ .arch = .s390x, .format = .elf } }) |target| {
-        const text = if (target.arch != .s390x) source else "    .text\nf:  br %r14\n" ++ source[std.mem.find(u8, source, "    .section").?..];
+        const text = if (target.arch != .s390x) source else "    .text\nf:  br %r14\n" ++ source[comptime std.mem.find(u8, source, "    .section").?..];
         const mem = try gpa.alignedAlloc(u8, .@"16", 1 << 20);
         defer gpa.free(mem);
         const buffer = try gpa.alloc(u8, 1 << 16);
