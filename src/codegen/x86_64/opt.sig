@@ -5,6 +5,7 @@
 const std = @import("std");
 const opt = @import("sig_opt");
 const front = @import("../opt.sig");
+const general_only = @import("../general_only.sig");
 const Air = @import("../../Air.sig");
 const Zcu = @import("../../Zcu.sig");
 const InternPool = @import("../../InternPool.sig");
@@ -38,7 +39,15 @@ fn context(cg: *CodeGen, call_info: *const CodeGen.CallMCValues) front.Ctx {
         .target = cg.target,
         .fn_type = cg.fn_type,
         .follows = cg.mod.optimize_mode != .debug,
-        .can = .{
+        .can = if (general_only.needed(cg.target)) .{
+            .vec = false,
+            .float = false,
+            .double = false,
+            .sqrt = false,
+            .clz = cg.hasFeature(.lzcnt),
+            .ctz = cg.hasFeature(.bmi),
+            .popcnt = cg.hasFeature(.popcnt),
+        } else .{
             .wide = cg.hasFeature(.avx2),
             .mul32 = cg.hasFeature(.sse4_1),
             .small = cg.hasFeature(.avx2),
@@ -134,7 +143,7 @@ pub const Abi = struct {
                 .stack = 16,
                 .named = std.mem.alignForward(u32, @intCast(ci.stack_byte_count), 8),
                 .gp = .{ .regs = &.{ 7, 6, 2, 1, 8, 9 }, .used = @intCast(ci.gp_count) },
-                .sse = .{ .regs = &.{ 0, 1, 2, 3, 4, 5, 6, 7 }, .used = @intCast(ci.fp_count) },
+                .sse = if (general_only.needed(b.cg.target)) .{} else .{ .regs = &.{ 0, 1, 2, 3, 4, 5, 6, 7 }, .used = @intCast(ci.fp_count) },
             },
             // Every argument has one register or one place on the stack, which begins with places
             // for the registers.
@@ -265,7 +274,13 @@ fn write(cg: *CodeGen, cx: *const front.Ctx, func: *const InternPool.Key.Func, c
     const cc = b.cc;
     if (cg.pt.zcu.inliner) |*in| try in.run(&b, func.owner_nav, &s);
     const branches = cg.mod.branches();
-    try opt.optimize(&f, &s, .{
+    const general = general_only.needed(cg.target);
+    try opt.optimize(&f, &s, if (general) .{
+        .tables = !branches.landing,
+        .unaligned = true,
+        .widen = true,
+        .off = front.passesOff(cg.pt.zcu.comp),
+    } else .{
         .bytes = if (cg.mod.optimize_mode == .small) 0 else if (cg.hasFeature(.avx2)) 32 else 16,
         .mul32 = cg.hasFeature(.sse4_1),
         .small = cg.hasFeature(.avx2),
@@ -283,7 +298,7 @@ fn write(cg: *CodeGen, cx: *const front.Ctx, func: *const InternPool.Key.Func, c
     for (abi.getCalleePreservedRegs(cc)) |r| if (r.isClass(.general_purpose) and r.enc() != opt.regalloc.rbp) {
         saved |= @as(u32, 1) << @intCast(r.enc());
     };
-    const saved_sse: u32 = if (cc == .x86_64_win) low_sse else 0;
+    const saved_sse: u32 = if (cc == .x86_64_win and !general) low_sse else 0;
     const avx = cg.hasFeature(.avx);
     const conf: emit.Config = .{
         .regs = .{ .saved_gp = saved, .saved_sse = saved_sse, .bmi2 = cg.hasFeature(.bmi2), .avx = avx },
@@ -301,6 +316,8 @@ fn write(cg: *CodeGen, cx: *const front.Ctx, func: *const InternPool.Key.Func, c
         .call_align = b.callAlign(),
         .landing = branches.landing,
     };
+    front.why = "a value in a vector register";
+    if (general and opt.softfloat.hasFloats(&f)) return error.Unsupported;
     front.why = "selection";
     try opt.select.run(&f, &s, conf.feat);
     front.why = "registers";
