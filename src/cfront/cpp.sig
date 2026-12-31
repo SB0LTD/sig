@@ -673,6 +673,11 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
             .unwind_tables = c.o.unwind_tables,
             .ubsan = o.ubsan,
             .tsan = o.tsan,
+            .tls_model = if (o.tls_model) |k| switch (k) {
+                .@"local-exec" => .local_exec,
+                .@"initial-exec" => .initial_exec,
+                .@"local-dynamic", .@"global-dynamic" => .dynamic,
+            } else null,
             .coverage = o.coverage,
             .wrapv = o.wrapv,
             .strict_align = o.strict_align,
@@ -1142,6 +1147,33 @@ test "C++ to text: reports of what is undefined, ThreadSanitizer, coverage" {
         try has(try testText(a, source, triple, &.{ level, "-S", "-fsanitize-coverage=trace-pc-guard,trace-cmp" }), &.{ "__sanitizer_cov_trace_pc_guard_init", "__sancov_guards", "__sanitizer_cov_trace_switch", "__sanitizer_cov_trace_const_cmp4" });
         for ([_][]const u8{ "-fsanitize=undefined,thread", "-fsanitize=fuzzer-no-link", "-fsanitize-coverage=trace-pc-guard,trace-cmp" }) |arg| _ = try testText(a, source, triple, &.{ level, "-c", arg });
     };
+}
+
+test "C++ to text: functions that return twice, variables of a thread" {
+    const source =
+        \\extern "C" int setjmp(long *);
+        \\extern "C" int again(long *) __attribute__((returns_twice));
+        \\void work(int &);
+        \\int caught(long *b) { int n = 1; if (setjmp(b)) return n; n = 2; work(n); return 0; }
+        \\int twice(long *b) { volatile int n = 1; if (again(b)) return n; return 0; }
+        \\__thread int plain;
+        \\__attribute__((tls_model("initial-exec"))) __thread int near;
+        \\int *first() { return &plain; }
+        \\int *second() { return &near; }
+        \\void *pointer() { return __builtin_thread_pointer(); }
+        \\
+    ;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "-O0", "-O2" }) |level| {
+        const text = try testText(a, source, "x86_64-linux-musl", &.{ level, "-S", "-fPIC" });
+        for ([_][]const u8{ "plain@TLSGD", "near@GOTTPOFF", "%fs:0", "setjmp", "again" }) |word| try std.testing.expect(std.mem.find(u8, text, word) != null);
+        try std.testing.expect(std.mem.find(u8, text, "near@TLSGD") == null);
+        const all = try testText(a, source, "x86_64-linux-musl", &.{ level, "-S", "-fPIC", "-ftls-model=initial-exec" });
+        try std.testing.expect(std.mem.find(u8, all, "@TLSGD") == null);
+        for ([_][]const u8{ "aarch64-linux-musl", "riscv64-linux-musl", "loongarch64-linux-musl", "s390x-linux-musl" }) |triple| _ = try testText(a, source, triple, &.{ level, "-c" });
+    }
 }
 
 const test_source =

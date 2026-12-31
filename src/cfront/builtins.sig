@@ -350,6 +350,10 @@ fn own(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Error
         if (bits < 8 or bits > 1 << 20 or !std.math.isPowerOfTwo(bits)) return l.no(node, "this alignment");
         return .{ .v = try l.allocate(n, @intCast(@divExact(bits, 8))) };
     }
+    if (is(name, &.{"thread_pointer"})) {
+        const text = if (l.m.format == .elf) machine.threadPointer(l.m.arch) else null;
+        return .{ .v = (try l.blob(text orelse return l.no(node, "__builtin_thread_pointer on this target"), &.{}, .{ .ret = .{ .{ .ty = l.ptr, .loc = l.reg(0) }, .{} } }))[0] };
+    }
     if (is(name, &.{ "frame_address", "return_address" })) {
         const level = l.intConst(args[0]) orelse return l.no(node, "a level that is not constant");
         if (level < 0 or level > 64) return l.no(node, "this level");

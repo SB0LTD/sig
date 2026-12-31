@@ -294,6 +294,22 @@ pub const Tls = struct {
     stack: u32 = 0,
 };
 
+/// The address the thread's variables are found from (ELF), where the processor has one to tell.
+pub fn threadPointer(arch: Arch) ?[]const u8 {
+    return switch (arch) {
+        .x86_64 => "\tmovq %fs:0, %rax\n",
+        .x86 => "\tmovl %gs:0, %eax\n",
+        .aarch64 => "\tmrs x0, tpidr_el0\n",
+        .riscv64, .riscv32 => "\tmv a0, tp\n",
+        .loongarch64 => "\tmove $a0, $tp\n",
+        .mips, .mipsel, .mips64, .mips64el => "\trdhwr $4, $29\n",
+        .powerpc64, .powerpc64le => "\tmr 3, 13\n",
+        .powerpc => "\tmr 3, 2\n",
+        .s390x => "\tear %r2, %a0\n\tsllg %r2, %r2, 32\n\tear %r2, %a1\n",
+        .sparc, .sparc64 => "\tmov %g7, %o0\n",
+        else => null,
+    };
+}
 /// The address of the thread-local `name` (quoted where needed).
 pub fn threadLocal(m: *Module, name: []const u8, model: Model) Error!Tls {
     const all = clobbers(m.arch, m.abi);
