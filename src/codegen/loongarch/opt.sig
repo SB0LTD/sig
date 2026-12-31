@@ -168,7 +168,8 @@ fn hasFloat(target: *const std.Target) bool {
 /// What no function can be made without, or null.
 fn missing(mod: *const Module) ?[]const u8 {
     const target = &mod.resolved_target.result;
-    if (target.cpu.has(.loongarch, .f) and !target.cpu.has(.loongarch, .d)) return "processors with floats of 32 bits only";
+    // Where none is passed in registers for them the library computes with all.
+    if (target.abi.float() != .soft and target.cpu.has(.loongarch, .f) and !target.cpu.has(.loongarch, .d)) return "processors with floats of 32 bits only";
     if (target.abi.float() == .hard64 and !hasFloat(target)) return "the lp64d convention without floats";
     if (target.abi.float() == .hard32) return "the lp64f convention";
     return switch (mod.code_model) {

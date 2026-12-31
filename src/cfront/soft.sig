@@ -121,7 +121,7 @@ pub fn run(l: anytype) Error!void {
                 .gp_clobber = changed.gp,
                 .sse_clobber = if (m.o.soft) 0 else changed.sse,
                 .pairs = if (m.arch == .riscv32) pairs else null,
-                .single = if (m.o.soft) null else .{ .arg = own, .ret = own },
+                .single = if (m.o.soft) null else .{ .arg = own, .ret = own, .long = m.arch == .riscv64 },
             };
         },
         else => return error.Unsupported,

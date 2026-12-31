@@ -1415,6 +1415,10 @@ test "floats of kernels in general registers" {
         \\void save(void *p) {
         \\#ifdef __aarch64__
         \\  __asm__ volatile("str q0, [%0]" : : "r"(p) : "memory");
+        \\#elif defined __riscv
+        \\  __asm__ volatile("fence" : : "r"(p) : "memory");
+        \\#elif defined __loongarch__
+        \\  __asm__ volatile("dbar 0" : : "r"(p) : "memory");
         \\#else
         \\  __asm__ volatile("movups %%xmm0, (%0)" : : "r"(p) : "memory");
         \\#endif
@@ -1435,6 +1439,41 @@ test "floats of kernels in general registers" {
             _ = try testTextAs(a, language, source, triple, &.{ "-c", level });
         }
     };
+    // How floats are passed, and what the processor computes itself, are two things there. A
+    // soft ABI takes the registers away, but whoever asks for them has them.
+    const Case = struct { system: []const u8, says: []const u8, own: enum { nothing, float, both } };
+    for ([_]Case{
+        .{ .system = "riscv64-freestanding", .says = "__riscv_soft", .own = .nothing },
+        .{ .system = "riscv64-freestanding baseline+f", .says = "__riscv_soft", .own = .float },
+        .{ .system = "riscv64-freestanding baseline+d", .says = "__riscv_soft", .own = .both },
+        .{ .system = "riscv64-freestanding-f32", .says = "__riscv_single", .own = .float },
+        .{ .system = "riscv64-freestanding-f32 baseline+d", .says = "__riscv_single", .own = .both },
+        .{ .system = "riscv32-freestanding", .says = "__riscv_soft", .own = .nothing },
+        .{ .system = "riscv32-freestanding baseline+f", .says = "__riscv_soft", .own = .nothing },
+        .{ .system = "riscv32-freestanding baseline+d", .says = "__riscv_soft", .own = .nothing },
+        .{ .system = "riscv32-freestanding-f32", .says = "__riscv_single", .own = .float },
+        .{ .system = "riscv32-freestanding-f32 baseline+d", .says = "__riscv_single", .own = .float },
+        .{ .system = "loongarch64-freestanding", .says = "__loongarch_soft", .own = .nothing },
+        .{ .system = "loongarch64-freestanding baseline+f", .says = "__loongarch_soft", .own = .float },
+        .{ .system = "loongarch64-freestanding baseline+d", .says = "__loongarch_soft", .own = .both },
+        .{ .system = "loongarch64-freestanding-f32", .says = "__loongarch_single", .own = .float },
+        .{ .system = "loongarch64-freestanding-f32 baseline+d", .says = "__loongarch_single", .own = .both },
+    }) |x| for ([_][]const u8{ "-O0", "-O2" }) |level| for ([_]cfront.Language{ .c, .cpp }) |language| {
+        errdefer std.debug.print("{s} {s} {t}\n", .{ x.system, level, language });
+        const more = "float times(float a, float b) { return a * b; }\nlong long far(float a) { return (long long)a; }\nfloat near(long long a) { return (float)a; }\n" ++
+            "#if defined __riscv_float_abi_soft\n#define KIND \"__riscv_soft\"\n#elif defined __riscv_float_abi_single\n#define KIND \"__riscv_single\"\n" ++
+            "#elif defined __loongarch_soft_float\n#define KIND \"__loongarch_soft\"\n#elif defined __loongarch_single_float\n#define KIND \"__loongarch_single\"\n#endif\n" ++
+            "extern const char *kind;\nconst char *kind = KIND;\n";
+        const text = try testTextAs(a, language, source ++ more, x.system, &.{ "-S", level });
+        try expectParts(text, &.{ "add:", x.says });
+        try std.testing.expectEqual(x.own != .both, std.mem.find(u8, text, "__muldf3") != null);
+        try std.testing.expectEqual(x.own == .nothing, std.mem.find(u8, text, "__mulsf3") != null);
+        _ = try testTextAs(a, language, source ++ more, x.system, &.{ "-c", level });
+    };
+    // Without multiplications either, and those of 64 bits from halves.
+    const product = "long times(long a, long b) { return a * b; } unsigned part(unsigned a, unsigned b) { return a / b % 10; } long long far(long long a, long long b) { return a * b; }\n";
+    try expectParts(try testTextAs(a, .c, product, "riscv32-freestanding rv32i", &.{ "-S", "-O2" }), &.{ "__mulsi3", "__udivsi3", "__muldi3" });
+    try expectParts(try testTextAs(a, .c, product, "riscv64-freestanding rv64i", &.{ "-S", "-O2" }), &.{ "__muldi3", "__udivsi3" });
 }
 
 test "C for other systems and processors" {
@@ -1590,8 +1629,10 @@ fn testSaidAs(arena: Allocator, language: cfront.Language, source: []const u8, t
     var env: std.process.Environ.Map = .init(std.testing.allocator);
     defer env.deinit();
     var diags: std.sig.system.ResolveTargetDiagnostics = .none;
-    // AVR has no usual one.
-    const query: std.Target.Query = try .parse(.{ .arch_os_abi = triple, .cpu_features = if (starts(u8, triple, "avr-")) "atmega328p" else null });
+    // A processor may stand behind it. AVR has no usual one.
+    var words = std.mem.splitScalar(u8, triple, ' ');
+    const system = words.first();
+    const query: std.Target.Query = try .parse(.{ .arch_os_abi = system, .cpu_features = words.next() orelse if (starts(u8, triple, "avr-")) "atmega328p" else null });
     var target = try std.sig.system.resolveTargetQuery(io, arena, query, &diags);
     if (std.mem.find(u8, source, "wasm_simd128.h") != null) for ([_]std.Target.wasm.Feature{ .simd128, .relaxed_simd }) |f| target.cpu.features.addFeature(@backingInt(f));
     // As processors with ARMv8 have it.
