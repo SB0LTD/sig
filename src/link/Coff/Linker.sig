@@ -260,6 +260,17 @@ pub const Options = struct {
     kill_at: bool = false,
     /// MinGW: data of a dynamic library can be used without a declaration.
     auto_import: bool = true,
+    /// 32-bit MinGW: `_f` is good enough for `_f@4`, and the other way round.
+    stdcall_fixup: bool = true,
+    /// MinGW: data of a dynamic library can be used where only code of the runtime can fill in its
+    /// address.
+    pseudo_relocs: bool = true,
+    /// Archives whose symbols `export_all` leaves out, without `.a` or `.lib`, or `ALL`.
+    excluded_libs: []const []const u8 = &.{},
+    /// Libraries to look for, as if an object asked for them.
+    default_libs: []const []const u8 = &.{},
+    /// Pairs: a key, and a value that has to be the same in all objects that have the key.
+    mismatch_values: []const [2][]const u8 = &.{},
     /// Libraries that no object can ask for.
     disallowed_libs: []const []const u8 = &.{},
     delay_load: []const []const u8 = &.{},
@@ -309,6 +320,8 @@ pub const Manifest = struct {
     execution_level: ?[]const u8 = "level='asInvoker' uiAccess='false'",
     /// The text of a manifest that ours becomes a part of.
     input: ?[]const u8 = null,
+    /// Attributes of assemblies that the image needs, in addition to what objects say.
+    dependencies: []const []const u8 = &.{},
 };
 
 const default_dos_stub: [64]u8 = stub: {
@@ -571,6 +584,9 @@ pub fn init(arena: Allocator, options: Options) Error!Linker {
     for (options.delay_load) |name| try l.delay_dlls.put(arena, try lowerDll(arena, name), {});
     for (options.section_flags) |section| try l.section_flags.put(arena, section.name, section.flags);
     for (options.excluded_symbols) |name| try l.excluded_symbols.put(arena, name, {});
+    for (options.default_libs) |name| try l.default_libs.put(arena, try libraryName(arena, name), {});
+    for (options.mismatch_values) |pair| try l.mismatch_values.put(arena, pair[0], pair[1]);
+    for (options.manifest.dependencies) |text| try l.manifest_dependencies.put(arena, text, {});
     for (options.disallowed_libs) |name| try l.no_default_libs.put(arena, try libraryName(arena, name), {});
     for (options.wrap) |name| {
         const plain = try l.mangled(name);
@@ -1303,17 +1319,7 @@ fn addDirective(l: *Linker, name: Object, directive: directives.Directive) !void
         },
         .section => {
             const section, const letters = std.mem.cutScalar(u8, value, ',') orelse return error.InvalidOption;
-            var flags: u32 = 0;
-            for (letters) |letter| flags |= switch (std.ascii.toLower(letter)) {
-                'd' => scn.discardable,
-                'e' => scn.execute,
-                'k' => scn.not_cached,
-                'p' => scn.not_paged,
-                'r' => scn.read,
-                's' => scn.shared,
-                'w' => scn.write,
-                else => return error.InvalidOption,
-            };
+            const flags = try directives.parseSectionFlags(letters);
             try l.section_flags.put(arena, section, flags);
         },
         .subsystem => {
@@ -1882,7 +1888,7 @@ fn tryFallbacks(l: *Linker) Error!bool {
                 if (l.symbols.items[other].kind != .undefined) continue;
             }
         }
-        if (l.options.machine == .x86 and l.options.is_mingw and plain == null) {
+        if (l.options.machine == .x86 and l.options.is_mingw and l.options.stdcall_fixup and plain == null) {
             // Definition files of GNU often lack the size of the arguments.
             if (try l.otherDecoration(index)) |other| {
                 try l.warn("{s} is used for {s}", .{ l.symbols.items[other].name, symbol.name });
@@ -2440,7 +2446,7 @@ fn exportAll(l: *Linker) Error!void {
         if (symbol.section == none or symbol.object == none) continue;
         const section = l.sections.items[symbol.section];
         if (section.state != .active) continue;
-        if (isRuntimeFile(l.objects.items[symbol.object])) continue;
+        if (isRuntimeFile(l.objects.items[symbol.object]) or l.isExcludedLibrary(l.objects.items[symbol.object])) continue;
         if (isRuntimeSymbol(symbol.name)) continue;
         const plain = if (l.options.machine == .x86) std.mem.cutPrefix(u8, symbol.name, "_") orelse symbol.name else symbol.name;
         if (given.contains(symbol.name)) continue;
@@ -2468,6 +2474,16 @@ fn isRuntimeFile(object: Object) bool {
         if (std.ascii.eqlIgnoreCase(stem, known)) return true;
     }
     return std.mem.startsWith(u8, stem, "libclang_rt") or std.mem.startsWith(u8, stem, "clang_rt");
+}
+
+fn isExcludedLibrary(l: *const Linker, object: Object) bool {
+    if (object.member.len == 0) return false;
+    const base_name = std.fs.path.basename(object.path);
+    for (l.options.excluded_libs) |name| {
+        if (std.mem.eql(u8, name, "ALL") or std.mem.eql(u8, name, base_name) or
+            std.mem.eql(u8, name, std.fs.path.stem(base_name))) return true;
+    }
+    return false;
 }
 
 fn isRuntimeSymbol(name: []const u8) bool {
@@ -2633,7 +2649,7 @@ fn addPseudoReloc(l: *Linker, section: u32, reloc: Reloc, symbol: u32) Error!voi
         },
     };
     const has_runtime = l.isDefined(try l.mangled("_pei386_runtime_relocator"));
-    if (bits == 0 or !has_runtime) {
+    if (bits == 0 or !has_runtime or !l.options.pseudo_relocs) {
         const user = l.sections.items[section];
         return l.fail("{f}: {s} is data of a dynamic library and has to be declared with dllimport", .{
             l.objects.items[user.object], l.symbols.items[symbol].name,
@@ -2868,6 +2884,20 @@ fn isUnused(l: *const Linker, section: Section) bool {
         at = l.sections.items[at.parent];
     }
     return true;
+}
+
+/// `--output-def`: what the image exports, as a module definition file.
+pub fn writeDefinitions(l: *const Linker, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    try w.writeAll("EXPORTS\n");
+    for (l.exports.items) |e| {
+        try w.print("    \"{s}\"", .{e.name});
+        if (e.forward orelse if (std.mem.eql(u8, e.name, e.symbol)) null else e.symbol) |target| try w.print(" = \"{s}\"", .{target});
+        try w.print(" @{d}", .{e.ordinal});
+        if (e.no_name) try w.writeAll(" NONAME");
+        if (e.constant) try w.writeAll(" CONSTANT") else if (e.data) try w.writeAll(" DATA");
+        if (e.private) try w.writeAll(" PRIVATE");
+        try w.writeAll("\n");
+    }
 }
 
 /// `--print-map`: where everything is.

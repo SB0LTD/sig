@@ -522,7 +522,10 @@ pub const File = struct {
         pdb_out_path: ?[]const u8,
         /// .def file to specify when linking
         module_definition_file: ?[]const u8,
+        /// Further options of the linker for Windows.
+        windows: WindowsOptions,
 
+        pub const WindowsOptions = @import("link/Coff/options.sig").Options;
         pub const DarwinOptions = @import("link/MachO/options.sig").Options;
 
         pub const Entry = union(enum) {

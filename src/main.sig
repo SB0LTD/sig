@@ -69,6 +69,7 @@ pub fn wasi_cwd() Io.Dir {
 
 const fatal = std.process.fatal;
 const DarwinOptions = link.File.OpenOptions.DarwinOptions;
+const WindowsOptions = link.File.OpenOptions.WindowsOptions;
 
 /// This can be global since stdin is a singleton.
 var stdin_buffer: [4096]u8 align(std.heap.page_size_min) = undefined;
@@ -755,8 +756,8 @@ const compile_usage =
     \\      none                     (default) No build ID
     \\  --eh-frame-hdr                 Enable C++ exception handling by passing --eh-frame-hdr to linker
     \\  --no-eh-frame-hdr              Disable C++ exception handling by passing --no-eh-frame-hdr to linker
-    \\  --wrap=[symbol]                Call __wrap_[symbol] instead, which reaches it as __real_[symbol] (ELF)
-    \\  --defsym=[symbol]=[expression] Define a symbol with an expression of linker scripts (ELF)
+    \\  --wrap=[symbol]                Call __wrap_[symbol] instead, which reaches it as __real_[symbol] (ELF, COFF)
+    \\  --defsym=[symbol]=[expression] Define a symbol with an expression of linker scripts (ELF), or as a number or another symbol (COFF)
     \\  --icf=[none|safe|all]          Let functions with identical code share one copy
     \\  --emit-relocs                  Enable output of relocation sections for post build tools
     \\  -z [arg]                       Set linker extension flags
@@ -808,6 +809,11 @@ const compile_usage =
     \\  -map [path]                    (Darwin) write a list of all sections and symbols
     \\  -platform_version [platform] [min] [sdk] (Darwin) versions for the load commands
     \\  -adhoc_codesign                (Darwin) sign the output without identity (-no_adhoc_codesign: never)
+    \\  --delayload [dll]              (Windows) load a dynamic library when one of its functions is called for the first time
+    \\  -[option]:[value]              (Windows) option of link.exe: align, allowisolation, appcontainer, cetcompat, delay,
+    \\                                 dependentloadflag, driver, export, failifmismatch, filealign, fixed, force, functionpadmin,
+    \\                                 guard, heap, integritycheck, manifest, manifestinput, manifestuac, merge, opt, order,
+    \\                                 osversion, safeseh, section, stub, swaprun and others; `sig cc` takes them as -Wl,/[option]:[value]
     \\  -fixup_chains                  (Darwin) use chained fixups (-no_fixup_chains: never); the default depends on the deployment target
     \\  --import-memory                (WebAssembly) import memory from the environment
     \\  --export-memory                (WebAssembly) export memory to the host (Default unless --import-memory used)
@@ -1132,6 +1138,7 @@ fn buildOutputType(
     var dead_strip_dylibs: bool = false;
     var force_load_objc: bool = false;
     var darwin_options: DarwinOptions = .{};
+    var windows_options: WindowsOptions = .{};
     var discard_local_symbols: bool = false;
     var contains_res_file: bool = false;
     var reference_trace: ?u32 = null;
@@ -2002,6 +2009,8 @@ fn buildOutputType(
                         .allow_so_scripts = allow_so_scripts,
                     })) {
                         // Only the linker for Mach-O knows it.
+                    } else if (try windows_options.parse(arena, io, arg, &args_iter)) {
+                        // Only the linker for Windows knows it.
                     } else {
                         fatal("unrecognized parameter: {s}", .{arg});
                     }
@@ -3004,8 +3013,6 @@ fn buildOutputType(
                     linker_dynamicbase = true;
                 } else if (mem.eql(u8, arg, "--no-dynamicbase")) {
                     linker_dynamicbase = false;
-                } else if (mem.eql(u8, arg, "--high-entropy-va")) {
-                    // This option does not do anything.
                 } else if (mem.eql(u8, arg, "--export-all-symbols")) {
                     create_module.opts.rdynamic = true;
                 } else if (mem.eql(u8, arg, "--color-diagnostics") or
@@ -3028,11 +3035,6 @@ fn buildOutputType(
                     // We don't need to care about these because these args are
                     // for resolving circular dependencies but our linker takes
                     // care of this without explicit args.
-                } else if (mem.eql(u8, arg, "--major-os-version") or
-                    mem.eql(u8, arg, "--minor-os-version"))
-                {
-                    // This option does not do anything.
-                    _ = linker_args_it.nextOrFatal();
                 } else if (mem.eql(u8, arg, "--major-subsystem-version")) {
                     const major = linker_args_it.nextOrFatal();
                     major_subsystem_version = std.fmt.parseUnsigned(u16, major, 10) catch |err| {
@@ -3178,6 +3180,8 @@ fn buildOutputType(
                     .allow_so_scripts = allow_so_scripts,
                 })) {
                     // Only the linker for Mach-O knows it.
+                } else if (try windows_options.parse(arena, io, arg, &linker_args_it)) {
+                    // Only the linker for Windows knows it.
                 } else {
                     fatal("unsupported linker arg: {s}", .{arg});
                 }
@@ -3524,6 +3528,14 @@ fn buildOutputType(
     if (target.ofmt != .macho and darwin_options.any()) {
         fatal("options for Darwin's linker were given, but the output is {t}", .{target.ofmt});
     }
+    if (windows_options.any()) {
+        if (target.ofmt != .coff)
+            fatal("options for the linker of Windows were given, but the output is {t}", .{target.ofmt});
+        if (create_module.resolved_options.output_mode != .Exe and create_module.resolved_options.link_mode != .dynamic)
+            fatal("options for the linker of Windows were given, but the output is not a program or a dynamic library", .{});
+        if (create_module.resolved_options.use_lld)
+            fatal("LLD does not take these options for the linker of Windows; use -fno-lld", .{});
+    }
     if (darwin_options.exported) |*set| for (set.names.keys()) |name| {
         try linker_export_symbol_names.append(arena, name);
         // Members of archives are linked for it, and it has to exist.
@@ -3551,7 +3563,7 @@ fn buildOutputType(
         };
     }
 
-    if (linker_defsyms.items.len != 0 and
+    if (linker_defsyms.items.len != 0 and !(target.ofmt == .coff and !create_module.resolved_options.use_lld) and
         (target.ofmt != .elf or create_module.resolved_options.use_new_linker))
         fatal("this linker does not support --defsym", .{});
 
@@ -3923,6 +3935,7 @@ fn buildOutputType(
         .dead_strip_dylibs = dead_strip_dylibs,
         .force_load_objc = force_load_objc,
         .darwin = darwin_options,
+        .windows = windows_options,
         .discard_local_symbols = discard_local_symbols,
         .reference_trace = reference_trace,
         .pdb_out_path = pdb_out_path,

@@ -59,6 +59,7 @@ pub const Kind = enum {
     heap,
     include,
     manifestdependency,
+    manifestuac,
     merge,
     nodefaultlib,
     section,
@@ -91,7 +92,7 @@ const names = [_]struct { []const u8, Kind }{
     .{ "include", .include },
     .{ "inferasanlibs", .ignored },
     .{ "manifestdependency", .manifestdependency },
-    .{ "manifestuac", .ignored },
+    .{ "manifestuac", .manifestuac },
     .{ "merge", .merge },
     .{ "nodefaultlib", .nodefaultlib },
     .{ "release", .ignored },
@@ -173,6 +174,23 @@ pub fn parseSizes(text: []const u8) error{InvalidNumber}!struct { u64, ?u64 } {
     const first = std.fmt.parseUnsigned(u64, reserve, 0) catch return error.InvalidNumber;
     if (commit.len == 0) return .{ first, null };
     return .{ first, std.fmt.parseUnsigned(u64, commit, 0) catch return error.InvalidNumber };
+}
+
+/// The attributes of a section by the letters that `/SECTION` has for them.
+pub fn parseSectionFlags(letters: []const u8) error{InvalidFlags}!u32 {
+    if (letters.len == 0) return error.InvalidFlags;
+    var flags: u32 = 0;
+    for (letters) |letter| flags |= switch (std.ascii.toLower(letter)) {
+        'd' => 0x0200_0000,
+        'k' => 0x0400_0000,
+        'p' => 0x0800_0000,
+        's' => 0x1000_0000,
+        'e' => 0x2000_0000,
+        'r' => 0x4000_0000,
+        'w' => 0x8000_0000,
+        else => return error.InvalidFlags,
+    };
+    return flags;
 }
 
 pub const Subsystem = struct {

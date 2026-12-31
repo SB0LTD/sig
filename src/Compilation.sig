@@ -1597,6 +1597,8 @@ pub const CreateOptions = struct {
     force_load_objc: bool = false,
     /// (Darwin) Further options of the linker for Mach-O
     darwin: link.File.OpenOptions.DarwinOptions = .{},
+    /// (Windows) Further options of the linker for COFF
+    windows: link.File.OpenOptions.WindowsOptions = .{},
     /// Whether local symbols should be discarded from the symbol table.
     discard_local_symbols: bool = false,
     /// (Windows) PDB source path prefix to instruct the linker how to resolve relative
@@ -2295,6 +2297,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             .dead_strip_dylibs = options.dead_strip_dylibs,
             .force_load_objc = options.force_load_objc,
             .darwin = options.darwin,
+            .windows = options.windows,
             .discard_local_symbols = options.discard_local_symbols,
             .pdb_source_path = options.pdb_source_path,
             .pdb_out_path = options.pdb_out_path,
@@ -3664,6 +3667,7 @@ fn addNonIncrementalStuffToCacheManifest(comp: *Compilation, man: *Cache.Manifes
     man.hash.addOptional(opts.minor_subsystem_version);
     man.hash.addOptionalBytes(opts.pdb_source_path);
     man.hash.addOptionalBytes(opts.module_definition_file);
+    opts.windows.hash(man);
 }
 
 fn emitFromCObject(
