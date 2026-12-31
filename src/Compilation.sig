@@ -3059,6 +3059,7 @@ pub fn update(comp: *Compilation, main_progress_node: std.Progress.Node) UpdateE
                 // In the same way, now that all machine code has been written.
                 if (comp.config.any_fuzz and zcu.llvm_object == null) try pt.populateFuzzPoints();
             }
+            try pt.populateCoverage();
 
             link.updateErrorData(pt);
 

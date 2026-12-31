@@ -631,7 +631,10 @@ const Sink = struct {
                 .cas16 => try cg.asmMemory(.{ .@"lock _16b", .cmpxchg }, .{ .base = .{ .reg = .rdi }, .mod = .{ .rm = .{ .size = .xword } } }),
                 .count => {
                     const counters = r(opt.regalloc.scratch_gp, .i64);
-                    try cg.asmRegisterMemory(.{ ._, .lea }, counters, .{ .base = .{ .extern_func = try cg.addString(coverage.counters_name) } });
+                    try cg.asmRegisterMemory(.{ ._, .lea }, counters, if (cg.pt.zcu.coverage.counters) |x|
+                        .{ .base = .{ .nav = x }, .mod = .{ .rm = .{ .size = .qword } } }
+                    else
+                        .{ .base = .{ .extern_func = try cg.addString(coverage.counters_name) } });
                     // `Emit` adds the number of the function's first one.
                     const nr = cg.mir_coverage.items.len;
                     try cg.mir_coverage.append(cg.gpa, @intCast(cg.mir_instructions.len));

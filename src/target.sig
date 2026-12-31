@@ -429,6 +429,12 @@ pub fn supportsThreadSanitizer(target: *const std.Target, backend: std.lang.Comp
         .stage2_x86_64, .stage2_aarch64 => target.ofmt == .elf or target.ofmt == .macho,
         .stage2_riscv64 => target.ofmt == .elf,
         .stage2_loongarch => target.ofmt == .elf and target.cpu.arch == .loongarch64,
+        // lib/libtsan has the layout of memory and the assembly for these too, on Linux.
+        .stage2_powerpc => target.ofmt == .elf and target.cpu.arch == .powerpc64le and target.os.tag == .linux and
+            @import("codegen/powerpc.sig").optimizes(target),
+        .stage2_s390x => target.ofmt == .elf and target.os.tag == .linux and @import("codegen/s390x.sig").optimizes(target),
+        .stage2_mips => target.ofmt == .elf and target.cpu.arch == .mips64el and target.os.tag == .linux and
+            @import("codegen/mips.sig").optimizes(target),
         else => false,
     };
 }
@@ -558,9 +564,9 @@ pub fn canBuildLibUbsanRt(target: *const std.Target) enum { no, yes, llvm_only, 
     // Sig, so `-fsanitize-c` checks of C code there trap instead of calling the runtime.
     if (target.os.tag == .sb0) return .no;
     return switch (std.sig.compilerBackend(target, false)) {
-        .stage2_wasm => .yes,
-        .stage2_x86_64 => .yes,
-        .stage2_riscv64 => .yes,
+        .stage2_wasm, .stage2_x86_64, .stage2_x86, .stage2_aarch64, .stage2_arm, .stage2_riscv64 => .yes,
+        // A program in the kernel has nowhere to write a message to.
+        .stage2_bpf => .no,
         .stage2_loongarch => if (@import("codegen/loongarch.sig").optimizes(target)) .yes else .llvm_only,
         .stage2_s390x => if (@import("codegen/s390x.sig").optimizes(target)) .yes else .llvm_only,
         .stage2_mips => if (@import("codegen/mips.sig").optimizes(target)) .yes else .llvm_only,

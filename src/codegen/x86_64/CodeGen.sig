@@ -2546,9 +2546,10 @@ fn coveragePoint(cg: *CodeGen) InnerError!void {
     if (!cg.coverage) return;
     try cg.spillEflagsIfOccupied();
     const counters = (try cg.register_manager.allocReg(null, abi.RegisterClass.gp)).to64();
-    try cg.asmRegisterMemory(.{ ._, .lea }, counters, .{
-        .base = .{ .extern_func = try cg.addString(codegen_coverage.counters_name) },
-    });
+    try cg.asmRegisterMemory(.{ ._, .lea }, counters, if (cg.pt.zcu.coverage.counters) |x|
+        .{ .base = .{ .nav = x }, .mod = .{ .rm = .{ .size = .qword } } }
+    else
+        .{ .base = .{ .extern_func = try cg.addString(codegen_coverage.counters_name) } });
     const number = cg.mir_coverage.items.len;
     try cg.mir_coverage.append(cg.gpa, @intCast(cg.mir_instructions.len));
     try cg.asmMemoryImmediate(.{ .@"lock _", .add }, .{

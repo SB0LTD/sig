@@ -546,6 +546,8 @@ pub fn getBuiltinOptions(m: Module, global: Compilation.Config) Builtin {
         .valgrind = m.valgrind,
         .sanitize_thread = m.sanitize_thread,
         .fuzz = m.fuzz,
+        .coverage_counters = global.any_fuzz and !global.is_test and !global.use_llvm,
+        .coverage_guards = global.san_cov_trace_pc_guard and !global.use_llvm,
         .pic = global.pic,
         .pie = global.pie,
         .strip = m.strip,

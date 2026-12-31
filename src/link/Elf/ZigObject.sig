@@ -1377,7 +1377,10 @@ fn updateNavCode(
     const mod = zcu.navFileScope(nav_index).mod.?;
     const target = &mod.resolved_target.result;
     const required_alignment = switch (nav.resolved.?.@"align") {
-        .none => switch (mod.optimize_mode) {
+        // Some sections are arrays for others, with nothing between what several files put there.
+        .none => if (nav.resolved.?.@"linksection" != .none and !ip.isFunctionType(nav.resolved.?.type))
+            Type.fromInterned(nav.resolved.?.type).abiAlignment(zcu)
+        else switch (mod.optimize_mode) {
             .debug, .safe, .fast => target_util.defaultFunctionAlignment(target),
             .small => target_util.minFunctionAlignment(target),
         }.maxStrict(Type.fromInterned(nav.resolved.?.type).abiAlignment(zcu)),
