@@ -119,7 +119,7 @@ pub fn normalize(job: *Job, x: *Flags) Error!void {
             x.dry = true;
         } else if (eql(u8, arg, "-ansi") or eql(u8, arg, "--ansi")) {
             strict = true;
-            try out.append(arena, if (job.language == .cpp) "-std=c++98" else "-std=c89");
+            try out.append(arena, if (job.language == .cpp or job.language == .objcpp) "-std=c++98" else "-std=c89");
         } else if (cut(u8, arg, "--std=")) |name| {
             strict = !starts(u8, name, "gnu");
             try out.append(arena, try std.mem.concat(arena, u8, &.{ "-std=", name }));
@@ -168,13 +168,13 @@ pub fn normalize(job: *Job, x: *Flags) Error!void {
         }
     }
     // Headers of systems show less then.
-    if (strict and job.language == .c) try x.text.appendSlice(arena, "#define __STRICT_ANSI__ 1\n");
+    if (strict and (job.language == .c or job.language == .objc)) try x.text.appendSlice(arena, "#define __STRICT_ANSI__ 1\n");
     if (fast) {
         finite = true;
         try x.text.appendSlice(arena, "#define __FAST_MATH__ 1\n");
     }
     if (finite) try x.text.appendSlice(arena, "#undef __FINITE_MATH_ONLY__\n#define __FINITE_MATH_ONLY__ 1\n");
-    if (pack) |n| if (job.language == .c or job.language == .cpp) try x.text.print(arena, "#pragma pack({s})\n", .{n});
+    if (pack) |n| if (!job.language.isAssembly()) try x.text.print(arena, "#pragma pack({s})\n", .{n});
     job.args = out.items;
 }
 

@@ -5619,6 +5619,8 @@ fn compileWithoutClang(
             .assembly => .assembly,
             .assembly_with_cpp => .assembly_with_cpp,
             .cpp, .hpp => .cpp,
+            .m, .hm => .objc,
+            .mm, .hmm => .objcpp,
             else => return comp.failCObj(c_object, "'{t}' files need Clang", .{ext}),
         },
         .args = try std.mem.concat(arena, []const u8, &.{ sanitizers.items, args }),

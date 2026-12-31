@@ -24,7 +24,18 @@ const eql = std.mem.eql;
 const starts = std.mem.startsWith;
 const cut = std.mem.cutPrefix;
 
-pub const Language = enum { c, cpp, assembly, assembly_with_cpp };
+pub const Language = enum {
+    c,
+    cpp,
+    objc,
+    objcpp,
+    assembly,
+    assembly_with_cpp,
+
+    pub fn isAssembly(l: Language) bool {
+        return l == .assembly or l == .assembly_with_cpp;
+    }
+};
 
 pub const Message = struct {
     kind: enum { note, warning, @"error" },
@@ -438,7 +449,8 @@ pub fn compile(job: *Job) Error!void {
     if (x.o.emulated_tls and job.target.ofmt != .elf) return job.fail("-femulated-tls is for ELF files only", .{});
     if (missing(job.target)) |what| return job.fail("C for this target needs Clang: {s}", .{what});
     const source = x.source orelse return job.fail("no input file", .{});
-    if (job.language == .cpp) {
+    // Aro reads no blocks, and no Objective-C.
+    if (job.language == .cpp or job.language == .objc or job.language == .objcpp or (job.language == .c and hasBlocks(job.args))) {
         try @import("cpp.sig").compile(job, &x);
         if (x.header) try command.writeHeader(job, &x, source);
         return;
@@ -457,6 +469,15 @@ pub fn compile(job: *Job) Error!void {
 }
 
 // The command line.
+
+fn hasBlocks(args: []const []const u8) bool {
+    var on = false;
+    for (args) |arg| {
+        if (eql(u8, arg, "-fblocks")) on = true;
+        if (eql(u8, arg, "-fno-blocks")) on = false;
+    }
+    return on;
+}
 
 /// Options with another argument that say nothing about the code.
 pub const two_words = [_][]const u8{ "--param", "-Xpreprocessor", "-Xassembler", "-Xlinker", "-mllvm", "--serialize-diagnostics", "-arch", "-z", "-T", "-u" };
@@ -1196,7 +1217,7 @@ pub fn assembleTo(job: *Job, x: *const Flags, text: []const u8, path: ?[]const u
 fn assembleModule(job: *Job, x: *const Flags, text: []const u8, path: ?[]const u8, module: ?*Module) Error!void {
     const gpa = job.gpa;
     if (x.check or x.header) return;
-    if (x.asm_text.items.len != 0 and job.language != .c and job.language != .cpp) {
+    if (x.asm_text.items.len != 0 and job.language.isAssembly()) {
         // The first line gets them, so that the numbers of the others stay.
         const both = try std.mem.concat(gpa, u8, &.{ x.asm_text.items, text });
         defer gpa.free(both);
@@ -1227,7 +1248,7 @@ fn assembleModule(job: *Job, x: *const Flags, text: []const u8, path: ?[]const u
         const mem = try gpa.alignedAlloc(u8, .@"16", size);
         defer gpa.free(mem);
         diag = .{};
-        var out = sig_asm.assemble(text, .{ .target = target, .pic = x.asm_pic and job.language != .c and job.language != .cpp }, mem, &diag) catch |e| switch (e) {
+        var out = sig_asm.assemble(text, .{ .target = target, .pic = x.asm_pic and job.language.isAssembly() }, mem, &diag) catch |e| switch (e) {
             error.NoSpace => continue,
             error.Invalid, error.Unsupported => {
                 const line = lineOf(text, diag.line);
