@@ -3715,6 +3715,27 @@ pub fn jumpTo(l: *Lower, node: Node.Index, name: []const u8) Error!void {
     try l.goto(try l.labelBlock(name));
 }
 
+/// Whether every label whose address is taken is where all that has to be cleaned up now still
+/// exists: then a computed goto leaves nothing.
+fn staysInside(l: *Lower) Error!bool {
+    if (l.cleanups.items.len == 0) return true;
+    const ids = l.tree.tokens.items(.id);
+    const r = l.m.bodyTokens(l.g.def.?);
+    for (r[0]..r[1]) |t| {
+        if (ids[t] != .ampersand_ampersand or (ids[t + 1] != .identifier and ids[t + 1] != .extended_identifier)) continue;
+        const name = l.tree.tokSlice(@intCast(t + 1));
+        // `a && b` is no label.
+        if (l.m.labelNumber(@intCast(t), name) == null) continue;
+        var path: std.ArrayList(Node.Index) = .empty;
+        var tok: TokenIndex = 0;
+        if (!try l.findLabel(l.body, name, &path, &tok)) return false;
+        for (l.cleanups.items) |c| {
+            if (std.mem.findScalar(Node.Index, path.items, c.scope) == null or c.tok >= tok) return false;
+        }
+    }
+    return true;
+}
+
 fn labelBlock(l: *Lower, name: []const u8) Error!B {
     const e = try l.labels.getOrPut(l.arena, name);
     if (!e.found_existing) e.value_ptr.* = try l.newBlock();
@@ -3851,7 +3872,7 @@ pub fn stmt(l: *Lower, node: Node.Index) Error!void {
         },
         .goto_stmt => |x| try l.jumpTo(node, tree.tokSlice(x.label_tok)),
         .computed_goto_stmt => |x| {
-            if (l.cleanups.items.len != 0) return l.no(node, "a computed goto with arrays of variable length or cleanups around");
+            if (!try l.staysInside()) return l.no(node, "a computed goto out of the scope of an array of variable length or a cleanup");
             const v = (try l.expr(x.expr)).v;
             if (l.goto_block == none) {
                 l.goto_block = try l.newBlock();

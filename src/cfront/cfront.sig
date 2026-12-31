@@ -1511,6 +1511,22 @@ test "variable arguments as Windows has them, on another system" {
     , &.{"x86_64-linux-musl"}, "-Wall");
 }
 
+test "a computed goto inside the scope of a cleanup" {
+    try testEverywhere(
+        \\void done(int *p);
+        \\int run(const unsigned char *p, int n) {
+        \\    int x __attribute__((cleanup(done))) = 0; int room[n];
+        \\    static void *const ops[] = { &&add, &&stop };
+        \\    goto *ops[*p++];
+        \\    add: x++; room[0] = n && x; goto *ops[*p++];
+        \\    stop: return x + room[0];
+        \\}
+    , &all_elf, "-Wall");
+    var c: Case = try .init("x86_64-linux-musl");
+    defer c.deinit();
+    try testing.expectError(error.Failed, testFails(&c, "void d(int *); void f(void) { void *p = &&out; { int x __attribute__((cleanup(d))); goto *p; } out:; }", &.{"-c"}));
+}
+
 test "attributes that make another program" {
     try testEverywhere(
         \\struct s { int a; char b; };

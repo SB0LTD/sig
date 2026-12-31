@@ -476,6 +476,16 @@ pub fn applyDeclAttrsExtra(
                 .import_name => try wip.applyString(.import_name),
                 .export_name => try wip.applyString(.export_name),
                 .symver => try wip.applyString(.symver),
+                // Instructions it adds only builtins need. It cannot take any away.
+                .target => {
+                    if (try wip.argCountMinMax(1, 64)) continue;
+                    const what = (try wip.arg([]const u8)) orelse continue;
+                    for ([_][]const u8{ "general-regs-only", "no-sse", "nosimd", "nofp" }) |x| {
+                        if (std.mem.find(u8, what, x) == null) continue;
+                        try wip.err(.unimplemented, .{attr});
+                        break;
+                    }
+                },
                 .weak_import => {
                     if (try wip.argCount(0)) continue;
                     switch (wip.current.node()) {
@@ -574,7 +584,6 @@ pub fn applyDeclAttrsExtra(
                 .returns_nonnull,
                 .sentinel,
                 .stack_protect,
-                .target,
                 .warn_unused,
                 => {},
                 else => {
