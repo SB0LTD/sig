@@ -354,10 +354,10 @@ fn mainArgs(
         .dlltool, .ranlib, .lib, .ar => {
             dev.check(.ar_command);
             const own_ar = @import("ar.sig");
-            // SIG_AR=sig chooses our own tools in a compiler that also has LLVM's.
+            // SIG_AR=llvm chooses LLVM's tools in a compiler that still has them.
             if (own_ar.have) {
                 const choice = environ_map.get("SIG_AR") orelse "";
-                if (!build_options.have_llvm or mem.eql(u8, choice, "sig"))
+                if (!build_options.have_llvm or !mem.eql(u8, choice, "llvm"))
                     return process.exit(try own_ar.main(arena, io, environ_map, args[1..]));
             }
             return process.exit(try llvmArMain(arena, args));
@@ -5825,7 +5825,7 @@ fn argsCopyZ(alloc: Allocator, args: []const []const u8) ![:null]?[*:0]u8 {
 
 pub fn clangMain(alloc: Allocator, args: []const []const u8) error{OutOfMemory}!u8 {
     if (!build_options.have_llvm)
-        fatal("`zig cc` and `zig c++` unavailable: compiler built without LLVM extensions", .{});
+        fatal("this use of `sig cc` and `sig c++` needs Clang, which is no longer part of Sig", .{});
 
     var arena_instance = std.heap.ArenaAllocator.init(alloc);
     defer arena_instance.deinit();
@@ -5839,7 +5839,7 @@ pub fn clangMain(alloc: Allocator, args: []const []const u8) error{OutOfMemory}!
 
 pub fn llvmArMain(alloc: Allocator, args: []const []const u8) error{OutOfMemory}!u8 {
     if (!build_options.have_llvm)
-        fatal("`sig ar`, `sig dlltool`, `sig ranlib`, and `sig lib` unavailable: compiler built without LLVM and without zpm's archive library", .{});
+        fatal("`sig ar`, `sig dlltool`, `sig ranlib`, and `sig lib` unavailable: this compiler was built without zpm's archive library", .{});
 
     var arena_instance = std.heap.ArenaAllocator.init(alloc);
     defer arena_instance.deinit();
@@ -5862,7 +5862,7 @@ pub fn lldMain(
     can_exit_early: bool,
 ) error{OutOfMemory}!u8 {
     if (!build_options.have_llvm)
-        fatal("`zig {s}` unavailable: compiler built without LLVM extensions", .{args[0]});
+        fatal("`sig {s}` is LLD, which is no longer part of Sig: use `sig cc`, or `sig build-exe` and `sig build-lib` with object files", .{args[0]});
 
     // Print a warning if lld is called multiple times in the same process,
     // since it may misbehave
