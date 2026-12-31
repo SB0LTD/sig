@@ -24,6 +24,7 @@ const Module = @import("Module.sig");
 const Data = @import("Data.sig");
 const builtins = @import("builtins.sig");
 const inline_asm = @import("inline_asm.sig");
+const recipes = @import("recipes.sig");
 const machine = @import("machine.sig");
 const x86_64 = @import("x86_64_text.sig");
 const aarch64 = @import("aarch64_text.sig");
@@ -623,6 +624,44 @@ pub fn copy(l: *Lower, to: Ref, from: Ref, size: u64) Error!void {
     }
     for (vals[0..n]) |x| try l.store(x.ty, at(to, x.off), x.v, false);
 }
+/// The type that moves a vector of 8 or 16 bytes as a whole, or each one of a record or an array of
+/// nothing else. Only what is read as it was written can stay in a register.
+pub fn vectorWord(l: *const Lower, qt: QualType) ?Ty {
+    if (l.m.arch != .aarch64 and l.m.arch != .x86_64) return null;
+    switch (qt.base(l.comp).type) {
+        .vector => return switch (qt.sizeofOrNull(l.comp) orelse 0) {
+            8 => .f64,
+            16 => .v16i8,
+            else => null,
+        },
+        .array => |a| return l.vectorWord(a.elem),
+        .@"struct" => |x| {
+            var t: ?Ty = null;
+            for (x.fields) |f| {
+                const own = l.vectorWord(f.qt) orelse return null;
+                if (own != (t orelse own)) return null;
+                t = own;
+            }
+            return t;
+        },
+        else => return null,
+    }
+}
+pub fn copyObject(l: *Lower, to: Ref, from: Ref, qt: QualType) Error!void {
+    const size = qt.sizeof(l.comp);
+    const t = (if (size <= 64) l.vectorWord(qt) else null) orelse return l.copy(to, from, size);
+    var vals: [8]V = undefined;
+    const n: usize = @intCast(size / t.size());
+    for (vals[0..n], 0..) |*v, i| v.* = try l.load(t, at(from, @intCast(i * t.size())), false);
+    for (vals[0..n], 0..) |v, i| try l.store(t, at(to, @intCast(i * t.size())), v, false);
+}
+fn clearObject(l: *Lower, to: Ref, qt: QualType) Error!void {
+    const size = qt.sizeof(l.comp);
+    const t = (if (size <= 64) l.vectorWord(qt) else null) orelse return l.clear(to, size);
+    const zero = try l.add(.{ .op = .iconst, .ty = t });
+    var off: u32 = 0;
+    while (off < size) : (off += t.size()) try l.store(t, at(to, off), zero, false);
+}
 pub fn clear(l: *Lower, to: Ref, size: u64) Error!void {
     if (size > 128) {
         _ = try l.callNamed("memset", .none, &.{ .{ .v = try l.addr(to) }, .{ .v = try l.con(machine.int(l.m.arch), 0) }, .{ .v = try l.con(l.ptr, @intCast(size)) } }, &.{ l.ptrRep(), l.intRep(), l.ptrRep() });
@@ -706,6 +745,7 @@ pub fn readRep(l: *Lower, rep: Rep, r: Ref, vol: bool) Error!Value {
 }
 pub fn write(l: *Lower, qt: QualType, r: Ref, x: Value) Error!void {
     const rep = l.repOf(qt);
+    if (rep == .mem and l.vectorWord(qt) != null) return l.copyObject(l.placed(qt, r), x.at, qt);
     return l.writeRep(rep, l.placed(qt, r), x, qt.@"volatile", qt.sizeofOrNull(l.comp) orelse 0);
 }
 fn writeRep(l: *Lower, rep: Rep, r: Ref, x: Value, vol: bool, size: u64) Error!void {
@@ -1757,7 +1797,18 @@ fn callManyFloats(l: *Lower, sym: u32, tgt: V, r: *const cabi.Pass, rt: cabi.Typ
             try text.appendSlice(l.arena, "\tins v0.d[1], v1.d[0]\n\tins v2.d[1], v3.d[0]\n\tmov v1.16b, v2.16b\n");
             o.ret[1] = .{ .ty = .v2i64, .loc = Loc.sse(1) };
         },
-        else => return l.m.fail(l.g.tok, "not supported yet: a call that returns more than two 128-bit floats", .{}),
+        // Another function gives x19 back; nothing else may be in it.
+        16 => {
+            const t4 = try l.temp(64, 16);
+            try text.appendSlice(l.arena, if (r.n == 3) "\tstp q0, q1, [x19]\n\tstr q2, [x19, #32]\n" else "\tstp q0, q1, [x19]\n\tstp q2, q3, [x19, #32]\n");
+            o.ret[0] = .{};
+            o.gp |= 1 << 19;
+            try list.append(l.arena, .{ try l.addr(t4), Loc.gp(19) });
+            _ = try l.blob(text.items, list.items, o);
+            for (0..r.n) |i| try l.store(.v16i8, at(dst, @intCast(16 * i)), try l.load(.v16i8, at(t4, @intCast(16 * i)), false), false);
+            return .{ .at = dst };
+        },
+        else => return error.Unsupported,
     }
     const v = try l.blob(text.items, list.items, o);
     try l.store(.v2i64, t, v[0], false);
@@ -1895,6 +1946,7 @@ fn callExpr(l: *Lower, node: Node.Index, c: Node.Call, into: ?Ref) Error!Value {
     var fqt = c.callee.qt(l.tree);
     if (fqt.get(l.comp, .pointer)) |p| fqt = p.child;
     const fn_ty = fqt.get(l.comp, .func) orelse return l.no(node, "a call of something that is no function");
+    if (g) |x| if (recipes.of(x)) |recipe| return recipes.call(l, x.name, recipe, node, c, into);
     if (g) |x| if (l.m.o.builtins and !x.isDefined()) {
         if (try builtins.library(l, x.name, node, c)) |v| return v;
     };
@@ -1907,7 +1959,7 @@ fn callExpr(l: *Lower, node: Node.Index, c: Node.Call, into: ?Ref) Error!Value {
         // The value of a later argument may change what this one points at.
         if (a.x == .at and i + 1 < c.args.len and !l.isPure(x)) {
             const t = try l.tempFor(qt);
-            try l.copy(t, a.x.at, qt.sizeof(l.comp));
+            try l.copyObject(t, a.x.at, qt);
             a.x = .{ .at = t };
         }
     }
@@ -2504,6 +2556,7 @@ pub fn vectorOf(l: *const Lower, qt: QualType) ?Vector {
 }
 fn vectorBinary(l: *Lower, node: Node.Index, op: Tag, x: Ref, y: Ref, v: Vector) Error!Value {
     const qt = node.qt(l.tree);
+    if (try recipes.binary(l, op, v.rep, v.len, @as(u64, @intCast(v.size)) * v.len, x, y)) |r| return r;
     const t = try l.temp(qt.sizeof(l.comp), 16);
     const r = l.vectorOf(qt) orelse return l.no(node, "this operation on vectors");
     for (0..v.len) |i| {
@@ -3108,7 +3161,7 @@ fn step(l: *Lower, node: Node.Index, operand: Node.Index, up: bool) Error!struct
     const new = try make.next(l, to.qt, old);
     if (old == .at) {
         const t = try l.tempFor(to.qt);
-        try l.copy(t, old.at, to.qt.sizeof(l.comp));
+        try l.copyObject(t, old.at, to.qt);
         old = .{ .at = t };
     }
     return .{ .old = old, .new = try l.set(to, new) };
@@ -3311,7 +3364,7 @@ fn stmtExpr(l: *Lower, node: Node.Index) Error!Value {
             // Out of a variable that is about to go.
             if (v == .at and l.cleanups.items.len != 0) {
                 const t = try l.tempFor(qt);
-                try l.copy(t, v.at, qt.sizeof(l.comp));
+                try l.copyObject(t, v.at, qt);
                 v = .{ .at = t };
             }
         } else try l.stmt(s);
@@ -3334,12 +3387,11 @@ pub fn initialize(l: *Lower, to: Ref, qt: QualType, node: Node.Index) Error!void
     const n = node.get(l.tree);
     switch (n) {
         .array_init_expr, .struct_init_expr, .union_init_expr => {
-            const size = qt.sizeof(l.comp);
             // Padding too: a few bytes more are cheaper than finding the gaps.
-            try l.clear(to, size);
+            try l.clearObject(to, qt);
             return l.fill(to, qt, node);
         },
-        .default_init_expr => return l.clear(to, qt.sizeof(l.comp)),
+        .default_init_expr => return l.clearObject(to, qt),
         .paren_expr => |x| return l.initialize(to, qt, x.operand),
         .string_literal_expr => if (qt.is(l.comp, .array)) {
             const size = qt.sizeof(l.comp);
@@ -3704,7 +3756,7 @@ pub fn stmt(l: *Lower, node: Node.Index) Error!void {
                     v = try l.expr(e);
                     if (v == .at and l.cleanups.items.len != 0) {
                         const t = try l.tempFor(l.ret_qt);
-                        try l.copy(t, v.at, l.ret_qt.sizeof(l.comp));
+                        try l.copyObject(t, v.at, l.ret_qt);
                         v = .{ .at = t };
                     }
                 },

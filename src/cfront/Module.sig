@@ -16,6 +16,7 @@ const Attribute = aro.Attribute;
 const Visibility = Attribute.Args.Visibility;
 const Data = @import("Data.sig");
 const Lower = @import("Lower.sig");
+const recipes = @import("recipes.sig");
 const machine = @import("machine.sig");
 const wasm_text = @import("wasm_text.sig");
 
@@ -448,6 +449,7 @@ fn isIndirect(m: *const Module, g: *const Global) bool {
     }
 }
 pub fn symOf(m: *Module, g: *Global) Error!u32 {
+    if (recipes.of(g) != null) return m.fail(g.tok, "'{s}' has no address: it is no function but instructions", .{g.name});
     try m.need(g);
     if (g.weakref) |to| {
         const name = try m.linkName(to);
