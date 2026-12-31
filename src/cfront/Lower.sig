@@ -426,11 +426,11 @@ fn attempt(m: *Module, g: *Module.Global, insts: u32, full: bool, keep: bool, ke
             .tables = machine.isWasm(m.arch) or
                 // A jump through one needs `endbr64` at every place it goes to.
                 (x86_or_arm and m.o.jump_tables and !(m.arch == .x86_64 and m.o.branches.landing)),
-            .masks = simd or x86_or_arm,
+            .masks = !m.o.general_only and (simd or x86_or_arm),
             .cmp64 = simd or m.arch == .aarch64 or m.features.sse42,
             .unaligned = x86_or_arm and !m.o.strict_align,
             .widen = x86_or_arm,
-            .dot = m.arch == .x86_64,
+            .dot = m.arch == .x86_64 and !m.o.general_only,
             .off = m.o.off,
         });
         try Inline.needLeft(m, &f);
@@ -571,11 +571,12 @@ pub fn abiOf(m: *Module, ty: aro.Type.Func, tok: TokenIndex) Error!cabi.Abi {
 /// Nothing but the instructions of its `asm` statements.
 fn nakedFunction(l: *Lower) Error!void {
     var out: std.ArrayList(u8) = .empty;
+    const own_text = l.m.marks();
     const list = l.body.get(l.tree).compound_stmt.body;
     for (list) |n| switch (n.get(l.tree)) {
         .asm_stmt => |a| {
             const t = try inline_asm.naked(l, n, a);
-            try out.print(l.arena, "{s}\n", .{t});
+            try out.print(l.arena, "{s}{s}\n{s}", .{ own_text[0], t, own_text[1] });
         },
         .return_stmt => |r| if (r.operand != .implicit and r.operand != .none) return l.no(n, "statements in a naked function"),
         .null_stmt, .static_assert, .empty_decl => {},
@@ -820,7 +821,7 @@ pub fn copy(l: *Lower, to: Ref, from: Ref, size: u64) Error!void {
 /// nothing else. Only what is read as it was written can stay in a register. An x86 has a way of its
 /// own: x86_vectors.sig.
 pub fn vectorWord(l: *const Lower, qt: QualType) ?Ty {
-    if (l.m.arch != .aarch64 and !l.m.wasm.simd and !l.m.arm.neon) return null;
+    if (l.m.o.general_only or (l.m.arch != .aarch64 and !l.m.wasm.simd and !l.m.arm.neon)) return null;
     switch (qt.base(l.comp).type) {
         .vector => return switch (qt.sizeofOrNull(l.comp) orelse 0) {
             8 => .f64,
@@ -1324,10 +1325,12 @@ pub fn newState(l: *const Lower, abi: cabi.Abi, variadic: bool) cabi.State {
     if (l.m.arch != .loongarch64) {
         var x: cabi.State = .init(abi, variadic);
         x.avx = l.m.features.avx;
+        x.soft = l.m.o.soft;
         return x;
     }
     var s: cabi.State = .loongarch(abi);
     s.variadic = variadic;
+    s.soft = l.m.o.soft;
     return s;
 }
 
@@ -1744,6 +1747,7 @@ pub fn blob(l: *Lower, text: []const u8, args: []const [2]u32, o: Blob) Error![2
 /// Instructions of the x87 with the addresses in registers of 64 bits, or, on a processor of 32,
 /// in the same ones with their names there.
 fn x87Blob(l: *Lower, text: []const u8, args: []const [2]u32, o: Blob) Error![2]V {
+    if (machine.isX86(l.m.arch) and l.m.o.general_only) return l.m.fail(l.g.tok, "arithmetic with a long double of 80 bits, in '{s}': it needs the registers of the x87, and the target or the options allow only general ones", .{l.g.name});
     if (l.m.arch == .x86_64) return l.blob(text, args, o);
     if (l.m.arch != .x86) return l.noLong();
     const t = try l.arena.dupe(u8, text);
@@ -1871,7 +1875,8 @@ pub fn call(l: *Lower, target: Target, abi: cabi.Abi, vararg: bool, rep: Rep, rt
     // The number of vector registers in use, for the callee's `va_start`.
     if (abi == .sysv and vararg) try list.append(gpa, .{ try l.con(.i32, s.sse), Loc.gp(0) });
 
-    const c = machine.clobbers(l.m.arch, abi);
+    var c = machine.clobbers(l.m.arch, abi);
+    if (l.m.o.general_only) c.sse = 0;
     var o: Blob = .{ .gp = c.gp, .sse = c.sse, .stack = std.mem.alignForward(u32, s.stack, abi.stackAlign()), .pop = s.pops() };
     if (s.stack != 0 and bpf.hasArea(l.m)) {
         for (list.items) |*x| x[1] = bpf.inArea(x[1]);
@@ -2294,7 +2299,9 @@ fn callQuad(l: *Lower, name: []const u8, rep: Rep, xs: []const Value, reps: []co
 pub fn callNamed(l: *Lower, name: []const u8, rep: Rep, xs: []const Value, reps: []const Rep) Error!Value {
     if (l.m.arch == .sparc64) if (sparc_quad.get(name)) |own| return l.callQuad(own, rep, xs, reps);
     var args: [6]Arg = undefined;
-    for (xs, reps, 0..) |x, r, i| args[i] = .{ .x = x, .qt = null, .t = try l.abiRep(r, 0) };
+    // A float of 128 bits is a struct of two integers to compiler_rt then, which nothing aligns to 16.
+    const loose = l.m.o.soft and l.m.arch == .x86;
+    for (xs, reps, 0..) |x, r, i| args[i] = .{ .x = x, .qt = null, .t = if (loose and r == .quad) try l.abiRep(.mem, 16) else try l.abiRep(r, 0) };
     return l.call(.{ .sym = try l.m.library(name) }, l.m.abi, false, rep, try l.abiRep(rep, 0), args[0..xs.len], false, null);
 }
 

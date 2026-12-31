@@ -2,6 +2,12 @@ pt: Zcu.PerThread,
 target: *const std.Target,
 air: Air,
 nav_index: InternPool.Nav.Index,
+/// Vector and floating-point registers are not to be touched: see `general_only`.
+only_general: bool,
+/// An instruction with such a register was selected nevertheless; the code is of no use then.
+uses_vectors: bool,
+/// These are the instructions of the program itself.
+in_assembly: bool,
 
 // Blocks
 def_order: std.array_hash_map.Auto(Air.Inst.Index, void),
@@ -136,6 +142,9 @@ pub fn forTypes(pt: Zcu.PerThread, air: *const Air, nav: InternPool.Nav.Index, t
         .target = target,
         .air = air.*,
         .nav_index = nav,
+        .only_general = general_only.needed(target),
+        .uses_vectors = false,
+        .in_assembly = false,
 
         .def_order = .empty,
         .blocks = .empty,
@@ -3637,6 +3646,7 @@ noinline fn straight(isel: *Select, air: *Walk) codegen.Error!void {
             }
 
             as.source = unwrapped_asm.source;
+            isel.in_assembly = true;
             const asm_start = isel.instructions.items.len;
             // GNU local-label state for this asm block. `label_pos[n]` is the
             // append-space instruction index where label `n` is defined (i.e.
@@ -3843,6 +3853,7 @@ noinline fn straight(isel: *Select, air: *Walk) codegen.Error!void {
                     },
                 }
             }
+            isel.in_assembly = false;
             // Resolve local-label branches in append (forward/source) space.
             // A branch targets either a numeric local label (`p.branch.label`)
             // or a named local label (`p.branch.name`); both resolve to an
@@ -10518,6 +10529,7 @@ fn atomicIntCmpxchg(isel: *Select, inst: Air.Inst.Index, optional_ty: ZigType, c
 
 pub fn emit(isel: *Select, instruction: codegen.aarch64.encoding.Instruction) !void {
     wip_mir_log.debug("  | {f}", .{instruction});
+    if (isel.only_general and !isel.in_assembly and general_only.isVectorWord(@bitCast(instruction))) isel.uses_vectors = true;
     try isel.instructions.append(isel.pt.zcu.gpa, instruction);
 }
 
@@ -16909,6 +16921,8 @@ pub const CallAbiIterator = struct {
     };
     fn homogeneousAggregateBaseType(zcu: *Zcu, initial_ty: InternPool.Index) ?FundamentalDataType {
         const ip = &zcu.intern_pool;
+        // Floats are integers there.
+        if (general_only.needed(zcu.getTarget())) return null;
         var ty = initial_ty;
         return type_key: switch (ip.indexToKey(ty)) {
             else => null,
@@ -17048,7 +17062,7 @@ pub const CallAbiIterator = struct {
 
     fn vector(it: *CallAbiIterator, isel: *Select, wip_vi: Value.Index) void {
         assert(wip_vi.size(isel) <= 16);
-        if (it.windows_var_args == .caller) return it.general(isel, wip_vi);
+        if (it.windows_var_args == .caller or isel.only_general) return it.general(isel, wip_vi);
         const natural_alignment = wip_vi.alignment(isel);
         assert(natural_alignment.order(.@"16").compare(.lte));
         wip_vi.setAlignment(isel, natural_alignment.maxStrict(.@"8"));
@@ -17067,7 +17081,7 @@ pub const CallAbiIterator = struct {
     ) void {
         const fdt_log2_size = fdt.log2Size();
         assert(wip_vi.size(isel) == @shlExact(@as(u9, parts_len), fdt_log2_size));
-        if (it.windows_var_args == .caller or (it.windows_var_args == .callee and wip_vi.size(isel) > 16))
+        if (it.windows_var_args == .caller or isel.only_general or (it.windows_var_args == .callee and wip_vi.size(isel) > 16))
             return it.general(isel, wip_vi);
         const natural_alignment = wip_vi.alignment(isel);
         assert(natural_alignment.order(.@"16").compare(.lte));
@@ -17095,6 +17109,7 @@ const InternPool = @import("../../InternPool.sig");
 const Module = @import("../../Module.sig");
 const Register = codegen.aarch64.encoding.Register;
 const Select = @This();
+const general_only = @import("../general_only.sig");
 const stack_protector = @import("../stack_protector.sig");
 const std = @import("std");
 const tracking_log = std.log.scoped(.tracking);

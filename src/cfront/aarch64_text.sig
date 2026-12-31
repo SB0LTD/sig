@@ -10,6 +10,7 @@ const as = arm64.as;
 const Lower = @import("Lower.sig");
 const Module = @import("Module.sig");
 const x86_64 = @import("x86_64_text.sig");
+const soft = @import("soft.sig");
 const Around = x86_64.Around;
 const Error = Module.Error;
 
@@ -306,7 +307,11 @@ fn number(n: u8) []const u8 {
 pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
     const m = l.m;
     const f = l.f;
+    try soft.run(l);
+    const general = soft.isGeneral(l);
+    if (general) try opt.softfloat.countBits(f);
     const conf: arm64.Config = .{
+        .general = general,
         .lse = m.lse,
         .frame = true,
         .probe = m.o.probe or m.format == .coff,

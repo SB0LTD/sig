@@ -369,7 +369,8 @@ fn named(l: *Lower, name0: []const u8) ?Named {
 /// pointers, and not those the code generator uses between instructions.
 fn general(l: *const Lower) u32 {
     return switch (l.m.arch) {
-        .x86_64 => 0xffff & ~@as(u32, (1 << 4) | (1 << 5) | (1 << 10)),
+        // Without vector registers there are two that it uses.
+        .x86_64 => 0xffff & ~@as(u32, (1 << 4) | (1 << 5) | (1 << 10) | (if (l.m.o.general_only or !l.m.o.implicit_float) @as(u32, 1 << 11) else 0)),
         .aarch64 => 0x1ff8_ffff,
         .x86 => 0xcf,
         // Without r7, r8 and r11: pointers to the frame.
@@ -622,7 +623,8 @@ pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
     const template = try m.stringText(a.asm_str);
     const count = a.outputs.len + a.inputs.len;
     if (count == 0 and a.labels.len == 0 and a.clobbers.len == 0 and isPlain(l, a, template)) {
-        _ = try l.blob(try std.fmt.allocPrint(l.arena, "{s}\n", .{template}), &.{}, .{});
+        const own = m.marks();
+        _ = try l.blob(try std.fmt.allocPrint(l.arena, "{s}{s}\n{s}", .{ own[0], template, own[1] }), &.{}, .{});
         return;
     }
     if (count > 30) return l.no(node, "more than 30 operands");
@@ -962,7 +964,8 @@ pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
     // Before anything changes them; what is above leaves them as they are.
     for (outs) |*it| if (it.cc) |cc| try ways.appendSlice(l.arena, try conditionText(l, cc, it.reg.?));
     const text = try expanded(l, node, template, ops.items);
-    const whole = try std.fmt.allocPrint(l.arena, "{s}{s}\n{s}{s}", .{ before.items, text, ways.items, after.items });
+    const own = m.marks();
+    const whole = try std.fmt.allocPrint(l.arena, "{s}{s}{s}\n{s}{s}{s}", .{ before.items, own[0], text, own[1], ways.items, after.items });
     const r = try l.blob(whole, args.items, o);
 
     nret = if (way != null) 1 else 0;

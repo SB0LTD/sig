@@ -91,6 +91,10 @@ pub const Options = struct {
     branches: @import("branches.sig").Branches = .{},
     /// No register for floats or vectors may be used: kernels.
     general_only: bool = false,
+    /// So it is in the whole program: floats are arguments and results as integers. See soft.sig.
+    soft: bool = false,
+    /// -mno-implicit-float: registers for floats only where the program computes with floats.
+    implicit_float: bool = true,
 };
 
 /// The system knows no thread-local variables: `__emutls_get_address` of compiler-rt finds those of
@@ -568,6 +572,12 @@ pub fn blob(m: *Module, text: []const u8) Error!u32 {
     return m.addSym(.{ .kind = .blob, .text = text });
 }
 
+/// Lines around an `asm` of the program where only general registers may be used: `checkGeneral` of
+/// driver.sig leaves out what the program wrote itself.
+pub fn marks(m: *const Module) [2][]const u8 {
+    return if (m.o.general_only) .{ "#APP\n", "#NO_APP\n" } else .{ "", "" };
+}
+
 /// Whether the address must come from a table: the thing may be in another file of the program.
 fn isIndirect(m: *const Module, g: *const Global) bool {
     // The linker of WebAssembly makes one module, and there is one program for BPF.
@@ -884,7 +894,8 @@ pub fn run(m: *Module) Error!void {
         .global_asm => |a| {
             const text = try m.stringText(a.asm_str);
             // Where the assembler starts, whatever stood before.
-            try m.print("\t.text\n{s}\n", .{text});
+            const own = m.marks();
+            try m.print("\t.text\n{s}{s}\n{s}", .{ own[0], text, own[1] });
         },
         else => {},
     };

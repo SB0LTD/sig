@@ -337,6 +337,11 @@ pub fn wants(pt: Zcu.PerThread, mod: *const Module, func: *const InternPool.Key.
         why = "patchable function entries";
         return false;
     }
+    // Without vector registers there is only an error besides, where a function needs them.
+    if (@import("general_only.sig").needed(&mod.resolved_target.result) and mod.patchable_function_entry == 0) {
+        const named = comp.environ_map.get("SIG_OPTIMIZER") orelse return true;
+        return wanted(named, pt, func);
+    }
     // The other ways of generating code announce nothing to ThreadSanitizer, and have no guards.
     const announces = mod.sanitize_thread or coverage.guarded(pt.zcu, mod, func);
     if (!announces and (!Inliner.usable(mod) or airs > 40_000)) return false;
@@ -2421,6 +2426,8 @@ pub const Build = struct {
         const soft = std.sig.target.compilerRtFloatAbi(b.cg.target, n) == .soft;
         // ARM64 Windows and macOS: a structure of two integers. An integer goes the same way there.
         if (n == 128 and soft and b.cg.arch == .aarch64) return .u128;
+        // The same on x86 of 32 bits, where a float would lie at a multiple of 16 on the stack.
+        if (n == 128 and soft and b.cg.arch == .x86) return .u128;
         if (n == 80 or n == 128 or !soft) return ty;
         return switch (n) {
             16 => .u16,

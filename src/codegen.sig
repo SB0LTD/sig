@@ -1310,6 +1310,7 @@ test {
     _ = @import("link/Wasm/Debug.sig");
     _ = @import("codegen/code_model.sig");
     _ = @import("codegen/shell.sig");
+    _ = @import("codegen/general_only.sig");
     _ = @import("link/global_asm.sig");
     _ = loongarch;
 }

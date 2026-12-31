@@ -17,6 +17,7 @@ const isIndirect = @import("../aarch64.sig").isIndirect;
 const hasTlsDescriptor = @import("../aarch64.sig").hasTlsDescriptor;
 const stack_protector = @import("../stack_protector.sig");
 const coverage = @import("../coverage.sig");
+const general_only = @import("../general_only.sig");
 const debug_places = @import("../debug_places.sig");
 const Instruction = @import("encoding.sig").Instruction;
 
@@ -28,6 +29,7 @@ const no = front.no;
 const Error = front.Error;
 
 fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air: Air, liveness: Air.Liveness, abi: *Abi) front.Ctx {
+    const floats = !general_only.needed(&mod.resolved_target.result);
     return .{
         .gpa = pt.zcu.gpa,
         .pt = pt,
@@ -37,7 +39,7 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
         .target = &mod.resolved_target.result,
         .fn_type = .fromInterned(func_ty),
         .follows = mod.optimize_mode != .debug,
-        .can = .{ .mul32 = true, .small = true, .masks = true, .eq64 = true, .cmp64 = true, .ends = true, .round = true, .fma = true, .clz = true, .ctz = true, .popcnt = true, .half = true },
+        .can = .{ .mul32 = true, .small = true, .masks = true, .eq64 = true, .cmp64 = true, .ends = true, .vec = floats, .float = floats, .double = floats, .sqrt = floats, .round = floats, .fma = floats, .clz = true, .ctz = true, .popcnt = floats, .half = floats },
         .arch = .{ .aarch64 = abi },
         .tail = ir.Loc.gp(30),
         .trace = .{ .loc = ir.Loc.gp(number(Select.trace_ra)) },
@@ -98,7 +100,7 @@ pub const Abi = struct {
             const all: []const u8 = &.{ 0, 1, 2, 3, 4, 5, 6, 7 };
             out.va = .{ .stack = 16, .named = std.mem.alignForward(u32, it.nsaa, 8), .home = if (windows) .prologue else .none };
             if (!darwin) out.va.?.gp = .{ .regs = all, .used = @intCast(@backingInt(it.ngrn) - @backingInt(Select.CallAbiIterator.ngrn_start)) };
-            if (!apart) out.va.?.sse = .{ .regs = all, .used = @intCast(@backingInt(it.nsrn) - @backingInt(Select.CallAbiIterator.nsrn_start)) };
+            if (!apart and !isel.only_general) out.va.?.sse = .{ .regs = all, .used = @intCast(@backingInt(it.nsrn) - @backingInt(Select.CallAbiIterator.nsrn_start)) };
         }
         for (more, out.args[info.param_types.len..][0..more.len]) |ty, *o| {
             const vi = (if (apart) it.nonSysvVarArg(isel, ty) else it.param(isel, ty)) catch |e| return failed(e);
@@ -173,7 +175,13 @@ const Job = struct {
         var f: ir.Func = undefined;
         var b = try front.start(cx, &s, &f, insts);
         if (zcu.inliner) |*in| try in.run(&b, j.func.owner_nav, &s);
-        try opt.optimize(&f, &s, .{
+        const general = general_only.needed(cx.target);
+        try opt.optimize(&f, &s, if (general) .{
+            .tables = true,
+            .unaligned = true,
+            .widen = true,
+            .off = front.passesOff(zcu.comp),
+        } else .{
             .bytes = if (cx.mod.optimize_mode == .small) 0 else 16,
             .mul32 = true,
             .small = true,
@@ -209,6 +217,8 @@ const Job = struct {
                 else => 1,
             };
         }
+        front.why = "a value in a vector register";
+        if (general and opt.softfloat.hasFloats(&f)) return error.Unsupported;
         front.why = "ARM64";
         // Blocks may be added on the way: labels last.
         const labels = try gpa.alloc(u32, @as(usize, f.nb) * 3 + 1000);
@@ -223,6 +233,8 @@ const Job = struct {
         sink.points = points;
         const branches = cx.mod.branches();
         try arm64.generate(&f, &s, .{
+            .general = general,
+            .saved_sse = if (general) 0 else 0xff00,
             .landing = branches.landing,
             .sign = switch (branches.sign) {
                 .none => .none,
@@ -238,6 +250,7 @@ const Job = struct {
         }, &sink);
         front.why = "a far jump";
         try sink.finish();
+        if (general) for (words[0..sink.n]) |w| if (general_only.isVectorWord(w)) return no("an instruction with a vector register");
         var mir = try finish(cx, &f, &sink, b.syms[0..b.nsym]);
         if (b.follow) {
             errdefer mir.deinit(gpa);

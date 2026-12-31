@@ -11,6 +11,7 @@ const as = x86_32.as;
 const Lower = @import("Lower.sig");
 const Module = @import("Module.sig");
 const machine = @import("machine.sig");
+const soft = @import("soft.sig");
 const x86_64 = @import("x86_64_text.sig");
 const Around = x86_64.Around;
 const Error = Module.Error;
@@ -258,7 +259,9 @@ pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
     };
     // Windows promises no more than words, and wants no more.
     const aligned: u32 = if (m.format == .coff) 4 else m.abi.stackAlign();
+    try soft.run(l);
     const conf: x86_32.Config = .{
+        .general = soft.isGeneral(l),
         .saved_gp = saved,
         .sse41 = m.features.sse41,
         .avx = m.features.avx,

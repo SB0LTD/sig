@@ -443,7 +443,8 @@ fn processor(job: *Job, x: *const cfront.Flags, s: *Setup) Error!void {
             .{ .fptoint, "FRINT" },
         }) |f| if (cpu.has(.aarch64, f[0])) try s.text.print(arena, "#define __ARM_FEATURE_{s} 1\n", .{f[1]});
         if (cpu.hasAll(.aarch64, &.{ .aes, .sha2 })) try s.text.print(arena, define, .{"__ARM_FEATURE_CRYPTO"});
-        try s.text.appendSlice(arena, "#define __ARM_NEON_FP 0xE\n#define __ARM_FEATURE_NUMERIC_MAXMIN 1\n#define __ARM_FEATURE_DIRECTED_ROUNDING 1\n");
+        if (!x.o.general_only) try s.text.appendSlice(arena, "#define __ARM_NEON_FP 0xE\n");
+        try s.text.appendSlice(arena, "#define __ARM_FEATURE_NUMERIC_MAXMIN 1\n#define __ARM_FEATURE_DIRECTED_ROUNDING 1\n");
     }
     try cpp_target.system(arena, &s.text, job.target);
 }
@@ -839,7 +840,8 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
     @import("protect.sig").set(&c, t) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else job.fail("-fstack-protector is not supported for this target", .{});
     var b: Backend = .{ .c = &c, .lines = &lines, .ehabi = if (!machine.isArm32(c.arch)) .none else if (s.o.exceptions or o.unwind_asked) .tables else .ends };
     const cpu: ?cxx.cpu.Cpu = if (c.arch == .x86_64 or c.arch == .aarch64) null else facts: {
-        const k = machine.clobbers(c.arch, c.abi);
+        var k = machine.clobbers(c.arch, c.abi);
+        if (o.general_only) k.sse = 0;
         break :facts .{
             .abi = c.abi,
             .first = machine.first(c.arch),
@@ -902,6 +904,8 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
             .emulated_tls = o.emulated_tls,
             .common = s.common,
             .general_only = o.general_only,
+            .soft = o.soft,
+            .implicit_float = o.implicit_float,
             .float_registers = if (!machine.isRiscV(c.arch)) 0 else if (c.riscv.d) 8 else if (c.riscv.f) 4 else 0,
             .microcontroller = c.arch == .thumb and !c.arm.thread_register,
         },
@@ -1366,6 +1370,53 @@ test "C by -fc-front=zpm" {
     for ([_][]const u8{ "main:", "call", "one", "undeclared" }) |part| try std.testing.expect(std.mem.find(u8, text, part) != null);
     try std.testing.expectEqual(Standard{ 11, .c99 }, standardOfC("gnu99").?);
     try std.testing.expectEqual(@as(?Standard, null), standardOfC("c++20"));
+}
+
+test "floats of kernels in general registers" {
+    const source =
+        \\typedef __builtin_va_list list;
+        \\#if defined __SSE__ || defined __SSE2__ || defined __ARM_NEON || defined __ARM_FP
+        \\#error
+        \\#endif
+        \\#ifdef __cplusplus
+        \\extern "C" {
+        \\#endif
+        \\struct mixed { double a; int b; };
+        \\struct big { long v[6]; } from, to;
+        \\double add(double a, double b) { return a * b + 1.5; }
+        \\float less(float a, float b) { return a < b ? -a : b; }
+        \\unsigned long whole(double a) { return (unsigned long)a; }
+        \\double from_whole(unsigned long a) { return a; }
+        \\struct mixed twice(struct mixed x) { x.a += x.a; x.b++; return x; }
+        \\double sum(int n, ...) { list ap; double r = 0; __builtin_va_start(ap, n); while (n--) r += __builtin_va_arg(ap, double); __builtin_va_end(ap); return r; }
+        \\double call(double x) { struct mixed m = { x, 2 }; m = twice(m); to = from; return sum(3, m.a, x, 2.0) + less(1, (float)x); }
+        \\#ifndef __i386__
+        \\long double same(long double x) { return x; }
+        \\#endif
+        \\void save(void *p) {
+        \\#ifdef __aarch64__
+        \\  __asm__ volatile("str q0, [%0]" : : "r"(p) : "memory");
+        \\#else
+        \\  __asm__ volatile("movups %%xmm0, (%0)" : : "r"(p) : "memory");
+        \\#endif
+        \\}
+        \\#ifdef __cplusplus
+        \\}
+        \\#endif
+        \\
+    ;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "x86_64-freestanding", "x86-freestanding", "aarch64-freestanding", "x86_64-uefi-sf" }) |triple| for ([_][]const u8{ "-O0", "-O2" }) |level| {
+        for ([_]cfront.Language{ .c, .c, .cpp }, 0..) |language, k| {
+            errdefer std.debug.print("{s} {s} {t} {d}\n", .{ triple, level, language, k });
+            const front = if (k == 1) "-fc-front=zpm" else "-fno-common";
+            // The compiler itself looks for other registers in the text, outside of `asm`.
+            try expectParts(try testTextAs(a, language, source, triple, &.{ front, "-S", level }), &.{ "add", "__muldf3", "__adddf3", "__fixdfdi", "__floatdidf" });
+            _ = try testTextAs(a, language, source, triple, &.{ front, "-c", level });
+        }
+    };
 }
 
 test "C by -fc-front=zpm for other systems and processors" {

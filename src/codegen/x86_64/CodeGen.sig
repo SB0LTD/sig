@@ -23,6 +23,7 @@ const abi = @import("abi.sig");
 const assembler = @import("../assembler.sig");
 const bits = @import("bits.sig");
 const encoder = @import("encoder.sig");
+const general_only = @import("../general_only.sig");
 const stack_protector = @import("../stack_protector.sig");
 const shell = @import("../shell.sig");
 const codegen_coverage = @import("../coverage.sig");
@@ -37,7 +38,8 @@ const FrameIndex = bits.FrameIndex;
 
 const InnerError = codegen.Error || error{OutOfRegisters};
 
-pub fn legalizeFeatures(_: *const std.Target) *const Air.Legalize.Features {
+pub fn legalizeFeatures(target: *const std.Target) *const Air.Legalize.Features {
+    if (Zcu.have_optimizer and general_only.needed(target)) return &@import("../opt.sig").legalize;
     return &all_features;
 }
 /// The optimizer takes these vectors whole; `generate` splits them where it does not.
@@ -45,6 +47,7 @@ pub fn keepsVectors(zcu: *Zcu, nav: InternPool.Nav.Index) bool {
     if (!Zcu.have_optimizer) return false;
     if (zcu.comp.environ_map.get("SIG_OPTIMIZER")) |x| if (std.mem.eql(u8, x, "off")) return false;
     const mod = zcu.navFileScope(nav).mod.?;
+    if (general_only.needed(&mod.resolved_target.result)) return false;
     return mod.sanitize_thread or @import("../opt.sig").Inliner.usable(mod);
 }
 pub const vector_features: *const Air.Legalize.Features = features: {
@@ -115,6 +118,14 @@ const all_features: Air.Legalize.Features = features: {
 /// https://github.com/ziglang/zig/issues/22419
 const hack_around_sema_opv_bugs = true;
 
+/// Where only general registers may be used (general_only.sig), and the optimizer did not take the
+/// function: its float operations become calls.
+const general_features: Air.Legalize.Features = features: {
+    var set = if (Zcu.have_optimizer) @import("../opt.sig").legalize else all_features;
+    for ([_]Air.Legalize.Feature{ .soft_f16, .soft_f32, .soft_f64, .soft_f80, .soft_f128 }) |x| set.insert(x);
+    break :features set;
+};
+
 const err_ret_trace_index: Air.Inst.Index = @fromBackingInt(@intCast(std.math.maxInt(u32)));
 
 gpa: Allocator,
@@ -162,6 +173,11 @@ mir_coverage: std.ArrayList(Mir.Inst.Index) = .empty,
 mir_places: @FieldType(Mir, "places") = .{},
 /// Whether to count for `-ffuzz`.
 coverage: bool = false,
+/// general_only.sig: `vectors` says that an instruction was made for other registers. Inline
+/// assembly may use what it likes.
+general: bool = false,
+vectors: bool = false,
+in_asm: bool = false,
 
 /// The value is an offset into the `Function` `code` from the beginning.
 /// To perform the reloc, write 32-bit signed little-endian integer
@@ -1154,6 +1170,17 @@ pub fn generate(
         x.air.deinit(gpa);
         x.liveness.deinit(gpa);
     };
+    function.general = general_only.needed(function.target);
+    const general_why = if (Zcu.have_optimizer) @import("../opt.sig").why else "";
+    if (!optimized and function.general) {
+        var parts: Air = .{ .instructions = (try air.instructions.toMultiArrayList().clone(gpa)).slice(), .extra = try air.extra.clone(gpa) };
+        errdefer if (split == null) parts.deinit(gpa);
+        try parts.legalize(pt, &general_features);
+        const liveness_ = try Air.Liveness.analyze(zcu, parts, ip);
+        split = .{ .air = parts, .liveness = liveness_ };
+        function.air = split.?.air;
+        function.liveness = split.?.liveness;
+    }
     if (!optimized and keepsVectors(zcu, func.owner_nav)) {
         // The usual way knows no such operations on vectors: again, with loops over the elements.
         split = whole: {
@@ -1177,6 +1204,7 @@ pub fn generate(
         error.OutOfRegisters => return function.fail("ran out of registers (Zig compiler bug)", .{}),
         else => |e| return e,
     };
+    if (!optimized and function.vectors) return function.fail(general_only.what, .{ ip.getNav(func.owner_nav).fqn.fmt(ip), general_why });
 
     if (!mod.strip) _ = try function.asmPseudo(.pseudo_dbg_end_none);
 
@@ -1698,7 +1726,19 @@ fn asmPlaceholder(self: *CodeGen) !Mir.Inst.Index {
     });
 }
 
+/// Notes an instruction that `general` does not allow.
+fn uses(self: *CodeGen, tag: Mir.Inst.FixedTag, regs: []const Register) void {
+    if (!self.general or self.in_asm) return;
+    // The coprocessor's instructions do not always name a register.
+    if (@tagName(tag[0])[0] == 'f') self.vectors = true;
+    for (regs) |reg| switch (reg.class()) {
+        .sse, .x87, .mmx => self.vectors = true,
+        else => {},
+    };
+}
+
 pub fn asmOpOnly(self: *CodeGen, tag: Mir.Inst.FixedTag) !void {
+    self.uses(tag, &.{});
     _ = try self.addInst(.{
         .tag = tag[1],
         .ops = .none,
@@ -1759,6 +1799,7 @@ pub fn asmPseudoRegisterImmediate(self: *CodeGen, ops: Mir.Inst.Ops, reg: Regist
 }
 
 pub fn asmRegister(self: *CodeGen, tag: Mir.Inst.FixedTag, reg: Register) !void {
+    self.uses(tag, &.{reg});
     _ = try self.addInst(.{
         .tag = tag[1],
         .ops = .r,
@@ -1846,6 +1887,7 @@ fn asmImmediateImmediate(self: *CodeGen, tag: Mir.Inst.FixedTag, imm1: Immediate
 }
 
 pub fn asmRegisterRegister(self: *CodeGen, tag: Mir.Inst.FixedTag, reg1: Register, reg2: Register) !void {
+    self.uses(tag, &.{ reg1, reg2 });
     _ = try self.addInst(.{
         .tag = tag[1],
         .ops = .rr,
@@ -1858,6 +1900,7 @@ pub fn asmRegisterRegister(self: *CodeGen, tag: Mir.Inst.FixedTag, reg1: Registe
 }
 
 pub fn asmRegisterImmediate(self: *CodeGen, tag: Mir.Inst.FixedTag, reg: Register, imm: Immediate) !void {
+    self.uses(tag, &.{reg});
     const ops: Mir.Inst.Ops, const i: u32 = switch (imm) {
         .signed => |s| .{ .ri_s, @bitCast(s) },
         .unsigned => |u| if (std.math.cast(u32, u)) |small|
@@ -1884,6 +1927,7 @@ pub fn asmRegisterRegisterRegister(
     reg2: Register,
     reg3: Register,
 ) !void {
+    self.uses(tag, &.{ reg1, reg2, reg3 });
     _ = try self.addInst(.{
         .tag = tag[1],
         .ops = .rrr,
@@ -1904,6 +1948,7 @@ pub fn asmRegisterRegisterRegisterRegister(
     reg3: Register,
     reg4: Register,
 ) !void {
+    self.uses(tag, &.{ reg1, reg2, reg3, reg4 });
     _ = try self.addInst(.{
         .tag = tag[1],
         .ops = .rrrr,
@@ -1925,6 +1970,7 @@ pub fn asmRegisterRegisterRegisterImmediate(
     reg3: Register,
     imm: Immediate,
 ) !void {
+    self.uses(tag, &.{ reg1, reg2, reg3 });
     _ = try self.addInst(.{
         .tag = tag[1],
         .ops = .rrri,
@@ -1949,6 +1995,7 @@ pub fn asmRegisterRegisterImmediate(
     reg2: Register,
     imm: Immediate,
 ) !void {
+    self.uses(tag, &.{ reg1, reg2 });
     _ = try self.addInst(.{
         .tag = tag[1],
         .ops = switch (imm) {
@@ -1976,6 +2023,7 @@ pub fn asmRegisterRegisterMemory(
     reg2: Register,
     m: Memory,
 ) !void {
+    self.uses(tag, &.{ reg1, reg2 });
     _ = try self.addInst(.{
         .tag = tag[1],
         .ops = .rrm,
@@ -1996,6 +2044,7 @@ fn asmRegisterRegisterMemoryRegister(
     m: Memory,
     reg3: Register,
 ) !void {
+    self.uses(tag, &.{ reg1, reg2, reg3 });
     _ = try self.addInst(.{
         .tag = tag[1],
         .ops = .rrmr,
@@ -2010,6 +2059,7 @@ fn asmRegisterRegisterMemoryRegister(
 }
 
 pub fn asmMemory(self: *CodeGen, tag: Mir.Inst.FixedTag, m: Memory) !void {
+    self.uses(tag, &.{});
     _ = try self.addInst(.{
         .tag = tag[1],
         .ops = .m,
@@ -2021,6 +2071,7 @@ pub fn asmMemory(self: *CodeGen, tag: Mir.Inst.FixedTag, m: Memory) !void {
 }
 
 pub fn asmRegisterMemory(self: *CodeGen, tag: Mir.Inst.FixedTag, reg: Register, m: Memory) !void {
+    self.uses(tag, &.{reg});
     _ = try self.addInst(.{
         .tag = tag[1],
         .ops = .rm,
@@ -2039,6 +2090,7 @@ fn asmRegisterMemoryRegister(
     m: Memory,
     reg2: Register,
 ) !void {
+    self.uses(tag, &.{ reg1, reg2 });
     _ = try self.addInst(.{
         .tag = tag[1],
         .ops = .rmr,
@@ -2058,6 +2110,7 @@ fn asmRegisterMemoryImmediate(
     m: Memory,
     imm: Immediate,
 ) !void {
+    self.uses(tag, &.{reg});
     if (switch (imm) {
         inline .signed, .unsigned => |x| std.math.cast(i16, x),
         .nav, .uav, .lazy_sym, .extern_func => unreachable,
@@ -2103,6 +2156,7 @@ fn asmRegisterRegisterMemoryImmediate(
     m: Memory,
     imm: Immediate,
 ) !void {
+    self.uses(tag, &.{ reg1, reg2 });
     _ = try self.addInst(.{
         .tag = tag[1],
         .ops = .rrmi,
@@ -2117,6 +2171,7 @@ fn asmRegisterRegisterMemoryImmediate(
 }
 
 pub fn asmMemoryRegister(self: *CodeGen, tag: Mir.Inst.FixedTag, m: Memory, reg: Register) !void {
+    self.uses(tag, &.{reg});
     _ = try self.addInst(.{
         .tag = tag[1],
         .ops = .mr,
@@ -2156,6 +2211,7 @@ fn asmMemoryRegisterRegister(
     reg1: Register,
     reg2: Register,
 ) !void {
+    self.uses(tag, &.{ reg1, reg2 });
     _ = try self.addInst(.{
         .tag = tag[1],
         .ops = .mrr,
@@ -2175,6 +2231,7 @@ fn asmMemoryRegisterImmediate(
     reg: Register,
     imm: Immediate,
 ) !void {
+    self.uses(tag, &.{reg});
     _ = try self.addInst(.{
         .tag = tag[1],
         .ops = .mri,
@@ -2262,20 +2319,22 @@ fn gen(
                 for (abi.SysV.c_abi_int_param_regs[info.gp_count..], info.gp_count..) |reg, reg_i|
                     try self.genSetMem(.{ .frame = reg_save_area_fi }, @intCast(reg_i * 8), .usize, .{ .register = reg }, .{});
 
-                try self.asmRegisterImmediate(.{ ._, .cmp }, .al, .u(info.fp_count));
-                const skip_sse_reloc = try self.asmJccReloc(.na, undefined);
+                if (!self.general) {
+                    try self.asmRegisterImmediate(.{ ._, .cmp }, .al, .u(info.fp_count));
+                    const skip_sse_reloc = try self.asmJccReloc(.na, undefined);
 
-                const vec_2_f64 = try pt.vectorType(.{ .len = 2, .child = .f64_type });
-                for (abi.SysV.c_abi_sse_param_regs[info.fp_count..], info.fp_count..) |reg, reg_i|
-                    try self.genSetMem(
-                        .{ .frame = reg_save_area_fi },
-                        @intCast(abi.SysV.c_abi_int_param_regs.len * 8 + reg_i * 16),
-                        vec_2_f64,
-                        .{ .register = reg },
-                        .{},
-                    );
+                    const vec_2_f64 = try pt.vectorType(.{ .len = 2, .child = .f64_type });
+                    for (abi.SysV.c_abi_sse_param_regs[info.fp_count..], info.fp_count..) |reg, reg_i|
+                        try self.genSetMem(
+                            .{ .frame = reg_save_area_fi },
+                            @intCast(abi.SysV.c_abi_int_param_regs.len * 8 + reg_i * 16),
+                            vec_2_f64,
+                            .{ .register = reg },
+                            .{},
+                        );
 
-                self.performReloc(skip_sse_reloc);
+                    self.performReloc(skip_sse_reloc);
+                }
             },
             .x86_64_win => {
                 for (abi.Win64.c_abi_int_param_regs[0..], 0..) |reg, reg_i|
@@ -175439,8 +175498,8 @@ noinline fn genInst(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
 
             .div_ceil, .div_ceil_optimized => unreachable,
 
-            // No soft-float `Legalize` features are enabled, so this instruction never appears.
-            .legalize_compiler_rt_call => unreachable,
+            // Of `general_features`.
+            .legalize_compiler_rt_call => try cg.airLibraryCall(inst),
 
             .work_item_id, .work_group_size, .work_group_id, .spirv_runtime_array_len => unreachable,
 
@@ -175818,7 +175877,7 @@ fn allocRegOrMemAdvanced(self: *CodeGen, ty: Type, inst: ?Air.Inst.Index, reg_ok
     if (reg_ok) need_mem: {
         if (std.math.isPowerOfTwo(abi_size) and abi_size <= @as(u32, max_abi_size: switch (ty.zigTypeTag(zcu)) {
             .float => switch (ty.floatBits(self.target)) {
-                16, 32, 64, 128 => 16,
+                16, 32, 64, 128 => if (self.general) 8 else 16,
                 80 => break :need_mem,
                 else => unreachable,
             },
@@ -175847,6 +175906,7 @@ fn allocRegOrMemAdvanced(self: *CodeGen, ty: Type, inst: ?Air.Inst.Index, reg_ok
 fn regClassForType(self: *CodeGen, ty: Type) Register.Class {
     const pt = self.pt;
     const zcu = pt.zcu;
+    if (general_only.needed(self.target)) return .general_purpose;
     if (self.floatBits(ty)) |float_bits| return switch (float_bits) {
         80 => .x87,
         else => .sse,
@@ -177906,6 +177966,28 @@ fn airCall(cg: *CodeGen, inst: Air.Inst.Index, modifier: std.lang.CallModifier, 
     return cg.finishAirResult(inst, result);
 }
 
+fn airLibraryCall(cg: *CodeGen, inst: Air.Inst.Index) !void {
+    const call = cg.air.unwrapCompilerRtCall(inst);
+    var tys: [4]Type = undefined;
+    var params: [4]InternPool.Index = undefined;
+    var vals: [4]MCValue = undefined;
+    if (call.args.len > tys.len) return cg.fail("a function of compiler_rt with {d} arguments", .{call.args.len});
+    const n = call.args.len;
+    for (call.args, tys[0..n], params[0..n], vals[0..n]) |ref, *ty, *param, *val| {
+        ty.* = cg.typeOf(ref);
+        param.* = ty.toIntern();
+        val.* = .{ .air_ref = ref };
+    }
+    const ret = try cg.genCall(.{ .extern_func = .{
+        .return_type = call.func.returnType().toIntern(),
+        .param_types = params[0..n],
+        .sym = call.func.name(cg.target),
+    } }, tys[0..n], vals[0..n], .{});
+    var bt = cg.liveness.iterateBigTomb(inst);
+    for (call.args) |ref| try cg.feed(&bt, ref);
+    return cg.finishAirResult(inst, if (cg.liveness.isUnused(inst)) .unreach else ret);
+}
+
 fn genCall(cg: *CodeGen, info: union(enum) {
     air: Air.Inst.Ref,
     extern_func: struct {
@@ -179356,6 +179438,8 @@ fn airBr(self: *CodeGen, inst: Air.Inst.Index) !void {
 
 fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
     @setEvalBranchQuota(1_100 + @typeInfo(Mir.Inst.Fixes).@"enum".field_names.len);
+    self.in_asm = true;
+    defer self.in_asm = false;
     const gpa = self.gpa;
     const pt = self.pt;
     const zcu = pt.zcu;
@@ -182972,7 +183056,7 @@ fn airVaArg(self: *CodeGen, inst: Air.Inst.Index) !void {
             const classes = std.mem.sliceTo(&abi.classifySystemV(promote_ty, zcu, self.target, .arg), .none);
             switch (classes[0]) {
                 .integer => {
-                    assert(classes.len == 1);
+                    if (classes.len != 1) return self.fail("TODO implement c_va_arg for {f} on SysV", .{promote_ty.fmt(zcu)});
 
                     try self.genSetReg(offset_reg, .c_uint, gp_offset, .{});
                     try self.asmRegisterImmediate(.{ ._, .cmp }, offset_reg, .u(
@@ -183127,6 +183211,7 @@ fn convertFloatVarArg(
     promote_mcv: MCValue,
 ) !void {
     assert(ty.toIntern() == .f32_type and promote_ty.toIntern() == .f64_type);
+    if (self.general) return self.fail("a variable argument that is an f32, with only general registers", .{});
     const dst_mcv = if (promote_mcv.isRegister())
         promote_mcv
     else
@@ -183655,7 +183740,7 @@ pub fn resolveCallingConventionValues(
             result.fp_count = param_sse_index;
         },
         .auto => {
-            result.stack_align = abi.zigcc.stack_align orelse .fromByteUnits(cg.vectorSize(.float));
+            result.stack_align = abi.zigcc.stack_align orelse .fromByteUnits(@max(16, cg.vectorSize(.float)));
 
             var param_gpr = abi.getCAbiIntParamRegs(cc);
             var param_x87 = abi.getCAbiX87ParamRegs(cc);
@@ -183991,7 +184076,7 @@ pub fn hasFeature(cg: *CodeGen, feature: std.Target.x86.Feature) bool {
             .x86_64 => null,
         },
         else => null,
-    } orelse cg.target.cpu.has(.x86, feature);
+    } orelse (cg.target.cpu.has(.x86, feature) and !(general_only.isVector(feature) and general_only.needed(cg.target)));
 }
 
 pub fn typeOf(self: *CodeGen, inst: Air.Inst.Ref) Type {

@@ -121,16 +121,16 @@ pub fn classifyWindows(init_ty: Type, zcu: *Zcu, target: *const std.Target, ctx:
             0 => .none,
             1, 2, 4, 8 => .integer,
             else => switch (ty.zigTypeTag(zcu)) {
-                .int => .win_i128,
+                .int => if (general_only.needed(target)) .memory else .win_i128,
                 .@"struct", .@"union" => if (ty.containerLayout(zcu) != .@"bitpack" or
-                    target.abi.float() == .soft) .memory else .win_i128,
+                    general_only.needed(target)) .memory else .win_i128,
                 else => .memory,
             },
         },
         .noreturn => unreachable,
         .float => switch (ty.floatBits(target)) {
             else => unreachable,
-            16, 32, 64 => if (target.abi.float() == .soft) .integer else .sse,
+            16, 32, 64 => if (general_only.needed(target)) .integer else .sse,
             80, 128 => .memory,
         },
         .vector => {
@@ -141,6 +141,10 @@ pub fn classifyWindows(init_ty: Type, zcu: *Zcu, target: *const std.Target, ctx:
                 ty = elem_ty;
                 continue;
             }
+            if (general_only.needed(target)) return switch (ty.abiSize(zcu)) {
+                1, 2, 4, 8 => .integer,
+                else => .memory,
+            };
             const reg_size: u64, const split_class: Class = if (target.cpu.has(.x86, .avx512f))
                 .{ 64, .sse_per_zword }
             else if (target.cpu.has(.x86, .avx))
@@ -193,7 +197,7 @@ pub fn classifySystemV(ty: Type, zcu: *Zcu, target: *const std.Target, ctx: Cont
             if (bits <= 64 * 4) return Class.four_integers;
             return Class.stack;
         },
-        .float => if (target.abi.float() == .soft) switch (ty.floatBits(target)) {
+        .float => if (general_only.needed(target)) switch (ty.floatBits(target)) {
             else => unreachable,
             16, 32, 64 => return Class.one_integer,
             80, 128 => return Class.two_integers,
@@ -222,6 +226,10 @@ pub fn classifySystemV(ty: Type, zcu: *Zcu, target: *const std.Target, ctx: Cont
         .vector => {
             const len = ty.vectorLen(zcu);
             if (len == 0) return Class.zero_bit;
+            if (general_only.needed(target)) {
+                const whole = ty.abiSize(zcu);
+                return if (whole <= 8) Class.one_integer else if (whole <= 16) Class.two_integers else Class.stack;
+            }
             const elem_ty = ty.childType(zcu);
             if (elem_ty.toIntern() == .bool_type) {
                 if (len <= 32) return Class.one_integer;
@@ -651,6 +659,7 @@ const std = @import("std");
 const assert = std.safety.assert;
 const testing = std.testing;
 
+const general_only = @import("../general_only.sig");
 const InternPool = @import("../../InternPool.sig");
 const Register = @import("bits.sig").Register;
 const RegisterManagerFn = @import("../../register_manager.sig").RegisterManager;
