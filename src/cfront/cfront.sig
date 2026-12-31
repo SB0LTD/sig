@@ -1439,6 +1439,30 @@ test "C to text: M68k reaches the outside through tables where the program may m
     for ([_][]const u8{ "\tbsr.l out@PLTPC\n", "far@GOTPC" }) |x| try testing.expect(std.mem.find(u8, text, x) != null);
 }
 
+test "long double on M68k is that of the 68881" {
+    const source =
+        \\typedef long double L;
+        \\L k = -1.5L; char size[sizeof(L) == 12 ? 1 : -1]; L other(int, L);
+        \\L f(L a, L b) { return a * b + other(1, a) / 3; }
+        \\int less(L a, L b) { return a < b; } int same(L a, L b) { return a == b; }
+        \\unsigned long long big(L a) { return (unsigned long long)a; } int cut(L a) { return (int)a; }
+        \\L of(unsigned long long a, double b) { return (L)a - b; } float narrow(L a) { return -a; }
+        \\_Complex long double times(_Complex long double a, _Complex long double b) { return a * b; }
+        \\
+    ;
+    for ([_][]const u8{ "-O0", "-O2" }) |level| {
+        var c: Case = try .init("m68k-linux-musl");
+        defer c.deinit();
+        const text = try testCompile(&c, source, .c, &.{ level, "-S" });
+        for ([_][]const u8{ "\tfmul.x (%a1), %fp0\n", "\tfdiv.x (%a1), %fp0\n", "\tfsolt %d0\n", "\tfseq %d0\n", "\tfintrz.x (%a1), %fp0\n", "\tfmove.x (%a0), %fp0\n", "__mulxc3" }) |x|
+            try testing.expect(std.mem.find(u8, text, x) != null);
+        // The exponent, 16 bits of nothing, the digits.
+        try testing.expect(std.mem.find(u8, text, "0xbfff0000c0000000") != null);
+        const object = try testCompile(&c, source, .c, &.{ level, "-c" });
+        try testing.expect(std.mem.startsWith(u8, object, "\x7fELF\x01\x02"));
+    }
+}
+
 test "inline assembly, on every processor" {
     inline for (.{
         .{ "x86-linux-musl", "int f(int n, int a) { int r; __asm__ __volatile__(\"int $128\" : \"=a\"(r) : \"a\"(n), \"b\"(a) : \"memory\"); return r; }\n" },

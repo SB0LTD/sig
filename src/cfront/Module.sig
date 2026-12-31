@@ -1075,6 +1075,11 @@ pub fn pooled(m: *Module, bytes: []const u8, alignment: u32) Error!u32 {
     if (m.arch.isBig()) turn(own, own.len);
     return m.constant(own, alignment);
 }
+/// The same for a long double of 80 bits.
+pub fn pooled80(m: *Module, bytes: *const [10]u8) Error!u32 {
+    if (m.arch == .m68k) return m.constant(&opt.m68k_long.bytes(bytes), 4);
+    return m.constant(&(bytes.* ++ @as([6]u8, @splat(0))), 16);
+}
 /// The bytes of a string literal, of which Aro keeps wide characters as this machine has them.
 pub fn literal(m: *Module, node: Node.Index) Error!?[]const u8 {
     const v = m.tree.value_map.get(node) orelse return null;

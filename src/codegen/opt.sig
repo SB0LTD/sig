@@ -135,6 +135,8 @@ pub const Conv = struct {
     /// Of a function with variable arguments: where they are when it begins.
     va: ?VarArgs = null,
     trace: ?Trace = null,
+    /// M68k: the result is an f80 in fp0, which only the library's instructions reach.
+    fp0: bool = false,
 
     pub const Ret = union(enum) {
         value: Passed,
@@ -575,6 +577,8 @@ pub const Inliner = struct {
         if (f.n > 1200) return;
         // Its operands are part of this function's AIR.
         for (b.syms[0..b.nsym]) |x| if (x == .assembly) return no("inline assembly");
+        // Between two functions nothing keeps floats away from it.
+        if (b.fp0) return no("a result in fp0");
         const k = try gpa.create(Kept);
         errdefer gpa.destroy(k);
         const i = try gpa.dupe(ir.Inst, f.insts[0..f.n]);
@@ -788,6 +792,8 @@ pub const Build = struct {
     next_arg: usize = 0,
     ret: Conv.Ret = .{ .value = .{} },
     ret_ptr: V = none,
+    /// `Conv.fp0` of this function.
+    fp0: bool = false,
     /// `Conv.pop` of this function.
     pop: u32 = 0,
     /// The function that is called now is one of the compiler's library.
@@ -1046,7 +1052,7 @@ pub const Build = struct {
                 // Bits that only the library computes with.
                 16 => out.add(off, .i16),
                 // Without a type in C it is a structure of these two, on every processor.
-                80 => if (b.f.big and std.sig.target.compilerRtFloatAbi(b.cg.target, 80) == .hard) out.add(off + 2, .i64) and out.add(off, .i16) else out.add(off, .i64) and out.add(off + 8, .i16),
+                80 => if (b.f.big and std.sig.target.compilerRtFloatAbi(b.cg.target, 80) == .hard) out.add(off + @as(u64, if (b.cg.arch == .m68k) 4 else 2), .i64) and out.add(off, .i16) else out.add(off, .i64) and out.add(off + 8, .i16),
                 128 => out.add(off + b.halfAt(0), .i64) and out.add(off + b.halfAt(1), .i64),
                 else => false,
             },
@@ -2210,12 +2216,23 @@ pub const Build = struct {
         // Tells the inliner to leave it.
         if (alone or ret_ty.isNoReturn(zcu)) b.f.call(r[0]).noreturn_ = 1;
         if (ret_ty.isNoReturn(zcu)) return null;
+        if (cv.fp0) {
+            // Before anything else uses floats.
+            const to = try b.fresh(b.tySize(ret_ty), b.tyAlign(ret_ty));
+            try b.moveFp0("__m68k_store_fp0", to);
+            return try b.read(ret_ty, to, 0, false);
+        }
         if (ret_mem != none) {
             if (b.flat(ret_ty) == null) return try b.keep(&.{ret_mem});
             return try b.read(ret_ty, ret_mem, 0, false);
         }
         if (!ret_ty.hasRuntimeBits(zcu)) return @as([]const V, &.{});
         return try b.join(ret_ty, r[0..rp.n], &rp);
+    }
+    /// See compiler_rt/m68k.sig.
+    fn moveFp0(b: *Build, name: []const u8, at: V) Error!void {
+        const cc = b.cg.target.cCallingConvention() orelse return no("calling convention of the library");
+        _ = try b.emitCall(cc, try b.number(.{ .name = name }), none, &.{at}, &.{ir.Loc.stack(0)}, 4, &.{});
     }
     /// A function of the library by its types, called as the system's C functions are.
     fn library(b: *Build, name: []const u8, cc: std.lang.CallingConvention, ret: Type, types: []const Type, args: []const []const V) Error![]const V {
@@ -2311,7 +2328,7 @@ pub const Build = struct {
         const zcu = b.cg.pt.zcu;
         var out: [40]V = undefined;
         var ps: Pieces = .{};
-        if (ty.hasRuntimeBits(zcu)) switch (b.ret) {
+        if (ty.hasRuntimeBits(zcu) and !b.fp0) switch (b.ret) {
             .memory => |m| {
                 if (from == none) try b.write(ty, b.ret_ptr, 0, x, false);
                 out[0] = b.ret_ptr;
@@ -2323,6 +2340,12 @@ pub const Build = struct {
                 try b.split(ty, y, &ps, &out, m.extend);
             },
         };
+        if (b.fp0) {
+            // Nothing between this and the return uses floats.
+            const at = try b.fresh(b.tySize(ty), b.tyAlign(ty));
+            try b.write(ty, at, 0, if (from == none) x else try b.read(ty, from, 0, false), false);
+            try b.moveFp0("__m68k_load_fp0", at);
+        }
         if (b.trace_back != none and b.trace != none) {
             if (ps.n == out.len) return no("return place");
             out[ps.n] = b.trace;
@@ -2492,6 +2515,7 @@ pub const Build = struct {
         var cv: Conv = undefined;
         try b.convention(info, &.{}, false, &cv);
         b.ret = cv.ret;
+        b.fp0 = cv.fp0;
         b.pop = cv.pop;
         b.stack_in = cv.stack;
         if (cv.ret == .memory and cv.ret.memory.own) {

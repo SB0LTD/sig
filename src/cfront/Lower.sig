@@ -34,6 +34,7 @@ const more = @import("more_text.sig");
 const z_text = @import("z_text.sig");
 const m68k = @import("m68k_text.sig");
 const avr = @import("avr_text.sig");
+const m68k_long = opt.m68k_long;
 const wasm = @import("wasm_text.sig");
 pub const Error = Module.Error;
 
@@ -1003,7 +1004,7 @@ fn naturalAlign(comp: *const aro.Compilation, qt: QualType) u32 {
 }
 pub fn abiRep(l: *Lower, rep: Rep, size: u64) Error!cabi.Type {
     if (rep == .quad and l.m.arch.isPpc()) return l.m.fail(l.g.tok, "not supported yet: long double of 128 bits as an argument or result, or arithmetic with it, on PowerPC", .{});
-    if (rep == .x87 and !machine.isX86(l.m.arch)) return l.noLong();
+    if (rep == .x87 and !machine.isX86(l.m.arch) and l.m.arch != .m68k) return l.noLong();
     if (rep == .half and (l.m.arch == .s390x or l.m.arch.isSparc() or l.m.arch == .m68k or l.m.arch == .avr or machine.isWasm(l.m.arch))) return l.m.fail(l.g.tok, "not supported: _Float16 as an argument or result, or arithmetic with it, on this processor", .{});
     const leaf = try l.arena.alloc(cabi.Leaf, 1);
     // A long double of 80 bits: 12 bytes with an alignment of 4 where registers have 32 bits.
@@ -1280,7 +1281,7 @@ fn returnValue(l: *Lower, x: Value) Error!void {
                 np = 1;
             }
         },
-        .x87 => {
+        .x87 => if (l.m.arch == .m68k) try m68k_long.give(l, x.at) else {
             const r = try l.addr(x.at);
             const text = if (n == 2) "\tfldt 16(%rcx)\n\tfldt (%rcx)\n" else "\tfldt (%rcx)\n";
             _ = try l.x87Blob(text, &.{.{ r, Loc.gp(1) }}, .{});
@@ -1401,7 +1402,7 @@ fn x87Blob(l: *Lower, text: []const u8, args: []const [2]u32, o: Blob) Error![2]
     };
     return l.blob(t, args, o);
 }
-/// The 68881 has the same numbers as the x87, but no text for them is here yet.
+/// The 68881 has the same numbers: opt/m68k_long.sig has its text.
 fn noLong(l: *Lower) Error {
     return l.m.fail(l.g.tok, "not supported yet: long double of 80 bits as an argument or result, or arithmetic with it, on this processor", .{});
 }
@@ -1510,7 +1511,7 @@ pub fn call(l: *Lower, target: Target, abi: cabi.Abi, vararg: bool, rep: Rep, rt
                     .pair => |x| for ([2]u32{ 0, 8 }, 0..) |behind, i| {
                         try list.append(gpa, .{ x[if (l.isBig()) 1 - i else i], Loc.stack(off + behind) });
                     },
-                    .at => |from| try l.pushMemory(&list, from, if (a.t.leaves.len == 1 and a.t.leaves[0].kind == .x87) 10 else a.t.size, off + if (l.isBig()) cabi.State.inset(abi, a.t) else 0),
+                    .at => |from| try l.pushMemory(&list, from, if (a.t.leaves.len == 1 and a.t.leaves[0].kind == .x87 and l.m.arch != .m68k) 10 else a.t.size, off + if (l.isBig()) cabi.State.inset(abi, a.t) else 0),
                 }
             },
         }
@@ -1549,7 +1550,7 @@ pub fn call(l: *Lower, target: Target, abi: cabi.Abi, vararg: bool, rep: Rep, rt
         .ignore, .stack => return .none,
         .pointer => return if (rep == .wide) l.readRep(rep, dst, false) else .{ .at = dst },
         .x87 => {
-            _ = try l.x87Blob(if (r.n == 2) "\tfstpt (%rcx)\n\tfstpt 16(%rcx)\n" else "\tfstpt (%rcx)\n", &.{.{ try l.addr(dst), Loc.gp(1) }}, .{});
+            if (l.m.arch == .m68k) try m68k_long.take(l, dst) else _ = try l.x87Blob(if (r.n == 2) "\tfstpt (%rcx)\n\tfstpt 16(%rcx)\n" else "\tfstpt (%rcx)\n", &.{.{ try l.addr(dst), Loc.gp(1) }}, .{});
             return .{ .at = dst };
         },
         .parts => {},
@@ -2016,7 +2017,7 @@ pub fn toInt(l: *Lower, x: Value, from: Rep, to: Int) Error!V {
             const v = try l.conv(.fptosi, wide, t, x.v);
             return l.wrap(if (to.ty.size() < 4) try l.conv(.trunc, to.ty, .i32, v) else v, to, null);
         },
-        .x87 => return l.wrap(try l.x87ToInt(x.at, to), to, null),
+        .x87 => return l.wrap(if (l.m.arch == .m68k) try m68k_long.toInt(l, x.at, to.ty, to.signed, try l.temp(8, 8)) else try l.x87ToInt(x.at, to), to, null),
         .quad => {
             const name = if (to.ty.size() == 8) (if (to.signed) "__fixtfdi" else "__fixunstfdi") else if (to.signed or to.ty.size() < 4) "__fixtfsi" else "__fixunstfsi";
             const r: Rep = if (to.ty.size() == 8) i64_rep else i32_rep;
@@ -2118,6 +2119,7 @@ pub fn convert(l: *Lower, x: Value, from: Rep, to: Rep) Error!Value {
             .wide => |i| return l.callNamed(if (t == .f32) (if (i.signed) "__floattisf" else "__floatuntisf") else if (i.signed) "__floattidf" else "__floatuntidf", to, &.{x}, &.{from}),
             .flt => |s| return .{ .v = if (s == t) x.v else try l.conv(if (t == .f64) .fpext else .fptrunc, t, s, x.v) },
             .x87 => {
+                if (l.m.arch == .m68k) return .{ .v = try m68k_long.toFloat(l, t, x.at, try l.temp(8, 8)) };
                 const d = try l.temp(8, 8);
                 try l.x87(if (t == .f32) "\tfldt (%rcx)\n\tfstps (%rax)\n" else "\tfldt (%rcx)\n\tfstpl (%rax)\n", d, x.at, null);
                 return .{ .v = try l.load(t, d, false) };
@@ -2131,6 +2133,19 @@ pub fn convert(l: *Lower, x: Value, from: Rep, to: Rep) Error!Value {
             else => return .{ .v = try l.halfToFloat(none) },
         },
         .x87 => {
+            if (l.m.arch == .m68k) {
+                if (from == .x87) return x;
+                const d = try l.temp(12, 4);
+                const s = try l.temp(8, 8);
+                switch (from) {
+                    .flt => |t| try m68k_long.fromFloat(l, t, x.v, s, d),
+                    .int => |i| try m68k_long.fromInt(l, try l.resize(x.v, i, .i64), i.signed or i.ty != .i64, s, d),
+                    .wide => |i| return l.callNamed(if (i.signed) "__floattixf" else "__floatuntixf", to, &.{x}, &.{from}),
+                    .quad => return l.callNamed("__trunctfxf2", to, &.{x}, &.{from}),
+                    else => return error.Unsupported,
+                }
+                return .{ .at = d };
+            }
             const d = try l.temp(16, 16);
             switch (from) {
                 .x87 => return x,
@@ -2242,6 +2257,17 @@ pub fn arith(l: *Lower, op: Tag, rep: Rep, a: Value, b: Value) Error!Value {
         }, t, a.v, b.v) },
         .wide => |i| return .{ .pair = try l.wideArith(op, i, a.pair, b.pair) },
         .x87 => {
+            if (l.m.arch == .m68k) {
+                const d = try l.temp(12, 4);
+                try m68k_long.arith(l, switch (op) {
+                    .add_expr => .add,
+                    .sub_expr => .sub,
+                    .mul_expr => .mul,
+                    .div_expr => .div,
+                    else => return error.Unsupported,
+                }, a.at, b.at, d);
+                return .{ .at = d };
+            }
             const d = try l.temp(16, 16);
             const ins = switch (op) {
                 .add_expr => "fadd",
@@ -2422,6 +2448,7 @@ pub fn compare(l: *Lower, op: Tag, rep: Rep, a: Value, b: Value) Error!V {
             return l.sel(.i8, same, try l.cmp(low, .i64, a.pair[0], b.pair[0]), try l.cmp(cc, .i64, a.pair[1], b.pair[1]));
         },
         .x87 => {
+            if (l.m.arch == .m68k) return m68k_long.compare(l, cc, a.at, b.at);
             // Unordered sets carry: only "above" and "above or equal" are safe.
             const swap = cc == .ult or cc == .ule;
             const take = switch (cc) {

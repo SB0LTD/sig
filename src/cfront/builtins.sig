@@ -598,7 +598,10 @@ fn floatConstant(l: *Lower, rep: Rep, x: f128) Error!Value {
     };
     switch (rep) {
         .flt => |t| return .{ .v = try l.floatCon(t, if (t == .f32) @as(u32, @bitCast(@as(f32, @floatCast(x)))) else @bitCast(@as(f64, @floatCast(x)))) },
-        .x87 => std.mem.writeInt(u80, b[0..10], @bitCast(@as(f80, @floatCast(x))), .little),
+        .x87 => {
+            std.mem.writeInt(u80, b[0..10], @bitCast(@as(f80, @floatCast(x))), .little);
+            return .{ .at = .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.pooled80(b[0..10]) }) } };
+        },
         .quad => std.mem.writeInt(u128, &b, @bitCast(x), .little),
         else => return error.Unsupported,
     }
@@ -657,7 +660,7 @@ fn floats(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Er
         };
         switch (r) {
             .flt => |t| return .{ .v = try l.floatCon(t, if (t == .f32) 0x7fa0_0000 else 0x7ff4_0000_0000_0000) },
-            .x87 => return .{ .at = .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.constant(&.{ 0, 0, 0, 0, 0, 0, 0, 0xa0, 0xff, 0x7f, 0, 0, 0, 0, 0, 0 }, 16) }) } },
+            .x87 => return .{ .at = .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.pooled80(&.{ 0, 0, 0, 0, 0, 0, 0, 0xa0, 0xff, 0x7f }) }) } },
             .quad => return .{ .at = .{ .p = try l.add(.{ .op = .sym, .ty = l.ptr, .aux = try l.m.pooled(&.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0xff, 0x7f }, 16) }) } },
             else => return l.no(node, name),
         }

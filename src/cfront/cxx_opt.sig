@@ -15,6 +15,7 @@ pub const testing = opt.testing;
 pub const optimize = opt.optimize;
 pub const avr_asm = opt.avr_asm;
 pub const m68k_asm = opt.m68k_asm;
+pub const m68k_long = opt.m68k_long;
 pub const wasm = opt.wasm;
 pub const arm32 = opt.arm32;
 pub const x86_32 = opt.x86_32;
