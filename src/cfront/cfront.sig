@@ -1437,6 +1437,34 @@ test "floats of 16 bits" {
     , &.{ "x86_64-linux-musl", "aarch64-linux-musl", "riscv64-linux-musl", "arm-linux-musleabihf" }, "-Wall");
 }
 
+test "vectors: their size and alignment, of bool, and by the number of elements" {
+    try testEverywhere(
+        \\typedef float f3 __attribute__((ext_vector_type(3)));
+        \\typedef float f4 __attribute__((ext_vector_type(4)));
+        \\typedef char c16 __attribute__((vector_size(16)));
+        \\_Static_assert(sizeof(f3) == 16 && sizeof(c16) == 16 && _Alignof(c16) >= 8, "");
+        \\static f4 twice(f4 a) { return a * 2.0f + (f4)(1, 2, 3, a[0]) + (f4)(4); }
+        \\float use(float x) { f4 a = x; return twice(a)[2]; }
+    , &.{ "x86_64-linux-musl", "aarch64-linux-musl", "riscv64-linux-musl", "arm-linux-musleabihf", "x86-linux-musl" }, "-Wall");
+    try testEverywhere(
+        \\typedef _Bool b4 __attribute__((ext_vector_type(4)));
+        \\typedef _Bool b128 __attribute__((ext_vector_type(128)));
+        \\typedef _Bool b256 __attribute__((ext_vector_type(256)));
+        \\_Static_assert(sizeof(b4) == 1 && sizeof(b256) == 32, "");
+        \\b4 four(b4 a, b4 b) { b4 r = { 1, 0, a[1], 1 }; r[3] = b[2]; return (a & b) | ~r; }
+        \\b128 many(b128 a) { a[100] = 1; return a; }
+        \\b256 more(b256 a) { b128 x = { 1 }; a[200] = many(x)[100]; return a; }
+        \\typedef unsigned long long q3 __attribute__((vector_size(24)));
+        \\typedef double d3 __attribute__((vector_size(24)));
+        \\typedef unsigned u16 __attribute__((vector_size(64)));
+        \\q3 a(q3 x) { return x + 1; } d3 b(d3 x) { return x + 1; } u16 c(u16 x) { return x + 1; }
+        \\double all(q3 x, d3 y, u16 z) { return a(x)[2] + b(y)[2] + c(z)[15]; }
+    , &.{"x86_64-linux-musl"}, "-Wall");
+    var c: Case = try .init("x86_64-linux-musl");
+    defer c.deinit();
+    try testing.expectError(error.Failed, testFails(&c, "typedef int v __attribute__((vector_size(32))); v f(v a) { return a; }", &.{ "-c", "-mavx2" }));
+}
+
 test "builtins that are no functions" {
     try testEverywhere(
         \\typedef float f4 __attribute__((vector_size(16)));

@@ -921,16 +921,16 @@ pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
             again.name = "";
             try ops.append(l.arena, again);
         };
-        const dot = if (m.format == .macho) "L" else ".L";
-        const n = m.number + 1; // the one `expanded` takes
-        const end = try m.fmtText("{s}ag{d}_end", .{ dot, n });
+        // Numbers, which the text may have more than once: this function may be copied into others.
+        // They stand behind everything that names them.
+        const end = "71000f";
         try ways.appendSlice(l.arena, try wayText(l, loc, 0, end));
         for (a.labels, 0..) |x, k| {
-            const label = try m.fmtText("{s}ag{d}_{d}", .{ dot, n, k });
+            const label = try m.fmtText("{d}f", .{71001 + k});
             try ops.append(l.arena, .{ .name = tree.tokSlice(x.get(tree).addr_of_label.label_tok), .value = .{ .label = label } });
-            try ways.print(l.arena, "{s}:\n{s}", .{ label, try wayText(l, loc, k + 1, end) });
+            try ways.print(l.arena, "{d}:\n{s}", .{ 71001 + k, try wayText(l, loc, k + 1, end) });
         }
-        try ways.print(l.arena, "{s}:\n", .{end});
+        try ways.appendSlice(l.arena, "71000:\n");
     }
     // Before anything changes them; what is above leaves them as they are.
     for (outs) |*it| if (it.cc) |cc| try ways.appendSlice(l.arena, try conditionText(l, cc, it.reg.?));

@@ -217,6 +217,7 @@ fn elementwise(l: *Lower, node: Node.Index, x: Node.BuiltinCall, op: []const u8)
     const args = xs[0..x.args.len];
     const qt = x.args[0].qt(l.tree);
     const c = l.vectorOf(qt) orelse return lane(l, node, op, qt, l.repOf(qt), args);
+    if (c.bits) return l.no(node, "this builtin with vectors of bool");
     const t = try l.temp(x.qt.sizeof(l.comp), 16);
     for (0..c.len) |i| {
         const off = @as(i64, @intCast(i)) * c.size;
@@ -314,6 +315,7 @@ fn intLane(l: *Lower, node: Node.Index, op: []const u8, i: Int, xs: []const Valu
 
 fn reduce(l: *Lower, node: Node.Index, arg: Node.Index, op: []const u8) Error!Value {
     const c = l.vectorOf(arg.qt(l.tree)) orelse return l.no(node, "this builtin with this type");
+    if (c.bits) return l.no(node, "this builtin with vectors of bool");
     const from = (try l.expr(arg)).at;
     const tag: std.meta.Tag(Node) = if (eql(u8, op, "add"))
         .add_expr
