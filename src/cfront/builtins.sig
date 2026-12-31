@@ -14,6 +14,7 @@ const QualType = aro.QualType;
 const Lower = @import("Lower.sig");
 const Module = @import("Module.sig");
 const machine = @import("machine.sig");
+const vectors = @import("x86_vectors.sig");
 const Error = Lower.Error;
 const Value = Lower.Value;
 const Rep = Lower.Rep;
@@ -28,6 +29,8 @@ pub fn call(l: *Lower, node: Node.Index, x: Node.BuiltinCall) Error!Value {
     if (starts(u8, name, "__atomic_") or starts(u8, name, "__sync_") or starts(u8, name, "__c11_atomic_")) return atomic(l, node, x, name);
     if (std.mem.cutPrefix(u8, name, "__builtin_")) |base| {
         if (starts(u8, base, "__") and ends(u8, base, "_chk")) return checked(l, node, x, name, base);
+        if (starts(u8, base, "ia32_")) if (machine.isX86(l.m.arch)) if (try vectors.builtin(l, node, x.args, x.qt, base["ia32_".len..])) |v| return v;
+        if (try vectors.general(l, node, x.args, x.qt, base)) |v| return v;
         if (try own(l, node, x, base)) |v| return v;
         if (@TypeOf(l.comp.builtins).fromName(l.comp, base) != null) return external(l, name, base, x, x.args.len);
         return l.no(node, name);
@@ -47,6 +50,7 @@ pub fn library(l: *Lower, name: []const u8, node: Node.Index, c: Node.Call) Erro
         return .{ .v = try l.allocate(n, 16) };
     }
     if (starts(u8, name, "__builtin_")) return l.no(node, name);
+    if (try vectors.library(l, node, name, c)) |v| return v;
     return simple(l, name, c.args);
 }
 

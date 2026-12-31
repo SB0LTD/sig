@@ -18,6 +18,7 @@ const Data = @import("Data.sig");
 const Lower = @import("Lower.sig");
 const machine = @import("machine.sig");
 const wasm_text = @import("wasm_text.sig");
+const inlining = @import("always_inline.sig");
 
 const Module = @This();
 
@@ -145,6 +146,8 @@ pub const Sym = struct {
         /// Instructions to put where a call would be.
         blob,
     };
+    /// Of a blob: other functions use it too.
+    keep: bool = false,
 };
 
 pub const Global = struct {
@@ -180,6 +183,13 @@ pub const Global = struct {
     returns_twice: bool = false,
     naked: bool = false,
     interrupt: bool = false,
+    always_inline: bool = false,
+    /// x86: what `target("...")` makes of the features of the command line, and its text.
+    x86: ?opt.x86_lower.Set = null,
+    x86_text: []const u8 = "",
+    /// x86: the body of a function that is put in place; see always_inline.sig.
+    kept: ?*const inlining.Kept = null,
+    keeping: enum { no, now, never } = .no,
     visibility: ?Visibility = null,
     section: ?[]const u8 = null,
     /// WebAssembly: names outside of the module.
@@ -220,6 +230,9 @@ arch: Arch,
 format: Format,
 abi: opt.cabi.Abi,
 features: opt.select.Features,
+/// x86: the features of the function at hand, and those of the command line.
+x86: opt.x86_lower.Set = .{},
+x86_all: opt.x86_lower.Set = .{},
 lse: bool = false,
 arm: Arm = .{},
 riscv: RiscV = .{},
@@ -648,6 +661,8 @@ fn addAttributes(m: *Module, g: *Global, node: Node.Index) Error!void {
             .noreturn => g.noreturn_ = true,
             .returns_twice => g.returns_twice = true,
             .naked => g.naked = true,
+            .always_inline => g.always_inline = true,
+            .target => |t| try @import("x86_vectors.sig").target(m, g, t.options),
             .interrupt, .interrupt_handler => {
                 if (m.arch == .m68k) return m.fail(g.tok, "functions that an interrupt calls are not supported on this processor", .{});
                 g.interrupt = true;
