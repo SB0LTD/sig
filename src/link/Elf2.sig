@@ -11659,6 +11659,11 @@ fn loadObject(
                             ),
                             std.elf.SHN_COMMON => .COMMON,
                         },
+                        .GNU_IFUNC => return diags.failParse(
+                            path,
+                            "function {q} is chosen when the program starts (STT_GNU_IFUNC), which this linker does not support",
+                            .{name},
+                        ),
                         .FILE, _ => continue,
                     };
 
