@@ -2733,7 +2733,8 @@ pub const Expr = enum(u32) {
     pub fn slice(index: Expr, wasm: *const Wasm) [:end]const u8 {
         const start_slice = wasm.string_bytes.items[@backingInt(index)..];
         const end_pos = Object.exprEndPos(start_slice, 0) catch |err| switch (err) {
-            error.InvalidInitOpcode => unreachable,
+            // `Object.parse` checked it.
+            error.InvalidInitOpcode, error.MalformedObject => unreachable,
         };
         return start_slice[0..end_pos :end];
     }

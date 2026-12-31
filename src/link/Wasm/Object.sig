@@ -299,7 +299,7 @@ pub fn parse(
 
     var pos: usize = 0;
 
-    if (!std.mem.eql(u8, bytes[0..std.wasm.magic.len], &std.wasm.magic)) return error.BadObjectMagic;
+    if (bytes.len < 8 or !std.mem.eql(u8, bytes[0..std.wasm.magic.len], &std.wasm.magic)) return error.BadObjectMagic;
     pos += std.wasm.magic.len;
 
     const version = std.mem.readInt(u32, bytes[pos..][0..4], .little);
@@ -335,33 +335,34 @@ pub fn parse(
     while (pos < bytes.len) : (wasm.object_total_sections += 1) {
         const section_index: Wasm.ObjectSectionIndex = @fromBackingInt(@intCast(wasm.object_total_sections));
 
-        const section_tag: std.wasm.Section = @fromBackingInt(@intCast(bytes[pos]));
+        const section_tag: std.wasm.Section = @fromBackingInt(bytes[pos]);
         pos += 1;
 
-        const len, pos = readLeb(u32, bytes, pos);
+        const len, pos = try readLeb(u32, bytes, pos);
         const section_end = pos + len;
+        if (section_end > bytes.len) return error.MalformedObject;
         switch (section_tag) {
             .custom => {
-                const section_name, pos = readBytes(bytes, pos);
+                const section_name, pos = try readBytes(bytes, pos);
                 if (std.mem.eql(u8, section_name, "linking")) {
                     saw_linking_section = true;
-                    const section_version, pos = readLeb(u32, bytes, pos);
+                    const section_version, pos = try readLeb(u32, bytes, pos);
                     log.debug("link meta data version: {d}", .{section_version});
                     if (section_version != 2) return error.UnsupportedVersion;
                     while (pos < section_end) {
-                        const sub_type, pos = readLeb(u8, bytes, pos);
-                        log.debug("found subsection: {s}", .{@tagName(@as(SubsectionType, @fromBackingInt(@intCast(sub_type))))});
-                        const payload_len, pos = readLeb(u32, bytes, pos);
+                        const sub_type, pos = try readEnum(SubsectionType, bytes, pos);
+                        log.debug("found subsection: {t}", .{sub_type});
+                        const payload_len, pos = try readLeb(u32, bytes, pos);
                         if (payload_len == 0) break;
 
-                        const count, pos = readLeb(u32, bytes, pos);
+                        const count, pos = try readLeb(u32, bytes, pos);
 
-                        switch (@as(SubsectionType, @fromBackingInt(@intCast(sub_type)))) {
+                        switch (sub_type) {
                             .segment_info => {
                                 for (try ss.segment_info.addManyAsSlice(gpa, count)) |*segment| {
-                                    const name, pos = readBytes(bytes, pos);
-                                    const alignment, pos = readLeb(u32, bytes, pos);
-                                    const flags_u32, pos = readLeb(u32, bytes, pos);
+                                    const name, pos = try readBytes(bytes, pos);
+                                    const alignment, pos = try readLeb(u32, bytes, pos);
+                                    const flags_u32, pos = try readLeb(u32, bytes, pos);
                                     const flags: SegmentInfo.Flags = @bitCast(flags_u32);
                                     const tls = flags.tls or
                                         // Supports legacy object files that specified
@@ -382,14 +383,14 @@ pub fn parse(
                             },
                             .init_funcs => {
                                 for (try wasm.object_init_funcs.addManyAsSlice(gpa, count)) |*func| {
-                                    const priority, pos = readLeb(u32, bytes, pos);
-                                    const symbol_index, pos = readLeb(u32, bytes, pos);
-                                    if (symbol_index > ss.symbol_table.items.len)
+                                    const priority, pos = try readLeb(u32, bytes, pos);
+                                    const symbol_index, pos = try readLeb(u32, bytes, pos);
+                                    if (symbol_index >= ss.symbol_table.items.len)
                                         return diags.failParse(path, "init_funcs before symbol table", .{});
                                     const sym = &ss.symbol_table.items[symbol_index];
                                     if (sym.pointee != .function) {
                                         return diags.failParse(path, "init_func symbol '{s}' not a function", .{
-                                            sym.name.slice(wasm).?,
+                                            sym.name.slice(wasm) orelse "",
                                         });
                                     } else if (sym.flags.undefined) {
                                         return diags.failParse(path, "init_func symbol '{s}' is an import", .{
@@ -404,15 +405,15 @@ pub fn parse(
                             },
                             .comdat_info => {
                                 for (try wasm.object_comdats.addManyAsSlice(gpa, count)) |*comdat| {
-                                    const name, pos = readBytes(bytes, pos);
-                                    const flags, pos = readLeb(u32, bytes, pos);
+                                    const name, pos = try readBytes(bytes, pos);
+                                    const flags, pos = try readLeb(u32, bytes, pos);
                                     if (flags != 0) return error.UnexpectedComdatFlags;
-                                    const symbol_count, pos = readLeb(u32, bytes, pos);
+                                    const symbol_count, pos = try readLeb(u32, bytes, pos);
                                     const start_off: u32 = @intCast(wasm.object_comdat_symbols.len);
                                     try wasm.object_comdat_symbols.ensureUnusedCapacity(gpa, symbol_count);
                                     for (0..symbol_count) |_| {
-                                        const kind, pos = readEnum(Wasm.Comdat.Symbol.Type, bytes, pos);
-                                        const index, pos = readLeb(u32, bytes, pos);
+                                        const kind, pos = try readEnum(Wasm.Comdat.Symbol.Type, bytes, pos);
+                                        const index, pos = try readLeb(u32, bytes, pos);
                                         // Imports come first in each index space, and cannot be meant.
                                         const imports_len: usize, const start: u32 = switch (kind) {
                                             .data => .{ 0, data_segment_start },
@@ -441,8 +442,8 @@ pub fn parse(
                             },
                             .symbol_table => {
                                 for (try ss.symbol_table.addManyAsSlice(gpa, count)) |*symbol| {
-                                    const tag, pos = readEnum(Symbol.Tag, bytes, pos);
-                                    const flags, pos = readLeb(u32, bytes, pos);
+                                    const tag, pos = try readEnum(Symbol.Tag, bytes, pos);
+                                    const flags, pos = try readLeb(u32, bytes, pos);
                                     symbol.* = .{
                                         .flags = @bitCast(flags),
                                         .name = .none,
@@ -458,15 +459,22 @@ pub fn parse(
 
                                     switch (tag) {
                                         .data => {
-                                            const name, pos = readBytes(bytes, pos);
+                                            const name, pos = try readBytes(bytes, pos);
                                             const interned_name = try wasm.internString(name);
                                             symbol.name = interned_name.toOptional();
                                             if (symbol.flags.undefined) {
                                                 symbol.pointee = .data_import;
                                             } else {
-                                                const segment_index, pos = readLeb(u32, bytes, pos);
-                                                const segment_offset, pos = readLeb(u32, bytes, pos);
-                                                const size, pos = readLeb(u32, bytes, pos);
+                                                const segment_index, pos = try readLeb(u32, bytes, pos);
+                                                const segment_offset, pos = try readLeb(u32, bytes, pos);
+                                                const size, pos = try readLeb(u32, bytes, pos);
+                                                if (symbol.flags.absolute) return diags.failParse(
+                                                    path,
+                                                    "absolute address '{s}' is not supported",
+                                                    .{name},
+                                                );
+                                                if (segment_index >= wasm.object_data_segments.items.len - data_segment_start)
+                                                    return error.MalformedObject;
                                                 try wasm.object_datas.append(gpa, .{
                                                     .segment = @fromBackingInt(@intCast(data_segment_start + segment_index)),
                                                     .offset = segment_offset,
@@ -480,77 +488,101 @@ pub fn parse(
                                             }
                                         },
                                         .section => {
-                                            const local_section, pos = readLeb(u32, bytes, pos);
+                                            const local_section, pos = try readLeb(u32, bytes, pos);
                                             const section: Wasm.ObjectSectionIndex = @fromBackingInt(@intCast(local_section_index_base + local_section));
                                             symbol.pointee = .{ .section = section };
                                         },
 
                                         .function => {
-                                            const local_index, pos = readLeb(u32, bytes, pos);
+                                            const local_index, pos = try readLeb(u32, bytes, pos);
+                                            try checkIndex(
+                                                local_index,
+                                                symbol.flags.undefined,
+                                                ss.func_imports.items.len,
+                                                wasm.object_functions.items.len - functions_start,
+                                            );
                                             if (symbol.flags.undefined) {
                                                 const function_import: ScratchSpace.FuncImportIndex = @fromBackingInt(@intCast(local_index));
                                                 symbol.pointee = .{ .function_import = function_import };
                                                 if (symbol.flags.explicit_name) {
-                                                    const name, pos = readBytes(bytes, pos);
+                                                    const name, pos = try readBytes(bytes, pos);
                                                     symbol.name = (try wasm.internString(name)).toOptional();
                                                 } else {
                                                     symbol.name = function_import.ptr(ss).name.toOptional();
                                                 }
                                             } else {
                                                 symbol.pointee = .{ .function = @fromBackingInt(@intCast(functions_start + (local_index - ss.func_imports.items.len))) };
-                                                const name, pos = readBytes(bytes, pos);
+                                                const name, pos = try readBytes(bytes, pos);
                                                 symbol.name = (try wasm.internString(name)).toOptional();
                                             }
                                         },
                                         .global => {
-                                            const local_index, pos = readLeb(u32, bytes, pos);
+                                            const local_index, pos = try readLeb(u32, bytes, pos);
+                                            try checkIndex(
+                                                local_index,
+                                                symbol.flags.undefined,
+                                                ss.global_imports.items.len,
+                                                wasm.object_globals.items.len - globals_start,
+                                            );
                                             if (symbol.flags.undefined) {
                                                 const global_import: ScratchSpace.GlobalImportIndex = @fromBackingInt(@intCast(local_index));
                                                 symbol.pointee = .{ .global_import = global_import };
                                                 if (symbol.flags.explicit_name) {
-                                                    const name, pos = readBytes(bytes, pos);
+                                                    const name, pos = try readBytes(bytes, pos);
                                                     symbol.name = (try wasm.internString(name)).toOptional();
                                                 } else {
                                                     symbol.name = global_import.ptr(ss).name.toOptional();
                                                 }
                                             } else {
                                                 symbol.pointee = .{ .global = @fromBackingInt(@intCast(globals_start + (local_index - ss.global_imports.items.len))) };
-                                                const name, pos = readBytes(bytes, pos);
+                                                const name, pos = try readBytes(bytes, pos);
                                                 symbol.name = (try wasm.internString(name)).toOptional();
                                             }
                                         },
                                         .table => {
-                                            const local_index, pos = readLeb(u32, bytes, pos);
+                                            const local_index, pos = try readLeb(u32, bytes, pos);
+                                            try checkIndex(
+                                                local_index,
+                                                symbol.flags.undefined,
+                                                ss.table_imports.items.len,
+                                                wasm.object_tables.items.len - tables_start,
+                                            );
                                             if (symbol.flags.undefined) {
                                                 table_import_symbol_count += 1;
                                                 const table_import: ScratchSpace.TableImportIndex = @fromBackingInt(@intCast(local_index));
                                                 symbol.pointee = .{ .table_import = table_import };
                                                 if (symbol.flags.explicit_name) {
-                                                    const name, pos = readBytes(bytes, pos);
+                                                    const name, pos = try readBytes(bytes, pos);
                                                     symbol.name = (try wasm.internString(name)).toOptional();
                                                 } else {
                                                     symbol.name = table_import.ptr(ss).name.toOptional();
                                                 }
                                             } else {
                                                 symbol.pointee = .{ .table = @fromBackingInt(@intCast(tables_start + (local_index - ss.table_imports.items.len))) };
-                                                const name, pos = readBytes(bytes, pos);
+                                                const name, pos = try readBytes(bytes, pos);
                                                 symbol.name = (try wasm.internString(name)).toOptional();
                                             }
                                         },
                                         .event => {
-                                            const local_index, pos = readLeb(u32, bytes, pos);
+                                            const local_index, pos = try readLeb(u32, bytes, pos);
+                                            try checkIndex(
+                                                local_index,
+                                                symbol.flags.undefined,
+                                                ss.tag_imports.items.len,
+                                                wasm.object_tags.items.len - tags_start,
+                                            );
                                             if (symbol.flags.undefined) {
                                                 const tag_import: ScratchSpace.TagImportIndex = @fromBackingInt(@intCast(local_index));
                                                 symbol.pointee = .{ .tag_import = tag_import };
                                                 if (symbol.flags.explicit_name) {
-                                                    const name, pos = readBytes(bytes, pos);
+                                                    const name, pos = try readBytes(bytes, pos);
                                                     symbol.name = (try wasm.internString(name)).toOptional();
                                                 } else {
                                                     symbol.name = tag_import.ptr(ss).name.toOptional();
                                                 }
                                             } else {
                                                 symbol.pointee = .{ .tag = @fromBackingInt(@intCast(tags_start + (local_index - ss.tag_imports.items.len))) };
-                                                const name, pos = readBytes(bytes, pos);
+                                                const name, pos = try readBytes(bytes, pos);
                                                 symbol.name = (try wasm.internString(name)).toOptional();
                                             }
                                         },
@@ -567,8 +599,8 @@ pub fn parse(
                     // which section they apply to, and must be sequenced in
                     // the module after that section."
                     // "Relocation sections can only target code, data and custom sections."
-                    const local_section, pos = readLeb(u32, bytes, pos);
-                    const count, pos = readLeb(u32, bytes, pos);
+                    const local_section, pos = try readLeb(u32, bytes, pos);
+                    const count, pos = try readLeb(u32, bytes, pos);
                     const section: Wasm.ObjectSectionIndex = @fromBackingInt(@intCast(local_section_index_base + local_section));
 
                     log.debug("found {d} relocations for section={d}", .{ count, section });
@@ -576,10 +608,9 @@ pub fn parse(
                     var prev_offset: u32 = 0;
                     try wasm.object_relocations.ensureUnusedCapacity(gpa, count);
                     for (0..count) |_| {
-                        const tag: RelocationType = @fromBackingInt(@intCast(bytes[pos]));
-                        pos += 1;
-                        const offset, pos = readLeb(u32, bytes, pos);
-                        const index, pos = readLeb(u32, bytes, pos);
+                        const tag, pos = try readEnum(RelocationType, bytes, pos);
+                        const offset, pos = try readLeb(u32, bytes, pos);
+                        const index, pos = try readLeb(u32, bytes, pos);
 
                         if (offset < prev_offset)
                             return diags.failParse(path, "relocation entries not sorted by offset", .{});
@@ -588,6 +619,7 @@ pub fn parse(
                         // The index of a type is no symbol's.
                         if (tag != .type_index_leb and index >= ss.symbol_table.items.len)
                             return diags.failParse(path, "relocation of symbol {d}, which does not exist", .{index});
+                        if (tag == .type_index_leb and index >= ss.func_types.items.len) return error.MalformedObject;
                         const sym: @TypeOf(&ss.symbol_table.items[0]) = if (tag == .type_index_leb) undefined else &ss.symbol_table.items[index];
 
                         // Where code and sections end up is known only after both are written, and
@@ -614,7 +646,7 @@ pub fn parse(
                             .memory_addr_locrel_i32,
                             .memory_addr_tls_sleb64,
                             => {
-                                const addend: i32, pos = readLeb(i32, bytes, pos);
+                                const addend: i32, pos = try readLeb(i32, bytes, pos);
                                 wasm.object_relocations.appendAssumeCapacity(switch (sym.pointee) {
                                     .data => |data| .{
                                         .tag = .fromType(tag),
@@ -628,11 +660,11 @@ pub fn parse(
                                         .pointee = .{ .symbol_name = sym.name.unwrap().? },
                                         .addend = addend,
                                     },
-                                    else => unreachable,
+                                    else => return error.RelocationToWrongSymbol,
                                 });
                             },
                             .function_offset_i32, .function_offset_i64 => {
-                                const addend: i32, pos = readLeb(i32, bytes, pos);
+                                const addend: i32, pos = try readLeb(i32, bytes, pos);
                                 wasm.object_relocations.appendAssumeCapacity(switch (sym.pointee) {
                                     .function => .{
                                         .tag = .fromType(tag),
@@ -646,11 +678,12 @@ pub fn parse(
                                         .pointee = .{ .symbol_name = sym.name.unwrap().? },
                                         .addend = addend,
                                     },
-                                    else => unreachable,
+                                    else => return error.RelocationToWrongSymbol,
                                 });
                             },
                             .section_offset_i32 => {
-                                const addend: i32, pos = readLeb(i32, bytes, pos);
+                                const addend: i32, pos = try readLeb(i32, bytes, pos);
+                                if (sym.pointee != .section) return error.RelocationToWrongSymbol;
                                 wasm.object_relocations.appendAssumeCapacity(.{
                                     .tag = .section_offset_i32,
                                     .offset = offset,
@@ -688,7 +721,7 @@ pub fn parse(
                                         .pointee = .{ .symbol_name = sym.name.unwrap().? },
                                         .addend = undefined,
                                     },
-                                    else => unreachable,
+                                    else => return error.RelocationToWrongSymbol,
                                 });
                             },
                             .global_index_leb, .global_index_i32 => {
@@ -728,7 +761,7 @@ pub fn parse(
                                         .pointee = .{ .symbol_name = sym.name.unwrap().? },
                                         .addend = undefined,
                                     },
-                                    else => unreachable,
+                                    else => return error.RelocationToWrongSymbol,
                                 });
                             },
 
@@ -746,7 +779,7 @@ pub fn parse(
                                         .pointee = .{ .symbol_name = sym.name.unwrap().? },
                                         .addend = undefined,
                                     },
-                                    else => unreachable,
+                                    else => return error.RelocationToWrongSymbol,
                                 });
                             },
                             .event_index_leb => {
@@ -763,7 +796,7 @@ pub fn parse(
                                         .pointee = .{ .symbol_name = sym.name.unwrap().? },
                                         .addend = undefined,
                                     },
-                                    else => unreachable,
+                                    else => return error.RelocationToWrongSymbol,
                                 });
                             },
                         }
@@ -776,14 +809,14 @@ pub fn parse(
                 } else if (std.mem.eql(u8, section_name, "target_features")) {
                     opt_features, pos = try parseFeatures(wasm, bytes, pos, path);
                 } else if (std.mem.eql(u8, section_name, "producers")) {
-                    const fields_len, pos = readLeb(u32, bytes, pos);
+                    const fields_len, pos = try readLeb(u32, bytes, pos);
                     for (0..fields_len) |_| {
-                        const field_name, pos = readBytes(bytes, pos);
+                        const field_name, pos = try readBytes(bytes, pos);
                         const field = std.meta.stringToEnum(Wasm.Producer.Field, field_name);
-                        const values_len, pos = readLeb(u32, bytes, pos);
+                        const values_len, pos = try readLeb(u32, bytes, pos);
                         for (0..values_len) |_| {
-                            const name, pos = readBytes(bytes, pos);
-                            const producer_version, pos = readBytes(bytes, pos);
+                            const name, pos = try readBytes(bytes, pos);
+                            const producer_version, pos = try readBytes(bytes, pos);
                             try wasm.object_producers.append(gpa, .{
                                 .field = field orelse continue,
                                 .name = try wasm.internString(name),
@@ -812,13 +845,13 @@ pub fn parse(
                 }
             },
             .type => {
-                const func_types_len, pos = readLeb(u32, bytes, pos);
+                const func_types_len, pos = try readLeb(u32, bytes, pos);
                 for (try ss.func_types.addManyAsSlice(gpa, func_types_len)) |*func_type| {
-                    if (bytes[pos] != std.wasm.function_type) return error.ExpectedFuncType;
+                    if (try readByte(bytes, pos) != std.wasm.function_type) return error.ExpectedFuncType;
                     pos += 1;
 
-                    const params, pos = readBytes(bytes, pos);
-                    const returns, pos = readBytes(bytes, pos);
+                    const params, pos = try readBytes(bytes, pos);
+                    const returns, pos = try readBytes(bytes, pos);
                     func_type.* = try wasm.addFuncType(.{
                         .params = .fromString(try wasm.internString(params)),
                         .returns = .fromString(try wasm.internString(returns)),
@@ -826,16 +859,17 @@ pub fn parse(
                 }
             },
             .import => {
-                const imports_len, pos = readLeb(u32, bytes, pos);
+                const imports_len, pos = try readLeb(u32, bytes, pos);
                 for (0..imports_len) |_| {
-                    const module_name, pos = readBytes(bytes, pos);
-                    const name, pos = readBytes(bytes, pos);
-                    const kind, pos = readEnum(std.wasm.ExternalKind, bytes, pos);
+                    const module_name, pos = try readBytes(bytes, pos);
+                    const name, pos = try readBytes(bytes, pos);
+                    const kind, pos = try readEnum(std.wasm.ExternalKind, bytes, pos);
                     const interned_module_name = try wasm.internString(module_name);
                     const interned_name = try wasm.internString(name);
                     switch (kind) {
                         .function => {
-                            const function, pos = readLeb(u32, bytes, pos);
+                            const function, pos = try readLeb(u32, bytes, pos);
+                            if (function >= ss.func_types.items.len) return error.MalformedObject;
                             try ss.func_imports.append(gpa, .{
                                 .module_name = interned_module_name,
                                 .name = interned_name,
@@ -843,7 +877,7 @@ pub fn parse(
                             });
                         },
                         .memory => {
-                            const limits, pos = readLimits(bytes, pos);
+                            const limits, pos = try readLimits(bytes, pos);
                             if (limits.flags.is_64 != is64)
                                 return diags.failParse(path, "object is for {s}-bit WebAssembly", .{if (is64) "32" else "64"});
                             const gop = try wasm.object_memory_imports.getOrPut(gpa, interned_name);
@@ -871,8 +905,8 @@ pub fn parse(
                             }
                         },
                         .global => {
-                            const valtype, pos = readEnum(std.wasm.Valtype, bytes, pos);
-                            const mutable = bytes[pos] == 0x01;
+                            const valtype, pos = try readEnum(std.wasm.Valtype, bytes, pos);
+                            const mutable = try readByte(bytes, pos) == 0x01;
                             pos += 1;
                             try ss.global_imports.append(gpa, .{
                                 .name = interned_name,
@@ -882,8 +916,8 @@ pub fn parse(
                             });
                         },
                         .table => {
-                            const ref_type, pos = readEnum(std.wasm.RefType, bytes, pos);
-                            const limits, pos = readLimits(bytes, pos);
+                            const ref_type, pos = try readEnum(std.wasm.RefType, bytes, pos);
+                            const limits, pos = try readLimits(bytes, pos);
                             // The table of function pointers is the one with indexes of that size.
                             const table_is64 = is64 and interned_name == wasm.preloaded_strings.__indirect_function_table;
                             if (limits.flags.is_64 != table_is64) return diags.failParse(
@@ -902,9 +936,10 @@ pub fn parse(
                             });
                         },
                         .tag => {
-                            const attribute, pos = readLeb(u8, bytes, pos);
+                            const attribute, pos = try readLeb(u8, bytes, pos);
                             if (attribute != 0) return error.UnsupportedTagAttribute;
-                            const type_index, pos = readLeb(u32, bytes, pos);
+                            const type_index, pos = try readLeb(u32, bytes, pos);
+                            if (type_index >= ss.func_types.items.len) return error.MalformedObject;
                             try ss.tag_imports.append(gpa, .{
                                 .module_name = interned_module_name,
                                 .name = interned_name,
@@ -915,17 +950,18 @@ pub fn parse(
                 }
             },
             .function => {
-                const functions_len, pos = readLeb(u32, bytes, pos);
+                const functions_len, pos = try readLeb(u32, bytes, pos);
                 for (try ss.func_type_indexes.addManyAsSlice(gpa, functions_len)) |*func_type_index| {
-                    const i, pos = readLeb(u32, bytes, pos);
+                    const i, pos = try readLeb(u32, bytes, pos);
+                    if (i >= ss.func_types.items.len) return error.MalformedObject;
                     func_type_index.* = @fromBackingInt(@intCast(i));
                 }
             },
             .table => {
-                const tables_len, pos = readLeb(u32, bytes, pos);
+                const tables_len, pos = try readLeb(u32, bytes, pos);
                 for (try wasm.object_tables.addManyAsSlice(gpa, tables_len)) |*table| {
-                    const ref_type, pos = readEnum(std.wasm.RefType, bytes, pos);
-                    const limits, pos = readLimits(bytes, pos);
+                    const ref_type, pos = try readEnum(std.wasm.RefType, bytes, pos);
+                    const limits, pos = try readLimits(bytes, pos);
                     if (limits.flags.is_64) return diags.failParse(path, "definition of a table with 64-bit indexes", .{});
                     table.* = .{
                         .name = .none,
@@ -941,9 +977,9 @@ pub fn parse(
                 }
             },
             .memory => {
-                const memories_len, pos = readLeb(u32, bytes, pos);
+                const memories_len, pos = try readLeb(u32, bytes, pos);
                 for (try wasm.object_memories.addManyAsSlice(gpa, memories_len)) |*memory| {
-                    const limits, pos = readLimits(bytes, pos);
+                    const limits, pos = try readLimits(bytes, pos);
                     memory.* = .{
                         .name = .none,
                         .flags = .{
@@ -956,11 +992,12 @@ pub fn parse(
                 }
             },
             .tag => {
-                const tags_len, pos = readLeb(u32, bytes, pos);
+                const tags_len, pos = try readLeb(u32, bytes, pos);
                 for (try wasm.object_tags.addManyAsSlice(gpa, tags_len)) |*tag| {
-                    const attribute, pos = readLeb(u8, bytes, pos);
+                    const attribute, pos = try readLeb(u8, bytes, pos);
                     if (attribute != 0) return error.UnsupportedTagAttribute;
-                    const type_index, pos = readLeb(u32, bytes, pos);
+                    const type_index, pos = try readLeb(u32, bytes, pos);
+                    if (type_index >= ss.func_types.items.len) return error.MalformedObject;
                     tag.* = .{
                         .name = .none,
                         .flags = .{},
@@ -975,10 +1012,10 @@ pub fn parse(
                 global_section_index = section_index;
 
                 const section_start = pos;
-                const globals_len, pos = readLeb(u32, bytes, pos);
+                const globals_len, pos = try readLeb(u32, bytes, pos);
                 for (try wasm.object_globals.addManyAsSlice(gpa, globals_len)) |*global| {
-                    const valtype, pos = readEnum(std.wasm.Valtype, bytes, pos);
-                    const mutable = bytes[pos] == 0x01;
+                    const valtype, pos = try readEnum(std.wasm.Valtype, bytes, pos);
+                    const mutable = try readByte(bytes, pos) == 0x01;
                     pos += 1;
                     const init_start = pos;
                     const expr, pos = try readInit(wasm, bytes, pos);
@@ -998,15 +1035,22 @@ pub fn parse(
                 }
             },
             .@"export" => {
-                const exports_len, pos = readLeb(u32, bytes, pos);
+                const exports_len, pos = try readLeb(u32, bytes, pos);
                 // Read into scratch space, and then later add this data as if
                 // it were extra symbol table entries, but allow merging with
                 // existing symbol table data if the name matches.
                 for (try ss.exports.addManyAsSlice(gpa, exports_len)) |*exp| {
-                    const name, pos = readBytes(bytes, pos);
-                    const kind: std.wasm.ExternalKind = @fromBackingInt(@intCast(bytes[pos]));
-                    pos += 1;
-                    const index, pos = readLeb(u32, bytes, pos);
+                    const name, pos = try readBytes(bytes, pos);
+                    const kind, pos = try readEnum(std.wasm.ExternalKind, bytes, pos);
+                    const index, pos = try readLeb(u32, bytes, pos);
+                    const imports_len: usize, const definitions_len: usize = switch (kind) {
+                        .function => .{ ss.func_imports.items.len, ss.func_type_indexes.items.len },
+                        .table => .{ ss.table_imports.items.len, wasm.object_tables.items.len - tables_start },
+                        .memory => .{ 0, wasm.object_memories.items.len - memories_start },
+                        .global => .{ ss.global_imports.items.len, wasm.object_globals.items.len - globals_start },
+                        .tag => .{ ss.tag_imports.items.len, wasm.object_tags.items.len - tags_start },
+                    };
+                    try checkIndex(index, false, imports_len, definitions_len);
                     exp.* = .{
                         .name = try wasm.internString(name),
                         .pointee = switch (kind) {
@@ -1020,7 +1064,7 @@ pub fn parse(
                 }
             },
             .start => {
-                const index, pos = readLeb(u32, bytes, pos);
+                const index, pos = try readLeb(u32, bytes, pos);
                 start_function = @fromBackingInt(@intCast(functions_start + index));
             },
             .element => {
@@ -1033,9 +1077,10 @@ pub fn parse(
                 code_section_index = section_index;
 
                 const start = pos;
-                const count, pos = readLeb(u32, bytes, pos);
+                const count, pos = try readLeb(u32, bytes, pos);
                 for (try wasm.object_functions.addManyAsSlice(gpa, count)) |*elem| {
-                    const code_len, pos = readLeb(u32, bytes, pos);
+                    const code_len, pos = try readLeb(u32, bytes, pos);
+                    if (code_len > bytes.len - pos) return error.MalformedObject;
                     const offset: u32 = @intCast(pos - start);
                     const payload = try wasm.addRelocatableDataPayload(bytes[pos..][0..code_len]);
                     pos += code_len;
@@ -1055,16 +1100,17 @@ pub fn parse(
                 data_section_index = section_index;
 
                 const section_start = pos;
-                const count, pos = readLeb(u32, bytes, pos);
+                const count, pos = try readLeb(u32, bytes, pos);
                 for (try wasm.object_data_segments.addManyAsSlice(gpa, count)) |*elem| {
-                    const flags, pos = readEnum(DataSegmentFlags, bytes, pos);
+                    const flags, pos = try readEnum(DataSegmentFlags, bytes, pos);
                     if (flags == .active_memidx) {
-                        const memidx, pos = readLeb(u32, bytes, pos);
+                        const memidx, pos = try readLeb(u32, bytes, pos);
                         if (memidx != 0) return diags.failParse(path, "data section uses mem index {d}", .{memidx});
                     }
                     //const expr, pos = if (flags != .passive) try readInit(wasm, bytes, pos) else .{ .none, pos };
                     if (flags != .passive) pos = try skipInit(bytes, pos);
-                    const data_len, pos = readLeb(u32, bytes, pos);
+                    const data_len, pos = try readLeb(u32, bytes, pos);
+                    if (data_len > bytes.len - pos) return error.MalformedObject;
                     const segment_start = pos;
                     const payload = try wasm.addRelocatableDataPayload(bytes[pos..][0..data_len]);
                     pos += data_len;
@@ -1084,6 +1130,11 @@ pub fn parse(
         if (pos != section_end) return error.MalformedSection;
     }
     if (!saw_linking_section) return error.MissingLinkingSection;
+    if (ss.func_type_indexes.items.len != wasm.object_functions.items.len - functions_start) {
+        return diags.failParse(path, "{d} functions declared, and {d} have code", .{
+            ss.func_type_indexes.items.len, wasm.object_functions.items.len - functions_start,
+        });
+    }
 
     const cpu = comp.root_mod.resolved_target.result.cpu;
 
@@ -1754,22 +1805,23 @@ fn parseFeatures(
     bytes: []const u8,
     start_pos: usize,
     path: Path,
-) error{ OutOfMemory, AlreadyReported }!struct { Wasm.Feature.Set, usize } {
+) error{ OutOfMemory, AlreadyReported, MalformedObject }!struct { Wasm.Feature.Set, usize } {
     const gpa = wasm.base.comp.gpa;
     const diags = &wasm.base.comp.link_diags;
-    const features_len, var pos = readLeb(u32, bytes, start_pos);
+    const features_len, var pos = try readLeb(u32, bytes, start_pos);
+    if (features_len > bytes.len) return error.MalformedObject;
     // This temporary allocation could be avoided by using the string_bytes buffer as a scratch space.
     const feature_buffer = try gpa.alloc(Wasm.Feature, features_len);
     defer gpa.free(feature_buffer);
     for (feature_buffer) |*feature| {
-        const prefix: Wasm.Feature.Prefix = switch (bytes[pos]) {
+        const prefix: Wasm.Feature.Prefix = switch (try readByte(bytes, pos)) {
             '-' => .@"-",
             '+' => .@"+",
             '=' => .@"=",
             else => |b| return diags.failParse(path, "invalid feature prefix: 0x{x}", .{b}),
         };
         pos += 1;
-        const name, pos = readBytes(bytes, pos);
+        const name, pos = try readBytes(bytes, pos);
         const tag = std.meta.stringToEnum(Wasm.Feature.Tag, name) orelse {
             return diags.failParse(path, "unrecognized wasm feature in object: {s}", .{name});
         };
@@ -1786,33 +1838,44 @@ fn parseFeatures(
     };
 }
 
-fn readLeb(comptime T: type, bytes: []const u8, pos: usize) struct { T, usize } {
-    var reader: std.Io.Reader = .fixed(bytes[pos..]);
-    return .{
-        reader.takeLeb128(T) catch unreachable,
-        pos + reader.seek,
-    };
+/// An index that is either one of an import, which come first, or one of a definition.
+fn checkIndex(index: u32, is_import: bool, imports_len: usize, definitions_len: usize) error{MalformedObject}!void {
+    if ((index < imports_len) != is_import) return error.MalformedObject;
+    if (index >= imports_len + definitions_len) return error.MalformedObject;
 }
 
-fn readBytes(bytes: []const u8, start_pos: usize) struct { []const u8, usize } {
-    const len, const pos = readLeb(u32, bytes, start_pos);
+fn readByte(bytes: []const u8, pos: usize) error{MalformedObject}!u8 {
+    if (pos >= bytes.len) return error.MalformedObject;
+    return bytes[pos];
+}
+
+fn readLeb(comptime T: type, bytes: []const u8, pos: usize) error{MalformedObject}!struct { T, usize } {
+    if (pos >= bytes.len) return error.MalformedObject;
+    var reader: std.Io.Reader = .fixed(bytes[pos..]);
+    const value = reader.takeLeb128(T) catch return error.MalformedObject;
+    return .{ value, pos + reader.seek };
+}
+
+fn readBytes(bytes: []const u8, start_pos: usize) error{MalformedObject}!struct { []const u8, usize } {
+    const len, const pos = try readLeb(u32, bytes, start_pos);
+    if (len > bytes.len - pos) return error.MalformedObject;
     return .{
         bytes[pos..][0..len],
         pos + len,
     };
 }
 
-fn readEnum(comptime T: type, bytes: []const u8, pos: usize) struct { T, usize } {
+fn readEnum(comptime T: type, bytes: []const u8, pos: usize) error{MalformedObject}!struct { T, usize } {
     const Tag = @typeInfo(T).@"enum".tag_type;
-    const int, const new_pos = readLeb(Tag, bytes, pos);
-    return .{ @fromBackingInt(@intCast(int)), new_pos };
+    const int, const new_pos = try readLeb(Tag, bytes, pos);
+    return .{ std.enums.fromInt(T, int) orelse return error.MalformedObject, new_pos };
 }
 
-fn readLimits(bytes: []const u8, start_pos: usize) struct { std.wasm.Limits, usize } {
-    const flags: std.wasm.Limits.Flags = @bitCast(bytes[start_pos]);
+fn readLimits(bytes: []const u8, start_pos: usize) error{MalformedObject}!struct { std.wasm.Limits, usize } {
+    const flags: std.wasm.Limits.Flags = @bitCast(try readByte(bytes, start_pos));
     // With 64-bit addresses the numbers have 64 bits as well. No memory has that many pages.
-    const min, const max_pos = readLeb(u64, bytes, start_pos + 1);
-    const max, const end_pos = if (flags.has_max) readLeb(u64, bytes, max_pos) else .{ @as(u64, 0), max_pos };
+    const min, const max_pos = try readLeb(u64, bytes, start_pos + 1);
+    const max, const end_pos = if (flags.has_max) try readLeb(u64, bytes, max_pos) else .{ @as(u64, 0), max_pos };
     return .{ .{
         .flags = flags,
         .min = std.math.lossyCast(u32, min),
@@ -1825,21 +1888,37 @@ fn readInit(wasm: *Wasm, bytes: []const u8, pos: usize) !struct { Wasm.Expr, usi
     return .{ try wasm.addExpr(bytes[pos..end_pos]), end_pos };
 }
 
-pub fn exprEndPos(bytes: []const u8, pos: usize) error{InvalidInitOpcode}!usize {
-    const opcode = bytes[pos];
-    return switch (@as(std.wasm.Opcode, @fromBackingInt(@intCast(opcode)))) {
-        .i32_const => readLeb(i32, bytes, pos + 1)[1],
-        .i64_const => readLeb(i64, bytes, pos + 1)[1],
+pub fn exprEndPos(bytes: []const u8, pos: usize) error{ InvalidInitOpcode, MalformedObject }!usize {
+    const opcode = try readByte(bytes, pos);
+    return switch (std.enums.fromInt(std.wasm.Opcode, opcode) orelse return error.InvalidInitOpcode) {
+        .i32_const => (try readLeb(i32, bytes, pos + 1))[1],
+        .i64_const => (try readLeb(i64, bytes, pos + 1))[1],
         .f32_const => pos + 5,
         .f64_const => pos + 9,
-        .global_get => readLeb(u32, bytes, pos + 1)[1],
+        .global_get => (try readLeb(u32, bytes, pos + 1))[1],
         else => return error.InvalidInitOpcode,
     };
 }
 
 fn skipInit(bytes: []const u8, pos: usize) !usize {
     const end_pos = try exprEndPos(bytes, pos);
-    const op, const final_pos = readEnum(std.wasm.Opcode, bytes, end_pos);
+    const op, const final_pos = try readEnum(std.wasm.Opcode, bytes, end_pos);
     if (op != .end) return error.InitExprMissingEnd;
     return final_pos;
+}
+
+test "readers refuse what is cut off" {
+    const expectError = std.testing.expectError;
+    try expectError(error.MalformedObject, readLeb(u32, &.{ 0x80, 0x80 }, 0));
+    try expectError(error.MalformedObject, readLeb(u32, &.{1}, 1));
+    try std.testing.expectEqual(@as(u32, 300), (try readLeb(u32, &.{ 0xac, 0x02 }, 0))[0]);
+    try expectError(error.MalformedObject, readBytes(&.{ 3, 'a', 'b' }, 0));
+    try std.testing.expectEqualStrings("ab", (try readBytes(&.{ 2, 'a', 'b' }, 0))[0]);
+    try expectError(error.MalformedObject, readEnum(SubsectionType, &.{4}, 0));
+    try expectError(error.MalformedObject, readLimits(&.{ 1, 2 }, 0));
+    try expectError(error.InvalidInitOpcode, exprEndPos(&.{0x6a}, 0));
+    try checkIndex(1, true, 2, 0);
+    try checkIndex(2, false, 2, 1);
+    try expectError(error.MalformedObject, checkIndex(1, false, 2, 1));
+    try expectError(error.MalformedObject, checkIndex(3, false, 2, 1));
 }
