@@ -340,3 +340,16 @@ On this host the vendored LLVM 23 closure is selected with
 
 This completes the native sBPF (Solana) backend + link/deploy path. When merged
 and released, bump the **patch** version (e.g. `0.6.0 → 0.6.1`).
+
+## C
+
+C files for `sbf-solana-solana` go through the compiler's own front end (`src/cfront`) in every
+version, for example:
+
+    sig build-lib -dynamic -target sbf-solana-solana -mcpu sbpfv3 -fno-llvm program.c
+
+Functions of the system are plain declarations (`extern void sol_log_(const char *, uint64_t);`).
+Structs follow Clang's convention for BPF: up to 16 bytes in one or two registers, larger ones and
+all results by address. Refused with an error: writable variables that something uses, `alloca` and
+arrays of variable length, definitions of functions with `...`, thread-local variables, constructors.
+`test/sbpf_solana_probe.c` is an example, which `ci/test-sbpf-solana-target.sh` builds.

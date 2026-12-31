@@ -121,6 +121,10 @@ pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
         var v = f.blocks[b].first;
         while (v != none) : (v = f.insts[v].next) switch (f.insts[v].op) {
             .trap => traps = true,
+            .call => if (m.isKernel() and f.insts[v].a != none and f.insts[f.insts[v].a].op != .iconst) {
+                m.why = "a call through a pointer, which the kernel does not allow";
+                return error.Unsupported;
+            },
             // Nobody may look at r1 after a call.
             .callres => if (m.isKernel()) {
                 const sym = f.insts[f.insts[v].a].aux;

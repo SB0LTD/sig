@@ -1954,9 +1954,13 @@ fn helper(l: *Lower, node0: Node.Index) Error!?i64 {
     const decl = while (true) switch (node.get(l.tree)) {
         .paren_expr => |x| node = x.operand,
         .cast => |x| switch (x.kind) {
-            .lval_to_rval, .no_op, .bitcast => node = x.operand,
+            .lval_to_rval, .no_op, .bitcast, .function_to_pointer => node = x.operand,
             else => return null,
         },
+        // `(*f)(x)`
+        .deref_expr => |x| if (x.qt.is(l.comp, .func)) {
+            node = x.operand;
+        } else return null,
         .decl_ref_expr => |x| break x.decl,
         else => return null,
     };

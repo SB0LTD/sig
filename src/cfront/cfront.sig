@@ -1449,6 +1449,7 @@ test "C for Linux' eBPF: what is refused" {
         .{ "static int x; int *y = &x;\n", "only code can have addresses" },
         .{ program ++ "int f(void *c) { return 0; } int g(void *c) { return f(c); }\n", "is a program" },
         .{ "extern int x; int g(void) { return x; }\n", ".ksyms" },
+        .{ "int g(int (*f)(int)) { return f(3); }\n", "through a pointer" },
         .{ "static struct { int *a; } m __attribute__((section(\".maps\"), used)); void *g(void) { return &m; }\n", "static" },
         .{ "struct s { int a; } __attribute__((preserve_access_index)); int g(struct s *p) { return p->a; }\n", "preserve_access_index" },
         .{ "#pragma clang attribute push(__attribute__((preserve_access_index)), apply_to = record)\nint g;\n", "BPF_NO_PRESERVE_ACCESS_INDEX" },
