@@ -3878,7 +3878,7 @@ pub fn cTypeBitSize(target: *const Target, c_type: CType) ?u16 {
                 .powerpc64,
                 .powerpc64le,
                 => switch (target.abi) {
-                    .musl => 64,
+                    .musl, .muslsf => 64,
                     else => switch (target.os.tag) {
                         .freebsd,
                         .openbsd,
