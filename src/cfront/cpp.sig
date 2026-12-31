@@ -941,6 +941,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
             .microcontroller = c.arch == .thumb and !c.arm.thread_register,
             .doubles = if (!x.cpu.arch.isArm() or c.arm.fpu == .none) 0 else if (x.cpu.has(.arm, .d32)) 32 else 16,
             .mips_release = c.mips.release,
+            .mips_nan2008 = c.mips.nan2008,
             .mips_floats = if (!x.cpu.arch.isMips() or job.target.abi.float() == .soft) .none else if (x.cpu.arch.isMips64() or c.mips.release == 6) .all else .even,
         },
         .debug = if (s.debug) .{

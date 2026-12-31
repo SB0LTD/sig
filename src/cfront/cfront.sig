@@ -2212,8 +2212,9 @@ test "vectors: their size and alignment, of bool, and by the number of elements"
     , &.{"x86_64-linux-musl"}, "-Wall");
     var c: Case = try .init("x86_64-linux-musl");
     defer c.deinit();
-    try testing.expectError(error.Failed, testFails(&c, "typedef int v __attribute__((vector_size(64))); v f(v a) { return a; }", &.{ "-c", "-mavx2" }));
-    try testing.expectError(error.Failed, testFails(&c, "union u { int v __attribute__((vector_size(32))); float f[8]; }; union u f(union u a) { return a; }", &.{ "-c", "-mavx2" }));
+    // Both go through memory: only a vector of 32 bytes, alone, has a register.
+    _ = try testCompile(&c, "typedef int v __attribute__((vector_size(64))); v f(v a) { return a; }", .c, &.{ "-c", "-mavx2" });
+    _ = try testCompile(&c, "union u { int v __attribute__((vector_size(32))); float f[8]; }; union u f(union u a) { return a; }", .c, &.{ "-c", "-mavx2" });
     _ = try testCompile(&c, "typedef int v __attribute__((vector_size(32))); struct s { v a; }; v f(v a); struct s g(struct s a) { a.a = f(a.a); return a; }", .c, &.{ "-c", "-mavx2" });
     _ = try testCompile(&c, "struct s { int v __attribute__((vector_size(16))), w; }; _Static_assert(sizeof(struct s) == 32 && sizeof(((struct s *)0)->v) == 16, \"\"); int f(struct s *p) { return p->v[3] + p->w; }", .c, &.{"-c"});
 }
@@ -2352,6 +2353,19 @@ test "builtins that are no functions" {
         \\unsigned long c(void) { return __builtin_readcyclecounter() + (unsigned long)__builtin_thread_pointer(); }
     , &.{ "x86_64-linux-musl", "aarch64-linux-musl", "x86-linux-musl" }, "-fno-pic");
     try testEverywhere("int c(void) { __builtin_cpu_init(); return __builtin_cpu_supports(\"avx2\") + __builtin_cpu_is(\"amd\"); }", &.{ "x86_64-linux-musl", "x86-linux-musl" }, "-Wall");
+}
+
+test "arrays of unknown length beside a variable with a great alignment" {
+    try testEverywhere(
+        \\void g(void *, int *);
+        \\#define alloca __builtin_alloca
+        \\int f(int n) { int a[n + 2]; _Alignas(32) int q[8]; g(a, q); return a[n] + q[0]; }
+        \\int h(int n) { _Alignas(128) char q[100]; int *a = alloca(n); g(a, (int *)q); for (int i = 0; i < n; i++) { _Alignas(64) int w[16]; g(w, a); n -= w[1]; } return q[n]; }
+    , &all_elf, "-Wall");
+    try testEverywhere(
+        \\void g(void *, int *);
+        \\int f(int n) { int a[n + 2]; _Alignas(32) int q[8]; g(a, q); return a[n] + q[0]; }
+    , &.{ "x86_64-windows-gnu", "aarch64-windows-gnu", "aarch64-macos", "x86_64-macos" }, "-g");
 }
 
 test "values that wait far from the frame pointer" {
