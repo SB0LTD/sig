@@ -2310,6 +2310,10 @@ test "attributes that make another program" {
         "__attribute__((interrupt)) void f(void *p) {}", // without -mgeneral-regs-only
         "__attribute__((preserve_none)) void f(void) {}",
     }) |source| try testing.expectError(error.Failed, testFails(&c, source, &.{"-c"}));
+    // No register for floats where the target passes them in general ones.
+    var soft: Case = try .init("mips-linux-musleabi");
+    defer soft.deinit();
+    try testing.expectError(error.Failed, testFails(&soft, "float f(float x) { __asm__(\"mov.s %0, %1\" : \"=f\"(x) : \"f\"(x)); return x; }", &.{"-c"}));
 }
 
 test "builtins that are no functions" {

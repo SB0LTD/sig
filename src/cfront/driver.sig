@@ -267,6 +267,7 @@ pub fn checkGeneral(job: *Job, text: []const u8) Error!void {
         const raw = switch (job.target.cpu.arch) {
             .aarch64 => cut(u8, line, "\t.inst "),
             .riscv64, .riscv32, .loongarch64 => cut(u8, line, "\t.word "),
+            .mips, .mipsel, .mipsr6, .mipsr6el, .mips64, .mips64el, .mips64r6, .mips64r6el => cut(u8, line, "\t.long 0x"),
             else => null,
         };
         if (line.len < 2 or (line[1] == '.' and raw == null)) continue;
@@ -277,6 +278,7 @@ pub fn checkGeneral(job: *Job, text: []const u8) Error!void {
             // The generator has no instruction for what the processor or the convention has not: these
             // are the texts that a front end wrote.
             .riscv64, .riscv32, .loongarch64 => raw == null and ((line[1] == 'f' and !starts(u8, line, "\tfence")) or starts(u8, line, "\tmovgr2f") or starts(u8, line, "\tmovfr2") or starts(u8, line, "\tmovfcsr")),
+            .mips, .mipsel, .mipsr6, .mipsr6el, .mips64, .mips64el, .mips64r6, .mips64r6el => if (raw) |w| mipsFloat(std.fmt.parseInt(u32, std.mem.trim(u8, w, " "), 16) catch 0) else numbered(line, "$f"),
             else => if (raw) |w| vectorWord(std.fmt.parseInt(u32, std.mem.trim(u8, w, " "), 0) catch 0) else vectorRegister(line),
         };
         if (found) return job.fail("'{s}' needs a float or vector register, and the options allow only general ones: {s}", .{ name, std.mem.trim(u8, line, "\t ") });
@@ -285,6 +287,22 @@ pub fn checkGeneral(job: *Job, text: []const u8) Error!void {
 /// Of ARM64: arithmetic of floats and vectors, and loads and stores of their registers.
 fn vectorWord(w: u32) bool {
     return (w >> 25) & 7 == 7 or ((w >> 25) & 5 == 4 and (w >> 26) & 1 == 1);
+}
+/// Of MIPS: the first coprocessor, and loads and stores of its registers.
+fn mipsFloat(w: u32) bool {
+    return switch (w >> 26) {
+        0x11, 0x13, 0x31, 0x35, 0x39, 0x3d => true,
+        else => false,
+    };
+}
+/// Whether an operand is a register whose name is `kind` and a number.
+fn numbered(line: []const u8, kind: []const u8) bool {
+    var from: usize = 1;
+    while (std.mem.findPos(u8, line, from, kind)) |at| {
+        from = at + kind.len;
+        if (from < line.len and std.ascii.isDigit(line[from]) and std.mem.findScalar(u8, " \t,([", line[at - 1]) != null) return true;
+    }
+    return false;
 }
 fn vectorRegister(line: []const u8) bool {
     // The names of branch targets are not registers.
@@ -545,4 +563,10 @@ test "the processor of one file" {
     try testing.expectEqual(0, job.messages.items.len);
     try checkGeneral(&job, "f:\n\tbl d0\n\tadd x0, x0, #1\n\tldr x1, [x2]\n");
     try testing.expectError(error.Failed, checkGeneral(&job, "f:\n\tstp q0, q1, [x0]\n"));
+    const other = try testTarget(a.allocator(), "mips-linux-musleabi");
+    var soft = testJob(a.allocator(), &other, &env, &.{});
+    // addu, lw; a function whose name looks like a register.
+    try checkGeneral(&soft, "f:\n\t.long 0x00a42021\n\t.long 0x8fbf001c\n\tjal x$f1\n\tmove $fp, $sp\n");
+    // add.d and ldc1
+    for ([_][]const u8{ "f:\n\t.long 0x46221000\n", "f:\n\t.long 0xd4a00000\n", "f:\n\tmtc1 $4, $f12\n" }) |text| try testing.expectError(error.Failed, checkGeneral(&soft, text));
 }
