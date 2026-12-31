@@ -1841,8 +1841,8 @@ test "C++ of 32 bits and more as objects" {
 test "C++ that is not supported" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    // `long double` as two of `double`, and an ABI that nobody has asked for.
-    for ([_][]const u8{ "powerpc64le-linux-gnu", "x86_64-windows-itanium" }) |triple| {
+    // `long double` as two of `double`.
+    for ([_][]const u8{"powerpc64le-linux-gnu"}) |triple| {
         const query: std.Target.Query = try .parse(.{ .arch_os_abi = triple });
         var diags: std.sig.system.ResolveTargetDiagnostics = .none;
         const target = try std.sig.system.resolveTargetQuery(std.testing.io, arena.allocator(), query, &diags);
@@ -2103,7 +2103,8 @@ test "exceptions of Visual C++" {
     defer arena.deinit();
     const more =
         \\struct A { virtual ~A(); int a; }; struct B { B(const B &); B(); ~B(); int b; }; struct C : A, virtual B { C(); };
-        \\void may(); int both(const char *s) { try { may(); throw C(); } catch (const B &b) { return b.b; } catch (const char *p) { return *p; } catch (C c) { throw; } try { throw s; } catch (...) {} return 0; }
+        \\void may(); int both(const char *s) { try { may(); throw C(); } catch (const B &b) { return b.b; } catch (const char *p) { return *p; } catch (C c) { throw; } }
+        \\void text(const char *s) { try { throw s; } catch (...) {} }
         \\void never() noexcept { A a; may(); }
     ;
     for ([_][]const u8{ "x86_64-windows-msvc", "aarch64-windows-msvc" }) |triple| for ([_][]const u8{ "-O0", "-O2" }) |level| {

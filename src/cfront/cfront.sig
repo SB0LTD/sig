@@ -448,7 +448,7 @@ pub fn compile(job: *Job) Error!void {
     try flags(job, &x);
     if (x.cpu.arch.isWasm() or x.cpu.arch.isBpf()) x.o.unwind_tables = false;
     if (x.version) {
-        const triple = std.sig.llvm.Builder.tripleForTarget(job.arena, job.target) catch return error.OutOfMemory;
+        const triple = @import("../triple.sig").tripleForTarget(job.arena, job.target) catch return error.OutOfMemory;
         return writeOut(job, null, try @import("version.sig").text(job.arena, job.target, triple, job.lib_dir));
     }
     if (x.verbose or x.dry) try command.describe(job, &x);
