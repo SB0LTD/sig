@@ -4554,7 +4554,7 @@ const Reloc = struct {
                 const value: u64 = switch (reloc_type.aarch64Of()) {
                     .absolute, .relative => reloc_target.value(elf) +% a,
                     // Nobody defines this weak function: go on.
-                    .call => reloc_target.callAddress(elf, a) orelse dest_vaddr +% 4,
+                    .call => reloc_target.callAddress(elf, a) orelse (dest_vaddr +% 4),
                     .got => S.entry(elf, .{ .symbol = reloc_target.symbol }) +% a,
                     .got_tpoff => S.entry(elf, .{ .tpoff = reloc_target.symbol }) +% a,
                     .got_tlsgd, .got_module => S.entry(elf, .{ .tlsgd0 = reloc_target.symbol }) +% a,
