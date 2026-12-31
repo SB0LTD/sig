@@ -102,17 +102,18 @@ const Name = enum {
 const silent = [_][]const u8{
     "nologo",        "errorlimit",    "errorreport", "threads",    "time",       "color-diagnostics",
     "demangle",      "cgthreads",     "incremental", "ilk",        "maxilksize", "mllvm",
-    "ltcgout",       "lldltocache",   "lldignoreenv", "summary",   "release",    "debugtype",
-    "experimental",  "ignoreidl",     "tlbid",       "tlbout",     "midl",       "idlout",
+    "ltcgout",       "lldltocache",   "lldignoreenv", "summary",
     "thinlto-jobs",  "lldltocachepolicy", "failifmismatchwarn", "pdbpagesize", "pdbthreads",
-    "runtime-pseudo-reloc-v2",
+    // The checksum that it asks for is always there.
+    "release",
 };
 
 /// They would change the output, and it is right without them.
 const without_effect = [_][]const u8{
     "natvis", "pdbstream", "pdbsourcepath", "pdbstripped", "sourcelink", "ltcg", "assemblyresource",
     "guardsym", "emitpogophaseinfo", "pogosafemode", "inferasanlibs", "editandcontinue", "lto",
-    "mapinfo", "arm64xsameaddress",
+    "mapinfo", "arm64xsameaddress", "debugtype", "experimental", "ignoreidl", "tlbid", "tlbout", "midl",
+    "idlout", "runtime-pseudo-reloc-v2",
 };
 
 /// The arguments with those of response files in their place.
@@ -307,7 +308,10 @@ fn apply(command: *Command, arena: Allocator, arg: []const u8, id: Name, value: 
         .wx => command.warnings_are_errors = isOn(value),
         .ignore => {
             // Our warnings have no numbers. Only all of them can be silenced.
-            if (std.ascii.eqlIgnoreCase(value, "all")) command.no_warnings = true;
+            if (std.ascii.eqlIgnoreCase(value, "all"))
+                command.no_warnings = true
+            else
+                try command.warn(arena, "option {s} has no effect: the warnings of this linker have no numbers", .{arg});
         },
         .verbose => command.verbose = true,
         .help => command.help = true,
