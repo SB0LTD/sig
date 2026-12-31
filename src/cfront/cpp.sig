@@ -364,8 +364,9 @@ fn processor(job: *Job, x: *const cfront.Flags, s: *Setup) Error!void {
         const wide = cpu.arch.isMips64();
         const facts = cfront.mips(cpu);
         const six = std.mem.eql(u8, cpu.model.name, "mips32r6");
-        try s.text.print(arena, "#define __mips_isa_rev {d}\n#define __mips_hard_float 1\n#define __mips_fpr {d}\n#define _MIPS_FPSET {d}\n#define _MIPS_SPFPSET {d}\n", .{
+        try s.text.print(arena, "#define __mips_isa_rev {d}\n#define __mips_{s}_float 1\n#define __mips_fpr {d}\n#define _MIPS_FPSET {d}\n#define _MIPS_SPFPSET {d}\n", .{
             facts.release,
+            @as([]const u8, if (general_only.needed(job.target)) "soft" else "hard"),
             // The registers of o32 are used so that both of their sizes do.
             @as(u32, if (wide or six) 64 else if (std.mem.eql(u8, cpu.model.name, "mips1")) 32 else 0),
             @as(u32, if (wide or six) 32 else 16),
@@ -1433,6 +1434,8 @@ test "floats of kernels in general registers" {
         \\  __asm__ volatile("fence" : : "r"(p) : "memory");
         \\#elif defined __loongarch__
         \\  __asm__ volatile("dbar 0" : : "r"(p) : "memory");
+        \\#elif defined __mips__
+        \\  __asm__ volatile("sync" : : "r"(p) : "memory");
         \\#else
         \\  __asm__ volatile("movups %%xmm0, (%0)" : : "r"(p) : "memory");
         \\#endif
@@ -1472,11 +1475,16 @@ test "floats of kernels in general registers" {
         .{ .system = "loongarch64-freestanding baseline+d", .says = "__loongarch_soft", .own = .both },
         .{ .system = "loongarch64-freestanding-f32", .says = "__loongarch_single", .own = .float },
         .{ .system = "loongarch64-freestanding-f32 baseline+d", .says = "__loongarch_single", .own = .both },
+        .{ .system = "mips-linux-musleabi", .says = "__mips_soft", .own = .nothing },
+        .{ .system = "mipsel-linux-musleabi", .says = "__mips_soft", .own = .nothing },
+        .{ .system = "mips64-linux-muslsf", .says = "__mips_soft", .own = .nothing },
+        .{ .system = "mips64el-freestanding-sf", .says = "__mips_soft", .own = .nothing },
     }) |x| for ([_][]const u8{ "-O0", "-O2" }) |level| for ([_]cfront.Language{ .c, .cpp }) |language| {
         errdefer std.debug.print("{s} {s} {t}\n", .{ x.system, level, language });
         const more = "float times(float a, float b) { return a * b; }\nlong long far(float a) { return (long long)a; }\nfloat near(long long a) { return (float)a; }\n" ++
             "#if defined __riscv_float_abi_soft\n#define KIND __riscv_soft\n#elif defined __riscv_float_abi_single\n#define KIND __riscv_single\n" ++
-            "#elif defined __loongarch_soft_float\n#define KIND __loongarch_soft\n#elif defined __loongarch_single_float\n#define KIND __loongarch_single\n#endif\n" ++
+            "#elif defined __loongarch_soft_float\n#define KIND __loongarch_soft\n#elif defined __loongarch_single_float\n#define KIND __loongarch_single\n" ++
+            "#elif defined __mips_soft_float && !defined __mips_hard_float\n#define KIND __mips_soft\n#endif\n" ++
             "extern int KIND;\nint KIND = 1;\n";
         const text = try testTextAs(a, language, source ++ more, x.system, &.{ "-S", level });
         try expectParts(text, &.{ "add:", x.says });
@@ -1484,6 +1492,20 @@ test "floats of kernels in general registers" {
         try std.testing.expectEqual(x.own == .nothing, std.mem.find(u8, text, "__mulsf3") != null);
         _ = try testTextAs(a, language, source ++ more, x.system, &.{ "-c", level });
     };
+    // Two doubles come back in $2 to $5 there: more than the optimizer has names for.
+    const twins =
+        \\_Complex double other(_Complex double), (*far)(_Complex double);
+        \\_Complex double twice(_Complex double x) { return other(x) + x; }
+        \\_Complex double again(void) { return far(1.0); }
+        \\_Complex float small(_Complex float x) { return x + x; }
+        \\long double wide(long double x, int n) { return x * n; }
+        \\
+    ;
+    for ([_][]const u8{ "mips-linux-musleabi", "mipsel-linux-musleabi" }) |triple| for ([_][]const []const u8{ &.{ "-S", "-O0" }, &.{ "-S", "-O2" }, &.{ "-S", "-O2", "-fPIC" } }) |level| {
+        try expectParts(try testTextAs(a, .c, twins, triple, level), &.{ "twice:", "jalr $25", "sw $2, 0($16)", "sw $5, 12($16)", "__adddf3", "__addsf3", "__muldf3" });
+        _ = try testTextAs(a, .c, twins, triple, &.{ "-c", "-O2" });
+    };
+    try expectParts(try testTextAs(a, .c, twins, "mips64-linux-muslsf", &.{ "-S", "-O2" }), &.{ "twice:", "__adddf3", "__multf3" });
     // Without multiplications either, and those of 64 bits from halves.
     const product = "long times(long a, long b) { return a * b; } unsigned part(unsigned a, unsigned b) { return a / b % 10; } long long far(long long a, long long b) { return a * b; }\n";
     try expectParts(try testTextAs(a, .c, product, "riscv32-freestanding rv32i", &.{ "-S", "-O2" }), &.{ "__mulsi3", "__udivsi3", "__muldi3" });

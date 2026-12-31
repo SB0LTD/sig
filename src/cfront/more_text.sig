@@ -15,6 +15,7 @@ const none = ir.none;
 const Function = @import("Function.sig");
 const Module = @import("Module.sig");
 const machine = @import("machine.sig");
+const soft = @import("soft.sig");
 const x86_64 = @import("x86_64_text.sig");
 const Around = x86_64.Around;
 const Error = Module.Error;
@@ -545,6 +546,7 @@ pub fn write(l: *Function, s: *ir.Scratch) Error!void {
     const m = l.m;
     const f = l.f;
     const pic = m.o.pic or m.o.pie;
+    try soft.run(l);
     if (!m.arch.is64()) {
         try opt.split64.run(f, s);
         try opt.split64.simple(f, s);
@@ -556,8 +558,9 @@ pub fn write(l: *Function, s: *ir.Scratch) Error!void {
                 .wide = wide,
                 .release = m.mips.release,
                 .even = !wide,
+                .float = !m.o.soft,
                 .stack_align = if (wide) 16 else 8,
-                .saved_sse = machine.saved(m.arch).sse,
+                .saved_sse = if (m.o.soft) 0 else machine.saved(m.arch).sse,
                 .frame = true,
                 .varargs = if (!l.va.on) .no else if (wide) .above else .home,
                 .gp = if (!pic) .none else if (wide) .kept else .lost,

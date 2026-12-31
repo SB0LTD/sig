@@ -12,6 +12,7 @@ pub fn needed(target: *const std.Target) bool {
         .x86_64 => target.abi.float() == .soft or !target.cpu.has(.x86, .sse2),
         .x86 => target.abi.float() == .soft,
         .aarch64, .aarch64be => target.abi.float() == .soft or !target.cpu.has(.aarch64, .fp_armv8),
+        .mips, .mipsel, .mipsr6, .mipsr6el, .mips64, .mips64el, .mips64r6, .mips64r6el => target.abi.float() == .soft,
         else => false,
     };
 }
@@ -71,6 +72,10 @@ test needed {
         }
     }.of;
     for ([_]std.Target.Cpu.Arch{ .x86_64, .x86, .aarch64 }) |arch| {
+        try t.expect(needed(&query(arch, .sf)));
+        try t.expect(!needed(&query(arch, .none)));
+    }
+    for ([_]std.Target.Cpu.Arch{ .mips, .mipsel, .mips64, .mips64el }) |arch| {
         try t.expect(needed(&query(arch, .sf)));
         try t.expect(!needed(&query(arch, .none)));
     }

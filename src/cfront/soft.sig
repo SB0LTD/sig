@@ -124,12 +124,31 @@ pub fn run(l: anytype) Error!void {
                 .single = if (m.o.soft) null else .{ .arg = own, .ret = own, .long = m.arch == .riscv64 },
             };
         },
+        // The results are in $2, not where the first argument is.
+        .mips, .mipsel => .{
+            .args = .{ Loc.gp(4), Loc.gp(5), Loc.gp(6) },
+            .ret = Loc.gp(2),
+            .gp_clobber = machine.clobbers(m.arch, m.abi).gp,
+            .pairs = .{ Loc.gp(4), Loc.gp(5), Loc.gp(6), Loc.gp(7), Loc.stack(16), Loc.stack(20) },
+            .even = true,
+            .room = 16,
+        },
+        .mips64, .mips64el => .{
+            .args = .{ Loc.gp(4), Loc.gp(5), Loc.gp(6) },
+            .ret = Loc.gp(2),
+            .gp_clobber = machine.clobbers(m.arch, m.abi).gp,
+        },
         else => return error.Unsupported,
     };
     opt.softfloat.run(f, conv, Library{ .m = m }) catch |e| {
         if (e == error.Unsupported) m.why = "an operation on floats that the library has no function for";
         return e;
     };
+    // All values are integers now. What is left is an `asm` that asks for such a register.
+    if (m.o.soft and opt.softfloat.hasFloats(f)) {
+        m.why = "a register for floats as an operand of `asm`, and the target allows only general ones";
+        return error.Unsupported;
+    }
 }
 /// Whether the code generator may keep to the general registers, and has to: also in a function
 /// without floats of a program that wants to see where the others are used (-mno-implicit-float).
