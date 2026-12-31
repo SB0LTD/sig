@@ -1,0 +1,80 @@
+//! A C program that calls every function of a header with recipes once, made from the header.
+
+const std = @import("std");
+
+pub const Made = struct { source: []const u8, count: usize };
+
+/// `text`: of `arm_neon.h` or `arm_fp16.h`: a line `__neon(result, name, (arguments), "recipe")` each.
+pub fn calls(arena: std.mem.Allocator, header: []const u8, text: []const u8) !Made {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    try w.print("#include <{s}>\n", .{header});
+    var count: usize = 0;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        const start = "__neon(";
+        if (!std.mem.startsWith(u8, line, start)) continue;
+        const a = std.mem.find(u8, line, ", ") orelse return error.BadLine;
+        const b = std.mem.findPos(u8, line, a + 2, ", (") orelse return error.BadLine;
+        const c = std.mem.findPos(u8, line, b, "), \"") orelse return error.BadLine;
+        const result = line[start.len..a];
+        const name = line[a + 2 .. b];
+        const args = line[b + 3 .. c];
+        // Lanes count from 0, of which every vector has one; shifts to the right from 1.
+        const number = if (std.mem.find(u8, name, "lane") != null or std.mem.find(u8, name, "vext") != null) "0" else "1";
+        try w.print("{s} test_{s}(", .{ result, name });
+        var it = std.mem.splitSequence(u8, args, ", ");
+        var n: usize = 0;
+        while (it.next()) |t| : (n += 1) try w.print("{s}{s} a{d}", .{ if (n > 0) ", " else "", t, n });
+        try w.print(") {{ {s}{s}(", .{ if (std.mem.eql(u8, result, "void")) "" else "return ", name });
+        it.reset();
+        n = 0;
+        while (it.next()) |t| : (n += 1) {
+            if (n > 0) try w.writeAll(", ");
+            if (std.mem.eql(u8, t, "int")) try w.writeAll(number) else try w.print("a{d}", .{n});
+        }
+        try w.writeAll("); }\n");
+        count += 1;
+    }
+    return .{ .source = out.written(), .count = count };
+}
+
+/// What real programs do with them.
+pub const program =
+    \\#include <arm_neon.h>
+    \\#include <arm_acle.h>
+    \\float dot(const float *a, const float *b, int n) {
+    \\    float32x4_t s = vdupq_n_f32(0);
+    \\    for (; n >= 4; n -= 4, a += 4, b += 4) s = vfmaq_f32(s, vld1q_f32(a), vld1q_f32(b));
+    \\    return vaddvq_f32(s);
+    \\}
+    \\void gray(uint8_t *out, const uint8_t *rgb, int n) {
+    \\    const uint8x8_t r = vdup_n_u8(77), g = vdup_n_u8(150), b = vdup_n_u8(29);
+    \\    for (; n >= 8; n -= 8, rgb += 24, out += 8) {
+    \\        uint8x8x3_t p = vld3_u8(rgb);
+    \\        uint16x8_t s = vmull_u8(p.val[0], r);
+    \\        s = vmlal_u8(s, p.val[1], g);
+    \\        s = vmlal_u8(s, p.val[2], b);
+    \\        vst1_u8(out, vrshrn_n_u16(s, 8));
+    \\    }
+    \\}
+    \\uint8x16_t aes(uint8x16_t x, const uint8x16_t *k) {
+    \\    for (int i = 0; i < 9; i++) x = vaesmcq_u8(vaeseq_u8(x, k[i]));
+    \\    return veorq_u8(vaeseq_u8(x, k[9]), k[10]);
+    \\}
+    \\int32x4_t operators(int32x4_t a, int32x4_t b) { a[1] = 7; return (a + b) * a - (b & a) + (int32x4_t)(a > b); }
+    \\int32x4_t braces(int x) { int32x4_t v = { 1, 2, x, 4 }; int8x8x2_t t = { { vdup_n_s8(1), vdup_n_s8(2) } }; return vaddw_s16(v, vreinterpret_s16_s8(t.val[1])); }
+    \\float16_t half(float16x4_t v) { return vget_lane_f16(vadd_f16(v, vdup_n_f16(1.0f)), 2); }
+    \\uint32_t sum(uint32_t c, const uint8_t *p, int n) { while (n--) c = __crc32cb(c, *p++); return c ^ __clz(c) ^ __rbit(c); }
+    \\void wait(void) { __dmb(11); __isb(15); __yield(); __nop(); }
+    \\uint64_t clock_(void) { return __arm_rsr64("cntvct_el0"); }
+    \\
+;
+
+/// What has to be an error, each with a part of its message.
+pub const wrong = [_][2][]const u8{
+    .{ "#include <arm_neon.h>\nint32x4_t f(int32x4_t a, int n) { return vshlq_n_s32(a, n); }\n", "no constant" },
+    .{ "#include <arm_neon.h>\nint32x4_t f(int32x4_t a) { return vshrq_n_s32(a, 33); }\n", "cannot hold" },
+    .{ "#include <arm_neon.h>\nint f(int32x2_t a) { return vget_lane_s32(a, 2); }\n", "cannot hold" },
+    .{ "#include <arm_neon.h>\nint32x4_t (*f)(int32x4_t, int32x4_t) = vaddq_s32;\n", "address" },
+};

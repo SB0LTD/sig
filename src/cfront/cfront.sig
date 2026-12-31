@@ -1559,6 +1559,44 @@ test "assembly with the preprocessor: what stands before the names of C" {
     }
 }
 
+const recipes_test = @import("recipes_test.sig");
+
+test "C with arm_neon.h and arm_fp16.h: every function, and programs" {
+    inline for (.{ "aarch64-linux-gnu", "aarch64-macos-none", "aarch64-windows-gnu" }) |triple| {
+        for ([_][]const []const u8{ &.{ "-O0", "-c" }, &.{ "-O2", "-c" } }) |args| {
+            for ([_]struct { []const u8, usize }{ .{ "arm_neon.h", 4287 }, .{ "arm_fp16.h", 89 } }) |h| {
+                var c: Case = try .init(triple);
+                defer c.deinit();
+                const arena = c.arena.allocator();
+                const path = try std.fmt.allocPrint(arena, "lib/include/{s}", .{h[0]});
+                const text = try Io.Dir.cwd().readFileAlloc(testing.io, path, arena, .unlimited);
+                const made = try recipes_test.calls(arena, h[0], text);
+                try testing.expectEqual(h[1], made.count);
+                _ = try testCompile(&c, made.source, .c, args);
+            }
+            var c: Case = try .init(triple);
+            defer c.deinit();
+            _ = try testCompile(&c, recipes_test.program, .c, args);
+        }
+    }
+}
+
+test "C with arm_neon.h: what is wrong is said" {
+    for (recipes_test.wrong) |x| {
+        var c: Case = try .init("aarch64-linux-gnu");
+        defer c.deinit();
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.c", .data = x[0] });
+        const in = try std.fmt.allocPrint(c.arena.allocator(), ".sig-cache/tmp/{s}/a.c", .{&tmp.sub_path});
+        var j = c.job(.c, &.{ in, "-c", "-o", "never" });
+        try testing.expectError(error.Failed, compile(&j));
+        for (j.messages.items) |m| {
+            if (std.mem.find(u8, m.text, x[1]) != null) break;
+        } else return error.WrongMessage;
+    }
+}
+
 test "errors have a place" {
     var c: Case = try .init("x86_64-linux-gnu");
     defer c.deinit();
