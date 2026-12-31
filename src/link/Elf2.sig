@@ -7,6 +7,10 @@ const log = std.log.scoped(.link);
 
 const codegen = @import("../codegen.sig");
 const arm_attributes = @import("../codegen/arm/attributes.sig");
+const Archives = @import("Elf2/Archives.sig");
+const Options = @import("Elf2/Options.sig");
+const finish = @import("Elf/finish.sig");
+const segments = @import("Elf/segments.sig");
 const Compilation = @import("../Compilation.sig");
 const Dwarf = @import("Dwarf2.sig");
 const InternPool = @import("../InternPool.sig");
@@ -21,6 +25,8 @@ const Alignment = MappedFile.Alignment;
 
 base: link.File,
 options: link.File.OpenOptions,
+opts: Options,
+archives: Archives,
 mf: MappedFile,
 
 /// These fields could simply be read from the ehdr node when needed, but it turns out that they are
@@ -43,6 +49,12 @@ ni: struct {
     tls: MappedFile.Node.Index.Optional,
     gnu_eh_frame: MappedFile.Node.Index.Optional,
 },
+/// The program headers that `finishPhdrs` fills in.
+extra_phdrs: struct { start: u32, len: u32 },
+/// `.UNDEF` without `--build-id`.
+build_id_shndx: Section.Index,
+/// Set once our own debug information has begun.
+after_prelink: bool,
 archive: ?Archive,
 nodes: std.MultiArrayList(Node),
 /// Does not contain an item for `SHN_UNDEF`.
@@ -1031,7 +1043,7 @@ const Section = struct {
                         else => unreachable,
                         .NULL => if (new_size > 0) elf.targetStore(&shdr.type, .PROGBITS),
                         .PROGBITS => if (new_size == 0) elf.targetStore(&shdr.type, .NULL),
-                        .STRTAB, .X86_64_UNWIND => {},
+                        .STRTAB, .X86_64_UNWIND, .NOTE => {},
                     }
                     elf.targetStore(&shdr.size, @intCast(new_size));
                 },
@@ -4829,20 +4841,24 @@ fn addLocalSymbol(elf: *Elf, opts: AddLocalSymbolOptions) Error!Symbol.LocalInde
     }
 }
 
-fn addGlobalSymbol(elf: *Elf, opts: Symbol.Global.AddOptions) (error{
+fn addGlobalSymbol(elf: *Elf, input_opts: Symbol.Global.AddOptions) (error{
     MultipleDefinitions,
     MultipleDefaultVersions,
     UndefinedDefaultVersion,
 } || Error)!Symbol.Global.Index {
-    _ = opts.lib_name; // TODO
+    _ = input_opts.lib_name; // TODO
 
     const trace = tracy.trace(@src());
     defer trace.end();
-    trace.addText(opts.name);
+    trace.addText(input_opts.name);
 
-    log.debug("addGlobalSymbol({q})", .{opts.name});
+    log.debug("addGlobalSymbol({q})", .{input_opts.name});
 
     const gpa = elf.base.comp.gpa;
+
+    const resolved_name = try elf.opts.resolveName(gpa, input_opts.name, input_opts.shndx != .UNDEF, input_opts.visibility);
+    var opts = input_opts;
+    opts.name = resolved_name.name;
 
     const new_symtab_len = elf.symtab.items.len + 1;
     try elf.symtab.ensureTotalCapacity(gpa, new_symtab_len);
@@ -4902,6 +4918,7 @@ fn addGlobalSymbol(elf: *Elf, opts: Symbol.Global.AddOptions) (error{
         }
 
         elf.mergeGlobalSymbolVisibility(gsi, opts.visibility);
+        elf.mergeGlobalSymbolVisibility(gsi, resolved_name.visibility);
 
         // There's already a symbol with this name, we just need to potentially set its value, and
         // to update its bind and visibility.
@@ -5085,6 +5102,7 @@ fn addGlobalSymbol(elf: *Elf, opts: Symbol.Global.AddOptions) (error{
     };
 
     elf.mergeGlobalSymbolVisibility(gsi, opts.visibility);
+    elf.mergeGlobalSymbolVisibility(gsi, resolved_name.visibility);
     elf.setGlobalSymbolBind(gsi, opts.bind);
     if (opts.shndx == .COMMON) {
         assert(opts.node == .none);
@@ -5448,6 +5466,10 @@ fn updateGlobalDynamic(elf: *Elf, orig_gsi: Symbol.Global.Index, force_apply_rel
             break :copy .no;
         }
         // A copy relocation was requested and is possible!
+        if (elf.options.z_nocopyreloc) return elf.base.comp.link_diags.fail(
+            "the program needs a copy of {q}, which '-z nocopyreloc' forbids; recompile with -fPIC",
+            .{gsi.name(elf)},
+        );
         break :copy .copy_reloc;
     };
     switch (copy) {
@@ -6926,6 +6948,8 @@ fn create(
         },
     };
 
+    const opts: Options = try .init(arena, comp, &options, @"type".toElf(), defaultPageSize(machine));
+
     const elf = try arena.create(Elf);
     elf.* = .{
         .base = .{
@@ -6937,11 +6961,13 @@ fn create(
             .file = null,
             .gc_sections = false,
             .print_gc_sections = false,
-            .build_id = .none,
+            .build_id = if (@"type" == .REL) .none else options.build_id,
             .allow_shlib_undefined = false,
             .stack_size = 0,
         },
         .options = options,
+        .opts = opts,
+        .archives = .init(comp.gpa),
         .mf = .init,
         .ehdr_fields = .{
             .class = class,
@@ -6960,6 +6986,9 @@ fn create(
             .tls = .none,
             .gnu_eh_frame = .none,
         },
+        .extra_phdrs = .{ .start = 0, .len = 0 },
+        .build_id_shndx = .UNDEF,
+        .after_prelink = false,
         .archive = null,
         .nodes = .empty,
         .shdrs = .empty,
@@ -7101,11 +7130,14 @@ fn create(
     elf.mf.compacts = !comp.config.incremental and !options.enable_link_snapshots;
 
     try elf.initHeaders(arena, class, data, osabi, @"type", machine, maybe_interp);
+    if (elf.base.build_id != .none) try elf.addBuildIdSection();
     return elf;
 }
 
 pub fn deinit(elf: *Elf) void {
     const gpa = elf.base.comp.gpa;
+    elf.opts.deinit(gpa);
+    elf.archives.deinit(gpa);
     elf.mf.deinit(gpa);
     elf.nodes.deinit(gpa);
     elf.shdrs.deinit(gpa);
@@ -7156,6 +7188,25 @@ pub fn deinit(elf: *Elf) void {
 
     elf.* = undefined;
 }
+
+/// `flushInner` writes the note once the rest of the file is complete.
+fn addBuildIdSection(elf: *Elf) Error!void {
+    const gpa = elf.base.comp.gpa;
+    const name_ref: Section.Merge.Entry.Ref(.shstrtab) = try .fromString(build_id_name, elf);
+    try elf.section_by_name.ensureUnusedCapacity(gpa, 1);
+    const size = finish.build_id_header_size + finish.buildIdSize(elf.base.build_id);
+    elf.build_id_shndx = try elf.addSection(elf.ni.rodata, .{
+        .name = build_id_name,
+        .type = .PROGBITS, // until `finishPhdrs`
+        .flags = .{ .ALLOC = true },
+        .size = std.mem.alignForward(u64, size, 4),
+        .addralign = .@"4",
+        .node_tag = .custom,
+    });
+    elf.section_by_name.putAssumeCapacityNoClobber(name_ref, {});
+    try elf.updateSegmentLoadAddresses();
+}
+const build_id_name = ".note.gnu.build-id";
 
 fn initHeaders(
     elf: *Elf,
@@ -7275,6 +7326,8 @@ fn initHeaders(
         break :shnum shnum;
     };
 
+    const extra_phnum: u32 = if (!emit_got_plt) 0 else note_phnum +
+        @as(u32, if (comp.getTarget().os.tag == .openbsd) openbsd_phdrs.len + 1 else 0);
     const phndx: struct {
         phdr: u32,
         interp: u32,
@@ -7290,6 +7343,8 @@ fn initHeaders(
         relro: u32,
         gnu_eh_frame: u32,
         gnu_stack: u32,
+        /// `extra_phnum` headers for `finishPhdrs`.
+        extra: u32,
         arm_exidx: u32,
     }, const phnum: u32 = ph: {
         switch (@"type") {
@@ -7347,6 +7402,10 @@ fn initHeaders(
                     defer phnum += 1;
                     break :phndx phnum;
                 },
+                .extra = phndx: {
+                    defer phnum += extra_phnum;
+                    break :phndx phnum;
+                },
                 .arm_exidx = if (elf.arm_unwinds) phndx: {
                     defer phnum += 1;
                     break :phndx phnum;
@@ -7368,7 +7427,7 @@ fn initHeaders(
         @as(usize, if (is_archive) 3 else 0) + // .archive, .archive_header, .archive_elf_member_header
         3 + // `.elf`, `.ehdr`, and `.shdr` nodes
         (shnum - 1 - nobits_shnum) + // -1 because the SHN_UNDEF shdr does not have a `.section` node
-        (phnum -| 1 -| @intFromBool(elf.arm_unwinds)) + // the phdrs GNU_STACK and ARM_EXIDX do not have a `.segment` node
+        (phnum -| 1 -| extra_phnum -| @intFromBool(elf.arm_unwinds)) + // the phdrs GNU_STACK, ARM_EXIDX and those of `finishPhdrs` do not have a `.segment` node
         expected_merge_sections_len +
         @intFromBool(have_eh_frame and @"type" != .REL); // eh_frame_footer
 
@@ -7522,6 +7581,8 @@ fn initHeaders(
         }
 
         elf.phdrs[phndx.gnu_stack] = .none;
+        @memset(elf.phdrs[phndx.extra..][0..extra_phnum], .none);
+        elf.extra_phdrs = .{ .start = phndx.extra, .len = extra_phnum };
         if (elf.arm_unwinds) {
             elf.phdrs[phndx.arm_exidx] = .none;
             elf.arm_exidx_phndx = phndx.arm_exidx;
@@ -7762,6 +7823,18 @@ fn initHeaders(
                     .memsz = @intCast(elf.options.stack_size orelse 0),
                     .flags = .{ .R = true, .W = true },
                     .@"align" = 1,
+                };
+
+                // `finishPhdrs` fills them in.
+                for (phdr[phndx.extra..][0..extra_phnum]) |*extra| extra.* = .{
+                    .type = .NULL,
+                    .offset = 0,
+                    .vaddr = 0,
+                    .paddr = 0,
+                    .filesz = 0,
+                    .memsz = 0,
+                    .flags = .{ .R = true },
+                    .@"align" = 4,
                 };
 
                 // `finishArmUnwind` fills it in.
@@ -8845,9 +8918,16 @@ fn initHeaders(
     }
 
     if (have_dynamic) elf.dynamic = .{
-        .flags = if (elf.options.z_now or machine == .MIPS) @backingInt(std.elf.DT.Flags{ .BIND_NOW = true }) else 0,
+        .flags = @backingInt(std.elf.DT.Flags{
+            .BIND_NOW = elf.options.z_now or machine == .MIPS,
+            .ORIGIN = elf.options.z_origin,
+            .SYMBOLIC = elf.opts.bind_locally,
+        }),
         .flags_1 = flags_1: {
-            var flags_1: u32 = 0;
+            var flags_1: u32 = @backingInt(std.elf.DT.Flags1{
+                .ORIGIN = elf.options.z_origin,
+                .NODELETE = elf.options.z_nodelete,
+            });
             if (elf.options.z_now or machine == .MIPS) flags_1 |= @backingInt(std.elf.DT.Flags1{ .NOW = true });
             if (comp.config.output_mode == .Exe and comp.config.pie) flags_1 |= @backingInt(std.elf.DT.Flags1{ .PIE = true });
             break :flags_1 flags_1;
@@ -9271,6 +9351,8 @@ fn ehdrType(elf: *const Elf) EhdrType {
 }
 
 fn baseLoadableSegmentVAddr(elf: *const Elf) u64 {
+    // The addresses of a program for Solana are fixed, and `finalizeAvr` chooses those of AVR.
+    if (elf.options.image_base) |base| if (elf.ehdrMachine() != .BPF and elf.ehdrMachine() != .AVR) return base;
     return switch (elf.ehdrType()) {
         .REL => unreachable,
         .DYN => 0,
@@ -9309,7 +9391,10 @@ fn targetPtrSize(elf: *const Elf) u8 {
 /// Usually this returns the maximum page size supported on the
 /// target to maximize compatibility but there can be exceptions.
 fn targetPageAlign(elf: *const Elf) Alignment {
-    return .fromByteUnits(switch (elf.ehdrMachine()) {
+    return .fromByteUnits(elf.options.z_max_page_size orelse defaultPageSize(elf.ehdrMachine()));
+}
+fn defaultPageSize(machine: EhdrMachine) u64 {
+    return switch (machine) {
         .AARCH64 => 0x10000,
         .LOONGARCH => 0x10000,
         .PPC64, .PPC => 0x10000,
@@ -9330,7 +9415,7 @@ fn targetPageAlign(elf: *const Elf) Alignment {
         //.ARC_COMPACT2 => 0x2000,
         //.MSP430 => 0x4,
         //.QDSP6 => 0x10000,
-    });
+    };
 }
 fn targetEndian(elf: *const Elf) std.lang.Endian {
     const ident_data: std.elf.DATA = @fromBackingInt(elf.ni.elf.sliceConst(&elf.mf)[std.elf.EI.DATA]);
@@ -9782,7 +9867,9 @@ fn mapInputSection(elf: *Elf, opts: struct {
         return error.TlsSectionUnavailable;
     }
 
-    if (elf.base.comp.config.debug_format == .strip and
+    // The units of our own code have begun, and there is no place in between for others.
+    const strip_debug = elf.after_prelink and elf.shndx.debug_info != .UNDEF;
+    if ((elf.base.comp.config.debug_format == .strip or strip_debug) and
         opts.type == .PROGBITS and
         std.mem.startsWith(u8, opts.name, ".debug_") and
         !opts.flags.ALLOC)
@@ -9908,7 +9995,7 @@ fn mapInputSection(elf: *Elf, opts: struct {
             switch (opts.type) {
                 else => unreachable,
                 .PROGBITS, .X86_64_UNWIND => switch (existing_type) {
-                    .NULL, .PROGBITS, .X86_64_UNWIND => {},
+                    .NULL, .PROGBITS, .X86_64_UNWIND, .NOTE => {},
                     else => return error.SectionTypeConflict,
                 },
                 .NOBITS,
@@ -10164,7 +10251,7 @@ fn loadInputInner(elf: *Elf, input: link.Input) (Error || error{BadMagic})!void 
         },
         .archive => |archive| {
             var fr = archive.file.reader(io, &buf);
-            elf.loadArchive(archive.path, &fr) catch |err| switch (err) {
+            elf.loadArchive(archive.path, archive.must_link, &fr) catch |err| switch (err) {
                 else => |e| return e,
                 error.EndOfStream => return diags.failParse(
                     archive.path,
@@ -10203,8 +10290,60 @@ fn loadInputInner(elf: *Elf, input: link.Input) (Error || error{BadMagic})!void 
         .res => unreachable,
         .tbd => unreachable,
     }
+    try elf.loadNeededMembers();
 }
-fn loadArchive(elf: *Elf, path: std.Build.Cache.Path, fr: *Io.File.Reader) (LoadParseInputError || error{BadMagic})!void {
+/// Links the members of static libraries that define what is still undefined.
+fn loadNeededMembers(elf: *Elf) Error!void {
+    for (elf.opts.wanted) |name| {
+        if (elf.globalByName(.{ .name = name, .version = null })) |gsi| if (gsi.resolveAlias(elf).defined(elf)) continue;
+        if (elf.archives.take(name)) |member| try elf.loadMember(member);
+    }
+    var progress = true;
+    while (progress) {
+        progress = false;
+        var i: usize = 0;
+        while (i < elf.unknown_globals.count()) {
+            const gsi = elf.unknown_globals.keys()[i];
+            const member = elf.archives.take(gsi.name(elf)) orelse {
+                i += 1;
+                continue;
+            };
+            // Changes the order of `unknown_globals`, so look at all of them again.
+            try elf.loadMember(member);
+            progress = true;
+        }
+    }
+}
+fn loadMember(elf: *Elf, member: Archives.Member) Error!void {
+    const comp = elf.base.comp;
+    const io = comp.io;
+    const diags = &comp.link_diags;
+    const path = member.path;
+    const file = path.root_dir.handle.openFile(io, path.sub_path, .{}) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        else => |e| return diags.fail("failed to open input file \"{f}\": {t}", .{ path.fmtEscapeString(), e }),
+    };
+    defer file.close(io);
+    var buf: [4096]u8 = undefined;
+    var fr = file.reader(io, &buf);
+    elf.loadMemberInner(member, &fr) catch |err| switch (err) {
+        error.EndOfStream => return diags.failParse(path, "unexpected eof", .{}),
+        error.AccessDenied, error.Unexpected, error.Unseekable => |e| return diags.fail(
+            "failed to read \"{f}\": {t}",
+            .{ path.fmtEscapeString(), e },
+        ),
+        error.ReadFailed => switch (fr.err.?) {
+            error.Canceled => |e| return e,
+            else => |e| return diags.fail("failed to read \"{f}\": {t}", .{ path.fmtEscapeString(), e }),
+        },
+        else => |e| return e,
+    };
+}
+fn loadMemberInner(elf: *Elf, member: Archives.Member, fr: *Io.File.Reader) LoadParseInputError!void {
+    try fr.seekTo(member.offset);
+    try elf.loadObject(member.path, member.name, fr, .{ .offset = member.offset, .size = member.size });
+}
+fn loadArchive(elf: *Elf, path: std.Build.Cache.Path, must_link: bool, fr: *Io.File.Reader) (LoadParseInputError || error{BadMagic})!void {
     const trace = tracy.trace(@src());
     defer trace.end();
     trace.addTextFmt("{f}", .{path.fmtEscapeString()});
@@ -10267,7 +10406,26 @@ fn loadArchive(elf: *Elf, path: std.Build.Cache.Path, fr: *Io.File.Reader) (Load
             } catch |err| switch (err) {
                 error.Overflow => return diags.failParse(path, "bad member name offset", .{}),
             });
-            try elf.loadObject(path, member, fr, .{ .offset = offset, .size = size });
+            if (must_link) {
+                try elf.loadObject(path, member, fr, .{ .offset = offset, .size = size });
+                break :load_object;
+            }
+            switch (elf.identClass()) {
+                .NONE, _ => unreachable,
+                inline else => |class| elf.archives.add(
+                    gpa,
+                    class.ElfN(),
+                    elf.targetEndian(),
+                    path,
+                    member,
+                    fr,
+                    offset,
+                    size,
+                ) catch |err| switch (err) {
+                    error.BadMember => return diags.failParse(path, "member {q} is not a valid object file", .{member}),
+                    else => |e| return e,
+                },
+            }
         }
         try fr.seekTo(std.mem.alignForward(u64, offset + size, 2));
     } else |err| switch (err) {
@@ -10430,6 +10588,8 @@ fn loadObject(
             };
             const InputSection = struct {
                 shdr: ElfN.Shdr,
+                /// In a COMDAT group that another input has brought already.
+                discarded: bool = false,
                 placement: union(enum) {
                     none,
                     progbits: Input.Section.Index,
@@ -10486,6 +10646,52 @@ fn loadObject(
             try elf.nodes.ensureUnusedCapacity(gpa, shnum - 1);
             try elf.input_sections.ensureUnusedCapacity(gpa, shnum - 1);
 
+            for (sections[1..]) |*group| {
+                if (group.shdr.type != .GROUP) continue;
+                const word_count = group.shdr.size / @sizeOf(u32);
+                if (word_count == 0) continue;
+                const words = words: {
+                    try fr.seekTo(fl.offset + group.shdr.offset);
+                    break :words try r.readSliceEndianAlloc(gpa, u32, @intCast(word_count), target_endian);
+                };
+                defer gpa.free(words);
+                if (words[0] & std.elf.GRP_COMDAT == 0) continue;
+
+                if (group.shdr.link >= shnum or sections[group.shdr.link].shdr.type != .SYMTAB)
+                    return diags.failParse(path, "a section group has no symbol table", .{});
+                const symtab = &sections[group.shdr.link].shdr;
+                if (symtab.entsize < @sizeOf(ElfN.Sym) or group.shdr.info >= symtab.size / symtab.entsize or symtab.link >= shnum)
+                    return diags.failParse(path, "a section group has an invalid signature", .{});
+                try fr.seekTo(fl.offset + symtab.offset + @as(u64, symtab.entsize) * group.shdr.info);
+                const signature_sym = try r.peekStruct(ElfN.Sym, target_endian);
+                const signature = signature: {
+                    // Some assemblers name the group after a section.
+                    if (signature_sym.info.type == .SECTION) {
+                        if (signature_sym.shndx >= shnum or sections[signature_sym.shndx].shdr.name >= shstrtab.len)
+                            return diags.failParse(path, "a section group has an invalid signature", .{});
+                        break :signature try gpa.dupe(u8, std.mem.sliceTo(shstrtab[sections[signature_sym.shndx].shdr.name..], 0));
+                    }
+                    const strtab = &sections[symtab.link].shdr;
+                    if (signature_sym.name >= strtab.size)
+                        return diags.failParse(path, "a section group has an invalid signature", .{});
+                    try fr.seekTo(fl.offset + strtab.offset + signature_sym.name);
+                    var signature: Io.Writer.Allocating = .init(gpa);
+                    defer signature.deinit();
+                    _ = r.streamDelimiterLimit(&signature.writer, 0, .limited64(strtab.size - signature_sym.name)) catch |err| switch (err) {
+                        error.WriteFailed => return error.OutOfMemory,
+                        error.ReadFailed => |e| return e,
+                        error.StreamTooLong => return diags.failParse(path, "a section group has an invalid signature", .{}),
+                    };
+                    break :signature try signature.toOwnedSlice();
+                };
+                defer gpa.free(signature);
+                if (try elf.archives.addGroup(gpa, signature)) continue;
+                for (words[1..]) |shndx| {
+                    if (shndx == 0 or shndx >= shnum) return diags.failParse(path, "a section group has an invalid member", .{});
+                    sections[shndx].discarded = true;
+                }
+            }
+
             {
                 const sections_trace = tracy.traceNamed(@src(), "scan input sections");
                 defer sections_trace.end();
@@ -10514,6 +10720,15 @@ fn loadObject(
                         .MIPS_DWARF => section.shdr.type = .PROGBITS,
                         else => if (std.mem.eql(u8, name, ".pdr") or std.mem.eql(u8, name, ".gnu.attributes")) continue,
                     };
+
+                    if (section.discarded) continue;
+                    if (section.shdr.type == .NOTE) {
+                        // A promise about the whole program (`.note.gnu.property`) that nobody
+                        // checked for all inputs, and the ID of another link, are left out.
+                        if (std.mem.startsWith(u8, name, ".note.gnu.")) continue;
+                        // `finishPhdrs` changes it back.
+                        section.shdr.type = .PROGBITS;
+                    }
 
                     switch (section.shdr.type) {
                         .NULL,
@@ -10551,8 +10766,7 @@ fn loadObject(
                             .{ name, sht },
                         ),
 
-                        .NOTE,
-                        .GROUP,
+                        .GROUP, // handled above
                         .LLVM_ADDRSIG,
                         .LLVM_DEPENDENT_LIBRARIES,
                         .GNU_SFRAME,
@@ -11072,6 +11286,34 @@ fn loadObject(
                         .FILE, _ => continue,
                     };
 
+                    if (sections[input_shndx].discarded) switch (input_symbol.info.bind) {
+                        // See the relocations below.
+                        .LOCAL => {
+                            symbol.* = .{ .input_section = input_shndx };
+                            continue;
+                        },
+                        // The other input has the definition.
+                        else => {
+                            const gsi = elf.addGlobalSymbol(.{
+                                .node = .none,
+                                .name = parseVersionedSymbolName(name).name,
+                                .value = 0,
+                                .size = 0,
+                                .type = sym_type,
+                                .bind = .strong,
+                                .visibility = input_symbol.other.visibility,
+                                .shndx = .UNDEF,
+                            }) catch |err| switch (err) {
+                                error.MultipleDefinitions => unreachable, // shndx is .UNDEF
+                                error.MultipleDefaultVersions => unreachable, // shndx is .UNDEF
+                                error.UndefinedDefaultVersion => unreachable, // not a versioned symbol
+                                else => |e| return e,
+                            };
+                            symbol.* = .{ .symbol = gsi.id() };
+                            continue;
+                        },
+                    };
+
                     const symbol_oni: MappedFile.Node.Index.Optional, const output_shndx: Section.Index, const symbol_value: u64 = switch (input_symbol.shndx) {
                         std.elf.SHN_UNDEF => switch (input_symbol.info.bind) {
                             else => |bind| return diags.failParse(
@@ -11357,6 +11599,20 @@ fn loadObject(
                                         if (sections[input_shndx].shdr.type == .NOTE) {
                                             // TODO: don't emit this error for now, it breaks
                                             // linking libc on some systems
+                                            continue;
+                                        }
+                                        if (sections[input_shndx].discarded) {
+                                            // Debug and unwind information of a function that is
+                                            // not there: it keeps the address zero.
+                                            const loc_name = std.mem.sliceTo(shstrtab[loc_sec.shdr.name..], 0);
+                                            if (!loc_sec.shdr.flags.shf.ALLOC or
+                                                std.mem.eql(u8, loc_name, ".eh_frame") or
+                                                std.mem.startsWith(u8, loc_name, ".gcc_except_table")) continue;
+                                            diags.addParseError(
+                                                path,
+                                                "section {q} refers to a local symbol of a COMDAT group that another object has",
+                                                .{loc_name},
+                                            );
                                             continue;
                                         }
                                         diags.addParseError(
@@ -12578,7 +12834,8 @@ fn flushDynamic(elf: *Elf) void {
                 dynamic_index += 1;
             }
             if (elf.dynamic.rpath.entry != .empty) {
-                dynamic_entries[dynamic_index] = .{ @backingInt(std.elf.DT.RUNPATH), @backingInt(elf.dynamic.rpath) };
+                const tag: std.elf.DT = if (elf.options.enable_new_dtags orelse true) .RUNPATH else .RPATH;
+                dynamic_entries[dynamic_index] = .{ @backingInt(tag), @backingInt(elf.dynamic.rpath) };
                 dynamic_index += 1;
             }
             if (elf.dynamic.flags != 0) {
@@ -14559,7 +14816,13 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
     const bpf_image = elf.ehdrMachine() == .BPF and !comp.config.use_llvm;
     // The same goes for a program for AVR: `finalizeAvr`.
     const avr_image = elf.ehdrMachine() == .AVR and elf.ehdrType() != .REL;
-    if (comp.config.output_mode == .Exe and elf.unknown_globals.count() > 0 and !bpf_image and !avr_image) {
+    if (elf.ehdrType() != .REL) {
+        // What only our own code needs from static libraries.
+        elf.after_prelink = true;
+        try elf.loadNeededMembers();
+        if (!elf.options.allow_undefined_version) try elf.opts.checkUnused(comp);
+    }
+    if ((comp.config.output_mode == .Exe or (elf.ehdrType() == .DYN and elf.options.z_defs)) and elf.unknown_globals.count() > 0 and !bpf_image and !avr_image) {
         for (elf.unknown_globals.keys()) |gsi| {
             diags.addError("undefined global symbol {q}", .{gsi.rawName(elf).slice(elf)});
         }
@@ -14619,7 +14882,11 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
         );
     }
 
+    if (elf.textrel_count > 0 and comp.getTarget().os.tag == .openbsd) {
+        diags.addError("OpenBSD does not allow relocations in code or constants; recompile the objects with -fPIC", .{});
+    }
     if (elf.arm_unwinds) try elf.finishArmUnwind();
+    elf.finishPhdrs();
     if (elf.outputsRel()) elf.finishRel();
     if (elf.ehdrMachine() == .MIPS and elf.identClass() == .@"64" and elf.targetEndian() == .little) elf.finishMipsInfo();
     elf.flushDynamic();
@@ -14654,7 +14921,18 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
     const bpf_solana = elf.ehdrMachine() == .BPF;
     const bpf_entry_vaddr: u64 = if (bpf_solana) entry_addr else 0;
 
+    const build_id_offset: ?u64 = if (elf.base.build_id == .none) null else offset: {
+        break :offset switch (elf.shdrPtr(elf.build_id_shndx)) {
+            inline else => |shdr| elf.targetLoad(&shdr.offset),
+        };
+    };
+
     try elf.mf.flush();
+
+    if (build_id_offset) |offset| finish.writeBuildIdAt(&elf.base, offset) catch |err| switch (err) {
+        error.AlreadyReported, error.OutOfMemory, error.Canceled => |e| return e,
+        else => |e| return diags.fail("failed to write the build ID: {t}", .{e}),
+    };
 
     // sBPF (Solana) requires a program-header layout that satisfies SIMD-0189
     // (e_phoff==64, exactly two ordered PT_LOAD headers at vaddr 0 / 0x1_0000_0000
@@ -16720,9 +16998,10 @@ fn assignSegmentLoadAddresses(elf: *Elf, final: bool) std.mem.Allocator.Error!vo
                 first_free_vaddr = page_align.forward(ph_vaddr + ph_memsz);
             } else phdr.len;
 
-            // There should be no more loadable segments after the contiguous range.
-            for (phdr[load_phdrs_end..]) |*ph| switch (elf.targetLoad(&ph.type)) {
-                .NULL, .LOAD => unreachable, // non-contiguous loadable segment
+            // There should be no more loadable segments after the contiguous range. (Headers without
+            // a node are `PT_NULL` until the end of the link if they are not needed.)
+            for (phdr[load_phdrs_end..], elf.phdrs[load_phdrs_end..]) |*ph, segment_oni| switch (elf.targetLoad(&ph.type)) {
+                .NULL, .LOAD => assert(segment_oni == .none), // non-contiguous loadable segment
                 else => {},
             };
 
@@ -17883,6 +18162,66 @@ fn finishArmUnwind(elf: *Elf) Error!void {
     elf.targetStore(&phdr.filesz, size);
     elf.targetStore(&phdr.memsz, size);
 }
+/// Notes tell a kernel what a program is. They are in few output sections; these are enough.
+const note_phnum = 4;
+const openbsd_phdrs = [_]struct { []const u8, std.elf.PT, std.elf.PF }{
+    .{ ".openbsd.mutable", segments.openbsd.PT_MUTABLE, .{ .R = true, .W = true } },
+    .{ ".openbsd.randomdata", segments.openbsd.PT_RANDOMIZE, .{ .R = true, .W = true } },
+    .{ ".openbsd.syscalls", segments.openbsd.PT_SYSCALLS, .{ .R = true } },
+};
+/// Program headers for sections that only inputs have. All addresses are final.
+fn finishPhdrs(elf: *Elf) void {
+    if (elf.extra_phdrs.len == 0) return;
+    const os_tag = elf.base.comp.getTarget().os.tag;
+    switch (elf.phdrSlice()) {
+        inline else => |phdrs, class| {
+            if (!elf.options.z_relro and !elf.base.comp.config.incremental) for (phdrs) |*ph| {
+                if (elf.targetLoad(&ph.type) == .GNU_RELRO) elf.targetStore(&ph.type, .NULL);
+            };
+            const extra = phdrs[elf.extra_phdrs.start..][0..elf.extra_phdrs.len];
+            for (extra) |*ph| elf.targetStore(&ph.type, .NULL);
+            var note_count: usize = 0;
+            // The notes of a system come before those that only describe the program.
+            for ([_]bool{ false, true }) |gnu| {
+                for (1..1 + elf.shdrs.items.len) |i| {
+                    const shndx: Section.Index = @fromBackingInt(@intCast(i));
+                    const name = shndx.name(elf).slice(elf);
+                    if (!std.mem.startsWith(u8, name, ".note.") or std.mem.startsWith(u8, name, ".note.gnu.") != gnu) continue;
+                    const shdr = @field(elf.shdrPtr(shndx), @tagName(class));
+                    if (!elf.targetLoad(&shdr.flags).shf.ALLOC or elf.targetLoad(&shdr.size) == 0) continue;
+                    elf.targetStore(&shdr.type, .NOTE);
+                    if (note_count == note_phnum) continue;
+                    elf.describeSection(&extra[note_count], shdr, .NOTE, .{ .R = true });
+                    note_count += 1;
+                }
+            }
+            if (os_tag != .openbsd) return;
+            for (openbsd_phdrs, extra[note_phnum..][0..openbsd_phdrs.len]) |entry, *ph| {
+                const name, const pt, const flags = entry;
+                for (1..1 + elf.shdrs.items.len) |i| {
+                    const shndx: Section.Index = @fromBackingInt(@intCast(i));
+                    if (!std.mem.eql(u8, shndx.name(elf).slice(elf), name)) continue;
+                    elf.describeSection(ph, @field(elf.shdrPtr(shndx), @tagName(class)), pt, flags);
+                }
+            }
+            if (segments.openbsd.needsNoBtcfi(elf.base.comp.getTarget())) {
+                const ph = &extra[note_phnum + openbsd_phdrs.len];
+                elf.targetStore(&ph.type, segments.openbsd.PT_NOBTCFI);
+                elf.targetStore(&ph.flags, .{ .X = true });
+            }
+        },
+    }
+}
+fn describeSection(elf: *const Elf, ph: anytype, shdr: anytype, pt: std.elf.PT, flags: std.elf.PF) void {
+    elf.targetStore(&ph.type, pt);
+    elf.targetStore(&ph.flags, flags);
+    elf.targetStore(&ph.offset, elf.targetLoad(&shdr.offset));
+    elf.targetStore(&ph.vaddr, elf.targetLoad(&shdr.addr));
+    elf.targetStore(&ph.paddr, elf.targetLoad(&shdr.addr));
+    elf.targetStore(&ph.filesz, elf.targetLoad(&shdr.size));
+    elf.targetStore(&ph.memsz, elf.targetLoad(&shdr.size));
+    elf.targetStore(&ph.@"align", elf.targetLoad(&shdr.addralign));
+}
 /// Whether the address is in the contents of the section (of an image, not of an object file).
 fn i386SectionHolds(elf: *const Elf, shndx: Section.Index, addr: u32) bool {
     if (shndx == .UNDEF) return false;
@@ -18167,7 +18506,7 @@ fn updateExportInner(elf: *Elf, export_index: Zcu.Export.Index) Error!void {
             // get these errors on every non-initial incremental update. Hack around that by
             // only emitting this error if the symbol we're conflicting with comes from an input
             // section (as opposed to the ZCU).
-            const parsed = parseVersionedSymbolName(name);
+            const parsed = parseVersionedSymbolName((try elf.opts.resolveName(elf.base.comp.gpa, name, true, .DEFAULT)).name);
             const conflicting_global = elf.globalByName(.{
                 .name = parsed.name,
                 .version = parsed.version,

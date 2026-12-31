@@ -203,6 +203,7 @@ const ProgramHeaderIndexes = struct {
     openbsd_mutable: OptionalProgramHeaderIndex = .none,
     openbsd_randomize: OptionalProgramHeaderIndex = .none,
     openbsd_syscalls: OptionalProgramHeaderIndex = .none,
+    openbsd_nobtcfi: OptionalProgramHeaderIndex = .none,
     /// The table of unwind information of 32-bit ARM.
     arm_exidx: OptionalProgramHeaderIndex = .none,
 };
@@ -2300,7 +2301,7 @@ pub fn initShStrtab(self: *Elf) !void {
 }
 
 pub fn initSpecialPhdrs(self: *Elf) !void {
-    comptime assert(max_number_of_special_phdrs == 11);
+    comptime assert(max_number_of_special_phdrs == 12);
 
     if (self.section_indexes.interp != null and self.phdr_indexes.interp == .none) {
         self.phdr_indexes.interp = (try self.addPhdr(.{
@@ -2363,6 +2364,12 @@ pub fn initSpecialPhdrs(self: *Elf) !void {
         const name, const pt, const flags, const index = entry;
         if (index.* != .none or self.sectionByName(name) == null) continue;
         index.* = (try self.addPhdr(.{ .type = pt, .flags = flags })).toOptional();
+    }
+    if (segments.openbsd.needsNoBtcfi(self.getTarget()) and self.phdr_indexes.openbsd_nobtcfi == .none) {
+        self.phdr_indexes.openbsd_nobtcfi = (try self.addPhdr(.{
+            .type = segments.openbsd.PT_NOBTCFI,
+            .flags = .{ .X = true },
+        })).toOptional();
     }
 }
 
@@ -4531,7 +4538,7 @@ pub fn requiresThunks(self: Elf) bool {
 /// Bump these numbers when adding or deleting a Zig specific pre-allocated segment, or adding
 /// more special-purpose program headers.
 const max_number_of_object_segments = 9;
-const max_number_of_special_phdrs = 11;
+const max_number_of_special_phdrs = 12;
 
 const default_entry_addr = 0x8000000;
 
@@ -4913,6 +4920,8 @@ test {
     _ = @import("Elf/ScriptFiles.sig");
     _ = @import("Elf/glob.sig");
     _ = @import("Elf/x86.sig");
+    _ = @import("Elf2/Archives.sig");
+    _ = @import("Elf2/Options.sig");
 }
 
 const Lld = @import("Lld.sig");

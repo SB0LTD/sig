@@ -114,10 +114,15 @@ pub const build_id_header_size = @sizeOf(elf.Elf64.Nhdr) + 4;
 /// the note holds zeroes, so the same input always gives the same ID.
 pub fn writeBuildId(elf_file: *Elf) !void {
     const shndx = elf_file.section_indexes.build_id orelse return;
-    const comp = elf_file.base.comp;
-    const build_id = elf_file.base.build_id;
+    try writeBuildIdAt(&elf_file.base, elf_file.sections.items(.shdr)[shndx].offset);
+}
+
+/// `offset`: the place of the note in the file.
+pub fn writeBuildIdAt(base: *link.File, offset: u64) !void {
+    const comp = base.comp;
+    const file = base.file.?;
+    const build_id = base.build_id;
     const id_size = buildIdSize(build_id);
-    const offset = elf_file.sections.items(.shdr)[shndx].offset;
 
     var note: [build_id_header_size + 32]u8 = @splat(0);
     var writer: std.Io.Writer = .fixed(&note);
@@ -125,10 +130,10 @@ pub fn writeBuildId(elf_file: *Elf) !void {
         .namesz = 4,
         .descsz = @intCast(id_size),
         .type = elf.NT_GNU_BUILD_ID,
-    }), elf_file.getTarget().cpu.arch.endian()) catch unreachable;
+    }), comp.getTarget().cpu.arch.endian()) catch unreachable;
     writer.writeAll("GNU\x00") catch unreachable;
     const id = note[build_id_header_size..][0..id_size];
-    try elf_file.pwriteAll(note[0 .. build_id_header_size + id_size], offset);
+    try file.writePositionalAll(comp.io, note[0 .. build_id_header_size + id_size], offset);
 
     switch (build_id) {
         .none => unreachable,
@@ -141,31 +146,31 @@ pub fn writeBuildId(elf_file: *Elf) !void {
         },
         .fast => {
             var hasher: std.hash.XxHash3 = .init(0);
-            try hashFile(elf_file, &hasher);
+            try hashFile(base, &hasher);
             mem.writeInt(u64, id[0..8], hasher.final(), .little);
         },
         .md5 => {
             var hasher: std.crypto.hash.Md5 = .init(.{});
-            try hashFile(elf_file, &hasher);
+            try hashFile(base, &hasher);
             hasher.final(id[0..16]);
         },
         .sha1 => {
             var hasher: std.crypto.hash.Sha1 = .init(.{});
-            try hashFile(elf_file, &hasher);
+            try hashFile(base, &hasher);
             hasher.final(id[0..20]);
         },
     }
-    try elf_file.pwriteAll(id, offset + build_id_header_size);
+    try file.writePositionalAll(comp.io, id, offset + build_id_header_size);
 }
 
-fn hashFile(elf_file: *Elf, hasher: anytype) !void {
-    const comp = elf_file.base.comp;
+fn hashFile(base: *link.File, hasher: anytype) !void {
+    const comp = base.comp;
     const gpa = comp.gpa;
     const buffer = try gpa.alloc(u8, 1024 * 1024);
     defer gpa.free(buffer);
     var offset: u64 = 0;
     while (true) {
-        const amt = elf_file.base.file.?.readPositionalAll(comp.io, buffer, offset) catch |err|
+        const amt = base.file.?.readPositionalAll(comp.io, buffer, offset) catch |err|
             return comp.link_diags.fail("failed to read the output file: {t}", .{err});
         hasher.update(buffer[0..amt]);
         if (amt < buffer.len) return;
@@ -616,4 +621,5 @@ const Allocator = mem.Allocator;
 const Atom = @import("Atom.sig");
 const class32 = @import("class32.sig");
 const Elf = @import("../Elf.sig");
+const link = @import("../../link.sig");
 const eh_frame = @import("eh_frame.sig");
