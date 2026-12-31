@@ -9,6 +9,7 @@ const shell = @import("../shell.sig");
 const opt = @import("sig_opt");
 const front = @import("../opt.sig");
 const vector_calls = @import("../vector_calls.sig");
+const cfront = @import("../../cfront/cfront.sig");
 const general_only = @import("../general_only.sig");
 const debug_lines = @import("../debug_lines.sig");
 const debug_vars = @import("../debug_vars.sig");

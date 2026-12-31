@@ -271,7 +271,6 @@ pub const Abi = struct {
     /// `named`: not a variable argument. `c`: another language's compiler has to agree.
     fn place(x: Abi, b: *front.Build, ty: Type, s: *State, named: bool, c: bool) Error!front.Passed {
         var r: front.Passed = .{ .extend = true };
-        const zcu = b.cg.pt.zcu;
         const size = b.tySize(ty);
         if (size > 16) {
             r.by_ref = true;

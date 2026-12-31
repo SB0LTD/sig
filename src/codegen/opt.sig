@@ -1153,7 +1153,7 @@ pub const Build = struct {
                 .breakpoint, .cas16, .count, .guard, .pause => true,
                 .assembly => |n| n == y.assembly,
                 .prefetch => |n| n == y.prefetch,
-                .vector => |n| n == y.vector,
+                .vector => |n| std.meta.eql(n, y.vector),
             }) return @intCast(i);
         }
         if (b.nsym == b.syms.len) return error.NoSpace;

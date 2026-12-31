@@ -50,6 +50,10 @@ pub const Kind = enum {
             else => false,
         };
     }
+    /// How far the processor is ahead of a branch.
+    pub fn ahead(k: Kind) u64 {
+        return if (k.isThumb()) 4 else 8;
+    }
     pub fn isThumb(k: Kind) bool {
         return switch (k) {
             .thumb_branch, .thumb_jump19, .thumb_jump11, .thumb_jump8 => true,
@@ -90,6 +94,23 @@ fn read16(b: []const u8) u32 {
 }
 fn read32(b: []const u8) u32 {
     return std.mem.readInt(u32, b[0..4], .little);
+}
+/// A jump to anywhere, at a multiple of 4, for calls that do not reach as far: calls may change ip.
+/// `target` has the lowest bit of a Thumb function.
+pub const thunk_size = 16;
+pub fn thunk(from_thumb: bool, place: u32, target: u32, code: *[thunk_size]u8) void {
+    if (from_thumb) {
+        writeThumb(code[0..], 0xf8df_c008); // ldr.w ip, [pc, #8]
+        std.mem.writeInt(u16, code[4..6], 0x44fc, .little); // add ip, pc
+        std.mem.writeInt(u16, code[6..8], 0x4760, .little); // bx ip
+        writeThumb(code[8..], 0xbf00_bf00); // nop; nop
+        write32(code[12..], target -% (place +% 8));
+    } else {
+        write32(code[0..], 0xe59f_c004); // ldr ip, [pc, #4]
+        write32(code[4..], 0xe08c_c00f); // add ip, ip, pc
+        write32(code[8..], 0xe12f_ff1c); // bx ip
+        write32(code[12..], target -% (place +% 12));
+    }
 }
 fn write32(b: []u8, x: u32) void {
     std.mem.writeInt(u32, b[0..4], x, .little);
@@ -327,4 +348,12 @@ test "ARM addresses in halves" {
     b = .{ 0x80, 0, 0, 0 };
     try apply(.prel31, &b, 0x7ff0, 0x8000, false, .big);
     try testing.expectEqual([4]u8{ 0xff, 0xff, 0xff, 0xf0 }, b);
+}
+
+test thunk {
+    var code: [thunk_size]u8 = undefined;
+    thunk(false, 0x8000, 0x0300_0001, &code);
+    try testing.expectEqual(0x0300_0001 - 0x800c, read32(code[12..]));
+    thunk(true, 0x8000, 0x0300_0000, &code);
+    try testing.expectEqual(0x0300_0000 - 0x8008, read32(code[12..]));
 }

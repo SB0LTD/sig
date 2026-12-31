@@ -2784,11 +2784,11 @@ const Reloc = struct {
                     .tpoff => elf.tpOffset(reloc_target.value(elf)),
                     .dtpoff => reloc_target.value(elf) -% elf.dtpBias(),
                     .branch => {
-                        if (reloc_target.pltEntry(elf)) |entry| return entry.targetAddr(elf) +% addend -% place;
+                        if (reloc_target.pltEntry(elf)) |entry| return entry.targetAddr(elf) -% place;
                         const to = reloc_target.value(elf);
                         // Nobody defines this weak function: go on.
                         if (to == 0) return 4;
-                        return to +% elf.ppcLocalEntry(reloc_target) +% addend -% place;
+                        return to +% elf.ppcLocalEntry(reloc_target) -% place;
                     },
                 } +% addend;
             }
@@ -20667,37 +20667,118 @@ const Island = struct {
     /// Where they go, in their order.
     calls: std.array_hash_map.Auto(Call, void),
 
-    const Call = struct { target: Reloc.Target, addend: u64 };
+    const Call = struct {
+        target: Reloc.Target,
+        addend: u64,
+        /// ARM: a call from Thumb code.
+        thumb: bool = false,
+    };
 
     /// Twice as far is what a call reaches: from everywhere there is an island on both sides, with
     /// room for what is added to them.
-    const distance = 64 * 1024 * 1024;
+    fn distance(elf: *const Elf) u64 {
+        return switch (elf.ehdrMachine()) {
+            .ARM => 8 * 1024 * 1024, // the calls of Thumb
+            .PPC, .PPC64 => 16 * 1024 * 1024,
+            else => 64 * 1024 * 1024,
+        };
+    }
+    /// Bytes of one jump.
+    fn jumpSize(elf: *const Elf) u32 {
+        return switch (elf.ehdrMachine()) {
+            .ARM => link.arm.thunk_size,
+            .PPC => 32,
+            .PPC64 => 16,
+            else => aarch64.thunk_size,
+        };
+    }
+    fn jump(elf: *const Elf, call: Call, place: u64, code: []u8) error{ RelocationMisaligned, RelocationOverflow }!void {
+        switch (elf.ehdrMachine()) {
+            // By now it may be close enough, or the call may do nothing.
+            .ARM => link.arm.thunk(call.thumb, @truncate(place), @truncate(call.target.callAddress(elf, call.addend) orelse return), code[0..link.arm.thunk_size]),
+            .PPC, .PPC64 => {
+                const how: Reloc.Type.Ppc = .{ .of = .branch, .field = .b24 };
+                const to = how.value(elf, call.target, call.addend, 0);
+                const long = elf.ehdrMachine() == .PPC64;
+                const from = if (long) elf.shndx.got.vaddr(elf) +% ppc_toc_bias else place + 8;
+                const off: i64 = if (long) @bitCast(to -% from) else @as(i32, @bitCast(@as(u32, @truncate(to -% from))));
+                const ha: u32 = @as(u16, @bitCast(std.math.cast(i16, (off + 0x8000) >> 16) orelse if (long) return error.RelocationOverflow else @as(i16, @truncate((off + 0x8000) >> 16))));
+                const lo: u32 = @as(u16, @truncate(@as(u64, @bitCast(off))));
+                const near = [_]u32{
+                    0x3d82_0000 | ha, // addis r12,r2,target-.TOC.@ha
+                    0x398c_0000 | lo, // addi r12,r12,target-.TOC.@l
+                    0x7d89_03a6, // mtctr r12
+                    0x4e80_0420, // bctr
+                };
+                const any = [_]u32{
+                    0x7c08_02a6, // mflr r0
+                    0x429f_0005, // bcl 20,31,.+4
+                    0x7d88_02a6, // mflr r12
+                    0x7c08_03a6, // mtlr r0
+                    0x3d8c_0000 | ha, // addis r12,r12,target-.@ha
+                    0x398c_0000 | lo, // addi r12,r12,target-.@l
+                    0x7d89_03a6, // mtctr r12
+                    0x4e80_0420, // bctr
+                };
+                for (if (long) @as([]const u32, &near) else &any, 0..) |word, i| std.mem.writeInt(u32, code[4 * i ..][0..4], word, elf.targetEndian());
+            },
+            else => code[0..aarch64.thunk_size].* = try aarch64.thunk(place, call.target.callAddress(elf, call.addend) orelse return),
+        }
+    }
+    /// Has the call at `place` go to a jump.
+    fn reach(elf: *const Elf, reloc: *const Reloc, to: u64, place: u64, instruction: []u8) error{ RelocationMisaligned, RelocationOverflow }!void {
+        switch (elf.ehdrMachine()) {
+            .ARM => {
+                const kind = reloc.bits.type.action.special.toArm().?;
+                const thumb = kind.isThumb();
+                try link.arm.apply(kind, instruction, (to | @intFromBool(thumb)) -% kind.ahead(), place, false, .little);
+            },
+            .PPC, .PPC64 => try reloc.bits.type.action.ppc.write(to -% place, elf.identClass() == .@"64", instruction, elf.targetEndian()),
+            else => try aarch64.apply(reloc.bits.type.aarch64Kind(), to, place, 0, instruction),
+        }
+    }
 
     fn address(island: *const Island, elf: *const Elf) u64 {
         return island.section.ptr(elf).vaddr;
     }
 };
 /// A call that an island can help, and where it goes.
-fn farCall(reloc: *const Reloc) ?Island.Call {
-    if (reloc.bits.deleted or reloc.bits.result != .overflowed or reloc.bits.type.target != .aarch64) return null;
-    switch (reloc.bits.type.aarch64Kind()) {
-        .CALL26, .JUMP26 => {},
+fn farCall(elf: *const Elf, reloc: *const Reloc) ?Island.Call {
+    if (reloc.bits.deleted or reloc.bits.result != .overflowed) return null;
+    const t = reloc.bits.type;
+    switch (t.target) {
+        .aarch64 => switch (t.aarch64Kind()) {
+            .CALL26, .JUMP26 => {},
+            else => return null,
+        },
+        .ppc => if (t.action.ppc.of != .branch or t.action.ppc.field != .b24) return null,
+        .special => {
+            const kind = t.action.special.toArm() orelse return null;
+            // Big-endian programs would need marks for the addresses in the jumps.
+            if ((kind != .branch and kind != .thumb_branch) or elf.targetEndian() == .big) return null;
+            return .{ .target = reloc.target(), .addend = reloc.addend.unsigned +% kind.ahead(), .thumb = kind.isThumb() };
+        },
         else => return null,
     }
-    return .{ .target = reloc.target(), .addend = reloc.addend.unsigned };
+    return .{ .target = reloc.target(), .addend = reloc.addend.unsigned +% if (elf.ppc_descriptors) reloc.toDescriptor(elf) else 0 };
 }
-/// ARM64: makes room for jumps to what is more than 128 MiB from a call. Few programs have any.
+/// ARM and PowerPC: makes room for jumps to what is too far from a call: more than 128 MiB with
+/// ARM64, 32 MiB with the others and 16 MiB in Thumb code. Few programs have any.
 fn addIslands(elf: *Elf) Error!void {
-    if (elf.ehdrMachine() != .AARCH64 or elf.ehdrType() == .REL or !elf.mf.compacts or elf.opts.placesSections()) return;
+    switch (elf.ehdrMachine()) {
+        .AARCH64, .ARM, .PPC, .PPC64 => {},
+        else => return,
+    }
+    if (elf.ehdrType() == .REL or !elf.mf.compacts or elf.opts.placesSections()) return;
     if (elf.overflowed_reloc_count == 0) return;
     for (elf.relocs.items) |*reloc| {
-        if (farCall(reloc) != null) break;
+        if (elf.farCall(reloc) != null) break;
     } else return;
     const gpa = elf.base.comp.gpa;
 
     const text_ni = Section.Index.text.node(elf);
     if (elf.inputs.items.len == 0) return;
-    var next: u64 = Island.distance;
+    var next: u64 = Island.distance(elf);
     var last_ni: ?MappedFile.Node.Index = null;
     var child_oni = text_ni.first(&elf.mf);
     while (child_oni.unwrap()) |child_ni| {
@@ -20709,7 +20790,7 @@ fn addIslands(elf: *Elf) Error!void {
         const offset, const size = child_ni.location(&elf.mf).resolve(&elf.mf);
         if (offset + size < next) continue;
         try elf.addIsland(text_ni, child_ni);
-        next = offset + size + Island.distance;
+        next = offset + size + Island.distance(elf);
     }
     if (elf.islands.items.len == 0) try elf.addIsland(text_ni, last_ni orelse return);
 
@@ -20718,17 +20799,17 @@ fn addIslands(elf: *Elf) Error!void {
         var grown: MappedFile.Grown = .empty;
         defer grown.deinit(gpa);
         for (elf.relocs.items) |*reloc| {
-            const call = farCall(reloc) orelse continue;
+            const call = elf.farCall(reloc) orelse continue;
             const place = elf.getNodeVAddr(reloc.node) + reloc.offset;
             var island = &elf.islands.items[0];
             for (elf.islands.items[1..]) |*other| {
                 if (@abs(@as(i64, @bitCast(other.address(elf) -% place))) < @abs(@as(i64, @bitCast(island.address(elf) -% place)))) island = other;
             }
             const gop = try island.calls.getOrPut(gpa, call);
-            if (!gop.found_existing) try grown.put(gpa, island.section.ptr(elf).node, island.calls.count() * aarch64.thunk_size);
+            if (!gop.found_existing) try grown.put(gpa, island.section.ptr(elf).node, island.calls.count() * Island.jumpSize(elf));
         }
         if (round != 0 and grown.count() == 0) break;
-        for (elf.islands.items) |*island| island.section.ptr(elf).size = island.calls.count() * aarch64.thunk_size;
+        for (elf.islands.items) |*island| island.section.ptr(elf).size = island.calls.count() * Island.jumpSize(elf);
         try elf.mf.compactGrown(gpa, &grown, .@"16");
         try elf.finishCompact();
     }
@@ -20766,20 +20847,18 @@ fn finishIslands(elf: *Elf) Error!void {
     for (elf.islands.items) |*island| {
         const code = island.section.ptr(elf).node.slice(&elf.mf);
         for (island.calls.keys(), 0..) |call, i| {
-            const offset = i * aarch64.thunk_size;
-            // By now it may be close enough, or the call may do nothing.
-            const target = call.target.callAddress(elf, call.addend) orelse continue;
-            code[offset..][0..aarch64.thunk_size].* = aarch64.thunk(island.address(elf) + offset, target) catch
+            const offset = i * Island.jumpSize(elf);
+            Island.jump(elf, call, island.address(elf) + offset, code[offset..][0..Island.jumpSize(elf)]) catch
                 return elf.base.comp.link_diags.fail("the code is more than 4 GiB long", .{});
         }
     }
     for (elf.relocs.items) |*reloc| {
-        const call = farCall(reloc) orelse continue;
+        const call = elf.farCall(reloc) orelse continue;
         const place = elf.getNodeVAddr(reloc.node) + reloc.offset;
         const instruction = reloc.node.slice(&elf.mf)[@intCast(reloc.offset)..];
         for (elf.islands.items) |*island| {
             const index = island.calls.getIndex(call) orelse continue;
-            aarch64.apply(reloc.bits.type.aarch64Kind(), island.address(elf) + index * aarch64.thunk_size, place, 0, instruction) catch continue;
+            Island.reach(elf, reloc, island.address(elf) + index * Island.jumpSize(elf), place, instruction) catch continue;
             reloc.bits.result = .ok;
             elf.overflowed_reloc_count -= 1;
             break;
