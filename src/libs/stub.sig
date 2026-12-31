@@ -25,8 +25,7 @@ fn elfFlags(target: *const std.Target) ?u32 {
     return switch (target.cpu.arch) {
         .aarch64, .aarch64be, .x86, .x86_64, .s390x, .powerpc, .powerpcle, .sparc, .sparc64 => 0,
         .arm, .armeb, .thumb, .thumbeb => 0x0500_0000 | @as(u32, if (isSoftFloat(target.abi)) 0x200 else 0x400),
-        // ELFv2
-        .powerpc64, .powerpc64le => 2,
+        .powerpc64, .powerpc64le => if (@import("../target.sig").isElfv1(target)) 1 else 2,
         .riscv32, .riscv64 => flags: {
             const float: u32 = if (target.cpu.has(.riscv, .d))
                 0x4

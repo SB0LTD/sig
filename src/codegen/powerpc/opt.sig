@@ -49,6 +49,7 @@ const fp = 31;
 /// Keeps the address of the error return trace between functions.
 const kept = 30;
 
+const isElfv1 = @import("../../target.sig").isElfv1;
 fn is64(target: *const std.Target) bool {
     return target.ptrBitWidth() == 64;
 }
@@ -62,6 +63,7 @@ fn configOf(target: *const std.Target) ppc.Config {
     const v207 = cpu.has(.powerpc, .isa_v207_instructions);
     return .{
         .ppc32 = !is64(target),
+        .elfv1 = isElfv1(target),
         .f = float,
         .fsqrt = float and cpu.has(.powerpc, .fsqrt),
         .fprnd = float and cpu.has(.powerpc, .fprnd),
@@ -100,7 +102,7 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
             // Without the instruction it is a few more.
             .popcnt = true,
         },
-        .arch = .{ .ppc = .{ .long = long, .float = conf.f } },
+        .arch = .{ .ppc = .{ .long = long, .float = conf.f, .elfv1 = conf.elfv1 } },
         .registers = &registers,
         .va_list = if (long) .{ .kind = .pointer } else .{ .kind = .powerpc, .max_align = 8 },
         // As zpm wants it. A jump cannot give the caller its table of contents back: only where
@@ -115,8 +117,7 @@ fn missing(mod: *const Module) ?[]const u8 {
     if (target.ofmt != .elf) return "this object format";
     if (is64(target)) {
         if (!hasFloats(target)) return "software floating point with 64 bits";
-        const c = target.cCallingConvention() orelse return "this system";
-        if (c != .powerpc64_elf_v2) return "the ELFv1 ABI (function descriptors)";
+        if (target.cCallingConvention() == null) return "this system";
     }
     return switch (mod.code_model) {
         .default, .small, .medium => null,
@@ -157,6 +158,9 @@ pub const Abi = struct {
     long: bool,
     /// Floats have registers.
     float: bool,
+    /// The first ABI for 64 bits: a function gives back a struct in memory, and one of several floats goes in
+    /// general registers.
+    elfv1: bool = false,
 
     const State = struct {
         /// Of the general registers. In ELFv2's convention all words of the arguments count, those
@@ -194,7 +198,7 @@ pub const Abi = struct {
         }
         if (info.is_var_args and x.long) out.va = .{
             // Behind the header of the caller's frame, which has room for the registers as well.
-            .stack = 32,
+            .stack = if (x.elfv1) 48 else 32,
             .named = 8 * s.gp,
             .gp = .{ .regs = &.{ 3, 4, 5, 6, 7, 8, 9, 10 }, .used = @min(s.gp, words) },
             .home = .stack,
@@ -228,6 +232,7 @@ pub const Abi = struct {
         if (!c) return size > 2 * x.word();
         if (!x.long) return isAggregate(b, ty) or size > 8;
         if (isAggregate(b, ty)) {
+            if (x.elfv1) return true;
             var h: Same = .{};
             // Up to eight equal floats come back in as many registers.
             if (h.of(b, ty, 0) and h.n != 0 and h.n <= 8) return false;
@@ -308,7 +313,7 @@ pub const Abi = struct {
         // An integer of 128 bits may begin at any word.
         if (isAggregate(b, ty) and b.tyAlign(ty).compare(.gte, .@"16")) s.gp = std.mem.alignForward(u32, s.gp, 2);
         var h: Same = .{};
-        if (named and h.of(b, ty, 0) and h.n != 0 and h.n <= 8) {
+        if (named and h.of(b, ty, 0) and h.n != 0 and h.n <= @as(u32, if (x.elfv1) 1 else 8)) {
             if (s.fp + h.n <= 13) {
                 for (0..h.n) |k| {
                     s.fp += 1;
@@ -431,7 +436,7 @@ pub const Abi = struct {
 /// Only memcpy, memmove and memset: words, and nothing comes back but an address.
 pub fn library(target: *const std.Target, locs: []u32) front.Library {
     for (locs, 0..) |*l, i| l.* = ir.Loc.gp(@intCast(a0 + i));
-    return .{ .cc = if (is64(target)) .powerpc64_elf_v2 else .powerpc_sysv, .first = a0, .second = a0 + 1, .stack = 0 };
+    return .{ .cc = if (isElfv1(target)) .powerpc64_elf else if (is64(target)) .powerpc64_elf_v2 else .powerpc_sysv, .first = a0, .second = a0 + 1, .stack = 0 };
 }
 /// Where a function that names enum values takes the value, always of 64 bits, and gives back the
 /// slice.
@@ -569,6 +574,7 @@ const Job = struct {
         }
 
         front.why = "PowerPC";
+        const conf0 = configOf(cx.target);
         // Its instructions and the constants, addresses and copies between them.
         const room = @as(usize, insts) * 4 + 1000;
         const list = try gpa.alloc(M, room);
@@ -596,14 +602,15 @@ const Job = struct {
             .behind = behind,
             .unwind = unwind,
         };
-        const toc = long and !naked;
+        // In the first ABI who calls it has put the table there.
+        const toc = long and !naked and !conf0.elfv1;
         if (toc) {
             // `finish` says how far the table is.
             try sink.inst(.{ .op = .addis, .d = as.toc, .a = t1 });
             try sink.inst(.{ .op = .addi, .d = as.toc, .a = as.toc });
         }
         for (0..cx.mod.patchable_function_entry) |_| try sink.inst(.{ .op = .nop });
-        var conf = configOf(cx.target);
+        var conf = conf0;
         conf.frame = !naked and !cx.mod.omit_frame_pointer;
         conf.naked = naked;
         conf.probe = cx.mod.stack_check;

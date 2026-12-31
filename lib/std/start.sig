@@ -537,7 +537,18 @@ fn staticNoLibcEntry() callconv(.naked) noreturn {
             \\ mtlr 31
             \\ b %[posixCallMainAndExit]
             ,
-            .powerpc64, .powerpc64le =>
+            .powerpc64, .powerpc64le => if (builtin.target.cCallingConvention().? != .powerpc64_elf_v2)
+            // The kernel has read the ToC from the description of this function.
+            // r1 = SP, r2 = ToC, r31 = FP
+            \\ mr 3, 1
+            \\ clrrdi 1, 1, 4
+            \\ li 0, 0
+            \\ stdu 0, -112(1)
+            \\ li 31, 0
+            \\ mtlr 31
+            \\ b %[posixCallMainAndExit]
+            \\ nop
+            else
             // Set up the ToC and initial stack frame, and clear the back chain pointer.
             // r1 = SP, r2 = ToC, r31 = FP
             \\ addis 2, 12, .TOC. - %[staticNoLibcEntry]@ha
