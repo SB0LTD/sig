@@ -85,7 +85,6 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
     switch (job.language) {
         .objc => s.o = .{ .c = true, .objc = true, .standard = 17, .rtti = false },
         .objcpp => s.o.objc = true,
-        // One with blocks, which Aro does not have, or by -fc-front=zpm.
         .c, .assembly_with_cpp => s.o = .{ .c = true, .standard = 17, .exceptions = false, .rtti = false },
         else => {},
     }
@@ -549,10 +548,12 @@ fn whole(job: *Job, x: *cfront.Flags) Error!void {
     const source = x.source orelse return job.fail("no input file", .{});
     var target = cpp_target.of(job.target) orelse return job.fail("{s} is not supported for this target", .{switch (job.language) {
         .objc, .objcpp => "Objective-C",
-        .c => "C with blocks or -fc-front=zpm",
-        .assembly_with_cpp => "assembly with -fc-front=zpm",
+        .c => "C",
+        .assembly_with_cpp => "assembly with a preprocessor",
         else => "C++",
     }});
+    // The names of functions in C++ say which `long double` they have, and the front end knows one only.
+    if ((job.language == .cpp or job.language == .objcpp) and target.arch.isPpc() and target.longDoubleBits() == 128) return job.fail("C++ is not supported for this target: 'long double' of 128 bits on PowerPC", .{});
     if (x.short_wchar) target.short_wchar = true;
     target.locks = hasLocks(&x.cpu);
     var arena: std.heap.ArenaAllocator = .init(job.gpa);
@@ -1451,6 +1452,18 @@ test "what C says of systems, by -fc-front=zpm" {
     try expectParts(try testTextAs(a, .c, device, "avr-freestanding", &.{ front, "-S", "-O2" }), &.{ "__vector_1:", "reti", ".progmem.data" });
 }
 
+test "C for PowerPC with the GNU library: declarations with long double, but no arithmetic" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const head = "extern long double sinl(long double);\nstruct all { long double x; int n; };\n";
+    // Two of `double`: 0.1L is not the first of them alone.
+    try expectParts(try testTextAs(a, .c, "long double tenth = 0.1L; int digits = __LDBL_MANT_DIG__;\n", "powerpc64-linux-gnu", &.{ "-S", "-O2" }), &.{ "tenth:", "0x3fb999999999999a", "0xbc5999999999999a" });
+    try expectParts(try testTextAs(a, .c, head ++ "int f(struct all *p) { return p->n + sizeof(*p); }\n", "powerpc64le-linux-gnu", &.{ "-S", "-O2" }), &.{"f:"});
+    std.debug.print("one error is expected here: ", .{});
+    try std.testing.expectError(error.Failed, testTextAs(a, .c, head ++ "double f(double x) { return sinl(x); }\n", "powerpc64le-linux-gnu", &.{ "-S", "-O2" }));
+}
+
 test "more room for everything" {
     const caps = scaled(cxx.unit.Caps{}, 16);
     try std.testing.expectEqual(2 * (cxx.unit.Caps{}).trees, caps.trees);
@@ -1841,13 +1854,8 @@ test "C++ of 32 bits and more as objects" {
 test "C++ that is not supported" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    // `long double` as two of `double`.
-    for ([_][]const u8{"powerpc64le-linux-gnu"}) |triple| {
-        const query: std.Target.Query = try .parse(.{ .arch_os_abi = triple });
-        var diags: std.sig.system.ResolveTargetDiagnostics = .none;
-        const target = try std.sig.system.resolveTargetQuery(std.testing.io, arena.allocator(), query, &diags);
-        try std.testing.expect(cpp_target.of(&target) == null);
-    }
+    std.debug.print("one error is expected here: ", .{});
+    try std.testing.expectError(error.Failed, testText(arena.allocator(), "int a;\n", "powerpc64le-linux-gnu", &.{"-S"}));
 }
 
 const visual_targets = [_][]const u8{ "x86_64-windows-msvc", "aarch64-windows-msvc", "x86-windows-msvc" };

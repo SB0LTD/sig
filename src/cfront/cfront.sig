@@ -423,9 +423,9 @@ pub const Flags = struct {
     /// WebAssembly: exceptions by the engine's own instructions.
     wasm_exceptions: bool = false,
     version: bool = false,
-    /// `-fc-front=zpm`, or SIG_C_FRONT=zpm around the compiler: plain C is read by zpm's front end, as C++
-    /// is, and not by Aro. For tests, until it reads all of C.
-    zpm_front: bool = false,
+    /// C and assembly are read by zpm's front end, as C++ is. `-fc-front=aro`, or SIG_C_FRONT=aro around
+    /// the compiler, asks for Aro, for comparisons as long as it is there.
+    zpm_front: bool = true,
     /// What `-gcodeview` and `-gdwarf` say.
     codeview: ?bool = null,
     /// `-gsplit-dwarf`: the entries in a file next to the object, or in sections that linkers drop.
@@ -456,8 +456,13 @@ pub fn compile(job: *Job) Error!void {
     if (x.o.emulated_tls and job.target.ofmt != .elf) return job.fail("-femulated-tls is for ELF files only", .{});
     if (missing(job.target)) |what| return job.fail("C is not supported for this target: {s}", .{what});
     const source = x.source orelse return job.fail("no input file", .{});
-    // Aro reads no blocks, and no Objective-C.
-    if (job.language == .cpp or job.language == .objc or job.language == .objcpp or (job.language == .c and (x.zpm_front or hasBlocks(job.args))) or (job.language == .assembly_with_cpp and x.zpm_front)) {
+    // Aro reads no blocks, and nothing but C.
+    if (switch (job.language) {
+        .cpp, .objc, .objcpp => true,
+        .c => x.zpm_front or hasBlocks(job.args),
+        .assembly_with_cpp => x.zpm_front,
+        .assembly => false,
+    }) {
         try @import("cpp.sig").compile(job, &x);
         if (x.header) try command.writeHeader(job, &x, source);
         return;
