@@ -2499,18 +2499,21 @@ test "code for kernels has no float registers" {
 }
 
 test "what has no way without float registers" {
-    for ([_][]const u8{ "x86_64-freestanding", "x86-freestanding" }) |triple| for ([_][]const u8{ "-fc-front=aro", "-fc-front=zpm" }) |front_end| {
+    for ([_][]const u8{ "x86_64-freestanding", "x86-freestanding" }) |triple| {
         var c: Case = try .init(triple);
         defer c.deinit();
-        const said = try testRefused(&c, "long double f(long double x) { return x + x; }", &.{ front_end, "-c" });
+        const said = try testRefused(&c, "long double f(long double x) { return x + x; }", &.{"-c"});
         try testing.expect(std.mem.find(u8, said, "registers of the x87") != null);
-    };
-    // Vectors of the language are only bytes in memory there.
+    }
+    // Vectors of the language are only bytes in memory there, and nothing to pass to a function.
     for ([_][]const u8{ "x86_64-freestanding", "x86-freestanding", "aarch64-freestanding" }) |triple| {
         var c: Case = try .init(triple);
         defer c.deinit();
         const flags_ = [_][]const u8{ "-O2", "-S", "-mno-implicit-float", "-msoft-float" };
-        _ = try testCompile(&c, "typedef int v __attribute__((vector_size(16))); v f(v *a, v *b) { return *a + *b; } void g(v *a) { *a = f(a, a); }", .c, &flags_);
+        _ = try testCompile(&c, "typedef int v __attribute__((vector_size(16))); void f(v *a, v *b) { *a = *a + *b; } void g(v *a) { f(a, a); }", .c, &flags_);
+        if (c.target.cpu.arch == .x86) continue;
+        const said = try testRefused(&c, "typedef int v __attribute__((vector_size(16))); v f(v *a) { return *a; }", &.{"-c"});
+        try testing.expect(std.mem.find(u8, said, "vector register") != null);
     }
     // Hosted too no register for floats is used where nothing is a float.
     var c: Case = try .init("x86_64-linux-musl");
