@@ -2204,6 +2204,12 @@ test "functions that an interrupt calls" {
         \\__attribute__((interrupt)) void timer(void) { ticks++; rate *= 2; ack(); }
         \\__attribute__((interrupt("supervisor"))) void soft(void) { ticks++; }
     , &.{ "riscv64-linux-musl", "riscv32-linux-musl" }, "-Wall");
+    try testEverywhere(
+        \\int ticks; void ack(void); double rate;
+        \\__attribute__((interrupt)) void timer(void) { ticks++; rate *= 2; ack(); }
+        \\__attribute__((interrupt("FIQ"))) void fast(void) { ticks++; }
+        \\__attribute__((interrupt("UNDEF"))) void odd(void) { ticks++; }
+    , &.{ "arm-linux-musleabihf", "arm-linux-musleabi", "thumb-linux-musleabihf" }, "-Wall");
 }
 
 test "variable arguments as Windows has them, on another system" {

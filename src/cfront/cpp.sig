@@ -78,6 +78,7 @@ const Setup = struct {
     /// Without -P a line says where what follows comes from.
     marks: bool = true,
     comments: bool = false,
+    macro_comments: bool = false,
     common: bool = false,
     prefixes: std.ArrayList([2][]const u8) = .empty,
     /// The assembler did not take the text.
@@ -146,7 +147,9 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
             if (job.language == .assembly_with_cpp) return job.fail("'-C' is not supported for assembly", .{});
             s.comments = x.emit == .preprocessed;
         } else if (eql(u8, arg, "-CC")) {
-            return job.fail("'-CC' is not supported: -C keeps the comments that are not in macros", .{});
+            if (job.language == .assembly_with_cpp) return job.fail("'-CC' is not supported for assembly", .{});
+            s.comments = x.emit == .preprocessed;
+            s.macro_comments = s.comments;
         } else if (eql(u8, arg, "-pthread")) {
             if (job.target.os.tag != .windows) try s.text.appendSlice(arena, "#define _REENTRANT 1\n");
         } else if (cfront.anyStart(arg, &.{ "-iprefix", "-iwithprefix" })) {
@@ -181,7 +184,7 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
         } else if (eql(u8, arg, "-nostdinc")) {
             own_headers = false;
         } else if (cut(u8, arg, "-fno-")) |name| {
-            if (eql(u8, name, "digraphs") or eql(u8, name, "dollars-in-identifiers")) return job.fail("'{s}' is not supported", .{arg});
+            if (eql(u8, name, "digraphs")) return job.fail("'{s}' is not supported", .{arg});
             if (eql(u8, name, "char8_t") and s.o.c and s.o.standard >= 23) return job.fail("'{s}' is not supported for C23", .{arg});
             try switch_(&s, name, false);
         } else if (cut(u8, arg, "-f")) |name| {
@@ -277,6 +280,8 @@ fn switch_(s: *Setup, name: []const u8, on: bool) Error!void {
         if (s.o.objc) s.o.exceptions = on;
     } else if (eql(u8, name, "blocks")) {
         s.o.blocks = on;
+    } else if (eql(u8, name, "dollars-in-identifiers")) {
+        s.o.dollars = on;
     } else if (eql(u8, name, "ms-extensions")) {
         s.o.ms_extensions = on;
     } else if (eql(u8, name, "access-control")) {
@@ -661,6 +666,7 @@ fn attempt(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, mem: []align(16) u
         .assembly = assembly,
         .events = s.dump == .definitions or s.dump == .names,
         .comments = s.comments,
+        .macro_comments = s.macro_comments,
         .prefixes = s.prefixes.items,
     }, scaled(cxx.pp.Caps{}, in.part)) catch |e| return broken(job, e);
     pp.run(in.source) catch |e| if (e == error.NoSpace) return error.NoSpace;
@@ -867,10 +873,15 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
         };
     };
     // Enough for functions of 128,000 instructions at first: `writeFunction` of cxx/lower.sig.
-    const mem = try job.gpa.alignedAlloc(u8, .@"16", @intCast(in.part * (36 << 20)));
-    defer job.gpa.free(mem);
-    const inlining = if (o.optimize) try Reserved.take(job.gpa, 64 << 20) else mem[0..0];
-    defer if (o.optimize) Reserved.free(job.gpa, inlining);
+    const mem = try Reserved.take(job.gpa, @intCast(in.part * (36 << 20)));
+    defer Reserved.free(job.gpa, mem);
+    // Without optimizing only for functions that are always copied.
+    const copies = o.optimize or for (0..p.u.decls.len) |i| {
+        const d = p.u.decl(@intCast(i));
+        if (d.kind == .function and d.flags.always_inline) break true;
+    } else false;
+    const inlining = if (copies) try Reserved.take(job.gpa, 64 << 20) else mem[0..0];
+    defer if (copies) Reserved.free(job.gpa, inlining);
     var m: cxx.module.Module = cxx.module.Module.init(a, p, .{
         .o = .{
             .pic = c.o.pic,
@@ -911,6 +922,9 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
             .implicit_float = o.implicit_float,
             .float_registers = if (!machine.isRiscV(c.arch)) 0 else if (c.riscv.d) 8 else if (c.riscv.f) 4 else 0,
             .microcontroller = c.arch == .thumb and !c.arm.thread_register,
+            .doubles = if (!x.cpu.arch.isArm() or c.arm.fpu == .none) 0 else if (x.cpu.has(.arm, .d32)) 32 else 16,
+            .mips_release = c.mips.release,
+            .mips_floats = if (!x.cpu.arch.isMips() or job.target.abi.float() == .soft) .none else if (x.cpu.has(.mips, .fp64) or c.mips.release == 6) .all else .even,
         },
         .debug = if (s.debug) .{
             .types = o.debug_types,
@@ -1533,8 +1547,27 @@ test "what C says of systems" {
     const handler = "extern int count; __attribute__((interrupt)) void tick(void *frame) { count++; }\n";
     try expectParts(try testTextAs(a, .c, handler, "x86_64-freestanding", &.{ "-S", "-O2", "-mgeneral-regs-only" }), &.{ "tick:", "iretq" });
     try expectParts(try testTextAs(a, .c, "extern int count; __attribute__((interrupt)) void tick(void) { count++; }\n", "riscv64-freestanding", &.{ "-S", "-O2" }), &.{ "tick:", "mret" });
+    const quiet = "extern int count; __attribute__((interrupt)) void tick(void) { count++; }\n__attribute__((interrupt(\"SWI\"))) void call(void) { count++; }\n";
+    try expectParts(try testTextAs(a, .c, quiet, "arm-freestanding-eabi", &.{ "-S", "-O2" }), &.{ "tick:", "sub lr, lr, #4", "subs pc, lr, #0", "call:" });
+    const line = "extern int count; __attribute__((interrupt(\"vector=hw1\"))) void tick(void) { count++; }\n";
+    try expectParts(try testTextAs(a, .c, line, "mipsel-linux-musleabihf", &.{ "-S", "-O2" }), &.{ "tick:", "ins $27, $0, 8, 4", "eret" });
     const device = "extern int count; __attribute__((signal)) void __vector_1(void) { count++; }\nconst __attribute__((progmem)) char table[] = { 1, 2 };\n";
     try expectParts(try testTextAs(a, .c, device, "avr-freestanding", &.{ "-S", "-O2" }), &.{ "__vector_1:", "reti", ".progmem.data" });
+}
+
+test "the generic functions of C" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const include = "lib/libc/include/";
+    _ = try testTextAs(arena.allocator(), .c,
+        \\#include <tgmath.h>
+        \\_Static_assert(sizeof(sin(1.0f)) == sizeof(float) && sizeof(sin(1)) == sizeof(double), "");
+        \\_Static_assert(sizeof(sqrt(1.0L)) == sizeof(long double) && sizeof(pow(1.0f, 2.0)) == sizeof(double), "");
+        \\float f(float x) { return cos(x) + fmax(x, 1.0f); }
+        \\double _Complex g(double _Complex x) { return exp(x) + sqrt(x); }
+        \\double h(int n, double y) { return atan2(n, y) + creal(g(y)); }
+        \\
+    , "x86_64-linux-musl", &.{ "-c", "-isystem", "lib/include", "-isystem", include ++ "x86_64-linux-musl", "-isystem", include ++ "generic-musl" });
 }
 
 test "C for PowerPC with the GNU library: declarations with long double, but no arithmetic" {
