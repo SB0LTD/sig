@@ -45,8 +45,8 @@ pub fn targetOf(target: *const std.Target) ?lib.Target {
             .x86_64 => .x86_64,
             .x86 => .x86,
             .aarch64, .aarch64be => .aarch64,
-            .riscv64 => .riscv64,
-            .riscv32 => .riscv32,
+            .riscv64, .riscv64be => .riscv64,
+            .riscv32, .riscv32be => .riscv32,
             .s390x => .s390x,
             .mips, .mipsf32, .mipsf64, .mipsf64n8, .mipsn8, .mipsr6,
             => .mips,
@@ -78,7 +78,7 @@ pub fn targetOf(target: *const std.Target) ?lib.Target {
         },
         // The others that have both orders have an architecture for each.
         .big = switch (target.cpu.arch) {
-            .aarch64be, .armeb, .thumbeb => true,
+            .aarch64be, .armeb, .thumbeb, .riscv64be, .riscv32be => true,
             else => false,
         },
         .thumb = if (!target.cpu.arch.isArm() or target.cpu.hasAny(.arm, &.{ .v7, .thumb2 })) .all else if (target.cpu.has(.arm, .v8m)) .v8m_base else .v6,

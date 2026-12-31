@@ -22,7 +22,7 @@ pub fn place(target: *const std.Target) Place {
             .x86 => return .{ .thread = 0x14 },
             .aarch64, .aarch64be => if (android) return .{ .thread = 0x28 },
             // Below what the thread's variables begin at.
-            .riscv64 => if (android) return .{ .thread = -0x18 },
+            .riscv64, .riscv64be => if (android) return .{ .thread = -0x18 },
             .powerpc64, .powerpc64le => return .{ .thread = -0x7010 },
             .powerpc, .powerpcle => return .{ .thread = -0x7008 },
             .s390x, .sparc64 => return .{ .thread = 0x28 },
