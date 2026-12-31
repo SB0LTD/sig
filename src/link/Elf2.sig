@@ -8,7 +8,10 @@ const log = std.log.scoped(.link);
 const codegen = @import("../codegen.sig");
 const arm_attributes = @import("../codegen/arm/attributes.sig");
 const Archives = @import("Elf2/Archives.sig");
+const Libraries = @import("Elf2/Libraries.sig");
+const gnu_hash = @import("Elf2/gnu_hash.sig");
 const Options = @import("Elf2/Options.sig");
+const unwind = @import("Elf2/unwind.sig");
 const finish = @import("Elf/finish.sig");
 const segments = @import("Elf/segments.sig");
 const Compilation = @import("../Compilation.sig");
@@ -27,6 +30,7 @@ base: link.File,
 options: link.File.OpenOptions,
 opts: Options,
 archives: Archives,
+libraries: Libraries,
 mf: MappedFile,
 
 /// These fields could simply be read from the ehdr node when needed, but it turns out that they are
@@ -201,6 +205,10 @@ inputs: std.ArrayList(Input),
 input_pending_index: u32,
 input_sections: std.ArrayList(Input.Section),
 input_section_pending_index: u32,
+/// The names of `input_sections`, with a zero after each.
+input_section_names: std.ArrayList(u8),
+/// The symbols that nothing needs any more, see `removeUnused`.
+removed_globals: std.ArrayList(Symbol.Global.Index),
 merge_sections: std.array_hash_map.Custom(Section.Merge.Key, Section.Merge, void, true),
 zav_ranges: std.EnumArray(Zav.Range.Key, std.array_hash_map.Custom(void, Zav.Range, void, true)),
 /// SPARC has some weird relocations which involve setting some bits to fixed constant values. When
@@ -650,6 +658,17 @@ const Input = struct {
         first_target_reloc: Reloc.Index,
         /// The start index of the contiguous sequence of relocations in this input section.
         first_reloc: Reloc.Index,
+        /// Where in `input_section_names` the name is.
+        name: u32,
+        flags: bitpack struct(u8) {
+            /// Part of the program even if nothing refers to it.
+            keep: bool,
+            /// It is in the program no more, see `removeUnused`.
+            removed: bool = false,
+            _: u6 = 0,
+        },
+        /// Of the code before relocations change it, if identical functions are to share it.
+        hash: [2]u64 = @splat(0),
 
         const Compression = enum { none, zlib, zstd };
 
@@ -661,7 +680,21 @@ const Input = struct {
             }
         };
 
-        fn flush(section: *const Input.Section, elf: *Elf) Error!void {
+        fn sectionName(section: *const Input.Section, elf: *const Elf) []const u8 {
+            return std.mem.sliceTo(elf.input_section_names.items[section.name..], 0);
+        }
+
+        /// Whether a section with this name is part of the program even if nothing refers to it.
+        fn isKept(name: []const u8, shf: std.elf.SHF) bool {
+            if (!shf.ALLOC or shf.OS.GNU.RETAIN) return true;
+            for ([_][]const u8{ ".init", ".fini", ".preinit_array", ".ctors", ".dtors", ".jcr", ".note", ".openbsd." }) |start| {
+                if (std.mem.startsWith(u8, name, start)) return true;
+            }
+            // A program finds these with `__start_` and `__stop_`.
+            return isCIdentifier(name) or std.mem.eql(u8, name, ".eh_frame");
+        }
+
+        fn flush(section: *Input.Section, elf: *Elf) Error!void {
             if (section.file_location.size == 0) return;
 
             const comp = elf.base.comp;
@@ -722,6 +755,10 @@ const Input = struct {
                 error.WriteFailed => return nw.err.?,
                 else => |e| return e,
             };
+            if (elf.foldsIdentical() and shndx.flags(elf).EXECINSTR) {
+                const code = section.node.slice(&elf.mf)[0..@intCast(section.size)];
+                for (&section.hash, 0..) |*hash, seed| hash.* = std.hash.Wyhash.hash(seed, code);
+            }
             try section.node.moved(gpa, &elf.mf);
         }
 
@@ -3564,6 +3601,28 @@ const Reloc = struct {
             };
         }
 
+        /// Whether this is part of a jump or a call: it says nothing about who compares addresses.
+        fn isBranch(t: Reloc.Type) bool {
+            return switch (t.target) {
+                .pltrel => true,
+                .ppc => t.action.ppc.of == .branch,
+                .special => switch (t.action.special) {
+                    .larch_b21,
+                    .larch_b26,
+                    .larch_call36,
+                    .sparc_wdisp10,
+                    .sparc_wdisp16,
+                    .mips_jump26,
+                    .mips_pc16,
+                    .mips_pc21,
+                    .mips_pc26,
+                    => true,
+                    else => false,
+                },
+                else => false,
+            };
+        }
+
         fn dependsOnTlsSize(t: Reloc.Type, reloc_target: Reloc.Target, elf: *const Elf) bool {
             // sBPF has no TLS at all (single-threaded on-chain code), so no
             // relocation can depend on a TLS block size. Return false before
@@ -3726,6 +3785,40 @@ const Reloc = struct {
             reloc.* = undefined;
             reloc.bits = @fromBackingInt(0);
             reloc.bits.deleted = true;
+        }
+
+        /// Makes the relocation refer to something else.
+        fn setTarget(ri: Reloc.Index, elf: *Elf, new_target: Reloc.Target, addend: Reloc.Addend) Error!void {
+            assert(elf.ehdrType() != .REL);
+            const gpa = elf.base.comp.gpa;
+            const old = ri.ptr(elf).*;
+            ri.delete(elf);
+            const first_target_reloc = new_target.firstReloc(elf);
+            const next = first_target_reloc.*;
+            first_target_reloc.* = ri;
+            if (next != .none) next.ptr(elf).prev = ri;
+            ri.ptr(elf).* = .{
+                .node = old.node,
+                .offset = old.offset,
+                .target_payload = switch (new_target) {
+                    inline else => |payload, tag| @unionInit(Reloc.Target.Payload, @tagName(tag), payload),
+                },
+                .addend = addend,
+                .bits = .{
+                    .deleted = false,
+                    .target_tag = new_target,
+                    .type = old.bits.type,
+                    .result = .ok,
+                    .relaxation = .none,
+                },
+                .next = next,
+                .prev = .none,
+                .rela_index = .none,
+            };
+            if (old.bits.type.dependsOnTlsSize(new_target, elf)) try elf.tls_size_relocs.put(gpa, ri, {});
+            if (old.bits.type.dependsOnGotAddress(new_target, elf)) try elf.got_relocs.put(gpa, ri, {});
+            try ri.updateDynamicReloc(elf);
+            ri.ptr(elf).apply(elf);
         }
 
         /// Called when the classification of the target symbol changes.
@@ -6970,6 +7063,7 @@ fn create(
         .options = options,
         .opts = opts,
         .archives = .init(comp.gpa),
+        .libraries = .init(comp.gpa),
         .mf = .init,
         .ehdr_fields = .{
             .class = class,
@@ -7069,6 +7163,8 @@ fn create(
         .inputs = .empty,
         .input_pending_index = 0,
         .input_sections = .empty,
+        .input_section_names = .empty,
+        .removed_globals = .empty,
         .input_section_pending_index = 0,
         .merge_sections = .empty,
         .zav_ranges = comptime .initFill(.empty),
@@ -7141,6 +7237,7 @@ pub fn deinit(elf: *Elf) void {
     const gpa = elf.base.comp.gpa;
     elf.opts.deinit(gpa);
     elf.archives.deinit(gpa);
+    elf.libraries.deinit(gpa);
     elf.mf.deinit(gpa);
     elf.nodes.deinit(gpa);
     elf.shdrs.deinit(gpa);
@@ -7166,6 +7263,8 @@ pub fn deinit(elf: *Elf) void {
     for (elf.inputs.items) |input| if (input.member) |m| gpa.free(m);
     elf.inputs.deinit(gpa);
     elf.input_sections.deinit(gpa);
+    elf.input_section_names.deinit(gpa);
+    elf.removed_globals.deinit(gpa);
     for (elf.merge_sections.values()) |*merge_section| merge_section.deinit(gpa);
     elf.merge_sections.deinit(gpa);
     for (&elf.zav_ranges.values) |*zav_range| zav_range.deinit(gpa);
@@ -8244,15 +8343,16 @@ fn initHeaders(
             switch (elf.targetDynsymHashInfo()) {
                 inline else => |info| {
                     elf.shndx.hash = try elf.addSection(elf.ni.rodata, .{
-                        .name = ".hash",
-                        .type = .HASH,
+                        // `finishGnuHash` replaces what is in it.
+                        .name = if (elf.options.hash_style == .gnu) ".gnu.hash" else ".hash",
+                        .type = if (elf.options.hash_style == .gnu) .GNU_HASH else .HASH,
                         .flags = .{ .ALLOC = true },
                         .link = elf.shndx.dynsym.toSectionIndex().?,
                         // It's unclear what value is correct for the alignment. binutils uses 8 everywhere,
                         // while lld uses 4 everywhere (but lld lacks support for the alpha/s390x special
                         // case). Matching the hash word (= entry) size seems like the actually sane choice,
                         // and is what mold does too.
-                        .addralign = .fromByteUnits(@sizeOf(info.Int())),
+                        .addralign = .fromByteUnits(if (elf.options.hash_style == .gnu) 8 else @sizeOf(info.Int())),
                         // initially: nbucket = 8 + nchain = 1
                         .size = @sizeOf(info.Header()) + @sizeOf(info.Int()) * (8 + 1),
                         .node_tag = .custom,
@@ -10732,6 +10832,8 @@ fn loadObject(
                     };
 
                     if (section.discarded) continue;
+                    // `crtend.o` ends the table, but there can be more of it.
+                    if (elf.ehdrType() != .REL and section.shdr.size == 4 and std.mem.eql(u8, name, ".eh_frame")) continue;
                     if (section.shdr.type == .NOTE) {
                         // A promise about the whole program (`.note.gnu.property`) that nobody
                         // checked for all inputs, and the ID of another link, are left out.
@@ -11047,6 +11149,8 @@ fn loadObject(
                                 .first_symbol = .null,
                                 .first_target_reloc = .none,
                                 .first_reloc = .none,
+                                .name = try elf.addInputSectionName(name),
+                                .flags = .{ .keep = Input.Section.isKept(name, section.shdr.flags.shf) },
                             };
                             elf.input_prog_node.increaseEstimatedTotalItems(1);
                             switch (section_node_tag) {
@@ -11994,20 +12098,30 @@ fn loadDso(
 
             // Find the DT.SONAME dynamic entry so that it can become our DT.NEEDED entry.
             try fr.seekTo(shdr.dynamic.offset);
-            const soname: []const u8 = for (0..dynnum) |_| {
+            var needed_names: std.ArrayList(u32) = .empty;
+            defer needed_names.deinit(gpa);
+            var maybe_soname: ?[]const u8 = null;
+            for (0..dynnum) |_| {
                 const tag = try r.takeInt(ElfN.Addr, target_endian);
                 const val = try r.takeInt(ElfN.Addr, target_endian);
-                if (tag == @backingInt(std.elf.DT.SONAME)) {
-                    // val is a dynstr index
-                    if (val >= dynstr.len) {
-                        return diags.failParse(path, "bad soname string", .{});
-                    }
-                    break std.mem.sliceTo(dynstr[@intCast(val)..], 0);
+                if (tag == @backingInt(std.elf.DT.NULL)) break;
+                const is_soname = tag == @backingInt(std.elf.DT.SONAME);
+                if (!is_soname and tag != @backingInt(std.elf.DT.NEEDED)) continue;
+                // val is a dynstr index
+                if (val >= dynstr.len) {
+                    return diags.failParse(path, "bad soname string", .{});
                 }
-            } else switch (fallback_soname) {
+                if (!is_soname)
+                    try needed_names.append(gpa, @intCast(val))
+                else if (maybe_soname == null)
+                    maybe_soname = std.mem.sliceTo(dynstr[@intCast(val)..], 0);
+            }
+            const soname: []const u8 = maybe_soname orelse switch (fallback_soname) {
                 .basename => std.fs.path.basename(path.sub_path),
                 .full_path => try path.toString(comp.arena),
             };
+            try elf.libraries.add(gpa, path, soname);
+            for (needed_names.items) |offset| try elf.libraries.addNeeded(std.mem.sliceTo(dynstr[offset..], 0));
             const soname_ref: Section.Merge.Entry.Ref(.dynstr) = try .fromString(soname, elf);
             const needed_gop = try elf.needed.getOrPutValue(gpa, soname_ref, false);
             if (needed) needed_gop.value_ptr.* = true;
@@ -12034,7 +12148,11 @@ fn loadDso(
                     .DEFAULT, .PROTECTED => {},
                 }
 
-                if (sym.shndx == std.elf.SHN_UNDEF) continue;
+                if (sym.shndx == std.elf.SHN_UNDEF) {
+                    if (sym.name >= dynstr.len) return diags.failParse(path, "bad symbol name string", .{});
+                    try elf.libraries.addUndefined(gpa, std.mem.sliceTo(dynstr[sym.name..], 0), sym.info.bind == .WEAK);
+                    continue;
+                }
                 // Libraries of illumos have absolute symbols for functions of other libraries.
                 if (sym.shndx >= shnum and sym.shndx != std.elf.SHN_ABS) continue;
 
@@ -12242,6 +12360,13 @@ fn getOrCreateInitFiniArraySection(
     }
     return shndx.*;
 }
+fn addInputSectionName(elf: *Elf, name: []const u8) std.mem.Allocator.Error!u32 {
+    const offset: u32 = @intCast(elf.input_section_names.items.len);
+    try elf.input_section_names.ensureUnusedCapacity(elf.base.comp.gpa, name.len + 1);
+    elf.input_section_names.appendSliceAssumeCapacity(name);
+    elf.input_section_names.appendAssumeCapacity(0);
+    return offset;
+}
 fn addInitFiniArrayInputSectionAssumeCapacity(elf: *Elf, opts: struct {
     shndx: Section.Index,
     input: Input.Index,
@@ -12345,6 +12470,8 @@ fn addInitFiniArrayInputSectionAssumeCapacity(elf: *Elf, opts: struct {
         .first_symbol = .null,
         .first_target_reloc = .none,
         .first_reloc = .none,
+        .name = try elf.addInputSectionName(opts.input_section_name),
+        .flags = .{ .keep = true },
     };
     elf.input_prog_node.increaseEstimatedTotalItems(1);
 
@@ -12846,9 +12973,105 @@ fn prepareDynamic(elf: *Elf) Error!void {
 
     const dynamic_size = dynamic_len * 2 * elf.targetPtrSize();
 
+    if (elf.options.hash_style == .gnu) {
+        // Nothing changes `.dynsym` from here on.
+        const layout: gnu_hash.Layout = .init(@intCast(elf.versymSlice().len), elf.targetPtrSize());
+        try elf.shndx.hash.node(elf).ensureMinimumSize(comp.gpa, &elf.mf, layout.size());
+        switch (elf.shdrPtr(elf.shndx.hash)) {
+            inline else => |shdr| elf.targetStore(&shdr.size, @intCast(layout.size())),
+        }
+    }
+
     try elf.shndx.dynamic.node(elf).resizeLeaf(comp.gpa, &elf.mf, dynamic_size);
     switch (elf.shdrPtr(elf.shndx.dynamic)) {
         inline else => |shdr| elf.targetStore(&shdr.size, @intCast(dynamic_size)),
+    }
+}
+
+/// `--hash-style=gnu`: the symbols of `.dynsym` have to be in the order of the table, so this sorts
+/// them and updates what refers to them.
+fn finishGnuHash(elf: *Elf) Error!void {
+    if (elf.shndx.dynamic == .UNDEF or elf.options.hash_style != .gnu) return;
+    const gpa = elf.base.comp.gpa;
+    const versym = elf.versymSlice();
+    const count: u32 = @intCast(versym.len);
+    const Entry = struct { index: u32, hash: u32, bucket: u32 };
+    const entries = try gpa.alloc(Entry, count);
+    defer gpa.free(entries);
+    const none = std.math.maxInt(u32);
+    var hashed: u32 = 0;
+    for (entries, 0..) |*entry, i| {
+        entry.* = .{ .index = @intCast(i), .hash = none, .bucket = none };
+        if (i == 0) continue;
+        const name: Section.Merge.Entry.Ref(.dynstr), const found = switch (elf.dynsymPtr(@intCast(i))) {
+            inline else => |sym| .{
+                @fromBackingInt(elf.targetLoad(&sym.name)),
+                // An undefined function can have its address in our PLT.
+                elf.targetLoad(&sym.shndx) != std.elf.SHN_UNDEF or elf.targetLoad(&sym.value) != 0,
+            },
+        };
+        if (!found) continue;
+        entry.hash = gnu_hash.hash(name.slice(elf));
+        entry.bucket = 0;
+        hashed += 1;
+    }
+    const layout: gnu_hash.Layout = .init(hashed, elf.targetPtrSize());
+    for (entries) |*entry| {
+        // Those that are not in the table come first.
+        entry.bucket = if (entry.bucket == none) 0 else 1 + entry.hash % layout.buckets;
+    }
+    std.mem.sort(Entry, entries, {}, struct {
+        fn lessThan(_: void, a: Entry, b: Entry) bool {
+            return if (a.bucket != b.bucket) a.bucket < b.bucket else a.index < b.index;
+        }
+    }.lessThan);
+    assert(entries[0].index == 0);
+
+    const new_indexes = try gpa.alloc(u32, count);
+    defer gpa.free(new_indexes);
+    const hashes = try gpa.alloc(u32, hashed);
+    defer gpa.free(hashes);
+    for (entries, 0..) |*entry, i| {
+        new_indexes[entry.index] = @intCast(i);
+        if (i >= count - hashed) hashes[i - (count - hashed)] = entry.hash;
+    }
+    const old_versym = try gpa.dupe(std.elf.Versym, versym);
+    defer gpa.free(old_versym);
+    for (entries, versym) |*entry, *version| version.* = old_versym[entry.index];
+    switch (elf.shdrPtr(elf.shndx.dynsym)) {
+        inline else => |_, class| {
+            const Sym = class.ElfN().Sym;
+            const symbols: []Sym = @ptrCast(@alignCast(
+                elf.shndx.dynsym.node(elf).slice(&elf.mf)[0 .. @as(usize, count) * @sizeOf(Sym)],
+            ));
+            const old_symbols = try gpa.dupe(Sym, symbols);
+            defer gpa.free(old_symbols);
+            for (entries, symbols) |*entry, *symbol| symbol.* = old_symbols[entry.index];
+            for ([_]Section.Index{ elf.shndx.rela_dyn, elf.shndx.rela_plt }) |shndx| {
+                const Rela = class.ElfN().Rela;
+                const relas: []Rela = @ptrCast(@alignCast(
+                    shndx.node(elf).slice(&elf.mf)[0..@intCast(shndx.size(elf))],
+                ));
+                for (relas) |*rela| {
+                    const info = elf.targetLoad(&rela.info);
+                    if (info.sym == 0) continue;
+                    elf.targetStore(&rela.info, .{ .type = info.type, .sym = @intCast(new_indexes[info.sym]) });
+                }
+            }
+        },
+    }
+    for (elf.globals.items) |*global| {
+        if (global.dynsym_index != 0) global.dynsym_index = new_indexes[global.dynsym_index];
+    }
+
+    layout.write(
+        elf.shndx.hash.node(elf).slice(&elf.mf)[0..@intCast(layout.size())],
+        hashes,
+        count - hashed,
+        elf.targetEndian(),
+    );
+    switch (elf.shdrPtr(elf.shndx.hash)) {
+        inline else => |shdr| elf.targetStore(&shdr.size, @intCast(layout.size())),
     }
 }
 
@@ -13005,7 +13228,10 @@ fn flushDynamic(elf: *Elf) void {
                 .{ @backingInt(std.elf.DT.STRTAB), @intCast(elf.shndx.dynstr.vaddr(elf)) },
                 .{ @backingInt(std.elf.DT.STRSZ), @intCast(elf.shndx.dynstr.size(elf)) },
                 .{ @backingInt(std.elf.DT.VERSYM), @intCast(elf.shndx.gnu_version.vaddr(elf)) },
-                .{ @backingInt(std.elf.DT.HASH), @intCast(elf.shndx.hash.vaddr(elf)) },
+                .{
+                    if (elf.options.hash_style == .gnu) @backingInt(std.elf.DT.GNU_HASH) else @backingInt(std.elf.DT.HASH),
+                    @intCast(elf.shndx.hash.vaddr(elf)),
+                },
                 .{ @backingInt(std.elf.DT.NULL), 0 },
             };
             dynamic_index += 10;
@@ -14927,7 +15153,26 @@ fn defineLinkerSymbols(elf: *Elf) Error!void {
     const gpa = elf.base.comp.gpa;
     for (LinkerSymbol.names) |entry| {
         const name, const place = entry;
-        const gsi = elf.globalByName(.{ .name = name, .version = null }) orelse continue;
+        // Some C libraries look for the end of the program.
+        const for_library = elf.base.comp.config.output_mode == .Exe and elf.libraries.used.contains(name) and elf.dso_globals.find(name, null) == null;
+        const gsi = elf.globalByName(.{ .name = name, .version = null }) orelse gsi: {
+            if (!for_library) continue;
+            break :gsi elf.addGlobalSymbol(.{
+                .node = .none,
+                .name = name,
+                .value = 0,
+                .size = 0,
+                .type = .NOTYPE,
+                .bind = .weak,
+                .visibility = .DEFAULT,
+                .shndx = .UNDEF,
+            }) catch |err| switch (err) {
+                else => |e| return e,
+                error.MultipleDefinitions => unreachable, // not a definition
+                error.MultipleDefaultVersions => unreachable, // not a versioned symbol
+                error.UndefinedDefaultVersion => unreachable, // not a versioned symbol
+            };
+        };
         if (gsi.resolveAlias(elf).defined(elf)) continue;
         const symbol: LinkerSymbol = switch (place) {
             .image_start => .{ .gsi = gsi, .shndx = .rodata, .place = place },
@@ -14940,7 +15185,7 @@ fn defineLinkerSymbols(elf: *Elf) Error!void {
             else
                 .{ .gsi = gsi, .shndx = .ABS, .place = .zero },
         };
-        try elf.defineLinkerSymbol(gpa, symbol);
+        try elf.defineLinkerSymbol(gpa, symbol, if (for_library) .DEFAULT else .HIDDEN);
     }
     // The bounds of a section whose name is one in C as well.
     var i: usize = 0;
@@ -14955,12 +15200,12 @@ fn defineLinkerSymbols(elf: *Elf) Error!void {
             continue;
         if (!isCIdentifier(section_name) or gsi.version(elf) != null or gsi.resolveAlias(elf).defined(elf)) continue;
         const shndx = elf.sectionByName(section_name) orelse continue;
-        try elf.defineLinkerSymbol(gpa, .{ .gsi = gsi, .shndx = shndx, .place = place });
+        try elf.defineLinkerSymbol(gpa, .{ .gsi = gsi, .shndx = shndx, .place = place }, .HIDDEN);
     }
 }
-fn defineLinkerSymbol(elf: *Elf, gpa: std.mem.Allocator, symbol: LinkerSymbol) Error!void {
+fn defineLinkerSymbol(elf: *Elf, gpa: std.mem.Allocator, symbol: LinkerSymbol, visibility: std.elf.STV) Error!void {
     try elf.linker_symbols.append(gpa, symbol);
-    elf.mergeGlobalSymbolVisibility(symbol.gsi, .HIDDEN);
+    elf.mergeGlobalSymbolVisibility(symbol.gsi, visibility);
     // A later update can bring a definition of the program's own.
     elf.setGlobalSymbolBind(symbol.gsi, .weak);
     try elf.setGlobalSymbolValue(symbol.gsi, .{
@@ -15007,6 +15252,693 @@ fn fillInitPadding(elf: *Elf) void {
     }
 }
 
+/// `--gc-sections`, which is the default for optimized programs.
+fn collectsGarbage(elf: *const Elf) bool {
+    return elf.mf.compacts and (elf.options.gc_sections orelse (elf.base.comp.root_mod.optimize_mode != .debug));
+}
+/// `--icf`. On ARM the table for unwinding would need its entries merged as well.
+fn foldsIdentical(elf: *const Elf) bool {
+    if (!elf.mf.compacts or elf.base.comp.config.icf == .none or elf.ehdrType() == .REL) return false;
+    return switch (elf.ehdrMachine()) {
+        .ARM, .BPF, .AVR => false,
+        else => true,
+    };
+}
+
+/// Which input sections are part of the program, and what `removeUnused` knows about them. Their
+/// numbers are `Input.Section.Index`.
+const Removal = struct {
+    live: std.DynamicBitSetUnmanaged,
+    /// The section whose code is used instead, or the same number.
+    leaders: []u32,
+    /// The relocations in a section are a list: the first of each section, and the next of each.
+    first: []u32,
+    next: []u32,
+    functions: std.ArrayList(Function),
+    function_relocs: std.ArrayList(u32),
+    /// Sections that are left to look at.
+    work: std.ArrayList(u32),
+
+    const none = std.math.maxInt(u32);
+
+    /// An entry in an input section `.eh_frame`.
+    const Function = struct {
+        entry: unwind.Entry,
+        table: u32,
+        /// The section with the function's code, or `none` if it is not from an input.
+        section: u32,
+        /// In `function_relocs`.
+        relocs_start: u32,
+        relocs_end: u32,
+        /// Neither this entry nor its common part names anything but the function.
+        plain: bool,
+        marked: bool = false,
+    };
+
+    fn deinit(removal: *Removal, gpa: std.mem.Allocator) void {
+        removal.live.deinit(gpa);
+        gpa.free(removal.leaders);
+        gpa.free(removal.first);
+        gpa.free(removal.next);
+        removal.functions.deinit(gpa);
+        removal.function_relocs.deinit(gpa);
+        removal.work.deinit(gpa);
+    }
+
+    fn isGone(removal: *const Removal, section: u32) bool {
+        return !removal.live.isSet(section) or removal.leaders[section] != section;
+    }
+
+    fn push(removal: *Removal, gpa: std.mem.Allocator, section: ?u32) std.mem.Allocator.Error!void {
+        const n = section orelse return;
+        if (removal.live.isSet(n)) return;
+        try removal.work.append(gpa, n);
+        removal.live.set(n);
+    }
+};
+/// The input section that has what a symbol stands for.
+fn sectionOfSymbol(elf: *const Elf, id: Symbol.Id) ?u32 {
+    const ni = id.resolveAlias(elf).index(elf).ptr(elf).node.unwrap() orelse return null;
+    return switch (elf.getNode(ni)) {
+        .input_section => |isi| @backingInt(isi),
+        else => null,
+    };
+}
+fn sectionOfTarget(elf: *const Elf, target: Reloc.Target) ?u32 {
+    return switch (target) {
+        .symbol => |id| elf.sectionOfSymbol(id),
+        .section => null,
+        .node => |ni| switch (elf.getNode(ni)) {
+            .input_section => |isi| @backingInt(isi),
+            else => null,
+        },
+    };
+}
+/// Takes the sections of inputs out of the program that nothing refers to and those that are copies
+/// of others, and the unwind information of functions that are not there.
+fn removeUnused(elf: *Elf) Error!void {
+    const gpa = elf.base.comp.gpa;
+    if (elf.ehdrType() == .REL or !elf.mf.compacts) return;
+    // What is left of these is found when their files are written.
+    if (elf.ehdrMachine() == .BPF or elf.ehdrMachine() == .AVR) return;
+    const collects = elf.collectsGarbage();
+    if (!collects and !elf.foldsIdentical() and elf.shndx.eh_frame == .UNDEF) return;
+
+    // The contents of all sections are needed.
+    while (try elf.idle()) {}
+
+    const count = elf.input_sections.items.len;
+    var removal: Removal = .{
+        .live = if (collects) try .initEmpty(gpa, count) else try .initFull(gpa, count),
+        .leaders = &.{},
+        .first = &.{},
+        .next = &.{},
+        .functions = .empty,
+        .function_relocs = .empty,
+        .work = .empty,
+    };
+    defer removal.deinit(gpa);
+    removal.leaders = try gpa.alloc(u32, count);
+    for (removal.leaders, 0..) |*leader, n| leader.* = @intCast(n);
+    removal.first = try gpa.alloc(u32, count);
+    @memset(removal.first, Removal.none);
+    removal.next = try gpa.alloc(u32, elf.relocs.items.len);
+    var i = elf.relocs.items.len;
+    while (i > 0) {
+        i -= 1;
+        const reloc = &elf.relocs.items[i];
+        if (reloc.bits.deleted) continue;
+        switch (elf.getNode(reloc.node)) {
+            .input_section => |isi| {
+                removal.next[i] = removal.first[@backingInt(isi)];
+                removal.first[@backingInt(isi)] = @intCast(i);
+            },
+            else => {},
+        }
+    }
+
+    try elf.readUnwindInfo(&removal);
+    if (collects) try elf.markUsed(&removal);
+    if (elf.foldsIdentical()) try elf.findIdentical(&removal);
+    for (0..count) |n| {
+        if (removal.isGone(@intCast(n))) break;
+    } else return;
+    try elf.listRemoved(&removal);
+
+    for (removal.functions.items) |*function| {
+        if (function.section == Removal.none or !removal.isGone(function.section)) continue;
+        for (removal.function_relocs.items[function.relocs_start..function.relocs_end]) |ri| {
+            const index: Reloc.Index = @fromBackingInt(ri);
+            if (!index.ptr(elf).bits.deleted) index.delete(elf);
+        }
+        const table = &elf.input_sections.items[function.table];
+        function.entry.clear(table.node.slice(&elf.mf)[0..@intCast(table.size)]);
+    }
+    for (0..count) |n| {
+        if (!removal.isGone(@intCast(n))) continue;
+        var r = removal.first[n];
+        while (r != Removal.none) : (r = removal.next[r]) {
+            const ri: Reloc.Index = @fromBackingInt(r);
+            if (!ri.ptr(elf).bits.deleted) ri.delete(elf);
+        }
+    }
+    try elf.redirectRelocs(&removal);
+
+    var globals: std.ArrayList(Symbol.Global.Index) = .empty;
+    defer globals.deinit(gpa);
+    for (0..count) |n| {
+        if (!removal.isGone(@intCast(n))) continue;
+        const isi: Input.Section.Index = @fromBackingInt(@intCast(n));
+        globals.clearRetainingCapacity();
+        var id = isi.ptr(elf).first_symbol;
+        while (id != Symbol.Id.null) : (id = id.index(elf).ptr(elf).next_sibling) switch (id.unwrap()) {
+            .local => {}, // until `removeSymbols`
+            .global => |gsi| try globals.append(gpa, gsi),
+        };
+        for (globals.items) |gsi| {
+            if (removal.live.isSet(n)) {
+                const old: *const Input.Section = isi.ptr(elf);
+                const new = &elf.input_sections.items[removal.leaders[n]];
+                const value: u64, const other: u5 = switch (elf.symPtr(gsi.ptr(elf).symtab_index)) {
+                    inline else => |sym| .{ elf.targetLoad(&sym.value), elf.targetLoad(&sym.other).unused },
+                };
+                try elf.setGlobalSymbolValue(gsi, .{
+                    .node = .wrap(new.node),
+                    .value = value - old.vaddr + new.vaddr,
+                    .size = null,
+                    .type = null,
+                    .shndx = elf.getNodeShndx(new.node),
+                    .is_common = false,
+                    .other = other,
+                });
+            } else {
+                try elf.removed_globals.append(gpa, gsi);
+                elf.setGlobalSymbolBind(gsi, .weak);
+                elf.mergeGlobalSymbolVisibility(gsi, .HIDDEN);
+                try elf.setGlobalSymbolValue(gsi, .{
+                    .node = .none,
+                    .value = 0,
+                    .size = 0,
+                    .type = .NOTYPE,
+                    .shndx = .UNDEF,
+                    .is_common = false,
+                });
+            }
+            try elf.updateGlobalDynamic(gsi, true);
+        }
+    }
+    if (collects) try elf.removeUnusedReferences();
+
+    for (0..count) |n| {
+        if (!removal.isGone(@intCast(n))) continue;
+        const section = &elf.input_sections.items[n];
+        section.flags.removed = true;
+        section.size = 0;
+        section.file_location.size = 0;
+        try elf.mf.empty(gpa, section.node);
+    }
+    try elf.mf.compact(gpa, false);
+}
+/// Finds the functions that `.eh_frame` describes. What describes a function that another object
+/// has instead (of a COMDAT group) refers to nothing: unwinders have to skip it.
+fn readUnwindInfo(elf: *Elf, removal: *Removal) Error!void {
+    if (elf.shndx.eh_frame == .UNDEF) return;
+    const gpa = elf.base.comp.gpa;
+    var list: std.ArrayList(u32) = .empty;
+    defer list.deinit(gpa);
+    // Where common parts are that name something, which is the function for exceptions.
+    var special: std.ArrayList(usize) = .empty;
+    defer special.deinit(gpa);
+    for (elf.input_sections.items, 0..) |*table, n| {
+        if (elf.getNodeShndx(table.node) != elf.shndx.eh_frame) continue;
+        list.clearRetainingCapacity();
+        special.clearRetainingCapacity();
+        var r = removal.first[n];
+        while (r != Removal.none) : (r = removal.next[r]) try list.append(gpa, r);
+        std.mem.sort(u32, list.items, @as(*const Elf, elf), struct {
+            fn lessThan(ctx: *const Elf, a: u32, b: u32) bool {
+                return ctx.relocs.items[a].offset < ctx.relocs.items[b].offset;
+            }
+        }.lessThan);
+        const bytes = table.node.slice(&elf.mf)[0..@intCast(table.size)];
+        var it: unwind.Iterator = .{
+            .bytes = bytes,
+            .endian = elf.targetEndian(),
+            .pointer_size = elf.targetPtrSize(),
+        };
+        var cursor: usize = 0;
+        while (it.next()) |entry| {
+            const begin = cursor;
+            while (cursor < list.items.len and elf.relocs.items[list.items[cursor]].offset < entry.end) cursor += 1;
+            const relocs = list.items[begin..cursor];
+            if (entry.isCommon()) {
+                if (relocs.len > 0) try special.append(gpa, entry.start);
+                for (relocs) |ri| try removal.push(gpa, elf.sectionOfTarget(elf.relocs.items[ri].target()));
+                continue;
+            }
+            const described: Reloc.Target = for (relocs) |ri| {
+                const reloc = &elf.relocs.items[ri];
+                if (reloc.offset == entry.address()) break reloc.target();
+            } else {
+                for (relocs) |ri| Reloc.Index.delete(@fromBackingInt(ri), elf);
+                entry.clear(bytes);
+                continue;
+            };
+            const start: u32 = @intCast(removal.function_relocs.items.len);
+            try removal.function_relocs.appendSlice(gpa, relocs);
+            try removal.functions.append(gpa, .{
+                .entry = entry,
+                .table = @intCast(n),
+                .section = elf.sectionOfTarget(described) orelse Removal.none,
+                .relocs_start = start,
+                .relocs_end = @intCast(removal.function_relocs.items.len),
+                .plain = relocs.len == 1 and std.mem.findScalar(usize, special.items, entry.common) == null,
+            });
+        }
+        // Not understood: everything in it stays.
+        for (list.items[cursor..]) |ri| try removal.push(gpa, elf.sectionOfTarget(elf.relocs.items[ri].target()));
+    }
+}
+fn markUsed(elf: *Elf, removal: *Removal) Error!void {
+    const comp = elf.base.comp;
+    const gpa = comp.gpa;
+    for (elf.input_sections.items, 0..) |*section, n| {
+        if (!section.flags.keep or removal.live.isSet(n)) continue;
+        const shndx = elf.getNodeShndx(section.node);
+        // Debug and unwind information is about the program, but does not need any of it.
+        if (shndx == elf.shndx.eh_frame or !shndx.flags(elf).ALLOC)
+            removal.live.set(n)
+        else
+            try removal.push(gpa, @intCast(n));
+    }
+    // What our own code refers to.
+    for (elf.relocs.items) |*reloc| {
+        if (reloc.bits.deleted) continue;
+        switch (elf.getNode(reloc.node)) {
+            .nav, .uav, .lazy_code, .lazy_const_data, .well_known_section, .custom_section => {},
+            else => continue,
+        }
+        try removal.push(gpa, elf.sectionOfTarget(reloc.target()));
+    }
+    if (elf.entry_gsi.unwrap()) |gsi| try removal.push(gpa, elf.sectionOfSymbol(gsi.id()));
+    for ([_][]const []const u8{ elf.opts.wanted, &.{ "_init", "_fini" } }) |names| for (names) |name| {
+        const gsi = elf.globalByName(.{ .name = name, .version = null }) orelse continue;
+        try removal.push(gpa, elf.sectionOfSymbol(gsi.id()));
+    };
+    // What others can use when the program runs.
+    const exports_all = comp.config.output_mode == .Lib or comp.config.rdynamic;
+    for (0..elf.globals.items.len) |i| {
+        const gsi: Symbol.Global.Index = @fromBackingInt(@intCast(i));
+        if (!gsi.defined(elf) or gsi.dynsymIndex(elf) == null) continue;
+        if (!exports_all) {
+            const name = gsi.name(elf);
+            if (!elf.libraries.used.contains(name) and
+                elf.dso_globals.find(name, null) == null and
+                elf.dso_globals.findDefaultVersion(name) == null) continue;
+        }
+        try removal.push(gpa, elf.sectionOfSymbol(gsi.id()));
+    }
+
+    // Tables for unwinding that live with the code they are about.
+    var tables: std.ArrayList(u32) = .empty;
+    defer tables.deinit(gpa);
+    if (elf.arm_unwinds) if (elf.sectionByName(".ARM.exidx")) |shndx| {
+        for (elf.input_sections.items, 0..) |*section, n| {
+            if (elf.getNodeShndx(section.node) == shndx) try tables.append(gpa, @intCast(n));
+        }
+    };
+    while (true) {
+        while (removal.work.pop()) |n| {
+            var r = removal.first[n];
+            while (r != Removal.none) : (r = removal.next[r])
+                try removal.push(gpa, elf.sectionOfTarget(elf.relocs.items[r].target()));
+        }
+        for (removal.functions.items) |*function| {
+            if (function.marked) continue;
+            if (function.section != Removal.none and !removal.live.isSet(function.section)) continue;
+            function.marked = true;
+            for (removal.function_relocs.items[function.relocs_start..function.relocs_end]) |ri|
+                try removal.push(gpa, elf.sectionOfTarget(elf.relocs.items[ri].target()));
+        }
+        for (tables.items) |n| {
+            if (removal.live.isSet(n)) continue;
+            var r = removal.first[n];
+            while (r != Removal.none) : (r = removal.next[r]) {
+                const reloc = &elf.relocs.items[r];
+                // Pairs of words: the function and how to unwind it.
+                if (reloc.offset % 8 != 0) continue;
+                const function = elf.sectionOfTarget(reloc.target()) orelse continue;
+                if (!removal.live.isSet(function)) continue;
+                try removal.push(gpa, n);
+                break;
+            }
+        }
+        if (removal.work.items.len == 0) break;
+    }
+}
+/// `--print-gc-sections` and `--print-icf-sections`
+fn listRemoved(elf: *Elf, removal: *const Removal) Error!void {
+    if (!elf.options.print_gc_sections and !elf.options.print_icf_sections) return;
+    var buffer: [4096]u8 = undefined;
+    var stdout_writer = Io.File.stdout().writer(elf.base.comp.io, &buffer);
+    elf.writeRemoved(removal, &stdout_writer.interface) catch
+        return elf.base.comp.link_diags.fail("cannot write the list of removed sections", .{});
+}
+fn writeRemoved(elf: *const Elf, removal: *const Removal, w: *Io.Writer) Io.Writer.Error!void {
+    for (elf.input_sections.items, removal.leaders, 0..) |*section, leader, n| {
+        const input = section.input.ptr(elf);
+        if (!removal.live.isSet(n)) {
+            if (elf.options.print_gc_sections) try w.print("removing unused section {f}{f}:({s})\n", .{
+                input.path, fmtMemberString(input.member), section.sectionName(elf),
+            });
+        } else if (leader != n and elf.options.print_icf_sections) {
+            const other = &elf.input_sections.items[leader];
+            const other_input = other.input.ptr(elf);
+            try w.print("folding section {f}{f}:({s}) into {f}{f}:({s})\n", .{
+                input.path,       fmtMemberString(input.member),       section.sectionName(elf),
+                other_input.path, fmtMemberString(other_input.member), other.sectionName(elf),
+            });
+        }
+    }
+    try w.flush();
+}
+/// What still refers to removed sections gets the copy that is left, or an address that says that
+/// there is nothing.
+fn redirectRelocs(elf: *Elf, removal: *const Removal) Error!void {
+    // In these two zeroes end a list.
+    const ranges = elf.sectionByName(".debug_ranges") orelse .UNDEF;
+    const locations = elf.sectionByName(".debug_loc") orelse .UNDEF;
+    for (0..elf.relocs.items.len) |i| {
+        const ri: Reloc.Index = @fromBackingInt(@intCast(i));
+        const reloc = ri.ptr(elf);
+        if (reloc.bits.deleted) continue;
+        const target = reloc.target();
+        const n = elf.sectionOfTarget(target) orelse continue;
+        if (!removal.isGone(n)) continue;
+        const user = elf.getNodeShndx(reloc.node);
+        if (!user.flags(elf).ALLOC or !removal.live.isSet(n)) {
+            try ri.setTarget(elf, .null, .{ .unsigned = @intFromBool(user == ranges or user == locations) });
+            continue;
+        }
+        const leader = &elf.input_sections.items[removal.leaders[n]];
+        const distance = switch (target) {
+            .section => unreachable,
+            .node => 0,
+            .symbol => |id| switch (id.unwrap()) {
+                .local => id.value(elf) - elf.input_sections.items[n].vaddr,
+                .global => continue, // the symbol moves
+            },
+        };
+        try ri.setTarget(elf, .{ .node = leader.node }, .{ .unsigned = reloc.addend.unsigned +% distance });
+    }
+}
+/// Symbols that only removed sections referred to need no definition, and no library for one.
+fn removeUnusedReferences(elf: *Elf) Error!void {
+    const gpa = elf.base.comp.gpa;
+    for (0..elf.globals.items.len) |i| {
+        const gsi: Symbol.Global.Index = @fromBackingInt(@intCast(i));
+        if (gsi.defined(elf) or gsi.ptr(elf).symtab_index.ptr(elf).first_target_reloc != .none) continue;
+        if (elf.entry_gsi == Symbol.Global.Index.Optional.wrap(gsi)) continue;
+        const name = gsi.name(elf);
+        for (elf.opts.wanted) |wanted| {
+            if (std.mem.eql(u8, wanted, name)) break;
+        } else {
+            // Two names for the same symbol.
+            if (gsi.resolveAlias(elf) != gsi) continue;
+            if (gsi.findAliaser(elf)) |alias| {
+                if (alias.ptr(elf).symtab_index.ptr(elf).first_target_reloc != .none) continue;
+            }
+            try elf.removed_globals.append(gpa, gsi);
+            elf.setGlobalSymbolBind(gsi, .weak);
+            elf.mergeGlobalSymbolVisibility(gsi, .HIDDEN);
+            try elf.updateGlobalDynamic(gsi, true);
+        }
+    }
+}
+
+/// Finds functions with the same instructions that refer to the same things. All that look the same
+/// without the targets of their relocations start in one class; a class is split as long as two
+/// members refer to different classes. So functions that call each other can be equal as well.
+fn findIdentical(elf: *Elf, removal: *Removal) Error!void {
+    const comp = elf.base.comp;
+    const gpa = comp.gpa;
+    var functions: Identical.Functions = .empty;
+    defer functions.deinit(gpa);
+
+    // The unwind information of each function, if there is one entry without anything special.
+    const none = Removal.none;
+    const descriptions = try gpa.alloc(u32, removal.leaders.len);
+    defer gpa.free(descriptions);
+    @memset(descriptions, none);
+    var excluded: std.DynamicBitSetUnmanaged = try .initEmpty(gpa, removal.leaders.len);
+    defer excluded.deinit(gpa);
+    for (removal.functions.items, 0..) |*function, i| {
+        if (function.section == none) continue;
+        if (!function.plain or descriptions[function.section] != none) excluded.set(function.section);
+        descriptions[function.section] = @intCast(i);
+    }
+
+    const safe = comp.config.icf == .safe;
+    // These processors keep something about a function in its symbol, which a section does not have.
+    const symbols_matter = switch (elf.ehdrMachine()) {
+        .PPC64, .MIPS, .RISCV => true,
+        else => false,
+    };
+    for (elf.relocs.items) |*reloc| {
+        if (reloc.bits.deleted) continue;
+        const target = reloc.target();
+        const n = elf.sectionOfTarget(target) orelse continue;
+        const user = elf.getNodeShndx(reloc.node);
+        if (!user.flags(elf).ALLOC or user == elf.shndx.eh_frame) continue;
+        const is_local = switch (target) {
+            .symbol => |id| id.unwrap() == .local,
+            .section, .node => true,
+        };
+        if (is_local and (symbols_matter or reloc.bits.type.needsGotEntry() != null)) excluded.set(n);
+        // The program may compare the address with others.
+        if (safe and !reloc.bits.type.isBranch()) excluded.set(n);
+    }
+    if (safe) for (0..elf.globals.items.len) |i| {
+        const gsi: Symbol.Global.Index = @fromBackingInt(@intCast(i));
+        if (!gsi.defined(elf) or gsi.dynsymIndex(elf) == null) continue;
+        if (elf.sectionOfSymbol(gsi.id())) |n| excluded.set(n);
+    };
+
+    for (elf.input_sections.items, 0..) |*section, n| {
+        if (!removal.live.isSet(n) or excluded.isSet(n) or section.flags.keep or section.size == 0) continue;
+        const shf = elf.getNodeShndx(section.node).flags(elf);
+        if (!shf.EXECINSTR or !shf.ALLOC or shf.WRITE) continue;
+        var hasher: std.hash.Wyhash = .init(section.size);
+        hasher.update(std.mem.asBytes(&section.hash));
+        const shndx: u32 = @backingInt(elf.getNodeShndx(section.node));
+        hasher.update(std.mem.asBytes(&shndx));
+        if (descriptions[n] != none) {
+            for (elf.unwindBytes(&removal.functions.items[descriptions[n]])) |bytes| hasher.update(bytes);
+        }
+        try functions.put(gpa, @intCast(n), .{ .class = hasher.final(), .description = descriptions[n] });
+    }
+    if (functions.count() < 2) return;
+
+    var number_of_classes: usize = 0;
+    var classes: std.array_hash_map.Auto(u64, u32) = .empty;
+    defer classes.deinit(gpa);
+    while (true) {
+        classes.clearRetainingCapacity();
+        for (functions.values()) |function| try classes.put(gpa, function.class, none);
+        if (classes.count() == number_of_classes) break;
+        number_of_classes = classes.count();
+        if (number_of_classes == functions.count()) return;
+        for (functions.keys(), functions.values()) |n, *function| {
+            var hasher: std.hash.Wyhash = .init(function.class);
+            var r = removal.first[n];
+            while (r != none) : (r = removal.next[r]) {
+                const words = Identical.words(elf, &functions, &elf.relocs.items[r]);
+                hasher.update(std.mem.asBytes(&words));
+            }
+            function.next = hasher.final();
+        }
+        for (functions.values()) |*function| function.class = function.next;
+    }
+
+    for (functions.keys(), functions.values()) |n, *function| {
+        const leader = classes.getPtr(function.class).?;
+        if (leader.* == none) {
+            leader.* = n;
+            continue;
+        }
+        if (!elf.areIdentical(removal, &functions, leader.*, n)) continue;
+        removal.leaders[n] = leader.*;
+        const section = &elf.input_sections.items[n];
+        const other = &elf.input_sections.items[leader.*];
+        const alignment = section.node.alignment(&elf.mf);
+        if (alignment.compare(.gt, other.node.alignment(&elf.mf))) try other.node.realign(gpa, &elf.mf, alignment);
+    }
+}
+const Identical = struct {
+    const Functions = std.array_hash_map.Auto(u32, struct {
+        /// Equal for all functions that may be the same.
+        class: u64,
+        next: u64 = 0,
+        /// In `Removal.functions`.
+        description: u32,
+    });
+
+    /// A relocation and what it refers to.
+    fn words(elf: *const Elf, functions: *const Functions, reloc: *const Reloc) [5]u64 {
+        const Kind = enum(u64) { symbol, section, node, function };
+        const kind: Kind, const what: u64, const offset: u64 = place: {
+            const ni: MappedFile.Node.Index, const value: u64 = switch (reloc.target()) {
+                .section => |shndx| break :place .{ .section, @backingInt(shndx), 0 },
+                .node => |ni| .{ ni, 0 },
+                .symbol => |id| symbol: {
+                    const resolved = id.resolveAlias(elf);
+                    const by_symbol: struct { Kind, u64, u64 } = .{ .symbol, @as(u32, @bitCast(resolved)), 0 };
+                    // Another definition may take its place when the program starts.
+                    if (resolved.classifyValue(elf) == .dynamic) break :place by_symbol;
+                    const ni = resolved.index(elf).ptr(elf).node.unwrap() orelse break :place by_symbol;
+                    break :symbol .{ ni, resolved.value(elf) };
+                },
+            };
+            switch (elf.getNode(ni)) {
+                .input_section => |isi| {
+                    const distance = if (reloc.target() == .node) 0 else value -% isi.ptr(elf).vaddr;
+                    if (functions.getPtr(@backingInt(isi))) |function| break :place .{ .function, function.class, distance };
+                    break :place .{ .node, @backingInt(ni), distance };
+                },
+                else => break :place .{ .node, @backingInt(ni), value },
+            }
+        };
+        const T = @typeInfo(Reloc.Type).@"struct".backing_integer.?;
+        const type_bits: T = @bitCast(reloc.bits.type);
+        return .{ reloc.offset << 24 | @as(u64, type_bits), reloc.addend.unsigned, @backingInt(kind), what, offset };
+    }
+};
+/// All of an entry but where the function is.
+fn unwindBytes(elf: *const Elf, function: *const Removal.Function) [2][]const u8 {
+    const table = &elf.input_sections.items[function.table];
+    const bytes = table.node.slice(&elf.mf)[0..@intCast(table.size)];
+    const length = std.mem.readInt(u32, bytes[function.entry.common..][0..4], elf.targetEndian());
+    return .{
+        bytes[function.entry.common..][0 .. 4 + @as(usize, length)],
+        bytes[function.entry.address() + function.entry.address_size .. function.entry.end],
+    };
+}
+/// Compares what the hashes were made of.
+fn areIdentical(elf: *const Elf, removal: *const Removal, functions: *const Identical.Functions, a: u32, b: u32) bool {
+    const x = &elf.input_sections.items[a];
+    const y = &elf.input_sections.items[b];
+    if (x.size != y.size or x.hash[0] != y.hash[0] or x.hash[1] != y.hash[1]) return false;
+    if (elf.getNodeShndx(x.node) != elf.getNodeShndx(y.node)) return false;
+    const x_description = functions.get(a).?.description;
+    const y_description = functions.get(b).?.description;
+    if ((x_description == Removal.none) != (y_description == Removal.none)) return false;
+    if (x_description != Removal.none) {
+        const x_bytes = elf.unwindBytes(&removal.functions.items[x_description]);
+        const y_bytes = elf.unwindBytes(&removal.functions.items[y_description]);
+        for (x_bytes, y_bytes) |p, q| if (!std.mem.eql(u8, p, q)) return false;
+    }
+    var i = removal.first[a];
+    var j = removal.first[b];
+    while (i != Removal.none and j != Removal.none) : ({
+        i = removal.next[i];
+        j = removal.next[j];
+    }) {
+        const p = Identical.words(elf, functions, &elf.relocs.items[i]);
+        const q = Identical.words(elf, functions, &elf.relocs.items[j]);
+        if (!std.mem.eql(u64, &p, &q)) return false;
+    }
+    return i == j;
+}
+
+/// Takes the symbols of removed sections out of `.symtab`. The numbers of the others change, so
+/// this is the last thing that happens to them.
+fn removeSymbols(elf: *Elf) Error!void {
+    if (elf.removed_globals.items.len == 0) {
+        for (elf.input_sections.items) |*section| {
+            if (section.flags.removed) break;
+        } else return;
+    }
+    const gpa = elf.base.comp.gpa;
+    const count = elf.symtab.items.len;
+    var gone: std.DynamicBitSetUnmanaged = try .initEmpty(gpa, count);
+    defer gone.deinit(gpa);
+    for (elf.input_sections.items) |*section| {
+        if (!section.flags.removed) continue;
+        var id = section.first_symbol;
+        while (id != Symbol.Id.null) : (id = id.index(elf).ptr(elf).next_sibling) gone.set(@backingInt(id.index(elf)));
+    }
+    for (elf.removed_globals.items) |gsi| {
+        const index = gsi.ptr(elf).symtab_index;
+        if (!gsi.defined(elf) and index.ptr(elf).first_target_reloc == .none) gone.set(@backingInt(index));
+    }
+    const indexes: ?[]u32 = switch (elf.shndx.symtab_shndx) {
+        .UNDEF => null,
+        else => |shndx| @as([]u32, @ptrCast(@alignCast(shndx.node(elf).slice(&elf.mf)[0 .. count * @sizeOf(u32)]))),
+    };
+    switch (elf.shdrPtr(.symtab)) {
+        inline else => |shdr, class| {
+            const Sym = class.ElfN().Sym;
+            const symbols: []Sym = @ptrCast(@alignCast(
+                Section.Index.symtab.node(elf).slice(&elf.mf)[0 .. count * @sizeOf(Sym)],
+            ));
+            const old_first_global = elf.targetLoad(&shdr.info);
+            var first_global: u32 = 0;
+            var kept: u32 = 0;
+            for (0..count) |i| {
+                if (gone.isSet(i)) continue;
+                symbols[kept] = symbols[i];
+                if (indexes) |x| x[kept] = x[i];
+                kept += 1;
+                if (i < old_first_global) first_global += 1;
+            }
+            @memset(std.mem.sliceAsBytes(symbols[kept..]), 0);
+            elf.targetStore(&shdr.info, first_global);
+            elf.targetStore(&shdr.size, @intCast(kept * @as(u64, @sizeOf(Sym))));
+        },
+    }
+    if (indexes) |_| switch (elf.shdrPtr(elf.shndx.symtab_shndx)) {
+        inline else => |shdr| elf.targetStore(&shdr.size, @intCast((count - gone.count()) * @sizeOf(u32))),
+    };
+}
+
+/// Static libraries can have what only a shared library needs. Afterwards nothing may be missing,
+/// unless `--allow-shlib-undefined` is given.
+fn checkLibraries(elf: *Elf) Error!void {
+    const comp = elf.base.comp;
+    const gpa = comp.gpa;
+    if (comp.config.output_mode != .Exe or elf.libraries.list.items.len == 0) return;
+    var names: std.array_hash_map.String(void) = .empty;
+    defer names.deinit(gpa);
+    // `elf.dso_globals` does not grow here: `loadMember` only reads objects.
+    for (elf.dso_globals.symbols.keys()) |*symbol| try names.put(gpa, symbol.name.slice(&elf.dso_globals), {});
+
+    var failed = false;
+    for (elf.libraries.list.items) |*library| {
+        const checks = !(elf.options.allow_shlib_undefined orelse false) and elf.libraries.isComplete(library);
+        for (library.undefined.items) |name| {
+            if (names.contains(name)) continue;
+            if (elf.isDefinedByName(name)) continue;
+            if (elf.archives.take(name)) |member| {
+                try elf.loadMember(member);
+                try elf.loadNeededMembers();
+                if (elf.isDefinedByName(name)) continue;
+            }
+            if (!checks) continue;
+            failed = true;
+            var err = try comp.link_diags.addErrorWithNotes(2);
+            try err.addMsg("undefined symbol: {s}", .{name});
+            err.addNote("referenced by {f}", .{library.path});
+            err.addNote("shared libraries may have undefined symbols with -fallow-shlib-undefined", .{});
+        }
+    }
+    if (failed) return error.AlreadyReported;
+}
+fn isDefinedByName(elf: *const Elf, name: []const u8) bool {
+    for (LinkerSymbol.names) |entry| if (std.mem.eql(u8, entry[0], name)) return true;
+    const gsi = elf.globalByName(.{ .name = name, .version = null }) orelse return false;
+    return gsi.resolveAlias(elf).defined(elf);
+}
+
 /// The dynamic loader would have to write to code or constants. Names what needs it.
 fn reportTextRelocations(elf: *Elf) void {
     const diags = &elf.base.comp.link_diags;
@@ -15051,7 +15983,11 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
         elf.after_prelink = true;
         try elf.loadNeededMembers();
         if (!elf.options.allow_undefined_version) try elf.opts.checkUnused(comp);
-        if (!bpf_image and !avr_image) try elf.defineLinkerSymbols();
+        if (!bpf_image and !avr_image) {
+            try elf.checkLibraries();
+            try elf.defineLinkerSymbols();
+            try elf.removeUnused();
+        }
     }
     if ((comp.config.output_mode == .Exe or (elf.ehdrType() == .DYN and elf.options.z_defs)) and elf.unknown_globals.count() > 0 and !bpf_image and !avr_image) {
         for (elf.unknown_globals.keys()) |gsi| {
@@ -15119,6 +16055,7 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
     if (elf.textrel_count > 0 and (!elf.options.z_notext or comp.getTarget().os.tag == .openbsd)) elf.reportTextRelocations();
     if (elf.arm_unwinds) try elf.finishArmUnwind();
     elf.finishPhdrs();
+    try elf.finishGnuHash();
     if (elf.outputsRel()) elf.finishRel();
     if (elf.ehdrMachine() == .MIPS and elf.identClass() == .@"64" and elf.targetEndian() == .little) elf.finishMipsInfo();
     elf.flushDynamic();
@@ -15159,6 +16096,7 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
         };
     };
 
+    try elf.removeSymbols();
     try elf.mf.flush();
 
     if (build_id_offset) |offset| finish.writeBuildIdAt(&elf.base, offset) catch |err| switch (err) {
@@ -17125,8 +18063,34 @@ fn compact(elf: *Elf) Error!void {
     try elf.mf.compact(gpa, true);
     try elf.assignSegmentLoadAddresses(true);
     while (try elf.idle()) {}
+    elf.setInputSectionSizes();
 
     if (padding.len > 0) elf.mf.fillPadding(Section.Index.text.node(elf), padding);
+}
+
+/// Sections that only have parts of inputs are as long as these, which have moved together.
+fn setInputSectionSizes(elf: *Elf) void {
+    for (1..1 + elf.shdrs.items.len) |i| {
+        const shndx: Section.Index = @fromBackingInt(@intCast(i));
+        const section_ni = shndx.ptr(elf).node.unwrap() orelse continue;
+        if (elf.getNode(section_ni) != .custom_section) continue;
+        switch (elf.shdrPtr(shndx)) {
+            inline else => |shdr| switch (elf.targetLoad(&shdr.type)) {
+                .NULL, .PROGBITS, .X86_64_UNWIND, .NOTE => {},
+                else => continue,
+            },
+        }
+        var last_ni = section_ni.last(&elf.mf).unwrap() orelse continue;
+        var end_mark: u64 = 0;
+        if (elf.getNode(last_ni) == .eh_frame_footer) {
+            // What is behind the last entry is zero.
+            end_mark = 4;
+            last_ni = last_ni.prev(&elf.mf).unwrap() orelse continue;
+        }
+        if (elf.getNode(last_ni) != .input_section) continue;
+        const offset, const size = last_ni.location(&elf.mf).resolve(&elf.mf);
+        shndx.setSize(elf, offset + size + end_mark);
+    }
 }
 
 /// The bytes between functions, or nothing to keep zeroes there. They are never executed, unless

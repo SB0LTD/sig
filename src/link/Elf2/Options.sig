@@ -1,6 +1,5 @@
 //! What `Elf2` does with the options of a link that need more than a look at `link.File.OpenOptions`.
-//! `check` refuses what would give another program than the one that was asked for, and warns about
-//! options that only make the file smaller or faster to load.
+//! `check` refuses what this linker cannot do: nothing is ignored without a word.
 
 /// `--wrap`: what an undefined symbol means instead.
 wrap: std.array_hash_map.String([]const u8) = .empty,
@@ -80,24 +79,20 @@ fn check(
     }
     if (kind == .REL) return;
     if (!options.z_relro and comp.config.incremental)
-        try warn(options, diags, "'-z norelro' has no effect on a file that is updated incrementally");
+        return diags.fail("'-z norelro' is for a finished file, not for one that is updated incrementally", .{});
     if (options.build_id != .none and (comp.getTarget().cpu.arch.isBpf() or comp.getTarget().cpu.arch == .avr))
         return diags.fail("--build-id is not supported for {t}", .{comp.getTarget().cpu.arch});
     // `--sort-section` is about the wildcards of linker scripts, and all programs export what they
     // define, as with `--export-dynamic`: neither needs a word.
-    if (options.gc_sections == true or options.print_gc_sections)
-        try warn(options, diags, "--gc-sections has no effect: this linker keeps all sections of the objects it uses");
-    if (options.print_icf_sections)
-        try warn(options, diags, "--print-icf-sections has no effect: this linker does not fold identical sections");
-    if (options.hash_style == .gnu)
-        try warn(options, diags, "--hash-style=gnu has no effect: this linker writes the table '.hash', which all loaders accept");
-    if (options.allow_shlib_undefined == false)
-        try warn(options, diags, "--no-allow-shlib-undefined has no effect: this linker does not check the symbols that shared libraries need");
-}
-
-fn warn(options: *const link.File.OpenOptions, diags: *link.Diags, comptime message: []const u8) error{AlreadyReported}!void {
-    if (options.fatal_warnings) return diags.fail(message, .{});
-    log.warn(message, .{});
+    if (options.gc_sections == true and comp.config.incremental)
+        return diags.fail("--gc-sections is for a finished file, not for one that is updated incrementally", .{});
+    if (options.hash_style == .gnu) {
+        if (comp.config.incremental)
+            return diags.fail("--hash-style=gnu is for a finished file, not for one that is updated incrementally", .{});
+        // Their loaders want the symbols in the order of the GOT as well, and have another table.
+        if (comp.getTarget().cpu.arch.isMips())
+            return diags.fail("--hash-style=gnu is not possible for {t}; use --hash-style=sysv", .{comp.getTarget().cpu.arch});
+    }
 }
 
 /// Where another linker can help.
@@ -171,7 +166,6 @@ test resolveName {
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const log = std.log.scoped(.link);
 
 const Compilation = @import("../../Compilation.sig");
 const VersionScript = @import("../Elf/VersionScript.sig");
