@@ -200,7 +200,8 @@ const Text = struct {
         }
         // Only the end of a function moves the stack pointer. Where it starts with loads they may
         // still count as the body: the registers are in memory until the stack pointer moves.
-        if (m.op == .ldp_post or ((m.op == .add_imm or m.op == .sub_imm) and m.d == sp)) {
+        // An array of variable length moves it too, but only the end does so from the frame pointer.
+        if (m.op == .ldp_post or ((m.op == .add_imm or m.op == .sub_imm) and m.d == sp and (!t.l.dynamic or m.a == fp))) {
             try t.seh("\t.seh_startepilogue\n", .{});
             t.phase = .epilogue;
             return t.epilogue(m);
