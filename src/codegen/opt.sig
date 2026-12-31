@@ -1912,7 +1912,7 @@ pub const Build = struct {
         return b.read(ty, t, 0, false);
     }
 
-    fn emitCall(b: *Build, cc: std.lang.CallingConvention.Tag, sym: u32, reg: V, vals: []const V, locs: []const u32, stack: u32, ret: []const Piece) Error![2]V {
+    fn emitCall(b: *Build, cc: std.lang.CallingConvention.Tag, sym: u32, reg: V, vals: []const V, locs: []const u32, stack: u32, ret: []const Piece) Error![4]V {
         const n: u32 = @intCast(vals.len);
         const at = try b.f.newExtra(ir.Call.words + 2 * n);
         const c = b.clobbersOf(cc);
@@ -1925,14 +1925,18 @@ pub const Build = struct {
             .stack_size = stack,
             .noreturn_ = 0,
             .nargs = n,
+            .more = .{ if (ret.len > 2) ret[2].loc else none, if (ret.len > 3) ret[3].loc else none },
         };
         for (vals, locs, 0..) |x, l, i| {
             b.f.args(v)[2 * i] = x;
             b.f.args(v)[2 * i + 1] = l;
         }
         b.f.has_call = true;
-        const second = if (ret.len > 1) try b.add(.{ .op = .callres, .ty = ret[1].ty, .a = v }) else none;
-        return .{ v, second };
+        var out: [4]V = .{ v, none, none, none };
+        for (ret, 0..) |x, k| if (k != 0) {
+            out[k] = try b.add(.{ .op = .callres, .ty = x.ty, .a = v, .imm = @intCast(k - 1) });
+        };
+        return out;
     }
     fn libraryPlaces(b: *Build, locs: []u32) Library {
         return switch (b.cg.arch) {
@@ -1981,7 +1985,7 @@ pub const Build = struct {
         var locs: [4]u32 = undefined;
         const c = b.libraryPlaces(locs[0..vals.len]);
         const ret = [2]Piece{ .{ .loc = ir.Loc.gp(c.first), .off = 0, .ty = b.ptr }, .{ .loc = ir.Loc.gp(c.second), .off = 8, .ty = b.ptr } };
-        return b.emitCall(c.cc, id, none, vals, locs[0..vals.len], c.stack, ret[0..if (two) 2 else 1]);
+        return (try b.emitCall(c.cc, id, none, vals, locs[0..vals.len], c.stack, ret[0..if (two) 2 else 1]))[0..2].*;
     }
 
     /// C's int.
@@ -2368,7 +2372,7 @@ pub const Build = struct {
         }
         b.call_align = @max(b.call_align, cv.stack_align);
         const rp: Pieces = if (ret_mem != none) .{} else cv.ret.value.pieces;
-        if (rp.n > 2) return no("return place");
+        if (rp.n > @as(u32, if (b.cg.arch == .aarch64) 4 else 2)) return no("return place");
         const r = try b.emitCall(info.cc, sym, target, vals[0..n], locs[0..n], cv.stack, rp.p[0..rp.n]);
         if (cv.pop != 0) b.f.call(r[0]).pop = cv.pop;
         if (sym == none and b.callee != none) b.f.call(r[0]).gp_clobber = b.callee;
@@ -4607,7 +4611,7 @@ pub const Build = struct {
             // rbx is written, too, so that the function saves it.
             c.gp_clobber = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 7);
             c.sse_clobber = 0;
-            return r;
+            return r[0..2].*;
         }
         const at = try b.slotAddr(try b.slotFor(16, .@"16"));
         for (want, 0..) |w, k| try b.store(.i64, at, b.halfAt(k), w);
