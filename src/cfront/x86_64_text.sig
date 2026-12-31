@@ -505,6 +505,7 @@ const Text = struct {
             .vadd => try t.ints("padd", &m),
             .vsub => try t.ints("psub", &m),
             .vmul => try t.ints("pmull", &m),
+            .vpairs => try t.three("pmaddwd", &m, ty),
             .vand => try t.three("pand", &m, ty),
             .vor => try t.three("por", &m, ty),
             .vxor => try t.three("pxor", &m, ty),

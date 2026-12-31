@@ -330,6 +330,7 @@ fn attempt(m: *Module, g: *Module.Global, insts: u32, full: bool, keeping: bool)
             .cmp64 = simd or m.arch == .aarch64 or m.features.sse42,
             .unaligned = x86_or_arm and !m.o.strict_align,
             .widen = x86_or_arm,
+            .dot = m.arch == .x86_64,
             .off = m.o.off,
         });
         try Inline.needLeft(m, &f);

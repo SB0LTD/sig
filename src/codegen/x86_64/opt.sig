@@ -267,6 +267,7 @@ fn write(cg: *CodeGen, cx: *const front.Ctx, func: *const InternPool.Key.Func, c
         .cmp64 = cg.hasFeature(.sse4_2),
         .unaligned = true,
         .widen = true,
+        .dot = true,
         .fma = cg.hasFeature(.fma),
         .off = front.passesOff(cg.pt.zcu.comp),
     });
@@ -743,6 +744,7 @@ const Sink = struct {
             .vadd => try s.three(s.ints(.add, ty), &m),
             .vsub => try s.three(s.ints(.sub, ty), &m),
             .vmul => try s.three(s.ints(.mull, ty), &m),
+            .vpairs => try s.three(s.ints(.maddw, ty), &m),
             .vand => try s.three(if (s.avx) .{ .vp_, .@"and" } else .{ .p_, .@"and" }, &m),
             .vor => try s.three(if (s.avx) .{ .vp_, .@"or" } else .{ .p_, .@"or" }, &m),
             .vxor => try s.three(if (s.avx) .{ .vp_, .xor } else .{ .p_, .xor }, &m),
