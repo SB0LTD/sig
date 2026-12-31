@@ -226,7 +226,7 @@ pub fn createEmpty(
     options: link.File.OpenOptions,
 ) !*Elf {
     const target = &comp.root_mod.resolved_target.result;
-    assert(target.ofmt == .elf or target.ofmt == .raw);
+    assert(target.ofmt == .elf);
 
     const use_llvm = comp.config.use_llvm;
     const opt_zcu = comp.zcu;
@@ -1015,7 +1015,7 @@ fn flushInner(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id) !void {
         try self.writeElfHeader();
         try finish.writeBuildId(self);
         if (self.opts.print_map) try finish.printMap(self);
-        if (self.getTarget().ofmt == .raw) try Lld.rewriteElfFileAsRaw(comp, arena, self.base.file.?);
+        if (comp.config.image != .none) try @import("Elf/image.sig").rewrite(comp, arena, self.base.file.?);
     }
 
     if (diags.hasErrors()) return error.AlreadyReported;
@@ -4910,6 +4910,7 @@ test {
     _ = @import("Elf/arm.sig");
     _ = @import("Elf/class32.sig");
     _ = @import("Elf/icf.sig");
+    _ = @import("Elf/image.sig");
     _ = @import("Elf/ScriptFiles.sig");
     _ = @import("Elf/glob.sig");
     _ = @import("Elf/x86.sig");

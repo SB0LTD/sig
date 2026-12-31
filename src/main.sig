@@ -652,8 +652,8 @@ const compile_usage =
     \\    plan9                   Plan 9 from Bell Labs object format
     \\    spirv                   Standard, Portable Intermediate Representation V (SPIR-V)
     \\    wasm                    WebAssembly
-    \\    hex  (planned feature)  Intel IHEX
-    \\    raw  (planned feature)  Dump machine code directly
+    \\    hex                     A program as Intel HEX, for programmers of flash memory
+    \\    raw                     A program as the bytes that it puts into memory
     \\  -mcpu [cpu]               Specify target CPU and feature set
     \\  -mcmodel=[model]          Limit range of code and data virtual addresses
     \\    default
@@ -3619,7 +3619,7 @@ fn buildOutputType(
                     .root_name = root_name,
                     .cpu_arch = target.cpu.arch,
                     .os_tag = target.os.tag,
-                    .ofmt = target.ofmt,
+                    .ofmt = create_module.resolved_options.image.format(target),
                     .abi = target.abi,
                     .output_mode = create_module.resolved_options.output_mode,
                     .link_mode = create_module.resolved_options.link_mode,
@@ -4276,7 +4276,9 @@ fn createModule(
         }
 
         const target_query = std.sig.parseTargetQueryOrReportFatalError(arena, target_parse_options);
-        const target = std.sig.resolveTargetQueryOrFatal(io, arena, target_query);
+        var target = std.sig.resolveTargetQueryOrFatal(io, arena, target_query);
+        const image: Compilation.Config.Image = .take(&target);
+        if (parent == null) create_module.opts.image = image;
         break :t .{
             .result = target,
             .is_native_os = target_query.isNativeOs(),
@@ -4521,7 +4523,8 @@ fn createModule(
             error.Sb0RequiresSelfHostedBackend => fatal("Sb0 targets are served by the self-hosted backend; -fllvm is not supported", .{}),
             error.OldLinkerLacksTargetSupport => fatal("-fno-new-linker is not available for {t}", .{target.cpu.arch}),
             error.LinkerLacksTargetSupport => fatal("Sig does not link programs for {t}: only LLVM's linker did, which is no longer part of Sig", .{target.cpu.arch}),
-            error.RawOutputLacksTargetSupport => fatal("raw binary output is not available for {t}; emit an ELF file and convert it with 'sig objcopy'", .{target.cpu.arch}),
+            error.ImageOfObject => fatal("-ofmt={t} is for programs: object files and static libraries still have relocations", .{create_module.opts.image}),
+            error.ImageIncremental => fatal("-ofmt={t} is not available with -fincremental", .{create_module.opts.image}),
         };
     }
 

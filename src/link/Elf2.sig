@@ -14549,7 +14549,6 @@ pub fn flush(
 fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node) Error!void {
     const comp = elf.base.comp;
     const diags = &comp.link_diags;
-    _ = arena;
 
     const flush_prog_node = prog_node.start("ELF Flush", 0);
     defer flush_prog_node.end();
@@ -14678,6 +14677,12 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
             error.Canceled => |e| return e,
             else => |e| return diags.fail("dumping link snapshot failed: {t}", .{e}),
         };
+    }
+
+    if (comp.config.image != .none) {
+        // See `finalizeBpfSolanaObject`.
+        elf.mf.unmap();
+        try @import("Elf/image.sig").rewrite(comp, arena, elf.base.file.?);
     }
 }
 

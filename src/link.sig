@@ -1447,15 +1447,15 @@ pub const File = struct {
                 .plan9 => .plan9,
                 .c => .c,
                 .spirv => .spirv,
-                .hex => @panic("TODO implement hex object format"),
+                // See `Config.Image`: programs are linked as ELF.
+                .hex => unreachable,
                 // Both `.sb0` and `.spork8` are raw bare-machine-code linkers.
                 // The native SB0 target (`aarch64-sb0`) uses the SB0 linker,
                 // which emits the SB0X/SB0K container with its bounded segment
                 // layout and reset-vector-first placement; spork8 has a linker
-                // of its own that emits flat machine code. Everything else is
-                // linked as ELF, and the ELF linker then writes only the loaded
-                // contents.
-                .raw => if (target.os.tag == .sb0) .sb0 else if (target.cpu.arch == .spork8) .spork8 else .elf,
+                // of its own that emits flat machine code. Everything else has
+                // the format ELF here: `Config.Image`.
+                .raw => if (target.os.tag == .sb0) .sb0 else if (target.cpu.arch == .spork8) .spork8 else unreachable,
             };
         }
 

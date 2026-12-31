@@ -73,6 +73,36 @@ san_cov_trace_pc_guard: bool,
 function_sections: bool,
 data_sections: bool,
 icf: Icf,
+image: Image,
+
+/// What the linked ELF file is turned into at the end: `-ofmt=raw` and `-ofmt=hex`. The format of
+/// the target is ELF then, for the code generators and the linkers. SB0 and spork8 have linkers of
+/// their own for `.raw`, and `.none` here.
+pub const Image = enum {
+    none,
+    raw,
+    hex,
+
+    /// What the target asks for. Changes its format.
+    pub fn take(target: *std.Target) Image {
+        const image: Image = switch (target.ofmt) {
+            .hex => .hex,
+            .raw => if (target.os.tag == .sb0 or target.cpu.arch == .spork8) .none else .raw,
+            else => .none,
+        };
+        if (image != .none) target.ofmt = .elf;
+        return image;
+    }
+
+    /// The format that names files.
+    pub fn format(image: Image, target: *const std.Target) std.Target.ObjectFormat {
+        return switch (image) {
+            .none => target.ofmt,
+            .raw => .raw,
+            .hex => .hex,
+        };
+    }
+};
 
 pub const Icf = enum { none, safe, all };
 
@@ -136,6 +166,7 @@ pub const Options = struct {
     function_sections: ?bool = null,
     data_sections: ?bool = null,
     icf: ?Icf = null,
+    image: Image = .none,
 };
 
 pub const ResolveError = error{
@@ -183,7 +214,8 @@ pub const ResolveError = error{
     NewLinkerIncompatibleObjectFormat,
     OldLinkerLacksTargetSupport,
     LinkerLacksTargetSupport,
-    RawOutputLacksTargetSupport,
+    ImageOfObject,
+    ImageIncremental,
 };
 
 /// Whether thread-local variables are something that code generators and linkers know. Otherwise
@@ -439,7 +471,7 @@ pub fn resolve(options: Options) ResolveError!Config {
             break :b false;
         }
 
-        if (!target_util.hasLldSupport(target.ofmt)) {
+        if (!target_util.hasLldSupport(target.ofmt) or options.image != .none) {
             if (options.use_lld == true) return error.LldIncompatibleObjectFormat;
             break :b false;
         }
@@ -481,6 +513,16 @@ pub fn resolve(options: Options) ResolveError!Config {
         .Lib, .Obj => {},
     }
 
+    if (options.image != .none and options.emit_bin) {
+        switch (options.output_mode) {
+            .Exe => {},
+            .Lib => if (link_mode == .static) return error.ImageOfObject,
+            .Obj => return error.ImageOfObject,
+        }
+        // The next update needs the ELF file.
+        if (options.incremental) return error.ImageIncremental;
+    }
+
     const use_new_linker = b: {
         if (use_lld) {
             if (options.use_new_linker == true) return error.NewLinkerIncompatibleWithLld;
@@ -490,12 +532,6 @@ pub fn resolve(options: Options) ResolveError!Config {
         // The Solana sBPF target is served exclusively by the self-hosted ELF
         // linker (Elf2), which carries the sBPF relocation + layout support.
         if (target.os.tag == .solana) break :b true;
-
-        if (target.ofmt == .raw and target.os.tag != .sb0 and target.cpu.arch != .spork8) switch (target_util.elfLinkers(target)) {
-            // Only the older ELF linker writes the bare contents.
-            .none, .new => return error.RawOutputLacksTargetSupport,
-            .old, .both, .prefer_new => {},
-        };
 
         if (!target_util.hasNewLinker(target.ofmt)) {
             if (options.use_new_linker == true) return error.NewLinkerIncompatibleObjectFormat;
@@ -586,7 +622,7 @@ pub fn resolve(options: Options) ResolveError!Config {
     const root_strip = b: {
         if (options.root_strip) |x| break :b x;
         if (root_optimize_mode == .small) break :b true;
-        if (!target_util.hasDebugInfo(target)) break :b true;
+        if (!target_util.hasDebugInfo(target) or options.image != .none) break :b true;
         break :b false;
     };
 
@@ -722,6 +758,7 @@ pub fn resolve(options: Options) ResolveError!Config {
         .function_sections = function_sections,
         .data_sections = data_sections,
         .icf = icf,
+        .image = options.image,
     };
 }
 

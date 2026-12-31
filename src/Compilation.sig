@@ -1637,7 +1637,7 @@ pub const CreateOptions = struct {
                         .root_name = opts.root_name,
                         .cpu_arch = target.cpu.arch,
                         .os_tag = target.os.tag,
-                        .ofmt = target.ofmt,
+                        .ofmt = opts.config.image.format(target),
                         .abi = target.abi,
                         .output_mode = opts.config.output_mode,
                         .link_mode = opts.config.link_mode,
@@ -2327,6 +2327,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
                 hash.add(options.config.use_lib_llvm);
                 hash.add(options.config.use_lld);
                 hash.add(options.config.use_new_linker);
+                hash.add(options.config.image);
                 hash.add(options.config.dll_export_fns);
                 hash.add(options.config.is_test);
                 hash.addListOfBytes(options.test_filters);
@@ -3555,6 +3556,7 @@ fn addNonIncrementalStuffToCacheManifest(comp: *Compilation, man: *Cache.Manifes
     man.hash.add(comp.config.use_lib_llvm);
     man.hash.add(comp.config.use_lld);
     man.hash.add(comp.config.use_new_linker);
+    man.hash.add(comp.config.image);
     man.hash.add(comp.config.is_test);
     man.hash.add(comp.config.import_memory);
     man.hash.add(comp.config.export_memory);
