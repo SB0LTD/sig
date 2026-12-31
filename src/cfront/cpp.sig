@@ -470,7 +470,12 @@ fn processor(job: *Job, x: *const cfront.Flags, s: *Setup) Error!void {
         if (cpu.arch == .x86_64 and cpu.has(.x86, .cx16)) try s.text.print(arena, define, .{"__GCC_HAVE_SYNC_COMPARE_AND_SWAP_16"});
     } else {
         const F = std.Target.aarch64.Feature;
-        // Nothing about SVE and SME, whose functions there are not.
+        // Nothing about SME, whose functions there are not, and nothing about operators on vectors of SVE.
+        if (!x.o.general_only and cpu.has(.aarch64, .sve)) for ([_]struct { F, []const u8 }{
+            .{ .sve, "SVE" },           .{ .sve2, "SVE2" },             .{ .sve2p1, "SVE2p1" },     .{ .sve_aes, "SVE2_AES" },
+            .{ .sve_sha3, "SVE2_SHA3" }, .{ .sve_sm4, "SVE2_SM4" },      .{ .sve_bitperm, "SVE2_BITPERM" }, .{ .bf16, "SVE_BF16" },
+            .{ .i8mm, "SVE_MATMUL_INT8" }, .{ .f32mm, "SVE_MATMUL_FP32" }, .{ .f64mm, "SVE_MATMUL_FP64" },
+        }) |f| if (cpu.has(.aarch64, f[0])) try s.text.print(arena, "#define __ARM_FEATURE_{s} 1\n", .{f[1]});
         for ([_]struct { F, []const u8 }{
             .{ .lse, "ATOMICS" },        .{ .crc, "CRC32" },    .{ .aes, "AES" },         .{ .sha2, "SHA2" },
             .{ .dotprod, "DOTPROD" },    .{ .rdm, "QRDMX" },    .{ .i8mm, "MATMUL_INT8" }, .{ .fullfp16, "FP16_SCALAR_ARITHMETIC" },
@@ -2062,6 +2067,21 @@ test "C++ with arm_neon.h and arm_fp16.h: every function, and programs" {
         }
         _ = try testText(arena.allocator(), recipes_test.program, triple, &.{ "-isystem", "lib/include", level });
     };
+}
+
+test "C++ with arm_sve.h: every function, and programs" {
+    const recipes_test = @import("recipes_test.sig");
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const text = try Io.Dir.cwd().readFileAlloc(std.testing.io, "lib/include/arm_sve.h", arena.allocator(), .unlimited);
+    const made = try recipes_test.callsScalable(arena.allocator(), "arm_sve.h", text, 0, 1);
+    _ = try testText(arena.allocator(), made.source, "aarch64-linux-gnu", &.{ "-isystem", "lib/include", "-O2" });
+    for ([_][]const u8{ "-O0", "-O2" }) |level| {
+        _ = try testText(arena.allocator(), recipes_test.program_sve, "aarch64-linux-gnu", &.{ "-isystem", "lib/include", level });
+        // The names of others: "Calls to them are mangled as vendor extended types".
+        const parts = try testText(arena.allocator(), "#include <arm_sve.h>\nsvint8_t f(svint8_t a, svbool_t p) { return svneg_x(p, a); }\n", "aarch64-linux-gnu", &.{ "-isystem", "lib/include", "-S", level });
+        try expectParts(parts, &.{ "_Z1fu10__SVInt8_tu10__SVBool_t:", ".variant_pcs _Z1fu10__SVInt8_tu10__SVBool_t", "bl _Z1fu10__SVInt8_tu10__SVBool_t.sve" });
+    }
 }
 
 test "C++ with arm_neon.h on 32-bit ARM: every function, and programs" {

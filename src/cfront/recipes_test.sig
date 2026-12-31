@@ -53,6 +53,132 @@ fn callsOf(arena: std.mem.Allocator, header: []const u8, text: []const u8, start
     return .{ .source = out.written(), .count = count };
 }
 
+/// The same for `arm_sve.h` and `arm_neon_sve_bridge.h`: lines `__sve(result, name, (arguments), "sig:~wants|text")`
+/// and `__sve2(` with the name for all types behind the name. That one is called where there is one. An argument
+/// that has to be a constant is the smallest one allowed. Only the lines whose number is `part` more than a
+/// multiple of `parts`.
+pub fn callsScalable(arena: std.mem.Allocator, header: []const u8, text: []const u8, part: usize, parts: usize) !Made {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    try w.print("#include <{s}>\n", .{header});
+    var count: usize = 0;
+    var seen: usize = 0;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        const both = std.mem.startsWith(u8, line, "__sve2(");
+        if (!both and !std.mem.startsWith(u8, line, "__sve(")) continue;
+        seen += 1;
+        if (seen % parts != part) continue;
+        const open = std.mem.findScalar(u8, line, '(').? + 1;
+        const args_at = std.mem.findPos(u8, line, open, ", (") orelse return error.BadLine;
+        const args_end = std.mem.findPos(u8, line, args_at, "), \"sig:~") orelse return error.BadLine;
+        const bar = std.mem.findScalarPos(u8, line, args_end, '|') orelse return error.BadLine;
+        const wants = line[args_end + "), \"sig:~".len .. bar];
+        const args = line[args_at + 3 .. args_end];
+        var head = std.mem.splitSequence(u8, line[open..args_at], ", ");
+        const result = head.next() orelse return error.BadLine;
+        const name = head.next() orelse return error.BadLine;
+        const called = head.next() orelse name;
+        const nothing = std.mem.eql(u8, args, "void");
+        try w.print("{s} test_{s}(", .{ result, name });
+        var it = std.mem.splitSequence(u8, args, ", ");
+        var n: usize = 0;
+        if (nothing) try w.writeAll("void") else while (it.next()) |t| : (n += 1) try w.print("{s}{s} a{d}", .{ if (n > 0) ", " else "", t, n });
+        try w.print(") {{ {s}{s}(", .{ if (std.mem.eql(u8, result, "void")) "" else "return ", called });
+        it.reset();
+        n = 0;
+        if (!nothing) while (it.next()) |t| : (n += 1) {
+            if (n > 0) try w.writeAll(", ");
+            var each = std.mem.tokenizeScalar(u8, wants, ',');
+            const low: ?[]const u8 = while (each.next()) |x| {
+                const colon = std.mem.findScalar(u8, x, ':') orelse return error.BadLine;
+                if (n == try std.fmt.parseInt(usize, x[0..colon], 10)) break x[colon + 1 .. std.mem.findScalar(u8, x, '-') orelse return error.BadLine];
+            } else null;
+            if (low) |x| try w.print("({s}){s}", .{ t, x }) else try w.print("a{d}", .{n});
+        };
+        try w.writeAll("); }\n");
+        count += 1;
+    }
+    return .{ .source = out.written(), .count = count };
+}
+test "calls of functions for scalable vectors" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const made = try callsScalable(arena.allocator(), "arm_sve.h",
+        \\#define __sve(__result, __name, __arguments, __recipe)
+        \\__sve2(svint8_t, svext_s8, svext, (svint8_t, svint8_t, uint64_t), "sig:~2:0-255|x")
+        \\__sve(uint64_t, svcntb, (void), "sig:~|cntb x%r")
+        \\
+    , 0, 1);
+    try std.testing.expectEqual(2, made.count);
+    try std.testing.expectEqualStrings(
+        \\#include <arm_sve.h>
+        \\svint8_t test_svext_s8(svint8_t a0, svint8_t a1, uint64_t a2) { return svext(a0, a1, (uint64_t)0); }
+        \\uint64_t test_svcntb(void) { return svcntb(); }
+        \\
+    , made.source);
+}
+
+/// What real programs do with scalable vectors.
+pub const program_sve =
+    \\#include <arm_sve.h>
+    \\#include <arm_neon_sve_bridge.h>
+    \\float dot(const float *a, const float *b, int64_t n) {
+    \\    svfloat32_t s = svdup_f32(0);
+    \\    for (int64_t i = 0; i < n; i += svcntw()) {
+    \\        svbool_t p = svwhilelt_b32(i, n);
+    \\        s = svmla_m(p, s, svld1(p, a + i), svld1(p, b + i));
+    \\    }
+    \\    return svaddv(svptrue_b32(), s);
+    \\}
+    \\uint64_t length(const char *s) {
+    \\    const uint8_t *p = (const uint8_t *)s;
+    \\    uint64_t n = 0;
+    \\    svbool_t all = svptrue_b8();
+    \\    svsetffr();
+    \\    for (;;) {
+    \\        svuint8_t v = svldff1(all, p + n);
+    \\        svbool_t read = svrdffr_z(all), end = svcmpeq(read, v, 0);
+    \\        if (svptest_any(read, end)) return n + svcntp_b8(all, svbrkb_z(read, end));
+    \\        n += svcntp_b8(all, read);
+    \\        if (!svptest_last(all, read)) svsetffr();
+    \\    }
+    \\}
+    \\void gray(uint8_t *out, const uint8_t *rgb, uint64_t n) {
+    \\    for (uint64_t i = 0; i < n; i += svcnth()) {
+    \\        svbool_t p = svwhilelt_b16(i, n);
+    \\        svuint8x3_t t = svld3(svwhilelt_b8(2 * i, 2 * n), rgb + 3 * i);
+    \\        svuint16_t s = svmullb(svget3(t, 0), (uint8_t)77);
+    \\        s = svmlalb(s, svget3(t, 1), (uint8_t)150);
+    \\        s = svmlalb(s, svget3(t, 2), (uint8_t)29);
+    \\        svst1b(p, out + i, svrshr_x(p, s, 8));
+    \\    }
+    \\}
+    \\static svint32_t twice(svbool_t p, svint32_t x) { return svadd_x(p, x, x); }
+    \\extern svint32_t other(svbool_t p, svint32_t x, int n, svint32x2_t y);
+    \\svint32_t calls(svint32_t (*f)(svbool_t, svint32_t), svbool_t p, svint32_t x, int n) {
+    \\    svint32x2_t both = svcreate2(x, twice(p, x));
+    \\    both = svset2(both, 1, svmul_x(p, svget2(both, 1), 3));
+    \\    return f(p, other(p, n > 3 ? x : svneg_x(p, x), n, both));
+    \\}
+    \\svfloat64_t many(double a, svfloat64_t b, svfloat64x3_t c, svbool_t p, svbool_t q, svbool_t r, svbool_t s, svbool_t t, svfloat64x3_t d, svfloat64_t e) {
+    \\    return svadd_x(svand_z(p, svorr_z(p, q, r), sveor_z(p, s, t)), svadd_x(p, svget3(c, 2), svget3(d, 0)), svadd_x(p, svadd_x(p, b, e), a));
+    \\}
+    \\__attribute__((aarch64_vector_pcs)) float32x4_t keeps(float32x4_t a, float32x4_t b) { return vaddq_f32(a, b); }
+    \\int32x4_t low(svint32_t a, int32x4_t b) { return vaddq_s32(svget_neonq(a), svget_neonq(svdup_neonq(b))); }
+    \\svint16_t constants(short a, short b) { return svdupq_s16(a, b, 1, 2, 3, 4, 5, 6); }
+    \\void copies(svint8_t *p, const svint8_t *q) { *p = *q; }
+    \\
+;
+
+/// What has to be an error with them, each with a part of its message.
+pub const wrong_sve = [_][2][]const u8{
+    .{ "#include <arm_sve.h>\nsvint32_t f(svint32_t a, int n) { return svext(a, a, n); }\n", "has to be a constant" },
+    .{ "#include <arm_sve.h>\nsvint32_t f(svint32_t a) { return svext(a, a, 64); }\n", "has to be a constant" },
+    .{ "#include <arm_sve.h>\nsvint32_t f(svbool_t p, svint32_t a) { return svcadd(a, a, 180); }\n", "has to be a constant" },
+    .{ "#include <arm_sve.h>\nuint64_t (*f)(void) = svcntb;\n", "address" },
+};
+
 /// What real programs do with them.
 pub const program =
     \\#include <arm_neon.h>
