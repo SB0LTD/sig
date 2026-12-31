@@ -142,6 +142,9 @@ force_load_objc: bool = true,
 /// Whether local symbols should be discarded from the symbol table.
 discard_local_symbols: bool = false,
 options: Options = .{},
+/// An option of the command line that only other linkers have.
+unsupported_option: ?[]const u8,
+print_map: bool,
 /// Load commands of type `LC_LINKER_OPTION` that go into an object, each of them once. They belong to
 /// the objects they are from.
 linker_options: std.ArrayList([]const u8) = .empty,
@@ -218,6 +221,8 @@ pub fn createEmpty(
         .force_load_objc = options.force_load_objc,
         .discard_local_symbols = options.discard_local_symbols,
         .options = options.darwin,
+        .unsupported_option = ignored_options.check(&options, .{ .print_map = true, .darwin = true }),
+        .print_map = options.print_map,
     };
     errdefer self.base.destroy();
     if (options.darwin.platform_version) |version| {
@@ -428,7 +433,10 @@ pub fn flush(
     if (self.options.restrictsExports()) self.restrictExports();
 
     if (self.base.gc_sections) {
-        try dead_strip.gcAtoms(self);
+        dead_strip.gcAtoms(self) catch |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            error.WriteFailed => return diags.fail("cannot write the --print-gc-sections listing", .{}),
+        };
     }
 
     self.checkDuplicates() catch |err| switch (err) {
@@ -555,6 +563,10 @@ pub fn flush(
         error.OutOfMemory => |e| return e,
         else => |e| return diags.fail("failed to write the map {s}: {t}", .{ path, e }),
     };
+    if (self.print_map) map.writeToStdout(self) catch |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+        else => |e| return diags.fail("failed to print the map: {t}", .{e}),
+    };
 }
 
 /// The inputs arrive in an order that depends on what is ready first
@@ -597,6 +609,7 @@ fn sortInputs(self: *MachO) Allocator.Error!void {
 fn checkOptions(self: *MachO) link.Error!void {
     const diags = &self.base.comp.link_diags;
     const options = &self.options;
+    if (self.unsupported_option) |option| return diags.fail("the Mach-O linker does not support {s}", .{option});
     if (options.platform_version) |version| if (version.platform) |platform| {
         if (platform != self.platform.toApplePlatform()) {
             return diags.fail("the platform in the linker options is {t}, but the target is {t}", .{
@@ -618,6 +631,8 @@ fn checkOptions(self: *MachO) link.Error!void {
             "-order_file"
         else if (options.map != null)
             "-map"
+        else if (self.print_map)
+            "--print-map"
         else
             return;
         return diags.fail("{s} is not supported for object files and static libraries", .{unsupported});
@@ -6006,6 +6021,7 @@ const dead_strip = @import("MachO/dead_strip.sig");
 const eh_frame = @import("MachO/eh_frame.sig");
 const fat = @import("MachO/fat.sig");
 const link = @import("../link.sig");
+const ignored_options = @import("ignored_options.sig");
 const linker_options = @import("MachO/linker_options.sig");
 const load_commands = @import("MachO/load_commands.sig");
 const map = @import("MachO/map.sig");

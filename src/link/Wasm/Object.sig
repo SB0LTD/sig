@@ -1196,6 +1196,8 @@ pub fn parse(
                     source_location.addNote(&err, "imported as {f} here", .{fn_ty_index.fmt(wasm)});
                     continue;
                 }
+                // There is a definition, so nothing is imported.
+                if (gop.value_ptr.resolution != .unresolved) continue;
                 if (gop.value_ptr.module_name != ptr.module_name.toOptional()) {
                     var err = try diags.addErrorWithNotes(2);
                     try err.addMsg("symbol '{s}' mismatching module names", .{name.slice(wasm)});
@@ -1214,7 +1216,7 @@ pub fn parse(
                     source_location.addNote(&err, "imported as '{s}' here", .{ptr.name.slice(wasm)});
                     continue;
                 }
-                if (gop.value_ptr.resolution == .unresolved) strengthenImport(&gop.value_ptr.flags, symbol.flags);
+                strengthenImport(&gop.value_ptr.flags, symbol.flags);
             } else {
                 gop.value_ptr.* = .{
                     .flags = symbol.flags,
@@ -1254,6 +1256,7 @@ pub fn parse(
                     });
                     continue;
                 }
+                if (gop.value_ptr.resolution != .unresolved) continue;
                 if (gop.value_ptr.module_name != ptr.module_name.toOptional()) {
                     var err = try diags.addErrorWithNotes(2);
                     try err.addMsg("symbol '{s}' mismatching module names", .{name.slice(wasm)});
@@ -1304,6 +1307,7 @@ pub fn parse(
                     source_location.addNote(&err, "{s} here", .{@tagName(ptr.ref_type)});
                     continue;
                 }
+                if (gop.value_ptr.resolution != .unresolved) continue;
                 if (gop.value_ptr.module_name != ptr.module_name) {
                     var err = try diags.addErrorWithNotes(2);
                     try err.addMsg("symbol '{s}' mismatching module names", .{name.slice(wasm)});
@@ -1461,8 +1465,10 @@ pub fn parse(
         .global => |index| {
             assert(!symbol.flags.undefined);
             const ptr = index.ptr(wasm);
+            const global_type = ptr.flags.global_type;
             ptr.name = symbol.name;
             ptr.flags = symbol.flags;
+            ptr.flags.global_type = global_type;
             if (symbol.flags.binding == .local) continue; // No participation in symbol resolution.
             const name = symbol.name.unwrap().?;
             const new_ty = ptr.type();
@@ -1492,7 +1498,7 @@ pub fn parse(
                     gop.value_ptr.source_location = source_location;
                     gop.value_ptr.module_name = host_name;
                     gop.value_ptr.resolution = .fromObjectGlobal(wasm, index);
-                    gop.value_ptr.flags = symbol.flags;
+                    gop.value_ptr.flags = ptr.flags;
                     continue;
                 }
                 if (ptr.flags.binding == .weak) {
@@ -1507,23 +1513,53 @@ pub fn parse(
                 continue;
             } else {
                 gop.value_ptr.* = .{
-                    .flags = symbol.flags,
+                    .flags = ptr.flags,
                     .module_name = .none,
                     .name = name,
                     .source_location = source_location,
                     .resolution = .fromObjectGlobal(wasm, index),
-                };
-                gop.value_ptr.flags.global_type = .{
-                    .valtype = .from(new_ty.valtype),
-                    .mutable = new_ty.mutable,
                 };
             }
         },
         .table => |i| {
             assert(!symbol.flags.undefined);
             const ptr = i.ptr(wasm);
+            const definition = ptr.flags;
             ptr.name = symbol.name;
             ptr.flags = symbol.flags;
+            ptr.flags.ref_type = definition.ref_type;
+            ptr.flags.limits_has_max = definition.limits_has_max;
+            ptr.flags.limits_is_shared = definition.limits_is_shared;
+            if (symbol.flags.binding == .local) continue; // No participation in symbol resolution.
+            const name = symbol.name.unwrap().?;
+            const gop = try wasm.object_table_imports.getOrPut(gpa, name);
+            if (gop.found_existing) {
+                const existing_reftype = gop.value_ptr.flags.ref_type;
+                if (existing_reftype != ptr.flags.ref_type) {
+                    var err = try diags.addErrorWithNotes(2);
+                    try err.addMsg("symbol '{s}' mismatching table reftypes", .{name.slice(wasm)});
+                    gop.value_ptr.source_location.addNote(&err, "{t} here", .{existing_reftype});
+                    source_location.addNote(&err, "{t} here", .{ptr.flags.ref_type});
+                    continue;
+                }
+                if (gop.value_ptr.resolution != .unresolved and gop.value_ptr.flags.binding != .weak) {
+                    if (ptr.flags.binding == .weak or inclusion == .available) continue; // Keep the existing one.
+                    var err = try diags.addErrorWithNotes(2);
+                    try err.addMsg("symbol collision: {s}", .{name.slice(wasm)});
+                    gop.value_ptr.source_location.addNote(&err, "defined here", .{});
+                    source_location.addNote(&err, "defined here", .{});
+                    continue;
+                }
+            }
+            gop.value_ptr.* = .{
+                .flags = ptr.flags,
+                .module_name = wasm.preloaded_strings.env,
+                .name = name,
+                .source_location = source_location,
+                .resolution = .fromObjectTable(i),
+                .limits_min = ptr.limits_min,
+                .limits_max = ptr.limits_max,
+            };
         },
         .data => |index| {
             assert(!symbol.flags.undefined);
@@ -1575,9 +1611,20 @@ pub fn parse(
     // that the symbol table can take precedence, overriding the export name.
     for (ss.exports.items) |*exp| {
         switch (exp.pointee) {
-            inline .function, .table, .memory, .global, .tag => |index| {
+            .function => |index| {
                 const ptr = index.ptr(wasm);
-                ptr.name = exp.name.toOptional();
+                const export_name = exp.name.toOptional();
+                if (ptr.name == .none) {
+                    ptr.name = export_name;
+                } else if (ptr.name != export_name) {
+                    // `__attribute__((export_name("...")))`; everything else goes by the symbol.
+                    try wasm.object_export_names.put(gpa, index, exp.name);
+                }
+                ptr.flags.exported = true;
+            },
+            inline .table, .memory, .global, .tag => |index| {
+                const ptr = index.ptr(wasm);
+                if (ptr.name == .none) ptr.name = exp.name.toOptional();
                 ptr.flags.exported = true;
             },
         }
