@@ -15,6 +15,7 @@ const opt = @import("sig_opt");
 const sig_asm = @import("sig_asm");
 const Module = @import("Module.sig");
 const machine = @import("machine.sig");
+const general_only = @import("../codegen/general_only.sig");
 const compress_debug = @import("compress_debug.sig");
 const sanitize = @import("sanitize.sig");
 const command = @import("driver.sig");
@@ -89,7 +90,7 @@ fn missing(target: *const std.Target) ?[]const u8 {
     const elf = target.ofmt == .elf;
     const other = "this object format";
     // Floats are integers there: soft.sig.
-    const general = @import("../codegen/general_only.sig").needed(target);
+    const general = general_only.needed(target);
     switch (cpu.arch) {
         .x86_64, .aarch64 => {
             if (!elf and target.ofmt != .coff and target.ofmt != .macho) return other;
@@ -102,14 +103,13 @@ fn missing(target: *const std.Target) ?[]const u8 {
         },
         .riscv64, .riscv32 => {
             if (!elf) return other;
-            if (!cpu.has(.riscv, .f) or !cpu.has(.riscv, .d) or cpu.has(.riscv, .e)) return "a processor without the extensions F and D";
-            if (!cpu.has(.riscv, .m)) return "a processor without multiplications";
-            if (target.abi.float() != .hard64) return "floats that are passed in general registers";
+            if (cpu.has(.riscv, .e)) return "a processor with 16 registers";
+            // Floats go by `passed` of general_only.sig: soft.sig.
+            return null;
         },
         .loongarch64 => {
             if (!elf) return other;
-            if (!cpu.has(.loongarch, .f) or !cpu.has(.loongarch, .d)) return "a processor without floats";
-            if (target.abi.float() != .hard64) return "floats that are passed in general registers";
+            return null;
         },
         .arm, .thumb => {
             if (!elf) return other;
@@ -215,8 +215,16 @@ pub fn abiOf(target: *const std.Target) opt.cabi.Abi {
             .freebsd, .openbsd, .dragonfly => .bsd32_cdecl,
             else => .sysv32_cdecl,
         } else if (target.abi.isGnu()) .mingw32_cdecl else .msvc32_cdecl,
-        .riscv64, .loongarch64 => .lp64d,
-        .riscv32 => .ilp32d,
+        .riscv64, .loongarch64 => switch (general_only.passed(target)) {
+            0 => .lp64,
+            4 => .lp64f,
+            else => .lp64d,
+        },
+        .riscv32 => switch (general_only.passed(target)) {
+            0 => .ilp32,
+            4 => .ilp32f,
+            else => .ilp32d,
+        },
         .mips, .mipsel, .mipsr6, .mipsr6el => .o32,
         .mips64, .mips64el, .mips64r6, .mips64r6el => .n64,
         .powerpc => .ppc32,
@@ -260,6 +268,10 @@ fn fuses(cpu: *const std.Target.Cpu) opt.fuse.Allowed {
         .powerpc64, .powerpc64le, .s390x => .add,
         else => .none,
     };
+}
+pub fn loong(cpu: *const std.Target.Cpu) Module.Loong {
+    if (cpu.arch != .loongarch64) return .{};
+    return .{ .f = cpu.has(.loongarch, .f), .d = cpu.has(.loongarch, .d) };
 }
 pub fn riscv(cpu: *const std.Target.Cpu) Module.RiscV {
     if (cpu.arch != .riscv64 and cpu.arch != .riscv32) return .{};
@@ -390,8 +402,12 @@ pub fn strict(cpu: *const std.Target.Cpu) bool {
 fn headerFlags(target: *const std.Target) u32 {
     if (target.ofmt != .elf) return 0;
     return switch (target.cpu.arch) {
-        .riscv64, .riscv32 => 4,
-        .loongarch64 => 0x43,
+        .riscv64, .riscv32 => general_only.passed(target) / 2,
+        .loongarch64 => switch (general_only.passed(target)) {
+            0 => 0x41,
+            4 => 0x42,
+            else => 0x43,
+        },
         .arm, .thumb => if (target.abi.float() == .soft) 0x0500_0200 else 0x0500_0400,
         .avr => avrArch(&target.cpu),
         else => 0,
@@ -1114,6 +1130,7 @@ fn generate(job: *Job, x: *Flags, comp: *aro.Compilation, tree: *const aro.Tree,
             .abi = abiOf(t),
             .arm = arm(&x.cpu),
             .riscv = riscv(&x.cpu),
+            .loong = loong(&x.cpu),
             .mips = mips(&x.cpu),
             .ppc = ppc(&x.cpu),
             .z = z(&x.cpu),

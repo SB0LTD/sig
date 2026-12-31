@@ -93,6 +93,8 @@ pub const Options = struct {
     general_only: bool = false,
     /// So it is in the whole program: floats are arguments and results as integers. See soft.sig.
     soft: bool = false,
+    /// So it is with `double`, but the processor computes with `float`.
+    soft_double: bool = false,
     /// -mno-implicit-float: registers for floats only where the program computes with floats.
     implicit_float: bool = true,
 };
@@ -124,6 +126,8 @@ pub const Arm = struct {
 };
 /// What a RISC-V processor has.
 pub const RiscV = struct { m: bool = true, a: bool = true, f: bool = true, d: bool = true, zba: bool = false, zbb: bool = false, zbs: bool = false };
+/// What a LoongArch processor has.
+pub const Loong = struct { f: bool = true, d: bool = true };
 
 /// What a MIPS processor has: which release of its instructions.
 pub const Mips = struct { release: u8 = 1, nan2008: bool = false };
@@ -323,6 +327,7 @@ x86_all: opt.x86_lower.Set = .{},
 lse: bool = false,
 arm: Arm = .{},
 riscv: RiscV = .{},
+loong: Loong = .{},
 mips: Mips = .{},
 ppc: Ppc = .{},
 z: Z = .{},

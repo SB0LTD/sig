@@ -12,6 +12,7 @@ const none = ir.none;
 const Lower = @import("Lower.sig");
 const Module = @import("Module.sig");
 const machine = @import("machine.sig");
+const soft = @import("soft.sig");
 const x86_64 = @import("x86_64_text.sig");
 const Around = x86_64.Around;
 const Error = Module.Error;
@@ -318,33 +319,55 @@ fn Dynamic(comptime T: type, comptime own: u8) type {
 }
 
 pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
-    if (l.m.arch == .loongarch64) {
-        try opt.loongarch64.select(l.f, s);
-        return body(Loong, l, s, .{ .in_order = l.m.in_order, .frame = true, .varargs = l.va.on, .probe = l.m.o.probe });
-    }
     const m = l.m;
     const f = l.f;
+    try soft.run(l);
+    if (m.arch == .loongarch64) {
+        try opt.loongarch64.select(f, s);
+        var conf: opt.loongarch64.Config = .{ .in_order = m.in_order, .frame = true, .varargs = l.va.on, .probe = m.o.probe };
+        conf.f = m.loong.f and !m.o.soft;
+        conf.d = m.loong.d and conf.f and !m.o.soft_double;
+        // Nobody has asked for them back.
+        if (m.abi == .lp64) conf.saved_sse = 0;
+        return body(Loong, l, s, conf);
+    }
     const rv32 = m.arch == .riscv32;
     if (rv32) {
         try opt.split64.run(f, s);
         try opt.split64.simple(f, s);
     }
     const cpu = m.riscv;
-    // `supports` has seen to it that there is one with multiplications.
-    if (!cpu.m) return error.Unsupported;
-    try body(Riscv, l, s, .{
+    if (!cpu.m) try opt.riscv64.calls(f, &try libraryOf(m));
+    var conf: opt.riscv64.Config = .{
         .rv32 = rv32,
+        .m = cpu.m,
         .a = cpu.a,
-        .f = cpu.f,
-        .d = cpu.d,
+        .f = cpu.f and !m.o.soft,
+        .d = cpu.d and !m.o.soft and !m.o.soft_double,
         .zba = cpu.zba,
         .zbb = cpu.zbb,
         .zbs = cpu.zbs,
         .c = false,
         .frame = true,
         .varargs = l.va.on,
-        .probe = l.m.o.probe,
-    });
+        .probe = m.o.probe,
+    };
+    // Nobody has asked for them back.
+    if (m.abi == .lp64 or m.abi == .ilp32) conf.saved_sse = 0;
+    try body(Riscv, l, s, conf);
+}
+
+/// The functions that multiply and divide where the processor does not.
+fn libraryOf(m: *Module) Error!opt.riscv64.Lib {
+    const c = machine.clobbers(m.arch, m.abi);
+    var x: opt.riscv64.Lib = .{ .gp_clobber = c.gp, .sse_clobber = c.sse };
+    x.mul = .{ try m.library("__mulsi3"), try m.library("__muldi3") };
+    x.udiv = .{ try m.library("__udivsi3"), try m.library("__udivdi3") };
+    x.sdiv = .{ try m.library("__divsi3"), try m.library("__divdi3") };
+    x.urem = .{ try m.library("__umodsi3"), try m.library("__umoddi3") };
+    x.srem = .{ try m.library("__modsi3"), try m.library("__moddi3") };
+    x.twice = if (m.arch == .riscv32) x.mul[1] else try m.library("__multi3");
+    return x;
 }
 
 fn body(comptime A: type, l: *Lower, s: *ir.Scratch, conf: A.cpu.Config) Error!void {
@@ -356,7 +379,7 @@ fn body(comptime A: type, l: *Lower, s: *ir.Scratch, conf: A.cpu.Config) Error!v
     const T = A.cpu.Target;
     var r = if (l.dynamic) try opt.regalloc.For(Dynamic(T, own)).run(f, s, conf) else try opt.regalloc.For(T).run(f, s, conf);
     r.used_gp |= l.touched_gp & saved.gp;
-    r.used_sse |= l.touched_sse & saved.sse;
+    r.used_sse |= l.touched_sse & saved.sse & conf.saved_sse;
     if (l.dynamic) {
         // An `asm` that wants the register, or arguments beyond an instruction's reach.
         if ((l.touched_gp >> own) & 1 != 0 or f.out_args > 2000) return error.Unsupported;

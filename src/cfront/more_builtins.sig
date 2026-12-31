@@ -380,7 +380,7 @@ fn rounding(l: *Lower, qt: QualType) Error!Value {
         },
         .aarch64 => .{ try l.binc(.@"and", t, try l.binc(.shr, t, try l.conv(.trunc, t, .i64, try register(l, "\tmrs x0, fpcr\n", .i64, 0)), 22), 3), 0b00_11_10_01 },
         .riscv64, .riscv32 => blk: {
-            if (!l.m.riscv.f) return number(l, qt, 1);
+            if (!l.m.riscv.f or l.m.o.soft) return number(l, qt, 1);
             break :blk .{ try l.binc(.@"and", t, try register(l, "\tfrrm a0\n", t, 10), 3), 0b10_11_00_01 };
         },
         .arm, .thumb => blk: {

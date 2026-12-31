@@ -1605,16 +1605,9 @@ fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
 const RiscvFloatAbi = enum { soft, single, double };
 
 fn riscvFloatAbi(target: *const Target) RiscvFloatAbi {
-    return switch (target.abi) {
-        .gnusf, .muslsf => .soft,
-        .gnuf32, .muslf32 => .single,
-        else => if (target.cpu.has(.riscv, .d))
-            .double
-        else if (target.cpu.has(.riscv, .f))
-            .single
-        else
-            .soft,
-    };
+    const abi = target.abi.float();
+    if (abi == .soft or !target.cpu.has(.riscv, .f) or target.cpu.has(.riscv, .e)) return .soft;
+    return if (abi == .hard64 and target.cpu.has(.riscv, .d)) .double else .single;
 }
 
 /// Generate builtin macros that will be available to each source file.

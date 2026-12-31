@@ -28,6 +28,7 @@ const avr_text = @import("avr_text.sig");
 const bpf_text = @import("bpf_text.sig");
 const cpp_target = @import("cpp_target.sig");
 const machine = @import("machine.sig");
+const general_only = @import("../codegen/general_only.sig");
 const x86_vectors = @import("x86_vectors.sig");
 const sanitize = @import("sanitize.sig");
 
@@ -343,8 +344,13 @@ fn processor(job: *Job, x: *const cfront.Flags, s: *Setup) Error!void {
             .{ .a, "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_4" },
         }) |p| if (cpu.has(.riscv, p[0])) try s.text.print(arena, define, .{p[1]});
         if (cpu.arch == .riscv64 and cpu.has(.riscv, .a)) try s.text.print(arena, define, .{"__GCC_HAVE_SYNC_COMPARE_AND_SWAP_8"});
-        // `missing` in cfront.sig refuses the others.
-        try s.text.appendSlice(arena, "#define __riscv_flen 64\n#define __riscv_float_abi_double 1\n");
+        // What it has, and how floats are passed, which may be another way.
+        if (cpu.has(.riscv, .f)) try s.text.print(arena, "#define __riscv_flen {d}\n", .{@as(u32, if (cpu.has(.riscv, .d)) 64 else 32)});
+        try s.text.print(arena, "#define __riscv_float_abi_{s} 1\n", .{switch (general_only.passed(job.target)) {
+            0 => "soft",
+            4 => "single",
+            else => "double",
+        }});
     } else if (cpu.arch.isMips()) {
         const wide = cpu.arch.isMips64();
         const facts = cfront.mips(cpu);
@@ -409,7 +415,12 @@ fn processor(job: *Job, x: *const cfront.Flags, s: *Setup) Error!void {
         if (s.o.c) try s.text.appendSlice(arena, "#undef _GNU_SOURCE\n");
         if (cpu.has(.wasm, .atomics)) try s.text.print(arena, define, .{"_REENTRANT"});
     } else if (cpu.arch == .loongarch64) {
-        try s.text.appendSlice(arena, "#define __loongarch_frlen 64\n#define __loongarch_hard_float 1\n#define __loongarch_double_float 1\n");
+        // Of the convention, not of the processor.
+        try s.text.appendSlice(arena, switch (general_only.passed(job.target)) {
+            0 => "#define __loongarch_frlen 0\n#define __loongarch_soft_float 1\n",
+            4 => "#define __loongarch_frlen 32\n#define __loongarch_hard_float 1\n#define __loongarch_single_float 1\n",
+            else => "#define __loongarch_frlen 64\n#define __loongarch_hard_float 1\n#define __loongarch_double_float 1\n",
+        });
     } else if (cpu.arch == .x86_64 or cpu.arch == .x86) {
         s.o.x86 = true;
         // The macro is the name in capitals. What every processor here has is there already.
@@ -809,6 +820,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
         .lse = x.cpu.arch == .aarch64 and x.cpu.has(.aarch64, .lse),
         .arm = cfront.arm(&x.cpu),
         .riscv = cfront.riscv(&x.cpu),
+        .loong = cfront.loong(&x.cpu),
         .mips = cfront.mips(&x.cpu),
         .ppc = cfront.ppc(&x.cpu),
         .z = cfront.z(&x.cpu),
@@ -846,6 +858,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
             .abi = c.abi,
             .first = machine.first(c.arch),
             .clobbers = .{ .gp = k.gp, .sse = k.sse },
+            .halves_kept = k.sse & machine.saved(c.arch).sse,
             .stack_align = machine.stackAlign(c.arch),
             .vectors = c.arm.neon or c.ppc.altivec or c.features.avx or c.wasm.simd,
             .extends = machine.extends(c.arch),

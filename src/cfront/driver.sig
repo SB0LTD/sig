@@ -264,12 +264,19 @@ pub fn checkGeneral(job: *Job, text: []const u8) Error!void {
             continue;
         }
         // What the assembler's text has no name for.
-        const raw = if (job.target.cpu.arch == .aarch64) cut(u8, line, "\t.inst ") else null;
+        const raw = switch (job.target.cpu.arch) {
+            .aarch64 => cut(u8, line, "\t.inst "),
+            .riscv64, .riscv32, .loongarch64 => cut(u8, line, "\t.word "),
+            else => null,
+        };
         if (line.len < 2 or (line[1] == '.' and raw == null)) continue;
         const found = switch (job.target.cpu.arch) {
             .x86_64, .x86 => std.mem.find(u8, line, "%xmm") != null or std.mem.find(u8, line, "%ymm") != null or std.mem.find(u8, line, "%zmm") != null or std.mem.find(u8, line, "%mm") != null or
                 // All names that begin so are the x87's, but for those that save and load everything.
                 (starts(u8, line, "\tf") and !starts(u8, line, "\tfxsave") and !starts(u8, line, "\tfxrstor")),
+            // The generator has no instruction for what the processor or the convention has not: these
+            // are the texts that a front end wrote.
+            .riscv64, .riscv32, .loongarch64 => raw == null and ((line[1] == 'f' and !starts(u8, line, "\tfence")) or starts(u8, line, "\tmovgr2f") or starts(u8, line, "\tmovfr2") or starts(u8, line, "\tmovfcsr")),
             else => if (raw) |w| vectorWord(std.fmt.parseInt(u32, std.mem.trim(u8, w, " "), 0) catch 0) else vectorRegister(line),
         };
         if (found) return job.fail("'{s}' needs a float or vector register, and the options allow only general ones: {s}", .{ name, std.mem.trim(u8, line, "\t ") });

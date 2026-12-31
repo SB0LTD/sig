@@ -16,6 +16,19 @@ pub fn needed(target: *const std.Target) bool {
     };
 }
 
+/// Bytes of the largest float that the C conventions of RISC-V and LoongArch pass in a register for
+/// floats; 0: they are all in general ones. Such a processor may still compute with its own floats.
+pub fn passed(target: *const std.Target) u8 {
+    const cpu = &target.cpu;
+    const f, const d = if (cpu.arch.isRiscv())
+        .{ cpu.has(.riscv, .f) and !cpu.has(.riscv, .e), cpu.has(.riscv, .d) }
+    else
+        .{ cpu.has(.loongarch, .f), cpu.has(.loongarch, .d) };
+    const abi = target.abi.float();
+    if (abi == .soft or !f) return 0;
+    return if (abi == .hard64 and d) 8 else 4;
+}
+
 /// Whether the instructions of an x86 feature have operands in other registers than the general ones.
 pub fn isVector(feature: std.Target.x86.Feature) bool {
     const names = [_][]const u8{ "3dnow", "aes", "amx", "avx", "f16c", "fma", "gfni", "mmx", "pclmul", "sha", "sm3", "sm4", "sse", "ssse3", "vaes", "vpclmulqdq", "x87", "xop", "387", "287", "8087", "kl", "widekl" };
@@ -60,6 +73,11 @@ test needed {
     for ([_]std.Target.Cpu.Arch{ .x86_64, .x86, .aarch64 }) |arch| {
         try t.expect(needed(&query(arch, .sf)));
         try t.expect(!needed(&query(arch, .none)));
+    }
+    for ([_]std.Target.Cpu.Arch{ .riscv64, .riscv32, .loongarch64 }) |arch| {
+        try t.expectEqual(0, passed(&query(arch, .sf)));
+        try t.expectEqual(8, passed(&query(arch, .none)));
+        try t.expectEqual(4, passed(&query(arch, .f32)));
     }
     var kernel = query(.x86_64, .none);
     kernel.cpu.features.removeFeature(@intCast(@backingInt(std.Target.x86.Feature.sse2)));
