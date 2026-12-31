@@ -12,6 +12,7 @@ const codegen = @import("../codegen.sig");
 const Air = @import("../Air.sig");
 const Zcu = @import("../Zcu.sig");
 const Module = @import("../Module.sig");
+const Compilation = @import("../Compilation.sig");
 const lto_ = @import("lto.sig");
 const InternPool = @import("../InternPool.sig");
 const Type = @import("../Type.sig");
@@ -314,6 +315,12 @@ pub fn wants(pt: Zcu.PerThread, mod: *const Module, func: *const InternPool.Key.
     if (!mod.sanitize_thread and (!Inliner.usable(mod) or airs > 40_000)) return false;
     if (comp.environ_map.get("SIG_OPTIMIZER")) |x| if (!wanted(x, pt, func)) return false;
     return true;
+}
+
+/// Passes to leave out: SIG_OPT_OFF, for whoever looks for a mistake in one (`opt.passes`).
+pub fn passesOff(comp: *const Compilation) opt.passes.Off {
+    const text = comp.environ_map.get("SIG_OPT_OFF") orelse return .{};
+    return opt.passes.parse(text) orelse std.process.fatal("SIG_OPT_OFF names a pass that is not there: '{s}'", .{text});
 }
 
 /// Whether a function that was not translated must not go another way: ThreadSanitizer would not

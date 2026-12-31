@@ -534,7 +534,7 @@ const Job = struct {
         if (abi.word == 4) f.halves = &halves;
         const lib: ?riscv.Lib = if (cpu.has(.riscv, .m)) null else try libOf(&b, abi);
         front.why = "optimization";
-        try opt.optimize(&f, &s, .{ .bytes = 0 });
+        try opt.optimize(&f, &s, .{ .bytes = 0, .off = front.passesOff(zcu.comp) });
         if (abi.word == 4) {
             front.why = "a number of 64 bits on a processor of 32";
             try opt.split64.run(&f, &s);

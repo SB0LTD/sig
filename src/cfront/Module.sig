@@ -61,6 +61,8 @@ pub const Options = struct {
     lto: bool = false,
     /// -ffp-contract: a product and a sum of one expression in one step.
     contract: opt.fuse.Allowed = .none,
+    /// Passes of the optimizer to leave out: the environment's SIG_OPT_OFF.
+    off: opt.passes.Off = .{},
 };
 
 /// What a processor of ARM's 32-bit kind has.

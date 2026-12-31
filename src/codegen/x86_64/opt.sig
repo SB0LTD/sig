@@ -268,6 +268,7 @@ fn write(cg: *CodeGen, cx: *const front.Ctx, func: *const InternPool.Key.Func, c
         .unaligned = true,
         .widen = true,
         .fma = cg.hasFeature(.fma),
+        .off = front.passesOff(cg.pt.zcu.comp),
     });
     var saved: u32 = 0;
     for (abi.getCalleePreservedRegs(cc)) |r| if (r.isClass(.general_purpose) and r.enc() != opt.regalloc.rbp) {

@@ -411,7 +411,7 @@ const Job = struct {
         try checkAssembly(b.syms[0..b.nsym]);
         if (zcu.inliner) |*in| try in.run(&b, j.func.owner_nav, &s);
         front.why = "optimization";
-        try opt.optimize(&f, &s, .{});
+        try opt.optimize(&f, &s, .{ .off = front.passesOff(zcu.comp) });
 
         const syms = b.syms[0..b.nsym];
         const each_sym = try gpa.alloc(u16, syms.len);

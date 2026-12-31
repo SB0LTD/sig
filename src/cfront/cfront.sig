@@ -375,6 +375,7 @@ pub fn compile(job: *Job) Error!void {
     var x: Flags = .{ .cpu = job.target.cpu };
     x.o.strict_align = strict(&x.cpu);
     x.o.contract = fuses(&x.cpu);
+    if (job.environ_map.get("SIG_OPT_OFF")) |text| x.o.off = opt.passes.parse(text) orelse return job.fail("SIG_OPT_OFF names a pass that is not there: '{s}'", .{text});
     // There they would take memory of the program, and nobody unwinds it.
     if (x.cpu.arch == .avr) x.o.unwind_tables = false;
     try flags(job, &x);

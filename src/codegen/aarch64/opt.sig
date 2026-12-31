@@ -180,6 +180,7 @@ const Job = struct {
             .unaligned = true,
             .widen = true,
             .fma = true,
+            .off = front.passesOff(zcu.comp),
         });
         // Its instructions and the constants and copies between them.
         const room = @as(usize, insts) * 4 + 1000;

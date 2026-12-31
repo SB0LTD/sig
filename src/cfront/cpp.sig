@@ -678,6 +678,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
             .inlining = o.inlining,
             .vectorize = o.vectorize,
             .jump_tables = o.jump_tables,
+            .off = o.off,
             .contract = if (pp.no_contract) .none else o.contract,
         },
         .debug = if (s.debug) .{ .types = s.debug_types, .ctx = &lines, .place = Lines.place } else null,
