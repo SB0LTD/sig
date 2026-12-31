@@ -62,7 +62,7 @@ fn traceReg() Register {
 
 /// Whether `cg`'s function has been generated.
 pub fn generate(cg: *CodeGen, func: *const InternPool.Key.Func, call_info: *const CodeGen.CallMCValues) std.mem.Allocator.Error!bool {
-    if (cg.target.cpu.arch != .x86_64 or !front.wants(cg.pt, cg.mod, func, cg.air.instructions.len)) return false;
+    if (cg.target.cpu.arch != .x86_64 or !front.wants(cg.pt, cg.mod, func, &cg.air)) return false;
     var cx = context(cg, call_info);
     cx.func = func;
     return front.drive(&cx, func, Job{ .cg = cg, .cx = &cx, .func = func, .call_info = call_info });

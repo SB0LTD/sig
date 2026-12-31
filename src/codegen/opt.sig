@@ -306,9 +306,22 @@ pub const legalize: Air.Legalize.Features = blk: {
     break :blk set;
 };
 
+/// Whether the function has a call that must be a jump. Only the optimizer makes those, so such a
+/// function goes through it in every mode.
+pub fn mustJump(air: *const Air) bool {
+    return std.mem.findScalar(Air.Inst.Tag, air.instructions.items(.tag), .call_always_tail) != null;
+}
+
 /// Whether functions of this module are optimized at all.
-pub fn wants(pt: Zcu.PerThread, mod: *const Module, func: *const InternPool.Key.Func, airs: usize) bool {
+pub fn wants(pt: Zcu.PerThread, mod: *const Module, func: *const InternPool.Key.Func, air: *const Air) bool {
     const comp = pt.zcu.comp;
+    const airs = air.instructions.len;
+    if (mustJump(air)) {
+        // There are no instructions to patch in optimized code.
+        if (mod.patchable_function_entry == 0) return true;
+        why = "patchable function entries";
+        return false;
+    }
     // The other ways of generating code announce nothing to ThreadSanitizer.
     if (!mod.sanitize_thread and (!Inliner.usable(mod) or airs > 40_000)) return false;
     if (comp.environ_map.get("SIG_OPTIMIZER")) |x| if (!wanted(x, pt, func)) return false;

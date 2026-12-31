@@ -956,8 +956,9 @@ pub fn supportsTailCall(target: *const std.Target, backend: std.lang.CompilerBac
             return @import("codegen/llvm.sig").supportsTailCall(target);
         },
         .stage2_c => return true,
-        // codegen/riscv64/opt.sig, codegen/arm/opt.sig, codegen/x86/opt.sig
-        .stage2_riscv64, .stage2_arm, .stage2_x86 => return @import("Zcu.sig").have_optimizer,
+        // On x86-64 and ARM64 a function with such a call is optimized in every mode, see `mustJump`
+        // in codegen/opt.sig.
+        .stage2_x86_64, .stage2_aarch64, .stage2_riscv64, .stage2_arm, .stage2_x86 => return @import("Zcu.sig").have_optimizer,
         .stage2_loongarch => return @import("codegen/loongarch.sig").optimizes(target),
         .stage2_s390x => return @import("codegen/s390x.sig").optimizes(target),
         .stage2_mips => return @import("codegen/mips.sig").optimizes(target),

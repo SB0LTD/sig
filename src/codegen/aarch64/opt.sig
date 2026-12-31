@@ -47,7 +47,7 @@ pub fn generate(pt: Zcu.PerThread, func_index: InternPool.Index, air: *const Air
     const zcu = pt.zcu;
     const func = zcu.funcInfo(func_index);
     const mod = zcu.navFileScope(func.owner_nav).mod.?;
-    if (mod.resolved_target.result.cpu.arch != .aarch64 or !front.wants(pt, mod, &func, air.instructions.len)) return null;
+    if (mod.resolved_target.result.cpu.arch != .aarch64 or !front.wants(pt, mod, &func, air)) return null;
     var liveness: Air.Liveness = try .analyze(zcu, air.*, &zcu.intern_pool);
     defer liveness.deinit(zcu.gpa);
     var abi: Abi = .{ .isel = .forTypes(pt, air, func.owner_nav, &mod.resolved_target.result) };

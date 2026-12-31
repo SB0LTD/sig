@@ -230,14 +230,20 @@ pub fn generate(
     defer if (split) |*x| x.deinit(gpa);
     const air = air: {
         if (!Zcu.have_optimizer) break :air whole;
-        if (!keepsVectors(zcu, func.owner_nav)) break :air whole;
         const opt = @import("aarch64/opt.sig");
+        const front = @import("opt.sig");
+        const jumps = front.mustJump(whole);
+        if (!keepsVectors(zcu, func.owner_nav)) {
+            if (!jumps) break :air whole;
+            if (try opt.generate(pt, func_index, whole)) |mir| return mir;
+            return zcu.codegenFail(func.owner_nav, "this tail call cannot be made here: {s}", .{front.why});
+        }
         if (try opt.generate(pt, func_index, whole)) |mir| return mir;
         split = .{ .instructions = (try whole.instructions.toMultiArrayList().clone(gpa)).slice(), .extra = try whole.extra.clone(gpa) };
         try split.?.legalize(pt, &all_features);
         // Nothing was a vector: it would be refused again.
         if (split.?.instructions.len != whole.instructions.len) if (try opt.generate(pt, func_index, &split.?)) |mir| return mir;
-        const front = @import("opt.sig");
+        if (jumps) return zcu.codegenFail(func.owner_nav, "this tail call cannot be made here: {s}", .{front.why});
         if (front.unheard(zcu, zcu.navFileScope(func.owner_nav).mod.?, &func, split.?))
             return zcu.codegenFail(func.owner_nav, "-fsanitize-thread without LLVM: atomic operations in a function that cannot be translated: {s}", .{front.why});
         break :air &split.?;

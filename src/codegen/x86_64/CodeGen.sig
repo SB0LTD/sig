@@ -1112,6 +1112,8 @@ pub fn generate(
     const optimized = Zcu.have_optimizer and try @import("opt.sig").generate(&function, &func, &call_info);
     if (Zcu.have_optimizer and !optimized and @import("../opt.sig").unheard(zcu, mod, &func, air.*))
         return function.fail("-fsanitize-thread without LLVM: atomic operations in a function that cannot be translated: {s}", .{@import("../opt.sig").why});
+    if (Zcu.have_optimizer and !optimized and @import("../opt.sig").mustJump(air))
+        return function.fail("this tail call cannot be made here: {s}", .{@import("../opt.sig").why});
     if (!optimized) function.gen(&file.zir.?, func_zir.inst, &func, call_info.air_arg_count) catch |err| switch (err) {
         error.OutOfRegisters => return function.fail("ran out of registers (Zig compiler bug)", .{}),
         else => |e| return e,

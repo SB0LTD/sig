@@ -3,6 +3,14 @@ const std = @import("std");
 const assert = std.safety.assert;
 const expect = std.testing.expect;
 
+/// WebAssembly has them only with the feature `tail_call`; C compilers not for every processor.
+const has_tail_calls = if (builtin.cpu.arch.isWasm())
+    builtin.sig_backend == .stage2_wasm and builtin.cpu.has(.wasm, .tail_call)
+else switch (builtin.sig_backend) {
+    .stage2_llvm, .stage2_c => !builtin.cpu.arch.isMips() and !builtin.cpu.arch.isPowerpc(),
+    else => true,
+};
+
 test "super basic invocations" {
     const foo = struct {
         fn foo() i32 {
@@ -262,17 +270,8 @@ test "arguments to comptime parameters generated in comptime blocks" {
 }
 
 test "forced tail call" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_wasm) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_x86_64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (!has_tail_calls) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-
-    if (builtin.sig_backend == .stage2_llvm or builtin.sig_backend == .stage2_c) {
-        if (builtin.cpu.arch.isMips() or builtin.cpu.arch.isPowerpc() or builtin.cpu.arch.isWasm()) {
-            return error.SkipZigTest;
-        }
-    }
 
     if (builtin.sig_backend == .stage2_c and builtin.os.tag == .windows) return error.SkipZigTest; // MSVC doesn't support always tail calls
 
@@ -295,17 +294,8 @@ test "forced tail call" {
 }
 
 test "inline call preserves tail call" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_wasm) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_x86_64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (!has_tail_calls) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-
-    if (builtin.sig_backend == .stage2_llvm or builtin.sig_backend == .stage2_c) {
-        if (builtin.cpu.arch.isMips() or builtin.cpu.arch.isPowerpc() or builtin.cpu.arch.isWasm()) {
-            return error.SkipZigTest;
-        }
-    }
 
     if (builtin.sig_backend == .stage2_c and builtin.os.tag == .windows) return error.SkipZigTest; // MSVC doesn't support always tail calls
 
@@ -618,14 +608,9 @@ test "function call with cast to anyopaque pointer" {
 }
 
 test "arguments pointed to on stack into tailcall" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_x86_64) return error.SkipZigTest;
+    if (!has_tail_calls) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_c and builtin.os.tag == .windows) return error.SkipZigTest; // MSVC doesn't support always tail calls
-
-    if (builtin.target.cpu.arch.isMips()) return error.SkipZigTest;
-    if (builtin.target.cpu.arch.isPowerpc()) return error.SkipZigTest;
-    if (builtin.target.cpu.arch.isWasm()) return error.SkipZigTest;
 
     const S = struct {
         var base: usize = undefined;
@@ -678,17 +663,8 @@ test "arguments pointed to on stack into tailcall" {
 }
 
 test "tail call function pointer" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_wasm) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_x86_64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (!has_tail_calls) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-
-    if (builtin.sig_backend == .stage2_llvm or builtin.sig_backend == .stage2_c) {
-        if (builtin.cpu.arch.isMips() or builtin.cpu.arch.isPowerpc() or builtin.cpu.arch.isWasm()) {
-            return error.SkipZigTest;
-        }
-    }
 
     if (builtin.sig_backend == .stage2_c and builtin.os.tag == .windows) return error.SkipZigTest; // MSVC doesn't support always tail calls
 
@@ -709,16 +685,8 @@ test "tail call function pointer" {
 }
 
 test "tail call with potentially extended types" {
-    if (builtin.sig_backend == .stage2_aarch64) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_wasm) return error.SkipZigTest; // TODO
-    if (builtin.sig_backend == .stage2_x86_64) return error.SkipZigTest; // TODO
+    if (!has_tail_calls) return error.SkipZigTest;
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-
-    if (builtin.sig_backend == .stage2_llvm or builtin.sig_backend == .stage2_c) {
-        if (builtin.cpu.arch.isMips() or builtin.cpu.arch.isPowerpc() or builtin.cpu.arch.isWasm()) {
-            return error.SkipZigTest;
-        }
-    }
 
     if (builtin.sig_backend == .stage2_c and builtin.os.tag == .windows) return error.SkipZigTest; // MSVC doesn't support always tail calls
 

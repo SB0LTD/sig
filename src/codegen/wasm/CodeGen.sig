@@ -2115,7 +2115,7 @@ fn airRetLoad(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
 }
 
 fn airCall(cg: *CodeGen, inst: Air.Inst.Index, modifier: std.lang.CallModifier) InnerError!void {
-    if (modifier == .always_tail) return cg.fail("this tail call needs optimization (ReleaseFast or ReleaseSmall) and arguments that are not in the memory of the calling function", .{});
+    if (modifier == .always_tail) return cg.fail("this tail call cannot be made here: {s}", .{if (Zcu.have_optimizer) @import("../opt.sig").why else "it needs the optimizer"});
     const call = cg.air.unwrapCall(inst);
     const args = call.args;
     const ty = cg.typeOf(call.callee);
