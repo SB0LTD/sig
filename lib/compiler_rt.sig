@@ -107,6 +107,7 @@ comptime {
 
     // other
     if (builtin.cpu.arch == .m68k) _ = @import("compiler_rt/m68k.sig");
+    if (want_ppc_abi or builtin.is_test) _ = @import("compiler_rt/ibm128.sig");
     _ = @import("compiler_rt/powiXf2.sig");
     _ = @import("compiler_rt/mulc3.sig");
     _ = @import("compiler_rt/divc3.sig");
