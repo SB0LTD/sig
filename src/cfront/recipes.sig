@@ -26,6 +26,7 @@ pub fn of(g: *const Module.Global) ?[]const u8 {
 pub fn call(l: *Lower, name: []const u8, recipe: []const u8, node: Node.Index, c: Node.Call, into: ?Ref) Error!Value {
     return switch (l.m.arch) {
         .aarch64 => callOf(opt.arm64.vector, l, name, recipe, node, c, into),
+        .arm, .thumb => if (l.m.arm.neon) callOf(opt.arm32.vector, l, name, recipe, node, c, into) else l.m.fail(node.tok(l.tree), "'{s}' needs a processor with NEON", .{name}),
         .wasm32, .wasm64 => if (l.m.wasm.simd) callOf(opt.wasm.vector, l, name, recipe, node, c, into) else l.m.fail(node.tok(l.tree), "'{s}' needs the feature simd128", .{name}),
         else => l.m.fail(node.tok(l.tree), "not supported yet: '{s}' on this processor", .{name}),
     };
@@ -98,7 +99,8 @@ fn callOf(comptime P: type, l: *Lower, name: []const u8, recipe: []const u8, nod
 /// `lanes` of `rep` each, `size` bytes in all.
 pub fn binary(l: *Lower, op: std.meta.Tag(Node), rep: Lower.Rep, lanes: u32, size: u64, x: Ref, y: Ref) Error!?Value {
     const wasm = l.m.wasm.simd;
-    if ((l.m.arch != .aarch64 and !wasm) or lanes < 2 or (size != 16 and (size != 8 or wasm))) return null;
+    const neon32 = l.m.arm.neon;
+    if ((l.m.arch != .aarch64 and !wasm and !neon32) or lanes < 2 or (size != 16 and (size != 8 or wasm))) return null;
     const float = rep == .flt;
     const int: Lower.Int = switch (rep) {
         .int => |i| if (i.bits == i.ty.bits()) i else return null,
@@ -154,6 +156,8 @@ pub fn binary(l: *Lower, op: std.meta.Tag(Node), rep: Lower.Rep, lanes: u32, siz
     };
     const bits = op == .bit_and_expr or op == .bit_or_expr or op == .bit_xor_expr;
     if (bits and float) return null;
+    // Of numbers of 64 bits this processor adds and subtracts integers; it divides nothing.
+    if (neon32 and (op == .div_expr or (size / lanes == 8 and !bits and (float or (op != .add_expr and op != .sub_expr))))) return null;
     const w: Ty = if (size == 8) .f64 else .v16i8;
     const recipe = std.fmt.bufPrint(&buf, "{s}.{d}{s} {s}{s}", .{
         name,
@@ -174,6 +178,7 @@ fn run(l: *Lower, recipe: []const u8, w: Ty, x: Ref, y: Ref) Error!Value {
     const args = [2]machine.Arg{ .{ .v = try l.load(w, x, false) }, .{ .v = try l.load(w, y, false) } };
     return switch (l.m.arch) {
         .aarch64 => try twoOf(opt.arm64.vector, l, recipe, &args, w),
+        .arm, .thumb => try twoOf(opt.arm32.vector, l, recipe, &args, w),
         else => try twoOf(opt.wasm.vector, l, recipe, &args, w),
     };
 }

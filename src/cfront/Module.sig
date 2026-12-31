@@ -66,7 +66,7 @@ pub const Arm = struct {
     fma: bool = false,
     round: bool = false,
     blx: bool = true,
-    /// Nothing is made for it, but vectors travel in its registers.
+    /// Vectors travel in its registers, and the functions of `arm_neon.h` are its instructions.
     neon: bool = false,
 };
 /// What a RISC-V processor has.

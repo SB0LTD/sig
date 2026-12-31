@@ -778,7 +778,12 @@ pub const QualType = bitpack struct(u32) {
             .func => comp.target.defaultFunctionAlignment(),
 
             .array => |array| return array.elem.alignof(comp),
-            .vector => |vector| continue :loop vector.elem.base(comp).type,
+            // As large as it is, up to 8 where the calling convention of ARM says so.
+            .vector => |vector| {
+                const elem = vector.elem.sizeofOrNull(comp) orelse return vector.elem.alignof(comp);
+                const size = std.math.ceilPowerOfTwo(u32, @max(1, std.math.cast(u32, elem * vector.len) orelse return 8)) catch return 8;
+                return if (comp.target.cpu.arch.isArm()) @min(size, 8) else size;
+            },
 
             .@"struct", .@"union" => |record| {
                 const layout = record.layout orelse return 0;

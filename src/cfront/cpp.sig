@@ -374,11 +374,14 @@ fn armMacros(job: *Job, x: *const cfront.Flags, s: *Setup) Error!void {
         .{ facts.hdiv, "__ARM_FEATURE_IDIV" },
         .{ facts.hdiv, "__ARM_ARCH_EXT_IDIV__" },
         .{ facts.fma, "__ARM_FEATURE_FMA" },
+        .{ facts.neon, "__ARM_NEON" },
+        .{ facts.neon, "__ARM_NEON__" },
         .{ !x.o.strict_align, "__ARM_FEATURE_UNALIGNED" },
         .{ facts.fpu == .none, "__SOFTFP__" },
         .{ job.target.abi.float() != .soft, "__ARM_PCS_VFP" },
     }) |p| if (p[0]) try s.text.print(arena, "#define {s} 1\n", .{p[1]});
     // Bits: 2 halves, 4 `float`, 8 `double`.
+    if (facts.neon) try s.text.print(arena, "#define __ARM_NEON_FP {d}\n", .{@as(u32, if (facts.fma) 6 else 4)});
     if (facts.fpu != .none) try s.text.print(arena, "#define __ARM_FP {d}\n", .{@as(u32, if (facts.fma) 2 else 0) + @as(u32, if (facts.fpu == .double) 12 else 4)});
 }
 
@@ -1046,6 +1049,11 @@ fn testText(arena: Allocator, source: []const u8, triple: []const u8, extra: []c
     const query: std.Target.Query = try .parse(.{ .arch_os_abi = triple });
     var target = try std.sig.system.resolveTargetQuery(io, arena, query, &diags);
     if (std.mem.find(u8, source, "wasm_simd128.h") != null) for ([_]std.Target.wasm.Feature{ .simd128, .relaxed_simd }) |f| target.cpu.features.addFeature(@backingInt(f));
+    // As processors with ARMv8 have it.
+    if (std.mem.find(u8, source, "arm_neon.h") != null and target.cpu.arch.isArm()) {
+        for ([_]std.Target.arm.Feature{ .neon, .v8, .fp_armv8 }) |f| target.cpu.features.addFeature(@backingInt(f));
+        target.cpu.features.populateDependencies(target.cpu.arch.allFeaturesList());
+    }
     var j: Job = .{
         .gpa = std.testing.allocator,
         .arena = arena,
@@ -1140,6 +1148,20 @@ test "C++ with arm_neon.h and arm_fp16.h: every function, and programs" {
             _ = try testText(arena.allocator(), made.source, triple, &.{ "-isystem", "lib/include", level });
         }
         _ = try testText(arena.allocator(), recipes_test.program, triple, &.{ "-isystem", "lib/include", level });
+    };
+}
+
+test "C++ with arm_neon.h on 32-bit ARM: every function, and programs" {
+    const recipes_test = @import("recipes_test.sig");
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const text = try Io.Dir.cwd().readFileAlloc(std.testing.io, "lib/include/arm_neon.h", arena.allocator(), .unlimited);
+    const made = try recipes_test.calls32(arena.allocator(), text, true);
+    const program = try std.mem.concat(arena.allocator(), u8, &.{ "#define _Static_assert static_assert\n#define _Alignof alignof\n", recipes_test.program32 });
+    for ([_][]const u8{ "arm-linux-gnueabihf", "thumb-linux-musleabihf", "arm-linux-musleabi" }) |triple| for ([_][]const u8{ "-O0", "-O2" }) |level| {
+        for ([_][]const u8{ made.source, program }) |source| _ = try testText(arena.allocator(), source, triple, &.{ "-isystem", "lib/include", level });
+        const parts = try testText(arena.allocator(), program, triple, &.{ "-isystem", "lib/include", "-S", level });
+        try expectParts(parts, &.{"operators17__simd128_int32_t"});
     };
 }
 

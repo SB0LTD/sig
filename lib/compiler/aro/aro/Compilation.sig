@@ -1083,6 +1083,15 @@ fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
                 try w.print("#define __ARM_FEATURE_LDREX 0x{x}\n", .{@as(u4, @bitCast(ldrex))});
             }
 
+            if (target.cpu.hasAll(.arm, &.{ .neon, .fp64, .d32, .v7 })) {
+                try define(w, "__ARM_NEON");
+                try define(w, "__ARM_NEON__");
+                const fma = target.cpu.hasAny(.arm, &.{ .vfp4d16sp, .fp_armv8d16sp });
+                // Bits: 2 halves, 4 `float`.
+                try w.print("#define __ARM_NEON_FP {d}\n", .{@as(u32, if (fma) 6 else 4)});
+                if (fma) try define(w, "__ARM_FEATURE_FMA");
+            }
+
             if (!target.cpu.has(.arm, .no_unaligned_access)) {
                 try define(w, "__ARM_FEATURE_UNALIGNED");
             }

@@ -627,7 +627,7 @@ pub fn copy(l: *Lower, to: Ref, from: Ref, size: u64) Error!void {
 /// The type that moves a vector of 8 or 16 bytes as a whole, or each one of a record or an array of
 /// nothing else. Only what is read as it was written can stay in a register.
 pub fn vectorWord(l: *const Lower, qt: QualType) ?Ty {
-    if (l.m.arch != .aarch64 and l.m.arch != .x86_64 and !l.m.wasm.simd) return null;
+    if (l.m.arch != .aarch64 and l.m.arch != .x86_64 and !l.m.wasm.simd and !l.m.arm.neon) return null;
     switch (qt.base(l.comp).type) {
         .vector => return switch (qt.sizeofOrNull(l.comp) orelse 0) {
             8 => .f64,
@@ -1777,7 +1777,7 @@ fn callManyFloats(l: *Lower, sym: u32, tgt: V, r: *const cabi.Pass, rt: cabi.Typ
         try list.append(l.arena, .{ p, Loc.gp(if (wide) 15 else 5) });
         try text.appendSlice(l.arena, if (wide) "\tblr x15\n" else "\tblx r5\n");
     }
-    const t = try l.temp(32, 16);
+    const t = try l.temp(@max(32, rt.size), 16);
     var o = o0;
     if (!wide) {
         // Another function gives r4 back; nothing else may be in it.

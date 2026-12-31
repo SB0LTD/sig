@@ -208,7 +208,7 @@ pub fn arm(cpu: *const std.Target.Cpu) Module.Arm {
         .vfp3 = cpu.hasAny(.arm, &.{ .vfp3d16sp, .vfp4d16sp, .fp_armv8d16sp }),
         .fma = cpu.hasAny(.arm, &.{ .vfp4d16sp, .fp_armv8d16sp }),
         .round = cpu.has(.arm, .fp_armv8d16sp),
-        .neon = cpu.has(.arm, .neon),
+        .neon = v7 and single and cpu.hasAll(.arm, &.{ .neon, .fp64, .d32 }),
     };
 }
 pub fn riscv(cpu: *const std.Target.Cpu) Module.RiscV {
@@ -1579,6 +1579,40 @@ test "C with arm_neon.h and arm_fp16.h: every function, and programs" {
             _ = try testCompile(&c, recipes_test.program, .c, args);
         }
     }
+}
+
+/// NEON as processors with ARMv7 have it, or with ARMv8.
+fn addNeon(target: *std.Target, v8: bool) void {
+    for ([_]std.Target.arm.Feature{ .neon, .vfp4 }) |f| target.cpu.features.addFeature(@backingInt(f));
+    if (v8) for ([_]std.Target.arm.Feature{ .v8, .fp_armv8 }) |f| target.cpu.features.addFeature(@backingInt(f));
+    target.cpu.features.populateDependencies(target.cpu.arch.allFeaturesList());
+}
+
+test "C with arm_neon.h on 32-bit ARM: every function, and programs" {
+    inline for (.{ "arm-linux-gnueabihf", "thumb-linux-musleabihf", "arm-linux-gnueabi" }) |triple| for ([_]bool{ false, true }) |v8| {
+        for ([_][]const []const u8{ &.{ "-O0", "-c" }, &.{ "-O2", "-c" } }) |args| {
+            var c: Case = try .init(triple);
+            defer c.deinit();
+            addNeon(&c.target, v8);
+            const text = try Io.Dir.cwd().readFileAlloc(testing.io, "lib/include/arm_neon.h", c.arena.allocator(), .unlimited);
+            const made = try recipes_test.calls32(c.arena.allocator(), text, v8);
+            try testing.expectEqual(@as(usize, if (v8) 2163 else 2087), made.count);
+            _ = try testCompile(&c, made.source, .c, args);
+            _ = try testCompile(&c, recipes_test.program32, .c, args);
+        }
+    };
+    // Without NEON it says so.
+    var c: Case = try .init("arm-linux-gnueabi");
+    defer c.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.c", .data = "#include <arm_neon.h>\n" });
+    const in = try std.fmt.allocPrint(c.arena.allocator(), ".sig-cache/tmp/{s}/a.c", .{&tmp.sub_path});
+    var j = c.job(.c, &.{ in, "-c", "-o", "never" });
+    try testing.expectError(error.Failed, compile(&j));
+    for (j.messages.items) |m| {
+        if (std.mem.find(u8, m.text, "no NEON") != null) break;
+    } else return error.WrongMessage;
 }
 
 fn withVectors(c: *Case) void {
