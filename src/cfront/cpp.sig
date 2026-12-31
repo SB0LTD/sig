@@ -632,6 +632,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
             .omit_frame_pointer = o.omit_frame_pointer,
             .unwind_tables = c.o.unwind_tables,
             .trap_undefined = o.trap_undefined,
+            .trap_overflow = o.trap_overflow,
             .wrapv = o.wrapv,
             .strict_align = o.strict_align,
             .hidden = s.hidden,

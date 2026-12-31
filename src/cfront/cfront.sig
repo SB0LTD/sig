@@ -600,6 +600,11 @@ fn codeFlag(job: *Job, x: *Flags, arg: []const u8) Error!void {
         try x.aro.append(job.arena, "-D__WASM_EXCEPTIONS__=1");
     } else if (eql(u8, base, "wrapv") or eql(u8, base, "strict-overflow")) {
         o.wrapv = on == eql(u8, base, "wrapv");
+        // The last one of them counts.
+        if (o.wrapv) o.trap_overflow = false;
+    } else if (eql(u8, base, "trapv")) {
+        o.trap_overflow = on;
+        if (on) o.wrapv = false;
     } else if (eql(u8, base, "builtin")) {
         o.builtins = on and !x.freestanding;
     } else if (off and starts(u8, base, "builtin-")) {
@@ -1371,6 +1376,100 @@ test "inline assembly, on every processor" {
         defer c.deinit();
         try testing.expect(starts(u8, try testCompile(&c, t[1], .c, &.{ "-O2", "-c" }), "\x7fELF"));
     }
+}
+
+fn testEverywhere(source: []const u8, triples: []const []const u8, extra: []const u8) !void {
+    for (triples) |triple| for ([_][]const u8{ "-O0", "-O2" }) |level| {
+        var c: Case = try .init(triple);
+        defer c.deinit();
+        _ = testCompile(&c, source, .c, &.{ level, "-c", extra }) catch |e| {
+            std.debug.print("{s}: {s}\n", .{ triple, level });
+            return e;
+        };
+    };
+}
+const wide_elf = [_][]const u8{ "x86_64-linux-musl", "aarch64-linux-musl", "riscv64-linux-musl", "loongarch64-linux-musl", "mips64-linux-musl", "mips64el-linux-musl", "powerpc64-linux-musl", "powerpc64le-linux-musl", "s390x-linux-musl", "sparc64-linux-gnu" };
+
+test "asm goto, and conditions as outputs" {
+    try testEverywhere(
+        \\int taken(int a) { __asm__ goto ("" : : "r"(a) : "memory" : out, other); return a; out: return 1; other: return 2; }
+        \\int both(int a) { int b = 3; __asm__ goto ("" : "+r"(a), "=r"(b) : "1"(b) : : far); return a + b; far: return a - b; }
+        \\void done(int *p) { *p = 0; }
+        \\int clean(void) { { int x __attribute__((cleanup(done))) = 1; __asm__ goto ("" : : : : end); x = 2; } end: return 0; }
+    , &all_elf, "-Wall");
+    try testEverywhere(
+        \\int jump(long n) { __asm__ goto ("test %0, %0; jz %l[zero]; js %l2" : : "r"(n) : "cc" : zero, less); return 1; zero: return 0; less: return -1; }
+        \\_Bool zero(long a) { _Bool z; int s; __asm__("test %2, %2" : "=@ccz"(z), "=@ccs"(s) : "r"(a)); return z | s; }
+    , &.{ "x86_64-linux-musl", "x86-linux-musl", "x86_64-windows-gnu" }, "-Wall");
+    try testEverywhere("int f(long a) { int z; __asm__(\"cmp %1, #0\" : \"=@cceq\"(z) : \"r\"(a)); return z; }", &.{"aarch64-linux-musl"}, "-Wall");
+}
+
+test "naked functions take constants" {
+    try testEverywhere("struct s { long a, b; }; __attribute__((naked)) void f(void) { __asm__ volatile (\"movq %c0(%%rdi), %%rax\\n\\tret\" : : \"i\"(__builtin_offsetof(struct s, b)) : \"rax\"); }", &.{"x86_64-linux-musl"}, "-Wall");
+}
+
+test "16-byte atomics, and the largest and the smallest" {
+    try testEverywhere(
+        \\typedef __int128 q;
+        \\q get(q *p) { return __atomic_load_n(p, 5); }
+        \\void put(q *p, q v) { __atomic_store_n(p, v, 3); }
+        \\q more(q *p, q v) { return __atomic_fetch_add(p, v, 5) + __sync_fetch_and_or(p, v) + __atomic_nand_fetch(p, v, 5); }
+        \\_Bool swap(q *p, q *e, q v) { return __atomic_compare_exchange_n(p, e, v, 0, 5, 5) | __sync_bool_compare_and_swap(p, v, 1); }
+        \\_Atomic q shared; q step(void) { return shared++ + (shared *= 3); }
+        \\struct three { char c[3]; }; _Atomic struct three odd; struct three seen(void) { return odd; }
+    , &wide_elf, "-Wall");
+    try testEverywhere(
+        \\int most(int *p, int v) { return __atomic_fetch_max(p, v, 5) + __atomic_min_fetch(p, v, 5); }
+        \\unsigned least(unsigned *p, unsigned v) { return __atomic_fetch_min(p, v, 5); }
+    , &all_elf, "-Wall");
+}
+
+test "floats of 16 bits" {
+    try testEverywhere(
+        \\typedef _Float16 h;
+        \\h sum(h a, h b) { return a * b + a / b - 1.5f16; }
+        \\int less(h a, h b) { return a < b || a == b || !a; }
+        \\h from(long long i, unsigned u, double d) { return (h)i + (h)u + (h)d; }
+        \\long long into(h a) { return (long long)a + (unsigned)a; }
+        \\double wide(h a) { return a; }
+        \\h list[3] = { 1, -2.5f16, 65504 };
+        \\h step(h *p) { return ++*p; }
+    , &.{ "x86_64-linux-musl", "aarch64-linux-musl", "riscv64-linux-musl", "arm-linux-musleabihf" }, "-Wall");
+}
+
+test "builtins that are no functions" {
+    try testEverywhere(
+        \\typedef float f4 __attribute__((vector_size(16)));
+        \\typedef int i4 __attribute__((vector_size(16)));
+        \\typedef unsigned char b3 __attribute__((vector_size(8)));
+        \\unsigned r(unsigned a) { return __builtin_bitreverse32(a) + __builtin_bitreverse8(a) + __builtin_bitreverse16(a) + (unsigned)__builtin_bitreverse64(a); }
+        \\f4 v(f4 a, f4 b) { return __builtin_elementwise_max(__builtin_elementwise_sqrt(a), __builtin_elementwise_abs(b)); }
+        \\i4 s(i4 a, i4 b) { return __builtin_elementwise_add_sat(a, b) - __builtin_elementwise_min(a, b); }
+        \\int t(i4 a) { return __builtin_reduce_add(a) + __builtin_reduce_max(a) + __builtin_reduce_xor(a); }
+        \\b3 u(b3 a) { return ~a; }
+        \\double p(double a, int n) { return __builtin_powi(a, n); }
+        \\int k(double a, float b) { return __builtin_isfpclass(a, 0x207) + __builtin_isfpclass(b, 0x264) + __builtin_issignaling(a); }
+        \\int m(void) { return __builtin_flt_rounds(); }
+        \\_Bool o(long long a, unsigned b, short *q) { return __builtin_mul_overflow(a, b, q); }
+        \\_Complex int c(_Complex int a, _Complex int b) { return a / b; }
+        \\int far(void) { _Alignas(4096) char page[4096]; page[1] = 2; char *volatile q = page; return ((unsigned long)q & 4095) + q[1]; }
+    , &all_elf, "-Wall");
+    try testEverywhere(
+        \\typedef __int128 q;
+        \\_Bool a(q x, q y, q *r) { return __builtin_mul_overflow(x, y, r); }
+        \\_Bool b(q x, unsigned long y, unsigned __int128 *r) { return __builtin_sub_overflow(x, y, r) | __builtin_mul_overflow(x, y, (long *)r); }
+        \\int n(unsigned __int128 x) { return __builtin_popcountg(x) + __builtin_clzg(x, 128) + __builtin_ctzg(x, 128); }
+        \\int w(q x) { switch (x) { case 1: return 5; case -7 ... -3: return 6; case (q)1 << 100: return 7; default: return 0; } }
+    , &wide_elf, "-Wall");
+    try testEverywhere(
+        \\void *buf[5]; int j(void) { if (__builtin_setjmp(buf)) return 1; __builtin_longjmp(buf, 1); }
+        \\unsigned long c(void) { return __builtin_readcyclecounter() + (unsigned long)__builtin_thread_pointer(); }
+    , &.{ "x86_64-linux-musl", "aarch64-linux-musl", "x86-linux-musl" }, "-fno-pic");
+    try testEverywhere("int c(void) { __builtin_cpu_init(); return __builtin_cpu_supports(\"avx2\") + __builtin_cpu_is(\"amd\"); }", &.{ "x86_64-linux-musl", "x86-linux-musl" }, "-Wall");
+}
+
+test "what overflows stops the program with -ftrapv" {
+    try testEverywhere("int f(int a, int b) { return a * b + a - -b; } long g(long a) { return ++a; }", &all_elf, "-ftrapv");
 }
 
 test "what stands in the way of a target" {
