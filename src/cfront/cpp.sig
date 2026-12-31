@@ -1065,7 +1065,8 @@ const Lines = struct {
     fn find(x: *Lines, loc: u32) error{OutOfMemory}!?At {
         const f = x.pp.fileAt(loc) orelse return null;
         const at: usize = loc - f.base;
-        const name = x.pp.symbols.text(f.name);
+        const lines = x.pp.linesAt(f, x.pp.realLoc(loc));
+        const name = x.pp.symbols.text(lines.name);
         if (at > f.src.len or eql(u8, name, "<built-in>")) return null;
         const e = try x.starts.getOrPut(x.arena, @intFromPtr(f.src.ptr));
         if (!e.found_existing) {
@@ -1081,9 +1082,9 @@ const Lines = struct {
             const mid = lo + (hi - lo) / 2;
             if (e.value_ptr.*[mid] <= at) lo = mid + 1 else hi = mid;
         }
-        const line = @as(i64, @intCast(lo)) + f.line_delta;
+        const line = @as(i64, @intCast(lo)) + lines.delta;
         if (line <= 0) return null;
-        const n = try x.known.getOrPut(x.arena, f.name);
+        const n = try x.known.getOrPut(x.arena, lines.name);
         if (!n.found_existing) {
             n.value_ptr.* = @intCast(x.paths.items.len);
             try x.paths.append(x.arena, try x.arena.dupe(u8, name));
@@ -1119,7 +1120,7 @@ const Lines = struct {
         const f = x.pp.fileAt(loc) orelse return .{};
         const here: usize = loc - f.base;
         const start = if (std.mem.findScalarLast(u8, f.src[0..here], '\n')) |i| i + 1 else 0;
-        return .{ .path = x.pp.symbols.text(f.name), .line = at.line, .column = @intCast(here - start + 1) };
+        return .{ .path = x.pp.symbols.text(x.pp.linesAt(f, x.pp.realLoc(loc)).name), .line = at.line, .column = @intCast(here - start + 1) };
     }
 };
 
