@@ -99,12 +99,12 @@ fn keep(m: *Module, g: *Module.Global) Error!?*const Kept {
     var insts: u32 = @max(400, @min(n, 1 << 14) * 8);
     if (n < 6000 and !g.naked and !g.interrupt and !g.returns_twice) while (insts <= 1 << 18) : (insts *= 2) {
         const first = m.syms.items.len;
-        const k = build(m, g, insts) catch |e| switch (e) {
+        const k = (build(m, g, insts) catch |e| switch (e) {
             error.NoSpace => continue,
             // It is told again when the function is compiled by itself.
             error.Unsupported => break,
             else => |x| return x,
-        } orelse break;
+        }) orelse break;
         // Their text has to last as long as the module.
         for (m.syms.items[first..]) |*s| {
             if (s.kind == .blob) s.keep = true;

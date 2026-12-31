@@ -173,6 +173,9 @@ pub const Sym = struct {
     kind: Kind,
     /// The name as the assembler wants it, or the instructions of a blob, one a line.
     text: []const u8,
+    /// Of a blob: other functions use it too.
+    keep: bool = false,
+
     const Kind = enum {
         /// Its address is a fixed distance away.
         direct,
@@ -181,8 +184,6 @@ pub const Sym = struct {
         /// Instructions to put where a call would be.
         blob,
     };
-    /// Of a blob: other functions use it too.
-    keep: bool = false,
 };
 
 pub const Global = struct {

@@ -10839,6 +10839,7 @@ fn loadObject(
     fr: *Io.File.Reader,
     fl: MappedFile.Node.FileLocation,
 ) LoadParseInputError!void {
+    @setEvalBranchQuota(4000);
     const trace = tracy.trace(@src());
     defer trace.end();
     trace.addTextFmt("{f}{f}", .{ path.fmtEscapeString(), fmtMemberString(member) });
@@ -16834,7 +16835,6 @@ fn failScript(elf: *Elf, failure: ScriptLayout.Failure) error{AlreadyReported} {
 fn runScript(elf: *Elf, arena: std.mem.Allocator) Error!?ScriptImage {
     const script = if (elf.opts.script) |*script| script else return null;
     const comp = elf.base.comp;
-    const gpa = comp.gpa;
     const diags = &comp.link_diags;
     const by_script = elf.opts.placesSections();
 
