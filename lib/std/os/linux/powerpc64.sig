@@ -239,7 +239,7 @@ pub fn clone() callconv(.naked) u64 {
         \\ ld    12,  8(1)
     );
     // ELFv1: the address is that of a description, with the code, its ToC and a word for other languages.
-    if (builtin.target.cCallingConvention().? != .powerpc64_elf_v2) asm volatile (
+    if (comptime builtin.target.cCallingConvention().? != .powerpc64_elf_v2) asm volatile (
         \\ ld     0,  0(12)
         \\ ld    11, 16(12)
         \\ ld     2,  8(12)

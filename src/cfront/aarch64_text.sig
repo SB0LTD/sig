@@ -332,6 +332,7 @@ pub fn write(l: *Function, s: *ir.Scratch) Error!void {
         },
         .key_b = m.o.branches.key_b,
     };
+    if (conf.dynamic) try opt.overalign.run(f, 16);
     try arm64.select(f, s);
     var r = try opt.regalloc.For(arm64.Target).run(f, s, conf);
     r.used_gp |= l.touched_gp & conf.saved_gp;
