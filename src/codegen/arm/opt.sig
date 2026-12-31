@@ -425,18 +425,9 @@ pub const Abi = struct {
                 return r;
             }
             if (floats(b, ty)) |f| {
-                if (f.n <= 2) {
-                    for (0..f.n) |i| {
-                        if (f.bits == 32) try r.pieces.add(sreg(i), 4 * i, .f32) else try r.pieces.add(dreg(i), 8 * i, .f64);
-                    }
-                    return r;
+                for (0..f.n) |i| {
+                    if (f.bits == 32) try r.pieces.add(sreg(i), 4 * i, .f32) else try r.pieces.add(dreg(i), 8 * i, .f64);
                 }
-                // Calls have two results: here two registers of twice the size.
-                if (f.bits == 64) return no("a C function that gives back three or four f64");
-                // The first of two f32 is the lower half of the register, which is not where memory starts.
-                if (b.f.big) return no("a C function that gives back three or four f32, in big-endian memory");
-                try r.pieces.add(dreg(0), 0, .f64);
-                if (f.n == 4) try r.pieces.add(dreg(1), 8, .f64) else try r.pieces.add(sreg(2), 8, .f32);
                 return r;
             }
         }

@@ -109,6 +109,7 @@ fn describe(b: *Build, abi: cabi.Abi, ty: Type, back: bool, leaf: *[1]cabi.Leaf)
         .result = back,
         .registers = registers,
         .bits = bits,
+        .big = b.f.big,
     }, leaf) catch return no("a vector of this size in a function of the C convention");
 }
 /// How `t` lies next to each other, as `Pieces` says it.
@@ -217,7 +218,8 @@ fn add(b: *Build, r: *Passed, abi: cabi.Abi, t: cabi.Type, p: *const cabi.Pass, 
                 try r.pieces.add(x.loc, off, if (full) wide else if (x.size < 4) .i32 else Ty.int(@intCast(x.size)));
             },
             .stack => {
-                const at = loc.n + if (b.f.big) cabi.State.inset(abi, t) else 0;
+                // z/Architecture: a number fills its 8 bytes there.
+                const at = loc.n + if (b.f.big and abi != .s390x) cabi.State.inset(abi, t) else 0;
                 var o: u32 = 0;
                 while (o < x.size) {
                     const n = @min(word, std.math.floorPowerOfTwo(u32, x.size - o));

@@ -17048,7 +17048,9 @@ pub const CallAbiIterator = struct {
                 const size = ty.abiSize(zcu);
                 // Each bit has a place of its own, or a wider lane.
                 if (ty.childType(zcu).zigTypeTag(zcu) == .bool) return size <= 16 and (back or size > 4);
-                return back and size < 8;
+                if (back) return size < 8;
+                // C has them as the first of four bytes, not of eight.
+                return size < 4 and zcu.getTarget().cpu.arch.endian() == .big;
             },
             else => return false,
         }

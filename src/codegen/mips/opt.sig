@@ -343,7 +343,7 @@ pub const Abi = struct {
             try r.pieces.add(if (x.float) ir.Loc.sse(0) else ir.Loc.gp(v0), 0, t);
             return r;
         }
-        if (aggregate and x.float and ty.zigTypeTag(zcu) == .@"struct") {
+        if (aggregate and x.float and ty.zigTypeTag(zcu) == .@"struct" and ty.containerLayout(zcu) != .@"bitpack") {
             // One or two fields, floats both.
             var n: usize = 0;
             const all = for (0..ty.structFieldCount(zcu)) |i| {
@@ -440,6 +440,7 @@ pub const Abi = struct {
     /// Whether an f64 is a field `off` bytes into the struct.
     fn isDouble(b: *front.Build, ty: Type, off: u32) bool {
         const zcu = b.cg.pt.zcu;
+        if (ty.containerLayout(zcu) == .@"bitpack") return false;
         for (0..ty.structFieldCount(zcu)) |i| {
             if (ty.structFieldIsComptime(i, zcu)) continue;
             const f = ty.fieldType(i, zcu);
