@@ -1,0 +1,31 @@
+# Upstream files that Sig deleted on purpose. integrate.py keeps them deleted:
+# a change to one, or a new file at such a path, is left out of the sync.
+#
+# One path a line, in Sig's names (x.sig, lib/std/sig/). "dir/" is everything
+# below a directory, "*" is any text. A path that is in the tree again is merged
+# like every other file.
+
+# LLVM, Clang and LLD are not part of Sig.
+src/codegen/llvm.sig
+src/codegen/llvm/
+src/zig_llvm*
+src/zig_clang_*
+src/link/Lld.sig
+lib/std/sig/llvm.sig
+lib/std/sig/llvm/
+test/llvm/
+test/standalone/emit_llvm_no_bin/
+
+# The build with CMake, which only LLVM needed.
+CMakeLists.txt
+cmake/
+stage1/config.zig.in
+stage1/config.h.in
+
+# Upstream's own CI: it builds with CMake and LLVM on upstream's machines.
+.forgejo/workflows/
+ci/*-*-debug.sh
+ci/*-*-release.sh
+ci/*-*-debug-llvm.sh
+ci/*-*-debug.ps1
+ci/*-*-release.ps1

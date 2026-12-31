@@ -34,9 +34,7 @@ if git grep -En '(^|[[:space:]])zig(\.exe)?[[:space:]]' -- \
   .github/workflows/compilers.yml \
   ci/build-compiler.sh \
   ci/package-release.sh \
-  ci/verify-release.sh \
-  .github/workflows/build-bootstrap.yaml \
-  ci/build-self-hosted-release.sh; then
+  ci/verify-release.sh; then
   echo 'release orchestration invokes upstream Zig' >&2
   exit 1
 fi
