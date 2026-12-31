@@ -59,8 +59,15 @@ private:
 #endif
 };
 
+// The most useful alignment of a 68020 is 2, less than a heap_node has bytes.
+#if defined(__m68k__)
+#  define _LIBCXXABI_HEAP_ALIGNED __attribute__((aligned(4)))
+#else
+#  define _LIBCXXABI_HEAP_ALIGNED __attribute__((aligned))
+#endif
+
 static const size_t HEAP_SIZE = 512;
-char heap[HEAP_SIZE] __attribute__((aligned));
+char heap[HEAP_SIZE] _LIBCXXABI_HEAP_ALIGNED;
 
 typedef unsigned short heap_offset;
 typedef unsigned short heap_size;
@@ -77,7 +84,7 @@ struct heap_node {
 // as RequiredAligned. Note that RequiredAlignment can be greater than
 // alignof(std::max_align_t) on 64 bit systems compiling 32 bit code.
 struct FallbackMaxAlignType {
-} __attribute__((aligned));
+} _LIBCXXABI_HEAP_ALIGNED;
 const size_t RequiredAlignment = alignof(FallbackMaxAlignType);
 
 static_assert(alignof(FallbackMaxAlignType) % sizeof(heap_node) == 0,

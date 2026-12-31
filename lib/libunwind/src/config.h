@@ -126,7 +126,8 @@
 #if defined(__i386__) || defined(__x86_64__) || defined(__powerpc__) ||        \
     (!defined(__APPLE__) && defined(__arm__)) || defined(__aarch64__) ||       \
     defined(__mips__) || defined(__riscv) || defined(__hexagon__) ||           \
-    defined(__sparc__) || defined(__s390x__) || defined(__loongarch__)
+    defined(__sparc__) || defined(__s390x__) || defined(__loongarch__) ||      \
+    defined(__m68k__)
 #if !defined(_LIBUNWIND_BUILD_SJLJ_APIS)
 #define _LIBUNWIND_BUILD_ZERO_COST_APIS
 #endif
@@ -251,6 +252,13 @@ struct check_fit {
     (blk_count<_Type>::count COMP_OP blk_count<_Mem>::count);
 };
 #undef COMP_OP
+
+// What a float register is saved as: 'fmovem' of the 68881 stores all 96 bits.
+#if defined(_LIBUNWIND_TARGET_M68K)
+typedef long double saved_float_t;
+#else
+typedef double saved_float_t;
+#endif
 #endif // __cplusplus
 
 #endif // LIBUNWIND_CONFIG_H

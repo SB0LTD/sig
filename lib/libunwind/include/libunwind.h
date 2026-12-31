@@ -1338,6 +1338,18 @@ enum {
   // 68-83 Vector Registers %v16-%v31
 };
 
+// 68020 with a 68881.
+enum {
+  UNW_M68K_D0  = 0,
+  UNW_M68K_D7  = 7,
+  UNW_M68K_A0  = 8,
+  UNW_M68K_A6  = 14,
+  UNW_M68K_SP  = 15,
+  UNW_M68K_FP0 = 16,
+  UNW_M68K_FP7 = 23,
+  UNW_M68K_PC  = 24,
+};
+
 // LoongArch registers.
 enum {
   UNW_LOONGARCH_R0 = 0,
