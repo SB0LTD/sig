@@ -121,7 +121,17 @@ const Setup = struct {
 fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
     const arena = job.arena;
     var s: Setup = .{};
+    switch (job.language) {
+        .objc => s.o = .{ .c = true, .objc = true, .standard = 17, .rtti = false },
+        .objcpp => s.o.objc = true,
+        // One with blocks, which Aro does not have.
+        .c => s.o = .{ .c = true, .standard = 17, .exceptions = false, .rtti = false },
+        else => {},
+    }
+    // Apple's system library has what blocks need.
+    s.o.blocks = job.target.os.tag.isDarwin() and s.o.objc;
     var own_headers = true;
+    var frameworks: std.ArrayList(cxx.pp.Dir) = .empty;
     var system: std.ArrayList(cxx.pp.Dir) = .empty;
     var after: std.ArrayList(cxx.pp.Dir) = .empty;
     if (x.freestanding) try s.text.appendSlice(arena, "#undef __STDC_HOSTED__\n#define __STDC_HOSTED__ 0\n");
@@ -147,9 +157,14 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
             try s.text.print(arena, "#include \"{s}\"\n", .{file});
         } else if (cfront.anyStart(arg, &.{ "-imacros", "-iprefix", "-iwithprefix" })) {
             return job.fail("'{s}' is not supported for C++ without Clang", .{arg});
-        } else if (cfront.anyStart(arg, &.{ "-iframework", "-isysroot", "-F" })) {
-            // Frameworks are not looked for: a header from one is not found, and that is an error.
-            if (eql(u8, arg, "-iframework") or eql(u8, arg, "-isysroot") or eql(u8, arg, "-F")) i += 1;
+        } else if (value(args, &i, "-iframeworkwithsysroot")) |dir| {
+            return job.fail("'-iframeworkwithsysroot {s}' is not supported without Clang", .{dir});
+        } else if (value(args, &i, "-iframework")) |dir| {
+            try frameworks.append(arena, .{ .path = dir, .system = true, .framework = true });
+        } else if (value(args, &i, "-isysroot")) |_| {
+            // The directories of the headers come one by one.
+        } else if (value(args, &i, "-F")) |dir| {
+            try s.dirs.append(arena, .{ .path = dir, .framework = true });
         } else if (value(args, &i, "-I")) |dir| {
             try s.dirs.append(arena, .{ .path = dir });
         } else if (value(args, &i, "-D")) |macro| {
@@ -167,7 +182,7 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
             s.dep.alone = arg[arg.len - 1] != 'D';
             s.dep.system = arg[2..].len == 0 or arg[2] != 'M';
         } else if (cut(u8, arg, "-std=")) |name| {
-            s.o.standard = standard(name) orelse return job.fail("'{s}' is not supported: C++17 is the oldest", .{arg});
+            s.o.standard = (if (s.o.c) standardOfC(name) else standard(name)) orelse return job.fail("'{s}' is not supported: {s} is the oldest", .{ arg, if (s.o.c) "C99" else "C++17" });
         } else if (eql(u8, arg, "-nostdinc")) {
             own_headers = false;
         } else if (cut(u8, arg, "-fno-")) |name| {
@@ -175,6 +190,10 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
         } else if (cut(u8, arg, "-f")) |name| {
             if (cut(u8, name, "visibility=")) |v| {
                 s.hidden = !eql(u8, v, "default");
+            } else if (s.o.objc and cfront.anyStart(name, &.{ "gnu-runtime", "gnustep", "objc-runtime=", "objc-gc" }) and !starts(u8, name, "objc-runtime=macosx")) {
+                return job.fail("'{s}' is not supported: Objective-C has only Apple's runtime here", .{arg});
+            } else if (s.o.objc and (eql(u8, name, "objc-arc") or eql(u8, name, "objc-weak"))) {
+                return job.fail("'{s}' is not supported without Clang yet: objects are counted by the program (-fno-objc-arc)", .{arg});
             } else try switch_(&s, name, true);
         } else if (starts(u8, arg, "-g")) {
             const how = arg[2..];
@@ -191,6 +210,7 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
         } else if (starts(u8, arg, "-dM") or starts(u8, arg, "-dD") or starts(u8, arg, "-dN")) return job.fail("'{s}' is not supported for C++ without Clang", .{arg});
     }
     try s.dirs.appendSlice(arena, system.items);
+    try s.dirs.appendSlice(arena, frameworks.items);
     try s.dirs.appendSlice(arena, after.items);
     // One module at one address.
     if (x.cpu.arch.isWasm()) {
@@ -214,6 +234,10 @@ fn value(args: []const []const u8, i: *usize, name: []const u8) ?[]const u8 {
 fn switch_(s: *Setup, name: []const u8, on: bool) Error!void {
     if (eql(u8, name, "exceptions") or eql(u8, name, "cxx-exceptions")) {
         s.o.exceptions = on;
+    } else if (eql(u8, name, "objc-exceptions")) {
+        if (s.o.objc) s.o.exceptions = on;
+    } else if (eql(u8, name, "blocks")) {
+        s.o.blocks = on;
     } else if (eql(u8, name, "rtti")) {
         s.o.rtti = on;
     } else if (eql(u8, name, "PIC") or eql(u8, name, "pic")) {
@@ -231,6 +255,13 @@ fn standard(name: []const u8) ?u8 {
     const year = cut(u8, name, "c++") orelse cut(u8, name, "gnu++") orelse return null;
     const Year = struct { []const u8, u8 };
     for ([_]Year{ .{ "17", 17 }, .{ "1z", 17 }, .{ "20", 20 }, .{ "2a", 20 }, .{ "23", 23 }, .{ "2b", 23 }, .{ "26", 26 }, .{ "2c", 26 } }) |y| if (eql(u8, year, y[0])) return y[1];
+    return null;
+}
+/// C99 is read as C11, which has all of it.
+fn standardOfC(name: []const u8) ?u8 {
+    const year = cut(u8, name, "gnu") orelse cut(u8, name, "c") orelse return null;
+    const Year = struct { []const u8, u8 };
+    for ([_]Year{ .{ "99", 11 }, .{ "9x", 11 }, .{ "11", 11 }, .{ "1x", 11 }, .{ "17", 17 }, .{ "18", 17 }, .{ "23", 23 }, .{ "2x", 23 } }) |y| if (eql(u8, year, y[0])) return y[1];
     return null;
 }
 /// The macros that say what the processor and the system have besides the basics.
@@ -413,7 +444,11 @@ const Files = struct {
 
 fn whole(job: *Job, x: *cfront.Flags) Error!void {
     const source = x.source orelse return job.fail("no input file", .{});
-    const target = targetOf(job.target) orelse return job.fail("C++ for this target needs Clang", .{});
+    const target = targetOf(job.target) orelse return job.fail("{s} for this target needs Clang", .{switch (job.language) {
+        .objc, .objcpp => "Objective-C",
+        .c => "C with blocks",
+        else => "C++",
+    }});
     var arena: std.heap.ArenaAllocator = .init(job.gpa);
     defer arena.deinit();
     var s = try setup(job, x);
@@ -1034,6 +1069,9 @@ test "more room for everything" {
 
 /// What `source` becomes with these options, as text; the messages when it cannot.
 fn testText(arena: Allocator, source: []const u8, triple: []const u8, extra: []const []const u8) ![]const u8 {
+    return testTextAs(arena, .cpp, source, triple, extra);
+}
+fn testTextAs(arena: Allocator, language: cfront.Language, source: []const u8, triple: []const u8, extra: []const []const u8) ![]const u8 {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1052,7 +1090,7 @@ fn testText(arena: Allocator, source: []const u8, triple: []const u8, extra: []c
         .environ_map = &env,
         .target = &target,
         .lib_dir = "lib",
-        .language = .cpp,
+        .language = language,
         .args = try std.mem.concat(arena, []const u8, &.{ &.{ try std.fmt.allocPrint(arena, "{s}/a.cpp", .{dir}), "-nostdinc", "-MD", "-MF", try std.fmt.allocPrint(arena, "{s}/a.d", .{dir}), "-o", try std.fmt.allocPrint(arena, "{s}/out", .{dir}) }, extra }),
     };
     cfront.compile(&j) catch |e| {
@@ -1075,6 +1113,40 @@ const test_source =
 /// The other processors of C++.
 const others = [_][]const u8{ "x86-linux-musl", "arm-linux-gnueabihf", "arm-linux-musleabi", "thumb-linux-musleabihf", "riscv64-linux-musl", "riscv32-linux-musl", "loongarch64-linux-musl" } ++ linked;
 const linked = [_][]const u8{ "mipsel-linux-musl", "mips64el-linux-musl", "powerpc64le-linux-musl", "mips-linux-musl", "mips64-linux-musl", "powerpc-linux-musl", "powerpc64-linux-musl", "s390x-linux-musl", "sparc64-linux-gnu", "sparc-linux-gnu" };
+
+test "Objective-C and blocks as text" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const source =
+        \\#include "head er.h"
+        \\__attribute__((objc_root_class)) @interface Counter { Class isa; int n; }
+        \\- (int)next;
+        \\@end
+        \\@implementation Counter
+        \\- (int)next { n += TWO; return n; }
+        \\@end
+        \\int run(Counter *c) { return [c next]; }
+        \\
+    ;
+    for ([_][]const u8{ "x86_64-macos", "aarch64-macos" }) |triple| for ([_]cfront.Language{ .objc, .objcpp }) |language| {
+        const text = try testTextAs(arena.allocator(), language, source, triple, &.{ "-S", "-O2" });
+        for ([_][]const u8{
+            "_objc_msgSend",
+            "_OBJC_CLASS_$_Counter",
+            "__DATA,__objc_classlist,regular,no_dead_strip",
+            "__DATA,__objc_imageinfo,regular,no_dead_strip",
+            if (language == .objc) "\n_run:" else "\n__Z3runP7Counter:",
+        }) |part| std.testing.expect(std.mem.find(u8, text, part) != null) catch |e| {
+            std.debug.print("{s}, {t}: no '{s}'\n", .{ triple, language, part });
+            return e;
+        };
+        // The assembler takes it.
+        _ = try testTextAs(arena.allocator(), language, source, triple, &.{"-c"});
+    };
+    const block = "int call(int (^f)(int)); int run(int n) { return call(^(int x) { return x + n; }); }";
+    const text = try testTextAs(arena.allocator(), .c, block, "x86_64-macos", &.{ "-S", "-fblocks", "-std=gnu99" });
+    try std.testing.expect(std.mem.find(u8, text, "__NSConcreteStackBlock") != null);
+}
 
 test "C++ as text" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);

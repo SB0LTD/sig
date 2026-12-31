@@ -20,7 +20,7 @@ const eql = std.mem.eql;
 const starts = std.mem.startsWith;
 const cut = std.mem.cutPrefix;
 
-pub const Language = enum { c, cpp, assembly, assembly_with_cpp };
+pub const Language = enum { c, cpp, objc, objcpp, assembly, assembly_with_cpp };
 
 pub const Message = struct {
     kind: enum { note, warning, @"error" },
@@ -366,7 +366,8 @@ pub fn compile(job: *Job) Error!void {
     if (x.cpu.arch.isWasm()) x.o.unwind_tables = false;
     if (x.version) return writeOut(job, null, "Sig C compiler (Aro " ++ aro.version_str ++ ")\n");
     if (missing(job.target)) |what| return job.fail("C for this target needs Clang: {s}", .{what});
-    if (job.language == .cpp) {
+    // Aro reads no blocks, and no Objective-C.
+    if (job.language == .cpp or job.language == .objc or job.language == .objcpp or (job.language == .c and hasBlocks(job.args))) {
         return @import("cpp.sig").compile(job, &x);
     }
     const source = x.source orelse return job.fail("no input file", .{});
@@ -383,6 +384,15 @@ pub fn compile(job: *Job) Error!void {
 }
 
 // The command line.
+
+fn hasBlocks(args: []const []const u8) bool {
+    var on = false;
+    for (args) |arg| {
+        if (eql(u8, arg, "-fblocks")) on = true;
+        if (eql(u8, arg, "-fno-blocks")) on = false;
+    }
+    return on;
+}
 
 /// Options with another argument that say nothing about the code.
 pub const two_words = [_][]const u8{ "--param", "-Xpreprocessor", "-Xassembler", "-Xlinker", "-mllvm", "--serialize-diagnostics", "-arch", "-z", "-T", "-u" };
