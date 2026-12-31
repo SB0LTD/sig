@@ -11,6 +11,8 @@ const Archives = @import("Elf2/Archives.sig");
 const Libraries = @import("Elf2/Libraries.sig");
 const gnu_hash = @import("Elf2/gnu_hash.sig");
 const Options = @import("Elf2/Options.sig");
+const ScriptLayout = @import("Elf2/ScriptLayout.sig");
+const image = @import("Elf2/image.sig");
 const rewrite = @import("Elf2/rewrite.sig");
 const unwind = @import("Elf2/unwind.sig");
 const finish = @import("Elf/finish.sig");
@@ -206,6 +208,14 @@ inputs: std.ArrayList(Input),
 input_pending_index: u32,
 input_sections: std.ArrayList(Input.Section),
 input_section_pending_index: u32,
+/// The symbols that a linker script or `--defsym` defines.
+script_symbols: std.array_hash_map.String(Symbol.Global.Index),
+/// The addresses that a linker script chose. What is in one of these nodes moves with it.
+placed: std.array_hash_map.Auto(MappedFile.Node.Index, u64),
+/// The same for `.bss`, which has no node.
+placed_bss: ?u64,
+/// MIPS: `_gp`, if a linker script defines it.
+mips_gp: ?u64,
 /// The names of `input_sections`, with a zero after each.
 input_section_names: std.ArrayList(u8),
 /// For `--emit-relocs`: how the inputs call the types of `relocs`, or `Reloc.no_raw_type`.
@@ -3047,7 +3057,7 @@ const Reloc = struct {
                 }
                 if (s.toMips()) |kind| {
                     const a = reloc_addend.unsigned;
-                    const gp = elf.shndx.got.vaddr(elf) +% link.mips.gp_offset;
+                    const gp = elf.mips_gp orelse elf.shndx.got.vaddr(elf) +% link.mips.gp_offset;
                     const address: u64 = switch (kind.base()) {
                         .call => if (reloc_target.pltEntry(elf)) |x| x.targetAddr(elf) else reloc_target.value(elf),
                         .address, .from_gp, .to_gp, .tprel, .dtprel => reloc_target.value(elf),
@@ -7176,6 +7186,10 @@ fn create(
         .input_pending_index = 0,
         .input_sections = .empty,
         .input_section_names = .empty,
+        .script_symbols = .empty,
+        .placed = .empty,
+        .placed_bss = null,
+        .mips_gp = null,
         .raw_reloc_types = .empty,
         .section_symbols = .empty,
         .symbol_numbers = &.{},
@@ -7279,6 +7293,8 @@ pub fn deinit(elf: *Elf) void {
     elf.inputs.deinit(gpa);
     elf.input_sections.deinit(gpa);
     elf.input_section_names.deinit(gpa);
+    elf.script_symbols.deinit(gpa);
+    elf.placed.deinit(gpa);
     elf.raw_reloc_types.deinit(gpa);
     elf.section_symbols.deinit(gpa);
     gpa.free(elf.symbol_numbers);
@@ -9004,6 +9020,9 @@ fn initHeaders(
     }
 
     // If we have an entry point symbol, create the undefined reference now.
+    if (elf.opts.script) |script| if (script.entry) |name| {
+        if (elf.options.entry == .default) elf.options.entry = .{ .named = name };
+    };
     elf.entry_gsi = entry: switch (elf.options.entry) {
         .default => switch (comp.config.output_mode) {
             .Exe => continue :entry .enabled,
@@ -9207,6 +9226,7 @@ fn computeNodeVAddr(elf: *const Elf, ni: MappedFile.Node.Index) u64 {
     var parent_ni = ni;
     var section_offset: u64 = 0;
     while (true) {
+        if (elf.placed.count() != 0) if (elf.placed.get(parent_ni)) |address| return address + section_offset;
         const offset, _ = parent_ni.location(&elf.mf).resolve(&elf.mf);
         parent_ni = parent_ni.parent(&elf.mf).unwrap().?;
         section_offset += offset;
@@ -10926,11 +10946,18 @@ fn loadObject(
 
                     // Only `.bss` and `.tbss` take no space in the file: others can be anywhere, for
                     // example between constants (`.openbsd.mutable`).
-                    const is_zero = section.shdr.type == .NOBITS and elf.ehdrType() != .REL and !isBssName(name);
+                    const by_script = elf.opts.placesSections();
+                    const is_zero = section.shdr.type == .NOBITS and elf.ehdrType() != .REL and (by_script or !isBssName(name)) and !section.shdr.flags.shf.TLS;
                     if (is_zero) section.shdr.type = .PROGBITS;
+                    // A script selects sections by their names, so they stay apart.
+                    if (by_script and section.shdr.flags.shf.ALLOC) {
+                        section.shdr.flags.shf.MERGE = false;
+                        section.shdr.flags.shf.STRINGS = false;
+                        section.shdr.entsize = 0;
+                    }
 
                     const shndx = elf.mapInputSection(.{
-                        .name = name,
+                        .name = if (is_zero and isBssName(name)) ".zero" else name,
                         .flags = section.shdr.flags.shf,
                         .entsize = section.shdr.entsize,
                         .type = section.shdr.type,
@@ -11183,7 +11210,8 @@ fn loadObject(
                                 .first_reloc = .none,
                                 .name = try elf.addInputSectionName(name),
                                 .flags = .{
-                                    .keep = Input.Section.isKept(name, section.shdr.flags.shf),
+                                    .keep = Input.Section.isKept(name, section.shdr.flags.shf) or
+                                        elf.opts.keeps(scriptFile(ii.ptr(elf)), name),
                                     .zero = is_zero,
                                 },
                             };
@@ -15210,6 +15238,8 @@ fn defineLinkerSymbols(elf: *Elf) Error!void {
     const gpa = elf.base.comp.gpa;
     for (LinkerSymbol.names) |entry| {
         const name, const place = entry;
+        // Such a script says what the bounds of the program are.
+        if (elf.opts.placesSections() and place != .zero) continue;
         // Some C libraries look for the end of the program.
         const for_library = elf.base.comp.config.output_mode == .Exe and elf.libraries.used.contains(name) and elf.dso_globals.find(name, null) == null;
         const gsi = elf.globalByName(.{ .name = name, .version = null }) orelse gsi: {
@@ -16052,30 +16082,44 @@ fn emittedRelocs(elf: *Elf, arena: std.mem.Allocator) Error![]const rewrite.Extr
     return extra;
 }
 /// `--compress-debug-sections` and `--emit-relocs`, after everything else is in the file.
-fn rewriteFile(elf: *Elf) Error!void {
+fn rewriteFile(elf: *Elf, build_id: ?*u64) Error!void {
     const comp = elf.base.comp;
     const gpa = comp.gpa;
     const diags = &comp.link_diags;
     const emits = elf.options.emit_relocs and elf.ehdrType() != .REL;
     if (!emits and elf.options.compress_debug_sections == .none) return;
+    if (elf.options.enable_link_snapshots) return diags.fail("--compress-debug-sections, --emit-relocs: not together with snapshots of the link", .{});
     // The members of a library are not files of their own.
     if (elf.archive != null) return diags.fail("--compress-debug-sections is not for static libraries", .{});
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
-    if (elf.options.enable_link_snapshots) return diags.fail("--compress-debug-sections, --emit-relocs: not together with snapshots of the link", .{});
-    const old = elf.mf.memory_map.memory;
-    const new = rewrite.run(gpa, comp.io, old, .{
+    try elf.replaceFile(
+        elf.mf.memory_map.memory,
+        if (emits) try elf.emittedRelocs(arena_state.allocator()) else &.{},
+        build_id,
+    );
+}
+/// Writes the file again, with `extra` and with compressed sections if they are wanted. `build_id` is
+/// an offset in the file, which can change.
+fn replaceFile(elf: *Elf, old: []const u8, extra: []const rewrite.Extra, build_id: ?*u64) Error!void {
+    const comp = elf.base.comp;
+    const gpa = comp.gpa;
+    const diags = &comp.link_diags;
+    const changes = extra.len != 0 or elf.options.compress_debug_sections != .none;
+    const changed: []u8 = if (!changes) &.{} else rewrite.run(gpa, comp.io, old, .{
         .compress = switch (elf.options.compress_debug_sections) {
             .none => null,
             .zlib => .ZLIB,
             .zstd => .ZSTD,
         },
-        .extra = if (emits) try elf.emittedRelocs(arena_state.allocator()) else &.{},
+        .extra = extra,
+        .tracked = build_id,
     }) catch |err| switch (err) {
         error.InvalidFile => return diags.fail("--compress-debug-sections, --emit-relocs: the file has another layout than expected", .{}),
         else => |e| return e,
     };
-    defer gpa.free(new);
+    defer gpa.free(changed);
+    const new = if (changes) changed else old;
     elf.mf.unmap();
     const file = elf.base.file.?;
     file.writePositionalAll(comp.io, new, 0) catch |err| return diags.fail("failed to write output file: {t}", .{err});
@@ -16187,6 +16231,626 @@ fn isDefinedByName(elf: *const Elf, name: []const u8) bool {
     return gsi.resolveAlias(elf).defined(elf);
 }
 
+/// How the patterns of a linker script see an input.
+fn scriptFile(input: *const Input) ScriptFile {
+    return if (input.member) |member|
+        .{ .archive = input.path.sub_path, .name = member }
+    else
+        .{ .name = input.path.sub_path };
+}
+const ScriptFile = @import("Elf/Script.sig").InputFile;
+
+/// Makes the symbols that a linker script or `--defsym` assigns, so that they are not missing. They
+/// get their values in `runScript`.
+fn defineScriptSymbols(elf: *Elf) Error!void {
+    const script = elf.opts.script orelse return;
+    for (script.commands) |command| switch (command) {
+        .assignment => |a| try elf.defineScriptSymbol(a.name, a.provide),
+        .assertion => {},
+        .section => |section| for (section.statements) |statement| switch (statement) {
+            .assignment => |a| try elf.defineScriptSymbol(a.name, a.provide),
+            else => {},
+        },
+    };
+    // `defineLinkerSymbols` only looks at names that something uses.
+    if (elf.opts.placesSections()) return;
+    for (elf.opts.wanted) |wanted| for (LinkerSymbol.names) |entry| {
+        const name, _ = entry;
+        if (!std.mem.eql(u8, wanted, name) or elf.globalByName(.{ .name = name, .version = null }) != null) continue;
+        _ = elf.addGlobalSymbol(.{
+            .node = .none,
+            .name = name,
+            .value = 0,
+            .size = 0,
+            .type = .NOTYPE,
+            .bind = .weak,
+            .visibility = .HIDDEN,
+            .shndx = .UNDEF,
+        }) catch |err| switch (err) {
+            else => |e| return e,
+            error.MultipleDefinitions => unreachable, // not a definition
+            error.MultipleDefaultVersions => unreachable, // not a versioned symbol
+            error.UndefinedDefaultVersion => unreachable, // not a versioned symbol
+        };
+    };
+}
+fn defineScriptSymbol(elf: *Elf, name: []const u8, provide: bool) Error!void {
+    if (std.mem.eql(u8, name, ".") or elf.script_symbols.contains(name)) return;
+    const gpa = elf.base.comp.gpa;
+    const existing = elf.globalByName(.{ .name = name, .version = null });
+    // This only helps those that need the symbol.
+    if (provide and (existing == null or existing.?.resolveAlias(elf).defined(elf))) return;
+    const gsi = existing orelse elf.addGlobalSymbol(.{
+        .node = .none,
+        .name = name,
+        .value = 0,
+        .size = 0,
+        .type = .NOTYPE,
+        .bind = .weak,
+        .visibility = .DEFAULT,
+        .shndx = .UNDEF,
+    }) catch |err| switch (err) {
+        else => |e| return e,
+        error.MultipleDefinitions => unreachable, // not a definition
+        error.MultipleDefaultVersions => unreachable, // not a versioned symbol
+        error.UndefinedDefaultVersion => unreachable, // not a versioned symbol
+    };
+    try elf.script_symbols.put(gpa, name, gsi);
+    elf.setGlobalSymbolBind(gsi, .strong);
+    try elf.setGlobalSymbolValue(gsi, .{
+        .node = .none,
+        .value = 0,
+        .size = 0,
+        .type = .NOTYPE,
+        .shndx = .ABS,
+        .is_common = false,
+    });
+    try elf.updateGlobalDynamic(gsi, true);
+}
+
+/// What a linker script made of the program.
+const ScriptImage = struct {
+    layout: ScriptLayout,
+    /// The contents of the pieces of `layout`. `.none` is `.bss`.
+    nodes: []const MappedFile.Node.Index.Optional,
+    /// Which piece a node or a section is.
+    by_node: std.array_hash_map.Auto(MappedFile.Node.Index, u32),
+    bss: ?u32,
+
+    /// The piece that the node is in.
+    fn pieceOf(result: *const ScriptImage, elf: *const Elf, ni: MappedFile.Node.Index) ?u32 {
+        var it = ni;
+        while (true) {
+            if (result.by_node.get(it)) |i| return i;
+            switch (elf.getNode(it)) {
+                .elf, .segment, .well_known_section, .custom_section => return null,
+                else => {},
+            }
+            it = it.parent(&elf.mf).unwrap() orelse return null;
+        }
+    }
+    fn pieceOfSection(result: *const ScriptImage, elf: *const Elf, shndx: Section.Index) ?u32 {
+        if (shndx == elf.shndx.bss) return result.bss;
+        return result.by_node.get(shndx.ptr(elf).node.unwrap() orelse return null);
+    }
+    fn pieceOfSymbol(result: *const ScriptImage, elf: *const Elf, id: Symbol.Id) ?u32 {
+        const index = id.resolveAlias(elf).index(elf);
+        if (index.ptr(elf).node.unwrap()) |ni| return result.pieceOf(elf, ni);
+        return switch (index.shndx(elf)) {
+            .UNDEF, .ABS => null,
+            else => |shndx| if (shndx == elf.shndx.bss) result.bss else null,
+        };
+    }
+    fn isDiscarded(result: *const ScriptImage, piece: ?u32) bool {
+        return result.layout.pieces[piece orelse return false].output == null;
+    }
+};
+
+fn failScript(elf: *Elf, failure: ScriptLayout.Failure) error{AlreadyReported} {
+    const diags = &elf.base.comp.link_diags;
+    const place = elf.opts.script.?.location(failure.line);
+    if (elf.options.linker_script) |path| return diags.failParse(path, "{s}{s}line {d}: {s}", .{
+        place.file orelse "", if (place.file != null) ", " else "", place.line, failure.message,
+    });
+    return diags.fail("--defsym: {s}", .{failure.message});
+}
+
+/// Evaluates the linker script. If it has `SECTIONS`, everything moves to where these say, and
+/// `writeScriptImage` has to write the file.
+fn runScript(elf: *Elf, arena: std.mem.Allocator) Error!?ScriptImage {
+    const script = if (elf.opts.script) |*script| script else return null;
+    const comp = elf.base.comp;
+    const gpa = comp.gpa;
+    const diags = &comp.link_diags;
+    const by_script = elf.opts.placesSections();
+
+    var pieces: std.ArrayList(ScriptLayout.Piece) = .empty;
+    var nodes: std.ArrayList(MappedFile.Node.Index.Optional) = .empty;
+    if (by_script) try elf.listPieces(arena, &pieces, &nodes);
+
+    const ehdr_size: u64, const phdr_size: u64 = switch (elf.ehdrPtr()) {
+        inline else => |_, class| .{ @sizeOf(class.ElfN().Ehdr), @sizeOf(class.ElfN().Phdr) },
+    };
+    var result: ScriptImage = .{
+        .layout = .{
+            .arena = arena,
+            .script = script,
+            .pieces = pieces.items,
+            .options = .{
+                .page_size = elf.options.z_max_page_size orelse defaultPageSize(elf.ehdrMachine()),
+                .common_page_size = elf.options.z_common_page_size orelse 0x1000,
+                .base = elf.options.image_base orelse 0,
+                .ehdr_size = ehdr_size,
+                .phdr_size = phdr_size,
+                .special_headers = script_special_headers,
+                .stack_size = elf.base.stack_size,
+                .limit = if (elf.identClass() == .@"32") 1 << 32 else std.math.maxInt(u64),
+                .sort_section = if (elf.options.sort_section) |sort| switch (sort) {
+                    .name => .name,
+                    .alignment => .alignment,
+                } else null,
+            },
+        },
+        .nodes = nodes.items,
+        .by_node = .empty,
+        .bss = null,
+    };
+    const l = &result.layout;
+    for (nodes.items, 0..) |oni, i| {
+        if (oni.unwrap()) |ni| try result.by_node.put(arena, ni, @intCast(i)) else result.bss = @intCast(i);
+    }
+
+    // What the script can ask for, and what it does not have to provide.
+    var names: std.ArrayList([]const u8) = .empty;
+    try names.appendSlice(arena, try ScriptLayout.referencedNames(arena, script));
+    for (script.commands) |command| switch (command) {
+        .assignment => |a| if (a.provide) try names.append(arena, a.name),
+        .assertion => {},
+        .section => |section| for (section.statements) |statement| switch (statement) {
+            .assignment => |a| if (a.provide) try names.append(arena, a.name),
+            else => {},
+        },
+    };
+    for (names.items) |name| {
+        if (elf.script_symbols.contains(name)) continue;
+        const gsi = elf.globalByName(.{ .name = name, .version = null }) orelse continue;
+        if (!gsi.resolveAlias(elf).defined(elf)) continue;
+        const id = gsi.id();
+        const piece = result.pieceOfSymbol(elf, id);
+        const start: u64 = if (piece) |i| if (nodes.items[i].unwrap()) |ni| elf.getNodeVAddr(ni) else elf.shndx.bss.vaddr(elf) else 0;
+        try l.references.put(arena, name, .{ .piece = piece, .value = id.value(elf) -% start });
+    }
+
+    if (!by_script) for (script.commands) |command| {
+        const expr, const line, const moves = switch (command) {
+            .assignment => |a| .{ a.value, a.line, a.isDot() },
+            .assertion => |a| .{ a.condition, a.line, false },
+            .section => unreachable,
+        };
+        if (moves or ScriptLayout.usesLocation(expr))
+            return elf.failScript(.{ .line = line, .message = "the location counter only exists inside of SECTIONS" });
+    };
+    l.run() catch |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+        error.InvalidScript => return elf.failScript(l.failure),
+    };
+    if (by_script) try elf.movePieces(&result);
+
+    for (elf.script_symbols.keys(), elf.script_symbols.values()) |name, gsi| {
+        const symbol = l.symbols.get(name) orelse continue;
+        if (elf.identClass() == .@"32" and symbol.value > std.math.maxInt(u32)) {
+            // Negative numbers are fine.
+            if (symbol.value < std.math.maxInt(u64) - std.math.maxInt(u31)) return diags.fail("the value 0x{x} of the symbol {q} is outside of the address space", .{ symbol.value, name });
+        }
+        const value = if (elf.identClass() == .@"32") @as(u32, @truncate(symbol.value)) else symbol.value;
+        if (elf.ehdrMachine() == .MIPS and std.mem.eql(u8, name, "_gp")) {
+            elf.mips_gp = value;
+            for (elf.got.keys()) |key| if (key != .reserved)
+                return diags.fail("the linker script defines _gp, but the program uses the global offset table, which has its own", .{});
+            // Everything relative to it.
+            for (elf.relocs.items) |*reloc| if (!reloc.bits.deleted) reloc.apply(elf);
+        }
+        gsi.id().flushMoved(elf, value);
+    }
+    while (try elf.idle()) {}
+    return if (by_script) result else null;
+}
+/// `PT_GNU_STACK` and `PT_GNU_EH_FRAME`
+const script_special_headers = 2;
+
+/// Everything that is loaded, in parts that can be anywhere.
+fn listPieces(
+    elf: *Elf,
+    arena: std.mem.Allocator,
+    pieces: *std.ArrayList(ScriptLayout.Piece),
+    nodes: *std.ArrayList(MappedFile.Node.Index.Optional),
+) Error!void {
+    const diags = &elf.base.comp.link_diags;
+    const script = &elf.opts.script.?;
+    const has_got = for (elf.got.keys()) |key| {
+        if (key != .reserved) break true;
+    } else elf.got_relocs.count() != 0 or elf.got_symbol.index(elf).ptr(elf).first_target_reloc != .none;
+    const has_plt = elf.plt.count() != 0;
+    for (1..1 + elf.shdrs.items.len) |n| {
+        const shndx: Section.Index = @fromBackingInt(@intCast(n));
+        const shf = shndx.flags(elf);
+        const size = shndx.size(elf);
+        if (!shf.ALLOC) continue;
+        const name = try arena.dupe(u8, shndx.name(elf).slice(elf));
+        if (shf.TLS) {
+            if (size == 0) continue;
+            return diags.fail("this linker does not support thread-local variables together with a linker script", .{});
+        }
+        const piece: ScriptLayout.Piece = .{
+            .name = name,
+            .file = null,
+            .size = size,
+            .alignment = switch (elf.shdrPtr(shndx)) {
+                inline else => |shdr| @max(1, elf.targetLoad(&shdr.addralign)),
+            },
+            .write = shf.WRITE,
+            .execute = shf.EXECINSTR,
+            .zero = false,
+            // `finishPhdrs` comes later.
+            .type = if (std.mem.startsWith(u8, name, ".note")) .NOTE else switch (elf.shdrPtr(shndx)) {
+                inline else => |shdr| elf.targetLoad(&shdr.type),
+            },
+        };
+        const section_ni = shndx.ptr(elf).node.unwrap() orelse {
+            assert(shndx == elf.shndx.bss);
+            if (size == 0) continue;
+            var common = piece;
+            common.zero = true;
+            common.name = if (script.findInput(null, "COMMON") != null) "COMMON" else ".bss";
+            try pieces.append(arena, common);
+            try nodes.append(arena, .none);
+            continue;
+        };
+        // Only if something uses them.
+        if (!has_got and (shndx == elf.shndx.got or shndx == elf.shndx.got_plt)) continue;
+        if (!has_plt and (shndx == elf.shndx.plt or shndx == elf.shndx.plt_sec)) continue;
+        if (shndx == elf.shndx.eh_frame_hdr) {
+            // It is about `.eh_frame`, which a script often throws away.
+            const match = script.findInput(null, name) orelse continue;
+            if (script.commands[match.command].section.isDiscard()) continue;
+        }
+        const splits = shndx != elf.shndx.eh_frame and section_ni.first(&elf.mf) != .none and splits: {
+            var node_it = section_ni.first(&elf.mf);
+            while (node_it.unwrap()) |ni| : (node_it = ni.next(&elf.mf)) switch (elf.getNode(ni)) {
+                .input_section, .merge_section, .compile_unit_range, .nav, .uav, .lazy_code, .lazy_const_data => {},
+                else => break :splits false,
+            };
+            // The order of these arrays is that of their priorities.
+            break :splits piece.type != .INIT_ARRAY and piece.type != .FINI_ARRAY and piece.type != .PREINIT_ARRAY;
+        };
+        if (!splits) {
+            if (size == 0) continue;
+            try pieces.append(arena, piece);
+            try nodes.append(arena, .wrap(section_ni));
+            continue;
+        }
+        var node_it = section_ni.first(&elf.mf);
+        while (node_it.unwrap()) |ni| : (node_it = ni.next(&elf.mf)) {
+            var part = piece;
+            _, part.size = ni.location(&elf.mf).resolve(&elf.mf);
+            part.alignment = ni.alignment(&elf.mf).toByteUnits();
+            part.type = .PROGBITS;
+            switch (elf.getNode(ni)) {
+                .input_section => |isi| {
+                    const section = isi.ptr(elf);
+                    if (section.flags.removed) continue;
+                    part.name = try arena.dupe(u8, section.sectionName(elf));
+                    part.file = scriptFile(section.input.ptr(elf));
+                    part.size = section.size;
+                    part.zero = section.flags.zero;
+                    if (piece.type == .NOTE) part.type = .NOTE;
+                },
+                else => {},
+            }
+            if (part.size == 0) continue;
+            try pieces.append(arena, part);
+            try nodes.append(arena, .wrap(ni));
+        }
+    }
+}
+
+/// Gives the pieces their addresses. What is not part of the program must not be needed.
+fn movePieces(elf: *Elf, result: *const ScriptImage) Error!void {
+    const gpa = elf.base.comp.gpa;
+    const diags = &elf.base.comp.link_diags;
+    const l = &result.layout;
+
+    var failed = false;
+    const ranges = elf.sectionByName(".debug_ranges") orelse .UNDEF;
+    const locations = elf.sectionByName(".debug_loc") orelse .UNDEF;
+    const any_discarded = for (l.pieces) |*piece| {
+        if (piece.output == null) break true;
+    } else false;
+    if (any_discarded) for (0..elf.relocs.items.len) |i| {
+        const ri: Reloc.Index = @fromBackingInt(@intCast(i));
+        const reloc = ri.ptr(elf);
+        if (reloc.bits.deleted) continue;
+        const user = result.pieceOf(elf, reloc.node);
+        if (result.isDiscarded(user)) {
+            ri.delete(elf);
+            continue;
+        }
+        const target = switch (reloc.target()) {
+            .symbol => |id| result.pieceOfSymbol(elf, id),
+            .section => |shndx| result.pieceOfSection(elf, shndx),
+            .node => |ni| result.pieceOf(elf, ni),
+        };
+        if (!result.isDiscarded(target)) continue;
+        const shndx = elf.getNodeShndx(reloc.node);
+        if (!shndx.flags(elf).ALLOC) {
+            try ri.setTarget(elf, .null, .{ .unsigned = @intFromBool(shndx == ranges or shndx == locations) });
+            continue;
+        }
+        // Something that the linker made and that is not in the file either.
+        if (user == null) continue;
+        failed = true;
+        diags.addError("{s} refers to {s}, which the linker script discards", .{
+            l.pieces[user.?].name, l.pieces[target.?].name,
+        });
+    };
+    if (failed) return error.AlreadyReported;
+
+    try elf.placed.ensureUnusedCapacity(gpa, l.pieces.len + elf.shdrs.items.len);
+    for (l.pieces, result.nodes) |*piece, oni| {
+        // Without a place it only has to be close enough for what is left in it.
+        const address = if (piece.output == null) l.location else piece.address;
+        if (oni.unwrap()) |ni| {
+            elf.placed.putAssumeCapacity(ni, address);
+        } else elf.placed_bss = address;
+    }
+    if (elf.placed_bss == null) elf.placed_bss = l.location;
+    for (1..1 + elf.shdrs.items.len) |n| {
+        const shndx: Section.Index = @fromBackingInt(@intCast(n));
+        if (!shndx.flags(elf).ALLOC) continue;
+        const section_ni = shndx.ptr(elf).node.unwrap() orelse continue;
+        if (!result.by_node.contains(section_ni)) {
+            // From the first to the last of its parts, for symbols like `__start_name`.
+            var start: u64 = std.math.maxInt(u64);
+            var end: u64 = 0;
+            var node_it = section_ni.first(&elf.mf);
+            while (node_it.unwrap()) |ni| : (node_it = ni.next(&elf.mf)) {
+                const piece = &l.pieces[result.by_node.get(ni) orelse continue];
+                if (piece.output == null) continue;
+                start = @min(start, piece.address);
+                end = @max(end, piece.address + piece.size);
+            }
+            if (end != 0) switch (elf.shdrPtr(shndx)) {
+                inline else => |shdr| elf.targetStore(&shdr.size, @intCast(end - start)),
+            };
+            elf.placed.putAssumeCapacity(section_ni, if (end != 0) start else l.location);
+        }
+        try section_ni.moved(gpa, &elf.mf);
+    }
+    elf.bss_moved = true;
+    while (try elf.idle()) {}
+}
+
+/// Writes the file with the layout of a linker script. Returns where the build ID is.
+fn writeScriptImage(elf: *Elf, arena: std.mem.Allocator, result: *ScriptImage, entry: u64) Error!?u64 {
+    const comp = elf.base.comp;
+    const gpa = comp.gpa;
+    const diags = &comp.link_diags;
+    const l = &result.layout;
+    const script = l.script;
+
+    // The contents of the segments.
+    var loaded_size: u64 = l.options.ehdr_size;
+    const script_headers = l.programHeaders() catch |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+        error.InvalidScript => return elf.failScript(l.failure),
+    };
+    var headers: std.ArrayList(ScriptLayout.ProgramHeader) = .empty;
+    try headers.appendSlice(arena, script_headers);
+    if (!script.has_headers) {
+        try headers.append(arena, .{
+            .type = std.elf.PT.GNU_STACK,
+            .flags = .{ .R = true, .W = true },
+            .offset = 0,
+            .address = 0,
+            .load_address = 0,
+            .file_size = 0,
+            .size = elf.base.stack_size,
+            .alignment = 16,
+        });
+        for (l.outputs.items) |*output| {
+            if (!output.isNote()) continue;
+            try headers.append(arena, .{
+                .type = .NOTE,
+                .flags = .{ .R = true },
+                .offset = l.fileOffset(output),
+                .address = output.address,
+                .load_address = output.address +% output.load_delta,
+                .file_size = output.end - output.address,
+                .size = output.end - output.address,
+                .alignment = output.alignment,
+            });
+        }
+        if (elf.shndx.eh_frame_hdr != .UNDEF) if (result.pieceOfSection(elf, elf.shndx.eh_frame_hdr)) |i| {
+            const piece = &l.pieces[i];
+            if (piece.output) |o| {
+                const output = &l.outputs.items[o];
+                try headers.append(arena, .{
+                    .type = std.elf.PT.GNU_EH_FRAME,
+                    .flags = .{ .R = true },
+                    .offset = l.fileOffset(output) + (piece.address - output.address),
+                    .address = piece.address,
+                    .load_address = piece.address +% output.load_delta,
+                    .file_size = piece.size,
+                    .size = piece.size,
+                    .alignment = 4,
+                });
+            }
+        };
+    }
+    loaded_size += headers.items.len * l.options.phdr_size;
+    for (l.segments.items) |*segment| loaded_size = @max(loaded_size, segment.offset + (segment.content_end - segment.address));
+    const loaded = try gpa.alloc(u8, std.math.cast(usize, loaded_size) orelse return error.OutOfMemory);
+    defer gpa.free(loaded);
+    @memset(loaded, 0);
+    const place = struct {
+        fn slice(layout: *const ScriptLayout, bytes: []u8, o: u32, address: u64, size: u64) []u8 {
+            const output = &layout.outputs.items[o];
+            const offset: usize = @intCast(layout.fileOffset(output) + (address - output.address));
+            return bytes[offset..][0..@intCast(size)];
+        }
+    };
+    for (l.gaps.items) |gap| {
+        for (place.slice(l, loaded, gap.output, gap.address, gap.size), 0..) |*b, i| b.* = gap.pattern[i % gap.pattern.len];
+    }
+    for (l.data.items) |data| {
+        if (l.outputs.items[data.output].zerofill) continue;
+        const bytes = place.slice(l, loaded, data.output, data.address, data.size);
+        for (bytes, 0..) |*b, i| {
+            const shift: u6 = @intCast(8 * switch (elf.targetEndian()) {
+                .little => i,
+                .big => bytes.len - 1 - i,
+            });
+            b.* = @truncate(data.value >> shift);
+        }
+    }
+    var build_id: ?u64 = null;
+    for (l.pieces, result.nodes, 0..) |*piece, oni, i| {
+        const o = piece.output orelse continue;
+        const output = &l.outputs.items[o];
+        if (output.zerofill or piece.zero) continue;
+        const ni = oni.unwrap() orelse continue;
+        @memcpy(place.slice(l, loaded, o, piece.address, piece.size), ni.slice(&elf.mf)[0..@intCast(piece.size)]);
+        if (elf.base.build_id != .none and result.pieceOfSection(elf, elf.build_id_shndx) == @as(u32, @intCast(i)))
+            build_id = l.fileOffset(output) + (piece.address - output.address);
+    }
+
+    // The sections.
+    var sections: std.ArrayList(image.Section) = .empty;
+    const numbers = try arena.alloc(u32, l.outputs.items.len);
+    @memset(numbers, 0);
+    for (l.steps.items) |step| {
+        if (step != .output) continue;
+        const output = &l.outputs.items[step.output];
+        if (!output.used) continue;
+        numbers[step.output] = @intCast(sections.items.len + 1);
+        try sections.append(arena, .{
+            .name = output.name,
+            .type = output.type,
+            .flags = .{ .ALLOC = true, .WRITE = output.write, .EXECINSTR = output.execute },
+            .address = output.address,
+            .size = output.end - output.address,
+            .alignment = output.alignment,
+            .entsize = switch (output.type) {
+                .INIT_ARRAY, .FINI_ARRAY, .PREINIT_ARRAY => elf.targetPtrSize(),
+                else => 0,
+            },
+            .place = .{ .loaded = l.fileOffset(output) },
+        });
+    }
+    const other_numbers = try arena.alloc(u32, elf.shdrs.items.len + 1);
+    @memset(other_numbers, 0);
+    for (1..1 + elf.shdrs.items.len) |n| {
+        const shndx: Section.Index = @fromBackingInt(@intCast(n));
+        const shf = shndx.flags(elf);
+        if (shf.ALLOC or shndx.size(elf) == 0) continue;
+        const name = shndx.name(elf).slice(elf);
+        const @"type": std.elf.SHT, const alignment: u64, const entsize: u64 = switch (elf.shdrPtr(shndx)) {
+            inline else => |shdr| .{ elf.targetLoad(&shdr.type), elf.targetLoad(&shdr.addralign), elf.targetLoad(&shdr.entsize) },
+        };
+        switch (@"type") {
+            .NULL, .NOBITS, .SYMTAB, .SYMTAB_SHNDX, .STRTAB => continue,
+            else => {},
+        }
+        if (script.findInput(null, name)) |match| {
+            if (script.commands[match.command].section.isDiscard()) continue;
+        }
+        other_numbers[n] = @intCast(sections.items.len + 1);
+        try sections.append(arena, .{
+            .name = name,
+            .type = @"type",
+            .flags = shf,
+            .size = shndx.size(elf),
+            .alignment = alignment,
+            .entsize = entsize,
+            .place = .{ .contents = shndx.node(elf).slice(&elf.mf)[0..@intCast(shndx.size(elf))] },
+        });
+    }
+    if (sections.items.len + 4 >= std.elf.SHN_LORESERVE) return diags.fail("the linker script makes too many sections", .{});
+
+    // The symbols. Their addresses are right already, but not their sections.
+    const symtab_node = Section.Index.symtab.node(elf);
+    var symbols: Io.Writer.Allocating = .init(arena);
+    var locals: u32 = 0;
+    const symbol_size: u64 = switch (elf.shdrPtr(.symtab)) {
+        inline else => |_, class| size: {
+            const Sym = class.ElfN().Sym;
+            // Those that the script defines belong to the section that the location counter was in.
+            var script_sections: std.array_hash_map.Auto(u32, u16) = .empty;
+            for (elf.script_symbols.keys(), elf.script_symbols.values()) |name, gsi| {
+                const symbol = l.symbols.get(name) orelse continue;
+                if (symbol.absolute) continue;
+                try script_sections.put(arena, @backingInt(gsi.ptr(elf).symtab_index), @intCast(numbers[symbol.output orelse continue]));
+            }
+            for (elf.symtab.items, 0..) |*symbol, old| {
+                const number = if (elf.symbol_numbers.len == 0) old else elf.symbol_numbers[old];
+                if (number == 0 and old != 0) continue;
+                var sym = std.mem.bytesToValue(Sym, symtab_node.slice(&elf.mf)[number * @sizeOf(Sym) ..][0..@sizeOf(Sym)]);
+                const info = elf.targetLoad(&sym.info);
+                if (info.type == .SECTION) continue;
+                // `removeSymbols` has moved the entries, so look at the copy.
+                const new: u32 = new: switch (Section.Index.fromSection(elf.targetLoad(&sym.shndx))) {
+                    .UNDEF => std.elf.SHN_UNDEF,
+                    .ABS => script_sections.get(@intCast(old)) orelse std.elf.SHN_ABS,
+                    .XINDEX => return diags.fail("the program has too many sections for a linker script", .{}),
+                    else => |shndx| {
+                        if (!shndx.flags(elf).ALLOC) break :new other_numbers[shndx.toSectionIndex().?];
+                        const piece = if (symbol.node.unwrap()) |ni| result.pieceOf(elf, ni) else result.bss;
+                        const o = l.pieces[piece orelse break :new std.elf.SHN_ABS].output orelse continue;
+                        break :new numbers[o];
+                    },
+                };
+                elf.targetStore(&sym.shndx, @intCast(new));
+                symbols.writer.writeAll(std.mem.asBytes(&sym)) catch return error.OutOfMemory;
+                if (info.bind == .LOCAL) locals += 1;
+            }
+            break :size @sizeOf(Sym);
+        },
+    };
+    const symtab = symbols.written();
+    const strtab: Section.Index = .strtab;
+    try sections.append(arena, .{
+        .name = ".symtab",
+        .type = .SYMTAB,
+        .flags = .{},
+        .size = symtab.len,
+        .alignment = elf.targetPtrSize(),
+        .entsize = symbol_size,
+        .link = .strtab,
+        .info = locals,
+        .place = .{ .contents = symtab },
+    });
+    try sections.append(arena, .{
+        .name = ".strtab",
+        .type = .STRTAB,
+        .flags = .{},
+        .size = strtab.size(elf),
+        .alignment = 1,
+        .place = .{ .contents = strtab.node(elf).slice(&elf.mf)[0..@intCast(strtab.size(elf))] },
+    });
+    const file = try image.write(gpa, .{
+        .class = elf.identClass(),
+        .endian = elf.targetEndian(),
+        .ehdr = elf.ni.ehdr.slice(&elf.mf),
+        .entry = entry,
+        .program_headers = headers.items,
+        .loaded = loaded,
+        .sections = sections.items,
+    });
+    defer gpa.free(file);
+    try elf.replaceFile(file, &.{}, if (build_id) |*offset| offset else null);
+    return build_id;
+}
+
 /// The dynamic loader would have to write to code or constants. Names what needs it.
 fn reportTextRelocations(elf: *Elf) void {
     const diags = &elf.base.comp.link_diags;
@@ -16232,6 +16896,7 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
         try elf.loadNeededMembers();
         if (!elf.options.allow_undefined_version) try elf.opts.checkUnused(comp);
         if (!bpf_image and !avr_image) {
+            try elf.defineScriptSymbols();
             try elf.checkLibraries();
             try elf.defineLinkerSymbols();
             try elf.removeUnused();
@@ -16258,7 +16923,12 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
     // What `bpfImage` makes is another file anyway.
     if (elf.mf.compacts and elf.ehdrMachine() != .BPF and !avr_image) try elf.compact();
 
-    elf.placeLinkerSymbols();
+    // A script without `SECTIONS` can ask for symbols of the linker.
+    if (!elf.opts.placesSections()) elf.placeLinkerSymbols();
+    var script_arena: std.heap.ArenaAllocator = .init(comp.gpa);
+    defer script_arena.deinit();
+    var script_image = try elf.runScript(script_arena.allocator());
+    if (script_image != null) elf.placeLinkerSymbols();
     elf.fillInitPadding();
 
     assert(elf.input_pending_index == elf.inputs.items.len);
@@ -16339,7 +17009,7 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
     const bpf_solana = elf.ehdrMachine() == .BPF;
     const bpf_entry_vaddr: u64 = if (bpf_solana) entry_addr else 0;
 
-    const build_id_offset: ?u64 = if (elf.base.build_id == .none) null else offset: {
+    var build_id_offset: ?u64 = if (elf.base.build_id == .none or script_image != null) null else offset: {
         break :offset switch (elf.shdrPtr(elf.build_id_shndx)) {
             inline else => |shdr| elf.targetLoad(&shdr.offset),
         };
@@ -16348,7 +17018,9 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
     try elf.printMap();
     try elf.removeSymbols();
     try elf.mf.flush();
-    if (!bpf_solana and !avr_image) try elf.rewriteFile();
+    if (script_image) |*result| {
+        build_id_offset = try elf.writeScriptImage(script_arena.allocator(), result, entry_addr);
+    } else if (!bpf_solana and !avr_image) try elf.rewriteFile(if (build_id_offset) |*offset| offset else null);
 
     if (build_id_offset) |offset| finish.writeBuildIdAt(&elf.base, offset) catch |err| switch (err) {
         error.AlreadyReported, error.OutOfMemory, error.Canceled => |e| return e,
@@ -17624,7 +18296,7 @@ pub fn idle(elf: *Elf) link.Error!bool {
             };
 
             const old_bss_addr = elf.shndx.bss.vaddr(elf);
-            const new_bss_addr = data_vaddr + data_filesz;
+            const new_bss_addr = elf.placed_bss orelse data_vaddr + data_filesz;
 
             switch (elf.shdrPtr(elf.shndx.bss)) {
                 inline else => |shdr| {

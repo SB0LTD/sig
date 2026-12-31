@@ -8,6 +8,8 @@ version_script: ?VersionScript = null,
 bind_locally: bool = false,
 /// `-u`: archive members that define one of these are part of the link. Owned by `Compilation`.
 wanted: []const []const u8 = &.{},
+/// `-T`, and before it what `--defsym` says.
+script: ?Script = null,
 /// The result of the last call of `resolveName`.
 name_buffer: std.ArrayList(u8) = .empty,
 
@@ -24,6 +26,7 @@ pub fn init(
     try check(comp, options, kind, default_page_size);
     var result: Options = .{ .wanted = comp.force_undefined_symbols.keys() };
     if (kind == .REL) return result;
+    try result.readScript(arena, comp, options);
     for (options.symbol_wrap_set.keys()) |name| {
         try result.wrap.put(arena, name, try arena.print("__wrap_{s}", .{name}));
         try result.wrap.put(arena, try arena.print("__real_{s}", .{name}), name);
@@ -47,6 +50,87 @@ pub fn init(
     return result;
 }
 
+fn readScript(
+    result: *Options,
+    arena: Allocator,
+    comp: *Compilation,
+    options: *const link.File.OpenOptions,
+) link.Error!void {
+    const diags = &comp.link_diags;
+    if (options.linker_script == null and options.defsyms.len == 0) return;
+    var defsyms: std.ArrayList(u8) = .empty;
+    for (options.defsyms) |definition| {
+        const equals = std.mem.findScalar(u8, definition, '=').?;
+        try defsyms.print(arena, "{s} = {s};\n", .{ definition[0..equals], definition[equals + 1 ..] });
+    }
+    const path: std.Build.Cache.Path = options.linker_script orelse .initCwd("command line");
+    const script_source: []const u8 = if (options.linker_script != null)
+        path.root_dir.handle.readFileAlloc(comp.io, path.sub_path, arena, ScriptFiles.max_size) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |e| return e,
+            else => |e| return diags.failParse(path, "cannot read the linker script: {t}", .{e}),
+        }
+    else
+        "";
+    // On the same line, so that the lines of the script keep their numbers.
+    const source = if (defsyms.items.len != 0)
+        try std.mem.concat(arena, u8, &.{ "INCLUDE \"--defsym\" ", script_source })
+    else
+        script_source;
+    var failure: Script.Failure = .{};
+    var files: ScriptFiles = .{ .io = comp.io, .path = path, .defsyms = defsyms.items };
+    const script = Script.parse(arena, source, files.includes(), &failure) catch |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+        error.InvalidScript => return diags.failParse(path, "{s}{s}line {d}: {s}{s}{s}", .{
+            failure.file orelse "",
+            if (failure.file != null) ", " else "",
+            failure.line,
+            failure.message,
+            if (failure.subject.len != 0) ": " else "",
+            failure.subject,
+        }),
+    };
+    result.script = script;
+    if (script.has_headers and !script.has_sections) return diags.failParse(path, "PHDRS needs SECTIONS", .{});
+    if (script.has_sections) {
+        if (comp.config.link_mode == .dynamic or comp.config.pie)
+            return diags.failParse(path, "this linker only supports SECTIONS for static programs at fixed addresses{s}", .{hint(comp)});
+        if (options.emit_relocs)
+            return diags.failParse(path, "this linker does not support --emit-relocs together with SECTIONS{s}", .{hint(comp)});
+        if (comp.getTarget().cpu.arch.isArm())
+            return diags.failParse(path, "this linker does not support SECTIONS for {t}{s}", .{ comp.getTarget().cpu.arch, hint(comp) });
+    }
+
+    // What the script uses has to be found and to stay.
+    var assigned: std.array_hash_map.String(void) = .empty;
+    for (script.commands) |command| switch (command) {
+        .assignment => |a| try assigned.put(arena, a.name, {}),
+        .assertion => {},
+        .section => |section| for (section.statements) |statement| switch (statement) {
+            .assignment => |a| try assigned.put(arena, a.name, {}),
+            else => {},
+        },
+    };
+    var wanted: std.ArrayList([]const u8) = .empty;
+    try wanted.appendSlice(arena, result.wanted);
+    try wanted.appendSlice(arena, script.externs);
+    for (try ScriptLayout.referencedNames(arena, &script)) |name| {
+        if (!assigned.contains(name)) try wanted.append(arena, name);
+    }
+    result.wanted = wanted.items;
+}
+
+/// Whether the layout comes from the linker script.
+pub fn placesSections(options: *const Options) bool {
+    return if (options.script) |*script| script.has_sections else false;
+}
+
+/// `KEEP`
+pub fn keeps(options: *const Options, file: Script.InputFile, name: []const u8) bool {
+    const script = if (options.script) |*script| script else return false;
+    const match = script.findInput(file, name) orelse return false;
+    return script.commands[match.command].section.statements[match.statement].input.keep;
+}
+
 pub fn deinit(options: *Options, gpa: Allocator) void {
     options.name_buffer.deinit(gpa);
 }
@@ -58,7 +142,13 @@ fn check(
     default_page_size: u64,
 ) error{AlreadyReported}!void {
     const diags = &comp.link_diags;
-    if (options.linker_script != null) return diags.fail("this linker does not support linker scripts{s}", .{hint(comp)});
+    if (options.linker_script != null or options.defsyms.len != 0) {
+        const name = if (options.linker_script != null) "a linker script" else "--defsym";
+        if (kind == .REL) return diags.fail("{s} is only for programs and shared libraries", .{name});
+        if (comp.config.incremental) return diags.fail("{s} is for a finished file, not for one that is updated incrementally", .{name});
+        if (comp.getTarget().cpu.arch.isBpf() or comp.getTarget().cpu.arch == .avr)
+            return diags.fail("{s} is not supported for {t}", .{ name, comp.getTarget().cpu.arch });
+    }
     const finished_only: ?[]const u8 = if (options.nmagic)
         "--nmagic"
     else if (options.print_map)
@@ -98,8 +188,7 @@ fn check(
         return diags.fail("'-z norelro' is for a finished file, not for one that is updated incrementally", .{});
     if (options.build_id != .none and (comp.getTarget().cpu.arch.isBpf() or comp.getTarget().cpu.arch == .avr))
         return diags.fail("--build-id is not supported for {t}", .{comp.getTarget().cpu.arch});
-    // `--sort-section` is about the wildcards of linker scripts, and all programs export what they
-    // define, as with `--export-dynamic`: neither needs a word.
+    // All programs export what they define, as with `--export-dynamic`: that needs no word.
     if (options.gc_sections == true and comp.config.incremental)
         return diags.fail("--gc-sections is for a finished file, not for one that is updated incrementally", .{});
     if (options.hash_style == .gnu) {
@@ -184,5 +273,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const Compilation = @import("../../Compilation.sig");
+const Script = @import("../Elf/Script.sig");
+const ScriptFiles = @import("../Elf/ScriptFiles.sig");
+const ScriptLayout = @import("ScriptLayout.sig");
 const VersionScript = @import("../Elf/VersionScript.sig");
 const link = @import("../../link.sig");

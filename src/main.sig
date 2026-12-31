@@ -3551,8 +3551,7 @@ fn buildOutputType(
         };
     }
 
-    if (linker_defsyms.items.len != 0 and
-        (target.ofmt != .elf or create_module.resolved_options.use_new_linker))
+    if (linker_defsyms.items.len != 0 and target.ofmt != .elf)
         fatal("this linker does not support --defsym", .{});
 
     if (target.ofmt != .coff) {

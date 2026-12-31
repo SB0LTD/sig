@@ -6,6 +6,8 @@ pub const Options = struct {
     compress: ?std.elf.COMPRESS = null,
     /// New sections. They follow all others.
     extra: []const Extra = &.{},
+    /// An offset in a segment. Gets the new one.
+    tracked: ?*u64 = null,
 };
 
 pub const Extra = struct {
@@ -16,7 +18,7 @@ pub const Extra = struct {
 
 pub const Error = Allocator.Error || std.Io.Cancelable || error{InvalidFile};
 
-/// Returns the new file. The program headers have to be in the loaded part, unless there are none.
+/// Returns the new file. The program headers have to be at the start or in the first segment.
 pub fn run(gpa: Allocator, io: std.Io, file: []const u8, options: Options) Error![]u8 {
     if (file.len < std.elf.EI.NIDENT) return error.InvalidFile;
     const endian: std.lang.Endian = switch (file[std.elf.EI.DATA]) {
@@ -72,10 +74,13 @@ fn runClass(
             return ctx[a].offset < ctx[b].offset;
         }
     }.lessThan);
-    if (loads == 0) {
-        if (ehdr.phnum != 0) return error.InvalidFile;
-        try out.appendSlice(gpa, file[0..@sizeOf(ElfN.Ehdr)]);
-    } else if (phdrs[order[0]].offset != 0 or ehdr.phoff >= phdrs[order[0]].filesz) return error.InvalidFile;
+    if (loads == 0 or phdrs[order[0]].offset != 0) {
+        // The headers are not loaded.
+        const end = @max(@sizeOf(ElfN.Ehdr), @as(u64, ehdr.phoff) + phdrs.len * @sizeOf(ElfN.Phdr));
+        if (loads != 0 and end > phdrs[order[0]].offset) return error.InvalidFile;
+        try out.appendSlice(gpa, try slice(file, 0, end));
+    } else if (ehdr.phoff >= phdrs[order[0]].filesz) return error.InvalidFile;
+    const tracked: ?u64 = if (options.tracked) |t| t.* else null;
     const old_phdrs = try gpa.dupe(ElfN.Phdr, phdrs);
     defer gpa.free(old_phdrs);
     const is_loaded = try gpa.alloc(bool, count);
@@ -90,6 +95,9 @@ fn runClass(
         try pad(gpa, &out, offset);
         try out.appendSlice(gpa, try slice(file, old.offset, old.filesz));
         phdrs[i].offset = @intCast(offset);
+        if (tracked) |t| if (t >= old.offset and t - old.offset < old.filesz) {
+            options.tracked.?.* = t - old.offset + offset;
+        };
         for (old_shdrs, shdrs[0..count], is_loaded) |*old_shdr, *shdr, *loaded| {
             if (!old_shdr.flags.shf.ALLOC or old_shdr.type == .NULL) continue;
             if (old_shdr.addr < old.vaddr or old_shdr.addr - old.vaddr > old.memsz) continue;
