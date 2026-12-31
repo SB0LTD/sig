@@ -74,6 +74,13 @@ pub const Branches = struct {
         return true;
     }
 
+    /// The value of the property in `.note.gnu.property` (0xc0000002 for x86, 0xc0000000 for ARM64):
+    /// 1 for `landing`, 2 for a shadow stack or signed addresses. That of a program is what all of its
+    /// objects have; Sig code is one of them, and says it with `Module.branches`.
+    pub fn property(b: Branches) u32 {
+        return @as(u32, @intFromBool(b.landing)) | (@as(u32, @intFromBool(b.shadow or b.sign != .none)) << 1);
+    }
+
     /// Names and values; `room` holds them.
     pub fn macros(b: Branches, arch: std.Target.Cpu.Arch, room: *[2][2][]const u8) []const [2][]const u8 {
         var n: usize = 0;
@@ -131,6 +138,7 @@ test "options that protect branches" {
         if (c[2]) |want| {
             try std.testing.expect(try b.read(&t, c[1]));
             try std.testing.expectEqual(want, b);
+            try std.testing.expectEqual(want.landing, b.property() & 1 != 0);
         } else |e| try std.testing.expectError(e, b.read(&t, c[1]));
     }
 }

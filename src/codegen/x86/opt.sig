@@ -747,7 +747,8 @@ fn finish(cx: *const front.Ctx, places: []const ir.Place, owner: InternPool.Nav.
         } else if (r.sym < s.syms.len) switch (s.syms[r.sym]) {
             .nav, .tls => |nav| x.target = .{ .nav = nav },
             .uav => |uav| x.target = .{ .uav = uav },
-            .name => |name| x.target = .{ .name = try gpa.dupe(u8, name) },
+            // Fastcall functions have the whole name of the object file here.
+            .name => |name| x.target = if (name[0] == '@') .{ .raw = try gpa.dupe(u8, name) } else .{ .name = try gpa.dupe(u8, name) },
             .lazy => |ty| x.target = .{ .lazy = .{ .kind = .const_data, .ty = ty } },
             .lazy_code => |ty| x.target = .{ .lazy = .{ .kind = .code, .ty = ty } },
             .breakpoint, .assembly, .cas16, .count, .guard, .pause => return no("address of an instruction"),

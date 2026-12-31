@@ -49,6 +49,12 @@ pub fn isOwn(target: *const std.Target) bool {
     return target.os.tag == .openbsd or target.ofmt == .coff or target.cpu.arch.isWasm();
 }
 
+/// Microsoft's check for 32-bit x86 takes the value in ecx (register 1), as fastcall functions do:
+/// its name in object files. Null: an ordinary C function.
+pub fn fastFailure(target: *const std.Target) ?[:0]const u8 {
+    return if (target.cpu.arch == .x86 and mixed(target)) "@__security_check_cookie@4" else null;
+}
+
 /// Called when the value in the frame has changed. It does not return.
 pub const Failure = struct {
     name: [:0]const u8,

@@ -8,6 +8,7 @@
 __setjmp:
 _setjmp:
 setjmp:
+	endbr64
 	mov %rbx,(%rdi)         /* rdi is jmp_buf, move registers onto it */
 	mov %rbp,8(%rdi)
 	mov %r12,16(%rdi)
@@ -20,3 +21,14 @@ setjmp:
 	mov %rdx,56(%rdi)
 	xor %eax,%eax           /* always return 0 */
 	ret
+
+/* Indirect branches to this object reach only instructions that allow it. */
+.section .note.gnu.property,"a",@note
+	.p2align 2
+	.long 4
+	.long 12
+	.long 5
+	.asciz "GNU"
+	.long 0xc0000002
+	.long 4
+	.long 1

@@ -7224,7 +7224,12 @@ fn initHeaders(
     // prevents alignment bugs from being hidden by your filesystem's block alignment.
     const node_block_align = elf.mf.flags.block_size;
 
-    const plt: PltInfo = .fromMachine(machine);
+    const plt: PltInfo = plt: {
+        var info: PltInfo = .fromMachine(machine);
+        // See `targetPltInfo`, which reads what is not written yet.
+        if (machine == .@"386" and comp.root_mod.branches().landing) info.entry_size = 32;
+        break :plt info;
+    };
     // Its entries only know how to jump to a function that is known.
     if (machine == .PPC64 or machine == .PPC or machine == .@"68K" or machine == .SPARC) elf.options.z_now = true;
 
@@ -9570,7 +9575,14 @@ const PltInfo = struct {
     }
 };
 fn targetPltInfo(elf: *const Elf) PltInfo {
-    return .fromMachine(elf.ehdrMachine());
+    var info: PltInfo = .fromMachine(elf.ehdrMachine());
+    if (elf.markedI386Plt()) info.entry_size = 32;
+    return info;
+}
+/// Whether indirect branches only reach `endbr32` (`-fcf-protection`): the entries of the PLT have two
+/// halves then, see `writeI386PltEntry`. Those of x86-64 always are so.
+fn markedI386Plt(elf: *const Elf) bool {
+    return elf.ehdrMachine() == .@"386" and elf.base.comp.root_mod.branches().landing;
 }
 
 const DynsymHashInfo = enum(u32) {
@@ -17457,9 +17469,9 @@ fn ensurePltEntry(elf: *Elf, gsi: Symbol.Global.Index) Error!bool {
         },
         .@"386" => {
             const plt_shdr = elf.shdrPtr(elf.shndx.plt).@"32";
-            const old_size = 16 * (1 + @backingInt(plt_entry));
+            const old_size = @as(u32, plt.entry_size) * (1 + @backingInt(plt_entry));
             assert(elf.targetLoad(&plt_shdr.size) == old_size);
-            elf.targetStore(&plt_shdr.size, old_size + 16);
+            elf.targetStore(&plt_shdr.size, old_size + plt.entry_size);
             const got_plt_shdr = elf.shdrPtr(elf.shndx.got_plt).@"32";
             assert(elf.targetLoad(&got_plt_shdr.size) == got_plt_offset);
             elf.targetStore(&got_plt_shdr.size, @intCast(got_plt_offset + 4));
@@ -17664,10 +17676,24 @@ fn ensurePltEntry(elf: *Elf, gsi: Symbol.Global.Index) Error!bool {
 /// Writes one entry of `.plt` and its word in `.got.plt`, from the current addresses of `.plt`,
 /// `.got.plt` and `.got`: to be called for each entry again whenever one of them moves.
 fn writeI386PltEntry(elf: *Elf, index: u32) void {
-    const entry_offset = 16 * (1 + index);
+    const elf_x86 = @import("Elf/x86.sig");
+    const marked = elf.markedI386Plt();
+    const size: u32 = if (marked) 32 else 16;
+    const entry_offset = size * (1 + index);
     const slot_offset = 4 * (3 + index);
     const slot_addr = elf.shndx.got_plt.vaddr(elf) + slot_offset;
     const pic = elf.ehdrType() == .DYN;
+    if (marked) {
+        const slot: u32 = @truncate(if (pic) slot_addr -% elf.shndx.got.vaddr(elf) else slot_addr);
+        elf.shndx.plt.node(elf).slice(&elf.mf)[entry_offset..][0..32].* = elf_x86.pltMarkedEntry(slot, pic, index, entry_offset);
+        std.mem.writeInt(
+            u32,
+            elf.shndx.got_plt.node(elf).slice(&elf.mf)[slot_offset..][0..4],
+            @truncate(elf.shndx.plt.vaddr(elf) + entry_offset + elf_x86.plt_marked_lazy_offset),
+            .little,
+        );
+        return;
+    }
     const entry = elf.shndx.plt.node(elf).slice(&elf.mf)[entry_offset..][0..16];
     // jmp *slot, or jmp *slot(%ebx) where ebx holds the address of the GOT
     entry[0..2].* = .{ 0xff, if (pic) 0xa3 else 0x25 };

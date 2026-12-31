@@ -2414,6 +2414,12 @@ pub const Build = struct {
                 .sse_clobber = kept.sse,
             },
         };
+        if (stack_protector.fastFailure(target)) |name| {
+            c.fail.sym = try b.number(.{ .name = name });
+            c.fail.loc = ir.Loc.gp(1);
+            c.fail.stack = 0;
+            c.fail.pop = 0;
+        }
         b.f.canary = c;
     }
     /// `call_align`, for a function that has been optimized.

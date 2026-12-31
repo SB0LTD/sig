@@ -3,6 +3,7 @@
 .global feclearexcept
 .type feclearexcept,@function
 feclearexcept:	
+	endbr32
 	mov 4(%esp),%ecx
 	and $0x3f,%ecx
 	fnstsw %ax
@@ -50,6 +51,7 @@ feclearexcept:
 .global feraiseexcept
 .type feraiseexcept,@function
 feraiseexcept:	
+	endbr32
 	mov 4(%esp),%eax
 	and $0x3f,%eax
 	sub $32,%esp
@@ -64,6 +66,7 @@ feraiseexcept:
 .hidden __fesetround
 .type __fesetround,@function
 __fesetround:
+	endbr32
 	mov 4(%esp),%ecx
 	push %eax
 	xor %eax,%eax
@@ -88,6 +91,7 @@ __fesetround:
 .global fegetround
 .type fegetround,@function
 fegetround:
+	endbr32
 	push %eax
 	fnstcw (%esp)
 	pop %eax
@@ -97,6 +101,7 @@ fegetround:
 .global fegetenv
 .type fegetenv,@function
 fegetenv:
+	endbr32
 	mov 4(%esp),%ecx
 	xor %eax,%eax
 	fnstenv (%ecx)
@@ -116,6 +121,7 @@ fegetenv:
 .global fesetenv
 .type fesetenv,@function
 fesetenv:
+	endbr32
 	mov 4(%esp),%ecx
 	xor %eax,%eax
 	inc %ecx
@@ -149,6 +155,7 @@ fesetenv:
 .global fetestexcept
 .type fetestexcept,@function
 fetestexcept:
+	endbr32
 	mov 4(%esp),%ecx
 	and $0x3f,%ecx
 	fnstsw %ax
@@ -162,3 +169,14 @@ fetestexcept:
 	or 4(%esp),%eax
 1:	and %ecx,%eax
 	ret
+
+/* Indirect branches to this object reach only instructions that allow it. */
+.section .note.gnu.property,"a",@note
+	.p2align 2
+	.long 4
+	.long 12
+	.long 5
+	.asciz "GNU"
+	.long 0xc0000002
+	.long 4
+	.long 1

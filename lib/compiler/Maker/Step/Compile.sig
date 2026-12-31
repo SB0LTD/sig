@@ -1308,6 +1308,11 @@ fn appendModuleFlags(
         }
     }
 
+    if (m.flags2.cf_protection != .default)
+        try zig_args.append(gpa, try arena.print("-fcf-protection={t}", .{m.flags2.cf_protection}));
+    if (m.flags2.branch_protection.get()) |p|
+        try zig_args.append(gpa, try arena.print("-mbranch-protection={f}", .{p}));
+
     if (m.patchable_function_entry > 0) {
         const count = m.patchable_function_entry;
         try zig_args.append(

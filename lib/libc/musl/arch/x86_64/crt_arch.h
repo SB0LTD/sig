@@ -3,6 +3,7 @@ __asm__(
 ".global " START " \n"
 ".type " START ",%function \n"
 START ": \n"
+"	endbr64 \n"
 "	xor %rbp,%rbp \n"
 "	mov %rsp,%rdi \n"
 ".weak _DYNAMIC \n"
