@@ -584,7 +584,7 @@ fn locked(l: *Function) Error!void {
             const name = try l.m.fmtText("{s}_{d}", .{ base, n });
             const info = try f.newExtra(ir.Call.words + 2 * count);
             const back = i.op == .swap or i.op == .fetchadd;
-            f.extra[info..][0..ir.Call.words].* = .{ c.gp, c.sse, if (back) at(8) else none, none, 0, 0, 0, none, none, count };
+            f.extra[info..][0..ir.Call.words].* = .{ c.gp, c.sse, if (back) at(8) else none, none, 0, 0, 0, none, none, none, none, none, none, count };
             for (args[0..count], 0..) |x, k| f.extra[info + ir.Call.words + 2 * k ..][0..2].* = .{ x, at(@intCast(8 + k)) };
             const call: ir.Inst = .{ .op = .call, .ty = if (back) i.ty else .void, .aux = try l.m.library(name), .info = info, .loc = i.loc };
             f.has_call = true;
