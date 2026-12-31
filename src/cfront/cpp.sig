@@ -1264,6 +1264,31 @@ test "C++ for debuggers: variables in registers, and the same code without" {
     const text = try testText(a, test_debug, "x86_64-windows-gnu", &.{ "-S", "-O2", "-g", "-gcodeview" });
     try std.testing.expect(std.mem.find(u8, text, "\t.cv_def_range .Lvar") != null);
 }
+test "C++ for debuggers: coroutines" {
+    const source =
+        \\namespace std {
+        \\template <class R, class...> struct coroutine_traits { using promise_type = typename R::promise_type; };
+        \\template <class P = void> struct coroutine_handle;
+        \\template <> struct coroutine_handle<void> { void *at = nullptr; static coroutine_handle from_address(void *a) noexcept { coroutine_handle h; h.at = a; return h; } };
+        \\template <class P> struct coroutine_handle { void *at = nullptr; static coroutine_handle from_address(void *a) noexcept { coroutine_handle h; h.at = a; return h; } operator coroutine_handle<>() const noexcept { return coroutine_handle<>::from_address(at); } };
+        \\struct suspend_always { bool await_ready() const noexcept { return false; } void await_suspend(coroutine_handle<>) const noexcept {} void await_resume() const noexcept {} };
+        \\}
+        \\struct task { struct promise_type { task get_return_object() { return {}; } std::suspend_always initial_suspend() { return {}; } std::suspend_always final_suspend() noexcept { return {}; } std::suspend_always yield_value(int) { return {}; } void return_void() {} void unhandled_exception() {} }; };
+        \\extern "C" void note(int *);
+        \\task steps(int limit) { for (int counter = 0; counter < limit; ++counter) { note(&counter); co_yield counter; } }
+    ;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "x86_64-linux-gnu", "aarch64-linux-gnu", "x86_64-windows-gnu", "wasm32-wasi" }) |triple| for ([_][]const u8{ "-O0", "-O2" }) |level| {
+        const text = try testText(a, source, triple, &.{ "-S", "-g", level, "-std=c++20" });
+        try expectParts(text, &.{ "\"counter\"", "\"limit\"", "\"steps\"" });
+        // The address of the frame, and further from there.
+        if (level[2] == '0') try expectParts(text, &.{"\t.byte 6\n\t.byte 35\n"});
+    };
+    const plain = try cfront.codeOf(a, try testText(a, source, "x86_64-linux-gnu", &.{ "-c", "-O2", "-std=c++20" }));
+    try std.testing.expectEqualSlices(u8, plain, try cfront.codeOf(a, try testText(a, source, "x86_64-linux-gnu", &.{ "-c", "-O2", "-std=c++20", "-g" })));
+}
 test "C++ for debuggers as objects" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
