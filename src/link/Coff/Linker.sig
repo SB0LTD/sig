@@ -2533,7 +2533,7 @@ fn relocSymbol(l: *const Linker, section: Section, reloc: Reloc) u32 {
 }
 
 /// Debug information and unwind tables can speak of code that is not there.
-fn toleratesMissing(l: *const Linker, section: Section) bool {
+pub fn toleratesMissing(l: *const Linker, section: Section) bool {
     return section.state == .codeview or isDwarf(section.name) or
         (l.options.is_mingw and std.mem.startsWith(u8, section.name, ".eh_frame"));
 }
@@ -5999,6 +5999,187 @@ test "what goes wrong is said" {
         try l.addInput(.{ .path = "a.obj", .bytes = try import_user.build(arena) });
         try expectError(&l, "another processor");
     }
+}
+
+/// A start that calls `f`, and the functions `f` and `g` in sections of their own.
+const three_functions: TestObject = .{
+    .sections = &.{
+        .{
+            .name = ".text",
+            .data = &.{ 0xe8, 0, 0, 0, 0, 0xc3 },
+            .flags = text_flags,
+            .relocs = &.{.{ .offset = 1, .symbol = 7, .type = 4 }},
+        },
+        .{ .name = ".text", .data = &.{ 0x90, 0xc3 }, .flags = text_flags, .selection = select.any },
+        .{ .name = ".text", .data = &.{ 0x0f, 0x0b }, .flags = text_flags, .selection = select.any },
+    },
+    .symbols = &.{
+        .{ .name = "mainCRTStartup", .section = 1, .is_function = true }, // 6
+        .{ .name = "f", .section = 2, .is_function = true },
+        .{ .name = "g", .section = 3, .is_function = true },
+    },
+};
+
+test "an image with sections closer than a page" {
+    var arena_instance: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+
+    var options = test_options;
+    options.section_alignment = 32;
+    options.file_alignment = 32;
+    var l: Linker = try .init(arena, options);
+    try l.addInput(.{ .path = "a.obj", .bytes = try three_functions.build(arena) });
+    const image = try linkTest(&l);
+    const text = image.sectionHeader(0);
+    // Windows maps the whole file as it is.
+    try testing.expectEqual(read32(text, 12), read32(text, 20));
+    try testing.expectEqual(@as(u32, 32), read32(image.optional(), 32));
+    try testing.expectEqual(@as(u32, 32), read32(image.optional(), 36));
+}
+
+test "the order of functions, and space in front of them" {
+    var arena_instance: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+
+    var options = test_options;
+    options.order = &.{ "g", "absent" };
+    options.function_pad = 6;
+    var l: Linker = try .init(arena, options);
+    try l.addInput(.{ .path = "a.obj", .bytes = try three_functions.build(arena) });
+    _ = try linkTest(&l);
+    // 6 bytes, and up to the next multiple of 4.
+    try testing.expectEqual(@as(u32, 0x1008), l.symbolRva(l.find("g").?));
+    try testing.expectEqual(@as(u32, 0x1010), l.symbolRva(l.find("mainCRTStartup").?));
+    try testing.expectEqual(@as(usize, 1), l.warnings.items.len);
+    try testing.expect(std.mem.find(u8, l.warnings.items[0], "absent") != null);
+}
+
+test "symbols that options define, and functions with something around them" {
+    var arena_instance: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+
+    const user: TestObject = .{
+        .sections = &.{.{
+            .name = ".text",
+            .data = &.{ 0xe8, 0, 0, 0, 0, 0xe8, 0, 0, 0, 0 },
+            .flags = text_flags,
+            .relocs = &.{
+                .{ .offset = 1, .symbol = 4, .type = 4 },
+                .{ .offset = 6, .symbol = 5, .type = 4 },
+            },
+        }},
+        .symbols = &.{
+            .{ .name = "mainCRTStartup", .section = 1 }, // 2
+            .{ .name = "number" },
+            .{ .name = "f" }, // 4
+            .{ .name = "__real_f" },
+        },
+    };
+    const library: TestObject = .{
+        .sections = &.{.{ .name = ".text", .data = &.{ 0xc3, 0xc3 }, .flags = text_flags }},
+        .symbols = &.{
+            .{ .name = "f", .section = 1 },
+            .{ .name = "__wrap_f", .section = 1, .value = 1 },
+        },
+    };
+    var options = test_options;
+    options.wrap = &.{"f"};
+    options.definitions = &.{ .{ "number", "0x1234" }, .{ "alias", "f" } };
+    var l: Linker = try .init(arena, options);
+    try l.addInput(.{ .path = "a.obj", .bytes = try user.build(arena) });
+    try l.addInput(.{ .path = "b.obj", .bytes = try library.build(arena) });
+    const image = try linkTest(&l);
+    const f = l.symbolRva(l.find("f").?);
+    try testing.expectEqual(f + 1, 0x1005 +% read32(image.at(0x1001), 0));
+    try testing.expectEqual(f, 0x100a +% read32(image.at(0x1006), 0));
+    try testing.expectEqual(@as(u64, 0x1234), l.symbols.items[l.find("number").?].value);
+    try testing.expectEqual(f, l.symbolRva(l.find("alias").?));
+}
+
+test "the first of several definitions, if an option says so" {
+    var arena_instance: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+
+    const second: TestObject = .{
+        .sections = &.{.{ .name = ".text", .data = &.{0xcc}, .flags = text_flags }},
+        .symbols = &.{.{ .name = "mainCRTStartup", .section = 1 }},
+    };
+    for ([_]bool{ true, false }) |is_forced| {
+        var options = test_options;
+        options.force_multiple = is_forced;
+        var l: Linker = try .init(arena, options);
+        try l.addInput(.{ .path = "a.obj", .bytes = try testProgram(arena) });
+        try l.addInput(.{ .path = "b.obj", .bytes = try second.build(arena) });
+        if (!is_forced) {
+            try expectError(&l, "mainCRTStartup is defined more than once");
+            continue;
+        }
+        const image = try linkTest(&l);
+        try testing.expectEqual(@as(u8, 0xc3), image.at(image.entry())[0]);
+        try testing.expectEqual(@as(usize, 1), l.warnings.items.len);
+    }
+}
+
+test "a manifest in the image, and the shadow stack" {
+    var arena_instance: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+
+    var options = test_options;
+    options.manifest = .{
+        .kind = .embedded,
+        .execution_level = "level='requireAdministrator' uiAccess='false'",
+        .dependencies = &.{"name='Some.Assembly'"},
+    };
+    options.cet_compatible = true;
+    var l: Linker = try .init(arena, options);
+    try l.addInput(.{ .path = "a.obj", .bytes = try testProgram(arena) });
+    const image = try linkTest(&l);
+    const start, const size = image.directoryAt(directory.resource);
+    const tree = image.at(start)[0..size];
+    try testing.expectEqual(@as(u32, resources.manifest_type), read32(tree, 16));
+    const text_at = std.mem.find(u8, image.file, "<assembly").?;
+    const text = image.file[text_at..];
+    const level = std.mem.find(u8, text, "requireAdministrator").?;
+    const dependency = std.mem.find(u8, text, "Some.Assembly").?;
+    const end = std.mem.find(u8, text, "</assembly>").?;
+    try testing.expect(level < end and dependency < end);
+
+    const debug, const debug_size = image.directoryAt(directory.debug);
+    try testing.expectEqual(@as(u32, 28), debug_size);
+    const entry = image.at(debug);
+    try testing.expectEqual(@as(u32, debug_type_ex_dll), read32(entry, 12));
+    try testing.expectEqual(@as(u32, 1), read32(image.file, read32(entry, 24)));
+}
+
+test "map and definition file" {
+    var arena_instance: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+
+    var options = test_options;
+    options.is_dll = true;
+    options.entry = .disabled;
+    options.exports = &.{ .{ .name = "f", .symbol = "f" }, .{ .name = "other", .symbol = "g" } };
+    var l: Linker = try .init(arena, options);
+    try l.addInput(.{ .path = "a.obj", .bytes = try three_functions.build(arena) });
+    _ = try linkTest(&l);
+    var map: std.Io.Writer.Allocating = .init(arena);
+    try l.writeMap(&map.writer);
+    try testing.expect(std.mem.find(u8, map.written(), "a.obj:(.text)") != null);
+    try testing.expect(std.mem.find(u8, map.written(), "                mainCRTStartup\n") != null);
+    var definitions: std.Io.Writer.Allocating = .init(arena);
+    try l.writeDefinitions(&definitions.writer);
+    try testing.expectEqualStrings(
+        \\EXPORTS
+        \\    "f" @1
+        \\    "other" = "g" @2
+        \\
+    , definitions.written());
 }
 
 test "debug directory, build id and checksum" {

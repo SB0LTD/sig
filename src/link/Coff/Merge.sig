@@ -311,7 +311,7 @@ fn write(m: *Merge) Linker.Error![]u8 {
             else
                 l.objects.items[section.object].symbols[reloc.symbol];
             const number = try m.need(symbol);
-            if (number == m.gone and section.state == .active and !mem.startsWith(u8, section.name, ".debug_")) {
+            if (number == m.gone and section.state == .active and !l.toleratesMissing(section)) {
                 try l.fail("{f}: section {s} refers to {s}, which is in a section that is left out", .{
                     l.objects.items[section.object], section.name, l.symbols.items[symbol].name,
                 });
@@ -564,8 +564,8 @@ test "two objects in one, which links as they do" {
     const inline_function = second.symbolRva(second.find("an_inline_function").?);
     const start = second.symbolRva(second.find("mainCRTStartup").?);
     const code = image[second.outputs.items[0].file_offset..];
-    try testing.expectEqual(inline_function, start + 5 + get32(code, start - 0x1000 + 1));
-    try testing.expectEqual(other, start + 10 + get32(code, start - 0x1000 + 6));
+    try testing.expectEqual(inline_function, start +% 5 +% get32(code, start - 0x1000 + 1));
+    try testing.expectEqual(other, start +% 10 +% get32(code, start - 0x1000 + 6));
     // The weak symbol still falls back to the other one.
     try testing.expectEqual(other, second.symbolRva(second.find("perhaps").?));
 }

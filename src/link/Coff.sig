@@ -6308,6 +6308,8 @@ fn mergesObjects(coff: *const Coff) bool {
 fn finishObject(coff: *Coff, image: *Image) link.Error!void {
     const comp = coff.base.comp;
     const gpa = comp.gpa;
+    // The next update would look for the object of the code alone.
+    if (comp.config.incremental) return comp.link_diags.fail("other objects go into an object file made without -fincremental", .{});
     const has_code = comp.zcu != null and !comp.config.use_llvm;
     _, const object_size = Node.known.file.location(&coff.mf).resolve(&coff.mf);
     const object = if (has_code) try gpa.dupe(u8, coff.mf.memory_map.memory[0..@intCast(object_size)]) else null;
