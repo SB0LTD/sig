@@ -3549,6 +3549,17 @@ fn buildOutputType(
         };
     }
 
+    // On macOS and WebAssembly linkers take out every function by itself anyway, and so do ours from
+    // the code of the same compilation.
+    if (target.ofmt == .coff and !create_module.resolved_options.use_llvm and create_module.resolved_options.have_zcu and
+        (create_module.opts.function_sections == true or create_module.opts.data_sections == true) and
+        switch (create_module.resolved_options.output_mode) {
+            .Exe => false,
+            .Lib => create_module.resolved_options.link_mode == .static,
+            .Obj => true,
+        })
+        fatal("-ffunction-sections and -fdata-sections are not supported for object files of Sig code in the format COFF", .{});
+
     if (linker_defsyms.items.len != 0 and
         (target.ofmt != .elf or create_module.resolved_options.use_new_linker))
         fatal("this linker does not support --defsym", .{});

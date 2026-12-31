@@ -9777,7 +9777,7 @@ fn mapInputSection(elf: *Elf, opts: struct {
         return error.UnsupportedSectionFlags;
     }
     if (opts.flags.TLS and elf.ni.tls == .none) {
-        assert(!elf.base.comp.config.any_non_single_threaded);
+        assert(!elf.base.comp.config.hasTls());
         return error.TlsSectionUnavailable;
     }
 
@@ -9996,7 +9996,32 @@ fn navMapIndex(elf: *Elf, zcu: *Zcu, nav_index: InternPool.Nav.Index) Error!Node
                 error.UnsupportedNobitsSection,
                 => return elf.base.comp.link_diags.fail("the section {q} holds something else than constants", .{name}),
             };
-            if (elf.base.comp.config.hasTls() and nav.resolved.?.@"threadlocal") {
+            const config = &elf.base.comp.config;
+            const tls = config.hasTls() and nav.resolved.?.@"threadlocal";
+            if (elf.ehdrType() == .REL and (if (is_code) config.function_sections else config.data_sections)) {
+                // The linker that gets the object file can leave each of them out.
+                const name = try gpa.print("{s}.{s}", .{
+                    if (is_code) ".text" else if (tls) ".tdata" else if (nav.resolved.?.@"const") ".data.rel.ro" else ".data",
+                    nav.fqn.toSlice(ip),
+                });
+                defer gpa.free(name);
+                if (elf.mapInputSection(.{
+                    .name = name,
+                    .flags = .{ .ALLOC = true, .EXECINSTR = is_code, .WRITE = !is_code, .TLS = tls },
+                    .entsize = 0,
+                    .type = .PROGBITS,
+                })) |shndx| break :section shndx else |err| switch (err) {
+                    else => |e| return e,
+                    error.StripSection,
+                    error.TlsSectionUnavailable,
+                    error.UnsupportedSectionFlags,
+                    error.SectionTypeConflict,
+                    error.SectionFlagsConflict,
+                    error.UnsupportedNobitsSection,
+                    => return elf.base.comp.link_diags.fail("the section {q} holds something else", .{name}),
+                }
+            }
+            if (tls) {
                 break :section elf.shndx.tdata;
             } else if (!nav.resolved.?.@"const") {
                 break :section .data;
