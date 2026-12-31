@@ -1465,6 +1465,22 @@ test "vectors: their size and alignment, of bool, and by the number of elements"
     try testing.expectError(error.Failed, testFails(&c, "typedef int v __attribute__((vector_size(32))); v f(v a) { return a; }", &.{ "-c", "-mavx2" }));
 }
 
+test "inline assembly as the headers of Windows have it" {
+    try testEverywhere(
+        \\void stop(void) { __asm__ __volatile__ ("int {$}3" :); }
+        \\void fence(void) { int b; __asm__ __volatile__ ("xchg{b %%| }al, %0" : "=m" (b) : : "eax", "memory"); }
+        \\unsigned self(void) { unsigned r; __asm__ ("mov{l %%fs:%a[o], %[r] | %[r], fs:[%[o]] }" : [r] "=r" (r) : [o] "ir" (24)); return r; }
+        \\unsigned char bit(int *p, int n) { unsigned char o; __asm__ ("bts{l %[n],%[p] | %[p],%[n]}" : [o] "=@ccc" (o), [p] "+rm" (*p) : [n] "Ir" (n)); return o; }
+    , &.{ "x86_64-windows-gnu", "x86-windows-gnu", "x86_64-linux-musl" }, "-Wall");
+    try testEverywhere(
+        \\#ifndef __SEH__
+        \\#error no tables
+        \\#endif
+        \\int handler(void *, void *, void *, void *);
+        \\int guarded(int (*f)(void)) { __asm__ volatile (".seh_handler %c0, @except" :: "i" (handler)); return f(); }
+    , &.{ "x86_64-windows-gnu", "aarch64-windows-gnu" }, "-Wall");
+}
+
 test "attributes that make another program" {
     try testEverywhere(
         \\struct s { int a; char b; };

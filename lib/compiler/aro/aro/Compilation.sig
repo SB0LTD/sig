@@ -490,6 +490,12 @@ fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
                 } else {
                     try define(w, "_X86_");
                 }
+                if (target.cpu.arch != .x86) {
+                    // Functions have tables for the unwinder. `setjmp` stays the one that looks at none of
+                    // them: what it is told about the frame would have to be what they say.
+                    try define(w, "__SEH__");
+                    try define(w, "__USE_MINGW_SETJMP_NON_SEH");
+                }
                 try define(w, "__MSVCRT__");
                 try define(w, "__MINGW32__");
             }

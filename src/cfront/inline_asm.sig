@@ -26,7 +26,7 @@ const eql = std.mem.eql;
 pub fn naked(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error![]const u8 {
     const template = try l.m.stringText(a.asm_str);
     if (a.labels.len + a.outputs.len != 0) return l.no(node, "outputs or labels of asm in a naked function");
-    if (a.inputs.len == 0 and a.clobbers.len == 0 and std.mem.find(u8, template, "%%") == null) return template;
+    if (a.inputs.len == 0 and a.clobbers.len == 0 and isPlain(l, a, template)) return template;
     const ops = try l.arena.alloc(Operand, a.inputs.len);
     for (ops, a.inputs) |*op, x| {
         const qt = x.expr.qt(l.tree);
@@ -44,6 +44,17 @@ pub fn naked(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error![]const u8 {
     return expanded(l, node, template, ops);
 }
 
+/// Nothing in it stands for something else. A colon behind the text gives `%` and, on x86, braces a
+/// meaning: `asm("int {$}3" :)`.
+fn isPlain(l: *const Lower, a: Node.AsmStmt, template: []const u8) bool {
+    const ids = l.tree.tokens.items(.id);
+    var t = a.asm_str.tok(l.tree);
+    while (true) : (t += 1) switch (ids[t]) {
+        .colon, .colon_colon => return std.mem.findAny(u8, template, "%{|}") == null,
+        .r_paren, .eof => return std.mem.find(u8, template, "%%") == null,
+        else => {},
+    };
+}
 fn expanded(l: *Lower, node: Node.Index, template: []const u8, ops: []const Operand) Error![]const u8 {
     const m = l.m;
     m.number += 1;
@@ -603,7 +614,7 @@ pub fn statement(l: *Lower, node: Node.Index, a: Node.AsmStmt) Error!void {
     const m = l.m;
     const template = try m.stringText(a.asm_str);
     const count = a.outputs.len + a.inputs.len;
-    if (count == 0 and a.labels.len == 0 and a.clobbers.len == 0 and std.mem.find(u8, template, "%%") == null) {
+    if (count == 0 and a.labels.len == 0 and a.clobbers.len == 0 and isPlain(l, a, template)) {
         _ = try l.blob(try std.fmt.allocPrint(l.arena, "{s}\n", .{template}), &.{}, .{});
         return;
     }
