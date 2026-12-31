@@ -37,7 +37,31 @@ const FrameIndex = bits.FrameIndex;
 const InnerError = codegen.Error || error{OutOfRegisters};
 
 pub fn legalizeFeatures(_: *const std.Target) *const Air.Legalize.Features {
-    return comptime &.initMany(&.{
+    return &all_features;
+}
+/// The optimizer takes these vectors whole; `generate` splits them where it does not.
+pub fn keepsVectors(zcu: *Zcu, nav: InternPool.Nav.Index) bool {
+    if (!Zcu.have_optimizer) return false;
+    if (zcu.comp.environ_map.get("SIG_OPTIMIZER")) |x| if (std.mem.eql(u8, x, "off")) return false;
+    const mod = zcu.navFileScope(nav).mod.?;
+    return mod.sanitize_thread or @import("../opt.sig").Inliner.usable(mod);
+}
+pub const vector_features: *const Air.Legalize.Features = features: {
+    var set = all_features;
+    for ([_]Air.Legalize.Feature{
+        .scalarize_cmp_vector,
+        .scalarize_cmp_vector_optimized,
+        .scalarize_select,
+        .scalarize_shr,
+        .scalarize_shr_exact,
+        .scalarize_shl,
+        .scalarize_shl_exact,
+    }) |x| set.remove(x);
+    const final = set;
+    break :features &final;
+};
+const all_features: Air.Legalize.Features = features: {
+    break :features .initMany(&.{
         .scalarize_mul_sat,
         .scalarize_div_floor,
         .scalarize_mod,
@@ -84,7 +108,7 @@ pub fn legalizeFeatures(_: *const std.Target) *const Air.Legalize.Features {
         .expand_array_splat,
         .expand_array_to_vector,
     });
-}
+};
 
 /// Set this to `false` to uncover Sema OPV bugs.
 /// https://github.com/ziglang/zig/issues/22419
@@ -1109,7 +1133,27 @@ pub fn generate(
         );
     }
 
-    const optimized = Zcu.have_optimizer and try @import("opt.sig").generate(&function, &func, &call_info);
+    var optimized = Zcu.have_optimizer and try @import("opt.sig").generate(&function, &func, &call_info);
+    var split: ?struct { air: Air, liveness: Air.Liveness } = null;
+    defer if (split) |*x| {
+        x.air.deinit(gpa);
+        x.liveness.deinit(gpa);
+    };
+    if (!optimized and keepsVectors(zcu, func.owner_nav)) {
+        // The usual way knows no such operations on vectors: again, with loops over the elements.
+        split = whole: {
+            var parts: Air = .{ .instructions = (try air.instructions.toMultiArrayList().clone(gpa)).slice(), .extra = try air.extra.clone(gpa) };
+            errdefer parts.deinit(gpa);
+            try parts.legalize(pt, &all_features);
+            const liveness_ = try Air.Liveness.analyze(zcu, parts, ip);
+            break :whole .{ .air = parts, .liveness = liveness_ };
+        };
+        function.air = split.?.air;
+        function.liveness = split.?.liveness;
+        // Nothing was a vector: it would be refused again.
+        if (split.?.air.instructions.len != air.instructions.len)
+            optimized = try @import("opt.sig").generate(&function, &func, &call_info);
+    }
     if (Zcu.have_optimizer and !optimized and @import("../opt.sig").unheard(zcu, mod, &func, air.*))
         return function.fail("-fsanitize-thread without LLVM: atomic operations in a function that cannot be translated: {s}", .{@import("../opt.sig").why});
     if (Zcu.have_optimizer and !optimized and @import("../opt.sig").mustJump(air))

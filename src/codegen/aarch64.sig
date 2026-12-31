@@ -79,6 +79,14 @@ pub const vector_features: *const Air.Legalize.Features = features: {
     var set = all_features;
     for ([_]Air.Legalize.Feature{
         .expand_loop_switch_br,
+        .expand_vector_splat,
+        .scalarize_cmp_vector,
+        .scalarize_cmp_vector_optimized,
+        .scalarize_select,
+        .scalarize_shr,
+        .scalarize_shr_exact,
+        .scalarize_shl,
+        .scalarize_shl_exact,
         .scalarize_bit_cast_array,
         .scalarize_bit_cast_padded_elems,
         .scalarize_add,

@@ -230,7 +230,7 @@ const Text = struct {
         };
         switch (m.op) {
             // Nobody asks for tables or masks here (`Options`).
-            .jump_table, .jump_entry, .vmins, .vmaxs, .vminu, .vmaxu, .vcmpeq, .vcmpgt, .vcmp, .vandn, .vblend => return error.Unsupported,
+            .jump_table, .jump_entry, .vmins, .vmaxs, .vminu, .vmaxu, .vcmpeq, .vcmpgt, .vcmp, .vandn, .vblend, .vbits, .vpack => return error.Unsupported,
             .mov => {
                 if (m.b == .imm) {
                     const x = m.b.imm;

@@ -35,7 +35,7 @@ fn context(pt: Zcu.PerThread, mod: *const Module, func_ty: InternPool.Index, air
         .mod = mod,
         .target = &mod.resolved_target.result,
         .fn_type = .fromInterned(func_ty),
-        .can = .{ .mul32 = true, .small = true, .round = true, .fma = true, .clz = true, .ctz = true, .popcnt = true, .half = true },
+        .can = .{ .mul32 = true, .small = true, .masks = true, .eq64 = true, .cmp64 = true, .ends = true, .round = true, .fma = true, .clz = true, .ctz = true, .popcnt = true, .half = true },
         .arch = .{ .aarch64 = abi },
         .tail = ir.Loc.gp(30),
         .trace = .{ .loc = ir.Loc.gp(number(Select.trace_ra)) },

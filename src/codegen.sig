@@ -110,7 +110,7 @@ pub fn legalizeFeatures(pt: Zcu.PerThread, nav_index: InternPool.Nav.Index) ?*co
         => |backend| {
             dev.check(devFeatureForBackend(backend));
             const Backend = importBackend(backend);
-            if (backend == .stage2_aarch64 and Backend.keepsVectors(zcu, nav_index)) return Backend.vector_features;
+            if ((backend == .stage2_aarch64 or backend == .stage2_x86_64) and Backend.keepsVectors(zcu, nav_index)) return Backend.vector_features;
             return Backend.legalizeFeatures(target);
         },
     }

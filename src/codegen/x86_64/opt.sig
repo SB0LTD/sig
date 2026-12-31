@@ -40,6 +40,10 @@ fn context(cg: *CodeGen, call_info: *const CodeGen.CallMCValues) front.Ctx {
             .wide = cg.hasFeature(.avx2),
             .mul32 = cg.hasFeature(.sse4_1),
             .small = cg.hasFeature(.avx2),
+            .masks = true,
+            .eq64 = cg.hasFeature(.sse4_1),
+            .cmp64 = cg.hasFeature(.sse4_2),
+            .ends = cg.hasFeature(.sse4_1),
             .round = cg.hasFeature(.sse4_1),
             .fma = cg.hasFeature(.fma),
             .clz = cg.hasFeature(.lzcnt),
@@ -749,6 +753,17 @@ const Sink = struct {
                 else
                     try cg.asmRegisterRegisterImmediate(s.fl(.cmp, ty), r(m.d, ty), r(m.b.reg, ty), by);
             },
+            .vbits => {
+                const d = r(m.d, .i32);
+                const a = r(m.a, m.from);
+                switch (m.from.elem()) {
+                    .i8 => try cg.asmRegisterRegister(if (s.avx) .{ .vp_b, .movmsk } else .{ .p_b, .movmsk }, d, a),
+                    .i32, .f32 => try cg.asmRegisterRegister(if (s.avx) .{ .v_ps, .movmsk } else .{ ._ps, .movmsk }, d, a),
+                    .i64, .f64 => try cg.asmRegisterRegister(if (s.avx) .{ .v_pd, .movmsk } else .{ ._pd, .movmsk }, d, a),
+                    else => return error.Unsupported,
+                }
+            },
+            .vpack => try s.three(if (s.avx) .{ .vp_b, .ackssw } else .{ .p_b, .ackssw }, &m),
             .vblend => try cg.asmRegisterRegisterRegisterRegister(.{ .vp_b, .blendv }, r(m.d, ty), r(m.a, ty), r(m.b.reg, ty), r(@intCast(m.imm), ty)),
             .splat => {
                 const x = r(m.b.reg, .v4f32);
