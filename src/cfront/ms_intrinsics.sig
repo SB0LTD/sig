@@ -313,15 +313,16 @@ const Call = struct {
         const ty: Ty = .int(@as(u32, 1) << @intCast(size));
         const at = try c.as(0, l.ptr, false);
         const v = if (reads) none else try c.as(1, ty, false);
+        const wide_: u8 = if (c.is64()) 'r' else 'e';
         const text = if (c.isArm())
             (if (reads)
                 [_][]const u8{ "\tldrb w0, [x18, x1]\n", "\tldrh w0, [x18, x1]\n", "\tldr w0, [x18, x1]\n", "\tldr x0, [x18, x1]\n" }
             else
                 [_][]const u8{ "\tstrb w0, [x18, x1]\n", "\tstrh w0, [x18, x1]\n", "\tstr w0, [x18, x1]\n", "\tstr x0, [x18, x1]\n" })[size]
         else if (reads)
-            try l.m.fmtText("\t{s} %{s}:(%rcx), {s}\n", .{ ([_][]const u8{ "movzbl", "movzwl", "movl", "movq" })[size], base_, if (size == 3) "%rax" else "%eax" })
+            try l.m.fmtText("\t{s} %{s}:(%{c}cx), {s}\n", .{ ([_][]const u8{ "movzbl", "movzwl", "movl", "movq" })[size], base_, wide_, if (size == 3) "%rax" else "%eax" })
         else
-            try l.m.fmtText("\t{s} {s}, %{s}:(%rcx)\n", .{ ([_][]const u8{ "movb", "movw", "movl", "movq" })[size], ([_][]const u8{ "%al", "%ax", "%eax", "%rax" })[size], base_ });
+            try l.m.fmtText("\t{s} {s}, %{s}:(%{c}cx)\n", .{ ([_][]const u8{ "movb", "movw", "movl", "movq" })[size], ([_][]const u8{ "%al", "%ax", "%eax", "%rax" })[size], base_, wide_ });
         // On both the number is in register 1, and the value in register 0.
         if (reads) return .{ .v = (try l.blob(text, &.{.{ at, Loc.gp(1) }}, .{ .ret = .{ .{ .ty = ty, .loc = Loc.gp(0) }, .{} } }))[0] };
         _ = try l.blob(text, &.{ .{ v, Loc.gp(0) }, .{ at, Loc.gp(1) } }, .{});
@@ -372,7 +373,7 @@ const Call = struct {
             const to = try c.arg(0);
             const leaf = try c.as(1, .i32, false);
             const part = if (name.len == 9) try c.as(2, .i32, false) else try l.con(.i32, 0);
-            _ = try l.blob("\tcpuid\n\tmovl %eax, (%rsi)\n\tmovl %ebx, 4(%rsi)\n\tmovl %ecx, 8(%rsi)\n\tmovl %edx, 12(%rsi)\n", &.{ .{ to, Loc.gp(6) }, .{ leaf, Loc.gp(0) }, .{ part, Loc.gp(1) } }, .{ .gp = 0xf });
+            _ = try l.blob(if (c.is64()) "\tcpuid\n\tmovl %eax, (%rsi)\n\tmovl %ebx, 4(%rsi)\n\tmovl %ecx, 8(%rsi)\n\tmovl %edx, 12(%rsi)\n" else "\tcpuid\n\tmovl %eax, (%esi)\n\tmovl %ebx, 4(%esi)\n\tmovl %ecx, 8(%esi)\n\tmovl %edx, 12(%esi)\n", &.{ .{ to, Loc.gp(6) }, .{ leaf, Loc.gp(0) }, .{ part, Loc.gp(1) } }, .{ .gp = 0xf });
             l.touch(Loc.gp(3));
             return .none;
         }
