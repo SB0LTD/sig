@@ -290,6 +290,8 @@ numbered: u32 = 0,
 lto: Lto = .{},
 /// Sections `.sig_lto` of other files, and whose functions may be mixed with those of this one.
 packages: []const u8 = "",
+/// The same from members of archives.
+archived: []const u8 = "",
 key: opt.lto.Key = @splat(0),
 
 /// A variable of a function that lives as long as the program, or a static compound literal.
@@ -762,6 +764,7 @@ pub fn run(m: *Module) Error!void {
         }
     }
     if (m.o.lto) try Lto.write(m);
+    try Lto.end(m);
     if (m.pool.items.len != 0) try m.section("", .rodata, false, "");
     for (m.pool.items) |c| {
         try m.alignTo(m.even(c.alignment));

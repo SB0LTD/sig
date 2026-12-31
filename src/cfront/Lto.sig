@@ -27,6 +27,9 @@ names: std.StringHashMapUnmanaged(Entry) = .empty,
 links: std.StringHashMapUnmanaged(*Module.Global) = .empty,
 /// What `callee` numbers stand for that this file does not declare.
 callees: std.AutoHashMapUnmanaged(u32, []const u8) = .empty,
+/// Functions of archives that were copied. Their members stay part of the program: more than these
+/// functions may be in them, and what runs before `main`.
+pulled: std.StringHashMapUnmanaged(void) = .empty,
 
 pub const Pack = struct {
     symbols: []const lto.Symbol,
@@ -34,12 +37,13 @@ pub const Pack = struct {
     /// This file's number for each symbol: as a function to call, and behind those as an address.
     table: []u32,
 };
-const Entry = struct { pack: *Pack, body: lto.Packed, state: enum { unknown, no, yes } = .unknown, made: ?*const Inline.Fn = null };
+const Entry = struct { pack: *Pack, archived: bool, body: lto.Packed, state: enum { unknown, no, yes } = .unknown, made: ?*const Inline.Fn = null };
 
 pub fn deinit(x: *Lto, gpa: std.mem.Allocator) void {
     x.names.deinit(gpa);
     x.links.deinit(gpa);
     x.callees.deinit(gpa);
+    x.pulled.deinit(gpa);
 }
 
 fn wrong(m: *Module) Error {
@@ -49,12 +53,18 @@ fn wrong(m: *Module) Error {
 /// Reads `m.packages`, once everything at file level is declared.
 pub fn open(m: *Module) Error!void {
     const x = &m.lto;
-    if (m.packages.len == 0 or machine.isWasm(m.arch)) return;
+    if (m.packages.len == 0 and m.archived.len == 0) return;
     for (m.globals.values()) |g| {
         const e = try x.links.getOrPut(m.gpa, g.link);
         if (!e.found_existing or !e.value_ptr.*.isDefined()) e.value_ptr.* = g;
     }
-    var in: lto.In = .{ .bytes = m.packages };
+    try read(m, m.packages, false);
+    // An object without a type for the name cannot ask for the member.
+    if (!machine.isWasm(m.arch)) try read(m, m.archived, true);
+}
+fn read(m: *Module, bytes: []const u8, archived: bool) Error!void {
+    const x = &m.lto;
+    var in: lto.In = .{ .bytes = bytes };
     while (lto.Package.next(&in) catch return wrong(m)) |p| {
         // Another processor or system: nothing of it may be mixed with this.
         if (!std.mem.eql(u8, &p.key, &m.key)) continue;
@@ -72,7 +82,7 @@ pub fn open(m: *Module) Error!void {
             if (e.found_existing) {
                 // Nobody knows which one the linker will take.
                 e.value_ptr.state = .no;
-            } else e.value_ptr.* = .{ .pack = pack, .body = f };
+            } else e.value_ptr.* = .{ .pack = pack, .archived = archived, .body = f };
         }
     }
 }
@@ -104,7 +114,12 @@ fn make(m: *Module, e: *const Entry) Error!?*const Inline.Fn {
     for (insts) |*i| if ((i.op == .call or i.op == .sym) and i.aux != none) {
         const y = e.pack.symbols[i.aux];
         // A static thing of this file with the same name is another one.
-        if (y.kind != .bytes) if (m.lto.links.get(y.name)) |g| if (g.isLocal()) return null;
+        if (y.kind != .bytes) if (m.lto.links.get(y.name)) |g| {
+            if (g.isLocal()) return null;
+        } else if (machine.isWasm(m.arch)) {
+            // Its type is not known.
+            return null;
+        };
         if (i.op == .sym) i.aux += n;
     };
     const k = try m.arena.create(Inline.Fn);
@@ -122,6 +137,7 @@ fn make(m: *Module, e: *const Entry) Error!?*const Inline.Fn {
         },
         .blobs = &.{},
         .outside = e.pack,
+        .pulled = if (e.archived) e.pack.symbols[e.body.symbol].name else null,
     };
     m.numbered += 1;
     return k;
@@ -170,7 +186,7 @@ const Writer = struct {
 
 /// The section with what other files may copy.
 pub fn write(m: *Module) Error!void {
-    if (machine.isWasm(m.arch) or !m.o.optimize) return;
+    if (!m.o.optimize) return;
     const gpa = m.gpa;
     var w: Writer = .{ .b = .{ .symbols = .{ .mem = &.{} }, .functions = .{ .mem = &.{} } }, .links = undefined };
     defer {
@@ -229,11 +245,17 @@ pub fn write(m: *Module) Error!void {
     try w.b.finish(m.key, &out);
     switch (m.format) {
         // Linkers leave these out of what they make.
-        .elf => try m.print("\t.section .sig_lto,\"e\",{c}progbits\n", .{m.sigil()}),
+        .elf => if (machine.isWasm(m.arch)) try m.print("\t.section .sig_lto,\"\",@\n", .{}) else try m.print("\t.section .sig_lto,\"e\",{c}progbits\n", .{m.sigil()}),
         .coff => try m.print("\t.section .sig_lto,\"yn\"\n", .{}),
         .macho => try m.print("\t.section __DWARF,__sig_lto,regular,debug\n", .{}),
     }
     try m.writeBytes(out.slice());
+}
+
+/// Asks for the members of archives that functions were copied from.
+pub fn end(m: *Module) Error!void {
+    var it = m.lto.pulled.keyIterator();
+    while (it.next()) |name| try m.print("\t.globl {s}\n", .{try m.quoted(name.*)});
 }
 
 fn isShared(m: *Module, g: *const Module.Global) bool {
@@ -272,6 +294,8 @@ fn share(m: *Module, w: *Writer, g: *const Module.Global, k: *const Inline.Fn) E
     const n: u32 = @intCast(w.links.len);
     const table = try s.fill(u32, 2 * @as(usize, n), none);
     for (f.insts[0..f.n]) |*i| {
+        // The type of a call by address has a number of this file.
+        if (i.op == .call and i.block != none and i.aux == none and machine.isWasm(m.arch)) return error.Unsupported;
         if ((i.op != .call and i.op != .sym) or i.aux == none or i.block == none) continue;
         if (i.aux >= n) return error.Unsupported;
         const is_address = i.op == .sym;

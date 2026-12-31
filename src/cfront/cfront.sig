@@ -45,6 +45,8 @@ pub const Job = struct {
     args: []const []const u8,
     /// `-flto`: the sections `.sig_lto` of the program's other files (Lto.sig).
     packages: []const u8 = "",
+    /// The same from members of archives.
+    archived: []const u8 = "",
     messages: std.ArrayList(Message) = .empty,
 
     pub fn fail(job: *Job, comptime fmt: []const u8, args: anytype) error{ OutOfMemory, Failed } {
@@ -319,7 +321,7 @@ fn avrArch(cpu: *const std.Target.Cpu) u32 {
     return 2;
 }
 /// Whether an access has to be at a multiple of its size, or is slow where it is not.
-fn strict(cpu: *const std.Target.Cpu) bool {
+pub fn strict(cpu: *const std.Target.Cpu) bool {
     return switch (cpu.arch) {
         .riscv64, .riscv32 => !cpu.has(.riscv, .unaligned_access),
         .loongarch64 => !cpu.has(.loongarch, .unaligned_access),
@@ -821,6 +823,7 @@ fn generate(job: *Job, x: *Flags, comp: *aro.Compilation, tree: *const aro.Tree,
             .lse = x.cpu.arch == .aarch64 and x.cpu.has(.aarch64, .lse),
             .o = o.*,
             .packages = job.packages,
+            .archived = job.archived,
             .key = packageKey(job.target, &x.cpu, o),
             .main_path = path,
             .out = .init(job.gpa),
@@ -862,9 +865,12 @@ fn generate(job: *Job, x: *Flags, comp: *aro.Compilation, tree: *const aro.Tree,
 }
 
 /// Functions may be mixed where this is the same: the machine, and what the code may count on.
-fn packageKey(target: *const std.Target, cpu: *const std.Target.Cpu, o: *const Module.Options) opt.lto.Key {
+pub fn packageKey(target: *const std.Target, cpu: *const std.Target.Cpu, o: *const Module.Options) opt.lto.Key {
+    return keyOf(target, cpu, o.strict_align, o.trap_undefined, o.hosted);
+}
+pub fn keyOf(target: *const std.Target, cpu: *const std.Target.Cpu, strict_align: bool, trap_undefined: bool, hosted: bool) opt.lto.Key {
     var key: opt.lto.Key = undefined;
-    const facts = [_]u8{ @intFromBool(o.strict_align), @intFromBool(o.trap_undefined), @intFromBool(o.hosted) };
+    const facts = [_]u8{ @intFromBool(strict_align), @intFromBool(trap_undefined), @intFromBool(hosted) };
     const parts = [_][]const u8{ @tagName(cpu.arch), std.mem.asBytes(&cpu.features.ints), @tagName(target.os.tag), @tagName(target.abi), @tagName(target.ofmt), &facts };
     for (0..2) |k| {
         var h: std.hash.XxHash64 = .init(k);
@@ -1509,6 +1515,45 @@ test "C: small functions are copied to their callers" {
         const plain = try testCompile(&c, inline_source, .c, &.{ "-O2", "-S", "-fno-inline" });
         inline for (.{ "half:", "step:" }) |x| try testing.expect(std.mem.find(u8, plain, "\n" ++ _u ++ x) != null);
         _ = try testCompile(&c, inline_source, .c, &.{ "-O2", "-c", "-fPIC" });
+    }
+}
+
+test "-flto: C and C++ copy from each other, and what is in an archive stays asked for" {
+    const packages = @import("packages.sig");
+    const c_file =
+        \\int step(int x) { return x * 7 + 3; }
+        \\
+    ;
+    const cc_file =
+        \\template <class T> static inline T twice(T x) { return x + x; }
+        \\extern "C" int leap(int x) { return twice(x) + 1; }
+        \\int over(int x) { return x ^ 0x55; }
+        \\
+    ;
+    const c_user =
+        \\int leap(int), step(int);
+        \\int run(int x) { return leap(x) + step(x); }
+        \\
+    ;
+    const cc_user =
+        \\extern "C" int step(int); int over(int);
+        \\extern "C" int run(int x) { return step(x) + over(x); }
+        \\
+    ;
+    inline for (.{ "x86_64-linux-gnu", "aarch64-linux-gnu", "x86_64-windows-gnu", "aarch64-macos", "wasm32-wasi-musl" }) |triple| {
+        var c: Case = try .init(triple);
+        defer c.deinit();
+        var list: std.ArrayList(u8) = .empty;
+        defer list.deinit(testing.allocator);
+        try packages.collect(testing.allocator, &list, try testCompile(&c, c_file, .c, &.{ "-O2", "-c", "-flto" }), c.target.ofmt);
+        try packages.collect(testing.allocator, &list, try testCompile(&c, cc_file, .cpp, &.{ "-O2", "-c", "-flto" }), c.target.ofmt);
+        inline for (.{ .{ c_user, .c }, .{ cc_user, .cpp } }) |user| {
+            const text = try testCompileWith(&c, user[0], user[1], &.{ "-O2", "-S", "-flto" }, list.items);
+            for ([_][]const u8{ "call\tstep", "call step", "call leap", "callq", "bl step", "bl leap", "bl _step", "bl _leap", "call _Z4overi", "bl _Z4overi" }) |x| if (std.mem.find(u8, text, x) != null) {
+                std.debug.print("{s}\n{s}: still in it: {s}\n", .{ text, triple, x });
+                return error.TestUnexpectedResult;
+            };
+        }
     }
 }
 

@@ -81,8 +81,37 @@ pub fn collect(gpa: Allocator, out: *std.ArrayList(u8), bytes: []const u8, forma
                 at += size;
             }
         },
+        .wasm => {
+            if (!std.mem.startsWith(u8, bytes, "\x00asm") or bytes.len < 8) return error.Invalid;
+            var at: u64 = 8;
+            while (at < bytes.len) {
+                const kind = (try v.at(at, 1))[0];
+                at += 1;
+                const size = try leb(v, &at);
+                const end = at + size;
+                _ = try v.at(at, size);
+                if (kind == 0) {
+                    const len = try leb(v, &at);
+                    if (at > end or len > end - at) return error.Invalid;
+                    if (std.mem.eql(u8, try v.at(at, len), ".sig_lto")) try out.appendSlice(gpa, try v.at(at + len, end - at - len));
+                }
+                at = end;
+            }
+        },
         else => {},
     }
+}
+
+/// A number of WebAssembly, of at most 32 bits.
+fn leb(v: View, at: *u64) error{Invalid}!u32 {
+    var r: u64 = 0;
+    for (0..5) |k| {
+        const b = (try v.at(at.*, 1))[0];
+        at.* += 1;
+        r |= @as(u64, b & 0x7f) << @intCast(7 * k);
+        if (b < 0x80) return std.math.cast(u32, r) orelse error.Invalid;
+    }
+    return error.Invalid;
 }
 
 /// Of the ELF section whose header is at `h`.
@@ -96,8 +125,8 @@ test "a damaged object is an error" {
     defer out.deinit(gpa);
     var bytes: [300]u8 = undefined;
     var prng: std.Random.DefaultPrng = .init(1);
-    const starts = [_][]const u8{ "\x7fELF\x02\x01", "\x7fELF\x01\x02", "\x64\x86\x02\x00", "\xcf\xfa\xed\xfe" };
-    for (starts, [_]std.Target.ObjectFormat{ .elf, .elf, .coff, .macho }) |start, format| {
+    const starts = [_][]const u8{ "\x7fELF\x02\x01", "\x7fELF\x01\x02", "\x64\x86\x02\x00", "\xcf\xfa\xed\xfe", "\x00asm\x01\x00\x00\x00" };
+    for (starts, [_]std.Target.ObjectFormat{ .elf, .elf, .coff, .macho, .wasm }) |start, format| {
         for (0..300) |_| {
             for (&bytes) |*b| b.* = if (prng.random().boolean()) prng.random().int(u8) else 0;
             @memcpy(bytes[0..start.len], start);

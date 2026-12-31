@@ -35,6 +35,8 @@ pub const Fn = struct {
     blobs: []const Blob,
     /// From another file: its symbols.
     outside: ?*const Lto.Pack = null,
+    /// Its name for the linker, if it is in an archive.
+    pulled: ?[]const u8 = null,
 };
 
 pub fn deinit(x: *Inline, gpa: std.mem.Allocator) void {
@@ -176,6 +178,10 @@ pub const Host = struct {
     pub fn symbols(h: *Host, k: *const whole.Kept) ir.Error![]const u32 {
         const x = &h.m.inl;
         const of: *const Fn = @alignCast(@fieldParentPtr("kept", k));
+        if (of.pulled) |name| h.m.lto.pulled.put(h.m.gpa, name, {}) catch |e| {
+            h.failure = e;
+            return error.Unsupported;
+        };
         return (if (of.outside != null) Lto.numbers(h.m, of) else h.numbers(of, x)) catch |e| {
             h.failure = e;
             return error.Unsupported;

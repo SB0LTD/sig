@@ -383,11 +383,19 @@ fn generateWaiting(pt: Zcu.PerThread) (Allocator.Error || Io.Cancelable)!void {
     const io = comp.io;
     const in = if (zcu.inliner) |*x| x else return;
     if (zcu.failed_analysis.count() == 0 and zcu.transitive_failed_analysis.count() == 0) {
+        const lto = @import("../codegen/lto.sig");
+        if (comp.lto_parts) |*x| {
+            if (!x.sig_ready.isSet()) try lto.findExports(in, zcu);
+            try x.c_ready.wait(io);
+            try lto.take(in, pt, x.c);
+        }
+        defer if (comp.lto_parts) |*x| x.sig_ready.set(io);
         var next: std.atomic.Value(usize) = .init(0);
         var group: Io.Group = .init;
         defer group.cancel(io);
         for (0..@min(32, in.waiting.items.len / 16 + 1)) |_| group.async(io, workerSummarize, .{ zcu, &next });
         try group.await(io);
+        if (comp.lto_parts) |*x| x.give(comp.gpa, io, try lto.give(in, zcu));
     }
     for (in.waiting.items) |*w| {
         const codegen_task = try zcu.codegen_task_pool.start(zcu, w.func, &w.air, true);

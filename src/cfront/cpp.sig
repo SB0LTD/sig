@@ -686,6 +686,12 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
         .out = &c.out.writer,
         .mem = mem,
         .inlining = inlining,
+        .lto = .{
+            .packages = job.packages,
+            .archived = job.archived,
+            .key = cfront.packageKey(job.target, &x.cpu, o),
+            .write = o.lto and o.optimize,
+        },
         .path = in.source,
         .caps = scaled(cxx.module.Caps{}, in.part),
     }) catch |e| return broken(job, e);
