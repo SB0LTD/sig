@@ -382,7 +382,7 @@ fn processor(job: *Job, x: *const cfront.Flags, s: *Setup) Error!void {
         const wide = cpu.arch == .sparc64;
         try s.text.print(arena, define, .{"__LONG_DOUBLE_128__"});
         if (!wide) try s.text.print(arena, define, .{if (cpu.has(.sparc, .v9)) "__sparc_v9__" else "__sparc_v8__"});
-        for ([_][]const u8{ "1", "2", "4", "8" }) |n| if (wide or n[0] != '8') try s.text.print(arena, "#define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_{s} 1\n", .{n});
+        if (!hasLocks(cpu)) for ([_][]const u8{ "1", "2", "4", "8" }) |n| if (wide or n[0] != '8') try s.text.print(arena, "#define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_{s} 1\n", .{n});
     } else if (cpu.arch == .m68k) {
         const F = std.Target.m68k.Feature;
         const Pair = struct { F, []const u8 };
@@ -538,6 +538,11 @@ const Files = struct {
     }
 };
 
+/// A processor that changes nothing at once that several threads share: the library does it.
+fn hasLocks(cpu: *const std.Target.Cpu) bool {
+    return cpu.arch == .sparc and !cpu.hasAny(.sparc, &.{ .v9, .hasleoncasa });
+}
+
 // One file.
 
 fn whole(job: *Job, x: *cfront.Flags) Error!void {
@@ -549,6 +554,7 @@ fn whole(job: *Job, x: *cfront.Flags) Error!void {
         else => "C++",
     }});
     if (x.short_wchar) target.short_wchar = true;
+    target.locks = hasLocks(&x.cpu);
     var arena: std.heap.ArenaAllocator = .init(job.gpa);
     defer arena.deinit();
     var s = try setup(job, x);
@@ -747,8 +753,6 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
     const t = job.target;
     const o = &x.o;
     if (t.cpu.arch.isBpf()) {
-        // What an object for the kernel has besides, its types and checks, is made from a tree of Aro.
-        if (t.os.tag != .solana and x.emit == .object) return job.fail("zpm's front end makes only assembly (-S) for the kernel's BPF yet", .{});
         // The names of sections mean something to the kernel's loaders. Solana's linker keeps whole
         // sections, and refuses a variable only where something uses it.
         o.function_sections = t.os.tag == .solana;
@@ -927,11 +931,27 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
     const text = c.out.written();
     if (o.general_only) try @import("driver.sig").checkGeneral(job, text);
     if (x.emit == .assembly) return cfront.writeOut(job, x.output, text);
-    return cfront.assembleTo(job, x, text, null) catch |e| {
+    var types: Described = .{ .m = &m };
+    return cfront.assembleModule(job, x, text, null, if (c.isKernel()) .{ .ctx = &types, .run = Described.run } else null) catch |e| {
+        if (types.full) return error.NoSpace;
         if (e == error.Failed) s.failed = true;
         return e;
     };
 }
+/// For the kernel: what the object says of the types of the program.
+const Described = struct {
+    m: *cxx.module.Module,
+    /// There was no room for the layout of one.
+    full: bool = false,
+
+    fn run(ctx: *anyopaque, arena: Allocator, out: *@import("sig_asm").Output) error{ OutOfMemory, NoSpace }!?[]const u8 {
+        const x: *Described = @ptrCast(@alignCast(ctx));
+        return @import("bpf_types.sig").complete(x.m, arena, out) catch |e| {
+            x.full = e == error.NoSpace;
+            return e;
+        };
+    }
+};
 
 /// Files and lines of positions, for `.loc` and the entries of variables.
 const Lines = struct {
@@ -1379,6 +1399,56 @@ test "C by -fc-front=zpm for other systems and processors" {
     };
     // The number is a part of the instruction.
     try expectParts(try testTextAs(a, .c, kernel, "bpfel-freestanding", &.{ "-fc-front=zpm", "-S", "-O2" }), &.{ "go:", "0x0000000500000085" });
+}
+
+test "the preprocessor of C and assembly by -fc-front=zpm" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const front = "-fc-front=zpm";
+    const triple = "x86_64-linux-gnu";
+    const source = "#define HERE(x) x /* gone */ + 1\n#define GONE 1\n#undef GONE\nint a = HERE(2); // says\n";
+    const all = try testTextAs(a, .c, source, triple, &.{ front, "-E", "-dM", "-DGIVEN=5" });
+    try expectParts(all, &.{ "#define HERE(x) x + 1\n", "#define GIVEN 5\n", "#define __x86_64__ 1\n" });
+    try std.testing.expect(std.mem.find(u8, all, "GONE") == null and std.mem.find(u8, all, "int a") == null);
+    try expectParts(try testTextAs(a, .c, source, triple, &.{ front, "-E", "-dD" }), &.{ "#define HERE(x) x + 1\n", "#undef GONE\n", "int a = 2 + 1;" });
+    const plain = try testTextAs(a, .c, source, triple, &.{ front, "-E", "-P" });
+    try std.testing.expect(std.mem.find(u8, plain, "int a = 2 + 1;") != null and std.mem.findScalar(u8, plain, '#') == null);
+    try expectParts(try testTextAs(a, .c, source, triple, &.{ front, "-E", "-C" }), &.{"// says"});
+    const bare = try testTextAs(a, .c, "__x86_64__ __STDC__ GIVEN\n", triple, &.{ front, "-E", "-P", "-undef", "-DGIVEN=7" });
+    try expectParts(bare, &.{ "__x86_64__", "7" });
+    // A file for assembly: lines stay lines, and `#` may begin a comment.
+    const assembly =
+        \\#ifndef __ASSEMBLER__
+        \\#error
+        \\#endif
+        \\#define FUNC(name) .globl name; name:
+        \\#define NOTHING
+        \\  .text
+        \\NOTHING FUNC(first)
+        \\  movl $1, %eax # it's a comment
+        \\  ret
+        \\
+    ;
+    const text = try testTextAs(a, .assembly_with_cpp, assembly, triple, &.{ front, "-S" });
+    try expectParts(text, &.{ "first", ":", "movl $1, %eax" });
+    try std.testing.expect(std.mem.find(u8, text, "NOTHING") == null);
+    try std.testing.expect(starts(u8, try testTextAs(a, .assembly_with_cpp, assembly, triple, &.{ front, "-c" }), "\x7fELF"));
+}
+
+test "what C says of systems, by -fc-front=zpm" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const front = "-fc-front=zpm";
+    try expectParts(try testTextAs(a, .c, "int shared[3]; int own = 1;\n", "x86_64-linux-gnu", &.{ front, "-S", "-fcommon" }), &.{ "\t.comm shared, 12, ", "own:" });
+    const small = "enum e { one, two }; _Static_assert(sizeof(enum e) == 1 && sizeof(L'a') == 2, \"\"); int f(void) { return two; }\n";
+    try expectParts(try testTextAs(a, .c, small, "x86_64-linux-gnu", &.{ front, "-S", "-fshort-enums", "-fshort-wchar" }), &.{"f:"});
+    const handler = "extern int count; __attribute__((interrupt)) void tick(void *frame) { count++; }\n";
+    try expectParts(try testTextAs(a, .c, handler, "x86_64-freestanding", &.{ front, "-S", "-O2", "-mgeneral-regs-only" }), &.{ "tick:", "iretq" });
+    try expectParts(try testTextAs(a, .c, "extern int count; __attribute__((interrupt)) void tick(void) { count++; }\n", "riscv64-freestanding", &.{ front, "-S", "-O2" }), &.{ "tick:", "mret" });
+    const device = "extern int count; __attribute__((signal)) void __vector_1(void) { count++; }\nconst __attribute__((progmem)) char table[] = { 1, 2 };\n";
+    try expectParts(try testTextAs(a, .c, device, "avr-freestanding", &.{ front, "-S", "-O2" }), &.{ "__vector_1:", "reti", ".progmem.data" });
 }
 
 test "more room for everything" {

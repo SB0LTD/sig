@@ -1151,7 +1151,7 @@ fn generate(job: *Job, x: *Flags, comp: *aro.Compilation, tree: *const aro.Tree,
         const text = m.out.written();
         if (o.general_only) try command.checkGeneral(job, text);
         if (x.emit == .assembly) return writeOut(job, x.output, text);
-        return assembleModule(job, x, text, null, &m) catch |e| {
+        return assembleModule(job, x, text, null, bpf_object.after(&m)) catch |e| {
             // Better no lines than no program.
             if (e == error.Failed and o.debug_lines) {
                 o.debug_lines = false;
@@ -1228,8 +1228,8 @@ pub fn without(f: opt.select.Features, general: bool) opt.select.Features {
 pub fn assembleTo(job: *Job, x: *const Flags, text: []const u8, path: ?[]const u8) Error!void {
     return assembleModule(job, x, text, path, null);
 }
-/// `module`: where the text comes from, if it was C. For the kernel its types go into the object.
-fn assembleModule(job: *Job, x: *const Flags, text: []const u8, path: ?[]const u8, module: ?*Module) Error!void {
+/// `after`: for the kernel, who knows the types of the program, which go into the object.
+pub fn assembleModule(job: *Job, x: *const Flags, text: []const u8, path: ?[]const u8, after: ?bpf_object.After) Error!void {
     const gpa = job.gpa;
     if (x.check or x.header) return;
     if (x.asm_text.items.len != 0 and job.language.isAssembly()) {
@@ -1281,9 +1281,7 @@ fn assembleModule(job: *Job, x: *const Flags, text: []const u8, path: ?[]const u
         out.flags |= headerFlags(job.target);
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
-        if (module) |m| if (m.isKernel()) {
-            if (try bpf_object.complete(m, arena.allocator(), &out)) |what| return job.fail("{s}", .{what});
-        };
+        if (after) |who| if (who.run(who.ctx, arena.allocator(), &out) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.Failed) |what| return job.fail("{s}", .{what});
         const other = if (x.split == .file) x.o.split else null;
         if (other) |dwo| {
             // Copies of the lists, no more.
@@ -1359,6 +1357,7 @@ const Case = struct {
             .cpu_features = if (std.mem.startsWith(u8, triple, "avr-")) "atmega328p" else null,
         });
         c.target = try std.sig.system.resolveTargetQuery(testing.io, c.arena.allocator(), query, &diags);
+        try c.chooseFront();
         return c;
     }
     fn initBpf(comptime triple: []const u8, cpu: []const u8) !Case {
@@ -1367,7 +1366,16 @@ const Case = struct {
         var diags: std.sig.system.ResolveTargetDiagnostics = .none;
         const query: std.Target.Query = try .parse(.{ .arch_os_abi = triple, .cpu_features = cpu });
         c.target = try std.sig.system.resolveTargetQuery(testing.io, c.arena.allocator(), query, &diags);
+        try c.chooseFront();
         return c;
+    }
+    /// SIG_C_FRONT around these tests says who reads the C of all of them.
+    fn chooseFront(c: *Case) !void {
+        const name = testing.environ.getAlloc(c.arena.allocator(), "SIG_C_FRONT") catch |e| switch (e) {
+            error.EnvironmentVariableMissing => return,
+            else => return e,
+        };
+        try c.env.put("SIG_C_FRONT", name);
     }
     fn deinit(c: *Case) void {
         c.env.deinit();
@@ -2215,9 +2223,12 @@ const kernel_source = bpf_source ++
 test "C to an object: every version of BPF for Linux" {
     inline for (.{ "bpfel-freestanding-none", "bpfeb-freestanding-none" }) |triple| {
         for ([_][]const u8{ "v1", "v2", "v3", "v4" }) |cpu| {
-            for ([_][]const u8{ "-O0", "-O2" }) |level| {
+            for ([_][2][]const u8{ .{ "aro", "-O0" }, .{ "aro", "-O2" }, .{ "zpm", "-O0" }, .{ "zpm", "-O2" } }) |way| {
+                const level = way[1];
+                errdefer std.debug.print("{s} {s} {s} {s}\n", .{ triple, cpu, way[0], level });
                 var c: Case = try .initBpf(triple, cpu);
                 defer c.deinit();
+                try c.env.put("SIG_C_FRONT", way[0]);
                 const object = try testCompile(&c, kernel_source, .c, &.{ level, "-c", "-g", "-ffunction-sections" });
                 const magic = if (c.target.cpu.arch == .bpfeb) "\xeb\x9f\x01\x00" else "\x9f\xeb\x01\x00";
                 // The types, and which function has which.
@@ -2241,8 +2252,12 @@ test "C to an object: every version of BPF for Linux" {
     }
 }
 test "C for Linux' eBPF: what is refused" {
+    for ([_][]const u8{ "aro", "zpm" }) |name| try refusedForKernel(name);
+}
+fn refusedForKernel(name: []const u8) !void {
     var c: Case = try .initBpf("bpfel-freestanding-none", "v3");
     defer c.deinit();
+    try c.env.put("SIG_C_FRONT", name);
     const program = "int f(void *c) __attribute__((section(\"xdp\"))); ";
     for ([_][2][]const u8{
         .{ "double g(double x) { return x / 3; }\n", "__divdf3" },
@@ -2262,6 +2277,55 @@ test "C for Linux' eBPF: what is refused" {
         return error.TestUnexpectedResult;
     }
 }
+test "C for Linux' eBPF by zpm's front end: sections, maps and types" {
+    var c: Case = try .initBpf("bpfel-freestanding-none", "v3");
+    defer c.deinit();
+    try c.env.put("SIG_C_FRONT", "zpm");
+    const source =
+        \\#define SEC(name) __attribute__((section(name), used))
+        \\struct inner { int fresh_field : 3, : 5, second_field : 7; union { long of_union; char also[4]; }; };
+        \\struct outer { struct inner *there; struct inner here; struct only_declared *far; _Bool flag; double real; };
+        \\struct { int (*type)[2]; struct outer *value; } a_map SEC(".maps");
+        \\const volatile int wanted; int zeros[4] SEC(".data.own");
+        \\extern const void of_kernel __attribute__((section(".ksyms")));
+        \\__attribute__((noinline)) int helper(struct outer *named, int) { return named->flag; }
+        \\SEC("socket") int program(void *ctx) { struct outer o = {}; char big[100], other[100]; __builtin_memset(big, 3, 100); __builtin_memcpy(other, big, 100); return helper(&o, wanted) + zeros[1] + other[7] + (int)(long)&of_kernel; }
+        \\
+    ;
+    for ([_][]const u8{ "-O0", "-O2" }) |level| {
+        const object = try testCompile(&c, source, .c, &.{ level, "-c" });
+        for ([_][]const u8{ "a_map", "inner", "outer", "fresh_field", "second_field", "of_union", "only_declared", "_Bool", "double", "named", "arg1", "wanted", ".rodata", ".data.own", "of_kernel" }) |x| {
+            if (std.mem.find(u8, object, try std.mem.concat(c.arena.allocator(), u8, &.{ "\x00", x, "\x00" })) != null) continue;
+            std.debug.print("{s}: no {s}\n", .{ level, x });
+            return error.TestUnexpectedResult;
+        }
+        const text = try testCompile(&c, source, .c, &.{ level, "-S" });
+        for ([_][]const u8{ "\t.section .maps,\"aw\",@progbits\n", "\t.section .rodata,\"a\",@progbits\n", "\t.section .data.own,\"aw\",@progbits\n" }) |x| try testing.expect(std.mem.find(u8, text, x) != null);
+        try testing.expect(std.mem.find(u8, text, "memcpy") == null and std.mem.find(u8, text, "memset") == null);
+    }
+    try testing.expect(std.mem.find(u8, try testRefused(&c, "int more(void *, void *, unsigned long); int f(void *a, void *b, unsigned long n) { return __builtin_memcmp(a, b, n); }\n", &.{ "-O2", "-c" }), "constant") != null);
+}
+
+test "C by both front ends for SPARC V8, which has locks for what threads share" {
+    const source =
+        \\int add(int *p, int v) { return __atomic_fetch_add(p, v, 5); }
+        \\_Bool swap(char *p, char *e, char v) { return __atomic_compare_exchange_n(p, e, v, 0, 5, 5); }
+        \\void put(short *p, short v) { __atomic_store_n(p, v, 5); }
+        \\long long both(long long *p) { return __atomic_load_n(p, 5); }
+        \\int free4(void) { return __atomic_is_lock_free(4, 0); }
+        \\
+    ;
+    for ([_][]const u8{ "aro", "zpm" }) |name| for ([_][]const u8{ "-O0", "-O2" }) |level| {
+        errdefer std.debug.print("{s} {s}\n", .{ name, level });
+        var c: Case = try .initBpf("sparc-linux-musl", "v8");
+        defer c.deinit();
+        try c.env.put("SIG_C_FRONT", name);
+        const text = try testCompile(&c, source, .c, &.{ level, "-S" });
+        for ([_][]const u8{ "__atomic_fetch_add_4", "__atomic_compare_exchange_1", "__atomic_store_2", "__atomic_load_8" }) |x| try testing.expect(std.mem.find(u8, text, x) != null);
+        _ = try testCompile(&c, source, .c, &.{ level, "-c" });
+    };
+}
+
 /// Where a comparison needs its constant in a register, hundreds of them live in all of the loop.
 const switch_source =
     \\#define C(n) case (n) * 7: s ^= x[n] + (n) * 4099; *++t = s; break;
