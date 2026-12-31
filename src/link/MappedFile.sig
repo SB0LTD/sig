@@ -258,6 +258,19 @@ pub fn unmap(mf: *MappedFile) void {
     mf.memory_map.file = file;
 }
 
+/// Cuts the file to what the nodes take. A mapping has the length of whole blocks, and on Windows the
+/// file gets it too. Nothing can be read or written with the mapping afterwards.
+pub fn cut(mf: *MappedFile) (Io.Cancelable || error{MappedFileIo})!void {
+    if (mf.memory_map.memory.len == 0) return; // the file was written in another way
+    _, const size = Node.Index.root.location(mf).resolve(mf);
+    if (mf.memory_map.memory.len == size) return;
+    mf.unmap();
+    mf.setFileLength(size) catch |err| switch (err) {
+        error.OutOfMemory => unreachable,
+        else => |e| return e,
+    };
+}
+
 pub fn flush(mf: *MappedFile) (Io.Cancelable || error{MappedFileIo})!void {
     mf.flushInner() catch |err| switch (err) {
         error.Canceled => |e| return e,

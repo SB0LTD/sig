@@ -18402,6 +18402,7 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
         elf.mf.unmap();
         try @import("Elf/image.sig").rewrite(comp, arena, elf.base.file.?);
     }
+    if (elf.mf.compacts and elf.ehdrType() == .REL) try elf.mf.cut();
 }
 
 /// Rewrite the just-flushed ELF output into the strict sBPFv3 shared-object layout
