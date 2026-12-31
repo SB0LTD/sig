@@ -10,30 +10,36 @@ fn Int(comptime signed: bool, comptime bits: u16) type {
     return @Int(if (signed) .signed else .unsigned, bits);
 }
 
-fn toLimbs(comptime T: type, v: T) Limbs {
-    const info = @typeInfo(T).int;
-    if (info.signedness == .signed) {
-        const wide: i1024 = v;
-        return @bitCast(wide);
-    }
-    const wide: u1024 = v;
-    return @bitCast(wide);
+const big = @import("builtin").cpu.arch.endian() == .big;
+
+fn count(bits: u16) usize {
+    return (bits + 63) / 64;
 }
 
-fn fromLimbs(comptime T: type, limbs: Limbs) T {
-    const info = @typeInfo(T).int;
-    if (info.signedness == .signed) {
-        const wide: i1024 = @bitCast(limbs);
-        return @truncate(wide);
-    }
-    const wide: u1024 = @bitCast(limbs);
-    return @truncate(wide);
+/// Limb `k` of the value with its sign continued, counted from the lowest.
+fn limb(comptime T: type, v: T, k: usize) u64 {
+    const wide: Int(@typeInfo(T).int.signedness == .signed, 1024) = v;
+    return @truncate(@as(u1024, @bitCast(wide)) >> @intCast(64 * k));
+}
+
+/// As the helpers read it: the limbs of the type come first, the highest of them in front on a
+/// big-endian processor.
+fn toLimbs(comptime T: type, v: T) Limbs {
+    const n = count(@typeInfo(T).int.bits);
+    var out: Limbs = undefined;
+    for (&out, 0..) |*x, k| x.* = limb(T, v, if (big and k < n) n - 1 - k else k);
+    return out;
+}
+
+/// Where the highest limb is.
+fn top(bits: u16) usize {
+    return if (big) 0 else count(bits) - 1;
 }
 
 /// The helper wrote the value `expected` including the extension of its top limb.
 fn expectLimbs(comptime T: type, expected: T, actual: Limbs) !void {
     const bits = @typeInfo(T).int.bits;
-    const n = (bits + 63) / 64;
+    const n = count(bits);
     const want = toLimbs(T, expected);
     try testing.expectEqualSlices(u64, want[0..n], actual[0..n]);
 }
@@ -75,10 +81,9 @@ test "add sub mul and or xor not" {
             var a = toLimbs(T, x);
             var b = toLimbs(T, y);
             // garbage above the top limb and in the unused bits must not matter
-            const n = (bits + 63) / 64;
             if (bits % 64 != 0) {
-                a[n - 1] ^= @as(u64, 0xa5a5_a5a5_a5a5_a5a5) << @intCast(bits % 64);
-                b[n - 1] ^= @as(u64, 0x5a5a_5a5a_5a5a_5a5a) << @intCast(bits % 64);
+                a[top(bits)] ^= @as(u64, 0xa5a5_a5a5_a5a5_a5a5) << @intCast(bits % 64);
+                b[top(bits)] ^= @as(u64, 0x5a5a_5a5a_5a5a_5a5a) << @intCast(bits % 64);
             }
             const s: u32 = @intFromBool(signed);
             var r: Limbs = @splat(0xdead_beef_dead_beef);
@@ -130,7 +135,7 @@ test "compare" {
             const y = if (k % 5 == 0) x else random(T, rng, (k / 3) % 24);
             var a = toLimbs(T, x);
             const b = toLimbs(T, y);
-            if (bits % 64 != 0) a[(bits + 63) / 64 - 1] ^= @as(u64, 0xff) << @intCast(bits % 64);
+            if (bits % 64 != 0) a[top(bits)] ^= @as(u64, 0xff) << @intCast(bits % 64);
             const s: u32 = @intFromBool(signed);
             try testing.expectEqual(@intFromBool(x < y), bigint.__cmpei4(&a, &b, bits, s, 0));
             try testing.expectEqual(@intFromBool(x <= y), bigint.__cmpei4(&a, &b, bits, s, 1));
@@ -189,7 +194,7 @@ test "resize" {
                 try expectLimbs(Dst, want, r);
                 if (src_bits <= 128) {
                     r = @splat(0xdead_beef_dead_beef);
-                    bigint.__resize128ei4(&r, dst_bits, s, a[0], a[1], src_bits, s);
+                    bigint.__resize128ei4(&r, dst_bits, s, limb(Src, x, 0), limb(Src, x, 1), src_bits, s);
                     try expectLimbs(Dst, want, r);
                 }
             }
@@ -212,7 +217,7 @@ test "overflow" {
             const y = random(T, rng, (k / 3) % 24);
             var a = toLimbs(T, x);
             const b = toLimbs(T, y);
-            if (bits % 64 != 0) a[(bits + 63) / 64 - 1] ^= @as(u64, 0xff) << @intCast(bits % 64);
+            if (bits % 64 != 0) a[top(bits)] ^= @as(u64, 0xff) << @intCast(bits % 64);
             var r: Limbs = @splat(0xdead_beef_dead_beef);
             var flag: c_int = 7;
             const add = @addWithOverflow(x, y);
