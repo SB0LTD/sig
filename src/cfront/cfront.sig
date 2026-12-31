@@ -2047,6 +2047,7 @@ test "vectors: their size and alignment, of bool, and by the number of elements"
     try testing.expectError(error.Failed, testFails(&c, "typedef int v __attribute__((vector_size(64))); v f(v a) { return a; }", &.{ "-c", "-mavx2" }));
     try testing.expectError(error.Failed, testFails(&c, "union u { int v __attribute__((vector_size(32))); float f[8]; }; union u f(union u a) { return a; }", &.{ "-c", "-mavx2" }));
     _ = try testCompile(&c, "typedef int v __attribute__((vector_size(32))); struct s { v a; }; v f(v a); struct s g(struct s a) { a.a = f(a.a); return a; }", .c, &.{ "-c", "-mavx2" });
+    _ = try testCompile(&c, "struct s { int v __attribute__((vector_size(16))), w; }; _Static_assert(sizeof(struct s) == 32 && sizeof(((struct s *)0)->v) == 16, \"\"); int f(struct s *p) { return p->v[3] + p->w; }", .c, &.{"-c"});
 }
 
 test "inline assembly as the headers of Windows have it" {

@@ -3176,6 +3176,13 @@ fn recordDecl(p: *Parser) Error!bool {
             if (p.eatToken(.comma) == null) break;
             continue;
         } else {
+            // `int v __attribute__((vector_size(16)));`
+            qt = try p.wip_attrs.applyTypeAttrs(p, qt);
+            if (bits != null and !qt.isInvalid() and qt.is(p.comp, .vector)) {
+                try p.err(first_tok, .non_int_bitfield, .{qt});
+                bits = null;
+                bits_node = null;
+            }
             const node = try p.addNode(.{
                 .record_field = .{
                     .name_or_first_tok = name_tok,

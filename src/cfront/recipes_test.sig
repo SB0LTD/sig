@@ -112,7 +112,7 @@ pub const program32 =
     \\int8x16x4_t four(float f, int8x16x3_t a, int8x16x4_t b);
     \\int8x16x4_t through(int8x16x3_t a) { int8x16x4_t y = { { a.val[0], a.val[1], a.val[2], a.val[0] } }; int8x16x4_t x = four(1, a, four(2, a, y)); x.val[2] = a.val[1]; return x; }
     \\uint8x8x2_t two(uint8x8x2_t (*f)(int, uint8x8x2_t), uint8x8x2_t a) { return f(3, a); }
-    \\int32x4_t kept(int32x4_t a) { int x = 1; __asm__ volatile("vmov.i32 q0, #0\\n\\tvmov.i32 q9, #0" : "+r"(x) : : "q0", "q9", "d30", "memory"); return vaddq_s32(a, vdupq_n_s32(x)); }
+    \\int32x4_t kept(int32x4_t a) { int x = 1; __asm__ volatile("vmov.i32 q0, #0\n\tvmov.i32 q9, #0" : "+r"(x) : : "q0", "q9", "d30", "memory"); return vaddq_s32(a, vdupq_n_s32(x)); }
     \\int64_t last(int64x2_t v) { return vgetq_lane_s64(v, 1); }
     \\
 ;
