@@ -25615,6 +25615,7 @@ fn zirPrefetch(
     const options = try sema.resolvePrefetchOptions(block, opts_src, extra.rhs);
 
     if (!block.isComptime()) {
+        if (try sema.prefetchText(block, ptr_src, ptr, options)) return .void_value;
         _ = try block.addInst(.{
             .tag = .prefetch,
             .data = .{ .prefetch = .{
@@ -25627,6 +25628,59 @@ fn zirPrefetch(
     }
 
     return .void_value;
+}
+
+/// As inline assembly, for the processors whose code generators have no instruction of their own
+/// for it (codegen/prefetch.sig). Returns whether it was.
+fn prefetchText(sema: *Sema, block: *Block, src: LazySrcLoc, ptr: Air.Inst.Ref, options: std.lang.PrefetchOptions) CompileError!bool {
+    const prefetch = @import("codegen/prefetch.sig");
+    if (!Zcu.have_optimizer) return false;
+    const zcu = sema.pt.zcu;
+    const target = zcu.getTarget();
+    switch (zcu.comp.getZigBackend()) {
+        .stage2_llvm, .stage2_c, .stage2_x86_64, .stage2_aarch64 => return false,
+        else => {},
+    }
+    if (!prefetch.hasText(&target.cpu)) return false;
+    const name = "p";
+    const constraint = "r";
+    var buffer: [64]u8 = undefined;
+    const arch = std.meta.stringToEnum(prefetch.lib.Arch, @tagName(target.cpu.arch)) orelse return false;
+    const text = (prefetch.lib.text(&buffer, arch, .{
+        .write = options.rw == .write,
+        .instruction = options.cache == .instruction,
+        .locality = options.locality,
+    }, "%[" ++ name ++ "]") catch unreachable) orelse return true;
+
+    const address = if (sema.typeOf(ptr).isSlice(zcu)) try sema.analyzeSlicePtr(block, src, ptr, sema.typeOf(ptr)) else ptr;
+    const clobbers = try sema.structInitEmpty(block, try sema.getStdLangType(src, .@"assembly.Clobbers"), src, src);
+    const clobbers_val = try sema.resolveConstDefinedValue(block, src, clobbers, .{ .simple = .clobber });
+
+    const names = constraint.len + name.len + (2 + 3);
+    try sema.air_extra.ensureUnusedCapacity(sema.gpa, @typeInfo(Air.Asm).@"struct".field_names.len + 1 + text.len / 4 + 1 + names / 4);
+    _ = try block.addInst(.{
+        .tag = .assembly,
+        .data = .{ .ty_pl = .{
+            .ty = .void_type,
+            .payload = sema.addExtraAssumeCapacity(Air.Asm{
+                .source_len = @intCast(text.len),
+                .inputs_len = 1,
+                .clobbers = clobbers_val.toIntern(),
+                .flags = .{ .is_volatile = true, .outputs_len = 0 },
+            }),
+        } },
+    });
+    // In the order of `zirAsm`.
+    sema.appendRefsAssumeCapacity(&.{address});
+    const source = mem.sliceAsBytes(sema.air_extra.unusedCapacitySlice());
+    @memcpy(source[0..text.len], text);
+    source[text.len] = 0;
+    sema.air_extra.items.len += text.len / 4 + 1;
+    const strings = mem.sliceAsBytes(sema.air_extra.unusedCapacitySlice());
+    const both = constraint ++ "\x00" ++ name ++ "\x00";
+    @memcpy(strings[0..both.len], both);
+    sema.air_extra.items.len += names / 4;
+    return true;
 }
 
 fn resolveExternOptions(

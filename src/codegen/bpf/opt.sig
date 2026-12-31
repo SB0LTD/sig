@@ -236,7 +236,7 @@ fn finish(cx: *const front.Ctx, places: []const ir.Place, p: *bpf.Words, syms: [
                 .cas16 => return no("an atomic operation on 128 bits"),
                 .count => return no("counting for a fuzzer"),
                 .guard => return no("a guard value"),
-                .pause => return no("inline assembly"),
+                .pause, .prefetch => return no("inline assembly"),
             },
         });
     }

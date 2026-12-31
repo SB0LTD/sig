@@ -546,7 +546,7 @@ const Sink = struct {
                     .nav => |x| .{ .nav = x },
                     .uav => |x| .{ .uav = x },
                     .lazy => |x| .{ .lazy_sym = .{ .kind = .const_data, .ty = x } },
-                    .name, .tls, .lazy_code, .breakpoint, .assembly, .cas16, .count, .guard, .pause => return error.Unsupported,
+                    .name, .tls, .lazy_code, .breakpoint, .assembly, .cas16, .count, .guard, .pause, .prefetch => return error.Unsupported,
                 },
                 .mod = .{ .rm = .{ .size = .qword } },
             }),
@@ -649,6 +649,20 @@ const Sink = struct {
                     .symbol => |name| .{ .base = .{ .extern_func = try cg.addString(name) }, .mod = .{ .rm = .{ .size = .qword } } },
                 }),
                 .pause => try cg.asmOpOnly(.{ ._, .pause }),
+                .prefetch => |how| {
+                    const at: bits.Memory = .{ .base = .{ .reg = .rdi }, .mod = .{ .rm = .{ .size = .byte } } };
+                    if (how.write and how.locality <= 2 and cg.hasFeature(.prefetchwt1))
+                        try cg.asmMemory(.{ ._wt1, .prefetch }, at)
+                    else if (how.write and cg.hasFeature(.prfchw))
+                        try cg.asmMemory(.{ ._w, .prefetch }, at)
+                    else
+                        try cg.asmMemory(.{ switch (how.locality) {
+                            0 => ._nta,
+                            1 => ._t2,
+                            2 => ._t1,
+                            3 => ._t0,
+                        }, .prefetch }, at);
+                },
                 .uav, .lazy, .assembly => return error.Unsupported,
             },
             .call_reg => try cg.asmRegister(.{ ._, .call }, r(m.a, .i64)),

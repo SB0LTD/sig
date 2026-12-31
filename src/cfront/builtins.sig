@@ -309,8 +309,25 @@ fn own(l: *Lower, node: Node.Index, x: Node.BuiltinCall, name: []const u8) Error
     }
     if (eql(u8, name, "debugtrap")) return try breakpoint(l);
     if (is(name, &.{ "assume", "assume_separate_storage", "assume_dereferenceable" })) return .none;
-    if (is(name, &.{ "prefetch", "va_end" })) {
+    if (eql(u8, name, "va_end")) {
         try effects(l, args);
+        return .none;
+    }
+    if (eql(u8, name, "prefetch")) {
+        const p = switch (try l.expr(args[0])) {
+            .v => |v| v,
+            else => return l.no(node, name),
+        };
+        try effects(l, args[1..]);
+        // V8 has no such instruction.
+        if (l.m.arch == .sparc and l.m.sparc.model == .v8) return .none;
+        const locality = if (args.len > 2) l.intConst(args[2]) orelse 3 else 3;
+        var buffer: [80]u8 = undefined;
+        const x = (opt.prefetch.line(&buffer, l.m.arch, .{
+            .write = args.len > 1 and (l.intConst(args[1]) orelse 0) == 1,
+            .locality = @intCast(std.math.clamp(locality, 0, 3)),
+        }) catch unreachable) orelse return .none;
+        _ = try l.blob(x[1], &.{.{ p, Loc.gp(x[0]) }}, .{});
         return .none;
     }
     if (eql(u8, name, "constant_p")) return try number(l, qt, 0);

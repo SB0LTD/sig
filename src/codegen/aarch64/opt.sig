@@ -287,6 +287,11 @@ fn finish(cx: *const front.Ctx, f: *const ir.Func, p: *arm64.Words, syms: []cons
                 p.w[r.at] = 0xd503_3fdf; // isb
                 continue;
             }
+            if (sym == .prefetch) {
+                const how = sym.prefetch.arm64() orelse return no("a prefetch of instructions for writing");
+                p.w[r.at] = 0xf980_0000 | @as(u32, how); // prfm how, [x0]
+                continue;
+            }
             if (sym == .count) {
                 p.w[r.at..][0..5].* = .{
                     0x9000_0010, // adrp x16, the counter
@@ -330,7 +335,7 @@ fn finish(cx: *const front.Ctx, f: *const ir.Func, p: *arm64.Words, syms: []cons
                     names.appendAssumeCapacity(name.ptr);
                     try globals.append(gpa, .{ .name = name.ptr, .reloc = reloc });
                 },
-                .uav, .lazy, .tls, .breakpoint, .assembly, .cas16, .count, .guard, .pause => return no("call of data"),
+                .uav, .lazy, .tls, .breakpoint, .assembly, .cas16, .count, .guard, .pause, .prefetch => return no("call of data"),
             }
             continue;
         }
@@ -369,7 +374,7 @@ fn finish(cx: *const front.Ctx, f: *const ir.Func, p: *arm64.Words, syms: []cons
                 .nav, .tls => |x| try navs.append(gpa, .{ .nav = x, .reloc = reloc }),
                 .uav => |x| try uavs.append(gpa, .{ .uav = x, .reloc = reloc }),
                 .lazy => |x| try lazies.append(gpa, .{ .symbol = .{ .kind = .const_data, .ty = x }, .reloc = reloc }),
-                .lazy_code, .name, .breakpoint, .assembly, .cas16, .count, .guard, .pause => return no("address of a library function"),
+                .lazy_code, .name, .breakpoint, .assembly, .cas16, .count, .guard, .pause, .prefetch => return no("address of a library function"),
             }
         }
     }

@@ -723,7 +723,7 @@ fn dataOf(sym: front.Sym) ?Mir.Target {
         .uav => |x| .{ .uav = x },
         .lazy => |x| .{ .lazy = .{ .kind = .const_data, .ty = x } },
         .lazy_code => |x| .{ .lazy = .{ .kind = .code, .ty = x } },
-        .name, .breakpoint, .assembly, .cas16, .count, .guard, .pause => null,
+        .name, .breakpoint, .assembly, .cas16, .count, .guard, .pause, .prefetch => null,
     };
 }
 

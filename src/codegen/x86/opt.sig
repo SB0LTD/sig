@@ -745,7 +745,7 @@ fn finish(cx: *const front.Ctx, places: []const ir.Place, owner: InternPool.Nav.
             .name => |name| x.target = .{ .name = try gpa.dupe(u8, name) },
             .lazy => |ty| x.target = .{ .lazy = .{ .kind = .const_data, .ty = ty } },
             .lazy_code => |ty| x.target = .{ .lazy = .{ .kind = .code, .ty = ty } },
-            .breakpoint, .assembly, .cas16, .count, .guard, .pause => return no("address of an instruction"),
+            .breakpoint, .assembly, .cas16, .count, .guard, .pause, .prefetch => return no("address of an instruction"),
         } else switch (s.more.items[r.sym - s.syms.len]) {
             .raw => |name| x.target = .{ .raw = try gpa.dupe(u8, name) },
             .own => |o| {

@@ -1180,7 +1180,7 @@ fn targetOf(gpa: Allocator, x: front.Sym) Error!Mir.Target {
         .name => |name| .{ .name = try gpa.dupe(u8, name) },
         .lazy => |ty| .{ .lazy = .{ .kind = .const_data, .ty = ty } },
         .lazy_code => |ty| .{ .lazy = .{ .kind = .code, .ty = ty } },
-        .breakpoint, .assembly, .cas16, .count, .guard, .pause => no("the address of an instruction"),
+        .breakpoint, .assembly, .cas16, .count, .guard, .pause, .prefetch => no("the address of an instruction"),
     };
 }
 

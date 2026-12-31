@@ -741,6 +741,9 @@ pub const Sym = union(enum) {
     guard,
     /// "Called", x86-64 and ARM64 only: what `std.atomic.spinLoopHint` is there. It changes nothing.
     pause,
+    /// "Called", x86-64 and ARM64 only: fetches what the first register for an argument of C's
+    /// functions on Linux has the address of. It changes nothing.
+    prefetch: opt.prefetch.How,
 };
 
 /// The parts of a value: each a piece of at most a register, at its place in memory.
@@ -990,6 +993,7 @@ pub const Build = struct {
                 .tls => |n| n == y.tls,
                 .breakpoint, .cas16, .count, .guard, .pause => true,
                 .assembly => |n| n == y.assembly,
+                .prefetch => |n| n == y.prefetch,
             }) return @intCast(i);
         }
         if (b.nsym == b.syms.len) return error.NoSpace;
@@ -3847,6 +3851,25 @@ pub const Build = struct {
         _ = try b.add(.{ .op = .store, .ty = .i8, .a = p, .imm = k / 8, .c = try b.resize(new, .i32, false, .i8), .flags = .{ .@"volatile" = vol } });
     }
 
+    fn prefetch(b: *Build, x: @FieldType(Air.Inst.Data, "prefetch")) Error!void {
+        const how: opt.prefetch.How = .{
+            .write = x.rw == .write,
+            .instruction = x.cache == .instruction,
+            .locality = x.locality,
+        };
+        const loc = ir.Loc.gp(switch (b.cg.arch) {
+            .x86_64 => 7,
+            .aarch64 => 0,
+            // Sema has made inline assembly where the processor has an instruction.
+            else => return,
+        });
+        // Those that cannot be asked for.
+        if (how.instruction and (how.write or b.cg.arch == .x86_64)) return;
+        const v = (try b.emitCall(.auto, try b.number(.{ .prefetch = how }), none, &.{try b.slicePtr(x.ptr)}, &.{loc}, 0, &.{}))[0];
+        b.f.call(v).gp_clobber = 0;
+        b.f.call(v).sse_clobber = 0;
+    }
+
     // Inline assembly.
 
     fn assembly(b: *Build, i: Air.Inst.Index) Error!void {
@@ -5695,7 +5718,8 @@ pub const Build = struct {
                 const at: ir.Place = .{ .line = data.dbg_stmt.line, .column = data.dbg_stmt.column, .scope = b.scope };
                 if (b.loc == 0 or !std.meta.eql(b.f.places[b.loc - 1], at)) b.loc = b.f.newPlace(at) orelse b.loc;
             },
-            .dbg_empty_stmt, .prefetch => {},
+            .dbg_empty_stmt => {},
+            .prefetch => try b.prefetch(data.prefetch),
             .dbg_var_ptr, .dbg_var_val, .dbg_arg_inline => try b.nameVar(tag, data.pl_op.operand, @fromBackingInt(@intCast(data.pl_op.payload))),
             .is_null => try b.isNull(i, data.un_op, false, .eq),
             .is_non_null => try b.isNull(i, data.un_op, false, .ne),
