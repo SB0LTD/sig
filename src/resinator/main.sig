@@ -15,42 +15,19 @@ const renderErrorMessage = @import("utils.sig").renderErrorMessage;
 const cvtres = @import("cvtres.sig");
 const hasDisjointCodePage = @import("disjoint_code_page.sig").hasDisjointCodePage;
 const fmtResourceType = @import("res.sig").NameOrOrdinal.fmtResourceType;
-const aro = @import("aro");
-const compiler_util = @import("../util.sig");
 
-pub fn main(init: std.process.Init.Minimal) !void {
-    var debug_allocator: std.heap.DebugAllocator(.{}) = .init;
-    defer std.debug.assert(debug_allocator.deinit() == .ok);
-    const gpa = debug_allocator.allocator();
-
-    var environ_map = try init.environ.createMap(gpa);
-    defer environ_map.deinit();
-
-    var threaded: std.Io.Threaded = .init(gpa, .{
-        .environ = init.environ,
-        .argv0 = .init(init.args),
-    });
-    defer threaded.deinit();
-    const io = threaded.io();
-
+/// `Sig rc`, inside the compiler. `args`: what follows `rc`.
+pub fn main(gpa: Allocator, io: Io, environ_map: *const std.process.Environ.Map, SIG_LIB_DIR: []const u8, args: []const []const u8) !void {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const args = try init.args.toSlice(arena);
-
-    if (args.len < 2) {
-        const stderr = try io.lockStderr(&.{}, null);
-        try renderErrorMessage(stderr.terminal(), .err, "expected Sig lib dir as first argument", .{});
-        std.process.exit(1);
-    }
-    const SIG_LIB_DIR = std.mem.cutPrefix(u8, args[1], "--Sig-lib=") orelse @panic("bad --Sig-lib= arg");
-    var cli_args = args[2..];
+    var cli_args = args;
 
     var sig_integration = false;
     if (cli_args.len > 0 and std.mem.eql(u8, cli_args[0], "--Sig-integration")) {
         sig_integration = true;
-        cli_args = args[3..];
+        cli_args = args[1..];
     }
 
     var stdout_buffer: [1024]u8 = undefined;
@@ -126,60 +103,20 @@ pub fn main(init: std.process.Init.Minimal) !void {
             var preprocessed_buf: std.Io.Writer.Allocating = .init(gpa);
             errdefer preprocessed_buf.deinit();
 
-            // We're going to throw away everything except the final preprocessed output anyway,
-            // so we can use a scoped arena for everything else.
-            var aro_arena_state = std.heap.ArenaAllocator.init(gpa);
-            defer aro_arena_state.deinit();
-            const aro_arena = aro_arena_state.allocator();
-
-            var stderr_buf: [512]u8 = undefined;
-            var diagnostics: aro.Diagnostics = .{ .output = output: {
-                if (sig_integration) break :output .{ .to_list = .{ .arena = .init(gpa) } };
-                const stderr = try io.lockStderr(&stderr_buf, null);
-                break :output .{ .to_writer = stderr.terminal() };
-            } };
-            defer {
-                diagnostics.deinit();
-                if (!sig_integration) io.unlockStderr();
-            }
-
-            var comp = try aro.Compilation.init(.{
-                .gpa = aro_arena,
-                .arena = aro_arena,
-                .io = io,
-                .diagnostics = &diagnostics,
-                .environ_map = &environ_map,
-            });
-            defer comp.deinit();
-
-            var argv: std.ArrayList([]const u8) = .empty;
-            defer argv.deinit(aro_arena);
-
-            try argv.append(aro_arena, "arocc"); // dummy command name
-            const resolved_include_paths = try include_paths.get(&error_handler, &environ_map);
-            try preprocess.appendAroArgs(aro_arena, &argv, options, resolved_include_paths, environ_map.get("INCLUDE"));
-            try argv.append(aro_arena, switch (options.input_source) {
-                .stdio => "-",
-                .filename => |filename| filename,
-            });
+            const resolved_include_paths = try include_paths.get(&error_handler, environ_map);
+            const setup = try preprocess.setup(arena, &options, resolved_include_paths, environ_map.get("INCLUDE"));
 
             if (options.verbose) {
-                try stdout.writeAll("Preprocessor: arocc (built-in)\n");
-                for (argv.items[0 .. argv.items.len - 1]) |arg| {
-                    try stdout.print("{s} ", .{arg});
-                }
-                try stdout.print("{s}\n\n", .{argv.items[argv.items.len - 1]});
+                try stdout.writeAll("Preprocessor: built-in\n");
+                for (setup.dirs) |dir| try stdout.print("-I {s}\n", .{dir.path});
+                try stdout.writeByte('\n');
                 try stdout.flush();
             }
 
-            preprocess.preprocess(&comp, &preprocessed_buf.writer, argv.items, maybe_dependencies) catch |err| switch (err) {
-                error.GeneratedSourceError => {
-                    try error_handler.emitAroDiagnostics(gpa, "failed during preprocessor setup (this is always a bug)", &comp);
-                    std.process.exit(1);
-                },
-                // ArgError can occur if e.g. the .rc file is not found
-                error.ArgError, error.PreprocessError => {
-                    try error_handler.emitAroDiagnostics(gpa, "failed during preprocessing", &comp);
+            var messages: std.ArrayList(preprocess.Message) = .empty;
+            preprocess.preprocess(gpa, arena, io, setup, &preprocessed_buf.writer, &messages, maybe_dependencies) catch |err| switch (err) {
+                error.PreprocessError => {
+                    try error_handler.emitPreprocessor(gpa, io, "failed during preprocessing", messages.items);
                     std.process.exit(1);
                 },
                 error.FileTooBig => {
@@ -192,6 +129,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 },
                 error.OutOfMemory => |e| return e,
             };
+            // Only warnings.
+            if (!sig_integration) try renderPreprocessor(io, messages.items);
 
             break :full_input try preprocessed_buf.toOwnedSlice();
         } else {
@@ -291,7 +230,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                     .dependencies = maybe_dependencies,
                     .ignore_include_env_var = options.ignore_include_env_var,
                     .extra_include_paths = options.extra_include_paths.items,
-                    .system_include_paths = try include_paths.get(&error_handler, &environ_map),
+                    .system_include_paths = try include_paths.get(&error_handler, environ_map),
                     .default_language_id = options.default_language_id,
                     .default_code_page = default_code_page,
                     .disjoint_code_page = has_disjoint_code_page,
@@ -710,26 +649,22 @@ const ErrorHandler = union(enum) {
         }
     }
 
-    pub fn emitAroDiagnostics(
+    pub fn emitPreprocessor(
         self: *ErrorHandler,
         allocator: Allocator,
+        io: Io,
         fail_msg: []const u8,
-        comp: *aro.Compilation,
+        messages: []const preprocess.Message,
     ) !void {
-        const io = comp.io;
         switch (self.*) {
             .server => |*server| {
-                var error_bundle = try compiler_util.aroDiagnosticsToErrorBundle(
-                    comp.diagnostics,
-                    allocator,
-                    fail_msg,
-                );
+                var error_bundle = try preprocessorToErrorBundle(allocator, fail_msg, messages);
                 defer error_bundle.deinit(allocator);
 
                 try server.serveErrorBundle(.error_bundle, error_bundle);
             },
             .stderr => {
-                // aro errors have already been emitted
+                try renderPreprocessor(io, messages);
                 const stderr = try io.lockStderr(&.{}, null);
                 defer io.unlockStderr();
                 try renderErrorMessage(stderr.terminal(), .err, "{s}", .{fail_msg});
@@ -783,6 +718,69 @@ const ErrorHandler = union(enum) {
         }
     }
 };
+
+fn renderPreprocessor(io: Io, messages: []const preprocess.Message) !void {
+    if (messages.len == 0) return;
+    const stderr = try io.lockStderr(&.{}, null);
+    defer io.unlockStderr();
+    const terminal = stderr.terminal();
+    for (messages) |m| {
+        if (m.path.len != 0) try terminal.writer.print("{s}:{d}:{d}: ", .{ m.path, m.line, m.column });
+        try renderErrorMessage(terminal, switch (m.kind) {
+            .err => .err,
+            .warning => .warning,
+            .note => .note,
+        }, "{s}", .{m.text});
+        if (m.source_line.len == 0) continue;
+        try terminal.writer.print("{s}\n", .{m.source_line});
+        // Under the character.
+        for (m.source_line[0..@min(m.column -| 1, m.source_line.len)]) |c| try terminal.writer.writeByte(if (c == '\t') '\t' else ' ');
+        try terminal.writer.writeAll("^\n");
+    }
+}
+
+fn preprocessorToErrorBundle(gpa: Allocator, fail_msg: []const u8, messages: []const preprocess.Message) !ErrorBundle {
+    @branchHint(.cold);
+
+    var bundle: ErrorBundle.Wip = try .init(gpa);
+    errdefer bundle.deinit();
+    try bundle.addRootErrorMessage(.{ .msg = try bundle.addString(fail_msg) });
+
+    var cur_err: ?ErrorBundle.ErrorMessage = null;
+    var cur_notes: std.ArrayList(ErrorBundle.ErrorMessage) = .empty;
+    defer cur_notes.deinit(gpa);
+    for (messages) |m| {
+        // Without the notes of a warning, too.
+        if (m.kind == .note and cur_err == null) continue;
+        if (m.kind != .note) {
+            if (cur_err) |err| try bundle.addRootErrorMessageWithNotes(err, cur_notes.items);
+            cur_err = null;
+            cur_notes.clearRetainingCapacity();
+        }
+        if (m.kind == .warning) continue;
+        const column = m.column -| 1;
+        const text: ErrorBundle.ErrorMessage = .{
+            .msg = try bundle.addString(m.text),
+            .src_loc = if (m.path.len == 0) .none else try bundle.addSourceLocation(.{
+                .src_path = try bundle.addString(m.path),
+                .line = m.line -| 1,
+                .column = column,
+                .span_start = column,
+                .span_main = column,
+                .span_end = column,
+                .source_line = try bundle.addString(m.source_line),
+            }),
+        };
+        if (m.kind == .err) {
+            cur_err = text;
+        } else {
+            cur_err.?.notes_len += 1;
+            try cur_notes.append(gpa, text);
+        }
+    }
+    if (cur_err) |err| try bundle.addRootErrorMessageWithNotes(err, cur_notes.items);
+    return try bundle.toOwnedBundle("");
+}
 
 fn cliDiagnosticsToErrorBundle(
     gpa: Allocator,
