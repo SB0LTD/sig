@@ -3,7 +3,6 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const aro = @import("aro");
 
 /// The Clang whose options and extensions this compiler follows; C++ says the same in its macros.
 pub const major = 23;
@@ -13,8 +12,8 @@ pub const number = std.fmt.comptimePrint("{d}.{d}.{d}", .{ major, minor, patch }
 
 /// `--version`, and the first lines of `-v`. `triple` as Clang writes it.
 pub fn text(arena: Allocator, target: *const std.Target, triple: []const u8, lib_dir: []const u8) Allocator.Error![]const u8 {
-    return std.fmt.allocPrint(arena, "clang version {s} (Sig C compiler, Aro {s})\nTarget: {s}\nThread model: {s}\nInstalledDir: {s}\n", .{
-        number, aro.version_str, triple, threads(target), if (lib_dir.len != 0) lib_dir else ".",
+    return std.fmt.allocPrint(arena, "clang version {s} (Sig C compiler)\nTarget: {s}\nThread model: {s}\nInstalledDir: {s}\n", .{
+        number, triple, threads(target), if (lib_dir.len != 0) lib_dir else ".",
     });
 }
 

@@ -285,7 +285,7 @@ pub fn generate(
         if (@import("shell.sig").refusal(zcu, &mod.resolved_target.result, func.ty)) |what|
             return zcu.codegenFail(func.owner_nav, "not supported: {s}", .{what});
     }
-    /// Why the optimizer did not translate a function that may only use general registers.
+    // Why the optimizer did not translate a function that may only use general registers.
     var refused: []const u8 = "";
     var split: ?Air = null;
     defer if (split) |*x| x.deinit(gpa);
@@ -296,10 +296,11 @@ pub fn generate(
         const jumps = front.mustJump(whole);
         if (general_only.needed(&zcu.navFileScope(func.owner_nav).mod.?.resolved_target.result)) {
             // In every mode: it is what knows how to work without the other registers.
-            if (try opt.generate(pt, func_index, whole)) |mir| return mir;
+            split = .{ .instructions = (try whole.instructions.toMultiArrayList().clone(gpa)).slice(), .extra = try whole.extra.clone(gpa) };
+            try split.?.legalize(pt, &checks);
+            if (try opt.generate(pt, func_index, &split.?)) |mir| return mir;
             if (jumps) return zcu.codegenFail(func.owner_nav, "this tail call cannot be made here: {s}", .{front.why});
             refused = front.why;
-            split = .{ .instructions = (try whole.instructions.toMultiArrayList().clone(gpa)).slice(), .extra = try whole.extra.clone(gpa) };
             try split.?.legalize(pt, &all_features);
             break :air &split.?;
         }

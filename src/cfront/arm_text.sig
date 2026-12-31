@@ -11,7 +11,7 @@ const ir = opt.ir;
 const none = ir.none;
 const arm32 = opt.arm32;
 const as = arm32.as;
-const Lower = @import("Lower.sig");
+const Function = @import("Function.sig");
 const Module = @import("Module.sig");
 const machine = @import("machine.sig");
 const x86_64 = @import("x86_64_text.sig");
@@ -21,7 +21,7 @@ const Error = Module.Error;
 const sp = as.sp;
 
 const Text = struct {
-    l: *Lower,
+    l: *Function,
     m: *Module,
     number: u32,
     isa: as.Isa,
@@ -285,7 +285,7 @@ fn softName(x: arm32.softfloat.Fn) ?[]const u8 {
     };
 }
 
-pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
+pub fn write(l: *Function, s: *ir.Scratch) Error!void {
     const m = l.m;
     const f = l.f;
     const cpu = m.arm;

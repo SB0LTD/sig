@@ -43,8 +43,6 @@ pub fn of(t: *const std.Target) ?Target {
     if (arch.isWasm()) return if (t.ofmt == .wasm) .{ .arch = arch, .os = .linux, .libc = .musl, .system = .none } else null;
     // Without a unit for floats x86 has no such type: 0 is then the usual one.
     const long_double = t.cTypeBitSize(.longdouble) orelse 0;
-    // PowerPC with the GNU library has one of 128 bits, which the front end does not know there.
-    if (arch.isPpc() and long_double != 64) return null;
     var r: Target = .{ .arch = arch, .libc = if (t.abi.isMusl()) .musl else .gnu, .long_double = @intCast(long_double) };
     switch (t.os.tag) {
         .windows, .uefi => {

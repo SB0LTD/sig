@@ -9,7 +9,7 @@ const std = @import("std");
 const opt = @import("sig_opt");
 const ir = opt.ir;
 const none = ir.none;
-const Lower = @import("Lower.sig");
+const Function = @import("Function.sig");
 const Module = @import("Module.sig");
 const machine = @import("machine.sig");
 const soft = @import("soft.sig");
@@ -84,7 +84,7 @@ fn Text(comptime A: type) type {
             },
         };
 
-        l: *Lower,
+        l: *Function,
         m: *Module,
         number: u32,
         items: std.ArrayList(M) = .empty,
@@ -318,7 +318,7 @@ fn Dynamic(comptime T: type, comptime own: u8) type {
     };
 }
 
-pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
+pub fn write(l: *Function, s: *ir.Scratch) Error!void {
     const m = l.m;
     const f = l.f;
     try soft.run(l);
@@ -370,7 +370,7 @@ fn libraryOf(m: *Module) Error!opt.riscv64.Lib {
     return x;
 }
 
-fn body(comptime A: type, l: *Lower, s: *ir.Scratch, conf: A.cpu.Config) Error!void {
+fn body(comptime A: type, l: *Function, s: *ir.Scratch, conf: A.cpu.Config) Error!void {
     const m = l.m;
     const f = l.f;
     const saved = machine.saved(m.arch);

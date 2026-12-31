@@ -9,6 +9,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(arena);
 
     const zig_src_mingw_lib_path = args[1];
+    const compiler = if (args.len > 2) args[2] else "sig";
 
     const mingw_include_path = try Dir.path.join(arena, &.{
         zig_src_mingw_lib_path, "def-include",
@@ -39,26 +40,29 @@ pub fn main(init: std.process.Init) !void {
             const pp_arena = target_arena.allocator();
             const file_path = try Dir.path.join(pp_arena, &.{ mingw_libcommon_path, entry.path });
 
-            const aro = pp: {
+            const by_c = pp: {
                 const target_triple = try target.sigTriple(pp_arena);
-                const target_arg = try pp_arena.print("--target={s}", .{target_triple});
                 const result = std.process.run(pp_arena, io, .{
                     .argv = &.{
-                        "arocc",
+                        compiler,
+                        "cc",
                         "-E",
-                        target_arg,
-                        "--no-line-commands",
+                        "-P",
+                        "-x",
+                        "c",
+                        "-target",
+                        target_triple,
                         "-nostdinc",
                         "-I",
                         mingw_include_path,
                         file_path,
                     },
                 }) catch |err| {
-                    std.log.err("unable to execute arocc: {t}", .{err});
+                    std.log.err("unable to execute {s}: {t}", .{ compiler, err });
                     std.process.exit(1);
                 };
                 if (result.term.exited != 0) {
-                    std.log.err("error executing arocc: {s}", .{result.stderr});
+                    std.log.err("error executing {s}: {s}", .{ compiler, result.stderr });
                     std.process.exit(result.term.exited);
                 }
                 break :pp result.stdout;
@@ -89,7 +93,11 @@ pub fn main(init: std.process.Init) !void {
                 break :pp try aw.toOwnedSliceSentinel(0);
             };
 
-            try std.testing.expectEqualStrings(aro, native);
+            // Where the blanks are is the matter of each.
+            var expected = std.mem.tokenizeAny(u8, by_c, " \t\r\n");
+            var got = std.mem.tokenizeAny(u8, native, " \t\r\n");
+            while (expected.next()) |word| try std.testing.expectEqualStrings(word, got.next() orelse "");
+            try std.testing.expectEqual(null, got.next());
         }
 
         if (fail) std.process.exit(1);

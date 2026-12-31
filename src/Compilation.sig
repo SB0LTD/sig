@@ -1790,7 +1790,6 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
         cache.hash.addBytes(build_options.sig_version);
         // Other code comes out of it. The usual case keeps its caches.
         if (options.environ_map.get("SIG_OPT_OFF")) |text| cache.hash.addBytes(text);
-        if (options.environ_map.get("SIG_C_FRONT")) |text| cache.hash.addBytes(text);
         cache.hash.add(builtin.zig_backend);
         cache.hash.add(options.config.pic);
         cache.hash.add(options.config.pie);
@@ -4718,12 +4717,9 @@ pub fn translateC(
     source_path: []const u8,
     translated_basename: []const u8,
     owner_mod: *Module,
-    prog_node: std.Progress.Node,
-    environ_map: *const std.process.Environ.Map,
 ) !TranslateCResult {
     dev.check(.translate_c_command);
 
-    const gpa = comp.gpa;
     const io = comp.io;
     const tmp_basename = r: {
         var x: u64 = undefined;
@@ -4745,43 +4741,12 @@ pub fn translateC(
         break :blk out_dep_path;
     };
 
-    var argv: std.ArrayList([]const u8) = .empty;
-    {
-        const target = &owner_mod.resolved_target.result;
-        const sig_lib = try arena.print("--Sig-lib={f}", .{comp.dirs.sig_lib});
-        try argv.appendSlice(arena, &.{ "--Sig-integration", sig_lib, "--", "-x", "c" });
-
-        const resource_path = try comp.dirs.sig_lib.join(arena, &.{ "compiler", "aro", "include" });
-        try argv.appendSlice(arena, &.{ "-isystem", resource_path });
-        try comp.addCommonCCArgs(arena, &argv, ext, out_dep_path, owner_mod);
-        try argv.appendSlice(arena, &.{ "-target", try target.zigTriple(arena) });
-
-        const mcpu = mcpu: {
-            var buf: std.ArrayList(u8) = .empty;
-            defer buf.deinit(gpa);
-
-            try buf.print(gpa, "-mcpu={s}", .{target.cpu.model.name});
-
-            // TODO better serialization https://github.com/ziglang/Sig/issues/4584
-            const all_features_list = target.cpu.arch.allFeaturesList();
-            for (all_features_list, 0..) |feature, index_usize| {
-                const index = @as(std.Target.Cpu.Feature.Set.Index, @intCast(index_usize));
-                const is_enabled = target.cpu.features.isEnabled(index);
-
-                const plus_or_minus = "-+"[@intFromBool(is_enabled)];
-                try buf.print(gpa, "{c}{s}", .{ plus_or_minus, feature.name });
-            }
-            break :mcpu try arena.dupe(u8, buf.items);
-        };
-        try argv.append(arena, mcpu);
-
-        try argv.appendSlice(arena, comp.global_cc_argv);
-        try argv.appendSlice(arena, owner_mod.cc_argv);
-        try argv.appendSlice(arena, &.{ source_path, "-o", translated_path });
-    }
-
-    var stdout: []u8 = undefined;
-    try @import("main.sig").translateC(gpa, arena, io, argv.items, environ_map, prog_node, comp.thread_limit, &stdout);
+    if (!have_cfront) fatal("translate-c is not in this build of the compiler: it was built without zpm's C front end", .{});
+    if (try comp.translateFile(arena, ext, source_path, translated_path, out_dep_path, owner_mod)) |failure| return .{
+        .digest = undefined,
+        .cache_hit = false,
+        .errors = failure,
+    };
 
     if (out_dep_path) |dep_file_path| add_deps: {
         var diagnostic: Cache.Manifest.AddDiscoveredDepFileDiagnostic = undefined;
@@ -4813,26 +4778,6 @@ pub fn translateC(
         };
     }
 
-    if (stdout.len > 0) {
-        var reader: std.Io.Reader = .fixed(stdout);
-        const MessageHeader = std.sig.Server.Message.Header;
-        const header = reader.takeStruct(MessageHeader, .little) catch |err|
-            fatal("unable to read translate-c MessageHeader: {t}", .{err});
-        const body = reader.take(header.bytes_len) catch |err|
-            fatal("unable to read {d}-byte translate-c message body: {t}", .{ header.bytes_len, err });
-        switch (header.tag) {
-            .error_bundle => {
-                const error_bundle = try std.sig.Server.allocErrorBundle(gpa, body);
-                return .{
-                    .digest = undefined,
-                    .cache_hit = false,
-                    .errors = error_bundle,
-                };
-            },
-            else => fatal("unexpected message type received from translate-c: {t}", .{header.tag}),
-        }
-    }
-
     const bin_digest = man.missDigest();
     const hex_digest = Cache.binToHex(bin_digest);
     const o_sub_path = "o" ++ fs.path.sep_str ++ hex_digest;
@@ -4844,6 +4789,45 @@ pub fn translateC(
         .cache_hit = false,
         .errors = ErrorBundle.empty,
     };
+}
+
+/// Writes `source_path` in Sig to `translated_path`. The errors of the source, if there are some.
+fn translateFile(
+    comp: *Compilation,
+    arena: Allocator,
+    ext: FileExt,
+    source_path: []const u8,
+    translated_path: []const u8,
+    out_dep_path: ?[]const u8,
+    mod: *Module,
+) !?ErrorBundle {
+    if (!have_cfront) unreachable;
+    const cfront = @import("cfront/cfront.sig");
+    const translate_c = @import("translate_c/translate_c.sig");
+    const gpa = comp.gpa;
+    var args: std.ArrayList([]const u8) = .empty;
+    try comp.addCommonCCArgs(arena, &args, ext, out_dep_path, mod);
+    try args.appendSlice(arena, comp.global_cc_argv);
+    try args.appendSlice(arena, mod.cc_argv);
+    try args.appendSlice(arena, &.{ "-c", source_path, "-o", translated_path });
+    var job: cfront.Job = .{
+        .gpa = gpa,
+        .arena = arena,
+        .io = comp.io,
+        .environ_map = comp.environ_map,
+        .target = &mod.resolved_target.result,
+        .lib_dir = comp.dirs.sig_lib.path orelse "",
+        .language = .c,
+        .args = args.items,
+        .version = .{ @intCast(build_options.semver.major), @intCast(build_options.semver.minor), @intCast(build_options.semver.patch), 0 },
+    };
+    const text = translate_c.translate(&job) catch |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+        error.Failed => return try translate_c.errors(gpa, &job),
+    };
+    defer gpa.free(text);
+    try Io.Dir.cwd().writeFile(comp.io, .{ .sub_path = translated_path, .data = text });
+    return null;
 }
 
 /// Whether functions are copied from one C file to another, or between C and Sig. Not into a library
@@ -5218,7 +5202,7 @@ fn reportRetryableWin32ResourceError(
 
 /// Whether this compiler was built with what C needs: zpm's optimizer (module
 /// `sig_opt`) and assembler (module `sig_asm`).
-const have_cfront = Zcu.have_optimizer and @hasDecl(build_options, "have_assembler") and build_options.have_assembler;
+pub const have_cfront = Zcu.have_optimizer and @hasDecl(build_options, "have_assembler") and build_options.have_assembler;
 
 /// One C or assembly file, in this process. `args`: the source and Clang's options.
 fn compileC(

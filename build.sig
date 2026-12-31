@@ -244,11 +244,10 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
             var commit_buf: [64]u8 = undefined;
             break :dir try zpmCacheDir(ctx, try readZpmCommit(ctx.io_ctx, &commit_buf), &zpm_buf);
         };
-        var compiler_imports: [3 + zpm_packages.len]sig_build.Import_Entry = undefined;
+        var compiler_imports: [2 + zpm_packages.len]sig_build.Import_Entry = undefined;
         compiler_imports[0] = importEntry("build_options", build_options_path[0..build_options_path_len]);
-        compiler_imports[1] = importEntry("aro", "lib/compiler/aro/aro.sig");
-        compiler_imports[2] = importEntry("std", "lib/std/std.sig");
-        for (zpm_packages, compiler_imports[3..]) |package, *import| {
+        compiler_imports[1] = importEntry("std", "lib/std/std.sig");
+        for (zpm_packages, compiler_imports[2..]) |package, *import| {
             var path: [sig_build.MODULE_PATH_BUF_SIZE]u8 = undefined;
             import.* = importEntry(package.name, std.fmt.bufPrint(&path, "{s}{s}", .{ zpm, package.path }) catch
                 return error.BufferTooSmall);
@@ -256,10 +255,10 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
         // The C++ front end knows the optimizer as `opt`, the assembler as `assembler`, and the
         // records of debuggers as `pdb`. The assembler takes the words of some processors from the
         // optimizer.
-        const opt_path = compiler_imports[3].path[0..compiler_imports[3].path_len];
-        const pdb_path = compiler_imports[5].path[0..compiler_imports[5].path_len];
-        const asm_path = compiler_imports[6].path[0..compiler_imports[6].path_len];
-        const cxx_path = compiler_imports[7].path[0..compiler_imports[7].path_len];
+        const opt_path = compiler_imports[2].path[0..compiler_imports[2].path_len];
+        const pdb_path = compiler_imports[4].path[0..compiler_imports[4].path_len];
+        const asm_path = compiler_imports[5].path[0..compiler_imports[5].path_len];
+        const cxx_path = compiler_imports[6].path[0..compiler_imports[6].path_len];
         const opt = try ctx.modules.register("opt", "src/cfront/cxx_opt.sig");
         try ctx.addImport(opt, "sig_opt", opt_path);
         const sig_asm = try ctx.modules.register("sig_asm", asm_path);

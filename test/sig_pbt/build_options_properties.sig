@@ -885,16 +885,16 @@ test "property: compiler command includes correct module dependencies" {
             @memcpy(bo_import.path[0..bo_path.len], bo_path);
             bo_import.path_len = bo_path.len;
 
-            // Create aro import entry
-            var aro_import: Import_Entry = .{};
-            const aro_name = "aro";
-            @memcpy(aro_import.name[0..aro_name.len], aro_name);
-            aro_import.name_len = aro_name.len;
-            const aro_path = "lib/compiler/aro/aro.sig";
-            @memcpy(aro_import.path[0..aro_path.len], aro_path);
-            aro_import.path_len = aro_path.len;
+            // Create std import entry
+            var std_import: Import_Entry = .{};
+            const std_name = "std";
+            @memcpy(std_import.name[0..std_name.len], std_name);
+            std_import.name_len = std_name.len;
+            const std_path = "lib/std/std.sig";
+            @memcpy(std_import.path[0..std_path.len], std_path);
+            std_import.path_len = std_path.len;
 
-            const imports = [_]Import_Entry{ bo_import, aro_import };
+            const imports = [_]Import_Entry{ bo_import, std_import };
 
             // Build the command
             var cmd: Command_Buffer = .{};
@@ -908,9 +908,9 @@ test "property: compiler command includes correct module dependencies" {
                 .compiler_path = "sig",
             });
 
-            // ── Verify --dep build_options and --dep aro appear before -Mroot= ──
+            // ── Verify --dep build_options and --dep std appear before -Mroot= ──
             var dep_bo_idx: ?usize = null;
-            var dep_aro_idx: ?usize = null;
+            var dep_std_idx: ?usize = null;
             var mroot_idx: ?usize = null;
 
             for (0..cmd.arg_count) |i| {
@@ -921,9 +921,9 @@ test "property: compiler command includes correct module dependencies" {
                         dep_bo_idx = i;
                     }
                 }
-                if (std.mem.eql(u8, arg, "aro")) {
+                if (std.mem.eql(u8, arg, "std")) {
                     if (i > 0 and std.mem.eql(u8, cmd.getArg(i - 1), "--dep")) {
-                        dep_aro_idx = i;
+                        dep_std_idx = i;
                     }
                 }
                 if (arg.len >= 7 and std.mem.eql(u8, arg[0..7], "-Mroot=")) {
@@ -935,8 +935,8 @@ test "property: compiler command includes correct module dependencies" {
                 std.debug.print("Missing '--dep build_options' in command\n", .{});
                 return error.CapacityExceeded;
             }
-            if (dep_aro_idx == null) {
-                std.debug.print("Missing '--dep aro' in command\n", .{});
+            if (dep_std_idx == null) {
+                std.debug.print("Missing '--dep std' in command\n", .{});
                 return error.CapacityExceeded;
             }
             if (mroot_idx == null) {
@@ -949,21 +949,21 @@ test "property: compiler command includes correct module dependencies" {
                 std.debug.print("'--dep build_options' (idx {d}) must come before '-Mroot=' (idx {d})\n", .{ dep_bo_idx.?, mroot_idx.? });
                 return error.CapacityExceeded;
             }
-            if (dep_aro_idx.? >= mroot_idx.?) {
-                std.debug.print("'--dep aro' (idx {d}) must come before '-Mroot=' (idx {d})\n", .{ dep_aro_idx.?, mroot_idx.? });
+            if (dep_std_idx.? >= mroot_idx.?) {
+                std.debug.print("'--dep std' (idx {d}) must come before '-Mroot=' (idx {d})\n", .{ dep_std_idx.?, mroot_idx.? });
                 return error.CapacityExceeded;
             }
 
-            // ── Verify -Mbuild_options=... and -Maro=... are present ──
+            // ── Verify -Mbuild_options=... and -Mstd=... are present ──
             var found_mbo = false;
-            var found_maro = false;
+            var found_mstd = false;
             for (0..cmd.arg_count) |i| {
                 const arg = cmd.getArg(i);
                 if (arg.len >= 16 and std.mem.eql(u8, arg[0..16], "-Mbuild_options=")) {
                     found_mbo = true;
                 }
-                if (arg.len >= 5 and std.mem.eql(u8, arg[0..5], "-Maro=")) {
-                    found_maro = true;
+                if (arg.len >= 5 and std.mem.eql(u8, arg[0..5], "-Mstd=")) {
+                    found_mstd = true;
                 }
             }
 
@@ -971,8 +971,8 @@ test "property: compiler command includes correct module dependencies" {
                 std.debug.print("Missing '-Mbuild_options=...' in command\n", .{});
                 return error.CapacityExceeded;
             }
-            if (!found_maro) {
-                std.debug.print("Missing '-Maro=...' in command\n", .{});
+            if (!found_mstd) {
+                std.debug.print("Missing '-Mstd=...' in command\n", .{});
                 return error.CapacityExceeded;
             }
 
