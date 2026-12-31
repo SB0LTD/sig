@@ -15,6 +15,8 @@ typedef uint8_t poly8_t;
 typedef uint16_t poly16_t;
 typedef uint64_t poly64_t;
 typedef __uint128_t poly128_t;
+/* A float of 8 bits, whose format a register says: nothing can be done with it but to have it in memory. */
+typedef struct __mfp8 { unsigned char __bits; } mfloat8_t;
 #else
 typedef int8_t poly8_t;
 typedef int16_t poly16_t;

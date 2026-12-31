@@ -10506,6 +10506,8 @@ fn mapInputSection(elf: *Elf, opts: struct {
             if (!opts.flags.ALLOC) break :parent elf.ni.elf;
             if (opts.flags.EXECINSTR) break :parent elf.ni.text;
             if (opts.flags.TLS) break :parent elf.ni.tls.unwrap().?;
+            // Addresses, read relative to `.TOC.` with 16 bits: near `.got`.
+            if (elf.ehdrMachine() == .PPC64 and std.mem.eql(u8, name, ".toc")) break :parent elf.ni.data_rel_ro;
             if (opts.flags.WRITE) break :parent elf.ni.data;
             break :parent elf.ni.rodata;
         };

@@ -10,7 +10,7 @@
  * macros __ARM_FEATURE_SVE and others say it, as svcntb() does how large the vectors are.
  *
  * Not here: what only exists in streaming mode (SME: functions of several vectors at once, like
- * svadd_u8_x2), the scalar mfloat8_t, and of the newest extensions: AES on several vectors,
+ * svadd_u8_x2), a mfloat8_t as an argument or result, and of the newest extensions: AES on several vectors,
  * svpmull_pair_x2 and svpmlal_pair_x2, svabal, svcvtb and svcvtt of whole numbers, svmmla_f16, and
  * narrowing from two vectors by a shift, other than from 32 to 16 bits with rounding.
  *

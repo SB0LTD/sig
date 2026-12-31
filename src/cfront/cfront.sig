@@ -3048,24 +3048,31 @@ test "C: typedefs with a smaller alignment are read in parts where the processor
         \\unsigned half(const u32h *p) { return p[1]; }
         \\
     ;
-    // An access of one byte, of two, and what must not be there.
-    inline for (.{
-        .{ "riscv64-linux-musl", "", "lbu", "lhu", "lw" },
-        .{ "mips-linux-musl", "", "lbu", "lhu", "lw" },
-        .{ "sparc64-linux-gnu", "", "ldub", "lduh", "lduw" },
-        .{ "arm-linux-gnueabihf", "-mno-unaligned-access", "ldrb", "ldrh", "ldr" },
-        .{ "aarch64-linux-gnu", "-mstrict-align", "ldrb", "ldrh", "ldr" },
-    }) |t| {
+    // The bits that say which instruction it is and what they are: for a load of one byte, of two, and
+    // of four, which must not be there.
+    const Load = struct { u32, u32 };
+    const tests = [_]struct { []const u8, []const u8, [3]Load }{
+        .{ "riscv64-linux-musl", "", .{ .{ 0x707f, 0x4003 }, .{ 0x707f, 0x5003 }, .{ 0x307f, 0x2003 } } },
+        .{ "mips-linux-musl", "", .{ .{ 0xfc000000, 0x90000000 }, .{ 0xfc000000, 0x94000000 }, .{ 0xfc000000, 0x8c000000 } } },
+        .{ "sparc64-linux-gnu", "", .{ .{ 0xc1f80000, 0xc0080000 }, .{ 0xc1f80000, 0xc0100000 }, .{ 0xc1f80000, 0xc0000000 } } },
+        .{ "arm-linux-gnueabihf", "-mno-unaligned-access", .{ .{ 0x0c500000, 0x04500000 }, .{ 0x0e1000f0, 0x001000b0 }, .{ 0x0c500000, 0x04100000 } } },
+        .{ "aarch64-linux-gnu", "-mstrict-align", .{ .{ 0xffc00000, 0x39400000 }, .{ 0xffc00000, 0x79400000 }, .{ 0xffc00000, 0xb9400000 } } },
+    };
+    for (tests) |t| {
         for ([_][]const u8{ "-O0", "-O2" }) |level| {
             var c: Case = try .init(t[0]);
             defer c.deinit();
-            const text = try testCompile(&c, source, .c, if (t[1].len == 0) &.{ level, "-S" } else &.{ level, "-S", t[1] });
+            const text = try testCompile(&c, source, .c, if (t[1].len == 0) &.{ level, "-S", "-fomit-frame-pointer" } else &.{ level, "-S", "-fomit-frame-pointer", t[1] });
             errdefer std.debug.print("{s} {s}:\n{s}\n", .{ t[0], level, text });
-            for ([_][]const u8{ t[2], t[3] }) |x| try testing.expect(std.mem.find(u8, text, x) != null);
+            var seen: [3]bool = @splat(false);
+            var words = std.mem.tokenizeAny(u8, text[0 .. std.mem.find(u8, text, ".section\t.debug") orelse text.len], " \t\n");
+            while (words.next()) |word| {
+                if (word.len != 10 or !std.mem.startsWith(u8, word, "0x")) continue;
+                const n = try std.fmt.parseInt(u32, word[2..], 16);
+                for (&seen, t[2]) |*s, x| s.* = s.* or n & x[0] == x[1];
+            }
             // Without the optimizer there are variables in the frame.
-            if (level[2] == '0') continue;
-            var lines = std.mem.tokenizeAny(u8, text, " \t\n");
-            while (lines.next()) |word| try testing.expect(!std.mem.eql(u8, word, t[4]));
+            try testing.expect(seen[0] and seen[1] and (!seen[2] or level[2] == '0'));
         }
     }
 }
