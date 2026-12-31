@@ -327,8 +327,17 @@ fn processor(job: *Job, x: *const cfront.Flags, s: *Setup) Error!void {
             .{ .bmi2, "__BMI2__" },     .{ .popcnt, "__POPCNT__" }, .{ .lzcnt, "__LZCNT__" },   .{ .cx16, "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_16" },
         }) |p| if (cpu.has(.x86, p[0]) and (p[0] != .cx16 or cpu.arch == .x86_64)) try s.text.print(arena, define, .{p[1]});
     } else {
-        if (cpu.has(.aarch64, .lse)) try s.text.print(arena, define, .{"__ARM_FEATURE_ATOMICS"});
-        if (cpu.has(.aarch64, .crc)) try s.text.print(arena, define, .{"__ARM_FEATURE_CRC32"});
+        const F = std.Target.aarch64.Feature;
+        // Nothing about SVE and SME, whose functions there are not.
+        for ([_]struct { F, []const u8 }{
+            .{ .lse, "ATOMICS" },        .{ .crc, "CRC32" },    .{ .aes, "AES" },         .{ .sha2, "SHA2" },
+            .{ .dotprod, "DOTPROD" },    .{ .rdm, "QRDMX" },    .{ .i8mm, "MATMUL_INT8" }, .{ .fullfp16, "FP16_SCALAR_ARITHMETIC" },
+            .{ .fullfp16, "FP16_VECTOR_ARITHMETIC" }, .{ .fp16fml, "FP16_FML" }, .{ .sha3, "SHA3" }, .{ .sha3, "SHA512" },
+            .{ .sm4, "SM3" },            .{ .sm4, "SM4" },      .{ .complxnum, "COMPLEX" }, .{ .jsconv, "JCVT" },
+            .{ .fptoint, "FRINT" },
+        }) |x| if (cpu.has(.aarch64, x[0])) try s.text.print(arena, "#define __ARM_FEATURE_{s} 1\n", .{x[1]});
+        if (cpu.hasAll(.aarch64, &.{ .aes, .sha2 })) try s.text.print(arena, define, .{"__ARM_FEATURE_CRYPTO"});
+        try s.text.appendSlice(arena, "#define __ARM_NEON_FP 0xE\n#define __ARM_FEATURE_NUMERIC_MAXMIN 1\n#define __ARM_FEATURE_DIRECTED_ROUNDING 1\n");
     }
     if (job.target.os.tag == .macos) {
         const v = job.target.os.version_range.semver.min;
@@ -376,6 +385,15 @@ fn armMacros(job: *Job, x: *const cfront.Flags, s: *Setup) Error!void {
         .{ facts.fma, "__ARM_FEATURE_FMA" },
         .{ facts.neon, "__ARM_NEON" },
         .{ facts.neon, "__ARM_NEON__" },
+        .{ facts.neon and cpu.has(.arm, .aes), "__ARM_FEATURE_AES" },
+        .{ facts.neon and cpu.has(.arm, .sha2), "__ARM_FEATURE_SHA2" },
+        .{ facts.neon and cpu.hasAll(.arm, &.{ .aes, .sha2 }), "__ARM_FEATURE_CRYPTO" },
+        .{ facts.neon and cpu.has(.arm, .dotprod), "__ARM_FEATURE_DOTPROD" },
+        .{ facts.neon and cpu.has(.arm, .i8mm), "__ARM_FEATURE_MATMUL_INT8" },
+        .{ facts.neon and cpu.has(.arm, .v8_1a), "__ARM_FEATURE_QRDMX" },
+        .{ cpu.has(.arm, .crc), "__ARM_FEATURE_CRC32" },
+        .{ v[0] == 8 and !m_profile, "__ARM_FEATURE_NUMERIC_MAXMIN" },
+        .{ v[0] == 8 and !m_profile, "__ARM_FEATURE_DIRECTED_ROUNDING" },
         .{ !x.o.strict_align, "__ARM_FEATURE_UNALIGNED" },
         .{ facts.fpu == .none, "__SOFTFP__" },
         .{ job.target.abi.float() != .soft, "__ARM_PCS_VFP" },

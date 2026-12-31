@@ -1652,6 +1652,33 @@ test "C with arm_neon.h and wasm_simd128.h: what is wrong is said" {
     }
 }
 
+test "C: headers of vectors that are not done say so, and no macro promises them" {
+    inline for (.{
+        .{ "aarch64-linux-gnu", "arm_sve.h", "not supported yet", "__ARM_FEATURE_SVE" },
+        .{ "aarch64-linux-gnu", "arm_sme.h", "not supported yet", "__ARM_FEATURE_SME" },
+        .{ "aarch64-linux-gnu", "arm_neon_sve_bridge.h", "not supported yet", "__ARM_FEATURE_SVE2" },
+        .{ "riscv64-linux-musl", "riscv_vector.h", "not supported yet", "__riscv_v_intrinsic" },
+        .{ "loongarch64-linux-musl", "lsxintrin.h", "not supported yet", "__loongarch_sx" },
+        .{ "loongarch64-linux-musl", "lasxintrin.h", "not supported yet", "__loongarch_asx" },
+        .{ "s390x-linux-musl", "vecintrin.h", "not supported yet", "__VEC__" },
+        .{ "mips64el-linux-musl", "msa.h", "not supported yet", "__mips_msa" },
+        .{ "powerpc64le-linux-musl", "altivec.h", "not enabled", "__ALTIVEC__" },
+    }) |x| {
+        var c: Case = try .init(x[0]);
+        defer c.deinit();
+        _ = try testCompile(&c, "#ifdef " ++ x[3] ++ "\n#error \"no\"\n#endif\nint f(void) { return 1; }\n", .c, &.{"-c"});
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.c", .data = "#include <" ++ x[1] ++ ">\n" });
+        const in = try std.fmt.allocPrint(c.arena.allocator(), ".sig-cache/tmp/{s}/a.c", .{&tmp.sub_path});
+        var j = c.job(.c, &.{ in, "-c", "-o", "never" });
+        try testing.expectError(error.Failed, compile(&j));
+        for (j.messages.items) |m| {
+            if (std.mem.find(u8, m.text, x[2]) != null) break;
+        } else return error.WrongMessage;
+    }
+}
+
 test "errors have a place" {
     var c: Case = try .init("x86_64-linux-gnu");
     defer c.deinit();

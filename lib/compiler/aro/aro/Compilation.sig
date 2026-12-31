@@ -898,7 +898,7 @@ fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
                 try w.print("#define __mips_dsp_rev 1\n", .{});
                 try w.print("#define __mips_dsp 1\n", .{});
             }
-            if (target.cpu.has(.mips, .msa)) try define(w, "__mips_msa");
+            // __mips_msa would promise the functions of msa.h.
             if (target.cpu.has(.mips, .nomadd4)) try define(w, "__mips_no_madd4");
             try w.print("#define _MIPS_SZPTR {d}\n", .{target.ptrBitWidth()});
             try w.print("#define _MIPS_SZINT {d}\n", .{target.cTypeBitSize(.int)});
@@ -1090,6 +1090,19 @@ fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
                 // Bits: 2 halves, 4 `float`.
                 try w.print("#define __ARM_NEON_FP {d}\n", .{@as(u32, if (fma) 6 else 4)});
                 if (fma) try define(w, "__ARM_FEATURE_FMA");
+                for ([_]struct { std.Target.arm.Feature, []const u8 }{
+                    .{ .aes, "AES" },
+                    .{ .sha2, "SHA2" },
+                    .{ .dotprod, "DOTPROD" },
+                    .{ .i8mm, "MATMUL_INT8" },
+                    .{ .v8_1a, "QRDMX" },
+                }) |x| if (target.cpu.has(.arm, x[0])) try w.print("#define __ARM_FEATURE_{s} 1\n", .{x[1]});
+                if (target.cpu.hasAll(.arm, &.{ .aes, .sha2 })) try define(w, "__ARM_FEATURE_CRYPTO");
+            }
+            if (target.cpu.has(.arm, .crc)) try define(w, "__ARM_FEATURE_CRC32");
+            if (target.cpu.has(.arm, .v8) and !target.cpu.has(.arm, .mclass)) {
+                try define(w, "__ARM_FEATURE_NUMERIC_MAXMIN");
+                try define(w, "__ARM_FEATURE_DIRECTED_ROUNDING");
             }
 
             if (!target.cpu.has(.arm, .no_unaligned_access)) {
@@ -1197,19 +1210,6 @@ fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
                 try define(w, "__ARM_FEATURE_BF16_VECTOR_ARITHMETIC");
                 try define(w, "__ARM_BF16_FORMAT_ALTERNATIVE");
                 try define(w, "__ARM_FEATURE_BF16_SCALAR_ARITHMETIC");
-                if (target.cpu.has(.aarch64, .sve)) {
-                    try define(w, "__ARM_FEATURE_SVE_BF16");
-                }
-            }
-            if (target.cpu.hasAll(.aarch64, &.{ .sve2, .sve_aes })) {
-                try define(w, "__ARM_FEATURE_SVE2_AES");
-            }
-            if (target.cpu.hasAll(.aarch64, &.{ .sve2, .sve_bitperm })) {
-                try define(w, "__ARM_FEATURE_SVE2_BITPERM");
-            }
-            if (target.cpu.has(.aarch64, .sme)) {
-                try define(w, "__ARM_FEATURE_SME");
-                try define(w, "__ARM_FEATURE_LOCALLY_STREAMING");
             }
             if (target.cpu.has(.aarch64, .sha3)) {
                 try define(w, "__ARM_FEATURE_SHA3");
@@ -1232,17 +1232,10 @@ fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
             }
 
             const features = target.cpu.features;
+            // Nothing here about SVE and SME, whose functions there are not.
             for ([_]struct { std.Target.aarch64.Feature, []const u8 }{
-                .{ .sve, "SVE" },
-                .{ .sve2, "SVE2" },
-                .{ .sve2p1, "SVE2p1" },
-                .{ .sve2_sha3, "SVE2_SHA3" },
-                .{ .sve2_sm4, "SVE2_SM4" },
-                .{ .sve_b16b16, "SVE_B16B16" },
-                .{ .sme2, "SME2" },
-                .{ .sme2p1, "SME2p1" },
-                .{ .sme_f16f16, "SME_F16F16" },
-                .{ .sme_b16b16, "SME_B16B16" },
+                .{ .rdm, "QRDMX" },
+                .{ .fptoint, "FRINT" },
                 .{ .crc, "CRC32" },
                 .{ .aes, "AES" },
                 .{ .sha2, "SHA2" },
@@ -1254,9 +1247,6 @@ fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
                 .{ .mte, "MEMORY_TAGGING" },
                 .{ .i8mm, "MATMUL_INT8" },
                 .{ .lse, "ATOMICS" },
-                .{ .f64mm, "SVE_MATMUL_FP64" },
-                .{ .f32mm, "SVE_MATMUL_FP32" },
-                .{ .i8mm, "SVE_MATMUL_INT8" },
                 .{ .fp16fml, "FP16_FML" },
                 .{ .ls64, "LS64" },
                 .{ .rand, "RNG" },
@@ -1268,6 +1258,7 @@ fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
                     try w.print("#define __ARM_FEATURE_{s} 1\n", .{fs[1]});
                 }
             }
+            if (target.cpu.hasAll(.aarch64, &.{ .aes, .sha2 })) try define(w, "__ARM_FEATURE_CRYPTO");
             const min_enum_size: u8 = if (comp.langopts.short_enums) 1 else 4;
             try w.print("#define __ARM_SIZEOF_MINIMAL_ENUM {d}\n", .{min_enum_size});
             try w.print("#define __ARM_SIZEOF_WCHAR_T {d}\n", .{comp.type_store.wchar.sizeof(comp)});
@@ -1331,11 +1322,7 @@ fn generateSystemDefines(comp: *Compilation, w: *Io.Writer) !void {
             try w.print("#define __loongarch_frlen {d}\n", .{width});
             try define(w, if (width == 0) "__loongarch_soft_float" else "__loongarch_hard_float");
             if (width == 64) try define(w, "__loongarch_double_float") else if (width == 32) try define(w, "__loongarch_single_float");
-            const lasx = target.cpu.has(.loongarch, .lasx);
-            const lsx = lasx or target.cpu.has(.loongarch, .lsx);
-            if (lsx) try define(w, "__loongarch_sx");
-            if (lasx) try define(w, "__loongarch_asx");
-            if (lsx) try w.print("#define __loongarch_simd_width {d}\n", .{@as(u16, if (lasx) 256 else 128)});
+            // __loongarch_sx and __loongarch_asx would promise the functions of lsxintrin.h.
         },
         .s390x => {
             try define(w, "__s390__");

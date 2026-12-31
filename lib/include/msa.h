@@ -569,5 +569,7 @@ typedef double v2f64_d __attribute__ ((vector_size(16), aligned(8)));
 #define __msa_cast_to_vector_double __builtin_msa_cast_to_vector_double
 #define __msa_cast_to_scalar_float __builtin_msa_cast_to_scalar_float
 #define __msa_cast_to_scalar_double __builtin_msa_cast_to_scalar_double
+#else
+#error "msa.h: the vector functions of MIPS are not supported yet"
 #endif /* defined(__mips_msa) */
 #endif /* _MSA_H */

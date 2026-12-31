@@ -11,6 +11,10 @@
 #ifndef __RISCV_VECTOR_H
 #define __RISCV_VECTOR_H
 
+#error "riscv_vector.h: vectors without a fixed size are not supported yet"
+/* The declarations of Clang, for whoever writes ours. */
+#if 0
+
 #include <stdint.h>
 #include <stddef.h>
 
@@ -462,4 +466,5 @@ typedef __rvv_float8e5m2m8_t vfloat8e5m2m8_t;
 #ifdef __cplusplus
 }
 #endif // __cplusplus
+#endif /* 0 */
 #endif // __RISCV_VECTOR_H
