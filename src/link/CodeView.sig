@@ -601,7 +601,7 @@ fn finishImage(codeview: *CodeView, coff: *Coff, arena: Allocator) WriteError!vo
 
 /// An object file: symbols and lines name code by relocations.
 fn prepareObject(codeview: *CodeView, coff: *Coff, arena: Allocator) WriteError!void {
-    const zcu = coff.base.comp.zcu orelse return;
+    if (coff.base.comp.zcu == null) return;
     // Everything that is named here needs a symbol.
     for (coff.navs.values()) |si| if (si.get(coff).ni != .none) try coff.pendingSymbolTableEntry(si);
     try settle(coff);

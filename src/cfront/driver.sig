@@ -432,7 +432,7 @@ fn prerequisite(gpa: Allocator, text: *std.ArrayList(u8), path: []const u8, nmak
 /// What CMake reads the directories of headers from.
 pub fn describe(job: *Job, x: *const Flags) Error!void {
     const arena = job.arena;
-    const triple = std.sig.llvm.Builder.tripleForTarget(arena, job.target) catch return error.OutOfMemory;
+    const triple = @import("../triple.sig").tripleForTarget(arena, job.target) catch return error.OutOfMemory;
     var text: std.ArrayList(u8) = .empty;
     try text.appendSlice(arena, try version.text(arena, job.target, triple, job.lib_dir));
     try text.appendSlice(arena, " \"sig\" \"-cc1\"");

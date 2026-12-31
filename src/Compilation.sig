@@ -3068,7 +3068,6 @@ pub fn resolveEmitPathFlush(
 
 fn flush(comp: *Compilation, arena: Allocator) (Io.Cancelable || Allocator.Error)!void {
     const io = comp.io;
-    const gpa = comp.gpa;
     const tid: Zcu.PerThread.Id = .acquire(io);
     defer tid.release(io);
     if (comp.zcu) |zcu| {

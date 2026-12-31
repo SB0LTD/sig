@@ -134,7 +134,7 @@ fn findTarget(q: *Query, args: []const []const u8) Allocator.Error!void {
             return;
         };
     }
-    q.triple = std.sig.llvm.Builder.tripleForTarget(q.arena, &q.target) catch return error.OutOfMemory;
+    q.triple = @import("triple.sig").tripleForTarget(q.arena, &q.target) catch return error.OutOfMemory;
 }
 
 const help =
