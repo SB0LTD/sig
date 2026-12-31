@@ -1127,6 +1127,21 @@ const test_wide =
     \\int counter; int count() { return __atomic_add_fetch(&counter, 1, __ATOMIC_SEQ_CST); }
 ;
 
+test "C++ with arm_neon.h and arm_fp16.h: every function, and programs" {
+    const recipes_test = @import("recipes_test.sig");
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{ "aarch64-linux-gnu", "aarch64-macos", "aarch64-windows-gnu" }) |triple| for ([_][]const u8{ "-O0", "-O2" }) |level| {
+        for ([_][]const u8{ "arm_neon.h", "arm_fp16.h" }) |header| {
+            const path = try std.fmt.allocPrint(arena.allocator(), "lib/include/{s}", .{header});
+            const text = try Io.Dir.cwd().readFileAlloc(std.testing.io, path, arena.allocator(), .unlimited);
+            const made = try recipes_test.calls(arena.allocator(), header, text);
+            _ = try testText(arena.allocator(), made.source, triple, &.{ "-isystem", "lib/include", level });
+        }
+        _ = try testText(arena.allocator(), recipes_test.program, triple, &.{ "-isystem", "lib/include", level });
+    };
+}
+
 test "C++ of 32 bits and more as objects" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
