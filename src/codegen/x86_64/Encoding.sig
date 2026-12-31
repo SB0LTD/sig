@@ -530,6 +530,9 @@ pub const Mnemonic = enum {
     vfmadd132ps, vfmadd213ps, vfmadd231ps,
     vfmadd132sd, vfmadd213sd, vfmadd231sd,
     vfmadd132ss, vfmadd213ss, vfmadd231ss,
+    vfmsub213pd, vfmsub213ps, vfmsub213sd, vfmsub213ss,
+    vfnmadd213pd, vfnmadd213ps, vfnmadd213sd, vfnmadd213ss,
+    vfnmsub213pd, vfnmsub213ps, vfnmsub213sd, vfnmsub213ss,
     // AVX2
     vbroadcasti128, vpbroadcastb, vpbroadcastd, vpbroadcastq, vpbroadcastw,
     vextracti128, vinserti128, vpblendd,
@@ -1025,7 +1028,7 @@ fn estimateInstructionLength(prefix: Prefix, encoding: Encoding, ops: []const Op
 }
 
 const mnemonic_to_encodings_map = init: {
-    @setEvalBranchQuota(5_900);
+    @setEvalBranchQuota(7_000);
     const ModrmExt = u3;
     const Entry = struct { Mnemonic, OpEn, []const Op, []const u8, ModrmExt, Mode, Feature };
     const encodings: []const Entry = @import("encodings.zon");

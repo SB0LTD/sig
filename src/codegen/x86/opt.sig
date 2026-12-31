@@ -437,7 +437,7 @@ const Job = struct {
         var halves = try halvesOf(&b);
         f.halves = &halves;
         front.why = "the optimizer's own passes refused it";
-        try opt.optimize(&f, &s, .{});
+        try opt.optimize(&f, &s, .{ .off = front.passesOff(zcu.comp) });
         const syms = b.syms[0..b.nsym];
         const how = try arena.alloc(as.How, syms.len);
         for (how, syms) |*h, x| h.* = reach(cx, x);

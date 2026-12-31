@@ -575,7 +575,7 @@ const Job = struct {
         const halves: ir.Halves = if (model == .v9) .{} else try halvesOf(&b, cx.arch.sparc64);
         if (model != .v9) f.halves = &halves;
         front.why = "optimization";
-        try opt.optimize(&f, &s, .{});
+        try opt.optimize(&f, &s, .{ .off = front.passesOff(zcu.comp) });
 
         const syms = b.syms[0..b.nsym];
         const each_sym = try gpa.alloc(u16, syms.len);

@@ -91,14 +91,17 @@ const result_pointer = 902;
 
 /// The body of `g` for its callers. null: it has to be called.
 fn keep(m: *Module, g: *Module.Global) Error!?*const Kept {
-    if (g.kept) |k| return k;
-    if (g.keeping != .no) return null;
-    g.keeping = .now;
+    if (g.placed) |k| return k;
+    if (g.placing != .no) return null;
+    g.placing = .now;
     const tokens = m.bodyTokens(g.def.?);
     const n = tokens[1] - tokens[0];
     var insts: u32 = @max(400, @min(n, 1 << 14) * 8);
     if (n < 6000 and !g.naked and !g.interrupt and !g.returns_twice) while (insts <= 1 << 18) : (insts *= 2) {
         const first = m.syms.items.len;
+        // Data of reports would be taken back with the text of a caller that is made again.
+        const text = m.out.writer.end;
+        defer m.out.writer.end = text;
         const k = (build(m, g, insts) catch |e| switch (e) {
             error.NoSpace => continue,
             // It is told again when the function is compiled by itself.
@@ -109,11 +112,12 @@ fn keep(m: *Module, g: *Module.Global) Error!?*const Kept {
         for (m.syms.items[first..]) |*s| {
             if (s.kind == .blob) s.keep = true;
         }
-        g.kept = k;
-        g.keeping = .no;
+        try m.inl.data.appendSlice(m.gpa, m.out.written()[text..]);
+        g.placed = k;
+        g.placing = .no;
         return k;
     };
-    g.keeping = .never;
+    g.placing = .never;
     return null;
 }
 
@@ -366,6 +370,10 @@ pub fn expand(l: *Lower) Error!void {
     for (list) |x| {
         if (!opt.inliner.possible(l.f, x.call, x.kept.body)) return error.Unsupported;
         try opt.inliner.expand(l.f, x.call, x.kept.body, same);
+        // Nobody looks at what is left in the caller (`Inline.needLeft`).
+        if (!l.m.inl.later) for (x.kept.body.insts) |*i| {
+            if ((i.op == .call or i.op == .sym) and i.aux != none) if (l.m.inl.globals.get(i.aux)) |g| try l.m.need(g);
+        };
     }
     l.inlines.clearRetainingCapacity();
 }

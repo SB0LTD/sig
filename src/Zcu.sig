@@ -5941,6 +5941,8 @@ pub const CodegenTaskPool = struct {
         move_air: bool,
     ) Io.Cancelable!Index {
         const io = zcu.comp.io;
+        // The linker finishes none of them before C is done (Compilation/Lto.sig).
+        if (zcu.comp.lto_parts) |*x| x.sig_ready.set(io);
 
         // To avoid consuming an excessive amount of memory, there is a limit on the total number of AIR
         // bytes which can be in the codegen/link pipeline at one time. If we exceed this limit, we must

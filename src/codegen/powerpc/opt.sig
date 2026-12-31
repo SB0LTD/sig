@@ -529,7 +529,7 @@ const Job = struct {
         const halves: ir.Halves = if (long) .{} else try halvesOf(&b, cx.arch.ppc);
         if (!long) f.halves = &halves;
         front.why = "optimization";
-        try opt.optimize(&f, &s, .{});
+        try opt.optimize(&f, &s, .{ .off = front.passesOff(zcu.comp) });
         if (!long) {
             front.why = "a number of 64 bits on a processor of 32";
             try opt.split64.run(&f, &s);

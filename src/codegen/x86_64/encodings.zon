@@ -2432,6 +2432,25 @@
     .{ .vfmadd213ss, .rvm, .{ .xmm, .xmm, .xmm_m32 }, .{ 0x66, 0x0f, 0x38, 0xa9 }, 0, .vex_lig_w0, .fma },
     .{ .vfmadd231ss, .rvm, .{ .xmm, .xmm, .xmm_m32 }, .{ 0x66, 0x0f, 0x38, 0xb9 }, 0, .vex_lig_w0, .fma },
 
+    .{ .vfmsub213pd, .rvm, .{ .xmm, .xmm, .xmm_m128 }, .{ 0x66, 0x0f, 0x38, 0xaa }, 0, .vex_128_w1, .fma },
+    .{ .vfmsub213pd, .rvm, .{ .ymm, .ymm, .ymm_m256 }, .{ 0x66, 0x0f, 0x38, 0xaa }, 0, .vex_256_w1, .fma },
+    .{ .vfmsub213ps, .rvm, .{ .xmm, .xmm, .xmm_m128 }, .{ 0x66, 0x0f, 0x38, 0xaa }, 0, .vex_128_w0, .fma },
+    .{ .vfmsub213ps, .rvm, .{ .ymm, .ymm, .ymm_m256 }, .{ 0x66, 0x0f, 0x38, 0xaa }, 0, .vex_256_w0, .fma },
+    .{ .vfmsub213sd, .rvm, .{ .xmm, .xmm, .xmm_m64 }, .{ 0x66, 0x0f, 0x38, 0xab }, 0, .vex_lig_w1, .fma },
+    .{ .vfmsub213ss, .rvm, .{ .xmm, .xmm, .xmm_m32 }, .{ 0x66, 0x0f, 0x38, 0xab }, 0, .vex_lig_w0, .fma },
+    .{ .vfnmadd213pd, .rvm, .{ .xmm, .xmm, .xmm_m128 }, .{ 0x66, 0x0f, 0x38, 0xac }, 0, .vex_128_w1, .fma },
+    .{ .vfnmadd213pd, .rvm, .{ .ymm, .ymm, .ymm_m256 }, .{ 0x66, 0x0f, 0x38, 0xac }, 0, .vex_256_w1, .fma },
+    .{ .vfnmadd213ps, .rvm, .{ .xmm, .xmm, .xmm_m128 }, .{ 0x66, 0x0f, 0x38, 0xac }, 0, .vex_128_w0, .fma },
+    .{ .vfnmadd213ps, .rvm, .{ .ymm, .ymm, .ymm_m256 }, .{ 0x66, 0x0f, 0x38, 0xac }, 0, .vex_256_w0, .fma },
+    .{ .vfnmadd213sd, .rvm, .{ .xmm, .xmm, .xmm_m64 }, .{ 0x66, 0x0f, 0x38, 0xad }, 0, .vex_lig_w1, .fma },
+    .{ .vfnmadd213ss, .rvm, .{ .xmm, .xmm, .xmm_m32 }, .{ 0x66, 0x0f, 0x38, 0xad }, 0, .vex_lig_w0, .fma },
+    .{ .vfnmsub213pd, .rvm, .{ .xmm, .xmm, .xmm_m128 }, .{ 0x66, 0x0f, 0x38, 0xae }, 0, .vex_128_w1, .fma },
+    .{ .vfnmsub213pd, .rvm, .{ .ymm, .ymm, .ymm_m256 }, .{ 0x66, 0x0f, 0x38, 0xae }, 0, .vex_256_w1, .fma },
+    .{ .vfnmsub213ps, .rvm, .{ .xmm, .xmm, .xmm_m128 }, .{ 0x66, 0x0f, 0x38, 0xae }, 0, .vex_128_w0, .fma },
+    .{ .vfnmsub213ps, .rvm, .{ .ymm, .ymm, .ymm_m256 }, .{ 0x66, 0x0f, 0x38, 0xae }, 0, .vex_256_w0, .fma },
+    .{ .vfnmsub213sd, .rvm, .{ .xmm, .xmm, .xmm_m64 }, .{ 0x66, 0x0f, 0x38, 0xaf }, 0, .vex_lig_w1, .fma },
+    .{ .vfnmsub213ss, .rvm, .{ .xmm, .xmm, .xmm_m32 }, .{ 0x66, 0x0f, 0x38, 0xaf }, 0, .vex_lig_w0, .fma },
+
     // VPCLMULQDQ
     .{ .vpclmulqdq, .rvmi, .{ .ymm, .ymm, .ymm_m256, .imm8 }, .{ 0x66, 0x0f, 0x3a, 0x44 }, 0, .vex_256_wig, .vpclmulqdq },
 

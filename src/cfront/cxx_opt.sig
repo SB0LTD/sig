@@ -6,6 +6,9 @@ const opt = @import("sig_opt");
 
 pub const ir = opt.ir;
 pub const cfg = opt.cfg;
+pub const inliner = opt.inliner;
+pub const whole = opt.whole;
+pub const lto = opt.lto;
 pub const cabi = opt.cabi;
 pub const select = opt.select;
 pub const mem2reg = opt.mem2reg;

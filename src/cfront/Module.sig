@@ -16,6 +16,8 @@ const Attribute = aro.Attribute;
 const Visibility = Attribute.Args.Visibility;
 const Data = @import("Data.sig");
 const Lower = @import("Lower.sig");
+const Inline = @import("Inline.sig");
+const Lto = @import("Lto.sig");
 const recipes = @import("recipes.sig");
 const machine = @import("machine.sig");
 const wasm_text = @import("wasm_text.sig");
@@ -61,6 +63,17 @@ pub const Options = struct {
     /// `inline` as before C99: a definition for all files unless it says `extern` too.
     gnu_inline: bool = false,
     tls_model: ?Attribute.Args.TlsModel = null,
+    /// Without it only what says `always_inline` is copied to its callers.
+    inlining: bool = true,
+    vectorize: bool = true,
+    /// `switch` may jump through a table.
+    jump_tables: bool = true,
+    /// The object says what other files may copy.
+    lto: bool = false,
+    /// -ffp-contract: a product and a sum of one expression in one step.
+    contract: opt.fuse.Allowed = .none,
+    /// Passes of the optimizer to leave out: the environment's SIG_OPT_OFF.
+    off: opt.passes.Off = .{},
     /// -femulated-tls, and systems without another way: see `emulated_prefix`.
     emulated_tls: bool = false,
     /// protect.sig
@@ -241,8 +254,8 @@ pub const Global = struct {
     x86: ?opt.x86_lower.Set = null,
     x86_text: []const u8 = "",
     /// x86: the body of a function that is put in place; see always_inline.sig.
-    kept: ?*const inlining.Kept = null,
-    keeping: enum { no, now, never } = .no,
+    placed: ?*const inlining.Kept = null,
+    placing: enum { no, now, never } = .no,
     visibility: ?Visibility = null,
     section: ?[]const u8 = null,
     /// WebAssembly: names outside of the module.
@@ -256,6 +269,14 @@ pub const Global = struct {
     destructor: ?u32 = null,
     tls_model: ?Attribute.Args.TlsModel = null,
     alignment: u32 = 0,
+    noinline_: bool = false,
+    /// Inline.sig: nobody has to look at it again; what callers may take a copy of.
+    looked_at: bool = false,
+    kept: ?*const Inline.Fn = null,
+    /// It ends the program, or runs on.
+    never_returns: bool = false,
+    /// `Kept.id`.
+    number: u32 = opt.ir.none,
     tok: Tree.TokenIndex,
 
     /// The definition here is not the one other files see.
@@ -343,6 +364,15 @@ main_path: []const u8 = "",
 number: u32 = 0,
 problem: ?Problem = null,
 mem: []align(16) u8 = &.{},
+inl: Inline = .{},
+/// How many functions have a `Global.number`.
+numbered: u32 = 0,
+lto: Lto = .{},
+/// Sections `.sig_lto` of other files, and whose functions may be mixed with those of this one.
+packages: []const u8 = "",
+/// The same from members of archives.
+archived: []const u8 = "",
+key: opt.lto.Key = @splat(0),
 
 /// A variable of a function that lives as long as the program, or a static compound literal.
 pub const Static = struct { link: []const u8, sym: u32, qt: QualType, init: ?Node.Index, node: Node.Index, thread_local: bool, alignment: u32, section: ?[]const u8, is_const: bool, done: bool = false };
@@ -367,6 +397,8 @@ pub fn deinit(m: *Module) void {
     m.helpers.deinit(gpa);
     m.indirect.deinit(gpa);
     m.ranges.deinit(gpa);
+    m.inl.deinit(gpa);
+    m.lto.deinit(gpa);
     m.gpa.free(m.mem);
 }
 
@@ -534,8 +566,25 @@ fn isIndirect(m: *const Module, g: *const Global) bool {
     }
 }
 pub fn symOf(m: *Module, g: *Global) Error!u32 {
+    return m.asked(g, try m.addressOf(g));
+}
+/// `s` stands for `g`, which is needed now or when somebody still names it in the end.
+fn asked(m: *Module, g: *Global, s: u32) Error!u32 {
+    if (!m.inl.later or g.weakref != null) {
+        try m.need(g);
+        return s;
+    }
+    const e = try m.inl.globals.getOrPut(m.gpa, s);
+    if (!e.found_existing) e.value_ptr.* = g;
+    // Two declarations with one name for the linker.
+    if (e.value_ptr.* != g) {
+        try m.need(e.value_ptr.*);
+        try m.need(g);
+    }
+    return s;
+}
+fn addressOf(m: *Module, g: *Global) Error!u32 {
     if (recipes.of(g) != null) return m.fail(g.tok, "'{s}' has no address: it is no function but instructions", .{g.name});
-    try m.need(g);
     if (g.weakref) |to| {
         const name = try m.linkName(to);
         return m.symNamed(name, m.format != .coff and !machine.isWasm(m.arch) and !m.arch.isBpf());
@@ -545,11 +594,13 @@ pub fn symOf(m: *Module, g: *Global) Error!u32 {
 }
 /// The same for a call: the linker makes a jump where one is needed.
 pub fn calleeOf(m: *Module, g: *Global) Error!u32 {
-    try m.need(g);
     if (machine.isWasm(m.arch)) try Lower.declared(m, g, false);
-    if (g.weakref) |to| return m.symNamed(try m.linkName(to), false);
-    if (g.dllimport and !g.isDefined() and m.format == .coff) return m.symOf(g);
-    return m.symNamed(g.link, false);
+    return m.asked(g, if (g.weakref) |to|
+        try m.symNamed(try m.linkName(to), false)
+    else if (g.dllimport and !g.isDefined() and m.format == .coff)
+        try m.addressOf(g)
+    else
+        try m.symNamed(g.link, false));
 }
 pub fn need(m: *Module, g: *Global) Error!void {
     if (g.needed) return;
@@ -744,6 +795,8 @@ fn addAttributes(m: *Module, g: *Global, node: Node.Index) Error!void {
             .dllexport => g.dllexport = true,
             .gnu_inline => g.gnu_inline = true,
             .noreturn => g.noreturn_ = true,
+            .@"noinline", .optnone => g.noinline_ = true,
+            .always_inline => g.always_inline = true,
             .returns_twice => g.returns_twice = true,
             .naked => g.naked = true,
             .no_sanitize => |name| {
@@ -759,7 +812,6 @@ fn addAttributes(m: *Module, g: *Global, node: Node.Index) Error!void {
             .no_sanitize_coverage => g.no_coverage = true,
             .returns_nonnull => g.returns_nonnull = a.tok,
             .no_stack_protector => g.unprotected = true,
-            .always_inline => g.always_inline = true,
             .target => |t| try @import("x86_vectors.sig").target(m, g, t.options),
             .interrupt, .interrupt_handler => {
                 g.interrupt = true;
@@ -823,6 +875,7 @@ pub fn run(m: *Module) Error!void {
         const root = !g.isLocal() or g.used or g.constructor != null or g.destructor != null;
         if (root) try m.need(g);
     }
+    try Lto.open(m);
     var i: usize = 0;
     var k: usize = 0;
     while (i < m.queue.items.len or k < m.statics_queue.items.len) {
@@ -839,6 +892,9 @@ pub fn run(m: *Module) Error!void {
             try m.static(s);
         }
     }
+    try m.writeKept();
+    if (m.o.lto) try Lto.write(m);
+    try Lto.end(m);
     if (m.pool.items.len != 0) try m.section("", .rodata, false, "");
     for (m.pool.items) |c| {
         try m.alignTo(m.even(c.alignment));
@@ -863,6 +919,11 @@ pub fn run(m: *Module) Error!void {
         .macho => try m.print("\t.subsections_via_symbols\n", .{}),
         .coff => {},
     }
+}
+
+/// The data of `Inline`.
+fn writeKept(m: *Module) Error!void {
+    if (m.inl.data.items.len != 0) try m.print("{s}", .{m.inl.data.items});
 }
 
 pub fn stringText(m: *Module, node: Node.Index) Error![]const u8 {

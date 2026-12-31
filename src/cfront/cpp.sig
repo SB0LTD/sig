@@ -77,8 +77,9 @@ fn targetOf(t: *const std.Target) ?cxx.target.Target {
     };
     // The front end only asks which macros the system has, and `processor` below writes those.
     if (arch == .wasm32) return if (t.ofmt == .wasm) .{ .arch = arch, .os = .linux, .libc = .musl } else null;
-    // Windows on x86 has rules of its own for methods, names and exceptions.
-    if (arch != .x86_64 and arch != .aarch64 and (t.os.tag != .linux or t.ofmt != .elf)) return null;
+    const visual = t.os.tag == .windows and t.abi == .msvc and t.ofmt == .coff;
+    // MinGW on x86 has names of its own for functions of C and unwinds with the DWARF tables.
+    if (arch != .x86_64 and arch != .aarch64 and !(arch == .x86 and visual) and (t.os.tag != .linux or t.ofmt != .elf)) return null;
     // PowerPC with the GNU library has one of 128 bits, which the front end does not know there.
     if (arch.isPpc() and t.cTypeBitSize(.longdouble) != 64) return null;
     return .{
@@ -86,10 +87,10 @@ fn targetOf(t: *const std.Target) ?cxx.target.Target {
         .os = switch (t.os.tag) {
             .linux => .linux,
             .macos => .macos,
-            .windows => if (t.abi.isGnu()) .windows else return null,
+            .windows => if (t.abi.isGnu() or visual) .windows else return null,
             else => return null,
         },
-        .libc = if (t.abi.isMusl()) .musl else .gnu,
+        .libc = if (visual) .msvc else if (t.abi.isMusl()) .musl else .gnu,
     };
 }
 
@@ -114,6 +115,7 @@ const Setup = struct {
 fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
     const arena = job.arena;
     var s: Setup = .{};
+    s.o.msvc = job.target.os.tag == .windows and job.target.abi == .msvc;
     var own_headers = true;
     var system: std.ArrayList(cxx.pp.Dir) = .empty;
     var after: std.ArrayList(cxx.pp.Dir) = .empty;
@@ -170,6 +172,8 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
         } else if (cut(u8, arg, "-f")) |name| {
             if (cut(u8, name, "visibility=")) |v| {
                 s.hidden = !eql(u8, v, "default");
+            } else if (cut(u8, name, "ms-compatibility-version=") orelse cut(u8, name, "msc-version=")) |v| {
+                s.o.msc_version = visualVersion(v) orelse return job.fail("'{s}' is no version of Visual C++", .{arg});
             } else try switch_(&s, name, true);
         } else if (starts(u8, arg, "-g")) {
             const how = arg[2..];
@@ -196,6 +200,11 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
     if (x.cpu.arch.isMips() and (s.pic or s.pie or x.cpu.arch.isMips64())) try s.text.appendSlice(arena, "#define __mips_abicalls 1\n");
     if (!s.pic and !s.pie) try s.text.appendSlice(arena, "#undef __pic__\n#undef __PIC__\n");
     if (s.pie) try s.text.appendSlice(arena, "#define __pie__ 2\n#define __PIE__ 2\n");
+    if (s.o.msvc and s.o.exceptions and x.cpu.arch != .x86 and x.emit != .preprocessed) {
+        // In front of the program's macros; the result of the preprocessor gets it when it is compiled.
+        const path = try std.fs.path.join(arena, &.{ job.lib_dir, "include", "__msvc_exceptions.h" });
+        try s.text.insertSlice(arena, 0, try std.fmt.allocPrint(arena, "#include \"{s}\"\n", .{path}));
+    }
     return s;
 }
 /// The word behind the option `name`, in the same or in the next argument.
@@ -221,6 +230,13 @@ fn switch_(s: *Setup, name: []const u8, on: bool) Error!void {
     } else if (eql(u8, name, "signed-char")) {
         s.o.char_unsigned = !on;
     }
+}
+/// 19.44.35207, 19.44 or 1944 as 1944.
+fn visualVersion(text: []const u8) ?u32 {
+    var parts = std.mem.splitScalar(u8, text, '.');
+    const major = std.fmt.parseInt(u32, parts.first(), 10) catch return null;
+    const minor = std.fmt.parseInt(u32, parts.next() orelse return if (major >= 1900 and major < 10_000) major else null, 10) catch return null;
+    return if (major >= 19 and major < 100 and minor < 100) major * 100 + minor else null;
 }
 fn standard(name: []const u8) ?u8 {
     const year = cut(u8, name, "c++") orelse cut(u8, name, "gnu++") orelse return null;
@@ -676,6 +692,8 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
     };
     const mem = try job.gpa.alignedAlloc(u8, .@"16", 64 << 20);
     defer job.gpa.free(mem);
+    const inlining = if (o.optimize) try job.gpa.alignedAlloc(u8, .@"16", 64 << 20) else mem[0..0];
+    defer if (o.optimize) job.gpa.free(inlining);
     var m: cxx.module.Module = cxx.module.Module.init(a, p, .{
         .o = .{
             .pic = c.o.pic,
@@ -703,6 +721,12 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
             .hidden = s.hidden,
             .debug_lines = s.debug,
             .hosted = !x.freestanding,
+            .inlining = o.inlining,
+            .vectorize = o.vectorize and !o.general_only,
+            // Without them no place but functions needs `endbr64`.
+            .jump_tables = o.jump_tables and !(x.cpu.arch == .x86_64 and o.branches.landing),
+            .off = o.off,
+            .contract = if (pp.no_contract) .none else o.contract,
             .emulated_tls = o.emulated_tls,
         },
         .debug = if (s.debug) .{ .types = s.debug_types, .ctx = &lines, .place = Lines.place } else null,
@@ -713,6 +737,13 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
         .protect = c.protect,
         .out = &c.out.writer,
         .mem = mem,
+        .inlining = inlining,
+        .lto = .{
+            .packages = job.packages,
+            .archived = job.archived,
+            .key = cfront.packageKey(job.target, &x.cpu, o),
+            .write = o.lto and o.optimize,
+        },
         .path = in.source,
         .sites = .{ .ctx = &lines, .place = Lines.site },
         .caps = scaled(cxx.module.Caps{}, in.part),
@@ -968,7 +999,7 @@ const Backend = struct {
             .ret = l.ret,
             .ret_qt = undefined,
             .va = .{ .on = l.va.on },
-            .dynamic = l.dynamic,
+            .dynamic = l.dynamic or cxx.landing.byFrame(l),
             .touched_gp = l.touched_gp,
             .touched_sse = l.touched_sse,
             .pad_symbol = l.pad_symbol,
@@ -1011,7 +1042,7 @@ const Backend = struct {
         if (l.m.debug) |*d| {
             const r = c.ranges.items[ranges];
             // These registers have the same number in DWARF.
-            const keeps: ?u32 = if (!l.dynamic) null else if (machine.base(c.arch)) |reg| reg else null;
+            const keeps: ?u32 = if (!to.dynamic) null else if (machine.base(c.arch)) |reg| reg else null;
             try d.function(l, r.start, r.end, keeps);
         }
     }
@@ -1293,6 +1324,27 @@ test "C++ as text" {
     }
 }
 
+test "C++: small functions are copied to their callers" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const source =
+        \\int may(int);
+        \\struct Guard { int *p; ~Guard() { *p = 0; } };
+        \\template <class T> struct Box { T x; T get() const { return x; } void set(T y) { x = y; } };
+        \\__attribute__((noinline)) static int apart(int x) { return x * 5; }
+        \\// Nothing says that it does not throw.
+        \\static int plain(int x) { return x + 3; }
+        \\static int noisy(int x) { return may(x) + 1; }
+        \\int run(int n) { int k = n; Guard g{&k}; Box<int> b{n}; b.set(plain(b.get())); return b.get() + apart(n) + noisy(n); }
+    ;
+    for ([_][]const u8{ "x86_64-linux-gnu", "aarch64-linux-gnu", "riscv64-linux-musl" }) |triple| {
+        const text = try testText(arena.allocator(), source, triple, &.{ "-S", "-O2" });
+        try expectParts(text, &.{ "_Z3runi:", "_ZL5aparti:", "_ZL5noisyi:" });
+        for ([_][]const u8{ "_ZNK3BoxIiE3getEv:", "_ZN3BoxIiE3setEi:", "_ZL5plaini:", "_ZN5GuardD2Ev:" }) |x| try std.testing.expect(std.mem.find(u8, text, x) == null);
+        _ = try testText(arena.allocator(), source, triple, &.{"-O2"});
+    }
+}
+
 test "C++ as objects" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -1412,6 +1464,62 @@ test "C++ that needs Clang" {
         const target = try std.sig.system.resolveTargetQuery(std.testing.io, arena.allocator(), query, &diags);
         try std.testing.expect(targetOf(&target) == null);
     }
+}
+
+const visual_targets = [_][]const u8{ "x86_64-windows-msvc", "aarch64-windows-msvc", "x86-windows-msvc" };
+
+const test_visual =
+    \\struct A { virtual ~A(); virtual int one(int); int a; };
+    \\struct B : virtual A { virtual int two(); int one(int) override; int b; };
+    \\struct C : B { C(int); ~C(); int two() override; int c; };
+    \\A::~A() {} int A::one(int n) { return n + a; } int B::two() { return b; } int B::one(int n) { return n * b; }
+    \\C::C(int n) : c(n) {} C::~C() {} int C::two() { return c; }
+    \\int call(A *p) { return p->one(3); }
+    \\int main_() { C *c = new C(4); A *a = c; int r = call(a) + (dynamic_cast<C *>(a) == c); delete a; return r; }
+    \\int (A::*pointer)(int) = &A::one; int through(A *p) { return (p->*pointer)(1); }
+    \\struct S { S(); ~S(); }; S early; S &late() { static S s; return s; }
+    \\inline S shared; S *get() { return &shared; }
+    \\extern "C" int plain(int); int use() { return plain(2); }
+;
+
+test "C++ of Visual C++ as text" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for (visual_targets, 0..) |triple, i| for ([_][]const u8{ "-O0", "-O2" }) |level| {
+        const text = try testText(arena.allocator(), test_visual, triple, &.{ "-S", "-fno-exceptions", level });
+        for ([_][]const u8{
+            "\"??_R0?AUA@@@8\":\n", "\"??_R0?AUC@@@8\":\n", "\"??_7A@@6B@\":\n", "\"??_8C@@7B@\":\n", "\t.section .rdata,\"dr\",largest,\"??_7",
+            "\t.section .CRT$XCU,\"dr\"\n", "\t.section .CRT$XCU,\"dr\",associative,\"?shared@@3US@@A\"\n", "_Init_thread_header", "__RTDynamicCast", "??_7type_info@@6B@", "\"??_9A@@",
+        }) |part| if (std.mem.find(u8, text, part) == null) {
+            std.debug.print("{s}: no '{s}' in:\n{s}\n", .{ triple, part, text });
+            return error.TestUnexpectedResult;
+        };
+        const own: []const []const u8 = if (i == 2) &.{ "\"?one@A@@UAEHH@Z\"", "\"??1A@@UAE@XZ\"", "\"??0C@@QAE@H@Z\"", "_plain", "\"??2@YAPAXI@Z\"" } else &.{ "\"?one@A@@UEAAHH@Z\"", "\"??1A@@UEAA@XZ\"", "\"??0C@@QEAA@H@Z\"", "@IMGREL", "\"??2@YAPEAX_K@Z\"" };
+        for (own) |part| if (std.mem.find(u8, text, part) == null) {
+            std.debug.print("{s}: no '{s}' in:\n{s}\n", .{ triple, part, text });
+            return error.TestUnexpectedResult;
+        };
+        try std.testing.expect(std.mem.find(u8, text, "_ZT") == null and std.mem.find(u8, text, "__cxa_") == null);
+    };
+}
+
+test "C++ of Visual C++ as objects" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for (visual_targets, [_][]const u8{ "\x64\x86", "\x64\xaa", "\x4c\x01" }) |triple, start| for ([_][]const u8{ "-O0", "-O2" }) |level| {
+        for ([_][]const u8{ test_visual, test_source }) |source| {
+            const bytes = try testText(arena.allocator(), source, triple, &.{ "-fno-exceptions", "-DNUMBER=3", level });
+            try std.testing.expect(starts(u8, bytes, start));
+            try std.testing.expect(std.mem.find(u8, bytes, ".?AUA@@\x00") != null);
+        }
+    };
+}
+
+test "versions of Visual C++" {
+    try std.testing.expectEqual(@as(?u32, 1944), visualVersion("19.44.35207"));
+    try std.testing.expectEqual(@as(?u32, 1944), visualVersion("1944"));
+    try std.testing.expectEqual(@as(?u32, 1907), visualVersion("19.7"));
+    try std.testing.expect(visualVersion("19") == null and visualVersion("x.1") == null);
 }
 
 test "C++ without exceptions on M68k" {
@@ -1541,6 +1649,24 @@ test "exceptions as text" {
             std.debug.print("no '{s}' in:\n{s}\n", .{ part, text });
             return error.TestUnexpectedResult;
         };
+    };
+}
+
+test "exceptions of Visual C++" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const more =
+        \\struct A { virtual ~A(); int a; }; struct B { B(const B &); B(); ~B(); int b; }; struct C : A, virtual B { C(); };
+        \\void may(); int both(const char *s) { try { may(); throw C(); } catch (const B &b) { return b.b; } catch (const char *p) { return *p; } catch (C c) { throw; } try { throw s; } catch (...) {} return 0; }
+        \\void never() noexcept { A a; may(); }
+    ;
+    for ([_][]const u8{ "x86_64-windows-msvc", "aarch64-windows-msvc" }) |triple| for ([_][]const u8{ "-O0", "-O2" }) |level| {
+        try expectParts(try testText(arena.allocator(), test_exceptions, triple, &.{ "-S", level }), &.{
+            "\t.seh_handler __sig_eh_personality, @unwind, @except\n", "\t.seh_handlerdata\n", "_CxxThrowException", "__sig_eh_begin", "__sig_eh_resume", "__std_terminate",
+            "\"??_R0?AUE@@@8\"@IMGREL", "\"??_R0H@8\"",
+        });
+        try expectParts(try testText(arena.allocator(), more, triple, &.{ "-S", level }), &.{ "\"??_R0PEAD@8\"", "\"??_R0PEAX@8\"@IMGREL", "\"??0B@@QEAA@AEBU0@@Z\"@IMGREL", "__sig_eh_rethrow" });
+        for ([_][]const u8{ test_exceptions, more }) |source| _ = try testText(arena.allocator(), source, triple, &.{level});
     };
 }
 
