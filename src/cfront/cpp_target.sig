@@ -30,8 +30,7 @@ pub fn of(t: *const std.Target) ?Target {
         .powerpc64le => .powerpc64le,
         .s390x => .s390x,
         .sparc64 => .sparc64,
-        // Another one of V8 would change nothing at once that several threads share.
-        .sparc => if (t.cpu.hasAny(.sparc, &.{ .v9, .hasleoncasa })) .sparc else return null,
+        .sparc => .sparc,
         .m68k => .m68k,
         .avr => .avr,
         .bpfel => .bpfel,

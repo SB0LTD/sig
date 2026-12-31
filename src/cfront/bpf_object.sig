@@ -19,21 +19,36 @@ const exec_flag = 4;
 const address = 1;
 const call = 10;
 
-/// Changes `out`; everything new is in `arena`. Not null: what is wrong with the program.
-pub fn complete(m: *Module, arena: Allocator, out: *sig_asm.Output) Allocator.Error!?[]const u8 {
-    // What the names of the object are in the program.
-    var globals: std.StringHashMapUnmanaged(*const Module.Global) = .empty;
-    for (m.globals.values()) |g| if (g.weakref == null) try globals.put(arena, g.link, g);
-    var statics: std.StringHashMapUnmanaged(QualType) = .empty;
-    var it = m.statics.valueIterator();
-    while (it.next()) |s| try statics.put(arena, s.*.link, s.*.qt);
+/// Who completes an object, between the assembler and the file. `run` gives what is wrong with the
+/// program, or null; `error.NoSpace`: it has kept that its front end needs more memory.
+pub const After = struct {
+    ctx: *anyopaque,
+    run: *const fn (ctx: *anyopaque, arena: Allocator, out: *sig_asm.Output) error{ OutOfMemory, NoSpace }!?[]const u8,
+};
 
-    if (try checkSymbols(arena, out, &globals)) |what| return what;
+/// For a program that Aro read; null: nothing is missing.
+pub fn after(m: *Module) ?After {
+    return if (m.isKernel()) .{ .ctx = m, .run = completeAro } else null;
+}
+fn completeAro(ctx: *anyopaque, arena: Allocator, out: *sig_asm.Output) error{ OutOfMemory, NoSpace }!?[]const u8 {
+    const m: *Module = @ptrCast(@alignCast(ctx));
+    var globals: std.StringHashMapUnmanaged(Types.Known) = .empty;
+    var it = m.statics.valueIterator();
+    while (it.next()) |s| try globals.put(arena, s.*.link, .{ .kind = .variable, .section = null, .type = s.*.qt });
+    for (m.globals.values()) |g| if (g.weakref == null) try globals.put(arena, g.link, .{ .kind = if (g.kind == .function) .function else .variable, .section = g.section, .type = g.qt });
+    var t: Types = .{ .m = m, .arena = arena, .btf = try .init(arena, if (m.arch.isBig()) .big else .little) };
+    return describe(&t, &globals, arena, out);
+}
+
+/// Changes `out`; everything new is in `arena`. Not null: what is wrong with the program. `t`: the
+/// types of the front end, `Types` here or in `bpf_types.sig`; `globals`: what the names of the
+/// object are in the program, a map to its `Known`.
+pub fn describe(t: anytype, globals: anytype, arena: Allocator, out: *sig_asm.Output) @TypeOf(t.*).Error!?[]const u8 {
+    if (try checkSymbols(arena, out, globals)) |what| return what;
     const relocs = try arena.dupe(sig_asm.Reloc, out.relocs);
     for (relocs) |*r| if (try completeReloc(arena, out, r)) |what| return what;
     out.relocs = relocs;
 
-    var t: Types = .{ .m = m, .arena = arena, .btf = try .init(arena, if (m.arch.isBig()) .big else .little) };
     var described: std.ArrayList(Btf.Ext.Section) = .empty;
     var order: std.ArrayList(*const sig_asm.Symbol) = .empty;
     for (out.sections, 0..) |*s, k| {
@@ -59,16 +74,16 @@ pub fn complete(m: *Module, arena: Allocator, out: *sig_asm.Output) Allocator.Er
             const g = globals.get(x.name);
             const linkage: Btf.Linkage = if (x.binding == .local) .static else .global;
             if (code) {
-                const proto = if (g) |y| try t.prototype(y.qt, true, false) else try t.btf.prototype(Btf.void_id, &.{});
+                const proto = if (g) |*y| try t.prototypeOf(y) else try t.btf.prototype(Btf.void_id, &.{});
                 try funcs.append(arena, .{ .at = @intCast(x.value), .type = try t.btf.function(x.name, proto, linkage) });
                 continue;
             }
-            const qt: ?QualType = if (g) |y| y.qt else statics.get(x.name);
-            const id = if (qt == null) try t.hidden("data", x.size) else if (eql(u8, s.name, ".maps")) map: {
-                const base = qt.?.base(m.comp);
-                if (base.type != .@"struct") return try arena.print("the map '{s}' must be a struct", .{x.name});
-                break :map try t.record(base.qt, base.type.@"struct", false, false);
-            } else try t.of(qt.?, false, false);
+            const id = if (g == null)
+                try hidden(&t.btf, "data", x.size)
+            else if (eql(u8, s.name, ".maps"))
+                try t.mapOf(g.?.type) orelse return try arena.print("the map '{s}' must be a struct", .{x.name})
+            else
+                try t.of(g.?.type, false, false);
             try entries.append(arena, .{ .type = try t.btf.variable(x.name, id, linkage), .at = @intCast(x.value), .size = std.math.lossyCast(u32, x.size) });
         }
         if (entries.items.len != 0) _ = try t.btf.section(s.name, std.math.lossyCast(u32, s.size), entries.items);
@@ -89,16 +104,16 @@ pub fn complete(m: *Module, arena: Allocator, out: *sig_asm.Output) Allocator.Er
             };
             const where = g.section orelse {
                 // Another object has it, as far as anybody can tell.
-                if (section[2] == 's') _ = try t.btf.function(x.name, try t.prototype(g.qt, true, false), .external);
+                if (section[2] == 's') _ = try t.btf.function(x.name, try t.prototypeOf(&g), .external);
                 continue;
             };
             if (!eql(u8, where, section)) continue;
             if (g.kind == .function) {
-                try entries.append(arena, .{ .type = try t.btf.function(x.name, try t.prototype(g.qt, true, false), .external), .at = 0, .size = 0 });
+                try entries.append(arena, .{ .type = try t.btf.function(x.name, try t.prototypeOf(&g), .external), .at = 0, .size = 0 });
                 continue;
             }
-            const size = if (g.qt.is(m.comp, .void)) 0 else g.qt.sizeofOrNull(m.comp) orelse 0;
-            try entries.append(arena, .{ .type = try t.btf.variable(x.name, try t.of(g.qt, false, false), .external), .at = 0, .size = std.math.lossyCast(u32, size) });
+            const size = try t.sizeOf(g.type);
+            try entries.append(arena, .{ .type = try t.btf.variable(x.name, try t.of(g.type, false, false), .external), .at = 0, .size = std.math.lossyCast(u32, size) });
         }
         if (entries.items.len != 0) _ = try t.btf.section(section, 0, entries.items);
     }
@@ -131,7 +146,7 @@ fn isProgram(s: *const sig_asm.Section) bool {
 /// The kernel's function that ends a program from inside of a function it called.
 pub const throw = "bpf_throw";
 
-fn checkSymbols(arena: Allocator, out: *const sig_asm.Output, globals: *const std.StringHashMapUnmanaged(*const Module.Global)) Allocator.Error!?[]const u8 {
+fn checkSymbols(arena: Allocator, out: *const sig_asm.Output, globals: anytype) Allocator.Error!?[]const u8 {
     for (out.symbols) |*x| {
         if (x.temporary) continue;
         switch (x.place) {
@@ -205,6 +220,17 @@ fn completeReloc(arena: Allocator, out: *const sig_asm.Output, r: *sig_asm.Reloc
     return null;
 }
 
+/// A type of which only the size is said.
+pub fn hidden(btf: *Btf, name: []const u8, size: u64) Allocator.Error!Btf.Id {
+    const id = try btf.reserve();
+    try btf.setStruct(id, name, std.math.lossyCast(u32, size), false, &.{});
+    return id;
+}
+pub fn number(btf: *Btf, name: []const u8, size: u64, bits: u32, signedness: std.lang.Signedness) Allocator.Error!Btf.Id {
+    if (size > 16 or !std.math.isPowerOfTwo(size)) return hidden(btf, name, size);
+    return btf.int(name, @intCast(size), bits, if (signedness == .signed) .signed else .unsigned);
+}
+
 /// Aro's types as those of `Btf`.
 const Types = struct {
     m: *Module,
@@ -218,11 +244,17 @@ const Types = struct {
 
     const Named = struct { id: Btf.Id, name: []const u8, is_union: bool };
     const Error = Allocator.Error;
+    const Known = struct { kind: enum { function, variable }, section: ?[]const u8, type: QualType };
 
-    fn hidden(t: *Types, name: []const u8, size: u64) Error!Btf.Id {
-        const id = try t.btf.reserve();
-        try t.btf.setStruct(id, name, std.math.lossyCast(u32, size), false, &.{});
-        return id;
+    fn sizeOf(t: *const Types, qt: QualType) Error!u64 {
+        return if (qt.is(t.m.comp, .void)) 0 else qt.sizeofOrNull(t.m.comp) orelse 0;
+    }
+    fn prototypeOf(t: *Types, g: *const Known) Error!Btf.Id {
+        return t.prototype(g.type, true, false);
+    }
+    fn mapOf(t: *Types, qt: QualType) Error!?Btf.Id {
+        const base = qt.base(t.m.comp);
+        return if (base.type == .@"struct") try t.record(base.qt, base.type.@"struct", false, false) else null;
     }
     fn key(qt: QualType) u32 {
         return @backingInt(qt._index);
@@ -265,9 +297,9 @@ const Types = struct {
                     .int24 => "__int24",
                     .uint24 => "__uint24",
                 };
-                return t.number(name, size, bits, qt.signedness(comp));
+                return number(btf, name, size, bits, qt.signedness(comp));
             },
-            .bit_int => |x| return t.number(try t.arena.print("{s}_BitInt({d})", .{ if (x.signedness == .signed) "" else "unsigned ", x.bits }), qt.sizeof(comp), x.bits, x.signedness),
+            .bit_int => |x| return number(btf, try t.arena.print("{s}_BitInt({d})", .{ if (x.signedness == .signed) "" else "unsigned ", x.bits }), qt.sizeof(comp), x.bits, x.signedness),
             .float => |x| {
                 const size = qt.sizeof(comp);
                 const name = switch (x) {
@@ -277,10 +309,10 @@ const Types = struct {
                 };
                 return switch (size) {
                     2, 4, 8, 12, 16 => btf.float(name, @intCast(size)),
-                    else => t.hidden(name, size),
+                    else => hidden(btf, name, size),
                 };
             },
-            .storage_float => |x| return t.hidden(x.name(), 1),
+            .storage_float => |x| return hidden(btf, x.name(), 1),
             .atomic => |x| return t.of(x, far, pointed),
             .typeof => |x| return t.of(x.base, far, pointed),
             .typedef => |x| return btf.typedef(x.name.lookup(comp), try t.of(x.base, far, pointed)),
@@ -290,7 +322,7 @@ const Types = struct {
             .vector => |x| return btf.array(try t.of(x.elem, far, false), x.len),
             .array => |x| {
                 const n = switch (x.len) {
-                    .fixed, .static => |n| std.math.cast(u32, n) orelse return t.hidden("array", qt.sizeofOrNull(comp) orelse 0),
+                    .fixed, .static => |n| std.math.cast(u32, n) orelse return hidden(btf, "array", qt.sizeofOrNull(comp) orelse 0),
                     else => 0,
                 };
                 return btf.array(try t.of(x.elem, far, false), n);
@@ -311,10 +343,6 @@ const Types = struct {
             },
             .@"enum" => |x| return t.enumeration(x),
         }
-    }
-    fn number(t: *Types, name: []const u8, size: u64, bits: u32, signedness: std.lang.Signedness) Error!Btf.Id {
-        if (size > 16 or !std.math.isPowerOfTwo(size)) return t.hidden(name, size);
-        return t.btf.int(name, @intCast(size), bits, if (signedness == .signed) .signed else .unsigned);
     }
     fn recordName(x: aro.Type.Record, comp: *const aro.Compilation) []const u8 {
         const name = x.name.lookup(comp);
