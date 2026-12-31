@@ -138,7 +138,7 @@ fn starter(m: *Module, name: []const u8, first: bool) Module.Error!void {
 /// A function that tells the library where all of the section is. Each file has one, and the
 /// library is asked to look whether it has heard of the section before.
 fn announce(m: *Module, section: []const u8, function: []const u8) Module.Error!void {
-    const label = try m.localLabel("S");
+    const label = try m.localLabel("SAN");
     const to = try m.quoted(try m.linkName(function));
     const macho = m.format == .macho;
     const a = try m.quoted(if (macho) try m.fmtText("section$start$__DATA${s}", .{section}) else try m.fmtText("__start_{s}", .{section}));

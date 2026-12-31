@@ -1093,7 +1093,7 @@ test "C to an object: sanitizers and coverage" {
         var c: Case = try .init(triple);
         defer c.deinit();
         const threads = try testCompile(&c, source, .c, &.{ level, "-S", "-fsanitize=thread" });
-        for ([_][]const u8{ "__tsan_init", "__tsan_func_entry", "__tsan_func_exit", "__tsan_read4", "__tsan_atomic32_fetch_add" }) |x| try testing.expect(std.mem.find(u8, threads, x) != null);
+        for ([_][]const u8{ "__tsan_init", "__tsan_func_entry", "__tsan_func_exit", "__tsan_unaligned_read4", "__tsan_atomic32_fetch_add" }) |x| try testing.expect(std.mem.find(u8, threads, x) != null);
         _ = try testCompile(&c, source, .c, &.{ level, "-c", "-fsanitize=thread,undefined" });
         const fuzz = try testCompile(&c, source, .c, &.{ level, "-S", "-fsanitize=fuzzer-no-link" });
         try testing.expect(std.mem.find(u8, fuzz, "__sancov_cntrs") != null and std.mem.find(u8, fuzz, "__sancov_pcs1") != null);
