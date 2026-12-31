@@ -602,6 +602,7 @@ fn whole(job: *Job, x: *cfront.Flags) Error!void {
     defer arena.deinit();
     var s = try setup(job, x);
     s.o.keep = job.reader != null;
+    s.o.strict_align = x.o.strict_align;
     if (s.o.exceptions and x.emit != .preprocessed) if (cpp_target.noExceptions(job.target, x.wasm_exceptions)) |name|
         return job.fail("exceptions are not supported on {s}: compile this with -fno-exceptions", .{name});
     const text = if (s.undef) s.text.items[s.own_text..] else blk: {
