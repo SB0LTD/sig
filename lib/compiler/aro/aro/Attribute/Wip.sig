@@ -483,10 +483,17 @@ pub fn applyDeclAttrsExtra(
                         else => {},
                     }
                 },
-                // What the arguments say is for processors where it is refused.
                 .interrupt, .interrupt_handler, .signal => {
                     if (try wip.checkTarget(&.{.function})) continue;
-                    try wip.add(if (gnu_attr == .signal) .signal else .interrupt);
+                    if (try wip.argCountMinMax(0, 1)) continue;
+                    // RISC-V says which of its levels. Those of ARM differ only where all are refused.
+                    const level = (try wip.arg(?[]const u8)) orelse continue;
+                    const name = std.mem.sliceTo(level orelse "", 0);
+                    if (p.comp.target.cpu.arch.isRiscv() and name.len != 0 and !std.mem.eql(u8, name, "machine") and !std.mem.eql(u8, name, "supervisor")) {
+                        try wip.err(.unsupported, .{attr});
+                        continue;
+                    }
+                    try wip.add(if (gnu_attr == .signal) .signal else if (std.mem.eql(u8, name, "supervisor")) .interrupt_supervisor else .interrupt);
                 },
                 .force_align_arg_pointer => {
                     if (try wip.checkTarget(&.{.function})) continue;

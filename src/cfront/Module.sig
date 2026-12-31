@@ -184,6 +184,8 @@ pub const Global = struct {
     returns_twice: bool = false,
     naked: bool = false,
     interrupt: bool = false,
+    /// RISC-V: it ends with `sret`.
+    supervisor: bool = false,
     /// AVR: an interrupt calls it, and others wait for its end.
     signal: bool = false,
     force_align: bool = false,
@@ -663,8 +665,11 @@ fn addAttributes(m: *Module, g: *Global, node: Node.Index) Error!void {
             .returns_twice => g.returns_twice = true,
             .naked => g.naked = true,
             .interrupt, .interrupt_handler => {
-                if (m.arch != .avr) return m.fail(g.tok, "functions that an interrupt calls are not supported on this processor", .{});
                 g.interrupt = true;
+            },
+            .interrupt_supervisor => {
+                g.interrupt = true;
+                g.supervisor = true;
             },
             .signal => {
                 if (m.arch != .avr) return m.fail(g.tok, "functions that an interrupt calls are not supported on this processor", .{});

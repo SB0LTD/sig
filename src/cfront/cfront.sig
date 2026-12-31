@@ -1481,6 +1481,20 @@ test "inline assembly as the headers of Windows have it" {
     , &.{ "x86_64-windows-gnu", "aarch64-windows-gnu" }, "-Wall");
 }
 
+test "functions that an interrupt calls" {
+    try testEverywhere(
+        \\struct frame; int ticks; void ack(void);
+        \\__attribute__((interrupt)) void timer(struct frame *f) { ticks++; ack(); }
+        \\__attribute__((interrupt)) void fault(struct frame *f, unsigned long code) { ticks += code; }
+        \\void *table[] = { timer, fault };
+    , &.{ "x86_64-linux-musl", "x86-linux-musl" }, "-mgeneral-regs-only");
+    try testEverywhere(
+        \\int ticks; void ack(void); double rate;
+        \\__attribute__((interrupt)) void timer(void) { ticks++; rate *= 2; ack(); }
+        \\__attribute__((interrupt("supervisor"))) void soft(void) { ticks++; }
+    , &.{ "riscv64-linux-musl", "riscv32-linux-musl" }, "-Wall");
+}
+
 test "attributes that make another program" {
     try testEverywhere(
         \\struct s { int a; char b; };
@@ -1509,7 +1523,7 @@ test "attributes that make another program" {
     defer c.deinit();
     for ([_][]const u8{
         "struct __attribute__((scalar_storage_order(\"big-endian\"))) s { int a; };",
-        "__attribute__((interrupt)) void f(void) {}",
+        "__attribute__((interrupt)) void f(void *p) {}", // without -mgeneral-regs-only
         "__attribute__((preserve_none)) void f(void) {}",
     }) |source| try testing.expectError(error.Failed, testFails(&c, source, &.{"-c"}));
 }

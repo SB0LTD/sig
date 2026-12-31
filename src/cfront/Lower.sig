@@ -26,6 +26,7 @@ const builtins = @import("builtins.sig");
 const half16 = @import("half.sig");
 const big_atomics = @import("big_atomics.sig");
 const inline_asm = @import("inline_asm.sig");
+const interrupts = @import("interrupts.sig");
 const machine = @import("machine.sig");
 const x86_64 = @import("x86_64_text.sig");
 const aarch64 = @import("aarch64_text.sig");
@@ -330,6 +331,14 @@ fn attempt(m: *Module, g: *Module.Global, insts: u32, full: bool) Error!void {
         try opt.mem2reg.run(&f, &s);
         _ = try opt.simplify.dce(&f, &s);
     }
+    const entry = try interrupts.before(m, g, fn_ty);
+    const was_static = g.static;
+    // Only what is put behind it knows the function.
+    if (entry != null) g.static = true;
+    defer if (entry) |name| {
+        g.static = was_static;
+        g.link = name;
+    };
     switch (m.arch) {
         .x86_64 => try x86_64.write(&l, &s),
         .aarch64 => try aarch64.write(&l, &s),
@@ -342,6 +351,11 @@ fn attempt(m: *Module, g: *Module.Global, insts: u32, full: bool) Error!void {
         .avr => try avr.write(&l, &s),
         .wasm32, .wasm64 => try wasm.write(&l, &s),
         else => unreachable, // `missing` in cfront.sig refused it
+    }
+    if (entry) |name| {
+        g.static = was_static;
+        g.link = name;
+        try interrupts.after(m, g, fn_ty);
     }
     try m.constructors(g);
     // Blobs are of one function only.

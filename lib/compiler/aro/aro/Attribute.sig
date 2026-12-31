@@ -250,6 +250,7 @@ pub const Args = union(enum) {
     export_name: []const u8,
     force_align_arg_pointer,
     signal,
+    interrupt_supervisor,
     weak_import,
     unaligned,
     // TODO cannot be combined with weak or selectany
