@@ -9,14 +9,49 @@ pub fn legalizeFeatures(_: *const std.Target) *const Air.Legalize.Features {
     return &all_features;
 }
 
-/// Whether a program finds its thread-local variables at fixed offsets from the thread pointer.
-/// Shared libraries do not: the linker reports that.
+/// Whether a program finds its own thread-local variables at fixed offsets from the thread pointer.
+/// For others see `hasTlsDescriptor`.
 pub fn hasLocalExecTls(target: *const std.Target) bool {
     return switch (target.ofmt) {
-        .elf => target.os.tag == .linux,
+        .elf => switch (target.os.tag) {
+            .linux, .freebsd, .netbsd => !target_util.useEmulatedTls(target),
+            else => false,
+        },
         else => target.os.tag == .sb0,
     };
 }
+
+/// The offset of a thread-local variable that may be in a shared library: `tlsDescriptorCode`.
+pub fn hasTlsDescriptor(zcu: *const Zcu, nav: InternPool.Nav.Index) bool {
+    const target = zcu.getTarget();
+    if (target.ofmt != .elf or !hasLocalExecTls(target)) return false;
+    const config = &zcu.comp.config;
+    return (config.pic and config.output_mode != .Exe) or zcu.intern_pool.getNav(nav).getExtern(&zcu.intern_pool) != null;
+}
+
+/// The address of a thread-local variable in the general register `d`. The function that its
+/// descriptor names keeps all registers but x0, x1 and the link register, which are saved here.
+/// Linkers replace the four instructions with relocations when they know the offset: these have to
+/// use the registers they use.
+pub fn tlsDescriptorCode(d: u5) [13]u32 {
+    return .{
+        0xa9be_07e0, // stp x0, x1, [sp, #-32]!
+        0xf900_0bfe, // str x30, [sp, #16]
+        0x9000_0000, // adrp x0, :tlsdesc:
+        0xf940_0001, // ldr x1, [x0, #:tlsdesc_lo12:]
+        0x9100_0000, // add x0, x0, #:tlsdesc_lo12:
+        0xd63f_0020, // blr x1
+        0xd53b_d041, // mrs x1, tpidr_el0
+        0x8b01_0000, // add x0, x0, x1
+        0xf900_0fe0, // str x0, [sp, #24]
+        0xf940_0bfe, // ldr x30, [sp, #16]
+        0xa940_07e0, // ldp x0, x1, [sp]
+        0xf940_0fe0 | @as(u32, d), // ldr d, [sp, #24]
+        0x9100_83ff, // add sp, sp, #32
+    };
+}
+/// The instructions of `tlsDescriptorCode` with relocations: from the first to before the second.
+pub const tls_descriptor_relocs = [2]usize{ 2, 6 };
 
 /// Thread-local variables of the program itself work.
 pub fn hasThreadLocal(target: *const std.Target) bool {
@@ -483,6 +518,7 @@ const InternPool = @import("../InternPool.sig");
 const link = @import("../link.sig");
 const stack_protector = @import("stack_protector.sig");
 const std = @import("std");
+const target_util = @import("../target.sig");
 const tracking_log = std.log.scoped(.tracking);
 const Type = @import("../Type.sig");
 const Zcu = @import("../Zcu.sig");

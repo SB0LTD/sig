@@ -91,7 +91,18 @@ pub fn suggestVectorLengthForCpu(comptime T: type, comptime cpu: std.Target.Cpu)
 /// Suggests a target-dependant vector length for a given type, or null if scalars are recommended.
 /// Not yet implemented for every CPU architecture.
 pub fn suggestVectorLength(comptime T: type) ?comptime_int {
-    return suggestVectorLengthForCpu(T, builtin.cpu);
+    switch (builtin.zig_backend) {
+        // Their code works on vectors element by element, whatever the processor has.
+        .stage2_arm,
+        .stage2_loongarch,
+        .stage2_mips,
+        .stage2_powerpc,
+        .stage2_riscv64,
+        .stage2_s390x,
+        .stage2_sparc64,
+        => return null,
+        else => return suggestVectorLengthForCpu(T, builtin.cpu),
+    }
 }
 
 test "suggestVectorLengthForCpu works with signed and unsigned values" {

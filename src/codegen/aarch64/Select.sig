@@ -8639,9 +8639,23 @@ noinline fn straight(isel: *Select, air: *Walk) codegen.Error!void {
                     ZigType.fromInterned(nav.resolved.?.type).hasRuntimeBits(zcu))
                 {
                     if (!codegen.aarch64.hasThreadLocal(isel.target) or
-                        // On macOS the linker finds the descriptor of a library's variable too.
-                        (nav.getExtern(ip) != null and !isel.target.os.tag.isDarwin()))
-                        return isel.fail("TODO: this thread-local variable without LLVM", .{});
+                        // In these files the linker finds the descriptor of a library's variable too.
+                        (nav.getExtern(ip) != null and isel.target.ofmt != .macho and isel.target.ofmt != .elf))
+                        return isel.fail("thread-local variables of this kind are not supported on this target", .{});
+                    if (codegen.aarch64.hasTlsDescriptor(zcu, ty_nav.nav)) {
+                        const words = codegen.aarch64.tlsDescriptorCode(@intCast(@backingInt(ptr_ra) - @backingInt(Register.Alias.r0)));
+                        const relocs = codegen.aarch64.tls_descriptor_relocs;
+                        var word_index = words.len;
+                        while (word_index > 0) {
+                            word_index -= 1;
+                            if (word_index >= relocs[0] and word_index < relocs[1]) try isel.nav_relocs.append(gpa, .{
+                                .nav = ty_nav.nav,
+                                .reloc = .{ .label = @intCast(isel.instructions.items.len) },
+                            });
+                            try isel.emit(@bitCast(words[word_index]));
+                        }
+                        break :unused;
+                    }
                     if (isel.target.os.tag.isDarwin()) {
                         try isel.threadLocalDescriptor(ty_nav.nav, ptr_ra);
                         break :unused;

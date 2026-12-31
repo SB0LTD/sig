@@ -293,7 +293,21 @@ fn emitAll(
     w.writeAll(@ptrCast(mir.literals)) catch unreachable;
     mir_log.debug("", .{});
 
-    for (mir.nav_relocs) |nav_reloc| try emitReloc(
+    // These instructions have no relocations of the newer ELF linker yet: without this, their
+    // addresses would silently stay zero.
+    if (lf.cast(.elf2) != null and mir.nav_relocs.len + mir.uav_relocs.len + mir.lazy_relocs.len + mir.global_relocs.len != 0)
+        return zcu.codegenFail(func.owner_nav, "ARM64 needs the older ELF linker: use -fno-new-linker, without -fincremental", .{});
+
+    for (mir.nav_relocs) |nav_reloc| if (ip.getNav(nav_reloc.nav).resolved.?.@"threadlocal" and
+        zcu.comp.config.any_non_single_threaded and
+        @import("../aarch64.sig").hasTlsDescriptor(zcu, nav_reloc.nav)) try emitDescriptorReloc(
+        lf,
+        zcu,
+        atom_index,
+        try lf.navSymbol(nav_reloc.nav),
+        mir.body[nav_reloc.reloc.label],
+        body_end - Instruction.size * (1 + nav_reloc.reloc.label),
+    ) else try emitReloc(
         lf,
         zcu,
         atom_index,
@@ -419,6 +433,35 @@ fn emitInstructionsBackward(w: *std.Io.Writer, instructions: []const Instruction
 fn emitInstruction(w: *std.Io.Writer, instruction: Instruction) !void {
     mir_log.debug("    {f}", .{instruction});
     instruction.write(try w.writableArray(Instruction.size));
+}
+
+/// For an instruction of `tlsDescriptorCode`.
+fn emitDescriptorReloc(
+    lf: *link.File,
+    zcu: *Zcu,
+    atom_index: link.File.AtomId,
+    sym_index: link.File.SymbolId,
+    instruction: Instruction,
+    offset: u32,
+) !void {
+    const ef = lf.cast(.elf) orelse return error.UnsupportedLinker;
+    const zo = ef.zigObjectPtr().?;
+    const atom = zo.symbol(@backingInt(atom_index)).atom(ef).?;
+    const r_type: std.elf.R_AARCH64 = switch (instruction.decode()) {
+        else => unreachable,
+        .data_processing_immediate => |decoded| switch (decoded.decode()) {
+            else => unreachable,
+            .pc_relative_addressing => .TLSDESC_ADR_PAGE21,
+            .add_subtract_immediate => .TLSDESC_ADD_LO12,
+        },
+        .load_store => .TLSDESC_LD64_LO12,
+        .branch_exception_generating_system => .TLSDESC_CALL,
+    };
+    try atom.addReloc(zcu.gpa, .{
+        .offset = offset,
+        .info = .{ .type = @intCast(@backingInt(r_type)), .sym = @intCast(@backingInt(sym_index)) },
+        .addend = 0,
+    }, zo);
 }
 
 fn emitReloc(

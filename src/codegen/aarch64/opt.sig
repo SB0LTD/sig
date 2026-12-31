@@ -14,6 +14,7 @@ const link = @import("../../link.sig");
 const Mir = @import("Mir.sig");
 const Select = @import("Select.sig");
 const isIndirect = @import("../aarch64.sig").isIndirect;
+const hasTlsDescriptor = @import("../aarch64.sig").hasTlsDescriptor;
 const stack_protector = @import("../stack_protector.sig");
 const coverage = @import("../coverage.sig");
 const Instruction = @import("encoding.sig").Instruction;
@@ -192,7 +193,7 @@ const Job = struct {
         defer gpa.free(each_call);
         for (each, each_call, b.syms[0..b.nsym]) |*n, *c, x| {
             n.* = switch (x) {
-                .tls => 3,
+                .tls => |nav| if (hasTlsDescriptor(zcu, nav)) @import("../aarch64.sig").tlsDescriptorCode(0).len + 1 else 3,
                 .nav => |nav| if (isIndirect(cx.target, &zcu.intern_pool, nav)) 3 else 2,
                 else => 2,
             };
@@ -337,6 +338,16 @@ fn finish(cx: *const front.Ctx, f: *const ir.Func, p: *arm64.Words, syms: []cons
         const w = p.w[r.at..];
         var at: u32 = 0;
         var off = r.m.imm;
+        if (sym == .tls and hasTlsDescriptor(cx.pt.zcu, sym.tls)) {
+            if (off < 0 or off > 4095) return no("offset from a symbol");
+            const words = @import("../aarch64.sig").tlsDescriptorCode(@intCast(d));
+            w[0..words.len].* = words;
+            w[words.len] = if (off == 0) 0xd503_201f // nop
+            else arm64.as.encode(.{ .op = .add_imm, .d = r.m.d, .a = r.m.d, .imm = off }, 0) catch return no("offset from a symbol");
+            const range = @import("../aarch64.sig").tls_descriptor_relocs;
+            for (range[0]..range[1]) |k| try navs.append(gpa, .{ .nav = sym.tls, .reloc = .{ .label = last - @as(u32, @intCast(k)) } });
+            continue;
+        }
         if (sym == .tls) {
             w[0] = 0xd53b_d040 | d; // mrs d, tpidr_el0
             w[1] = 0x9140_0000 | (d << 5) | d; // add d, d, #0, lsl #12

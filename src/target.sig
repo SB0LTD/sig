@@ -972,9 +972,14 @@ pub fn supportsTailCall(target: *const std.Target, backend: std.lang.CompilerBac
 }
 
 pub fn supportsThreads(target: *const std.Target, backend: std.lang.CompilerBackend) bool {
+    // Nobody sets up thread-local variables of the usual kind there, and only LLVM and C compilers
+    // call the functions that stand for them.
+    if (useEmulatedTls(target)) switch (backend) {
+        .stage2_llvm, .stage2_c => {},
+        else => return false,
+    };
     return switch (backend) {
-        // Thread-local variables are at fixed offsets from TPIDR_EL0 (local-exec).
-        // Other targets have no TLS model here.
+        // See `hasLocalExecTls` and `hasTlsDescriptor` there.
         .stage2_aarch64 => @import("codegen/aarch64.sig").hasThreadLocal(target),
         .stage2_bpf, .stage2_avr => false,
         .stage2_loongarch => @import("codegen/loongarch.sig").optimizes(target),
@@ -986,7 +991,7 @@ pub fn supportsThreads(target: *const std.Target, backend: std.lang.CompilerBack
 /// Whether the processor has a register for the thread pointer, and the system keeps one there.
 pub fn armThreadPointer(target: *const std.Target) bool {
     return switch (target.os.tag) {
-        .linux, .freebsd, .netbsd, .openbsd => target.cpu.has(.arm, .v6k) and !target.cpu.has(.arm, .mclass),
+        .linux, .freebsd, .netbsd => target.cpu.has(.arm, .v6k) and !target.cpu.has(.arm, .mclass),
         else => false,
     };
 }

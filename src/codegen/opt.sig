@@ -1842,7 +1842,7 @@ pub const Build = struct {
         if (b.cg.arch != .x86_64) {
             // The processor adds what it needs to the symbol.
             if (b.cg.arch == .aarch64 and (!@import("aarch64.sig").hasLocalExecTls(b.cg.target) or
-                b.cg.pt.zcu.intern_pool.getNav(nav).getExtern(&b.cg.pt.zcu.intern_pool) != null))
+                (b.cg.target.ofmt != .elf and b.cg.pt.zcu.intern_pool.getNav(nav).getExtern(&b.cg.pt.zcu.intern_pool) != null)))
                 return no("thread-local variable");
             if ((b.cg.arch == .riscv64 and Riscv.threadPair(b.cg.pt.zcu)) or
                 (b.cg.arch == .mips and Mips.threadPair(b.cg.pt.zcu)) or
