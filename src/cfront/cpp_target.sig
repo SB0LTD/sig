@@ -57,6 +57,8 @@ pub fn of(t: *const std.Target) ?Target {
         else => |tag| if (tag.isDarwin()) {
             if (t.ofmt != .macho) return null;
             r.os = .macos;
+            const v = t.os.version_range.semver.min;
+            if (tag == .macos) r.oldest = @intCast(@min(v.major, 0xffff) << 16 | @min(v.minor, 0xff) << 8 | @min(v.patch, 0xff));
             return r;
         },
     }

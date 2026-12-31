@@ -937,7 +937,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
             .microcontroller = c.arch == .thumb and !c.arm.thread_register,
             .doubles = if (!x.cpu.arch.isArm() or c.arm.fpu == .none) 0 else if (x.cpu.has(.arm, .d32)) 32 else 16,
             .mips_release = c.mips.release,
-            .mips_floats = if (!x.cpu.arch.isMips() or job.target.abi.float() == .soft) .none else if (x.cpu.has(.mips, .fp64) or c.mips.release == 6) .all else .even,
+            .mips_floats = if (!x.cpu.arch.isMips() or job.target.abi.float() == .soft) .none else if (x.cpu.arch.isMips64() or c.mips.release == 6) .all else .even,
         },
         .debug = if (s.debug) .{
             .types = o.debug_types,
@@ -1244,6 +1244,7 @@ const Backend = struct {
             .weak = from.binding == .weak,
             .selectany = from.selectany,
             .dllexport = from.dllexport,
+            .exported = if (l.u.target.isPrefixed() and !l.u.target.msvc() and from.link.len > 1 and from.link[0] == '_') from.link[1..] else "",
             .visibility = switch (from.visibility) {
                 .hidden => .hidden,
                 .protected => .protected,
@@ -1628,7 +1629,11 @@ test "C for PowerPC with the GNU library: declarations with long double, but no 
     const a = arena.allocator();
     const head = "extern long double sinl(long double);\nstruct all { long double x; int n; };\n";
     // Two of `double`: 0.1L is not the first of them alone.
-    try expectParts(try testTextAs(a, .c, "long double tenth = 0.1L; int digits = __LDBL_MANT_DIG__;\n", "powerpc64-linux-gnu", &.{ "-S", "-O2" }), &.{ "tenth:", "0x3fb999999999999a", "0xbc5999999999999a" });
+    try expectParts(try testTextAs(a, .c, "long double tenth = 0.1L; int digits = __LDBL_MANT_DIG__;\n", "powerpc-linux-gnu", &.{ "-S", "-O2" }), &.{ "tenth:", "0x3fb999999999999a", "0xbc5999999999999a" });
+    try expectParts(try testTextAs(a, .c, head ++ "int f(struct all *p) { return p->n + sizeof(*p); }\n", "powerpc-linux-gnu", &.{ "-S", "-O2" }), &.{"f:"});
+    std.debug.print("one error is expected here: ", .{});
+    // There the address of a function is that of a description, which neither the code nor the linker has.
+    try std.testing.expectError(error.Failed, testTextAs(a, .c, "int f(void) { return 1; }\n", "powerpc64-linux-gnu", &.{ "-S", "-O2" }));
     try expectParts(try testTextAs(a, .c, head ++ "int f(struct all *p) { return p->n + sizeof(*p); }\n", "powerpc64le-linux-gnu", &.{ "-S", "-O2" }), &.{"f:"});
     std.debug.print("one error is expected here: ", .{});
     try std.testing.expectError(error.Failed, testTextAs(a, .c, head ++ "double f(double x) { return sinl(x); }\n", "powerpc64le-linux-gnu", &.{ "-S", "-O2" }));

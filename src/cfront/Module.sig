@@ -207,6 +207,8 @@ pub const Global = struct {
     weak: bool = false,
     selectany: bool = false,
     dllexport: bool = false,
+    /// Its name for `-export:`, where that is another one: GNU's linker puts C's underscore there itself.
+    exported: []const u8 = "",
     interrupt: bool = false,
     /// AVR: an interrupt calls it, and others wait for its end.
     signal: bool = false,
@@ -425,7 +427,7 @@ pub fn linkage(m: *Module, g: *const Global, name: []const u8) Error!void {
         .coff => {
             try m.print("\t.{s} {s}\n", .{ if (weak) "weak" else "globl", name });
             if (g.dllexport) {
-                try m.print("\t.section .drectve,\"yn\"\n\t.ascii \" -export:{s}\"\n", .{g.link});
+                try m.print("\t.section .drectve,\"yn\"\n\t.ascii \" -export:{s}\"\n", .{if (g.exported.len != 0) g.exported else g.link});
             }
         },
     }
