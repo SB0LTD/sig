@@ -41,6 +41,8 @@ const avr = @import("avr_text.sig");
 const m68k_long = opt.m68k_long;
 const wasm = @import("wasm_text.sig");
 const bpf = @import("bpf_text.sig");
+const vectors = @import("x86_vectors.sig");
+const inlining = @import("always_inline.sig");
 pub const Error = Module.Error;
 
 const Lower = @This();
@@ -100,6 +102,10 @@ ehabi: enum { none, ends, tables } = .none,
 pops: u32 = 0,
 /// `regparm` of the next call.
 regs: u8 = 0,
+/// This function is only for its callers, and the calls in it that are to be replaced.
+inlined: bool = false,
+inlines: std.ArrayList(inlining.Site) = .empty,
+inlined_size: usize = 0,
 trap_block: B = none,
 
 pub const Source = struct { file: aro.Source.Id, line: u32 };
@@ -125,7 +131,7 @@ pub const Pads = struct {
     }
 };
 const Exit = struct { block: B, depth: usize };
-const Local = union(enum) {
+pub const Local = union(enum) {
     /// In a slot that is larger, at the first address in it that is a multiple of `alignment`.
     aligned: struct { slot: u32, alignment: u32 },
     slot: u32,
@@ -278,6 +284,15 @@ fn attempt(m: *Module, g: *Module.Global, insts: u32, full: bool) Error!void {
     const nsyms = m.syms.items.len;
     const node = g.def.?.get(m.tree).function;
     const fn_ty = node.qt.get(m.comp, .func).?;
+    const features = m.features;
+    defer {
+        m.features = features;
+        m.x86 = m.x86_all;
+    }
+    if (g.x86) |x| {
+        m.x86 = x;
+        m.features = x.generator();
+    }
 
     var s: ir.Scratch = .{ .mem = m.mem };
     var f: ir.Func = try .init(&s, .{ .insts = insts, .blocks = insts / 4, .extra = insts, .slots = insts / 4 });
@@ -307,15 +322,8 @@ fn attempt(m: *Module, g: *Module.Global, insts: u32, full: bool) Error!void {
     if (l.volatile_locals and machine.isWasm(m.arch)) return m.fail(g.tok, "not supported yet: setjmp and other functions that return twice, which on WebAssembly need its exceptions, in '{s}'", .{g.name});
     if (g.naked) return l.nakedFunction();
     try l.parameters(fn_ty);
-    try l.stmt(node.body.?);
-    // Only a block that nothing reaches can be open now: the parser ends every body with a return.
-    _ = try l.add(.{ .op = .unreach });
-    if (l.trap_block != none) {
-        l.cur = l.trap_block;
-        _ = try l.add(.{ .op = .trap });
-    }
-    try l.finishGotos();
-    try l.closeBlocks();
+    try l.finish(node.body.?);
+    if (full and vectors.on(&l)) try opt.x86_lower.elements(&f, &s, m.x86, m.arch == .x86_64);
     const last = if (l.dynamic and machine.base(m.arch) != null) try l.endStacks() else none;
     var canary: ir.Canary = undefined;
     if (m.protect) |*x| if (!g.unprotected) {
@@ -376,8 +384,22 @@ fn attempt(m: *Module, g: *Module.Global, insts: u32, full: bool) Error!void {
     var i = m.syms.items.len;
     while (i > nsyms) {
         i -= 1;
-        if (m.syms.items[i].kind == .blob) m.syms.items[i].text = "";
+        if (m.syms.items[i].kind == .blob and !m.syms.items[i].keep) m.syms.items[i].text = "";
     }
+}
+
+/// The code of the body, with every block closed.
+pub fn finish(l: *Lower, body: Node.Index) Error!void {
+    try l.stmt(body);
+    // Only a block that nothing reaches can be open now: the parser ends every body with a return.
+    _ = try l.add(.{ .op = .unreach });
+    if (l.trap_block != none) {
+        l.cur = l.trap_block;
+        _ = try l.add(.{ .op = .trap });
+    }
+    try l.finishGotos();
+    try l.closeBlocks();
+    try inlining.expand(l);
 }
 
 /// An empty block that is not reached still needs an end.
@@ -404,7 +426,7 @@ fn endStacks(l: *Lower) Error!u32 {
 }
 
 /// `setjmp` and its like return twice: found by name, as compilers do, or by attribute.
-fn callsTwice(m: *Module, g: *const Module.Global) bool {
+pub fn callsTwice(m: *Module, g: *const Module.Global) bool {
     const names = [_][]const u8{ "setjmp", "_setjmp", "sigsetjmp", "__sigsetjmp", "_setjmpex", "__intrinsic_setjmp", "__intrinsic_setjmpex", "__builtin_setjmp", "savectx", "getcontext", "vfork" };
     const body = m.bodyTokens(g.def.?);
     const ids = m.tree.tokens.items(.id);
@@ -696,9 +718,10 @@ pub fn copy(l: *Lower, to: Ref, from: Ref, size: u64) Error!void {
     for (vals[0..n]) |x| try l.store(x.ty, at(to, x.off), x.v, false);
 }
 /// The type that moves a vector of 8 or 16 bytes as a whole, or each one of a record or an array of
-/// nothing else. Only what is read as it was written can stay in a register.
+/// nothing else. Only what is read as it was written can stay in a register. An x86 has a way of its
+/// own: x86_vectors.sig.
 pub fn vectorWord(l: *const Lower, qt: QualType) ?Ty {
-    if (l.m.arch != .aarch64 and l.m.arch != .x86_64 and !l.m.wasm.simd and !l.m.arm.neon) return null;
+    if (l.m.arch != .aarch64 and !l.m.wasm.simd and !l.m.arm.neon) return null;
     switch (qt.base(l.comp).type) {
         .vector => return switch (qt.sizeofOrNull(l.comp) orelse 0) {
             8 => .f64,
@@ -720,14 +743,23 @@ pub fn vectorWord(l: *const Lower, qt: QualType) ?Ty {
 }
 pub fn copyObject(l: *Lower, to: Ref, from: Ref, qt: QualType) Error!void {
     const size = qt.sizeof(l.comp);
-    const t = (if (size <= 64) l.vectorWord(qt) else null) orelse return l.copy(to, from, size);
+    if (!try l.moveVectors(to, from, qt, size)) try l.copy(to, from, size);
+}
+/// `copyObject` of what consists of vectors. False: words will do.
+fn moveVectors(l: *Lower, to: Ref, from: Ref, qt: QualType, size: u64) Error!bool {
+    const vol = qt.@"volatile";
+    if (try vectors.copy(l, qt, to, from, size, vol)) return true;
+    if (size > 64 or (l.m.o.strict_align and (to.loose != 0 or from.loose != 0))) return false;
+    const t = l.vectorWord(qt) orelse return false;
     var vals: [8]V = undefined;
     const n: usize = @intCast(size / t.size());
     for (vals[0..n], 0..) |*v, i| v.* = try l.load(t, at(from, @intCast(i * t.size())), false);
-    for (vals[0..n], 0..) |v, i| try l.store(t, at(to, @intCast(i * t.size())), v, false);
+    for (vals[0..n], 0..) |v, i| try l.store(t, at(to, @intCast(i * t.size())), v, vol);
+    return true;
 }
 fn clearObject(l: *Lower, to: Ref, qt: QualType) Error!void {
     const size = qt.sizeof(l.comp);
+    if (try vectors.clear(l, qt, to, size)) return;
     const t = (if (size <= 64) l.vectorWord(qt) else null) orelse return l.clear(to, size);
     const zero = try l.add(.{ .op = .iconst, .ty = t });
     var off: u32 = 0;
@@ -823,8 +855,10 @@ pub fn readRep(l: *Lower, rep: Rep, r: Ref, vol: bool) Error!Value {
 }
 pub fn write(l: *Lower, qt: QualType, r: Ref, x: Value) Error!void {
     const rep = l.repOf(qt);
-    if (rep == .mem and l.vectorWord(qt) != null) return l.copyObject(l.placed(qt, r), x.at, qt);
-    return l.writeRep(rep, l.placed(qt, r), x, qt.@"volatile", qt.sizeofOrNull(l.comp) orelse 0);
+    const size = qt.sizeofOrNull(l.comp) orelse 0;
+    const to = l.placed(qt, r);
+    if (rep == .mem and try l.moveVectors(to, x.at, qt, size)) return;
+    return l.writeRep(rep, to, x, qt.@"volatile", size);
 }
 fn writeRep(l: *Lower, rep: Rep, r: Ref, x: Value, vol: bool, size: u64) Error!void {
     switch (rep) {
@@ -961,13 +995,25 @@ fn spread(l: *const Lower, qt: QualType) ?u32 {
     if (!v.elem.is(l.comp, .bool) or qt.sizeof(l.comp) != 16) return null;
     return v.len;
 }
-/// With AVX a vector of 32 bytes is in one register, which nothing here fills. Between functions of
-/// this file it does not matter where it is.
+/// With AVX a vector of 32 bytes is in one register. A larger one is in two or in one of AVX-512, a
+/// union of it and numbers in one too: that is not done. Between functions of this file it does not
+/// matter where such a thing is.
 fn wideRegisters(l: *Lower, qt: QualType, tok: TokenIndex) Error!void {
     if (l.m.arch != .x86_64 or !l.m.features.avx or qt.isInvalid()) return;
     const size = qt.sizeofOrNull(l.comp) orelse return;
-    if (size <= 16 or size > 64 or !hasWide(l.comp, qt)) return;
-    return l.m.fail(tok, "not supported yet: vectors of more than 16 bytes as arguments or results of a function of another file with AVX", .{});
+    if (size <= 16 or size > 64 or !hasWide(l.comp, qt) or (size == 32 and isWide(l.comp, qt))) return;
+    return l.m.fail(tok, "not supported yet: vectors of more than 32 bytes and records with vectors of 32 bytes as arguments or results of a function of another file with AVX", .{});
+}
+/// One vector of 32 bytes and nothing else, as `State.avx` of cabi.sig has it.
+fn isWide(comp: *const aro.Compilation, qt: QualType) bool {
+    return switch (qt.base(comp).type) {
+        .vector => (qt.sizeofOrNull(comp) orelse 0) == 32,
+        .array => |a| isWide(comp, a.elem),
+        .@"struct", .@"union" => |r| for (r.fields) |x| {
+            if (!isWide(comp, x.qt)) break false;
+        } else r.fields.len != 0,
+        else => false,
+    };
 }
 fn hasWide(comp: *const aro.Compilation, qt: QualType) bool {
     return switch (qt.base(comp).type) {
@@ -1174,7 +1220,11 @@ pub fn abiRep(l: *Lower, rep: Rep, size: u64) Error!cabi.Type {
 // Parameters and results.
 
 pub fn newState(l: *const Lower, abi: cabi.Abi, variadic: bool) cabi.State {
-    if (l.m.arch != .loongarch64) return .init(abi, variadic);
+    if (l.m.arch != .loongarch64) {
+        var x: cabi.State = .init(abi, variadic);
+        x.avx = l.m.features.avx;
+        return x;
+    }
     var s: cabi.State = .loongarch(abi);
     s.variadic = variadic;
     return s;
@@ -1320,7 +1370,7 @@ fn shifted(loc: u32, by: u32) u32 {
     return if (x.kind == .stack and by != 0) Loc.stack(x.n + by) else loc;
 }
 fn partType(size: u32, sse: bool) Ty {
-    if (sse) return if (size <= 4) .f32 else if (size <= 8) .f64 else .v2i64;
+    if (sse) return if (size <= 4) .f32 else if (size <= 8) .f64 else if (size <= 16) .v2i64 else .v4i64;
     return if (size <= 1) .i8 else if (size <= 2) .i16 else if (size <= 4) .i32 else .i64;
 }
 
@@ -1423,6 +1473,7 @@ pub fn vaStack(l: *Lower) Error!V {
 }
 
 fn returnValue(l: *Lower, x: Value) Error!void {
+    if (l.inlined) return inlining.returnValue(l, x);
     const n: u32 = l.ret.n;
     var parts: [cabi.max_parts][2]u32 = undefined;
     var np: u32 = 0;
@@ -1471,6 +1522,7 @@ fn returnValue(l: *Lower, x: Value) Error!void {
         try l.store(.f64, t, parts[2][0], false);
         _ = try l.blob("\tfldl (%rcx)\n", &.{.{ try l.addr(t), Loc.gp(1) }}, .{});
     }
+    try vectors.leave(l);
     const e = try l.f.newExtra(1 + 2 * np);
     l.f.extra[e] = np;
     for (parts[0..np], 0..) |p, i| l.f.extra[e + 1 + 2 * i ..][0..2].* = p;
@@ -2154,6 +2206,7 @@ fn callExpr(l: *Lower, node: Node.Index, c: Node.Call, into: ?Ref) Error!Value {
     if (g) |x| if (l.m.o.builtins and !x.isDefined()) {
         if (try builtins.library(l, x.name, node, c)) |v| return v;
     };
+    if (g) |x| if (try inlining.call(l, node, c, x, into)) |v| return v;
     const target: Target = if (g) |x|
         .{ .sym = try l.m.calleeOf(x) }
     else if (try l.helper(callee)) |n|
@@ -2888,9 +2941,13 @@ pub fn vectorOf(l: *const Lower, qt: QualType) ?Vector {
     if (v.elem.is(l.comp, .bool)) return .{ .elem = v.elem, .rep = .{ .int = .{ .ty = .i8, .bits = 8, .signed = false } }, .size = 1, .len = (v.len + 7) / 8, .bits = true };
     return .{ .elem = v.elem, .rep = l.repOf(v.elem), .size = @intCast(v.elem.sizeof(l.comp)), .len = v.len };
 }
-fn vectorBinary(l: *Lower, node: Node.Index, op: Tag, x: Ref, y: Ref, v: Vector) Error!Value {
+/// `of`: the operands' type.
+fn vectorBinary(l: *Lower, node: Node.Index, op: Tag, x: Ref, y: Ref, v: Vector, of: QualType) Error!Value {
     const qt = node.qt(l.tree);
-    if (try recipes.binary(l, op, v.rep, v.len, @as(u64, @intCast(v.size)) * v.len, x, y)) |r| return r;
+    if (!v.bits) {
+        if (try vectors.binary(l, op, x, y, of)) |w| return w;
+        if (try recipes.binary(l, op, v.rep, v.len, @as(u64, @intCast(v.size)) * v.len, x, y)) |w| return w;
+    }
     const t = try l.temp(qt.sizeof(l.comp), 16);
     const r = l.vectorOf(qt) orelse return l.no(node, "this operation on vectors");
     if (v.bits or r.bits) switch (op) {
@@ -3024,6 +3081,7 @@ pub fn lval(l: *Lower, node: Node.Index) Error!LVal {
             if (bq.is(l.comp, .vector)) {
                 const b = try l.lval(x.base);
                 if (l.vectorOf(bq).?.bits) return bitOf(l, b.ref, qt, l.intConst(x.index) orelse return l.no(node, "a variable index into a vector of bool"));
+                if (l.intConst(x.index)) |k| if (l.isPure(x.index) and k >= 0 and k < 4096) return .{ .ref = at(b.ref, k * @as(i64, @intCast(qt.sizeof(l.comp)))), .qt = qt };
                 const p = try l.pointerAdd(try l.addr(b.ref), x.index, qt, false);
                 return .{ .ref = .{ .p = p }, .qt = qt };
             }
@@ -3295,6 +3353,7 @@ fn exprInto(l: *Lower, node: Node.Index, into: ?Ref) Error!Value {
             const b = l.vectorOf(x.dest_qt) orelse return l.no(node, "this conversion");
             if (a.bits or b.bits) return l.no(node, "this conversion of vectors of bool");
             const s = (try l.expr(x.operand)).at;
+            if (try vectors.convert(l, s, x.operand.qt(tree), x.dest_qt)) |v| return v;
             const t = try l.temp(x.dest_qt.sizeof(l.comp), 16);
             for (0..a.len) |i| {
                 const v = try l.convert(try l.readRep(a.rep, at(s, @as(i64, @intCast(i)) * a.size), false), a.rep, b.rep);
@@ -3307,6 +3366,12 @@ fn exprInto(l: *Lower, node: Node.Index, into: ?Ref) Error!Value {
             if (a.bits) return l.no(node, "this shuffle of vectors of bool");
             const s0 = (try l.expr(x.lhs)).at;
             const s1 = (try l.expr(x.rhs)).at;
+            const list = try l.arena.alloc(i32, x.indexes.len);
+            for (list, x.indexes) |*to, ix| {
+                const k = l.intConst(ix) orelse return l.no(node, "a shuffle with a variable index");
+                to.* = if (k < 0 or k > 1 << 20) -1 else @intCast(k);
+            }
+            if (try vectors.shuffle(l, s0, s1, x.lhs.qt(tree), qt, list)) |v| return v;
             const t = try l.temp(qt.sizeof(l.comp), 16);
             for (x.indexes, 0..) |ix, i| {
                 const k = l.intConst(ix) orelse return l.no(node, "a shuffle with a variable index");
@@ -3325,6 +3390,7 @@ fn exprInto(l: *Lower, node: Node.Index, into: ?Ref) Error!Value {
         .negate_expr => |x| {
             const v = try l.expr(x.operand);
             if (l.vectorOf(qt)) |c| {
+                if (try vectors.unary(l, .neg, v.at, qt)) |w| return w;
                 const t = try l.temp(qt.sizeof(l.comp), 16);
                 for (0..c.len) |i| {
                     const o = @as(i64, @intCast(i)) * c.size;
@@ -3351,6 +3417,7 @@ fn exprInto(l: *Lower, node: Node.Index, into: ?Ref) Error!Value {
                 else => {},
             }
             const size = qt.sizeof(l.comp);
+            if (qt.is(l.comp, .vector)) if (try vectors.unary(l, .not, v.at, qt)) |w| return w;
             if (!qt.is(l.comp, .vector)) return l.no(node, "~ on this type");
             const t = try l.temp(size, 16);
             for (0..@intCast(size / 8)) |i| {
@@ -3373,7 +3440,7 @@ fn exprInto(l: *Lower, node: Node.Index, into: ?Ref) Error!Value {
                 };
                 const v = l.vectorOf(x.lhs.qt(tree)).?;
                 const a = (try l.expr(x.lhs)).at;
-                return l.vectorBinary(node, n, a, (try l.expr(x.rhs)).at, v);
+                return l.vectorBinary(node, n, a, (try l.expr(x.rhs)).at, v, x.lhs.qt(tree));
             }
             const v = try l.boolean(node);
             const r = l.repOf(qt).int;
@@ -3484,8 +3551,9 @@ fn exprInto(l: *Lower, node: Node.Index, into: ?Ref) Error!Value {
 fn binary(l: *Lower, node: Node.Index, op: Tag, x: Node.Binary) Error!Value {
     const qt = node.qt(l.tree);
     const a = try l.expr(x.lhs);
+    if (a == .at and qt.is(l.comp, .vector)) if (try vectors.shift(l, op, qt, a.at, x.rhs)) |v| return v;
     const b = try l.expr(x.rhs);
-    if (l.vectorOf(qt)) |v| return l.vectorBinary(node, op, a.at, b.at, v);
+    if (l.vectorOf(qt)) |v| return l.vectorBinary(node, op, a.at, b.at, v, qt);
     if (l.complexOf(qt)) |c| return l.complexArith(node, op, c, a.at, b.at);
     const r = l.repOf(qt);
     if (op == .shl_expr or op == .shr_expr) {
@@ -3700,6 +3768,7 @@ fn cast(l: *Lower, node: Node.Index, x: Node.Cast, into: ?Ref) Error!Value {
             const c = l.vectorOf(to) orelse return l.no(node, "this conversion");
             var e = try l.convert(v, l.repOf(from), c.rep);
             if (c.bits) e = .{ .v = try l.un(.neg, .i8, try l.binc(.@"and", .i8, e.v, 1)) };
+            if (try vectors.splat(l, e, to)) |w| return w;
             const t = try l.temp(to.sizeof(l.comp), 16);
             for (0..c.len) |i| try l.writeRep(c.rep, at(t, @as(i64, @intCast(i)) * c.size), e, false, @intCast(c.size));
             return .{ .at = t };
@@ -3770,6 +3839,7 @@ pub fn initialize(l: *Lower, to: Ref, qt: QualType, node: Node.Index) Error!void
     const n = node.get(l.tree);
     switch (n) {
         .array_init_expr, .struct_init_expr, .union_init_expr => {
+            if (n == .array_init_expr and qt.is(l.comp, .vector) and try vectors.construct(l, to, qt, n.array_init_expr.items)) return;
             // Padding too: a few bytes more are cheaper than finding the gaps.
             try l.clearObject(to, qt);
             return l.fill(to, qt, node);

@@ -899,6 +899,8 @@ fn generate(job: *Job, x: *Flags, comp: *aro.Compilation, tree: *const aro.Tree,
             .wasm = try wasm(arena.allocator(), &x.cpu),
             .in_order = t.cpu.arch == .loongarch64 and x.cpu.has(.loongarch, .ld_seq_sa),
             .features = without(features(&x.cpu), o.general_only),
+            .x86 = @import("x86_vectors.sig").ofCpu(&x.cpu, o.general_only),
+            .x86_all = @import("x86_vectors.sig").ofCpu(&x.cpu, o.general_only),
             .lse = x.cpu.arch == .aarch64 and x.cpu.has(.aarch64, .lse),
             .o = o.*,
             .main_path = path,
@@ -1870,7 +1872,9 @@ test "vectors: their size and alignment, of bool, and by the number of elements"
     , &.{"x86_64-linux-musl"}, "-Wall");
     var c: Case = try .init("x86_64-linux-musl");
     defer c.deinit();
-    try testing.expectError(error.Failed, testFails(&c, "typedef int v __attribute__((vector_size(32))); v f(v a) { return a; }", &.{ "-c", "-mavx2" }));
+    try testing.expectError(error.Failed, testFails(&c, "typedef int v __attribute__((vector_size(64))); v f(v a) { return a; }", &.{ "-c", "-mavx2" }));
+    try testing.expectError(error.Failed, testFails(&c, "union u { int v __attribute__((vector_size(32))); float f[8]; }; union u f(union u a) { return a; }", &.{ "-c", "-mavx2" }));
+    _ = try testCompile(&c, "typedef int v __attribute__((vector_size(32))); struct s { v a; }; v f(v a); struct s g(struct s a) { a.a = f(a.a); return a; }", .c, &.{ "-c", "-mavx2" });
 }
 
 test "inline assembly as the headers of Windows have it" {
