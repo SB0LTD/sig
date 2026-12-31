@@ -501,26 +501,20 @@ pub const Indsymtab = struct {
 
         _ = ind;
 
-        for (macho_file.stubs.symbols.items) |ref| {
-            const sym = ref.getSymbol(macho_file).?;
-            if (sym.getOutputSymtabIndex(macho_file)) |idx| {
-                try writer.writeInt(u32, idx, .little);
-            }
+        for ([_][]const MachO.Ref{
+            macho_file.stubs.symbols.items,
+            macho_file.got.symbols.items,
+            macho_file.stubs.symbols.items,
+        }) |refs| {
+            for (refs) |ref| try writer.writeInt(u32, entry(ref, macho_file), .little);
         }
+    }
 
-        for (macho_file.got.symbols.items) |ref| {
-            const sym = ref.getSymbol(macho_file).?;
-            if (sym.getOutputSymtabIndex(macho_file)) |idx| {
-                try writer.writeInt(u32, idx, .little);
-            }
-        }
-
-        for (macho_file.stubs.symbols.items) |ref| {
-            const sym = ref.getSymbol(macho_file).?;
-            if (sym.getOutputSymtabIndex(macho_file)) |idx| {
-                try writer.writeInt(u32, idx, .little);
-            }
-        }
+    /// Every slot has an entry, also those of symbols that are not in the symbol table.
+    fn entry(ref: MachO.Ref, macho_file: *MachO) u32 {
+        const sym = ref.getSymbol(macho_file).?;
+        if (sym.getOutputSymtabIndex(macho_file)) |index| return index;
+        return macho.INDIRECT_SYMBOL_LOCAL | if (sym.flags.abs) macho.INDIRECT_SYMBOL_ABS else 0;
     }
 };
 

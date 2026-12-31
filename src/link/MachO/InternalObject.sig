@@ -177,6 +177,28 @@ pub fn resolveSymbols(self: *InternalObject, macho_file: *MachO) !void {
     }
 }
 
+/// Whether the names in it can be those of a segment and a section.
+fn isBoundaryName(name: []const u8) bool {
+    var it = mem.splitScalar(u8, name, '$');
+    const is_section = mem.eql(u8, it.first(), "section");
+    _ = it.next(); // start or end
+    const segname = it.next() orelse return false;
+    if (segname.len == 0 or segname.len > 16) return false;
+    if (!is_section) return it.next() == null;
+    const sectname = it.rest();
+    return sectname.len > 0 and sectname.len <= 16;
+}
+
+test isBoundaryName {
+    const expect = std.testing.expect;
+    try expect(isBoundaryName("segment$start$__TEXT"));
+    try expect(isBoundaryName("section$end$__DATA$__data"));
+    try expect(!isBoundaryName("segment$start$"));
+    try expect(!isBoundaryName("segment$start$__TEXT$__text"));
+    try expect(!isBoundaryName("section$end$__DATA"));
+    try expect(!isBoundaryName("section$start$__DATA$__a_name_of_17_ch"));
+}
+
 pub fn resolveBoundarySymbols(self: *InternalObject, macho_file: *MachO) !void {
     const tracy = trace(@src());
     defer tracy.end();
@@ -198,6 +220,13 @@ pub fn resolveBoundarySymbols(self: *InternalObject, macho_file: *MachO) !void {
                 mem.startsWith(u8, name, "section$start$") or
                 mem.startsWith(u8, name, "section$end$"))
             {
+                if (!isBoundaryName(name)) {
+                    macho_file.base.comp.link_diags.addError(
+                        "symbol '{s}' names no segment or section: expected SEGMENT or SEGMENT$SECTION with at most 16 characters each",
+                        .{name},
+                    );
+                    continue;
+                }
                 const gop = try boundary_symbols.getOrPut(gpa, name);
                 if (!gop.found_existing) {
                     gop.value_ptr.* = .{ .index = @intCast(i), .file = index };
@@ -493,7 +522,7 @@ pub fn resolveLiterals(self: *InternalObject, lp: *MachO.LiteralPool, macho_file
         try buffer.resize(gpa, target_size);
         const section_data = try self.getSectionData(target.n_sect, macho_file);
         @memcpy(buffer.items, section_data);
-        const res = try lp.insert(gpa, header.type(), buffer.items);
+        const res = try lp.insert(gpa, header, .contents, buffer.items);
         buffer.clearRetainingCapacity();
         if (!res.found_existing) {
             res.ref.* = .{ .index = atom.getExtra(macho_file).literal_symbol_index, .file = self.index };

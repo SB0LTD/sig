@@ -142,6 +142,9 @@ force_load_objc: bool = true,
 /// Whether local symbols should be discarded from the symbol table.
 discard_local_symbols: bool = false,
 options: Options = .{},
+/// Load commands of type `LC_LINKER_OPTION` that go into an object, each of them once. They belong to
+/// the objects they are from.
+linker_options: std.ArrayList([]const u8) = .empty,
 
 /// Hot-code swapping state.
 hot_state: if (is_hot_update_compatible) HotUpdateState else struct {} = .{},
@@ -337,6 +340,7 @@ pub fn deinit(self: *MachO) void {
     self.export_trie.deinit(gpa);
     self.unwind_info.deinit(gpa);
     self.data_in_code.deinit(gpa);
+    self.linker_options.deinit(gpa);
 
     for (self.thunks.items) |*thunk| thunk.deinit(gpa);
     self.thunks.deinit(gpa);
@@ -389,6 +393,10 @@ pub fn flush(
     };
 
     try self.parseInputFiles();
+    self.addAutoLinkedLibraries() catch |err| switch (err) {
+        error.OutOfMemory, error.AlreadyReported => |e| return e,
+        else => |e| return diags.fail("failed to add the libraries that objects ask for: {t}", .{e}),
+    };
     self.parseDependentDylibs() catch |err| switch (err) {
         error.OutOfMemory, error.AlreadyReported => |e| return e,
         else => |e| return diags.fail("failed to parse dependent libraries: {t}", .{e}),
@@ -1252,6 +1260,161 @@ fn accessDylibPath(
         return candidate;
     }
     return null;
+}
+
+/// Adds the libraries that objects ask for with `LC_LINKER_OPTION`. Those that nothing refers to go
+/// away again, like the ones that nobody named on the command line.
+fn addAutoLinkedLibraries(self: *MachO) !void {
+    const tracy = trace(@src());
+    defer tracy.end();
+
+    const comp = self.base.comp;
+    const gpa = comp.gpa;
+    const target = self.getTarget();
+
+    var arena_alloc: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_alloc.deinit();
+    const arena = arena_alloc.allocator();
+
+    var seen_libraries: std.array_hash_map.String(void) = .empty;
+    var seen_frameworks: std.array_hash_map.String(void) = .empty;
+
+    // This also visits the objects of archives that are added here.
+    var i: usize = 0;
+    while (i < self.objects.items.len) : (i += 1) {
+        const index = self.objects.items[i];
+        // The list does not move, only the objects do.
+        for (self.getFile(index).?.object.linker_options.items) |command| {
+            var it = linker_options.Iterator.init(command) catch {
+                try self.reportParseError2(index, "invalid linker option", .{});
+                break;
+            };
+            while (true) switch ((it.next() catch {
+                try self.reportParseError2(index, "invalid linker option", .{});
+                break;
+            }) orelse break) {
+                .library => |lib| {
+                    if (isLibSystem(target, lib.name)) continue;
+                    if (comp.config.link_libcpp and std.sig.target.isLibCxxLibName(target, lib.name)) continue;
+                    const gop = try seen_libraries.getOrPut(arena, lib.name);
+                    if (gop.found_existing) continue;
+                    gop.key_ptr.* = try arena.dupe(u8, lib.name);
+                    const path = try self.findAutoLinkedLibrary(arena, lib.name) orelse {
+                        log.warn("library '{s}' not found, which {f} asks for", .{ lib.name, self.getFile(index).?.object.fmtPath() });
+                        continue;
+                    };
+                    try self.addAutoLinkedLibrary(path, lib);
+                },
+                .framework => |lib| {
+                    const gop = try seen_frameworks.getOrPut(arena, lib.name);
+                    if (gop.found_existing) continue;
+                    gop.key_ptr.* = try arena.dupe(u8, lib.name);
+                    const path = try self.findAutoLinkedFramework(arena, lib.name) orelse {
+                        log.warn("framework '{s}' not found, which {f} asks for", .{ lib.name, self.getFile(index).?.object.fmtPath() });
+                        continue;
+                    };
+                    try self.addAutoLinkedLibrary(path, lib);
+                },
+                .unknown => |text| try self.reportParseError2(index, "unsupported linker option '{s}'", .{text}),
+            };
+        }
+    }
+
+    if (comp.link_diags.hasErrors()) return error.AlreadyReported;
+}
+
+/// Names of the library that every program has.
+fn isLibSystem(target: *const std.Target, name: []const u8) bool {
+    if (std.sig.target.isLibCLibName(target, name)) return true;
+    for ([_][]const u8{ "System", "info", "poll", "proc", "dbm" }) |other| {
+        if (mem.eql(u8, name, other)) return true;
+    }
+    return false;
+}
+
+fn findAutoLinkedLibrary(self: *MachO, arena: Allocator, name: []const u8) !?[]const u8 {
+    const io = self.base.comp.io;
+    var dirs: std.ArrayList([]const u8) = .empty;
+    for (self.lib_directories) |dir| try dirs.append(arena, dir.path orelse ".");
+    // Without a root, this would be the libraries of the machine that we run on.
+    if (self.base.comp.sysroot) |root| {
+        for ([_][]const u8{ "/usr/lib", "/usr/lib/swift", "/usr/local/lib" }) |dir| {
+            try dirs.append(arena, try arena.print("{s}{s}", .{ root, dir }));
+        }
+    }
+    for (dirs.items) |dir| {
+        for ([_][]const u8{ ".tbd", ".dylib", ".a" }) |ext| {
+            const path = try arena.print("{s}" ++ fs.path.sep_str ++ "lib{s}{s}", .{ dir, name, ext });
+            if (try canAccess(io, path)) return path;
+        }
+    }
+    return null;
+}
+
+fn findAutoLinkedFramework(self: *MachO, arena: Allocator, name: []const u8) !?[]const u8 {
+    const io = self.base.comp.io;
+    var dirs: std.ArrayList([]const u8) = .empty;
+    for (self.base.comp.framework_dirs) |dir| try dirs.append(arena, dir.path orelse ".");
+    if (self.base.comp.sysroot) |root| {
+        for ([_][]const u8{ "/System/Library/Frameworks", "/Library/Frameworks" }) |dir| {
+            try dirs.append(arena, try arena.print("{s}{s}", .{ root, dir }));
+        }
+    }
+    for (dirs.items) |dir| {
+        for ([_][]const u8{ ".tbd", "" }) |ext| {
+            const path = try arena.print(
+                "{s}" ++ fs.path.sep_str ++ "{s}.framework" ++ fs.path.sep_str ++ "{s}{s}",
+                .{ dir, name, name, ext },
+            );
+            if (try canAccess(io, path)) return path;
+        }
+    }
+    return null;
+}
+
+fn canAccess(io: Io, path: []const u8) error{Canceled}!bool {
+    Io.Dir.cwd().access(io, path, .{}) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        else => return false,
+    };
+    return true;
+}
+
+fn addAutoLinkedLibrary(self: *MachO, full_path: []const u8, option: linker_options.Option.Library) !void {
+    const comp = self.base.comp;
+    const io = comp.io;
+
+    const lib: SystemLib = .{
+        .path = Path.initCwd(full_path),
+        .needed = option.needed,
+        .weak = option.weak,
+    };
+    const file = lib.path.root_dir.handle.openFile(io, lib.path.sub_path, .{}) catch |err| {
+        comp.link_diags.addParseError(lib.path, "failed to open: {t}", .{err});
+        return;
+    };
+    const fh = try self.addFileHandle(file);
+    const fat_arch = try self.parseFatFile(file, lib.path);
+    const offset = if (fat_arch) |fa| fa.offset else 0;
+
+    if (readMachHeader(io, file, offset) catch null) |h| {
+        if (h.magic == macho.MH_MAGIC_64) {
+            if (h.filetype != macho.MH_DYLIB) return comp.link_diags.failParse(lib.path, "not a dynamic library", .{});
+            const index = try self.addDylib(lib, false, fh, offset);
+            return parseInputFileWorker(self, self.getFile(index).?);
+        }
+    }
+    var buffer: [macho.ARMAG.len]u8 = undefined;
+    if (readArMagic(io, file, offset, &buffer) catch null) |ar_magic| {
+        if (mem.eql(u8, ar_magic, macho.ARMAG)) {
+            const start = self.objects.items.len;
+            try self.addArchive(.{ .path = lib.path, .file = file, .must_link = false, .hidden = false }, fh, fat_arch);
+            for (self.objects.items[start..]) |index| parseInputFileWorker(self, self.getFile(index).?);
+            return;
+        }
+    }
+    const index = try self.addTbd(lib, false, fh);
+    parseInputFileWorker(self, self.getFile(index).?);
 }
 
 /// Finds the libraries that other libraries re-export.
@@ -2291,6 +2454,15 @@ fn initSegments(self: *MachO) !void {
         if (self.getSegmentByName(segname) == null) {
             _ = try self.addSegment(segname, .{ .prot = getSegmentProt(segname) });
         }
+    }
+
+    // Code of the program that has a segment of its own
+    for (slice.items(.header)) |header| {
+        const segname = header.segName();
+        if (!header.isCode() or mem.endsWith(u8, segname, "_ZIG") or mem.startsWith(u8, segname, "__DATA")) continue;
+        const segment = &self.segments.items[self.getSegmentByName(segname).?];
+        segment.initprot = getSegmentProt("__TEXT");
+        segment.maxprot = segment.initprot;
     }
 
     // Add __LINKEDIT
@@ -4372,13 +4544,28 @@ pub const LiteralPool = struct {
         return lp.getSymbolRef(index).getSymbol(macho_file).?;
     }
 
-    pub fn insert(lp: *LiteralPool, allocator: Allocator, @"type": u8, string: []const u8) !InsertResult {
+    const Kind = enum(u32) {
+        /// The bytes of the literal, or of what it points to.
+        contents,
+        /// Which atom or symbol it points to.
+        atom,
+        symbol,
+    };
+
+    /// Literals of different sections stay apart, since programs look for them by section.
+    pub fn insert(
+        lp: *LiteralPool,
+        allocator: Allocator,
+        section: macho.section_64,
+        kind: Kind,
+        string: []const u8,
+    ) !InsertResult {
         const size: u32 = @intCast(string.len);
         try lp.data.ensureUnusedCapacity(allocator, size);
         const off: u32 = @intCast(lp.data.items.len);
         lp.data.appendSliceAssumeCapacity(string);
         const adapter = Adapter{ .lp = lp };
-        const key = Key{ .off = off, .size = size, .seed = @"type" };
+        const key = Key{ .off = off, .size = size, .seed = seed(section, kind) };
         const gop = try lp.table.getOrPutAdapted(allocator, key, adapter);
         if (!gop.found_existing) {
             try lp.keys.append(allocator, key);
@@ -4391,16 +4578,47 @@ pub const LiteralPool = struct {
         };
     }
 
+    fn seed(section: macho.section_64, kind: Kind) u64 {
+        var hasher = Hash.init(section.type());
+        hasher.update(&section.segname);
+        hasher.update(&section.sectname);
+        hasher.update(mem.asBytes(&@backingInt(kind)));
+        return hasher.final();
+    }
+
+    test insert {
+        const gpa = std.testing.allocator;
+        const cstring: macho.section_64 = .{
+            .segname = makeStaticString("__TEXT"),
+            .sectname = makeStaticString("__cstring"),
+            .flags = macho.S_CSTRING_LITERALS,
+        };
+        var methname = cstring;
+        methname.sectname = makeStaticString("__objc_methname");
+
+        var lp: LiteralPool = .{};
+        defer lp.deinit(gpa);
+        const first = try lp.insert(gpa, cstring, .contents, "init\x00");
+        try std.testing.expect(!first.found_existing);
+        const second = try lp.insert(gpa, cstring, .contents, "init\x00");
+        try std.testing.expect(second.found_existing);
+        try std.testing.expectEqual(first.index, second.index);
+        try std.testing.expect(!(try lp.insert(gpa, methname, .contents, "init\x00")).found_existing);
+        try std.testing.expect(!(try lp.insert(gpa, cstring, .atom, "init\x00")).found_existing);
+        try std.testing.expect(!(try lp.insert(gpa, cstring, .contents, "in\x00")).found_existing);
+    }
+
     const Key = struct {
         off: u32,
         size: u32,
-        seed: u8,
+        seed: u64,
 
         fn getData(key: Key, lp: *const LiteralPool) []const u8 {
             return lp.data.items[key.off..][0..key.size];
         }
 
         fn eql(key: Key, other: Key, lp: *const LiteralPool) bool {
+            if (key.seed != other.seed) return false;
             const key_data = key.getData(lp);
             const other_data = other.getData(lp);
             return mem.eql(u8, key_data, other_data);
@@ -5788,6 +6006,7 @@ const dead_strip = @import("MachO/dead_strip.sig");
 const eh_frame = @import("MachO/eh_frame.sig");
 const fat = @import("MachO/fat.sig");
 const link = @import("../link.sig");
+const linker_options = @import("MachO/linker_options.sig");
 const load_commands = @import("MachO/load_commands.sig");
 const map = @import("MachO/map.sig");
 const relocatable = @import("MachO/relocatable.sig");
@@ -5840,5 +6059,9 @@ test {
     _ = @import("MachO/options.sig");
     _ = @import("MachO/fat.sig");
     _ = @import("MachO/ld_symbols.sig");
+    _ = @import("MachO/linker_options.sig");
+    _ = @import("MachO/eh_frame.sig");
+    _ = InternalObject;
+    _ = LiteralPool;
     _ = @import("tapi.sig");
 }

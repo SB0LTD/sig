@@ -57,6 +57,7 @@ pub fn flushObject(macho_file: *MachO, comp: *Compilation) link.Error!void {
     };
     markExports(macho_file);
     claimUnresolved(macho_file);
+    try collectLinkerOptions(macho_file);
     try initOutputSections(macho_file);
     try macho_file.sortSections();
     try macho_file.addAtomsToSections();
@@ -230,9 +231,24 @@ fn parseInputFilesAr(macho_file: *MachO) !void {
 
     for (macho_file.objects.items) |index| {
         macho_file.getFile(index).?.parseAr(macho_file) catch |err| switch (err) {
-            error.InvalidMachineType, error.InvalidTarget => {}, // already reported
+            error.InvalidMachineType, error.InvalidTarget, error.MalformedObject => {}, // already reported
             else => |e| try macho_file.reportParseError2(index, "unexpected error: parsing input file failed with error {s}", .{@errorName(e)}),
         };
+    }
+}
+
+/// The program that the object ends up in needs the libraries.
+fn collectLinkerOptions(macho_file: *MachO) error{OutOfMemory}!void {
+    const gpa = macho_file.base.comp.gpa;
+    var seen: std.array_hash_map.String(void) = .empty;
+    defer seen.deinit(gpa);
+    for (macho_file.objects.items) |index| {
+        const object = macho_file.getFile(index).?.object;
+        if (!object.alive) continue;
+        for (object.linker_options.items) |command| {
+            const gop = try seen.getOrPut(gpa, command);
+            if (!gop.found_existing) try macho_file.linker_options.append(gpa, command);
+        }
     }
 }
 
@@ -740,6 +756,13 @@ fn writeLoadCommands(macho_file: *MachO) error{ AlreadyReported, OutOfMemory }!s
         ncmds += 1;
     } else {
         load_commands.writeVersionMinLC(macho_file.platform, macho_file.sdk_version, &writer) catch |err| switch (err) {
+            error.WriteFailed => unreachable,
+        };
+        ncmds += 1;
+    }
+
+    for (macho_file.linker_options.items) |command| {
+        writer.writeAll(command) catch |err| switch (err) {
             error.WriteFailed => unreachable,
         };
         ncmds += 1;
