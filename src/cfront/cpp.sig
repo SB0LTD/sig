@@ -205,8 +205,8 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
     if (x.cpu.arch.isMips() and (s.pic or s.pie or x.cpu.arch.isMips64())) try s.text.appendSlice(arena, "#define __mips_abicalls 1\n");
     if (!s.pic and !s.pie) try s.text.appendSlice(arena, "#undef __pic__\n#undef __PIC__\n");
     if (s.pie) try s.text.appendSlice(arena, "#define __pie__ 2\n#define __PIE__ 2\n");
-    if (s.o.msvc and s.o.exceptions and x.cpu.arch != .x86) {
-        // In front of the program's macros.
+    if (s.o.msvc and s.o.exceptions and x.cpu.arch != .x86 and x.emit != .preprocessed) {
+        // In front of the program's macros; the result of the preprocessor gets it when it is compiled.
         const path = try std.fs.path.join(arena, &.{ job.lib_dir, "include", "__msvc_exceptions.h" });
         try s.text.insertSlice(arena, 0, try std.fmt.allocPrint(arena, "#include \"{s}\"\n", .{path}));
     }
