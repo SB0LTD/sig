@@ -449,6 +449,7 @@ pub fn applyDeclAttrsExtra(
                 .ms_abi,
                 .pcs,
                 .regcall,
+                .regparm,
                 .stdcall,
                 .sysv_abi,
                 .thiscall,
@@ -474,6 +475,23 @@ pub fn applyDeclAttrsExtra(
                 .import_module => try wip.applyString(.import_module),
                 .import_name => try wip.applyString(.import_name),
                 .export_name => try wip.applyString(.export_name),
+                .symver => try wip.applyString(.symver),
+                // What the arguments say is for processors where it is refused.
+                .interrupt, .interrupt_handler, .signal => {
+                    if (try wip.checkTarget(&.{.function})) continue;
+                    try wip.add(if (gnu_attr == .signal) .signal else .interrupt);
+                },
+                .force_align_arg_pointer => {
+                    if (try wip.checkTarget(&.{.function})) continue;
+                    if (try wip.argCount(0)) continue;
+                    try wip.add(.force_align_arg_pointer);
+                },
+                .scalar_storage_order => {
+                    if (try wip.argCount(1)) continue;
+                    const order = (try wip.arg([]const u8)) orelse continue;
+                    const big = std.mem.eql(u8, std.mem.sliceTo(order, 0), "big-endian");
+                    if (big != (p.comp.target.cpu.arch.endian() == .big)) try wip.err(.unsupported, .{attr});
+                },
                 .weakref => {
                     if (try wip.checkTarget(&.{ .function, .variable })) continue;
                     if (try wip.argCountMinMax(0, 1)) continue;
@@ -1150,14 +1168,13 @@ pub fn applyTypeAttrs(wip: *Wip, p: *Parser, qt: QualType) !QualType {
                 .ms_abi,
                 .pcs,
                 .regcall,
+                .regparm,
                 .stdcall,
                 .sysv_abi,
                 .thiscall,
                 => try wip.applyCallingConvention(),
-                .regparm,
-                .riscv_rvv_vector_bits,
-                => {
-                    try wip.err(.unimplemented, .{attr});
+                .riscv_rvv_vector_bits => {
+                    try wip.err(.unsupported, .{attr});
                     attr.used_as_type_attr = true;
                 },
                 .mode => {
@@ -1185,11 +1202,11 @@ pub fn applyTypeAttrs(wip: *Wip, p: *Parser, qt: QualType) !QualType {
                 .riscv_vls_cc,
                 .vectorcall,
                 => try wip.applyCallingConvention(),
-                .address_space,
-                .arm_sve_vector_bits,
-                .matrix_type,
-                .noderef,
-                => {
+                .address_space, .arm_sve_vector_bits, .matrix_type => {
+                    try wip.err(.unsupported, .{attr});
+                    attr.used_as_type_attr = true;
+                },
+                .noderef => {
                     try wip.err(.unimplemented, .{attr});
                     attr.used_as_type_attr = true;
                 },
@@ -1374,10 +1391,15 @@ fn applyCallingConvention(wip: *Wip) !void {
     const qt = wip.current.qt;
     if (qt.isInvalid()) return;
 
-    const arg_count: u8 = if (attr.name == .gnu and attr.name.gnu == .pcs) 1 else 0;
+    const arg_count: u8 = if (attr.name == .gnu and (attr.name.gnu == .pcs or attr.name.gnu == .regparm)) 1 else 0;
     if (try wip.argCount(arg_count)) return;
 
     const comp = wip.current.parser.comp;
+    if (arg_count == 1 and attr.name.gnu == .regparm and comp.target.cpu.arch != .x86) {
+        // As GCC: there are registers for arguments anyway.
+        try wip.err(.unimplemented, .{attr});
+        return;
+    }
     const base_qt, var func: Type.Func = blk: {
         const can_delay = attr.syntax != .standard and wip.current.target == null;
 
@@ -1423,6 +1445,16 @@ fn applyCallingConvention(wip: *Wip) !void {
             .fastcall => .fastcall,
             .ms_abi => .ms_abi,
             .regcall => .regcall,
+            .regparm => switch ((try wip.arg(u32)) orelse return) {
+                0 => .cdecl,
+                1 => .regparm1,
+                2 => .regparm2,
+                3 => .regparm3,
+                else => {
+                    try wip.err(.unsupported, .{attr});
+                    return;
+                },
+            },
             .stdcall => .stdcall,
             .sysv_abi => .sysv_abi,
             .thiscall => .thiscall,
@@ -1482,7 +1514,7 @@ fn applyCallingConvention(wip: *Wip) !void {
         .riscv_vector_cc, .riscv_vls_cc => comp.target.cpu.arch.isRiscv(),
         .ms_abi => if (ms_abi) continue :check .cdecl else (comp.target.cpu.arch == .x86_64 or comp.target.cpu.arch.isAarch64()),
         .sysv_abi => if (ms_abi) comp.target.cpu.arch == .x86_64 else continue :check .cdecl,
-        .fastcall, .regcall, .stdcall, .thiscall => comp.target.cpu.arch == .x86,
+        .fastcall, .regcall, .regparm1, .regparm2, .regparm3, .stdcall, .thiscall => comp.target.cpu.arch == .x86,
         .vectorcall => comp.target.cpu.arch == .x86 or comp.target.cpu.arch == .x86_64 or comp.target.cpu.arch.isAarch64(),
     };
     if (!supported) {

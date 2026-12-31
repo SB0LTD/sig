@@ -1465,6 +1465,36 @@ test "vectors: their size and alignment, of bool, and by the number of elements"
     try testing.expectError(error.Failed, testFails(&c, "typedef int v __attribute__((vector_size(32))); v f(v a) { return a; }", &.{ "-c", "-mavx2" }));
 }
 
+test "attributes that make another program" {
+    try testEverywhere(
+        \\struct s { int a; char b; };
+        \\__attribute__((regparm(3))) int add(int a, long long b, struct s *c) { return a + (int)b + c->a; }
+        \\__attribute__((regparm(3))) struct s pair(struct s a, int b) { a.a += b; return a; }
+        \\__attribute__((regparm(1))) int half(double a, int b) { return a + b; }
+        \\__attribute__((force_align_arg_pointer)) int use(int a) { struct s x = { a, 1 }; x = pair(x, a); return add(a, a, &x) + half(a, a); }
+        \\typedef int (*fn)(int, long long, struct s *) __attribute__((regparm(3)));
+        \\int through(fn f, struct s *x) { return f(1, 2, x); }
+    , &.{"x86-linux-musl"}, "-Wall");
+    try testEverywhere(
+        \\int gone;
+        \\__attribute__((destructor)) static void last(void) { gone = 1; }
+        \\__attribute__((constructor(200))) static void second(void) { gone = 2; }
+        \\__attribute__((constructor(101))) static void first(void) { gone = 3; }
+    , &.{ "x86_64-macos", "aarch64-macos" }, "-Wall");
+    try testEverywhere(
+        \\__attribute__((symver("open@@V2"))) int open_new(void) { return 2; }
+        \\__attribute__((symver("open@V1"))) int open_old(void) { return 1; }
+        \\struct __attribute__((scalar_storage_order("little-endian"))) s { int a; };
+    , &.{ "x86_64-linux-gnu", "aarch64-linux-gnu" }, "-Wall");
+    var c: Case = try .init("x86_64-linux-musl");
+    defer c.deinit();
+    for ([_][]const u8{
+        "struct __attribute__((scalar_storage_order(\"big-endian\"))) s { int a; };",
+        "__attribute__((interrupt)) void f(void) {}",
+        "__attribute__((preserve_none)) void f(void) {}",
+    }) |source| try testing.expectError(error.Failed, testFails(&c, source, &.{"-c"}));
+}
+
 test "builtins that are no functions" {
     try testEverywhere(
         \\typedef float f4 __attribute__((vector_size(16)));

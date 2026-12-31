@@ -94,6 +94,8 @@ pad_symbol: u32 = none,
 ehabi: enum { none, ends, tables } = .none,
 /// Windows on x86 and hidden pointers of System V there: bytes of arguments that `ret` takes off.
 pops: u32 = 0,
+/// `regparm` of the next call.
+regs: u8 = 0,
 trap_block: B = none,
 
 pub const Source = struct { file: aro.Source.Id, line: u32 };
@@ -386,9 +388,19 @@ fn callsTwice(m: *Module, g: *const Module.Global) bool {
     return false;
 }
 
+/// x86: how many words of arguments are in registers besides what the convention says.
+fn regparm(ty: aro.Type.Func) u8 {
+    if (ty.kind == .variadic) return 0;
+    return switch (ty.cc) {
+        .regparm1 => 1,
+        .regparm2 => 2,
+        .regparm3 => 3,
+        else => 0,
+    };
+}
 pub fn abiOf(m: *Module, ty: aro.Type.Func, tok: TokenIndex) Error!cabi.Abi {
     return switch (ty.cc) {
-        .default, .cdecl => m.abi,
+        .default, .cdecl, .regparm1, .regparm2, .regparm3 => m.abi,
         // `with` changes nothing on processors with one convention.
         .stdcall => m.abi.with(if (ty.kind == .variadic) .cdecl else .stdcall),
         .fastcall => m.abi.with(if (ty.kind == .variadic) .cdecl else .fastcall),
@@ -1104,6 +1116,7 @@ pub fn stackArguments(l: *const Lower, variadic: bool) i64 {
 fn parameters(l: *Lower, fn_ty: aro.Type.Func) Error!void {
     const variadic = fn_ty.kind == .variadic;
     var s = l.newState(l.abi, variadic);
+    s.regparm = regparm(fn_ty);
     // Windows on ARM64: only here does the IR's own count begin at the saved registers.
     const shift: u32 = if (l.abi == .win_arm64 and variadic) 64 else 0;
     const w = l.word();
@@ -1508,6 +1521,8 @@ pub const Arg = struct { x: Value, qt: ?QualType, t: cabi.Type, named: bool = tr
 pub fn call(l: *Lower, target: Target, abi: cabi.Abi, vararg: bool, rep: Rep, rt: cabi.Type, args: []const Arg, noreturn_: bool, into: ?Ref) Error!Value {
     if (machine.isWasm(l.m.arch)) return l.callWasm(target, vararg, rep, rt, args, noreturn_, into);
     var s = l.newState(abi, vararg);
+    s.regparm = l.regs;
+    l.regs = 0;
     const r = s.ret(rt);
     const w = l.word();
     var list: std.ArrayList([2]u32) = .empty;
@@ -2053,6 +2068,7 @@ fn callExpr(l: *Lower, node: Node.Index, c: Node.Call, into: ?Ref) Error!Value {
     }
     const args = list.items;
     const noreturn_ = if (g) |x| x.noreturn_ else false;
+    l.regs = regparm(fn_ty);
     // Without parameters in its declaration a function may be variadic: there the caller says how
     // many vector registers are in use, or on PowerPC whether any, or has room for its words. Elsewhere it is called as what it most likely is.
     return l.call(target, abi, if (l.m.arch == .x86_64 or l.m.arch.isPpc()) fn_ty.kind != .normal else fn_ty.kind == .variadic, l.repOf(c.qt), try l.abiResult(c.qt), args, noreturn_, into);
@@ -3653,6 +3669,7 @@ fn clean(l: *Lower, c: Cleanup) Error!void {
             const p = try l.addr(try l.localRef(l.locals.get(x.variable).?));
             const args = [_]Arg{.{ .x = .{ .v = p }, .qt = null, .t = try l.abiRep(l.ptrRep(), 0) }};
             const sym = try l.m.calleeOf(g);
+            l.regs = regparm(fn_ty);
             _ = try l.call(.{ .sym = sym }, try abiOf(l.m, fn_ty, g.tok), false, l.repOf(fn_ty.return_type), try l.abiResult(fn_ty.return_type), &args, false, null);
         },
     }

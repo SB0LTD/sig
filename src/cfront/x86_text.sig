@@ -264,7 +264,8 @@ pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
         .popcnt = m.features.popcnt,
         .lzcnt = m.features.lzcnt,
         .bmi = m.features.bmi,
-        .in_align = aligned,
+        // Whoever calls it may know no more than words.
+        .in_align = if (l.g.force_align) 4 else aligned,
         .call_align = aligned,
         .pop = l.pops,
         .how = how,

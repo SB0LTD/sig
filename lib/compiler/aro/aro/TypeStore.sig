@@ -61,7 +61,7 @@ const Repr = struct {
     const FuncAttrs = bitpack struct(u32) {
         kind: Type.Func.Kind,
         cc: Type.Func.CallingConvention,
-        _: u26 = 0,
+        _: u25 = 0,
     };
 
     const PointerAttrs = bitpack struct(u32) {
@@ -1848,7 +1848,7 @@ pub const Type = union(enum) {
             node: Node.OptIndex,
         };
 
-        pub const CallingConvention = enum(u4) {
+        pub const CallingConvention = enum(u5) {
             default,
             cdecl,
             aarch64_sve_pcs,
@@ -1858,6 +1858,10 @@ pub const Type = union(enum) {
             fastcall,
             ms_abi,
             regcall,
+            /// x86: the first words of integers in eax, edx, ecx.
+            regparm1,
+            regparm2,
+            regparm3,
             riscv_vector_cc,
             riscv_vls_cc,
             stdcall,

@@ -202,9 +202,7 @@ pub const Args = union(enum) {
         };
     },
     stack_protect,
-    symver: struct {
-        version: Value, // TODO: validate format "name2@nodename"
-    },
+    symver: []const u8,
     target: struct {
         options: []const Value,
     },
@@ -250,6 +248,8 @@ pub const Args = union(enum) {
     import_module: []const u8,
     import_name: []const u8,
     export_name: []const u8,
+    force_align_arg_pointer,
+    signal,
     unaligned,
     // TODO cannot be combined with weak or selectany
     internal_linkage,
@@ -372,6 +372,7 @@ pub const Namespaced = union(enum) {
         fallthrough,
         fastcall,
         flatten,
+        force_align_arg_pointer, // Not supported by Clang
         format_arg,
         format,
         gnu_inline,
@@ -426,6 +427,7 @@ pub const Namespaced = union(enum) {
         section,
         selectany,
         sentinel,
+        signal,
         simd, // Not supported by Clang
         stack_protect, // Not supported by Clang
         stdcall,
