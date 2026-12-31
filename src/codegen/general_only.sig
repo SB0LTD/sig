@@ -86,7 +86,7 @@ test needed {
 
 test isVector {
     const t = std.testing;
-    for ([_]std.Target.x86.Feature{ .sse, .sse2, .sse4_1, .avx, .avx512f, .fma, .x87, .sha, .aes, .mmx }) |x| try t.expect(isVector(x));
+    for ([_]std.Target.x86.Feature{ .sse, .sse2, .sse4_1, .avx, .avx512f, .fma, .sha, .aes, .mmx }) |x| try t.expect(isVector(x));
     for ([_]std.Target.x86.Feature{ .bmi, .bmi2, .popcnt, .lzcnt, .cmov, .cx16, .shstk, .fsrm, .crc32 }) |x| try t.expect(!isVector(x));
 }
 

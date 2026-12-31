@@ -886,8 +886,8 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
         };
     };
     // Enough for functions of 128,000 instructions at first: `writeFunction` of cxx/lower.sig.
-    const mem = try Reserved.take(job.gpa, @intCast(in.part * (36 << 20)));
-    defer Reserved.free(job.gpa, mem);
+    const mem = try job.gpa.alignedAlloc(u8, .@"16", @intCast(in.part * (36 << 20)));
+    defer job.gpa.free(mem);
     // Without optimizing only for functions that are always copied.
     const copies = o.optimize or for (0..p.u.decls.len) |i| {
         const d = p.u.decl(@intCast(i));
@@ -937,7 +937,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
             .microcontroller = c.arch == .thumb and !c.arm.thread_register,
             .doubles = if (!x.cpu.arch.isArm() or c.arm.fpu == .none) 0 else if (x.cpu.has(.arm, .d32)) 32 else 16,
             .mips_release = c.mips.release,
-            .mips_floats = if (!x.cpu.arch.isMips() or job.target.abi.float() == .soft) .none else if (x.cpu.has(.mips, .fp64) or c.mips.release == 6) .all else .even,
+            .mips_floats = if (!x.cpu.arch.isMips() or job.target.abi.float() == .soft) .none else if (x.cpu.arch.isMips64() or c.mips.release == 6) .all else .even,
         },
         .debug = if (s.debug) .{
             .types = o.debug_types,
