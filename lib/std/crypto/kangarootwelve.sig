@@ -49,8 +49,8 @@ fn KangarooVariant(
     comptime sep_y: usize,
     comptime pad_x: usize,
     comptime pad_y: usize,
-    comptime toBufferFn: fn (*const MultiSliceView, u8, []u8) void,
-    comptime allocFn: fn (Allocator, *const MultiSliceView, u8, usize) anyerror![]u8,
+    comptime toBufferFn: fn (*const MultiSliceView, u7, []u8) void,
+    comptime allocFn: fn (Allocator, *const MultiSliceView, u7, usize) anyerror![]u8,
 ) type {
     return struct {
         const security_level = security_level_bits;
@@ -61,14 +61,14 @@ fn KangarooVariant(
         const separation_byte_pos = .{ .x = sep_x, .y = sep_y };
         const padding_pos = .{ .x = pad_x, .y = pad_y };
 
-        inline fn turboShakeToBuffer(view: *const MultiSliceView, separation_byte: u8, output: []u8) void {
+        inline fn turboShakeToBuffer(view: *const MultiSliceView, separation_byte: u7, output: []u8) void {
             toBufferFn(view, separation_byte, output);
         }
 
         inline fn turboShakeMultiSliceAlloc(
             allocator: Allocator,
             view: *const MultiSliceView,
-            separation_byte: u8,
+            separation_byte: u7,
             output_len: usize,
         ) ![]u8 {
             return allocFn(allocator, view, separation_byte, output_len);
@@ -320,7 +320,7 @@ fn addLanesAll(
 fn turboShakeMultiSliceToBuffer(
     comptime rate: usize,
     view: *const MultiSliceView,
-    separation_byte: u8,
+    separation_byte: u7,
     output: []u8,
 ) void {
     const StateType = if (rate == TurboSHAKE128State.block_length) TurboSHAKE128State else TurboSHAKE256State;
@@ -336,7 +336,7 @@ fn turboShakeMultiSlice(
     comptime rate: usize,
     allocator: Allocator,
     view: *const MultiSliceView,
-    separation_byte: u8,
+    separation_byte: u7,
     output_len: usize,
 ) ![]u8 {
     const output = try allocator.alloc(u8, output_len);
@@ -347,7 +347,7 @@ fn turboShakeMultiSlice(
 /// Non-allocating TurboSHAKE128: write output to provided buffer
 fn turboShake128MultiSliceToBuffer(
     view: *const MultiSliceView,
-    separation_byte: u8,
+    separation_byte: u7,
     output: []u8,
 ) void {
     turboShakeMultiSliceToBuffer(168, view, separation_byte, output);
@@ -357,7 +357,7 @@ fn turboShake128MultiSliceToBuffer(
 fn turboShake128MultiSlice(
     allocator: Allocator,
     view: *const MultiSliceView,
-    separation_byte: u8,
+    separation_byte: u7,
     output_len: usize,
 ) ![]u8 {
     return turboShakeMultiSlice(168, allocator, view, separation_byte, output_len);
@@ -366,7 +366,7 @@ fn turboShake128MultiSlice(
 /// Non-allocating TurboSHAKE256: write output to provided buffer
 fn turboShake256MultiSliceToBuffer(
     view: *const MultiSliceView,
-    separation_byte: u8,
+    separation_byte: u7,
     output: []u8,
 ) void {
     turboShakeMultiSliceToBuffer(136, view, separation_byte, output);
@@ -376,7 +376,7 @@ fn turboShake256MultiSliceToBuffer(
 fn turboShake256MultiSlice(
     allocator: Allocator,
     view: *const MultiSliceView,
-    separation_byte: u8,
+    separation_byte: u7,
     output_len: usize,
 ) ![]u8 {
     return turboShakeMultiSlice(136, allocator, view, separation_byte, output_len);
@@ -748,7 +748,7 @@ fn absorbLeavesParallel(
 /// Creates a public API type with hash and hashParallel methods for a specific variant.
 fn KTHash(
     comptime Variant: type,
-    comptime singleChunkFn: fn (*const MultiSliceView, u8, []u8) void,
+    comptime singleChunkFn: fn (*const MultiSliceView, u7, []u8) void,
 ) type {
     return struct {
         const Self = @This();

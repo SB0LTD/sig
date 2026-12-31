@@ -69,7 +69,7 @@ pub fn MiniShake256(comptime delim: ?u7) type {
 }
 
 /// A generic Keccak hash function.
-pub fn Keccak(comptime f: u11, comptime output_bits: u11, comptime default_delim: u8, comptime rounds: u5) type {
+pub fn Keccak(comptime f: u11, comptime output_bits: u11, comptime default_delim: u7, comptime rounds: u5) type {
     comptime assert(output_bits > 0 and output_bits * 2 < f and output_bits % 8 == 0); // invalid output length
 
     const State = KeccakState(f, output_bits * 2, rounds);
@@ -84,10 +84,12 @@ pub fn Keccak(comptime f: u11, comptime output_bits: u11, comptime default_delim
         /// The block length, or rate, in bytes.
         pub const block_length = State.rate;
         /// The delimiter can be overwritten in the options.
-        pub const Options = struct { delim: u8 = default_delim };
+        /// It must not be zero.
+        pub const Options = struct { delim: u7 = default_delim };
 
         /// Initialize a Keccak hash function.
         pub fn init(options: Options) Self {
+            assert(options.delim != 0);
             return Self{ .st = .{ .delim = options.delim } };
         }
 
@@ -147,7 +149,7 @@ pub fn MiniShake(comptime security_level: u11, comptime delim: ?u7) type {
     return ShakeLike(800, security_level, d, 12);
 }
 
-fn ShakeLike(comptime f: u11, comptime security_level: u11, comptime default_delim: u8, comptime rounds: u5) type {
+fn ShakeLike(comptime f: u11, comptime security_level: u11, comptime default_delim: u7, comptime rounds: u5) type {
     const State = KeccakState(f, security_level * 2, rounds);
 
     return struct {
@@ -163,10 +165,12 @@ fn ShakeLike(comptime f: u11, comptime security_level: u11, comptime default_del
         /// The block length, or rate, in bytes.
         pub const block_length = State.rate;
         /// The delimiter can be overwritten in the options.
-        pub const Options = struct { delim: u8 = default_delim };
+        /// It must not be zero.
+        pub const Options = struct { delim: u7 = default_delim };
 
         /// Initialize a SHAKE extensible hash function.
         pub fn init(options: Options) Self {
+            assert(options.delim != 0);
             return Self{ .st = .{ .delim = options.delim } };
         }
 
@@ -235,7 +239,7 @@ pub fn CShake(comptime security_level: u11, comptime fname: ?[]const u8) type {
     return CShakeLike(security_level, 0x04, 24, fname);
 }
 
-fn CShakeLike(comptime security_level: u11, comptime default_delim: u8, comptime rounds: u5, comptime fname: ?[]const u8) type {
+fn CShakeLike(comptime security_level: u11, comptime default_delim: u7, comptime rounds: u5, comptime fname: ?[]const u8) type {
     return struct {
         const Shaker = ShakeLike(1600, security_level, default_delim, rounds);
         shaker: Shaker,
@@ -317,7 +321,7 @@ pub fn KMac(comptime security_level: u11) type {
     return KMacLike(security_level, 0x04, 24);
 }
 
-fn KMacLike(comptime security_level: u11, comptime default_delim: u8, comptime rounds: u5) type {
+fn KMacLike(comptime security_level: u11, comptime default_delim: u7, comptime rounds: u5) type {
     const CShaker = CShakeLike(security_level, default_delim, rounds, "KMAC");
 
     return struct {
@@ -416,7 +420,7 @@ pub fn TupleHash(comptime security_level: u11) type {
     return TupleHashLike(security_level, 0x04, 24);
 }
 
-fn TupleHashLike(comptime security_level: u11, comptime default_delim: u8, comptime rounds: u5) type {
+fn TupleHashLike(comptime security_level: u11, comptime default_delim: u7, comptime rounds: u5) type {
     const CShaker = CShakeLike(security_level, default_delim, rounds, "TupleHash");
 
     return struct {
