@@ -195,7 +195,8 @@ arm_unwinds: bool,
 /// The program header for the former.
 arm_exidx_phndx: u32,
 
-needed: std.array_hash_map.Auto(Section.Merge.Entry.Ref(.dynstr), void),
+/// The shared libraries. True for those that are needed even if no symbol comes from them.
+needed: std.array_hash_map.Auto(Section.Merge.Entry.Ref(.dynstr), bool),
 inputs: std.ArrayList(Input),
 input_pending_index: u32,
 input_sections: std.ArrayList(Input.Section),
@@ -10274,7 +10275,7 @@ fn loadInputInner(elf: *Elf, input: link.Input) (Error || error{BadMagic})!void 
         .dso => |dso| {
             try elf.needed.ensureUnusedCapacity(elf.base.comp.gpa, 1);
             var fr = dso.file.reader(io, &buf);
-            elf.loadDso(dso.path, dso.fallback_soname, &fr) catch |err| switch (err) {
+            elf.loadDso(dso.path, dso.needed, dso.fallback_soname, &fr) catch |err| switch (err) {
                 else => |e| return e,
                 error.EndOfStream => return diags.failParse(dso.path, "unexpected eof", .{}),
                 error.AccessDenied, error.Unexpected, error.Unseekable => |e| return diags.fail(
@@ -11745,6 +11746,7 @@ fn populateArchiveMemberName(elf: *Elf, member_ar_hdr: *std.elf.ar_hdr, member_n
 fn loadDso(
     elf: *Elf,
     path: std.Build.Cache.Path,
+    needed: bool,
     fallback_soname: link.Input.Dso.FallbackSoname,
     fr: *Io.File.Reader,
 ) (LoadParseInputError || error{BadMagic})!void {
@@ -11990,7 +11992,8 @@ fn loadDso(
                 .full_path => try path.toString(comp.arena),
             };
             const soname_ref: Section.Merge.Entry.Ref(.dynstr) = try .fromString(soname, elf);
-            try elf.needed.put(gpa, soname_ref, {});
+            const needed_gop = try elf.needed.getOrPutValue(gpa, soname_ref, false);
+            if (needed) needed_gop.value_ptr.* = true;
 
             const symbols_trace = tracy.traceNamed(@src(), "dso symbols");
             defer symbols_trace.end();
@@ -12766,10 +12769,37 @@ fn zcuFileRootTypeReadyInner(
     };
 }
 
+/// `--as-needed`
+fn dropUnusedLibraries(elf: *Elf) void {
+    // The next update can need another one.
+    if (elf.base.comp.config.incremental) return;
+    for (0..elf.globals.items.len) |i| {
+        const gsi: Symbol.Global.Index = @fromBackingInt(@intCast(i));
+        if (!gsi.ptr(elf).status.owns_dynsym or gsi.defined(elf)) continue;
+        const symbol = elf.dso_globals.find(gsi.name(elf), gsi.version(elf)) orelse symbol: {
+            if (gsi.version(elf) != null) continue;
+            break :symbol elf.dso_globals.findDefaultVersion(gsi.name(elf)) orelse continue;
+        };
+        if (elf.needed.getPtr(symbol.soname)) |needed| needed.* = true;
+    }
+    var i = elf.needed.count();
+    while (i > 0) {
+        i -= 1;
+        if (elf.needed.values()[i]) continue;
+        // The versions that are listed for it stay, so it has to stay as well.
+        if (elf.verneed.getIndexAdapted(@as(VerneedAdapter.Key, .{
+            .file = elf.needed.keys()[i],
+            .version = .null,
+        }), @as(VerneedAdapter, .{ .elf = elf })) != null) continue;
+        elf.needed.orderedRemoveAt(i);
+    }
+}
+
 fn prepareDynamic(elf: *Elf) Error!void {
     const comp = elf.base.comp;
 
     if (elf.shndx.dynamic == .UNDEF) return;
+    elf.dropUnusedLibraries();
 
     // Static PIEs don't need a PLT, so we shouldn't emit the associated dynamic entries.
     const use_plt = !(comp.config.output_mode == .Exe and
