@@ -82,6 +82,11 @@ pub const riscv = struct {
     pub const ra = 1;
     pub const sp = 2;
 };
+/// The numbers of the registers of ARM64; vector registers begin at 64.
+pub const aarch64 = struct {
+    pub const lr = 30;
+    pub const sp = 31;
+};
 /// The numbers of the registers of 32-bit ARM.
 pub const arm = struct {
     pub const sp = 13;
@@ -1770,6 +1775,13 @@ pub fn init(lf: *link.File, format: DW.Format) Dwarf {
                 .initial_instructions = comptime &.{
                     .{ .def_cfa = .{ .reg = riscv.sp, .off = 0 } },
                 },
+            } else if (target.cpu.arch.isAarch64() and target.ofmt == .elf) comptime .{
+                .code_alignment_factor = 4,
+                .data_alignment_factor = -8,
+                .return_address_register = aarch64.lr,
+                .initial_instructions = &.{
+                    .{ .def_cfa = .{ .reg = aarch64.sp, .off = 0 } },
+                },
             } else if (target.cpu.arch.isArm() and target.ofmt == .elf) comptime .{
                 .code_alignment_factor = 1,
                 .data_alignment_factor = -4,
@@ -2403,9 +2415,10 @@ pub fn genCie(
                 try df_w.writeUleb128(avr.pc);
                 try df_w.writeUleb128(1);
             },
-            .s390x, .powerpc, .powerpcle, .powerpc64, .powerpc64le, .loongarch64, .riscv64, .arm, .bpfel => {
+            .s390x, .powerpc, .powerpcle, .powerpc64, .powerpc64le, .loongarch64, .riscv64, .arm, .aarch64, .bpfel => {
                 switch (format) {
-                    .eh_frame => try df_w.writeAll("zR\x00"),
+                    // `B`: return addresses are signed with the other key.
+                    .eh_frame => try df_w.writeAll(if (arch == .aarch64 and dwarf.lf.comp.root_mod.branches().key_b) "zRB\x00" else "zR\x00"),
                     .debug_frame => try df_w.writeAll("\x00" ++ .{
                         @backingInt(dwarf.address_size), 0,
                     }),
@@ -2428,6 +2441,7 @@ pub fn genCie(
                     .loongarch64 => loongarch.sp,
                     .riscv64 => riscv.sp,
                     .arm => arm.sp,
+                    .aarch64 => aarch64.sp,
                     .bpfel => bpf.fp,
                     else => powerpc.r1,
                 }));

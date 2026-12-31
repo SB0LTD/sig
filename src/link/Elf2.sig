@@ -2280,7 +2280,11 @@ const MachineRelocType = union {
     }
     pub fn abs32(elf: *const Elf) MachineRelocType {
         return switch (elf.ehdrMachine()) {
-            .AARCH64 => .{ .AARCH64 = .P32_ABS32 },
+            .AARCH64 => .{ .AARCH64 = switch (elf.identClass()) {
+                .NONE, _ => unreachable,
+                .@"32" => .P32_ABS32,
+                .@"64" => .ABS32,
+            } },
             .LOONGARCH => .{ .LARCH = .@"32" },
             .PPC64 => .{ .PPC64 = .ADDR32 },
             .PPC => .{ .PPC = .ADDR32 },
@@ -7786,8 +7790,7 @@ fn initHeaders(
     elf.arm_unwinds = @"type" != .REL and armUnwinds(comp);
     // Not a linked program of Solana: `finalizeBpfSolanaObject` keeps nothing for debuggers.
     const described = machine.debugArch(@"type") != null;
-    // Where Sig's own functions are not described, those of C and C++ still are.
-    const have_eh_frame = (described or (@"type" != .REL and machine == .AARCH64)) and !machine.onlyDebugFrame() and
+    const have_eh_frame = described and !machine.onlyDebugFrame() and
         (comp.config.any_unwind_tables or comp.config.link_libunwind or comp.config.link_libcpp);
     // Only these processors have places for the variables of optimized code.
     const have_loclists = switch (machine) {
@@ -9837,7 +9840,7 @@ const EhdrMachine = enum(u16) {
     fn fromElf(m: std.elf.EM) ?EhdrMachine {
         return std.enums.fromInt(EhdrMachine, @backingInt(m));
     }
-    /// `null` if the code generator for `m` does not describe its frames and source positions yet.
+    /// `null` if there is nothing in the file to describe frames and source positions with.
     fn debugArch(m: EhdrMachine, file: EhdrType) ?std.Target.Cpu.Arch {
         return switch (m) {
             .X86_64 => .x86_64,
@@ -9853,9 +9856,9 @@ const EhdrMachine = enum(u16) {
             .@"68K" => .m68k,
             .LOONGARCH => .loongarch64,
             .ARM => .arm,
+            .AARCH64 => .aarch64, // in either order of bytes
             .RISCV => .riscv64, // the same for 32 bits
             .BPF => if (file == .REL) .bpfel else null,
-            else => null,
         };
     }
     /// See `Dwarf.frameFormat`.
