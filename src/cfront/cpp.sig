@@ -736,6 +736,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
             .extends_zero = machine.extendsZero(c.arch),
             .has_base = machine.base(c.arch) != null,
             .get_stack = machine.getStack(c.arch),
+            .set_stack = machine.setStack(c.arch),
             .end_stack = machine.endStack(c.arch),
             .allocate = machine.allocate(c.arch, c.o.probe or c.format == .coff),
             .ctx = &b,
