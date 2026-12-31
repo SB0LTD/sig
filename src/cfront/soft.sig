@@ -9,6 +9,7 @@ const Loc = opt.ir.Loc;
 const Module = @import("Module.sig");
 const general_only = @import("../codegen/general_only.sig");
 const cfront = @import("cfront.sig");
+const machine = @import("machine.sig");
 const Error = Module.Error;
 
 /// The registers of the processor and the options of the file, when both are known.
@@ -18,6 +19,7 @@ pub fn set(job: *cfront.Job, x: *cfront.Flags) error{OutOfMemory}!void {
         x.o.soft = true;
         x.o.general_only = true;
     }
+    if (arch.isRiscv() or arch == .loongarch64) return setRisc(job.target, x);
     if (!x.o.general_only) return;
     // Two operations in one step are instructions of these registers.
     x.o.contract = .none;
@@ -34,6 +36,28 @@ pub fn set(job: *cfront.Job, x: *cfront.Flags) error{OutOfMemory}!void {
     }
 }
 
+/// These may compute with floats that they pass in general registers.
+fn setRisc(target: *const std.Target, x: *cfront.Flags) void {
+    const cpu = &x.cpu;
+    const f, const d = if (cpu.arch.isRiscv())
+        .{ cpu.has(.riscv, .f), cpu.has(.riscv, .d) }
+    else
+        .{ cpu.has(.loongarch, .f), cpu.has(.loongarch, .d) };
+    const has: u8 = if (d) 8 else if (f) 4 else 0;
+    const passed = general_only.passed(target);
+    // What is in one register for floats would be in two general ones: split64.sig of zpm knows no
+    // way between them.
+    const narrow = cpu.arch.isRiscv32();
+    if (passed > has) {
+        // Only for this file (`-march=`): the libraries want floats where there is no register.
+        x.o.general_only = true;
+    } else if (!f or (narrow and passed < 4)) {
+        x.o.soft = true;
+        x.o.general_only = true;
+    } else x.o.soft_double = !d or (narrow and passed < 8);
+    if (x.o.general_only or x.o.soft_double) x.o.contract = .none;
+}
+
 const Library = struct {
     m: *Module,
 
@@ -47,7 +71,11 @@ const Library = struct {
 pub fn run(l: anytype) Error!void {
     const m = l.m;
     const f = l.f;
-    if (!m.o.soft) return;
+    if (!m.o.soft and !m.o.soft_double) {
+        if (!m.o.general_only or !m.abi.isRisc() or !opt.softfloat.hasFloats(f)) return;
+        m.why = "floats, which the target passes in registers that the processor of this file has not";
+        return error.Unsupported;
+    }
     for (f.rpo[0..f.nr]) |b| {
         var v = f.blocks[b].first;
         while (v != opt.ir.none) : (v = f.insts[v].next) {
@@ -77,6 +105,24 @@ pub fn run(l: anytype) Error!void {
             .ret = Loc.gp(0),
             .gp_clobber = 7,
             .stack = true,
+        },
+        .riscv64, .riscv32, .loongarch64 => risc: {
+            const a: u8 = machine.first(m.arch);
+            const changed = machine.clobbers(m.arch, m.abi);
+            const own = switch (m.abi) {
+                .lp64, .ilp32 => Loc.gp(a),
+                else => Loc.sse(if (m.arch == .loongarch64) 0 else 10),
+            };
+            var pairs: [6]u32 = undefined;
+            for (&pairs, a..) |*to, n| to.* = Loc.gp(@intCast(n));
+            break :risc .{
+                .args = pairs[0..3].*,
+                .ret = Loc.gp(a),
+                .gp_clobber = changed.gp,
+                .sse_clobber = if (m.o.soft) 0 else changed.sse,
+                .pairs = if (m.arch == .riscv32) pairs else null,
+                .single = if (m.o.soft) null else .{ .arg = own, .ret = own, .long = m.arch == .riscv64 },
+            };
         },
         else => return error.Unsupported,
     };

@@ -125,8 +125,8 @@ pub fn clobbers(a: Arch, abi: cabi.Abi) Clobbers {
         .aarch64 => .{ .gp = 0x4007_ffff, .sse = 0xffff_00ff },
         .x86 => .{ .gp = 7, .sse = 0xff },
         .arm, .thumb => .{ .gp = 0x500f, .sse = 0x00ff },
-        .riscv64, .riscv32 => .{ .gp = 0xf003_fce2, .sse = 0xf003_fcff },
-        .loongarch64 => .{ .gp = 0x001f_fff2, .sse = 0x00ff_ffff },
+        .riscv64, .riscv32 => .{ .gp = 0xf003_fce2, .sse = if (keepsDoubles(abi)) 0xf003_fcff else 0xffff_ffff },
+        .loongarch64 => .{ .gp = 0x001f_fff2, .sse = if (keepsDoubles(abi)) 0x00ff_ffff else 0xffff_ffff },
         .mips, .mipsel => .{ .gp = 0x8300_fffe, .sse = 0x000f_ffff },
         .mips64, .mips64el => .{ .gp = 0x8300_fffe, .sse = 0x00ff_ffff },
         .powerpc, .powerpc64, .powerpc64le => .{ .gp = 0x1ff9, .sse = 0x3fff },
@@ -137,6 +137,13 @@ pub fn clobbers(a: Arch, abi: cabi.Abi) Clobbers {
         .bpfel, .bpfeb => .{ .gp = opt.bpf.clobbers, .sse = 0 },
         .wasm32, .wasm64 => .{ .gp = 0, .sse = 0 },
         else => unreachable, // `missing` in cfront.sig refused it
+    };
+}
+/// On RISC-V and LoongArch: whether a function gives some registers for floats back whole.
+fn keepsDoubles(abi: cabi.Abi) bool {
+    return switch (abi) {
+        .lp64, .lp64f, .ilp32, .ilp32f => false,
+        else => true,
     };
 }
 /// The registers a function must give back: on SPARC none that its window does not.
@@ -598,6 +605,7 @@ pub fn halvesOf(m: anytype) Error!ir.Halves {
     var six: [6]u32 = undefined;
     for (&six, 0..) |*l, i| l.* = Loc.gp(@intCast(10 + i));
     var float = six;
+    // Never asked for where the other registers have the floats: soft.sig has made calls of them.
     float[0] = Loc.sse(10);
     const back = [2]u32{ Loc.gp(10), Loc.gp(11) };
     return .{
