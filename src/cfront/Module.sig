@@ -55,6 +55,7 @@ pub const Options = struct {
     protector_buffer: u32 = 8,
     /// -fstack-clash-protection, -fstack-check: large frames and `alloca` touch every page in turn.
     probe: bool = false,
+    branches: @import("branches.sig").Branches = .{},
 };
 
 /// What a processor of ARM's 32-bit kind has.
@@ -740,6 +741,7 @@ pub fn run(m: *Module) Error!void {
     }
     if (m.o.debug_lines) try m.debugEnd();
     if (machine.isWasm(m.arch)) return wasm_text.end(m);
+    try @import("branches.sig").note(m);
     switch (m.format) {
         .elf => try m.print("\t.section .note.GNU-stack,\"\",{c}progbits\n", .{m.sigil()}),
         .macho => try m.print("\t.subsections_via_symbols\n", .{}),

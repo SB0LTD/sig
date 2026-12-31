@@ -128,6 +128,8 @@ fn setup(job: *Job, x: *const cfront.Flags) Error!Setup {
     if (x.o.optimize) try s.text.appendSlice(arena, "#define __OPTIMIZE__ 1\n");
     if (x.o.small) try s.text.appendSlice(arena, "#define __OPTIMIZE_SIZE__ 1\n");
     if (x.o.protector.macro()) |k| try s.text.print(arena, "#define {s} {s}\n", .{ k[0], k[1] });
+    var room: [2][2][]const u8 = undefined;
+    for (x.o.branches.macros(x.cpu.arch, &room)) |k| try s.text.print(arena, "#define {s} {s}\n", .{ k[0], k[1] });
     try processor(job, x, &s);
     const args = job.args;
     var i: usize = 0;
@@ -664,6 +666,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
             .pic = c.o.pic,
             .pie = c.o.pie,
             .probe = c.o.probe,
+            .signed_returns = c.o.branches.sign != .none,
             .optimize = o.optimize,
             .small = o.small,
             .function_sections = o.function_sections,
@@ -703,6 +706,7 @@ fn generate(job: *Job, x: *cfront.Flags, s: *Setup, in: Input, a: *cxx.base.Aren
         error.Unsupported => job.fail("the code generator cannot compile '{s}' yet", .{in.source}),
         error.Invalid => report(job, pp, p.u.log),
     };
+    @import("branches.sig").note(&c) catch return error.OutOfMemory;
     if (machine.isWasm(c.arch)) wasm_text.end(&c) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         else => job.fail("the code generator cannot compile '{s}' yet", .{in.source}),

@@ -106,6 +106,12 @@ const Text = struct {
     fn prologue(t: *Text, m: as.M) Error!void {
         switch (t.phase) {
             .first => {
+                if (m.op == .hint) {
+                    if (m.imm == as.Hint.pacibsp) try t.cfi("\t.cfi_b_key_frame\n", .{});
+                    try t.word(m);
+                    if (m.imm != as.Hint.bti_c) try t.cfi("\t.cfi_negate_ra_state\n", .{});
+                    return t.seh("\t.seh_nop\n", .{});
+                }
                 if (m.op != .stp_pre) return error.Unsupported;
                 if (t.home) try t.p("\tsub sp, sp, #64\n\t.seh_stackalloc 64\n", .{});
                 try t.p("\tstp x29, x30, [sp, #-16]!\n", .{});
@@ -154,6 +160,10 @@ const Text = struct {
                 try t.seh("\t.seh_save_fplr_x 16\n", .{});
                 try t.cfi("\t.cfi_def_cfa sp, 0\n\t.cfi_restore x30\n\t.cfi_restore x29\n", .{});
                 if (t.home) try t.p("\tadd sp, sp, #64\n\t.seh_stackalloc 64\n", .{});
+            },
+            .hint => {
+                try t.word(m);
+                try t.cfi("\t.cfi_negate_ra_state\n", .{});
             },
             .ret, .br => {
                 try t.seh("\t.seh_endepilogue\n", .{});
@@ -280,6 +290,14 @@ pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
         .frame = true,
         .probe = m.o.probe or m.format == .coff,
         .dynamic = l.dynamic,
+        .landing = m.o.branches.landing,
+        .twice = l.volatile_locals,
+        .sign = switch (m.o.branches.sign) {
+            .none => .none,
+            .stored => .stored,
+            .all => .all,
+        },
+        .key_b = m.o.branches.key_b,
     };
     try arm64.select(f, s);
     var r = try opt.regalloc.For(arm64.Target).run(f, s, conf);
