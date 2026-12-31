@@ -136,8 +136,8 @@ boot_runner "$TMP/runner.sb0" 'SB0-RUNNER-PASS' \
 "$SIG" build-exe "$ROOT/ci/sb0_runner_request.sig" \
   -target x86_64-linux-musl \
   -OReleaseFast \
-  -fllvm \
-  -flld \
+  -fno-llvm \
+  -fno-lld \
   -fno-stack-protector \
   -fstrip \
   --Sig-lib-dir "$ROOT/lib" \
@@ -148,8 +148,8 @@ boot_runner "$TMP/runner.sb0" 'SB0-RUNNER-PASS' \
 "$SIG" build-exe "$ROOT/ci/sb0_runner_client.sig" \
   -target x86_64-linux-musl \
   -OReleaseFast \
-  -fllvm \
-  -flld \
+  -fno-llvm \
+  -fno-lld \
   -fno-stack-protector \
   -fstrip \
   --Sig-lib-dir "$ROOT/lib" \

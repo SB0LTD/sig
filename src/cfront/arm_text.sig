@@ -320,6 +320,7 @@ pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
         .neon = cpu.neon,
         .frame = true,
         .varargs = l.va.on,
+        .probe = m.o.probe or m.format == .coff,
         .udiv = try m.library("__aeabi_uidiv"),
         .sdiv = try m.library("__aeabi_idiv"),
         .udivmod = try m.library("__aeabi_uidivmod"),

@@ -509,8 +509,13 @@ pub fn generateSymbol(
                     // The structure that compiler_rt has for it, the same for both byte orders.
                     try w.writeInt(u64, @truncate(bits), endian);
                     try w.writeInt(u16, @truncate(bits >> 64), endian);
+                } else if (target.cpu.arch == .m68k) {
+                    // The 68881 has two bytes of nothing behind the exponent.
+                    try w.writeInt(u16, @truncate(bits >> 64), endian);
+                    try w.writeInt(u16, 0, endian);
+                    try w.writeInt(u64, @truncate(bits), endian);
                 } else try w.writeInt(u80, bits, endian);
-                try w.splatByteAll(0, abi_size - 10);
+                try w.splatByteAll(0, abi_size - @as(u64, if (target.cpu.arch == .m68k) @min(abi_size, 12) else 10));
             },
             .f128 => |f128_val| switch (Type.fromInterned(float.ty).floatBits(target)) {
                 else => unreachable,

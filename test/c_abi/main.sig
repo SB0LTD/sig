@@ -16,6 +16,9 @@ const have_i128 = builtin.cpu.arch != .x86 and !builtin.cpu.arch.isArm() and
     builtin.cpu.arch != .s390x;
 
 const have_f128 = builtin.cpu.arch.isWasm() or (builtin.cpu.arch.isX86() and !builtin.os.tag.isDarwin() and builtin.abi != .msvc);
+/// Vectors of bool as arguments and results are Clang's own. The C compiler in Sig has them only for
+/// the processor and the systems whose rule is written down.
+const have_bool_vectors = builtin.cpu.arch == .x86_64 and builtin.os.tag != .windows;
 const have_f80 = builtin.cpu.arch.isX86() and builtin.abi != .msvc;
 
 export fn zig_panic() noreturn {
@@ -510,6 +513,7 @@ extern fn c_vector_2_bool(@Vector(2, bool)) void;
 extern fn c_test_vector_2_bool() void;
 
 test "@Vector(2, bool)" {
+    if (!have_bool_vectors) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_wasm) return error.SkipZigTest;
     if (builtin.cpu.arch.isAarch64()) return error.SkipZigTest;
     if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
@@ -562,6 +566,7 @@ extern fn c_vector_4_bool(@Vector(4, bool)) void;
 extern fn c_test_vector_4_bool() void;
 
 test "@Vector(4, bool)" {
+    if (!have_bool_vectors) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_wasm) return error.SkipZigTest;
     if (builtin.cpu.arch.isAarch64()) return error.SkipZigTest;
     if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
@@ -626,6 +631,7 @@ extern fn c_vector_8_bool(@Vector(8, bool)) void;
 extern fn c_test_vector_8_bool() void;
 
 test "@Vector(8, bool)" {
+    if (!have_bool_vectors) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_wasm) return error.SkipZigTest;
     if (builtin.cpu.arch.isAarch64()) return error.SkipZigTest;
     if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
@@ -714,6 +720,7 @@ extern fn c_vector_16_bool(@Vector(16, bool)) void;
 extern fn c_test_vector_16_bool() void;
 
 test "@Vector(16, bool)" {
+    if (!have_bool_vectors) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_wasm) return error.SkipZigTest;
     if (builtin.cpu.arch.isAarch64()) return error.SkipZigTest;
     if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
@@ -850,6 +857,7 @@ extern fn c_vector_32_bool(@Vector(32, bool)) void;
 extern fn c_test_vector_32_bool() void;
 
 test "@Vector(32, bool)" {
+    if (!have_bool_vectors) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_wasm) return error.SkipZigTest;
     if (builtin.cpu.arch.isAarch64()) return error.SkipZigTest;
     if (builtin.cpu.arch.isArm()) return error.SkipZigTest;
@@ -1082,6 +1090,7 @@ extern fn c_vector_64_bool(@Vector(64, bool)) void;
 extern fn c_test_vector_64_bool() void;
 
 test "@Vector(64, bool)" {
+    if (!have_bool_vectors) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_wasm) return error.SkipZigTest;
     if (builtin.cpu.arch == .hexagon) return error.SkipZigTest;
     if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
@@ -1504,6 +1513,7 @@ extern fn c_vector_128_bool(@Vector(128, bool)) void;
 extern fn c_test_vector_128_bool() void;
 
 test "@Vector(128, bool)" {
+    if (!have_bool_vectors) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_wasm) return error.SkipZigTest;
     if (builtin.cpu.arch == .hexagon) return error.SkipZigTest;
     if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
@@ -2310,6 +2320,7 @@ extern fn c_vector_256_bool(@Vector(256, bool)) void;
 extern fn c_test_vector_256_bool() void;
 
 test "@Vector(256, bool)" {
+    if (!have_bool_vectors) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_wasm) return error.SkipZigTest;
     if (builtin.cpu.arch == .hexagon) return error.SkipZigTest;
     if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;
@@ -3884,6 +3895,7 @@ extern fn c_vector_512_bool(@Vector(512, bool)) void;
 extern fn c_test_vector_512_bool() void;
 
 test "@Vector(512, bool)" {
+    if (!have_bool_vectors) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_wasm) return error.SkipZigTest;
     if (builtin.cpu.arch == .hexagon) return error.SkipZigTest;
     if (builtin.cpu.arch == .loongarch64) return error.SkipZigTest;

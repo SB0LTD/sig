@@ -11,6 +11,7 @@ on:
       - 'src/opt/**'
       - 'test/link/macho/**'
       - 'ci/build-sb0-codegen.sh'
+      - 'ci/build-compiler.sh'
       - 'ci/fetch-zpm.sh'
       - 'ci/zpm.commit'
       - 'ci/test-macho.sh'

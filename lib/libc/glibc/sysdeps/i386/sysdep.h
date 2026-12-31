@@ -39,6 +39,13 @@
 
 /* Syntactic details of assembler.  */
 
+/* The mark for the linker, and _CET_ENDBR.  */
+#ifdef __CET__
+# include <cet.h>
+#else
+# define _CET_ENDBR
+#endif
+
 /* Define an entry point visible from C.  */
 #define	ENTRY_P2ALIGN(name, alignment)					      \
   .globl C_SYMBOL_NAME(name);						      \
@@ -46,6 +53,7 @@
   .align ALIGNARG(alignment);						      \
   C_LABEL(name)								      \
   cfi_startproc;							      \
+  _CET_ENDBR;								      \
   CALL_MCOUNT
 
 /* If compiled for profiling, call `mcount' at the start of each function.  */

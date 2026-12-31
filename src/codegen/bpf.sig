@@ -1,10 +1,10 @@
-//! BPF without LLVM: Solana's sBPF version 3. All code comes from zpm's optimizer (`sig_opt`),
-//! in every build mode; there is no second way of generating it. What it cannot translate is an
-//! error, never wrong code.
+//! BPF without LLVM: programs for Solana (sBPF versions 0 to 3) and objects for Linux' eBPF (v1 to
+//! v4, either order of bytes). All code comes from zpm's optimizer (`sig_opt`), in every build
+//! mode; there is no second way of generating it. What it cannot translate is an error, never wrong
+//! code.
 
 const std = @import("std");
 const Air = @import("../Air.sig");
-const Compilation = @import("../Compilation.sig");
 const Zcu = @import("../Zcu.sig");
 const InternPool = @import("../InternPool.sig");
 const link = @import("../link.sig");
@@ -124,15 +124,21 @@ pub fn legalizeFeatures(_: *const std.Target) *const Air.Legalize.Features {
 }
 
 /// Why there can be no code for this target at all, or null.
-fn unsupported(target: *const std.Target, config: *const Compilation.Config) ?[]const u8 {
+fn unsupported(zcu: *const Zcu, target: *const std.Target) ?[]const u8 {
     if (!Zcu.have_optimizer) return "this compiler was built without its optimizer";
-    if (target.cpu.arch != .bpfel or target.os.tag != .solana)
-        return "without LLVM only programs for Solana (sbf-solana-solana) can be built; eBPF for a kernel needs -fllvm";
-    if (config.output_mode == .Obj or (config.output_mode == .Lib and config.link_mode == .static))
-        return "without LLVM only whole Solana programs can be built (sig build-lib -dynamic), no object files or static libraries";
-    // The linker marks every program as version 3, and no older one has the same instructions.
-    if (!std.mem.eql(u8, target.cpu.model.name, "sbpfv3"))
-        return "without LLVM only version 3 of sBPF is supported (-mcpu=sbpfv3)";
+    const config = &zcu.comp.config;
+    // The file says one version for all of it.
+    const root = zcu.comp.getTarget();
+    if (!std.mem.eql(u8, root.cpu.model.name, target.cpu.model.name)) return "all modules of a program for BPF must have the same -mcpu";
+    if (target.os.tag == .solana) {
+        if (target.cpu.arch != .bpfel) return "Solana's sBPF is little-endian (sbf-solana-solana)";
+        if (link.bpf.solanaVersion(target) == null) return "Solana's processors are sbpfv0, sbpfv1, sbpfv2 and sbpfv3 (-mcpu)";
+        if (config.output_mode == .Exe) return "a Solana program is a dynamic library (sig build-lib -dynamic)";
+        return null;
+    }
+    if (link.bpf.kernelVersion(target) == null) return "the kernel's processors are v1, v2, v3 and v4 (-mcpu)";
+    // Only what loads it puts programs, maps and the kernel's functions together.
+    if (config.output_mode != .Obj) return "eBPF for a kernel is an object file (sig build-obj), which libbpf or the like loads";
     return null;
 }
 
@@ -146,7 +152,7 @@ pub fn generate(
     const zcu = pt.zcu;
     const nav = zcu.funcInfo(func_index).owner_nav;
     const mod = zcu.navFileScope(nav).mod.?;
-    if (unsupported(&mod.resolved_target.result, &zcu.comp.config)) |x| return zcu.codegenFail(nav, "{s}", .{x});
+    if (unsupported(zcu, &mod.resolved_target.result)) |x| return zcu.codegenFail(nav, "{s}", .{x});
     if (!Zcu.have_optimizer) unreachable; // said above
     const opt = @import("bpf/opt.sig");
     if (try opt.generate(pt, func_index, air, liveness.*.?)) |mir| return mir;

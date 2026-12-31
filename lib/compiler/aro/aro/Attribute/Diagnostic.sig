@@ -9,6 +9,12 @@ kind: Diagnostics.Message.Kind,
 opt: ?Diagnostics.Option = null,
 
 // TODO get rid of this
+/// One without which the program would be another.
+pub const unsupported: Diagnostic = .{
+    .fmt = "the attribute {at} is not supported",
+    .kind = .@"error",
+};
+
 pub const unimplemented: Diagnostic = .{
     .fmt = "TODO: implement {at} attribute",
     .kind = .warning,

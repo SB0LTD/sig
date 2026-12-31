@@ -1,4 +1,6 @@
 //! A function's instructions, 8 bytes each, and where the linker has to complete them.
+//! They are numbers as a little-endian processor reads them; `emit` turns them around for the
+//! other one.
 
 const Mir = @This();
 
@@ -75,7 +77,9 @@ pub fn emit(
     const elf = lf.cast(.elf2) orelse
         return zcu.codegenFail(zcu.funcInfo(func_index).owner_nav, "BPF without LLVM needs the new ELF linker", .{});
     const start = w.end;
-    for (mir.code) |x| try w.writeInt(u64, x, .little);
+    const big = zcu.comp.getTarget().cpu.arch.endian() == .big;
+    for (mir.code) |x| if (big) try w.writeAll(&bigEndian(x)) else try w.writeInt(u64, x, .little);
+    const kernel = link.bpf_kernel.writes(lf.comp);
     for (mir.relocs) |r| {
         const sym = switch (r.target) {
             .nav => |x| try lf.navSymbol(x),
@@ -85,10 +89,17 @@ pub fn emit(
         };
         try elf.addAtomReloc(atom, start + 8 * @as(u64, r.at), sym, r.addend, .{ .BPF = switch (r.kind) {
             .lddw => .@"64_64",
-            .call => link.File.Elf2.sbf_call,
+            .call => .@"64_32",
         } });
+        if (kernel and r.target == .nav and zcu.intern_pool.getNav(r.target.nav).getExtern(&zcu.intern_pool) != null)
+            try elf.bpf.declare(zcu.gpa, sym, r.target.nav);
     }
     const func = zcu.funcInfo(func_index);
+    if (kernel and mir.lines.len != 0) {
+        const lines = try zcu.gpa.alloc(link.bpf_kernel.State.Line, mir.lines.len);
+        for (lines, mir.lines) |*to, x| to.* = .{ .at = x.at, .line = x.line, .column = x.column };
+        try elf.bpf.describe(zcu.gpa, func.owner_nav, lines);
+    }
     switch (debug_output) {
         // The machine itself keeps where a function was called and the registers: the frame has
         // nothing to say about them.
@@ -98,6 +109,21 @@ pub fn emit(
         },
         .eh_frame, .dwarf, .code_view, .none => {},
     }
+}
+
+/// The two registers change places, and every number has its upper byte first.
+fn bigEndian(x: u64) [8]u8 {
+    var b: [8]u8 = undefined;
+    b[0] = @truncate(x);
+    b[1] = std.math.rotl(u8, @as(u8, @truncate(x >> 8)), 4);
+    std.mem.writeInt(u16, b[2..4], @truncate(x >> 16), .big);
+    std.mem.writeInt(u32, b[4..8], @truncate(x >> 32), .big);
+    return b;
+}
+test bigEndian {
+    // r1 = *(u32 *)(r2 + 0x1234); r0 = 5
+    try std.testing.expectEqual([8]u8{ 0x61, 0x12, 0x12, 0x34, 0, 0, 0, 0 }, bigEndian(0x0000_0000_1234_2161));
+    try std.testing.expectEqual([8]u8{ 0xb7, 0, 0, 0, 0, 0, 0, 5 }, bigEndian(0x0000_0005_0000_00b7));
 }
 
 /// The line table. It begins at the function's opening brace.

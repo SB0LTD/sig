@@ -70,3 +70,19 @@ offset	length	contents
 2:	.long __ABI_TAG_OS	/* note data: the ABI tag */
 	.long __ABI_TAG_VERSION
 3:	.p2align 2		/* pad out section */
+
+/* No code here: nothing keeps the program from protecting its branches.  */
+#ifdef __CET__
+# include <cet.h>
+#elif defined __aarch64__
+	.section .note.gnu.property, "a"
+	.p2align 3
+	.long 4
+	.long 16
+	.long 5
+	.asciz "GNU"
+	.long 0xc0000000
+	.long 4
+	.long 7			/* BTI, PAC, GCS */
+	.long 0
+#endif

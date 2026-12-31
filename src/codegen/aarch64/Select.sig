@@ -4713,7 +4713,12 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
             if (isel.live_values.fetchRemove(air.inst_index)) |addr_vi| unused: {
                 defer addr_vi.value.deref(isel);
                 const addr_ra = try addr_vi.value.defReg(isel) orelse break :unused;
-                try isel.emit(.ldr(addr_ra.x(), .{ .unsigned_offset = .{ .base = .fp, .offset = 8 } }));
+                if (zcu.navFileScope(isel.nav_index).mod.?.branches().sign != .none) {
+                    // The signature is above the address, whose bit 55 says what belongs there.
+                    try isel.emit(.bfm(addr_ra.x(), .ip0, .{ .N = .doubleword, .immr = 0, .imms = 47 }));
+                    try isel.emit(.sbfm(addr_ra.x(), .ip0, .{ .N = .doubleword, .immr = 55, .imms = 55 }));
+                    try isel.emit(.ldr(.ip0, .{ .unsigned_offset = .{ .base = .fp, .offset = 8 } }));
+                } else try isel.emit(.ldr(addr_ra.x(), .{ .unsigned_offset = .{ .base = .fp, .offset = 8 } }));
             }
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
@@ -9514,7 +9519,7 @@ fn branchCoveragePoint(isel: *Select) !void {
 fn loadStackGuard(isel: *Select) !void {
     switch (stack_protector.guard(isel.target)) {
         .thread => |offset| {
-            try isel.emit(.ldr(.ip1, .{ .unsigned_offset = .{ .base = .ip1, .offset = offset } }));
+            try isel.emit(.ldr(.ip1, .{ .unsigned_offset = .{ .base = .ip1, .offset = @intCast(offset) } }));
             try isel.emit(.mrs(.ip1, .tpidr_el0));
         },
         .symbol => |name| {
@@ -9760,6 +9765,12 @@ pub fn layout(
         for (0..mod.patchable_function_entry) |_| {
             try isel.emit(.nop());
         }
+        // Signing is a landing place too.
+        const branches = mod.branches();
+        if (branches.sign != .none)
+            try isel.emit(.hint(if (branches.key_b) 27 else 25)) // pacibsp, paciasp
+        else if (branches.landing)
+            try isel.emit(.hint(34)); // bti c
 
         var save_index: usize = 0;
         while (save_index < saves.len) if (save_index + 2 <= saves.len and
@@ -9856,6 +9867,8 @@ pub fn layout(
     const epilogue = isel.instructions.items.len;
     if (isel.returns) {
         try isel.emit(.ret(.lr));
+        const branches = mod.branches();
+        if (branches.sign != .none) try isel.emit(.hint(if (branches.key_b) 31 else 29)); // autibsp, autiasp
         var save_index: usize = 0;
         var first_offset: ?u10 = null;
         while (save_index < saves.len) {
@@ -10450,7 +10463,7 @@ fn atomicIntCmpxchg(isel: *Select, inst: Air.Inst.Index, optional_ty: ZigType, c
     try address.finish(isel);
 }
 
-fn emit(isel: *Select, instruction: codegen.aarch64.encoding.Instruction) !void {
+pub fn emit(isel: *Select, instruction: codegen.aarch64.encoding.Instruction) !void {
     wip_mir_log.debug("  | {f}", .{instruction});
     try isel.instructions.append(isel.pt.zcu.gpa, instruction);
 }

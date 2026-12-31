@@ -1,4 +1,4 @@
-pub fn gcAtoms(macho_file: *MachO) !void {
+pub fn gcAtoms(macho_file: *MachO) (Allocator.Error || Writer.Error)!void {
     const gpa = macho_file.base.comp.gpa;
 
     var objects: std.ArrayList(File.Index) = try .initCapacity(gpa, macho_file.objects.items.len + 1);
@@ -11,7 +11,13 @@ pub fn gcAtoms(macho_file: *MachO) !void {
 
     try collectRoots(gpa, &roots, objects.items, macho_file);
     mark(roots.items, objects.items, macho_file);
-    prune(objects.items, macho_file);
+    if (!macho_file.base.print_gc_sections) {
+        return prune(objects.items, macho_file, null);
+    }
+    var buffer: [4096]u8 = undefined;
+    var stdout_writer = std.Io.File.stdout().writer(macho_file.base.comp.io, &buffer);
+    try prune(objects.items, macho_file, &stdout_writer.interface);
+    try stdout_writer.interface.flush();
 }
 
 fn collectRoots(gpa: Allocator, roots: *std.ArrayList(*Atom), objects: []const File.Index, macho_file: *MachO) !void {
@@ -185,7 +191,7 @@ fn refersLive(atom: *Atom, macho_file: *MachO) bool {
     return false;
 }
 
-fn prune(objects: []const File.Index, macho_file: *MachO) void {
+fn prune(objects: []const File.Index, macho_file: *MachO, opt_writer: ?*Writer) Writer.Error!void {
     for (objects) |index| {
         const file = macho_file.getFile(index).?;
         for (file.getAtoms()) |atom_index| {
@@ -193,6 +199,9 @@ fn prune(objects: []const File.Index, macho_file: *MachO) void {
             if (!atom.visited.load(.seq_cst)) {
                 if (atom.alive.cmpxchgStrong(true, false, .seq_cst, .seq_cst) == null) {
                     atom.markUnwindRecordsDead(macho_file);
+                    if (opt_writer) |w| try w.print("removing unused {s} from {f}\n", .{
+                        atom.getName(macho_file), file.fmtPath(),
+                    });
                 }
             }
         }

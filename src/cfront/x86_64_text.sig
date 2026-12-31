@@ -64,6 +64,7 @@ const Text = struct {
     pub fn begin(t: *Text, fr: emit.Frame) Error!void {
         t.frame = fr;
         const windows = t.m.format == .coff;
+        if (t.m.o.branches.landing) try t.p("\tendbr64\n", .{});
         try t.p("\tpushq %rbp\n", .{});
         try t.cfi("\t.cfi_def_cfa_offset 16\n\t.cfi_offset %rbp, -16\n", .{});
         try t.seh("\t.seh_pushreg %rbp\n", .{});
@@ -80,10 +81,10 @@ const Text = struct {
         };
         const total = t.extra + fr.size;
         if (total != 0) {
-            if (!windows or total <= 4096) {
+            if (!(windows or t.m.o.probe) or total <= 4096) {
                 try t.p("\tsubq ${d}, %rsp\n", .{total});
             } else if (total <= 5 * 4096) {
-                // Windows gives the stack out page by page.
+                // Windows gives the stack out page by page, and elsewhere that is asked for.
                 for (0..total / 4096) |_| try t.p("\tsubq $4096, %rsp\n\torq $0, (%rsp)\n", .{});
                 if (total % 4096 != 0) try t.p("\tsubq ${d}, %rsp\n", .{total % 4096});
             } else {
@@ -366,6 +367,7 @@ const Text = struct {
             .call_reg => try t.p("\tcallq *{s}\n", .{gp(m.a, .i64)}),
             .ret => try t.leave(m),
             .ud2 => try t.p("\tud2\n", .{}),
+            .endbr => try t.p("\tendbr64\n", .{}),
             .fmov => try t.two(if (t.avx) "vmovaps" else "movaps", m.b, ty, m.d, ty),
             .fload => try t.two(t.move(ty), m.b, ty, m.d, ty),
             .fstore => {
@@ -550,7 +552,7 @@ pub const Around = struct {
         const name = try m.quoted(g.link);
         try enter(l, name);
         const x: Around = .{ .name = name, .first = try m.localLabel("func_begin"), .last = try m.localLabel("func_end") };
-        const al: u32 = @max(g.alignment, @as(u32, if (!machine.isX86(m.arch)) 4 else if (m.o.small) 1 else 16));
+        const al: u32 = @max(g.alignment, @as(u32, if (m.arch.isBpf()) 8 else if (!machine.isX86(m.arch)) 4 else if (m.o.small) 1 else 16));
         // Between functions only what fills the gap: `.p2align` of a code section uses nops.
         try m.alignTo(al);
         switch (m.format) {
@@ -621,6 +623,8 @@ pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
         .in_align = 16,
         .call_align = 16,
         .dynamic = l.dynamic,
+        .landing = m.o.branches.landing,
+        .twice = l.volatile_locals,
     };
     try opt.select.run(f, s, conf.feat);
     var r = try opt.regalloc.run(f, s, conf.regs);

@@ -1408,7 +1408,7 @@ fn transCallingConvention(t: *Translator, cc: aro.Type.Func.CallingConvention) !
             .riscv64, .riscv64be => .riscv64_lp64_v,
             else => unreachable,
         },
-        .riscv_vls_cc => return error.UnsupportedCallingConvention,
+        .riscv_vls_cc, .regparm1, .regparm2, .regparm3 => return error.UnsupportedCallingConvention,
         .aarch64_sve_pcs => .aarch64_sve_pcs,
         .aarch64_vector_pcs => .aarch64_vfabi,
         .arm_aapcs => .arm_aapcs,

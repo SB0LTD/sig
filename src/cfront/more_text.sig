@@ -565,6 +565,7 @@ pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
                 .frame = true,
                 .varargs = if (!l.va.on) .no else if (wide) .above else .home,
                 .gp = if (!pic) .none else if (wide) .kept else .lost,
+                .probe = m.o.probe,
             };
             try Mips.cpu.select(f, s, conf);
             const T = Mips.cpu.Target;
@@ -589,6 +590,7 @@ pub fn write(l: *Lower, s: *ir.Scratch) Error!void {
                 .ldbrx = x.ldbrx,
                 .p9 = x.p9,
                 .frame = true,
+                .probe = m.o.probe,
             };
             try Ppc.cpu.select(f, s, conf);
             const T = Ppc.cpu.Target;

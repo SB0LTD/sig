@@ -2169,6 +2169,13 @@ const InitDeclarator = struct {
     asm_label: ?Node.Index = null,
 };
 
+/// What the loader or the kernel would look for.
+fn isBpfAttribute(name: []const u8) bool {
+    const word = mem.trim(u8, name, "_");
+    for ([_][]const u8{ "preserve_access_index", "preserve_static_offset", "btf_type_tag", "btf_decl_tag" }) |x| if (mem.eql(u8, word, x)) return true;
+    return false;
+}
+
 /// attribute
 ///  : attrIdentifier
 ///  | attrIdentifier '(' (expr (',' expr)*)? ')'
@@ -2192,14 +2199,20 @@ fn attribute(p: *Parser, syntax: Attribute.Syntax) Error!void {
             try p.err(first_tok, .declspec_attr_not_supported, .{name});
         } else if (opt_namespace) |namespace| {
             try p.err(first_tok, .unknown_namespaced_attribute, .{ namespace, name });
+        } else if (p.comp.target.cpu.arch.isBpf() and isBpfAttribute(name)) {
+            try p.err(first_tok, .bpf_attribute, .{name});
         } else {
-            try p.err(first_tok, .unknown_attribute, .{name});
+            // A function that takes this for one with the usual convention is called wrongly.
+            const convention = for ([_][]const u8{ "preserve_none", "preserve_most", "preserve_all", "swiftcall", "swiftasynccall" }) |x| {
+                if (mem.eql(u8, mem.trim(u8, name, "_"), x)) break true;
+            } else false;
+            if (convention) try p.err(first_tok, .unsupported_convention, .{name}) else try p.err(first_tok, .unknown_attribute, .{name});
         }
         if (p.eatToken(.l_paren)) |_| p.skipTo(.r_paren);
         return;
     };
     if (namespaced == .clang and namespaced.clang == .availability) {
-        return p.parseAvailabilityArgs();
+        return p.parseAvailabilityArgs(first_tok, syntax);
     }
 
     const list_buf_top = p.list_buf.items.len;
@@ -2260,9 +2273,48 @@ fn attrIdentifier(p: *Parser) !TokenIndex {
     return res;
 }
 
-fn parseAvailabilityArgs(p: *Parser) Error!void {
-    // TODO
-    if (p.eatToken(.l_paren)) |_| p.skipTo(.r_paren);
+/// Of all it says one thing changes the program: what a later system than the oldest one it has to
+/// run on introduced may be missing.
+fn parseAvailabilityArgs(p: *Parser, first_tok: TokenIndex, syntax: Attribute.Syntax) Error!void {
+    if (p.eatToken(.l_paren) == null) return;
+    const from = p.tok_i;
+    p.skipTo(.r_paren);
+    const target = p.comp.target;
+    if (!target.os.tag.isDarwin()) return;
+    const platform = p.tokSlice(from);
+    const names: []const []const u8 = switch (target.os.tag) {
+        .macos => &.{ "macos", "macosx" },
+        .ios => &.{"ios"},
+        .tvos => &.{"tvos"},
+        .watchos => &.{"watchos"},
+        .visionos => &.{ "visionos", "xros" },
+        .driverkit => &.{"driverkit"},
+        else => &.{},
+    };
+    for (names) |name| {
+        if (mem.eql(u8, platform, name)) break;
+    } else return;
+    var t = from;
+    while (t + 2 < p.tok_i) : (t += 1) {
+        if (!mem.eql(u8, p.tokSlice(t), "introduced") or p.tok_ids[t + 1] != .equal) continue;
+        // 10.15, 10_15 or 10.15.4.
+        var parts: [3]u32 = .{ 0, 0, 0 };
+        var it = mem.tokenizeAny(u8, p.tokSlice(t + 2), "._");
+        for (&parts) |*x| x.* = std.fmt.parseInt(u32, it.next() orelse break, 10) catch return;
+        const min = target.os.version_range.semver.min;
+        const old: [3]u64 = .{ min.major, min.minor, min.patch };
+        for (parts, old) |a, b| {
+            if (a < b) return;
+            if (a > b) break;
+        } else return;
+        return p.wip_attrs.attrs.append(p.comp.gpa, .{
+            .name = .{ .gnu = .weak_import },
+            .syntax = syntax,
+            .args_len = 0,
+            .args_index = @intCast(p.wip_attrs.args.items.len),
+            .tok = first_tok,
+        });
+    }
 }
 
 /// c23Attribute : '[' '[' c23AttributeList ']' ']'
@@ -6276,8 +6328,12 @@ const CallExpr = union(enum) {
                     .__builtin_clzg,
                     .__builtin_ctzg,
                     .__builtin_popcountg,
+                    .__builtin_bswapg,
+                    .__builtin_isfpclass,
+                    .__arithmetic_fence,
                     => false,
-                    else => true,
+                    // They work on the type as it is, `char` and `float` too.
+                    else => !mem.startsWith(u8, @tagName(tag), "__builtin_elementwise_"),
                 },
                 else => false,
             },
@@ -6318,6 +6374,14 @@ const CallExpr = union(enum) {
                 .__builtin_elementwise_ctzg,
                 => return p.checkElementwiseArg(param_tok, arg, arg_idx, .int),
                 .__builtin_elementwise_canonicalize,
+                .__builtin_elementwise_acos,
+                .__builtin_elementwise_asin,
+                .__builtin_elementwise_atan,
+                .__builtin_elementwise_cosh,
+                .__builtin_elementwise_exp10,
+                .__builtin_elementwise_sinh,
+                .__builtin_elementwise_tan,
+                .__builtin_elementwise_tanh,
                 .__builtin_elementwise_ceil,
                 .__builtin_elementwise_cos,
                 .__builtin_elementwise_exp,
@@ -6333,6 +6397,12 @@ const CallExpr = union(enum) {
                 .__builtin_elementwise_sin,
                 .__builtin_elementwise_sqrt,
                 .__builtin_elementwise_trunc,
+                .__builtin_elementwise_atan2,
+                .__builtin_elementwise_fmod,
+                .__builtin_elementwise_maximum,
+                .__builtin_elementwise_minimum,
+                .__builtin_elementwise_maxnum,
+                .__builtin_elementwise_minnum,
                 .__builtin_elementwise_copysign,
                 .__builtin_elementwise_pow,
                 .__builtin_elementwise_fma,
@@ -6370,6 +6440,10 @@ const CallExpr = union(enum) {
                 .__sync_fetch_and_or,
                 .__sync_fetch_and_sub,
                 .__sync_fetch_and_xor,
+                .__sync_fetch_and_max,
+                .__sync_fetch_and_min,
+                .__sync_fetch_and_umax,
+                .__sync_fetch_and_umin,
                 .__sync_add_and_fetch,
                 .__sync_and_and_fetch,
                 .__sync_nand_and_fetch,
@@ -6427,6 +6501,14 @@ const CallExpr = union(enum) {
                     .__builtin_elementwise_abs,
                     .__builtin_elementwise_bitreverse,
                     .__builtin_elementwise_canonicalize,
+                    .__builtin_elementwise_acos,
+                    .__builtin_elementwise_asin,
+                    .__builtin_elementwise_atan,
+                    .__builtin_elementwise_cosh,
+                    .__builtin_elementwise_exp10,
+                    .__builtin_elementwise_sinh,
+                    .__builtin_elementwise_tan,
+                    .__builtin_elementwise_tanh,
                     .__builtin_elementwise_ceil,
                     .__builtin_elementwise_cos,
                     .__builtin_elementwise_exp,
@@ -6453,6 +6535,8 @@ const CallExpr = union(enum) {
                     .__builtin_reduce_max,
                     .__builtin_reduce_min,
                     .__builtin_constant_p,
+                    .__builtin_bswapg,
+                    .__arithmetic_fence,
                     => 1,
 
                     .__builtin_complex,
@@ -6460,6 +6544,12 @@ const CallExpr = union(enum) {
                     .__atomic_load_n,
                     .__c11_atomic_init,
                     .__builtin_elementwise_add_sat,
+                    .__builtin_elementwise_atan2,
+                    .__builtin_elementwise_fmod,
+                    .__builtin_elementwise_maximum,
+                    .__builtin_elementwise_minimum,
+                    .__builtin_elementwise_maxnum,
+                    .__builtin_elementwise_minnum,
                     .__builtin_elementwise_copysign,
                     .__builtin_elementwise_max,
                     .__builtin_elementwise_min,
@@ -6488,6 +6578,12 @@ const CallExpr = union(enum) {
                     .__atomic_fetch_xor,
                     .__atomic_fetch_or,
                     .__atomic_fetch_nand,
+                    .__atomic_fetch_max,
+                    .__atomic_fetch_min,
+                    .__atomic_max_fetch,
+                    .__atomic_min_fetch,
+                    .__c11_atomic_fetch_max,
+                    .__c11_atomic_fetch_min,
                     .__atomic_add_fetch,
                     .__atomic_sub_fetch,
                     .__atomic_and_fetch,
@@ -6580,6 +6676,13 @@ const CallExpr = union(enum) {
                 .__atomic_nand_fetch,
                 .__c11_atomic_fetch_nand,
 
+                .__atomic_fetch_max,
+                .__atomic_fetch_min,
+                .__atomic_max_fetch,
+                .__atomic_min_fetch,
+                .__c11_atomic_fetch_max,
+                .__c11_atomic_fetch_min,
+
                 .__atomic_exchange_n,
                 .__c11_atomic_exchange,
 
@@ -6589,6 +6692,10 @@ const CallExpr = union(enum) {
                 .__sync_fetch_and_or,
                 .__sync_fetch_and_sub,
                 .__sync_fetch_and_xor,
+                .__sync_fetch_and_max,
+                .__sync_fetch_and_min,
+                .__sync_fetch_and_umax,
+                .__sync_fetch_and_umin,
 
                 .__sync_add_and_fetch,
                 .__sync_and_and_fetch,
@@ -6624,6 +6731,14 @@ const CallExpr = union(enum) {
                 .__builtin_elementwise_abs,
                 .__builtin_elementwise_bitreverse,
                 .__builtin_elementwise_canonicalize,
+                .__builtin_elementwise_acos,
+                .__builtin_elementwise_asin,
+                .__builtin_elementwise_atan,
+                .__builtin_elementwise_cosh,
+                .__builtin_elementwise_exp10,
+                .__builtin_elementwise_sinh,
+                .__builtin_elementwise_tan,
+                .__builtin_elementwise_tanh,
                 .__builtin_elementwise_ceil,
                 .__builtin_elementwise_cos,
                 .__builtin_elementwise_exp,
@@ -6640,6 +6755,12 @@ const CallExpr = union(enum) {
                 .__builtin_elementwise_sqrt,
                 .__builtin_elementwise_trunc,
                 .__builtin_elementwise_add_sat,
+                .__builtin_elementwise_atan2,
+                .__builtin_elementwise_fmod,
+                .__builtin_elementwise_maximum,
+                .__builtin_elementwise_minimum,
+                .__builtin_elementwise_maxnum,
+                .__builtin_elementwise_minnum,
                 .__builtin_elementwise_copysign,
                 .__builtin_elementwise_max,
                 .__builtin_elementwise_min,
@@ -6654,7 +6775,10 @@ const CallExpr = union(enum) {
                 .__builtin_elementwise_minimumnum,
 
                 .__builtin_nondeterministic_value,
+                .__builtin_bswapg,
+                .__arithmetic_fence,
                 => {
+                    if (args.len < 1) return .invalid;
                     const first_param = args[0].qt(&p.tree);
                     return first_param;
                 },
@@ -6911,7 +7035,7 @@ pub const Result = struct {
             if (kind == .boolean_logic) {
                 return a.invalidBinTy(tok, b, p);
             }
-            if (a_vec.eql(b_vec, p.comp, true) and a_vec.kind == .generic) {
+            if (a_vec.eql(b_vec, p.comp, true) and (a_vec.kind == .generic or a_vec.kind == .ext)) {
                 return;
             }
             if (a.qt.sizeCompare(b.qt, p.comp) == .eq) {
@@ -7123,6 +7247,10 @@ pub const Result = struct {
             try res.implicitCast(p, .array_to_pointer);
         } else if (p.tree.isLval(res.node)) {
             res.qt = res.qt.unqualified();
+            // The value of an atomic record is a record.
+            if (res.qt.get(p.comp, .atomic)) |inner| if (inner.getRecord(p.comp) != null) {
+                res.qt = inner.unqualified();
+            };
             try res.implicitCast(p, .lval_to_rval);
         }
     }
@@ -7882,6 +8010,13 @@ pub const Result = struct {
                 res.qt = dest_unqual;
                 return res.implicitCast(p, .bitcast);
             }
+        } else if (dest_opt_vec != null and dest_opt_vec.?.kind == .ext and (src_sk.isInt() or src_sk.isFloat()) and src_sk.isReal()) {
+            // A number is the value of every element.
+            try res.coerceExtra(p, dest_opt_vec.?.elem, tok, c);
+            try res.saveValue(p);
+            res.val = .{};
+            res.qt = dest_unqual;
+            return res.implicitCast(p, .vector_splat);
         } else if (dest_sk == .nullptr_t) {
             if (src_sk == .nullptr_t) return;
         } else if (dest_sk == .bool) {
@@ -8747,7 +8882,9 @@ fn builtinVaArg(p: *Parser, builtin_tok: TokenIndex) Error!Result {
     const ty = try p.expectTypeName(.r_paren);
     try p.expectClosing(l_paren, .r_paren);
 
-    if (!va_list.qt.eql(p.comp.type_store.va_list, p.comp)) {
+    // The list of functions with Windows' convention on other systems is a plain pointer.
+    const ms = p.comp.target.cpu.arch == .x86_64 and va_list.qt.eql(.char_pointer, p.comp);
+    if (!ms and !va_list.qt.eql(p.comp.type_store.va_list, p.comp)) {
         try p.err(va_list_tok, .incompatible_va_arg, .{va_list.qt});
         return error.ParsingFailed;
     }
@@ -10267,6 +10404,55 @@ fn checkArrayBounds(p: *Parser, index: Result, array: Result, tok: TokenIndex) !
     }
 }
 
+/// `(float4)(a, b, c, d)`, and `(float4)(a)` with `a` in every element; false: another cast.
+fn vectorLiteral(p: *Parser, res: *Result, qt: QualType, vector: Type.Vector, l_paren: TokenIndex) Error!bool {
+    const gpa = p.comp.gpa;
+    if (res.qt.isInvalid() or qt.isInvalid()) return false;
+    const inner = switch (res.node.get(&p.tree)) {
+        .paren_expr => |x| x.operand,
+        else => return false,
+    };
+    if (inner.get(&p.tree) != .comma_expr) {
+        if (res.qt.is(p.comp, .vector)) return false;
+        try res.coerce(p, qt.unqualified(), l_paren, .init);
+        return true;
+    }
+    const top = p.list_buf.items.len;
+    defer p.list_buf.items.len = top;
+    // The last one is the outermost.
+    var node = inner;
+    while (true) {
+        const last = switch (node.get(&p.tree)) {
+            .comma_expr => |x| x.rhs,
+            else => node,
+        };
+        var elem: Result = .{ .node = last, .qt = last.qt(&p.tree) };
+        if (p.tree.value_map.get(last)) |v| elem.val = v;
+        try elem.coerce(p, vector.elem, l_paren, .init);
+        try elem.saveValue(p);
+        try p.list_buf.append(gpa, elem.node);
+        node = switch (node.get(&p.tree)) {
+            .comma_expr => |x| x.lhs,
+            else => break,
+        };
+    }
+    const items = p.list_buf.items[top..];
+    if (items.len != vector.len) {
+        try p.err(l_paren, .vector_literal_count, .{ vector.len, items.len });
+        return error.ParsingFailed;
+    }
+    std.mem.reverse(Node.Index, items);
+    res.* = .{
+        .qt = qt.unqualified(),
+        .node = try p.addNode(.{ .array_init_expr = .{
+            .l_brace_tok = l_paren,
+            .container_qt = qt.unqualified(),
+            .items = items,
+        } }),
+    };
+    return true;
+}
+
 /// primaryExpr
 ///  : IDENTIFIER
 ///  | keyword_true
@@ -10336,6 +10522,9 @@ fn primaryExpr(p: *Parser, eval: bool) Error!?Result {
                 // Cast (type)unExpr
                 const operand_tok = p.tok_i;
                 var operand = try p.expectResult(try p.unExpr(eval));
+                if (ty.get(p.comp, .vector)) |vector_ty| if (vector_ty.kind == .ext) {
+                    if (try p.vectorLiteral(&operand, ty, vector_ty, l_paren)) return operand;
+                };
                 try operand.lvalConversion(p);
                 try operand.castType(p, ty, operand_tok, l_paren);
                 return operand;
