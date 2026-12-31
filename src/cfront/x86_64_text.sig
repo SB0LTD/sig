@@ -2,7 +2,7 @@
 //!
 //! The beginning of a function: `push rbp; mov rbp, rsp`, the saved registers, those of the vector
 //! registers Windows wants back, and the frame. Without a frame pointer (`Text.bare`) the first two
-//! are not there and the frame is 8 bytes larger, if there is one or a call: so it stays aligned.
+//! are not there, and the frame has the size that keeps it aligned so.
 
 const std = @import("std");
 const opt = @import("sig_opt");
@@ -28,7 +28,6 @@ const Text = struct {
     frame: emit.Frame = undefined,
     /// No frame pointer.
     bare: bool = false,
-    has_call: bool = false,
     loc: u32 = 0,
     /// A jump may go behind the last instruction; a return address must not.
     open: bool = true,
@@ -82,7 +81,7 @@ const Text = struct {
     }
     /// The bytes between the saved registers and rsp, without a frame pointer.
     fn bareSize(t: *const Text) u32 {
-        return if (t.frame.size != 0 or t.has_call) t.frame.size + 8 else 0;
+        return t.frame.bare;
     }
     fn beginBare(t: *Text) Error!void {
         var k: u32 = 0;
@@ -817,7 +816,6 @@ pub fn write(l: *Function, s: *ir.Scratch) Error!void {
         .extra = conf.extra,
         .saved_sse = vectors,
         .bare = vectors == 0 and !soft.keepsFrame(l) and !emit.namesFrame(f),
-        .has_call = emit.hasCall(f),
     };
     _ = try emit.run(f, s, conf, &r, &t);
     if (t.open) try m.print("\tud2\n", .{});
