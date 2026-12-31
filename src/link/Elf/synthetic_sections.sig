@@ -872,17 +872,17 @@ pub const PltSection = struct {
                 const got_plt_addr: i64 = @intCast(shdrs[elf_file.section_indexes.got_plt.?].addr);
                 // TODO: relax if possible
                 // .got.plt[2]
-                const pages = try util.calcNumberOfPages(plt_addr + 4, got_plt_addr + 16);
+                const pages = try util.calcNumberOfPages(plt_addr + 8, got_plt_addr + 16);
                 const ldr_off: u12 = @truncate(@as(u64, @bitCast(got_plt_addr + 16)));
                 const add_off: u12 = @truncate(@as(u64, @bitCast(got_plt_addr + 16)));
 
                 const preamble = [_]util.encoding.Instruction{
+                    .hint(34), // bti c: the entries come here with an indirect jump
                     .stp(.x16, .x30, .{ .pre_index = .{ .base = .sp, .index = -16 } }),
                     .adrp(.x16, pages << 12),
                     .ldr(.x17, .{ .unsigned_offset = .{ .base = .x16, .offset = ldr_off } }),
                     .add(.x16, .x16, .{ .immediate = add_off }),
                     .br(.x17),
-                    .nop(),
                     .nop(),
                     .nop(),
                 };

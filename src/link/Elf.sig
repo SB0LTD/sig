@@ -109,6 +109,9 @@ resolver: SymbolResolver = .{},
 has_text_reloc: bool = false,
 num_ifunc_dynrelocs: usize = 0,
 
+/// What the code of all inputs promises, see `property`.
+promises: u32 = 0,
+
 /// List of range extension thunks.
 thunks: std.ArrayList(Thunk) = .empty,
 
@@ -141,6 +144,7 @@ const SectionIndexes = struct {
     verneed: ?u32 = null,
     verdef: ?u32 = null,
     build_id: ?u32 = null,
+    property: ?u32 = null,
 
     shstrtab: ?u32 = null,
     strtab: ?u32 = null,
@@ -198,6 +202,8 @@ const ProgramHeaderIndexes = struct {
     tls: OptionalProgramHeaderIndex = .none,
     /// PT.NOTE: the allocated note sections, which tell the kernels of the BSDs what the program is.
     note: OptionalProgramHeaderIndex = .none,
+    /// PT.GNU_PROPERTY: `.note.gnu.property` by itself. It has another alignment than the notes.
+    gnu_property: OptionalProgramHeaderIndex = .none,
     /// PT.GNU_RELRO
     gnu_relro: OptionalProgramHeaderIndex = .none,
     openbsd_mutable: OptionalProgramHeaderIndex = .none,
@@ -2052,6 +2058,22 @@ fn initSyntheticSections(self: *Elf) !void {
         self.sections.items(.shdr)[index].size = finish.build_id_header_size + finish.buildIdSize(self.base.build_id);
     }
 
+    self.promises = if (self.zigObjectPtr() != null or self.objects.items.len == 0) 0 else promises: {
+        var all: u32 = std.math.maxInt(u32);
+        for (self.objects.items) |index| all &= self.file(index).?.object.promises;
+        break :promises all;
+    };
+    if (self.promises != 0 and self.section_indexes.property == null and !self.scriptDiscards(property.name)) {
+        const index = try self.addSection(.{
+            .name = try self.insertShString(property.name),
+            .type = shtInt(.NOTE),
+            .flags = shfInt(.{ .ALLOC = true }),
+            .addralign = property.alignment(target),
+        });
+        self.section_indexes.property = index;
+        self.sections.items(.shdr)[index].size = property.sizeOf(target);
+    }
+
     if (needs_eh_frame) {
         if (self.section_indexes.eh_frame == null) {
             self.section_indexes.eh_frame = self.sectionByName(".eh_frame") orelse try self.addSection(.{
@@ -2342,9 +2364,12 @@ pub fn initSpecialPhdrs(self: *Elf) !void {
         })).toOptional();
     }
 
-    for (self.sections.items(.shdr)) |shdr| {
+    if (self.section_indexes.property != null and self.phdr_indexes.gnu_property == .none) {
+        self.phdr_indexes.gnu_property = (try self.addPhdr(.{ .type = .GNU_PROPERTY, .flags = .{ .R = true } })).toOptional();
+    }
+    for (self.sections.items(.shdr), 0..) |shdr, shndx| {
         if (!shdr.flags.shf.ALLOC) continue;
-        if (shdr.type == .NOTE and self.phdr_indexes.note == .none) {
+        if (shdr.type == .NOTE and self.section_indexes.property != @as(u32, @intCast(shndx)) and self.phdr_indexes.note == .none) {
             self.phdr_indexes.note = (try self.addPhdr(.{ .type = .NOTE, .flags = .{ .R = true } })).toOptional();
         }
         if (self.opts.relro and self.phdr_indexes.gnu_relro == .none and self.isRelroShdr(shdr)) {
@@ -2589,7 +2614,7 @@ fn shdrRank(shdr: elf.Elf64.Shdr, shstrtab: []const u8) u8 {
 
     switch (shdr.type) {
         .NULL => return 0,
-        .NOTE => return if (flags.ALLOC) 2 else 0xfa,
+        .NOTE => return if (!flags.ALLOC) 0xfa else if (mem.eql(u8, name, property.name)) 3 else 2,
         .DYNSYM => return 3,
         .HASH => return 4,
         .GNU_HASH => return 4,
@@ -3277,13 +3302,19 @@ fn allocateSpecialPhdrs(self: *Elf) void {
         self.setPhdrRange(index, shdr.offset, shdr.addr, if (shdr.type == .NOBITS) 0 else shdr.size, shdr.size);
     }
 
+    if (self.phdr_indexes.gnu_property.int()) |index| {
+        const shdr = slice.items(.shdr)[self.section_indexes.property.?];
+        self.phdrs.items[index].@"align" = @max(1, shdr.addralign);
+        self.setPhdrRange(index, shdr.offset, shdr.addr, shdr.size, shdr.size);
+    }
+
     // The notes are neighbours. Notes with different alignments are padded differently, so one program
     // header can only describe the ones that share the alignment of the first.
     if (self.phdr_indexes.note.int()) |index| {
         var first: ?elf.Elf64.Shdr = null;
         var end_offset: u64 = 0;
-        for (slice.items(.shdr)) |shdr| {
-            if (shdr.type != .NOTE or !shdr.flags.shf.ALLOC) continue;
+        for (slice.items(.shdr), 0..) |shdr, shndx| {
+            if (shdr.type != .NOTE or !shdr.flags.shf.ALLOC or self.section_indexes.property == @as(u32, @intCast(shndx))) continue;
             if (first == null) first = shdr;
             if (shdr.addralign != first.?.addralign) break;
             end_offset = shdr.offset + shdr.size;
@@ -3575,6 +3606,26 @@ fn writeSyntheticSections(self: *Elf) !void {
         try eh_frame.writeEhFrame(self, &buffer.writer);
         assert(buffer.written().len == sh_size - existing_size);
         try self.pwriteAll(buffer.written(), shdr.offset + existing_size);
+    }
+
+    if (self.section_indexes.property) |shndx| {
+        const target = self.getTarget();
+        // Where our own code leads to with an indirect jump: these tables have entries that are the
+        // addresses of functions, and thunks reach functions that only expect calls.
+        const unmarked = target.cpu.arch.isAarch64() and unmarked: {
+            for (self.thunks.items) |*th| if (th.symbols.count() != 0) break :unmarked true;
+            for ([_][]const Ref{ self.plt.symbols.items, self.plt_got.symbols.items }) |refs| {
+                for (refs) |ref| if (self.symbol(ref).?.flags.is_canonical) break :unmarked true;
+            }
+            break :unmarked false;
+        };
+        var buffer: [property.max_size]u8 = undefined;
+        try self.pwriteAll(property.write(target, property.withLinkerCode(
+            target,
+            self.promises,
+            self.plt.symbols.items.len + self.plt_got.symbols.items.len != 0,
+            unmarked,
+        ), &buffer), slice.items(.shdr)[shndx].offset);
     }
 
     if (self.section_indexes.eh_frame_hdr) |shndx| {
@@ -4909,6 +4960,7 @@ test {
     _ = ScriptLayout;
     _ = finish;
     _ = riscv64;
+    _ = property;
     _ = segments;
     _ = versions;
     _ = @import("Elf/Script.sig");
@@ -4929,6 +4981,7 @@ const finish = @import("Elf/finish.sig");
 const ScriptLayout = @import("Elf/ScriptLayout.sig");
 pub const ScriptFiles = @import("Elf/ScriptFiles.sig");
 const gc = @import("Elf/gc.sig");
+const property = @import("Elf/property.sig");
 const icf = @import("Elf/icf.sig");
 const musl = @import("../libs/musl.sig");
 const link = @import("../link.sig");

@@ -17,6 +17,7 @@ const rewrite = @import("Elf2/rewrite.sig");
 const riscv = @import("Elf2/riscv.sig");
 const unwind = @import("Elf2/unwind.sig");
 const finish = @import("Elf/finish.sig");
+const property = @import("Elf/property.sig");
 const segments = @import("Elf/segments.sig");
 const Compilation = @import("../Compilation.sig");
 const Dwarf = @import("Dwarf2.sig");
@@ -61,6 +62,10 @@ ni: struct {
 extra_phdrs: struct { start: u32, len: u32 },
 /// `.UNDEF` without `--build-id`.
 build_id_shndx: Section.Index,
+/// `.note.gnu.property`, or `.UNDEF` if no input has it.
+property_shndx: Section.Index,
+/// What the code of all inputs so far promises, see `property`.
+promises: ?u32,
 /// Set once our own debug information has begun.
 after_prelink: bool,
 archive: ?Archive,
@@ -7216,6 +7221,8 @@ fn create(
         },
         .extra_phdrs = .{ .start = 0, .len = 0 },
         .build_id_shndx = .UNDEF,
+        .property_shndx = .UNDEF,
+        .promises = null,
         .after_prelink = false,
         .archive = null,
         .nodes = .empty,
@@ -7458,6 +7465,30 @@ fn addBuildIdSection(elf: *Elf) Error!void {
 }
 const build_id_name = ".note.gnu.build-id";
 
+/// Takes the promises of one more input. `finishPhdrs` writes the note.
+fn addPromises(elf: *Elf, promises: u32) Error!void {
+    elf.promises = promises & (elf.promises orelse std.math.maxInt(u32));
+    // Our own code makes no promise.
+    if (elf.promises.? == 0 or elf.property_shndx != .UNDEF or elf.extra_phdrs.len == 0 or elf.base.comp.zcu != null) return;
+    const target = elf.base.comp.getTarget();
+    const name_ref: Section.Merge.Entry.Ref(.shstrtab) = try .fromString(property.name, elf);
+    try elf.section_by_name.ensureUnusedCapacity(elf.base.comp.gpa, 1);
+    elf.property_shndx = try elf.addSection(elf.ni.rodata, .{
+        .name = property.name,
+        .type = .PROGBITS, // until `finishPhdrs`
+        .flags = .{ .ALLOC = true },
+        .size = property.sizeOf(target),
+        .addralign = .fromByteUnits(property.alignment(target)),
+        .node_tag = .custom,
+    });
+    elf.section_by_name.putAssumeCapacityNoClobber(name_ref, {});
+}
+/// What the whole program promises. All inputs are loaded.
+fn finalPromises(elf: *const Elf) u32 {
+    if (elf.property_shndx == .UNDEF) return 0;
+    return property.withLinkerCode(elf.base.comp.getTarget(), elf.promises.?, elf.plt.count() != 0, false);
+}
+
 fn initHeaders(
     elf: *Elf,
     arena: std.mem.Allocator,
@@ -7578,7 +7609,7 @@ fn initHeaders(
 
     const is_netbsd = comp.getTarget().os.tag == .netbsd;
     if (is_netbsd or elf.options.nmagic) elf.options.z_relro = false;
-    const extra_phnum: u32 = if (!emit_got_plt) 0 else note_phnum +
+    const extra_phnum: u32 = if (!emit_got_plt) 0 else note_phnum + 1 +
         @as(u32, if (comp.getTarget().os.tag == .openbsd) openbsd_phdrs.len + 1 else 0);
     const phndx: struct {
         phdr: u32,
@@ -10874,6 +10905,21 @@ fn loadObject(
             };
             defer gpa.free(shstrtab);
 
+            if (elf.ehdrType() != .REL) {
+                var promises: u32 = 0;
+                for (sections[1..]) |*section| {
+                    const shdr = &section.shdr;
+                    if (shdr.type != .NOTE or shdr.name >= shstrtab.len or
+                        !std.mem.eql(u8, std.mem.sliceTo(shstrtab[shdr.name..], 0), property.name)) continue;
+                    try fr.seekTo(fl.offset + shdr.offset);
+                    const note = try r.readAllocAll(gpa, std.math.cast(usize, shdr.size) orelse return error.OutOfMemory);
+                    defer gpa.free(note);
+                    promises |= property.read(comp.getTarget(), note) catch
+                        return diags.failParse(path, "corrupt section {q}", .{property.name});
+                }
+                try elf.addPromises(promises);
+            }
+
             try elf.nodes.ensureUnusedCapacity(gpa, shnum - 1);
             try elf.input_sections.ensureUnusedCapacity(gpa, shnum - 1);
 
@@ -11011,8 +11057,8 @@ fn loadObject(
                     // `crtend.o` ends the table, but there can be more of it.
                     if (elf.ehdrType() != .REL and section.shdr.size == 4 and std.mem.eql(u8, name, ".eh_frame")) continue;
                     if (section.shdr.type == .NOTE) {
-                        // A promise about the whole program (`.note.gnu.property`) that nobody
-                        // checked for all inputs, and the ID of another link, are left out.
+                        // `addPromises` has `.note.gnu.property`, and the ID of another link is
+                        // not ours.
                         if (std.mem.startsWith(u8, name, ".note.gnu.")) continue;
                         // `finishPhdrs` changes it back.
                         section.shdr.type = .PROGBITS;
@@ -16753,6 +16799,7 @@ fn listPieces(
         const shf = shndx.flags(elf);
         const size = shndx.size(elf);
         if (!shf.ALLOC) continue;
+        if (shndx == elf.property_shndx and elf.finalPromises() == 0) continue;
         const name = try arena.dupe(u8, shndx.name(elf).slice(elf));
         if (shf.TLS) {
             if (size == 0) continue;
@@ -16947,19 +16994,22 @@ fn writeScriptImage(elf: *Elf, arena: std.mem.Allocator, result: *ScriptImage, e
                 .alignment = output.alignment,
             });
         }
-        if (elf.shndx.eh_frame_hdr != .UNDEF) if (result.pieceOfSection(elf, elf.shndx.eh_frame_hdr)) |i| {
+        for (
+            [_]Section.Index{ elf.shndx.eh_frame_hdr, elf.property_shndx },
+            [_]std.elf.PT{ .GNU_EH_FRAME, .GNU_PROPERTY },
+        ) |shndx, pt| if (shndx != .UNDEF) if (result.pieceOfSection(elf, shndx)) |i| {
             const piece = &l.pieces[i];
             if (piece.output) |o| {
                 const output = &l.outputs.items[o];
                 try headers.append(arena, .{
-                    .type = std.elf.PT.GNU_EH_FRAME,
+                    .type = pt,
                     .flags = .{ .R = true },
                     .offset = l.fileOffset(output) + (piece.address - output.address),
                     .address = piece.address,
                     .load_address = piece.address +% output.load_delta,
                     .file_size = piece.size,
                     .size = piece.size,
-                    .alignment = 4,
+                    .alignment = piece.alignment,
                 });
             }
         };
@@ -20579,6 +20629,14 @@ fn finishPhdrs(elf: *Elf) void {
                     note_count += 1;
                 }
             }
+            if (elf.property_shndx != .UNDEF) {
+                const promises = elf.finalPromises();
+                var buffer: [property.max_size]u8 = undefined;
+                const note = property.write(elf.base.comp.getTarget(), promises, &buffer);
+                @memcpy(elf.property_shndx.node(elf).slice(&elf.mf)[0..note.len], note);
+                if (promises != 0)
+                    elf.describeSection(&extra[extra.len - 1], @field(elf.shdrPtr(elf.property_shndx), @tagName(class)), .GNU_PROPERTY, .{ .R = true });
+            }
             if (os_tag != .openbsd) return;
             for (openbsd_phdrs, extra[note_phnum..][0..openbsd_phdrs.len]) |entry, *ph| {
                 const name, const pt, const flags = entry;
@@ -21503,6 +21561,7 @@ test {
     _ = ScriptLayout;
     _ = gnu_hash;
     _ = image;
+    _ = property;
     _ = rewrite;
     _ = riscv;
     _ = unwind;
