@@ -7,7 +7,17 @@ pub const PT_ARM_EXIDX: elf.PT = @fromBackingInt(@intCast(0x70000001));
 pub const openbsd = struct {
     pub const PT_MUTABLE: elf.PT = @fromBackingInt(@intCast(0x65a3dbe5));
     pub const PT_RANDOMIZE: elf.PT = @fromBackingInt(@intCast(0x65a3dbe6));
+    pub const PT_NOBTCFI: elf.PT = @fromBackingInt(@intCast(0x65a3dbe8));
     pub const PT_SYSCALLS: elf.PT = @fromBackingInt(@intCast(0x65a3dbe9));
+
+    /// OpenBSD ends a program whose indirect branches arrive at something else than `endbr64` or
+    /// `bti`, unless the file has `PT_NOBTCFI`. Our code generators do not write these instructions.
+    pub fn needsNoBtcfi(target: *const std.Target) bool {
+        return target.os.tag == .openbsd and switch (target.cpu.arch) {
+            .x86_64, .aarch64 => true,
+            else => false,
+        };
+    }
 };
 
 /// True for sections that only the dynamic linker writes to: they become read-only once the program
@@ -36,6 +46,8 @@ fn isRelroName(name: []const u8) bool {
     for ([_][]const u8{
         ".got",   ".dynamic", ".data.rel.ro", ".ctors",     ".dtors",      ".jcr",
         ".toc",   ".eh_frame", ".init_array", ".fini_array", ".preinit_array",
+        // The kernel fills it before the program starts.
+        ".openbsd.randomdata",
     }) |relro_name| {
         if (mem.eql(u8, name, relro_name)) return true;
     }

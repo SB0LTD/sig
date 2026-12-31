@@ -2489,6 +2489,17 @@ pub fn trim(mf: *MappedFile, gpa: Allocator, ni: Node.Index, used_size: u64) Err
     if (new_size < old_size) try ni.resizeLeaf(gpa, mf, new_size);
 }
 
+/// Takes everything out of the leaf node `ni` and lets it be anywhere, if `compacts` is set. The
+/// nodes after it do not move: `compact` has to follow before any other change of the layout.
+pub fn empty(mf: *MappedFile, gpa: Allocator, ni: Node.Index) Error!void {
+    mf.nodes_lock.assertUnlocked();
+    assert(mf.compacts);
+    assert(ni.first(mf) == .none);
+    const offset, _ = ni.location(mf).resolve(mf);
+    ni.get(mf).flags.alignment = .@"1";
+    try ni.setLocation(gpa, mf, offset, 0);
+}
+
 /// A new layout for all nodes, in their present order.
 const Plan = struct {
     /// Indexed by node, relative to the parent.
