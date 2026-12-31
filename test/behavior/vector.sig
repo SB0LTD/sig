@@ -53,7 +53,6 @@ test "implicit cast array to vector - bool" {
 }
 
 test "vector wrap operators" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -73,7 +72,6 @@ test "vector wrap operators" {
 }
 
 test "vector bin compares with mem.eql" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -94,7 +92,6 @@ test "vector bin compares with mem.eql" {
 }
 
 test "vector int operators" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -113,7 +110,6 @@ test "vector int operators" {
 }
 
 test "vector float operators" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -146,7 +142,6 @@ test "vector float operators" {
 }
 
 test "vector bit operators" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -174,7 +169,6 @@ test "vector bit operators" {
 }
 
 test "implicit cast vector to array" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -191,7 +185,6 @@ test "implicit cast vector to array" {
 }
 
 test "array to vector" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -208,7 +201,6 @@ test "array to vector" {
 }
 
 test "array of abi-sized integer to vector of same type" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -291,7 +283,6 @@ test "array of abi-sized integer to vector of same type" {
 }
 
 test "array of float to vector of same type" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -349,7 +340,6 @@ test "array of float to vector of same type" {
 
 test "array of non-abi-sized integer to vector of same type" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
         fn doTheTest() !void {
@@ -400,7 +390,6 @@ test "array of non-abi-sized integer to vector of same type" {
 
 test "array vector coercion - odd sizes" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
         fn doTheTest() !void {
@@ -435,7 +424,6 @@ test "array vector coercion - odd sizes" {
 }
 
 test "array to vector with element type coercion" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -452,8 +440,6 @@ test "array to vector with element type coercion" {
 }
 
 test "peer type resolution with coercible element types" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     const S = struct {
         fn doTheTest() !void {
             var b: @Vector(2, u8) = .{ 1, 2 };
@@ -469,7 +455,6 @@ test "peer type resolution with coercible element types" {
 
 test "tuple to vector" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
         fn doTheTest() !void {
@@ -488,7 +473,6 @@ test "tuple to vector" {
 }
 
 test "vector casts of sizes not divisible by 8" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -525,7 +509,6 @@ test "vector casts of sizes not divisible by 8" {
 
 test "load vector elements via comptime index" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
         fn doTheTest() !void {
@@ -545,7 +528,6 @@ test "load vector elements via comptime index" {
 
 test "store vector elements via comptime index" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
         fn doTheTest() !void {
@@ -571,7 +553,6 @@ test "store vector elements via comptime index" {
 
 test "initialize vector which is a struct field" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const Vec4Obj = struct {
         data: @Vector(4, f32),
@@ -590,7 +571,6 @@ test "initialize vector which is a struct field" {
 }
 
 test "vector comparison operators" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -633,7 +613,6 @@ test "vector comparison operators" {
 
 test "vector division operators" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
 
     const S = struct {
@@ -757,7 +736,6 @@ test "vector division operators" {
 
 test "vector bitwise not operator" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
         fn doTheTestNot(comptime T: type, x: @Vector(4, T)) !void {
@@ -787,7 +765,6 @@ test "vector bitwise not operator" {
 
 test "vector boolean not operator" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
         fn doTheTestNot(comptime T: type, x: @Vector(4, T)) !void {
@@ -806,8 +783,6 @@ test "vector boolean not operator" {
 }
 
 test "vector shift operators" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     const S = struct {
         fn doTheTestShift(x: anytype, y: anytype) !void {
             const N = @typeInfo(@TypeOf(x)).array.len;
@@ -872,7 +847,6 @@ test "vector shift operators" {
 }
 
 test "vector reduce operation" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -1028,8 +1002,6 @@ test "vector reduce operation" {
 }
 
 test "vector @reduce comptime" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     const V = @Vector(4, i32);
 
     const value = V{ 1, -1, 1, -1 };
@@ -1042,7 +1014,6 @@ test "vector @reduce comptime" {
 }
 
 test "saturating add" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -1133,7 +1104,6 @@ test "saturating add" {
 }
 
 test "saturating subtraction" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -1218,7 +1188,6 @@ test "saturating subtraction" {
 }
 
 test "saturating multiplication" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -1235,7 +1204,6 @@ test "saturating multiplication" {
 }
 
 test "saturating shift-left" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -1256,7 +1224,6 @@ test "saturating shift-left" {
 
 test "multiplication-assignment operator with an array operand" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
         fn doTheTest() !void {
@@ -1272,7 +1239,6 @@ test "multiplication-assignment operator with an array operand" {
 }
 
 test "@addWithOverflow" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -1316,7 +1282,6 @@ test "@addWithOverflow" {
 }
 
 test "@subWithOverflow" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -1345,7 +1310,6 @@ test "@subWithOverflow" {
 
 test "@mulWithOverflow" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
         fn doTheTest() !void {
@@ -1363,7 +1327,6 @@ test "@mulWithOverflow" {
 
 test "@shlWithOverflow" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
         fn doTheTest() !void {
@@ -1406,7 +1369,6 @@ test "alignment of vectors" {
 }
 
 test "loading the second vector from a slice of vectors" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     @setRuntimeSafety(false);
@@ -1420,7 +1382,6 @@ test "loading the second vector from a slice of vectors" {
 }
 
 test "array of vectors is copied" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const Vec3 = @Vector(3, i32);
@@ -1441,8 +1402,6 @@ test "array of vectors is copied" {
 }
 
 test "byte vector initialized in inline function" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     const S = struct {
         fn boolx4(e0: bool, e1: bool, e2: bool, e3: bool) @Vector(4, bool) {
             return .{ e0, e1, e2, e3 };
@@ -1457,8 +1416,6 @@ test "byte vector initialized in inline function" {
 }
 
 test "zero divisor" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     const zeros = @Vector(2, f32){ 0.0, 0.0 };
     const ones = @Vector(2, f32){ 1.0, 1.0 };
 
@@ -1476,7 +1433,6 @@ test "zero divisor" {
 }
 
 test "zero multiplicand" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const zeros = @Vector(2, u32){ 0.0, 0.0 };
@@ -1497,8 +1453,6 @@ test "zero multiplicand" {
 }
 
 test "@intCast to u0" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     var zeros = @Vector(2, u32){ 0, 0 };
     _ = &zeros;
     const casted = @as(@Vector(2, u0), @intCast(zeros));
@@ -1518,7 +1472,6 @@ test "modRem with zero divisor" {
 
 test "array operands to shuffle are coerced to vectors" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const mask = [5]i32{ -1, 0, 1, 2, 3 };
 
@@ -1530,7 +1483,6 @@ test "array operands to shuffle are coerced to vectors" {
 
 test "load packed vector element" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     var x: @Vector(2, u15) = .{ 1, 4 };
     try expect((&x[0]).* == 1);
@@ -1539,7 +1491,6 @@ test "load packed vector element" {
 
 test "store packed vector element" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     var v = @Vector(4, u1){ 1, 1, 1, 1 };
     try expectEqual(@Vector(4, u1){ 1, 1, 1, 1 }, v);
@@ -1549,7 +1500,6 @@ test "store packed vector element" {
 }
 
 test "store to vector in slice" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     var v = [_]@Vector(3, f32){
@@ -1564,7 +1514,6 @@ test "store to vector in slice" {
 }
 
 test "store vector with memset" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest; // TODO
 
     var a: [5]@Vector(2, i1) = undefined;
@@ -1601,7 +1550,6 @@ test "addition of vectors represented as strings" {
 
 test "compare vectors with different element types" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     var a: @Vector(2, u8) = .{ 1, 2 };
     var b: @Vector(2, u9) = .{ 3, 0 };
@@ -1611,7 +1559,6 @@ test "compare vectors with different element types" {
 
 test "vector pointer is indexable" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const V = @Vector(2, u32);
 
@@ -1632,8 +1579,6 @@ test "vector pointer is indexable" {
 }
 
 test "boolean vector with 2 or more booleans" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     const vec1 = @Vector(2, bool){ true, true };
     _ = vec1;
 
@@ -1642,7 +1587,6 @@ test "boolean vector with 2 or more booleans" {
 }
 
 test "bitcast to vector with different child type" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -1668,8 +1612,6 @@ test "index into comptime-known vector is comptime-known" {
 }
 
 test "arithmetic on zero-length vectors" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     {
         const a = @Vector(0, i32){};
         const b = @Vector(0, i32){};
@@ -1683,7 +1625,6 @@ test "arithmetic on zero-length vectors" {
 }
 
 test "@reduce on bool vector" {
-
     const a = @Vector(2, bool){ true, true };
     const b = @Vector(1, bool){true};
     try std.testing.expect(@reduce(.And, a));
@@ -1709,7 +1650,6 @@ test "bitcast vector to array of smaller vectors" {
 }
 
 test "runtime index into comptime-known array of aggregates holding a vector" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const V = @Vector(8, i32);

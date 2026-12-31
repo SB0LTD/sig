@@ -13,7 +13,6 @@ comptime {
 const builtin = @import("builtin");
 
 test "call extern function defined with conflicting type" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     @import("conflicting_externs/a.sig").issue529(null);

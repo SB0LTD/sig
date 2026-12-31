@@ -5,7 +5,6 @@ const expect = std.testing.expect;
 var pos = [2]f32{ 0.0, 0.0 };
 test "store to global array" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
 
     try expect(pos[1] == 0.0);
     pos = [2]f32{ 0.0, 1.0 };
@@ -15,7 +14,6 @@ test "store to global array" {
 var vpos = @Vector(2, f32){ 0.0, 0.0 };
 test "store to global vector" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
 
     try expect(vpos[1] == 0.0);
     vpos = @Vector(2, f32){ 0.0, 1.0 };
@@ -23,7 +21,6 @@ test "store to global vector" {
 }
 
 test "slices pointing at the same address as global array." {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const S = struct {
@@ -42,7 +39,6 @@ test "slices pointing at the same address as global array." {
 
 test "global loads can affect liveness" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
 
     const S = struct {
         const ByRef = struct {

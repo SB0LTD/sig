@@ -1547,7 +1547,7 @@ fn genInst(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
                 .add_sat => try cg.intAddSat(int_ty, lhs, rhs),
                 .sub_sat => try cg.intSubSat(int_ty, lhs, rhs),
                 .mul_sat => try cg.intMulSat(int_ty, lhs, rhs),
-                .shl_sat => try cg.intShlSat(int_ty, lhs, rhs),
+                .shl_sat => try cg.intShlSatAny(int_ty, .fromType(cg, cg.typeOf(bin_op.rhs)), lhs, rhs),
                 else => unreachable,
             };
 
@@ -4059,6 +4059,55 @@ fn intMulSat(cg: *CodeGen, int_ty: IntType, lhs: WValue, rhs: WValue) InnerError
         try cg.addTag(.select);
         return .stack;
     }
+}
+
+/// The amount may have any type, and be more than the number has bits: the instructions would
+/// silently leave out the upper bits of the amount.
+fn intShlSatAny(cg: *CodeGen, int_ty: IntType, amount_int_ty: IntType, lhs: WValue, rhs: WValue) InnerError!WValue {
+    if (amount_int_ty.bits < 16 and (@as(u32, 1) << @intCast(amount_int_ty.bits)) <= int_ty.bits)
+        return cg.intShlSat(int_ty, lhs, rhs);
+
+    // A negative amount is not allowed: here it is too large.
+    const amount_ty: IntType = .{ .is_signed = false, .bits = amount_int_ty.bits };
+    const limit: WValue = switch (amount_ty.bits) {
+        0 => unreachable,
+        1...32 => .{ .imm32 = int_ty.bits },
+        33...64 => .{ .imm64 = int_ty.bits },
+        else => limit: {
+            const limit = try cg.intZeroValue(amount_ty);
+            try cg.store(limit, .{ .imm64 = int_ty.bits }, .u64, .{});
+            break :limit limit;
+        },
+    };
+    var in_range = try (try cg.intCmp(amount_ty, .lt, rhs, limit)).toLocal(cg, Type.u32);
+    defer in_range.free(cg);
+
+    // Zero if it is too large.
+    if (amount_ty.bits <= 64) {
+        try cg.emitWValue(rhs);
+        if (amount_ty.bits > 32) try cg.addTag(.i32_wrap_i64);
+    } else _ = try cg.load(rhs, .u32, .{});
+    try cg.addImm32(0);
+    try cg.emitWValue(in_range);
+    try cg.addTag(.select);
+    var amount = try (@as(WValue, .stack)).toLocal(cg, Type.u32);
+    defer amount.free(cg);
+
+    const zero = try cg.intZeroValue(int_ty);
+    // The three results for `select`: the usual one, else the limit of the type, or zero for zero.
+    try cg.emitWValue(try cg.intShlSat(int_ty, lhs, amount));
+    if (int_ty.is_signed) {
+        try cg.emitWValue(try cg.intMinValue(int_ty));
+        try cg.emitWValue(try cg.intMaxValue(int_ty));
+        try cg.emitWValue(try cg.intCmp(int_ty, .lt, lhs, zero));
+        try cg.addTag(.select);
+    } else try cg.emitWValue(try cg.intMaxValue(int_ty));
+    try cg.emitWValue(zero);
+    try cg.emitWValue(try cg.intCmp(int_ty, .neq, lhs, zero));
+    try cg.addTag(.select);
+    try cg.emitWValue(in_range);
+    try cg.addTag(.select);
+    return .stack;
 }
 
 fn intShlSat(cg: *CodeGen, int_ty: IntType, lhs: WValue, rhs: WValue) InnerError!WValue {

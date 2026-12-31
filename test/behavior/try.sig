@@ -5,7 +5,6 @@ const expect = std.testing.expect;
 
 test "try on error union" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     try tryOnErrorUnionImpl();
     try comptime tryOnErrorUnionImpl();
@@ -124,7 +123,6 @@ test "'return try' through conditional" {
 
 test "try ptr propagation const" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
 
     const S = struct {
         fn foo0() !u32 {
@@ -154,7 +152,6 @@ test "try ptr propagation const" {
 
 test "try ptr propagation mutate" {
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest;
 
     const S = struct {
         fn foo0() !u32 {

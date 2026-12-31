@@ -27,7 +27,6 @@ test "super basic invocations" {
 }
 
 test "basic invocations" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     if (builtin.sig_backend == .stage2_c and builtin.os.tag == .windows) return error.SkipZigTest; // MSVC doesn't support tail call modifiers
@@ -64,8 +63,6 @@ test "basic invocations" {
 }
 
 test "tuple parameters" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
-
     const add = struct {
         fn add(a: i32, b: i32) i32 {
             return a + b;
@@ -96,7 +93,6 @@ test "tuple parameters" {
 
 test "result location of function call argument through runtime condition and struct init" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const E = enum { a, b };
     const S = struct {
@@ -116,7 +112,6 @@ test "result location of function call argument through runtime condition and st
 
 test "function call with 40 arguments" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
         fn doTheTest(thirty_nine: i32) !void {
@@ -419,7 +414,6 @@ test "method call as parameter type" {
 
 test "non-anytype generic parameters provide result type" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
         fn f(comptime T: type, y: T) !void {
@@ -447,7 +441,6 @@ test "non-anytype generic parameters provide result type" {
 
 test "argument to generic function has correct result type" {
     if (builtin.cpu.arch.isSpirv() and builtin.sig_backend == .stage2_llvm) return error.SkipZigTest;
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
 
     const S = struct {
         fn foo(_: anytype, e: enum { a, b }) bool {
@@ -485,7 +478,6 @@ test "call inline fn through pointer" {
 }
 
 test "call function in comptime field" {
-
     const S = struct {
         comptime capacity: fn () u64 = capacity_,
         fn capacity_() u64 {
@@ -496,7 +488,6 @@ test "call function in comptime field" {
 }
 
 test "call function pointer in comptime field" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const Auto = struct {
@@ -592,7 +583,6 @@ test "call with union with zero sized field is not memorized incorrectly" {
 }
 
 test "function call with cast to anyopaque pointer" {
-    if (builtin.sig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
 
     const Foo = struct {
