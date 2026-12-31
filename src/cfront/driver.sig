@@ -258,13 +258,19 @@ pub fn checkGeneral(job: *Job, text: []const u8) Error!void {
             };
             continue;
         }
-        if (line.len < 2 or line[1] == '.') continue;
+        // What the assembler's text has no name for.
+        const word = if (job.target.cpu.arch == .aarch64) cut(u8, line, "\t.inst ") else null;
+        if (line.len < 2 or (line[1] == '.' and word == null)) continue;
         const found = switch (job.target.cpu.arch) {
             .x86_64, .x86 => std.mem.find(u8, line, "%xmm") != null or std.mem.find(u8, line, "%ymm") != null or std.mem.find(u8, line, "%st") != null or starts(u8, line, "\tfld") or starts(u8, line, "\tfst"),
-            else => vectorRegister(line),
+            else => if (word) |w| vectorWord(std.fmt.parseInt(u32, std.mem.trim(u8, w, " "), 0) catch 0) else vectorRegister(line),
         };
         if (found) return job.fail("'{s}' needs a float or vector register, and the options allow only general ones: {s}", .{ name, std.mem.trim(u8, line, "\t ") });
     }
+}
+/// Of ARM64: arithmetic of floats and vectors, and loads and stores of their registers.
+fn vectorWord(w: u32) bool {
+    return (w >> 25) & 7 == 7 or ((w >> 25) & 5 == 4 and (w >> 26) & 1 == 1);
 }
 fn vectorRegister(line: []const u8) bool {
     // The names of branch targets are not registers.
