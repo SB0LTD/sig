@@ -1674,9 +1674,7 @@ fn buildOutputType(
                         mod_opts.stack_protector = Compilation.default_stack_protector_buffer_size;
                     } else if (mem.eql(u8, arg, "-fno-stack-protector")) {
                         mod_opts.stack_protector = 0;
-                    } else if (mem.eql(u8, arg, "-fcf-protection") or mem.eql(u8, arg, "-fno-cf-protection") or
-                        mem.startsWith(u8, arg, "-fcf-protection=") or mem.startsWith(u8, arg, "-mbranch-protection="))
-                    {
+                    } else if (Module.protectsBranches(arg)) {
                         mod_opts.protect_branches = arg;
                     } else if (mem.eql(u8, arg, "-mred-zone")) {
                         mod_opts.red_zone = true;
@@ -2173,6 +2171,11 @@ fn buildOutputType(
                             .search_strategy = lib_search_strategy,
                             .allow_so_scripts = allow_so_scripts,
                         })) continue;
+                        // The libraries and the linker have to know it too.
+                        if (Module.protectsBranches(it.other_args[0])) {
+                            mod_opts.protect_branches = it.other_args[0];
+                            continue;
+                        }
                         try cc_argv.appendSlice(arena, it.other_args);
                     },
                     .positional => switch (file_ext orelse Compilation.classifyFileExt(mem.sliceTo(it.only_arg, 0))) {

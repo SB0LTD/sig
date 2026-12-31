@@ -451,6 +451,12 @@ pub fn create(arena: Allocator, options: CreateOptions) !*Module {
     return mod;
 }
 
+/// Whether `arg` is an option for `protect_branches`.
+pub fn protectsBranches(arg: []const u8) bool {
+    for ([_][]const u8{ "-fcf-protection=", "-mbranch-protection=" }) |x| if (std.mem.startsWith(u8, arg, x)) return true;
+    return std.mem.eql(u8, arg, "-fcf-protection") or std.mem.eql(u8, arg, "-fno-cf-protection");
+}
+
 /// What the code generators have to do for `protect_branches`. An option that is not for this target
 /// asks for nothing: `whyNoBranches` has refused it.
 pub fn branches(mod: *const Module) Branches {
@@ -458,6 +464,12 @@ pub fn branches(mod: *const Module) Branches {
     if (mod.protect_branches.len == 0) return b;
     _ = b.read(&mod.resolved_target.result, mod.protect_branches) catch return .{};
     return b;
+}
+
+/// The same option for a library that is built for this program: a program is protected only if all
+/// of it is. The libraries are Sig code too, which has it only in ELF files.
+pub fn branchesOfLibraries(mod: *const Module) []const u8 {
+    return if (mod.resolved_target.result.ofmt == .elf) mod.protect_branches else "";
 }
 
 /// Why the branches of this module cannot be protected as wanted; null: they can.
