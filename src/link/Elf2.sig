@@ -20469,10 +20469,33 @@ fn setInputSectionSizes(elf: *Elf) void {
             end_mark = 4;
             last_ni = last_ni.prev(&elf.mf).unwrap() orelse continue;
         }
-        if (elf.getNode(last_ni) != .input_section) continue;
+        if (elf.getNode(last_ni) != .input_section) {
+            // What Sig code has in a section of its own: `linksection`, `-ffunction-sections`.
+            const end = elf.usedEnd(section_ni);
+            if (end != 0) shndx.setSize(elf, end);
+            continue;
+        }
         const offset, const size = last_ni.location(&elf.mf).resolve(&elf.mf);
         shndx.setSize(elf, offset + size + end_mark);
     }
+}
+
+/// Where the last function, variable or part of an input ends in `parent_ni`. Behind them the nodes
+/// have room to grow.
+fn usedEnd(elf: *Elf, parent_ni: MappedFile.Node.Index) u64 {
+    var end: u64 = 0;
+    var it = parent_ni.first(&elf.mf);
+    while (it.unwrap()) |ni| : (it = ni.next(&elf.mf)) {
+        const offset, const size = ni.location(&elf.mf).resolve(&elf.mf);
+        const used = switch (elf.getNode(ni)) {
+            .compile_unit_range => elf.usedEnd(ni),
+            inline .nav, .uav, .lazy_code, .lazy_const_data => |mi| mi.zav(elf).symbol().id().size(elf),
+            .input_section => size,
+            else => 0,
+        };
+        if (used != 0) end = @max(end, offset + used);
+    }
+    return end;
 }
 
 /// The bytes between functions, or nothing to keep zeroes there. They are never executed, unless
