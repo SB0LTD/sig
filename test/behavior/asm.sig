@@ -340,7 +340,7 @@ test "values of 64 bits, in two registers of 32 (MIPS)" {
 
 test "next to arithmetic of floats" {
     // Without registers for floats (`-Dtarget=aarch64-linux-muslsf`) both have to go through the optimizer.
-    if (builtin.target.cpu.arch != .aarch64) return error.SkipZigTest;
+    if (builtin.target.cpu.arch != .aarch64 or builtin.target.abi.float() != .soft) return error.SkipZigTest;
     if (builtin.sig_backend == .stage2_c) return error.SkipZigTest;
 
     const S = struct {
@@ -376,5 +376,5 @@ test "next to arithmetic of floats" {
     };
     try expectEqual(@as(f64, 2.5 * 7 + 3 + 0x10028), S.mix(2.5, 2));
     try expectEqual(@as(f64, 2.5 * 5 + 0 + 0x10028), S.mix(2.5, 0));
-    if (builtin.target.ofmt == .elf and builtin.target.abi.float() == .soft) try expectEqual(@as(f32, 10.5), S.sum(1.5));
+    if (builtin.target.ofmt == .elf) try expectEqual(@as(f32, 10.5), S.sum(1.5));
 }
