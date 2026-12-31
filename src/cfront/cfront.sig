@@ -3039,6 +3039,37 @@ test "C: thread-local variables where a function finds them" {
     }
 }
 
+test "C: typedefs with a smaller alignment are read in parts where the processor wants that" {
+    const source =
+        \\typedef unsigned u32u __attribute__((aligned(1)));
+        \\typedef unsigned u32h __attribute__((aligned(2)));
+        \\unsigned get(const void *p) { return *(const u32u *)p; }
+        \\void put(u32u *p, unsigned v) { *p = v; }
+        \\unsigned half(const u32h *p) { return p[1]; }
+        \\
+    ;
+    // An access of one byte, of two, and what must not be there.
+    inline for (.{
+        .{ "riscv64-linux-musl", "", "lbu", "lhu", "lw" },
+        .{ "mips-linux-musl", "", "lbu", "lhu", "lw" },
+        .{ "sparc64-linux-gnu", "", "ldub", "lduh", "lduw" },
+        .{ "arm-linux-gnueabihf", "-mno-unaligned-access", "ldrb", "ldrh", "ldr" },
+        .{ "aarch64-linux-gnu", "-mstrict-align", "ldrb", "ldrh", "ldr" },
+    }) |t| {
+        for ([_][]const u8{ "-O0", "-O2" }) |level| {
+            var c: Case = try .init(t[0]);
+            defer c.deinit();
+            const text = try testCompile(&c, source, .c, if (t[1].len == 0) &.{ level, "-S" } else &.{ level, "-S", t[1] });
+            errdefer std.debug.print("{s} {s}:\n{s}\n", .{ t[0], level, text });
+            for ([_][]const u8{ t[2], t[3] }) |x| try testing.expect(std.mem.find(u8, text, x) != null);
+            // Without the optimizer there are variables in the frame.
+            if (level[2] == '0') continue;
+            var lines = std.mem.tokenizeAny(u8, text, " \t\n");
+            while (lines.next()) |word| try testing.expect(!std.mem.eql(u8, word, t[4]));
+        }
+    }
+}
+
 test "MIPS and PowerPC: where the table of addresses comes from" {
     inline for (.{
         .{ "mips-linux-musl", "%hi(_gp_disp+" },
