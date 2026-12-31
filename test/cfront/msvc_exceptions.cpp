@@ -1,7 +1,7 @@
 // Exceptions of C++ for Visual C++, to be run on Windows with its libraries installed:
 //
-//     sig c++ -target x86_64-windows-msvc test/cfront/msvc_exceptions.cpp -o e.exe && e.exe
-//     (the same with -O2, and with aarch64-windows-msvc)
+//     sig c++ -nostdlib++ -target x86_64-windows-msvc test/cfront/msvc_exceptions.cpp -o e.exe && e.exe
+//     (the same with -O2, and with aarch64-windows-msvc; -nostdlib++: with the library of Visual C++, not the bundled libc++)
 //
 // It prints "ok" and returns 0; otherwise the number of the first check that failed.
 #include <exception>
