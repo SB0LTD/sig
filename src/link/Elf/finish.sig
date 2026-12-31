@@ -314,7 +314,7 @@ fn compressSection(elf_file: *Elf, shdr: elf.Elf64.Shdr) !?[]u8 {
     return bytes;
 }
 
-fn compress(
+pub fn compress(
     gpa: Allocator,
     io: std.Io,
     contents: []const u8,

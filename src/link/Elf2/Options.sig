@@ -59,11 +59,27 @@ fn check(
 ) error{AlreadyReported}!void {
     const diags = &comp.link_diags;
     if (options.linker_script != null) return diags.fail("this linker does not support linker scripts{s}", .{hint(comp)});
-    if (options.nmagic) return diags.fail("this linker does not support --nmagic{s}", .{hint(comp)});
-    if (options.print_map) return diags.fail("this linker does not support --print-map{s}", .{hint(comp)});
-    if (options.emit_relocs and kind != .REL) return diags.fail("this linker does not support --emit-relocs{s}", .{hint(comp)});
-    if (options.compress_debug_sections != .none and kind != .REL)
-        return diags.fail("this linker does not support --compress-debug-sections={t}{s}", .{ options.compress_debug_sections, hint(comp) });
+    const finished_only: ?[]const u8 = if (options.nmagic)
+        "--nmagic"
+    else if (options.print_map)
+        "--print-map"
+    else if (options.emit_relocs)
+        "--emit-relocs"
+    else if (options.compress_debug_sections != .none)
+        "--compress-debug-sections"
+    else
+        null;
+    if (finished_only) |name| {
+        if (comp.config.incremental)
+            return diags.fail("{s} is for a finished file, not for one that is updated incrementally", .{name});
+        // The files for these are made in another way.
+        if (kind != .REL and (comp.getTarget().cpu.arch.isBpf() or comp.getTarget().cpu.arch == .avr))
+            return diags.fail("{s} is not supported for {t}", .{ name, comp.getTarget().cpu.arch });
+    }
+    if (options.emit_relocs and kind != .REL and comp.getTarget().cpu.arch == .mips64el)
+        return diags.fail("--emit-relocs is not supported for {t}", .{comp.getTarget().cpu.arch});
+    if (options.nmagic and comp.config.link_mode == .dynamic and kind != .REL)
+        return diags.fail("--nmagic is for static programs: a loader needs whole pages", .{});
     if (options.build_id != .none and kind != .REL and comp.config.incremental)
         return diags.fail("--build-id is for a finished file, not for one that is updated incrementally", .{});
     if (options.z_max_page_size) |size| {

@@ -11,6 +11,7 @@ const Archives = @import("Elf2/Archives.sig");
 const Libraries = @import("Elf2/Libraries.sig");
 const gnu_hash = @import("Elf2/gnu_hash.sig");
 const Options = @import("Elf2/Options.sig");
+const rewrite = @import("Elf2/rewrite.sig");
 const unwind = @import("Elf2/unwind.sig");
 const finish = @import("Elf/finish.sig");
 const segments = @import("Elf/segments.sig");
@@ -207,6 +208,12 @@ input_sections: std.ArrayList(Input.Section),
 input_section_pending_index: u32,
 /// The names of `input_sections`, with a zero after each.
 input_section_names: std.ArrayList(u8),
+/// For `--emit-relocs`: how the inputs call the types of `relocs`, or `Reloc.no_raw_type`.
+raw_reloc_types: std.ArrayList(u32),
+/// For `--emit-relocs`: the numbers of the symbols that sections have for it.
+section_symbols: std.array_hash_map.Auto(Section.Index, Symbol.Id),
+/// What `removeSymbols` made of the numbers in `.symtab`, if it did anything.
+symbol_numbers: []u32,
 /// The symbols that nothing needs any more, see `removeUnused`.
 removed_globals: std.ArrayList(Symbol.Global.Index),
 merge_sections: std.array_hash_map.Custom(Section.Merge.Key, Section.Merge, void, true),
@@ -663,9 +670,11 @@ const Input = struct {
         flags: bitpack struct(u8) {
             /// Part of the program even if nothing refers to it.
             keep: bool,
+            /// `SHT.NOBITS`: the file with the input has no contents for it.
+            zero: bool = false,
             /// It is in the program no more, see `removeUnused`.
             removed: bool = false,
-            _: u6 = 0,
+            _: u5 = 0,
         },
         /// Of the code before relocations change it, if identical functions are to share it.
         hash: [2]u64 = @splat(0),
@@ -695,6 +704,7 @@ const Input = struct {
         }
 
         fn flush(section: *Input.Section, elf: *Elf) Error!void {
+            if (section.flags.zero) @memset(section.node.slice(&elf.mf)[0..@intCast(section.size)], 0);
             if (section.file_location.size == 0) return;
 
             const comp = elf.base.comp;
@@ -2387,6 +2397,8 @@ const Reloc = struct {
     /// relocation entry. The entry will be removed if we discover a definition which allows us to
     /// statically resolve the relocation.
     rela_index: Section.RelaIndex.Optional,
+
+    const no_raw_type = std.math.maxInt(u32);
 
     const Target = union(enum(u2)) {
         symbol: Symbol.Id,
@@ -7164,6 +7176,9 @@ fn create(
         .input_pending_index = 0,
         .input_sections = .empty,
         .input_section_names = .empty,
+        .raw_reloc_types = .empty,
+        .section_symbols = .empty,
+        .symbol_numbers = &.{},
         .removed_globals = .empty,
         .input_section_pending_index = 0,
         .merge_sections = .empty,
@@ -7264,6 +7279,9 @@ pub fn deinit(elf: *Elf) void {
     elf.inputs.deinit(gpa);
     elf.input_sections.deinit(gpa);
     elf.input_section_names.deinit(gpa);
+    elf.raw_reloc_types.deinit(gpa);
+    elf.section_symbols.deinit(gpa);
+    gpa.free(elf.symbol_numbers);
     elf.removed_globals.deinit(gpa);
     for (elf.merge_sections.values()) |*merge_section| merge_section.deinit(gpa);
     elf.merge_sections.deinit(gpa);
@@ -7430,7 +7448,7 @@ fn initHeaders(
     };
 
     const is_netbsd = comp.getTarget().os.tag == .netbsd;
-    if (is_netbsd) elf.options.z_relro = false;
+    if (is_netbsd or elf.options.nmagic) elf.options.z_relro = false;
     const extra_phnum: u32 = if (!emit_got_plt) 0 else note_phnum +
         @as(u32, if (comp.getTarget().os.tag == .openbsd) openbsd_phdrs.len + 1 else 0);
     const phndx: struct {
@@ -9501,6 +9519,8 @@ fn targetPtrSize(elf: *const Elf) u8 {
 /// Usually this returns the maximum page size supported on the
 /// target to maximize compatibility but there can be exceptions.
 fn targetPageAlign(elf: *const Elf) Alignment {
+    // `--nmagic`: nobody maps the segments, so they follow each other.
+    if (elf.options.nmagic) return .@"1";
     return .fromByteUnits(elf.options.z_max_page_size orelse defaultPageSize(elf.ehdrMachine()));
 }
 fn defaultPageSize(machine: EhdrMachine) u64 {
@@ -9942,6 +9962,13 @@ fn navType(elf: *const Elf, nav_resolved: InternPool.Nav.Resolved) std.elf.STT {
         .FUNC
     else
         .OBJECT;
+}
+fn isBssName(name: []const u8) bool {
+    for ([_][]const u8{ ".bss", ".tbss" }) |start| {
+        const rest = std.mem.cutPrefix(u8, name, start) orelse continue;
+        if (rest.len == 0 or rest[0] == '.') return true;
+    }
+    return false;
 }
 fn mapInputSection(elf: *Elf, opts: struct {
     name: []const u8,
@@ -10897,6 +10924,11 @@ fn loadObject(
                     defer section_trace.end();
                     section_trace.addText(name);
 
+                    // Only `.bss` and `.tbss` take no space in the file: others can be anywhere, for
+                    // example between constants (`.openbsd.mutable`).
+                    const is_zero = section.shdr.type == .NOBITS and elf.ehdrType() != .REL and !isBssName(name);
+                    if (is_zero) section.shdr.type = .PROGBITS;
+
                     const shndx = elf.mapInputSection(.{
                         .name = name,
                         .flags = section.shdr.flags.shf,
@@ -10985,7 +11017,7 @@ fn loadObject(
                                     .compression = .none,
                                     .addralign = section.shdr.addralign,
                                     .offset = section.shdr.offset,
-                                    .input_size = section.shdr.size,
+                                    .input_size = if (is_zero) 0 else section.shdr.size,
                                     .output_size = section.shdr.size,
                                 },
                                 true => opts: {
@@ -11150,7 +11182,10 @@ fn loadObject(
                                 .first_target_reloc = .none,
                                 .first_reloc = .none,
                                 .name = try elf.addInputSectionName(name),
-                                .flags = .{ .keep = Input.Section.isKept(name, section.shdr.flags.shf) },
+                                .flags = .{
+                                    .keep = Input.Section.isKept(name, section.shdr.flags.shf),
+                                    .zero = is_zero,
+                                },
                             };
                             elf.input_prog_node.increaseEstimatedTotalItems(1);
                             switch (section_node_tag) {
@@ -13484,6 +13519,28 @@ fn addRelocAssumeCapacity(
             });
             ri.ptr(elf).apply(elf);
         },
+        .DYN, .EXEC => {
+            const start = elf.relocs.items.len;
+            try elf.addImageReloc(node, offset, target, addend, @"type");
+            if (elf.options.emit_relocs and elf.relocs.items.len > start) {
+                const gpa = elf.base.comp.gpa;
+                // Those before did not come this way.
+                try elf.raw_reloc_types.appendNTimes(gpa, Reloc.no_raw_type, start - elf.raw_reloc_types.items.len);
+                try elf.raw_reloc_types.append(gpa, @"type".unwrap(elf));
+            }
+        },
+    }
+}
+fn addImageReloc(
+    elf: *Elf,
+    node: MappedFile.Node.Index,
+    offset: u64,
+    target: Reloc.Target,
+    addend: i64,
+    @"type": MachineRelocType,
+) (Error || error{ UnknownRelocation, NonStaticRelocation, UnimplementedRelocation })!void {
+    switch (elf.ehdrType()) {
+        .REL => unreachable,
         .DYN, .EXEC => switch (elf.ehdrMachine()) {
             .AARCH64 => switch (@"type".AARCH64) {
                 .NONE => {},
@@ -15871,6 +15928,7 @@ fn removeSymbols(elf: *Elf) Error!void {
         const index = gsi.ptr(elf).symtab_index;
         if (!gsi.defined(elf) and index.ptr(elf).first_target_reloc == .none) gone.set(@backingInt(index));
     }
+    elf.symbol_numbers = try gpa.alloc(u32, count);
     const indexes: ?[]u32 = switch (elf.shndx.symtab_shndx) {
         .UNDEF => null,
         else => |shndx| @as([]u32, @ptrCast(@alignCast(shndx.node(elf).slice(&elf.mf)[0 .. count * @sizeOf(u32)]))),
@@ -15884,7 +15942,8 @@ fn removeSymbols(elf: *Elf) Error!void {
             const old_first_global = elf.targetLoad(&shdr.info);
             var first_global: u32 = 0;
             var kept: u32 = 0;
-            for (0..count) |i| {
+            for (elf.symbol_numbers, 0..) |*number, i| {
+                number.* = if (gone.isSet(i)) 0 else kept;
                 if (gone.isSet(i)) continue;
                 symbols[kept] = symbols[i];
                 if (indexes) |x| x[kept] = x[i];
@@ -15899,6 +15958,195 @@ fn removeSymbols(elf: *Elf) Error!void {
     if (indexes) |_| switch (elf.shdrPtr(elf.shndx.symtab_shndx)) {
         inline else => |shdr| elf.targetStore(&shdr.size, @intCast((count - gone.count()) * @sizeOf(u32))),
     };
+}
+
+/// `--emit-relocs`: symbols for the sections that relocations name.
+fn addSectionSymbols(elf: *Elf) Error!void {
+    const gpa = elf.base.comp.gpa;
+    for (0..@min(elf.relocs.items.len, elf.raw_reloc_types.items.len)) |i| {
+        const reloc = &elf.relocs.items[i];
+        if (reloc.bits.deleted or elf.raw_reloc_types.items[i] == Reloc.no_raw_type) continue;
+        const shndx = switch (reloc.target()) {
+            .symbol => continue,
+            .section => |shndx| shndx,
+            .node => |ni| elf.getNodeShndx(ni),
+        };
+        const gop = try elf.section_symbols.getOrPut(gpa, shndx);
+        if (gop.found_existing) continue;
+        errdefer _ = elf.section_symbols.pop();
+        const symbol = try elf.addLocalSymbol(.{
+            .node = shndx.ptr(elf).node,
+            .name = "",
+            .value = shndx.vaddr(elf),
+            .size = 0,
+            .type = .SECTION,
+            .shndx = shndx,
+        });
+        gop.value_ptr.* = symbol.id();
+    }
+}
+/// What `rewrite` adds to the file for `--emit-relocs`: one section for each one with relocations.
+fn emittedRelocs(elf: *Elf, arena: std.mem.Allocator) Error![]const rewrite.Extra {
+    var lists: std.array_hash_map.Auto(Section.Index, std.ArrayList(u32)) = .empty;
+    for (0..@min(elf.relocs.items.len, elf.raw_reloc_types.items.len)) |i| {
+        const reloc = &elf.relocs.items[i];
+        if (reloc.bits.deleted or elf.raw_reloc_types.items[i] == Reloc.no_raw_type) continue;
+        const gop = try lists.getOrPutValue(arena, elf.getNodeShndx(reloc.node), .empty);
+        try gop.value_ptr.append(arena, @intCast(i));
+    }
+    const extra = try arena.alloc(rewrite.Extra, lists.count());
+    for (extra, lists.keys(), lists.values()) |*result, shndx, *list| {
+        const Order = struct {
+            fn address(ctx: *const Elf, i: u32) u64 {
+                const reloc = &ctx.relocs.items[i];
+                return ctx.getNodeVAddr(reloc.node) +% reloc.offset;
+            }
+            fn lessThan(ctx: *const Elf, a: u32, b: u32) bool {
+                return address(ctx, a) < address(ctx, b);
+            }
+        };
+        std.mem.sort(u32, list.items, @as(*const Elf, elf), Order.lessThan);
+        var contents: Io.Writer.Allocating = .init(arena);
+        const alignment: u64, const entsize: u64 = switch (elf.shdrPtr(shndx)) {
+            inline else => |_, class| entries: {
+                const ElfN = class.ElfN();
+                for (list.items) |i| {
+                    const reloc = &elf.relocs.items[i];
+                    const symbol: Symbol.Id, const distance: u64 = switch (reloc.target()) {
+                        .symbol => |id| .{ id, 0 },
+                        .section => |to| .{ elf.section_symbols.get(to) orelse Symbol.Id.null, 0 },
+                        .node => |ni| .{
+                            elf.section_symbols.get(elf.getNodeShndx(ni)) orelse Symbol.Id.null,
+                            elf.getNodeVAddr(ni) -% elf.getNodeShndx(ni).vaddr(elf),
+                        },
+                    };
+                    const old_number = @backingInt(symbol.index(elf));
+                    const number = if (elf.symbol_numbers.len == 0) old_number else elf.symbol_numbers[old_number];
+                    const addend = reloc.addend.unsigned +% distance;
+                    contents.writer.writeStruct(@as(ElfN.Rela, .{
+                        .offset = @intCast(Order.address(elf, i)),
+                        .info = .{ .sym = @intCast(number), .type = @intCast(elf.raw_reloc_types.items[i]) },
+                        .addend = @truncate(@as(i64, @bitCast(addend))),
+                    }), elf.targetEndian()) catch return error.OutOfMemory;
+                }
+                break :entries .{ @alignOf(ElfN.Rela), @sizeOf(ElfN.Rela) };
+            },
+        };
+        result.* = .{
+            .name = try arena.print(".rela{s}", .{shndx.name(elf).slice(elf)}),
+            .header = .{
+                .name = 0,
+                .type = .RELA,
+                .flags = .{ .shf = .{ .INFO_LINK = true } },
+                .addr = 0,
+                .offset = 0,
+                .size = 0,
+                .link = Section.Index.symtab.toSectionIndex().?,
+                .info = shndx.toSectionIndex().?,
+                .addralign = alignment,
+                .entsize = entsize,
+            },
+            .contents = contents.written(),
+        };
+    }
+    return extra;
+}
+/// `--compress-debug-sections` and `--emit-relocs`, after everything else is in the file.
+fn rewriteFile(elf: *Elf) Error!void {
+    const comp = elf.base.comp;
+    const gpa = comp.gpa;
+    const diags = &comp.link_diags;
+    const emits = elf.options.emit_relocs and elf.ehdrType() != .REL;
+    if (!emits and elf.options.compress_debug_sections == .none) return;
+    // The members of a library are not files of their own.
+    if (elf.archive != null) return diags.fail("--compress-debug-sections is not for static libraries", .{});
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    if (elf.options.enable_link_snapshots) return diags.fail("--compress-debug-sections, --emit-relocs: not together with snapshots of the link", .{});
+    const old = elf.mf.memory_map.memory;
+    const new = rewrite.run(gpa, comp.io, old, .{
+        .compress = switch (elf.options.compress_debug_sections) {
+            .none => null,
+            .zlib => .ZLIB,
+            .zstd => .ZSTD,
+        },
+        .extra = if (emits) try elf.emittedRelocs(arena_state.allocator()) else &.{},
+    }) catch |err| switch (err) {
+        error.InvalidFile => return diags.fail("--compress-debug-sections, --emit-relocs: the file has another layout than expected", .{}),
+        else => |e| return e,
+    };
+    defer gpa.free(new);
+    elf.mf.unmap();
+    const file = elf.base.file.?;
+    file.writePositionalAll(comp.io, new, 0) catch |err| return diags.fail("failed to write output file: {t}", .{err});
+    file.setLength(comp.io, new.len) catch |err| return diags.fail("failed to write output file: {t}", .{err});
+}
+
+/// `--print-map`: addresses, sizes and alignments of sections, of what is in them and of its symbols.
+fn printMap(elf: *Elf) Error!void {
+    if (!elf.options.print_map) return;
+    var buffer: [4096]u8 = undefined;
+    var stdout_writer = Io.File.stdout().writer(elf.base.comp.io, &buffer);
+    elf.writeMap(&stdout_writer.interface) catch
+        return elf.base.comp.link_diags.fail("--print-map: cannot write to the standard output", .{});
+}
+fn writeMap(elf: *const Elf, w: *Io.Writer) Io.Writer.Error!void {
+    try w.writeAll("             VMA     Size Align Out     In      Symbol\n");
+    for (1..1 + elf.shdrs.items.len) |i| {
+        const shndx: Section.Index = @fromBackingInt(@intCast(i));
+        if (shndx.size(elf) == 0) continue;
+        const alignment: u64 = switch (elf.shdrPtr(shndx)) {
+            inline else => |shdr| elf.targetLoad(&shdr.addralign),
+        };
+        try mapLine(w, shndx.vaddr(elf), shndx.size(elf), alignment);
+        try w.print("{s}\n", .{shndx.name(elf).slice(elf)});
+        const section_ni = shndx.ptr(elf).node.unwrap() orelse {
+            try elf.writeMapSymbols(w, shndx.ptr(elf).first_symbol);
+            continue;
+        };
+        try elf.writeMapNodes(w, section_ni);
+    }
+    try w.flush();
+}
+fn writeMapNodes(elf: *const Elf, w: *Io.Writer, parent_ni: MappedFile.Node.Index) Io.Writer.Error!void {
+    var node_it = parent_ni.first(&elf.mf);
+    while (node_it.unwrap()) |ni| : (node_it = ni.next(&elf.mf)) switch (elf.getNode(ni)) {
+        .input_section => |isi| {
+            const section = isi.ptr(elf);
+            if (section.size == 0) continue;
+            const input = section.input.ptr(elf);
+            try mapLine(w, section.vaddr, section.size, ni.alignment(&elf.mf).toByteUnits());
+            try w.print("        {f}{f}:({s})\n", .{ input.path, fmtMemberString(input.member), section.sectionName(elf) });
+            try elf.writeMapSymbols(w, section.first_symbol);
+        },
+        .compile_unit_range => try elf.writeMapNodes(w, ni),
+        inline .nav, .uav, .lazy_code, .lazy_const_data => |mi| {
+            const id = mi.zav(elf).symbol().id();
+            try mapLine(w, elf.getNodeVAddr(ni), id.size(elf), ni.alignment(&elf.mf).toByteUnits());
+            try w.print("                {s}\n", .{elf.symbolName(id)});
+        },
+        else => {},
+    };
+}
+fn writeMapSymbols(elf: *const Elf, w: *Io.Writer, first: Symbol.Id) Io.Writer.Error!void {
+    var id = first;
+    while (id != Symbol.Id.null) : (id = id.index(elf).ptr(elf).next_sibling) {
+        switch (id.index(elf).type(elf)) {
+            .SECTION, .FILE => continue,
+            else => {},
+        }
+        try mapLine(w, id.value(elf), id.size(elf), 1);
+        try w.print("                {s}\n", .{elf.symbolName(id)});
+    }
+}
+fn symbolName(elf: *const Elf, id: Symbol.Id) []const u8 {
+    const name: Section.Merge.Entry.Ref(.strtab) = @fromBackingInt(switch (elf.symPtr(id.index(elf))) {
+        inline else => |sym| elf.targetLoad(&sym.name),
+    });
+    return name.slice(elf);
+}
+fn mapLine(w: *Io.Writer, address: u64, size: u64, alignment: u64) Io.Writer.Error!void {
+    try w.print("{x:>16} {x:>8} {d:>5} ", .{ address, size, alignment });
 }
 
 /// Static libraries can have what only a shared library needs. Afterwards nothing may be missing,
@@ -15987,6 +16235,7 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
             try elf.checkLibraries();
             try elf.defineLinkerSymbols();
             try elf.removeUnused();
+            if (elf.options.emit_relocs) try elf.addSectionSymbols();
         }
     }
     if ((comp.config.output_mode == .Exe or (elf.ehdrType() == .DYN and elf.options.z_defs)) and elf.unknown_globals.count() > 0 and !bpf_image and !avr_image) {
@@ -16096,8 +16345,10 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
         };
     };
 
+    try elf.printMap();
     try elf.removeSymbols();
     try elf.mf.flush();
+    if (!bpf_solana and !avr_image) try elf.rewriteFile();
 
     if (build_id_offset) |offset| finish.writeBuildIdAt(&elf.base, offset) catch |err| switch (err) {
         error.AlreadyReported, error.OutOfMemory, error.Canceled => |e| return e,
