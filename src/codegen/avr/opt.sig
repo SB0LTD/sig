@@ -586,7 +586,7 @@ fn dataOf(sym: front.Sym) ?Mir.Target {
         .uav => |x| .{ .uav = x },
         .lazy => |x| .{ .lazy = .{ .kind = .const_data, .ty = x } },
         .lazy_code => |x| .{ .lazy = .{ .kind = .code, .ty = x } },
-        .tls, .name, .breakpoint, .assembly, .cas16, .count, .guard, .pause, .prefetch => null,
+        .tls, .name, .breakpoint, .assembly, .cas16, .count, .guard, .pause, .prefetch, .vector => null,
     };
 }
 /// Its address counts words.
@@ -666,7 +666,7 @@ fn finish(cx: *const front.Ctx, own_nav: InternPool.Nav.Index, func: *const ir.F
             },
             .count => return no("counters for the fuzzer"),
             .guard => return no("a stack protector"),
-            .uav, .lazy, .tls, .cas16, .pause, .prefetch => return no("call of data"),
+            .uav, .lazy, .tls, .cas16, .pause, .prefetch, .vector => return no("call of data"),
         }
     }
 

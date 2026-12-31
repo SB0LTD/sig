@@ -8,6 +8,7 @@ const std = @import("std");
 const shell = @import("../shell.sig");
 const opt = @import("sig_opt");
 const front = @import("../opt.sig");
+const vector_calls = @import("../vector_calls.sig");
 const general_only = @import("../general_only.sig");
 const debug_lines = @import("../debug_lines.sig");
 const debug_vars = @import("../debug_vars.sig");
@@ -274,7 +275,21 @@ pub fn convention(b: *front.Build, info: InternPool.Key.FuncType, more: []const 
             if (wide and !wideArgs(b.cg.target)) return no("variable argument of 16 bytes");
         }
         if (kind == .vector) {
-            const t = b.one(ty) catch return no("vector in a C call");
+            const t = b.one(ty) catch .void;
+            // Windows passes the address of a fourth one.
+            if (t == .void or (size == 16 and nv == 3 and !info.is_var_args)) {
+                if (r.more) return no("a vector of this size in a function with regparm");
+                var s = vector_calls.start(b, cAbi(b.cg.target, info.cc), info.is_var_args);
+                s.gp = @intCast(ni);
+                s.sse = nv;
+                s.vectors = nv;
+                s.stack = at;
+                out.args[k] = try vector_calls.argument(b, ty, &s, k < named.len);
+                ni = s.gp;
+                nv = s.sse;
+                at = s.stack;
+                continue;
+            }
             if (nv < 3 and !info.is_var_args) {
                 try ps.add(Loc.sse(nv), 0, t);
                 nv += 1;
@@ -313,6 +328,15 @@ fn scalar(b: *front.Build, ty: Type) bool {
     };
 }
 
+fn cAbi(target: *const std.Target, cc: Cc) vector_calls.cabi.Abi {
+    return cfront.abiOf(target).with(switch (cc) {
+        .x86_fastcall => .fastcall,
+        .x86_thiscall, .x86_thiscall_mingw => .thiscall,
+        .x86_stdcall => .stdcall,
+        else => .cdecl,
+    });
+}
+
 /// Where a C function gives back its result; null: in memory whose address the caller passes.
 fn cBack(b: *front.Build, r: *const Rules, ty: Type) Error!?front.Conv.Ret {
     const zcu = b.cg.pt.zcu;
@@ -336,7 +360,7 @@ fn cBack(b: *front.Build, r: *const Rules, ty: Type) Error!?front.Conv.Ret {
             else => return null,
         },
         .vector => {
-            const t = b.one(ty) catch return no("vector as the result of a C function");
+            const t = b.one(ty) catch return if (try vector_calls.result(b, ty, cfront.abiOf(target))) |x| .{ .value = x } else null;
             try p.pieces.add(xmm0, 0, t);
         },
         else => if (scalar(b, ty)) {
@@ -778,7 +802,7 @@ fn finish(cx: *const front.Ctx, func: *const ir.Func, owner: InternPool.Nav.Inde
             .name => |name| x.target = if (name[0] == '@') .{ .raw = try gpa.dupe(u8, name) } else .{ .name = try gpa.dupe(u8, name) },
             .lazy => |ty| x.target = .{ .lazy = .{ .kind = .const_data, .ty = ty } },
             .lazy_code => |ty| x.target = .{ .lazy = .{ .kind = .code, .ty = ty } },
-            .breakpoint, .assembly, .cas16, .count, .guard, .pause, .prefetch => return no("address of an instruction"),
+            .breakpoint, .assembly, .cas16, .count, .guard, .pause, .prefetch, .vector => return no("address of an instruction"),
         } else switch (s.more.items[r.sym - s.syms.len]) {
             .raw => |name| x.target = .{ .raw = try gpa.dupe(u8, name) },
             .own => |o| {

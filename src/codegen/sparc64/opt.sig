@@ -7,6 +7,7 @@ const std = @import("std");
 const elf = std.elf;
 const opt = @import("sig_opt");
 const front = @import("../opt.sig");
+const vector_calls = @import("../vector_calls.sig");
 const debug_lines = @import("../debug_lines.sig");
 const debug_vars = @import("../debug_vars.sig");
 const assembler = @import("../assembler.sig");
@@ -212,8 +213,10 @@ pub const Abi = struct {
         // The number of the next place.
         var at: u32 = 0;
         if (some) {
-            if (ret.zigTypeTag(zcu) == .vector) return no("a vector in a function of the C convention");
-            if (b.tySize(ret) > 32) {
+            const back = if (vector_calls.isVector(b, ret)) try vector_calls.result(b, ret, .sparcv9) else null;
+            if (back) |r| {
+                out.ret = .{ .value = r };
+            } else if (vector_calls.isVector(b, ret) or b.tySize(ret) > 32) {
                 // The address comes back as well.
                 out.ret = .{ .memory = .{ .in = place(0), .out = place(0) } };
                 at = 1;
@@ -248,9 +251,11 @@ pub const Abi = struct {
         const ret: Type = .fromInterned(info.return_type);
         const types = info.param_types.get(&zcu.intern_pool);
         if (!ret.isNoReturn(zcu) and ret.hasRuntimeBits(zcu)) {
-            if (ret.zigTypeTag(zcu) == .vector) return no("a vector in a function of the C convention");
             const size = b.tySize(ret);
-            if (isAggregate(b, ret) or size > 8) {
+            const back = if (vector_calls.isVector(b, ret)) try vector_calls.result(b, ret, .sparcv8) else null;
+            if (back) |v| {
+                out.ret = .{ .value = v };
+            } else if (vector_calls.isVector(b, ret) or isAggregate(b, ret) or size > 8) {
                 out.ret = .{ .memory = .{ .in = ir.Loc.stack(z.hidden), .out = ir.Loc.gp(a0) } };
                 // The word says how large it is, the lower 12 bits of that. It is never no word.
                 const low: u32 = @intCast(size & 0xfff);
@@ -283,7 +288,7 @@ pub const Abi = struct {
     }
     fn passedV8(b: *front.Build, ty: Type, at: *u32) Error!front.Passed {
         const zcu = b.cg.pt.zcu;
-        if (ty.zigTypeTag(zcu) == .vector) return no("a vector in a function of the C convention");
+        if (ty.zigTypeTag(zcu) == .vector) return vector(b, ty, at, .sparcv8, true);
         var r: front.Passed = .{ .extend = true };
         const size = b.tySize(ty);
         const n = at.*;
@@ -322,6 +327,13 @@ pub const Abi = struct {
         };
     }
 
+    fn vector(b: *front.Build, ty: Type, at: *u32, abi: vector_calls.cabi.Abi, named: bool) Error!front.Passed {
+        var t = vector_calls.start(b, abi, false);
+        t.gp = at.*;
+        defer at.* = t.gp;
+        return vector_calls.argument(b, ty, &t, named);
+    }
+
     const Use = enum { named, variable, result };
     /// What a function of C gets or gives back, from place `at` on.
     fn passed(b: *front.Build, ty: Type, at: *u32, use: Use) Error!front.Passed {
@@ -329,7 +341,7 @@ pub const Abi = struct {
         var r: front.Passed = .{ .extend = true };
         const size = b.tySize(ty);
         const tag = ty.zigTypeTag(zcu);
-        if (tag == .vector) return no("a vector in a function of the C convention");
+        if (tag == .vector) return vector(b, ty, at, .sparcv9, use != .variable);
         if (use != .result and size > 16) {
             r.by_ref = true;
             try r.pieces.add(place(at.*), 0, .i64);
@@ -1006,7 +1018,7 @@ fn dataOf(sym: front.Sym) ?Mir.Target {
         .uav => |x| .{ .uav = x },
         .lazy => |x| .{ .lazy = .{ .kind = .const_data, .ty = x } },
         .lazy_code => |x| .{ .lazy = .{ .kind = .code, .ty = x } },
-        .name, .breakpoint, .assembly, .cas16, .count, .guard, .pause, .prefetch => null,
+        .name, .breakpoint, .assembly, .cas16, .count, .guard, .pause, .prefetch, .vector => null,
     };
 }
 
@@ -1048,7 +1060,7 @@ fn finish(cx: *const front.Ctx, func: *const ir.Func, p: *z.Code, syms: []const 
             .name => |x| try o.call(r.at, try o.name(x, false, false)),
             // `Sink` took these.
             .breakpoint, .assembly, .guard => return no("a call of inline assembly"),
-            .uav, .lazy, .tls, .cas16, .count, .pause, .prefetch => return no("call of data"),
+            .uav, .lazy, .tls, .cas16, .count, .pause, .prefetch, .vector => return no("call of data"),
         }
     }
 

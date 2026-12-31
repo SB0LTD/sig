@@ -26,6 +26,7 @@ const Bpf = @import("bpf/opt.sig");
 const coverage = @import("coverage.sig");
 const shell = @import("shell.sig");
 const stack_protector = @import("stack_protector.sig");
+const vector_calls = @import("vector_calls.sig");
 const Loong = @import("loongarch/opt.sig");
 const Z = @import("s390x/opt.sig");
 const Mips = @import("mips/opt.sig");
@@ -43,6 +44,12 @@ const B = ir.B;
 const none = ir.none;
 
 pub const Error = ir.Error || std.mem.Allocator.Error;
+
+/// Registers and places on the stack that the arguments of one call may take: each element of a large
+/// vector may have its own.
+const max_places = 1100;
+/// Of the vector registers, see `Passed.vr`.
+const max_vectors = 12;
 
 /// What the translation has to know of the function and the processor.
 pub const Ctx = struct {
@@ -169,6 +176,9 @@ pub const Passed = struct {
     by_ref: bool = false,
     /// Small integers fill 32 bits.
     extend: bool = false,
+    /// PowerPC and z/Architecture: all of it is in this vector register, and there are no pieces. See
+    /// `vector_calls.Move`.
+    vr: u8 = 0,
 };
 /// A function with the compiler's own convention gets the address of the error return trace in
 /// a register that none of its arguments uses.
@@ -297,14 +307,46 @@ pub const Assembly = struct {
 };
 pub const Piece = struct { loc: u32, off: u32, ty: Ty };
 pub const Pieces = struct {
+    /// More of them follow each other on the stack as the last two do: use `at`.
     p: [40]Piece = undefined,
     n: usize = 0,
     /// Big-endian, and what does not fill its register lies there as in memory: at the upper end.
     left: bool = false,
+    /// A vector whose elements are not as in memory there: `off` counts in the lanes then.
+    lanes: vector_calls.Lanes = .{},
+    /// A vector of `bool` whose memory C has in another order.
+    turned: bool = false,
+
     pub fn add(x: *Pieces, loc: u32, off: u64, ty: Ty) Error!void {
-        if (x.n == x.p.len) return no("large argument");
-        x.p[x.n] = .{ .loc = loc, .off = @intCast(off), .ty = ty };
+        const y: Piece = .{ .loc = loc, .off = @intCast(off), .ty = ty };
+        if (x.n < x.p.len) {
+            x.p[x.n] = y;
+        } else {
+            const z = x.at(x.n);
+            if (@as(ir.Loc, @bitCast(loc)).kind != .stack or z.loc != y.loc or z.off != y.off or z.ty != y.ty) return no("large argument");
+        }
         x.n += 1;
+    }
+    pub fn at(x: *const Pieces, k: usize) Piece {
+        if (k < x.p.len) return x.p[k];
+        const y = x.p[x.p.len - 2];
+        const z = x.p[x.p.len - 1];
+        const more: u32 = @intCast(k - (x.p.len - 1));
+        const from: ir.Loc = @bitCast(y.loc);
+        const to: ir.Loc = @bitCast(z.loc);
+        // Both on the stack, or what is asked for is no piece.
+        if (from.kind != .stack or to.kind != .stack or to.n < from.n or z.off < y.off) return .{ .loc = none, .off = 0, .ty = .void };
+        const step: u32 = to.n - from.n;
+        return .{ .loc = ir.Loc.stack(to.n + more * step), .off = z.off + more * (z.off - y.off), .ty = z.ty };
+    }
+    /// Bytes from the first to the last.
+    pub fn end(x: *const Pieces) u32 {
+        var r: u32 = 0;
+        for (0..x.n) |k| {
+            const y = x.at(k);
+            r = @max(r, y.off + y.ty.size());
+        }
+        return r;
     }
 };
 
@@ -849,6 +891,9 @@ pub const Sym = union(enum) {
     /// "Called", x86-64 and ARM64 only: fetches what the first register for an argument of C's
     /// functions on Linux has the address of. It changes nothing.
     prefetch: opt.prefetch.How,
+    /// "Called", PowerPC of 64 bits and z/Architecture only: moves a vector between its register and the
+    /// memory whose address is in the first register for an argument. It changes nothing else.
+    vector: vector_calls.Move,
 };
 
 /// The parts of a value: each a piece of at most a register, at its place in memory.
@@ -995,10 +1040,10 @@ pub const Build = struct {
         i.loc = b.loc;
         return b.f.append(b.cur, i);
     }
-    fn con(b: *Build, ty: Ty, x: i64) Error!V {
+    pub fn con(b: *Build, ty: Ty, x: i64) Error!V {
         return b.add(.{ .op = .iconst, .ty = ty, .imm = if (ty.isInt()) ir.signExtend(x, ty.bits()) else x });
     }
-    fn bin(b: *Build, op: ir.Op, ty: Ty, x: V, y: V) Error!V {
+    pub fn bin(b: *Build, op: ir.Op, ty: Ty, x: V, y: V) Error!V {
         return b.add(.{ .op = op, .ty = ty, .a = x, .b = y });
     }
     pub fn imm(b: *Build, op: ir.Op, ty: Ty, x: V, y: i64) Error!V {
@@ -1017,7 +1062,7 @@ pub const Build = struct {
         return b.add(.{ .op = .select, .ty = ty, .a = c, .b = x, .c = y });
     }
     /// Any integer to another width.
-    fn resize(b: *Build, x: V, from: Ty, signed: bool, to: Ty) Error!V {
+    pub fn resize(b: *Build, x: V, from: Ty, signed: bool, to: Ty) Error!V {
         if (from == to) return x;
         if (from.size() > to.size()) return b.conv(.trunc, to, from, x);
         return b.conv(if (signed) .sext else .zext, to, from, x);
@@ -1051,7 +1096,7 @@ pub const Build = struct {
         return b.slotFor(b.tySize(ty), b.tyAlign(ty).min(.fromByteUnits(128)));
     }
     /// The address of new memory of its own.
-    fn fresh(b: *Build, size: u64, al: InternPool.Alignment) Error!V {
+    pub fn fresh(b: *Build, size: u64, al: InternPool.Alignment) Error!V {
         // The library takes large integers in pieces of 64 bits; their types may end earlier.
         const room = if (b.ptr != .i64 and size > 8) std.mem.alignForward(u64, size, 8) else size;
         if (al.toLog2Units() <= 7) return b.slotAddr(try b.slotFor(room, al));
@@ -1070,7 +1115,7 @@ pub const Build = struct {
     pub fn tySize(b: *Build, ty: Type) u64 {
         return ty.abiSize(b.cg.pt.zcu);
     }
-    fn plus(b: *Build, p: V, off: i64) Error!V {
+    pub fn plus(b: *Build, p: V, off: i64) Error!V {
         if (off == 0) return p;
         const d = b.f.insts[p];
         switch (d.op) {
@@ -1086,10 +1131,10 @@ pub const Build = struct {
         }
         return b.imm(.add, b.ptr, p, off);
     }
-    fn load(b: *Build, ty: Ty, p: V, off: i64) Error!V {
+    pub fn load(b: *Build, ty: Ty, p: V, off: i64) Error!V {
         return b.add(.{ .op = .load, .ty = ty, .a = p, .imm = off });
     }
-    fn store(b: *Build, ty: Ty, p: V, off: i64, x: V) Error!void {
+    pub fn store(b: *Build, ty: Ty, p: V, off: i64, x: V) Error!void {
         _ = try b.add(.{ .op = .store, .ty = ty, .a = p, .imm = off, .c = x });
     }
     fn symbol(b: *Build, x: Sym, off: i64) Error!V {
@@ -1108,6 +1153,7 @@ pub const Build = struct {
                 .breakpoint, .cas16, .count, .guard, .pause => true,
                 .assembly => |n| n == y.assembly,
                 .prefetch => |n| n == y.prefetch,
+                .vector => |n| n == y.vector,
             }) return @intCast(i);
         }
         if (b.nsym == b.syms.len) return error.NoSpace;
@@ -1301,7 +1347,7 @@ pub const Build = struct {
 
     // Values.
 
-    fn keep(b: *Build, vs: []const V) Error![]V {
+    pub fn keep(b: *Build, vs: []const V) Error![]V {
         if (b.leaves.len - b.nleaf < vs.len) return error.NoSpace;
         const r = b.leaves[b.nleaf..][0..vs.len];
         @memcpy(r, vs);
@@ -1601,7 +1647,7 @@ pub const Build = struct {
         return @min(8, b.step(p, off), std.math.floorPowerOfTwo(u32, left));
     }
     /// Of an integer.
-    fn loadAny(b: *Build, t: Ty, p: V, off: i64, flags: ir.Flags) Error!V {
+    pub fn loadAny(b: *Build, t: Ty, p: V, off: i64, flags: ir.Flags) Error!V {
         const n = b.step(p, off);
         if (n < t.size()) return b.loadParts(t, p, off, n, flags);
         return b.add(.{ .op = .load, .ty = t, .a = p, .imm = off, .flags = flags });
@@ -1649,7 +1695,7 @@ pub const Build = struct {
         }
         try b.move(p, off, x[0], 0, b.tySize(ty), b.multiple(ty), .{ .@"volatile" = vol });
     }
-    fn read(b: *Build, ty: Type, p: V, off: i64, vol: bool) Error![]const V {
+    pub fn read(b: *Build, ty: Type, p: V, off: i64, vol: bool) Error![]const V {
         const fl = b.flat(ty) orelse {
             const to = try b.fresh(b.tySize(ty), b.tyAlign(ty));
             try b.move(to, 0, p, off, b.tySize(ty), b.multiple(ty), .{ .@"volatile" = vol });
@@ -1669,12 +1715,12 @@ pub const Build = struct {
         return b.keep(vs[0..fl.n]);
     }
     /// What the address of a `ty` is a multiple of at least.
-    fn multiple(b: *Build, ty: Type) u32 {
+    pub fn multiple(b: *Build, ty: Type) u32 {
         const n: u32 = @intCast(@min(16, b.tyAlign(ty).toByteUnits() orelse 1));
         return if (b.near == 0) n else @min(n, b.near);
     }
     /// Both are at multiples of `al`.
-    fn copy(b: *Build, to: V, toff: i64, from: V, foff: i64, size: u64, al: u32) Error!void {
+    pub fn copy(b: *Build, to: V, toff: i64, from: V, foff: i64, size: u64, al: u32) Error!void {
         return b.move(to, toff, from, foff, size, al, .{});
     }
     fn move(b: *Build, to: V, toff: i64, from: V, foff: i64, size: u64, al: u32, flags: ir.Flags) Error!void {
@@ -1703,7 +1749,7 @@ pub const Build = struct {
         }
     }
     /// The value somewhere in memory.
-    fn inMemory(b: *Build, ty: Type, x: []const V) Error!V {
+    pub fn inMemory(b: *Build, ty: Type, x: []const V) Error!V {
         if (b.flat(ty) == null) return x[0];
         const p = try b.fresh(b.tySize(ty), b.tyAlign(ty));
         try b.write(ty, p, 0, x, false);
@@ -1787,14 +1833,15 @@ pub const Build = struct {
     /// Whether piece `k` is an f16 at the lower end of its register, which is not the end that memory
     /// starts with. ARM and ARM64 with the most significant byte first.
     fn isHalf(b: *Build, ty: Type, ps: *const Pieces, k: usize) bool {
-        const p = &ps.p[k];
+        const p = ps.at(k);
         if (!b.f.big or (b.cg.arch != .aarch64 and b.cg.arch != .arm) or p.ty != .f32 or @as(ir.Loc, @bitCast(p.loc)).kind != .sse) return false;
-        const to: u64 = if (k + 1 < ps.n) ps.p[k + 1].off else b.tySize(ty);
+        const to: u64 = if (k + 1 < ps.n) ps.at(k + 1).off else b.tySize(ty);
         return to - p.off == 2;
     }
     /// A value as the pieces want it.
     fn split(b: *Build, ty: Type, x: []const V, ps: *const Pieces, room: []V, extend: bool) Error!void {
         const out = room[0..ps.n];
+        if (ps.lanes.n != 0 or ps.turned) return vector_calls.split(b, ty, x, ps, out);
         if (b.flat(ty)) |fl| {
             if (b.boxed(&fl, ps)) {
                 for (x, out, fl.ty[0..fl.n], ps.p[0..ps.n]) |v, *o, t, p| o.* = if (p.ty == .f32 and t == .i16)
@@ -1845,22 +1892,29 @@ pub const Build = struct {
                 return;
             }
         }
-        const last = if (ps.n == 0) 0 else ps.p[ps.n - 1].off + ps.p[ps.n - 1].ty.size();
+        const last = ps.end();
         if (ps.n != 0 and @as(ir.Loc, @bitCast(ps.p[0].loc)).kind == .stack and b.flat(ty) == null and last <= b.tySize(ty) and
             (!b.cg.can.strict or b.multiple(ty) >= ps.p[0].ty.size()))
         {
-            for (ps.p[0..ps.n], out) |p, *o| o.* = try b.load(p.ty, x[0], p.off);
+            for (out, 0..) |*o, k| {
+                const p = ps.at(k);
+                o.* = try b.load(p.ty, x[0], p.off);
+            }
             return;
         }
         // Through memory, where whole registers can be read.
         const t = try b.fresh(std.mem.alignForward(u64, b.tySize(ty), 8), b.tyAlign(ty).max(.@"8"));
         try b.write(ty, t, 0, x, false);
-        for (ps.p[0..ps.n], out, 0..) |p, *o, k| o.* = if (b.isHalf(ty, ps, k))
-            try b.conv(.bitcast, .f32, .i32, try b.resize(try b.load(.i16, t, p.off), .i16, false, .i32))
-        else
-            try b.load(p.ty, t, p.off);
+        for (out, 0..) |*o, k| {
+            const p = ps.at(k);
+            o.* = if (b.isHalf(ty, ps, k))
+                try b.conv(.bitcast, .f32, .i32, try b.resize(try b.load(.i16, t, p.off), .i16, false, .i32))
+            else
+                try b.load(p.ty, t, p.off);
+        }
     }
     fn join(b: *Build, ty: Type, vs: []const V, ps: *const Pieces) Error![]const V {
+        if (ps.lanes.n != 0 or ps.turned) return vector_calls.join(b, ty, vs, ps);
         const fl = b.flat(ty);
         if (fl) |g| {
             if (b.boxed(&g, ps)) {
@@ -1904,16 +1958,20 @@ pub const Build = struct {
             }
         }
         const t = try b.fresh(std.mem.alignForward(u64, b.tySize(ty), 8), b.tyAlign(ty).max(.@"8"));
-        for (vs, ps.p[0..ps.n], 0..) |v, p, k| if (b.isHalf(ty, ps, k))
-            try b.store(.i16, t, p.off, try b.conv(.trunc, .i16, .i32, try b.conv(.bitcast, .i32, .f32, v)))
-        else
-            try b.store(p.ty, t, p.off, v);
+        for (vs, 0..) |v, k| {
+            const p = ps.at(k);
+            if (b.isHalf(ty, ps, k))
+                try b.store(.i16, t, p.off, try b.conv(.trunc, .i16, .i32, try b.conv(.bitcast, .i32, .f32, v)))
+            else
+                try b.store(p.ty, t, p.off, v);
+        }
         if (fl == null) return b.keep(&.{t});
         return b.read(ty, t, 0, false);
     }
 
-    fn emitCall(b: *Build, cc: std.lang.CallingConvention.Tag, sym: u32, reg: V, vals: []const V, locs: []const u32, stack: u32, ret: []const Piece) Error![4]V {
+    pub fn emitCall(b: *Build, cc: std.lang.CallingConvention.Tag, sym: u32, reg: V, vals: []const V, locs: []const u32, stack: u32, ret: []const Piece) Error![ir.Call.max_results]V {
         const n: u32 = @intCast(vals.len);
+        if (ret.len > ir.Call.max_results) return no("return place");
         const at = try b.f.newExtra(ir.Call.words + 2 * n);
         const c = b.clobbersOf(cc);
         const rty: Ty = if (ret.len == 0) .void else ret[0].ty;
@@ -1925,14 +1983,16 @@ pub const Build = struct {
             .stack_size = stack,
             .noreturn_ = 0,
             .nargs = n,
-            .more = .{ if (ret.len > 2) ret[2].loc else none, if (ret.len > 3) ret[3].loc else none },
+            .more = @splat(none),
         };
+        for (b.f.call(v).more[0..ret.len -| 2], 2..) |*x, k| x.* = ret[k].loc;
         for (vals, locs, 0..) |x, l, i| {
             b.f.args(v)[2 * i] = x;
             b.f.args(v)[2 * i + 1] = l;
         }
         b.f.has_call = true;
-        var out: [4]V = .{ v, none, none, none };
+        var out: [ir.Call.max_results]V = @splat(none);
+        out[0] = v;
         for (ret, 0..) |x, k| if (k != 0) {
             out[k] = try b.add(.{ .op = .callres, .ty = x.ty, .a = v, .imm = @intCast(k - 1) });
         };
@@ -2257,8 +2317,8 @@ pub const Build = struct {
         // 32-bit x86: a call's address may stand behind the arguments; a jump's does not.
         const room: u32 = if (b.cg.arch == .x86) 4 else 0;
         if (cv.stack > b.stack_in + room) return no("a tail call with more arguments on the stack than its caller got");
-        var out: [160]V = undefined;
-        var locs: [160]u32 = undefined;
+        var out: [max_places]V = undefined;
+        var locs: [max_places]u32 = undefined;
         var n: usize = 0;
         // What a register of its own brings back is there already.
         if (cv.ret == .memory and !cv.ret.memory.own) {
@@ -2272,12 +2332,13 @@ pub const Build = struct {
             const m = &(cv.args[k] orelse return no("argument place"));
             const ps = &m.pieces;
             if (n + ps.n + 2 > out.len) return no("many arguments");
+            if (m.vr != 0) return no("a vector as an argument of a tail call");
             if (m.by_ref) {
                 // This function's memory is gone by then; what it got itself is still there.
                 if (b.flat(ty) != null or b.f.insts[x[0]].op != .param) return no("an argument of a tail call in its caller's memory");
                 out[n] = x[0];
             } else try b.split(ty, x, ps, out[n..], m.extend);
-            for (ps.p[0..ps.n], locs[n..][0..ps.n]) |p, *l| l.* = p.loc;
+            for (locs[n..][0..ps.n], 0..) |*l, j| l.* = ps.at(j).loc;
             n += ps.n;
         }
         // In a register that calls keep it is there already.
@@ -2308,9 +2369,12 @@ pub const Build = struct {
         const named_args = info.param_types.len;
         var cv: Conv = undefined;
         try b.convention(info, if (info.is_var_args) types[named_args..] else &.{}, true, &cv);
-        var vals: [160]V = undefined;
-        var locs: [160]u32 = undefined;
+        var vals: [max_places]V = undefined;
+        var locs: [max_places]u32 = undefined;
         var n: usize = 0;
+        // What has to be in vector registers, and in which.
+        var vectors: [max_vectors]struct { at: V, n: u8 } = undefined;
+        var nv: usize = 0;
         const ret_ty: Type = .fromInterned(info.return_type);
         var ret_mem: V = none;
         if (cv.ret == .memory) {
@@ -2324,14 +2388,22 @@ pub const Build = struct {
             const m = &(cv.args[k] orelse return no("argument place"));
             const ps = &m.pieces;
             if (n + ps.n > vals.len) return no("many arguments");
-            if (m.by_ref) {
+            if (m.vr != 0) {
+                if (nv == vectors.len) return no("many arguments");
+                vectors[nv] = .{ .at = try vector_calls.image(b, ty, x, &m.pieces, 16), .n = m.vr };
+                nv += 1;
+                continue;
+            }
+            if (m.by_ref and ps.turned) {
+                vals[n] = try vector_calls.turn(b, ty, try b.inMemory(ty, x), false);
+            } else if (m.by_ref) {
                 if (info.cc != .auto and b.flat(ty) == null) {
                     // Another language's function may write to it.
                     vals[n] = try b.fresh(b.tySize(ty), b.tyAlign(ty));
                     try b.copy(vals[n], 0, x[0], 0, b.tySize(ty), b.multiple(ty));
                 } else vals[n] = try b.inMemory(ty, x);
             } else try b.split(ty, x, ps, vals[n..], m.extend);
-            for (ps.p[0..ps.n], locs[n..][0..ps.n]) |p, *l| l.* = p.loc;
+            for (locs[n..][0..ps.n], 0..) |*l, j| l.* = ps.at(j).loc;
             n += ps.n;
         }
         if (b.known) |nav| {
@@ -2372,7 +2444,12 @@ pub const Build = struct {
         }
         b.call_align = @max(b.call_align, cv.stack_align);
         const rp: Pieces = if (ret_mem != none) .{} else cv.ret.value.pieces;
-        if (rp.n > @as(u32, if (b.cg.arch == .aarch64) 4 else 2)) return no("return place");
+        if (rp.n > @as(u32, switch (b.cg.arch) {
+            .bpf, .avr, .wasm => 2,
+            else => ir.Call.max_results,
+        })) return no("return place");
+        // Behind everything that may be a call itself.
+        for (vectors[0..nv]) |x| try vector_calls.move(b, .{ .n = x.n, .store = false }, x.at);
         const r = try b.emitCall(info.cc, sym, target, vals[0..n], locs[0..n], cv.stack, rp.p[0..rp.n]);
         if (cv.pop != 0) b.f.call(r[0]).pop = cv.pop;
         if (sym == none and b.callee != none) b.f.call(r[0]).gp_clobber = b.callee;
@@ -2380,6 +2457,11 @@ pub const Build = struct {
         // Tells the inliner to leave it.
         if (alone or ret_ty.isNoReturn(zcu)) b.f.call(r[0]).noreturn_ = 1;
         if (ret_ty.isNoReturn(zcu)) return null;
+        if (cv.ret == .value and cv.ret.value.vr != 0) {
+            const to = try b.fresh(16, .@"16");
+            try vector_calls.move(b, .{ .n = cv.ret.value.vr, .store = true }, to);
+            return try vector_calls.value(b, ret_ty, to, &rp);
+        }
         if (cv.fp0) {
             // Before anything else uses floats.
             const to = try b.fresh(b.tySize(ret_ty), b.tyAlign(ret_ty));
@@ -2387,6 +2469,7 @@ pub const Build = struct {
             return try b.read(ret_ty, to, 0, false);
         }
         if (ret_mem != none) {
+            if (info.cc != .auto and vector_calls.turns(b, ret_ty)) ret_mem = try vector_calls.turn(b, ret_ty, ret_mem, true);
             if (b.flat(ret_ty) == null) return try b.keep(&.{ret_mem});
             return try b.read(ret_ty, ret_mem, 0, false);
         }
@@ -2497,13 +2580,17 @@ pub const Build = struct {
         if (ty.hasRuntimeBits(zcu) and !b.fp0) switch (b.ret) {
             .memory => |m| {
                 if (from == none) try b.write(ty, b.ret_ptr, 0, x, false);
+                if (b.cc != .auto and vector_calls.turns(b, ty))
+                    try b.copy(b.ret_ptr, 0, try vector_calls.turn(b, ty, b.ret_ptr, false), 0, b.tySize(ty), b.multiple(ty));
                 out[0] = b.ret_ptr;
                 if (m.out != none) try ps.add(m.out, 0, b.ptr);
             },
             .value => |*m| {
                 ps = m.pieces;
                 const y = if (from == none) x else try b.read(ty, from, 0, false);
-                try b.split(ty, y, &ps, &out, m.extend);
+                if (m.vr != 0) {
+                    try vector_calls.move(b, .{ .n = m.vr, .store = false }, try vector_calls.image(b, ty, y, &ps, 16));
+                } else try b.split(ty, y, &ps, &out, m.extend);
             },
         };
         if (b.fp0) {
@@ -2749,24 +2836,44 @@ pub const Build = struct {
         }
         // All parameters now, as they arrive: their registers are free afterwards.
         const types = info.param_types.get(&zcu.intern_pool);
-        var params: [64]V = undefined;
+        var params: [max_places]V = undefined;
         var n: usize = 0;
         for (cv.args[0..types.len]) |*m| if (m.*) |*x| {
+            if (x.vr != 0) continue;
             const ps = &x.pieces;
             if (n + ps.n > params.len) return no("many parameters");
-            for (ps.p[0..ps.n], params[n..][0..ps.n]) |p, *v| v.* = try b.add(.{ .op = .param, .ty = p.ty, .aux = p.loc });
+            for (params[n..][0..ps.n], 0..) |*v, k| {
+                const p = ps.at(k);
+                v.* = try b.add(.{ .op = .param, .ty = p.ty, .aux = p.loc });
+            }
             n += ps.n;
+        };
+        // Those in vector registers, before anything is called.
+        var vectors: [max_vectors]V = undefined;
+        var nv: usize = 0;
+        for (cv.args[0..types.len]) |*m| if (m.*) |*x| if (x.vr != 0) {
+            if (nv == vectors.len) return no("many parameters");
+            vectors[nv] = try b.fresh(16, .@"16");
+            try vector_calls.move(b, .{ .n = x.vr, .store = true }, vectors[nv]);
+            nv += 1;
         };
         if (info.is_var_args) try b.keepVarArgs(cv.va orelse return no("variable arguments"));
         if (b.cc != .naked and cg.mod.stack_protector != 0) try b.setGuard();
         n = 0;
+        nv = 0;
         for (cv.args[0..types.len], types) |*m, pty| if (m.*) |*x| {
             const ty: Type = .fromInterned(pty);
+            if (x.vr != 0) {
+                b.args[b.nargs] = try vector_calls.value(b, ty, vectors[nv], &x.pieces);
+                b.nargs += 1;
+                nv += 1;
+                continue;
+            }
             const vs = params[n..][0..x.pieces.n];
             n += vs.len;
             b.args[b.nargs] = if (!x.by_ref)
                 try b.join(ty, vs, &x.pieces)
-            else if (b.flat(ty) == null) try b.keep(vs) else try b.read(ty, vs[0], 0, false);
+            else if (x.pieces.turned) try b.keep(&.{try vector_calls.turn(b, ty, vs[0], true)}) else if (b.flat(ty) == null) try b.keep(vs) else try b.read(ty, vs[0], 0, false);
             b.nargs += 1;
         };
         if (b.follow or (b.vars.len != 0 and b.cg.vars)) try b.nameArguments(info);
@@ -3063,6 +3170,7 @@ pub const Build = struct {
         try b.convention(zcu.typeToFunc(alone).?, &.{pty}, true, &cv);
         const m = &(cv.args[0] orelse return no("argument place"));
         const w = b.ptr.size();
+        if (!vector_calls.inRow(b, pty, m)) return no("a vector of this type as a variable argument");
         const size = if (m.by_ref) w else b.tySize(pty);
         const al = if (m.by_ref) w else b.tyAlign(pty).toByteUnits().?;
         const ps = m.pieces.p[0..m.pieces.n];
