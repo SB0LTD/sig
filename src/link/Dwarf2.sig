@@ -77,6 +77,11 @@ pub const loongarch = struct {
     pub const ra = 1;
     pub const sp = 3;
 };
+/// The numbers of the registers of RISC-V; floating-point registers begin at 32.
+pub const riscv = struct {
+    pub const ra = 1;
+    pub const sp = 2;
+};
 /// The numbers of the registers of 32-bit ARM.
 pub const arm = struct {
     pub const sp = 13;
@@ -1758,6 +1763,13 @@ pub fn init(lf: *link.File, format: DW.Format) Dwarf {
                 .initial_instructions = &.{
                     .{ .def_cfa = .{ .reg = loongarch.sp, .off = 0 } },
                 },
+            } else if (target.cpu.arch.isRiscv() and target.ofmt == .elf) .{
+                .code_alignment_factor = 1,
+                .data_alignment_factor = if (target.ptrBitWidth() == 64) -8 else -4,
+                .return_address_register = riscv.ra,
+                .initial_instructions = comptime &.{
+                    .{ .def_cfa = .{ .reg = riscv.sp, .off = 0 } },
+                },
             } else if (target.cpu.arch.isArm() and target.ofmt == .elf) comptime .{
                 .code_alignment_factor = 1,
                 .data_alignment_factor = -4,
@@ -1794,6 +1806,7 @@ pub fn init(lf: *link.File, format: DW.Format) Dwarf {
                 .mipsf64n8, .mipsf64n8el, .mipsn8, .mipsn8el, .mipsr6, .mipsr6el,
                 .mips64, .mips64el, .mips64n8, .mips64n8el, .mips64r6, .mips64r6el,
                 .loongarch32, .loongarch64, .arm, .armeb, .thumb, .thumbeb, .bpfel, .bpfeb,
+                .riscv32, .riscv32be, .riscv64, .riscv64be,
                 => .{
                     .minimum_instruction_length = 1,
                     .maximum_operations_per_instruction = 1,
@@ -2390,7 +2403,7 @@ pub fn genCie(
                 try df_w.writeUleb128(avr.pc);
                 try df_w.writeUleb128(1);
             },
-            .s390x, .powerpc, .powerpcle, .powerpc64, .powerpc64le, .loongarch64, .arm, .bpfel => {
+            .s390x, .powerpc, .powerpcle, .powerpc64, .powerpc64le, .loongarch64, .riscv64, .arm, .bpfel => {
                 switch (format) {
                     .eh_frame => try df_w.writeAll("zR\x00"),
                     .debug_frame => try df_w.writeAll("\x00" ++ .{
@@ -2413,6 +2426,7 @@ pub fn genCie(
                 try df_w.writeUleb128(@as(u8, switch (arch) {
                     .s390x => s390x.r15,
                     .loongarch64 => loongarch.sp,
+                    .riscv64 => riscv.sp,
                     .arm => arm.sp,
                     .bpfel => bpf.fp,
                     else => powerpc.r1,
@@ -3024,7 +3038,7 @@ fn updateGlobalInner(
         .mips, .mipsel, .mipsf32, .mipsf32el, .mipsf64, .mipsf64el,
         .mipsf64n8, .mipsf64n8el, .mipsn8, .mipsn8el, .mipsr6, .mipsr6el,
         .mips64, .mips64el, .mips64n8, .mips64n8el, .mips64r6, .mips64r6el,
-        .loongarch64, .arm, .aarch64, .aarch64be,
+        .loongarch64, .riscv64, .arm, .aarch64, .aarch64be,
         => .{ .form_tls_address = &addr },
         else => unreachable,
     } else addr;

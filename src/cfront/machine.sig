@@ -607,6 +607,30 @@ pub fn halvesOf(m: anytype, big: bool) Error!ir.Halves {
     }
     var six: [6]u32 = undefined;
     for (&six, 0..) |*l, i| l.* = Loc.gp(@intCast(10 + i));
+    if (big) {
+        // The upper half of a number is in the first of its two registers.
+        const x = [2]u32{ six[1], six[0] };
+        const y = [2]u32{ six[3], six[2] };
+        const two = [6]u32{ x[0], x[1], y[0], y[1], none, none };
+        const one = [6]u32{ Loc.sse(10), none, none, none, none, none };
+        // An address, a number, how strong.
+        const value = [6]u32{ six[0], six[2], six[1], six[3], none, none };
+        return .{
+            .gp_clobber = c.gp,
+            .sse_clobber = c.sse,
+            .udiv = try S.helper(m, "__udivdi3", two, x, 0),
+            .sdiv = try S.helper(m, "__divdi3", two, x, 0),
+            .urem = try S.helper(m, "__umoddi3", two, x, 0),
+            .srem = try S.helper(m, "__moddi3", two, x, 0),
+            .from_f32 = try S.helper(m, "__fixsfdi", one, x, 0),
+            .from_f64 = try S.helper(m, "__fixdfdi", one, x, 0),
+            .load = try S.helper(m, "__atomic_load_8", .{ six[0], six[1], none, none, none, none }, x, 0),
+            .store = try S.helper(m, "__atomic_store_8", value, nothing, 0),
+            .swap = try S.helper(m, "__atomic_exchange_8", value, x, 0),
+            .fetchadd = try S.helper(m, "__atomic_fetch_add_8", value, x, 0),
+            .cas = try S.helper(m, "__atomic_compare_exchange_8", .{ six[0], six[1], y[0], y[1], six[4], six[5] }, nothing, 0),
+        };
+    }
     var float = six;
     // Never asked for where the other registers have the floats: soft.sig has made calls of them.
     float[0] = Loc.sse(10);

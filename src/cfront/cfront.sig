@@ -103,7 +103,7 @@ fn missing(target: *const std.Target) ?[]const u8 {
             if (!elf and target.ofmt != .coff) return other;
             if (!cpu.has(.x86, .sse2) and !general) return "a processor without SSE2";
         },
-        .riscv64, .riscv32 => {
+        .riscv64, .riscv32, .riscv64be, .riscv32be => {
             if (!elf) return other;
             if (cpu.has(.riscv, .e)) return "a processor with 16 registers";
             // Floats go by `passed` of general_only.sig: soft.sig.
@@ -182,8 +182,8 @@ pub fn archOf(target: *const std.Target) sig_asm.Arch {
     return switch (target.cpu.arch) {
         .x86_64 => .x86_64,
         .x86 => .x86,
-        .riscv64 => .riscv64,
-        .riscv32 => .riscv32,
+        .riscv64, .riscv64be => .riscv64,
+        .riscv32, .riscv32be => .riscv32,
         .loongarch64 => .loongarch64,
         .arm, .armeb => .arm,
         .thumb, .thumbeb => .thumb,
@@ -210,7 +210,7 @@ pub fn archOf(target: *const std.Target) sig_asm.Arch {
 /// Whether the highest byte comes first, and `archOf` does not say it.
 pub fn turned(target: *const std.Target) bool {
     return switch (target.cpu.arch) {
-        .aarch64be, .armeb, .thumbeb => true,
+        .aarch64be, .armeb, .thumbeb, .riscv64be, .riscv32be => true,
         else => false,
     };
 }
@@ -222,12 +222,12 @@ pub fn abiOf(target: *const std.Target) opt.cabi.Abi {
             .freebsd, .openbsd, .dragonfly => .bsd32_cdecl,
             else => .sysv32_cdecl,
         } else if (target.abi.isGnu()) .mingw32_cdecl else .msvc32_cdecl,
-        .riscv64, .loongarch64 => switch (general_only.passed(target)) {
+        .riscv64, .riscv64be, .loongarch64 => switch (general_only.passed(target)) {
             0 => .lp64,
             4 => .lp64f,
             else => .lp64d,
         },
-        .riscv32 => switch (general_only.passed(target)) {
+        .riscv32, .riscv32be => switch (general_only.passed(target)) {
             0 => .ilp32,
             4 => .ilp32f,
             else => .ilp32d,
@@ -272,7 +272,7 @@ fn fuses(cpu: *const std.Target.Cpu) opt.fuse.Allowed {
     return switch (cpu.arch) {
         .x86_64 => if (cpu.has(.x86, .fma)) .all else .none,
         .aarch64, .aarch64be => .all,
-        .riscv64 => if (cpu.has(.riscv, .d)) .add else .none,
+        .riscv64, .riscv64be => if (cpu.has(.riscv, .d)) .add else .none,
         .powerpc64, .powerpc64le, .s390x => .add,
         else => .none,
     };
@@ -282,7 +282,7 @@ pub fn loong(cpu: *const std.Target.Cpu) Module.Loong {
     return .{ .f = cpu.has(.loongarch, .f), .d = cpu.has(.loongarch, .d) };
 }
 pub fn riscv(cpu: *const std.Target.Cpu) Module.RiscV {
-    if (cpu.arch != .riscv64 and cpu.arch != .riscv32) return .{};
+    if (!cpu.arch.isRiscv()) return .{};
     return .{
         .m = cpu.has(.riscv, .m),
         .a = cpu.has(.riscv, .a) or (cpu.has(.riscv, .zaamo) and cpu.has(.riscv, .zalrsc)),
@@ -398,7 +398,7 @@ pub fn bpf(target: *const std.Target, cpu: *const std.Target.Cpu) Module.Bpf {
 /// Whether an access has to be at a multiple of its size, or is slow where it is not.
 pub fn strict(cpu: *const std.Target.Cpu) bool {
     return switch (cpu.arch) {
-        .riscv64, .riscv32 => !cpu.has(.riscv, .unaligned_access),
+        .riscv64, .riscv32, .riscv64be, .riscv32be => !cpu.has(.riscv, .unaligned_access),
         .loongarch64 => !cpu.has(.loongarch, .unaligned_access),
         .arm, .thumb, .armeb, .thumbeb => cpu.has(.arm, .no_unaligned_access),
         .mips, .mipsel, .mips64, .mips64el => mips(cpu).release != 6,
@@ -412,7 +412,7 @@ pub fn strict(cpu: *const std.Target.Cpu) bool {
 fn headerFlags(target: *const std.Target) u32 {
     if (target.ofmt != .elf) return 0;
     return switch (target.cpu.arch) {
-        .riscv64, .riscv32 => general_only.passed(target) / 2,
+        .riscv64, .riscv32, .riscv64be, .riscv32be => general_only.passed(target) / 2,
         .loongarch64 => switch (general_only.passed(target)) {
             0 => 0x41,
             4 => 0x42,
@@ -811,7 +811,7 @@ fn debugKind(job: *Job, x: *Flags) Error!void {
         "it is only for ELF"
     else switch (job.target.cpu.arch) {
         // Every distance in the code is the linker's to say.
-        .riscv64, .riscv32, .loongarch64, .avr => "the linker may still move code of this processor",
+        .riscv64, .riscv32, .riscv64be, .riscv32be, .loongarch64, .avr => "the linker may still move code of this processor",
         else => if (job.object == null) "this object goes straight to the linker" else {
             const object = job.object.?;
             const path = if (x.split == .single) object else try std.fmt.allocPrint(job.arena, "{s}.dwo", .{object[0 .. object.len - std.fs.path.extension(object).len]});
@@ -859,7 +859,7 @@ pub fn checkModel(job: *Job, o: *const Module.Options) Error!void {
         else => "this code model",
     } else switch (arch) {
         // Addresses are relative to the code there, everywhere.
-        .riscv32, .riscv64 => switch (model) {
+        .riscv32, .riscv64, .riscv32be, .riscv64be => switch (model) {
             .default, .small, .medium, .medlow, .medany => return,
             else => "this code model",
         },
@@ -1700,7 +1700,7 @@ const wide_source =
     \\
 ;
 const all_elf = .{ "x86_64-linux-musl", "aarch64-linux-musl", "x86-linux-musl", "riscv64-linux-musl", "riscv32-linux-musl", "loongarch64-linux-musl", "arm-linux-musleabihf", "arm-linux-musleabi", "thumb-linux-musleabihf" } ++ more_elf;
-const more_elf = .{ "mips-linux-musl", "mipsel-linux-musl", "mips64-linux-musl", "mips64el-linux-musl", "powerpc-linux-musl", "powerpc64-linux-musl", "powerpc64le-linux-musl", "s390x-linux-musl", "sparc64-linux-gnu", "sparc-linux-gnu", "sparc-freestanding-none", "m68k-linux-musl", "aarch64_be-linux-musl", "armeb-linux-musleabihf", "armeb-linux-musleabi", "thumbeb-linux-musleabihf" };
+const more_elf = .{ "mips-linux-musl", "mipsel-linux-musl", "mips64-linux-musl", "mips64el-linux-musl", "powerpc-linux-musl", "powerpc64-linux-musl", "powerpc64le-linux-musl", "s390x-linux-musl", "sparc64-linux-gnu", "sparc-linux-gnu", "sparc-freestanding-none", "m68k-linux-musl", "aarch64_be-linux-musl", "armeb-linux-musleabihf", "armeb-linux-musleabi", "thumbeb-linux-musleabihf", "riscv64be-linux-musl", "riscv32be-linux-musl", "riscv64be-freestanding-none", "riscv32be-freestanding-none" };
 
 test "C to an object: all of the language, on every processor" {
     inline for (all_elf ++ .{ "x86-windows-gnu", "x86_64-windows-gnu", "wasm32-wasi-musl", "wasm64-freestanding-none" }) |triple| {
@@ -2991,12 +2991,46 @@ test "big and little endian: constants, literals and bit-fields" {
         .{ "sparc-linux-gnu", "\x01\x02\x03\x04\x05\x06\x07\x08", "\x12\x34\x56\x78", "\x00\x41\x00\x00" },
         .{ "aarch64_be-linux-musl", "\x01\x02\x03\x04\x05\x06\x07\x08", "\x12\x34\x56\x78", "\x00\x41\x00\x00" },
         .{ "armeb-linux-musleabihf", "\x01\x02\x03\x04\x05\x06\x07\x08", "\x12\x34\x56\x78", "\x00\x41\x00\x00" },
+        .{ "riscv64be-linux-musl", "\x01\x02\x03\x04\x05\x06\x07\x08", "\x12\x34\x56\x78", "\x00\x41\x00\x00" },
+        .{ "riscv32be-linux-musl", "\x01\x02\x03\x04\x05\x06\x07\x08", "\x12\x34\x56\x78", "\x00\x41\x00\x00" },
         .{ "mipsel-linux-musl", "\x08\x07\x06\x05\x04\x03\x02\x01", "\x41\x23\x78\x56", "\x41\x00\x00\x00" },
     }) |t| {
         var c: Case = try .init(t[0]);
         defer c.deinit();
         const object = try testCompile(&c, source, .c, &.{ "-O2", "-c" });
         inline for (.{ t[1], t[2], t[3] }) |bytes| try testing.expect(std.mem.find(u8, object, bytes) != null);
+    }
+}
+
+test "RISC-V with the highest byte first: structs, floats and pairs on the stack and in registers" {
+    const source =
+        \\struct odd { char c[3]; };
+        \\struct tail { short s[3]; };
+        \\struct pair { float f; short s; };
+        \\extern int far(long, long, long, long, long, long, long, long, struct odd, struct tail, short, float, long long, struct odd);
+        \\int near(long a, long b, long c, long d, long e, long f, long g, long h, struct odd o, struct tail t, short s, float x, long long n, struct odd p) {
+        \\    return far(h, g, f, e, d, c, b, a, p, t, s + 1, x + 1, n / 3, o) + o.c[2] + t.s[2] + s + (int)x + (int)n + p.c[0];
+        \\}
+        \\struct odd turn(struct odd o) { char c = o.c[0]; o.c[0] = o.c[2]; o.c[2] = c; return o; }
+        \\struct pair twice(struct pair p) { p.f *= 2; p.s *= 2; return p; }
+        \\_Float16 half(_Float16 a, _Float16 b) { return a * b; }
+        \\struct one { _Float16 h; } small(struct one o) { o.h += 1; return o; }
+        \\char swap(char *p, char c) { return __atomic_exchange_n(p, c, __ATOMIC_SEQ_CST); }
+        \\
+    ;
+    inline for (.{ "riscv64be-linux-musl", "riscv32be-linux-musl", "riscv64be-linux-muslsf", "riscv32be-freestanding-none" }) |triple| {
+        for ([_][]const u8{ "-O0", "-O2" }) |level| {
+            errdefer std.debug.print("{s} {s}\n", .{ triple, level });
+            var c: Case = try .init(triple);
+            defer c.deinit();
+            const object = try testCompile(&c, source, .c, &.{ level, "-c" });
+            // The highest byte of the header first, and the instruction `ret` as everywhere.
+            try testing.expect(object[5] == 2 and std.mem.find(u8, object, "\x67\x80\x00\x00") != null);
+            var t: Case = try .init(triple);
+            defer t.deinit();
+            const text = try testCompile(&t, source, .c, &.{ level, "-S" });
+            try testing.expect(std.mem.find(u8, text, "\t.insn 4, 0x") != null and std.mem.find(u8, text, "\t.word 0x") == null);
+        }
     }
 }
 

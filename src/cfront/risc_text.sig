@@ -219,7 +219,11 @@ fn Text(comptime A: type) type {
                     try t.l.line(m.loc);
                 }
                 open = !A.ends(m.op);
-                if (A.isJump(m.op)) try t.jump(m, k, long[k]) else if (A.isPseudo(m.op)) try t.symbol(m) else try t.p("\t.word 0x{x:0>8}\n", .{A.as.encode(m.*) catch return error.Unsupported});
+                if (A.isJump(m.op)) try t.jump(m, k, long[k]) else if (A.isPseudo(m.op)) try t.symbol(m) else {
+                    const w = A.as.encode(m.*) catch return error.Unsupported;
+                    // Data with the highest byte first is no instruction.
+                    if (t.l.f.big) try t.p("\t.insn 4, 0x{x:0>8}\n", .{w}) else try t.p("\t.word 0x{x:0>8}\n", .{w});
+                }
             }
             if (open) try t.p("\t{s}\n", .{if (A == Riscv) "unimp" else "break 0"});
         }

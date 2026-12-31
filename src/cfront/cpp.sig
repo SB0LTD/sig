@@ -357,7 +357,7 @@ fn processor(job: *Job, x: *const cfront.Flags, s: *Setup) Error!void {
     const define = "#define {s} 1\n";
     if (cpu.arch.isArm()) {
         try armMacros(job, x, s);
-    } else if (cpu.arch == .riscv64 or cpu.arch == .riscv32) {
+    } else if (cpu.arch.isRiscv()) {
         const F = std.Target.riscv.Feature;
         const Extension = struct { F, []const u8, u32 };
         try s.text.appendSlice(arena, "#define __riscv_i 2001000\n");
@@ -373,7 +373,7 @@ fn processor(job: *Job, x: *const cfront.Flags, s: *Setup) Error!void {
             .{ .a, "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_2" },
             .{ .a, "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_4" },
         }) |p| if (cpu.has(.riscv, p[0])) try s.text.print(arena, define, .{p[1]});
-        if (cpu.arch == .riscv64 and cpu.has(.riscv, .a)) try s.text.print(arena, define, .{"__GCC_HAVE_SYNC_COMPARE_AND_SWAP_8"});
+        if (cpu.arch.isRiscv64() and cpu.has(.riscv, .a)) try s.text.print(arena, define, .{"__GCC_HAVE_SYNC_COMPARE_AND_SWAP_8"});
         // What it has, and how floats are passed, which may be another way.
         if (cpu.has(.riscv, .f)) try s.text.print(arena, "#define __riscv_flen {d}\n", .{@as(u32, if (cpu.has(.riscv, .d)) 64 else 32)});
         try s.text.print(arena, "#define __riscv_float_abi_{s} 1\n", .{switch (general_only.passed(job.target)) {
@@ -1990,7 +1990,7 @@ const test_source =
 ;
 
 /// The other processors of C++.
-const others = [_][]const u8{ "x86-linux-musl", "arm-linux-gnueabihf", "arm-linux-musleabi", "thumb-linux-musleabihf", "riscv64-linux-musl", "riscv32-linux-musl", "loongarch64-linux-musl", "aarch64_be-linux-gnu", "armeb-linux-gnueabihf", "thumbeb-linux-musleabi" } ++ linked;
+const others = [_][]const u8{ "x86-linux-musl", "arm-linux-gnueabihf", "arm-linux-musleabi", "thumb-linux-musleabihf", "riscv64-linux-musl", "riscv32-linux-musl", "loongarch64-linux-musl", "aarch64_be-linux-gnu", "armeb-linux-gnueabihf", "thumbeb-linux-musleabi", "riscv64be-linux-musl", "riscv32be-linux-musl" } ++ linked;
 const linked = [_][]const u8{ "mipsel-linux-musl", "mips64el-linux-musl", "powerpc64le-linux-musl", "mips-linux-musl", "mips64-linux-musl", "powerpc-linux-musl", "powerpc64-linux-musl", "s390x-linux-musl", "sparc64-linux-gnu", "sparc-linux-gnu" };
 
 test "Objective-C and blocks as text" {
@@ -2302,7 +2302,7 @@ test "numbers and bit-fields of C++ in memory, the highest byte first" {
         \\extern const wchar_t wide[2]; const wchar_t wide[2] = L"A";
     ;
     const Case = struct { []const u8, bool };
-    for ([_]Case{ .{ "mips-linux-musl", true }, .{ "powerpc64-linux-musl", true }, .{ "s390x-linux-musl", true }, .{ "sparc64-linux-gnu", true }, .{ "sparc-linux-gnu", true }, .{ "riscv64-linux-musl", false } }) |c| {
+    for ([_]Case{ .{ "mips-linux-musl", true }, .{ "powerpc64-linux-musl", true }, .{ "s390x-linux-musl", true }, .{ "sparc64-linux-gnu", true }, .{ "sparc-linux-gnu", true }, .{ "riscv64be-linux-musl", true }, .{ "riscv64-linux-musl", false } }) |c| {
         const bytes = try testText(arena.allocator(), source, c[0], &.{"-O2"});
         const parts: [4][]const u8 = if (c[1])
             .{ "\x01\x02\x03\x04", "\xab\xcd\x12\x34", "\x3f\xf0\x00\x00\x00\x00\x00\x00", "\x00\x00\x00\x41\x00\x00\x00\x00" }

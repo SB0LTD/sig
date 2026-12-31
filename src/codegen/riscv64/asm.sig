@@ -78,6 +78,8 @@ pub const Options = struct {
     rv32: bool = false,
     /// Only x0-x15.
     e: bool = false,
+    /// Data has its most significant byte first. Instructions never do.
+    big: bool = false,
 };
 
 pub threadlocal var why: []const u8 = "";
@@ -166,6 +168,8 @@ const Item = struct {
     size: u8,
     /// Bytes instead of an instruction.
     data: ?u64 = null,
+    /// They are an instruction all the same: `.insn`.
+    code: bool = false,
     fix: ?struct { kind: Kind, ref: Ref } = null,
     /// A jump inside the text.
     to: ?Place = null,
@@ -286,7 +290,7 @@ const Text = struct {
             const v: u64 = @bitCast(x.imm);
             if (size == 0) {
                 // `.insn` with the word itself.
-                if (v & 3 == 3 and v <= 0xffff_ffff) try p.add(.{ .size = 4, .data = v }) else if (v <= 0xffff and v & 3 != 3) try p.add(.{ .size = 2, .data = v }) else return no("instruction", rest);
+                if (v & 3 == 3 and v <= 0xffff_ffff) try p.add(.{ .size = 4, .data = v, .code = true }) else if (v <= 0xffff and v & 3 != 3) try p.add(.{ .size = 2, .data = v, .code = true }) else return no("instruction", rest);
             } else try p.add(.{ .size = size, .data = v });
         }
     }
@@ -705,8 +709,9 @@ const Text = struct {
         for (p.items.items, 0..) |x, k| {
             if (x.data) |v| {
                 var bytes: [8]u8 = undefined;
-                std.mem.writeInt(u64, &bytes, v, .little);
-                out.writer.writeAll(bytes[0..x.size]) catch return error.OutOfMemory;
+                const turned = p.o.big and !x.code;
+                std.mem.writeInt(u64, &bytes, v, if (turned) .big else .little);
+                out.writer.writeAll(if (turned) bytes[8 - x.size ..] else bytes[0..x.size]) catch return error.OutOfMemory;
                 continue;
             }
             var m = x.m;
@@ -1100,6 +1105,14 @@ test "what is not known is refused" {
         "j 1f",               "fadd.s a0, a1, a2", "lw_ a0, 0(a1)", ".section .data", "beqz fa0, 1f\n1:",
         "mv a0, %[none]",     "sym a0, a1",  "li a0",         ".balign 16",
     }) |text| try std.testing.expectError(error.Unsupported, assemble(gpa, text, &.{}, plain));
+}
+test "data with the most significant byte first" {
+    const gpa = std.testing.allocator;
+    var o = plain;
+    o.big = true;
+    var c = try assemble(gpa, ".half 0x102\n .byte 3, 4\n .insn 0x13\n nop\n .word 0x5060708", &.{}, o);
+    defer c.deinit(gpa);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4, 0x13, 0, 0, 0, 0x13, 0, 0, 0, 5, 6, 7, 8 }, c.bytes);
 }
 test "register names" {
     const t = [_]struct { []const u8, ?u8 }{

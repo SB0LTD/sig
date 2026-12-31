@@ -243,6 +243,9 @@ paddings: std.array_hash_map.Auto(MappedFile.Node.Index, riscv.Padding),
 /// In an object: what is in our own functions, for which `arm_symbols` has a symbol each.
 arm_marks: std.array_hash_map.Auto(MappedFile.Node.Index, std.ArrayList(arm32.Mark)),
 arm_symbols: std.ArrayList(Symbol.LocalIndex),
+/// RISC-V: the symbols of an object that stand at instructions with the upper half of a distance, for
+/// those with the lower half.
+riscv_labels: std.ArrayList(RiscvLabel),
 /// MIPS: `_gp`, if a linker script defines it.
 mips_gp: ?u64,
 /// MIPS: the first symbol of `.dynsym` that has a word in `shndx.mips_got`; all behind it have one too.
@@ -2891,7 +2894,7 @@ const Reloc = struct {
                     },
                 };
                 const field: riscv.Field = if (x.of == .tlsdesc and x.field == .s) .i else x.field;
-                return riscv.write(field, @bitCast(value), dest_slice, is_64);
+                return riscv.write(field, @bitCast(value), dest_slice, is_64, elf.targetEndian());
             }
         };
         fn riscvType(x: Riscv) Reloc.Type {
@@ -7520,6 +7523,7 @@ fn create(
         .paddings = .empty,
         .arm_marks = .empty,
         .arm_symbols = .empty,
+        .riscv_labels = .empty,
         .placed_bss = null,
         .mips_gp = null,
         .mips_first_symbol = 0,
@@ -7643,6 +7647,7 @@ pub fn deinit(elf: *Elf) void {
     for (elf.arm_marks.values()) |*marks| marks.deinit(gpa);
     elf.arm_marks.deinit(gpa);
     elf.arm_symbols.deinit(gpa);
+    elf.riscv_labels.deinit(gpa);
     elf.raw_reloc_types.deinit(gpa);
     elf.section_symbols.deinit(gpa);
     gpa.free(elf.symbol_numbers);
@@ -9837,6 +9842,7 @@ const EhdrMachine = enum(u16) {
             .@"68K" => .m68k,
             .LOONGARCH => .loongarch64,
             .ARM => .arm,
+            .RISCV => .riscv64, // the same for 32 bits
             .BPF => if (file == .REL) .bpfel else null,
             else => null,
         };
@@ -9950,6 +9956,66 @@ fn finishArmMarks(elf: *Elf) void {
             inline else => |sym| elf.targetStore(&sym.value, @intCast(elf.getNodeVAddr(node) + x.at)),
         }
         n += 1;
+    };
+}
+const RiscvLabel = struct { node: MappedFile.Node.Index, at: u64, symbol: Symbol.LocalIndex };
+/// RISC-V: whether the relocations for the lower halves of distances name the instructions with the
+/// upper ones, by symbols of `riscvLabel`, and not what is that far away: `addRiscvLowReloc`.
+pub fn needsRiscvLabels(elf: *const Elf) bool {
+    return elf.ehdrType() == .REL;
+}
+/// A symbol for the instruction at `at`.
+pub fn riscvLabel(elf: *Elf, atom: link.File.AtomId, at: u64) link.Error!link.File.SymbolId {
+    const comp = elf.base.comp;
+    if (comp.config.incremental) return comp.link_diags.fail("objects for RISC-V are not supported with incremental compilation", .{});
+    const node = Node.fromAtom(atom);
+    try elf.riscv_labels.ensureUnusedCapacity(comp.gpa, 1);
+    const symbol = elf.addLocalSymbol(.{
+        .node = .none,
+        .name = ".Lpcrel_hi",
+        .value = 0,
+        .size = 0,
+        .type = .NOTYPE,
+        .shndx = elf.getNodeShndx(node),
+    }) catch |err| switch (err) {
+        else => |e| return e,
+        error.MappedFileIo => return comp.link_diags.fail("failed to write output file: {t}", .{elf.mf.io_err.?}),
+    };
+    elf.riscv_labels.appendAssumeCapacity(.{ .node = node, .at = at, .symbol = symbol });
+    return symbol.id().toTypeErased();
+}
+/// Their values were not known before.
+fn finishRiscvLabels(elf: *Elf) void {
+    for (elf.riscv_labels.items) |x| switch (elf.symPtr(x.symbol.index())) {
+        inline else => |sym| elf.targetStore(&sym.value, @intCast(elf.getNodeVAddr(x.node) + x.at)),
+    };
+}
+/// The lower half of the distance whose upper half is `back` bytes before, with the relocation `upper`
+/// for `target` and `addend`. `store`: the instruction is one that writes to memory.
+pub fn addRiscvLowReloc(
+    elf: *Elf,
+    atom: link.File.AtomId,
+    offset: u64,
+    back: i64,
+    upper: std.elf.R_RISCV,
+    target: link.File.SymbolId,
+    addend: i64,
+    store: bool,
+) link.Error!void {
+    const diags = &elf.base.comp.link_diags;
+    const node = Node.fromAtom(atom);
+    elf.ensureUnusedRelocCapacity(node, 1) catch |err| switch (err) {
+        else => |e| return e,
+        error.MappedFileIo => return diags.fail("failed to write output file: {t}", .{elf.mf.io_err.?}),
+    };
+    elf.addRiscvReloc(node, offset, .{ .symbol = .fromTypeErased(target) }, addend, upper, .{ .low = .{
+        .field = if (store) .s else .i,
+        .back = back,
+    } }) catch |err| switch (err) {
+        else => |e| return e,
+        error.MappedFileIo => return diags.fail("failed to write output file: {t}", .{elf.mf.io_err.?}),
+        error.UnknownRelocation, error.NonStaticRelocation => unreachable, // codegen bug
+        error.UnimplementedRelocation => return diags.fail("relocation type 'R_RISCV_{t}' is not supported for this symbol", .{upper}),
     };
 }
 /// The address of a Thumb function has its lowest bit set.
@@ -18370,6 +18436,7 @@ fn flushInner(elf: *Elf, arena: std.mem.Allocator, prog_node: std.Progress.Node)
     try elf.finishDescriptors();
     try elf.finishIslands();
     elf.finishArmMarks();
+    elf.finishRiscvLabels();
     const overflowed_reloc_count = elf.overflowed_reloc_count + elf.dwarf.overflowed_reloc_count;
     if (overflowed_reloc_count > 0) diags.addError("failed to apply {d} relocations: overflow", .{
         overflowed_reloc_count,
@@ -21699,9 +21766,9 @@ fn writePltFrom(elf: *Elf, start: usize) void {
         for (entry, 0..) |word, i| std.mem.writeInt(u32, code[at + 4 * i ..][0..4], word, .little);
         // Until the function is resolved.
         if (small)
-            std.mem.writeInt(u32, slots[slot..][0..4], @truncate(plt_addr), .little)
+            std.mem.writeInt(u32, slots[slot..][0..4], @truncate(plt_addr), elf.targetEndian())
         else
-            std.mem.writeInt(u64, slots[slot..][0..8], plt_addr, .little);
+            std.mem.writeInt(u64, slots[slot..][0..8], plt_addr, elf.targetEndian());
     }
 }
 /// The entries of `writePltFrom` have no relocations that would say so.

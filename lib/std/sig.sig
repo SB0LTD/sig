@@ -2167,7 +2167,7 @@ pub fn compilerBackend(t: *const std.Target) std.lang.CompilerBackend {
         .mips64, .mips64el, .mips64n8, .mips64n8el, .mips64r6, .mips64r6el,
         => .stage2_mips,
         .powerpc, .powerpcle, .powerpc64, .powerpc64le => .stage2_powerpc,
-        .riscv32, .riscv64 => .stage2_riscv64,
+        .riscv32, .riscv32be, .riscv64, .riscv64be => .stage2_riscv64,
         .s390x => .stage2_s390x,
         .sparc, .sparc64 => .stage2_sparc64,
         .spirv32, .spirv64 => .stage2_spirv,

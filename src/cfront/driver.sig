@@ -271,6 +271,7 @@ pub fn checkGeneral(job: *Job, text: []const u8) Error!void {
         const raw = switch (job.target.cpu.arch) {
             .aarch64, .aarch64be => cut(u8, line, "\t.inst "),
             .riscv64, .riscv32, .loongarch64 => cut(u8, line, "\t.word "),
+            .riscv64be, .riscv32be => cut(u8, line, "\t.insn 4, "),
             .mips, .mipsel, .mipsr6, .mipsr6el, .mips64, .mips64el, .mips64r6, .mips64r6el, .powerpc, .powerpc64, .powerpc64le, .sparc, .sparc64 => cut(u8, line, "\t.long 0x"),
             // Each line is one instruction.
             .s390x => cut(u8, line, "\t.short 0x"),
@@ -283,7 +284,7 @@ pub fn checkGeneral(job: *Job, text: []const u8) Error!void {
                 (starts(u8, line, "\tf") and !starts(u8, line, "\tfxsave") and !starts(u8, line, "\tfxrstor")),
             // The generator has no instruction for what the processor or the convention has not: these
             // are the texts that a front end wrote.
-            .riscv64, .riscv32, .loongarch64 => raw == null and ((line[1] == 'f' and !starts(u8, line, "\tfence")) or starts(u8, line, "\tmovgr2f") or starts(u8, line, "\tmovfr2") or starts(u8, line, "\tmovfcsr")),
+            .riscv64, .riscv32, .riscv64be, .riscv32be, .loongarch64 => raw == null and ((line[1] == 'f' and !starts(u8, line, "\tfence")) or starts(u8, line, "\tmovgr2f") or starts(u8, line, "\tmovfr2") or starts(u8, line, "\tmovfcsr")),
             .mips, .mipsel, .mipsr6, .mipsr6el, .mips64, .mips64el, .mips64r6, .mips64r6el => if (raw) |w| mipsFloat(std.fmt.parseInt(u32, std.mem.trim(u8, w, " "), 16) catch 0) else numbered(line, "$f"),
             .powerpc, .powerpc64, .powerpc64le => if (raw) |w|
                 ppcFloat(std.fmt.parseInt(u32, std.mem.trim(u8, w, " "), 16) catch 0)
@@ -372,7 +373,7 @@ fn processor(job: *Job, x: *Flags, arg: []const u8, name: []const u8) Error!void
     const arch = job.target.cpu.arch;
     if (arch == .avr or eql(u8, name, "native") or eql(u8, name, "generic")) return;
     var known = false;
-    if (arch == .riscv64 or arch == .riscv32) {
+    if (arch.isRiscv()) {
         if (cut(u8, name, "rv64") orelse cut(u8, name, "rv32")) |letters| {
             known = true;
             var parts = std.mem.splitScalar(u8, letters, '_');

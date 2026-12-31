@@ -637,7 +637,7 @@ pub const Inliner = struct {
         (switch (target.cpu.arch) {
             .x86_64 => X86.summarize(pt, func_index, air, liveness, x),
             .aarch64, .aarch64be => Arm.summarize(pt, func_index, air, liveness, x),
-            .riscv32, .riscv64 => Riscv.summarize(pt, func_index, air, liveness, x),
+            .riscv32, .riscv32be, .riscv64, .riscv64be => Riscv.summarize(pt, func_index, air, liveness, x),
             .arm, .armeb, .thumb, .thumbeb => Arm32.summarize(pt, func_index, air, liveness, x),
             .x86 => X86_32.summarize(pt, func_index, air, liveness, x),
             .bpfel, .bpfeb => Bpf.summarize(pt, func_index, air, liveness, x),

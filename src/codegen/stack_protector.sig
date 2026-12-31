@@ -24,7 +24,7 @@ pub fn register(target: *const std.Target) ?u8 {
     const own = target.cpu.arch == .x86_64 or target.cpu.arch.isAarch64();
     if (!own and guard(target) == .symbol) return null;
     return switch (target.cpu.arch) {
-        .riscv64 => 10,
+        .riscv64, .riscv64be => 10,
         .powerpc, .powerpc64, .powerpc64le => 3,
         .s390x => 2,
         .sparc, .sparc64 => 8,
@@ -42,7 +42,7 @@ pub fn code(target: *const std.Target, out: *[20]u8) ?[]const u8 {
     const low: u32 = @as(u16, @bitCast(@as(i16, @intCast(off))));
     const word: u32 = switch (target.cpu.arch) {
         // ld a0, off(tp)
-        .riscv64 => {
+        .riscv64, .riscv64be => {
             std.mem.writeInt(u32, out[0..4], ((low & 0xfff) << 20) | 0x0002_3503, .little);
             return out[0..4];
         },
