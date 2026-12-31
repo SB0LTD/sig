@@ -25,7 +25,8 @@ pub const Field = enum(u4) {
     uleb,
 };
 
-pub fn write(field: Field, value: i64, code: []u8, is_64: bool) error{ RelocationOverflow, RelocationMisaligned }!void {
+/// `order`: of the data; instructions have only one.
+pub fn write(field: Field, value: i64, code: []u8, is_64: bool, order: std.lang.Endian) error{ RelocationOverflow, RelocationMisaligned }!void {
     // Addresses of 32 bits are taken modulo 2^32.
     const x: i64 = if (is_64) value else @as(i32, @truncate(value));
     const bits: u32 = @truncate(@as(u64, @bitCast(x)));
@@ -51,9 +52,9 @@ pub fn write(field: Field, value: i64, code: []u8, is_64: bool) error{ Relocatio
             error.UnexpectedRemainder => return error.RelocationMisaligned,
         },
         .w8 => code[0] = @truncate(bits),
-        .w16 => mem.writeInt(u16, code[0..2], @truncate(bits), .little),
-        .w32 => mem.writeInt(u32, code[0..4], bits, .little),
-        .w64 => mem.writeInt(i64, code[0..8], value, .little),
+        .w16 => mem.writeInt(u16, code[0..2], @truncate(bits), order),
+        .w32 => mem.writeInt(u32, code[0..4], bits, order),
+        .w64 => mem.writeInt(i64, code[0..8], value, order),
         .low6 => code[0] = (code[0] & 0xc0) | @as(u6, @truncate(bits)),
         .uleb => {
             var rest: u64 = math.cast(u64, value) orelse return error.RelocationOverflow;
@@ -358,18 +359,21 @@ test complete {
 
 test write {
     var bytes: [2]u8 = .{ 0x80, 0x00 };
-    try write(.uleb, 300, &bytes, true);
+    try write(.uleb, 300, &bytes, true, .little);
     try std.testing.expectEqualSlices(u8, &.{ 0xac, 0x02 }, &bytes);
-    try std.testing.expectError(error.RelocationOverflow, write(.uleb, 1 << 14, &bytes, true));
+    try std.testing.expectError(error.RelocationOverflow, write(.uleb, 1 << 14, &bytes, true, .little));
     bytes[0] = 0x40;
-    try write(.low6, 5, &bytes, true);
+    try write(.low6, 5, &bytes, true, .little);
     try std.testing.expectEqual(0x45, bytes[0]);
     // auipc a0, 0x2; the lower half is -0x7fc.
     var code: [4]u8 = .{ 0x17, 0x05, 0, 0 };
-    try write(.u, 0x1804, &code, true);
+    try write(.u, 0x1804, &code, true, .big);
     try std.testing.expectEqual(0x0000_2517, mem.readInt(u32, &code, .little));
-    try std.testing.expectError(error.RelocationOverflow, write(.u, 0x7fff_f800, &code, true));
-    try write(.u, 0xffff_f800, &code, false);
+    try std.testing.expectError(error.RelocationOverflow, write(.u, 0x7fff_f800, &code, true, .big));
+    try write(.u, 0xffff_f800, &code, false, .big);
+    var word: [4]u8 = undefined;
+    try write(.w32, 0x0102_0304, &word, false, .big);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4 }, &word);
 }
 
 const std = @import("std");
