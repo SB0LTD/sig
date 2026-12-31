@@ -1167,6 +1167,10 @@ pub fn applyTypeAttrs(wip: *Wip, p: *Parser, qt: QualType) !QualType {
                 else => {},
             },
             .clang => |clang_attr| switch (clang_attr) {
+                .ext_vector_type => {
+                    try wip.applyExtVector();
+                    attr.used_as_type_attr = true;
+                },
                 .neon_vector_type => {
                     try wip.applyNeonVector(.neon);
                     attr.used_as_type_attr = true;
@@ -1183,7 +1187,6 @@ pub fn applyTypeAttrs(wip: *Wip, p: *Parser, qt: QualType) !QualType {
                 => try wip.applyCallingConvention(),
                 .address_space,
                 .arm_sve_vector_bits,
-                .ext_vector_type,
                 .matrix_type,
                 .noderef,
                 => {
@@ -1272,6 +1275,31 @@ fn applyVectorSize(wip: *Wip) !void {
     wip.current.qt = try comp.type_store.put(comp.gpa, .{ .vector = .{
         .elem = qt,
         .len = @intCast(vec_bytes / elem_size),
+    } });
+}
+
+/// By the number of elements, not of bytes.
+fn applyExtVector(wip: *Wip) !void {
+    const qt = wip.current.qt;
+    if (qt.isInvalid()) return;
+    if (try wip.argCount(1)) return;
+    const comp = wip.current.parser.comp;
+    const valid = switch (qt.base(comp).type) {
+        // The order of the bits is that of the bytes.
+        .bool => comp.target.cpu.arch.endian() == .little,
+        .int, .float => true,
+        else => false,
+    };
+    if (qt.isAuto() or !valid) {
+        try wip.err(.invalid_vec_elem_ty, .{qt});
+        return error.ParsingFailed;
+    }
+    const len = (try wip.arg(u32)) orelse return;
+    if (len == 0) return wip.err(.vec_size_not_multiple, .{});
+    wip.current.qt = try comp.type_store.put(comp.gpa, .{ .vector = .{
+        .elem = qt.unqualified(),
+        .len = len,
+        .kind = .ext,
     } });
 }
 

@@ -1016,6 +1016,11 @@ pub const excess_array_init: Diagnostic = .{
     .opt = .@"excess-initializers",
 };
 
+pub const vector_literal_count: Diagnostic = .{
+    .fmt = "a vector of {d} elements needs as many values, not {d}",
+    .kind = .@"error",
+};
+
 pub const excess_vector_init: Diagnostic = .{
     .fmt = "excess elements in vector initializer",
     .kind = .warning,
@@ -1166,6 +1171,11 @@ pub const ptr_arg_discards_quals: Diagnostic = .{
     .fmt = "passing {qt} to parameter of incompatible type {qt} discards qualifiers",
     .kind = .warning,
     .opt = .@"incompatible-pointer-types-discards-qualifiers",
+};
+
+pub const unsupported_convention: Diagnostic = .{
+    .fmt = "the calling convention '{s}' is not supported",
+    .kind = .@"error",
 };
 
 pub const unknown_attribute: Diagnostic = .{

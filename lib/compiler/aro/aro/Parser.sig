@@ -2193,7 +2193,11 @@ fn attribute(p: *Parser, syntax: Attribute.Syntax) Error!void {
         } else if (opt_namespace) |namespace| {
             try p.err(first_tok, .unknown_namespaced_attribute, .{ namespace, name });
         } else {
-            try p.err(first_tok, .unknown_attribute, .{name});
+            // A function that takes this for one with the usual convention is called wrongly.
+            const convention = for ([_][]const u8{ "preserve_none", "preserve_most", "preserve_all", "swiftcall", "swiftasynccall" }) |x| {
+                if (mem.eql(u8, mem.trim(u8, name, "_"), x)) break true;
+            } else false;
+            if (convention) try p.err(first_tok, .unsupported_convention, .{name}) else try p.err(first_tok, .unknown_attribute, .{name});
         }
         if (p.eatToken(.l_paren)) |_| p.skipTo(.r_paren);
         return;
@@ -6983,7 +6987,7 @@ pub const Result = struct {
             if (kind == .boolean_logic) {
                 return a.invalidBinTy(tok, b, p);
             }
-            if (a_vec.eql(b_vec, p.comp, true) and a_vec.kind == .generic) {
+            if (a_vec.eql(b_vec, p.comp, true) and (a_vec.kind == .generic or a_vec.kind == .ext)) {
                 return;
             }
             if (a.qt.sizeCompare(b.qt, p.comp) == .eq) {
@@ -7954,6 +7958,13 @@ pub const Result = struct {
                 res.qt = dest_unqual;
                 return res.implicitCast(p, .bitcast);
             }
+        } else if (dest_opt_vec != null and dest_opt_vec.?.kind == .ext and (src_sk.isInt() or src_sk.isFloat()) and src_sk.isReal()) {
+            // A number is the value of every element.
+            try res.coerceExtra(p, dest_opt_vec.?.elem, tok, c);
+            try res.saveValue(p);
+            res.val = .{};
+            res.qt = dest_unqual;
+            return res.implicitCast(p, .vector_splat);
         } else if (dest_sk == .nullptr_t) {
             if (src_sk == .nullptr_t) return;
         } else if (dest_sk == .bool) {
@@ -10339,6 +10350,55 @@ fn checkArrayBounds(p: *Parser, index: Result, array: Result, tok: TokenIndex) !
     }
 }
 
+/// `(float4)(a, b, c, d)`, and `(float4)(a)` with `a` in every element; false: another cast.
+fn vectorLiteral(p: *Parser, res: *Result, qt: QualType, vector: Type.Vector, l_paren: TokenIndex) Error!bool {
+    const gpa = p.comp.gpa;
+    if (res.qt.isInvalid() or qt.isInvalid()) return false;
+    const inner = switch (res.node.get(&p.tree)) {
+        .paren_expr => |x| x.operand,
+        else => return false,
+    };
+    if (inner.get(&p.tree) != .comma_expr) {
+        if (res.qt.is(p.comp, .vector)) return false;
+        try res.coerce(p, qt.unqualified(), l_paren, .init);
+        return true;
+    }
+    const top = p.list_buf.items.len;
+    defer p.list_buf.items.len = top;
+    // The last one is the outermost.
+    var node = inner;
+    while (true) {
+        const last = switch (node.get(&p.tree)) {
+            .comma_expr => |x| x.rhs,
+            else => node,
+        };
+        var elem: Result = .{ .node = last, .qt = last.qt(&p.tree) };
+        if (p.tree.value_map.get(last)) |v| elem.val = v;
+        try elem.coerce(p, vector.elem, l_paren, .init);
+        try elem.saveValue(p);
+        try p.list_buf.append(gpa, elem.node);
+        node = switch (node.get(&p.tree)) {
+            .comma_expr => |x| x.lhs,
+            else => break,
+        };
+    }
+    const items = p.list_buf.items[top..];
+    if (items.len != vector.len) {
+        try p.err(l_paren, .vector_literal_count, .{ vector.len, items.len });
+        return error.ParsingFailed;
+    }
+    std.mem.reverse(Node.Index, items);
+    res.* = .{
+        .qt = qt.unqualified(),
+        .node = try p.addNode(.{ .array_init_expr = .{
+            .l_brace_tok = l_paren,
+            .container_qt = qt.unqualified(),
+            .items = items,
+        } }),
+    };
+    return true;
+}
+
 /// primaryExpr
 ///  : IDENTIFIER
 ///  | keyword_true
@@ -10408,6 +10468,9 @@ fn primaryExpr(p: *Parser, eval: bool) Error!?Result {
                 // Cast (type)unExpr
                 const operand_tok = p.tok_i;
                 var operand = try p.expectResult(try p.unExpr(eval));
+                if (ty.get(p.comp, .vector)) |vector_ty| if (vector_ty.kind == .ext) {
+                    if (try p.vectorLiteral(&operand, ty, vector_ty, l_paren)) return operand;
+                };
                 try operand.lvalConversion(p);
                 try operand.castType(p, ty, operand_tok, l_paren);
                 return operand;
