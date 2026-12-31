@@ -37,7 +37,7 @@ pub const Layout = struct {
         const chain = bytes[header_size + filter.len + buckets.len ..];
         const bits: u32 = @as(u32, layout.word_size) * 8;
         for (hashes, 0..) |h, i| {
-            const word = h / bits % layout.filter;
+            const word = (h / bits) % layout.filter;
             for ([_]u32{ h % bits, (h >> shift) % bits }) |bit| {
                 const byte = switch (endian) {
                     .little => bit / 8,
@@ -85,7 +85,7 @@ test Layout {
         const chains = Layout.header_size + layout.filter * word_size + layout.buckets * 4;
         for (names) |name| {
             const h = hash(name);
-            const bucket = std.mem.readInt(u32, bytes[Layout.header_size + layout.filter * word_size + h % layout.buckets * 4 ..][0..4], endian);
+            const bucket = std.mem.readInt(u32, bytes[Layout.header_size + layout.filter * word_size + (h % layout.buckets) * 4 ..][0..4], endian);
             try std.testing.expect(bucket >= 3);
             var i = bucket - 3;
             while (true) : (i += 1) {

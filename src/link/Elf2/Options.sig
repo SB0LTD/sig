@@ -142,6 +142,14 @@ fn check(
     default_page_size: u64,
 ) error{AlreadyReported}!void {
     const diags = &comp.link_diags;
+    switch (comp.getTarget().cpu.arch) {
+        .aarch64, .aarch64_be => |arch| return diags.fail("the new linker does not support {t}, try -fno-new-linker", .{arch}),
+        .riscv32be, .riscv64be => |arch| return diags.fail("no linker supports {t}", .{arch}),
+        // Their relocations are not written as the objects have them.
+        .riscv32, .riscv64, .loongarch32, .loongarch64 => |arch| if (options.emit_relocs and kind != .REL)
+            return diags.fail("--emit-relocs is not supported for {t}{s}", .{ arch, hint(comp) }),
+        else => {},
+    }
     if (options.linker_script != null or options.defsyms.len != 0) {
         const name = if (options.linker_script != null) "a linker script" else "--defsym";
         if (kind == .REL) return diags.fail("{s} is only for programs and shared libraries", .{name});

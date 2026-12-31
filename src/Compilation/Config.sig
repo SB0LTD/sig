@@ -540,13 +540,10 @@ pub fn resolve(options: Options) ResolveError!Config {
             break :b false;
         }
 
-        // Only the older ELF linker has the relocations of RISC-V.
-        if (target.cpu.arch.isRiscv() and target.ofmt == .elf) {
-            if (options.use_new_linker == true) return error.NewLinkerIncompatibleObjectFormat;
-            break :b false;
-        }
-
         if (options.use_new_linker) |x| break :b x;
+
+        // Sig code for RISC-V only goes into the older ELF linker.
+        if (target.cpu.arch.isRiscv() and target.ofmt == .elf) break :b false;
 
         if (target_util.preferNewLinkerOverLld(target)) break :b true;
 

@@ -58,7 +58,7 @@ pub fn writeFrame(c: *Compress, w: *Writer, input: []const u8) Writer.Error!void
 }
 
 fn writeBlockHeader(w: *Writer, last: bool, kind: u24, size: usize) Writer.Error!void {
-    try w.writeInt(u24, @intFromBool(last) | kind << 1 | @as(u24, @intCast(size)) << 3, .little);
+    try w.writeInt(u24, @intFromBool(last) | (kind << 1) | (@as(u24, @intCast(size)) << 3), .little);
 }
 
 /// Returns null if the block would not get smaller.
@@ -115,9 +115,9 @@ fn writeLiterals(w: *Writer, literals: []const u8) Writer.Error!void {
     if (len < 1 << 5)
         try w.writeByte(@intCast(len << 3))
     else if (len < 1 << 12)
-        try w.writeInt(u16, @intCast(len << 4 | 0b01_00), .little)
+        try w.writeInt(u16, @intCast((len << 4) | 0b01_00), .little)
     else
-        try w.writeInt(u24, len << 4 | 0b11_00, .little);
+        try w.writeInt(u24, (len << 4) | 0b11_00, .little);
     try w.writeAll(literals);
 }
 
