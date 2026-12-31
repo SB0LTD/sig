@@ -500,6 +500,8 @@ pub fn bin(l: *Lower, op: ir.Op, ty: Ty, a: V, b: V) Error!V {
 }
 /// With a constant on the right.
 pub fn binc(l: *Lower, op: ir.Op, ty: Ty, a: V, x: i64) Error!V {
+    // Larger numbers are no operands of instructions.
+    if (ty == .i64 and std.math.cast(i32, x) == null) return l.bin(op, ty, a, try l.con(ty, x));
     return l.add(.{ .op = op, .ty = ty, .a = a, .imm = ir.signExtend(x, ty.bits()) });
 }
 pub fn un(l: *Lower, op: ir.Op, ty: Ty, a: V) Error!V {
@@ -512,6 +514,7 @@ pub fn cmp(l: *Lower, cc: Cc, ty: Ty, a: V, b: V) Error!V {
     return l.add(.{ .op = if (ty.isFloat()) .fcmp else .icmp, .cc = cc, .ty = ty, .a = a, .b = b });
 }
 pub fn cmpc(l: *Lower, cc: Cc, ty: Ty, a: V, x: i64) Error!V {
+    if (ty == .i64 and std.math.cast(i32, x) == null) return l.cmp(cc, ty, a, try l.con(ty, x));
     return l.add(.{ .op = .icmp, .cc = cc, .ty = ty, .a = a, .imm = ir.signExtend(x, ty.bits()) });
 }
 pub fn sel(l: *Lower, ty: Ty, c: V, x: V, y: V) Error!V {

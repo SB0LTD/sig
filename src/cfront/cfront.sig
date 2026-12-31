@@ -414,7 +414,7 @@ pub const two_words = [_][]const u8{ "--param", "-Xpreprocessor", "-Xassembler",
 /// Things that would be missing in the program if they were dropped.
 const refused = [_][]const u8{
     "-fopenmp",          "-fpatchable-function-entry=", "-fsanitize-coverage", "-finstrument-functions",
-    "-fsplit-stack",     "-emit-llvm",                  "-msoft-float",        "-mgeneral-regs-only",
+    "-fsplit-stack",     "-emit-llvm",                  "-msoft-float",
     "-mlong-double-",    "-mcmodel=large",              "-mcmodel=medium",     "-fdirect-access-external-data",
 };
 /// Options of Aro, by how they start.
@@ -540,7 +540,8 @@ fn flags(job: *Job, x: *Flags) Error!void {
         } else if (eql(u8, arg, "-fhosted")) {
             x.freestanding = false;
         } else if (eql(u8, arg, "-Wall") or eql(u8, arg, "-Wextra")) {
-            // Clang's sets of warnings; Aro shows its own.
+            // Clang's sets of warnings; Aro shows its own, the C++ front end has them.
+            if (job.language == .cpp) try x.aro.append(arena, arg);
         } else if (any(arg, &for_aro_exact) or anyStart(arg, &for_aro)) {
             // For the linker.
             if (starts(u8, arg, "-Wl,")) continue;
@@ -1020,14 +1021,14 @@ const Case = struct {
     env: std.process.Environ.Map,
     target: std.Target,
 
-    fn init(comptime triple: []const u8) !Case {
+    fn init(triple: []const u8) !Case {
         var c: Case = .{ .arena = .init(testing.allocator), .env = .init(testing.allocator), .target = undefined };
         errdefer c.deinit();
         var diags: std.sig.system.ResolveTargetDiagnostics = .none;
         const query: std.Target.Query = try .parse(.{
             .arch_os_abi = triple,
             // There is no usual one.
-            .cpu_features = if (comptime std.mem.startsWith(u8, triple, "avr-")) "atmega328p" else null,
+            .cpu_features = if (std.mem.startsWith(u8, triple, "avr-")) "atmega328p" else null,
         });
         c.target = try std.sig.system.resolveTargetQuery(testing.io, c.arena.allocator(), query, &diags);
         return c;
@@ -1106,6 +1107,7 @@ test "flags: what would be missing is refused" {
     for ([_][]const u8{ "-fopenmp", "-fsanitize=address", "-emit-llvm", "-fsanitize=safe-stack", "-fsanitize=shadow-call-stack", "-fcf-protection=full", "-mbranch-protection=gcs" }) |flag| {
         var j = c.job(.c, &.{ "a.c", flag });
         try testing.expectError(error.Failed, compile(&j));
+        if (j.messages.items.len != 1) for (j.messages.items) |m| std.debug.print("{s}: {s}\n", .{ flag, m.text });
         try testing.expectEqual(1, j.messages.items.len);
     }
 }
@@ -1167,7 +1169,7 @@ test "stack protector: which functions, and where the value is" {
         try testing.expect(std.mem.find(u8, basic, t[1]) != null and std.mem.find(u8, basic, t[2]) != null);
         try testing.expect(std.mem.count(u8, basic, t[2]) < std.mem.count(u8, strong, t[2]));
         try testing.expect(std.mem.count(u8, strong, t[2]) < std.mem.count(u8, every, t[2]));
-        _ = try testCompile(&c, source, .c, &.{ level, "-c", "-fPIC", "-fstack-protector-strong" });
+        _ = try testCompile(&c, source, .c, &.{ level, "-c", if (c.target.os.tag == .windows) "-fno-pic" else "-fPIC", "-fstack-protector-strong" });
     };
 }
 

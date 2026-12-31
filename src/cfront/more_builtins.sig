@@ -138,7 +138,8 @@ fn classOf(l: *Lower, node: Node.Index, x: Node.BuiltinCall) Error!Value {
     const inf = form.inf;
     const least = form.least;
     const b = if (rep == .half) v else try l.conv(.bitcast, t, rep.flt, v);
-    const a = try l.binc(.@"and", t, b, @as(i64, std.math.maxInt(i64)) >> @intCast(64 - t.bits()));
+    // A number of 64 bits is no operand of an instruction.
+    const a = try l.bin(.@"and", t, b, try l.con(t, @as(i64, std.math.maxInt(i64)) >> @intCast(64 - t.bits())));
     const minus = try l.cmpc(.slt, t, b, 0);
     const plus = try l.binc(.xor, .i8, minus, 1);
     var r = try l.con(.i8, 0);

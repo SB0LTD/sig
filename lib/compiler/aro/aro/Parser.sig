@@ -7238,6 +7238,10 @@ pub const Result = struct {
             try res.implicitCast(p, .array_to_pointer);
         } else if (p.tree.isLval(res.node)) {
             res.qt = res.qt.unqualified();
+            // The value of an atomic record is a record.
+            if (res.qt.get(p.comp, .atomic)) |inner| if (inner.getRecord(p.comp) != null) {
+                res.qt = inner.unqualified();
+            };
             try res.implicitCast(p, .lval_to_rval);
         }
     }

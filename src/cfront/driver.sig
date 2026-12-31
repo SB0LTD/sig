@@ -143,16 +143,11 @@ pub fn normalize(job: *Job, x: *Flags) Error!void {
             x.short_wchar = arg[2] == 's';
         } else if (eql(u8, arg, "-fopenmp-simd")) {
             // A hint for the vectorizer, and its pragmas are nothing else.
-        } else if (starts(u8, arg, "-fcf-protection=n") or starts(u8, arg, "-mbranch-protection=n") or starts(u8, arg, "-msign-return-address=n")) {
-            // `none`.
-        } else if (starts(u8, arg, "-fcf-protection") or starts(u8, arg, "-mbranch-protection=") or starts(u8, arg, "-msign-return-address=")) {
-            // The object is not marked for it, so systems run it without the protection.
-            try warn(job, "'{s}' has no effect: the code gets no marks for indirect branches", .{arg});
         } else if (cfront.anyStart(arg, &measures) or eql(u8, arg, "-pg") or eql(u8, arg, "-p")) {
             try warn(job, "'{s}' has no effect: the program does not count what it runs", .{arg});
         } else if (general(job.target.cpu.arch, arg)) {
             x.o.general_only = true;
-            if (job.target.cpu.arch == .x86_64) for (x.cpu.arch.allFeaturesList()) |f| {
+            if (job.target.cpu.arch != .aarch64) for (x.cpu.arch.allFeaturesList()) |f| {
                 if (cfront.anyStart(f.llvm_name orelse continue, &.{ "sse", "ssse", "avx", "fma", "f16c" })) x.cpu.features.removeFeature(f.index);
             };
         } else if (cut(u8, arg, "-march=") orelse cut(u8, arg, "-mcpu=")) |name| {
@@ -244,7 +239,7 @@ fn assembler(job: *Job, x: *Flags, words: []const []const u8) Error!void {
 
 /// Whether the option leaves only the general registers.
 fn general(arch: std.Target.Cpu.Arch, arg: []const u8) bool {
-    if (arch != .x86_64 and arch != .aarch64) return false;
+    if (arch != .x86_64 and arch != .x86 and arch != .aarch64) return false;
     if (eql(u8, arg, "-mgeneral-regs-only")) return true;
     // Floats without SSE would travel in other registers than those of the ABI.
     return arch == .x86_64 and cfront.any(arg, &.{ "-mno-sse", "-mno-sse2", "-msoft-float" });
@@ -265,7 +260,7 @@ pub fn checkGeneral(job: *Job, text: []const u8) Error!void {
         }
         if (line.len < 2 or line[1] == '.') continue;
         const found = switch (job.target.cpu.arch) {
-            .x86_64 => std.mem.find(u8, line, "%xmm") != null or std.mem.find(u8, line, "%ymm") != null or std.mem.find(u8, line, "%st") != null or starts(u8, line, "\tfld") or starts(u8, line, "\tfst"),
+            .x86_64, .x86 => std.mem.find(u8, line, "%xmm") != null or std.mem.find(u8, line, "%ymm") != null or std.mem.find(u8, line, "%st") != null or starts(u8, line, "\tfld") or starts(u8, line, "\tfst"),
             else => vectorRegister(line),
         };
         if (found) return job.fail("'{s}' needs a float or vector register, and the options allow only general ones: {s}", .{ name, std.mem.trim(u8, line, "\t ") });
