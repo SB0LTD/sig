@@ -4717,12 +4717,9 @@ pub fn translateC(
     source_path: []const u8,
     translated_basename: []const u8,
     owner_mod: *Module,
-    prog_node: std.Progress.Node,
-    environ_map: *const std.process.Environ.Map,
 ) !TranslateCResult {
     dev.check(.translate_c_command);
 
-    const gpa = comp.gpa;
     const io = comp.io;
     const tmp_basename = r: {
         var x: u64 = undefined;
@@ -4744,50 +4741,12 @@ pub fn translateC(
         break :blk out_dep_path;
     };
 
-    const by_zpm = comp.translatesByZpm(owner_mod);
-    if (by_zpm) if (try comp.translateByZpm(arena, ext, source_path, translated_path, out_dep_path, owner_mod)) |failure| return .{
+    if (!have_cfront) fatal("translate-c is not in this build of the compiler: it was built without zpm's C front end", .{});
+    if (try comp.translateFile(arena, ext, source_path, translated_path, out_dep_path, owner_mod)) |failure| return .{
         .digest = undefined,
         .cache_hit = false,
         .errors = failure,
     };
-
-    var argv: std.ArrayList([]const u8) = .empty;
-    if (!by_zpm) {
-        const target = &owner_mod.resolved_target.result;
-        const sig_lib = try arena.print("--Sig-lib={f}", .{comp.dirs.sig_lib});
-        try argv.appendSlice(arena, &.{ "--Sig-integration", sig_lib, "--", "-x", "c" });
-
-        const resource_path = try comp.dirs.sig_lib.join(arena, &.{"include"});
-        try argv.appendSlice(arena, &.{ "-isystem", resource_path });
-        try comp.addCommonCCArgs(arena, &argv, ext, out_dep_path, owner_mod);
-        try argv.appendSlice(arena, &.{ "-target", try target.zigTriple(arena) });
-
-        const mcpu = mcpu: {
-            var buf: std.ArrayList(u8) = .empty;
-            defer buf.deinit(gpa);
-
-            try buf.print(gpa, "-mcpu={s}", .{target.cpu.model.name});
-
-            // TODO better serialization https://github.com/ziglang/Sig/issues/4584
-            const all_features_list = target.cpu.arch.allFeaturesList();
-            for (all_features_list, 0..) |feature, index_usize| {
-                const index = @as(std.Target.Cpu.Feature.Set.Index, @intCast(index_usize));
-                const is_enabled = target.cpu.features.isEnabled(index);
-
-                const plus_or_minus = "-+"[@intFromBool(is_enabled)];
-                try buf.print(gpa, "{c}{s}", .{ plus_or_minus, feature.name });
-            }
-            break :mcpu try arena.dupe(u8, buf.items);
-        };
-        try argv.append(arena, mcpu);
-
-        try argv.appendSlice(arena, comp.global_cc_argv);
-        try argv.appendSlice(arena, owner_mod.cc_argv);
-        try argv.appendSlice(arena, &.{ source_path, "-o", translated_path });
-    }
-
-    var stdout: []u8 = &.{};
-    if (!by_zpm) try @import("main.sig").translateC(gpa, arena, io, argv.items, environ_map, prog_node, comp.thread_limit, &stdout);
 
     if (out_dep_path) |dep_file_path| add_deps: {
         var diagnostic: Cache.Manifest.AddDiscoveredDepFileDiagnostic = undefined;
@@ -4819,26 +4778,6 @@ pub fn translateC(
         };
     }
 
-    if (stdout.len > 0) {
-        var reader: std.Io.Reader = .fixed(stdout);
-        const MessageHeader = std.sig.Server.Message.Header;
-        const header = reader.takeStruct(MessageHeader, .little) catch |err|
-            fatal("unable to read translate-c MessageHeader: {t}", .{err});
-        const body = reader.take(header.bytes_len) catch |err|
-            fatal("unable to read {d}-byte translate-c message body: {t}", .{ header.bytes_len, err });
-        switch (header.tag) {
-            .error_bundle => {
-                const error_bundle = try std.sig.Server.allocErrorBundle(gpa, body);
-                return .{
-                    .digest = undefined,
-                    .cache_hit = false,
-                    .errors = error_bundle,
-                };
-            },
-            else => fatal("unexpected message type received from translate-c: {t}", .{header.tag}),
-        }
-    }
-
     const bin_digest = man.missDigest();
     const hex_digest = Cache.binToHex(bin_digest);
     const o_sub_path = "o" ++ fs.path.sep_str ++ hex_digest;
@@ -4852,21 +4791,8 @@ pub fn translateC(
     };
 }
 
-/// `-fc-front=zpm` or SIG_C_FRONT=zpm: translate-c reads C with zpm's front end, in this process, and
-/// not with Aro.
-fn translatesByZpm(comp: *const Compilation, mod: *const Module) bool {
-    if (!have_cfront) return false;
-    var name: []const u8 = comp.environ_map.get("SIG_C_FRONT") orelse "";
-    for ([_][]const []const u8{ comp.global_cc_argv, mod.cc_argv }) |list| {
-        for (list) |arg| if (mem.cutPrefix(u8, arg, "-fc-front=")) |own| {
-            name = own;
-        };
-    }
-    return mem.eql(u8, name, "zpm");
-}
-
 /// Writes `source_path` in Sig to `translated_path`. The errors of the source, if there are some.
-fn translateByZpm(
+fn translateFile(
     comp: *Compilation,
     arena: Allocator,
     ext: FileExt,
@@ -4880,7 +4806,7 @@ fn translateByZpm(
     const translate_c = @import("translate_c/translate_c.sig");
     const gpa = comp.gpa;
     var args: std.ArrayList([]const u8) = .empty;
-    try comp.addCommonCCArgs(arena, &args, ext, out_dep_path, mod, .aro);
+    try comp.addCommonCCArgs(arena, &args, ext, out_dep_path, mod);
     try args.appendSlice(arena, comp.global_cc_argv);
     try args.appendSlice(arena, mod.cc_argv);
     try args.appendSlice(arena, &.{ "-c", source_path, "-o", translated_path });

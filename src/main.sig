@@ -5083,8 +5083,6 @@ fn cmdTranslateC(
             c_source_file.src_path,
             translated_basename,
             comp.root_mod,
-            prog_node,
-            environ_map,
         );
 
         if (result.errors.errorMessageCount() != 0) {
@@ -5123,24 +5121,6 @@ fn cmdTranslateC(
         return cleanExit(io);
     }
 }
-
-pub fn translateC(
-    gpa: Allocator,
-    arena: Allocator,
-    io: Io,
-    argv: []const []const u8,
-    environ_map: *const process.Environ.Map,
-    prog_node: std.Progress.Node,
-    thread_limit: usize,
-    capture: ?*[]u8,
-) !void {
-    try jitCmdInner(gpa, arena, io, argv, environ_map, prog_node, thread_limit, .{
-        .cmd_name = "translate-c",
-        .root_src_path = "translate-c/main.sig",
-        .capture = capture,
-    });
-}
-
 
 const SigBuildRoot = struct {
     directory: Cache.Directory,

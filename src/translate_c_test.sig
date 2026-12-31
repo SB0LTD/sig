@@ -1,5 +1,5 @@
-//! Tests of translate-c with zpm's front end. In src/ and not beside the translator, so that
-//! `sig test` can have this file as root, with the modules `aro`, `sig_opt`, `sig_asm` and `sig_cxx`.
+//! Tests of translate-c. In src/ and not beside the translator, so that
+//! `sig test` can have this file as root, with the modules `sig_opt`, `sig_asm`, `sig_pdb` and `sig_cxx`.
 
 const std = @import("std");
 const cfront = @import("cfront/cfront.sig");

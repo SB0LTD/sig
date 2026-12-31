@@ -69,7 +69,7 @@ pub const Job = struct {
     /// What the user calls the output, where `-o` names a file of the cache: for rules of make.
     named: ?[]const u8 = null,
     messages: std.ArrayList(Message) = .empty,
-    /// Gets the checked program instead of a generator of code: translate-c. Always with zpm's front end.
+    /// Gets the checked program instead of a generator of code: translate-c.
     reader: ?@import("cpp.sig").Reader = null,
 
     pub fn fail(job: *Job, comptime fmt: []const u8, args: anytype) error{ OutOfMemory, Failed } {
