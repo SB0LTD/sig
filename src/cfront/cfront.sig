@@ -2230,13 +2230,13 @@ test "C for Linux' eBPF: what is refused" {
         .{ "double g(double x) { return x / 3; }\n", "__divdf3" },
         .{ "struct big { char x[4000]; }; void g(struct big *a, struct big *b) { *a = *b; }\n", "4000 bytes" },
         .{ "static int x; int *y = &x;\n", "only code can have addresses" },
-        .{ program ++ "int f(void *c) { return 0; } int g(void *c) { return f(c); }\n", "is a program" },
+        .{ program ++ "__attribute__((noinline)) int f(void *c) { return 0; } int g(void *c) { return f(c); }\n", "is a program" },
         .{ "extern int x; int g(void) { return x; }\n", ".ksyms" },
         .{ "int g(int (*f)(int)) { return f(3); }\n", "through a pointer" },
         .{ "static struct { int *a; } m __attribute__((section(\".maps\"), used)); void *g(void) { return &m; }\n", "static" },
         .{ "struct s { int a; } __attribute__((preserve_access_index)); int g(struct s *p) { return p->a; }\n", "preserve_access_index" },
         .{ "#pragma clang attribute push(__attribute__((preserve_access_index)), apply_to = record)\nint g;\n", "BPF_NO_PRESERVE_ACCESS_INDEX" },
-        .{ "unsigned __int128 g(unsigned long long a) { return (unsigned __int128)a << 9; }\nint h(void) { return (int)(g(5) >> 70); }\n", "64 bits" },
+        .{ "__attribute__((noinline)) unsigned __int128 g(unsigned long long a) { return (unsigned __int128)a << 9; }\nint h(void) { return (int)(g(5) >> 70); }\n", "64 bits" },
     }) |x| {
         const text = try testRefused(&c, x[0], &.{ "-O2", "-c" });
         if (std.mem.find(u8, text, x[1]) != null) continue;

@@ -1596,7 +1596,7 @@ test "C++ of Visual C++ as text" {
         const text = try testText(arena.allocator(), test_visual, triple, &.{ "-S", "-fno-exceptions", level });
         for ([_][]const u8{
             "\"??_R0?AUA@@@8\":\n", "\"??_R0?AUC@@@8\":\n", "\"??_7A@@6B@\":\n", "\"??_8C@@7B@\":\n", "\t.section .rdata,\"dr\",largest,\"??_7",
-            "\t.section .CRT$XCU,\"dr\"\n", "\t.section .CRT$XCU,\"dr\",associative,\"?shared@@3US@@A\"\n", "_Init_thread_header", "__RTDynamicCast", "??_7type_info@@6B@", "\"??_9A@@",
+            "\t.section \".CRT$XCU\",\"dr\"\n", "\t.section \".CRT$XCU\",\"dr\",associative,\"?shared@@3US@@A\"\n", "_Init_thread_header", "__RTDynamicCast", "??_7type_info@@6B@", "\"??_9A@@",
         }) |part| if (std.mem.find(u8, text, part) == null) {
             std.debug.print("{s}: no '{s}' in:\n{s}\n", .{ triple, part, text });
             return error.TestUnexpectedResult;
