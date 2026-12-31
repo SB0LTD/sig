@@ -109,6 +109,7 @@ const general_registers = [_]u8{ 9, 10, 11, 12, 13, 14, 15, 8, 7, 6, 5, 4, 3, 2,
 const registers: front.AsmRegisters = .{
     .find = &find,
     .gp = &general_registers,
+    .memory = true,
     .saves = true,
 };
 /// Where there is no other way.
@@ -117,6 +118,7 @@ const all_registers: front.AsmRegisters = .{
     .gp = &general_registers,
     // Calls keep only the halves of 8 to 15, and the generator needs the last two.
     .sse = &.{ 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 7, 6, 5, 4, 3, 2, 1, 0 },
+    .memory = true,
     .saves = true,
 };
 fn find(name: []const u8) ?u32 {
@@ -186,6 +188,8 @@ fn assemble(cx: *const front.Ctx, arena: std.mem.Allocator, a: *const front.Asse
                         break :reg .{ .register = v.v() };
                     }
                     const alias: Register.Alias = @fromBackingInt(@intCast(@backingInt(Register.Alias.r0) + @as(ir.Loc, @bitCast(r.loc)).n));
+                    // It is put into the text as it is, like a symbol.
+                    if (r.mem) break :reg .{ .symbol = try arena.print("[{f}]", .{alias.x().fmt()}) };
                     break :reg .{ .register = if (r.ty.size() > 4) alias.x() else alias.w() };
                 },
                 .imm => |k| .{ .immediate = known: {
