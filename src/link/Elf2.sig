@@ -10222,6 +10222,31 @@ fn navType(elf: *const Elf, nav_resolved: InternPool.Nav.Resolved) std.elf.STT {
     else
         .OBJECT;
 }
+
+/// The place of a part of `.ctors` or `.dtors`, which are read backwards: the marks at both ends are
+/// from `crtbegin.o` and `crtend.o`, and the higher the number the earlier the function runs.
+fn constructorOrder(name: []const u8, file: ScriptFile) ?u32 {
+    const rest = std.mem.cutPrefix(u8, name, ".ctors") orelse std.mem.cutPrefix(u8, name, ".dtors") orelse return null;
+    if (rest.len != 0) {
+        if (rest[0] != '.') return null;
+        if (std.fmt.parseUnsigned(u16, rest[1..], 10)) |number| return 2 + @as(u32, number) else |_| {}
+    } else if (file.archive == null) {
+        // `crtbeginS.o`, `crtbeginT.o` and so on
+        const base = std.fs.path.basename(file.name);
+        if (std.mem.startsWith(u8, base, "crtbegin")) return 0;
+        if (std.mem.startsWith(u8, base, "crtend")) return std.math.maxInt(u32);
+    }
+    return 1;
+}
+
+test constructorOrder {
+    try std.testing.expectEqual(0, constructorOrder(".ctors", .{ .name = "lib/crtbeginS.o" }));
+    try std.testing.expectEqual(1, constructorOrder(".ctors", .{ .name = "a.o" }));
+    try std.testing.expectEqual(65436, constructorOrder(".ctors.65434", .{ .name = "a.o" }));
+    try std.testing.expectEqual(std.math.maxInt(u32), constructorOrder(".dtors", .{ .name = "crtend.o" }));
+    try std.testing.expectEqual(null, constructorOrder(".ctors_other", .{ .name = "a.o" }));
+}
+
 fn isBssName(name: []const u8) bool {
     for ([_][]const u8{ ".bss", ".tbss" }) |start| {
         const rest = std.mem.cutPrefix(u8, name, start) orelse continue;
@@ -10292,6 +10317,8 @@ fn mapInputSection(elf: *Elf, opts: struct {
                     if (std.mem.startsWith(u8, opts.name, ".data.")) break :name ".data";
                     if (std.mem.startsWith(u8, opts.name, ".tdata.")) break :name ".tdata";
                     if (std.mem.startsWith(u8, opts.name, ".gcc_except_table.")) break :name ".gcc_except_table";
+                    if (std.mem.startsWith(u8, opts.name, ".ctors.")) break :name ".ctors";
+                    if (std.mem.startsWith(u8, opts.name, ".dtors.")) break :name ".dtors";
                     if (std.mem.startsWith(u8, opts.name, ".ARM.exidx.")) break :name ".ARM.exidx";
                     if (std.mem.startsWith(u8, opts.name, ".ARM.extab.")) break :name ".ARM.extab";
                     if (std.mem.eql(u8, opts.name, ".bss")) break :name ".bss";
@@ -11281,6 +11308,14 @@ fn loadObject(
                     defer section_trace.end();
                     section_trace.addText(name);
 
+                    // Assembly can have these without their type.
+                    if (section.shdr.type == .PROGBITS and elf.ehdrType() != .REL) {
+                        for ([_][]const u8{ ".init_array", ".fini_array", ".preinit_array" }, [_]std.elf.SHT{ .INIT_ARRAY, .FINI_ARRAY, .PREINIT_ARRAY }) |start, sht| {
+                            const rest = std.mem.cutPrefix(u8, name, start) orelse continue;
+                            if (rest.len == 0 or rest[0] == '.') section.shdr.type = sht;
+                        }
+                    }
+
                     // Only `.bss` and `.tbss` take no space in the file: others can be anywhere, for
                     // example between constants (`.openbsd.mutable`).
                     const by_script = elf.opts.placesSections();
@@ -11498,9 +11533,20 @@ fn loadObject(
                                 .custom_section => .custom,
                             };
 
+                            const order = if (elf.ehdrType() == .REL) null else constructorOrder(name, scriptFile(ii.ptr(elf)));
                             const last_header: MappedFile.Node.Index.Optional = switch (section_node_tag) {
                                 .well_known => .none,
                                 .custom => last: {
+                                    if (order) |own| {
+                                        var node_it = shndx_ni.last(&elf.mf);
+                                        break :last while (node_it.unwrap()) |ni| : (node_it = ni.prev(&elf.mf)) {
+                                            const before = switch (elf.getNode(ni)) {
+                                                .input_section => |before_isi| before_isi.ptr(elf),
+                                                else => continue,
+                                            };
+                                            if (constructorOrder(before.sectionName(elf), scriptFile(before.input.ptr(elf))).? <= own) break .wrap(ni);
+                                        } else .none;
+                                    }
                                     var node_it = shndx_ni.last(&elf.mf);
                                     break :last while (node_it.unwrap()) |ni| : (node_it = ni.prev(&elf.mf)) {
                                         if (ni.position(&elf.mf) == .header) break .wrap(ni);
@@ -11557,9 +11603,12 @@ fn loadObject(
                             elf.input_prog_node.increaseEstimatedTotalItems(1);
                             switch (section_node_tag) {
                                 .well_known => {},
-                                .custom => if (ni == shndx_ni.last(&elf.mf).unwrap().?) {
-                                    const offset, const size = ni.location(&elf.mf).resolve(&elf.mf);
-                                    shndx.setSize(elf, offset + size);
+                                .custom => {
+                                    const last_ni = shndx_ni.last(&elf.mf).unwrap().?;
+                                    if (ni == last_ni or order != null) {
+                                        const offset, const size = last_ni.location(&elf.mf).resolve(&elf.mf);
+                                        shndx.setSize(elf, offset + size);
+                                    }
                                 },
                             }
                             section.placement = .{ .progbits = isi };
