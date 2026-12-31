@@ -35,6 +35,8 @@ arena: Allocator,
 options: Options,
 /// What went wrong, one text for each problem. Not empty after `error.LinkFailure`.
 errors: std.ArrayList([]const u8) = .empty,
+/// What the user should know though the image is right, one text for each.
+warnings: std.ArrayList([]const u8) = .empty,
 
 objects: std.ArrayList(Object) = .empty,
 sections: std.ArrayList(Section) = .empty,
@@ -63,6 +65,10 @@ merges: std.array_hash_map.String([]const u8) = .empty,
 section_flags: std.array_hash_map.String(u32) = .empty,
 mismatch_values: std.hash_map.String([]const u8) = .empty,
 manifest_dependencies: std.array_hash_map.String(void) = .empty,
+/// Names that `--wrap` gives to references.
+wrapped: std.hash_map.String([]const u8) = .empty,
+/// The options in the inputs as they are, for `Merge.sig`.
+directive_texts: std.ArrayList([]const u8) = .empty,
 dlls: std.array_hash_map.String(Dll) = .empty,
 imports: std.ArrayList(Import) = .empty,
 delay_dlls: std.array_hash_map.String(void) = .empty,
@@ -78,6 +84,9 @@ headers_size: u32 = 0,
 /// Identifies the image in its debug directory, and in the PDB file that belongs to it.
 debug_guid: [16]u8 = @splat(0),
 timestamp: u32 = 0,
+
+/// Folded sections, for a list of them.
+fold_count: usize = 0,
 
 tls_directory: u32 = none,
 load_config: u32 = none,
@@ -134,6 +143,8 @@ pub const Entry = union(enum) {
 };
 
 pub const Subsystem = struct {
+    pub const native = 1;
+    pub const posix = 7;
     pub const windows_gui = 2;
     pub const windows_cui = 3;
     pub const efi_application = 10;
@@ -167,6 +178,8 @@ pub const Options = struct {
     machine: Machine,
     is_dll: bool = false,
     is_mingw: bool = false,
+    /// The output is another object file, made by `Merge.sig`: everything is kept as it is.
+    makes_object: bool = false,
     /// The name of the image, written into its export table.
     name: []const u8,
     entry: Entry = .default,
@@ -186,13 +199,42 @@ pub const Options = struct {
     dynamic_base: bool = true,
     high_entropy_va: bool = true,
     large_address_aware: bool = true,
+    /// Write base relocations. Without them the image only loads at its image base.
+    relocatable: bool = true,
+    section_alignment: u32 = page_size,
+    file_alignment: u32 = 0x200,
+    /// The version of Windows, which nothing looks at.
+    os_major: u16 = 6,
+    os_minor: u16 = 0,
+    /// More flags for the two fields with characteristics in the headers.
+    extra_dll_flags: u16 = 0,
+    extra_characteristics: u16 = 0,
+    /// The shadow stack may be used.
+    cet_compatible: bool = false,
+    /// Space in front of functions, for patches at run time.
+    function_pad: u32 = 0,
     /// Leave out sections that nothing refers to.
     gc_sections: bool = false,
     /// Keep only one of functions and constants that are equal.
-    fold_identical: bool = false,
+    fold: Fold = .none,
     /// Make undefined symbols 0 instead of an error.
     force_unresolved: bool = false,
+    /// Use the first of several definitions instead of an error.
+    force_multiple: bool = false,
     guard_control_flow: bool = false,
+    guard_longjmp: bool = true,
+    /// The table of places where exceptions continue. Only with `guard_control_flow`.
+    guard_ehcont: bool = false,
+    /// For the field `DependentLoadFlags` of the load configuration.
+    dependent_load_flags: ?u16 = null,
+    /// 32-bit x86: the table with exception handlers.
+    safe_handlers: enum {
+        /// If all objects list theirs.
+        possible,
+        /// An object that does not is an error.
+        required,
+        no,
+    } = .possible,
     /// Keep the `.debug_*` sections of the inputs.
     dwarf: bool = false,
     no_default_libs: bool = false,
@@ -202,7 +244,28 @@ pub const Options = struct {
     alternate_names: []const [2][]const u8 = &.{},
     /// Pairs: a section, and the one that it becomes a part of.
     merges: []const [2][]const u8 = &.{},
+    /// Names of sections, with the attributes that they get.
+    section_flags: []const SectionFlags = &.{},
+    /// Symbols whose sections come first, best first.
+    order: []const []const u8 = &.{},
+    /// Pairs: a symbol, and a number or another symbol.
+    definitions: []const [2][]const u8 = &.{},
+    /// Functions `f` whose uses go to `__wrap_f`, while those of `__real_f` go to `f`.
+    wrap: []const []const u8 = &.{},
+    /// Null: a DLL for MinGW that names no exports exports everything.
+    export_all: ?bool = null,
+    /// Symbols that `export_all` leaves out.
+    excluded_symbols: []const []const u8 = &.{},
+    /// Export `f` for `_f@4`.
+    kill_at: bool = false,
+    /// MinGW: data of a dynamic library can be used without a declaration.
+    auto_import: bool = true,
+    /// Libraries that no object can ask for.
+    disallowed_libs: []const []const u8 = &.{},
     delay_load: []const []const u8 = &.{},
+    /// The program can unload its delayed libraries again.
+    delay_unload: bool = false,
+    manifest: Manifest = .{},
     import_hints: []const ImportHint = &.{},
     library_finder: ?LibraryFinder = null,
     member_reader: ?MemberReader = null,
@@ -217,6 +280,35 @@ pub const Options = struct {
     dos_stub: []const u8 = &default_dos_stub,
     /// How far a call of ARM64 goes. Less only in tests.
     branch_reach: u32 = 1 << 27,
+};
+
+pub const Fold = enum {
+    none,
+    /// Not what a program could tell apart: functions whose address is taken, and constants.
+    safe,
+    all,
+};
+
+pub const SectionFlags = struct {
+    name: []const u8,
+    flags: u32,
+};
+
+pub const Manifest = struct {
+    kind: enum {
+        /// A file, if an object depends on another assembly.
+        needed,
+        no,
+        file,
+        /// A resource of the image.
+        embedded,
+    } = .needed,
+    /// The number of that resource. Null: 2 for a DLL and 1 for a program.
+    id: ?u16 = null,
+    /// Attributes of `requestedExecutionLevel`. Null: nothing about it.
+    execution_level: ?[]const u8 = "level='asInvoker' uiAccess='false'",
+    /// The text of a manifest that ours becomes a part of.
+    input: ?[]const u8 = null,
 };
 
 const default_dos_stub: [64]u8 = stub: {
@@ -250,6 +342,8 @@ pub const Object = struct {
     has_guard_data: bool = false,
     /// 32-bit x86: its list of exception handlers is complete.
     has_safe_handlers: bool = false,
+    /// The value of its symbol `@feat.00`.
+    features: u32 = 0,
 
     pub fn format(object: Object, w: *std.Io.Writer) std.Io.Writer.Error!void {
         if (object.member.len == 0) return w.writeAll(object.path);
@@ -284,6 +378,10 @@ pub const Section = struct {
     live: bool = false,
     /// The equal section that is used instead.
     replacement: u32 = none,
+    /// Of a COMDAT section, the symbol that the choice between several goes by.
+    leader: u32 = none,
+    /// The place in `Options.order`.
+    order: u32 = none,
     /// Orders sections of the same name. 0 for those of the linker.
     group: u64 = 1,
     rva: u32 = 0,
@@ -423,8 +521,7 @@ const directory = struct {
     const count = 16;
 };
 
-const section_alignment = 0x1000;
-const file_alignment = 0x200;
+const page_size = 0x1000;
 /// Windows does not load images with more.
 const max_outputs = 96;
 
@@ -472,6 +569,14 @@ pub fn init(arena: Allocator, options: Options) Error!Linker {
     for (options.merges) |pair| try l.merges.put(arena, pair[0], pair[1]);
     for (options.import_hints) |hint| try l.import_hints.put(arena, hint.symbol, hint);
     for (options.delay_load) |name| try l.delay_dlls.put(arena, try lowerDll(arena, name), {});
+    for (options.section_flags) |section| try l.section_flags.put(arena, section.name, section.flags);
+    for (options.excluded_symbols) |name| try l.excluded_symbols.put(arena, name, {});
+    for (options.disallowed_libs) |name| try l.no_default_libs.put(arena, try libraryName(arena, name), {});
+    for (options.wrap) |name| {
+        const plain = try l.mangled(name);
+        try l.wrapped.put(arena, plain, try l.mangled(try arena.print("__wrap_{s}", .{name})));
+        try l.wrapped.put(arena, try l.mangled(try arena.print("__real_{s}", .{name})), plain);
+    }
     return l;
 }
 
@@ -480,7 +585,11 @@ fn fail(l: *Linker, comptime format: []const u8, args: anytype) Allocator.Error!
     try l.errors.append(l.arena, try l.arena.print(format, args));
 }
 
-fn check(l: *Linker) Error!void {
+fn warn(l: *Linker, comptime format: []const u8, args: anytype) Allocator.Error!void {
+    try l.warnings.append(l.arena, try l.arena.print(format, args));
+}
+
+pub fn check(l: *Linker) Error!void {
     if (l.errors.items.len > 0) return error.LinkFailure;
 }
 
@@ -514,6 +623,8 @@ fn addMember(l: *Linker, path: []const u8, member: []const u8, bytes: []const u8
         .symbols = &.{},
     };
     if (bytes.len < 20) return l.fail("{f}: too short for an object file", .{name});
+    // A static library of ours can have these.
+    if (resources.isRes(bytes)) return l.addInput(.{ .path = path, .bytes = bytes });
     if (std.mem.startsWith(u8, bytes, "BC\xc0\xde") or read32(bytes, 0) == 0x0b17c0de)
         return l.fail("{f}: is LLVM bitcode; this linker does no link-time optimization", .{name});
     if (std.mem.startsWith(u8, bytes, "MZ"))
@@ -594,8 +705,11 @@ const ObjectReader = struct {
             .value = read32(bytes, 8),
             .section = if (r.header.big)
                 @bitCast(read32(bytes, 12))
-            else
-                @as(i16, @bitCast(read16(bytes, 12))),
+            else section: {
+                // An object of the old format can have 65279 sections. The numbers over that are negative.
+                const number = read16(bytes, 12);
+                break :section if (number <= 0xfeff) number else @as(i16, @bitCast(number));
+            },
             .type = read16(bytes, rest),
             .class = bytes[rest + 2],
             .aux = bytes[rest + 3],
@@ -641,6 +755,8 @@ fn isGuard(name: []const u8) bool {
 
 fn addObject(l: *Linker, name: Object, bytes: []const u8, header: ObjectHeader) Error!void {
     const arena = l.arena;
+    if (header.machine == 0xa641 or header.machine == 0xa64e)
+        return l.fail("{f}: made for ARM64EC, which this linker does not support", .{name});
     if (header.machine != 0 and header.machine != @backingInt(l.options.machine))
         return l.fail("{f}: made for another processor (machine type 0x{x})", .{ name, header.machine });
 
@@ -711,6 +827,7 @@ fn addObject(l: *Linker, name: Object, bytes: []const u8, header: ObjectHeader) 
         if (std.mem.eql(u8, section_name, ".drectve")) {
             section.state = .dropped;
             try option_texts.append(arena, section.data);
+            if (l.options.makes_object) try l.directive_texts.append(arena, section.data);
         } else if (isCodeview(section_name)) {
             section.state = .codeview;
         } else if (isGuard(section_name)) {
@@ -718,9 +835,9 @@ fn addObject(l: *Linker, name: Object, bytes: []const u8, header: ObjectHeader) 
             l.objects.items[object_index].has_guard_data = true;
         } else if (l.options.machine == .x86 and std.mem.eql(u8, section_name, ".sxdata")) {
             section.state = .guard;
-        } else if (flags & (scn.remove | scn.info) != 0) {
+        } else if (flags & (scn.remove | scn.info) != 0 and !(l.options.makes_object and flags & scn.remove == 0)) {
             section.state = .dropped;
-        } else if (isDwarf(section_name) and !l.options.dwarf) {
+        } else if (isDwarf(section_name) and !l.options.dwarf and !l.options.makes_object) {
             section.state = .dropped;
         } else if (std.mem.startsWith(u8, section_name, ".idata$")) {
             section.group = gnu_import_group;
@@ -747,6 +864,8 @@ fn addObject(l: *Linker, name: Object, bytes: []const u8, header: ObjectHeader) 
                 return l.fail("{f}: section {d} has a relocation without a symbol", .{ name, number });
         }
     }
+    // Whoever links the new object gets them.
+    if (l.options.makes_object) return;
     for (option_texts.items) |text| try l.addDirectives(name, text);
 }
 
@@ -754,6 +873,9 @@ fn addObjectSymbols(l: *Linker, name: Object, r: ObjectReader, object_index: u32
     const count = r.header.symbol_count;
     const first_section = l.objects.items[object_index].first_section;
     const symbols = l.objects.items[object_index].symbols;
+
+    // The first symbols of COMDAT sections that nobody else can see.
+    var local_leaders: std.ArrayList([2]u32) = .empty;
 
     // Which COMDAT sections stay has to be known before their other symbols are defined, and
     // an associative section can come before the one it belongs to.
@@ -789,9 +911,14 @@ fn addObjectSymbols(l: *Linker, name: Object, r: ObjectReader, object_index: u32
         }
         if (section.comdat != .waiting) continue;
         section.comdat = .kept;
-        if (raw.class != RawSymbol.external) continue;
-        if (l.options.is_mingw and mingwParentName(section.name) != null) continue;
+        if (raw.class != RawSymbol.external or
+            (l.options.is_mingw and mingwParentName(section.name) != null))
+        {
+            try local_leaders.append(l.arena, .{ section_index, i });
+            continue;
+        }
         symbols[i] = try l.addLeader(name, object_index, section_index, raw);
+        l.sections.items[section_index].leader = symbols[i];
     }
 
     for (0..r.header.section_count) |n| {
@@ -866,8 +993,10 @@ fn addObjectSymbols(l: *Linker, name: Object, r: ObjectReader, object_index: u32
                 try l.define(symbols[i], definition);
             } else {
                 symbols[i] = try l.addSymbol(definition);
-                if (raw.section == -1 and std.mem.eql(u8, raw.name, "@feat.00"))
+                if (raw.section == -1 and std.mem.eql(u8, raw.name, "@feat.00")) {
                     l.objects.items[object_index].has_safe_handlers = raw.value & 1 != 0;
+                    l.objects.items[object_index].features = raw.value;
+                }
             }
         } else if (raw.class == RawSymbol.external and raw.value > 0) {
             symbols[i] = try l.global(raw.name);
@@ -883,12 +1012,14 @@ fn addObjectSymbols(l: *Linker, name: Object, r: ObjectReader, object_index: u32
                 .defined, .absolute => {},
             }
         } else if (is_external) {
-            symbols[i] = try l.global(raw.name);
+            symbols[i] = try l.global(l.wrapped.get(raw.name) orelse raw.name);
             if (raw.class == RawSymbol.external) try l.reference(symbols[i]);
         } else {
             symbols[i] = try l.addSymbol(.{ .name = raw.name, .object = object_index });
         }
     }
+
+    for (local_leaders.items) |leader| l.sections.items[leader[0]].leader = symbols[leader[1]];
 
     // The fallback of a weak symbol can come after it.
     i = 0;
@@ -974,6 +1105,7 @@ fn define(l: *Linker, index: u32, definition: Symbol) Error!void {
 }
 
 fn failDuplicate(l: *Linker, old: Symbol, new: Symbol) Error!void {
+    if (l.options.force_multiple) return l.warn("symbol {s} is defined more than once, and the first definition is used", .{old.name});
     if (old.object == none or new.object == none)
         return l.fail("symbol {s} is defined more than once", .{old.name});
     try l.fail("symbol {s} is defined more than once: in {f} and in {f}", .{
@@ -1013,6 +1145,7 @@ fn addLeader(
     const new = l.sections.items[section_index];
     if (old.comdat == .no) {
         try l.failDuplicate(old_symbol, definition);
+        l.drop(section_index);
         return index;
     }
     const selection: @TypeOf(new.selection) = if (old.selection == new.selection)
@@ -1031,6 +1164,7 @@ fn addLeader(
         select.any => false,
         select.no_duplicates => {
             try l.failDuplicate(old_symbol, definition);
+            l.drop(section_index);
             return index;
         },
         select.same_size => if (old.size == new.size) false else {
@@ -1070,7 +1204,7 @@ fn addDirectives(l: *Linker, name: Object, text: []const u8) Error!void {
     var tokens: directives.Tokenizer = .init(text);
     while (try tokens.next(arena)) |token| {
         const directive = directives.parse(token) orelse {
-            try l.fail("{f}: unknown linker option {s}", .{ name, token });
+            try l.warn("{f}: the linker option {s} in it is not known and has no effect", .{ name, token });
             continue;
         };
         l.addDirective(name, directive) catch |err| switch (err) {
@@ -1153,6 +1287,11 @@ fn addDirective(l: *Linker, name: Object, directive: directives.Directive) !void
         .include => {
             if (value.len == 0) return error.InvalidOption;
             try l.addRoot(try l.global(value));
+        },
+        .manifestuac => if (value.len > 0) {
+            if (std.ascii.eqlIgnoreCase(value, "no")) {
+                l.options.manifest.execution_level = null;
+            } else l.options.manifest.execution_level = value;
         },
         .manifestdependency => try l.manifest_dependencies.put(arena, value, {}),
         .merge => {
@@ -1615,8 +1754,11 @@ fn find(l: *const Linker, name: []const u8) ?u32 {
 }
 
 /// The symbol of a function or variable that is called `name` in C. 32-bit x86 has the size of the
-/// arguments in the names of some functions, which nobody writes in a definition file.
+/// arguments in the names of some functions, and C++ has the types of everything. Nobody writes that
+/// in a definition file.
 fn decorated(l: *Linker, name: []const u8) Error![]const u8 {
+    if (l.hasDefinition(name)) return name;
+    if (try l.cppFunction(name)) |full| return full;
     if (l.options.machine != .x86 or l.find(name) != null) return name;
     const full = try l.mangled(name);
     if (l.hasDefinition(full)) return full;
@@ -1626,6 +1768,23 @@ fn decorated(l: *Linker, name: []const u8) Error![]const u8 {
         if (std.mem.eql(u8, decorate.undecorate(symbol.name), name)) return symbol.name;
     }
     return full;
+}
+
+/// The global function `name` of C++ by the rules of Microsoft, if there is one of that name.
+fn cppFunction(l: *Linker, name: []const u8) Error!?[]const u8 {
+    if (name.len == 0 or name[0] == '?' or l.hasDefinition(try l.mangled(name))) return null;
+    const start = try l.arena.print("?{s}@@Y", .{name});
+    var found: ?[]const u8 = null;
+    for (l.symbols.items) |symbol| {
+        if (!symbol.is_global or symbol.kind == .undefined) continue;
+        if (!std.mem.startsWith(u8, symbol.name, start)) continue;
+        if (found) |other| {
+            try l.fail("{s} can be {s} or {s}: give the full name", .{ name, other, symbol.name });
+            return found;
+        }
+        found = symbol.name;
+    }
+    return found;
 }
 
 /// Defined, or in an archive.
@@ -1712,7 +1871,7 @@ fn tryFallbacks(l: *Linker) Error!bool {
                 }
                 if (l.symbols.items[other].kind != .undefined) continue;
             }
-        } else if (l.options.is_mingw) {
+        } else if (l.options.is_mingw and l.options.auto_import) {
             // Data of a dynamic library that was not declared as an import.
             if (l.find(try l.arena.print(imp_prefix ++ "{s}", .{symbol.name}))) |other| {
                 if (l.symbols.items[other].kind == .lazy) {
@@ -1721,6 +1880,16 @@ fn tryFallbacks(l: *Linker) Error!bool {
                     continue;
                 }
                 if (l.symbols.items[other].kind != .undefined) continue;
+            }
+        }
+        if (l.options.machine == .x86 and l.options.is_mingw and plain == null) {
+            // Definition files of GNU often lack the size of the arguments.
+            if (try l.otherDecoration(index)) |other| {
+                try l.warn("{s} is used for {s}", .{ l.symbols.items[other].name, symbol.name });
+                l.symbols.items[index].fallback = other;
+                try l.reference(other);
+                progress = true;
+                continue;
             }
         }
         const wanted = plain orelse symbol.name;
@@ -1742,6 +1911,25 @@ fn tryFallbacks(l: *Linker) Error!bool {
         }
     }
     return progress;
+}
+
+/// `_f@4` for an undefined `_f`, or the other way round.
+fn otherDecoration(l: *Linker, index: u32) Error!?u32 {
+    const name = l.symbols.items[index].name;
+    if (name.len < 2 or name[0] != '_') return null;
+    const plain = decorate.undecorate(name);
+    const without = try l.mangled(plain);
+    if (without.len != name.len) {
+        if (!l.hasDefinition(without)) return null;
+        return l.find(without);
+    }
+    const start = try l.arena.print("_{s}@", .{plain});
+    for (l.symbols.items, 0..) |symbol, i| {
+        if (!symbol.is_global or symbol.kind == .undefined) continue;
+        if (!std.mem.startsWith(u8, symbol.name, start)) continue;
+        if (std.mem.eql(u8, decorate.undecorate(symbol.name), plain)) return @intCast(i);
+    }
+    return null;
 }
 
 /// Follows weak and alternate names to the symbol that is used.
@@ -1792,7 +1980,14 @@ fn chooseEntry(l: *Linker) Error!void {
         }
     } else if (is_efi) {
         name = try l.mangled("EfiMain");
-    } else {
+    } else if (o.subsystem == Subsystem.native) {
+        // Drivers, and programs that run before Windows does.
+        const startup = if (o.machine == .x86) "_NtProcessStartup@4" else "NtProcessStartup";
+        if (l.hasDefinition(startup)) name = startup;
+    } else if (o.subsystem == Subsystem.posix) {
+        name = try l.mangled("__PosixProcessStartup");
+    }
+    if (name == null and !o.is_dll and !is_efi) {
         // First by what the subsystem calls for, then by what there is.
         if (!o.no_default_libs) for ([_]bool{ true, false }) |strict| {
             for (entry_points) |point| {
@@ -1842,12 +2037,14 @@ fn chooseEntry(l: *Linker) Error!void {
 pub fn link(l: *Linker) Error![]u8 {
     try l.check();
     const o = &l.options;
+    try l.checkOptions();
     if (o.image_base == null and o.is_dll)
         o.image_base = if (o.machine.is64()) 0x1_8000_0000 else 0x1000_0000;
     const image_base_name = try l.mangled("__ImageBase");
     try l.define(try l.global(image_base_name), .{ .name = image_base_name, .kind = .defined });
     for (o.include) |name| try l.addRoot(try l.global(name));
     try l.exports.insertSlice(l.arena, 0, o.exports);
+    for (o.definitions) |pair| try l.defineByOption(pair[0], pair[1]);
 
     try l.load();
     try l.chooseEntry();
@@ -1861,31 +2058,45 @@ pub fn link(l: *Linker) Error![]u8 {
         if (l.find(try l.mangled("_tls_index"))) |index| try l.reference(index);
     }
     try l.resolve();
+    if (o.safe_handlers == .required and o.machine == .x86) for (l.objects.items) |object| {
+        if (!object.has_safe_handlers) try l.fail("{f}: does not list its exception handlers", .{object});
+    };
     try l.check();
     if (o.image_base == null) o.image_base = if (o.machine.is64()) 0x1_4000_0000 else 0x40_0000;
     if (o.image_base.? & 0xffff != 0)
         return l.failNow("the image base 0x{x} is not a multiple of 64 KiB", .{o.image_base.?});
+    if (!o.machine.is64()) {
+        const sizes = [_]u64{ o.image_base.?, o.stack_reserve, o.stack_commit, o.heap_reserve, o.heap_commit };
+        for (sizes) |size| if (size > std.math.maxInt(u32))
+            return l.failNow("the image base or size 0x{x} is too large for a 32-bit program", .{size});
+    }
 
     try l.defineCommons();
     try l.defineLocalImports();
     if (o.is_mingw) try l.defineMingw();
     if (l.hasTls() and !l.isDefined(tls_name)) try l.makeTlsDirectory(tls_name);
     try l.defineGuardSymbols();
-    if (o.is_mingw and o.is_dll and l.exports.items.len == 0) try l.exportAll();
-    if (l.isDefined(tls_name)) l.tls_directory = l.find(tls_name).?;
-    if (l.isDefined(load_config_name)) l.load_config = l.find(load_config_name).?;
+    if (o.export_all orelse (o.is_mingw and o.is_dll and l.exports.items.len == 0)) try l.exportAll();
+    if (l.isInSection(tls_name)) l.tls_directory = l.find(tls_name).?;
+    if (l.isInSection(load_config_name)) l.load_config = l.find(load_config_name).?;
+    if (l.load_config == none) {
+        if (o.guard_control_flow) try l.warn("control flow guard needs the symbol _load_config_used of a C runtime, and there is none", .{});
+        if (o.dependent_load_flags != null) return l.failNow("flags for dependent libraries need the symbol _load_config_used of a C runtime", .{});
+    }
+    try l.findOrder();
 
     try l.mark();
     try l.reportUndefined();
     try l.check();
-    if (o.fold_identical) try l.fold();
+    if (o.fold != .none) try l.foldEqual();
 
     if (o.guard_control_flow) try l.buildGuardTables();
-    if (o.machine == .x86) try l.buildHandlerTable();
+    if (o.machine == .x86 and o.safe_handlers != .no) try l.buildHandlerTable();
     try l.buildPseudoRelocs();
     try l.buildImports();
     try l.buildDelayImports();
     try l.buildExports();
+    try l.addManifest();
     try l.buildResources();
     try l.buildDebugDirectory();
     try l.check();
@@ -1894,6 +2105,68 @@ pub fn link(l: *Linker) Error![]u8 {
     try l.writeImage();
     try l.check();
     return l.image;
+}
+
+/// What cannot be in one image together.
+fn checkOptions(l: *Linker) Error!void {
+    const o = &l.options;
+    if (!std.math.isPowerOfTwo(o.section_alignment) or !std.math.isPowerOfTwo(o.file_alignment) or
+        o.file_alignment > 0x1_0000 or o.section_alignment > 0x1000_0000 or o.section_alignment < 16)
+    {
+        return l.failNow("sections cannot be aligned to {d} in memory and {d} in the file", .{ o.section_alignment, o.file_alignment });
+    }
+    if (o.section_alignment < page_size) {
+        // Windows maps such an image as one piece: everything has the same place in the file.
+        o.file_alignment = o.section_alignment;
+    } else if (o.file_alignment > o.section_alignment) {
+        return l.failNow("the alignment in the file, {d}, is more than that in memory, {d}", .{ o.file_alignment, o.section_alignment });
+    }
+    if (o.dos_stub.len < 64 or o.dos_stub.len % 8 != 0 or !std.mem.startsWith(u8, o.dos_stub, "MZ"))
+        return l.failNow("the DOS program in front of the image is damaged", .{});
+    if (!o.relocatable) o.dynamic_base = false;
+    const is_efi = if (o.subsystem) |subsystem| subsystem >= 10 and subsystem <= 13 else false;
+    if (o.machine == .aarch64 and !o.dynamic_base and !is_efi)
+        try l.warn("Windows for ARM64 only loads images that can be anywhere", .{});
+}
+
+/// `--defsym`: a number or another symbol.
+fn defineByOption(l: *Linker, name: []const u8, value: []const u8) Error!void {
+    const full = try l.mangled(name);
+    const index = try l.global(full);
+    if (std.fmt.parseUnsigned(u64, value, 0)) |number| {
+        return l.define(index, .{ .name = full, .kind = .absolute, .value = number });
+    } else |err| switch (err) {
+        error.Overflow => return l.fail("the value {s} of symbol {s} is too large", .{ value, name }),
+        error.InvalidCharacter => {},
+    }
+    if (std.mem.findAny(u8, value, "+-*/() ") != null)
+        return l.fail("the value of symbol {s} has to be a number or one other symbol, not {s}", .{ name, value });
+    const other = try l.global(try l.mangled(value));
+    const symbol = &l.symbols.items[index];
+    switch (symbol.kind) {
+        .undefined, .lazy => {},
+        else => return l.fail("symbol {s} is defined more than once", .{name}),
+    }
+    if (other == index) return l.fail("symbol {s} is defined as itself", .{name});
+    symbol.kind = .undefined;
+    symbol.fallback = other;
+    try l.reference(other);
+}
+
+/// Gives sections their places in the list of the user.
+fn findOrder(l: *Linker) Error!void {
+    for (l.options.order, 0..) |name, place| {
+        const index = l.find(name) orelse l.find(try l.mangled(name)) orelse {
+            try l.warn("symbol {s} of the order file does not exist", .{name});
+            continue;
+        };
+        const symbol = l.symbols.items[l.followed(index)];
+        if (symbol.kind != .defined or symbol.section == none) continue;
+        const section = &l.sections.items[symbol.section];
+        if (section.comdat == .no) {
+            try l.warn("symbol {s} of the order file has no section of its own", .{name});
+        } else if (section.order == none) section.order = @intCast(place);
+    }
 }
 
 fn failNow(l: *Linker, comptime format: []const u8, args: anytype) Error {
@@ -1907,6 +2180,12 @@ fn isDefined(l: *const Linker, name: []const u8) bool {
         .defined, .absolute, .common => true,
         .undefined, .lazy => false,
     };
+}
+
+/// Defined, and not just as a number.
+fn isInSection(l: *const Linker, name: []const u8) bool {
+    const symbol = l.symbols.items[l.followed(l.find(name) orelse return false)];
+    return symbol.kind == .defined and symbol.section != none;
 }
 
 fn isTlsName(name: []const u8) bool {
@@ -2010,6 +2289,7 @@ fn defineMingw(l: *Linker) Error!void {
     while (index < l.symbols.items.len) : (index += 1) {
         const symbol = l.symbols.items[index];
         if (symbol.kind != .undefined or !symbol.referenced or symbol.fallback != none) continue;
+        if (!l.options.auto_import) break;
         const imp = l.find(try l.arena.print(imp_prefix ++ "{s}", .{symbol.name})) orelse continue;
         const slot = l.symbols.items[imp];
         if (slot.kind != .defined) continue;
@@ -2101,6 +2381,7 @@ const guard_names = [_]GuardNames{
     .{ .prefix = ".gfids", .table = "__guard_fids_table", .count = "__guard_fids_count" },
     .{ .prefix = ".giats", .table = "__guard_iat_table", .count = "__guard_iat_count" },
     .{ .prefix = ".gljmp", .table = "__guard_longjmp_table", .count = "__guard_longjmp_count" },
+    .{ .prefix = ".gehcont", .table = "__guard_eh_cont_table", .count = "__guard_eh_cont_count" },
 };
 
 fn defineAbsolute(l: *Linker, name: []const u8, value: u64) Error!void {
@@ -2116,20 +2397,25 @@ fn defineAbsolute(l: *Linker, name: []const u8, value: u64) Error!void {
 /// The load configuration of the C runtime refers to tables that only the linker can make.
 fn defineGuardSymbols(l: *Linker) Error!void {
     if (l.options.guard_control_flow) {
-        for (guard_names, &l.guard_tables) |names, *table| {
+        for (guard_names, &l.guard_tables, 0..) |names, *table, kind| {
+            if (kind == 2 and !l.options.guard_longjmp) continue;
+            if (kind == 3 and !l.options.guard_ehcont) continue;
             const index = l.find(try l.mangled(names.table)) orelse continue;
             if (l.symbols.items[index].kind != .undefined) continue;
             table.* = try l.makeSection(.{ .name = ".rdata$~guard", .alignment = 4 });
             try l.define(index, .{ .name = names.table, .kind = .defined, .section = table.* });
         }
-        // Checks are in place, there is a table of functions, and one for longjmp.
-        try l.defineAbsolute("__guard_flags", 0x100 | 0x400 | 0x1_0000);
+        // Checks are in place, and there is a table of functions.
+        var flags: u64 = 0x100 | 0x400;
+        if (l.options.guard_longjmp) flags |= 0x1_0000;
+        if (l.options.guard_ehcont) flags |= 0x40_0000;
+        try l.defineAbsolute("__guard_flags", flags);
     }
     for (guard_names) |names| {
         try l.defineAbsolute(names.table, 0);
         try l.defineAbsolute(names.count, 0);
     }
-    if (l.options.machine == .x86 and l.hasSafeHandlers()) {
+    if (l.options.machine == .x86 and l.options.safe_handlers != .no and l.hasSafeHandlers()) {
         const name = try l.mangled("__safe_se_handler_table");
         if (l.find(name)) |index| if (l.symbols.items[index].kind == .undefined) {
             l.handler_table = try l.makeSection(.{ .name = ".rdata$~guard", .alignment = 4 });
@@ -2137,8 +2423,7 @@ fn defineGuardSymbols(l: *Linker) Error!void {
         };
     }
     for ([_][]const u8{
-        "__guard_flags",              "__guard_eh_cont_table",
-        "__guard_eh_cont_count",      "__enclave_config",
+        "__guard_flags",               "__enclave_config",
         "__dynamic_value_reloc_table", "__safe_se_handler_table",
         "__safe_se_handler_count",
     }) |name| try l.defineAbsolute(name, 0);
@@ -2146,6 +2431,8 @@ fn defineGuardSymbols(l: *Linker) Error!void {
 
 /// Without a list of exports, the DLLs of MinGW export everything of their own.
 fn exportAll(l: *Linker) Error!void {
+    var given: std.hash_map.String(void) = .empty;
+    for (l.exports.items) |e| try given.put(l.arena, e.symbol, {});
     var index: u32 = 0;
     while (index < l.symbols.items.len) : (index += 1) {
         const symbol = l.symbols.items[index];
@@ -2156,6 +2443,7 @@ fn exportAll(l: *Linker) Error!void {
         if (isRuntimeFile(l.objects.items[symbol.object])) continue;
         if (isRuntimeSymbol(symbol.name)) continue;
         const plain = if (l.options.machine == .x86) std.mem.cutPrefix(u8, symbol.name, "_") orelse symbol.name else symbol.name;
+        if (given.contains(symbol.name)) continue;
         if (l.excluded_symbols.contains(plain) or l.excluded_symbols.contains(symbol.name)) continue;
         try l.exports.append(l.arena, .{
             .name = plain,
@@ -2308,7 +2596,10 @@ fn noteUndefined(l: *Linker, symbol: u32, section: u32) Error!void {
 }
 
 fn reportUndefined(l: *Linker) Error!void {
-    if (l.options.force_unresolved) return;
+    if (l.options.force_unresolved) {
+        for (l.undefined_uses.keys()) |index| try l.warn("undefined symbol: {s} (its address is 0)", .{l.symbols.items[index].name});
+        return;
+    }
     for (l.undefined_uses.keys(), l.undefined_uses.values()) |index, uses| {
         const name = l.symbols.items[index].name;
         var text: []const u8 = "";
@@ -2328,7 +2619,7 @@ fn addPseudoReloc(l: *Linker, section: u32, reloc: Reloc, symbol: u32) Error!voi
     const bits: u8 = switch (l.options.machine) {
         .x86_64 => switch (reloc.type) {
             1 => 64,
-            2, 4 => 32,
+            2, 4...9 => 32,
             else => 0,
         },
         .aarch64 => switch (reloc.type) {
@@ -2394,11 +2685,58 @@ fn canFold(section: Section) bool {
         section.flags & scn.write == 0 and !isDwarf(section.name) and section.size > 0;
 }
 
+/// What `Fold.safe` may fold: constants without an identity of their own, unwind data (as a part of
+/// its function), and functions that are only called.
+fn canFoldSafely(l: *const Linker, section: Section, address_taken: bool) bool {
+    if (section.flags & scn.execute != 0) return !address_taken;
+    if (section.leader == none) return false;
+    const name = l.symbols.items[section.leader].name;
+    for ([_][]const u8{ "??_7", "??_C@", "__real@", "__xmm@", "__ymm@", "__zmm@" }) |prefix| {
+        if (std.mem.startsWith(u8, name, prefix)) return true;
+    }
+    return false;
+}
+
+/// Whether the relocation is the target of a call or a jump. Anything else gives the program an
+/// address that it can compare with others.
+fn isBranch(l: *const Linker, section: Section, reloc: Reloc) bool {
+    switch (l.options.machine) {
+        .aarch64 => return reloc.type == 3 or reloc.type == 0xf or reloc.type == 0x10,
+        .x86_64 => if (reloc.type != 4) return false,
+        .x86 => if (reloc.type != 0x14) return false,
+    }
+    // call, jmp or a conditional jump right before the field. No other instruction with a relative
+    // address has these bytes there.
+    const at = reloc.offset;
+    if (at < 1 or at > section.data.len) return false;
+    if (section.data[at - 1] & 0xfe == 0xe8) return true;
+    return at >= 2 and section.data[at - 2] == 0x0f and section.data[at - 1] & 0xf0 == 0x80;
+}
+
+/// By section: whether something other than a call refers to it.
+fn findTakenAddresses(l: *Linker) Error![]bool {
+    const taken = try l.arena.alloc(bool, l.sections.items.len);
+    @memset(taken, false);
+    for (l.sections.items) |section| {
+        if (!section.live or section.state != .active or isDwarf(section.name)) continue;
+        const name = baseName(section.name);
+        if (std.mem.eql(u8, name, ".pdata") or std.mem.eql(u8, name, ".xdata") or std.mem.eql(u8, name, ".eh_frame")) continue;
+        for (0..relocCount(section)) |i| {
+            const reloc = relocAt(section, i);
+            const symbol = l.symbols.items[l.relocSymbol(section, reloc)];
+            if (symbol.kind != .defined or symbol.section == none) continue;
+            if (section.flags & scn.execute == 0 or !l.isBranch(section, reloc)) taken[symbol.section] = true;
+        }
+    }
+    return taken;
+}
+
 /// Two sections are equal if their contents are, and their relocations refer to equal things. That
 /// is a circular definition when functions call each other, so this starts with all of them equal
 /// and splits the classes until nothing changes.
-fn fold(l: *Linker) Error!void {
+fn foldEqual(l: *Linker) Error!void {
     const arena = l.arena;
+    const taken: ?[]const bool = if (l.options.fold == .safe) try l.findTakenAddresses() else null;
     const count = l.sections.items.len;
     var classes = try arena.alloc(u64, count);
     var next = try arena.alloc(u64, count);
@@ -2406,6 +2744,7 @@ fn fold(l: *Linker) Error!void {
     for (l.sections.items, classes, 0..) |section, *class, i| {
         class.* = 0;
         if (!canFold(section)) continue;
+        if (taken) |list| if (!l.canFoldSafely(section, list[i])) continue;
         class.* = 1;
         try candidates.append(arena, @intCast(i));
     }
@@ -2445,6 +2784,7 @@ fn fold(l: *Linker) Error!void {
         if (first.size != section.size or !std.mem.eql(u8, first.data, section.data)) continue;
         section.replacement = gop.value_ptr.*;
         section.live = false;
+        l.fold_count += 1;
         l.sections.items[gop.value_ptr.*].alignment = @max(first.alignment, section.alignment);
         var child = section.first_child;
         while (child != none) : (child = l.sections.items[child].next_child) {
@@ -2500,6 +2840,83 @@ fn hashSection(l: *const Linker, hasher: *std.hash.Wyhash, classes: []const u64,
         }
         hashInt(hasher, symbol.value);
     }
+}
+
+/// `--print-gc-sections` and `--print-icf-sections`: what is not in the image.
+pub fn writeRemoved(l: *const Linker, w: *std.Io.Writer, unused: bool, equal: bool) std.Io.Writer.Error!void {
+    for (l.sections.items) |section| {
+        if (section.object == none or section.live or section.state != .active) continue;
+        const object = l.objects.items[section.object];
+        if (section.replacement != none) {
+            if (!equal) continue;
+            const other = l.sections.items[section.replacement];
+            try w.print("removing section {f}:({s}), which is equal to {f}:({s})\n", .{
+                object, section.name, l.objects.items[other.object], other.name,
+            });
+        } else if (unused and l.isUnused(section)) {
+            try w.print("removing unused section {f}:({s})\n", .{ object, section.name });
+        }
+    }
+}
+
+/// Not a part of a function that was folded.
+fn isUnused(l: *const Linker, section: Section) bool {
+    var at = section;
+    for (0..64) |_| {
+        if (at.replacement != none) return false;
+        if (at.parent == none) return true;
+        at = l.sections.items[at.parent];
+    }
+    return true;
+}
+
+/// `--print-map`: where everything is.
+pub fn writeMap(l: *const Linker, w: *std.Io.Writer) (std.Io.Writer.Error || Allocator.Error)!void {
+    // The symbols of each section, linked, in the order of their addresses.
+    const Item = struct { section: u32, value: u64, symbol: u32 };
+    var items: std.ArrayList(Item) = .empty;
+    for (l.symbols.items, 0..) |symbol, i| {
+        if (symbol.kind != .defined or symbol.section == none or symbol.name.len == 0 or symbol.object == none) continue;
+        const section = l.sections.items[symbol.section];
+        if (!section.live or std.mem.eql(u8, section.name, symbol.name)) continue;
+        try items.append(l.arena, .{ .section = symbol.section, .value = symbol.value, .symbol = @intCast(i) });
+    }
+    std.mem.sort(Item, items.items, {}, struct {
+        fn lessThan(_: void, a: Item, b: Item) bool {
+            if (a.section != b.section) return a.section < b.section;
+            return a.value < b.value;
+        }
+    }.lessThan);
+    const starts = try l.arena.alloc(u32, l.sections.items.len);
+    @memset(starts, none);
+    for (items.items, 0..) |item, i| {
+        if (starts[item.section] == none) starts[item.section] = @intCast(i);
+    }
+
+    try w.writeAll("         Address     Size Align Out     In      Symbol\n");
+    for (l.outputs.items) |output| {
+        try l.writeMapLine(w, output.rva, output.virtual_size, l.options.section_alignment);
+        try w.print("{s}\n", .{output.name});
+        for (output.sections.items) |index| {
+            const section = l.sections.items[index];
+            if (section.size == 0) continue;
+            try l.writeMapLine(w, section.rva, section.size, section.alignment);
+            if (section.object == none)
+                try w.print("        <linker>:({s})\n", .{section.name})
+            else
+                try w.print("        {f}:({s})\n", .{ l.objects.items[section.object], section.name });
+            if (index >= starts.len or starts[index] == none) continue;
+            for (items.items[starts[index]..]) |item| {
+                if (item.section != index) break;
+                try l.writeMapLine(w, section.rva +% @as(u32, @truncate(item.value)), 0, 1);
+                try w.print("                {s}\n", .{l.symbols.items[item.symbol].name});
+            }
+        }
+    }
+}
+
+fn writeMapLine(l: *const Linker, w: *std.Io.Writer, rva: u32, size: u32, alignment: u32) std.Io.Writer.Error!void {
+    try w.print("{x:>16} {x:>8} {d:>5} ", .{ l.options.image_base.? + rva, size, alignment });
 }
 
 /// The section that is in the image for the section `index`.
@@ -2737,6 +3154,10 @@ fn buildDelayImports(l: *Linker) Error!void {
     const pointer = machine.pointerSize();
     const rva = machine.rvaReloc();
     var any = false;
+    for (l.delay_dlls.keys()) |name| {
+        if (l.dlls.contains(name)) continue;
+        try l.warn("nothing is imported from {s}, which is to be loaded late", .{name});
+    }
     for (l.dlls.values(), 0..) |dll, i| {
         const dll_index: u32 = @intCast(i);
         if (!dll.delayed) continue;
@@ -2772,28 +3193,48 @@ fn buildDelayImports(l: *Linker) Error!void {
         const slot_symbol = try l.sectionSymbol(imports[0].slot);
         const descriptor = try l.zeros(32);
         write32(descriptor, 0, 1);
+        var descriptor_relocs: std.ArrayList(Reloc) = .empty;
+        try descriptor_relocs.appendSlice(arena, &.{
+            .{ .offset = 4, .symbol = dll_symbol, .type = rva },
+            .{ .offset = 8, .symbol = handle_symbol, .type = rva },
+            .{ .offset = 12, .symbol = slot_symbol, .type = rva },
+            .{ .offset = 16, .symbol = names_symbol, .type = rva },
+        });
+        // What the slots are at the start, to put it back.
+        const originals = if (l.options.delay_unload) try l.makeSection(.{
+            .name = ".rdata$~delay",
+            .data = try l.zeros(pointer * (imports.len + 1)),
+            .alignment = pointer,
+            .live = true,
+        }) else none;
+        if (originals != none) try descriptor_relocs.append(arena, .{
+            .offset = 24,
+            .symbol = try l.sectionSymbol(originals),
+            .type = rva,
+        });
         const descriptor_symbol = try l.sectionSymbol(try l.makeSection(.{
             .name = ".didat$2",
             .data = descriptor,
             .alignment = 4,
             .flags = scn.initialized | scn.read | scn.write,
-            .relocs = &.{
-                .{ .offset = 4, .symbol = dll_symbol, .type = rva },
-                .{ .offset = 8, .symbol = handle_symbol, .type = rva },
-                .{ .offset = 12, .symbol = slot_symbol, .type = rva },
-                .{ .offset = 16, .symbol = names_symbol, .type = rva },
-            },
+            .relocs = descriptor_relocs.items,
             .live = true,
             .group = dll_index,
         }));
         const loader = try l.makeDelayLoader(descriptor_symbol);
-        for (imports) |import| {
+        var original_relocs: std.ArrayList(Reloc) = .empty;
+        for (imports, 0..) |import, n| {
             const slot = try l.sectionSymbol(import.slot);
             const thunk = try l.sectionSymbol(try l.makeDelayThunk(slot, loader));
+            try original_relocs.append(arena, .{ .offset = @intCast(pointer * n), .symbol = thunk, .type = machine.addrReloc() });
             const encoded = try l.encodeRelocs(&.{
                 .{ .offset = 0, .symbol = thunk, .type = machine.addrReloc() },
             });
             l.sections.items[import.slot].relocs = encoded;
+        }
+        if (originals != none) {
+            const encoded = try l.encodeRelocs(original_relocs.items);
+            l.sections.items[originals].relocs = encoded;
         }
         _ = try l.makeSection(.{
             .name = ".didat$5",
@@ -3031,6 +3472,10 @@ fn exportLessThan(_: void, a: Export, b: Export) bool {
 fn buildExports(l: *Linker) Error!void {
     if (l.exports.items.len == 0) return;
     const arena = l.arena;
+    if (l.options.kill_at) for (l.exports.items) |*e| {
+        if (e.name[0] == '?') continue;
+        e.name = decorate.undecorate(if (e.name[0] == '@') e.name else try arena.print("_{s}", .{e.name}));
+    };
     std.mem.sort(Export, l.exports.items, {}, exportLessThan);
 
     // The same export can come from an object and from a definition file.
@@ -3038,7 +3483,11 @@ fn buildExports(l: *Linker) Error!void {
     for (l.exports.items) |e| {
         if (count > 0 and std.mem.eql(u8, l.exports.items[count - 1].name, e.name)) {
             const previous = &l.exports.items[count - 1];
-            if (!std.mem.eql(u8, previous.symbol, e.symbol) or
+            const same_forward = if (previous.forward) |a|
+                (if (e.forward) |b| std.mem.eql(u8, a, b) else false)
+            else
+                e.forward == null;
+            if (!same_forward or !std.mem.eql(u8, previous.symbol, e.symbol) or
                 (previous.ordinal != 0 and e.ordinal != 0 and previous.ordinal != e.ordinal))
             {
                 try l.fail("{s} is exported in two different ways", .{e.name});
@@ -3071,6 +3520,7 @@ fn buildExports(l: *Linker) Error!void {
         last = @max(last, e.ordinal);
     }
     if (first == none) first = 1;
+    for (l.exports.items) |e| if (e.no_name and e.ordinal == 0) try l.fail("{s} is exported without a name and without a number", .{e.name});
     for (l.exports.items) |*e| {
         if (e.ordinal != 0) continue;
         last += 1;
@@ -3244,66 +3694,127 @@ fn describeResource(l: *Linker, id: resources.Id) Error![]const u8 {
 /// The manifest that belongs next to the image, for objects that depend on other assemblies. Null
 /// if there are none, or if the image has a manifest of its own.
 pub fn sideBySideManifest(l: *Linker) Error!?[]const u8 {
-    if (l.manifest_dependencies.count() == 0) return null;
+    switch (l.options.manifest.kind) {
+        .no, .embedded => return null,
+        .needed => if (l.manifest_dependencies.count() == 0) return null,
+        .file => {},
+    }
     for (l.resource_list.items) |resource| {
         if (resource.type == .number and resource.type.number == resources.manifest_type) return null;
     }
-    var text: std.ArrayList(u8) = .empty;
-    try text.appendSlice(l.arena,
-        \\<?xml version="1.0" standalone="yes"?>
-        \\<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-        \\
-    );
-    for (l.manifest_dependencies.keys()) |dependency| {
-        try text.appendSlice(l.arena, "  <dependency>\n    <dependentAssembly>\n      <assemblyIdentity ");
-        try text.appendSlice(l.arena, dependency);
-        try text.appendSlice(l.arena, "/>\n    </dependentAssembly>\n  </dependency>\n");
-    }
-    try text.appendSlice(l.arena, "</assembly>\n");
-    return text.items;
+    return try l.manifestText();
 }
 
+/// `/MANIFEST:EMBED`: a resource with what would be in the file next to the image.
+fn addManifest(l: *Linker) Error!void {
+    if (l.options.manifest.kind != .embedded) return;
+    try l.resource_list.append(l.arena, .{
+        .type = .{ .number = resources.manifest_type },
+        .name = .{ .number = l.options.manifest.id orelse if (l.options.is_dll) 2 else 1 },
+        .language = 0x409,
+        .data = try l.manifestText(),
+    });
+}
+
+fn manifestText(l: *Linker) Error![]const u8 {
+    const arena = l.arena;
+    // Every element says its namespace, because the manifest of the user can have a prefix for it.
+    var parts: std.ArrayList(u8) = .empty;
+    const input = l.options.manifest.input;
+    const has_level = if (input) |text| std.mem.find(u8, text, "requestedExecutionLevel") != null else false;
+    if (l.options.manifest.execution_level) |level| if (!has_level) {
+        try parts.appendSlice(arena,
+            \\  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+            \\    <security>
+            \\      <requestedPrivileges>
+            \\        <requestedExecutionLevel 
+        );
+        try parts.appendSlice(arena, level);
+        try parts.appendSlice(arena,
+            \\/>
+            \\      </requestedPrivileges>
+            \\    </security>
+            \\  </trustInfo>
+            \\
+        );
+    };
+    for (l.manifest_dependencies.keys()) |dependency| {
+        try parts.appendSlice(arena, "  <dependency xmlns=\"urn:schemas-microsoft-com:asm.v1\">\n    <dependentAssembly>\n      <assemblyIdentity ");
+        try parts.appendSlice(arena, dependency);
+        try parts.appendSlice(arena, "/>\n    </dependentAssembly>\n  </dependency>\n");
+    }
+    const text = input orelse
+        \\<?xml version="1.0" standalone="yes"?>
+        \\<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+        \\</assembly>
+        \\
+    ;
+    // The last end tag is that of `assembly`, with or without a prefix.
+    const end = std.mem.findLast(u8, text, "</") orelse
+        return l.failNow("the manifest file has no element assembly", .{});
+    const tail = std.mem.trimEnd(u8, text[end + 2 ..], " \t\r\n>");
+    if (!std.mem.eql(u8, tail, "assembly") and !std.mem.endsWith(u8, tail, ":assembly"))
+        return l.failNow("the manifest file does not end with the element assembly", .{});
+    return std.mem.concat(arena, u8, &.{ text[0..end], parts.items, text[end..] });
+}
+
+const debug_type_ex_dll = 20;
 const debug_type_codeview = 2;
 const debug_type_repro = 16;
 
-fn debugEntryCount(l: *const Linker) u32 {
-    const codeview: u32 = @intFromBool(l.options.pdb_path != null or l.options.build_id);
-    return codeview + @intFromBool(l.options.reproducible);
+fn hasCodeviewRecord(l: *const Linker) bool {
+    return l.options.pdb_path != null or l.options.build_id;
 }
 
-/// `writeImage` fills in what depends on the rest of the image.
+fn debugEntryCount(l: *const Linker) u32 {
+    return @as(u32, @intFromBool(l.hasCodeviewRecord())) + @intFromBool(l.options.reproducible) +
+        @intFromBool(l.options.cet_compatible);
+}
+
+/// `writeImage` fills in what depends on the rest of the image. The record for debuggers comes first.
 fn buildDebugDirectory(l: *Linker) Error!void {
+    const arena = l.arena;
     const count = l.debugEntryCount();
     if (count == 0) return;
-    const path = l.options.pdb_path orelse "";
-    const record = 28 * count;
-    const has_record = l.options.pdb_path != null or l.options.build_id;
-    const record_size: usize = if (has_record) 24 + path.len + 1 else 0;
-    const data = try l.zeros(record + record_size);
-    var at: usize = 0;
-    if (has_record) {
-        write32(data, at + 12, debug_type_codeview);
-        write32(data, at + 16, @intCast(record_size));
-        write32(data, at + 20, record);
-        @memcpy(data[record..][0..4], "RSDS");
-        write32(data, record + 20, 1);
-        @memcpy(data[record + 24 ..][0..path.len], path);
+    var data: std.ArrayList(u8) = .empty;
+    try data.appendNTimes(arena, 0, 28 * count);
+    var relocs: std.ArrayList(Reloc) = .empty;
+    l.debug_section = try l.makeSection(.{ .name = ".rdata$~debug", .alignment = 4, .live = true });
+    const self = try l.sectionSymbol(l.debug_section);
+    const rva = l.options.machine.rvaReloc();
+    var at: u32 = 0;
+    if (l.hasCodeviewRecord()) {
+        const path = l.options.pdb_path orelse "";
+        const start: u32 = @intCast(data.items.len);
+        try data.appendSlice(arena, "RSDS");
+        try data.appendNTimes(arena, 0, 16);
+        try data.appendSlice(arena, &.{ 1, 0, 0, 0 });
+        try data.appendSlice(arena, path);
+        try data.append(arena, 0);
+        write32(data.items, at + 12, debug_type_codeview);
+        write32(data.items, at + 16, @intCast(data.items.len - start));
+        write32(data.items, at + 20, start);
+        try relocs.append(arena, .{ .offset = at + 20, .symbol = self, .type = rva });
         at += 28;
     }
-    if (l.options.reproducible) write32(data, at + 12, debug_type_repro);
-
-    l.debug_section = try l.makeSection(.{
-        .name = ".rdata$~debug",
-        .data = data,
-        .alignment = 4,
-        .live = true,
-    });
-    if (!has_record) return;
-    const self = try l.sectionSymbol(l.debug_section);
-    const encoded = try l.encodeRelocs(&.{
-        .{ .offset = 20, .symbol = self, .type = l.options.machine.rvaReloc() },
-    });
-    l.sections.items[l.debug_section].relocs = encoded;
+    if (l.options.reproducible) {
+        write32(data.items, at + 12, debug_type_repro);
+        at += 28;
+    }
+    if (l.options.cet_compatible) {
+        while (data.items.len % 4 != 0) try data.append(arena, 0);
+        const start: u32 = @intCast(data.items.len);
+        try data.appendSlice(arena, &.{ 1, 0, 0, 0 });
+        write32(data.items, at + 12, debug_type_ex_dll);
+        write32(data.items, at + 16, 4);
+        write32(data.items, at + 20, start);
+        try relocs.append(arena, .{ .offset = at + 20, .symbol = self, .type = rva });
+    }
+    const encoded = try l.encodeRelocs(relocs.items);
+    const section = &l.sections.items[l.debug_section];
+    section.data = data.items;
+    section.size = @intCast(data.items.len);
+    section.relocs = encoded;
 }
 
 // Layout.
@@ -3329,6 +3840,7 @@ const Order = struct {
             .gt => return false,
             .eq => {},
         }
+        if (a.order != b.order) return a.order < b.order;
         if (a.group != b.group) return a.group < b.group;
         if (a.group == gnu_import_group) {
             // The first and the last object of such a library are named to sort like that.
@@ -3502,6 +4014,9 @@ fn layout(l: *Linker) Error!void {
 
 fn assignAddresses(l: *Linker, list: []const Output) Error!void {
     const arena = l.arena;
+    const section_alignment = l.options.section_alignment;
+    const file_alignment = l.options.file_alignment;
+    const is_flat = section_alignment < page_size;
     // One more for `.reloc`.
     const headers = l.options.dos_stub.len + 4 + 20 + l.optionalHeaderSize() + (40 * (list.len + 1));
     l.headers_size = @intCast(alignUp(headers, file_alignment));
@@ -3515,6 +4030,7 @@ fn assignAddresses(l: *Linker, list: []const Output) Error!void {
             // Windows wants no gaps between sections.
             const previous = &l.outputs.items[l.outputs.items.len - 1];
             previous.virtual_size = @intCast(address - previous.rva);
+            if (is_flat) previous.file_size = @intCast(previous.virtual_size);
         } else if (address != rva) {
             return l.fail("the first section needs an alignment of {d}, which is not supported", .{alignment});
         }
@@ -3524,6 +4040,8 @@ fn assignAddresses(l: *Linker, list: []const Output) Error!void {
         var file_size: u64 = 0;
         for (output.sections.items) |index| {
             const section = &l.sections.items[index];
+            if (l.options.function_pad > 0 and section.flags & scn.execute != 0 and section.size > 0 and section.object != none)
+                size += l.options.function_pad;
             size = alignUp(size, section.alignment);
             if (address + size > 0x7fff_0000) return l.fail("the image is larger than 2 GB", .{});
             section.rva = @intCast(address + size);
@@ -3543,7 +4061,7 @@ fn assignAddresses(l: *Linker, list: []const Output) Error!void {
         var placed = output;
         placed.rva = @intCast(address);
         placed.virtual_size = @intCast(size);
-        placed.file_size = @intCast(alignUp(file_size, file_alignment));
+        placed.file_size = @intCast(alignUp(if (is_flat) size else file_size, file_alignment));
         try l.outputs.append(arena, placed);
         rva = alignUp(address + size, section_alignment);
     }
@@ -3623,7 +4141,7 @@ fn addThunks(l: *Linker, list: []Output) Error!bool {
                     try uses.append(arena, .{ .key = thunkKey(index, i), .thunk = @intCast(gop.index) });
                 }
             }
-            added += section_alignment + (@as(u64, alignment) * (groups.number + 1));
+            added += l.options.section_alignment + (@as(u64, alignment) * (groups.number + 1));
         }
         if (wanted.count() == 0) return false;
         added += thunk_size * wanted.count();
@@ -3752,7 +4270,8 @@ fn writeImage(l: *Linker) Error!void {
 
     try l.finishTables(file.items);
 
-    if (l.base_relocs.items.len > 0) {
+    const file_alignment = o.file_alignment;
+    if (l.base_relocs.items.len > 0 and o.relocatable) {
         const data = try l.makeBaseRelocs();
         try l.outputs.append(arena, .{
             .name = ".reloc",
@@ -3764,7 +4283,7 @@ fn writeImage(l: *Linker) Error!void {
         });
         try file.appendSlice(arena, data);
         try file.appendNTimes(arena, 0, @intCast(alignUp(data.len, file_alignment) - data.len));
-        l.image_size = @intCast(alignUp(l.image_size + data.len, section_alignment));
+        l.image_size = @intCast(alignUp(l.image_size + data.len, o.section_alignment));
     }
 
     // Names over 8 characters are only for sections that debuggers read. As in objects, they are
@@ -3821,8 +4340,19 @@ fn finishTables(l: *Linker, file: []u8) Error!void {
     if (l.debug_section != none) {
         const section = l.sections.items[l.debug_section];
         const at = l.fileOffset(section.rva);
-        if (read32(file, at + 12) == debug_type_codeview)
-            write32(file, at + 24, @intCast(at + (28 * l.debugEntryCount())));
+        for (0..l.debugEntryCount()) |i| {
+            const entry = file[at + (28 * i) ..][0..28];
+            if (read32(entry, 16) == 0) continue;
+            write32(entry, 24, @intCast(at + (read32(entry, 20) - section.rva)));
+        }
+    }
+
+    if (l.options.dependent_load_flags) |flags| {
+        const rva = l.symbolRva(l.load_config);
+        const at = l.fileOffset(rva);
+        const place: u32 = if (l.options.machine.is64()) 78 else 54;
+        if (read32(file, at) < place + 2) return l.fail("the load configuration of the C runtime has no field for flags of dependent libraries", .{});
+        write16(file, at + place, flags);
     }
 
     if (l.tls_directory == none) return;
@@ -3885,7 +4415,8 @@ fn writeHeaders(l: *Linker, names: []const [8]u8, strings_offset: u32) void {
     write16(header, 2, @intCast(l.outputs.items.len));
     write32(header, 8, strings_offset);
     write16(header, 16, @intCast(l.optionalHeaderSize()));
-    var characteristics: u16 = 0x2;
+    var characteristics: u16 = 0x2 | o.extra_characteristics;
+    if (!o.relocatable) characteristics |= 0x1;
     if (o.large_address_aware) characteristics |= 0x20;
     if (!is64) characteristics |= 0x100;
     if (o.is_dll) characteristics |= 0x2000;
@@ -3921,10 +4452,10 @@ fn writeHeaders(l: *Linker, names: []const [8]u8, strings_offset: u32) void {
         write32(optional, 24, data_start);
         write32(optional, 28, @truncate(o.image_base.?));
     }
-    write32(optional, 32, section_alignment);
-    write32(optional, 36, file_alignment);
-    // The version of Windows: 6.0, as LINK.EXE writes.
-    write16(optional, 40, 6);
+    write32(optional, 32, o.section_alignment);
+    write32(optional, 36, o.file_alignment);
+    write16(optional, 40, o.os_major);
+    write16(optional, 42, o.os_minor);
     write16(optional, 44, o.version_major);
     write16(optional, 46, o.version_minor);
     write16(optional, 48, o.subsystem_major);
@@ -3933,12 +4464,12 @@ fn writeHeaders(l: *Linker, names: []const [8]u8, strings_offset: u32) void {
     write32(optional, 60, l.headers_size);
     write16(optional, 68, o.subsystem.?);
 
-    var dll_flags: u16 = 0;
+    var dll_flags: u16 = o.extra_dll_flags;
     if (o.dynamic_base) dll_flags |= 0x40;
     if (o.dynamic_base and o.high_entropy_va and o.large_address_aware and is64) dll_flags |= 0x20;
     if (o.nx_compatible) dll_flags |= 0x100;
     // Nothing in the image is an exception handler, and everything says so.
-    if (o.machine == .x86 and l.handler_count == 0 and l.hasSafeHandlers()) dll_flags |= 0x400;
+    if (o.machine == .x86 and o.safe_handlers != .no and l.handler_count == 0 and l.hasSafeHandlers()) dll_flags |= 0x400;
     if (o.guard_control_flow) dll_flags |= 0x4000;
     if (o.terminal_server_aware and !o.is_dll) dll_flags |= 0x8000;
     write16(optional, 70, dll_flags);
@@ -3964,7 +4495,7 @@ fn writeHeaders(l: *Linker, names: []const [8]u8, strings_offset: u32) void {
     }
     setDirectory(directories, directory.resource, l.nameRange(".rsrc"));
     setDirectory(directories, directory.exception, l.nameRange(".pdata"));
-    if (l.base_relocs.items.len > 0) {
+    if (l.base_relocs.items.len > 0 and o.relocatable) {
         const output = l.outputs.items[l.outputs.items.len - 1];
         setDirectory(directories, directory.base_reloc, .{
             .start = output.rva,
@@ -4086,11 +4617,13 @@ fn relocate(l: *Linker, section_index: u32, output: u32, bytes: []u8) Error!void
             },
         }
         const pc = section.rva +% reloc.offset;
-        const result = switch (l.options.machine) {
-            .x86_64 => applyAmd64(bytes, reloc, place, pc, base),
-            .aarch64 => applyArm64(bytes, reloc, place, pc, base),
-            .x86 => applyX86(bytes, reloc, place, pc, base),
-        };
+        var result = l.applyReloc(bytes, reloc, place, pc);
+        if (result == error.OutOfRange and place.absolute and place.rva == 0 -% base) {
+            // A call of a weak function that is not there, which the program checks before. It is too
+            // far to the address 0, and the start of the image does as well.
+            place.rva = 0;
+            result = l.applyReloc(bytes, reloc, place, pc);
+        }
         result catch |err| {
             const what = switch (err) {
                 error.OutOfRange => "is out of reach for",
@@ -4123,6 +4656,15 @@ fn relocate(l: *Linker, section_index: u32, output: u32, bytes: []u8) Error!void
         };
         try l.base_relocs.append(l.arena, .{ .rva = pc, .type = base_type });
     }
+}
+
+fn applyReloc(l: *const Linker, bytes: []u8, reloc: Reloc, place: Place, pc: u32) RelocError!void {
+    const base = l.options.image_base.?;
+    return switch (l.options.machine) {
+        .x86_64 => applyAmd64(bytes, reloc, place, pc, base),
+        .aarch64 => applyArm64(bytes, reloc, place, pc, base),
+        .x86 => applyX86(bytes, reloc, place, pc, base),
+    };
 }
 
 const RelocError = error{ OutOfRange, Misaligned, OutsideSection, Unsupported };
@@ -4455,7 +4997,8 @@ fn linkTest(l: *Linker) !TestImage {
     };
     // The loader insists on these.
     const image: TestImage = .{ .file = file };
-    var next: u32 = section_alignment;
+    const section_alignment = l.options.section_alignment;
+    var next: u32 = @max(section_alignment, @as(u32, @intCast(alignUp(l.headers_size, section_alignment))));
     for (0..image.sectionCount()) |i| {
         const section = image.sectionHeader(i);
         try testing.expectEqual(next, read32(section, 12));
@@ -4586,7 +5129,8 @@ test "COMDAT sections, garbage collection and folding" {
     for ([_]bool{ false, true }) |is_small| {
         var options = test_options;
         options.gc_sections = is_small;
-        options.fold_identical = is_small;
+        // The functions are only called, so the careful way folds them too.
+        options.fold = if (is_small) .safe else .none;
         var l: Linker = try .init(arena, options);
         try l.addInput(.{ .path = "a.obj", .bytes = try a.build(arena) });
         try l.addInput(.{ .path = "b.obj", .bytes = try b.build(arena) });
@@ -5393,8 +5937,9 @@ test "what goes wrong is said" {
         options.force_unresolved = true;
         var l: Linker = try .init(arena, options);
         try l.addInput(.{ .path = "a.obj", .bytes = try import_user.build(arena) });
-        // A call cannot reach the address 0 from here.
-        try expectError(&l, "out of reach");
+        // A call cannot reach the address 0 from here, and goes to the start of the image.
+        const image = try linkTest(&l);
+        try testing.expectEqual(@as(u32, 0), 0x1005 +% read32(image.at(0x1001), 0));
     }
     {
         var l: Linker = try .init(arena, test_options);

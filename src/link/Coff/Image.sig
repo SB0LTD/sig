@@ -6,6 +6,7 @@ const Image = @This();
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const log = std.log.scoped(.link);
 
 const Compilation = @import("../../Compilation.sig");
 const link = @import("../../link.sig");
@@ -253,7 +254,8 @@ pub fn finish(
         // 32-bit programs can take addresses over 2 GB for negative numbers.
         .large_address_aware = machine != .x86,
         .gc_sections = optimize,
-        .fold_identical = optimize and stripped,
+        // What a debugger would show is the reason not to do this with debug information.
+        .fold = if (optimize and stripped) .safe else .none,
         .force_unresolved = options.allow_shlib_undefined orelse false,
         .dwarf = comp.config.debug_format == .dwarf,
         .no_default_libs = is_efi or !comp.config.link_libc,
@@ -293,6 +295,8 @@ pub fn finish(
         },
     };
 
+    for (linker.warnings.items) |text| log.warn("{s}", .{text});
+
     const file = base.file.?;
     writeFile(file, io, bytes) catch |err| switch (err) {
         error.Canceled => |e| return e,
@@ -301,7 +305,10 @@ pub fn finish(
     if (link_options.pdb_path != null) try Pdb.write(base, options, linker);
     if (linker.sideBySideManifest() catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
-        error.LinkFailure => unreachable,
+        error.LinkFailure => {
+            for (linker.errors.items) |text| diags.addError("{s}", .{text});
+            return error.AlreadyReported;
+        },
     }) |manifest| {
         const path = try arena.print("{s}.manifest", .{base.emit.sub_path});
         base.emit.root_dir.handle.writeFile(io, .{ .sub_path = path, .data = manifest }) catch |err| switch (err) {
