@@ -20907,14 +20907,14 @@ fn flushPadding(elf: *Elf, ni: MappedFile.Node.Index) link.Error!void {
                 const section_padding = elf.mf.memory_map
                     .memory[@intCast(section_file_loc.offset)..][0..@intCast(section_file_loc.size)];
                 switch (next_sibling_ni.position(&elf.mf)) {
-                    .header => unreachable,
                     .footer => {
                         assert(elf.getNode(next_sibling_ni) == .eh_frame_footer);
                         const footer = section_padding[@intCast(end_offset)..][0..4];
                         std.mem.writeInt(u32, footer, 0, elf.targetEndian());
                         shndx.setSize(elf, end_offset + footer.len);
                     },
-                    .floating => {
+                    // The first entry has the parts of inputs behind it when these were there first.
+                    .header, .floating => {
                         const next_offset, _ = next_sibling_ni.location(&elf.mf).resolve(&elf.mf);
                         var padding_fw: Io.Writer =
                             .fixed(section_padding[@intCast(end_offset)..@intCast(next_offset)]);
